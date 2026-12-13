@@ -452,109 +452,6 @@ def voxelize(v: List[Float32], f: List[Int], g: Int, min_axes: Int = 2) -> List[
 
 # --------------------------------------------------------------------------- voxel skin (geodesic prior)
 
-def _add_edge(mut key_of: Dict[Int, Int], mut es: List[Int], mut ed: List[Int], mut ew: List[Float64], nodes: Int,
-              s: Int, d: Int, w: Float64) raises:
-    """Adds (s -> d, w); a repeated (s, d) adds its weight, like scipy's csr_matrix."""
-    var key = s * nodes + d
-    var hit = key_of.get(key)
-    if hit:
-        ew[hit.value()] += w
-    else:
-        key_of[key] = len(es)
-        es.append(s)
-        ed.append(d)
-        ew.append(w)
-
-
-struct _DijkstraCtx(Movable):
-    var adj_start: Int     # Int pointers into the CSR adjacency
-    var adj_to: Int
-    var adj_w: Int
-    var nodes: Int
-    var sources: Int       # Int list of source node per job
-    var out: Int           # Float64 [jobs, keep] distances of the first `keep` nodes
-    var keep: Int
-
-    def __init__(out self):
-        self.adj_start = 0
-        self.adj_to = 0
-        self.adj_w = 0
-        self.nodes = 0
-        self.sources = 0
-        self.out = 0
-        self.keep = 0
-
-
-def _dijkstra_worker(ctx_addr: Int, job: Int):
-    var c = Pointer[_DijkstraCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
-    var n = c[].nodes
-    var st = Pointer[Int, MutAnyOrigin](unsafe_from_address=c[].adj_start)
-    var to = Pointer[Int, MutAnyOrigin](unsafe_from_address=c[].adj_to)
-    var wt = Pointer[Float64, MutAnyOrigin](unsafe_from_address=c[].adj_w)
-    var src = Pointer[Int, MutAnyOrigin](unsafe_from_address=c[].sources).unsafe_offset(job).unsafe_load()
-    var dist = List[Float64](length=n, fill=_BIG)
-    var done = List[Bool](length=n, fill=False)
-    # binary heap of (dist, node)
-    var hd = List[Float64]()
-    var hn = List[Int]()
-    dist[src] = 0
-    hd.append(0.0)
-    hn.append(src)
-    while len(hd) > 0:
-        var d = hd[0]
-        var u = hn[0]
-        var last = len(hd) - 1
-        hd[0] = hd[last]
-        hn[0] = hn[last]
-        _ = hd.pop()
-        _ = hn.pop()
-        var i = 0
-        var m = len(hd)
-        while True:
-            var l = 2 * i + 1
-            if l >= m:
-                break
-            var r = l + 1
-            var s = l
-            if r < m and hd[r] < hd[l]:
-                s = r
-            if hd[s] < hd[i]:
-                var td = hd[s]
-                hd[s] = hd[i]
-                hd[i] = td
-                var tn = hn[s]
-                hn[s] = hn[i]
-                hn[i] = tn
-                i = s
-            else:
-                break
-        if done[u] or d > dist[u]:
-            continue
-        done[u] = True
-        for e in range(st.unsafe_offset(u).unsafe_load(), st.unsafe_offset(u + 1).unsafe_load()):
-            var w = to.unsafe_offset(e).unsafe_load()
-            var nd = d + wt.unsafe_offset(e).unsafe_load()
-            if nd < dist[w]:
-                dist[w] = nd
-                hd.append(nd)
-                hn.append(w)
-                var k = len(hd) - 1
-                while k > 0:
-                    var p = (k - 1) // 2
-                    if hd[k] < hd[p]:
-                        var td = hd[k]
-                        hd[k] = hd[p]
-                        hd[p] = td
-                        var tn = hn[k]
-                        hn[k] = hn[p]
-                        hn[p] = tn
-                        k = p
-                    else:
-                        break
-    var o = Pointer[Float64, MutAnyOrigin](unsafe_from_address=c[].out + job * c[].keep * 8)
-    for k in range(c[].keep):
-        o.unsafe_offset(k).unsafe_store(dist[k])
-
 
 struct UrGeodesic(Movable):
     """Voxel-geodesic distances [J, V] (`_BIG` where unreachable) from each joint to each mesh
@@ -575,9 +472,8 @@ def voxel_geodesic(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_
                    link_dis: Float64 = 0.00001, grid_weight: Float64 = 3.0, min_axes: Int = 2,
                    link_vertices: Bool = False) raises -> UrGeodesic:
     """Unified interior voxel-geodesic distance solver delegated directly to
-    `flint.anim.geodesic_rig.bind_mesh_geodesic_voxel` + `WindingBvh` solid-angle classification.
+    `flint.anim.geodesic_rig.bind_mesh_geodesic_voxel` (parallelized across `pool` cores) + `WindingBvh`.
     Returns `[J, V]` distances in the normalized `[-1, 1]` bbox frame (`_BIG` where unreachable)."""
-    _ = pool
     _ = link_dis
     _ = min_axes
     _ = link_vertices
@@ -627,7 +523,9 @@ def voxel_geodesic(mut pool: JobPool, v_in: List[Float32], f: List[Int], joints_
         smooth_lambda=Float32(0.0),
         compute_cor_pivots=False,
         use_sparse=(grid_res > 48),
+        pool_address=Int(Pointer(to=pool)),
     )
+    _ = pool.workers
 
     var w_scale = max(Float64(0.1), grid_weight)
     if len(bound.vert_dists) == nv * J:

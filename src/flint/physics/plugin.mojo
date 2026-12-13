@@ -3028,30 +3028,26 @@ def _sys_physics_pre_update(
                 continue
         ki += 1
 
-    # 2. Materialize & pre-sync RigidBodyComponent entities
+    # 2. Materialize & pre-sync RigidBodyComponent entities (zero-alloc for_each1, #019)
     var need_broadphase_rebuild = False
-    var rb_mask = world.bit_for[RigidBodyComponent]()
-    var rb_entities = world.query_entities(rb_mask)
-    for i in range(len(rb_entities)):
-        var e = rb_entities[i]
-        var rb_opt = world.get_ptr_mut[RigidBodyComponent](e)
-        if not rb_opt:
-            continue
-        ref rb = rb_opt.value()[unsafe_offset=0]
-        var pose = _entity_world_pose(world, e)
+
+    def _visit_rb_pre(e: Entity, rb_ptr: Pointer[RigidBodyComponent, MutAnyOrigin]) capturing:
+        ref rb = rb_ptr[unsafe_offset=0]
+        ref w_ro = world_ptr[unsafe_offset=0]
+        var pose = _entity_world_pose(w_ro, e)
         var w_pos = pose[0]
         var w_rot = pose[1]
 
         var slot = physics.find_slot_by_id_any(rb.body_id) if rb.body_id >= 0 else -1
         if slot < 0:
-            var col_opt = world.get_ptr[ColliderComponent](e)
+            var col_opt = w_ro.get_ptr[ColliderComponent](e)
             rb.body_id = _materialize_rigid_body(physics, rb, col_opt, w_pos, w_rot)
             sync.record_body(e, rb.body_id, w_pos, w_rot)
             sync.record_body_collider(e, col_opt)
         else:
             var col_off = Vec3()
             var col_rot = Quat()
-            var col_opt = world.get_ptr[ColliderComponent](e)
+            var col_opt = w_ro.get_ptr[ColliderComponent](e)
             if col_opt:
                 col_off = col_opt.value()[unsafe_offset=0].local_offset
                 col_rot = col_opt.value()[unsafe_offset=0].local_rot
@@ -3111,19 +3107,15 @@ def _sys_physics_pre_update(
                         sync.record_body(e, rb.body_id, w_pos, w_rot)
                 else:
                     sync.record_body(e, rb.body_id, w_pos, w_rot)
+
+    _ = world.for_each1[RigidBodyComponent, _visit_rb_pre]()
     if need_broadphase_rebuild:
         physics.rebuild_broadphase()
     physics.end_body_batch()
 
     # 3. Materialize & sync trigger ColliderComponents (both standalone and RB-attached)
-    var col_mask = world.bit_for[ColliderComponent]()
-    var trig_entities = world.query_entities(col_mask)
-    for i in range(len(trig_entities)):
-        var e = trig_entities[i]
-        var col_opt = world.get_ptr_mut[ColliderComponent](e)
-        if not col_opt:
-            continue
-        ref col = col_opt.value()[unsafe_offset=0]
+    def _visit_trig_pre(e: Entity, col_ptr: Pointer[ColliderComponent, MutAnyOrigin]) capturing:
+        ref col = col_ptr[unsafe_offset=0]
         if not col.is_trigger:
             if col.trigger_id >= 0:
                 for ti in range(len(physics.triggers)):
@@ -3132,8 +3124,8 @@ def _sys_physics_pre_update(
                         break
                 _ = sync.trigger_to_entity.pop(col.trigger_id, 0)
                 col.trigger_id = -1
-            continue
-        var pose = _entity_world_pose(world, e)
+            return
+        var pose = _entity_world_pose(world_ptr[unsafe_offset=0], e)
         var t_pos = pose[0] + pose[1].rotate(col.local_offset)
         var t_rot = (pose[1] * col.local_rot).normalized()
         var filt = col.filter
@@ -3178,25 +3170,22 @@ def _sys_physics_pre_update(
             col.trigger_id = physics.triggers[tidx].id
             sync.record_trigger(e, col.trigger_id)
 
-    # 4. Materialize & rebind JointComponents
-    var j_mask = world.bit_for[JointComponent]()
-    var j_entities = world.query_entities(j_mask)
-    for i in range(len(j_entities)):
-        var e = j_entities[i]
-        var jc_opt = world.get_ptr_mut[JointComponent](e)
-        if not jc_opt:
-            continue
-        ref jc = jc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[ColliderComponent, _visit_trig_pre]()
 
-        var rb_a_opt = world.get_ptr[RigidBodyComponent](e)
+    # 4. Materialize & rebind JointComponents
+    def _visit_joint_pre(e: Entity, jc_ptr: Pointer[JointComponent, MutAnyOrigin]) capturing:
+        ref jc = jc_ptr[unsafe_offset=0]
+        ref w_ro = world_ptr[unsafe_offset=0]
+
+        var rb_a_opt = w_ro.get_ptr[RigidBodyComponent](e)
         var bid_a = rb_a_opt.value()[unsafe_offset=0].body_id if rb_a_opt else -1
         var slot_a = physics.find_slot_by_id(bid_a) if bid_a >= 0 else -1
 
         var slot_b = -1
         var bid_b = -1
         var has_target_b = not jc.entity_b.is_null()
-        if has_target_b and world.is_alive(jc.entity_b):
-            var rb_b_opt = world.get_ptr[RigidBodyComponent](jc.entity_b)
+        if has_target_b and w_ro.is_alive(jc.entity_b):
+            var rb_b_opt = w_ro.get_ptr[RigidBodyComponent](jc.entity_b)
             if rb_b_opt:
                 bid_b = rb_b_opt.value()[unsafe_offset=0].body_id
                 slot_b = physics.find_slot_by_id(bid_b) if bid_b >= 0 else -1
@@ -3243,7 +3232,7 @@ def _sys_physics_pre_update(
                 jc.runtime_index = -1
 
         if jc.runtime_index >= 0 or not valid_endpoints:
-            continue
+            return
         if jc.is_six_dof:
             var j6 = SixDofMotorJoint()
             if slot_b >= 0:
@@ -3283,24 +3272,21 @@ def _sys_physics_pre_update(
         if jc.runtime_index >= 0:
             sync.record_joint(e, jc.runtime_index, jc.is_six_dof, bid_a, bid_b)
 
+    _ = world.for_each1[JointComponent, _visit_joint_pre]()
+
     # 5. Materialize VehicleComponents
-    var veh_mask = world.bit_for[VehicleComponent]()
-    var veh_entities = world.query_entities(veh_mask)
-    for i in range(len(veh_entities)):
-        var e = veh_entities[i]
-        var vc_opt = world.get_ptr_mut[VehicleComponent](e)
-        if not vc_opt:
-            continue
-        ref vc = vc_opt.value()[unsafe_offset=0]
+    def _visit_veh_pre(e: Entity, vc_ptr: Pointer[VehicleComponent, MutAnyOrigin]) capturing:
+        ref vc = vc_ptr[unsafe_offset=0]
         if (
             vc.vehicle_slot < 0
             or vc.vehicle_slot >= len(physics.vehicles)
             or (not physics.vehicles[vc.vehicle_slot].active)
             or physics.vehicle_body_slot(vc.vehicle_slot) < 0
         ):
-            var pose = _entity_world_pose(world, e)
+            ref w_ro = world_ptr[unsafe_offset=0]
+            var pose = _entity_world_pose(w_ro, e)
             var ch = vc.chassis.copy()
-            if world.has[LocalTransform](e):
+            if w_ro.has[LocalTransform](e):
                 ch.pos = pose[0]
                 ch.rot = pose[1]
             vc.vehicle_slot = physics.add_vehicle(
@@ -3317,23 +3303,20 @@ def _sys_physics_pre_update(
             if vc.vehicle_slot >= 0:
                 sync.record_vehicle(e, vc.vehicle_slot, bid)
 
+    _ = world.for_each1[VehicleComponent, _visit_veh_pre]()
+
     # 6. Materialize Aero6DofComponents
-    var aero_mask = world.bit_for[Aero6DofComponent]()
-    var aero_entities = world.query_entities(aero_mask)
-    for i in range(len(aero_entities)):
-        var e = aero_entities[i]
-        var ac_opt = world.get_ptr_mut[Aero6DofComponent](e)
-        if not ac_opt:
-            continue
-        ref ac = ac_opt.value()[unsafe_offset=0]
+    def _visit_aero_pre(e: Entity, ac_ptr: Pointer[Aero6DofComponent, MutAnyOrigin]) capturing:
+        ref ac = ac_ptr[unsafe_offset=0]
         if (
             ac.aero_slot < 0
             or ac.aero_slot >= len(physics.aero_bodies)
             or (not physics.aero_bodies[ac.aero_slot].active)
             or physics.aero_body_slot(ac.aero_slot) < 0
         ):
-            if world.has[LocalTransform](e):
-                var pose = _entity_world_pose(world, e)
+            ref w_ro = world_ptr[unsafe_offset=0]
+            if w_ro.has[LocalTransform](e):
+                var pose = _entity_world_pose(w_ro, e)
                 ac.state.pos = pose[0]
                 ac.state.rot = pose[1]
             ac.aero_slot = physics.add_aero_body(
@@ -3351,15 +3334,11 @@ def _sys_physics_pre_update(
             if ac.aero_slot >= 0:
                 sync.record_aero(e, ac.aero_slot, bid)
 
+    _ = world.for_each1[Aero6DofComponent, _visit_aero_pre]()
+
     # 7. Materialize ClothMeshComponents & RopeChainComponents
-    var cloth_mask = world.bit_for[ClothMeshComponent]()
-    var cloth_entities = world.query_entities(cloth_mask)
-    for i in range(len(cloth_entities)):
-        var e = cloth_entities[i]
-        var cc_opt = world.get_ptr_mut[ClothMeshComponent](e)
-        if not cc_opt:
-            continue
-        ref cc = cc_opt.value()[unsafe_offset=0]
+    def _visit_cloth_pre(e: Entity, cc_ptr: Pointer[ClothMeshComponent, MutAnyOrigin]) capturing:
+        ref cc = cc_ptr[unsafe_offset=0]
         if (
             cc.cloth_slot < 0
             or cc.cloth_slot >= len(physics.xpbd_meshes)
@@ -3375,14 +3354,10 @@ def _sys_physics_pre_update(
             if cc.cloth_slot >= 0:
                 sync.record_cloth(e, cc.cloth_slot)
 
-    var rope_mask = world.bit_for[RopeChainComponent]()
-    var rope_entities = world.query_entities(rope_mask)
-    for i in range(len(rope_entities)):
-        var e = rope_entities[i]
-        var rc_opt = world.get_ptr_mut[RopeChainComponent](e)
-        if not rc_opt:
-            continue
-        ref rc = rc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[ClothMeshComponent, _visit_cloth_pre]()
+
+    def _visit_rope_pre(e: Entity, rc_ptr: Pointer[RopeChainComponent, MutAnyOrigin]) capturing:
+        ref rc = rc_ptr[unsafe_offset=0]
         if (
             rc.chain_slot < 0
             or rc.chain_slot >= len(physics.xpbd_chains)
@@ -3398,51 +3373,42 @@ def _sys_physics_pre_update(
             if rc.chain_slot >= 0:
                 sync.record_rope(e, rc.chain_slot)
 
+    _ = world.for_each1[RopeChainComponent, _visit_rope_pre]()
+
     # 7b. Materialize TearableClothComponent, TearableRopeComponent, and TetSoftBodyComponent
-    var tcloth_entities = world.query_entities(world.bit_for[TearableClothComponent]())
-    for i in range(len(tcloth_entities)):
-        var e = tcloth_entities[i]
-        var tc_opt = world.get_ptr_mut[TearableClothComponent](e)
-        if tc_opt:
-            ref tc = tc_opt.value()[unsafe_offset=0]
-            if tc.cloth_slot < 0 or tc.cloth_slot >= len(physics.tear_cloths):
-                tc.cloth_slot = physics.add_tearable_cloth(tc.cloth.copy())
-            if tc.cloth_slot >= 0:
-                sync.record_tear_cloth(e, tc.cloth_slot)
+    def _visit_tcloth_pre(e: Entity, tc_ptr: Pointer[TearableClothComponent, MutAnyOrigin]) capturing:
+        ref tc = tc_ptr[unsafe_offset=0]
+        if tc.cloth_slot < 0 or tc.cloth_slot >= len(physics.tear_cloths):
+            tc.cloth_slot = physics.add_tearable_cloth(tc.cloth.copy())
+        if tc.cloth_slot >= 0:
+            sync.record_tear_cloth(e, tc.cloth_slot)
 
-    var trope_entities = world.query_entities(world.bit_for[TearableRopeComponent]())
-    for i in range(len(trope_entities)):
-        var e = trope_entities[i]
-        var tr_opt = world.get_ptr_mut[TearableRopeComponent](e)
-        if tr_opt:
-            ref tr = tr_opt.value()[unsafe_offset=0]
-            if tr.rope_slot < 0 or tr.rope_slot >= len(physics.tear_ropes):
-                tr.rope_slot = physics.add_tearable_rope(tr.rope.copy())
-            if tr.rope_slot >= 0:
-                sync.record_tear_rope(e, tr.rope_slot)
+    _ = world.for_each1[TearableClothComponent, _visit_tcloth_pre]()
 
-    var tet_entities = world.query_entities(world.bit_for[TetSoftBodyComponent]())
-    for i in range(len(tet_entities)):
-        var e = tet_entities[i]
-        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](e)
-        if tt_opt:
-            ref tt = tt_opt.value()[unsafe_offset=0]
-            if tt.tet_slot < 0 or tt.tet_slot >= len(physics.tet_meshes):
-                tt.tet_slot = physics.add_tet_mesh(tt.tet_mesh.copy())
-            if tt.tet_slot >= 0:
-                sync.record_tet_mesh(e, tt.tet_slot)
+    def _visit_trope_pre(e: Entity, tr_ptr: Pointer[TearableRopeComponent, MutAnyOrigin]) capturing:
+        ref tr = tr_ptr[unsafe_offset=0]
+        if tr.rope_slot < 0 or tr.rope_slot >= len(physics.tear_ropes):
+            tr.rope_slot = physics.add_tearable_rope(tr.rope.copy())
+        if tr.rope_slot >= 0:
+            sync.record_tear_rope(e, tr.rope_slot)
+
+    _ = world.for_each1[TearableRopeComponent, _visit_trope_pre]()
+
+    def _visit_tet_pre(e: Entity, tt_ptr: Pointer[TetSoftBodyComponent, MutAnyOrigin]) capturing:
+        ref tt = tt_ptr[unsafe_offset=0]
+        if tt.tet_slot < 0 or tt.tet_slot >= len(physics.tet_meshes):
+            tt.tet_slot = physics.add_tet_mesh(tt.tet_mesh.copy())
+        if tt.tet_slot >= 0:
+            sync.record_tet_mesh(e, tt.tet_slot)
+
+    _ = world.for_each1[TetSoftBodyComponent, _visit_tet_pre]()
 
     # 8. Materialize & sync CharacterControllerComponent trigger proxies
-    var kcc_mask = world.bit_for[CharacterControllerComponent]()
-    var kcc_entities = world.query_entities(kcc_mask)
-    for i in range(len(kcc_entities)):
-        var e = kcc_entities[i]
-        var kc_opt = world.get_ptr_mut[CharacterControllerComponent](e)
-        if not kc_opt:
-            continue
-        ref kc = kc_opt.value()[unsafe_offset=0]
-        var has_pose = world.has[LocalTransform](e) or world.has[GlobalTransform](e)
-        var pose_pos = _entity_world_pose(world, e)[0] if has_pose else kc.controller.pos
+    def _visit_kcc_pre(e: Entity, kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin]) capturing:
+        ref kc = kc_ptr[unsafe_offset=0]
+        ref w_ro = world_ptr[unsafe_offset=0]
+        var has_pose = w_ro.has[LocalTransform](e) or w_ro.has[GlobalTransform](e)
+        var pose_pos = _entity_world_pose(w_ro, e)[0] if has_pose else kc.controller.pos
         var prev_sync = sync.find_kcc_sync(e)
         var pid = prev_sync[0]
         if pid < 0 or physics.find_kcc_proxy_slot(pid) < 0:
@@ -3479,6 +3445,8 @@ def _sys_physics_pre_update(
             kc.controller.cfg.filter,
             kc.active,
         )
+
+    _ = world.for_each1[CharacterControllerComponent, _visit_kcc_pre]()
 
 
 def _apply_softbody_slot_cmd(mut physics: PhysicsWorld, cmd: SoftBodySlotCmd, dt: Float32) -> Bool:
@@ -3617,21 +3585,21 @@ def _sys_physics_fixed_step(
 
     # 1. Step CharacterControllers (crouch/stand resize + move_and_slide + KCC-vs-KCC separation)
     var sync_opt = resources.get_ptr_mut[PhysicsSyncStateResource]()
-    var kcc_mask = world.bit_for[CharacterControllerComponent]()
-    var kcc_entities = world.query_entities(kcc_mask)
-    for i in range(len(kcc_entities)):
-        var e = kcc_entities[i]
-        var kc_opt = world.get_ptr_mut[CharacterControllerComponent](e)
-        if not kc_opt:
-            continue
-        ref kc = kc_opt.value()[unsafe_offset=0]
+    var kcc_active_ents = List[Entity]()
+    var kcc_active_ptrs = List[Int]()
+    var kcc_lo = List[Vec3]()
+    var kcc_hi = List[Vec3]()
+
+    def _visit_kcc_step(e: Entity, kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin]) capturing:
+        ref kc = kc_ptr[unsafe_offset=0]
         if not kc.active or kc.parkour_override:
-            continue
+            return
         if kc.target_half_height > Float32(0.0) and abs(
             kc.target_half_height - kc.controller.cfg.half_height
         ) > Float32(1.0e-4):
             _ = kc.controller.try_set_capsule_height(physics, kc.target_half_height)
-        var rot = _entity_world_pose(world, e)[1]
+        ref w_ro = world_ptr[unsafe_offset=0]
+        var rot = _entity_world_pose(w_ro, e)[1]
         var before = kc.controller.pos
         var previous_yaw = kc.controller.yaw
         var velocity = kc.desired_vel + rot.rotate(kc.root_motion_local) * (Float32(1.0) / dt)
@@ -3643,49 +3611,31 @@ def _sys_physics_fixed_step(
         kc.root_motion_local = Vec3()
         kc.root_motion_yaw = Float32(0.0)
         kc.jump_speed = Float32(0.0)
-        _write_world_pose_to_local(world, e, new_pos, rot)
+        _write_world_pose_to_local(w_ro, e, new_pos, rot)
+        var ext = kc.controller.cfg.radius + kc.controller.cfg.half_height + Float32(0.05)
+        var pv = Vec3(ext, ext, ext)
+        kcc_active_ents.append(e)
+        kcc_active_ptrs.append(Int(kc_ptr))
+        kcc_lo.append(kc.controller.pos - pv)
+        kcc_hi.append(kc.controller.pos + pv)
+
+    _ = world.for_each1[CharacterControllerComponent, _visit_kcc_step]()
 
     # 1b. Pairwise KCC-vs-KCC solid capsule separation with AABB broadphase pre-culling
-    var n_kcc = len(kcc_entities)
+    var n_kcc = len(kcc_active_ents)
     if n_kcc >= 2:
-        var kcc_lo = List[Vec3](capacity=n_kcc)
-        var kcc_hi = List[Vec3](capacity=n_kcc)
-        var kcc_valid = List[Bool](capacity=n_kcc)
         for i in range(n_kcc):
-            var kc_opt = world.get_ptr[CharacterControllerComponent](kcc_entities[i])
-            if kc_opt and kc_opt.value()[unsafe_offset=0].active and not kc_opt.value()[unsafe_offset=0].parkour_override:
-                ref kc = kc_opt.value()[unsafe_offset=0]
-                var ext = kc.controller.cfg.radius + kc.controller.cfg.half_height + Float32(0.05)
-                var pv = Vec3(ext, ext, ext)
-                kcc_lo.append(kc.controller.pos - pv)
-                kcc_hi.append(kc.controller.pos + pv)
-                kcc_valid.append(True)
-            else:
-                kcc_lo.append(Vec3())
-                kcc_hi.append(Vec3())
-                kcc_valid.append(False)
-        for i in range(n_kcc):
-            if not kcc_valid[i]:
-                continue
-            var ea = kcc_entities[i]
-            var ka_opt = world.get_ptr_mut[CharacterControllerComponent](ea)
-            if not ka_opt:
-                continue
-            ref ka = ka_opt.value()[unsafe_offset=0]
+            var ea = kcc_active_ents[i]
+            ref ka = Pointer[CharacterControllerComponent, MutAnyOrigin](unsafe_from_address=kcc_active_ptrs[i])[unsafe_offset=0]
             var alo = kcc_lo[i]
             var ahi = kcc_hi[i]
             for j in range(i + 1, n_kcc):
-                if not kcc_valid[j]:
-                    continue
                 var blo = kcc_lo[j]
                 var bhi = kcc_hi[j]
                 if ahi.x < blo.x or alo.x > bhi.x or ahi.y < blo.y or alo.y > bhi.y or ahi.z < blo.z or alo.z > bhi.z:
                     continue
-                var eb = kcc_entities[j]
-                var kb_opt = world.get_ptr_mut[CharacterControllerComponent](eb)
-                if not kb_opt:
-                    continue
-                ref kb = kb_opt.value()[unsafe_offset=0]
+                var eb = kcc_active_ents[j]
+                ref kb = Pointer[CharacterControllerComponent, MutAnyOrigin](unsafe_from_address=kcc_active_ptrs[j])[unsafe_offset=0]
                 var before_a = ka.controller.pos
                 var before_b = kb.controller.pos
                 if resolve_kcc_pair(ka.controller, kb.controller):
@@ -3697,17 +3647,12 @@ def _sys_physics_fixed_step(
                     _write_world_pose_to_local(world, eb, kb.controller.pos, rot_b)
 
     # 1c. Sync KCC trigger proxies to post-separation world positions
-    for i in range(n_kcc):
-        var e = kcc_entities[i]
-        var kc_opt = world.get_ptr_mut[CharacterControllerComponent](e)
-        if not kc_opt:
-            continue
-        ref kc = kc_opt.value()[unsafe_offset=0]
-        if not kc.active or kc.parkour_override:
-            continue
-        var new_pos = kc.controller.pos
-        if sync_opt:
-            ref sync = sync_opt.value()[unsafe_offset=0]
+    if sync_opt and n_kcc > 0:
+        ref sync = sync_opt.value()[unsafe_offset=0]
+        for i in range(n_kcc):
+            var e = kcc_active_ents[i]
+            ref kc = Pointer[CharacterControllerComponent, MutAnyOrigin](unsafe_from_address=kcc_active_ptrs[i])[unsafe_offset=0]
+            var new_pos = kc.controller.pos
             var pid = sync.find_kcc_proxy(e)
             if pid < 0 or physics.find_kcc_proxy_slot(pid) < 0:
                 pid = physics.find_kcc_proxy_by_owner(e.to_bits())
@@ -3733,122 +3678,114 @@ def _sys_physics_fixed_step(
                 kc.active,
             )
 
-    # 2. Push controls for Vehicles, Aero6Dof, and Cloth wind
-    var veh_mask = world.bit_for[VehicleComponent]()
-    var veh_entities = world.query_entities(veh_mask)
-    for i in range(len(veh_entities)):
-        var vc_opt = world.get_ptr[VehicleComponent](veh_entities[i])
-        if vc_opt and vc_opt.value()[unsafe_offset=0].vehicle_slot >= 0:
-            ref vc = vc_opt.value()[unsafe_offset=0]
+    # 2. Push controls for Vehicles, Aero6Dof, and Cloth wind (zero-alloc for_each1, #019)
+    def _visit_veh_ctrl(_e: Entity, vc_ptr: Pointer[VehicleComponent, MutAnyOrigin]) capturing:
+        ref vc = vc_ptr[unsafe_offset=0]
+        if vc.vehicle_slot >= 0:
             physics.set_vehicle_controls(vc.vehicle_slot, vc.throttle, vc.brake, vc.steer)
 
-    var aero_mask = world.bit_for[Aero6DofComponent]()
-    var aero_entities = world.query_entities(aero_mask)
-    for i in range(len(aero_entities)):
-        var ac_opt = world.get_ptr[Aero6DofComponent](aero_entities[i])
-        if ac_opt and ac_opt.value()[unsafe_offset=0].aero_slot >= 0:
-            ref ac = ac_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[VehicleComponent, _visit_veh_ctrl](read_only=True)
+
+    def _visit_aero_ctrl(_e: Entity, ac_ptr: Pointer[Aero6DofComponent, MutAnyOrigin]) capturing:
+        ref ac = ac_ptr[unsafe_offset=0]
+        if ac.aero_slot >= 0:
             physics.set_aero_config(ac.aero_slot, ac.config)
             physics.set_aero_controls(ac.aero_slot, ac.controls)
 
-    var cloth_mask = world.bit_for[ClothMeshComponent]()
-    var cloth_entities = world.query_entities(cloth_mask)
-    for i in range(len(cloth_entities)):
-        var cc_opt = world.get_ptr[ClothMeshComponent](cloth_entities[i])
-        if cc_opt and cc_opt.value()[unsafe_offset=0].cloth_slot >= 0:
-            ref cc = cc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[Aero6DofComponent, _visit_aero_ctrl](read_only=True)
+
+    def _visit_cloth_ctrl(_e: Entity, cc_ptr: Pointer[ClothMeshComponent, MutAnyOrigin]) capturing:
+        ref cc = cc_ptr[unsafe_offset=0]
+        if cc.cloth_slot >= 0:
             var n_p = cc.mesh.count()
             if n_p > 0:
                 var wind_list = List[Vec3](length=n_p, fill=cc.wind)
                 physics.set_xpbd_mesh_wind(cc.cloth_slot, wind_list)
 
-    var rope_mask = world.bit_for[RopeChainComponent]()
-    var rope_entities = world.query_entities(rope_mask)
-    for i in range(len(rope_entities)):
-        var rc_opt = world.get_ptr[RopeChainComponent](rope_entities[i])
-        if rc_opt and rc_opt.value()[unsafe_offset=0].chain_slot >= 0:
-            ref rc = rc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[ClothMeshComponent, _visit_cloth_ctrl](read_only=True)
+
+    def _visit_rope_ctrl(_e: Entity, rc_ptr: Pointer[RopeChainComponent, MutAnyOrigin]) capturing:
+        ref rc = rc_ptr[unsafe_offset=0]
+        if rc.chain_slot >= 0:
             var n_p = rc.chain.count()
             if n_p > 0:
                 var wind_list = List[Vec3](length=n_p, fill=rc.wind)
                 physics.set_xpbd_chain_wind(rc.chain_slot, wind_list)
 
+    _ = world.for_each1[RopeChainComponent, _visit_rope_ctrl](read_only=True)
+
     # 2b. Flush PhysicsSlotCommandQueue & component-side edits (`slice_segment`, `reel`, wind, dirty_push)
-    var tcloth_entities = world.query_entities(world.bit_for[TearableClothComponent]())
-    for i in range(len(tcloth_entities)):
-        var tc_opt = world.get_ptr_mut[TearableClothComponent](tcloth_entities[i])
-        if tc_opt:
-            ref tc = tc_opt.value()[unsafe_offset=0]
-            var slot = tc.cloth_slot
-            if slot >= 0 and slot < len(physics.tear_cloths):
-                # Detect direct component-side topological/anchor/attachment mutations (e.g. direct `tc.cloth.slice_segment`)
-                if (
-                    tc.dirty_push
-                    or tc.cloth.torn_edge_count > physics.tear_cloths[slot].torn_edge_count
-                    or len(tc.cloth.position) != len(physics.tear_cloths[slot].position)
-                    or len(tc.cloth.anchors) != len(physics.tear_cloths[slot].anchors)
-                    or len(tc.cloth.rigid_attachments) != len(physics.tear_cloths[slot].rigid_attachments)
-                ):
-                    physics.tear_cloths[slot] = tc.cloth.copy()
-                    tc.dirty_push = False
-                if tc.wind.length_squared() > Float32(1.0e-8):
-                    physics.tear_cloths[slot].apply_wind_impulse(tc.wind, dt)
-                for ci in range(len(tc.pending_cmds)):
-                    var cmd = tc.pending_cmds[ci]
-                    cmd.slot = slot
-                    _ = _apply_softbody_slot_cmd(physics, cmd, dt)
-                tc.pending_cmds.clear()
+    def _visit_tcloth_ctrl(_e: Entity, tc_ptr: Pointer[TearableClothComponent, MutAnyOrigin]) capturing:
+        ref tc = tc_ptr[unsafe_offset=0]
+        var slot = tc.cloth_slot
+        if slot >= 0 and slot < len(physics.tear_cloths):
+            if (
+                tc.dirty_push
+                or tc.cloth.torn_edge_count > physics.tear_cloths[slot].torn_edge_count
+                or len(tc.cloth.position) != len(physics.tear_cloths[slot].position)
+                or len(tc.cloth.anchors) != len(physics.tear_cloths[slot].anchors)
+                or len(tc.cloth.rigid_attachments) != len(physics.tear_cloths[slot].rigid_attachments)
+            ):
+                physics.tear_cloths[slot] = tc.cloth.copy()
+                tc.dirty_push = False
+            if tc.wind.length_squared() > Float32(1.0e-8):
+                physics.tear_cloths[slot].apply_wind_impulse(tc.wind, dt)
+            for ci in range(len(tc.pending_cmds)):
+                var cmd = tc.pending_cmds[ci]
+                cmd.slot = slot
+                _ = _apply_softbody_slot_cmd(physics, cmd, dt)
+            tc.pending_cmds.clear()
 
-    var trope_entities = world.query_entities(world.bit_for[TearableRopeComponent]())
-    for i in range(len(trope_entities)):
-        var tr_opt = world.get_ptr_mut[TearableRopeComponent](trope_entities[i])
-        if tr_opt:
-            ref tr = tr_opt.value()[unsafe_offset=0]
-            var slot = tr.rope_slot
-            if slot >= 0 and slot < len(physics.tear_ropes):
-                var rest_changed = False
-                if len(tr.rope.edges) == len(physics.tear_ropes[slot].edges) and len(tr.rope.edges) > 0:
-                    if abs(tr.rope.edges[0].rest - physics.tear_ropes[slot].edges[0].rest) > Float32(1.0e-5):
-                        rest_changed = True
-                if (
-                    tr.dirty_push
-                    or rest_changed
-                    or tr.rope.torn_segment_count > physics.tear_ropes[slot].torn_segment_count
-                    or len(tr.rope.position) != len(physics.tear_ropes[slot].position)
-                    or len(tr.rope.anchors) != len(physics.tear_ropes[slot].anchors)
-                    or len(tr.rope.rigid_attachments) != len(physics.tear_ropes[slot].rigid_attachments)
-                ):
-                    physics.tear_ropes[slot] = tr.rope.copy()
-                    tr.dirty_push = False
-                if tr.wind.length_squared() > Float32(1.0e-8):
-                    _ = _apply_softbody_slot_cmd(
-                        physics, SoftBodySlotCmd(SOFTBODY_CMD_ROPE_WIND, slot, tr.wind, Vec3(), dt, Float32(0.0)), dt
-                    )
-                for ci in range(len(tr.pending_cmds)):
-                    var cmd = tr.pending_cmds[ci]
-                    cmd.slot = slot
-                    _ = _apply_softbody_slot_cmd(physics, cmd, dt)
-                tr.pending_cmds.clear()
+    _ = world.for_each1[TearableClothComponent, _visit_tcloth_ctrl]()
 
-    var tet_entities = world.query_entities(world.bit_for[TetSoftBodyComponent]())
-    for i in range(len(tet_entities)):
-        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](tet_entities[i])
-        if tt_opt:
-            ref tt = tt_opt.value()[unsafe_offset=0]
-            var slot = tt.tet_slot
-            if slot >= 0 and slot < len(physics.tet_meshes):
-                if (
-                    tt.dirty_push
-                    or tt.tet_mesh.torn_tets > physics.tet_meshes[slot].torn_tets
-                    or len(tt.tet_mesh.attachments) != len(physics.tet_meshes[slot].attachments)
-                ):
-                    physics.tet_meshes[slot] = tt.tet_mesh.copy()
-                    tt.dirty_push = False
-                for ci in range(len(tt.pending_cmds)):
-                    var cmd = tt.pending_cmds[ci]
-                    cmd.slot = slot
-                    _ = _apply_softbody_slot_cmd(physics, cmd, dt)
-                tt.pending_cmds.clear()
+    def _visit_trope_ctrl(_e: Entity, tr_ptr: Pointer[TearableRopeComponent, MutAnyOrigin]) capturing:
+        ref tr = tr_ptr[unsafe_offset=0]
+        var slot = tr.rope_slot
+        if slot >= 0 and slot < len(physics.tear_ropes):
+            var rest_changed = False
+            if len(tr.rope.edges) == len(physics.tear_ropes[slot].edges) and len(tr.rope.edges) > 0:
+                if abs(tr.rope.edges[0].rest - physics.tear_ropes[slot].edges[0].rest) > Float32(1.0e-5):
+                    rest_changed = True
+            if (
+                tr.dirty_push
+                or rest_changed
+                or tr.rope.torn_segment_count > physics.tear_ropes[slot].torn_segment_count
+                or len(tr.rope.position) != len(physics.tear_ropes[slot].position)
+                or len(tr.rope.anchors) != len(physics.tear_ropes[slot].anchors)
+                or len(tr.rope.rigid_attachments) != len(physics.tear_ropes[slot].rigid_attachments)
+            ):
+                physics.tear_ropes[slot] = tr.rope.copy()
+                tr.dirty_push = False
+            if tr.wind.length_squared() > Float32(1.0e-8):
+                _ = _apply_softbody_slot_cmd(
+                    physics, SoftBodySlotCmd(SOFTBODY_CMD_ROPE_WIND, slot, tr.wind, Vec3(), dt, Float32(0.0)), dt
+                )
+            for ci in range(len(tr.pending_cmds)):
+                var cmd = tr.pending_cmds[ci]
+                cmd.slot = slot
+                _ = _apply_softbody_slot_cmd(physics, cmd, dt)
+            tr.pending_cmds.clear()
+
+    _ = world.for_each1[TearableRopeComponent, _visit_trope_ctrl]()
+
+    def _visit_tet_ctrl(_e: Entity, tt_ptr: Pointer[TetSoftBodyComponent, MutAnyOrigin]) capturing:
+        ref tt = tt_ptr[unsafe_offset=0]
+        var slot = tt.tet_slot
+        if slot >= 0 and slot < len(physics.tet_meshes):
+            if (
+                tt.dirty_push
+                or tt.tet_mesh.torn_tets > physics.tet_meshes[slot].torn_tets
+                or len(tt.tet_mesh.attachments) != len(physics.tet_meshes[slot].attachments)
+            ):
+                physics.tet_meshes[slot] = tt.tet_mesh.copy()
+                tt.dirty_push = False
+            for ci in range(len(tt.pending_cmds)):
+                var cmd = tt.pending_cmds[ci]
+                cmd.slot = slot
+                _ = _apply_softbody_slot_cmd(physics, cmd, dt)
+            tt.pending_cmds.clear()
+
+    _ = world.for_each1[TetSoftBodyComponent, _visit_tet_ctrl]()
 
     var cmdq_opt = resources.get_ptr_mut[PhysicsSlotCommandQueue]()
     if cmdq_opt:
@@ -3861,87 +3798,83 @@ def _sys_physics_fixed_step(
     # 3. Step PhysicsWorld (with JobPool acceleration)
     physics.step(dt, Int(pool_ptr))
 
-    # 4. Sync solved poses & velocities back to ECS components & LocalTransform
-
-    var rb_mask = world.bit_for[RigidBodyComponent]()
-    var rb_entities = world.query_entities(rb_mask)
-    for i in range(len(rb_entities)):
-        var e = rb_entities[i]
-        var rb_opt = world.get_ptr_mut[RigidBodyComponent](e)
-        if not rb_opt:
-            continue
-        ref rb = rb_opt.value()[unsafe_offset=0]
+    # 4. Sync solved poses & velocities back to ECS components & LocalTransform (zero-alloc for_each1, #019)
+    def _visit_rb_wb(e: Entity, rb_ptr: Pointer[RigidBodyComponent, MutAnyOrigin]) capturing:
+        ref rb = rb_ptr[unsafe_offset=0]
         if rb.body_id < 0:
-            continue
+            return
         var slot = physics.find_slot_by_id(rb.body_id)
         if slot < 0:
-            continue
+            return
         ref b = physics.bodies[slot]
         rb.linear_vel = b.linear_vel
         rb.angular_vel = b.angular_vel
         if rb.motion_mode == BODY_MOTION_DYNAMIC or rb.motion_mode == BODY_MOTION_KINEMATIC:
+            ref w_ro = world_ptr[unsafe_offset=0]
             var col_off = Vec3()
             var col_rot = Quat()
-            var col_opt = world.get_ptr[ColliderComponent](e)
+            var col_opt = w_ro.get_ptr[ColliderComponent](e)
             if col_opt:
                 col_off = col_opt.value()[unsafe_offset=0].local_offset
                 col_rot = col_opt.value()[unsafe_offset=0].local_rot
             var ent_rot = (b.rot * col_rot.conjugate()).normalized()
             var ent_pos = b.pos - ent_rot.rotate(col_off)
-            _write_world_pose_to_local(world, e, ent_pos, ent_rot)
+            _write_world_pose_to_local(w_ro, e, ent_pos, ent_rot)
             if sync_opt:
                 sync_opt.value()[unsafe_offset=0].record_body(e, rb.body_id, ent_pos, ent_rot)
 
-    for i in range(len(veh_entities)):
-        var e = veh_entities[i]
-        var vc_opt = world.get_ptr_mut[VehicleComponent](e)
-        if vc_opt and vc_opt.value()[unsafe_offset=0].vehicle_slot >= 0:
-            ref vc = vc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[RigidBodyComponent, _visit_rb_wb]()
+
+    def _visit_veh_wb(e: Entity, vc_ptr: Pointer[VehicleComponent, MutAnyOrigin]) capturing:
+        ref vc = vc_ptr[unsafe_offset=0]
+        if vc.vehicle_slot >= 0:
             vc.chassis = physics.vehicle_state(vc.vehicle_slot)
-            _write_world_pose_to_local(world, e, vc.chassis.pos, vc.chassis.rot)
+            _write_world_pose_to_local(world_ptr[unsafe_offset=0], e, vc.chassis.pos, vc.chassis.rot)
 
-    for i in range(len(aero_entities)):
-        var e = aero_entities[i]
-        var ac_opt = world.get_ptr_mut[Aero6DofComponent](e)
-        if ac_opt and ac_opt.value()[unsafe_offset=0].aero_slot >= 0:
-            ref ac = ac_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[VehicleComponent, _visit_veh_wb]()
+
+    def _visit_aero_wb(e: Entity, ac_ptr: Pointer[Aero6DofComponent, MutAnyOrigin]) capturing:
+        ref ac = ac_ptr[unsafe_offset=0]
+        if ac.aero_slot >= 0:
             ac.state = physics.aero_state(ac.aero_slot)
-            _write_world_pose_to_local(world, e, ac.state.pos, ac.state.rot)
+            _write_world_pose_to_local(world_ptr[unsafe_offset=0], e, ac.state.pos, ac.state.rot)
 
-    for i in range(len(cloth_entities)):
-        var e = cloth_entities[i]
-        var cc_opt = world.get_ptr_mut[ClothMeshComponent](e)
-        if cc_opt and cc_opt.value()[unsafe_offset=0].cloth_slot >= 0:
-            ref cc = cc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[Aero6DofComponent, _visit_aero_wb]()
+
+    def _visit_cloth_wb(_e: Entity, cc_ptr: Pointer[ClothMeshComponent, MutAnyOrigin]) capturing:
+        ref cc = cc_ptr[unsafe_offset=0]
+        if cc.cloth_slot >= 0:
             cc.mesh = physics.cloth_mesh(cc.cloth_slot)
 
-    for i in range(len(rope_entities)):
-        var e = rope_entities[i]
-        var rc_opt = world.get_ptr_mut[RopeChainComponent](e)
-        if rc_opt and rc_opt.value()[unsafe_offset=0].chain_slot >= 0:
-            ref rc = rc_opt.value()[unsafe_offset=0]
+    _ = world.for_each1[ClothMeshComponent, _visit_cloth_wb]()
+
+    def _visit_rope_wb(_e: Entity, rc_ptr: Pointer[RopeChainComponent, MutAnyOrigin]) capturing:
+        ref rc = rc_ptr[unsafe_offset=0]
+        if rc.chain_slot >= 0:
             rc.chain = physics.cloth_chain(rc.chain_slot)
 
-    for i in range(len(tcloth_entities)):
-        var tc_opt = world.get_ptr_mut[TearableClothComponent](tcloth_entities[i])
-        if tc_opt:
-            ref tc = tc_opt.value()[unsafe_offset=0]
-            if tc.cloth_slot >= 0 and tc.cloth_slot < len(physics.tear_cloths):
-                _sync_cloth_from_world_inplace(tc.cloth, physics.tear_cloths[tc.cloth_slot])
+    _ = world.for_each1[RopeChainComponent, _visit_rope_wb]()
 
-    for i in range(len(trope_entities)):
-        var tr_opt = world.get_ptr_mut[TearableRopeComponent](trope_entities[i])
-        if tr_opt:
-            ref tr = tr_opt.value()[unsafe_offset=0]
-            if tr.rope_slot >= 0 and tr.rope_slot < len(physics.tear_ropes):
-                _sync_rope_from_world_inplace(tr.rope, physics.tear_ropes[tr.rope_slot])
+    def _visit_tcloth_wb(_e: Entity, tc_ptr: Pointer[TearableClothComponent, MutAnyOrigin]) capturing:
+        ref tc = tc_ptr[unsafe_offset=0]
+        if tc.cloth_slot >= 0 and tc.cloth_slot < len(physics.tear_cloths):
+            _sync_cloth_from_world_inplace(tc.cloth, physics.tear_cloths[tc.cloth_slot])
 
-    for i in range(len(tet_entities)):
-        var tt_opt = world.get_ptr_mut[TetSoftBodyComponent](tet_entities[i])
-        if tt_opt:
-            ref tt = tt_opt.value()[unsafe_offset=0]
-            if tt.tet_slot >= 0 and tt.tet_slot < len(physics.tet_meshes):
-                _sync_tet_from_world_inplace(tt.tet_mesh, physics.tet_meshes[tt.tet_slot])
+    _ = world.for_each1[TearableClothComponent, _visit_tcloth_wb]()
+
+    def _visit_trope_wb(_e: Entity, tr_ptr: Pointer[TearableRopeComponent, MutAnyOrigin]) capturing:
+        ref tr = tr_ptr[unsafe_offset=0]
+        if tr.rope_slot >= 0 and tr.rope_slot < len(physics.tear_ropes):
+            _sync_rope_from_world_inplace(tr.rope, physics.tear_ropes[tr.rope_slot])
+
+    _ = world.for_each1[TearableRopeComponent, _visit_trope_wb]()
+
+    def _visit_tet_wb(_e: Entity, tt_ptr: Pointer[TetSoftBodyComponent, MutAnyOrigin]) capturing:
+        ref tt = tt_ptr[unsafe_offset=0]
+        if tt.tet_slot >= 0 and tt.tet_slot < len(physics.tet_meshes):
+            _sync_tet_from_world_inplace(tt.tet_mesh, physics.tet_meshes[tt.tet_slot])
+
+    _ = world.for_each1[TetSoftBodyComponent, _visit_tet_wb]()
 
     # 5. Drain PhysicsEvents & TriggerEvents into ECS Events buffers
     var pev_opt = resources.get_ptr_mut[PhysicsEventsResource]()
@@ -4011,9 +3944,13 @@ def _sys_physics_destruction(
     ref dq = dq_opt.value()[unsafe_offset=0]
     var sync_opt = resources.get_ptr_mut[PhysicsSyncStateResource]()
 
-    var dest_mask = world.bit_for[DestructibleComponent]()
-    var dest_entities = world.query_entities(dest_mask)
-    if len(dest_entities) == 0:
+    var has_dest = False
+
+    def _check_dest(_e: Entity, _dc_ptr: Pointer[DestructibleComponent, MutAnyOrigin]) capturing:
+        has_dest = True
+
+    _ = world.for_each1[DestructibleComponent, _check_dest](read_only=True)
+    if not has_dest:
         dq.pending_blasts.clear()
         return
 
@@ -4036,6 +3973,14 @@ def _sys_physics_destruction(
 
     if len(dq.pending_blasts) == 0:
         return
+
+    # Collect destructible entities only when blasts are actually pending (structural shard spawns follow)
+    var dest_entities = List[Entity]()
+
+    def _collect_dest(e: Entity, _dc_ptr: Pointer[DestructibleComponent, MutAnyOrigin]) capturing:
+        dest_entities.append(e)
+
+    _ = world.for_each1[DestructibleComponent, _collect_dest](read_only=True)
 
     var blasts = dq.pending_blasts.copy()
     dq.pending_blasts.clear()

@@ -26,7 +26,9 @@ from flint.anim.geodesic_rig import (
     CONSTRAINT_HINGE_LIMIT,
     RigBoneSegment,
     RigConstraint,
-    bind_mesh_geodesic_voxel,
+    bind_mesh_geodesic_voxel_parallel,
+    extract_medial_skeleton_from_mesh,
+    fit_skeleton_to_mesh_interior,
     solve_rig_constraints,
 )
 from flint.anim.inertialize import InertializeScalar
@@ -35,9 +37,12 @@ from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh, NativeModel, NativeNode
+from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
-from flint.ml.unirig import UrSkeleton
-from flint.platform.os import read_bytes, write_file_durable
+from flint.ml.unirig import UrGenConfig, UrSkeleton
+from flint.ml.unirig_rig import UniRig, top_influences
+from flint.ml.unirig_skin import voxel_skin
+from flint.platform.os import file_size, read_bytes, write_file_durable
 from flint.physics.poly_inertia import compute_brep_inertia
 from flint.physics.rca_ccd import (
     xpbd_gear_couple,
@@ -74,6 +79,9 @@ struct RigPipeResult(Copyable, Movable):
     var constraints_solved: Int
     var voxel_res_used: Int
     var sparse_voxel_mode: Bool
+    var used_parallel_dijkstra: Bool
+    var interior_fitted_joints: Int
+    var autorig_mode: String
 
     def __init__(out self):
         self.ok = True
@@ -99,6 +107,9 @@ struct RigPipeResult(Copyable, Movable):
         self.constraints_solved = 0
         self.voxel_res_used = 0
         self.sparse_voxel_mode = False
+        self.used_parallel_dijkstra = False
+        self.interior_fitted_joints = 0
+        self.autorig_mode = ""
 
     def __init__(out self, *, copy: Self):
         self.ok = copy.ok
@@ -124,6 +135,9 @@ struct RigPipeResult(Copyable, Movable):
         self.constraints_solved = copy.constraints_solved
         self.voxel_res_used = copy.voxel_res_used
         self.sparse_voxel_mode = copy.sparse_voxel_mode
+        self.used_parallel_dijkstra = copy.used_parallel_dijkstra
+        self.interior_fitted_joints = copy.interior_fitted_joints
+        self.autorig_mode = copy.autorig_mode
 
 
 def rig_pipe_spec() -> String:
@@ -526,56 +540,131 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                 _ = lvl.add_box(Vec3(0.06, 0.0, -0.10), Vec3(0.30, 0.94, 0.10))
                 _ = lvl.add_box(Vec3(-0.30, 0.88, -0.12), Vec3(0.30, 1.48, 0.12))
                 active_mesh = lvl.build_mesh()
-            _build_template_skeleton(kind, bones, rig, res)
-            # Fit template skeleton to active_mesh AABB
-            var mvc = active_mesh.vertex_count()
-            if mvc > 0 and len(bones) > 0:
-                var mlo = Vec3(active_mesh.positions[0], active_mesh.positions[1], active_mesh.positions[2])
-                var mhi = mlo
-                for vi in range(1, mvc):
-                    var vp = Vec3(active_mesh.positions[vi * 3], active_mesh.positions[vi * 3 + 1], active_mesh.positions[vi * 3 + 2])
-                    mlo = Vec3(min(mlo.x, vp.x), min(mlo.y, vp.y), min(mlo.z, vp.z))
-                    mhi = Vec3(max(mhi.x, vp.x), max(mhi.y, vp.y), max(mhi.z, vp.z))
-                var blo = bones[0].head
-                var bhi = bones[0].tail
-                for bi in range(len(bones)):
-                    blo = Vec3(min(blo.x, min(bones[bi].head.x, bones[bi].tail.x)), min(blo.y, min(bones[bi].head.y, bones[bi].tail.y)), min(blo.z, min(bones[bi].head.z, bones[bi].tail.z)))
-                    bhi = Vec3(max(bhi.x, max(bones[bi].head.x, bones[bi].tail.x)), max(bhi.y, max(bones[bi].head.y, bones[bi].tail.y)), max(bhi.z, max(bones[bi].head.z, bones[bi].tail.z)))
-                var b_h = max(Float32(1.0e-3), bhi.y - blo.y)
-                var m_h = max(Float32(1.0e-3), mhi.y - mlo.y)
-                var sc = m_h / b_h
-                var b_cx = (blo.x + bhi.x) * Float32(0.5)
-                var b_cz = (blo.z + bhi.z) * Float32(0.5)
-                var m_cx = (mlo.x + mhi.x) * Float32(0.5)
-                var m_cz = (mlo.z + mhi.z) * Float32(0.5)
-                res.joints.clear()
-                for bi in range(len(bones)):
-                    bones[bi].head = Vec3(m_cx + (bones[bi].head.x - b_cx) * sc, mlo.y + (bones[bi].head.y - blo.y) * sc, m_cz + (bones[bi].head.z - b_cz) * sc)
-                    bones[bi].tail = Vec3(m_cx + (bones[bi].tail.x - b_cx) * sc, mlo.y + (bones[bi].tail.y - blo.y) * sc, m_cz + (bones[bi].tail.z - b_cz) * sc)
-                    bones[bi].radius = max(Float32(0.015), bones[bi].radius * sc)
-                    res.joints.append(bones[bi].head)
-                rig = FrigRigDef()
-            var bound = bind_mesh_geodesic_voxel(
-                active_mesh,
-                bones,
-                grid_resolution=grid_res,
-                falloff_power=Float32(3.5),
-                smooth_iterations=2,
-                compute_cor_pivots=True,
-            )
-            res.bound_mesh = bound.mesh.copy()
-            res.has_bound_mesh = True
-            res.bound_vertices = bound.bound_vertices
-            res.cor_computed = bound.cor_computed
-            res.voxel_res_used = bound.grid_resolution_used
-            res.sparse_voxel_mode = bound.sparse_mode
-            _compile_flrig_from_state(kind, bones, rig, constraints, res)
+
+            var pool = JobPool()
+            _ = pool.start(max(2, min(8, default_worker_count())))
+            var used_unirig_ml = False
+            if kind == "unirig" and len(toks) > 2 and file_size(toks[2] + "/encoder.onnx") > 0:
+                grid_res = _to_int(toks[3], 32) if len(toks) > 3 else 32
+                try:
+                    var ur = UniRig.load(toks[2], gpu=False)
+                    var ur_res = ur.rig(active_mesh.positions, active_mesh.indices, UrGenConfig.greedy())
+                    bones = ur_skeleton_to_bones(ur_res.skeleton)
+                    rig = ur_skeleton_to_flrig(ur_res.skeleton, "unirig")
+                    var bound_m = active_mesh.copy()
+                    var j4 = List[UInt16]()
+                    var w4 = List[Float32]()
+                    top_influences(ur_res.weights, max(1, ur_res.skeleton.num_bones()), j4, w4)
+                    bound_m.joints = j4^
+                    bound_m.weights = w4^
+                    res.bound_mesh = bound_m^
+                    res.has_bound_mesh = True
+                    res.bound_vertices = active_mesh.vertex_count()
+                    res.autorig_mode = "unirig_onnx"
+                    res.joints.clear()
+                    res.edges_a.clear()
+                    res.edges_b.clear()
+                    for bi in range(len(bones)):
+                        res.joints.append(bones[bi].head)
+                        if bones[bi].parent >= 0:
+                            res.edges_a.append(bones[bi].parent)
+                            res.edges_b.append(bi)
+                    used_unirig_ml = True
+                except:
+                    used_unirig_ml = False
+
+            if not used_unirig_ml:
+                if kind == "medial" or kind == "auto" or kind == "unirig":
+                    # Pure geometry-driven medial skeleton extracted directly from the mesh (#052)
+                    bones = extract_medial_skeleton_from_mesh(active_mesh, num_segments=6)
+                    res.joints.clear()
+                    res.edges_a.clear()
+                    res.edges_b.clear()
+                    for bi in range(len(bones)):
+                        res.joints.append(bones[bi].head)
+                        if bones[bi].parent >= 0:
+                            res.edges_a.append(bones[bi].parent)
+                            res.edges_b.append(bi)
+                    rig = FrigRigDef()
+                    res.interior_fitted_joints = len(bones) * 2
+                    res.autorig_mode = "medial_geodesic"
+                else:
+                    _build_template_skeleton(kind, bones, rig, res)
+                    # Fit template skeleton to active_mesh AABB, then refine joints to actual mesh interior via WindingBvh (#052)
+                    var mvc = active_mesh.vertex_count()
+                    if mvc > 0 and len(bones) > 0:
+                        var mlo = Vec3(active_mesh.positions[0], active_mesh.positions[1], active_mesh.positions[2])
+                        var mhi = mlo
+                        for vi in range(1, mvc):
+                            var vp = Vec3(active_mesh.positions[vi * 3], active_mesh.positions[vi * 3 + 1], active_mesh.positions[vi * 3 + 2])
+                            mlo = Vec3(min(mlo.x, vp.x), min(mlo.y, vp.y), min(mlo.z, vp.z))
+                            mhi = Vec3(max(mhi.x, vp.x), max(mhi.y, vp.y), max(mhi.z, vp.z))
+                        var blo = bones[0].head
+                        var bhi = bones[0].tail
+                        for bi in range(len(bones)):
+                            blo = Vec3(min(blo.x, min(bones[bi].head.x, bones[bi].tail.x)), min(blo.y, min(bones[bi].head.y, bones[bi].tail.y)), min(blo.z, min(bones[bi].head.z, bones[bi].tail.z)))
+                            bhi = Vec3(max(bhi.x, max(bones[bi].head.x, bones[bi].tail.x)), max(bhi.y, max(bones[bi].head.y, bones[bi].tail.y)), max(bhi.z, max(bones[bi].head.z, bones[bi].tail.z)))
+                        var b_h = max(Float32(1.0e-3), bhi.y - blo.y)
+                        var m_h = max(Float32(1.0e-3), mhi.y - mlo.y)
+                        var sc = m_h / b_h
+                        var b_cx = (blo.x + bhi.x) * Float32(0.5)
+                        var b_cz = (blo.z + bhi.z) * Float32(0.5)
+                        var m_cx = (mlo.x + mhi.x) * Float32(0.5)
+                        var m_cz = (mlo.z + mhi.z) * Float32(0.5)
+                        for bi in range(len(bones)):
+                            bones[bi].head = Vec3(m_cx + (bones[bi].head.x - b_cx) * sc, mlo.y + (bones[bi].head.y - blo.y) * sc, m_cz + (bones[bi].head.z - b_cz) * sc)
+                            bones[bi].tail = Vec3(m_cx + (bones[bi].tail.x - b_cx) * sc, mlo.y + (bones[bi].tail.y - blo.y) * sc, m_cz + (bones[bi].tail.z - b_cz) * sc)
+                            bones[bi].radius = max(Float32(0.015), bones[bi].radius * sc)
+                        res.interior_fitted_joints = fit_skeleton_to_mesh_interior(active_mesh, bones)
+                        res.joints.clear()
+                        for bi in range(len(bones)):
+                            res.joints.append(bones[bi].head)
+                        rig = FrigRigDef()
+                    res.autorig_mode = "interior_geodesic"
+
+                var bound = bind_mesh_geodesic_voxel_parallel(
+                    pool,
+                    active_mesh,
+                    bones,
+                    grid_resolution=grid_res,
+                    falloff_power=Float32(3.5),
+                    smooth_iterations=2,
+                    compute_cor_pivots=True,
+                )
+                # When `kind == "unirig"` without ONNX weights, refine top-4 fallback via UniRig voxel_skin prior
+                if kind == "unirig" and len(bones) > 0 and active_mesh.vertex_count() > 0:
+                    var j_flat = List[Float32](capacity=len(bones) * 3)
+                    for bi in range(len(bones)):
+                        var mid = (bones[bi].head + bones[bi].tail) * Float32(0.5)
+                        j_flat.append(mid.x)
+                        j_flat.append(mid.y)
+                        j_flat.append(mid.z)
+                    try:
+                        var vskin_w = voxel_skin(pool, active_mesh.positions, active_mesh.indices, j_flat, g=max(12, min(64, grid_res)))
+                        if len(vskin_w) == active_mesh.vertex_count() * len(bones):
+                            var j4 = List[UInt16]()
+                            var w4 = List[Float32]()
+                            top_influences(vskin_w, len(bones), j4, w4)
+                            bound.mesh.joints = j4^
+                            bound.mesh.weights = w4^
+                            res.autorig_mode = "unirig_voxel_skin"
+                    except:
+                        pass
+                res.bound_mesh = bound.mesh.copy()
+                res.has_bound_mesh = True
+                res.bound_vertices = bound.bound_vertices
+                res.cor_computed = bound.cor_computed
+                res.voxel_res_used = bound.grid_resolution_used
+                res.sparse_voxel_mode = bound.sparse_mode
+                res.used_parallel_dijkstra = bound.used_parallel_dijkstra
+                _compile_flrig_from_state(kind, bones, rig, constraints, res)
+            pool.stop()
             res.rig = rig.copy()
             res.flrig_bytes = save_flrig_bytes(res.rig)
             res.has_flrig = len(res.flrig_bytes) >= 16
             res.summary = (
-                "autorig(" + kind + ",joints=" + String(len(bones))
-                + ",verts=" + String(bound.bound_vertices) + ")"
+                "autorig(" + kind + ",mode=" + res.autorig_mode + ",joints=" + String(len(bones))
+                + ",verts=" + String(res.bound_vertices) + ")"
             )
 
         elif op == "bind_geodesic":
@@ -593,7 +682,10 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     bones = _bones_from_res_joints(res)
                 else:
                     _build_template_skeleton("humanoid", bones, rig, res)
-            var bound = bind_mesh_geodesic_voxel(
+            var pool = JobPool()
+            _ = pool.start(max(2, min(8, default_worker_count())))
+            var bound = bind_mesh_geodesic_voxel_parallel(
+                pool,
                 active_mesh,
                 bones,
                 grid_resolution=grid_res,
@@ -601,12 +693,14 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                 smooth_iterations=smooth_it,
                 compute_cor_pivots=True,
             )
+            pool.stop()
             res.bound_mesh = bound.mesh.copy()
             res.has_bound_mesh = True
             res.bound_vertices = bound.bound_vertices
             res.cor_computed = bound.cor_computed
             res.voxel_res_used = bound.grid_resolution_used
             res.sparse_voxel_mode = bound.sparse_mode
+            res.used_parallel_dijkstra = bound.used_parallel_dijkstra
             res.summary = (
                 "bind_geodesic(res=" + String(bound.grid_resolution_used)
                 + ",verts=" + String(bound.bound_vertices)

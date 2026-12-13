@@ -139,6 +139,7 @@ from flint.physics.narrowphase import (
 from flint.assets.json import parse_json
 from flint.physics.plugin import (
     CharacterControllerComponent,
+    ColliderComponent,
     DestructionQueueResource,
     PhysicsPlugin,
     RigidBodyComponent,
@@ -2283,6 +2284,92 @@ def test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo() raises:
     print("[PASS] v12-D Cutover: Entity EQS/Perception Reap (#086), Tear Bend Deactivation (#043), Parallel CCD (#039), Zero-Alloc Featherstone+Angular Recoil (#040), 6-DOF/Ball SHAC Adjoint+SysID (#045), Base-Area Sparse Nav+OffMesh Sync (#087) & Hybrid PPO Self-Play (#088)")
 
 
+def test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach() raises:
+    # 1. #054: BatchedArticulatedWorld.extract_obs_3dof delegates directly to self._fs.extract_obs_3dof(env)
+    var baw = BatchedArticulatedWorld(num_envs=4)
+    # Write a distinctive 3-DOF observation signature (including non-X Y/Z ball-joint angles at slots 13..107)
+    # into `baw._fs.obs` and verify `baw.extract_obs_3dof(1)` returns the exact 3-DOF Featherstone observation!
+    var base1 = 1 * GYM_V2_3DOF_OBS_DIM
+    assert_true(len(baw._fs.obs) >= base1 + GYM_V2_3DOF_OBS_DIM)
+    baw._fs.obs[base1 + 13] = Float32(0.11)  # joint 0 X
+    baw._fs.obs[base1 + 14] = Float32(-0.42) # joint 0 Y (previously always 0 in 1-DOF X-only stub!)
+    baw._fs.obs[base1 + 15] = Float32(0.73)  # joint 0 Z (previously always 0 in 1-DOF X-only stub!)
+    baw._fs.obs[base1 + 60] = Float32(-0.55) # angular vel Y
+    baw._fs.obs[base1 + 107] = Float32(0.88)
+    var obs_baw = baw.extract_obs_3dof(1)
+    var obs_fs = baw._fs.extract_obs_3dof(1)
+    assert_equal(len(obs_baw), GYM_V2_3DOF_OBS_DIM)
+    assert_true(abs(obs_baw[14] - Float32(-0.42)) < Float32(1.0e-6), "BatchedArticulatedWorld.extract_obs_3dof must expose real 3-DOF Y angle")
+    assert_true(abs(obs_baw[15] - Float32(0.73)) < Float32(1.0e-6), "BatchedArticulatedWorld.extract_obs_3dof must expose real 3-DOF Z angle")
+    for i in range(GYM_V2_3DOF_OBS_DIM):
+        assert_true(abs(obs_baw[i] - obs_fs[i]) < Float32(1.0e-6))
+
+    # 2. #088: VecPolicyTrainer._compute_gae bootstraps V(s_T) on horizon/time-limit truncation vs true terminal absorption
+    var tr = VecPolicyTrainer(obs_dim=4, act_dim=2, hid_dim=8, seed=UInt32(13))
+    tr.gamma = Float32(0.9)
+    tr.gae_lambda = Float32(0.95)
+    # 1 env, 3 steps: r = [1, 1, 1], V = [0.5, 0.5, 0.5], last_vals = [10.0]
+    var rew: List[Float32] = [Float32(1.0), Float32(1.0), Float32(1.0)]
+    var val: List[Float32] = [Float32(0.5), Float32(0.5), Float32(0.5)]
+    var last_v: List[Float32] = [Float32(10.0)]
+    # Case A: horizon cutoff (not done at t=2) -> must bootstrap gamma * 10.0 = +9.0 into step 2!
+    var done_cut: List[Bool] = [False, False, False]
+    var trunc_none: List[Bool] = [False, False, False]
+    var boot_none: List[Float32] = [Float32(0.0), Float32(0.0), Float32(0.0)]
+    var adv_cut = List[Float32](length=3, fill=Float32(0.0))
+    var ret_cut = List[Float32](length=3, fill=Float32(0.0))
+    _ = tr._compute_gae(rew, val, done_cut, 3, 1, adv_cut, ret_cut, last_v, trunc_none, boot_none)
+    # delta_2 = 1.0 + 0.9 * 10.0 - 0.5 = 9.5; unnormalized return_2 = 9.5 + 0.5 = 10.0 (adv is z-normalized)
+    assert_true(abs(ret_cut[2] - Float32(10.0)) < Float32(1.0e-4), "Horizon cutoff must bootstrap V(s_T) from last_vals")
+
+    # Case B: true terminal absorption at t=1 (done=True, trunc=False) -> zero bootstrap at t=1!
+    var done_term: List[Bool] = [False, True, False]
+    var adv_term = List[Float32](length=3, fill=Float32(0.0))
+    var ret_term = List[Float32](length=3, fill=Float32(0.0))
+    _ = tr._compute_gae(rew, val, done_term, 3, 1, adv_term, ret_term, last_v, trunc_none, boot_none)
+    # delta_1 = 1.0 + 0.0 - 0.5 = 0.5; return_1 = 0.5 + 0.5 = 1.0 (no bootstrap from V(s_2) or boot_val)
+    assert_true(abs(ret_term[1] - Float32(1.0)) < Float32(1.0e-4), "True terminal absorption must NOT bootstrap next value")
+
+    # Case C: mid-rollout time-limit truncation at t=1 (done=True, trunc=True, boot_val=8.0)
+    # Must bootstrap gamma * 8.0 = 7.2 into step 1 while breaking GAE carry across episode boundary!
+    var trunc_mid: List[Bool] = [False, True, False]
+    var boot_mid: List[Float32] = [Float32(0.0), Float32(8.0), Float32(0.0)]
+    var adv_trunc = List[Float32](length=3, fill=Float32(0.0))
+    var ret_trunc = List[Float32](length=3, fill=Float32(0.0))
+    _ = tr._compute_gae(rew, val, done_term, 3, 1, adv_trunc, ret_trunc, last_v, trunc_mid, boot_mid)
+    # delta_1 = 1.0 + 0.9 * 8.0 - 0.5 = 7.7; return_1 = 7.7 + 0.5 = 8.2 (carry from t=2 is masked to 0!)
+    assert_true(abs(ret_trunc[1] - Float32(8.2)) < Float32(1.0e-4), "Time-limit truncation must bootstrap V(s_T) while breaking GAE carry")
+    assert_true(ret_trunc[1] > ret_term[1] + Float32(7.0))
+
+    # Verify VecAgentEnv.step_batch populates terminateds, truncateds & final_obs
+    var venv13 = VecAgentEnv[BigOWarehouseEnv](BigOWarehouseEnv(), num_envs=4, base_seed=UInt64(1300))
+    _ = venv13.reset_all(UInt64(1300))
+    var acts13 = List[Int](length=4, fill=0)
+    var b13 = venv13.step_batch(acts13)
+    assert_equal(len(b13.terminateds), 4)
+    assert_equal(len(b13.truncateds), 4)
+    assert_equal(len(b13.final_obs), 4 * venv13.obs_dim)
+
+    # 3. #019: PhysicsPlugin & NavPlugin zero-alloc for_each1/2 ECS stepping end-to-end
+    var app13 = EngineApp(AppConfig(worker_threads=0))
+    app13.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    PhysicsPlugin().build(app13)
+    NavPlugin().build(app13)
+    var e_floor = app13.world.spawn()
+    _ = app13.world.insert[LocalTransform](e_floor, LocalTransform(Vec3(0.0, -0.5, 0.0)))
+    _ = app13.world.insert[ColliderComponent](e_floor, ColliderComponent.box(Vec3(10.0, 0.5, 10.0)))
+    var e_box = app13.world.spawn()
+    _ = app13.world.insert[LocalTransform](e_box, LocalTransform(Vec3(0.0, 2.5, 0.0)))
+    _ = app13.world.insert[RigidBodyComponent](e_box, RigidBodyComponent.dynamic(Float32(2.0)))
+    _ = app13.world.insert[ColliderComponent](e_box, ColliderComponent.box(Vec3(0.4, 0.4, 0.4)))
+    for _ in range(5):
+        app13.step_one_frame(Float32(1.0 / 60.0))
+    var box_lt = app13.world.get_ptr[LocalTransform](e_box).value()
+    assert_true(box_lt[].translation.y < Float32(2.5), "PhysicsPlugin for_each1 must step dynamic rigid bodies under gravity")
+    app13.shutdown()
+    print("[PASS] v13-D Cutover: 3-DOF Featherstone Obs Delegation (#054), Truncation GAE Bootstrapping (#088) & Physics/Nav ECS for_each (#019)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -2300,4 +2387,5 @@ def main() raises:
     test_v10_cutover_featherstone_gpu_shac_cloth_ai()
     test_v11_cutover_ccd_featherstone_3dof_eqs_nav_arena()
     test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (16/16)")
+    test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (17/17)")

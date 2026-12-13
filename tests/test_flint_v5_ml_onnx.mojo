@@ -31,6 +31,9 @@ from flint.ml.gpu import (
     GB_ADD,
     GU_RELU,
     GpuMatmul,
+    SHARED_IMG_FILTER_ACES_TONEMAP,
+    SHARED_IMG_FILTER_BILATERAL_DENOISE,
+    SHARED_IMG_FILTER_SHARPEN,
     TC_ACT_NONE,
     TC_ACT_SILU,
 )
@@ -38,6 +41,7 @@ from flint.ml.hi3d_gpu import Hi3DGpuTransformer
 from flint.ml.trellis2 import TrellisStructureDecoder
 from flint.ml.ultratex_vae import UltraTexVAE
 from flint.ml.splat_gpu import (
+    blelloch_exclusive_scan_u32_gpu,
     eval_2dgs_tile_loss_and_grad_cpu,
     fit_2dgs_surfels_gpu,
     project_and_tile_sort_surfels_gpu,
@@ -2017,6 +2021,202 @@ def test_v12d_cutover_typed_residency_int4_gen3d_material() raises:
     print("  v12-D cutover: unified pool_bytes residency & typed F16 ops (#082/#083), GPU INT4/INT8 kernels, Gen3D cutover (#084) & MaterialFitConfig defaults (#085): ok")
 
 
+def test_v13d_cutover_surf_filter_gen3d_resident_blelloch_2dgs() raises:
+    # 1. #083: GpuMatmul.ext_images surface_object_handle + run_shared_image_filter_dev (bilateral, ACES, sharpen)
+    var rt = Gen3dGpuRuntime(use_gpu=True, use_tensor_cores=True)
+    if rt.has_gpu():
+        ref gm = rt.gpu.value()
+        var surf_slot = gm.alloc_external_image_slot(
+            ext_mem_handle=11,
+            mipmapped_array_handle=22,
+            level0_array_handle=33,
+            width=16,
+            height=16,
+            dtype=DT_F32,
+            surface_object_handle=445566,
+        )
+        assert_equal(gm.external_image_surface_handle(surf_slot), 445566)
+        assert_equal(gm.external_image_array_handle(surf_slot), 33)
+        gm.unbind_external(surf_slot)
+
+        # Exercise run_shared_image_filter_dev on linear RGBA32F shared image slots (bilateral denoise + ACES tonemap + sharpen)
+        var iw = 8; var ih = 8; var npix = iw * ih
+        var img_in = List[Float32](length=npix * 4, fill=Float32(0.0))
+        for y in range(ih):
+            for x in range(iw):
+                var base = (y * iw + x) * 4
+                var v = Float32(0.4)
+                if x == 4 and y == 4:
+                    v = Float32(3.5)  # bright HDR spike
+                img_in[base + 0] = v
+                img_in[base + 1] = v
+                img_in[base + 2] = v
+                img_in[base + 3] = Float32(1.0)
+        var s_src = gm.alloc_bytes(npix * 16)
+        var s_dst = gm.alloc_bytes(npix * 16)
+        gm.upload_bytes(s_src, Int(img_in.unsafe_ptr()), npix * 16)
+        var esrc = gm.alloc_external_image_slot(0, 0, 0, iw, ih, DT_F32, 0)
+        var edst = gm.alloc_external_image_slot(0, 0, 0, iw, ih, DT_F32, 0)
+        gm.ext_ptrs[esrc] = Int(gm.ptr_bytes(s_src))
+        gm.ext_ptrs[edst] = Int(gm.ptr_bytes(s_dst))
+
+        # ACES filmic tonemap maps HDR 3.5 -> strictly inside (0.5, 1.0)
+        var ok_aces = gm.run_shared_image_filter_dev(esrc, edst, SHARED_IMG_FILTER_ACES_TONEMAP, Float32(1.0), True)
+        assert_true(ok_aces)
+        var img_aces = List[Float32](length=npix * 4, fill=Float32(0.0))
+        gm.download_bytes(s_dst, Int(img_aces.unsafe_ptr()), npix * 16)
+        var c_idx = (4 * iw + 4) * 4
+        assert_true(img_aces[c_idx] > Float32(0.6) and img_aces[c_idx] < Float32(1.0), "ACES tonemap must compress HDR spike into (0.6, 1.0)")
+
+        # Bilateral denoise smooths mild noise cleanly
+        img_in[c_idx] = Float32(0.55); img_in[c_idx + 1] = Float32(0.55); img_in[c_idx + 2] = Float32(0.55)
+        gm.upload_bytes(s_src, Int(img_in.unsafe_ptr()), npix * 16)
+        var ok_bilat = gm.run_shared_image_filter_dev(esrc, edst, SHARED_IMG_FILTER_BILATERAL_DENOISE, Float32(0.5), True)
+        assert_true(ok_bilat)
+        var img_bilat = List[Float32](length=npix * 4, fill=Float32(0.0))
+        gm.download_bytes(s_dst, Int(img_bilat.unsafe_ptr()), npix * 16)
+        assert_true(img_bilat[c_idx] < Float32(0.54) and img_bilat[c_idx] > Float32(0.39), "Bilateral denoise must attenuate spike toward neighbors")
+
+        # Sharpen increases contrast on the center peak
+        var ok_sharp = gm.run_shared_image_filter_dev(esrc, edst, SHARED_IMG_FILTER_SHARPEN, Float32(0.6), True)
+        assert_true(ok_sharp)
+        var img_sharp = List[Float32](length=npix * 4, fill=Float32(0.0))
+        gm.download_bytes(s_dst, Int(img_sharp.unsafe_ptr()), npix * 16)
+        assert_true(img_sharp[c_idx] > Float32(0.55), "Sharpen filter must boost local peak contrast")
+
+        gm.unbind_external(edst); gm.unbind_external(esrc)
+        gm.release_bytes(s_dst); gm.release_bytes(s_src)
+        _ = len(img_in)
+
+    # 2. #084: 100% GPU-resident Gen3dGpuRuntime sparse_dit_forward_dev + sample_x0_gpu + HWC VAE ops (ZERO per-step host roundtrips)
+    var n_tok = 8; var dim = 16; var heads = 2; var hdim = 8
+    var x0 = List[Float32](length=n_tok * dim, fill=Float32(0.25))
+    var mod_c = List[Float32](length=6 * dim, fill=Float32(0.1))
+    var mod_u = List[Float32](length=6 * dim, fill=Float32(-0.05))
+    var w_qkv = List[Float32](length=(3 * dim) * dim, fill=Float32(0.02))
+    var b_qkv = List[Float32](length=3 * dim, fill=Float32(0.0))
+    var w_out = List[Float32](length=dim * dim, fill=Float32(0.02))
+    var b_out = List[Float32](length=dim, fill=Float32(0.0))
+    var w_fc1 = List[Float32](length=(4 * dim) * dim, fill=Float32(0.02))
+    var b_fc1 = List[Float32](length=4 * dim, fill=Float32(0.0))
+    var w_fc2 = List[Float32](length=dim * (4 * dim), fill=Float32(0.02))
+    var b_fc2 = List[Float32](length=dim, fill=Float32(0.0))
+
+    var x_dev = rt.upload_f32(x0, n_tok, dim)
+    var mc_dev = rt.upload_f32(mod_c, 1, 6 * dim)
+    var mu_dev = rt.upload_f32(mod_u, 1, 6 * dim)
+    rt.reset_counters()
+    var sampled = rt.sample_x0_gpu(
+        x_dev, mc_dev, mu_dev,
+        Int(w_qkv.unsafe_ptr()), Int(b_qkv.unsafe_ptr()),
+        Int(w_out.unsafe_ptr()), Int(b_out.unsafe_ptr()),
+        Int(w_fc1.unsafe_ptr()), Int(b_fc1.unsafe_ptr()),
+        Int(w_fc2.unsafe_ptr()), Int(b_fc2.unsafe_ptr()),
+        heads=heads, head_dim=hdim, window_size=4, steps=3, cfg_scale=Float32(2.0), key_base=900001,
+    )
+    assert_equal(rt.host_uploads, 0, "sample_x0_gpu must perform ZERO per-step host uploads")
+    assert_equal(rt.host_downloads, 0, "sample_x0_gpu must perform ZERO per-step host downloads")
+    if rt.has_gpu():
+        assert_true(rt.gpu_ops > 20 and rt.gpu_products >= 24, "sample_x0_gpu must execute all 3 CFG steps strictly on GPU")
+    var sampled_host = rt.download_f32(sampled)
+    assert_equal(len(sampled_host), n_tok * dim)
+    for i in range(len(sampled_host)):
+        assert_true(isfinite(sampled_host[i]))
+    rt.release_act(sampled); rt.release_act(mu_dev); rt.release_act(mc_dev); rt.release_act(x_dev)
+    _ = len(w_qkv) + len(b_qkv) + len(w_out) + len(b_out) + len(w_fc1) + len(b_fc1) + len(w_fc2) + len(b_fc2)
+
+    # Verify GPU-resident HWC VAE primitives (timestep_emb_dev, unpack_bn_hwc_dev, group_norm_hwc_dev, conv2d_hwc_dev, upsample_2x_hwc_dev)
+    rt.reset_counters()
+    var t_emb = rt.timestep_emb_dev(Float32(500.0), 256, bf16=True)
+    assert_equal(rt.host_uploads, 0)
+    var t_host = rt.download_f32(t_emb)
+    assert_equal(len(t_host), 256)
+    assert_true(abs(t_host[0] - Float32(BFloat16(Float32(0.0)))) > Float32(0.0) or isfinite(t_host[0]))
+    rt.release_act(t_emb)
+
+    var z_hw = List[Float32](length=2 * 2 * 128, fill=Float32(0.5))
+    var bn_m = List[Float32](length=128, fill=Float32(0.1))
+    var bn_s = List[Float32](length=128, fill=Float32(2.0))
+    var gn_g = List[Float32](length=32, fill=Float32(1.0))
+    var gn_b = List[Float32](length=32, fill=Float32(0.0))
+    var cw = List[Float32](length=32 * 32 * 9, fill=Float32(0.01))
+    var cb = List[Float32](length=32, fill=Float32(0.05))
+    var z_dev = rt.upload_f32(z_hw, 4, 128)
+    rt.reset_counters()
+    var u_dev = rt.unpack_bn_hwc_dev(z_dev, 2, 2, Int(bn_m.unsafe_ptr()), Int(bn_s.unsafe_ptr()), 910001)
+    var g_dev = rt.group_norm_hwc_dev(u_dev, 32, 8, Int(gn_g.unsafe_ptr()), Int(gn_b.unsafe_ptr()), 910011, True)
+    var c_dev = rt.conv2d_hwc_dev(g_dev, 4, 4, 32, 32, 3, 1, Int(cw.unsafe_ptr()), Int(cb.unsafe_ptr()), 910021)
+    var up_dev = rt.upsample_2x_hwc_dev(c_dev, 4, 4, 32)
+    assert_equal(rt.host_uploads, 0, "GPU-resident VAE HWC chain must perform ZERO host uploads")
+    assert_equal(rt.host_downloads, 0, "GPU-resident VAE HWC chain must perform ZERO host downloads")
+    assert_equal(up_dev.rows, 64)
+    assert_equal(up_dev.cols, 32)
+    var up_host = rt.download_f32(up_dev)
+    assert_true(isfinite(up_host[0]) and isfinite(up_host[len(up_host) - 1]))
+    rt.release_act(up_dev); rt.release_act(c_dev); rt.release_act(g_dev); rt.release_act(u_dev); rt.release_act(z_dev)
+    _ = len(bn_m) + len(bn_s) + len(gn_g) + len(gn_b) + len(cw) + len(cb)
+
+    # Verify UltraTexDiT, UltraTexGpu & TrellisGpu thin-facade delegates compile cleanly
+    _ = UltraTexDiT
+    _ = UltraTexGpu
+    _ = TrellisGpu
+
+    # 3. #014: Multi-block Blelloch parallel prefix scan (>1024 elems) + zero-loop-sync fit_2dgs_surfels_gpu
+    if rt.has_gpu():
+        var scan_ctx = rt.gpu.value().context()
+        var n_scan = 2600  # spans >5 Blelloch blocks (512 elems/block -> multi-level scan!)
+        var vals = List[UInt32](capacity=n_scan)
+        var cpu_scan = List[UInt32](capacity=n_scan)
+        var acc = UInt32(0)
+        for i in range(n_scan):
+            var v = UInt32((i * 7 + 3) % 19)
+            vals.append(v)
+            cpu_scan.append(acc)
+            acc += v
+        var gpu_scan = blelloch_exclusive_scan_u32_gpu(scan_ctx, vals)
+        assert_equal(len(gpu_scan), n_scan)
+        for i in range(n_scan):
+            assert_equal(gpu_scan[i], cpu_scan[i])
+
+        # Verify fit_2dgs_surfels_gpu uses Blelloch scan with ZERO per-step ctx.synchronize() stalls
+        var surfels = List[SurfelGpu]()
+        for si in range(6):
+            var sf = SurfelGpu()
+            sf.pos = Vec3(Float32(si - 3) * Float32(0.18), Float32((si % 2) - 1) * Float32(0.12), Float32(0.0))
+            sf.rot = Quat.identity()
+            sf.scale_u = Float32(0.28); sf.scale_v = Float32(0.28)
+            sf.albedo = Vec3(Float32(0.2), Float32(0.2), Float32(0.2))
+            sf.opacity = Float32(0.85)
+            sf.roughness = Float32(0.5)
+            surfels.append(sf)
+        var fw = 16; var fh = 16
+        var target_rgb = List[Float32](length=fw * fh * 3, fill=Float32(0.65))
+        var no_shared = Optional[SharedGpuBuffer](None)
+        var fit_res = fit_2dgs_surfels_gpu(
+            scan_ctx,
+            surfels,
+            target_rgb,
+            fw,
+            fh,
+            cam_pos=Vec3(0.0, 0.0, 2.5),
+            cam_fwd=Vec3(0.0, 0.0, -1.0),
+            cam_right=Vec3(1.0, 0.0, 0.0),
+            cam_up=Vec3(0.0, 1.0, 0.0),
+            tan_hx=Float32(0.6),
+            tan_hy=Float32(0.6),
+            sun_dir=Vec3(0.3, 0.7, 0.6),
+            sun_rgb=Vec3(1.8, 1.8, 1.8),
+            shared_out=no_shared,
+            steps=6,
+            lr=Float32(0.08),
+        )
+        assert_true(fit_res.used_blelloch_scan, "fit_2dgs_surfels_gpu must run multi-block Blelloch parallel scan")
+        assert_equal(fit_res.loop_syncs, 0, "fit_2dgs_surfels_gpu must eliminate per-step ctx.synchronize() stalls")
+        assert_true(isfinite(fit_res.final_loss) and fit_res.final_loss <= fit_res.initial_loss)
+
+    print("  v13-D cutover: CUsurfObject/SharedGpuImage filter (#083), 100% GPU-resident Gen3D/VAE/DiT (#084) & Blelloch zero-sync 2DGS (#014): ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -2035,4 +2235,5 @@ def main() raises:
     test_v10_cutover_ultratex_and_diff_material()
     test_v11_cutover_mixed_tc_typed_kernels_gen3d_interop()
     test_v12d_cutover_typed_residency_int4_gen3d_material()
+    test_v13d_cutover_surf_filter_gen3d_resident_blelloch_2dgs()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

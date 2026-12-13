@@ -3565,6 +3565,16 @@ struct BatchedArticulatedWorld(Movable):
             self.obs[ob + 45] = self.target_vx * Float32(0.25)
             self.obs[ob + 46] = Float32(1.0)
             self.obs[ob + 47] = Float32(1.0)
+            var fs_ob = e * GYM_V2_3DOF_OBS_DIM
+            for k in range(GYM_V2_3DOF_OBS_DIM):
+                self._fs.obs[fs_ob + k] = Float32(0.0)
+            self._fs.obs[fs_ob + 0] = self.py[e]
+            self._fs.obs[fs_ob + 1] = self.vx[e] * Float32(0.25)
+            self._fs.obs[fs_ob + 7] = Float32(1.0)
+            var fs_tail = 11 + GYM_V2_NUM_LIMBS * 6
+            self._fs.obs[fs_ob + fs_tail + 4] = self.vx[e] * Float32(0.25)
+            self._fs.obs[fs_ob + fs_tail + 5] = Float32(1.0)
+            self._fs.obs[fs_ob + fs_tail + 6] = Float32(1.0)
         self._fs.gpu_ready = False
         self.gpu_ready = False
 
@@ -3599,42 +3609,8 @@ struct BatchedArticulatedWorld(Movable):
         return self._fs.done_device_ptr()
 
     def extract_obs_3dof(self, env: Int) -> List[Float32]:
-        """Extracts native 108-dim (`GYM_V2_3DOF_OBS_DIM`) heading-local 3-DOF AMP observation."""
-        var out = List[Float32](length=GYM_V2_3DOF_OBS_DIM, fill=Float32(0.0))
-        if env < 0 or env >= self.num_envs:
-            return out^
-        var ob = env * GYM_V2_OBS_DIM
-        for k in range(11):
-            out[k] = self.obs[ob + k]
-        var jb = env * GYM_V2_NUM_LIMBS
-        var base_q = 11
-        var base_w = 11 + GYM_V2_NUM_LIMBS * 3
-        for j in range(GYM_V2_NUM_LIMBS):
-            var a = _clamp(self.j_ang[jb + j], Float32(-3.15), Float32(3.15))
-            var w = _clamp(self.j_vel[jb + j] * Float32(0.1), Float32(-4.0), Float32(4.0))
-            if j == 0:
-                out[base_q + 0] = _clamp(self.qx[env] * Float32(2.0), Float32(-3.15), Float32(3.15))
-                out[base_q + 1] = _clamp(self.qy[env] * Float32(2.0), Float32(-3.15), Float32(3.15))
-                out[base_q + 2] = _clamp(self.qz[env] * Float32(2.0), Float32(-3.15), Float32(3.15))
-                out[base_w + 0] = _clamp(self.wx[env] * Float32(0.1), Float32(-4.0), Float32(4.0))
-                out[base_w + 1] = _clamp(self.wy[env] * Float32(0.1), Float32(-4.0), Float32(4.0))
-                out[base_w + 2] = _clamp(self.wz[env] * Float32(0.1), Float32(-4.0), Float32(4.0))
-            else:
-                out[base_q + j * 3 + 0] = a
-                out[base_w + j * 3 + 0] = w
-        var tail = 11 + GYM_V2_NUM_LIMBS * 6
-        out[tail + 0] = self.obs[ob + 41]
-        out[tail + 1] = self.obs[ob + 42]
-        out[tail + 2] = self.obs[ob + 43]
-        out[tail + 3] = self.obs[ob + 44]
-        var fwd_spd = sqrt(self.vx[env] * self.vx[env] + self.vz[env] * self.vz[env])
-        var qx = self.qx[env]
-        var qz = self.qz[env]
-        var upright = _clamp(Float32(1.0) - Float32(2.0) * (qx * qx + qz * qz), Float32(0.0), Float32(1.0))
-        out[tail + 4] = _clamp(fwd_spd * Float32(0.25), Float32(0.0), Float32(4.0))
-        out[tail + 5] = upright
-        out[tail + 6] = Float32(1.0)
-        return out^
+        """Delegates directly to `GpuFeatherstoneBatchedWorld.extract_obs_3dof` (real 108-dim 3-DOF obs, #054)."""
+        return self._fs.extract_obs_3dof(env)
 
     def extract_all_obs_3dof(self) -> List[Float32]:
         var out = List[Float32](capacity=self.num_envs * GYM_V2_3DOF_OBS_DIM)
@@ -4937,8 +4913,11 @@ struct VecMultiAgentBatch(Copyable, Movable):
     var num_agents: Int
     var obs_dim: Int
     var obs: List[Float32]           # [num_envs * num_agents * obs_dim]
+    var final_obs: List[Float32]     # [num_envs * num_agents * obs_dim] pre-reset obs for V(s_T) bootstrap (#088)
     var rewards: List[Float32]       # [num_envs * num_agents]
-    var dones: List[Bool]            # [num_envs]
+    var dones: List[Bool]            # [num_envs] terminated or truncated
+    var terminateds: List[Bool]      # [num_envs] true terminal absorption
+    var truncateds: List[Bool]       # [num_envs] time-limit truncation (bootstrap V(s_T))
     var active_agents: List[Int]     # [num_envs]
     var winners: List[Int]           # [num_envs]
     var masks: List[List[Bool]]      # [num_envs * num_agents]
@@ -4949,8 +4928,11 @@ struct VecMultiAgentBatch(Copyable, Movable):
         self.obs_dim = max(1, obs_dim)
         var slots = self.num_envs * self.num_agents
         self.obs = List[Float32](length=slots * self.obs_dim, fill=Float32(0.0))
+        self.final_obs = List[Float32](length=slots * self.obs_dim, fill=Float32(0.0))
         self.rewards = List[Float32](length=slots, fill=Float32(0.0))
         self.dones = List[Bool](length=self.num_envs, fill=False)
+        self.terminateds = List[Bool](length=self.num_envs, fill=False)
+        self.truncateds = List[Bool](length=self.num_envs, fill=False)
         self.active_agents = List[Int](length=self.num_envs, fill=0)
         self.winners = List[Int](length=self.num_envs, fill=-1)
         self.masks = List[List[Bool]](capacity=slots)
@@ -4968,6 +4950,7 @@ struct _VecMultiStepCtx[M: MultiAgentEnv](Copyable, Movable):
     var cont_acts_addr: Int  # [n_envs * cont_dim] for continuous
     var cont_dim: Int
     var out_addr: Int
+    var final_obs_addr: Int
     var seeds_addr: Int
     var auto_reset: Bool
 
@@ -4976,6 +4959,7 @@ def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
     ref ctx = Pointer[_VecMultiStepCtx[M], origin=ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref envs = Pointer[List[M], origin=MutAnyOrigin](unsafe_from_address=ctx.envs_addr)[unsafe_offset=0]
     ref out = Pointer[List[MultiAgentStepResult], origin=MutAnyOrigin](unsafe_from_address=ctx.out_addr)[unsafe_offset=0]
+    ref final_obs = Pointer[List[List[List[Float32]]], origin=MutAnyOrigin](unsafe_from_address=ctx.final_obs_addr)[unsafe_offset=0]
     ref seeds = Pointer[List[UInt64], origin=MutAnyOrigin](unsafe_from_address=ctx.seeds_addr)[unsafe_offset=0]
 
     var res: MultiAgentStepResult
@@ -5019,6 +5003,7 @@ def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
             c_vecs.append(cv^)
         res = envs[i].step_hybrid(d_vec, c_vecs)
 
+    final_obs[i] = res.observations.copy()
     if ctx.auto_reset and res.all_done():
         seeds[i] += UInt64(7919)
         var reset_r = envs[i].reset_multi(seeds[i])
@@ -5057,13 +5042,29 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
     def action_spec(self, agent_id: Int = 0) -> ActionSpec:
         return self.envs[0].action_spec(agent_id)
 
-    def _pack_results(self, results: List[MultiAgentStepResult]) -> VecMultiAgentBatch:
+    def _pack_results(
+        self,
+        results: List[MultiAgentStepResult],
+        final_obs_list: List[List[List[Float32]]] = List[List[List[Float32]]](),
+    ) -> VecMultiAgentBatch:
         var n = len(self.envs)
         var na = self.n_agents
         var batch = VecMultiAgentBatch(n, na, self.obs_dim)
+        var has_final = len(final_obs_list) == n
         for i in range(n):
             ref r = results[i]
-            batch.dones[i] = r.all_done()
+            var done_i = r.all_done()
+            var any_term = False
+            var any_trunc = False
+            for a in range(min(na, len(r.terminated))):
+                if r.terminated[a]:
+                    any_term = True
+            for a in range(min(na, len(r.truncated))):
+                if r.truncated[a]:
+                    any_trunc = True
+            batch.dones[i] = done_i
+            batch.terminateds[i] = done_i and any_term
+            batch.truncateds[i] = done_i and any_trunc and (not any_term)
             batch.active_agents[i] = r.active_agent
             batch.winners[i] = r.winner
             for a in range(na):
@@ -5075,6 +5076,16 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
                     var lim = min(self.obs_dim, len(r.observations[a]))
                     for d in range(lim):
                         batch.obs[dst + d] = r.observations[a][d]
+                if has_final and a < len(final_obs_list[i]):
+                    var dst = slot * self.obs_dim
+                    var lim = min(self.obs_dim, len(final_obs_list[i][a]))
+                    for d in range(lim):
+                        batch.final_obs[dst + d] = final_obs_list[i][a][d]
+                elif a < len(r.observations):
+                    var dst = slot * self.obs_dim
+                    var lim = min(self.obs_dim, len(r.observations[a]))
+                    for d in range(lim):
+                        batch.final_obs[dst + d] = r.observations[a][d]
                 if a < len(r.action_masks):
                     batch.masks[slot] = r.action_masks[a].copy()
         return batch^
@@ -5099,8 +5110,10 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
     ) -> VecMultiAgentBatch:
         var n = len(self.envs)
         var results = List[MultiAgentStepResult](capacity=n)
+        var final_obs_list = List[List[List[Float32]]](capacity=n)
         for _ in range(n):
             results.append(MultiAgentStepResult(self.n_agents))
+            final_obs_list.append(List[List[Float32]]())
         var ctx = _VecMultiStepCtx[Self.M](
             Int(Pointer(to=self.envs)),
             mode,
@@ -5110,6 +5123,7 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
             Int(Pointer(to=cont_acts)),
             cont_dim,
             Int(Pointer(to=results)),
+            Int(Pointer(to=final_obs_list)),
             Int(Pointer(to=self.seeds)),
             auto_reset,
         )
@@ -5122,8 +5136,9 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
         _ = len(int_acts)
         _ = len(agent_ids)
         _ = len(cont_acts)
+        _ = len(final_obs_list)
         self.total_steps += n
-        return self._pack_results(results)
+        return self._pack_results(results, final_obs_list)
 
     def step_joint_batch(
         mut self,
@@ -5247,16 +5262,46 @@ struct VecPolicyTrainer(Movable):
         n_envs: Int,
         mut adv: List[Float32],
         mut ret: List[Float32],
+        last_vals: List[Float32] = List[Float32](),
+        trunc_buf: List[Bool] = List[Bool](),
+        boot_val_buf: List[Float32] = List[Float32](),
     ) -> Float32:
+        """Generalized Advantage Estimation with exact `V(s_T)` bootstrapping on both rollout-horizon
+        cutoffs and mid-rollout time-limit truncations, cleanly separated from true absorbing terminals (#088)."""
         var total_samples = n_steps * n_envs
         for e in range(n_envs):
             var gae = Float32(0.0)
             for t in range(n_steps - 1, -1, -1):
                 var idx = t * n_envs + e
-                var non_term = Float32(0.0) if done_buf[idx] else Float32(1.0)
-                var next_v = val_buf[(t + 1) * n_envs + e] if (t + 1 < n_steps) else Float32(0.0)
-                var delta = rew_buf[idx] + self.gamma * next_v * non_term - val_buf[idx]
-                gae = delta + self.gamma * self.gae_lambda * non_term * gae
+                var is_done = done_buf[idx]
+                var is_trunc = trunc_buf[idx] if idx < len(trunc_buf) else False
+                var boot_mask = Float32(1.0)
+                var gae_mask = Float32(1.0)
+                var next_v = Float32(0.0)
+                if t + 1 < n_steps:
+                    if not is_done:
+                        next_v = val_buf[(t + 1) * n_envs + e]
+                    elif is_trunc:
+                        # Time-limit truncation: bootstrap V(s_T) while breaking GAE carry across reset
+                        next_v = boot_val_buf[idx] if idx < len(boot_val_buf) else Float32(0.0)
+                        gae_mask = Float32(0.0)
+                    else:
+                        boot_mask = Float32(0.0)
+                        gae_mask = Float32(0.0)
+                else:
+                    # Rollout horizon boundary (t == n_steps - 1)
+                    gae_mask = Float32(0.0)
+                    if not is_done:
+                        next_v = last_vals[e] if e < len(last_vals) else Float32(0.0)
+                    elif is_trunc:
+                        if idx < len(boot_val_buf):
+                            next_v = boot_val_buf[idx]
+                        elif e < len(last_vals):
+                            next_v = last_vals[e]
+                    else:
+                        boot_mask = Float32(0.0)
+                var delta = rew_buf[idx] + self.gamma * next_v * boot_mask - val_buf[idx]
+                gae = delta + self.gamma * self.gae_lambda * gae_mask * gae
                 adv[idx] = gae
                 ret[idx] = gae + val_buf[idx]
         var mean_a = Float32(0.0)
@@ -5275,6 +5320,25 @@ struct VecPolicyTrainer(Movable):
         for i in range(total_samples):
             adv[i] = (adv[i] - mean_a) * inv_std
         return mean_r
+
+    def _eval_critic_obs(
+        self,
+        src_obs: List[Float32],
+        src_off: Int,
+        src_dim: Int,
+        mut x_tmp: List[Float32],
+        mut h0: List[Float32],
+        mut h1: List[Float32],
+        mut v_out: List[Float32],
+    ) -> Float32:
+        var obs_dim = self.trainer.obs_dim
+        var lim = min(obs_dim, src_dim)
+        for d in range(obs_dim):
+            x_tmp[d] = src_obs[src_off + d] if (d < lim and (src_off + d) < len(src_obs)) else Float32(0.0)
+        var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+        self.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+        _ = len(x_tmp)
+        return v_out[0]
 
     def export_league_policy(self, name: String, frozen: Bool = True) -> LeaguePolicy:
         return LeaguePolicy(
@@ -5297,6 +5361,9 @@ struct VecPolicyTrainer(Movable):
         n_steps: Int,
         n_envs: Int,
         ppo_epochs: Int,
+        last_vals: List[Float32] = List[Float32](),
+        trunc_buf: List[Bool] = List[Bool](),
+        boot_val_buf: List[Float32] = List[Float32](),
     ) -> GymTrainMetrics:
         var obs_dim = self.trainer.obs_dim
         var act_dim = self.trainer.act_dim
@@ -5304,7 +5371,9 @@ struct VecPolicyTrainer(Movable):
         var total_samples = n_steps * n_envs
         var adv = List[Float32](length=total_samples, fill=Float32(0.0))
         var ret = List[Float32](length=total_samples, fill=Float32(0.0))
-        var mean_r = self._compute_gae(rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret)
+        var mean_r = self._compute_gae(
+            rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret, last_vals, trunc_buf, boot_val_buf
+        )
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
 
         var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -5401,6 +5470,9 @@ struct VecPolicyTrainer(Movable):
         n_steps: Int,
         n_envs: Int,
         ppo_epochs: Int,
+        last_vals: List[Float32] = List[Float32](),
+        trunc_buf: List[Bool] = List[Bool](),
+        boot_val_buf: List[Float32] = List[Float32](),
     ) -> GymTrainMetrics:
         """Diagonal Gaussian clipped PPO + GAE + Adam over continuous `ActionSpec` vectors."""
         var obs_dim = self.trainer.obs_dim
@@ -5410,7 +5482,9 @@ struct VecPolicyTrainer(Movable):
         var total_samples = n_steps * n_envs
         var adv = List[Float32](length=total_samples, fill=Float32(0.0))
         var ret = List[Float32](length=total_samples, fill=Float32(0.0))
-        var mean_r = self._compute_gae(rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret)
+        var mean_r = self._compute_gae(
+            rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret, last_vals, trunc_buf, boot_val_buf
+        )
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
 
         var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -5521,6 +5595,9 @@ struct VecPolicyTrainer(Movable):
         n_steps: Int,
         n_envs: Int,
         ppo_epochs: Int,
+        last_vals: List[Float32] = List[Float32](),
+        trunc_buf: List[Bool] = List[Bool](),
+        boot_val_buf: List[Float32] = List[Float32](),
     ) -> GymTrainMetrics:
         """Joint Hybrid (`ACTION_SPACE_HYBRID`) masked Categorical + diagonal Gaussian PPO update."""
         var obs_dim = self.trainer.obs_dim
@@ -5531,7 +5608,9 @@ struct VecPolicyTrainer(Movable):
         var total_samples = n_steps * n_envs
         var adv = List[Float32](length=total_samples, fill=Float32(0.0))
         var ret = List[Float32](length=total_samples, fill=Float32(0.0))
-        var mean_r = self._compute_gae(rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret)
+        var mean_r = self._compute_gae(
+            rew_buf, val_buf, done_buf, n_steps, n_envs, adv, ret, last_vals, trunc_buf, boot_val_buf
+        )
         var inv_n = Float32(1.0) / Float32(max(1, total_samples))
 
         var h0_a = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -5664,6 +5743,8 @@ struct VecPolicyTrainer(Movable):
         var rew_buf = List[Float32](length=total, fill=Float32(0.0))
         var val_buf = List[Float32](length=total, fill=Float32(0.0))
         var done_buf = List[Bool](length=total, fill=False)
+        var trunc_buf = List[Bool](length=total, fill=False)
+        var boot_val_buf = List[Float32](length=total, fill=Float32(0.0))
 
         var batch = vec_env.reset_all(base_seed)
         var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -5671,6 +5752,7 @@ struct VecPolicyTrainer(Movable):
         var logits = List[Float32](length=act_dim, fill=Float32(0.0))
         var probs = List[Float32](length=act_dim, fill=Float32(0.0))
         var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var x_boot = List[Float32](length=obs_dim, fill=Float32(0.0))
 
         for t in range(n_steps):
             var step_acts = List[Int](capacity=n_envs)
@@ -5697,9 +5779,23 @@ struct VecPolicyTrainer(Movable):
                 var idx = t * n_envs + e
                 rew_buf[idx] = batch.rewards[e]
                 done_buf[idx] = batch.dones[e]
+                trunc_buf[idx] = batch.truncateds[e]
+                if batch.truncateds[e]:
+                    boot_val_buf[idx] = self._eval_critic_obs(
+                        batch.final_obs, e * vec_env.obs_dim, vec_env.obs_dim, x_boot, h0, h1, v_out
+                    )
+
+        var last_vals = List[Float32](length=n_envs, fill=Float32(0.0))
+        for e in range(n_envs):
+            var last_idx = (n_steps - 1) * n_envs + e
+            if not done_buf[last_idx]:
+                last_vals[e] = self._eval_critic_obs(
+                    batch.obs, e * vec_env.obs_dim, vec_env.obs_dim, x_boot, h0, h1, v_out
+                )
 
         return self._ppo_update_discrete(
-            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_steps, n_envs, ppo_epochs
+            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_steps, n_envs, ppo_epochs,
+            last_vals, trunc_buf, boot_val_buf,
         )
 
     def train_iteration_continuous[M: MultiAgentEnv](
@@ -5727,12 +5823,15 @@ struct VecPolicyTrainer(Movable):
         var rew_buf = List[Float32](length=total, fill=Float32(0.0))
         var val_buf = List[Float32](length=total, fill=Float32(0.0))
         var done_buf = List[Bool](length=total, fill=False)
+        var trunc_buf = List[Bool](length=total, fill=False)
+        var boot_val_buf = List[Float32](length=total, fill=Float32(0.0))
 
         var batch = vec_env.reset_all(base_seed)
         var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
         var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
         var mu_out = List[Float32](length=self.trainer.act_dim, fill=Float32(0.0))
         var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var x_boot = List[Float32](length=obs_dim, fill=Float32(0.0))
         var agent_ids = List[Int](length=n_envs, fill=ag)
 
         for t in range(n_steps):
@@ -5767,9 +5866,25 @@ struct VecPolicyTrainer(Movable):
                 var idx = t * n_envs + e
                 rew_buf[idx] = batch.rewards[e * vec_env.n_agents + ag]
                 done_buf[idx] = batch.dones[e]
+                trunc_buf[idx] = batch.truncateds[e]
+                if batch.truncateds[e]:
+                    var f_off = (e * vec_env.n_agents + ag) * vec_env.obs_dim
+                    boot_val_buf[idx] = self._eval_critic_obs(
+                        batch.final_obs, f_off, vec_env.obs_dim, x_boot, h0, h1, v_out
+                    )
+
+        var last_vals = List[Float32](length=n_envs, fill=Float32(0.0))
+        for e in range(n_envs):
+            var last_idx = (n_steps - 1) * n_envs + e
+            if not done_buf[last_idx]:
+                var f_off = (e * vec_env.n_agents + ag) * vec_env.obs_dim
+                last_vals[e] = self._eval_critic_obs(
+                    batch.obs, f_off, vec_env.obs_dim, x_boot, h0, h1, v_out
+                )
 
         return self._ppo_update_continuous(
-            obs_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, n_steps, n_envs, ppo_epochs
+            obs_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, n_steps, n_envs, ppo_epochs,
+            last_vals, trunc_buf, boot_val_buf,
         )
 
     def train_iteration_hybrid[M: MultiAgentEnv](
@@ -5808,6 +5923,8 @@ struct VecPolicyTrainer(Movable):
         var rew_buf = List[Float32](length=total, fill=Float32(0.0))
         var val_buf = List[Float32](length=total, fill=Float32(0.0))
         var done_buf = List[Bool](length=total, fill=False)
+        var trunc_buf = List[Bool](length=total, fill=False)
+        var boot_val_buf = List[Float32](length=total, fill=Float32(0.0))
 
         var batch = vec_env.reset_all(base_seed)
         var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -5816,6 +5933,7 @@ struct VecPolicyTrainer(Movable):
         var d_logits = List[Float32](length=nd, fill=Float32(0.0))
         var probs = List[Float32](length=nd, fill=Float32(0.0))
         var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var x_boot = List[Float32](length=obs_dim, fill=Float32(0.0))
 
         for t in range(n_steps):
             var step_joint = List[Int](length=n_envs * na, fill=0)
@@ -5867,10 +5985,26 @@ struct VecPolicyTrainer(Movable):
                 var idx = t * n_envs + e
                 rew_buf[idx] = batch.rewards[e * na + ag]
                 done_buf[idx] = batch.dones[e]
+                trunc_buf[idx] = batch.truncateds[e]
+                if batch.truncateds[e]:
+                    var f_off = (e * na + ag) * vec_env.obs_dim
+                    boot_val_buf[idx] = self._eval_critic_obs(
+                        batch.final_obs, f_off, vec_env.obs_dim, x_boot, h0, h1, v_out
+                    )
+
+        var last_vals = List[Float32](length=n_envs, fill=Float32(0.0))
+        for e in range(n_envs):
+            var last_idx = (n_steps - 1) * n_envs + e
+            if not done_buf[last_idx]:
+                var f_off = (e * na + ag) * vec_env.obs_dim
+                last_vals[e] = self._eval_critic_obs(
+                    batch.obs, f_off, vec_env.obs_dim, x_boot, h0, h1, v_out
+                )
 
         return self._ppo_update_hybrid(
             obs_buf, mask_buf, disc_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf,
             nd, cdim, n_steps, n_envs, ppo_epochs,
+            last_vals, trunc_buf, boot_val_buf,
         )
 
 
@@ -5931,6 +6065,8 @@ struct LeaguePolicyBridge(Movable):
         var rew_buf = List[Float32]()
         var val_buf = List[Float32]()
         var done_buf = List[Bool]()
+        var trunc_buf = List[Bool]()
+        var boot_val_buf = List[Float32]()
 
         var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
         var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -5970,6 +6106,17 @@ struct LeaguePolicyBridge(Movable):
                         rew_buf.append(st.rewards[focal_seat] if focal_seat < len(st.rewards) else Float32(0.0))
                         val_buf.append(v_out[0])
                         done_buf.append(st.all_done())
+                        var f_term = focal_seat < len(st.terminated) and st.terminated[focal_seat]
+                        var f_trunc = st.all_done() and (not f_term)
+                        trunc_buf.append(f_trunc)
+                        if f_trunc and focal_seat < len(st.observations):
+                            boot_val_buf.append(
+                                focal_trainer._eval_critic_obs(
+                                    st.observations[focal_seat], 0, len(st.observations[focal_seat]), x_tmp, h0, h1, v_out
+                                )
+                            )
+                        else:
+                            boot_val_buf.append(Float32(0.0))
                     else:
                         var opp_res = self.policies[opp_idx].select_action(
                             st.observations[opp_seat], st.action_masks[opp_seat], self.rng_state, deterministic=False
@@ -6004,10 +6151,28 @@ struct LeaguePolicyBridge(Movable):
                     rew_buf.append(st.rewards[focal_seat] if focal_seat < len(st.rewards) else Float32(0.0))
                     val_buf.append(v_out[0])
                     done_buf.append(st.all_done())
+                    var f_term = focal_seat < len(st.terminated) and st.terminated[focal_seat]
+                    var f_trunc = st.all_done() and (not f_term)
+                    trunc_buf.append(f_trunc)
+                    if f_trunc and focal_seat < len(st.observations):
+                        boot_val_buf.append(
+                            focal_trainer._eval_critic_obs(
+                                st.observations[focal_seat], 0, len(st.observations[focal_seat]), x_tmp, h0, h1, v_out
+                            )
+                        )
+                    else:
+                        boot_val_buf.append(Float32(0.0))
 
-            # Enforce strict episode boundary on round truncation so GAE never leaks across rounds
+            # Enforce strict episode boundary on round truncation while bootstrapping V(s_T) (#088)
             if len(done_buf) > round_start_len:
-                done_buf[len(done_buf) - 1] = True
+                var last_i = len(done_buf) - 1
+                if not done_buf[last_i]:
+                    done_buf[last_i] = True
+                    trunc_buf[last_i] = True
+                    if focal_seat < len(st.observations):
+                        boot_val_buf[last_i] = focal_trainer._eval_critic_obs(
+                            st.observations[focal_seat], 0, len(st.observations[focal_seat]), x_tmp, h0, h1, v_out
+                        )
 
             var sc_focal = 0.5
             if st.winner == focal_seat:
@@ -6023,8 +6188,10 @@ struct LeaguePolicyBridge(Movable):
         var n_samples = len(act_buf)
         if n_samples == 0:
             return GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        var empty_last = List[Float32]()
         var metrics = focal_trainer._ppo_update_discrete(
-            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_samples, 1, ppo_epochs
+            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, n_samples, 1, ppo_epochs,
+            empty_last, trunc_buf, boot_val_buf,
         )
         # Keep the league entry for focal_idx synchronized with updated actor weights
         self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
@@ -6081,6 +6248,8 @@ struct LeaguePolicyBridge(Movable):
         var rew_buf = List[Float32](capacity=steps * n_envs)
         var val_buf = List[Float32](capacity=steps * n_envs)
         var done_buf = List[Bool](capacity=steps * n_envs)
+        var trunc_buf = List[Bool](capacity=steps * n_envs)
+        var boot_val_buf = List[Float32](capacity=steps * n_envs)
 
         var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
         var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
@@ -6147,7 +6316,15 @@ struct LeaguePolicyBridge(Movable):
                     var f_seat = focal_seats[ei]
                     var o_seat = 1 - f_seat
                     rew_buf.append(batch.rewards[ei * na + f_seat])
-                    done_buf.append(batch.dones[ei] or (t == steps - 1))
+                    done_buf.append(batch.dones[ei])
+                    trunc_buf.append(batch.truncateds[ei])
+                    if batch.truncateds[ei]:
+                        var f_off = (ei * na + f_seat) * venv.obs_dim
+                        boot_val_buf.append(
+                            focal_trainer._eval_critic_obs(batch.final_obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
+                        )
+                    else:
+                        boot_val_buf.append(Float32(0.0))
                     if batch.dones[ei]:
                         var sc_f = 0.5
                         if batch.winners[ei] == f_seat:
@@ -6159,9 +6336,15 @@ struct LeaguePolicyBridge(Movable):
                         opp_indices[ei] = pair[1] if pair[0] == focal_idx else pair[0]
                         if randomize_seating:
                             focal_seats[ei] = 1 - focal_seats[ei]
+            var last_vals = List[Float32](length=n_envs, fill=Float32(0.0))
+            for ei in range(n_envs):
+                if not done_buf[(steps - 1) * n_envs + ei]:
+                    var f_off = (ei * na + focal_seats[ei]) * venv.obs_dim
+                    last_vals[ei] = focal_trainer._eval_critic_obs(batch.obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
             var metrics = focal_trainer._ppo_update_hybrid(
                 obs_buf, mask_buf, act_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf,
                 nd, cdim, steps, n_envs, ppo_epochs,
+                last_vals, trunc_buf, boot_val_buf,
             )
             self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
             self.policies[focal_idx].action_spec = use_spec.copy()
@@ -6218,7 +6401,15 @@ struct LeaguePolicyBridge(Movable):
                     var f_seat = focal_seats[ei]
                     var o_seat = 1 - f_seat
                     rew_buf.append(batch.rewards[ei * na + f_seat])
-                    done_buf.append(batch.dones[ei] or (t == steps - 1))
+                    done_buf.append(batch.dones[ei])
+                    trunc_buf.append(batch.truncateds[ei])
+                    if batch.truncateds[ei]:
+                        var f_off = (ei * na + f_seat) * venv.obs_dim
+                        boot_val_buf.append(
+                            focal_trainer._eval_critic_obs(batch.final_obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
+                        )
+                    else:
+                        boot_val_buf.append(Float32(0.0))
                     if batch.dones[ei]:
                         var sc_f = 0.5
                         if batch.winners[ei] == f_seat:
@@ -6230,8 +6421,14 @@ struct LeaguePolicyBridge(Movable):
                         opp_indices[ei] = pair[1] if pair[0] == focal_idx else pair[0]
                         if randomize_seating:
                             focal_seats[ei] = 1 - focal_seats[ei]
+            var last_vals = List[Float32](length=n_envs, fill=Float32(0.0))
+            for ei in range(n_envs):
+                if not done_buf[(steps - 1) * n_envs + ei]:
+                    var f_off = (ei * na + focal_seats[ei]) * venv.obs_dim
+                    last_vals[ei] = focal_trainer._eval_critic_obs(batch.obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
             var metrics = focal_trainer._ppo_update_continuous(
-                obs_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, steps, n_envs, ppo_epochs
+                obs_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, steps, n_envs, ppo_epochs,
+                last_vals, trunc_buf, boot_val_buf,
             )
             self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
             self.policies[focal_idx].action_spec = use_spec.copy()
@@ -6277,8 +6474,15 @@ struct LeaguePolicyBridge(Movable):
                 var f_seat = focal_seats[ei]
                 var o_seat = 1 - f_seat
                 rew_buf.append(batch.rewards[ei * na + f_seat])
-                var is_done = batch.dones[ei] or (t == steps - 1)
-                done_buf.append(is_done)
+                done_buf.append(batch.dones[ei])
+                trunc_buf.append(batch.truncateds[ei])
+                if batch.truncateds[ei]:
+                    var f_off = (ei * na + f_seat) * venv.obs_dim
+                    boot_val_buf.append(
+                        focal_trainer._eval_critic_obs(batch.final_obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
+                    )
+                else:
+                    boot_val_buf.append(Float32(0.0))
                 if batch.dones[ei]:
                     var sc_f = 0.5
                     if batch.winners[ei] == f_seat:
@@ -6291,8 +6495,15 @@ struct LeaguePolicyBridge(Movable):
                     if randomize_seating:
                         focal_seats[ei] = 1 - focal_seats[ei]
 
+        var last_vals = List[Float32](length=n_envs, fill=Float32(0.0))
+        for ei in range(n_envs):
+            if not done_buf[(steps - 1) * n_envs + ei]:
+                var f_off = (ei * na + focal_seats[ei]) * venv.obs_dim
+                last_vals[ei] = focal_trainer._eval_critic_obs(batch.obs, f_off, venv.obs_dim, x_tmp, h0, h1, v_out)
+
         var metrics = focal_trainer._ppo_update_discrete(
-            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, steps, n_envs, ppo_epochs
+            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, steps, n_envs, ppo_epochs,
+            last_vals, trunc_buf, boot_val_buf,
         )
         self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
         if snapshot_every_batches > 0:

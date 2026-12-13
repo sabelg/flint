@@ -20,8 +20,6 @@ from std.utils import StaticTuple
 from flint.ml.gen3d_gpu import (
     Gen3dGpuRuntime,
     _g3d_bias_half_kernel,
-    _g3d_concat_cols_kernel,
-    _g3d_cross_attn_kernel,
     _g3d_dense_mma_f16_kernel,
     _g3d_segment_attention_kernel,
     _g3d_to_half_kernel,
@@ -29,7 +27,6 @@ from flint.ml.gen3d_gpu import (
     _G3D_BN,
     _G3D_SEG_ROWS,
 )
-from flint.ml.gpu import TC_ACT_NONE, launch_tc_matmul_dev
 from flint.ml.pixal3d_decoder import _sparse_product
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import Tensor
@@ -238,18 +235,6 @@ def _group_apply(x: FP, o: FP, stats: FP, gain: FP, bias: FP, n: Int32, cols: In
         var g = c // (Int(cols) // Int(groups))
         var y = (x.unsafe_load(i) - stats.unsafe_load(2 * g)) * stats.unsafe_load(2 * g + 1)
         o.unsafe_store(i, _act(half(y * gain.unsafe_load(c) + bias.unsafe_load(c)), act))
-
-
-def _dense32(x: FP, w: FP, b: FP, y: FP, rows: Int32, ci: Int32, co: Int32):
-    """float32 y = x @ w^T + b, one output element per thread."""
-    var i = Int(global_idx.x)
-    if i < Int(rows) * Int(co):
-        var r = i // Int(co)
-        var c = i % Int(co)
-        var acc = b.unsafe_load(c)
-        for k in range(Int(ci)):
-            acc += x.unsafe_load(r * Int(ci) + k) * w.unsafe_load(c * Int(ci) + k)
-        y.unsafe_store(i, acc)
 
 
 def _mma_attention[D: Int](
@@ -701,11 +686,7 @@ struct TrellisGpu(Movable):
 
     def concat(mut self, a: Rows, b: Rows) raises -> Rows:
         var out = self.empty(a.rows, a.cols + b.cols)
-        var n = out.count()
-        self.ctx.enqueue_function[_g3d_concat_cols_kernel](
-            _fp(a.address()), _fp(b.address()), _fp(out.address()), Int32(a.rows), Int32(a.cols), Int32(b.cols),
-            grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
-        )
+        self.rt.f32_concat_cols_ptr_dev(a.address(), b.address(), out.address(), a.rows, a.cols, b.cols)
         return out^
 
     def group_norm(
@@ -735,51 +716,26 @@ struct TrellisGpu(Movable):
         return out^
 
     def dense32(mut self, x: Rows, weight: Int, bias: Int, co: Int) raises -> Rows:
-        """float32 linear on resident vectors `weight` [co, x.cols] and `bias` [co], delegating
-        large GEMMs to `Gen3dGpuRuntime`'s shared Tensor-Core `launch_tc_matmul_dev[True]`."""
+        """float32 linear on resident vectors `weight` [co, x.cols] and `bias` [co],
+        forwarded directly onto `Gen3dGpuRuntime` (#084)."""
         var out = self.empty(x.rows, co)
-        if x.rows >= 16 and x.cols >= 16 and co >= 16:
-            launch_tc_matmul_dev[True](
-                self.ctx,
-                _fp(x.address()),
-                self._vp(weight),
-                _fp(out.address()),
-                self._vp(bias),
-                True,
-                x.rows,
-                x.cols,
-                co,
-                TC_ACT_NONE,
-            )
-            return out^
-        var n = x.rows * co
-        self.ctx.enqueue_function[_dense32](
-            _fp(x.address()), self._vp(weight), self._vp(bias), _fp(out.address()),
-            Int32(x.rows), Int32(x.cols), Int32(co),
-            grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
+        self.rt.f32_dense_ptr_dev(
+            x.address(),
+            Int(self.vectors[weight].unsafe_ptr()),
+            Int(self.vectors[bias].unsafe_ptr()),
+            out.address(),
+            x.rows,
+            x.cols,
+            co,
         )
         return out^
 
     def shared_cross_attention(
         mut self, q: Rows, kv: Rows, heads: Int, dim: Int
     ) raises -> Rows:
-        """Delegate unsegmented multi-head cross-attention to `Gen3dGpuRuntime`'s shared kernel."""
+        """Forward unsegmented multi-head cross-attention directly onto `Gen3dGpuRuntime` (#084)."""
         var out = self.empty(q.rows, heads * dim)
-        var total = q.rows * heads
-        var scale = Float32(1.0) / sqrt(Float32(max(1, dim)))
-        self.ctx.enqueue_function[_g3d_cross_attn_kernel](
-            _fp(q.address()),
-            _fp(kv.address()),
-            _fp(out.address()),
-            Int32(q.rows),
-            Int32(kv.rows),
-            Int32(heads * dim),
-            Int32(heads),
-            Int32(dim),
-            scale,
-            grid_dim=(total + 127) // 128,
-            block_dim=128,
-        )
+        self.rt.f32_cross_attn_ptr_dev(q.address(), kv.address(), out.address(), q.rows, kv.rows, heads, dim)
         return out^
 
     def attention(

@@ -535,6 +535,234 @@ def _g3d_res_add_half_kernel(y: FP, x: FP, n_i: Int32):
         y.unsafe_offset(idx).unsafe_store(Float32(Float16(v)))
 
 
+def _g3d_half_round_kernel(x: FP, n_i: Int32):
+    var idx = Int(global_idx.x)
+    if idx < Int(n_i):
+        x.unsafe_offset(idx).unsafe_store(Float32(Float16(x.unsafe_offset(idx).unsafe_load())))
+
+
+def _g3d_silu_half_kernel(x: FP, n_i: Int32, pre_half: Int32, post_half: Int32):
+    var idx = Int(global_idx.x)
+    if idx < Int(n_i):
+        var v = x.unsafe_offset(idx).unsafe_load()
+        if pre_half != 0:
+            v = Float32(Float16(v))
+        v = v / (Float32(1.0) + exp(-v))
+        if post_half != 0:
+            v = Float32(Float16(v))
+        x.unsafe_offset(idx).unsafe_store(v)
+
+
+def _g3d_broadcast_add_half_kernel(base: FP, add_row: FP, dst: FP, rows_i: Int32, cols_i: Int32):
+    var idx = Int(global_idx.x)
+    var rows = Int(rows_i)
+    var cols = Int(cols_i)
+    if idx < rows * cols:
+        var c = idx % cols
+        var v = base.unsafe_offset(idx).unsafe_load() + add_row.unsafe_offset(c).unsafe_load()
+        dst.unsafe_offset(idx).unsafe_store(Float32(Float16(v)))
+
+
+def _g3d_timestep_sin_cos_kernel(dst: FP, time_val: Float32, dim_i: Int32, bf16_i: Int32):
+    var j = Int(global_idx.x)
+    var half_d = Int(dim_i) // 2
+    if j >= half_d:
+        return
+    var tv = Float32(BFloat16(time_val)) if bf16_i != 0 else time_val
+    var phase = tv * exp(Float32(-9.210340372) * Float32(j) / Float32(max(1, half_d)))
+    var cv = cos(phase)
+    var sv = sin(phase)
+    if bf16_i != 0:
+        cv = Float32(BFloat16(cv))
+        sv = Float32(BFloat16(sv))
+    dst.unsafe_offset(j).unsafe_store(cv)
+    dst.unsafe_offset(half_d + j).unsafe_store(sv)
+
+
+def _g3d_euler_cfg_f32_kernel(x: FP, v_u: FP, v_c: FP, n_i: Int32, cfg: Float32, dt: Float32):
+    var idx = Int(global_idx.x)
+    if idx < Int(n_i):
+        var vu = v_u.unsafe_offset(idx).unsafe_load()
+        var vc = v_c.unsafe_offset(idx).unsafe_load()
+        var vel = vu + cfg * (vc - vu)
+        x.unsafe_offset(idx).unsafe_store(x.unsafe_offset(idx).unsafe_load() + dt * vel)
+
+
+def _g3d_unpack_bn_hwc_kernel(z: FP, mean: FP, scale: FP, dst_buf: FP, h_i: Int32, w_i: Int32):
+    """Unpacks `[H, W, 128]` FLUX.2 latent with BN denorm into `[2H, 2W, 32]` strictly on device (#084)."""
+    var idx = Int(global_idx.x)
+    var h = Int(h_i)
+    var w = Int(w_i)
+    if idx >= h * w * 128:
+        return
+    var p = idx // 128
+    var j = idx % 128
+    var py = p // w
+    var px = p % w
+    var dst_y = 2 * py + (j % 4) // 2
+    var dst_x = 2 * px + (j % 2)
+    var dst = (dst_y * (2 * w) + dst_x) * 32 + (j // 4)
+    var v = z.unsafe_offset(idx).unsafe_load() * scale.unsafe_offset(j).unsafe_load() + mean.unsafe_offset(j).unsafe_load()
+    dst_buf.unsafe_offset(dst).unsafe_store(v)
+
+
+def _g3d_conv2d_im2col_hwc_kernel(
+    x: FP,
+    patches: FP,
+    h_i: Int32,
+    w_i: Int32,
+    ci_i: Int32,
+    k_i: Int32,
+    stride_i: Int32,
+    pad_i: Int32,
+    oh_i: Int32,
+    ow_i: Int32,
+):
+    """Device im2col for HWC 2D convolution matching `[co, ci, k, k]` row-major kernel layout (#084)."""
+    var idx = Int(global_idx.x)
+    var oh = Int(oh_i)
+    var ow = Int(ow_i)
+    var ci = Int(ci_i)
+    var k = Int(k_i)
+    var inner = ci * k * k
+    var total = oh * ow * inner
+    if idx >= total:
+        return
+    var row = idx // inner
+    var col_idx = idx % inner
+    var c = col_idx // (k * k)
+    var rem = col_idx % (k * k)
+    var dy = rem // k
+    var dx = rem % k
+    var yy = (row // ow) * Int(stride_i) - Int(pad_i) + dy
+    var xx = (row % ow) * Int(stride_i) - Int(pad_i) + dx
+    var h = Int(h_i)
+    var w = Int(w_i)
+    var val = Float32(0.0)
+    if yy >= 0 and yy < h and xx >= 0 and xx < w:
+        val = x.unsafe_offset((yy * w + xx) * ci + c).unsafe_load()
+    patches.unsafe_offset(idx).unsafe_store(val)
+
+
+def _g3d_group_norm_hwc_stats_kernel(
+    x: FP,
+    stats: FP,
+    n_pix_i: Int32,
+    c_i: Int32,
+    groups_i: Int32,
+    eps: Float32,
+):
+    """Per-group mean & inv_std over HWC tensor (`grid_dim=groups, block_dim=128`, #084)."""
+    var g = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var groups = Int(groups_i)
+    if g >= groups:
+        return
+    var n_pix = Int(n_pix_i)
+    var c = Int(c_i)
+    var span = c // groups
+    var c0 = g * span
+    var count = n_pix * span
+    var sh_sum = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
+    var sh_sq = stack_allocation[_G3D_LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
+
+    var acc = Float32(0.0)
+    var acc_sq = Float32(0.0)
+    var i = tid
+    while i < count:
+        var p = i // span
+        var ch = c0 + (i % span)
+        var v = x.unsafe_offset(p * c + ch).unsafe_load()
+        acc += v
+        acc_sq += v * v
+        i += _G3D_LN_THREADS
+    sh_sum[unsafe_offset=tid] = acc
+    sh_sq[unsafe_offset=tid] = acc_sq
+    barrier()
+
+    var stride = _G3D_LN_THREADS // 2
+    while stride > 0:
+        if tid < stride:
+            sh_sum[unsafe_offset=tid] = sh_sum[unsafe_offset=tid] + sh_sum[unsafe_offset=tid + stride]
+            sh_sq[unsafe_offset=tid] = sh_sq[unsafe_offset=tid] + sh_sq[unsafe_offset=tid + stride]
+        barrier()
+        stride //= 2
+
+    if tid == 0:
+        var inv_n = Float32(1.0) / Float32(max(1, count))
+        var mean = sh_sum[unsafe_offset=0] * inv_n
+        var variance = max(Float32(0.0), sh_sq[unsafe_offset=0] * inv_n - mean * mean)
+        stats.unsafe_offset(g * 2 + 0).unsafe_store(mean)
+        stats.unsafe_offset(g * 2 + 1).unsafe_store(Float32(1.0) / sqrt(variance + eps))
+
+
+def _g3d_group_norm_hwc_apply_kernel(
+    x: FP,
+    y: FP,
+    stats: FP,
+    gain: FP,
+    bias: FP,
+    n_elems_i: Int32,
+    c_i: Int32,
+    span_i: Int32,
+    act_silu: Int32,
+):
+    var idx = Int(global_idx.x)
+    if idx >= Int(n_elems_i):
+        return
+    var c = Int(c_i)
+    var ch = idx % c
+    var g = ch // Int(span_i)
+    var mean = stats.unsafe_offset(g * 2 + 0).unsafe_load()
+    var inv_s = stats.unsafe_offset(g * 2 + 1).unsafe_load()
+    var v = (x.unsafe_offset(idx).unsafe_load() - mean) * inv_s * gain.unsafe_offset(ch).unsafe_load() + bias.unsafe_offset(ch).unsafe_load()
+    if act_silu != 0:
+        v = v / (Float32(1.0) + exp(-v))
+    y.unsafe_offset(idx).unsafe_store(v)
+
+
+def _g3d_upsample_2x_hwc_kernel(x: FP, y: FP, h_i: Int32, w_i: Int32, c_i: Int32):
+    var idx = Int(global_idx.x)
+    var oh = Int(h_i) * 2
+    var ow = Int(w_i) * 2
+    var c = Int(c_i)
+    if idx >= oh * ow * c:
+        return
+    var ch = idx % c
+    var p = idx // c
+    var oy = p // ow
+    var ox = p % ow
+    var src = ((oy // 2) * Int(w_i) + (ox // 2)) * c + ch
+    y.unsafe_offset(idx).unsafe_store(x.unsafe_offset(src).unsafe_load())
+
+
+def _g3d_f32_to_bf16_kernel(src: FP, dst: Pointer[BFloat16, MutAnyOrigin], n_i: Int32):
+    var idx = Int(global_idx.x)
+    if idx < Int(n_i):
+        dst.unsafe_offset(idx).unsafe_store(BFloat16(src.unsafe_offset(idx).unsafe_load()))
+
+
+def _g3d_bf16_to_f32_kernel(src: Pointer[BFloat16, MutAnyOrigin], dst: FP, n_i: Int32):
+    var idx = Int(global_idx.x)
+    if idx < Int(n_i):
+        dst.unsafe_offset(idx).unsafe_store(Float32(src.unsafe_offset(idx).unsafe_load()))
+
+
+def _g3d_dense32_raw_kernel(x: FP, w: FP, b: FP, y: FP, rows_i: Int32, ci_i: Int32, co_i: Int32):
+    var idx = Int(global_idx.x)
+    var rows = Int(rows_i)
+    var ci = Int(ci_i)
+    var co = Int(co_i)
+    if idx >= rows * co:
+        return
+    var r = idx // co
+    var c = idx % co
+    var acc = b.unsafe_offset(c).unsafe_load()
+    for k in range(ci):
+        acc += x.unsafe_offset(r * ci + k).unsafe_load() * w.unsafe_offset(c * ci + k).unsafe_load()
+    y.unsafe_offset(idx).unsafe_store(acc)
+
+
 # ---------------------------------------------------------------------------
 # Persistent Device Activation Handle & Unified `Gen3dGpuRuntime`
 # ---------------------------------------------------------------------------
@@ -612,6 +840,18 @@ struct Gen3dGpuRuntime(Movable):
         var k = self.weight_seq
         self.weight_seq += 4
         return k
+
+    def has_weight_key(self, key: Int) -> Bool:
+        """Returns True if weight `key` is already cached on GPU (avoids CPU re-unpacking, #084)."""
+        if self.gpu:
+            return (key * 2) in self.gpu.value().weights or (key * 2 + 1) in self.gpu.value().weights
+        return False
+
+    def device_ptr(self, act: DeviceActHandle) -> Int:
+        """Returns raw device byte address of `act.slot`, or 0 when host-resident."""
+        if act.on_device and self.gpu and act.slot >= 0:
+            return Int(self.gpu.value().ptr_bytes(act.slot))
+        return 0
 
     def upload_f32(mut self, data: List[Float32], rows: Int, cols: Int) -> DeviceActHandle:
         var h = DeviceActHandle()
@@ -1653,3 +1893,651 @@ struct Gen3dGpuRuntime(Movable):
         out.dtype = DT_F32
         out.on_device = False
         return out^
+
+    # ------------------------------------------------------------------ v13-D 100% GPU-Resident Gen3D Primitives (#084)
+
+    def half_round_dev(mut self, mut x: DeviceActHandle):
+        """In-place FP16 rounding strictly on device (zero host roundtrip, #084)."""
+        var n = x.numel()
+        if x.on_device and self.gpu and n > 0:
+            try:
+                ref gm = self.gpu.value()
+                gm.ctx.enqueue_function[_g3d_half_round_kernel](
+                    gm.ptr_as_fp_bytes(x.slot), Int32(n),
+                    grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
+                )
+                self.gpu_ops += 1
+                return
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        for i in range(n):
+            x.host[i] = Float32(Float16(x.host[i]))
+
+    def silu_half_inplace_dev(mut self, mut x: DeviceActHandle, pre_half: Bool = False, post_half: Bool = False):
+        """In-place SiLU with optional pre/post FP16 rounding strictly on device (#084)."""
+        var n = x.numel()
+        if x.on_device and self.gpu and n > 0:
+            try:
+                ref gm = self.gpu.value()
+                gm.ctx.enqueue_function[_g3d_silu_half_kernel](
+                    gm.ptr_as_fp_bytes(x.slot),
+                    Int32(n),
+                    Int32(1 if pre_half else 0),
+                    Int32(1 if post_half else 0),
+                    grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                    block_dim=_G3D_BLOCK,
+                )
+                self.gpu_ops += 1
+                return
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        for i in range(n):
+            var v = Float32(Float16(x.host[i])) if pre_half else x.host[i]
+            v = v / (Float32(1.0) + exp(-v))
+            x.host[i] = Float32(Float16(v)) if post_half else v
+
+    def broadcast_add_half_dev(mut self, base: DeviceActHandle, add_row: DeviceActHandle) -> DeviceActHandle:
+        """Computes `out[b, c] = half(base[b, c] + add_row[0, c])` strictly on device (#084)."""
+        var out = DeviceActHandle()
+        out.rows = base.rows
+        out.cols = base.cols
+        var n = out.numel()
+        if base.on_device and add_row.on_device and self.gpu and n > 0:
+            try:
+                ref gm = self.gpu.value()
+                var sy = gm.alloc_bytes(n * 4)
+                gm.ctx.enqueue_function[_g3d_broadcast_add_half_kernel](
+                    gm.ptr_as_fp_bytes(base.slot),
+                    gm.ptr_as_fp_bytes(add_row.slot),
+                    gm.ptr_as_fp_bytes(sy),
+                    Int32(base.rows),
+                    Int32(base.cols),
+                    grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                    block_dim=_G3D_BLOCK,
+                )
+                out.slot = sy
+                out.on_device = True
+                self.gpu_ops += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        var y = List[Float32](length=max(0, n), fill=Float32(0.0))
+        for r in range(base.rows):
+            for c in range(base.cols):
+                y[r * base.cols + c] = Float32(Float16(base.host[r * base.cols + c] + add_row.host[c]))
+        out.host = y^
+        out.on_device = False
+        return out^
+
+    def timestep_emb_dev(mut self, time_val: Float32, dim: Int = 256, bf16: Bool = False) -> DeviceActHandle:
+        """Generates sinusoidal `[1, dim]` timestep embedding directly on GPU with ZERO host upload (#084)."""
+        var out = DeviceActHandle()
+        out.rows = 1
+        out.cols = dim
+        var half_d = max(1, dim // 2)
+        if self.gpu and dim > 0:
+            try:
+                ref gm = self.gpu.value()
+                var sy = gm.alloc_bytes(dim * 4)
+                gm.ctx.enqueue_function[_g3d_timestep_sin_cos_kernel](
+                    gm.ptr_as_fp_bytes(sy),
+                    time_val,
+                    Int32(dim),
+                    Int32(1 if bf16 else 0),
+                    grid_dim=(half_d + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                    block_dim=_G3D_BLOCK,
+                )
+                out.slot = sy
+                out.on_device = True
+                self.gpu_ops += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        var y = List[Float32](length=max(0, dim), fill=Float32(0.0))
+        var tv = Float32(BFloat16(time_val)) if bf16 else time_val
+        for j in range(half_d):
+            var phase = tv * exp(Float32(-9.210340372) * Float32(j) / Float32(half_d))
+            var cv = cos(phase)
+            var sv = sin(phase)
+            y[j] = Float32(BFloat16(cv)) if bf16 else cv
+            y[half_d + j] = Float32(BFloat16(sv)) if bf16 else sv
+        out.host = y^
+        out.on_device = False
+        return out^
+
+    def unpack_bn_hwc_dev(
+        mut self,
+        z: DeviceActHandle,
+        h: Int,
+        w: Int,
+        mean_addr: Int,
+        scale_addr: Int,
+        key_base: Int,
+    ) -> DeviceActHandle:
+        """Unpacks `[H*W, 128]` FLUX.2 latent -> `[2H*2W, 32]` with cached BN stats strictly on device (#084)."""
+        var out = DeviceActHandle()
+        out.rows = 4 * h * w
+        out.cols = 32
+        var total = h * w * 128
+        if z.on_device and self.gpu and total > 0:
+            try:
+                ref gm = self.gpu.value()
+                var wm = gm.weight(key_base, mean_addr, 1, 128, False)
+                var ws = gm.weight(key_base + 1, scale_addr, 1, 128, False)
+                var sy = gm.alloc_bytes(total * 4)
+                gm.ctx.enqueue_function[_g3d_unpack_bn_hwc_kernel](
+                    gm.ptr_as_fp_bytes(z.slot),
+                    gm.wptr(wm),
+                    gm.wptr(ws),
+                    gm.ptr_as_fp_bytes(sy),
+                    Int32(h),
+                    Int32(w),
+                    grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                    block_dim=_G3D_BLOCK,
+                )
+                out.slot = sy
+                out.on_device = True
+                self.gpu_ops += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        var y = List[Float32](length=max(0, total), fill=Float32(0.0))
+        var mp = FP(unsafe_from_address=mean_addr)
+        var sp = FP(unsafe_from_address=scale_addr)
+        for p in range(h * w):
+            for j in range(128):
+                var dst = ((2 * (p // w) + (j % 4) // 2) * 2 * w + 2 * (p % w) + j % 2) * 32 + j // 4
+                y[dst] = z.host[p * 128 + j] * sp.unsafe_offset(j).unsafe_load() + mp.unsafe_offset(j).unsafe_load()
+        out.host = y^
+        out.on_device = False
+        return out^
+
+    def conv2d_hwc_dev(
+        mut self,
+        x: DeviceActHandle,
+        h: Int,
+        w: Int,
+        ci: Int,
+        co: Int,
+        k: Int,
+        stride: Int,
+        w_addr: Int,
+        b_addr: Int,
+        weight_key: Int,
+    ) -> DeviceActHandle:
+        """Device-resident 2D HWC convolution (`im2col` + cached-weight `matmul_dev`, zero host sync, #084)."""
+        var oh = max(1, h // stride)
+        var ow = max(1, w // stride)
+        var n_out = oh * ow
+        var inner = ci * k * k
+        var pad = (k // 2) if stride == 1 else 0
+        var out = DeviceActHandle()
+        out.rows = n_out
+        out.cols = co
+        if x.on_device and self.gpu and n_out > 0 and co > 0:
+            try:
+                ref gm = self.gpu.value()
+                var wid = gm.weight(weight_key, w_addr, co, inner, True)
+                var sy = gm.alloc_bytes(n_out * co * 4)
+                if k == 1 and stride == 1:
+                    gm.matmul_dev(gm.ptr_as_fp_bytes(x.slot), wid, gm.ptr_as_fp_bytes(sy), b_addr, weight_key + 1, n_out, inner, co)
+                else:
+                    var sp = gm.alloc_bytes(n_out * inner * 4)
+                    var total_p = n_out * inner
+                    gm.ctx.enqueue_function[_g3d_conv2d_im2col_hwc_kernel](
+                        gm.ptr_as_fp_bytes(x.slot),
+                        gm.ptr_as_fp_bytes(sp),
+                        Int32(h),
+                        Int32(w),
+                        Int32(ci),
+                        Int32(k),
+                        Int32(stride),
+                        Int32(pad),
+                        Int32(oh),
+                        Int32(ow),
+                        grid_dim=(total_p + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                        block_dim=_G3D_BLOCK,
+                    )
+                    gm.matmul_dev(gm.ptr_as_fp_bytes(sp), wid, gm.ptr_as_fp_bytes(sy), b_addr, weight_key + 1, n_out, inner, co)
+                    gm.release_bytes(sp)
+                out.slot = sy
+                out.on_device = True
+                self.gpu_products += 1
+                self.gpu_ops += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        var y = List[Float32](length=max(0, n_out * co), fill=Float32(0.0))
+        var wp = FP(unsafe_from_address=w_addr)
+        var bp = FP(unsafe_from_address=b_addr)
+        for oy in range(oh):
+            for ox in range(ow):
+                var row = oy * ow + ox
+                for oc in range(co):
+                    var acc = bp.unsafe_offset(oc).unsafe_load() if b_addr != 0 else Float32(0.0)
+                    for c in range(ci):
+                        for dy in range(k):
+                            var yy = oy * stride - pad + dy
+                            if yy < 0 or yy >= h:
+                                continue
+                            for dx in range(k):
+                                var xx = ox * stride - pad + dx
+                                if xx < 0 or xx >= w:
+                                    continue
+                                var xv = x.host[(yy * w + xx) * ci + c]
+                                acc += xv * wp.unsafe_offset(oc * inner + (c * k + dy) * k + dx).unsafe_load()
+                    y[row * co + oc] = acc
+        out.host = y^
+        out.on_device = False
+        return out^
+
+    def group_norm_hwc_dev(
+        mut self,
+        x: DeviceActHandle,
+        c: Int,
+        groups: Int,
+        gain_addr: Int,
+        bias_addr: Int,
+        weight_key: Int,
+        activate: Bool = True,
+        eps: Float32 = Float32(1.0e-6),
+    ) -> DeviceActHandle:
+        """Device-resident 32-group HWC GroupNorm + optional SiLU (zero host sync, #084)."""
+        var n_pix = x.rows
+        var total = n_pix * c
+        var ng = max(1, min(groups, c))
+        var span = max(1, c // ng)
+        var out = DeviceActHandle()
+        out.rows = n_pix
+        out.cols = c
+        if x.on_device and self.gpu and total > 0:
+            try:
+                ref gm = self.gpu.value()
+                var wg = gm.weight(weight_key, gain_addr, 1, c, False)
+                var wb = gm.weight(weight_key + 1, bias_addr, 1, c, False)
+                var s_stats = gm.alloc_bytes(ng * 2 * 4)
+                var sy = gm.alloc_bytes(total * 4)
+                gm.ctx.enqueue_function[_g3d_group_norm_hwc_stats_kernel](
+                    gm.ptr_as_fp_bytes(x.slot),
+                    gm.ptr_as_fp_bytes(s_stats),
+                    Int32(n_pix),
+                    Int32(c),
+                    Int32(ng),
+                    eps,
+                    grid_dim=ng,
+                    block_dim=_G3D_LN_THREADS,
+                )
+                gm.ctx.enqueue_function[_g3d_group_norm_hwc_apply_kernel](
+                    gm.ptr_as_fp_bytes(x.slot),
+                    gm.ptr_as_fp_bytes(sy),
+                    gm.ptr_as_fp_bytes(s_stats),
+                    gm.wptr(wg),
+                    gm.wptr(wb),
+                    Int32(total),
+                    Int32(c),
+                    Int32(span),
+                    Int32(1 if activate else 0),
+                    grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                    block_dim=_G3D_BLOCK,
+                )
+                gm.release_bytes(s_stats)
+                out.slot = sy
+                out.on_device = True
+                self.gpu_ops += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        var y = List[Float32](length=max(0, total), fill=Float32(0.0))
+        var gp = FP(unsafe_from_address=gain_addr)
+        var bp = FP(unsafe_from_address=bias_addr)
+        var cnt = Float32(max(1, n_pix * span))
+        for g in range(ng):
+            var mean = Float32(0.0)
+            for p in range(n_pix):
+                for j in range(span):
+                    mean += x.host[p * c + g * span + j]
+            mean /= cnt
+            var var_s = Float32(0.0)
+            for p in range(n_pix):
+                for j in range(span):
+                    var d = x.host[p * c + g * span + j] - mean
+                    var_s += d * d
+            var inv_s = Float32(1.0) / sqrt(var_s / cnt + eps)
+            for p in range(n_pix):
+                for j in range(span):
+                    var ch = g * span + j
+                    var idx = p * c + ch
+                    var v = (x.host[idx] - mean) * inv_s * gp.unsafe_offset(ch).unsafe_load() + bp.unsafe_offset(ch).unsafe_load()
+                    y[idx] = (v / (Float32(1.0) + exp(-v))) if activate else v
+        out.host = y^
+        out.on_device = False
+        return out^
+
+    def upsample_2x_hwc_dev(mut self, x: DeviceActHandle, h: Int, w: Int, c: Int) -> DeviceActHandle:
+        """Device-resident 2x nearest-neighbor spatial upsample on HWC tensor (#084)."""
+        var out = DeviceActHandle()
+        out.rows = (2 * h) * (2 * w)
+        out.cols = c
+        var total = out.numel()
+        if x.on_device and self.gpu and total > 0:
+            try:
+                ref gm = self.gpu.value()
+                var sy = gm.alloc_bytes(total * 4)
+                gm.ctx.enqueue_function[_g3d_upsample_2x_hwc_kernel](
+                    gm.ptr_as_fp_bytes(x.slot),
+                    gm.ptr_as_fp_bytes(sy),
+                    Int32(h),
+                    Int32(w),
+                    Int32(c),
+                    grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                    block_dim=_G3D_BLOCK,
+                )
+                out.slot = sy
+                out.on_device = True
+                self.gpu_ops += 1
+                return out^
+            except:
+                pass
+        self.cpu_fallbacks += 1
+        var y = List[Float32](length=max(0, total), fill=Float32(0.0))
+        for oy in range(2 * h):
+            for ox in range(2 * w):
+                var src = ((oy // 2) * w + (ox // 2)) * c
+                var dst = (oy * (2 * w) + ox) * c
+                for j in range(c):
+                    y[dst + j] = x.host[src + j]
+        out.host = y^
+        out.on_device = False
+        return out^
+
+    def sparse_dit_forward_dev(
+        mut self,
+        x: DeviceActHandle,
+        mod_vec: DeviceActHandle,
+        qkv_w_addr: Int,
+        qkv_b_addr: Int,
+        out_w_addr: Int,
+        out_b_addr: Int,
+        fc1_w_addr: Int,
+        fc1_b_addr: Int,
+        fc2_w_addr: Int,
+        fc2_b_addr: Int,
+        heads: Int,
+        head_dim: Int,
+        window_size: Int,
+        key_base: Int,
+    ) -> DeviceActHandle:
+        """100% GPU-resident `DeviceActHandle`-native Sparse-DiT transformer block
+        (`AdaLN-Zero -> QKV -> Windowed Self-Attention -> Gated Residual -> AdaLN-Zero -> MLP -> Gated Residual`)
+        with ZERO host-RAM roundtrips or CPU weight re-uploads (#084)."""
+        var dim = x.cols
+        var n_tok = x.rows
+        var h_out = self.clone_act(x)
+        var n1 = self.adaln_zero_dev(h_out, mod_vec, 0, 1, False, Float32(1.0e-6))
+        var qkv = self.linear_dev(n1, qkv_w_addr, 3 * dim, dim, qkv_b_addr, qkv_b_addr != 0, key_base, True)
+        self.release_act(n1)
+        var fwd = List[Int](capacity=n_tok)
+        for i in range(n_tok):
+            fwd.append(i)
+        var ws_sz = max(1, min(window_size, max(1, n_tok)))
+        var win_starts = List[Int]()
+        var win_lens = List[Int]()
+        var off = 0
+        while off < n_tok:
+            var wl = min(ws_sz, n_tok - off)
+            win_starts.append(off)
+            win_lens.append(wl)
+            off += wl
+        var attn = self.rope_qk_norm_window_attn_dev(
+            qkv, heads, True, fwd, win_starts, win_lens, key_base + 16
+        )
+        self.release_act(qkv)
+        var proj = self.linear_dev(attn, out_w_addr, dim, dim, out_b_addr, out_b_addr != 0, key_base + 2, True)
+        self.release_act(attn)
+        self.gated_res_add_dev(h_out, proj, mod_vec, 2, False)
+        self.release_act(proj)
+
+        var n2 = self.adaln_zero_dev(h_out, mod_vec, 3, 4, False, Float32(1.0e-6))
+        var mlp = self.linear_gelu_linear_dev(
+            n2, fc1_w_addr, 4 * dim, dim, fc1_b_addr, fc1_b_addr != 0, key_base + 4,
+            fc2_w_addr, dim, fc2_b_addr, fc2_b_addr != 0, key_base + 6,
+        )
+        self.release_act(n2)
+        self.gated_res_add_dev(h_out, mlp, mod_vec, 5, False)
+        self.release_act(mlp)
+        return h_out^
+
+    def sample_x0_gpu(
+        mut self,
+        init_noise: DeviceActHandle,
+        mod_cond: DeviceActHandle,
+        mod_uncond: DeviceActHandle,
+        qkv_w_addr: Int,
+        qkv_b_addr: Int,
+        out_w_addr: Int,
+        out_b_addr: Int,
+        fc1_w_addr: Int,
+        fc1_b_addr: Int,
+        fc2_w_addr: Int,
+        fc2_b_addr: Int,
+        heads: Int,
+        head_dim: Int,
+        window_size: Int,
+        steps: Int,
+        cfg_scale: Float32,
+        key_base: Int,
+    ) -> DeviceActHandle:
+        """100% GPU-resident multi-step Sparse-DiT CFG Euler sampler operating strictly on `DeviceActHandle`s
+        with ZERO per-step host-RAM roundtrips or weight re-uploads (#084)."""
+        var x = self.clone_act(init_noise)
+        var n_steps = max(1, steps)
+        var dt = Float32(1.0) / Float32(n_steps)
+        var n = x.numel()
+        for _ in range(n_steps):
+            var vc = self.sparse_dit_forward_dev(
+                x, mod_cond, qkv_w_addr, qkv_b_addr, out_w_addr, out_b_addr,
+                fc1_w_addr, fc1_b_addr, fc2_w_addr, fc2_b_addr, heads, head_dim, window_size, key_base,
+            )
+            var vu = self.sparse_dit_forward_dev(
+                x, mod_uncond, qkv_w_addr, qkv_b_addr, out_w_addr, out_b_addr,
+                fc1_w_addr, fc1_b_addr, fc2_w_addr, fc2_b_addr, heads, head_dim, window_size, key_base,
+            )
+            if x.on_device and vc.on_device and vu.on_device and self.gpu and n > 0:
+                try:
+                    ref gm = self.gpu.value()
+                    gm.ctx.enqueue_function[_g3d_euler_cfg_f32_kernel](
+                        gm.ptr_as_fp_bytes(x.slot),
+                        gm.ptr_as_fp_bytes(vu.slot),
+                        gm.ptr_as_fp_bytes(vc.slot),
+                        Int32(n),
+                        cfg_scale,
+                        dt,
+                        grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                        block_dim=_G3D_BLOCK,
+                    )
+                    self.gpu_ops += 1
+                except:
+                    self.cpu_fallbacks += 1
+            else:
+                self.cpu_fallbacks += 1
+                for i in range(n):
+                    var vel = vu.host[i] + cfg_scale * (vc.host[i] - vu.host[i])
+                    x.host[i] += dt * vel
+            self.release_act(vu)
+            self.release_act(vc)
+        return x^
+
+    # ------------------------------------------------------------------ Thin Facade Delegates for UltraTexGpu & TrellisGpu (#084)
+
+    def f32_to_bf16_ptr_dev(mut self, src_f32_addr: Int, dst_bf16_addr: Int, n: Int) raises:
+        """Convert device F32 buffer to device BF16 buffer strictly on GPU (zero host sync, #084)."""
+        if n <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        gm.ctx.enqueue_function[_g3d_f32_to_bf16_kernel](
+            FP(unsafe_from_address=src_f32_addr),
+            Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=dst_bf16_addr),
+            Int32(n),
+            grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK,
+            block_dim=_G3D_BLOCK,
+        )
+        self.gpu_ops += 1
+
+    def bf16_to_f32_ptr_dev(mut self, src_bf16_addr: Int, dst_f32_addr: Int, n: Int) raises:
+        """Convert device BF16 buffer to device F32 buffer strictly on GPU (zero host sync, #084)."""
+        if n <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        gm.ctx.enqueue_function[_g3d_bf16_to_f32_kernel](
+            Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=src_bf16_addr),
+            FP(unsafe_from_address=dst_f32_addr),
+            Int32(n),
+            grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK,
+            block_dim=_G3D_BLOCK,
+        )
+        self.gpu_ops += 1
+
+    def bf16_activate_ptr_dev(
+        mut self,
+        dst_addr: Int,
+        res_addr: Int,
+        total_elems: Int,
+        act_mode: Int32,
+        has_res: Bool,
+    ) raises:
+        """Thin `Gen3dGpuRuntime` delegate for in-place BF16 activation (+ optional residual) on external pointers."""
+        if total_elems <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        var sx = gm.alloc_external_typed_slot(dst_addr, total_elems, DT_BF16)
+        var sr = gm.alloc_external_typed_slot(res_addr, total_elems, DT_BF16) if has_res else sx
+        gm.activate_typed_dev(DT_BF16, sx, sr, total_elems, act_mode, has_res)
+        if has_res:
+            gm.unbind_external(sr)
+        gm.unbind_external(sx)
+        self.gpu_ops += 1
+
+    def bf16_linear_ptr_dev(
+        mut self,
+        src_addr: Int,
+        w_addr: Int,
+        dst_addr: Int,
+        rows: Int,
+        k: Int,
+        co: Int,
+        dst_f32: Bool = False,
+    ) raises:
+        """Thin `Gen3dGpuRuntime` delegate for BF16xBF16->(BF16|F32) linear projection on raw device pointers."""
+        if rows <= 0 or k <= 0 or co <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        if dst_f32:
+            var in_ptr = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=src_addr)
+            var w_ptr = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=w_addr)
+            var out_ptr = FP(unsafe_from_address=dst_addr)
+            gm.matmul_mixed_tc_dev[DType.bfloat16, DType.bfloat16, DType.float32, True](
+                in_ptr, w_ptr, out_ptr, out_ptr, False, rows, k, co, TC_ACT_NONE,
+            )
+            self.gpu_products += 1
+            self.gpu_ops += 1
+        else:
+            var sa = gm.alloc_external_typed_slot(src_addr, rows * k, DT_BF16)
+            var sw = gm.alloc_external_typed_slot(w_addr, co * k, DT_BF16)
+            var sc = gm.alloc_external_typed_slot(dst_addr, rows * co, DT_BF16)
+            self.linear_typed_dev[True](DT_BF16, sa, sw, sc, rows, k, co, TC_ACT_NONE)
+            gm.unbind_external(sc)
+            gm.unbind_external(sw)
+            gm.unbind_external(sa)
+
+    def f32_cross_attn_ptr_dev(
+        mut self,
+        q_addr: Int,
+        kv_addr: Int,
+        out_addr: Int,
+        q_rows: Int,
+        kv_rows: Int,
+        heads: Int,
+        dim: Int,
+    ) raises:
+        """Thin `Gen3dGpuRuntime` delegate for unsegmented multi-head cross-attention on raw device pointers."""
+        var total = q_rows * heads
+        if total <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        var scale = Float32(1.0) / sqrt(Float32(max(1, dim)))
+        gm.ctx.enqueue_function[_g3d_cross_attn_kernel](
+            FP(unsafe_from_address=q_addr),
+            FP(unsafe_from_address=kv_addr),
+            FP(unsafe_from_address=out_addr),
+            Int32(q_rows),
+            Int32(kv_rows),
+            Int32(heads * dim),
+            Int32(heads),
+            Int32(dim),
+            scale,
+            grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK,
+            block_dim=_G3D_BLOCK,
+        )
+        self.gpu_ops += 1
+
+    def f32_concat_cols_ptr_dev(
+        mut self, a_addr: Int, b_addr: Int, out_addr: Int, rows: Int, ca: Int, cb: Int
+    ) raises:
+        """Thin `Gen3dGpuRuntime` delegate for column concatenation on raw device pointers."""
+        var total = rows * (ca + cb)
+        if total <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        gm.ctx.enqueue_function[_g3d_concat_cols_kernel](
+            FP(unsafe_from_address=a_addr),
+            FP(unsafe_from_address=b_addr),
+            FP(unsafe_from_address=out_addr),
+            Int32(rows),
+            Int32(ca),
+            Int32(cb),
+            grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK,
+            block_dim=_G3D_BLOCK,
+        )
+        self.gpu_ops += 1
+
+    def f32_dense_ptr_dev(
+        mut self, x_addr: Int, w_addr: Int, b_addr: Int, out_addr: Int, rows: Int, ci: Int, co: Int
+    ) raises:
+        """Thin `Gen3dGpuRuntime` delegate for float32 `y = x @ w^T + b` on raw device pointers."""
+        var total = rows * co
+        if total <= 0 or not self.gpu:
+            return
+        ref gm = self.gpu.value()
+        if rows >= 16 and ci >= 16 and co >= 16:
+            gm.matmul_mixed_tc_dev[DType.float32, DType.float32, DType.float32, True](
+                FP(unsafe_from_address=x_addr),
+                FP(unsafe_from_address=w_addr),
+                FP(unsafe_from_address=out_addr),
+                FP(unsafe_from_address=b_addr),
+                True,
+                rows,
+                ci,
+                co,
+                TC_ACT_NONE,
+            )
+        else:
+            gm.ctx.enqueue_function[_g3d_dense32_raw_kernel](
+                FP(unsafe_from_address=x_addr),
+                FP(unsafe_from_address=w_addr),
+                FP(unsafe_from_address=b_addr),
+                FP(unsafe_from_address=out_addr),
+                Int32(rows),
+                Int32(ci),
+                Int32(co),
+                grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK,
+                block_dim=_G3D_BLOCK,
+            )
+        self.gpu_products += 1
+        self.gpu_ops += 1

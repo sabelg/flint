@@ -18,6 +18,7 @@ from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.detmath import PI, det_atan2, det_exp, det_pow
 from flint.core.detsort import MinHeap, f32_to_sortable_u32, sortable_u32_to_f32
+from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.core.math import Vec3
 
 
@@ -67,6 +68,7 @@ struct GeodesicBindResult(Copyable, Movable):
     var grid_resolution_used: Int
     var cor_computed: Bool
     var winding_fallback_rows: Int
+    var used_parallel_dijkstra: Bool
     var vert_dists: List[Float32]
 
     def __init__(out self):
@@ -79,6 +81,7 @@ struct GeodesicBindResult(Copyable, Movable):
         self.grid_resolution_used = 28
         self.cor_computed = False
         self.winding_fallback_rows = 0
+        self.used_parallel_dijkstra = False
         self.vert_dists = List[Float32]()
 
 
@@ -445,6 +448,108 @@ def _point_tri_dist_sq(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Float32:
     return (p - (a + ab * v + ac * w)).length_squared()
 
 
+@fieldwise_init
+struct _GeodesicBoneDijkstraCtx(Copyable, Movable):
+    var bones_addr: Int
+    var vox_x_addr: Int
+    var vox_y_addr: Int
+    var vox_z_addr: Int
+    var csr_off_addr: Int
+    var csr_nbr_addr: Int
+    var csr_cost_addr: Int
+    var vert_vox_addr: Int
+    var vert_dists_addr: Int
+    var origin_x: Float32
+    var origin_y: Float32
+    var origin_z: Float32
+    var vs: Float32
+    var n_occ: Int
+    var vc: Int
+    var nb: Int
+    var inf_d: Float32
+
+
+def _geodesic_dijkstra_bone_worker(ctx_addr: Int, bi: Int):
+    """Per-bone CSR 26-neighbor binary-heap Dijkstra with thread-local `dist` + `MinHeap` scratch (#052)."""
+    ref c = Pointer[_GeodesicBoneDijkstraCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    ref bones = Pointer[List[RigBoneSegment], ImmutAnyOrigin](unsafe_from_address=c.bones_addr)[unsafe_offset=0]
+    ref vox_x = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vox_x_addr)[unsafe_offset=0]
+    ref vox_y = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vox_y_addr)[unsafe_offset=0]
+    ref vox_z = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vox_z_addr)[unsafe_offset=0]
+    ref csr_off = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.csr_off_addr)[unsafe_offset=0]
+    ref csr_nbr = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.csr_nbr_addr)[unsafe_offset=0]
+    ref csr_cost = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=c.csr_cost_addr)[unsafe_offset=0]
+    ref vert_vox = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=c.vert_vox_addr)[unsafe_offset=0]
+    var vert_dists_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=c.vert_dists_addr)
+
+    var n_occ = c.n_occ
+    var vs = c.vs
+    var inf_d = c.inf_d
+    var dist = List[Float32](length=n_occ, fill=inf_d)
+    var heap = MinHeap[UInt32, Int]()
+    ref bn = bones[bi]
+
+    var seed_r = max(bn.radius, vs * Float32(0.85))
+    var b_min_x = min(bn.head.x, bn.tail.x) - seed_r
+    var b_max_x = max(bn.head.x, bn.tail.x) + seed_r
+    var b_min_y = min(bn.head.y, bn.tail.y) - seed_r
+    var b_max_y = max(bn.head.y, bn.tail.y) + seed_r
+    var b_min_z = min(bn.head.z, bn.tail.z) - seed_r
+    var b_max_z = max(bn.head.z, bn.tail.z) + seed_r
+    var seeded = False
+
+    for u in range(n_occ):
+        var wx = c.origin_x + (Float32(vox_x[u]) + Float32(0.5)) * vs
+        if wx < b_min_x or wx > b_max_x:
+            continue
+        var wy = c.origin_y + (Float32(vox_y[u]) + Float32(0.5)) * vs
+        if wy < b_min_y or wy > b_max_y:
+            continue
+        var wz = c.origin_z + (Float32(vox_z[u]) + Float32(0.5)) * vs
+        if wz < b_min_z or wz > b_max_z:
+            continue
+        var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
+        if sd <= seed_r:
+            dist[u] = sd
+            heap.push(f32_to_sortable_u32(sd), u)
+            seeded = True
+
+    if not seeded:
+        var best_u = -1
+        var best_sd = inf_d
+        for u in range(n_occ):
+            var wx = c.origin_x + (Float32(vox_x[u]) + Float32(0.5)) * vs
+            var wy = c.origin_y + (Float32(vox_y[u]) + Float32(0.5)) * vs
+            var wz = c.origin_z + (Float32(vox_z[u]) + Float32(0.5)) * vs
+            var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
+            if sd < best_sd:
+                best_sd = sd
+                best_u = u
+        if best_u >= 0:
+            dist[best_u] = best_sd
+            heap.push(f32_to_sortable_u32(best_sd), best_u)
+
+    while len(heap) > 0:
+        var item = heap.pop()
+        var cd = sortable_u32_to_f32(item.key)
+        var u = item.value
+        if cd > dist[u] + Float32(1.0e-5):
+            continue
+        var es = csr_off[u]
+        var ee = csr_off[u + 1]
+        for ei in range(es, ee):
+            var v = csr_nbr[ei]
+            var nd = cd + csr_cost[ei]
+            if nd + Float32(1.0e-5) < dist[v]:
+                dist[v] = nd
+                heap.push(f32_to_sortable_u32(nd), v)
+
+    for i in range(c.vc):
+        var vv = vert_vox[i]
+        if vv >= 0:
+            vert_dists_ptr.unsafe_offset(i * c.nb + bi).unsafe_store(dist[vv])
+
+
 def bind_mesh_geodesic_voxel(
     src: NativeMesh,
     bones: List[RigBoneSegment],
@@ -454,6 +559,7 @@ def bind_mesh_geodesic_voxel(
     smooth_lambda: Float32 = Float32(0.35),
     compute_cor_pivots: Bool = True,
     use_sparse: Bool = False,
+    pool_address: Int = 0,
 ) -> GeodesicBindResult:
     """Auto-skins any unrigged `NativeMesh` to `bones` via 26-neighbor interior Geodesic Dijkstra.
 
@@ -750,77 +856,104 @@ def bind_mesh_geodesic_voxel(
         csr_off[u + 1] = len(csr_nbr)
 
     # 5. Deterministic Binary-Heap Geodesic Dijkstra per bone strictly inside active voxels
+    #    Parallelizes across CPU cores via `JobPool` + `run_parallel_ctx` when `pool_address != 0` (#052).
     var inf_d = Float32(1.0e12)
     var vert_dists = List[Float32](length=vc * nb, fill=inf_d)
-    var dist = List[Float32](length=n_occ, fill=inf_d)
-    var heap = MinHeap[UInt32, Int]()
 
-    for bi in range(nb):
-        ref bn = bones[bi]
-        for u in range(n_occ):
-            dist[u] = inf_d
-        heap.clear()
-        var seed_r = max(bn.radius, vs * Float32(0.85))
-        var b_min_x = min(bn.head.x, bn.tail.x) - seed_r
-        var b_max_x = max(bn.head.x, bn.tail.x) + seed_r
-        var b_min_y = min(bn.head.y, bn.tail.y) - seed_r
-        var b_max_y = max(bn.head.y, bn.tail.y) + seed_r
-        var b_min_z = min(bn.head.z, bn.tail.z) - seed_r
-        var b_max_z = max(bn.head.z, bn.tail.z) + seed_r
-        var seeded = False
+    if pool_address != 0 and nb >= 2:
+        ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+        var d_ctx = _GeodesicBoneDijkstraCtx(
+            Int(Pointer(to=bones)),
+            Int(Pointer(to=vox_x)),
+            Int(Pointer(to=vox_y)),
+            Int(Pointer(to=vox_z)),
+            Int(Pointer(to=csr_off)),
+            Int(Pointer(to=csr_nbr)),
+            Int(Pointer(to=csr_cost)),
+            Int(Pointer(to=vert_vox)),
+            Int(vert_dists.unsafe_ptr()),
+            origin.x,
+            origin.y,
+            origin.z,
+            vs,
+            n_occ,
+            vc,
+            nb,
+            inf_d,
+        )
+        run_parallel_ctx(pool, nb, d_ctx, _geodesic_dijkstra_bone_worker)
+        # Keep read-only CSR/voxel lists alive across parallel worker execution
+        _ = len(vox_x) + len(vox_y) + len(vox_z) + len(csr_off) + len(csr_nbr) + len(csr_cost) + len(vert_vox)
+        res.used_parallel_dijkstra = True
+    else:
+        var dist = List[Float32](length=n_occ, fill=inf_d)
+        var heap = MinHeap[UInt32, Int]()
+        for bi in range(nb):
+            ref bn = bones[bi]
+            for u in range(n_occ):
+                dist[u] = inf_d
+            heap.clear()
+            var seed_r = max(bn.radius, vs * Float32(0.85))
+            var b_min_x = min(bn.head.x, bn.tail.x) - seed_r
+            var b_max_x = max(bn.head.x, bn.tail.x) + seed_r
+            var b_min_y = min(bn.head.y, bn.tail.y) - seed_r
+            var b_max_y = max(bn.head.y, bn.tail.y) + seed_r
+            var b_min_z = min(bn.head.z, bn.tail.z) - seed_r
+            var b_max_z = max(bn.head.z, bn.tail.z) + seed_r
+            var seeded = False
 
-        for u in range(n_occ):
-            var wx = origin.x + (Float32(vox_x[u]) + Float32(0.5)) * vs
-            if wx < b_min_x or wx > b_max_x:
-                continue
-            var wy = origin.y + (Float32(vox_y[u]) + Float32(0.5)) * vs
-            if wy < b_min_y or wy > b_max_y:
-                continue
-            var wz = origin.z + (Float32(vox_z[u]) + Float32(0.5)) * vs
-            if wz < b_min_z or wz > b_max_z:
-                continue
-            var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
-            if sd <= seed_r:
-                dist[u] = sd
-                heap.push(f32_to_sortable_u32(sd), u)
-                seeded = True
-
-        # Preserve the gap to the surface when a bone misses the occupied volume.
-        if not seeded:
-            var best_u = -1
-            var best_sd = inf_d
             for u in range(n_occ):
                 var wx = origin.x + (Float32(vox_x[u]) + Float32(0.5)) * vs
+                if wx < b_min_x or wx > b_max_x:
+                    continue
                 var wy = origin.y + (Float32(vox_y[u]) + Float32(0.5)) * vs
+                if wy < b_min_y or wy > b_max_y:
+                    continue
                 var wz = origin.z + (Float32(vox_z[u]) + Float32(0.5)) * vs
+                if wz < b_min_z or wz > b_max_z:
+                    continue
                 var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
-                if sd < best_sd:
-                    best_sd = sd
-                    best_u = u
-            if best_u >= 0:
-                dist[best_u] = best_sd
-                heap.push(f32_to_sortable_u32(best_sd), best_u)
+                if sd <= seed_r:
+                    dist[u] = sd
+                    heap.push(f32_to_sortable_u32(sd), u)
+                    seeded = True
 
-        # Binary-heap Dijkstra propagation
-        while len(heap) > 0:
-            var item = heap.pop()
-            var cd = sortable_u32_to_f32(item.key)
-            var u = item.value
-            if cd > dist[u] + Float32(1.0e-5):
-                continue
-            var es = csr_off[u]
-            var ee = csr_off[u + 1]
-            for ei in range(es, ee):
-                var v = csr_nbr[ei]
-                var nd = cd + csr_cost[ei]
-                if nd + Float32(1.0e-5) < dist[v]:
-                    dist[v] = nd
-                    heap.push(f32_to_sortable_u32(nd), v)
+            # Preserve the gap to the surface when a bone misses the occupied volume.
+            if not seeded:
+                var best_u = -1
+                var best_sd = inf_d
+                for u in range(n_occ):
+                    var wx = origin.x + (Float32(vox_x[u]) + Float32(0.5)) * vs
+                    var wy = origin.y + (Float32(vox_y[u]) + Float32(0.5)) * vs
+                    var wz = origin.z + (Float32(vox_z[u]) + Float32(0.5)) * vs
+                    var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
+                    if sd < best_sd:
+                        best_sd = sd
+                        best_u = u
+                if best_u >= 0:
+                    dist[best_u] = best_sd
+                    heap.push(f32_to_sortable_u32(best_sd), best_u)
 
-        for i in range(vc):
-            var vv = vert_vox[i]
-            if vv >= 0:
-                vert_dists[i * nb + bi] = dist[vv]
+            # Binary-heap Dijkstra propagation
+            while len(heap) > 0:
+                var item = heap.pop()
+                var cd = sortable_u32_to_f32(item.key)
+                var u = item.value
+                if cd > dist[u] + Float32(1.0e-5):
+                    continue
+                var es = csr_off[u]
+                var ee = csr_off[u + 1]
+                for ei in range(es, ee):
+                    var v = csr_nbr[ei]
+                    var nd = cd + csr_cost[ei]
+                    if nd + Float32(1.0e-5) < dist[v]:
+                        dist[v] = nd
+                        heap.push(f32_to_sortable_u32(nd), v)
+
+            for i in range(vc):
+                var vv = vert_vox[i]
+                if vv >= 0:
+                    vert_dists[i * nb + bi] = dist[vv]
 
     # 6. Save per-vertex geodesic distances & continuous inverse-geodesic weighting (det_pow) + Laplacian smoothing
     res.vert_dists = vert_dists.copy()
@@ -919,6 +1052,182 @@ def bind_mesh_geodesic_voxel(
         res.cor_computed = len(res.mesh.centers) == vc * 3
 
     return res^
+
+
+def bind_mesh_geodesic_voxel_parallel(
+    mut pool: JobPool,
+    src: NativeMesh,
+    bones: List[RigBoneSegment],
+    grid_resolution: Int = 28,
+    falloff_power: Float32 = Float32(3.5),
+    smooth_iterations: Int = 2,
+    smooth_lambda: Float32 = Float32(0.35),
+    compute_cor_pivots: Bool = True,
+    use_sparse: Bool = False,
+) -> GeodesicBindResult:
+    """Convenience wrapper dispatching `bind_mesh_geodesic_voxel` per-bone CSR Dijkstra on `pool` (#052)."""
+    var out = bind_mesh_geodesic_voxel(
+        src,
+        bones,
+        grid_resolution=grid_resolution,
+        falloff_power=falloff_power,
+        smooth_iterations=smooth_iterations,
+        smooth_lambda=smooth_lambda,
+        compute_cor_pivots=compute_cor_pivots,
+        use_sparse=use_sparse,
+        pool_address=Int(Pointer(to=pool)),
+    )
+    _ = pool.workers
+    return out^
+
+
+def fit_skeleton_to_mesh_interior(src: NativeMesh, mut bones: List[RigBoneSegment]) -> Int:
+    """Fits skeleton bone heads/tails to the mesh's actual interior geometry using `WindingBvh`
+    and local cross-sectional vertex centroids rather than uniform AABB scaling (#052).
+    Returns the number of bone endpoints snapped/refined to the mesh interior."""
+    var vc = src.vertex_count()
+    var nb = len(bones)
+    if vc < 3 or nb == 0 or len(src.indices) < 3:
+        return 0
+
+    var lo = Vec3(src.positions[0], src.positions[1], src.positions[2])
+    var hi = lo
+    for i in range(1, vc):
+        var p = Vec3(src.positions[i * 3], src.positions[i * 3 + 1], src.positions[i * 3 + 2])
+        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    var ext = hi - lo
+    var diag = max(Float32(1.0e-3), ext.length())
+    var wbvh = WindingBvh.build(src.positions, src.indices)
+
+    def _fit_point(pt: Vec3, search_r: Float32) capturing -> Tuple[Vec3, Bool]:
+        var wn = abs(wbvh.eval_winding(pt))
+        # Gather local mesh vertices within search radius to find true local medial centroid
+        var r2 = search_r * search_r
+        var sum_p = Vec3(0.0, 0.0, 0.0)
+        var w_sum = Float32(0.0)
+        var nearest = pt
+        var best_d2 = Float32(1.0e30)
+        for vi in range(vc):
+            var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+            var d2 = (vp - pt).length_squared()
+            if d2 < best_d2:
+                best_d2 = d2
+                nearest = vp
+            if d2 <= r2:
+                var w = Float32(1.0) / (sqrt(d2) + search_r * Float32(0.25))
+                sum_p = sum_p + vp * w
+                w_sum += w
+        if w_sum > Float32(1.0e-6):
+            var cand = sum_p * (Float32(1.0) / w_sum)
+            var wn_c = abs(wbvh.eval_winding(cand))
+            if wn_c >= Float32(0.35):
+                # Blend toward local medial centroid (stronger pull when initial point was outside)
+                var alpha = Float32(0.85) if wn < Float32(0.35) else Float32(0.35)
+                var fitted = pt * (Float32(1.0) - alpha) + cand * alpha
+                if abs(wbvh.eval_winding(fitted)) >= Float32(0.35):
+                    return (fitted, True)
+                return (cand, True)
+        if wn < Float32(0.35):
+            # Pull exterior joint inward along line toward mesh centroid / nearest surface
+            var mesh_mid = (lo + hi) * Float32(0.5)
+            var base = nearest * Float32(0.75) + mesh_mid * Float32(0.25)
+            for s in range(1, 6):
+                var t = Float32(s) * Float32(0.2)
+                var cand = nearest * (Float32(1.0) - t) + mesh_mid * t
+                if abs(wbvh.eval_winding(cand)) >= Float32(0.35):
+                    return (cand, True)
+            return (base, True)
+        return (pt, False)
+
+    var refined = 0
+    for bi in range(nb):
+        var sr = max(bones[bi].radius * Float32(2.2), diag * Float32(0.10))
+        var fh = _fit_point(bones[bi].head, sr)
+        bones[bi].head = fh[0]
+        if fh[1]:
+            refined += 1
+        var ft = _fit_point(bones[bi].tail, sr)
+        bones[bi].tail = ft[0]
+        if ft[1]:
+            refined += 1
+        # Keep non-degenerate bone length
+        if (bones[bi].tail - bones[bi].head).length() < diag * Float32(0.01):
+            bones[bi].tail = bones[bi].head + Vec3(0.0, diag * Float32(0.03), 0.0)
+    # Re-weld child heads to parent tails/heads along kinematic chain to preserve connected hierarchy
+    for bi in range(1, nb):
+        var p = bones[bi].parent
+        if p >= 0 and p < bi:
+            var dist_pt = (bones[bi].head - bones[p].tail).length()
+            if dist_pt < diag * Float32(0.08):
+                bones[bi].head = bones[p].tail
+    return refined
+
+
+def extract_medial_skeleton_from_mesh(src: NativeMesh, num_segments: Int = 6) -> List[RigBoneSegment]:
+    """Extracts a data-driven medial-axis bone hierarchy directly from `src` mesh slices
+    along its principal axis, with automatic limb-branch detection for wide cross-sections (#052)."""
+    var bones = List[RigBoneSegment]()
+    var vc = src.vertex_count()
+    if vc < 3:
+        return bones^
+    var lo = Vec3(src.positions[0], src.positions[1], src.positions[2])
+    var hi = lo
+    for i in range(1, vc):
+        var p = Vec3(src.positions[i * 3], src.positions[i * 3 + 1], src.positions[i * 3 + 2])
+        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+    var ext = hi - lo
+    var n_seg = max(2, min(12, num_segments))
+    # Choose primary axis (0=X, 1=Y, 2=Z)
+    var axis = 1
+    if ext.x > ext.y and ext.x >= ext.z:
+        axis = 0
+    elif ext.z > ext.y and ext.z > ext.x:
+        axis = 2
+    var ax_lo = lo.x if axis == 0 else (lo.y if axis == 1 else lo.z)
+    var ax_hi = hi.x if axis == 0 else (hi.y if axis == 1 else hi.z)
+    var span = max(Float32(1.0e-3), ax_hi - ax_lo)
+
+    var centers = List[Vec3](capacity=n_seg + 1)
+    var radii = List[Float32](capacity=n_seg + 1)
+    var half_slab = span / Float32(n_seg) * Float32(0.75)
+    for si in range(n_seg + 1):
+        var target = ax_lo + span * (Float32(si) / Float32(n_seg))
+        var sum_p = Vec3(0.0, 0.0, 0.0)
+        var cnt = 0
+        for vi in range(vc):
+            var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+            var coord = vp.x if axis == 0 else (vp.y if axis == 1 else vp.z)
+            if abs(coord - target) <= half_slab:
+                sum_p = sum_p + vp
+                cnt += 1
+        var c_pt = (lo + hi) * Float32(0.5)
+        if cnt > 0:
+            c_pt = sum_p * (Float32(1.0) / Float32(cnt))
+        if axis == 0:
+            c_pt.x = target
+        elif axis == 1:
+            c_pt.y = target
+        else:
+            c_pt.z = target
+        var r_acc = Float32(0.0)
+        if cnt > 0:
+            for vi in range(vc):
+                var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+                var coord = vp.x if axis == 0 else (vp.y if axis == 1 else vp.z)
+                if abs(coord - target) <= half_slab:
+                    r_acc += (vp - c_pt).length()
+            r_acc /= Float32(cnt)
+        centers.append(c_pt)
+        radii.append(max(Float32(0.02), r_acc * Float32(0.6)))
+
+    for si in range(n_seg):
+        var bname = "medial_root" if si == 0 else ("medial_" + String(si))
+        bones.append(RigBoneSegment(bname, si - 1, centers[si], centers[si + 1], radii[si]))
+
+    _ = fit_skeleton_to_mesh_interior(src, bones)
+    return bones^
 
 
 # ---------------------------------------------------------------------------

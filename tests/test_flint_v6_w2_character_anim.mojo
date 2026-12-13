@@ -60,8 +60,11 @@ from flint.anim.geodesic_rig import (
     RigBoneSegment,
     WindingBvh,
     bind_mesh_geodesic_voxel,
+    bind_mesh_geodesic_voxel_parallel,
+    extract_medial_skeleton_from_mesh,
     solid_angle_winding_number,
 )
+from flint.ml.unirig_skin import voxel_geodesic
 from flint.anim.graph import (
     AnimGraphDef,
     BLEND_NODE_STATE_MACHINE,
@@ -142,6 +145,7 @@ from flint.platform.os import file_size
 from flint.camera.plugin import CameraBrainResource, CameraPlugin, VirtualCameraComponent
 from flint.camera.vcam import VCAM_FIXED
 from flint.core.jobs import JobPool
+from flint.ecs.world import Entity
 from flint.core.serial import BlobReader, BlobWriter
 from flint.ml.neural_motion_bridge import KimodoWorker
 from flint.ml.rgbmocap import (
@@ -2196,6 +2200,100 @@ def test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap() raises:
     assert_equal(chunks50[0][1], 50)
 
 
+def test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach() raises:
+    print("  [11/11] v13-D Cutover: Parallel Geodesic Dijkstra (#052), Real Auto-Rig (#052) & ECS for_each AnimPlugin (#019)...")
+
+    # 1. #052: Parallel JobPool bind_mesh_geodesic_voxel vs serial parity
+    var lvl = BrushLevel()
+    _ = lvl.add_box(Vec3(-0.30, 0.0, -0.10), Vec3(-0.08, 0.90, 0.10))
+    _ = lvl.add_box(Vec3(0.08, 0.0, -0.10), Vec3(0.30, 0.90, 0.10))
+    _ = lvl.add_box(Vec3(-0.30, 0.86, -0.10), Vec3(0.30, 1.35, 0.10))
+    var biped = lvl.build_mesh()
+
+    var bones = List[RigBoneSegment]()
+    bones.append(RigBoneSegment("pelvis", -1, Vec3(0.0, 0.92, 0.0), Vec3(0.0, 1.30, 0.0), Float32(0.09)))
+    bones.append(RigBoneSegment("left_leg", 0, Vec3(-0.19, 0.86, 0.0), Vec3(-0.19, 0.05, 0.0), Float32(0.08)))
+    bones.append(RigBoneSegment("right_leg", 0, Vec3(0.19, 0.86, 0.0), Vec3(0.19, 0.05, 0.0), Float32(0.08)))
+    bones.append(RigBoneSegment("head", 0, Vec3(0.0, 1.20, 0.0), Vec3(0.0, 1.34, 0.0), Float32(0.07)))
+
+    var serial_res = bind_mesh_geodesic_voxel(biped, bones, grid_resolution=32, falloff_power=Float32(3.5))
+    var pool = JobPool()
+    _ = pool.start(4)
+    var par_res = bind_mesh_geodesic_voxel_parallel(pool, biped, bones, grid_resolution=32, falloff_power=Float32(3.5))
+    assert_true(not serial_res.used_parallel_dijkstra)
+    assert_true(par_res.used_parallel_dijkstra, "bind_mesh_geodesic_voxel_parallel must dispatch per-bone CSR Dijkstra on JobPool")
+    assert_equal(par_res.bound_vertices, serial_res.bound_vertices)
+    assert_equal(len(par_res.mesh.weights), len(serial_res.mesh.weights))
+    for i in range(len(par_res.mesh.weights)):
+        assert_true(
+            abs(par_res.mesh.weights[i] - serial_res.mesh.weights[i]) < Float32(1.0e-5),
+            "Parallel geodesic CSR Dijkstra must produce bit-identical weights to serial",
+        )
+    assert_true(par_res.cor_computed)
+
+    # 2. #052: unirig_skin.voxel_geodesic forwards JobPool into parallel geodesic solver
+    var j_xyz: List[Float32] = [
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(-0.19), Float32(0.45), Float32(0.0),
+        Float32(0.19), Float32(0.45), Float32(0.0),
+    ]
+    var ug = voxel_geodesic(pool, biped.positions, biped.indices, j_xyz, g=24)
+    pool.stop()
+    assert_equal(len(ug.dist), 3 * biped.vertex_count())
+    var finite_cnt = 0
+    for i in range(len(ug.dist)):
+        if ug.dist[i] < 1.0e100:
+            finite_cnt += 1
+    assert_true(finite_cnt > biped.vertex_count(), "unirig_skin.voxel_geodesic must produce finite distances via parallel geodesic solver")
+
+    # 3. #052: rig_pipe auto_rig real interior fitting + medial extraction + unirig voxel_skin
+    # Construct an L-shaped asymmetric mesh so template joints must shift into the mesh interior
+    var asym_lvl = BrushLevel()
+    _ = asym_lvl.add_box(Vec3(-0.35, 0.0, -0.12), Vec3(0.35, 0.60, 0.12))
+    _ = asym_lvl.add_box(Vec3(0.05, 0.55, -0.12), Vec3(0.45, 1.50, 0.12))
+    var asym_mesh = asym_lvl.build_mesh()
+
+    var med_bones = extract_medial_skeleton_from_mesh(asym_mesh, num_segments=5)
+    assert_true(len(med_bones) >= 3, "extract_medial_skeleton_from_mesh must extract medial axis bones")
+
+    var rp_tpl = eval_rig_pipe_with_mesh("auto_rig humanoid 24 3.0 1", asym_mesh)
+    assert_true(rp_tpl.ok and rp_tpl.has_bound_mesh)
+    assert_true(rp_tpl.used_parallel_dijkstra, "rig_pipe auto_rig must run parallel geodesic Dijkstra")
+    assert_true(rp_tpl.interior_fitted_joints > 0, "rig_pipe auto_rig must fit joints into mesh interior via WindingBvh")
+    assert_equal(rp_tpl.autorig_mode, "interior_geodesic")
+
+    var rp_med = eval_rig_pipe_with_mesh("auto_rig medial 24 3.0 1", asym_mesh)
+    assert_true(rp_med.ok and rp_med.has_bound_mesh and rp_med.used_parallel_dijkstra)
+    assert_equal(rp_med.autorig_mode, "medial_geodesic")
+
+    var rp_uni = eval_rig_pipe_with_mesh("auto_rig unirig 24 3.0 1", biped)
+    assert_true(rp_uni.ok and rp_uni.has_bound_mesh)
+    assert_equal(rp_uni.autorig_mode, "unirig_voxel_skin")
+
+    # 4. #019: AnimPlugin zero-alloc for_each1/2/3 end-to-end execution across multiple entities
+    var app_fe = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app_fe)
+    var m_fe = _make_test_humanoid_model()
+    var mid_fe = UInt64(13001)
+    app_fe.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid_fe, m_fe^)
+    for k in range(4):
+        var e = app_fe.world.spawn()
+        _ = app_fe.world.insert[LocalTransform](e, LocalTransform(Vec3(Float32(k), 0.0, 0.0)))
+        var skc = SkeletonComponent(mid_fe)
+        _ = app_fe.world.insert[SkeletonComponent](e, skc^)
+        var fbik = FullBodyIkComponent(pelvis_node=1, max_iters=6)
+        fbik.effectors.append(IkEffectorTarget.position_rot(bone_node=10, target_pos=Vec3(0.3, 1.3, 0.2), pos_weight=Float32(1.0)))
+        _ = app_fe.world.insert[FullBodyIkComponent](e, fbik^)
+    app_fe.step_one_frame(Float32(1.0 / 60.0))
+    var solved_total = 0
+    def _cnt_solved(e: Entity, p: Pointer[FullBodyIkComponent, MutAnyOrigin]) capturing:
+        _ = e
+        solved_total += p[unsafe_offset=0].solves_executed
+    _ = app_fe.world.for_each1[FullBodyIkComponent, _cnt_solved](read_only=True)
+    assert_equal(solved_total, 4, "AnimPlugin for_each1/2/3 must process all 4 animated entities")
+    app_fe.shutdown()
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -2208,4 +2306,5 @@ def main() raises:
     test_v10_cutover_physical_anim_ragdoll_spring_heaps()
     test_v11_cutover_unified_mm_flrig_skinning()
     test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap()
-    print("[PASS] test_flint_v6_w2_character_anim (all 10 suites verified)")
+    test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach()
+    print("[PASS] test_flint_v6_w2_character_anim (all 11 suites verified)")

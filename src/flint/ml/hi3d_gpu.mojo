@@ -26,7 +26,6 @@ from flint.ml.hi3d_sparse import SparseGrid, SparseParents
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import DT_F32, DT_I32, Tensor
 from flint.ml.trellis_gpu import ACT_GELU, ACT_SILU, FP, IP, Rows, TrellisGpu, half
-from flint.ml.vision_ops import weighted_linear_gpu
 
 comptime _W: Int = 2112
 comptime _D: Int = 96
@@ -55,10 +54,10 @@ def _rope(x: FP, xyz: IP, rows: Int32, stride: Int32, offset: Int32):
     x.unsafe_store(a + 1, half(u * s + v * c))
 
 
-def _silu_inplace(mut x: Tensor):
-    for i in range(len(x.f)):
-        var v = x.f[i]
-        x.f[i] = v / (1 + exp(-v))
+def _hi3d_copy_f32_dev_kernel(src: FP, dst: FP, n_i: Int32):
+    var idx = Int(global_idx.x)
+    if idx < Int(n_i):
+        dst.unsafe_offset(idx).unsafe_store(src.unsafe_offset(idx).unsafe_load())
 
 
 def _half_inplace(mut x: Tensor):
@@ -108,7 +107,7 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
     var zero: DeviceBuffer[DType.float32]
     var positive_kv: List[DeviceBuffer[DType.float32]]
     var negative_kv: List[DeviceBuffer[DType.float32]]
-    var block_modulation: List[Tensor]
+    var block_modulation_dev: DeviceActHandle
 
     def __init__(out self, path: String, var coords: Tensor, var condition: Tensor) raises:
         if (
@@ -167,9 +166,12 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         self.zero = self.gpu.upload(Tensor.zeros([1, 2048])).data.copy()
         self.positive_kv = List[DeviceBuffer[DType.float32]]()
         self.negative_kv = List[DeviceBuffer[DType.float32]]()
-        self.block_modulation = List[Tensor]()
+        var bm_flat = List[Float32](capacity=_BLOCKS * 6 * _W)
         for i in range(_BLOCKS):
-            self.block_modulation.append(self.w.tensor("blocks." + String(i) + ".modulation", [1, 6 * _W]))
+            var bm = self.w.tensor("blocks." + String(i) + ".modulation", [1, 6 * _W])
+            for j in range(6 * _W):
+                bm_flat.append(bm.f[j])
+        self.block_modulation_dev = self.rt.upload_f32(bm_flat, _BLOCKS, 6 * _W)
 
     def _res(mut self, x: Rows, act: Rows, key: String, co: Int, map: Int) raises -> Rows:
         """Hi3D's SparseResBlock3d: convolutions at half width, then a linear to `co`."""
@@ -269,10 +271,67 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         self.layer_keys[name] = k
         return k
 
+    def _linear_rt_dev(
+        mut self, x: DeviceActHandle, key: String, c_out: Int
+    ) raises -> DeviceActHandle:
+        """Cached-weight device-resident linear on `self.rt` (avoids per-step CPU weight re-reads, #084)."""
+        var k = self._rt_key(key)
+        if self.rt.has_weight_key(k):
+            return self.rt.linear_dev(x, 0, c_out, x.cols, 0, True, k, True)
+        var wt = self.w.tensor(key + ".weight", [c_out, x.cols])
+        var bt = self.w.tensor(key + ".bias", [c_out])
+        var y = self.rt.linear_dev(x, wt.fptr(), c_out, x.cols, bt.fptr(), True, k, True)
+        _ = wt.fptr()
+        _ = bt.fptr()
+        return y^
+
+    def _rows_from_act_dev(mut self, act: DeviceActHandle) raises -> Rows:
+        """Device-to-device copy from `Gen3dGpuRuntime` `DeviceActHandle` into `TrellisGpu` `Rows` (ZERO host copy, #084)."""
+        var out = self.gpu.empty(act.rows, act.cols)
+        var n = act.numel()
+        if act.on_device and self.rt.gpu and n > 0:
+            var src_ptr = self.rt.gpu.value().ptr_as_fp_bytes(act.slot)
+            var dst_ptr = FP(unsafe_from_address=out.address())
+            self.gpu.ctx.enqueue_function[_hi3d_copy_f32_dev_kernel](
+                src_ptr, dst_ptr, Int32(n), grid_dim=(n + 255) // 256, block_dim=256,
+            )
+            return out^
+        var t = Tensor.zeros([act.rows, act.cols])
+        self.rt.download_into_ptr(act, t.fptr())
+        return self.gpu.upload(t)
+
+    def _act_from_rows_dev(mut self, r: Rows) raises -> DeviceActHandle:
+        """Device-to-device copy from `TrellisGpu` `Rows` into `Gen3dGpuRuntime` `DeviceActHandle` (ZERO host copy, #084)."""
+        var n = r.count()
+        if self.rt.gpu and n > 0:
+            ref gm = self.rt.gpu.value()
+            var slot = gm.alloc_bytes(n * 4)
+            var h = DeviceActHandle()
+            h.slot = slot
+            h.rows = r.rows
+            h.cols = r.cols
+            h.on_device = True
+            self.gpu.ctx.enqueue_function[_hi3d_copy_f32_dev_kernel](
+                FP(unsafe_from_address=r.address()),
+                gm.ptr_as_fp_bytes(slot),
+                Int32(n),
+                grid_dim=(n + 255) // 256,
+                block_dim=256,
+            )
+            self.rt.gpu_ops += 1
+            return h^
+        var t = self.gpu.download(r)
+        return self.rt.upload_ptr_f32(t.fptr(), r.rows, r.cols)
+
     def sparse_subm_conv_dev(
         mut self, x: DeviceActHandle, key: String, c_out: Int, coarse: Bool = False
     ) raises -> DeviceActHandle:
         """Device-resident 3x3x3 sparse submanifold conv routed through `flint.ml.gen3d_gpu.gen3d_sparse_subm_conv3d_dev`."""
+        var k = self._rt_key(key)
+        if self.rt.has_weight_key(k):
+            return gen3d_sparse_subm_conv3d_dev(
+                self.rt, x, 0, 0, True, self.coarse_table if coarse else self.fine_table, x.rows, c_out, 27, k, True
+            )
         var c_in = x.cols
         var w = self.w.tensor(key + ".weight", [c_out, c_in, 3, 3, 3])
         var b = self.w.tensor(key + ".bias", [c_out])
@@ -281,7 +340,6 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
             for ic in range(c_in):
                 for tp in range(27):
                     w_packed[(oc * 27 + tp) * c_in + ic] = w.fget((oc * c_in + ic) * 27 + tp)
-        var k = self._rt_key(key)
         var y = gen3d_sparse_subm_conv3d_dev(
             self.rt,
             x,
@@ -326,53 +384,36 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         self.rt.release_act(kv)
         return out^
 
-    def cfg_euler_step_dev(
-        mut self,
-        mut x: DeviceActHandle,
-        time: Float32,
-        dt: Float32,
-        cfg_scale: Float32,
-    ) raises:
-        """Evaluates conditional + unconditional velocities and advances `x` via `flint.ml.gen3d_gpu.gen3d_cfg_euler_step_dev`."""
-        var x_host = Tensor.zeros([self.rows, 32])
-        self.rt.download_into_ptr(x, x_host.fptr())
-        var vc_t = self.velocity(x_host, time, True)
-        var vu_t = self.velocity(x_host, time, False)
-        var vc = self.rt.upload_ptr_f32(vc_t.fptr(), self.rows, 32)
-        var vu = self.rt.upload_ptr_f32(vu_t.fptr(), self.rows, 32)
-        gen3d_cfg_euler_step_dev(self.rt, x, vu, vc, cfg_scale, dt, True)
-        self.rt.release_act(vu)
-        self.rt.release_act(vc)
+    def velocity_dev(mut self, x_dev: DeviceActHandle, time: Float32, conditional: Bool) raises -> DeviceActHandle:
+        """100% GPU-resident Hi3D velocity evaluation on `Gen3dGpuRuntime` `DeviceActHandle`s
+        with ZERO intermediate host-RAM roundtrips or per-step CPU weight re-uploads (#084)."""
+        var te0 = self.rt.timestep_emb_dev(time, 256, False)
+        var te1 = self._linear_rt_dev(te0, "t_embedder.mlp.0", _W)
+        self.rt.release_act(te0)
+        self.rt.silu_half_inplace_dev(te1, False, False)
+        var te2 = self._linear_rt_dev(te1, "t_embedder.mlp.2", _W)
+        self.rt.release_act(te1)
 
-    def velocity(mut self, x: Tensor, time: Float32, conditional: Bool) raises -> Tensor:
-        if x.shape != [self.rows, 32] or x.dtype != DT_F32 or len(x.f) != x.numel():
-            raise Error("Expected [N,32] Hi3D latents")
-        # Timestep embedding, shared adaLN row, and input/output projections routed through `Gen3dGpuRuntime`.
-        var te = Tensor.zeros([1, 256])
-        for j in range(128):
-            var phase = time * exp(Float32(-9.210340372) * Float32(j) / 128)
-            te.f[j] = cos(phase)
-            te.f[128 + j] = sin(phase)
-        te = weighted_linear_gpu(self.rt.gpu.value(), self.w, te, "t_embedder.mlp.0", _W)
-        _silu_inplace(te)
-        te = weighted_linear_gpu(self.rt.gpu.value(), self.w, te, "t_embedder.mlp.2", _W)
-        var emb = te.copy()
-        _half_inplace(emb)
-        _silu_inplace(emb)
-        _half_inplace(emb)
-        _silu_inplace(te)
-        var modulation = weighted_linear_gpu(self.rt.gpu.value(), self.w, te, "adaLN_modulation.1", 6 * _W)
-        _half_inplace(modulation)
-        var mods = Tensor.zeros([_BLOCKS, 6 * _W])
-        for b in range(_BLOCKS):
-            for j in range(6 * _W):
-                mods.f[b * 6 * _W + j] = half(self.block_modulation[b].f[j] + modulation.f[j])
-        var h0 = weighted_linear_gpu(self.rt.gpu.value(), self.w, x, "input_layer", 256)
-        _half_inplace(h0)
+        var emb_dev = self.rt.clone_act(te2)
+        self.rt.silu_half_inplace_dev(emb_dev, True, True)
+        self.rt.silu_half_inplace_dev(te2, False, False)
 
-        var act = self.gpu.upload(emb)
-        var mrows = self.gpu.upload(mods)
-        var h = self.gpu.upload(h0)
+        var mod_dev = self._linear_rt_dev(te2, "adaLN_modulation.1", 6 * _W)
+        self.rt.release_act(te2)
+        self.rt.half_round_dev(mod_dev)
+        var mods_dev = self.rt.broadcast_add_half_dev(self.block_modulation_dev, mod_dev)
+        self.rt.release_act(mod_dev)
+
+        var h0_dev = self._linear_rt_dev(x_dev, "input_layer", 256)
+        self.rt.half_round_dev(h0_dev)
+
+        var act = self._rows_from_act_dev(emb_dev)
+        var mrows = self._rows_from_act_dev(mods_dev)
+        var h = self._rows_from_act_dev(h0_dev)
+        self.rt.release_act(emb_dev)
+        self.rt.release_act(mods_dev)
+        self.rt.release_act(h0_dev)
+
         var skip = self._res(h, act, "input_blocks.0.", 256, self.fine_map)
         var pooled = self.gpu.mean_children(skip, self.first, self.child, self.coarse_rows)
         var root = self._res(pooled, act, "input_blocks.1.", _W, self.coarse_map)
@@ -385,17 +426,34 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         var j1 = self.gpu.concat(o0, skip)
         var o1 = self._res(j1, act, "out_blocks.1.", 256, self.fine_map)
         var normed = self.gpu.norm(o1, 1e-5)
-        var out = self.gpu.download(normed)
+        var out_h = self._act_from_rows_dev(normed)
         _ = act.count() + mrows.count() + h.count() + pooled.count() + t.count() + joined.count() + fine.count()
-        _ = o0.count() + j1.count()
-        # Final output projection chained on `Gen3dGpuRuntime` `DeviceActHandle`
-        var out_w = self.w.tensor("out_layer.weight", [32, 256])
-        var out_b = self.w.tensor("out_layer.bias", [32])
-        var out_h = self.rt.upload_ptr_f32(out.fptr(), self.rows, 256)
-        var vel_h = self.rt.linear_dev(out_h, out_w.fptr(), 32, 256, out_b.fptr(), True, self._rt_key("out_layer"), True)
+        _ = o0.count() + j1.count() + normed.count()
+        var vel_h = self._linear_rt_dev(out_h, "out_layer", 32)
         self.rt.release_act(out_h)
+        return vel_h^
+
+    def cfg_euler_step_dev(
+        mut self,
+        mut x: DeviceActHandle,
+        time: Float32,
+        dt: Float32,
+        cfg_scale: Float32,
+    ) raises:
+        """100% GPU-resident CFG Euler step chaining `velocity_dev` + `gen3d_cfg_euler_step_dev` with ZERO host roundtrips (#084)."""
+        var vc = self.velocity_dev(x, time, True)
+        var vu = self.velocity_dev(x, time, False)
+        gen3d_cfg_euler_step_dev(self.rt, x, vu, vc, cfg_scale, dt, True)
+        self.rt.release_act(vu)
+        self.rt.release_act(vc)
+
+    def velocity(mut self, x: Tensor, time: Float32, conditional: Bool) raises -> Tensor:
+        if x.shape != [self.rows, 32] or x.dtype != DT_F32 or len(x.f) != x.numel():
+            raise Error("Expected [N,32] Hi3D latents")
+        var x_dev = self.rt.upload_ptr_f32(x.fptr(), self.rows, 32)
+        var vel_h = self.velocity_dev(x_dev, time, conditional)
+        self.rt.release_act(x_dev)
         var vel = Tensor.zeros([self.rows, 32])
         self.rt.download_into_ptr(vel_h, vel.fptr())
         self.rt.release_act(vel_h)
-        _ = out_w.fptr(); _ = out_b.fptr()
         return vel^

@@ -256,6 +256,34 @@ def _splat_tile_ranges_gpu_kernel(
         tile_ranges.unsafe_offset(tid * 2 + 1).unsafe_store(UInt32(n))
 
 
+def _splat_tile_ranges_devcnt_gpu_kernel(
+    keys_sorted: _UP,
+    tile_ranges: _UP,
+    d_cnt: _UP,
+    max_pairs: Int32,
+    num_tiles: Int32,
+):
+    """Device-count-aware variant of `_splat_tile_ranges_gpu_kernel` (zero host sync, #014)."""
+    var raw_n = Int(d_cnt.unsafe_offset(0).unsafe_load())
+    var n = min(Int(max_pairs), raw_n)
+    var i = Int(global_idx.x)
+    if i >= n:
+        return
+    var tid = Int(keys_sorted.unsafe_offset(i).unsafe_load() >> UInt32(16))
+    if tid >= Int(num_tiles):
+        return
+    if i == 0:
+        tile_ranges.unsafe_offset(tid * 2 + 0).unsafe_store(UInt32(0))
+    else:
+        var prev_tid = Int(keys_sorted.unsafe_offset(i - 1).unsafe_load() >> UInt32(16))
+        if prev_tid != tid:
+            if prev_tid < Int(num_tiles):
+                tile_ranges.unsafe_offset(prev_tid * 2 + 1).unsafe_store(UInt32(i))
+            tile_ranges.unsafe_offset(tid * 2 + 0).unsafe_store(UInt32(i))
+    if i == n - 1:
+        tile_ranges.unsafe_offset(tid * 2 + 1).unsafe_store(UInt32(n))
+
+
 def _splat_zero_u32_gpu_kernel(buf: _UP, n_i: Int32):
     var i = Int(global_idx.x)
     if i < Int(n_i):
@@ -268,13 +296,18 @@ def _splat_zero_f32_gpu_kernel(buf: FP, n_i: Int32):
         buf.unsafe_offset(i).unsafe_store(Float32(0.0))
 
 
+comptime _BLELLOCH_THDS: Int = 256
+comptime _BLELLOCH_ELEMS: Int = 512
+
+
 def _splat_radix_hist_gpu_kernel(
     keys_in: _UP,
     block_hist: _UP,
     n_items: Int32,
+    n_blocks: Int32,
     bit_shift: Int32,
 ):
-    """Pass 1 of stable 2-level 4-bit GPU Radix Sort: per-block 16-bucket histogram."""
+    """Pass 1 of stable 4-bit GPU Radix Sort: digit-major `[16, n_blocks]` histogram for Blelloch scan (#014)."""
     var wg = Int(block_idx.x)
     var lid = Int(thread_idx.x)
     var gid = wg * _RADIX_BLK + lid
@@ -292,41 +325,120 @@ def _splat_radix_hist_gpu_kernel(
         for j in range(_RADIX_BLK):
             if sh_digits[unsafe_offset=j] == target:
                 cnt += 1
-        block_hist.unsafe_offset(wg * _RADIX_BKT + lid).unsafe_store(cnt)
+        # Digit-major layout: one contiguous Blelloch scan over `[16 * n_blocks]` computes all offsets!
+        block_hist.unsafe_offset(lid * Int(n_blocks) + wg).unsafe_store(cnt)
 
 
-def _splat_radix_scan_gpu_kernel(
+def _splat_radix_hist_devcnt_gpu_kernel(
+    keys_in: _UP,
     block_hist: _UP,
-    block_off: _UP,
+    d_cnt: _UP,
+    max_items: Int32,
     n_blocks: Int32,
+    bit_shift: Int32,
 ):
-    """Pass 2 of stable 4-bit GPU Radix Sort (`block_dim=16`): parallel 16-digit bucket-major scan."""
-    var d = Int(thread_idx.x)
-    if d >= _RADIX_BKT:
+    """Device-count-aware digit-major histogram (zero host sync per step, #014)."""
+    var wg = Int(block_idx.x)
+    var lid = Int(thread_idx.x)
+    var n_eff = min(Int(max_items), Int(d_cnt.unsafe_offset(0).unsafe_load()))
+    if wg * _RADIX_BLK >= n_eff:
+        if lid < _RADIX_BKT:
+            block_hist.unsafe_offset(lid * Int(n_blocks) + wg).unsafe_store(UInt32(0))
         return
-    var sh_tot = stack_allocation[_RADIX_BKT, UInt32, address_space=AddressSpace.SHARED]()
-    var sh_pref = stack_allocation[_RADIX_BKT, UInt32, address_space=AddressSpace.SHARED]()
+    var gid = wg * _RADIX_BLK + lid
+    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.SHARED]()
 
-    var run: UInt32 = 0
-    for wg in range(Int(n_blocks)):
-        var idx = wg * _RADIX_BKT + d
-        var c = block_hist.unsafe_offset(idx).unsafe_load()
-        block_off.unsafe_offset(idx).unsafe_store(run)
-        run += c
-    sh_tot[unsafe_offset=d] = run
+    var dig: UInt32 = 255
+    if gid < n_eff:
+        dig = (keys_in.unsafe_offset(gid).unsafe_load() >> UInt32(bit_shift)) & UInt32(0xF)
+    sh_digits[unsafe_offset=lid] = dig
     barrier()
 
-    var base: UInt32 = 0
-    for j in range(d):
-        base += sh_tot[unsafe_offset=j]
-    sh_pref[unsafe_offset=d] = base
-    barrier()
+    if lid < _RADIX_BKT:
+        var cnt: UInt32 = 0
+        var target = UInt32(lid)
+        for j in range(_RADIX_BLK):
+            if sh_digits[unsafe_offset=j] == target:
+                cnt += 1
+        block_hist.unsafe_offset(lid * Int(n_blocks) + wg).unsafe_store(cnt)
 
-    var dbase = sh_pref[unsafe_offset=d]
-    for wg in range(Int(n_blocks)):
-        var idx = wg * _RADIX_BKT + d
-        var loc = block_off.unsafe_offset(idx).unsafe_load()
-        block_off.unsafe_offset(idx).unsafe_store(dbase + loc)
+
+def _splat_blelloch_scan_blocks_gpu_kernel(
+    src: _UP,
+    dst: _UP,
+    blk_sums: _UP,
+    n_elems: Int32,
+    has_blk_sums: Int32,
+):
+    """Multi-block Blelloch parallel up-sweep/down-sweep exclusive prefix scan (`512` elems/block, #014)."""
+    var blk = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var base = blk * _BLELLOCH_ELEMS
+    var sh = stack_allocation[_BLELLOCH_ELEMS, UInt32, address_space=AddressSpace.SHARED]()
+
+    var i0 = base + 2 * tid
+    var i1 = i0 + 1
+    var n = Int(n_elems)
+    sh[unsafe_offset=2 * tid] = src.unsafe_offset(i0).unsafe_load() if i0 < n else UInt32(0)
+    sh[unsafe_offset=2 * tid + 1] = src.unsafe_offset(i1).unsafe_load() if i1 < n else UInt32(0)
+
+    # Up-sweep (reduce) phase
+    var offset = 1
+    var d = _BLELLOCH_ELEMS >> 1
+    while d > 0:
+        barrier()
+        if tid < d:
+            var ai = offset * (2 * tid + 1) - 1
+            var bi = offset * (2 * tid + 2) - 1
+            sh[unsafe_offset=bi] = sh[unsafe_offset=bi] + sh[unsafe_offset=ai]
+        offset <<= 1
+        d >>= 1
+
+    # Save block total & clear root for exclusive scan
+    if tid == 0:
+        if has_blk_sums != 0:
+            blk_sums.unsafe_offset(blk).unsafe_store(sh[unsafe_offset=_BLELLOCH_ELEMS - 1])
+        sh[unsafe_offset=_BLELLOCH_ELEMS - 1] = UInt32(0)
+
+    # Down-sweep phase
+    d = 1
+    while d < _BLELLOCH_ELEMS:
+        offset >>= 1
+        barrier()
+        if tid < d:
+            var ai = offset * (2 * tid + 1) - 1
+            var bi = offset * (2 * tid + 2) - 1
+            var tmp = sh[unsafe_offset=ai]
+            sh[unsafe_offset=ai] = sh[unsafe_offset=bi]
+            sh[unsafe_offset=bi] = sh[unsafe_offset=bi] + tmp
+        d <<= 1
+
+    barrier()
+    if i0 < n:
+        dst.unsafe_offset(i0).unsafe_store(sh[unsafe_offset=2 * tid])
+    if i1 < n:
+        dst.unsafe_offset(i1).unsafe_store(sh[unsafe_offset=2 * tid + 1])
+
+
+def _splat_blelloch_add_offsets_gpu_kernel(
+    dst: _UP,
+    blk_off: _UP,
+    n_elems: Int32,
+):
+    """Adds scanned per-block prefix offsets across each 512-element Blelloch tile (#014)."""
+    var blk = Int(block_idx.x)
+    var tid = Int(thread_idx.x)
+    var add_val = blk_off.unsafe_offset(blk).unsafe_load()
+    if add_val == UInt32(0):
+        return
+    var base = blk * _BLELLOCH_ELEMS
+    var n = Int(n_elems)
+    var i0 = base + 2 * tid
+    var i1 = i0 + 1
+    if i0 < n:
+        dst.unsafe_offset(i0).unsafe_store(dst.unsafe_offset(i0).unsafe_load() + add_val)
+    if i1 < n:
+        dst.unsafe_offset(i1).unsafe_store(dst.unsafe_offset(i1).unsafe_load() + add_val)
 
 
 def _splat_radix_scatter_gpu_kernel(
@@ -336,6 +448,7 @@ def _splat_radix_scatter_gpu_kernel(
     vals_out: _UP,
     block_off: _UP,
     n_items: Int32,
+    n_blocks: Int32,
     bit_shift: Int32,
 ):
     """Pass 3 of stable 4-bit GPU Radix Sort: deterministic shared-memory rank + atomic-free scatter."""
@@ -360,7 +473,48 @@ def _splat_radix_scatter_gpu_kernel(
         for j in range(lid):
             if sh_digits[unsafe_offset=j] == dig:
                 rank += 1
-        var dst = Int(block_off.unsafe_offset(wg * _RADIX_BKT + Int(dig)).unsafe_load() + rank)
+        var dst = Int(block_off.unsafe_offset(Int(dig) * Int(n_blocks) + wg).unsafe_load() + rank)
+        keys_out.unsafe_offset(dst).unsafe_store(key)
+        vals_out.unsafe_offset(dst).unsafe_store(val)
+
+
+def _splat_radix_scatter_devcnt_gpu_kernel(
+    keys_in: _UP,
+    vals_in: _UP,
+    keys_out: _UP,
+    vals_out: _UP,
+    block_off: _UP,
+    d_cnt: _UP,
+    max_items: Int32,
+    n_blocks: Int32,
+    bit_shift: Int32,
+):
+    """Device-count-aware stable scatter (zero host sync per step, #014)."""
+    var wg = Int(block_idx.x)
+    var n_eff = min(Int(max_items), Int(d_cnt.unsafe_offset(0).unsafe_load()))
+    if wg * _RADIX_BLK >= n_eff:
+        return
+    var lid = Int(thread_idx.x)
+    var gid = wg * _RADIX_BLK + lid
+    var sh_digits = stack_allocation[_RADIX_BLK, UInt32, address_space=AddressSpace.SHARED]()
+
+    var active = gid < n_eff
+    var key: UInt32 = 0
+    var val: UInt32 = 0
+    var dig: UInt32 = 255
+    if active:
+        key = keys_in.unsafe_offset(gid).unsafe_load()
+        val = vals_in.unsafe_offset(gid).unsafe_load()
+        dig = (key >> UInt32(bit_shift)) & UInt32(0xF)
+    sh_digits[unsafe_offset=lid] = dig
+    barrier()
+
+    if active:
+        var rank: UInt32 = 0
+        for j in range(lid):
+            if sh_digits[unsafe_offset=j] == dig:
+                rank += 1
+        var dst = Int(block_off.unsafe_offset(Int(dig) * Int(n_blocks) + wg).unsafe_load() + rank)
         keys_out.unsafe_offset(dst).unsafe_store(key)
         vals_out.unsafe_offset(dst).unsafe_store(val)
 
@@ -855,6 +1009,8 @@ struct SplatFitResult(Copyable, Movable):
     var final_loss: Float32
     var steps: Int
     var used_zero_copy: Bool
+    var used_blelloch_scan: Bool
+    var loop_syncs: Int
 
     def __init__(out self):
         self.surfels = List[SurfelGpu]()
@@ -862,6 +1018,94 @@ struct SplatFitResult(Copyable, Movable):
         self.final_loss = Float32(0.0)
         self.steps = 0
         self.used_zero_copy = False
+        self.used_blelloch_scan = False
+        self.loop_syncs = 0
+
+
+def _blelloch_exclusive_scan_u32_gpu(
+    mut ctx: DeviceContext,
+    src_ptr: _UP,
+    dst_ptr: _UP,
+    n_elems: Int,
+    d_l1: DeviceBuffer[DType.uint32],
+    d_l2: DeviceBuffer[DType.uint32],
+) raises:
+    """Hierarchical multi-block Blelloch parallel exclusive prefix scan over `n_elems` uint32s (up to 134M elems, #014)."""
+    if n_elems <= 0:
+        return
+    var n_b0 = (n_elems + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS
+    ctx.enqueue_function[_splat_blelloch_scan_blocks_gpu_kernel](
+        src_ptr,
+        dst_ptr,
+        _uptr(d_l1),
+        Int32(n_elems),
+        Int32(1 if n_b0 > 1 else 0),
+        grid_dim=n_b0,
+        block_dim=_BLELLOCH_THDS,
+    )
+    if n_b0 > 1:
+        var n_b1 = (n_b0 + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS
+        ctx.enqueue_function[_splat_blelloch_scan_blocks_gpu_kernel](
+            _uptr(d_l1),
+            _uptr(d_l1),
+            _uptr(d_l2),
+            Int32(n_b0),
+            Int32(1 if n_b1 > 1 else 0),
+            grid_dim=n_b1,
+            block_dim=_BLELLOCH_THDS,
+        )
+        if n_b1 > 1:
+            ctx.enqueue_function[_splat_blelloch_scan_blocks_gpu_kernel](
+                _uptr(d_l2),
+                _uptr(d_l2),
+                _uptr(d_l2),
+                Int32(n_b1),
+                Int32(0),
+                grid_dim=1,
+                block_dim=_BLELLOCH_THDS,
+            )
+            ctx.enqueue_function[_splat_blelloch_add_offsets_gpu_kernel](
+                _uptr(d_l1),
+                _uptr(d_l2),
+                Int32(n_b0),
+                grid_dim=n_b1,
+                block_dim=_BLELLOCH_THDS,
+            )
+        ctx.enqueue_function[_splat_blelloch_add_offsets_gpu_kernel](
+            dst_ptr,
+            _uptr(d_l1),
+            Int32(n_elems),
+            grid_dim=n_b0,
+            block_dim=_BLELLOCH_THDS,
+        )
+
+
+def blelloch_exclusive_scan_u32_gpu(
+    mut ctx: DeviceContext,
+    vals: List[UInt32],
+) raises -> List[UInt32]:
+    """Runs the multi-block Blelloch parallel exclusive prefix scan on `vals` and returns scanned totals (#014)."""
+    var n = len(vals)
+    var out = List[UInt32](length=n, fill=UInt32(0))
+    if n <= 0:
+        return out^
+    var d_src = ctx.enqueue_create_buffer[DType.uint32](n)
+    var d_dst = ctx.enqueue_create_buffer[DType.uint32](n)
+    var h_src = ctx.enqueue_create_host_buffer[DType.uint32](n)
+    var h_dst = ctx.enqueue_create_host_buffer[DType.uint32](n)
+    for i in range(n):
+        h_src[i] = vals[i]
+    ctx.enqueue_copy(d_src, h_src)
+    var n_l1 = max(1, (n + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var n_l2 = max(1, (n_l1 + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var d_l1 = ctx.enqueue_create_buffer[DType.uint32](n_l1)
+    var d_l2 = ctx.enqueue_create_buffer[DType.uint32](n_l2)
+    _blelloch_exclusive_scan_u32_gpu(ctx, _uptr(d_src), _uptr(d_dst), n, d_l1, d_l2)
+    ctx.enqueue_copy(h_dst, d_dst)
+    ctx.synchronize()
+    for i in range(n):
+        out[i] = h_dst[i]
+    return out^
 
 
 def _radix_sort_u32_pairs_gpu(
@@ -875,10 +1119,15 @@ def _radix_sort_u32_pairs_gpu(
     n: Int,
     num_passes: Int,
 ) raises:
-    """Stable multi-pass 4-bit radix sort (`num_passes` must be even so result lands in `d_keys_a`/`d_vals_a`)."""
+    """Stable multi-pass 4-bit radix sort using multi-block Blelloch parallel prefix scan (#014)."""
     if n <= 1:
         return
     var n_blk = (n + _RADIX_BLK - 1) // _RADIX_BLK
+    var n_scan = n_blk * _RADIX_BKT
+    var n_l1 = max(1, (n_scan + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var n_l2 = max(1, (n_l1 + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var d_l1 = ctx.enqueue_create_buffer[DType.uint32](n_l1)
+    var d_l2 = ctx.enqueue_create_buffer[DType.uint32](n_l2)
     for p in range(num_passes):
         var shift = Int32(p * 4)
         var k_in = _uptr(d_keys_a) if (p % 2 == 0) else _uptr(d_keys_b)
@@ -886,13 +1135,47 @@ def _radix_sort_u32_pairs_gpu(
         var k_out = _uptr(d_keys_b) if (p % 2 == 0) else _uptr(d_keys_a)
         var v_out = _uptr(d_vals_b) if (p % 2 == 0) else _uptr(d_vals_a)
         ctx.enqueue_function[_splat_radix_hist_gpu_kernel](
-            k_in, _uptr(d_bhist), Int32(n), shift, grid_dim=n_blk, block_dim=_RADIX_BLK,
+            k_in, _uptr(d_bhist), Int32(n), Int32(n_blk), shift, grid_dim=n_blk, block_dim=_RADIX_BLK,
         )
-        ctx.enqueue_function[_splat_radix_scan_gpu_kernel](
-            _uptr(d_bhist), _uptr(d_boff), Int32(n_blk), grid_dim=1, block_dim=_RADIX_BKT,
-        )
+        _blelloch_exclusive_scan_u32_gpu(ctx, _uptr(d_bhist), _uptr(d_boff), n_scan, d_l1, d_l2)
         ctx.enqueue_function[_splat_radix_scatter_gpu_kernel](
-            k_in, v_in, k_out, v_out, _uptr(d_boff), Int32(n), shift, grid_dim=n_blk, block_dim=_RADIX_BLK,
+            k_in, v_in, k_out, v_out, _uptr(d_boff), Int32(n), Int32(n_blk), shift, grid_dim=n_blk, block_dim=_RADIX_BLK,
+        )
+
+
+def _radix_sort_u32_pairs_devcnt_gpu(
+    mut ctx: DeviceContext,
+    d_keys_a: DeviceBuffer[DType.uint32],
+    d_vals_a: DeviceBuffer[DType.uint32],
+    d_keys_b: DeviceBuffer[DType.uint32],
+    d_vals_b: DeviceBuffer[DType.uint32],
+    d_bhist: DeviceBuffer[DType.uint32],
+    d_boff: DeviceBuffer[DType.uint32],
+    d_l1: DeviceBuffer[DType.uint32],
+    d_l2: DeviceBuffer[DType.uint32],
+    d_cnt: DeviceBuffer[DType.uint32],
+    max_pairs: Int,
+    num_passes: Int,
+) raises:
+    """Zero-host-sync device-count-aware 4-bit radix sort with multi-block Blelloch parallel scan (#014)."""
+    if max_pairs <= 1:
+        return
+    var n_blk = (max_pairs + _RADIX_BLK - 1) // _RADIX_BLK
+    var n_scan = n_blk * _RADIX_BKT
+    for p in range(num_passes):
+        var shift = Int32(p * 4)
+        var k_in = _uptr(d_keys_a) if (p % 2 == 0) else _uptr(d_keys_b)
+        var v_in = _uptr(d_vals_a) if (p % 2 == 0) else _uptr(d_vals_b)
+        var k_out = _uptr(d_keys_b) if (p % 2 == 0) else _uptr(d_keys_a)
+        var v_out = _uptr(d_vals_b) if (p % 2 == 0) else _uptr(d_vals_a)
+        ctx.enqueue_function[_splat_radix_hist_devcnt_gpu_kernel](
+            k_in, _uptr(d_bhist), _uptr(d_cnt), Int32(max_pairs), Int32(n_blk), shift,
+            grid_dim=n_blk, block_dim=_RADIX_BLK,
+        )
+        _blelloch_exclusive_scan_u32_gpu(ctx, _uptr(d_bhist), _uptr(d_boff), n_scan, d_l1, d_l2)
+        ctx.enqueue_function[_splat_radix_scatter_devcnt_gpu_kernel](
+            k_in, v_in, k_out, v_out, _uptr(d_boff), _uptr(d_cnt), Int32(max_pairs), Int32(n_blk), shift,
+            grid_dim=n_blk, block_dim=_RADIX_BLK,
         )
 
 
@@ -1079,8 +1362,12 @@ def fit_2dgs_surfels_gpu(
     var d_vals_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
     var d_bhist = ctx.enqueue_create_buffer[DType.uint32](pair_blks * _RADIX_BKT)
     var d_boff = ctx.enqueue_create_buffer[DType.uint32](pair_blks * _RADIX_BKT)
+    var scan_n = pair_blks * _RADIX_BKT
+    var scan_l1 = max(1, (scan_n + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var scan_l2 = max(1, (scan_l1 + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var d_scan_l1 = ctx.enqueue_create_buffer[DType.uint32](scan_l1)
+    var d_scan_l2 = ctx.enqueue_create_buffer[DType.uint32](scan_l2)
     var d_cnt = ctx.enqueue_create_buffer[DType.uint32](1)
-    var h_cnt = ctx.enqueue_create_host_buffer[DType.uint32](1)
     var d_ranges = ctx.enqueue_create_buffer[DType.uint32](num_tiles * 2)
 
     var d_pred = ctx.enqueue_create_buffer[DType.float32](npix * 3)
@@ -1106,7 +1393,7 @@ def fit_2dgs_surfels_gpu(
     var grad_total = n * _SPLAT_GRAD_DIM
     var adam_grid = (grad_total + 127) // 128
 
-    # Helper inline: bin & sort tiles + run tile-binned forward pass
+    # Helper inline: bin & sort tiles with multi-block Blelloch scan (zero host sync!) + forward pass
     ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
     ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
         _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
@@ -1118,15 +1405,13 @@ def fit_2dgs_surfels_gpu(
         cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
         grid_dim=(n + 127) // 128, block_dim=128,
     )
-    ctx.enqueue_copy(h_cnt, d_cnt)
-    ctx.synchronize()
-    var n_pairs = min(max_pairs, Int(h_cnt[0]))
-    if n_pairs > 0:
-        _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
-        ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
-            _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
-            grid_dim=(n_pairs + 127) // 128, block_dim=128,
-        )
+    _radix_sort_u32_pairs_devcnt_gpu(
+        ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, d_scan_l1, d_scan_l2, d_cnt, max_pairs, 8
+    )
+    ctx.enqueue_function[_splat_tile_ranges_devcnt_gpu_kernel](
+        _uptr(d_keys_a), _uptr(d_ranges), _uptr(d_cnt), Int32(max_pairs), Int32(num_tiles),
+        grid_dim=(max_pairs + 127) // 128, block_dim=128,
+    )
 
     ctx.enqueue_function[_splat_tile_fwd_gpu_kernel](
         s_ptr, _uptr(d_vals_a), _uptr(d_ranges), _dptr(d_target), _dptr(d_pred), _dptr(d_pix_loss),
@@ -1174,7 +1459,7 @@ def fit_2dgs_surfels_gpu(
             s_ptr, Int32(n), grid_dim=(n + 127) // 128, block_dim=128,
         )
 
-        # Refresh tile bins because `pos`/`rot` moved, then run tile-binned forward pass
+        # Refresh tile bins strictly on GPU with multi-block Blelloch scan & ZERO per-step ctx.synchronize()! (#014)
         ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
         ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
             _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
@@ -1186,15 +1471,13 @@ def fit_2dgs_surfels_gpu(
             cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
             grid_dim=(n + 127) // 128, block_dim=128,
         )
-        ctx.enqueue_copy(h_cnt, d_cnt)
-        ctx.synchronize()
-        n_pairs = min(max_pairs, Int(h_cnt[0]))
-        if n_pairs > 0:
-            _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
-            ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
-                _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
-                grid_dim=(n_pairs + 127) // 128, block_dim=128,
-            )
+        _radix_sort_u32_pairs_devcnt_gpu(
+            ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, d_scan_l1, d_scan_l2, d_cnt, max_pairs, 8
+        )
+        ctx.enqueue_function[_splat_tile_ranges_devcnt_gpu_kernel](
+            _uptr(d_keys_a), _uptr(d_ranges), _uptr(d_cnt), Int32(max_pairs), Int32(num_tiles),
+            grid_dim=(max_pairs + 127) // 128, block_dim=128,
+        )
         ctx.enqueue_function[_splat_tile_fwd_gpu_kernel](
             s_ptr, _uptr(d_vals_a), _uptr(d_ranges), _dptr(d_target), _dptr(d_pred), _dptr(d_pix_loss),
             _dptr(d_pix_T), _uptr(d_pix_last_k),
@@ -1204,6 +1487,9 @@ def fit_2dgs_surfels_gpu(
             tan_hx, tan_hy, sd.x, sd.y, sd.z, sun_rgb.x, sun_rgb.y, sun_rgb.z,
             grid_dim=pix_grid, block_dim=_DIFF_BLK,
         )
+
+    res.used_blelloch_scan = True
+    res.loop_syncs = 0
 
     ctx.enqueue_function[_splat_reduce_loss_gpu_kernel](
         _dptr(d_pix_loss), _dptr(d_loss), Int32(npix), grid_dim=1, block_dim=_DIFF_BLK,

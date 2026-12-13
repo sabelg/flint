@@ -51,9 +51,11 @@ struct TrellisStructureDecoder(Movable):
         channels: Int,
         half: Bool,
     ) raises -> DeviceActHandle:
+        var key = self._key(name)
+        if self.rt.has_weight_key(key):
+            return self.rt.conv3d_ncdhw_dev(x, c_in, edge, channels, 0, 0, key, half)
         var w = self.weights.tensor(name + ".weight", [channels, c_in, 3, 3, 3])
         var b = self.weights.tensor(name + ".bias", [channels])
-        var key = self._key(name)
         var y = self.rt.conv3d_ncdhw_dev(x, c_in, edge, channels, w.fptr(), b.fptr(), key, half)
         _ = w.fptr()
         _ = b.fptr()
@@ -67,9 +69,11 @@ struct TrellisStructureDecoder(Movable):
         name: String,
         half: Bool,
     ) raises -> DeviceActHandle:
+        var key = self._key(name)
+        if self.rt.has_weight_key(key):
+            return self.rt.group_norm_silu_ncdhw_dev(x, c, sites, 0, 0, key, 1, half)
         var scale = self.weights.tensor(name + ".weight", [c])
         var bias = self.weights.tensor(name + ".bias", [c])
-        var key = self._key(name)
         var y = self.rt.group_norm_silu_ncdhw_dev(x, c, sites, scale.fptr(), bias.fptr(), key, 1, half)
         _ = scale.fptr()
         _ = bias.fptr()
@@ -83,7 +87,13 @@ struct TrellisStructureDecoder(Movable):
         channels: Int,
         half: Bool = True,
     ) raises -> DeviceActHandle:
-        """Sparse 3x3x3 submanifold convolution routed through `flint.ml.gen3d_gpu.gen3d_sparse_subm_conv3d_dev`."""
+        """Sparse 3x3x3 submanifold convolution routed through `flint.ml.gen3d_gpu.gen3d_sparse_subm_conv3d_dev`
+        with cached device weights (zero per-step re-packing/re-upload, #084)."""
+        var key = self._key(name)
+        if self.rt.has_weight_key(key):
+            return gen3d_sparse_subm_conv3d_dev(
+                self.rt, x, 0, 0, True, neighbor_map, x.rows, channels, 27, key, half
+            )
         var c_in = x.cols
         var w = self.weights.tensor(name + ".weight", [channels, c_in, 3, 3, 3])
         var b = self.weights.tensor(name + ".bias", [channels])
@@ -92,7 +102,6 @@ struct TrellisStructureDecoder(Movable):
             for ic in range(c_in):
                 for tp in range(27):
                     w_packed[(oc * 27 + tp) * c_in + ic] = w.fget((oc * c_in + ic) * 27 + tp)
-        var key = self._key(name)
         var y = gen3d_sparse_subm_conv3d_dev(
             self.rt, x, Int(w_packed.unsafe_ptr()), b.fptr(), True, neighbor_map, x.rows, channels, 27, key, half
         )
@@ -231,6 +240,35 @@ struct TrellisStructureDecoder(Movable):
             y.f[i] = Float32(Float16(y.f[i] + x.f[i]))
         return y^
 
+    def decode_dev(mut self, latent_dev: DeviceActHandle, edge: Int) raises -> DeviceActHandle:
+        """100% GPU-resident `DeviceActHandle`-native 3D structure decoder (`[8, D^3] -> [1, (4D)^3]`, ZERO host copies, #084)."""
+        var cur_edge = edge
+        var x = self._conv_dev(latent_dev, 8, cur_edge, "input_layer", 512, True)
+        var c = 512
+        for i in range(2):
+            var nxt = self._residual_dev(x, c, cur_edge, "middle_block." + String(i))
+            self.rt.release_act(x)
+            x = nxt^
+        for i in range(8):
+            var name = "blocks." + String(i)
+            if i == 2 or i == 5:
+                var out_c = 128 if i == 2 else 32
+                var up_conv = self._conv_dev(x, c, cur_edge, name + ".conv", out_c * 8, True)
+                self.rt.release_act(x)
+                x = self.rt.shuffle_2x_ncdhw_dev(up_conv, out_c, cur_edge)
+                self.rt.release_act(up_conv)
+                c = out_c
+                cur_edge *= 2
+            else:
+                var nxt = self._residual_dev(x, c, cur_edge, name)
+                self.rt.release_act(x)
+                x = nxt^
+        var normed = self._norm_silu_dev(x, c, cur_edge * cur_edge * cur_edge, "out_layer.0", False)
+        self.rt.release_act(x)
+        var out_dev = self._conv_dev(normed, c, cur_edge, "out_layer.2", 1, False)
+        self.rt.release_act(normed)
+        return out_dev^
+
     def decode(mut self, mut pool: JobPool, latent: Tensor) raises -> Tensor:
         """Decode [8,D,D,D] to [1,4D,4D,4D] occupancy logits, D=16 for the released flow model."""
         if (not latent.is_float() or latent.rank() != 4 or latent.shape[0] != 8 or
@@ -240,32 +278,10 @@ struct TrellisStructureDecoder(Movable):
         if self.rt.has_gpu():
             var edge = latent.shape[1]
             var cur = self.rt.upload_ptr_f32(latent.fptr(), 8, edge * edge * edge)
-            var x = self._conv_dev(cur, 8, edge, "input_layer", 512, True)
+            var out_dev = self.decode_dev(cur, edge)
             self.rt.release_act(cur)
-            var c = 512
-            for i in range(2):
-                var nxt = self._residual_dev(x, c, edge, "middle_block." + String(i))
-                self.rt.release_act(x)
-                x = nxt^
-            for i in range(8):
-                var name = "blocks." + String(i)
-                if i == 2 or i == 5:
-                    var out_c = 128 if i == 2 else 32
-                    var up_conv = self._conv_dev(x, c, edge, name + ".conv", out_c * 8, True)
-                    self.rt.release_act(x)
-                    x = self.rt.shuffle_2x_ncdhw_dev(up_conv, out_c, edge)
-                    self.rt.release_act(up_conv)
-                    c = out_c
-                    edge *= 2
-                else:
-                    var nxt = self._residual_dev(x, c, edge, name)
-                    self.rt.release_act(x)
-                    x = nxt^
-            var normed = self._norm_silu_dev(x, c, edge * edge * edge, "out_layer.0", False)
-            self.rt.release_act(x)
-            var out_dev = self._conv_dev(normed, c, edge, "out_layer.2", 1, False)
-            self.rt.release_act(normed)
-            var out = Tensor.zeros([1, edge, edge, edge])
+            var out_edge = edge * 4
+            var out = Tensor.zeros([1, out_edge, out_edge, out_edge])
             self.rt.download_into_ptr(out_dev, out.fptr())
             self.rt.release_act(out_dev)
             return out^

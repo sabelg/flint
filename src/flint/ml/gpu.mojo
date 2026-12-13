@@ -13,6 +13,7 @@ from std.collections import Dict
 from std.ffi import external_call
 from std.math import exp, erf, tanh, sqrt
 from std.sys import is_nvidia_gpu
+from std.sys._assembly import inlined_assembly
 from std.utils import StaticTuple
 from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.compute.mma import mma
@@ -1660,6 +1661,258 @@ def dtype_byte_size(dtype: Int) -> Int:
     return 1
 
 
+comptime SHARED_IMG_FILTER_BILATERAL_DENOISE: Int = 0
+comptime SHARED_IMG_FILTER_ACES_TONEMAP: Int = 1
+comptime SHARED_IMG_FILTER_SHARPEN: Int = 2
+
+
+@always_inline
+def _surf2d_read_u32(surf: UInt64, byte_x: Int32, y: Int32) -> UInt32:
+    comptime if is_nvidia_gpu():
+        return inlined_assembly[
+            "suld.b.2d.b32.clamp $0, [$1, {$2, $3}];",
+            UInt32,
+            constraints="=r,l,r,r",
+            has_side_effect=False,
+        ](surf, byte_x, y)
+    return UInt32(0)
+
+
+@always_inline
+def _surf2d_write_u32(surf: UInt64, byte_x: Int32, y: Int32, val: UInt32):
+    comptime if is_nvidia_gpu():
+        inlined_assembly[
+            "sust.b.2d.b32.clamp [$0, {$1, $2}], $3;",
+            NoneType,
+            constraints="l,r,r,r",
+            has_side_effect=True,
+        ](surf, byte_x, y, val)
+
+
+@always_inline
+def _surf2d_load_rgba(surf: UInt64, x: Int32, y: Int32, dtype: Int32) -> SIMD[DType.float32, 4]:
+    if dtype == Int32(DT_F32):
+        var bx = x * Int32(16)
+        var r = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(0), y))
+        var g = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(4), y))
+        var b = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(8), y))
+        var a = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(12), y))
+        return SIMD[DType.float32, 4](r, g, b, a)
+    elif dtype == Int32(DT_F16):
+        var bx = x * Int32(8)
+        var rg = _surf2d_read_u32(surf, bx + Int32(0), y)
+        var ba = _surf2d_read_u32(surf, bx + Int32(4), y)
+        var r = Float32(bitcast[DType.float16](UInt16(rg & UInt32(0xFFFF))))
+        var g = Float32(bitcast[DType.float16](UInt16((rg >> UInt32(16)) & UInt32(0xFFFF))))
+        var b = Float32(bitcast[DType.float16](UInt16(ba & UInt32(0xFFFF))))
+        var a = Float32(bitcast[DType.float16](UInt16((ba >> UInt32(16)) & UInt32(0xFFFF))))
+        return SIMD[DType.float32, 4](r, g, b, a)
+    elif dtype == Int32(DT_BF16):
+        var bx = x * Int32(8)
+        var rg = _surf2d_read_u32(surf, bx + Int32(0), y)
+        var ba = _surf2d_read_u32(surf, bx + Int32(4), y)
+        var r = bitcast[DType.float32]((rg & UInt32(0xFFFF)) << UInt32(16))
+        var g = bitcast[DType.float32](rg & UInt32(0xFFFF0000))
+        var b = bitcast[DType.float32]((ba & UInt32(0xFFFF)) << UInt32(16))
+        var a = bitcast[DType.float32](ba & UInt32(0xFFFF0000))
+        return SIMD[DType.float32, 4](r, g, b, a)
+    else:
+        var pk = _surf2d_read_u32(surf, x * Int32(4), y)
+        var inv255 = Float32(1.0 / 255.0)
+        return SIMD[DType.float32, 4](
+            Float32(pk & UInt32(0xFF)) * inv255,
+            Float32((pk >> UInt32(8)) & UInt32(0xFF)) * inv255,
+            Float32((pk >> UInt32(16)) & UInt32(0xFF)) * inv255,
+            Float32((pk >> UInt32(24)) & UInt32(0xFF)) * inv255,
+        )
+
+
+@always_inline
+def _surf2d_store_rgba(surf: UInt64, x: Int32, y: Int32, dtype: Int32, px: SIMD[DType.float32, 4]):
+    if dtype == Int32(DT_F32):
+        var bx = x * Int32(16)
+        _surf2d_write_u32(surf, bx + Int32(0), y, bitcast[DType.uint32](px[0]))
+        _surf2d_write_u32(surf, bx + Int32(4), y, bitcast[DType.uint32](px[1]))
+        _surf2d_write_u32(surf, bx + Int32(8), y, bitcast[DType.uint32](px[2]))
+        _surf2d_write_u32(surf, bx + Int32(12), y, bitcast[DType.uint32](px[3]))
+    elif dtype == Int32(DT_F16):
+        var bx = x * Int32(8)
+        var r16 = UInt32(bitcast[DType.uint16](Float16(px[0])))
+        var g16 = UInt32(bitcast[DType.uint16](Float16(px[1])))
+        var b16 = UInt32(bitcast[DType.uint16](Float16(px[2])))
+        var a16 = UInt32(bitcast[DType.uint16](Float16(px[3])))
+        _surf2d_write_u32(surf, bx + Int32(0), y, r16 | (g16 << UInt32(16)))
+        _surf2d_write_u32(surf, bx + Int32(4), y, b16 | (a16 << UInt32(16)))
+    elif dtype == Int32(DT_BF16):
+        var bx = x * Int32(8)
+        var r16 = (bitcast[DType.uint32](px[0]) >> UInt32(16)) & UInt32(0xFFFF)
+        var g16 = (bitcast[DType.uint32](px[1]) >> UInt32(16)) & UInt32(0xFFFF)
+        var b16 = (bitcast[DType.uint32](px[2]) >> UInt32(16)) & UInt32(0xFFFF)
+        var a16 = (bitcast[DType.uint32](px[3]) >> UInt32(16)) & UInt32(0xFFFF)
+        _surf2d_write_u32(surf, bx + Int32(0), y, r16 | (g16 << UInt32(16)))
+        _surf2d_write_u32(surf, bx + Int32(4), y, b16 | (a16 << UInt32(16)))
+    else:
+        var r8 = UInt32(Int(max(Float32(0.0), min(Float32(255.0), px[0] * Float32(255.0) + Float32(0.5)))))
+        var g8 = UInt32(Int(max(Float32(0.0), min(Float32(255.0), px[1] * Float32(255.0) + Float32(0.5)))))
+        var b8 = UInt32(Int(max(Float32(0.0), min(Float32(255.0), px[2] * Float32(255.0) + Float32(0.5)))))
+        var a8 = UInt32(Int(max(Float32(0.0), min(Float32(255.0), px[3] * Float32(255.0) + Float32(0.5)))))
+        _surf2d_write_u32(
+            surf, x * Int32(4), y, r8 | (g8 << UInt32(8)) | (b8 << UInt32(16)) | (a8 << UInt32(24))
+        )
+
+
+@always_inline
+def _aces_filmic_ch(v: Float32) -> Float32:
+    var x = max(Float32(0.0), v)
+    return (x * (Float32(2.51) * x + Float32(0.03))) / (
+        x * (Float32(2.43) * x + Float32(0.59)) + Float32(0.14)
+    )
+
+
+def _shared_image_surf_filter_gpu_kernel(
+    src_surf: UInt64,
+    dst_surf: UInt64,
+    width: Int32,
+    height: Int32,
+    src_dtype: Int32,
+    dst_dtype: Int32,
+    mode: Int32,
+    strength: Float32,
+):
+    """Zero-copy MAX GPU `CUsurfObject` 2D image filter (`suld.b.2d` / `sust.b.2d`) for
+    edge-preserving bilateral denoising, ACES filmic tonemapping, or unsharp sharpening (#083)."""
+    var x = Int32(global_idx.x)
+    var y = Int32(global_idx.y)
+    if x >= width or y >= height:
+        return
+    var center = _surf2d_load_rgba(src_surf, x, y, src_dtype)
+    var out_px = center
+    if mode == Int32(SHARED_IMG_FILTER_ACES_TONEMAP):
+        var exp_s = max(Float32(0.05), strength)
+        out_px = SIMD[DType.float32, 4](
+            _aces_filmic_ch(center[0] * exp_s),
+            _aces_filmic_ch(center[1] * exp_s),
+            _aces_filmic_ch(center[2] * exp_s),
+            center[3],
+        )
+    elif mode == Int32(SHARED_IMG_FILTER_SHARPEN):
+        var up = _surf2d_load_rgba(src_surf, x, max(Int32(0), y - Int32(1)), src_dtype)
+        var dn = _surf2d_load_rgba(src_surf, x, min(height - Int32(1), y + Int32(1)), src_dtype)
+        var lf = _surf2d_load_rgba(src_surf, max(Int32(0), x - Int32(1)), y, src_dtype)
+        var rt = _surf2d_load_rgba(src_surf, min(width - Int32(1), x + Int32(1)), y, src_dtype)
+        var blur = (up + dn + lf + rt) * Float32(0.25)
+        var amt = max(Float32(0.0), strength)
+        var sharp = center + (center - blur) * amt
+        out_px = SIMD[DType.float32, 4](
+            max(Float32(0.0), sharp[0]),
+            max(Float32(0.0), sharp[1]),
+            max(Float32(0.0), sharp[2]),
+            center[3],
+        )
+    else:
+        # 3x3 edge-preserving bilateral denoise
+        var inv_r2 = Float32(1.0) / max(Float32(1.0e-4), Float32(2.0) * strength * strength * Float32(0.09))
+        var acc = SIMD[DType.float32, 4](0.0)
+        var w_sum = Float32(0.0)
+        for dy in range(-1, 2):
+            var ny = max(Int32(0), min(height - Int32(1), y + Int32(dy)))
+            for dx in range(-1, 2):
+                var nx = max(Int32(0), min(width - Int32(1), x + Int32(dx)))
+                var nb = _surf2d_load_rgba(src_surf, nx, ny, src_dtype)
+                var d_rgb = nb - center
+                var r2 = d_rgb[0] * d_rgb[0] + d_rgb[1] * d_rgb[1] + d_rgb[2] * d_rgb[2]
+                var sp = Float32(1.0) if (dx == 0 and dy == 0) else (
+                    Float32(0.60653066) if (dx == 0 or dy == 0) else Float32(0.36787944)
+                )
+                var w = sp * exp(-r2 * inv_r2)
+                acc += nb * w
+                w_sum += w
+        if w_sum > Float32(1.0e-7):
+            var inv_w = Float32(1.0) / w_sum
+            out_px = SIMD[DType.float32, 4](acc[0] * inv_w, acc[1] * inv_w, acc[2] * inv_w, center[3])
+    _surf2d_store_rgba(dst_surf, x, y, dst_dtype, out_px)
+
+
+def _shared_image_linear_filter_gpu_kernel(
+    src_ptr: FP,
+    dst_ptr: FP,
+    width: Int32,
+    height: Int32,
+    mode: Int32,
+    strength: Float32,
+):
+    """Linear RGBA32F fallback mirror of `_shared_image_surf_filter_gpu_kernel` (#083)."""
+    var x = Int32(global_idx.x)
+    var y = Int32(global_idx.y)
+    if x >= width or y >= height:
+        return
+    var w_i = Int(width)
+    var base = (Int(y) * w_i + Int(x)) * 4
+    var c0 = src_ptr.unsafe_offset(base + 0).unsafe_load()
+    var c1 = src_ptr.unsafe_offset(base + 1).unsafe_load()
+    var c2 = src_ptr.unsafe_offset(base + 2).unsafe_load()
+    var c3 = src_ptr.unsafe_offset(base + 3).unsafe_load()
+    var r_out = c0
+    var g_out = c1
+    var b_out = c2
+    if mode == Int32(SHARED_IMG_FILTER_ACES_TONEMAP):
+        var exp_s = max(Float32(0.05), strength)
+        r_out = _aces_filmic_ch(c0 * exp_s)
+        g_out = _aces_filmic_ch(c1 * exp_s)
+        b_out = _aces_filmic_ch(c2 * exp_s)
+    elif mode == Int32(SHARED_IMG_FILTER_SHARPEN):
+        var y_u = Int(max(Int32(0), y - Int32(1)))
+        var y_d = Int(min(height - Int32(1), y + Int32(1)))
+        var x_l = Int(max(Int32(0), x - Int32(1)))
+        var x_r = Int(min(width - Int32(1), x + Int32(1)))
+        var b0 = (
+            src_ptr.unsafe_offset((y_u * w_i + Int(x)) * 4 + 0).unsafe_load()
+            + src_ptr.unsafe_offset((y_d * w_i + Int(x)) * 4 + 0).unsafe_load()
+            + src_ptr.unsafe_offset((Int(y) * w_i + x_l) * 4 + 0).unsafe_load()
+            + src_ptr.unsafe_offset((Int(y) * w_i + x_r) * 4 + 0).unsafe_load()
+        ) * Float32(0.25)
+        var b1 = (
+            src_ptr.unsafe_offset((y_u * w_i + Int(x)) * 4 + 1).unsafe_load()
+            + src_ptr.unsafe_offset((y_d * w_i + Int(x)) * 4 + 1).unsafe_load()
+            + src_ptr.unsafe_offset((Int(y) * w_i + x_l) * 4 + 1).unsafe_load()
+            + src_ptr.unsafe_offset((Int(y) * w_i + x_r) * 4 + 1).unsafe_load()
+        ) * Float32(0.25)
+        var b2 = (
+            src_ptr.unsafe_offset((y_u * w_i + Int(x)) * 4 + 2).unsafe_load()
+            + src_ptr.unsafe_offset((y_d * w_i + Int(x)) * 4 + 2).unsafe_load()
+            + src_ptr.unsafe_offset((Int(y) * w_i + x_l) * 4 + 2).unsafe_load()
+            + src_ptr.unsafe_offset((Int(y) * w_i + x_r) * 4 + 2).unsafe_load()
+        ) * Float32(0.25)
+        var amt = max(Float32(0.0), strength)
+        r_out = max(Float32(0.0), c0 + (c0 - b0) * amt)
+        g_out = max(Float32(0.0), c1 + (c1 - b1) * amt)
+        b_out = max(Float32(0.0), c2 + (c2 - b2) * amt)
+    else:
+        var inv_r2 = Float32(1.0) / max(Float32(1.0e-4), Float32(2.0) * strength * strength * Float32(0.09))
+        var a0 = Float32(0.0); var a1 = Float32(0.0); var a2 = Float32(0.0); var ws = Float32(0.0)
+        for dy in range(-1, 2):
+            var ny = Int(max(Int32(0), min(height - Int32(1), y + Int32(dy))))
+            for dx in range(-1, 2):
+                var nx = Int(max(Int32(0), min(width - Int32(1), x + Int32(dx))))
+                var nb = (ny * w_i + nx) * 4
+                var n0 = src_ptr.unsafe_offset(nb + 0).unsafe_load()
+                var n1 = src_ptr.unsafe_offset(nb + 1).unsafe_load()
+                var n2 = src_ptr.unsafe_offset(nb + 2).unsafe_load()
+                var d0 = n0 - c0; var d1 = n1 - c1; var d2 = n2 - c2
+                var sp = Float32(1.0) if (dx == 0 and dy == 0) else (
+                    Float32(0.60653066) if (dx == 0 or dy == 0) else Float32(0.36787944)
+                )
+                var w = sp * exp(-(d0 * d0 + d1 * d1 + d2 * d2) * inv_r2)
+                a0 += n0 * w; a1 += n1 * w; a2 += n2 * w; ws += w
+        if ws > Float32(1.0e-7):
+            var iw = Float32(1.0) / ws
+            r_out = a0 * iw; g_out = a1 * iw; b_out = a2 * iw
+    dst_ptr.unsafe_offset(base + 0).unsafe_store(r_out)
+    dst_ptr.unsafe_offset(base + 1).unsafe_store(g_out)
+    dst_ptr.unsafe_offset(base + 2).unsafe_store(b_out)
+    dst_ptr.unsafe_offset(base + 3).unsafe_store(c3)
+
+
 struct GpuMatmul(Movable):
     """Resident weights on one MAX `DeviceContext`, keyed by (value id, transposed)."""
     var ctx: DeviceContext
@@ -1702,7 +1955,7 @@ struct GpuMatmul(Movable):
     var ext_caps: Dict[Int, Int]
     var ext_dtypes: Dict[Int, Int]                # dtype tag per external slot (DT_F32/DT_F16/DT_BF16/DT_I8)
     var ext_bytes: Dict[Int, Int]                 # raw byte capacity per external slot
-    var ext_images: Dict[Int, StaticTuple[Int, 6]] # externally bound VkImage->CUDA/HIP mipmapped arrays
+    var ext_images: Dict[Int, StaticTuple[Int, 7]] # externally bound VkImage->CUDA/HIP mipmapped arrays + CUsurfObject (#083)
     var next_ext_slot: Int
     var downloads: Int
     var uploads: Int
@@ -1751,7 +2004,7 @@ struct GpuMatmul(Movable):
         self.ext_caps = Dict[Int, Int]()
         self.ext_dtypes = Dict[Int, Int]()
         self.ext_bytes = Dict[Int, Int]()
-        self.ext_images = Dict[Int, StaticTuple[Int, 6]]()
+        self.ext_images = Dict[Int, StaticTuple[Int, 7]]()
         self.next_ext_slot = -1
         self.downloads = 0
         self.uploads = 0
@@ -2108,10 +2361,11 @@ struct GpuMatmul(Movable):
         width: Int,
         height: Int,
         dtype: Int,
+        surface_object_handle: Int = 0,
     ):
-        """Bind an imported `SharedGpuImage` (`VkImage` opaque FD -> CUDA/HIP mipmapped array) at `slot`."""
-        self.ext_images[slot] = StaticTuple[Int, 6](
-            ext_mem_handle, mipmapped_array_handle, level0_array_handle, width, height, dtype
+        """Bind an imported `SharedGpuImage` (`VkImage` opaque FD -> CUDA/HIP mipmapped array + `CUsurfObject`) at `slot`."""
+        self.ext_images[slot] = StaticTuple[Int, 7](
+            ext_mem_handle, mipmapped_array_handle, level0_array_handle, width, height, dtype, surface_object_handle
         )
 
     def alloc_external_image_slot(
@@ -2122,18 +2376,19 @@ struct GpuMatmul(Movable):
         width: Int,
         height: Int,
         dtype: Int,
+        surface_object_handle: Int = 0,
     ) -> Int:
-        """Allocate a fresh non-colliding negative slot ID bound to a `SharedGpuImage` handle."""
+        """Allocate a fresh non-colliding negative slot ID bound to a `SharedGpuImage` handle + `CUsurfObject`."""
         var slot = self.next_ext_slot
         self.next_ext_slot -= 1
         self.bind_external_image(
-            slot, ext_mem_handle, mipmapped_array_handle, level0_array_handle, width, height, dtype
+            slot, ext_mem_handle, mipmapped_array_handle, level0_array_handle, width, height, dtype, surface_object_handle
         )
         return slot
 
     def unbind_external_image(mut self, slot: Int):
         if slot in self.ext_images:
-            _ = self.ext_images.pop(slot, StaticTuple[Int, 6](0, 0, 0, 0, 0, DT_F16))
+            _ = self.ext_images.pop(slot, StaticTuple[Int, 7](0, 0, 0, 0, 0, DT_F16, 0))
 
     def is_external_image(self, slot: Int) -> Bool:
         return slot in self.ext_images
@@ -2153,6 +2408,93 @@ struct GpuMatmul(Movable):
             var t = info.value()
             return t[2] if t[2] != 0 else t[1]
         return 0
+
+    def external_image_surface_handle(self, slot: Int) -> Int:
+        """Return the CUDA `CUsurfObject` handle for a bound `SharedGpuImage` slot (#083)."""
+        var info = self.ext_images.get(slot)
+        if info:
+            return info.value()[6]
+        return 0
+
+    def run_shared_image_filter_dev(
+        mut self,
+        src_slot: Int,
+        dst_slot: Int,
+        mode: Int = SHARED_IMG_FILTER_BILATERAL_DENOISE,
+        strength: Float32 = Float32(1.0),
+        sync: Bool = False,
+    ) raises -> Bool:
+        """Zero-copy MAX GPU `CUsurfObject` surface-read/write post-processing / denoising kernel
+        operating directly on bound `SharedGpuImage` slots (`suld.b.2d` / `sust.b.2d`, #083)."""
+        var s_info = self.ext_images.get(src_slot)
+        var d_info = self.ext_images.get(dst_slot)
+        if not s_info or not d_info:
+            return False
+        var ts = s_info.value()
+        var td = d_info.value()
+        var w = min(ts[3], td[3])
+        var h = min(ts[4], td[4])
+        if w <= 0 or h <= 0:
+            return False
+        var src_surf = ts[6]
+        var dst_surf = td[6]
+        if src_surf != 0 and dst_surf != 0:
+            self.ctx.enqueue_function[_shared_image_surf_filter_gpu_kernel](
+                UInt64(src_surf),
+                UInt64(dst_surf),
+                Int32(w),
+                Int32(h),
+                Int32(ts[5]),
+                Int32(td[5]),
+                Int32(mode),
+                strength,
+                grid_dim=((w + 15) // 16, (h + 15) // 16),
+                block_dim=(16, 16),
+            )
+            if sync:
+                self.ctx.synchronize()
+            return True
+        # Linear RGBA32F fallback when bound via external device buffer pointers
+        var sp = self.ext_ptrs.get(src_slot)
+        var dp = self.ext_ptrs.get(dst_slot)
+        if sp and dp and sp.value() != 0 and dp.value() != 0:
+            self.run_shared_image_filter_linear_dev(
+                FP(unsafe_from_address=sp.value()),
+                FP(unsafe_from_address=dp.value()),
+                w,
+                h,
+                mode,
+                strength,
+                sync,
+            )
+            return True
+        return False
+
+    def run_shared_image_filter_linear_dev(
+        mut self,
+        src_ptr: FP,
+        dst_ptr: FP,
+        width: Int,
+        height: Int,
+        mode: Int = SHARED_IMG_FILTER_BILATERAL_DENOISE,
+        strength: Float32 = Float32(1.0),
+        sync: Bool = False,
+    ) raises:
+        """Runs the shared-image bilateral denoise / ACES tonemap / sharpen kernel on linear RGBA32F device memory."""
+        if width <= 0 or height <= 0:
+            return
+        self.ctx.enqueue_function[_shared_image_linear_filter_gpu_kernel](
+            src_ptr,
+            dst_ptr,
+            Int32(width),
+            Int32(height),
+            Int32(mode),
+            strength,
+            grid_dim=((width + 15) // 16, (height + 15) // 16),
+            block_dim=(16, 16),
+        )
+        if sync:
+            self.ctx.synchronize()
 
     def release(mut self, slot: Int):
         """Returns a pooled buffer to the unified `pool_bytes` allocator; safe for in-order reuse."""

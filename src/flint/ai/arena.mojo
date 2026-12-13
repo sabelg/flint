@@ -152,7 +152,7 @@ struct TabularQPolicy(Copyable, Movable):
                 else:
                     act = self.best_action(s_b, st.action_mask)
                 st = env.step(act)
-                var next_q = Float32(0.0) if st.is_done() else self.max_q(env.state_bucket(), st.action_mask)
+                var next_q = Float32(0.0) if st.terminated else self.max_q(env.state_bucket(), st.action_mask)
                 var idx = self._idx(s_b, act)
                 var td = st.reward + self.gamma * next_q - self.q_table[idx]
                 self.q_table[idx] += self.alpha * td
@@ -343,18 +343,24 @@ struct VecRolloutBatch(Copyable, Movable):
     """Flat batched rollout output from `VecAgentEnv.step_batch`."""
     var num_envs: Int
     var obs_dim: Int
-    var obs: List[Float32]      # [num_envs * obs_dim]
-    var rewards: List[Float32]  # [num_envs]
-    var dones: List[Bool]       # [num_envs]
-    var wins: List[Bool]        # [num_envs]
-    var masks: List[List[Bool]] # per-env legal action mask
+    var obs: List[Float32]        # [num_envs * obs_dim]
+    var final_obs: List[Float32]  # [num_envs * obs_dim] pre-reset obs for time-limit V(s_T) bootstrap (#088)
+    var rewards: List[Float32]    # [num_envs]
+    var dones: List[Bool]         # [num_envs] terminated or truncated
+    var terminateds: List[Bool]   # [num_envs] true absorbing terminal state
+    var truncateds: List[Bool]    # [num_envs] horizon/time-limit truncation (bootstrap V(s_T))
+    var wins: List[Bool]          # [num_envs]
+    var masks: List[List[Bool]]   # per-env legal action mask
 
     def __init__(out self, num_envs: Int = 0, obs_dim: Int = 0):
         self.num_envs = max(0, num_envs)
         self.obs_dim = max(0, obs_dim)
         self.obs = List[Float32](length=self.num_envs * self.obs_dim, fill=Float32(0.0))
+        self.final_obs = List[Float32](length=self.num_envs * self.obs_dim, fill=Float32(0.0))
         self.rewards = List[Float32](length=self.num_envs, fill=Float32(0.0))
         self.dones = List[Bool](length=self.num_envs, fill=False)
+        self.terminateds = List[Bool](length=self.num_envs, fill=False)
+        self.truncateds = List[Bool](length=self.num_envs, fill=False)
         self.wins = List[Bool](length=self.num_envs, fill=False)
         self.masks = List[List[Bool]](capacity=self.num_envs)
         for _ in range(self.num_envs):
@@ -366,6 +372,7 @@ struct _VecStepCtx[E: AgentEnv](Movable):
     var envs_ptr: Int
     var actions_ptr: Int
     var results_ptr: Int
+    var final_obs_ptr: Int
     var seeds_ptr: Int
     var auto_reset: Bool
 
@@ -375,13 +382,15 @@ def _vec_step_worker[E: AgentEnv](ctx_addr: Int, env_idx: Int):
     ref envs = Pointer[List[E], origin=MutAnyOrigin](unsafe_from_address=ctx.envs_ptr)[unsafe_offset=0]
     ref actions = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=ctx.actions_ptr)[unsafe_offset=0]
     ref results = Pointer[List[EnvStepResult], origin=MutAnyOrigin](unsafe_from_address=ctx.results_ptr)[unsafe_offset=0]
+    ref final_obs = Pointer[List[List[Float32]], origin=MutAnyOrigin](unsafe_from_address=ctx.final_obs_ptr)[unsafe_offset=0]
     ref seeds = Pointer[List[UInt64], origin=MutAnyOrigin](unsafe_from_address=ctx.seeds_ptr)[unsafe_offset=0]
     var act = actions[env_idx]
     var res = envs[env_idx].step(act)
+    final_obs[env_idx] = res.observation.copy()
     if ctx.auto_reset and res.is_done():
         seeds[env_idx] += UInt64(1315423911)
         var reset_r = envs[env_idx].replay(seeds[env_idx])
-        # Keep terminal reward/done/win while exposing fresh reset observation & mask
+        # Keep terminal reward/done/terminated/truncated/win while exposing fresh reset observation & mask
         res.observation = reset_r.observation.copy()
         res.action_mask = reset_r.action_mask.copy()
     results[env_idx] = res^
@@ -438,13 +447,16 @@ struct VecAgentEnv[E: AgentEnv](Copyable, Movable):
         for i in range(n):
             safe_acts.append(actions[i] if i < len(actions) else 0)
         var step_res = List[EnvStepResult](capacity=n)
+        var final_obs_list = List[List[Float32]](capacity=n)
         for _ in range(n):
             step_res.append(EnvStepResult())
+            final_obs_list.append(List[Float32]())
 
         var ctx = _VecStepCtx[Self.E](
             Int(Pointer(to=self.envs)),
             Int(Pointer(to=safe_acts)),
             Int(Pointer(to=step_res)),
+            Int(Pointer(to=final_obs_list)),
             Int(Pointer(to=self.seeds)),
             auto_reset,
         )
@@ -455,14 +467,20 @@ struct VecAgentEnv[E: AgentEnv](Copyable, Movable):
             for i in range(n):
                 _vec_step_worker[Self.E](Int(Pointer(to=ctx)), i)
         _ = len(safe_acts)
+        _ = len(final_obs_list)
 
         var batch = VecRolloutBatch(n, self.obs_dim)
         for i in range(n):
             ref r = step_res[i]
             for d in range(min(self.obs_dim, len(r.observation))):
                 batch.obs[i * self.obs_dim + d] = r.observation[d]
+            ref fobs = final_obs_list[i]
+            for d in range(min(self.obs_dim, len(fobs))):
+                batch.final_obs[i * self.obs_dim + d] = fobs[d]
             batch.rewards[i] = r.reward
             batch.dones[i] = r.is_done()
+            batch.terminateds[i] = r.terminated
+            batch.truncateds[i] = r.truncated and (not r.terminated)
             batch.wins[i] = r.won
             batch.masks[i] = r.action_mask.copy()
         self.total_steps += n

@@ -13,6 +13,7 @@ from flint.ml.tensor import Tensor, DT_F32
 from flint.ml.ultratex_attention import _selected_attention, _precision
 from flint.ml.ops import matmul_2d
 from flint.ml.vision_ops import weighted_linear
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle
 from flint.ml.ultratex_gpu import UltraTexGpu
 from flint.ml.ultratex_gpu_attention import (
     gpu_sparse_attention,
@@ -636,16 +637,12 @@ struct UltraTexDiT(Movable):
         var txt_slot = self._ensure_cached_txt_device(ctx, d)
         self._ensure_cached_rots_device(image_ids, txt_slot, ctx.shape[0], d)
 
-        var time_emb = Tensor.zeros([1, 256])
-        for j in range(128):
-            var phase = _precision(time * 1000, self.bf16) * exp(
-                -Float32(9.210340372) * Float32(j) / 128
-            )
-            time_emb.f[j] = _precision(cos(phase), self.bf16)
-            time_emb.f[j + 128] = _precision(sin(phase), self.bf16)
-
+        # Generate sinusoidal [1, 256] timestep embedding 100% on GPU (zero per-step host upload, #084).
         var device = self.gpu[0].ctx
-        var t_dev = DeviceRows.upload(device, time_emb)
+        var t_act = self.gpu[0].rt.timestep_emb_dev(time * Float32(1000.0), 256, self.bf16)
+        var t_dev = DeviceRows.empty(device, 1, 256)
+        self.gpu[0].rt.f32_to_bf16_ptr_dev(self.gpu[0].rt.device_ptr(t_act), Int(t_dev.buf.unsafe_ptr()), 256)
+        self.gpu[0].rt.release_act(t_act)
         var vec_dev = self._device_linear(t_dev, "time_in.in_layer", self.width)
         self.gpu[0].silu_bf16_inplace(vec_dev.buf, vec_dev.rows * vec_dev.cols)
         vec_dev = self._device_linear(vec_dev, "time_in.out_layer", self.width)
@@ -666,6 +663,72 @@ struct UltraTexDiT(Movable):
         return self._device_velocity_rows_resident(
             image_rows, txt_slot, im, tm, sm, final_dev
         )
+
+    def velocity_act_dev(
+        mut self,
+        x_dev: DeviceActHandle,
+        image_ids: Tensor,
+        ctx: Tensor,
+        time: Float32,
+    ) raises -> DeviceActHandle:
+        """100% GPU-resident `DeviceActHandle`-native velocity prediction (zero host roundtrip, #084)."""
+        var n_img = x_dev.rows
+        var n_cols = x_dev.cols
+        var total = n_img * n_cols
+        var device = self.gpu[0].ctx
+        var in_rows = DeviceRows.empty(device, n_img, n_cols)
+        self.gpu[0].rt.f32_to_bf16_ptr_dev(self.gpu[0].rt.device_ptr(x_dev), Int(in_rows.buf.unsafe_ptr()), total)
+        var vel_rows = self.velocity_device(in_rows, image_ids, ctx, time)
+        var out_act = DeviceActHandle()
+        out_act.rows = vel_rows.rows
+        out_act.cols = vel_rows.cols
+        var out_n = out_act.numel()
+        if self.gpu[0].rt.has_gpu() and out_n > 0:
+            ref gm = self.gpu[0].rt.gpu.value()
+            var slot = gm.alloc_bytes(out_n * 4)
+            self.gpu[0].rt.bf16_to_f32_ptr_dev(Int(vel_rows.buf.unsafe_ptr()), Int(gm.ptr_bytes(slot)), out_n)
+            out_act.slot = slot
+            out_act.on_device = True
+            return out_act^
+        var host_v = vel_rows.host()
+        out_act.host = host_v.f.copy()
+        out_act.on_device = False
+        return out_act^
+
+    def sample_flow_dev(
+        mut self,
+        x_init: DeviceActHandle,
+        image_ids: Tensor,
+        ctx: Tensor,
+        steps: Int,
+    ) raises -> DeviceActHandle:
+        """100% GPU-resident multi-step Euler flow sampling over `DeviceActHandle` (zero per-step host sync, #084)."""
+        var n_steps = max(1, steps)
+        var dt = Float32(1.0) / Float32(n_steps)
+        var n_img = x_init.rows
+        var n_cols = x_init.cols
+        var total = n_img * n_cols
+        var device = self.gpu[0].ctx
+        var cur = DeviceRows.empty(device, n_img, n_cols)
+        self.gpu[0].rt.f32_to_bf16_ptr_dev(self.gpu[0].rt.device_ptr(x_init), Int(cur.buf.unsafe_ptr()), total)
+        for s in range(n_steps):
+            var t = Float32(1.0) - Float32(s) * dt
+            var vel = self.velocity_device(cur, image_ids, ctx, t)
+            self.gpu[0].euler_cfg_step_dev(cur.buf, vel.buf, vel.buf, total, Float32(1.0), -dt, False)
+        var out_act = DeviceActHandle()
+        out_act.rows = cur.rows
+        out_act.cols = cur.cols
+        if self.gpu[0].rt.has_gpu() and total > 0:
+            ref gm = self.gpu[0].rt.gpu.value()
+            var slot = gm.alloc_bytes(total * 4)
+            self.gpu[0].rt.bf16_to_f32_ptr_dev(Int(cur.buf.unsafe_ptr()), Int(gm.ptr_bytes(slot)), total)
+            out_act.slot = slot
+            out_act.on_device = True
+            return out_act^
+        var host_x = cur.host()
+        out_act.host = host_x.f.copy()
+        out_act.on_device = False
+        return out_act^
 
     def velocity(
         mut self, image: Tensor, image_ids: Tensor, ctx: Tensor, time: Float32

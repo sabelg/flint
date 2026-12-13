@@ -334,7 +334,7 @@ struct UltraTexVAE(Movable):
 
     def decode(mut self, z: Tensor) raises -> Tensor:
         """Decode one normalized HWC latent tile with the trained UltraTex decoder.
-        """
+        When GPU is active, uploads once, runs `decode_device` 100% GPU-resident on `Gen3dGpuRuntime`, and downloads once."""
         if (
             z.dtype != DT_F32
             or len(z.shape) != 3
@@ -343,9 +343,18 @@ struct UltraTexVAE(Movable):
             or len(z.f) != z.numel()
         ):
             raise Error("Expected [H,W,128] packed FLUX.2 latents")
+        var h = z.shape[0]
         var width = z.shape[1]
-        var x = Tensor.zeros([z.shape[0] * 2, width * 2, 32])
-        for p in range(z.shape[0] * width):
+        if self.rt.has_gpu():
+            var z_dev = self.rt.upload_ptr_f32(z.fptr(), h * width, 128)
+            var out_dev = self.decode_device(z_dev, h, width)
+            self.rt.release_act(z_dev)
+            var out_rgb = Tensor.zeros([h * 16, width * 16, 3])
+            self.rt.download_into_ptr(out_dev, out_rgb.fptr())
+            self.rt.release_act(out_dev)
+            return out_rgb^
+        var x = Tensor.zeros([h * 2, width * 2, 32])
+        for p in range(h * width):
             for j in range(128):
                 var dst = (
                     (2 * (p // width) + (j % 4) // 2) * 2 * width
@@ -400,6 +409,88 @@ struct UltraTexVAE(Movable):
         self.layer_keys[name] = k
         return k
 
+    def _conv_dec_dev(
+        mut self,
+        x: DeviceActHandle,
+        h: Int,
+        w: Int,
+        ci: Int,
+        co: Int,
+        k: Int,
+        key: String,
+    ) raises -> DeviceActHandle:
+        var wk = self._rt_key("dec." + key)
+        if self.rt.has_weight_key(wk):
+            return self.rt.conv2d_hwc_dev(x, h, w, ci, co, k, 1, 0, 0, wk)
+        var wt = self.decoder.tensor(key + ".weight", [co, ci, k, k])
+        var bt = self.decoder.tensor(key + ".bias", [co])
+        var y = self.rt.conv2d_hwc_dev(x, h, w, ci, co, k, 1, wt.fptr(), bt.fptr(), wk)
+        _ = wt.fptr()
+        _ = bt.fptr()
+        return y^
+
+    def _group_dec_dev(
+        mut self,
+        x: DeviceActHandle,
+        c: Int,
+        key: String,
+        activate: Bool = True,
+    ) raises -> DeviceActHandle:
+        var wk = self._rt_key("dec.gn." + key)
+        if self.rt.has_weight_key(wk):
+            return self.rt.group_norm_hwc_dev(x, c, 32, 0, 0, wk, activate, Float32(1.0e-6))
+        var gt = self.decoder.tensor(key + ".weight", [c])
+        var bt = self.decoder.tensor(key + ".bias", [c])
+        var y = self.rt.group_norm_hwc_dev(x, c, 32, gt.fptr(), bt.fptr(), wk, activate, Float32(1.0e-6))
+        _ = gt.fptr()
+        _ = bt.fptr()
+        return y^
+
+    def _res_dec_dev(
+        mut self,
+        x: DeviceActHandle,
+        h: Int,
+        w: Int,
+        ci: Int,
+        co: Int,
+        key: String,
+    ) raises -> DeviceActHandle:
+        var n1 = self._group_dec_dev(x, ci, key + ".norm1", True)
+        var h1 = self._conv_dec_dev(n1, h, w, ci, co, 3, key + ".conv1")
+        self.rt.release_act(n1)
+        var n2 = self._group_dec_dev(h1, co, key + ".norm2", True)
+        self.rt.release_act(h1)
+        var h2 = self._conv_dec_dev(n2, h, w, co, co, 3, key + ".conv2")
+        self.rt.release_act(n2)
+        if ci != co:
+            var sc = self._conv_dec_dev(x, h, w, ci, co, 1, key + ".nin_shortcut")
+            self.rt.res_add_dev(h2, sc)
+            self.rt.release_act(sc)
+        else:
+            self.rt.res_add_dev(h2, x)
+        return h2^
+
+    def _mid_dec_dev(mut self, x_in: DeviceActHandle, h: Int, w: Int) raises -> DeviceActHandle:
+        var x = self._res_dec_dev(x_in, h, w, 512, 512, "mid.block_1")
+        var norm = self._group_dec_dev(x, 512, "mid.attn_1.norm", False)
+        var q = self._conv_dec_dev(norm, h, w, 512, 512, 1, "mid.attn_1.q")
+        var k = self._conv_dec_dev(norm, h, w, 512, 512, 1, "mid.attn_1.k")
+        var v = self._conv_dec_dev(norm, h, w, 512, 512, 1, "mid.attn_1.v")
+        self.rt.release_act(norm)
+        var kv = self.rt.concat_cols_dev(k, v)
+        self.rt.release_act(k)
+        self.rt.release_act(v)
+        var att = self.rt.cross_attn_dev(q, kv, 1, 512)
+        self.rt.release_act(q)
+        self.rt.release_act(kv)
+        var proj = self._conv_dec_dev(att, h, w, 512, 512, 1, "mid.attn_1.proj_out")
+        self.rt.release_act(att)
+        self.rt.res_add_dev(x, proj)
+        self.rt.release_act(proj)
+        var out = self._res_dec_dev(x, h, w, 512, 512, "mid.block_2")
+        self.rt.release_act(x)
+        return out^
+
     def cfg_euler_step_dev(
         mut self,
         mut z_dev: DeviceActHandle,
@@ -418,14 +509,12 @@ struct UltraTexVAE(Movable):
         w: Int,
         seg_offsets: List[Int32] = List[Int32](),
     ) raises -> DeviceActHandle:
-        """Device-resident UltraTex latent decoder operating on `DeviceActHandle` (`[h*w, 128]`),
-        wiring `flint.ml.gen3d_gpu.gen3d_segmented_attention_dev` & `gen3d_sparse_subm_conv3d_dev`
-        on `Gen3dGpuRuntime` and returning the decoded RGB `DeviceActHandle` (`[h*16 * w*16, 3]`) on device."""
+        """100% GPU-resident UltraTex FLUX.2 latent decoder operating strictly on `Gen3dGpuRuntime`
+        `DeviceActHandle`s (`[h*w, 128] -> [h*16 * w*16, 3]`) with ZERO host-RAM roundtrips (#084)."""
         if h < 1 or w < 1 or z_dev.cols != 128 or z_dev.rows != h * w:
             raise Error("UltraTexVAE.decode_device: expected [h*w, 128] DeviceActHandle")
-        var z_host = Tensor.zeros([h, w, 128])
-        self.rt.download_into_ptr(z_dev, z_host.fptr())
-        # Optional device-side mid segmented self-attention refinement hook when seg_offsets provided
+
+        var z_cur = self.rt.clone_act(z_dev)
         if len(seg_offsets) >= 2:
             var segs = List[Int32](length=2 * z_dev.rows, fill=Int32(0))
             for si in range(len(seg_offsets) - 1):
@@ -434,15 +523,50 @@ struct UltraTexVAE(Movable):
                 for r in range(a, b):
                     segs[2 * r] = Int32(a)
                     segs[2 * r + 1] = Int32(b)
-            var kv = self.rt.concat_cols_dev(z_dev, z_dev)
-            var refined = gen3d_segmented_attention_dev(self.rt, z_dev, 0, kv, 0, 128, 4, 32, segs)
+            var kv = self.rt.concat_cols_dev(z_cur, z_cur)
+            var refined = gen3d_segmented_attention_dev(self.rt, z_cur, 0, kv, 0, 128, 4, 32, segs)
             self.rt.release_act(kv)
-            self.rt.download_into_ptr(refined, z_host.fptr())
-            self.rt.release_act(refined)
-        var rgb = self.decode(z_host)
-        var out_rows = rgb.shape[0] * rgb.shape[1]
-        var out_dev = self.rt.upload_ptr_f32(rgb.fptr(), out_rows, 3)
-        return out_dev^
+            self.rt.release_act(z_cur)
+            z_cur = refined^
+
+        var bn_key = self._rt_key("bn.stats")
+        var unpacked = self.rt.unpack_bn_hwc_dev(z_cur, h, w, self.mean.fptr(), self.scale.fptr(), bn_key)
+        self.rt.release_act(z_cur)
+        var cur_h = h * 2
+        var cur_w = w * 2
+        var cur_c = 32
+
+        var pq = self._conv_dec_dev(unpacked, cur_h, cur_w, 32, 32, 1, "post_quant_conv")
+        self.rt.release_act(unpacked)
+        var x = self._conv_dec_dev(pq, cur_h, cur_w, 32, 512, 3, "conv_in")
+        self.rt.release_act(pq)
+        cur_c = 512
+
+        var mid_out = self._mid_dec_dev(x, cur_h, cur_w)
+        self.rt.release_act(x)
+        x = mid_out^
+
+        for stage in range(3, -1, -1):
+            var key = "up." + String(stage) + "."
+            var co = min(512, 128 << stage)
+            for b in range(3):
+                var nxt = self._res_dec_dev(x, cur_h, cur_w, cur_c, co, key + "block." + String(b))
+                self.rt.release_act(x)
+                x = nxt^
+                cur_c = co
+            if stage > 0:
+                var up = self.rt.upsample_2x_hwc_dev(x, cur_h, cur_w, cur_c)
+                self.rt.release_act(x)
+                cur_h *= 2
+                cur_w *= 2
+                x = self._conv_dec_dev(up, cur_h, cur_w, cur_c, cur_c, 3, key + "upsample.conv")
+                self.rt.release_act(up)
+
+        var n_out = self._group_dec_dev(x, cur_c, "norm_out", True)
+        self.rt.release_act(x)
+        var rgb_dev = self._conv_dec_dev(n_out, cur_h, cur_w, cur_c, 3, 3, "conv_out")
+        self.rt.release_act(n_out)
+        return rgb_dev^
 
     def sparse_feature_conv_dev(
         mut self,
