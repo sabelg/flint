@@ -2447,6 +2447,8 @@ struct AssetServer(Resource, Movable):
             else:
                 self.ddc_misses += 1
         if job.ok:
+            if not job.is_cooked_slab and job.full_path.byte_length() > 0:
+                self.dep_graph.scan_asset_dependencies(job.full_path, job.rel_path)
             var moved = CookedMeshAsset()
             swap(moved, job.asset)
             _ = self.meshes.set_loaded(h, moved^, self.current_tick)
@@ -2461,6 +2463,8 @@ struct AssetServer(Resource, Movable):
             else:
                 self.ddc_misses += 1
         if job.ok:
+            if not job.is_cooked_tail and job.full_path.byte_length() > 0:
+                self.dep_graph.scan_asset_dependencies(job.full_path, job.rel_path)
             var tail_mip = job.asset.tail_first_mip
             var is_cooked = job.is_cooked_tail
             var prog = job.progressive

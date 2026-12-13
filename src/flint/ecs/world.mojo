@@ -1666,7 +1666,8 @@ struct QueryState(Copyable, Movable):
     `ChunkView` scratch storage across frames so steady-state `for_each_chunk` and
     `par_for_each_chunk` dispatches perform O(1) cache validation and zero per-dispatch heap allocs.
     """
-    var required_tids: List[Int]
+    var required_tids: Array[Int, MAX_CHUNK_QUERY_COLS]
+    var required_count: Int
     var required_mask: ComponentBitSet
     var excluded_mask: ComponentBitSet
     var req_sparse_mask: ComponentBitSet
@@ -1685,14 +1686,49 @@ struct QueryState(Copyable, Movable):
 
     def __init__(
         out self,
+        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+        required_count: Int,
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ):
+        var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+        self.required_tids = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        self.required_count = n_req
+        var req = ComponentBitSet()
+        for i in range(n_req):
+            var tid = required_tids[i]
+            self.required_tids[i] = tid
+            if tid >= 0:
+                req.set(tid)
+        self.required_mask = req^
+        self.excluded_mask = excluded_mask.copy()
+        self.req_sparse_mask = ComponentBitSet()
+        self.ex_sparse_mask = ComponentBitSet()
+        self.has_sparse_filter = False
+        self.sparse_driver_sidx = -1
+        self.col_is_sparse = Array[UInt8, MAX_CHUNK_QUERY_COLS](fill=UInt8(0))
+        self.col_sparse_sidx = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(-1))
+        self.col_elem_sizes = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(0))
+        self.cached_generation = 0
+        self.matched_archetypes = List[Int]()
+        self.matched_col_indices = List[Array[Int32, MAX_CHUNK_QUERY_COLS]]()
+        self._chunk_scratch = List[ChunkView]()
+        self.cache_hits = 0
+        self.cache_rebuilds = 0
+
+    def __init__(
+        out self,
         required_tids: List[Int] = List[Int](),
         excluded_mask: ComponentBitSet = ComponentBitSet(),
     ):
-        self.required_tids = required_tids.copy()
+        var n_req = min(len(required_tids), MAX_CHUNK_QUERY_COLS)
+        self.required_tids = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        self.required_count = n_req
         var req = ComponentBitSet()
-        for i in range(len(required_tids)):
-            if required_tids[i] >= 0:
-                req.set(required_tids[i])
+        for i in range(n_req):
+            var tid = required_tids[i]
+            self.required_tids[i] = tid
+            if tid >= 0:
+                req.set(tid)
         self.required_mask = req^
         self.excluded_mask = excluded_mask.copy()
         self.req_sparse_mask = ComponentBitSet()
@@ -1711,6 +1747,7 @@ struct QueryState(Copyable, Movable):
 
     def __init__(out self, *, copy: Self):
         self.required_tids = copy.required_tids.copy()
+        self.required_count = copy.required_count
         self.required_mask = copy.required_mask.copy()
         self.excluded_mask = copy.excluded_mask.copy()
         self.req_sparse_mask = copy.req_sparse_mask.copy()
@@ -1756,7 +1793,7 @@ struct QueryState(Copyable, Movable):
         )
         var sparse_drv = world._smallest_sparse_driver(self.req_sparse_mask)
         self.sparse_driver_sidx = sparse_drv[0]
-        var n_cols = min(len(self.required_tids), MAX_CHUNK_QUERY_COLS)
+        var n_cols = min(self.required_count, MAX_CHUNK_QUERY_COLS)
         self.col_is_sparse = Array[UInt8, MAX_CHUNK_QUERY_COLS](fill=UInt8(0))
         self.col_sparse_sidx = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(-1))
         self.col_elem_sizes = Array[Int32, MAX_CHUNK_QUERY_COLS](fill=Int32(0))
@@ -1771,7 +1808,7 @@ struct QueryState(Copyable, Movable):
         # Pick the required table component with the smallest inverted archetype list.
         var best_tid = -1
         var best_len = 0x7FFFFFFF
-        for i in range(len(self.required_tids)):
+        for i in range(n_cols):
             var tid = self.required_tids[i]
             if tid >= 0 and tid < len(world.comp_to_archetypes) and world.table_comp_mask.test(tid):
                 var cnt = len(world.comp_to_archetypes[tid])
@@ -1810,9 +1847,14 @@ struct QueryState(Copyable, Movable):
         return True
 
 
-def _query_cache_key_hash(required_tids: List[Int], excluded_mask: ComponentBitSet) -> UInt64:
-    var h = UInt64(0x9E3779B97F4A7C15) ^ UInt64(len(required_tids))
-    for i in range(len(required_tids)):
+def _query_cache_key_hash(
+    required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+    required_count: Int,
+    excluded_mask: ComponentBitSet,
+) -> UInt64:
+    var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+    var h = UInt64(0x9E3779B97F4A7C15) ^ UInt64(n_req)
+    for i in range(n_req):
         h = mix64(h ^ UInt64(required_tids[i] + 1) ^ (UInt64(i) << 32))
     var wc = excluded_mask.trimmed_word_count()
     for wi in range(wc):
@@ -1821,22 +1863,27 @@ def _query_cache_key_hash(required_tids: List[Int], excluded_mask: ComponentBitS
 
 
 def _query_key_matches(
-    qs: QueryState, required_tids: List[Int], excluded_mask: ComponentBitSet
+    qs: QueryState,
+    required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+    required_count: Int,
+    excluded_mask: ComponentBitSet,
 ) -> Bool:
-    if len(qs.required_tids) != len(required_tids):
+    var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+    if qs.required_count != n_req:
         return False
-    for i in range(len(required_tids)):
+    for i in range(n_req):
         if qs.required_tids[i] != required_tids[i]:
             return False
     return qs.excluded_mask == excluded_mask
 
 
 struct QueryCache(Resource, Copyable, Movable):
-    """Persistent ECS `QueryState` cache resource keyed by `(required_tids, excluded_mask)`.
+    """Persistent ECS `QueryState` cache resource keyed by fixed-size
+    `(Array[Int, MAX_CHUNK_QUERY_COLS], required_count, excluded_mask)` (#019).
 
-    Eliminates per-call `QueryState` allocations in `par_for_each1/2/3`,
-    `snapshot_prev_global_transforms`, and ad-hoc systems while validating against
-    `World.archetype_generation` in O(1).
+    Eliminates per-call `QueryState` & `List[Int]` allocations in `for_each1/2/3`,
+    `par_for_each1/2/3`, `snapshot_prev_global_transforms`, and ad-hoc systems while
+    validating against `World.archetype_generation` in O(1).
     """
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ecs.QueryCache")
     var entries: List[QueryState]
@@ -1854,7 +1901,11 @@ struct QueryCache(Resource, Copyable, Movable):
         self.entries = copy.entries.copy()
         self._hash_buckets = Dict[UInt64, List[Int]]()
         for i in range(len(self.entries)):
-            var kh = _query_cache_key_hash(self.entries[i].required_tids, self.entries[i].excluded_mask)
+            var kh = _query_cache_key_hash(
+                self.entries[i].required_tids,
+                self.entries[i].required_count,
+                self.entries[i].excluded_mask,
+            )
             var existing = self._hash_buckets.get(kh)
             if existing:
                 var b = existing.value().copy()
@@ -1880,20 +1931,22 @@ struct QueryCache(Resource, Copyable, Movable):
 
     def get_or_create_index(
         mut self,
-        required_tids: List[Int],
+        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+        required_count: Int,
         excluded_mask: ComponentBitSet = ComponentBitSet(),
     ) -> Int:
-        var kh = _query_cache_key_hash(required_tids, excluded_mask)
+        var n_req = max(0, min(required_count, MAX_CHUNK_QUERY_COLS))
+        var kh = _query_cache_key_hash(required_tids, n_req, excluded_mask)
         var bucket_opt = self._hash_buckets.get(kh)
         if bucket_opt:
             ref bucket = bucket_opt.value()
             for bi in range(len(bucket)):
                 var idx = bucket[bi]
-                if _query_key_matches(self.entries[idx], required_tids, excluded_mask):
+                if _query_key_matches(self.entries[idx], required_tids, n_req, excluded_mask):
                     self.hits += 1
                     return idx
         var new_idx = len(self.entries)
-        self.entries.append(QueryState(required_tids, excluded_mask))
+        self.entries.append(QueryState(required_tids, n_req, excluded_mask))
         if bucket_opt:
             var b = bucket_opt.value().copy()
             b.append(new_idx)
@@ -1904,6 +1957,17 @@ struct QueryCache(Resource, Copyable, Movable):
             self._hash_buckets[kh] = b^
         self.misses += 1
         return new_idx
+
+    def get_or_create_index(
+        mut self,
+        required_tids: List[Int],
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> Int:
+        var arr = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        var n_req = min(len(required_tids), MAX_CHUNK_QUERY_COLS)
+        for i in range(n_req):
+            arr[i] = required_tids[i]
+        return self.get_or_create_index(arr, n_req, excluded_mask)
 
 
 @fieldwise_init
@@ -3359,6 +3423,46 @@ struct World(Movable):
                         out.append(e)
         return out^
 
+    def for_each_cached_chunk_fixed[
+        body: def(ChunkView) capturing -> None
+    ](
+        mut self,
+        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+        required_count: Int,
+        excluded_mask: ComponentBitSet = ComponentBitSet(),
+        write_mask: ComponentBitSet = ComponentBitSet(),
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Executes zero-heap-alloc sequential `for_each_chunk` using fixed-size `QueryCache` keys (#019)."""
+        var idx = self.query_cache.get_or_create_index(required_tids, required_count, excluded_mask)
+        var qs = QueryState()
+        swap(qs, self.query_cache.entries[idx])
+        var visited = self.for_each_chunk[body](qs, write_mask, changed_since)
+        swap(qs, self.query_cache.entries[idx])
+        return visited
+
+    def par_for_each_cached_chunk_fixed[
+        body: def(ChunkView, Int, Int) thin -> None
+    ](
+        mut self,
+        required_tids: Array[Int, MAX_CHUNK_QUERY_COLS],
+        required_count: Int,
+        excluded_mask: ComponentBitSet,
+        mut pool: JobPool,
+        user_ctx: Int = 0,
+        write_mask: ComponentBitSet = ComponentBitSet(),
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Executes zero-heap-alloc `par_for_each_chunk` using fixed-size `QueryCache` keys (#019)."""
+        var idx = self.query_cache.get_or_create_index(required_tids, required_count, excluded_mask)
+        var qs = QueryState()
+        swap(qs, self.query_cache.entries[idx])
+        var visited = self.par_for_each_chunk[body](
+            qs, pool, user_ctx, write_mask, changed_since
+        )
+        swap(qs, self.query_cache.entries[idx])
+        return visited
+
     def for_each_cached_chunk[
         body: def(ChunkView) capturing -> None
     ](
@@ -3369,12 +3473,11 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ) -> Int:
         """Executes sequential `for_each_chunk` using `self.query_cache` (zero per-call `QueryState` alloc)."""
-        var idx = self.query_cache.get_or_create_index(required_tids, excluded_mask)
-        var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
-        var visited = self.for_each_chunk[body](qs, write_mask, changed_since)
-        swap(qs, self.query_cache.entries[idx])
-        return visited
+        var arr = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        var n_req = min(len(required_tids), MAX_CHUNK_QUERY_COLS)
+        for i in range(n_req):
+            arr[i] = required_tids[i]
+        return self.for_each_cached_chunk_fixed[body](arr, n_req, excluded_mask, write_mask, changed_since)
 
     def par_for_each_cached_chunk[
         body: def(ChunkView, Int, Int) thin -> None
@@ -3388,14 +3491,111 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ) -> Int:
         """Executes `par_for_each_chunk` using `self.query_cache` (zero per-call `QueryState` alloc)."""
-        var idx = self.query_cache.get_or_create_index(required_tids, excluded_mask)
-        var qs = QueryState()
-        swap(qs, self.query_cache.entries[idx])
-        var visited = self.par_for_each_chunk[body](
-            qs, pool, user_ctx, write_mask, changed_since
+        var arr = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        var n_req = min(len(required_tids), MAX_CHUNK_QUERY_COLS)
+        for i in range(n_req):
+            arr[i] = required_tids[i]
+        return self.par_for_each_cached_chunk_fixed[body](
+            arr, n_req, excluded_mask, pool, user_ctx, write_mask, changed_since
         )
-        swap(qs, self.query_cache.entries[idx])
-        return visited
+
+    def for_each1[
+        C0: Component,
+        body: def(Entity, Pointer[C0, MutAnyOrigin]) capturing -> None,
+    ](
+        mut self,
+        without_mask: ComponentBitSet = ComponentBitSet(),
+        read_only: Bool = False,
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Zero-heap-alloc typed sequential iteration over all entities with `C0`, directly
+        traversing cached archetype chunks via `QueryCache` (#019)."""
+        var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
+        if tid0 < 0:
+            return 0
+        var req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        req[0] = tid0
+        var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0)
+
+        def _visit_chunk(view: ChunkView):
+            var n = view.len()
+            for r in range(n):
+                body(view.entity(r), view.cell_ptr[C0](0, r))
+
+        return self.for_each_cached_chunk_fixed[_visit_chunk](req, 1, without_mask, wmask, changed_since)
+
+    def for_each2[
+        C0: Component,
+        C1: Component,
+        body: def(Entity, Pointer[C0, MutAnyOrigin], Pointer[C1, MutAnyOrigin]) capturing -> None,
+    ](
+        mut self,
+        without_mask: ComponentBitSet = ComponentBitSet(),
+        read_only: Bool = False,
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Zero-heap-alloc typed sequential iteration over all entities with `(C0, C1)`, directly
+        traversing cached archetype chunks via `QueryCache` (#019)."""
+        var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
+        var tid1 = self.find_component_by_hash(C1.COMPONENT_ID)
+        if tid0 < 0 or tid1 < 0:
+            return 0
+        var req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        req[0] = tid0
+        req[1] = tid1
+        var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0).with_bit(tid1)
+
+        def _visit_chunk(view: ChunkView):
+            var n = view.len()
+            for r in range(n):
+                body(view.entity(r), view.cell_ptr[C0](0, r), view.cell_ptr[C1](1, r))
+
+        return self.for_each_cached_chunk_fixed[_visit_chunk](req, 2, without_mask, wmask, changed_since)
+
+    def for_each3[
+        C0: Component,
+        C1: Component,
+        C2: Component,
+        body: def(
+            Entity,
+            Pointer[C0, MutAnyOrigin],
+            Pointer[C1, MutAnyOrigin],
+            Pointer[C2, MutAnyOrigin],
+        ) capturing -> None,
+    ](
+        mut self,
+        without_mask: ComponentBitSet = ComponentBitSet(),
+        read_only: Bool = False,
+        changed_since: UInt32 = 0,
+    ) -> Int:
+        """Zero-heap-alloc typed sequential iteration over all entities with `(C0, C1, C2)`, directly
+        traversing cached archetype chunks via `QueryCache` (#019)."""
+        var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
+        var tid1 = self.find_component_by_hash(C1.COMPONENT_ID)
+        var tid2 = self.find_component_by_hash(C2.COMPONENT_ID)
+        if tid0 < 0 or tid1 < 0 or tid2 < 0:
+            return 0
+        var req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        req[0] = tid0
+        req[1] = tid1
+        req[2] = tid2
+        var wmask = (
+            ComponentBitSet()
+            if read_only
+            else ComponentBitSet().with_bit(tid0).with_bit(tid1).with_bit(tid2)
+        )
+
+        def _visit_chunk(view: ChunkView):
+            var n = view.len()
+            for r in range(n):
+                body(
+                    view.entity(r),
+                    view.cell_ptr[C0](0, r),
+                    view.cell_ptr[C1](1, r),
+                    view.cell_ptr[C2](2, r),
+                )
+
+        return self.for_each_cached_chunk_fixed[_visit_chunk](req, 3, without_mask, wmask, changed_since)
 
     def par_for_each1[C0: Component](
         mut self,
@@ -3407,16 +3607,16 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ):
         """Lifetime-safe parallel iteration over all entities with `C0` across `JobPool`,
-        backed by `QueryCache` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
+        backed by fixed-key `QueryCache` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
         var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
         if tid0 < 0:
             return
-        var req = List[Int](capacity=1)
-        req.append(tid0)
+        var req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        req[0] = tid0
         var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0)
         var adapter = _ParAdapterCtx1[C0](kernel, user_ctx)
-        _ = self.par_for_each_cached_chunk[_par_adapter_chunk1[C0]](
-            req, without_mask, pool, Int(Pointer(to=adapter)), wmask, changed_since
+        _ = self.par_for_each_cached_chunk_fixed[_par_adapter_chunk1[C0]](
+            req, 1, without_mask, pool, Int(Pointer(to=adapter)), wmask, changed_since
         )
         _ = adapter.user_ctx
 
@@ -3430,18 +3630,18 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ):
         """Lifetime-safe parallel iteration over all entities with `(C0, C1)` across `JobPool`,
-        backed by `QueryCache` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
+        backed by fixed-key `QueryCache` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
         var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
         var tid1 = self.find_component_by_hash(C1.COMPONENT_ID)
         if tid0 < 0 or tid1 < 0:
             return
-        var req = List[Int](capacity=2)
-        req.append(tid0)
-        req.append(tid1)
+        var req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        req[0] = tid0
+        req[1] = tid1
         var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0).with_bit(tid1)
         var adapter = _ParAdapterCtx2[C0, C1](kernel, user_ctx)
-        _ = self.par_for_each_cached_chunk[_par_adapter_chunk2[C0, C1]](
-            req, without_mask, pool, Int(Pointer(to=adapter)), wmask, changed_since
+        _ = self.par_for_each_cached_chunk_fixed[_par_adapter_chunk2[C0, C1]](
+            req, 2, without_mask, pool, Int(Pointer(to=adapter)), wmask, changed_since
         )
         _ = adapter.user_ctx
 
@@ -3463,24 +3663,24 @@ struct World(Movable):
         changed_since: UInt32 = 0,
     ):
         """Lifetime-safe parallel iteration over all entities with `(C0, C1, C2)` across `JobPool`,
-        backed by `QueryCache` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
+        backed by fixed-key `QueryCache` + `comp_to_archetypes` + chunk-level `par_for_each_chunk`."""
         var tid0 = self.find_component_by_hash(C0.COMPONENT_ID)
         var tid1 = self.find_component_by_hash(C1.COMPONENT_ID)
         var tid2 = self.find_component_by_hash(C2.COMPONENT_ID)
         if tid0 < 0 or tid1 < 0 or tid2 < 0:
             return
-        var req = List[Int](capacity=3)
-        req.append(tid0)
-        req.append(tid1)
-        req.append(tid2)
+        var req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        req[0] = tid0
+        req[1] = tid1
+        req[2] = tid2
         var wmask = (
             ComponentBitSet()
             if read_only
             else ComponentBitSet().with_bit(tid0).with_bit(tid1).with_bit(tid2)
         )
         var adapter = _ParAdapterCtx3[C0, C1, C2](kernel, user_ctx)
-        _ = self.par_for_each_cached_chunk[_par_adapter_chunk3[C0, C1, C2]](
-            req, without_mask, pool, Int(Pointer(to=adapter)), wmask, changed_since
+        _ = self.par_for_each_cached_chunk_fixed[_par_adapter_chunk3[C0, C1, C2]](
+            req, 3, without_mask, pool, Int(Pointer(to=adapter)), wmask, changed_since
         )
         _ = adapter.user_ctx
 
@@ -4339,7 +4539,7 @@ struct World(Movable):
         both `STORAGE_TABLE` and `STORAGE_SPARSE` components, handling `changed_since` and `write_mask`."""
         _ = query.sync(self)
         query._chunk_scratch.clear()
-        var n_cols = min(len(query.required_tids), MAX_CHUNK_QUERY_COLS)
+        var n_cols = min(query.required_count, MAX_CHUNK_QUERY_COLS)
         var has_writes = not write_mask.is_empty()
         var total_visited = 0
         var tick = self.current_tick
@@ -4889,3 +5089,50 @@ def par_for_each_cached_chunk[
     return world.par_for_each_cached_chunk[body](
         required_tids, excluded_mask, pool, user_ctx, write_mask, changed_since
     )
+
+
+def for_each1[
+    C0: Component,
+    body: def(Entity, Pointer[C0, MutAnyOrigin]) capturing -> None,
+](
+    mut world: World,
+    without_mask: ComponentBitSet = ComponentBitSet(),
+    read_only: Bool = False,
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to zero-heap-alloc `world.for_each1[C0, body](...)` (#019)."""
+    return world.for_each1[C0, body](without_mask, read_only, changed_since)
+
+
+def for_each2[
+    C0: Component,
+    C1: Component,
+    body: def(Entity, Pointer[C0, MutAnyOrigin], Pointer[C1, MutAnyOrigin]) capturing -> None,
+](
+    mut world: World,
+    without_mask: ComponentBitSet = ComponentBitSet(),
+    read_only: Bool = False,
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to zero-heap-alloc `world.for_each2[C0, C1, body](...)` (#019)."""
+    return world.for_each2[C0, C1, body](without_mask, read_only, changed_since)
+
+
+def for_each3[
+    C0: Component,
+    C1: Component,
+    C2: Component,
+    body: def(
+        Entity,
+        Pointer[C0, MutAnyOrigin],
+        Pointer[C1, MutAnyOrigin],
+        Pointer[C2, MutAnyOrigin],
+    ) capturing -> None,
+](
+    mut world: World,
+    without_mask: ComponentBitSet = ComponentBitSet(),
+    read_only: Bool = False,
+    changed_since: UInt32 = 0,
+) -> Int:
+    """Module-level helper forwarding to zero-heap-alloc `world.for_each3[C0, C1, C2, body](...)` (#019)."""
+    return world.for_each3[C0, C1, C2, body](without_mask, read_only, changed_since)

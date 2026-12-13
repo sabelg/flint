@@ -386,6 +386,12 @@ def repair_mesh_topology(
     out.iridescence_ior = mesh.iridescence_ior
     out.sheen_color = mesh.sheen_color
     out.sheen_roughness = mesh.sheen_roughness
+    out.transmission_factor = mesh.transmission_factor
+    out.ior = mesh.ior
+    out.volume_thickness = mesh.volume_thickness
+    out.volume_attenuation_distance = mesh.volume_attenuation_distance
+    out.volume_attenuation_color = mesh.volume_attenuation_color
+    out.unlit = mesh.unlit
     out.skin = mesh.skin
     out.alpha_mode = mesh.alpha_mode
     out.alpha_cutoff = mesh.alpha_cutoff
@@ -1230,6 +1236,9 @@ struct PrintabilityBvhReport(Copyable, ImplicitlyCopyable, Movable):
     var min_wall_thickness: Float32
     var thin_wall_faces: Int
     var self_intersecting_pairs: Int
+    var boundary_edges: Int
+    var non_manifold_edges: Int
+    var is_watertight: Bool
     var printable: Bool
 
     def __init__(out self):
@@ -1237,17 +1246,24 @@ struct PrintabilityBvhReport(Copyable, ImplicitlyCopyable, Movable):
         self.min_wall_thickness = Float32(0.0)
         self.thin_wall_faces = 0
         self.self_intersecting_pairs = 0
+        self.boundary_edges = 0
+        self.non_manifold_edges = 0
+        self.is_watertight = False
         self.printable = False
 
 
 def check_3d_printability_bvh(
     mesh: NativeMesh, min_wall_thickness_m: Float32 = Float32(0.001)
 ) -> PrintabilityBvhReport:
-    """BVH-accelerated wall-thickness, triangle self-intersection & signed-volume 3D-print audit."""
+    """BVH-accelerated wall-thickness, watertightness, self-intersection & signed-volume 3D-print audit (#072)."""
     var rep = PrintabilityBvhReport()
     var nt = len(mesh.indices) // 3
     if nt == 0:
         return rep^
+    var qa = analyze_mesh_quality(mesh)
+    rep.boundary_edges = qa.boundary_open_edges
+    rep.non_manifold_edges = qa.non_manifold_edges
+    rep.is_watertight = qa.is_watertight
     rep.signed_volume = compute_signed_volume(mesh)
 
     var p0 = List[Vec3](capacity=nt); var p1 = List[Vec3](capacity=nt); var p2 = List[Vec3](capacity=nt)
@@ -1311,7 +1327,10 @@ def check_3d_printability_bvh(
 
     rep.min_wall_thickness = min_thick if min_thick < Float32(1.0e8) else Float32(0.0)
     rep.printable = (
-        rep.signed_volume > 1.0e-9
+        rep.is_watertight
+        and rep.boundary_edges == 0
+        and rep.non_manifold_edges == 0
+        and rep.signed_volume > 1.0e-9
         and rep.thin_wall_faces == 0
         and rep.self_intersecting_pairs == 0
     )

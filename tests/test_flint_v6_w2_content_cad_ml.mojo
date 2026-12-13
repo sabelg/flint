@@ -32,12 +32,14 @@ from flint.assets.cooker_v2 import (
     AssetMeta,
     SUB_ID_EMBEDDED_TEX_BASE,
     SUB_ID_FLMAT_MATERIALS,
+    TEX_FMT_BC5_UNORM,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
     canonicalize_asset_rel_path,
     compute_cook_cache_key,
     cook_native_model_bundle,
     cook_png_texture_bundle,
+    cook_png_texture_bundle_with_pool,
     cook_single_source_bytes,
     cook_workspace,
     prune_cook_cache_lru,
@@ -86,6 +88,7 @@ from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTextur
 from flint.assets.retopo_bake import (
     BakeConfig,
     RetopoConfig,
+    _dilate_rgba,
     bake_curvature_orm_thickness_bvh,
     bake_curvature_orm_thickness_bvh_with_pool,
     bake_maps,
@@ -139,6 +142,16 @@ from flint.assets.sfm_io import (
 from flint.assets.usd_io import (
     UsdCamera,
     UsdSkeletonData,
+    _CRATE_SPEC_ATTRIBUTE,
+    _CRATE_SPEC_PRIM,
+    _CRATE_SPEC_PSEUDOROOT,
+    _CRATE_SPEC_RELATIONSHIP,
+    _CRATE_TYPE_INT,
+    _CRATE_TYPE_MATRIX4D,
+    _CRATE_TYPE_TOKEN,
+    _CRATE_TYPE_VEC2F,
+    _CRATE_TYPE_VEC3F,
+    _CrateWriter,
     crate_decode_int_compression,
     crate_encode_int_compression,
     export_fbx_binary,
@@ -159,7 +172,7 @@ from flint.assets.virtual_mesh_pack import (
     unpack_flvm_meshlets_compressed,
 )
 from flint.core.jobs import JobPool
-from flint.core.math import Quat, Vec2, Vec3
+from flint.core.math import Mat4, Quat, Vec2, Vec3
 from flint.ml.gpu import GpuMatmul, try_create_max_context
 from flint.ml.onnx import op_code
 from flint.ml.pixal3d_flow import pixal_run_blocks_resident
@@ -2608,6 +2621,446 @@ def test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof() raises:
     print("  [PASS] Pillar 11: v11-C Usd_IntegerCompression + cooked USDZ/Flmat in AssetServer, single-pass GltfSceneExtras, sRGB parallel UASTC->BC7, canonical DepGraph/DDC, parallel BVH bake (2048px clamp) & 6-DoF Unrender+NNLS")
 
 
+def test_pillar12_v12c_gltf_usd_crate_ddc_retopo_printability() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    def _p12_u32(mut dst: List[UInt8], v: UInt32):
+        dst.append(UInt8(v & 0xFF)); dst.append(UInt8((v >> 8) & 0xFF))
+        dst.append(UInt8((v >> 16) & 0xFF)); dst.append(UInt8((v >> 24) & 0xFF))
+
+    def _p12_u16(mut dst: List[UInt8], v: UInt16):
+        dst.append(UInt8(v & 0xFF)); dst.append(UInt8((v >> 8) & 0xFF))
+
+    def _p12_f32(mut dst: List[UInt8], v: Float32):
+        _p12_u32(dst, bitcast[DType.uint32](v))
+
+    def _p12_f64(mut dst: List[UInt8], v: Float64):
+        var bits = bitcast[DType.uint64](v)
+        for sh in range(8):
+            dst.append(UInt8((bits >> UInt64(sh * 8)) & UInt64(0xFF)))
+
+    # 1. (#069) Ping-pong `_dilate_rgba` gutter dilation symmetry (zero directional smear)
+    var dil_img = List[UInt8](length=9 * 9 * 4, fill=UInt8(0))
+    var dil_mask = List[UInt8](length=9 * 9, fill=UInt8(0))
+    var c_idx = 4 * 9 + 4
+    dil_mask[c_idx] = UInt8(1)
+    dil_img[c_idx * 4 + 0] = UInt8(200)
+    dil_img[c_idx * 4 + 1] = UInt8(100)
+    dil_img[c_idx * 4 + 2] = UInt8(50)
+    dil_img[c_idx * 4 + 3] = UInt8(255)
+    _dilate_rgba(dil_img, dil_mask, 9, 9, 2)
+    # Distance 2 in all 4 cardinal directions must be filled identically; distance 3 must remain untouched!
+    for coord in [(4, 2), (4, 6), (2, 4), (6, 4)]:
+        var p = (coord[1] * 9 + coord[0]) * 4
+        assert_equal(Int(dil_img[p + 0]), 200)
+        assert_equal(Int(dil_img[p + 1]), 100)
+        assert_equal(Int(dil_img[p + 2]), 50)
+        assert_equal(Int(dil_img[p + 3]), 255)
+    for far_c in [(4, 1), (4, 7), (1, 4), (7, 4)]:
+        var p = (far_c[1] * 9 + far_c[0]) * 4
+        assert_equal(Int(dil_img[p + 0]), 0)
+        assert_equal(Int(dil_img[p + 3]), 0)
+
+    # 2. (#071 cooker_v2) Non-albedo embedded USDZ textures get srgb=False (BC5 normal / BC7_UNORM ORM)
+    var px8 = List[UInt32](length=8 * 8, fill=UInt32(0xFF8080FF))
+    var png8 = encode_png(px8, 8, 8)
+    var um = NativeModel()
+    var u_mesh = NativeMesh()
+    u_mesh.name = "UsdzProp"
+    u_mesh.positions = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+    ]
+    u_mesh.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    u_mesh.texcoords = [Float32(0.0), Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0), Float32(1.0)]
+    u_mesh.indices = [0, 1, 2]
+    u_mesh.texture = 0
+    u_mesh.normal_orm_texture = 1
+    u_mesh.orm_texture = 2
+    um.meshes.append(u_mesh^)
+    var emb_paths = List[String]()
+    for tname in [String("albedo.png"), String("normal.png"), String("roughness.png")]:
+        var nt = NativeTexture()
+        nt.width = 8
+        nt.height = 8
+        nt.pixels = px8.copy()
+        nt.encoded = png8.copy()
+        um.textures.append(nt^)
+        emb_paths.append(tname)
+    var um_meta = AssetMeta()
+    um_meta.source_path = "prop.usdz"
+    um_meta.srgb = True
+    var ubundle = cook_native_model_bundle(um, um_meta, "prop.usdz", embedded_texture_paths=emb_paths)
+    assert_true(ubundle.valid)
+    var fmt0 = UInt8(255)
+    var fmt1 = UInt8(255)
+    var fmt2 = UInt8(255)
+    for ci in range(len(ubundle.chunks)):
+        var sid = ubundle.chunks[ci].sub_id
+        if sid == SUB_ID_EMBEDDED_TEX_BASE + UInt16(0):
+            var dt = decode_texture_tail_slab(ubundle.chunks[ci].raw_payload)
+            assert_true(dt[0]); fmt0 = dt[1].tex_format
+        elif sid == SUB_ID_EMBEDDED_TEX_BASE + UInt16(1):
+            var dt = decode_texture_tail_slab(ubundle.chunks[ci].raw_payload)
+            assert_true(dt[0]); fmt1 = dt[1].tex_format
+        elif sid == SUB_ID_EMBEDDED_TEX_BASE + UInt16(2):
+            var dt = decode_texture_tail_slab(ubundle.chunks[ci].raw_payload)
+            assert_true(dt[0]); fmt2 = dt[1].tex_format
+    assert_equal(fmt0, TEX_FMT_BC7_SRGB)   # albedo stays sRGB
+    assert_equal(fmt1, TEX_FMT_BC5_UNORM)  # normal map uses linear BC5
+    assert_equal(fmt2, TEX_FMT_BC7_UNORM)  # roughness/ORM uses linear BC7_UNORM (srgb=False)
+
+    # 3. (#072) check_3d_printability_bvh NEVER reports false-positive printable=True on open or non-manifold meshes
+    var closed_box = repair_mesh_watertight(brep_to_mesh(brep_box(Float32(0.05), Float32(0.05), Float32(0.05))))[0].copy()
+    var rep_ok = check_3d_printability_bvh(closed_box, min_wall_thickness_m=Float32(0.002))
+    assert_true(rep_ok.is_watertight)
+    assert_equal(rep_ok.boundary_edges, 0)
+    assert_equal(rep_ok.non_manifold_edges, 0)
+    assert_true(rep_ok.printable)
+
+    var open_box = closed_box.copy()
+    # Remove one face (2 triangles) -> creates open boundary edges
+    for _ in range(6):
+        _ = open_box.indices.pop()
+    var rep_open = check_3d_printability_bvh(open_box, min_wall_thickness_m=Float32(0.002))
+    assert_true(rep_open.boundary_edges > 0)
+    assert_false(rep_open.is_watertight)
+    assert_false(rep_open.printable)
+
+    var nm_box = closed_box.copy()
+    # Append an extra fin triangle sharing edge (i0, i1) with existing closed faces -> 3-face non-manifold edge
+    var extra_v = len(nm_box.positions) // 3
+    nm_box.positions.append(Float32(0.025)); nm_box.positions.append(Float32(0.025)); nm_box.positions.append(Float32(0.09))
+    nm_box.indices.append(nm_box.indices[0]); nm_box.indices.append(nm_box.indices[1]); nm_box.indices.append(extra_v)
+    var rep_nm = check_3d_printability_bvh(nm_box, min_wall_thickness_m=Float32(0.002))
+    assert_true(rep_nm.non_manifold_edges > 0)
+    assert_false(rep_nm.is_watertight)
+    assert_false(rep_nm.printable)
+
+    # 4. (#064, #046) Promoted NativeMesh/NativeModel glTF PBR+cameras+lights + TANGENT morphs + 8-influence compute_cor_n
+    var bin_v12 = List[UInt8]()
+    # bv0: POSITION (3 x VEC3 = 36B)
+    var off_pos = len(bin_v12)
+    _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0)
+    _p12_f32(bin_v12, 1.0); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0)
+    _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 1.0); _p12_f32(bin_v12, 0.0)
+    # bv1: NORMAL (3 x VEC3 = 36B)
+    var off_nrm = len(bin_v12)
+    for _ in range(3):
+        _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 1.0)
+    # bv2: TANGENT (3 x VEC4 = 48B)
+    var off_tan = len(bin_v12)
+    for _ in range(3):
+        _p12_f32(bin_v12, 1.0); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 1.0)
+    # bv3: JOINTS_0 (3 x VEC4 u16 = 24B)
+    var off_j0 = len(bin_v12)
+    for _ in range(3):
+        _p12_u16(bin_v12, 0); _p12_u16(bin_v12, 1); _p12_u16(bin_v12, 0); _p12_u16(bin_v12, 0)
+    # bv4: WEIGHTS_0 (3 x VEC4 f32 = 48B)
+    var off_w0 = len(bin_v12)
+    for _ in range(3):
+        _p12_f32(bin_v12, 0.4); _p12_f32(bin_v12, 0.3); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0)
+    # bv5: JOINTS_1 (3 x VEC4 u16 = 24B)
+    var off_j1 = len(bin_v12)
+    for _ in range(3):
+        _p12_u16(bin_v12, 1); _p12_u16(bin_v12, 0); _p12_u16(bin_v12, 0); _p12_u16(bin_v12, 0)
+    # bv6: WEIGHTS_1 (3 x VEC4 f32 = 48B)
+    var off_w1 = len(bin_v12)
+    for _ in range(3):
+        _p12_f32(bin_v12, 0.2); _p12_f32(bin_v12, 0.1); _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.0)
+    # bv7: MORPH POSITION (3 x VEC3 = 36B)
+    var off_mp = len(bin_v12)
+    for _ in range(3):
+        _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.25); _p12_f32(bin_v12, 0.0)
+    # bv8: MORPH TANGENT (3 x VEC3 = 36B)
+    var off_mt = len(bin_v12)
+    for _ in range(3):
+        _p12_f32(bin_v12, 0.0); _p12_f32(bin_v12, 0.5); _p12_f32(bin_v12, 0.0)
+    while len(bin_v12) % 4 != 0:
+        bin_v12.append(UInt8(0))
+
+    var gltf_v12 = String(
+        '{"asset":{"version":"2.0"},'
+        + '"extensionsUsed":["KHR_materials_transmission","KHR_materials_ior","KHR_materials_volume","KHR_materials_unlit","KHR_lights_punctual"],'
+        + '"extensions":{"KHR_lights_punctual":{"lights":[{"name":"KeySun","type":"directional","color":[1,0.9,0.8],"intensity":3.5}]}},'
+        + '"cameras":[{"name":"HeroCam","type":"perspective","perspective":{"yfov":0.8,"znear":0.1,"zfar":200.0}}],'
+        + '"materials":[{"name":"GlassPane","extensions":{'
+        + '"KHR_materials_transmission":{"transmissionFactor":0.72},'
+        + '"KHR_materials_ior":{"ior":1.48},'
+        + '"KHR_materials_volume":{"thicknessFactor":0.35,"attenuationDistance":2.5,"attenuationColor":[0.2,0.8,0.9]},'
+        + '"KHR_materials_unlit":{}}}],'
+        + '"buffers":[{"byteLength":' + String(len(bin_v12)) + '}],'
+        + '"bufferViews":['
+        + '{"buffer":0,"byteOffset":' + String(off_pos) + ',"byteLength":36},'
+        + '{"buffer":0,"byteOffset":' + String(off_nrm) + ',"byteLength":36},'
+        + '{"buffer":0,"byteOffset":' + String(off_tan) + ',"byteLength":48},'
+        + '{"buffer":0,"byteOffset":' + String(off_j0) + ',"byteLength":24},'
+        + '{"buffer":0,"byteOffset":' + String(off_w0) + ',"byteLength":48},'
+        + '{"buffer":0,"byteOffset":' + String(off_j1) + ',"byteLength":24},'
+        + '{"buffer":0,"byteOffset":' + String(off_w1) + ',"byteLength":48},'
+        + '{"buffer":0,"byteOffset":' + String(off_mp) + ',"byteLength":36},'
+        + '{"buffer":0,"byteOffset":' + String(off_mt) + ',"byteLength":36}],'
+        + '"accessors":['
+        + '{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},'
+        + '{"bufferView":1,"componentType":5126,"count":3,"type":"VEC3"},'
+        + '{"bufferView":2,"componentType":5126,"count":3,"type":"VEC4"},'
+        + '{"bufferView":3,"componentType":5123,"count":3,"type":"VEC4"},'
+        + '{"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"},'
+        + '{"bufferView":5,"componentType":5123,"count":3,"type":"VEC4"},'
+        + '{"bufferView":6,"componentType":5126,"count":3,"type":"VEC4"},'
+        + '{"bufferView":7,"componentType":5126,"count":3,"type":"VEC3"},'
+        + '{"bufferView":8,"componentType":5126,"count":3,"type":"VEC3"}],'
+        + '"meshes":[{"name":"SkinnedMorph","primitives":[{'
+        + '"attributes":{"POSITION":0,"NORMAL":1,"TANGENT":2,"JOINTS_0":3,"WEIGHTS_0":4,"JOINTS_1":5,"WEIGHTS_1":6},'
+        + '"targets":[{"POSITION":7,"TANGENT":8}],'
+        + '"material":0}]}],'
+        + '"nodes":['
+        + '{"name":"SkinNode","mesh":0,"skin":0},'
+        + '{"name":"Joint0","children":[2]},'
+        + '{"name":"Joint1","translation":[0,1,0]},'
+        + '{"name":"CamNode","camera":0,"translation":[0,2,5]},'
+        + '{"name":"SunNode","extensions":{"KHR_lights_punctual":{"light":0}}}],'
+        + '"skins":[{"joints":[1,2]}],'
+        + '"scenes":[{"nodes":[0,1,3,4]}],"scene":0}'
+    )
+    var j12_b = List[UInt8]()
+    for b in gltf_v12.as_bytes(): j12_b.append(b)
+    while len(j12_b) % 4 != 0: j12_b.append(UInt8(32))
+    var tot12 = 12 + 8 + len(j12_b) + 8 + len(bin_v12)
+    var glb12 = List[UInt8](capacity=tot12)
+    _p12_u32(glb12, UInt32(0x46546C67)); _p12_u32(glb12, UInt32(2)); _p12_u32(glb12, UInt32(tot12))
+    _p12_u32(glb12, UInt32(len(j12_b))); _p12_u32(glb12, UInt32(0x4E4F534A))
+    for b in j12_b: glb12.append(b)
+    _p12_u32(glb12, UInt32(len(bin_v12))); _p12_u32(glb12, UInt32(0x004E4942))
+    for b in bin_v12: glb12.append(b)
+    var m12 = parse_native_glb(glb12, "v12_promoted.glb")
+    assert_equal(len(m12.meshes), 1)
+    assert_true(abs(m12.meshes[0].transmission_factor - Float32(0.72)) < Float32(1e-3))
+    assert_true(abs(m12.meshes[0].ior - Float32(1.48)) < Float32(1e-3))
+    assert_true(abs(m12.meshes[0].volume_thickness - Float32(0.35)) < Float32(1e-3))
+    assert_true(abs(m12.meshes[0].volume_attenuation_distance - Float32(2.5)) < Float32(1e-3))
+    assert_true(m12.meshes[0].unlit)
+    assert_equal(len(m12.cameras), 1)
+    assert_equal(m12.cameras[0].name, "HeroCam")
+    assert_equal(len(m12.lights), 1)
+    assert_equal(m12.lights[0].name, "KeySun")
+    assert_true(m12.meshes[0].has_extra_influences())
+    assert_equal(len(m12.meshes[0].centers), 9)  # 8-influence compute_cor_n
+    assert_equal(m12.meshes[0].morph_count, 1)
+    assert_equal(len(m12.meshes[0].morph_tangents), 9)
+    assert_true(abs(m12.meshes[0].morph_tangents[1] - Float32(0.5)) < Float32(1e-4))
+
+    # 5. (#071 usd_io) OpenUSD Crate v0.8.0 PathListOp targetPaths/connectionPaths, Xform stacks, faceVarying+st:indices UVs & matrix4d[] bindTransforms
+    var cw = _CrateWriter()
+    var p_root = cw.add_path(-1, "", True)
+    var p_world = cw.add_path(Int(p_root), "World", True)
+    var p_rig = cw.add_path(Int(p_world), "Rig", True)
+    var p_quad = cw.add_path(Int(p_rig), "Quad", True)
+    var p_cam = cw.add_path(Int(p_rig), "Cam", True)
+    var p_looks = cw.add_path(Int(p_world), "Looks", True)
+    var p_mat = cw.add_path(Int(p_looks), "CustomMat", True)
+    var p_surf = cw.add_path(Int(p_mat), "Surf", True)
+    var p_tex = cw.add_path(Int(p_mat), "ArbitraryTexNode", True)
+    var p_skel = cw.add_path(Int(p_world), "Skel", True)
+
+    # PseudoRoot + World + Looks specs
+    cw.add_spec(p_root, cw.add_fieldset(List[UInt32]()), _CRATE_SPEC_PSEUDOROOT)
+    cw.add_spec(p_world, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Xform"))]), _CRATE_SPEC_PRIM)
+    cw.add_spec(p_looks, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Scope"))]), _CRATE_SPEC_PRIM)
+
+    # Xform /World/Rig: xformOpOrder = ["xformOp:translate", "xformOp:scale"], translate=(10,2,-4), scale=(2,2,2)
+    cw.add_spec(p_rig, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Xform"))]), _CRATE_SPEC_PRIM)
+    var p_rig_ord = cw.add_path(Int(p_rig), "xformOpOrder", False)
+    var ord_raw = List[UInt8]()
+    _p12_u32(ord_raw, cw.intern_token("xformOp:translate"))
+    _p12_u32(ord_raw, cw.intern_token("xformOp:scale"))
+    var rep_ord = cw.write_array_block(2, ord_raw, _CRATE_TYPE_TOKEN)
+    cw.add_spec(p_rig_ord, cw.add_fieldset([cw.add_field("default", rep_ord)]), _CRATE_SPEC_ATTRIBUTE)
+    var p_rig_tr = cw.add_path(Int(p_rig), "xformOp:translate", False)
+    cw.add_spec(p_rig_tr, cw.add_fieldset([cw.add_field("default", cw.write_vec3f(Vec3(10.0, 2.0, -4.0)))]), _CRATE_SPEC_ATTRIBUTE)
+    var p_rig_sc = cw.add_path(Int(p_rig), "xformOp:scale", False)
+    cw.add_spec(p_rig_sc, cw.add_fieldset([cw.add_field("default", cw.write_vec3f(Vec3(2.0, 2.0, 2.0)))]), _CRATE_SPEC_ATTRIBUTE)
+
+    # Mesh /World/Rig/Quad with faceVarying primvars:st + primvars:st:indices & PathListOp material:binding
+    cw.add_spec(p_quad, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Mesh"))]), _CRATE_SPEC_PRIM)
+    var pts_raw = List[UInt8]()
+    for pt in [Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0), Vec3(1.0, 1.0, 0.0), Vec3(0.0, 1.0, 0.0)]:
+        _p12_f32(pts_raw, pt.x); _p12_f32(pts_raw, pt.y); _p12_f32(pts_raw, pt.z)
+    var p_q_pts = cw.add_path(Int(p_quad), "points", False)
+    cw.add_spec(p_q_pts, cw.add_fieldset([cw.add_field("default", cw.write_array_block(4, pts_raw, _CRATE_TYPE_VEC3F))]), _CRATE_SPEC_ATTRIBUTE)
+    var fvc_raw = List[UInt8]()
+    _p12_u32(fvc_raw, 3); _p12_u32(fvc_raw, 3)
+    var p_q_fvc = cw.add_path(Int(p_quad), "faceVertexCounts", False)
+    cw.add_spec(p_q_fvc, cw.add_fieldset([cw.add_field("default", cw.write_array_block(2, fvc_raw, _CRATE_TYPE_INT))]), _CRATE_SPEC_ATTRIBUTE)
+    var fvi_raw = List[UInt8]()
+    for idx in [0, 1, 2, 0, 2, 3]:
+        _p12_u32(fvi_raw, UInt32(idx))
+    var p_q_fvi = cw.add_path(Int(p_quad), "faceVertexIndices", False)
+    cw.add_spec(p_q_fvi, cw.add_fieldset([cw.add_field("default", cw.write_array_block(6, fvi_raw, _CRATE_TYPE_INT))]), _CRATE_SPEC_ATTRIBUTE)
+    # 5 UV values; vertex 0 gets UV index 0 on tri 0 (0.0, 0.0) and UV index 4 on tri 1 (0.75, 0.25) -> must split vertex 0!
+    var st_raw = List[UInt8]()
+    for uv in [Vec2(0.0, 0.0), Vec2(1.0, 0.0), Vec2(1.0, 1.0), Vec2(0.0, 1.0), Vec2(0.75, 0.25)]:
+        _p12_f32(st_raw, uv.x); _p12_f32(st_raw, uv.y)
+    var p_q_st = cw.add_path(Int(p_quad), "primvars:st", False)
+    cw.add_spec(
+        p_q_st,
+        cw.add_fieldset([
+            cw.add_field("default", cw.write_array_block(5, st_raw, _CRATE_TYPE_VEC2F)),
+            cw.add_field("interpolation", cw.write_token_inline("faceVarying")),
+        ]),
+        _CRATE_SPEC_ATTRIBUTE,
+    )
+    var sti_raw = List[UInt8]()
+    for sidx in [0, 1, 2, 4, 2, 3]:
+        _p12_u32(sti_raw, UInt32(sidx))
+    var p_q_sti = cw.add_path(Int(p_quad), "primvars:st:indices", False)
+    cw.add_spec(p_q_sti, cw.add_fieldset([cw.add_field("default", cw.write_array_block(6, sti_raw, _CRATE_TYPE_INT))]), _CRATE_SPEC_ATTRIBUTE)
+    var p_q_mb = cw.add_path(Int(p_quad), "material:binding", False)
+    cw.add_spec(p_q_mb, cw.add_fieldset([cw.add_field("targetPaths", cw.write_path_list_op([p_mat]))]), _CRATE_SPEC_RELATIONSHIP)
+
+    # Material /World/Looks/CustomMat -> connectionPaths -> Surf -> connectionPaths -> ArbitraryTexNode
+    cw.add_spec(p_mat, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Material"))]), _CRATE_SPEC_PRIM)
+    cw.add_spec(p_surf, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Shader"))]), _CRATE_SPEC_PRIM)
+    cw.add_spec(p_tex, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Shader"))]), _CRATE_SPEC_PRIM)
+    var p_surf_out = cw.add_path(Int(p_surf), "outputs:surface", False)
+    var p_mat_out = cw.add_path(Int(p_mat), "outputs:surface", False)
+    cw.add_spec(p_mat_out, cw.add_fieldset([cw.add_field("connectionPaths", cw.write_path_list_op([p_surf_out]))]), _CRATE_SPEC_ATTRIBUTE)
+    var p_tex_out = cw.add_path(Int(p_tex), "outputs:rgb", False)
+    var p_surf_diff = cw.add_path(Int(p_surf), "inputs:diffuseColor", False)
+    cw.add_spec(p_surf_diff, cw.add_fieldset([cw.add_field("connectionPaths", cw.write_path_list_op([p_tex_out]))]), _CRATE_SPEC_ATTRIBUTE)
+    var p_tex_file = cw.add_path(Int(p_tex), "inputs:file", False)
+    cw.add_spec(p_tex_file, cw.add_fieldset([cw.add_field("default", cw.write_asset_path_inline("custom_albedo.png"))]), _CRATE_SPEC_ATTRIBUTE)
+
+    # Camera /World/Rig/Cam (inherits /World/Rig translation (10,2,-4))
+    cw.add_spec(p_cam, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Camera"))]), _CRATE_SPEC_PRIM)
+    var p_cam_fl = cw.add_path(Int(p_cam), "focalLength", False)
+    cw.add_spec(p_cam_fl, cw.add_fieldset([cw.add_field("default", cw.write_f32_inline(Float32(35.0)))]), _CRATE_SPEC_ATTRIBUTE)
+
+    # Skeleton /World/Skel with matrix4d[] bindTransforms (row-vector translation in row 3 = indices 12,13,14)
+    cw.add_spec(p_skel, cw.add_fieldset([cw.add_field("typeName", cw.write_token_inline("Skeleton"))]), _CRATE_SPEC_PRIM)
+    var jtok_raw = List[UInt8]()
+    _p12_u32(jtok_raw, cw.intern_token("Root"))
+    _p12_u32(jtok_raw, cw.intern_token("Root/Arm"))
+    var p_sk_j = cw.add_path(Int(p_skel), "joints", False)
+    cw.add_spec(p_sk_j, cw.add_fieldset([cw.add_field("default", cw.write_array_block(2, jtok_raw, _CRATE_TYPE_TOKEN))]), _CRATE_SPEC_ATTRIBUTE)
+    var bm_raw = List[UInt8]()
+    # Matrix 0 = identity; Matrix 1 = translation (3, 4, 5) in USD row-vector convention
+    var m0 = Mat4()
+    var m1 = Mat4()
+    m1.values[12] = Float32(3.0); m1.values[13] = Float32(4.0); m1.values[14] = Float32(5.0)
+    for k in range(16): _p12_f64(bm_raw, Float64(m0.values[k]))
+    for k in range(16): _p12_f64(bm_raw, Float64(m1.values[k]))
+    var p_sk_bt = cw.add_path(Int(p_skel), "bindTransforms", False)
+    cw.add_spec(p_sk_bt, cw.add_fieldset([cw.add_field("default", cw.write_array_block(2, bm_raw, _CRATE_TYPE_MATRIX4D))]), _CRATE_SPEC_ATTRIBUTE)
+
+    var crate_bytes = cw.finish()
+    var usd_dec = import_usdc(crate_bytes)
+    assert_equal(len(usd_dec.model.meshes), 1)
+    # Vertex 0 split across UV seam -> 5 vertices (was 4), and Xform translate(10,2,-4) * scale(2,2,2) applied!
+    assert_equal(len(usd_dec.model.meshes[0].positions) // 3, 5)
+    # Vertex (1,0,0) scaled by 2 + translated by (10,2,-4) => (12, 2, -4)
+    assert_true(abs(usd_dec.model.meshes[0].positions[3] - Float32(12.0)) < Float32(1e-3))
+    assert_true(abs(usd_dec.model.meshes[0].positions[4] - Float32(2.0)) < Float32(1e-3))
+    assert_true(abs(usd_dec.model.meshes[0].positions[5] - Float32(-4.0)) < Float32(1e-3))
+    # Split corner at tri 1 vertex 0 (`indices[3]`) has UV (0.75, 0.25) and differs from tri 0 vertex 0 (`indices[0]`)
+    var split_v = usd_dec.model.meshes[0].indices[3]
+    assert_true(split_v != usd_dec.model.meshes[0].indices[0])
+    assert_true(abs(usd_dec.model.meshes[0].texcoords[split_v * 2] - Float32(0.75)) < Float32(1e-4))
+    assert_true(abs(usd_dec.model.meshes[0].texcoords[split_v * 2 + 1] - Float32(0.25)) < Float32(1e-4))
+    # PathListOp material:binding + UsdShade connectionPaths resolved custom_albedo.png on arbitrary shader name!
+    assert_equal(len(usd_dec.materials), 1)
+    assert_equal(usd_dec.materials[0].albedo_tex.rel_path, "custom_albedo.png")
+    # Camera inherited ancestor Xform translation (10, 2, -4)
+    assert_equal(len(usd_dec.cameras), 1)
+    assert_true(abs(usd_dec.cameras[0].position.x - Float32(10.0)) < Float32(1e-3))
+    assert_true(abs(usd_dec.cameras[0].position.y - Float32(2.0)) < Float32(1e-3))
+    assert_true(abs(usd_dec.cameras[0].position.z - Float32(-4.0)) < Float32(1e-3))
+    # Skeleton matrix4d[] bindTransforms decoded into both bind_translations and bind_matrices
+    assert_equal(len(usd_dec.skeletons), 1)
+    assert_equal(len(usd_dec.skeletons[0].bind_matrices), 2)
+    assert_true(abs(usd_dec.skeletons[0].bind_translations[1].x - Float32(3.0)) < Float32(1e-3))
+    assert_true(abs(usd_dec.skeletons[0].bind_translations[1].y - Float32(4.0)) < Float32(1e-3))
+    assert_true(abs(usd_dec.skeletons[0].bind_translations[1].z - Float32(5.0)) < Float32(1e-3))
+
+    # 6. (#068) Canonical .gltf DDC preimage parity (_cook_worker_body == AssetServer), async DepGraph & parallel PNG cook
+    var ws_root = "/tmp/flint_v12c_ws_" + String(pid)
+    var ws_ddc = "/tmp/flint_v12c_ddc_" + String(pid)
+    var ws_flpk = "/tmp/flint_v12c_out_" + String(pid) + ".flpk"
+    assert_true(make_dirs(ws_root))
+    assert_true(make_dirs(ws_ddc))
+    var loose_bin = List[UInt8]()
+    _p12_f32(loose_bin, 0.0); _p12_f32(loose_bin, 0.0); _p12_f32(loose_bin, 0.0)
+    _p12_f32(loose_bin, 1.0); _p12_f32(loose_bin, 0.0); _p12_f32(loose_bin, 0.0)
+    _p12_f32(loose_bin, 0.0); _p12_f32(loose_bin, 1.0); _p12_f32(loose_bin, 0.0)
+    assert_true(write_file_durable(ws_root + "/hero.bin", loose_bin, sync=False))
+    var loose_gltf = String(
+        '{"asset":{"version":"2.0"},'
+        + '"buffers":[{"uri":"hero.bin","byteLength":36}],'
+        + '"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],'
+        + '"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],'
+        + '"meshes":[{"name":"Tri","primitives":[{"attributes":{"POSITION":0}}]}],'
+        + '"nodes":[{"name":"TriNode","mesh":0}],"scenes":[{"nodes":[0]}],"scene":0}'
+    )
+    var loose_gltf_b = List[UInt8]()
+    for b in loose_gltf.as_bytes(): loose_gltf_b.append(b)
+    assert_true(write_file_durable(ws_root + "/hero.gltf", loose_gltf_b, sync=False))
+
+    var cpool = JobPool()
+    assert_true(cpool.allocate() and cpool.start(2))
+    var wrep = cook_workspace(ws_root, ws_flpk, cpool, cache_dir=ws_ddc)
+    assert_true(wrep.ok and wrep.cooked_count >= 1)
+
+    # AssetServer loading loose hero.gltf against the same DDC must get a 100% DDC HIT & register dep_graph!
+    var srv = AssetServer(enable_watcher=False, cook_cache_dir=ws_ddc)
+    srv.loose_root = ws_root
+    srv.dep_graph = AssetDepGraph()  # clear preloaded graph so async commit registration is proven!
+    srv.attach_job_pool(cpool)
+    var hm = srv.load_mesh_async("hero.gltf")
+    for _ in range(500):
+        _ = srv.poll_async_loads(cpool)
+        if srv.meshes.is_loaded(hm):
+            break
+        _ = external_call["usleep", Int32](Int32(1000))
+    assert_true(srv.meshes.is_loaded(hm))
+    assert_equal(srv.ddc_hits, 1)
+    assert_equal(srv.ddc_misses, 0)
+    var async_deps = srv.dep_graph.dependencies_of("hero.gltf")
+    assert_true(len(async_deps) >= 1)
+    srv.close()
+
+    # Parallel cook_png_texture_bundle_with_pool matches sequential cook_png_texture_bundle bit-for-bit
+    var px32 = List[UInt32](capacity=32 * 32)
+    for y in range(32):
+        for x in range(32):
+            var r = UInt32((x * 8) & 0xFF)
+            var g = UInt32((y * 8) & 0xFF)
+            var b = UInt32(((x + y) * 4) & 0xFF)
+            px32.append(UInt32(0xFF000000) | (r << 16) | (g << 8) | b)
+    var png32 = encode_png(px32, 32, 32)
+    var pmeta = AssetMeta()
+    pmeta.source_path = "checker32.png"
+    var b_seq = cook_png_texture_bundle(png32, pmeta, "checker32.png", allow_auto_pool=False)
+    var b_par = cook_png_texture_bundle_with_pool(png32, pmeta, "checker32.png", cpool)
+    cpool.stop()
+    assert_true(b_seq.valid and b_par.valid)
+    assert_equal(len(b_seq.chunks), len(b_par.chunks))
+    for ci in range(len(b_seq.chunks)):
+        assert_equal(len(b_seq.chunks[ci].raw_payload), len(b_par.chunks[ci].raw_payload))
+        for bi in range(len(b_seq.chunks[ci].raw_payload)):
+            assert_equal(b_seq.chunks[ci].raw_payload[bi], b_par.chunks[ci].raw_payload[bi])
+
+    _ = remove_file(ws_root + "/hero.gltf")
+    _ = remove_file(ws_root + "/hero.bin")
+    _ = remove_file(ws_flpk)
+
+    print("  [PASS] Pillar 12: v12-C ping-pong _dilate_rgba, USDZ linear non-albedo BC5/BC7_UNORM, watertight BVH printability, promoted glTF PBR/cams/lights + TANGENT morphs + 8-inf COR, OpenUSD Crate PathListOp/Xform/faceVarying/matrix4d[], .gltf DDC parity + async DepGraph + parallel PNG cook")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -2621,4 +3074,5 @@ def main() raises:
     test_pillar9_v9_cutover_asset_plugin_retopo_gltf_ktx2_exr()
     test_pillar10_v10_usd_crate_usdz_flmat_gltf8_earclip_fuzz_corpus()
     test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (11/11) ===")
+    test_pillar12_v12c_gltf_usd_crate_ddc_retopo_printability()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (12/12) ===")

@@ -1664,8 +1664,15 @@ struct ModSandboxVm(Copyable, Movable):
     var globals: List[WasmVal]
     var table: List[Int]
     var last_results: List[WasmVal]
-    # Handle-indexed ECS table & bounds-checked host slots (never exposes raw pointers to Wasm!)
+    # O(1) persistent handle-indexed ECS table & bounds-checked host slots (never exposes raw pointers to Wasm!) (#025)
     var _entity_handles: List[Entity]
+    var _entity_to_handle: Dict[UInt64, Int32]
+    var _free_handle_slots: List[Int]
+    var _live_handle_count: Int
+    var _synced_world_addr: Int
+    var _synced_world_entity_len: Int
+    var _synced_world_restore_epoch: UInt64
+    var _handle_table_full_scans: Int
     var _host_slots: List[_ModHostWorldSlot]
     var _next_host_gen: UInt32
     var pod_schemas: List[PodComponentSchema]
@@ -1693,6 +1700,13 @@ struct ModSandboxVm(Copyable, Movable):
         self.table = List[Int]()
         self.last_results = List[WasmVal]()
         self._entity_handles = List[Entity]()
+        self._entity_to_handle = Dict[UInt64, Int32]()
+        self._free_handle_slots = List[Int]()
+        self._live_handle_count = 0
+        self._synced_world_addr = 0
+        self._synced_world_entity_len = 0
+        self._synced_world_restore_epoch = UInt64(0)
+        self._handle_table_full_scans = 0
         self._host_slots = List[_ModHostWorldSlot](
             length=MOD_MAX_HOST_SLOTS, fill=_ModHostWorldSlot(0, UInt32(0), False)
         )
@@ -1722,6 +1736,13 @@ struct ModSandboxVm(Copyable, Movable):
         self.table = copy.table.copy()
         self.last_results = copy.last_results.copy()
         self._entity_handles = copy._entity_handles.copy()
+        self._entity_to_handle = copy._entity_to_handle.copy()
+        self._free_handle_slots = copy._free_handle_slots.copy()
+        self._live_handle_count = copy._live_handle_count
+        self._synced_world_addr = 0
+        self._synced_world_entity_len = 0
+        self._synced_world_restore_epoch = UInt64(0)
+        self._handle_table_full_scans = copy._handle_table_full_scans
         # Copied VMs never inherit live host World references (always start cleanly unbound).
         self._host_slots = List[_ModHostWorldSlot](
             length=MOD_MAX_HOST_SLOTS, fill=_ModHostWorldSlot(0, UInt32(0), False)
@@ -1916,18 +1937,95 @@ struct ModSandboxVm(Copyable, Movable):
             bytes.append(self.memory[p + i])
         return (True, String(unsafe_from_utf8=bytes))
 
-    def _refresh_entity_handles(mut self, world: World):
-        self._entity_handles.clear()
-        for i in range(len(world.entities)):
-            if world.entities[i].alive:
-                self._entity_handles.append(Entity(UInt32(i), world.entities[i].generation))
+    def register_entity_handle(mut self, e: Entity) -> Int32:
+        """O(1) persistent handle allocation/lookup for `e` in the sandbox handle table (#025)."""
+        if not e.valid():
+            return Int32(0)
+        var bits = e.to_bits()
+        var existing = self._entity_to_handle.get(bits)
+        if existing:
+            return existing.value()
+        var slot: Int
+        if len(self._free_handle_slots) > 0:
+            slot = self._free_handle_slots.pop()
+            self._entity_handles[slot] = e
+        else:
+            slot = len(self._entity_handles)
+            self._entity_handles.append(e)
+        var h = Int32(slot + 1)
+        self._entity_to_handle[bits] = h
+        self._live_handle_count += 1
+        return h
 
-    def _resolve_entity_handle(self, handle: Int32, world: World) -> Entity:
+    def unregister_entity_handle(mut self, e: Entity) -> Bool:
+        """O(1) persistent handle invalidation & slot recycling when `e` is despawned (#025)."""
+        if not e.valid():
+            return False
+        var bits = e.to_bits()
+        var existing = self._entity_to_handle.get(bits)
+        if not existing:
+            return False
+        var slot = Int(existing.value()) - 1
+        try:
+            _ = self._entity_to_handle.pop(bits)
+        except:
+            pass
+        if slot >= 0 and slot < len(self._entity_handles) and self._entity_handles[slot].valid():
+            self._entity_handles[slot] = NULL_ENTITY
+            self._free_handle_slots.append(slot)
+            self._live_handle_count = max(0, self._live_handle_count - 1)
+        return True
+
+    def lookup_entity_handle(self, e: Entity) -> Int32:
+        """O(1) lookup of the persistent 1-based sandbox handle for `e` (`0` if absent)."""
+        if not e.valid():
+            return Int32(0)
+        return self._entity_to_handle.get(e.to_bits(), Int32(0))
+
+    def _sync_entity_handles(mut self, world: World):
+        """O(1) steady-state persistent entity-handle sync (#025).
+
+        Only performs an initial seed when binding a new `World` or after a `restore_epoch` reset;
+        incremental spawns only register newly allocated indices; steady-state calls are strictly O(1).
+        """
+        var w_addr = Int(Pointer(to=world))
+        var cur_len = len(world.entities)
+        if (
+            w_addr == self._synced_world_addr
+            and world.restore_epoch == self._synced_world_restore_epoch
+            and cur_len >= self._synced_world_entity_len
+        ):
+            # O(1) steady-state fast path when no new entity slots were appended externally.
+            if cur_len > self._synced_world_entity_len:
+                for i in range(self._synced_world_entity_len, cur_len):
+                    if world.entities[i].alive:
+                        _ = self.register_entity_handle(Entity(UInt32(i), world.entities[i].generation))
+                self._synced_world_entity_len = cur_len
+            return
+        self._entity_handles.clear()
+        self._entity_to_handle.clear()
+        self._free_handle_slots.clear()
+        self._live_handle_count = 0
+        for i in range(cur_len):
+            if world.entities[i].alive:
+                _ = self.register_entity_handle(Entity(UInt32(i), world.entities[i].generation))
+        self._synced_world_addr = w_addr
+        self._synced_world_entity_len = cur_len
+        self._synced_world_restore_epoch = world.restore_epoch
+        self._handle_table_full_scans += 1
+
+    def _resolve_entity_handle(mut self, handle: Int32, world: World) -> Entity:
         var idx = Int(handle) - 1  # 1-based opaque handle
         if idx < 0 or idx >= len(self._entity_handles):
             return NULL_ENTITY
         var e = self._entity_handles[idx]
-        return e if world.is_alive(e) else NULL_ENTITY
+        if not e.valid():
+            return NULL_ENTITY
+        if not world.is_alive(e):
+            # Lazy O(1) stale-entry pruning when an entity was despawned externally
+            _ = self.unregister_entity_handle(e)
+            return NULL_ENTITY
+        return e
 
     def _get_pod_field_ptr(
         mut self,
@@ -2061,7 +2159,7 @@ struct ModSandboxVm(Copyable, Movable):
         ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
 
         if host_id == WASM_HOST_ECS_ENTITY_COUNT:
-            stack.append(WasmVal.i32(Int32(len(self._entity_handles))))
+            stack.append(WasmVal.i32(Int32(world.entity_count())))
             return TRAP_NONE
 
         if host_id == WASM_HOST_ECS_ENTITY_HANDLE:
@@ -2071,15 +2169,16 @@ struct ModSandboxVm(Copyable, Movable):
             if slot < 0 or slot >= len(self._entity_handles):
                 stack.append(WasmVal.i32(0))
             else:
-                stack.append(WasmVal.i32(Int32(slot + 1)))
+                var ent = self._resolve_entity_handle(Int32(slot + 1), world)
+                stack.append(WasmVal.i32(Int32(slot + 1)) if ent.valid() else WasmVal.i32(0))
             return TRAP_NONE
 
         if host_id == WASM_HOST_ECS_SPAWN:
             if len(self.spawned_prefabs) >= self.manifest.max_spawns:
                 return TRAP_BOUNDS
             var e = world.spawn_empty()
-            self._entity_handles.append(e)
-            var h = Int32(len(self._entity_handles))
+            var h = self.register_entity_handle(e)
+            self._synced_world_entity_len = len(world.entities)
             self.spawned_prefabs.append(Int(h))
             stack.append(WasmVal.i32(h))
             return TRAP_NONE
@@ -2093,9 +2192,7 @@ struct ModSandboxVm(Copyable, Movable):
                 stack.append(WasmVal.i32(0))
                 return TRAP_NONE
             var ok = world.despawn(ent)
-            var slot = Int(eh) - 1
-            if slot >= 0 and slot < len(self._entity_handles):
-                self._entity_handles[slot] = NULL_ENTITY
+            _ = self.unregister_entity_handle(ent)
             stack.append(WasmVal.i32(Int32(1) if ok else Int32(0)))
             return TRAP_NONE
 
@@ -2194,7 +2291,7 @@ struct ModSandboxVm(Copyable, Movable):
     ) -> Int:
         """Executes exported Wasm32 function via a bounds-checked generational host World handle slot
         with per-call fuel and linear-memory caps."""
-        self._refresh_entity_handles(world)
+        self._sync_entity_handles(world)
         var host_handle = self.bind_host_world(world)
         if host_handle == 0:
             self.last_trap = TRAP_BOUNDS

@@ -39,6 +39,7 @@ memory is presentation and never changes the simulation.
 from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.atomic import Atomic, Ordering
+from std.sys import size_of
 from std.sys.info import CompilationTarget
 from flint.core.offset_allocator import (
     OA_NO_SPACE,
@@ -2028,6 +2029,10 @@ struct _FlintHeapState(Movable):
     var large_allocs: Int
     var live_bytes: Int
     var peak_bytes: Int
+    var tier2_tag_live: Array[Int, MEM_TAGS]
+    var tier2_tag_peak: Array[Int, MEM_TAGS]
+    var tier2_tag_allocs: Array[Int, MEM_TAGS]
+    var tier2_tag_count: Array[Int, MEM_TAGS]
 
     def __init__(out self, arena_sz: Int):
         self.medium_arena_bytes = arena_sz
@@ -2040,8 +2045,15 @@ struct _FlintHeapState(Movable):
         self.large_allocs = 0
         self.live_bytes = 0
         self.peak_bytes = 0
+        self.tier2_tag_live = Array[Int, MEM_TAGS](fill=0)
+        self.tier2_tag_peak = Array[Int, MEM_TAGS](fill=0)
+        self.tier2_tag_allocs = Array[Int, MEM_TAGS](fill=0)
+        self.tier2_tag_count = Array[Int, MEM_TAGS](fill=0)
 
     def __deinit__(deinit self):
+        for tag in range(MEM_TAGS):
+            if self.tier2_tag_live[tag] > 0 or self.tier2_tag_count[tag] > 0:
+                mem_add(tag, -self.tier2_tag_live[tag], -self.tier2_tag_count[tag])
         for i in range(len(self.large_blocks)):
             var blk = self.large_blocks[i]
             if blk.raw_ptr != 0:
@@ -2137,6 +2149,42 @@ struct FlintHeap(Movable):
         self._unlock()
         return v
 
+    def tier2_live_bytes(self, tag: Int) -> Int:
+        """Live Tier-2 (`OffsetAllocator`) bytes currently allocated under `tag` (#020)."""
+        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+            return 0
+        self._lock()
+        var v = self._state_ptr()[unsafe_offset=0].tier2_tag_live[tag]
+        self._unlock()
+        return v
+
+    def tier2_peak_bytes(self, tag: Int) -> Int:
+        """Peak Tier-2 (`OffsetAllocator`) bytes observed under `tag` (#020)."""
+        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+            return 0
+        self._lock()
+        var v = self._state_ptr()[unsafe_offset=0].tier2_tag_peak[tag]
+        self._unlock()
+        return v
+
+    def tier2_allocs(self, tag: Int) -> Int:
+        """Cumulative Tier-2 (`OffsetAllocator`) allocation count under `tag` (#020)."""
+        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+            return 0
+        self._lock()
+        var v = self._state_ptr()[unsafe_offset=0].tier2_tag_allocs[tag]
+        self._unlock()
+        return v
+
+    def tier2_live_count(self, tag: Int) -> Int:
+        """Live Tier-2 (`OffsetAllocator`) allocation count under `tag` (#020)."""
+        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+            return 0
+        self._lock()
+        var v = self._state_ptr()[unsafe_offset=0].tier2_tag_count[tag]
+        self._unlock()
+        return v
+
     def alloc_tagged(self, bytes: Int, tag: Int = -1) -> FlintHeapAlloc:
         """Thread-safely allocates `bytes` from the appropriate tier with single-charged tag accounting."""
         if bytes <= 0 or self._state_addr == 0:
@@ -2177,6 +2225,12 @@ struct FlintHeap(Movable):
                     var user_ptr = raw_ptr + _FLINT_HEAP_HDR_BYTES
                     if use_tag >= 0 and use_tag <= MEM_DOMAIN_GTT and memory_install():
                         mem_add(use_tag, total_bytes, 1)
+                    if use_tag >= 0 and use_tag < MEM_TAGS:
+                        st.tier2_tag_live[use_tag] += total_bytes
+                        if st.tier2_tag_live[use_tag] > st.tier2_tag_peak[use_tag]:
+                            st.tier2_tag_peak[use_tag] = st.tier2_tag_live[use_tag]
+                        st.tier2_tag_allocs[use_tag] += 1
+                        st.tier2_tag_count[use_tag] += 1
                     st.offset_allocs += 1
                     st.live_bytes += total_bytes
                     if st.live_bytes > st.peak_bytes:
@@ -2265,6 +2319,9 @@ struct FlintHeap(Movable):
             st.medium_oa.free(OffsetAllocation(oa_off, oa_meta))
             if tag >= 0 and tag <= MEM_DOMAIN_GTT:
                 mem_add(tag, -total_bytes, -1)
+            if tag >= 0 and tag < MEM_TAGS:
+                st.tier2_tag_live[tag] = max(0, st.tier2_tag_live[tag] - total_bytes)
+                st.tier2_tag_count[tag] = max(0, st.tier2_tag_count[tag] - 1)
             st.live_bytes = max(0, st.live_bytes - total_bytes)
             self._unlock()
             return True
@@ -2295,3 +2352,100 @@ struct FlintHeap(Movable):
 
     def free_alloc(self, alloc: FlintHeapAlloc) -> Bool:
         return self.free(alloc.ptr)
+
+    def alloc_aligned(self, bytes: Int, align: Int = 64, tag: Int = -1) -> Int:
+        """Allocates `bytes` aligned to power-of-two `align` bytes (default 64) on `FlintHeap` (#020)."""
+        if bytes <= 0:
+            return 0
+        var a = align if align >= 16 else 16
+        # Ensure power of two
+        if (a & (a - 1)) != 0:
+            var p2 = 16
+            while p2 < a and p2 < (1 << 20):
+                p2 <<= 1
+            a = p2
+        var raw = self.alloc(bytes + a + 8, tag)
+        if raw == 0:
+            return 0
+        var aligned = (raw + 8 + a - 1) & ~(a - 1)
+        Pointer[Int, MutAnyOrigin](unsafe_from_address=aligned - 8)[unsafe_offset=0] = raw
+        return aligned
+
+    def free_aligned(self, ptr: Int) -> Bool:
+        """Frees an allocation previously returned by `alloc_aligned` (#020)."""
+        if ptr <= 8:
+            return False
+        var back = Pointer[Int, MutAnyOrigin](unsafe_from_address=ptr - 8)
+        var raw = back[unsafe_offset=0]
+        if raw == 0:
+            return False
+        back[unsafe_offset=0] = 0
+        return self.free(raw)
+
+
+comptime _FLINT_GLOBAL_HEAP_KEY: StaticString = "FLINT_GLOBAL_HEAP_PTR"
+
+
+def _init_global_flint_heap() -> Int:
+    var sz = _round_up_page(size_of[FlintHeap]())
+    var mem = _mmap_anon(sz)
+    if mem == 0:
+        return 0
+    var p = Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=mem)
+    __get_address_as_uninit_lvalue(p._mlir_value) = FlintHeap(MEM_ASSETS)
+    return mem
+
+
+comptime _FLINT_GLOBAL_HEAP = _Global[_FLINT_GLOBAL_HEAP_KEY, _init_global_flint_heap]
+
+
+def global_flint_heap_addr() -> Int:
+    """Returns the raw address of the process-wide thread-safe `FlintHeap` singleton (`0` on failure) (#020)."""
+    try:
+        return _FLINT_GLOBAL_HEAP.get_or_create_ptr()[unsafe_offset=0]
+    except:
+        return 0
+
+
+def global_flint_heap() -> Optional[Pointer[FlintHeap, MutAnyOrigin]]:
+    """Returns the process-wide thread-safe `FlintHeap` singleton (`_Global`-backed, zero libc) (#020)."""
+    var addr = global_flint_heap_addr()
+    if addr == 0:
+        return None
+    return Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=addr)
+
+
+def flint_heap_alloc(bytes: Int, tag: Int = MEM_ASSETS) -> Int:
+    """Allocates `bytes` from the process-wide `FlintHeap` under `tag` (#020)."""
+    var addr = global_flint_heap_addr()
+    if addr == 0:
+        return 0
+    return Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].alloc(bytes, tag)
+
+
+def flint_heap_free(ptr: Int) -> Bool:
+    """Frees `ptr` back to the process-wide `FlintHeap` (#020)."""
+    if ptr == 0:
+        return False
+    var addr = global_flint_heap_addr()
+    if addr == 0:
+        return False
+    return Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].free(ptr)
+
+
+def flint_heap_alloc_aligned(bytes: Int, align: Int = 64, tag: Int = MEM_ASSETS) -> Int:
+    """Allocates `bytes` aligned to `align` from the process-wide `FlintHeap` under `tag` (#020)."""
+    var addr = global_flint_heap_addr()
+    if addr == 0:
+        return 0
+    return Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].alloc_aligned(bytes, align, tag)
+
+
+def flint_heap_free_aligned(ptr: Int) -> Bool:
+    """Frees an aligned allocation back to the process-wide `FlintHeap` (#020)."""
+    if ptr == 0:
+        return False
+    var addr = global_flint_heap_addr()
+    if addr == 0:
+        return False
+    return Pointer[FlintHeap, MutAnyOrigin](unsafe_from_address=addr)[unsafe_offset=0].free_aligned(ptr)

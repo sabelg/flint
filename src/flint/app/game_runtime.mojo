@@ -62,7 +62,8 @@ from flint.platform.os import (
     read_bytes,
     sandboxed_save_directory,
 )
-from flint.ui.hud import HudAccessibilityConfig
+from flint.ui.context import UiContext
+from flint.ui.hud import COLORBLIND_NONE, COLORBLIND_TRITAN, HudAccessibilityConfig
 from flint.platform.traits import (
     LIFECYCLE_LOW_MEMORY,
     LIFECYCLE_PAUSE,
@@ -75,6 +76,7 @@ from flint.platform.traits import (
     THERMAL_CRITICAL,
     THERMAL_SERIOUS,
     ThermalPowerState,
+    VirtualKeyboardConfig,
 )
 from flint.platform.vulkan import SwapchainHandle
 from flint.platform.x11 import X11Window
@@ -290,6 +292,24 @@ def register_game_codecs(mut reg: ComponentRegistry):
     register_net_codecs(reg)
 
 
+struct HudAccessibilityResource(Resource, Copyable, Movable):
+    """Live HUD accessibility settings promoted into `Resources` and synchronized with `CVarRegistry` (#026)."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.HudAccessibilityResource")
+    var config: HudAccessibilityConfig
+
+    def __init__(out self, config: HudAccessibilityConfig = HudAccessibilityConfig()):
+        self.config = config
+
+
+struct GameUiContextResource(Resource, Movable):
+    """Optional `UiContext` resource receiving live `SafeAreaInsets` & `VirtualKeyboardConfig` updates (#032)."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.GameUiContextResource")
+    var ui: UiContext
+
+    def __init__(out self, preset_hud: Bool = True):
+        self.ui = UiContext(preset_hud=preset_hud)
+
+
 struct GamePresentStateResource(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.GamePresentStateResource")
     var attached: Bool
@@ -302,8 +322,10 @@ struct GamePresentStateResource(Resource, Movable):
     var recovery_failed: Bool
     var requested_render_scale: Float32
     var applied_render_scale: Float32
-    # v8/v10 Live unified CVarRegistry synchronization, swapchain recreate & input/UI forwarding.
+    # v8/v10/v12 Live unified CVarRegistry synchronization, swapchain recreate, audio & UI forwarding.
     var cvars_registered_from_settings: Bool
+    var audio_settings_applied: Bool
+    var profile_timeline_attached: Bool
     var last_synced_quality: Int
     var applied_shadow_resolution: Int
     var applied_lod_bias: Float32
@@ -317,7 +339,7 @@ struct GamePresentStateResource(Resource, Movable):
     var applied_mouse_sensitivity: Float32
     var applied_invert_y: Bool
     var applied_ui_language: String
-    # v7 Cross-OS & Mobile lifecycle, safe-area, thermal, touch, and IMU runtime state.
+    # v7 Cross-OS & Mobile lifecycle, safe-area, virtual keyboard, thermal, touch, and IMU runtime state.
     var surface_paused: Bool
     var app_paused: Bool
     var audio_paused: Bool
@@ -325,6 +347,7 @@ struct GamePresentStateResource(Resource, Movable):
     var surface_restores: Int
     var low_memory_warnings: Int
     var safe_area_insets: SafeAreaInsets
+    var virtual_keyboard: VirtualKeyboardConfig
     var thermal_power_state: ThermalPowerState
     var effective_fps_cap: Int
     var active_touch_count: Int
@@ -345,6 +368,8 @@ struct GamePresentStateResource(Resource, Movable):
         self.requested_render_scale = Float32(1.0)
         self.applied_render_scale = Float32(1.0)
         self.cvars_registered_from_settings = False
+        self.audio_settings_applied = False
+        self.profile_timeline_attached = False
         self.last_synced_quality = QUALITY_HIGH
         self.applied_shadow_resolution = 2048
         self.applied_lod_bias = Float32(0.0)
@@ -365,6 +390,7 @@ struct GamePresentStateResource(Resource, Movable):
         self.surface_restores = 0
         self.low_memory_warnings = 0
         self.safe_area_insets = SafeAreaInsets()
+        self.virtual_keyboard = VirtualKeyboardConfig()
         self.thermal_power_state = ThermalPowerState()
         self.effective_fps_cap = 60
         self.active_touch_count = 0
@@ -500,15 +526,24 @@ def _consume_lifecycle_transition(
             renderer.surface.detach_vulkan(renderer.gpu_slot[0].vk, pause=True)
 
 
+def sync_ui_context_insets(st: GamePresentStateResource, mut ui: UiContext):
+    """Forwards active `SafeAreaInsets` and `VirtualKeyboardConfig` into `UiContext` (#032)."""
+    ui.set_safe_area(st.safe_area_insets)
+    ui.set_virtual_keyboard(st.virtual_keyboard)
+
+
 def _sync_mobile_telemetry_and_input(
     mut st: GamePresentStateResource,
     mut renderer: ScalableRenderer,
-    ref resources: Resources,
+    mut resources: Resources,
     safe_area: SafeAreaInsets,
     thermal: ThermalPowerState,
+    vkb: VirtualKeyboardConfig = VirtualKeyboardConfig(),
 ):
-    """Updates safe-area insets, thermal/power throttling, active `TouchPoint`, and 6-DOF `ImuState`."""
+    """Updates safe-area insets, virtual keyboard state, thermal/power throttling, active `TouchPoint`,
+    6-DOF `ImuState`, and forwards insets into `GameUiContextResource.ui` (#032)."""
     st.safe_area_insets = safe_area.clamped()
+    st.virtual_keyboard = vkb
     st.thermal_power_state = thermal
     st.effective_fps_cap = thermal.suggested_fps(60)
     if thermal.should_throttle() and renderer.uses_vulkan():
@@ -517,6 +552,9 @@ def _sync_mobile_telemetry_and_input(
         if abs(target_scale - st.applied_render_scale) > Float32(1.0e-3):
             if renderer.gpu_slot[0].set_render_scale(target_scale):
                 st.applied_render_scale = target_scale
+    var ui_opt = resources.get_ptr_mut[GameUiContextResource]()
+    if ui_opt:
+        sync_ui_context_insets(st, ui_opt.value()[unsafe_offset=0].ui)
     var inp_opt = resources.get_ptr[InputStateResource]()
     if inp_opt:
         ref inp = inp_opt.value()[unsafe_offset=0].input
@@ -548,11 +586,12 @@ def _pump_android_mobile_present(
         lc = st.android_windows[0].poll_lifecycle_event()
     var safe_area = st.android_windows[0].safe_area_insets()
     var thermal = st.android_windows[0].thermal_power_state()
+    var vkb = st.android_windows[0].vkb
     var fb = st.android_windows[0].framebuffer_size()
     var audio_opt = resources.get_ptr[AudioServer]()
     for i in range(len(events)):
         _consume_lifecycle_transition(events[i], st, renderer, audio_opt)
-    _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal)
+    _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal, vkb)
     if st.app_paused or st.surface_paused:
         return True
     if not st.attached and not st.attach_failed:
@@ -592,11 +631,12 @@ def _pump_ios_mobile_present(
         lc = st.ios_windows[0].poll_lifecycle_event()
     var safe_area = st.ios_windows[0].safe_area_insets()
     var thermal = st.ios_windows[0].thermal_power_state()
+    var vkb = st.ios_windows[0].vkb
     var fb = st.ios_windows[0].framebuffer_size()
     var audio_opt = resources.get_ptr[AudioServer]()
     for i in range(len(events)):
         _consume_lifecycle_transition(events[i], st, renderer, audio_opt)
-    _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal)
+    _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal, vkb)
     if st.app_paused or st.surface_paused:
         return True
     if not st.attached and not st.attach_failed:
@@ -794,9 +834,11 @@ def sync_input_and_ui_cvars(
     cvars: CVarRegistry,
     mut st: GamePresentStateResource,
     inp_map_opt: Optional[Pointer[InputMap, MutAnyOrigin]] = None,
+    a11y_res_opt: Optional[Pointer[HudAccessibilityResource, MutAnyOrigin]] = None,
 ):
     """Forwards `input.*` (`input.mouse_sensitivity`, `input.invert_y`) onto `InputMap` mouse-look
-    bindings and `ui.*` (`ui.subtitles`, `ui.caption_size`, `ui.language`) onto `HudAccessibilityConfig`."""
+    bindings and `ui.*` (`ui.subtitles`, `ui.caption_size`, `ui.hud_scale`, `ui.high_contrast`,
+    `ui.colorblind_mode`, `ui.language`) onto `HudAccessibilityConfig` & `HudAccessibilityResource` (#026)."""
     var h_ms = cvars.find_handle("input.mouse_sensitivity")
     if h_ms.valid():
         st.applied_mouse_sensitivity = max(Float32(0.05), min(Float32(10.0), cvars.get_float(h_ms)))
@@ -816,12 +858,23 @@ def sync_input_and_ui_cvars(
     var h_cap = cvars.find_handle("ui.caption_size")
     if h_cap.valid():
         var cap_px = max(12, min(64, cvars.get_int(h_cap)))
-        st.hud_accessibility.text_scale = max(Float32(0.75), min(Float32(2.5), Float32(cap_px) / Float32(18.0)))
+        st.hud_accessibility.text_scale = max(Float32(0.75), min(Float32(2.0), Float32(cap_px) / Float32(18.0)))
+    var h_hs = cvars.find_handle("ui.hud_scale")
+    if h_hs.valid():
+        st.hud_accessibility.hud_scale = max(Float32(0.75), min(Float32(1.75), cvars.get_float(h_hs)))
+    var h_hc = cvars.find_handle("ui.high_contrast")
+    if h_hc.valid():
+        st.hud_accessibility.high_contrast = cvars.get_bool(h_hc)
+    var h_cb = cvars.find_handle("ui.colorblind_mode")
+    if h_cb.valid():
+        st.hud_accessibility.colorblind_mode = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cvars.get_int(h_cb)))
     var h_lng = cvars.find_handle("ui.language")
     if h_lng.valid():
         var lang = cvars.get_string(h_lng)
         if lang.byte_length() > 0:
             st.applied_ui_language = lang
+    if a11y_res_opt:
+        a11y_res_opt.value()[unsafe_offset=0].config = st.hud_accessibility
 
 
 def _run_cvar_runtime_sync(mut resources: Resources):
@@ -838,6 +891,7 @@ def _run_cvar_runtime_sync(mut resources: Resources):
             settings.register_and_sync_cvars(cvars)
             st.cvars_registered_from_settings = True
             st.last_synced_quality = settings.quality
+            st.audio_settings_applied = False
         var changed = settings.pull_from_cvars(cvars)
         if settings.quality != st.last_synced_quality:
             st.last_synced_quality = settings.quality
@@ -855,17 +909,34 @@ def _run_cvar_runtime_sync(mut resources: Resources):
                     var rh = max(64, win_res.height if win_res.height > 0 else renderer.height)
                     _ = renderer.resize(rw, rh)
                     st.vsync_recreations += 1
-        if changed:
+        # Unconditionally apply frame-1 audio bus gains once AudioServer is attached & active, plus on any CVar change (#026).
+        if changed or not st.audio_settings_applied:
             var aud_opt = resources.get_ptr[AudioServer]()
             if aud_opt:
-                _ = settings.apply_audio(aud_opt.value()[unsafe_offset=0])
+                if settings.apply_audio(aud_opt.value()[unsafe_offset=0]) > 0:
+                    st.audio_settings_applied = True
+    elif not st.audio_settings_applied:
+        var aud_opt = resources.get_ptr[AudioServer]()
+        if aud_opt:
+            var defaults = GameSettings()
+            _ = defaults.pull_from_cvars(cvars)
+            if defaults.apply_audio(aud_opt.value()[unsafe_offset=0]) > 0:
+                st.audio_settings_applied = True
     var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
     if ov_opt:
         ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
     var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if tw_opt:
         _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
-    sync_input_and_ui_cvars(cvars, st, resources.get_ptr_mut[InputMap]())
+    sync_input_and_ui_cvars(
+        cvars,
+        st,
+        resources.get_ptr_mut[InputMap](),
+        resources.get_ptr_mut[HudAccessibilityResource](),
+    )
+    var ui_opt = resources.get_ptr_mut[GameUiContextResource]()
+    if ui_opt:
+        sync_ui_context_insets(st, ui_opt.value()[unsafe_offset=0].ui)
     var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
     if rend_opt:
         sync_renderer_cvars(
@@ -1159,6 +1230,22 @@ def _find_system_id(app: EngineApp, stage: Int, name: String) -> Int:
     return -1
 
 
+def attach_renderer_profile_timeline(mut app: EngineApp) -> Bool:
+    """Attaches `app.profiler` (`ProfileTimeline`) to `FlintAaaVulkanRenderer` so GPU pass spans
+    register distinct `GPU.<pass>` custom zone IDs on the engine timeline (#024)."""
+    var rend_opt = app.resources.get_ptr_mut[ScalableRenderer]()
+    if not rend_opt:
+        return False
+    ref renderer = rend_opt.value()[unsafe_offset=0]
+    if not renderer.uses_vulkan():
+        return False
+    renderer.gpu_slot[0].attach_profile_timeline(app.profiler)
+    var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
+    if st_opt:
+        st_opt.value()[unsafe_offset=0].profile_timeline_attached = True
+    return True
+
+
 struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
     """Presents `RenderPlugin`'s frame to the game window (see module docs). Add after `RenderPlugin`."""
     var vsync: Bool
@@ -1171,18 +1258,20 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[CVarRegistry](CVarRegistry())
         if not app.resources.has[GamePresentStateResource]():
             app.insert_resource[GamePresentStateResource](GamePresentStateResource(self.vsync))
+        if not app.resources.has[HudAccessibilityResource]():
+            app.insert_resource[HudAccessibilityResource](HudAccessibilityResource())
         var cv_opt = app.resources.get_ptr_mut[CVarRegistry]()
         var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
         if cv_opt and st_opt:
             ref cvars = cv_opt.value()[unsafe_offset=0]
             ref st = st_opt.value()[unsafe_offset=0]
             var set_opt = app.resources.get_ptr_mut[GameSettings]()
+            var defaults = GameSettings()
             if set_opt:
                 set_opt.value()[unsafe_offset=0].register_and_sync_cvars(cvars)
                 st.cvars_registered_from_settings = True
                 st.last_synced_quality = set_opt.value()[unsafe_offset=0].quality
             else:
-                var defaults = GameSettings()
                 defaults.vsync = self.vsync
                 defaults.register_and_sync_cvars(cvars)
             # Parse getenv("FLINT_CVARS") overrides at startup so CLI/env CVar overrides take immediate effect.
@@ -1191,13 +1280,35 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 if set_opt:
                     _ = set_opt.value()[unsafe_offset=0].pull_from_cvars(cvars)
                     st.last_synced_quality = set_opt.value()[unsafe_offset=0].quality
+                else:
+                    _ = defaults.pull_from_cvars(cvars)
                 var h_vs = cvars.find_handle("video.vsync")
                 if h_vs.valid():
                     st.vsync = cvars.get_bool(h_vs)
-            sync_input_and_ui_cvars(cvars, st, app.resources.get_ptr_mut[InputMap]())
+            # Frame-1 unconditional audio bus gain push (#026 R8 regression fix).
+            var aud_opt = app.resources.get_ptr[AudioServer]()
+            if aud_opt:
+                var applied_buses = (
+                    set_opt.value()[unsafe_offset=0].apply_audio(aud_opt.value()[unsafe_offset=0])
+                    if set_opt
+                    else defaults.apply_audio(aud_opt.value()[unsafe_offset=0])
+                )
+                if applied_buses > 0:
+                    st.audio_settings_applied = True
+            sync_input_and_ui_cvars(
+                cvars,
+                st,
+                app.resources.get_ptr_mut[InputMap](),
+                app.resources.get_ptr_mut[HudAccessibilityResource](),
+            )
+            var ui_opt = app.resources.get_ptr_mut[GameUiContextResource]()
+            if ui_opt:
+                sync_ui_context_insets(st, ui_opt.value()[unsafe_offset=0].ui)
             var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
             if ov_opt:
                 ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
+        # Wire GPU pass profiling onto EngineApp's live ProfileTimeline (#024).
+        _ = attach_renderer_profile_timeline(app)
         if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync") < 0:
             _ = app.add_system(
                 STAGE_PRE_UPDATE,

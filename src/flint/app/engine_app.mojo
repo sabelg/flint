@@ -36,7 +36,13 @@ from flint.core.crash import install_crash_handler, update_crash_flight_recorder
 from flint.core.detsort import MinHeap
 from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
 from flint.core.log import LOG_SIM, log_info
-from flint.core.memory import FrameArenas, memory_check_budgets
+from flint.core.memory import (
+    FrameArenas,
+    MEM_ENTITIES,
+    flint_heap_alloc_aligned,
+    flint_heap_free_aligned,
+    memory_check_budgets,
+)
 from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks, read_proc_statm_rss_mb
 from flint.core.rng import DetRng
 from flint.core.schema import PodComponentSchema, UnknownFieldBag
@@ -119,7 +125,7 @@ struct Resources(Movable):
         for i in range(len(self.slots) - 1, -1, -1):
             self.slots[i].drop_value()
             if self.slots[i].ptr != 0:
-                external_call["free", NoneType](self.slots[i].ptr)
+                _ = flint_heap_free_aligned(self.slots[i].ptr)
 
     @always_inline
     def find_index(self, res_id: UInt64) -> Int:
@@ -173,7 +179,7 @@ struct Resources(Movable):
             dfn = _res_drop[R]
         var bsz = size_of[R]()
         var alloc_bytes = max(64, (max(1, bsz) + 63) & ~63)
-        var mem = external_call["aligned_alloc", Int](64, alloc_bytes)
+        var mem = flint_heap_alloc_aligned(alloc_bytes, 64, MEM_ENTITIES)
         if mem != 0:
             _ = external_call["memset", Int](mem, Int32(0), alloc_bytes)
             if bsz > 0:
@@ -186,7 +192,7 @@ struct Resources(Movable):
         if idx >= 0:
             self.slots[idx].drop_value()
             if self.slots[idx].ptr != 0:
-                external_call["free", NoneType](self.slots[idx].ptr)
+                _ = flint_heap_free_aligned(self.slots[idx].ptr)
             self.slots[idx].ptr = mem
             self.slots[idx].byte_size = bsz
             self.slots[idx].has_drop = has_nontriv_drop
@@ -201,7 +207,7 @@ struct Resources(Movable):
         """Inserts or overwrites a host-resident POD resource (reallocating cleanly across `.so` reloads)."""
         var safe_size = max(0, byte_size)
         var alloc_bytes = max(64, (max(1, safe_size) + 63) & ~63)
-        var mem = external_call["aligned_alloc", Int](64, alloc_bytes)
+        var mem = flint_heap_alloc_aligned(alloc_bytes, 64, MEM_ENTITIES)
         if mem != 0:
             _ = external_call["memset", Int](mem, Int32(0), alloc_bytes)
             if safe_size > 0 and src_ptr != 0:
@@ -210,7 +216,7 @@ struct Resources(Movable):
         if idx >= 0:
             self.slots[idx].drop_value()
             if self.slots[idx].ptr != 0:
-                external_call["free", NoneType](self.slots[idx].ptr)
+                _ = flint_heap_free_aligned(self.slots[idx].ptr)
             self.slots[idx].ptr = mem
             self.slots[idx].byte_size = safe_size
             self.slots[idx].has_drop = False
@@ -305,7 +311,7 @@ struct Resources(Movable):
             return False
         self.slots[idx].drop_value()
         if self.slots[idx].ptr != 0:
-            external_call["free", NoneType](self.slots[idx].ptr)
+            _ = flint_heap_free_aligned(self.slots[idx].ptr)
         var last = len(self.slots) - 1
         if idx < last:
             self.slots[idx] = self.slots[last]

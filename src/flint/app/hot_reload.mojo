@@ -57,6 +57,8 @@ from flint.app.engine_app import (
     Resources,
     Schedule,
 )
+from flint.net.crypto import sha256
+from flint.net.kex import ed25519_sign, ed25519_verify
 from flint.platform.dynlib import dl_open, dl_sym, dl_close, dl_error, RTLD_NOW, RTLD_LOCAL
 from flint.platform.os import (
     close_fd,
@@ -65,8 +67,10 @@ from flint.platform.os import (
     get_time,
     open_path_fd,
     open_read,
+    read_bytes,
     remove_file,
     rename_file,
+    write_file_durable,
 )
 
 comptime FLINT_PLUGIN_API_VERSION: UInt32 = 2
@@ -573,6 +577,196 @@ def _hr_release_dispatch_slot(slot: Int, gen: Int64):
         gw[unsafe_offset=0].store[ordering=Ordering.RELEASE](gen + 1)
 
 
+def _hr_hex_nibble(b: UInt8) -> Int:
+    if b >= 48 and b <= 57:
+        return Int(b - 48)
+    if b >= 97 and b <= 102:
+        return Int(b - 97 + 10)
+    if b >= 65 and b <= 70:
+        return Int(b - 65 + 10)
+    return -1
+
+
+def _hr_hex_decode(hex_str: String) -> Tuple[Bool, List[UInt8]]:
+    var s = String(hex_str.strip())
+    if s.startswith("ed25519:"):
+        var trimmed = String(s[byte=8:])
+        s = trimmed^
+    var raw = s.as_bytes()
+    if len(raw) == 0 or (len(raw) & 1) != 0:
+        return (False, List[UInt8]())
+    var out = List[UInt8](capacity=len(raw) // 2)
+    for i in range(0, len(raw), 2):
+        var hi = _hr_hex_nibble(raw[i])
+        var lo = _hr_hex_nibble(raw[i + 1])
+        if hi < 0 or lo < 0:
+            return (False, List[UInt8]())
+        out.append(UInt8((hi << 4) | lo))
+    return (True, out^)
+
+
+def _hr_hex_encode(data: List[UInt8]) -> String:
+    var hex = "0123456789abcdef".as_bytes()
+    var out = List[UInt8](capacity=len(data) * 2)
+    for i in range(len(data)):
+        var b = Int(data[i])
+        out.append(hex[(b >> 4) & 0xF])
+        out.append(hex[b & 0xF])
+    return String(unsafe_from_utf8=out)
+
+
+def _hr_canonical_path(path: String) -> String:
+    """Resolves `path` via POSIX `realpath(3)` to a canonical symlink-free absolute path (empty on failure)."""
+    if path.byte_length() == 0:
+        return String()
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var owned = path
+        var buf = List[UInt8](length=4096, fill=0)
+        var res = external_call["realpath", Int](owned.as_c_string_span(), buf.unsafe_ptr())
+        if res == 0:
+            _ = len(buf)
+            return String()
+        var n = 0
+        while n < 4095 and buf[n] != 0:
+            n += 1
+        var out = List[UInt8](capacity=n)
+        for i in range(n):
+            out.append(buf[i])
+        return String(unsafe_from_utf8=out)
+    else:
+        return path
+
+
+def _hr_path_within_root(canon_path: String, canon_root: String) -> Bool:
+    """Returns True iff canonical `canon_path` lies strictly within canonical `canon_root`."""
+    if canon_path.byte_length() == 0 or canon_root.byte_length() == 0:
+        return False
+    if canon_root == "/":
+        return canon_path.startswith("/")
+    var root = canon_root
+    while root.byte_length() > 1 and root.endswith("/"):
+        var trimmed_root = String(root[byte=0 : root.byte_length() - 1])
+        root = trimmed_root^
+    if canon_path == root:
+        return True
+    if not canon_path.startswith(root):
+        return False
+    return canon_path.byte_length() > root.byte_length() and canon_path.as_bytes()[root.byte_length()] == 47
+
+
+def hot_reload_library_sha256(so_bytes: List[UInt8]) -> List[UInt8]:
+    """Computes the 32-byte FIPS 180-4 SHA-256 digest over a hot-reload `.so` payload (#025)."""
+    return sha256(so_bytes)
+
+
+def sign_hot_reload_library(so_path: String, ed25519_seed_hex: String) -> Bool:
+    """Signs `sha256(so_path)` with RFC 8032 Ed25519 and writes `so_path + ".sig"` (#025)."""
+    var raw = read_bytes(so_path)
+    if len(raw) == 0:
+        return False
+    var seed_dec = _hr_hex_decode(ed25519_seed_hex)
+    if not seed_dec[0] or len(seed_dec[1]) != 32:
+        return False
+    var digest = hot_reload_library_sha256(raw)
+    var sig = ed25519_sign(seed_dec[1], digest)
+    if len(sig) != 64:
+        return False
+    var sig_text = "ed25519:" + _hr_hex_encode(sig) + "\n"
+    var sig_bytes = List[UInt8](capacity=sig_text.byte_length())
+    for b in sig_text.as_bytes():
+        sig_bytes.append(b)
+    return write_file_durable(so_path + ".sig", sig_bytes, sync=False)
+
+
+struct HotReloadTrustPolicy(Copyable, Movable):
+    """Fail-closed trust policy for `HotReloadHost.load_or_reload` (#025).
+
+    Enforces:
+    - `trusted_roots`: canonical (`realpath`) directory allowlist rejecting symlinks/escapes outside roots.
+    - Optional Ed25519 `.sig` signature verification via `flint.net.kex.ed25519_verify` over the
+      staged `.so`'s SHA-256 digest (eliminating TOCTOU between verification and `dl_open`).
+    """
+    var enabled: Bool
+    var trusted_roots: List[String]
+    var require_signature: Bool
+    var ed25519_public_key_hex: String
+
+    def __init__(
+        out self,
+        enabled: Bool = False,
+        trusted_roots: List[String] = List[String](),
+        require_signature: Bool = False,
+        ed25519_public_key_hex: String = "",
+    ):
+        self.enabled = enabled
+        self.trusted_roots = trusted_roots.copy()
+        self.require_signature = require_signature
+        self.ed25519_public_key_hex = ed25519_public_key_hex
+
+    def __init__(out self, *, copy: Self):
+        self.enabled = copy.enabled
+        self.trusted_roots = copy.trusted_roots.copy()
+        self.require_signature = copy.require_signature
+        self.ed25519_public_key_hex = copy.ed25519_public_key_hex
+
+    def add_trusted_root(mut self, root_dir: String):
+        if root_dir.byte_length() > 0:
+            self.trusted_roots.append(root_dir)
+            self.enabled = True
+
+    def is_enforced(self) -> Bool:
+        return (
+            self.enabled
+            or len(self.trusted_roots) > 0
+            or self.require_signature
+            or self.ed25519_public_key_hex.byte_length() > 0
+        )
+
+    def requires_sig_check(self) -> Bool:
+        return self.require_signature or self.ed25519_public_key_hex.byte_length() > 0
+
+    def verify_source_path(self, so_path: String) -> Tuple[Bool, String]:
+        """Fail-closed canonical path allowlist check against `trusted_roots`."""
+        if not self.enabled and len(self.trusted_roots) == 0:
+            return (True, String())
+        if len(self.trusted_roots) == 0:
+            return (False, "hot-reload trust policy enabled with empty trusted_roots (fail-closed)")
+        var canon_so = _hr_canonical_path(so_path)
+        if canon_so.byte_length() == 0:
+            return (False, "hot-reload trust policy: failed to canonicalize plugin path: " + so_path)
+        for i in range(len(self.trusted_roots)):
+            var canon_root = _hr_canonical_path(self.trusted_roots[i])
+            if canon_root.byte_length() > 0 and _hr_path_within_root(canon_so, canon_root):
+                return (True, String())
+        return (False, "hot-reload plugin outside trusted_roots: " + canon_so)
+
+    def verify_staged_signature(self, so_path: String, staged_path: String) -> Tuple[Bool, String]:
+        """Fail-closed RFC 8032 Ed25519 verification of `so_path + '.sig'` over `sha256(staged_path)`."""
+        if not self.requires_sig_check():
+            return (True, String())
+        var pub_dec = _hr_hex_decode(self.ed25519_public_key_hex)
+        if not pub_dec[0] or len(pub_dec[1]) != 32:
+            return (False, "hot-reload trust policy: missing or invalid Ed25519 public key")
+        var sig_raw = read_bytes(so_path + ".sig")
+        if len(sig_raw) == 0:
+            return (False, "hot-reload trust policy: missing required .sig file for " + so_path)
+        var sig64: List[UInt8]
+        if len(sig_raw) == 64:
+            sig64 = sig_raw^
+        else:
+            var sig_dec = _hr_hex_decode(String(unsafe_from_utf8=sig_raw))
+            if not sig_dec[0] or len(sig_dec[1]) != 64:
+                return (False, "hot-reload trust policy: malformed Ed25519 .sig file for " + so_path)
+            sig64 = sig_dec[1].copy()
+        var staged_bytes = read_bytes(staged_path)
+        if len(staged_bytes) == 0:
+            return (False, "hot-reload trust policy: empty staged shared library")
+        var digest = hot_reload_library_sha256(staged_bytes)
+        if not ed25519_verify(pub_dec[1], digest, sig64):
+            return (False, "hot-reload trust policy: Ed25519 signature verification failed for " + so_path)
+        return (True, String())
+
+
 struct HotReloadHost(Movable):
     """Manages `<300 ms` dynamic `.so` gameplay plugin loading, stepping, and state-preserving hot-swap."""
     var api_v1_box: List[FlintPluginApiV1]
@@ -598,11 +792,13 @@ struct HotReloadHost(Movable):
     var last_checkpoint_tlv: List[UInt8]
     var tlv_checkpoint_count: Int
     var tlv_restore_count: Int
+    var trust_policy: HotReloadTrustPolicy
 
     def __init__(
         out self,
         stage_prefix: String = "",
         allow_v1: Bool = False,
+        trust_policy: HotReloadTrustPolicy = HotReloadTrustPolicy(),
     ):
         self.api_v1_box = List[FlintPluginApiV1](capacity=1)
         self.api_v1_box.append(FlintPluginApiV1())
@@ -629,6 +825,11 @@ struct HotReloadHost(Movable):
         self.last_checkpoint_tlv = List[UInt8]()
         self.tlv_checkpoint_count = 0
         self.tlv_restore_count = 0
+        self.trust_policy = trust_policy.copy()
+
+    def set_trust_policy(mut self, policy: HotReloadTrustPolicy):
+        """Installs a fail-closed `HotReloadTrustPolicy` governing subsequent `load_or_reload` calls (#025)."""
+        self.trust_policy = policy.copy()
 
     def __deinit__(deinit self):
         if self._dispatch_slot >= 0:
@@ -699,6 +900,13 @@ struct HotReloadHost(Movable):
             self.last_error = "shared library not found or empty: " + so_path
             return False
 
+        # Fail-closed trust policy check on canonical source path before staging (#025).
+        if self.trust_policy.is_enforced():
+            var path_chk = self.trust_policy.verify_source_path(so_path)
+            if not path_chk[0]:
+                self.last_error = path_chk[1]
+                return False
+
         var t0 = get_time()
         var next_gen = self.reload_generation + 1
         var pid = Int(external_call["getpid", Int32]())
@@ -723,6 +931,14 @@ struct HotReloadHost(Movable):
                 _ = remove_file(staged)
                 return False
             staged = identified
+
+        # Fail-closed Ed25519 signature verification over the STAGED `.so` SHA-256 prior to `dl_open` (#025).
+        if self.trust_policy.requires_sig_check():
+            var sig_chk = self.trust_policy.verify_staged_signature(so_path, staged)
+            if not sig_chk[0]:
+                self.last_error = sig_chk[1]
+                _ = remove_file(staged)
+                return False
 
         var handle = dl_open(staged, RTLD_NOW | RTLD_LOCAL)
         if handle == 0:

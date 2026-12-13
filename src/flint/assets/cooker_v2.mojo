@@ -16,7 +16,7 @@ from flint.assets.image import srgb_u8_to_linear as _srgb_u8_to_linear, linear_t
 from std.memory import bitcast
 from flint.core.detsort import stable_order
 from flint.core.ecs import run_parallel_ctx
-from flint.core.jobs import JobPool
+from flint.core.jobs import JobPool, default_worker_count
 from flint.core.lz4 import hash_list
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -599,11 +599,43 @@ def _load_bundle_from_cache(cache_path: String, expected_rel_path: String = "") 
     return b^
 
 
+def _embed_tex_is_normal_path(path: String) -> Bool:
+    var low = path.lower()
+    return (
+        low.find("normal") >= 0
+        or low.find("_nrm") >= 0
+        or low.find("bump") >= 0
+    )
+
+
+def _embed_tex_is_linear_path(path: String) -> Bool:
+    var low = path.lower()
+    return (
+        _embed_tex_is_normal_path(low)
+        or low.find("rough") >= 0
+        or low.find("metal") >= 0
+        or low.find("orm") >= 0
+        or low.find("occl") >= 0
+        or low.find("_ao") >= 0
+        or low.find("ao.") >= 0
+    )
+
+
+def _basename_lower(path: String) -> String:
+    var slash = path.rfind("/")
+    var bslash = path.rfind("\\")
+    var cut = max(slash, bslash)
+    if cut >= 0 and cut + 1 < path.byte_length():
+        return String(path[byte=cut + 1 : path.byte_length()]).lower()
+    return path.lower()
+
+
 def cook_native_model_bundle(
     model: NativeModel,
     meta: AssetMeta,
     rel_path: String,
     scene_materials: List[FlmatAsset] = List[FlmatAsset](),
+    embedded_texture_paths: List[String] = List[String](),
 ) -> CookedAssetBundle:
     """Cooks a `NativeModel` into `AaaGeometryPool` (`QEM LOD 0..3` + `64v/124t` meshlets) + `sub_id=16` `Bvh8` collider."""
     var bundle = CookedAssetBundle()
@@ -691,22 +723,53 @@ def cook_native_model_bundle(
         )
 
     # Transcode embedded textures (e.g., extracted from `.usdz` archives) through `cook_png_texture_bundle`
-    # so `SUB_ID_EMBEDDED_TEX_BASE + ti` carries cooked mip/BC7-ready texture slabs instead of raw PNG bytes (#071).
+    # so `SUB_ID_EMBEDDED_TEX_BASE + ti` carries cooked mip/BC7/BC5-ready texture slabs with
+    # `tex_meta.srgb = False` for non-albedo (normal/roughness/metallic/occlusion) textures (#071).
     var max_embed_tex = min(len(model.textures), 32)
     for ti in range(max_embed_tex):
         ref tex = model.textures[ti]
         if len(tex.encoded) > 0:
-            var tex_rel = rel_path + "#embedded_tex_" + String(ti) + ".png"
+            var is_normal_embed = False
+            var is_linear_embed = False
+            for mi in range(len(model.meshes)):
+                ref m = model.meshes[mi]
+                if m.normal_orm_texture == ti:
+                    is_normal_embed = True
+                    is_linear_embed = True
+                if m.orm_texture == ti or m.occlusion_texture == ti:
+                    is_linear_embed = True
+            var emb_path = embedded_texture_paths[ti] if ti < len(embedded_texture_paths) else String()
+            if emb_path.byte_length() > 0:
+                if _embed_tex_is_normal_path(emb_path):
+                    is_normal_embed = True
+                    is_linear_embed = True
+                elif _embed_tex_is_linear_path(emb_path):
+                    is_linear_embed = True
+                var emb_base = _basename_lower(emb_path)
+                for smi in range(len(scene_materials)):
+                    ref sm = scene_materials[smi]
+                    if sm.normal_tex.rel_path.byte_length() > 0 and _basename_lower(sm.normal_tex.rel_path) == emb_base:
+                        is_normal_embed = True
+                        is_linear_embed = True
+                    if sm.orm_tex.rel_path.byte_length() > 0 and _basename_lower(sm.orm_tex.rel_path) == emb_base:
+                        is_linear_embed = True
+            var tex_rel = (
+                (rel_path + "#embedded_tex_" + String(ti) + "_nrm.png")
+                if is_normal_embed
+                else (rel_path + "#embedded_tex_" + String(ti) + ".png")
+            )
             var tex_meta = AssetMeta()
             tex_meta.uuid = AssetUuid.from_path(tex_rel)
             tex_meta.asset_kind = ASSET_KIND_TEXTURE
             tex_meta.source_path = tex_rel
-            tex_meta.srgb = True
+            tex_meta.srgb = not is_linear_embed
             tex_meta.generate_mips = True
             tex_meta.tail_first_mip = 0  # Pack entire BC7/BC5 mip chain into single self-contained slab
             tex_meta.max_tex_dim = max(256, meta.max_tex_dim)
             tex_meta.compress_lz4 = meta.compress_lz4
-            var cooked_tex = cook_png_texture_bundle(tex.encoded, tex_meta, tex_rel)
+            var cooked_tex = cook_png_texture_bundle(
+                tex.encoded, tex_meta, tex_rel, force_normal=is_normal_embed, allow_auto_pool=False
+            )
             var payload = (
                 cooked_tex.chunks[0].raw_payload.copy()
                 if (cooked_tex.valid and len(cooked_tex.chunks) > 0)
@@ -784,15 +847,152 @@ def _downsample_argb_2x_srgb(pixels: List[UInt32], w: Int, h: Int) -> Tuple[List
     return (out^, nw, nh)
 
 
+@fieldwise_init
+struct _Bc7StripEncodeCtx(Copyable, ImplicitlyCopyable, Movable):
+    var pixels_ptr: Int
+    var out_ptr: Int
+    var width: Int
+    var height: Int
+    var strip_block_rows: Int
+    var bw: Int
+    var bh: Int
+
+
+def _bc7_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
+    ref c = Pointer[_Bc7StripEncodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var by0 = strip_idx * c.strip_block_rows
+    var by1 = min(c.bh, by0 + c.strip_block_rows)
+    if by0 >= by1:
+        return
+    var y0 = by0 * 4
+    var y1 = min(c.height, by1 * 4)
+    var sh = y1 - y0
+    var src = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=c.pixels_ptr)
+    var strip_px = List[UInt32](capacity=c.width * sh)
+    var base_px = y0 * c.width
+    for i in range(c.width * sh):
+        strip_px.append(src[unsafe_offset=base_px + i])
+    var enc = encode_bc7_rgba(strip_px, c.width, sh, multi_mode=True)
+    var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.out_ptr)
+    var out_off = by0 * c.bw * 16
+    for i in range(len(enc)):
+        dst[unsafe_offset=out_off + i] = enc[i]
+
+
+@fieldwise_init
+struct _Bc5StripEncodeCtx(Copyable, ImplicitlyCopyable, Movable):
+    var norms_ptr: Int
+    var out_ptr: Int
+    var width: Int
+    var height: Int
+    var strip_block_rows: Int
+    var bw: Int
+    var bh: Int
+
+
+def _bc5_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
+    ref c = Pointer[_Bc5StripEncodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var by0 = strip_idx * c.strip_block_rows
+    var by1 = min(c.bh, by0 + c.strip_block_rows)
+    if by0 >= by1:
+        return
+    var y0 = by0 * 4
+    var y1 = min(c.height, by1 * 4)
+    var sh = y1 - y0
+    var src = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=c.norms_ptr)
+    var strip_n = List[Vec3](capacity=c.width * sh)
+    var base_px = y0 * c.width
+    for i in range(c.width * sh):
+        strip_n.append(src[unsafe_offset=base_px + i])
+    var enc = encode_bc5_normals(strip_n, c.width, sh)
+    var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.out_ptr)
+    var out_off = by0 * c.bw * 16
+    for i in range(len(enc)):
+        dst[unsafe_offset=out_off + i] = enc[i]
+
+
+def _encode_bc7_parallel(pixels: List[UInt32], w: Int, h: Int, pool_addr: Int) -> List[UInt8]:
+    var bw = max(1, (w + 3) // 4)
+    var bh = max(1, (h + 3) // 4)
+    if pool_addr == 0 or bh < 4 or bw * bh < 16:
+        return encode_bc7_rgba(pixels, w, h, multi_mode=True)
+    ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
+    if not pool.allocated() or pool.workers <= 0:
+        return encode_bc7_rgba(pixels, w, h, multi_mode=True)
+    var n_strips = min(bh, max(2, pool.workers * 2))
+    var strip_bh = (bh + n_strips - 1) // n_strips
+    var actual_strips = (bh + strip_bh - 1) // strip_bh
+    var out = List[UInt8](length=bw * bh * 16, fill=UInt8(0))
+    var ctx = _Bc7StripEncodeCtx(
+        Int(pixels.unsafe_ptr()), Int(out.unsafe_ptr()), w, h, strip_bh, bw, bh
+    )
+    run_parallel_ctx(pool, actual_strips, ctx, _bc7_strip_encode_worker)
+    var _ka = len(pixels) + Int(out.unsafe_ptr())
+    _ = _ka
+    return out^
+
+
+def _encode_bc5_parallel(norms: List[Vec3], w: Int, h: Int, pool_addr: Int) -> List[UInt8]:
+    var bw = max(1, (w + 3) // 4)
+    var bh = max(1, (h + 3) // 4)
+    if pool_addr == 0 or bh < 4 or bw * bh < 16:
+        return encode_bc5_normals(norms, w, h)
+    ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
+    if not pool.allocated() or pool.workers <= 0:
+        return encode_bc5_normals(norms, w, h)
+    var n_strips = min(bh, max(2, pool.workers * 2))
+    var strip_bh = (bh + n_strips - 1) // n_strips
+    var actual_strips = (bh + strip_bh - 1) // strip_bh
+    var out = List[UInt8](length=bw * bh * 16, fill=UInt8(0))
+    var ctx = _Bc5StripEncodeCtx(
+        Int(norms.unsafe_ptr()), Int(out.unsafe_ptr()), w, h, strip_bh, bw, bh
+    )
+    run_parallel_ctx(pool, actual_strips, ctx, _bc5_strip_encode_worker)
+    var _ka = len(norms) + Int(out.unsafe_ptr())
+    _ = _ka
+    return out^
+
+
+def cook_png_texture_bundle_with_pool(
+    png_bytes: List[UInt8],
+    meta: AssetMeta,
+    rel_path: String,
+    mut pool: JobPool,
+    force_normal: Bool = False,
+) -> CookedAssetBundle:
+    """Parallel `JobPool`-backed PNG/JPEG/KTX2 -> BC7/BC5 mip-chain cooker (#068)."""
+    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)))
+
+
 def cook_png_texture_bundle(
     png_bytes: List[UInt8],
     meta: AssetMeta,
     rel_path: String,
     force_normal: Bool = False,
+    allow_auto_pool: Bool = True,
 ) -> CookedAssetBundle:
     """Cooks a `.png` / `.jpg` / `.jpeg` / `.ktx2` into streamable `BC7` / `BC5` / `BC6H` mip
-    sub-chunks (`sub_id = 0` tail + `1..15` high-res mips). Native GPU KTX2 containers bypass
-    RGBA8 CPU round-tripping via `decode_ktx2_gpu`."""
+    sub-chunks (`sub_id = 0` tail + `1..15` high-res mips), parallelizing BC7/BC5 block strips
+    over `JobPool` when appropriate (#068)."""
+    if allow_auto_pool and not is_ktx2_magic(png_bytes) and len(png_bytes) >= 512:
+        var pool = JobPool()
+        var n_w = min(8, max(2, default_worker_count()))
+        if pool.allocate() and pool.start(n_w):
+            var res = _cook_png_texture_bundle_impl(
+                png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool))
+            )
+            pool.stop()
+            return res^
+    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, 0)
+
+
+def _cook_png_texture_bundle_impl(
+    png_bytes: List[UInt8],
+    meta: AssetMeta,
+    rel_path: String,
+    force_normal: Bool,
+    pool_addr: Int,
+) -> CookedAssetBundle:
     var bundle = CookedAssetBundle()
     bundle.uuid = meta.uuid
     bundle.rel_path = rel_path
@@ -861,7 +1061,7 @@ def cook_png_texture_bundle(
             var nz = (Float32(p & 0xFF) / Float32(255.0)) * Float32(2.0) - Float32(1.0)
             cur_n.append(Vec3(nx, ny, max(Float32(0.01), nz)).normalized())
         while len(mips) < 15:
-            mips.append(encode_bc5_normals(cur_n, cw, ch))
+            mips.append(_encode_bc5_parallel(cur_n, cw, ch, pool_addr))
             if (not meta.generate_mips) or (cw <= 4 and ch <= 4):
                 break
             var ds = downsample_normals_2x(cur_n, cw, ch)
@@ -877,7 +1077,7 @@ def cook_png_texture_bundle(
     else:
         var cur_px = img.pixels.copy()
         while len(mips) < 15:
-            mips.append(encode_bc7_rgba(cur_px, cw, ch, multi_mode=True))
+            mips.append(_encode_bc7_parallel(cur_px, cw, ch, pool_addr))
             if (not meta.generate_mips) or (cw <= 4 and ch <= 4):
                 break
             var ds = _downsample_argb_2x_srgb(cur_px, cw, ch) if meta.srgb else downsample_argb_2x(cur_px, cw, ch)
@@ -1010,6 +1210,7 @@ def cook_single_source_bytes(
     rel_path: String,
     source_path: String = "",
     model_cache_dir: String = "",
+    allow_auto_pool: Bool = True,
 ) -> CookedAssetBundle:
     if rel_path.endswith(".flmodel"):
         try:
@@ -1058,7 +1259,9 @@ def cook_single_source_bytes(
             var bad = CookedAssetBundle()
             bad.error = "failed to decode USD/FBX mesh asset: " + rel_path
             return bad^
-        var bundle = cook_native_model_bundle(scene.model, meta, rel_path, scene.materials)
+        var bundle = cook_native_model_bundle(
+            scene.model, meta, rel_path, scene.materials, scene.embedded_texture_paths
+        )
         if bundle.valid:
             var glb = encode_native_glb(scene.model)
             bundle.chunks.append(
@@ -1074,7 +1277,7 @@ def cook_single_source_bytes(
         or rel_path.endswith(".jpeg")
         or rel_path.endswith(".ktx2")
     ):
-        return cook_png_texture_bundle(source_bytes, meta, rel_path)
+        return cook_png_texture_bundle(source_bytes, meta, rel_path, allow_auto_pool=allow_auto_pool)
     if meta.asset_kind == ASSET_KIND_HDR or rel_path.endswith(".hdr") or rel_path.endswith(".exr"):
         return cook_hdr_texture_bundle(source_bytes, meta, rel_path)
     if meta.asset_kind == ASSET_KIND_FONT or rel_path.endswith(".ttf"):
@@ -1268,14 +1471,15 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
         slot.result = cooked^
         return
 
-    var src_bytes = List[UInt8]()
-    if not _read_cook_source(slot.full_path, slot.default_kind, src_bytes):
+    var raw_src_bytes = List[UInt8]()
+    if not _read_raw_cook_source(slot.full_path, slot.default_kind, raw_src_bytes):
         slot.result.error = "missing, empty or unreadable source: " + slot.full_path
         return
     var meta = load_or_init_flmeta(slot.full_path, slot.rel_path, slot.default_kind, persist_if_missing=False)
-    slot.source_hash = hash_list(src_bytes)
+    slot.source_hash = _cook_source_preimage_hash(raw_src_bytes, slot.full_path)
     slot.settings_hash = meta.settings_hash()
-    var key = compute_cook_cache_key(src_bytes, meta, slot.full_path)
+    # Canonical DDC key over raw source + external glTF deps — 100% identical to `AssetServer` (#068).
+    var key = compute_cook_cache_key(raw_src_bytes, meta, slot.full_path)
     var cache_file = slot.cache_dir + "/" + key + ".flcook"
     if not slot.force_recook:
         var cached = _load_bundle_from_cache(cache_file, slot.rel_path)
@@ -1284,7 +1488,14 @@ def _cook_worker_body(ctx_addr: Int, task_idx: Int):
             slot.result = cached^
             return
 
-    var cooked = cook_single_source_bytes(src_bytes, meta, slot.rel_path, model_cache_dir=String("") if slot.force_recook else slot.cache_dir)
+    var cooked = cook_single_source_bytes(
+        raw_src_bytes,
+        meta,
+        slot.rel_path,
+        source_path=slot.full_path,
+        model_cache_dir=String("") if slot.force_recook else slot.cache_dir,
+        allow_auto_pool=False,
+    )
     if cooked.valid:
         _ = _save_bundle_to_cache(cache_file, cooked)
     slot.result = cooked^
@@ -1379,7 +1590,9 @@ def _collect_workspace_sources(
                 out_kinds.append(cls[1])
 
 
-def _read_cook_source(path: String, kind: UInt8, mut data: List[UInt8]) -> Bool:
+def _read_raw_cook_source(path: String, kind: UInt8, mut data: List[UInt8]) -> Bool:
+    """Reads raw on-disk source bytes without mutating `.gltf` into embedded GLB so DDC preimage
+    hashing matches `AssetServer` (`lookup_or_cook_ddc`) identically (#068)."""
     var size = file_stamp(path)[0]
     data = read_bytes(path)
     if size == 0 and len(data) == 0 and kind == ASSET_KIND_RAW:
@@ -1388,6 +1601,21 @@ def _read_cook_source(path: String, kind: UInt8, mut data: List[UInt8]) -> Bool:
             close_fd(fd)
             return True
     if size <= 0 or len(data) != size:
+        return False
+    return True
+
+
+def _cook_source_preimage_hash(raw_bytes: List[UInt8], full_path: String) -> UInt64:
+    """Hashes raw source bytes plus any external `.gltf` URI payloads identically to DDC key preimage."""
+    if not full_path.endswith(".gltf"):
+        return hash_list(raw_bytes)
+    var pre = raw_bytes.copy()
+    _append_gltf_external_deps_to_hash(raw_bytes, full_path, pre)
+    return hash_list(pre)
+
+
+def _read_cook_source(path: String, kind: UInt8, mut data: List[UInt8]) -> Bool:
+    if not _read_raw_cook_source(path, kind, data):
         return False
     if path.endswith(".gltf"):
         var files = List[String]()
@@ -1471,10 +1699,10 @@ def _matches_workspace(
     var hashes = List[Tuple[UInt64, UInt64]]()
     for i in range(len(full_paths)):
         var data = List[UInt8]()
-        if not _read_cook_source(full_paths[i], kinds[i], data):
+        if not _read_raw_cook_source(full_paths[i], kinds[i], data):
             return False
         var meta = load_or_init_flmeta(full_paths[i], rel_paths[i], kinds[i], persist_if_missing=False)
-        hashes.append((hash_list(data), meta.settings_hash()))
+        hashes.append((_cook_source_preimage_hash(data, full_paths[i]), meta.settings_hash()))
     return _workspace_signature(rel_paths, hashes, page_align) == expected
 
 

@@ -25,10 +25,20 @@ from flint.assets.ktx2 import (
 )
 from flint.assets.image import linear_to_srgb_u8
 from flint.assets.manifest import ClipEvent
-from flint.anim.skinning import compute_cor
+from flint.anim.skinning import compute_cor, compute_cor_n
 from flint.assets.gltf_uv import bake_texture_transforms
 from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
-from flint.assets.model import NativeModel, NativeNode, NativeMesh, NativeTexture, NativeSkin, NativeAnimation, NativeChannel
+from flint.assets.model import (
+    NativeAnimation,
+    NativeCamera,
+    NativeChannel,
+    NativeLight,
+    NativeMesh,
+    NativeModel,
+    NativeNode,
+    NativeSkin,
+    NativeTexture,
+)
 
 
 def little_u32(data: List[UInt8], offset: Int) -> Int:
@@ -1336,21 +1346,33 @@ def _parse_native_glb_impl(
                                 mesh.weights[w_off + lane] *= inv_sum
                         model.max_influences = max(model.max_influences, active)
 
-                for target_index in range(document.array_size(targets)):
+                var n_draco_targets = document.array_size(targets)
+                var draco_any_morph_tan = False
+                for ti_chk in range(n_draco_targets):
+                    if document.object_get(document.at(targets, ti_chk), "TANGENT") >= 0:
+                        draco_any_morph_tan = True
+                        break
+                for target_index in range(n_draco_targets):
                     var target = document.at(targets, target_index)
                     var position_key = document.object_get(target, "POSITION")
                     var normal_key = document.object_get(target, "NORMAL")
+                    var tangent_key = document.object_get(target, "TANGENT")
                     var delta = load_accessor(document, document.integer(position_key, -1), len(binary), view_offsets, view_lengths)
                     var normal = load_accessor(document, document.integer(normal_key, -1), len(binary), view_offsets, view_lengths)
-                    if not delta.valid and not normal.valid:
+                    var mtan = load_accessor(document, document.integer(tangent_key, -1), len(binary), view_offsets, view_lengths)
+                    if not delta.valid and not normal.valid and not mtan.valid:
                         return NativeModel()
                     if position_key >= 0 and (not delta.valid or delta.count != vertex_count or delta.components != 3):
                         return NativeModel()
                     if normal_key >= 0 and (not normal.valid or normal.count != vertex_count or normal.components != 3):
                         return NativeModel()
+                    if tangent_key >= 0 and (not mtan.valid or mtan.count != vertex_count or mtan.components != 3):
+                        return NativeModel()
                     for index in range(vertex_count * 3):
                         mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
                         mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
+                        if draco_any_morph_tan:
+                            mesh.morph_tangents.append(mtan.float_value(binary, index // 3, index % 3) if mtan.valid else 0)
                     mesh.morph_count += 1
 
                 if has_seams:
@@ -1440,21 +1462,33 @@ def _parse_native_glb_impl(
                         mesh.colors.append(255)
                         mesh.colors.append(255)
                 var targets = document.object_get(primitive, "targets")
-                for target_index in range(document.array_size(targets)):
+                var n_targets = document.array_size(targets)
+                var any_morph_tan = False
+                for ti_chk in range(n_targets):
+                    if document.object_get(document.at(targets, ti_chk), "TANGENT") >= 0:
+                        any_morph_tan = True
+                        break
+                for target_index in range(n_targets):
                     var target = document.at(targets, target_index)
                     var position_key = document.object_get(target, "POSITION")
                     var normal_key = document.object_get(target, "NORMAL")
+                    var tangent_key = document.object_get(target, "TANGENT")
                     var delta = load_accessor(document, document.integer(position_key, -1), len(binary), view_offsets, view_lengths)
                     var normal = load_accessor(document, document.integer(normal_key, -1), len(binary), view_offsets, view_lengths)
-                    if not delta.valid and not normal.valid:
+                    var mtan = load_accessor(document, document.integer(tangent_key, -1), len(binary), view_offsets, view_lengths)
+                    if not delta.valid and not normal.valid and not mtan.valid:
                         return NativeModel()
                     if position_key >= 0 and (not delta.valid or delta.count != positions.count or delta.components != 3):
                         return NativeModel()
                     if normal_key >= 0 and (not normal.valid or normal.count != positions.count or normal.components != 3):
                         return NativeModel()
+                    if tangent_key >= 0 and (not mtan.valid or mtan.count != positions.count or mtan.components != 3):
+                        return NativeModel()
                     for index in range(positions.count * 3):
                         mesh.morph_positions.append(delta.float_value(binary, index // 3, index % 3) if delta.valid else 0)
                         mesh.morph_normals.append(normal.float_value(binary, index // 3, index % 3) if normal.valid else 0)
+                        if any_morph_tan:
+                            mesh.morph_tangents.append(mtan.float_value(binary, index // 3, index % 3) if mtan.valid else 0)
                     mesh.morph_count += 1
                 var indices_node = document.object_get(primitive, "indices")
                 var indices = load_accessor(document, document.integer(indices_node, -1), len(binary), view_offsets, view_lengths)
@@ -1587,6 +1621,46 @@ def _parse_native_glb_impl(
                                 _clamp_f32_range(document.number(document.at(sc, 2), 0.0), Float32(0.0), Float32(1.0), Float32(0.0)),
                             )
                         mesh.sheen_roughness = _clamp_f32_range(document.number(document.object_get(sheen_ext, "sheenRoughnessFactor"), 0.0), Float32(0.0), Float32(1.0), Float32(0.0))
+                    var tr_ext = document.object_get(extensions, "KHR_materials_transmission")
+                    if tr_ext != -1:
+                        mesh.transmission_factor = _clamp_f32_range(
+                            document.number(document.object_get(tr_ext, "transmissionFactor"), 0.0),
+                            Float32(0.0),
+                            Float32(1.0),
+                            Float32(0.0),
+                        )
+                        if mesh.transmission_factor > Float32(0.0) and mesh.alpha_mode == 0:
+                            mesh.alpha_mode = 2
+                    var ior_ext = document.object_get(extensions, "KHR_materials_ior")
+                    if ior_ext != -1:
+                        mesh.ior = _clamp_f32_range(
+                            document.number(document.object_get(ior_ext, "ior"), 1.5),
+                            Float32(1.0),
+                            Float32(5.0),
+                            Float32(1.5),
+                        )
+                        if irid_ext == -1:
+                            mesh.iridescence_ior = mesh.ior
+                    var vol_ext = document.object_get(extensions, "KHR_materials_volume")
+                    if vol_ext != -1:
+                        mesh.volume_thickness = max(
+                            Float32(0.0), Float32(document.number(document.object_get(vol_ext, "thicknessFactor"), 0.0))
+                        )
+                        mesh.volume_attenuation_distance = max(
+                            Float32(0.0), Float32(document.number(document.object_get(vol_ext, "attenuationDistance"), 0.0))
+                        )
+                        var ac = document.object_get(vol_ext, "attenuationColor")
+                        if document.array_size(ac) == 3:
+                            mesh.volume_attenuation_color = Vec3(
+                                _clamp_f32_range(document.number(document.at(ac, 0), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                                _clamp_f32_range(document.number(document.at(ac, 1), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                                _clamp_f32_range(document.number(document.at(ac, 2), 1.0), Float32(0.0), Float32(1.0), Float32(1.0)),
+                            )
+                    var unlit_ext = document.object_get(extensions, "KHR_materials_unlit")
+                    if unlit_ext != -1:
+                        mesh.unlit = True
+                        if mesh.emissive_strength <= Float32(0.0):
+                            mesh.emissive_strength = Float32(1.0)
                 var infos: Array[Int, 5] = [base_texture, norm_texture, mr_texture, em_texture, occ_texture]
                 try:
                     bake_texture_transforms(document, infos, mesh, uv_valid, has_uv1)
@@ -1614,9 +1688,24 @@ def _parse_native_glb_impl(
                         print("[Flint glTF]", source_path, "Unsupported or missing TEXCOORD_" + String(coord),
                               "on mesh", mesh_index, "primitive", primitive_index)
                         return NativeModel()
-            if len(mesh.weights) == mesh.vertex_count() * 4 and len(mesh.weights) > 0:
-                # Package 3.4: the centers of rotation, once, where the model is read.
-                mesh.centers = compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
+            var vc_cor = mesh.vertex_count()
+            if len(mesh.weights) == vc_cor * 4 and len(mesh.weights) > 0:
+                # Package 3.4 / #046: compute centers of rotation using 8-influence `compute_cor_n`
+                # whenever `JOINTS_1`/`WEIGHTS_1` extra influences are present, else 4-influence `compute_cor`.
+                if mesh.has_extra_influences():
+                    var j8 = List[UInt16](capacity=vc_cor * 8)
+                    var w8 = List[Float32](capacity=vc_cor * 8)
+                    for vi in range(vc_cor):
+                        var b4 = vi * 4
+                        for k in range(4):
+                            j8.append(mesh.joints[b4 + k])
+                            w8.append(mesh.weights[b4 + k])
+                        for k in range(4):
+                            j8.append(mesh.joints_extra[b4 + k])
+                            w8.append(mesh.weights_extra[b4 + k])
+                    mesh.centers = compute_cor_n(mesh.positions, mesh.indices, j8, w8, 8)
+                else:
+                    mesh.centers = compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
             model.meshes.append(mesh^)
             accepted_primitives += 1
         primitive_counts.append(accepted_primitives)
@@ -2725,47 +2814,48 @@ def _apply_gltf_scene_extras_to_model(
     extras: GltfSceneExtras,
     doc: JsonDocument,
 ):
-    """Threads single-pass `GltfSceneExtras` (cameras, lights, material extensions) onto `NativeModel`
-    mesh & node metadata so callers inspecting `NativeModel` don't need to re-parse glTF JSON (#064)."""
-    # Annotate camera/light nodes with deterministic display_name metadata when unlabeled
+    """Promotes single-pass glTF cameras, punctual lights, and material variants directly onto
+    first-class `NativeModel.cameras` / `NativeModel.lights` / `NativeModel.material_variants` (#064),
+    while preserving legacy `display_name` annotations on unlabeled camera/light nodes for compatibility."""
+    model.cameras.clear()
     for ci in range(len(extras.cameras)):
-        var ni = extras.cameras[ci].node_index
-        if ni >= 0 and ni < len(model.nodes) and model.nodes[ni].display_name.byte_length() == 0:
-            model.nodes[ni].display_name = "gltf:camera:" + extras.cameras[ci].name
-    for li in range(len(extras.lights)):
-        var ni = extras.lights[li].node_index
-        if ni >= 0 and ni < len(model.nodes) and model.nodes[ni].display_name.byte_length() == 0:
-            model.nodes[ni].display_name = (
-                "gltf:light:" + extras.lights[li].kind + ":" + extras.lights[li].name
+        ref c = extras.cameras[ci]
+        model.cameras.append(
+            NativeCamera(
+                name=c.name,
+                node_index=c.node_index,
+                is_perspective=c.is_perspective,
+                yfov=c.yfov,
+                aspect_ratio=c.aspect_ratio,
+                znear=c.znear,
+                zfar=c.zfar,
+                xmag=c.xmag,
+                ymag=c.ymag,
             )
-    # Apply KHR_materials_{transmission,ior,volume,unlit} onto NativeMesh material properties
-    if len(extras.materials) == 0:
-        return
-    var mats = doc.object_get(doc.root, "materials")
-    var mat_names = List[String](capacity=doc.array_size(mats))
-    for mi in range(doc.array_size(mats)):
-        mat_names.append(doc.text(doc.object_get(doc.at(mats, mi), "name")))
-    for k in range(len(model.meshes)):
-        var matched_mi = -1
-        if model.meshes[k].material_name.byte_length() > 0:
-            for mi in range(len(mat_names)):
-                if mat_names[mi] == model.meshes[k].material_name:
-                    matched_mi = mi
-                    break
-        if matched_mi < 0 and k < len(mat_names):
-            matched_mi = k
-        if matched_mi < 0:
-            continue
-        var ext_idx = extras.find_material_ext(matched_mi)
-        if ext_idx < 0:
-            continue
-        ref mext = extras.materials[ext_idx]
-        if mext.has_ior:
-            model.meshes[k].iridescence_ior = mext.ior
-        if mext.transmission_factor > Float32(0.0) and model.meshes[k].alpha_mode == 0:
-            model.meshes[k].alpha_mode = 2  # BLEND for transmissive surfaces
-        if mext.unlit and model.meshes[k].emissive_strength <= Float32(0.0):
-            model.meshes[k].emissive_strength = Float32(1.0)
+        )
+        var ni = c.node_index
+        if ni >= 0 and ni < len(model.nodes) and model.nodes[ni].display_name.byte_length() == 0:
+            model.nodes[ni].display_name = "gltf:camera:" + c.name
+    model.lights.clear()
+    for li in range(len(extras.lights)):
+        ref l = extras.lights[li]
+        model.lights.append(
+            NativeLight(
+                name=l.name,
+                node_index=l.node_index,
+                kind=l.kind,
+                color=l.color,
+                intensity=l.intensity,
+                range=l.range,
+                inner_cone_angle=l.inner_cone_angle,
+                outer_cone_angle=l.outer_cone_angle,
+            )
+        )
+        var ni = l.node_index
+        if ni >= 0 and ni < len(model.nodes) and model.nodes[ni].display_name.byte_length() == 0:
+            model.nodes[ni].display_name = "gltf:light:" + l.kind + ":" + l.name
+    model.material_variants = extras.variants.copy()
+    _ = doc.valid
 
 
 def extract_gltf_scene_extras_from_doc(doc: JsonDocument) -> GltfSceneExtras:

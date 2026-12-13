@@ -1176,3 +1176,228 @@ def decode_struct_tlv[T: AnyType](
                     decoded += 1
     preserved_unknown = r.extract_unknown_fields()
     return decoded
+
+
+# ---------------------------------------------------------------------------
+# Reflection-Backed `SchemaRegistry` Component TLV Codecs (#023)
+# ---------------------------------------------------------------------------
+
+comptime _SchemaCodecEncodeFn = def(Int, Int, Int, UnknownFieldBag, mut List[UInt8]) thin -> Bool
+comptime _SchemaCodecDecodeFn = def(List[UInt8], Int, mut UnknownFieldBag, Int) thin -> Int
+
+
+def _schema_codec_encode_trampoline[T: AnyType](
+    val_addr: Int,
+    schema_version: Int,
+    min_reader_version: Int,
+    extra_unknown: UnknownFieldBag,
+    mut out_bytes: List[UInt8],
+) -> Bool:
+    if val_addr == 0:
+        return False
+    ref val = Pointer[T, ImmutAnyOrigin](unsafe_from_address=val_addr)[unsafe_offset=0]
+    out_bytes = encode_struct_tlv[T](val, schema_version, min_reader_version, extra_unknown)
+    return True
+
+
+def _schema_codec_decode_trampoline[T: AnyType](
+    raw: List[UInt8],
+    out_val_addr: Int,
+    mut preserved_unknown: UnknownFieldBag,
+    reader_version: Int,
+) -> Int:
+    if out_val_addr == 0:
+        return -1
+    ref out_val = Pointer[T, MutAnyOrigin](unsafe_from_address=out_val_addr)[unsafe_offset=0]
+    try:
+        return decode_struct_tlv[T](raw, out_val, preserved_unknown, reader_version)
+    except:
+        return -1
+
+
+struct SchemaCodecEntry(Copyable, Movable):
+    """Registered reflection-backed component TLV codec entry inside `SchemaRegistry` (#023)."""
+    var name: String
+    var type_hash: UInt64
+    var byte_size: Int
+    var schema_version: Int
+    var min_reader_version: Int
+    var type_tree: TypeTreeSchema
+    var encode_fn: _SchemaCodecEncodeFn
+    var decode_fn: _SchemaCodecDecodeFn
+
+    def __init__(
+        out self,
+        name: String,
+        type_hash: UInt64,
+        byte_size: Int,
+        schema_version: Int,
+        min_reader_version: Int,
+        var type_tree: TypeTreeSchema,
+        encode_fn: _SchemaCodecEncodeFn,
+        decode_fn: _SchemaCodecDecodeFn,
+    ):
+        self.name = name
+        self.type_hash = type_hash
+        self.byte_size = byte_size
+        self.schema_version = schema_version
+        self.min_reader_version = min_reader_version
+        self.type_tree = type_tree^
+        self.encode_fn = encode_fn
+        self.decode_fn = decode_fn
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.type_hash = copy.type_hash
+        self.byte_size = copy.byte_size
+        self.schema_version = copy.schema_version
+        self.min_reader_version = copy.min_reader_version
+        self.type_tree = copy.type_tree.copy()
+        self.encode_fn = copy.encode_fn
+        self.decode_fn = copy.decode_fn
+
+
+struct SchemaRegistry(Copyable, Movable):
+    """Registry of automatic reflection-backed TLV component codecs (`encode_struct_tlv[T]` /
+    `decode_struct_tlv[T]`) with self-describing `TypeTreeSchema` and lossless
+    `UnknownFieldBag` preservation (#023)."""
+    var codecs: List[SchemaCodecEntry]
+    var _by_name: Dict[String, Int]
+    var _by_hash: Dict[UInt64, Int]
+
+    def __init__(out self):
+        self.codecs = List[SchemaCodecEntry]()
+        self._by_name = Dict[String, Int]()
+        self._by_hash = Dict[UInt64, Int]()
+
+    def __init__(out self, *, copy: Self):
+        self.codecs = copy.codecs.copy()
+        self._by_name = copy._by_name.copy()
+        self._by_hash = copy._by_hash.copy()
+
+    def count(self) -> Int:
+        return len(self.codecs)
+
+    def has(self, name: String) -> Bool:
+        return name in self._by_name
+
+    def has_hash(self, type_hash: UInt64) -> Bool:
+        return type_hash in self._by_hash
+
+    def register[T: AnyType](
+        mut self,
+        name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ) -> Int:
+        """Registers struct `T` with automatic `encode_struct_tlv[T]` / `decode_struct_tlv[T]` codecs."""
+        var resolved_name = name if name.byte_length() > 0 else String(reflect[T].name())
+        var th = _schema_comp_hash64_str(resolved_name)
+        var tt = reflect_type_tree[T](schema_version, min_reader_version)
+        tt.type_name = resolved_name
+        var entry = SchemaCodecEntry(
+            resolved_name,
+            th,
+            size_of[T](),
+            schema_version,
+            min_reader_version,
+            tt^,
+            _schema_codec_encode_trampoline[T],
+            _schema_codec_decode_trampoline[T],
+        )
+        var hit = self._by_name.get(resolved_name)
+        if hit:
+            var idx = hit.value()
+            self.codecs[idx] = entry^
+            self._by_hash[th] = idx
+            return idx
+        var new_idx = len(self.codecs)
+        self.codecs.append(entry^)
+        self._by_name[resolved_name] = new_idx
+        self._by_hash[th] = new_idx
+        return new_idx
+
+    def type_tree(self, name: String) -> Optional[TypeTreeSchema]:
+        var hit = self._by_name.get(name)
+        if not hit:
+            return None
+        return self.codecs[hit.value()].type_tree.copy()
+
+    def encode_raw(
+        self,
+        name: String,
+        val_addr: Int,
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) raises -> List[UInt8]:
+        """Encodes a registered component at `val_addr` via its reflected TLV codec."""
+        var hit = self._by_name.get(name)
+        if not hit:
+            raise Error("SchemaRegistry: unregistered component '" + name + "'")
+        ref codec = self.codecs[hit.value()]
+        var out = List[UInt8]()
+        var enc_fn = codec.encode_fn
+        var ok = enc_fn(
+            val_addr,
+            codec.schema_version,
+            codec.min_reader_version,
+            extra_unknown,
+            out,
+        )
+        if not ok:
+            raise Error("SchemaRegistry: TLV encode failed for '" + name + "'")
+        return out^
+
+    def encode_component[T: AnyType](
+        self,
+        name: String,
+        val: T,
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) raises -> List[UInt8]:
+        """Encodes typed component `val` through its registered `SchemaRegistry` TLV codec."""
+        var hit = self._by_name.get(name)
+        if not hit:
+            raise Error("SchemaRegistry: unregistered component '" + name + "'")
+        if self.codecs[hit.value()].byte_size != size_of[T]():
+            raise Error("SchemaRegistry: size mismatch encoding '" + name + "'")
+        return self.encode_raw(name, Int(Pointer(to=val)), extra_unknown)
+
+    def decode_raw(
+        self,
+        name: String,
+        raw: List[UInt8],
+        out_addr: Int,
+        mut preserved_unknown: UnknownFieldBag,
+        reader_version: Int = -1,
+    ) raises -> Int:
+        """Decodes a TLV payload into `out_addr` via its reflected codec, preserving unknown fields."""
+        var hit = self._by_name.get(name)
+        if not hit:
+            raise Error("SchemaRegistry: unregistered component '" + name + "'")
+        ref codec = self.codecs[hit.value()]
+        var rver = codec.schema_version if reader_version < 0 else reader_version
+        var dec_fn = codec.decode_fn
+        var decoded = dec_fn(
+            raw,
+            out_addr,
+            preserved_unknown,
+            rver,
+        )
+        if decoded < 0:
+            raise Error("SchemaRegistry: TLV decode failed or version incompatible for '" + name + "'")
+        return decoded
+
+    def decode_component[T: AnyType](
+        self,
+        name: String,
+        raw: List[UInt8],
+        mut out: T,
+        mut preserved_unknown: UnknownFieldBag,
+        reader_version: Int = -1,
+    ) raises -> Int:
+        """Decodes a TLV payload into typed `out` via its registered `SchemaRegistry` TLV codec."""
+        var hit = self._by_name.get(name)
+        if not hit:
+            raise Error("SchemaRegistry: unregistered component '" + name + "'")
+        if self.codecs[hit.value()].byte_size != size_of[T]():
+            raise Error("SchemaRegistry: size mismatch decoding '" + name + "'")
+        return self.decode_raw(name, raw, Int(Pointer(to=out)), preserved_unknown, reader_version)

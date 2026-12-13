@@ -967,6 +967,12 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
     out.iridescence_ior = src.iridescence_ior
     out.sheen_color = src.sheen_color
     out.sheen_roughness = src.sheen_roughness
+    out.transmission_factor = src.transmission_factor
+    out.ior = src.ior
+    out.volume_thickness = src.volume_thickness
+    out.volume_attenuation_distance = src.volume_attenuation_distance
+    out.volume_attenuation_color = src.volume_attenuation_color
+    out.unlit = src.unlit
     out.skin = src.skin
 
     var remap = List[Int](length=vc, fill=-1)
@@ -1130,18 +1136,36 @@ def _clamp_u8(v: Float32) -> UInt8:
 
 
 def _dilate_rgba(mut img: List[UInt8], mask: List[UInt8], w: Int, h: Int, pad_px: Int):
-    """Iterative 4/8-neighbor UV border dilation eliminating dark mipmap seams."""
-    if pad_px <= 0:
+    """Iterative ping-pong buffered 8-neighbor UV gutter dilation eliminating dark mipmap seams
+    and directional smear with zero per-pass heap reallocations (#069)."""
+    if pad_px <= 0 or w <= 0 or h <= 0:
         return
-    var cur_mask = mask.copy()
+    var n_px = w * h
+    if len(mask) < n_px or len(img) < n_px * 4:
+        return
+    var src_img = img.copy()
+    var dst_img = img.copy()
+    var src_mask = mask.copy()
+    var dst_mask = mask.copy()
+    var prev_filled = List[Int]()
+    var cur_filled = List[Int]()
+
     for _ in range(pad_px):
-        var next_mask = cur_mask.copy()
-        var next_img = img.copy()
-        var changed = False
+        # Synchronize pixels filled on the prior pass into `dst_*` so both ping-pong buffers match.
+        for fi in range(len(prev_filled)):
+            var idx = prev_filled[fi]
+            var b4 = idx * 4
+            dst_img[b4] = src_img[b4]
+            dst_img[b4 + 1] = src_img[b4 + 1]
+            dst_img[b4 + 2] = src_img[b4 + 2]
+            dst_img[b4 + 3] = src_img[b4 + 3]
+            dst_mask[idx] = src_mask[idx]
+        cur_filled.clear()
+
         for y in range(h):
             for x in range(w):
                 var idx = y * w + x
-                if cur_mask[idx] != UInt8(0):
+                if src_mask[idx] != UInt8(0):
                     continue
                 var sr = 0
                 var sg = 0
@@ -1157,23 +1181,29 @@ def _dilate_rgba(mut img: List[UInt8], mask: List[UInt8], w: Int, h: Int, pad_px
                         if nx < 0 or nx >= w:
                             continue
                         var nidx = ny * w + nx
-                        if cur_mask[nidx] != UInt8(0):
-                            sr += Int(img[nidx * 4])
-                            sg += Int(img[nidx * 4 + 1])
-                            sb += Int(img[nidx * 4 + 2])
-                            sa += Int(img[nidx * 4 + 3])
+                        if src_mask[nidx] != UInt8(0):
+                            var nb4 = nidx * 4
+                            sr += Int(src_img[nb4])
+                            sg += Int(src_img[nb4 + 1])
+                            sb += Int(src_img[nb4 + 2])
+                            sa += Int(src_img[nb4 + 3])
                             cnt += 1
                 if cnt > 0:
-                    next_img[idx * 4] = UInt8(sr // cnt)
-                    next_img[idx * 4 + 1] = UInt8(sg // cnt)
-                    next_img[idx * 4 + 2] = UInt8(sb // cnt)
-                    next_img[idx * 4 + 3] = UInt8(sa // cnt)
-                    next_mask[idx] = UInt8(1)
-                    changed = True
-        img = next_img^
-        cur_mask = next_mask^
-        if not changed:
+                    var b4 = idx * 4
+                    dst_img[b4] = UInt8(sr // cnt)
+                    dst_img[b4 + 1] = UInt8(sg // cnt)
+                    dst_img[b4 + 2] = UInt8(sb // cnt)
+                    dst_img[b4 + 3] = UInt8(sa // cnt)
+                    dst_mask[idx] = UInt8(1)
+                    cur_filled.append(idx)
+
+        if len(cur_filled) == 0:
             break
+        swap(src_img, dst_img)
+        swap(src_mask, dst_mask)
+        swap(prev_filled, cur_filled)
+
+    img = src_img^
 
 
 def _hemi_basis(n: Vec3) -> Tuple[Vec3, Vec3]:

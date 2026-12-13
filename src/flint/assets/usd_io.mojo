@@ -9,7 +9,7 @@
     `Deformer` skeleton joints, `Model` camera, `Material` PBR).
 """
 from std.collections import Dict, List
-from std.math import abs, max, min
+from std.math import abs, cos, max, min, sin
 from std.memory import bitcast
 from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import FlmatAsset
@@ -17,9 +17,17 @@ from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE
 from flint.assets.image import inflate_zlib
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.ktx2 import KTX2_TARGET_BC7, decode_ktx2_gpu, is_ktx2_magic
-from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin, NativeTexture
+from flint.assets.model import (
+    NativeMesh,
+    NativeModel,
+    NativeNode,
+    NativeSkin,
+    NativeTexture,
+    bake_mesh_instance,
+)
 from flint.core.lz4 import address_of, lz4_compress, lz4_decompress, lz4_decompress_into
-from flint.core.math import Quat, Vec3
+from flint.core.math import Mat4, Quat, Vec3
+from flint.core.transform import affine_inverse, trs
 
 
 struct UsdCamera(Copyable, Movable):
@@ -51,11 +59,13 @@ struct UsdSkeletonData(Copyable, Movable):
     var name: String
     var joints: List[String]
     var bind_translations: List[Vec3]
+    var bind_matrices: List[Mat4]
 
     def __init__(out self, name: String = "Skeleton"):
         self.name = name
         self.joints = List[String]()
         self.bind_translations = List[Vec3]()
+        self.bind_matrices = List[Mat4]()
 
 
 struct UsdScene(Copyable, Movable):
@@ -715,6 +725,10 @@ comptime _CRATE_TYPE_VEC4D: UInt64 = 27
 comptime _CRATE_TYPE_VEC4F: UInt64 = 28
 comptime _CRATE_TYPE_VEC4H: UInt64 = 29
 comptime _CRATE_TYPE_VEC4I: UInt64 = 30
+comptime _CRATE_TYPE_TOKEN_LIST_OP: UInt64 = 32
+comptime _CRATE_TYPE_PATH_LIST_OP: UInt64 = 34
+comptime _CRATE_TYPE_PATH_VECTOR: UInt64 = 40
+comptime _CRATE_TYPE_TOKEN_VECTOR: UInt64 = 41
 
 comptime _CRATE_FLAG_COMPRESSED: UInt64 = UInt64(1) << UInt64(61)
 comptime _CRATE_FLAG_INLINED: UInt64 = UInt64(1) << UInt64(62)
@@ -1233,6 +1247,24 @@ struct _CrateWriter(Movable):
     def write_asset_path_inline(mut self, s: String) -> UInt64:
         return _crate_make_rep(_CRATE_TYPE_ASSET_PATH, UInt64(self.intern_token(s)), is_array=False, is_inlined=True)
 
+    def write_path_list_op(mut self, path_indices: List[UInt32], explicit: Bool = True) -> UInt64:
+        """Writes an OpenUSD Crate `SdfPathListOp` block (`type=34`) with explicit or prepended `PathVector` (#071)."""
+        var off = len(self.data)
+        # Header bitmask: bit 0=isExplicit, bit 1=hasExplicitItems, bit 5=hasPrependedItems
+        var hdr: UInt8 = (UInt8(0x01) | UInt8(0x02)) if explicit else UInt8(0x20)
+        self.data.append(hdr)
+        _w_u64(self.data, UInt64(len(path_indices)))
+        for i in range(len(path_indices)):
+            _w_u32(self.data, path_indices[i])
+        return _crate_make_rep(_CRATE_TYPE_PATH_LIST_OP, UInt64(off), is_array=False, is_inlined=False)
+
+    def write_matrix4d(mut self, m: Mat4) -> UInt64:
+        """Writes a single OpenUSD `GfMatrix4d` (`128 B`, 16 little-endian `Float64`) (#071)."""
+        var off = len(self.data)
+        for i in range(16):
+            _w_u64(self.data, bitcast[DType.uint64](Float64(m.values[i])))
+        return _crate_make_rep(_CRATE_TYPE_MATRIX4D, UInt64(off), is_array=False, is_inlined=False)
+
     def finish(mut self) -> List[UInt8]:
         var sec_names = List[String]()
         var sec_starts = List[Int]()
@@ -1458,6 +1490,16 @@ def export_usdc(
     wf.append(cw.add_field("typeName", cw.write_token_inline("Xform")))
     cw.add_spec(world_p, cw.add_fieldset(wf), _CRATE_SPEC_PRIM)
 
+    # Pre-create Material prim paths so Mesh `material:binding` can emit real SdfPathListOp `targetPaths` (#071).
+    var mat_name_to_pid = Dict[String, UInt32]()
+    var mat_pids = List[UInt32](capacity=len(materials))
+    for mati in range(len(materials)):
+        ref mat = materials[mati]
+        var mat_name = mat.name if mat.name.byte_length() > 0 else ("Material_" + String(mati))
+        var mat_p = cw.add_path(Int(world_p), mat_name, True)
+        mat_pids.append(mat_p)
+        mat_name_to_pid[mat_name] = mat_p
+
     for mi in range(len(model.meshes)):
         ref m = model.meshes[mi]
         var mname = m.name if m.name.byte_length() > 0 else ("Mesh_" + String(mi))
@@ -1546,13 +1588,18 @@ def export_usdc(
         if m.material_name.byte_length() > 0:
             var ap_mb = cw.add_path(Int(mp), "material:binding", False)
             var f_mb = List[UInt32]()
-            f_mb.append(cw.add_field("default", cw.write_token_inline("/World/" + m.material_name)))
+            var mp_hit = mat_name_to_pid.get(m.material_name)
+            if mp_hit:
+                var targets = List[UInt32](capacity=1)
+                targets.append(mp_hit.value())
+                f_mb.append(cw.add_field("targetPaths", cw.write_path_list_op(targets, explicit=True)))
+            else:
+                f_mb.append(cw.add_field("default", cw.write_token_inline("/World/" + m.material_name)))
             cw.add_spec(ap_mb, cw.add_fieldset(f_mb), _CRATE_SPEC_RELATIONSHIP)
 
     for mati in range(len(materials)):
         ref mat = materials[mati]
-        var mat_name = mat.name if mat.name.byte_length() > 0 else ("Material_" + String(mati))
-        var mat_p = cw.add_path(Int(world_p), mat_name, True)
+        var mat_p = mat_pids[mati]
         var mat_f = List[UInt32]()
         mat_f.append(cw.add_field("typeName", cw.write_token_inline("Material")))
         cw.add_spec(mat_p, cw.add_fieldset(mat_f), _CRATE_SPEC_PRIM)
@@ -1567,38 +1614,28 @@ def export_usdc(
         var f_id = List[UInt32](); f_id.append(cw.add_field("default", cw.write_token_inline("UsdPreviewSurface")))
         cw.add_spec(ap_id, cw.add_fieldset(f_id), _CRATE_SPEC_ATTRIBUTE)
 
-        var ap_dc = cw.add_path(Int(ps_p), "inputs:diffuseColor", False)
-        var f_dc = List[UInt32](); f_dc.append(cw.add_field("default", cw.write_vec3f(mat.base_color)))
-        cw.add_spec(ap_dc, cw.add_fieldset(f_dc), _CRATE_SPEC_ATTRIBUTE)
+        var ps_out_surf = cw.add_path(Int(ps_p), "outputs:surface", False)
+        var mat_out_surf = cw.add_path(Int(mat_p), "outputs:surface", False)
+        var f_mos = List[UInt32]()
+        var surf_conns = List[UInt32](capacity=1)
+        surf_conns.append(ps_out_surf)
+        f_mos.append(cw.add_field("connectionPaths", cw.write_path_list_op(surf_conns, explicit=True)))
+        cw.add_spec(mat_out_surf, cw.add_fieldset(f_mos), _CRATE_SPEC_ATTRIBUTE)
 
-        var ap_rg = cw.add_path(Int(ps_p), "inputs:roughness", False)
-        var f_rg = List[UInt32](); f_rg.append(cw.add_field("default", cw.write_f32_inline(mat.roughness)))
-        cw.add_spec(ap_rg, cw.add_fieldset(f_rg), _CRATE_SPEC_ATTRIBUTE)
-
-        var ap_mt = cw.add_path(Int(ps_p), "inputs:metallic", False)
-        var f_mt = List[UInt32](); f_mt.append(cw.add_field("default", cw.write_f32_inline(mat.metallic)))
-        cw.add_spec(ap_mt, cw.add_fieldset(f_mt), _CRATE_SPEC_ATTRIBUTE)
-
-        var ap_op = cw.add_path(Int(ps_p), "inputs:opacity", False)
-        var f_op = List[UInt32](); f_op.append(cw.add_field("default", cw.write_f32_inline(mat.opacity)))
-        cw.add_spec(ap_op, cw.add_fieldset(f_op), _CRATE_SPEC_ATTRIBUTE)
-
-        var ap_em = cw.add_path(Int(ps_p), "inputs:emissiveColor", False)
-        var f_em = List[UInt32](); f_em.append(cw.add_field("default", cw.write_vec3f(mat.emissive)))
-        cw.add_spec(ap_em, cw.add_fieldset(f_em), _CRATE_SPEC_ATTRIBUTE)
-
-        # UsdShadeShader children: UsdUVTexture samplers for bound PBR textures
+        # UsdShadeShader children: UsdUVTexture samplers wired via real `.connect` `connectionPaths` (#071)
         var tex_names = List[String]()
         var tex_paths = List[String]()
         var tex_spaces = List[String]()
+        var tex_inputs = List[String]()
         if mat.albedo_tex.rel_path.byte_length() > 0:
-            tex_names.append("AlbedoTex"); tex_paths.append(mat.albedo_tex.rel_path); tex_spaces.append("sRGB")
+            tex_names.append("AlbedoTex"); tex_paths.append(mat.albedo_tex.rel_path); tex_spaces.append("sRGB"); tex_inputs.append("inputs:diffuseColor")
         if mat.normal_tex.rel_path.byte_length() > 0:
-            tex_names.append("NormalTex"); tex_paths.append(mat.normal_tex.rel_path); tex_spaces.append("raw")
+            tex_names.append("NormalTex"); tex_paths.append(mat.normal_tex.rel_path); tex_spaces.append("raw"); tex_inputs.append("inputs:normal")
         if mat.orm_tex.rel_path.byte_length() > 0:
-            tex_names.append("OrmTex"); tex_paths.append(mat.orm_tex.rel_path); tex_spaces.append("raw")
+            tex_names.append("OrmTex"); tex_paths.append(mat.orm_tex.rel_path); tex_spaces.append("raw"); tex_inputs.append("inputs:roughness")
         if mat.emissive_tex.rel_path.byte_length() > 0:
-            tex_names.append("EmissiveTex"); tex_paths.append(mat.emissive_tex.rel_path); tex_spaces.append("sRGB")
+            tex_names.append("EmissiveTex"); tex_paths.append(mat.emissive_tex.rel_path); tex_spaces.append("sRGB"); tex_inputs.append("inputs:emissiveColor")
+        var input_conn_pid = Dict[String, UInt32]()
         for ti in range(len(tex_names)):
             var tp = cw.add_path(Int(mat_p), tex_names[ti], True)
             var tf = List[UInt32]()
@@ -1613,6 +1650,48 @@ def export_usdc(
             var ap_cs = cw.add_path(Int(tp), "inputs:sourceColorSpace", False)
             var f_cs = List[UInt32](); f_cs.append(cw.add_field("default", cw.write_token_inline(tex_spaces[ti])))
             cw.add_spec(ap_cs, cw.add_fieldset(f_cs), _CRATE_SPEC_ATTRIBUTE)
+            var ap_rgb = cw.add_path(Int(tp), "outputs:rgb", False)
+            input_conn_pid[tex_inputs[ti]] = ap_rgb
+
+        var ap_dc = cw.add_path(Int(ps_p), "inputs:diffuseColor", False)
+        var f_dc = List[UInt32](); f_dc.append(cw.add_field("default", cw.write_vec3f(mat.base_color)))
+        var dc_c = input_conn_pid.get("inputs:diffuseColor")
+        if dc_c:
+            var cl = List[UInt32](capacity=1); cl.append(dc_c.value())
+            f_dc.append(cw.add_field("connectionPaths", cw.write_path_list_op(cl, explicit=True)))
+        cw.add_spec(ap_dc, cw.add_fieldset(f_dc), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_rg = cw.add_path(Int(ps_p), "inputs:roughness", False)
+        var f_rg = List[UInt32](); f_rg.append(cw.add_field("default", cw.write_f32_inline(mat.roughness)))
+        var rg_c = input_conn_pid.get("inputs:roughness")
+        if rg_c:
+            var cl = List[UInt32](capacity=1); cl.append(rg_c.value())
+            f_rg.append(cw.add_field("connectionPaths", cw.write_path_list_op(cl, explicit=True)))
+        cw.add_spec(ap_rg, cw.add_fieldset(f_rg), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_mt = cw.add_path(Int(ps_p), "inputs:metallic", False)
+        var f_mt = List[UInt32](); f_mt.append(cw.add_field("default", cw.write_f32_inline(mat.metallic)))
+        cw.add_spec(ap_mt, cw.add_fieldset(f_mt), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_op = cw.add_path(Int(ps_p), "inputs:opacity", False)
+        var f_op = List[UInt32](); f_op.append(cw.add_field("default", cw.write_f32_inline(mat.opacity)))
+        cw.add_spec(ap_op, cw.add_fieldset(f_op), _CRATE_SPEC_ATTRIBUTE)
+
+        var ap_em = cw.add_path(Int(ps_p), "inputs:emissiveColor", False)
+        var f_em = List[UInt32](); f_em.append(cw.add_field("default", cw.write_vec3f(mat.emissive)))
+        var em_c = input_conn_pid.get("inputs:emissiveColor")
+        if em_c:
+            var cl = List[UInt32](capacity=1); cl.append(em_c.value())
+            f_em.append(cw.add_field("connectionPaths", cw.write_path_list_op(cl, explicit=True)))
+        cw.add_spec(ap_em, cw.add_fieldset(f_em), _CRATE_SPEC_ATTRIBUTE)
+
+        var nrm_c = input_conn_pid.get("inputs:normal")
+        if nrm_c:
+            var ap_nrm = cw.add_path(Int(ps_p), "inputs:normal", False)
+            var f_nrm = List[UInt32]()
+            var cl = List[UInt32](capacity=1); cl.append(nrm_c.value())
+            f_nrm.append(cw.add_field("connectionPaths", cw.write_path_list_op(cl, explicit=True)))
+            cw.add_spec(ap_nrm, cw.add_fieldset(f_nrm), _CRATE_SPEC_ATTRIBUTE)
 
     for ci in range(len(cameras)):
         ref cam = cameras[ci]
@@ -1645,16 +1724,245 @@ def export_usdc(
         f_j.append(cw.add_field("default", cw.write_array_block(nj, jbuf, _CRATE_TYPE_TOKEN)))
         cw.add_spec(ap_j, cw.add_fieldset(f_j), _CRATE_SPEC_ATTRIBUTE)
 
-        var btbuf = List[UInt8](capacity=nj * 12)
+        # Standard OpenUSD `matrix4d[]` bindTransforms (`128 B/joint`) (#071)
+        var btbuf = List[UInt8](capacity=nj * 128)
         for ji in range(nj):
-            var bt = sk.bind_translations[ji] if ji < len(sk.bind_translations) else Vec3()
-            _w_f32(btbuf, bt.x); _w_f32(btbuf, bt.y); _w_f32(btbuf, bt.z)
+            var mat: Mat4
+            if ji < len(sk.bind_matrices):
+                mat = sk.bind_matrices[ji].copy()
+            else:
+                var bt = sk.bind_translations[ji] if ji < len(sk.bind_translations) else Vec3()
+                mat = trs(bt, Quat(), Vec3(1.0, 1.0, 1.0))
+            for mi_v in range(16):
+                _w_u64(btbuf, bitcast[DType.uint64](Float64(mat.values[mi_v])))
         var ap_bt = cw.add_path(Int(sp), "bindTransforms", False)
         var f_bt = List[UInt32]()
-        f_bt.append(cw.add_field("default", cw.write_array_block(nj, btbuf, _CRATE_TYPE_VEC3F)))
+        f_bt.append(cw.add_field("default", cw.write_array_block(nj, btbuf, _CRATE_TYPE_MATRIX4D)))
         cw.add_spec(ap_bt, cw.add_fieldset(f_bt), _CRATE_SPEC_ATTRIBUTE)
 
     return cw.finish()
+
+
+def _r_f64_crate(data: List[UInt8], off: Int) -> Float64:
+    if off < 0 or off + 8 > len(data):
+        return 0.0
+    return bitcast[DType.float64](_r_u64(data, off))
+
+
+def _crate_read_matrix4d_at(data: List[UInt8], off: Int) -> Mat4:
+    """Reads an OpenUSD `GfMatrix4d` (`16 x Float64`, 128 B) into a Flint `Mat4` (#071)."""
+    var m = Mat4()
+    if off < 0 or off + 128 > len(data):
+        return m^
+    for i in range(16):
+        m.values[i] = Float32(_r_f64_crate(data, off + i * 8))
+    return m^
+
+
+def _crate_read_path_vector_at(data: List[UInt8], off: Int, mut next_off: Int) -> List[Int]:
+    var out = List[Int]()
+    if off < 0 or off + 8 > len(data):
+        next_off = len(data)
+        return out^
+    var cnt = Int(_r_u64(data, off))
+    var cur = off + 8
+    if cnt < 0 or cnt > (1 << 20) or cur + cnt * 4 > len(data):
+        next_off = len(data)
+        return out^
+    out.reserve(cnt)
+    for i in range(cnt):
+        out.append(Int(_r_u32(data, cur + i * 4)))
+    next_off = cur + cnt * 4
+    return out^
+
+
+def _crate_read_path_list_op(data: List[UInt8], rep: UInt64) -> List[Int]:
+    """Decodes an OpenUSD Crate `SdfPathListOp` (`type=34`) or `SdfPathVector` (`type=40`) into
+    Crate `PATHS` indices (#071)."""
+    var out = List[Int]()
+    var tid = (rep >> _CRATE_TYPE_SHIFT) & _CRATE_TYPE_MASK
+    var off = Int(rep & _CRATE_PAYLOAD_MASK)
+    if tid == _CRATE_TYPE_PATH_LIST_OP:
+        if off < 88 or off + 1 > len(data):
+            return out^
+        var hdr = data[off]
+        var cur = off + 1
+        var nxt = cur
+        if (hdr & UInt8(0x02)) != 0:  # hasExplicitItems
+            var v = _crate_read_path_vector_at(data, cur, nxt)
+            cur = nxt
+            for i in range(len(v)):
+                out.append(v[i])
+        if (hdr & UInt8(0x04)) != 0:  # hasAddedItems
+            var v = _crate_read_path_vector_at(data, cur, nxt)
+            cur = nxt
+            for i in range(len(v)):
+                out.append(v[i])
+        if (hdr & UInt8(0x20)) != 0:  # hasPrependedItems
+            var v = _crate_read_path_vector_at(data, cur, nxt)
+            cur = nxt
+            for i in range(len(v)):
+                out.append(v[i])
+        if (hdr & UInt8(0x40)) != 0:  # hasAppendedItems
+            var v = _crate_read_path_vector_at(data, cur, nxt)
+            cur = nxt
+            for i in range(len(v)):
+                out.append(v[i])
+        if (hdr & UInt8(0x08)) != 0:  # hasDeletedItems (skip)
+            _ = _crate_read_path_vector_at(data, cur, nxt)
+            cur = nxt
+        if (hdr & UInt8(0x10)) != 0:  # hasOrderedItems
+            var v = _crate_read_path_vector_at(data, cur, nxt)
+            if len(out) == 0:
+                for i in range(len(v)):
+                    out.append(v[i])
+        return out^
+    if tid == _CRATE_TYPE_PATH_VECTOR:
+        var nxt = off
+        return _crate_read_path_vector_at(data, off, nxt)
+    return out^
+
+
+def _crate_read_vec3_rep(data: List[UInt8], rep: UInt64) -> Tuple[Bool, Vec3]:
+    var tid = (rep >> _CRATE_TYPE_SHIFT) & _CRATE_TYPE_MASK
+    var off = Int(rep & _CRATE_PAYLOAD_MASK)
+    if tid == _CRATE_TYPE_VEC3D:
+        if off >= 88 and off + 24 <= len(data):
+            return (
+                True,
+                Vec3(
+                    Float32(_r_f64_crate(data, off)),
+                    Float32(_r_f64_crate(data, off + 8)),
+                    Float32(_r_f64_crate(data, off + 16)),
+                ),
+            )
+        return (False, Vec3())
+    if off >= 88 and off + 12 <= len(data):
+        return (True, Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8)))
+    return (False, Vec3())
+
+
+def _crate_read_scalar_f32_rep(data: List[UInt8], rep: UInt64) -> Tuple[Bool, Float32]:
+    var tid = (rep >> _CRATE_TYPE_SHIFT) & _CRATE_TYPE_MASK
+    var is_inlined = (rep & _CRATE_FLAG_INLINED) != 0
+    if tid == _CRATE_TYPE_DOUBLE:
+        if is_inlined:
+            return (True, bitcast[DType.float32](UInt32(rep & UInt64(0xFFFFFFFF))))
+        var off = Int(rep & _CRATE_PAYLOAD_MASK)
+        if off >= 88 and off + 8 <= len(data):
+            return (True, Float32(_r_f64_crate(data, off)))
+        return (False, Float32(0.0))
+    if is_inlined:
+        return (True, bitcast[DType.float32](UInt32(rep & UInt64(0xFFFFFFFF))))
+    var off = Int(rep & _CRATE_PAYLOAD_MASK)
+    if off >= 88 and off + 4 <= len(data):
+        return (True, _r_f32(data, off))
+    return (False, Float32(0.0))
+
+
+def _crate_read_quat_rep(data: List[UInt8], rep: UInt64) -> Tuple[Bool, Quat]:
+    """Reads OpenUSD `GfQuatf`/`GfQuatd` (`(real=w, i=x, j=y, k=z)`) into Flint `Quat(x, y, z, w)`."""
+    var tid = (rep >> _CRATE_TYPE_SHIFT) & _CRATE_TYPE_MASK
+    var off = Int(rep & _CRATE_PAYLOAD_MASK)
+    if tid == _CRATE_TYPE_QUATD:
+        if off >= 88 and off + 32 <= len(data):
+            var w = Float32(_r_f64_crate(data, off))
+            var x = Float32(_r_f64_crate(data, off + 8))
+            var y = Float32(_r_f64_crate(data, off + 16))
+            var z = Float32(_r_f64_crate(data, off + 24))
+            return (True, Quat(x, y, z, w))
+        return (False, Quat())
+    if off >= 88 and off + 16 <= len(data):
+        var w = _r_f32(data, off)
+        var x = _r_f32(data, off + 4)
+        var y = _r_f32(data, off + 8)
+        var z = _r_f32(data, off + 12)
+        return (True, Quat(x, y, z, w))
+    return (False, Quat())
+
+
+def _crate_read_token_array(data: List[UInt8], rep: UInt64, tokens: List[String]) -> List[String]:
+    var out = List[String]()
+    var tid = (rep >> _CRATE_TYPE_SHIFT) & _CRATE_TYPE_MASK
+    if tid == _CRATE_TYPE_TOKEN_VECTOR or tid == _CRATE_TYPE_TOKEN:
+        var r = _crate_read_section_payload(data, rep, 4)
+        if r[0]:
+            for k in range(r[1]):
+                var t_idx = Int(_r_u32(r[2], k * 4))
+                if t_idx >= 0 and t_idx < len(tokens):
+                    out.append(tokens[t_idx])
+    return out^
+
+
+def _crate_rot_axis_mat(axis: Int, deg: Float32) -> Mat4:
+    var rad = deg * Float32(0.017453292519943295)
+    var c = cos(rad)
+    var s = sin(rad)
+    var m = Mat4()
+    if axis == 0:
+        m.values[5] = c; m.values[6] = s
+        m.values[9] = -s; m.values[10] = c
+    elif axis == 1:
+        m.values[0] = c; m.values[2] = -s
+        m.values[8] = s; m.values[10] = c
+    else:
+        m.values[0] = c; m.values[1] = s
+        m.values[4] = -s; m.values[5] = c
+    return m^
+
+
+def _crate_mat_is_identity(m: Mat4) -> Bool:
+    for c in range(4):
+        for r in range(4):
+            var exp = Float32(1.0) if c == r else Float32(0.0)
+            if abs(m.values[c * 4 + r] - exp) > Float32(1.0e-5):
+                return False
+    return True
+
+
+struct _CrateXformOps(Copyable, Movable):
+    var op_order: List[String]
+    var op_mats: Dict[String, Mat4]
+
+    def __init__(out self):
+        self.op_order = List[String]()
+        self.op_mats = Dict[String, Mat4]()
+
+    def __init__(out self, *, copy: Self):
+        self.op_order = copy.op_order.copy()
+        self.op_mats = copy.op_mats.copy()
+
+    def compose(self) -> Mat4:
+        var m = Mat4()
+        if len(self.op_order) > 0:
+            for i in range(len(self.op_order)):
+                var op_name = self.op_order[i]
+                var invert = False
+                if op_name.startswith("!invert!"):
+                    invert = True
+                    var stripped_op = String(op_name[byte=8:])
+                    op_name = stripped_op^
+                var hit = self.op_mats.get(op_name)
+                if hit:
+                    var om = affine_inverse(hit.value()) if invert else hit.value().copy()
+                    m = m.multiply(om)
+            return m^
+        # Fallback canonical TRS order when `xformOpOrder` is omitted
+        var fallback_ops = [
+            String("xformOp:translate"),
+            String("xformOp:orient"),
+            String("xformOp:rotateXYZ"),
+            String("xformOp:rotateZ"),
+            String("xformOp:rotateY"),
+            String("xformOp:rotateX"),
+            String("xformOp:scale"),
+            String("xformOp:transform"),
+        ]
+        for i in range(len(fallback_ops)):
+            var hit = self.op_mats.get(fallback_ops[i])
+            if hit:
+                m = m.multiply(hit.value())
+        return m^
 
 
 def _crate_decode_tables(
@@ -1886,17 +2194,31 @@ def _crate_decode_tables(
     scene.valid = True
     scene.format_tag = "usdc"
 
-    # First pass: materialize Prims by path_idx (including UsdShadeShader child prims)
+    # First pass: materialize Prims by path_idx (including Xform and UsdShadeShader child prims)
     var path_to_mesh = Dict[Int, Int]()
+    var mesh_to_pid = List[Int]()
     var path_to_mat = Dict[Int, Int]()
     var path_to_shader_mat = Dict[Int, Int]()
     var path_to_shader_name = Dict[Int, String]()
     var path_to_shader_id = Dict[Int, String]()
     var path_to_cam = Dict[Int, Int]()
+    var cam_to_pid = List[Int]()
     var path_to_skel = Dict[Int, Int]()
     var shader_pids = List[Int]()
     var mesh_fvc = Dict[Int, List[Int]]()
     var mesh_fvi = Dict[Int, List[Int]]()
+    var mesh_st_vals = Dict[Int, List[Float32]]()
+    var mesh_st_interp = Dict[Int, String]()
+    var mesh_st_indices = Dict[Int, List[Int]]()
+    var prim_xforms = Dict[Int, _CrateXformOps]()
+    var shader_file_paths = Dict[Int, String]()
+    # Recorded UsdShade `.connect` edges: (shader_pid, input_attr_name, source_shader_pid)
+    var shade_conn_shader = List[Int]()
+    var shade_conn_input = List[String]()
+    var shade_conn_src = List[Int]()
+    # Material `outputs:surface` connection overrides: (mat_idx, surface_shader_pid)
+    var mat_surf_mat_idx = List[Int]()
+    var mat_surf_shader_pid = List[Int]()
 
     for si in range(len(specs)):
         ref sp = specs[si]
@@ -1918,7 +2240,9 @@ def _crate_decode_tables(
                         if vt >= 0 and vt < len(tokens):
                             scene.up_axis = tokens[vt]
                     elif fname == "metersPerUnit":
-                        scene.meters_per_unit = bitcast[DType.float32](UInt32(rep & UInt64(0xFFFFFFFF)))
+                        var mv = _crate_read_scalar_f32_rep(data, rep)
+                        if mv[0]:
+                            scene.meters_per_unit = mv[1]
                 fsi += 1
         elif sp.spec_type == spec_prim:
             var type_name = String()
@@ -1934,6 +2258,7 @@ def _crate_decode_tables(
             if type_name == "Mesh":
                 var m = NativeMesh(); m.name = pname
                 path_to_mesh[pid] = len(scene.model.meshes)
+                mesh_to_pid.append(pid)
                 scene.model.meshes.append(m^)
             elif type_name == "Material":
                 path_to_mat[pid] = len(scene.materials)
@@ -1943,6 +2268,7 @@ def _crate_decode_tables(
                 shader_pids.append(pid)
             elif type_name == "Camera":
                 path_to_cam[pid] = len(scene.cameras)
+                cam_to_pid.append(pid)
                 scene.cameras.append(UsdCamera(pname))
             elif type_name == "Skeleton":
                 path_to_skel[pid] = len(scene.skeletons)
@@ -1962,6 +2288,8 @@ def _crate_decode_tables(
             hops += 1
 
     # Second pass: decode Attribute & Relationship specs onto their parent Prims
+    # Supports `default`, `targetPaths` (PathListOp), `connectionPaths` (PathListOp),
+    # `interpolation` (`faceVarying`), `xformOp:*`, and `matrix4d[]` `bindTransforms` (#071).
     for si in range(len(specs)):
         ref sp = specs[si]
         if sp.spec_type != spec_attr and sp.spec_type != spec_rel:
@@ -1974,117 +2302,218 @@ def _crate_decode_tables(
         var aname = tokens[aname_tok] if (aname_tok >= 0 and aname_tok < len(tokens)) else String()
         var def_rep = UInt64(0)
         var has_def = False
+        var target_rep = UInt64(0)
+        var has_targets = False
+        var conn_rep = UInt64(0)
+        var has_conns = False
+        var interp_tok = String()
         var fsi = Int(sp.fieldset_idx)
         while fsi >= 0 and fsi < len(fsets) and fsets[fsi] != _CRATE_FIELDSET_END:
             var fid = Int(fsets[fsi])
             if fid >= 0 and fid < len(fld_names):
                 var fn_tok = Int(fld_names[fid])
-                if fn_tok >= 0 and fn_tok < len(tokens) and tokens[fn_tok] == "default":
-                    def_rep = fld_reps[fid]
-                    has_def = True
-                    break
+                if fn_tok >= 0 and fn_tok < len(tokens):
+                    var fname = tokens[fn_tok]
+                    if fname == "default":
+                        def_rep = fld_reps[fid]
+                        has_def = True
+                    elif fname == "targetPaths":
+                        target_rep = fld_reps[fid]
+                        has_targets = True
+                    elif fname == "connectionPaths":
+                        conn_rep = fld_reps[fid]
+                        has_conns = True
+                    elif fname == "interpolation":
+                        var it = Int(fld_reps[fid] & _CRATE_PAYLOAD_MASK)
+                        if it >= 0 and it < len(tokens):
+                            interp_tok = tokens[it]
             fsi += 1
-        if not has_def:
+
+        # Xform / xformOp:* transform stack decoding for ANY prim (Xform, Mesh, Camera, etc.)
+        if has_def and (aname == "xformOpOrder" or aname.startswith("xformOp:")):
+            var xf_opt = prim_xforms.get(parent_pid)
+            var xf = xf_opt.value().copy() if xf_opt else _CrateXformOps()
+            if aname == "xformOpOrder":
+                xf.op_order = _crate_read_token_array(data, def_rep, tokens)
+            elif aname.startswith("xformOp:translate"):
+                var tv = _crate_read_vec3_rep(data, def_rep)
+                if tv[0]:
+                    xf.op_mats[aname] = trs(tv[1], Quat(), Vec3(1.0, 1.0, 1.0))
+            elif aname.startswith("xformOp:scale"):
+                var sv = _crate_read_vec3_rep(data, def_rep)
+                if sv[0]:
+                    xf.op_mats[aname] = trs(Vec3(), Quat(), sv[1])
+            elif aname.startswith("xformOp:rotateXYZ"):
+                var rv = _crate_read_vec3_rep(data, def_rep)
+                if rv[0]:
+                    var rzy = _crate_rot_axis_mat(2, rv[1].z).multiply(_crate_rot_axis_mat(1, rv[1].y))
+                    xf.op_mats[aname] = rzy.multiply(_crate_rot_axis_mat(0, rv[1].x))
+            elif aname.startswith("xformOp:rotateX"):
+                var av = _crate_read_scalar_f32_rep(data, def_rep)
+                if av[0]:
+                    xf.op_mats[aname] = _crate_rot_axis_mat(0, av[1])
+            elif aname.startswith("xformOp:rotateY"):
+                var av = _crate_read_scalar_f32_rep(data, def_rep)
+                if av[0]:
+                    xf.op_mats[aname] = _crate_rot_axis_mat(1, av[1])
+            elif aname.startswith("xformOp:rotateZ"):
+                var av = _crate_read_scalar_f32_rep(data, def_rep)
+                if av[0]:
+                    xf.op_mats[aname] = _crate_rot_axis_mat(2, av[1])
+            elif aname.startswith("xformOp:orient"):
+                var qv = _crate_read_quat_rep(data, def_rep)
+                if qv[0]:
+                    xf.op_mats[aname] = trs(Vec3(), qv[1], Vec3(1.0, 1.0, 1.0))
+            elif aname.startswith("xformOp:transform"):
+                var off_m = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                if off_m >= 88 and off_m + 128 <= len(data):
+                    xf.op_mats[aname] = _crate_read_matrix4d_at(data, off_m)
+            prim_xforms[parent_pid] = xf^
+            # Also update Camera position immediately if direct translate on Camera
+            if aname == "xformOp:translate":
+                var chit_t = path_to_cam.get(parent_pid)
+                if chit_t:
+                    var tv = _crate_read_vec3_rep(data, def_rep)
+                    if tv[0]:
+                        scene.cameras[chit_t.value()].position = tv[1]
             continue
 
         var mhit = path_to_mesh.get(parent_pid)
         if mhit:
             var mi = mhit.value()
-            if aname == "points":
+            if aname == "points" and has_def:
                 var r = _crate_read_section_payload(data, def_rep, 12)
                 if r[0]:
                     var pts = List[Float32](capacity=r[1] * 3)
                     for k in range(r[1] * 3):
                         pts.append(_r_f32(r[2], k * 4))
                     scene.model.meshes[mi].positions = pts^
-            elif aname == "normals":
+            elif aname == "normals" and has_def:
                 var r = _crate_read_section_payload(data, def_rep, 12)
                 if r[0]:
                     var nrms = List[Float32](capacity=r[1] * 3)
                     for k in range(r[1] * 3):
                         nrms.append(_r_f32(r[2], k * 4))
                     scene.model.meshes[mi].normals = nrms^
-            elif aname == "primvars:st":
+            elif aname == "primvars:st" and has_def:
                 var r = _crate_read_section_payload(data, def_rep, 8)
                 if r[0]:
                     var uvs = List[Float32](capacity=r[1] * 2)
                     for k in range(r[1] * 2):
                         uvs.append(_r_f32(r[2], k * 4))
-                    scene.model.meshes[mi].texcoords = uvs^
-            elif aname == "faceVertexCounts":
+                    mesh_st_vals[mi] = uvs^
+                    if interp_tok.byte_length() > 0:
+                        mesh_st_interp[mi] = interp_tok
+            elif aname == "primvars:st:indices" and has_def:
+                var r = _crate_read_int_array_payload(data, def_rep)
+                if r[0]:
+                    mesh_st_indices[mi] = r[1].copy()
+            elif aname == "faceVertexCounts" and has_def:
                 var r = _crate_read_int_array_payload(data, def_rep)
                 if r[0]:
                     mesh_fvc[mi] = r[1].copy()
-            elif aname == "faceVertexIndices":
+            elif aname == "faceVertexIndices" and has_def:
                 var r = _crate_read_int_array_payload(data, def_rep)
                 if r[0]:
                     mesh_fvi[mi] = r[1].copy()
             elif aname == "material:binding":
-                var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
-                if vt >= 0 and vt < len(tokens):
-                    var raw_ref = tokens[vt]
-                    var slash = raw_ref.rfind("/")
-                    if slash >= 0 and slash + 1 < raw_ref.byte_length():
-                        var tail_ref = String(raw_ref[byte=slash + 1:raw_ref.byte_length()])
-                        raw_ref = tail_ref
-                    if raw_ref.endswith(">"):
-                        var stripped_ref = String(raw_ref[byte=0:raw_ref.byte_length() - 1])
-                        raw_ref = stripped_ref
-                    scene.model.meshes[mi].material_name = raw_ref
+                var bound_name = String()
+                if has_targets:
+                    var t_pids = _crate_read_path_list_op(data, target_rep)
+                    if len(t_pids) > 0:
+                        var tpid = t_pids[0]
+                        if tpid >= 0 and tpid < len(paths):
+                            var mtok = Int(paths[tpid].elem_tok)
+                            if mtok >= 0 and mtok < len(tokens):
+                                bound_name = tokens[mtok]
+                if bound_name.byte_length() == 0 and has_def:
+                    var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                    if vt >= 0 and vt < len(tokens):
+                        var raw_ref = tokens[vt]
+                        var slash = raw_ref.rfind("/")
+                        if slash >= 0 and slash + 1 < raw_ref.byte_length():
+                            var tail_ref = String(raw_ref[byte=slash + 1:raw_ref.byte_length()])
+                            raw_ref = tail_ref
+                        if raw_ref.endswith(">"):
+                            var stripped_ref = String(raw_ref[byte=0:raw_ref.byte_length() - 1])
+                            raw_ref = stripped_ref
+                        bound_name = raw_ref
+                if bound_name.byte_length() > 0:
+                    scene.model.meshes[mi].material_name = bound_name
             continue
 
-        var shmat_hit = path_to_shader_mat.get(parent_pid)
+        # Material `outputs:surface` `.connect` (`connectionPaths`)
         var mathit = path_to_mat.get(parent_pid)
-        if mathit or shmat_hit:
-            var mati = mathit.value() if mathit else shmat_hit.value()
-            if aname == "info:id":
-                var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
-                if vt >= 0 and vt < len(tokens):
-                    path_to_shader_id[parent_pid] = tokens[vt]
-            elif aname == "inputs:diffuseColor":
-                var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
-                if off >= 88 and off + 12 <= len(data):
-                    scene.materials[mati].base_color = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
-            elif aname == "inputs:emissiveColor":
-                var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
-                if off >= 88 and off + 12 <= len(data):
-                    scene.materials[mati].emissive = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
-            elif aname == "inputs:roughness":
-                scene.materials[mati].roughness = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
-            elif aname == "inputs:metallic":
-                scene.materials[mati].metallic = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
-            elif aname == "inputs:opacity":
-                scene.materials[mati].opacity = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
-            elif aname == "inputs:file":
+        if mathit and has_conns and aname == "outputs:surface":
+            var c_pids = _crate_read_path_list_op(data, conn_rep)
+            if len(c_pids) > 0:
+                var cpid = c_pids[0]
+                if cpid >= 0 and cpid < len(paths):
+                    var src_prim = Int(paths[cpid].parent_idx) if paths[cpid].is_prim == 0 else cpid
+                    if src_prim >= 0:
+                        mat_surf_mat_idx.append(mathit.value())
+                        mat_surf_shader_pid.append(src_prim)
+                        path_to_shader_mat[src_prim] = mathit.value()
+
+        var shmat_hit = path_to_shader_mat.get(parent_pid)
+        var is_shader_prim = parent_pid in path_to_shader_name
+        if mathit or shmat_hit or is_shader_prim:
+            if has_conns and (aname.startswith("inputs:")):
+                var c_pids = _crate_read_path_list_op(data, conn_rep)
+                if len(c_pids) > 0:
+                    var cpid = c_pids[0]
+                    if cpid >= 0 and cpid < len(paths):
+                        var src_prim = Int(paths[cpid].parent_idx) if paths[cpid].is_prim == 0 else cpid
+                        if src_prim >= 0:
+                            shade_conn_shader.append(parent_pid)
+                            shade_conn_input.append(aname)
+                            shade_conn_src.append(src_prim)
+            if has_def and aname == "inputs:file":
                 var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
                 if vt >= 0 and vt < len(tokens):
                     var tpath = tokens[vt]
                     if tpath.byte_length() > 0:
-                        var tref = AssetRef.from_path(tpath, ASSET_KIND_TEXTURE)
-                        var sname = path_to_shader_name.get(parent_pid, String("AlbedoTex")).lower()
-                        if sname.find("normal") >= 0 or sname.find("bump") >= 0:
-                            scene.materials[mati].normal_tex = tref^
-                        elif sname.find("orm") >= 0 or sname.find("rough") >= 0 or sname.find("metal") >= 0 or sname.find("occl") >= 0:
-                            scene.materials[mati].orm_tex = tref^
-                        elif sname.find("emiss") >= 0:
-                            scene.materials[mati].emissive_tex = tref^
-                        else:
-                            scene.materials[mati].albedo_tex = tref^
+                        shader_file_paths[parent_pid] = tpath
+            if mathit or shmat_hit:
+                var mati = mathit.value() if mathit else shmat_hit.value()
+                if has_def:
+                    if aname == "info:id":
+                        var vt = Int(def_rep & _CRATE_PAYLOAD_MASK)
+                        if vt >= 0 and vt < len(tokens):
+                            path_to_shader_id[parent_pid] = tokens[vt]
+                    elif aname == "inputs:diffuseColor":
+                        var cv = _crate_read_vec3_rep(data, def_rep)
+                        if cv[0]:
+                            scene.materials[mati].base_color = cv[1]
+                    elif aname == "inputs:emissiveColor":
+                        var cv = _crate_read_vec3_rep(data, def_rep)
+                        if cv[0]:
+                            scene.materials[mati].emissive = cv[1]
+                    elif aname == "inputs:roughness":
+                        var sv = _crate_read_scalar_f32_rep(data, def_rep)
+                        if sv[0]:
+                            scene.materials[mati].roughness = sv[1]
+                    elif aname == "inputs:metallic":
+                        var sv = _crate_read_scalar_f32_rep(data, def_rep)
+                        if sv[0]:
+                            scene.materials[mati].metallic = sv[1]
+                    elif aname == "inputs:opacity":
+                        var sv = _crate_read_scalar_f32_rep(data, def_rep)
+                        if sv[0]:
+                            scene.materials[mati].opacity = sv[1]
             continue
 
         var chit = path_to_cam.get(parent_pid)
-        if chit:
+        if chit and has_def:
             var ci = chit.value()
             if aname == "focalLength":
-                scene.cameras[ci].focal_length_mm = bitcast[DType.float32](UInt32(def_rep & UInt64(0xFFFFFFFF)))
-            elif aname == "xformOp:translate":
-                var off = Int(def_rep & _CRATE_PAYLOAD_MASK)
-                if off >= 88 and off + 12 <= len(data):
-                    scene.cameras[ci].position = Vec3(_r_f32(data, off), _r_f32(data, off + 4), _r_f32(data, off + 8))
+                var sv = _crate_read_scalar_f32_rep(data, def_rep)
+                if sv[0]:
+                    scene.cameras[ci].focal_length_mm = sv[1]
             continue
 
         var shit = path_to_skel.get(parent_pid)
-        if shit:
+        if shit and has_def:
             var ski = shit.value()
             if aname == "joints":
                 var r = _crate_read_section_payload(data, def_rep, 4)
@@ -2094,34 +2523,195 @@ def _crate_decode_tables(
                         if jt >= 0 and jt < len(tokens):
                             scene.skeletons[ski].joints.append(tokens[jt])
             elif aname == "bindTransforms":
-                var r = _crate_read_section_payload(data, def_rep, 12)
-                if r[0]:
-                    for k in range(r[1]):
-                        scene.skeletons[ski].bind_translations.append(
-                            Vec3(_r_f32(r[2], k * 12), _r_f32(r[2], k * 12 + 4), _r_f32(r[2], k * 12 + 8))
-                        )
+                var rep_type = (def_rep >> _CRATE_TYPE_SHIFT) & _CRATE_TYPE_MASK
+                if rep_type == _CRATE_TYPE_MATRIX4D:
+                    var r = _crate_read_section_payload(data, def_rep, 128)
+                    if r[0]:
+                        for k in range(r[1]):
+                            var bm = _crate_read_matrix4d_at(r[2], k * 128)
+                            scene.skeletons[ski].bind_translations.append(
+                                Vec3(bm.values[12], bm.values[13], bm.values[14])
+                            )
+                            scene.skeletons[ski].bind_matrices.append(bm^)
+                else:
+                    var r = _crate_read_section_payload(data, def_rep, 12)
+                    if r[0]:
+                        for k in range(r[1]):
+                            var tr = Vec3(_r_f32(r[2], k * 12), _r_f32(r[2], k * 12 + 4), _r_f32(r[2], k * 12 + 8))
+                            scene.skeletons[ski].bind_translations.append(tr)
+                            scene.skeletons[ski].bind_matrices.append(trs(tr, Quat(), Vec3(1.0, 1.0, 1.0)))
 
-    # Triangulate faceVertexCounts + faceVertexIndices onto each mesh
+    # Resolve UsdShade `.connect` graph bindings (`connectionPaths`) first (exact input->texture wiring) (#071)
+    var shader_bound_by_conn = Dict[Int, Bool]()
+    for ci in range(len(shade_conn_shader)):
+        var dst_sh = shade_conn_shader[ci]
+        var in_attr = shade_conn_input[ci]
+        var src_sh = shade_conn_src[ci]
+        var f_opt = shader_file_paths.get(src_sh)
+        var m_opt = path_to_shader_mat.get(dst_sh)
+        if not f_opt or not m_opt:
+            continue
+        var mati = m_opt.value()
+        var tref = AssetRef.from_path(f_opt.value(), ASSET_KIND_TEXTURE)
+        shader_bound_by_conn[src_sh] = True
+        if in_attr == "inputs:diffuseColor":
+            scene.materials[mati].albedo_tex = tref^
+        elif in_attr == "inputs:normal":
+            scene.materials[mati].normal_tex = tref^
+        elif in_attr == "inputs:roughness" or in_attr == "inputs:metallic" or in_attr == "inputs:occlusion":
+            scene.materials[mati].orm_tex = tref^
+        elif in_attr == "inputs:emissiveColor":
+            scene.materials[mati].emissive_tex = tref^
+
+    # Fallback name-based binding for legacy Crate files lacking `connectionPaths`
+    for si in range(len(shader_pids)):
+        var spid = shader_pids[si]
+        if shader_bound_by_conn.get(spid, False):
+            continue
+        var f_opt = shader_file_paths.get(spid)
+        var m_opt = path_to_shader_mat.get(spid)
+        if not f_opt or not m_opt:
+            continue
+        var mati = m_opt.value()
+        var tref = AssetRef.from_path(f_opt.value(), ASSET_KIND_TEXTURE)
+        var sname = path_to_shader_name.get(spid, String("AlbedoTex")).lower()
+        if sname.find("normal") >= 0 or sname.find("bump") >= 0:
+            if scene.materials[mati].normal_tex.rel_path.byte_length() == 0:
+                scene.materials[mati].normal_tex = tref^
+        elif sname.find("orm") >= 0 or sname.find("rough") >= 0 or sname.find("metal") >= 0 or sname.find("occl") >= 0:
+            if scene.materials[mati].orm_tex.rel_path.byte_length() == 0:
+                scene.materials[mati].orm_tex = tref^
+        elif sname.find("emiss") >= 0:
+            if scene.materials[mati].emissive_tex.rel_path.byte_length() == 0:
+                scene.materials[mati].emissive_tex = tref^
+        else:
+            if scene.materials[mati].albedo_tex.rel_path.byte_length() == 0:
+                scene.materials[mati].albedo_tex = tref^
+
+    # Triangulate faceVertexCounts + faceVertexIndices and expand `faceVarying` / `primvars:st:indices` UVs (#071)
     for mi in range(len(scene.model.meshes)):
         var fvi_opt = mesh_fvi.get(mi)
+        var st_opt = mesh_st_vals.get(mi)
+        var st_idx_opt = mesh_st_indices.get(mi)
+        var st_interp = mesh_st_interp.get(mi, String())
+        var nv = scene.model.meshes[mi].vertex_count()
+
         if not fvi_opt:
+            if st_opt and len(st_opt.value()) >= nv * 2:
+                scene.model.meshes[mi].texcoords = st_opt.value().copy()
             continue
+
         ref fvi = fvi_opt.value()
+        var n_fvi = len(fvi)
+        var has_st = st_opt is not None and len(st_opt.value()) >= 2
+        var has_st_idx = st_idx_opt is not None and len(st_idx_opt.value()) == n_fvi and n_fvi > 0
+        var is_face_varying = False
+        if has_st:
+            var n_uv_entries = len(st_opt.value()) // 2
+            if st_interp == "faceVarying" or has_st_idx:
+                is_face_varying = True
+            elif n_uv_entries == n_fvi and n_fvi != nv:
+                is_face_varying = True
+
+        # Build triangle corner index list `(pos_idx, corner_idx)`
+        var tri_corners = List[Int]()
         var fvc_opt = mesh_fvc.get(mi)
         if fvc_opt:
             ref fvc = fvc_opt.value()
             var cursor = 0
             for fi in range(len(fvc)):
                 var c = fvc[fi]
-                if c >= 3 and cursor + c <= len(fvi):
+                if c >= 3 and cursor + c <= n_fvi:
                     for k in range(1, c - 1):
-                        scene.model.meshes[mi].indices.append(fvi[cursor])
-                        scene.model.meshes[mi].indices.append(fvi[cursor + k])
-                        scene.model.meshes[mi].indices.append(fvi[cursor + k + 1])
+                        tri_corners.append(cursor)
+                        tri_corners.append(cursor + k)
+                        tri_corners.append(cursor + k + 1)
                 cursor += c
         else:
-            for k in range(len(fvi)):
-                scene.model.meshes[mi].indices.append(fvi[k])
+            for k in range(n_fvi):
+                tri_corners.append(k)
+
+        if is_face_varying and has_st:
+            ref st_vals = st_opt.value()
+            var n_uv_entries = len(st_vals) // 2
+            ref src_m = scene.model.meshes[mi]
+            var has_nrm = len(src_m.normals) >= nv * 3
+            var new_pos = List[Float32]()
+            var new_nrm = List[Float32]()
+            var new_uv = List[Float32]()
+            var new_idx = List[Int](capacity=len(tri_corners))
+            var pair_to_vert = Dict[UInt64, Int]()
+            for ci in range(len(tri_corners)):
+                var corner = tri_corners[ci]
+                var vi = fvi[corner]
+                if vi < 0 or vi >= nv:
+                    continue
+                var uvi = st_idx_opt.value()[corner] if has_st_idx else corner
+                if uvi < 0 or uvi >= n_uv_entries:
+                    uvi = 0
+                var key = (UInt64(vi) << 32) | UInt64(uvi)
+                var hit = pair_to_vert.get(key)
+                if hit:
+                    new_idx.append(hit.value())
+                else:
+                    var nvid = len(new_pos) // 3
+                    pair_to_vert[key] = nvid
+                    new_pos.append(src_m.positions[vi * 3])
+                    new_pos.append(src_m.positions[vi * 3 + 1])
+                    new_pos.append(src_m.positions[vi * 3 + 2])
+                    if has_nrm:
+                        new_nrm.append(src_m.normals[vi * 3])
+                        new_nrm.append(src_m.normals[vi * 3 + 1])
+                        new_nrm.append(src_m.normals[vi * 3 + 2])
+                    new_uv.append(st_vals[uvi * 2])
+                    new_uv.append(st_vals[uvi * 2 + 1])
+                    new_idx.append(nvid)
+            scene.model.meshes[mi].positions = new_pos^
+            if has_nrm:
+                scene.model.meshes[mi].normals = new_nrm^
+            scene.model.meshes[mi].texcoords = new_uv^
+            scene.model.meshes[mi].indices = new_idx^
+        else:
+            for ci in range(len(tri_corners)):
+                scene.model.meshes[mi].indices.append(fvi[tri_corners[ci]])
+            if has_st and len(st_opt.value()) >= nv * 2:
+                scene.model.meshes[mi].texcoords = st_opt.value().copy()
+
+    # Compose ancestor `Xform` + local `xformOp:*` world transforms onto meshes & cameras (#071)
+    if len(prim_xforms) > 0:
+        for mi in range(len(scene.model.meshes)):
+            var chain = List[Mat4]()
+            var cur_p = mesh_to_pid[mi]
+            var hops = 0
+            while cur_p >= 0 and cur_p < len(paths) and hops < 32:
+                var xf_opt = prim_xforms.get(cur_p)
+                if xf_opt:
+                    chain.append(xf_opt.value().compose())
+                cur_p = Int(paths[cur_p].parent_idx)
+                hops += 1
+            if len(chain) > 0:
+                var world_m = Mat4()
+                for ci in range(len(chain) - 1, -1, -1):
+                    world_m = world_m.multiply(chain[ci])
+                if not _crate_mat_is_identity(world_m):
+                    scene.model.meshes[mi] = bake_mesh_instance(scene.model.meshes[mi], world_m)
+
+        for ci_cam in range(len(scene.cameras)):
+            var chain = List[Mat4]()
+            var cur_p = cam_to_pid[ci_cam]
+            var hops = 0
+            while cur_p >= 0 and cur_p < len(paths) and hops < 32:
+                var xf_opt = prim_xforms.get(cur_p)
+                if xf_opt:
+                    chain.append(xf_opt.value().compose())
+                cur_p = Int(paths[cur_p].parent_idx)
+                hops += 1
+            if len(chain) > 0:
+                var world_m = Mat4()
+                for ci in range(len(chain) - 1, -1, -1):
+                    world_m = world_m.multiply(chain[ci])
+                if not _crate_mat_is_identity(world_m):
+                    scene.cameras[ci_cam].position = world_m.transform_point(Vec3(0.0, 0.0, 0.0))
 
     return scene^
 

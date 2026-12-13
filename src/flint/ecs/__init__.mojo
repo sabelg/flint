@@ -44,4 +44,7 @@ from flint.ecs.world import (
     par_for_each_chunk,
     for_each_cached_chunk,
     par_for_each_cached_chunk,
+    for_each1,
+    for_each2,
+    for_each3,
 )

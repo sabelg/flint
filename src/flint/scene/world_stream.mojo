@@ -8,7 +8,6 @@ or checkpoint. Scene parent handles remain local to a cell.
 """
 from std.atomic import Atomic
 from std.collections import Dict, List
-from std.ffi import external_call
 from std.math import abs, floor, isfinite
 from std.sys import size_of
 from std.time import monotonic
@@ -27,6 +26,7 @@ from flint.assets.server import AssetServer, RawBytesAsset
 from flint.core.detmath import DetVec3f64
 from flint.core.jobs import JobPool, NO_JOB
 from flint.core.math import Vec3
+from flint.core.memory import MEM_LEVEL, flint_heap_alloc_aligned, flint_heap_free_aligned
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
 from flint.ecs.world import (
     Component,
@@ -359,7 +359,7 @@ struct _CellSaveJobCtx(Movable):
 
 def _alloc_load_ctx(var ctx: _CellLoadJobCtx) -> Int:
     var sz = max(64, (size_of[_CellLoadJobCtx]() + 63) & ~63)
-    var addr = external_call["aligned_alloc", Int](Int(64), sz)
+    var addr = flint_heap_alloc_aligned(sz, 64, MEM_LEVEL)
     if addr == 0:
         return 0
     var p = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)
@@ -373,12 +373,12 @@ def _free_load_ctx(addr: Int):
     var p = Pointer[_CellLoadJobCtx, MutAnyOrigin](unsafe_from_address=addr)
     var owned = __get_address_as_owned_value(p._mlir_value)
     _ = owned^
-    external_call["free", NoneType](addr)
+    _ = flint_heap_free_aligned(addr)
 
 
 def _alloc_save_ctx(var ctx: _CellSaveJobCtx) -> Int:
     var sz = max(64, (size_of[_CellSaveJobCtx]() + 63) & ~63)
-    var addr = external_call["aligned_alloc", Int](Int(64), sz)
+    var addr = flint_heap_alloc_aligned(sz, 64, MEM_LEVEL)
     if addr == 0:
         return 0
     var p = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)
@@ -392,7 +392,7 @@ def _free_save_ctx(addr: Int):
     var p = Pointer[_CellSaveJobCtx, MutAnyOrigin](unsafe_from_address=addr)
     var owned = __get_address_as_owned_value(p._mlir_value)
     _ = owned^
-    external_call["free", NoneType](addr)
+    _ = flint_heap_free_aligned(addr)
 
 
 def _world_cell_load_worker(ctx_addr: Int, _chunk: Int):

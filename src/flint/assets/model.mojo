@@ -96,6 +96,73 @@ struct NativeSkin(Copyable, Movable):
         self.name = String()
 
 
+struct NativeCamera(Copyable, Movable):
+    """First-class camera definition promoted directly onto `NativeModel.cameras` (#064)."""
+    var name: String
+    var node_index: Int
+    var is_perspective: Bool
+    var yfov: Float32
+    var aspect_ratio: Float32
+    var znear: Float32
+    var zfar: Float32
+    var xmag: Float32
+    var ymag: Float32
+
+    def __init__(
+        out self,
+        name: String = "Camera",
+        node_index: Int = -1,
+        is_perspective: Bool = True,
+        yfov: Float32 = 0.7853982,
+        aspect_ratio: Float32 = 1.7777778,
+        znear: Float32 = 0.1,
+        zfar: Float32 = 1000.0,
+        xmag: Float32 = 1.0,
+        ymag: Float32 = 1.0,
+    ):
+        self.name = name
+        self.node_index = node_index
+        self.is_perspective = is_perspective
+        self.yfov = yfov
+        self.aspect_ratio = aspect_ratio
+        self.znear = znear
+        self.zfar = zfar
+        self.xmag = xmag
+        self.ymag = ymag
+
+
+struct NativeLight(Copyable, Movable):
+    """First-class punctual light (`directional`/`point`/`spot`) promoted onto `NativeModel.lights` (#064)."""
+    var name: String
+    var node_index: Int
+    var kind: String
+    var color: Vec3
+    var intensity: Float32
+    var range: Float32
+    var inner_cone_angle: Float32
+    var outer_cone_angle: Float32
+
+    def __init__(
+        out self,
+        name: String = "Light",
+        node_index: Int = -1,
+        kind: String = "point",
+        color: Vec3 = Vec3(1.0, 1.0, 1.0),
+        intensity: Float32 = 1.0,
+        range: Float32 = 0.0,
+        inner_cone_angle: Float32 = 0.0,
+        outer_cone_angle: Float32 = 0.7853982,
+    ):
+        self.name = name
+        self.node_index = node_index
+        self.kind = kind
+        self.color = color
+        self.intensity = intensity
+        self.range = range
+        self.inner_cone_angle = inner_cone_angle
+        self.outer_cone_angle = outer_cone_angle
+
+
 struct NativeMesh(Copyable, Movable):
     var name: String
     var positions: List[Float32]
@@ -135,6 +202,12 @@ struct NativeMesh(Copyable, Movable):
     var iridescence_ior: Float32
     var sheen_color: Vec3
     var sheen_roughness: Float32
+    var transmission_factor: Float32
+    var ior: Float32
+    var volume_thickness: Float32
+    var volume_attenuation_distance: Float32
+    var volume_attenuation_color: Vec3
+    var unlit: Bool
     var skin: Int
     var alpha_mode: Int
     var alpha_cutoff: Float32
@@ -191,6 +264,12 @@ struct NativeMesh(Copyable, Movable):
         self.iridescence_ior = 1.65
         self.sheen_color = Vec3(0.0, 0.0, 0.0)
         self.sheen_roughness = 0.5
+        self.transmission_factor = 0.0
+        self.ior = 1.5
+        self.volume_thickness = 0.0
+        self.volume_attenuation_distance = 0.0
+        self.volume_attenuation_color = Vec3(1.0, 1.0, 1.0)
+        self.unlit = False
         self.skin = -1
         self.alpha_mode = 0
         self.alpha_cutoff = 0.5
@@ -412,6 +491,9 @@ struct NativeModel(Copyable, Movable):
     # Package 3.4: how its skinned meshes deform (anim/skinning.mojo SKIN_*), from
     # the asset's manifest; -1 when nothing said, which is linear blend.
     var skin_method: Int
+    var cameras: List[NativeCamera]
+    var lights: List[NativeLight]
+    var material_variants: List[String]
 
     def __init__(out self):
         self.meshes = List[NativeMesh]()
@@ -435,6 +517,9 @@ struct NativeModel(Copyable, Movable):
         self.morph_names = List[String]()
         self.morph_weights = List[Float32]()
         self.skin_method = -1
+        self.cameras = List[NativeCamera]()
+        self.lights = List[NativeLight]()
+        self.material_variants = List[String]()
 
     def set_morph_weight(mut self, morph: Int, weight: Float32):
         """How far morph target `morph` (an index into morph_names) is applied."""
@@ -448,9 +533,9 @@ struct NativeModel(Copyable, Movable):
         """Heap bytes this model holds (list capacities), for its memory tag."""
         var total = self.meshes.capacity() * size_of[NativeMesh]() + self.textures.capacity() * size_of[NativeTexture]()
         for mesh in self.meshes:
-            total += (mesh.positions.capacity() + mesh.normals.capacity() + mesh.tangents.capacity() + mesh.texcoords.capacity() + mesh.texcoords1.capacity() + mesh.weights.capacity()) * 4
-            total += mesh.colors.capacity() + mesh.ao.capacity() + mesh.indices.capacity() * 8 + mesh.joints.capacity() * 2
-            total += (mesh.morph_positions.capacity() + mesh.morph_normals.capacity() + mesh.centers.capacity()) * 4
+            total += (mesh.positions.capacity() + mesh.normals.capacity() + mesh.tangents.capacity() + mesh.texcoords.capacity() + mesh.texcoords1.capacity() + mesh.weights.capacity() + mesh.weights_extra.capacity()) * 4
+            total += mesh.colors.capacity() + mesh.ao.capacity() + mesh.indices.capacity() * 8 + (mesh.joints.capacity() + mesh.joints_extra.capacity()) * 2
+            total += (mesh.morph_positions.capacity() + mesh.morph_normals.capacity() + mesh.morph_tangents.capacity() + mesh.centers.capacity()) * 4
             total += mesh.morph_names.capacity() * size_of[String]()
         for texture in self.textures:
             total += texture.pixels.capacity() * 4
@@ -1084,6 +1169,11 @@ def bake_mesh_instance(m: NativeMesh, xf: Mat4) -> NativeMesh:
         mesh.morph_normals[d * 3] = dn.x
         mesh.morph_normals[d * 3 + 1] = dn.y
         mesh.morph_normals[d * 3 + 2] = dn.z
+    for d in range(len(mesh.morph_tangents) // 3):
+        var dt = xf.transform_vector(Vec3(mesh.morph_tangents[d * 3], mesh.morph_tangents[d * 3 + 1], mesh.morph_tangents[d * 3 + 2]))
+        mesh.morph_tangents[d * 3] = dt.x
+        mesh.morph_tangents[d * 3 + 1] = dt.y
+        mesh.morph_tangents[d * 3 + 2] = dt.z
     if len(mesh.indices) == 0:
         for idx in range(nv - nv % 3):
             mesh.indices.append(idx)

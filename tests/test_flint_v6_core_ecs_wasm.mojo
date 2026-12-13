@@ -36,7 +36,12 @@ from flint.app.engine_app import (
     STAGE_UPDATE,
     Schedule,
 )
-from flint.app.hot_reload import HotReloadHost
+from flint.app.hot_reload import (
+    HotReloadHost,
+    HotReloadTrustPolicy,
+    hot_reload_library_sha256,
+    sign_hot_reload_library,
+)
 from flint.app.mod_sandbox import (
     MOD_CAP_ALL,
     MOD_CAP_ECS_READ,
@@ -72,9 +77,16 @@ from flint.app.mod_sandbox import (
 from flint.app.game_runtime import (
     GamePresentStateResource,
     GameRuntimeConfig,
+    GameUiContextResource,
+    HudAccessibilityResource,
     add_game_plugins,
+    attach_renderer_profile_timeline,
     emit_mod_ui_overlay_primitives,
+    sync_ui_context_insets,
 )
+from flint.audio.server import AudioServer
+from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
+from flint.ui.hud import COLORBLIND_TRITAN
 from flint.app.settings import GameSettings, QUALITY_LOW, QUALITY_ULTRA
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.checkpoint import (
@@ -118,6 +130,7 @@ from flint.core.schema import (
     POD_FIELD_INT,
     PodComponentSchema,
     PodFieldDesc,
+    SchemaRegistry,
     SchemaTlvReader,
     SchemaTlvWriter,
     decode_struct_tlv,
@@ -223,6 +236,9 @@ from flint.core.memory import (
     MEM_MESH,
     ScratchArena,
     SlabPageAllocator,
+    flint_heap_alloc_aligned,
+    flint_heap_free_aligned,
+    global_flint_heap_addr,
     mem_live,
     memory_install,
     tls_get_worker_slot,
@@ -257,6 +273,9 @@ from flint.ecs import (
     STORAGE_TABLE,
     World,
     comp_hash64,
+    for_each1,
+    for_each2,
+    for_each3,
     for_each_cached_chunk,
     for_each_chunk,
     par_for_each_cached_chunk,
@@ -3272,6 +3291,287 @@ def test_pillar12_v11c_ecs_heap_schema_crash_modhost() raises:
     print("  [PASS] (12) v11-C: for_each_cached_chunk/query_entities, thread-safe single-charged FlintHeap+Profiler, SchemaTlv reflection, symbolize_crash_log_file, live ModHostBridgePlugin+ModUiOverlayResource & ModSandboxVm host slots/caps")
 
 
+def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#019) Zero-alloc typed World.for_each1/2/3 & module-level re-exports + fixed-array QueryCache
+    var w = World()
+    var ta = w.register_component[CompA]()
+    var tb = w.register_component[CompB]()
+    var tc = w.register_component[CompC]()
+    for i in range(30):
+        var e = w.spawn_empty()
+        _ = w.insert[CompA](e, CompA(Float32(i + 1)))
+        if i % 2 == 0:
+            _ = w.insert[CompB](e, CompB(Float32(2.0)))
+        if i % 3 == 0:
+            _ = w.insert[CompC](e, CompC(Float32(3.0)))
+
+    var sum1 = Float64(0.0)
+    def _fe1(e: Entity, pa: Pointer[CompA, MutAnyOrigin]) capturing:
+        pa[unsafe_offset=0].v += Float32(1.0)
+        sum1 += Float64(pa[unsafe_offset=0].v)
+    var n1 = w.for_each1[CompA, _fe1]()
+    assert_equal(n1, 30)
+    assert_equal(w.query_cache.misses, 1)
+    assert_equal(w.query_cache.hits, 0)
+    # Second call hits cached fixed-array QueryCache with zero misses added
+    var n1_hit = for_each1[CompA, _fe1](w)
+    assert_equal(n1_hit, 30)
+    assert_equal(w.query_cache.hits, 1)
+    assert_true(sum1 > 900.0)
+
+    var sum2 = Float64(0.0)
+    def _fe2(e: Entity, pa: Pointer[CompA, MutAnyOrigin], pb: Pointer[CompB, MutAnyOrigin]) capturing:
+        sum2 += Float64(pa[unsafe_offset=0].v * pb[unsafe_offset=0].v)
+    var ex_c = ComponentBitSet().with_bit(tc)
+    var n2 = w.for_each2[CompA, CompB, _fe2](without_mask=ex_c)
+    # Even i in 0..29 (15 ents) excluding i%6==0 (5 ents) => 10 ents
+    assert_equal(n2, 10)
+    var n2_hit = for_each2[CompA, CompB, _fe2](w, without_mask=ex_c)
+    assert_equal(n2_hit, 10)
+    assert_true(sum2 > 100.0)
+
+    var sum3 = Float64(0.0)
+    def _fe3(
+        e: Entity,
+        pa: Pointer[CompA, MutAnyOrigin],
+        pb: Pointer[CompB, MutAnyOrigin],
+        pc: Pointer[CompC, MutAnyOrigin],
+    ) capturing:
+        pc[unsafe_offset=0].v += Float32(1.0)
+        sum3 += Float64(pa[unsafe_offset=0].v + pb[unsafe_offset=0].v + pc[unsafe_offset=0].v)
+    var n3 = w.for_each3[CompA, CompB, CompC, _fe3]()
+    # i % 6 == 0 in 0..29 => 5 ents
+    assert_equal(n3, 5)
+    var n3_hit = for_each3[CompA, CompB, CompC, _fe3](w)
+    assert_equal(n3_hit, 5)
+    assert_true(sum3 > 50.0)
+    _ = ta; _ = tb
+
+    # 2. (#020) FlintHeap per-tag Tier-2 accounting + aligned alloc + global_flint_heap live cutover
+    var heap = FlintHeap(default_tag=MEM_ASSETS)
+    var p_m1 = heap.alloc(384 * 1024, MEM_MESH)
+    var p_m2 = heap.alloc(512 * 1024, MEM_MESH)
+    var p_a1 = heap.alloc(320 * 1024, MEM_ASSETS)
+    assert_true(p_m1 != 0 and p_m2 != 0 and p_a1 != 0)
+    assert_equal(heap.tier_of(p_m1), FLINT_HEAP_TIER_OFFSET)
+    assert_equal(heap.tier_of(p_a1), FLINT_HEAP_TIER_OFFSET)
+    assert_true(heap.tier2_live_bytes(MEM_MESH) >= 896 * 1024)
+    assert_true(heap.tier2_live_bytes(MEM_ASSETS) >= 320 * 1024)
+    assert_equal(heap.tier2_allocs(MEM_MESH), 2)
+    assert_equal(heap.tier2_live_count(MEM_MESH), 2)
+    assert_equal(heap.tier2_allocs(MEM_ASSETS), 1)
+    assert_equal(heap.tier2_live_count(MEM_ASSETS), 1)
+    var peak_mesh = heap.tier2_peak_bytes(MEM_MESH)
+    assert_true(peak_mesh >= heap.tier2_live_bytes(MEM_MESH))
+    assert_true(heap.free(p_m1))
+    assert_equal(heap.tier2_live_count(MEM_MESH), 1)
+    assert_equal(heap.tier2_peak_bytes(MEM_MESH), peak_mesh)
+    assert_true(heap.free(p_m2))
+    assert_true(heap.free(p_a1))
+    assert_equal(heap.tier2_live_bytes(MEM_MESH), 0)
+    assert_equal(heap.tier2_live_bytes(MEM_ASSETS), 0)
+    assert_equal(heap.tier2_live_count(MEM_MESH), 0)
+
+    var p_al = heap.alloc_aligned(1024, 64, MEM_MESH)
+    assert_true(p_al != 0 and (p_al & 63) == 0)
+    assert_true(heap.free_aligned(p_al))
+    assert_equal(heap.live_bytes(), 0)
+
+    # Global FlintHeap singleton + live Resources / WorldCellStreamer cutover
+    assert_true(global_flint_heap_addr() != 0)
+    var g_al = flint_heap_alloc_aligned(2048, 64, MEM_ASSETS)
+    assert_true(g_al != 0 and (g_al & 63) == 0)
+    assert_true(flint_heap_free_aligned(g_al))
+
+    # 3. (#023) SchemaRegistry automatic field-level TLV codecs with unknown-field preservation
+    var sreg = SchemaRegistry()
+    var reg_id = sreg.register[_V11cReflectedSave]("v12c.HeroSave", schema_version=3, min_reader_version=1)
+    assert_true(reg_id >= 0 and sreg.has("v12c.HeroSave"))
+    var tt_reg = sreg.type_tree("v12c.HeroSave")
+    assert_true(Bool(tt_reg))
+    assert_equal(len(tt_reg.value().fields), 8)
+    var save_in = _V11cReflectedSave(
+        99, Float32(64.25), 987654.5, True, "Rowan",
+        Vec3(Float32(-3.0), Float32(4.5), Float32(12.0)),
+        Quat(Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0)),
+        UInt32(0x13579BDF),
+    )
+    var unk_w = SchemaTlvWriter(3)
+    unk_w.write_string(schema_tag["v12c_future_tag"](), "keep_me")
+    var unk_src = SchemaTlvReader(unk_w.finish()).extract_unknown_fields()
+    var enc_reg = sreg.encode_component("v12c.HeroSave", save_in, extra_unknown=unk_src)
+    assert_true(len(enc_reg) > 16)
+    var save_out = _V11cReflectedSave(0, Float32(0.0), 0.0, False, "", Vec3(), Quat(), UInt32(0))
+    var unk_dst = UnknownFieldBag()
+    var dec_cnt = sreg.decode_component("v12c.HeroSave", enc_reg, save_out, unk_dst, reader_version=3)
+    assert_equal(dec_cnt, 8)
+    assert_equal(save_out.level, 99)
+    assert_true(abs(save_out.health - Float32(64.25)) < Float32(1e-5))
+    assert_equal(save_out.hero_name, "Rowan")
+    assert_equal(save_out.flags, UInt32(0x13579BDF))
+    assert_equal(unk_dst.count(), 1)
+
+    # 4. (#025) HotReloadTrustPolicy (canonical trusted_roots + Ed25519 .sig fail-closed) & O(1) ModSandboxVm handles
+    var hr_dir = "/tmp/flint_v12c_hr_" + String(pid)
+    assert_true(make_dirs(hr_dir))
+    var fake_so = hr_dir + "/plugin_v12c.so"
+    var fake_sig = fake_so + ".sig"
+    var fake_bytes = List[UInt8]()
+    for b in String("FAKE_ELF_PAYLOAD_V12C").as_bytes():
+        fake_bytes.append(b)
+    assert_true(write_file_durable(fake_so, fake_bytes, sync=False))
+
+    var seed_hex = String("125a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a9e")
+    var seed = List[UInt8](length=32, fill=UInt8(0x5A))
+    seed[0] = UInt8(0x12); seed[31] = UInt8(0x9E)
+    var pubkey = ed25519_public_key_from_seed(seed)
+    var hex_digits = String("0123456789abcdef")
+    var pubkey_hex = String()
+    for i in range(len(pubkey)):
+        var bv = Int(pubkey[i])
+        pubkey_hex += String(hex_digits[byte=(bv >> 4) & 0xF])
+        pubkey_hex += String(hex_digits[byte=bv & 0xF])
+    assert_true(sign_hot_reload_library(fake_so, seed_hex))
+    assert_equal(len(hot_reload_library_sha256(fake_bytes)), 32)
+
+    # Fail-closed when trusted_roots is empty and policy is enabled
+    var pol_empty = HotReloadTrustPolicy(enabled=True, require_signature=False)
+    assert_false(pol_empty.verify_source_path(fake_so)[0])
+
+    # Fail-closed when file is outside trusted_roots
+    var pol_wrong = HotReloadTrustPolicy(enabled=True, require_signature=False)
+    pol_wrong.add_trusted_root("/var/empty_nonexistent_flint_root")
+    assert_false(pol_wrong.verify_source_path(fake_so)[0])
+
+    # Accepted inside trusted_roots + valid Ed25519 signature over staged `.so` SHA-256
+    var pol_ok = HotReloadTrustPolicy(enabled=True, require_signature=True, ed25519_public_key_hex=pubkey_hex)
+    pol_ok.add_trusted_root(hr_dir)
+    assert_true(pol_ok.verify_source_path(fake_so)[0])
+    assert_true(pol_ok.verify_staged_signature(fake_so, fake_so)[0])
+
+    # Fail-closed when staged bytes are tampered (TOCTOU protection)
+    var tampered_so = hr_dir + "/plugin_v12c_tampered.so"
+    var bad_bytes = fake_bytes.copy()
+    bad_bytes[0] = UInt8(0xFF)
+    assert_true(write_file_durable(tampered_so, bad_bytes, sync=False))
+    assert_false(pol_ok.verify_staged_signature(fake_so, tampered_so)[0])
+
+    # HotReloadHost enforces trust policy fail-closed BEFORE dl_open
+    var hr_host = HotReloadHost()
+    hr_host.set_trust_policy(pol_wrong)
+    var w_hr = World()
+    var r_hr = Resources()
+    assert_false(hr_host.load_or_reload(fake_so, w_hr, r_hr))
+    assert_true(hr_host.last_error.find("trusted_roots") >= 0)
+
+    # Missing `.sig` rejected fail-closed by HotReloadHost
+    _ = remove_file(fake_sig)
+    hr_host.set_trust_policy(pol_ok)
+    assert_false(hr_host.load_or_reload(fake_so, w_hr, r_hr))
+    assert_true(hr_host.last_error.find("signature") >= 0 or hr_host.last_error.find(".sig") >= 0)
+    _ = remove_file(fake_so)
+    _ = remove_file(tampered_so)
+
+    # O(1) persistent entity-handle table in ModSandboxVm (no O(entities) rebuild per call)
+    var ps_mh = PodComponentSchema("ModHealth", 8, 4)
+    ps_mh.component_hash = ModHealth.COMPONENT_ID
+    assert_true(ps_mh.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(ps_mh.add_field(PodFieldDesc("bonus", POD_FIELD_INT, 4, 4)))
+    var vm_h = ModSandboxVm(ModManifest("handle-mod", "1.0.0", MOD_CAP_ECS_READ | MOD_CAP_ECS_WRITE, fuel_limit=100000))
+    vm_h.pod_schemas.append(ps_mh.copy())
+    vm_h.load_wasm(_build_wasm_read_f32_at_offset(0), allow_unsigned=True)
+    var w_mod = World()
+    var tid_mh = w_mod.register_component[ModHealth]()
+    var e1 = w_mod.spawn_empty()
+    var e2 = w_mod.spawn_empty()
+    _ = w_mod.insert[ModHealth](e1, ModHealth(Float32(50.0), Int32(0)))
+    _ = w_mod.insert[ModHealth](e2, ModHealth(Float32(75.0), Int32(0)))
+    assert_equal(vm_h.call_export_with_world("probe", w_mod, [tid_mh]), TRAP_NONE)
+    assert_equal(vm_h._handle_table_full_scans, 1)
+    var h1 = vm_h.lookup_entity_handle(e1)
+    var h2 = vm_h.lookup_entity_handle(e2)
+    assert_true(h1 > 0 and h2 > 0 and h1 != h2)
+    # Second & third calls must NOT re-scan the world O(entities)!
+    assert_equal(vm_h.call_export_with_world("probe", w_mod, [tid_mh]), TRAP_NONE)
+    assert_equal(vm_h.call_export_with_world("probe", w_mod, [tid_mh]), TRAP_NONE)
+    assert_equal(vm_h._handle_table_full_scans, 1)
+    assert_equal(vm_h.lookup_entity_handle(e1), h1)
+    assert_equal(vm_h.lookup_entity_handle(e2), h2)
+    # O(1) unregister + slot recycling on new entity registration
+    assert_true(vm_h.unregister_entity_handle(e1))
+    assert_equal(vm_h.lookup_entity_handle(e1), Int32(0))
+    var e3 = w_mod.spawn_empty()
+    var h3 = vm_h.register_entity_handle(e3)
+    assert_equal(h3, h1)  # recycled free slot O(1)
+
+    # 5. (#026 R8 regression fix, #024, #032) Frame-1 unconditional apply_audio, HudAccessibilityResource, SafeArea/VKB -> UiContext, ProfileTimeline
+    var gapp = EngineApp(AppConfig(title="v12c-rt", headless=True, worker_threads=0))
+    var gs = GameSettings("v12c-rt")
+    gs.master_volume = Float32(0.42)
+    gs.music_volume = Float32(0.25)
+    gs.subtitles = True
+    gs.caption_size = 27
+    gapp.insert_resource[GameSettings](gs^)
+    gapp.insert_resource[GameUiContextResource](GameUiContextResource())
+    add_game_plugins(gapp, GameRuntimeConfig(title="v12c-rt", width=320, height=240, headless=True))
+    assert_true(gapp.resources.has[HudAccessibilityResource]())
+    assert_true(gapp.resources.has[AudioServer]())
+
+    # Set SafeAreaInsets + VirtualKeyboardConfig + live HUD accessibility CVars before frame 1
+    ref cv = gapp.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    var h_hc = cv.register_bool("ui.high_contrast", True, CVAR_FLAG_ARCHIVE, "high contrast HUD")
+    var h_cb = cv.register_int("ui.colorblind_mode", COLORBLIND_TRITAN, 0, 3, CVAR_FLAG_ARCHIVE, "colorblind filter")
+    var h_hs = cv.register_float("ui.hud_scale", Float32(1.25), Float32(0.75), Float32(1.75), CVAR_FLAG_ARCHIVE, "HUD scale")
+    _ = cv.set_bool(h_hc, True)
+    _ = cv.set_int(h_cb, COLORBLIND_TRITAN)
+    _ = cv.set_float(h_hs, Float32(1.25))
+
+    ref pst = gapp.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0]
+    pst.safe_area_insets = SafeAreaInsets(Float32(44.0), Float32(34.0), Float32(16.0), Float32(16.0))
+    var vkb_cfg = VirtualKeyboardConfig()
+    vkb_cfg.visible = True
+    vkb_cfg.inset_height_px = Float32(120.0)
+    pst.virtual_keyboard = vkb_cfg
+
+    # Step frame 1: STAGE_STARTUP starts headless AudioServer, STAGE_PRE_UPDATE runs _run_cvar_runtime_sync
+    gapp.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].audio_settings_applied)
+
+    # Verify HudAccessibilityResource live sync
+    ref a11y = gapp.resources.get_ptr[HudAccessibilityResource]().value()[unsafe_offset=0].config
+    assert_true(a11y.subtitles_enabled)
+    assert_true(a11y.high_contrast)
+    assert_equal(a11y.colorblind_mode, COLORBLIND_TRITAN)
+    assert_true(abs(a11y.hud_scale - Float32(1.25)) < Float32(1e-3))
+    assert_true(abs(a11y.text_scale - Float32(1.5)) < Float32(1e-3))  # 27 / 18 = 1.5
+
+    # Verify SafeAreaInsets + VirtualKeyboardConfig forwarded into UiContext (#032)
+    ref ui_ctx = gapp.resources.get_ptr_mut[GameUiContextResource]().value()[unsafe_offset=0].ui
+    ui_ctx.screen_w = Float32(640.0)
+    ui_ctx.screen_h = Float32(480.0)
+    assert_true(abs(ui_ctx.safe_area.top - Float32(44.0)) < Float32(1e-3))
+    assert_true(ui_ctx.virtual_keyboard.visible)
+    assert_true(abs(ui_ctx.virtual_keyboard.inset_height_px - Float32(120.0)) < Float32(1e-3))
+    var usable = ui_ctx.effective_usable_rect()
+    # usable height = 480 - 44 (top) - 34 (bottom) - (120 - 34) (keyboard above bottom) = 316
+    assert_true(abs(usable.h - Float32(316.0)) < Float32(1.0))
+
+    # Also verify direct sync_ui_context_insets helper updates UiContext immediately
+    var st_snap = GamePresentStateResource()
+    st_snap.safe_area_insets = SafeAreaInsets(Float32(20.0), Float32(10.0), Float32(0.0), Float32(0.0))
+    sync_ui_context_insets(st_snap, ui_ctx)
+    assert_true(abs(ui_ctx.safe_area.top - Float32(20.0)) < Float32(1e-3))
+
+    # Verify attach_renderer_profile_timeline cleanly handles CPU or Vulkan renderer (#024)
+    var attached_pt = attach_renderer_profile_timeline(gapp)
+    assert_equal(attached_pt, gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].profile_timeline_attached)
+    gapp.shutdown()
+
+    print("  [PASS] (13) v12-C: zero-alloc ECS for_each1/2/3, FlintHeap Tier-2 tags+aligned+cutover, SchemaRegistry TLV, HotReloadTrustPolicy+Ed25519+O(1) ModSandboxVm handles, Frame-1 audio+HudAccessibility+SafeArea/VKB->UiContext")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -3286,4 +3586,5 @@ def main() raises:
     test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin()
     test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox()
     test_pillar12_v11c_ecs_heap_schema_crash_modhost()
+    test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")
