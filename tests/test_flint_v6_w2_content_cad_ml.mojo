@@ -102,7 +102,9 @@ from flint.assets.ktx2 import (
 )
 from flint.assets.meshlet import (
     PACKED_VERTEX_BYTES,
-    build_packed_meshlets,
+    clusterize_triangles,
+    pack_clusterized_meshlets,
+    weld_positions,
     unpack_packed_meshlet_positions,
 )
 from flint.assets.sfm_io import (
@@ -604,7 +606,11 @@ def test_pillar3_uv_retopo_ktx2_meshopt_meshlets_qa() raises:
     assert_equal(t_smps[0].mag_filter, 9728)
 
     # 5. Adjacency-seeded <=64v/124t packed meshlets (`3 B/tri` uint8 + `12 B/vert` quantized) + LZ4
-    var pml = build_packed_meshlets(uv_res.mesh)
+    var welded_pml = weld_positions(uv_res.mesh)
+    var vstamp_pml = List[Int](length=uv_res.mesh.vertex_count(), fill=0)
+    var sbase_pml = 0
+    var pml_clusters = clusterize_triangles(uv_res.mesh, welded_pml[0], welded_pml[1], uv_res.mesh.indices, vstamp_pml, sbase_pml)
+    var pml = pack_clusterized_meshlets(uv_res.mesh, pml_clusters)
     assert_true(len(pml.meshlets) >= 1)
     for mi in range(len(pml.meshlets)):
         assert_true(pml.meshlets[mi].vertex_count <= 64)

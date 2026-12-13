@@ -716,7 +716,7 @@ def _sys_nav_crowd_step(
                     except:
                         pass
                 for ci in range(len(cache_set.caches)):
-                    _ = cache_set.caches[ci].notify_sdf_edit_bounds(ev.world_min, ev.world_max)
+                    _ = cache_set.caches[ci].notify_sdf_edit_bounds(ev.bounds_min, ev.bounds_max)
                 dq.total_nav_invalidations += 1
             dq.nav_dirty_bounds.clear()
         if cache_set.dirty_tile_count() > 0:

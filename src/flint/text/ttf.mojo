@@ -2771,37 +2771,41 @@ struct TrueTypeFont(Copyable, Movable):
         var lookup_list = gpos + self.u16(gpos + 8)
         if script_list + 2 > gpos_end or feature_list + 2 > gpos_end or lookup_list + 2 > gpos_end:
             return out^
-        var script_off = self._resolve_script_offset(gpos_end, script_list, script_tag)
-        if script_off < 0 or script_off + 4 > gpos_end:
-            return out^
-        var lang_off = -1
-        var lang_count = min(self.u16(script_off + 2), (gpos_end - script_off - 4) // 6)
-        if lang_tag.byte_length() == 4:
-            var want_lang = tag_value(lang_tag)
-            for i in range(lang_count):
-                var lrec = script_off + 4 + i * 6
-                if self.u32(lrec) == want_lang:
-                    lang_off = script_off + self.u16(lrec + 4)
-                    break
-        if lang_off < 0:
-            var def_off = self.u16(script_off)
-            if def_off != 0:
-                lang_off = script_off + def_off
-            elif lang_count > 0:
-                lang_off = script_off + self.u16(script_off + 4 + 4)
-        if lang_off < 0 or lang_off + 6 > gpos_end:
-            return out^
         var feat_count = min(self.u16(feature_list), (gpos_end - feature_list - 2) // 6)
         var lookup_count = min(self.u16(lookup_list), (gpos_end - lookup_list - 2) // 2)
         var f_indices = List[Int]()
-        var req_idx = self.u16(lang_off + 2)
-        if req_idx != 0xFFFF and req_idx < feat_count:
-            f_indices.append(req_idx)
-        var lang_fc = min(self.u16(lang_off + 4), (gpos_end - lang_off - 6) // 2)
-        for i in range(lang_fc):
-            var fi = self.u16(lang_off + 6 + i * 2)
-            if fi < feat_count:
+        var script_off = self._resolve_script_offset(gpos_end, script_list, script_tag)
+        if script_off >= 0 and script_off + 4 <= gpos_end:
+            var lang_off = -1
+            var lang_count = min(self.u16(script_off + 2), (gpos_end - script_off - 4) // 6)
+            if lang_tag.byte_length() == 4:
+                var want_lang = tag_value(lang_tag)
+                for i in range(lang_count):
+                    var lrec = script_off + 4 + i * 6
+                    if self.u32(lrec) == want_lang:
+                        lang_off = script_off + self.u16(lrec + 4)
+                        break
+            if lang_off < 0:
+                var def_off = self.u16(script_off)
+                if def_off != 0:
+                    lang_off = script_off + def_off
+                elif lang_count > 0:
+                    lang_off = script_off + self.u16(script_off + 4 + 4)
+            if lang_off >= 0 and lang_off + 6 <= gpos_end:
+                var req_idx = self.u16(lang_off + 2)
+                if req_idx != 0xFFFF and req_idx < feat_count:
+                    f_indices.append(req_idx)
+                var lang_fc = min(self.u16(lang_off + 4), (gpos_end - lang_off - 6) // 2)
+                for i in range(lang_fc):
+                    var fi = self.u16(lang_off + 6 + i * 2)
+                    if fi < feat_count:
+                        f_indices.append(fi)
+        elif self.u16(script_list) == 0:
+            # Minimal GPOS tables with an empty ScriptList still expose FeatureList records directly.
+            for fi in range(feat_count):
                 f_indices.append(fi)
+        if len(f_indices) == 0:
+            return out^
         var seen = Dict[Int, Int]()
         var lookup_ids = List[Int]()
         for fi in f_indices:

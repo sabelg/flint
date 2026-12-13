@@ -962,7 +962,7 @@ struct ParkourSolver(SerializableComponent):
                                 var cur_up = target_surf.dot(up)
                                 var next_end = target_surf + new_tan * rem_dist + up * (end_up - cur_up)
                                 self.end_pos = next_end
-                                self.mid_pos = (cur_pos + next_end) * Float32(0.5) + up * (Float32(0.15) * rem_t)
+                                self.apex_pos = (cur_pos + next_end) * Float32(0.5) + up * (Float32(0.15) * rem_t)
                 self.hand_target_l = cont_hit.point
                 self.hand_target_r = cont_hit.point
                 self.foot_target = cont_hit.point - up * Float32(0.45)
