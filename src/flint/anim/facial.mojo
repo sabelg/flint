@@ -33,7 +33,8 @@ from flint.ecs.world import (
     World,
     comp_hash64,
 )
-from flint.ml.audio2face import A2fClip, Audio2Face, morph_name_matches
+from flint.anim.facial_clip import A2fClip, morph_name_matches
+from flint.anim.facial_stream import A2fEntityStreamState, FacialStreamModel
 from flint.scene.transform_hierarchy import SerializableComponent
 
 comptime ARKIT_BLENDSHAPE_COUNT: Int = 52
@@ -982,99 +983,14 @@ def _resample_pcm_to_16k(samples: List[Float32], sample_rate: Int) -> List[Float
     return out^
 
 
-struct A2fEntityStreamState(Copyable, Movable):
-    """Per-entity isolated `Audio2Face` streaming state (audio ring, dual-EMA filters,
-    BVLS temporal priors, and live saccade clock) so concurrent speakers never cross-contaminate."""
-    var su1: List[Float32]
-    var su2: List[Float32]
-    var sl1: List[Float32]
-    var sl2: List[Float32]
-    var started: Bool
-    var live: Float32
-    var sbuf: List[Float32]
-    var sbase: Int
-    var snext: Int
-    var skin_prev: List[Float32]
-    var tongue_prev: List[Float32]
-    var frames_inferred: Int
-    var total_samples_pushed: Int
+def _infer_facial_stream[M: FacialStreamModel](
+    mut models: Resources, mut state: A2fEntityStreamState, pcm: List[Float32], finish: Bool
+) raises -> A2fClip:
+    return models.get_ptr_mut[M]().value()[].infer(state, pcm, finish)
 
-    def __init__(out self, skin_k: Int = 0, tongue_k: Int = 0):
-        self.su1 = List[Float32]()
-        self.su2 = List[Float32]()
-        self.sl1 = List[Float32]()
-        self.sl2 = List[Float32]()
-        self.started = False
-        self.live = Float32(0.0)
-        self.sbuf = List[Float32]()
-        self.sbase = 0
-        self.snext = 0
-        self.skin_prev = List[Float32](length=max(0, skin_k), fill=Float32(0.0))
-        self.tongue_prev = List[Float32](length=max(0, tongue_k), fill=Float32(0.0))
-        self.frames_inferred = 0
-        self.total_samples_pushed = 0
 
-    def __init__(out self, *, copy: Self):
-        self.su1 = copy.su1.copy()
-        self.su2 = copy.su2.copy()
-        self.sl1 = copy.sl1.copy()
-        self.sl2 = copy.sl2.copy()
-        self.started = copy.started
-        self.live = copy.live
-        self.sbuf = copy.sbuf.copy()
-        self.sbase = copy.sbase
-        self.snext = copy.snext
-        self.skin_prev = copy.skin_prev.copy()
-        self.tongue_prev = copy.tongue_prev.copy()
-        self.frames_inferred = copy.frames_inferred
-        self.total_samples_pushed = copy.total_samples_pushed
-
-    def reset(mut self, skin_k: Int = 0, tongue_k: Int = 0):
-        self.su1.clear()
-        self.su2.clear()
-        self.sl1.clear()
-        self.sl2.clear()
-        self.started = False
-        self.live = Float32(0.0)
-        self.sbuf.clear()
-        self.sbase = 0
-        self.snext = 0
-        self.skin_prev = List[Float32](length=max(0, skin_k), fill=Float32(0.0))
-        self.tongue_prev = List[Float32](length=max(0, tongue_k), fill=Float32(0.0))
-        self.frames_inferred = 0
-        self.total_samples_pushed = 0
-
-    def load_into(self, mut model: Audio2Face):
-        model.su1 = self.su1.copy()
-        model.su2 = self.su2.copy()
-        model.sl1 = self.sl1.copy()
-        model.sl2 = self.sl2.copy()
-        model.started = self.started
-        model.live = self.live
-        model.sbuf = self.sbuf.copy()
-        model.sbase = self.sbase
-        model.snext = self.snext
-        if len(self.skin_prev) == model.skin.k:
-            model.skin.prev = self.skin_prev.copy()
-        else:
-            model.skin.reset()
-        if len(self.tongue_prev) == model.tongue.k:
-            model.tongue.prev = self.tongue_prev.copy()
-        else:
-            model.tongue.reset()
-
-    def save_from(mut self, model: Audio2Face):
-        self.su1 = model.su1.copy()
-        self.su2 = model.su2.copy()
-        self.sl1 = model.sl1.copy()
-        self.sl2 = model.sl2.copy()
-        self.started = model.started
-        self.live = model.live
-        self.sbuf = model.sbuf.copy()
-        self.sbase = model.sbase
-        self.snext = model.snext
-        self.skin_prev = model.skin.prev.copy()
-        self.tongue_prev = model.tongue.prev.copy()
+def _reset_facial_stream[M: FacialStreamModel](mut models: Resources):
+    models.get_ptr_mut[M]().value()[].stream_reset()
 
 
 struct Audio2FaceResource(Resource, Movable):
@@ -1082,7 +998,11 @@ struct Audio2FaceResource(Resource, Movable):
     with per-entity isolated streaming buffers and temporal filter state."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.anim.Audio2FaceResource")
 
-    var model: Audio2Face
+    var _models: Resources
+    var _infer: Optional[def(mut Resources, mut A2fEntityStreamState, List[Float32], Bool) thin raises -> A2fClip]
+    var _reset_model: Optional[def(mut Resources) thin -> None]
+    var _skin_count: Int
+    var _tongue_count: Int
     var loaded: Bool
     var model_dir: String
     var skin_to_arkit: List[Int]
@@ -1090,7 +1010,11 @@ struct Audio2FaceResource(Resource, Movable):
     var entity_streams: Dict[UInt64, A2fEntityStreamState]
 
     def __init__(out self):
-        self.model = Audio2Face()
+        self._models = Resources()
+        self._infer = None
+        self._reset_model = None
+        self._skin_count = 0
+        self._tongue_count = 0
         self.loaded = False
         self.model_dir = String()
         self.skin_to_arkit = List[Int]()
@@ -1098,31 +1022,37 @@ struct Audio2FaceResource(Resource, Movable):
         self.entity_streams = Dict[UInt64, A2fEntityStreamState]()
 
     @staticmethod
-    def load(
+    def load[M: FacialStreamModel](
         dir: String, gpu: Bool = True, fps: Int = 30, batch: Int = 32
     ) raises -> Self:
         var res = Self()
-        res.attach(Audio2Face.load(dir, gpu=gpu, fps=fps, batch=batch))
+        res.attach(M.load(dir, gpu=gpu, fps=fps, batch=batch))
         return res^
 
-    def attach(mut self, var a2f: Audio2Face):
-        self.model_dir = a2f.dir
-        self.skin_to_arkit = _build_a2f_skin_map(a2f.skin.names)
-        self.model = a2f^
+    def attach[M: FacialStreamModel](mut self, var a2f: M):
+        var info = a2f.stream_info()
+        self.model_dir = info[0]
+        self.skin_to_arkit = _build_a2f_skin_map(info[1])
+        self._skin_count = info[2]
+        self._tongue_count = info[3]
+        self._models = Resources()
+        self._models.insert[M](a2f^)
+        self._infer = _infer_facial_stream[M]
+        self._reset_model = _reset_facial_stream[M]
         self.loaded = True
         self.frames_inferred = 0
         self.entity_streams.clear()
 
     def reset(mut self):
         if self.loaded:
-            self.model.stream_reset()
+            self._reset_model.value()(self._models)
         self.entity_streams.clear()
 
     def reset_entity(mut self, entity_bits: UInt64):
         """Resets isolated streaming state for a single entity without disturbing other speakers."""
         if entity_bits in self.entity_streams:
             try:
-                self.entity_streams[entity_bits].reset(self.model.skin.k, self.model.tongue.k)
+                self.entity_streams[entity_bits].reset(self._skin_count, self._tongue_count)
             except:
                 pass
 
@@ -1155,7 +1085,7 @@ struct Audio2FaceResource(Resource, Movable):
             return A2fClip()
         var pcm16 = _resample_pcm_to_16k(samples, sample_rate)
         if not (entity_bits in self.entity_streams):
-            self.entity_streams[entity_bits] = A2fEntityStreamState(self.model.skin.k, self.model.tongue.k)
+            self.entity_streams[entity_bits] = A2fEntityStreamState(self._skin_count, self._tongue_count)
         var st = self.entity_streams[entity_bits].copy()
         st.total_samples_pushed += len(pcm16)
         if not self.loaded:
@@ -1170,9 +1100,7 @@ struct Audio2FaceResource(Resource, Movable):
                 st.sbase += drop
             self.entity_streams[entity_bits] = st^
             return A2fClip()
-        st.load_into(self.model)
-        var clip = self.model.stream_push(pcm16)
-        st.save_from(self.model)
+        var clip = self._infer.value()(self._models, st, pcm16, False)
         st.frames_inferred += clip.frames
         self.frames_inferred += clip.frames
         self.entity_streams[entity_bits] = st^
@@ -1183,9 +1111,7 @@ struct Audio2FaceResource(Resource, Movable):
         if not self.loaded or not (entity_bits in self.entity_streams):
             return A2fClip()
         var st = self.entity_streams[entity_bits].copy()
-        st.load_into(self.model)
-        var clip = self.model.stream_finish()
-        st.save_from(self.model)
+        var clip = self._infer.value()(self._models, st, List[Float32](), True)
         st.frames_inferred += clip.frames
         self.frames_inferred += clip.frames
         self.entity_streams[entity_bits] = st^

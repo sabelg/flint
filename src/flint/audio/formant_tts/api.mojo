@@ -8,7 +8,7 @@
 Rendering is deterministic: the noise and voice RNGs are seeded from the phoneme string and the
 preset id, and nothing reads the clock.
 """
-from flint.ml.phonemize import G2P, G2PResult
+from flint.text.phonemize import G2P, G2PResult
 from flint.text.utf8 import decode_utf8
 from flint.audio.formant_tts.phonemes import PhonemeDef, Locus, build_phoneme_table, build_locus_table
 from flint.audio.formant_tts.synth import KlattSynth, KlattTrack, KLATT_SR

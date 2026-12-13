@@ -1000,9 +1000,9 @@ class WasmBackend:
             raise ValueError(self.take_message(message))
 
 
-def create_wasm_backend(mojo=None, *, simd128: bool = False, atomics: bool = False):
+def create_wasm_backend(mojo=None, *, simd128: bool = False, atomics: bool = False, target=None):
     """Select Mojo object emission or the x32 LLVM lowering backend."""
-    if os.environ.get("FLINT_MOJO_WASM_TARGET") == "direct":
+    if (target or os.environ.get("FLINT_MOJO_WASM_TARGET")) == "direct":
         return DirectMojoBackend(simd128, atomics)
     llc = _resolve_pinned_tool("FLINT_WASM_LLC", ("llc",), mojo=mojo, fallback_path=False)
     if llc is not None:
@@ -1101,9 +1101,39 @@ def _runtime_object(mojo, backend, work, source, name, exports, *, callback=Fals
     return obj
 
 
-def compile_callback(mojo, source, destination, *, simd128: bool = False):
+def direct_sdk_compiler():
+    configured = os.environ.get("FLINT_WASM32_MOJO")
+    candidates = [Path(configured).expanduser()] if configured else [
+        ROOT / "build/wasm32-sdk/mojo", Path.home() / ".local/flint-wasm32/bin/mojo",
+    ]
+    return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+
+
+def compile_callback(mojo, source, destination, *, simd128=False, target=None):
+    """Prefer the installed SDK. Forced backend selections never switch compilers."""
+    policy = target or os.environ.get("FLINT_MOJO_WASM_TARGET") or "auto"
+    if policy not in ("auto", "pinned", "direct"):
+        raise ValueError(f"Unknown callback target {policy!r}. Choose auto, direct or pinned.")
+    if policy == "auto":
+        sdk = direct_sdk_compiler()
+        if sdk is not None:
+            try:
+                _compile_callback(sdk, source, destination, simd128, "direct")
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                print(f"[Flint Web Runtime] Direct compilation failed ({error}). Retrying with pinned Mojo.", file=sys.stderr)
+            else:
+                print("[Flint Web Runtime] Callback backend: direct", file=sys.stderr)
+                return
+        else:
+            print("[Flint Web Runtime] Direct SDK unavailable. Using pinned Mojo.", file=sys.stderr)
+        policy = "pinned"
+    _compile_callback(mojo, source, destination, simd128, policy)
+    print(f"[Flint Web Runtime] Callback backend: {policy}", file=sys.stderr)
+
+
+def _compile_callback(mojo, source, destination, simd128, target):
     source = source.resolve(strict=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, target=target)
     linker_cmd = resolve_wasm_linker(mojo)
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
@@ -1499,8 +1529,12 @@ if __name__ == "__main__":
     parser.add_argument("mojo")
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
-    parser.add_argument("--direct-wasm32", action="store_true", help="Compile with the direct wasm32 SDK.")
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--pinned-wasm32", action="store_true", help="Use the pinned x32 LLVM callback exporter.")
+    targets.add_argument("--direct-wasm32", action="store_true", help="Compile with the direct wasm32 SDK.")
     args = parser.parse_args()
+    if args.pinned_wasm32 and (args.mode != "sketch" or args.unified_world_pcg):
+        parser.error("--pinned-wasm32 selects the sketch callback backend")
     if args.direct_wasm32:
         os.environ["FLINT_MOJO_WASM_TARGET"] = "direct"
     try:
@@ -1530,7 +1564,8 @@ if __name__ == "__main__":
                 link_arena=args.import_memory,
             )
         else:
-            compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128)
+            compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128,
+                             target="pinned" if args.pinned_wasm32 else None)
         if args.worker:
             manifest = build_worker_manifest(
                 {args.mode: args.destination.name},

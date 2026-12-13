@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           fetch-depth: 0
-      - name: Check the producer used the same branch, SDK and sketch sources
+      - name: Check the producer used the same branch and SDK inputs
         env:
           GH_TOKEN: ${{ github.token }}
           PRODUCER: ${{ inputs.package_run }}
@@ -51,10 +51,10 @@ jobs:
             select(.head_repository.full_name == $repo and .head_branch == $branch
               and .path == ".github/workflows/wasm32-sdk.yml" and (.event == "push" or .event == "workflow_dispatch"))
             | .head_sha' "$RUNNER_TEMP/producer.json")
-          git diff --exit-code "$sha" HEAD -- src tools examples pixi.lock docs/research/mojo-wasm/upstream-wasm32.patch
+          git diff --exit-code "$sha" HEAD -- tools/setup_wasm32.py tools/wasm32_sdk.py \
+            docs/research/mojo-wasm/upstream-wasm32.patch docs/research/mojo-wasm/direct_probe.mojo
 
   scene:
-    if: ${{ inputs.package_run == '' }}
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -108,7 +108,7 @@ jobs:
 
   verify:
     needs: [package, scene, check-producer]
-    if: ${{ !cancelled() && (needs.scene.result == 'success' || needs.check-producer.result == 'success') }}
+    if: ${{ !cancelled() && needs.scene.result == 'success' && (needs.package.result == 'success' || needs.check-producer.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
@@ -131,7 +131,7 @@ jobs:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
           github-token: ${{ github.token }}
-          run-id: ${{ inputs.package_run || github.run_id }}
+          run-id: ${{ github.run_id }}
           name: plate-gate-scene
           path: captured
       - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659

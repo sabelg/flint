@@ -35,7 +35,7 @@ from flint.assets.glb_native import parse_native_glb
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.math import Quat, Vec3
-from flint.ml.unirig import UrSkeleton
+from flint.anim.ur_skeleton import UrSkeleton
 from flint.platform.os import read_bytes
 from flint.physics.poly_inertia import compute_brep_inertia
 from flint.physics.rca_ccd import (

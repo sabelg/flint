@@ -2834,6 +2834,7 @@ def publish_project(
     audio_wasm: Optional[Path] = None,
     world_wasm: Optional[Path] = None,
     direct_wasm32: bool = False,
+    pinned_wasm32: bool = False,
     custom_wgsl: Optional[Path] = None,
     room: str = "",
     relay: str = "",
@@ -2850,8 +2851,11 @@ def publish_project(
     """Generates validated multi-target publish artifacts & manifests."""
     if target not in PUBLISH_TARGETS:
         raise ValueError(f"Unknown publish target '{target}'. Expected one of: {', '.join(PUBLISH_TARGETS)}")
-    if direct_wasm32 and (target not in ("web", "pwa") or scene_bin is not None):
-        raise ValueError("--direct-wasm32 requires a web sketch source with a callback")
+    if direct_wasm32 and pinned_wasm32:
+        raise ValueError("Choose one callback compiler")
+    backend_flag = "--direct-wasm32" if direct_wasm32 else "--pinned-wasm32" if pinned_wasm32 else ""
+    if backend_flag and (target not in ("web", "pwa") or scene_bin is not None):
+        raise ValueError(f"{backend_flag} requires a web sketch source with a callback")
     proj = project_dir.resolve()
     toml = _parse_simple_toml(proj / "flint.toml")
     proj_sec = toml.get("project", {})
@@ -2941,8 +2945,8 @@ def publish_project(
                     "--out",
                     str(entry_html),
                 ]
-                if direct_wasm32:
-                    sketch_cmd.append("--direct-wasm32")
+                if backend_flag:
+                    sketch_cmd.append(backend_flag)
                 beh = resolved_entry.parent / "behavior.mojo"
                 if beh.is_file():
                     sketch_cmd.extend(["--web-runtime", str(beh)])
@@ -2957,13 +2961,16 @@ def publish_project(
                             if detail
                             else f"flint sketch web build failed (exit {res.returncode}): {' '.join(sketch_cmd)}"
                         )
+                    for line in (res.stderr or "").splitlines():
+                        if line.startswith("[Flint Web Runtime]"):
+                            print(line, file=sys.stderr)
                     if not entry_html.is_file():
                         raise RuntimeError(
                             f"flint sketch web build succeeded (exit 0) but did not produce {entry_html}"
                         )
                     artifacts.append(str(entry_html))
-            elif direct_wasm32:
-                raise ValueError("--direct-wasm32 requires a Stage3D sketch source with a callback")
+            elif backend_flag:
+                raise ValueError(f"{backend_flag} requires a Stage3D sketch source with a callback")
             elif not entry_html.is_file() and not dry_run:
                 # Non-Stage3D projects without a pre-baked scene.bin get a minimal WebGPU/WebGL2 Scene v7 preview bundle.
                 minimal_v7 = bytearray()
@@ -4249,7 +4256,9 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     p.add_argument("--og-url", default="", help="For web: canonical OpenGraph URL.")
     p.add_argument("--ghost", default="", help="For web: optional .flrp file or #ghost= token for embed snippet.")
     p.add_argument("--audio-wasm", type=Path, default=None, help="For web: optional compiled wasm32 AudioWorklet .wasm module.")
-    p.add_argument("--direct-wasm32", action="store_true", help="Compile the sketch callback with the direct wasm32 SDK.")
+    backend = p.add_mutually_exclusive_group()
+    backend.add_argument("--pinned-wasm32", action="store_true", help="Force the pinned Mojo/LLVM callback compiler.")
+    backend.add_argument("--direct-wasm32", action="store_true", help="Compile the sketch callback with the direct wasm32 SDK.")
     p.add_argument("--world-wasm", type=Path, default=None, help="For web: optional compiled wasm32 6-DOF WorldRuntime .wasm module.")
     p.add_argument("--custom-wgsl", type=Path, default=None, help="For web: optional WGSL custom surface shader snippet.")
     p.add_argument("--room", default="", help="For web: optional 6-char crossplay room code.")
@@ -4283,7 +4292,7 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             ghost=args.ghost,
             audio_wasm=args.audio_wasm,
             world_wasm=args.world_wasm,
-            direct_wasm32=args.direct_wasm32,
+            direct_wasm32=args.direct_wasm32, pinned_wasm32=args.pinned_wasm32,
             custom_wgsl=args.custom_wgsl,
             room=args.room,
             relay=args.relay,

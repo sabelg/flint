@@ -16,6 +16,7 @@ and stay outside the repository.
 
 from std.math import exp, log, sqrt
 from flint.ml.tensor import Tensor, fptr_at
+from flint.anim.ur_skeleton import UR_CLS_NONE, UrSkeleton, UrVec3
 from flint.ml.opt import OptDecoder
 
 comptime UR_DISCRETE: Int = 256
@@ -26,7 +27,6 @@ comptime UR_PAD: Int = 259
 comptime UR_SPRING: Int = 260
 comptime UR_PART_BODY: Int = 261
 comptime UR_PART_HAND: Int = 262
-comptime UR_CLS_NONE: Int = 263
 comptime UR_CLS_VROID: Int = 264
 comptime UR_CLS_MIXAMO: Int = 265
 comptime UR_CLS_ARTICULATION: Int = 266
@@ -118,57 +118,6 @@ def allowed_tokens(state: Int) -> List[Bool]:
 def undiscretize(t: Int) -> Float32:
     """Token -> coordinate in [-1, 1] (bin centre)."""
     return (Float32(t) + 0.5) / Float32(UR_DISCRETE) * 2.0 - 1.0
-
-
-@fieldwise_init
-struct UrVec3(Copyable, Movable, ImplicitlyCopyable):
-    var x: Float32
-    var y: Float32
-    var z: Float32
-
-    def __add__(self, o: UrVec3) -> UrVec3:
-        return UrVec3(self.x + o.x, self.y + o.y, self.z + o.z)
-
-    def __sub__(self, o: UrVec3) -> UrVec3:
-        return UrVec3(self.x - o.x, self.y - o.y, self.z - o.z)
-
-    def __mul__(self, s: Float32) -> UrVec3:
-        return UrVec3(self.x * s, self.y * s, self.z * s)
-
-    def dot(self, o: UrVec3) -> Float32:
-        return self.x * o.x + self.y * o.y + self.z * o.z
-
-    def length(self) -> Float32:
-        return sqrt(self.dot(self))
-
-
-struct UrSkeleton(Copyable, Movable):
-    """Joints (bone heads), tails and parents (-1 for the root), in the space they were made in."""
-    var joints: List[UrVec3]
-    var tails: List[UrVec3]
-    var parents: List[Int]
-    var names: List[String]
-    var cls: Int
-    var tokens: List[Int]
-
-    def __init__(out self):
-        self.joints = List[UrVec3]()
-        self.tails = List[UrVec3]()
-        self.parents = List[Int]()
-        self.names = List[String]()
-        self.cls = UR_CLS_NONE
-        self.tokens = List[Int]()
-
-    def num_bones(self) -> Int:
-        return len(self.joints)
-
-    def transformed(self, center: UrVec3, scale: Float32) -> UrSkeleton:
-        """p * scale + center for every joint and tail (undoes the [-1, 1] normalisation)."""
-        var s = self.copy()
-        for i in range(len(s.joints)):
-            s.joints[i] = s.joints[i] * scale + center
-            s.tails[i] = s.tails[i] * scale + center
-        return s^
 
 
 def make_skeleton(joints: List[UrVec3], p_joints: List[UrVec3], tails_in: List[Int], tails_pos: List[UrVec3],

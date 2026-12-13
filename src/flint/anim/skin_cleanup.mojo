@@ -7,7 +7,7 @@ slung on the back gets arm, spine and head weights and streaks when the characte
 passes fix that, all on the welded mesh (vertices on UV seams merged):
 
   1. `geodesic_cleanup`: a bone keeps weight only on vertices it reaches through the body.
-     Distances run over mesh edges and interior voxels (`flint.ml.unirig_skin.voxel_geodesic`);
+     Distances run over mesh edges and interior voxels (`flint.anim.voxel_geodesic.voxel_geodesic`);
      a weight is zeroed where the voxel-geodesic distance from the bone (its head, middle and
      tail) exceeds `geodesic_k` x the straight-line distance to the same points (+ a slack). Then a few uniform Laplacian
      smoothing steps (vertices with a dominant weight > `lock` stay put).
@@ -37,7 +37,7 @@ from std.time import perf_counter_ns
 from flint.core.math import Vec3
 from flint.core.jobs import JobPool, default_worker_count
 from flint.physics.bvh import Bvh8MeshCollider
-from flint.ml.unirig_skin import voxel_geodesic
+from flint.anim.voxel_geodesic import voxel_geodesic
 
 comptime _BIG: Float64 = 1.0e300
 

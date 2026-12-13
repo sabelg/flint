@@ -56,7 +56,7 @@ from flint.audio.formant_tts.voices import formant_voice, FV_DEFAULT
 from flint.audio.server import AudioServer, SoundHandle, BUS_VOICE
 from flint.core.serial import fnv64
 from flint.ml.kokoro import KokoroTTS, KOKORO_SAMPLE_RATE, KOKORO_STYLE_DIM
-from flint.ml.phonemize import G2P
+from flint.text.phonemize import G2P
 
 comptime SPEECH_OUT_RATE: Int = 48000
 comptime SPEECH_OUT_SR_F: Float32 = 48000.0
