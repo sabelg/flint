@@ -1284,6 +1284,13 @@ struct CommandRecorder(Movable):
     var fn_pipeline_barrier2: Int
     var fn_copy_buffer: Int
     var fn_cmd_fill_buffer: Int
+    var fn_cmd_draw: Int
+    var fn_cmd_draw_indexed: Int
+    var fn_cmd_bind_index_buffer: Int
+    var fn_cmd_bind_vertex_buffers: Int
+    var fn_cmd_set_viewport: Int
+    var fn_cmd_set_scissor: Int
+    var fn_reset_command_pool: Int
     var fn_begin_rendering: Int
     var fn_end_rendering: Int
     var fn_draw_indexed_indirect: Int
@@ -1317,6 +1324,13 @@ struct CommandRecorder(Movable):
         self.fn_pipeline_barrier2 = 0
         self.fn_copy_buffer = 0
         self.fn_cmd_fill_buffer = 0
+        self.fn_cmd_draw = 0
+        self.fn_cmd_draw_indexed = 0
+        self.fn_cmd_bind_index_buffer = 0
+        self.fn_cmd_bind_vertex_buffers = 0
+        self.fn_cmd_set_viewport = 0
+        self.fn_cmd_set_scissor = 0
+        self.fn_reset_command_pool = 0
         self.fn_begin_rendering = 0
         self.fn_end_rendering = 0
         self.fn_draw_indexed_indirect = 0
@@ -1344,6 +1358,13 @@ struct CommandRecorder(Movable):
         self.fn_pipeline_barrier2 = existing.fn_pipeline_barrier2
         self.fn_copy_buffer = existing.fn_copy_buffer
         self.fn_cmd_fill_buffer = existing.fn_cmd_fill_buffer
+        self.fn_cmd_draw = existing.fn_cmd_draw
+        self.fn_cmd_draw_indexed = existing.fn_cmd_draw_indexed
+        self.fn_cmd_bind_index_buffer = existing.fn_cmd_bind_index_buffer
+        self.fn_cmd_bind_vertex_buffers = existing.fn_cmd_bind_vertex_buffers
+        self.fn_cmd_set_viewport = existing.fn_cmd_set_viewport
+        self.fn_cmd_set_scissor = existing.fn_cmd_set_scissor
+        self.fn_reset_command_pool = existing.fn_reset_command_pool
         self.fn_begin_rendering = existing.fn_begin_rendering
         self.fn_end_rendering = existing.fn_end_rendering
         self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
@@ -1767,6 +1788,13 @@ struct VulkanGpu(Movable):
     var fn_dispatch_indirect: Int
     var fn_copy_buffer: Int
     var fn_cmd_fill_buffer: Int
+    var fn_cmd_draw: Int
+    var fn_cmd_draw_indexed: Int
+    var fn_cmd_bind_index_buffer: Int
+    var fn_cmd_bind_vertex_buffers: Int
+    var fn_cmd_set_viewport: Int
+    var fn_cmd_set_scissor: Int
+    var fn_reset_command_pool: Int
     var fn_begin_rendering: Int
     var fn_end_rendering: Int
     var fn_draw_indexed_indirect: Int
@@ -1932,6 +1960,13 @@ struct VulkanGpu(Movable):
         self.fn_dispatch_indirect = 0
         self.fn_copy_buffer = 0
         self.fn_cmd_fill_buffer = 0
+        self.fn_cmd_draw = 0
+        self.fn_cmd_draw_indexed = 0
+        self.fn_cmd_bind_index_buffer = 0
+        self.fn_cmd_bind_vertex_buffers = 0
+        self.fn_cmd_set_viewport = 0
+        self.fn_cmd_set_scissor = 0
+        self.fn_reset_command_pool = 0
         self.fn_begin_rendering = 0
         self.fn_end_rendering = 0
         self.fn_draw_indexed_indirect = 0
@@ -2062,6 +2097,13 @@ struct VulkanGpu(Movable):
         self.fn_dispatch_indirect = existing.fn_dispatch_indirect
         self.fn_copy_buffer = existing.fn_copy_buffer
         self.fn_cmd_fill_buffer = existing.fn_cmd_fill_buffer
+        self.fn_cmd_draw = existing.fn_cmd_draw
+        self.fn_cmd_draw_indexed = existing.fn_cmd_draw_indexed
+        self.fn_cmd_bind_index_buffer = existing.fn_cmd_bind_index_buffer
+        self.fn_cmd_bind_vertex_buffers = existing.fn_cmd_bind_vertex_buffers
+        self.fn_cmd_set_viewport = existing.fn_cmd_set_viewport
+        self.fn_cmd_set_scissor = existing.fn_cmd_set_scissor
+        self.fn_reset_command_pool = existing.fn_reset_command_pool
         self.fn_begin_rendering = existing.fn_begin_rendering
         self.fn_end_rendering = existing.fn_end_rendering
         self.fn_draw_indexed_indirect = existing.fn_draw_indexed_indirect
@@ -2176,7 +2218,7 @@ struct VulkanGpu(Movable):
             if self.breadcrumb_buf.vk_buffer != 0:
                 # Word 0 stores the latest executed pass marker; word (1 + (pass_index & 62)) stores per-pass history.
                 var vk_buf = self.breadcrumb_buf.vk_buffer
-                var fn_fill = self.device_call("vkCmdFillBuffer")
+                var fn_fill = self.fn_cmd_fill_buffer if self.fn_cmd_fill_buffer != 0 else self.device_call("vkCmdFillBuffer")
                 var cmd = self.command_buffers[cmd_slot]
                 if fn_fill != 0 and cmd != 0:
                     _ = call5(fn_fill, cmd, vk_buf, 0, 4, Int(marker_value))
@@ -2271,6 +2313,13 @@ struct VulkanGpu(Movable):
         rec.fn_pipeline_barrier2 = self.fn_pipeline_barrier2
         rec.fn_copy_buffer = self.fn_copy_buffer
         rec.fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
+        rec.fn_cmd_draw = self.fn_cmd_draw
+        rec.fn_cmd_draw_indexed = self.fn_cmd_draw_indexed
+        rec.fn_cmd_bind_index_buffer = self.fn_cmd_bind_index_buffer
+        rec.fn_cmd_bind_vertex_buffers = self.fn_cmd_bind_vertex_buffers
+        rec.fn_cmd_set_viewport = self.fn_cmd_set_viewport
+        rec.fn_cmd_set_scissor = self.fn_cmd_set_scissor
+        rec.fn_reset_command_pool = self.fn_reset_command_pool
         rec.fn_begin_rendering = self.fn_begin_rendering
         rec.fn_end_rendering = self.fn_end_rendering
         rec.fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
@@ -2320,7 +2369,9 @@ struct VulkanGpu(Movable):
     def reset_worker_command_pools(mut self):
         """Resets all persistent per-worker `VkCommandPool`s and rewinds their `CommandRecorder`s."""
         if self.device != 0:
-            var fn_reset_pool = self.device_call("vkResetCommandPool")
+            var fn_reset_pool = (
+                self.fn_reset_command_pool if self.fn_reset_command_pool != 0 else self.device_call("vkResetCommandPool")
+            )
             if fn_reset_pool != 0:
                 for i in range(len(self.worker_cmd_pools)):
                     if self.worker_cmd_pools[i] != 0:
@@ -2328,6 +2379,41 @@ struct VulkanGpu(Movable):
         for i in range(len(self.recorder_pool)):
             self.recorder_pool[i].rewind()
             self.recorder_pool[i].batch.clear()
+
+    def begin_worker_command_buffer(mut self, worker_slot: Int) -> Int:
+        """Begins recording on `worker_cmd_buffers[worker_slot]` and returns its `VkCommandBuffer` handle (0 on error)."""
+        if self.device == 0 or worker_slot < 0:
+            return 0
+        if worker_slot >= len(self.worker_cmd_buffers):
+            if not self.ensure_worker_command_pools(worker_slot + 1):
+                return 0
+        var cb = self.worker_cmd_buffers[worker_slot]
+        if cb == 0 or self.fn_begin_commands == 0:
+            return 0
+        self.rewind()
+        var info = self.scratch(32)
+        put32(info, TYPE_COMMAND_BUFFER_BEGIN_INFO)
+        put32(info + 16, UInt32(1))  # VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT
+        if not self.check(call2(self.fn_begin_commands, cb, info), "vkBeginCommandBuffer(worker)"):
+            return 0
+        return cb
+
+    def end_and_submit_worker_cmd_buffer2(
+        mut self,
+        worker_slot: Int,
+        waits: List[VkSubmit2SemaphoreDesc],
+        signals: List[VkSubmit2SemaphoreDesc],
+        use_side_queue: Bool = False,
+    ) -> Bool:
+        """Ends `worker_cmd_buffers[worker_slot]` and submits it via Sync2 `submit_cmd_buffer2`."""
+        if self.device == 0 or worker_slot < 0 or worker_slot >= len(self.worker_cmd_buffers):
+            return False
+        var cb = self.worker_cmd_buffers[worker_slot]
+        if cb == 0 or self.fn_end_commands == 0:
+            return False
+        if not self.check(call1(self.fn_end_commands, cb), "vkEndCommandBuffer(worker)"):
+            return False
+        return self.submit_cmd_buffer2(cb, waits, signals, use_side_queue=use_side_queue)
 
     def pooled_recorder_for_frame(mut self, frame: Int, worker_slot: Int = 0) -> Pointer[CommandRecorder, MutAnyOrigin]:
         """Returns a reusable pooled `CommandRecorder` rebound to `self.command_buffers[frame]` (zero calloc/free!)."""
@@ -2340,6 +2426,13 @@ struct VulkanGpu(Movable):
         self.recorder_pool[worker_slot].fn_pipeline_barrier2 = self.fn_pipeline_barrier2
         self.recorder_pool[worker_slot].fn_copy_buffer = self.fn_copy_buffer
         self.recorder_pool[worker_slot].fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
+        self.recorder_pool[worker_slot].fn_cmd_draw = self.fn_cmd_draw
+        self.recorder_pool[worker_slot].fn_cmd_draw_indexed = self.fn_cmd_draw_indexed
+        self.recorder_pool[worker_slot].fn_cmd_bind_index_buffer = self.fn_cmd_bind_index_buffer
+        self.recorder_pool[worker_slot].fn_cmd_bind_vertex_buffers = self.fn_cmd_bind_vertex_buffers
+        self.recorder_pool[worker_slot].fn_cmd_set_viewport = self.fn_cmd_set_viewport
+        self.recorder_pool[worker_slot].fn_cmd_set_scissor = self.fn_cmd_set_scissor
+        self.recorder_pool[worker_slot].fn_reset_command_pool = self.fn_reset_command_pool
         self.recorder_pool[worker_slot].fn_begin_rendering = self.fn_begin_rendering
         self.recorder_pool[worker_slot].fn_end_rendering = self.fn_end_rendering
         self.recorder_pool[worker_slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
@@ -3104,6 +3197,13 @@ struct VulkanGpu(Movable):
         self.fn_dispatch_indirect = self.device_call("vkCmdDispatchIndirect")
         self.fn_copy_buffer = self.device_call("vkCmdCopyBuffer")
         self.fn_cmd_fill_buffer = self.device_call("vkCmdFillBuffer")
+        self.fn_cmd_draw = self.device_call("vkCmdDraw")
+        self.fn_cmd_draw_indexed = self.device_call("vkCmdDrawIndexed")
+        self.fn_cmd_bind_index_buffer = self.device_call("vkCmdBindIndexBuffer")
+        self.fn_cmd_bind_vertex_buffers = self.device_call("vkCmdBindVertexBuffers")
+        self.fn_cmd_set_viewport = self.device_call("vkCmdSetViewport")
+        self.fn_cmd_set_scissor = self.device_call("vkCmdSetScissor")
+        self.fn_reset_command_pool = self.device_call("vkResetCommandPool")
         self.fn_begin_rendering = self.device_call("vkCmdBeginRendering")
         if self.fn_begin_rendering == 0:
             self.fn_begin_rendering = self.device_call("vkCmdBeginRenderingKHR")
@@ -7070,14 +7170,16 @@ struct VulkanGpu(Movable):
         put_float(vp + 12, Float32(-h) if flip_y else Float32(h))
         put_float(vp + 16, Float32(0.0))
         put_float(vp + 20, Float32(1.0))
-        _ = call4(self.device_call("vkCmdSetViewport"), self.command_buffers[frame], 0, 1, vp)
+        var fn_vp = self.fn_cmd_set_viewport if self.fn_cmd_set_viewport != 0 else self.device_call("vkCmdSetViewport")
+        _ = call4(fn_vp, self.command_buffers[frame], 0, 1, vp)
 
         var sc = self.scratch(16)
         put32(sc + 0, UInt32(x))
         put32(sc + 4, UInt32(y))
         put32(sc + 8, UInt32(w))
         put32(sc + 12, UInt32(h))
-        _ = call4(self.device_call("vkCmdSetScissor"), self.command_buffers[frame], 0, 1, sc)
+        var fn_sc = self.fn_cmd_set_scissor if self.fn_cmd_set_scissor != 0 else self.device_call("vkCmdSetScissor")
+        _ = call4(fn_sc, self.command_buffers[frame], 0, 1, sc)
 
     def bind_graphics_pipeline(
         mut self,
@@ -7142,8 +7244,9 @@ struct VulkanGpu(Movable):
 
     def draw(mut self, frame: Int, vertex_count: Int, instance_count: Int = 1, first_vertex: Int = 0, first_instance: Int = 0):
         self.rewind()
+        var fn_dr = self.fn_cmd_draw if self.fn_cmd_draw != 0 else self.device_call("vkCmdDraw")
         _ = call5(
-            self.device_call("vkCmdDraw"),
+            fn_dr,
             self.command_buffers[frame],
             vertex_count,
             instance_count,
@@ -7171,6 +7274,26 @@ struct VulkanGpu(Movable):
             stride,
         )
 
+    def bind_vertex_buffer(
+        mut self,
+        frame: Int,
+        buffer: GpuBuffer,
+        offset: Int = 0,
+        binding: Int = 0,
+    ):
+        """Binds a vertex `VkBuffer` at `binding` via cached `vkCmdBindVertexBuffers`."""
+        self.rewind()
+        var bufs = self.scratch(8)
+        var offs = self.scratch(8)
+        put64(bufs, buffer.vk_buffer)
+        put64(offs, offset)
+        var fn_bvb = (
+            self.fn_cmd_bind_vertex_buffers
+            if self.fn_cmd_bind_vertex_buffers != 0
+            else self.device_call("vkCmdBindVertexBuffers")
+        )
+        _ = call5(fn_bvb, self.command_buffers[frame], binding, 1, bufs, offs)
+
     def bind_index_buffer(
         mut self,
         frame: Int,
@@ -7180,8 +7303,13 @@ struct VulkanGpu(Movable):
     ):
         """Binds the GPU index buffer for hardware indexed rasterization."""
         self.rewind()
+        var fn_bib = (
+            self.fn_cmd_bind_index_buffer
+            if self.fn_cmd_bind_index_buffer != 0
+            else self.device_call("vkCmdBindIndexBuffer")
+        )
         _ = call4(
-            self.device_call("vkCmdBindIndexBuffer"),
+            fn_bib,
             self.command_buffers[frame],
             buffer.vk_buffer,
             offset,
@@ -7197,8 +7325,11 @@ struct VulkanGpu(Movable):
 
     def draw_indexed(mut self, frame: Int, index_count: Int, instance_count: Int, first_index: Int, first_instance: Int):
         self.rewind()
+        var fn_di = (
+            self.fn_cmd_draw_indexed if self.fn_cmd_draw_indexed != 0 else self.device_call("vkCmdDrawIndexed")
+        )
         _ = call6(
-            self.device_call("vkCmdDrawIndexed"), self.command_buffers[frame],
+            fn_di, self.command_buffers[frame],
             index_count, instance_count, first_index, 0, first_instance,
         )
 

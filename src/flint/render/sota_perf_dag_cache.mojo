@@ -11,7 +11,16 @@ bounded:
 """
 from std.collections import List
 from std.ffi import external_call
-from flint.platform.os import env_now, file_stamp, list_directory, make_dirs, remove_file
+from std.sys.info import CompilationTarget
+from flint.platform.os import (
+    _current_process_id,
+    env_now,
+    file_stamp,
+    list_directory,
+    make_dirs,
+    os_current_thread_id,
+    remove_file,
+)
 
 comptime SOTA_DAG_CACHE_DEFAULT_MB: Int = 4096
 
@@ -102,6 +111,12 @@ def sota_dag_cache_prune(dir: String, budget_mb: Int) -> Int:
 def sota_dag_cache_tmp_path(path: String) -> String:
     """A per-thread temporary name next to `path`; renamed over it once complete, so readers never see a torn
     entry and two writers of the same key (other processes, or upload-prepass jobs) do not interleave."""
-    var pid = Int(external_call["getpid", Int32]())
-    var tid = external_call["pthread_self", UInt64]()
+    var pid: Int
+    var tid: UInt64
+    comptime if CompilationTarget.is_linux():
+        pid = Int(external_call["getpid", Int32]())
+        tid = external_call["pthread_self", UInt64]()
+    else:
+        pid = _current_process_id()
+        tid = os_current_thread_id()
     return path + ".tmp" + String(pid) + "_" + String(tid)

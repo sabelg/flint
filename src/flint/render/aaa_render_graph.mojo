@@ -137,6 +137,7 @@ struct RgResourceDesc(Copyable, Movable):
     var image_aspect: UInt32
     var image_mip_levels: UInt32
     var image_layers: UInt32
+    var image_layout: UInt32
 
     def __init__(
         out self,
@@ -166,6 +167,7 @@ struct RgResourceDesc(Copyable, Movable):
         self.image_aspect = ASPECT_COLOR
         self.image_mip_levels = 1
         self.image_layers = 1
+        self.image_layout = LAYOUT_UNDEFINED
 
 
 @fieldwise_init
@@ -558,6 +560,7 @@ struct AaaRenderGraph(Movable):
     var async_compute_handoff_count: Int
     var barriers_emitted_last_frame: Int
     var buffer_barriers_emitted_last_frame: Int
+    var image_barriers_emitted_last_frame: Int
     var batched_barrier_calls_last_frame: Int
     var aliasing_barriers_compiled: Int
     var passes_executed_last_frame: Int
@@ -588,6 +591,7 @@ struct AaaRenderGraph(Movable):
         self.async_compute_handoff_count = 0
         self.barriers_emitted_last_frame = 0
         self.buffer_barriers_emitted_last_frame = 0
+        self.image_barriers_emitted_last_frame = 0
         self.batched_barrier_calls_last_frame = 0
         self.aliasing_barriers_compiled = 0
         self.passes_executed_last_frame = 0
@@ -602,6 +606,7 @@ struct AaaRenderGraph(Movable):
     def begin_frame(mut self):
         self.barriers_emitted_last_frame = 0
         self.buffer_barriers_emitted_last_frame = 0
+        self.image_barriers_emitted_last_frame = 0
         self.batched_barrier_calls_last_frame = 0
         self.passes_executed_last_frame = 0
         self.last_executed_batches = 0
@@ -670,6 +675,18 @@ struct AaaRenderGraph(Movable):
         self.resources[rid].image_aspect = ASPECT_DEPTH if img.format == FORMAT_D32_SFLOAT else ASPECT_COLOR
         self.resources[rid].image_mip_levels = UInt32(max(1, img.mip_levels))
         self.resources[rid].image_layers = UInt32(max(1, img.layers))
+        self.resources[rid].image_layout = img.layout
+
+    def sync_resource_image_layout(mut self, rid: Int, layout: UInt32):
+        """Synchronizes tracked `VkImageLayout` for `rid` from an external `VulkanImage`."""
+        if rid >= 0 and rid < len(self.resources):
+            self.resources[rid].image_layout = layout
+
+    def get_resource_image_layout(self, rid: Int) -> UInt32:
+        """Returns the current tracked `VkImageLayout` for `rid`."""
+        if rid >= 0 and rid < len(self.resources):
+            return self.resources[rid].image_layout
+        return LAYOUT_UNDEFINED
 
     def add_pass(
         mut self,
@@ -1613,22 +1630,26 @@ struct AaaRenderGraph(Movable):
                     continue
                 ref res = self.resources[b.resource_id]
                 if res.vk_image != 0:
-                    batch.add_image(
-                        res.vk_image,
-                        b.old_layout,
-                        b.new_layout,
-                        b.src_stage,
-                        b.src_access,
-                        b.dst_stage,
-                        b.dst_access,
-                        res.image_aspect,
-                        0,
-                        res.image_mip_levels,
-                        0,
-                        res.image_layers,
-                        sq,
-                        dq,
-                    )
+                    var old_l = LAYOUT_UNDEFINED if b.is_aliasing_barrier else res.image_layout
+                    if old_l != b.new_layout or b.is_aliasing_barrier or sq != dq:
+                        batch.add_image(
+                            res.vk_image,
+                            old_l,
+                            b.new_layout,
+                            b.src_stage,
+                            b.src_access,
+                            b.dst_stage,
+                            b.dst_access,
+                            res.image_aspect,
+                            0,
+                            res.image_mip_levels,
+                            0,
+                            res.image_layers,
+                            sq,
+                            dq,
+                        )
+                    else:
+                        batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
                 else:
                     batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
             elif b.is_aliasing_barrier:
@@ -1646,6 +1667,14 @@ struct AaaRenderGraph(Movable):
                     batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
         return batch^
 
+    def _advance_pass_image_layouts(mut self, pass_index: Int):
+        """Updates tracked `RgResourceDesc.image_layout` after emitting `include_images=True` barriers."""
+        for i in range(len(self.barriers)):
+            if self.barriers[i].pass_index == pass_index and self.barriers[i].is_image_barrier:
+                var rid = self.barriers[i].resource_id
+                if rid >= 0 and rid < len(self.resources) and self.resources[rid].vk_image != 0:
+                    self.resources[rid].image_layout = self.barriers[i].new_layout
+
     def emit_pass_barriers(
         mut self, mut vk: VulkanGpu, cmd_slot: Int, pass_index: Int, include_images: Bool = True
     ):
@@ -1657,9 +1686,12 @@ struct AaaRenderGraph(Movable):
         var total = batch.total_count()
         if total > 0:
             self.buffer_barriers_emitted_last_frame += len(batch.buffer_barriers)
+            self.image_barriers_emitted_last_frame += len(batch.image_barriers)
             _ = vk.cmd_pipeline_barrier2_batch(cmd_slot, batch)
             self.barriers_emitted_last_frame += total
             self.batched_barrier_calls_last_frame += 1
+        if include_images:
+            self._advance_pass_image_layouts(pass_index)
 
     def emit_pass_barriers_to_recorder(
         mut self,
@@ -1676,7 +1708,10 @@ struct AaaRenderGraph(Movable):
         if n > 0:
             self.barriers_emitted_last_frame += n
             self.buffer_barriers_emitted_last_frame += len(batch.buffer_barriers)
+            self.image_barriers_emitted_last_frame += len(batch.image_barriers)
             self.batched_barrier_calls_last_frame += 1
+        if include_images:
+            self._advance_pass_image_layouts(pass_index)
         return n
 
     def emit_pass_image_transition(

@@ -50,6 +50,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VIS_TEX,
     BIND_AAA_VSM_TABLE,
     BIND_AAA_VSM_TEX,
+    emit_camera_ray,
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
     emit_vec3_dot,
@@ -789,4 +790,31 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     s.store_float(b_hdr, hb, s.fadd(s.fma(s.load_f(bg_r), tr, s.load_f(cur_r)), s.load_f(ssr_r)))
     s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fadd(s.fma(s.load_f(bg_g), tr, s.load_f(cur_g)), s.load_f(ssr_g)))
     s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fadd(s.fma(s.load_f(bg_b), tr, s.load_f(cur_b)), s.load_f(ssr_b)))
+
+    # Reconstruct world position from `z_glass` and write static-world TSR motion vectors into `b_hdr[hb+4..5]`
+    s.begin_if(s.logical_and(s.fgt(z_glass, s.float(1e-4)), s.flt(z_glass, s.float(50000.0))))
+    var jit_x = s.load_float(b_globals, s.uint(101))
+    var jit_y = s.load_float(b_globals, s.uint(102))
+    var fx0 = s.fsub(s.fadd(s.float_from_uint(px), s.float(0.5)), s.fmul(jit_x, s.fmul(fw, s.float(0.5))))
+    var fy0 = s.fadd(s.fadd(s.float_from_uint(py), s.float(0.5)), s.fmul(jit_y, s.fmul(fh, s.float(0.5))))
+    var mv_cur_u = s.fmul(fx0, inv_w)
+    var mv_cur_v = s.fmul(fy0, inv_h)
+    var ndc_x = s.fsub(s.fmul(mv_cur_u, s.float(2.0)), s.float(1.0))
+    var ndc_y = s.fsub(s.float(1.0), s.fmul(mv_cur_v, s.float(2.0)))
+    var cam_ray = emit_camera_ray(s, b_globals, ndc_x, ndc_y)
+    var rorg = cam_ray.origin
+    var rdir = cam_ray.direction
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(1e-4), emit_vec3_dot(s, rdir[0], rdir[1], rdir[2], fwd_x, fwd_y, fwd_z))
+    var t_ray = s.fdiv(z_glass, cos_fwd)
+    var wx = s.fma(rdir[0], t_ray, rorg[0])
+    var wy = s.fma(rdir[1], t_ray, rorg[1])
+    var wz = s.fma(rdir[2], t_ray, rorg[2])
+    var p_clip = emit_mat4_mul_point(s, b_globals, s.uint(16), wx, wy, wz)
+    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), p_clip[3]))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(4)), s.fsub(mv_cur_u, s.fma(s.fmul(p_clip[0], inv_pw), s.float(0.5), s.float(0.5))))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(5)), s.fsub(mv_cur_v, s.fma(s.fneg(s.fmul(p_clip[1], inv_pw)), s.float(0.5), s.float(0.5))))
+    s.end_if()
     return s.finish()

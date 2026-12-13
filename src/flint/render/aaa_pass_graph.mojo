@@ -239,14 +239,24 @@ def build_v6_ssa_aaa_render_graph(
         _ = rg.add_pass_ssa("RtSunShadow", prs, RG_QUEUE_GRAPHICS)
         v_rt_sun = w_rs[1]
 
-    # Deferred shading + surface cache / DDGI WRC update
-    var w_hdr1 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
-    var w_sc = rg.ssa_write(r_surfcache, RG_USAGE_COMPUTE_WRITE)
+    # Fine-grained Deferred Lighting sub-passes:
+    #   1. `DeferredTileClassifyAndClusters`: tile material classification + 16x9x24 clustered light grid
+    #   2. `DeferredMultiLobeRtShade`: per-class BSDF shading, VSM/RT shadows, reflections & indirect GI
+    #   3. `SdfGiAndSurfaceCacheUpdate`: non-RT FLSD 5-cone SDF AO/GI + Lumen surface cache / WRC update
     var w_cl = rg.ssa_write(r_clusters, RG_USAGE_COMPUTE_WRITE)
+    var p3a = List[RgResourceAccess]()
+    p3a.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
+    p3a.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p3a.append(w_cl[0].copy())
+    _ = rg.add_pass_ssa("DeferredTileClassifyAndClusters", p3a, RG_QUEUE_GRAPHICS)
+
+    var w_hdr1 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+    var w_sc1 = rg.ssa_write(r_surfcache, RG_USAGE_COMPUTE_WRITE)
     var p3 = List[RgResourceAccess]()
     p3.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p3.append(rg.ssa_read(w_vsm[1], RG_USAGE_COMPUTE_READ))
+    p3.append(rg.ssa_read(w_cl[1], RG_USAGE_COMPUTE_READ))
     if enable_sota_shadow_gpu:
         p3.append(rg.ssa_read(v_sota_sh, RG_USAGE_COMPUTE_READ))
     if enable_sota_atmo:
@@ -258,9 +268,18 @@ def build_v6_ssa_aaa_render_graph(
     if enable_rt_sun_shadow:
         p3.append(rg.ssa_read(v_rt_sun, RG_USAGE_COMPUTE_READ))
     p3.append(w_hdr1[0].copy())
-    p3.append(w_sc[0].copy())
-    p3.append(w_cl[0].copy())
+    p3.append(w_sc1[0].copy())
     _ = rg.add_pass_ssa("DeferredMultiLobeRtShade", p3, RG_QUEUE_GRAPHICS)
+
+    var w_hdr_gi = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+    var w_sc2 = rg.ssa_write(r_surfcache, RG_USAGE_COMPUTE_WRITE)
+    var p3b = List[RgResourceAccess]()
+    p3b.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p3b.append(rg.ssa_read(w_hdr1[1], RG_USAGE_COMPUTE_READ))
+    p3b.append(rg.ssa_read(w_sc1[1], RG_USAGE_COMPUTE_READ))
+    p3b.append(w_hdr_gi[0].copy())
+    p3b.append(w_sc2[0].copy())
+    _ = rg.add_pass_ssa("SdfGiAndSurfaceCacheUpdate", p3b, RG_QUEUE_GRAPHICS)
 
     # Wire opt-in ReSTIR DI/GI & MAX GPU TC-NRC passes directly through `add_opt_in_neural_lighting_passes`!
     _ = rg.add_opt_in_neural_lighting_passes(
@@ -291,8 +310,11 @@ def build_v6_ssa_aaa_render_graph(
         psr.append(w_sr[0].copy())
         _ = rg.add_pass_ssa("SpecReblur", psr, RG_QUEUE_GRAPHICS)
 
+    # Fine-grained Translucency & VFX sub-passes:
+    #   1. `KBufferOitAndGlassWater`: refractive glass, shallow-water / HZB water & 4-node K-buffer OIT
+    #   2. `GpuParticlesAndVfxComposite`: 64K GPU particles, ribbons, mesh particles & flipbook tile composite
     var w_hdr2 = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
-    var w_oit = rg.ssa_write(r_oit, RG_USAGE_COMPUTE_WRITE)
+    var w_oit1 = rg.ssa_write(r_oit, RG_USAGE_COMPUTE_WRITE)
     var p5 = List[RgResourceAccess]()
     if preserve_vis_depth_for_picking:
         p5.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
@@ -301,8 +323,19 @@ def build_v6_ssa_aaa_render_graph(
     if enable_froxel:
         p5.append(rg.ssa_read(v_frox, RG_USAGE_COMPUTE_READ))
     p5.append(w_hdr2[0].copy())
-    p5.append(w_oit[0].copy())
+    p5.append(w_oit1[0].copy())
     _ = rg.add_pass_ssa("KBufferOitAndGlassWater", p5, RG_QUEUE_GRAPHICS)
+
+    var w_hdr2b = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
+    var w_oit = rg.ssa_write(r_oit, RG_USAGE_COMPUTE_WRITE)
+    var p5b = List[RgResourceAccess]()
+    p5b.append(rg.ssa_read(w_hdr2[1], RG_USAGE_COMPUTE_READ))
+    p5b.append(rg.ssa_read(w_oit1[1], RG_USAGE_COMPUTE_READ))
+    if enable_froxel:
+        p5b.append(rg.ssa_read(v_frox, RG_USAGE_COMPUTE_READ))
+    p5b.append(w_hdr2b[0].copy())
+    p5b.append(w_oit[0].copy())
+    _ = rg.add_pass_ssa("GpuParticlesAndVfxComposite", p5b, RG_QUEUE_GRAPHICS)
 
     if enable_3dgs:
         var w_gs = rg.ssa_write(r_hdr, RG_USAGE_COMPUTE_WRITE)
@@ -333,11 +366,20 @@ def build_v6_ssa_aaa_render_graph(
         _ = rg.add_pass_ssa("Bloom", pbl, RG_QUEUE_GRAPHICS)
 
     if enable_display_tonemap_ui:
+        # Fine-grained Display & UI sub-passes:
+        #   1. `CinemaDisplayTonemap`: AgX/HDR10/scRGB display grading + Dual-Kawase glass backdrop prep
+        #   2. `DisplayTonemapUi`: tile-binned GPU SDF / Liquid Glass UI overlay & swapchain present
+        var w_disp1 = rg.ssa_write(r_display, RG_USAGE_COMPUTE_WRITE)
+        var ptone = List[RgResourceAccess]()
+        ptone.append(rg.ssa_read(rg.ssa_current_version(r_tsr), RG_USAGE_COMPUTE_READ))
+        ptone.append(rg.ssa_read(w_tsr_cur[1], RG_USAGE_COMPUTE_READ))
+        ptone.append(rg.ssa_read(w_tsr_meta[1], RG_USAGE_COMPUTE_READ))
+        ptone.append(w_disp1[0].copy())
+        _ = rg.add_pass_ssa("CinemaDisplayTonemap", ptone, RG_QUEUE_GRAPHICS)
+
         var w_disp = rg.ssa_write(r_display, RG_USAGE_COLOR_ATT_WRITE)
         var pui = List[RgResourceAccess]()
-        pui.append(rg.ssa_read(rg.ssa_current_version(r_tsr), RG_USAGE_COMPUTE_READ))
-        pui.append(rg.ssa_read(w_tsr_cur[1], RG_USAGE_COMPUTE_READ))
-        pui.append(rg.ssa_read(w_tsr_meta[1], RG_USAGE_COMPUTE_READ))
+        pui.append(rg.ssa_read(w_disp1[1], RG_USAGE_COMPUTE_READ))
         if preserve_vis_depth_for_picking:
             pui.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
         pui.append(w_disp[0].copy())

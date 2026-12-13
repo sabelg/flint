@@ -1074,7 +1074,9 @@ def visbuffer_packed_meshlet_vertex_shader() -> List[UInt32]:
 
     var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
     var mat_override = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
-    var final_mat = s.bit_and(mat_override, s.uint(0xFFFF))
+    var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
+    var inst_mat16 = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(39))), s.uint(0xFFFF))
+    var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), inst_mat16, mat_ov16)
 
     var unpacked = emit_unpack_packed_meshlet_vertex(
         s, b_packed_meta, b_packed_verts, b_packed_micro, ml_id, corner_idx
@@ -1119,6 +1121,7 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
     var b_sw_vis = s.buffer(BIND_AAA_POST_SCRATCH)
+    var hw_depth_tex = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
 
     var cluster_idx = s.workgroup_axis(0)
     var tri_local = s.local_axis(0)
@@ -1129,6 +1132,7 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var jx_clip = s.push_float(4)
     var jy_clip = s.push_float(5)
     var vp_off = s.push_word(6)
+    var test_hw_depth = s.ine(s.push_word(7), s.uint(0))
 
     s.return_if(s.uge(cluster_idx, cluster_cnt))
 
@@ -1244,6 +1248,14 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     )
     s.begin_if(inside)
     var z_interp = s.nclamp(s.fma(w0_e, sz0, s.fma(w1_e, sz1, s.fmul(w2_e, sz2))), zero_f, one_f)
+    var pass_hw_z = s.uvar(s.uint(1))
+    s.begin_if(test_hw_depth)
+    var hw_z = s.extract_f(s.texel_fetch_f2d(hw_depth_tex, s.uvec2(px, py), s.uint(0)), 0)
+    s.begin_if(s.flt(z_interp, hw_z))
+    s.store(pass_hw_z, s.uint(0))
+    s.end_if()
+    s.end_if()
+    s.begin_if(s.ine(s.load_u(pass_hw_z), s.uint(0)))
     var z_u32 = s.bitcast_uint(z_interp)
     var pix_base = s.imul(s.iadd(s.imul(py, render_w), px), s.uint(3))
     var prev_z = s.atomic_umax_word(b_sw_vis, pix_base, z_u32)
@@ -1252,10 +1264,34 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     s.store_word(b_sw_vis, s.iadd(pix_base, s.uint(2)), pay1)
     s.end_if()
     s.end_if()
+    s.end_if()
 
     s.store(px_var, s.iadd(px, s.uint(1)))
     s.end_loop()
 
     s.store(py_var, s.iadd(py, s.uint(1)))
     s.end_loop()
+    return s.finish()
+
+
+def visbuffer_sw_micro_tri_merge_fragment_shader() -> List[UInt32]:
+    """Fullscreen fragment merge pass copying winning SW micro-triangle VisBuffer64 payloads
+    from `BIND_AAA_POST_SCRATCH` (`[z_u32, pay0, pay1]` per pixel) into `vis_img` (`R32G32_UINT`).
+    Pixels with `z_u32 == 0` are discarded (`OpKill`) so HW VisBuffer64 pixels are preserved untouched.
+    Push[0] = render_w, Push[1] = render_h."""
+    var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, early_depth=False)
+    var b_sw_vis = s.buffer(BIND_AAA_POST_SCRATCH)
+    var out_vis = s.add_stage_io(STORAGE_OUTPUT, s.type_uvec2, location=0, flat=False)
+    var fc = s.frag_coord()
+    var px = s.saturate_uint(s.ffloor(s.extract_f(fc, 0)))
+    var py = s.saturate_uint(s.ffloor(s.extract_f(fc, 1)))
+    var render_w = s.push_word(0)
+    var render_h = s.push_word(1)
+    s.discard_if(s.logical_or(s.uge(px, render_w), s.uge(py, render_h)))
+    var pix_base = s.imul(s.iadd(s.imul(py, render_w), px), s.uint(3))
+    var z_u32 = s.load_word(b_sw_vis, pix_base)
+    s.discard_if(s.ieq(z_u32, s.uint(0)))
+    var pay0 = s.load_word(b_sw_vis, s.iadd(pix_base, s.uint(1)))
+    var pay1 = s.load_word(b_sw_vis, s.iadd(pix_base, s.uint(2)))
+    emit(s.code, OP_STORE, out_vis[1], s.uvec2(pay0, pay1))
     return s.finish()

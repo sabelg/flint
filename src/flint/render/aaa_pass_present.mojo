@@ -324,6 +324,7 @@ def record_display_tonemap_and_ui_pass(
     var direct_used_storage = False
     var direct_used_gfx = False
     var hdr10_gfx_linear_bg = False
+    var glass_mip_off_gfx = 0
     if direct_live and img_idx != NO_IMAGE:
         var use_storage_direct = (
             vk.swapchain_has_storage
@@ -353,8 +354,9 @@ def record_display_tonemap_and_ui_pass(
             and pipe_display_present_gfx != 0
         ):
             direct_used_gfx = True
-            if ui_count > 0 and disp_tonemap_mode == UInt32(1) and pipe_display_tonemap != 0:
-                # Populate `b_hist[out_ldr_off]` so `pipe_ui_present_gfx` can blend HDR10 UI in linear Rec.2020 space BEFORE PQ encoding!
+            if ui_count > 0 and (disp_tonemap_mode == UInt32(1) or has_ui_glass) and pipe_display_tonemap != 0:
+                # Populate `b_hist[out_ldr_off]` so `pipe_ui_present_gfx` can blend HDR10 UI in linear Rec.2020 space
+                # BEFORE PQ encoding AND/OR run Dual-Kawase Liquid Glass backdrop blur before `begin_rendering`!
                 vk.dispatch_aaa(
                     cur_slot,
                     pipe_display_tonemap,
@@ -364,6 +366,41 @@ def record_display_tonemap_and_ui_pass(
                     (copy_w + 7) // 8,
                     (copy_h + 7) // 8,
                 )
+                if has_ui_glass and pipe_ui_glass_kawase != 0:
+                    vk.memory_barrier2(
+                        cur_slot,
+                        PIPELINE_COMPUTE,
+                        Int(ACCESS_SHADER_WRITE),
+                        PIPELINE_COMPUTE,
+                        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+                    )
+                    glass_mip_off_gfx = record_ui_glass_kawase_backdrop_pass(
+                        vk,
+                        cur_slot,
+                        pipe_ui_glass_kawase,
+                        pipe_layout,
+                        desc_set,
+                        copy_w,
+                        copy_h,
+                        out_ldr_off,
+                        disp_tonemap_mode,
+                        push_scratch,
+                    )
+                    # Restore display-tonemap push constants overwritten by Kawase before `pipe_display_present_gfx`!
+                    zero_push_scratch(push_scratch)
+                    push_scratch[0] = UInt32(copy_w)
+                    push_scratch[1] = UInt32(copy_h)
+                    push_scratch[2] = UInt32(out_ldr_off)
+                    push_scratch[3] = disp_tonemap_mode
+                    push_scratch[4] = UInt32(1) if has_saved_bloom_mip else UInt32(0)
+                    push_scratch[5] = UInt32(saved_bm_w)
+                    push_scratch[6] = UInt32(saved_bm_h)
+                    push_scratch[7] = UInt32(safe_bloom_mip_off)
+                    push_scratch[8] = bitcast[DType.uint32](grade_saturation - Float32(1.0))
+                    push_scratch[9] = bitcast[DType.uint32](grade_contrast - Float32(1.0))
+                    push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
+                    push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
+                    push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
                 vk.memory_barrier2(
                     cur_slot,
                     PIPELINE_COMPUTE,
@@ -371,7 +408,8 @@ def record_display_tonemap_and_ui_pass(
                     PIPELINE_FRAGMENT_SHADER,
                     Int(ACCESS_SHADER_READ),
                 )
-                hdr10_gfx_linear_bg = True
+                if disp_tonemap_mode == UInt32(1):
+                    hdr10_gfx_linear_bg = True
             vk.transition_swapchain_image(
                 cur_slot,
                 img_idx,
@@ -423,7 +461,7 @@ def record_display_tonemap_and_ui_pass(
 
         var ui_w = copy_w if direct_live else output_w
         var ui_h = copy_h if direct_live else output_h
-        var glass_mip_off = 0
+        var glass_mip_off = glass_mip_off_gfx if direct_used_gfx else 0
         if has_ui_glass and not direct_used_gfx:
             var kawase_pipe = pipe_ui_glass_kawase_direct if (direct_used_storage and pipe_ui_overlay_direct != 0) else pipe_ui_glass_kawase
             if kawase_pipe != 0:

@@ -23,6 +23,9 @@ from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.math import Quat, Vec3
+from flint.core.transform import Mat4
+from flint.core.profiler import ProfileTimeline, Profiler
+from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vk_robust import (
     DEVICE_FAULT_ADDRESS_INFO_BYTES,
     DEVICE_FAULT_VENDOR_INFO_BYTES,
@@ -45,7 +48,9 @@ from flint.platform.vulkan import (
     put64,
 )
 from flint.render.aaa_3dgs import (
+    GS3D_FLAG_SH16_PACKED,
     GS3D_GPU_WORDS,
+    GS3D_META_EXPANDED_KEYS_WORD,
     GS3D_SH16_GPU_WORDS,
     GaussianSplat3D,
     ShRest45,
@@ -76,7 +81,12 @@ from flint.render.aaa_2dgs import (
     surfel_2dgs_tile_ranges_shader,
 )
 from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_composite_shader, caustics_photon_splat_shader
-from flint.render.aaa_visbuffer import visbuffer_packed_meshlet_vertex_shader, visbuffer_sw_micro_tri_raster_shader
+from flint.render.aaa_visbuffer import (
+    AAA_PUSH_WORDS,
+    visbuffer_packed_meshlet_vertex_shader,
+    visbuffer_sw_micro_tri_merge_fragment_shader,
+    visbuffer_sw_micro_tri_raster_shader,
+)
 from flint.render.aaa_clustered_lights import restir_di_initial_ris_shader, restir_di_spatial_reuse_shader
 from flint.render.aaa_foliage_field import (
     FoliageFieldSystem,
@@ -90,6 +100,7 @@ from flint.render.aaa_gi_svgf import (
 from flint.render.aaa_glass import (
     AaaGlassLayerSample,
     aaa_glass_hzb_ssr_refract_shader,
+    aaa_glass_refract_shader,
     compose_multi_layer_glass_water_cpu,
 )
 from flint.render.aaa_gpu_particles import (
@@ -121,7 +132,6 @@ from flint.render.aaa_gpu_particles import (
     vfx_ribbon_indirect_fragment_shader,
     vfx_ribbon_indirect_vertex_shader,
 )
-from flint.core.profiler import Profiler
 from flint.procedural.sdf_gpu import SdfZeroReadbackDescriptor
 from flint.render.aaa_oit_volumetrics import (
     TranslucentTriangleDesc,
@@ -135,7 +145,10 @@ from flint.render.aaa_pass_effects import (
     stage_sub_emitter_ring_words,
 )
 from flint.render.aaa_pass_graph import build_v6_ssa_aaa_render_graph
-from flint.render.aaa_pass_post import compute_live_tsr_mip_bias
+from flint.render.aaa_pass_post import (
+    aaa_fxaa_upscale_spatial_fallback_shader,
+    compute_live_tsr_mip_bias,
+)
 from flint.render.aaa_pass_staging import AsyncStagingRingTracker
 from flint.render.aaa_post_tsr import (
     AAA_DISPLAY_EXTENDED_SCRGB_FP16,
@@ -1222,6 +1235,109 @@ def test_pillar10_v10_live_cutover_and_deletion() raises:
     print("  [PASS] Pillar 10: v10-A Live-Cutover & Deletion (RG Pass-Callback Executor, PT_DENOISE+Alias, DDGI+FLSD, 3-Frame Impostor, Indirect VFX+TileSort, Q8.8 Wind/ZeroReadback SDF)")
 
 
+def test_pillar11_v11_core_render_cutover() raises:
+    # 1. Finer RenderGraph sub-passes + live image_layout tracking & same-layout barrier dedup
+    var g = AaaRenderGraph()
+    var ids = build_v6_ssa_aaa_render_graph(
+        g,
+        640,
+        360,
+        1280,
+        720,
+        1024,
+        enable_sota_shadow_gpu=True,
+        enable_sota_atmo=True,
+        enable_froxel=True,
+        enable_rt_sun_shadow=True,
+        enable_cloud_shadow=True,
+        enable_restir_di=True,
+        enable_restir_gi=True,
+        enable_neural_nrc=True,
+        enable_spec_reblur=True,
+        enable_3dgs=True,
+        enable_bloom=True,
+        enable_display_tonemap_ui=True,
+        preserve_vis_depth_for_picking=False,
+    )
+    assert_true(g.find_compiled_pass("DeferredTileClassifyAndClusters") >= 0, "v11: DeferredTileClassifyAndClusters scheduled")
+    assert_true(g.find_compiled_pass("DeferredMultiLobeRtShade") >= 0, "v11: DeferredMultiLobeRtShade scheduled")
+    assert_true(g.find_compiled_pass("SdfGiAndSurfaceCacheUpdate") >= 0, "v11: SdfGiAndSurfaceCacheUpdate scheduled")
+    assert_true(g.find_compiled_pass("KBufferOitAndGlassWater") >= 0, "v11: KBufferOitAndGlassWater scheduled")
+    assert_true(g.find_compiled_pass("GpuParticlesAndVfxComposite") >= 0, "v11: GpuParticlesAndVfxComposite scheduled")
+    assert_true(g.find_compiled_pass("CinemaDisplayTonemap") >= 0, "v11: CinemaDisplayTonemap scheduled")
+    assert_true(g.find_compiled_pass("DisplayTonemapUi") >= 0, "v11: DisplayTonemapUi scheduled")
+
+    g.sync_resource_image_layout(ids.vis, LAYOUT_SHADER_READ_ONLY)
+    assert_equal(g.get_resource_image_layout(ids.vis), LAYOUT_SHADER_READ_ONLY, "v11: RG tracks live image_layout")
+    g.sync_resource_image_layout(ids.vis, LAYOUT_GENERAL)
+    assert_equal(g.get_resource_image_layout(ids.vis), LAYOUT_GENERAL)
+
+    # 2. Validate all v11-A SPIR-V 1.5 shader modules
+    _assert_spv_valid(visbuffer_packed_meshlet_vertex_shader(), "v11: visbuffer_packed_meshlet_vertex_shader")
+    _assert_spv_valid(visbuffer_sw_micro_tri_raster_shader(), "v11: visbuffer_sw_micro_tri_raster_shader")
+    _assert_spv_valid(visbuffer_sw_micro_tri_merge_fragment_shader(), "v11: visbuffer_sw_micro_tri_merge_fragment_shader")
+    _assert_spv_valid(sota_cluster_cull_shader(), "v11: sota_cluster_cull_shader(SW+PackedIndirect)")
+    _assert_spv_valid(aaa_fxaa_upscale_spatial_fallback_shader(), "v11: aaa_fxaa_upscale_spatial_fallback_shader")
+    _assert_spv_valid(
+        tile_range_extract_shader(count_word=GS3D_META_EXPANDED_KEYS_WORD),
+        "v11: tile_range_extract_shader(count_word=GS3D_META_EXPANDED_KEYS_WORD)",
+    )
+    _assert_spv_valid(aaa_glass_refract_shader(), "v11: aaa_glass_refract_shader(MV)")
+    _assert_spv_valid(gpu_particle_tile_sorted_flipbook_shader(), "v11: gpu_particle_tile_sorted_flipbook_shader(front-to-back)")
+    assert_equal(AAA_PUSH_WORDS, 16, "v11: UI overlay push constants use 16 words")
+    _assert_spv_valid(aaa_ui_overlay_shader(), "v11: aaa_ui_overlay_shader(16-word)")
+    _assert_spv_valid(aaa_ui_overlay_direct_shader(), "v11: aaa_ui_overlay_direct_shader(16-word)")
+    _assert_spv_valid(aaa_ui_glass_kawase_shader(), "v11: aaa_ui_glass_kawase_shader(16-word)")
+    _assert_spv_valid(aaa_ui_glass_kawase_direct_shader(), "v11: aaa_ui_glass_kawase_direct_shader(16-word)")
+
+    # 3. Renderer v11 hooks: impostor instances, SDF vertex_buf, 3DGS SH16 packing, ProfileTimeline GPU.* zones, cached Vulkan procs
+    var ren = FlintAaaVulkanRenderer()
+    var imp_xforms = List[Mat4]()
+    imp_xforms.append(Mat4())
+    imp_xforms.append(Mat4())
+    var base_imp = ren.upload_impostor_instances(imp_xforms, material_override=3)
+    assert_equal(base_imp, 0)
+    assert_equal(len(ren.frame_instances), 2)
+    assert_equal(ren.frame_instances[0].mesh_id, -1, "v11: impostor instances use mesh_id=-1")
+    assert_equal(ren.frame_instances[1].material_override, 3)
+
+    var zdesc = SdfZeroReadbackDescriptor()
+    zdesc.zero_readback_ready = True
+    zdesc.triangle_count = 64
+    var dummy_vb = GpuBuffer()
+    dummy_vb.vk_buffer = 0x1234
+    dummy_vb.size = 4096
+    var zslot = ren.register_sdf_zero_readback_slot(zdesc, vertex_buf=dummy_vb)
+    assert_equal(zslot, 0)
+    assert_equal(ren.sdf_zero_readback_slots[0].vertex_vk_buffer, 0x1234, "v11: SDF zero-readback stores vertex_vk_buffer")
+    assert_equal(ren.sdf_zero_readback_slots[0].vertex_size, 4096)
+
+    ren.gs3d_use_sh16 = True
+    var splats = List[GaussianSplat3D]()
+    splats.append(GaussianSplat3D())
+    ren.set_3dgs_splats(splats, max_sh_degree=3)
+    assert_true(ren.gs3d_sh16_active, "v11: set_3dgs_splats activates SH16 when gs3d_use_sh16=True")
+    assert_equal(len(ren.gs3d_flat), GS3D_SH16_GPU_WORDS, "v11: SH16 packs 36 words/splat")
+    assert_true(GS3D_FLAG_SH16_PACKED != 0)
+
+    var tl = ProfileTimeline()
+    ren.attach_profile_timeline(tl)
+    assert_true("GPU.VisBufferHwRaster" in ren.gpu_profiler_zone_ids, "v11: distinct GPU.* profiler zone registered")
+    assert_true("GPU.DisplayTonemapUI" in ren.gpu_profiler_zone_ids)
+    assert_true(ren.gpu_profiler_zone_ids["GPU.VisBufferHwRaster"] != ren.gpu_profiler_zone_ids["GPU.DisplayTonemapUI"])
+
+    var vk = VulkanGpu()
+    assert_equal(vk.fn_cmd_draw, 0)
+    assert_equal(vk.fn_cmd_draw_indexed, 0)
+    assert_equal(vk.fn_cmd_bind_vertex_buffers, 0)
+    assert_equal(vk.fn_reset_command_pool, 0)
+    var rec = CommandRecorder()
+    assert_equal(rec.fn_cmd_draw, 0)
+    assert_equal(rec.fn_cmd_bind_index_buffer, 0)
+
+    print("  [PASS] Pillar 11: v11-A Core Render Cutover (PackedMeshlets+SW MicroTri, Finer RG+Layouts, FXAA Upscale, 3DGS SH16+Count, Glass MV, Front2Back VFX, UI 16w+Scrim, Impostor/SDF/GPU.* Zones)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -1234,4 +1350,5 @@ def main() raises:
     test_pillar8_v8_one_path_cutover()
     test_pillar9_v9_single_path_production_cutover()
     test_pillar10_v10_live_cutover_and_deletion()
-    print("=== ALL 10 Flint v6/v7/v8/v9/v10 Render Spine Pillars PASSED ===")
+    test_pillar11_v11_core_render_cutover()
+    print("=== ALL 11 Flint v6/v7/v8/v9/v10/v11 Render Spine Pillars PASSED ===")

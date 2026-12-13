@@ -82,8 +82,6 @@ from flint.render.aaa_clustered_lights import (
 from flint.render.aaa_skinning_rt import AAA_SKIN_PREV_POS_BASE
 from flint.render.aaa_sky_atmosphere import (
     AAA_GLOBALS_CLOUD_SHADOW_META_WORD,
-    emit_aerial_perspective_spv,
-    emit_nubis_sky_clouds_and_celestial_spv,
     emit_oct_encode_normal_spv,
     emit_sample_cloud_shadow_spv,
 )
@@ -618,23 +616,12 @@ def emit_visbuffer_shade_preamble(
 
     if is_all:
         s.begin_if(s.ieq(vis0, s.uint(0)))
+        # Single-path sky: base env cube / furnace dome here; physical sky, clouds & aerial perspective via `SotaAtmosphere`!
         var env_bg = s.sample_cube_lod(env_cube, s.vec3(ray_c[0], ray_c[1], ray_c[2]), s.float(0.0))
-        var bg_r_v = s.fvar(s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 0)))
-        var bg_g_v = s.fvar(s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 1)))
-        var bg_b_v = s.fvar(s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 2)))
-        s.begin_if(s.logical_not(is_furnace))
-        var nubis_bg = emit_nubis_sky_clouds_and_celestial_spv(
-            s, b_globals, env_cube,
-            ray_c[0], ray_c[1], ray_c[2], fh,
-            s.load_f(bg_r_v), s.load_f(bg_g_v), s.load_f(bg_b_v),
-        )
-        s.store(bg_r_v, nubis_bg[0])
-        s.store(bg_g_v, nubis_bg[1])
-        s.store(bg_b_v, nubis_bg[2])
-        s.end_if()
-        var bg = emit_background_color(
-            s, b_globals, (s.load_f(bg_r_v), s.load_f(bg_g_v), s.load_f(bg_b_v)),
-        )
+        var bg_r = s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 0))
+        var bg_g = s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 1))
+        var bg_b = s.select_f(is_furnace, s.float(1.0), s.extract_f(env_bg, 2))
+        var bg = emit_background_color(s, b_globals, (bg_r, bg_g, bg_b))
         s.begin_if(demod_gi)
         s.store_float(b_post, post_pix_base, bg[0])
         s.store_float(b_post, s.iadd(post_pix_base, s.uint(1)), bg[1])
@@ -1775,35 +1762,7 @@ def emit_visbuffer_shade_lighting_and_output(
     var dw_r = s.fvar(s.fmul(s.fmul(kd_gi_r, cur_alb_r), s.fmul(om_rc, mb_ao[0]) if emit_clearcoat else mb_ao[0]))
     var dw_g = s.fvar(s.fmul(s.fmul(kd_gi_g, cur_alb_g), s.fmul(om_rc, mb_ao[1]) if emit_clearcoat else mb_ao[1]))
     var dw_b = s.fvar(s.fmul(s.fmul(kd_gi_b, cur_alb_b), s.fmul(om_rc, mb_ao[2]) if emit_clearcoat else mb_ao[2]))
-
-    s.begin_if(s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_AERIAL_PERSPECTIVE)), s.uint(0)))
-    var frox_far_z = s.load_float(b_globals, s.uint(131))
-    var frox_fog_d = s.load_float(b_globals, s.uint(132))
-    var ap_dist = s.select_f(
-        s.fgt(frox_fog_d, s.float(1e-6)),
-        s.nmax(s.float(0.0), s.fsub(cam_dist, frox_far_z)),
-        cam_dist,
-    )
-    var ap_rgb = emit_aerial_perspective_spv(
-        s, b_globals,
-        s.load_f(crisp_r), s.load_f(crisp_g), s.load_f(crisp_b),
-        ray_c[0], ray_c[1], ray_c[2], ap_dist,
-        sun_x, sun_y, sun_z,
-    )
-    s.store(crisp_r, ap_rgb[0])
-    s.store(crisp_g, ap_rgb[1])
-    s.store(crisp_b, ap_rgb[2])
-    var ap_log2e = s.float(-1.44269504)
-    var ap_tr_r = s.exp2(s.fmul(s.fmul(s.load_float(b_globals, s.uint(104)), ap_dist), ap_log2e))
-    var ap_tr_g = s.exp2(s.fmul(s.fmul(s.load_float(b_globals, s.uint(105)), ap_dist), ap_log2e))
-    var ap_tr_b = s.exp2(s.fmul(s.fmul(s.load_float(b_globals, s.uint(106)), ap_dist), ap_log2e))
-    s.store(dw_r, s.fmul(s.load_f(dw_r), ap_tr_r))
-    s.store(dw_g, s.fmul(s.load_f(dw_g), ap_tr_g))
-    s.store(dw_b, s.fmul(s.load_f(dw_b), ap_tr_b))
-    s.store(mod_r_v, s.fmul(s.load_f(mod_r_v), ap_tr_r))
-    s.store(mod_g_v, s.fmul(s.load_f(mod_g_v), ap_tr_g))
-    s.store(mod_b_v, s.fmul(s.load_f(mod_b_v), ap_tr_b))
-    s.end_if()
+    # Aerial perspective is applied single-path by `SotaAtmosphere` (`sota_atmo_record_apply`).
 
     s.begin_if(demod_spec)
     var pk0 = s.pack_f16x2(demod_sr, demod_sg)

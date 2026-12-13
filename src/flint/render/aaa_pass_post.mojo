@@ -22,11 +22,16 @@ from flint.platform.vulkan import (
     VulkanGpu,
 )
 from flint.render.aaa_pass_staging import zero_push_scratch
+from flint.render.spirv import AaaSpirvModule, IMAGE_FORMAT_RGBA16F, MODEL_GL_COMPUTE
 from flint.render.aaa_post_tsr import (
     AAA_POST_BLOOM_BASE,
     AAA_POST_BLOOM_MIPS,
     AaaPhysicalCamera,
+    BIND_TSR4_CUR_TEX,
+    BIND_TSR4_HDR,
+    BIND_TSR4_OUT_IMG,
     LUT3D_FLAG_CDL_ENABLE,
+    TSR4_PUSH_WORDS,
     bloom_mip_word_offset,
     dof_scratch_word_offset,
     tsr_v4_mip_bias,
@@ -45,148 +50,75 @@ from flint.render.sketch_effects import (
 from flint.core.math import Vec3
 
 
-def record_tsr_resolve_pass(
-    mut vk: VulkanGpu,
-    cur_slot: Int,
-    pipe_tsr: Int,
-    pipe_layout: Int,
-    desc_set: Int,
-    buf_post_scratch: GpuBuffer,
-    buf_hdr_out: GpuBuffer,
-    render_w: Int,
-    render_h: Int,
-    output_w: Int,
-    output_h: Int,
-    max_pix: Int,
-    frame_index: Int,
-    camera_cut: Bool,
-    furnace_white_dome: Bool,
-    tsr_history_weight: Float32,
-    tsr_sharpness: Float32,
-    mut push_scratch: List[UInt32],
-    use_prof: Bool,
-    mut next_q: Int,
-    q_limit: Int,
-    mut prof_pairs: List[Tuple[String, Int]],
-) -> Int:
-    """Records `FlintTsrV3Resolve` and copies resolved native-resolution HDR back to `buf_hdr_out`.
-    Returns `out_ldr_off` word offset inside `buf_history`."""
-    var q_tsr = next_q
-    if use_prof and q_tsr + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_tsr, PIPELINE_TOP)
-        next_q += 2
-        prof_pairs.append((String("FlintTsrV3Resolve"), q_tsr))
-    var ping_off = max_pix * 16
-    var pong_off = max_pix * 20
-    var out_ldr_off = max_pix * 24
-    var hist_in = ping_off if (frame_index & 1) == 0 else pong_off
-    var hist_out = pong_off if (frame_index & 1) == 0 else ping_off
-    var eff_hist_w = Float32(0.0) if (camera_cut or furnace_white_dome) else tsr_history_weight
-
-    zero_push_scratch(push_scratch)
-    push_scratch[0] = UInt32(render_w)
-    push_scratch[1] = UInt32(render_h)
-    push_scratch[2] = UInt32(output_w)
-    push_scratch[3] = UInt32(output_h)
-    push_scratch[4] = bitcast[DType.uint32](eff_hist_w)
-    push_scratch[5] = UInt32(hist_in)
-    push_scratch[6] = UInt32(hist_out)
-    push_scratch[7] = UInt32(AAA_POST_BLOOM_BASE)
-    push_scratch[8] = bitcast[DType.uint32](tsr_sharpness)
-    vk.dispatch_aaa(
-        cur_slot,
-        pipe_tsr,
-        pipe_layout,
-        desc_set,
-        push_scratch,
-        (output_w + 7) // 8,
-        (output_h + 7) // 8,
-    )
-    vk.memory_barrier2(
-        cur_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ)
-    )
-    vk.copy_buffer(
-        cur_slot,
-        buf_post_scratch,
-        AAA_POST_BLOOM_BASE * 4,
-        buf_hdr_out,
-        0,
-        output_w * output_h * 8 * 4,
-    )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_TRANSFER,
-        Int(ACCESS_TRANSFER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
-    if use_prof and q_tsr + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_tsr + 1, PIPELINE_BOTTOM)
-    return out_ldr_off
-
-
 def compute_live_tsr_mip_bias(render_w: Int, output_w: Int, extra_bias: Float32 = -0.42) -> Float32:
     """Computes `FlintTSR v4` resolution-aware texture LOD bias (`log2(render_w / output_w) + extra_bias`)."""
     return tsr_v4_mip_bias(Float32(max(1, render_w)) / Float32(max(1, output_w)), extra_bias)
 
 
-def record_tsr_v4_image_resolve_pass(
-    mut vk: VulkanGpu,
-    cur_slot: Int,
-    pipe_tsr_v4: Int,
-    pipe_layout: Int,
-    desc_set: Int,
-    render_w: Int,
-    render_h: Int,
-    output_w: Int,
-    output_h: Int,
-    reset_history: Bool,
-    base_blend_alpha: Float32,
-    normal_lock_thresh: Float32,
-    jitter_x_px: Float32,
-    jitter_y_px: Float32,
-    ycocg_gamma: Float32,
-    mut push_scratch: List[UInt32],
-    use_prof: Bool,
-    mut next_q: Int,
-    q_limit: Int,
-    mut prof_pairs: List[Tuple[String, Int]],
-):
-    """Records image-backed `FlintTSR v4` resolve with Halton unjittering & 3x3 YCoCg variance clipping."""
-    var q_tsr4 = next_q
-    if use_prof and q_tsr4 + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_tsr4, PIPELINE_TOP)
-        next_q += 2
-        prof_pairs.append((String("FlintTsrV4ImageResolve"), q_tsr4))
-    zero_push_scratch(push_scratch)
-    push_scratch[0] = UInt32(output_w)
-    push_scratch[1] = UInt32(output_h)
-    push_scratch[2] = UInt32(render_w)
-    push_scratch[3] = UInt32(render_h)
-    push_scratch[4] = UInt32(1) if reset_history else UInt32(0)
-    push_scratch[5] = bitcast[DType.uint32](base_blend_alpha)
-    push_scratch[6] = bitcast[DType.uint32](normal_lock_thresh)
-    push_scratch[7] = bitcast[DType.uint32](jitter_x_px)
-    push_scratch[8] = bitcast[DType.uint32](jitter_y_px)
-    push_scratch[9] = bitcast[DType.uint32](ycocg_gamma)
-    vk.dispatch_aaa(
-        cur_slot,
-        pipe_tsr_v4,
-        pipe_layout,
-        desc_set,
-        push_scratch,
-        (output_w + 7) // 8,
-        (output_h + 7) // 8,
+def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
+    """FXAA 3.11-style luma edge-detect spatial AA + bilinear upscale fallback when TSR history is disabled,
+    running cleanly even when `tsr_scale < 1.0` (`render_w < output_w`).
+    Shares `BIND_TSR4_*` layout (`tex_cur` at 2, `img_out` at 6, `b_hdr` at 0).
+    Push[0]=output_w, Push[1]=output_h, Push[2]=edge_threshold_bits, Push[3]=subpix_blend_bits,
+    Push[4]=render_w (0 -> output_w), Push[5]=render_h (0 -> output_h)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var tex_src = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
+    var img_dst = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var edge_th = s.nmax(s.float(0.02), s.push_float(2))
+    var subpix = s.nclamp(s.push_float(3), s.float(0.0), s.float(1.0))
+    var rw_in = s.push_word(4)
+    var rh_in = s.push_word(5)
+    var rw = s.select_u(s.ine(rw_in, s.uint(0)), rw_in, w)
+    var rh = s.select_u(s.ine(rh_in, s.uint(0)), rh_in, h)
+    s.return_if(s.logical_or(s.uge(dx, w), s.uge(dy, h)))
+
+    var iw_out = s.fdiv(s.float(1.0), s.float_from_uint(w))
+    var ih_out = s.fdiv(s.float(1.0), s.float_from_uint(h))
+    var iw_src = s.fdiv(s.float(1.0), s.float_from_uint(rw))
+    var ih_src = s.fdiv(s.float(1.0), s.float_from_uint(rh))
+    var u = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), iw_out)
+    var v = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), ih_out)
+
+    var cm = s.sample_2d_lod(tex_src, s.vec2(u, v), s.float(0.0))
+    var cn = s.sample_2d_lod(tex_src, s.vec2(u, s.fsub(v, ih_src)), s.float(0.0))
+    var cs = s.sample_2d_lod(tex_src, s.vec2(u, s.fadd(v, ih_src)), s.float(0.0))
+    var ce = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, iw_src), v), s.float(0.0))
+    var cw = s.sample_2d_lod(tex_src, s.vec2(s.fsub(u, iw_src), v), s.float(0.0))
+
+    var lm = s.fma(s.extract_f(cm, 0), s.float(0.299), s.fma(s.extract_f(cm, 1), s.float(0.587), s.fmul(s.extract_f(cm, 2), s.float(0.114))))
+    var ln = s.fma(s.extract_f(cn, 0), s.float(0.299), s.fma(s.extract_f(cn, 1), s.float(0.587), s.fmul(s.extract_f(cn, 2), s.float(0.114))))
+    var ls = s.fma(s.extract_f(cs, 0), s.float(0.299), s.fma(s.extract_f(cs, 1), s.float(0.587), s.fmul(s.extract_f(cs, 2), s.float(0.114))))
+    var le = s.fma(s.extract_f(ce, 0), s.float(0.299), s.fma(s.extract_f(ce, 1), s.float(0.587), s.fmul(s.extract_f(ce, 2), s.float(0.114))))
+    var lw = s.fma(s.extract_f(cw, 0), s.float(0.299), s.fma(s.extract_f(cw, 1), s.float(0.587), s.fmul(s.extract_f(cw, 2), s.float(0.114))))
+
+    var lmin = s.nmin(lm, s.nmin(s.nmin(ln, ls), s.nmin(le, lw)))
+    var lmax = s.nmax(lm, s.nmax(s.nmax(ln, ls), s.nmax(le, lw)))
+    var lrange = s.fsub(lmax, lmin)
+    var is_edge = s.fge(lrange, s.nmax(edge_th, s.fmul(lmax, s.float(0.125))))
+
+    var avg_l = s.fmul(s.fadd(s.fadd(ln, ls), s.fadd(le, lw)), s.float(0.25))
+    var blend = s.select_f(
+        is_edge,
+        s.fmul(s.nclamp(s.fdiv(s.fabs(s.fsub(avg_l, lm)), s.nmax(s.float(1e-4), lrange)), s.float(0.0), s.float(1.0)), subpix),
+        s.float(0.0),
     )
-    vk.memory_barrier2(
-        cur_slot,
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_WRITE),
-        PIPELINE_COMPUTE,
-        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
-    )
-    if use_prof and q_tsr4 + 1 < q_limit:
-        vk.write_timestamp(cur_slot, q_tsr4 + 1, PIPELINE_BOTTOM)
+    var is_horiz = s.fge(s.fabs(s.fsub(s.fadd(ln, ls), s.fmul(lm, s.float(2.0)))), s.fabs(s.fsub(s.fadd(le, lw), s.fmul(lm, s.float(2.0)))))
+    var step_u = s.select_f(is_horiz, s.float(0.0), s.fmul(iw_src, blend))
+    var step_v = s.select_f(is_horiz, s.fmul(ih_src, blend), s.float(0.0))
+    var out_c = s.sample_2d_lod(tex_src, s.vec2(s.fadd(u, step_u), s.fadd(v, step_v)), s.float(0.0))
+    s.image_write(img_dst, s.uvec2(dx, dy), out_c)
+    var out_hb = s.imul(s.iadd(s.imul(dy, w), dx), s.uint(8))
+    s.store_float(b_hdr, out_hb, s.extract_f(out_c, 0))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), s.extract_f(out_c, 1))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), s.extract_f(out_c, 2))
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), s.extract_f(cm, 3))
+    return s.finish()
 
 
 def record_tsr_v4_pack_inputs_pass(
@@ -232,8 +164,10 @@ def record_fxaa_spatial_fallback_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    render_w: Int = 0,
+    render_h: Int = 0,
 ):
-    """Records `aaa_fxaa_spatial_fallback_shader` when `tsr_history_weight <= 0.01`."""
+    """Records `aaa_fxaa_upscale_spatial_fallback_shader` when `tsr_history_weight <= 0.01` (supports `tsr_scale < 1.0`)."""
     var q_fx = next_q
     if use_prof and q_fx + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_fx, PIPELINE_TOP)
@@ -244,6 +178,8 @@ def record_fxaa_spatial_fallback_pass(
     push_scratch[1] = UInt32(output_h)
     push_scratch[2] = bitcast[DType.uint32](edge_threshold)
     push_scratch[3] = bitcast[DType.uint32](subpix_blend)
+    push_scratch[4] = UInt32(render_w if render_w > 0 else output_w)
+    push_scratch[5] = UInt32(render_h if render_h > 0 else output_h)
     vk.dispatch_aaa(
         cur_slot, pipe_fxaa, pipe_layout, desc_set, push_scratch, (output_w + 7) // 8, (output_h + 7) // 8
     )

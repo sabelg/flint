@@ -128,6 +128,8 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     var stats_on = s.ine(s.push_word(8), s.uint(0))
     var rt_base = s.push_float(9)
     var rt_slope = s.push_float(10)
+    var sw_dp_base = s.push_word(11)
+    var packed_indirect = s.ine(s.push_word(12), s.uint(0))
     var is_p1 = s.ieq(phase, s.uint(0))
 
     var inst_var = s.uvar(s.uint(0))
@@ -388,7 +390,34 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    # ---- Append VkDrawIndexedIndirectCommand + BIND_AAA_DRAW_PAIRS entry --------------------
+    # ---- Route `<2 px` screen-AABB clusters to SW micro-triangle compute rasterizer (Nanite SW) ----
+    if route == 0:
+        var proj_diam_px = s.fdiv(
+            s.fmul(wrad, scr_h),
+            s.nmax(s.float(1e-4), s.fmul(s.nmax(near_z, vz), s.nmax(s.float(1e-4), tan_y))),
+        )
+        var is_sw_micro = s.logical_and(
+            s.ine(sw_dp_base, s.uint(0)),
+            s.logical_and(
+                s.fgt(vz, s.fadd(near_z, wrad)),
+                s.flt(proj_diam_px, s.float(2.0)),
+            ),
+        )
+        s.begin_if(is_sw_micro)
+        var sw_slot = s.atomic_add_word(b_indirect, s.uint(1), s.uint(1))
+        s.store_word(b_indirect, s.uint(2), s.uint(1))
+        s.store_word(b_indirect, s.uint(3), s.uint(1))
+        s.begin_if(s.ult(sw_slot, max_draws))
+        var sw_pair_slot = s.iadd(sw_dp_base, sw_slot)
+        emit_sota_draw_pair_write(s, b_draw_pairs, sw_pair_slot, inst_idx, ml_id)
+        s.end_if()
+        s.begin_if(stats_on)
+        _ = s.atomic_add_word(b_stats, s.uint(9), s.uint(1))
+        s.end_if()
+        s.end_if()
+        s.return_if(is_sw_micro)
+
+    # ---- Append VkDrawIndexedIndirectCommand (or VkDrawIndirectCommand for PackedMeshlets) + BIND_AAA_DRAW_PAIRS ----
     var slot = s.atomic_add_word(b_indirect, s.uint(0), s.uint(1))
     s.begin_if(s.ult(slot, max_draws))
     var pair_slot = s.select_u(is_p1, slot, s.iadd(max_draws, slot))
@@ -396,8 +425,8 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     var cmd = s.iadd(s.uint(4), s.imul(slot, s.uint(5)))
     s.store_word(b_indirect, cmd, s.imul(tri_cnt, s.uint(3)))
     s.store_word(b_indirect, s.iadd(cmd, s.uint(1)), s.uint(1))
-    s.store_word(b_indirect, s.iadd(cmd, s.uint(2)), s.imul(first_tri, s.uint(3)))
-    s.store_word(b_indirect, s.iadd(cmd, s.uint(3)), s.uint(0))
+    s.store_word(b_indirect, s.iadd(cmd, s.uint(2)), s.select_u(packed_indirect, s.uint(0), s.imul(first_tri, s.uint(3))))
+    s.store_word(b_indirect, s.iadd(cmd, s.uint(3)), s.select_u(packed_indirect, pair_slot, s.uint(0)))
     s.store_word(b_indirect, s.iadd(cmd, s.uint(4)), pair_slot)
     s.end_if()
     s.begin_if(stats_on)
@@ -791,6 +820,8 @@ struct SotaGeometryGpu(Movable):
         mut self, mut vk: VulkanGpu, cmd_slot: Int, phase: Int, n_inst: Int, max_draws: Int, max_ml_per_inst: Int,
         cone: Bool, occlusion: Bool, render_w: Int, render_h: Int, lod_px: Float32, rt_active: Bool = False,
         ring_slot: Int = -1,
+        sw_dp_base: Int = 0,
+        packed_indirect_mode: Bool = False,
     ):
         var dslot = ring_slot if ring_slot >= 0 else cmd_slot
         var push = List[UInt32](length=SOTA_PUSH_WORDS, fill=0)
@@ -806,6 +837,8 @@ struct SotaGeometryGpu(Movable):
         if self.rt_safe_lod and rt_active:
             push[9] = bitcast[DType.uint32](self.rt_bias_base)
             push[10] = bitcast[DType.uint32](self.rt_bias_slope)
+        push[11] = UInt32(sw_dp_base) if sw_dp_base > 0 else UInt32(0)
+        push[12] = UInt32(1) if packed_indirect_mode else UInt32(0)
         if phase == 0:
             self.last_slot = dslot
             vk.dispatch_aaa(cmd_slot, self.pipe_cull, self.layout, self.sets_p1[dslot], push, (n_inst + 7) // 8, (max_ml_per_inst + 7) // 8)

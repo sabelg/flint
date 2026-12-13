@@ -22,8 +22,10 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_HISTORY,
-    emit_mat4_mul_point,
+    BIND_AAA_POST_SCRATCH,
+    emit_camera_ray,
     emit_vec3_cross,
+    emit_vec3_dot,
     emit_vec3_normalize,
 )
 from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
@@ -643,6 +645,7 @@ def sdf_gi_volume_cone_ao_gi_shader() -> List[UInt32]:
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_hist = s.buffer(BIND_AAA_HISTORY)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -663,17 +666,26 @@ def sdf_gi_volume_cone_ao_gi_shader() -> List[UInt32]:
     var z_lin = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
     s.return_if(s.fgt(z_lin, s.float(50000.0)))
 
-    # Reconstruct world position from pixel ray & linear depth (camera-to-surface ray)
-    var u_ndc = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), s.float_from_uint(w_u)), s.float(2.0)), s.float(1.0))
-    var v_ndc = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), s.float_from_uint(h_u)), s.float(2.0)))
-    var far_p = emit_mat4_mul_point(s, b_globals, s.uint(16), u_ndc, v_ndc, s.float(0.5))
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
-    var rdir = emit_vec3_normalize(s, s.fsub(far_p[0], cam_x), s.fsub(far_p[1], cam_y), s.fsub(far_p[2], cam_z))
-    var wx = s.fma(rdir[0], z_lin, cam_x)
-    var wy = s.fma(rdir[1], z_lin, cam_y)
-    var wz = s.fma(rdir[2], z_lin, cam_z)
+    # Reconstruct exact world position via `emit_camera_ray` + `z_lin / dot(rdir, cam_fwd)` (handles perspective & ortho!)
+    var jit_x = s.load_float(b_globals, s.uint(101))
+    var jit_y = s.load_float(b_globals, s.uint(102))
+    var fw = s.float_from_uint(w_u)
+    var fh = s.float_from_uint(h_u)
+    var fx0 = s.fsub(s.fadd(s.float_from_uint(px), s.float(0.5)), s.fmul(jit_x, s.fmul(fw, s.float(0.5))))
+    var fy0 = s.fadd(s.fadd(s.float_from_uint(py), s.float(0.5)), s.fmul(jit_y, s.fmul(fh, s.float(0.5))))
+    var u_ndc = s.fsub(s.fmul(s.fdiv(fx0, fw), s.float(2.0)), s.float(1.0))
+    var v_ndc = s.fsub(s.float(1.0), s.fmul(s.fdiv(fy0, fh), s.float(2.0)))
+    var cam_ray = emit_camera_ray(s, b_globals, u_ndc, v_ndc)
+    var rorg = cam_ray.origin
+    var rdir = cam_ray.direction
+    var fwd_x = s.load_float(b_globals, s.uint(36))
+    var fwd_y = s.load_float(b_globals, s.uint(37))
+    var fwd_z = s.load_float(b_globals, s.uint(38))
+    var cos_fwd = s.nmax(s.float(1e-4), emit_vec3_dot(s, rdir[0], rdir[1], rdir[2], fwd_x, fwd_y, fwd_z))
+    var t_ray = s.fdiv(z_lin, cos_fwd)
+    var wx = s.fma(rdir[0], t_ray, rorg[0])
+    var wy = s.fma(rdir[1], t_ray, rorg[1])
+    var wz = s.fma(rdir[2], t_ray, rorg[2])
 
     # Decode octahedral surface normal from `b_hdr[6..7]`
     var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
@@ -755,25 +767,58 @@ def sdf_gi_volume_cone_ao_gi_shader() -> List[UInt32]:
             var sx = s.fma(cd[0], t, wx)
             var sy = s.fma(cd[1], t, wy)
             var sz = s.fma(cd[2], t, wz)
-            var gx_f = s.nmax(s.float(0.0), s.nmin(s.fsub(nx_f, s.float(1.0)), s.fmul(s.fmul(s.fsub(sx, bmin_x), inv_ex), nx_f)))
-            var gy_f = s.nmax(s.float(0.0), s.nmin(s.fsub(ny_f, s.float(1.0)), s.fmul(s.fmul(s.fsub(sy, bmin_y), inv_ey), ny_f)))
-            var gz_f = s.nmax(s.float(0.0), s.nmin(s.fsub(nz_f, s.float(1.0)), s.fmul(s.fmul(s.fsub(sz, bmin_z), inv_ez), nz_f)))
-            var vx_u = s.umin(s.uint_from_float(gx_f), nx_m1)
-            var vy_u = s.umin(s.uint_from_float(gy_f), ny_m1)
-            var vz_u = s.umin(s.uint_from_float(gz_f), nz_m1)
-            var vidx = s.iadd(s.imul(s.iadd(s.imul(vy_u, nz_u), vz_u), nx_u), vx_u)
-            var v_off = s.iadd(vox_base, s.imul(vidx, s.uint(2)))
-            var w0 = s.unpack_f16x2(s.load_word(b_hist, v_off))
-            var w1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(v_off, s.uint(1))))
-            var d_val = w0[0]
+            # Trilinear `FLSD` volume sampling (voxel centers at `i + 0.5`)
+            var gx_f = s.nmax(s.float(0.0), s.nmin(s.fsub(nx_f, s.float(1.0)), s.fsub(s.fmul(s.fmul(s.fsub(sx, bmin_x), inv_ex), nx_f), s.float(0.5))))
+            var gy_f = s.nmax(s.float(0.0), s.nmin(s.fsub(ny_f, s.float(1.0)), s.fsub(s.fmul(s.fmul(s.fsub(sy, bmin_y), inv_ey), ny_f), s.float(0.5))))
+            var gz_f = s.nmax(s.float(0.0), s.nmin(s.fsub(nz_f, s.float(1.0)), s.fsub(s.fmul(s.fmul(s.fsub(sz, bmin_z), inv_ez), nz_f), s.float(0.5))))
+            var gx0 = s.ffloor(gx_f)
+            var gy0 = s.ffloor(gy_f)
+            var gz0 = s.ffloor(gz_f)
+            var fx_t = s.fsub(gx_f, gx0)
+            var fy_t = s.fsub(gy_f, gy0)
+            var fz_t = s.fsub(gz_f, gz0)
+            var ox_t = s.fsub(s.float(1.0), fx_t)
+            var oy_t = s.fsub(s.float(1.0), fy_t)
+            var oz_t = s.fsub(s.float(1.0), fz_t)
+            var vx0 = s.umin(s.uint_from_float(gx0), nx_m1)
+            var vy0 = s.umin(s.uint_from_float(gy0), ny_m1)
+            var vz0 = s.umin(s.uint_from_float(gz0), nz_m1)
+            var vx1 = s.umin(s.iadd(vx0, s.uint(1)), nx_m1)
+            var vy1 = s.umin(s.iadd(vy0, s.uint(1)), ny_m1)
+            var vz1 = s.umin(s.iadd(vz0, s.uint(1)), nz_m1)
+
+            var tri_d = s.fvar(s.float(0.0))
+            var tri_r = s.fvar(s.float(0.0))
+            var tri_g = s.fvar(s.float(0.0))
+            var tri_b = s.fvar(s.float(0.0))
+            for cy_i in range(2):
+                var cy_u = vy0 if cy_i == 0 else vy1
+                var wy_c = oy_t if cy_i == 0 else fy_t
+                var y_row = s.imul(cy_u, nz_u)
+                for cz_i in range(2):
+                    var cz_u = vz0 if cz_i == 0 else vz1
+                    var wyz_c = s.fmul(wy_c, oz_t if cz_i == 0 else fz_t)
+                    var yz_row = s.imul(s.iadd(y_row, cz_u), nx_u)
+                    for cx_i in range(2):
+                        var cx_u = vx0 if cx_i == 0 else vx1
+                        var w_c = s.fmul(wyz_c, ox_t if cx_i == 0 else fx_t)
+                        var v_off = s.iadd(vox_base, s.imul(s.iadd(yz_row, cx_u), s.uint(2)))
+                        var cw0 = s.unpack_f16x2(s.load_word(b_hist, v_off))
+                        var cw1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(v_off, s.uint(1))))
+                        s.store(tri_d, s.fma(cw0[0], w_c, s.load_f(tri_d)))
+                        s.store(tri_r, s.fma(cw0[1], w_c, s.load_f(tri_r)))
+                        s.store(tri_g, s.fma(cw1[0], w_c, s.load_f(tri_g)))
+                        s.store(tri_b, s.fma(cw1[1], w_c, s.load_f(tri_b)))
+
+            var d_val = s.load_f(tri_d)
             var exp_r = s.nmax(s.float(1e-4), s.fmul(t, s.float(0.55)))
             var ratio = s.nmax(s.float(0.0), s.nmin(s.float(1.0), s.fdiv(d_val, exp_r)))
             s.store(occ, s.fma(s.fsub(s.float(1.0), ratio), s.load_f(wt), s.load_f(occ)))
             var is_hit = s.logical_and(s.ieq(s.load_u(got_hit), s.uint(0)), s.flt(d_val, s.fmul(exp_r, s.float(0.55))))
             s.begin_if(is_hit)
-            s.store(hr, s.fmul(w0[1], s.float(0.65)))
-            s.store(hg, s.fmul(w1[0], s.float(0.65)))
-            s.store(hb, s.fmul(w1[1], s.float(0.65)))
+            s.store(hr, s.fmul(s.load_f(tri_r), s.float(0.65)))
+            s.store(hg, s.fmul(s.load_f(tri_g), s.float(0.65)))
+            s.store(hb, s.fmul(s.load_f(tri_b), s.float(0.65)))
             s.store(got_hit, s.uint(1))
             s.end_if()
             s.store(wt, s.fmul(s.load_f(wt), s.float(0.55)))
@@ -794,11 +839,29 @@ def sdf_gi_volume_cone_ao_gi_shader() -> List[UInt32]:
     var cur_r = s.load_float(b_hdr, h_base)
     var cur_g = s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))
     var cur_b = s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))
-    var out_r = s.fma(cur_r, ao_mul, gi_r)
-    var out_g = s.fma(cur_g, ao_mul, gi_g)
-    var out_b = s.fma(cur_b, ao_mul, gi_b)
-    _ = demod_gi
-    s.store_float(b_hdr, h_base, out_r)
-    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), out_g)
-    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), out_b)
+
+    # Honor `demod_gi`: when `b_hdr[0..2]` stores demodulated diffuse GI (later multiplied by
+    # surface albedo in SVGF), inject un-albedo-attenuated 1-bounce irradiance directly; when
+    # `demod_gi` is False, attenuate by diffuse albedo from `b_post[1024 + pix*8 + 3..5]` (if present)
+    # and apply conservative AO so direct sun light is not over-darkened.
+    var out_r_v = s.fvar(s.fma(cur_r, ao_mul, gi_r))
+    var out_g_v = s.fvar(s.fma(cur_g, ao_mul, gi_g))
+    var out_b_v = s.fvar(s.fma(cur_b, ao_mul, gi_b))
+    s.begin_if(s.logical_not(demod_gi))
+    var p_base = s.iadd(s.uint(1024), h_base)
+    var alb_r = s.nclamp(s.load_float(b_post, s.iadd(p_base, s.uint(3))), s.float(0.0), s.float(1.0))
+    var alb_g = s.nclamp(s.load_float(b_post, s.iadd(p_base, s.uint(4))), s.float(0.0), s.float(1.0))
+    var alb_b = s.nclamp(s.load_float(b_post, s.iadd(p_base, s.uint(5))), s.float(0.0), s.float(1.0))
+    var has_alb = s.fgt(s.fadd(alb_r, s.fadd(alb_g, alb_b)), s.float(1e-4))
+    var eff_ar = s.select_f(has_alb, alb_r, s.float(1.0))
+    var eff_ag = s.select_f(has_alb, alb_g, s.float(1.0))
+    var eff_ab = s.select_f(has_alb, alb_b, s.float(1.0))
+    var full_ao = s.fsub(s.float(1.0), s.fmul(s.fmul(ao_w, s.float(0.5)), s.fsub(s.float(1.0), ao_final)))
+    s.store(out_r_v, s.fma(cur_r, full_ao, s.fmul(gi_r, eff_ar)))
+    s.store(out_g_v, s.fma(cur_g, full_ao, s.fmul(gi_g, eff_ag)))
+    s.store(out_b_v, s.fma(cur_b, full_ao, s.fmul(gi_b, eff_ab)))
+    s.end_if()
+    s.store_float(b_hdr, h_base, s.load_f(out_r_v))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), s.load_f(out_g_v))
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), s.load_f(out_b_v))
     return s.finish()

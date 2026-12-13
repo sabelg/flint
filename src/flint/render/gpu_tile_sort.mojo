@@ -390,17 +390,31 @@ def tile_range_extract_shader(
     bind_keys: Int = 0,
     bind_ranges: Int = 1,
     push_words: Int = 16,
+    count_word: Int = -1,
 ) -> List[UInt32]:
     """SPIR-V 1.5 compute shader: extracts `[start, end)` index bounds per `tile_id` from sorted keys.
-    Push[0] = n, Push[1] = num_tiles, Push[2] = ranges_off.
-    """
+    Push[0] = max_n, Push[1] = num_tiles, Push[2] = ranges_off,
+    Push[3] = optional `count_word_plus_1` (when `count_word >= 0` or `Push[3] > 0`, reads live `expanded_keys`
+    directly from `b_ranges[count_word]` — e.g. `b_meta[GS3D_META_EXPANDED_KEYS_WORD]` — instead of scanning all
+    `max_keys` sentinels!)."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=TILE_SORT_BLOCK_SIZE, group_height=1, push_words=push_words)
     var b_keys = s.buffer(bind_keys)
     var b_ranges = b_keys if bind_ranges == bind_keys else s.buffer(bind_ranges)
     var gid = s.invocation_axis(0)
-    var n = s.push_word(0)
+    var n_cap = s.push_word(0)
     var num_tiles = s.push_word(1)
     var r_off = s.push_word(2)
+    var n_v = s.uvar(n_cap)
+    if count_word >= 0:
+        var live_n = s.load_word(b_ranges, s.uint(UInt32(count_word)))
+        s.store(n_v, s.umin(n_cap, live_n))
+    else:
+        var cw_p1 = s.push_word(3)
+        s.begin_if(s.ine(cw_p1, s.uint(0)))
+        var live_n = s.load_word(b_ranges, s.isub(cw_p1, s.uint(1)))
+        s.store(n_v, s.umin(n_cap, live_n))
+        s.end_if()
+    var n = s.load_u(n_v)
     s.return_if(s.uge(gid, n))
 
     var cur_tile = s.shr(s.load_word(b_keys, gid), s.uint(16))
