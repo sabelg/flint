@@ -80,7 +80,7 @@ from flint.studio.agent_bus import (
     ROLE_QA_PLAYTESTER,
     ROLE_SCENE_BUILDER,
 )
-from flint.studio.agent_critic import AgentCritic
+from flint.studio.agent_critic import AgentCritic, CriticMetrics
 from flint.studio.agent_director import (
     DIRECTOR_STAGE_LAYOUT,
     DirectorGraph,
@@ -1146,6 +1146,54 @@ def test_v9_explainer_mcp_cad_and_live_scene() raises:
     assets.close()
 
 
+def test_v13g_fifo_director_critic_queue() raises:
+    print("  [12/12] v13-G (#089): FIFO multi-stage Director critic queue (agent_id -> stage_id attribution)...")
+    var rt = StudioAgentRuntime()
+    var graph = DirectorGraph.brief_to_playable("v13g fifo", workspace_trusted=True)
+    var critic = AgentCritic()
+    var toasts = ToastManager()
+    var metrics = CriticMetrics()
+    metrics.state_hash = UInt64(0x1337)
+    var px = List[UInt32](length=8 * 8, fill=UInt32(0xFF4488CC))
+
+    # Create two concurrent pooled ACP slots bound to distinct Director stages (stage 0 & stage 1)
+    var s0 = rt.acquire_pooled_acp_session(ROLE_SCENE_BUILDER, 0, "sess_stage_0", McpSessionAuth(UInt64(201)), UInt32(201))
+    var s1 = rt.acquire_pooled_acp_session(ROLE_LOOKDEV_ARTIST, 1, "sess_stage_1", McpSessionAuth(UInt64(202)), UInt32(202))
+    assert_true(s0 >= 0 and s1 >= 0 and s0 != s1)
+    assert_equal(rt.stage_id_for_agent_id(UInt32(201)), 0)
+    assert_equal(rt.stage_id_for_agent_id(UInt32(202)), 1)
+
+    # Start both stages in DirectorGraph and mark them both ready/running concurrently
+    _ = graph.begin_stage(0, UInt64(10), 1)
+    graph.nodes[1].status = 1  # running concurrently
+    graph.nodes[1].turns_used = 1
+    graph.nodes[0].turns_used = 1
+
+    # Complete stage 1 (agent 202) FIRST, then stage 0 (agent 201) SECOND — FIFO must preserve [202, 201]!
+    rt.enqueue_critic_target(UInt32(202), "end_turn")
+    rt.enqueue_critic_target(UInt32(201), "end_turn")
+    assert_equal(len(rt.pending_critic_agent_ids), 2)
+    assert_true(rt.has_pending_critic())
+
+    # First evaluate_post_turn_critic pops agent 202 -> completes stage 1 (NOT stage 0!)
+    _ = rt.evaluate_post_turn_critic(critic, metrics, px, 8, 8, graph, True, toasts)
+    assert_equal(len(rt.pending_critic_agent_ids), 1)
+    assert_true(rt.has_pending_critic())
+    assert_true(graph.nodes[1].status != 1, "stage 1 (agent 202) must be resolved first in FIFO order")
+    assert_equal(graph.nodes[0].status, 1, "stage 0 (agent 201) must remain untouched until popped next")
+
+    # Second evaluate_post_turn_critic pops agent 201 -> completes stage 0!
+    _ = rt.evaluate_post_turn_critic(critic, metrics, px, 8, 8, graph, True, toasts)
+    assert_equal(len(rt.pending_critic_agent_ids), 0)
+    assert_false(rt.has_pending_critic())
+    assert_true(graph.nodes[0].status != 1, "stage 0 (agent 201) must be resolved second in FIFO order")
+
+    # Empty pop returns (False, 0, "")
+    var empty_pop = rt.pop_next_critic_target()
+    assert_false(empty_pop[0])
+    assert_equal(empty_pop[1], UInt32(0))
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -1161,4 +1209,5 @@ def main() raises:
     test_wave2a_mcp_security_director_critic_and_avc1()
     test_v8_agent_memory_director_critic_and_mcp_tracks()
     test_v9_explainer_mcp_cad_and_live_scene()
-    print("[PASS] All 11 agent hardening + v8 + v9 suites PASSED!")
+    test_v13g_fifo_director_critic_queue()
+    print("[PASS] All 12 agent hardening + v8 + v9 + v13-G suites PASSED!")

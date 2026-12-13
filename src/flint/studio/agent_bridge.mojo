@@ -535,9 +535,10 @@ struct StudioAgentRuntime(Movable):
     var memory_digest: String  # cached `<1.5 KB` `.flint/memory/` digest injected into session_preamble
     var active_director_stage: Int  # live DirectorGraph stage dispatched over ACP (-1 = none)
     var last_turn_completed_seq: UInt64  # increments on every non-swallowed AE_DONE
-    var last_turn_completed_agent_id: UInt32
     var last_turn_completed_reason: String
-    var auto_critic_pending: Bool  # set on AE_DONE so Studio runs post-turn AgentCritic.evaluate()
+    var pending_critic_agent_ids: List[UInt32]  # FIFO queue of completed ACP agent_ids awaiting post-turn critic (#089)
+    var pending_critic_reasons: List[String]
+    var auto_critic_pending: Bool  # compat mirror of `len(pending_critic_agent_ids) > 0` (also honors direct test trigger)
     var acp_pool: List[PooledAcpSlot]  # pooled per-stage/per-role ACP sessions for concurrent multi-agent turns
     var active_pool_idx: Int
     var last_auth_session_id: String
@@ -567,8 +568,9 @@ struct StudioAgentRuntime(Movable):
         self.memory_digest = String()
         self.active_director_stage = -1
         self.last_turn_completed_seq = UInt64(0)
-        self.last_turn_completed_agent_id = UInt32(0)
         self.last_turn_completed_reason = String()
+        self.pending_critic_agent_ids = List[UInt32]()
+        self.pending_critic_reasons = List[String]()
         self.auto_critic_pending = False
         self.acp_pool = List[PooledAcpSlot]()
         self.active_pool_idx = -1
@@ -943,6 +945,45 @@ struct StudioAgentRuntime(Movable):
         _ = graph.record_turn(stage_id)
         return rc
 
+    def enqueue_critic_target(mut self, agent_id: UInt32, reason: String = "end_turn"):
+        """Enqueues a completed ACP agent turn onto the FIFO post-turn critic queue (`#089`)."""
+        self.pending_critic_agent_ids.append(agent_id)
+        self.pending_critic_reasons.append(reason)
+        self.auto_critic_pending = True
+
+    def has_pending_critic(self) -> Bool:
+        """True while any completed ACP turn (or legacy trigger) awaits post-turn critic evaluation."""
+        return len(self.pending_critic_agent_ids) > 0 or self.auto_critic_pending
+
+    def pop_next_critic_target(mut self) -> Tuple[Bool, UInt32, String]:
+        """Pops the oldest pending `(agent_id, reason)` from the FIFO critic queue (`#089`)."""
+        if len(self.pending_critic_agent_ids) > 0:
+            var aid = self.pending_critic_agent_ids[0]
+            var reason = self.pending_critic_reasons[0] if len(self.pending_critic_reasons) > 0 else String("end_turn")
+            var rem_ids = List[UInt32](capacity=max(0, len(self.pending_critic_agent_ids) - 1))
+            var rem_rsn = List[String](capacity=max(0, len(self.pending_critic_reasons) - 1))
+            for i in range(1, len(self.pending_critic_agent_ids)):
+                rem_ids.append(self.pending_critic_agent_ids[i])
+                rem_rsn.append(self.pending_critic_reasons[i] if i < len(self.pending_critic_reasons) else String("end_turn"))
+            self.pending_critic_agent_ids = rem_ids^
+            self.pending_critic_reasons = rem_rsn^
+            self.auto_critic_pending = len(self.pending_critic_agent_ids) > 0
+            return (True, aid, reason)
+        if self.auto_critic_pending:
+            self.auto_critic_pending = False
+            var fallback_reason = self.last_turn_completed_reason if self.last_turn_completed_reason.byte_length() > 0 else String("end_turn")
+            return (True, UInt32(0), fallback_reason)
+        return (False, UInt32(0), String())
+
+    def stage_id_for_agent_id(self, agent_id: UInt32) -> Int:
+        """Resolves `acp_pool[i].agent_id -> stage_id` (`-1` when unbound or interactive)."""
+        if agent_id == UInt32(0):
+            return -1
+        for i in range(len(self.acp_pool)):
+            if self.acp_pool[i].agent_id == agent_id and self.acp_pool[i].stage_id >= 0:
+                return self.acp_pool[i].stage_id
+        return -1
+
     def evaluate_post_turn_critic(
         mut self,
         mut critic: AgentCritic,
@@ -954,17 +995,22 @@ struct StudioAgentRuntime(Movable):
         has_director: Bool,
         mut toasts: ToastManager,
     ) -> Tuple[CriticVerdict, Int, UInt64, Int]:
-        """Runs post-turn `AgentCritic.evaluate()` and advances/rolls back any active `DirectorGraph` stage.
+        """Runs post-turn `AgentCritic.evaluate()` for the next FIFO completed agent turn (`#089`),
+        mapping `acp_pool[i].agent_id -> stage_id` so concurrent Director stage completions are
+        never misattributed.
 
         Returns `(verdict, next_stage_id, rollback_tx_id, rollback_step_id)`.
         """
-        self.auto_critic_pending = False
+        var popped = self.pop_next_critic_target()
+        var target_aid = popped[1] if popped[0] else UInt32(0)
         var verdict = critic.evaluate(metrics, current_pixels, w, h)
         var next_stage = -1
         var rb_tx = critic.baseline_tx_id
         var rb_step = critic.baseline_step_id
         if has_director:
-            var sid = director.active_running_stage()
+            var sid = self.stage_id_for_agent_id(target_aid)
+            if sid < 0:
+                sid = director.active_running_stage()
             if sid < 0:
                 sid = self.active_director_stage
             if sid >= 0:
@@ -982,7 +1028,8 @@ struct StudioAgentRuntime(Movable):
                 )
                 var comp = director.complete_stage(sid, verdict, art^)
                 next_stage = comp[1]
-                self.active_director_stage = -1
+                if self.active_director_stage == sid:
+                    self.active_director_stage = -1
                 if comp[0]:
                     _ = toasts.push(TOAST_SUCCESS, "Director Stage Passed", comp[2])
                 else:
@@ -1569,10 +1616,9 @@ struct StudioAgentRuntime(Movable):
                 self._drop_answered_acp_approvals(bus, aid)
                 bus.end_turn(aid, reason, now_sec)
                 self.last_turn_completed_seq += UInt64(1)
-                self.last_turn_completed_agent_id = aid
                 self.last_turn_completed_reason = reason
                 if reason == "end_turn":
-                    self.auto_critic_pending = True
+                    self.enqueue_critic_target(aid, reason)
                     _ = toasts.push(TOAST_SUCCESS, "Agent Turn Complete", "Pooled stage ready for critic")
                 else:
                     _ = toasts.push(TOAST_WARN, "Agent Turn Ended", reason)

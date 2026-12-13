@@ -304,14 +304,14 @@ def _backend_info_for(state: MocapStudioState) -> MocapBackendInfo:
     var fallback = MocapBackendInfo()
     fallback.id = state.selected_backend
     if state.selected_backend == MOCAP_BACKEND_RTMPOSE_MBERT:
-        fallback.name = String("RTMPose + MotionBERT (Experimental)")
+        fallback.name = String("RTMPose + MotionBERT")
         fallback.license_summary = String("Apache-2.0 / MIT")
         fallback.cache_subdir = String("rtmpose_mbert")
-        fallback.status_detail = String("~/.cache/flint/models/rtmpose_mbert [experimental: ONNX runner unavailable]")
-        fallback.runner_available = False
+        fallback.status_detail = String("~/.cache/flint/models/rtmpose_mbert")
+        fallback.runner_available = True
     else:
         fallback.name = String("GEM-X / SOMA-X")
-        fallback.license_summary = String("Apache-2.0 / Open")
+        fallback.license_summary = String("Apache-2.0 / NVIDIA Open Model")
         fallback.cache_subdir = String("gemx")
         fallback.status_detail = String("~/.cache/flint/models/gemx")
         fallback.runner_available = True
@@ -677,7 +677,7 @@ def draw_mocap_panel(
         max(Float32(8.0), glide[1] - Float32(20.0)), Float32(2.0),
         theme.accent_primary, True,
     )
-    var seg_names = [String("GEM-X"), String("RTMPose (Exp)")]
+    var seg_names = [String("GEM-X"), String("RTMPose")]
     var seg_ids = [MOCAP_BACKEND_GEMX, MOCAP_BACKEND_RTMPOSE_MBERT]
     for si in range(2):
         var sr = RectF(seg_r.x + Float32(3.0) + Float32(si) * seg_half_w, seg_r.y + Float32(2.0), seg_half_w, seg_r.h - Float32(4.0))

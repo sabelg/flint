@@ -724,12 +724,15 @@ def test_v9_creative_audio_code_timeline_kimodo_cutover() raises:
     assert_equal(ad.active_track_mask(), UInt64(0))
     var rep_muted = ad.inspect_mix_spectrum_lufs(duration_sec=Float32(0.12), include_biome=False)
     assert_true(rep_muted.silence_ratio > Float32(0.99), "Muting all tracks via bitmask must silence inspect_mix_spectrum_lufs")
-    # Solo track 1 (unmuted) -> mask == 2 -> only d2 retained
+    # Solo track 1 (unmuted) -> mask == 2 -> AST/track-level muting on Program.tracks keeps only d2
     ad.track_muted[1] = False
     ad.track_solo[1] = True
     assert_equal(ad.active_track_mask(), UInt64(2))
-    var filtered = ad.filter_cycles_code_by_track_mask(ad.cycles_code)
-    assert_true(filtered.find("d2") >= 0 and filtered.find("d1") < 0, "Solo bitmask must filter d1 out and keep d2")
+    var masked_prog = ad.compile_masked_program(ad.cycles_code)
+    assert_equal(len(masked_prog.tracks), 1, "AST/track-level muting must leave only soloed d2 in Program.tracks")
+    assert_equal(masked_prog.tracks[0].name, "d2")
+    var eff_script = ad.muted_cycles_script_for_audio_server(ad.cycles_code)
+    assert_true(eff_script.find("d1 $ silence") >= 0, "AudioServer script must silence muted d1 cleanly without line scraping")
     var asrv = AudioServer(48000)
     ad.sync_to_audio_server(asrv)
     assert_equal(ad.last_synced_track_mask, UInt64(2))

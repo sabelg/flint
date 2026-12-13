@@ -1294,6 +1294,12 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + "}",
             )
 
+        if (
+            studio.project_root.byte_length() == 0
+            and self.workspace_root.byte_length() > 0
+            and not studio.hot_reload_host.trust_policy.requires_sig_check()
+        ):
+            studio.configure_hot_reload_trust_policy(self.workspace_root)
         var reloaded = studio.load_gameplay_plugin(abs_so)
         if not reloaded:
             return (
@@ -2149,8 +2155,6 @@ struct McpServerV2(Movable, McpTransportHandler):
                                 created_eids.append(se)
                                 affected_eids.append(se)
 
-            studio._suppress_undo_record = False
-
             if failed_idx >= 0:
                 _ = studio._restore_world_blob(before_blob)
                 studio._restore_selection(prev_ids, prev_primary, prev_anchor)
@@ -2162,6 +2166,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 studio.proc_materials = prev_proc_mats^
                 studio._sync_compat_view()
                 studio.invalidate_capture_cache()
+                studio._suppress_undo_record = False
                 return (
                     True,
                     '{"ok":false,"error":' + json_quote(failed_err)
@@ -2170,6 +2175,8 @@ struct McpServerV2(Movable, McpTransportHandler):
                     + ',"rolled_back":true'
                     + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
                 )
+
+            studio._suppress_undo_record = False
 
             var primary_id = affected_eids[0] if len(affected_eids) > 0 else -1
             Self._record_art_tx(
@@ -6385,6 +6392,13 @@ struct McpServerV2(Movable, McpTransportHandler):
         var eco_instances_placed = 0
         var eco_textures_uploaded = 0
         var eco_uvs_preserved = 0
+        var eco_bark_draws = 0
+        var eco_leaf_draws = 0
+        var eco_tint_vertices = 0
+        var eco_atlases_baked = False
+        if do_ecology and eco_batches > 0:
+            out.ecology_batches.cache.ensure_species_atlases()
+            eco_atlases_baked = out.ecology_batches.cache.atlases_baked
         if spawn_ents:
             var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
             if terrain_tris > 0:
@@ -6422,12 +6436,15 @@ struct McpServerV2(Movable, McpTransportHandler):
                     record_undo=True,
                 )
 
-            # Upload SpeciesAssetCache bark + sprig textures once when renderer is live (`#079`)
+            # Upload SpeciesAssetCache bark + sprig albedo/normal textures once when renderer is live (`#079`)
             var bark_albedo_slot = -1
             var bark_normal_slot = -1
             var sprig_oak_slot = -1
+            var sprig_oak_nrm_slot = -1
             var sprig_conifer_slot = -1
+            var sprig_conifer_nrm_slot = -1
             var sprig_palm_slot = -1
+            var sprig_palm_nrm_slot = -1
             var r_tex = studio.app.resources.get_ptr_mut[ScalableRenderer]()
             if r_tex and out.ecology_batches.cache.atlases_baked:
                 ref cache = out.ecology_batches.cache
@@ -6457,6 +6474,10 @@ struct McpServerV2(Movable, McpTransportHandler):
                     sprig_oak_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(s_bytes, 512, 512)
                     if sprig_oak_slot >= 0:
                         eco_textures_uploaded += 1
+                if len(cache.oak_sprig_normals_512) >= 512 * 512:
+                    sprig_oak_nrm_slot = r_tex.value()[unsafe_offset=0].upload_bc5_normal_texture(cache.oak_sprig_normals_512, 512, 512)
+                    if sprig_oak_nrm_slot >= 0:
+                        eco_textures_uploaded += 1
                 if len(cache.conifer_sprig_rgba_512) >= 512 * 512:
                     var s_bytes = List[UInt8](capacity=512 * 512 * 4)
                     for pi in range(512 * 512):
@@ -6467,6 +6488,10 @@ struct McpServerV2(Movable, McpTransportHandler):
                         s_bytes.append(UInt8((c >> 24) & 255))
                     sprig_conifer_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(s_bytes, 512, 512)
                     if sprig_conifer_slot >= 0:
+                        eco_textures_uploaded += 1
+                if len(cache.conifer_sprig_normals_512) >= 512 * 512:
+                    sprig_conifer_nrm_slot = r_tex.value()[unsafe_offset=0].upload_bc5_normal_texture(cache.conifer_sprig_normals_512, 512, 512)
+                    if sprig_conifer_nrm_slot >= 0:
                         eco_textures_uploaded += 1
                 if len(cache.palm_sprig_rgba_512) >= 512 * 512:
                     var s_bytes = List[UInt8](capacity=512 * 512 * 4)
@@ -6479,16 +6504,22 @@ struct McpServerV2(Movable, McpTransportHandler):
                     sprig_palm_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(s_bytes, 512, 512)
                     if sprig_palm_slot >= 0:
                         eco_textures_uploaded += 1
+                if len(cache.palm_sprig_normals_512) >= 512 * 512:
+                    sprig_palm_nrm_slot = r_tex.value()[unsafe_offset=0].upload_bc5_normal_texture(cache.palm_sprig_normals_512, 512, 512)
+                    if sprig_palm_nrm_slot >= 0:
+                        eco_textures_uploaded += 1
 
-            # Materialize ALL `out.ecology_batches` instances (64-instance cap lifted, UVs/colors & impostor textures preserved!)
+            # Materialize ALL `out.ecology_batches` instances with separate Bark/Leaf draws & `inst.tint` (`#079`)
             for bi in range(eco_batches):
                 ref batch = out.ecology_batches.batches[bi]
                 if len(batch.instances) == 0 or batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets):
                     continue
                 ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
                 var is_impostor = batch.lod_state == PLANT_LOD_IMPOSTOR
-                var proto = NativeMesh()
+                var sub_protos = List[NativeMesh](capacity=2)
+                var sub_kinds = List[Int](capacity=2)  # 0=Impostor, 1=Bark, 2=Leaf
                 if is_impostor:
+                    var proto = NativeMesh()
                     var rad = max(Float32(0.6), asset.impostor_radius)
                     var c = asset.impostor_center
                     var pts = [
@@ -6519,15 +6550,16 @@ struct McpServerV2(Movable, McpTransportHandler):
                     var qidx = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
                     for qi in range(12):
                         proto.indices.append(qidx[qi])
+                    sub_protos.append(proto^)
+                    sub_kinds.append(0)
                 else:
-                    var parts = List[NativeMesh](capacity=2)
                     if asset.trunk_mesh.triangle_count() > 0:
-                        parts.append(asset.trunk_mesh.copy())
+                        sub_protos.append(asset.trunk_mesh.copy())
+                        sub_kinds.append(1)
                     if asset.leaf_mesh.triangle_count() > 0:
-                        parts.append(asset.leaf_mesh.copy())
-                    if len(parts) > 0:
-                        proto = proc_merge(parts)
-                if proto.triangle_count() <= 0:
+                        sub_protos.append(asset.leaf_mesh.copy())
+                        sub_kinds.append(2)
+                if len(sub_protos) == 0:
                     continue
 
                 var imp_tex_slot = -1
@@ -6545,90 +6577,118 @@ struct McpServerV2(Movable, McpTransportHandler):
                     if imp_tex_slot >= 0:
                         eco_textures_uploaded += 1
 
-                var nv = len(proto.positions) // 3
-                var has_uvs = len(proto.texcoords) == nv * 2
-                var has_cols = len(proto.colors) == nv * 4
                 var total_inst = len(batch.instances)
-                var chunk_inst = max(1, 200000 // max(1, nv))
-                var chunk_idx = 0
-                var start_i = 0
-                while start_i < total_inst:
-                    var end_i = min(total_inst, start_i + chunk_inst)
-                    var batch_mesh = NativeMesh()
-                    var v_off = 0
-                    for ii in range(start_i, end_i):
-                        ref inst = batch.instances[ii]
-                        var cy = cos(inst.yaw_rad)
-                        var sy = sin(inst.yaw_rad)
-                        var sc = max(Float32(0.2), inst.scale)
-                        for vi in range(nv):
-                            var lx = proto.positions[vi * 3 + 0] * sc
-                            var ly = proto.positions[vi * 3 + 1] * sc
-                            var lz = proto.positions[vi * 3 + 2] * sc
-                            batch_mesh.positions.append(inst.x + lx * cy - lz * sy)
-                            batch_mesh.positions.append(inst.y + ly)
-                            batch_mesh.positions.append(inst.z + lx * sy + lz * cy)
-                            if len(proto.normals) == nv * 3:
-                                var nx = proto.normals[vi * 3 + 0]
-                                var ny = proto.normals[vi * 3 + 1]
-                                var nz = proto.normals[vi * 3 + 2]
-                                batch_mesh.normals.append(nx * cy - nz * sy)
-                                batch_mesh.normals.append(ny)
-                                batch_mesh.normals.append(nx * sy + nz * cy)
+                eco_instances_placed += total_inst
+                for sp_i in range(len(sub_protos)):
+                    ref proto = sub_protos[sp_i]
+                    var sub_kind = sub_kinds[sp_i]
+                    var nv = len(proto.positions) // 3
+                    var has_uvs = len(proto.texcoords) == nv * 2
+                    var has_cols = len(proto.colors) == nv * 4
+                    var chunk_inst = max(1, 200000 // max(1, nv))
+                    var chunk_idx = 0
+                    var start_i = 0
+                    while start_i < total_inst:
+                        var end_i = min(total_inst, start_i + chunk_inst)
+                        var batch_mesh = NativeMesh()
+                        var v_off = 0
+                        for ii in range(start_i, end_i):
+                            ref inst = batch.instances[ii]
+                            var cy = cos(inst.yaw_rad)
+                            var sy = sin(inst.yaw_rad)
+                            var sc = max(Float32(0.2), inst.scale)
+                            var tr = max(Float32(0.0), min(Float32(2.0), inst.tint.x))
+                            var tg = max(Float32(0.0), min(Float32(2.0), inst.tint.y))
+                            var tb = max(Float32(0.0), min(Float32(2.0), inst.tint.z))
+                            for vi in range(nv):
+                                var lx = proto.positions[vi * 3 + 0] * sc
+                                var ly = proto.positions[vi * 3 + 1] * sc
+                                var lz = proto.positions[vi * 3 + 2] * sc
+                                batch_mesh.positions.append(inst.x + lx * cy - lz * sy)
+                                batch_mesh.positions.append(inst.y + ly)
+                                batch_mesh.positions.append(inst.z + lx * sy + lz * cy)
+                                if len(proto.normals) == nv * 3:
+                                    var nx = proto.normals[vi * 3 + 0]
+                                    var ny = proto.normals[vi * 3 + 1]
+                                    var nz = proto.normals[vi * 3 + 2]
+                                    batch_mesh.normals.append(nx * cy - nz * sy)
+                                    batch_mesh.normals.append(ny)
+                                    batch_mesh.normals.append(nx * sy + nz * cy)
+                                else:
+                                    batch_mesh.normals.append(Float32(0.0))
+                                    batch_mesh.normals.append(Float32(1.0))
+                                    batch_mesh.normals.append(Float32(0.0))
+                                if has_uvs:
+                                    batch_mesh.texcoords.append(proto.texcoords[vi * 2 + 0])
+                                    batch_mesh.texcoords.append(proto.texcoords[vi * 2 + 1])
+                                var base_r = Float32(Int(proto.colors[vi * 4 + 0])) if has_cols else Float32(255.0)
+                                var base_g = Float32(Int(proto.colors[vi * 4 + 1])) if has_cols else Float32(255.0)
+                                var base_b = Float32(Int(proto.colors[vi * 4 + 2])) if has_cols else Float32(255.0)
+                                var base_a = proto.colors[vi * 4 + 3] if has_cols else UInt8(255)
+                                batch_mesh.colors.append(UInt8(max(0, min(255, Int(base_r * tr + Float32(0.5))))))
+                                batch_mesh.colors.append(UInt8(max(0, min(255, Int(base_g * tg + Float32(0.5))))))
+                                batch_mesh.colors.append(UInt8(max(0, min(255, Int(base_b * tb + Float32(0.5))))))
+                                batch_mesh.colors.append(base_a)
+                                eco_tint_vertices += 1
+                            for ti in range(len(proto.indices)):
+                                batch_mesh.indices.append(proto.indices[ti] + v_off)
+                            v_off += nv
+                        if len(batch_mesh.texcoords) > 0:
+                            eco_uvs_preserved += len(batch_mesh.texcoords) // 2
+                        var e_col = (
+                            Vec3(0.38, 0.29, 0.22) if sub_kind == 1
+                            else (Vec3(0.24, 0.48, 0.24) if sub_kind == 2 else Vec3(0.28, 0.44, 0.26))
+                        )
+                        var e_rough = Float32(0.88) if sub_kind == 1 else (Float32(0.72) if sub_kind == 2 else Float32(0.84))
+                        var e_mid = 0
+                        var r_eco = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+                        if r_eco:
+                            var ma = MaterialAsset(base_color=e_col, roughness=e_rough, metallic=0.0)
+                            if sub_kind == 0:
+                                if imp_tex_slot >= 0:
+                                    ma.set_albedo_slot(imp_tex_slot)
+                                ma.alpha_cutoff = Float32(0.45)
+                            elif sub_kind == 1:
+                                if bark_albedo_slot >= 0:
+                                    ma.set_albedo_slot(bark_albedo_slot)
+                                if bark_normal_slot >= 0:
+                                    ma.set_normal_slot(bark_normal_slot)
                             else:
-                                batch_mesh.normals.append(Float32(0.0))
-                                batch_mesh.normals.append(Float32(1.0))
-                                batch_mesh.normals.append(Float32(0.0))
-                            if has_uvs:
-                                batch_mesh.texcoords.append(proto.texcoords[vi * 2 + 0])
-                                batch_mesh.texcoords.append(proto.texcoords[vi * 2 + 1])
-                            if has_cols:
-                                batch_mesh.colors.append(proto.colors[vi * 4 + 0])
-                                batch_mesh.colors.append(proto.colors[vi * 4 + 1])
-                                batch_mesh.colors.append(proto.colors[vi * 4 + 2])
-                                batch_mesh.colors.append(proto.colors[vi * 4 + 3])
-                        for ti in range(len(proto.indices)):
-                            batch_mesh.indices.append(proto.indices[ti] + v_off)
-                        v_off += nv
-                        eco_instances_placed += 1
-                    if len(batch_mesh.texcoords) > 0:
-                        eco_uvs_preserved += len(batch_mesh.texcoords) // 2
-                    var e_col = Vec3(0.22, 0.48, 0.24) if not is_impostor else Vec3(0.28, 0.44, 0.26)
-                    var e_mid = 0
-                    var r_eco = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-                    if r_eco:
-                        var ma = MaterialAsset(base_color=e_col, roughness=0.86, metallic=0.0)
-                        if is_impostor and imp_tex_slot >= 0:
-                            ma.set_albedo_slot(imp_tex_slot)
-                        elif not is_impostor:
-                            var sprig_slot = (
-                                sprig_conifer_slot if asset.foliage_style == 1
-                                else (sprig_palm_slot if asset.foliage_style == 2 else sprig_oak_slot)
-                            )
-                            if sprig_slot >= 0:
-                                ma.set_albedo_slot(sprig_slot)
-                            elif bark_albedo_slot >= 0:
-                                ma.set_albedo_slot(bark_albedo_slot)
-                            if bark_normal_slot >= 0:
-                                ma.set_normal_slot(bark_normal_slot)
-                        var emat_id = r_eco.value()[unsafe_offset=0].register_material(ma)
-                        e_mid = r_eco.value()[unsafe_offset=0].register_mesh(batch_mesh, emat_id, build_lods=False)
-                    var tag = "Impostor" if is_impostor else "Mesh"
-                    var suffix = ("_C" + String(chunk_idx)) if chunk_idx > 0 else String("")
-                    var eeid = studio.spawn_entity(
-                        name="WorldRecipe_Ecology_" + tag + "_B" + String(bi) + suffix,
-                        position=Vec3(0.0, 0.0, 0.0),
-                        collider_half_extents=Vec3(Float32(1.0), Float32(1.5), Float32(1.0)),
-                        base_color=e_col,
-                        roughness=Float32(0.86),
-                        metallic=Float32(0.0),
-                        mesh_id=e_mid,
-                        record_undo=True,
-                    )
-                    if eeid >= 0:
-                        eco_entities_spawned += 1
-                    start_i = end_i
-                    chunk_idx += 1
+                                var sprig_slot = (
+                                    sprig_conifer_slot if asset.foliage_style == 1
+                                    else (sprig_palm_slot if asset.foliage_style == 2 else sprig_oak_slot)
+                                )
+                                var sprig_nrm = (
+                                    sprig_conifer_nrm_slot if asset.foliage_style == 1
+                                    else (sprig_palm_nrm_slot if asset.foliage_style == 2 else sprig_oak_nrm_slot)
+                                )
+                                if sprig_slot >= 0:
+                                    ma.set_albedo_slot(sprig_slot)
+                                if sprig_nrm >= 0:
+                                    ma.set_normal_slot(sprig_nrm)
+                                ma.alpha_cutoff = Float32(0.45)
+                            var emat_id = r_eco.value()[unsafe_offset=0].register_material(ma)
+                            e_mid = r_eco.value()[unsafe_offset=0].register_mesh(batch_mesh, emat_id, build_lods=False)
+                        var tag = "Bark" if sub_kind == 1 else ("Leaf" if sub_kind == 2 else "Impostor")
+                        var suffix = ("_C" + String(chunk_idx)) if chunk_idx > 0 else String("")
+                        var eeid = studio.spawn_entity(
+                            name="WorldRecipe_Ecology_" + tag + "_B" + String(bi) + suffix,
+                            position=Vec3(0.0, 0.0, 0.0),
+                            collider_half_extents=Vec3(Float32(1.0), Float32(1.5), Float32(1.0)),
+                            base_color=e_col,
+                            roughness=e_rough,
+                            metallic=Float32(0.0),
+                            mesh_id=e_mid,
+                            record_undo=True,
+                        )
+                        if eeid >= 0:
+                            eco_entities_spawned += 1
+                            if sub_kind == 1:
+                                eco_bark_draws += 1
+                            elif sub_kind == 2:
+                                eco_leaf_draws += 1
+                        start_i = end_i
+                        chunk_idx += 1
             studio.invalidate_capture_cache()
 
         # Sync live WorldRecipeGraph + RecipeCache HIT/MISS badges into PANEL_GRAPH_INSPECTOR
@@ -6662,6 +6722,14 @@ struct McpServerV2(Movable, McpTransportHandler):
             + String(eco_textures_uploaded)
             + ',"ecology_uvs_preserved":'
             + String(eco_uvs_preserved)
+            + ',"ecology_atlases_baked":'
+            + ("true" if eco_atlases_baked else "false")
+            + ',"ecology_bark_draws":'
+            + String(eco_bark_draws)
+            + ',"ecology_leaf_draws":'
+            + String(eco_leaf_draws)
+            + ',"ecology_tint_vertices":'
+            + String(eco_tint_vertices)
             + ',"settlement_wired_into_ecology":'
             + ("true" if (do_ecology and w_id >= 0) else "false")
             + ',"terrain_entity_id":'

@@ -427,12 +427,22 @@ def _argb_to_rgba8_bytes(pixels: List[UInt32]) -> List[UInt8]:
 
 
 struct PaneTemporalIsolationState(Movable):
-    """Saved main-viewport TSR/temporal & VisBuffer/Depth handles restored after rendering a
-    secondary Quad-View or PiP pane (`#100`), guaranteeing secondary panes never clobber
-    main-viewport TSR history or `gpu.vis_img`/`gpu.depth_img`."""
+    """Saved main-viewport resolution, Hi-Z, TSR/temporal & VisBuffer/Depth handles restored after
+    rendering a secondary Quad-View or PiP pane (`#100`), guaranteeing secondary panes render at
+    pane resolution `(p_w, p_h)` and never clobber main-viewport TSR history or `gpu.vis_img`/`gpu.depth_img`."""
     var active: Bool
     var pane_idx: Int
     var swapped_images: Bool
+    var prev_output_w: Int
+    var prev_output_h: Int
+    var prev_render_w: Int
+    var prev_render_h: Int
+    var pane_output_w: Int
+    var pane_output_h: Int
+    var pane_render_w: Int
+    var pane_render_h: Int
+    var prev_enable_hiz_cull: Bool
+    var prev_hiz_valid: Bool
     var prev_commit_image_history: Bool
     var prev_image_history_valid: Bool
     var prev_tsr4_history_valid: Bool
@@ -448,6 +458,16 @@ struct PaneTemporalIsolationState(Movable):
         self.active = False
         self.pane_idx = -1
         self.swapped_images = False
+        self.prev_output_w = 0
+        self.prev_output_h = 0
+        self.prev_render_w = 0
+        self.prev_render_h = 0
+        self.pane_output_w = 0
+        self.pane_output_h = 0
+        self.pane_render_w = 0
+        self.pane_render_h = 0
+        self.prev_enable_hiz_cull = True
+        self.prev_hiz_valid = False
         self.prev_commit_image_history = True
         self.prev_image_history_valid = False
         self.prev_tsr4_history_valid = False
@@ -756,24 +776,47 @@ struct StudioViewportController(Movable):
         scissor_w: Int,
         scissor_h: Int,
     ) -> PaneTemporalIsolationState:
-        """Isolates secondary Quad-View / PiP pane rendering (`#100`):
-        1. Allocates/updates `pane_targets[pane_idx]` and records its `(scissor_w, scissor_h)`.
-        2. Saves main-viewport TSR/temporal state (`commit_image_history`, `image_history_valid`,
-           `tsr4_history_valid`, `tsr4_parity`, `tsr4_frames_executed`, `has_prev_vp`,
-           `prev_view_proj`, `prev_cam_pos`, `frame_index`, `tsr_history_weight`) and disables
-           history writes so secondary panes never clobber main-viewport TSR history.
-        3. Swaps `gpu.vis_img`/`gpu.depth_img` with `pane_targets[pane_idx]`'s dedicated
-           `vis_img`/`depth_img` (rebinding `gpu.desc_set`) so main-viewport VisBuffer/Depth
-           survive secondary pane renders untouched."""
+        """Isolates secondary Quad-View / PiP pane rendering at true per-pane resolution (`#100`):
+        1. Computes clamped per-pane output/render extents `(eff_sw, eff_sh)` / `(pane_ren_w, pane_ren_h)`,
+           updates `pane_targets[pane_idx]`, and switches `gpu.output_w/h` & `gpu.render_w/h` so every
+           Vulkan `set_viewport_and_scissor`, compute dispatch, and LDR blit executes strictly at pane
+           resolution (never full window dimensions and zero `ren.resize()` thrashing).
+        2. Saves main-viewport Hi-Z & TSR/temporal state and disables history/Hi-Z writes so secondary
+           panes never clobber main-viewport TSR history or Hi-Z occlusion buffers.
+        3. Swaps `gpu.vis_img`/`gpu.depth_img` with `pane_targets[pane_idx]`'s pane-resolution
+           `vis_img`/`depth_img` (rebinding `gpu.desc_set`) so main-viewport VisBuffer/Depth survive
+           secondary pane renders untouched."""
         var st = PaneTemporalIsolationState()
         if pane_idx < 0 or pane_idx >= MAX_VIEWPORT_PANES:
             return st^
         st.active = True
         st.pane_idx = pane_idx
-        var eff_sw = max(1, min(scissor_w, max(1, gpu.output_w))) if gpu.output_w > 0 else max(1, scissor_w)
-        var eff_sh = max(1, min(scissor_h, max(1, gpu.output_h))) if gpu.output_h > 0 else max(1, scissor_h)
+        var main_out_w = gpu.output_w
+        var main_out_h = gpu.output_h
+        var main_ren_w = gpu.render_w
+        var main_ren_h = gpu.render_h
+        var eff_sw = max(1, min(scissor_w, max(1, main_out_w))) if main_out_w > 0 else max(1, scissor_w)
+        var eff_sh = max(1, min(scissor_h, max(1, main_out_h))) if main_out_h > 0 else max(1, scissor_h)
+        var tsr_s = gpu.tsr_scale if (gpu.tsr_scale > Float32(0.05) and gpu.tsr_scale <= Float32(1.0)) else Float32(1.0)
+        var pane_ren_w = max(1, Int(Float32(eff_sw) * tsr_s + Float32(0.5)))
+        var pane_ren_h = max(1, Int(Float32(eff_sh) * tsr_s + Float32(0.5)))
+        if main_ren_w > 0:
+            pane_ren_w = min(pane_ren_w, main_ren_w)
+        if main_ren_h > 0:
+            pane_ren_h = min(pane_ren_h, main_ren_h)
+
         self.pane_targets[pane_idx].set_scissor_extent(eff_sw, eff_sh)
 
+        st.prev_output_w = main_out_w
+        st.prev_output_h = main_out_h
+        st.prev_render_w = main_ren_w
+        st.prev_render_h = main_ren_h
+        st.pane_output_w = eff_sw
+        st.pane_output_h = eff_sh
+        st.pane_render_w = pane_ren_w
+        st.pane_render_h = pane_ren_h
+        st.prev_enable_hiz_cull = gpu.enable_hiz_cull
+        st.prev_hiz_valid = gpu.hiz_valid
         st.prev_commit_image_history = gpu.commit_image_history
         st.prev_image_history_valid = gpu.image_history_valid
         st.prev_tsr4_history_valid = gpu.tsr4_history_valid
@@ -785,16 +828,24 @@ struct StudioViewportController(Movable):
         st.prev_frame_index = gpu.frame_index
         st.prev_tsr_history_weight = gpu.tsr_history_weight
 
-        # Prevent secondary panes from reading or overwriting main-viewport TSR history
+        # Prevent secondary panes from reading or overwriting main-viewport TSR history or Hi-Z pyramid
         gpu.commit_image_history = False
         gpu.image_history_valid = False
         gpu.tsr4_history_valid = False
         gpu.has_prev_vp = False
         gpu.tsr_history_weight = Float32(0.0)
+        gpu.enable_hiz_cull = False
+        gpu.hiz_valid = False
 
-        if gpu.active and gpu.vk.device != 0 and gpu.output_w > 0 and gpu.output_h > 0:
+        # Cut over GPU render/output extents to per-pane resolution (main buffers remain >= pane needs)
+        gpu.output_w = eff_sw
+        gpu.output_h = eff_sh
+        gpu.render_w = pane_ren_w
+        gpu.render_h = pane_ren_h
+
+        if gpu.active and gpu.vk.device != 0 and eff_sw > 0 and eff_sh > 0:
             if self.pane_targets[pane_idx].ensure_vulkan_allocated(
-                gpu, gpu.output_w, gpu.output_h, gpu.render_w, gpu.render_h
+                gpu, eff_sw, eff_sh, pane_ren_w, pane_ren_h
             ):
                 if (
                     self.pane_targets[pane_idx].vis_img.image != 0
@@ -809,6 +860,10 @@ struct StudioViewportController(Movable):
                         gpu.vk.write_aaa_texture(gpu.desc_set, BIND_AAA_VIS_TEX, 0, gpu.samp_nearest, gpu.vis_img.view)
                         gpu.vk.write_aaa_texture(gpu.desc_set, BIND_AAA_DEPTH_TEX, 0, gpu.samp_linear_clamp, gpu.depth_img.view)
                     st.swapped_images = True
+        else:
+            _ = self.pane_targets[pane_idx].ensure_logical_size(eff_sw, eff_sh)
+            self.pane_targets[pane_idx].render_w = pane_ren_w
+            self.pane_targets[pane_idx].render_h = pane_ren_h
         self.isolated_pane_renders += 1
         return st^
 
@@ -817,8 +872,8 @@ struct StudioViewportController(Movable):
         mut st: PaneTemporalIsolationState,
         mut gpu: FlintAaaVulkanRenderer,
     ):
-        """Restores main-viewport `gpu.vis_img`/`gpu.depth_img`, descriptor bindings, and saved
-        TSR/temporal state after rendering a secondary pane (`#100`)."""
+        """Restores main-viewport resolution, `gpu.vis_img`/`gpu.depth_img`, descriptor bindings,
+        Hi-Z flags, and saved TSR/temporal state after rendering a secondary pane (`#100`)."""
         if not st.active:
             return
         if st.swapped_images and st.pane_idx >= 0 and st.pane_idx < MAX_VIEWPORT_PANES:
@@ -850,6 +905,12 @@ struct StudioViewportController(Movable):
                         )
             st.swapped_images = False
 
+        gpu.output_w = st.prev_output_w
+        gpu.output_h = st.prev_output_h
+        gpu.render_w = st.prev_render_w
+        gpu.render_h = st.prev_render_h
+        gpu.enable_hiz_cull = st.prev_enable_hiz_cull
+        gpu.hiz_valid = st.prev_hiz_valid
         gpu.commit_image_history = st.prev_commit_image_history
         gpu.image_history_valid = st.prev_image_history_valid
         gpu.tsr4_history_valid = st.prev_tsr4_history_valid
@@ -881,16 +942,20 @@ struct StudioViewportController(Movable):
         if pane_idx < 0 or pane_idx >= MAX_VIEWPORT_PANES or not renderer.uses_vulkan():
             return -1
         ref gpu = renderer.gpu_slot[0]
-        var w = gpu.output_w
-        var h = gpu.output_h
+        var sw = self.pane_targets[pane_idx].scissor_w
+        var sh = self.pane_targets[pane_idx].scissor_h
+        var w = min(gpu.output_w, sw) if sw > 0 else gpu.output_w
+        var h = min(gpu.output_h, sh) if sh > 0 else gpu.output_h
         if not gpu.active or gpu.vk.device == 0 or w <= 0 or h <= 0 or gpu.buf_history.vk_buffer == 0:
             return -1
-        var max_pix = max(w * h, gpu.render_w * gpu.render_h)
+        var max_pix = max(gpu.output_w * gpu.output_h, gpu.render_w * gpu.render_h)
         var ldr_byte_off = max_pix * 24 * 4
         if ldr_byte_off + w * h * 4 > gpu.buf_history.size:
             return -1
 
-        if not self.pane_targets[pane_idx].ensure_vulkan_allocated(gpu, w, h, gpu.render_w, gpu.render_h):
+        var rw = min(gpu.render_w, w) if gpu.render_w > 0 else w
+        var rh = min(gpu.render_h, h) if gpu.render_h > 0 else h
+        if not self.pane_targets[pane_idx].ensure_vulkan_allocated(gpu, w, h, rw, rh):
             return -1
         var dst_slot = self.pane_targets[pane_idx].color_slot
         self.pane_tex_dims[pane_idx] = (w, h)

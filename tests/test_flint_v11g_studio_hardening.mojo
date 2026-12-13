@@ -34,7 +34,7 @@ from flint.render.plugin import PointLightComponent
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.studio.agent_critic import AgentCritic, GATE_STATUS_UNRENDERED
-from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.audio_deck_panel import AudioDeckPanelState, AudioDeckStepGridCache
 from flint.studio.code_drawer import CodeDrawer
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
 from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
@@ -42,7 +42,6 @@ from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
 from flint.studio.studio_app import FlintStudioState, StudioStyleComponent
 from flint.studio.studio_mcp_handlers import McpServerV2
 from flint.studio.studio_ui_panels import (
-    AudioDeckStepGridCache,
     apply_world_recipe_eval_to_studio,
     sync_graph_inspector_entity_shader_ir,
 )
@@ -405,9 +404,120 @@ def test_v12g_per_pane_coop_acp_kimodo_ide_mcp() raises:
     studio_m.agent_runtime.stop_all_pooled_slots()
 
 
+def test_v13g_activation_and_deletion() raises:
+    # 1. #100: Per-pane resolution cutover during begin_secondary_pane_isolation / end_secondary_pane_isolation
+    var ctrl = StudioViewportController()
+    var gpu = FlintAaaVulkanRenderer()
+    gpu.output_w = 1280
+    gpu.output_h = 720
+    gpu.render_w = 1280
+    gpu.render_h = 720
+    gpu.tsr_scale = Float32(1.0)
+    gpu.enable_hiz_cull = True
+    gpu.hiz_valid = True
+    var iso = ctrl.begin_secondary_pane_isolation(2, gpu, 320, 180)
+    assert_equal(gpu.output_w, 320, "secondary pane must render at pane output_w, not full window")
+    assert_equal(gpu.output_h, 180, "secondary pane must render at pane output_h, not full window")
+    assert_equal(gpu.render_w, 320, "secondary pane must render at pane render_w")
+    assert_equal(gpu.render_h, 180, "secondary pane must render at pane render_h")
+    assert_false(gpu.enable_hiz_cull)
+    assert_false(gpu.hiz_valid)
+    assert_equal(ctrl.pane_targets[2].width, 320)
+    assert_equal(ctrl.pane_targets[2].height, 180)
+    ctrl.end_secondary_pane_isolation(iso, gpu)
+    assert_equal(gpu.output_w, 1280, "end_secondary_pane_isolation must restore main output_w")
+    assert_equal(gpu.output_h, 720, "end_secondary_pane_isolation must restore main output_h")
+    assert_equal(gpu.render_w, 1280)
+    assert_equal(gpu.render_h, 720)
+    assert_true(gpu.enable_hiz_cull)
+    assert_true(gpu.hiz_valid)
+
+    # 2. #063: Consolidated AudioDeckPanelState.step_grid + AST/track-level multi-line muting
+    var ad = AudioDeckPanelState()
+    var multi_code = 'd1 $ s "bd sn"\n  # gain 0.9\nd2 $ s "hh*4"\n  # gain 0.6'
+    var ev = ad.eval_and_analyze_cycles(multi_code, bpm=Float32(120.0), duration_sec=Float32(0.1))
+    assert_true(ev[0])
+    assert_equal(len(ad.step_grid.track_names), 2)
+    ad.track_muted[0] = True
+    var mprog = ad.compile_masked_program(multi_code)
+    assert_equal(len(mprog.tracks), 1, "AST/track-level muting must preserve d2 and mute d1 cleanly")
+    assert_equal(mprog.tracks[0].name, "d2")
+    var srv_code = ad.muted_cycles_script_for_audio_server(multi_code)
+    assert_true(srv_code.find("d1 $ silence") >= 0 and srv_code.find("# gain 0.6") >= 0)
+    var prev_step0 = ad.step_grid.is_step_active(0, 0)
+    assert_true(ad.toggle_step(0, 0))
+    assert_equal(ad.step_grid.is_step_active(0, 0), not prev_step0)
+
+    # 3. #073, #079, #105, #025: Real STEP mesh spawn, Ecology bark/leaf atlases+tint, Live Explainer meshes+Quat+title, HotReloadTrustPolicy
+    var studio = FlintStudioState(project_root=".")
+    assert_true(studio.hot_reload_host.trust_policy.is_enforced(), "#025: Studio HotReloadHost must enforce workspace-scoped trust policy")
+    var outside_check = studio.hot_reload_host.trust_policy.verify_source_path("/tmp/untrusted_v13g_plugin.so")
+    assert_false(outside_check[0], "#025: Plugin outside workspace_root must be rejected fail-closed")
+
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=".")
+    mcp.initialized = True
+
+    # #105: tools/list includes title on studio.build_explainer_and_qa + preset title override works
+    var list_j = mcp.handle_jsonrpc('{"jsonrpc":"2.0","id":10,"method":"tools/list","params":{}}', studio, assets, pool)
+    var exp_pos = list_j.find("studio.build_explainer_and_qa")
+    assert_true(exp_pos >= 0)
+    assert_true(list_j.find('\\"title\\"', exp_pos) >= 0 or list_j.find('"title"', exp_pos) >= 0, "explainer schema must advertise title")
+
+    var r_preset = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"preset":"turbofan","title":"V13G Custom Jet"}}}',
+        studio, assets, pool,
+    )
+    assert_true(r_preset.find("V13G Custom Jet") >= 0, "title_override must forward to explainer_preset_by_name: " + r_preset)
+
+    # #073: cad.import_step(spawn=true) tessellates B-Rep and registers real mesh (NOT 0.5m placeholder box)
+    var r_step_out = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"cad.build_and_export_step","arguments":{"preset":"mounting_plate","out_step":"build/test_v13g_plate.step"}}}',
+        studio, assets, pool,
+    )
+    assert_true(r_step_out.find('\\"ok\\":true') >= 0 or r_step_out.find('"ok":true') >= 0)
+    var pre_ents = len(studio.entities)
+    var r_step_imp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"cad.import_step","arguments":{"step_path":"build/test_v13g_plate.step","spawn":true}}}',
+        studio, assets, pool,
+    )
+    _ = remove_file("build/test_v13g_plate.step")
+    assert_true(r_step_imp.find('\\"spawned_entities\\":1') >= 0 or r_step_imp.find('"spawned_entities":1') >= 0, r_step_imp)
+    assert_true(len(studio.entities) > pre_ents)
+    var step_ent = studio.entities[len(studio.entities) - 1].copy()
+    assert_true(step_ent.mesh_id > 0, "#073: cad.import_step(spawn=true) must register a real mesh_id > 0, got " + String(step_ent.mesh_id))
+    assert_true(
+        abs(step_ent.collider_half_extents.x - Float32(0.5)) > Float32(1e-3)
+        or abs(step_ent.collider_half_extents.y - Float32(0.5)) > Float32(1e-3),
+        "#073: spawned STEP solid must use real B-Rep AABB half-extents rather than 0.5m placeholder",
+    )
+
+    # #105: studio.build_explainer_and_qa(scene_path="live") resolves real NativeMesh + rotates by Quat
+    studio.entities[step_ent.entity_id].rotation = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.5707963))
+    var r_live = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"studio.build_explainer_and_qa","arguments":{"scene_path":"live","title":"Live STEP Assembly"}}}',
+        studio, assets, pool,
+    )
+    assert_true(r_live.find('\\"ok\\":true') >= 0 or r_live.find('"ok":true') >= 0, r_live)
+    assert_true(r_live.find("Live STEP Assembly") >= 0, r_live)
+    assert_true(r_live.find('\\"resolved_live_meshes\\":0') < 0 and r_live.find('"resolved_live_meshes":0') < 0, "#105: must resolve real live NativeMesh: " + r_live)
+
+    # #079: world.build_recipe bakes species atlases, emits separate bark/leaf draws, and propagates inst.tint
+    var r_eco = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"world.build_recipe","arguments":{"biome":"temperate","ecology_max_plants":48,"grid_size":20,"spawn":true}}}',
+        studio, assets, pool,
+    )
+    assert_true(r_eco.find('\\"ecology_atlases_baked\\":true') >= 0 or r_eco.find('"ecology_atlases_baked":true') >= 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_bark_draws\\":0') < 0 and r_eco.find('"ecology_bark_draws":0') < 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_leaf_draws\\":0') < 0 and r_eco.find('"ecology_leaf_draws":0') < 0, r_eco)
+    assert_true(r_eco.find('\\"ecology_tint_vertices\\":0') < 0 and r_eco.find('"ecology_tint_vertices":0') < 0, r_eco)
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
     test_task3_and_task4_studio_integrations()
     test_v12g_per_pane_coop_acp_kimodo_ide_mcp()
-    print("PASS: test_flint_v11g_studio_hardening (4/4)")
+    test_v13g_activation_and_deletion()
+    print("PASS: test_flint_v11g_studio_hardening (5/5)")

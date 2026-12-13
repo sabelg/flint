@@ -7,8 +7,11 @@ VFX compilation, procedural studies, CAD B-Rep/STEP/DXF, MeshQA & 3D benchmarkin
 packing, video/reel rendering, SfM poses, floorplans, octa impostors, and city-world export.
 """
 from std.collections import List
-from std.math import max, min
+from std.math import abs, max, min
+from std.memory import bitcast
 from flint.ai.arena import ArenaReport, run_arena_benchmark
+from flint.assets.flpk_v3 import Handle
+from flint.assets.server import AssetServer, CookedMeshAsset
 from flint.ai.game_verify import GameVerifyReport, verify_agent_env
 from flint.ai.learning_envs import BigOWarehouseEnv, HarmonyChordBandEnv, PidRocketLanderEnv
 from flint.anim.char_refine import (
@@ -132,11 +135,13 @@ from flint.procedural.step_export import (
 from flint.procedural.step_import import import_brep_assembly_step
 from flint.procedural.textures import TexCanvas
 from flint.procedural.urban_twilight import build_ferris_wheel_mesh, extrude_city_buildings_mesh
+from flint.render.material_graph import MaterialAsset
 from flint.render.octa_impostor import (
     bake_octa_impostor_atlas,
     export_impostor_atlas_pngs,
     raymarch_octa_impostor,
 )
+from flint.render.render_world import ScalableRenderer
 from flint.render.sunset_clouds import render_twilight_city_flyover
 from flint.studio.dxf_html import export_dxf_diff_html, export_dxf_viewer_html
 from flint.studio.expert_prompts import (
@@ -162,6 +167,78 @@ from flint.vfx.asset_bank import VfxAssetBank
 from flint.vfx.effect_tree import EffectTree
 from flint.vfx.executor import evaluate_vfx_checklist, execute_effect_tree
 from flint.vfx.recombine import recombine_effect_trees, vfx_preset_by_name
+
+
+def _mesh_half_extents(m: NativeMesh) -> Vec3:
+    """Computes real AABB half-extents of `m` (with minimum 0.02 m floor per axis)."""
+    var nv = len(m.positions) // 3
+    if nv <= 0:
+        return Vec3(Float32(0.5), Float32(0.5), Float32(0.5))
+    var mn_x = m.positions[0]
+    var mn_y = m.positions[1]
+    var mn_z = m.positions[2]
+    var mx_x = mn_x
+    var mx_y = mn_y
+    var mx_z = mn_z
+    for vi in range(1, nv):
+        var x = m.positions[vi * 3 + 0]
+        var y = m.positions[vi * 3 + 1]
+        var z = m.positions[vi * 3 + 2]
+        if x < mn_x: mn_x = x
+        if y < mn_y: mn_y = y
+        if z < mn_z: mn_z = z
+        if x > mx_x: mx_x = x
+        if y > mx_y: mx_y = y
+        if z > mx_z: mx_z = z
+    return Vec3(
+        max(Float32(0.02), (mx_x - mn_x) * Float32(0.5)),
+        max(Float32(0.02), (mx_y - mn_y) * Float32(0.5)),
+        max(Float32(0.02), (mx_z - mn_z) * Float32(0.5)),
+    )
+
+
+def _resolve_studio_entity_mesh(
+    studio: FlintStudioState,
+    mesh_id: Int,
+    mesh_handle_packed: UInt64,
+) -> Tuple[Bool, NativeMesh]:
+    """Resolves a live `StudioEntityView`'s actual `NativeMesh` via `ScalableRenderer.cpu_meshes[mesh_id]`
+    or `AssetServer.meshes` (`mesh_handle_packed`) before falling back to a primitive (`#105`)."""
+    var rend_opt = studio.app.resources.get_ptr[ScalableRenderer]()
+    if rend_opt and mesh_id >= 0 and mesh_id < len(rend_opt.value()[unsafe_offset=0].cpu_meshes):
+        ref rm = rend_opt.value()[unsafe_offset=0].cpu_meshes[mesh_id]
+        if len(rm.positions) >= 9 and len(rm.indices) >= 3:
+            return (True, rm.copy())
+    if mesh_handle_packed != UInt64(0):
+        var srv_opt = studio.app.resources.get_ptr[AssetServer]()
+        if srv_opt:
+            var h = Handle[CookedMeshAsset](
+                UInt32(mesh_handle_packed & UInt64(0xFFFFFFFF)),
+                UInt32(mesh_handle_packed >> UInt64(32)),
+            )
+            var cm_opt = srv_opt.value()[unsafe_offset=0].meshes.get_ptr(h)
+            if cm_opt:
+                ref g = cm_opt.value()[unsafe_offset=0].geom
+                var nv = len(g.vertex_words) // 12
+                if nv >= 3 and len(g.index_words) >= 3:
+                    var out = NativeMesh()
+                    for vi in range(nv):
+                        var b = vi * 12
+                        out.positions.append(bitcast[DType.float32](g.vertex_words[b + 0]))
+                        out.positions.append(bitcast[DType.float32](g.vertex_words[b + 1]))
+                        out.positions.append(bitcast[DType.float32](g.vertex_words[b + 2]))
+                        out.normals.append(bitcast[DType.float32](g.vertex_words[b + 3]))
+                        out.normals.append(bitcast[DType.float32](g.vertex_words[b + 4]))
+                        out.normals.append(bitcast[DType.float32](g.vertex_words[b + 5]))
+                        out.texcoords.append(bitcast[DType.float32](g.vertex_words[b + 9]))
+                        out.texcoords.append(bitcast[DType.float32](g.vertex_words[b + 10]))
+                    for ii in range(len(g.index_words)):
+                        var idx_v = Int(g.index_words[ii])
+                        if idx_v >= 0 and idx_v < nv:
+                            out.indices.append(idx_v)
+                    if len(out.indices) >= 3:
+                        return (True, out^)
+    return (False, NativeMesh())
 
 
 @no_inline
@@ -372,6 +449,8 @@ def dispatch_mcp_assets_tool(
 
         var deck: ExplainerDeck
         var source_tag: String
+        var resolved_live_meshes = 0
+        var live_triangles = 0
         if glb_raw.byte_length() > 0:
             try:
                 var safe_glb = _sanitize_workspace_path(workspace_root, glb_raw, allow_root_dir=False)
@@ -395,15 +474,40 @@ def dispatch_mcp_assets_tool(
                     if not studio.entities[ei].alive or not studio.entities[ei].visible:
                         continue
                     var ent = studio.entities[ei].copy()
-                    var sx = max(Float32(0.05), ent.scale.x)
-                    var sy = max(Float32(0.05), ent.scale.y)
-                    var sz = max(Float32(0.05), ent.scale.z)
-                    var m = proc_box(sx, sy, sz, bevel=Float32(0.0), smooth=False)
+                    var sx = ent.scale.x if abs(ent.scale.x) >= Float32(0.05) else (Float32(-0.05) if ent.scale.x < Float32(0.0) else Float32(0.05))
+                    var sy = ent.scale.y if abs(ent.scale.y) >= Float32(0.05) else (Float32(-0.05) if ent.scale.y < Float32(0.0) else Float32(0.05))
+                    var sz = ent.scale.z if abs(ent.scale.z) >= Float32(0.05) else (Float32(-0.05) if ent.scale.z < Float32(0.0) else Float32(0.05))
+                    var res_m = _resolve_studio_entity_mesh(studio, ent.mesh_id, ent.mesh_handle.packed)
+                    var used_real = res_m[0]
+                    var m: NativeMesh
+                    if used_real:
+                        m = res_m[1].copy()
+                        resolved_live_meshes += 1
+                    else:
+                        m = proc_box(abs(sx), abs(sy), abs(sz), bevel=Float32(0.0), smooth=False)
+                    var q = ent.rotation.normalized()
                     var nv = len(m.positions) // 3
+                    var has_nrm = len(m.normals) == nv * 3
+                    var inv_sx = Float32(1.0) / sx
+                    var inv_sy = Float32(1.0) / sy
+                    var inv_sz = Float32(1.0) / sz
                     for vi in range(nv):
-                        m.positions[vi * 3 + 0] += ent.translation.x
-                        m.positions[vi * 3 + 1] += ent.translation.y
-                        m.positions[vi * 3 + 2] += ent.translation.z
+                        var lx = m.positions[vi * 3 + 0] * (sx if used_real else Float32(1.0))
+                        var ly = m.positions[vi * 3 + 1] * (sy if used_real else Float32(1.0))
+                        var lz = m.positions[vi * 3 + 2] * (sz if used_real else Float32(1.0))
+                        var wp = q.rotate(Vec3(lx, ly, lz)) + ent.translation
+                        m.positions[vi * 3 + 0] = wp.x
+                        m.positions[vi * 3 + 1] = wp.y
+                        m.positions[vi * 3 + 2] = wp.z
+                        if has_nrm:
+                            var nx = m.normals[vi * 3 + 0] * (inv_sx if used_real else Float32(1.0))
+                            var ny = m.normals[vi * 3 + 1] * (inv_sy if used_real else Float32(1.0))
+                            var nz = m.normals[vi * 3 + 2] * (inv_sz if used_real else Float32(1.0))
+                            var wn = q.rotate(Vec3(nx, ny, nz)).normalized()
+                            m.normals[vi * 3 + 0] = wn.x
+                            m.normals[vi * 3 + 1] = wn.y
+                            m.normals[vi * 3 + 2] = wn.z
+                    live_triangles += m.triangle_count()
                     m.name = ent.name
                     smeshes.append(m^)
                     snames.append(ent.name)
@@ -419,6 +523,8 @@ def dispatch_mcp_assets_tool(
                     return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
         else:
             deck = explainer_preset_by_name(preset_name)
+            if title_override.byte_length() > 0:
+                deck.title = title_override
             source_tag = "preset:" + deck.slug
 
         var rep = run_explainer_qa(deck)
@@ -447,7 +553,10 @@ def dispatch_mcp_assets_tool(
         var out_vis = (
             '{"ok":' + ("true" if rep.passed else "false")
             + ',"preset":' + json_quote(deck.slug)
+            + ',"title":' + json_quote(deck.title)
             + ',"source":' + json_quote(source_tag)
+            + ',"resolved_live_meshes":' + String(resolved_live_meshes)
+            + ',"live_triangles":' + String(live_triangles)
             + ',"routed_engine":' + json_quote(routed_engine)
             + ',"route_confidence":' + String(Float64(route_conf))
             + ',"parts_checked":' + String(rep.parts_checked)
@@ -523,24 +632,40 @@ def dispatch_mcp_assets_tool(
         ref res = imp[2]
         var total_vol = Float64(0.0)
         var spawned_n = 0
+        var spawned_tris = 0
+        var spawned_mesh_ids = String("[")
         for si in range(len(res.solids)):
             total_vol += Float64(brep_measure(res.solids[si]).volume)
             if spawn_ents and res.ok:
                 var s_mesh = brep_to_mesh(res.solids[si])
                 var s_name = res.solids[si].name if res.solids[si].name.byte_length() > 0 else ("StepSolid_" + String(si))
+                s_mesh.name = s_name
+                var half_ext = _mesh_half_extents(s_mesh)
+                var s_mid = 0
+                var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+                if rend_opt and s_mesh.triangle_count() > 0:
+                    ref ren = rend_opt.value()[unsafe_offset=0]
+                    var mat_id = ren.register_material(
+                        MaterialAsset(base_color=Vec3(0.68, 0.72, 0.78), roughness=Float32(0.45), metallic=Float32(0.65))
+                    )
+                    s_mid = ren.register_mesh(s_mesh, mat_id, build_lods=False)
                 var eid = studio.spawn_entity(
                     name=s_name,
                     position=Vec3(Float32(0.0), Float32(0.0), Float32(0.0)),
-                    collider_half_extents=Vec3(Float32(0.5), Float32(0.5), Float32(0.5)),
+                    collider_half_extents=half_ext,
                     base_color=Vec3(0.68, 0.72, 0.78),
                     roughness=Float32(0.45),
                     metallic=Float32(0.65),
-                    mesh_id=0,
+                    mesh_id=s_mid,
                     record_undo=True,
                 )
                 if eid >= 0:
+                    if spawned_n > 0:
+                        spawned_mesh_ids += ","
+                    spawned_mesh_ids += String(s_mid)
                     spawned_n += 1
-                _ = len(s_mesh.indices)
+                    spawned_tris += s_mesh.triangle_count()
+        spawned_mesh_ids += "]"
         var out_imp = (
             '{"ok":' + ("true" if res.ok else "false")
             + ',"solid_count":' + String(len(res.solids))
@@ -552,6 +677,8 @@ def dispatch_mcp_assets_tool(
             + ',"units_mm":' + ("true" if res.units_mm else "false")
             + ',"total_volume_m3":' + String(total_vol)
             + ',"spawned_entities":' + String(spawned_n)
+            + ',"spawned_triangles":' + String(spawned_tris)
+            + ',"spawned_mesh_ids":' + spawned_mesh_ids
             + ',"error":' + json_quote(res.error) + "}"
         )
         return (True, not res.ok, out_imp^)

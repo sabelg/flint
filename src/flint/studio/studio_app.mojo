@@ -38,6 +38,7 @@ from flint.ai import AiPlugin, BehaviorTreeComponent, register_ai_codecs
 from flint.ai.behavior_tree import BtExecutionState
 from flint.app.hot_reload import (
     HotReloadHost,
+    HotReloadTrustPolicy,
     POD_FIELD_BOOL,
     POD_FIELD_COLOR_RGB,
     POD_FIELD_F32,
@@ -2450,6 +2451,7 @@ struct FlintStudioState(Movable):
     var input_rebind_context: String
     var input_rebind_action: String
     var hot_reload_host: HotReloadHost
+    var _hot_reload_policy_root: String
     var gameplay_so_path: String
     var _synced_pod_schema_epoch: UInt64
     var _insp_add_comp_idx: Int
@@ -2783,6 +2785,7 @@ struct FlintStudioState(Movable):
         self.input_rebind_context = ""
         self.input_rebind_action = ""
         self.hot_reload_host = HotReloadHost()
+        self._hot_reload_policy_root = String()
         self.gameplay_so_path = String()
         self._synced_pod_schema_epoch = UInt64(0)
         self._insp_add_comp_idx = 0
@@ -2999,6 +3002,7 @@ struct FlintStudioState(Movable):
         # Registered once at startup so the unit cube's mesh id is identical in every session
         # (saved scenes store renderer mesh ids; a lazy registration order would differ per session).
         _ = self.default_cube_mesh_id()
+        self.configure_hot_reload_trust_policy(project_root)
 
     def shutdown(mut self):
         self.art_jobs.cancel_all()
@@ -5005,11 +5009,11 @@ struct FlintStudioState(Movable):
             var fh = frames[0].height
             var take = (
                 run_rtmpose_mbert_image_sequence(
-                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox()
                 )
                 if use_rtmpose
                 else run_gemx_image_sequence(
-                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox()
                 )
             )
             take.source_path = src
@@ -6382,8 +6386,8 @@ struct FlintStudioState(Movable):
 
     def broadcast_art_env_coop(mut self):
         """Emits an `EDLT_OP_ENV_PATCH` capturing `self.art_env` into `StudioCoopBridge` and
-        stamps/coalesces `self.undo_stack.last()`."""
-        if self._applying_remote_coop:
+        stamps/coalesces `self.undo_stack.last()` (never pushes undo while `_suppress_undo_record`)."""
+        if self._applying_remote_coop or self._suppress_undo_record:
             return
         var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var prev = self.coop_bridge.latest_env_patch
@@ -7012,14 +7016,16 @@ struct FlintStudioState(Movable):
         var mb_opt = self.app.resources.get_ptr_mut[MotionBricksBridgeResource]()
         if mb_opt:
             _ = mb_opt.value()[unsafe_offset=0].pump_world(self.app.world, self.app.pool, sync_fallback=True)
-        # Automatic post-turn AgentCritic + DirectorGraph progression on AE_DONE
-        if self.agent_runtime.auto_critic_pending:
+        # Automatic post-turn AgentCritic + DirectorGraph progression on AE_DONE (FIFO queue `#089`)
+        var critic_budget = 16
+        while self.agent_runtime.has_pending_critic() and critic_budget > 0:
+            critic_budget -= 1
             var has_critic = self.app.resources.has[AgentCritic]()
             var has_dir = self.app.resources.has[DirectorGraph]()
             if has_critic or has_dir:
                 _ = self.run_live_critic_check(auto_rollback=True)
             else:
-                self.agent_runtime.auto_critic_pending = False
+                _ = self.agent_runtime.pop_next_critic_target()
         self.update_follow_agent_camera(safe_dt)
         var next = self.agent_runtime.take_ready_followup(self.agent_bus)
         if next[2].byte_length() > 0:
@@ -8351,7 +8357,7 @@ struct FlintStudioState(Movable):
                 # Esc in Edit clears the selection, unless it is cancelling a gizmo drag or marquee.
                 if (
                     self.input_map.just_pressed("editor_clear_selection")
-                    and not self.gz_dragging
+                    and not self.viewport_ctrl.gizmo.dragging
                     and not self.marquee_active
                     and self.selected_count() > 0
                 ):
@@ -12650,7 +12656,7 @@ struct FlintStudioState(Movable):
             piv[1],
             self.selection_gizmo_rotation(),
             self.capture_selected_transforms(),
-            self.viewport_xf,
+            self.viewport_ctrl.viewport_xf,
             cam,
         )
         self.gz_dragging = True
@@ -12671,7 +12677,7 @@ struct FlintStudioState(Movable):
         var step = self.viewport_ctrl.gizmo.step_drag(
             mx,
             my,
-            self.viewport_xf,
+            self.viewport_ctrl.viewport_xf,
             cam,
             self.snap_enabled,
             self.grid_snap_m,
@@ -12808,7 +12814,7 @@ struct FlintStudioState(Movable):
         return (
             self.viewport_hovered
             and self.selected_count() > 0
-            and not self.gz_dragging
+            and not self.viewport_ctrl.gizmo.dragging
             and self.pie.mode == PIE_STOPPED
             and not self.wants_keyboard()
         )
@@ -13235,16 +13241,23 @@ struct FlintStudioState(Movable):
             self.cam_ortho_half_height = p_hh
             if use_gpu_panes:
                 # Persistent isolated GPU pane render path (`#100`): NEVER calls `ren.resize()` per pane!
-                # Isolates each secondary pane with its own `PaneRenderTarget` `(scissor_w, scissor_h)` +
-                # dedicated `vis_img`/`depth_img` while saving/restoring main-viewport TSR/temporal state.
+                # Cuts over `gpu.output_w/h`, `gpu.render_w/h`, and `ren.width/height` to pane resolution
+                # `(p_w, p_h)` with dedicated `PaneRenderTarget` `vis_img`/`depth_img`/`color_img` while
+                # saving/restoring main-viewport resolution, Hi-Z, and TSR/temporal state.
                 var rend_gpu = self.app.resources.get_ptr_mut[ScalableRenderer]()
                 if rend_gpu:
                     ref ren = rend_gpu.value()[unsafe_offset=0]
                     var prev_rb = ren.gpu_slot[0].force_readback
+                    var prev_ren_w = ren.width
+                    var prev_ren_h = ren.height
                     ren.gpu_slot[0].force_readback = False
                     var iso = self.viewport_ctrl.begin_secondary_pane_isolation(pi, ren.gpu_slot[0], p_w, p_h)
+                    var eff_pane_w = ren.gpu_slot[0].output_w if ren.gpu_slot[0].output_w > 0 else p_w
+                    var eff_pane_h = ren.gpu_slot[0].output_h if ren.gpu_slot[0].output_h > 0 else p_h
+                    ren.width = eff_pane_w
+                    ren.height = eff_pane_h
                     self._sync_studio_pre_render(
-                        ren.width, ren.height, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
+                        eff_pane_w, eff_pane_h, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
                     )
                     self.app.schedule.run_stage(
                         STAGE_LAST, self.app.world, self.app.resources, self.app.pool, self.app.commands
@@ -13253,6 +13266,8 @@ struct FlintStudioState(Movable):
                     ren.gpu_slot[0].flush_deferred_frame()
                     _ = self.viewport_ctrl.capture_gpu_pane_texture(pi, ren)
                     self.viewport_ctrl.end_secondary_pane_isolation(iso, ren.gpu_slot[0])
+                    ren.width = prev_ren_w
+                    ren.height = prev_ren_h
                     self.fill_render_instance_entity_maps(inst_to_ent, inst_to_bits)
                     var pt_vis = (
                         self.viewport_ctrl.pane_targets[pi].vis_img.image
@@ -13269,12 +13284,16 @@ struct FlintStudioState(Movable):
                         if self.viewport_ctrl.pane_targets[pi].desc_set != 0
                         else ren.gpu_slot[0].desc_set
                     )
+                    var pk_out_w = iso.pane_output_w if iso.pane_output_w > 0 else eff_pane_w
+                    var pk_out_h = iso.pane_output_h if iso.pane_output_h > 0 else eff_pane_h
+                    var pk_ren_w = iso.pane_render_w if iso.pane_render_w > 0 else pk_out_w
+                    var pk_ren_h = iso.pane_render_h if iso.pane_render_h > 0 else pk_out_h
                     self.viewport_ctrl.pane_pickers[pi].configure_pane_target(
                         pi,
-                        ren.gpu_slot[0].output_w,
-                        ren.gpu_slot[0].output_h,
-                        ren.gpu_slot[0].render_w,
-                        ren.gpu_slot[0].render_h,
+                        pk_out_w,
+                        pk_out_h,
+                        pk_ren_w,
+                        pk_ren_h,
                         pt_vis,
                         pt_dep,
                         pt_ds,
@@ -13806,7 +13825,10 @@ struct FlintStudioState(Movable):
             self.fov_y_deg = tx.prev_fov_y_deg
             self.look_at(tx.prev_cam_pos, tx.prev_cam_target)
             self.art_env = tx.prev_art_env.copy()
+            var prev_sup_u = self._suppress_undo_record
+            self._suppress_undo_record = True
             self.apply_art_env_to_renderer()
+            self._suppress_undo_record = prev_sup_u
             self._sync_art_camera_to_render_plugin()
         self.invalidate_capture_cache()
         var undo_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
@@ -13844,7 +13866,10 @@ struct FlintStudioState(Movable):
             self.fov_y_deg = tx.next_fov_y_deg
             self.look_at(tx.next_cam_pos, tx.next_cam_target)
             self.art_env = tx.next_art_env.copy()
+            var prev_sup_r = self._suppress_undo_record
+            self._suppress_undo_record = True
             self.apply_art_env_to_renderer()
+            self._suppress_undo_record = prev_sup_r
             self._sync_art_camera_to_render_plugin()
         self.invalidate_capture_cache()
         var redo_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
@@ -15913,10 +15938,38 @@ struct FlintStudioState(Movable):
         self.registry.ensure_registered_in_world(self.app.world)
         self._synced_pod_schema_epoch = res_reg.epoch
 
+    def configure_hot_reload_trust_policy(
+        mut self,
+        workspace_root: String = "",
+        require_signature: Bool = False,
+        ed25519_public_key_hex: String = "",
+    ):
+        """Installs a workspace-scoped fail-closed `HotReloadTrustPolicy` on `self.hot_reload_host` (`#025`)."""
+        var root = workspace_root if workspace_root.byte_length() > 0 else (
+            self.project_root if self.project_root.byte_length() > 0 else String(".")
+        )
+        var policy = HotReloadTrustPolicy(
+            enabled=True,
+            require_signature=require_signature,
+            ed25519_public_key_hex=ed25519_public_key_hex,
+        )
+        policy.add_trusted_root(root)
+        if self.project_root.byte_length() > 0 and self.project_root != root:
+            policy.add_trusted_root(self.project_root)
+        self.hot_reload_host.set_trust_policy(policy)
+        self._hot_reload_policy_root = root
+
     def load_gameplay_plugin(mut self, so_path: String) -> Bool:
         if so_path.byte_length() == 0:
             self.push_toast("Gameplay .so load failed: empty path", 2, 3.0)
             return False
+        if (
+            self.project_root.byte_length() > 0
+            and self.project_root != self._hot_reload_policy_root
+            and not self.hot_reload_host.trust_policy.requires_sig_check()
+        ):
+            var pr = self.project_root
+            self.configure_hot_reload_trust_policy(pr)
         var ok = self.hot_reload_host.load_or_reload(so_path, self.app.world, self.app.resources)
         if not ok:
             self.push_toast("Gameplay .so load failed: " + self.hot_reload_host.last_error, 2, 3.5)

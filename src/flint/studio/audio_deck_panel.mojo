@@ -13,7 +13,7 @@ Pure-Mojo 1.2 Studio panel backing `PANEL_AUDIO_DECK` and Audio Copilot MCP v2 t
     `Stone`, `Glass`, `Ceramic`, `Water`) + acoustic portal transmission preview.
 """
 from std.collections import List
-from std.math import abs, cos, exp, isfinite, log10, max, min, sqrt
+from std.math import abs, cos, exp, floor, isfinite, log10, max, min, sqrt
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.audio.ambisonics import FoaBus
@@ -38,7 +38,8 @@ from flint.audio.server import (
     AudioServer,
     KWeightedLufsMeter,
 )
-from flint.cycles.script import run_program
+from flint.cycles.pattern import CyclesEventTrigger, Frac, extract_cycle_triggers
+from flint.cycles.script import Program, run_program
 from flint.cycles.synth import CyclesEngine
 from flint.render.font import SdfFont
 from flint.ui.context import UiContext
@@ -324,6 +325,219 @@ struct AudioDeckAction(Copyable, Movable):
         self.cycles_code = String("")
 
 
+struct AudioDeckStepGridCache(Copyable, Movable, Resource):
+    """Cached per-track `CyclesEventTrigger` onset grid powering Tab 0 of `PANEL_AUDIO_DECK`
+    with real pattern steps, variable step counts (4/8/12/16), and click-to-toggle `cycles_code` editing."""
+    comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41555354)
+
+    var cached_code: String
+    var num_steps: Int
+    var auto_steps: Bool
+    var track_names: List[String]
+    var track_triggers: List[List[CyclesEventTrigger]]
+    var track_step_active: List[List[Bool]]
+    var track_step_sounds: List[List[String]]
+    var track_default_sounds: List[String]
+    var track_suffixes: List[String]
+
+    def __init__(out self):
+        self.cached_code = String("")
+        self.num_steps = 8
+        self.auto_steps = False
+        self.track_names = List[String]()
+        self.track_triggers = List[List[CyclesEventTrigger]]()
+        self.track_step_active = List[List[Bool]]()
+        self.track_step_sounds = List[List[String]]()
+        self.track_default_sounds = List[String]()
+        self.track_suffixes = List[String]()
+
+    def __init__(out self, *, copy: Self):
+        self.cached_code = copy.cached_code
+        self.num_steps = copy.num_steps
+        self.auto_steps = copy.auto_steps
+        self.track_names = copy.track_names.copy()
+        self.track_triggers = List[List[CyclesEventTrigger]](capacity=len(copy.track_triggers))
+        for i in range(len(copy.track_triggers)):
+            self.track_triggers.append(copy.track_triggers[i].copy())
+        self.track_step_active = List[List[Bool]](capacity=len(copy.track_step_active))
+        for i in range(len(copy.track_step_active)):
+            self.track_step_active.append(copy.track_step_active[i].copy())
+        self.track_step_sounds = List[List[String]](capacity=len(copy.track_step_sounds))
+        for i in range(len(copy.track_step_sounds)):
+            self.track_step_sounds.append(copy.track_step_sounds[i].copy())
+        self.track_default_sounds = copy.track_default_sounds.copy()
+        self.track_suffixes = copy.track_suffixes.copy()
+
+    def set_num_steps(mut self, steps: Int):
+        """Pins step resolution (clamped to `[4, 32]`) and invalidates cached quantization."""
+        self.num_steps = max(4, min(32, steps))
+        self.auto_steps = False
+        self.cached_code = String("")
+
+    def cycle_num_steps(mut self):
+        """Cycles step resolution across 4 -> 8 -> 12 -> 16 -> 4."""
+        if self.num_steps < 8:
+            self.set_num_steps(8)
+        elif self.num_steps < 12:
+            self.set_num_steps(12)
+        elif self.num_steps < 16:
+            self.set_num_steps(16)
+        else:
+            self.set_num_steps(4)
+
+    @staticmethod
+    def _infer_step_count(all_trigs: List[List[CyclesEventTrigger]]) -> Int:
+        """Selects the smallest step grid in `{8, 12, 16}` that resolves all trigger positions cleanly
+        (preserving 8-step default resolution while expanding to 12 for triplets or 16 for 16th notes)."""
+        var candidates = [8, 12, 16]
+        var max_trigs = 0
+        for ti in range(len(all_trigs)):
+            if len(all_trigs[ti]) > max_trigs:
+                max_trigs = len(all_trigs[ti])
+        for ci in range(len(candidates)):
+            var cand = candidates[ci]
+            if cand < max_trigs:
+                continue
+            var aligned = True
+            for ti in range(len(all_trigs)):
+                for ei in range(len(all_trigs[ti])):
+                    var scaled = all_trigs[ti][ei].cycle_pos * Float64(cand)
+                    var nearest = Float64(Int(scaled + 0.5))
+                    if abs(scaled - nearest) > 0.06:
+                        aligned = False
+                        break
+                if not aligned:
+                    break
+            if aligned:
+                return cand
+        return 16
+
+    @staticmethod
+    def _extract_track_suffixes(code: String, n_tracks: Int) -> List[String]:
+        var out = List[String](length=n_tracks, fill=String(""))
+        var lines = code.split("\n")
+        var ti = 0
+        for li in range(len(lines)):
+            var ln = String(lines[li].strip())
+            if ln.byte_length() == 0 or ln.startswith("--"):
+                continue
+            if ti < n_tracks:
+                var hash_pos = ln.find("#")
+                if hash_pos >= 0:
+                    out[ti] = String(ln[byte=hash_pos:])
+                ti += 1
+        return out^
+
+    def sync_from_cycles_code(mut self, code: String) -> Bool:
+        """Parses `code` via `run_program` and caches per-track `CyclesEventTrigger` onsets in `[0, 1)`."""
+        if code == self.cached_code and len(self.track_step_active) > 0:
+            return False
+        var prog = run_program(code)
+        if len(prog.errors) > 0 or len(prog.tracks) == 0:
+            return False
+        self.cached_code = code
+        self.track_names.clear()
+        self.track_triggers.clear()
+        self.track_step_active.clear()
+        self.track_step_sounds.clear()
+        self.track_default_sounds.clear()
+        var n_tr = len(prog.tracks)
+        self.track_suffixes = Self._extract_track_suffixes(code, n_tr)
+        var raw_trigs = List[List[CyclesEventTrigger]](capacity=n_tr)
+        for ti in range(n_tr):
+            raw_trigs.append(extract_cycle_triggers(prog.pat, prog.tracks[ti].root, Frac(0, 1), Frac(1, 1)))
+        if self.auto_steps:
+            self.num_steps = Self._infer_step_count(raw_trigs)
+        var n_steps = max(4, min(32, self.num_steps))
+        for ti in range(n_tr):
+            var tname = prog.tracks[ti].name if prog.tracks[ti].name.byte_length() > 0 else ("d" + String(ti + 1))
+            ref trigs = raw_trigs[ti]
+            var active_row = List[Bool](length=n_steps, fill=False)
+            var sound_row = List[String](length=n_steps, fill=String("~"))
+            var def_snd = String("bd")
+            var got_def = False
+            for ei in range(len(trigs)):
+                var cp = trigs[ei].cycle_pos
+                if cp < 0.0 or cp >= 1.0:
+                    continue
+                var si = max(0, min(n_steps - 1, Int(floor(cp * Float64(n_steps) + 1.0e-6))))
+                active_row[si] = True
+                var snd = trigs[ei].sound if trigs[ei].sound.byte_length() > 0 else String("bd")
+                sound_row[si] = snd
+                if not got_def:
+                    def_snd = snd
+                    got_def = True
+            self.track_names.append(tname)
+            self.track_triggers.append(trigs.copy())
+            self.track_step_active.append(active_row^)
+            self.track_step_sounds.append(sound_row^)
+            self.track_default_sounds.append(def_snd)
+        return True
+
+    def is_step_active(self, lane_idx: Int, step_idx: Int) -> Bool:
+        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
+            return False
+        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]):
+            return False
+        return self.track_step_active[lane_idx][step_idx]
+
+    def toggle_step_and_rewrite_code(
+        mut self,
+        lane_idx: Int,
+        step_idx: Int,
+        mut cycles_code: String,
+    ) -> Bool:
+        """Click-toggles step `(lane_idx, step_idx)` and rewrites `cycles_code` in place."""
+        _ = self.sync_from_cycles_code(cycles_code)
+        if lane_idx < 0 or lane_idx >= len(self.track_step_active):
+            return False
+        if step_idx < 0 or step_idx >= len(self.track_step_active[lane_idx]):
+            return False
+        var next_on = not self.track_step_active[lane_idx][step_idx]
+        self.track_step_active[lane_idx][step_idx] = next_on
+        if next_on:
+            var def_s = self.track_default_sounds[lane_idx] if lane_idx < len(self.track_default_sounds) else String("bd")
+            self.track_step_sounds[lane_idx][step_idx] = def_s
+        else:
+            self.track_step_sounds[lane_idx][step_idx] = String("~")
+        var new_code = String("")
+        for ti in range(len(self.track_names)):
+            if ti > 0:
+                new_code += "\n"
+            var pat_s = String("")
+            for si in range(len(self.track_step_active[ti])):
+                if si > 0:
+                    pat_s += " "
+                if self.track_step_active[ti][si]:
+                    var tok = self.track_step_sounds[ti][si]
+                    pat_s += tok if (tok.byte_length() > 0 and tok != "~") else self.track_default_sounds[ti]
+                else:
+                    pat_s += "~"
+            var line = self.track_names[ti] + ' $ s "' + pat_s + '"'
+            if ti < len(self.track_suffixes) and self.track_suffixes[ti].byte_length() > 0:
+                line += " " + self.track_suffixes[ti]
+            new_code += line
+        cycles_code = new_code
+        self.cached_code = String("")
+        _ = self.sync_from_cycles_code(new_code)
+        return True
+
+    def toggle_step_and_rewrite(
+        mut self,
+        lane_idx: Int,
+        step_idx: Int,
+        mut ad_state: AudioDeckPanelState,
+    ) -> Bool:
+        """Click-toggles step `(lane_idx, step_idx)` and writes the updated pattern back into `ad_state.cycles_code`."""
+        var code_copy = ad_state.cycles_code
+        if not self.toggle_step_and_rewrite_code(lane_idx, step_idx, code_copy):
+            return False
+        ad_state.cycles_code = code_copy
+        ad_state.cycles_code_dirty = True
+        ad_state.code_cursor = code_copy.byte_length()
+        return True
+
+
 struct AudioDeckPanelState(Copyable, Movable, Resource):
     """Live ECS resource backing `PANEL_AUDIO_DECK` and Audio Copilot MCP v2 tools."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41554444)
@@ -367,6 +581,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var code_editing: Bool
     var code_cursor: Int
     var user_rt60_override: Bool
+    var step_grid: AudioDeckStepGridCache
 
     def __init__(out self):
         self.active_tab = AUDIO_TAB_CYCLES
@@ -408,6 +623,18 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.code_editing = False
         self.code_cursor = self.cycles_code.byte_length()
         self.user_rt60_override = False
+        self.step_grid = AudioDeckStepGridCache()
+        _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
+
+    def toggle_step(mut self, lane_idx: Int, step_idx: Int) -> Bool:
+        """Click-toggles step `(lane_idx, step_idx)` on the consolidated `step_grid` and updates `cycles_code`."""
+        var code_copy = self.cycles_code
+        if not self.step_grid.toggle_step_and_rewrite_code(lane_idx, step_idx, code_copy):
+            return False
+        self.cycles_code = code_copy
+        self.cycles_code_dirty = True
+        self.code_cursor = code_copy.byte_length()
+        return True
 
     def apply_cycles_text_edit(mut self, insert_text: String = "", backspace: Bool = False):
         """Edits `cycles_code` inline at `code_cursor` without firing `transition_cycles_stem`
@@ -493,6 +720,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         for ti in range(len(prog.tracks)):
             tnames.append(prog.tracks[ti].name)
         self._sync_track_lanes_from_program(tnames)
+        _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
         self.last_parse_ok = True
         self.last_error = String("")
         self.eval_count += 1
@@ -536,35 +764,66 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             return True
         return ((mask >> UInt64(idx)) & UInt64(1)) != UInt64(0)
 
-    def filter_cycles_code_by_track_mask(self, code: String) -> String:
-        """Filters Cycles script track assignments against `active_track_mask()` so muted/non-soloed
-        stems are silenced cleanly when pushed into `AudioServer`."""
+    def apply_track_mask_to_program(self, mut prog: Program) -> Int:
+        """AST/track-level muting directly on `CycleProgram.tracks` (`#063`): removes muted or
+        non-soloed tracks from `prog.tracks` without fragile line-based text scraping."""
+        var mask = self.active_track_mask()
+        if mask == UInt64(0) or len(prog.tracks) == 0:
+            prog.tracks.clear()
+            return 0
+        var kept = List[Int](capacity=len(prog.tracks))
+        for ti in range(len(prog.tracks)):
+            var lane_i = ti
+            for ni in range(len(self.track_names)):
+                if self.track_names[ni] == prog.tracks[ti].name:
+                    lane_i = ni
+                    break
+            if self.is_track_audible(lane_i, mask):
+                kept.append(ti)
+        if len(kept) == len(prog.tracks):
+            return len(prog.tracks)
+        var orig = prog.tracks.copy()
+        prog.tracks.clear()
+        for ki in range(len(kept)):
+            prog.tracks.append(orig[kept[ki]].copy())
+        return len(prog.tracks)
+
+    def compile_masked_program(self, code: String) -> Program:
+        """Evaluates `code` into a `Program` and applies AST/track-level `active_track_mask()` muting."""
+        var prog = run_program(code)
+        if len(prog.errors) == 0:
+            _ = self.apply_track_mask_to_program(prog)
+        return prog^
+
+    def muted_cycles_script_for_audio_server(self, code: String) -> String:
+        """Builds an AST-validated Cycles script for `AudioServer` (`#063`) by inspecting evaluated
+        `Program.tracks` and appending `<track> $ silence` for muted/non-soloed tracks (preserving
+        multi-line continuations, `let` bindings, and `setcps` with zero line-scraping)."""
         var mask = self.active_track_mask()
         if mask == UInt64(0):
-            return String('d1 $ s "~"')
-        var raw_lines = code.split("\n")
-        var out = String("")
-        var kept_track = False
-        for li in range(len(raw_lines)):
-            var line = String(raw_lines[li])
-            var trimmed = String(line.strip())
-            var matched_idx = -1
-            for ti in range(len(self.track_names)):
-                var tnm = self.track_names[ti]
-                if tnm.byte_length() > 0 and trimmed.startswith(tnm):
-                    var rem = String(trimmed[byte=tnm.byte_length():])
-                    if rem.byte_length() == 0 or rem.startswith(" ") or rem.startswith("\t") or rem.startswith("$") or rem.startswith("="):
-                        matched_idx = ti
-                        break
-            if matched_idx >= 0:
-                if not self.is_track_audible(matched_idx, mask):
-                    continue
-                kept_track = True
-            if out.byte_length() > 0:
-                out += "\n"
-            out += line
-        if not kept_track:
-            return String('d1 $ s "~"')
+            return String("d1 $ silence")
+        var prog = run_program(code)
+        if len(prog.errors) > 0 or len(prog.tracks) == 0:
+            return String("d1 $ silence")
+        var muted_names = List[String]()
+        var audible_count = 0
+        for ti in range(len(prog.tracks)):
+            var lane_i = ti
+            for ni in range(len(self.track_names)):
+                if self.track_names[ni] == prog.tracks[ti].name:
+                    lane_i = ni
+                    break
+            if self.is_track_audible(lane_i, mask):
+                audible_count += 1
+            elif prog.tracks[ti].name.byte_length() > 0:
+                muted_names.append(prog.tracks[ti].name)
+        if audible_count == 0:
+            return String("d1 $ silence")
+        if len(muted_names) == 0:
+            return code
+        var out = code
+        for mi in range(len(muted_names)):
+            out += "\n" + muted_names[mi] + " $ silence"
         return out^
 
     def inspect_mix_spectrum_lufs(
@@ -573,7 +832,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         sample_rate: Int = 48000,
         include_biome: Bool = True,
     ) -> AudioSpectrumLufsReport:
-        """Renders the active Cycles pattern (filtered by `track_muted`/`track_solo` bitmask) +
+        """Renders the active Cycles pattern (AST-filtered via `apply_track_mask_to_program`) +
         FOA Biome soundscape mix deterministically and returns real FFT spectrum bands, BS.1770 LUFS
         loudness, and clipping diagnostics."""
         var sr = max(8000, sample_rate)
@@ -593,30 +852,16 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
 
         var pcm = List[Float32](length=n_frames * 2, fill=Float32(0.0))
         if self.cycles_code.byte_length() > 0 and music_gain > Float32(0.0) and track_mask != UInt64(0):
-            var prog = run_program(self.cycles_code)
-            if len(prog.errors) == 0:
-                var kept = List[Int]()
-                for ti in range(len(prog.tracks)):
-                    var lane_i = ti
-                    for ni in range(len(self.track_names)):
-                        if self.track_names[ni] == prog.tracks[ti].name:
-                            lane_i = ni
-                            break
-                    if self.is_track_audible(lane_i, track_mask):
-                        kept.append(ti)
-                if len(kept) > 0:
-                    var filtered_tracks = prog.tracks.copy()
-                    prog.tracks.clear()
-                    for ki in range(len(kept)):
-                        prog.tracks.append(filtered_tracks[kept[ki]].copy())
-                    var eng = CyclesEngine(sr)
-                    eng.set_cps(Float64(self.bpm) / 240.0)
-                    eng.set_live_modulation(music_gain, self.cutoff_scale)
-                    _ = eng.load_program(prog^)
-                    var cyc = eng.render(n_frames)
-                    var lim = min(len(pcm), len(cyc))
-                    for i in range(lim):
-                        pcm[i] += cyc[i]
+            var prog = self.compile_masked_program(self.cycles_code)
+            if len(prog.errors) == 0 and len(prog.tracks) > 0:
+                var eng = CyclesEngine(sr)
+                eng.set_cps(Float64(self.bpm) / 240.0)
+                eng.set_live_modulation(music_gain, self.cutoff_scale)
+                _ = eng.load_program(prog^)
+                var cyc = eng.render(n_frames)
+                var lim = min(len(pcm), len(cyc))
+                for i in range(lim):
+                    pcm[i] += cyc[i]
 
         if include_biome and amb_gain > Float32(0.0) and (self.wind > Float32(0.01) or self.rain > Float32(0.01)):
             var weather = BiomeWeatherState()
@@ -653,7 +898,7 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         var cur_mask = self.active_track_mask()
         if self.dirty_audio_sync or cur_mask != self.last_synced_track_mask:
             if self.last_synced_cycles_code.byte_length() > 0 and self.last_parse_ok and (not self.cycles_code_dirty):
-                var eff_code = self.filter_cycles_code_by_track_mask(self.last_synced_cycles_code)
+                var eff_code = self.muted_cycles_script_for_audio_server(self.last_synced_cycles_code)
                 if self.active_stem_id < 0:
                     self.active_stem_id = srv.add_cycles_stem(eff_code, BUS_MUSIC)
                 else:
@@ -787,7 +1032,10 @@ def draw_audio_deck_panel(
     var y = rect.y + pad
     var w = max(Float32(120.0), rect.w - pad * Float32(2.0))
 
-    # Top bar: Tabs + live Beat Phase Ring + BS.1770 LUFS badge
+    if state.active_tab == AUDIO_TAB_CYCLES:
+        _ = state.step_grid.sync_from_cycles_code(state.cycles_code)
+
+    # Top bar: Tabs + variable step-count chip + live Beat Phase Ring + BS.1770 LUFS badge
     var hdr_h = Float32(24.0)
     var tab_names = [String("Cycles"), String("Mixer"), String("Foley/FOA")]
     var tx = x0
@@ -810,6 +1058,24 @@ def draw_audio_deck_panel(
             state.active_tab = ti
         tx += tw + Float32(4.0)
 
+    if state.active_tab == AUDIO_TAB_CYCLES:
+        var step_chip_w = Float32(44.0)
+        if tx + step_chip_w + Float32(26.0) <= x0 + w:
+            var schov = _ad_hit(mx, my, tx, y, step_chip_w, hdr_h)
+            ui.draw_list.add_rect_styled(
+                tx, y, step_chip_w, hdr_h,
+                theme.l3_hover if schov else theme.l2_card,
+                theme.border_strong if schov else theme.border_subtle,
+                Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            )
+            _ad_draw_text(
+                ui.draw_list, font_slot, ui.font, String(state.step_grid.num_steps) + "st",
+                tx + Float32(8.0), y + Float32(5.0), Float32(10.0), theme.text_primary,
+            )
+            if click and schov:
+                state.step_grid.cycle_num_steps()
+                _ = state.step_grid.sync_from_cycles_code(state.cycles_code)
+
     # Beat/Cycle Phase Ring + LUFS readout on right side of header
     var ring_cx = x0 + w - Float32(14.0)
     var ring_cy = y + hdr_h * Float32(0.5)
@@ -821,7 +1087,7 @@ def draw_audio_deck_panel(
     )
     var lufs_s = _ad_fmt_1dp(state.last_report.integrated_lufs) + " LUFS"
     var lufs_col = theme.status_danger if state.last_report.has_clipping() else theme.status_ok
-    if w > Float32(280.0):
+    if w > Float32(340.0):
         _ad_draw_text(ui.draw_list, font_slot, ui.font, lufs_s, x0 + w - Float32(102.0), y + Float32(5.0), Float32(10.5), lufs_col)
 
     y += hdr_h + Float32(8.0)
@@ -852,7 +1118,8 @@ def draw_audio_deck_panel(
         y += inp_h + Float32(3.0)
         var status_line = (
             ("MODIFIED (Enter to eval) · " if state.cycles_code_dirty else ("EDIT · " if state.code_editing else "OK · "))
-            + "BPM " + _ad_fmt_1dp(state.bpm) + " · Tracks " + String(state.track_count) + " · Eval #" + String(state.eval_count)
+            + "BPM " + _ad_fmt_1dp(state.bpm) + " · Tracks " + String(state.track_count)
+            + " · " + String(state.step_grid.num_steps) + " steps · Eval #" + String(state.eval_count)
             if state.last_parse_ok
             else ("ERR: " + state.last_error)
         )
@@ -863,15 +1130,15 @@ def draw_audio_deck_panel(
         )
         y += Float32(15.0)
 
-        # Live Per-Stem `CycleProgram.tracks` Beat-Grid Lanes with Mute/Solo toggles
-        var n_lanes = max(1, min(4, len(state.track_names)))
+        # Live Per-Stem `CycleProgram.tracks` Onset Grid (backed by `state.step_grid`, zero synthetic checkerboard)
+        var n_lanes = max(1, min(4, max(len(state.track_names), len(state.step_grid.track_names))))
         var any_track_solo = False
         for li in range(min(len(state.track_names), len(state.track_solo))):
             if state.track_solo[li]:
                 any_track_solo = True
                 break
         var lane_h = Float32(16.0)
-        var n_steps = 8
+        var n_steps = max(4, state.step_grid.num_steps)
         var cur_step = Int(max(Float32(0.0), min(Float32(0.999), state.beat_phase)) * Float32(n_steps))
         var lbl_w = Float32(28.0)
         var btn_w = Float32(16.0)
@@ -880,7 +1147,11 @@ def draw_audio_deck_panel(
         var step_gap = Float32(3.0)
         var step_w = max(Float32(4.0), (grid_w - Float32(6.0) - step_gap * Float32(n_steps - 1)) / Float32(n_steps))
         for li in range(n_lanes):
-            var tname = state.track_names[li] if li < len(state.track_names) else ("d" + String(li + 1))
+            var tname = (
+                state.step_grid.track_names[li]
+                if li < len(state.step_grid.track_names)
+                else (state.track_names[li] if li < len(state.track_names) else ("d" + String(li + 1)))
+            )
             var is_muted = state.track_muted[li] if li < len(state.track_muted) else False
             var is_solo = state.track_solo[li] if li < len(state.track_solo) else False
             var lane_audible = (not is_muted) and ((not any_track_solo) or is_solo)
@@ -912,13 +1183,25 @@ def draw_audio_deck_panel(
             ui.draw_list.add_rect(grid_x, y, grid_w, lane_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
             for si in range(n_steps):
                 var sx = grid_x + Float32(3.0) + Float32(si) * (step_w + step_gap)
-                var active_step = si == cur_step
-                var beat_accent = ((si + li) % 2 == 0)
-                var scol = (
-                    (theme.accent_primary if lane_audible else theme.text_muted)
-                    if active_step
-                    else (theme.accent_soft if (beat_accent and lane_audible) else theme.l2_card)
-                )
+                var has_onset = state.step_grid.is_step_active(li, si)
+                var is_playhead = si == cur_step
+                var hov = _ad_hit(mx, my, sx, y, step_w, lane_h)
+                if click and hov:
+                    if state.toggle_step(li, si):
+                        has_onset = state.step_grid.is_step_active(li, si)
+                        act.kind = AUDIO_ACT_EVAL_CYCLES
+                        act.cycles_code = state.cycles_code
+                var scol: UInt32
+                if is_playhead and has_onset:
+                    scol = theme.accent_primary if lane_audible else theme.text_muted
+                elif has_onset:
+                    scol = theme.accent_soft if lane_audible else theme.l3_raised
+                elif is_playhead:
+                    scol = theme.l3_hover
+                elif hov:
+                    scol = theme.l3_raised
+                else:
+                    scol = theme.l2_card
                 ui.draw_list.add_rect(sx, y + Float32(3.0), step_w, lane_h - Float32(6.0), scol, Float32(2.0))
             y += lane_h + Float32(3.0)
         y += Float32(3.0)

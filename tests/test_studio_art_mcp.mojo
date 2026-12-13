@@ -1215,13 +1215,22 @@ def test_rgbmocap_studio_workflow_honest() raises:
     studio.ensure_mocap_initialized()
     assert_true(len(studio.mocap.backends) == 2)
     assert_true(studio.mocap.backends[0].runner_available, "GEM-X runner is available")
-    assert_false(studio.mocap.backends[1].runner_available, "RTMPose+MotionBERT must be marked runner_available=False")
-    assert_true(studio.mocap.backends[1].status_detail.find("experimental") >= 0)
+    assert_true(studio.mocap.backends[1].runner_available, "RTMPose+MotionBERT must match probe_mocap_backends parity (runner_available=True)")
+    assert_equal(studio.mocap.backends[1].name, "RTMPose + MotionBERT")
 
-    # Selecting experimental RTMPose backend refuses capture honestly.
+    # Selecting RTMPose+MotionBERT with empty cache reports honest cache-empty/demo status (not stale runner unavailable).
     studio.mocap.selected_backend = MOCAP_BACKEND_RTMPOSE_MBERT
     studio._trigger_mocap_capture()
-    assert_true(studio.mocap.status_message.find("unavailable") >= 0, studio.mocap.status_message)
+    assert_true(
+        studio.mocap.status_message.find("unavailable") < 0,
+        "RTMPose+MotionBERT must not report stale runner unavailable: " + studio.mocap.status_message,
+    )
+    assert_true(
+        studio.mocap.status_message.find("cache empty") >= 0
+        or studio.mocap.status_message.find("Cleaned") >= 0
+        or studio.mocap.status_message.find("RTMPose") >= 0,
+        studio.mocap.status_message,
+    )
 
     # Non-rigged entity gets an honest root-pose preview label (never claiming 78 channels attached).
     studio.mocap.load_demo_take(24, Float32(30.0))
