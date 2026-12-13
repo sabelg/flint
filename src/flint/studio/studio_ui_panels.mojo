@@ -251,10 +251,14 @@ from flint.studio.audio_deck_panel import (
     AUDIO_ACT_EVAL_CYCLES,
     AUDIO_ACT_INSPECT_SPECTRUM,
     AUDIO_ACT_MIXER_CHANGED,
+    AUDIO_ACT_NONE,
+    AUDIO_SPECTRUM_BANDS,
     AUDIO_TAB_CYCLES,
+    AudioDeckAction,
     AudioDeckPanelState,
     draw_audio_deck_panel,
 )
+from flint.studio.ide_view import ide_terminal_cols
 from flint.studio.brush_tool import BrushToolState, draw_brush_viewport_overlay
 from flint.studio.flintgym_panel import (
     GYM_ACT_BIND_ENTITY,
@@ -638,11 +642,12 @@ def apply_world_recipe_eval_to_studio(
 
 struct AudioDeckStepGridCache(Copyable, Movable, Resource):
     """Cached per-track `CyclesEventTrigger` onset grid powering Tab 0 of `PANEL_AUDIO_DECK`
-    with real pattern steps and click-to-toggle `cycles_code` editing."""
+    with real pattern steps, variable step counts (4/8/12/16), and click-to-toggle `cycles_code` editing."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41555354)
 
     var cached_code: String
     var num_steps: Int
+    var auto_steps: Bool
     var track_names: List[String]
     var track_triggers: List[List[CyclesEventTrigger]]
     var track_step_active: List[List[Bool]]
@@ -653,6 +658,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
     def __init__(out self):
         self.cached_code = String("")
         self.num_steps = 8
+        self.auto_steps = False
         self.track_names = List[String]()
         self.track_triggers = List[List[CyclesEventTrigger]]()
         self.track_step_active = List[List[Bool]]()
@@ -663,6 +669,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
     def __init__(out self, *, copy: Self):
         self.cached_code = copy.cached_code
         self.num_steps = copy.num_steps
+        self.auto_steps = copy.auto_steps
         self.track_names = copy.track_names.copy()
         self.track_triggers = List[List[CyclesEventTrigger]](capacity=len(copy.track_triggers))
         for i in range(len(copy.track_triggers)):
@@ -675,6 +682,50 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
             self.track_step_sounds.append(copy.track_step_sounds[i].copy())
         self.track_default_sounds = copy.track_default_sounds.copy()
         self.track_suffixes = copy.track_suffixes.copy()
+
+    def set_num_steps(mut self, steps: Int):
+        """Pins step resolution (clamped to `[4, 32]`) and invalidates cached quantization."""
+        self.num_steps = max(4, min(32, steps))
+        self.auto_steps = False
+        self.cached_code = String("")
+
+    def cycle_num_steps(mut self):
+        """Cycles step resolution across 4 -> 8 -> 12 -> 16 -> 4."""
+        if self.num_steps < 8:
+            self.set_num_steps(8)
+        elif self.num_steps < 12:
+            self.set_num_steps(12)
+        elif self.num_steps < 16:
+            self.set_num_steps(16)
+        else:
+            self.set_num_steps(4)
+
+    @staticmethod
+    def _infer_step_count(all_trigs: List[List[CyclesEventTrigger]]) -> Int:
+        """Selects the smallest step grid in `{8, 12, 16}` that resolves all trigger positions cleanly
+        (preserving 8-step default resolution while expanding to 12 for triplets or 16 for 16th notes)."""
+        var candidates = [8, 12, 16]
+        var max_trigs = 0
+        for ti in range(len(all_trigs)):
+            if len(all_trigs[ti]) > max_trigs:
+                max_trigs = len(all_trigs[ti])
+        for ci in range(len(candidates)):
+            var cand = candidates[ci]
+            if cand < max_trigs:
+                continue
+            var aligned = True
+            for ti in range(len(all_trigs)):
+                for ei in range(len(all_trigs[ti])):
+                    var scaled = all_trigs[ti][ei].cycle_pos * Float64(cand)
+                    var nearest = Float64(Int(scaled + 0.5))
+                    if abs(scaled - nearest) > 0.06:
+                        aligned = False
+                        break
+                if not aligned:
+                    break
+            if aligned:
+                return cand
+        return 16
 
     @staticmethod
     def _extract_track_suffixes(code: String, n_tracks: Int) -> List[String]:
@@ -707,10 +758,15 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         self.track_default_sounds.clear()
         var n_tr = len(prog.tracks)
         self.track_suffixes = Self._extract_track_suffixes(code, n_tr)
-        var n_steps = max(4, self.num_steps)
+        var raw_trigs = List[List[CyclesEventTrigger]](capacity=n_tr)
+        for ti in range(n_tr):
+            raw_trigs.append(extract_cycle_triggers(prog.pat, prog.tracks[ti].root, Frac(0, 1), Frac(1, 1)))
+        if self.auto_steps:
+            self.num_steps = Self._infer_step_count(raw_trigs)
+        var n_steps = max(4, min(32, self.num_steps))
         for ti in range(n_tr):
             var tname = prog.tracks[ti].name if prog.tracks[ti].name.byte_length() > 0 else ("d" + String(ti + 1))
-            var trigs = extract_cycle_triggers(prog.pat, prog.tracks[ti].root, Frac(0, 1), Frac(1, 1))
+            ref trigs = raw_trigs[ti]
             var active_row = List[Bool](length=n_steps, fill=False)
             var sound_row = List[String](length=n_steps, fill=String("~"))
             var def_snd = String("bd")
@@ -727,7 +783,7 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
                     def_snd = snd
                     got_def = True
             self.track_names.append(tname)
-            self.track_triggers.append(trigs^)
+            self.track_triggers.append(trigs.copy())
             self.track_step_active.append(active_row^)
             self.track_step_sounds.append(sound_row^)
             self.track_default_sounds.append(def_snd)
@@ -779,8 +835,364 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         ad_state.cycles_code = new_code
         ad_state.cycles_code_dirty = True
         ad_state.code_cursor = new_code.byte_length()
+        self.cached_code = String("")
         _ = self.sync_from_cycles_code(new_code)
         return True
+
+
+def _ad_ui_fmt1(v: Float32) -> String:
+    var scaled = Int(v * Float32(10.0) + (Float32(0.5) if v >= Float32(0.0) else Float32(-0.5)))
+    var neg = scaled < 0
+    var a = -scaled if neg else scaled
+    return ("-" if neg else "") + String(a // 10) + "." + String(a % 10)
+
+
+def _ad_ui_fmt2(v: Float32) -> String:
+    var scaled = Int(v * Float32(100.0) + (Float32(0.5) if v >= Float32(0.0) else Float32(-0.5)))
+    var neg = scaled < 0
+    var a = -scaled if neg else scaled
+    var frac = a % 100
+    var fs = ("0" + String(frac)) if frac < 10 else String(frac)
+    return ("-" if neg else "") + String(a // 100) + "." + fs
+
+
+def _ad_ui_hit(mx: Float32, my: Float32, x: Float32, y: Float32, w: Float32, h: Float32) -> Bool:
+    return mx >= x and mx <= x + w and my >= y and my <= y + h
+
+
+def draw_studio_audio_deck_panel(
+    mut ui: UiContext,
+    mut state: AudioDeckPanelState,
+    mut step_cache: AudioDeckStepGridCache,
+    rect: RectF,
+    theme: StudioTheme,
+) -> AudioDeckAction:
+    """Unified Studio AudioDeck renderer: Tab 0 (Cycles) renders directly from `AudioDeckStepGridCache`
+    with variable step counts (`4/8/12/16`) and zero synthetic checkerboard; Tabs 1–2 delegate to
+    `draw_audio_deck_panel`."""
+    if state.active_tab != AUDIO_TAB_CYCLES:
+        return draw_audio_deck_panel(ui, state, rect, theme)
+    var act = AudioDeckAction(AUDIO_ACT_NONE)
+    if rect.w < Float32(40.0) or rect.h < Float32(40.0):
+        return act^
+
+    _ = step_cache.sync_from_cycles_code(state.cycles_code)
+    var font_slot = ui.font_slot
+    var mx = ui.mouse_x
+    var my = ui.mouse_y
+    var click = ui.mouse_pressed_l and (not ui._blocked_by_modal())
+    var down = ui.mouse_down_l and (not ui._blocked_by_modal())
+
+    var pad = Float32(8.0)
+    var x0 = rect.x + pad
+    var y = rect.y + pad
+    var w = max(Float32(120.0), rect.w - pad * Float32(2.0))
+
+    # Top bar: Tabs + step-count selector chip + Beat Phase Ring + BS.1770 LUFS readout
+    var hdr_h = Float32(24.0)
+    var tab_names = [String("Cycles"), String("Mixer"), String("Foley/FOA")]
+    var tx = x0
+    for ti in range(3):
+        var tw = Float32(62.0) if ti < 2 else Float32(74.0)
+        var sel = state.active_tab == ti
+        var hov = _ad_ui_hit(mx, my, tx, y, tw, hdr_h)
+        ui.draw_list.add_rect_styled(
+            tx, y, tw, hdr_h,
+            theme.accent_soft if sel else (theme.l3_hover if hov else theme.l2_card),
+            theme.accent_primary if sel else theme.border_subtle,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER | UI_FLAG_TOP_BEVEL,
+        )
+        ui.draw_list.add_text(
+            font_slot, ui.font, tab_names[ti],
+            tx + Float32(8.0), y + Float32(15.0), Float32(11.0),
+            theme.accent_primary if sel else theme.text_primary,
+        )
+        if click and hov:
+            state.active_tab = ti
+        tx += tw + Float32(4.0)
+
+    # Variable step-count chip (`4st`/`8st`/`12st`/`16st`)
+    var step_chip_w = Float32(44.0)
+    if tx + step_chip_w + Float32(26.0) <= x0 + w:
+        var schov = _ad_ui_hit(mx, my, tx, y, step_chip_w, hdr_h)
+        ui.draw_list.add_rect_styled(
+            tx, y, step_chip_w, hdr_h,
+            theme.l3_hover if schov else theme.l2_card,
+            theme.border_strong if schov else theme.border_subtle,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        ui.draw_list.add_text(
+            font_slot, ui.font, String(step_cache.num_steps) + "st",
+            tx + Float32(8.0), y + Float32(15.0), Float32(10.0), theme.text_primary,
+        )
+        if click and schov:
+            step_cache.cycle_num_steps()
+            _ = step_cache.sync_from_cycles_code(state.cycles_code)
+
+    var ring_cx = x0 + w - Float32(14.0)
+    var ring_cy = y + hdr_h * Float32(0.5)
+    ui.draw_list.add_progress_ring(
+        ring_cx, ring_cy, Float32(9.0), Float32(2.2),
+        state.beat_phase, theme.accent_primary, rgba8_with_alpha(theme.text_muted, 65),
+    )
+    var lufs_col = theme.status_danger if state.last_report.has_clipping() else theme.status_ok
+    if w > Float32(340.0):
+        var lufs_s = _ad_ui_fmt1(state.last_report.integrated_lufs) + " LUFS"
+        ui.draw_list.add_text(font_slot, ui.font, lufs_s, x0 + w - Float32(102.0), y + Float32(15.0), Float32(10.5), lufs_col)
+
+    y += hdr_h + Float32(8.0)
+
+    # Live-editable Cycles Pattern input
+    var inp_h = ui.theme.row_height + Float32(4.0)
+    if len(ui.box_stack) > 0:
+        var top_i = len(ui.box_stack) - 1
+        var saved_cx = ui.box_stack[top_i].cursor_x
+        var saved_cy = ui.box_stack[top_i].cursor_y
+        ui.box_stack[top_i].cursor_x = x0
+        ui.box_stack[top_i].cursor_y = y
+        var edited = ui.text_input("audio_cycles_code", state.cycles_code, w, "(click to type Cycles pattern)")
+        ui.box_stack[top_i].cursor_x = saved_cx
+        ui.box_stack[top_i].cursor_y = saved_cy
+        if edited:
+            state.cycles_code_dirty = True
+            state.code_cursor = state.cycles_code.byte_length()
+    var wid_code = ui.widget_id("audio_cycles_code")
+    state.code_editing = (not ui._blocked_by_modal()) and (ui.focused_id == wid_code)
+    if state.code_editing and ui.key_enter_pressed:
+        act.kind = AUDIO_ACT_EVAL_CYCLES
+        act.cycles_code = state.cycles_code
+
+    y += inp_h + Float32(3.0)
+    var status_line = (
+        ("MODIFIED (Enter to eval) · " if state.cycles_code_dirty else ("EDIT · " if state.code_editing else "OK · "))
+        + "BPM " + _ad_ui_fmt1(state.bpm) + " · Tracks " + String(state.track_count)
+        + " · " + String(step_cache.num_steps) + " steps · Eval #" + String(state.eval_count)
+        if state.last_parse_ok
+        else ("ERR: " + state.last_error)
+    )
+    ui.draw_list.add_text(
+        font_slot, ui.font, status_line,
+        x0 + Float32(4.0), y + Float32(10.0), Float32(9.5),
+        theme.status_warn if state.cycles_code_dirty else (theme.text_secondary if state.last_parse_ok else theme.status_danger),
+    )
+    y += Float32(15.0)
+
+    # Live per-stem onset grid (real `CyclesEventTrigger` onsets, variable step count, Mute/Solo toggles)
+    var n_lanes = max(1, min(4, max(len(state.track_names), len(step_cache.track_names))))
+    var any_track_solo = False
+    for li in range(min(len(state.track_names), len(state.track_solo))):
+        if state.track_solo[li]:
+            any_track_solo = True
+            break
+    var lane_h = Float32(16.0)
+    var n_steps = max(4, step_cache.num_steps)
+    var cur_step = Int(max(Float32(0.0), min(Float32(0.999), state.beat_phase)) * Float32(n_steps))
+    var lbl_w = Float32(28.0)
+    var btn_w = Float32(16.0)
+    var grid_x = x0 + lbl_w + btn_w * Float32(2.0) + Float32(10.0)
+    var grid_w = max(Float32(48.0), w - (grid_x - x0))
+    var step_gap = Float32(3.0)
+    var step_w = max(Float32(4.0), (grid_w - Float32(6.0) - step_gap * Float32(n_steps - 1)) / Float32(n_steps))
+
+    for li in range(n_lanes):
+        var tname = (
+            step_cache.track_names[li]
+            if li < len(step_cache.track_names)
+            else (state.track_names[li] if li < len(state.track_names) else ("d" + String(li + 1)))
+        )
+        var is_muted = state.track_muted[li] if li < len(state.track_muted) else False
+        var is_solo = state.track_solo[li] if li < len(state.track_solo) else False
+        var lane_audible = (not is_muted) and ((not any_track_solo) or is_solo)
+        ui.draw_list.add_text(
+            font_slot, ui.font, tname,
+            x0 + Float32(2.0), y + Float32(12.0), Float32(9.0),
+            theme.text_primary if lane_audible else theme.text_muted,
+        )
+        var mx_btn = x0 + lbl_w + Float32(2.0)
+        var sx_btn = mx_btn + btn_w + Float32(3.0)
+        var m_hov = _ad_ui_hit(mx, my, mx_btn, y + Float32(1.0), btn_w, lane_h - Float32(2.0))
+        var s_hov = _ad_ui_hit(mx, my, sx_btn, y + Float32(1.0), btn_w, lane_h - Float32(2.0))
+        ui.draw_list.add_rect_styled(
+            mx_btn, y + Float32(1.0), btn_w, lane_h - Float32(2.0),
+            theme.status_danger if is_muted else (theme.l3_hover if m_hov else theme.l2_card),
+            theme.border_subtle, Float32(2.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        ui.draw_list.add_text(font_slot, ui.font, "M", mx_btn + Float32(4.0), y + Float32(12.0), Float32(8.5), theme.text_on_accent if is_muted else theme.text_secondary)
+        ui.draw_list.add_rect_styled(
+            sx_btn, y + Float32(1.0), btn_w, lane_h - Float32(2.0),
+            theme.status_warn if is_solo else (theme.l3_hover if s_hov else theme.l2_card),
+            theme.border_subtle, Float32(2.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        ui.draw_list.add_text(font_slot, ui.font, "S", sx_btn + Float32(4.0), y + Float32(12.0), Float32(8.5), theme.text_on_accent if is_solo else theme.text_secondary)
+        if click and m_hov and li < len(state.track_muted):
+            state.track_muted[li] = not state.track_muted[li]
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+        if click and s_hov and li < len(state.track_solo):
+            state.track_solo[li] = not state.track_solo[li]
+            state.dirty_audio_sync = True
+            act.kind = AUDIO_ACT_MIXER_CHANGED
+
+        ui.draw_list.add_rect(grid_x, y, grid_w, lane_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+        for si in range(n_steps):
+            var sx = grid_x + Float32(3.0) + Float32(si) * (step_w + step_gap)
+            var sy = y + Float32(3.0)
+            var sh = lane_h - Float32(6.0)
+            var has_onset = step_cache.is_step_active(li, si)
+            var is_playhead = si == cur_step
+            var hov = _ad_ui_hit(mx, my, sx, y, step_w, lane_h)
+            if click and hov:
+                if step_cache.toggle_step_and_rewrite(li, si, state):
+                    has_onset = step_cache.is_step_active(li, si)
+                    act.kind = AUDIO_ACT_EVAL_CYCLES
+                    act.cycles_code = state.cycles_code
+            var scol: UInt32
+            if is_playhead and has_onset:
+                scol = theme.accent_primary if lane_audible else theme.text_muted
+            elif has_onset:
+                scol = theme.accent_soft if lane_audible else theme.l3_raised
+            elif is_playhead:
+                scol = theme.l3_hover
+            elif hov:
+                scol = theme.l3_raised
+            else:
+                scol = theme.l2_card
+            ui.draw_list.add_rect(sx, sy, step_w, sh, scol, Float32(2.0))
+        y += lane_h + Float32(3.0)
+    y += Float32(3.0)
+
+    ref dl = ui.draw_list
+    var presets = [
+        String('d1 $ s "bd sn hh*4" # gain 0.85'),
+        String('d1 $ s "bd ~ bd sn" # gain 0.80'),
+        String('d1 $ s "pad*2" # n "0 3 7 10" # gain 0.55'),
+    ]
+    var preset_labels = [String("Groove"), String("Pulse"), String("Ambient")]
+    var bx = x0
+    for pi in range(3):
+        var pw = Float32(58.0)
+        var phov = _ad_ui_hit(mx, my, bx, y, pw, Float32(22.0))
+        dl.add_rect_styled(
+            bx, y, pw, Float32(22.0),
+            theme.l3_hover if phov else theme.l2_card,
+            theme.border_strong if phov else theme.border_subtle,
+            Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        dl.add_text(font_slot, ui.font, preset_labels[pi], bx + Float32(7.0), y + Float32(14.5), Float32(10.0), theme.text_primary)
+        if click and phov:
+            state.cycles_code = presets[pi]
+            act.kind = AUDIO_ACT_EVAL_CYCLES
+            act.cycles_code = presets[pi]
+        bx += pw + Float32(4.0)
+
+    var ev_w = Float32(86.0)
+    var ev_hov = _ad_ui_hit(mx, my, bx, y, ev_w, Float32(22.0))
+    dl.add_rect_styled(
+        bx, y, ev_w, Float32(22.0),
+        theme.accent_primary if ev_hov else theme.accent_soft,
+        theme.accent_primary, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+    )
+    dl.add_text(font_slot, ui.font, "Eval Cycles", bx + Float32(10.0), y + Float32(14.5), Float32(10.0), theme.text_on_accent if ev_hov else theme.accent_primary)
+    if click and ev_hov:
+        act.kind = AUDIO_ACT_EVAL_CYCLES
+        act.cycles_code = state.cycles_code
+    bx += ev_w + Float32(4.0)
+
+    if bx + Float32(76.0) <= x0 + w:
+        var an_w = Float32(76.0)
+        var an_hov = _ad_ui_hit(mx, my, bx, y, an_w, Float32(22.0))
+        dl.add_rect_styled(
+            bx, y, an_w, Float32(22.0),
+            theme.l3_hover if an_hov else theme.l2_card,
+            theme.border_subtle, Float32(4.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+        )
+        dl.add_text(font_slot, ui.font, "Analyze", bx + Float32(12.0), y + Float32(14.5), Float32(10.0), theme.text_primary)
+        if click and an_hov:
+            act.kind = AUDIO_ACT_INSPECT_SPECTRUM
+    y += Float32(28.0)
+
+    # Transport + BPM / Swing / Cutoff controls
+    var play_w = Float32(48.0)
+    var play_hov = _ad_ui_hit(mx, my, x0, y, play_w, Float32(18.0))
+    dl.add_rect_styled(
+        x0, y, play_w, Float32(18.0),
+        theme.status_ok if state.is_playing else (theme.l3_hover if play_hov else theme.l2_card),
+        theme.border_subtle, Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+    )
+    dl.add_text(
+        font_slot, ui.font, "Pause" if state.is_playing else "Play",
+        x0 + Float32(7.0), y + Float32(12.5), Float32(9.5),
+        theme.text_on_accent if state.is_playing else theme.text_primary,
+    )
+    if click and play_hov:
+        state.is_playing = not state.is_playing
+        state.dirty_audio_sync = True
+        act.kind = AUDIO_ACT_MIXER_CHANGED
+
+    var ctrl_x = x0 + play_w + Float32(6.0)
+    var ctrl_w = max(Float32(40.0), (w - play_w - Float32(18.0)) / Float32(3.0))
+    var bpm_u = max(Float32(0.0), min(Float32(1.0), (state.bpm - Float32(60.0)) / Float32(140.0)))
+    dl.add_rect(ctrl_x, y, ctrl_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+    dl.add_rect(ctrl_x + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (ctrl_w - Float32(2.0)) * bpm_u), Float32(16.0), theme.accent_soft, Float32(2.0))
+    dl.add_text(font_slot, ui.font, "BPM:" + _ad_ui_fmt1(state.bpm), ctrl_x + Float32(4.0), y + Float32(12.0), Float32(9.0), theme.text_primary)
+    if down and _ad_ui_hit(mx, my, ctrl_x, y, ctrl_w, Float32(18.0)):
+        var u = max(Float32(0.0), min(Float32(1.0), (mx - ctrl_x) / max(Float32(1.0), ctrl_w)))
+        state.bpm = Float32(60.0) + u * Float32(140.0)
+        state.dirty_audio_sync = True
+        act.kind = AUDIO_ACT_MIXER_CHANGED
+
+    var sw_x = ctrl_x + ctrl_w + Float32(6.0)
+    var sw_u = max(Float32(0.0), min(Float32(1.0), state.swing * Float32(2.0)))
+    dl.add_rect(sw_x, y, ctrl_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+    dl.add_rect(sw_x + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (ctrl_w - Float32(2.0)) * sw_u), Float32(16.0), theme.accent_soft, Float32(2.0))
+    dl.add_text(font_slot, ui.font, "Swg:" + _ad_ui_fmt2(state.swing), sw_x + Float32(4.0), y + Float32(12.0), Float32(9.0), theme.text_primary)
+    if down and _ad_ui_hit(mx, my, sw_x, y, ctrl_w, Float32(18.0)):
+        var u = max(Float32(0.0), min(Float32(1.0), (mx - sw_x) / max(Float32(1.0), ctrl_w)))
+        state.swing = u * Float32(0.5)
+        state.dirty_audio_sync = True
+        act.kind = AUDIO_ACT_MIXER_CHANGED
+
+    var ct_x = sw_x + ctrl_w + Float32(6.0)
+    var ct_u = max(Float32(0.0), min(Float32(1.0), (state.cutoff_scale - Float32(0.1)) / Float32(1.9)))
+    dl.add_rect(ct_x, y, ctrl_w, Float32(18.0), theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+    dl.add_rect(ct_x + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (ctrl_w - Float32(2.0)) * ct_u), Float32(16.0), theme.accent_soft, Float32(2.0))
+    dl.add_text(font_slot, ui.font, "Cut:" + _ad_ui_fmt2(state.cutoff_scale), ct_x + Float32(4.0), y + Float32(12.0), Float32(9.0), theme.text_primary)
+    if down and _ad_ui_hit(mx, my, ct_x, y, ctrl_w, Float32(18.0)):
+        var u = max(Float32(0.0), min(Float32(1.0), (mx - ct_x) / max(Float32(1.0), ctrl_w)))
+        state.cutoff_scale = Float32(0.1) + u * Float32(1.9)
+        state.dirty_audio_sync = True
+        act.kind = AUDIO_ACT_MIXER_CHANGED
+    y += Float32(22.0)
+
+    # 8-band FFT Spectrum Bars + BS.1770 LUFS Meter
+    var spec_h = max(Float32(36.0), min(Float32(74.0), rect.bottom() - y - Float32(42.0)))
+    dl.add_rect(x0, y, w, spec_h, theme.l0_canvas, Float32(4.0), Float32(1.0), theme.border_subtle)
+    var bar_gap = Float32(4.0)
+    var bar_w = max(Float32(8.0), (w - Float32(12.0) - bar_gap * Float32(AUDIO_SPECTRUM_BANDS - 1)) / Float32(AUDIO_SPECTRUM_BANDS))
+    for bi in range(AUDIO_SPECTRUM_BANDS):
+        var lv = max(Float32(0.04), min(Float32(1.0), state.last_report.band_energies[bi]))
+        var bh = max(Float32(3.0), (spec_h - Float32(14.0)) * lv)
+        var b_x = x0 + Float32(6.0) + Float32(bi) * (bar_w + bar_gap)
+        var b_y = y + spec_h - Float32(6.0) - bh
+        var b_col = theme.accent_primary if bi < 3 else (theme.status_ok if bi < 6 else theme.status_warn)
+        dl.add_rect(b_x, b_y, bar_w, bh, b_col, Float32(2.0))
+    y += spec_h + Float32(6.0)
+
+    var meter_h = Float32(16.0)
+    dl.add_rect(x0, y, w, meter_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+    var lufs_norm = max(Float32(0.0), min(Float32(1.0), (state.last_report.integrated_lufs + Float32(60.0)) / Float32(60.0)))
+    dl.add_rect(x0 + Float32(1.0), y + Float32(1.0), max(Float32(2.0), (w - Float32(2.0)) * lufs_norm), meter_h - Float32(2.0), lufs_col, Float32(2.0))
+    var tgt_x = x0 + w * (Float32(44.0) / Float32(60.0))
+    dl.add_rect(tgt_x, y, Float32(2.0), meter_h, theme.text_primary)
+    y += meter_h + Float32(4.0)
+    var diag_txt = (
+        "Mom: " + _ad_ui_fmt1(state.last_report.momentary_lufs)
+        + " · Peak: " + _ad_ui_fmt1(state.last_report.true_peak_dbtp)
+        + " dBTP · Centroid: " + _ad_ui_fmt1(state.last_report.spectral_centroid_hz)
+        + " Hz · Clips: " + String(state.last_report.clipping_samples)
+    )
+    dl.add_text(font_slot, ui.font, diag_txt, x0, y + Float32(9.5), Float32(9.5), theme.text_secondary)
+    return act^
 
 
 def draw_live_audio_deck_step_grid(
@@ -790,8 +1202,8 @@ def draw_live_audio_deck_step_grid(
     rect: RectF,
     theme: StudioTheme,
 ) -> Bool:
-    """Renders real `CyclesEventTrigger` onset steps in Tab 0 of `PANEL_AUDIO_DECK` (replacing the
-    hardcoded `(si + li) % 2 == 0` checkerboard) and click-toggles steps back into `state.cycles_code`."""
+    """Renders real `CyclesEventTrigger` onset steps in Tab 0 of `PANEL_AUDIO_DECK` with variable step counts
+    and click-toggles steps back into `state.cycles_code`."""
     if state.active_tab != AUDIO_TAB_CYCLES or rect.w < Float32(40.0) or rect.h < Float32(40.0):
         return False
     _ = step_cache.sync_from_cycles_code(state.cycles_code)
@@ -809,7 +1221,7 @@ def draw_live_audio_deck_step_grid(
             any_track_solo = True
             break
     var lane_h = Float32(16.0)
-    var n_steps = step_cache.num_steps
+    var n_steps = max(4, step_cache.num_steps)
     var cur_step = Int(max(Float32(0.0), min(Float32(0.999), state.beat_phase)) * Float32(n_steps))
     var lbl_w = Float32(28.0)
     var btn_w = Float32(16.0)
@@ -3958,7 +4370,7 @@ def emit_studio_ui_draw_list(
             studio.code_drawer.clipboard_dirty = False
         if term_h > Float32(0.0):
             var ty = cd_r.y + code_h
-            var tcols = max(20, Int(cd_r.w / Float32(8.0)))
+            var tcols = ide_terminal_cols(cd_r.w)
             var trows = max(4, Int((term_h - Float32(26.0)) / Float32(16.0)))
             var t_focused = studio.source_editor.terminal_focused
             _ = studio.source_editor.tick_docked(scaled_input, tcols, trows, t_focused)
@@ -4236,22 +4648,22 @@ def emit_studio_ui_draw_list(
         var ad_foley_mat = -1
         if ad_ptr:
             ref ad_state = ad_ptr.value()[unsafe_offset=0]
-            var ad_act = draw_audio_deck_panel(
-                studio.ui_ctx,
-                ad_state,
-                ad_info[3],
-                studio.studio_theme,
-            )
+            var ad_act: AudioDeckAction
             if sg_ptr:
-                if draw_live_audio_deck_step_grid(
+                ad_act = draw_studio_audio_deck_panel(
                     studio.ui_ctx,
                     ad_state,
                     sg_ptr.value()[unsafe_offset=0],
                     ad_info[3],
                     studio.studio_theme,
-                ):
-                    ad_act.kind = AUDIO_ACT_EVAL_CYCLES
-                    ad_act.cycles_code = ad_state.cycles_code
+                )
+            else:
+                ad_act = draw_audio_deck_panel(
+                    studio.ui_ctx,
+                    ad_state,
+                    ad_info[3],
+                    studio.studio_theme,
+                )
             if ad_act.kind == AUDIO_ACT_EVAL_CYCLES:
                 var ev_res = ad_state.eval_and_analyze_cycles(ad_act.cycles_code)
                 if sg_ptr:

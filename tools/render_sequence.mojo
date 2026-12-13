@@ -95,6 +95,7 @@ def main() raises:
         audio_sample_rate=0,
         chunk_frames=15,
         qp=qp,
+        faststart=True,
     )
     var streaming_mp4 = mp4_out.byte_length() > 0 and contact < 0 and total_idx > 0
     if streaming_mp4:

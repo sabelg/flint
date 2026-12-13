@@ -15,7 +15,7 @@ from std.math import abs, cos, floor, max, min, sin, sqrt
 from flint.assets.glb_native import load_native_glb
 from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh, NativeModel
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.platform.os import parent_directory, read_bytes
 from flint.procedural.brep import BRepSolid, brep_to_mesh
 from flint.procedural.cad_kit import CadPart, extract_hard_edges
@@ -344,6 +344,145 @@ struct CalloutLayout(Copyable, Movable):
         self.side = side
 
 
+def _glyph_5x7_bits(ch: Int) -> UInt64:
+    """Packs a 5x7 bitmap glyph (7 rows x 5 bits, row 0 in bits 0..4, MSB=col 0) into a UInt64."""
+    var c = ch
+    if c >= 97 and c <= 122:
+        c -= 32  # fold ASCII a-z -> A-Z
+    # Helper encoding: r0 | (r1<<5) | (r2<<10) | (r3<<15) | (r4<<20) | (r5<<25) | (r6<<30)
+    if c == 65:  # A
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x1F) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x11) << 30)
+    if c == 66:  # B
+        return UInt64(0x1E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x1E) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x1E) << 30)
+    if c == 67:  # C
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x10) << 10) | (UInt64(0x10) << 15) | (UInt64(0x10) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 68:  # D
+        return UInt64(0x1C) | (UInt64(0x12) << 5) | (UInt64(0x11) << 10) | (UInt64(0x11) << 15) | (UInt64(0x11) << 20) | (UInt64(0x12) << 25) | (UInt64(0x1C) << 30)
+    if c == 69:  # E
+        return UInt64(0x1F) | (UInt64(0x10) << 5) | (UInt64(0x10) << 10) | (UInt64(0x1E) << 15) | (UInt64(0x10) << 20) | (UInt64(0x10) << 25) | (UInt64(0x1F) << 30)
+    if c == 70:  # F
+        return UInt64(0x1F) | (UInt64(0x10) << 5) | (UInt64(0x10) << 10) | (UInt64(0x1E) << 15) | (UInt64(0x10) << 20) | (UInt64(0x10) << 25) | (UInt64(0x10) << 30)
+    if c == 71:  # G
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x10) << 10) | (UInt64(0x13) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0F) << 30)
+    if c == 72:  # H
+        return UInt64(0x11) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x1F) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x11) << 30)
+    if c == 73:  # I
+        return UInt64(0x0E) | (UInt64(0x04) << 5) | (UInt64(0x04) << 10) | (UInt64(0x04) << 15) | (UInt64(0x04) << 20) | (UInt64(0x04) << 25) | (UInt64(0x0E) << 30)
+    if c == 74:  # J
+        return UInt64(0x07) | (UInt64(0x02) << 5) | (UInt64(0x02) << 10) | (UInt64(0x02) << 15) | (UInt64(0x12) << 20) | (UInt64(0x12) << 25) | (UInt64(0x0C) << 30)
+    if c == 75:  # K
+        return UInt64(0x11) | (UInt64(0x12) << 5) | (UInt64(0x14) << 10) | (UInt64(0x18) << 15) | (UInt64(0x14) << 20) | (UInt64(0x12) << 25) | (UInt64(0x11) << 30)
+    if c == 76:  # L
+        return UInt64(0x10) | (UInt64(0x10) << 5) | (UInt64(0x10) << 10) | (UInt64(0x10) << 15) | (UInt64(0x10) << 20) | (UInt64(0x10) << 25) | (UInt64(0x1F) << 30)
+    if c == 77:  # M
+        return UInt64(0x11) | (UInt64(0x1B) << 5) | (UInt64(0x15) << 10) | (UInt64(0x15) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x11) << 30)
+    if c == 78:  # N
+        return UInt64(0x11) | (UInt64(0x19) << 5) | (UInt64(0x15) << 10) | (UInt64(0x13) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x11) << 30)
+    if c == 79:  # O
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x11) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 80:  # P
+        return UInt64(0x1E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x1E) << 15) | (UInt64(0x10) << 20) | (UInt64(0x10) << 25) | (UInt64(0x10) << 30)
+    if c == 81:  # Q
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x11) << 15) | (UInt64(0x15) << 20) | (UInt64(0x12) << 25) | (UInt64(0x0D) << 30)
+    if c == 82:  # R
+        return UInt64(0x1E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x1E) << 15) | (UInt64(0x14) << 20) | (UInt64(0x12) << 25) | (UInt64(0x11) << 30)
+    if c == 83:  # S
+        return UInt64(0x0F) | (UInt64(0x10) << 5) | (UInt64(0x10) << 10) | (UInt64(0x0E) << 15) | (UInt64(0x01) << 20) | (UInt64(0x01) << 25) | (UInt64(0x1E) << 30)
+    if c == 84:  # T
+        return UInt64(0x1F) | (UInt64(0x04) << 5) | (UInt64(0x04) << 10) | (UInt64(0x04) << 15) | (UInt64(0x04) << 20) | (UInt64(0x04) << 25) | (UInt64(0x04) << 30)
+    if c == 85:  # U
+        return UInt64(0x11) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x11) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 86:  # V
+        return UInt64(0x11) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x11) << 15) | (UInt64(0x11) << 20) | (UInt64(0x0A) << 25) | (UInt64(0x04) << 30)
+    if c == 87:  # W
+        return UInt64(0x11) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x15) << 15) | (UInt64(0x15) << 20) | (UInt64(0x1B) << 25) | (UInt64(0x11) << 30)
+    if c == 88:  # X
+        return UInt64(0x11) | (UInt64(0x11) << 5) | (UInt64(0x0A) << 10) | (UInt64(0x04) << 15) | (UInt64(0x0A) << 20) | (UInt64(0x11) << 25) | (UInt64(0x11) << 30)
+    if c == 89:  # Y
+        return UInt64(0x11) | (UInt64(0x11) << 5) | (UInt64(0x0A) << 10) | (UInt64(0x04) << 15) | (UInt64(0x04) << 20) | (UInt64(0x04) << 25) | (UInt64(0x04) << 30)
+    if c == 90:  # Z
+        return UInt64(0x1F) | (UInt64(0x01) << 5) | (UInt64(0x02) << 10) | (UInt64(0x04) << 15) | (UInt64(0x08) << 20) | (UInt64(0x10) << 25) | (UInt64(0x1F) << 30)
+    if c == 48:  # 0
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x13) << 10) | (UInt64(0x15) << 15) | (UInt64(0x19) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 49:  # 1
+        return UInt64(0x04) | (UInt64(0x0C) << 5) | (UInt64(0x04) << 10) | (UInt64(0x04) << 15) | (UInt64(0x04) << 20) | (UInt64(0x04) << 25) | (UInt64(0x0E) << 30)
+    if c == 50:  # 2
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x01) << 10) | (UInt64(0x06) << 15) | (UInt64(0x08) << 20) | (UInt64(0x10) << 25) | (UInt64(0x1F) << 30)
+    if c == 51:  # 3
+        return UInt64(0x1E) | (UInt64(0x01) << 5) | (UInt64(0x01) << 10) | (UInt64(0x0E) << 15) | (UInt64(0x01) << 20) | (UInt64(0x01) << 25) | (UInt64(0x1E) << 30)
+    if c == 52:  # 4
+        return UInt64(0x02) | (UInt64(0x06) << 5) | (UInt64(0x0A) << 10) | (UInt64(0x12) << 15) | (UInt64(0x1F) << 20) | (UInt64(0x02) << 25) | (UInt64(0x02) << 30)
+    if c == 53:  # 5
+        return UInt64(0x1F) | (UInt64(0x10) << 5) | (UInt64(0x1E) << 10) | (UInt64(0x01) << 15) | (UInt64(0x01) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 54:  # 6
+        return UInt64(0x0E) | (UInt64(0x10) << 5) | (UInt64(0x1E) << 10) | (UInt64(0x11) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 55:  # 7
+        return UInt64(0x1F) | (UInt64(0x01) << 5) | (UInt64(0x02) << 10) | (UInt64(0x04) << 15) | (UInt64(0x08) << 20) | (UInt64(0x08) << 25) | (UInt64(0x08) << 30)
+    if c == 56:  # 8
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x0E) << 15) | (UInt64(0x11) << 20) | (UInt64(0x11) << 25) | (UInt64(0x0E) << 30)
+    if c == 57:  # 9
+        return UInt64(0x0E) | (UInt64(0x11) << 5) | (UInt64(0x11) << 10) | (UInt64(0x0F) << 15) | (UInt64(0x01) << 20) | (UInt64(0x02) << 25) | (UInt64(0x0C) << 30)
+    if c == 38:  # &
+        return UInt64(0x0C) | (UInt64(0x12) << 5) | (UInt64(0x14) << 10) | (UInt64(0x08) << 15) | (UInt64(0x15) << 20) | (UInt64(0x12) << 25) | (UInt64(0x0D) << 30)
+    if c == 45:  # -
+        return UInt64(0x0E) << 15
+    if c == 95:  # _
+        return UInt64(0x1F) << 30
+    if c == 46:  # .
+        return UInt64(0x04) << 30
+    if c == 47:  # /
+        return UInt64(0x01) | (UInt64(0x02) << 5) | (UInt64(0x04) << 10) | (UInt64(0x04) << 15) | (UInt64(0x08) << 20) | (UInt64(0x10) << 25)
+    if c == 58:  # :
+        return (UInt64(0x04) << 10) | (UInt64(0x04) << 25)
+    if c == 43:  # +
+        return (UInt64(0x04) << 5) | (UInt64(0x04) << 10) | (UInt64(0x1F) << 15) | (UInt64(0x04) << 20) | (UInt64(0x04) << 25)
+    if c == 40:  # (
+        return UInt64(0x02) | (UInt64(0x04) << 5) | (UInt64(0x08) << 10) | (UInt64(0x08) << 15) | (UInt64(0x08) << 20) | (UInt64(0x04) << 25) | (UInt64(0x02) << 30)
+    if c == 41:  # )
+        return UInt64(0x08) | (UInt64(0x04) << 5) | (UInt64(0x02) << 10) | (UInt64(0x02) << 15) | (UInt64(0x02) << 20) | (UInt64(0x04) << 25) | (UInt64(0x08) << 30)
+    if c == 35:  # #
+        return (UInt64(0x0A) << 5) | (UInt64(0x1F) << 10) | (UInt64(0x0A) << 15) | (UInt64(0x1F) << 20) | (UInt64(0x0A) << 25)
+    return UInt64(0)
+
+
+def _stamp_text_5x7(
+    mut pixels: List[UInt32],
+    w: Int,
+    h: Int,
+    x0: Int,
+    y0: Int,
+    max_w: Int,
+    text: String,
+    col: UInt32,
+):
+    """Renders ASCII text using the compact 5x7 bitmap font, clipped inside `[x0, x0 + max_w)`."""
+    if max_w < 5 or text.byte_length() == 0:
+        return
+    var cx = x0
+    var limit_x = x0 + max_w
+    var bytes = text.as_bytes()
+    for i in range(len(bytes)):
+        if cx + 5 > limit_x:
+            break
+        var ch = Int(bytes[i])
+        var bits = _glyph_5x7_bits(ch)
+        if bits != UInt64(0):
+            for ry in range(7):
+                var py = y0 + ry
+                if py < 0 or py >= h:
+                    continue
+                var row_bits = (bits >> UInt64(ry * 5)) & UInt64(0x1F)
+                if row_bits == UInt64(0):
+                    continue
+                var row_off = py * w
+                for rx in range(5):
+                    if ((row_bits >> UInt64(4 - rx)) & UInt64(1)) != UInt64(0):
+                        var px = cx + rx
+                        if px >= 0 and px < w:
+                            pixels[row_off + px] = col
+        cx += 6
+
+
 def _draw_line(mut pixels: List[UInt32], w: Int, h: Int, x0: Int, y0: Int, x1: Int, y1: Int, col: UInt32):
     var dx = abs(x1 - x0)
     var dy = abs(y1 - y0)
@@ -648,6 +787,7 @@ def render_exploded_view(
     if cfg.show_labels:
         var line_col = _pack_argb(255, 42, 46, 56)
         var badge_bg = _pack_argb(255, 252, 251, 248)
+        var text_col = _pack_argb(255, 28, 32, 42)
         for ci in range(len(callouts)):
             ref c = callouts[ci]
             var edge_x = (c.label_x + c.label_w) if c.side < 0 else c.label_x
@@ -660,6 +800,11 @@ def render_exploded_view(
                 for bx in range(max(0, c.label_x), min(w, c.label_x + c.label_w)):
                     var border = (bx == c.label_x or bx == c.label_x + c.label_w - 1 or by == c.label_y or by == c.label_y + c.label_h - 1)
                     pixels[by * w + bx] = line_col if border else badge_bg
+            # Stamp compact 5x7 bitmap label glyphs inside badge (never blank rectangles)
+            var tx = c.label_x + 4
+            var ty = c.label_y + max(2, (c.label_h - 7) // 2)
+            var avail_w = max(0, c.label_w - 8)
+            _stamp_text_5x7(pixels, w, h, tx, ty, avail_w, c.name, text_col)
 
     return (pixels^, callouts^, sil_min_x, sil_max_x)
 
@@ -1175,8 +1320,11 @@ def flscn_scene_to_exploded_assembly(
             var ename = doc.text(doc.object_get(en, "name"), "Entity_" + String(i + 1))
             var tx = Float32(0.0); var ty = Float32(0.0); var tz = Float32(0.0)
             var sx = Float32(1.0); var sy = Float32(1.0); var sz = Float32(1.0)
+            var rot = Quat.identity()
+            var has_rot = False
             var comps = doc.object_get(en, "components")
             var tr_node = doc.object_get(en, "translation")
+            var rot_node = doc.object_get(en, "rotation")
             var sc_node = doc.object_get(en, "scale")
             var mesh_ref = doc.text(doc.object_get(en, "mesh_path"), "")
             var prim_kind = doc.text(doc.object_get(en, "primitive"), "")
@@ -1185,6 +1333,8 @@ def flscn_scene_to_exploded_assembly(
                 if lt >= 0:
                     if tr_node < 0:
                         tr_node = doc.object_get(lt, "translation")
+                    if rot_node < 0:
+                        rot_node = doc.object_get(lt, "rotation")
                     if sc_node < 0:
                         sc_node = doc.object_get(lt, "scale")
                 var mr = doc.object_get(comps, "MeshRenderer")
@@ -1196,6 +1346,15 @@ def flscn_scene_to_exploded_assembly(
                 tx = Float32(doc.number(doc.at(tr_node, 0), 0.0))
                 ty = Float32(doc.number(doc.at(tr_node, 1), 0.0))
                 tz = Float32(doc.number(doc.at(tr_node, 2), 0.0))
+            if rot_node >= 0 and doc.array_size(rot_node) >= 4:
+                var qx = Float32(doc.number(doc.at(rot_node, 0), 0.0))
+                var qy = Float32(doc.number(doc.at(rot_node, 1), 0.0))
+                var qz = Float32(doc.number(doc.at(rot_node, 2), 0.0))
+                var qw = Float32(doc.number(doc.at(rot_node, 3), 1.0))
+                var qlen2 = qx * qx + qy * qy + qz * qz + qw * qw
+                if qlen2 > Float32(1e-8):
+                    rot = Quat(qx, qy, qz, qw).normalized()
+                    has_rot = True
             if sc_node >= 0 and doc.array_size(sc_node) >= 3:
                 sx = max(Float32(0.05), Float32(doc.number(doc.at(sc_node, 0), 1.0)))
                 sy = max(Float32(0.05), Float32(doc.number(doc.at(sc_node, 1), 1.0)))
@@ -1221,9 +1380,24 @@ def flscn_scene_to_exploded_assembly(
                     m = box(Float32(1.0), Float32(1.0), Float32(1.0))
             var nv = len(m.positions) // 3
             for vi in range(nv):
-                m.positions[vi * 3 + 0] = m.positions[vi * 3 + 0] * sx + tx
-                m.positions[vi * 3 + 1] = m.positions[vi * 3 + 1] * sy + ty
-                m.positions[vi * 3 + 2] = m.positions[vi * 3 + 2] * sz + tz
+                var sp = Vec3(
+                    m.positions[vi * 3 + 0] * sx,
+                    m.positions[vi * 3 + 1] * sy,
+                    m.positions[vi * 3 + 2] * sz,
+                )
+                var wp = rot.rotate(sp) if has_rot else sp
+                m.positions[vi * 3 + 0] = wp.x + tx
+                m.positions[vi * 3 + 1] = wp.y + ty
+                m.positions[vi * 3 + 2] = wp.z + tz
+            if has_rot:
+                var nn = len(m.normals) // 3
+                for ni in range(nn):
+                    var rn = rot.rotate(
+                        Vec3(m.normals[ni * 3 + 0], m.normals[ni * 3 + 1], m.normals[ni * 3 + 2])
+                    ).normalized()
+                    m.normals[ni * 3 + 0] = rn.x
+                    m.normals[ni * 3 + 1] = rn.y
+                    m.normals[ni * 3 + 2] = rn.z
             m.name = ename
             meshes.append(m^)
             names.append(ename)

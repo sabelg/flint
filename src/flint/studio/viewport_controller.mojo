@@ -19,8 +19,10 @@ from flint.platform.vulkan import (
     FORMAT_D32_SFLOAT,
     FORMAT_R32G32_UINT,
     FORMAT_R8G8B8A8_UNORM,
+    IMAGE_USAGE_COLOR_ATTACHMENT,
     IMAGE_USAGE_DEPTH_ATTACHMENT,
     IMAGE_USAGE_SAMPLED,
+    IMAGE_USAGE_TRANSFER_SRC,
     IMAGE_USAGE_TRANSFER_TARGET,
     LAYOUT_SHADER_READ_ONLY,
     LAYOUT_TRANSFER_TARGET,
@@ -424,9 +426,44 @@ def _argb_to_rgba8_bytes(pixels: List[UInt32]) -> List[UInt8]:
     return out^
 
 
+struct PaneTemporalIsolationState(Movable):
+    """Saved main-viewport TSR/temporal & VisBuffer/Depth handles restored after rendering a
+    secondary Quad-View or PiP pane (`#100`), guaranteeing secondary panes never clobber
+    main-viewport TSR history or `gpu.vis_img`/`gpu.depth_img`."""
+    var active: Bool
+    var pane_idx: Int
+    var swapped_images: Bool
+    var prev_commit_image_history: Bool
+    var prev_image_history_valid: Bool
+    var prev_tsr4_history_valid: Bool
+    var prev_tsr4_parity: Int
+    var prev_tsr4_frames_executed: Int
+    var prev_has_prev_vp: Bool
+    var prev_view_proj: List[Float32]
+    var prev_cam_pos: Vec3
+    var prev_frame_index: Int
+    var prev_tsr_history_weight: Float32
+
+    def __init__(out self):
+        self.active = False
+        self.pane_idx = -1
+        self.swapped_images = False
+        self.prev_commit_image_history = True
+        self.prev_image_history_valid = False
+        self.prev_tsr4_history_valid = False
+        self.prev_tsr4_parity = 0
+        self.prev_tsr4_frames_executed = 0
+        self.prev_has_prev_vp = False
+        self.prev_view_proj = List[Float32]()
+        self.prev_cam_pos = Vec3()
+        self.prev_frame_index = 0
+        self.prev_tsr_history_weight = Float32(0.0)
+
+
 struct PaneRenderTarget(Movable):
     """Persistent per-pane offscreen render target (`color_img`, `vis_img`, `depth_img`,
-    `desc_set`, and cached `(width, height)`) owned by `StudioViewportController`.
+    `desc_set`, viewport scissor `(scissor_w, scissor_h)`, and cached `(width, height)`)
+    owned by `StudioViewportController`.
 
     Reallocates ONLY when a pane's cached dimensions actually change, eliminating
     mid-UI-emit `ren.resize()` thrashing across Quad-View + PiP panes."""
@@ -441,6 +478,8 @@ struct PaneRenderTarget(Movable):
     var height: Int
     var render_w: Int
     var render_h: Int
+    var scissor_w: Int
+    var scissor_h: Int
     var is_gpu_slot: Bool
     var resize_count: Int
     var active: Bool
@@ -457,14 +496,23 @@ struct PaneRenderTarget(Movable):
         self.height = 0
         self.render_w = 0
         self.render_h = 0
+        self.scissor_w = 0
+        self.scissor_h = 0
         self.is_gpu_slot = False
         self.resize_count = 0
         self.active = False
+
+    def set_scissor_extent(mut self, sw: Int, sh: Int):
+        """Records this pane's clamped viewport scissor `(scissor_w, scissor_h)`."""
+        self.scissor_w = max(1, sw)
+        self.scissor_h = max(1, sh)
 
     def ensure_logical_size(mut self, w: Int, h: Int) -> Bool:
         """Updates cached pane dimensions and increments `resize_count` ONLY when `(w, h)` changes."""
         var cw = max(1, w)
         var ch = max(1, h)
+        self.scissor_w = cw
+        self.scissor_h = ch
         if self.active and self.width == cw and self.height == ch:
             return False
         self.width = cw
@@ -526,10 +574,18 @@ struct PaneRenderTarget(Movable):
         self.is_gpu_slot = True
 
         self.vis_img = gpu.vk.create_image_2d(
-            ren_w, ren_h, FORMAT_R32G32_UINT, IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED, mip_levels=1
+            ren_w,
+            ren_h,
+            FORMAT_R32G32_UINT,
+            IMAGE_USAGE_COLOR_ATTACHMENT | IMAGE_USAGE_SAMPLED | IMAGE_USAGE_TRANSFER_SRC | IMAGE_USAGE_TRANSFER_TARGET,
+            mip_levels=1,
         )
         self.depth_img = gpu.vk.create_image_2d(
-            ren_w, ren_h, FORMAT_D32_SFLOAT, IMAGE_USAGE_DEPTH_ATTACHMENT | IMAGE_USAGE_SAMPLED, mip_levels=1
+            ren_w,
+            ren_h,
+            FORMAT_D32_SFLOAT,
+            IMAGE_USAGE_DEPTH_ATTACHMENT | IMAGE_USAGE_SAMPLED | IMAGE_USAGE_TRANSFER_TARGET,
+            mip_levels=1,
         )
         if gpu.dsl != 0 and self.vis_img.view != 0 and self.depth_img.view != 0:
             var ps = gpu.vk.allocate_aaa_descriptor_set(
@@ -615,6 +671,7 @@ struct StudioViewportController(Movable):
     var last_box_pick_additive: Bool
     var last_box_pick_toggle: Bool
     var gpu_pane_blits: Int
+    var isolated_pane_renders: Int
 
     def __init__(out self):
         self.offscreen_viewport = OffscreenViewportTarget(0)
@@ -642,6 +699,7 @@ struct StudioViewportController(Movable):
         self.last_box_pick_additive = False
         self.last_box_pick_toggle = False
         self.gpu_pane_blits = 0
+        self.isolated_pane_renders = 0
 
     def shutdown_gpu_resources(mut self, mut renderer: ScalableRenderer):
         """Releases all persistent per-pane `PaneRenderTarget` and `VisBufferGpuPicker` Vulkan resources."""
@@ -690,6 +748,127 @@ struct StudioViewportController(Movable):
                 self.quad_view.panes[pane_idx].target.color_slot = tex_slot
             else:
                 self.quad_view.pip_pane.target.color_slot = tex_slot
+
+    def begin_secondary_pane_isolation(
+        mut self,
+        pane_idx: Int,
+        mut gpu: FlintAaaVulkanRenderer,
+        scissor_w: Int,
+        scissor_h: Int,
+    ) -> PaneTemporalIsolationState:
+        """Isolates secondary Quad-View / PiP pane rendering (`#100`):
+        1. Allocates/updates `pane_targets[pane_idx]` and records its `(scissor_w, scissor_h)`.
+        2. Saves main-viewport TSR/temporal state (`commit_image_history`, `image_history_valid`,
+           `tsr4_history_valid`, `tsr4_parity`, `tsr4_frames_executed`, `has_prev_vp`,
+           `prev_view_proj`, `prev_cam_pos`, `frame_index`, `tsr_history_weight`) and disables
+           history writes so secondary panes never clobber main-viewport TSR history.
+        3. Swaps `gpu.vis_img`/`gpu.depth_img` with `pane_targets[pane_idx]`'s dedicated
+           `vis_img`/`depth_img` (rebinding `gpu.desc_set`) so main-viewport VisBuffer/Depth
+           survive secondary pane renders untouched."""
+        var st = PaneTemporalIsolationState()
+        if pane_idx < 0 or pane_idx >= MAX_VIEWPORT_PANES:
+            return st^
+        st.active = True
+        st.pane_idx = pane_idx
+        var eff_sw = max(1, min(scissor_w, max(1, gpu.output_w))) if gpu.output_w > 0 else max(1, scissor_w)
+        var eff_sh = max(1, min(scissor_h, max(1, gpu.output_h))) if gpu.output_h > 0 else max(1, scissor_h)
+        self.pane_targets[pane_idx].set_scissor_extent(eff_sw, eff_sh)
+
+        st.prev_commit_image_history = gpu.commit_image_history
+        st.prev_image_history_valid = gpu.image_history_valid
+        st.prev_tsr4_history_valid = gpu.tsr4_history_valid
+        st.prev_tsr4_parity = gpu.tsr4_parity
+        st.prev_tsr4_frames_executed = gpu.tsr4_frames_executed
+        st.prev_has_prev_vp = gpu.has_prev_vp
+        st.prev_view_proj = gpu.prev_view_proj.copy()
+        st.prev_cam_pos = gpu.prev_cam_pos
+        st.prev_frame_index = gpu.frame_index
+        st.prev_tsr_history_weight = gpu.tsr_history_weight
+
+        # Prevent secondary panes from reading or overwriting main-viewport TSR history
+        gpu.commit_image_history = False
+        gpu.image_history_valid = False
+        gpu.tsr4_history_valid = False
+        gpu.has_prev_vp = False
+        gpu.tsr_history_weight = Float32(0.0)
+
+        if gpu.active and gpu.vk.device != 0 and gpu.output_w > 0 and gpu.output_h > 0:
+            if self.pane_targets[pane_idx].ensure_vulkan_allocated(
+                gpu, gpu.output_w, gpu.output_h, gpu.render_w, gpu.render_h
+            ):
+                if (
+                    self.pane_targets[pane_idx].vis_img.image != 0
+                    and self.pane_targets[pane_idx].depth_img.image != 0
+                    and gpu.vis_img.image != 0
+                    and gpu.depth_img.image != 0
+                ):
+                    gpu._wait_cmd_slot0()
+                    swap(gpu.vis_img, self.pane_targets[pane_idx].vis_img)
+                    swap(gpu.depth_img, self.pane_targets[pane_idx].depth_img)
+                    if gpu.desc_set != 0 and gpu.vis_img.view != 0 and gpu.depth_img.view != 0:
+                        gpu.vk.write_aaa_texture(gpu.desc_set, BIND_AAA_VIS_TEX, 0, gpu.samp_nearest, gpu.vis_img.view)
+                        gpu.vk.write_aaa_texture(gpu.desc_set, BIND_AAA_DEPTH_TEX, 0, gpu.samp_linear_clamp, gpu.depth_img.view)
+                    st.swapped_images = True
+        self.isolated_pane_renders += 1
+        return st^
+
+    def end_secondary_pane_isolation(
+        mut self,
+        mut st: PaneTemporalIsolationState,
+        mut gpu: FlintAaaVulkanRenderer,
+    ):
+        """Restores main-viewport `gpu.vis_img`/`gpu.depth_img`, descriptor bindings, and saved
+        TSR/temporal state after rendering a secondary pane (`#100`)."""
+        if not st.active:
+            return
+        if st.swapped_images and st.pane_idx >= 0 and st.pane_idx < MAX_VIEWPORT_PANES:
+            if gpu.active and gpu.vk.device != 0:
+                gpu._wait_cmd_slot0()
+            swap(gpu.vis_img, self.pane_targets[st.pane_idx].vis_img)
+            swap(gpu.depth_img, self.pane_targets[st.pane_idx].depth_img)
+            if gpu.active and gpu.vk.device != 0 and gpu.desc_set != 0:
+                if gpu.vis_img.view != 0 and gpu.depth_img.view != 0:
+                    gpu.vk.write_aaa_texture(gpu.desc_set, BIND_AAA_VIS_TEX, 0, gpu.samp_nearest, gpu.vis_img.view)
+                    gpu.vk.write_aaa_texture(gpu.desc_set, BIND_AAA_DEPTH_TEX, 0, gpu.samp_linear_clamp, gpu.depth_img.view)
+                # Refresh pane's own picking descriptor set to point at its freshly rendered vis/depth
+                if self.pane_targets[st.pane_idx].desc_set != 0:
+                    if self.pane_targets[st.pane_idx].vis_img.view != 0:
+                        gpu.vk.write_aaa_texture(
+                            self.pane_targets[st.pane_idx].desc_set,
+                            BIND_AAA_VIS_TEX,
+                            0,
+                            gpu.samp_nearest,
+                            self.pane_targets[st.pane_idx].vis_img.view,
+                        )
+                    if self.pane_targets[st.pane_idx].depth_img.view != 0:
+                        gpu.vk.write_aaa_texture(
+                            self.pane_targets[st.pane_idx].desc_set,
+                            BIND_AAA_DEPTH_TEX,
+                            0,
+                            gpu.samp_linear_clamp,
+                            self.pane_targets[st.pane_idx].depth_img.view,
+                        )
+            st.swapped_images = False
+
+        gpu.commit_image_history = st.prev_commit_image_history
+        gpu.image_history_valid = st.prev_image_history_valid
+        gpu.tsr4_history_valid = st.prev_tsr4_history_valid
+        gpu.tsr4_parity = st.prev_tsr4_parity
+        gpu.tsr4_frames_executed = st.prev_tsr4_frames_executed
+        gpu.has_prev_vp = st.prev_has_prev_vp
+        gpu.prev_view_proj = st.prev_view_proj.copy()
+        gpu.prev_cam_pos = st.prev_cam_pos
+        gpu.frame_index = st.prev_frame_index
+        gpu.tsr_history_weight = st.prev_tsr_history_weight
+        st.active = False
+
+    def pane_logical_rect(self, pi: Int) -> RectF:
+        """Returns the owning pane's logical `RectF` (`4`=PiP, `0..3`=Quad-View, else main viewport panel)."""
+        if pi == 4 and self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
+            return self.quad_view.pip_pane.rect
+        if self.quad_view.enabled and pi >= 0 and pi < 4:
+            return self.quad_view.panes[pi].rect
+        return self.offscreen_viewport.panel_rect
 
     def capture_gpu_pane_texture(
         mut self,

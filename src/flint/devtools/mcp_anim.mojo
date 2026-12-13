@@ -22,6 +22,7 @@ results carry `revision` (`FlintStudioState.rig_revision`). The model work is in
 """
 from std.collections import Optional
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from std.os import getenv
 from std.time import perf_counter_ns
 from flint.assets.json import JsonDocument
@@ -308,18 +309,22 @@ struct AnimToolState(Movable):
         return n
 
     def start_job(mut self, var w: AutoRigWork) -> Int:
-        """Starts `w` on a 64 MiB-stack pthread; -1 when the thread cannot start."""
+        """Starts `w` on a 64 MiB-stack pthread (Linux) or inline fallback (non-Linux); -1 on failure."""
         var holder = List[AutoRigWork]()
         holder.append(w^)
-        var attribute_words = List[UInt64](length=8, fill=0)  # pthread_attr_t: 56 bytes
-        var attributes = Int(attribute_words.unsafe_ptr())
-        _ = external_call["pthread_attr_init", Int32](attributes)
-        _ = external_call["pthread_attr_setstacksize", Int32](attributes, UInt64(64 * 1024 * 1024))
         var handle = UInt64(0)
         var arg = Int(holder.unsafe_ptr())
-        var rc = external_call["pthread_create", Int32](Pointer(to=handle), attributes, _auto_rig_thread, arg)
-        _ = external_call["pthread_attr_destroy", Int32](attributes)
-        _ = len(attribute_words)
+        var rc = Int32(0)
+        comptime if CompilationTarget.is_linux():
+            var attribute_words = List[UInt64](length=8, fill=0)  # pthread_attr_t: 56 bytes
+            var attributes = Int(attribute_words.unsafe_ptr())
+            _ = external_call["pthread_attr_init", Int32](attributes)
+            _ = external_call["pthread_attr_setstacksize", Int32](attributes, UInt64(64 * 1024 * 1024))
+            rc = external_call["pthread_create", Int32](Pointer(to=handle), attributes, _auto_rig_thread, arg)
+            _ = external_call["pthread_attr_destroy", Int32](attributes)
+            _ = len(attribute_words)
+        else:
+            _ = _auto_rig_thread(arg)
         if rc != 0:
             return -1
         var id = self.next_job_id
@@ -344,7 +349,9 @@ struct AnimToolState(Movable):
             var done = self.jobs[i][0].done
             if done == 0:
                 continue
-            _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
+            comptime if CompilationTarget.is_linux():
+                if self.job_threads[i] != UInt64(0):
+                    _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
             self.job_state[i] = ANIM_JOB_DONE
             if not self.jobs[i][0].is_error:
                 var existed = file_size(self.jobs[i][0].output) >= 0
@@ -370,7 +377,9 @@ struct AnimToolState(Movable):
         """Waits for running workers (their work records must outlive them)."""
         for i in range(len(self.jobs)):
             if self.job_state[i] == ANIM_JOB_RUNNING:
-                _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
+                comptime if CompilationTarget.is_linux():
+                    if self.job_threads[i] != UInt64(0):
+                        _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
                 self.job_state[i] = ANIM_JOB_DONE
 
 

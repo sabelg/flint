@@ -503,8 +503,7 @@ struct PooledAcpSlot(Movable):
 
 
 struct StudioAgentRuntime(Movable):
-    """Coordinates live ACP agents, MCP v2 tool events, background builds, and demo playback."""
-    var acp: AcpClient
+    """Coordinates live ACP agents (single-path `acp_pool`), MCP v2 tool events, background builds, and demo playback."""
     var acp_agent_id: UInt32
     var acp_command: String
     var acp_source: Int
@@ -547,7 +546,6 @@ struct StudioAgentRuntime(Movable):
     var has_pending_mcp_auth_binding: Bool
 
     def __init__(out self):
-        self.acp = AcpClient()
         self.agent_label = String()
         self.stderr_path = String("/dev/null")
         self.pending_untrusted_command = String()
@@ -591,6 +589,44 @@ struct StudioAgentRuntime(Movable):
         self.acp_events_processed = 0
         self._last_mcp_toast_sec = -10.0
 
+    def _ensure_interactive_slot(mut self, role: UInt8 = ROLE_SCENE_BUILDER, agent_id: UInt32 = UInt32(0)) -> Int:
+        """Guarantees `self.acp_pool[0]` exists as the single-path interactive ACP slot."""
+        if len(self.acp_pool) == 0:
+            var slot = PooledAcpSlot(
+                role, -1, "interactive-0", McpSessionAuth(UInt64(1)), agent_id if agent_id != UInt32(0) else self.acp_agent_id
+            )
+            if self.mcp_socket_path.byte_length() > 0:
+                slot.client.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+            self.acp_pool.append(slot^)
+        else:
+            if agent_id != UInt32(0):
+                self.acp_pool[0].agent_id = agent_id
+            if self.mcp_socket_path.byte_length() > 0 and self.acp_pool[0].client.mcp_servers_json.byte_length() == 0:
+                self.acp_pool[0].client.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+        self.active_pool_idx = 0
+        return 0
+
+    def primary_acp_active(self) -> Bool:
+        """True when interactive `acp_pool[0]` (or any pooled slot) has an active ACP client."""
+        return len(self.acp_pool) > 0 and self.acp_pool[0].client.active()
+
+    def primary_acp_busy(self) -> Bool:
+        """True when interactive `acp_pool[0]` has an in-flight turn."""
+        return len(self.acp_pool) > 0 and self.acp_pool[0].client.busy()
+
+    def primary_acp_pid(self) -> Int:
+        """Returns the live OS PID of `acp_pool[0]` (or 0 when inactive)."""
+        return Int(self.acp_pool[0].client.proc.pid) if len(self.acp_pool) > 0 else 0
+
+    def configure_studio_mcp_socket_on_pool(mut self, flint_bin_path: String, mcp_socket_path: String):
+        """Updates MCP Unix socket configuration for all active and future `acp_pool` slots."""
+        if flint_bin_path.byte_length() > 0:
+            self.flint_bin_path = flint_bin_path
+        self.mcp_socket_path = mcp_socket_path
+        if self.mcp_socket_path.byte_length() > 0:
+            for i in range(len(self.acp_pool)):
+                self.acp_pool[i].client.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+
     def configure_acp(
         mut self,
         command: String,
@@ -603,7 +639,8 @@ struct StudioAgentRuntime(Movable):
         self.mcp_socket_path = mcp_socket_path
         self.flint_bin_path = flint_bin_path if flint_bin_path.byte_length() > 0 else String("flint-studio")
         if self.mcp_socket_path.byte_length() > 0:
-            self.acp.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+            for i in range(len(self.acp_pool)):
+                self.acp_pool[i].client.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
 
     def start_acp(
         mut self,
@@ -613,18 +650,23 @@ struct StudioAgentRuntime(Movable):
     ) -> Bool:
         if self.acp_command.byte_length() == 0:
             return False
+        var idx = self._ensure_interactive_slot(role)
         if self.acp_source == AGENT_SOURCE_TOML and not is_project_agent_trusted(
             self.workspace_root, self.acp_command, self.trust_config_path
         ):
-            self.acp._fail("untrusted flint.toml [agent] command refused: " + self.acp_command)
+            self.acp_pool[idx].client._fail("untrusted flint.toml [agent] command refused: " + self.acp_command)
             return False
         var aid = self._ensure_role_session(bus, role)
         self.acp_agent_id = aid
+        self.acp_pool[idx].agent_id = aid
+        self.acp_pool[idx].role = role
         self.swallow_done = 0
         self._swallowed_prompt_id = -1
+        self.acp_pool[idx].swallow_done = 0
+        self.acp_pool[idx].swallowed_prompt_id = -1
         if self.mcp_socket_path.byte_length() > 0:
-            self.acp.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
-        return self.acp.start(self.acp_command, self.workspace_root, self.stderr_path, now_sec)
+            self.acp_pool[idx].client.configure_studio_mcp_socket(self.flint_bin_path, self.mcp_socket_path)
+        return self.acp_pool[idx].client.start(self.acp_command, self.workspace_root, self.stderr_path, now_sec)
 
     def configure_agent(
         mut self,
@@ -671,8 +713,8 @@ struct StudioAgentRuntime(Movable):
         var lbl = self.pending_untrusted_label
         self.pending_untrusted_command = String()
         self.pending_untrusted_label = String()
-        if self.acp.active():
-            self.acp.stop()
+        if len(self.acp_pool) > 0 and self.acp_pool[0].client.active():
+            self.acp_pool[0].client.stop()
         self.agent_label = lbl if lbl.byte_length() > 0 else String("Agent")
         self.acp_source = AGENT_SOURCE_TOML
         var ws = self.workspace_root
@@ -700,19 +742,8 @@ struct StudioAgentRuntime(Movable):
 
     def _briefed(mut self, role: UInt8, text: String) -> String:
         """The prompt with Studio's role preamble + `.flint/memory/` digest in front on first prompt or role switch."""
-        self.active_role = role
-        if (
-            self.acp.session_id.byte_length() > 0
-            and self.acp.session_id == self.briefed_session
-            and self.briefed_role == role
-        ):
-            return text
-        self.briefed_session = self.acp.session_id
-        self.briefed_role = role
-        var r_idx = Int(role)
-        if r_idx >= 0 and r_idx < len(self.role_session_ids):
-            self.role_session_ids[r_idx] = self.acp.session_id
-        return session_preamble(role, self.workspace_root, self.memory_digest) + text
+        var idx = self._ensure_interactive_slot(role)
+        return self._briefed_pooled(idx, role, text)
 
     def pool_size(self) -> Int:
         return len(self.acp_pool)
@@ -994,49 +1025,76 @@ struct StudioAgentRuntime(Movable):
             )
             bus.end_turn(agent_id, "error", now_sec)
             return -1
-        if self.acp.active() and self.acp.state == ACP_READY and not self.acp.busy():
-            if self.acp.send_prompt(self._briefed(role, text), now_sec):
+        var idx = self._ensure_interactive_slot(role, agent_id)
+        if self.acp_pool[idx].client.active() and self.acp_pool[idx].client.state == ACP_READY and not self.acp_pool[idx].client.busy():
+            var briefed = self._briefed_pooled(idx, role, text)
+            if self.acp_pool[idx].client.send_prompt(briefed, now_sec):
                 self.acp_agent_id = agent_id
+                self.acp_pool[idx].agent_id = agent_id
+                self.acp_pool[idx].pending_prompt = String()
+                self.pending_prompt = String()
                 var s_idx = bus.find_session_index(agent_id)
-                if s_idx >= 0 and self.acp.session_id.byte_length() > 0:
-                    bus.sessions[s_idx].acp_session_id = self.acp.session_id
+                if s_idx >= 0 and self.acp_pool[idx].client.session_id.byte_length() > 0:
+                    bus.sessions[s_idx].acp_session_id = self.acp_pool[idx].client.session_id
                 return 1
-        if self.acp.active() and self.acp.busy() and (queue_if_busy or (self.swallow_done > 0 and self.pending_prompt.byte_length() == 0)):
+        if (
+            self.acp_pool[idx].client.active()
+            and self.acp_pool[idx].client.busy()
+            and (queue_if_busy or (self.acp_pool[idx].swallow_done > 0 and self.acp_pool[idx].pending_prompt.byte_length() == 0))
+        ):
             self.acp_agent_id = agent_id
+            self.acp_pool[idx].agent_id = agent_id
+            self.acp_pool[idx].pending_prompt = text
+            self.acp_pool[idx].pending_role = role
             self.pending_prompt = text
             self.pending_role = role
             return 0
-        if self.acp.active() and self.acp.busy():
+        if self.acp_pool[idx].client.active() and self.acp_pool[idx].client.busy():
             _ = toasts.push(TOAST_WARN, self.agent_label + " is busy", "Press Enter to steer it, or Shift+Enter to queue")
             bus.end_turn(agent_id, "busy", now_sec)
             return -1
-        if not self.acp.active():
-            if not self.acp.start(self.acp_command, self.workspace_root, self.stderr_path, now_sec):
+        if not self.acp_pool[idx].client.active():
+            if not self.acp_pool[idx].client.start(self.acp_command, self.workspace_root, self.stderr_path, now_sec):
                 self.pending_prompt = String()
-                _ = toasts.push(TOAST_ERROR, "Could not start " + self.agent_label, self.acp.problem, own_job=True)
+                self.acp_pool[idx].pending_prompt = String()
+                var prob = self.acp_pool[idx].client.problem
+                _ = toasts.push(TOAST_ERROR, "Could not start " + self.agent_label, prob, own_job=True)
                 bus.end_turn(agent_id, "error", now_sec)
                 return -1
             self.swallow_done = 0
             self._swallowed_prompt_id = -1
+            self.acp_pool[idx].swallow_done = 0
+            self.acp_pool[idx].swallowed_prompt_id = -1
             _ = toasts.push(TOAST_AGENT, "Starting " + self.agent_label, "Your request is sent once it connects")
-        if self.acp.active() and self.pending_prompt.byte_length() > 0 and not queue_if_busy:
+        if self.acp_pool[idx].client.active() and self.acp_pool[idx].pending_prompt.byte_length() > 0 and not queue_if_busy:
             _ = toasts.push(TOAST_WARN, self.agent_label + " is busy", "Press Enter to steer it, or Shift+Enter to queue")
             bus.end_turn(agent_id, "busy", now_sec)
             return -1
         self.acp_agent_id = agent_id
+        self.acp_pool[idx].agent_id = agent_id
+        self.acp_pool[idx].pending_prompt = text
+        self.acp_pool[idx].pending_role = role
         self.pending_prompt = text
         self.pending_role = role
         return 0
 
     def steer_cancel(mut self, mut bus: AgentTelemetryBus, agent_id: UInt32, now_sec: Float64 = 0.0):
-        """Stops the running turn to redirect the agent. The turn closes now as "steered"; the
-        agent's own end of it, when it arrives, is not counted again."""
-        if self.acp.busy() and (self.acp_agent_id == 0 or self.acp_agent_id == agent_id):
-            if self.acp.prompt_id != self._swallowed_prompt_id:
-                self.acp.cancel()
-                self.swallow_done += 1
-                self._swallowed_prompt_id = self.acp.prompt_id
-            self._drop_answered_acp_approvals(bus, agent_id)
+        """Stops the running turn on `acp_pool[0]` to redirect the agent. The turn closes now as
+        "steered"; the agent's own end of it, when it arrives, is not counted again."""
+        if len(self.acp_pool) > 0:
+            if self.acp_pool[0].client.busy() and (
+                self.acp_pool[0].agent_id == 0
+                or self.acp_pool[0].agent_id == agent_id
+                or self.acp_agent_id == 0
+                or self.acp_agent_id == agent_id
+            ):
+                if self.acp_pool[0].client.prompt_id != self.acp_pool[0].swallowed_prompt_id:
+                    self.acp_pool[0].client.cancel()
+                    self.acp_pool[0].swallow_done += 1
+                    self.acp_pool[0].swallowed_prompt_id = self.acp_pool[0].client.prompt_id
+                    self.swallow_done = self.acp_pool[0].swallow_done
+                    self._swallowed_prompt_id = self.acp_pool[0].swallowed_prompt_id
+                self._drop_answered_acp_approvals(bus, agent_id)
         bus.end_turn(agent_id, "steered", now_sec)
 
     def queue_followup(mut self, agent_id: UInt32, role: UInt8, text: String):
@@ -1075,10 +1133,14 @@ struct StudioAgentRuntime(Movable):
             i -= 1
 
     def take_ready_followup(mut self, bus: AgentTelemetryBus) -> Tuple[UInt32, UInt8, String]:
-        """The next queued prompt once the agent is free for it, else an empty text."""
-        if len(self.followup_texts) == 0 or self.pending_prompt.byte_length() > 0:
+        """The next queued prompt once `acp_pool[0]` is free for it, else an empty text."""
+        var has_slot0 = len(self.acp_pool) > 0
+        var slot0_pending = self.acp_pool[0].pending_prompt.byte_length() > 0 if has_slot0 else False
+        if len(self.followup_texts) == 0 or self.pending_prompt.byte_length() > 0 or slot0_pending:
             return (UInt32(0), ROLE_SCENE_BUILDER, String())
-        if self.acp.busy() or self.swallow_done > 0:
+        var slot0_busy = self.acp_pool[0].client.busy() if has_slot0 else False
+        var slot0_swallow = self.acp_pool[0].swallow_done if has_slot0 else 0
+        if slot0_busy or slot0_swallow > 0 or self.swallow_done > 0:
             return (UInt32(0), ROLE_SCENE_BUILDER, String())
         var aid = self.followup_agents[0]
         var si = bus.find_session_index(aid)
@@ -1092,20 +1154,12 @@ struct StudioAgentRuntime(Movable):
         return (aid, role, text^)
 
     def _flush_pending_prompt(mut self, mut bus: AgentTelemetryBus, mut toasts: ToastManager, now_sec: Float64):
-        if self.pending_prompt.byte_length() == 0:
-            return
-        if self.acp.state == ACP_FAILED or not self.acp.active():
-            var why = self.acp.problem if self.acp.problem.byte_length() > 0 else String("the agent stopped")
-            _ = toasts.push(TOAST_ERROR, self.agent_label + " did not start", why + " (log: " + self.stderr_path + ")", own_job=True)
-            bus.end_turn(self.acp_agent_id, "error", now_sec)
-            self.pending_prompt = String()
-            return
-        if self.acp.state != ACP_READY or self.acp.busy():
-            return
-        var queued = self.pending_prompt
-        var text = self._briefed(self.pending_role, queued)
-        if self.acp.send_prompt(text, now_sec):
-            self.pending_prompt = String()
+        if len(self.acp_pool) > 0:
+            if self.pending_prompt.byte_length() > 0 and self.acp_pool[0].pending_prompt.byte_length() == 0:
+                self.acp_pool[0].pending_prompt = self.pending_prompt
+                self.acp_pool[0].pending_role = self.pending_role
+            self._flush_pooled_pending_prompt(0, bus, toasts, now_sec)
+            self.pending_prompt = self.acp_pool[0].pending_prompt
 
     def start_acp_headless(
         mut self,
@@ -1114,8 +1168,9 @@ struct StudioAgentRuntime(Movable):
         cwd: String = ".",
         now_sec: Float64 = 0.0,
     ) -> UInt32:
-        """Starts an in-memory headless ACP session for deterministic tests without spawning a subprocess."""
+        """Starts an in-memory headless ACP session on `acp_pool[0]` for deterministic tests without spawning a subprocess."""
         var aid = self._ensure_role_session(bus, role)
+        var idx = self._ensure_interactive_slot(role, aid)
         self.acp_agent_id = aid
         self.active_role = role
         self.briefed_session = String()
@@ -1123,7 +1178,13 @@ struct StudioAgentRuntime(Movable):
         self.swallow_done = 0
         self._swallowed_prompt_id = -1
         self.workspace_root = cwd
-        self.acp.start_headless(cwd, now_sec)
+        self.acp_pool[idx].agent_id = aid
+        self.acp_pool[idx].role = role
+        self.acp_pool[idx].briefed_session = String()
+        self.acp_pool[idx].briefed_role = UInt8(255)
+        self.acp_pool[idx].swallow_done = 0
+        self.acp_pool[idx].swallowed_prompt_id = -1
+        self.acp_pool[idx].client.start_headless(cwd, now_sec)
         return aid
 
     def send_prompt(
@@ -1142,9 +1203,10 @@ struct StudioAgentRuntime(Movable):
             aid = self._ensure_role_session(bus, ROLE_SCENE_BUILDER)
         _ = bus.begin_turn(aid, prompt, pre_world_lz4, pre_hash, now_sec)
         bus.selected_agent_id = aid
-        if self.acp.active() and (self.acp_agent_id == 0 or self.acp_agent_id == aid):
+        if len(self.acp_pool) > 0 and self.acp_pool[0].client.active() and (self.acp_agent_id == 0 or self.acp_agent_id == aid):
             self.acp_agent_id = aid
-            return self.acp.send_prompt(prompt, now_sec)
+            self.acp_pool[0].agent_id = aid
+            return self.acp_pool[0].client.send_prompt(prompt, now_sec)
         return True
 
     def cancel_active_turn(
@@ -1153,22 +1215,19 @@ struct StudioAgentRuntime(Movable):
         agent_id: UInt32,
         now_sec: Float64 = 0.0,
     ):
-        if self.acp.busy() and (agent_id == 0 or self.acp_agent_id == 0 or self.acp_agent_id == agent_id):
-            if self.acp.prompt_id != self._swallowed_prompt_id:
-                self.acp.cancel()
-                self.swallow_done += 1
-                self._swallowed_prompt_id = self.acp.prompt_id
-            var target_aid = self.acp_agent_id if (agent_id == 0 and self.acp_agent_id != 0) else agent_id
-            self._drop_answered_acp_approvals(bus, target_aid)
         if agent_id == 0 or self.acp_agent_id == 0 or self.acp_agent_id == agent_id:
             self.pending_prompt = String()
         for pi in range(len(self.acp_pool)):
-            if agent_id == 0 or self.acp_pool[pi].agent_id == agent_id:
+            if agent_id == 0 or self.acp_pool[pi].agent_id == 0 or self.acp_pool[pi].agent_id == agent_id:
                 if self.acp_pool[pi].client.busy() and self.acp_pool[pi].client.prompt_id != self.acp_pool[pi].swallowed_prompt_id:
                     self.acp_pool[pi].client.cancel()
                     self.acp_pool[pi].swallow_done += 1
                     self.acp_pool[pi].swallowed_prompt_id = self.acp_pool[pi].client.prompt_id
-                    self._drop_answered_acp_approvals(bus, self.acp_pool[pi].agent_id)
+                    if pi == 0:
+                        self.swallow_done = self.acp_pool[0].swallow_done
+                        self._swallowed_prompt_id = self.acp_pool[0].swallowed_prompt_id
+                    var target_aid = self.acp_pool[pi].agent_id if (agent_id == 0 and self.acp_pool[pi].agent_id != 0) else agent_id
+                    self._drop_answered_acp_approvals(bus, target_aid)
                 self.acp_pool[pi].pending_prompt = String()
         self._clear_followups_for_agent(agent_id)
         if self.demo.active and (agent_id == 0 or agent_id == self.demo.scene_agent_id or agent_id == self.demo.coder_agent_id):
@@ -1236,6 +1295,8 @@ struct StudioAgentRuntime(Movable):
         allow_turn: Bool,
         now_sec: Float64,
     ) -> Bool:
+        if pool_idx < 0 or pool_idx >= len(self.acp_pool):
+            return False
         if pa.source == APPROVAL_SRC_ACP_PERM:
             var opt: String
             if approved:
@@ -1244,27 +1305,17 @@ struct StudioAgentRuntime(Movable):
                     opt = pa.option_allow_always
             else:
                 opt = pa.option_reject
-            if pool_idx >= 0:
-                return self.acp_pool[pool_idx].client.answer_permission(pa.request_id_raw, opt)
-            return self.acp.answer_permission(pa.request_id_raw, opt)
+            return self.acp_pool[pool_idx].client.answer_permission(pa.request_id_raw, opt)
         if pa.source == APPROVAL_SRC_ACP_WRITE:
             if not approved:
                 var why = pa.reject_reason if pa.reject_reason.byte_length() > 0 else String("Rejected by user")
-                if pool_idx >= 0:
-                    return self.acp_pool[pool_idx].client.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, why)
-                return self.acp.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, why)
+                return self.acp_pool[pool_idx].client.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, why)
             var wr = self.write_approved_file(bus, pa, now_sec)
             if not wr[0]:
-                if pool_idx >= 0:
-                    return self.acp_pool[pool_idx].client.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, wr[1])
-                return self.acp.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, wr[1])
-            if pool_idx >= 0:
-                return self.acp_pool[pool_idx].client.answer_service(pa.request_id_raw, "{}")
-            return self.acp.answer_service(pa.request_id_raw, "{}")
+                return self.acp_pool[pool_idx].client.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, wr[1])
+            return self.acp_pool[pool_idx].client.answer_service(pa.request_id_raw, "{}")
         if pa.source == APPROVAL_SRC_ACP_RUN:
-            if pool_idx >= 0:
-                return self.acp_pool[pool_idx].client.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, "terminals are not supported")
-            return self.acp.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, "terminals are not supported")
+            return self.acp_pool[pool_idx].client.answer_service_error(pa.request_id_raw, ACP_ERR_REFUSED, "terminals are not supported")
         return False
 
     def answer_acp_approval(
@@ -1275,16 +1326,13 @@ struct StudioAgentRuntime(Movable):
         allow_turn: Bool = False,
         now_sec: Float64 = 0.0,
     ) -> Bool:
-        """Replies to a parked ACP permission or file-write proposal across pooled `acp_pool[idx]`
-        slots or the interactive single-agent session."""
+        """Replies to a parked ACP permission or file-write proposal across pooled `acp_pool[idx]` slots."""
         if pa.request_id_raw.byte_length() == 0:
             return False
         var pidx = self._find_pool_slot_for_approval(pa)
-        if pidx >= 0:
-            return self._answer_acp_approval_on_client(pidx, bus, pa, approved, allow_turn, now_sec)
-        if not self.acp.active():
+        if pidx < 0:
             return False
-        return self._answer_acp_approval_on_client(-1, bus, pa, approved, allow_turn, now_sec)
+        return self._answer_acp_approval_on_client(pidx, bus, pa, approved, allow_turn, now_sec)
 
     def write_approved_file(
         mut self,
@@ -1320,7 +1368,7 @@ struct StudioAgentRuntime(Movable):
 
     def _drop_answered_acp_approvals(mut self, mut bus: AgentTelemetryBus, agent_id: UInt32):
         """Resolves queued ACP approvals whose request the client already answered (turn ended,
-        cancelled, agent stopped), across both `self.acp` and all pooled `acp_pool[idx]` slots."""
+        cancelled, agent stopped) across all pooled `acp_pool[idx]` slots."""
         var i = len(bus.pending_approvals) - 1
         while i >= 0:
             var src = bus.pending_approvals[i].source
@@ -1333,22 +1381,17 @@ struct StudioAgentRuntime(Movable):
                 var rid = bus.pending_approvals[i].request_id_raw
                 var appr_id = bus.pending_approvals[i].approval_id
                 var still_open = False
-                if self.acp.active():
-                    still_open = (
-                        self.acp.is_open_service(rid) if src != APPROVAL_SRC_ACP_PERM else (rid in self.acp.open_permissions)
+                for pi in range(len(self.acp_pool)):
+                    if not self.acp_pool[pi].client.active():
+                        continue
+                    var open_here = (
+                        self.acp_pool[pi].client.is_open_service(rid)
+                        if src != APPROVAL_SRC_ACP_PERM
+                        else (rid in self.acp_pool[pi].client.open_permissions)
                     )
-                if not still_open:
-                    for pi in range(len(self.acp_pool)):
-                        if not self.acp_pool[pi].client.active():
-                            continue
-                        var open_here = (
-                            self.acp_pool[pi].client.is_open_service(rid)
-                            if src != APPROVAL_SRC_ACP_PERM
-                            else (rid in self.acp_pool[pi].client.open_permissions)
-                        )
-                        if open_here:
-                            still_open = True
-                            break
+                    if open_here:
+                        still_open = True
+                        break
                 if not still_open:
                     var res = bus.resolve_approval(appr_id, False, False, "Request no longer open")
                     if res[0]:
@@ -1381,7 +1424,7 @@ struct StudioAgentRuntime(Movable):
         now_sec: Float64 = 0.0,
     ) -> Int:
         """Drains live ACP events from pooled worker `self.acp_pool[pool_idx]` into `AgentTelemetryBus`,
-        `CodeDrawer`, and `ToastManager` without touching the serial `self.acp` client."""
+        `CodeDrawer`, and `ToastManager`."""
         if pool_idx < 0 or pool_idx >= len(self.acp_pool):
             return 0
         var evs = self.acp_pool[pool_idx].client.take_events()
@@ -1554,183 +1597,14 @@ struct StudioAgentRuntime(Movable):
         mut toasts: ToastManager,
         now_sec: Float64 = 0.0,
     ) -> Int:
-        var evs = self.acp.take_events()
-        if len(evs) == 0:
-            return 0
-        var aid = self.acp_agent_id
-        if bus.find_session_index(aid) < 0:
-            aid = self._ensure_role_session(bus, ROLE_GAMEPLAY_CODER)
-            self.acp_agent_id = aid
-
-        var handled = 0
-        for i in range(len(evs)):
-            ref e = evs[i]
-            self.acp_events_processed += 1
-            handled += 1
-
-            if e.kind == AE_READY:
-                var si = bus.find_session_index(aid)
-                if si >= 0:
-                    bus.sessions[si].acp_session_id = self.acp.session_id
-                var aname = self.acp.agent_name if self.acp.agent_name.byte_length() > 0 else String("Agent")
-                _ = toasts.push(TOAST_AGENT, aname + " Connected", "Session ready for tasks")
-
-            elif e.kind == AE_THOUGHT:
-                _ = bus.record_acp_thought(aid, e.text, now_sec)
-
-            elif e.kind == AE_MESSAGE:
-                var si = bus.find_session_index(aid)
-                if si >= 0 and e.text.byte_length() > 0:
-                    bus.sessions[si].active_callout = e.text
-
-            elif e.kind == AE_PLAN:
-                _ = bus.record_acp_plan(aid, e.entries, now_sec)
-                _ = toasts.push(TOAST_AGENT, "Agent Plan Updated", String(len(e.entries)) + " step(s) planned")
-
-            elif e.kind == AE_TOOL:
-                var fpath = _extract_path_from_location(e.locations[0]) if len(e.locations) > 0 else e.path
-                var ttl = e.title if e.title.byte_length() > 0 else String("Tool call")
-                _ = bus.record_acp_tool_start(aid, e.id, ttl, e.tool_kind, fpath, now_sec)
-
-            elif e.kind == AE_TOOL_UPDATE:
-                var updated = bus.record_acp_tool_update(aid, e.id, e.status, e.text, e.text)
-                if not updated and e.id.byte_length() > 0:
-                    _ = bus.record_acp_tool_start(aid, e.id, e.title, e.tool_kind, e.path, now_sec)
-                    _ = bus.record_acp_tool_update(aid, e.id, e.status, e.text, e.text)
-                if e.status == "completed" and len(e.diffs) > 0:
-                    _ = toasts.push(TOAST_AGENT, "Agent Edited File", e.diffs[0])
-
-            elif e.kind == AE_FILE_PROPOSAL:
-                if self.acp.active() and self.swallow_done > 0:
-                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "Turn cancelled")
-                    continue
-                # The agent's path is confined to the workspace and the "before" text always comes
-                # from disk (never from a drawer tab, which may hold unsaved edits). Nothing is
-                # written or recorded until the user approves; see `answer_acp_approval`.
-                var snap = _acp_file_snapshot(self.workspace_root, e.path)
-                if not snap[0]:
-                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_INVALID_PARAMS, snap[4])
-                    _ = toasts.push(TOAST_ERROR, "Agent File Write Refused", snap[4], own_job=True)
-                    continue
-                var rel = snap[1]
-                var old_txt = snap[2]
-                var existed = snap[3]
-                _ = code_drawer.show_agent_proposal(rel, old_txt, e.text, e.request_id, split_mode=False)
-                var pa = PendingApproval(0, aid, 0, APPROVAL_SRC_ACP_WRITE, "Write " + rel, "Proposed file diff ready in Code Drawer")
-                pa.request_id_raw = e.request_id
-                pa.file_path = rel
-                pa.old_text = old_txt
-                pa.new_text = e.text
-                pa.file_existed = existed
-                if bus.queue_approval(pa^) == 0:
-                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "too many pending approvals")
-                    continue
-                _ = toasts.push(TOAST_WARN, "Agent Proposes File Edit", rel, own_job=True)
-
-            elif e.kind == AE_SERVICE:
-                if e.kind_name == "fs/read_text_file":
-                    var rd = read_agent_file(self.workspace_root, e.path)
-                    if rd[0] != SAFE_FS_OK:
-                        var code = ACP_ERR_NOT_FOUND if rd[0] == SAFE_FS_MISSING else ACP_ERR_REFUSED
-                        _ = self.acp.answer_service_error(e.request_id, code, rd[2])
-                    else:
-                        var line_no = 0
-                        var limit = 0
-                        try:
-                            if e.status.byte_length() > 0:
-                                line_no = atol(e.status)
-                            if e.stop_reason.byte_length() > 0:
-                                limit = atol(e.stop_reason)
-                        except:
-                            pass
-                        var txt = _slice_lines(String(unsafe_from_utf8=rd[1]), line_no, limit)
-                        _ = self.acp.answer_service(e.request_id, '{"content":' + json_quote(txt) + "}")
-                else:
-                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "Flint Studio does not offer " + e.kind_name)
-
-            elif e.kind == AE_PERMISSION:
-                var ttl = e.title if e.title.byte_length() > 0 else String("Permission Request")
-                if self.acp.active() and self.swallow_done > 0:
-                    _ = self.acp.answer_permission(e.request_id, "")
-                    var si = bus.find_session_index(aid)
-                    var prev_status = bus.sessions[si].status if si >= 0 else AGENT_STATUS_IDLE
-                    var prev_callout = bus.sessions[si].active_callout if si >= 0 else String()
-                    var prev_progress = bus.sessions[si].active_progress if si >= 0 else Float32(0.0)
-                    var sid = bus.record_acp_tool_start(aid, e.id, ttl, e.tool_kind, e.path, now_sec)
-                    if si >= 0:
-                        var sidx = bus.sessions[si].find_step_index(sid)
-                        if sidx >= 0:
-                            bus.sessions[si].steps[sidx].status = STEP_REJECTED
-                            bus.sessions[si].steps[sidx].progress = Float32(1.0)
-                            bus.sessions[si].steps[sidx].result_json = '{"ok":false,"cancelled":true}'
-                        bus.sessions[si].status = prev_status
-                        bus.sessions[si].active_callout = prev_callout
-                        bus.sessions[si].active_progress = prev_progress
-                    continue
-                var sid = bus.record_acp_tool_start(aid, e.id, ttl, e.tool_kind, e.path, now_sec)
-                var pa = PendingApproval(0, aid, sid, APPROVAL_SRC_ACP_PERM, ttl, "Agent requests permission (" + e.tool_kind + ")")
-                pa.request_id_raw = e.request_id
-                pa.tool_kind = e.tool_kind
-                pa.option_allow_once = _first_option_of_kind(e.option_kinds, e.option_ids, "allow_once")
-                pa.option_allow_always = _first_option_of_kind(e.option_kinds, e.option_ids, "allow_always")
-                pa.option_reject = _first_option_of_kind(e.option_kinds, e.option_ids, "reject_once")
-                if pa.option_reject.byte_length() == 0:
-                    pa.option_reject = _first_option_of_kind(e.option_kinds, e.option_ids, "reject_always")
-                var rej_opt = pa.option_reject
-                if bus.queue_approval(pa^) == 0:
-                    _ = self.acp.answer_permission(e.request_id, rej_opt)
-                    continue
-                _ = toasts.push(TOAST_WARN, "Agent Permission Required", ttl, own_job=True)
-
-            elif e.kind == AE_CMD_APPROVAL:
-                if self.acp.active() and self.swallow_done > 0:
-                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "Turn cancelled")
-                    continue
-                var cmd_title = e.title
-                if cmd_title.byte_length() == 0 and len(e.argv) > 0:
-                    for ai in range(len(e.argv)):
-                        if ai > 0:
-                            cmd_title += " "
-                        cmd_title += e.argv[ai]
-                var sid = bus.record_acp_tool_start(aid, e.request_id, "$ " + cmd_title, "execute", e.path, now_sec)
-                var pa = PendingApproval(0, aid, sid, APPROVAL_SRC_ACP_RUN, "Run Command", cmd_title)
-                pa.request_id_raw = e.request_id
-                pa.tool_kind = "execute"
-                if bus.queue_approval(pa^) == 0:
-                    _ = self.acp.answer_service_error(e.request_id, ACP_ERR_REFUSED, "too many pending approvals")
-                    continue
-                _ = toasts.push(TOAST_WARN, "Agent Wants to Run Command", cmd_title, own_job=True)
-
-            elif e.kind == AE_DONE and self.swallow_done > 0:
-                self.swallow_done -= 1  # a steered turn: already closed, its successor is queued
-                self._swallowed_prompt_id = -1
-                self._drop_answered_acp_approvals(bus, UInt32(0))
-            elif e.kind == AE_DONE:
-                self._swallowed_prompt_id = -1
-                var reason = e.stop_reason if e.stop_reason.byte_length() > 0 else String("end_turn")
-                self._drop_answered_acp_approvals(bus, UInt32(0))
-                bus.end_turn(aid, reason, now_sec)
-                self.last_turn_completed_seq += UInt64(1)
-                self.last_turn_completed_agent_id = aid
-                self.last_turn_completed_reason = reason
-                if reason == "end_turn":
-                    self.auto_critic_pending = True
-                    _ = toasts.push(TOAST_SUCCESS, "Agent Turn Complete", "Ready for review or next task")
-                else:
-                    _ = toasts.push(TOAST_WARN, "Agent Turn Ended", reason)
-
-            elif e.kind == AE_ERROR and self.acp.active() and self.swallow_done > 0:
-                self.swallow_done -= 1
-                self._swallowed_prompt_id = -1
-                self._drop_answered_acp_approvals(bus, UInt32(0))
-            elif e.kind == AE_ERROR:
-                self.swallow_done = 0
-                self._swallowed_prompt_id = -1
-                self._drop_answered_acp_approvals(bus, UInt32(0))
-                bus.end_turn(aid, "error", now_sec)
-                _ = toasts.push(TOAST_ERROR, "Agent Error", e.text, own_job=True)
-
-        return handled
+        """Drains pending ACP events across the unified `acp_pool` (single-path ACP, `#089`)."""
+        var total = 0
+        for pi in range(len(self.acp_pool)):
+            total += self._drain_pooled_acp_events(pi, bus, code_drawer, toasts, now_sec)
+        if len(self.acp_pool) > 0:
+            self.swallow_done = self.acp_pool[0].swallow_done
+            self._swallowed_prompt_id = self.acp_pool[0].swallowed_prompt_id
+        return total
 
     # ---- MCP v2 Event Drain -> AgentTelemetryBus + 3D Halos/Trails + Toasts ----
 
@@ -2255,15 +2129,7 @@ struct StudioAgentRuntime(Movable):
         now_sec: Float64,
         dt: Float32,
     ):
-        """Per-frame Studio runtime pump: polls ACP, background jobs, scripted demo, and trail decay."""
-        if self.acp.active():
-            self.acp.pump(now_sec)
-            _ = self.drain_acp_events(bus, code_drawer, toasts, now_sec)
-            self._flush_pending_prompt(bus, toasts, now_sec)
-        elif self.pending_prompt.byte_length() > 0:
-            self._flush_pending_prompt(bus, toasts, now_sec)
-        else:
-            _ = self.acp.proc.poll_reap()  # a stopped agent's process group, reaped without blocking
+        """Per-frame Studio runtime pump: polls unified `acp_pool`, background jobs, scripted demo, and trail decay."""
         for pi in range(len(self.acp_pool)):
             if self.acp_pool[pi].client.active():
                 self.acp_pool[pi].client.pump(now_sec)
@@ -2273,6 +2139,10 @@ struct StudioAgentRuntime(Movable):
                 self._flush_pooled_pending_prompt(pi, bus, toasts, now_sec)
             else:
                 _ = self.acp_pool[pi].client.proc.poll_reap()
+        if len(self.acp_pool) > 0:
+            self.pending_prompt = self.acp_pool[0].pending_prompt
+            self.swallow_done = self.acp_pool[0].swallow_done
+            self._swallowed_prompt_id = self.acp_pool[0].swallowed_prompt_id
         _ = self.poll_jobs(bus, code_drawer, toasts, now_sec)
         if self.demo.active:
             _ = self.tick_scripted_demo(dt, bus, code_drawer, toasts)

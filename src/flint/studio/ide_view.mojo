@@ -237,6 +237,16 @@ def strip_ansi_escapes(s: String) -> String:
     return String(unsafe_from_utf8=out) if len(out) > 0 else String("")
 
 
+comptime IDE_TERM_CELL_W: Float32 = Float32(7.2)
+comptime IDE_TERM_PAD_X: Float32 = Float32(16.0)
+comptime IDE_TERM_LINE_H: Float32 = Float32(16.0)
+
+
+def ide_terminal_cols(width_px: Float32, min_cols: Int = 20) -> Int:
+    """Computes PTY/grid column count matching `draw_dockable_terminal_grid_ui` (`cell_w=7.2px`, `pad_x=16px`)."""
+    return max(min_cols, Int((width_px - IDE_TERM_PAD_X) / IDE_TERM_CELL_W))
+
+
 def draw_dockable_terminal_grid_ui(
     mut ui: UiDrawList,
     font_slot: Int,
@@ -282,8 +292,8 @@ def draw_dockable_terminal_grid_ui(
 
     var body_y = y + hdr_h + Float32(4.0)
     var body_h = max(Float32(16.0), h - hdr_h - Float32(8.0))
-    var line_h = Float32(16.0)
-    var cell_w = Float32(7.2)
+    var line_h = IDE_TERM_LINE_H
+    var cell_w = IDE_TERM_CELL_W
     var vis_rows = max(1, Int(body_h / line_h))
     var caret_x = x + Float32(8.0)
     var caret_y = body_y + Float32(2.0)
@@ -295,7 +305,7 @@ def draw_dockable_terminal_grid_ui(
         if grid.y < draw_rows:
             start_row = 0
         var any_cell = False
-        var max_vis_cols = max(1, Int((w - Float32(16.0)) / cell_w))
+        var max_vis_cols = ide_terminal_cols(w, min_cols=1)
         var draw_cols = min(grid.cols, max_vis_cols)
         for r in range(draw_rows):
             var gr = start_row + r

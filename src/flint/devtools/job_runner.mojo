@@ -8,8 +8,9 @@ and parses Mojo compiler diagnostics automatically via `flint.devtools.problems`
 from std.collections import List
 from std.ffi import external_call
 from std.math import max
+from std.sys.info import CompilationTarget
 from flint.devtools.problems import DIAG_SRC_BUILD, Diagnostic, parse_compiler_output
-from flint.platform.os import close_fd, get_time, last_errno
+from flint.platform.os import _current_process_id, close_fd, get_time, last_errno
 
 comptime JOB_IDLE: Int = 0
 comptime JOB_RUNNING: Int = 1
@@ -60,7 +61,7 @@ struct ChildExecPrelude(Movable):
     """Scratch for the previous action (same `sigaction` FFI signature as the rest of the engine)."""
 
     def __init__(out self):
-        self.parent_pid = external_call["getpid", Int32]()
+        self.parent_pid = Int32(_current_process_id())
         self.sigdfl = List[UInt64](length=24, fill=0)
         self.sigold = List[UInt64](length=24, fill=0)
 
@@ -69,49 +70,55 @@ def child_exec_prelude(p: ChildExecPrelude, new_group: Bool = True):
     """Runs in the forked child only. Puts the child in its own process group (so cancel / stop
     can signal the whole tree with `kill(-pgid)`), asks the kernel to SIGKILL it if Studio dies,
     and restores default SIGPIPE. Allocation-free."""
-    if new_group:
-        _ = external_call["setpgid", Int32](Int32(0), Int32(0))
-    _ = external_call["prctl", Int32](_PR_SET_PDEATHSIG, UInt64(9), UInt64(0), UInt64(0), UInt64(0))
-    if external_call["getppid", Int32]() != p.parent_pid:
-        external_call["_exit", NoneType](Int32(127))  # parent already gone: PDEATHSIG would never fire
-    _ = external_call["sigaction", Int32](_SIGPIPE, p.sigdfl.unsafe_ptr(), p.sigold.unsafe_ptr())
+    comptime if CompilationTarget.is_linux():
+        if new_group:
+            _ = external_call["setpgid", Int32](Int32(0), Int32(0))
+        _ = external_call["prctl", Int32](_PR_SET_PDEATHSIG, UInt64(9), UInt64(0), UInt64(0), UInt64(0))
+        if external_call["getppid", Int32]() != p.parent_pid:
+            external_call["_exit", NoneType](Int32(127))  # parent already gone: PDEATHSIG would never fire
+        _ = external_call["sigaction", Int32](_SIGPIPE, p.sigdfl.unsafe_ptr(), p.sigold.unsafe_ptr())
 
 
 def signal_process_group(pid: Int32, sig: Int32):
     """Signals `pid`'s whole process group (the child leads its own group), falling back to the
     single process when the group is already gone."""
-    if pid <= 0:
-        return
-    if external_call["kill", Int32](-pid, sig) != 0:
-        _ = external_call["kill", Int32](pid, sig)
+    comptime if CompilationTarget.is_linux():
+        if pid <= 0:
+            return
+        if external_call["kill", Int32](-pid, sig) != 0:
+            _ = external_call["kill", Int32](pid, sig)
 
 
 def reap_child(pid: Int32, block: Bool = False) -> Tuple[Bool, Int]:
     """`waitpid(pid)` without blocking (unless `block`). Returns `(reaped, exit_code)`; `exit_code` is
     0..255, 128+signal, or -1 when the status is unknown (ECHILD: someone else reaped it). An
     unknown status is never reported as success."""
-    if pid <= 0:
+    comptime if CompilationTarget.is_linux():
+        if pid <= 0:
+            return (True, -1)
+        while True:
+            var st = Int32(0)
+            var r = external_call["waitpid", Int32](pid, Pointer(to=st), Int32(0 if block else 1))
+            if r == pid:
+                var wst = Int(st)
+                return (True, ((wst >> 8) & 255) if (wst & 127) == 0 else (128 + (wst & 127)))
+            if r < 0:
+                if last_errno() == _EINTR:
+                    continue
+                return (True, -1)  # ECHILD or worse: the child is gone, its status unknown
+            return (False, -1)
+    else:
         return (True, -1)
-    while True:
-        var st = Int32(0)
-        var r = external_call["waitpid", Int32](pid, Pointer(to=st), Int32(0 if block else 1))
-        if r == pid:
-            var wst = Int(st)
-            return (True, ((wst >> 8) & 255) if (wst & 127) == 0 else (128 + (wst & 127)))
-        if r < 0:
-            if last_errno() == _EINTR:
-                continue
-            return (True, -1)  # ECHILD or worse: the child is gone, its status unknown
-        return (False, -1)
 
 
 def _set_fd_nonblock_cloexec(fd: Int32):
-    if fd < 0:
-        return
-    _ = external_call["fcntl", Int32](fd, Int32(2), Int32(1))
-    var fl = external_call["fcntl", Int32](fd, Int32(3), Int32(0))
-    if fl >= 0:
-        _ = external_call["fcntl", Int32](fd, Int32(4), fl | _O_NONBLOCK)
+    comptime if CompilationTarget.is_linux():
+        if fd < 0:
+            return
+        _ = external_call["fcntl", Int32](fd, Int32(2), Int32(1))
+        var fl = external_call["fcntl", Int32](fd, Int32(3), Int32(0))
+        if fl >= 0:
+            _ = external_call["fcntl", Int32](fd, Int32(4), fl | _O_NONBLOCK)
 
 
 struct BackgroundJob(Movable):
@@ -219,67 +226,70 @@ struct BackgroundJob(Movable):
             disp += argv[i]
         self.command_display = disp
 
-        var fds = List[Int32](length=2, fill=-1)
-        if external_call["pipe", Int32](fds.unsafe_ptr()) != 0:
+        comptime if CompilationTarget.is_linux():
+            var fds = List[Int32](length=2, fill=-1)
+            if external_call["pipe", Int32](fds.unsafe_ptr()) != 0:
+                return False
+            var rd = fds[0]
+            var wr = fds[1]
+
+            var args = List[List[UInt8]](capacity=len(argv))
+            for i in range(len(argv)):
+                args.append(_c_bytes(argv[i]))
+            var ptrs = List[Int](length=len(args) + 1, fill=0)
+            for i in range(len(args)):
+                ptrs[i] = Int(args[i].unsafe_ptr())
+            var dir_c = _c_bytes(self.cwd)
+            var devnull_c = _c_bytes("/dev/null")
+            var has_cwd = self.cwd.byte_length() > 0
+            var prelude = ChildExecPrelude()
+
+            var pid = external_call["fork", Int32]()
+            if pid == 0:
+                # Child: nothing below allocates (every buffer was built before fork).
+                child_exec_prelude(prelude)
+                var devnull = external_call["openat", Int32](
+                    Int32(-100), devnull_c.unsafe_ptr(), Int32(0), Int32(0)
+                )
+                if devnull >= 0:
+                    _ = external_call["dup2", Int32](devnull, Int32(0))
+                _ = external_call["dup2", Int32](wr, Int32(1))
+                _ = external_call["dup2", Int32](wr, Int32(2))
+                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+                if has_cwd:
+                    _ = external_call["chdir", Int32](dir_c.unsafe_ptr())
+                _ = external_call["execvp", Int32](args[0].unsafe_ptr(), ptrs.unsafe_ptr())
+                external_call["_exit", NoneType](Int32(127))
+
+            if pid > 0:
+                # Also set the group from the parent, so a cancel right after fork cannot miss it.
+                _ = external_call["setpgid", Int32](pid, pid)
+            _ = len(args)
+            _ = ptrs[0]
+            _ = dir_c[0]
+            _ = devnull_c[0]
+            _ = prelude.sigdfl[0]
+
+            close_fd(Int(wr))
+            if pid < 0:
+                close_fd(Int(rd))
+                return False
+
+            _set_fd_nonblock_cloexec(rd)
+            self.pid = pid
+            self.pipe_fd = rd
+            self.state = JOB_RUNNING
+            self.exit_code = -1
+            self.started_sec = now_sec if now_sec >= 0.0 else get_time()
+            self.finished_sec = self.started_sec
+            self.truncated = False
+            self.output_bytes.clear()
+            self.streamed_line_cursor = 0
+            self.diagnostics.clear()
+            self.kill_deadline_sec = 0.0
+            return True
+        else:
             return False
-        var rd = fds[0]
-        var wr = fds[1]
-
-        var args = List[List[UInt8]](capacity=len(argv))
-        for i in range(len(argv)):
-            args.append(_c_bytes(argv[i]))
-        var ptrs = List[Int](length=len(args) + 1, fill=0)
-        for i in range(len(args)):
-            ptrs[i] = Int(args[i].unsafe_ptr())
-        var dir_c = _c_bytes(self.cwd)
-        var devnull_c = _c_bytes("/dev/null")
-        var has_cwd = self.cwd.byte_length() > 0
-        var prelude = ChildExecPrelude()
-
-        var pid = external_call["fork", Int32]()
-        if pid == 0:
-            # Child: nothing below allocates (every buffer was built before fork).
-            child_exec_prelude(prelude)
-            var devnull = external_call["openat", Int32](
-                Int32(-100), devnull_c.unsafe_ptr(), Int32(0), Int32(0)
-            )
-            if devnull >= 0:
-                _ = external_call["dup2", Int32](devnull, Int32(0))
-            _ = external_call["dup2", Int32](wr, Int32(1))
-            _ = external_call["dup2", Int32](wr, Int32(2))
-            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
-            if has_cwd:
-                _ = external_call["chdir", Int32](dir_c.unsafe_ptr())
-            _ = external_call["execvp", Int32](args[0].unsafe_ptr(), ptrs.unsafe_ptr())
-            external_call["_exit", NoneType](Int32(127))
-
-        if pid > 0:
-            # Also set the group from the parent, so a cancel right after fork cannot miss it.
-            _ = external_call["setpgid", Int32](pid, pid)
-        _ = len(args)
-        _ = ptrs[0]
-        _ = dir_c[0]
-        _ = devnull_c[0]
-        _ = prelude.sigdfl[0]
-
-        close_fd(Int(wr))
-        if pid < 0:
-            close_fd(Int(rd))
-            return False
-
-        _set_fd_nonblock_cloexec(rd)
-        self.pid = pid
-        self.pipe_fd = rd
-        self.state = JOB_RUNNING
-        self.exit_code = -1
-        self.started_sec = now_sec if now_sec >= 0.0 else get_time()
-        self.finished_sec = self.started_sec
-        self.truncated = False
-        self.output_bytes.clear()
-        self.streamed_line_cursor = 0
-        self.diagnostics.clear()
-        self.kill_deadline_sec = 0.0
-        return True
 
     def start_shell(mut self, shell_cmd: String, cwd: String = "", now_sec: Float64 = -1.0) -> Bool:
         var argv = List[String]()
@@ -292,29 +302,32 @@ struct BackgroundJob(Movable):
         return ok
 
     def _drain_pipe(mut self) -> Bool:
-        if self.pipe_fd < 0:
-            return False
-        var got_any = False
-        var scratch = List[UInt8](length=16384, fill=0)
-        for _ in range(32):
-            var n = Int(external_call["read", Int64](self.pipe_fd, scratch.unsafe_ptr(), Int64(16384)))
-            if n > 0:
-                self._append_bytes(scratch, n)
-                got_any = True
-                continue
-            if n == 0:
+        comptime if CompilationTarget.is_linux():
+            if self.pipe_fd < 0:
+                return False
+            var got_any = False
+            var scratch = List[UInt8](length=16384, fill=0)
+            for _ in range(32):
+                var n = Int(external_call["read", Int64](self.pipe_fd, scratch.unsafe_ptr(), Int64(16384)))
+                if n > 0:
+                    self._append_bytes(scratch, n)
+                    got_any = True
+                    continue
+                if n == 0:
+                    close_fd(Int(self.pipe_fd))
+                    self.pipe_fd = -1
+                    break
+                var err = last_errno()
+                if err == _EINTR:
+                    continue
+                if err == _EAGAIN:
+                    break
                 close_fd(Int(self.pipe_fd))
                 self.pipe_fd = -1
                 break
-            var err = last_errno()
-            if err == _EINTR:
-                continue
-            if err == _EAGAIN:
-                break
-            close_fd(Int(self.pipe_fd))
-            self.pipe_fd = -1
-            break
-        return got_any
+            return got_any
+        else:
+            return False
 
     def poll(mut self, now_sec: Float64 = -1.0) -> Bool:
         """Drains output and checks process exit. Returns True if output arrived or state changed."""

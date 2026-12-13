@@ -254,10 +254,15 @@ def _gate_mode_for_session(studio: FlintStudioState, si: Int) -> Int:
 
 
 def _is_acp_agent_client(mcp: McpServerV2, studio: FlintStudioState, key: Int) -> Bool:
-    """True when connection `key` comes from the process tree of the ACP agent Studio launched (its
-    `flint --mcp-connect` bridge), proven by the socket's `SO_PEERCRED` pid, not by who connects first."""
-    var acp_pid = Int(studio.agent_runtime.acp.proc.pid)
-    return acp_pid > 0 and pid_is_descendant_of(mcp.peer_pid_of(key), acp_pid)
+    """True when connection `key` comes from the process tree of any ACP agent Studio launched
+    in `agent_runtime.acp_pool` (its `flint --mcp-connect` bridge), proven by the socket's
+    `SO_PEERCRED` pid, not by who connects first."""
+    var peer_pid = mcp.peer_pid_of(key)
+    for i in range(len(studio.agent_runtime.acp_pool)):
+        var acp_pid = Int(studio.agent_runtime.acp_pool[i].client.proc.pid)
+        if acp_pid > 0 and pid_is_descendant_of(peer_pid, acp_pid):
+            return True
+    return False
 
 
 def _run_mcp_replays(
@@ -880,7 +885,7 @@ def _run_studio() raises -> Int:
 
     var mcp_sock = FlintMcpUnixListener(default_mcp_socket_path())
     if mcp_sock.active and mcp_sock.socket_path.byte_length() > 0:
-        studio.agent_runtime.acp.configure_studio_mcp_socket(exe_path, mcp_sock.socket_path)
+        studio.agent_runtime.configure_studio_mcp_socket_on_pool(exe_path, mcp_sock.socket_path)
     # The Agents panel's AI agent: FLINT_AGENT, then trusted [agent] command in flint.toml, then an ACP agent on PATH.
     # Untrusted repo commands in flint.toml are never auto-executed and require explicit trust via trust_project_agent().
     # It starts on the first prompt via direct execvp (never /bin/sh -c) and reaches the open scene through MCP.

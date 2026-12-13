@@ -137,7 +137,7 @@ from flint.studio.model_inspector import ModelInspectorState
 from flint.audio.qoa import decode_qoa
 from flint.camera.rig import CAM_MODE_FREE_FLY, CAM_MODE_ORBIT_FOLLOW, CameraRig
 from flint.core.detmath import PI, det_atan2, set_sim_float_mode
-from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.platform.audio import decode_wav
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
@@ -493,10 +493,10 @@ from flint.devtools.mcp_transport import pid_is_descendant_of
 from flint.anim.retarget import clip_to_animation
 from flint.anim.retarget_ik import retarget_mb_clip_ik
 from flint.ml.gpu import try_create_max_context
-from flint.ml.kimodo import Kimodo, KimodoConditioner
+from flint.ml.kimodo import KimodoConditioner
 from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
-from flint.ml.motionbricks import MbClip, MbQuat, MbVec3, MbXform
 from flint.ml.neural_motion_bridge import (
+    KimodoWorker,
     NEURAL_SAMPLE_RATE,
     NeuralInbetweenComponent,
     NeuralMotionClip,
@@ -1605,96 +1605,7 @@ struct HierarchyRowCache(Copyable, Movable):
 
 
 # `SelectedTransformSnap` is owned by `flint.studio.viewport_controller` and re-exported here.
-
-
-struct _StudioKimodoJob(Movable):
-    """Worker-pool job payload executing in-process Kimodo ONNX or conditioned SOMA-30 pose synthesis."""
-    var model_dir: String
-    var conditioner: KimodoConditioner
-    var frames: Int
-    var steps: Int
-    var seed: UInt32
-    var used_onnx: Bool
-    var output: NeuralMotionClip
-    var error_msg: String
-
-    def __init__(out self, model_dir: String, conditioner: KimodoConditioner, frames: Int, steps: Int, seed: UInt32):
-        self.model_dir = model_dir
-        self.conditioner = conditioner.copy()
-        self.frames = frames
-        self.steps = steps
-        self.seed = seed
-        self.used_onnx = False
-        self.output = NeuralMotionClip(NEURAL_SAMPLE_RATE)
-        self.error_msg = String("")
-
-
-def _studio_kimodo_mb_to_neural(clip_in: MbClip, gen_id: UInt64) -> NeuralMotionClip:
-    var out = NeuralMotionClip(clip_in.sample_rate if clip_in.sample_rate > Float32(0.0) else NEURAL_SAMPLE_RATE)
-    out.generation_id = gen_id
-    out.from_neural_model = True
-    var nf = clip_in.num_frames()
-    for f in range(nf):
-        out.poses.append(clip_in.frames[f].copy())
-        var lc = Float32(1.0) if (f < len(clip_in.left_foot_contacts) and clip_in.left_foot_contacts[f]) else Float32(0.0)
-        var rc = Float32(1.0) if (f < len(clip_in.right_foot_contacts) and clip_in.right_foot_contacts[f]) else Float32(0.0)
-        out.contacts.append(SIMD[DType.float32, 4](lc, lc, rc, rc))
-    out.sanitize_quaternions()
-    return out^
-
-
-def _studio_kimodo_synthesize_conditioned(
-    cond: KimodoConditioner, num_frames: Int, seed: UInt32
-) -> NeuralMotionClip:
-    var skel = make_default_soma_skeleton()
-    var nj = skel.num_joints()
-    var nf = max(6, min(300, num_frames))
-    var clip = NeuralMotionClip(NEURAL_SAMPLE_RATE)
-    clip.generation_id = UInt64(seed)
-    clip.from_neural_model = False
-    var heading = cond.first_heading_angle
-    var fwd_x = sin(heading)
-    var fwd_z = cos(heading)
-    var stride_rate = Float32(0.038) + Float32(min(12, cond.num_tokens)) * Float32(0.002)
-    var half_h = heading * Float32(0.5)
-    var root_q = MbQuat(Float32(0.0), sin(half_h), Float32(0.0), cos(half_h))
-    for f in range(nf):
-        var u = Float32(f) / Float32(max(1, nf - 1))
-        var smooth_u = u * u * (Float32(3.0) - Float32(2.0) * u)
-        var pose = skel.reference.copy()
-        var phase = Float32(f) * Float32(0.28)
-        var bob = Float32(0.025) * abs(sin(phase))
-        var dist = Float32(nf) * stride_rate * smooth_u
-        pose[0] = MbXform(MbVec3(fwd_x * dist, Float32(0.92) + bob, fwd_z * dist), root_q)
-        var sw = Float32(0.24) * sin(phase)
-        var s2 = sin(sw * Float32(0.5))
-        var c2 = cos(sw * Float32(0.5))
-        if nj > 26:
-            pose[22].q = MbQuat(s2, Float32(0.0), Float32(0.0), c2)
-            pose[26].q = MbQuat(-s2, Float32(0.0), Float32(0.0), c2)
-        clip.poses.append(pose^)
-        var l_c = Float32(1.0) if sin(phase) <= Float32(0.0) else Float32(0.0)
-        var r_c = Float32(1.0) if sin(phase) > Float32(0.0) else Float32(0.0)
-        clip.contacts.append(SIMD[DType.float32, 4](l_c, l_c, r_c, r_c))
-    clip.sanitize_quaternions()
-    return clip^
-
-
-def _studio_kimodo_worker_entry(ctx_addr: Int, _chunk: Int):
-    var p = Pointer[_StudioKimodoJob, MutAnyOrigin](unsafe_from_address=ctx_addr)
-    ref job = p[]
-    if job.model_dir.byte_length() > 0 and file_size(job.model_dir + "/denoiser.onnx") > 0:
-        try:
-            var km = Kimodo(job.model_dir, gpu=False)
-            var mb = km.sample_conditioned(job.conditioner, job.frames, job.steps, job.seed)
-            job.output = _studio_kimodo_mb_to_neural(mb, UInt64(job.seed))
-            job.used_onnx = True
-            return
-        except e:
-            job.error_msg = String(e)
-            job.used_onnx = False
-    job.output = _studio_kimodo_synthesize_conditioned(job.conditioner, job.frames, job.seed)
-    job.used_onnx = False
+# Persistent GPU `KimodoWorker` (`#054`) replaces the per-prompt `_StudioKimodoJob` CPU loader.
 
 
 # ============================================================================
@@ -2732,6 +2643,14 @@ struct FlintStudioState(Movable):
     var last_web_preview_w: Int
     var last_web_preview_h: Int
     var _pre_ui_panes_frame_epoch: UInt64
+    # Persistent lazy-loaded Kimodo text encoder + GPU motion worker (`#054`)
+    var _kimodo_tok: Optional[KimodoTokenizer]
+    var _kimodo_enc: Optional[KimodoTextEncoder]
+    var _kimodo_worker: Optional[KimodoWorker]
+    var _kimodo_loaded_dir: String
+    var _kimodo_loaded_text_path: String
+    var _kimodo_loaded_tok_path: String
+    var _kimodo_worker_loads: Int
 
     def __init__(
         out self,
@@ -2984,6 +2903,13 @@ struct FlintStudioState(Movable):
         self.last_web_preview_w = 0
         self.last_web_preview_h = 0
         self._pre_ui_panes_frame_epoch = UInt64(0)
+        self._kimodo_tok = None
+        self._kimodo_enc = None
+        self._kimodo_worker = None
+        self._kimodo_loaded_dir = String("")
+        self._kimodo_loaded_text_path = String("")
+        self._kimodo_loaded_tok_path = String("")
+        self._kimodo_worker_loads = 0
         self.viewport_ctrl.ensure_logical_pane_targets_bound()
         self.app.insert_resource(
             MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
@@ -6413,7 +6339,8 @@ struct FlintStudioState(Movable):
         return did
 
     def broadcast_component_patch_coop(mut self, eid: Int, comp_kind: String, patch_json: String) -> Bool:
-        """Emits an `EDLT_OP_PATCH_COMPONENT` into `StudioCoopBridge` for a component edit on `eid`."""
+        """Emits an `EDLT_OP_PATCH_COMPONENT` into `StudioCoopBridge` and stamps/coalesces
+        `self.undo_stack.last()` (never discarding a dummy transaction)."""
         if self._applying_remote_coop or not self.is_alive_id(eid):
             return False
         self._sync_coop_entity_bindings()
@@ -6425,31 +6352,84 @@ struct FlintStudioState(Movable):
         var map_key = String(cid) + ":" + comp_kind
         var prev_opt = self.coop_bridge.component_patches.get(map_key)
         var prev_j = prev_opt.value() if prev_opt else String("{}")
-        var dummy_tx = EditorTransaction(TX_PATCH_ENTITY, eid, "Coop Component " + comp_kind)
-        return self.coop_bridge.stamp_existing_tx_component_patch(
-            eh, comp_kind, prev_j, patch_json, now_ms, dummy_tx
+        var lbl = "Coop Component " + comp_kind
+        var n_undo = len(self.undo_stack)
+        if n_undo > 0 and self.undo_stack[n_undo - 1].entity_id == eid and self.undo_stack[n_undo - 1].op == TX_PATCH_ENTITY:
+            var last_i = n_undo - 1
+            var preserve_before = (
+                self.undo_stack[last_i].hlc_ms != UInt64(0)
+                and len(self.undo_stack[last_i].before_edlt_v2_op) > 0
+                and self.undo_stack[last_i].label == lbl
+            )
+            var saved_before = self.undo_stack[last_i].before_edlt_v2_op.copy() if preserve_before else List[UInt8]()
+            var ok = self.coop_bridge.stamp_existing_tx_component_patch(
+                eh, comp_kind, prev_j, patch_json, now_ms, self.undo_stack[last_i]
+            )
+            if ok and preserve_before:
+                self.undo_stack[last_i].before_edlt_v2_op = saved_before^
+            return ok
+        var tx = EditorTransaction(TX_PATCH_ENTITY, eid, lbl)
+        tx.tx_id = self._next_tx_id
+        self._next_tx_id += UInt64(1)
+        var ok = self.coop_bridge.stamp_existing_tx_component_patch(
+            eh, comp_kind, prev_j, patch_json, now_ms, tx
         )
+        if ok:
+            self.undo_stack.append(tx^)
+            self.redo_stack.clear()
+            self._enforce_undo_budget()
+        return ok
 
     def broadcast_art_env_coop(mut self):
-        """Emits an `EDLT_OP_ENV_PATCH` capturing `self.art_env` into `StudioCoopBridge`."""
+        """Emits an `EDLT_OP_ENV_PATCH` capturing `self.art_env` into `StudioCoopBridge` and
+        stamps/coalesces `self.undo_stack.last()`."""
         if self._applying_remote_coop:
             return
         var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var prev = self.coop_bridge.latest_env_patch
         var next_j = encode_studio_art_env_patch(self.art_env)
         if next_j != prev:
-            var dummy_tx = EditorTransaction(TX_PATCH_ENTITY, 0, "Coop Env")
-            _ = self.coop_bridge.stamp_existing_tx_env_patch(prev, next_j, now_ms, dummy_tx)
+            var lbl = String("Coop Env")
+            var n_undo = len(self.undo_stack)
+            if n_undo > 0 and self.undo_stack[n_undo - 1].label == lbl and self.undo_stack[n_undo - 1].entity_id == 0:
+                var last_i = n_undo - 1
+                var saved_before = self.undo_stack[last_i].before_edlt_v2_op.copy()
+                if self.coop_bridge.stamp_existing_tx_env_patch(prev, next_j, now_ms, self.undo_stack[last_i]):
+                    if len(saved_before) > 0:
+                        self.undo_stack[last_i].before_edlt_v2_op = saved_before^
+                return
+            var tx = EditorTransaction(TX_PATCH_ENTITY, 0, lbl)
+            tx.tx_id = self._next_tx_id
+            self._next_tx_id += UInt64(1)
+            if self.coop_bridge.stamp_existing_tx_env_patch(prev, next_j, now_ms, tx):
+                self.undo_stack.append(tx^)
+                self.redo_stack.clear()
+                self._enforce_undo_budget()
 
     def broadcast_tweak_coop(mut self, key: String, val: Float32):
-        """Emits an `EDLT_OP_TWEAK_SET` for a live F6 tweak mutation into `StudioCoopBridge`."""
+        """Emits an `EDLT_OP_TWEAK_SET` for a live F6 tweak mutation into `StudioCoopBridge` and
+        stamps/coalesces `self.undo_stack.last()`."""
         if self._applying_remote_coop:
             return
         var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var prev_opt = self.coop_bridge.synced_tweaks.get(key)
         var prev_v = prev_opt.value() if prev_opt else Float32(0.0)
-        var dummy_tx = EditorTransaction(TX_PATCH_ENTITY, 0, "Coop Tweak")
-        _ = self.coop_bridge.stamp_existing_tx_tweak_set(key, prev_v, val, now_ms, dummy_tx)
+        var lbl = "Coop Tweak " + key
+        var n_undo = len(self.undo_stack)
+        if n_undo > 0 and self.undo_stack[n_undo - 1].label == lbl and self.undo_stack[n_undo - 1].entity_id == 0:
+            var last_i = n_undo - 1
+            var saved_before = self.undo_stack[last_i].before_edlt_v2_op.copy()
+            if self.coop_bridge.stamp_existing_tx_tweak_set(key, prev_v, val, now_ms, self.undo_stack[last_i]):
+                if len(saved_before) > 0:
+                    self.undo_stack[last_i].before_edlt_v2_op = saved_before^
+            return
+        var tx = EditorTransaction(TX_PATCH_ENTITY, 0, lbl)
+        tx.tx_id = self._next_tx_id
+        self._next_tx_id += UInt64(1)
+        if self.coop_bridge.stamp_existing_tx_tweak_set(key, prev_v, val, now_ms, tx):
+            self.undo_stack.append(tx^)
+            self.redo_stack.clear()
+            self._enforce_undo_budget()
 
     def pump_coop_transport(mut self, dt: Float32) -> Tuple[Int, Int, Int]:
         """Ticks the live `StudioCoopTransport` UDP send/recv pump + 20 Hz presence heartbeat."""
@@ -6495,9 +6475,8 @@ struct FlintStudioState(Movable):
             self.app.world, self.undo_stack, self.redo_stack, now_ms
         )
         if res[0]:
-            self._sync_compat_view()
+            self._apply_coop_post_ingest()
             self.mark_dirty(True)
-            self.invalidate_capture_cache()
         return res[0]
 
     @staticmethod
@@ -6526,6 +6505,36 @@ struct FlintStudioState(Movable):
             self.last_web_preview_pixels.clear()
             self.last_web_preview_w = 0
             self.last_web_preview_h = 0
+
+    def load_web_preview_from_png(mut self, png_path: String) -> Bool:
+        """Decodes a rendered web/WebGPU preview PNG and caches it via `set_web_preview_pixels`."""
+        if png_path.byte_length() == 0 or file_size(png_path) <= 0:
+            return False
+        var raw = read_bytes(png_path)
+        if len(raw) == 0:
+            return False
+        var img = decode_png(raw, 1024)
+        if not img.valid or img.width <= 0 or img.height <= 0 or len(img.pixels) < img.width * img.height:
+            return False
+        self.set_web_preview_pixels(img.pixels, img.width, img.height)
+        return True
+
+    def _auto_populate_web_preview_if_rendered(mut self) -> Bool:
+        """Auto-populates `last_web_preview_pixels` from rendered web preview artifacts when present."""
+        if len(self.last_web_preview_pixels) >= self.last_web_preview_w * self.last_web_preview_h and self.last_web_preview_w > 0 and self.last_web_preview_h > 0:
+            return True
+        var root = self.project_root if self.project_root.byte_length() > 0 else self.agent_runtime.workspace_root
+        if root.byte_length() == 0:
+            return False
+        if self.creative.reviewed_id.byte_length() > 0:
+            var run_dir = root + "/creative/runs/" + self.creative.reviewed_id
+            if self.load_web_preview_from_png(run_dir + "/web_preview.png"):
+                return True
+            if self.load_web_preview_from_png(run_dir + "/preview_web.png"):
+                return True
+        if self.load_web_preview_from_png(root + "/.flint/web_preview.png"):
+            return True
+        return False
 
     def run_live_critic_check(
         mut self,
@@ -6620,9 +6629,13 @@ struct FlintStudioState(Movable):
                 var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
                 metrics.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
                 metrics.has_flip = True
-        var eff_web_px = web_pixels.copy() if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else self.last_web_preview_pixels.copy()
-        var eff_web_w = web_w if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else self.last_web_preview_w
-        var eff_web_h = web_h if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else self.last_web_preview_h
+        if len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0:
+            self.set_web_preview_pixels(web_pixels, web_w, web_h)
+        else:
+            _ = self._auto_populate_web_preview_if_rendered()
+        var eff_web_px = self.last_web_preview_pixels.copy()
+        var eff_web_w = self.last_web_preview_w
+        var eff_web_h = self.last_web_preview_h
         critic.populate_derived_metrics(
             metrics,
             cap_px,
@@ -6959,6 +6972,7 @@ struct FlintStudioState(Movable):
             brush.gpu_sdf_indirect_cmd.vk_buffer,
             0,
             0,
+            brush.gpu_sdf_verts.vk_buffer,
         )
         return len(gpu.sdf_zero_readback_slots) if slot >= 0 else 0
 
@@ -10334,8 +10348,18 @@ struct FlintStudioState(Movable):
                     var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
                     cm.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
                     cm.has_flip = True
+            _ = self._auto_populate_web_preview_if_rendered()
             var exp_h = critic.baseline_state_hash if (critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0)) else UInt64(0)
-            critic.populate_derived_metrics(cm, cap_px, cap_w, cap_h, expected_hash=exp_h)
+            critic.populate_derived_metrics(
+                cm,
+                cap_px,
+                cap_w,
+                cap_h,
+                web_pixels=self.last_web_preview_pixels,
+                web_w=self.last_web_preview_w,
+                web_h=self.last_web_preview_h,
+                expected_hash=exp_h,
+            )
             var verdict = critic.evaluate(cm, cap_px, cap_w, cap_h)
             if not verdict.passed and (
                 new_floating > 0
@@ -13006,9 +13030,33 @@ struct FlintStudioState(Movable):
                     var brect = self.viewport_ctrl.pane_pickers[pi].queued_box_rect
                     var breq_id = self.viewport_ctrl.pane_pickers[pi].queued_box_request_id
                     self.viewport_ctrl.pane_pickers[pi].has_pending_box_pick = False
+                    ref pk = self.viewport_ctrl.pane_pickers[pi]
+                    var prect = self.viewport_ctrl.pane_logical_rect(pi)
                     var s = self.viewport_ctrl.viewport_xf.ui_scale if self.viewport_ctrl.viewport_xf.ui_scale > Float32(0.0) else Float32(1.0)
-                    var ox = self.viewport_ctrl.offscreen_viewport.panel_rect.x * s
-                    var oy = self.viewport_ctrl.offscreen_viewport.panel_rect.y * s
+                    var ox = prect.x * s
+                    var oy = prect.y * s
+                    # Save/restore main viewport panel & camera so Tier-0 marquee box-picking projects strictly in pane `pi`'s rect & view
+                    var sv_panel = self.viewport_xf.panel
+                    var sv_pos = self.cam_pos
+                    var sv_fwd = self.cam_fwd
+                    var sv_rgt = self.cam_right
+                    var sv_up = self.cam_up
+                    var sv_fov = self.fov_y_deg
+                    var sv_ortho = self.cam_ortho
+                    var sv_hh = self.cam_ortho_half_height
+                    self.viewport_xf.panel = prect
+                    if pk.has_pane_camera:
+                        self.cam_pos = pk.pane_cam_pos
+                        self.cam_fwd = pk.pane_cam_fwd
+                        self.cam_right = pk.pane_cam_right
+                        self.cam_up = pk.pane_cam_up
+                        self.fov_y_deg = pk.pane_fov_y_deg
+                    if pi == 4 and self.viewport_ctrl.quad_view.pip_enabled and self.viewport_ctrl.quad_view.pip_pane.active:
+                        self.cam_ortho = self.viewport_ctrl.quad_view.pip_pane.cam_ortho
+                        self.cam_ortho_half_height = self.viewport_ctrl.quad_view.pip_pane.ortho_half_height
+                    elif self.viewport_ctrl.quad_view.enabled and pi >= 0 and pi < 4:
+                        self.cam_ortho = self.viewport_ctrl.quad_view.panes[pi].cam_ortho
+                        self.cam_ortho_half_height = self.viewport_ctrl.quad_view.panes[pi].ortho_half_height
                     _ = self.marquee_select(
                         ox + Float32(brect.x0),
                         oy + Float32(brect.y0),
@@ -13017,6 +13065,14 @@ struct FlintStudioState(Movable):
                         brect.additive,
                         toggle=brect.toggle,
                     )
+                    self.viewport_xf.panel = sv_panel
+                    self.cam_pos = sv_pos
+                    self.cam_fwd = sv_fwd
+                    self.cam_right = sv_rgt
+                    self.cam_up = sv_up
+                    self.fov_y_deg = sv_fov
+                    self.cam_ortho = sv_ortho
+                    self.cam_ortho_half_height = sv_hh
                     _ = breq_id
                     harvested_n += 1
             while self.viewport_ctrl.pane_pickers[pi].has_completed_pick():
@@ -13178,14 +13234,15 @@ struct FlintStudioState(Movable):
             self.cam_ortho = p_ortho
             self.cam_ortho_half_height = p_hh
             if use_gpu_panes:
-                # Persistent GPU pane render path: NEVER calls `ren.resize()` per pane!
-                # Renders at the renderer's active persistent resolution with `force_readback=False`
-                # and blits GPU-to-GPU into `viewport_ctrl.pane_targets[pi]` (zero CPU readback).
+                # Persistent isolated GPU pane render path (`#100`): NEVER calls `ren.resize()` per pane!
+                # Isolates each secondary pane with its own `PaneRenderTarget` `(scissor_w, scissor_h)` +
+                # dedicated `vis_img`/`depth_img` while saving/restoring main-viewport TSR/temporal state.
                 var rend_gpu = self.app.resources.get_ptr_mut[ScalableRenderer]()
                 if rend_gpu:
                     ref ren = rend_gpu.value()[unsafe_offset=0]
                     var prev_rb = ren.gpu_slot[0].force_readback
                     ren.gpu_slot[0].force_readback = False
+                    var iso = self.viewport_ctrl.begin_secondary_pane_isolation(pi, ren.gpu_slot[0], p_w, p_h)
                     self._sync_studio_pre_render(
                         ren.width, ren.height, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
                     )
@@ -13195,16 +13252,32 @@ struct FlintStudioState(Movable):
                     self.app.world.flush_commands(self.app.commands)
                     ren.gpu_slot[0].flush_deferred_frame()
                     _ = self.viewport_ctrl.capture_gpu_pane_texture(pi, ren)
+                    self.viewport_ctrl.end_secondary_pane_isolation(iso, ren.gpu_slot[0])
                     self.fill_render_instance_entity_maps(inst_to_ent, inst_to_bits)
+                    var pt_vis = (
+                        self.viewport_ctrl.pane_targets[pi].vis_img.image
+                        if self.viewport_ctrl.pane_targets[pi].vis_img.image != 0
+                        else ren.gpu_slot[0].vis_img.image
+                    )
+                    var pt_dep = (
+                        self.viewport_ctrl.pane_targets[pi].depth_img.image
+                        if self.viewport_ctrl.pane_targets[pi].depth_img.image != 0
+                        else ren.gpu_slot[0].depth_img.image
+                    )
+                    var pt_ds = (
+                        self.viewport_ctrl.pane_targets[pi].desc_set
+                        if self.viewport_ctrl.pane_targets[pi].desc_set != 0
+                        else ren.gpu_slot[0].desc_set
+                    )
                     self.viewport_ctrl.pane_pickers[pi].configure_pane_target(
                         pi,
                         ren.gpu_slot[0].output_w,
                         ren.gpu_slot[0].output_h,
                         ren.gpu_slot[0].render_w,
                         ren.gpu_slot[0].render_h,
-                        ren.gpu_slot[0].vis_img.image,
-                        ren.gpu_slot[0].depth_img.image,
-                        ren.gpu_slot[0].desc_set,
+                        pt_vis,
+                        pt_dep,
+                        pt_ds,
                     )
                     self.viewport_ctrl.pane_pickers[pi].configure_pane_camera(
                         p_pos, p_fwd, p_rgt, p_up, p_fov, self.near_z
@@ -13263,7 +13336,7 @@ struct FlintStudioState(Movable):
         var eff_eid = target_entity_id if target_entity_id >= 0 else max(0, self.selected_entity_id)
         var eff_dir = model_dir if model_dir.byte_length() > 0 else env_value("FLINT_KIMODO_DIR")
 
-        # 1. Text conditioning via `KimodoTextEncoder` + `KimodoTokenizer` when Q4 weights exist
+        # 1. Persistent lazy-loaded `KimodoTokenizer` + `KimodoTextEncoder` (`#054`: load once, reuse across prompts)
         var cond = KimodoConditioner()
         var text_path = env_value("FLINT_KIMODO_TEXT_PATH")
         if text_path.byte_length() == 0 and eff_dir.byte_length() > 0:
@@ -13272,20 +13345,31 @@ struct FlintStudioState(Movable):
         var used_text_enc = False
         if text_path.byte_length() > 0 and file_size(text_path) > 0 and tok_path.byte_length() > 0 and file_size(tok_path) > 0:
             try:
-                var tok = KimodoTokenizer(tok_path)
-                var enc = KimodoTextEncoder(text_path)
-                cond.encode_prompt_with_encoder(eff_prompt, tok, enc)
-                used_text_enc = cond.used_neural_encoder
+                if not self._kimodo_tok or self._kimodo_loaded_tok_path != tok_path:
+                    self._kimodo_tok = KimodoTokenizer(tok_path)
+                    self._kimodo_loaded_tok_path = tok_path
+                if not self._kimodo_enc or self._kimodo_loaded_text_path != text_path:
+                    self._kimodo_enc = KimodoTextEncoder(text_path)
+                    self._kimodo_loaded_text_path = text_path
+                if self._kimodo_tok and self._kimodo_enc:
+                    cond.encode_prompt_with_encoder(
+                        eff_prompt, self._kimodo_tok.value(), self._kimodo_enc.value()
+                    )
+                    used_text_enc = cond.used_neural_encoder
+                else:
+                    cond.encode_prompt(eff_prompt)
             except:
                 cond.encode_prompt(eff_prompt)
         else:
             cond.encode_prompt(eff_prompt)
 
-        # 2. Async worker-pool Kimodo generation via `run_parallel_ctx` (ONNX `MbClip` if present, else conditioned SOMA-30)
-        var job = _StudioKimodoJob(eff_dir, cond, n_frames, 8, seed)
-        run_parallel_ctx(self.app.pool, 1, job, _studio_kimodo_worker_entry)
-        var used_onnx = job.used_onnx
-        var gen_clip = job.output.copy()
+        # 2. Persistent GPU `KimodoWorker.load_or_fallback(..., gpu=True)` reused across prompts (`#054`)
+        if not self._kimodo_worker or self._kimodo_loaded_dir != eff_dir:
+            self._kimodo_worker = KimodoWorker.load_or_fallback(eff_dir, gpu=True)
+            self._kimodo_loaded_dir = eff_dir
+            self._kimodo_worker_loads += 1
+        var used_onnx = self._kimodo_worker.value().has_model
+        var gen_clip = self._kimodo_worker.value().sample_sync(cond, frames=n_frames, steps=8, seed=seed)
         var out_frames = max(1, gen_clip.num_frames())
         var out_channels = len(gen_clip.poses[0]) if (len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0) else 22
 

@@ -10,6 +10,7 @@ from std.math import abs, cos, isfinite, max, min, sin, sqrt, tan
 from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_MESH
+from flint.assets.glb_native import load_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import decode_png, encode_png, write_png
 from flint.assets.json import JsonDocument
@@ -46,7 +47,13 @@ from flint.devtools.mcp_transport import (
 )
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.os import file_size, get_time, make_dirs, parent_directory, read_bytes, write_bytes
+from flint.render.nbv_planner import certify_asset
 from flint.render.sketch_effects import FlookLookdevProfile
+from flint.render.unrender_fit import (
+    ClosedLoopSceneParams,
+    optimize_unrender_closed_loop,
+    render_closed_loop_hdr,
+)
 from flint.studio.flook_drawer import FlookDrawerState
 from flint.studio.picking import VISBUF_MESHLET_MASK, decode_visbuffer_pick, encode_visbuffer_words
 from flint.studio.mcp_ecs import _project_aabb_screen, _project_point_cam, _resolve_entity_ref
@@ -1763,6 +1770,157 @@ def dispatch_mcp_art_tool(
             doc, args_node, workspace_root, suppress_stdio_on_gpu_init, inline_png_out, studio, assets, has_renderer, ren_ptr
         )
         return (True, r[0], r[1])
+    if tool_name == "render.unrender_fit":
+        var raw_img = doc.text(doc.object_get(args_node, "image_path"), "") if args_node >= 0 else String("")
+        var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "") if args_node >= 0 else String("")
+        var mesh_preset = doc.text(doc.object_get(args_node, "mesh_preset"), "sphere") if args_node >= 0 else String("sphere")
+        var w = max(16, min(128, doc.integer(doc.object_get(args_node, "width"), 32) if args_node >= 0 else 32))
+        var h = max(16, min(128, doc.integer(doc.object_get(args_node, "height"), 32) if args_node >= 0 else 32))
+        var iters = max(2, min(64, doc.integer(doc.object_get(args_node, "iters"), 12) if args_node >= 0 else 12))
+        var use_6dof = doc.boolean(doc.object_get(args_node, "perspective_6dof"), True) if args_node >= 0 else True
+        var fit_mesh = NativeMesh()
+        if raw_glb.byte_length() > 0:
+            try:
+                var safe_g = _sanitize_workspace_path(workspace_root, raw_glb, allow_root_dir=False)
+                var mdl = load_native_glb(safe_g)
+                if len(mdl.meshes) > 0:
+                    fit_mesh = mdl.meshes[0].copy()
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        elif mesh_preset == "box":
+            fit_mesh = proc_box(Float32(1.0), Float32(1.0), Float32(1.0))
+        elif mesh_preset == "cylinder":
+            fit_mesh = proc_cylinder(Float32(0.5), Float32(0.5), Float32(1.0), 16, True)
+        else:
+            fit_mesh = proc_sphere(Float32(0.6), 16, True)
+
+        var ref_hdr = List[Float32]()
+        var ref_mask = List[UInt8]()
+        var used_image = False
+        if raw_img.byte_length() > 0:
+            try:
+                var safe_i = _sanitize_workspace_path(workspace_root, raw_img, allow_root_dir=False)
+                var raw_b = read_bytes(safe_i)
+                var img = decode_png(raw_b, 128)
+                if not img.valid or img.width <= 0 or img.height <= 0:
+                    return (True, True, '{"ok":false,"error":"invalid PNG image_path"}')
+                w = max(16, min(128, img.width))
+                h = max(16, min(128, img.height))
+                ref_hdr = List[Float32](capacity=w * h * 3)
+                ref_mask = List[UInt8](capacity=w * h)
+                var inv255 = Float32(1.0 / 255.0)
+                for y in range(h):
+                    var sy = (y * img.height) // h
+                    for x in range(w):
+                        var sx = (x * img.width) // w
+                        var px = img.pixels[sy * img.width + sx]
+                        var a = Int((px >> 24) & 255)
+                        var r = Float32((px >> 16) & 255) * inv255
+                        var g = Float32((px >> 8) & 255) * inv255
+                        var b = Float32(px & 255) * inv255
+                        ref_hdr.append(r * r)
+                        ref_hdr.append(g * g)
+                        ref_hdr.append(b * b)
+                        ref_mask.append(UInt8(255) if (a > 16 and (r + g + b) > Float32(0.06)) else UInt8(0))
+                used_image = True
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+
+        var init_p = ClosedLoopSceneParams()
+        init_p.use_perspective_6dof = use_6dof
+        init_p.center_x = Float32(w) * Float32(0.5)
+        init_p.center_y = Float32(h) * Float32(0.5)
+        init_p.radius_px = Float32(min(w, h)) * Float32(0.32)
+        if not used_image:
+            # Synthesize deterministic shifted ground-truth target so closed-loop fit measurably reduces loss
+            var gt_p = init_p
+            gt_p.albedo_r = Float32(0.76)
+            gt_p.albedo_g = Float32(0.34)
+            gt_p.albedo_b = Float32(0.22)
+            gt_p.roughness = Float32(0.35)
+            gt_p.metallic = Float32(0.15)
+            gt_p.cam_yaw_deg = Float32(6.0)
+            var synth = render_closed_loop_hdr(fit_mesh, gt_p, w, h)
+            ref_hdr = synth[0].copy()
+            ref_mask = synth[1].copy()
+
+        var fit = optimize_unrender_closed_loop(ref_hdr, ref_mask, w, h, init_p, iters=iters, mesh=fit_mesh)
+        var applied_eid = -1
+        if args_node >= 0:
+            var target_eid = _resolve_entity_ref(studio, doc, args_node)
+            if target_eid >= 0 and studio.is_alive_id(target_eid):
+                var cur_e = studio.entities[target_eid].copy()
+                cur_e.base_color = Vec3(fit.params.albedo_r, fit.params.albedo_g, fit.params.albedo_b)
+                cur_e.roughness = fit.params.roughness
+                cur_e.metallic = fit.params.metallic
+                _ = studio.commit_node_edit(target_eid, cur_e^, "Unrender Fit Material")
+                applied_eid = target_eid
+        var res_j = (
+            '{"ok":true,"width":' + String(w)
+            + ',"height":' + String(h)
+            + ',"iterations":' + String(fit.iterations)
+            + ',"perspective_6dof":' + ("true" if use_6dof else "false")
+            + ',"used_image":' + ("true" if used_image else "false")
+            + ',"initial_loss":' + _fmt_json_f64(Float64(fit.initial_loss))
+            + ',"final_loss":' + _fmt_json_f64(Float64(fit.final_loss))
+            + ',"initial_hdr_flip":' + _fmt_json_f64(Float64(fit.initial_hdr_flip))
+            + ',"final_hdr_flip":' + _fmt_json_f64(Float64(fit.final_hdr_flip))
+            + ',"final_chamfer_px":' + _fmt_json_f64(Float64(fit.final_chamfer_px))
+            + ',"light_basis_rmse":' + _fmt_json_f64(Float64(fit.light_basis_rmse))
+            + ',"albedo":[' + _fmt_json_f64(Float64(fit.params.albedo_r))
+            + "," + _fmt_json_f64(Float64(fit.params.albedo_g))
+            + "," + _fmt_json_f64(Float64(fit.params.albedo_b)) + "]"
+            + ',"roughness":' + _fmt_json_f64(Float64(fit.params.roughness))
+            + ',"metallic":' + _fmt_json_f64(Float64(fit.params.metallic))
+            + ',"camera_eye":' + _fmt_vec3_json(fit.fitted_camera.eye)
+            + ',"applied_entity_id":' + String(applied_eid) + "}"
+        )
+        return (True, False, res_j^)
+    if tool_name == "render.certify_asset":
+        var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "") if args_node >= 0 else String("")
+        var preset = doc.text(doc.object_get(args_node, "preset"), "box") if args_node >= 0 else String("box")
+        var asset_name = doc.text(doc.object_get(args_node, "name"), "") if args_node >= 0 else String("")
+        var nbv_budget = max(2, min(16, doc.integer(doc.object_get(args_node, "nbv_budget"), 6) if args_node >= 0 else 6))
+        var min_cov = Float32(doc.number(doc.object_get(args_node, "min_coverage"), 0.70) if args_node >= 0 else 0.70)
+        var mesh: NativeMesh
+        if raw_glb.byte_length() > 0:
+            try:
+                var safe_g = _sanitize_workspace_path(workspace_root, raw_glb, allow_root_dir=False)
+                var mdl = load_native_glb(safe_g)
+                if len(mdl.meshes) == 0:
+                    return (True, True, '{"ok":false,"error":"GLB contains no meshes"}')
+                mesh = mdl.meshes[0].copy()
+                if asset_name.byte_length() == 0:
+                    asset_name = raw_glb
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        else:
+            if preset == "sphere":
+                mesh = proc_sphere(Float32(0.5), 14, True)
+            elif preset == "cylinder":
+                mesh = proc_cylinder(Float32(0.45), Float32(0.45), Float32(1.0), 18, True)
+            elif preset == "torus":
+                mesh = proc_torus(Float32(0.5), Float32(0.16), 18, 10, True)
+            else:
+                mesh = proc_box(Float32(1.0), Float32(1.0), Float32(1.0))
+            if asset_name.byte_length() == 0:
+                asset_name = preset
+        var cert = certify_asset(mesh, asset_name, nbv_budget=nbv_budget, min_coverage=min_cov)
+        var cj = (
+            '{"ok":true,"qa_passed":' + ("true" if cert.qa_passed else "false")
+            + ',"asset_name":' + json_quote(cert.asset_name)
+            + ',"vertex_count":' + String(cert.vertex_count)
+            + ',"triangle_count":' + String(cert.triangle_count)
+            + ',"boundary_edges":' + String(cert.boundary_edges)
+            + ',"non_manifold_edges":' + String(cert.non_manifold_edges)
+            + ',"is_watertight":' + ("true" if cert.is_watertight else "false")
+            + ',"volume_m3":' + _fmt_json_f64(Float64(cert.volume_m3))
+            + ',"resting_margin_m":' + _fmt_json_f64(Float64(cert.resting_margin_m))
+            + ',"is_resting_stable":' + ("true" if cert.is_resting_stable else "false")
+            + ',"nbv_view_count":' + String(cert.nbv_view_count)
+            + ',"nbv_surface_coverage":' + _fmt_json_f64(Float64(cert.nbv_surface_coverage)) + "}"
+        )
+        return (True, False, cj^)
     # 5. render.capture_viewport (with `flip.mojo` perceptual error diff & workspace sandbox!)
     if tool_name == "render.capture_viewport":
         var raw_out_path = doc.text(doc.object_get(args_node, "output_path"), "build/mcp_capture.png")

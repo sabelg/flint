@@ -11,7 +11,7 @@ Standalone undo/redo subsystem extracted from `studio_app.mojo` (zero dependency
   - Generic single-entity delta capture & restore (`capture_entity_delta_blob`, `restore_entity_delta_blob`).
 """
 from std.collections import Dict
-from std.math import min
+from std.math import max, min
 from std.memory import bitcast
 from flint.core.lz4 import lz4_pack, lz4_packed_raw_size
 from flint.core.math import Quat, Vec3
@@ -36,6 +36,7 @@ from flint.net.coop_oplog import (
     FIELD_MASK_MAT_ALL,
     FIELD_MASK_TRANSFORM_ALL,
     HybridLogicalClock,
+    OP_CAP_ALL,
     decode_component_payload,
     decode_edlt_v2,
     decode_edlt_v2_batch,
@@ -46,6 +47,17 @@ from flint.net.coop_oplog import (
     encode_edlt_v2_batch,
     encode_material_payload,
     encode_transform_payload,
+)
+from flint.net.crypto import (
+    AEAD_TAG_BYTES,
+    AeadKey,
+    ReplayWindow64,
+    aead_open,
+    aead_seal,
+)
+from flint.net.kex import (
+    NOISE_PATTERN_XX,
+    NoiseHandshakeState,
 )
 from flint.render.plugin import MaterialOverrideComponent, MeshRendererComponent
 from flint.scene.transform_hierarchy import LocalTransform, SerializableComponent, clear_parent, set_parent
@@ -560,6 +572,116 @@ def comp_name_to_schema_fourcc(comp_name: String) -> UInt32:
     return h if h != UInt32(0) else fourcc("COMP")
 
 
+comptime BINARY_COMP_FOURCC: UInt32 = fourcc("BCMP")
+comptime COOP_NOISE_FRAME_HDR_BYTES: Int = 14  # "FNCP"(4) + nonce(8) + sender_peer_id(2)
+comptime COOP_NOISE_OVERHEAD_BYTES: Int = COOP_NOISE_FRAME_HDR_BYTES + AEAD_TAG_BYTES
+
+
+def encode_serializable_component_payload[C: SerializableComponent](comp: C) -> List[UInt8]:
+    """Encodes any `SerializableComponent` via `BlobWriter` into an `EDLT_OP_PATCH_COMPONENT`
+    binary payload (`BINARY_COMP_FOURCC` + `C.SCHEMA_VERSION` + `C.SCHEMA_FOURCC` + `write_bin`)."""
+    var bw = BlobWriter()
+    bw.begin(BINARY_COMP_FOURCC, C.SCHEMA_VERSION)
+    bw.u32(C.SCHEMA_FOURCC)
+    comp.write_bin(bw)
+    bw.end()
+    return encode_component_payload(C.SCHEMA_FOURCC, bw.data)
+
+
+def decode_serializable_component_payload[C: SerializableComponent](payload: List[UInt8]) -> Optional[C]:
+    """Decodes an `EDLT_OP_PATCH_COMPONENT` generic binary `BlobReader` payload for `C`."""
+    var dec = decode_component_payload(payload)
+    if not dec[0] or dec[1] != C.SCHEMA_FOURCC:
+        return None
+    var br = BlobReader(dec[2].copy())
+    try:
+        var ver = br.enter(BINARY_COMP_FOURCC, C.SCHEMA_VERSION)
+        var inner_fcc = br.u32()
+        if br.failed or inner_fcc != C.SCHEMA_FOURCC:
+            return None
+        var comp = C.read_bin(br, ver)
+        br.leave()
+        if br.failed:
+            return None
+        return comp^
+    except:
+        return None
+
+
+def is_binary_component_payload(payload: List[UInt8]) -> Tuple[Bool, UInt32]:
+    """Detects whether an `EDLT_OP_PATCH_COMPONENT` payload carries a generic binary `BCMP` blob."""
+    var dec = decode_component_payload(payload)
+    if not dec[0] or len(dec[2]) < 8:
+        return (False, UInt32(0))
+    var tag = (
+        UInt32(dec[2][0])
+        | (UInt32(dec[2][1]) << 8)
+        | (UInt32(dec[2][2]) << 16)
+        | (UInt32(dec[2][3]) << 24)
+    )
+    return (tag == BINARY_COMP_FOURCC, dec[1])
+
+
+def _seal_coop_noise_frame(
+    tx_key: AeadKey,
+    nonce: UInt64,
+    sender_peer_id: UInt16,
+    plaintext: List[UInt8],
+) -> List[UInt8]:
+    """Wraps an `EDLT` v2 batch in an authenticated Noise-PFS ChaCha20-Poly1305 `"FNCP"` frame."""
+    var aad = List[UInt8](capacity=COOP_NOISE_FRAME_HDR_BYTES)
+    aad.append(UInt8(0x46))  # 'F'
+    aad.append(UInt8(0x4E))  # 'N'
+    aad.append(UInt8(0x43))  # 'C'
+    aad.append(UInt8(0x50))  # 'P'
+    for bi in range(8):
+        aad.append(UInt8((nonce >> UInt64(bi * 8)) & UInt64(0xFF)))
+    aad.append(UInt8(sender_peer_id & UInt16(0xFF)))
+    aad.append(UInt8((sender_peer_id >> UInt16(8)) & UInt16(0xFF)))
+    var ct_tag = List[UInt8]()
+    aead_seal(tx_key, nonce, aad, plaintext, ct_tag)
+    var out = List[UInt8](capacity=len(aad) + len(ct_tag))
+    for i in range(len(aad)):
+        out.append(aad[i])
+    for i in range(len(ct_tag)):
+        out.append(ct_tag[i])
+    return out^
+
+
+def _open_coop_noise_frame(
+    rx_key: AeadKey,
+    mut replay: ReplayWindow64,
+    frame: List[UInt8],
+) -> Tuple[Bool, UInt16, List[UInt8]]:
+    """Fail-closed decryption + replay verification for `"FNCP"` Noise-PFS frames."""
+    if len(frame) < COOP_NOISE_OVERHEAD_BYTES:
+        return (False, UInt16(0), List[UInt8]())
+    if (
+        frame[0] != UInt8(0x46)
+        or frame[1] != UInt8(0x4E)
+        or frame[2] != UInt8(0x43)
+        or frame[3] != UInt8(0x50)
+    ):
+        return (False, UInt16(0), List[UInt8]())
+    var nonce = UInt64(0)
+    for bi in range(8):
+        nonce |= UInt64(frame[4 + bi]) << UInt64(bi * 8)
+    var sender_peer = UInt16(frame[12]) | (UInt16(frame[13]) << UInt16(8))
+    if not replay.would_accept(nonce):
+        return (False, UInt16(0), List[UInt8]())
+    var aad = List[UInt8](capacity=COOP_NOISE_FRAME_HDR_BYTES)
+    for i in range(COOP_NOISE_FRAME_HDR_BYTES):
+        aad.append(frame[i])
+    var ct_tag = List[UInt8](capacity=len(frame) - COOP_NOISE_FRAME_HDR_BYTES)
+    for i in range(COOP_NOISE_FRAME_HDR_BYTES, len(frame)):
+        ct_tag.append(frame[i])
+    var pt = List[UInt8]()
+    if not aead_open(rx_key, nonce, aad, ct_tag, pt):
+        return (False, UInt16(0), List[UInt8]())
+    replay.record(nonce)
+    return (True, sender_peer, pt^)
+
+
 def encode_component_patch_payload(comp_name: String, patch_json: String) -> List[UInt8]:
     """Encodes an `EDLT_OP_PATCH_COMPONENT` payload using `coop_oplog.encode_component_payload`
     canonical binary wire format (`[u32 SCHEMA_FOURCC | u32 blob_len | BlobWriter(comp_name, patch_json)]`)."""
@@ -658,6 +780,7 @@ struct StudioCoopBridge(Movable):
     var component_patches: Dict[String, String]
     var component_patch_hlcs: Dict[String, HybridLogicalClock]
     var pending_component_applies: List[Tuple[UInt64, String, String]]
+    var pending_binary_component_applies: List[Tuple[UInt64, UInt32, List[UInt8]]]
     var latest_env_patch: String
     var autosave_journal: IncrementalAutosaveJournal
     var autosave_journal_cursor: Int
@@ -665,6 +788,15 @@ struct StudioCoopBridge(Movable):
     var outbound_ops: List[CoopOp]
     var batches_sent: Int
     var remote_ops_applied: Int
+    # Noise-PFS transport authentication & encryption state (`#101`)
+    var noise_pfs_enabled: Bool
+    var noise_tx_key: AeadKey
+    var noise_rx_key: AeadKey
+    var noise_tx_nonce: UInt64
+    var noise_rx_replay: ReplayWindow64
+    var noise_remote_peer_id: UInt16
+    var noise_remote_auth_id: UInt64
+    var noise_auth_rejected: Int
 
     def __init__(out self, peer_id: UInt16, actor_kind: UInt8 = ACTOR_HUMAN):
         self.oplog = CoopOpLog(peer_id, actor_kind)
@@ -675,6 +807,7 @@ struct StudioCoopBridge(Movable):
         self.component_patches = Dict[String, String]()
         self.component_patch_hlcs = Dict[String, HybridLogicalClock]()
         self.pending_component_applies = List[Tuple[UInt64, String, String]]()
+        self.pending_binary_component_applies = List[Tuple[UInt64, UInt32, List[UInt8]]]()
         self.latest_env_patch = String("")
         self.autosave_journal = IncrementalAutosaveJournal()
         self.autosave_journal_cursor = 0
@@ -682,6 +815,96 @@ struct StudioCoopBridge(Movable):
         self.outbound_ops = List[CoopOp]()
         self.batches_sent = 0
         self.remote_ops_applied = 0
+        self.noise_pfs_enabled = False
+        self.noise_tx_key = AeadKey()
+        self.noise_rx_key = AeadKey()
+        self.noise_tx_nonce = UInt64(1)
+        self.noise_rx_replay = ReplayWindow64()
+        self.noise_remote_peer_id = UInt16(0)
+        self.noise_remote_auth_id = UInt64(0)
+        self.noise_auth_rejected = 0
+
+    def install_noise_pfs_session(
+        mut self,
+        tx_key: AeadKey,
+        rx_key: AeadKey,
+        remote_peer_id: UInt16,
+        remote_auth_client_id: UInt64,
+        caps: UInt32 = OP_CAP_ALL,
+    ):
+        """Enables fail-closed Noise-PFS AEAD framing and binds `remote_peer_id` -> `remote_auth_client_id`
+        for `CoopOpLog.apply_remote_authenticated`."""
+        self.noise_tx_key = tx_key
+        self.noise_rx_key = rx_key
+        self.noise_tx_nonce = UInt64(1)
+        self.noise_rx_replay = ReplayWindow64()
+        self.noise_remote_peer_id = remote_peer_id
+        self.noise_remote_auth_id = remote_auth_client_id
+        self.noise_pfs_enabled = True
+        self.oplog.enforce_capabilities = True
+        self.oplog.enforce_ownership = False
+        self.oplog.bind_peer_client_id(remote_peer_id, remote_auth_client_id, caps)
+
+    def record_binary_component_patch[
+        C: SerializableComponent
+    ](
+        mut self,
+        e: Entity,
+        prev_comp: C,
+        next_comp: C,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Binary Component",
+    ) -> Bool:
+        """Records a generic `SerializableComponent` binary `BlobWriter`/`BlobReader` `EDLT_OP_PATCH_COMPONENT`
+        into `CoopOpLog`, `outbound_ops`, and stamps/coalesces `undo_stack`."""
+        var cid = self.ensure_coop_id(e)
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var before_hlc = HybridLogicalClock(ts.ms, ts.ctr, self.oplog.peer_id)
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            encode_serializable_component_payload[C](prev_comp),
+        )
+        var after_op = CoopOp(
+            ts,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            encode_serializable_component_payload[C](next_comp),
+        )
+        _ = self.oplog.apply_op(after_op, physical_ms)
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, Int(cid), label)
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        undo_stack.append(tx^)
+        return True
+
+    def drain_binary_component_applies[C: SerializableComponent](mut self, mut world: World) -> Int:
+        """Applies queued generic binary `BCMP` component ops matching `C.SCHEMA_FOURCC` into `world`."""
+        var applied = 0
+        var remaining = List[Tuple[UInt64, UInt32, List[UInt8]]]()
+        for i in range(len(self.pending_binary_component_applies)):
+            ref item = self.pending_binary_component_applies[i]
+            if item[1] == C.SCHEMA_FOURCC:
+                var tbits = self.coop_to_entity.get(item[0])
+                if tbits:
+                    var e = Entity.from_bits(tbits.value())
+                    if e.valid() and world.is_alive(e):
+                        var dec = decode_serializable_component_payload[C](item[2])
+                        if dec:
+                            _ = world.insert[C](e, dec.value().copy())
+                            applied += 1
+                            continue
+            remaining.append((item[0], item[1], item[2].copy()))
+        self.pending_binary_component_applies = remaining^
+        return applied
 
     def bind_entity(mut self, e: Entity, coop_id: UInt64):
         var bits = e.to_bits()
@@ -1341,15 +1564,55 @@ struct StudioCoopBridge(Movable):
             undo_stack.append(popped[1].copy())
             return (False, CoopOp())
         _ = self.oplog.apply_op(inv[1], physical_ms)
-        var target_bits = self.coop_to_entity.get(inv[1].entity_id)
-        if target_bits:
-            _ = apply_coop_edlt_v2_to_world(world, Entity.from_bits(target_bits.value()), inv[1])
-        self.outbound_ops.append(inv[1].copy())
+        ref inv_op = inv[1]
+        if inv_op.op_kind == EDLT_OP_ENV_PATCH:
+            var eb = self.oplog.env_patch_blob.copy()
+            self.latest_env_patch = String(unsafe_from_utf8=eb) if len(eb) > 0 else String("")
+        elif inv_op.op_kind == EDLT_OP_TWEAK_SET:
+            var tw = decode_tweak_payload(inv_op.payload)
+            if tw[0]:
+                self.synced_tweaks[tw[1]] = tw[2]
+        elif inv_op.op_kind == EDLT_OP_PATCH_COMPONENT:
+            var bin_chk = is_binary_component_payload(inv_op.payload)
+            if bin_chk[0]:
+                self.pending_binary_component_applies.append((inv_op.entity_id, bin_chk[1], inv_op.payload.copy()))
+            else:
+                var dec_c = decode_component_patch_payload(inv_op.payload)
+                if dec_c[0]:
+                    var pkey = String(inv_op.entity_id) + ":" + dec_c[1]
+                    self.component_patches[pkey] = dec_c[2]
+                    self.component_patch_hlcs[pkey] = inv_op.hlc
+                    self.pending_component_applies.append((inv_op.entity_id, dec_c[1], dec_c[2]))
+        elif inv_op.op_kind == EDLT_OP_REPARENT:
+            var target_bits = self.coop_to_entity.get(inv_op.entity_id)
+            if target_bits:
+                var e = Entity.from_bits(target_bits.value())
+                if e.valid() and world.is_alive(e):
+                    if inv_op.parent_id == 0:
+                        _ = clear_parent(world, e)
+                    else:
+                        var pbits = self.coop_to_entity.get(inv_op.parent_id)
+                        if pbits:
+                            var pe = Entity.from_bits(pbits.value())
+                            if pe.valid() and world.is_alive(pe):
+                                _ = set_parent(world, e, pe)
+        elif inv_op.op_kind == EDLT_OP_SPAWN:
+            var existing = self.coop_to_entity.get(inv_op.entity_id)
+            var e = Entity.from_bits(existing.value()) if existing else Entity()
+            if (not e.valid()) or (not world.is_alive(e)):
+                e = world.spawn()
+                self.bind_entity(e, inv_op.entity_id)
+            _ = apply_coop_edlt_v2_to_world(world, e, inv_op)
+        else:
+            var target_bits = self.coop_to_entity.get(inv_op.entity_id)
+            if target_bits:
+                _ = apply_coop_edlt_v2_to_world(world, Entity.from_bits(target_bits.value()), inv_op)
+        self.outbound_ops.append(inv_op.copy())
         redo_stack.append(popped[1].copy())
-        return (True, inv[1].copy())
+        return (True, inv_op.copy())
 
     def drain_outbound_batches(mut self, mtu_bytes: Int = EDLT_V2_MTU_BYTES) -> List[List[UInt8]]:
-        """Encodes pending local ops into MTU-bounded `EDLT` v2 binary batches."""
+        """Encodes pending local ops into MTU-bounded `EDLT` v2 binary batches (Noise-PFS AEAD sealed when enabled)."""
         var batches = List[List[UInt8]]()
         if len(self.outbound_ops) == 0:
             return batches^
@@ -1357,15 +1620,21 @@ struct StudioCoopBridge(Movable):
         for i in range(len(self.outbound_ops)):
             remaining.append(self.outbound_ops[i].copy())
         self.outbound_ops.clear()
+        var payload_mtu = max(128, mtu_bytes - COOP_NOISE_OVERHEAD_BYTES) if self.noise_pfs_enabled else mtu_bytes
         var start = 0
         while start < len(remaining):
             var slice = List[CoopOp](capacity=len(remaining) - start)
             for j in range(start, len(remaining)):
                 slice.append(remaining[j].copy())
-            var enc = encode_edlt_v2_batch(slice, mtu_bytes)
+            var enc = encode_edlt_v2_batch(slice, payload_mtu)
             if enc[1] <= 0:
                 break
-            batches.append(enc[0].copy())
+            if self.noise_pfs_enabled:
+                var nonce = self.noise_tx_nonce
+                self.noise_tx_nonce += UInt64(1)
+                batches.append(_seal_coop_noise_frame(self.noise_tx_key, nonce, self.oplog.peer_id, enc[0]))
+            else:
+                batches.append(enc[0].copy())
             self.batches_sent += 1
             start += enc[1]
         return batches^
@@ -1373,18 +1642,39 @@ struct StudioCoopBridge(Movable):
     def ingest_remote_batch(
         mut self, mut world: World, batch_bytes: List[UInt8], physical_ms: UInt64
     ) -> Int:
-        """Decodes a remote `EDLT` v2 batch (all 8 op kinds), merges into `CoopOpLog`, and applies to ECS `World`."""
-        var dec = decode_edlt_v2_batch(batch_bytes)
+        """Decodes a remote `EDLT` v2 batch (verifying & decrypting Noise-PFS `"FNCP"` envelopes and
+        enforcing `CoopOpLog.apply_remote_authenticated` when enabled), merges into `CoopOpLog`,
+        and applies all 9 op kinds (including generic binary `BCMP` components) to ECS `World`."""
+        var plain = batch_bytes.copy()
+        if self.noise_pfs_enabled:
+            var opened = _open_coop_noise_frame(self.noise_rx_key, self.noise_rx_replay, batch_bytes)
+            if not opened[0] or opened[1] != self.noise_remote_peer_id:
+                self.noise_auth_rejected += 1
+                return 0
+            plain = opened[2].copy()
+        var dec = decode_edlt_v2_batch(plain)
         if len(dec) == 0:
             return 0
         var applied = 0
         for i in range(len(dec)):
             ref op = dec[i]
-            if not self.oplog.apply_op(op, physical_ms):
+            var ok_op = (
+                self.oplog.apply_remote_authenticated(op, self.noise_remote_auth_id, physical_ms)
+                if self.noise_pfs_enabled
+                else self.oplog.apply_op(op, physical_ms)
+            )
+            if not ok_op:
+                if self.noise_pfs_enabled:
+                    self.noise_auth_rejected += 1
                 continue
             self.remote_ops_applied += 1
 
             if op.op_kind == EDLT_OP_PATCH_COMPONENT:
+                var bin_chk = is_binary_component_payload(op.payload)
+                if bin_chk[0]:
+                    self.pending_binary_component_applies.append((op.entity_id, bin_chk[1], op.payload.copy()))
+                    applied += 1
+                    continue
                 var dec_c = decode_component_patch_payload(op.payload)
                 if dec_c[0]:
                     var pkey = String(op.entity_id) + ":" + dec_c[1]
@@ -1505,3 +1795,52 @@ struct StudioCoopBridge(Movable):
                     self.remote_peers[i] = self.remote_peers[last]
                 _ = self.remote_peers.pop()
                 return
+
+
+def establish_coop_noise_pfs_pair(
+    mut bridge_a: StudioCoopBridge,
+    mut bridge_b: StudioCoopBridge,
+    static_priv_a: List[UInt8],
+    static_priv_b: List[UInt8],
+    ed_seed_a: List[UInt8] = List[UInt8](),
+    ed_seed_b: List[UInt8] = List[UInt8](),
+    caps_for_a: UInt32 = OP_CAP_ALL,
+    caps_for_b: UInt32 = OP_CAP_ALL,
+) -> Bool:
+    """Runs a mutual 3-message `Noise_XX` ephemeral-over-static X25519 (+ optional Ed25519)
+    Perfect Forward Secrecy handshake between `bridge_a` and `bridge_b`, installs directional
+    ChaCha20-Poly1305 transport keys, and binds each peer's authenticated client ID in `CoopOpLog`."""
+    var require_ed = len(ed_seed_a) > 0 and len(ed_seed_b) > 0
+    var init_hs = NoiseHandshakeState(
+        NOISE_PATTERN_XX, True, static_priv_a, List[UInt8](), ed_seed_a, List[UInt8](), require_ed
+    )
+    var resp_hs = NoiseHandshakeState(
+        NOISE_PATTERN_XX, False, static_priv_b, List[UInt8](), ed_seed_b, List[UInt8](), require_ed
+    )
+    var m1 = init_hs.write_message()
+    if not m1[0]:
+        return False
+    var r1 = resp_hs.read_message(m1[1])
+    if not r1[0]:
+        return False
+    var m2 = resp_hs.write_message()
+    if not m2[0]:
+        return False
+    var r2 = init_hs.read_message(m2[1])
+    if not r2[0]:
+        return False
+    var m3 = init_hs.write_message()
+    if not m3[0]:
+        return False
+    var r3 = resp_hs.read_message(m3[1])
+    if not r3[0] or not init_hs.complete or not resp_hs.complete:
+        return False
+    var auth_b = init_hs.authenticated_peer_id()
+    var auth_a = resp_hs.authenticated_peer_id()
+    if auth_a == UInt64(0) or auth_b == UInt64(0):
+        return False
+    var keys_a = init_hs.split_transport_keys()
+    var keys_b = resp_hs.split_transport_keys()
+    bridge_a.install_noise_pfs_session(keys_a[0], keys_a[1], bridge_b.oplog.peer_id, auth_b, caps_for_b)
+    bridge_b.install_noise_pfs_session(keys_b[0], keys_b[1], bridge_a.oplog.peer_id, auth_a, caps_for_a)
+    return True

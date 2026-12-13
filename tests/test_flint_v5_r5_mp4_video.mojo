@@ -1008,9 +1008,10 @@ def test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4() raises:
 
     var fs_path = "build/test_v10_faststart.mp4"
     _ = remove_file(fs_path)
+    # #070: Default `faststart=True` must relocate `moov` before `mdat` even when omitted
     var fs_res = write_mp4_avc1_streaming(
         fs_path, frames, w, h, fps=24, audio_pcm_i16=pcm, audio_sample_rate=44100,
-        chunk_frames=4, keyframe_interval=8, qp=26, faststart=True, fragmented=False,
+        chunk_frames=4, keyframe_interval=8, qp=26, fragmented=False,
     )
     assert_true(fs_res[0] and fs_res[1] > 500)
     var fs_bytes = read_bytes(fs_path)

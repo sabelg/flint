@@ -78,8 +78,10 @@ from flint.platform.os import (
     write_file_durable,
 )
 from flint.procedural.brep import BRepSolid, brep_to_mesh, cad_preset_by_name
+from flint.procedural.brep_assembly import BRepAssembly
 from flint.procedural.brep_query import brep_measure, brep_validate
-from flint.procedural.dxf import DxfDocument, dxf_preset_by_name, dxf_to_brep_solids, parse_dxf
+from flint.procedural.cad_kit import CadPart, cad_kit_to_dxf_ortho, extract_hard_edges
+from flint.procedural.dxf import DxfDocument, dxf_preset_by_name, dxf_to_brep_solids, export_dxf, parse_dxf
 from flint.procedural.dxf_diff import diff_dxf_documents
 from flint.procedural.floorplan import (
     export_floorplan_report_html,
@@ -124,8 +126,10 @@ from flint.procedural.step_export import (
     STEP_UP_Y,
     STEP_UP_Z,
     StepExportConfig,
+    export_brep_assembly_tree_step,
     export_brep_step,
 )
+from flint.procedural.step_import import import_brep_assembly_step
 from flint.procedural.textures import TexCanvas
 from flint.procedural.urban_twilight import build_ferris_wheel_mesh, extrude_city_buildings_mesh
 from flint.render.octa_impostor import (
@@ -500,6 +504,200 @@ def dispatch_mcp_assets_tool(
             + ',"wrote_step":' + ("true" if wrote_step else "false") + "}"
         )
         return (True, False, out_cad)
+    if tool_name == "cad.import_step":
+        var raw_path = doc.text(doc.object_get(args_node, "step_path"), "") if args_node >= 0 else String("")
+        var step_text = doc.text(doc.object_get(args_node, "step_text"), "") if args_node >= 0 else String("")
+        var z_up_in = doc.boolean(doc.object_get(args_node, "z_up_input"), True) if args_node >= 0 else True
+        var spawn_ents = doc.boolean(doc.object_get(args_node, "spawn"), False) if args_node >= 0 else False
+        if raw_path.byte_length() > 0:
+            try:
+                var safe_in = _sanitize_workspace_path(workspace_root, raw_path, allow_root_dir=False)
+                var raw_b = read_bytes(safe_in)
+                step_text = String(unsafe_from_utf8=raw_b)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        if step_text.byte_length() == 0:
+            return (True, True, '{"ok":false,"error":"cad.import_step requires step_path or step_text"}')
+        var imp = import_brep_assembly_step(step_text, z_up_input=z_up_in)
+        ref asm = imp[1]
+        ref res = imp[2]
+        var total_vol = Float64(0.0)
+        var spawned_n = 0
+        for si in range(len(res.solids)):
+            total_vol += Float64(brep_measure(res.solids[si]).volume)
+            if spawn_ents and res.ok:
+                var s_mesh = brep_to_mesh(res.solids[si])
+                var s_name = res.solids[si].name if res.solids[si].name.byte_length() > 0 else ("StepSolid_" + String(si))
+                var eid = studio.spawn_entity(
+                    name=s_name,
+                    position=Vec3(Float32(0.0), Float32(0.0), Float32(0.0)),
+                    collider_half_extents=Vec3(Float32(0.5), Float32(0.5), Float32(0.5)),
+                    base_color=Vec3(0.68, 0.72, 0.78),
+                    roughness=Float32(0.45),
+                    metallic=Float32(0.65),
+                    mesh_id=0,
+                    record_undo=True,
+                )
+                if eid >= 0:
+                    spawned_n += 1
+                _ = len(s_mesh.indices)
+        var out_imp = (
+            '{"ok":' + ("true" if res.ok else "false")
+            + ',"solid_count":' + String(len(res.solids))
+            + ',"prototype_count":' + String(len(asm.solids))
+            + ',"instance_count":' + String(len(asm.instances))
+            + ',"assembly_occurrences":' + String(res.assembly_occurrences)
+            + ',"analytic_surface_count":' + String(res.analytic_surface_count)
+            + ',"analytic_circle_count":' + String(res.analytic_circle_count)
+            + ',"units_mm":' + ("true" if res.units_mm else "false")
+            + ',"total_volume_m3":' + String(total_vol)
+            + ',"spawned_entities":' + String(spawned_n)
+            + ',"error":' + json_quote(res.error) + "}"
+        )
+        return (True, not res.ok, out_imp^)
+    if tool_name == "cad.assembly_step":
+        var asm_name = doc.text(doc.object_get(args_node, "assembly_name"), "FlintAssembly") if args_node >= 0 else String("FlintAssembly")
+        var units_s = doc.text(doc.object_get(args_node, "units"), "mm") if args_node >= 0 else String("mm")
+        var up_s = doc.text(doc.object_get(args_node, "up_axis"), "Z") if args_node >= 0 else String("Z")
+        var raw_out = doc.text(doc.object_get(args_node, "out_step"), "") if args_node >= 0 else String("")
+        var spacing_m = Float32(doc.number(doc.object_get(args_node, "spacing_m"), 0.25) if args_node >= 0 else 0.25)
+        var presets_node = doc.object_get(args_node, "presets") if args_node >= 0 else -1
+        var preset_names = List[String]()
+        if presets_node >= 0 and doc.array_size(presets_node) > 0:
+            var np = min(32, doc.array_size(presets_node))
+            for pi in range(np):
+                var pn = doc.text(doc.at(presets_node, pi), "")
+                if pn.byte_length() > 0:
+                    preset_names.append(pn)
+        if len(preset_names) == 0:
+            var single_p = doc.text(doc.object_get(args_node, "preset"), "mounting_plate") if args_node >= 0 else String("mounting_plate")
+            var cnt = max(1, min(16, doc.integer(doc.object_get(args_node, "count"), 2) if args_node >= 0 else 2))
+            for _ in range(cnt):
+                preset_names.append(single_p)
+        var asm = BRepAssembly(asm_name)
+        var proto_names = List[String]()
+        var proto_indices = List[Int]()
+        for ii in range(len(preset_names)):
+            var pn = preset_names[ii]
+            var sidx = -1
+            for pi in range(len(proto_names)):
+                if proto_names[pi] == pn:
+                    sidx = proto_indices[pi]
+                    break
+            if sidx < 0:
+                sidx = asm.add_solid(cad_preset_by_name(pn))
+                proto_names.append(pn)
+                proto_indices.append(sidx)
+            var tx = Float32(ii) * spacing_m
+            _ = asm.place_instance(pn + "_" + String(ii), sidx, Vec3(tx, Float32(0.0), Float32(0.0)))
+        var cfg = StepExportConfig(
+            STEP_UNIT_M if units_s == "m" else STEP_UNIT_MM,
+            STEP_UP_Y if up_s.lower() == "y" else STEP_UP_Z,
+            asm_name,
+        )
+        var step_out = export_brep_assembly_tree_step(asm, asm_name, cfg)
+        var wrote_step = False
+        if raw_out.byte_length() > 0:
+            try:
+                var safe_out = _sanitize_workspace_path(workspace_root, raw_out, allow_root_dir=False)
+                var pdir = parent_directory(safe_out)
+                if pdir.byte_length() > 0 and pdir != ".":
+                    _ = make_dirs(pdir)
+                var sbuf = List[UInt8](step_out.as_bytes())
+                wrote_step = write_file_durable(safe_out, sbuf)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        var has_nauo = step_out.find("NEXT_ASSEMBLY_USAGE_OCCURRENCE") >= 0
+        var preview_len = min(256, step_out.byte_length())
+        var out_asm = (
+            '{"ok":' + ("true" if step_out.byte_length() > 64 else "false")
+            + ',"assembly_name":' + json_quote(asm_name)
+            + ',"prototype_count":' + String(len(asm.solids))
+            + ',"instance_count":' + String(len(asm.instances))
+            + ',"has_nauo":' + ("true" if has_nauo else "false")
+            + ',"step_bytes":' + String(step_out.byte_length())
+            + ',"wrote_step":' + ("true" if wrote_step else "false")
+            + ',"out_step":' + json_quote(raw_out)
+            + ',"step_preview":' + json_quote(String(step_out[byte=0:preview_len])) + "}"
+        )
+        return (True, False, out_asm^)
+    if tool_name == "cad.cad_to_dxf_ortho":
+        var preset_name = doc.text(doc.object_get(args_node, "preset"), "mounting_plate") if args_node >= 0 else String("mounting_plate")
+        var view_s = doc.text(doc.object_get(args_node, "view"), "front").lower() if args_node >= 0 else String("front")
+        var sec_axis = doc.text(doc.object_get(args_node, "section_axis"), "").lower() if args_node >= 0 else String("")
+        var sec_off = Float32(doc.number(doc.object_get(args_node, "section_offset"), 0.0) if args_node >= 0 else 0.0)
+        var raw_dxf = doc.text(doc.object_get(args_node, "out_dxf"), "") if args_node >= 0 else String("")
+        var raw_html = doc.text(doc.object_get(args_node, "out_html"), "") if args_node >= 0 else String("")
+        var view_dir = Vec3(0.0, 0.0, 1.0)
+        if view_s == "top":
+            view_dir = Vec3(0.0, 1.0, 0.0)
+        elif view_s == "right":
+            view_dir = Vec3(1.0, 0.0, 0.0)
+        elif view_s == "iso":
+            view_dir = Vec3(0.57735, 0.57735, 0.57735)
+        var sec_plane = Vec3(0.0, 0.0, 0.0)
+        if sec_axis == "x":
+            sec_plane = Vec3(1.0, 0.0, 0.0)
+        elif sec_axis == "y":
+            sec_plane = Vec3(0.0, 1.0, 0.0)
+        elif sec_axis == "z":
+            sec_plane = Vec3(0.0, 0.0, 1.0)
+
+        var solid = cad_preset_by_name(preset_name)
+        var smesh = brep_to_mesh(solid)
+        var cp = CadPart(solid.name, solid.name, "steel", False)
+        cp.edges = extract_hard_edges(smesh, Float32(25.0))
+        cp.mesh = smesh^
+        var parts = List[CadPart](capacity=1)
+        parts.append(cp^)
+        var dxf_doc = cad_kit_to_dxf_ortho(parts, view_dir, sec_plane, sec_off, solid.name + "_" + view_s)
+        var dxf_txt = export_dxf(dxf_doc)
+        var outline_n = 0
+        var hidden_n = 0
+        var section_n = 0
+        for ei in range(len(dxf_doc.entities)):
+            ref lay = dxf_doc.entities[ei].layer
+            if lay == "OUTLINE":
+                outline_n += 1
+            elif lay == "HIDDEN":
+                hidden_n += 1
+            elif lay == "SECTION":
+                section_n += 1
+        var wrote_dxf = False
+        var wrote_html = False
+        if raw_dxf.byte_length() > 0:
+            try:
+                var safe_d = _sanitize_workspace_path(workspace_root, raw_dxf, allow_root_dir=False)
+                var pdir = parent_directory(safe_d)
+                if pdir.byte_length() > 0 and pdir != ".":
+                    _ = make_dirs(pdir)
+                var dbuf = List[UInt8](dxf_txt.as_bytes())
+                wrote_dxf = write_file_durable(safe_d, dbuf)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        if raw_html.byte_length() > 0:
+            try:
+                var safe_h = _sanitize_workspace_path(workspace_root, raw_html, allow_root_dir=False)
+                var pdir = parent_directory(safe_h)
+                if pdir.byte_length() > 0 and pdir != ".":
+                    _ = make_dirs(pdir)
+                var htxt = export_dxf_viewer_html(dxf_doc)
+                var hbuf = List[UInt8](htxt.as_bytes())
+                wrote_html = write_file_durable(safe_h, hbuf)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
+        var out_o = (
+            '{"ok":true,"preset":' + json_quote(solid.name)
+            + ',"view":' + json_quote(view_s)
+            + ',"entity_count":' + String(len(dxf_doc.entities))
+            + ',"outline_count":' + String(outline_n)
+            + ',"hidden_count":' + String(hidden_n)
+            + ',"section_count":' + String(section_n)
+            + ',"dxf_bytes":' + String(dxf_txt.byte_length())
+            + ',"wrote_dxf":' + ("true" if wrote_dxf else "false")
+            + ',"wrote_html":' + ("true" if wrote_html else "false") + "}"
+        )
+        return (True, False, out_o^)
     if tool_name == "anim.rig_pipe_eval":
         var script = doc.text(doc.object_get(args_node, "script"), "chain 4 0.4 | ik_sdls 0.8 0.5 0.1")
         var sheet_mode = doc.text(doc.object_get(args_node, "contact_sheet_mode"), "")

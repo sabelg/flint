@@ -5657,7 +5657,7 @@ struct Mp4StreamWriter(Movable):
         audio_sample_rate: Int = 44100,
         chunk_frames: Int = 15,
         qp: Int = 26,
-        faststart: Bool = False,
+        faststart: Bool = True,
         fragmented: Bool = False,
     ):
         self.path = path
@@ -6087,7 +6087,7 @@ def write_mp4_avc1_streaming(
     chunk_frames: Int = 15,
     keyframe_interval: Int = 30,
     qp: Int = 26,
-    faststart: Bool = False,
+    faststart: Bool = True,
     fragmented: Bool = False,
 ) -> Tuple[Bool, Int]:
     """Streams ARGB video frames and interleaved predictive ALAC audio chunks directly to disk with O(chunk) RAM."""

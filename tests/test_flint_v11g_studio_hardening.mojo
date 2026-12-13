@@ -13,12 +13,16 @@ Covers live `FlintStudioState` integration across Tasks 1–4:
   - `#075`: `FlintStudioState.sync_brush_sdf_zero_readback_slots` registration hook.
   - `#028`: `FlintStudioState.publish_window_cursor_and_ime` forwarding from generic `UiContext`.
 """
+from std.collections import List
 from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
 from flint.app.window_plugin import WindowStateResource
-from flint.core.math import Vec3
+from flint.assets.server import AssetServer
+from flint.core.jobs import JobPool
+from flint.core.math import Quat, Vec3
 from flint.net.coop_oplog import EDLT_OP_PATCH_COMPONENT, OP_CAP_ALL
 from flint.platform.input import InputState
+from flint.platform.os import remove_file, write_bytes
 from flint.platform.text_input_v3 import TI3_CONTENT_PURPOSE_NUMBER
 from flint.platform.wayland import CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT
 from flint.procedural.world_recipe import (
@@ -27,9 +31,13 @@ from flint.procedural.world_recipe import (
     WorldRecipeGraph,
 )
 from flint.render.plugin import PointLightComponent
+from flint.render.aaa_renderer import FlintAaaVulkanRenderer
+from flint.scene.transform_hierarchy import LocalTransform
 from flint.studio.agent_critic import AgentCritic, GATE_STATUS_UNRENDERED
 from flint.studio.audio_deck_panel import AudioDeckPanelState
+from flint.studio.code_drawer import CodeDrawer
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
+from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
 from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
 from flint.studio.studio_app import FlintStudioState, StudioStyleComponent
 from flint.studio.studio_mcp_handlers import McpServerV2
@@ -38,7 +46,7 @@ from flint.studio.studio_ui_panels import (
     apply_world_recipe_eval_to_studio,
     sync_graph_inspector_entity_shader_ir,
 )
-from flint.studio.studio_undo import StudioCoopBridge
+from flint.studio.studio_undo import StudioCoopBridge, establish_coop_noise_pfs_pair
 from flint.studio.viewport_controller import (
     MAX_VIEWPORT_PANES,
     PaneRenderTarget,
@@ -209,8 +217,197 @@ def test_task3_and_task4_studio_integrations() raises:
     assert_equal(wr_opt2.value()[unsafe_offset=0].text_input_content_purpose, TI3_CONTENT_PURPOSE_NUMBER)
 
 
+def test_v12g_per_pane_coop_acp_kimodo_ide_mcp() raises:
+    # 1. #100: Secondary pane isolation saves/restores main-viewport TSR/temporal state + records scissor
+    var ctrl = StudioViewportController()
+    var gpu = FlintAaaVulkanRenderer()
+    gpu.commit_image_history = True
+    gpu.image_history_valid = True
+    gpu.tsr4_history_valid = True
+    gpu.tsr4_parity = 1
+    gpu.has_prev_vp = True
+    gpu.frame_index = 42
+    gpu.tsr_history_weight = Float32(0.85)
+    var iso = ctrl.begin_secondary_pane_isolation(1, gpu, 320, 180)
+    assert_false(gpu.commit_image_history, "secondary pane must disable main TSR history commit")
+    assert_false(gpu.image_history_valid)
+    assert_false(gpu.tsr4_history_valid)
+    assert_false(gpu.has_prev_vp)
+    assert_equal(ctrl.pane_targets[1].scissor_w, 320)
+    assert_equal(ctrl.pane_targets[1].scissor_h, 180)
+    ctrl.end_secondary_pane_isolation(iso, gpu)
+    assert_true(gpu.commit_image_history, "end_secondary_pane_isolation must restore main TSR state")
+    assert_true(gpu.image_history_valid)
+    assert_true(gpu.tsr4_history_valid)
+    assert_equal(gpu.tsr4_parity, 1)
+    assert_true(gpu.has_prev_vp)
+    assert_equal(gpu.frame_index, 42)
+    assert_true(abs(gpu.tsr_history_weight - Float32(0.85)) < Float32(1e-4))
+    assert_equal(ctrl.isolated_pane_renders, 1)
+
+    # 2. #054: Persistent lazy-loaded KimodoWorker reused across repeated generations
+    var studio_k = FlintStudioState()
+    _ = studio_k.run_kimodo_generation("walk forward smoothly", 30, UInt32(7), "/tmp/nonexistent_kimodo_v12g")
+    assert_true(Bool(studio_k._kimodo_worker))
+    assert_equal(studio_k._kimodo_worker_loads, 1)
+    _ = studio_k.run_kimodo_generation("sprint forward", 30, UInt32(9), "/tmp/nonexistent_kimodo_v12g")
+    assert_equal(studio_k._kimodo_worker_loads, 1, "repeated Kimodo prompts must reuse persistent worker")
+
+    # 3. #101: Noise-PFS authenticated coop frames + tamper/replay rejection + generic binary BCMP + real undo stack
+    var s_a = FlintStudioState()
+    var s_b = FlintStudioState()
+    s_a.coop_bridge = StudioCoopBridge(UInt16(1))
+    s_b.coop_bridge = StudioCoopBridge(UInt16(2))
+    var priv_a = List[UInt8](length=32, fill=UInt8(0x11))
+    var priv_b = List[UInt8](length=32, fill=UInt8(0x22))
+    assert_true(establish_coop_noise_pfs_pair(s_a.coop_bridge, s_b.coop_bridge, priv_a, priv_b))
+    assert_true(s_a.coop_bridge.noise_pfs_enabled and s_b.coop_bridge.noise_pfs_enabled)
+    var ea = s_a.spawn_entity("SyncedCrate", Vec3(0.0, 0.0, 0.0))
+    var eb = s_b.spawn_entity("SyncedCrate", Vec3(0.0, 0.0, 0.0))
+    var ed = s_a.editor_id_of(ea)
+    var eha = s_a.resolve_entity(ea)
+    var ehb = s_b.resolve_entity(eb)
+    s_a.coop_bridge.bind_entity(eha, ed)
+    s_b.coop_bridge.bind_entity(ehb, ed)
+    var lt_before = LocalTransform(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0))
+    var lt_after = LocalTransform(Vec3(3.5, 1.25, -2.0), Quat(), Vec3(1.0, 1.0, 1.0))
+    var b_rec = s_a.coop_bridge.record_binary_component_patch[LocalTransform](
+        eha, lt_before, lt_after, UInt64(2000), s_a.undo_stack
+    )
+    assert_true(b_rec)
+    var enc_batches = s_a.coop_bridge.drain_outbound_batches()
+    assert_equal(len(enc_batches), 1)
+    # Envelope magic must be "FNCP" (Noise-PFS AEAD, not cleartext EDLT)
+    assert_true(len(enc_batches[0]) > 28 and enc_batches[0][0] == UInt8(ord("F")) and enc_batches[0][1] == UInt8(ord("N")))
+    # Tampered packet must be rejected
+    var tampered = enc_batches[0].copy()
+    tampered[len(tampered) - 1] ^= UInt8(0xFF)
+    assert_equal(s_b.coop_bridge.ingest_remote_batch(s_b.app.world, tampered, UInt64(2001)), 0)
+    assert_true(s_b.coop_bridge.noise_auth_rejected >= 1)
+    # Valid packet decrypts, authenticates, and drains into LocalTransform
+    assert_true(s_b.coop_bridge.ingest_remote_batch(s_b.app.world, enc_batches[0], UInt64(2002)) >= 1)
+    assert_equal(s_b.coop_bridge.drain_binary_component_applies[LocalTransform](s_b.app.world), 1)
+    var got_lt = s_b.app.world.get[LocalTransform](ehb)
+    assert_true(abs(got_lt.translation.x - Float32(3.5)) < Float32(1e-3))
+    # Replay of same encrypted packet must be rejected by ReplayWindow64
+    var rej_before = s_b.coop_bridge.noise_auth_rejected
+    assert_equal(s_b.coop_bridge.ingest_remote_batch(s_b.app.world, enc_batches[0], UInt64(2003)), 0)
+    assert_true(s_b.coop_bridge.noise_auth_rejected > rej_before)
+    # Retired dummy_tx: broadcast_tweak_coop tracks undo_stack properly and coalesces
+    var u0 = len(s_a.undo_stack)
+    s_a.broadcast_tweak_coop("sun_gain", Float32(1.5))
+    assert_equal(len(s_a.undo_stack), u0 + 1)
+    s_a.broadcast_tweak_coop("sun_gain", Float32(2.0))
+    assert_equal(len(s_a.undo_stack), u0 + 1, "consecutive tweaks for same key must coalesce on undo_stack")
+
+    # 4. #063: Variable step counts (4/8/12/16) & auto-inferred triplet/16th grids in AudioDeckStepGridCache
+    var grid = AudioDeckStepGridCache()
+    assert_equal(grid.num_steps, 8)
+    grid.cycle_num_steps()
+    assert_equal(grid.num_steps, 12)
+    grid.cycle_num_steps()
+    assert_equal(grid.num_steps, 16)
+    grid.cycle_num_steps()
+    assert_equal(grid.num_steps, 4)
+    grid.auto_steps = True
+    assert_true(grid.sync_from_cycles_code('d1 $ s "bd sn hh*4" # gain 0.85'))
+    assert_equal(grid.num_steps, 12, "auto_steps must resolve 3-division + *4 pattern to 12 steps")
+
+    # 5. #103: Deferred CodeTab._commit_tab_edit (text_dirty/symbols_dirty) + shared IDE_TERM_CELL_W
+    assert_true(abs(IDE_TERM_CELL_W - Float32(7.2)) < Float32(1e-3))
+    assert_equal(ide_terminal_cols(Float32(736.0)), 100)
+    var tmp_src = "build/test_v12g_ide_dirty.mojo"
+    var init_src = List[UInt8]("def hello():\n    pass\n".as_bytes())
+    assert_true(write_bytes(tmp_src, init_src))
+    var cd = CodeDrawer()
+    var tidx = cd.open_file(tmp_src, 1)
+    assert_true(tidx >= 0)
+    assert_false(cd.tabs[tidx].text_dirty)
+    assert_true(cd.insert_text_at_cursor("# edit "))
+    assert_true(cd.tabs[tidx].text_dirty, "_commit_tab_edit must defer O(N) _join_lines")
+    assert_true(cd.tabs[tidx].symbols_dirty, "_commit_tab_edit must defer index_mojo_source")
+    assert_true(cd.save_tab(tidx))
+    assert_false(cd.tabs[tidx].text_dirty, "save_tab must flush deferred text join")
+    _ = remove_file(tmp_src)
+
+    # 6. #090: Providing web preview pixels exits GATE_STATUS_UNRENDERED
+    var studio_w = FlintStudioState()
+    var web_px = List[UInt32](length=32 * 32, fill=UInt32(0xFF4080C0))
+    studio_w.set_web_preview_pixels(web_px, 32, 32)
+    _ = studio_w.run_live_critic_check(auto_rollback=False)
+    var ac_w = studio_w.app.resources.get_ptr[AgentCritic]()
+    assert_true(Bool(ac_w))
+    assert_true(
+        ac_w.value()[unsafe_offset=0].last_verdict.web_status != GATE_STATUS_UNRENDERED,
+        "live critic must evaluate web preview when rendered pixels exist",
+    )
+
+    # 7. #017, #073, #074, #079, #089: MCP tools/list, CAD/Render tool calls, world.build_recipe & director.step
+    var studio_m = FlintStudioState()
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2()
+    mcp.initialized = True
+    var list_resp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}', studio_m, assets, pool
+    )
+    assert_true(list_resp.find("render.unrender_fit") >= 0)
+    assert_true(list_resp.find("render.certify_asset") >= 0)
+    assert_true(list_resp.find("cad.import_step") >= 0)
+    assert_true(list_resp.find("cad.assembly_step") >= 0)
+    assert_true(list_resp.find("cad.cad_to_dxf_ortho") >= 0)
+
+    var r_fit = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"render.unrender_fit","arguments":{"preset":"sphere","width":24,"height":24,"iters":2}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_fit.find('\\"ok\\":true') >= 0 or r_fit.find('"ok":true') >= 0)
+
+    var r_cert = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"render.certify_asset","arguments":{"preset":"box","nbv_budget":4}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_cert.find('\\"ok\\":true') >= 0 or r_cert.find('"ok":true') >= 0)
+
+    var r_asm = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"cad.assembly_step","arguments":{"preset":"mounting_plate","count":2,"out_step":"build/test_v12g_asm.step"}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_asm.find('\\"ok\\":true') >= 0 or r_asm.find('"ok":true') >= 0)
+
+    var r_imp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"cad.import_step","arguments":{"step_path":"build/test_v12g_asm.step","spawn":false}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_imp.find('\\"ok\\":true') >= 0 or r_imp.find('"ok":true') >= 0)
+    _ = remove_file("build/test_v12g_asm.step")
+
+    var r_dxf = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"cad.cad_to_dxf_ortho","arguments":{"preset":"mounting_plate","view":"front"}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_dxf.find('\\"ok\\":true') >= 0 or r_dxf.find('"ok":true') >= 0)
+
+    # #079: world.build_recipe lifts 64-instance cap, wires settlement dep, preserves UVs
+    var r_wr = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"world.build_recipe","arguments":{"biome":"temperate","ecology_max_plants":96,"grid_size":24,"spawn":true}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_wr.find('\\"ok\\":true') >= 0 or r_wr.find('"ok":true') >= 0)
+    assert_true(r_wr.find("ecology_uvs_preserved") >= 0)
+
+    # #089: director.step dispatch_ready fans out across single acp_pool
+    var r_dir = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"director.step","arguments":{"action":"dispatch_ready","max_parallel":2}}}',
+        studio_m, assets, pool,
+    )
+    assert_true(r_dir.find("dispatched_count") >= 0)
+    studio_m.agent_runtime.stop_all_pooled_slots()
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
     test_task3_and_task4_studio_integrations()
-    print("PASS: test_flint_v11g_studio_hardening (3/3)")
+    test_v12g_per_pane_coop_acp_kimodo_ide_mcp()
+    print("PASS: test_flint_v11g_studio_hardening (4/4)")

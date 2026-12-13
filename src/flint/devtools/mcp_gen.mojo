@@ -15,6 +15,7 @@ panel. Paths go through `sanitize_output_path`; model folders come from the argu
 """
 from std.atomic import Atomic
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from std.os import getenv
 from std.time import perf_counter_ns
 from flint.assets.json import JsonDocument
@@ -195,18 +196,22 @@ struct GenToolState(Movable):
         return n
 
     def start_job(mut self, var w: GenJobWork, show: Bool) -> Int:
-        """Starts `w` on a 64 MiB-stack pthread; -1 when the thread cannot start."""
+        """Starts `w` on a 64 MiB-stack pthread (Linux) or inline fallback (non-Linux); -1 on failure."""
         var holder = List[GenJobWork]()
         holder.append(w^)
-        var attribute_words = List[UInt64](length=8, fill=0)  # pthread_attr_t: 56 bytes
-        var attributes = Int(attribute_words.unsafe_ptr())
-        _ = external_call["pthread_attr_init", Int32](attributes)
-        _ = external_call["pthread_attr_setstacksize", Int32](attributes, UInt64(64 * 1024 * 1024))
         var handle = UInt64(0)
         var arg = Int(holder.unsafe_ptr())
-        var rc = external_call["pthread_create", Int32](Pointer(to=handle), attributes, _gen_thread, arg)
-        _ = external_call["pthread_attr_destroy", Int32](attributes)
-        _ = len(attribute_words)
+        var rc = Int32(0)
+        comptime if CompilationTarget.is_linux():
+            var attribute_words = List[UInt64](length=8, fill=0)  # pthread_attr_t: 56 bytes
+            var attributes = Int(attribute_words.unsafe_ptr())
+            _ = external_call["pthread_attr_init", Int32](attributes)
+            _ = external_call["pthread_attr_setstacksize", Int32](attributes, UInt64(64 * 1024 * 1024))
+            rc = external_call["pthread_create", Int32](Pointer(to=handle), attributes, _gen_thread, arg)
+            _ = external_call["pthread_attr_destroy", Int32](attributes)
+            _ = len(attribute_words)
+        else:
+            _ = _gen_thread(arg)
         if rc != 0:
             return -1
         var id = self.next_job_id
@@ -237,7 +242,9 @@ struct GenToolState(Movable):
                 self._commit(i, k, studio)
                 self.committed[i] = k + 1
             if self.jobs[i][0].get(_W_DONE) != 0 and self.committed[i] >= self.jobs[i][0].get(_W_PUBLISHED):
-                _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
+                comptime if CompilationTarget.is_linux():
+                    if self.job_threads[i] != UInt64(0):
+                        _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
                 self.joined[i] = True
 
     def _commit(mut self, i: Int, k: Int, mut studio: FlintStudioState):
@@ -301,7 +308,9 @@ struct GenToolState(Movable):
         for i in range(len(self.jobs)):
             if not self.joined[i]:
                 self.jobs[i][0].put(_W_CANCEL, 1)
-                _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
+                comptime if CompilationTarget.is_linux():
+                    if self.job_threads[i] != UInt64(0):
+                        _ = external_call["pthread_join", Int32](self.job_threads[i], Int(0))
                 self.joined[i] = True
 
 

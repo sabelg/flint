@@ -486,7 +486,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
     )
     assert_false(auth_qa[0], "QA Playtester role must be denied ecs.despawn_entity even with valid HMAC")
     assert_true(auth_qa[1].find("not permitted") >= 0 or auth_qa[1].find("role") >= 0 or auth_qa[1].find("domain") >= 0)
-    studio.agent_runtime.acp.stop()
+    studio.agent_runtime.stop_all_pooled_slots()
 
 
 def test_memory_ttl_bm25_and_critic_diff_loop() raises:

@@ -687,7 +687,7 @@ def test_untrusted_toml_agent_and_no_shell_exec() raises:
     var aid = bus.create_session(ROLE_GAMEPLAY_CODER, "trust-check")
     var toasts = ToastManager()
     assert_equal(rt.submit_prompt(bus, aid, ROLE_GAMEPLAY_CODER, "hello", toasts, 0.0), -1)
-    assert_false(rt.acp.active(), "untrusted agent must never spawn a process")
+    assert_false(rt.primary_acp_active(), "untrusted agent must never spawn a process")
 
     # 4. Explicit trust_project_agent() persists to trusted_agents.cfg and activates the command.
     var safe_toml = _bytes('[agent]\ncommand = "/bin/true --project-agent"\n')

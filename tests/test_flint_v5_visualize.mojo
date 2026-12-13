@@ -30,12 +30,15 @@ from flint.procedural.cad_kit import (
     cad_spur_gear,
     cad_token_rgb,
 )
-from flint.platform.os import read_bytes, remove_file
+from flint.platform.os import read_bytes, remove_file, write_bytes
 from flint.studio.exploded_view import (
+    ExplodedRenderConfig,
     brep_to_exploded_assembly,
     build_electric_motor_assembly,
     exploded_assembly_to_deck,
     export_exploded_view_html,
+    flscn_scene_to_exploded_assembly,
+    render_exploded_view,
     scene_or_glb_to_explainer_deck,
 )
 from flint.studio.explainer import (
@@ -306,6 +309,67 @@ def test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut() raises:
     _ = remove_file(out_glb_html)
 
 
+def test_v12g_exploded_bitmap_font_and_flscn_rotation() raises:
+    # 1. #105: CPU render_exploded_view stamps real 5x7 glyph strokes inside callout badges
+    var motor = build_electric_motor_assembly()
+    var cfg = ExplodedRenderConfig(
+        480, 320, Float32(0.8), Float32(0.25), Float32(999.0), Float32(28.0), Float32(-18.0), True
+    )
+    var rendered = render_exploded_view(motor, cfg)
+    var pixels = rendered[0].copy()
+    var callouts = rendered[1].copy()
+    assert_true(len(callouts) >= 2, "must emit callout badges")
+    # Check inside callout[0]'s text region (right of the colored swatch) for dark text ink pixels
+    var c0 = callouts[0].copy()
+    var ink_px = 0
+    for py in range(max(0, c0.label_y + 2), min(cfg.height, c0.label_y + c0.label_h - 2)):
+        for px in range(max(0, c0.label_x + 12), min(cfg.width, c0.label_x + c0.label_w - 2)):
+            var argb = pixels[py * cfg.width + px]
+            var r = Int((argb >> 16) & 255)
+            var g = Int((argb >> 8) & 255)
+            var b = Int(argb & 255)
+            if r < 90 and g < 90 and b < 90:
+                ink_px += 1
+    assert_true(ink_px >= 12, "callout badge must contain stamped 5x7 glyph text ink pixels")
+
+    # 2. #105: flscn_scene_to_exploded_assembly must apply entity rotation quaternion (90 deg around Z)
+    var flscn_path = "build/test_v12g_rot.flscn"
+    var rot_json = (
+        '{"entities":['
+        + '{"name":"BarNoRot","position":[0,0,0],"rotation":[0,0,0,1],"scale":[4,1,1]},'
+        + '{"name":"BarRotZ90","position":[0,0,0],"rotation":[0,0,0.70710678,0.70710678],"scale":[4,1,1]}'
+        + "]}"
+    )
+    var rb = List[UInt8](rot_json.as_bytes())
+    assert_true(write_bytes(flscn_path, rb))
+    var asm = flscn_scene_to_exploded_assembly(flscn_path, "RotTest")
+    _ = remove_file(flscn_path)
+    assert_equal(len(asm.parts), 2)
+    # BarNoRot has extent along X (~4) and Y (~1); BarRotZ90 has extent along X (~1) and Y (~4)!
+    var p0 = asm.parts[0].mesh.copy()
+    var p1 = asm.parts[1].mesh.copy()
+    var p0_min_x = Float32(1.0e9)
+    var p0_max_x = Float32(-1.0e9)
+    var p0_min_y = Float32(1.0e9)
+    var p0_max_y = Float32(-1.0e9)
+    for i in range(0, len(p0.positions), 3):
+        p0_min_x = min(p0_min_x, p0.positions[i])
+        p0_max_x = max(p0_max_x, p0.positions[i])
+        p0_min_y = min(p0_min_y, p0.positions[i + 1])
+        p0_max_y = max(p0_max_y, p0.positions[i + 1])
+    var p1_min_x = Float32(1.0e9)
+    var p1_max_x = Float32(-1.0e9)
+    var p1_min_y = Float32(1.0e9)
+    var p1_max_y = Float32(-1.0e9)
+    for i in range(0, len(p1.positions), 3):
+        p1_min_x = min(p1_min_x, p1.positions[i])
+        p1_max_x = max(p1_max_x, p1.positions[i])
+        p1_min_y = min(p1_min_y, p1.positions[i + 1])
+        p1_max_y = max(p1_max_y, p1.positions[i + 1])
+    assert_true((p0_max_x - p0_min_x) > Float32(3.0) and (p0_max_y - p0_min_y) < Float32(1.5))
+    assert_true((p1_max_y - p1_min_y) > Float32(3.0) and (p1_max_x - p1_min_x) < Float32(1.5))
+
+
 def main() raises:
     test_cad_kit_primitives_color_lock_and_hard_edges()
     print("  [PASS] test_cad_kit_primitives_color_lock_and_hard_edges")
@@ -319,4 +383,6 @@ def main() raises:
     print("  [PASS] test_sim_expr_ast_live_kinematics_and_3d_exploded_view")
     test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut()
     print("  [PASS] test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut")
-    print("ALL 6 VISUALIZE CAD & EXPLAINER TESTS PASSED")
+    test_v12g_exploded_bitmap_font_and_flscn_rotation()
+    print("  [PASS] test_v12g_exploded_bitmap_font_and_flscn_rotation")
+    print("ALL 7 VISUALIZE CAD & EXPLAINER TESTS PASSED")

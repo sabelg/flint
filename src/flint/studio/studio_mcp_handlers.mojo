@@ -1928,6 +1928,8 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "render.trigger_post_fx"
             or tool_name == "render.set_atmosphere"
             or tool_name == "render.set_stylized_post"
+            or tool_name == "render.unrender_fit"
+            or tool_name == "render.certify_asset"
             or tool_name == "shader.compile_and_hotswap"
             or tool_name == "scene.set_mood"
             or tool_name == "material.assign"
@@ -1953,6 +1955,9 @@ struct McpServerV2(Movable, McpTransportHandler):
             or tool_name == "procedural.study_bake_and_qa"
             or tool_name == "studio.build_explainer_and_qa"
             or tool_name == "cad.build_and_export_step"
+            or tool_name == "cad.import_step"
+            or tool_name == "cad.assembly_step"
+            or tool_name == "cad.cad_to_dxf_ortho"
             or tool_name == "anim.rig_pipe_eval"
             or tool_name == "ai.verify_and_arena_env"
             or tool_name == "mesh.analyze_and_repair"
@@ -5453,7 +5458,7 @@ struct McpServerV2(Movable, McpTransportHandler):
 
     @no_inline
     def _tool_director_step(
-        self,
+        mut self,
         doc: JsonDocument,
         args_node: Int,
         mut studio: FlintStudioState,
@@ -5473,11 +5478,71 @@ struct McpServerV2(Movable, McpTransportHandler):
         if trust_opt >= 0:
             graph.workspace_trusted = doc.boolean(trust_opt, graph.workspace_trusted)
 
+        if action == "dispatch_ready":
+            # Concurrent multi-stage dispatch across `acp_pool` under synced HMAC/SO_PEERCRED MCP auth (`#089`)
+            var ready = graph.ready_stages()
+            var dispatched_ids = List[Int]()
+            for ri in range(len(ready)):
+                var sid = ready[ri]
+                if studio.dispatch_director_stage(sid):
+                    dispatched_ids.append(sid)
+            var synced_auth = self.sync_director_auth_sessions(studio)
+            var ids_json = String("[")
+            for di in range(len(dispatched_ids)):
+                if di > 0:
+                    ids_json += ","
+                ids_json += String(dispatched_ids[di])
+            ids_json += "]"
+            var d_after = studio.app.resources.get_ptr[DirectorGraph]()
+            var g_json_r = d_after.value()[unsafe_offset=0].to_json() if d_after else String("{}")
+            return (
+                False,
+                '{"ok":true,"ready_count":'
+                + String(len(ready))
+                + ',"dispatched_count":'
+                + String(len(dispatched_ids))
+                + ',"dispatched_stages":'
+                + ids_json
+                + ',"pool_size":'
+                + String(studio.agent_runtime.pool_size())
+                + ',"auth_sessions_synced":'
+                + String(synced_auth)
+                + ',"director":'
+                + g_json_r
+                + "}",
+            )
+
         if action == "begin":
+            var dispatch_acp = doc.boolean(doc.object_get(args_node, "dispatch_acp"), False) if args_node >= 0 else False
+            if dispatch_acp and studio.agent_runtime.agent_configured():
+                var ok_disp = studio.dispatch_director_stage(stage_id)
+                var synced_auth = self.sync_director_auth_sessions(studio)
+                var d_after = studio.app.resources.get_ptr[DirectorGraph]()
+                var g_json_d = d_after.value()[unsafe_offset=0].to_json() if d_after else String("{}")
+                var cp_d = d_after.value()[unsafe_offset=0].stage_checkpoint(stage_id) if d_after else (UInt64(0), 0)
+                return (
+                    not ok_disp,
+                    '{"ok":'
+                    + ("true" if ok_disp else "false")
+                    + ',"session_id":'
+                    + json_quote(studio.agent_runtime.last_auth_session_id)
+                    + ',"checkpoint_tx_id":'
+                    + String(cp_d[0])
+                    + ',"checkpoint_step_id":'
+                    + String(cp_d[1])
+                    + ',"acp_dispatched":'
+                    + ("true" if ok_disp else "false")
+                    + ',"pool_size":'
+                    + String(studio.agent_runtime.pool_size())
+                    + ',"auth_sessions_synced":'
+                    + String(synced_auth)
+                    + ',"director":'
+                    + g_json_d
+                    + "}",
+                )
             var cp = studio._capture_director_checkpoint("Director stage " + String(stage_id))
             var tx_id = cp[0]
             var step_id = cp[1]
-            var dispatch_acp = doc.boolean(doc.object_get(args_node, "dispatch_acp"), False) if args_node >= 0 else False
             var d_opt_b = studio.app.resources.get_ptr_mut[DirectorGraph]()
             if not d_opt_b:
                 return (True, '{"ok":false,"error":"director graph unavailable"}')
@@ -5486,18 +5551,10 @@ struct McpServerV2(Movable, McpTransportHandler):
             if not r[0]:
                 return (True, '{"ok":false,"error":' + json_quote(r[1]) + ',"director":' + g_beg.to_json() + "}")
             var stage_role = g_beg.stage_role(stage_id)
-            var stage_prompt = g_beg.stage_prompt(stage_id)
             var g_json_beg = g_beg.to_json()
             studio.agent_runtime.switch_role(stage_role)
             studio.agent_runtime.active_director_stage = stage_id
-            var acp_dispatched = False
-            if dispatch_acp and studio.agent_runtime.agent_configured():
-                var aid = studio.agent_runtime._ensure_role_session(studio.agent_bus, stage_role)
-                var full_p = studio.compose_agent_prompt(stage_prompt, False)
-                var rc = studio.agent_runtime.submit_prompt(
-                    studio.agent_bus, aid, stage_role, full_p, studio.toast_mgr, Float64(studio.ui_time_sec), queue_if_busy=True
-                )
-                acp_dispatched = rc >= 0
+            var synced_auth = self.sync_director_auth_sessions(studio)
             return (
                 False,
                 '{"ok":true,"session_id":'
@@ -5506,8 +5563,9 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + String(tx_id)
                 + ',"checkpoint_step_id":'
                 + String(step_id)
-                + ',"acp_dispatched":'
-                + ("true" if acp_dispatched else "false")
+                + ',"acp_dispatched":false'
+                + ',"auth_sessions_synced":'
+                + String(synced_auth)
                 + ',"director":'
                 + g_json_beg
                 + "}",
@@ -6299,19 +6357,22 @@ struct McpServerV2(Movable, McpTransportHandler):
         _ = graph.set_param(t_id, "height_scale", max(Float32(0.5), amp_m), 0.5, 64.0)
         _ = graph.set_param(t_id, "erosion_droplets", Float32(rain_drops), 0.0, 5000.0)
 
-        if do_ecology:
-            var eco_deps = List[Int](capacity=1)
-            eco_deps.append(t_id)
-            _ = graph.add_ecology_node("ecology", biome_name, eco_gens, eco_max, seed + 17, eco_deps)
-
+        var w_id = -1
         if wfc_nx > 0 and wfc_nz > 0:
             graph.wfc_tileset = WfcTileSet.settlement_preset()
             var deps = List[Int]()
             deps.append(t_id)
-            var w_id = graph.add_node("settlement", RECIPE_OP_WFC_SETTLEMENT, seed, deps)
+            w_id = graph.add_node("settlement", RECIPE_OP_WFC_SETTLEMENT, seed, deps)
             _ = graph.set_param(w_id, "nx", Float32(wfc_nx), 1.0, 8.0)
             _ = graph.set_param(w_id, "ny", Float32(2.0), 1.0, 4.0)
             _ = graph.set_param(w_id, "nz", Float32(wfc_nz), 1.0, 8.0)
+
+        if do_ecology:
+            var eco_deps = List[Int](capacity=2)
+            eco_deps.append(t_id)
+            if w_id >= 0:
+                eco_deps.append(w_id)
+            _ = graph.add_ecology_node("ecology", biome_name, eco_gens, eco_max, seed + 17, eco_deps)
 
         var out = graph.evaluate()
         var terrain_eid = -1
@@ -6321,6 +6382,9 @@ struct McpServerV2(Movable, McpTransportHandler):
         var eco_plants = len(out.ecology_result.plants)
         var eco_batches = len(out.ecology_batches.batches)
         var eco_entities_spawned = 0
+        var eco_instances_placed = 0
+        var eco_textures_uploaded = 0
+        var eco_uvs_preserved = 0
         if spawn_ents:
             var rend_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
             if terrain_tris > 0:
@@ -6357,7 +6421,66 @@ struct McpServerV2(Movable, McpTransportHandler):
                     mesh_id=w_mid,
                     record_undo=True,
                 )
-            # Materialize `out.ecology_batches` into live Studio mesh & impostor batch entities
+
+            # Upload SpeciesAssetCache bark + sprig textures once when renderer is live (`#079`)
+            var bark_albedo_slot = -1
+            var bark_normal_slot = -1
+            var sprig_oak_slot = -1
+            var sprig_conifer_slot = -1
+            var sprig_palm_slot = -1
+            var r_tex = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+            if r_tex and out.ecology_batches.cache.atlases_baked:
+                ref cache = out.ecology_batches.cache
+                if len(cache.bark_rgba_256) >= 256 * 256:
+                    var b_bytes = List[UInt8](capacity=256 * 256 * 4)
+                    for pi in range(256 * 256):
+                        var c = cache.bark_rgba_256[pi]
+                        b_bytes.append(UInt8((c >> 16) & 255))
+                        b_bytes.append(UInt8((c >> 8) & 255))
+                        b_bytes.append(UInt8(c & 255))
+                        b_bytes.append(UInt8((c >> 24) & 255))
+                    bark_albedo_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(b_bytes, 256, 256)
+                    if bark_albedo_slot >= 0:
+                        eco_textures_uploaded += 1
+                if len(cache.bark_normals_256) >= 256 * 256:
+                    bark_normal_slot = r_tex.value()[unsafe_offset=0].upload_bc5_normal_texture(cache.bark_normals_256, 256, 256)
+                    if bark_normal_slot >= 0:
+                        eco_textures_uploaded += 1
+                if len(cache.oak_sprig_rgba_512) >= 512 * 512:
+                    var s_bytes = List[UInt8](capacity=512 * 512 * 4)
+                    for pi in range(512 * 512):
+                        var c = cache.oak_sprig_rgba_512[pi]
+                        s_bytes.append(UInt8((c >> 16) & 255))
+                        s_bytes.append(UInt8((c >> 8) & 255))
+                        s_bytes.append(UInt8(c & 255))
+                        s_bytes.append(UInt8((c >> 24) & 255))
+                    sprig_oak_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(s_bytes, 512, 512)
+                    if sprig_oak_slot >= 0:
+                        eco_textures_uploaded += 1
+                if len(cache.conifer_sprig_rgba_512) >= 512 * 512:
+                    var s_bytes = List[UInt8](capacity=512 * 512 * 4)
+                    for pi in range(512 * 512):
+                        var c = cache.conifer_sprig_rgba_512[pi]
+                        s_bytes.append(UInt8((c >> 16) & 255))
+                        s_bytes.append(UInt8((c >> 8) & 255))
+                        s_bytes.append(UInt8(c & 255))
+                        s_bytes.append(UInt8((c >> 24) & 255))
+                    sprig_conifer_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(s_bytes, 512, 512)
+                    if sprig_conifer_slot >= 0:
+                        eco_textures_uploaded += 1
+                if len(cache.palm_sprig_rgba_512) >= 512 * 512:
+                    var s_bytes = List[UInt8](capacity=512 * 512 * 4)
+                    for pi in range(512 * 512):
+                        var c = cache.palm_sprig_rgba_512[pi]
+                        s_bytes.append(UInt8((c >> 16) & 255))
+                        s_bytes.append(UInt8((c >> 8) & 255))
+                        s_bytes.append(UInt8(c & 255))
+                        s_bytes.append(UInt8((c >> 24) & 255))
+                    sprig_palm_slot = r_tex.value()[unsafe_offset=0].upload_rgba8_texture(s_bytes, 512, 512)
+                    if sprig_palm_slot >= 0:
+                        eco_textures_uploaded += 1
+
+            # Materialize ALL `out.ecology_batches` instances (64-instance cap lifted, UVs/colors & impostor textures preserved!)
             for bi in range(eco_batches):
                 ref batch = out.ecology_batches.batches[bi]
                 if len(batch.instances) == 0 or batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets):
@@ -6368,12 +6491,17 @@ struct McpServerV2(Movable, McpTransportHandler):
                 if is_impostor:
                     var rad = max(Float32(0.6), asset.impostor_radius)
                     var c = asset.impostor_center
-                    # Crossed billboard quad card for far-LOD impostor batch
                     var pts = [
                         Vec3(-rad, c.y - rad, 0.0), Vec3(rad, c.y - rad, 0.0),
                         Vec3(rad, c.y + rad, 0.0), Vec3(-rad, c.y + rad, 0.0),
                         Vec3(0.0, c.y - rad, -rad), Vec3(0.0, c.y - rad, rad),
                         Vec3(0.0, c.y + rad, rad), Vec3(0.0, c.y + rad, -rad),
+                    ]
+                    var uvs = [
+                        Float32(0.0), Float32(1.0), Float32(1.0), Float32(1.0),
+                        Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0),
+                        Float32(0.0), Float32(1.0), Float32(1.0), Float32(1.0),
+                        Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0),
                     ]
                     for pi in range(8):
                         proto.positions.append(pts[pi].x)
@@ -6382,6 +6510,12 @@ struct McpServerV2(Movable, McpTransportHandler):
                         proto.normals.append(Float32(0.0))
                         proto.normals.append(Float32(1.0))
                         proto.normals.append(Float32(0.0))
+                        proto.texcoords.append(uvs[pi * 2])
+                        proto.texcoords.append(uvs[pi * 2 + 1])
+                        proto.colors.append(UInt8(255))
+                        proto.colors.append(UInt8(255))
+                        proto.colors.append(UInt8(255))
+                        proto.colors.append(UInt8(255))
                     var qidx = [0, 1, 2, 0, 2, 3, 4, 5, 6, 4, 6, 7]
                     for qi in range(12):
                         proto.indices.append(qidx[qi])
@@ -6395,60 +6529,106 @@ struct McpServerV2(Movable, McpTransportHandler):
                         proto = proc_merge(parts)
                 if proto.triangle_count() <= 0:
                     continue
-                var batch_mesh = NativeMesh()
-                var v_off = 0
+
+                var imp_tex_slot = -1
+                var r_imp = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+                if is_impostor and r_imp and asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
+                    var idim = asset.impostor_dim
+                    var ibytes = List[UInt8](capacity=idim * idim * 4)
+                    for pi in range(idim * idim):
+                        var c = asset.impostor_rgba[pi]
+                        ibytes.append(UInt8((c >> 16) & 255))
+                        ibytes.append(UInt8((c >> 8) & 255))
+                        ibytes.append(UInt8(c & 255))
+                        ibytes.append(UInt8((c >> 24) & 255))
+                    imp_tex_slot = r_imp.value()[unsafe_offset=0].upload_rgba8_texture(ibytes, idim, idim)
+                    if imp_tex_slot >= 0:
+                        eco_textures_uploaded += 1
+
                 var nv = len(proto.positions) // 3
-                var max_inst = min(len(batch.instances), 64)
-                var sum_pos = Vec3()
-                for ii in range(max_inst):
-                    ref inst = batch.instances[ii]
-                    var cy = cos(inst.yaw_rad)
-                    var sy = sin(inst.yaw_rad)
-                    var sc = max(Float32(0.2), inst.scale)
-                    sum_pos = sum_pos + Vec3(inst.x, inst.y, inst.z)
-                    for vi in range(nv):
-                        var lx = proto.positions[vi * 3 + 0] * sc
-                        var ly = proto.positions[vi * 3 + 1] * sc
-                        var lz = proto.positions[vi * 3 + 2] * sc
-                        batch_mesh.positions.append(inst.x + lx * cy - lz * sy)
-                        batch_mesh.positions.append(inst.y + ly)
-                        batch_mesh.positions.append(inst.z + lx * sy + lz * cy)
-                        if len(proto.normals) == nv * 3:
-                            var nx = proto.normals[vi * 3 + 0]
-                            var ny = proto.normals[vi * 3 + 1]
-                            var nz = proto.normals[vi * 3 + 2]
-                            batch_mesh.normals.append(nx * cy - nz * sy)
-                            batch_mesh.normals.append(ny)
-                            batch_mesh.normals.append(nx * sy + nz * cy)
-                        else:
-                            batch_mesh.normals.append(Float32(0.0))
-                            batch_mesh.normals.append(Float32(1.0))
-                            batch_mesh.normals.append(Float32(0.0))
-                    for ti in range(len(proto.indices)):
-                        batch_mesh.indices.append(proto.indices[ti] + v_off)
-                    v_off += nv
-                var e_col = Vec3(0.22, 0.48, 0.24) if not is_impostor else Vec3(0.28, 0.44, 0.26)
-                var e_mid = 0
-                var r_eco = studio.app.resources.get_ptr_mut[ScalableRenderer]()
-                if r_eco:
-                    var emat_id = r_eco.value()[unsafe_offset=0].register_material(
-                        MaterialAsset(base_color=e_col, roughness=0.86, metallic=0.0)
+                var has_uvs = len(proto.texcoords) == nv * 2
+                var has_cols = len(proto.colors) == nv * 4
+                var total_inst = len(batch.instances)
+                var chunk_inst = max(1, 200000 // max(1, nv))
+                var chunk_idx = 0
+                var start_i = 0
+                while start_i < total_inst:
+                    var end_i = min(total_inst, start_i + chunk_inst)
+                    var batch_mesh = NativeMesh()
+                    var v_off = 0
+                    for ii in range(start_i, end_i):
+                        ref inst = batch.instances[ii]
+                        var cy = cos(inst.yaw_rad)
+                        var sy = sin(inst.yaw_rad)
+                        var sc = max(Float32(0.2), inst.scale)
+                        for vi in range(nv):
+                            var lx = proto.positions[vi * 3 + 0] * sc
+                            var ly = proto.positions[vi * 3 + 1] * sc
+                            var lz = proto.positions[vi * 3 + 2] * sc
+                            batch_mesh.positions.append(inst.x + lx * cy - lz * sy)
+                            batch_mesh.positions.append(inst.y + ly)
+                            batch_mesh.positions.append(inst.z + lx * sy + lz * cy)
+                            if len(proto.normals) == nv * 3:
+                                var nx = proto.normals[vi * 3 + 0]
+                                var ny = proto.normals[vi * 3 + 1]
+                                var nz = proto.normals[vi * 3 + 2]
+                                batch_mesh.normals.append(nx * cy - nz * sy)
+                                batch_mesh.normals.append(ny)
+                                batch_mesh.normals.append(nx * sy + nz * cy)
+                            else:
+                                batch_mesh.normals.append(Float32(0.0))
+                                batch_mesh.normals.append(Float32(1.0))
+                                batch_mesh.normals.append(Float32(0.0))
+                            if has_uvs:
+                                batch_mesh.texcoords.append(proto.texcoords[vi * 2 + 0])
+                                batch_mesh.texcoords.append(proto.texcoords[vi * 2 + 1])
+                            if has_cols:
+                                batch_mesh.colors.append(proto.colors[vi * 4 + 0])
+                                batch_mesh.colors.append(proto.colors[vi * 4 + 1])
+                                batch_mesh.colors.append(proto.colors[vi * 4 + 2])
+                                batch_mesh.colors.append(proto.colors[vi * 4 + 3])
+                        for ti in range(len(proto.indices)):
+                            batch_mesh.indices.append(proto.indices[ti] + v_off)
+                        v_off += nv
+                        eco_instances_placed += 1
+                    if len(batch_mesh.texcoords) > 0:
+                        eco_uvs_preserved += len(batch_mesh.texcoords) // 2
+                    var e_col = Vec3(0.22, 0.48, 0.24) if not is_impostor else Vec3(0.28, 0.44, 0.26)
+                    var e_mid = 0
+                    var r_eco = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+                    if r_eco:
+                        var ma = MaterialAsset(base_color=e_col, roughness=0.86, metallic=0.0)
+                        if is_impostor and imp_tex_slot >= 0:
+                            ma.set_albedo_slot(imp_tex_slot)
+                        elif not is_impostor:
+                            var sprig_slot = (
+                                sprig_conifer_slot if asset.foliage_style == 1
+                                else (sprig_palm_slot if asset.foliage_style == 2 else sprig_oak_slot)
+                            )
+                            if sprig_slot >= 0:
+                                ma.set_albedo_slot(sprig_slot)
+                            elif bark_albedo_slot >= 0:
+                                ma.set_albedo_slot(bark_albedo_slot)
+                            if bark_normal_slot >= 0:
+                                ma.set_normal_slot(bark_normal_slot)
+                        var emat_id = r_eco.value()[unsafe_offset=0].register_material(ma)
+                        e_mid = r_eco.value()[unsafe_offset=0].register_mesh(batch_mesh, emat_id, build_lods=False)
+                    var tag = "Impostor" if is_impostor else "Mesh"
+                    var suffix = ("_C" + String(chunk_idx)) if chunk_idx > 0 else String("")
+                    var eeid = studio.spawn_entity(
+                        name="WorldRecipe_Ecology_" + tag + "_B" + String(bi) + suffix,
+                        position=Vec3(0.0, 0.0, 0.0),
+                        collider_half_extents=Vec3(Float32(1.0), Float32(1.5), Float32(1.0)),
+                        base_color=e_col,
+                        roughness=Float32(0.86),
+                        metallic=Float32(0.0),
+                        mesh_id=e_mid,
+                        record_undo=True,
                     )
-                    e_mid = r_eco.value()[unsafe_offset=0].register_mesh(batch_mesh, emat_id, build_lods=False)
-                var tag = "Impostor" if is_impostor else "Mesh"
-                var eeid = studio.spawn_entity(
-                    name="WorldRecipe_Ecology_" + tag + "_B" + String(bi),
-                    position=Vec3(0.0, 0.0, 0.0),
-                    collider_half_extents=Vec3(Float32(1.0), Float32(1.5), Float32(1.0)),
-                    base_color=e_col,
-                    roughness=Float32(0.86),
-                    metallic=Float32(0.0),
-                    mesh_id=e_mid,
-                    record_undo=True,
-                )
-                if eeid >= 0:
-                    eco_entities_spawned += 1
-                _ = sum_pos
+                    if eeid >= 0:
+                        eco_entities_spawned += 1
+                    start_i = end_i
+                    chunk_idx += 1
             studio.invalidate_capture_cache()
 
         # Sync live WorldRecipeGraph + RecipeCache HIT/MISS badges into PANEL_GRAPH_INSPECTOR
@@ -6476,6 +6656,14 @@ struct McpServerV2(Movable, McpTransportHandler):
             + String(eco_batches)
             + ',"ecology_entities_spawned":'
             + String(eco_entities_spawned)
+            + ',"ecology_instances_placed":'
+            + String(eco_instances_placed)
+            + ',"ecology_textures_uploaded":'
+            + String(eco_textures_uploaded)
+            + ',"ecology_uvs_preserved":'
+            + String(eco_uvs_preserved)
+            + ',"settlement_wired_into_ecology":'
+            + ("true" if (do_ecology and w_id >= 0) else "false")
             + ',"terrain_entity_id":'
             + String(terrain_eid)
             + ',"wfc_entity_id":'
@@ -7980,6 +8168,11 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"gym.control","description":"Drives the live 64-arena PANEL_FLINTGYM RL training deck (status, step, pause, resume, live reward weights, and 1-click .safetensors policy export).","inputSchema":{"type":"object","properties":{"action":{"type":"string"},"iterations":{"type":"integer"},"num_arenas":{"type":"integer"},"pose_track":{"type":"number"},"velocity_track":{"type":"number"},"energy_penalty":{"type":"number"},"upright_bonus":{"type":"number"},"amp_style":{"type":"number"},"export_path":{"type":"string"}}}}'
     extra += ',{"name":"assets.process_mesh","description":"Runs the geometry kit on every mesh of a GLB inside workspace_root: stats, QEM lod (ratio), meshlets, xatlas-style UV unwrap, or isotropic remesh; writes output_glb_path and returns before/after numbers.","inputSchema":{"type":"object","required":["input_glb_path","op"],"properties":{"input_glb_path":{"type":"string"},"op":{"type":"string"},"output_glb_path":{"type":"string"},"ratio":{"type":"number"},"target_vertices":{"type":"integer"},"resolution":{"type":"integer"},"padding":{"type":"integer"}}}}'
     extra += ',{"name":"assets.semantic_search","description":"SigLIP 2 text-to-image search over the PNG and GLB files under assets_dir (GLBs rendered to thumbnails); embeddings are cached in cache_path and only new or changed files are embedded.","inputSchema":{"type":"object","required":["query"],"properties":{"query":{"type":"string"},"assets_dir":{"type":"string"},"k":{"type":"integer"},"model_dir":{"type":"string"},"cache_path":{"type":"string"},"update_index":{"type":"boolean"},"use_gpu":{"type":"boolean"}}}}'
+    extra += ',{"name":"render.unrender_fit","description":"Closed-loop SPSA + NNLS inverse-rendering solver fitting 6-DoF perspective camera, PBR albedo/roughness/metallic, and 4-basis light weights against a reference PNG or synthetic target.","inputSchema":{"type":"object","properties":{"image_path":{"type":"string"},"glb_path":{"type":"string"},"mesh_preset":{"type":"string"},"width":{"type":"integer"},"height":{"type":"integer"},"iters":{"type":"integer"},"perspective_6dof":{"type":"boolean"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"}}}}'
+    extra += ',{"name":"render.certify_asset","description":"Certifies a 3D mesh or workspace GLB for watertight manifold topology, polyhedral volume, resting stability, and Next-Best-View (NBV) surface coverage.","inputSchema":{"type":"object","properties":{"glb_path":{"type":"string"},"preset":{"type":"string"},"name":{"type":"string"},"nbv_budget":{"type":"integer"},"min_coverage":{"type":"number"}}}}'
+    extra += ',{"name":"cad.import_step","description":"Imports an ISO 10303-21 STEP AP214 solid or instanced assembly (from step_path or step_text) into analytic BRepSolid/BRepAssembly bodies and optionally spawns entities.","inputSchema":{"type":"object","properties":{"step_path":{"type":"string"},"step_text":{"type":"string"},"z_up_input":{"type":"boolean"},"spawn":{"type":"boolean"}}}}'
+    extra += ',{"name":"cad.assembly_step","description":"Builds an instanced BRepAssembly sharing prototype solids with NEXT_ASSEMBLY_USAGE_OCCURRENCE transforms and exports ISO 10303-21 STEP AP214.","inputSchema":{"type":"object","properties":{"assembly_name":{"type":"string"},"presets":{"type":"array"},"preset":{"type":"string"},"count":{"type":"integer"},"spacing_m":{"type":"number"},"units":{"type":"string"},"up_axis":{"type":"string"},"out_step":{"type":"string"}}}}'
+    extra += ',{"name":"cad.cad_to_dxf_ortho","description":"Projects 3D CAD B-Rep solids into layered orthographic DXF drawings with 2D triangle hidden-line removal (OUTLINE/HIDDEN/SECTION) and optional HTML viewer export.","inputSchema":{"type":"object","properties":{"preset":{"type":"string"},"view":{"type":"string"},"section_axis":{"type":"string"},"section_offset":{"type":"number"},"out_dxf":{"type":"string"},"out_html":{"type":"string"}}}}'
     extra += anim_tools_list_json()
     extra += gen_tools_list_json()
     if structured:

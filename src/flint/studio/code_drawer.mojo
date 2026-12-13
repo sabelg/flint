@@ -413,6 +413,18 @@ struct LspClient(Movable):
         )
         self.outbound_queue.append(lsp_frame_jsonrpc(body))
 
+    def send_did_save(mut self, path: String, text: String):
+        """Queues `textDocument/didSave` notification with saved document text."""
+        var uri = _path_to_file_uri(path)
+        var body = (
+            '{"jsonrpc":"2.0","method":"textDocument/didSave","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + '},"text":'
+            + json_quote(text)
+            + "}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+
     def send_completion(mut self, path: String, line_0based: Int, col_0based: Int) -> Int:
         """Queues `textDocument/completion` request at 0-based `(line, character)`."""
         var rid = self._alloc_id("textDocument/completion")
@@ -624,6 +636,10 @@ struct CodeTab(Copyable, Movable):
     var spans: List[List[HighlightSpan]]
     var line_states: List[Int]
     """End-of-line lexer state per line (`STATE_*`) for O(1) incremental re-lexing."""
+    var text_dirty: Bool
+    """True when `lines` was edited incrementally and `text` join has been deferred."""
+    var symbols_dirty: Bool
+    """True when `symbols` outline re-index has been deferred until save/LSP/diff/search."""
     var diff_dirty: Bool
     var incremental_relex_lines: Int
     var symbols: List[SymbolEntry]
@@ -660,6 +676,8 @@ struct CodeTab(Copyable, Movable):
         self.lines = _split_lines(text)
         self.spans = List[List[HighlightSpan]]()
         self.line_states = List[Int]()
+        self.text_dirty = False
+        self.symbols_dirty = False
         self.diff_dirty = False
         self.incremental_relex_lines = 0
         self.symbols = index_mojo_source(text, path) if self.lang == LANG_MOJO else List[SymbolEntry]()
@@ -684,7 +702,43 @@ struct CodeTab(Copyable, Movable):
         self.diff_new_spans = List[List[HighlightSpan]]()
         self.diff_spans_valid = False
 
+    def current_text(self) -> String:
+        """Returns up-to-date text without mutating caches when `text_dirty` is set."""
+        if not self.text_dirty:
+            return self.text
+        var out = String("")
+        for i in range(len(self.lines)):
+            if i > 0:
+                out += "\n"
+            out += self.lines[i]
+        return out^
+
+    def ensure_text_fresh(mut self) -> String:
+        """Materializes `self.text` from `self.lines` only when `text_dirty` is set."""
+        if self.text_dirty:
+            var out = String("")
+            for i in range(len(self.lines)):
+                if i > 0:
+                    out += "\n"
+                out += self.lines[i]
+            self.text = out^
+            self.text_dirty = False
+        return self.text
+
+    def ensure_symbols_fresh(mut self):
+        """Re-indexes Mojo symbols lazily when `symbols_dirty` is set."""
+        if not self.symbols_dirty:
+            return
+        _ = self.ensure_text_fresh()
+        if self.lang == LANG_MOJO:
+            self.symbols = index_mojo_source(self.text, self.path)
+        else:
+            self.symbols.clear()
+        self.symbols_dirty = False
+
     def rebuild_caches(mut self, hl: MojoHighlighter):
+        if self.text_dirty:
+            _ = self.ensure_text_fresh()
         self.lines = _split_lines(self.text)
         self.spans.clear()
         self.line_states.clear()
@@ -699,6 +753,8 @@ struct CodeTab(Copyable, Movable):
             self.symbols = index_mojo_source(self.text, self.path)
         else:
             self.symbols.clear()
+        self.text_dirty = False
+        self.symbols_dirty = False
         if not self.has_proposal:
             self.diff_doc = DiffDocument(self.path, self.base_text, self.text)
         self.diff_dirty = False
@@ -765,6 +821,8 @@ struct CodeTab(Copyable, Movable):
         """Highlights both diff sides as whole files so multi-line strings, comments and
         Markdown fences keep their state across diff rows."""
         if self.diff_dirty and not self.has_proposal:
+            _ = self.ensure_text_fresh()
+            self.ensure_symbols_fresh()
             self.diff_doc = DiffDocument(self.path, self.base_text, self.text)
             self.diff_dirty = False
             self.diff_spans_valid = False
@@ -963,7 +1021,7 @@ struct CodeDrawer(Movable):
         if should_snap:
             if len(self.tabs[idx].undo_texts) >= 128:
                 _ = self.tabs[idx].undo_texts.pop(0)
-            self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+            self.tabs[idx].undo_texts.append(self.tabs[idx].ensure_text_fresh())
             self._last_undo_snap_at = now
             self._last_undo_snap_tab = idx
             self._last_undo_snap_kind = edit_kind
@@ -978,7 +1036,9 @@ struct CodeDrawer(Movable):
         var now = now_sec if now_sec >= 0.0 else get_time()
         if not force and (now - self._pending_did_change_at) < self.did_change_debounce_sec:
             return False
-        self.lsp.send_did_change(self.tabs[tid].path, self.tabs[tid].text)
+        var fresh = self.tabs[tid].ensure_text_fresh()
+        self.tabs[tid].ensure_symbols_fresh()
+        self.lsp.send_did_change(self.tabs[tid].path, fresh)
         self._pending_did_change_tab = -1
         return True
 
@@ -987,11 +1047,13 @@ struct CodeDrawer(Movable):
             return
         if self._pending_did_change_tab >= 0 and self._pending_did_change_tab != idx:
             _ = self.flush_pending_did_change(force=True)
-        self.tabs[idx].text = self._join_lines(self.tabs[idx].lines)
         self.tabs[idx].dirty = True
+        self.tabs[idx].text_dirty = True
+        self.tabs[idx].symbols_dirty = True
         if edited_line >= 0:
             _ = self.tabs[idx].update_incremental_from_line(edited_line, self.highlighter)
         else:
+            _ = self.tabs[idx].ensure_text_fresh()
             self.tabs[idx].rebuild_caches(self.highlighter)
         self._pending_did_change_tab = idx
         self._pending_did_change_at = get_time()
@@ -1096,8 +1158,9 @@ struct CodeDrawer(Movable):
         var idx = self.active_tab
         if len(self.tabs[idx].undo_texts) == 0:
             return False
-        self.tabs[idx].redo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].redo_texts.append(self.tabs[idx].ensure_text_fresh())
         self.tabs[idx].text = self.tabs[idx].undo_texts.pop()
+        self.tabs[idx].text_dirty = False
         self.tabs[idx].dirty = (self.tabs[idx].text != self.tabs[idx].base_text)
         self.tabs[idx].rebuild_caches(self.highlighter)
         self._pending_did_change_tab = -1
@@ -1112,8 +1175,9 @@ struct CodeDrawer(Movable):
         var idx = self.active_tab
         if len(self.tabs[idx].redo_texts) == 0:
             return False
-        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].undo_texts.append(self.tabs[idx].ensure_text_fresh())
         self.tabs[idx].text = self.tabs[idx].redo_texts.pop()
+        self.tabs[idx].text_dirty = False
         self.tabs[idx].dirty = (self.tabs[idx].text != self.tabs[idx].base_text)
         self.tabs[idx].rebuild_caches(self.highlighter)
         self._pending_did_change_tab = -1
@@ -1126,7 +1190,8 @@ struct CodeDrawer(Movable):
         var rid = self.lsp.send_initialize(root_path)
         for i in range(len(self.tabs)):
             var lang_id = "mojo" if self.tabs[i].lang == LANG_MOJO else "plaintext"
-            self.lsp.send_did_open(self.tabs[i].path, self.tabs[i].text, lang_id)
+            var fresh = self.tabs[i].ensure_text_fresh()
+            self.lsp.send_did_open(self.tabs[i].path, fresh, lang_id)
         return rid
 
     def lsp_feed_bytes(mut self, data: List[UInt8]) -> Int:
@@ -1412,7 +1477,7 @@ struct CodeDrawer(Movable):
         var last = self.tabs[idx].lines[e_l]
         var c0 = max(0, min(first.byte_length(), rng[1]))
         var c1 = max(0, min(last.byte_length(), rng[3]))
-        self.tabs[idx].undo_texts.append(self.tabs[idx].text)
+        self.tabs[idx].undo_texts.append(self.tabs[idx].ensure_text_fresh())
         self.tabs[idx].redo_texts.clear()
         var merged = String(first[byte=0:c0]) + String(last[byte=c1 : last.byte_length()])
         var new_lines = List[String](capacity=len(self.tabs[idx].lines) - (e_l - s_l))
@@ -1488,23 +1553,25 @@ struct CodeDrawer(Movable):
             tab.rebuild_caches(self.highlighter)
             self.tabs.append(tab^)
             idx = len(self.tabs) - 1
-        elif self.tabs[idx].text == text and not force:
+        elif self.tabs[idx].current_text() == text and not force:
             pass  # Same buffer: keep its base text, dirty flag and caches.
         elif self.tabs[idx].dirty and not force:
             self.tabs[idx].disk_conflict = True
             self.tabs[idx].disk_pending_text = text
         else:
             self.tabs[idx].text = text
+            self.tabs[idx].text_dirty = False
             if base_text.byte_length() > 0:
                 self.tabs[idx].base_text = base_text
             self.tabs[idx].dirty = dirty
             self.tabs[idx].disk_conflict = False
             self.tabs[idx].rebuild_caches(self.highlighter)
+        var fresh_open = self.tabs[idx].ensure_text_fresh()
         if self.tabs[idx].lang == LANG_MOJO:
-            self.symbols.index_source(path, self.tabs[idx].text)
+            self.symbols.index_source(path, fresh_open)
         if self.lsp_stdin_fd >= 0 or self.lsp.initialized:
             var lang_id = "mojo" if self.tabs[idx].lang == LANG_MOJO else "plaintext"
-            self.lsp.send_did_open(self.tabs[idx].path, self.tabs[idx].text, lang_id)
+            self.lsp.send_did_open(self.tabs[idx].path, fresh_open, lang_id)
         self.active_tab = idx
         self.jump_to_line(focus_line_1based)
         return idx
@@ -1537,13 +1604,14 @@ struct CodeDrawer(Movable):
             return -1
         if idx >= 0:
             # A tab opened from memory under this path becomes disk-backed.
-            var same = self.tabs[idx].text == text
+            var same = self.tabs[idx].current_text() == text
             self._record_disk(idx, path, text, st[0], st[1])
             if not same and self.tabs[idx].dirty:
                 self.tabs[idx].disk_conflict = True
                 self.tabs[idx].disk_pending_text = text
             elif not same:
                 self.tabs[idx].text = text
+                self.tabs[idx].text_dirty = False
                 self.tabs[idx].base_text = text
                 self.tabs[idx].rebuild_caches(self.highlighter)
             self.active_tab = idx
@@ -1574,11 +1642,11 @@ struct CodeDrawer(Movable):
             return String("")
         if self.tabs[i].has_proposal:
             return self.tabs[i].diff_doc.materialized_text(accept_pending)
-        return self.tabs[i].text
+        return self.tabs[i].current_text()
 
     def tab_text(self, path: String) -> String:
         var i = self.find_tab(path)
-        return self.tabs[i].text if i >= 0 else String("")
+        return self.tabs[i].current_text() if i >= 0 else String("")
 
     def _save_target(self, idx: Int) -> String:
         if self.tabs[idx].disk_path.byte_length() > 0:
@@ -1589,7 +1657,8 @@ struct CodeDrawer(Movable):
 
     def save_tab(mut self, idx: Int = -1, force: Bool = False) -> Bool:
         """Durably writes the tab buffer to its file (`write_file_durable`: temp + fsync +
-        rename). Refuses (unless `force`) while the file changed on disk under unsaved edits."""
+        rename). Refuses (unless `force`) while the file changed on disk under unsaved edits.
+        Flushes deferred text/symbol caches and emits `textDocument/didSave` to the LSP."""
         var i = self._resolve_idx(idx)
         if not self._valid(i):
             self.last_error = "no tab to save"
@@ -1601,23 +1670,28 @@ struct CodeDrawer(Movable):
         if self.tabs[i].disk_conflict and not force:
             self.last_error = self.tabs[i].title + " changed on disk: reload or keep your version first"
             return False
+        var saved_text = self.tabs[i].ensure_text_fresh()
         var write_to = target
         if is_symlink(target):
             var rp = real_path(target)
             if rp[0]:
                 write_to = rp[1]
-        var data = List[UInt8](self.tabs[i].text.as_bytes())
+        var data = List[UInt8](saved_text.as_bytes())
         if not write_file_durable(write_to, data):
             self.last_error = "could not write " + target
             return False
         var st = file_stamp(target)
-        var saved_text = self.tabs[i].text
         self._record_disk(i, target, saved_text, st[0], st[1])
-        self.tabs[i].base_text = self.tabs[i].text
+        self.tabs[i].base_text = saved_text
         self.tabs[i].dirty = False
         self.tabs[i].disk_conflict = False
         self.tabs[i].disk_pending_text = ""
         self.tabs[i].rebuild_caches(self.highlighter)
+        if self.tabs[i].lang == LANG_MOJO:
+            self.symbols.index_source(self.tabs[i].path, saved_text)
+        if self._pending_did_change_tab == i:
+            _ = self.flush_pending_did_change(force=True)
+        self.lsp.send_did_save(self.tabs[i].path, saved_text)
         self.last_error = ""
         return True
 
@@ -1647,6 +1721,7 @@ struct CodeDrawer(Movable):
         else:
             return False
         self.tabs[i].text = text
+        self.tabs[i].text_dirty = False
         self.tabs[i].base_text = text
         self.tabs[i].dirty = False
         self.tabs[i].has_proposal = False
@@ -1689,7 +1764,9 @@ struct CodeDrawer(Movable):
             if h == self.tabs[i].disk_hash:
                 continue  # touched, same content
             self.tabs[i].disk_hash = h
-            if text == self.tabs[i].text:
+            if text == self.tabs[i].current_text():
+                self.tabs[i].text = text
+                self.tabs[i].text_dirty = False
                 self.tabs[i].base_text = text
                 self.tabs[i].dirty = False
                 self.tabs[i].disk_conflict = False
@@ -1699,6 +1776,7 @@ struct CodeDrawer(Movable):
                 self.tabs[i].disk_pending_text = text
             else:
                 self.tabs[i].text = text
+                self.tabs[i].text_dirty = False
                 self.tabs[i].base_text = text
                 self.tabs[i].rebuild_caches(self.highlighter)
                 self.tabs[i].cursor_line = min(self.tabs[i].cursor_line, max(0, len(self.tabs[i].lines) - 1))
@@ -1801,6 +1879,7 @@ struct CodeDrawer(Movable):
         )
         if ok and self.tabs[self.active_tab].diff_doc.pending_count() == 0:
             self.tabs[self.active_tab].text = self.tabs[self.active_tab].diff_doc.materialized_text()
+            self.tabs[self.active_tab].text_dirty = False
             self.tabs[self.active_tab].dirty = (
                 self.tabs[self.active_tab].text != self.tabs[self.active_tab].base_text
             )
@@ -1816,6 +1895,7 @@ struct CodeDrawer(Movable):
         else:
             self.tabs[self.active_tab].diff_doc.reject_all()
         self.tabs[self.active_tab].text = self.tabs[self.active_tab].diff_doc.materialized_text()
+        self.tabs[self.active_tab].text_dirty = False
         self.tabs[self.active_tab].dirty = (
             self.tabs[self.active_tab].text != self.tabs[self.active_tab].base_text
         )
