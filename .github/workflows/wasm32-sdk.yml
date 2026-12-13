@@ -108,7 +108,7 @@ jobs:
 
   verify:
     needs: [package, scene, check-producer]
-    if: ${{ !cancelled() && needs.scene.result == 'success' && (needs.package.result == 'success' || needs.check-producer.result == 'success') }}
+    if: ${{ !cancelled() && needs.scene.result == 'success' && (inputs.package_run == '' || needs.check-producer.result == 'success') }}
     strategy:
       fail-fast: false
       matrix:
