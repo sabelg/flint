@@ -68,6 +68,7 @@ from flint.platform.os import (
     open_path_fd,
     open_read,
     read_bytes,
+    real_path,
     remove_file,
     rename_file,
     write_file_durable,
@@ -615,8 +616,23 @@ def _hr_hex_encode(data: List[UInt8]) -> String:
     return String(unsafe_from_utf8=out)
 
 
-def _hr_canonical_path(path: String) -> String:
-    """Resolves `path` via POSIX `realpath(3)` to a canonical symlink-free absolute path (empty on failure)."""
+def _normalize_canon_separators(path: String) -> String:
+    """Normalizes path separators (`\\` -> `/`) for cross-OS canonical prefix comparisons."""
+    var raw = path.as_bytes()
+    var out = List[UInt8](capacity=len(raw))
+    for i in range(len(raw)):
+        var b = raw[i]
+        out.append(UInt8(47) if b == UInt8(92) else b)
+    return String(unsafe_from_utf8=out)
+
+
+def _canonicalize_path(path: String) -> String:
+    """Resolves `path` to a canonical symlink-free absolute path (empty on failure, fail-closed).
+
+    - Linux/macOS: POSIX `realpath(3)`.
+    - Windows: Win32 `GetFullPathNameW` + `GetFileAttributesW` via `flint.platform.os.real_path`,
+      with `\\` normalized to `/` for uniform root-containment checks (#025).
+    """
     if path.byte_length() == 0:
         return String()
     comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
@@ -634,24 +650,34 @@ def _hr_canonical_path(path: String) -> String:
             out.append(buf[i])
         return String(unsafe_from_utf8=out)
     else:
-        return path
+        # Windows: fail-closed Win32 GetFullPathNameW + GetFileAttributesW resolution.
+        var rp = real_path(path)
+        if not rp[0] or rp[1].byte_length() == 0:
+            return String()
+        return _normalize_canon_separators(rp[1])
+
+
+def _hr_canonical_path(path: String) -> String:
+    """Canonical path resolver delegating to `_canonicalize_path` (POSIX `realpath` / Win32 `GetFullPathNameW`)."""
+    return _canonicalize_path(path)
 
 
 def _hr_path_within_root(canon_path: String, canon_root: String) -> Bool:
     """Returns True iff canonical `canon_path` lies strictly within canonical `canon_root`."""
     if canon_path.byte_length() == 0 or canon_root.byte_length() == 0:
         return False
-    if canon_root == "/":
-        return canon_path.startswith("/")
-    var root = canon_root
+    var p = _normalize_canon_separators(canon_path)
+    var root = _normalize_canon_separators(canon_root)
+    if root == "/":
+        return p.startswith("/")
     while root.byte_length() > 1 and root.endswith("/"):
         var trimmed_root = String(root[byte=0 : root.byte_length() - 1])
         root = trimmed_root^
-    if canon_path == root:
+    if p == root:
         return True
-    if not canon_path.startswith(root):
+    if not p.startswith(root):
         return False
-    return canon_path.byte_length() > root.byte_length() and canon_path.as_bytes()[root.byte_length()] == 47
+    return p.byte_length() > root.byte_length() and p.as_bytes()[root.byte_length()] == 47
 
 
 def hot_reload_library_sha256(so_bytes: List[UInt8]) -> List[UInt8]:
@@ -708,6 +734,23 @@ struct HotReloadTrustPolicy(Copyable, Movable):
         self.trusted_roots = copy.trusted_roots.copy()
         self.require_signature = copy.require_signature
         self.ed25519_public_key_hex = copy.ed25519_public_key_hex
+
+    @staticmethod
+    def workspace_default(
+        root: String,
+        require_sig: Bool = False,
+        ed25519_public_key_hex: String = "",
+    ) -> Self:
+        """Creates a fail-closed workspace trust policy allowing plugins strictly inside `root` (#025)."""
+        var pol = Self(
+            enabled=True,
+            trusted_roots=List[String](),
+            require_signature=require_sig,
+            ed25519_public_key_hex=ed25519_public_key_hex,
+        )
+        if root.byte_length() > 0:
+            pol.add_trusted_root(root)
+        return pol^
 
     def add_trusted_root(mut self, root_dir: String):
         if root_dir.byte_length() > 0:

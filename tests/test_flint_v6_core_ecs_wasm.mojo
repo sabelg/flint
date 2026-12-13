@@ -36,9 +36,9 @@ from flint.app.engine_app import (
     STAGE_UPDATE,
     Schedule,
 )
+from flint.app import HotReloadTrustPolicy
 from flint.app.hot_reload import (
     HotReloadHost,
-    HotReloadTrustPolicy,
     hot_reload_library_sha256,
     sign_hot_reload_library,
 )
@@ -82,10 +82,13 @@ from flint.app.game_runtime import (
     add_game_plugins,
     attach_renderer_profile_timeline,
     emit_mod_ui_overlay_primitives,
+    load_cvars_cfg,
     sync_ui_context_insets,
 )
 from flint.audio.server import AudioServer
+from flint.platform.android_window import AndroidWindow
 from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
+from flint.ui.context import RectF
 from flint.ui.hud import COLORBLIND_TRITAN
 from flint.app.settings import GameSettings, QUALITY_LOW, QUALITY_ULTRA
 from flint.app.window_plugin import WindowStateResource
@@ -234,6 +237,7 @@ from flint.core.memory import (
     MEM_ASSETS,
     MEM_FRAME,
     MEM_MESH,
+    MEM_PHYSICS,
     ScratchArena,
     SlabPageAllocator,
     flint_heap_alloc_aligned,
@@ -3572,6 +3576,267 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
     print("  [PASS] (13) v12-C: zero-alloc ECS for_each1/2/3, FlintHeap Tier-2 tags+aligned+cutover, SchemaRegistry TLV, HotReloadTrustPolicy+Ed25519+O(1) ModSandboxVm handles, Frame-1 audio+HudAccessibility+SafeArea/VKB->UiContext")
 
 
+def _v13c_test_heap_deinit_tier1_release(phys_baseline: Int) raises:
+    var tmp_heap = FlintHeap(default_tag=MEM_ASSETS)
+    var a1 = tmp_heap.alloc_tagged(1024, MEM_PHYSICS)
+    assert_true(a1.ok() and a1.tier == FLINT_HEAP_TIER_SLAB and a1.tag == MEM_PHYSICS)
+    assert_equal(mem_live(MEM_PHYSICS), phys_baseline + a1.bytes)
+    assert_equal(tmp_heap.tier1_live_bytes(MEM_PHYSICS), a1.bytes)
+
+
+def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#020) Per-tag Tier-1 FlintHeap accounting across ALL 3 tiers (no default_tag leakage!)
+    _ = memory_install()
+    var assets_before = mem_live(MEM_ASSETS)
+    var mesh_before = mem_live(MEM_MESH)
+    var phys_before = mem_live(MEM_PHYSICS)
+
+    var heap = FlintHeap(default_tag=MEM_ASSETS)
+    var t1_small = heap.alloc_tagged(128, MEM_MESH)
+    var t1_med = heap.alloc_tagged(16 * 1024, MEM_MESH)
+    var t1_phys = heap.alloc_tagged(4096, MEM_PHYSICS)
+    var t2_mesh = heap.alloc_tagged(384 * 1024, MEM_MESH)
+    var t3_mesh = heap.alloc_tagged(17 * 1024 * 1024, MEM_MESH)
+
+    assert_true(t1_small.ok() and t1_small.tier == FLINT_HEAP_TIER_SLAB and t1_small.tag == MEM_MESH)
+    assert_true(t1_med.ok() and t1_med.tier == FLINT_HEAP_TIER_SLAB and t1_med.tag == MEM_MESH)
+    assert_true(t1_phys.ok() and t1_phys.tier == FLINT_HEAP_TIER_SLAB and t1_phys.tag == MEM_PHYSICS)
+    assert_true(t2_mesh.ok() and t2_mesh.tier == FLINT_HEAP_TIER_OFFSET and t2_mesh.tag == MEM_MESH)
+    assert_true(t3_mesh.ok() and t3_mesh.tier == FLINT_HEAP_TIER_LARGE and t3_mesh.tag == MEM_MESH)
+
+    # default_tag (MEM_ASSETS) must NOT be billed for Tier-1 MEM_MESH / MEM_PHYSICS allocations!
+    assert_equal(mem_live(MEM_ASSETS), assets_before)
+    var expected_t1_mesh = t1_small.bytes + t1_med.bytes
+    var expected_all_mesh = expected_t1_mesh + t2_mesh.bytes + t3_mesh.bytes
+    assert_equal(mem_live(MEM_MESH) - mesh_before, expected_all_mesh)
+    assert_equal(mem_live(MEM_PHYSICS) - phys_before, t1_phys.bytes)
+    assert_equal(heap.tier1_live_bytes(MEM_MESH), expected_t1_mesh)
+    assert_equal(heap.tier1_peak_bytes(MEM_MESH), expected_t1_mesh)
+    assert_equal(heap.tier1_allocs(MEM_MESH), 2)
+    assert_equal(heap.tier1_live_count(MEM_MESH), 2)
+    assert_equal(heap.tier1_live_bytes(MEM_PHYSICS), t1_phys.bytes)
+    assert_equal(heap.tier1_live_count(MEM_PHYSICS), 1)
+    assert_equal(heap.tag_live_bytes(MEM_MESH), expected_all_mesh)
+
+    assert_true(heap.free(t1_small.ptr))
+    assert_false(heap.free(t1_small.ptr))  # double-free cleanly rejected
+    assert_equal(heap.tier1_live_count(MEM_MESH), 1)
+    assert_equal(heap.tier1_live_bytes(MEM_MESH), t1_med.bytes)
+    assert_equal(heap.tier1_peak_bytes(MEM_MESH), expected_t1_mesh)
+    assert_true(heap.free(t1_med.ptr))
+    assert_true(heap.free(t1_phys.ptr))
+    assert_true(heap.free(t2_mesh.ptr))
+    assert_true(heap.free(t3_mesh.ptr))
+    assert_equal(mem_live(MEM_MESH), mesh_before)
+    assert_equal(mem_live(MEM_PHYSICS), phys_before)
+    assert_equal(mem_live(MEM_ASSETS), assets_before)
+    assert_equal(heap.tier1_live_bytes(MEM_MESH), 0)
+    assert_equal(heap.tier1_live_count(MEM_MESH), 0)
+    assert_equal(heap.tag_live_bytes(MEM_MESH), 0)
+    assert_equal(heap.live_bytes(), 0)
+
+    # Verify __deinit__ releases unfreed Tier-1 per-tag charges back to baseline
+    _v13c_test_heap_deinit_tier1_release(phys_before)
+    assert_equal(mem_live(MEM_PHYSICS), phys_before)
+
+    # 2. (#025) O(1) World.entity_topology_epoch + ModSandboxVm recycled free_indices sync
+    var w_topo = World()
+    assert_equal(w_topo.entity_topology_epoch, UInt64(0))
+    var tid_mh = w_topo.register_component[ModHealth]()
+    var e_a = w_topo.spawn_empty()
+    assert_equal(w_topo.entity_topology_epoch, UInt64(1))
+    var e_b = w_topo.spawn_empty()
+    assert_equal(w_topo.entity_topology_epoch, UInt64(2))
+    _ = w_topo.insert[ModHealth](e_a, ModHealth(Float32(10.0), Int32(0)))
+    _ = w_topo.insert[ModHealth](e_b, ModHealth(Float32(20.0), Int32(0)))
+
+    var ps_mh = PodComponentSchema("ModHealth", 8, 4)
+    ps_mh.component_hash = ModHealth.COMPONENT_ID
+    assert_true(ps_mh.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(ps_mh.add_field(PodFieldDesc("bonus", POD_FIELD_INT, 4, 4)))
+    var vm = ModSandboxVm(ModManifest("v13c-mod", "1.0.0", MOD_CAP_ECS_READ | MOD_CAP_ECS_WRITE, fuel_limit=100000))
+    vm.pod_schemas.append(ps_mh.copy())
+    vm.load_wasm(_build_wasm_read_f32_at_offset(0), allow_unsigned=True)
+
+    assert_equal(vm.call_export_with_world("probe", w_topo, [tid_mh]), TRAP_NONE)
+    assert_equal(vm._handle_table_full_scans, 1)
+    var ha = vm.lookup_entity_handle(e_a)
+    var hb = vm.lookup_entity_handle(e_b)
+    assert_true(ha > 0 and hb > 0 and ha != hb)
+
+    # Steady-state call with unchanged topology -> O(1) zero scan
+    assert_equal(vm.call_export_with_world("probe", w_topo, [tid_mh]), TRAP_NONE)
+    assert_equal(vm._handle_table_full_scans, 1)
+
+    # Despawn e_a and spawn e_recycled into the SAME slot (len(w_topo.entities) stays 2!)
+    var len_before_recycle = len(w_topo.entities)
+    assert_true(w_topo.despawn(e_a))
+    assert_equal(w_topo.entity_topology_epoch, UInt64(3))
+    var e_recycled = w_topo.spawn_empty()
+    assert_equal(w_topo.entity_topology_epoch, UInt64(4))
+    assert_equal(len(w_topo.entities), len_before_recycle)  # len unchanged!
+    assert_equal(e_recycled.index, e_a.index)
+    assert_true(e_recycled.generation != e_a.generation)
+    _ = w_topo.insert[ModHealth](e_recycled, ModHealth(Float32(99.0), Int32(0)))
+
+    # _sync_entity_handles MUST detect entity_topology_epoch change immediately!
+    assert_equal(vm.call_export_with_world("probe", w_topo, [tid_mh]), TRAP_NONE)
+    assert_equal(vm.lookup_entity_handle(e_a), Int32(0))          # stale e_a pruned
+    assert_true(vm.lookup_entity_handle(e_recycled) > Int32(0))   # recycled slot synced
+    assert_equal(vm.lookup_entity_handle(e_b), hb)                # surviving e_b handle preserved!
+    var scans_after_recycle = vm._handle_table_full_scans
+
+    # Next call with no topology mutation stays O(1)
+    assert_equal(vm.call_export_with_world("probe", w_topo, [tid_mh]), TRAP_NONE)
+    assert_equal(vm._handle_table_full_scans, scans_after_recycle)
+
+    # Pure tail-append spawn uses O(delta) fast path (zero full scans)
+    var e_tail = w_topo.spawn_empty()
+    assert_equal(vm.call_export_with_world("probe", w_topo, [tid_mh]), TRAP_NONE)
+    assert_equal(vm._handle_table_full_scans, scans_after_recycle)
+    assert_true(vm.lookup_entity_handle(e_tail) > Int32(0))
+
+    # 3. (#025) HotReloadTrustPolicy re-exported from flint.app + workspace_default()
+    var ws_dir = "/tmp/flint_v13c_ws_" + String(pid)
+    var out_dir = "/tmp/flint_v13c_outside_" + String(pid)
+    assert_true(make_dirs(ws_dir))
+    assert_true(make_dirs(out_dir))
+    var in_so = ws_dir + "/game_v13c.so"
+    var out_so = out_dir + "/evil_v13c.so"
+    var dummy_so = List[UInt8]()
+    for b in String("V13C_SO_BYTES").as_bytes():
+        dummy_so.append(b)
+    assert_true(write_file_durable(in_so, dummy_so, sync=False))
+    assert_true(write_file_durable(out_so, dummy_so, sync=False))
+
+    var ws_pol = HotReloadTrustPolicy.workspace_default(ws_dir, require_sig=False)
+    assert_true(ws_pol.is_enforced())
+    assert_false(ws_pol.requires_sig_check())
+    assert_true(ws_pol.verify_source_path(in_so)[0])
+    assert_false(ws_pol.verify_source_path(out_so)[0])
+
+    var ws_pol_sig = HotReloadTrustPolicy.workspace_default(ws_dir, require_sig=True)
+    assert_true(ws_pol_sig.requires_sig_check())
+    assert_false(ws_pol_sig.verify_staged_signature(in_so, in_so)[0])
+
+    var empty_ws_pol = HotReloadTrustPolicy.workspace_default("", require_sig=False)
+    assert_false(empty_ws_pol.verify_source_path(in_so)[0])  # fail-closed on empty root
+    _ = remove_file(in_so)
+    _ = remove_file(out_so)
+
+    # 4. (#026, #099) Live cvars.cfg startup BEFORE FLINT_CVARS + HUD a11y & locale forwarded onto UiContext
+    var proj_dir = "/tmp/flint_v13c_cfg_" + String(pid)
+    assert_true(make_dirs(proj_dir))
+    var cfg_path = proj_dir + "/cvars.cfg"
+    var cfg_text = String(
+        "# Flint archived cvars\n"
+        + "audio.master = 0.35\n"
+        + "ui.language = \"ja\"\n"
+        + "ui.hud_scale = 1.5\n"
+        + "ui.high_contrast = true\n"
+        + "ui.colorblind_mode = 3\n"
+        + "ui.subtitles = false\n"
+        + "ui.caption_size = 27\n"
+        + "video.vsync = false\n"
+    )
+    var cfg_bytes = List[UInt8](capacity=cfg_text.byte_length())
+    for b in cfg_text.as_bytes():
+        cfg_bytes.append(b)
+    assert_true(write_file_durable(cfg_path, cfg_bytes, sync=False))
+
+    # Set FLINT_CVARS env override: must win over cvars.cfg!
+    var env_k = String("FLINT_CVARS")
+    var env_v = String("audio.master=0.80,ui.language=fr")
+    _ = external_call["setenv", Int32](env_k.as_c_string_span(), env_v.as_c_string_span(), Int32(1))
+
+    var gapp = EngineApp(AppConfig(title="v13c-rt", headless=True, worker_threads=0))
+    gapp.insert_resource[GameUiContextResource](GameUiContextResource())
+    add_game_plugins(
+        gapp,
+        GameRuntimeConfig(title="v13c-rt", width=320, height=240, headless=True, project_root=proj_dir),
+    )
+    _ = external_call["unsetenv", Int32](env_k.as_c_string_span())
+    _ = remove_file(cfg_path)
+
+    ref cv = gapp.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    ref pst = gapp.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0]
+    assert_true(pst.cvars_cfg_loaded_count >= 7)
+    # FLINT_CVARS overrides cvars.cfg cleanly
+    assert_true(abs(cv.get_float(cv.find_handle("audio.master")) - Float32(0.80)) < Float32(1e-3))
+    assert_equal(cv.get_string(cv.find_handle("ui.language")), "fr")
+    # Remaining cvars.cfg values survived intact
+    assert_false(pst.vsync)
+    assert_true(abs(cv.get_float(cv.find_handle("ui.hud_scale")) - Float32(1.5)) < Float32(1e-3))
+    assert_true(cv.get_bool(cv.find_handle("ui.high_contrast")))
+    assert_equal(cv.get_int(cv.find_handle("ui.colorblind_mode")), COLORBLIND_TRITAN)
+    assert_false(cv.get_bool(cv.find_handle("ui.subtitles")))
+    assert_equal(cv.get_int(cv.find_handle("ui.caption_size")), 27)
+
+    # Step frame 1 so _run_cvar_runtime_sync forwards HudAccessibilityResource + applied_ui_language onto UiContext
+    gapp.step_one_frame(Float32(1.0 / 60.0))
+    ref a11y = gapp.resources.get_ptr[HudAccessibilityResource]().value()[unsafe_offset=0].config
+    ref ui_res = gapp.resources.get_ptr_mut[GameUiContextResource]().value()[unsafe_offset=0]
+    assert_equal(ui_res.ui.catalog.locale, "fr")
+    assert_equal(ui_res.applied_locale, "fr")
+    assert_false(ui_res.hud_accessibility.subtitles_enabled)
+    assert_true(ui_res.hud_accessibility.high_contrast)
+    assert_equal(ui_res.hud_accessibility.colorblind_mode, COLORBLIND_TRITAN)
+    assert_equal(ui_res.ui.studio_theme.id, "okabe")
+    assert_equal(ui_res.ui.theme.text_primary, a11y.text_primary())
+    assert_equal(ui_res.ui.theme.border, a11y.panel_border())
+    # text_scale = 27/18 = 1.5, hud_scale = 1.5 => effective_text_scale = 2.25 => ui.theme.font_size = 18 * 2.25 = 40.5
+    assert_true(abs(ui_res.ui.theme.font_size - Float32(40.5)) < Float32(0.1))
+    assert_true(abs(ui_res.ui.theme.row_height - Float32(45.0)) < Float32(0.1))
+
+    # Runtime ui.language change propagates via ui.set_locale(...) on next frame
+    _ = cv.set_string(cv.find_handle("ui.language"), "es")
+    gapp.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(gapp.resources.get_ptr[GameUiContextResource]().value()[unsafe_offset=0].ui.catalog.locale, "es")
+
+    # Also verify standalone load_cvars_cfg helper handles nonexistent paths cleanly
+    assert_equal(load_cvars_cfg(cv, "/tmp/nonexistent_v13c_cvars_99999.cfg"), 0)
+
+    # 5. (#032) Bidirectional UiContext <-> WindowStateResource / AndroidWindow virtual keyboard sync
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    assert_false(aw.virtual_keyboard_visible())
+    ref pst2 = gapp.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0]
+    pst2.attach_android_window(aw^)
+    ref ui2 = gapp.resources.get_ptr_mut[GameUiContextResource]().value()[unsafe_offset=0].ui
+    ref win_res = gapp.resources.get_ptr_mut[WindowStateResource]().value()[unsafe_offset=0]
+
+    # Simulate UiContext text input gaining keyboard focus while AndroidWindow.vkb is still False!
+    ui2._focused_text_id = UInt64(101)
+    ui2.virtual_keyboard.visible = True
+    ui2.virtual_keyboard_visible = True
+    ui2.text_caret_rect = RectF(Float32(120.0), Float32(340.0), Float32(2.0), Float32(24.0))
+
+    # Run full frame (runs _run_cvar_runtime_sync AND _pump_android_mobile_present):
+    # live focus must push request_vkb_show -> WindowStateResource + AndroidWindow without clobbering!
+    gapp.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(pst2.request_vkb_show)
+    assert_true(win_res.text_input_wanted)
+    assert_true(pst2.android_windows[0].virtual_keyboard_visible())
+    assert_true(pst2.android_windows[0].vkb.inset_height_px > Float32(500.0))
+    assert_true(ui2.virtual_keyboard.visible)
+    assert_true(ui2.virtual_keyboard.inset_height_px > Float32(500.0))
+
+    # Release text input focus -> bidirectional sync dismisses VKB on WindowStateResource & AndroidWindow
+    ui2._focused_text_id = UInt64(0)
+    ui2.ime_active = False
+    gapp.step_one_frame(Float32(1.0 / 60.0))
+    assert_false(pst2.request_vkb_show)
+    assert_false(win_res.text_input_wanted)
+    assert_false(pst2.android_windows[0].virtual_keyboard_visible())
+    assert_false(ui2.virtual_keyboard.visible)
+    assert_true(abs(ui2.virtual_keyboard.inset_height_px) < Float32(1e-3))
+
+    gapp.shutdown()
+    print("  [PASS] (14) v13-C: Per-tag Tier-1 FlintHeap across all 3 tiers, World.entity_topology_epoch + ModSandboxVm recycled slot sync, flint.app.HotReloadTrustPolicy.workspace_default, cvars.cfg before FLINT_CVARS + HUD a11y/locale -> UiContext & bidirectional mobile VKB")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -3587,4 +3852,5 @@ def main() raises:
     test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox()
     test_pillar12_v11c_ecs_heap_schema_crash_modhost()
     test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime()
+    test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

@@ -95,7 +95,7 @@ from flint.assets.retopo_bake import (
     bake_maps_with_pool,
     retopo_mesh,
 )
-from flint.assets.uv_unwrap import UnwrapConfig, UvUnwrapConfig, unwrap_mesh, unwrap_mesh_uvs, uv_unwrap
+from flint.assets.uv_unwrap import UnwrapConfig, UvUnwrapConfig, unwrap_mesh, unwrap_mesh_uvs, uv_report, uv_unwrap
 from flint.assets.server import AssetServer
 from flint.assets.watcher import AssetWatcher
 from flint.assets.gltf_resources import embed_gltf, unsupported_required_extension
@@ -3061,6 +3061,69 @@ def test_pillar12_v12c_gltf_usd_crate_ddc_retopo_printability() raises:
     print("  [PASS] Pillar 12: v12-C ping-pong _dilate_rgba, USDZ linear non-albedo BC5/BC7_UNORM, watertight BVH printability, promoted glTF PBR/cams/lights + TANGENT morphs + 8-inf COR, OpenUSD Crate PathListOp/Xform/faceVarying/matrix4d[], .gltf DDC parity + async DepGraph + parallel PNG cook")
 
 
+def test_pillar13_v13c_geometry_kit_lightmap_uv_qa() raises:
+    # (#069) geometry_kit.process_model("lightmap_uv") MUST validate texcoords1 via uv_report(..., use_lightmap_uv=True)
+    # and emit full UV QA metrics in its JSON report — even when UV0 is deliberately overlapping or empty!
+    var m_overlap_uv0 = _make_box_mesh(Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0), Float32(1.0), Float32(1.0))
+    # Populate UV0 with heavily overlapping tiled UVs (all faces stacked onto [0, 1]^2)
+    m_overlap_uv0.texcoords.clear()
+    var nv0 = m_overlap_uv0.vertex_count()
+    for vi in range(nv0):
+        var px = m_overlap_uv0.positions[vi * 3]
+        var py = m_overlap_uv0.positions[vi * 3 + 1]
+        var pz = m_overlap_uv0.positions[vi * 3 + 2]
+        m_overlap_uv0.texcoords.append(Float32(0.1) + Float32(0.8) * (px + Float32(0.5)))
+        m_overlap_uv0.texcoords.append(Float32(0.1) + Float32(0.8) * (py + pz * Float32(0.25) + Float32(0.5)))
+
+    # Second mesh has completely empty UV0 (would crash uv_report if use_lightmap_uv=False!)
+    var m_empty_uv0 = _make_box_mesh(Float32(2.0), Float32(0.0), Float32(0.0), Float32(1.0), Float32(1.0), Float32(1.0))
+    m_empty_uv0.texcoords.clear()
+    assert_equal(len(m_empty_uv0.texcoords), 0)
+
+    var model = NativeModel()
+    model.meshes.append(m_overlap_uv0^)
+    model.meshes.append(m_empty_uv0^)
+
+    var opts = KitOptions("lightmap_uv")
+    opts.resolution = 128
+    opts.padding = 4
+    var report_json = process_model(model, opts)
+    var rep_bytes = List[UInt8](capacity=report_json.byte_length())
+    for b in report_json.as_bytes():
+        rep_bytes.append(b)
+    var doc = parse_json(rep_bytes)
+    assert_true(doc.boolean(doc.object_get(doc.root, "ok"), False))
+    assert_equal(doc.text(doc.object_get(doc.root, "op"), ""), "lightmap_uv")
+    assert_equal(doc.integer(doc.object_get(doc.root, "meshes"), 0), 2)
+
+    # JSON report MUST include UV QA metrics computed from texcoords1 (lightmap UV2)
+    var charts = doc.integer(doc.object_get(doc.root, "charts"), -1)
+    var uv_overlaps = doc.integer(doc.object_get(doc.root, "uv_overlap_pairs"), -1)
+    var texel_overlaps = doc.integer(doc.object_get(doc.root, "texel_overlaps"), -1)
+    var max_l2 = doc.number(doc.object_get(doc.root, "max_chart_l2_stretch"), -1.0)
+    assert_true(charts >= 2)
+    assert_equal(uv_overlaps, 0)
+    assert_equal(texel_overlaps, 0)
+    assert_true(max_l2 > 0.0)
+
+    # Verify Mesh 0 preserved UV0 AND generated clean non-overlapping UV2 (texcoords1),
+    # whereas direct uv_report(..., use_lightmap_uv=False) detects the overlapping UV0!
+    ref out0 = model.meshes[0]
+    ref out1 = model.meshes[1]
+    assert_equal(len(out0.texcoords), out0.vertex_count() * 2)
+    assert_equal(len(out0.texcoords1), out0.vertex_count() * 2)
+    assert_equal(len(out1.texcoords1), out1.vertex_count() * 2)
+
+    var dummy_charts0 = List[Int](length=out0.triangle_count(), fill=0)
+    var rep_uv0 = uv_report(out0, dummy_charts0, 128, use_lightmap_uv=False)
+    var rep_uv1 = uv_report(out0, dummy_charts0, 128, use_lightmap_uv=True)
+    assert_true(rep_uv0.overlapping_pairs > 0)
+    assert_equal(rep_uv1.overlapping_pairs, 0)
+    assert_equal(rep_uv1.out_of_range, 0)
+
+    print("  [PASS] Pillar 13: v13-C geometry_kit.process_model('lightmap_uv') validates texcoords1 via uv_report(..., use_lightmap_uv=True) with 0 overlaps & full JSON QA metrics")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -3075,4 +3138,5 @@ def main() raises:
     test_pillar10_v10_usd_crate_usdz_flmat_gltf8_earclip_fuzz_corpus()
     test_pillar11_v11c_usd_ktx2_gltf_depgraph_bake_unrender6dof()
     test_pillar12_v12c_gltf_usd_crate_ddc_retopo_printability()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (12/12) ===")
+    test_pillar13_v13c_geometry_kit_lightmap_uv_qa()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (13/13) ===")

@@ -185,12 +185,13 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
             quads += len(q.quads) // 4
             quad_tris += len(q.triangles) // 3
         elif op == "unwrap" or op == "lightmap_uv":
-            var cfg = UnwrapConfig.lightmap(opts.resolution, opts.padding) if op == "lightmap_uv" else UnwrapConfig()
-            if op == "unwrap":
+            var is_lm = op == "lightmap_uv"
+            var cfg = UnwrapConfig.lightmap(opts.resolution, opts.padding) if is_lm else UnwrapConfig()
+            if not is_lm:
                 cfg.resolution = opts.resolution
                 cfg.padding = opts.padding
             var u = unwrap_mesh(src, cfg)
-            var rep = uv_report(u.mesh, u.chart_of_triangle, u.resolution)
+            var rep = uv_report(u.mesh, u.chart_of_triangle, u.resolution, use_lightmap_uv=is_lm)
             charts += rep.charts
             overlaps += rep.overlapping_pairs
             texel_overlaps += rep.texel_overlaps
@@ -259,7 +260,7 @@ def process_model(mut model: NativeModel, opts: KitOptions) raises -> String:
             worst_mesh_rel = max(worst_mesh_rel, h.relative())
     if op == "meshlets":
         extra = ',"meshlets":' + String(meshlets) + ',"vertex_refs_per_triangle":' + String(Float32(meshlet_refs / Float64(max(1, tris_in)))) + ',"valid":' + ("true" if all_valid else "false")
-    elif op == "unwrap":
+    elif op == "unwrap" or op == "lightmap_uv":
         extra = ',"charts":' + String(charts) + ',"uv_overlap_pairs":' + String(overlaps) + ',"texel_overlaps":' + String(texel_overlaps) + ',"max_chart_l2_stretch":' + _f(worst_l2)
     elif op == "retopo":
         extra = ',"collapses_performed":' + String(retopo_collapses) + ',"max_quadric_error":' + _f(retopo_max_err)

@@ -49,5 +49,8 @@ from flint.app.hot_reload import (
     PodFieldDesc,
     PodComponentSchema,
     PodSchemaRegistryResource,
+    HotReloadTrustPolicy,
+    hot_reload_library_sha256,
+    sign_hot_reload_library,
     HotReloadHost,
 )

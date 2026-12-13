@@ -37,7 +37,7 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.audio.plugin import AudioPlugin, register_audio_codecs
 from flint.audio.server import AudioServer
 from flint.camera.plugin import CameraPlugin, register_camera_codecs
-from flint.core.cvars import CVarRegistry
+from flint.core.cvars import CVAR_FLAG_ARCHIVE, CVAR_FLAG_USER_SETTING, CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.devtools.overlays import FlintDevOverlays
@@ -64,6 +64,16 @@ from flint.platform.os import (
 )
 from flint.ui.context import UiContext
 from flint.ui.hud import COLORBLIND_NONE, COLORBLIND_TRITAN, HudAccessibilityConfig
+from flint.ui.theme import (
+    HEADER_BAR_H,
+    INSPECTOR_ROW_H,
+    StudioTheme,
+    TYPE_BODY_PX,
+    TYPE_CAPTION_PX,
+    TYPE_MONO_PX,
+    TYPE_SECTION_PX,
+    TYPE_TITLE_PX,
+)
 from flint.platform.traits import (
     LIFECYCLE_LOW_MEMORY,
     LIFECYCLE_PAUSE,
@@ -76,6 +86,7 @@ from flint.platform.traits import (
     THERMAL_CRITICAL,
     THERMAL_SERIOUS,
     ThermalPowerState,
+    VKB_TYPE_TEXT,
     VirtualKeyboardConfig,
 )
 from flint.platform.vulkan import SwapchainHandle
@@ -274,7 +285,12 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
         app.add_plugin(NetPlugin(max_clients=cfg.net_max_clients))
     app.add_plugin(ModHostBridgePlugin())
     app.add_plugin(RenderPlugin(tier=cfg.render_tier, width=cfg.width, height=cfg.height))
-    app.add_plugin(GamePresentPlugin(vsync=cfg.vsync))
+    var cfg_cvar_path = (
+        cfg.project_root + "/cvars.cfg"
+        if (cfg.project_root.byte_length() > 0 and cfg.project_root != ".")
+        else String("cvars.cfg")
+    )
+    app.add_plugin(GamePresentPlugin(vsync=cfg.vsync, cvars_cfg_path=cfg_cvar_path))
     _ = register_installed_kit_plugins(app, cfg.project_root)
 
 
@@ -302,12 +318,17 @@ struct HudAccessibilityResource(Resource, Copyable, Movable):
 
 
 struct GameUiContextResource(Resource, Movable):
-    """Optional `UiContext` resource receiving live `SafeAreaInsets` & `VirtualKeyboardConfig` updates (#032)."""
+    """Optional `UiContext` resource receiving live `SafeAreaInsets`, bidirectional `VirtualKeyboardConfig`,
+    `HudAccessibilityConfig`, and locale updates (#026, #032, #099)."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.GameUiContextResource")
     var ui: UiContext
+    var hud_accessibility: HudAccessibilityConfig
+    var applied_locale: String
 
     def __init__(out self, preset_hud: Bool = True):
         self.ui = UiContext(preset_hud=preset_hud)
+        self.hud_accessibility = HudAccessibilityConfig()
+        self.applied_locale = "en"
 
 
 struct GamePresentStateResource(Resource, Movable):
@@ -322,8 +343,9 @@ struct GamePresentStateResource(Resource, Movable):
     var recovery_failed: Bool
     var requested_render_scale: Float32
     var applied_render_scale: Float32
-    # v8/v10/v12 Live unified CVarRegistry synchronization, swapchain recreate, audio & UI forwarding.
+    # v8/v10/v12/v13 Live unified CVarRegistry synchronization, swapchain recreate, audio & UI forwarding.
     var cvars_registered_from_settings: Bool
+    var cvars_cfg_loaded_count: Int
     var audio_settings_applied: Bool
     var profile_timeline_attached: Bool
     var last_synced_quality: Int
@@ -348,6 +370,9 @@ struct GamePresentStateResource(Resource, Movable):
     var low_memory_warnings: Int
     var safe_area_insets: SafeAreaInsets
     var virtual_keyboard: VirtualKeyboardConfig
+    var request_vkb_show: Bool
+    var request_vkb_input_type: Int
+    var vkb_focus_active: Bool
     var thermal_power_state: ThermalPowerState
     var effective_fps_cap: Int
     var active_touch_count: Int
@@ -368,6 +393,7 @@ struct GamePresentStateResource(Resource, Movable):
         self.requested_render_scale = Float32(1.0)
         self.applied_render_scale = Float32(1.0)
         self.cvars_registered_from_settings = False
+        self.cvars_cfg_loaded_count = 0
         self.audio_settings_applied = False
         self.profile_timeline_attached = False
         self.last_synced_quality = QUALITY_HIGH
@@ -391,6 +417,9 @@ struct GamePresentStateResource(Resource, Movable):
         self.low_memory_warnings = 0
         self.safe_area_insets = SafeAreaInsets()
         self.virtual_keyboard = VirtualKeyboardConfig()
+        self.request_vkb_show = False
+        self.request_vkb_input_type = VKB_TYPE_TEXT
+        self.vkb_focus_active = False
         self.thermal_power_state = ThermalPowerState()
         self.effective_fps_cap = 60
         self.active_touch_count = 0
@@ -526,10 +555,165 @@ def _consume_lifecycle_transition(
             renderer.surface.detach_vulkan(renderer.gpu_slot[0].vk, pause=True)
 
 
-def sync_ui_context_insets(st: GamePresentStateResource, mut ui: UiContext):
-    """Forwards active `SafeAreaInsets` and `VirtualKeyboardConfig` into `UiContext` (#032)."""
+def load_cvars_cfg(mut cvars: CVarRegistry, path: String = "cvars.cfg") -> Int:
+    """Loads `key = value` lines from `path` (default `"cvars.cfg"`) directly onto `cvars`
+    before `FLINT_CVARS` environment overrides are applied (#026). Returns count applied."""
+    if path.byte_length() == 0 or file_size(path) <= 0:
+        return 0
+    var raw = read_bytes(path)
+    if len(raw) == 0:
+        return 0
+    var src = String(unsafe_from_utf8=raw)
+    var applied = 0
+    for line_slice in src.split("\n"):
+        var line = String(line_slice.strip())
+        if (
+            line.byte_length() == 0
+            or line.startswith("#")
+            or line.startswith("//")
+            or line.startswith(";")
+        ):
+            continue
+        var eq = line.find("=")
+        if eq <= 0:
+            continue
+        var key = String(line[byte=0:eq].strip())
+        var val = String(line[byte=eq + 1:].strip())
+        if val.byte_length() >= 2 and val.startswith('"') and val.endswith('"'):
+            var unq = String(val[byte=1 : val.byte_length() - 1])
+            val = unq^
+        var idx = cvars.find(key)
+        if idx < 0:
+            continue
+        var res = cvars.set_from_text(idx, val)
+        if res[0]:
+            applied += 1
+    return applied
+
+
+def sync_ui_context_accessibility_and_locale(
+    a11y: HudAccessibilityConfig,
+    ui_language: String,
+    mut ui: UiContext,
+):
+    """Forwards `HudAccessibilityConfig` (`hud_scale`, `text_scale`/`caption_size`,
+    `high_contrast`, `colorblind_mode`, `subtitles_enabled`) and `ui_language`
+    (`ui.set_locale(...)`) directly onto `UiContext` (#026, #099)."""
+    if ui_language.byte_length() > 0:
+        ui.set_locale(ui_language)
+    var st_theme = StudioTheme.okabe_ito() if a11y.colorblind_mode != COLORBLIND_NONE else StudioTheme()
+    if a11y.colorblind_mode == COLORBLIND_TRITAN:
+        st_theme.accent_primary = a11y.hp_color(Float32(1.0))
+        st_theme.play_mode = a11y.hp_color(Float32(1.0))
+        st_theme.status_ok = a11y.hp_color(Float32(1.0))
+        st_theme.status_warn = a11y.hp_color(Float32(0.5))
+        st_theme.status_danger = a11y.hp_color(Float32(0.1))
+    if a11y.high_contrast:
+        st_theme.l0_canvas = a11y.panel_bg()
+        st_theme.l1_shell = a11y.panel_bg()
+        st_theme.l4_overlay = a11y.panel_bg()
+        st_theme.border_subtle = a11y.panel_border()
+        st_theme.border_control = a11y.panel_border()
+        st_theme.border_strong = a11y.panel_border()
+        st_theme.text_primary = a11y.text_primary()
+        st_theme.text_secondary = a11y.text_primary()
+        st_theme.text_muted = a11y.text_muted()
+    var hs = a11y.effective_hud_scale()
+    var ts = a11y.effective_text_scale()
+    st_theme.font_title = TYPE_TITLE_PX * ts
+    st_theme.font_section = TYPE_SECTION_PX * ts
+    st_theme.font_body = TYPE_BODY_PX * ts
+    st_theme.font_caption = TYPE_CAPTION_PX * ts
+    st_theme.font_mono = TYPE_MONO_PX * ts
+    st_theme.row_height = INSPECTOR_ROW_H * hs
+    st_theme.header_height = HEADER_BAR_H * hs
+    ui.set_studio_theme(st_theme)
+    ui.theme.font_size = Float32(18.0) * ts
+    ui.theme.row_height = Float32(30.0) * hs
+
+
+def _push_vkb_to_backends(
+    mut st: GamePresentStateResource,
+    visible: Bool,
+    input_type: Int,
+    ui: UiContext,
+    win_opt: Optional[Pointer[WindowStateResource, MutAnyOrigin]] = None,
+):
+    """Pushes a virtual-keyboard show/hide request to `WindowStateResource` and attached
+    mobile/desktop `WindowBackend` instances, refreshing `st.virtual_keyboard` from live backend insets (#032)."""
+    if win_opt:
+        ref win_res = win_opt.value()[unsafe_offset=0]
+        if visible:
+            var cr = ui.text_caret_rect
+            win_res.set_text_input(
+                True,
+                cr.x,
+                cr.y,
+                max(Float32(1.0), cr.w),
+                max(Float32(1.0), cr.h),
+            )
+        else:
+            win_res.set_text_input(False)
+        comptime if CompilationTarget.is_macos():
+            if len(win_res.macos_windows) > 0:
+                win_res.macos_windows[0].set_virtual_keyboard(visible, input_type)
+        elif not CompilationTarget.is_linux():
+            if len(win_res.win32_windows) > 0:
+                win_res.win32_windows[0].set_virtual_keyboard(visible, input_type)
+    if len(st.android_windows) > 0:
+        if (
+            st.android_windows[0].virtual_keyboard_visible() != visible
+            or st.android_windows[0].vkb.input_type != input_type
+        ):
+            st.android_windows[0].set_virtual_keyboard(visible, input_type)
+        st.virtual_keyboard = st.android_windows[0].vkb
+    elif len(st.ios_windows) > 0:
+        if (
+            st.ios_windows[0].virtual_keyboard_visible() != visible
+            or st.ios_windows[0].vkb.input_type != input_type
+        ):
+            st.ios_windows[0].set_virtual_keyboard(visible, input_type)
+        st.virtual_keyboard = st.ios_windows[0].vkb
+    else:
+        st.virtual_keyboard.visible = visible
+        st.virtual_keyboard.input_type = input_type
+        if visible:
+            st.virtual_keyboard.inset_height_px = max(
+                st.virtual_keyboard.inset_height_px, ui.virtual_keyboard_height
+            )
+        else:
+            st.virtual_keyboard.inset_height_px = Float32(0.0)
+
+
+def sync_ui_context_insets(
+    mut st: GamePresentStateResource,
+    mut ui: UiContext,
+    win_opt: Optional[Pointer[WindowStateResource, MutAnyOrigin]] = None,
+):
+    """Bidirectionally synchronizes `SafeAreaInsets` and `VirtualKeyboardConfig` between `UiContext`,
+    `GamePresentStateResource`, and `WindowStateResource` / `WindowBackend` (#032).
+
+    When a `UiContext` text input requests keyboard focus (`ui.wants_text_input()`), pushes
+    `request_vkb_show = True` to `WindowStateResource` and attached `WindowBackend` without
+    overwriting the live focus request with stale `window.vkb` reads; when focus releases,
+    cleanly dismisses the virtual keyboard.
+    """
     ui.set_safe_area(st.safe_area_insets)
-    ui.set_virtual_keyboard(st.virtual_keyboard)
+    var ui_wants_vkb = ui.wants_text_input()
+    if ui_wants_vkb:
+        st.request_vkb_show = True
+        st.request_vkb_input_type = ui.virtual_keyboard.input_type
+        st.vkb_focus_active = True
+        _push_vkb_to_backends(st, True, st.request_vkb_input_type, ui, win_opt)
+        ui.set_virtual_keyboard(st.virtual_keyboard)
+    elif st.vkb_focus_active:
+        st.request_vkb_show = False
+        st.vkb_focus_active = False
+        _push_vkb_to_backends(st, False, st.request_vkb_input_type, ui, win_opt)
+        ui.set_virtual_keyboard(st.virtual_keyboard)
+    else:
+        st.request_vkb_show = False
+        ui.set_virtual_keyboard(st.virtual_keyboard)
 
 
 def _sync_mobile_telemetry_and_input(
@@ -540,10 +724,14 @@ def _sync_mobile_telemetry_and_input(
     thermal: ThermalPowerState,
     vkb: VirtualKeyboardConfig = VirtualKeyboardConfig(),
 ):
-    """Updates safe-area insets, virtual keyboard state, thermal/power throttling, active `TouchPoint`,
-    6-DOF `ImuState`, and forwards insets into `GameUiContextResource.ui` (#032)."""
+    """Updates safe-area insets, bidirectional virtual keyboard state, thermal/power throttling,
+    active `TouchPoint`, 6-DOF `ImuState`, and forwards insets into `GameUiContextResource.ui` (#032)."""
     st.safe_area_insets = safe_area.clamped()
-    st.virtual_keyboard = vkb
+    var ui_opt = resources.get_ptr_mut[GameUiContextResource]()
+    var ui_wants_vkb = ui_opt.value()[unsafe_offset=0].ui.wants_text_input() if ui_opt else False
+    # Never overwrite a live UiContext text-input focus request with a stale `window.vkb` read (#032).
+    if vkb.visible or (not ui_wants_vkb and not st.request_vkb_show):
+        st.virtual_keyboard = vkb
     st.thermal_power_state = thermal
     st.effective_fps_cap = thermal.suggested_fps(60)
     if thermal.should_throttle() and renderer.uses_vulkan():
@@ -552,9 +740,12 @@ def _sync_mobile_telemetry_and_input(
         if abs(target_scale - st.applied_render_scale) > Float32(1.0e-3):
             if renderer.gpu_slot[0].set_render_scale(target_scale):
                 st.applied_render_scale = target_scale
-    var ui_opt = resources.get_ptr_mut[GameUiContextResource]()
     if ui_opt:
-        sync_ui_context_insets(st, ui_opt.value()[unsafe_offset=0].ui)
+        sync_ui_context_insets(
+            st,
+            ui_opt.value()[unsafe_offset=0].ui,
+            resources.get_ptr_mut[WindowStateResource](),
+        )
     var inp_opt = resources.get_ptr[InputStateResource]()
     if inp_opt:
         ref inp = inp_opt.value()[unsafe_offset=0].input
@@ -928,15 +1119,21 @@ def _run_cvar_runtime_sync(mut resources: Resources):
     var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if tw_opt:
         _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
+    var a11y_opt = resources.get_ptr_mut[HudAccessibilityResource]()
     sync_input_and_ui_cvars(
         cvars,
         st,
         resources.get_ptr_mut[InputMap](),
-        resources.get_ptr_mut[HudAccessibilityResource](),
+        a11y_opt,
     )
     var ui_opt = resources.get_ptr_mut[GameUiContextResource]()
     if ui_opt:
-        sync_ui_context_insets(st, ui_opt.value()[unsafe_offset=0].ui)
+        ref ui_res = ui_opt.value()[unsafe_offset=0]
+        var eff_a11y = a11y_opt.value()[unsafe_offset=0].config if a11y_opt else st.hud_accessibility
+        ui_res.hud_accessibility = eff_a11y
+        ui_res.applied_locale = st.applied_ui_language
+        sync_ui_context_accessibility_and_locale(eff_a11y, st.applied_ui_language, ui_res.ui)
+        sync_ui_context_insets(st, ui_res.ui, resources.get_ptr_mut[WindowStateResource]())
     var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
     if rend_opt:
         sync_renderer_cvars(
@@ -1100,7 +1297,12 @@ def _sys_game_present(
             _consume_lifecycle_transition(lc_mac, st, renderer, resources.get_ptr[AudioServer]())
             lc_mac = mac_win.poll_lifecycle_event()
         _sync_mobile_telemetry_and_input(
-            st, renderer, resources, mac_win.safe_area_insets(), mac_win.thermal_power_state()
+            st,
+            renderer,
+            resources,
+            mac_win.safe_area_insets(),
+            mac_win.thermal_power_state(),
+            st.virtual_keyboard,
         )
         if st.app_paused or st.surface_paused:
             return
@@ -1140,7 +1342,12 @@ def _sys_game_present(
             _consume_lifecycle_transition(lc, st, renderer, resources.get_ptr[AudioServer]())
             lc = lin_win.poll_lifecycle_event()
         _sync_mobile_telemetry_and_input(
-            st, renderer, resources, lin_win.safe_area_insets(), lin_win.thermal_power_state()
+            st,
+            renderer,
+            resources,
+            lin_win.safe_area_insets(),
+            lin_win.thermal_power_state(),
+            st.virtual_keyboard,
         )
         if st.app_paused or st.surface_paused:
             return
@@ -1192,7 +1399,12 @@ def _sys_game_present(
             _consume_lifecycle_transition(lc_w, st, renderer, resources.get_ptr[AudioServer]())
             lc_w = win32_win.poll_lifecycle_event()
         _sync_mobile_telemetry_and_input(
-            st, renderer, resources, win32_win.safe_area_insets(), win32_win.thermal_power_state()
+            st,
+            renderer,
+            resources,
+            win32_win.safe_area_insets(),
+            win32_win.thermal_power_state(),
+            st.virtual_keyboard,
         )
         if st.app_paused or st.surface_paused:
             return
@@ -1246,12 +1458,14 @@ def attach_renderer_profile_timeline(mut app: EngineApp) -> Bool:
     return True
 
 
-struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
     """Presents `RenderPlugin`'s frame to the game window (see module docs). Add after `RenderPlugin`."""
     var vsync: Bool
+    var cvars_cfg_path: String
 
-    def __init__(out self, vsync: Bool = True):
+    def __init__(out self, vsync: Bool = True, cvars_cfg_path: String = "cvars.cfg"):
         self.vsync = vsync
+        self.cvars_cfg_path = cvars_cfg_path
 
     def build(self, mut app: EngineApp):
         if not app.resources.has[CVarRegistry]():
@@ -1274,9 +1488,24 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             else:
                 defaults.vsync = self.vsync
                 defaults.register_and_sync_cvars(cvars)
+            # Ensure HUD accessibility CVars exist prior to loading `cvars.cfg` & `FLINT_CVARS` (#026, #099).
+            var a11y_flags = CVAR_FLAG_USER_SETTING | CVAR_FLAG_ARCHIVE
+            _ = cvars.register_float(
+                "ui.hud_scale", Float32(1.0), Float32(0.75), Float32(1.75), a11y_flags, "HUD scale multiplier"
+            )
+            _ = cvars.register_bool("ui.high_contrast", False, a11y_flags, "high contrast HUD")
+            _ = cvars.register_int(
+                "ui.colorblind_mode", COLORBLIND_NONE, COLORBLIND_NONE, COLORBLIND_TRITAN, a11y_flags, "colorblind filter"
+            )
+            # Load archived `cvars.cfg` BEFORE `FLINT_CVARS` env overrides so CLI/env wins (#026).
+            var cfg_path = self.cvars_cfg_path if self.cvars_cfg_path.byte_length() > 0 else String("cvars.cfg")
+            var cfg_applied = load_cvars_cfg(cvars, cfg_path)
+            if cfg_applied == 0 and cfg_path != "cvars.cfg":
+                cfg_applied = load_cvars_cfg(cvars, "cvars.cfg")
+            st.cvars_cfg_loaded_count = cfg_applied
             # Parse getenv("FLINT_CVARS") overrides at startup so CLI/env CVar overrides take immediate effect.
             var env_applied = cvars.apply_env("FLINT_CVARS")
-            if env_applied > 0:
+            if cfg_applied > 0 or env_applied > 0:
                 if set_opt:
                     _ = set_opt.value()[unsafe_offset=0].pull_from_cvars(cvars)
                     st.last_synced_quality = set_opt.value()[unsafe_offset=0].quality
@@ -1295,15 +1524,21 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 )
                 if applied_buses > 0:
                     st.audio_settings_applied = True
+            var a11y_opt = app.resources.get_ptr_mut[HudAccessibilityResource]()
             sync_input_and_ui_cvars(
                 cvars,
                 st,
                 app.resources.get_ptr_mut[InputMap](),
-                app.resources.get_ptr_mut[HudAccessibilityResource](),
+                a11y_opt,
             )
             var ui_opt = app.resources.get_ptr_mut[GameUiContextResource]()
             if ui_opt:
-                sync_ui_context_insets(st, ui_opt.value()[unsafe_offset=0].ui)
+                ref ui_res = ui_opt.value()[unsafe_offset=0]
+                var eff_a11y = a11y_opt.value()[unsafe_offset=0].config if a11y_opt else st.hud_accessibility
+                ui_res.hud_accessibility = eff_a11y
+                ui_res.applied_locale = st.applied_ui_language
+                sync_ui_context_accessibility_and_locale(eff_a11y, st.applied_ui_language, ui_res.ui)
+                sync_ui_context_insets(st, ui_res.ui, app.resources.get_ptr_mut[WindowStateResource]())
             var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
             if ov_opt:
                 ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)

@@ -1672,6 +1672,7 @@ struct ModSandboxVm(Copyable, Movable):
     var _synced_world_addr: Int
     var _synced_world_entity_len: Int
     var _synced_world_restore_epoch: UInt64
+    var _synced_world_topology_epoch: UInt64
     var _handle_table_full_scans: Int
     var _host_slots: List[_ModHostWorldSlot]
     var _next_host_gen: UInt32
@@ -1706,6 +1707,7 @@ struct ModSandboxVm(Copyable, Movable):
         self._synced_world_addr = 0
         self._synced_world_entity_len = 0
         self._synced_world_restore_epoch = UInt64(0)
+        self._synced_world_topology_epoch = UInt64(0)
         self._handle_table_full_scans = 0
         self._host_slots = List[_ModHostWorldSlot](
             length=MOD_MAX_HOST_SLOTS, fill=_ModHostWorldSlot(0, UInt32(0), False)
@@ -1742,6 +1744,7 @@ struct ModSandboxVm(Copyable, Movable):
         self._synced_world_addr = 0
         self._synced_world_entity_len = 0
         self._synced_world_restore_epoch = UInt64(0)
+        self._synced_world_topology_epoch = UInt64(0)
         self._handle_table_full_scans = copy._handle_table_full_scans
         # Copied VMs never inherit live host World references (always start cleanly unbound).
         self._host_slots = List[_ModHostWorldSlot](
@@ -1983,24 +1986,49 @@ struct ModSandboxVm(Copyable, Movable):
         return self._entity_to_handle.get(e.to_bits(), Int32(0))
 
     def _sync_entity_handles(mut self, world: World):
-        """O(1) steady-state persistent entity-handle sync (#025).
+        """O(1) steady-state persistent entity-handle sync keyed on `world.entity_topology_epoch` (#025).
 
-        Only performs an initial seed when binding a new `World` or after a `restore_epoch` reset;
-        incremental spawns only register newly allocated indices; steady-state calls are strictly O(1).
+        Only performs a full seed when binding a new `World` or after a `restore_epoch` reset;
+        append-only spawns register only the newly allocated tail; despawns and recycled
+        `World.free_indices` slots (even when `len(world.entities)` stays unchanged) are always
+        detected via `world.entity_topology_epoch` and re-synchronized immediately while preserving
+        persistent handles for surviving entities.
         """
         var w_addr = Int(Pointer(to=world))
         var cur_len = len(world.entities)
+        var cur_topo = world.entity_topology_epoch
         if (
             w_addr == self._synced_world_addr
             and world.restore_epoch == self._synced_world_restore_epoch
-            and cur_len >= self._synced_world_entity_len
         ):
-            # O(1) steady-state fast path when no new entity slots were appended externally.
-            if cur_len > self._synced_world_entity_len:
+            # O(1) steady-state fast path: zero spawns, despawns, or slot recycles occurred.
+            if cur_topo == self._synced_world_topology_epoch and cur_len == self._synced_world_entity_len:
+                return
+            # O(delta) append-only fast path: every topology tick was a tail append (zero despawns/recycles).
+            if (
+                cur_len > self._synced_world_entity_len
+                and cur_topo > self._synced_world_topology_epoch
+                and UInt64(cur_len - self._synced_world_entity_len)
+                == (cur_topo - self._synced_world_topology_epoch)
+            ):
                 for i in range(self._synced_world_entity_len, cur_len):
                     if world.entities[i].alive:
                         _ = self.register_entity_handle(Entity(UInt32(i), world.entities[i].generation))
                 self._synced_world_entity_len = cur_len
+                self._synced_world_topology_epoch = cur_topo
+                return
+            # Despawn or free_indices slot recycle detected (even if len(world.entities) is unchanged):
+            # prune dead handles in-place (preserving surviving handles) and register recycled/new entities.
+            for slot in range(len(self._entity_handles)):
+                var e = self._entity_handles[slot]
+                if e.valid() and not world.is_alive(e):
+                    _ = self.unregister_entity_handle(e)
+            for i in range(cur_len):
+                if world.entities[i].alive:
+                    _ = self.register_entity_handle(Entity(UInt32(i), world.entities[i].generation))
+            self._synced_world_entity_len = cur_len
+            self._synced_world_topology_epoch = cur_topo
+            self._handle_table_full_scans += 1
             return
         self._entity_handles.clear()
         self._entity_to_handle.clear()
@@ -2012,6 +2040,7 @@ struct ModSandboxVm(Copyable, Movable):
         self._synced_world_addr = w_addr
         self._synced_world_entity_len = cur_len
         self._synced_world_restore_epoch = world.restore_epoch
+        self._synced_world_topology_epoch = cur_topo
         self._handle_table_full_scans += 1
 
     def _resolve_entity_handle(mut self, handle: Int32, world: World) -> Entity:
@@ -2179,6 +2208,7 @@ struct ModSandboxVm(Copyable, Movable):
             var e = world.spawn_empty()
             var h = self.register_entity_handle(e)
             self._synced_world_entity_len = len(world.entities)
+            self._synced_world_topology_epoch = world.entity_topology_epoch
             self.spawned_prefabs.append(Int(h))
             stack.append(WasmVal.i32(h))
             return TRAP_NONE
@@ -2193,6 +2223,8 @@ struct ModSandboxVm(Copyable, Movable):
                 return TRAP_NONE
             var ok = world.despawn(ent)
             _ = self.unregister_entity_handle(ent)
+            self._synced_world_entity_len = len(world.entities)
+            self._synced_world_topology_epoch = world.entity_topology_epoch
             stack.append(WasmVal.i32(Int32(1) if ok else Int32(0)))
             return TRAP_NONE
 

@@ -2093,6 +2093,7 @@ struct World(Movable):
     var comp_to_archetypes: List[List[Int]]
     var chunk_rows: Int
     var restore_epoch: UInt64
+    var entity_topology_epoch: UInt64
     # One-frame removal / despawn event buffers (current frame + previous frame).
     var _rm_cur_ent: List[Entity]
     var _rm_cur_tid: List[Int]
@@ -2120,6 +2121,7 @@ struct World(Movable):
         self.live_entities = 0
         self.current_tick = 1
         self.restore_epoch = 0
+        self.entity_topology_epoch = 0
         self.components = List[ComponentInfo]()
         self.comp_hash_keys = List[UInt64](length=_INITIAL_COMP_HASH_CAP, fill=0)
         self.comp_hash_vals = List[Int32](length=_INITIAL_COMP_HASH_CAP, fill=-1)
@@ -2191,6 +2193,7 @@ struct World(Movable):
         self.free_indices.clear()
         self.live_entities = 0
         self.current_tick += 1
+        self.entity_topology_epoch += 1
 
     @always_inline
     def entity_count(self) -> Int:
@@ -2660,6 +2663,7 @@ struct World(Movable):
             gen, True, 0, Int32(ch_idx), Int32(row), ComponentBitSet()
         )
         self.live_entities += 1
+        self.entity_topology_epoch += 1
         return entity
 
     def spawn(mut self) -> Entity:
@@ -2868,6 +2872,7 @@ struct World(Movable):
         self.entities[idx] = EntityRecord(next_gen, False, -1, -1, -1, ComponentBitSet())
         self.free_indices.append(entity.index)
         self.live_entities -= 1
+        self.entity_topology_epoch += 1
         return True
 
     # ---- ArchetypeGraph O(1) Hashed Lookup, Inverted Index & Transitions ----
@@ -3840,6 +3845,7 @@ struct World(Movable):
         out.current_tick = self.current_tick
         out.live_entities = self.live_entities
         out.restore_epoch = self.restore_epoch
+        out.entity_topology_epoch = self.entity_topology_epoch
         out.track_removals = self.track_removals
         out.entities = self.entities.copy()
         out.free_indices = self.free_indices.copy()
@@ -4497,6 +4503,7 @@ struct World(Movable):
         self._drop_all_live_components()
         self.current_tick = saved_tick
         self.restore_epoch += 1
+        self.entity_topology_epoch += 1
         self.clear_removal_events()
         self.live_entities = saved_live
         self.entities = staged_entities^
