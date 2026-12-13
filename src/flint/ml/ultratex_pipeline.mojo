@@ -368,9 +368,11 @@ def ultratex_texture(
         var views = ultratex_views(vae, net, projector.normals, reference, ctx, Tensor(), noise, steps)
         if task == 0:
             mesh.texture = len(model.textures)
-            var base_tex, base_filled = bake_views_to_lscm_atlas(
+            var base_pair = bake_views_to_lscm_atlas(
                 mesh, projector, views, view_size, linear_data=False, colors=colors
             )
+            var base_tex = base_pair[0].copy()
+            var base_filled = base_pair[1].copy()
             _inpaint_occluded_texels(base_tex, base_filled^, migan_path, use_gpu, UInt32(0xFF808080))
             if delight_albedo:
                 delight_albedo_texture(base_tex)
@@ -382,9 +384,11 @@ def ultratex_texture(
             mesh.orm_texture = len(model.textures)
             mesh.metallic = 1
             mesh.roughness = 1
-            var orm_tex, orm_filled = bake_views_to_lscm_atlas(
+            var orm_pair = bake_views_to_lscm_atlas(
                 mesh, projector, views, view_size, linear_data=True, colors=None
             )
+            var orm_tex = orm_pair[0].copy()
+            var orm_filled = orm_pair[1].copy()
             _inpaint_occluded_texels(orm_tex, orm_filled^, migan_path, use_gpu, ULTRATEX_DEFAULT_MR)
             model.textures.append(orm_tex^)
     model.meshes[0] = mesh^

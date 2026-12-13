@@ -279,14 +279,15 @@ struct ReplayBlob(Copyable, Movable):
         self.data = data^
 
 
-def encode_header(start_layer: Int, flags: Int, blobs: List[ReplayBlob], stamp: String = build_stamp()) -> List[UInt8]:
+def encode_header(start_layer: Int, flags: Int, blobs: List[ReplayBlob], stamp: String = "") -> List[UInt8]:
     var out = List[UInt8]()
     for ch in "SDRP".as_bytes():
         out.append(ch)
     put_u32(out, UInt32(REPLAY_VERSION))
     put_u32(out, UInt32(start_layer))
     put_u32(out, UInt32(flags))
-    var stamp_bytes = stamp.as_bytes()
+    var eff_stamp = stamp if stamp.byte_length() > 0 else build_stamp()
+    var stamp_bytes = eff_stamp.as_bytes()
     put_u32(out, UInt32(len(stamp_bytes)))
     for ch in stamp_bytes:
         out.append(ch)

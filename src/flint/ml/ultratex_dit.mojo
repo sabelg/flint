@@ -440,12 +440,7 @@ struct UltraTexDiT(Movable):
         self.gpu[bank]._launch_bf16_proj(x.buf, weight, dst.buf, x.rows, x.cols, co)
         return dst^
 
-    def _device_rotate(
-        mut self,
-        mut x: DeviceRows,
-        rot: DeviceBuffer[DType.float32],
-        key: String,
-    ) raises:
+    def _ensure_qk_gain(mut self, key: String) raises -> Int:
         var id = self.qk_ids.get(key, -1)
         if id < 0:
             var q = self.base.tensor(key + ".query_norm.scale", [128])
@@ -457,6 +452,15 @@ struct UltraTexDiT(Movable):
             id = len(self.qk_gains)
             self.qk_ids[key] = id
             self.qk_gains.append(DeviceRows.upload(self.gpu[0].ctx, gains))
+        return id
+
+    def _device_rotate(
+        mut self,
+        mut x: DeviceRows,
+        rot: DeviceBuffer[DType.float32],
+        key: String,
+    ) raises:
+        var id = self._ensure_qk_gain(key)
         x.rotate(self.gpu[0].ctx, rot, self.qk_gains[id], self.heads)
 
     def _device_attention(self, x: DeviceRows) raises -> DeviceRows:
@@ -581,8 +585,10 @@ struct UltraTexDiT(Movable):
                 3 * self.width,
                 True,
             )
-            self._device_rotate(qi, self.cached_imrot[0], key + "img_attn.norm")
-            self._device_rotate(qt, self.cached_txrot[txt_slot], key + "txt_attn.norm")
+            var qi_gid = self._ensure_qk_gain(key + "img_attn.norm")
+            qi.rotate(device, self.cached_imrot[0], self.qk_gains[qi_gid], self.heads)
+            var qt_gid = self._ensure_qk_gain(key + "txt_attn.norm")
+            qt.rotate(device, self.cached_txrot[txt_slot], self.qk_gains[qt_gid], self.heads)
             var att = self._device_attention(DeviceRows.join(device, qt, qi))
             self._device_double_res(
                 img, att.slice(txt.rows, img.rows), im, key + "img"
@@ -599,7 +605,8 @@ struct UltraTexDiT(Movable):
             var qkv = DeviceRows.empty(device, both.rows, 3 * self.width)
             h.copy_columns(device, qkv, qkv.cols)
             var mlp = h.glu(device, 3 * self.width)
-            self._device_rotate(qkv, self.cached_allrot[0], key + "norm")
+            var qkv_gid = self._ensure_qk_gain(key + "norm")
+            qkv.rotate(device, self.cached_allrot[0], self.qk_gains[qkv_gid], self.heads)
             var att = self._device_attention(qkv)
             var joint = DeviceRows.empty(device, both.rows, 4 * self.width)
             att.copy_columns(device, joint, self.width)

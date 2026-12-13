@@ -8,7 +8,7 @@ from flint.anim.pose import SkeletonInstance
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeModel, NativeNode
 from flint.audio import AudioCmd, AudioMpscRing, AudioServer, BUS_SFX
-from flint.core.cvars import CVAR_COUNT, CVAR_DEBUG_DRAW, CVAR_DEBUG_RANGE, ConsoleVars
+from flint.core.cvars import CVAR_COUNT, CVAR_DEBUG_DRAW, CVAR_DEBUG_RANGE, CVarRegistry, ConsoleVars
 from flint.core.ik import fabrik
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -511,7 +511,9 @@ def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
     ctx.cleanup_artifact(sock_path)
 
     # 4. FlintDevOverlays GPU inspector sync + interactive CVar sliders
+    var cvars = CVarRegistry()
     var ov = FlintDevOverlays()
+    ov.bind_cvars(cvars)
     var inp = InputState()
     inp.begin_frame(); inp.set_key(KEY_GRAVE, True)
     ctx.assert_true(ov.handle_input(inp), "grave opens console")
@@ -524,17 +526,17 @@ def test_t5_d01_mcp_and_overlays(mut ctx: TestContext) raises:
     _ = ov.handle_input(inp)
     ctx.assert_true(ov.show_profiler and ov.show_gpu_inspector and ov.show_cvars, "F2/F4/F5 toggle overlays when console closed")
 
-    var init_draw = ov.cvars.get(CVAR_DEBUG_DRAW)
+    var init_draw = cvars.get(CVAR_DEBUG_DRAW)
     inp.begin_frame(); inp.set_key(KEY_ENTER, True)
     ctx.assert_false(ov.handle_input(inp), "F5 slider interaction must not swallow game input")
-    ctx.assert_true(ov.cvars.get(CVAR_DEBUG_DRAW) != init_draw, "ENTER toggles selected debug.draw CVar flag")
-    var init_range = ov.cvars.get(CVAR_DEBUG_RANGE)
+    ctx.assert_true(cvars.get(CVAR_DEBUG_DRAW) != init_draw, "ENTER toggles selected debug.draw CVar flag")
+    var init_range = cvars.get(CVAR_DEBUG_RANGE)
     inp.begin_frame(); inp.set_key(KEY_DOWN, True); inp.set_key(KEY_RIGHT, True)
     _ = ov.handle_input(inp)
-    ctx.assert_approx(ov.cvars.get(CVAR_DEBUG_RANGE), init_range + Float32(5.0), Float32(0.01), "DOWN+RIGHT increments debug.range CVar by 5")
+    ctx.assert_approx(cvars.get(CVAR_DEBUG_RANGE), init_range + Float32(5.0), Float32(0.01), "DOWN+RIGHT increments debug.range CVar by 5")
     inp.begin_frame(); inp.set_key(KEY_LEFT, True)
     _ = ov.handle_input(inp)
-    ctx.assert_approx(ov.cvars.get(CVAR_DEBUG_RANGE), init_range, Float32(0.01), "LEFT decrements debug.range CVar back")
+    ctx.assert_approx(cvars.get(CVAR_DEBUG_RANGE), init_range, Float32(0.01), "LEFT decrements debug.range CVar back")
 
     var canvas = SimdCanvas(900, 600)
     canvas.clear()
