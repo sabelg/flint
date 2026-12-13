@@ -6,6 +6,11 @@ on:
         description: 'Optional run ID from this branch to retest existing SDK and scene artifacts'
         type: string
         required: false
+      verify_host:
+        description: 'Host to retest when using an existing package run'
+        type: choice
+        default: all
+        options: [all, linux-x86_64, linux-arm64, macos-arm64]
   push:
     branches: [main, tweak-panel, 'codex/wasm32-sdk-*']
     paths: &sources
@@ -85,11 +90,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: &hosts
-          - {runner: ubuntu-24.04, host: linux-x86_64}
-          - {runner: ubuntu-24.04-arm, host: linux-arm64}
-          - {runner: macos-15, host: macos-arm64}
-    runs-on: ${{ matrix.runner }}
+        host: [linux-x86_64, linux-arm64, macos-arm64]
+    runs-on: &native-runner ${{ fromJSON('{"linux-x86_64":"ubuntu-24.04","linux-arm64":"ubuntu-24.04-arm","macos-arm64":"macos-15"}')[matrix.host] }}
     timeout-minutes: 240
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -110,8 +112,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: *hosts
-    runs-on: ${{ matrix.runner }}
+        host: ${{ fromJSON(inputs.package_run && inputs.verify_host && inputs.verify_host != 'all' && format('["{0}"]', inputs.verify_host) || '["linux-x86_64","linux-arm64","macos-arm64"]') }}
+    runs-on: *native-runner
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
