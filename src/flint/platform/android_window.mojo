@@ -91,10 +91,33 @@ comptime ANATIVE_WINDOW_BUFFER_BYTES: Int = 48  # `sizeof(ANativeWindow_Buffer)`
 # LP64 `ANativeActivity` / `ANativeActivityCallbacks` field offsets (`android/native_activity.h`).
 comptime ANATIVE_ACTIVITY_OFF_CALLBACKS: Int = 0
 comptime ANATIVE_ACTIVITY_OFF_VM: Int = 8
+comptime ANATIVE_ACTIVITY_OFF_ENV: Int = 16
+comptime ANATIVE_ACTIVITY_OFF_CLAZZ: Int = 24
 comptime ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH: Int = 32
 comptime ANATIVE_ACTIVITY_OFF_SDK_VERSION: Int = 48
 comptime ANATIVE_ACTIVITY_OFF_INSTANCE: Int = 56
 comptime ANATIVE_ACTIVITY_OFF_ASSET_MANAGER: Int = 64
+
+# Standard JNI `JavaVM` / `JNIEnv` LP64 function-table indices (`jni.h`).
+comptime JNI_OK: Int32 = 0
+comptime JNI_VERSION_1_6: Int32 = 0x00010006
+comptime JNI_VM_ATTACH_CURRENT_THREAD: Int = 4
+comptime JNI_VM_DETACH_CURRENT_THREAD: Int = 5
+comptime JNI_VM_GET_ENV: Int = 6
+comptime JNI_ENV_EXCEPTION_CLEAR: Int = 17
+comptime JNI_ENV_DELETE_LOCAL_REF: Int = 23
+comptime JNI_ENV_GET_OBJECT_CLASS: Int = 31
+comptime JNI_ENV_GET_METHOD_ID: Int = 33
+comptime JNI_ENV_CALL_OBJECT_METHOD_A: Int = 36
+comptime JNI_ENV_CALL_BOOLEAN_METHOD_A: Int = 39
+comptime JNI_ENV_CALL_INT_METHOD_A: Int = 51
+comptime JNI_ENV_GET_FIELD_ID: Int = 94
+comptime JNI_ENV_GET_INT_FIELD: Int = 100
+comptime JNI_ENV_NEW_STRING_UTF: Int = 167
+comptime JNI_ENV_EXCEPTION_CHECK: Int = 228
+comptime ANDROID_WINDOW_INSETS_TYPE_IME: Int32 = 8  # `WindowInsets.Type.ime()` (API 30+)
+comptime ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT: Int32 = 1
+comptime ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY: Int32 = 1
 
 comptime ANATIVE_CB_OFF_START: Int = 0
 comptime ANATIVE_CB_OFF_RESUME: Int = 8
@@ -132,6 +155,10 @@ comptime _AB_INPUT_DIRTY: Int = 14
 comptime _AB_LIFECYCLE_WR: Int = 15
 comptime _AB_LIFECYCLE_RD: Int = 16
 comptime _AB_BOUND_DIRTY: Int = 17
+comptime _AB_ACTIVITY_CLAZZ: Int = 18
+comptime _AB_IME_INSET_HEIGHT: Int = 19
+comptime _AB_IME_VISIBLE: Int = 20
+comptime _AB_IME_DIRTY: Int = 21
 comptime _AB_LIFECYCLE_RING_BASE: Int = 32
 comptime _AB_LIFECYCLE_RING_CAP: Int = 64
 
@@ -296,6 +323,7 @@ def ANativeActivity_onCreate(activity_ptr: UInt64, saved_state_ptr: UInt64, save
     var act_addr = Int(activity_ptr)
     var cb_ptr = Int(Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CALLBACKS)[unsafe_offset=0])
     var vm_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_VM)[unsafe_offset=0]
+    var clazz_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_CLAZZ)[unsafe_offset=0]
     var data_path_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_INTERNAL_DATA_PATH)[unsafe_offset=0]
     var sdk_ver = Int64(Pointer[Int32, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_SDK_VERSION)[unsafe_offset=0])
     var asset_mgr_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=act_addr + ANATIVE_ACTIVITY_OFF_ASSET_MANAGER)[unsafe_offset=0]
@@ -305,6 +333,7 @@ def ANativeActivity_onCreate(activity_ptr: UInt64, saved_state_ptr: UInt64, save
 
     _ab_store(_AB_ACTIVITY_PTR, Int64(activity_ptr))
     _ab_store(_AB_VM_PTR, Int64(vm_ptr))
+    _ab_store(_AB_ACTIVITY_CLAZZ, Int64(clazz_ptr))
     _ab_store(_AB_ASSET_MGR_PTR, Int64(asset_mgr_ptr))
     _ab_store(_AB_DATA_PATH_PTR, Int64(data_path_ptr))
     _ab_store(_AB_SDK_VERSION, sdk_ver if sdk_ver > 0 else Int64(33))
@@ -324,6 +353,176 @@ def ANativeActivity_onCreate(activity_ptr: UInt64, saved_state_ptr: UInt64, save
         Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_INPUT_DESTROYED)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_input_queue_destroyed)
         Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_CONTENT_RECT)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_content_rect_changed)
         Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=cb_ptr + ANATIVE_CB_OFF_LOW_MEMORY)[unsafe_offset=0] = _fn_addr_1(_android_cb_on_low_memory)
+
+
+@export("flint_android_on_window_insets_ime")
+def flint_android_on_window_insets_ime(ime_height_px: Int32, ime_visible: Int32) abi("C"):
+    """C-ABI hook for Android `View.OnApplyWindowInsetsListener` / `WindowInsets.Type.ime()` height propagation."""
+    var h = Int64(ime_height_px) if ime_height_px > Int32(0) else Int64(0)
+    var vis = Int64(1) if (ime_visible != Int32(0) or h > Int64(0)) else Int64(0)
+    _ab_store(_AB_IME_INSET_HEIGHT, h)
+    _ab_store(_AB_IME_VISIBLE, vis)
+    _ab_store(_AB_IME_DIRTY, Int64(1))
+
+
+def _jni_vtbl_ptr(handle: UInt64) -> UInt64:
+    if handle == 0:
+        return UInt64(0)
+    return Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(handle))[unsafe_offset=0]
+
+
+def _jni_fn_at(vtbl: UInt64, slot: Int) -> Int:
+    if vtbl == 0 or slot < 0:
+        return 0
+    return Int(Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(vtbl) + slot * 8)[unsafe_offset=0])
+
+
+def _jni_attach_current_thread(java_vm: UInt64) -> Tuple[UInt64, Bool]:
+    """Acquires `JNIEnv*` via `JavaVM->GetEnv` or `JavaVM->AttachCurrentThread`, returning `(env, did_attach)`."""
+    if java_vm == 0:
+        return (UInt64(0), False)
+    var vm_vtbl = _jni_vtbl_ptr(java_vm)
+    if vm_vtbl == 0:
+        return (UInt64(0), False)
+    var env_slot = List[UInt64](length=1, fill=UInt64(0))
+    var fn_get_env = _jni_fn_at(vm_vtbl, JNI_VM_GET_ENV)
+    if fn_get_env != 0:
+        comptime GetEnvFn = def(UInt64, Int, Int32) thin abi("C") -> Int32
+        var rc = Pointer(to=fn_get_env).unsafe_bitcast[GetEnvFn]()[unsafe_offset=0](
+            java_vm, Int(env_slot.unsafe_ptr()), JNI_VERSION_1_6
+        )
+        var got_env = env_slot[0]
+        if rc == JNI_OK and got_env != 0:
+            return (got_env, False)
+    env_slot[0] = UInt64(0)
+    var fn_attach = _jni_fn_at(vm_vtbl, JNI_VM_ATTACH_CURRENT_THREAD)
+    if fn_attach != 0:
+        comptime AttachFn = def(UInt64, Int, Int) thin abi("C") -> Int32
+        var rc = Pointer(to=fn_attach).unsafe_bitcast[AttachFn]()[unsafe_offset=0](
+            java_vm, Int(env_slot.unsafe_ptr()), 0
+        )
+        var att_env = env_slot[0]
+        if rc == JNI_OK and att_env != 0:
+            return (att_env, True)
+    return (UInt64(0), False)
+
+
+def _jni_detach_if_attached(java_vm: UInt64, did_attach: Bool):
+    if not did_attach or java_vm == 0:
+        return
+    var vm_vtbl = _jni_vtbl_ptr(java_vm)
+    var fn_detach = _jni_fn_at(vm_vtbl, JNI_VM_DETACH_CURRENT_THREAD)
+    if fn_detach != 0:
+        comptime DetachFn = def(UInt64) thin abi("C") -> Int32
+        _ = Pointer(to=fn_detach).unsafe_bitcast[DetachFn]()[unsafe_offset=0](java_vm)
+
+
+def _jni_clear_exception(env: UInt64, env_vtbl: UInt64):
+    var fn_chk = _jni_fn_at(env_vtbl, JNI_ENV_EXCEPTION_CHECK)
+    if fn_chk == 0:
+        return
+    comptime ExcChkFn = def(UInt64) thin abi("C") -> UInt8
+    if Pointer(to=fn_chk).unsafe_bitcast[ExcChkFn]()[unsafe_offset=0](env) != UInt8(0):
+        var fn_clr = _jni_fn_at(env_vtbl, JNI_ENV_EXCEPTION_CLEAR)
+        if fn_clr != 0:
+            comptime ExcClrFn = def(UInt64) thin abi("C") -> None
+            Pointer(to=fn_clr).unsafe_bitcast[ExcClrFn]()[unsafe_offset=0](env)
+
+
+def _jni_del_local(env: UInt64, env_vtbl: UInt64, obj: UInt64):
+    if obj == 0:
+        return
+    var fn_del = _jni_fn_at(env_vtbl, JNI_ENV_DELETE_LOCAL_REF)
+    if fn_del != 0:
+        comptime DelFn = def(UInt64, UInt64) thin abi("C") -> None
+        Pointer(to=fn_del).unsafe_bitcast[DelFn]()[unsafe_offset=0](env, obj)
+
+
+def _jni_get_object_class(env: UInt64, env_vtbl: UInt64, obj: UInt64) -> UInt64:
+    if obj == 0:
+        return UInt64(0)
+    var fn_cls = _jni_fn_at(env_vtbl, JNI_ENV_GET_OBJECT_CLASS)
+    if fn_cls == 0:
+        return UInt64(0)
+    comptime GetClsFn = def(UInt64, UInt64) thin abi("C") -> UInt64
+    return Pointer(to=fn_cls).unsafe_bitcast[GetClsFn]()[unsafe_offset=0](env, obj)
+
+
+def _jni_get_method_id(env: UInt64, env_vtbl: UInt64, cls: UInt64, name: String, sig: String) -> UInt64:
+    if cls == 0:
+        return UInt64(0)
+    var fn_mid = _jni_fn_at(env_vtbl, JNI_ENV_GET_METHOD_ID)
+    if fn_mid == 0:
+        return UInt64(0)
+    var n_owned = name
+    var s_owned = sig
+    comptime GetMidFn = def(UInt64, UInt64, Int, Int) thin abi("C") -> UInt64
+    var mid = Pointer(to=fn_mid).unsafe_bitcast[GetMidFn]()[unsafe_offset=0](
+        env, cls, Int(n_owned.as_c_string_span().ptr()), Int(s_owned.as_c_string_span().ptr())
+    )
+    _ = n_owned.byte_length()
+    _ = s_owned.byte_length()
+    return mid
+
+
+def _jni_get_field_id(env: UInt64, env_vtbl: UInt64, cls: UInt64, name: String, sig: String) -> UInt64:
+    if cls == 0:
+        return UInt64(0)
+    var fn_fid = _jni_fn_at(env_vtbl, JNI_ENV_GET_FIELD_ID)
+    if fn_fid == 0:
+        return UInt64(0)
+    var n_owned = name
+    var s_owned = sig
+    comptime GetFidFn = def(UInt64, UInt64, Int, Int) thin abi("C") -> UInt64
+    var fid = Pointer(to=fn_fid).unsafe_bitcast[GetFidFn]()[unsafe_offset=0](
+        env, cls, Int(n_owned.as_c_string_span().ptr()), Int(s_owned.as_c_string_span().ptr())
+    )
+    _ = n_owned.byte_length()
+    _ = s_owned.byte_length()
+    return fid
+
+
+def _jni_new_string_utf(env: UInt64, env_vtbl: UInt64, text: String) -> UInt64:
+    var fn_str = _jni_fn_at(env_vtbl, JNI_ENV_NEW_STRING_UTF)
+    if fn_str == 0:
+        return UInt64(0)
+    var owned = text
+    comptime NewStrFn = def(UInt64, Int) thin abi("C") -> UInt64
+    var s = Pointer(to=fn_str).unsafe_bitcast[NewStrFn]()[unsafe_offset=0](
+        env, Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return s
+
+
+def _jni_call_obj_a(env: UInt64, env_vtbl: UInt64, obj: UInt64, mid: UInt64, args_ptr: Int) -> UInt64:
+    if obj == 0 or mid == 0:
+        return UInt64(0)
+    var fn_call = _jni_fn_at(env_vtbl, JNI_ENV_CALL_OBJECT_METHOD_A)
+    if fn_call == 0:
+        return UInt64(0)
+    comptime CallObjAFn = def(UInt64, UInt64, UInt64, Int) thin abi("C") -> UInt64
+    return Pointer(to=fn_call).unsafe_bitcast[CallObjAFn]()[unsafe_offset=0](env, obj, mid, args_ptr)
+
+
+def _jni_call_bool_a(env: UInt64, env_vtbl: UInt64, obj: UInt64, mid: UInt64, args_ptr: Int) -> Bool:
+    if obj == 0 or mid == 0:
+        return False
+    var fn_call = _jni_fn_at(env_vtbl, JNI_ENV_CALL_BOOLEAN_METHOD_A)
+    if fn_call == 0:
+        return False
+    comptime CallBoolAFn = def(UInt64, UInt64, UInt64, Int) thin abi("C") -> UInt8
+    return Pointer(to=fn_call).unsafe_bitcast[CallBoolAFn]()[unsafe_offset=0](env, obj, mid, args_ptr) != UInt8(0)
+
+
+def _jni_get_int_field(env: UInt64, env_vtbl: UInt64, obj: UInt64, fid: UInt64) -> Int32:
+    if obj == 0 or fid == 0:
+        return Int32(0)
+    var fn_gf = _jni_fn_at(env_vtbl, JNI_ENV_GET_INT_FIELD)
+    if fn_gf == 0:
+        return Int32(0)
+    comptime GetIntFieldFn = def(UInt64, UInt64, UInt64) thin abi("C") -> Int32
+    return Pointer(to=fn_gf).unsafe_bitcast[GetIntFieldFn]()[unsafe_offset=0](env, obj, fid)
 
 
 @fieldwise_init
@@ -467,6 +666,12 @@ struct AndroidWindow(WindowBackend):
     var fn_sq_enable: Int
     var fn_sq_set_rate: Int
     var fn_sq_get_events: Int
+    var fn_show_soft_input: Int
+    var fn_hide_soft_input: Int
+    var activity_clazz_ptr: UInt64
+    var jni_ime_dispatch_count: Int
+    var jni_last_attached: Bool
+    var ime_inset_from_window_insets: Bool
 
     def __init__(out self):
         self.lib_android = 0
@@ -538,6 +743,12 @@ struct AndroidWindow(WindowBackend):
         self.fn_sq_enable = 0
         self.fn_sq_set_rate = 0
         self.fn_sq_get_events = 0
+        self.fn_show_soft_input = 0
+        self.fn_hide_soft_input = 0
+        self.activity_clazz_ptr = 0
+        self.jni_ime_dispatch_count = 0
+        self.jni_last_attached = False
+        self.ime_inset_from_window_insets = False
 
     def __moveinit__(out self, deinit existing: Self):
         self.lib_android = existing.lib_android
@@ -609,6 +820,12 @@ struct AndroidWindow(WindowBackend):
         self.fn_sq_enable = existing.fn_sq_enable
         self.fn_sq_set_rate = existing.fn_sq_set_rate
         self.fn_sq_get_events = existing.fn_sq_get_events
+        self.fn_show_soft_input = existing.fn_show_soft_input
+        self.fn_hide_soft_input = existing.fn_hide_soft_input
+        self.activity_clazz_ptr = existing.activity_clazz_ptr
+        self.jni_ime_dispatch_count = existing.jni_ime_dispatch_count
+        self.jni_last_attached = existing.jni_last_attached
+        self.ime_inset_from_window_insets = existing.ime_inset_from_window_insets
         existing.lib_android = 0
         existing.sensor_queue_ptr = 0
         existing.input_queue_ptr = 0
@@ -657,6 +874,8 @@ struct AndroidWindow(WindowBackend):
         self.fn_sq_enable = dl_sym(self.lib_android, "ASensorEventQueue_enableSensor")
         self.fn_sq_set_rate = dl_sym(self.lib_android, "ASensorEventQueue_setEventRate")
         self.fn_sq_get_events = dl_sym(self.lib_android, "ASensorEventQueue_getEvents")
+        self.fn_show_soft_input = dl_sym(self.lib_android, "ANativeActivity_showSoftInput")
+        self.fn_hide_soft_input = dl_sym(self.lib_android, "ANativeActivity_hideSoftInput")
         return True
 
     def bind_native_activity(
@@ -666,12 +885,15 @@ struct AndroidWindow(WindowBackend):
         asset_manager_ptr: UInt64 = 0,
         internal_data_path: String = "",
         api_level: Int = 33,
+        activity_clazz_ptr: UInt64 = 0,
     ):
-        """Binds `ANativeActivity`, `JavaVM`, and `AAssetManager` handles from `ANativeActivity_onCreate`."""
+        """Binds `ANativeActivity`, `JavaVM`, `jobject clazz`, and `AAssetManager` handles from `ANativeActivity_onCreate`."""
         self.contract.native_activity_ptr = activity_ptr
         self.contract.java_vm_ptr = java_vm_ptr
         self.contract.asset_manager_ptr = asset_manager_ptr
         self.contract.api_level = api_level
+        if activity_clazz_ptr != 0:
+            self.activity_clazz_ptr = activity_clazz_ptr
         if internal_data_path.byte_length() > 0:
             self.contract.internal_data_path = internal_data_path
 
@@ -844,10 +1066,11 @@ struct AndroidWindow(WindowBackend):
             _ab_store(_AB_BOUND_DIRTY, Int64(0))
             var act = UInt64(_ab_load(_AB_ACTIVITY_PTR))
             var vm = UInt64(_ab_load(_AB_VM_PTR))
+            var clazz = UInt64(_ab_load(_AB_ACTIVITY_CLAZZ))
             var am = UInt64(_ab_load(_AB_ASSET_MGR_PTR))
             var data_path = _read_c_string_from_addr(Int(_ab_load(_AB_DATA_PATH_PTR)))
             var sdk = Int(_ab_load(_AB_SDK_VERSION))
-            self.bind_native_activity(act, vm, am, data_path, sdk if sdk > 0 else 33)
+            self.bind_native_activity(act, vm, am, data_path, sdk if sdk > 0 else 33, clazz)
 
         var win_dirty = _ab_load(_AB_WINDOW_DIRTY)
         if win_dirty != 0:
@@ -872,6 +1095,12 @@ struct AndroidWindow(WindowBackend):
             var right = Float32(max(0, self.width - right_edge)) if right_edge > 0 else Float32(0.0)
             var bottom = Float32(max(0, self.height - bottom_edge)) if bottom_edge > 0 else Float32(0.0)
             self.set_safe_area_insets(top, bottom, left, right)
+
+        if _ab_load(_AB_IME_DIRTY) != 0:
+            _ab_store(_AB_IME_DIRTY, Int64(0))
+            var ime_h = Float32(max(Int64(0), _ab_load(_AB_IME_INSET_HEIGHT)))
+            var ime_vis = _ab_load(_AB_IME_VISIBLE) != Int64(0)
+            self.on_window_insets_changed(ime_h, ime_vis)
 
         var wr = Int(_ab_load(_AB_LIFECYCLE_WR))
         var rd = Int(_ab_load(_AB_LIFECYCLE_RD))
@@ -1232,10 +1461,177 @@ struct AndroidWindow(WindowBackend):
     def thermal_power_state(self) -> ThermalPowerState:
         return self.thermal_state
 
+    def on_window_insets_changed(
+        mut self,
+        ime_bottom_px: Float32,
+        ime_visible: Bool,
+        nav_bottom_px: Float32 = Float32(-1.0),
+        status_top_px: Float32 = Float32(-1.0),
+        cutout_left_px: Float32 = Float32(-1.0),
+        cutout_right_px: Float32 = Float32(-1.0),
+    ):
+        """Propagates Android `WindowInsets` (`WindowInsets.Type.ime()` & system bars) into `vkb` & `safe_insets`."""
+        var clamped_ime = max(Float32(0.0), min(Float32(self.height), ime_bottom_px))
+        self.vkb.visible = ime_visible or clamped_ime > Float32(0.0)
+        self.vkb.inset_height_px = clamped_ime if self.vkb.visible else Float32(0.0)
+        self.ime_inset_from_window_insets = True
+        if nav_bottom_px >= Float32(0.0) or status_top_px >= Float32(0.0) or cutout_left_px >= Float32(0.0) or cutout_right_px >= Float32(0.0):
+            var top = status_top_px if status_top_px >= Float32(0.0) else self.safe_insets.top
+            var bot = nav_bottom_px if nav_bottom_px >= Float32(0.0) else self.safe_insets.bottom
+            var left = cutout_left_px if cutout_left_px >= Float32(0.0) else self.safe_insets.left
+            var right = cutout_right_px if cutout_right_px >= Float32(0.0) else self.safe_insets.right
+            self.set_safe_area_insets(top, bot, left, right)
+
+    def dispatch_jni_soft_keyboard(mut self, visible: Bool) -> Bool:
+        """Dispatches soft-keyboard show/hide via JNI `AttachCurrentThread` -> `InputMethodManager`
+        (`showSoftInput` / `hideSoftInputFromWindow`), falling back to `ANativeActivity_showSoftInput`."""
+        if self.contract.java_vm_ptr != 0 and self.activity_clazz_ptr != 0:
+            var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+            var env = att[0]
+            var did_attach = att[1]
+            self.jni_last_attached = did_attach
+            if env != 0:
+                var env_vtbl = _jni_vtbl_ptr(env)
+                var dispatched = False
+                if env_vtbl != 0:
+                    var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
+                    var mid_get_svc = _jni_get_method_id(
+                        env, env_vtbl, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"
+                    )
+                    var mid_get_win = _jni_get_method_id(
+                        env, env_vtbl, act_cls, "getWindow", "()Landroid/view/Window;"
+                    )
+                    var svc_name = _jni_new_string_utf(env, env_vtbl, "input_method")
+                    var svc_args = List[Int64](length=1, fill=Int64(svc_name))
+                    var imm = _jni_call_obj_a(env, env_vtbl, self.activity_clazz_ptr, mid_get_svc, Int(svc_args.unsafe_ptr()))
+                    var win = _jni_call_obj_a(env, env_vtbl, self.activity_clazz_ptr, mid_get_win, 0)
+                    _ = len(svc_args)
+                    var win_cls = _jni_get_object_class(env, env_vtbl, win)
+                    var mid_decor = _jni_get_method_id(env, env_vtbl, win_cls, "getDecorView", "()Landroid/view/View;")
+                    var decor = _jni_call_obj_a(env, env_vtbl, win, mid_decor, 0)
+                    var imm_cls = _jni_get_object_class(env, env_vtbl, imm)
+                    if imm != 0 and decor != 0 and imm_cls != 0:
+                        if visible:
+                            var mid_show = _jni_get_method_id(
+                                env, env_vtbl, imm_cls, "showSoftInput", "(Landroid/view/View;I)Z"
+                            )
+                            var show_args = List[Int64](length=2, fill=Int64(0))
+                            show_args[0] = Int64(decor)
+                            show_args[1] = Int64(0)
+                            _ = _jni_call_bool_a(env, env_vtbl, imm, mid_show, Int(show_args.unsafe_ptr()))
+                            _ = len(show_args)
+                            dispatched = mid_show != 0
+                        else:
+                            var view_cls = _jni_get_object_class(env, env_vtbl, decor)
+                            var mid_tok = _jni_get_method_id(
+                                env, env_vtbl, view_cls, "getWindowToken", "()Landroid/os/IBinder;"
+                            )
+                            var tok = _jni_call_obj_a(env, env_vtbl, decor, mid_tok, 0)
+                            var mid_hide = _jni_get_method_id(
+                                env, env_vtbl, imm_cls, "hideSoftInputFromWindow", "(Landroid/os/IBinder;I)Z"
+                            )
+                            var hide_args = List[Int64](length=2, fill=Int64(0))
+                            hide_args[0] = Int64(tok)
+                            hide_args[1] = Int64(0)
+                            _ = _jni_call_bool_a(env, env_vtbl, imm, mid_hide, Int(hide_args.unsafe_ptr()))
+                            _ = len(hide_args)
+                            _jni_del_local(env, env_vtbl, tok)
+                            _jni_del_local(env, env_vtbl, view_cls)
+                            dispatched = mid_hide != 0
+                    _jni_clear_exception(env, env_vtbl)
+                    _jni_del_local(env, env_vtbl, imm_cls)
+                    _jni_del_local(env, env_vtbl, decor)
+                    _jni_del_local(env, env_vtbl, win_cls)
+                    _jni_del_local(env, env_vtbl, win)
+                    _jni_del_local(env, env_vtbl, imm)
+                    _jni_del_local(env, env_vtbl, svc_name)
+                    _jni_del_local(env, env_vtbl, act_cls)
+                _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
+                if dispatched:
+                    self.jni_ime_dispatch_count += 1
+                    return True
+        if self.contract.native_activity_ptr != 0:
+            if visible and self.fn_show_soft_input != 0:
+                comptime ShowSoftFn = def(UInt64, Int32) thin abi("C") -> None
+                Pointer(to=self.fn_show_soft_input).unsafe_bitcast[ShowSoftFn]()[unsafe_offset=0](
+                    self.contract.native_activity_ptr, ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT
+                )
+                self.jni_ime_dispatch_count += 1
+                return True
+            if not visible and self.fn_hide_soft_input != 0:
+                comptime HideSoftFn = def(UInt64, Int32) thin abi("C") -> None
+                Pointer(to=self.fn_hide_soft_input).unsafe_bitcast[HideSoftFn]()[unsafe_offset=0](
+                    self.contract.native_activity_ptr, ANATIVEACTIVITY_HIDE_SOFT_INPUT_IMPLICIT_ONLY
+                )
+                self.jni_ime_dispatch_count += 1
+                return True
+        return False
+
+    def query_window_insets_ime_jni(mut self) -> Bool:
+        """Queries `decorView.getRootWindowInsets().getInsets(WindowInsets.Type.ime()).bottom` via JNI
+        and propagates the live IME height into `self.vkb`."""
+        if self.contract.java_vm_ptr == 0 or self.activity_clazz_ptr == 0:
+            return False
+        var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+        var env = att[0]
+        var did_attach = att[1]
+        self.jni_last_attached = did_attach
+        if env == 0:
+            return False
+        var env_vtbl = _jni_vtbl_ptr(env)
+        var ok = False
+        if env_vtbl != 0:
+            var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
+            var mid_win = _jni_get_method_id(env, env_vtbl, act_cls, "getWindow", "()Landroid/view/Window;")
+            var win = _jni_call_obj_a(env, env_vtbl, self.activity_clazz_ptr, mid_win, 0)
+            var win_cls = _jni_get_object_class(env, env_vtbl, win)
+            var mid_dec = _jni_get_method_id(env, env_vtbl, win_cls, "getDecorView", "()Landroid/view/View;")
+            var decor = _jni_call_obj_a(env, env_vtbl, win, mid_dec, 0)
+            var view_cls = _jni_get_object_class(env, env_vtbl, decor)
+            var mid_rwi = _jni_get_method_id(
+                env, env_vtbl, view_cls, "getRootWindowInsets", "()Landroid/view/WindowInsets;"
+            )
+            var rwi = _jni_call_obj_a(env, env_vtbl, decor, mid_rwi, 0)
+            if rwi != 0:
+                var rwi_cls = _jni_get_object_class(env, env_vtbl, rwi)
+                var mid_get_ins = _jni_get_method_id(
+                    env, env_vtbl, rwi_cls, "getInsets", "(I)Landroid/graphics/Insets;"
+                )
+                var mid_is_vis = _jni_get_method_id(env, env_vtbl, rwi_cls, "isVisible", "(I)Z")
+                var type_arg = List[Int64](length=1, fill=Int64(ANDROID_WINDOW_INSETS_TYPE_IME))
+                var ins = _jni_call_obj_a(env, env_vtbl, rwi, mid_get_ins, Int(type_arg.unsafe_ptr()))
+                var vis = _jni_call_bool_a(env, env_vtbl, rwi, mid_is_vis, Int(type_arg.unsafe_ptr()))
+                _ = len(type_arg)
+                if ins != 0:
+                    var ins_cls = _jni_get_object_class(env, env_vtbl, ins)
+                    var fid_bot = _jni_get_field_id(env, env_vtbl, ins_cls, "bottom", "I")
+                    var bot_px = Int(_jni_get_int_field(env, env_vtbl, ins, fid_bot))
+                    self.on_window_insets_changed(Float32(max(0, bot_px)), vis or bot_px > 0)
+                    _jni_del_local(env, env_vtbl, ins_cls)
+                    _jni_del_local(env, env_vtbl, ins)
+                    ok = True
+                _jni_del_local(env, env_vtbl, rwi_cls)
+                _jni_del_local(env, env_vtbl, rwi)
+            _jni_clear_exception(env, env_vtbl)
+            _jni_del_local(env, env_vtbl, view_cls)
+            _jni_del_local(env, env_vtbl, decor)
+            _jni_del_local(env, env_vtbl, win_cls)
+            _jni_del_local(env, env_vtbl, win)
+            _jni_del_local(env, env_vtbl, act_cls)
+        _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
+        return ok
+
     def set_virtual_keyboard(mut self, visible: Bool, input_type: Int = VKB_TYPE_TEXT):
         self.vkb.visible = visible
         self.vkb.input_type = input_type
-        self.vkb.inset_height_px = Float32(self.height) * Float32(0.32) if visible else Float32(0.0)
+        if not visible:
+            self.vkb.inset_height_px = Float32(0.0)
+            self.ime_inset_from_window_insets = False
+        elif not self.ime_inset_from_window_insets or self.vkb.inset_height_px <= Float32(0.0):
+            self.vkb.inset_height_px = Float32(self.height) * Float32(0.32)
+        _ = self.dispatch_jni_soft_keyboard(visible)
+        if visible:
+            _ = self.query_window_insets_ime_jni()
 
     def virtual_keyboard_visible(self) -> Bool:
         return self.vkb.visible

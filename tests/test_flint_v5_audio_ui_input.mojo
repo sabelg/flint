@@ -65,6 +65,7 @@ from flint.platform.android_window import (
     android_keycode_to_flint_key,
     ANativeActivity_onCreate,
     android_bridge_reset,
+    flint_android_on_window_insets_ime,
     ANATIVE_ACTIVITY_OFF_CALLBACKS,
     ANATIVE_ACTIVITY_OFF_VM,
     ANATIVE_ACTIVITY_OFF_SDK_VERSION,
@@ -73,8 +74,22 @@ from flint.platform.android_window import (
     ANATIVE_CB_OFF_WINDOW_CREATED,
     ANATIVE_CB_OFF_CONTENT_RECT,
     ANATIVE_CB_OFF_LOW_MEMORY,
+    JNI_OK,
+    JNI_VM_ATTACH_CURRENT_THREAD,
+    JNI_VM_DETACH_CURRENT_THREAD,
+    JNI_VM_GET_ENV,
+    JNI_ENV_DELETE_LOCAL_REF,
+    JNI_ENV_GET_OBJECT_CLASS,
+    JNI_ENV_GET_METHOD_ID,
+    JNI_ENV_CALL_OBJECT_METHOD_A,
+    JNI_ENV_CALL_BOOLEAN_METHOD_A,
+    JNI_ENV_GET_FIELD_ID,
+    JNI_ENV_GET_INT_FIELD,
+    JNI_ENV_NEW_STRING_UTF,
+    JNI_ENV_EXCEPTION_CHECK,
 )
 from flint.platform.ios_window import (
+    CAFrameRateRange,
     CGPoint,
     CGRect,
     UIEdgeInsets,
@@ -82,6 +97,7 @@ from flint.platform.ios_window import (
     UI_TOUCH_PHASE_BEGAN,
     UI_TOUCH_PHASE_MOVED,
     UI_TOUCH_PHASE_ENDED,
+    UI_KEYBOARD_TYPE_NUMBER_PAD,
     ios_bridge_reset,
     ios_bridge_bind_objc_runtime,
     _ios_imp_app_will_resign_active,
@@ -89,6 +105,12 @@ from flint.platform.ios_window import (
     _ios_imp_app_did_enter_background,
     _ios_imp_touches_began,
     _ios_imp_metal_view_layer_class,
+    _ios_imp_can_become_first_responder,
+    _ios_imp_has_text,
+    _ios_imp_insert_text,
+    _ios_imp_delete_backward,
+    _ios_imp_keyboard_type,
+    _ios_imp_is_secure_text_entry,
 )
 from flint.platform.audio import (
     alsa_open_pcm,
@@ -194,8 +216,27 @@ from flint.core.build_info import (
     parse_elf_note_flint_stamp,
     read_elf_note_flint_stamp,
 )
-from flint.core.cvars import CVarRegistry
-from flint.devtools.overlays import FlintDevOverlays
+from flint.core.cvars import (
+    CVAR_FLAG_ARCHIVE,
+    CVAR_FLAG_DEV,
+    CVAR_FLAG_READONLY,
+    CVarRegistry,
+)
+from flint.devtools.overlays import (
+    FlintDevOverlays,
+    KEY_GRAVE,
+    KEY_LEFT_SHIFT,
+    KEY_RIGHT_SHIFT,
+    map_console_key_with_shift,
+)
+from flint.render.unrender_fit import (
+    ClosedLoopSceneParams,
+    Line2D,
+    detect_lines_sobel_lsd,
+    extract_vanishing_points_ransac,
+    seed_closed_loop_params_from_image,
+)
+from flint.core.math import Vec2
 from flint.app.settings import GameSettings
 from flint.platform.xkb import (
     XkbKeymap,
@@ -408,7 +449,21 @@ from flint.ui.button_glyphs import (
     resolve_button_glyph_from_input_map,
     resolve_pad_layout,
 )
-from flint.ui.hud import game_hud_with_input_map, resolve_hud_prompt
+from flint.ui.hud import (
+    COLORBLIND_DEUTAN,
+    COLORBLIND_TRITAN,
+    HudAccessibilityConfig,
+    HudSubtitleQueue,
+    apply_hud_cvars_to_context,
+    game_hud,
+    game_hud_from_cvars,
+    game_hud_with_input_map,
+    hud_bar,
+    hud_resolve_locale,
+    hud_subtitles,
+    resolve_hud_prompt,
+)
+from flint.platform.traits import THERMAL_CRITICAL, VKB_TYPE_NUMERIC, VKB_TYPE_PASSWORD, VKB_TYPE_TEXT
 from flint.text.utf8 import decode_utf8, encode_utf8, REPLACEMENT
 from flint.text.ttf import TrueTypeFont
 from flint.text.sdf_bake import (
@@ -6517,6 +6572,366 @@ def test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea() raises:
     sw_ui.end_frame()
 
 
+def _mock_jni_get_env(vm: UInt64, env_out: Int, ver: Int32) abi("C") -> Int32:
+    _ = vm
+    _ = env_out
+    _ = ver
+    return Int32(-2)  # JNI_EDETACHED -> forces AttachCurrentThread path
+
+
+def _mock_jni_attach(vm: UInt64, env_out: Int, args: Int) abi("C") -> Int32:
+    _ = args
+    # Convention for this mock: vm + 8 holds the mock JNIEnv* address, vm + 16 is attach counter
+    var env_ptr = Pointer[UInt64, origin=ImmutAnyOrigin](unsafe_from_address=Int(vm) + 8)[unsafe_offset=0]
+    Pointer[UInt64, origin=MutAnyOrigin](unsafe_from_address=env_out)[unsafe_offset=0] = env_ptr
+    var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(vm) + 16)
+    cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
+    return JNI_OK
+
+
+def _mock_jni_detach(vm: UInt64) abi("C") -> Int32:
+    var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(vm) + 24)
+    cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
+    return JNI_OK
+
+
+def _mock_jni_get_obj_cls(env: UInt64, obj: UInt64) abi("C") -> UInt64:
+    _ = env
+    return obj + UInt64(100) if obj != 0 else UInt64(0)
+
+
+def _mock_jni_get_mid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = sig_p
+    if cls == 0 or name_p == 0:
+        return UInt64(0)
+    var b0 = Int(Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=name_p)[unsafe_offset=0])
+    return UInt64(0x2000 + b0)
+
+
+def _mock_jni_new_str(env: UInt64, utf_p: Int) abi("C") -> UInt64:
+    _ = env
+    return UInt64(0x3000) if utf_p != 0 else UInt64(0)
+
+
+def _mock_jni_call_obj_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = args_p
+    return UInt64(0x4000) if (obj != 0 and mid != 0) else UInt64(0)
+
+
+def _mock_jni_call_bool_a(env: UInt64, obj: UInt64, mid: UInt64, args_p: Int) abi("C") -> UInt8:
+    _ = obj
+    _ = mid
+    _ = args_p
+    # Record bool calls (showSoftInput / hideSoftInputFromWindow / isVisible) at env + 8
+    var cnt_p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(env) + 8)
+    cnt_p[unsafe_offset=0] = cnt_p[unsafe_offset=0] + Int64(1)
+    return UInt8(1)
+
+
+def _mock_jni_get_fid(env: UInt64, cls: UInt64, name_p: Int, sig_p: Int) abi("C") -> UInt64:
+    _ = env
+    _ = sig_p
+    return UInt64(0x5000) if (cls != 0 and name_p != 0) else UInt64(0)
+
+
+def _mock_jni_get_int_field(env: UInt64, obj: UInt64, fid: UInt64) abi("C") -> Int32:
+    _ = env
+    _ = obj
+    _ = fid
+    return Int32(642)  # Mock WindowInsets.Type.ime().bottom = 642 px
+
+
+def _mock_jni_del_local(env: UInt64, obj: UInt64) abi("C"):
+    _ = env
+    _ = obj
+
+
+def _mock_jni_exc_check(env: UInt64) abi("C") -> UInt8:
+    _ = env
+    return UInt8(0)
+
+
+def _v13b_fn_addr[F: AnyType](f: F) -> UInt64:
+    return Pointer(to=f).unsafe_bitcast[UInt64]()[unsafe_offset=0]
+
+
+def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender() raises:
+    """Verifies v13-B cuts (#017, #026, #099, #032):
+      1. `CVarRegistry.save_archive` / `load_archive` (`cvars.cfg`) persisting `CVAR_FLAG_ARCHIVE` CVars.
+      2. `FlintDevOverlays.handle_input` Shift (`340`/`344`) + shifted ASCII symbol mapping (`_`/`:`/`"`).
+      3. `HudAccessibilityConfig` (`hud_scale`, `high_contrast`, `colorblind_mode`, `subtitles_enabled`,
+         `caption_size`) and `ui.locale` consumption across HUD layout/rendering/prompt helpers.
+      4. Android JNI `AttachCurrentThread`/`InputMethodManager` soft-keyboard dispatch & `WindowInsets` IME height.
+      5. iOS ObjC `UIKeyInput` responder hooks & `CADisplayLink` `preferredFrameRateRange` (60-120 Hz ProMotion).
+      6. `unrender_fit` sorted Sobel+LSD seeds, deterministic RANSAC trial cap & image-line camera auto-seeding.
+    """
+    # 1. CVarRegistry.save_archive / load_archive (cvars.cfg)
+    var reg1 = CVarRegistry()
+    var h_bias = reg1.register_float("r.lod_bias", Float32(0.0), Float32(-4.0), Float32(4.0), CVAR_FLAG_ARCHIVE, "LOD bias")
+    var h_cap = reg1.register_int("ui.caption_size", 22, 12, 64, CVAR_FLAG_ARCHIVE, "Caption size")
+    var h_sub = reg1.register_bool("ui.subtitles", True, CVAR_FLAG_ARCHIVE, "Subtitles")
+    var h_loc = reg1.register_string("ui.locale", "en", CVAR_FLAG_ARCHIVE, "UI locale")
+    var h_tmp = reg1.register_int("dev.ephemeral", 5, 0, 100, CVAR_FLAG_DEV, "Non-archived")
+    _ = reg1.register_int("sys.readonly_arch", 7, 0, 100, CVAR_FLAG_ARCHIVE | CVAR_FLAG_READONLY, "RO")
+    assert_true(reg1.set_float(h_bias, Float32(1.25)))
+    assert_true(reg1.set_int(h_cap, 34))
+    assert_true(reg1.set_bool(h_sub, False))
+    assert_true(reg1.set_string(h_loc, 'de-"AT"'))
+    assert_true(reg1.set_int(h_tmp, 99))
+
+    var cfg_path = "/tmp/flint_v13b_cvars.cfg"
+    assert_true(reg1.save_archive(cfg_path))
+    var raw_cfg = String(unsafe_from_utf8=read_bytes(cfg_path))
+    assert_true("r.lod_bias = 1.25" in raw_cfg)
+    assert_true("ui.caption_size = 34" in raw_cfg)
+    assert_true("ui.subtitles = 0" in raw_cfg)
+    assert_false("dev.ephemeral" in raw_cfg)
+    assert_false("sys.readonly_arch" in raw_cfg)
+
+    var reg2 = CVarRegistry()
+    var h2_bias = reg2.register_float("r.lod_bias", Float32(0.0), Float32(-4.0), Float32(4.0), CVAR_FLAG_ARCHIVE, "LOD bias")
+    var h2_cap = reg2.register_int("ui.caption_size", 22, 12, 64, CVAR_FLAG_ARCHIVE, "Caption size")
+    var h2_sub = reg2.register_bool("ui.subtitles", True, CVAR_FLAG_ARCHIVE, "Subtitles")
+    var h2_loc = reg2.register_string("ui.locale", "en", CVAR_FLAG_ARCHIVE, "UI locale")
+    var h2_tmp = reg2.register_int("dev.ephemeral", 5, 0, 100, CVAR_FLAG_DEV, "Non-archived")
+    var loaded_n = reg2.load_archive(cfg_path)
+    assert_true(loaded_n >= 4)
+    assert_true(abs(reg2.get_float(h2_bias) - Float32(1.25)) < Float32(0.001))
+    assert_equal(reg2.get_int(h2_cap), 34)
+    assert_false(reg2.get_bool(h2_sub))
+    assert_equal(reg2.get_string(h2_loc), 'de-"AT"')
+    assert_equal(reg2.get_int(h2_tmp), 5)
+    _ = remove_file(cfg_path)
+
+    # 2. FlintDevOverlays Shift-aware DevConsole typing (`r.lod_bias 2.5`)
+    assert_equal(map_console_key_with_shift(45, True), 95)   # '-' -> '_'
+    assert_equal(map_console_key_with_shift(59, True), 58)   # ';' -> ':'
+    assert_equal(map_console_key_with_shift(39, True), 34)   # "'" -> '"'
+    assert_equal(map_console_key_with_shift(61, True), 43)   # '=' -> '+'
+    assert_equal(map_console_key_with_shift(45, False), 45)  # unshifted '-'
+
+    var ov = FlintDevOverlays()
+    var inp = InputState()
+    inp.begin_frame()
+    inp.set_key(KEY_GRAVE, True)
+    assert_true(ov.handle_input(inp, reg2))
+    assert_true(ov.console.open)
+
+    # Type `r.lod_bias 2.5` using physical keycodes + Left Shift for `_`
+    var keys_seq = [82, 46, 76, 79, 68, 45, 66, 73, 65, 83, 32, 50, 46, 53]
+    var shift_seq = [False, False, False, False, False, True, False, False, False, False, False, False, False, False]
+    for si in range(len(keys_seq)):
+        inp.begin_frame()
+        inp.set_key(KEY_LEFT_SHIFT, shift_seq[si])
+        inp.set_key(keys_seq[si], True)
+        _ = ov.handle_input(inp, reg2)
+        inp.set_key(keys_seq[si], False)
+    assert_equal(ov.console.line, "r.lod_bias 2.5")
+    # Submit with Enter (257)
+    inp.begin_frame()
+    inp.set_key(KEY_LEFT_SHIFT, False)
+    inp.set_key(257, True)
+    _ = ov.handle_input(inp, reg2)
+    assert_true(abs(reg2.get_float(h2_bias) - Float32(2.5)) < Float32(0.001))
+
+    # Also verify Right Shift (344) produces shifted ':' and '"' and uppercase 'A'
+    var rkeys = [65, 59, 39]
+    for ri in range(len(rkeys)):
+        inp.begin_frame()
+        inp.set_key(KEY_RIGHT_SHIFT, True)
+        inp.set_key(rkeys[ri], True)
+        _ = ov.handle_input(inp, reg2)
+        inp.set_key(rkeys[ri], False)
+    assert_equal(ov.console.line, 'A:"')
+
+    # 3. HUD Accessibility (`hud_scale`, `high_contrast`, `colorblind_mode`, `subtitles_enabled`, `caption_size`) & `ui.locale`
+    var hud_cv = CVarRegistry()
+    _ = hud_cv.register_float("ui.hud_scale", Float32(1.35), Float32(0.75), Float32(1.75), CVAR_FLAG_ARCHIVE, "HUD scale")
+    _ = hud_cv.register_bool("ui.high_contrast", True, CVAR_FLAG_ARCHIVE, "High contrast")
+    _ = hud_cv.register_int("ui.colorblind_mode", COLORBLIND_DEUTAN, 0, 3, CVAR_FLAG_ARCHIVE, "Colorblind mode")
+    _ = hud_cv.register_bool("ui.subtitles", True, CVAR_FLAG_ARCHIVE, "Subtitles")
+    _ = hud_cv.register_int("ui.caption_size", 40, 12, 64, CVAR_FLAG_ARCHIVE, "Caption size")
+    _ = hud_cv.register_string("ui.locale", "de", CVAR_FLAG_ARCHIVE, "UI locale")
+    assert_equal(hud_resolve_locale(hud_cv), "de")
+
+    var a11y_cv = HudAccessibilityConfig.from_cvars(hud_cv)
+    assert_true(abs(a11y_cv.hud_scale - Float32(1.35)) < Float32(0.01))
+    assert_true(a11y_cv.high_contrast)
+    assert_equal(a11y_cv.colorblind_mode, COLORBLIND_DEUTAN)
+    assert_true(a11y_cv.subtitles_enabled)
+    assert_equal(a11y_cv.caption_size, 40)
+    var a11y_rt = HudAccessibilityConfig.from_json(a11y_cv.to_json())
+    assert_equal(a11y_rt.caption_size, 40)
+    assert_equal(a11y_rt.colorblind_mode, COLORBLIND_DEUTAN)
+    assert_true(a11y_cv.effective_caption_px() > HudAccessibilityConfig(caption_size=16).effective_caption_px())
+
+    var hctx = UiContext()
+    hctx.screen_w = Float32(1280.0)
+    hctx.screen_h = Float32(720.0)
+    var subq = HudSubtitleQueue()
+    subq.push("Pilot", "Shields at maximum!", Float32(3.0))
+    var n_hud_cv = game_hud_from_cvars(hctx, hud_cv, 75, 100, 12500, subq, show_controls_hint=True)
+    assert_true(n_hud_cv > 0)
+    assert_equal(hctx.catalog.locale, "de")
+    assert_equal(hctx.catalog.format_int(12500), "12.500")
+    # Verify subtitles_enabled=False suppresses hud_subtitles cleanly
+    var a11y_nosub = a11y_cv
+    a11y_nosub.subtitles_enabled = False
+    assert_equal(hud_subtitles(hctx, subq, a11y_nosub), 0)
+    # Verify hud_bar consumes high_contrast + colorblind_mode
+    var bar_before = len(hctx.draw_list.prims)
+    hud_bar(hctx, Float32(20.0), Float32(20.0), Float32(200.0), Float32(10.0), 80, 100, a11y=a11y_cv, use_a11y_color=True)
+    assert_true(len(hctx.draw_list.prims) > bar_before)
+    # Verify resolve_hud_prompt honors colorblind/high-contrast accent adaptation
+    var p_imap = InputMap()
+    var p_def = resolve_hud_prompt(p_imap, "pause", "ESC")
+    var p_cb = resolve_hud_prompt(p_imap, "pause", "ESC", a11y=HudAccessibilityConfig(colorblind_mode=COLORBLIND_TRITAN))
+    assert_true(p_def[2] != p_cb[2])
+
+    # 4. Android JNI AttachCurrentThread / InputMethodManager dispatch + WindowInsets IME height
+    android_bridge_reset()
+    var vm_vtbl = List[UInt64](length=16, fill=UInt64(0))
+    vm_vtbl[JNI_VM_GET_ENV] = _v13b_fn_addr(_mock_jni_get_env)
+    vm_vtbl[JNI_VM_ATTACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_attach)
+    vm_vtbl[JNI_VM_DETACH_CURRENT_THREAD] = _v13b_fn_addr(_mock_jni_detach)
+
+    var env_vtbl = List[UInt64](length=240, fill=UInt64(0))
+    env_vtbl[JNI_ENV_DELETE_LOCAL_REF] = _v13b_fn_addr(_mock_jni_del_local)
+    env_vtbl[JNI_ENV_GET_OBJECT_CLASS] = _v13b_fn_addr(_mock_jni_get_obj_cls)
+    env_vtbl[JNI_ENV_GET_METHOD_ID] = _v13b_fn_addr(_mock_jni_get_mid)
+    env_vtbl[JNI_ENV_CALL_OBJECT_METHOD_A] = _v13b_fn_addr(_mock_jni_call_obj_a)
+    env_vtbl[JNI_ENV_CALL_BOOLEAN_METHOD_A] = _v13b_fn_addr(_mock_jni_call_bool_a)
+    env_vtbl[JNI_ENV_GET_FIELD_ID] = _v13b_fn_addr(_mock_jni_get_fid)
+    env_vtbl[JNI_ENV_GET_INT_FIELD] = _v13b_fn_addr(_mock_jni_get_int_field)
+    env_vtbl[JNI_ENV_NEW_STRING_UTF] = _v13b_fn_addr(_mock_jni_new_str)
+    env_vtbl[JNI_ENV_EXCEPTION_CHECK] = _v13b_fn_addr(_mock_jni_exc_check)
+
+    var mock_env = List[UInt64](length=4, fill=UInt64(0))
+    mock_env[0] = UInt64(Int(env_vtbl.unsafe_ptr()))
+    var mock_vm = List[UInt64](length=4, fill=UInt64(0))
+    mock_vm[0] = UInt64(Int(vm_vtbl.unsafe_ptr()))
+    mock_vm[1] = UInt64(Int(mock_env.unsafe_ptr()))
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.bind_native_activity(
+        activity_ptr=UInt64(0x1111),
+        java_vm_ptr=UInt64(Int(mock_vm.unsafe_ptr())),
+        activity_clazz_ptr=UInt64(0x2222),
+    )
+    aw.set_virtual_keyboard(True, VKB_TYPE_TEXT)
+    assert_true(aw.virtual_keyboard_visible())
+    assert_true(aw.jni_ime_dispatch_count >= 1)
+    assert_true(aw.jni_last_attached)
+    assert_true(Int(mock_vm[2]) >= 2)  # AttachCurrentThread invoked for showSoftInput + WindowInsets query
+    assert_equal(mock_vm[2], mock_vm[3])  # Every AttachCurrentThread balanced by DetachCurrentThread
+    assert_true(Int(mock_env[1]) >= 2)  # showSoftInput + isVisible called
+    assert_true(abs(aw.vkb.inset_height_px - Float32(642.0)) < Float32(0.5))  # WindowInsets.Type.ime().bottom propagated!
+
+    # Bridge C-ABI WindowInsets IME callback overrides height cleanly
+    flint_android_on_window_insets_ime(Int32(710), Int32(1))
+    aw.sync_native_activity_bridge()
+    assert_true(abs(aw.vkb.inset_height_px - Float32(710.0)) < Float32(0.5))
+
+    aw.set_virtual_keyboard(False)
+    assert_false(aw.virtual_keyboard_visible())
+    assert_true(abs(aw.vkb.inset_height_px) < Float32(0.1))
+    assert_true(aw.jni_ime_dispatch_count >= 2)
+    _ = len(vm_vtbl)
+    _ = len(env_vtbl)
+    _ = len(mock_env)
+    _ = len(mock_vm)
+    aw.shutdown()
+
+    # 5. iOS ObjC UIKeyInput responder hooks & CADisplayLink ProMotion (60-120 Hz) pacing
+    ios_bridge_reset()
+    var iw = IosWindow()
+    _ = iw.initialize(1179, 2556)
+    assert_equal(_ios_imp_can_become_first_responder(UInt64(1), 0), UInt8(1))
+    assert_equal(_ios_imp_has_text(UInt64(1), 0), UInt8(1))
+    iw.set_virtual_keyboard(True, VKB_TYPE_NUMERIC)
+    assert_equal(_ios_imp_keyboard_type(UInt64(1), 0), UI_KEYBOARD_TYPE_NUMBER_PAD)
+    assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(0))
+    iw.set_virtual_keyboard(True, VKB_TYPE_PASSWORD)
+    assert_equal(_ios_imp_is_secure_text_entry(UInt64(1), 0), UInt8(1))
+    # Deliver UTF-8 text & deleteBackward through ObjC UIKeyInput IMPs
+    var sample_txt = String("hi!")
+    _ios_imp_insert_text(UInt64(1), 0, UInt64(Int(sample_txt.as_c_string_span().ptr())))
+    _ = sample_txt.byte_length()
+    _ios_imp_delete_backward(UInt64(1), 0)
+    _ios_imp_delete_backward(UInt64(1), 0)
+    assert_equal(iw.drain_text_input(), "hi!")
+    assert_equal(iw.drain_delete_backward_count(), 2)
+
+    # CADisplayLink ProMotion 60-120 Hz pacing & thermal throttling step-down
+    var promo = iw.configure_promotion_pacing(True, Float32(60.0), Float32(120.0))
+    assert_true(iw.promotion_enabled)
+    assert_true(abs(promo.minimum - Float32(60.0)) < Float32(0.01))
+    assert_true(abs(promo.maximum - Float32(120.0)) < Float32(0.01))
+    assert_true(abs(promo.preferred - Float32(120.0)) < Float32(0.01))
+    assert_true(abs(iw.target_frame_interval_ms() - Float32(1000.0 / 120.0)) < Float32(0.05))
+    iw.thermal_state.thermal_state = THERMAL_CRITICAL
+    var throt = iw.configure_promotion_pacing(True, Float32(60.0), Float32(120.0))
+    assert_true(throt.preferred <= Float32(30.1))
+    assert_false(iw.promotion_enabled)
+    iw.shutdown()
+
+    # 6. unrender_fit: sorted Sobel+LSD seeds, deterministic RANSAC trial cap & camera auto-seed
+    var test_lines = List[Line2D]()
+    var vp_a = Vec2(Float32(-120.0), Float32(32.0))
+    var vp_b = Vec2(Float32(184.0), Float32(32.0))
+    for k in range(24):
+        var t = Float32(k) / Float32(23.0)
+        var p1 = Vec2(Float32(12.0) + t * Float32(40.0), Float32(8.0) + t * Float32(48.0))
+        var v1 = vp_a - p1
+        var d1 = v1 * (Float32(1.0) / max(Float32(1.0e-5), v1.length()))
+        test_lines.append(Line2D(p1, p1 + d1 * Float32(14.0)))
+        var p2 = Vec2(Float32(52.0) - t * Float32(40.0), Float32(10.0) + t * Float32(44.0))
+        var v2 = vp_b - p2
+        var d2 = v2 * (Float32(1.0) / max(Float32(1.0e-5), v2.length()))
+        test_lines.append(Line2D(p2, p2 + d2 * Float32(14.0)))
+    # 48 lines -> 1128 pairs > max_trials=64 -> exercises deterministic bounded sampling
+    var vp_r1 = extract_vanishing_points_ransac(test_lines, Float32(2.5), max_trials=64)
+    var vp_r2 = extract_vanishing_points_ransac(test_lines, Float32(2.5), max_trials=64)
+    assert_true(vp_r1[0])
+    assert_true(abs(vp_r1[1].x - vp_r2[1].x) < Float32(1.0e-5))
+    assert_true(abs(vp_r1[2].x - vp_r2[2].x) < Float32(1.0e-5))
+
+    # Synthesize crisp 64x64 perspective grid image with two orthogonal VPs to verify sorted LSD + auto-seed
+    var iw_u = 64
+    var ih_u = 64
+    var img_u = List[UInt8](length=iw_u * ih_u * 4, fill=UInt8(20))
+    for i in range(iw_u * ih_u):
+        img_u[i * 4 + 3] = UInt8(255)
+    for li in range(8):
+        var y0 = Float32(6 + li * 7)
+        # Draw lines converging toward vp_a and vp_b
+        var va = vp_a - Vec2(Float32(56.0), y0)
+        var dir_a = va * (Float32(1.0) / max(Float32(1.0e-5), va.length()))
+        var vb = vp_b - Vec2(Float32(8.0), y0)
+        var dir_b = vb * (Float32(1.0) / max(Float32(1.0e-5), vb.length()))
+        for step in range(44):
+            var pa = Vec2(Float32(56.0), y0) + dir_a * Float32(step)
+            var ax = Int(pa.x); var ay = Int(pa.y)
+            if ax >= 1 and ax < iw_u - 1 and ay >= 1 and ay < ih_u - 1:
+                var b = (ay * iw_u + ax) * 4
+                img_u[b] = UInt8(245); img_u[b + 1] = UInt8(245); img_u[b + 2] = UInt8(245)
+            var pb = Vec2(Float32(8.0), y0) + dir_b * Float32(step)
+            var bx = Int(pb.x); var by = Int(pb.y)
+            if bx >= 1 and bx < iw_u - 1 and by >= 1 and by < ih_u - 1:
+                var b = (by * iw_u + bx) * 4
+                img_u[b] = UInt8(245); img_u[b + 1] = UInt8(245); img_u[b + 2] = UInt8(245)
+    var det_lines = detect_lines_sobel_lsd(img_u, iw_u, ih_u, grad_thresh=Float32(20.0), min_length_px=Float32(6.0))
+    assert_true(len(det_lines) >= 4)
+    var seeded = seed_closed_loop_params_from_image(img_u, iw_u, ih_u, ClosedLoopSceneParams(), grad_thresh=Float32(20.0), min_length_px=Float32(6.0))
+    assert_true(seeded[3] >= 4)
+    if seeded[0]:
+        assert_true(seeded[1].use_perspective_6dof)
+        assert_true(seeded[1].cam_fov_y_deg >= Float32(15.0) and seeded[1].cam_fov_y_deg <= Float32(120.0))
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -6568,6 +6983,8 @@ def main() raises:
     print("[PASS] (u) v11-B KMS Atomic Planes/VT Symmetry, X11 ShmCompletion Pacing, WASAPI/CoreAudio/Mobile Insets, D-Bus Hello/SpeechQueueResource & Switch 0x057E Prompts")
     test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea()
     print("[PASS] (v) v12-B Cocoa Cached present_argb, CoreAudio Writable-Frames Gating, DualSense BT CRC-32, Hidraw Hotplug/Order, Canonical Speech Focus, MotionKit Gating & Switch effective_pad_layout")
+    test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender()
+    print("[PASS] (w) v13-B CVar Archive (cvars.cfg), Shift-Aware DevConsole, HUD A11y/Locale, Android JNI IME + WindowInsets, iOS UIKeyInput + ProMotion CADisplayLink & Unrender Fit Improvements")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

@@ -1080,6 +1080,61 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("WINDOWS_SIGN_CERT", rel_yml)
         self.assertIn("tools/install.ps1", rel_yml)
 
+    def test_v13b_unrender_tool_strict_pkg_cache_live_engine_shim_and_trust_policy(self):
+        # 1. Standalone tools/unrender_tool.mojo replaces _UNRENDER_RUNNER_MOJO and is wired into flint.sh gate
+        tool_src = TOOLS / "unrender_tool.mojo"
+        self.assertTrue(tool_src.is_file(), "tools/unrender_tool.mojo must exist")
+        cli_src = (TOOLS / "flint_cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("_UNRENDER_RUNNER_MOJO", cli_src)
+        self.assertIn("unrender_tool.mojo", cli_src)
+
+        flint_sh_src = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn("tools/unrender_tool.mojo", flint_sh_src)
+        self.assertIn("build/flint-unrender", flint_sh_src)
+
+        for action in ("camera", "residuals", "walk-clearance", "fit", "certify"):
+            ures = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "unrender", action, "--dry-run", "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ures.returncode, 0, f"flint unrender {action} --dry-run failed: {ures.stderr}")
+            udata = json.loads(ures.stdout)
+            self.assertTrue(udata["ok"])
+            self.assertEqual(udata["action"], action)
+            self.assertTrue(udata["tool_src"].endswith("tools/unrender_tool.mojo"))
+            self.assertIn("--Werror", udata["build_cmd"])
+
+        # 2. Fail-closed `pkg-cache --strict && pkg-cache --verify --strict` in tools/ci.sh --pr-fast (no silent fallback)
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("pkg-cache --strict", ci_sh_src)
+        self.assertIn("pkg-cache --verify --strict", ci_sh_src)
+        self.assertNotIn("continuing in source mode", ci_sh_src)
+
+        # 3. Complete FlintEngineShim C-ABI methods & cmd_gameplay_so linking against libflint_engine.so
+        for method_sig in (
+            "def abi_version(self)",
+            "def build_stamp(self)",
+            "def world_new(self)",
+            "def world_free(self,",
+            "def quat_mul(self,",
+            "def log_info(self,",
+        ):
+            self.assertIn(method_sig, flint_sh_src, f"Missing FlintEngineShim method {method_sig} in tools/flint.sh")
+        self.assertIn("--link-so", flint_sh_src)
+
+        # 4. Workspace-scoped HotReloadTrustPolicy installed in _STUDIO_GAME_MAIN_MOJO scaffold (#025)
+        with tempfile.TemporaryDirectory(prefix="flint_v13b_trust_") as tmp:
+            proj = Path(tmp) / "trust_game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            main_mojo = (proj / "src" / "main.mojo").read_text(encoding="utf-8")
+            self.assertIn("HotReloadTrustPolicy", main_mojo)
+            self.assertIn('trust_policy.add_trusted_root(".")', main_mojo)
+            self.assertIn('trust_policy.add_trusted_root("build")', main_mojo)
+            self.assertIn("gameplay.set_trust_policy(trust_policy)", main_mojo)
+
 
 if __name__ == "__main__":
     unittest.main()

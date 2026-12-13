@@ -690,7 +690,44 @@ def detect_lines_sobel_lsd(
                 gsin[idx] = gx * inv_m
                 seeds.append(idx)
 
-    # Sort seeds descending by gradient magnitude (bucketed / coarse selection up to 1024 strongest)
+    # Sort seeds descending by gradient magnitude (256-bin bucket sort + intra-bin insertion sort)
+    var n_seeds = len(seeds)
+    if n_seeds > 1:
+        var max_mag = Float32(0.0)
+        for si in range(n_seeds):
+            var m = gmag[seeds[si]]
+            if m > max_mag:
+                max_mag = m
+        var inv_span = Float32(255.0) / max(Float32(1.0e-5), max_mag - grad_thresh)
+        var bins = List[List[Int]](capacity=256)
+        for _ in range(256):
+            bins.append(List[Int]())
+        for si in range(n_seeds):
+            var idx = seeds[si]
+            var b = Int((gmag[idx] - grad_thresh) * inv_span)
+            if b < 0:
+                b = 0
+            elif b > 255:
+                b = 255
+            bins[b].append(idx)
+        var sorted_seeds = List[Int](capacity=n_seeds)
+        var bi = 255
+        while bi >= 0:
+            var blen = len(bins[bi])
+            if blen > 1 and blen <= 128:
+                for i in range(1, blen):
+                    var key_idx = bins[bi][i]
+                    var key_mag = gmag[key_idx]
+                    var j = i - 1
+                    while j >= 0 and gmag[bins[bi][j]] < key_mag:
+                        bins[bi][j + 1] = bins[bi][j]
+                        j -= 1
+                    bins[bi][j + 1] = key_idx
+            for i in range(blen):
+                sorted_seeds.append(bins[bi][i])
+            bi -= 1
+        seeds = sorted_seeds^
+
     var used = List[Bool](length=n, fill=False)
     comptime DEG2RAD = Float32(0.0174532925)
     var cos_tol = cos(max(Float32(2.0), min(Float32(60.0), angle_tol_deg)) * DEG2RAD)
@@ -805,18 +842,45 @@ def estimate_camera_from_image_lines(
 def extract_vanishing_points_ransac(
     lines: List[Line2D],
     inlier_thresh_px: Float32 = Float32(3.5),
+    max_trials: Int = 512,
 ) -> Tuple[Bool, Vec2, Vec2]:
-    """Automatically clusters 2D line segments into two dominant vanishing points via consensus voting."""
+    """Automatically clusters 2D line segments into two dominant vanishing points via
+    deterministically bounded RANSAC consensus voting."""
     var n = len(lines)
     if n < 4:
         return (False, Vec2(), Vec2())
 
+    var trial_cap = max(16, max_trials)
     var best_vp1 = Vec2()
     var best_score1 = -1
     var best_inliers1 = List[Bool](length=n, fill=False)
 
-    for i in range(n):
-        for j in range(i + 1, n):
+    var total_pairs1 = (n * (n - 1)) // 2
+    if total_pairs1 <= trial_cap:
+        for i in range(n):
+            for j in range(i + 1, n):
+                var inter = intersect_lines_2d(lines[i], lines[j])
+                if not inter[0]:
+                    continue
+                var cand = inter[1]
+                var cnt = 0
+                for k in range(n):
+                    if _line_point_dist(lines[k], cand) <= inlier_thresh_px:
+                        cnt += 1
+                if cnt > best_score1:
+                    best_score1 = cnt
+                    best_vp1 = cand
+                    for k in range(n):
+                        best_inliers1[k] = _line_point_dist(lines[k], cand) <= inlier_thresh_px
+    else:
+        var rng1: UInt32 = UInt32(0x51F15EED)
+        for _ in range(trial_cap):
+            rng1 = rng1 * UInt32(1664525) + UInt32(1013904223)
+            var i = Int((rng1 >> UInt32(16)) % UInt32(n))
+            rng1 = rng1 * UInt32(1664525) + UInt32(1013904223)
+            var j = Int((rng1 >> UInt32(16)) % UInt32(n))
+            if i == j:
+                j = (j + 1) % n
             var inter = intersect_lines_2d(lines[i], lines[j])
             if not inter[0]:
                 continue
@@ -834,21 +898,49 @@ def extract_vanishing_points_ransac(
     if best_score1 < 2:
         return (False, Vec2(), Vec2())
 
+    var rem = List[Int](capacity=n)
+    for k in range(n):
+        if not best_inliers1[k]:
+            rem.append(k)
+    var m = len(rem)
+    if m < 2:
+        return (False, best_vp1, Vec2())
+
     var best_vp2 = Vec2()
     var best_score2 = -1
-    for i in range(n):
-        if best_inliers1[i]:
-            continue
-        for j in range(i + 1, n):
-            if best_inliers1[j]:
-                continue
-            var inter = intersect_lines_2d(lines[i], lines[j])
+    var total_pairs2 = (m * (m - 1)) // 2
+    if total_pairs2 <= trial_cap:
+        for ri in range(m):
+            var i = rem[ri]
+            for rj in range(ri + 1, m):
+                var j = rem[rj]
+                var inter = intersect_lines_2d(lines[i], lines[j])
+                if not inter[0]:
+                    continue
+                var cand = inter[1]
+                var cnt = 0
+                for rk in range(m):
+                    if _line_point_dist(lines[rem[rk]], cand) <= inlier_thresh_px:
+                        cnt += 1
+                if cnt > best_score2:
+                    best_score2 = cnt
+                    best_vp2 = cand
+    else:
+        var rng2: UInt32 = UInt32(0xC0FFEE19)
+        for _ in range(trial_cap):
+            rng2 = rng2 * UInt32(1664525) + UInt32(1013904223)
+            var ri = Int((rng2 >> UInt32(16)) % UInt32(m))
+            rng2 = rng2 * UInt32(1664525) + UInt32(1013904223)
+            var rj = Int((rng2 >> UInt32(16)) % UInt32(m))
+            if ri == rj:
+                rj = (rj + 1) % m
+            var inter = intersect_lines_2d(lines[rem[ri]], lines[rem[rj]])
             if not inter[0]:
                 continue
             var cand = inter[1]
             var cnt = 0
-            for k in range(n):
-                if not best_inliers1[k] and _line_point_dist(lines[k], cand) <= inlier_thresh_px:
+            for rk in range(m):
+                if _line_point_dist(lines[rem[rk]], cand) <= inlier_thresh_px:
                     cnt += 1
             if cnt > best_score2:
                 best_score2 = cnt
@@ -1204,6 +1296,66 @@ struct ClosedLoopSceneParams(Copyable, ImplicitlyCopyable, Movable):
             pitch_deg=self.cam_pitch_deg,
             roll_deg=self.cam_roll_deg,
         )
+
+    def seed_from_camera(mut self, cam: UnrenderCamera):
+        """Seeds 6-DoF perspective camera intrinsics & orientation from a solved `UnrenderCamera`."""
+        self.use_perspective_6dof = True
+        self.cam_fov_y_deg = max(Float32(15.0), min(Float32(120.0), cam.fov_y_deg))
+        self.cam_yaw_deg = max(Float32(-60.0), min(Float32(60.0), cam.yaw_deg))
+        self.cam_pitch_deg = max(Float32(-60.0), min(Float32(60.0), cam.pitch_deg))
+        self.cam_roll_deg = max(Float32(-45.0), min(Float32(45.0), cam.roll_deg))
+
+    @staticmethod
+    def from_image_lines(
+        rgba: List[UInt8],
+        width: Int,
+        height: Int,
+        base: ClosedLoopSceneParams = ClosedLoopSceneParams(),
+        grad_thresh: Float32 = Float32(28.0),
+        min_length_px: Float32 = Float32(8.0),
+        inlier_thresh_px: Float32 = Float32(4.0),
+    ) -> Tuple[Bool, ClosedLoopSceneParams]:
+        """Auto-seeds `ClosedLoopSceneParams` camera intrinsics/pose from `estimate_camera_from_image_lines`."""
+        var out = base
+        var est = estimate_camera_from_image_lines(rgba, width, height, grad_thresh, min_length_px, inlier_thresh_px)
+        if not est[0]:
+            return (False, out)
+        out.seed_from_camera(est[1])
+        return (True, out)
+
+
+def seed_closed_loop_params_from_image(
+    rgba: List[UInt8],
+    width: Int,
+    height: Int,
+    base: ClosedLoopSceneParams = ClosedLoopSceneParams(),
+    grad_thresh: Float32 = Float32(28.0),
+    min_length_px: Float32 = Float32(8.0),
+    inlier_thresh_px: Float32 = Float32(4.0),
+) -> Tuple[Bool, ClosedLoopSceneParams, UnrenderCamera, Int]:
+    """Estimates camera intrinsics/pose from image lines and seeds `ClosedLoopSceneParams`."""
+    var params = base
+    var est = estimate_camera_from_image_lines(rgba, width, height, grad_thresh, min_length_px, inlier_thresh_px)
+    if est[0]:
+        params.seed_from_camera(est[1])
+        return (True, params, est[1], len(est[2]))
+    return (False, params, est[1], len(est[2]))
+
+
+def _hdr_rgb_to_srgb_rgba(hdr_rgb: List[Float32], width: Int, height: Int) -> List[UInt8]:
+    var n = width * height
+    var rgba = List[UInt8](length=n * 4, fill=UInt8(255))
+    var lim = min(n, len(hdr_rgb) // 3)
+    for i in range(lim):
+        var b3 = i * 3
+        var b4 = i * 4
+        for c in range(3):
+            var lin = max(Float32(0.0), hdr_rgb[b3 + c])
+            var mapped = lin / (Float32(1.0) + lin)
+            var s = sqrt(mapped)
+            rgba[b4 + c] = UInt8(max(0, min(255, Int(s * Float32(255.0) + Float32(0.5)))))
+        rgba[b4 + 3] = UInt8(255)
+    return rgba^
 
 
 def _build_default_pbr_sphere_mesh(segs: Int = 16, rings: Int = 10) -> NativeMesh:
@@ -1787,12 +1939,18 @@ def optimize_unrender_closed_loop(
     init_params: ClosedLoopSceneParams,
     iters: Int = 24,
     mesh: NativeMesh = NativeMesh(),
+    auto_seed_camera: Bool = False,
 ) -> ClosedLoopFitResult:
     """Closed-loop SPSA + NNLS light-basis refinement jointly optimizing 6-DoF perspective `UnrenderCamera`
     pose (or 2D sphere pose), albedo, roughness, `metallic`, and `fit_light_basis_nnls` light weights (#017)."""
     var active_mesh = mesh.copy() if len(mesh.indices) >= 3 else _build_default_pbr_sphere_mesh(16, 10)
     var res = ClosedLoopFitResult()
     var cur_template = init_params
+    if auto_seed_camera and width >= 8 and height >= 8 and len(ref_hdr_rgb) >= width * height * 3:
+        var ref_rgba = _hdr_rgb_to_srgb_rgba(ref_hdr_rgb, width, height)
+        var seeded = ClosedLoopSceneParams.from_image_lines(ref_rgba, width, height, cur_template)
+        if seeded[0]:
+            cur_template = seeded[1]
     var v = _params_to_vec(cur_template)
     var dim = len(v)
     var init_render = render_closed_loop_hdr(active_mesh, cur_template, width, height)

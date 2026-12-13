@@ -14,6 +14,7 @@ Supports:
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.assets.json import parse_json
+from flint.core.cvars import CVarRegistry
 from flint.input.input_map import InputMap
 from flint.text.catalog import format_locale_int
 from flint.text.rich_text import (
@@ -50,12 +51,13 @@ comptime COLORBLIND_TRITAN: Int = 3
 
 
 struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
-    """Player-facing HUD accessibility settings (scale, high contrast, colorblind palettes, subtitles)."""
+    """Player-facing HUD accessibility settings (scale, high contrast, colorblind palettes, subtitles & caption_size)."""
     var text_scale: Float32
     var hud_scale: Float32
     var high_contrast: Bool
     var colorblind_mode: Int
     var subtitles_enabled: Bool
+    var caption_size: Int
 
     def __init__(
         out self,
@@ -64,12 +66,14 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
         high_contrast: Bool = False,
         colorblind_mode: Int = COLORBLIND_NONE,
         subtitles_enabled: Bool = True,
+        caption_size: Int = 22,
     ):
         self.text_scale = max(Float32(0.75), min(Float32(2.0), text_scale)) if isfinite(text_scale) else Float32(1.0)
         self.hud_scale = max(Float32(0.75), min(Float32(1.75), hud_scale)) if isfinite(hud_scale) else Float32(1.0)
         self.high_contrast = high_contrast
-        self.colorblind_mode = colorblind_mode
+        self.colorblind_mode = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, colorblind_mode))
         self.subtitles_enabled = subtitles_enabled
+        self.caption_size = max(12, min(64, caption_size))
 
     def effective_text_scale(self) -> Float32:
         var ts = max(Float32(0.75), min(Float32(2.0), self.text_scale)) if isfinite(self.text_scale) else Float32(1.0)
@@ -78,6 +82,51 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
 
     def effective_hud_scale(self) -> Float32:
         return max(Float32(0.75), min(Float32(1.75), self.hud_scale)) if isfinite(self.hud_scale) else Float32(1.0)
+
+    def effective_caption_px(self) -> Float32:
+        """Computes subtitle font size in logical pixels honoring `caption_size`, `text_scale`, and `hud_scale`."""
+        var cs = max(12, min(64, self.caption_size))
+        var base_px = Float32(13.0) * (Float32(cs) / Float32(22.0))
+        return max(Float32(9.0), min(Float32(72.0), base_px * self.effective_text_scale()))
+
+    def accent_color(self, fallback_rgba: UInt32) -> UInt32:
+        """Adapts an accent / speaker badge color for colorblind & high-contrast legibility."""
+        if self.colorblind_mode == COLORBLIND_DEUTAN or self.colorblind_mode == COLORBLIND_PROTAN:
+            return UInt32(0xFF56B4E9) if self.high_contrast else UInt32(0xFFE69F00)
+        if self.colorblind_mode == COLORBLIND_TRITAN:
+            return UInt32(0xFFCC79A7) if self.high_contrast else UInt32(0xFF009E73)
+        if self.high_contrast:
+            return UInt32(0xFFFFD866)
+        return fallback_rgba
+
+    @staticmethod
+    def from_cvars(cvars: CVarRegistry) -> Self:
+        """Builds a `HudAccessibilityConfig` directly from `ui.*` CVars (`ui.hud_scale`, `ui.high_contrast`,
+        `ui.colorblind_mode`, `ui.subtitles`, `ui.caption_size`, `ui.text_scale`)."""
+        var cfg = Self()
+        var h_ts = cvars.find_handle("ui.text_scale")
+        if h_ts.valid():
+            var ts = cvars.get_float(h_ts)
+            if isfinite(ts):
+                cfg.text_scale = max(Float32(0.75), min(Float32(2.0), ts))
+        var h_hs = cvars.find_handle("ui.hud_scale")
+        if h_hs.valid():
+            var hs = cvars.get_float(h_hs)
+            if isfinite(hs):
+                cfg.hud_scale = max(Float32(0.75), min(Float32(1.75), hs))
+        var h_hc = cvars.find_handle("ui.high_contrast")
+        if h_hc.valid():
+            cfg.high_contrast = cvars.get_bool(h_hc)
+        var h_cb = cvars.find_handle("ui.colorblind_mode")
+        if h_cb.valid():
+            cfg.colorblind_mode = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cvars.get_int(h_cb)))
+        var h_sub = cvars.find_handle("ui.subtitles")
+        if h_sub.valid():
+            cfg.subtitles_enabled = cvars.get_bool(h_sub)
+        var h_cap = cvars.find_handle("ui.caption_size")
+        if h_cap.valid():
+            cfg.caption_size = max(12, min(64, cvars.get_int(h_cap)))
+        return cfg
 
     def hp_color(self, ratio: Float32) -> UInt32:
         """Returns colorblind-safe semantic HP color (high / mid / low) for the active palette."""
@@ -119,12 +168,14 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
         var ts = max(Float32(0.75), min(Float32(2.0), self.text_scale)) if isfinite(self.text_scale) else Float32(1.0)
         var hs = max(Float32(0.75), min(Float32(1.75), self.hud_scale)) if isfinite(self.hud_scale) else Float32(1.0)
         var cb = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, self.colorblind_mode))
+        var cs = max(12, min(64, self.caption_size))
         return (
             "{\"text_scale\":" + _hud_fmt_f32(ts)
             + ",\"hud_scale\":" + _hud_fmt_f32(hs)
             + ",\"high_contrast\":" + ("true" if self.high_contrast else "false")
             + ",\"colorblind_mode\":" + String(cb)
             + ",\"subtitles_enabled\":" + ("true" if self.subtitles_enabled else "false")
+            + ",\"caption_size\":" + String(cs)
             + "}"
         )
 
@@ -155,10 +206,34 @@ struct HudAccessibilityConfig(Copyable, ImplicitlyCopyable, Movable):
                 cb = COLORBLIND_NONE
         cb = max(COLORBLIND_NONE, min(COLORBLIND_TRITAN, cb))
         var subs = doc.boolean(doc.object_get(doc.root, "subtitles_enabled"), True)
-        return Self(ts, hs, hc, cb, subs)
+        var cs = max(12, min(64, doc.integer(doc.object_get(doc.root, "caption_size"), 22)))
+        return Self(ts, hs, hc, cb, subs, cs)
 
 
 comptime AccessibilityProfile = HudAccessibilityConfig
+
+
+def hud_resolve_locale(cvars: CVarRegistry, fallback_locale: String = "en") -> String:
+    """Resolves the active HUD locale from `ui.locale` (preferred) or `ui.language` CVars."""
+    var h_loc = cvars.find_handle("ui.locale")
+    if h_loc.valid():
+        var loc = String(cvars.get_string(h_loc).strip())
+        if loc.byte_length() > 0:
+            return loc
+    var h_lang = cvars.find_handle("ui.language")
+    if h_lang.valid():
+        var lang = String(cvars.get_string(h_lang).strip())
+        if lang.byte_length() > 0:
+            return lang
+    return fallback_locale if fallback_locale.byte_length() > 0 else String("en")
+
+
+def apply_hud_cvars_to_context(mut ctx: UiContext, cvars: CVarRegistry) -> HudAccessibilityConfig:
+    """Applies `ui.locale`/`ui.language` onto `ctx.catalog` and returns the active `HudAccessibilityConfig`."""
+    var loc = hud_resolve_locale(cvars, ctx.catalog.locale)
+    if loc.byte_length() > 0 and loc != ctx.catalog.locale:
+        ctx.set_locale(loc)
+    return HudAccessibilityConfig.from_cvars(cvars)
 
 
 def _hud_fmt_f32(v: Float32) -> String:
@@ -296,10 +371,14 @@ def hud_subtitles(
     vp_y: Float32 = 0.0,
     vp_w: Float32 = 0.0,
     vp_h: Float32 = 0.0,
+    locale: String = "",
 ) -> Int:
-    """Emits an accessible, scaled, word-wrapped speaker-caption subtitle overlay at bottom-center."""
+    """Emits an accessible, scaled, word-wrapped speaker-caption subtitle overlay at bottom-center,
+    honoring `caption_size`, `hud_scale`, `high_contrast`, `colorblind_mode`, `subtitles_enabled`, and `locale`."""
     if not a11y.subtitles_enabled or len(queue.entries) == 0:
         return 0
+    if locale.byte_length() > 0 and locale != ctx.catalog.locale:
+        ctx.set_locale(locale)
     var base_w = ctx.screen_w if (isfinite(ctx.screen_w) and ctx.screen_w > Float32(0.0)) else Float32(1280.0)
     var base_h = ctx.screen_h if (isfinite(ctx.screen_h) and ctx.screen_h > Float32(0.0)) else Float32(720.0)
     var use_vp = isfinite(vp_w) and isfinite(vp_h) and vp_w > Float32(0.0) and vp_h > Float32(0.0)
@@ -309,8 +388,7 @@ def hud_subtitles(
     var sh = vp_h if use_vp else base_h
 
     var start_prims = len(ctx.draw_list.prims)
-    var tscale = a11y.effective_text_scale()
-    var font_px = Float32(13.0) * tscale
+    var font_px = a11y.effective_caption_px()
     var line_h = font_px + Float32(8.0)
     var pad_x = Float32(14.0) * a11y.effective_hud_scale()
     var pad_y = Float32(8.0) * a11y.effective_hud_scale()
@@ -367,7 +445,7 @@ def hud_subtitles(
                     if run.color >= 0:
                         col = rgba8((run.color >> 16) & 0xFF, (run.color >> 8) & 0xFF, run.color & 0xFF, 255)
                     elif ri == 0 and queue.entries[i].speaker.byte_length() > 0:
-                        col = queue.entries[i].speaker_color_rgba
+                        col = a11y.accent_color(queue.entries[i].speaker_color_rgba)
                     if run.face == 1 and has_display:
                         UiContext._emit_shaped_glyphs(ctx.draw_list, ctx.font_slot, ctx.display_font, run.glyphs, rx, cy + run.baseline, run.px, col)
                     else:
@@ -417,7 +495,7 @@ def hud_subtitles(
                     if run.color >= 0:
                         col = rgba8((run.color >> 16) & 0xFF, (run.color >> 8) & 0xFF, run.color & 0xFF, 255)
                     elif ri == 0 and queue.entries[i].speaker.byte_length() > 0:
-                        col = queue.entries[i].speaker_color_rgba
+                        col = a11y.accent_color(queue.entries[i].speaker_color_rgba)
                     ctx._draw_text(run.text, rx, ry, run.px, col)
             cy_pb += entry_heights_pb[i]
         return len(ctx.draw_list.prims) - start_prims
@@ -447,7 +525,7 @@ def hud_subtitles(
                 max_w = line_w
             wrapped_lines.append(lines[li])
             wrapped_speakers.append(sp_this)
-            wrapped_colors.append(e.speaker_color_rgba)
+            wrapped_colors.append(a11y.accent_color(e.speaker_color_rgba))
 
     var box_w = min(sw - Float32(32.0), max_w + pad_x * Float32(2.0))
     var box_h = Float32(max(1, len(wrapped_lines))) * line_h + pad_y * Float32(2.0)
@@ -485,14 +563,28 @@ def resolve_hud_prompt(
     action_name: String,
     fallback_label: String,
     pad_layout: Int = -1,
+    a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
 ) -> Tuple[Int, String, UInt32]:
-    """Resolves a HUD `[btn=...]` prompt dynamically via `resolve_rich_button_prompt` / `resolve_button_glyph_from_input_map`."""
+    """Resolves a HUD `[btn=...]` prompt dynamically via `resolve_rich_button_prompt` / `resolve_button_glyph_from_input_map`,
+    adapting prompt colors for `HudAccessibilityConfig` (`colorblind_mode` / `high_contrast`)."""
     var rg = resolve_button_glyph_from_input_map(input_map, action_name, pad_layout)
+    var shape: Int
+    var label: String
+    var col_rgb: UInt32
     if rg.shape != SHAPE_KEYCAP or (rg.label.byte_length() > 0 and rg.label != "?"):
-        return (rg.shape, rg.label, rg.color_rgb)
-    var aid = action_id(action_name)
-    var eff_layout = resolve_pad_layout(input_map, pad_layout=pad_layout)
-    return resolve_rich_button_prompt(input_map, aid, fallback_label, False, eff_layout)
+        shape = rg.shape
+        label = rg.label
+        col_rgb = rg.color_rgb
+    else:
+        var aid = action_id(action_name)
+        var eff_layout = resolve_pad_layout(input_map, pad_layout=pad_layout)
+        var fb = resolve_rich_button_prompt(input_map, aid, fallback_label, False, eff_layout)
+        shape = fb[0]
+        label = fb[1]
+        col_rgb = fb[2]
+    if a11y.colorblind_mode != COLORBLIND_NONE or a11y.high_contrast:
+        col_rgb = a11y.accent_color(UInt32(0xFF000000) | col_rgb) & UInt32(0x00FFFFFF)
+    return (shape, label, col_rgb)
 
 
 def _format_hud_int(val: Int, locale: String = "en") -> String:
@@ -509,8 +601,11 @@ def hud_bar(
     value: Int,
     max_value: Int,
     fill_rgba: UInt32 = 0xFF2DD4BF,
+    a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
+    use_a11y_color: Bool = False,
 ):
-    """Draws a refined segmented/ticked progress bar with specular leading edge directly onto `ctx.draw_list`."""
+    """Draws a refined segmented/ticked progress bar with specular leading edge directly onto `ctx.draw_list`,
+    honoring `HudAccessibilityConfig` (`high_contrast` track/border/ticks and colorblind-safe fill)."""
     var safe_w = max(Float32(4.0), w) if isfinite(w) else Float32(180.0)
     var safe_h = max(Float32(4.0), h) if isfinite(h) else Float32(9.0)
     var safe_x = x if isfinite(x) else Float32(16.0)
@@ -519,17 +614,22 @@ def hud_bar(
     var safe_val = max(0, min(safe_max, value))
     var ratio = Float32(safe_val) / Float32(safe_max)
     var track_r = min(Float32(4.5), safe_h * Float32(0.5))
+    var eff_fill = a11y.hp_color(ratio) if (
+        use_a11y_color or (a11y.colorblind_mode != COLORBLIND_NONE and fill_rgba == UInt32(0xFF2DD4BF))
+    ) else fill_rgba
 
-    # Recessed obsidian track with subtle hairline rim
+    # Recessed obsidian track with subtle (or high-contrast) hairline rim
+    var track_bg = rgba8(4, 6, 10, 245) if a11y.high_contrast else rgba8(9, 12, 17, 198)
+    var track_brd = rgba8(255, 255, 255, 220) if a11y.high_contrast else rgba8(255, 255, 255, 28)
     ctx.draw_list.add_recessed_well(
         safe_x,
         safe_y,
         safe_w,
         safe_h,
-        rgba8(9, 12, 17, 198),
-        rgba8(255, 255, 255, 28),
+        track_bg,
+        track_brd,
         track_r,
-        Float32(1.0),
+        Float32(1.5) if a11y.high_contrast else Float32(1.0),
     )
 
     var inset = Float32(1.5) if safe_h >= Float32(7.0) else Float32(1.0)
@@ -549,7 +649,7 @@ def hud_bar(
                 inner_w,
                 inner_h,
                 UInt32(0),
-                rgba8_with_alpha(fill_rgba, 125),
+                rgba8_with_alpha(eff_fill, 155 if a11y.high_contrast else 125),
                 fill_r,
                 Float32(4.0),
             )
@@ -558,7 +658,7 @@ def hud_bar(
             fy,
             inner_w,
             inner_h,
-            fill_rgba,
+            eff_fill,
             UInt32(0),
             fill_r,
             Float32(0.0),
@@ -573,13 +673,13 @@ def hud_bar(
                 fy + Float32(0.5),
                 Float32(2.0),
                 max(Float32(1.5), inner_h - Float32(1.0)),
-                rgba8(255, 255, 255, 132),
+                rgba8(255, 255, 255, 210 if a11y.high_contrast else 132),
                 Float32(1.0),
             )
 
     # Subtle 25% / 50% / 75% quarter-interval notch ticks for instant readability
     if safe_w >= Float32(64.0) and safe_h >= Float32(6.0):
-        var tick_col = rgba8(9, 12, 17, 108)
+        var tick_col = rgba8(255, 255, 255, 165) if a11y.high_contrast else rgba8(9, 12, 17, 108)
         for q in range(1, 4):
             var tx = safe_x + safe_w * (Float32(q) * Float32(0.25))
             ctx.draw_list.add_line(
@@ -641,10 +741,13 @@ def game_hud(
     pause_key: String = "ESC",
     eject_key: String = "F8",
     a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
+    locale: String = "",
 ) -> Int:
     """Emits an AAA minimal frosted-glass gameplay HUD overlay (localized HP telemetry +
     locale-formatted right-aligned Score + colorblind-safe segmented bar + optional Playtest
-    controls micro-hint) honoring `HudAccessibilityConfig` and `ctx.catalog`."""
+    controls micro-hint) honoring `HudAccessibilityConfig`, `ui.locale`, and `ctx.catalog`."""
+    if locale.byte_length() > 0 and locale != ctx.catalog.locale:
+        ctx.set_locale(locale)
     var base_w = ctx.screen_w if (isfinite(ctx.screen_w) and ctx.screen_w > Float32(0.0)) else Float32(1280.0)
     var base_h = ctx.screen_h if (isfinite(ctx.screen_h) and ctx.screen_h > Float32(0.0)) else Float32(720.0)
     var use_vp = isfinite(vp_w) and isfinite(vp_h) and vp_w > Float32(0.0) and vp_h > Float32(0.0)
@@ -652,6 +755,10 @@ def game_hud(
     var oy = (vp_y if isfinite(vp_y) else Float32(0.0)) if use_vp else Float32(0.0)
     var sw = vp_w if use_vp else base_w
     var sh = vp_h if use_vp else base_h
+    var eff_safe = ctx.safe_area_insets if (not ctx.safe_area_insets.is_zero()) else ctx.safe_area
+    var safe_l = eff_safe.left if not use_vp else Float32(0.0)
+    var safe_t = eff_safe.top if not use_vp else Float32(0.0)
+    var safe_b = eff_safe.bottom if not use_vp else Float32(0.0)
 
     var hs = a11y.effective_hud_scale()
     var ts = a11y.effective_text_scale()
@@ -665,8 +772,8 @@ def game_hud(
     var pad = Float32(14.0) * hs
     var panel_w = min(Float32(236.0) * hs, max(Float32(168.0) * hs, sw - Float32(2.0) * pad))
     var panel_h = Float32(52.0) * hs
-    var px = ox + pad
-    var py = oy + pad
+    var px = ox + safe_l + pad
+    var py = oy + safe_t + pad
 
     ctx.draw_list.add_ambient_shadow(
         px,
@@ -745,6 +852,7 @@ def game_hud(
         safe_hp,
         safe_max,
         bar_color,
+        a11y,
     )
 
     # Optional bottom-center Playtest controls micro-hint pill
@@ -764,7 +872,7 @@ def game_hud(
         var hint_w = Float32(16.0) + k1_w + Float32(5.0) + t1_w + Float32(9.0) + sep_w + Float32(9.0) + k2_w + Float32(5.0) + t2_w
         var hint_h = Float32(23.0) * hs
         var hx = ox + (sw - hint_w) * Float32(0.5)
-        var hy = oy + sh - hint_h - Float32(12.0) * hs
+        var hy = oy + sh - safe_b - hint_h - Float32(12.0) * hs
         var hcy = hy + hint_h * Float32(0.5)
 
         ctx.draw_list.add_ambient_shadow(hx, hy, hint_w, hint_h, hint_h * Float32(0.5), Float32(8.0), 85, Float32(1.5))
@@ -871,9 +979,12 @@ def game_hud_with_input_map(
     pause_action: String = "pause",
     eject_action: String = "eject",
     a11y: HudAccessibilityConfig = HudAccessibilityConfig(),
+    locale: String = "",
 ) -> Int:
     """Emits `game_hud` with control prompts resolved dynamically via typed `ResolvedButtonGlyph`
-    (rendering true controller symbols on gamepad bindings and keycaps on KBM)."""
+    (rendering true controller symbols on gamepad bindings and keycaps on KBM), honoring `a11y` and `locale`."""
+    if locale.byte_length() > 0 and locale != ctx.catalog.locale:
+        ctx.set_locale(locale)
     var eff_layout = ctx.effective_pad_layout()
     var p_rg = resolve_button_glyph_from_input_map(input_map, pause_action, eff_layout)
     var e_rg = resolve_button_glyph_from_input_map(input_map, eject_action, eff_layout)
@@ -898,6 +1009,7 @@ def game_hud_with_input_map(
         pause_key=p_rg.label,
         eject_key=e_rg.label,
         a11y=a11y,
+        locale=locale,
     )
     if show_controls_hint and has_pad_glyph:
         var start_p = len(ctx.draw_list.prims)
@@ -908,6 +1020,8 @@ def game_hud_with_input_map(
         var oy = (vp_y if isfinite(vp_y) else Float32(0.0)) if use_vp else Float32(0.0)
         var sw = vp_w if use_vp else base_w
         var sh = vp_h if use_vp else base_h
+        var eff_safe = ctx.safe_area_insets if (not ctx.safe_area_insets.is_zero()) else ctx.safe_area
+        var safe_b = eff_safe.bottom if not use_vp else Float32(0.0)
         if sw >= Float32(360.0) and sh >= Float32(150.0):
             var hs = a11y.effective_hud_scale()
             var ts = a11y.effective_text_scale()
@@ -924,7 +1038,7 @@ def game_hud_with_input_map(
             var hint_w = Float32(16.0) + k1_w + Float32(5.0) + t1_w + Float32(9.0) + sep_w + Float32(9.0) + k2_w + Float32(5.0) + t2_w
             var hint_h = Float32(23.0) * hs
             var hx = ox + (sw - hint_w) * Float32(0.5)
-            var hy = oy + sh - hint_h - Float32(12.0) * hs
+            var hy = oy + sh - safe_b - hint_h - Float32(12.0) * hs
             var hcy = hy + hint_h * Float32(0.5)
             var col_secondary = a11y.text_primary() if a11y.high_contrast else rgba8(204, 212, 224, 240)
             var col_muted = rgba8(210, 218, 232, 235) if a11y.high_contrast else rgba8(152, 162, 178, 220)
@@ -939,4 +1053,39 @@ def game_hud_with_input_map(
             cx += _draw_hud_prompt_badge(ctx, e_rg, cx, hcy, k_sz, a11y.high_contrast, eff_layout) + Float32(5.0)
             ctx._draw_text(lbl2, cx, t_base - t_sz * Float32(0.82), t_sz, col_secondary)
         prims += len(ctx.draw_list.prims) - start_p
+    return prims
+
+
+def game_hud_from_cvars(
+    mut ctx: UiContext,
+    cvars: CVarRegistry,
+    hp: Int,
+    max_hp: Int,
+    score: Int = 0,
+    subtitles: HudSubtitleQueue = HudSubtitleQueue(),
+    vp_x: Float32 = 0.0,
+    vp_y: Float32 = 0.0,
+    vp_w: Float32 = 0.0,
+    vp_h: Float32 = 0.0,
+    show_controls_hint: Bool = False,
+) -> Int:
+    """Consumes `ui.hud_scale`, `ui.high_contrast`, `ui.colorblind_mode`, `ui.subtitles`,
+    `ui.caption_size`, and `ui.locale`/`ui.language` directly from `CVarRegistry` and emits HUD + subtitles."""
+    var a11y = apply_hud_cvars_to_context(ctx, cvars)
+    var loc = hud_resolve_locale(cvars, ctx.catalog.locale)
+    var prims = game_hud(
+        ctx,
+        hp,
+        max_hp,
+        score=score,
+        vp_x=vp_x,
+        vp_y=vp_y,
+        vp_w=vp_w,
+        vp_h=vp_h,
+        show_controls_hint=show_controls_hint,
+        a11y=a11y,
+        locale=loc,
+    )
+    if subtitles.active_count() > 0:
+        prims += hud_subtitles(ctx, subtitles, a11y, vp_x, vp_y, vp_w, vp_h, locale=loc)
     return prims

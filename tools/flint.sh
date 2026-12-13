@@ -345,6 +345,7 @@ compile_mojo() {
     local diag_log=""
     local pre_incs=()
     local post_incs=()
+    local link_sos=()
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --shared) emit_shared=1; shift ;;
@@ -352,6 +353,7 @@ compile_mojo() {
             --diag-log) diag_log="${2:-}"; shift 2 ;;
             --pre-inc) pre_incs+=("${2:-}"); shift 2 ;;
             --inc) post_incs+=("${2:-}"); shift 2 ;;
+            --link-so) link_sos+=("${2:-}"); shift 2 ;;
             --) shift; break ;;
             *) break ;;
         esac
@@ -443,6 +445,25 @@ compile_mojo() {
     if _build_flint_elf_note_obj "$note_obj"; then
         linker_args+=("-Xlinker" "$note_obj")
     fi
+    local lso
+    for lso in "${link_sos[@]}"; do
+        if [[ -n "$lso" && -s "$lso" ]]; then
+            local lso_dir lso_base lso_stem
+            lso_dir="$(cd "$(dirname "$lso")" && pwd)"
+            lso_base="$(basename "$lso")"
+            if [[ "$lso_base" == lib*.so ]]; then
+                lso_stem="${lso_base#lib}"
+                lso_stem="${lso_stem%.so}"
+                linker_args+=("-Xlinker" "-L${lso_dir}" "-Xlinker" "-l${lso_stem}" "-Xlinker" "-rpath" "-Xlinker" "${lso_dir}" "-Xlinker" "-rpath" "-Xlinker" '$ORIGIN')
+            elif [[ "$lso_base" == lib*.dylib ]]; then
+                lso_stem="${lso_base#lib}"
+                lso_stem="${lso_stem%.dylib}"
+                linker_args+=("-Xlinker" "-L${lso_dir}" "-Xlinker" "-l${lso_stem}" "-Xlinker" "-rpath" "-Xlinker" "${lso_dir}")
+            else
+                linker_args+=("-Xlinker" "$lso" "-Xlinker" "-rpath" "-Xlinker" "${lso_dir}")
+            fi
+        fi
+    done
     local build_rc=0
     if [[ -n "$diag_log" ]]; then
         "$MOJO_BIN" build "$build_src" "${debug_args[@]}" "${emit_args[@]}" -o "$tmp" "${inc_args[@]}" "$opt" "${fp_args[@]}" "${werror_args[@]}" "${linker_args[@]}" 2>"$diag_log" || build_rc=$?
@@ -2284,6 +2305,9 @@ cmd_gate() {
     "${ROOT}/build/flint-relay" --udp-port 0 --ws-port 0 --ws-bridge --max-ticks 5
     cmd_build all
     compile_mojo "${ROOT}/tools/render_sequence.mojo" "${ROOT}/build/flint-render-sequence"
+    compile_mojo "${ROOT}/tools/unrender_tool.mojo" "${ROOT}/build/flint-unrender"
+    [[ -x "${ROOT}/build/flint-unrender" ]] || { echo "[Flint Gate] ERROR: build/flint-unrender was not built" >&2; return 1; }
+    "${ROOT}/build/flint-unrender" --help >/dev/null
     python3 "${ROOT}/tools/test_render_sequence.py"
     python3 "${ROOT}/tools/test_model_workshop.py"
     python3 "${ROOT}/tests/test_studio_model_workshop.py" "${ROOT}/build/flint-studio"
@@ -3270,16 +3294,23 @@ cmd_gameplay_so() {
         gp_extra_inc="${CALLER_PWD}/src"
     fi
 
-    local engine_so="${FLINT_ENGINE_SO:-${ROOT}/build/libflint_engine.so}"
+    local engine_so="${FLINT_ENGINE_SO:-}"
+    if [[ -z "$engine_so" ]]; then
+        if [[ -s "${CALLER_PWD}/build/libflint_engine.so" ]]; then
+            engine_so="${CALLER_PWD}/build/libflint_engine.so"
+        else
+            engine_so="${ROOT}/build/libflint_engine.so"
+        fi
+    fi
     local shim_pre_inc=()
     if [[ "$link_engine" == "1" ]] || [[ "$link_engine" == "auto" && -s "$engine_so" ]]; then
         if [[ ! -s "$engine_so" ]]; then
             cmd_engine_so --fast --out "$engine_so" || return 1
         fi
         _flint_write_engine_so_shim "$engine_so"
-        shim_pre_inc=(--pre-inc "${ROOT}/build/.flint_engine_shim")
+        shim_pre_inc=(--pre-inc "${ROOT}/build/.flint_engine_shim" --link-so "$engine_so")
         export FLINT_ENGINE_SO="$engine_so"
-        echo "[Flint] Wiring thin C-ABI engine shim -> ${engine_so#${ROOT}/}"
+        echo "[Flint] Linking gameplay plugin against libflint_engine.so + C-ABI shim -> ${engine_so#${ROOT}/}"
     fi
 
     echo "[Flint] Building gameplay plugin ${gp_entry} -> ${out_so} (${opt}) ..."
@@ -3297,8 +3328,10 @@ _flint_write_engine_so_shim() {
     local shim_dir="${ROOT}/build/.flint_engine_shim"
     mkdir -p "$shim_dir"
     cat > "${shim_dir}/flint_engine_shim.mojo" <<EOF
-"""Thin Pure-Mojo C-ABI runtime shim binding \`libflint_engine.so\` (\`flint_engine_abi_version\` / \`flint_engine_build_stamp\`)."""
+"""Thin Pure-Mojo C-ABI runtime shim binding \`libflint_engine.so\`
+(\`abi_version\`, \`build_stamp\`, \`world_new\`, \`world_free\`, \`quat_mul\`, \`log_info\`)."""
 from std.collections import List
+from flint.core.math import Quat
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
 from flint.platform.os import env_value
 
@@ -3345,6 +3378,16 @@ struct FlintEngineShim(Movable):
         self.fn_log_info = dl_sym(self.lib, "flint_engine_log_info")
         return self.fn_abi_version != 0 and self.fn_build_stamp != 0
 
+    def has_full_abi(self) -> Bool:
+        return (
+            self.fn_abi_version != 0
+            and self.fn_build_stamp != 0
+            and self.fn_world_new != 0
+            and self.fn_world_free != 0
+            and self.fn_quat_mul != 0
+            and self.fn_log_info != 0
+        )
+
     def abi_version(self) -> Int:
         if self.fn_abi_version == 0:
             return 0
@@ -3366,6 +3409,52 @@ struct FlintEngineShim(Movable):
                 break
             out.append(buf[i])
         return String(unsafe_from_utf8=out)
+
+    def world_new(self) -> Int:
+        if self.fn_world_new == 0:
+            return 0
+        var fp = self.fn_world_new
+        comptime WorldNewFn = def() thin abi("C") -> Int
+        return Pointer(to=fp).unsafe_bitcast[WorldNewFn]()[unsafe_offset=0]()
+
+    def world_free(self, world_handle: Int) -> Bool:
+        if self.fn_world_free == 0 or world_handle == 0:
+            return False
+        var fp = self.fn_world_free
+        comptime WorldFreeFn = def(Int) thin abi("C") -> Int32
+        return Pointer(to=fp).unsafe_bitcast[WorldFreeFn]()[unsafe_offset=0](world_handle) != Int32(0)
+
+    def quat_mul(self, a: Quat, b: Quat) -> Quat:
+        if self.fn_quat_mul == 0:
+            return a * b
+        var abuf = List[Float32](capacity=4)
+        abuf.append(a.x); abuf.append(a.y); abuf.append(a.z); abuf.append(a.w)
+        var bbuf = List[Float32](capacity=4)
+        bbuf.append(b.x); bbuf.append(b.y); bbuf.append(b.z); bbuf.append(b.w)
+        var obuf = List[Float32](length=4, fill=Float32(0.0))
+        var fp = self.fn_quat_mul
+        comptime QuatMulFn = def(Int, Int, Int) thin abi("C") -> Int32
+        var rc = Pointer(to=fp).unsafe_bitcast[QuatMulFn]()[unsafe_offset=0](
+            Int(abuf.unsafe_ptr()), Int(bbuf.unsafe_ptr()), Int(obuf.unsafe_ptr())
+        )
+        _ = len(abuf)
+        _ = len(bbuf)
+        if rc == Int32(0):
+            return a * b
+        return Quat(obuf[0], obuf[1], obuf[2], obuf[3])
+
+    def log_info(self, msg: String) -> Int:
+        if self.fn_log_info == 0:
+            return 0
+        var owned = msg
+        var sb = owned.as_bytes()
+        var fp = self.fn_log_info
+        comptime LogInfoFn = def(Int, Int32) thin abi("C") -> Int32
+        var n = Int(Pointer(to=fp).unsafe_bitcast[LogInfoFn]()[unsafe_offset=0](
+            Int(sb.unsafe_ptr()), Int32(len(sb))
+        ))
+        _ = owned.byte_length()
+        return n
 
     def close(mut self):
         if self.lib != 0:

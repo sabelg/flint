@@ -136,14 +136,15 @@ if [[ "$pr_fast" -eq 1 ]]; then
     python3 tools/flint_cli.py ci-plan --base "$pr_base" --json > "$LOG_DIR/ci_plan.json"
     python3 tools/flint_cli.py ci-plan --base "$pr_base"
 
-    # Bootstrap precompiled build/pkgs/flint/*.mojoc layer cache so subsequent PR builds share cached layers
+    # Bootstrap and strictly verify precompiled build/pkgs/flint/*.mojoc layer cache (fail-closed; no silent source-mode fallback)
     if [[ "${FLINT_USE_MOJOPKG:-1}" == "1" ]]; then
-        stamp "Bootstrapping precompiled layer cache (flint.sh pkg-cache)"
-        if ! bash "${ROOT}/tools/flint.sh" pkg-cache > "$LOG_DIR/pkg_cache.log" 2>&1; then
-            stamp "WARN: pkg-cache exited non-zero (see build/ci-logs/pkg_cache.log); continuing in source mode"
-        else
-            tail -n 2 "$LOG_DIR/pkg_cache.log"
+        stamp "Bootstrapping & verifying precompiled layer cache (flint.sh pkg-cache --strict && pkg-cache --verify --strict)"
+        if ! (bash "${ROOT}/tools/flint.sh" pkg-cache --strict && bash "${ROOT}/tools/flint.sh" pkg-cache --verify --strict) > "$LOG_DIR/pkg_cache.log" 2>&1; then
+            cat "$LOG_DIR/pkg_cache.log"
+            stamp "FAIL pkg-cache --strict --verify (refusing silent source-mode fallback)"
+            exit 1
         fi
+        tail -n 4 "$LOG_DIR/pkg_cache.log"
     fi
 
     # Run Pure-Mojo deterministic decoder fuzzer (fast corpus + mutation check)

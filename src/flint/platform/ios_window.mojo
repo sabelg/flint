@@ -48,7 +48,11 @@ from flint.platform.traits import (
     THERMAL_NOMINAL,
     THERMAL_SERIOUS,
     ThermalPowerState,
+    VKB_TYPE_EMAIL,
+    VKB_TYPE_NUMERIC,
+    VKB_TYPE_PASSWORD,
     VKB_TYPE_TEXT,
+    VKB_TYPE_URL,
     VirtualKeyboardConfig,
     WindowBackend,
 )
@@ -81,7 +85,54 @@ comptime _IB_METAL_LAYER_CLS: Int = 9
 comptime _IB_LIFECYCLE_RING_BASE: Int = 16
 comptime _IB_LIFECYCLE_RING_CAP: Int = 64
 comptime _IB_TOUCH_RING_BASE: Int = 96
-comptime _IB_TOUCH_RING_CAP: Int = 32  # 6 Int64s per touch entry = 192 slots
+comptime _IB_TOUCH_RING_CAP: Int = 32  # 6 Int64s per touch entry = 192 slots (96..287)
+comptime _IB_KEY_TEXT_WR: Int = 290
+comptime _IB_KEY_TEXT_RD: Int = 291
+comptime _IB_KEY_DELETE_COUNT: Int = 292
+comptime _IB_VKB_VISIBLE: Int = 293
+comptime _IB_VKB_KEYBOARD_TYPE: Int = 294
+comptime _IB_KEY_RING_BASE: Int = 300
+comptime _IB_KEY_RING_CAP: Int = 128
+
+# UIKit `UIKeyboardType` constants (`UIKit/UITextInputTraits.h`).
+comptime UI_KEYBOARD_TYPE_DEFAULT: Int = 0
+comptime UI_KEYBOARD_TYPE_URL: Int = 3
+comptime UI_KEYBOARD_TYPE_NUMBER_PAD: Int = 4
+comptime UI_KEYBOARD_TYPE_EMAIL: Int = 7
+
+
+@fieldwise_init
+struct CAFrameRateRange(Copyable, ImplicitlyCopyable, Movable):
+    """ABI-compatible 3xFloat32 struct matching QuartzCore `CAFrameRateRange` (iOS 15+ ProMotion 60-120 Hz)."""
+    var minimum: Float32
+    var maximum: Float32
+    var preferred: Float32
+
+    def __init__(out self):
+        self.minimum = Float32(60.0)
+        self.maximum = Float32(120.0)
+        self.preferred = Float32(120.0)
+
+    def clamped(self, display_max_fps: Float32 = Float32(120.0)) -> Self:
+        var cap = max(Float32(30.0), min(Float32(120.0), display_max_fps))
+        var hi = max(Float32(15.0), min(cap, self.maximum))
+        var lo = max(Float32(15.0), min(hi, self.minimum))
+        var pref = max(lo, min(hi, self.preferred))
+        return Self(lo, hi, pref)
+
+    @staticmethod
+    def promotion_120() -> Self:
+        return Self(Float32(60.0), Float32(120.0), Float32(120.0))
+
+    @staticmethod
+    def fixed_60() -> Self:
+        return Self(Float32(60.0), Float32(60.0), Float32(60.0))
+
+    @staticmethod
+    def thermal_throttled(cap_fps: Int) -> Self:
+        var c = Float32(max(15, min(120, cap_fps)))
+        var lo = min(Float32(30.0), c)
+        return Self(lo, c, c)
 
 
 @fieldwise_init
@@ -181,8 +232,89 @@ def ios_bridge_reset():
     var base = _ios_bridge_addr()
     if base == 0:
         return
-    for i in range(320):
+    for i in range(440):
         _ib_store(i, Int64(0))
+
+
+def _ib_push_key_byte(b: UInt8):
+    var wr = Int(_ib_load(_IB_KEY_TEXT_WR))
+    _ib_store(_IB_KEY_RING_BASE + (wr % _IB_KEY_RING_CAP), Int64(b))
+    _ib_store(_IB_KEY_TEXT_WR, Int64(wr + 1))
+
+
+def ios_vkb_input_type_to_ui_keyboard_type(input_type: Int) -> Int:
+    """Maps Flint `VKB_TYPE_*` hints to UIKit `UIKeyboardType` enum values."""
+    if input_type == VKB_TYPE_NUMERIC:
+        return UI_KEYBOARD_TYPE_NUMBER_PAD
+    if input_type == VKB_TYPE_EMAIL:
+        return UI_KEYBOARD_TYPE_EMAIL
+    if input_type == VKB_TYPE_URL:
+        return UI_KEYBOARD_TYPE_URL
+    return UI_KEYBOARD_TYPE_DEFAULT
+
+
+def _ios_imp_can_become_first_responder(self_obj: UInt64, cmd: Int) abi("C") -> UInt8:
+    """`-[FlintIosMetalView canBecomeFirstResponder]` returning `YES` so `UIKeyInput` opens the OSK."""
+    _ = self_obj
+    _ = cmd
+    return UInt8(1)
+
+
+def _ios_imp_has_text(self_obj: UInt64, cmd: Int) abi("C") -> UInt8:
+    """`-[FlintIosMetalView hasText]` (`UIKeyInput`) returning `YES` so `deleteBackward` always fires."""
+    _ = self_obj
+    _ = cmd
+    return UInt8(1)
+
+
+def _ios_imp_insert_text(self_obj: UInt64, cmd: Int, ns_text: UInt64) abi("C"):
+    """`-[FlintIosMetalView insertText:]` (`UIKeyInput`): reads `[ns_text UTF8String]` into the lock-free ring."""
+    _ = self_obj
+    _ = cmd
+    if ns_text == 0:
+        return
+    var fn_sel = Int(_ib_load(_IB_OBJC_SEL_REG))
+    var fn_msg = Int(_ib_load(_IB_OBJC_MSG_SEND))
+    var cstr_addr = 0
+    if fn_sel != 0 and fn_msg != 0:
+        var sel_utf8 = _ios_bridge_sel(fn_sel, "UTF8String")
+        if sel_utf8 != 0:
+            comptime Msg0PtrFn = def(UInt64, Int) thin abi("C") -> Int
+            cstr_addr = Pointer(to=fn_msg).unsafe_bitcast[Msg0PtrFn]()[unsafe_offset=0](ns_text, sel_utf8)
+    elif ns_text > UInt64(255):
+        cstr_addr = Int(ns_text)
+    else:
+        _ib_push_key_byte(UInt8(ns_text & UInt64(0xFF)))
+        return
+    if cstr_addr == 0:
+        return
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=cstr_addr)
+    for i in range(64):
+        var b = p[unsafe_offset=i]
+        if b == UInt8(0):
+            break
+        _ib_push_key_byte(b)
+
+
+def _ios_imp_delete_backward(self_obj: UInt64, cmd: Int) abi("C"):
+    """`-[FlintIosMetalView deleteBackward]` (`UIKeyInput`): queues a backspace event."""
+    _ = self_obj
+    _ = cmd
+    _ib_store(_IB_KEY_DELETE_COUNT, _ib_load(_IB_KEY_DELETE_COUNT) + Int64(1))
+
+
+def _ios_imp_keyboard_type(self_obj: UInt64, cmd: Int) abi("C") -> Int:
+    """`-[FlintIosMetalView keyboardType]` (`UITextInputTraits`)."""
+    _ = self_obj
+    _ = cmd
+    return ios_vkb_input_type_to_ui_keyboard_type(Int(_ib_load(_IB_VKB_KEYBOARD_TYPE)))
+
+
+def _ios_imp_is_secure_text_entry(self_obj: UInt64, cmd: Int) abi("C") -> UInt8:
+    """`-[FlintIosMetalView isSecureTextEntry]` (`UITextInputTraits`)."""
+    _ = self_obj
+    _ = cmd
+    return UInt8(1) if Int(_ib_load(_IB_VKB_KEYBOARD_TYPE)) == VKB_TYPE_PASSWORD else UInt8(0)
 
 
 def ios_bridge_bind_objc_runtime(
@@ -391,6 +523,12 @@ struct IosWindow(WindowBackend):
     var ca_display_link: UInt64
     var cm_motion_manager: UInt64
     var preferred_fps: Int
+    var max_display_fps: Int
+    var promotion_enabled: Bool
+    var frame_rate_range: CAFrameRateRange
+    var vkb_responder_transitions: Int
+    var pending_text_bytes: List[UInt8]
+    var pending_delete_backwards: Int
     var width: Int
     var height: Int
     var backing_scale: Float32
@@ -439,6 +577,12 @@ struct IosWindow(WindowBackend):
         self.ca_display_link = 0
         self.cm_motion_manager = 0
         self.preferred_fps = 60
+        self.max_display_fps = 120
+        self.promotion_enabled = False
+        self.frame_rate_range = CAFrameRateRange.fixed_60()
+        self.vkb_responder_transitions = 0
+        self.pending_text_bytes = List[UInt8]()
+        self.pending_delete_backwards = 0
         self.width = 1179
         self.height = 2556
         self.backing_scale = Float32(3.0)
@@ -487,6 +631,12 @@ struct IosWindow(WindowBackend):
         self.ca_display_link = existing.ca_display_link
         self.cm_motion_manager = existing.cm_motion_manager
         self.preferred_fps = existing.preferred_fps
+        self.max_display_fps = existing.max_display_fps
+        self.promotion_enabled = existing.promotion_enabled
+        self.frame_rate_range = existing.frame_rate_range
+        self.vkb_responder_transitions = existing.vkb_responder_transitions
+        self.pending_text_bytes = existing.pending_text_bytes^
+        self.pending_delete_backwards = existing.pending_delete_backwards
         self.width = existing.width
         self.height = existing.height
         self.backing_scale = existing.backing_scale
@@ -602,6 +752,15 @@ struct IosWindow(WindowBackend):
             return UInt64(0)
         comptime Msg1RectFn = def(UInt64, Int, CGRect) thin abi("C") -> UInt64
         return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg1RectFn]()[unsafe_offset=0](target, sel, rect)
+
+    def _msg1_framerate_range(self, target: UInt64, sel_name: String, rng: CAFrameRateRange):
+        if self.fn_msg_send == 0 or target == 0:
+            return
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return
+        comptime Msg1RangeFn = def(UInt64, Int, CAFrameRateRange) thin abi("C") -> None
+        Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg1RangeFn]()[unsafe_offset=0](target, sel, rng)
 
     def _msg0_cgrect(self, target: UInt64, sel_name: String) -> CGRect:
         if self.fn_msg_send == 0 or target == 0:
@@ -748,6 +907,13 @@ struct IosWindow(WindowBackend):
                     _ = self._add_objc_method(vcls, "touchesMoved:withEvent:", _ios_fn_addr(_ios_imp_touches_moved), "v@:@@")
                     _ = self._add_objc_method(vcls, "touchesEnded:withEvent:", _ios_fn_addr(_ios_imp_touches_ended), "v@:@@")
                     _ = self._add_objc_method(vcls, "touchesCancelled:withEvent:", _ios_fn_addr(_ios_imp_touches_cancelled), "v@:@@")
+                    # UIKeyInput / UITextInputTraits soft-keyboard responder hooks
+                    _ = self._add_objc_method(vcls, "canBecomeFirstResponder", _ios_fn_addr(_ios_imp_can_become_first_responder), "B@:")
+                    _ = self._add_objc_method(vcls, "hasText", _ios_fn_addr(_ios_imp_has_text), "B@:")
+                    _ = self._add_objc_method(vcls, "insertText:", _ios_fn_addr(_ios_imp_insert_text), "v@:@")
+                    _ = self._add_objc_method(vcls, "deleteBackward", _ios_fn_addr(_ios_imp_delete_backward), "v@:")
+                    _ = self._add_objc_method(vcls, "keyboardType", _ios_fn_addr(_ios_imp_keyboard_type), "q@:")
+                    _ = self._add_objc_method(vcls, "isSecureTextEntry", _ios_fn_addr(_ios_imp_is_secure_text_entry), "B@:")
                     if self.fn_object_get_class != 0:
                         comptime ObjGetClsFn = def(UInt64) thin abi("C") -> UInt64
                         var metaclass = Pointer(to=self.fn_object_get_class).unsafe_bitcast[ObjGetClsFn]()[unsafe_offset=0](vcls)
@@ -825,6 +991,20 @@ struct IosWindow(WindowBackend):
             trd += 1
         _ib_store(_IB_TOUCH_RD, Int64(trd))
 
+        var kwr = Int(_ib_load(_IB_KEY_TEXT_WR))
+        var krd = Int(_ib_load(_IB_KEY_TEXT_RD))
+        if kwr - krd > _IB_KEY_RING_CAP:
+            krd = kwr - _IB_KEY_RING_CAP
+        while krd < kwr:
+            var b = UInt8(_ib_load(_IB_KEY_RING_BASE + (krd % _IB_KEY_RING_CAP)) & Int64(0xFF))
+            self.pending_text_bytes.append(b)
+            krd += 1
+        _ib_store(_IB_KEY_TEXT_RD, Int64(krd))
+        var dels = Int(_ib_load(_IB_KEY_DELETE_COUNT))
+        if dels > 0:
+            self.pending_delete_backwards += dels
+            _ib_store(_IB_KEY_DELETE_COUNT, Int64(0))
+
     def bind_uikit_surface(
         mut self,
         ui_window_ptr: UInt64,
@@ -848,11 +1028,87 @@ struct IosWindow(WindowBackend):
             self.push_lifecycle_event(LIFECYCLE_SURFACE_RESTORED, self.width, self.height)
 
     def set_preferred_fps(mut self, fps: Int):
-        """Updates `CADisplayLink.preferredFramesPerSecond` (and caches target pacing)."""
-        var clamped = max(15, min(120, fps))
+        """Updates `CADisplayLink.preferredFramesPerSecond` and `preferredFrameRateRange`."""
+        var clamped = max(15, min(self.max_display_fps, fps))
         self.preferred_fps = clamped
+        self.frame_rate_range = CAFrameRateRange(
+            Float32(min(60, clamped)),
+            Float32(clamped),
+            Float32(clamped),
+        ).clamped(Float32(self.max_display_fps))
+        self.promotion_enabled = self.frame_rate_range.maximum > Float32(60.0)
         if self.ca_display_link != 0:
-            _ = self._msg1_int(self.ca_display_link, "setPreferredFramesPerSecond:", clamped)
+            self._apply_display_link_pacing()
+
+    def _apply_display_link_pacing(self):
+        if self.ca_display_link == 0 or self.fn_msg_send == 0:
+            return
+        var sel_range = self._sel("setPreferredFrameRateRange:")
+        if sel_range != 0:
+            var responds = self._msg1_int(self.ca_display_link, "respondsToSelector:", sel_range)
+            if responds != 0:
+                self._msg1_framerate_range(self.ca_display_link, "setPreferredFrameRateRange:", self.frame_rate_range)
+                return
+        _ = self._msg1_int(self.ca_display_link, "setPreferredFramesPerSecond:", self.preferred_fps)
+
+    def set_preferred_frame_rate_range(
+        mut self,
+        min_fps: Float32 = Float32(60.0),
+        max_fps: Float32 = Float32(120.0),
+        preferred_fps: Float32 = Float32(120.0),
+    ) -> CAFrameRateRange:
+        """Sets `CADisplayLink.preferredFrameRateRange` (60-120 Hz ProMotion) clamped to display capability."""
+        var rng = CAFrameRateRange(min_fps, max_fps, preferred_fps).clamped(Float32(self.max_display_fps))
+        self.frame_rate_range = rng
+        self.preferred_fps = Int(rng.preferred + Float32(0.5))
+        self.promotion_enabled = rng.maximum > Float32(60.0)
+        if self.ca_display_link != 0:
+            self._apply_display_link_pacing()
+        return rng
+
+    def configure_promotion_pacing(
+        mut self,
+        enable_promotion: Bool = True,
+        min_fps: Float32 = Float32(60.0),
+        max_fps: Float32 = Float32(120.0),
+    ) -> CAFrameRateRange:
+        """Configures thermal-aware ProMotion 60-120 Hz frame pacing on `CADisplayLink`."""
+        var target_max = max_fps if (enable_promotion and self.max_display_fps >= 120) else Float32(60.0)
+        if self.thermal_state.should_throttle():
+            var cap = self.thermal_state.suggested_fps(Int(target_max))
+            var throttled = CAFrameRateRange.thermal_throttled(cap)
+            return self.set_preferred_frame_rate_range(throttled.minimum, throttled.maximum, throttled.preferred)
+        var target_min = min(min_fps, target_max)
+        return self.set_preferred_frame_rate_range(target_min, target_max, target_max)
+
+    def target_frame_interval_ms(self) -> Float32:
+        """Returns the target frame interval in milliseconds for the active `CAFrameRateRange`."""
+        var pref = max(Float32(15.0), self.frame_rate_range.preferred)
+        return Float32(1000.0) / pref
+
+    def attach_display_link(mut self, display_link_ptr: UInt64) -> Bool:
+        """Attaches a `CADisplayLink` handle and immediately pushes the active `preferredFrameRateRange`."""
+        self.ca_display_link = display_link_ptr
+        if display_link_ptr == 0:
+            return False
+        self._apply_display_link_pacing()
+        return True
+
+    def drain_text_input(mut self) -> String:
+        """Drains UTF-8 text delivered by UIKit `UIKeyInput.insertText:` since the last call."""
+        self.sync_objc_responder_bridge()
+        if len(self.pending_text_bytes) == 0:
+            return String()
+        var out = String(unsafe_from_utf8=self.pending_text_bytes)
+        self.pending_text_bytes.clear()
+        return out^
+
+    def drain_delete_backward_count(mut self) -> Int:
+        """Drains the number of `UIKeyInput.deleteBackward` events queued since the last call."""
+        self.sync_objc_responder_bridge()
+        var cnt = self.pending_delete_backwards
+        self.pending_delete_backwards = 0
+        return cnt
 
     def push_lifecycle_event(mut self, kind: Int, width: Int = 0, height: Int = 0, reason_code: Int = 0):
         var ts = Int64(get_time() * 1_000_000_000.0)
@@ -1023,6 +1279,10 @@ struct IosWindow(WindowBackend):
                         bounds = scr_bounds
                         self.width = max(16, Int(scr_bounds.width * Float64(self.backing_scale) + 0.5))
                         self.height = max(16, Int(scr_bounds.height * Float64(self.backing_scale) + 0.5))
+                    var scr_max_fps = Int(self._msg0(self.ui_screen, "maximumFramesPerSecond"))
+                    if scr_max_fps >= 30 and scr_max_fps <= 120:
+                        self.max_display_fps = scr_max_fps
+                        _ = self.configure_promotion_pacing(scr_max_fps >= 120)
             _ = self.register_objc_responders()
             if self.contract.ui_window_ptr == 0:
                 var win_cls = self._cls("UIWindow")
@@ -1080,10 +1340,13 @@ struct IosWindow(WindowBackend):
             _ = self.refresh_safe_area_insets()
             _ = self.poll_coremotion()
             self.refresh_thermal_and_battery()
-            # Apply thermal FPS cap to CADisplayLink if attached.
+            # Apply thermal FPS cap to CADisplayLink (ProMotion range-aware) if attached.
             if self.thermal_state.should_throttle():
-                self.set_preferred_fps(self.thermal_state.suggested_fps(60))
+                _ = self.configure_promotion_pacing(self.promotion_enabled)
         self.sync_objc_responder_bridge()
+
+        if self.pending_delete_backwards > 0:
+            input.set_key(259, True)  # KEY_BACKSPACE
 
         for i in range(len(self.pending_touches)):
             var te = self.pending_touches[i]
@@ -1187,7 +1450,16 @@ struct IosWindow(WindowBackend):
     def set_virtual_keyboard(mut self, visible: Bool, input_type: Int = VKB_TYPE_TEXT):
         self.vkb.visible = visible
         self.vkb.input_type = input_type
+        self.vkb.secure_entry = input_type == VKB_TYPE_PASSWORD
         self.vkb.inset_height_px = Float32(self.height) * Float32(0.34) if visible else Float32(0.0)
+        _ib_store(_IB_VKB_VISIBLE, Int64(1 if visible else 0))
+        _ib_store(_IB_VKB_KEYBOARD_TYPE, Int64(input_type))
+        if self.contract.ui_view_ptr != 0 and self.fn_msg_send != 0:
+            if visible:
+                _ = self._msg0(self.contract.ui_view_ptr, "becomeFirstResponder")
+            else:
+                _ = self._msg0(self.contract.ui_view_ptr, "resignFirstResponder")
+            self.vkb_responder_transitions += 1
 
     def virtual_keyboard_visible(self) -> Bool:
         return self.vkb.visible

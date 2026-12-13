@@ -20,7 +20,7 @@ from std.math import abs, isfinite, max, min
 from flint.app.engine_app import Resource
 from flint.core.memory import MEM_TAGS, mem_tag_key, default_budget_mib
 from flint.ecs.world import comp_hash64
-from flint.platform.os import env_now
+from flint.platform.os import env_now, read_bytes, write_file_durable
 
 comptime CVAR_DEBUG_DRAW: Int = 0
 comptime CVAR_DEBUG_PLAYER: Int = 1
@@ -894,6 +894,114 @@ struct CVarRegistry(Resource, Copyable, Movable):
         if raw.byte_length() == 0:
             return 0
         return self.apply(raw)
+
+    def save_archive(self, path: String = "cvars.cfg") -> Bool:
+        """Persists all `CVAR_FLAG_ARCHIVE` CVars cleanly to `path` (default `cvars.cfg`) via atomic write."""
+        if path.byte_length() == 0:
+            return False
+        var out = String("# Flint Engine CVar archive (CVAR_FLAG_ARCHIVE)\n")
+        for index in range(len(self.metas)):
+            ref m = self.metas[index]
+            if (m.flags & CVAR_FLAG_ARCHIVE) == 0 or (m.flags & CVAR_FLAG_READONLY) != 0:
+                continue
+            if m.name.byte_length() == 0:
+                continue
+            if m.kind == CVAR_TYPE_STRING:
+                out += m.name + " = \"" + _escape_archive_str(self.str_values[index]) + "\"\n"
+            elif m.kind == CVAR_TYPE_BOOL:
+                out += m.name + " = " + ("1" if self.values[index] != 0 else "0") + "\n"
+            elif m.kind == CVAR_TYPE_INT:
+                out += m.name + " = " + String(self.int_values[index]) + "\n"
+            else:
+                out += m.name + " = " + show_value(self.values[index]) + "\n"
+        var sb = out.as_bytes()
+        var buf = List[UInt8](capacity=len(sb))
+        for i in range(len(sb)):
+            buf.append(sb[i])
+        return write_file_durable(path, buf)
+
+    def load_archive(mut self, path: String = "cvars.cfg") -> Int:
+        """Loads persisted CVars from `path` (default `cvars.cfg`), skipping comments and unknown keys.
+        Returns the number of CVars successfully applied."""
+        if path.byte_length() == 0:
+            return 0
+        var raw = read_bytes(path)
+        if len(raw) == 0:
+            return 0
+        var content = String(unsafe_from_utf8=raw)
+        var loaded = 0
+        for raw_line in content.split("\n"):
+            var line = String(String(raw_line).strip())
+            if line.byte_length() == 0:
+                continue
+            if line.startswith("#") or line.startswith("//") or line.startswith(";"):
+                continue
+            var eq = line.find("=")
+            var name: String
+            var val_str: String
+            if eq >= 0:
+                name = String(String(line[byte=0:eq]).strip())
+                val_str = String(String(line[byte=eq + 1:]).strip())
+            else:
+                var sp = line.find(" ")
+                if sp <= 0:
+                    continue
+                name = String(String(line[byte=0:sp]).strip())
+                val_str = String(String(line[byte=sp + 1:]).strip())
+            if name.byte_length() == 0:
+                continue
+            var index = self.find(name)
+            if index < 0:
+                continue
+            if (self.metas[index].flags & CVAR_FLAG_READONLY) != 0:
+                continue
+            var unquoted = _unquote_archive_val(val_str)
+            var res = self.set_from_text(index, unquoted)
+            if res[0]:
+                loaded += 1
+        return loaded
+
+
+def _escape_archive_str(text: String) -> String:
+    var b = text.as_bytes()
+    var out = List[UInt8](capacity=len(b) + 8)
+    for i in range(len(b)):
+        var c = b[i]
+        if c == UInt8(92) or c == UInt8(34):  # '\\' or '"'
+            out.append(UInt8(92))
+            out.append(c)
+        elif c == UInt8(10):
+            out.append(UInt8(92))
+            out.append(UInt8(110))
+        elif c == UInt8(13):
+            out.append(UInt8(92))
+            out.append(UInt8(114))
+        else:
+            out.append(c)
+    return String(unsafe_from_utf8=out)
+
+
+def _unquote_archive_val(text: String) -> String:
+    var b = text.as_bytes()
+    var n = len(b)
+    if n >= 2 and b[0] == UInt8(34) and b[n - 1] == UInt8(34):
+        var out = List[UInt8](capacity=n - 2)
+        var i = 1
+        while i < n - 1:
+            if b[i] == UInt8(92) and i + 1 < n - 1:
+                var nxt = b[i + 1]
+                if nxt == UInt8(110):
+                    out.append(UInt8(10))
+                elif nxt == UInt8(114):
+                    out.append(UInt8(13))
+                else:
+                    out.append(nxt)
+                i += 2
+            else:
+                out.append(b[i])
+                i += 1
+        return String(unsafe_from_utf8=out)
+    return text
 
 
 comptime ConsoleVars = CVarRegistry

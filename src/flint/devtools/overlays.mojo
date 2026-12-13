@@ -40,6 +40,56 @@ comptime KEY_F2: Int = 291
 comptime KEY_F3: Int = 292
 comptime KEY_F4: Int = 293
 comptime KEY_F5: Int = 294
+comptime KEY_LEFT_SHIFT: Int = 340
+comptime KEY_RIGHT_SHIFT: Int = 344
+
+
+def map_console_key_with_shift(key_code: Int, shift: Bool) -> Int:
+    """Maps US-ANSI shifted physical keycodes (`-` -> `_`, `;` -> `:`, `'` -> `\"`, `=` -> `+`, etc.)
+    for `DevConsole` input while passing letters (`65..90`) through for `DevConsole.key(..., shift=shift)`."""
+    if not shift:
+        return key_code
+    if key_code == 45:  # '-' -> '_'
+        return 95
+    if key_code == 59:  # ';' -> ':'
+        return 58
+    if key_code == 39:  # "'" -> '"'
+        return 34
+    if key_code == 61:  # '=' -> '+'
+        return 43
+    if key_code == 44:  # ',' -> '<'
+        return 60
+    if key_code == 46:  # '.' -> '>'
+        return 62
+    if key_code == 47:  # '/' -> '?'
+        return 63
+    if key_code == 91:  # '[' -> '{'
+        return 123
+    if key_code == 92:  # '\\' -> '|'
+        return 124
+    if key_code == 93:  # ']' -> '}'
+        return 125
+    if key_code == 48:  # '0' -> ')'
+        return 41
+    if key_code == 49:  # '1' -> '!'
+        return 33
+    if key_code == 50:  # '2' -> '@'
+        return 64
+    if key_code == 51:  # '3' -> '#'
+        return 35
+    if key_code == 52:  # '4' -> '$'
+        return 36
+    if key_code == 53:  # '5' -> '%'
+        return 37
+    if key_code == 54:  # '6' -> '^'
+        return 94
+    if key_code == 55:  # '7' -> '&'
+        return 38
+    if key_code == 56:  # '8' -> '*'
+        return 42
+    if key_code == 57:  # '9' -> '('
+        return 40
+    return key_code
 
 
 struct GpuInspectorStats(Copyable, Movable):
@@ -250,9 +300,11 @@ struct FlintDevOverlays(Resource, Movable):
             return self.console.open
 
         if self.console.open:
+            var shift = input.key_down(KEY_LEFT_SHIFT) or input.key_down(KEY_RIGHT_SHIFT)
             for key_code in range(32, 310):
                 if key_code != KEY_GRAVE and input.key_pressed(key_code):
-                    self.console.key(key_code, cvars)
+                    var mapped = map_console_key_with_shift(key_code, shift)
+                    self.console.key(mapped, cvars, shift=shift)
             return True
 
         if input.key_pressed(KEY_F2):
