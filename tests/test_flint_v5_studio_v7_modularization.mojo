@@ -880,11 +880,11 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
     assert_true(gym.to_json().find("GpuFeatherstoneBatchedWorld") >= 0, "FlintGymPanelState must target GpuFeatherstoneBatchedWorld")
     var win_r = WindowStateResource(headless=True)
     st.app.insert_resource(win_r^)
-    st.gz_dragging = True
+    st.viewport_ctrl.gizmo.dragging = True
     st.publish_window_cursor_and_ime(Float32(1.0))
     var wr_chk = st.app.resources.get_ptr[WindowStateResource]()
     assert_true(Bool(wr_chk) and wr_chk.value()[unsafe_offset=0].cursor_shape == CURSOR_SHAPE_GRABBING)
-    st.gz_dragging = False
+    st.viewport_ctrl.gizmo.dragging = False
     st.command_palette.open()
     st.command_palette.set_query("spawn")
     st.publish_window_cursor_and_ime(Float32(1.0))

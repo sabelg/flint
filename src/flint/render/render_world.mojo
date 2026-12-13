@@ -1295,6 +1295,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     var gpu_terrain_synced: Bool
     var gpu_terrain_desc: TerrainClipmapDesc
     var gpu_terrain_mat_id: Int
+    var gpu_shallow_water_sync_count: Int
+    var gpu_wind_mirror_sync_count: Int
     var cpu_terrain_heights: List[Float32]
     var cpu_terrain_hm_w: Int
     var cpu_terrain_hm_h: Int
@@ -1385,6 +1387,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         self.gpu_terrain_synced = False
         self.gpu_terrain_desc = TerrainClipmapDesc()
         self.gpu_terrain_mat_id = -1
+        self.gpu_shallow_water_sync_count = 0
+        self.gpu_wind_mirror_sync_count = 0
         self.cpu_terrain_heights = List[Float32]()
         self.cpu_terrain_hm_w = 0
         self.cpu_terrain_hm_h = 0
@@ -3978,6 +3982,36 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         elif self.gpu_terrain_synced:
             gpu.clear_terrain_clipmap()
             self.gpu_terrain_synced = False
+
+        # v11 (#044): Gate-checked live physics-to-GPU shallow-water & wind-mirror bridge.
+        if (
+            world.shallow_water_gpu.sync_count > 0
+            and world.shallow_water_gpu.sync_count != self.gpu_shallow_water_sync_count
+            and world.shallow_water_gpu.nx >= 2
+            and world.shallow_water_gpu.nx == world.shallow_water_gpu.nz
+        ):
+            var sw_extent = Float32(world.shallow_water_gpu.nx) * world.shallow_water_gpu.cell_size
+            if gpu.upload_shallow_water_grid(
+                world.shallow_water_gpu.surface_deltas,
+                world.shallow_water_gpu.vel_x,
+                world.shallow_water_gpu.vel_z,
+                world.shallow_water_gpu.nx,
+                world.shallow_water_gpu.origin_x,
+                world.shallow_water_gpu.origin_z,
+                sw_extent,
+            ):
+                self.gpu_shallow_water_sync_count = world.shallow_water_gpu.sync_count
+        if (
+            world.wind_mirror_gpu.sync_count > 0
+            and world.wind_mirror_gpu.sync_count != self.gpu_wind_mirror_sync_count
+            and len(world.wind_mirror_gpu.staging_bytes) >= WIND_MIRROR_BYTES
+        ):
+            if gpu.upload_wind_mirror_q88(
+                world.wind_mirror_gpu.staging_bytes,
+                world.wind_mirror_gpu.origin,
+                world.wind_mirror_gpu.cell_size,
+            ):
+                self.gpu_wind_mirror_sync_count = world.wind_mirror_gpu.sync_count
 
         gpu.sun_dir = world.sun_dir.normalized()
         gpu.sun_radiance = world.sun_radiance

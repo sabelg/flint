@@ -13,7 +13,7 @@ Integrates all 4 Milestones of the Flint Vulkan-Only 100% AAA Plan:
     Exact `OIT` + 6-Way Lightmapped Beer-Powder Smoke, Declarative `VK_KHR_synchronization2` `AaaRenderGraph`
     with `OffsetAllocator` Aliasing, Async Compute Side-Queue Support & `AgX / HDR10 PQ / Metrology` Output.
 """
-from std.collections import Dict, InlineArray
+from std.collections import Dict
 from std.ffi import external_call
 from std.math import cos, exp2, floor, isfinite, log2, max, min, sin, sqrt, tan
 from std.memory import bitcast
@@ -8658,7 +8658,7 @@ struct FlintAaaVulkanRenderer(Movable):
                 w3_r = max(Float32(0.0), mesh.weights[v * 4 + 3])
             if has_extra_jw and (v * 4 + 3) < len(mesh.weights_extra) and (v * 4 + 3) < len(mesh.joints_extra):
                 # Merge all 8 influences (joints[0..3] + joints_extra[0..3]), keep top-4 by weight, renormalize to 1.0
-                var all_j = InlineArray[Int, 8](
+                var all_j: Array[Int, 8] = [
                     j0_r,
                     j1_r,
                     j2_r,
@@ -8667,8 +8667,8 @@ struct FlintAaaVulkanRenderer(Movable):
                     Int(mesh.joints_extra[v * 4 + 1]) & 0xFF,
                     Int(mesh.joints_extra[v * 4 + 2]) & 0xFF,
                     Int(mesh.joints_extra[v * 4 + 3]) & 0xFF,
-                )
-                var all_w = InlineArray[Float32, 8](
+                ]
+                var all_w: Array[Float32, 8] = [
                     w0_r,
                     w1_r,
                     w2_r,
@@ -8677,7 +8677,7 @@ struct FlintAaaVulkanRenderer(Movable):
                     max(Float32(0.0), mesh.weights_extra[v * 4 + 1]),
                     max(Float32(0.0), mesh.weights_extra[v * 4 + 2]),
                     max(Float32(0.0), mesh.weights_extra[v * 4 + 3]),
-                )
+                ]
                 var sum8 = Float32(0.0)
                 for k8 in range(8):
                     sum8 += all_w[k8]

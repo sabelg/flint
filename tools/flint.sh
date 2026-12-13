@@ -1131,6 +1131,8 @@ CORE_TEST_SUITES=(
     test_flint_v6_w3_audio_voip_synth
     test_flint_v6_w3_worlds_3dtiles
     test_flint_v6_w3_netcode_crossplay
+    test_flint_v11g_studio_hardening
+    test_flint_v11g_media_and_ui
     test_e2e
     test_cycles
 )

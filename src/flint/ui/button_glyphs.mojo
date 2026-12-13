@@ -454,9 +454,9 @@ def resolve_button_glyph_from_input_map(
             eff_layout = PAD_LAYOUT_SWITCH
         else:
             eff_layout = PAD_LAYOUT_XBOX
-    var btn = button_from_pad_code(pg.symbol_id)
+    var btn = _find_pad_binding_button(input_map, action_name)
     if btn == BUTTON_NONE:
-        btn = _find_pad_binding_button(input_map, action_name)
+        btn = button_from_pad_code(pg.symbol_id)
     if btn == BUTTON_NONE and pg.symbol_id < 0:
         if pg.label == "RS" or pg.label == "R":
             btn = BUTTON_RIGHT_STICK
