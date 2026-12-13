@@ -9,7 +9,7 @@ Braun/Rams 2D tactile instrument) into a single offline `.html` file with:
     single-source-of-truth *Now You Try* challenge verifier.
 """
 from std.collections import List
-from std.math import round
+from std.math import abs, max, min, round
 
 from flint.assets.json_write import json_quote
 from flint.procedural.cad_kit import cad_token_rgb
@@ -31,6 +31,66 @@ def _fmt_f3(v: Float32) -> String:
     while fs.byte_length() < 3:
         fs = "0" + fs
     return ("-" if neg else "") + String(whole) + "." + fs
+
+
+def _compute_deck_section_bounds(
+    deck: ExplainerDeck,
+) -> Tuple[Float32, Float32, Float32, Float32, Float32, Float32, Float32]:
+    """Derives dynamic per-axis section plane bounds `(min_x, max_x, min_y, max_y, min_z, max_z, extent)` from deck geometry."""
+    var has_v = False
+    var min_x = Float32(1.0e9)
+    var max_x = Float32(-1.0e9)
+    var min_y = Float32(1.0e9)
+    var max_y = Float32(-1.0e9)
+    var min_z = Float32(1.0e9)
+    var max_z = Float32(-1.0e9)
+    for pi in range(len(deck.parts)):
+        ref p = deck.parts[pi]
+        var ki = deck.find_kinematic(p.id)
+        var ex = deck.kinematics[ki].explode_offset.x if ki >= 0 else Float32(0.0)
+        var ey = deck.kinematics[ki].explode_offset.y if ki >= 0 else Float32(0.0)
+        var ez = deck.kinematics[ki].explode_offset.z if ki >= 0 else Float32(0.0)
+        var n_floats = len(p.mesh.positions)
+        var i = 0
+        while i + 2 < n_floats:
+            var vx = p.mesh.positions[i]
+            var vy = p.mesh.positions[i + 1]
+            var vz = p.mesh.positions[i + 2]
+            has_v = True
+            min_x = min(min_x, min(vx, vx + ex))
+            max_x = max(max_x, max(vx, vx + ex))
+            min_y = min(min_y, min(vy, vy + ey))
+            max_y = max(max_y, max(vy, vy + ey))
+            min_z = min(min_z, min(vz, vz + ez))
+            max_z = max(max_z, max(vz, vz + ez))
+            i += 3
+    if not has_v:
+        return (
+            Float32(-1.5),
+            Float32(1.5),
+            Float32(-1.5),
+            Float32(1.5),
+            Float32(-1.5),
+            Float32(1.5),
+            Float32(1.5),
+        )
+    var pad_x = max(Float32(0.05), (max_x - min_x) * Float32(0.06))
+    var pad_y = max(Float32(0.05), (max_y - min_y) * Float32(0.06))
+    var pad_z = max(Float32(0.05), (max_z - min_z) * Float32(0.06))
+    min_x -= pad_x
+    max_x += pad_x
+    min_y -= pad_y
+    max_y += pad_y
+    min_z -= pad_z
+    max_z += pad_z
+    var extent = max(
+        Float32(1.0),
+        max(
+            max(abs(min_x), abs(max_x)),
+            max(max(abs(min_y), abs(max_y)), max(abs(min_z), abs(max_z))),
+        ),
+    )
+    return (min_x, max_x, min_y, max_y, min_z, max_z, extent)
 
 
 def _serialize_deck_payload(deck: ExplainerDeck) -> String:
@@ -174,6 +234,14 @@ def _serialize_deck_payload(deck: ExplainerDeck) -> String:
         + ',"hint":' + json_quote(deck.challenge.hint) + "}"
     )
 
+    var sb = _compute_deck_section_bounds(deck)
+    var sb_j = (
+        '{"x":[' + _fmt_f3(sb[0]) + "," + _fmt_f3(sb[1]) + "]"
+        + ',"y":[' + _fmt_f3(sb[2]) + "," + _fmt_f3(sb[3]) + "]"
+        + ',"z":[' + _fmt_f3(sb[4]) + "," + _fmt_f3(sb[5]) + "]"
+        + ',"extent":' + _fmt_f3(sb[6]) + "}"
+    )
+
     return (
         '{"slug":' + json_quote(deck.slug)
         + ',"title":' + json_quote(deck.title)
@@ -182,6 +250,7 @@ def _serialize_deck_payload(deck: ExplainerDeck) -> String:
         + ',"simId":' + json_quote(deck.sim_id)
         + ',"explodeDefault":' + _fmt_f3(deck.explode_default)
         + ',"sectionDefault":' + _fmt_f3(deck.section_plane_default)
+        + ',"sectionBounds":' + sb_j
         + ',"arch":' + json_quote(deck.verified_architecture)
         + ',"parts":' + parts_j
         + ',"nodes":' + nodes_j
@@ -250,6 +319,11 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
     var kin_js = _compile_kinematics_js(deck)
     var safe_title = _html_escape(deck.title)
     var safe_subtitle = _html_escape(deck.subtitle)
+    var sb = _compute_deck_section_bounds(deck)
+    var cut_x_min_s = _fmt_f3(sb[0])
+    var cut_x_max_s = _fmt_f3(sb[1])
+    var cut_x_step_s = _fmt_f3(max(Float32(0.005), (sb[1] - sb[0]) / Float32(150.0)))
+    var cut_x_val_s = _fmt_f3(max(sb[0], min(sb[1], deck.section_plane_default)))
     var html = String(
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
@@ -298,8 +372,8 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "<div id='view-ctl' class='view-ctl'>"
         "<div class='slider-row'><div class='slider-head'><span>Explode Assembly</span><span class='mono' id='sv-explode'>0%</span></div>"
         "<input id='ctl-explode' type='range' min='0' max='1' step='0.01' value='0'></div>"
-        "<div class='slider-row'><div class='slider-head'><span>Section Plane</span><span class='mono' id='sv-cut'>0.00</span></div>"
-        "<input id='ctl-cut-x' type='range' min='-1.5' max='1.5' step='0.02' value='0'></div>"
+        "<div class='slider-row'><div class='slider-head'><span>Section Plane</span><span class='mono' id='sv-cut'>" + cut_x_val_s + "</span></div>"
+        "<input id='ctl-cut-x' type='range' min='" + cut_x_min_s + "' max='" + cut_x_max_s + "' step='" + cut_x_step_s + "' value='" + cut_x_val_s + "'></div>"
         "<div class='view-row'><label><input id='ctl-cut' type='checkbox'> Cut</label>"
         "<select id='ctl-cut-axis' style='background:var(--bg);color:var(--ink);border:1px solid var(--border);border-radius:4px;padding:2px 6px;font-size:11px'><option value='x'>X-Axis</option><option value='y'>Y-Axis</option><option value='z'>Z-Axis</option></select>"
         "<label><input id='ctl-xray' type='checkbox'> X-Ray</label>"
@@ -318,11 +392,12 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "let tYaw=yaw,tPitch=pitch,tZoom=zoom,drag=false,lx=0,ly=0;"
         "const elEx=document.getElementById('ctl-explode'),elCut=document.getElementById('ctl-cut'),elCutX=document.getElementById('ctl-cut-x'),elCutAxis=document.getElementById('ctl-cut-axis'),elXray=document.getElementById('ctl-xray'),elCo=document.getElementById('ctl-callouts'),coCv=document.getElementById('callout-cv'),coCtx=coCv?coCv.getContext('2d'):null;"
         "if(DECK.engine==='C'){document.getElementById('view-ctl').style.display='none';if(coCv)coCv.style.display='none';}"
+        "function syncSectionBounds(ax){const sb=(DECK.sectionBounds&&DECK.sectionBounds[ax])||[-1.5,1.5];const lo=sb[0],hi=Math.max(lo+0.05,sb[1]);elCutX.min=lo.toFixed(3);elCutX.max=hi.toFixed(3);elCutX.step=Math.max(0.005,(hi-lo)/150).toFixed(4);sectionX=Math.max(lo,Math.min(hi,sectionX));elCutX.value=sectionX;document.getElementById('sv-cut').textContent=sectionX.toFixed(2);}"
         "elEx.value=explodeVal;document.getElementById('sv-explode').textContent=Math.round(explodeVal*100)+'%';"
-        "elCut.checked=sectionCut;elCutX.value=sectionX;elCutAxis.value=sectionAxis;document.getElementById('sv-cut').textContent=sectionX.toFixed(2);elXray.checked=xrayShells;elCo.checked=showCallouts;"
+        "elCut.checked=sectionCut;elCutAxis.value=sectionAxis;syncSectionBounds(sectionAxis);elXray.checked=xrayShells;elCo.checked=showCallouts;"
         "elEx.oninput=()=>{explodeVal=parseFloat(elEx.value)||0;document.getElementById('sv-explode').textContent=Math.round(explodeVal*100)+'%';};"
         "elCut.onchange=()=>{sectionCut=elCut.checked;};"
-        "elCutAxis.onchange=()=>{sectionAxis=elCutAxis.value||'x';};"
+        "elCutAxis.onchange=()=>{sectionAxis=elCutAxis.value||'x';syncSectionBounds(sectionAxis);};"
         "elCutX.oninput=()=>{sectionX=parseFloat(elCutX.value)||0;document.getElementById('sv-cut').textContent=sectionX.toFixed(2);};"
         "elXray.onchange=()=>{xrayShells=elXray.checked;};"
         "elCo.onchange=()=>{showCallouts=elCo.checked;if(coCtx&&!showCallouts)coCtx.clearRect(0,0,coCv.width,coCv.height);};"
@@ -408,7 +483,7 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "const capPosBuf=gl.createBuffer(),capNrmBuf=gl.createBuffer();const capIdxBuf=gl.createBuffer();"
         "gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,capIdxBuf);gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array([0,1,2,0,2,3]),gl.STATIC_DRAW);"
         "const ID_MAT=new Float32Array([1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1]);"
-        "function updateSectionCapQuad(sax,cutVal){const E=4.5;let p,n;"
+        "function updateSectionCapQuad(sax,cutVal){const E=Math.max(4.5,((DECK.sectionBounds&&DECK.sectionBounds.extent)||1.5)*3.0);let p,n;"
         "if(sax[0]>0.5){p=new Float32Array([cutVal,-E,-E, cutVal,E,-E, cutVal,E,E, cutVal,-E,E]);n=new Float32Array([1,0,0,1,0,0,1,0,0,1,0,0]);}"
         "else if(sax[1]>0.5){p=new Float32Array([-E,cutVal,-E, E,cutVal,-E, E,cutVal,E, -E,cutVal,E]);n=new Float32Array([0,1,0,0,1,0,0,1,0,0,1,0]);}"
         "else{p=new Float32Array([-E,-E,cutVal, E,-E,cutVal, E,E,cutVal, -E,E,cutVal]);n=new Float32Array([0,0,1,0,0,1,0,0,1,0,0,1]);}"
@@ -461,7 +536,7 @@ def export_explainer_html(deck: ExplainerDeck) -> String:
         "if(g.ec>0){gl.uniform1f(uLine,1);gl.uniform4f(uCol,dark?0.85:0.12,dark?0.87:0.12,dark?0.90:0.12,isF?0.55:0.14);gl.bindBuffer(gl.ARRAY_BUFFER,g.eb);gl.vertexAttribPointer(0,3,gl.FLOAT,false,0,0);gl.disableVertexAttribArray(1);gl.drawArrays(gl.LINES,0,g.ec);}});"
         "renderCalloutOverlay(coAnchors,cw,ch);"
         "requestAnimationFrame(loop);}requestAnimationFrame(loop);}"
-        "window.__studio={diagnostics:()=>({slug:DECK.slug,engine:DECK.engine,parts:DECK.parts.length,steps:DECK.steps.length,stepIdx,dark,explodeVal,sectionCut,sectionAxis,xrayShells,showCallouts,telemetry:simModel(params)})};"
+        "window.__studio={diagnostics:()=>({slug:DECK.slug,engine:DECK.engine,parts:DECK.parts.length,steps:DECK.steps.length,stepIdx,dark,explodeVal,sectionCut,sectionAxis,sectionBounds:DECK.sectionBounds,xrayShells,showCallouts,telemetry:simModel(params)})};"
         "buildControls();updateUI();startEngine();"
         "</script></body></html>"
     )

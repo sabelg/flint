@@ -11,6 +11,21 @@ Extracted out of `studio_app.mojo` to cleanly own:
 from std.collections import List
 from std.math import cos, max, min, sin
 from flint.core.math import Quat, Vec3
+from flint.platform.vulkan import (
+    ACCESS_SHADER_READ,
+    ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER_READ,
+    ACCESS_TRANSFER_WRITE,
+    FORMAT_R8G8B8A8_UNORM,
+    IMAGE_USAGE_SAMPLED,
+    IMAGE_USAGE_TRANSFER_TARGET,
+    LAYOUT_SHADER_READ_ONLY,
+    LAYOUT_TRANSFER_TARGET,
+    PIPELINE_ALL_COMMANDS,
+    PIPELINE_COMPUTE,
+    PIPELINE_FRAGMENT_SHADER,
+    PIPELINE_TRANSFER,
+)
 from flint.render.render_world import ScalableRenderer
 from flint.studio.gizmo import (
     GIZMO_AXIS_NONE,
@@ -415,6 +430,7 @@ struct StudioViewportController(Movable):
     var last_box_pick_request_id: UInt64
     var last_box_pick_additive: Bool
     var last_box_pick_toggle: Bool
+    var gpu_pane_blits: Int
 
     def __init__(out self):
         self.offscreen_viewport = OffscreenViewportTarget(0)
@@ -429,14 +445,17 @@ struct StudioViewportController(Movable):
         self.pane_tex_dims = List[Tuple[Int, Int]](capacity=MAX_VIEWPORT_PANES)
         self.pane_pixels = List[List[UInt32]](capacity=MAX_VIEWPORT_PANES)
         self.pane_pickers = List[VisBufferGpuPicker](capacity=MAX_VIEWPORT_PANES)
-        for _ in range(MAX_VIEWPORT_PANES):
+        for pi in range(MAX_VIEWPORT_PANES):
             self.pane_tex_dims.append((0, 0))
             self.pane_pixels.append(List[UInt32]())
-            self.pane_pickers.append(VisBufferGpuPicker())
+            var pk = VisBufferGpuPicker()
+            pk.queued_pane_id = pi
+            self.pane_pickers.append(pk^)
         self.last_routed_pane_idx = 0
         self.last_box_pick_request_id = UInt64(0)
         self.last_box_pick_additive = False
         self.last_box_pick_toggle = False
+        self.gpu_pane_blits = 0
 
     def bind_pane_texture_slot(mut self, pane_idx: Int, tex_slot: Int, is_gpu_slot: Bool = True):
         """Binds a Vulkan/UI texture slot to Quad-View pane `0..3` or PiP pane `4` for `add_image` compositing."""
@@ -449,6 +468,73 @@ struct StudioViewportController(Movable):
                 self.quad_view.panes[pane_idx].target.color_slot = tex_slot
             else:
                 self.quad_view.pip_pane.target.color_slot = tex_slot
+
+    def capture_gpu_pane_texture(
+        mut self,
+        pane_idx: Int,
+        mut renderer: ScalableRenderer,
+    ) -> Int:
+        """Copies the freshly rendered Vulkan GPU LDR output directly into a bindless GPU texture slot
+        for `pane_idx` via device-to-device `vkCmdCopyBufferToImage` (zero CPU readback)."""
+        if pane_idx < 0 or pane_idx >= MAX_VIEWPORT_PANES or not renderer.uses_vulkan():
+            return -1
+        ref gpu = renderer.gpu_slot[0]
+        var w = gpu.output_w
+        var h = gpu.output_h
+        if not gpu.active or gpu.vk.device == 0 or w <= 0 or h <= 0 or gpu.buf_history.vk_buffer == 0:
+            return -1
+        var max_pix = max(w * h, gpu.render_w * gpu.render_h)
+        var ldr_byte_off = max_pix * 24 * 4
+        if ldr_byte_off + w * h * 4 > gpu.buf_history.size:
+            return -1
+
+        var cur_slot = self.pane_tex_slots[pane_idx]
+        var cur_dims = self.pane_tex_dims[pane_idx]
+        var need_alloc = (
+            cur_slot < 0
+            or (not self.pane_is_gpu_slot[pane_idx])
+            or cur_dims[0] != w
+            or cur_dims[1] != h
+            or cur_slot >= len(gpu.bindless_images)
+            or gpu.bindless_images[cur_slot].image == 0
+        )
+        var dst_slot = cur_slot
+        if need_alloc:
+            var usage = IMAGE_USAGE_TRANSFER_TARGET | IMAGE_USAGE_SAMPLED
+            var img = gpu.vk.create_image_2d(w, h, FORMAT_R8G8B8A8_UNORM, usage, mip_levels=1)
+            if img.image == 0:
+                return -1
+            dst_slot = gpu._acquire_bindless_slot(img^, gpu.samp_linear_clamp)
+            if dst_slot < 0:
+                return -1
+            self.pane_tex_dims[pane_idx] = (w, h)
+            self.bind_pane_texture_slot(pane_idx, dst_slot, is_gpu_slot=True)
+
+        gpu._wait_cmd_slot0()
+        if not gpu.vk.begin_commands(0):
+            return dst_slot
+        gpu.vk.memory_barrier2(0, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        ref dst_img = gpu.bindless_images[dst_slot]
+        gpu.vk.transition_image(
+            0, dst_img, LAYOUT_TRANSFER_TARGET,
+            PIPELINE_ALL_COMMANDS, ACCESS_SHADER_READ,
+            PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE,
+        )
+        gpu.vk.upload_image_mip(0, dst_img, gpu.buf_history, ldr_byte_off, 0, w, h)
+        gpu.vk.transition_image(
+            0, dst_img, LAYOUT_SHADER_READ_ONLY,
+            PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE,
+            PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER, ACCESS_SHADER_READ,
+        )
+        var fence: UInt64
+        if gpu.prev_submitted_fence != 0:
+            fence = gpu.vk.submit_with_wait(0, gpu.vk.timeline, gpu.prev_submitted_fence, PIPELINE_TRANSFER)
+        else:
+            fence = gpu.vk.submit(0)
+        if fence != 0:
+            gpu.prev_submitted_fence = fence
+            self.gpu_pane_blits += 1
+        return dst_slot
 
     def upload_and_bind_pane_pixels(
         mut self,
@@ -548,6 +634,30 @@ struct StudioViewportController(Movable):
         var py = Int(ly * s)
         return (pi, px, py, is_ortho, ortho_hh)
 
+    def _sync_picker_pane_metadata(mut self, pi: Int, ui_scale: Float32):
+        """Configures `self.pane_pickers[pi]` with pane dimensions and camera pose."""
+        var s = ui_scale if ui_scale > Float32(0.0) else Float32(1.0)
+        if pi == 4 and self.quad_view.pip_enabled and self.quad_view.pip_pane.active:
+            ref pip = self.quad_view.pip_pane
+            self.pane_pickers[pi].configure_pane_target(pi, max(1, Int(pip.rect.w * s)), max(1, Int(pip.rect.h * s)))
+            self.pane_pickers[pi].configure_pane_camera(
+                pip.cam_pos, pip.cam_fwd, pip.cam_right, pip.cam_up, pip.fov_y_deg, self.camera.near_z
+            )
+        elif self.quad_view.enabled and pi >= 0 and pi < 4:
+            ref qp = self.quad_view.panes[pi]
+            self.pane_pickers[pi].configure_pane_target(pi, max(1, Int(qp.rect.w * s)), max(1, Int(qp.rect.h * s)))
+            self.pane_pickers[pi].configure_pane_camera(
+                qp.cam_pos, qp.cam_fwd, qp.cam_right, qp.cam_up, qp.fov_y_deg, self.camera.near_z
+            )
+        else:
+            var pw = max(1, Int(self.offscreen_viewport.panel_rect.w * s))
+            var ph = max(1, Int(self.offscreen_viewport.panel_rect.h * s))
+            self.pane_pickers[pi].configure_pane_target(pi, pw, ph)
+            self.pane_pickers[pi].configure_pane_camera(
+                self.camera.pos, self.camera.fwd, self.camera.right, self.camera.up,
+                self.camera.fov_y_deg, self.camera.near_z,
+            )
+
     def queue_routed_point_pick(
         mut self,
         logical_x: Float32,
@@ -560,6 +670,7 @@ struct StudioViewportController(Movable):
         var routed = self.route_pane_pick(logical_x, logical_y, ui_scale)
         var pi = max(0, min(MAX_VIEWPORT_PANES - 1, routed[0]))
         self.last_routed_pane_idx = pi
+        self._sync_picker_pane_metadata(pi, ui_scale)
         var rid = self.pane_pickers[pi].request_pick(
             routed[1],
             routed[2],
@@ -585,6 +696,7 @@ struct StudioViewportController(Movable):
         var r1 = self.route_pane_pick(lx1, ly1, ui_scale)
         var pi = max(0, min(MAX_VIEWPORT_PANES - 1, r0[0]))
         self.last_routed_pane_idx = pi
+        self._sync_picker_pane_metadata(pi, ui_scale)
         var rect = MarqueeSelectionRect(r0[1], r0[2], r1[1], r1[2], additive, toggle, pane_id=pi)
         var req_id = self.pane_pickers[pi].request_box_pick(rect)
         self.last_box_pick_request_id = req_id

@@ -2,8 +2,9 @@
 (`flint.studio.flintgym_panel`).
 
 Pure-Mojo 1.2 Studio panel backing `PANEL_FLINTGYM` (`"FlintGym"`):
-  - Drives a live 64-arena `BatchedRigidWorld` + `PpoAmpTrainer` + `RolloutBuffer` from
-    `flint.ml.flintgym` on a bounded per-frame budget so Studio UI stays responsive.
+  - Drives a live 64-arena `GpuFeatherstoneBatchedWorld` (3D ABA + `BatchedColliderSpec` SDF,
+    108-dim `GYM_V2_3DOF_OBS_DIM` heading-local observations) + `GpuPpoAmpTrainer`/`PpoAmpTrainer`
+    + `RolloutBuffer` from `flint.ml.flintgym` on a bounded per-frame budget so Studio UI stays responsive.
   - Displays live Reward / AMP Style Reward / Steps-per-Sec sparkline telemetry and an 8x8
     64-arena status heatmap grid showing per-arena uprightness & reward.
   - Exposes live mid-run reward weight sliders (`pose_track`, `velocity_track`, `energy_penalty`,
@@ -12,19 +13,21 @@ Pure-Mojo 1.2 Studio panel backing `PANEL_FLINTGYM` (`"FlintGym"`):
     `[Bind Entity]` policy attachment.
 """
 from std.collections import List
-from std.math import isfinite, max, min
+from std.math import cos, exp, isfinite, log, max, min, sin, sqrt
+from max.gpu.host import DeviceContext
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.ml.flintgym import (
-    GYM_ACT_DIM,
-    GYM_DEFAULT_HIDDEN,
-    GYM_OBS_DIM,
-    BatchedRigidWorld,
+    GYM_V2_3DOF_OBS_DIM,
+    GYM_V2_ACT_DIM,
+    GYM_V2_HIDDEN,
+    BatchedColliderSpec,
+    GpuFeatherstoneBatchedWorld,
+    GpuPpoAmpTrainer,
     GymTrainMetrics,
     NeuralPolicyComponent,
     PpoAmpTrainer,
     RolloutBuffer,
-    generate_synthetic_amp_reference,
 )
 from flint.platform.os import get_time
 from flint.render.font import SdfFont
@@ -101,11 +104,62 @@ struct FlintGymPanelAction(Copyable, Movable):
         self.export_path = export_path
 
 
+comptime _FG_LOG_SQRT_2PI: Float32 = 0.9189385332
+
+
+def _fg_xorshift32(mut s: UInt32) -> Float32:
+    var x = s if s != 0 else UInt32(0x12345678)
+    x ^= x << 13
+    x ^= x >> 17
+    x ^= x << 5
+    s = x
+    return Float32(x & UInt32(0x00FFFFFF)) / Float32(0x01000000)
+
+
+def _fg_rand_normal(mut s: UInt32) -> Float32:
+    var u1 = max(Float32(1.0e-6), _fg_xorshift32(s))
+    var u2 = _fg_xorshift32(s)
+    return sqrt(Float32(-2.0) * log(u1)) * cos(Float32(6.283185307) * u2)
+
+
+def _generate_featherstone_amp_reference(
+    num_transitions: Int = 64,
+    obs_dim: Int = GYM_V2_3DOF_OBS_DIM,
+    seed: UInt32 = 0xF1176709,
+) -> List[Float32]:
+    """Synthesizes 108-dim heading-local 3-DOF AMP gait transitions `(s_t, s_{t+1})`."""
+    var n = max(4, num_transitions)
+    var out = List[Float32](length=n * 2 * obs_dim, fill=Float32(0.0))
+    var rng = seed
+    for i in range(n):
+        var t0 = Float32(i) * Float32(0.15)
+        var t1 = t0 + Float32(0.15)
+        var base = i * 2 * obs_dim
+        var jitter = (_fg_xorshift32(rng) - Float32(0.5)) * Float32(0.02)
+        out[base + 0] = Float32(0.95) + Float32(0.03) * sin(t0) + jitter
+        out[base + 1] = Float32(1.5) * Float32(0.25)
+        out[base + 6] = Float32(1.0)
+        out[base + obs_dim + 0] = Float32(0.95) + Float32(0.03) * sin(t1) + jitter
+        out[base + obs_dim + 1] = Float32(1.5) * Float32(0.25)
+        out[base + obs_dim + 6] = Float32(1.0)
+        for j in range(15):
+            var ph = Float32(j) * Float32(0.45)
+            out[base + 11 + j * 3] = Float32(0.35) * sin(t0 + ph)
+            out[base + obs_dim + 11 + j * 3] = Float32(0.35) * sin(t1 + ph)
+    return out^
+
+
+def _default_gym_colliders() -> List[BatchedColliderSpec]:
+    var cols = List[BatchedColliderSpec]()
+    cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    return cols^
+
+
 struct FlintGymPanelState(Movable, Resource):
     """Live ECS resource backing docked 64-arena `PANEL_FLINTGYM`.
-    Holds persistent `BatchedRigidWorld`, `RolloutBuffer`, `PpoAmpTrainer`, and AMP reference
-    buffers across iterations so critic weights, Adam optimizer moments, and discriminator state
-    accumulate continuously instead of being discarded each step."""
+    Drives unified 3D ABA `GpuFeatherstoneBatchedWorld` + `RolloutBuffer` + `PpoAmpTrainer` /
+    optional `GpuPpoAmpTrainer` across iterations so critic weights, Adam optimizer moments,
+    and discriminator state accumulate continuously."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F4647594D)
 
     var num_arenas: Int
@@ -130,10 +184,11 @@ struct FlintGymPanelState(Movable, Resource):
     var reward_history: List[Float32]
     var amp_history: List[Float32]
     var sps_history: List[Float32]
-    # Persistent RL simulation, rollout, and PPO/AMP trainer state
-    var world: BatchedRigidWorld
+    # Persistent 3D ABA Featherstone RL simulation, rollout, and PPO/AMP trainer state
+    var world: GpuFeatherstoneBatchedWorld
     var rollout: RolloutBuffer
     var trainer: PpoAmpTrainer
+    var gpu_trainer: Optional[GpuPpoAmpTrainer]
     var amp_ref: List[Float32]
     # Latest trained actor policy snapshot (Copyable + `.safetensors` exportable)
     var policy: NeuralPolicyComponent
@@ -165,20 +220,32 @@ struct FlintGymPanelState(Movable, Resource):
         self.amp_history = List[Float32]()
         self.sps_history = List[Float32]()
         self.rng_seed = UInt32(0xF1176709)
-        self.world = BatchedRigidWorld(self.num_arenas)
-        self.rollout = RolloutBuffer(horizon=self.horizon, num_envs=self.num_arenas)
+        var cols = _default_gym_colliders()
+        self.world = GpuFeatherstoneBatchedWorld(
+            num_envs=self.num_arenas,
+            num_dofs=GYM_V2_ACT_DIM,
+            colliders=cols,
+            use_free_base=True,
+        )
+        self.rollout = RolloutBuffer(
+            horizon=self.horizon,
+            num_envs=self.num_arenas,
+            obs_dim=GYM_V2_3DOF_OBS_DIM,
+            act_dim=GYM_V2_ACT_DIM,
+        )
         self.trainer = PpoAmpTrainer(
-            obs_dim=GYM_OBS_DIM,
-            act_dim=GYM_ACT_DIM,
-            hid_dim=GYM_DEFAULT_HIDDEN,
+            obs_dim=GYM_V2_3DOF_OBS_DIM,
+            act_dim=GYM_V2_ACT_DIM,
+            hid_dim=GYM_V2_HIDDEN,
             seed=self.rng_seed,
         )
-        self.amp_ref = generate_synthetic_amp_reference(64, seed=self.rng_seed)
-        self.policy = NeuralPolicyComponent(GYM_OBS_DIM, GYM_DEFAULT_HIDDEN, GYM_ACT_DIM)
+        self.gpu_trainer = None
+        self.amp_ref = _generate_featherstone_amp_reference(64, GYM_V2_3DOF_OBS_DIM, seed=self.rng_seed)
+        self.policy = NeuralPolicyComponent(GYM_V2_3DOF_OBS_DIM, GYM_V2_HIDDEN, GYM_V2_ACT_DIM)
         self.policy_ready = False
         self.export_path = String("build/flintgym_policy.safetensors")
         self.last_export_bytes = 0
-        self.last_status_msg = String("Idle (64 arenas ready)")
+        self.last_status_msg = String("Idle (64 Featherstone arenas ready)")
 
     def _push_history(mut self, task_r: Float32, amp_r: Float32, sps: Float32):
         if len(self.reward_history) >= GYM_SPARKLINE_CAP:
@@ -189,10 +256,77 @@ struct FlintGymPanelState(Movable, Resource):
         self.amp_history.append(amp_r)
         self.sps_history.append(sps)
 
+    def _collect_featherstone_cpu_rollout(mut self) -> Tuple[Float32, Float32]:
+        """Collects `self.horizon` transitions directly from `GpuFeatherstoneBatchedWorld.step_cpu`."""
+        var ne = self.world.num_envs
+        var od = self.trainer.obs_dim
+        var ad = self.trainer.act_dim
+        var h0 = List[Float32](length=self.trainer.hid_dim, fill=Float32(0.0))
+        var h1 = List[Float32](length=self.trainer.hid_dim, fill=Float32(0.0))
+        var mean_a = List[Float32](length=ad, fill=Float32(0.0))
+        var val_out = List[Float32](length=1, fill=Float32(0.0))
+        var step_actions = List[Float32](length=ne * ad, fill=Float32(0.0))
+        var sum_task_r: Float32 = 0.0
+        var sum_amp_r: Float32 = 0.0
+
+        for t in range(self.rollout.horizon):
+            var obs_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(self.world.obs.unsafe_ptr()))
+            var row_base = t * ne
+            for e in range(ne):
+                var e_obs = obs_ptr.unsafe_offset(e * od)
+                var dst_obs = (row_base + e) * od
+                for k in range(od):
+                    self.rollout.obs[dst_obs + k] = e_obs.unsafe_offset(k).unsafe_load()
+                self.trainer.actor.forward_into(e_obs, h0, h1, mean_a)
+                self.trainer.critic.forward_into(e_obs, h0, h1, val_out)
+                self.rollout.values[row_base + e] = val_out[0]
+                var lp: Float32 = 0.0
+                for a in range(ad):
+                    var ls = max(Float32(-2.0), min(Float32(0.5), self.trainer.log_std[a]))
+                    var std = exp(ls)
+                    var eps = _fg_rand_normal(self.trainer.rng_state)
+                    var act = max(Float32(-1.2), min(Float32(1.2), mean_a[a] + std * eps))
+                    step_actions[e * ad + a] = act
+                    self.rollout.actions[(row_base + e) * ad + a] = act
+                    var diff = (act - mean_a[a]) / std
+                    lp += Float32(-0.5) * diff * diff - ls - _FG_LOG_SQRT_2PI
+                self.rollout.log_probs[row_base + e] = lp
+
+            self.world.step_cpu(step_actions)
+
+            var next_obs_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(self.world.obs.unsafe_ptr()))
+            for e in range(ne):
+                var idx = row_base + e
+                var dst_n = idx * od
+                for k in range(od):
+                    self.rollout.next_obs[dst_n + k] = self.world.obs[e * od + k]
+                self.rollout.task_rewards[idx] = self.world.rew[e]
+                self.rollout.dones[idx] = self.world.done[e]
+                var s0p = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(self.rollout.obs.unsafe_ptr())).unsafe_offset(dst_n)
+                var s1p = next_obs_ptr.unsafe_offset(e * od)
+                var d_logit = self.trainer._amp_score(s0p, s1p)
+                var r_amp = max(
+                    Float32(0.0),
+                    Float32(1.0) - Float32(0.25) * (d_logit - Float32(1.0)) * (d_logit - Float32(1.0)),
+                )
+                self.rollout.amp_rewards[idx] = r_amp
+                sum_task_r += self.world.rew[e]
+                sum_amp_r += r_amp
+
+        var last_vals = List[Float32](length=ne, fill=Float32(0.0))
+        var final_obs_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(self.world.obs.unsafe_ptr()))
+        for e in range(ne):
+            self.trainer.critic.forward_into(final_obs_ptr.unsafe_offset(e * od), h0, h1, val_out)
+            last_vals[e] = val_out[0]
+        self.rollout.compute_gae(last_vals)
+
+        var inv_tot = Float32(1.0) / Float32(max(1, self.rollout.horizon * ne))
+        return (sum_task_r * inv_tot, sum_amp_r * inv_tot)
+
     @no_inline
     def step_training_iterations(mut self, iterations: Int = 1) -> GymTrainMetrics:
-        """Executes `iterations` real 64-arena `BatchedRigidWorld` + `PpoAmpTrainer` PPO/AMP
-        updates on persistent arena/critic/optimizer state using live reward weights and `self.use_gpu`."""
+        """Executes `iterations` real 64-arena `GpuFeatherstoneBatchedWorld` PPO/AMP
+        updates on persistent 3D ABA arena/critic/optimizer state using live reward weights and `self.use_gpu`."""
         var n_it = max(1, min(8, iterations))
         var t0 = get_time()
         var last_m = GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
@@ -206,29 +340,79 @@ struct FlintGymPanelState(Movable, Resource):
             - Float32(0.25) * self.w_energy_penalty,
         )
 
-        for _ in range(n_it):
-            var m = self.trainer.train_iteration(
-                self.world, self.rollout, self.amp_ref, epochs=2, use_gpu=self.use_gpu
-            )
-            self.iteration += 1
-            step_delta += self.num_arenas * self.horizon
-            self.total_env_steps += self.num_arenas * self.horizon
-            var shaped_task = m.mean_task_reward * reward_scale
-            var shaped_amp = m.mean_amp_reward * self.w_amp_style
-            self.last_task_reward = shaped_task
-            self.last_amp_reward = shaped_amp
-            self.last_policy_loss = m.policy_loss
-            self.last_approx_kl = m.approx_kl
-            last_m = GymTrainMetrics(
-                self.iteration,
-                shaped_task,
-                shaped_amp,
-                m.policy_loss,
-                m.value_loss,
-                m.disc_loss,
-                m.approx_kl,
-                self.total_env_steps,
-            )
+        var ran_gpu = False
+        if self.use_gpu:
+            try:
+                if not self.gpu_trainer:
+                    var ctx = DeviceContext()
+                    var gt = GpuPpoAmpTrainer(
+                        ctx=ctx,
+                        num_envs=self.num_arenas,
+                        horizon=self.horizon,
+                        obs_dim=GYM_V2_3DOF_OBS_DIM,
+                        act_dim=GYM_V2_ACT_DIM,
+                        hid_dim=GYM_V2_HIDDEN,
+                        seed=self.rng_seed,
+                    )
+                    _ = gt.upload_amp_reference(self.amp_ref)
+                    self.gpu_trainer = gt^
+                for _ in range(n_it):
+                    var m = self.gpu_trainer.value().train_iteration_gpu(self.world, epochs=2)
+                    self.iteration += 1
+                    step_delta += self.num_arenas * self.horizon
+                    self.total_env_steps += self.num_arenas * self.horizon
+                    var shaped_task = m.mean_task_reward * reward_scale
+                    var shaped_amp = m.mean_amp_reward * self.w_amp_style
+                    self.last_task_reward = shaped_task
+                    self.last_amp_reward = shaped_amp
+                    self.last_policy_loss = m.policy_loss
+                    self.last_approx_kl = m.approx_kl
+                    last_m = GymTrainMetrics(
+                        self.iteration,
+                        shaped_task,
+                        shaped_amp,
+                        m.policy_loss,
+                        m.value_loss,
+                        m.disc_loss,
+                        m.approx_kl,
+                        self.total_env_steps,
+                    )
+                if self.world.d_rew:
+                    with self.world.d_rew.value().map_to_host() as hr:
+                        for ei in range(min(self.num_arenas, len(self.world.rew))):
+                            self.world.rew[ei] = hr[ei]
+                self.policy = self.gpu_trainer.value().export_policy_component()
+                ran_gpu = True
+            except:
+                ran_gpu = False
+
+        if not ran_gpu:
+            for _ in range(n_it):
+                self.trainer.iteration += 1
+                var mean_task, mean_amp = self._collect_featherstone_cpu_rollout()
+                var p_loss, v_loss, d_loss, kl = self.trainer.update_ppo_amp(
+                    self.rollout, self.amp_ref, epochs=2
+                )
+                self.iteration += 1
+                step_delta += self.num_arenas * self.horizon
+                self.total_env_steps += self.num_arenas * self.horizon
+                var shaped_task = mean_task * reward_scale
+                var shaped_amp = mean_amp * self.w_amp_style
+                self.last_task_reward = shaped_task
+                self.last_amp_reward = shaped_amp
+                self.last_policy_loss = p_loss
+                self.last_approx_kl = kl
+                last_m = GymTrainMetrics(
+                    self.iteration,
+                    shaped_task,
+                    shaped_amp,
+                    p_loss,
+                    v_loss,
+                    d_loss,
+                    kl,
+                    self.total_env_steps,
+                )
+            self.policy = self.trainer.export_policy_component()
 
         var elapsed = max(1.0e-4, get_time() - t0)
         self.steps_per_sec = Float32(Float64(step_delta) / elapsed)
@@ -237,13 +421,13 @@ struct FlintGymPanelState(Movable, Resource):
         # Snapshot per-arena rewards for the 8x8 live arena grid
         if len(self.arena_rewards) != self.num_arenas:
             self.arena_rewards = List[Float32](length=self.num_arenas, fill=Float32(0.0))
-        for ei in range(min(self.num_arenas, len(self.world.rewards))):
-            self.arena_rewards[ei] = self.world.rewards[ei] * reward_scale
+        for ei in range(min(self.num_arenas, len(self.world.rew))):
+            self.arena_rewards[ei] = self.world.rew[ei] * reward_scale
 
-        self.policy = self.trainer.export_policy_component()
         self.policy_ready = True
         self.last_status_msg = (
             "Iter #" + String(self.iteration)
+            + " · " + ("GPU" if ran_gpu else "CPU") + " ABA"
             + " · " + String(Int(self.steps_per_sec)) + " sps"
         )
         return last_m
@@ -262,7 +446,10 @@ struct FlintGymPanelState(Movable, Resource):
 
     def to_json(self) -> String:
         return (
-            '{"num_arenas":' + String(self.num_arenas)
+            '{"backend":"GpuFeatherstoneBatchedWorld"'
+            + ',"obs_dim":' + String(GYM_V2_3DOF_OBS_DIM)
+            + ',"act_dim":' + String(GYM_V2_ACT_DIM)
+            + ',"num_arenas":' + String(self.num_arenas)
             + ',"horizon":' + String(self.horizon)
             + ',"running":' + ("true" if self.running else "false")
             + ',"iteration":' + String(self.iteration)

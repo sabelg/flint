@@ -1192,6 +1192,10 @@ def test_pillar6_wave2a_authoring_cutover() raises:
     assert_true(st.commit_node_edit(eid, view^, "Move HeroProp"))
     assert_true(len(st.coop_bridge.outbound_ops) >= 1, "commit_node_edit must stamp live EDLT v2 op")
     assert_true(st.write_autosave())
+    assert_true(
+        len(st.coop_bridge.outbound_ops) >= 1,
+        "write_autosave must use independent autosave_journal_cursor and NEVER clear unsent co-op outbound_ops",
+    )
     var flad_p = delta_journal_path(tmp_root, sc_path)
     assert_true(file_size(flad_p) > 0, "Second autosave after transform edit must write incremental FLAD v1 journal")
 

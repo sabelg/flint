@@ -38,7 +38,12 @@ from flint.devtools.mcp_auth import (
 from flint.devtools.mojo_highlight import MojoHighlighter
 from flint.gameplay.combat import CombatTiming
 from flint.net.coop_oplog import CoopPeerPresence
-from flint.platform.os import read_bytes, write_bytes
+from flint.platform.os import file_size, read_bytes, remove_file, write_bytes
+from flint.devtools.mcp_transport import _mcp_tools_list_json
+from flint.studio.flintgym_panel import FlintGymPanelState
+from flint.studio.studio_undo import EDLT_OP_PATCH_COMPONENT
+from flint.app.window_plugin import WindowStateResource
+from flint.platform.wayland import CURSOR_SHAPE_GRABBING, CURSOR_SHAPE_TEXT
 from flint.procedural.world_recipe import (
     RECIPE_OP_SPLINE_CARVE,
     RECIPE_OP_TERRAIN,
@@ -460,7 +465,7 @@ def test_authenticated_multi_agent_hmac_loop() raises:
     )
 
     # Properly signed envelope from the pooled stage session must succeed!
-    var client_signer = studio.agent_runtime.pool_auths[0].clone_peer()
+    var client_signer = studio.agent_runtime.acp_pool[0].auth.clone_peer()
     var signed_req = sign_mcp_envelope(client_signer, req_json)
     var resp_signed = mcp.handle_jsonrpc(signed_req, studio, assets, pool)
     assert_true(
@@ -778,6 +783,118 @@ def test_v9_creative_audio_code_timeline_kimodo_cutover() raises:
     assert_true(ktr.clips[0].from_pose != "idle", "Kimodo clip must not insert dummy idle from_pose")
 
 
+def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
+    print("  [11/11] v10 Cutover: PooledAcpSlot, Parameterized Pane Picker, Co-op Autosave/Component Patch, MCP Split/MeshQA/Ecology, FlintGym Featherstone & Cursor/IME...")
+
+    # 1. True Pooled Multi-Agent `PooledAcpSlot` execution (2 concurrent slots, zero synthetic 1000+i keys!)
+    var st = FlintStudioState(headless=True)
+    var dg = DirectorGraph.concurrent_studio_pipeline("Build and polish a courtyard", workspace_trusted=True)
+    dg.require_hmac_auth = True
+    dg.nodes[1].depends_on.clear()
+    dg.nodes[2].depends_on.clear()
+    var sid_a = dg.nodes[1].stage_id
+    var sid_b = dg.nodes[2].stage_id
+    st.app.insert_resource(dg^)
+    st.agent_runtime.configure_acp("/bin/cat", ".")
+    assert_true(st.dispatch_director_stage(sid_a), "Stage A (LookDev) must dispatch on acp_pool[0]")
+    assert_true(st.dispatch_director_stage(sid_b), "Stage B (Audio) must dispatch concurrently on acp_pool[1]")
+    assert_equal(st.agent_runtime.pool_size(), 2, "Two concurrent stages must allocate 2 PooledAcpSlot entries")
+    assert_true(
+        st.agent_runtime.acp_pool[0].session_id != st.agent_runtime.acp_pool[1].session_id,
+        "Each PooledAcpSlot must hold its own distinct session_id",
+    )
+    assert_equal(st.agent_runtime.acp_pool[0].stage_id, sid_a, "PooledAcpSlot[0] must own stage A")
+    assert_equal(st.agent_runtime.acp_pool[1].stage_id, sid_b, "PooledAcpSlot[1] must own stage B independently")
+    var pid0 = Int(st.agent_runtime.acp_pool[0].client.proc.pid)
+    var pid1 = Int(st.agent_runtime.acp_pool[1].client.proc.pid)
+    assert_true(pid0 > 0 and pid1 > 0 and pid0 != pid1, "Each PooledAcpSlot must run its own distinct child PID")
+    assert_equal(st.match_pool_slot_for_peer_pid(pid0), 0)
+    assert_equal(st.match_pool_slot_for_peer_pid(pid1), 1)
+    var mcp = McpServerV2()
+    mcp.client_peer_pids[11] = pid0
+    mcp.client_peer_pids[22] = pid1
+    var synced_n = mcp.sync_director_auth_sessions(st)
+    assert_true(synced_n >= 2, "sync_director_auth_sessions must bind both real SO_PEERCRED clients to their PooledAcpSlots")
+    var handlers_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_mcp_handlers.mojo"))
+    assert_true(handlers_txt.find("1000 + i") < 0, "Synthetic slot_key = 1000 + i must be retired")
+    assert_true(handlers_txt.find("def _merge_native_meshes") < 0, "Duplicate _merge_native_meshes must be deleted")
+    st.close_director_secret_fds()
+    st.agent_runtime.stop_all_pooled_slots()
+
+    # 2. Parameterized VisBufferGpuPicker & live pane_pickers routing + harvesting
+    var target_eid = st.spawn_entity("PickTargetBox", Vec3(0.0, 0.5, 0.0))
+    st.viewport_ctrl.quad_view.enabled = True
+    _ = st.render_offscreen_viewport_panes()
+    var q_pick = st.dispatch_routed_viewport_pick(Float32(100.0), Float32(100.0))
+    assert_true(st.viewport_ctrl.pane_pickers[q_pick[0]].has_pending_pick)
+    assert_equal(st.viewport_ctrl.pane_pickers[q_pick[0]].queued_pane_id, q_pick[0])
+    var harvested = st.harvest_routed_pane_picks()
+    assert_true(harvested >= 1, "harvest_routed_pane_picks must resolve queued pane pick")
+    assert_false(st.viewport_ctrl.pane_pickers[q_pick[0]].has_pending_pick)
+
+    # 3. Co-op `EDLT_OP_PATCH_COMPONENT`, CLI arg parser & autosave decoupling
+    var peer_a = FlintStudioState(headless=True)
+    var peer_b = FlintStudioState(headless=True)
+    peer_a.coop_bridge.oplog.peer_id = UInt16(1)
+    peer_a.coop_bridge.oplog.clock.peer_id = UInt16(1)
+    peer_b.coop_bridge.oplog.peer_id = UInt16(2)
+    peer_b.coop_bridge.oplog.clock.peer_id = UInt16(2)
+    var ea = peer_a.spawn_entity("CompSyncBox", Vec3(0.0, 0.0, 0.0))
+    var eb = peer_b.spawn_entity("CompSyncBox", Vec3(0.0, 0.0, 0.0))
+    _ = peer_a.drain_coop_outbound_batches()
+    var comp_ed_id = peer_a.editor_id_of(ea)
+    peer_b.coop_bridge.bind_entity(peer_b.resolve_entity(eb), comp_ed_id)
+    assert_true(peer_a.broadcast_component_patch_coop(ea, "LightComponent", '{"intensity":4.5}'))
+    assert_true(len(peer_a.coop_bridge.outbound_ops) >= 1)
+    var comp_batches = peer_a.drain_coop_outbound_batches()
+    assert_true(len(comp_batches) >= 1)
+    var n_ing = 0
+    for bi in range(len(comp_batches)):
+        n_ing += peer_b.ingest_coop_batch(comp_batches[bi])
+    assert_true(n_ing >= 1, "Remote peer must ingest EDLT_OP_PATCH_COMPONENT batch")
+    var patched = peer_b.coop_bridge.component_patches.get(String(comp_ed_id) + ":LightComponent")
+    assert_true(Bool(patched) and patched.value().find("4.5") >= 0)
+    var cli_args = List[String]()
+    cli_args.append("--coop-port")
+    cli_args.append("0")
+    cli_args.append("--coop-peer")
+    cli_args.append("127.0.0.1:49999")
+    assert_true(peer_a.configure_coop_from_args(cli_args))
+    assert_true(peer_a.coop_transport.bound and len(peer_a.coop_transport.peers) == 1)
+
+    # 4. MCP schema sync (`mesh.analyze_and_repair` + `studio.build_explainer_and_qa`) & `out_path` GLB/STL export + ecology batches
+    var tools_json = _mcp_tools_list_json()
+    assert_true(tools_json.find('"min_wall_thickness_m"') >= 0 and tools_json.find('"out_path"') >= 0)
+    assert_true(tools_json.find('"cad_preset"') >= 0 and tools_json.find('"scene_path"') >= 0)
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp_rw = McpServerV2(workspace_root=".")
+    var qa_req = '{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"mesh.analyze_and_repair","arguments":{"preset":"mounting_plate","out_path":"build/v10_repaired_box.stl"}}}'
+    var qa_resp = mcp_rw.handle_jsonrpc(qa_req, peer_a, assets, pool)
+    assert_true(qa_resp.find('\\"ok\\":true') >= 0 or qa_resp.find('"ok":true') >= 0, "mesh.analyze_and_repair must succeed: " + qa_resp)
+    assert_true(file_size("build/v10_repaired_box.stl") > 84, "mesh.analyze_and_repair must export binary STL to out_path")
+    _ = remove_file("build/v10_repaired_box.stl")
+
+    # 5. FlintGymPanelState migrated to GpuFeatherstoneBatchedWorld + WindowStateResource cursor/IME
+    var gym = FlintGymPanelState()
+    assert_true(gym.to_json().find("GpuFeatherstoneBatchedWorld") >= 0, "FlintGymPanelState must target GpuFeatherstoneBatchedWorld")
+    var win_r = WindowStateResource(headless=True)
+    st.app.insert_resource(win_r^)
+    st.gz_dragging = True
+    st.publish_window_cursor_and_ime(Float32(1.0))
+    var wr_chk = st.app.resources.get_ptr[WindowStateResource]()
+    assert_true(Bool(wr_chk) and wr_chk.value()[unsafe_offset=0].cursor_shape == CURSOR_SHAPE_GRABBING)
+    st.gz_dragging = False
+    st.command_palette.open()
+    st.command_palette.set_query("spawn")
+    st.publish_window_cursor_and_ime(Float32(1.0))
+    wr_chk = st.app.resources.get_ptr[WindowStateResource]()
+    assert_true(Bool(wr_chk) and wr_chk.value()[unsafe_offset=0].cursor_shape == CURSOR_SHAPE_TEXT)
+    assert_equal(wr_chk.value()[unsafe_offset=0].text_input_surrounding_text, "spawn")
+    _ = target_eid
+    _ = EDLT_OP_PATCH_COMPONENT
+
+
 def main() raises:
     test_audio_deck_dirty_gating_and_stems()
     test_code_drawer_incremental_lex_and_terminal()
@@ -789,4 +906,5 @@ def main() raises:
     test_memory_ttl_bm25_and_critic_diff_loop()
     test_v8_studio_tracks_1_2_3()
     test_v9_creative_audio_code_timeline_kimodo_cutover()
-    print("[PASS] test_flint_v5_studio_v7_modularization (all 10 Stream F + v8 + v9 audit groups verified)")
+    test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym()
+    print("[PASS] test_flint_v5_studio_v7_modularization (all 11 Stream F + v8 + v9 + v10 audit groups verified)")

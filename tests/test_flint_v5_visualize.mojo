@@ -298,6 +298,10 @@ def test_v7_scene_glb_brep_importer_callouts_and_multiaxis_cut() raises:
     assert_true(saw_parts and saw_vol and saw_area and saw_aabb, "Geometry BOM telemetry must expose part_count, aabb_width, bom_volume, and bom_area")
     var glb_qa = run_explainer_qa(glb_deck)
     assert_true(glb_qa.passed, "Imported GLB explainer deck must pass automated run_explainer_qa gate")
+    # 6. v10: Verify dynamic geometry-derived section bounds (no hardcoded min='-1.5' max='1.5')
+    assert_true(glb_html.find('"sectionBounds":') >= 0, "Explainer HTML must emit geometry-derived sectionBounds")
+    assert_true(glb_html.find("syncSectionBounds") >= 0, "Explainer HTML must dynamically sync slider bounds on axis switch")
+    assert_true(glb_html.find("min='-1.5' max='1.5'") < 0, "Explainer HTML must not hardcode [-1.5, 1.5] section slider bounds")
     _ = remove_file(tmp_glb)
     _ = remove_file(out_glb_html)
 

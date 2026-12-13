@@ -16,6 +16,8 @@ from flint.platform.os import file_mode, read_bytes, remove_file
 from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
 from flint.studio.mp4_muxer import (
     Mp4StreamWriter,
+    decode_alac_frame,
+    encode_alac_frame,
     encode_h264_pps,
     encode_mp4_avc1_bytes,
     encode_mp4_video,
@@ -962,6 +964,82 @@ def test_v8_h264_inter_me_deblock_and_default_streaming() raises:
     _ = remove_file(reel_path)
 
 
+def test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4() raises:
+    # 1. Predictive 4th-order LPC + Golomb-Rice ALAC lossless round-trip & real compression
+    var pcm = List[Int16](capacity=1024)
+    for i in range(1024):
+        # Smooth multi-harmonic wave (compressible by 4th-order LPC + Golomb-Rice)
+        var tri = ((i * 19) & 511) - 256
+        var mod = ((i * 7) & 127) - 64
+        pcm.append(Int16(tri * 18 + mod * 5))
+    var alac_pkt = encode_alac_frame(pcm, 0, 1024)
+    assert_true(
+        len(alac_pkt) < 1024 * 2 * 3 // 4,
+        "Predictive ALAC must compress smooth audio >25%: got " + String(len(alac_pkt)) + " B vs 2048 B raw",
+    )
+    var dec_pcm = decode_alac_frame(alac_pkt)
+    assert_equal(len(dec_pcm), 1024)
+    for i in range(1024):
+        assert_equal(Int(dec_pcm[i]), Int(pcm[i]))
+
+    # Silence run test (exercises ALAC zero-run mode)
+    var silent = List[Int16](length=1024, fill=Int16(0))
+    var silent_pkt = encode_alac_frame(silent, 0, 1024)
+    assert_true(len(silent_pkt) < 64, "Predictive ALAC silence must compress to <64 B: got " + String(len(silent_pkt)))
+    var dec_sil = decode_alac_frame(silent_pkt)
+    assert_equal(len(dec_sil), 1024)
+    for i in range(1024):
+        assert_equal(Int(dec_sil[i]), 0)
+
+    # 2. Half-pel Wiener H.264 + I_4x4 + faststart (moov-before-mdat) + fragmented fMP4 (moof/mdat)
+    var w = 96
+    var h = 64
+    var n_frames = 8
+    var frames = List[List[UInt32]](capacity=n_frames)
+    for fi in range(n_frames):
+        var px = List[UInt32](length=w * h, fill=UInt32(0xFF101010))
+        for y in range(h):
+            for x in range(w):
+                # Sharp diagonal stripes + half-pixel-friendly soft edge motion
+                var v = ((x * 2 + y * 2 + fi * 3) & 31)
+                var lum = 220 if v < 12 else (130 if v < 16 else 36)
+                px[y * w + x] = UInt32(0xFF000000 | (lum << 16) | ((lum * 3 // 4) << 8) | ((255 - lum) // 2))
+        frames.append(px^)
+
+    var fs_path = "build/test_v10_faststart.mp4"
+    _ = remove_file(fs_path)
+    var fs_res = write_mp4_avc1_streaming(
+        fs_path, frames, w, h, fps=24, audio_pcm_i16=pcm, audio_sample_rate=44100,
+        chunk_frames=4, keyframe_interval=8, qp=26, faststart=True, fragmented=False,
+    )
+    assert_true(fs_res[0] and fs_res[1] > 500)
+    var fs_bytes = read_bytes(fs_path)
+    var fs_info = inspect_mp4_bytes(fs_bytes)
+    assert_true(fs_info.valid, "faststart MP4 must validate: " + fs_info.error)
+    assert_true(fs_info.moov_before_mdat, "faststart MP4 must place moov before mdat")
+    assert_false(fs_info.is_fragmented)
+    assert_equal(fs_info.sample_count, n_frames)
+    assert_true(fs_info.has_audio_track and fs_info.audio_codec_tag == "alac")
+    _ = remove_file(fs_path)
+
+    var frag_path = "build/test_v10_fragmented.mp4"
+    _ = remove_file(frag_path)
+    var frag_res = write_mp4_avc1_streaming(
+        frag_path, frames, w, h, fps=24, audio_pcm_i16=pcm, audio_sample_rate=44100,
+        chunk_frames=4, keyframe_interval=4, qp=26, faststart=False, fragmented=True,
+    )
+    assert_true(frag_res[0] and frag_res[1] > 500)
+    var frag_bytes = read_bytes(frag_path)
+    var frag_info = inspect_mp4_bytes(frag_bytes)
+    assert_true(frag_info.valid, "fragmented fMP4 must validate: " + frag_info.error)
+    assert_true(frag_info.is_fragmented, "fragmented fMP4 must contain mvex + moof boxes")
+    assert_true(frag_info.moov_before_mdat, "fragmented fMP4 init moov must precede mdat")
+    assert_true(frag_info.moof_count >= 2, "fragmented fMP4 must emit multiple moof fragments")
+    assert_equal(frag_info.sample_count, n_frames)
+    assert_true(frag_info.has_audio_track and frag_info.audio_codec_tag == "alac")
+    _ = remove_file(frag_path)
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -979,4 +1057,6 @@ def main() raises:
     print("[PASS] test_v7_streaming_mdat_and_interleaved_av_framing")
     test_v8_h264_inter_me_deblock_and_default_streaming()
     print("[PASS] test_v8_h264_inter_me_deblock_and_default_streaming")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (8/8)")
+    test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4()
+    print("[PASS] test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (9/9)")

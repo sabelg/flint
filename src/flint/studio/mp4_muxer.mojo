@@ -15,7 +15,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, cos, max, min, sqrt
 
-from flint.platform.os import close_fd, fsync_path, make_dirs, open_write, parent_directory, write_file_durable
+from flint.platform.os import close_fd, fsync_path, make_dirs, open_read, open_write, parent_directory, remove_file, write_file_durable
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 
 
@@ -925,6 +925,9 @@ struct Mp4ValidationInfo(Copyable, Movable):
     var is_interleaved: Bool
     var chunk_offsets: List[Int]
     var chunk_sample_counts: List[Int]
+    var moov_before_mdat: Bool
+    var is_fragmented: Bool
+    var moof_count: Int
 
     def __init__(out self):
         self.valid = False
@@ -953,6 +956,9 @@ struct Mp4ValidationInfo(Copyable, Movable):
         self.is_interleaved = False
         self.chunk_offsets = List[Int]()
         self.chunk_sample_counts = List[Int]()
+        self.moov_before_mdat = False
+        self.is_fragmented = False
+        self.moof_count = 0
 
 
 @always_inline
@@ -1015,11 +1021,15 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
     # Verify top-level box chaining covers exact byte length
     var off = 0
     var box_idx = 0
+    var moov_box_off = -1
+    var first_mdat_off = -1
     var moov_start = 0
     var moov_end = 0
     var found_ftyp = False
     var found_moov = False
     var found_mdat = False
+    var moof_starts = List[Int]()
+    var moof_ends = List[Int]()
     while off + 8 <= n:
         var sz = _read_be32_int(data, off)
         var hdr = 8
@@ -1051,10 +1061,18 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
             info.major_brand = _read_fourcc(data, off + 8)
         elif tag == "moov":
             found_moov = True
+            if moov_box_off < 0:
+                moov_box_off = off
             moov_start = off + hdr
             moov_end = off + sz
+        elif tag == "moof":
+            moof_starts.append(off + hdr)
+            moof_ends.append(off + sz)
+            info.moof_count += 1
         elif tag == "mdat":
             found_mdat = True
+            if first_mdat_off < 0:
+                first_mdat_off = off
             info.mdat_offset = off
             info.mdat_payload_offset = off + hdr
             info.mdat_payload_size = sz - hdr
@@ -1070,6 +1088,9 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
     if info.mdat_payload_size <= 0:
         info.error = "empty mdat payload"
         return info^
+    info.moov_before_mdat = moov_box_off >= 0 and first_mdat_off >= 0 and moov_box_off < first_mdat_off
+    var mvex_box = _find_child_box(data, moov_start, moov_end, "mvex")
+    info.is_fragmented = mvex_box[0] and info.moof_count > 0
 
     var mvhd = _find_child_box(data, moov_start, moov_end, "mvhd")
     if not mvhd[0] or mvhd[3] - mvhd[2] < 24:
@@ -1079,7 +1100,7 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
     if mvhd_ver == 0:
         info.timescale = _read_be32_int(data, mvhd[2] + 12)
         info.duration = _read_be32_int(data, mvhd[2] + 16)
-        if info.timescale <= 0 or info.duration <= 0:
+        if info.timescale <= 0 or ((not info.is_fragmented) and info.duration <= 0):
             info.error = "invalid mvhd timescale or duration"
             return info^
     elif mvhd_ver == 1:
@@ -1090,7 +1111,7 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
         var dur_hi = _read_be32_int(data, mvhd[2] + 24)
         var dur_lo = _read_be32_int(data, mvhd[2] + 28)
         info.duration = dur_lo
-        if info.timescale <= 0 or (dur_hi <= 0 and dur_lo <= 0):
+        if info.timescale <= 0 or ((not info.is_fragmented) and dur_hi <= 0 and dur_lo <= 0):
             info.error = "invalid mvhd timescale or duration"
             return info^
     else:
@@ -1135,7 +1156,7 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
         if mdhd_ver == 0:
             var md_ts = _read_be32_int(data, mdhd[2] + 12)
             var md_dur = _read_be32_int(data, mdhd[2] + 16)
-            if md_ts <= 0 or md_dur <= 0:
+            if md_ts <= 0 or ((not info.is_fragmented) and md_dur <= 0):
                 info.error = "invalid mdhd timescale or duration"
                 return info^
         elif mdhd_ver == 1:
@@ -1145,7 +1166,7 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
             var md_ts = _read_be32_int(data, mdhd[2] + 20)
             var md_dur_hi = _read_be32_int(data, mdhd[2] + 24)
             var md_dur_lo = _read_be32_int(data, mdhd[2] + 28)
-            if md_ts <= 0 or (md_dur_hi <= 0 and md_dur_lo <= 0):
+            if md_ts <= 0 or ((not info.is_fragmented) and md_dur_hi <= 0 and md_dur_lo <= 0):
                 info.error = "invalid mdhd timescale or duration"
                 return info^
         else:
@@ -1212,6 +1233,86 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
         return info^
     if ew != info.width or eh != info.height:
         info.error = "stsd dimensions mismatch tkhd"
+        return info^
+
+    if info.is_fragmented:
+        # Validate fragmented fMP4 movie fragments (`moof` -> `mfhd` + `traf` -> `tfhd`/`trun`)
+        var frag_video_samples = 0
+        var frag_audio_chunks = 0
+        for mi in range(len(moof_starts)):
+            var ms = moof_starts[mi]
+            var me = moof_ends[mi]
+            var mfhd = _find_child_box(data, ms, me, "mfhd")
+            if not mfhd[0] or mfhd[3] - mfhd[2] < 8:
+                info.error = "missing mfhd in moof"
+                return info^
+            var toff = ms
+            while toff + 8 <= me:
+                var tsz = _read_be32_int(data, toff)
+                if tsz < 8 or toff + tsz > me:
+                    info.error = "invalid box inside moof"
+                    return info^
+                if _read_fourcc(data, toff + 4) == "traf":
+                    var tfhd = _find_child_box(data, toff + 8, toff + tsz, "tfhd")
+                    var trun = _find_child_box(data, toff + 8, toff + tsz, "trun")
+                    if not tfhd[0] or not trun[0] or tfhd[3] - tfhd[2] < 8 or trun[3] - trun[2] < 8:
+                        info.error = "missing tfhd/trun in traf"
+                        return info^
+                    var tid = _read_be32_int(data, tfhd[2] + 4)
+                    var tflags = _read_be32_int(data, trun[2]) & 0xFFFFFF
+                    var sc = _read_be32_int(data, trun[2] + 4)
+                    var tr_off = trun[2] + 8
+                    if (tflags & 0x000001) != 0:
+                        tr_off += 4
+                    if (tflags & 0x000004) != 0:
+                        tr_off += 4
+                    var has_dur = (tflags & 0x000100) != 0
+                    var has_sz = (tflags & 0x000200) != 0
+                    var has_fl = (tflags & 0x000400) != 0
+                    var has_cto = (tflags & 0x000800) != 0
+                    if tid == 1:
+                        frag_video_samples += sc
+                        info.video_chunk_count += 1
+                        for _ in range(sc):
+                            if has_dur:
+                                tr_off += 4
+                            if has_sz and tr_off + 4 <= trun[3]:
+                                info.sample_sizes.append(_read_be32_int(data, tr_off))
+                                tr_off += 4
+                            if has_fl:
+                                tr_off += 4
+                            if has_cto:
+                                tr_off += 4
+                    elif tid == 2:
+                        frag_audio_chunks += 1
+                toff += tsz
+        # Detect optional audio `trak` inside init `moov`
+        var mo_off = moov_start
+        while mo_off + 8 <= moov_end:
+            var bsz = _read_be32_int(data, mo_off)
+            if bsz < 8 or mo_off + bsz > moov_end:
+                break
+            if _read_fourcc(data, mo_off + 4) == "trak":
+                var md = _find_child_box(data, mo_off + 8, mo_off + bsz, "mdia")
+                if md[0]:
+                    var hd = _find_child_box(data, md[2], md[3], "hdlr")
+                    if hd[0] and hd[3] - hd[2] >= 12 and _read_fourcc(data, hd[2] + 8) == "soun":
+                        info.has_audio_track = True
+                        var mi_b = _find_child_box(data, md[2], md[3], "minf")
+                        if mi_b[0]:
+                            var sb_b = _find_child_box(data, mi_b[2], mi_b[3], "stbl")
+                            if sb_b[0]:
+                                var sd_b = _find_child_box(data, sb_b[2], sb_b[3], "stsd")
+                                if sd_b[0] and sd_b[3] - sd_b[2] >= 16:
+                                    info.audio_codec_tag = _read_fourcc(data, sd_b[2] + 12)
+            mo_off += bsz
+        info.sample_count = frag_video_samples
+        info.audio_chunk_count = frag_audio_chunks
+        info.is_interleaved = info.moof_count > 1 and frag_audio_chunks > 0
+        if info.sample_count <= 0:
+            info.error = "fragmented mp4 has zero video samples"
+            return info^
+        info.valid = True
         return info^
 
     var stts = _find_child_box(data, stbl[2], stbl[3], "stts")
@@ -2670,7 +2771,7 @@ def _emit_intra16x16_cavlc_macroblock(
 def _encode_h264_sei_encoder_info(width: Int, height: Int, qp: Int) -> List[UInt8]:
     """Emits ISO/IEC 14496-10 SEI `user_data_unregistered` (NAL type 6, payloadType=5) encoder header."""
     var msg = (
-        "Flint H.264/AVC Constrained Baseline CAVLC 4x4-DCT/Hadamard Intra16x16+P_L0_16x16+PSkip+Deblock "
+        "Flint H.264/AVC Constrained Baseline CAVLC 4x4-DCT/Hadamard Intra4x4+Intra16x16+P_L0_16x16+HalfPelWiener+PSkip+Deblock "
         + String(width) + "x" + String(height) + " QP=" + String(qp) + " BT.709"
     )
     var mb = msg.as_bytes()
@@ -2693,6 +2794,510 @@ def _encode_h264_sei_encoder_info(width: Int, height: Int, qp: Int) -> List[UInt
         bw.write_bits(Int(mb[i]), 8)
     bw.finish_rbsp()
     return bw.to_nalu(UInt8(0x06))
+
+
+def _h264_intra_cbp_to_codenum(cbp: Int) -> Int:
+    """ISO/IEC 14496-10 Table 9-4 `me(v)` mapping from Intra `coded_block_pattern` (0..47) to `codeNum`."""
+    var intra_cbp_table: Array[Int, 48] = [
+        47, 31, 15, 0, 23, 27, 29, 30,
+        7, 11, 13, 14, 39, 43, 45, 46,
+        16, 3, 5, 10, 12, 19, 21, 26,
+        28, 35, 37, 42, 44, 1, 2, 4,
+        8, 17, 18, 20, 24, 6, 9, 22,
+        25, 32, 33, 34, 36, 40, 38, 41,
+    ]
+    for code_num in range(48):
+        if intra_cbp_table[code_num] == cbp:
+            return code_num
+    return 0
+
+
+def _h264_i4x4_predict_block(
+    mode: Int,
+    t: Array[Int, 8],
+    l: Array[Int, 4],
+    tl: Int,
+    avail_t: Bool,
+    avail_l: Bool,
+) -> Array[Int, 16]:
+    """ISO/IEC 14496-10 Section 8.3.1.2 `Intra_4x4` directional 4x4 luma predictor (modes 0..8)."""
+    var p = Array[Int, 16](fill=128)
+    if mode == 0:  # Vertical
+        for r in range(4):
+            for c in range(4):
+                p[r * 4 + c] = t[c]
+    elif mode == 1:  # Horizontal
+        for r in range(4):
+            for c in range(4):
+                p[r * 4 + c] = l[r]
+    elif mode == 2:  # DC
+        var dc = 128
+        if avail_t and avail_l:
+            dc = (t[0] + t[1] + t[2] + t[3] + l[0] + l[1] + l[2] + l[3] + 4) >> 3
+        elif avail_t:
+            dc = (t[0] + t[1] + t[2] + t[3] + 2) >> 2
+        elif avail_l:
+            dc = (l[0] + l[1] + l[2] + l[3] + 2) >> 2
+        for i in range(16):
+            p[i] = dc
+    elif mode == 3:  # Diagonal Down-Left
+        for r in range(4):
+            for c in range(4):
+                var s = r + c
+                if s == 6:
+                    p[r * 4 + c] = (t[6] + 3 * t[7] + 2) >> 2
+                else:
+                    p[r * 4 + c] = (t[s] + 2 * t[s + 1] + t[s + 2] + 2) >> 2
+    elif mode == 4:  # Diagonal Down-Right
+        var b: Array[Int, 9] = [l[3], l[2], l[1], l[0], tl, t[0], t[1], t[2], t[3]]
+        for r in range(4):
+            for c in range(4):
+                var idx = 4 + c - r
+                p[r * 4 + c] = (b[idx - 1] + 2 * b[idx] + b[idx + 1] + 2) >> 2
+    elif mode == 5:  # Vertical-Right
+        var b: Array[Int, 9] = [l[3], l[2], l[1], l[0], tl, t[0], t[1], t[2], t[3]]
+        for r in range(4):
+            for c in range(4):
+                var z = 2 * c - r
+                if z == 0 or z == 2 or z == 4 or z == 6:
+                    var k = 4 + c - (r >> 1)
+                    p[r * 4 + c] = (b[k - 1] + b[k] + 1) >> 1
+                elif z == 1 or z == 3 or z == 5:
+                    var k = 4 + c - (r >> 1)
+                    p[r * 4 + c] = (b[k - 2] + 2 * b[k - 1] + b[k] + 2) >> 2
+                elif z == -1:
+                    p[r * 4 + c] = (l[0] + 2 * tl + t[0] + 2) >> 2
+                else:
+                    var k = 4 - (r - 1) + 2 * c
+                    p[r * 4 + c] = (b[k] + 2 * b[k + 1] + b[k + 2] + 2) >> 2
+    elif mode == 6:  # Horizontal-Down
+        var b: Array[Int, 9] = [l[3], l[2], l[1], l[0], tl, t[0], t[1], t[2], t[3]]
+        for r in range(4):
+            for c in range(4):
+                var z = 2 * r - c
+                if z == 0 or z == 2 or z == 4 or z == 6:
+                    var k = 4 - r + (c >> 1)
+                    p[r * 4 + c] = (b[k] + b[k + 1] + 1) >> 1
+                elif z == 1 or z == 3 or z == 5:
+                    var k = 4 - r + (c >> 1)
+                    p[r * 4 + c] = (b[k - 1] + 2 * b[k] + b[k + 1] + 2) >> 2
+                elif z == -1:
+                    p[r * 4 + c] = (l[0] + 2 * tl + t[0] + 2) >> 2
+                else:
+                    var k = 4 + c - 1 - 2 * r
+                    p[r * 4 + c] = (b[k - 1] + 2 * b[k] + b[k + 1] + 2) >> 2
+    elif mode == 7:  # Vertical-Left
+        for r in range(4):
+            for c in range(4):
+                var idx = c + (r >> 1)
+                if (r & 1) == 0:
+                    p[r * 4 + c] = (t[idx] + t[idx + 1] + 1) >> 1
+                else:
+                    p[r * 4 + c] = (t[idx] + 2 * t[idx + 1] + t[idx + 2] + 2) >> 2
+    else:  # Mode 8: Horizontal-Up
+        for r in range(4):
+            for c in range(4):
+                var z = c + 2 * r
+                if z == 0 or z == 2 or z == 4:
+                    var k = r + (c >> 1)
+                    p[r * 4 + c] = (l[k] + l[k + 1] + 1) >> 1
+                elif z == 1 or z == 3:
+                    var k = r + (c >> 1)
+                    p[r * 4 + c] = (l[k] + 2 * l[k + 1] + l[k + 2] + 2) >> 2
+                elif z == 5:
+                    p[r * 4 + c] = (l[2] + 3 * l[3] + 2) >> 2
+                else:
+                    p[r * 4 + c] = l[3]
+    return p^
+
+
+def _h264_i4x4_sad(
+    y_plane: List[UInt8],
+    pw: Int,
+    bx: Int,
+    by: Int,
+    pred: Array[Int, 16],
+) -> Int:
+    var s = 0
+    for r in range(4):
+        var row = (by + r) * pw + bx
+        for c in range(4):
+            var d = Int(y_plane[row + c]) - pred[r * 4 + c]
+            s += d if d >= 0 else -d
+    return s
+
+
+def _h264_estimate_i16x16_best_sad(
+    y_plane: List[UInt8],
+    recon_y: List[UInt8],
+    pw: Int,
+    mbx: Int,
+    mby: Int,
+) -> Int:
+    """Fast Intra_16x16 best-mode SAD across DC/V/H/Plane for `I_4x4` vs `I_16x16` mode selection."""
+    var x0 = mbx * 16
+    var y0 = mby * 16
+    var p = _h264_predict_luma16(mbx, mby, pw, recon_y, y_plane)
+    var sad = 0
+    for r in range(16):
+        var row = (y0 + r) * pw + x0
+        for c in range(16):
+            var d = Int(y_plane[row + c]) - p[1][r * 16 + c]
+            sad += d if d >= 0 else -d
+    return sad
+
+
+def _h264_estimate_i4x4_mb_cost(
+    y_plane: List[UInt8],
+    recon_y: List[UInt8],
+    pw: Int,
+    mbx: Int,
+    mby: Int,
+    mb_w: Int,
+    qp_c: Int,
+) -> Int:
+    """Estimates `I_4x4` aggregate SAD + signaling overhead across the 16 4x4 luma blocks."""
+    var x0 = mbx * 16
+    var y0 = mby * 16
+    var total_sad = 0
+    for bi in range(16):
+        var xy = _h264_luma_blk_xy(bi)
+        var sx = xy[0]
+        var sy = xy[1]
+        var bx = x0 + sx * 4
+        var by = y0 + sy * 4
+        var avail_t = by > 0
+        var avail_l = bx > 0
+        var avail_tr = avail_t and ((sy == 0 and (sx < 3 or mbx + 1 < mb_w)) or (sy > 0 and sx < 3 and bi != 3 and bi != 11))
+        var t = Array[Int, 8](fill=128)
+        var l = Array[Int, 4](fill=128)
+        var tl = 128
+        if avail_t:
+            for k in range(4):
+                t[k] = Int(recon_y[(by - 1) * pw + bx + k]) if sy == 0 else Int(y_plane[(by - 1) * pw + bx + k])
+            for k in range(4):
+                if avail_tr:
+                    t[4 + k] = Int(recon_y[(by - 1) * pw + bx + 4 + k]) if sy == 0 else Int(y_plane[(by - 1) * pw + bx + 4 + k])
+                else:
+                    t[4 + k] = t[3]
+        if avail_l:
+            for k in range(4):
+                l[k] = Int(recon_y[(by + k) * pw + bx - 1]) if sx == 0 else Int(y_plane[(by + k) * pw + bx - 1])
+        if avail_t and avail_l:
+            tl = Int(recon_y[(by - 1) * pw + bx - 1]) if (sx == 0 or sy == 0) else Int(y_plane[(by - 1) * pw + bx - 1])
+        var best_b = 1 << 30
+        for m in range(9):
+            if (m == 0 or m == 3 or m == 7) and not avail_t:
+                continue
+            if (m == 1 or m == 8) and not avail_l:
+                continue
+            if (m == 4 or m == 5 or m == 6) and not (avail_t and avail_l):
+                continue
+            var pred = _h264_i4x4_predict_block(m, t, l, tl, avail_t, avail_l)
+            var s = _h264_i4x4_sad(y_plane, pw, bx, by, pred)
+            if s < best_b:
+                best_b = s
+        total_sad += best_b
+    var lam = max(1, (qp_c - 8) // 2) if qp_c > 10 else 1
+    return total_sad + lam * 48
+
+
+def _emit_intra4x4_cavlc_macroblock(
+    mut bw: _H264BitWriter,
+    mbx: Int,
+    mby: Int,
+    mb_w: Int,
+    pw: Int,
+    cw: Int,
+    qp_c: Int,
+    is_p_slice: Bool,
+    y_plane: List[UInt8],
+    cb_plane: List[UInt8],
+    cr_plane: List[UInt8],
+    mut recon_y: List[UInt8],
+    mut recon_cb: List[UInt8],
+    mut recon_cr: List[UInt8],
+    mut nnz_y: List[Int],
+    mut nnz_cb: List[Int],
+    mut nnz_cr: List[Int],
+    mut intra4x4_modes: List[Int],
+):
+    """Emits a compliant ISO/IEC 14496-10 `I_4x4` (`mb_type=0` in I-slice, `5` in P-slice) macroblock
+    with closed-loop 9-mode 4x4 directional prediction, `most_probable_mode` coding, Intra CBP, and CAVLC."""
+    var x0 = mbx * 16
+    var y0 = mby * 16
+    var cx0 = mbx * 8
+    var cy0 = mby * 8
+    var y_grid_w = mb_w * 4
+    var c_grid_w = mb_w * 2
+
+    var qp_per = qp_c // 6
+    var qp_rem = qp_c % 6
+    var qbits = 15 + qp_per
+    var f_intra = (1 << qbits) // 3
+
+    var cqp = _h264_chroma_qp(qp_c)
+    var cqp_per = cqp // 6
+    var cqp_rem = cqp % 6
+    var cqbits = 15 + cqp_per
+    var cf_intra = (1 << cqbits) // 3
+    var cqbits_dc = cqbits + 1
+    var cf_dc = (1 << cqbits_dc) // 3
+    var lam = max(1, (qp_c - 10) // 2) if qp_c > 12 else 1
+
+    # 1. Closed-loop 4x4 prediction, forward DCT/quant, and immediate IDCT reconstruction per 4x4 block
+    var chosen_modes = Array[Int, 16](fill=2)
+    var mpm_modes = Array[Int, 16](fill=2)
+    var luma_q = List[Array[Int, 16]](capacity=16)
+    var cbp_luma = 0
+
+    for bi in range(16):
+        var xy = _h264_luma_blk_xy(bi)
+        var sx = xy[0]
+        var sy = xy[1]
+        var gx = mbx * 4 + sx
+        var gy = mby * 4 + sy
+        var bx = x0 + sx * 4
+        var by = y0 + sy * 4
+
+        var avail_t = by > 0
+        var avail_l = bx > 0
+        var avail_tr = avail_t and ((sy == 0 and (sx < 3 or mbx + 1 < mb_w)) or (sy > 0 and sx < 3 and bi != 3 and bi != 11))
+
+        var mpm = 2
+        if avail_l and avail_t:
+            var ma = intra4x4_modes[gy * y_grid_w + (gx - 1)]
+            var mb_m = intra4x4_modes[(gy - 1) * y_grid_w + gx]
+            if ma >= 0 and mb_m >= 0:
+                mpm = min(ma, mb_m)
+        mpm_modes[bi] = mpm
+
+        var t = Array[Int, 8](fill=128)
+        var l = Array[Int, 4](fill=128)
+        var tl = 128
+        if avail_t:
+            for k in range(4):
+                t[k] = Int(recon_y[(by - 1) * pw + bx + k])
+            for k in range(4):
+                t[4 + k] = Int(recon_y[(by - 1) * pw + bx + 4 + k]) if avail_tr else t[3]
+        if avail_l:
+            for k in range(4):
+                l[k] = Int(recon_y[(by + k) * pw + bx - 1])
+        if avail_t and avail_l:
+            tl = Int(recon_y[(by - 1) * pw + bx - 1])
+
+        var best_mode = 2
+        var best_cost = 1 << 30
+        var best_pred = _h264_i4x4_predict_block(2, t, l, tl, avail_t, avail_l)
+        for m in range(9):
+            if (m == 0 or m == 3 or m == 7) and not avail_t:
+                continue
+            if (m == 1 or m == 8) and not avail_l:
+                continue
+            if (m == 4 or m == 5 or m == 6) and not (avail_t and avail_l):
+                continue
+            var pred = _h264_i4x4_predict_block(m, t, l, tl, avail_t, avail_l)
+            var sad = _h264_i4x4_sad(y_plane, pw, bx, by, pred)
+            var cost = sad + lam * (1 if m == mpm else 4)
+            if cost < best_cost:
+                best_cost = cost
+                best_mode = m
+                best_pred = pred^
+
+        chosen_modes[bi] = best_mode
+        intra4x4_modes[gy * y_grid_w + gx] = best_mode
+
+        var res4 = Array[Int, 16](fill=0)
+        for r in range(4):
+            var row = (by + r) * pw + bx
+            for c in range(4):
+                res4[r * 4 + c] = Int(y_plane[row + c]) - best_pred[r * 4 + c]
+        var dct = _h264_fdct4x4(res4)
+        var zz_q = Array[Int, 16](fill=0)
+        var deq = Array[Int, 16](fill=0)
+        var blk_nz = False
+        for k in range(16):
+            var zi = _h264_zz_idx(k)
+            var pt = _h264_pos_type(zi)
+            var lvl = _h264_quant_coeff(dct[zi], _h264_mf(qp_rem, pt), qbits, f_intra)
+            zz_q[k] = lvl
+            if lvl != 0:
+                blk_nz = True
+                deq[zi] = (lvl * _h264_vscale(qp_rem, pt)) << qp_per
+        if blk_nz:
+            cbp_luma |= (1 << (bi >> 2))
+            var rec_res = _h264_idct4x4(deq)
+            for r in range(4):
+                var row = (by + r) * pw + bx
+                for c in range(4):
+                    recon_y[row + c] = _clip_u8(best_pred[r * 4 + c] + rec_res[r * 4 + c])
+        else:
+            for r in range(4):
+                var row = (by + r) * pw + bx
+                for c in range(4):
+                    recon_y[row + c] = _clip_u8(best_pred[r * 4 + c])
+        luma_q.append(zz_q^)
+
+    # 2. Chroma 8x8 prediction, transform, quantization, and reconstruction
+    var c_mode = 0
+    var best_c_sad = 1 << 30
+    var cb_pred = _h264_predict_chroma8_mode(0, mbx, mby, cw, recon_cb)
+    var cr_pred = _h264_predict_chroma8_mode(0, mbx, mby, cw, recon_cr)
+    for m in range(3):
+        if m == 1 and mbx == 0:
+            continue
+        if m == 2 and mby == 0:
+            continue
+        var p_cb = _h264_predict_chroma8_mode(m, mbx, mby, cw, recon_cb)
+        var p_cr = _h264_predict_chroma8_mode(m, mbx, mby, cw, recon_cr)
+        var csad = 0
+        for r in range(8):
+            for c in range(8):
+                var db = Int(cb_plane[(cy0 + r) * cw + cx0 + c]) - p_cb[r * 8 + c]
+                var dr = Int(cr_plane[(cy0 + r) * cw + cx0 + c]) - p_cr[r * 8 + c]
+                csad += (db if db >= 0 else -db) + (dr if dr >= 0 else -dr)
+        if csad < best_c_sad:
+            best_c_sad = csad
+            c_mode = m
+            cb_pred = p_cb^
+            cr_pred = p_cr^
+
+    var cb_dc = Array[Int, 4](fill=0)
+    var cr_dc = Array[Int, 4](fill=0)
+    var cb_ac_q = List[Array[Int, 16]](capacity=4)
+    var cr_ac_q = List[Array[Int, 16]](capacity=4)
+    var has_chroma_ac = False
+    for ci in range(4):
+        var sx = ci & 1
+        var sy = ci >> 1
+        var rcb = Array[Int, 16](fill=0)
+        var rcr = Array[Int, 16](fill=0)
+        for r in range(4):
+            var py = cy0 + sy * 4 + r
+            var px = cx0 + sx * 4
+            for c in range(4):
+                rcb[r * 4 + c] = Int(cb_plane[py * cw + px + c]) - cb_pred[(sy * 4 + r) * 8 + sx * 4 + c]
+                rcr[r * 4 + c] = Int(cr_plane[py * cw + px + c]) - cr_pred[(sy * 4 + r) * 8 + sx * 4 + c]
+        var dcb = _h264_fdct4x4(rcb)
+        var dcr = _h264_fdct4x4(rcr)
+        cb_dc[ci] = dcb[0]
+        cr_dc[ci] = dcr[0]
+        var qcb = Array[Int, 16](fill=0)
+        var qcr = Array[Int, 16](fill=0)
+        for k in range(1, 16):
+            var zi = _h264_zz_idx(k)
+            var mf = _h264_mf(cqp_rem, _h264_pos_type(zi))
+            var lb = _h264_quant_coeff(dcb[zi], mf, cqbits, cf_intra)
+            var lr = _h264_quant_coeff(dcr[zi], mf, cqbits, cf_intra)
+            qcb[k - 1] = lb
+            qcr[k - 1] = lr
+            if lb != 0 or lr != 0:
+                has_chroma_ac = True
+        cb_ac_q.append(qcb^)
+        cr_ac_q.append(qcr^)
+
+    var cb_dc_had = _h264_hadamard2x2(cb_dc)
+    var cr_dc_had = _h264_hadamard2x2(cr_dc)
+    var cb_dc_q = Array[Int, 16](fill=0)
+    var cr_dc_q = Array[Int, 16](fill=0)
+    var cmf_dc = _h264_mf(cqp_rem, 0)
+    var has_chroma_dc = False
+    for k in range(4):
+        var lb = _h264_quant_coeff(cb_dc_had[k], cmf_dc, cqbits_dc, cf_dc)
+        var lr = _h264_quant_coeff(cr_dc_had[k], cmf_dc, cqbits_dc, cf_dc)
+        cb_dc_q[k] = lb
+        cr_dc_q[k] = lr
+        if lb != 0 or lr != 0:
+            has_chroma_dc = True
+
+    var cbp_chroma = 2 if has_chroma_ac else (1 if has_chroma_dc else 0)
+    var cbp = cbp_luma | (cbp_chroma << 4)
+
+    # 3. Emit I_4x4 header + 16 4x4 mode flags + chroma mode + Intra CBP + CAVLC residuals
+    bw.write_ue(5 if is_p_slice else 0)  # mb_type = I_4x4
+    for bi in range(16):
+        var cm = chosen_modes[bi]
+        var mpm = mpm_modes[bi]
+        if cm == mpm:
+            bw.write_bit(1)
+        else:
+            bw.write_bit(0)
+            bw.write_bits(cm if cm < mpm else cm - 1, 3)
+    bw.write_ue(c_mode)
+    bw.write_ue(_h264_intra_cbp_to_codenum(cbp))
+
+    if cbp != 0:
+        bw.write_se(0)  # mb_qp_delta
+        for bi in range(16):
+            var i8x8 = bi >> 2
+            var xy = _h264_luma_blk_xy(bi)
+            var gx = mbx * 4 + xy[0]
+            var gy = mby * 4 + xy[1]
+            if (cbp_luma & (1 << i8x8)) != 0:
+                var nc = _h264_nc_neighbor(nnz_y, y_grid_w, gx, gy)
+                nnz_y[gy * y_grid_w + gx] = _cavlc_encode_block(bw, luma_q[bi], 16, nc)
+            else:
+                nnz_y[gy * y_grid_w + gx] = 0
+        if cbp_chroma >= 1:
+            _ = _cavlc_encode_block(bw, cb_dc_q, 4, -1)
+            _ = _cavlc_encode_block(bw, cr_dc_q, 4, -1)
+        if cbp_chroma == 2:
+            for ci in range(4):
+                var gx = mbx * 2 + (ci & 1)
+                var gy = mby * 2 + (ci >> 1)
+                var nc = _h264_nc_neighbor(nnz_cb, c_grid_w, gx, gy)
+                nnz_cb[gy * c_grid_w + gx] = _cavlc_encode_block(bw, cb_ac_q[ci], 15, nc)
+            for ci in range(4):
+                var gx = mbx * 2 + (ci & 1)
+                var gy = mby * 2 + (ci >> 1)
+                var nc = _h264_nc_neighbor(nnz_cr, c_grid_w, gx, gy)
+                nnz_cr[gy * c_grid_w + gx] = _cavlc_encode_block(bw, cr_ac_q[ci], 15, nc)
+        else:
+            for sy in range(2):
+                for sx in range(2):
+                    nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                    nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+    else:
+        for sy in range(4):
+            for sx in range(4):
+                nnz_y[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
+        for sy in range(2):
+            for sx in range(2):
+                nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+
+    # 4. Chroma closed-loop reconstruction
+    var cb_dc_4 = Array[Int, 4](fill=0)
+    var cr_dc_4 = Array[Int, 4](fill=0)
+    for k in range(4):
+        cb_dc_4[k] = cb_dc_q[k]
+        cr_dc_4[k] = cr_dc_q[k]
+    var cb_dc_inv = _h264_hadamard2x2(cb_dc_4)
+    var cr_dc_inv = _h264_hadamard2x2(cr_dc_4)
+    var cv_dc_ls = _h264_vscale(cqp_rem, 0) * 16
+    for ci in range(4):
+        var sx = ci & 1
+        var sy = ci >> 1
+        var dcb = Array[Int, 16](fill=0)
+        var dcr = Array[Int, 16](fill=0)
+        dcb[0] = ((cb_dc_inv[ci] * cv_dc_ls) << cqp_per) >> 5
+        dcr[0] = ((cr_dc_inv[ci] * cv_dc_ls) << cqp_per) >> 5
+        if cbp_chroma == 2:
+            for k in range(1, 16):
+                var zi = _h264_zz_idx(k)
+                var vs = _h264_vscale(cqp_rem, _h264_pos_type(zi))
+                if cb_ac_q[ci][k - 1] != 0:
+                    dcb[zi] = (cb_ac_q[ci][k - 1] * vs) << cqp_per
+                if cr_ac_q[ci][k - 1] != 0:
+                    dcr[zi] = (cr_ac_q[ci][k - 1] * vs) << cqp_per
+        var rcb = _h264_idct4x4(dcb)
+        var rcr = _h264_idct4x4(dcr)
+        for r in range(4):
+            var py = cy0 + sy * 4 + r
+            var px = cx0 + sx * 4
+            for c in range(4):
+                recon_cb[py * cw + px + c] = _clip_u8(cb_pred[(sy * 4 + r) * 8 + sx * 4 + c] + rcb[r * 4 + c])
+                recon_cr[py * cw + px + c] = _clip_u8(cr_pred[(sy * 4 + r) * 8 + sx * 4 + c] + rcr[r * 4 + c])
 
 
 def _h264_inter_cbp_to_codenum(cbp: Int) -> Int:
@@ -2820,24 +3425,138 @@ def _h264_sad_16x16_ref(
     return sad
 
 
+@always_inline
+def _h264_ref_px(ref_y: List[UInt8], pw: Int, ph: Int, x: Int, y: Int) -> Int:
+    var cx = max(0, min(pw - 1, x))
+    var cy = max(0, min(ph - 1, y))
+    return Int(ref_y[cy * pw + cx])
+
+
+@always_inline
+def _h264_wiener6_h_raw(ref_y: List[UInt8], pw: Int, ph: Int, x: Int, y: Int) -> Int:
+    """ISO/IEC 14496-10 Section 8.4.2.2.1 6-tap Wiener `[1, -5, 20, 20, -5, 1]` horizontal unrounded sum."""
+    return (
+        _h264_ref_px(ref_y, pw, ph, x - 2, y)
+        - 5 * _h264_ref_px(ref_y, pw, ph, x - 1, y)
+        + 20 * _h264_ref_px(ref_y, pw, ph, x, y)
+        + 20 * _h264_ref_px(ref_y, pw, ph, x + 1, y)
+        - 5 * _h264_ref_px(ref_y, pw, ph, x + 2, y)
+        + _h264_ref_px(ref_y, pw, ph, x + 3, y)
+    )
+
+
+@always_inline
+def _h264_wiener6_v_raw(ref_y: List[UInt8], pw: Int, ph: Int, x: Int, y: Int) -> Int:
+    """ISO/IEC 14496-10 Section 8.4.2.2.1 6-tap Wiener `[1, -5, 20, 20, -5, 1]` vertical unrounded sum."""
+    return (
+        _h264_ref_px(ref_y, pw, ph, x, y - 2)
+        - 5 * _h264_ref_px(ref_y, pw, ph, x, y - 1)
+        + 20 * _h264_ref_px(ref_y, pw, ph, x, y)
+        + 20 * _h264_ref_px(ref_y, pw, ph, x, y + 1)
+        - 5 * _h264_ref_px(ref_y, pw, ph, x, y + 2)
+        + _h264_ref_px(ref_y, pw, ph, x, y + 3)
+    )
+
+
+@always_inline
+def _h264_wiener_clip(v: Int) -> Int:
+    return 0 if v < 0 else (255 if v > 255 else v)
+
+
 def _h264_mc_luma_16x16(
     ref_y: List[UInt8],
     pw: Int,
     ph: Int,
     x0: Int,
     y0: Int,
-    dx: Int,
-    dy: Int,
+    mvx_qpel: Int,
+    mvy_qpel: Int,
 ) -> Array[Int, 256]:
-    """Integer-pel 16x16 luma motion compensation with ISO/IEC 14496-10 picture-boundary clamping."""
+    """ISO/IEC 14496-10 Section 8.4.2.2.1 16x16 luma motion compensation with 6-tap Wiener
+    `[1, -5, 20, 20, -5, 1]` half-pel interpolation (and exact quarter-pel bilinear refinement)."""
     var pred = Array[Int, 256](fill=128)
+    var ix = mvx_qpel >> 2
+    var iy = mvy_qpel >> 2
+    var fx = mvx_qpel & 3
+    var fy = mvy_qpel & 3
+
+    if fx == 0 and fy == 0:
+        for r in range(16):
+            var sy = max(0, min(ph - 1, y0 + iy + r))
+            var ref_row = sy * pw
+            for c in range(16):
+                var sx = max(0, min(pw - 1, x0 + ix + c))
+                pred[r * 16 + c] = Int(ref_y[ref_row + sx])
+        return pred^
+
+    if fy == 0 and fx == 2:
+        for r in range(16):
+            var sy = y0 + iy + r
+            for c in range(16):
+                pred[r * 16 + c] = _h264_wiener_clip((_h264_wiener6_h_raw(ref_y, pw, ph, x0 + ix + c, sy) + 16) >> 5)
+        return pred^
+
+    if fx == 0 and fy == 2:
+        for r in range(16):
+            var sy = y0 + iy + r
+            for c in range(16):
+                pred[r * 16 + c] = _h264_wiener_clip((_h264_wiener6_v_raw(ref_y, pw, ph, x0 + ix + c, sy) + 16) >> 5)
+        return pred^
+
+    if fx == 2 and fy == 2:
+        # Exact Section 8.4.2.2.1 two-stage unrounded 6-tap H -> 6-tap V -> (j1 + 512) >> 10
+        var tmp = List[Int](length=21 * 16, fill=0)
+        for tr in range(21):
+            var sy = y0 + iy + tr - 2
+            for c in range(16):
+                tmp[tr * 16 + c] = _h264_wiener6_h_raw(ref_y, pw, ph, x0 + ix + c, sy)
+        for r in range(16):
+            for c in range(16):
+                var j1 = (
+                    tmp[r * 16 + c]
+                    - 5 * tmp[(r + 1) * 16 + c]
+                    + 20 * tmp[(r + 2) * 16 + c]
+                    + 20 * tmp[(r + 3) * 16 + c]
+                    - 5 * tmp[(r + 4) * 16 + c]
+                    + tmp[(r + 5) * 16 + c]
+                )
+                pred[r * 16 + c] = _h264_wiener_clip((j1 + 512) >> 10)
+        return pred^
+
+    # General quarter-pel fallback (exact Section 8.4.2.2.1 averaging of integer & 6-tap half-pel positions)
     for r in range(16):
-        var sy = max(0, min(ph - 1, y0 + dy + r))
-        var ref_row = sy * pw
+        var sy = y0 + iy + r
         for c in range(16):
-            var sx = max(0, min(pw - 1, x0 + dx + c))
-            pred[r * 16 + c] = Int(ref_y[ref_row + sx])
+            var sx = x0 + ix + c
+            var h_val = _h264_wiener_clip((_h264_wiener6_h_raw(ref_y, pw, ph, sx, sy) + 16) >> 5)
+            var v_val = _h264_wiener_clip((_h264_wiener6_v_raw(ref_y, pw, ph, sx, sy) + 16) >> 5)
+            if fy == 0:
+                var g = _h264_ref_px(ref_y, pw, ph, sx + (1 if fx == 3 else 0), sy)
+                pred[r * 16 + c] = (g + h_val + 1) >> 1
+            elif fx == 0:
+                var g = _h264_ref_px(ref_y, pw, ph, sx, sy + (1 if fy == 3 else 0))
+                pred[r * 16 + c] = (g + v_val + 1) >> 1
+            else:
+                var h2 = _h264_wiener_clip((_h264_wiener6_h_raw(ref_y, pw, ph, sx, sy + (1 if fy >= 2 else 0)) + 16) >> 5)
+                var v2 = _h264_wiener_clip((_h264_wiener6_v_raw(ref_y, pw, ph, sx + (1 if fx >= 2 else 0), sy) + 16) >> 5)
+                pred[r * 16 + c] = (h2 + v2 + 1) >> 1
     return pred^
+
+
+def _h264_sad_16x16_pred(
+    y_plane: List[UInt8],
+    pw: Int,
+    x0: Int,
+    y0: Int,
+    pred: Array[Int, 256],
+) -> Int:
+    var sad = 0
+    for r in range(16):
+        var cur_row = (y0 + r) * pw + x0
+        for c in range(16):
+            var d = Int(y_plane[cur_row + c]) - pred[r * 16 + c]
+            sad += d if d >= 0 else -d
+    return sad
 
 
 def _h264_mc_chroma_8x8(
@@ -2948,7 +3667,26 @@ def _h264_diamond_me_16x16(
             best_sad = s
             best_cost = cost
 
-    return (best_dx, best_dy, best_sad)
+    # Half-pel 6-tap Wiener refinement around best integer-pel MV (8 half-pel neighbors at +-2 qpel)
+    var best_qvx = best_dx * 4
+    var best_qvy = best_dy * 4
+    var hp_dx: Array[Int, 8] = [-2, 0, 2, -2, 2, -2, 0, 2]
+    var hp_dy: Array[Int, 8] = [-2, -2, -2, 0, 0, 2, 2, 2]
+    var base_qvx = best_qvx
+    var base_qvy = best_qvy
+    for k in range(8):
+        var qvx = base_qvx + hp_dx[k]
+        var qvy = base_qvy + hp_dy[k]
+        var hp_pred = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, qvx, qvy)
+        var hp_sad = _h264_sad_16x16_pred(y_plane, pw, x0, y0, hp_pred)
+        var hp_cost = hp_sad + lam * _h264_mv_cost_bits(qvx - mvp_x, qvy - mvp_y)
+        if hp_cost < best_cost:
+            best_qvx = qvx
+            best_qvy = qvy
+            best_sad = hp_sad
+            best_cost = hp_cost
+
+    return (best_qvx, best_qvy, best_sad)
 
 
 def _emit_p_l0_16x16_cavlc_macroblock(
@@ -2983,10 +3721,8 @@ def _emit_p_l0_16x16_cavlc_macroblock(
     var y0 = mby * 16
     var cx0 = mbx * 8
     var cy0 = mby * 8
-    var dx = mvx_qpel >> 2
-    var dy = mvy_qpel >> 2
 
-    var y_pred = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, dx, dy)
+    var y_pred = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, mvx_qpel, mvy_qpel)
     var cb_pred = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, cy0, mvx_qpel, mvy_qpel)
     var cr_pred = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, cy0, mvx_qpel, mvy_qpel)
 
@@ -3506,6 +4242,8 @@ def _encode_h264_idr_frame_recon(
     var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
     var nnz_cb = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
     var nnz_cr = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+    var intra4x4_modes = List[Int](length=mb_w * 4 * mb_h * 4, fill=2)
+    var y_grid_w = mb_w * 4
 
     var bw = _H264BitWriter(mb_w * mb_h * 64 + 64)
     bw.write_ue(0)                 # first_mb_in_slice
@@ -3522,12 +4260,26 @@ def _encode_h264_idr_frame_recon(
 
     for mby in range(mb_h):
         for mbx in range(mb_w):
-            _emit_intra16x16_cavlc_macroblock(
-                bw, mbx, mby, mb_w, pw, cw, qp_c, False,
-                y_plane, cb_plane, cr_plane,
-                recon_y, recon_cb, recon_cr,
-                nnz_y, nnz_cb, nnz_cr,
-            )
+            var sad16 = _h264_estimate_i16x16_best_sad(y_plane, recon_y, pw, mbx, mby)
+            var cost4 = _h264_estimate_i4x4_mb_cost(y_plane, recon_y, pw, mbx, mby, mb_w, qp_c)
+            if cost4 < sad16:
+                _emit_intra4x4_cavlc_macroblock(
+                    bw, mbx, mby, mb_w, pw, cw, qp_c, False,
+                    y_plane, cb_plane, cr_plane,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                    intra4x4_modes,
+                )
+            else:
+                for sy in range(4):
+                    for sx in range(4):
+                        intra4x4_modes[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                _emit_intra16x16_cavlc_macroblock(
+                    bw, mbx, mby, mb_w, pw, cw, qp_c, False,
+                    y_plane, cb_plane, cr_plane,
+                    recon_y, recon_cb, recon_cr,
+                    nnz_y, nnz_cb, nnz_cr,
+                )
     bw.finish_rbsp()
 
     # Apply exact Section 8.7 in-loop deblocking filter to reconstructed reference frame
@@ -3597,6 +4349,7 @@ def _encode_h264_p_frame_recon(
     var nnz_y = List[Int](length=mb_w * 4 * mb_h * 4, fill=0)
     var nnz_cb = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
     var nnz_cr = List[Int](length=mb_w * 2 * mb_h * 2, fill=0)
+    var intra4x4_modes = List[Int](length=mb_w * 4 * mb_h * 4, fill=2)
     var mv_x = List[Int](length=mb_w * mb_h, fill=0)
     var mv_y = List[Int](length=mb_w * mb_h, fill=0)
     var ref_idx_grid = List[Int](length=mb_w * mb_h, fill=-1)
@@ -3626,44 +4379,42 @@ def _encode_h264_p_frame_recon(
             var cx0 = mbx * 8
             var cy0 = mby * 8
 
-            # 1. Evaluate ISO/IEC 14496-10 Section 8.4.1.1 P_Skip candidate
+            # 1. Evaluate ISO/IEC 14496-10 Section 8.4.1.1 P_Skip candidate (including half-pel Wiener MC)
             var skip_mv = _h264_skip_mv_16x16(mbx, mby, mb_w, mv_x, mv_y, ref_idx_grid)
             var can_skip = False
-            if (skip_mv[0] & 3) == 0 and (skip_mv[1] & 3) == 0:
-                var sdx = skip_mv[0] >> 2
-                var sdy = skip_mv[1] >> 2
-                var skip_sad_y = _h264_sad_16x16_ref(y_plane, ref_y, pw, ph, x0, y0, sdx, sdy)
-                if skip_sad_y <= skip_sad_thresh:
-                    var cb_p = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, cy0, skip_mv[0], skip_mv[1])
-                    var cr_p = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, cy0, skip_mv[0], skip_mv[1])
-                    var skip_sad_c = 0
+            var skip_y_p = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, skip_mv[0], skip_mv[1])
+            var skip_sad_y = _h264_sad_16x16_pred(y_plane, pw, x0, y0, skip_y_p)
+            if skip_sad_y <= skip_sad_thresh:
+                var cb_p = _h264_mc_chroma_8x8(ref_cb, cw, ch, cx0, cy0, skip_mv[0], skip_mv[1])
+                var cr_p = _h264_mc_chroma_8x8(ref_cr, cw, ch, cx0, cy0, skip_mv[0], skip_mv[1])
+                var skip_sad_c = 0
+                for r in range(8):
+                    for c in range(8):
+                        var db = Int(cb_plane[(cy0 + r) * cw + cx0 + c]) - cb_p[r * 8 + c]
+                        var dr = Int(cr_plane[(cy0 + r) * cw + cx0 + c]) - cr_p[r * 8 + c]
+                        skip_sad_c += (db if db >= 0 else -db) + (dr if dr >= 0 else -dr)
+                if skip_sad_c <= skip_sad_thresh:
+                    can_skip = True
+                    skip_run += 1
+                    mv_x[mb_idx] = skip_mv[0]
+                    mv_y[mb_idx] = skip_mv[1]
+                    ref_idx_grid[mb_idx] = 0
+                    is_intra_mb[mb_idx] = False
+                    for r in range(16):
+                        for c in range(16):
+                            recon_y[(y0 + r) * pw + x0 + c] = UInt8(skip_y_p[r * 16 + c])
                     for r in range(8):
                         for c in range(8):
-                            var db = Int(cb_plane[(cy0 + r) * cw + cx0 + c]) - cb_p[r * 8 + c]
-                            var dr = Int(cr_plane[(cy0 + r) * cw + cx0 + c]) - cr_p[r * 8 + c]
-                            skip_sad_c += (db if db >= 0 else -db) + (dr if dr >= 0 else -dr)
-                    if skip_sad_c <= skip_sad_thresh:
-                        can_skip = True
-                        skip_run += 1
-                        mv_x[mb_idx] = skip_mv[0]
-                        mv_y[mb_idx] = skip_mv[1]
-                        ref_idx_grid[mb_idx] = 0
-                        is_intra_mb[mb_idx] = False
-                        var y_p = _h264_mc_luma_16x16(ref_y, pw, ph, x0, y0, sdx, sdy)
-                        for r in range(16):
-                            for c in range(16):
-                                recon_y[(y0 + r) * pw + x0 + c] = UInt8(y_p[r * 16 + c])
-                        for r in range(8):
-                            for c in range(8):
-                                recon_cb[(cy0 + r) * cw + cx0 + c] = UInt8(cb_p[r * 8 + c])
-                                recon_cr[(cy0 + r) * cw + cx0 + c] = UInt8(cr_p[r * 8 + c])
-                        for sy in range(4):
-                            for sx in range(4):
-                                nnz_y[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
-                        for sy in range(2):
-                            for sx in range(2):
-                                nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
-                                nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                            recon_cb[(cy0 + r) * cw + cx0 + c] = UInt8(cb_p[r * 8 + c])
+                            recon_cr[(cy0 + r) * cw + cx0 + c] = UInt8(cr_p[r * 8 + c])
+                    for sy in range(4):
+                        for sx in range(4):
+                            nnz_y[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 0
+                            intra4x4_modes[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                    for sy in range(2):
+                        for sx in range(2):
+                            nnz_cb[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
+                            nnz_cr[(mby * 2 + sy) * c_grid_w + mbx * 2 + sx] = 0
 
             if can_skip:
                 continue
@@ -3671,43 +4422,27 @@ def _encode_h264_p_frame_recon(
             bw.write_ue(skip_run)
             skip_run = 0
 
-            # 2. Diamond integer-pel motion estimation for P_L0_16x16
+            # 2. Diamond integer-pel + half-pel 6-tap Wiener motion estimation for P_L0_16x16
             var mvp = _h264_predict_mv_16x16(mbx, mby, mb_w, mv_x, mv_y, ref_idx_grid)
             var me = _h264_diamond_me_16x16(y_plane, ref_y, pw, ph, x0, y0, mvp[0], mvp[1], qp_c, 16)
-            var mvx_q = me[0] * 4
-            var mvy_q = me[1] * 4
+            var mvx_q = me[0]
+            var mvy_q = me[1]
             var inter_sad = me[2]
 
-            # 3. Estimate Intra_16x16 DC SAD to choose between P_L0_16x16 and I_16x16
-            var dc_val = 128
-            if mbx > 0 and mby > 0:
-                var s = 0
-                for i in range(16):
-                    s += Int(recon_y[(y0 + i) * pw + (x0 - 1)]) + Int(recon_y[(y0 - 1) * pw + (x0 + i)])
-                dc_val = (s + 16) >> 5
-            elif mbx > 0:
-                var s = 0
-                for i in range(16):
-                    s += Int(recon_y[(y0 + i) * pw + (x0 - 1)])
-                dc_val = (s + 8) >> 4
-            elif mby > 0:
-                var s = 0
-                for i in range(16):
-                    s += Int(recon_y[(y0 - 1) * pw + (x0 + i)])
-                dc_val = (s + 8) >> 4
-            var intra_sad = 0
-            for r in range(16):
-                var row = (y0 + r) * pw + x0
-                for c in range(16):
-                    var d = Int(y_plane[row + c]) - dc_val
-                    intra_sad += d if d >= 0 else -d
+            # 3. Estimate Intra_16x16 vs Intra_4x4 vs P_L0_16x16
+            var intra16_sad = _h264_estimate_i16x16_best_sad(y_plane, recon_y, pw, mbx, mby)
+            var intra4_cost = _h264_estimate_i4x4_mb_cost(y_plane, recon_y, pw, mbx, mby, mb_w, qp_c)
+            var best_intra_cost = min(intra16_sad, intra4_cost)
 
             var mv_penalty = _h264_mv_cost_bits(mvx_q - mvp[0], mvy_q - mvp[1]) * 4
-            if inter_sad + mv_penalty <= intra_sad + 128:
+            if inter_sad + mv_penalty <= best_intra_cost + 128:
                 mv_x[mb_idx] = mvx_q
                 mv_y[mb_idx] = mvy_q
                 ref_idx_grid[mb_idx] = 0
                 is_intra_mb[mb_idx] = False
+                for sy in range(4):
+                    for sx in range(4):
+                        intra4x4_modes[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
                 _emit_p_l0_16x16_cavlc_macroblock(
                     bw, mbx, mby, mb_w, pw, ph, cw, ch, qp_c,
                     mvx_q, mvy_q, mvp[0], mvp[1],
@@ -3721,12 +4456,24 @@ def _encode_h264_p_frame_recon(
                 mv_y[mb_idx] = 0
                 ref_idx_grid[mb_idx] = -1
                 is_intra_mb[mb_idx] = True
-                _emit_intra16x16_cavlc_macroblock(
-                    bw, mbx, mby, mb_w, pw, cw, qp_c, True,
-                    y_plane, cb_plane, cr_plane,
-                    recon_y, recon_cb, recon_cr,
-                    nnz_y, nnz_cb, nnz_cr,
-                )
+                if intra4_cost < intra16_sad:
+                    _emit_intra4x4_cavlc_macroblock(
+                        bw, mbx, mby, mb_w, pw, cw, qp_c, True,
+                        y_plane, cb_plane, cr_plane,
+                        recon_y, recon_cb, recon_cr,
+                        nnz_y, nnz_cb, nnz_cr,
+                        intra4x4_modes,
+                    )
+                else:
+                    for sy in range(4):
+                        for sx in range(4):
+                            intra4x4_modes[(mby * 4 + sy) * y_grid_w + mbx * 4 + sx] = 2
+                    _emit_intra16x16_cavlc_macroblock(
+                        bw, mbx, mby, mb_w, pw, cw, qp_c, True,
+                        y_plane, cb_plane, cr_plane,
+                        recon_y, recon_cb, recon_cr,
+                        nnz_y, nnz_cb, nnz_cr,
+                    )
     if skip_run > 0:
         bw.write_ue(skip_run)
     bw.finish_rbsp()
@@ -3760,11 +4507,102 @@ def encode_h264_p_frame(
     return res[0].copy()
 
 
-def _encode_alac_uncompressed_frame(pcm_i16: List[Int16], offset: Int, count: Int) -> List[UInt8]:
-    """Encode one Apple Lossless (`alac`) uncompressed mono 16-bit PCM frame (valid ALAC escape mode)."""
-    # ALAC SCE (Single Channel Element): 3-bit tag=0, 4-bit elem_inst=0, 12-bit unused=0,
-    # 1-bit has_size=1, 2-bit unused_bytes=0, 1-bit is_uncompressed=1, 32-bit sample_count,
-    # followed by big-endian 16-bit PCM samples + 3-bit END tag (7).
+@always_inline
+def _alac_sign_ext16(v: Int) -> Int:
+    var u = v & 0xFFFF
+    return u - 0x10000 if (u & 0x8000) != 0 else u
+
+
+@always_inline
+def _alac_sign_only(v: Int) -> Int:
+    return 1 if v > 0 else (-1 if v < 0 else 0)
+
+
+@always_inline
+def _alac_bit_length(v: Int) -> Int:
+    var x = v
+    var b = 0
+    while x > 0:
+        b += 1
+        x >>= 1
+    return b
+
+
+@always_inline
+def _alac_lg3a(x: Int) -> Int:
+    return max(1, _alac_bit_length(max(0, x) + 3) - 1)
+
+
+def _alac_fit_lpc4(samples: List[Int]) -> Array[Int, 4]:
+    """Fits 4th-order Levinson-Durbin autocorrelation LPC coefficients quantized to ALAC Q9 (`denShift=9`)."""
+    var n = len(samples)
+    if n < 8:
+        return [512, 0, 0, 0]
+    var r = Array[Float64, 5](fill=0.0)
+    for lag in range(5):
+        var acc = Float64(0.0)
+        for i in range(lag, n):
+            acc += Float64(samples[i]) * Float64(samples[i - lag])
+        r[lag] = acc
+    if r[0] < 1.0:
+        return [0, 0, 0, 0]
+    # Small ridge regularization for guaranteed stability
+    r[0] *= 1.0001
+    var a = Array[Float64, 4](fill=0.0)
+    var err = r[0]
+    for m in range(4):
+        var acc = r[m + 1]
+        for j in range(m):
+            acc -= a[j] * r[m - j]
+        var k = acc / max(1.0e-9, err)
+        if k > 0.98:
+            k = 0.98
+        elif k < -0.98:
+            k = -0.98
+        var a_new = Array[Float64, 4](fill=0.0)
+        a_new[m] = k
+        for j in range(m):
+            a_new[j] = a[j] - k * a[m - 1 - j]
+        for j in range(m + 1):
+            a[j] = a_new[j]
+        err *= max(1.0e-6, 1.0 - k * k)
+    var coef = Array[Int, 4](fill=0)
+    for j in range(4):
+        var q = Int(a[j] * 512.0 + (0.5 if a[j] >= 0.0 else -0.5))
+        coef[j] = max(-32768, min(32767, q))
+    return coef^
+
+
+def _alac_rice_write_val(mut bw: _H264BitWriter, val: Int, k: Int, bps: Int):
+    """Apple ALAC adaptive Golomb-Rice (`dyn_jam`) symbol encoder."""
+    if k <= 0:
+        if val >= 9:
+            bw.write_bits(0x1FF, 9)
+            bw.write_bits(val & ((1 << bps) - 1), bps)
+        else:
+            for _ in range(val):
+                bw.write_bit(1)
+            bw.write_bit(0)
+        return
+    var m = (1 << k) - 1
+    var q = val // m
+    var rem = val - q * m
+    if q >= 9:
+        bw.write_bits(0x1FF, 9)
+        bw.write_bits(val & ((1 << bps) - 1), bps)
+    else:
+        for _ in range(q):
+            bw.write_bit(1)
+        bw.write_bit(0)
+        if k > 1:
+            if rem == 0:
+                bw.write_bits(0, k - 1)
+            else:
+                bw.write_bits(rem + 1, k)
+
+
+def _encode_alac_escape_frame(pcm_i16: List[Int16], offset: Int, count: Int) -> List[UInt8]:
+    """Uncompressed ALAC escape fallback for incompressible random noise packets."""
     var bw = _H264BitWriter(count * 2 + 16)
     bw.write_bits(0, 3)      # ID_SCE (mono)
     bw.write_bits(0, 4)      # element_instance_tag
@@ -3779,6 +4617,249 @@ def _encode_alac_uncompressed_frame(pcm_i16: List[Int16], offset: Int, count: In
     bw.write_bits(7, 3)      # ID_END
     bw.align_zero()
     return bw.raw.copy()
+
+
+def encode_alac_frame(pcm_i16: List[Int16], offset: Int, count: Int) -> List[UInt8]:
+    """Encode one Apple Lossless (`alac`) mono 16-bit frame using 4th-order adaptive LPC +
+    adaptive Golomb-Rice entropy coding (matching Apple ALAC magic cookie `pb=40, mb=10, kb=14`),
+    falling back to ALAC uncompressed escape only if noise would expand past raw PCM."""
+    if count <= 6:
+        return _encode_alac_escape_frame(pcm_i16, offset, count)
+
+    var samples = List[Int](capacity=count)
+    for i in range(count):
+        samples.append(Int(pcm_i16[offset + i]) if offset + i < len(pcm_i16) else 0)
+
+    # 1. Fit 4th-order Levinson-Durbin LPC coefficients (Q9, denShift = 9)
+    var init_coef = _alac_fit_lpc4(samples)
+    var coef = init_coef.copy()
+    comptime LPC_ORDER: Int = 4
+    comptime LPC_QUANT: Int = 9
+    comptime DEN_HALF: Int = 1 << (LPC_QUANT - 1)
+
+    # 2. Exact Apple ALAC `pc_block` adaptive FIR prediction residuals
+    var errs = List[Int](length=count, fill=0)
+    errs[0] = _alac_sign_ext16(samples[0])
+    for i in range(1, min(LPC_ORDER + 1, count)):
+        errs[i] = _alac_sign_ext16(samples[i] - samples[i - 1])
+    for i in range(LPC_ORDER + 1, count):
+        var lpc_val = samples[i - LPC_ORDER - 1]
+        var acc = DEN_HALF
+        for j in range(LPC_ORDER):
+            acc += (samples[i - 1 - j] - lpc_val) * coef[j]
+        var pred = (acc >> LPC_QUANT) + lpc_val
+        var err = _alac_sign_ext16(samples[i] - pred)
+        errs[i] = err
+        var e_rem = err
+        if e_rem > 0:
+            for j in range(LPC_ORDER):
+                if e_rem <= 0:
+                    break
+                var val_d = lpc_val - samples[i - LPC_ORDER + j]
+                var sgn = _alac_sign_only(val_d)
+                coef[LPC_ORDER - 1 - j] -= sgn
+                var mag = val_d * sgn
+                e_rem -= (mag >> LPC_QUANT) * (j + 1)
+        elif e_rem < 0:
+            for j in range(LPC_ORDER):
+                if e_rem >= 0:
+                    break
+                var val_d = lpc_val - samples[i - LPC_ORDER + j]
+                var sgn = _alac_sign_only(val_d)
+                coef[LPC_ORDER - 1 - j] += sgn
+                var mag = val_d * sgn
+                e_rem += (mag >> LPC_QUANT) * (j + 1)
+
+    # 3. Emit compressed ALAC SCE header + 4th-order LPC table + adaptive Golomb-Rice bitstream
+    var bw = _H264BitWriter(count * 2 + 32)
+    bw.write_bits(0, 3)            # ID_SCE (mono)
+    bw.write_bits(0, 4)            # element_instance_tag
+    bw.write_bits(0, 12)           # unused
+    bw.write_bit(1)                # has_size = 1
+    bw.write_bits(0, 2)            # extra_bits_bytes = 0
+    bw.write_bit(0)                # is_not_compressed = 0 (PREDICTIVE COMPRESSED!)
+    bw.write_bits(count, 32)       # output sample count
+    bw.write_bits(0, 4)            # prediction_type = 0 (adaptive FIR)
+    bw.write_bits(LPC_QUANT, 4)    # prediction_quantitization = 9
+    bw.write_bits(4, 3)            # ricemodifier = 4 (pb_local = (40*4)>>2 = 40)
+    bw.write_bits(LPC_ORDER, 5)    # predictor_coef_num = 4
+    for j in range(LPC_ORDER):
+        bw.write_bits(init_coef[j] & 0xFFFF, 16)
+
+    comptime PB_LOCAL: Int = 40
+    comptime KB_MAX: Int = 14
+    var history = 10 << 9  # initial_history(10) << 9
+    var sign_modifier = 0
+    var idx = 0
+    while idx < count:
+        var k = min(KB_MAX, _alac_lg3a(history >> 9))
+        var r = errs[idx]
+        var u = (r << 1) if r >= 0 else ((-r << 1) - 1)
+        var x = max(0, u - sign_modifier)
+        _alac_rice_write_val(bw, x, k, 16)
+        if u > 0xFFFF:
+            history = 0xFFFF
+        else:
+            history += u * PB_LOCAL - ((history * PB_LOCAL) >> 9)
+        sign_modifier = 0
+        idx += 1
+        if history < 128 and idx < count:
+            var run = 0
+            while idx + run < count and errs[idx + run] == 0 and run < 0xFFFF:
+                run += 1
+            var k_z = max(0, min(KB_MAX, 7 - _alac_bit_length(history) + ((history + 16) >> 6)))
+            _alac_rice_write_val(bw, run, k_z, 16)
+            idx += run
+            if run < 0xFFFF:
+                sign_modifier = 1
+            history = 0
+
+    bw.write_bits(7, 3)  # ID_END
+    bw.align_zero()
+    if len(bw.raw) >= count * 2 + 10:
+        return _encode_alac_escape_frame(pcm_i16, offset, count)
+    return bw.raw.copy()
+
+
+struct _BitReader(Movable):
+    var data: List[UInt8]
+    var bit_pos: Int
+
+    def __init__(out self, data: List[UInt8]):
+        self.data = data.copy()
+        self.bit_pos = 0
+
+    def read_bit(mut self) -> Int:
+        var bi = self.bit_pos >> 3
+        if bi >= len(self.data):
+            return 0
+        var shift = 7 - (self.bit_pos & 7)
+        self.bit_pos += 1
+        return (Int(self.data[bi]) >> shift) & 1
+
+    def read_bits(mut self, n: Int) -> Int:
+        var v = 0
+        for _ in range(n):
+            v = (v << 1) | self.read_bit()
+        return v
+
+
+def _alac_rice_read_val(mut br: _BitReader, k: Int, bps: Int) -> Int:
+    var q = 0
+    while q < 9 and br.read_bit() == 1:
+        q += 1
+    if q >= 9:
+        return br.read_bits(bps)
+    if k <= 0:
+        return q
+    var m = (1 << k) - 1
+    if k == 1:
+        return q * m
+    var extra = br.read_bits(k - 1)
+    if extra == 0:
+        return q * m
+    var rem = ((extra << 1) | br.read_bit()) - 1
+    return q * m + rem
+
+
+def decode_alac_frame(pkt: List[UInt8]) -> List[Int16]:
+    """Pure-Mojo Apple Lossless (`alac`) mono 16-bit frame decoder (supports both predictive LPC+Golomb-Rice and escape frames)."""
+    var out = List[Int16]()
+    if len(pkt) < 8:
+        return out^
+    var br = _BitReader(pkt)
+    var tag = br.read_bits(3)
+    if tag != 0:
+        return out^
+    _ = br.read_bits(4)   # element_instance_tag
+    _ = br.read_bits(12)  # unused
+    var has_size = br.read_bit()
+    _ = br.read_bits(2)   # extra_bits_bytes
+    var is_uncompressed = br.read_bit()
+    var count = br.read_bits(32) if has_size == 1 else 1024
+    if count <= 0 or count > 65536:
+        return out^
+    if is_uncompressed == 1:
+        for _ in range(count):
+            out.append(Int16(_alac_sign_ext16(br.read_bits(16))))
+        return out^
+
+    _ = br.read_bits(4)  # prediction_type
+    var lpc_quant = br.read_bits(4)
+    var rice_mod = br.read_bits(3)
+    var lpc_order = br.read_bits(5)
+    var coef = List[Int](capacity=max(1, lpc_order))
+    for _ in range(lpc_order):
+        coef.append(_alac_sign_ext16(br.read_bits(16)))
+
+    var pb_local = (40 * rice_mod) >> 2
+    comptime KB_MAX: Int = 14
+    var history = 10 << 9
+    var sign_modifier = 0
+    var errs = List[Int](length=count, fill=0)
+    var idx = 0
+    while idx < count:
+        var k = min(KB_MAX, _alac_lg3a(history >> 9))
+        var x = _alac_rice_read_val(br, k, 16)
+        var u = x + sign_modifier
+        var r = (u >> 1) if (u & 1) == 0 else -((u + 1) >> 1)
+        errs[idx] = _alac_sign_ext16(r)
+        if u > 0xFFFF:
+            history = 0xFFFF
+        else:
+            history += u * pb_local - ((history * pb_local) >> 9)
+        sign_modifier = 0
+        idx += 1
+        if history < 128 and idx < count:
+            var k_z = max(0, min(KB_MAX, 7 - _alac_bit_length(history) + ((history + 16) >> 6)))
+            var run = _alac_rice_read_val(br, k_z, 16)
+            for _ in range(min(run, count - idx)):
+                errs[idx] = 0
+                idx += 1
+            if run < 0xFFFF:
+                sign_modifier = 1
+            history = 0
+
+    var samples = List[Int](length=count, fill=0)
+    samples[0] = errs[0]
+    for i in range(1, min(lpc_order + 1, count)):
+        samples[i] = _alac_sign_ext16(samples[i - 1] + errs[i])
+    var den_half = 1 << (lpc_quant - 1) if lpc_quant > 0 else 0
+    for i in range(lpc_order + 1, count):
+        var lpc_val = samples[i - lpc_order - 1]
+        var acc = den_half
+        for j in range(lpc_order):
+            acc += (samples[i - 1 - j] - lpc_val) * coef[j]
+        var val = _alac_sign_ext16((acc >> lpc_quant) + lpc_val + errs[i])
+        samples[i] = val
+        var e_rem = errs[i]
+        if e_rem > 0:
+            for j in range(lpc_order):
+                if e_rem <= 0:
+                    break
+                var val_d = lpc_val - samples[i - lpc_order + j]
+                var sgn = _alac_sign_only(val_d)
+                coef[lpc_order - 1 - j] -= sgn
+                var mag = val_d * sgn
+                e_rem -= (mag >> lpc_quant) * (j + 1)
+        elif e_rem < 0:
+            for j in range(lpc_order):
+                if e_rem >= 0:
+                    break
+                var val_d = lpc_val - samples[i - lpc_order + j]
+                var sgn = _alac_sign_only(val_d)
+                coef[lpc_order - 1 - j] += sgn
+                var mag = val_d * sgn
+                e_rem += (mag >> lpc_quant) * (j + 1)
+
+    for i in range(count):
+        out.append(Int16(samples[i]))
+    return out^
+
+
+def _encode_alac_uncompressed_frame(pcm_i16: List[Int16], offset: Int, count: Int) -> List[UInt8]:
+    """Backwards-compatible entry routing to predictive 4th-order LPC + Golomb-Rice ALAC."""
+    return encode_alac_frame(pcm_i16, offset, count)
 
 
 def _append_be64(mut out: List[UInt8], v: Int):
@@ -3872,6 +4953,7 @@ def _build_avc1_moov_box(
     audio_chunk_counts: List[Int],
     audio_chunk_offsets: List[Int],
     use_co64: Bool,
+    is_fragmented_init: Bool = False,
 ) -> Tuple[List[UInt8], Int, Int]:
     """Builds a complete ISO BMFF `moov` box for H.264/AVC (`avc1`/`avcC` + BT.709 `colr` + `stss`)
     and optional `soun` ALAC track, supporting multi-chunk interleaved `stsc` + `stco`/`co64`.
@@ -4036,7 +5118,7 @@ def _build_avc1_moov_box(
     _end_box(out, vtrak)
 
     var a_table_off = -1
-    if has_audio and len(audio_packet_sizes) > 0:
+    if has_audio and (is_fragmented_init or len(audio_packet_sizes) > 0):
         var atrak = _begin_box(out, "trak")
         var atkhd = _begin_full_box(out, "tkhd", 0, 3)
         _append_be32(out, 0); _append_be32(out, 0)
@@ -4374,16 +5456,149 @@ def write_mp4_avc1_video(
 # ---------------------------------------------------------------------------
 
 
-struct Mp4StreamWriter(Movable):
-    """Constant-RAM streaming H.264/AVC (`avc1`) + ALAC (`soun`) ISO BMFF `.mp4` writer.
+def _build_fmp4_init_moov(
+    w: Int,
+    h: Int,
+    fps: Int,
+    sps: List[UInt8],
+    pps: List[UInt8],
+    has_audio: Bool,
+    audio_sample_rate: Int,
+) -> List[UInt8]:
+    """Builds an ISO BMFF fragmented fMP4 initialization `moov` box (empty sample tables + `mvex`/`trex`)."""
+    var empty_ints = List[Int]()
+    var base = _build_avc1_moov_box(
+        w, h, fps, sps, pps,
+        empty_ints, empty_ints, empty_ints, empty_ints,
+        has_audio, audio_sample_rate,
+        empty_ints, empty_ints, empty_ints, empty_ints,
+        False,
+        is_fragmented_init=True,
+    )
+    var moov = base[0].copy()
+    # Append `mvex` (`trex` for track 1 and optional track 2) inside `moov` and patch `moov` box size
+    var mvex = _begin_box(moov, "mvex")
+    var trex_v = _begin_full_box(moov, "trex", 0, 0)
+    _append_be32(moov, 1)           # track_ID = 1 (video)
+    _append_be32(moov, 1)           # default_sample_description_index
+    _append_be32(moov, 1000)        # default_sample_duration
+    _append_be32(moov, 0)           # default_sample_size
+    _append_be32(moov, 0x01010000)  # default_sample_flags (non-sync)
+    _end_box(moov, trex_v)
+    if has_audio:
+        var trex_a = _begin_full_box(moov, "trex", 0, 0)
+        _append_be32(moov, 2)           # track_ID = 2 (audio)
+        _append_be32(moov, 1)
+        _append_be32(moov, 1024)
+        _append_be32(moov, 0)
+        _append_be32(moov, 0x02000000)  # audio packets are sync
+        _end_box(moov, trex_a)
+    _end_box(moov, mvex)
+    _patch_be32(moov, 0, len(moov))
+    return moov^
 
-    Layout on disk: `ftyp` -> 64-bit extended `mdat` (flushed chunk-by-chunk as interleaved
-    `[video_chunk, audio_chunk]` pairs via POSIX `write`) -> `moov` (with multi-chunk `stsc`
-    and 64-bit `co64` chunk offsets). On `finish()`, the 64-bit `mdat` `largesize` header is
-    back-patched via `pwrite()`, `moov` is appended, and the file is `fsync`ed and closed.
+
+def _build_fmp4_fragment(
+    seq_num: Int,
+    video_base_dts: Int,
+    video_sizes: List[Int],
+    video_is_idr: List[Bool],
+    video_payload: List[UInt8],
+    audio_base_dts: Int,
+    audio_durations: List[Int],
+    audio_sizes: List[Int],
+    audio_payload: List[UInt8],
+) -> List[UInt8]:
+    """Builds one complete ISO BMFF fragmented movie fragment `[moof(mfhd + traf...), mdat]`."""
+    var moof = List[UInt8](capacity=256 + len(video_sizes) * 8 + len(audio_sizes) * 8)
+    var moof_box = _begin_box(moof, "moof")
+    var mfhd = _begin_full_box(moof, "mfhd", 0, 0)
+    _append_be32(moof, max(1, seq_num))
+    _end_box(moof, mfhd)
+
+    var v_data_off_patch = -1
+    var a_data_off_patch = -1
+    if len(video_sizes) > 0:
+        var vtraf = _begin_box(moof, "traf")
+        # tfhd: default-base-is-moof (0x020000) | default-sample-duration (0x000008) | default-sample-flags (0x000020)
+        var vtfhd = _begin_full_box(moof, "tfhd", 0, 0x020028)
+        _append_be32(moof, 1)           # track_ID = 1
+        _append_be32(moof, 1000)        # default_sample_duration
+        _append_be32(moof, 0x01010000)  # default_sample_flags
+        _end_box(moof, vtfhd)
+
+        var vtfdt = _begin_full_box(moof, "tfdt", 1, 0)
+        _append_be64(moof, video_base_dts)
+        _end_box(moof, vtfdt)
+
+        # trun: data-offset (0x000001) | sample-size (0x000200) | sample-flags (0x000400)
+        var vtrun = _begin_full_box(moof, "trun", 0, 0x000601)
+        _append_be32(moof, len(video_sizes))
+        v_data_off_patch = len(moof)
+        _append_be32(moof, 0)  # patched after moof closes
+        for i in range(len(video_sizes)):
+            _append_be32(moof, video_sizes[i])
+            var is_sync = video_is_idr[i] if i < len(video_is_idr) else False
+            _append_be32(moof, 0x02000000 if is_sync else 0x01010000)
+        _end_box(moof, vtrun)
+        _end_box(moof, vtraf)
+
+    if len(audio_sizes) > 0:
+        var atraf = _begin_box(moof, "traf")
+        var atfhd = _begin_full_box(moof, "tfhd", 0, 0x020000)
+        _append_be32(moof, 2)  # track_ID = 2
+        _end_box(moof, atfhd)
+
+        var atfdt = _begin_full_box(moof, "tfdt", 1, 0)
+        _append_be64(moof, audio_base_dts)
+        _end_box(moof, atfdt)
+
+        # trun: data-offset (0x000001) | sample-duration (0x000100) | sample-size (0x000200)
+        var atrun = _begin_full_box(moof, "trun", 0, 0x000301)
+        _append_be32(moof, len(audio_sizes))
+        a_data_off_patch = len(moof)
+        _append_be32(moof, 0)  # patched after moof closes
+        for i in range(len(audio_sizes)):
+            var dur = audio_durations[i] if i < len(audio_durations) else 1024
+            _append_be32(moof, dur)
+            _append_be32(moof, audio_sizes[i])
+        _end_box(moof, atrun)
+        _end_box(moof, atraf)
+
+    _end_box(moof, moof_box)
+    var moof_size = len(moof)
+    # `mdat` immediately follows `moof` with an 8-byte box header
+    if v_data_off_patch >= 0:
+        _patch_be32(moof, v_data_off_patch, moof_size + 8)
+    if a_data_off_patch >= 0:
+        _patch_be32(moof, a_data_off_patch, moof_size + 8 + len(video_payload))
+
+    var total_mdat = 8 + len(video_payload) + len(audio_payload)
+    var out = List[UInt8](capacity=moof_size + total_mdat)
+    for i in range(moof_size):
+        out.append(moof[i])
+    _append_be32(out, total_mdat)
+    _append_tag(out, "mdat")
+    for i in range(len(video_payload)):
+        out.append(video_payload[i])
+    for i in range(len(audio_payload)):
+        out.append(audio_payload[i])
+    return out^
+
+
+struct Mp4StreamWriter(Movable):
+    """Constant-RAM streaming H.264/AVC (`avc1`) + predictive ALAC (`soun`) ISO BMFF `.mp4` writer.
+
+    Supports three streaming layouts:
+      1. Classic tail-`moov` (`faststart=False, fragmented=False`): `ftyp` -> 64-bit `mdat` -> `moov` (`co64`).
+      2. Web Faststart (`faststart=True, fragmented=False`): streams `mdat` chunks to a temporary
+         sibling file and finalizes `ftyp` -> `moov` (shifted `co64`) -> `mdat` in O(64 KB) RAM.
+      3. Fragmented fMP4 (`fragmented=True`): streams `ftyp` -> init `moov` (`mvex`/`trex`) ->
+         incremental `[moof, mdat]` movie fragments directly to disk for live/DASH/HLS playback.
     """
 
     var path: String
+    var staging_path: String
     var fd: Int
     var width: Int
     var height: Int
@@ -4392,6 +5607,8 @@ struct Mp4StreamWriter(Movable):
     var qp: Int
     var audio_sample_rate: Int
     var chunk_frames: Int
+    var faststart: Bool
+    var fragmented: Bool
 
     var sps: List[UInt8]
     var pps: List[UInt8]
@@ -4401,15 +5618,23 @@ struct Mp4StreamWriter(Movable):
     var frame_count: Int
     var idr_count: Int
 
+    var ftyp_bytes: List[UInt8]
     var mdat_header_offset: Int
     var file_cursor: Int
     var chunks_flushed: Int
+    var fragments_written: Int
+    var frag_video_dts: Int
+    var frag_audio_dts: Int
 
     # O(chunk_frames) staging buffers cleared on every `flush_chunk()`
     var pending_video_bytes: List[UInt8]
     var pending_video_count: Int
+    var pending_video_sizes: List[Int]
+    var pending_video_is_idr: List[Bool]
     var pending_audio_bytes: List[UInt8]
     var pending_audio_count: Int
+    var pending_audio_durations: List[Int]
+    var pending_audio_sizes: List[Int]
     var audio_tail_pcm: List[Int16]
 
     # Compact per-sample / per-chunk metadata tables for final `moov`
@@ -4432,8 +5657,11 @@ struct Mp4StreamWriter(Movable):
         audio_sample_rate: Int = 44100,
         chunk_frames: Int = 15,
         qp: Int = 26,
+        faststart: Bool = False,
+        fragmented: Bool = False,
     ):
         self.path = path
+        self.staging_path = path + ".mdat.tmp"
         self.fd = -1
         self.width = width & (~1)
         self.height = height & (~1)
@@ -4442,6 +5670,8 @@ struct Mp4StreamWriter(Movable):
         self.qp = qp
         self.audio_sample_rate = audio_sample_rate
         self.chunk_frames = max(1, chunk_frames)
+        self.faststart = faststart and (not fragmented)
+        self.fragmented = fragmented
         self.sps = encode_h264_sps(self.width, self.height)
         self.pps = encode_h264_pps()
         self.prev_y = List[UInt8]()
@@ -4449,13 +5679,21 @@ struct Mp4StreamWriter(Movable):
         self.prev_cr = List[UInt8]()
         self.frame_count = 0
         self.idr_count = 0
+        self.ftyp_bytes = List[UInt8]()
         self.mdat_header_offset = 0
         self.file_cursor = 0
         self.chunks_flushed = 0
+        self.fragments_written = 0
+        self.frag_video_dts = 0
+        self.frag_audio_dts = 0
         self.pending_video_bytes = List[UInt8]()
         self.pending_video_count = 0
+        self.pending_video_sizes = List[Int]()
+        self.pending_video_is_idr = List[Bool]()
         self.pending_audio_bytes = List[UInt8]()
         self.pending_audio_count = 0
+        self.pending_audio_durations = List[Int]()
+        self.pending_audio_sizes = List[Int]()
         self.audio_tail_pcm = List[Int16]()
         self.video_sample_sizes = List[Int]()
         self.sync_samples = List[Int]()
@@ -4467,26 +5705,62 @@ struct Mp4StreamWriter(Movable):
         self.audio_chunk_offsets = List[Int]()
 
     def open(mut self) -> Bool:
-        """Opens the output `.mp4` and writes `ftyp` + 16-byte 64-bit extended `mdat` header."""
+        """Opens the output `.mp4` and writes `ftyp` + initial `mdat` (or init `moov` for fMP4)."""
         if self.path.byte_length() == 0 or self.width < 2 or self.height < 2:
             return False
         var par = parent_directory(self.path)
         if par.byte_length() > 0 and par != "." and par != "/":
             _ = make_dirs(par)
+
+        var ftyp_buf = List[UInt8](capacity=40)
+        var ftyp = _begin_box(ftyp_buf, "ftyp")
+        _append_tag(ftyp_buf, "isom")
+        _append_be32(ftyp_buf, 0x00000200)
+        _append_tag(ftyp_buf, "isom")
+        if self.fragmented:
+            _append_tag(ftyp_buf, "iso5")
+            _append_tag(ftyp_buf, "iso6")
+        else:
+            _append_tag(ftyp_buf, "iso2")
+        _append_tag(ftyp_buf, "avc1")
+        _append_tag(ftyp_buf, "mp41")
+        _end_box(ftyp_buf, ftyp)
+        self.ftyp_bytes = ftyp_buf.copy()
+
+        if self.fragmented:
+            self.fd = open_write(self.path)
+            if self.fd < 0:
+                return False
+            var init_moov = _build_fmp4_init_moov(
+                self.width, self.height, self.fps, self.sps, self.pps,
+                self.audio_sample_rate > 0, self.audio_sample_rate,
+            )
+            var hdr = List[UInt8](capacity=len(self.ftyp_bytes) + len(init_moov))
+            for i in range(len(self.ftyp_bytes)):
+                hdr.append(self.ftyp_bytes[i])
+            for i in range(len(init_moov)):
+                hdr.append(init_moov[i])
+            if not _write_fd_all(self.fd, hdr):
+                close_fd(self.fd)
+                self.fd = -1
+                return False
+            self.file_cursor = len(hdr)
+            return True
+
+        if self.faststart:
+            # Stream raw mdat payload to sibling temp file; final `ftyp + moov + mdat` assembled on finish()
+            self.fd = open_write(self.staging_path)
+            if self.fd < 0:
+                return False
+            self.mdat_header_offset = len(self.ftyp_bytes)
+            # Track relative offsets from start of `mdat` payload (0-based in staging file)
+            self.file_cursor = 0
+            return True
+
         self.fd = open_write(self.path)
         if self.fd < 0:
             return False
-
-        var hdr = List[UInt8](capacity=64)
-        var ftyp = _begin_box(hdr, "ftyp")
-        _append_tag(hdr, "isom")
-        _append_be32(hdr, 0x00000200)
-        _append_tag(hdr, "isom")
-        _append_tag(hdr, "iso2")
-        _append_tag(hdr, "avc1")
-        _append_tag(hdr, "mp41")
-        _end_box(hdr, ftyp)
-
+        var hdr = self.ftyp_bytes.copy()
         self.mdat_header_offset = len(hdr)
         # 64-bit extended `mdat` box: size=1, tag='mdat', largesize=0 (patched on finish)
         _append_be32(hdr, 1)
@@ -4501,7 +5775,7 @@ struct Mp4StreamWriter(Movable):
         return True
 
     def push_audio_pcm(mut self, pcm_i16: List[Int16]) -> Bool:
-        """Buffers mono 16-bit PCM and encodes complete 1024-sample ALAC packets into the current chunk."""
+        """Buffers mono 16-bit PCM and encodes complete 1024-sample predictive ALAC packets."""
         if self.fd < 0 or self.audio_sample_rate <= 0:
             return False
         for i in range(len(pcm_i16)):
@@ -4509,9 +5783,11 @@ struct Mp4StreamWriter(Movable):
         var off = 0
         var total = len(self.audio_tail_pcm)
         while total - off >= 1024:
-            var pkt = _encode_alac_uncompressed_frame(self.audio_tail_pcm, off, 1024)
+            var pkt = encode_alac_frame(self.audio_tail_pcm, off, 1024)
             self.audio_sample_counts.append(1024)
             self.audio_packet_sizes.append(len(pkt))
+            self.pending_audio_durations.append(1024)
+            self.pending_audio_sizes.append(len(pkt))
             for j in range(len(pkt)):
                 self.pending_audio_bytes.append(pkt[j])
             self.pending_audio_count += 1
@@ -4531,6 +5807,8 @@ struct Mp4StreamWriter(Movable):
         if is_idr:
             self.sync_samples.append(self.frame_count)
         self.video_sample_sizes.append(len(sample))
+        self.pending_video_sizes.append(len(sample))
+        self.pending_video_is_idr.append(is_idr)
         for i in range(len(sample)):
             self.pending_video_bytes.append(sample[i])
         self.pending_video_count += 1
@@ -4568,18 +5846,52 @@ struct Mp4StreamWriter(Movable):
         return self.push_encoded_video_sample(sample, is_idr)
 
     def flush_chunk(mut self, drain_audio_tail: Bool = False) -> Bool:
-        """Flushes buffered video and audio chunks interleaved (`[video_chunk, audio_chunk]`) to disk."""
+        """Flushes buffered video and audio chunks interleaved (`[video_chunk, audio_chunk]` or `[moof, mdat]`)."""
         if self.fd < 0:
             return False
         if drain_audio_tail and len(self.audio_tail_pcm) > 0:
             var rem_cnt = len(self.audio_tail_pcm)
-            var pkt = _encode_alac_uncompressed_frame(self.audio_tail_pcm, 0, rem_cnt)
+            var pkt = encode_alac_frame(self.audio_tail_pcm, 0, rem_cnt)
             self.audio_sample_counts.append(rem_cnt)
             self.audio_packet_sizes.append(len(pkt))
+            self.pending_audio_durations.append(rem_cnt)
+            self.pending_audio_sizes.append(len(pkt))
             for j in range(len(pkt)):
                 self.pending_audio_bytes.append(pkt[j])
             self.pending_audio_count += 1
             self.audio_tail_pcm.clear()
+
+        if self.fragmented:
+            if self.pending_video_count == 0 and self.pending_audio_count == 0:
+                return True
+            self.fragments_written += 1
+            var frag = _build_fmp4_fragment(
+                self.fragments_written,
+                self.frag_video_dts,
+                self.pending_video_sizes,
+                self.pending_video_is_idr,
+                self.pending_video_bytes,
+                self.frag_audio_dts,
+                self.pending_audio_durations,
+                self.pending_audio_sizes,
+                self.pending_audio_bytes,
+            )
+            if not _write_fd_all(self.fd, frag):
+                return False
+            self.file_cursor += len(frag)
+            self.frag_video_dts += self.pending_video_count * 1000
+            for i in range(len(self.pending_audio_durations)):
+                self.frag_audio_dts += self.pending_audio_durations[i]
+            self.pending_video_bytes.clear()
+            self.pending_video_sizes.clear()
+            self.pending_video_is_idr.clear()
+            self.pending_video_count = 0
+            self.pending_audio_bytes.clear()
+            self.pending_audio_durations.clear()
+            self.pending_audio_sizes.clear()
+            self.pending_audio_count = 0
+            self.chunks_flushed += 1
+            return True
 
         var did_flush = False
         if self.pending_video_count > 0:
@@ -4589,6 +5901,8 @@ struct Mp4StreamWriter(Movable):
                 return False
             self.file_cursor += len(self.pending_video_bytes)
             self.pending_video_bytes.clear()
+            self.pending_video_sizes.clear()
+            self.pending_video_is_idr.clear()
             self.pending_video_count = 0
             did_flush = True
 
@@ -4599,6 +5913,8 @@ struct Mp4StreamWriter(Movable):
                 return False
             self.file_cursor += len(self.pending_audio_bytes)
             self.pending_audio_bytes.clear()
+            self.pending_audio_durations.clear()
+            self.pending_audio_sizes.clear()
             self.pending_audio_count = 0
             did_flush = True
 
@@ -4610,9 +5926,11 @@ struct Mp4StreamWriter(Movable):
         if self.fd >= 0:
             close_fd(self.fd)
             self.fd = -1
+        if self.faststart and self.staging_path.byte_length() > 0:
+            _ = remove_file(self.staging_path)
 
     def finish(mut self) -> Tuple[Bool, Int]:
-        """Flushes remaining data, patches 64-bit `mdat` size, appends `moov` with `co64`, and fsyncs."""
+        """Flushes remaining data, writes final `moov` (faststart `moov`-before-`mdat`, tail `moov`, or fMP4), and fsyncs."""
         if self.fd < 0:
             return (False, 0)
         if not self.flush_chunk(True):
@@ -4622,6 +5940,101 @@ struct Mp4StreamWriter(Movable):
             self.abort()
             return (False, 0)
 
+        if self.fragmented:
+            _ = external_call["fsync", Int32](Int32(self.fd))
+            close_fd(self.fd)
+            self.fd = -1
+            var par = parent_directory(self.path)
+            if par.byte_length() > 0:
+                _ = fsync_path(par, True)
+            return (True, self.file_cursor)
+
+        var has_audio = len(self.audio_packet_sizes) > 0 and self.audio_sample_rate > 0
+        if self.faststart:
+            # Close staging payload file, measure `moov`, shift chunk offsets by `ftyp + moov + 16`, stream to final file
+            close_fd(self.fd)
+            self.fd = -1
+            var payload_bytes = self.file_cursor
+            var moov_probe = _build_avc1_moov_box(
+                self.width, self.height, self.fps, self.sps, self.pps,
+                self.video_sample_sizes, self.sync_samples,
+                self.video_chunk_counts, self.video_chunk_offsets,
+                has_audio, self.audio_sample_rate,
+                self.audio_sample_counts, self.audio_packet_sizes,
+                self.audio_chunk_counts, self.audio_chunk_offsets,
+                True,
+            )
+            var moov_size = len(moov_probe[0])
+            var mdat_payload_base = len(self.ftyp_bytes) + moov_size + 16
+            var shifted_v = List[Int](capacity=len(self.video_chunk_offsets))
+            for i in range(len(self.video_chunk_offsets)):
+                shifted_v.append(self.video_chunk_offsets[i] + mdat_payload_base)
+            var shifted_a = List[Int](capacity=len(self.audio_chunk_offsets))
+            for i in range(len(self.audio_chunk_offsets)):
+                shifted_a.append(self.audio_chunk_offsets[i] + mdat_payload_base)
+            var moov_final = _build_avc1_moov_box(
+                self.width, self.height, self.fps, self.sps, self.pps,
+                self.video_sample_sizes, self.sync_samples,
+                self.video_chunk_counts, shifted_v,
+                has_audio, self.audio_sample_rate,
+                self.audio_sample_counts, self.audio_packet_sizes,
+                self.audio_chunk_counts, shifted_a,
+                True,
+            )
+            var moov_bytes = moov_final[0].copy()
+
+            var out_fd = open_write(self.path)
+            if out_fd < 0:
+                _ = remove_file(self.staging_path)
+                return (False, 0)
+            var head = List[UInt8](capacity=len(self.ftyp_bytes) + len(moov_bytes) + 16)
+            for i in range(len(self.ftyp_bytes)):
+                head.append(self.ftyp_bytes[i])
+            for i in range(len(moov_bytes)):
+                head.append(moov_bytes[i])
+            _append_be32(head, 1)
+            _append_tag(head, "mdat")
+            _append_be64(head, 16 + payload_bytes)
+            if not _write_fd_all(out_fd, head):
+                close_fd(out_fd)
+                _ = remove_file(self.staging_path)
+                return (False, 0)
+
+            var in_fd = open_read(self.staging_path)
+            if in_fd < 0:
+                close_fd(out_fd)
+                _ = remove_file(self.staging_path)
+                return (False, 0)
+            var copy_buf = List[UInt8](length=65536, fill=UInt8(0))
+            var copied = 0
+            while True:
+                var nr = Int(
+                    external_call["read", Int64](
+                        Int32(in_fd), copy_buf.unsafe_ptr(), Int64(65536)
+                    )
+                )
+                if nr <= 0:
+                    break
+                var chunk = List[UInt8](capacity=nr)
+                for i in range(nr):
+                    chunk.append(copy_buf[i])
+                if not _write_fd_all(out_fd, chunk):
+                    close_fd(in_fd)
+                    close_fd(out_fd)
+                    _ = remove_file(self.staging_path)
+                    return (False, 0)
+                copied += nr
+            close_fd(in_fd)
+            _ = remove_file(self.staging_path)
+            _ = external_call["fsync", Int32](Int32(out_fd))
+            close_fd(out_fd)
+            var par = parent_directory(self.path)
+            if par.byte_length() > 0:
+                _ = fsync_path(par, True)
+            var total_out = len(head) + copied
+            self.file_cursor = total_out
+            return (True, total_out)
+
         # Back-patch 64-bit `mdat` largesize (`file_cursor - mdat_header_offset`)
         var mdat_total_size = self.file_cursor - self.mdat_header_offset
         var size_patch = List[UInt8](capacity=8)
@@ -4630,7 +6043,6 @@ struct Mp4StreamWriter(Movable):
             self.abort()
             return (False, 0)
 
-        var has_audio = len(self.audio_packet_sizes) > 0 and self.audio_sample_rate > 0
         var moov_res = _build_avc1_moov_box(
             self.width,
             self.height,
@@ -4675,13 +6087,15 @@ def write_mp4_avc1_streaming(
     chunk_frames: Int = 15,
     keyframe_interval: Int = 30,
     qp: Int = 26,
+    faststart: Bool = False,
+    fragmented: Bool = False,
 ) -> Tuple[Bool, Int]:
-    """Streams ARGB video frames and interleaved ALAC audio chunks directly to disk with O(chunk) RAM."""
+    """Streams ARGB video frames and interleaved predictive ALAC audio chunks directly to disk with O(chunk) RAM."""
     var n = len(frames)
     if n == 0 or width < 2 or height < 2:
         return (False, 0)
     var writer = Mp4StreamWriter(
-        path, width, height, fps, keyframe_interval, audio_sample_rate, chunk_frames, qp
+        path, width, height, fps, keyframe_interval, audio_sample_rate, chunk_frames, qp, faststart, fragmented
     )
     if not writer.open():
         return (False, 0)

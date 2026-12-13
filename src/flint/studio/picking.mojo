@@ -478,6 +478,7 @@ struct PickReadbackSlot(Copyable, Movable):
     var ortho_half_height: Float32
     var jitter_clip_x: Float32
     var jitter_clip_y: Float32
+    var pane_id: Int
     var instance_to_entity: List[Int]
     var instance_to_entity_bits: List[UInt64]
 
@@ -500,6 +501,7 @@ struct PickReadbackSlot(Copyable, Movable):
         self.ortho_half_height = Float32(6.0)
         self.jitter_clip_x = Float32(0.0)
         self.jitter_clip_y = Float32(0.0)
+        self.pane_id = 0
         self.instance_to_entity = List[Int]()
         self.instance_to_entity_bits = List[UInt64]()
 
@@ -522,6 +524,7 @@ struct PickReadbackSlot(Copyable, Movable):
         self.ortho_half_height = copy.ortho_half_height
         self.jitter_clip_x = copy.jitter_clip_x
         self.jitter_clip_y = copy.jitter_clip_y
+        self.pane_id = copy.pane_id
         self.instance_to_entity = copy.instance_to_entity.copy()
         self.instance_to_entity_bits = copy.instance_to_entity_bits.copy()
 
@@ -565,6 +568,22 @@ struct VisBufferGpuPicker(Movable):
     var box_fence: UInt64
     var box_active_request_id: UInt64
     var box_inst_to_ent: List[Int]
+    # Parameterized pane target binding (0 = default primary renderer VisBuffer/Depth & output dims)
+    var target_pane_w: Int
+    var target_pane_h: Int
+    var target_render_w: Int
+    var target_render_h: Int
+    var target_vis_image: Int
+    var target_depth_image: Int
+    var target_desc_set: Int
+    var has_pane_camera: Bool
+    var pane_cam_pos: Vec3
+    var pane_cam_fwd: Vec3
+    var pane_cam_right: Vec3
+    var pane_cam_up: Vec3
+    var pane_fov_y_deg: Float32
+    var pane_near_z: Float32
+    var last_dispatched_pane_id: Int
     var total_submitted: Int
     var total_harvested: Int
 
@@ -605,8 +624,62 @@ struct VisBufferGpuPicker(Movable):
         self.box_fence = 0
         self.box_active_request_id = 0
         self.box_inst_to_ent = List[Int]()
+        self.target_pane_w = 0
+        self.target_pane_h = 0
+        self.target_render_w = 0
+        self.target_render_h = 0
+        self.target_vis_image = 0
+        self.target_depth_image = 0
+        self.target_desc_set = 0
+        self.has_pane_camera = False
+        self.pane_cam_pos = Vec3()
+        self.pane_cam_fwd = Vec3(0.0, 0.0, -1.0)
+        self.pane_cam_right = Vec3(1.0, 0.0, 0.0)
+        self.pane_cam_up = Vec3(0.0, 1.0, 0.0)
+        self.pane_fov_y_deg = Float32(55.0)
+        self.pane_near_z = Float32(0.15)
+        self.last_dispatched_pane_id = 0
         self.total_submitted = 0
         self.total_harvested = 0
+
+    def configure_pane_target(
+        mut self,
+        pane_id: Int,
+        pane_w: Int,
+        pane_h: Int,
+        render_w: Int = 0,
+        render_h: Int = 0,
+        vis_image: Int = 0,
+        depth_image: Int = 0,
+        desc_set: Int = 0,
+    ):
+        """Parameterizes this picker over a specific pane's VisBuffer/Depth images and dimensions."""
+        self.queued_pane_id = pane_id
+        self.target_pane_w = max(0, pane_w)
+        self.target_pane_h = max(0, pane_h)
+        self.target_render_w = max(0, render_w)
+        self.target_render_h = max(0, render_h)
+        self.target_vis_image = vis_image
+        self.target_depth_image = depth_image
+        self.target_desc_set = desc_set
+
+    def configure_pane_camera(
+        mut self,
+        cam_pos: Vec3,
+        cam_fwd: Vec3,
+        cam_right: Vec3,
+        cam_up: Vec3,
+        fov_y_deg: Float32,
+        near_z: Float32,
+    ):
+        """Binds the pane-specific camera basis used when unprojecting Reverse-Z pick depth."""
+        self.has_pane_camera = True
+        self.pane_cam_pos = cam_pos
+        self.pane_cam_fwd = cam_fwd
+        self.pane_cam_right = cam_right
+        self.pane_cam_up = cam_up
+        self.pane_fov_y_deg = fov_y_deg
+        self.pane_near_z = near_z
 
     def shutdown(mut self, mut ren: FlintAaaVulkanRenderer):
         var any_pending = self.box_pending
@@ -805,13 +878,19 @@ struct VisBufferGpuPicker(Movable):
                 _ = self._harvest_box_slot()
             else:
                 return False
+        var eff_vis_img = self.target_vis_image if self.target_vis_image != 0 else ren.vis_img.image
+        var eff_ren_w = self.target_render_w if self.target_render_w > 0 else ren.render_w
+        var eff_ren_h = self.target_render_h if self.target_render_h > 0 else ren.render_h
+        var eff_out_w = self.target_pane_w if self.target_pane_w > 0 else max(1, ren.output_w)
+        var eff_out_h = self.target_pane_h if self.target_pane_h > 0 else max(1, ren.output_h)
+        var eff_desc = self.target_desc_set if self.target_desc_set != 0 else ren.desc_set
         if (
             not self.has_pending_box_pick
             or not ren.active
-            or ren.render_w <= 0
-            or ren.render_h <= 0
-            or ren.vis_img.image == 0
-            or ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY
+            or eff_ren_w <= 0
+            or eff_ren_h <= 0
+            or eff_vis_img == 0
+            or (self.target_vis_image == 0 and ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY)
         ):
             return False
         comptime BOX_SCRATCH_WORD_OFF: Int = 1024
@@ -855,11 +934,11 @@ struct VisBufferGpuPicker(Movable):
                 put32(self.box_zero_buf.cpu_address + i * 4, UInt32(0))
             self.box_buf_capacity_slots = alloc_slots
 
-        var nr = self.queued_box_rect.normalized(max(1, ren.output_w), max(1, ren.output_h))
-        var rx0 = max(0, min(ren.render_w - 1, (nr.x0 * ren.render_w) // max(1, ren.output_w)))
-        var ry0 = max(0, min(ren.render_h - 1, (nr.y0 * ren.render_h) // max(1, ren.output_h)))
-        var rx1 = max(rx0, min(ren.render_w - 1, (nr.x1 * ren.render_w) // max(1, ren.output_w)))
-        var ry1 = max(ry0, min(ren.render_h - 1, (nr.y1 * ren.render_h) // max(1, ren.output_h)))
+        var nr = self.queued_box_rect.normalized(max(1, eff_out_w), max(1, eff_out_h))
+        var rx0 = max(0, min(eff_ren_w - 1, (nr.x0 * eff_ren_w) // max(1, eff_out_w)))
+        var ry0 = max(0, min(eff_ren_h - 1, (nr.y0 * eff_ren_h) // max(1, eff_out_h)))
+        var rx1 = max(rx0, min(eff_ren_w - 1, (nr.x1 * eff_ren_w) // max(1, eff_out_w)))
+        var ry1 = max(ry0, min(eff_ren_h - 1, (nr.y1 * eff_ren_h) // max(1, eff_out_h)))
         var bw = max(1, rx1 - rx0 + 1)
         var bh = max(1, ry1 - ry0 + 1)
 
@@ -874,7 +953,7 @@ struct VisBufferGpuPicker(Movable):
         push[3] = UInt32(bh)
         push[4] = UInt32(BOX_SCRATCH_WORD_OFF)
         push[5] = UInt32(active_slots)
-        ren.vk.dispatch_aaa(self.box_cmd_idx, self.box_pipeline, ren.pipe_layout, ren.desc_set, push, (bw + 7) // 8, (bh + 7) // 8)
+        ren.vk.dispatch_aaa(self.box_cmd_idx, self.box_pipeline, ren.pipe_layout, eff_desc, push, (bw + 7) // 8, (bh + 7) // 8)
         ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
         ren.vk.copy_buffer(self.box_cmd_idx, ren.buf_post_scratch, BOX_SCRATCH_WORD_OFF * 4, self.box_rb_buf, 0, active_slots * 4)
         ren.vk.memory_barrier2(self.box_cmd_idx, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
@@ -909,15 +988,22 @@ struct VisBufferGpuPicker(Movable):
         var box_dispatched = False
         if self.has_pending_box_pick:
             box_dispatched = self.dispatch_pending_box_pick(ren, instance_to_entity)
+        var eff_vis_img = self.target_vis_image if self.target_vis_image != 0 else ren.vis_img.image
+        var eff_depth_img = self.target_depth_image if self.target_depth_image != 0 else ren.depth_img.image
+        var eff_ren_w = self.target_render_w if self.target_render_w > 0 else ren.render_w
+        var eff_ren_h = self.target_render_h if self.target_render_h > 0 else ren.render_h
+        var eff_out_w = self.target_pane_w if self.target_pane_w > 0 else max(1, ren.output_w)
+        var eff_out_h = self.target_pane_h if self.target_pane_h > 0 else max(1, ren.output_h)
+        var eff_desc = self.target_desc_set if self.target_desc_set != 0 else ren.desc_set
         if (
             not self.has_pending_pick
             or not ren.active
-            or ren.render_w <= 0
-            or ren.render_h <= 0
-            or ren.vis_img.image == 0
-            or ren.depth_img.image == 0
-            or ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY
-            or ren.depth_img.layout != LAYOUT_SHADER_READ_ONLY
+            or eff_ren_w <= 0
+            or eff_ren_h <= 0
+            or eff_vis_img == 0
+            or eff_depth_img == 0
+            or (self.target_vis_image == 0 and ren.vis_img.layout != LAYOUT_SHADER_READ_ONLY)
+            or (self.target_depth_image == 0 and ren.depth_img.layout != LAYOUT_SHADER_READ_ONLY)
         ):
             return box_dispatched
 
@@ -944,8 +1030,8 @@ struct VisBufferGpuPicker(Movable):
             if self.rb_buf.cpu_address == 0:
                 return False
 
-        var rx = max(0, min(ren.render_w - 1, (self.queued_px * ren.render_w) // max(1, ren.output_w)))
-        var ry = max(0, min(ren.render_h - 1, (self.queued_py * ren.render_h) // max(1, ren.output_h)))
+        var rx = max(0, min(eff_ren_w - 1, (self.queued_px * eff_ren_w) // max(1, eff_out_w)))
+        var ry = max(0, min(eff_ren_h - 1, (self.queued_py * eff_ren_h) // max(1, eff_out_h)))
         var scratch_word_off = 512 + slot * 4
         var rb_byte_off = slot * 16
         var cmd_idx = self.cmd_base + slot
@@ -958,7 +1044,7 @@ struct VisBufferGpuPicker(Movable):
         push[1] = UInt32(ry)
         push[2] = UInt32(scratch_word_off)
 
-        ren.vk.dispatch_aaa(cmd_idx, self.pipeline, ren.pipe_layout, ren.desc_set, push, 1, 1)
+        ren.vk.dispatch_aaa(cmd_idx, self.pipeline, ren.pipe_layout, eff_desc, push, 1, 1)
         ren.vk.memory_barrier2(cmd_idx, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
         ren.vk.copy_buffer(cmd_idx, ren.buf_post_scratch, scratch_word_off * 4, self.rb_buf, rb_byte_off, 12)
         ren.vk.memory_barrier2(cmd_idx, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
@@ -974,7 +1060,7 @@ struct VisBufferGpuPicker(Movable):
 
         var jx_clip = Float32(0.0)
         var jy_clip = Float32(0.0)
-        if ren.buf_globals.cpu_address != 0:
+        if ren.buf_globals.cpu_address != 0 and self.queued_pane_id == 0:
             jx_clip = get_float(ren.buf_globals.cpu_address + 101 * 4)
             jy_clip = get_float(ren.buf_globals.cpu_address + 102 * 4)
 
@@ -984,21 +1070,23 @@ struct VisBufferGpuPicker(Movable):
         s.request_id = self.queued_request_id
         s.rx = rx
         s.ry = ry
-        s.render_w = ren.render_w
-        s.render_h = ren.render_h
-        s.cam_pos = ren.cam_pos
-        s.cam_fwd = ren.cam_fwd
-        s.cam_right = ren.cam_right
-        s.cam_up = ren.cam_up
-        s.fov_y_deg = ren.fov_y_deg
-        s.near_z = ren.near_z
+        s.render_w = eff_ren_w
+        s.render_h = eff_ren_h
+        s.cam_pos = self.pane_cam_pos if self.has_pane_camera else ren.cam_pos
+        s.cam_fwd = self.pane_cam_fwd if self.has_pane_camera else ren.cam_fwd
+        s.cam_right = self.pane_cam_right if self.has_pane_camera else ren.cam_right
+        s.cam_up = self.pane_cam_up if self.has_pane_camera else ren.cam_up
+        s.fov_y_deg = self.pane_fov_y_deg if self.has_pane_camera else ren.fov_y_deg
+        s.near_z = self.pane_near_z if self.has_pane_camera else ren.near_z
         s.far_z = self.queued_far_z
         s.is_ortho = self.queued_is_ortho
         s.ortho_half_height = self.queued_ortho_half_height
         s.jitter_clip_x = jx_clip
         s.jitter_clip_y = jy_clip
+        s.pane_id = self.queued_pane_id
         s.instance_to_entity = instance_to_entity.copy()
         s.instance_to_entity_bits = instance_to_entity_bits.copy()
+        self.last_dispatched_pane_id = self.queued_pane_id
 
         self.has_pending_pick = False
         self.queued_inst_to_ent.clear()

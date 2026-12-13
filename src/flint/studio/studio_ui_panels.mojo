@@ -1066,6 +1066,34 @@ def _emit_status_bar(mut studio: FlintStudioState, sw: Float32, sh: Float32):
     x += studio.ui_ctx._measure_text(left, fs) + Float32(24.0)
     studio.ui_ctx._draw_text(mid, x, ty, fs, th.text_secondary)
     x += studio.ui_ctx._measure_text(mid, fs) + Float32(24.0)
+    var coop_txt = (
+        "Co-op :"
+        + String(studio.coop_transport.local_port)
+        + " ("
+        + String(len(studio.coop_transport.peers))
+        + " peers)"
+        if studio.coop_transport.bound
+        else String("Co-op Off")
+    )
+    var coop_col = th.status_ok if studio.coop_transport.bound else th.text_muted
+    var coop_w = studio.ui_ctx._measure_text(coop_txt, fs)
+    studio.ui_ctx._draw_text(coop_txt, x, ty, fs, coop_col)
+    var blocked = studio.ui_ctx.modal_depth > 0 or studio.ui_ctx.had_modal_prev_frame or studio.confirm_modal_open
+    if (
+        not blocked
+        and studio.ui_ctx.mouse_pressed_l
+        and studio.ui_ctx.mouse_y >= y
+        and studio.ui_ctx.mouse_x >= x - Float32(4.0)
+        and studio.ui_ctx.mouse_x <= x + coop_w + Float32(6.0)
+    ):
+        if not studio.coop_transport.bound:
+            if studio.start_coop_udp(0, loopback_only=True):
+                studio.push_toast(
+                    "Co-op UDP listening on :" + String(studio.coop_transport.local_port), 0, 2.2
+                )
+        else:
+            studio.share_modal_open = True
+    x += coop_w + Float32(20.0)
     var last = String("Console (F1 for shortcuts)")
     var last_col = th.text_muted
     if len(studio.console_log) > 0:
@@ -1077,7 +1105,6 @@ def _emit_status_bar(mut studio: FlintStudioState, sw: Float32, sh: Float32):
     var lw = studio.ui_ctx._measure_text(last, fs)
     var lx = max(x, sw - lw - Float32(12.0))
     studio.ui_ctx._draw_text(last, lx, ty, fs, last_col)
-    var blocked = studio.ui_ctx.modal_depth > 0 or studio.ui_ctx.had_modal_prev_frame or studio.confirm_modal_open
     if (
         not blocked
         and studio.ui_ctx.mouse_pressed_l
@@ -1090,7 +1117,7 @@ def _emit_status_bar(mut studio: FlintStudioState, sw: Float32, sh: Float32):
 def _emit_studio_modals(mut studio: FlintStudioState):
     """File (Open / Save As), Share & Procedural Hub, Console, Keyboard shortcuts and first-run Welcome dialogs."""
     if studio.share_modal_open and not studio.confirm_modal_open:
-        if studio.ui_ctx.begin_modal("share_hub_modal", "Share & Supertools Hub", Float32(520.0), Float32(310.0), studio.share_modal_open):
+        if studio.ui_ctx.begin_modal("share_hub_modal", "Share & Supertools Hub", Float32(520.0), Float32(348.0), studio.share_modal_open):
             studio.ui_ctx.label("Export playable <flint-stage> embeds, GIF turntables & procedural worlds:", studio.studio_theme.text_secondary)
             studio.ui_ctx.begin_box("share_hub_row1", FlexStyle.row(gap=8.0, pad=2.0))
             if studio.ui_ctx.button("share_gif_btn", "Capture Turntable GIF", 156.0, 26.0):
@@ -1107,6 +1134,21 @@ def _emit_studio_modals(mut studio: FlintStudioState):
                 _ = studio.execute_palette_command(PAL_CMD_BIOME_SCATTER)
             if studio.ui_ctx.button("share_pbr_btn", "Fit Photo -> PBR", 156.0, 26.0):
                 _ = studio.execute_palette_command(PAL_CMD_FIT_MATERIAL_PHOTO)
+            studio.ui_ctx.end_box()
+            studio.ui_ctx.begin_box("share_hub_coop_row", FlexStyle.row(gap=8.0, pad=2.0))
+            if studio.ui_ctx.button("share_coop_host_btn", "Host Co-op UDP", 156.0, 26.0):
+                if studio.start_coop_udp(7777, loopback_only=False):
+                    studio.push_toast(
+                        "Co-op UDP host bound on :" + String(studio.coop_transport.local_port), 0, 2.5
+                    )
+            if studio.ui_ctx.button("share_coop_join_btn", "Join 127.0.0.1:7777", 156.0, 26.0):
+                if not studio.coop_transport.bound:
+                    _ = studio.start_coop_udp(0, loopback_only=True)
+                studio.connect_coop_peer_ipv4(127, 0, 0, 1, 7777)
+                studio.push_toast("Co-op peer 127.0.0.1:7777 connected", 0, 2.5)
+            if studio.ui_ctx.button("share_coop_undo_btn", "Local Peer Undo", 156.0, 26.0):
+                if studio.selective_undo_local_peer():
+                    studio.push_toast("Reverted newest local co-op edit", 0, 2.0)
             studio.ui_ctx.end_box()
             var lut_info = "Stylized Post LUT: " + studio.stylized_lookdev.lut_preset + " (flags=" + String(Int(studio.stylized_lookdev.flags)) + ")"
             studio.ui_ctx.label(lut_info, studio.studio_theme.accent_primary)
@@ -1633,32 +1675,62 @@ def emit_studio_ui_draw_list(
         if has_live_rg and ren_prof_opt:
             ref rg = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0].render_graph
             prof.sync_render_graph_snapshot(rg.resources, rg.passes, rg.barriers, live_alias)
-        if cpu_ms_live > Float32(0.0):
-            # Populate CPU flamegraph from real measured per-stage EngineApp timings (zero hardcoded ratios!)
-            var stage_labels = List[String](capacity=7)
-            stage_labels.append("Stage.First")
-            stage_labels.append("Stage.PreUpdate")
-            stage_labels.append("Stage.FixedUpdate")
-            stage_labels.append("Stage.Update")
-            stage_labels.append("Stage.PostUpdate")
-            stage_labels.append("Stage.Last")
-            stage_labels.append("Studio.UiEmit")
-            var znames = List[String](capacity=7)
-            var zevs = List[DisplayEvent](capacity=7)
-            var cursor_ms = Float32(0.0)
-            var stage_ids: Array[Int, 6] = [1, 2, 3, 4, 5, 6]
-            for si in range(6):
-                var dur = max(Float32(0.0), studio.app.last_stage_ms[stage_ids[si]])
-                if dur > Float32(0.0005):
-                    var zid = len(znames)
-                    znames.append(stage_labels[si])
-                    zevs.append(DisplayEvent(zid, 0, 0, cursor_ms, cursor_ms + dur))
-                    cursor_ms += dur
-            var rem_ms = max(Float32(0.0), cpu_ms_live - cursor_ms)
-            if rem_ms > Float32(0.0005) or len(zevs) == 0:
-                var ui_zid = len(znames)
-                znames.append("Studio.UiEmit")
-                zevs.append(DisplayEvent(ui_zid, 0, 0, cursor_ms, max(cursor_ms + Float32(0.01), cpu_ms_live)))
+        if cpu_ms_live > Float32(0.0) or len(studio.app.profiler.display) > 0 or len(studio.app.profiler.gpu_spans) > 0:
+            # Stream real multi-lane `ProfileTimeline` worker/system/GPU spans into `ProfilerPanelState`!
+            var znames = List[String]()
+            var zevs = List[DisplayEvent]()
+            var max_lane = 0
+            ref tl = studio.app.profiler
+            if len(tl.display) > 0:
+                for zi in range(len(tl.zone_text)):
+                    znames.append(tl.zone_text[zi])
+                for ci in range(len(tl.custom_zone_names)):
+                    znames.append(tl.custom_zone_names[ci])
+                for ei in range(len(tl.display)):
+                    ref ev = tl.display[ei]
+                    if ev.lane > max_lane:
+                        max_lane = ev.lane
+                    zevs.append(ev.copy())
+            else:
+                var stage_labels = List[String](capacity=7)
+                stage_labels.append("Stage.First")
+                stage_labels.append("Stage.PreUpdate")
+                stage_labels.append("Stage.FixedUpdate")
+                stage_labels.append("Stage.Update")
+                stage_labels.append("Stage.PostUpdate")
+                stage_labels.append("Stage.Last")
+                stage_labels.append("Studio.UiEmit")
+                var cursor_ms = Float32(0.0)
+                var stage_ids: Array[Int, 6] = [1, 2, 3, 4, 5, 6]
+                for si in range(6):
+                    var dur = max(Float32(0.0), studio.app.last_stage_ms[stage_ids[si]])
+                    if dur > Float32(0.0005):
+                        var zid = len(znames)
+                        znames.append(stage_labels[si])
+                        zevs.append(DisplayEvent(zid, 0, 0, cursor_ms, cursor_ms + dur))
+                        cursor_ms += dur
+                var rem_ms = max(Float32(0.0), cpu_ms_live - cursor_ms)
+                if rem_ms > Float32(0.0005) or len(zevs) == 0:
+                    var ui_zid = len(znames)
+                    znames.append("Studio.UiEmit")
+                    zevs.append(DisplayEvent(ui_zid, 0, 0, cursor_ms, max(cursor_ms + Float32(0.01), cpu_ms_live)))
+            var gpu_lane = max(1, max_lane + 1)
+            if len(tl.gpu_spans) > 0:
+                for gi in range(len(tl.gpu_spans)):
+                    ref gev = tl.gpu_spans[gi]
+                    var g_zid = gev.zone
+                    if g_zid < 0 or g_zid >= len(znames):
+                        g_zid = len(znames)
+                        znames.append("GPU.Span" + String(gi))
+                    zevs.append(DisplayEvent(g_zid, gpu_lane, gev.depth, gev.start_ms, gev.end_ms))
+            elif len(live_passes) > 0:
+                var gpu_cur = Float32(0.0)
+                for pi in range(len(live_passes)):
+                    var p_dur = max(Float32(0.001), Float32(live_passes[pi].gpu_ms))
+                    var g_zid = len(znames)
+                    znames.append("GPU." + live_passes[pi].pass_name)
+                    zevs.append(DisplayEvent(g_zid, gpu_lane, 0, gpu_cur, gpu_cur + p_dur))
+                    gpu_cur += p_dur
             prof.set_cpu_flamegraph(zevs, znames)
 
     var brush_active = False
@@ -1844,8 +1916,25 @@ def emit_studio_ui_draw_list(
     elif vhud_act.kind == VHUD_ACT_TOGGLE_ORTHO:
         studio.toggle_ortho_camera()
 
-    # Sync & render panel-scoped offscreen viewport targets, composite bound offscreen textures via `add_image`,
-    # and render Quad-View / PiP dividers when active.
+    # Sync & render panel-scoped offscreen viewport targets, harvest/route per-pane picks,
+    # composite bound offscreen textures via `add_image`, and render Quad-View / PiP dividers when active.
+    _ = studio.harvest_routed_pane_picks()
+    if (
+        (studio.viewport_ctrl.quad_view.enabled or (studio.viewport_ctrl.quad_view.pip_enabled and studio.viewport_ctrl.quad_view.pip_pane.active))
+        and not overlay_blocked
+        and not brush_active
+        and studio.ui_ctx.mouse_pressed_l
+        and vp.contains(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
+        and not studio.viewport_hud.contains_point(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
+    ):
+        var routed_preview = studio.route_viewport_pick(studio.ui_ctx.mouse_x, studio.ui_ctx.mouse_y)
+        if routed_preview[0] > 0:
+            _ = studio.dispatch_routed_viewport_pick(
+                studio.ui_ctx.mouse_x,
+                studio.ui_ctx.mouse_y,
+                additive=studio.ui_ctx.key_shift and not studio.ui_ctx.key_ctrl,
+                toggle=studio.ui_ctx.key_ctrl,
+            )
     _ = studio.render_offscreen_viewport_panes()
     _ = studio.viewport_ctrl.composite_bound_panes(studio.ui_ctx.draw_list)
     var q_border = studio.ui_ctx.studio_theme.border_control
@@ -3796,9 +3885,12 @@ def emit_studio_ui_draw_list(
             if fk_apply:
                 studio.flook_profile = fk_state.profile.copy()
                 studio.stylized_lookdev = fk_state.profile.config.copy()
+                studio.art_env.mood_name = fk_state.profile.name
+                studio.art_env.has_override = True
                 var rpost_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
                 if rpost_opt:
                     rpost_opt.value()[unsafe_offset=0].set_stylized_lookdev(studio.stylized_lookdev)
+                studio.broadcast_art_env_coop()
         if fk_toast.byte_length() > 0:
             studio.push_toast(fk_toast, 0, 2.0)
         studio.ui_ctx.end_dock_panel()
@@ -4253,6 +4345,7 @@ def emit_studio_ui_draw_list(
 
     studio.ui_ctx.end_frame()
     studio.publish_text_input_request(ui_sc)
+    studio.publish_window_cursor_and_ime(ui_sc)
 
     for i in range(len(studio.ui_ctx.draw_list.prims)):
         if (studio.ui_ctx.draw_list.prims[i].header & 0xF) == PRIM_GLYPH and studio.ui_ctx.draw_list.prims[i].param0 < Float32(0.5):

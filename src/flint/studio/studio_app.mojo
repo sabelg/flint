@@ -506,12 +506,24 @@ from flint.ml.siglip.search import AssetIndex
 from flint.ml.vk_interop import SharedGpuBuffer
 from flint.render.flip import hdr_flip_error
 from flint.render.nbv_planner import certify_asset
-from flint.procedural.brush_level import BrushLevel, compile_brush_to_mesh
-from flint.procedural.sdf_gpu import (
-    GpuSdfVolume,
-    SDF_BRUSH_ADD,
-    SDF_BRUSH_SUBTRACT,
-    evaluate_and_contour_sdf_gpu,
+from flint.procedural.brush_level import BrushLevel, compile_brush_to_mesh, compile_level_meshes_by_material
+from flint.platform.vulkan import VulkanGpu
+from flint.studio.picking import ViewportPickResult
+from flint.platform.wayland import (
+    CURSOR_SHAPE_CROSSHAIR,
+    CURSOR_SHAPE_DEFAULT,
+    CURSOR_SHAPE_EW_RESIZE,
+    CURSOR_SHAPE_GRABBING,
+    CURSOR_SHAPE_MOVE,
+    CURSOR_SHAPE_NS_RESIZE,
+    CURSOR_SHAPE_POINTER,
+    CURSOR_SHAPE_TEXT,
+)
+from flint.platform.text_input_v3 import (
+    TI3_CHANGE_CAUSE_OTHER,
+    TI3_CONTENT_HINT_NONE,
+    TI3_CONTENT_PURPOSE_NORMAL,
+    TI3_CONTENT_PURPOSE_NUMBER,
 )
 from flint.devtools.problems import DIAG_ERROR as CODE_DIAG_ERROR
 from flint.devtools.problems import DIAG_SRC_BUILD as CODE_DIAG_SRC_BUILD
@@ -2710,6 +2722,8 @@ struct FlintStudioState(Movable):
     var _has_live_gpu_timings: Bool
     var _critic_checkpoint_seq: Int
     var _last_offscreen_pane_sig: UInt64
+    var _applying_remote_coop: Bool
+    var pending_pane_pick_mods: List[Tuple[Int, UInt64, Int]]
 
     def __init__(
         out self,
@@ -2955,6 +2969,8 @@ struct FlintStudioState(Movable):
         self._has_live_gpu_timings = False
         self._critic_checkpoint_seq = 100000
         self._last_offscreen_pane_sig = UInt64(0)
+        self._applying_remote_coop = False
+        self.pending_pane_pick_mods = List[Tuple[Int, UInt64, Int]]()
         self.viewport_ctrl.ensure_logical_pane_targets_bound()
         self.app.insert_resource(
             MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
@@ -4724,6 +4740,8 @@ struct FlintStudioState(Movable):
             cfg.halftone_strength = Float32(0.55)
             label = String("Comic Halftone (Ink + Ben-Day + LUT)")
         self.stylized_lookdev = cfg^
+        self.art_env.mood_name = self.stylized_lookdev.lut_preset
+        self.art_env.has_override = True
         var rend_post_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
         if rend_post_opt:
             ref rpost = rend_post_opt.value()[unsafe_offset=0]
@@ -4731,6 +4749,8 @@ struct FlintStudioState(Movable):
                 rpost.clear_lut3d()
                 self.stylized_lookdev.lut_slot = -1
             rpost.set_stylized_lookdev(self.stylized_lookdev)
+        if not self._applying_remote_coop:
+            self.broadcast_art_env_coop()
         self.invalidate_capture_cache()
         self.push_toast("Lookdev Post: " + label, 0, 2.5)
         return True
@@ -6036,38 +6056,35 @@ struct FlintStudioState(Movable):
             self.toast_mgr,
             Float64(self.ui_time_sec),
             extra_context=extra,
+            defer_start=True,
         )
         if rc >= 0:
-            # Wire pooled `acp_pool[idx]` with `FLINT_MCP_HMAC_SECRET_FD` + `SO_PEERCRED` PID binding
+            # Wire pooled `acp_pool[idx]` (`PooledAcpSlot`) with `FLINT_MCP_HMAC_SECRET_FD` + `SO_PEERCRED` PID binding
             var idx = self.agent_runtime.active_pool_idx
-            if idx >= 0 and idx < len(self.agent_runtime.acp_pool) and idx < len(self.agent_runtime.pool_auths):
-                var sid = self.agent_runtime.pool_session_ids[idx]
-                var s_fd = provision_hmac_secret_fd(self.agent_runtime.pool_auths[idx])
+            if idx >= 0 and idx < len(self.agent_runtime.acp_pool):
+                var sid = self.agent_runtime.acp_pool[idx].session_id
+                var s_fd = provision_hmac_secret_fd(self.agent_runtime.acp_pool[idx].auth)
                 if s_fd >= 0:
                     self._director_secret_fds.append(s_fd)
+                    self.agent_runtime.acp_pool[idx].secret_fd = s_fd
                 var exe_p = self.agent_runtime.flint_bin_path
                 var sock_p = self.agent_runtime.mcp_socket_path
-                self.agent_runtime.acp_pool[idx].configure_studio_mcp_socket_auth(
+                var peer_auth = self.agent_runtime.acp_pool[idx].auth.clone_peer()
+                self.agent_runtime.acp_pool[idx].client.configure_studio_mcp_socket_auth(
                     exe_p,
                     sock_p,
-                    self.agent_runtime.pool_auths[idx].clone_peer(),
+                    peer_auth^,
                 )
-                self.agent_runtime.acp_pool[idx].mcp_servers_json = format_mcp_servers_with_secret_fd(
+                self.agent_runtime.acp_pool[idx].client.mcp_servers_json = format_mcp_servers_with_secret_fd(
                     exe_p, sock_p, s_fd, sid
                 )
-                if (
-                    not self.agent_runtime.acp_pool[idx].active()
-                    and self.agent_runtime.acp_command.byte_length() > 0
-                ):
-                    _ = self.agent_runtime.acp_pool[idx].start(
-                        self.agent_runtime.acp_command,
-                        self.agent_runtime.workspace_root,
-                        self.agent_runtime.stderr_path,
-                        Float64(self.ui_time_sec),
-                    )
-                var child_pid = Int(self.agent_runtime.acp_pool[idx].proc.pid)
-                if child_pid <= 0:
-                    child_pid = Int(self.agent_runtime.acp.proc.pid)
+                _ = self.agent_runtime.start_pooled_slot(
+                    idx,
+                    self.agent_bus,
+                    self.toast_mgr,
+                    Float64(self.ui_time_sec),
+                )
+                var child_pid = Int(self.agent_runtime.acp_pool[idx].client.proc.pid)
                 _ = d_opt.value()[unsafe_offset=0].bind_session_peer_pid(sid, child_pid, s_fd)
             self._agent_turn_tx_mark = self._next_tx_id
             self._agent_turn_history_mark = self._user_history_seq
@@ -6075,17 +6092,13 @@ struct FlintStudioState(Movable):
         return False
 
     def match_pool_slot_for_peer_pid(self, peer_pid: Int) -> Int:
-        """Matches a `SO_PEERCRED` socket peer PID against live `acp_pool[idx]` process trees."""
+        """Matches a `SO_PEERCRED` socket peer PID strictly against live `acp_pool[idx]` process trees."""
         if peer_pid <= 0:
             return -1
         for i in range(len(self.agent_runtime.acp_pool)):
-            var ppid = Int(self.agent_runtime.acp_pool[i].proc.pid)
+            var ppid = Int(self.agent_runtime.acp_pool[i].client.proc.pid)
             if ppid > 0 and (peer_pid == ppid or pid_is_descendant_of(peer_pid, ppid)):
                 return i
-        var main_pid = Int(self.agent_runtime.acp.proc.pid)
-        if main_pid > 0 and (peer_pid == main_pid or pid_is_descendant_of(peer_pid, main_pid)):
-            if self.agent_runtime.active_pool_idx >= 0 and self.agent_runtime.active_pool_idx < len(self.agent_runtime.acp_pool):
-                return self.agent_runtime.active_pool_idx
         return -1
 
     def close_director_secret_fds(mut self):
@@ -6093,6 +6106,8 @@ struct FlintStudioState(Movable):
         for i in range(len(self._director_secret_fds)):
             close_hmac_secret_fd(self._director_secret_fds[i])
         self._director_secret_fds.clear()
+        for i in range(len(self.agent_runtime.acp_pool)):
+            self.agent_runtime.acp_pool[i].secret_fd = -1
 
     def _sync_coop_entity_bindings(mut self):
         """Binds every live Studio entity's ECS handle to its persistent `editor_id` inside `StudioCoopBridge`
@@ -6107,7 +6122,8 @@ struct FlintStudioState(Movable):
                 self.coop_bridge.bind_entity(eh, ed_id)
 
     def _apply_coop_post_ingest(mut self):
-        """Propagates remote entity meta names, `StudioArtEnvState` patches, and F6 tweaks into Studio."""
+        """Propagates remote entity meta names, component patches, `StudioArtEnvState` patches, and F6 tweaks into Studio."""
+        self._applying_remote_coop = True
         for i in range(len(self.entities)):
             if not self.is_alive_id(i):
                 continue
@@ -6124,6 +6140,7 @@ struct FlintStudioState(Movable):
         var synced = apply_coop_env_and_tweaks(self.coop_bridge, self.art_env, self.pie_tweaks)
         if synced[0]:
             self.apply_art_env_to_renderer()
+        self._applying_remote_coop = False
         self._sync_compat_view()
         self.invalidate_capture_cache()
 
@@ -6135,8 +6152,72 @@ struct FlintStudioState(Movable):
         """Registers a remote peer UDP endpoint for `EDLT` v2 op & 20 Hz presence replication."""
         self.coop_transport.add_peer_ipv4(a, b, c, d, port)
 
+    @staticmethod
+    def _parse_int_or_default(s: String, fallback: Int) -> Int:
+        var t = String(s.strip())
+        if t.byte_length() == 0:
+            return fallback
+        try:
+            return Int(t)
+        except:
+            return fallback
+
+    def configure_coop_from_args(mut self, args: List[String]) -> Bool:
+        """Parses Studio CLI co-op arguments (`--coop-host <port>`, `--coop-port <port>`, `--coop-peer <a.b.c.d:port>`)."""
+        var did = False
+        var i = 0
+        while i < len(args):
+            var arg = args[i]
+            if (arg == "--coop-host" or arg == "--coop-port") and i + 1 < len(args):
+                var port = Self._parse_int_or_default(args[i + 1], 0)
+                if self.start_coop_udp(port, loopback_only=(arg == "--coop-port")):
+                    did = True
+                i += 2
+                continue
+            elif arg == "--coop-peer" and i + 1 < len(args):
+                var spec = args[i + 1]
+                var colon = spec.rfind(":")
+                if colon > 0 and colon + 1 < spec.byte_length():
+                    var host_s = String(spec[byte=:colon])
+                    var port = Self._parse_int_or_default(String(spec[byte=colon + 1 :]), 0)
+                    var parts = host_s.split(".")
+                    if len(parts) == 4 and port > 0:
+                        var a = Self._parse_int_or_default(String(parts[0]), -1)
+                        var b = Self._parse_int_or_default(String(parts[1]), -1)
+                        var c = Self._parse_int_or_default(String(parts[2]), -1)
+                        var d = Self._parse_int_or_default(String(parts[3]), -1)
+                        if a >= 0 and b >= 0 and c >= 0 and d >= 0:
+                            if not self.coop_transport.bound:
+                                _ = self.start_coop_udp(0, loopback_only=(a == 127))
+                            self.connect_coop_peer_ipv4(a, b, c, d, port)
+                            did = True
+                i += 2
+                continue
+            i += 1
+        return did
+
+    def broadcast_component_patch_coop(mut self, eid: Int, comp_kind: String, patch_json: String) -> Bool:
+        """Emits an `EDLT_OP_PATCH_COMPONENT` into `StudioCoopBridge` for a component edit on `eid`."""
+        if self._applying_remote_coop or not self.is_alive_id(eid):
+            return False
+        self._sync_coop_entity_bindings()
+        var eh = self.resolve_entity(eid)
+        if not eh.valid():
+            return False
+        var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
+        var cid = self.editor_id_of(eid)
+        var map_key = String(cid) + ":" + comp_kind
+        var prev_opt = self.coop_bridge.component_patches.get(map_key)
+        var prev_j = prev_opt.value() if prev_opt else String("{}")
+        var dummy_tx = EditorTransaction(TX_PATCH_ENTITY, eid, "Coop Component " + comp_kind)
+        return self.coop_bridge.stamp_existing_tx_component_patch(
+            eh, comp_kind, prev_j, patch_json, now_ms, dummy_tx
+        )
+
     def broadcast_art_env_coop(mut self):
         """Emits an `EDLT_OP_ENV_PATCH` capturing `self.art_env` into `StudioCoopBridge`."""
+        if self._applying_remote_coop:
+            return
         var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var prev = self.coop_bridge.latest_env_patch
         var next_j = encode_studio_art_env_patch(self.art_env)
@@ -6146,6 +6227,8 @@ struct FlintStudioState(Movable):
 
     def broadcast_tweak_coop(mut self, key: String, val: Float32):
         """Emits an `EDLT_OP_TWEAK_SET` for a live F6 tweak mutation into `StudioCoopBridge`."""
+        if self._applying_remote_coop:
+            return
         var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var prev_opt = self.coop_bridge.synced_tweaks.get(key)
         var prev_v = prev_opt.value() if prev_opt else Float32(0.0)
@@ -6397,14 +6480,11 @@ struct FlintStudioState(Movable):
         var new_decal_rads = List[Float32]()
         var new_decal_rots = List[Float32]()
         var has_new_sdf = False
+        var prev_sdf_count = 0
         var sdf_target = -1
         var sdf_graph_copy = SdfGraph()
         var sdf_bmin = Vec3(1.0e9, 1.0e9, 1.0e9)
         var sdf_bmax = Vec3(-1.0e9, -1.0e9, -1.0e9)
-        var last_sdf_pos = Vec3()
-        var last_sdf_rad = Float32(1.0)
-        var last_sdf_str = Float32(0.75)
-        var last_sdf_sub = False
         var has_new_csg = False
         var csg_level_copy = BrushLevel("studio_whitebox")
         var old_csg_eids = List[Int]()
@@ -6426,6 +6506,7 @@ struct FlintStudioState(Movable):
             total_sdf = len(bs.sdf_ops)
             if total_sdf > bs.committed_sdf_count:
                 has_new_sdf = True
+                prev_sdf_count = bs.committed_sdf_count
                 sdf_target = bs.sdf_target_entity_id
                 bs.sdf_graph = SdfGraph()
                 _ = bs.apply_sdf_ops_to_graph(bs.sdf_graph)
@@ -6435,10 +6516,6 @@ struct FlintStudioState(Movable):
                     var r = bs.sdf_ops[i].radius + Float32(0.5)
                     sdf_bmin = Vec3(min(sdf_bmin.x, p.x - r), min(sdf_bmin.y, p.y - r), min(sdf_bmin.z, p.z - r))
                     sdf_bmax = Vec3(max(sdf_bmax.x, p.x + r), max(sdf_bmax.y, p.y + r), max(sdf_bmax.z, p.z + r))
-                last_sdf_pos = bs.sdf_ops[total_sdf - 1].pos
-                last_sdf_rad = bs.sdf_ops[total_sdf - 1].radius
-                last_sdf_str = bs.sdf_ops[total_sdf - 1].strength
-                last_sdf_sub = bs.sdf_ops[total_sdf - 1].subtractive
             if bs.csg_revision != bs.committed_csg_revision:
                 has_new_csg = True
                 csg_level_copy = bs.csg_level.copy()
@@ -6492,50 +6569,45 @@ struct FlintStudioState(Movable):
         var sdf_remeshed = 0
         if has_new_sdf and sdf_graph_copy.root >= 0:
             var mesh = NativeMesh()
-            var used_gpu_sdf = False
+            var used_persistent_gpu_sdf = False
             var mctx = try_create_max_context()
             if mctx:
                 try:
-                    var span = max(
-                        max(sdf_bmax.x - sdf_bmin.x, sdf_bmax.y - sdf_bmin.y),
-                        max(sdf_bmax.z - sdf_bmin.z, Float32(0.5)),
-                    )
-                    var vox = max(Float32(0.05), span / Float32(24.0))
-                    var vol = GpuSdfVolume(mctx.value(), sdf_graph_copy, sdf_graph_copy.root, sdf_bmin, sdf_bmax, vox)
-                    _ = vol.apply_brush_stroke(
-                        last_sdf_pos,
-                        last_sdf_rad,
-                        last_sdf_str,
-                        SDF_BRUSH_SUBTRACT if last_sdf_sub else SDF_BRUSH_ADD,
-                    )
-                    var desc = vol.extract_surface_zero_readback()
-                    if desc.zero_readback_ready:
-                        var shared_none: Optional[SharedGpuBuffer] = None
-                        var gpu_res = evaluate_and_contour_sdf_gpu(
-                            mctx.value(), sdf_graph_copy, sdf_bmin, sdf_bmax, shared_none, bricks_per_axis=4
+                    var vk_ptr: Optional[Pointer[VulkanGpu, MutAnyOrigin]] = None
+                    var r_vk = self.app.resources.get_ptr_mut[ScalableRenderer]()
+                    if r_vk and r_vk.value()[unsafe_offset=0].uses_vulkan():
+                        vk_ptr = Pointer[VulkanGpu, MutAnyOrigin](
+                            unsafe_from_address=Int(Pointer(to=r_vk.value()[unsafe_offset=0].gpu_slot[0].vk))
                         )
-                        if gpu_res.mesh.vertex_count() > 0 and gpu_res.mesh.triangle_count() > 0:
-                            mesh = gpu_res.mesh.copy()
-                            used_gpu_sdf = True
+                    var b_sdf = self.app.resources.get_ptr_mut[BrushToolState]()
+                    if b_sdf:
+                        var desc = b_sdf.value()[unsafe_offset=0].apply_persistent_gpu_sdf_strokes(
+                            mctx.value(), prev_sdf_count, sdf_bmin, sdf_bmax, vk_ptr
+                        )
+                        if desc.zero_readback_ready:
+                            used_persistent_gpu_sdf = True
+                            sdf_remeshed = 1
                 except:
-                    used_gpu_sdf = False
-            if not used_gpu_sdf:
+                    used_persistent_gpu_sdf = False
+            if not used_persistent_gpu_sdf:
                 mesh = contour_sdf(
                     sdf_graph_copy,
                     SdfDcConfig.default(resolution=14, bounds_min=sdf_bmin, bounds_max=sdf_bmax),
                 )
-            if mesh.vertex_count() > 0 and mesh.triangle_count() > 0:
+            if used_persistent_gpu_sdf or (mesh.vertex_count() > 0 and mesh.triangle_count() > 0):
                 var mesh_id = 0
-                var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-                if r_opt:
-                    ref ren = r_opt.value()[unsafe_offset=0]
-                    var mat_id = ren.register_material(MaterialAsset(base_color=Vec3(0.68, 0.64, 0.60), roughness=0.75, metallic=0.04))
-                    mesh_id = ren.register_mesh(mesh, mat_id, build_lods=False)
+                if mesh.vertex_count() > 0 and mesh.triangle_count() > 0:
+                    var r_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+                    if r_opt:
+                        ref ren = r_opt.value()[unsafe_offset=0]
+                        var mat_id = ren.register_material(MaterialAsset(base_color=Vec3(0.68, 0.64, 0.60), roughness=0.75, metallic=0.04))
+                        mesh_id = ren.register_mesh(mesh, mat_id, build_lods=False)
                 if sdf_target >= 0 and self.is_alive_id(sdf_target):
-                    var cur = self.entities[sdf_target].copy()
-                    cur.mesh_id = mesh_id
-                    if self.commit_node_edit(sdf_target, cur^, "Brush SDF Sculpt"):
-                        sdf_remeshed = 1
+                    if mesh_id != 0:
+                        var cur = self.entities[sdf_target].copy()
+                        cur.mesh_id = mesh_id
+                        if self.commit_node_edit(sdf_target, cur^, "Brush SDF Sculpt"):
+                            sdf_remeshed = 1
                 else:
                     var center = (sdf_bmin + sdf_bmax) * Float32(0.5)
                     var eid = self.spawn_entity(
@@ -6555,38 +6627,23 @@ struct FlintStudioState(Movable):
                             b_upd.value()[unsafe_offset=0].sdf_target_entity_id = eid
                     _ = center
 
-        # Materialize `BRUSH_MODE_CSG` per-material submeshes & colliders when `csg_revision` advanced
+        # Materialize `BRUSH_MODE_CSG` per-material submeshes & colliders via `compile_level_meshes_by_material`
         if has_new_csg:
             for oi in range(len(old_csg_eids)):
                 if self.is_alive_id(old_csg_eids[oi]):
                     _ = self.despawn_entity(old_csg_eids[oi], record_undo=False)
-            var solids = csg_level_copy.compile_csg_solids()
-            var mat_names = List[String]()
-            var mat_meshes = List[NativeMesh]()
-            for si in range(len(solids)):
-                var mname = (
-                    solids[si].planes[0].material
-                    if len(solids[si].planes) > 0 and solids[si].planes[0].material.byte_length() > 0
-                    else String("stone")
-                )
-                var mi = -1
-                for k in range(len(mat_names)):
-                    if mat_names[k] == mname:
-                        mi = k
-                        break
-                if mi < 0:
-                    mi = len(mat_names)
-                    mat_names.append(mname)
-                    mat_meshes.append(NativeMesh())
-                _ = compile_brush_to_mesh(solids[si], mat_meshes[mi])
+            var mat_buckets = compile_level_meshes_by_material(csg_level_copy)
             var new_csg_eids = List[Int]()
             var bounds = csg_level_copy.compute_bounds()
             var csg_he = (bounds[1] - bounds[0]) * Float32(0.5)
             csg_he = Vec3(max(Float32(0.25), csg_he.x), max(Float32(0.25), csg_he.y), max(Float32(0.25), csg_he.z))
-            for mi in range(len(mat_meshes)):
-                if mat_meshes[mi].triangle_count() <= 0:
+            for mi in range(len(mat_buckets)):
+                var mname = (
+                    mat_buckets[mi][0] if mat_buckets[mi][0].byte_length() > 0 else String("stone")
+                )
+                ref bmesh = mat_buckets[mi][1]
+                if bmesh.triangle_count() <= 0:
                     continue
-                var mname = mat_names[mi]
                 var col = Vec3(0.64, 0.62, 0.58)
                 var mlow = Self._ascii_lower(mname)
                 if mlow.find("wood") >= 0 or mlow.find("crate") >= 0:
@@ -6600,7 +6657,7 @@ struct FlintStudioState(Movable):
                 if r_opt:
                     ref ren = r_opt.value()[unsafe_offset=0]
                     var mat_id = ren.register_material(MaterialAsset(base_color=col, roughness=0.78, metallic=0.05))
-                    mesh_id = ren.register_mesh(mat_meshes[mi], mat_id, build_lods=False)
+                    mesh_id = ren.register_mesh(bmesh, mat_id, build_lods=False)
                 var eid = self.spawn_entity(
                     name="BrushCSG_" + mname,
                     position=Vec3(0.0, 0.0, 0.0),
@@ -6612,19 +6669,19 @@ struct FlintStudioState(Movable):
                     record_undo=True,
                 )
                 if eid >= 0:
-                    var nv = len(mat_meshes[mi].positions) // 3
+                    var nv = len(bmesh.positions) // 3
                     var cverts = List[Vec3](capacity=nv)
                     for vi in range(nv):
                         cverts.append(
                             Vec3(
-                                mat_meshes[mi].positions[vi * 3 + 0],
-                                mat_meshes[mi].positions[vi * 3 + 1],
-                                mat_meshes[mi].positions[vi * 3 + 2],
+                                bmesh.positions[vi * 3 + 0],
+                                bmesh.positions[vi * 3 + 1],
+                                bmesh.positions[vi * 3 + 2],
                             )
                         )
-                    var cidxs = List[Int32](capacity=len(mat_meshes[mi].indices))
-                    for ii in range(len(mat_meshes[mi].indices)):
-                        cidxs.append(Int32(mat_meshes[mi].indices[ii]))
+                    var cidxs = List[Int32](capacity=len(bmesh.indices))
+                    for ii in range(len(bmesh.indices)):
+                        cidxs.append(Int32(bmesh.indices[ii]))
                     var bvh = Bvh8MeshCollider.build(cverts, cidxs)
                     self.attach_static_bvh_collider(eid, bvh^)
                     new_csg_eids.append(eid)
@@ -6915,6 +6972,59 @@ struct FlintStudioState(Movable):
             win_res.value()[unsafe_offset=0].set_text_input(
                 req[0], req[1].x * s, req[1].y * s, max(Float32(1.0), req[1].w * s), max(Float32(1.0), req[1].h * s)
             )
+
+    def publish_window_cursor_and_ime(mut self, ui_scale: Float32):
+        """Publishes contextual `wp_cursor_shape_device_v1` cursor shape and `zwp_text_input_v3`
+        surrounding text & semantic content type onto `WindowStateResource` every frame."""
+        var win_res = self.app.resources.get_ptr_mut[WindowStateResource]()
+        if not win_res:
+            return
+        ref wr = win_res.value()[unsafe_offset=0]
+        var req = self.text_input_request()
+
+        # 1. Contextual cursor shape from Studio drag / dock splitter / brush / gizmo / UI hover state
+        var shape = CURSOR_SHAPE_DEFAULT
+        if self.gz_dragging or self._rmb_fly_active:
+            shape = CURSOR_SHAPE_GRABBING
+        elif self.dock.dragging_node >= 0 or self.dock.hovered_splitter_node >= 0:
+            var sn = self.dock.dragging_node if self.dock.dragging_node >= 0 else self.dock.hovered_splitter_node
+            if sn >= 0 and sn < len(self.dock.nodes):
+                shape = CURSOR_SHAPE_EW_RESIZE if self.dock.nodes[sn].kind == 0 else CURSOR_SHAPE_NS_RESIZE
+            else:
+                shape = CURSOR_SHAPE_EW_RESIZE
+        elif req[0]:
+            shape = CURSOR_SHAPE_TEXT
+        elif self.marquee_active or (self.is_brush_active() and self.viewport_hovered):
+            shape = CURSOR_SHAPE_CROSSHAIR
+        elif self.viewport_ctrl.gizmo.hovered_handle != GIZMO_AXIS_NONE:
+            shape = CURSOR_SHAPE_MOVE
+        elif self.ui_ctx.hovered_id != 0:
+            shape = CURSOR_SHAPE_POINTER
+        wr.set_cursor_shape(shape)
+
+        # 2. IME surrounding text & semantic content type whenever a text input owns focus
+        if req[0]:
+            var surr = String("")
+            var purpose = TI3_CONTENT_PURPOSE_NORMAL
+            if self.command_palette.is_open:
+                surr = self.command_palette.raw_query
+            elif self.code_drawer.has_keyboard_focus and self.code_drawer.active_tab >= 0:
+                if self.code_drawer.active_tab < len(self.code_drawer.tabs):
+                    var cl = self.code_drawer.tabs[self.code_drawer.active_tab].cursor_line
+                    if cl >= 0 and cl < len(self.code_drawer.tabs[self.code_drawer.active_tab].lines):
+                        surr = self.code_drawer.tabs[self.code_drawer.active_tab].lines[cl]
+            elif self.agent_panel.wants_keyboard():
+                surr = self.agent_panel.prompt_text
+            elif self._int_edit_wid != 0:
+                surr = self._int_edit_buf
+                purpose = TI3_CONTENT_PURPOSE_NUMBER
+            var cbyte = surr.byte_length()
+            wr.set_text_input_surrounding(surr, cbyte, cbyte, TI3_CHANGE_CAUSE_OTHER)
+            wr.set_text_input_content_type(TI3_CONTENT_HINT_NONE, purpose)
+        else:
+            wr.set_text_input_surrounding(String(""), 0, 0, TI3_CHANGE_CAUSE_OTHER)
+            wr.set_text_input_content_type(TI3_CONTENT_HINT_NONE, TI3_CONTENT_PURPOSE_NORMAL)
+        _ = ui_scale
 
     def release_pointer_lock(mut self):
         var win_res = self.app.resources.get_ptr_mut[WindowStateResource]()
@@ -7913,8 +8023,15 @@ struct FlintStudioState(Movable):
                     _ = self.source_editor.start_docked_shell(80, 18)
                 if self.input_map.just_pressed("editor_undo"):
                     _ = self.undo()
-                if self.input_map.just_pressed("editor_redo"):
-                    _ = self.redo()
+                if ctrl_down and alt_down and input.key_pressed(90):
+                    # Ctrl+Alt+Z: explicit local-peer selective undo in Co-op sessions
+                    _ = self.selective_undo_local_peer()
+                elif self.input_map.just_pressed("editor_redo"):
+                    if self.coop_transport.bound and len(self.redo_stack) == 0:
+                        # Ctrl+Shift+Z in active Co-op session performs local-peer selective undo when redo stack is empty
+                        _ = self.selective_undo_local_peer()
+                    else:
+                        _ = self.redo()
                 if self.input_map.just_pressed("editor_save"):
                     _ = self.save_scene_file()
                 if self.input_map.just_pressed("editor_load"):
@@ -8679,7 +8796,8 @@ struct FlintStudioState(Movable):
             and self.coop_bridge.autosave_journal.frame_count() <= 32
         ):
             if write_delta_journal(self.project_root, src, self.coop_bridge.autosave_journal):
-                self.coop_bridge.outbound_ops.clear()
+                # Do NOT clear `coop_bridge.outbound_ops` here: autosave tracks its own `autosave_journal_cursor`
+                # so unsent UDP co-op replication ops are never lost!
                 self.last_autosave_path = delta_journal_path(self.project_root, src)
                 self._autosave_pending = False
                 return True
@@ -8698,7 +8816,7 @@ struct FlintStudioState(Movable):
         elif not write_file_durable(target, wrapped):
             return False
         self.coop_bridge.autosave_journal.clear(self.state_hash())
-        self.coop_bridge.outbound_ops.clear()
+        self.coop_bridge.autosave_journal_cursor = len(self.coop_bridge.oplog.log)
         self._autosave_base_entity_count = live_ent_cnt
         self.last_autosave_path = target
         self._autosave_pending = False
@@ -12474,13 +12592,112 @@ struct FlintStudioState(Movable):
         return (0, Int(logical_x * s), Int(logical_y * s), self.cam_ortho, self.cam_ortho_half_height)
 
     def dispatch_routed_viewport_pick(
-        mut self, logical_x: Float32, logical_y: Float32
+        mut self,
+        logical_x: Float32,
+        logical_y: Float32,
+        additive: Bool = False,
+        toggle: Bool = False,
     ) -> Tuple[Int, UInt64]:
         """Routes `(logical_x, logical_y)` to its active offscreen pane and queues a 1-pixel pick on
-        that pane's `VisBufferGpuPicker` (`viewport_ctrl.pane_pickers[pane_idx]`)."""
-        return self.viewport_ctrl.queue_routed_point_pick(
+        that pane's `VisBufferGpuPicker` (`viewport_ctrl.pane_pickers[pane_idx]`). Resolved on GPU in
+        `render_offscreen_viewport_panes` (Vulkan) or on CPU in `harvest_routed_pane_picks` (Tier-0)."""
+        var res = self.viewport_ctrl.queue_routed_point_pick(
             logical_x, logical_y, self.viewport_xf.ui_scale, far_z=Float32(1000.0)
         )
+        var mods = (1 if additive else 0) | (2 if toggle else 0)
+        self.pending_pane_pick_mods.append((res[0], res[1], mods))
+        return res
+
+    def dispatch_routed_viewport_box_pick(
+        mut self,
+        lx0: Float32,
+        ly0: Float32,
+        lx1: Float32,
+        ly1: Float32,
+        additive: Bool = False,
+        toggle: Bool = False,
+    ) -> Tuple[Int, UInt64]:
+        """Routes a marquee drag `(lx0, ly0) -> (lx1, ly1)` to its active pane's `VisBufferGpuPicker`."""
+        return self.viewport_ctrl.queue_routed_box_pick(
+            lx0, ly0, lx1, ly1, self.viewport_xf.ui_scale, additive=additive, toggle=toggle
+        )
+
+    def harvest_routed_pane_picks(mut self) -> Int:
+        """Harvests completed 1-pixel and marquee box picks across all `viewport_ctrl.pane_pickers[0..4]`
+        and applies selection updates onto Studio (with Tier-0 software raycast fallback when Vulkan is inactive)."""
+        var harvested_n = 0
+        var r_pick = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var use_vk = Bool(r_pick) and r_pick.value()[unsafe_offset=0].uses_vulkan()
+        for pi in range(len(self.viewport_ctrl.pane_pickers)):
+            if use_vk and r_pick:
+                _ = self.viewport_ctrl.pane_pickers[pi].poll_completed_pick_entry(
+                    r_pick.value()[unsafe_offset=0].gpu_slot[0]
+                )
+            elif self.viewport_ctrl.pane_pickers[pi].has_pending_pick:
+                ref pk = self.viewport_ctrl.pane_pickers[pi]
+                var p_pos = pk.pane_cam_pos if pk.has_pane_camera else self.cam_pos
+                var p_fwd = pk.pane_cam_fwd if pk.has_pane_camera else self.cam_fwd
+                var p_rgt = pk.pane_cam_right if pk.has_pane_camera else self.cam_right
+                var p_up = pk.pane_cam_up if pk.has_pane_camera else self.cam_up
+                var p_fov = pk.pane_fov_y_deg if pk.has_pane_camera else self.fov_y_deg
+                var pw = Float32(max(1, pk.target_pane_w))
+                var ph = Float32(max(1, pk.target_pane_h))
+                var ray = (
+                    ViewportRay.from_screen_ortho(
+                        Float32(pk.queued_px), Float32(pk.queued_py), Float32(0.0), Float32(0.0), pw, ph,
+                        p_pos, p_fwd, p_rgt, p_up, pk.queued_ortho_half_height,
+                    )
+                    if pk.queued_is_ortho
+                    else ViewportRay.from_screen(
+                        Float32(pk.queued_px), Float32(pk.queued_py), Float32(0.0), Float32(0.0), pw, ph,
+                        p_pos, p_fwd, p_rgt, p_up, p_fov,
+                    )
+                )
+                var req_id = pk.queued_request_id
+                var hit = self.raycast_scene(ray.origin, ray.dir)
+                var pres = ViewportPickResult()
+                pres.hit = hit.hit and self.is_alive_id(hit.entity_id)
+                if pres.hit:
+                    pres.entity_id = hit.entity_id
+                    pres.entity_bits = self.resolve_entity(hit.entity_id).to_bits()
+                    pres.world_pos = hit.point
+                    pres.linear_depth_m = hit.distance
+                self.viewport_ctrl.pane_pickers[pi].push_software_pick_result(req_id, pres)
+            while self.viewport_ctrl.pane_pickers[pi].has_completed_pick():
+                var entry = self.viewport_ctrl.pane_pickers[pi].completed_results.pop(0)
+                var h_req_id = entry[0]
+                var pres = entry[1]
+                var pick_mods = 0
+                var kept = List[Tuple[Int, UInt64, Int]](capacity=len(self.pending_pane_pick_mods))
+                for mi in range(len(self.pending_pane_pick_mods)):
+                    if self.pending_pane_pick_mods[mi][0] == pi and self.pending_pane_pick_mods[mi][1] == h_req_id:
+                        pick_mods = self.pending_pane_pick_mods[mi][2]
+                    else:
+                        kept.append(self.pending_pane_pick_mods[mi])
+                self.pending_pane_pick_mods = kept^
+                var pick_hit = (
+                    pres.hit
+                    and pres.entity_id >= 0
+                    and self.is_alive_id(pres.entity_id)
+                    and (pres.entity_bits == 0 or self.resolve_entity(pres.entity_id).to_bits() == pres.entity_bits)
+                )
+                if not (pick_hit and self.is_entity_locked(pres.entity_id)):
+                    self.click_select(pres.entity_id, pick_hit, (pick_mods & 1) != 0, (pick_mods & 2) != 0)
+                harvested_n += 1
+            while True:
+                var box_h = self.viewport_ctrl.pane_pickers[pi].poll_box_pick_ids()
+                if not box_h[0]:
+                    break
+                var b_add = self.viewport_ctrl.last_box_pick_additive
+                var b_tog = self.viewport_ctrl.last_box_pick_toggle
+                if not b_add and not b_tog:
+                    self.clear_selection()
+                for bi in range(len(box_h[2])):
+                    var beid = box_h[2][bi]
+                    if self.is_alive_id(beid) and (not self.is_entity_locked(beid)) and self.entities[beid].visible:
+                        self.select_entity(beid, multi_select=True, add_only=not b_tog)
+                harvested_n += 1
+        return harvested_n
 
     def sync_offscreen_viewports(mut self):
         """Synchronizes panel-scoped offscreen viewport targets & Quad-View/PiP panes via `viewport_ctrl`
@@ -12505,18 +12722,26 @@ struct FlintStudioState(Movable):
 
     def render_offscreen_viewport_panes(mut self) -> Int:
         """Renders active secondary offscreen panes (Quad-View Persp/Top/Front/Right & PiP) from their
-        real pane cameras and uploads/binds live `OffscreenViewportTarget` RGBA8 textures onto `viewport_ctrl`."""
+        real pane cameras. On Vulkan GPU, renders directly on-device and blits via device-to-device
+        `capture_gpu_pane_texture` (zero CPU readback round-trip!) while dispatching per-pane
+        `VisBufferGpuPicker` requests. Falls back to `render_viewport_capture` only on Tier-0 software."""
         self.sync_offscreen_viewports()
         var need_quad = self.viewport_ctrl.quad_view.enabled
         var need_pip = self.viewport_ctrl.quad_view.pip_enabled and self.viewport_ctrl.quad_view.pip_pane.active
         if not need_quad and not need_pip:
             return 1 if self.viewport_ctrl.any_bound_pane_target() else 0
 
+        var any_pane_pick_pending = False
+        for pi in range(len(self.viewport_ctrl.pane_pickers)):
+            if self.viewport_ctrl.pane_pickers[pi].has_pending_pick or self.viewport_ctrl.pane_pickers[pi].has_pending_box_pick:
+                any_pane_pick_pending = True
+                break
+
         var sig = self.scene_version ^ (UInt64(1 if need_quad else 0) << 40) ^ (UInt64(1 if need_pip else 0) << 41)
         sig ^= UInt64(Int(self.cam_pos.x * 100.0)) * UInt64(0x9E3779B97F4A7C15)
         sig ^= UInt64(Int(self.cam_pos.y * 100.0)) * UInt64(0xBF58476D1CE4E5B9)
         sig ^= UInt64(Int(self.cam_pos.z * 100.0)) * UInt64(0x94D049BB133111EB)
-        if sig == self._last_offscreen_pane_sig and self.viewport_ctrl.any_bound_pane_target():
+        if not any_pane_pick_pending and sig == self._last_offscreen_pane_sig and self.viewport_ctrl.any_bound_pane_target():
             var active_n = 4 if need_quad else 1
             if need_pip:
                 active_n += 1
@@ -12532,6 +12757,15 @@ struct FlintStudioState(Movable):
         var saved_hh = self.cam_ortho_half_height
         var saved_lazy = self.allow_lazy_headless_vulkan
         self.allow_lazy_headless_vulkan = False
+
+        var use_gpu_panes = False
+        var saved_ren_w = 0
+        var saved_ren_h = 0
+        var r_chk = self.app.resources.get_ptr[ScalableRenderer]()
+        if r_chk and r_chk.value()[unsafe_offset=0].uses_vulkan():
+            use_gpu_panes = True
+            saved_ren_w = r_chk.value()[unsafe_offset=0].width
+            saved_ren_h = r_chk.value()[unsafe_offset=0].height
 
         var rendered = 0
         var pane_indices = List[Int]()
@@ -12581,15 +12815,59 @@ struct FlintStudioState(Movable):
             self.fov_y_deg = p_fov
             self.cam_ortho = p_ortho
             self.cam_ortho_half_height = p_hh
-            var cap = self.render_viewport_capture(p_w, p_h, suppress_stdio=True)
-            var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
-            if rend_opt:
-                _ = self.viewport_ctrl.upload_and_bind_pane_pixels(
-                    pi, cap[2], cap[0], cap[1], rend_opt.value()[unsafe_offset=0]
-                )
+            if use_gpu_panes:
+                # Native GPU offscreen pane path: render directly on Vulkan device with `force_readback=False`
+                # and blit GPU-to-GPU via `capture_gpu_pane_texture` (zero CPU readback round-trip!).
+                var rend_gpu = self.app.resources.get_ptr_mut[ScalableRenderer]()
+                if rend_gpu:
+                    ref ren = rend_gpu.value()[unsafe_offset=0]
+                    var prev_rb = ren.gpu_slot[0].force_readback
+                    ren.gpu_slot[0].force_readback = False
+                    if ren.width != p_w or ren.height != p_h:
+                        _ = ren.resize(p_w, p_h)
+                    self._sync_studio_pre_render(
+                        ren.width, ren.height, mounted_packs=0, mcp_clients=0, dt=Float32(1.0 / 60.0), emit_ui=False
+                    )
+                    self.app.schedule.run_stage(
+                        STAGE_LAST, self.app.world, self.app.resources, self.app.pool, self.app.commands
+                    )
+                    self.app.world.flush_commands(self.app.commands)
+                    ren.gpu_slot[0].flush_deferred_frame()
+                    _ = self.viewport_ctrl.capture_gpu_pane_texture(pi, ren)
+                    # Configure parameterized per-pane `VisBufferGpuPicker` & dispatch any queued pick/marquee on-GPU
+                    self.viewport_ctrl.pane_pickers[pi].configure_pane_target(
+                        pi,
+                        ren.gpu_slot[0].output_w,
+                        ren.gpu_slot[0].output_h,
+                        ren.gpu_slot[0].render_w,
+                        ren.gpu_slot[0].render_h,
+                        ren.gpu_slot[0].vis_img.image,
+                        ren.gpu_slot[0].depth_img.image,
+                        ren.gpu_slot[0].desc_set,
+                    )
+                    self.viewport_ctrl.pane_pickers[pi].configure_pane_camera(
+                        p_pos, p_fwd, p_rgt, p_up, p_fov, self.near_z
+                    )
+                    if self.viewport_ctrl.pane_pickers[pi].has_pending_pick:
+                        _ = self.viewport_ctrl.pane_pickers[pi].dispatch_pending_pick(ren.gpu_slot[0])
+                    if self.viewport_ctrl.pane_pickers[pi].has_pending_box_pick:
+                        _ = self.viewport_ctrl.pane_pickers[pi].dispatch_pending_box_pick(ren.gpu_slot[0])
+                    ren.gpu_slot[0].force_readback = prev_rb
             else:
-                self.viewport_ctrl.bind_pane_texture_slot(pi, pi, is_gpu_slot=False)
+                var cap = self.render_viewport_capture(p_w, p_h, suppress_stdio=True)
+                var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+                if rend_opt:
+                    _ = self.viewport_ctrl.upload_and_bind_pane_pixels(
+                        pi, cap[2], cap[0], cap[1], rend_opt.value()[unsafe_offset=0]
+                    )
+                else:
+                    self.viewport_ctrl.bind_pane_texture_slot(pi, pi, is_gpu_slot=False)
             rendered += 1
+
+        if use_gpu_panes and saved_ren_w > 0 and saved_ren_h > 0:
+            var rend_rst = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if rend_rst and (rend_rst.value()[unsafe_offset=0].width != saved_ren_w or rend_rst.value()[unsafe_offset=0].height != saved_ren_h):
+                _ = rend_rst.value()[unsafe_offset=0].resize(saved_ren_w, saved_ren_h)
 
         self.cam_pos = saved_pos
         self.cam_fwd = saved_fwd
@@ -13385,6 +13663,16 @@ struct FlintStudioState(Movable):
                 var c_opt = self.app.world.get_ptr_mut[CameraComponent](cam_ents[i])
                 if c_opt and c_opt.value()[unsafe_offset=0].active:
                     c_opt.value()[unsafe_offset=0].exposure = exp_v
+        if not self._applying_remote_coop:
+            var tw_updates = List[Tuple[String, Float32]]()
+            for ti in range(len(self.pie_tweaks.tweaks)):
+                ref tw = self.pie_tweaks.tweaks[ti]
+                if tw.kind != TWEAK_ACTION:
+                    var prev_opt = self.coop_bridge.synced_tweaks.get(tw.name)
+                    if (not prev_opt) or abs(prev_opt.value() - tw.value) > Float32(1.0e-5):
+                        tw_updates.append((tw.name, tw.value))
+            for ui in range(len(tw_updates)):
+                self.broadcast_tweak_coop(tw_updates[ui][0], tw_updates[ui][1])
 
     def _reset_pie_tweaks_ui(mut self):
         self.pie_tweaks.visible = False
@@ -14145,6 +14433,7 @@ struct FlintStudioState(Movable):
                 sync_rst.value()[unsafe_offset=0].reset()
 
         self._sync_studio_pre_render(screen_w, screen_h, gpu_ms, mounted_packs, mcp_clients, input, dt, emit_ui=emit_ui)
+        _ = self.harvest_routed_pane_picks()
 
         self.app.schedule.run_stage(STAGE_LAST, self.app.world, self.app.resources, self.app.pool, self.app.commands)
         self.app.world.flush_commands(self.app.commands)
@@ -14330,6 +14619,8 @@ struct FlintStudioState(Movable):
             rw_opt.value()[unsafe_offset=0].sun_radiance = ae.sun_radiance
             rw_opt.value()[unsafe_offset=0].ibl_intensity = ae.ibl_intensity
             rw_opt.value()[unsafe_offset=0].camera.exposure = ae.exposure
+        if not self._applying_remote_coop:
+            self.broadcast_art_env_coop()
 
     def apply_mood_preset(mut self, preset: String, update_ecs: Bool = True) -> Bool:
         """Applies one of the 6 Creative 3D mood presets (`golden_hour`, `overcast_studio`, `neon_rain`,

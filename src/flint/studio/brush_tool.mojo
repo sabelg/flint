@@ -9,9 +9,11 @@ Implements `VHUD_TOOL_BRUSH` with 4 unified direct-manipulation 3D viewport brus
 """
 from std.collections import List
 from std.math import abs, cos, max, min, sin, sqrt
+from max.gpu.host import DeviceContext
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
 from flint.core.math import Vec3
+from flint.ml.vk_interop import SharedGpuBuffer
 from flint.procedural.brush_level import (
     BrushAuditOverlaySummary,
     BrushLevel,
@@ -19,7 +21,16 @@ from flint.procedural.brush_level import (
     import_quake_map_brushes,
 )
 from flint.procedural.sdf import SdfGraph
+from flint.procedural.sdf_gpu import (
+    SDF_BRICK_CELLS,
+    SDF_BRUSH_ADD,
+    SDF_BRUSH_SUBTRACT,
+    SDF_GPU_VERT_FLOATS,
+    GpuSdfVolume,
+    SdfZeroReadbackDescriptor,
+)
 from flint.render.font import SdfFont
+from flint.platform.vulkan import VulkanGpu
 from flint.studio.gizmo import project_world_to_viewport
 from flint.ui.draw_list import UI_FLAG_BORDER, UiDrawList
 from flint.ui.flexbox_dock import RectF
@@ -263,8 +274,10 @@ struct BrushStrokeResult(Copyable, Movable):
         self.undo_label = ""
 
 
-struct BrushToolState(Copyable, Movable, Resource):
-    """Live Viewport Brush state wired into `ViewportHud`, `studio_ui_panels`, and MCP v2."""
+struct BrushToolState(Movable, Resource):
+    """Live Viewport Brush state wired into `ViewportHud`, `studio_ui_panels`, and MCP v2.
+    Persists `GpuSdfVolume` and zero-readback `SharedGpuBuffer`s (`verts`, `indices`, `indirect_cmd`)
+    across strokes so GPU SDF sculpting never reallocates VRAM or drops to `bricks_per_axis=4` readback."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F42525553)
 
     var active: Bool
@@ -288,6 +301,11 @@ struct BrushToolState(Copyable, Movable, Resource):
     var committed_sdf_count: Int
     var sdf_target_entity_id: Int
     var sdf_graph: SdfGraph
+    var gpu_sdf_volume: Optional[GpuSdfVolume]
+    var gpu_sdf_verts: SharedGpuBuffer
+    var gpu_sdf_indices: SharedGpuBuffer
+    var gpu_sdf_indirect_cmd: SharedGpuBuffer
+    var gpu_sdf_desc: SdfZeroReadbackDescriptor
     var ai_lasso: AiLassoRegion
     var csg_level: BrushLevel
     var csg_revision: UInt64
@@ -318,6 +336,11 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.committed_sdf_count = 0
         self.sdf_target_entity_id = -1
         self.sdf_graph = SdfGraph()
+        self.gpu_sdf_volume = None
+        self.gpu_sdf_verts = SharedGpuBuffer()
+        self.gpu_sdf_indices = SharedGpuBuffer()
+        self.gpu_sdf_indirect_cmd = SharedGpuBuffer()
+        self.gpu_sdf_desc = SdfZeroReadbackDescriptor()
         self.ai_lasso = AiLassoRegion()
         self.csg_level = BrushLevel("studio_whitebox")
         self.csg_revision = UInt64(0)
@@ -326,35 +349,88 @@ struct BrushToolState(Copyable, Movable, Resource):
         self.csg_audit_overlay_enabled = False
         self.last_csg_audit = BrushAuditOverlaySummary()
 
-    def __init__(out self, *, copy: Self):
-        self.active = copy.active
-        self.mode = copy.mode
-        self.radius_m = copy.radius_m
-        self.strength = copy.strength
-        self.density = copy.density
-        self.decal_rot_deg = copy.decal_rot_deg
-        self.sdf_subtractive = copy.sdf_subtractive
-        self.sdf_smooth_k = copy.sdf_smooth_k
-        self.hover_valid = copy.hover_valid
-        self.hover_pos = copy.hover_pos
-        self.hover_normal = copy.hover_normal
-        self.stroking = copy.stroking
-        self.stroke_seq = copy.stroke_seq
-        self.foliage_instances = copy.foliage_instances.copy()
-        self.decal_stamps = copy.decal_stamps.copy()
-        self.sdf_ops = copy.sdf_ops.copy()
-        self.committed_foliage_count = copy.committed_foliage_count
-        self.committed_decal_count = copy.committed_decal_count
-        self.committed_sdf_count = copy.committed_sdf_count
-        self.sdf_target_entity_id = copy.sdf_target_entity_id
-        self.sdf_graph = copy.sdf_graph.copy()
-        self.ai_lasso = copy.ai_lasso.copy()
-        self.csg_level = copy.csg_level.copy()
-        self.csg_revision = copy.csg_revision
-        self.committed_csg_revision = copy.committed_csg_revision
-        self.csg_entity_ids = copy.csg_entity_ids.copy()
-        self.csg_audit_overlay_enabled = copy.csg_audit_overlay_enabled
-        self.last_csg_audit = copy.last_csg_audit.copy()
+    def ensure_persistent_gpu_sdf(
+        mut self,
+        ctx: DeviceContext,
+        bmin: Vec3,
+        bmax: Vec3,
+        vk_opt: Optional[Pointer[VulkanGpu, MutAnyOrigin]] = None,
+    ) raises -> Bool:
+        """Lazily initializes persistent `GpuSdfVolume` and 3 `SharedGpuBuffer`s (`verts`, `indices`, `indirect_cmd`)."""
+        if not self.gpu_sdf_volume:
+            if self.sdf_graph.root < 0:
+                return False
+            var span = max(
+                max(bmax.x - bmin.x, bmax.y - bmin.y),
+                max(bmax.z - bmin.z, Float32(0.5)),
+            )
+            var vox = max(Float32(0.05), span / Float32(24.0))
+            var vol = GpuSdfVolume(ctx, self.sdf_graph, self.sdf_graph.root, bmin, bmax, vox)
+            self.gpu_sdf_volume = vol^
+
+        ref vol = self.gpu_sdf_volume.value()
+        var need_vert_floats = max(SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS, vol.brick_capacity * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS)
+        var need_idx_words = max(SDF_BRICK_CELLS * 18, vol.brick_capacity * SDF_BRICK_CELLS * 18)
+        if vk_opt:
+            ref vk = vk_opt.value()[unsafe_offset=0]
+            if self.gpu_sdf_verts.num_floats < need_vert_floats:
+                self.gpu_sdf_verts = SharedGpuBuffer.from_vulkan(
+                    vk, need_vert_floats, try_zero_copy=True, try_max_gpu=True, shared_ctx=ctx
+                )
+            if self.gpu_sdf_indices.num_floats < need_idx_words:
+                self.gpu_sdf_indices = SharedGpuBuffer.from_vulkan(
+                    vk, need_idx_words, try_zero_copy=True, try_max_gpu=True, shared_ctx=ctx
+                )
+            if self.gpu_sdf_indirect_cmd.num_floats < 5:
+                self.gpu_sdf_indirect_cmd = SharedGpuBuffer.from_vulkan(
+                    vk, 5, try_zero_copy=True, try_max_gpu=True, shared_ctx=ctx
+                )
+        return True
+
+    def apply_persistent_gpu_sdf_strokes(
+        mut self,
+        ctx: DeviceContext,
+        start_op_idx: Int,
+        bmin: Vec3,
+        bmax: Vec3,
+        vk_opt: Optional[Pointer[VulkanGpu, MutAnyOrigin]] = None,
+    ) raises -> SdfZeroReadbackDescriptor:
+        """Applies new brush strokes `[start_op_idx .. len(sdf_ops))` onto persistent GPU VRAM
+        and extracts compacted Dual-Contouring surface into persistent `SharedGpuBuffer`s with zero CPU readback."""
+        if not self.ensure_persistent_gpu_sdf(ctx, bmin, bmax, vk_opt):
+            return SdfZeroReadbackDescriptor()
+        ref vol = self.gpu_sdf_volume.value()
+        var s0 = max(0, start_op_idx)
+        for i in range(s0, len(self.sdf_ops)):
+            ref op = self.sdf_ops[i]
+            _ = vol.apply_brush_stroke(
+                op.pos,
+                op.radius,
+                op.strength,
+                SDF_BRUSH_SUBTRACT if op.subtractive else SDF_BRUSH_ADD,
+            )
+        # Grow Vulkan shared buffers if dynamic brick allocation expanded `vol.brick_capacity`
+        if vk_opt:
+            _ = self.ensure_persistent_gpu_sdf(ctx, bmin, bmax, vk_opt)
+        var pv: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None
+        if self.gpu_sdf_verts.has_gpu_device_memory():
+            pv = Pointer[SharedGpuBuffer, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.gpu_sdf_verts)))
+        var pi: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None
+        if self.gpu_sdf_indices.has_gpu_device_memory():
+            pi = Pointer[SharedGpuBuffer, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=self.gpu_sdf_indices)))
+        var pind: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None
+        if self.gpu_sdf_indirect_cmd.has_gpu_device_memory():
+            pind = Pointer[SharedGpuBuffer, MutAnyOrigin](
+                unsafe_from_address=Int(Pointer(to=self.gpu_sdf_indirect_cmd))
+            )
+        var desc = self.gpu_sdf_volume.value().extract_surface_zero_readback(
+            shared_verts_out=pv,
+            shared_indices_out=pi,
+            shared_indirect_out=pind,
+            readback_triangle_count=False,
+        )
+        self.gpu_sdf_desc = desc
+        return desc
 
     def pending_foliage_count(self) -> Int:
         return max(0, len(self.foliage_instances) - self.committed_foliage_count)

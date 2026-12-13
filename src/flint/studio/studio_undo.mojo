@@ -530,6 +530,40 @@ def decode_tweak_payload(payload: List[UInt8]) -> Tuple[Bool, String, Float32]:
     return (True, String(unsafe_from_utf8=kb), bitcast[DType.float32](bits))
 
 
+comptime EDLT_OP_PATCH_COMPONENT: UInt8 = 9
+
+
+def encode_component_patch_payload(comp_name: String, patch_json: String) -> List[UInt8]:
+    """Encodes an `EDLT_OP_PATCH_COMPONENT` payload (`u16 name_len + name_utf8 + patch_json_utf8`)."""
+    var nb = comp_name.as_bytes()
+    var jb = patch_json.as_bytes()
+    var nlen = min(65535, len(nb))
+    var out = List[UInt8](capacity=2 + nlen + len(jb))
+    out.append(UInt8(nlen & 0xFF))
+    out.append(UInt8((nlen >> 8) & 0xFF))
+    for i in range(nlen):
+        out.append(nb[i])
+    for i in range(len(jb)):
+        out.append(jb[i])
+    return out^
+
+
+def decode_component_patch_payload(payload: List[UInt8]) -> Tuple[Bool, String, String]:
+    """Decodes an `EDLT_OP_PATCH_COMPONENT` payload into `(ok, comp_name, patch_json)`."""
+    if len(payload) < 2:
+        return (False, String(""), String(""))
+    var nlen = Int(payload[0]) | (Int(payload[1]) << 8)
+    if 2 + nlen > len(payload):
+        return (False, String(""), String(""))
+    var nb = List[UInt8](capacity=nlen)
+    for i in range(nlen):
+        nb.append(payload[2 + i])
+    var jb = List[UInt8](capacity=len(payload) - (2 + nlen))
+    for i in range(2 + nlen, len(payload)):
+        jb.append(payload[i])
+    return (True, String(unsafe_from_utf8=nb), String(unsafe_from_utf8=jb))
+
+
 def _str_to_utf8_bytes(s: String) -> List[UInt8]:
     var sb = s.as_bytes()
     var out = List[UInt8](capacity=len(sb))
@@ -575,22 +609,31 @@ def apply_coop_edlt_v2_to_world(mut world: World, e: Entity, op: CoopOp) -> Bool
         mat.enabled = True
         _ = world.insert[MaterialOverrideComponent](e, mat^)
         return True
-    if op.op_kind == EDLT_OP_PATCH_META or op.op_kind == EDLT_OP_ENV_PATCH or op.op_kind == EDLT_OP_TWEAK_SET:
+    if (
+        op.op_kind == EDLT_OP_PATCH_META
+        or op.op_kind == EDLT_OP_ENV_PATCH
+        or op.op_kind == EDLT_OP_TWEAK_SET
+        or op.op_kind == EDLT_OP_PATCH_COMPONENT
+    ):
         return True
     return False
 
 
 struct StudioCoopBridge(Movable):
-    """Live causal `EDLT` v2 co-editing controller bridging all 8 `EDLT` v2 ops across
-    `CoopOpLog`, per-peer selective undo, MTU-batched replication, ECS `World` application,
-    incremental delta autosave framing (`FLAD`), and 20 Hz `CoopPeerPresence` cursors."""
+    """Live causal `EDLT` v2 co-editing controller bridging all 9 `EDLT` v2 ops (including
+    `EDLT_OP_PATCH_COMPONENT`) across `CoopOpLog`, per-peer selective undo, MTU-batched UDP
+    replication, ECS `World` application, decoupled incremental delta autosave framing (`FLAD`
+    via `autosave_journal_cursor`), and 20 Hz `CoopPeerPresence` cursors."""
     var oplog: CoopOpLog
     var coop_to_entity: Dict[UInt64, UInt64]
     var entity_to_coop: Dict[UInt64, UInt64]
     var entity_meta_names: Dict[UInt64, String]
     var synced_tweaks: Dict[String, Float32]
+    var component_patches: Dict[String, String]
+    var component_patch_hlcs: Dict[String, HybridLogicalClock]
     var latest_env_patch: String
     var autosave_journal: IncrementalAutosaveJournal
+    var autosave_journal_cursor: Int
     var remote_peers: List[CoopPeerPresence]
     var outbound_ops: List[CoopOp]
     var batches_sent: Int
@@ -602,8 +645,11 @@ struct StudioCoopBridge(Movable):
         self.entity_to_coop = Dict[UInt64, UInt64]()
         self.entity_meta_names = Dict[UInt64, String]()
         self.synced_tweaks = Dict[String, Float32]()
+        self.component_patches = Dict[String, String]()
+        self.component_patch_hlcs = Dict[String, HybridLogicalClock]()
         self.latest_env_patch = String("")
         self.autosave_journal = IncrementalAutosaveJournal()
+        self.autosave_journal_cursor = 0
         self.remote_peers = List[CoopPeerPresence]()
         self.outbound_ops = List[CoopOp]()
         self.batches_sent = 0
@@ -1142,13 +1188,103 @@ struct StudioCoopBridge(Movable):
             any_ok = True
         return any_ok
 
+    def record_component_patch(
+        mut self,
+        e: Entity,
+        comp_name: String,
+        prev_json: String,
+        new_json: String,
+        physical_ms: UInt64,
+        mut undo_stack: List[EditorTransaction],
+        label: String = "Coop Component",
+    ) -> Tuple[Bool, CoopOp]:
+        """Records an `EDLT_OP_PATCH_COMPONENT` generic component JSON patch into `CoopOpLog`."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            encode_component_patch_payload(comp_name, prev_json),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            encode_component_patch_payload(comp_name, new_json),
+        )
+        self.oplog.log.append(after_op.copy())
+        self.oplog.applied_count += 1
+        var pkey = String(cid) + ":" + comp_name
+        self.component_patches[pkey] = new_json
+        self.component_patch_hlcs[pkey] = ts
+        self.outbound_ops.append(after_op.copy())
+        var tx = EditorTransaction(TX_PATCH_ENTITY, Int(e.index), label)
+        tx.is_entity_delta = True
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        undo_stack.append(tx^)
+        return (True, after_op^)
+
+    def stamp_existing_tx_component_patch(
+        mut self,
+        e: Entity,
+        comp_name: String,
+        prev_json: String,
+        new_json: String,
+        physical_ms: UInt64,
+        mut tx: EditorTransaction,
+    ) -> Bool:
+        """Records an `EDLT_OP_PATCH_COMPONENT` op into `CoopOpLog` + `outbound_ops` and stamps `tx`."""
+        var cid = self.ensure_coop_id(e)
+        var before_hlc = self.oplog.clock
+        var before_op = CoopOp(
+            before_hlc,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            encode_component_patch_payload(comp_name, prev_json),
+        )
+        var ts = self.oplog.clock.tick_local(physical_ms)
+        var after_op = CoopOp(
+            ts,
+            EDLT_OP_PATCH_COMPONENT,
+            self.oplog.actor_kind,
+            cid,
+            0,
+            0,
+            encode_component_patch_payload(comp_name, new_json),
+        )
+        self.oplog.log.append(after_op.copy())
+        self.oplog.applied_count += 1
+        var pkey = String(cid) + ":" + comp_name
+        self.component_patches[pkey] = new_json
+        self.component_patch_hlcs[pkey] = ts
+        self.outbound_ops.append(after_op.copy())
+        stamp_transaction_hlc(tx, ts, cid, before_op, after_op)
+        return True
+
     def flush_incremental_autosave(mut self) -> UInt64:
-        """Encodes pending ops as an integrity-checked `FLAD` incremental delta autosave frame."""
-        if len(self.outbound_ops) == 0:
+        """Encodes newly logged `CoopOpLog` ops since `autosave_journal_cursor` into an
+        integrity-checked `FLAD` incremental delta frame without ever touching `outbound_ops`."""
+        var total = len(self.oplog.log)
+        if self.autosave_journal_cursor >= total:
             return UInt64(0)
-        var enc = encode_edlt_v2_batch(self.outbound_ops, 65536)
+        var pending = List[CoopOp](capacity=total - self.autosave_journal_cursor)
+        for i in range(self.autosave_journal_cursor, total):
+            pending.append(self.oplog.log[i].copy())
+        var enc = encode_edlt_v2_batch(pending, 65536)
         if enc[1] <= 0:
             return UInt64(0)
+        self.autosave_journal_cursor += enc[1]
         return self.autosave_journal.append_delta_batch(enc[0])
 
     def selective_undo_local(
@@ -1218,6 +1354,22 @@ struct StudioCoopBridge(Movable):
         var applied = 0
         for i in range(len(dec)):
             ref op = dec[i]
+            if op.op_kind == EDLT_OP_PATCH_COMPONENT:
+                var dec_c = decode_component_patch_payload(op.payload)
+                if not dec_c[0]:
+                    continue
+                if op.hlc.peer_id != self.oplog.peer_id:
+                    _ = self.oplog.clock.observe_remote(op.hlc, physical_ms)
+                var pkey = String(op.entity_id) + ":" + dec_c[1]
+                var prev_hlc = self.component_patch_hlcs.get(pkey)
+                if (not prev_hlc) or (op.hlc > prev_hlc.value()):
+                    self.oplog.log.append(op.copy())
+                    self.oplog.applied_count += 1
+                    self.remote_ops_applied += 1
+                    self.component_patches[pkey] = dec_c[2]
+                    self.component_patch_hlcs[pkey] = op.hlc
+                    applied += 1
+                continue
             if not self.oplog.apply_op(op, physical_ms):
                 continue
             self.remote_ops_applied += 1
