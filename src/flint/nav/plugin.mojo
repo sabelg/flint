@@ -13,7 +13,7 @@ Provides:
   (`flint.nav.debug_extract`) before `RenderPlugin` draws `STAGE_LAST`.
 """
 from std.collections import Dict, List
-from std.math import abs, isfinite, max
+from std.math import abs, isfinite, max, min
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -36,9 +36,12 @@ from flint.ecs.world import (
     comp_hash64,
 )
 from flint.nav.navmesh import (
+    NAV_AREA_NULL,
+    NAV_AREA_WALKABLE,
     OBSTACLE_BOX,
     OBSTACLE_CYLINDER,
     OFFMESH_JUMP,
+    NavConvexVolume,
     NavMesh,
     NavMeshConfig,
     NavObstacle,
@@ -661,6 +664,89 @@ def bake_from_physics(
 # Systems
 # ---------------------------------------------------------------------------
 
+def _apply_sparse_carve_to_cache_tiles(
+    mut cache: StreamingNavTileCache,
+    nav: NavMesh,
+    lo: Vec3,
+    hi: Vec3,
+) -> Int:
+    """Applies active `nav.area_volumes` and `nav.obstacles` directly onto overlapping
+    sparse `StreamingNavTileCache.tiles` polygons in O(touched tiles) without full rebuild."""
+    var tw = max(Float32(1.0e-3), cache.cfg.tile_world_size)
+    var tx0 = Int(lo.x // tw) - (1 if lo.x < Float32(0.0) else 0)
+    var tx1 = Int(hi.x // tw)
+    var tz0 = Int(lo.z // tw) - (1 if lo.z < Float32(0.0) else 0)
+    var tz1 = Int(hi.z // tw)
+    var pad = max(Float32(0.0), nav.cfg.walkable_radius * Float32(0.5))
+    var touched_polys = 0
+    for tz in range(tz0, tz1 + 1):
+        for tx in range(tx0, tx1 + 1):
+            var slot = cache.find_tile(tx, tz)
+            if slot < 0 or slot >= len(cache.tiles):
+                continue
+            ref tile = cache.tiles[slot]
+            for pi in range(len(tile.polys)):
+                ref p = tile.polys[pi]
+                var eff = NAV_AREA_WALKABLE
+                for vi in range(len(nav.area_volumes)):
+                    if nav.area_volumes[vi].contains_point(p.center):
+                        eff = nav.area_volumes[vi].area
+                for oi in range(len(nav.obstacles)):
+                    ref o = nav.obstacles[oi]
+                    if not o.active:
+                        continue
+                    if o.overlaps_point(p.center, pad):
+                        eff = NAV_AREA_NULL
+                        break
+                    var inside_v = 0
+                    for k in range(len(p.verts)):
+                        if o.overlaps_point(p.verts[k], Float32(0.0)):
+                            inside_v += 1
+                    if len(p.verts) > 0 and inside_v * 2 >= len(p.verts):
+                        eff = NAV_AREA_NULL
+                        break
+                if p.area != eff:
+                    p.area = eff
+                    touched_polys += 1
+    return touched_polys
+
+
+def carve_obstacle_on_streaming_cache(
+    mut cache: StreamingNavTileCache,
+    mut nav: NavMesh,
+    obs: NavObstacle,
+) -> Int:
+    """Dynamically carves (or updates) a `NavObstacle` directly on sparse `StreamingNavTileCache`
+    tiles and its backing `sparse_tile_mode` `NavMesh` without full-grid rebuilds."""
+    var old_ab = obs.world_aabb(nav.cfg.walkable_radius)
+    var found = False
+    for i in range(len(nav.obstacles)):
+        if nav.obstacles[i].id == obs.id:
+            old_ab = nav.obstacles[i].world_aabb(nav.cfg.walkable_radius)
+            found = True
+            break
+    if found:
+        nav.update_obstacle(obs)
+    else:
+        _ = nav.add_obstacle(obs)
+    var new_ab = obs.world_aabb(nav.cfg.walkable_radius)
+    var u_lo = Vec3(min(old_ab[0].x, new_ab[0].x), min(old_ab[0].y, new_ab[0].y), min(old_ab[0].z, new_ab[0].z))
+    var u_hi = Vec3(max(old_ab[1].x, new_ab[1].x), max(old_ab[1].y, new_ab[1].y), max(old_ab[1].z, new_ab[1].z))
+    return _apply_sparse_carve_to_cache_tiles(cache, nav, u_lo, u_hi)
+
+
+def mark_convex_volume_on_streaming_cache(
+    mut cache: StreamingNavTileCache,
+    mut nav: NavMesh,
+    var vol: NavConvexVolume,
+) -> Int:
+    """Dynamically stamps a `NavConvexVolume` area directly onto overlapping sparse
+    `StreamingNavTileCache` tiles and its backing `sparse_tile_mode` `NavMesh`."""
+    var ab = vol.world_aabb()
+    _ = nav.mark_area(vol^)
+    return _apply_sparse_carve_to_cache_tiles(cache, nav, ab[0], ab[1])
+
+
 def _sys_nav_crowd_step(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -736,6 +822,9 @@ def _sys_nav_crowd_step(
                 else:
                     rebuilt = cache_set.step_rebuild_set_sync(ecs_pw, state.nav_set)
             if rebuilt > 0:
+                for mi in range(state.nav_set.count()):
+                    if state.nav_set.meshes[mi].sparse_tile_mode:
+                        _ = state.nav_set.meshes[mi].carve_sparse_all()
                 if state.nav_set.count() > 0:
                     state.navmesh = state.nav_set.meshes[0].copy()
                 state.last_poly_count = state.total_poly_count()
@@ -776,6 +865,8 @@ def _sys_nav_crowd_step(
                 else:
                     rebuilt = cache.step_rebuild_sync(ecs_pw, state.navmesh)
             if rebuilt > 0:
+                if state.navmesh.sparse_tile_mode:
+                    _ = state.navmesh.carve_sparse_all()
                 state.last_poly_count = state.navmesh.poly_count()
                 if state.last_poly_count > 0:
                     state.baked = True
@@ -838,11 +929,18 @@ def _sys_nav_crowd_step(
         obs_removed.append(bits)
     for bits in obs_removed:
         var oid = state.entity_to_obstacle.pop(bits, -1)
-        _ = state.entity_obstacle_cache.pop(bits, NavObstacle.box(-1, Vec3(), Vec3(0.5, 0.5, 0.5)))
+        var prev_o = state.entity_obstacle_cache.pop(bits, NavObstacle.box(-1, Vec3(), Vec3(0.5, 0.5, 0.5)))
         if oid >= 0:
             state.navmesh.remove_obstacle(oid)
             if use_set:
                 state.nav_set.remove_obstacle(oid)
+            var ab_r = prev_o.world_aabb(state.navmesh.cfg.walkable_radius)
+            if cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
+                _ = _apply_sparse_carve_to_cache_tiles(cache_opt.value()[unsafe_offset=0], state.navmesh, ab_r[0], ab_r[1])
+            if cache_set_opt and use_set:
+                ref cset = cache_set_opt.value()[unsafe_offset=0]
+                for ci in range(min(len(cset.caches), state.nav_set.count())):
+                    _ = _apply_sparse_carve_to_cache_tiles(cset.caches[ci], state.nav_set.meshes[ci], ab_r[0], ab_r[1])
 
     var obs_mask = world.bit_for[NavObstacleComponent]()
     var obs_ents = world.query_entities(obs_mask)
@@ -898,11 +996,20 @@ def _sys_nav_crowd_step(
             if use_set:
                 state.nav_set.add_obstacle(obs)
             state.entity_obstacle_cache[bits] = obs
+            var ab_n = obs.world_aabb(state.navmesh.cfg.walkable_radius)
+            if cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
+                _ = _apply_sparse_carve_to_cache_tiles(cache_opt.value()[unsafe_offset=0], state.navmesh, ab_n[0], ab_n[1])
+            if cache_set_opt and use_set:
+                ref cset = cache_set_opt.value()[unsafe_offset=0]
+                for ci in range(min(len(cset.caches), state.nav_set.count())):
+                    _ = _apply_sparse_carve_to_cache_tiles(cset.caches[ci], state.nav_set.meshes[ci], ab_n[0], ab_n[1])
         else:
             var cached = state.entity_obstacle_cache.get(bits)
             var dirty_obs = True
+            var prev_ab = obs.world_aabb(state.navmesh.cfg.walkable_radius)
             if cached:
                 var prev = cached.value()
+                prev_ab = prev.world_aabb(state.navmesh.cfg.walkable_radius)
                 var pos_d2 = (prev.pos - obs.pos).length_squared()
                 var he_d2 = (prev.half_extents - obs.half_extents).length_squared()
                 var rot_dot = abs(prev.rot.x * obs.rot.x + prev.rot.y * obs.rot.y + prev.rot.z * obs.rot.z + prev.rot.w * obs.rot.w)
@@ -921,6 +1028,15 @@ def _sys_nav_crowd_step(
                     for mi in range(state.nav_set.count()):
                         state.nav_set.meshes[mi].update_obstacle(obs)
                 state.entity_obstacle_cache[bits] = obs
+                var new_ab = obs.world_aabb(state.navmesh.cfg.walkable_radius)
+                var u_lo = Vec3(min(prev_ab[0].x, new_ab[0].x), min(prev_ab[0].y, new_ab[0].y), min(prev_ab[0].z, new_ab[0].z))
+                var u_hi = Vec3(max(prev_ab[1].x, new_ab[1].x), max(prev_ab[1].y, new_ab[1].y), max(prev_ab[1].z, new_ab[1].z))
+                if cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
+                    _ = _apply_sparse_carve_to_cache_tiles(cache_opt.value()[unsafe_offset=0], state.navmesh, u_lo, u_hi)
+                if cache_set_opt and use_set:
+                    ref cset = cache_set_opt.value()[unsafe_offset=0]
+                    for ci in range(min(len(cset.caches), state.nav_set.count())):
+                        _ = _apply_sparse_carve_to_cache_tiles(cset.caches[ci], state.nav_set.meshes[ci], u_lo, u_hi)
 
     # Sync OffMeshLinkComponent entities into `state.navmesh` AND all meshes of `state.nav_set`
     var om_mask = world.bit_for[OffMeshLinkComponent]()

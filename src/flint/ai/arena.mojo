@@ -589,6 +589,26 @@ struct SelfPlayLeague(Copyable, Movable):
         self.players[idx_b] = pb^
         self.matches_played += 1
 
+    def select_matchmaking_batch(mut self, focal_idx: Int, num_envs: Int) -> List[Int]:
+        """Selects `num_envs` Elo-matched opponent indices for vectorized multi-env self-play."""
+        var out = List[Int](capacity=max(1, num_envs))
+        for _ in range(max(1, num_envs)):
+            var pair = self.select_matchmaking_pair(focal_idx)
+            out.append(pair[1] if pair[0] == focal_idx else pair[0])
+        return out^
+
+    def record_match_batch(
+        mut self,
+        focal_idx: Int,
+        opp_indices: List[Int],
+        focal_scores: List[Float64],
+        k_factor: Float64 = 32.0,
+    ):
+        """Records a batch of completed multi-env self-play outcomes in one sweep."""
+        var n = min(len(opp_indices), len(focal_scores))
+        for i in range(n):
+            self.record_match(focal_idx, opp_indices[i], focal_scores[i], k_factor)
+
     def leader_index(self) -> Int:
         var best = 0
         for i in range(1, len(self.players)):

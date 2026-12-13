@@ -281,6 +281,7 @@ struct AnimSyncStateResource(Resource, Movable):
     var flrig_pos: List[Vec3]
     var flrig_orig: List[Vec3]
     var flrig_ang: List[Float32]
+    var flrig_orig_ang: List[Float32]
     var flrig_pin: List[Bool]
     var flrig_rcs: List[RigConstraint]
 
@@ -290,6 +291,7 @@ struct AnimSyncStateResource(Resource, Movable):
         self.flrig_pos = List[Vec3]()
         self.flrig_orig = List[Vec3]()
         self.flrig_ang = List[Float32]()
+        self.flrig_orig_ang = List[Float32]()
         self.flrig_pin = List[Bool]()
         self.flrig_rcs = List[RigConstraint]()
 
@@ -891,6 +893,7 @@ struct RigComponent(SerializableComponent):
     var v2_applied: Bool
     var constraints: List[FrigConstraintDef]
     var sockets: List[FrigSocketDef]
+    var twist_axes: List[Vec3]
 
     def __init__(
         out self,
@@ -906,6 +909,7 @@ struct RigComponent(SerializableComponent):
         self.v2_applied = False
         self.constraints = List[FrigConstraintDef]()
         self.sockets = List[FrigSocketDef]()
+        self.twist_axes = List[Vec3]()
 
     def __init__(out self, *, copy: Self):
         self.rig_ref = copy.rig_ref.copy()
@@ -915,6 +919,7 @@ struct RigComponent(SerializableComponent):
         self.v2_applied = copy.v2_applied
         self.constraints = copy.constraints.copy()
         self.sockets = copy.sockets.copy()
+        self.twist_axes = copy.twist_axes.copy()
 
     def write_bin(self, mut out: BlobWriter):
         self.rig_ref.write_bin(out)
@@ -2831,8 +2836,11 @@ def _sys_anim_motion_matching(
         var ac_opt = world.get_ptr_mut[AnimatorComponent](e)
         var ignore_bid = ac_opt.value()[unsafe_offset=0].ignore_body_id if ac_opt else -1
 
-        # Clamp desired velocity / simulation root to live CharacterControllerComponent when enabled
-        var eff_vel = mm.desired_vel_world
+        # Preserve player stick intent (`mm.desired_vel_world`) for trajectory prediction;
+        # reserve live `CharacterControllerComponent` velocity strictly for stride-warp & root clamping.
+        var desired_vel = mm.desired_vel_world
+        var stride_vel = desired_vel
+        var has_kcc_stride_vel = False
         var kcc_addr = 0
         if mm.clamp_to_kcc:
             var kcc_opt = world.get_ptr[CharacterControllerComponent](e)
@@ -2841,7 +2849,8 @@ def _sys_anim_motion_matching(
                 var kcc_v = kcc_opt.value()[unsafe_offset=0].controller.velocity
                 var kcc_h = Vec3(kcc_v.x, Float32(0.0), kcc_v.z)
                 if kcc_h.length_squared() > Float32(1.0e-4):
-                    eff_vel = kcc_h
+                    stride_vel = kcc_h
+                    has_kcc_stride_vel = True
 
         if mm.backend != MM_BACKEND_SIMD8_DB and mm.has_mm_controller():
             var lmm_res = mm.step_mm_controller(
@@ -2878,7 +2887,7 @@ def _sys_anim_motion_matching(
             sk.skeleton,
             cache.models[m_idx],
             m_idx,
-            eff_vel,
+            desired_vel,
             mm.desired_facing_rad,
             dt,
             mm.ground_y_model,
@@ -2890,6 +2899,8 @@ def _sys_anim_motion_matching(
             phys_addr=phys_addr,
             ignore_body_id=ignore_bid,
             spatial_stride_warp=mm.apply_stride_warp,
+            stride_vel_world=stride_vel,
+            use_stride_vel=has_kcc_stride_vel,
         )
         if mm.apply_stride_warp:
             ac.speed = mm.controller.stride_warp_scale
@@ -3178,6 +3189,93 @@ def _sys_anim_secondary_motion(
                     sk.skeleton.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx])
 
 
+@always_inline
+def _flrig_joint_twist_axis(rc: RigComponent, ji: Int) -> Vec3:
+    if ji >= 0 and ji < len(rc.twist_axes):
+        var ax = rc.twist_axes[ji]
+        if ax.length_squared() > Float32(1.0e-8):
+            return ax.normalized()
+    return Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+
+
+@always_inline
+def _extract_twist_angle(rot: Quat, rest: Quat, twist_axis: Vec3) -> Float32:
+    """Extracts signed twist angle (radians in `[-pi, pi]`) of `rot` relative to `rest` around `twist_axis`."""
+    var rel = rest.conjugate().multiply(rot).normalized()
+    if rel.w < Float32(0.0):
+        rel = Quat(-rel.x, -rel.y, -rel.z, -rel.w)
+    var proj = rel.x * twist_axis.x + rel.y * twist_axis.y + rel.z * twist_axis.z
+    return Float32(2.0) * det_atan2(proj, max(Float32(1.0e-7), rel.w))
+
+
+def _solve_flrig_constraints_into_skel(
+    rc: RigComponent,
+    mut skel: SkeletonInstance,
+    model_opt_idx: Int,
+    cache_opt: Optional[Pointer[AnimAssetCache, MutAnyOrigin]],
+    mut j_pos: List[Vec3],
+    mut j_orig: List[Vec3],
+    mut j_ang: List[Float32],
+    mut j_orig_ang: List[Float32],
+    mut j_pin: List[Bool],
+    mut rcs: List[RigConstraint],
+):
+    var nj = skel.node_count
+    if len(j_pos) < nj:
+        j_pos.resize(nj, Vec3())
+        j_orig.resize(nj, Vec3())
+        j_ang.resize(nj, Float32(0.0))
+        j_orig_ang.resize(nj, Float32(0.0))
+        j_pin.resize(nj, False)
+    else:
+        j_pos.shrink(nj)
+        j_orig.shrink(nj)
+        j_ang.shrink(nj)
+        j_orig_ang.shrink(nj)
+        j_pin.shrink(nj)
+    for ji in range(nj):
+        var gp = skel.pose_global_position(ji)
+        j_pos[ji] = gp
+        j_orig[ji] = gp
+        var rest_r = Quat.identity()
+        if cache_opt and model_opt_idx >= 0:
+            ref mdl = cache_opt.value()[unsafe_offset=0].models[model_opt_idx]
+            if ji < len(mdl.nodes):
+                rest_r = mdl.nodes[ji].base_rotation
+        var axis = _flrig_joint_twist_axis(rc, ji)
+        var ang = _extract_twist_angle(skel.pose.r[ji], rest_r, axis) if ji < skel.pose.count() else Float32(0.0)
+        j_ang[ji] = ang
+        j_orig_ang[ji] = ang
+        j_pin[ji] = skel.parents[ji] < 0
+    rcs.clear()
+    for ci in range(len(rc.constraints)):
+        ref c = rc.constraints[ci]
+        if c.node_a >= 0 and c.node_a < nj:
+            rcs.append(
+                RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
+            )
+    if len(rcs) == 0:
+        return
+    _ = solve_rig_constraints(j_pos, j_ang, j_pin, rcs, 6)
+    var wrote_delta = False
+    for ji in range(nj):
+        var par = skel.parents[ji]
+        if par >= 0 and par < nj:
+            var delta = j_pos[ji] - j_orig[ji]
+            if delta.length_squared() > Float32(1.0e-10):
+                var local_delta = skel.global_rotation(par).conjugate().rotate(delta)
+                skel.pose.t[ji] = skel.pose.t[ji] + local_delta
+                wrote_delta = True
+        var d_ang = j_ang[ji] - j_orig_ang[ji]
+        if abs(d_ang) > Float32(1.0e-6) and ji < skel.pose.count():
+            var axis = _flrig_joint_twist_axis(rc, ji)
+            var q_corr = angle_axis(d_ang, axis)
+            skel.pose.r[ji] = skel.pose.r[ji].multiply(q_corr).normalized()
+            wrote_delta = True
+    if wrote_delta and cache_opt and model_opt_idx >= 0:
+        skel.update_matrices(cache_opt.value()[unsafe_offset=0].models[model_opt_idx])
+
+
 def _sys_anim_flrig_runtime(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -3294,80 +3392,32 @@ def _sys_anim_flrig_runtime(
         var nj = skel.node_count
         if nj < 2:
             continue
+        var m_idx_u = cache_opt.value()[unsafe_offset=0].find_model(sk_comp.model_id) if cache_opt else -1
         var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
         if sync_opt:
             ref sync = sync_opt.value()[unsafe_offset=0]
-            if len(sync.flrig_pos) < nj:
-                sync.flrig_pos.resize(nj, Vec3())
-                sync.flrig_orig.resize(nj, Vec3())
-                sync.flrig_ang.resize(nj, Float32(0.0))
-                sync.flrig_pin.resize(nj, False)
-            else:
-                sync.flrig_pos.shrink(nj)
-                sync.flrig_orig.shrink(nj)
-                sync.flrig_ang.shrink(nj)
-                sync.flrig_pin.shrink(nj)
-            for ji in range(nj):
-                var gp = skel.pose_global_position(ji)
-                sync.flrig_pos[ji] = gp
-                sync.flrig_orig[ji] = gp
-                sync.flrig_ang[ji] = Float32(0.0)
-                sync.flrig_pin[ji] = skel.parents[ji] < 0
-            sync.flrig_rcs.clear()
-            for ci in range(len(rc.constraints)):
-                ref c = rc.constraints[ci]
-                if c.node_a >= 0 and c.node_a < nj:
-                    sync.flrig_rcs.append(
-                        RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
-                    )
-            if len(sync.flrig_rcs) > 0:
-                _ = solve_rig_constraints(sync.flrig_pos, sync.flrig_ang, sync.flrig_pin, sync.flrig_rcs, 6)
-                var wrote_delta = False
-                for ji in range(nj):
-                    var par = skel.parents[ji]
-                    if par >= 0 and par < nj:
-                        var delta = sync.flrig_pos[ji] - sync.flrig_orig[ji]
-                        if delta.length_squared() > Float32(1.0e-10):
-                            var local_delta = skel.global_rotation(par).conjugate().rotate(delta)
-                            skel.pose.t[ji] = skel.pose.t[ji] + local_delta
-                            wrote_delta = True
-                if wrote_delta and cache_opt:
-                    var m_idx_u = cache_opt.value()[unsafe_offset=0].find_model(sk_comp.model_id)
-                    if m_idx_u >= 0:
-                        skel.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx_u])
+            _solve_flrig_constraints_into_skel(
+                rc,
+                skel,
+                m_idx_u,
+                cache_opt,
+                sync.flrig_pos,
+                sync.flrig_orig,
+                sync.flrig_ang,
+                sync.flrig_orig_ang,
+                sync.flrig_pin,
+                sync.flrig_rcs,
+            )
         else:
-            var j_pos = List[Vec3](length=nj, fill=Vec3())
-            var j_orig = List[Vec3](length=nj, fill=Vec3())
-            var j_ang = List[Float32](length=nj, fill=Float32(0.0))
-            var j_pin = List[Bool](length=nj, fill=False)
-            for ji in range(nj):
-                var gp = skel.pose_global_position(ji)
-                j_pos[ji] = gp
-                j_orig[ji] = gp
-                if skel.parents[ji] < 0:
-                    j_pin[ji] = True
-            var rcs = List[RigConstraint](capacity=len(rc.constraints))
-            for ci in range(len(rc.constraints)):
-                ref c = rc.constraints[ci]
-                if c.node_a >= 0 and c.node_a < nj:
-                    rcs.append(
-                        RigConstraint(c.kind, c.node_a, c.node_b, c.target_value, c.min_limit, c.max_limit, c.stiffness)
-                    )
-            if len(rcs) > 0:
-                _ = solve_rig_constraints(j_pos, j_ang, j_pin, rcs, 6)
-                var wrote_delta = False
-                for ji in range(nj):
-                    var par = skel.parents[ji]
-                    if par >= 0 and par < nj:
-                        var delta = j_pos[ji] - j_orig[ji]
-                        if delta.length_squared() > Float32(1.0e-10):
-                            var local_delta = skel.global_rotation(par).conjugate().rotate(delta)
-                            skel.pose.t[ji] = skel.pose.t[ji] + local_delta
-                            wrote_delta = True
-                if wrote_delta and cache_opt:
-                    var m_idx_u = cache_opt.value()[unsafe_offset=0].find_model(sk_comp.model_id)
-                    if m_idx_u >= 0:
-                        skel.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx_u])
+            var j_pos = List[Vec3]()
+            var j_orig = List[Vec3]()
+            var j_ang = List[Float32]()
+            var j_orig_ang = List[Float32]()
+            var j_pin = List[Bool]()
+            var rcs = List[RigConstraint]()
+            _solve_flrig_constraints_into_skel(
+                rc, skel, m_idx_u, cache_opt, j_pos, j_orig, j_ang, j_orig_ang, j_pin, rcs
+            )
 
 
 def _sys_anim_bone_sockets(

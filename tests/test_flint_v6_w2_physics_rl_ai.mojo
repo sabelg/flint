@@ -75,12 +75,24 @@ from flint.ml.flintgym import (
     register_neural_policy_component,
     update_neural_policies,
 )
-from flint.ml.gpu import try_create_max_context
+from flint.ml.gpu import FP, try_create_max_context
 from flint.ml.metatron import G1Sim
-from flint.nav.navmesh import NavMesh, NavPoly, OffMeshLink
+from flint.nav.navmesh import (
+    NAV_AREA_NULL,
+    NavConvexVolume,
+    NavMesh,
+    NavObstacle,
+    NavPoly,
+    OffMeshLink,
+)
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
-from flint.nav.plugin import NavPluginStateResource
+from flint.nav.plugin import (
+    NavPluginStateResource,
+    carve_obstacle_on_streaming_cache,
+    mark_convex_volume_on_streaming_cache,
+)
 from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
+from flint.physics.featherstone import ArticulatedContact, FeatherstoneWorkspace
 from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
 from flint.physics.articulated_asset import (
     ArticulatedJoint,
@@ -1832,6 +1844,190 @@ def test_v10_cutover_featherstone_gpu_shac_cloth_ai() raises:
     print("[PASS] v10 Cutover: Exact 6x6 Featherstone GPU ABA + GPU SHAC d_critic, TetMesh O(N), Cloth v2/CmdQueue, Water/Wind RenderSync, Vehicle/Parkour & Perception/EQS/CoverMap/BT v4")
 
 
+def test_v11_cutover_ccd_featherstone_3dof_eqs_nav_arena() raises:
+    # 1. #039: CCD dynamic-dynamic pair deduplication & per-body resolved TOI
+    var pw_ccd = PhysicsWorld()
+    pw_ccd.gravity = Float32(0.0)
+    var s_a = pw_ccd.add_sphere(Vec3(-1.0, 0.0, 0.0), Float32(0.25), Float32(1.0))
+    var s_b = pw_ccd.add_sphere(Vec3(1.0, 0.0, 0.0), Float32(0.25), Float32(1.0))
+    pw_ccd.bodies[s_a].enable_ccd = True
+    pw_ccd.bodies[s_b].enable_ccd = True
+    pw_ccd.bodies[s_a].linear_vel = Vec3(80.0, 0.0, 0.0)
+    pw_ccd.bodies[s_b].linear_vel = Vec3(-80.0, 0.0, 0.0)
+    pw_ccd.step(Float32(1.0 / 30.0))
+    # Neither high-speed dynamic sphere may tunnel past the other
+    assert_true(pw_ccd.bodies[s_a].pos.x <= pw_ccd.bodies[s_b].pos.x + Float32(0.05), "Deduplicated dynamic-dynamic CCD must prevent head-on tunneling")
+    assert_true(isfinite(pw_ccd.bodies[s_a].linear_vel.x) and isfinite(pw_ccd.bodies[s_b].linear_vel.x))
+
+    # 2. #040: Preallocated FeatherstoneWorkspace + once-per-step Delassus multi-contact PGS with friction
+    var art = FeatherstoneArticulation("v11_delassus")
+    var l0 = ArticulationLink(
+        "root",
+        -1,
+        ARTIC_JOINT_FREE,
+        Vec3d(0.0, 1.0, 0.0),
+        SpatialTransform(),
+        SpatialInertia.from_box(Float64(4.0), Vec3d(0.3, 0.3, 0.3)),
+    )
+    _ = art.add_link(l0^)
+    var l1 = ArticulationLink(
+        "arm",
+        0,
+        ARTIC_JOINT_REVOLUTE,
+        Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.4, 0.0)),
+        SpatialInertia.from_box(Float64(1.5), Vec3d(0.1, 0.4, 0.1)),
+    )
+    _ = art.add_link(l1^)
+    art.q[4] = Float64(0.5)
+    art.qd[4] = Float64(-3.0)  # falling downward at -3 m/s
+    art.qd[3] = Float64(1.5)   # sliding sideways at +1.5 m/s
+    var ws = FeatherstoneWorkspace()
+    ws.prepare_kinematics(art)
+    ws.add_contact(
+        0, -1, True, 0.0, Vec3d(0.0, 0.2, 0.0), Vec3d(0.0, 1.0, 0.0),
+        Float64(0.02), Float64(0.6), Float64(0.0), Vec3(), Vec3d(), 0.0, 0.0, 0.0,
+    )
+    ws.add_contact(
+        1, -1, True, 0.0, Vec3d(0.0, -0.2, 0.0), Vec3d(0.0, 1.0, 0.0),
+        Float64(0.03), Float64(0.6), Float64(0.0), Vec3(), Vec3d(), 0.0, 0.0, 0.0,
+    )
+    var solved_n = ws.solve_contacts_delassus(art, Float64(1.0 / 60.0), pgs_iters=8)
+    assert_equal(solved_n, 2)
+    assert_true(art.qd[4] > Float64(-1.0), "Delassus PGS must arrest downward root contact velocity")
+    assert_true(art.qd[3] < Float64(1.49), "Delassus PGS friction must oppose tangential sliding")
+    # Re-solve reusing the exact same workspace buffers (zero new link allocations)
+    var cap_v = len(ws.v_links)
+    _ = ws.solve_contacts_delassus(art, Float64(1.0 / 60.0), pgs_iters=4)
+    assert_equal(len(ws.v_links), cap_v)
+
+    # 3. #041: Single source of truth CharacterControllerComponent.controller.cfg roundtrip
+    var kcc_cfg = CharacterControllerConfig()
+    kcc_cfg.radius = Float32(0.42)
+    kcc_cfg.half_height = Float32(0.92)
+    var kcc_comp = CharacterControllerComponent(Vec3(1.0, 2.0, 3.0), kcc_cfg)
+    var kw = BlobWriter()
+    kcc_comp.write_bin(kw)
+    var kr = BlobReader(kw.data.copy())
+    var kcc_comp2 = CharacterControllerComponent.read_bin(kr, CharacterControllerComponent.SCHEMA_VERSION)
+    assert_true(abs(kcc_comp2.controller.cfg.radius - Float32(0.42)) < Float32(1.0e-5))
+    assert_true(abs(kcc_comp2.controller.cfg.half_height - Float32(0.92)) < Float32(1.0e-5))
+
+    # 4. #045: 3-DOF Ball-Joint GpuFeatherstoneBatchedWorld + exact _quat_log_vec + rq.rotate(0,0,1) yaw + real contact_slot flags
+    var ball_cols = List[BatchedColliderSpec]()
+    ball_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    var fs3 = GpuFeatherstoneBatchedWorld(
+        num_envs=4, num_dofs=3, colliders=ball_cols, dt=Float32(0.02), substeps=2, use_free_base=True, ball_joints=True,
+    )
+    assert_equal(fs3.num_links, 3)
+    assert_equal(fs3.num_dofs, 9)
+    # Assign 90-degree yaw rotation around Y to env 0 root_quat -> rq.rotate(0,0,1) = (+1, 0, 0)
+    fs3.root_quat[0] = Float32(0.0)
+    fs3.root_quat[1] = Float32(0.70710678)
+    fs3.root_quat[2] = Float32(0.0)
+    fs3.root_quat[3] = Float32(0.70710678)
+    fs3.root_vel[0] = Float32(2.0)  # moving along +X, which is heading-forward for 90 deg yaw!
+    fs3.root_vel[2] = Float32(0.0)
+    var act3 = List[Float32](length=4 * 9, fill=Float32(0.15))
+    fs3.step_cpu(act3)
+    # Verify finite 108-dim AMP observation, rq.rotate(0,0,1) heading-local velocity (obs[3] = v_fwd * 0.25 ~= 0.5),
+    # stripped yaw in q_loc (obs[7] ~= 1.0), and real contact_slot flag at obs[101]
+    assert_true(isfinite(fs3.obs[0]) and isfinite(fs3.obs[1]) and isfinite(fs3.obs[3]))
+    assert_true(fs3.obs[3] > Float32(0.35) and abs(fs3.obs[1]) < Float32(0.25), "rq.rotate(0,0,1) yaw canonicalization must map +X velocity to heading-local +Z")
+    assert_true(fs3.obs[7] > Float32(0.9), "Yaw canonicalization must strip heading yaw from q_loc")
+    assert_true(fs3.obs[101] >= Float32(0.0) and fs3.obs[101] <= Float32(1.0))
+    # Also execute 3-DOF ball-joint step on live MAX GPU if available
+    var g_ctx3 = try_create_max_context()
+    if g_ctx3:
+        fs3.ensure_gpu_resident()
+        var ctx3 = fs3.gpu_ctx.value()
+        var d_act3 = ctx3.enqueue_create_buffer[DType.float32](len(act3))
+        var h_act3 = ctx3.enqueue_create_host_buffer[DType.float32](len(act3))
+        for i in range(len(act3)):
+            h_act3[i] = act3[i]
+        ctx3.enqueue_copy(d_act3, h_act3)
+        ctx3.synchronize()
+        fs3.step_gpu_resident(FP(unsafe_from_address=Int(d_act3.unsafe_ptr())), sync=True)
+        fs3.sync_host_from_gpu()
+        assert_true(fs3.gpu_step_dispatches >= 1)
+        assert_true(isfinite(fs3.obs[0]) and isfinite(fs3.rew[0]))
+
+    # 5. #086: Global EnvQueryManager.max_ops_per_frame fair slicing & automatic despawn reaping
+    var eqm = EnvQueryManager()
+    eqm.max_ops_per_frame = 6
+    var nav_eq = _make_bridge_navmesh()
+    var pw_eq = PhysicsWorld()
+    var ecs_eq = World()
+    var e_live = ecs_eq.spawn()
+    var e_dead = ecs_eq.spawn()
+    var q1 = EnvQuery.ring(Vec3(2.0, 0.0, 1.0), Float32(0.5), Float32(2.0), rings=2, points_per_ring=8)
+    _ = q1.add_distance_test(Vec3(2.0, 0.0, 1.0), weight=Float32(1.0), prefer_far=False)
+    var q2 = EnvQuery.ring(Vec3(2.0, 0.0, 1.0), Float32(0.5), Float32(2.0), rings=2, points_per_ring=8)
+    _ = q2.add_distance_test(Vec3(2.0, 0.0, 1.0), weight=Float32(1.0), prefer_far=False)
+    var h_live = eqm.submit_for_entity(e_live, q1, nav_eq)
+    var h_dead = eqm.submit_for_entity(e_dead, q2, nav_eq)
+    # Despawn e_dead -> step_budgeted_ecs must reap h_dead automatically and cap ops_this_frame <= 6
+    _ = ecs_eq.despawn(e_dead)
+    _ = eqm.step_budgeted_ecs(ecs_eq, nav_eq, pw_eq, reset_budget=True)
+    assert_equal(eqm.status(h_dead), EQS_STATUS_IDLE)
+    assert_true(eqm.reaped_queries >= 1, "EnvQueryManager must reap queries whose requester entity was despawned")
+    assert_true(eqm.ops_this_frame <= eqm.max_ops_per_frame, "EnvQueryManager must enforce global max_ops_per_frame budget")
+    # Continue frames until h_live completes
+    for _ in range(10):
+        _ = eqm.step_budgeted_ecs(ecs_eq, nav_eq, pw_eq, reset_budget=True)
+        if eqm.status(h_live) == EQS_STATUS_DONE:
+            break
+    assert_equal(eqm.status(h_live), EQS_STATUS_DONE)
+
+    # 6. #087: Sparse NavObstacle & NavConvexVolume dynamic carving on StreamingNavTileCache (2 disjoint tiles)
+    var pw_sc = PhysicsWorld()
+    _ = pw_sc.add_box(Vec3(4.0, -0.5, 2.0), Vec3(5.0, 0.5, 3.0), Float32(0.0))
+    var scfg = StreamingNavConfig()
+    scfg.tile_world_size = Float32(4.0)
+    scfg.tile_pad_m = Float32(0.5)
+    var scache = StreamingNavTileCache(scfg)
+    var nm_carve = NavMesh()
+    _ = scache.ensure_tile(0, 0)
+    _ = scache.ensure_tile(1, 0)
+    var nav_pool = JobPool()
+    _ = nav_pool.start(2)
+    _ = scache.rebuild_all_dirty(pw_sc, nm_carve, nav_pool)
+    nav_pool.stop()
+    # Carve a dynamic box obstacle on tile (0,0) and a NavConvexVolume on disjoint tile (1,0)
+    var obs_box = NavObstacle.box(77, Vec3(2.0, 0.0, 2.0), Vec3(1.5, 1.0, 1.5))
+    var carved_cnt = carve_obstacle_on_streaming_cache(scache, nm_carve, obs_box)
+    assert_true(carved_cnt >= 1, "Sparse obstacle carving must mark overlapping StreamingNavTileCache polygons")
+    var vol_pts: List[Vec3] = [
+        Vec3(4.2, 0.0, 0.2), Vec3(7.8, 0.0, 0.2), Vec3(7.8, 0.0, 3.8), Vec3(4.2, 0.0, 3.8),
+    ]
+    var cvol = NavConvexVolume(vol_pts, Float32(-1.0), Float32(2.0), area=3)
+    var marked_vol = mark_convex_volume_on_streaming_cache(scache, nm_carve, cvol^)
+    assert_true(marked_vol >= 1, "Sparse NavConvexVolume carving must update overlapping StreamingNavTileCache polygons")
+
+    # 7. #088: VecMultiAgentEnv.step_hybrid_batch & multi-env LeaguePolicyBridge batching
+    var duel_proto = ZeroSumDuelEnv()
+    var vma = VecMultiAgentEnv[ZeroSumDuelEnv](duel_proto, num_envs=4)
+    _ = vma.reset_all(UInt64(42))
+    var batch_disc = List[Int](length=4 * vma.n_agents, fill=1)
+    var batch_cont = List[Float32](length=4 * vma.n_agents * 2, fill=Float32(0.5))
+    var hbatch = vma.step_hybrid_batch(batch_disc, batch_cont, cont_dim=2)
+    assert_equal(len(hbatch.dones), 4)
+    assert_equal(len(hbatch.rewards), 4 * vma.n_agents)
+
+    var lpb = LeaguePolicyBridge(seed=UInt64(99))
+    var focal_tr = VecPolicyTrainer(obs_dim=vma.obs_dim, act_dim=4, hid_dim=16, seed=UInt32(11))
+    var opp_tr = VecPolicyTrainer(obs_dim=vma.obs_dim, act_dim=4, hid_dim=16, seed=UInt32(22))
+    var p_focal = lpb.register_policy(focal_tr.export_league_policy("alpha", frozen=False))
+    _ = lpb.register_policy(opp_tr.export_league_policy("beta", frozen=True))
+    var pair_batch = lpb.league.select_matchmaking_batch(p_focal, 3)
+    assert_equal(len(pair_batch), 3)
+    var m_batch = lpb.run_neural_self_play_batch(
+        vma, focal_tr, p_focal, n_steps=8, ppo_epochs=1, base_seed=UInt64(77)
+    )
+    assert_true(m_batch.total_env_steps >= 32 and isfinite(m_batch.mean_task_reward))
+    print("[PASS] v11-D Cutover: CCD Dedup (#039), Delassus Workspace (#040), Unified KCC (#041), 3-DOF Ball-Joint GPU Featherstone (#045/#054), Budgeted/Reaped EQS (#086), Sparse StreamingNav Carving (#087) & Hybrid VecMultiAgent/League Batch (#088)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -1847,4 +2043,5 @@ def main() raises:
     test_round3_v7_physics_nav_ai_rl_cutover()
     test_v9_cutover_physics_artic_kcc_vehicle_rl()
     test_v10_cutover_featherstone_gpu_shac_cloth_ai()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (14/14)")
+    test_v11_cutover_ccd_featherstone_3dof_eqs_nav_arena()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (15/15)")

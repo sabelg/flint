@@ -1,44 +1,21 @@
-"""Resident BF16 denoiser projections on a MAX device. NVIDIA uses warp MMA."""
+"""Resident BF16 denoiser projections on a MAX device, delegated onto `Gen3dGpuRuntime` & `flint.ml.gen3d_gpu`."""
 from std.math import exp, tanh
-from std.utils import StaticTuple
-from std.sys import is_nvidia_gpu
 from std.ffi import external_call
-from max.gpu import block_idx, global_idx, thread_idx
-from max.gpu.sync import barrier
-from std.memory import bitcast, unsafe_stack_allocation
-from max.gpu.compute.mma import ld_matrix, mma
+from std.memory import bitcast
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
-from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
-from flint.ml.gpu import TC_ACT_GELU, TC_ACT_NONE, TC_ACT_SILU
+from flint.ml.gen3d_gpu import (
+    Gen3dGpuRuntime,
+    _g3d_adapter_merge_bf16_kernel,
+    _g3d_euler_cfg_step_bf16_kernel,
+    _project_tiled,
+)
+from flint.ml.gpu import FP, TC_ACT_GELU, TC_ACT_NONE, TC_ACT_SILU
 from flint.ml.tensor import DT_BF16, Tensor, dequantize_matmul_cpu
 from flint.ml.safetensors import SafeTensorWeights
 
 comptime ACT_NONE: Int = 0
 comptime ACT_GELU: Int = 1
 comptime ACT_SILU: Int = 2
-
-
-def _euler_cfg_step_bf16(
-    target: Pointer[BFloat16, MutAnyOrigin],
-    vel_uncond: Pointer[BFloat16, MutAnyOrigin],
-    vel_pos: Pointer[BFloat16, MutAnyOrigin],
-    total: Int32,
-    guidance: Float32,
-    dt: Float32,
-    has_cfg: Int32,
-):
-    """GPU-resident BF16 Euler + optional Classifier-Free Guidance latent update."""
-    var i = Int(global_idx.x)
-    if i >= Int(total):
-        return
-    var vu = Float32(vel_uncond.unsafe_load(i))
-    var v = vu
-    if has_cfg != 0:
-        var vp = Float32(vel_pos.unsafe_load(i))
-        var delta = Float32(BFloat16(vp - vu))
-        v = Float32(BFloat16(vu + Float32(BFloat16(guidance * delta))))
-    var cur = Float32(target.unsafe_load(i))
-    target.unsafe_store(i, BFloat16(cur + Float32(BFloat16(dt * v))))
 
 
 @fieldwise_init
@@ -57,178 +34,6 @@ struct ResidentRunStats(Copyable, Movable):
     var host_downloads: Int
     var host_syncs: Int
     var used_gpu: Bool
-
-
-def _project(
-    a: Pointer[BFloat16, MutAnyOrigin],
-    w: Pointer[BFloat16, MutAnyOrigin],
-    result: Pointer[Float32, MutAnyOrigin],
-    num_rows: Int32,
-    inner: Int32,
-    num_cols: Int32,
-):
-    var m = Int(num_rows)
-    var k = Int(inner)
-    var n = Int(num_cols)
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var tile = thread // 32
-    var tiles_n = (n + 7) // 8
-    var row = 16 * (tile // tiles_n)
-    var col = 8 * (tile % tiles_n)
-    if row >= m:
-        return
-    comptime if is_nvidia_gpu():
-        var acc = SIMD[DType.float32, 4](0)
-        var group = lane // 4
-        var pair = 2 * (lane % 4)
-        for first in range(0, k, 16):
-            var af = SIMD[DType.bfloat16, 8](0)
-            var bf = SIMD[DType.bfloat16, 4](0)
-            comptime for j in range(8):
-                var r = row + group + 8 * ((j // 2) % 2)
-                var inner = first + pair + (j % 2) + 8 * (j // 4)
-                if r < m and inner < k:
-                    af[j] = a.unsafe_load(r * k + inner)
-            comptime for j in range(4):
-                var inner = first + pair + j % 2 + 8 * (j // 2)
-                if col + group < n and inner < k:
-                    bf[j] = w.unsafe_load((col + group) * k + inner)
-            var previous = acc
-            mma(acc, af, bf, previous)
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            var c = col + pair + j % 2
-            if r < m and c < n:
-                result.unsafe_store(r * n + c, acc[j])
-    else:
-        for j in range(lane, 128, 32):
-            var r = row + j // 8
-            var c = col + j % 8
-            if r < m and c < n:
-                var sum = Float32(0)
-                for i in range(k):
-                    sum += Float32(a.unsafe_load(r * k + i)) * Float32(
-                        w.unsafe_load(c * k + i)
-                    )
-                result.unsafe_store(r * n + c, sum)
-
-
-def _project_tiled[
-    dtype: DType = DType.float32
-](
-    a: Pointer[BFloat16, MutAnyOrigin],
-    w: Pointer[BFloat16, MutAnyOrigin],
-    result: Pointer[Scalar[dtype], MutAnyOrigin],
-    num_rows: Int32,
-    inner: Int32,
-    num_cols: Int32,
-):
-    # The four warps share 64 rows of inputs and weights for each 32-channel slice.
-    # Padding the shared stride keeps simultaneous fragment reads in different banks.
-    var tid = Int(thread_idx.x)
-    var lane = tid % 32
-    var group = lane // 4
-    var pair = lane % 4 * 2
-    var k = Int(inner)
-    var n = Int(num_cols)
-    var base_row = Int(block_idx.y) * 64
-    var base_col = Int(block_idx.x) * 64
-    var wr = (tid // 64) * 32
-    var wc = ((tid // 32) % 2) * 32
-    var sm = unsafe_stack_allocation[
-        128 * 40, BFloat16, address_space=.SHARED
-    ]()
-    var sums = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
-    for first in range(0, k, 32):
-        comptime for chunk in range(2):
-            var r = tid // 4 + 32 * chunk
-            var off = tid % 4 * 8
-            var v = SIMD[DType.bfloat16, 8](0)
-            if base_row + r < Int(num_rows):
-                v = a.unsafe_load[width=8]((base_row + r) * k + first + off)
-            sm.unsafe_store(r * 40 + off, v)
-            var weight = SIMD[DType.bfloat16, 8](0)
-            if base_col + r < n:
-                weight = w.unsafe_load[width=8](
-                    (base_col + r) * k + first + off
-                )
-            sm.unsafe_store((64 + r) * 40 + off, weight)
-        barrier()
-        comptime for part in range(2):
-            var bs = StaticTuple[SIMD[DType.bfloat16, 4], 4](fill=0)
-            comptime for target in range(4):
-                var wp = (
-                    (64 + wc + 8 * target + lane % 8) * 40
-                    + 16 * part
-                    + 8 * ((lane // 8) % 2)
-                )
-                bs[target] = ld_matrix[4](sm.unsafe_offset(wp))
-            comptime for m in range(2):
-                var ap = (
-                    (wr + m * 16 + lane % 16) * 40
-                    + 16 * part
-                    + 8 * (lane // 16)
-                )
-                var af = ld_matrix[8](sm.unsafe_offset(ap))
-                comptime for target in range(4):
-                    var prev = sums[m * 4 + target]
-                    mma(sums[m * 4 + target], af, bs[target], prev)
-        barrier()
-    comptime for m in range(2):
-        comptime for target in range(4):
-            comptime for j in range(4):
-                var r = base_row + wr + 16 * m + group + 8 * (j // 2)
-                var c = base_col + wc + target * 8 + pair + j % 2
-                if r < Int(num_rows) and c < n:
-                    result.unsafe_store(
-                        r * n + c, sums[m * 4 + target][j].cast[dtype]()
-                    )
-
-
-def _adapter_merge(
-    down: Pointer[Float32, MutAnyOrigin],
-    up: Pointer[Float32, MutAnyOrigin],
-    weight: Pointer[BFloat16, MutAnyOrigin],
-    rows: Int32,
-    cols: Int32,
-    rank: Int32,
-):
-    # PyTorch's CUDA FP32 high-precision matmul uses TF32 tensor cores here.
-    var thread = Int(global_idx.x)
-    var lane = thread % 32
-    var warp = thread // 32
-    var tiles = (Int(cols) + 7) // 8
-    var row = (warp // tiles) * 16
-    var col = (warp % tiles) * 8
-    if row >= Int(rows):
-        return
-    var group = lane // 4
-    var sub = lane % 4
-    var acc = SIMD[DType.float32, 4](0)
-    for first in range(0, Int(rank), 8):
-        var a = SIMD[DType.float32, 4](0)
-        var b = SIMD[DType.float32, 2](0)
-        comptime for j in range(4):
-            var r = row + group + 8 * (j % 2)
-            var k = first + sub + 4 * (j // 2)
-            if r < Int(rows) and k < Int(rank):
-                a[j] = up.unsafe_load(r * Int(rank) + k)
-        comptime for j in range(2):
-            var k = first + sub + 4 * j
-            if col + group < Int(cols) and k < Int(rank):
-                b[j] = down.unsafe_load(k * Int(cols) + col + group)
-        var prev = acc
-        mma(acc, a, b, prev)
-    comptime for j in range(4):
-        var r = row + group + 8 * (j // 2)
-        var c = col + 2 * sub + j % 2
-        if r < Int(rows) and c < Int(cols):
-            var i = r * Int(cols) + c
-            var delta = BFloat16(acc[j])
-            weight.unsafe_store(
-                i, BFloat16(Float32(weight.unsafe_load(i)) + Float32(delta))
-            )
 
 
 struct UltraTexGpu(Movable):
@@ -335,7 +140,7 @@ struct UltraTexGpu(Movable):
         )
         var id = self.weight_id(base, key, co, k)
         var warps = ((co + 15) // 16) * ((k + 7) // 8)
-        self.ctx.enqueue_function[_adapter_merge](
+        self.ctx.enqueue_function[_g3d_adapter_merge_bf16_kernel](
             down.unsafe_ptr(),
             up.unsafe_ptr(),
             self.weights[id].unsafe_ptr(),
@@ -382,16 +187,20 @@ struct UltraTexGpu(Movable):
                     block_dim=128,
                 )
             else:
-                var threads = ((nrows + 15) // 16) * ((co + 7) // 8) * 32
-                self.ctx.enqueue_function[_project](
-                    self.input.unsafe_ptr(),
-                    self.weights[id].unsafe_ptr(),
-                    self.output.unsafe_ptr(),
-                    Int32(nrows),
-                    Int32(k),
-                    Int32(co),
-                    grid_dim=(threads + 127) // 128,
-                    block_dim=128,
+                ref gm = self.rt.gpu.value()
+                var in_ptr = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(self.input.unsafe_ptr()))
+                var w_ptr = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(self.weights[id].unsafe_ptr()))
+                var out_ptr = FP(unsafe_from_address=Int(self.output.unsafe_ptr()))
+                gm.matmul_mixed_tc_dev[DType.bfloat16, DType.bfloat16, DType.float32, True](
+                    in_ptr,
+                    w_ptr,
+                    out_ptr,
+                    out_ptr,
+                    False,
+                    nrows,
+                    k,
+                    co,
+                    TC_ACT_NONE,
                 )
             self.ctx.enqueue_copy(
                 self.host_output.create_sub_buffer[DType.float32](
@@ -551,7 +360,7 @@ struct UltraTexGpu(Movable):
         """Update `target_dev` in-place on GPU with one Euler (+ optional CFG) diffusion step."""
         if total_elems <= 0:
             return
-        self.ctx.enqueue_function[_euler_cfg_step_bf16](
+        self.ctx.enqueue_function[_g3d_euler_cfg_step_bf16_kernel](
             target_dev.unsafe_ptr(),
             vel_u_dev.unsafe_ptr(),
             vel_p_dev.unsafe_ptr(),

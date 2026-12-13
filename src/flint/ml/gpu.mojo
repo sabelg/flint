@@ -13,6 +13,7 @@ from std.collections import Dict
 from std.ffi import external_call
 from std.math import exp, erf, tanh, sqrt
 from std.sys import is_nvidia_gpu
+from std.utils import StaticTuple
 from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.compute.mma import mma
 from max.gpu.memory import AddressSpace
@@ -213,13 +214,27 @@ comptime AT_ROWS: Int = 128     # query rows (threads) per block
 comptime AT_KEYS: Int = 32      # keys per shared-memory tile
 
 
-def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32, MutAnyOrigin],
-                          v: Pointer[Float32, MutAnyOrigin], o: Pointer[Float32, MutAnyOrigin],
-                          L: Int32, S: Int32, H: Int32, D: Int32, scale: Float32, row_blocks: Int32):
+def _attn_kernel[
+    DP: Int,
+    DT: DType = DType.float32,
+](
+    q: Pointer[Scalar[DT], MutAnyOrigin],
+    k: Pointer[Scalar[DT], MutAnyOrigin],
+    v: Pointer[Scalar[DT], MutAnyOrigin],
+    o: Pointer[Scalar[DT], MutAnyOrigin],
+    L: Int32,
+    S: Int32,
+    H: Int32,
+    D: Int32,
+    scale: Float32,
+    row_blocks: Int32,
+):
     """softmax(scale q k^T) v for one query row per thread (online softmax), K / V tiles of 32
-    keys staged in shared memory as FP16 tiles; layouts Q [X, L, H, D], K / V [X, S, H, D]; head dim D <= DP."""
-    var Ks = stack_allocation[AT_KEYS * DP, Float16, address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[AT_KEYS * DP, Float16, address_space=AddressSpace.SHARED]()
+    keys staged in shared memory as FP16/BF16 tiles; layouts Q [X, L, H, D], K / V [X, S, H, D]; head dim D <= DP.
+    Supports native `DType.float32`, `DType.float16`, and `DType.bfloat16` activations."""
+    comptime SH_DT = DType.float16 if DT == DType.float32 else DT
+    var Ks = stack_allocation[AT_KEYS * DP, Scalar[SH_DT], address_space=AddressSpace.SHARED]()
+    var Vs = stack_allocation[AT_KEYS * DP, Scalar[SH_DT], address_space=AddressSpace.SHARED]()
     var t = Int(thread_idx.x)
     var blk = Int(block_idx.x)
     var rb = blk % Int(row_blocks)
@@ -236,7 +251,7 @@ def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32,
     if live:
         var qb = ((x * ll + l) * hh + h) * dd
         for d in range(dd):
-            qv[d] = q.unsafe_offset(qb + d).unsafe_load() * scale
+            qv[d] = Float32(q.unsafe_offset(qb + d).unsafe_load()) * scale
     var acc = SIMD[DType.float32, DP](0)
     var mx: Float32 = -3.0e38
     var den: Float32 = 0
@@ -246,12 +261,12 @@ def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32,
         while e < AT_KEYS * DP:
             var j = e // DP
             var d = e % DP
-            var kv: Float16 = 0
-            var vv: Float16 = 0
+            var kv = Scalar[SH_DT](0)
+            var vv = Scalar[SH_DT](0)
             if s0 + j < ss and d < dd:
                 var kb = ((x * ss + s0 + j) * hh + h) * dd + d
-                kv = Float16(k.unsafe_offset(kb).unsafe_load())
-                vv = Float16(v.unsafe_offset(kb).unsafe_load())
+                kv = k.unsafe_offset(kb).unsafe_load().cast[SH_DT]()
+                vv = v.unsafe_offset(kb).unsafe_load().cast[SH_DT]()
             Ks[unsafe_offset=e] = kv
             Vs[unsafe_offset=e] = vv
             e += AT_ROWS
@@ -279,7 +294,7 @@ def _attn_kernel[DP: Int](q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32,
         var ob = ((x * ll + l) * hh + h) * dd
         var inv = 1.0 / den
         for d in range(dd):
-            o.unsafe_offset(ob + d).unsafe_store(acc[d] * inv)
+            o.unsafe_offset(ob + d).unsafe_store(Scalar[DT](acc[d] * inv))
 
 
 comptime AW_THREADS: Int = 128
@@ -421,18 +436,30 @@ def gpu_unary_supported(code: Int) -> Bool:
         or code == GU_EXP or code == GU_TANH or code == GU_SIGMOID or code == GU_RECIP
 
 
-def _ew_binary_kernel(a: FP, b: FP, o: FP, n: Int32, period: Int32, mode: Int32, code: Int32,
-                      scalar: Float32, swap: Int32):
-    """o[i] = a[i] op b[...]: mode 0 b[i], 1 the scalar, 2 b[i % period]; swap: b op a."""
+def _ew_binary_kernel[
+    DT: DType = DType.float32,
+](
+    a: Pointer[Scalar[DT], MutAnyOrigin],
+    b: Pointer[Scalar[DT], MutAnyOrigin],
+    o: Pointer[Scalar[DT], MutAnyOrigin],
+    n: Int32,
+    period: Int32,
+    mode: Int32,
+    code: Int32,
+    scalar: Float32,
+    swap: Int32,
+):
+    """o[i] = a[i] op b[...]: mode 0 b[i], 1 the scalar, 2 b[i % period]; swap: b op a.
+    Supports native `DType.float32`, `DType.float16`, and `DType.bfloat16` buffers."""
     var i = Int(global_idx.x)
     if i >= Int(n):
         return
-    var x = a.unsafe_offset(i).unsafe_load()
+    var x = Float32(a.unsafe_offset(i).unsafe_load())
     var y = scalar
     if mode == 0:
-        y = b.unsafe_offset(i).unsafe_load()
+        y = Float32(b.unsafe_offset(i).unsafe_load())
     elif mode == 2:
-        y = b.unsafe_offset(i % Int(period)).unsafe_load()
+        y = Float32(b.unsafe_offset(i % Int(period)).unsafe_load())
     if swap != 0:
         var t = x
         x = y
@@ -451,14 +478,22 @@ def _ew_binary_kernel(a: FP, b: FP, o: FP, n: Int32, period: Int32, mode: Int32,
         r = max(x, y)
     else:
         r = min(x, y)
-    o.unsafe_offset(i).unsafe_store(r)
+    o.unsafe_offset(i).unsafe_store(Scalar[DT](r))
 
 
-def _ew_unary_kernel(a: FP, o: FP, n: Int32, code: Int32):
+def _ew_unary_kernel[
+    DT: DType = DType.float32,
+](
+    a: Pointer[Scalar[DT], MutAnyOrigin],
+    o: Pointer[Scalar[DT], MutAnyOrigin],
+    n: Int32,
+    code: Int32,
+):
+    """Element-wise unary op supporting native `DType.float32`, `DType.float16`, and `DType.bfloat16`."""
     var i = Int(global_idx.x)
     if i >= Int(n):
         return
-    var x = a.unsafe_offset(i).unsafe_load()
+    var x = Float32(a.unsafe_offset(i).unsafe_load())
     var r: Float32
     var c = Int(code)
     if c == GU_ERF:
@@ -481,11 +516,22 @@ def _ew_unary_kernel(a: FP, o: FP, n: Int32, code: Int32):
         r = bf16_round(x)
     else:
         r = 1.0 / x
-    o.unsafe_offset(i).unsafe_store(r)
+    o.unsafe_offset(i).unsafe_store(Scalar[DT](r))
 
 
-def _layer_norm_kernel(x: FP, g: FP, b: FP, o: FP, n: Int32, eps: Float32, has_b: Int32):
-    """One block per row: (x - mean) / sqrt(var + eps) * g (+ b) over the last axis."""
+def _layer_norm_kernel[
+    DT: DType = DType.float32,
+](
+    x: Pointer[Scalar[DT], MutAnyOrigin],
+    g: Pointer[Scalar[DT], MutAnyOrigin],
+    b: Pointer[Scalar[DT], MutAnyOrigin],
+    o: Pointer[Scalar[DT], MutAnyOrigin],
+    n: Int32,
+    eps: Float32,
+    has_b: Int32,
+):
+    """One block per row: (x - mean) / sqrt(var + eps) * g (+ b) over the last axis.
+    Accumulates statistics in FP32 and supports native `DType.float32`, `DType.float16`, and `DType.bfloat16`."""
     var sh = stack_allocation[LN_THREADS, Float32, address_space=AddressSpace.SHARED]()
     var t = Int(thread_idx.x)
     var nn = Int(n)
@@ -493,7 +539,7 @@ def _layer_norm_kernel(x: FP, g: FP, b: FP, o: FP, n: Int32, eps: Float32, has_b
     var s: Float32 = 0
     var i = t
     while i < nn:
-        s += x.unsafe_offset(base + i).unsafe_load()
+        s += Float32(x.unsafe_offset(base + i).unsafe_load())
         i += LN_THREADS
     sh[unsafe_offset=t] = s
     barrier()
@@ -508,7 +554,7 @@ def _layer_norm_kernel(x: FP, g: FP, b: FP, o: FP, n: Int32, eps: Float32, has_b
     var q: Float32 = 0
     i = t
     while i < nn:
-        var d = x.unsafe_offset(base + i).unsafe_load() - mean
+        var d = Float32(x.unsafe_offset(base + i).unsafe_load()) - mean
         q += d * d
         i += LN_THREADS
     sh[unsafe_offset=t] = q
@@ -522,10 +568,10 @@ def _layer_norm_kernel(x: FP, g: FP, b: FP, o: FP, n: Int32, eps: Float32, has_b
     var inv = 1.0 / sqrt(sh[unsafe_offset=0] / Float32(nn) + eps)
     i = t
     while i < nn:
-        var y = (x.unsafe_offset(base + i).unsafe_load() - mean) * inv * g.unsafe_offset(i).unsafe_load()
+        var y = (Float32(x.unsafe_offset(base + i).unsafe_load()) - mean) * inv * Float32(g.unsafe_offset(i).unsafe_load())
         if has_b != 0:
-            y += b.unsafe_offset(i).unsafe_load()
-        o.unsafe_offset(base + i).unsafe_store(y)
+            y += Float32(b.unsafe_offset(i).unsafe_load())
+        o.unsafe_offset(base + i).unsafe_store(Scalar[DT](y))
         i += LN_THREADS
 
 
@@ -685,10 +731,14 @@ def _apply_tc_act(v: Float32, act_mode: Int32) -> Float32:
 
 def _mm_tc_mma_kernel[
     TRANS_B: Bool,
+    ACT_DTYPE: DType = DType.float32,
+    W_DTYPE: DType = DType.float32,
+    OUT_DTYPE: DType = DType.float32,
+    MMA_DTYPE: DType = DType.bfloat16,
 ](
-    a: FP,
-    b: FP,
-    c: FP,
+    a: Pointer[Scalar[ACT_DTYPE], MutAnyOrigin],
+    b: Pointer[Scalar[W_DTYPE], MutAnyOrigin],
+    c: Pointer[Scalar[OUT_DTYPE], MutAnyOrigin],
     bias: FP,
     m_i: Int32,
     k_i: Int32,
@@ -696,12 +746,13 @@ def _mm_tc_mma_kernel[
     has_bias: Int32,
     act_mode: Int32,
 ):
-    """Warp-cooperative BF16 Tensor-Core `mma` GEMM (`16x8x16` per warp) with shared-memory
-    BF16 tile staging (`As_sh`/`Bs_sh`) and optional fused bias & activation.
+    """Unified mixed-precision warp-cooperative Tensor-Core `mma` GEMM (`16x8x16` per warp)
+    parameterized over `(ACT_DTYPE, W_DTYPE, OUT_DTYPE, MMA_DTYPE)` with shared-memory
+    tile staging (`As_sh`/`Bs_sh`) and optional fused bias & activation.
 
     Computes `C[m, n] = act(A[m, k] @ B[k, n] + bias[n])` when `TRANS_B == False`,
     or `C[m, n] = act(A[m, k] @ B[n, k]^T + bias[n])` when `TRANS_B == True`.
-    Executes hardware `max.gpu.compute.mma` on NVIDIA GPUs and falls back cleanly on non-NVIDIA targets.
+    Executes hardware `max.gpu.compute.mma` (FP16 or BF16) on NVIDIA GPUs and falls back cleanly on non-NVIDIA targets.
     """
     var m = Int(m_i)
     var k = Int(k_i)
@@ -715,8 +766,121 @@ def _mm_tc_mma_kernel[
     var row = 16 * (tile // tiles_n)
     var col = 8 * (tile % tiles_n)
 
-    # Shared-memory BF16 tile staging per 4-warp (128-thread) block:
+    # Shared-memory MMA tile staging per 4-warp (128-thread) block:
     # 4 warps * (16x16 A tile + 8x16 B tile) = 3 KiB shared memory.
+    var As_sh = stack_allocation[4 * 16 * 16, Scalar[MMA_DTYPE], address_space=AddressSpace.SHARED]()
+    var Bs_sh = stack_allocation[4 * 8 * 16, Scalar[MMA_DTYPE], address_space=AddressSpace.SHARED]()
+    var a_base = warp_in_blk * 256
+    var b_base = warp_in_blk * 128
+
+    comptime if is_nvidia_gpu():
+        var acc = SIMD[DType.float32, 4](0)
+        var group = lane // 4
+        var pair = 2 * (lane % 4)
+        for first in range(0, k, 16):
+            # Cooperative warp load of 16x16 A tile (256 elems = 8 per lane) into shared MMA tile
+            comptime for q in range(8):
+                var e = lane + q * 32
+                var lr = e // 16
+                var lk = e % 16
+                var gr = row + lr
+                var gk = first + lk
+                var av = Scalar[MMA_DTYPE](0)
+                if gr < m and gk < k:
+                    av = a.unsafe_offset(gr * k + gk).unsafe_load().cast[MMA_DTYPE]()
+                As_sh[unsafe_offset=a_base + e] = av
+            # Cooperative warp load of 8x16 B tile (128 elems = 4 per lane) into shared MMA tile
+            comptime for q in range(4):
+                var e = lane + q * 32
+                var lc = e // 16
+                var lk = e % 16
+                var gc = col + lc
+                var gk = first + lk
+                var bv = Scalar[MMA_DTYPE](0)
+                if gc < n and gk < k:
+                    comptime if TRANS_B:
+                        bv = b.unsafe_offset(gc * k + gk).unsafe_load().cast[MMA_DTYPE]()
+                    else:
+                        bv = b.unsafe_offset(gk * n + gc).unsafe_load().cast[MMA_DTYPE]()
+                Bs_sh[unsafe_offset=b_base + e] = bv
+            barrier()
+            if row < m:
+                var af = SIMD[MMA_DTYPE, 8](0)
+                var bf = SIMD[MMA_DTYPE, 4](0)
+                comptime for j in range(8):
+                    var lr = group + 8 * ((j // 2) % 2)
+                    var lk = pair + (j % 2) + 8 * (j // 4)
+                    af[j] = As_sh[unsafe_offset=a_base + lr * 16 + lk]
+                comptime for j in range(4):
+                    var lk = pair + (j % 2) + 8 * (j // 2)
+                    var lc = group
+                    bf[j] = Bs_sh[unsafe_offset=b_base + lc * 16 + lk]
+                var prev = acc
+                mma(acc, af, bf, prev)
+            barrier()
+        if row >= m:
+            return
+        comptime for j in range(4):
+            var r = row + group + 8 * (j // 2)
+            var cc = col + pair + (j % 2)
+            if r < m and cc < n:
+                var v = acc[j]
+                if has_bias != 0:
+                    v += bias.unsafe_offset(cc).unsafe_load()
+                c.unsafe_offset(r * n + cc).unsafe_store(Scalar[OUT_DTYPE](_apply_tc_act(v, act_mode)))
+    else:
+        if row >= m:
+            return
+        for j in range(lane, 128, 32):
+            var r = row + j // 8
+            var cc = col + j % 8
+            if r < m and cc < n:
+                var acc_s: Float32 = 0.0
+                for kk in range(k):
+                    var av = Float32(a.unsafe_offset(r * k + kk).unsafe_load())
+                    var bv: Float32
+                    comptime if TRANS_B:
+                        bv = Float32(b.unsafe_offset(cc * k + kk).unsafe_load())
+                    else:
+                        bv = Float32(b.unsafe_offset(kk * n + cc).unsafe_load())
+                    acc_s += av * bv
+                if has_bias != 0:
+                    acc_s += bias.unsafe_offset(cc).unsafe_load()
+                c.unsafe_offset(r * n + cc).unsafe_store(Scalar[OUT_DTYPE](_apply_tc_act(acc_s, act_mode)))
+
+
+def _mm_tc_mma_i8_kernel[
+    TRANS_B: Bool,
+    ACT_DTYPE: DType = DType.float32,
+    OUT_DTYPE: DType = DType.float32,
+](
+    a: Pointer[Scalar[ACT_DTYPE], MutAnyOrigin],
+    b_i8: Pointer[Int8, MutAnyOrigin],
+    c: Pointer[Scalar[OUT_DTYPE], MutAnyOrigin],
+    bias: FP,
+    m_i: Int32,
+    k_i: Int32,
+    n_i: Int32,
+    scale: Float32,
+    zero_point: Int32,
+    has_bias: Int32,
+    act_mode: Int32,
+):
+    """INT8-weight Tensor-Core `mma` GEMM (`16x8x16` per warp) dequantizing INT8 weights on the fly
+    into shared BF16 tiles (`Bs_sh`) and accumulating in FP32 with optional fused bias & activation."""
+    var m = Int(m_i)
+    var k = Int(k_i)
+    var n = Int(n_i)
+    var zp = Float32(Int(zero_point))
+    var thread = Int(global_idx.x)
+    var local_tid = Int(thread_idx.x)
+    var warp_in_blk = local_tid // 32
+    var lane = thread % 32
+    var tile = thread // 32
+    var tiles_n = (n + 7) // 8
+    var row = 16 * (tile // tiles_n)
+    var col = 8 * (tile % tiles_n)
+
     var As_sh = stack_allocation[4 * 16 * 16, BFloat16, address_space=AddressSpace.SHARED]()
     var Bs_sh = stack_allocation[4 * 8 * 16, BFloat16, address_space=AddressSpace.SHARED]()
     var a_base = warp_in_blk * 256
@@ -727,7 +891,6 @@ def _mm_tc_mma_kernel[
         var group = lane // 4
         var pair = 2 * (lane % 4)
         for first in range(0, k, 16):
-            # Cooperative warp load of 16x16 A tile (256 elems = 8 per lane) into shared BF16 tile
             comptime for q in range(8):
                 var e = lane + q * 32
                 var lr = e // 16
@@ -736,9 +899,8 @@ def _mm_tc_mma_kernel[
                 var gk = first + lk
                 var av = BFloat16(0)
                 if gr < m and gk < k:
-                    av = BFloat16(a.unsafe_offset(gr * k + gk).unsafe_load())
+                    av = BFloat16(Float32(a.unsafe_offset(gr * k + gk).unsafe_load()))
                 As_sh[unsafe_offset=a_base + e] = av
-            # Cooperative warp load of 8x16 B tile (128 elems = 4 per lane) into shared BF16 tile
             comptime for q in range(4):
                 var e = lane + q * 32
                 var lc = e // 16
@@ -747,10 +909,12 @@ def _mm_tc_mma_kernel[
                 var gk = first + lk
                 var bv = BFloat16(0)
                 if gc < n and gk < k:
+                    var qi: Int32
                     comptime if TRANS_B:
-                        bv = BFloat16(b.unsafe_offset(gc * k + gk).unsafe_load())
+                        qi = Int32(b_i8.unsafe_offset(gc * k + gk).unsafe_load())
                     else:
-                        bv = BFloat16(b.unsafe_offset(gk * n + gc).unsafe_load())
+                        qi = Int32(b_i8.unsafe_offset(gk * n + gc).unsafe_load())
+                    bv = BFloat16((Float32(qi) - zp) * scale)
                 Bs_sh[unsafe_offset=b_base + e] = bv
             barrier()
             if row < m:
@@ -776,7 +940,7 @@ def _mm_tc_mma_kernel[
                 var v = acc[j]
                 if has_bias != 0:
                     v += bias.unsafe_offset(cc).unsafe_load()
-                c.unsafe_offset(r * n + cc).unsafe_store(_apply_tc_act(v, act_mode))
+                c.unsafe_offset(r * n + cc).unsafe_store(Scalar[OUT_DTYPE](_apply_tc_act(v, act_mode)))
     else:
         if row >= m:
             return
@@ -786,16 +950,16 @@ def _mm_tc_mma_kernel[
             if r < m and cc < n:
                 var acc_s: Float32 = 0.0
                 for kk in range(k):
-                    var av = a.unsafe_offset(r * k + kk).unsafe_load()
-                    var bv: Float32
+                    var av = Float32(a.unsafe_offset(r * k + kk).unsafe_load())
+                    var qi: Int32
                     comptime if TRANS_B:
-                        bv = b.unsafe_offset(cc * k + kk).unsafe_load()
+                        qi = Int32(b_i8.unsafe_offset(cc * k + kk).unsafe_load())
                     else:
-                        bv = b.unsafe_offset(kk * n + cc).unsafe_load()
-                    acc_s += av * bv
+                        qi = Int32(b_i8.unsafe_offset(kk * n + cc).unsafe_load())
+                    acc_s += av * (Float32(qi) - zp) * scale
                 if has_bias != 0:
                     acc_s += bias.unsafe_offset(cc).unsafe_load()
-                c.unsafe_offset(r * n + cc).unsafe_store(_apply_tc_act(acc_s, act_mode))
+                c.unsafe_offset(r * n + cc).unsafe_store(Scalar[OUT_DTYPE](_apply_tc_act(acc_s, act_mode)))
 
 
 def _mm_tc_mma_typed_kernel[
@@ -812,97 +976,10 @@ def _mm_tc_mma_typed_kernel[
     has_bias: Int32,
     act_mode: Int32,
 ):
-    """Native FP16 / BF16 Tensor-Core `mma` GEMM (`16x8x16` per warp) operating directly on
-    byte-pooled (`pool_bytes` / `SharedGpuBuffer.from_vulkan_typed`) FP16/BF16 device activations."""
-    var m = Int(m_i)
-    var k = Int(k_i)
-    var n = Int(n_i)
-    var thread = Int(global_idx.x)
-    var local_tid = Int(thread_idx.x)
-    var warp_in_blk = local_tid // 32
-    var lane = thread % 32
-    var tile = thread // 32
-    var tiles_n = (n + 7) // 8
-    var row = 16 * (tile // tiles_n)
-    var col = 8 * (tile % tiles_n)
-
-    var As_sh = stack_allocation[4 * 16 * 16, Scalar[ACT_DTYPE], address_space=AddressSpace.SHARED]()
-    var Bs_sh = stack_allocation[4 * 8 * 16, Scalar[ACT_DTYPE], address_space=AddressSpace.SHARED]()
-    var a_base = warp_in_blk * 256
-    var b_base = warp_in_blk * 128
-
-    comptime if is_nvidia_gpu():
-        var acc = SIMD[DType.float32, 4](0)
-        var group = lane // 4
-        var pair = 2 * (lane % 4)
-        for first in range(0, k, 16):
-            comptime for q in range(8):
-                var e = lane + q * 32
-                var lr = e // 16
-                var lk = e % 16
-                var gr = row + lr
-                var gk = first + lk
-                var av = Scalar[ACT_DTYPE](0)
-                if gr < m and gk < k:
-                    av = a.unsafe_offset(gr * k + gk).unsafe_load()
-                As_sh[unsafe_offset=a_base + e] = av
-            comptime for q in range(4):
-                var e = lane + q * 32
-                var lc = e // 16
-                var lk = e % 16
-                var gc = col + lc
-                var gk = first + lk
-                var bv = Scalar[ACT_DTYPE](0)
-                if gc < n and gk < k:
-                    comptime if TRANS_B:
-                        bv = b.unsafe_offset(gc * k + gk).unsafe_load()
-                    else:
-                        bv = b.unsafe_offset(gk * n + gc).unsafe_load()
-                Bs_sh[unsafe_offset=b_base + e] = bv
-            barrier()
-            if row < m:
-                var af = SIMD[ACT_DTYPE, 8](0)
-                var bf = SIMD[ACT_DTYPE, 4](0)
-                comptime for j in range(8):
-                    var lr = group + 8 * ((j // 2) % 2)
-                    var lk = pair + (j % 2) + 8 * (j // 4)
-                    af[j] = As_sh[unsafe_offset=a_base + lr * 16 + lk]
-                comptime for j in range(4):
-                    var lk = pair + (j % 2) + 8 * (j // 2)
-                    var lc = group
-                    bf[j] = Bs_sh[unsafe_offset=b_base + lc * 16 + lk]
-                var prev = acc
-                mma(acc, af, bf, prev)
-            barrier()
-        if row >= m:
-            return
-        comptime for j in range(4):
-            var r = row + group + 8 * (j // 2)
-            var cc = col + pair + (j % 2)
-            if r < m and cc < n:
-                var v = acc[j]
-                if has_bias != 0:
-                    v += bias.unsafe_offset(cc).unsafe_load()
-                c.unsafe_offset(r * n + cc).unsafe_store(Scalar[ACT_DTYPE](_apply_tc_act(v, act_mode)))
-    else:
-        if row >= m:
-            return
-        for j in range(lane, 128, 32):
-            var r = row + j // 8
-            var cc = col + j % 8
-            if r < m and cc < n:
-                var acc_s: Float32 = 0.0
-                for kk in range(k):
-                    var av = Float32(a.unsafe_offset(r * k + kk).unsafe_load())
-                    var bv: Float32
-                    comptime if TRANS_B:
-                        bv = Float32(b.unsafe_offset(cc * k + kk).unsafe_load())
-                    else:
-                        bv = Float32(b.unsafe_offset(kk * n + cc).unsafe_load())
-                    acc_s += av * bv
-                if has_bias != 0:
-                    acc_s += bias.unsafe_offset(cc).unsafe_load()
-                c.unsafe_offset(r * n + cc).unsafe_store(Scalar[ACT_DTYPE](_apply_tc_act(acc_s, act_mode)))
+    """Thin alias delegating native FP16 / BF16 Tensor-Core GEMM to the unified `_mm_tc_mma_kernel`."""
+    _mm_tc_mma_kernel[TRANS_B, ACT_DTYPE, ACT_DTYPE, ACT_DTYPE, ACT_DTYPE](
+        a, b, c, bias, m_i, k_i, n_i, has_bias, act_mode
+    )
 
 
 def _act_typed_kernel[
@@ -1508,6 +1585,7 @@ struct GpuMatmul(Movable):
     var ext_caps: Dict[Int, Int]
     var ext_dtypes: Dict[Int, Int]                # dtype tag per external slot (DT_F32/DT_F16/DT_BF16/DT_I8)
     var ext_bytes: Dict[Int, Int]                 # raw byte capacity per external slot
+    var ext_images: Dict[Int, StaticTuple[Int, 6]] # externally bound VkImage->CUDA/HIP mipmapped arrays
     var next_ext_slot: Int
     var downloads: Int
     var uploads: Int
@@ -1556,6 +1634,7 @@ struct GpuMatmul(Movable):
         self.ext_caps = Dict[Int, Int]()
         self.ext_dtypes = Dict[Int, Int]()
         self.ext_bytes = Dict[Int, Int]()
+        self.ext_images = Dict[Int, StaticTuple[Int, 6]]()
         self.next_ext_slot = -1
         self.downloads = 0
         self.uploads = 0
@@ -1893,6 +1972,61 @@ struct GpuMatmul(Movable):
         var nb = self.ext_bytes.get(slot)
         return nb.value() if nb else 0
 
+    def bind_external_image(
+        mut self,
+        slot: Int,
+        ext_mem_handle: Int,
+        mipmapped_array_handle: Int,
+        level0_array_handle: Int,
+        width: Int,
+        height: Int,
+        dtype: Int,
+    ):
+        """Bind an imported `SharedGpuImage` (`VkImage` opaque FD -> CUDA/HIP mipmapped array) at `slot`."""
+        self.ext_images[slot] = StaticTuple[Int, 6](
+            ext_mem_handle, mipmapped_array_handle, level0_array_handle, width, height, dtype
+        )
+
+    def alloc_external_image_slot(
+        mut self,
+        ext_mem_handle: Int,
+        mipmapped_array_handle: Int,
+        level0_array_handle: Int,
+        width: Int,
+        height: Int,
+        dtype: Int,
+    ) -> Int:
+        """Allocate a fresh non-colliding negative slot ID bound to a `SharedGpuImage` handle."""
+        var slot = self.next_ext_slot
+        self.next_ext_slot -= 1
+        self.bind_external_image(
+            slot, ext_mem_handle, mipmapped_array_handle, level0_array_handle, width, height, dtype
+        )
+        return slot
+
+    def unbind_external_image(mut self, slot: Int):
+        if slot in self.ext_images:
+            _ = self.ext_images.pop(slot, StaticTuple[Int, 6](0, 0, 0, 0, 0, DT_F16))
+
+    def is_external_image(self, slot: Int) -> Bool:
+        return slot in self.ext_images
+
+    def external_image_dims(self, slot: Int) -> Tuple[Int, Int, Int]:
+        """Return `(width, height, dtype)` for a bound `SharedGpuImage` slot."""
+        var info = self.ext_images.get(slot)
+        if info:
+            var t = info.value()
+            return (t[3], t[4], t[5])
+        return (0, 0, DT_F16)
+
+    def external_image_array_handle(self, slot: Int) -> Int:
+        """Return the CUDA/HIP level-0 array handle (or mipmapped array handle) for a bound image slot."""
+        var info = self.ext_images.get(slot)
+        if info:
+            var t = info.value()
+            return t[2] if t[2] != 0 else t[1]
+        return 0
+
     def release(mut self, slot: Int):
         """Returns a pooled buffer; later kernels on the in-order stream may reuse it safely."""
         if slot in self.ext_ptrs:
@@ -2191,17 +2325,198 @@ struct GpuMatmul(Movable):
 
     def binary_dev(mut self, code: Int, pa: FP, pb: FP, po: FP, n: Int, period: Int, mode: Int, scalar: Float32,
                    swap: Bool) raises:
-        self.ctx.enqueue_function[_ew_binary_kernel](
+        self.ctx.enqueue_function[_ew_binary_kernel[DType.float32]](
             pa, pb, po, Int32(n), Int32(max(period, 1)), Int32(mode), Int32(code), scalar, Int32(1 if swap else 0),
             grid_dim=(n + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK)
 
     def unary_dev(mut self, code: Int, pa: FP, po: FP, n: Int) raises:
-        self.ctx.enqueue_function[_ew_unary_kernel](pa, po, Int32(n), Int32(code),
+        self.ctx.enqueue_function[_ew_unary_kernel[DType.float32]](pa, po, Int32(n), Int32(code),
                                                     grid_dim=(n + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK)
 
     def layer_norm_dev(mut self, px: FP, pg: FP, pb: FP, po: FP, rows: Int, n: Int, eps: Float32, has_b: Bool) raises:
-        self.ctx.enqueue_function[_layer_norm_kernel](px, pg, pb, po, Int32(n), eps, Int32(1 if has_b else 0),
+        self.ctx.enqueue_function[_layer_norm_kernel[DType.float32]](px, pg, pb, po, Int32(n), eps, Int32(1 if has_b else 0),
                                                       grid_dim=rows, block_dim=LN_THREADS)
+
+    def attention_typed_dev(
+        mut self,
+        dtype: Int,
+        slot_q: Int,
+        slot_k: Int,
+        slot_v: Int,
+        slot_o: Int,
+        X: Int,
+        L: Int,
+        S: Int,
+        H: Int,
+        D: Int,
+        scale: Float32,
+    ) raises -> Bool:
+        """Native `DT_F16` / `DT_BF16` / `DT_F32` online-softmax multi-head attention over byte-pooled or external typed slots."""
+        if D > 128 or D <= 0:
+            return False
+        var rbk = (L + AT_ROWS - 1) // AT_ROWS
+        var grid = X * H * rbk
+        var aq = Int(self.ptr_bytes(slot_q))
+        var ak = Int(self.ptr_bytes(slot_k))
+        var av = Int(self.ptr_bytes(slot_v))
+        var ao = Int(self.ptr_bytes(slot_o))
+        if dtype == DT_F16:
+            var pq = Pointer[Float16, MutAnyOrigin](unsafe_from_address=aq)
+            var pk = Pointer[Float16, MutAnyOrigin](unsafe_from_address=ak)
+            var pv = Pointer[Float16, MutAnyOrigin](unsafe_from_address=av)
+            var po = Pointer[Float16, MutAnyOrigin](unsafe_from_address=ao)
+            if D <= 16:
+                self.ctx.enqueue_function[_attn_kernel[16, DType.float16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            elif D <= 32:
+                self.ctx.enqueue_function[_attn_kernel[32, DType.float16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            elif D <= 64:
+                self.ctx.enqueue_function[_attn_kernel[64, DType.float16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            else:
+                self.ctx.enqueue_function[_attn_kernel[128, DType.float16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            return True
+        if dtype == DT_BF16:
+            var pq = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=aq)
+            var pk = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ak)
+            var pv = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=av)
+            var po = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ao)
+            if D <= 16:
+                self.ctx.enqueue_function[_attn_kernel[16, DType.bfloat16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            elif D <= 32:
+                self.ctx.enqueue_function[_attn_kernel[32, DType.bfloat16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            elif D <= 64:
+                self.ctx.enqueue_function[_attn_kernel[64, DType.bfloat16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            else:
+                self.ctx.enqueue_function[_attn_kernel[128, DType.bfloat16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
+            return True
+        return self.attention_dev(
+            FP(unsafe_from_address=aq), FP(unsafe_from_address=ak),
+            FP(unsafe_from_address=av), FP(unsafe_from_address=ao),
+            X, L, S, H, D, scale,
+        )
+
+    def binary_typed_dev(
+        mut self,
+        dtype: Int,
+        code: Int,
+        slot_a: Int,
+        slot_b: Int,
+        slot_o: Int,
+        n: Int,
+        period: Int,
+        mode: Int,
+        scalar: Float32,
+        swap: Bool,
+    ) raises:
+        """Native `DT_F16` / `DT_BF16` / `DT_F32` element-wise binary op on byte-pooled or external typed slots."""
+        if n <= 0:
+            return
+        var aa = Int(self.ptr_bytes(slot_a))
+        var ab = Int(self.ptr_bytes(slot_b)) if mode != 1 else aa
+        var ao = Int(self.ptr_bytes(slot_o))
+        var per = Int32(max(period, 1))
+        var sw = Int32(1 if swap else 0)
+        var grid = (n + EW_BLOCK - 1) // EW_BLOCK
+        if dtype == DT_F16:
+            self.ctx.enqueue_function[_ew_binary_kernel[DType.float16]](
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=aa),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ab),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ao),
+                Int32(n), per, Int32(mode), Int32(code), scalar, sw,
+                grid_dim=grid, block_dim=EW_BLOCK,
+            )
+        elif dtype == DT_BF16:
+            self.ctx.enqueue_function[_ew_binary_kernel[DType.bfloat16]](
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=aa),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ab),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ao),
+                Int32(n), per, Int32(mode), Int32(code), scalar, sw,
+                grid_dim=grid, block_dim=EW_BLOCK,
+            )
+        else:
+            self.binary_dev(
+                code, FP(unsafe_from_address=aa), FP(unsafe_from_address=ab), FP(unsafe_from_address=ao),
+                n, period, mode, scalar, swap,
+            )
+
+    def unary_typed_dev(
+        mut self,
+        dtype: Int,
+        code: Int,
+        slot_a: Int,
+        slot_o: Int,
+        n: Int,
+    ) raises:
+        """Native `DT_F16` / `DT_BF16` / `DT_F32` element-wise unary op on byte-pooled or external typed slots."""
+        if n <= 0:
+            return
+        var aa = Int(self.ptr_bytes(slot_a))
+        var ao = Int(self.ptr_bytes(slot_o))
+        var grid = (n + EW_BLOCK - 1) // EW_BLOCK
+        if dtype == DT_F16:
+            self.ctx.enqueue_function[_ew_unary_kernel[DType.float16]](
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=aa),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ao),
+                Int32(n), Int32(code), grid_dim=grid, block_dim=EW_BLOCK,
+            )
+        elif dtype == DT_BF16:
+            self.ctx.enqueue_function[_ew_unary_kernel[DType.bfloat16]](
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=aa),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ao),
+                Int32(n), Int32(code), grid_dim=grid, block_dim=EW_BLOCK,
+            )
+        else:
+            self.unary_dev(code, FP(unsafe_from_address=aa), FP(unsafe_from_address=ao), n)
+
+    def layer_norm_typed_dev(
+        mut self,
+        dtype: Int,
+        slot_x: Int,
+        slot_g: Int,
+        slot_b: Int,
+        slot_o: Int,
+        rows: Int,
+        n: Int,
+        eps: Float32,
+        has_b: Bool,
+    ) raises:
+        """Native `DT_F16` / `DT_BF16` / `DT_F32` LayerNorm (FP32 stats) on byte-pooled or external typed slots."""
+        if rows <= 0 or n <= 0:
+            return
+        var ax = Int(self.ptr_bytes(slot_x))
+        var ag = Int(self.ptr_bytes(slot_g))
+        var ab = Int(self.ptr_bytes(slot_b)) if has_b else ag
+        var ao = Int(self.ptr_bytes(slot_o))
+        var hb = Int32(1 if has_b else 0)
+        if dtype == DT_F16:
+            self.ctx.enqueue_function[_layer_norm_kernel[DType.float16]](
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ax),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ag),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ab),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=ao),
+                Int32(n), eps, hb, grid_dim=rows, block_dim=LN_THREADS,
+            )
+        elif dtype == DT_BF16:
+            self.ctx.enqueue_function[_layer_norm_kernel[DType.bfloat16]](
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ax),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ag),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ab),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ao),
+                Int32(n), eps, hb, grid_dim=rows, block_dim=LN_THREADS,
+            )
+        else:
+            self.layer_norm_dev(
+                FP(unsafe_from_address=ax), FP(unsafe_from_address=ag),
+                FP(unsafe_from_address=ab), FP(unsafe_from_address=ao),
+                rows, n, eps, has_b,
+            )
 
     def copy_dev(mut self, src: FP, dst: FP, outer: Int, chunk: Int, s_stride: Int, s_off: Int, d_stride: Int,
                  d_off: Int) raises:
@@ -2284,6 +2599,116 @@ struct GpuMatmul(Movable):
         self.uploaded_bytes += n
         return idx
 
+    def matmul_mixed_tc_dev[
+        ACT_DTYPE: DType,
+        W_DTYPE: DType,
+        OUT_DTYPE: DType = DType.float32,
+        TRANS_B: Bool = False,
+    ](
+        mut self,
+        pa: Pointer[Scalar[ACT_DTYPE], MutAnyOrigin],
+        pb: Pointer[Scalar[W_DTYPE], MutAnyOrigin],
+        pc: Pointer[Scalar[OUT_DTYPE], MutAnyOrigin],
+        pbias: FP,
+        has_bias: Bool,
+        m: Int,
+        k: Int,
+        n: Int,
+        act_mode: Int32 = TC_ACT_NONE,
+    ) raises:
+        """Mixed-precision Tensor-Core `mma` GEMM parameterized over activation, weight, and output dtypes."""
+        if m <= 0 or k <= 0 or n <= 0:
+            return
+        comptime MMA_DT = DType.float16 if (W_DTYPE == DType.float16 or ACT_DTYPE == DType.float16) else DType.bfloat16
+        var warps = ((m + 15) // 16) * ((n + 7) // 8)
+        var threads = warps * 32
+        self.ctx.enqueue_function[_mm_tc_mma_kernel[TRANS_B, ACT_DTYPE, W_DTYPE, OUT_DTYPE, MMA_DT]](
+            pa,
+            pb,
+            pc,
+            pbias,
+            Int32(m),
+            Int32(k),
+            Int32(n),
+            Int32(1 if has_bias else 0),
+            act_mode,
+            grid_dim=(threads + 127) // 128,
+            block_dim=128,
+        )
+        self.products += 1
+        self.tc_products += 1
+
+    def matmul_compact_tc_dev(
+        mut self,
+        dtype: Int,
+        pa: FP,
+        w_idx: Int,
+        pc: FP,
+        m: Int,
+        k: Int,
+        n: Int,
+        trans_b: Bool = False,
+        bias: Int = 0,
+        bias_key: Int = 0,
+        act_mode: Int32 = TC_ACT_NONE,
+    ) raises:
+        """Route compact F16 / BF16 / INT8 resident weights directly to hardware Tensor-Core `mma` GEMM."""
+        if m <= 0 or k <= 0 or n <= 0:
+            return
+        var pb = pc
+        var hb = False
+        if bias != 0:
+            var bi = self.weight(bias_key, bias, 1, n, False)
+            pb = _dptr(self.buffers[bi])
+            hb = True
+        var warps = ((m + 15) // 16) * ((n + 7) // 8)
+        var threads = warps * 32
+        var grid = (threads + 127) // 128
+        var hb_i = Int32(1 if hb else 0)
+        if dtype == DT_F16:
+            var pw = Pointer[Float16, MutAnyOrigin](unsafe_from_address=Int(self.buffers_f16[w_idx].unsafe_ptr()))
+            if trans_b:
+                self.matmul_mixed_tc_dev[DType.float32, DType.float16, DType.float32, True](
+                    pa, pw, pc, pb, hb, m, k, n, act_mode
+                )
+            else:
+                self.matmul_mixed_tc_dev[DType.float32, DType.float16, DType.float32, False](
+                    pa, pw, pc, pb, hb, m, k, n, act_mode
+                )
+            return
+        if dtype == DT_BF16:
+            var pw = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(self.buffers_bf16[w_idx].unsafe_ptr()))
+            if trans_b:
+                self.matmul_mixed_tc_dev[DType.float32, DType.bfloat16, DType.float32, True](
+                    pa, pw, pc, pb, hb, m, k, n, act_mode
+                )
+            else:
+                self.matmul_mixed_tc_dev[DType.float32, DType.bfloat16, DType.float32, False](
+                    pa, pw, pc, pb, hb, m, k, n, act_mode
+                )
+            return
+        if dtype == DT_I8:
+            var pw = Pointer[Int8, MutAnyOrigin](unsafe_from_address=Int(self.buffers_i8[w_idx].unsafe_ptr()))
+            if trans_b:
+                self.ctx.enqueue_function[_mm_tc_mma_i8_kernel[True, DType.float32, DType.float32]](
+                    pa, pw, pc, pb, Int32(m), Int32(k), Int32(n),
+                    self.scales_i8[w_idx], Int32(self.zps_i8[w_idx]), hb_i, act_mode,
+                    grid_dim=grid, block_dim=128,
+                )
+            else:
+                self.ctx.enqueue_function[_mm_tc_mma_i8_kernel[False, DType.float32, DType.float32]](
+                    pa, pw, pc, pb, Int32(m), Int32(k), Int32(n),
+                    self.scales_i8[w_idx], Int32(self.zps_i8[w_idx]), hb_i, act_mode,
+                    grid_dim=grid, block_dim=128,
+                )
+            self.products += 1
+            self.tc_products += 1
+            return
+        if trans_b:
+            self.matmul_tc_dev[True](pa, _dptr(self.buffers[w_idx]), pc, pb, hb, m, k, n, act_mode)
+        else:
+            self.matmul_tc_dev[False](pa, _dptr(self.buffers[w_idx]), pc, pb, hb, m, k, n, act_mode)
+
     def matmul_compact_dev(
         mut self,
         dtype: Int,
@@ -2296,9 +2721,13 @@ struct GpuMatmul(Movable):
         trans_b: Bool = False,
         bias: Int = 0,
         bias_key: Int = 0,
+        use_tc: Bool = False,
     ) raises:
-        """Device-resident 16x16 shared-memory tiled GEMM dequantizing compact F16/BF16/INT8 weights
-        on the fly, with optional fused row bias `bias`."""
+        """Device-resident compact F16/BF16/INT8 GEMM (+ optional row bias).
+        Routes to hardware Tensor-Core `mma` when `use_tc` is True, else tiled 16x16 shared-memory GEMM."""
+        if use_tc:
+            self.matmul_compact_tc_dev(dtype, pa, w_idx, pc, m, k, n, trans_b, bias, bias_key)
+            return
         var tiles_m = (m + _CTILE - 1) // _CTILE
         var tiles_n = (n + _CTILE - 1) // _CTILE
         var grid = tiles_m * tiles_n
@@ -2355,12 +2784,15 @@ struct GpuMatmul(Movable):
         trans_b: Bool = False,
         bias: Int = 0,
         bias_key: Int = 0,
+        use_tc: Bool = False,
     ) raises:
-        """Host-backed convenience wrapper for tiled compact F16/BF16/INT8 weight GEMM (+ bias)."""
+        """Host-backed convenience wrapper for compact F16/BF16/INT8 weight GEMM (+ bias, optional Tensor Cores)."""
         var sa = self.alloc(m * k)
         var sc = self.alloc(m * n)
         self.upload(sa, pa_host, m * k)
-        self.matmul_compact_dev(dtype, _dptr(self.pool[sa]), w_idx, _dptr(self.pool[sc]), m, k, n, trans_b, bias, bias_key)
+        self.matmul_compact_dev(
+            dtype, _dptr(self.pool[sa]), w_idx, _dptr(self.pool[sc]), m, k, n, trans_b, bias, bias_key, use_tc
+        )
         self.download(sc, pc_host, m * n)
         self.release(sc)
         self.release(sa)

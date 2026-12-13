@@ -489,9 +489,24 @@ struct MmController(Copyable, Movable):
                     self.transitions += 1
                     self.just_transitioned = True
             else:
-                var best = -1 if end_of_anim else self.frame_index
-                var cost = MM_BIG
-                self.db.search(qn, best, cost, self.cfg.transition_cost, self.cfg.ignore_range_end, self.cfg.ignore_surrounding)
+                var curr_idx = -1 if end_of_anim else self.frame_index
+                var res = self.db.search_unified(
+                    qn,
+                    query_stance=-1,
+                    cont_idx=-1,
+                    continuing_bias=Float32(0.0),
+                    cur_clip=-1,
+                    cur_time=Float32(0.0),
+                    exclude_window=Float32(0.0),
+                    stance_mismatch_cost=Float32(100.0),
+                    transition_cost=self.cfg.transition_cost,
+                    curr_ignore_idx=curr_idx,
+                    ignore_range_end=self.cfg.ignore_range_end,
+                    ignore_surrounding=self.cfg.ignore_surrounding,
+                    respect_ranges=True,
+                )
+                var best = res[0]
+                var cost = res[1]
                 self.last_cost = cost
                 if best != self.frame_index and best >= 0:
                     self.db.pose_at(best, self.trns)

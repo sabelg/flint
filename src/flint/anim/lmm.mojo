@@ -114,14 +114,20 @@ struct MlpEval(Copyable, Movable):
         return self.layers[len(self.layers) - 1]
 
 
-def _linear(mut out: List[Float32], x: List[Float32], w: List[Float32], b: List[Float32], cols: Int):
-    var po = out.unsafe_ptr()
+def _linear_ptr(
+    po: Pointer[Float32, MutAnyOrigin],
+    px: Pointer[Float32, ImmutAnyOrigin],
+    x_len: Int,
+    w: List[Float32],
+    b: List[Float32],
+    cols: Int,
+):
     var pw = w.unsafe_ptr()
     for j in range(cols):
         po[unsafe_offset=j] = b[j]
     var vec_end = cols - cols % _W
-    for i in range(len(x)):
-        var xi = x[i]
+    for i in range(x_len):
+        var xi = px[unsafe_offset=i]
         if xi == 0:
             continue
         var row = i * cols
@@ -138,14 +144,17 @@ def _linear(mut out: List[Float32], x: List[Float32], w: List[Float32], b: List[
 
 
 def mlp_evaluate(mut ev: MlpEval, nn: MlpNet):
-    """Evaluates `nn` on `ev.layers[0]` (raw input); the denormalised result is the last layer."""
+    """Evaluates `nn` on `ev.layers[0]` (raw input) with zero heap allocations;
+    the denormalised result is in the last layer."""
     ref inp = ev.layers[0]
     for i in range(len(inp)):
         inp[i] = (inp[i] - nn.input_mean[i]) / nn.input_std[i]
     var nl = nn.layer_count()
     for k in range(nl):
-        var x = ev.layers[k].copy()
-        _linear(ev.layers[k + 1], x, nn.weights[k], nn.biases[k], nn.cols[k])
+        var x_len = len(ev.layers[k])
+        var px = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(ev.layers[k].unsafe_ptr()))
+        var po = Pointer[Float32, MutAnyOrigin](unsafe_from_address=Int(ev.layers[k + 1].unsafe_ptr()))
+        _linear_ptr(po, px, x_len, nn.weights[k], nn.biases[k], nn.cols[k])
         if k != nl - 1:
             ref y = ev.layers[k + 1]
             for j in range(len(y)):

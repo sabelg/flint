@@ -32,7 +32,18 @@ from flint.ml.flintgym import (
     BATCH_COL_STRIDE,
     BatchedColliderSpec,
     GpuFeatherstoneBatchedWorld,
+    _qmul_f32,
+    _qrot_f32,
+    _rigid_spatial_inertia_sym6,
+    _shift_force_6,
+    _shift_inertia_sym6,
+    _shift_motion_6,
     _softstep_coefficients,
+    _solve_spd6,
+    _spatial_cross_force_6,
+    _spatial_cross_motion_6,
+    _sym6_idx,
+    _sym6_mul_vec6,
 )
 from flint.ml.gpu import FP, _dptr
 
@@ -928,57 +939,6 @@ def _shac_gpu_critic_fit_kernel(
         critic_grad.unsafe_offset(gb + _SHAC_CRITIC_W1 + j).unsafe_store(g_pre)
         for i in range(SHAC_OBS_DIM):
             critic_grad.unsafe_offset(gb + j * SHAC_OBS_DIM + i).unsafe_store(g_pre * obs[i])
-
-
-def _shac_reduce_and_adam_gpu_kernel(
-    theta: FP,
-    m1: FP,
-    m2: FP,
-    env_grad: FP,
-    env_loss: FP,
-    out_loss: FP,
-    n_envs: Int32,
-    lr_t: Float32,
-    inv_b1: Float32,
-    inv_b2: Float32,
-    do_update: Int32,
-):
-    """Parallel GPU gradient average + Adam across all 178 policy parameters (`grid_dim=1, block_dim=192`, NEVER 1x1!)."""
-    var tid = Int(thread_idx.x)
-    var inv_n = Float32(1.0) / Float32(max(1, Int(n_envs)))
-
-    # Parallel loss reduction across first 64 threads in shared memory
-    var sh_loss = stack_allocation[_SHAC_BLK, Float32, address_space=AddressSpace.SHARED]()
-    if tid < _SHAC_BLK:
-        var lacc: Float32 = 0.0
-        var ei = tid
-        while ei < Int(n_envs):
-            lacc += env_loss.unsafe_offset(ei).unsafe_load()
-            ei += _SHAC_BLK
-        sh_loss[unsafe_offset=tid] = lacc * inv_n
-    barrier()
-    var stride = _SHAC_BLK // 2
-    while stride > 0:
-        if tid < stride:
-            sh_loss[unsafe_offset=tid] += sh_loss[unsafe_offset=tid + stride]
-        barrier()
-        stride //= 2
-    if tid == 0:
-        out_loss.unsafe_offset(0).unsafe_store(sh_loss[unsafe_offset=0])
-
-    if tid >= SHAC_POLICY_PARAMS or do_update == 0:
-        return
-    var g_acc: Float32 = 0.0
-    for e in range(Int(n_envs)):
-        g_acc += env_grad.unsafe_offset(e * SHAC_POLICY_PARAMS + tid).unsafe_load()
-    var gk = _clamp(g_acc * inv_n, Float32(-5.0), Float32(5.0))
-    var v1 = Float32(0.9) * m1.unsafe_offset(tid).unsafe_load() + Float32(0.1) * gk
-    var v2 = Float32(0.999) * m2.unsafe_offset(tid).unsafe_load() + Float32(0.001) * gk * gk
-    m1.unsafe_offset(tid).unsafe_store(v1)
-    m2.unsafe_offset(tid).unsafe_store(v2)
-    var cur = theta.unsafe_offset(tid).unsafe_load()
-    var upd = lr_t * (v1 * inv_b1) / (sqrt(v2 * inv_b2) + Float32(1.0e-7))
-    theta.unsafe_offset(tid).unsafe_store(_clamp(cur - upd, Float32(-4.0), Float32(4.0)))
 
 
 struct ShacTrainResult(Copyable, Movable):
@@ -3577,7 +3537,7 @@ def _fs_extract_obs_16(
 
 
 @always_inline
-def _fs_step_3d_smooth_forward(
+def _fs_aba6_smooth_forward_and_cache(
     nd: Int,
     h: Float32,
     use_free_base: Bool,
@@ -3599,28 +3559,70 @@ def _fs_step_3d_smooth_forward(
     mut rvx_o: Float32, mut rvy_o: Float32, mut rvz_o: Float32,
     mut q_o: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut qd_o: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_IA_root: StaticTuple[Float32, 21],
+    mut out_U_sp: StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6],
+    mut out_D_sc: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_r_par_x: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_r_par_y: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_r_par_z: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_ax_wx: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_ax_wy: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_ax_wz: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_epx: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_epy: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_epz: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_jpx: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_jpy: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut out_jpz: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
 ):
-    """Single-source smooth differentiable 3D Featherstone articulated step + 3D SDF contacts."""
+    """Exact smooth-contact 6x6 Spatial Featherstone ABA forward step matching `flintgym.mojo`
+    1:1 (exact quaternion FK, 6x6 articulated inertia `I_A`, rank-1 Schur complement `I_a = I_A - U U^T/D`,
+    `X^T I_a X` subtree transfer, and 6x6 Cholesky free-base solve) while caching ABA factors for O(N) adjoint."""
     var g = Float32(9.81)
     var m_root = Float32(12.0)
-    var jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var cum_ax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var cum_az = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var total_m = m_root
-    var root_fx = Float32(0.0)
-    var root_fy = -m_root * g
-    var root_fz = Float32(0.0)
+    var v_root = StaticTuple[Float32, 6](Float32(0.0), Float32(0.0), Float32(0.0), rvx, rvy, rvz)
+    var i_root_diag = m_root * Float32(0.08)
+    var IA_root = _rigid_spatial_inertia_sym6(
+        m_root, Float32(0.0), Float32(0.0), Float32(0.0),
+        i_root_diag, i_root_diag, i_root_diag,
+        Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0),
+    )
+    var f_root_ext = StaticTuple[Float32, 6](
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), -m_root * g, Float32(0.0),
+    )
+    if use_free_base:
+        for ci in range(num_colliders):
+            var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, rx, ry, rz)
+            var pen = Float32(0.16) - sdf[0]
+            var sp = _softplus(pen, Float32(40.0))
+            var fn_mag = Float32(420.0) * sp
+            f_root_ext[3] += sdf[1] * fn_mag - sdf[4] * Float32(10.0) * rvx * sp
+            f_root_ext[4] += sdf[2] * fn_mag - Float32(18.0) * rvy * sp
+            f_root_ext[5] += sdf[3] * fn_mag - sdf[4] * Float32(10.0) * rvz * sp
+    var mom_root = _sym6_mul_vec6(IA_root, v_root)
+    var bias_root = _spatial_cross_force_6(v_root, mom_root)
+    var pA_root = StaticTuple[Float32, 6](
+        bias_root[0] - f_root_ext[0], bias_root[1] - f_root_ext[1], bias_root[2] - f_root_ext[2],
+        bias_root[3] - f_root_ext[3], bias_root[4] - f_root_ext[4], bias_root[5] - f_root_ext[5],
+    )
 
+    var wqx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var wqy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var wqz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var wqw = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(1.0))
+    var v_sp = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var c_sp = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var IA = stack_allocation[FS_SHAC_MAX_DOFS * 21, Float32]()
+    var pA = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var u_sc = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var a_sp = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+
+    # Pass 1: Exact Quaternion FK, Spatial Velocities, Smooth C^1 SDF Contacts & 6x6 Spatial Inertias
     for j in range(nd):
         var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
         var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
         var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
-        total_m += lm
         var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
         var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
         var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
@@ -3630,72 +3632,422 @@ def _fs_step_3d_smooth_forward(
         var offy = link_offset.unsafe_offset(j * 3 + 1).unsafe_load()
         var offz = link_offset.unsafe_offset(j * 3 + 2).unsafe_load()
 
-        var px = (epx[par] if (par >= 0 and par < j) else rx) + offx
-        var py = (epy[par] if (par >= 0 and par < j) else ry) + offy
-        var pz = (epz[par] if (par >= 0 and par < j) else rz) + offz
-        jpx[j] = px; jpy[j] = py; jpz[j] = pz
+        var pqx = Float32(0.0); var pqy = Float32(0.0); var pqz = Float32(0.0); var pqw = Float32(1.0)
+        var ppx = rx; var ppy = ry; var ppz = rz
+        var par_ox = rx; var par_oy = ry; var par_oz = rz
+        var v_par = v_root
+        if par >= 0 and par < j:
+            pqx = wqx[par]; pqy = wqy[par]; pqz = wqz[par]; pqw = wqw[par]
+            ppx = out_epx[par]; ppy = out_epy[par]; ppz = out_epz[par]
+            par_ox = out_jpx[par]; par_oy = out_jpy[par]; par_oz = out_jpz[par]
+            var pb6 = par * 6
+            v_par = StaticTuple[Float32, 6](
+                v_sp[pb6 + 0], v_sp[pb6 + 1], v_sp[pb6 + 2],
+                v_sp[pb6 + 3], v_sp[pb6 + 4], v_sp[pb6 + 5],
+            )
+        var off_w = _qrot_f32(pqx, pqy, pqz, pqw, offx, offy, offz)
+        var ox = ppx + off_w[0]; var oy = ppy + off_w[1]; var oz = ppz + off_w[2]
+        out_jpx[j] = ox; out_jpy[j] = oy; out_jpz[j] = oz
+        var rjx = ox - par_ox; var rjy = oy - par_oy; var rjz = oz - par_oz
+        out_r_par_x[j] = rjx; out_r_par_y[j] = rjy; out_r_par_z[j] = rjz
 
-        var ang_x = (cum_ax[par] if (par >= 0 and par < j) else Float32(0.0)) + ax * q_in[j]
-        var ang_z = (cum_az[par] if (par >= 0 and par < j) else Float32(0.0)) + az * q_in[j]
-        cum_ax[j] = ang_x; cum_az[j] = ang_z
+        var half_q = q_in[j] * Float32(0.5)
+        var sq = sin(half_q); var cq = cos(half_q)
+        var qj = _qmul_f32(pqx, pqy, pqz, pqw, ax * sq, ay * sq, az * sq, cq)
+        var qn = Float32(1.0) / sqrt(qj[0] * qj[0] + qj[1] * qj[1] + qj[2] * qj[2] + qj[3] * qj[3] + Float32(1.0e-12))
+        wqx[j] = qj[0] * qn; wqy[j] = qj[1] * qn; wqz[j] = qj[2] * qn; wqw[j] = qj[3] * qn
 
-        # 3D bone vector from local (0, -ll, 0) rotated by (ang_x around X, ang_z around Z)
-        var sx_a = sin(ang_x); var cx_a = cos(ang_x)
-        var sz_a = sin(ang_z); var cz_a = cos(ang_z)
-        var arm_x = ll * sz_a * cx_a
-        var arm_y = -ll * cz_a * cx_a
-        var arm_z = -ll * sx_a
-        var ex = px + arm_x; var ey = py + arm_y; var ez = pz + arm_z
-        epx[j] = ex; epy[j] = ey; epz[j] = ez
+        var aw = _qrot_f32(pqx, pqy, pqz, pqw, ax, ay, az)
+        out_ax_wx[j] = aw[0]; out_ax_wy[j] = aw[1]; out_ax_wz[j] = aw[2]
 
-        var kp = joint_kp.unsafe_offset(j).unsafe_load()
-        var kd = joint_kd.unsafe_offset(j).unsafe_load()
-        # Gravity torque about joint axis: (0.5*arm x (0, -lm*g, 0)) . (ax, ay, az)
-        var g_tx = Float32(0.5) * arm_z * lm * g
-        var g_tz = -Float32(0.5) * arm_x * lm * g
-        var tau = kp * (act_in[j] - q_in[j]) - kd * qd_in[j] + ax * g_tx + az * g_tz
-        root_fy += -lm * g
+        var bone_w = _qrot_f32(wqx[j], wqy[j], wqz[j], wqw[j], Float32(0.0), -ll, Float32(0.0))
+        var arm_x = bone_w[0]; var arm_y = bone_w[1]; var arm_z = bone_w[2]
+        var ex = ox + arm_x; var ey = oy + arm_y; var ez = oz + arm_z
+        out_epx[j] = ex; out_epy[j] = ey; out_epz[j] = ez
 
-        # Smooth 3D BatchedColliderSpec SDF contacts + Coulomb damping
+        var v_sh = _shift_motion_6(v_par, rjx, rjy, rjz)
+        var v_J = StaticTuple[Float32, 6](
+            aw[0] * qd_in[j], aw[1] * qd_in[j], aw[2] * qd_in[j],
+            Float32(0.0), Float32(0.0), Float32(0.0),
+        )
+        var vj = StaticTuple[Float32, 6](
+            v_sh[0] + v_J[0], v_sh[1] + v_J[1], v_sh[2] + v_J[2],
+            v_sh[3], v_sh[4], v_sh[5],
+        )
+        var cj = _spatial_cross_motion_6(vj, v_J)
+        var b6 = j * 6
+        for k in range(6):
+            v_sp[b6 + k] = vj[k]
+            c_sp[b6 + k] = cj[k]
+
+        var vx_ep = vj[3] + (vj[1] * arm_z - vj[2] * arm_y)
+        var vy_ep = vj[4] + (vj[2] * arm_x - vj[0] * arm_z)
+        var vz_ep = vj[5] + (vj[0] * arm_y - vj[1] * arm_x)
+
+        var hx = arm_x * Float32(0.5); var hy = arm_y * Float32(0.5); var hz = arm_z * Float32(0.5)
+        var fx = Float32(0.0); var fy = -lm * g; var fz = Float32(0.0)
+        var tx = hy * fz - hz * fy; var ty = hz * fx - hx * fz; var tz = hx * fy - hy * fx
+
         for ci in range(num_colliders):
             var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, ex, ey, ez)
             var pen = Float32(0.04) - sdf[0]
             var sp = _softplus(pen, Float32(45.0))
+            var nx = sdf[1]; var ny = sdf[2]; var nz = sdf[3]; var mu = sdf[4]
+            var vn = vx_ep * nx + vy_ep * ny + vz_ep * nz
             var fn_mag = Float32(220.0) * sp
-            var cfx = sdf[1] * fn_mag; var cfy = sdf[2] * fn_mag; var cfz = sdf[3] * fn_mag
-            # Contact moment arm x cf projected onto joint axis (ax, ay, az)
-            var ctx = arm_y * cfz - arm_z * cfy
-            var cty = arm_z * cfx - arm_x * cfz
-            var ctz = arm_x * cfy - arm_y * cfx
-            tau += ax * ctx + ay * cty + az * ctz - sdf[4] * Float32(8.0) * qd_in[j] * sp
-            root_fx += cfx; root_fy += cfy; root_fz += cfz
+            var cfx = nx * fn_mag - mu * Float32(8.0) * (vx_ep - nx * vn) * sp
+            var cfy = ny * fn_mag - mu * Float32(8.0) * (vy_ep - ny * vn) * sp
+            var cfz = nz * fn_mag - mu * Float32(8.0) * (vz_ep - nz * vn) * sp
+            fx += cfx; fy += cfy; fz += cfz
+            tx += arm_y * cfz - arm_z * cfy
+            ty += arm_z * cfx - arm_x * cfz
+            tz += arm_x * cfy - arm_y * cfx
 
-        var eff_I = max(Float32(1.0e-3), lm * ll * ll * Float32(0.333333) + Float32(0.05) * lm * ll * ll)
-        var qdd = _clamp(tau / eff_I, Float32(-120.0), Float32(120.0))
+        var r_rod = max(Float32(0.03), Float32(0.08) * ll)
+        var i_perp = lm * (ll * ll * Float32(1.0 / 12.0) + Float32(0.25) * r_rod * r_rod)
+        var i_ax = max(Float32(1.0e-3) * lm * ll * ll, lm * Float32(0.5) * r_rod * r_rod)
+        var Ij = _rigid_spatial_inertia_sym6(
+            lm, hx, hy, hz, i_perp, i_ax, i_perp,
+            wqx[j], wqy[j], wqz[j], wqw[j],
+        )
+        var b21 = j * 21
+        for k in range(21):
+            IA.unsafe_offset(b21 + k).unsafe_store(Ij[k])
+        var mom_j = _sym6_mul_vec6(Ij, vj)
+        var bias_j = _spatial_cross_force_6(vj, mom_j)
+        pA[b6 + 0] = bias_j[0] - tx; pA[b6 + 1] = bias_j[1] - ty; pA[b6 + 2] = bias_j[2] - tz
+        pA[b6 + 3] = bias_j[3] - fx; pA[b6 + 4] = bias_j[4] - fy; pA[b6 + 5] = bias_j[5] - fz
+
+    # Pass 2: Exact Backward 6x6 Spatial ABA
+    for rev in range(nd):
+        var j = nd - 1 - rev
+        var b6 = j * 6
+        var b21 = j * 21
+        var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
+        var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+        var kp = joint_kp.unsafe_offset(j).unsafe_load()
+        var kd = joint_kd.unsafe_offset(j).unsafe_load()
+        var sx = out_ax_wx[j]; var sy = out_ax_wy[j]; var sz = out_ax_wz[j]
+
+        var IAj = StaticTuple[Float32, 21](fill=Float32(0.0))
+        for k in range(21):
+            IAj[k] = IA.unsafe_offset(b21 + k).unsafe_load()
+        var pAj = StaticTuple[Float32, 6](pA[b6 + 0], pA[b6 + 1], pA[b6 + 2], pA[b6 + 3], pA[b6 + 4], pA[b6 + 5])
+        var cj = StaticTuple[Float32, 6](c_sp[b6 + 0], c_sp[b6 + 1], c_sp[b6 + 2], c_sp[b6 + 3], c_sp[b6 + 4], c_sp[b6 + 5])
+
+        var Uj = StaticTuple[Float32, 6](fill=Float32(0.0))
+        for r in range(6):
+            Uj[r] = IAj[_sym6_idx(r, 0)] * sx + IAj[_sym6_idx(r, 1)] * sy + IAj[_sym6_idx(r, 2)] * sz
+            out_U_sp[b6 + r] = Uj[r]
+        var armature = max(Float32(0.02), Float32(0.05) * lm * ll * ll) + kd * h + kp * h * h
+        var Dj = max(Float32(1.0e-4), sx * Uj[0] + sy * Uj[1] + sz * Uj[2] + armature)
+        var inv_D = Float32(1.0) / Dj
+        var tau_pd = kp * (act_in[j] - q_in[j]) - kd * qd_in[j]
+        var uj = tau_pd - (sx * pAj[0] + sy * pAj[1] + sz * pAj[2])
+        out_D_sc[j] = Dj
+        u_sc[j] = uj
+
+        var Ia = IAj
+        for r in range(6):
+            var ur_inv_d = Uj[r] * inv_D
+            for c in range(r, 6):
+                Ia[_sym6_idx(r, c)] -= ur_inv_d * Uj[c]
+        var Iac = _sym6_mul_vec6(Ia, cj)
+        var u_div_d = uj * inv_D
+        var pa = StaticTuple[Float32, 6](
+            pAj[0] + Iac[0] + Uj[0] * u_div_d, pAj[1] + Iac[1] + Uj[1] * u_div_d, pAj[2] + Iac[2] + Uj[2] * u_div_d,
+            pAj[3] + Iac[3] + Uj[3] * u_div_d, pAj[4] + Iac[4] + Uj[4] * u_div_d, pAj[5] + Iac[5] + Uj[5] * u_div_d,
+        )
+        var I_sh = _shift_inertia_sym6(Ia, out_r_par_x[j], out_r_par_y[j], out_r_par_z[j])
+        var p_sh = _shift_force_6(pa, out_r_par_x[j], out_r_par_y[j], out_r_par_z[j])
+        var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+        if par >= 0 and par < j:
+            var pb21 = par * 21; var pb6 = par * 6
+            for k in range(21):
+                var p_ia = IA.unsafe_offset(pb21 + k)
+                p_ia.unsafe_store(p_ia.unsafe_load() + I_sh[k])
+            for k in range(6):
+                pA[pb6 + k] += p_sh[k]
+        else:
+            for k in range(21):
+                IA_root[k] += I_sh[k]
+            for k in range(6):
+                pA_root[k] += p_sh[k]
+    out_IA_root = IA_root
+
+    # Pass 3: Exact 6x6 Cholesky Free-Base & Coupled Articulated Acceleration Solve
+    var a_root = StaticTuple[Float32, 6](fill=Float32(0.0))
+    if use_free_base:
+        var neg_pA_root = StaticTuple[Float32, 6](
+            -pA_root[0], -pA_root[1], -pA_root[2], -pA_root[3], -pA_root[4], -pA_root[5]
+        )
+        a_root = _solve_spd6(IA_root, neg_pA_root)
+
+    for j in range(nd):
+        var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+        var a_par = a_root
+        if par >= 0 and par < j:
+            var pb6 = par * 6
+            a_par = StaticTuple[Float32, 6](
+                a_sp[pb6 + 0], a_sp[pb6 + 1], a_sp[pb6 + 2],
+                a_sp[pb6 + 3], a_sp[pb6 + 4], a_sp[pb6 + 5],
+            )
+        var a_p = _shift_motion_6(a_par, out_r_par_x[j], out_r_par_y[j], out_r_par_z[j])
+        var b6 = j * 6
+        var ap0 = a_p[0] + c_sp[b6 + 0]; var ap1 = a_p[1] + c_sp[b6 + 1]; var ap2 = a_p[2] + c_sp[b6 + 2]
+        var ap3 = a_p[3] + c_sp[b6 + 3]; var ap4 = a_p[4] + c_sp[b6 + 4]; var ap5 = a_p[5] + c_sp[b6 + 5]
+        var U_dot_ap = (
+            out_U_sp[b6 + 0] * ap0 + out_U_sp[b6 + 1] * ap1 + out_U_sp[b6 + 2] * ap2
+            + out_U_sp[b6 + 3] * ap3 + out_U_sp[b6 + 4] * ap4 + out_U_sp[b6 + 5] * ap5
+        )
+        var qdd = _clamp((u_sc[j] - U_dot_ap) / max(Float32(1.0e-4), out_D_sc[j]), Float32(-150.0), Float32(150.0))
+        a_sp[b6 + 0] = ap0 + out_ax_wx[j] * qdd
+        a_sp[b6 + 1] = ap1 + out_ax_wy[j] * qdd
+        a_sp[b6 + 2] = ap2 + out_ax_wz[j] * qdd
+        a_sp[b6 + 3] = ap3; a_sp[b6 + 4] = ap4; a_sp[b6 + 5] = ap5
         var n_qd = _clamp(qd_in[j] + qdd * h, Float32(-25.0), Float32(25.0))
         var n_q = _clamp(q_in[j] + n_qd * h, Float32(-3.14), Float32(3.14))
         qd_o[j] = n_qd
         q_o[j] = n_q
 
     if use_free_base:
-        for ci in range(num_colliders):
-            var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, rx, ry, rz)
-            var pen = Float32(0.16) - sdf[0]
-            var sp = _softplus(pen, Float32(40.0))
-            var fn_mag = Float32(420.0) * sp
-            root_fx += sdf[1] * fn_mag - sdf[4] * Float32(10.0) * rvx * sp
-            root_fy += sdf[2] * fn_mag - Float32(18.0) * rvy * sp
-            root_fz += sdf[3] * fn_mag - sdf[4] * Float32(10.0) * rvz * sp
-        var inv_m = Float32(1.0) / max(Float32(1.0), total_m)
-        rvx_o = _clamp(rvx + root_fx * inv_m * h, Float32(-30.0), Float32(30.0))
-        rvy_o = _clamp(rvy + root_fy * inv_m * h, Float32(-30.0), Float32(30.0))
-        rvz_o = _clamp(rvz + root_fz * inv_m * h, Float32(-30.0), Float32(30.0))
+        rvx_o = _clamp(rvx + a_root[3] * h, Float32(-30.0), Float32(30.0))
+        rvy_o = _clamp(rvy + a_root[4] * h, Float32(-30.0), Float32(30.0))
+        rvz_o = _clamp(rvz + a_root[5] * h, Float32(-30.0), Float32(30.0))
         rx_o = rx + rvx_o * h
         ry_o = ry + rvy_o * h
         rz_o = rz + rvz_o * h
     else:
         rx_o = rx; ry_o = ry; rz_o = rz
         rvx_o = rvx; rvy_o = rvy; rvz_o = rvz
+
+
+@always_inline
+def _fs_aba6_smooth_step_adjoint(
+    nd: Int,
+    h: Float32,
+    inv_h: Float32,
+    use_free_base: Bool,
+    ncols: Int,
+    colliders: FP,
+    parent_idx: FP,
+    link_len: FP,
+    link_mass: FP,
+    joint_axis: FP,
+    link_offset: FP,
+    joint_kp: FP,
+    joint_kd: FP,
+    st_rx: Float32, st_ry: Float32, st_rz: Float32,
+    st_rvx: Float32, st_rvy: Float32, st_rvz: Float32,
+    st_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    st_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    st_act: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    g_rx: Float32, g_ry: Float32, g_rz: Float32,
+    g_rvx: Float32, g_rvy: Float32, g_rvz: Float32,
+    g_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    g_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut next_grx: Float32, mut next_gry: Float32, mut next_grz: Float32,
+    mut next_grvx: Float32, mut next_grvy: Float32, mut next_grvz: Float32,
+    mut next_gq: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut next_gqd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut g_act: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+):
+    """Exact O(N) coupled 6x6 Spatial Featherstone ABA adjoint using the symmetry `M(q)^{-T} = M(q)^{-1}`:
+    runs factored ABA Pass 2'+3' on `(g_a_root, g_qdd)` to obtain exact coupled wrench & torque adjoints
+    `(bar_f_root, bar_f_link[j], bar_tau[j])` and backpropagates through smooth C^1 3D SDF contacts & FK."""
+    # Re-evaluate factored ABA state at step k
+    var rx_tmp = Float32(0.0); var ry_tmp = Float32(0.0); var rz_tmp = Float32(0.0)
+    var rvx_tmp = Float32(0.0); var rvy_tmp = Float32(0.0); var rvz_tmp = Float32(0.0)
+    var q_tmp = st_q; var qd_tmp = st_qd
+    var IA_root = StaticTuple[Float32, 21](fill=Float32(0.0))
+    var U_sp = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var D_sc = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(1.0))
+    var r_par_x = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var r_par_y = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var r_par_z = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var ax_wx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var ax_wy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var ax_wz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(1.0))
+    var epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    _fs_aba6_smooth_forward_and_cache(
+        nd, h, use_free_base, ncols,
+        colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
+        st_rx, st_ry, st_rz, st_rvx, st_rvy, st_rvz, st_q, st_qd, st_act,
+        rx_tmp, ry_tmp, rz_tmp, rvx_tmp, rvy_tmp, rvz_tmp, q_tmp, qd_tmp,
+        IA_root, U_sp, D_sc, r_par_x, r_par_y, r_par_z, ax_wx, ax_wy, ax_wz,
+        epx, epy, epz, jpx, jpy, jpz,
+    )
+
+    # Integration adjoint seeds: g_qdd = (g_qd + g_q * h) * h, g_aroot_lin = (g_rv + g_r * h) * h
+    var g_qdd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_nqd_arr = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for j in range(nd):
+        var g_nqd = g_qd[j] + g_q[j] * h
+        g_nqd_arr[j] = g_nqd
+        g_qdd[j] = g_nqd * h
+
+    var g_rvxn = g_rvx + g_rx * h if use_free_base else g_rvx
+    var g_rvyn = g_rvy + g_ry * h if use_free_base else g_rvy
+    var g_rvzn = g_rvz + g_rz * h if use_free_base else g_rvz
+    next_grx = g_rx; next_gry = g_ry; next_grz = g_rz
+    next_grvx = g_rvxn; next_grvy = g_rvyn; next_grvz = g_rvzn
+
+    # Factored ABA Adjoint Pass 2': backward accumulation of `bar_pA_root` & `bar_pA[j]` from `g_qdd`
+    var bar_pA = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var bar_pA_root = StaticTuple[Float32, 6](
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        -g_rvxn * h if use_free_base else Float32(0.0),
+        -g_rvyn * h if use_free_base else Float32(0.0),
+        -g_rvzn * h if use_free_base else Float32(0.0),
+    )
+    var bar_u = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for rev in range(nd):
+        var j = nd - 1 - rev
+        var b6 = j * 6
+        var sx = ax_wx[j]; var sy = ax_wy[j]; var sz = ax_wz[j]
+        var u_j = g_qdd[j] - (sx * bar_pA[b6 + 0] + sy * bar_pA[b6 + 1] + sz * bar_pA[b6 + 2])
+        bar_u[j] = u_j
+        var inv_D = Float32(1.0) / max(Float32(1.0e-4), D_sc[j])
+        var u_div_d = u_j * inv_D
+        var pa = StaticTuple[Float32, 6](
+            bar_pA[b6 + 0] + U_sp[b6 + 0] * u_div_d,
+            bar_pA[b6 + 1] + U_sp[b6 + 1] * u_div_d,
+            bar_pA[b6 + 2] + U_sp[b6 + 2] * u_div_d,
+            bar_pA[b6 + 3] + U_sp[b6 + 3] * u_div_d,
+            bar_pA[b6 + 4] + U_sp[b6 + 4] * u_div_d,
+            bar_pA[b6 + 5] + U_sp[b6 + 5] * u_div_d,
+        )
+        var p_sh = _shift_force_6(pa, r_par_x[j], r_par_y[j], r_par_z[j])
+        var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+        if par >= 0 and par < j:
+            var pb6 = par * 6
+            for k in range(6):
+                bar_pA[pb6 + k] += p_sh[k]
+        else:
+            for k in range(6):
+                bar_pA_root[k] += p_sh[k]
+
+    # Factored ABA Adjoint Pass 3': solve `bar_a_root = IA_root^{-1} (-bar_pA_root)` & propagate coupled `bar_tau` + `bar_f`
+    var bar_a_root = StaticTuple[Float32, 6](fill=Float32(0.0))
+    if use_free_base:
+        var neg_bp = StaticTuple[Float32, 6](
+            -bar_pA_root[0], -bar_pA_root[1], -bar_pA_root[2],
+            -bar_pA_root[3], -bar_pA_root[4], -bar_pA_root[5],
+        )
+        bar_a_root = _solve_spd6(IA_root, neg_bp)
+
+    var bar_a = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var bar_tau = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for j in range(nd):
+        var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+        var a_par = bar_a_root
+        if par >= 0 and par < j:
+            var pb6 = par * 6
+            a_par = StaticTuple[Float32, 6](
+                bar_a[pb6 + 0], bar_a[pb6 + 1], bar_a[pb6 + 2],
+                bar_a[pb6 + 3], bar_a[pb6 + 4], bar_a[pb6 + 5],
+            )
+        var a_p = _shift_motion_6(a_par, r_par_x[j], r_par_y[j], r_par_z[j])
+        var b6 = j * 6
+        var U_dot_ap = (
+            U_sp[b6 + 0] * a_p[0] + U_sp[b6 + 1] * a_p[1] + U_sp[b6 + 2] * a_p[2]
+            + U_sp[b6 + 3] * a_p[3] + U_sp[b6 + 4] * a_p[4] + U_sp[b6 + 5] * a_p[5]
+        )
+        var bt = _clamp((bar_u[j] - U_dot_ap) / max(Float32(1.0e-4), D_sc[j]), Float32(-150.0), Float32(150.0))
+        bar_tau[j] = bt
+        bar_a[b6 + 0] = a_p[0] + ax_wx[j] * bt
+        bar_a[b6 + 1] = a_p[1] + ax_wy[j] * bt
+        bar_a[b6 + 2] = a_p[2] + ax_wz[j] * bt
+        bar_a[b6 + 3] = a_p[3]; bar_a[b6 + 4] = a_p[4]; bar_a[b6 + 5] = a_p[5]
+
+    # Root smooth SDF contact adjoint via coupled `bar_a_root[3..5]` (dL/df_root_ext)
+    if use_free_base:
+        var g_rfx = bar_a_root[3]; var g_rfy = bar_a_root[4]; var g_rfz = bar_a_root[5]
+        for ci in range(ncols):
+            var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, st_rx, st_ry, st_rz)
+            var pen = Float32(0.16) - sdf[0]
+            var sp = _softplus(pen, Float32(40.0))
+            var dsp = _dsoftplus(pen, Float32(40.0))
+            var g_sp = (
+                g_rfx * (Float32(420.0) * sdf[1] - sdf[4] * Float32(10.0) * st_rvx)
+                + g_rfy * (Float32(420.0) * sdf[2] - Float32(18.0) * st_rvy)
+                + g_rfz * (Float32(420.0) * sdf[3] - sdf[4] * Float32(10.0) * st_rvz)
+            )
+            var g_pen = g_sp * dsp
+            next_grx -= g_pen * sdf[1]
+            next_gry -= g_pen * sdf[2]
+            next_grz -= g_pen * sdf[3]
+            next_grvx -= g_rfx * sdf[4] * Float32(10.0) * sp
+            next_grvy -= g_rfy * Float32(18.0) * sp
+            next_grvz -= g_rfz * sdf[4] * Float32(10.0) * sp
+
+    # Link contact, gravity & PD motor adjoints backpropagated through the kinematic tree (`j = nd-1 .. 0`)
+    var g_epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_const = Float32(9.81)
+    for rev_j in range(nd):
+        var j = nd - 1 - rev_j
+        var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+        var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+        var kp = joint_kp.unsafe_offset(j).unsafe_load()
+        var kd = joint_kd.unsafe_offset(j).unsafe_load()
+        var bt = bar_tau[j]
+        var b6 = j * 6
+        # Coupled spatial wrench adjoint dL/d(tau_ext_j, f_ext_j) = bar_a[j]
+        var btx = bar_a[b6 + 0]; var bty = bar_a[b6 + 1]; var btz = bar_a[b6 + 2]
+        var bfx = bar_a[b6 + 3]; var bfy = bar_a[b6 + 4]; var bfz = bar_a[b6 + 5]
+
+        g_act[j] = bt * kp + Float32(0.02) * st_act[j] * inv_h
+        var arm_x = epx[j] - jpx[j]; var arm_y = epy[j] - jpy[j]; var arm_z = epz[j] - jpz[j]
+        var g_ex = g_epx[j]; var g_ey = g_epy[j]; var g_ez = g_epz[j]
+
+        # Gravity wrench t_g = (0.5 * arm) x (0, -lm*g, 0) -> dL/d(arm) via bar_a[0..2]
+        var g_armx = -btz * Float32(0.5) * lm * g_const
+        var g_army = Float32(0.0)
+        var g_armz = btx * Float32(0.5) * lm * g_const
+
+        for ci in range(ncols):
+            var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, epx[j], epy[j], epz[j])
+            var nx = sdf[1]; var ny = sdf[2]; var nz = sdf[3]
+            var pen = Float32(0.04) - sdf[0]
+            var sp = _softplus(pen, Float32(45.0))
+            var dsp = _dsoftplus(pen, Float32(45.0))
+            var fn_mag = Float32(220.0) * sp
+            var cfx = nx * fn_mag; var cfy = ny * fn_mag; var cfz = nz * fn_mag
+            # Link wrench f_ext += cf, t_ext += arm x cf
+            var g_cfx = bfx + (bty * arm_z - btz * arm_y)
+            var g_cfy = bfy + (btz * arm_x - btx * arm_z)
+            var g_cfz = bfz + (btx * arm_y - bty * arm_x)
+            g_armx += btz * cfy - bty * cfz
+            g_army += btx * cfz - btz * cfx
+            g_armz += bty * cfx - btx * cfy
+            var g_pen = (g_cfx * nx + g_cfy * ny + g_cfz * nz) * Float32(220.0) * dsp
+            g_ex -= g_pen * nx; g_ey -= g_pen * ny; g_ez -= g_pen * nz
+
+        g_armx += g_ex; g_army += g_ey; g_armz += g_ez
+        # Exact quaternion-arm rotational Jacobian: d(arm)/dq_j = ax_w[j] x arm
+        var d_arm_x = ax_wy[j] * arm_z - ax_wz[j] * arm_y
+        var d_arm_y = ax_wz[j] * arm_x - ax_wx[j] * arm_z
+        var d_arm_z = ax_wx[j] * arm_y - ax_wy[j] * arm_x
+        var g_q_kin = g_armx * d_arm_x + g_army * d_arm_y + g_armz * d_arm_z
+        next_gq[j] = _clamp(g_q[j] - bt * kp + g_q_kin, Float32(-100.0), Float32(100.0))
+        next_gqd[j] = _clamp(g_nqd_arr[j] - bt * kd, Float32(-100.0), Float32(100.0))
+        if par >= 0 and par < j:
+            g_epx[par] += g_ex; g_epy[par] += g_ey; g_epz[par] += g_ez
+        else:
+            next_grx += g_ex; next_gry += g_ey; next_grz += g_ez
+    next_grx = _clamp(next_grx, Float32(-100.0), Float32(100.0))
+    next_gry = _clamp(next_gry, Float32(-100.0), Float32(100.0))
+    next_grz = _clamp(next_grz, Float32(-100.0), Float32(100.0))
+    next_grvx = _clamp(next_grvx, Float32(-100.0), Float32(100.0))
+    next_grvy = _clamp(next_grvy, Float32(-100.0), Float32(100.0))
+    next_grvz = _clamp(next_grvz, Float32(-100.0), Float32(100.0))
 
 
 def _featherstone_shac_rollout_adjoint_gpu_kernel(
@@ -3727,12 +4079,11 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     target_vx: Float32,
     critic_weight: Float32,
 ):
-    """Checkpointed MAX GPU reverse-mode adjoint kernel for `GpuFeatherstoneBatchedWorld`.
+    """Checkpointed MAX GPU reverse-mode 6x6 Spatial Featherstone ABA SHAC adjoint kernel.
 
-    Stores only `ceil(H / K)` segment checkpoints per thread, replays each `<= K`-step segment in
-    reverse, differentiates through smooth 3D Featherstone dynamics + analytic 3D `BatchedColliderSpec`
-    SDF contacts + learned GPU `d_critic` terminal bootstrapping, and writes per-env policy gradients.
-    """
+    Matches `flintgym.mojo`'s exact 6x6 spatial ABA dynamics + smooth C^1 3D `BatchedColliderSpec`
+    SDF contacts + learned GPU `d_critic` terminal bootstrapping, backpropagating through the
+    coupled articulated mass matrix `M(q)^{-1}` via O(N) factored ABA adjoint sweeps."""
     var env = Int(global_idx.x)
     if env >= Int(n_envs):
         return
@@ -3747,7 +4098,6 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     var off_w2 = off_b1 + FS_SHAC_HID_DIM
     var off_b2 = off_w2 + nd * FS_SHAC_HID_DIM
 
-    # Load initial state from `GpuFeatherstoneBatchedWorld` device buffers
     var r3 = env * 3
     var rx = init_root_pos.unsafe_offset(r3 + 0).unsafe_load()
     var ry = init_root_pos.unsafe_offset(r3 + 1).unsafe_load()
@@ -3762,7 +4112,6 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
         q_cur[j] = init_q.unsafe_offset(qb + j).unsafe_load()
         qd_cur[j] = init_qd.unsafe_offset(qb + j).unsafe_load()
 
-    # Segment checkpoints (only 1 per K steps)
     var ck_rx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
     var ck_ry = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
     var ck_rz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
@@ -3772,10 +4121,27 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     var ck_q = stack_allocation[FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS, Float32]()
     var ck_qd = stack_allocation[FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS, Float32]()
 
+    # Reusable scratch outputs for forward ABA cache
+    var _c_ia = StaticTuple[Float32, 21](fill=Float32(0.0))
+    var _c_u = StaticTuple[Float32, FS_SHAC_MAX_DOFS * 6](fill=Float32(0.0))
+    var _c_d = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(1.0))
+    var _c_rx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ry = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_rz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ay = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_az = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(1.0))
+    var _c_ex = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ey = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ez = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_jx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_jy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_jz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+
     var total_loss = Float32(0.0)
     var num_segs = 0
 
-    # Pass 1: Forward checkpointed rollout
+    # Pass 1: Forward checkpointed 6x6 Spatial ABA rollout
     for t in range(H):
         if t % K == 0 and num_segs < FS_SHAC_MAX_CKPTS:
             ck_rx[num_segs] = rx; ck_ry[num_segs] = ry; ck_rz[num_segs] = rz
@@ -3805,11 +4171,13 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
         var rx_n = rx; var ry_n = ry; var rz_n = rz
         var rvx_n = rvx; var rvy_n = rvy; var rvz_n = rvz
         var q_n = q_cur; var qd_n = qd_cur
-        _fs_step_3d_smooth_forward(
+        _fs_aba6_smooth_forward_and_cache(
             nd, h, use_fb, ncols,
             colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
             rx, ry, rz, rvx, rvy, rvz, q_cur, qd_cur, act,
             rx_n, ry_n, rz_n, rvx_n, rvy_n, rvz_n, q_n, qd_n,
+            _c_ia, _c_u, _c_d, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+            _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz,
         )
         rx = rx_n; ry = ry_n; rz = rz_n
         rvx = rvx_n; rvy = rvy_n; rvz = rvz_n
@@ -3856,7 +4224,7 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     total_loss += qw * term_quad + cw * max(Float32(0.0), c_val)
     env_loss.unsafe_offset(env).unsafe_store(total_loss)
 
-    # Pass 2: Seed terminal adjoint from terminal task cost + learned `d_critic` gradient
+    # Pass 2: Seed terminal adjoint
     var g_rx = Float32(0.0); var g_ry = Float32(0.0); var g_rz = Float32(0.0)
     var g_rvx = Float32(0.0); var g_rvy = Float32(0.0); var g_rvz = Float32(0.0)
     var g_q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -3882,7 +4250,7 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 g_q[j] += g_cobs[4 + j]
                 g_qd[j] += g_cobs[10 + j] * Float32(0.2)
 
-    # Pass 3: Segment-by-segment reverse replay & exact VJP accumulation into `g_theta`
+    # Pass 3: Segment-by-segment reverse replay & coupled 6x6 ABA adjoint accumulation into `g_theta`
     var g_theta = stack_allocation[FS_SHAC_MAX_POLICY_PARAMS, Float32]()
     for p_i in range(n_params):
         g_theta.unsafe_offset(p_i).unsafe_store(Float32(0.0))
@@ -3897,13 +4265,11 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     var seg_act = StaticTuple[Float32, FS_SHAC_MAX_SEG * FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var seg_hid = StaticTuple[Float32, FS_SHAC_MAX_SEG * FS_SHAC_HID_DIM](fill=Float32(0.0))
 
-    var g_const = Float32(9.81)
     for seg_rev in range(num_segs):
         var seg = num_segs - 1 - seg_rev
         var t0 = seg * K
         var t1 = min(H, t0 + K)
         var slen = t1 - t0
-        # Replay segment forward from checkpoint `seg`
         seg_rx[0] = ck_rx[seg]; seg_ry[0] = ck_ry[seg]; seg_rz[0] = ck_rz[seg]
         seg_rvx[0] = ck_rvx[seg]; seg_rvy[0] = ck_rvy[seg]; seg_rvz[0] = ck_rvz[seg]
         for j in range(nd):
@@ -3936,11 +4302,13 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
             var rx_n = Float32(0.0); var ry_n = Float32(0.0); var rz_n = Float32(0.0)
             var rvx_n = Float32(0.0); var rvy_n = Float32(0.0); var rvz_n = Float32(0.0)
             var q_n = qk; var qd_n = qdk
-            _fs_step_3d_smooth_forward(
+            _fs_aba6_smooth_forward_and_cache(
                 nd, h, use_fb, ncols,
                 colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
                 seg_rx[k], seg_ry[k], seg_rz[k], seg_rvx[k], seg_rvy[k], seg_rvz[k], qk, qdk, act,
                 rx_n, ry_n, rz_n, rvx_n, rvy_n, rvz_n, q_n, qd_n,
+                _c_ia, _c_u, _c_d, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+                _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz,
             )
             seg_rx[k + 1] = rx_n; seg_ry[k + 1] = ry_n; seg_rz[k + 1] = rz_n
             seg_rvx[k + 1] = rvx_n; seg_rvy[k + 1] = rvy_n; seg_rvz[k + 1] = rvz_n
@@ -3948,7 +4316,6 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 seg_q[(k + 1) * FS_SHAC_MAX_DOFS + j] = q_n[j]
                 seg_qd[(k + 1) * FS_SHAC_MAX_DOFS + j] = qd_n[j]
 
-        # Reverse pass through segment steps
         for k_rev in range(slen):
             var k = slen - 1 - k_rev
             var st_rx = seg_rx[k]; var st_ry = seg_ry[k]; var st_rz = seg_rz[k]
@@ -3960,159 +4327,24 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 st_q[j] = seg_q[k * FS_SHAC_MAX_DOFS + j]
                 st_qd[j] = seg_qd[k * FS_SHAC_MAX_DOFS + j]
                 st_act[j] = seg_act[k * FS_SHAC_MAX_DOFS + j]
-                # Running task cost gradient w.r.t. s_{t+1}
                 g_q[j] += Float32(2.0) * (seg_q[(k + 1) * FS_SHAC_MAX_DOFS + j] - target_q.unsafe_offset(j).unsafe_load()) * inv_h
             if use_fb:
                 g_rvx += (seg_rvx[k + 1] - target_vx) * inv_h
                 g_ry += Float32(2.0) * (seg_ry[k + 1] - Float32(0.95)) * inv_h
 
-            # Recompute forward 3D FK for exact reverse-mode VJP
-            var jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var cum_ax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var cum_az = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var total_m = Float32(12.0)
-            for j in range(nd):
-                var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
-                var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
-                var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
-                total_m += lm
-                var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
-                var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
-                var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
-                var al = sqrt(ax * ax + ay * ay + az * az + Float32(1.0e-8))
-                ax /= al; ay /= al; az /= al
-                var px = (epx[par] if (par >= 0 and par < j) else st_rx) + link_offset.unsafe_offset(j * 3 + 0).unsafe_load()
-                var py = (epy[par] if (par >= 0 and par < j) else st_ry) + link_offset.unsafe_offset(j * 3 + 1).unsafe_load()
-                var pz = (epz[par] if (par >= 0 and par < j) else st_rz) + link_offset.unsafe_offset(j * 3 + 2).unsafe_load()
-                jpx[j] = px; jpy[j] = py; jpz[j] = pz
-                var ang_x = (cum_ax[par] if (par >= 0 and par < j) else Float32(0.0)) + ax * st_q[j]
-                var ang_z = (cum_az[par] if (par >= 0 and par < j) else Float32(0.0)) + az * st_q[j]
-                cum_ax[j] = ang_x; cum_az[j] = ang_z
-                var sx_a = sin(ang_x); var cx_a = cos(ang_x)
-                var sz_a = sin(ang_z); var cz_a = cos(ang_z)
-                epx[j] = px + ll * sz_a * cx_a
-                epy[j] = py - ll * cz_a * cx_a
-                epz[j] = pz - ll * sx_a
-
-            # Reverse free-base integration
-            var inv_m = Float32(1.0) / max(Float32(1.0), total_m)
-            var g_rfx = Float32(0.0); var g_rfy = Float32(0.0); var g_rfz = Float32(0.0)
-            var next_grx = g_rx; var next_gry = g_ry; var next_grz = g_rz
-            var next_grvx = g_rvx; var next_grvy = g_rvy; var next_grvz = g_rvz
-            if use_fb:
-                var g_rvxn = g_rvx + g_rx * h
-                var g_rvyn = g_rvy + g_ry * h
-                var g_rvzn = g_rvz + g_rz * h
-                g_rfx = g_rvxn * inv_m * h
-                g_rfy = g_rvyn * inv_m * h
-                g_rfz = g_rvzn * inv_m * h
-                next_grvx = g_rvxn; next_grvy = g_rvyn; next_grvz = g_rvzn
-                for ci in range(ncols):
-                    var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, st_rx, st_ry, st_rz)
-                    var pen = Float32(0.16) - sdf[0]
-                    var sp = _softplus(pen, Float32(40.0))
-                    var dsp = _dsoftplus(pen, Float32(40.0))
-                    var g_sp = (
-                        g_rfx * (Float32(420.0) * sdf[1] - sdf[4] * Float32(10.0) * st_rvx)
-                        + g_rfy * (Float32(420.0) * sdf[2] - Float32(18.0) * st_rvy)
-                        + g_rfz * (Float32(420.0) * sdf[3] - sdf[4] * Float32(10.0) * st_rvz)
-                    )
-                    var g_pen = g_sp * dsp
-                    next_grx -= g_pen * sdf[1]
-                    next_gry -= g_pen * sdf[2]
-                    next_grz -= g_pen * sdf[3]
-                    next_grvx -= g_rfx * sdf[4] * Float32(10.0) * sp
-                    next_grvy -= g_rfy * Float32(18.0) * sp
-                    next_grvz -= g_rfz * sdf[4] * Float32(10.0) * sp
-
-            # Reverse 3D kinematic tree + SDF contact adjoint (`j = nd-1 .. 0`)
-            var g_epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var g_epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var g_epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var g_cax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-            var g_caz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var next_grx = Float32(0.0); var next_gry = Float32(0.0); var next_grz = Float32(0.0)
+            var next_grvx = Float32(0.0); var next_grvy = Float32(0.0); var next_grvz = Float32(0.0)
             var next_gq = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
             var next_gqd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
             var g_act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-
-            for rev_j in range(nd):
-                var j = nd - 1 - rev_j
-                var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
-                var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
-                var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
-                var kp = joint_kp.unsafe_offset(j).unsafe_load()
-                var kd = joint_kd.unsafe_offset(j).unsafe_load()
-                var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
-                var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
-                var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
-                var al = sqrt(ax * ax + ay * ay + az * az + Float32(1.0e-8))
-                ax /= al; ay /= al; az /= al
-                var eff_I = max(Float32(1.0e-3), lm * ll * ll * Float32(0.333333) + Float32(0.05) * lm * ll * ll)
-                var g_nq = g_q[j]
-                var g_nqd = g_qd[j] + g_nq * h
-                var g_tau = (g_nqd * h) / eff_I
-                g_act[j] = g_tau * kp + Float32(0.02) * st_act[j] * inv_h
-
-                var arm_x = epx[j] - jpx[j]; var arm_y = epy[j] - jpy[j]; var arm_z = epz[j] - jpz[j]
-                var g_armx = Float32(0.0); var g_army = Float32(0.0); var g_armz = Float32(0.0)
-                var g_ex = g_epx[j]; var g_ey = g_epy[j]; var g_ez = g_epz[j]
-                var g_qdj_c = Float32(0.0)
-
-                # Gravity torque adjoint w.r.t. arm
-                g_armz += g_tau * ax * Float32(0.5) * lm * g_const
-                g_armx += -g_tau * az * Float32(0.5) * lm * g_const
-
-                # Analytic 3D SDF contact & Coulomb damping adjoint
-                for ci in range(ncols):
-                    var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, epx[j], epy[j], epz[j])
-                    var nx = sdf[1]; var ny = sdf[2]; var nz = sdf[3]; var fric = sdf[4]
-                    var pen = Float32(0.04) - sdf[0]
-                    var sp = _softplus(pen, Float32(45.0))
-                    var dsp = _dsoftplus(pen, Float32(45.0))
-                    var fn_mag = Float32(220.0) * sp
-                    var cfx = nx * fn_mag; var cfy = ny * fn_mag; var cfz = nz * fn_mag
-                    # tau += ax*(arm_y*cfz - arm_z*cfy) + ay*(arm_z*cfx - arm_x*cfz) + az*(arm_x*cfy - arm_y*cfx) - fric*8*qd*sp
-                    var g_cfx = g_rfx + g_tau * (ay * arm_z - az * arm_y)
-                    var g_cfy = g_rfy + g_tau * (az * arm_x - ax * arm_z)
-                    var g_cfz = g_rfz + g_tau * (ax * arm_y - ay * arm_x)
-                    g_armx += g_tau * (az * cfy - ay * cfz)
-                    g_army += g_tau * (ax * cfz - az * cfx)
-                    g_armz += g_tau * (ay * cfx - ax * cfy)
-                    var g_fn = g_cfx * nx + g_cfy * ny + g_cfz * nz
-                    var g_sp = g_fn * Float32(220.0) - g_tau * fric * Float32(8.0) * st_qd[j]
-                    g_qdj_c -= g_tau * fric * Float32(8.0) * sp
-                    var g_pen = g_sp * dsp
-                    g_ex -= g_pen * nx
-                    g_ey -= g_pen * ny
-                    g_ez -= g_pen * nz
-
-                g_armx += g_ex; g_army += g_ey; g_armz += g_ez
-                var ang_x = cum_ax[j]; var ang_z = cum_az[j]
-                var sx_a = sin(ang_x); var cx_a = cos(ang_x)
-                var sz_a = sin(ang_z); var cz_a = cos(ang_z)
-                var g_angx = (
-                    g_cax[j]
-                    + g_armx * (-ll * sz_a * sx_a)
-                    + g_army * (ll * cz_a * sx_a)
-                    + g_armz * (-ll * cx_a)
-                )
-                var g_angz = (
-                    g_caz[j]
-                    + g_armx * (ll * cz_a * cx_a)
-                    + g_army * (ll * sz_a * cx_a)
-                )
-                next_gq[j] = g_nq - g_tau * kp + ax * g_angx + az * g_angz
-                next_gqd[j] = g_nqd - g_tau * kd + g_qdj_c
-                if par >= 0 and par < j:
-                    g_epx[par] += g_ex; g_epy[par] += g_ey; g_epz[par] += g_ez
-                    g_cax[par] += g_angx; g_caz[par] += g_angz
-                else:
-                    next_grx += g_ex; next_gry += g_ey; next_grz += g_ez
+            _fs_aba6_smooth_step_adjoint(
+                nd, h, inv_h, use_fb, ncols,
+                colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
+                st_rx, st_ry, st_rz, st_rvx, st_rvy, st_rvz, st_q, st_qd, st_act,
+                g_rx, g_ry, g_rz, g_rvx, g_rvy, g_rvz, g_q, g_qd,
+                next_grx, next_gry, next_grz, next_grvx, next_grvy, next_grvz,
+                next_gq, next_gqd, g_act,
+            )
 
             # Backprop through policy MLP `act = 1.8 * tanh(W2 * hid + b2)`
             var obs = _fs_extract_obs_16(st_ry, st_rvx, st_rvy, st_rvz, st_q, st_qd, nd, target_vx)

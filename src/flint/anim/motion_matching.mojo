@@ -171,21 +171,14 @@ struct MotionDatabase(Copyable, Movable):
     var weight_ang_vel: Float32
     var stance_mismatch_cost: Float32
 
-    # Finalized Z-Score + SIMD8 SoA + 64-Frame AABB acceleration structures
+    # Finalized Z-Score normalization parameters (SIMD8 SoA + 16/64 AABB live strictly in `self.mm_db`)
     var is_finalized: Bool
-    var padded_count: Int
     var means: List[Float32]
     var stds: List[Float32]
     var scales: List[Float32]
-    var soa_features: List[Float32]
-    var chunk_mins: List[Float32]
-    var chunk_maxs: List[Float32]
-    var chunk_starts: List[Int]
-    var chunk_ends: List[Int]
-    var chunk_stance_masks: List[UInt32]
     # O(1) indexed clip-time continuation lookup (clip_index -> frame span)
     var clip_spans: Dict[Int, _ClipFrameSpan]
-    # Unified backing `MmDatabase` holding canonical pose/feature/AABB tables
+    # Single-path unified backing `MmDatabase` holding canonical pose/feature/SIMD8 SoA/16+64 AABB tables
     var mm_db: MmDatabase
 
     def __init__(out self):
@@ -197,16 +190,9 @@ struct MotionDatabase(Copyable, Movable):
         self.weight_ang_vel = 0.50
         self.stance_mismatch_cost = 100.0
         self.is_finalized = False
-        self.padded_count = 0
         self.means = List[Float32]()
         self.stds = List[Float32]()
         self.scales = List[Float32]()
-        self.soa_features = List[Float32]()
-        self.chunk_mins = List[Float32]()
-        self.chunk_maxs = List[Float32]()
-        self.chunk_starts = List[Int]()
-        self.chunk_ends = List[Int]()
-        self.chunk_stance_masks = List[UInt32]()
         self.clip_spans = Dict[Int, _ClipFrameSpan]()
         self.mm_db = MmDatabase()
 
@@ -326,7 +312,9 @@ struct MotionDatabase(Copyable, Movable):
         return len(self.frames)
 
     def chunk_count(self) -> Int:
-        return len(self.chunk_starts)
+        if not self.is_finalized:
+            return 0
+        return self.mm_db.lr_chunk_count()
 
     def _channel_weights(self, mut w_out: Array[Float32, MM_DIM]):
         for d in range(9):
@@ -353,9 +341,8 @@ struct MotionDatabase(Copyable, Movable):
         var n = len(self.frames)
         if n == 0:
             self.is_finalized = False
-            self.padded_count = 0
-            self.chunk_starts.clear()
-            self.chunk_ends.clear()
+            self.mm_db.nframes = 0
+            self.mm_db.build_bounds()
             return
 
         self.means = List[Float32](length=MM_DIM, fill=0.0)
@@ -423,58 +410,6 @@ struct MotionDatabase(Copyable, Movable):
         for d in range(MM_DIM):
             var sc64 = sqrt(max(0.0, Float64(w_chan[d]))) / max(0.05, stds64[d])
             self.scales[d] = Float32(sc64) if isfinite(sc64) else Float32(1.0)
-
-        # Pack transposed 8-wide SIMD SoA layout: `[num_groups][MM_DIM][8]`
-        var num_groups = (n + MM_LANES - 1) // MM_LANES
-        self.padded_count = num_groups * MM_LANES
-        self.soa_features = List[Float32](length=num_groups * MM_DIM * MM_LANES, fill=0.0)
-
-        for g in range(num_groups):
-            var g_frame0 = g * MM_LANES
-            var g_soa_base = g * MM_DIM * MM_LANES
-            for lane in range(MM_LANES):
-                var frame_i = g_frame0 + lane
-                if frame_i < n:
-                    var raw_base = frame_i * MM_DIM
-                    for d in range(MM_DIM):
-                        var z = (raw_flat[raw_base + d] - self.means[d]) * self.scales[d]
-                        self.soa_features[g_soa_base + d * MM_LANES + lane] = z
-                else:
-                    # Replicate last valid frame in tail lanes (masked out during reduction)
-                    var raw_base = (n - 1) * MM_DIM
-                    for d in range(MM_DIM):
-                        var z = (raw_flat[raw_base + d] - self.means[d]) * self.scales[d]
-                        self.soa_features[g_soa_base + d * MM_LANES + lane] = z
-
-        # Build 64-frame AABB `(min, max)` chunk headers + stance bitmasks
-        var num_chunks = (n + MM_CHUNK_SIZE - 1) // MM_CHUNK_SIZE
-        self.chunk_mins = List[Float32](length=num_chunks * MM_DIM, fill=Float32(1.0e30))
-        self.chunk_maxs = List[Float32](length=num_chunks * MM_DIM, fill=Float32(-1.0e30))
-        self.chunk_starts = List[Int](capacity=num_chunks)
-        self.chunk_ends = List[Int](capacity=num_chunks)
-        self.chunk_stance_masks = List[UInt32](length=num_chunks, fill=0)
-
-        for c in range(num_chunks):
-            var c_start = c * MM_CHUNK_SIZE
-            var c_end = min(n, c_start + MM_CHUNK_SIZE)
-            self.chunk_starts.append(c_start)
-            self.chunk_ends.append(c_end)
-            var c_base = c * MM_DIM
-            var mask = UInt32(0)
-            for i in range(c_start, c_end):
-                var tag = self.frames[i].feature.stance_tag
-                if tag >= 0 and tag < 32:
-                    mask |= UInt32(1) << UInt32(tag)
-                var g = i // MM_LANES
-                var lane = i & (MM_LANES - 1)
-                var g_soa_base = g * MM_DIM * MM_LANES
-                for d in range(MM_DIM):
-                    var val = self.soa_features[g_soa_base + d * MM_LANES + lane]
-                    if val < self.chunk_mins[c_base + d]:
-                        self.chunk_mins[c_base + d] = val
-                    if val > self.chunk_maxs[c_base + d]:
-                        self.chunk_maxs[c_base + d] = val
-            self.chunk_stance_masks[c] = mask
 
         # Build O(1) indexed clip-time continuation table for contiguous clips
         self.clip_spans.clear()
@@ -579,25 +514,13 @@ struct MotionDatabase(Copyable, Movable):
         for d in range(MM_DIM):
             q_norm[d] = (raw[d] - self.means[d]) * self.scales[d]
 
-    @always_inline
-    def _chunk_lower_bound(self, chunk_idx: Int, q_norm: Array[Float32, MM_DIM], query_stance: Int) -> Float32:
-        var lb = Float32(0.0)
-        if query_stance >= 0 and query_stance < 32:
-            var bit = UInt32(1) << UInt32(query_stance)
-            if (self.chunk_stance_masks[chunk_idx] & bit) == UInt32(0):
-                lb += self.stance_mismatch_cost
-        var c_base = chunk_idx * MM_DIM
-        var min_ptr = self.chunk_mins.unsafe_ptr()
-        var max_ptr = self.chunk_maxs.unsafe_ptr()
+    def _normalize_query_list(self, query: MotionFeature) -> List[Float32]:
+        var q_norm = Array[Float32, MM_DIM](fill=0.0)
+        self._normalize_query(query, q_norm)
+        var q_list = List[Float32](capacity=MM_DIM)
         for d in range(MM_DIM):
-            var qv = q_norm[d]
-            var lo = min_ptr[unsafe_offset=c_base + d]
-            var hi = max_ptr[unsafe_offset=c_base + d]
-            var below = lo - qv
-            var above = qv - hi
-            var excess = max(Float32(0.0), max(below, above))
-            lb += excess * excess
-        return lb
+            q_list.append(q_norm[d])
+        return q_list^
 
     def raw_cost_terms(self, f: MotionFeature, query: MotionFeature) -> Array[Float32, 6]:
         var d_p200 = (f.traj_pos_200 - query.traj_pos_200).length_squared()
@@ -627,110 +550,34 @@ struct MotionDatabase(Copyable, Movable):
         var terms = self.raw_cost_terms(f, query)
         return terms[0] + terms[1] + terms[2] + terms[3] + terms[4] + terms[5]
 
-    def _eval_chunk_simd8(
-        self,
-        chunk_idx: Int,
-        q_norm: Array[Float32, MM_DIM],
-        query_stance: Int,
-        cur_clip: Int,
-        cur_time: Float32,
-        cont_idx: Int,
-        continuing_bias: Float32,
-        exclude_window: Float32,
-        mut best_idx: Int,
-        mut best_cost: Float32,
-    ):
-        var c_start = self.chunk_starts[chunk_idx]
-        var c_end = self.chunk_ends[chunk_idx]
-        var g_start = c_start // MM_LANES
-        var g_end = (c_end + MM_LANES - 1) // MM_LANES
-        var soa_ptr = self.soa_features.unsafe_ptr()
-
-        for g in range(g_start, g_end):
-            var g_soa_base = g * MM_DIM * MM_LANES
-            var acc = MM_F8(0.0)
-            for d in range(MM_DIM):
-                var col = soa_ptr.unsafe_load[width=MM_LANES](g_soa_base + d * MM_LANES)
-                var diff = col - MM_F8(q_norm[d])
-                acc += diff * diff
-
-            var frame0 = g * MM_LANES
-            comptime for lane in range(MM_LANES):
-                var idx = frame0 + lane
-                if idx >= c_start and idx < c_end:
-                    if not self.excludes_frame(idx, cur_clip, cur_time, cont_idx, exclude_window):
-                        var cost = acc[lane]
-                        if query_stance >= 0 and self.frames[idx].feature.stance_tag != query_stance:
-                            cost += self.stance_mismatch_cost
-                        if idx == cont_idx:
-                            cost -= continuing_bias
-                        if cost < best_cost:
-                            best_cost = cost
-                            best_idx = idx
-
     def count_pruned_chunks(self, query: MotionFeature) -> Int:
-        """Returns how many 64-frame chunks AABB branch-and-bound prunes for `query`."""
-        if not self.is_finalized or len(self.chunk_starts) <= 1:
+        """Returns how many 64-frame chunks unified `MmDatabase` AABB branch-and-bound prunes."""
+        if not self.is_finalized or self.mm_db.lr_chunk_count() <= 1:
             return 0
-        var q_norm = Array[Float32, MM_DIM](fill=0.0)
-        self._normalize_query(query, q_norm)
-
-        # Find chunk with smallest lower bound first so upper bound tightens immediately
-        var num_chunks = len(self.chunk_starts)
-        var seed_chunk = 0
-        var min_lb = self._chunk_lower_bound(0, q_norm, query.stance_tag)
-        for c in range(1, num_chunks):
-            var lb = self._chunk_lower_bound(c, q_norm, query.stance_tag)
-            if lb < min_lb:
-                min_lb = lb
-                seed_chunk = c
-
-        var best_idx = 0
-        var best_cost = Float32(1.0e30)
-        self._eval_chunk_simd8(seed_chunk, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-
-        var pruned = 0
-        for c in range(num_chunks):
-            if c == seed_chunk:
-                continue
-            var lb = self._chunk_lower_bound(c, q_norm, query.stance_tag)
-            if lb >= best_cost:
-                pruned += 1
-            else:
-                self._eval_chunk_simd8(c, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-        return pruned
+        var q_list = self._normalize_query_list(query)
+        return self.mm_db.count_pruned_lr_chunks(q_list, query.stance_tag, self.stance_mismatch_cost)
 
     def find_best_match(self, query: MotionFeature) -> Tuple[Int, Float32, Float32]:
-        """Finds closest feature match in database. Returns `(clip_index, time_seconds, cost)`."""
+        """Finds closest feature match via unified SIMD8 `MmDatabase.search_unified`.
+        Returns `(clip_index, time_seconds, cost)`."""
         var n = len(self.frames)
         if n == 0:
             return (-1, Float32(0.0), Float32(1.0e30))
 
-        if self.is_finalized and len(self.chunk_starts) > 0:
-            var q_norm = Array[Float32, MM_DIM](fill=0.0)
-            self._normalize_query(query, q_norm)
-
-            var num_chunks = len(self.chunk_starts)
-            var seed_chunk = 0
-            var min_lb = self._chunk_lower_bound(0, q_norm, query.stance_tag)
-            for c in range(1, num_chunks):
-                var lb = self._chunk_lower_bound(c, q_norm, query.stance_tag)
-                if lb < min_lb:
-                    min_lb = lb
-                    seed_chunk = c
-
-            var best_idx = 0
-            var best_cost = Float32(1.0e30)
-            self._eval_chunk_simd8(seed_chunk, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-
-            for c in range(num_chunks):
-                if c == seed_chunk:
-                    continue
-                if self._chunk_lower_bound(c, q_norm, query.stance_tag) >= best_cost:
-                    continue
-                self._eval_chunk_simd8(c, q_norm, query.stance_tag, -1, 0.0, -1, 0.0, 0.0, best_idx, best_cost)
-
-            return (self.frames[best_idx].clip_index, self.frames[best_idx].time_seconds, best_cost)
+        if self.is_finalized and self.mm_db.nframes == n:
+            var q_list = self._normalize_query_list(query)
+            var res = self.mm_db.search_unified(
+                q_list,
+                query_stance=query.stance_tag,
+                cont_idx=-1,
+                continuing_bias=Float32(0.0),
+                cur_clip=-1,
+                cur_time=Float32(0.0),
+                exclude_window=Float32(0.0),
+                stance_mismatch_cost=self.stance_mismatch_cost,
+            )
+            var best_idx = res[0] if (res[0] >= 0 and res[0] < n) else 0
+            return (self.frames[best_idx].clip_index, self.frames[best_idx].time_seconds, res[1])
 
         var best_clip = self.frames[0].clip_index
         var best_time = self.frames[0].time_seconds
@@ -803,35 +650,20 @@ struct MotionDatabase(Copyable, Movable):
 
         var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
 
-        if self.is_finalized and len(self.chunk_starts) > 0:
-            var q_norm = Array[Float32, MM_DIM](fill=0.0)
-            self._normalize_query(query, q_norm)
-
-            var num_chunks = len(self.chunk_starts)
-            var seed_chunk = (cont_idx // MM_CHUNK_SIZE) if cont_idx >= 0 else 0
-            var best_idx = -1
-            var best_cost = Float32(1.0e30)
-
-            self._eval_chunk_simd8(
-                seed_chunk, q_norm, query.stance_tag,
-                cur_clip, cur_time, cont_idx, continuing_bias, exclude_window,
-                best_idx, best_cost,
+        if self.is_finalized and self.mm_db.nframes == n:
+            var q_list = self._normalize_query_list(query)
+            var res = self.mm_db.search_unified(
+                q_list,
+                query_stance=query.stance_tag,
+                cont_idx=cont_idx,
+                continuing_bias=continuing_bias,
+                cur_clip=cur_clip,
+                cur_time=cur_time,
+                exclude_window=exclude_window,
+                stance_mismatch_cost=self.stance_mismatch_cost,
             )
-
-            var bias_allowance = max(Float32(0.0), continuing_bias) if cont_idx >= 0 else Float32(0.0)
-            for c in range(num_chunks):
-                if c == seed_chunk:
-                    continue
-                if self._chunk_lower_bound(c, q_norm, query.stance_tag) - bias_allowance >= best_cost:
-                    continue
-                self._eval_chunk_simd8(
-                    c, q_norm, query.stance_tag,
-                    cur_clip, cur_time, cont_idx, continuing_bias, exclude_window,
-                    best_idx, best_cost,
-                )
-
-            if best_idx >= 0:
-                return best_idx
+            if res[0] >= 0:
+                return res[0]
             return cont_idx if cont_idx >= 0 else 0
 
         var best_idx = -1
@@ -1408,17 +1240,19 @@ struct MotionMatchingController(Copyable, Movable):
         phys_addr: Int = 0,
         ignore_body_id: Int = -1,
         spatial_stride_warp: Bool = False,
+        stride_vel_world: Vec3 = Vec3(),
+        use_stride_vel: Bool = False,
     ) -> Bool:
         """Runs one live Motion Matching tick:
-        1. Advances velocity/facing springs and search timer.
-        2. Predicts future trajectory + extracts live skeleton pose features.
-        3. Queries `MotionDatabase.query_inertial` and triggers direct clip-hopping
-           with Bollo quintic inertialization inside `Animator`.
-        4. Evaluates `Animator` (once, or paused re-sample on hop when `tick_animator=False`
-           from ECS to prevent double-ticking!) into `skel`, optionally warps spatial foot
-           stride, and applies world-space terrain-raycast contact-tagged two-bone foot locking.
+        1. Advances velocity/facing springs and search timer using `desired_vel_world` (player stick intent).
+        2. Predicts future trajectory from `desired_vel_world` + extracts live skeleton pose features.
+        3. Queries unified SIMD8 `MmDatabase.search_unified` (via `MotionDatabase.query_inertial`) and
+           triggers direct clip-hopping with Bollo quintic inertialization inside `Animator`.
+        4. Evaluates `Animator` into `skel`, computes stride-warp strictly from `stride_vel_world`
+           (KCC velocity when coupled, else `desired_vel_world`), and applies world-space foot locking.
         Returns `True` if a clip/time hop occurred on this tick."""
         var safe_dt = max(Float32(1.0e-5), dt)
+        var actual_stride_vel = stride_vel_world if use_stride_vel else desired_vel_world
         var sv = spring_damper_exact_vec3(
             self.current_vel_world, self.current_acc_world, desired_vel_world, self.vel_halflife, safe_dt
         )
@@ -1452,14 +1286,14 @@ struct MotionMatchingController(Copyable, Movable):
             if best_idx >= 0 and best_idx < db.count():
                 ref chosen = db.frames[best_idx]
                 self.last_matched_frame = best_idx
-                # Compute stride-warp ratio from desired horizontal speed vs matched frame speed
-                var des_spd = sqrt(desired_vel_world.x * desired_vel_world.x + desired_vel_world.z * desired_vel_world.z)
+                # Compute stride-warp ratio strictly from actual KCC/stride speed vs matched frame speed
+                var stride_spd = sqrt(actual_stride_vel.x * actual_stride_vel.x + actual_stride_vel.z * actual_stride_vel.z)
                 var clip_spd = sqrt(
                     chosen.feature.hip_vel.x * chosen.feature.hip_vel.x
                     + chosen.feature.hip_vel.z * chosen.feature.hip_vel.z
                 )
-                if clip_spd > Float32(0.25) and des_spd > Float32(0.10):
-                    self.stride_warp_scale = max(Float32(0.65), min(Float32(1.45), des_spd / clip_spd))
+                if clip_spd > Float32(0.25) and stride_spd > Float32(0.10):
+                    self.stride_warp_scale = max(Float32(0.65), min(Float32(1.45), stride_spd / clip_spd))
                 else:
                     self.stride_warp_scale = Float32(1.0)
                 var is_hop = (
@@ -1492,7 +1326,7 @@ struct MotionMatchingController(Copyable, Movable):
 
         animator.apply_to_skeleton(skel, model)
         if spatial_stride_warp and abs(self.stride_warp_scale - Float32(1.0)) > Float32(0.02):
-            var travel_m = root_rot_world.normalized().conjugate().rotate(desired_vel_world)
+            var travel_m = root_rot_world.normalized().conjugate().rotate(actual_stride_vel)
             Self._apply_spatial_stride_warp(
                 self.left_leg, self.hip_node, self.stride_warp_scale, travel_m, left_contact_hint == 1, skel, model
             )
@@ -1755,15 +1589,15 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         Returns `(ok, sim_position, sim_rotation)`."""
         if len(self.lmm_controllers) == 0:
             return (False, Vec3(), Quat.identity())
-        var eff_vel = self.desired_vel_world
+        # Preserve player stick intent (`desired_vel_world`) for `_build_mm_input` / trajectory prediction!
+        # Reserve `kcc.velocity` strictly for stride-warp scaling and root clamping.
+        var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
+        var stride_vel = self.desired_vel_world
         if self.clamp_to_kcc and kcc_addr != 0:
             ref kcc = Pointer[CharacterController, ImmutAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
             var kcc_h = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
             if kcc_h.length_squared() > Float32(1.0e-4):
-                eff_vel = kcc_h
-        var inp = self._build_mm_input(self.lmm_controllers[0], eff_vel)
-        if self.clamp_to_kcc and kcc_addr != 0:
-            ref kcc = Pointer[CharacterController, ImmutAnyOrigin](unsafe_from_address=kcc_addr)[unsafe_offset=0]
+                stride_vel = kcc_h
             self.lmm_controllers[0].update_kcc(inp, kcc, dt)
         else:
             self.lmm_controllers[0].update(inp, dt)
@@ -1772,7 +1606,7 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         var eff_root_p = sim_p if (self.clamp_to_kcc and kcc_addr != 0) else out_root_pos
         var eff_root_r = sim_r if (self.clamp_to_kcc and kcc_addr != 0) else out_root_rot
         self._apply_mm_pose_and_contacts(
-            skel, model, dt, eff_vel, eff_root_p, eff_root_r, phys_addr, ignore_body_id
+            skel, model, dt, stride_vel, eff_root_p, eff_root_r, phys_addr, ignore_body_id
         )
         return (True, sim_p, sim_r)
 

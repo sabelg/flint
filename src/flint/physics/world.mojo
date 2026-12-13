@@ -57,6 +57,7 @@ from flint.physics.narrowphase import (
 from flint.assets.model import NativeMesh
 from flint.physics.poly_inertia import compute_mesh_inertia, jacobi_eig3x3
 from flint.physics.bvh import Bvh8MeshCollider, MeshTriangle, SweepHit, EDGE_ACTIVE_ALL
+from flint.physics.featherstone import FeatherstoneWorkspace, _orthonormal_basis_d
 from flint.physics.ccd import (
     CcdHit,
     gjk_closest_points,
@@ -1361,6 +1362,7 @@ struct PhysicsWorld(Resource, Movable):
     var tear_ropes: List[TearableGrappleRope]
     var tet_meshes: List[TetMesh]
     var articulations: List[FeatherstoneArticulation]
+    var _artic_workspaces: List[FeatherstoneWorkspace]
     var shallow_water: ShallowWaterGrid
     var shallow_water_enabled: Bool
     var wind_mirror: WindMirrorBuffer
@@ -1447,6 +1449,7 @@ struct PhysicsWorld(Resource, Movable):
         self.tear_ropes = List[TearableGrappleRope]()
         self.tet_meshes = List[TetMesh]()
         self.articulations = List[FeatherstoneArticulation]()
+        self._artic_workspaces = List[FeatherstoneWorkspace]()
         self.shallow_water = ShallowWaterGrid(16, 16, 1.0, -8.0, -8.0, 0.0, 3.0)
         self.shallow_water_enabled = False
         self.wind_mirror = WindMirrorBuffer()
@@ -6035,9 +6038,10 @@ struct PhysicsWorld(Resource, Movable):
         if not any_fast:
             return
 
-        # 2. Collect CCD candidate pairs from broadphase `bp_pairs` and partition into islands
+        # 2. Collect deduplicated canonical `(min(ra, rb), max(ra, rb))` CCD pairs from `bp_pairs`
         var cand_a = List[Int]()
         var cand_b = List[Int]()
+        var seen_pairs = Dict[Int, Bool]()
         var body_moves = List[Bool](length=n_bodies, fill=False)
         for i in range(n_bodies):
             if self.bodies[i].active and not self.bodies[i].is_static and self.bodies[i].awake:
@@ -6051,12 +6055,21 @@ struct PhysicsWorld(Resource, Movable):
                 continue
             if not self.bodies[ra].active or not self.bodies[rb].active:
                 continue
-            if is_fast[ra]:
-                cand_a.append(ra)
-                cand_b.append(rb)
-            if is_fast[rb]:
-                cand_a.append(rb)
-                cand_b.append(ra)
+            if not is_fast[ra] and not is_fast[rb]:
+                continue
+            var lo = min(ra, rb)
+            var hi = max(ra, rb)
+            var canon_key = lo * n_bodies + hi
+            if canon_key in seen_pairs:
+                continue
+            seen_pairs[canon_key] = True
+            # Canonical dynamic-dynamic pair `(lo, hi)` emitted once; single-fast pair puts mover first
+            if is_fast[lo]:
+                cand_a.append(lo)
+                cand_b.append(hi)
+            else:
+                cand_a.append(hi)
+                cand_b.append(lo)
 
         if len(cand_a) == 0:
             return
@@ -6100,17 +6113,18 @@ struct PhysicsWorld(Resource, Movable):
                 )
             )
 
-        # 4. Resolve each island's TOI min-heap in strict earliest-TOI order
-        var resolved_mover = List[Bool](length=n_bodies, fill=False)
+        # 4. Resolve each island's TOI min-heap in strict earliest-TOI order with per-body resolved tracking
+        var resolved_body = List[Bool](length=n_bodies, fill=False)
         for isl_i in range(len(ccd_partition.islands)):
             ref isl = ccd_partition.islands[isl_i]
             while len(isl.ccd_toi_events) > 0:
                 var ev = isl.pop_min_ccd_event()
                 var i = ev.mover_slot
                 var best_slot = ev.obstacle_slot
-                if resolved_mover[i]:
+                var best_is_dyn = not self.bodies[best_slot].is_static
+                if resolved_body[i] or (best_is_dyn and resolved_body[best_slot]):
                     continue
-                resolved_mover[i] = True
+                resolved_body[i] = True
 
                 var best_toi = ev.toi
                 var best_normal = Vec3(ev.normal_x, ev.normal_y, ev.normal_z).normalized()
@@ -6128,18 +6142,29 @@ struct PhysicsWorld(Resource, Movable):
                 self.bodies[i].torque_accum = Vec3()
                 ccd_grav_done[i] = True
 
+                if best_is_dyn:
+                    # Synchronize dynamic partner to earliest TOI so its resolved state cannot be overwritten
+                    resolved_body[best_slot] = True
+                    self.bodies[best_slot].linear_vel = v_eff_all[best_slot]
+                    self.bodies[best_slot].angular_vel = w_eff_all[best_slot]
+                    self.bodies[best_slot].force_accum = Vec3()
+                    self.bodies[best_slot].torque_accum = Vec3()
+                    ccd_grav_done[best_slot] = True
+
                 if ev.angular:
                     self.bodies[i].pos = p0 + step_vec * best_toi
                     self.bodies[i].rot = (angle_axis(angle_all[i] * best_toi, axis_all[i]) * self.bodies[i].rot).normalized()
-                    var tgt_p0 = self.bodies[best_slot].pos
-                    var shifted_tgt = not self.bodies[best_slot].is_static
-                    if shifted_tgt:
-                        self.bodies[best_slot].pos = tgt_p0 + best_target_delta * best_toi
+                    if best_is_dyn:
+                        self.bodies[best_slot].pos = self.bodies[best_slot].pos + best_target_delta * best_toi
+                        if is_ang_fast[best_slot]:
+                            self.bodies[best_slot].rot = (
+                                angle_axis(angle_all[best_slot] * best_toi, axis_all[best_slot]) * self.bodies[best_slot].rot
+                            ).normalized()
                     self._apply_ccd_impulse(i, best_slot, best_point, best_normal)
-                    if shifted_tgt:
-                        self.bodies[best_slot].pos = tgt_p0
                     if best_toi > Float32(0.05):
                         ccd_pos_scale[i] = Float32(0.0)
+                        if best_is_dyn:
+                            ccd_pos_scale[best_slot] = Float32(0.0)
                     else:
                         var rem_frac = max(Float32(0.0), Float32(1.0) - best_toi)
                         var v_post_len = self.bodies[i].linear_vel.length()
@@ -6150,12 +6175,13 @@ struct PhysicsWorld(Resource, Movable):
                         if post_travel * scale > safe_travel:
                             scale = min(scale, safe_travel / max(Float32(1.0e-6), post_travel))
                         ccd_pos_scale[i] = max(Float32(0.0), min(Float32(1.0), scale))
+                        if best_is_dyn:
+                            ccd_pos_scale[best_slot] = max(Float32(0.0), min(Float32(1.0), rem_frac))
                 else:
                     var impact_pos = p0 + step_vec * best_toi
                     var tgt_p0 = self.bodies[best_slot].pos
                     var tgt_disp = best_target_delta * best_toi
-                    var shifted_tgt = not self.bodies[best_slot].is_static
-                    if shifted_tgt:
+                    if best_is_dyn:
                         self.bodies[best_slot].pos = tgt_p0 + tgt_disp
                     self.bodies[i].pos = impact_pos - best_normal * Float32(0.002)
                     var m_hit = self._collide_pair(i, best_slot)
@@ -6167,8 +6193,8 @@ struct PhysicsWorld(Resource, Movable):
                         contact_pt = pt_sum * (Float32(1.0) / Float32(m_hit.count))
                     self.bodies[i].pos = impact_pos + best_normal * Float32(0.001)
                     self._apply_ccd_impulse(i, best_slot, contact_pt, best_normal)
-                    if shifted_tgt:
-                        self.bodies[best_slot].pos = tgt_p0
+                    if best_is_dyn:
+                        ccd_pos_scale[best_slot] = max(Float32(0.0), min(Float32(1.0), Float32(1.0) - best_toi))
 
                     # Multi-hit bounce/slide continuation within the same island
                     var rem_frac = Float32(1.0) - best_toi
@@ -7099,6 +7125,8 @@ struct PhysicsWorld(Resource, Movable):
             var grav_d = Vec3d(0.0, -Float64(self.gravity), 0.0)
             var n_sub = max(1, min(16, self.settings.substeps))
             var sub_h_d = Float64(step_dt) / Float64(n_sub)
+            while len(self._artic_workspaces) < len(self.articulations):
+                self._artic_workspaces.append(FeatherstoneWorkspace())
             for ai in range(len(self.articulations)):
                 var n_links = len(self.articulations[ai].links)
                 if len(self.articulations[ai].colliders) == 0:
@@ -7106,20 +7134,16 @@ struct PhysicsWorld(Resource, Movable):
                     self.articulations[ai].step(Float64(step_dt), grav_d, ext_copy, substeps=n_sub)
                     continue
                 for _ in range(n_sub):
-                    var step_ext = List[SpatialVec6](length=n_links, fill=SpatialVec6())
-                    for li in range(min(n_links, len(self.articulations[ai].ext_forces))):
-                        step_ext[li] = self.articulations[ai].ext_forces[li]
-                    var fk = self.articulations[ai].forward_kinematics()
-                    var v_links = self.articulations[ai].link_world_velocities()
+                    self._artic_workspaces[ai].prepare_kinematics(self.articulations[ai])
                     var n_cols = len(self.articulations[ai].colliders)
                     for ci in range(n_cols):
                         var col = self.articulations[ai].colliders[ci]
                         var li = col.link_idx
                         if li < 0 or li >= n_links:
                             continue
-                        var c_w = fk[li].r + fk[li].E.mul_transpose_vec(col.local_offset)
+                        var c_w = self._artic_workspaces[ai].fk[li].r + self._artic_workspaces[ai].fk[li].E.mul_transpose_vec(col.local_offset)
                         var c_pos = c_w.to_vec3()
-                        var link_rot = fk[li].E.transpose().to_quat()
+                        var link_rot = self._artic_workspaces[ai].fk[li].E.transpose().to_quat()
                         var c_rot = (link_rot * col.local_rot).normalized()
                         var c_rad = Float32(col.radius)
                         var c_hh = Float32(col.half_extents.y)
@@ -7247,50 +7271,42 @@ struct PhysicsWorld(Resource, Movable):
                                 var cp = cm.get_point(cpi)
                                 if cp.depth <= Float32(0.0):
                                     continue
-                                # cm normal points collider -> body; negate so n_out pushes articulation out of body
                                 var n_out = Vec3d.from_vec3(-cp.normal).normalized()
                                 var cp_w = Vec3d.from_vec3(cp.point)
-                                var cp_local = fk[li].E.mul_vec(cp_w - fk[li].r)
-                                var v_link = self.articulations[ai].link_point_world_velocity(li, cp_local, fk, v_links)
                                 var b_arm = cp.point - b_pos
                                 var v_body = Vec3d.from_vec3(b_lin_vel + b_ang_vel.cross(b_arm))
-                                var v_rel = v_link - v_body
-                                var vn = v_rel.dot(n_out)
-                                # Projected operational-space effective mass via Featherstone ABA unit test-impulse
-                                var inv_m_artic = self.articulations[ai].operational_space_inv_mass(li, cp_w, n_out, fk)
-                                var b_inv_eff = (
+                                var basis = _orthonormal_basis_d(n_out)
+                                var b_inv_n = (
                                     Float64(b_inv_mass) + Float64(Self._angular_inv_eff_mass(self.bodies[bs], b_arm, n_out.to_vec3()))
                                 ) if not b_is_static else 0.0
-                                var op_eff_m = (1.0 / max(1.0e-6, inv_m_artic + b_inv_eff)) * inv_pts
-                                var depth_d = Float64(cp.depth)
-                                var k_p = op_eff_m * (0.35 / max(1.0e-5, sub_h_d * sub_h_d))
-                                var k_d = op_eff_m * (0.9 / max(1.0e-4, sub_h_d))
-                                var fn_mag = max(0.0, k_p * depth_d - k_d * vn)
-                                var f_world = n_out * fn_mag
-                                var vt = v_rel - n_out * vn
-                                var vt_len = vt.length()
-                                if vt_len > 1.0e-5 and col.friction > 0.0:
-                                    var t_dir = vt * (1.0 / vt_len)
-                                    var inv_m_t = self.articulations[ai].operational_space_inv_mass(li, cp_w, t_dir, fk)
-                                    var op_eff_t = (1.0 / max(1.0e-6, inv_m_t + b_inv_eff)) * inv_pts
-                                    var ft_mag = min(col.friction * fn_mag, op_eff_t * vt_len / max(1.0e-4, sub_h_d))
-                                    f_world = f_world - t_dir * ft_mag
-                                step_ext[li] = step_ext[li] + SpatialVec6(cp_w.cross(f_world), f_world)
-                                if vn < -1.0e-4:
-                                    var j_n = -(1.0 + col.restitution) * vn * op_eff_m * 0.5
-                                    var j_vec = n_out * j_n
-                                    self.articulations[ai].apply_world_impulse(li, cp_w, j_vec)
-                                    if not b_is_static and bs < len(row_to_solver):
-                                        var sbi = row_to_solver[bs]
-                                        if sbi >= 0:
-                                            var imp_b = (-j_vec).to_vec3() * b_inv_mass
-                                            sbodies.vx[sbi] += imp_b.x
-                                            sbodies.vy[sbi] += imp_b.y
-                                            sbodies.vz[sbi] += imp_b.z
-                                        else:
-                                            self.wake(bs)
-                                            self.apply_impulse_at(bs, (-j_vec).to_vec3(), cp.point)
-                    self.articulations[ai].step(sub_h_d, grav_d, step_ext, substeps=1)
+                                var b_inv_t1 = (
+                                    Float64(b_inv_mass) + Float64(Self._angular_inv_eff_mass(self.bodies[bs], b_arm, basis[0].to_vec3()))
+                                ) if not b_is_static else 0.0
+                                var b_inv_t2 = (
+                                    Float64(b_inv_mass) + Float64(Self._angular_inv_eff_mass(self.bodies[bs], b_arm, basis[1].to_vec3()))
+                                ) if not b_is_static else 0.0
+                                self._artic_workspaces[ai].add_contact(
+                                    li, bs, b_is_static, Float64(b_inv_mass), cp_w, n_out,
+                                    Float64(cp.depth), col.friction, col.restitution,
+                                    b_arm, v_body, b_inv_n, b_inv_t1, b_inv_t2, inv_pts,
+                                )
+                    # Assemble articulated Delassus matrix ONCE and iteratively solve multi-contact impulses + friction
+                    var n_solved = self._artic_workspaces[ai].solve_contacts_delassus(self.articulations[ai], sub_h_d, 8)
+                    for ci_s in range(n_solved):
+                        var c_sol = self._artic_workspaces[ai].contacts[ci_s]
+                        if not c_sol.b_is_static and (c_sol.lambda_n > 1.0e-8 or abs(c_sol.lambda_t1) > 1.0e-8 or abs(c_sol.lambda_t2) > 1.0e-8):
+                            var j_body = (-c_sol.net_world_impulse()).to_vec3()
+                            var bs_s = c_sol.body_slot
+                            if bs_s >= 0 and bs_s < len(row_to_solver) and row_to_solver[bs_s] >= 0:
+                                var sbi = row_to_solver[bs_s]
+                                var imp_b = j_body * Float32(c_sol.b_inv_mass)
+                                sbodies.vx[sbi] += imp_b.x
+                                sbodies.vy[sbi] += imp_b.y
+                                sbodies.vz[sbi] += imp_b.z
+                            elif bs_s >= 0 and bs_s < len(self.bodies):
+                                self.wake(bs_s)
+                                self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
+                    self.articulations[ai].step(sub_h_d, grav_d, self._artic_workspaces[ai].step_ext, substeps=1)
 
         # 6. Convert narrowphase ContactManifolds into solver Manifolds (explicit A->B to B->A normal negation!)
         var solver_manifolds = List[Manifold]()

@@ -1315,7 +1315,6 @@ struct CharacterControllerComponent(SerializableComponent):
     comptime SCHEMA_FOURCC: UInt32 = fourcc("PKCC")
     comptime SCHEMA_VERSION: Int = 1
 
-    var config: CharacterControllerConfig
     var controller: CharacterController
     var desired_vel: Vec3
     var jump_speed: Float32
@@ -1335,7 +1334,6 @@ struct CharacterControllerComponent(SerializableComponent):
         jump_speed: Float32 = 0.0,
         active: Bool = True,
     ):
-        self.config = config
         self.controller = CharacterController(pos, config)
         self.desired_vel = desired_vel
         self.jump_speed = jump_speed
@@ -1347,21 +1345,22 @@ struct CharacterControllerComponent(SerializableComponent):
         self.actual_displacement = Vec3()
 
     def write_bin(self, mut out: BlobWriter):
-        out.f32(self.config.radius)
-        out.f32(self.config.half_height)
-        out.f32(self.config.skin_width)
-        out.f32(self.config.max_slope_deg)
-        out.f32(self.config.step_height)
-        out.f32(self.config.snap_down_dist)
-        out.integer(self.config.max_slides)
-        out.integer(self.config.depenetration_iters)
-        out.f32(self.config.mass)
-        out.f32(self.config.push_force_scale)
-        out.f32(self.config.max_push_mass_ratio)
-        out.f32(self.config.gravity)
-        out.vec3(self.config.up)
-        _write_filter(out, self.config.filter)
-        out.integer(self.config.ignore_body_id)
+        ref cfg = self.controller.cfg
+        out.f32(cfg.radius)
+        out.f32(cfg.half_height)
+        out.f32(cfg.skin_width)
+        out.f32(cfg.max_slope_deg)
+        out.f32(cfg.step_height)
+        out.f32(cfg.snap_down_dist)
+        out.integer(cfg.max_slides)
+        out.integer(cfg.depenetration_iters)
+        out.f32(cfg.mass)
+        out.f32(cfg.push_force_scale)
+        out.f32(cfg.max_push_mass_ratio)
+        out.f32(cfg.gravity)
+        out.vec3(cfg.up)
+        _write_filter(out, cfg.filter)
+        out.integer(cfg.ignore_body_id)
         self.controller.serialize(out)
         out.vec3(self.desired_vel)
         out.f32(self.jump_speed)
@@ -1390,6 +1389,7 @@ struct CharacterControllerComponent(SerializableComponent):
         cfg.ignore_body_id = reader.integer()
         var out = Self(Vec3(), cfg)
         out.controller.deserialize(reader)
+        out.controller.cfg = cfg
         out.desired_vel = reader.vec3()
         out.jump_speed = reader.f32()
         out.active = reader.boolean()
@@ -1401,11 +1401,12 @@ struct CharacterControllerComponent(SerializableComponent):
         return out^
 
     def write_json(self) -> String:
+        ref cfg = self.controller.cfg
         return (
             "{\"pos\": " + _vec3_json(self.controller.pos)
-            + ", \"radius\": " + _f32_s(self.config.radius)
-            + ", \"half_height\": " + _f32_s(self.config.half_height)
-            + ", \"mass\": " + _f32_s(self.config.mass)
+            + ", \"radius\": " + _f32_s(cfg.radius)
+            + ", \"half_height\": " + _f32_s(cfg.half_height)
+            + ", \"mass\": " + _f32_s(cfg.mass)
             + ", \"desired_vel\": " + _vec3_json(self.desired_vel)
             + ", \"active\": " + ("true" if self.active else "false")
             + ", \"target_half_height\": " + _f32_s(self.target_half_height)
@@ -3629,8 +3630,7 @@ def _sys_physics_fixed_step(
         if kc.target_half_height > Float32(0.0) and abs(
             kc.target_half_height - kc.controller.cfg.half_height
         ) > Float32(1.0e-4):
-            if kc.controller.try_set_capsule_height(physics, kc.target_half_height):
-                kc.config.half_height = kc.controller.cfg.half_height
+            _ = kc.controller.try_set_capsule_height(physics, kc.target_half_height)
         var rot = _entity_world_pose(world, e)[1]
         var before = kc.controller.pos
         var previous_yaw = kc.controller.yaw

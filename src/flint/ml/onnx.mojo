@@ -12,11 +12,12 @@ from std.collections import Dict
 from std.math import floor, isfinite
 from std.time import perf_counter_ns
 from std.ffi import external_call
-from flint.core.jobs import JobPool, default_worker_count
+from flint.core.jobs import JobPool, default_worker_count, run_parallel_ctx
 from flint.devtools.safe_fs import SAFE_FS_OK, _O_RDONLY, open_beneath, resolve_confined_path
 from flint.platform.os import _fstat_regular_size, open_read, close_fd, write_bytes
 from std.collections import Optional
 from flint.ml.protobuf import PbReader, WIRE_LEN
+from flint.ml.vk_interop import SharedGpuBuffer, SharedGpuImage
 from flint.ml.ops_more import (
     instance_norm, reduce_max, gru, softplus, ceil_op, conv_rows_in, conv_rows_out, conv1d_gpu_batched,
     chan_binary_applies, par_chan_binary, par_instance_norm, is_last_axis, par_reduce_sum_last,
@@ -54,6 +55,115 @@ from flint.ml.ops import (
     U_ERF, U_EXP, U_TANH, U_SIGMOID, U_RECIP, U_FLOOR,
     B_ADD, B_SUB, B_MUL, B_DIV, B_MOD, B_MAX, B_EQ, B_LT, B_GT, B_AND, B_POW, B_MIN, B_OR,
 )
+
+@always_inline
+def _read_compact_elem(addr: Int, dtype: Int, scale: Float32, zp: Int, idx: Int) -> Float32:
+    if dtype == DT_F32:
+        return Pointer[Float32, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[alignment=1]()
+    if dtype == DT_F16:
+        return Float32(
+            Pointer[Float16, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[alignment=1]()
+        )
+    if dtype == DT_BF16:
+        return Float32(
+            Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load[alignment=1]()
+        )
+    if dtype == DT_I8:
+        var q = Int(Pointer[Int8, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load())
+        return Float32(q - zp) * scale
+    if dtype == DT_U8:
+        var q = Int(Pointer[UInt8, MutAnyOrigin](unsafe_from_address=addr).unsafe_offset(idx).unsafe_load())
+        return Float32(q - zp) * scale
+    return Float32(0.0)
+
+
+@fieldwise_init
+struct _DequantMatCtx(Copyable, Movable):
+    var a_addr: Int
+    var a_dt: Int
+    var a_scale: Float32
+    var a_zp: Int
+    var b_addr: Int
+    var b_dt: Int
+    var b_scale: Float32
+    var b_zp: Int
+    var c_addr: Int
+    var m: Int
+    var k: Int
+    var n: Int
+    var trans_b: Bool
+    var rows_per_job: Int
+
+
+def _dequant_mat_worker(ctx_addr: Int, job_id: Int):
+    var ctx = Pointer[_DequantMatCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)
+    var r0 = job_id * ctx[].rows_per_job
+    var r1 = min(ctx[].m, r0 + ctx[].rows_per_job)
+    if r0 >= r1:
+        return
+    var k = ctx[].k
+    var n = ctx[].n
+    var a_addr = ctx[].a_addr
+    var a_dt = ctx[].a_dt
+    var a_sc = ctx[].a_scale
+    var a_zp = ctx[].a_zp
+    var b_addr = ctx[].b_addr
+    var b_dt = ctx[].b_dt
+    var b_sc = ctx[].b_scale
+    var b_zp = ctx[].b_zp
+    var c_ptr = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx[].c_addr)
+    var tb = ctx[].trans_b
+    for r in range(r0, r1):
+        var a_base = r * k
+        var c_base = r * n
+        for col in range(n):
+            var acc = Float32(0.0)
+            if tb:
+                var b_base = col * k
+                for kk in range(k):
+                    acc += _read_compact_elem(a_addr, a_dt, a_sc, a_zp, a_base + kk) * _read_compact_elem(
+                        b_addr, b_dt, b_sc, b_zp, b_base + kk
+                    )
+            else:
+                for kk in range(k):
+                    acc += _read_compact_elem(a_addr, a_dt, a_sc, a_zp, a_base + kk) * _read_compact_elem(
+                        b_addr, b_dt, b_sc, b_zp, kk * n + col
+                    )
+            c_ptr.unsafe_offset(c_base + col).unsafe_store(acc)
+
+
+def dequantize_matmul_parallel(
+    mut pool: JobPool,
+    a: Tensor,
+    b: Tensor,
+    trans_b: Bool = False,
+) raises -> Tensor:
+    """JobPool-parallel on-the-fly dequantizing 2D matmul for compact F16/BF16/INT8/UINT8 tensors."""
+    if a.rank() != 2 or b.rank() != 2:
+        raise Error("dequantize_matmul_parallel: expected 2D tensors")
+    var m = a.shape[0]
+    var k = a.shape[1]
+    var kb = b.shape[1] if trans_b else b.shape[0]
+    var n = b.shape[0] if trans_b else b.shape[1]
+    if k != kb:
+        raise Error("dequantize_matmul_parallel: inner dimension mismatch")
+    var a_addr = a.raw_ptr()
+    var b_addr = b.raw_ptr()
+    if m * k * n < (1 << 14) or m < 2 or not pool.ready() or a_addr == 0 or b_addr == 0:
+        return dequantize_matmul_cpu(a, b, trans_b)
+    var out = Tensor.zeros([m, n])
+    var n_jobs = min(m, max(2, default_worker_count() * 2))
+    var rows_per_job = (m + n_jobs - 1) // n_jobs
+    var total_jobs = (m + rows_per_job - 1) // rows_per_job
+    var ctx = _DequantMatCtx(
+        a_addr, a.dtype, a.scale, a.zero_point,
+        b_addr, b.dtype, b.scale, b.zero_point,
+        out.fptr(), m, k, n, trans_b, rows_per_job,
+    )
+    run_parallel_ctx(pool, total_jobs, ctx, _dequant_mat_worker)
+    _ = a.raw_ptr() + b.raw_ptr() + out.fptr()
+    return out^
+
 
 comptime OP_CONSTANT: Int = 0
 comptime OP_SHAPE: Int = 1
@@ -1266,13 +1376,14 @@ struct OnnxModel(Movable):
                     widx = self.gpu.value().weight_bf16(wid * 4, w.raw_ptr(), kk, n)
                 else:
                     widx = self.gpu.value().weight_i8(wid * 4, w.raw_ptr(), kk, n, w.scale, w.zero_point)
+                var use_tc_c = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
                 if self.resident:
                     var pa = self._dev(xi)
                     var outd = self._dev_out(s^)
-                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, False)
+                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, False, 0, 0, use_tc_c)
                     return outd^
                 var out = Tensor.zeros(s^)
-                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, False)
+                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, False, 0, 0, use_tc_c)
                 return out^
             var widx = self.gpu.value().weight(wid * 4, w.fptr(), kk, n, False)
             var use_tc = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
@@ -1333,13 +1444,14 @@ struct OnnxModel(Movable):
                     widx = self.gpu.value().weight_bf16(wkey, w.raw_ptr(), w.shape[0], w.shape[1])
                 else:
                     widx = self.gpu.value().weight_i8(wkey, w.raw_ptr(), w.shape[0], w.shape[1], w.scale, w.zero_point)
+                var use_tc_c = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
                 if self.resident:
                     var pa = self._dev(xi)
                     var outd = self._dev_out([m, n])
-                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, tb, bias, bias_key)
+                    self.gpu.value().matmul_compact_dev(w_dt, pa, widx, self._pend_ptr(), m, kk, n, tb, bias, bias_key, use_tc_c)
                     return outd^
                 var out = Tensor.zeros([m, n])
-                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb, bias, bias_key)
+                self.gpu.value().matmul_compact(w_dt, x.fptr(), widx, out.fptr(), m, kk, n, tb, bias, bias_key, use_tc_c)
                 return out^
             var widx = self.gpu.value().weight(wid * 4 + (1 if tb else 0), w.fptr(), w.shape[0], w.shape[1], tb)
             var use_tc = self.use_tensor_cores or (m >= 16 and kk >= 16 and n >= 16)
@@ -1432,7 +1544,9 @@ struct OnnxModel(Movable):
                         var src = t + q * dil - pad0
                         col[t * j + ci * kw + q] = x.fget((b * cin + ci) * t_in + src) if src >= 0 and src < t_in else 0
             if w_compact:
-                self.gpu.value().matmul_compact(w_dt, Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), t_out, j, cout, True, bias, bias_key)
+                self.gpu.value().matmul_compact(
+                    w_dt, Int(col.unsafe_ptr()), widx, Int(tmp.unsafe_ptr()), t_out, j, cout, True, bias, bias_key, use_tc_conv
+                )
             elif use_tc_conv:
                 self.gpu.value().upload(s_col, Int(col.unsafe_ptr()), t_out * j)
                 self.gpu.value().matmul_tc_dev_w(
@@ -1451,8 +1565,43 @@ struct OnnxModel(Movable):
         return out^
 
     def enable_tensor_cores(mut self, enable: Bool = True):
-        """Force BF16 Tensor-Core `matmul_tc_dev` routing for all GPU MatMul/Gemm/Conv1d nodes."""
+        """Force mixed-precision Tensor-Core `mma` routing for all GPU MatMul/Gemm/Conv1d nodes (F32/F16/BF16/I8)."""
         self.use_tensor_cores = enable
+
+    def bind_shared_buffer(mut self, buf: SharedGpuBuffer) raises -> Int:
+        """Bind a zero-copy or typed `SharedGpuBuffer` (e.g., from `SharedGpuBuffer.from_vulkan_typed`)
+        into this model's `GpuMatmul` external slot table and return the allocated slot ID."""
+        if not self.gpu:
+            raise Error("OnnxModel.bind_shared_buffer: GPU backend is not active")
+        return buf.alloc_matmul_slot(self.gpu.value())
+
+    def import_shared_image_fd(
+        mut self,
+        fd: Int,
+        alloc_bytes: Int,
+        width: Int,
+        height: Int,
+        channels: Int = 4,
+        dtype: Int = DT_F16,
+        num_levels: Int = 1,
+        dedicated: Bool = True,
+    ) -> Tuple[SharedGpuImage, Int]:
+        """Import an exported Vulkan `VkImage` opaque FD via `SharedGpuImage.from_external_fd`
+        and bind its CUDA/HIP mipmapped array handle into `GpuMatmul` when GPU is active."""
+        var img = SharedGpuImage.from_external_fd(
+            fd, alloc_bytes, width, height, channels, dtype, num_levels, dedicated
+        )
+        var slot = -1
+        if self.gpu:
+            slot = self.gpu.value().alloc_external_image_slot(
+                img.ext_mem_handle,
+                img.mipmapped_array_handle,
+                img.level0_array_handle,
+                img.width,
+                img.height,
+                img.dtype,
+            )
+        return (img^, slot)
 
     def input_names(self) -> List[String]:
         var out = List[String]()
@@ -1931,7 +2080,7 @@ struct OnnxModel(Movable):
         elif op == OP_MATMUL:
             ref b_mat = self.values[self._req_in(k, 1)]
             if (x.is_compact_storage() or b_mat.is_compact_storage()) and x.rank() == 2 and b_mat.rank() == 2:
-                out.append(dequantize_matmul_cpu(x, b_mat, False))
+                out.append(dequantize_matmul_parallel(self.pool, x, b_mat, False))
             else:
                 out.append(matmul(self.pool, x, b_mat))
         elif op == OP_GEMM:
@@ -1940,7 +2089,7 @@ struct OnnxModel(Movable):
             var trans_a = node.attr_i("transA", 0) != 0
             var trans_b = node.attr_i("transB", 0) != 0
             if (x.is_compact_storage() or b_mat.is_compact_storage()) and not trans_a and x.rank() == 2 and b_mat.rank() == 2:
-                var prod = dequantize_matmul_cpu(x, b_mat, trans_b)
+                var prod = dequantize_matmul_parallel(self.pool, x, b_mat, trans_b)
                 var alpha = node.attr_f("alpha", 1.0)
                 var beta = node.attr_f("beta", 1.0)
                 var n = prod.shape[1]

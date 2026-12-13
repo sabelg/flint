@@ -37,6 +37,8 @@ from flint.anim.mm_springs import (
 
 comptime MM_BOUND_SM: Int = 16
 comptime MM_BOUND_LR: Int = 64
+comptime MM_LANES: Int = 8
+comptime MM_F8 = SIMD[DType.float32, MM_LANES]
 comptime MM_NFEATURES: Int = 27
 comptime MM_UNIFIED_NFEATURES: Int = 33
 comptime MM_FPS: Float32 = 60.0
@@ -174,10 +176,15 @@ struct MmDatabase(Copyable, Movable):
     var features: List[Float32]  # normalised, [frame * nfeatures + j]
     var features_offset: List[Float32]
     var features_scale: List[Float32]
+    # Single-path unified SIMD8 SoA columns [group * nfeatures * 8 + d * 8 + lane]
+    var padded_count: Int
+    var soa_features: List[Float32]
     var bound_sm_min: List[Float32]
     var bound_sm_max: List[Float32]
     var bound_lr_min: List[Float32]
     var bound_lr_max: List[Float32]
+    var bound_sm_stance_masks: List[UInt32]
+    var bound_lr_stance_masks: List[UInt32]
     var bone_left_foot: Int
     var bone_right_foot: Int
     var bone_hips: Int
@@ -206,10 +213,14 @@ struct MmDatabase(Copyable, Movable):
         self.features = List[Float32]()
         self.features_offset = List[Float32]()
         self.features_scale = List[Float32]()
+        self.padded_count = 0
+        self.soa_features = List[Float32]()
         self.bound_sm_min = List[Float32]()
         self.bound_sm_max = List[Float32]()
         self.bound_lr_min = List[Float32]()
         self.bound_lr_max = List[Float32]()
+        self.bound_sm_stance_masks = List[UInt32]()
+        self.bound_lr_stance_masks = List[UInt32]()
         self.bone_left_foot = -1
         self.bone_right_foot = -1
         self.bone_hips = -1
@@ -374,22 +385,66 @@ struct MmDatabase(Copyable, Movable):
         self.build_bounds()
 
     def build_bounds(mut self):
+        """Builds unified 16/64-frame AABB bounds, stance bitmasks, and transposed 8-wide
+        SIMD8 SoA feature columns (`[num_groups][nfeatures][8]`) for any `nfeatures` (27 or 33)."""
         var nf = self.nfeatures
-        var nsm = (self.nframes + MM_BOUND_SM - 1) // MM_BOUND_SM
-        var nlr = (self.nframes + MM_BOUND_LR - 1) // MM_BOUND_LR
+        var n = self.nframes
+        if n <= 0 or nf <= 0:
+            self.padded_count = 0
+            self.soa_features.clear()
+            self.bound_sm_min.clear()
+            self.bound_sm_max.clear()
+            self.bound_lr_min.clear()
+            self.bound_lr_max.clear()
+            self.bound_sm_stance_masks.clear()
+            self.bound_lr_stance_masks.clear()
+            return
+        var nsm = (n + MM_BOUND_SM - 1) // MM_BOUND_SM
+        var nlr = (n + MM_BOUND_LR - 1) // MM_BOUND_LR
         self.bound_sm_min = List[Float32](length=nsm * nf, fill=MM_BIG)
         self.bound_sm_max = List[Float32](length=nsm * nf, fill=-MM_BIG)
         self.bound_lr_min = List[Float32](length=nlr * nf, fill=MM_BIG)
         self.bound_lr_max = List[Float32](length=nlr * nf, fill=-MM_BIG)
-        for i in range(self.nframes):
-            var ism = (i // MM_BOUND_SM) * nf
-            var ilr = (i // MM_BOUND_LR) * nf
+        self.bound_sm_stance_masks = List[UInt32](length=nsm, fill=UInt32(0))
+        self.bound_lr_stance_masks = List[UInt32](length=nlr, fill=UInt32(0))
+        var has_stances = len(self.frame_stances) == n
+        for i in range(n):
+            var sm_i = i // MM_BOUND_SM
+            var lr_i = i // MM_BOUND_LR
+            if has_stances:
+                var tag = self.frame_stances[i]
+                if tag >= 0 and tag < 32:
+                    var bit = UInt32(1) << UInt32(tag)
+                    self.bound_sm_stance_masks[sm_i] |= bit
+                    self.bound_lr_stance_masks[lr_i] |= bit
+            var ism = sm_i * nf
+            var ilr = lr_i * nf
+            var fbase = i * nf
             for j in range(nf):
-                var v = self.features[i * nf + j]
+                var v = self.features[fbase + j]
                 self.bound_sm_min[ism + j] = min(self.bound_sm_min[ism + j], v)
                 self.bound_sm_max[ism + j] = max(self.bound_sm_max[ism + j], v)
                 self.bound_lr_min[ilr + j] = min(self.bound_lr_min[ilr + j], v)
                 self.bound_lr_max[ilr + j] = max(self.bound_lr_max[ilr + j], v)
+
+        # Pack unified 8-wide transposed SIMD8 SoA columns: [num_groups][nf][8]
+        var num_groups = (n + MM_LANES - 1) // MM_LANES
+        self.padded_count = num_groups * MM_LANES
+        self.soa_features = List[Float32](length=num_groups * nf * MM_LANES, fill=Float32(0.0))
+        for g in range(num_groups):
+            var g_frame0 = g * MM_LANES
+            var g_soa_base = g * nf * MM_LANES
+            for lane in range(MM_LANES):
+                var frame_i = g_frame0 + lane
+                var src_frame = frame_i if frame_i < n else (n - 1)
+                var src_base = src_frame * nf
+                for d in range(nf):
+                    self.soa_features[g_soa_base + d * MM_LANES + lane] = self.features[src_base + d]
+
+    def lr_chunk_count(self) -> Int:
+        if self.nframes <= 0 or len(self.bound_lr_min) == 0:
+            return 0
+        return (self.nframes + MM_BOUND_LR - 1) // MM_BOUND_LR
 
     def normalize_query(self, query: List[Float32]) -> List[Float32]:
         var q = List[Float32](length=self.nfeatures, fill=0)
@@ -412,8 +467,8 @@ struct MmDatabase(Copyable, Movable):
         var times: List[Float32],
         var stances: List[Int],
     ):
-        """Populates `MmDatabase`'s canonical feature table, clip ranges, metadata, and 2-level
-        AABB bounds from a unified feature set (e.g. `MotionDatabase.finalize_and_normalize`)."""
+        """Populates `MmDatabase`'s canonical feature table, clip ranges, metadata, SIMD8 SoA
+        columns, and 16/64-frame AABB bounds from a unified feature set."""
         self.nframes = nframes
         self.nfeatures = nfeatures
         self.features = features^
@@ -439,6 +494,128 @@ struct MmDatabase(Copyable, Movable):
             self.range_stops.append(nframes)
         self.build_bounds()
 
+    @always_inline
+    def _stance_box_penalty(self, masks: List[UInt32], box: Int, query_stance: Int, stance_mismatch_cost: Float32) -> Float32:
+        if query_stance >= 0 and query_stance < 32 and box < len(masks):
+            var bit = UInt32(1) << UInt32(query_stance)
+            if (masks[box] & bit) == UInt32(0):
+                return stance_mismatch_cost
+        return Float32(0.0)
+
+    def _eval_slice_simd8(
+        self,
+        q: List[Float32],
+        f_start: Int,
+        f_end: Int,
+        query_stance: Int,
+        has_stances: Bool,
+        has_clips: Bool,
+        cont_idx: Int,
+        continuing_bias: Float32,
+        cur_clip: Int,
+        cur_time: Float32,
+        exclude_window: Float32,
+        stance_mismatch_cost: Float32,
+        transition_cost: Float32,
+        curr_ignore_idx: Int,
+        ignore_surrounding: Int,
+        mut best_idx: Int,
+        mut best_cost: Float32,
+    ):
+        """Unified SIMD8 SoA evaluator over frames `[f_start, f_end)` for any `nfeatures`."""
+        var nf = self.nfeatures
+        var g_start = f_start // MM_LANES
+        var g_end = (f_end + MM_LANES - 1) // MM_LANES
+        var soa_ptr = self.soa_features.unsafe_ptr()
+        var q_ptr = q.unsafe_ptr()
+
+        for g in range(g_start, g_end):
+            var g_soa_base = g * nf * MM_LANES
+            var acc = MM_F8(0.0)
+            for d in range(nf):
+                var col = soa_ptr.unsafe_load[width=MM_LANES](g_soa_base + d * MM_LANES)
+                var diff = col - MM_F8(q_ptr[unsafe_offset=d])
+                acc += diff * diff
+
+            var frame0 = g * MM_LANES
+            comptime for lane in range(MM_LANES):
+                var idx = frame0 + lane
+                if idx >= f_start and idx < f_end:
+                    var excluded = False
+                    if curr_ignore_idx != -1 and ignore_surrounding > 0 and abs(idx - curr_ignore_idx) < ignore_surrounding:
+                        excluded = True
+                    elif (
+                        cur_clip >= 0
+                        and exclude_window > Float32(0.0)
+                        and idx != cont_idx
+                        and has_clips
+                        and self.frame_clip_indices[idx] == cur_clip
+                        and abs(self.frame_times[idx] - cur_time) < exclude_window
+                    ):
+                        excluded = True
+                    if not excluded:
+                        var cost = acc[lane] + transition_cost
+                        if query_stance >= 0 and has_stances and self.frame_stances[idx] != query_stance:
+                            cost += stance_mismatch_cost
+                        if idx == cont_idx:
+                            cost -= continuing_bias
+                        if cost < best_cost:
+                            best_cost = cost
+                            best_idx = idx
+
+    def _eval_lr_chunk_unified(
+        self,
+        q: List[Float32],
+        i_lr: Int,
+        lr_start: Int,
+        lr_end: Int,
+        query_stance: Int,
+        has_stances: Bool,
+        has_clips: Bool,
+        cont_idx: Int,
+        continuing_bias: Float32,
+        bias_allow: Float32,
+        cur_clip: Int,
+        cur_time: Float32,
+        exclude_window: Float32,
+        stance_mismatch_cost: Float32,
+        transition_cost: Float32,
+        curr_ignore_idx: Int,
+        ignore_surrounding: Int,
+        mut best_idx: Int,
+        mut best_cost: Float32,
+    ):
+        var i = lr_start
+        while i < lr_end:
+            var i_sm = i // MM_BOUND_SM
+            var i_sm_next = min(lr_end, (i_sm + 1) * MM_BOUND_SM)
+            var sm_start_cost = transition_cost + self._stance_box_penalty(
+                self.bound_sm_stance_masks, i_sm, query_stance, stance_mismatch_cost
+            )
+            if self._box_cost(q, self.bound_sm_min, self.bound_sm_max, i_sm, sm_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
+                i = i_sm_next
+                continue
+            self._eval_slice_simd8(
+                q,
+                i,
+                i_sm_next,
+                query_stance,
+                has_stances,
+                has_clips,
+                cont_idx,
+                continuing_bias,
+                cur_clip,
+                cur_time,
+                exclude_window,
+                stance_mismatch_cost,
+                transition_cost,
+                curr_ignore_idx,
+                ignore_surrounding,
+                best_idx,
+                best_cost,
+            )
+            i = i_sm_next
+
     def search_unified(
         self,
         q: List[Float32],
@@ -449,9 +626,14 @@ struct MmDatabase(Copyable, Movable):
         cur_time: Float32 = 0.0,
         exclude_window: Float32 = 0.0,
         stance_mismatch_cost: Float32 = 100.0,
+        transition_cost: Float32 = 0.0,
+        curr_ignore_idx: Int = -1,
+        ignore_range_end: Int = 0,
+        ignore_surrounding: Int = 0,
+        respect_ranges: Bool = False,
     ) -> Tuple[Int, Float32]:
-        """AABB-accelerated unified search across `MmDatabase.features` honoring stance tags,
-        continuation bias, and temporal exclusion windows."""
+        """Single-path SIMD8 SoA + 16/64-frame AABB unified search shared by BOTH
+        `MotionMatchingController` (33-ch) and `MmController` (27-ch LMM)."""
         if self.nframes == 0 or self.nfeatures == 0 or len(q) < self.nfeatures:
             return (-1, MM_BIG)
         var best_idx = -1
@@ -460,7 +642,34 @@ struct MmDatabase(Copyable, Movable):
         var has_clips = len(self.frame_clip_indices) == self.nframes and len(self.frame_times) == self.nframes
         var bias_allow = max(Float32(0.0), continuing_bias) if cont_idx >= 0 else Float32(0.0)
 
-        # Seed with continuation frame first for immediate tight upper bound
+        if respect_ranges:
+            if curr_ignore_idx >= 0 and curr_ignore_idx < self.nframes:
+                best_idx = curr_ignore_idx
+                best_cost = self._frame_cost(q, curr_ignore_idx, Float32(0.0), MM_BIG)
+            for r in range(len(self.range_starts)):
+                var i = self.range_starts[r]
+                var range_end = self.range_stops[r] - ignore_range_end
+                while i < range_end:
+                    var i_lr = i // MM_BOUND_LR
+                    var i_lr_next = min(range_end, (i_lr + 1) * MM_BOUND_LR)
+                    var lr_start_cost = transition_cost + self._stance_box_penalty(
+                        self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
+                    )
+                    if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, lr_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
+                        i = i_lr_next
+                        continue
+                    self._eval_lr_chunk_unified(
+                        q, i_lr, i, i_lr_next, query_stance, has_stances, has_clips,
+                        cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
+                        exclude_window, stance_mismatch_cost, transition_cost,
+                        curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+                    )
+                    i = i_lr_next
+            return (best_idx, best_cost)
+
+        # Seed with continuation chunk (or tightest LR AABB chunk) for immediate pruning
+        var nlr = (self.nframes + MM_BOUND_LR - 1) // MM_BOUND_LR
+        var seed_lr = 0
         if cont_idx >= 0 and cont_idx < self.nframes:
             var c0 = self._frame_cost(q, cont_idx, Float32(0.0), MM_BIG)
             if query_stance >= 0 and has_stances and self.frame_stances[cont_idx] != query_stance:
@@ -468,42 +677,93 @@ struct MmDatabase(Copyable, Movable):
             c0 -= continuing_bias
             best_idx = cont_idx
             best_cost = c0
+            seed_lr = cont_idx // MM_BOUND_LR
+        else:
+            var min_lb = MM_BIG
+            for c in range(nlr):
+                var lb_start = transition_cost + self._stance_box_penalty(
+                    self.bound_lr_stance_masks, c, query_stance, stance_mismatch_cost
+                )
+                var lb = self._box_cost(q, self.bound_lr_min, self.bound_lr_max, c, lb_start, min_lb)
+                if lb < min_lb:
+                    min_lb = lb
+                    seed_lr = c
 
-        var i = 0
-        while i < self.nframes:
-            var i_lr = i // MM_BOUND_LR
-            var i_lr_next = min(self.nframes, (i_lr + 1) * MM_BOUND_LR)
-            if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, Float32(0.0), best_cost + bias_allow) - bias_allow >= best_cost:
-                i = i_lr_next
+        var seed_s = seed_lr * MM_BOUND_LR
+        var seed_e = min(self.nframes, seed_s + MM_BOUND_LR)
+        self._eval_lr_chunk_unified(
+            q, seed_lr, seed_s, seed_e, query_stance, has_stances, has_clips,
+            cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
+            exclude_window, stance_mismatch_cost, transition_cost,
+            curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+        )
+
+        for i_lr in range(nlr):
+            if i_lr == seed_lr:
                 continue
-            while i < i_lr_next:
-                var i_sm = i // MM_BOUND_SM
-                var i_sm_next = min(i_lr_next, (i_sm + 1) * MM_BOUND_SM)
-                if self._box_cost(q, self.bound_sm_min, self.bound_sm_max, i_sm, Float32(0.0), best_cost + bias_allow) - bias_allow >= best_cost:
-                    i = i_sm_next
-                    continue
-                while i < i_sm_next:
-                    if (
-                        cur_clip >= 0
-                        and exclude_window > Float32(0.0)
-                        and i != cont_idx
-                        and has_clips
-                        and self.frame_clip_indices[i] == cur_clip
-                        and abs(self.frame_times[i] - cur_time) < exclude_window
-                    ):
-                        i += 1
-                        continue
-                    var extra = Float32(0.0)
-                    if query_stance >= 0 and has_stances and self.frame_stances[i] != query_stance:
-                        extra += stance_mismatch_cost
-                    if i == cont_idx:
-                        extra -= continuing_bias
-                    var c = self._frame_cost(q, i, extra, best_cost)
-                    if c < best_cost:
-                        best_cost = c
-                        best_idx = i
-                    i += 1
+            var lr_start_cost = transition_cost + self._stance_box_penalty(
+                self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
+            )
+            if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, lr_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
+                continue
+            var cs = i_lr * MM_BOUND_LR
+            var ce = min(self.nframes, cs + MM_BOUND_LR)
+            self._eval_lr_chunk_unified(
+                q, i_lr, cs, ce, query_stance, has_stances, has_clips,
+                cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
+                exclude_window, stance_mismatch_cost, transition_cost,
+                curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+            )
         return (best_idx, best_cost)
+
+    def count_pruned_lr_chunks(
+        self,
+        q: List[Float32],
+        query_stance: Int = -1,
+        stance_mismatch_cost: Float32 = 100.0,
+    ) -> Int:
+        """Returns how many 64-frame AABB chunks `search_unified` prunes for `q`."""
+        var nlr = self.lr_chunk_count()
+        if nlr <= 1 or len(q) < self.nfeatures:
+            return 0
+        var has_stances = len(self.frame_stances) == self.nframes
+        var seed_lr = 0
+        var min_lb = MM_BIG
+        for c in range(nlr):
+            var lb_start = self._stance_box_penalty(
+                self.bound_lr_stance_masks, c, query_stance, stance_mismatch_cost
+            )
+            var lb = self._box_cost(q, self.bound_lr_min, self.bound_lr_max, c, lb_start, min_lb)
+            if lb < min_lb:
+                min_lb = lb
+                seed_lr = c
+        var best_idx = -1
+        var best_cost = MM_BIG
+        var seed_s = seed_lr * MM_BOUND_LR
+        var seed_e = min(self.nframes, seed_s + MM_BOUND_LR)
+        self._eval_lr_chunk_unified(
+            q, seed_lr, seed_s, seed_e, query_stance, has_stances, False,
+            -1, Float32(0.0), Float32(0.0), -1, Float32(0.0), Float32(0.0),
+            stance_mismatch_cost, Float32(0.0), -1, 0, best_idx, best_cost,
+        )
+        var pruned = 0
+        for i_lr in range(nlr):
+            if i_lr == seed_lr:
+                continue
+            var lb_start = self._stance_box_penalty(
+                self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
+            )
+            if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, lb_start, best_cost) >= best_cost:
+                pruned += 1
+            else:
+                var cs = i_lr * MM_BOUND_LR
+                var ce = min(self.nframes, cs + MM_BOUND_LR)
+                self._eval_lr_chunk_unified(
+                    q, i_lr, cs, ce, query_stance, has_stances, False,
+                    -1, Float32(0.0), Float32(0.0), -1, Float32(0.0), Float32(0.0),
+                    stance_mismatch_cost, Float32(0.0), -1, 0, best_idx, best_cost,
+                )
+        return pruned
 
     # ------------------------------------------------------------------ search
 
@@ -554,34 +814,24 @@ struct MmDatabase(Copyable, Movable):
         self, q: List[Float32], mut best_index: Int, mut best_cost: Float32,
         transition_cost: Float32 = 0, ignore_range_end: Int = 20, ignore_surrounding: Int = 20,
     ):
-        """Holden's AABB-accelerated search: same result as `search_brute`."""
-        var curr = best_index
-        if best_index != -1:
-            best_cost = self._frame_cost(q, best_index, 0, MM_BIG)
-        for r in range(len(self.range_starts)):
-            var i = self.range_starts[r]
-            var range_end = self.range_stops[r] - ignore_range_end
-            while i < range_end:
-                var i_lr = i // MM_BOUND_LR
-                var i_lr_next = (i_lr + 1) * MM_BOUND_LR
-                if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, transition_cost, best_cost) >= best_cost:
-                    i = i_lr_next
-                    continue
-                while i < i_lr_next and i < range_end:
-                    var i_sm = i // MM_BOUND_SM
-                    var i_sm_next = (i_sm + 1) * MM_BOUND_SM
-                    if self._box_cost(q, self.bound_sm_min, self.bound_sm_max, i_sm, transition_cost, best_cost) >= best_cost:
-                        i = i_sm_next
-                        continue
-                    while i < i_sm_next and i < range_end:
-                        if curr != -1 and abs(i - curr) < ignore_surrounding:
-                            i += 1
-                            continue
-                        var c = self._frame_cost(q, i, transition_cost, best_cost)
-                        if c < best_cost:
-                            best_index = i
-                            best_cost = c
-                        i += 1
+        """Routes `MmController` range search through the single-path SIMD8 `search_unified` engine."""
+        var res = self.search_unified(
+            q,
+            query_stance=-1,
+            cont_idx=-1,
+            continuing_bias=Float32(0.0),
+            cur_clip=-1,
+            cur_time=Float32(0.0),
+            exclude_window=Float32(0.0),
+            stance_mismatch_cost=Float32(100.0),
+            transition_cost=transition_cost,
+            curr_ignore_idx=best_index,
+            ignore_range_end=ignore_range_end,
+            ignore_surrounding=ignore_surrounding,
+            respect_ranges=True,
+        )
+        best_index = res[0]
+        best_cost = res[1]
 
     # ------------------------------------------------------------------ files
 

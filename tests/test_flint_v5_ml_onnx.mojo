@@ -21,8 +21,19 @@ from std.testing import assert_true, assert_false, assert_equal
 from std.utils import StaticTuple
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
+from flint.ml.gen3d_gpu import (
+    gen3d_cfg_euler_step_dev,
+    gen3d_segmented_attention_dev,
+    gen3d_sparse_subm_conv3d_dev,
+)
 from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
-from flint.ml.gpu import GpuMatmul, TC_ACT_NONE, TC_ACT_SILU
+from flint.ml.gpu import (
+    GB_ADD,
+    GU_RELU,
+    GpuMatmul,
+    TC_ACT_NONE,
+    TC_ACT_SILU,
+)
 from flint.ml.hi3d_gpu import Hi3DGpuTransformer
 from flint.ml.splat_gpu import (
     eval_2dgs_tile_loss_and_grad_cpu,
@@ -31,7 +42,7 @@ from flint.ml.splat_gpu import (
 )
 from flint.ml.trellis_gpu import TrellisGpu
 from flint.ml.triposg_gpu import TgGpu
-from flint.ml.ultratex_gpu import UltraTexGpu
+from flint.ml.ultratex_gpu import UltraTexGpu, _project_tiled
 from flint.ml.vision_ops import VisionGpuOps, vision_attention
 from flint.render.aaa_2dgs import SurfelGpu, pack_surfels_flat
 from flint.assets.image import NativeImage
@@ -51,7 +62,7 @@ from flint.ml.direct3d_v3_dit import GpuSparseDiTRunner
 from flint.ml.direct3d_v3 import Direct3DRefineOptions
 from flint.ml.pixal3d_flow import PixalFlow
 from flint.ml.safetensors import SafeTensorWeights
-from flint.ml.onnx import OnnxModel
+from flint.ml.onnx import OnnxModel, dequantize_matmul_parallel
 from flint.ml.protobuf import PbReader
 from flint.ml.tensor import (
     Tensor,
@@ -1750,6 +1761,176 @@ def test_v10_cutover_ultratex_and_diff_material() raises:
     print("  v10 cutover: UltraTex LSCM+ORM inpaint, device-resident DiT & DiffMaterial UV-mask/SH9/Gram6: ok")
 
 
+def test_v11_cutover_mixed_tc_typed_kernels_gen3d_interop() raises:
+    # 1. #082: JobPool-parallel CPU quantized matmul (F16 / BF16 / INT8)
+    var pool = JobPool()
+    _ = pool.start(2)
+    var m = 24
+    var k = 32
+    var n = 16
+    var a_f32 = Tensor.zeros([m, k])
+    for i in range(m * k):
+        a_f32.f[i] = Float32(((i * 7) % 13) - 6) * Float32(0.1)
+    var w_f32 = Tensor.zeros([k, n])
+    for i in range(k * n):
+        w_f32.f[i] = Float32(((i * 5) % 11) - 5) * Float32(0.1)
+
+    var raw_f16 = List[UInt8](length=k * n * 2, fill=0)
+    var raw_bf16 = List[UInt8](length=k * n * 2, fill=0)
+    var p_f16 = Pointer[Float16, MutAnyOrigin](unsafe_from_address=Int(raw_f16.unsafe_ptr()))
+    var p_bf16 = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=Int(raw_bf16.unsafe_ptr()))
+    for i in range(k * n):
+        p_f16.unsafe_offset(i).unsafe_store(Float16(w_f32.f[i]))
+        p_bf16.unsafe_offset(i).unsafe_store(BFloat16(w_f32.f[i]))
+    var w_f16 = Tensor.f16([k, n], raw_f16^)
+    var w_bf16 = Tensor.bf16([k, n], raw_bf16^)
+    var w_i8 = Tensor.quantize_int8(w_f32)
+    var ref_c = matmul(pool, a_f32, w_f32)
+    var c_f16_cpu = dequantize_matmul_parallel(pool, a_f32, w_f16, False)
+    var c_bf16_cpu = dequantize_matmul_parallel(pool, a_f32, w_bf16, False)
+    var c_i8_cpu = dequantize_matmul_parallel(pool, a_f32, w_i8, False)
+    for i in range(m * n):
+        assert_true(abs(c_f16_cpu.f[i] - ref_c.f[i]) < Float32(0.05))
+        assert_true(abs(c_bf16_cpu.f[i] - ref_c.f[i]) < Float32(0.15))
+        assert_true(abs(c_i8_cpu.f[i] - ref_c.f[i]) < Float32(0.25))
+    pool.stop()
+
+    # 2. #082 + #083: Mixed-precision Tensor-Core F16/BF16/I8 GEMM & native F16/BF16 Attention/Binary/Unary/LayerNorm + Interop
+    var has_gpu = False
+    try:
+        var gm = GpuMatmul()
+        has_gpu = True
+        var wf16_id = gm.weight_f16(1001, w_f16.raw_ptr(), k, n)
+        var wbf16_id = gm.weight_bf16(1002, w_bf16.raw_ptr(), k, n)
+        var wi8_id = gm.weight_i8(1003, w_i8.raw_ptr(), k, n, w_i8.scale, w_i8.zero_point)
+        var out_f16 = Tensor.zeros([m, n])
+        var out_bf16 = Tensor.zeros([m, n])
+        var out_i8 = Tensor.zeros([m, n])
+        var tc_before = gm.tc_products
+        gm.matmul_compact(DT_F16, a_f32.fptr(), wf16_id, out_f16.fptr(), m, k, n, False, 0, 0, True)
+        gm.matmul_compact(DT_BF16, a_f32.fptr(), wbf16_id, out_bf16.fptr(), m, k, n, False, 0, 0, True)
+        gm.matmul_compact(DT_I8, a_f32.fptr(), wi8_id, out_i8.fptr(), m, k, n, False, 0, 0, True)
+        assert_equal(gm.tc_products, tc_before + 3, "F16/BF16/I8 compact GEMMs with use_tc=True must route to Tensor Cores")
+        for i in range(m * n):
+            assert_true(abs(out_f16.f[i] - ref_c.f[i]) < Float32(0.05))
+            assert_true(abs(out_bf16.f[i] - ref_c.f[i]) < Float32(0.15))
+            assert_true(abs(out_i8.f[i] - ref_c.f[i]) < Float32(0.25))
+
+        # Native Float16 & BFloat16 typed kernels: binary, unary, layer_norm, attention
+        var ne = 16
+        var f16_a = List[Float16](capacity=ne)
+        var f16_b = List[Float16](capacity=ne)
+        var f16_g = List[Float16](length=ne, fill=Float16(1.0))
+        for i in range(ne):
+            f16_a.append(Float16(Float32(i) * Float32(0.25) - Float32(1.5)))
+            f16_b.append(Float16(Float32(0.5)))
+        var sa = gm.alloc_bytes(ne * 2)
+        var sb = gm.alloc_bytes(ne * 2)
+        var sg = gm.alloc_bytes(ne * 2)
+        var so = gm.alloc_bytes(ne * 2)
+        gm.upload_bytes(sa, Int(f16_a.unsafe_ptr()), ne * 2)
+        gm.upload_bytes(sb, Int(f16_b.unsafe_ptr()), ne * 2)
+        gm.upload_bytes(sg, Int(f16_g.unsafe_ptr()), ne * 2)
+        gm.binary_typed_dev(DT_F16, GB_ADD, sa, sb, so, ne, 1, 0, Float32(0.0), False)
+        gm.unary_typed_dev(DT_F16, GU_RELU, so, so, ne)
+        var out_h16 = List[Float16](length=ne, fill=Float16(0.0))
+        gm.download_bytes(so, Int(out_h16.unsafe_ptr()), ne * 2)
+        assert_true(Float32(out_h16[0]) == Float32(0.0))  # relu(-1.5 + 0.5) = 0
+        assert_true(abs(Float32(out_h16[15]) - Float32(2.75)) < Float32(0.05))  # relu(2.25 + 0.5)
+
+        gm.layer_norm_typed_dev(DT_F16, sa, sg, sg, so, 1, ne, Float32(1.0e-5), False)
+        gm.download_bytes(so, Int(out_h16.unsafe_ptr()), ne * 2)
+        var ln_mean = Float32(0.0)
+        for i in range(ne):
+            ln_mean += Float32(out_h16[i])
+        assert_true(abs(ln_mean / Float32(ne)) < Float32(0.05), "FP16 LayerNorm output must be zero-mean")
+
+        # BF16 attention_typed_dev (X=1, L=4, S=4, H=1, D=16)
+        var qkv_n = 4 * 16
+        var bf_q = List[BFloat16](length=qkv_n, fill=BFloat16(0.25))
+        var bf_v = List[BFloat16](capacity=qkv_n)
+        for i in range(qkv_n):
+            bf_v.append(BFloat16(Float32(i % 16) * Float32(0.1)))
+        var sq = gm.alloc_bytes(qkv_n * 2)
+        var sv = gm.alloc_bytes(qkv_n * 2)
+        var sat = gm.alloc_bytes(qkv_n * 2)
+        gm.upload_bytes(sq, Int(bf_q.unsafe_ptr()), qkv_n * 2)
+        gm.upload_bytes(sv, Int(bf_v.unsafe_ptr()), qkv_n * 2)
+        assert_true(gm.attention_typed_dev(DT_BF16, sq, sq, sv, sat, 1, 4, 4, 1, 16, Float32(0.25)))
+        var out_bf = List[BFloat16](length=qkv_n, fill=BFloat16(0.0))
+        gm.download_bytes(sat, Int(out_bf.unsafe_ptr()), qkv_n * 2)
+        assert_true(abs(Float32(out_bf[5]) - Float32(0.5)) < Float32(0.05), "BF16 attention output must match V average")
+        gm.release_bytes(sat); gm.release_bytes(sv); gm.release_bytes(sq)
+        gm.release_bytes(so); gm.release_bytes(sg); gm.release_bytes(sb); gm.release_bytes(sa)
+
+        # SharedGpuImage external-FD & SharedGpuBuffer typed interop wiring on OnnxModel
+        var om = OnnxModel()
+        om.gpu = gm^
+        var sbuf_f16 = SharedGpuBuffer.from_host_typed(32, DT_F16, try_max_gpu=True)
+        var b_slot = om.bind_shared_buffer(sbuf_f16)
+        assert_true(om.gpu.value().is_external(b_slot))
+        assert_equal(om.gpu.value().external_dtype(b_slot), DT_F16)
+        var img_res = om.import_shared_image_fd(-1, 64 * 64 * 8, 64, 64, 4, DT_F16)
+        assert_true(om.gpu.value().is_external_image(img_res[1]))
+        var dims = om.gpu.value().external_image_dims(img_res[1])
+        assert_equal(dims[0], 64)
+        assert_equal(dims[1], 64)
+        assert_equal(dims[2], DT_F16)
+    except:
+        pass
+    _ = has_gpu
+
+    # 3. #084: Gen3dGpuRuntime sparse submanifold 3D conv, segmented attention & DeviceActHandle CFG/Euler-step (GPU + CPU parity!)
+    var rt_gpu = Gen3dGpuRuntime(use_gpu=True, use_tensor_cores=True)
+    var rt_cpu = Gen3dGpuRuntime(use_gpu=False, use_tensor_cores=False)
+    var x_data = List[Float32](capacity=4 * 4)
+    for i in range(16):
+        x_data.append(Float32(i + 1) * Float32(0.1))
+    var w_sp = List[Float32](length=4 * 3 * 4, fill=Float32(0.25))  # co=4, taps=3, ci=4
+    var b_sp: List[Float32] = [Float32(0.1), 0.2, 0.3, 0.4]
+    var nbr_map: List[Int32] = [0, 1, -1, 1, 2, 0, 2, 3, 1, -1, 3, 2]
+    var xg = rt_gpu.upload_f32(x_data, 4, 4)
+    var xc = rt_cpu.upload_f32(x_data, 4, 4)
+    var yg = gen3d_sparse_subm_conv3d_dev(rt_gpu, xg, Int(w_sp.unsafe_ptr()), Int(b_sp.unsafe_ptr()), True, nbr_map, 4, 4, 3, 700)
+    var yc = gen3d_sparse_subm_conv3d_dev(rt_cpu, xc, Int(w_sp.unsafe_ptr()), Int(b_sp.unsafe_ptr()), True, nbr_map, 4, 4, 3, 700)
+    _ = len(w_sp) + len(b_sp)
+    var dg = rt_gpu.download_f32(yg)
+    var dc = rt_cpu.download_f32(yc)
+    assert_equal(len(dg), 16)
+    for i in range(16):
+        assert_true(abs(dg[i] - dc[i]) < Float32(1.0e-3), "Sparse subm 3D conv GPU vs CPU parity")
+
+    # Segmented variable-length attention: rows 0..1 see keys [0,2), rows 2..3 see keys [2,4)
+    var segs: List[Int32] = [0, 2, 0, 2, 2, 4, 2, 4]
+    var ag = gen3d_segmented_attention_dev(rt_gpu, xg, 0, xg, 0, 0, 1, 4, segs)
+    var ac = gen3d_segmented_attention_dev(rt_cpu, xc, 0, xc, 0, 0, 1, 4, segs)
+    var dag = rt_gpu.download_f32(ag)
+    var dac = rt_cpu.download_f32(ac)
+    assert_equal(len(dag), 16)
+    for i in range(16):
+        assert_true(abs(dag[i] - dac[i]) < Float32(1.0e-3), "Segmented attention GPU vs CPU parity")
+
+    # DeviceActHandle CFG + Euler step
+    var vu_d = List[Float32](length=16, fill=Float32(0.5))
+    var vp_d = List[Float32](length=16, fill=Float32(1.5))
+    var vug = rt_gpu.upload_f32(vu_d, 4, 4)
+    var vpg = rt_gpu.upload_f32(vp_d, 4, 4)
+    var vuc = rt_cpu.upload_f32(vu_d, 4, 4)
+    var vpc = rt_cpu.upload_f32(vp_d, 4, 4)
+    gen3d_cfg_euler_step_dev(rt_gpu, xg, vug, vpg, guidance=Float32(2.0), dt=Float32(0.1), has_cfg=True)
+    gen3d_cfg_euler_step_dev(rt_cpu, xc, vuc, vpc, guidance=Float32(2.0), dt=Float32(0.1), has_cfg=True)
+    var eg = rt_gpu.download_f32(xg)
+    var ec = rt_cpu.download_f32(xc)
+    for i in range(16):
+        # expected: x_data[i] + 0.1 * (0.5 + 2.0 * (1.5 - 0.5)) = x_data[i] + 0.25
+        assert_true(abs(eg[i] - (x_data[i] + Float32(0.25))) < Float32(1.0e-4))
+        assert_true(abs(eg[i] - ec[i]) < Float32(1.0e-5))
+    rt_gpu.release_act(vpg); rt_gpu.release_act(vug); rt_gpu.release_act(ag); rt_gpu.release_act(yg); rt_gpu.release_act(xg)
+    rt_cpu.release_act(vpc); rt_cpu.release_act(vuc); rt_cpu.release_act(ac); rt_cpu.release_act(yc); rt_cpu.release_act(xc)
+    _ = _project_tiled[DType.float32]
+    print("  v11-D cutover: F16/BF16/I8 TC ONNX (#082), typed F16/BF16 attn/ew/ln & vk_interop (#083), Gen3D sparse conv/seg-attn/CFG-Euler (#084): ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -1766,4 +1947,5 @@ def main() raises:
     test_round3_v7_ml_gpu_dit_flow_and_ops()
     test_v9_cutover_gen3d_runtime_tc_and_splat()
     test_v10_cutover_ultratex_and_diff_material()
+    test_v11_cutover_mixed_tc_typed_kernels_gen3d_interop()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

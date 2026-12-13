@@ -145,7 +145,10 @@ comptime BATCH_COL_HEIGHTFIELD: Int = 3
 comptime BATCH_COL_STRIDE: Int = 8  # kind, cx, cy, cz, hx, hy, hz, friction
 comptime BATCH_MB_LIMBS: Int = 4    # L_Upper, L_Lower, R_Upper, R_Lower
 comptime BATCH_MB_OBS_DIM: Int = 24
-comptime GYM_FS_MAX_DOFS: Int = 32
+comptime GYM_FS_MAX_LINKS: Int = 32
+comptime GYM_FS_MAX_DOFS: Int = 48
+comptime GYM_FS_JOINT_REVOLUTE: Int = 0
+comptime GYM_FS_JOINT_BALL_3DOF: Int = 1
 
 
 @fieldwise_init
@@ -491,8 +494,70 @@ def _solve_spd6(
     return x
 
 
+@always_inline
+def _quat_log_vec_f32(qx_in: Float32, qy_in: Float32, qz_in: Float32, qw_in: Float32) -> Tuple[Float32, Float32, Float32]:
+    """Exact hemisphere-canonical quaternion logarithm `2 * atan2(|v|, max(0, w)) * v / |v|`
+    matching `AmpSomaBridge._quat_log_vec` 1:1."""
+    var n = sqrt(qx_in * qx_in + qy_in * qy_in + qz_in * qz_in + qw_in * qw_in + Float32(1.0e-12))
+    var inv_n = Float32(1.0) / n
+    var qx = qx_in * inv_n
+    var qy = qy_in * inv_n
+    var qz = qz_in * inv_n
+    var qw = qw_in * inv_n
+    if qw < Float32(0.0):
+        qx = -qx; qy = -qy; qz = -qz; qw = -qw
+    var vmag = sqrt(qx * qx + qy * qy + qz * qz)
+    if vmag < Float32(1.0e-6):
+        return (qx * Float32(2.0), qy * Float32(2.0), qz * Float32(2.0))
+    var ang = Float32(2.0) * atan2(vmag, max(Float32(0.0), qw))
+    var s = ang / vmag
+    return (qx * s, qy * s, qz * s)
+
+
+@always_inline
+def _quat_exp_vec_f32(rx: Float32, ry: Float32, rz: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Exact quaternion exponential map `exp(0.5 * r)` returning unit `(qx, qy, qz, qw)`."""
+    var mag = sqrt(rx * rx + ry * ry + rz * rz)
+    if mag < Float32(1.0e-6):
+        var h = Float32(0.5)
+        var qx = rx * h; var qy = ry * h; var qz = rz * h; var qw = Float32(1.0)
+        var inv_n = Float32(1.0) / sqrt(qx * qx + qy * qy + qz * qz + qw * qw + Float32(1.0e-12))
+        return (qx * inv_n, qy * inv_n, qz * inv_n, qw * inv_n)
+    var half = Float32(0.5) * mag
+    var s = sin(half) / mag
+    return (rx * s, ry * s, rz * s, cos(half))
+
+
+@always_inline
+def _inv_spd3(
+    a00: Float32, a01: Float32, a02: Float32, a11: Float32, a12: Float32, a22: Float32
+) -> StaticTuple[Float32, 6]:
+    """Closed-form inverse of a symmetric 3x3 SPD matrix returning upper-triangle `(i00,i01,i02,i11,i12,i22)`."""
+    var d00 = max(Float32(1.0e-5), a00)
+    var d11 = max(Float32(1.0e-5), a11)
+    var d22 = max(Float32(1.0e-5), a22)
+    var c00 = d11 * d22 - a12 * a12
+    var c01 = -(a01 * d22 - a12 * a02)
+    var c02 = a01 * a12 - d11 * a02
+    var c11 = d00 * d22 - a02 * a02
+    var c12 = -(d00 * a12 - a01 * a02)
+    var c22 = d00 * d11 - a01 * a01
+    var det = d00 * c00 + a01 * c01 + a02 * c02
+    if det <= Float32(1.0e-8):
+        return StaticTuple[Float32, 6](
+            Float32(1.0) / d00, Float32(0.0), Float32(0.0),
+            Float32(1.0) / d11, Float32(0.0), Float32(1.0) / d22,
+        )
+    var inv_d = Float32(1.0) / det
+    return StaticTuple[Float32, 6](
+        c00 * inv_d, c01 * inv_d, c02 * inv_d,
+        c11 * inv_d, c12 * inv_d, c22 * inv_d,
+    )
+
+
 def _step_gpu_featherstone_3dof_env(
     env: Int,
+    num_links: Int,
     num_dofs: Int,
     dt: Float32,
     substeps: Int,
@@ -501,13 +566,16 @@ def _step_gpu_featherstone_3dof_env(
     use_free_base: Bool,
     num_colliders: Int,
     colliders: FP,      # [num_colliders * BATCH_COL_STRIDE]
-    parent_idx: FP,     # [num_dofs]
-    link_len: FP,       # [num_dofs]
-    link_mass: FP,      # [num_dofs]
-    joint_axis: FP,     # [num_dofs * 3]
-    link_offset: FP,    # [num_dofs * 3]
-    joint_kp: FP,       # [num_dofs]
-    joint_kd: FP,       # [num_dofs]
+    parent_idx: FP,     # [num_links]
+    link_len: FP,       # [num_links]
+    link_mass: FP,      # [num_links]
+    joint_axis: FP,     # [num_links * 3]
+    link_offset: FP,    # [num_links * 3]
+    joint_kp: FP,       # [num_links]
+    joint_kd: FP,       # [num_links]
+    joint_type: FP,     # [num_links] (0=1-DOF revolute, 1=3-DOF ball joint)
+    joint_q_off: FP,    # [num_links] starting DOF index in q/qd/actions
+    contact_slot: FP,   # [num_links] real contact sensor index 0..3 or -1
     root_pos: FP,       # [N_ENVS * 3]
     root_quat: FP,      # [N_ENVS * 4]
     root_vel: FP,       # [N_ENVS * 3]
@@ -515,23 +583,26 @@ def _step_gpu_featherstone_3dof_env(
     q: FP,              # [N_ENVS * num_dofs]
     qd: FP,             # [N_ENVS * num_dofs]
     actions: FP,        # [N_ENVS * num_dofs]
-    link_pos: FP,       # [N_ENVS * num_dofs * 3]
+    link_pos: FP,       # [N_ENVS * num_links * 3]
     contact_cnt: FP,    # [N_ENVS]
     obs_out: FP,        # [N_ENVS * GYM_V2_3DOF_OBS_DIM] (108-dim heading-local 1:1 AmpSomaBridge)
     rew_out: FP,        # [N_ENVS]
     done_out: FP,       # [N_ENVS]
     step_cnt: FP,       # [N_ENVS]
 ):
-    """Exact 3D Spatial 6x6 Featherstone Articulated-Body Algorithm (ABA) + `BatchedColliderSpec` SDF solver.
+    """Exact 3D Spatial 6x6 Featherstone Articulated-Body Algorithm (ABA) supporting both
+    1-DOF revolute and 3-DOF quaternion/angvel spherical ball joints + `BatchedColliderSpec` SDF solver.
 
-    Computes exact 6x6 spatial articulated inertia `I_A`, bias wrench `p_A`, `U = I_A * S`,
-    `D = S^T U + armature`, exact `X^T I_a X` subtree transfer, exact 6x6 Cholesky floating-base
-    solve (full gravity, zero heuristic scalar factors), and native 108-dim `AmpSomaBridge` observations.
+    Computes exact 6x6 spatial articulated inertia `I_A`, bias wrench `p_A`, rank-1 (1-DOF) or
+    rank-3 (3-DOF ball joint) Schur complement `I_a = I_A - U D^{-1} U^T`, exact `X^T I_a X` subtree
+    transfer, exact 6x6 Cholesky floating-base solve, exact `_quat_log_vec_f32` + `rq.rotate(Vec3(0,0,1))`
+    yaw canonicalization, and real `contact_slot` body contact flags (1:1 `AmpSomaBridge` 108-dim parity).
     """
+    var nl = min(GYM_FS_MAX_LINKS, max(1, num_links))
     var nd = min(GYM_FS_MAX_DOFS, max(1, num_dofs))
     var sub_dt = dt / Float32(max(1, substeps))
     var base = env * num_dofs
-    var pbase = env * num_dofs * 3
+    var pbase = env * num_links * 3
     var r3 = env * 3
     var r4 = env * 4
     var g = Float32(9.81)
@@ -554,41 +625,45 @@ def _step_gpu_featherstone_3dof_env(
     var q_loc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
     var qd_loc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
     var act_loc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    for j in range(nd):
-        q_loc[j] = q.unsafe_offset(base + j).unsafe_load()
-        qd_loc[j] = qd.unsafe_offset(base + j).unsafe_load()
-        act_loc[j] = _clamp(actions.unsafe_offset(base + j).unsafe_load(), Float32(-2.0), Float32(2.0))
+    for d in range(nd):
+        q_loc[d] = q.unsafe_offset(base + d).unsafe_load()
+        qd_loc[d] = qd.unsafe_offset(base + d).unsafe_load()
+        act_loc[d] = _clamp(actions.unsafe_offset(base + d).unsafe_load(), Float32(-2.0), Float32(2.0))
 
     var contacts = Float32(0.0)
     var contact_flags = StaticTuple[Float32, 4](fill=Float32(0.0))
-    var wqx = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var wqy = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var wqz = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var wqw = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(1.0))
-    var jpx = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var jpy = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var jpz = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var r_par_x = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var r_par_y = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var r_par_z = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var epx = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var epy = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var epz = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var ax_wx = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var ax_wy = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var ax_wz = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(1.0))
-    # Exact 6D spatial velocities, Coriolis terms, articulated inertias (sym 6x6 = 21), bias wrenches, U, D, u, accel
-    var v_sp = StaticTuple[Float32, GYM_FS_MAX_DOFS * 6](fill=Float32(0.0))
-    var c_sp = StaticTuple[Float32, GYM_FS_MAX_DOFS * 6](fill=Float32(0.0))
-    var IA = stack_allocation[GYM_FS_MAX_DOFS * 21, Float32]()
-    var pA = StaticTuple[Float32, GYM_FS_MAX_DOFS * 6](fill=Float32(0.0))
-    var U_sp = StaticTuple[Float32, GYM_FS_MAX_DOFS * 6](fill=Float32(0.0))
-    var D_sc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(1.0))
-    var u_sc = StaticTuple[Float32, GYM_FS_MAX_DOFS](fill=Float32(0.0))
-    var a_sp = StaticTuple[Float32, GYM_FS_MAX_DOFS * 6](fill=Float32(0.0))
+    var wqx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var wqy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var wqz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var wqw = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(1.0))
+    var par_qx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var par_qy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var par_qz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var par_qw = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(1.0))
+    var jpx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var jpy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var jpz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var r_par_x = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var r_par_y = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var r_par_z = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var epx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var epy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var epz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var ax_wx = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var ax_wy = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(0.0))
+    var ax_wz = StaticTuple[Float32, GYM_FS_MAX_LINKS](fill=Float32(1.0))
+    # Exact 6D spatial velocities, Coriolis terms, articulated inertias (sym 6x6 = 21), bias wrenches,
+    # 1-DOF U/D/u and 3-DOF ball-joint U3 (6x3=18), D3_inv (sym 3x3=6), u3 (3)
+    var v_sp = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
+    var c_sp = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
+    var IA = stack_allocation[GYM_FS_MAX_LINKS * 21, Float32]()
+    var pA = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
+    var U_sp = stack_allocation[GYM_FS_MAX_LINKS * 18, Float32]()
+    var D_inv = stack_allocation[GYM_FS_MAX_LINKS * 6, Float32]()
+    var u_vec = StaticTuple[Float32, GYM_FS_MAX_LINKS * 3](fill=Float32(0.0))
+    var a_sp = StaticTuple[Float32, GYM_FS_MAX_LINKS * 6](fill=Float32(0.0))
 
     for _ in range(max(1, substeps)):
-        # Root spatial state & rigid spatial inertia (pelvis mass m_root, isotropic inertia 0.08*m_root)
         var v_root = StaticTuple[Float32, 6](rwx, rwy, rwz, rvx, rvy, rvz)
         var i_root_diag = m_root * Float32(0.08)
         var IA_root = _rigid_spatial_inertia_sym6(
@@ -601,7 +676,6 @@ def _step_gpu_featherstone_3dof_env(
             Float32(0.0), -m_root * g, Float32(0.0),
         )
         if use_free_base:
-            # Root body SDF contact against colliders (pelvis sphere radius 0.16)
             for ci in range(num_colliders):
                 var sdf = _batched_collider_sdf(colliders, ci, rx, ry, rz)
                 var pen = Float32(0.16) - sdf[0]
@@ -627,11 +701,13 @@ def _step_gpu_featherstone_3dof_env(
             bias_root[3] - f_root_ext[3], bias_root[4] - f_root_ext[4], bias_root[5] - f_root_ext[5],
         )
 
-        # Pass 1: Exact 3D Forward Kinematics, Spatial Velocities, 6x6 Spatial Inertias & 3D SDF Contacts
-        for j in range(nd):
+        # Pass 1: Exact 3D Forward Kinematics (1-DOF revolute & 3-DOF quaternion ball joints) + 3D SDF Contacts
+        for j in range(nl):
             var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
             var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
             var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+            var jtype = Int(joint_type.unsafe_offset(j).unsafe_load())
+            var qoff = Int(joint_q_off.unsafe_offset(j).unsafe_load())
             var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
             var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
             var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
@@ -655,6 +731,7 @@ def _step_gpu_featherstone_3dof_env(
                     v_sp[pb6 + 0], v_sp[pb6 + 1], v_sp[pb6 + 2],
                     v_sp[pb6 + 3], v_sp[pb6 + 4], v_sp[pb6 + 5],
                 )
+            par_qx[j] = pqx; par_qy[j] = pqy; par_qz[j] = pqz; par_qw[j] = pqw
 
             var off_w = _qrot_f32(pqx, pqy, pqz, pqw, offx, offy, offz)
             var ox = ppx + off_w[0]
@@ -664,27 +741,35 @@ def _step_gpu_featherstone_3dof_env(
             var rjx = ox - par_ox; var rjy = oy - par_oy; var rjz = oz - par_oz
             r_par_x[j] = rjx; r_par_y[j] = rjy; r_par_z[j] = rjz
 
-            var half_q = q_loc[j] * Float32(0.5)
-            var sq = sin(half_q); var cq = cos(half_q)
-            var qj = _qmul_f32(pqx, pqy, pqz, pqw, ax * sq, ay * sq, az * sq, cq)
-            var qn = Float32(1.0) / sqrt(qj[0] * qj[0] + qj[1] * qj[1] + qj[2] * qj[2] + qj[3] * qj[3] + Float32(1.0e-12))
-            wqx[j] = qj[0] * qn; wqy[j] = qj[1] * qn; wqz[j] = qj[2] * qn; wqw[j] = qj[3] * qn
+            var v_J: StaticTuple[Float32, 6]
+            if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
+                var q_exp = _quat_exp_vec_f32(q_loc[qoff + 0], q_loc[qoff + 1], q_loc[qoff + 2])
+                var qj = _qmul_f32(pqx, pqy, pqz, pqw, q_exp[0], q_exp[1], q_exp[2], q_exp[3])
+                var qn = Float32(1.0) / sqrt(qj[0] * qj[0] + qj[1] * qj[1] + qj[2] * qj[2] + qj[3] * qj[3] + Float32(1.0e-12))
+                wqx[j] = qj[0] * qn; wqy[j] = qj[1] * qn; wqz[j] = qj[2] * qn; wqw[j] = qj[3] * qn
+                var wj_w = _qrot_f32(pqx, pqy, pqz, pqw, qd_loc[qoff + 0], qd_loc[qoff + 1], qd_loc[qoff + 2])
+                v_J = StaticTuple[Float32, 6](wj_w[0], wj_w[1], wj_w[2], Float32(0.0), Float32(0.0), Float32(0.0))
+            else:
+                var q_val = q_loc[qoff] if qoff < nd else Float32(0.0)
+                var qd_val = qd_loc[qoff] if qoff < nd else Float32(0.0)
+                var half_q = q_val * Float32(0.5)
+                var sq = sin(half_q); var cq = cos(half_q)
+                var qj = _qmul_f32(pqx, pqy, pqz, pqw, ax * sq, ay * sq, az * sq, cq)
+                var qn = Float32(1.0) / sqrt(qj[0] * qj[0] + qj[1] * qj[1] + qj[2] * qj[2] + qj[3] * qj[3] + Float32(1.0e-12))
+                wqx[j] = qj[0] * qn; wqy[j] = qj[1] * qn; wqz[j] = qj[2] * qn; wqw[j] = qj[3] * qn
+                var aw = _qrot_f32(pqx, pqy, pqz, pqw, ax, ay, az)
+                ax_wx[j] = aw[0]; ax_wy[j] = aw[1]; ax_wz[j] = aw[2]
+                v_J = StaticTuple[Float32, 6](
+                    aw[0] * qd_val, aw[1] * qd_val, aw[2] * qd_val,
+                    Float32(0.0), Float32(0.0), Float32(0.0),
+                )
 
-            var aw = _qrot_f32(pqx, pqy, pqz, pqw, ax, ay, az)
-            ax_wx[j] = aw[0]; ax_wy[j] = aw[1]; ax_wz[j] = aw[2]
-
-            # Link bone along local -Y (length ll)
             var bone_w = _qrot_f32(wqx[j], wqy[j], wqz[j], wqw[j], Float32(0.0), -ll, Float32(0.0))
             var arm_x = bone_w[0]; var arm_y = bone_w[1]; var arm_z = bone_w[2]
             var ex = ox + arm_x; var ey = oy + arm_y; var ez = oz + arm_z
             epx[j] = ex; epy[j] = ey; epz[j] = ez
 
-            # Exact spatial velocity v_j = X(r_j) * v_par + S_j * qd_j and Coriolis c_j = v_j x (S_j * qd_j)
             var v_sh = _shift_motion_6(v_par, rjx, rjy, rjz)
-            var v_J = StaticTuple[Float32, 6](
-                aw[0] * qd_loc[j], aw[1] * qd_loc[j], aw[2] * qd_loc[j],
-                Float32(0.0), Float32(0.0), Float32(0.0),
-            )
             var vj = StaticTuple[Float32, 6](
                 v_sh[0] + v_J[0], v_sh[1] + v_J[1], v_sh[2] + v_J[2],
                 v_sh[3], v_sh[4], v_sh[5],
@@ -695,25 +780,24 @@ def _step_gpu_featherstone_3dof_env(
                 v_sp[b6 + k] = vj[k]
                 c_sp[b6 + k] = cj[k]
 
-            # Exact endpoint velocity v_ep = v_Oj + w_j x arm
             var vx_ep = vj[3] + (vj[1] * arm_z - vj[2] * arm_y)
             var vy_ep = vj[4] + (vj[2] * arm_x - vj[0] * arm_z)
             var vz_ep = vj[5] + (vj[0] * arm_y - vj[1] * arm_x)
 
-            # Gravity wrench about joint origin O_j (CoM at 0.5 * arm)
             var hx = arm_x * Float32(0.5); var hy = arm_y * Float32(0.5); var hz = arm_z * Float32(0.5)
             var fx = Float32(0.0); var fy = -lm * g; var fz = Float32(0.0)
             var tx = hy * fz - hz * fy
             var ty = hz * fx - hx * fz
             var tz = hx * fy - hy * fx
 
-            # 3D BatchedColliderSpec SDF contact forces + Coulomb friction at link endpoint
+            var cslot = Int(contact_slot.unsafe_offset(j).unsafe_load())
             for ci in range(num_colliders):
                 var sdf = _batched_collider_sdf(colliders, ci, ex, ey, ez)
                 var pen = Float32(0.04) - sdf[0]
                 if pen > Float32(0.0):
                     contacts += Float32(1.0)
-                    contact_flags[j & 3] = Float32(1.0)
+                    if cslot >= 0 and cslot < 4:
+                        contact_flags[cslot] = Float32(1.0)
                     var nx = sdf[1]; var ny = sdf[2]; var nz = sdf[3]; var mu = sdf[4]
                     var vn = vx_ep * nx + vy_ep * ny + vz_ep * nz
                     var fn_mag = max(Float32(0.0), Float32(280.0) * pen - Float32(22.0) * vn)
@@ -734,7 +818,6 @@ def _step_gpu_featherstone_3dof_env(
                     ty += arm_z * cfx - arm_x * cfz
                     tz += arm_x * cfy - arm_y * cfx
 
-            # Exact 6x6 rigid-body spatial inertia I_j at joint origin O_j
             var r_rod = max(Float32(0.03), Float32(0.08) * ll)
             var i_perp = lm * (ll * ll * Float32(1.0 / 12.0) + Float32(0.25) * r_rod * r_rod)
             var i_ax = max(Float32(1.0e-3) * lm * ll * ll, lm * Float32(0.5) * r_rod * r_rod)
@@ -754,16 +837,20 @@ def _step_gpu_featherstone_3dof_env(
             pA[b6 + 4] = bias_j[4] - fy
             pA[b6 + 5] = bias_j[5] - fz
 
-        # Pass 2: Exact Backward ABA (U = I_A S, D = S^T U + arm, u = tau - S^T p_A, X^T I_a X transfer)
-        for rev in range(nd):
-            var j = nd - 1 - rev
+        # Pass 2: Exact Backward ABA (rank-1 1-DOF revolute & rank-3 3-DOF spherical ball joints)
+        for rev in range(nl):
+            var j = nl - 1 - rev
             var b6 = j * 6
             var b21 = j * 21
+            var b18 = j * 18
+            var b3 = j * 3
             var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
             var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
             var kp = joint_kp.unsafe_offset(j).unsafe_load()
             var kd = joint_kd.unsafe_offset(j).unsafe_load()
-            var sx = ax_wx[j]; var sy = ax_wy[j]; var sz = ax_wz[j]
+            var jtype = Int(joint_type.unsafe_offset(j).unsafe_load())
+            var qoff = Int(joint_q_off.unsafe_offset(j).unsafe_load())
+            var armature = max(Float32(0.02), Float32(0.05) * lm * ll * ll)
 
             var IAj = StaticTuple[Float32, 21](fill=Float32(0.0))
             for k in range(21):
@@ -777,43 +864,79 @@ def _step_gpu_featherstone_3dof_env(
                 c_sp[b6 + 3], c_sp[b6 + 4], c_sp[b6 + 5],
             )
 
-            # U = I_A * S where S = [sx, sy, sz, 0, 0, 0]
-            var Uj = StaticTuple[Float32, 6](fill=Float32(0.0))
-            for r in range(6):
-                Uj[r] = (
-                    IAj[_sym6_idx(r, 0)] * sx
-                    + IAj[_sym6_idx(r, 1)] * sy
-                    + IAj[_sym6_idx(r, 2)] * sz
-                )
-                U_sp[b6 + r] = Uj[r]
-            var armature = max(Float32(0.02), Float32(0.05) * lm * ll * ll)
-            var Dj = max(Float32(1.0e-4), sx * Uj[0] + sy * Uj[1] + sz * Uj[2] + armature)
-            var inv_D = Float32(1.0) / Dj
-            var tau_pd = kp * (act_loc[j] - q_loc[j]) - kd * qd_loc[j]
-            var uj = tau_pd - (sx * pAj[0] + sy * pAj[1] + sz * pAj[2])
-            D_sc[j] = Dj
-            u_sc[j] = uj
-
-            # Articulated inertia I_a = I_A - U U^T / D (exact rank-1 Schur complement)
             var Ia = IAj
-            for r in range(6):
-                var ur_inv_d = Uj[r] * inv_D
-                for c in range(r, 6):
-                    Ia[_sym6_idx(r, c)] -= ur_inv_d * Uj[c]
+            var pa = pAj
+            if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
+                # 3-DOF ball joint: S = [I_3; 0_3] in world-aligned coordinates -> U = IA[:, 0:3] (6x3)
+                for r in range(6):
+                    U_sp.unsafe_offset(b18 + r * 3 + 0).unsafe_store(IAj[_sym6_idx(r, 0)])
+                    U_sp.unsafe_offset(b18 + r * 3 + 1).unsafe_store(IAj[_sym6_idx(r, 1)])
+                    U_sp.unsafe_offset(b18 + r * 3 + 2).unsafe_store(IAj[_sym6_idx(r, 2)])
+                var di3 = _inv_spd3(
+                    IAj[_sym6_idx(0, 0)] + armature, IAj[_sym6_idx(0, 1)], IAj[_sym6_idx(0, 2)],
+                    IAj[_sym6_idx(1, 1)] + armature, IAj[_sym6_idx(1, 2)], IAj[_sym6_idx(2, 2)] + armature,
+                )
+                for k in range(6):
+                    D_inv.unsafe_offset(b6 + k).unsafe_store(di3[k])
+                # Exact quaternion PD error: log(q_target * q_cur^-1)
+                var qt = _quat_exp_vec_f32(act_loc[qoff + 0], act_loc[qoff + 1], act_loc[qoff + 2])
+                var qc = _quat_exp_vec_f32(q_loc[qoff + 0], q_loc[qoff + 1], q_loc[qoff + 2])
+                var qerr = _qmul_f32(qt[0], qt[1], qt[2], qt[3], -qc[0], -qc[1], -qc[2], qc[3])
+                var err_v = _quat_log_vec_f32(qerr[0], qerr[1], qerr[2], qerr[3])
+                var tau_lx = kp * err_v[0] - kd * qd_loc[qoff + 0]
+                var tau_ly = kp * err_v[1] - kd * qd_loc[qoff + 1]
+                var tau_lz = kp * err_v[2] - kd * qd_loc[qoff + 2]
+                var tau_w = _qrot_f32(par_qx[j], par_qy[j], par_qz[j], par_qw[j], tau_lx, tau_ly, tau_lz)
+                var u0 = tau_w[0] - pAj[0]
+                var u1 = tau_w[1] - pAj[1]
+                var u2 = tau_w[2] - pAj[2]
+                u_vec[b3 + 0] = u0; u_vec[b3 + 1] = u1; u_vec[b3 + 2] = u2
+                # Rank-3 Schur complement: Ia = IAj - U * D^{-1} * U^T
+                for r in range(6):
+                    var ur0 = U_sp.unsafe_offset(b18 + r * 3 + 0).unsafe_load()
+                    var ur1 = U_sp.unsafe_offset(b18 + r * 3 + 1).unsafe_load()
+                    var ur2 = U_sp.unsafe_offset(b18 + r * 3 + 2).unsafe_load()
+                    var t0 = ur0 * di3[0] + ur1 * di3[1] + ur2 * di3[2]
+                    var t1 = ur0 * di3[1] + ur1 * di3[3] + ur2 * di3[4]
+                    var t2 = ur0 * di3[2] + ur1 * di3[4] + ur2 * di3[5]
+                    for c in range(r, 6):
+                        var uc0 = U_sp.unsafe_offset(b18 + c * 3 + 0).unsafe_load()
+                        var uc1 = U_sp.unsafe_offset(b18 + c * 3 + 1).unsafe_load()
+                        var uc2 = U_sp.unsafe_offset(b18 + c * 3 + 2).unsafe_load()
+                        Ia[_sym6_idx(r, c)] -= t0 * uc0 + t1 * uc1 + t2 * uc2
+                var Iac = _sym6_mul_vec6(Ia, cj)
+                var du0 = di3[0] * u0 + di3[1] * u1 + di3[2] * u2
+                var du1 = di3[1] * u0 + di3[3] * u1 + di3[4] * u2
+                var du2 = di3[2] * u0 + di3[4] * u1 + di3[5] * u2
+                for r in range(6):
+                    var ur0 = U_sp.unsafe_offset(b18 + r * 3 + 0).unsafe_load()
+                    var ur1 = U_sp.unsafe_offset(b18 + r * 3 + 1).unsafe_load()
+                    var ur2 = U_sp.unsafe_offset(b18 + r * 3 + 2).unsafe_load()
+                    pa[r] = pAj[r] + Iac[r] + ur0 * du0 + ur1 * du1 + ur2 * du2
+            else:
+                var sx = ax_wx[j]; var sy = ax_wy[j]; var sz = ax_wz[j]
+                var Uj = StaticTuple[Float32, 6](fill=Float32(0.0))
+                for r in range(6):
+                    Uj[r] = IAj[_sym6_idx(r, 0)] * sx + IAj[_sym6_idx(r, 1)] * sy + IAj[_sym6_idx(r, 2)] * sz
+                    U_sp.unsafe_offset(b18 + r).unsafe_store(Uj[r])
+                var Dj = max(Float32(1.0e-4), sx * Uj[0] + sy * Uj[1] + sz * Uj[2] + armature)
+                var inv_D = Float32(1.0) / Dj
+                var q_val = q_loc[qoff] if qoff < nd else Float32(0.0)
+                var qd_val = qd_loc[qoff] if qoff < nd else Float32(0.0)
+                var act_val = act_loc[qoff] if qoff < nd else Float32(0.0)
+                var tau_pd = kp * (act_val - q_val) - kd * qd_val
+                var uj = tau_pd - (sx * pAj[0] + sy * pAj[1] + sz * pAj[2])
+                D_inv.unsafe_offset(b6).unsafe_store(inv_D)
+                u_vec[b3] = uj
+                for r in range(6):
+                    var ur_inv_d = Uj[r] * inv_D
+                    for c in range(r, 6):
+                        Ia[_sym6_idx(r, c)] -= ur_inv_d * Uj[c]
+                var Iac = _sym6_mul_vec6(Ia, cj)
+                var u_div_d = uj * inv_D
+                for r in range(6):
+                    pa[r] = pAj[r] + Iac[r] + Uj[r] * u_div_d
 
-            # Articulated bias wrench p_a = p_A + I_a * c_j + U * (u / D)
-            var Iac = _sym6_mul_vec6(Ia, cj)
-            var u_div_d = uj * inv_D
-            var pa = StaticTuple[Float32, 6](
-                pAj[0] + Iac[0] + Uj[0] * u_div_d,
-                pAj[1] + Iac[1] + Uj[1] * u_div_d,
-                pAj[2] + Iac[2] + Uj[2] * u_div_d,
-                pAj[3] + Iac[3] + Uj[3] * u_div_d,
-                pAj[4] + Iac[4] + Uj[4] * u_div_d,
-                pAj[5] + Iac[5] + Uj[5] * u_div_d,
-            )
-
-            # Shift (I_a, p_a) to parent joint origin (or root CoM) via exact X^T I_a X & X^T p_a
             var I_sh = _shift_inertia_sym6(Ia, r_par_x[j], r_par_y[j], r_par_z[j])
             var p_sh = _shift_force_6(pa, r_par_x[j], r_par_y[j], r_par_z[j])
             var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
@@ -831,7 +954,7 @@ def _step_gpu_featherstone_3dof_env(
                 for k in range(6):
                     pA_root[k] += p_sh[k]
 
-        # Pass 3: Exact Forward ABA Acceleration Solve (6x6 Cholesky free-base + O(N) joint qdd)
+        # Pass 3: Exact Forward ABA Acceleration Solve (6x6 Cholesky free-base + 1-DOF / 3-DOF ball joints)
         var a_root = StaticTuple[Float32, 6](fill=Float32(0.0))
         if use_free_base:
             var neg_pA_root = StaticTuple[Float32, 6](
@@ -840,8 +963,10 @@ def _step_gpu_featherstone_3dof_env(
             )
             a_root = _solve_spd6(IA_root, neg_pA_root)
 
-        for j in range(nd):
+        for j in range(nl):
             var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+            var jtype = Int(joint_type.unsafe_offset(j).unsafe_load())
+            var qoff = Int(joint_q_off.unsafe_offset(j).unsafe_load())
             var a_par = a_root
             if par >= 0 and par < j:
                 var pb6 = par * 6
@@ -851,25 +976,65 @@ def _step_gpu_featherstone_3dof_env(
                 )
             var a_p = _shift_motion_6(a_par, r_par_x[j], r_par_y[j], r_par_z[j])
             var b6 = j * 6
+            var b18 = j * 18
+            var b3 = j * 3
             var ap0 = a_p[0] + c_sp[b6 + 0]; var ap1 = a_p[1] + c_sp[b6 + 1]; var ap2 = a_p[2] + c_sp[b6 + 2]
             var ap3 = a_p[3] + c_sp[b6 + 3]; var ap4 = a_p[4] + c_sp[b6 + 4]; var ap5 = a_p[5] + c_sp[b6 + 5]
-            var U_dot_ap = (
-                U_sp[b6 + 0] * ap0 + U_sp[b6 + 1] * ap1 + U_sp[b6 + 2] * ap2
-                + U_sp[b6 + 3] * ap3 + U_sp[b6 + 4] * ap4 + U_sp[b6 + 5] * ap5
-            )
-            var qdd = _clamp((u_sc[j] - U_dot_ap) / max(Float32(1.0e-4), D_sc[j]), Float32(-150.0), Float32(150.0))
-            a_sp[b6 + 0] = ap0 + ax_wx[j] * qdd
-            a_sp[b6 + 1] = ap1 + ax_wy[j] * qdd
-            a_sp[b6 + 2] = ap2 + ax_wz[j] * qdd
-            a_sp[b6 + 3] = ap3
-            a_sp[b6 + 4] = ap4
-            a_sp[b6 + 5] = ap5
-
-            qd_loc[j] = _clamp(qd_loc[j] + qdd * sub_dt, Float32(-25.0), Float32(25.0))
-            q_loc[j] = _clamp(q_loc[j] + qd_loc[j] * sub_dt, Float32(-3.14), Float32(3.14))
+            if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
+                var rhs0 = u_vec[b3 + 0]
+                var rhs1 = u_vec[b3 + 1]
+                var rhs2 = u_vec[b3 + 2]
+                var apv = StaticTuple[Float32, 6](ap0, ap1, ap2, ap3, ap4, ap5)
+                for r in range(6):
+                    rhs0 -= U_sp.unsafe_offset(b18 + r * 3 + 0).unsafe_load() * apv[r]
+                    rhs1 -= U_sp.unsafe_offset(b18 + r * 3 + 1).unsafe_load() * apv[r]
+                    rhs2 -= U_sp.unsafe_offset(b18 + r * 3 + 2).unsafe_load() * apv[r]
+                var d00 = D_inv.unsafe_offset(b6 + 0).unsafe_load()
+                var d01 = D_inv.unsafe_offset(b6 + 1).unsafe_load()
+                var d02 = D_inv.unsafe_offset(b6 + 2).unsafe_load()
+                var d11 = D_inv.unsafe_offset(b6 + 3).unsafe_load()
+                var d12 = D_inv.unsafe_offset(b6 + 4).unsafe_load()
+                var d22 = D_inv.unsafe_offset(b6 + 5).unsafe_load()
+                var aw0 = _clamp(d00 * rhs0 + d01 * rhs1 + d02 * rhs2, Float32(-150.0), Float32(150.0))
+                var aw1 = _clamp(d01 * rhs0 + d11 * rhs1 + d12 * rhs2, Float32(-150.0), Float32(150.0))
+                var aw2 = _clamp(d02 * rhs0 + d12 * rhs1 + d22 * rhs2, Float32(-150.0), Float32(150.0))
+                a_sp[b6 + 0] = ap0 + aw0; a_sp[b6 + 1] = ap1 + aw1; a_sp[b6 + 2] = ap2 + aw2
+                a_sp[b6 + 3] = ap3; a_sp[b6 + 4] = ap4; a_sp[b6 + 5] = ap5
+                # Rotate world angular accel into parent frame and integrate quaternion via exponential map
+                var al = _qrot_f32(-par_qx[j], -par_qy[j], -par_qz[j], par_qw[j], aw0, aw1, aw2)
+                var w0 = _clamp(qd_loc[qoff + 0] + al[0] * sub_dt, Float32(-25.0), Float32(25.0))
+                var w1 = _clamp(qd_loc[qoff + 1] + al[1] * sub_dt, Float32(-25.0), Float32(25.0))
+                var w2 = _clamp(qd_loc[qoff + 2] + al[2] * sub_dt, Float32(-25.0), Float32(25.0))
+                qd_loc[qoff + 0] = w0; qd_loc[qoff + 1] = w1; qd_loc[qoff + 2] = w2
+                var q_cur = _quat_exp_vec_f32(q_loc[qoff + 0], q_loc[qoff + 1], q_loc[qoff + 2])
+                var dq = _quat_exp_vec_f32(w0 * sub_dt, w1 * sub_dt, w2 * sub_dt)
+                var q_nxt = _qmul_f32(dq[0], dq[1], dq[2], dq[3], q_cur[0], q_cur[1], q_cur[2], q_cur[3])
+                var log_nxt = _quat_log_vec_f32(q_nxt[0], q_nxt[1], q_nxt[2], q_nxt[3])
+                q_loc[qoff + 0] = _clamp(log_nxt[0], Float32(-3.14), Float32(3.14))
+                q_loc[qoff + 1] = _clamp(log_nxt[1], Float32(-3.14), Float32(3.14))
+                q_loc[qoff + 2] = _clamp(log_nxt[2], Float32(-3.14), Float32(3.14))
+            else:
+                var U_dot_ap = (
+                    U_sp.unsafe_offset(b18 + 0).unsafe_load() * ap0
+                    + U_sp.unsafe_offset(b18 + 1).unsafe_load() * ap1
+                    + U_sp.unsafe_offset(b18 + 2).unsafe_load() * ap2
+                    + U_sp.unsafe_offset(b18 + 3).unsafe_load() * ap3
+                    + U_sp.unsafe_offset(b18 + 4).unsafe_load() * ap4
+                    + U_sp.unsafe_offset(b18 + 5).unsafe_load() * ap5
+                )
+                var inv_D = D_inv.unsafe_offset(b6).unsafe_load()
+                var qdd = _clamp((u_vec[b3] - U_dot_ap) * inv_D, Float32(-150.0), Float32(150.0))
+                a_sp[b6 + 0] = ap0 + ax_wx[j] * qdd
+                a_sp[b6 + 1] = ap1 + ax_wy[j] * qdd
+                a_sp[b6 + 2] = ap2 + ax_wz[j] * qdd
+                a_sp[b6 + 3] = ap3
+                a_sp[b6 + 4] = ap4
+                a_sp[b6 + 5] = ap5
+                if qoff < nd:
+                    qd_loc[qoff] = _clamp(qd_loc[qoff] + qdd * sub_dt, Float32(-25.0), Float32(25.0))
+                    q_loc[qoff] = _clamp(q_loc[qoff] + qd_loc[qoff] * sub_dt, Float32(-3.14), Float32(3.14))
 
         if use_free_base:
-            # Classical world linear acceleration a_com = a_spatial_v + w x v
             var a_lin_x = a_root[3] + (rwy * rvz - rwz * rvy)
             var a_lin_y = a_root[4] + (rwz * rvx - rwx * rvz)
             var a_lin_z = a_root[5] + (rwx * rvy - rwy * rvx)
@@ -889,9 +1054,10 @@ def _step_gpu_featherstone_3dof_env(
                 rqx = dq[0] * qn; rqy = dq[1] * qn; rqz = dq[2] * qn; rqw = dq[3] * qn
 
     # Write back state & world link positions
-    for j in range(nd):
-        q.unsafe_offset(base + j).unsafe_store(q_loc[j])
-        qd.unsafe_offset(base + j).unsafe_store(qd_loc[j])
+    for d in range(nd):
+        q.unsafe_offset(base + d).unsafe_store(q_loc[d])
+        qd.unsafe_offset(base + d).unsafe_store(qd_loc[d])
+    for j in range(nl):
         link_pos.unsafe_offset(pbase + j * 3 + 0).unsafe_store(epx[j])
         link_pos.unsafe_offset(pbase + j * 3 + 1).unsafe_store(epy[j])
         link_pos.unsafe_offset(pbase + j * 3 + 2).unsafe_store(epz[j])
@@ -924,20 +1090,30 @@ def _step_gpu_featherstone_3dof_env(
     done_out.unsafe_offset(env).unsafe_store(done)
 
     # Emit native 108-dim `GYM_V2_3DOF_OBS_DIM` heading-local observation matching `AmpSomaBridge` 1:1
+    # Exact `rq.rotate(Vec3(0,0,1))` yaw canonicalization (no Euler pitch/roll gimbal corruption!)
     var ob = env * GYM_V2_3DOF_OBS_DIM
-    var yaw = atan2(Float32(2.0) * (rqw * rqy + rqx * rqz), Float32(1.0) - Float32(2.0) * (rqy * rqy + rqz * rqz))
+    var fwd = _qrot_f32(rqx, rqy, rqz, rqw, Float32(0.0), Float32(0.0), Float32(1.0))
+    var fx_h = fwd[0]; var fz_h = fwd[2]
+    if fx_h * fx_h + fz_h * fz_h < Float32(1.0e-6):
+        var right = _qrot_f32(rqx, rqy, rqz, rqw, Float32(1.0), Float32(0.0), Float32(0.0))
+        fx_h = -right[2]; fz_h = right[0]
+    var yaw = atan2(fx_h, fz_h)
     var cy = cos(-yaw * Float32(0.5)); var sy = sin(-yaw * Float32(0.5))
     var v_loc = _qrot_f32(Float32(0.0), sy, Float32(0.0), cy, rvx, rvy, rvz)
     var w_loc = _qrot_f32(Float32(0.0), sy, Float32(0.0), cy, rwx, rwy, rwz)
     var q_loc_r = _qmul_f32(Float32(0.0), sy, Float32(0.0), cy, rqx, rqy, rqz, rqw)
+    var ql_x = q_loc_r[0]; var ql_y = q_loc_r[1]; var ql_z = q_loc_r[2]; var ql_w = q_loc_r[3]
+    if ql_w < Float32(0.0):
+        ql_x = -ql_x; ql_y = -ql_y; ql_z = -ql_z; ql_w = -ql_w
+    var root_log = _quat_log_vec_f32(ql_x, ql_y, ql_z, ql_w)
     obs_out.unsafe_offset(ob + 0).unsafe_store(_clamp(ry, Float32(-2.0), Float32(4.0)))
     obs_out.unsafe_offset(ob + 1).unsafe_store(_clamp(v_loc[0] * Float32(0.25), Float32(-4.0), Float32(4.0)))
     obs_out.unsafe_offset(ob + 2).unsafe_store(_clamp(v_loc[1] * Float32(0.25), Float32(-4.0), Float32(4.0)))
     obs_out.unsafe_offset(ob + 3).unsafe_store(_clamp(v_loc[2] * Float32(0.25), Float32(-4.0), Float32(4.0)))
-    obs_out.unsafe_offset(ob + 4).unsafe_store(q_loc_r[0])
-    obs_out.unsafe_offset(ob + 5).unsafe_store(q_loc_r[1])
-    obs_out.unsafe_offset(ob + 6).unsafe_store(q_loc_r[2])
-    obs_out.unsafe_offset(ob + 7).unsafe_store(q_loc_r[3])
+    obs_out.unsafe_offset(ob + 4).unsafe_store(ql_x)
+    obs_out.unsafe_offset(ob + 5).unsafe_store(ql_y)
+    obs_out.unsafe_offset(ob + 6).unsafe_store(ql_z)
+    obs_out.unsafe_offset(ob + 7).unsafe_store(ql_w)
     obs_out.unsafe_offset(ob + 8).unsafe_store(_clamp(w_loc[0] * Float32(0.2), Float32(-4.0), Float32(4.0)))
     obs_out.unsafe_offset(ob + 9).unsafe_store(_clamp(w_loc[1] * Float32(0.2), Float32(-4.0), Float32(4.0)))
     obs_out.unsafe_offset(ob + 10).unsafe_store(_clamp(w_loc[2] * Float32(0.2), Float32(-4.0), Float32(4.0)))
@@ -946,26 +1122,36 @@ def _step_gpu_featherstone_3dof_env(
     var base_w = 11 + GYM_V2_NUM_LIMBS * 3
     for j in range(GYM_V2_NUM_LIMBS):
         if j == 0:
-            obs_out.unsafe_offset(ob + base_q + 0).unsafe_store(_clamp(q_loc_r[0] * Float32(2.0), Float32(-3.15), Float32(3.15)))
-            obs_out.unsafe_offset(ob + base_q + 1).unsafe_store(_clamp(q_loc_r[1] * Float32(2.0), Float32(-3.15), Float32(3.15)))
-            obs_out.unsafe_offset(ob + base_q + 2).unsafe_store(_clamp(q_loc_r[2] * Float32(2.0), Float32(-3.15), Float32(3.15)))
+            obs_out.unsafe_offset(ob + base_q + 0).unsafe_store(_clamp(root_log[0], Float32(-3.15), Float32(3.15)))
+            obs_out.unsafe_offset(ob + base_q + 1).unsafe_store(_clamp(root_log[1], Float32(-3.15), Float32(3.15)))
+            obs_out.unsafe_offset(ob + base_q + 2).unsafe_store(_clamp(root_log[2], Float32(-3.15), Float32(3.15)))
             obs_out.unsafe_offset(ob + base_w + 0).unsafe_store(_clamp(w_loc[0] * Float32(0.1), Float32(-4.0), Float32(4.0)))
             obs_out.unsafe_offset(ob + base_w + 1).unsafe_store(_clamp(w_loc[1] * Float32(0.1), Float32(-4.0), Float32(4.0)))
             obs_out.unsafe_offset(ob + base_w + 2).unsafe_store(_clamp(w_loc[2] * Float32(0.1), Float32(-4.0), Float32(4.0)))
         else:
             var src = j - 1
-            if src < nd:
-                var ax = joint_axis.unsafe_offset(src * 3 + 0).unsafe_load()
-                var ay = joint_axis.unsafe_offset(src * 3 + 1).unsafe_load()
-                var az = joint_axis.unsafe_offset(src * 3 + 2).unsafe_load()
-                var qv = _clamp(q_loc[src], Float32(-3.15), Float32(3.15))
-                var wv = _clamp(qd_loc[src] * Float32(0.1), Float32(-4.0), Float32(4.0))
-                obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(ax * qv)
-                obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(ay * qv)
-                obs_out.unsafe_offset(ob + base_q + j * 3 + 2).unsafe_store(az * qv)
-                obs_out.unsafe_offset(ob + base_w + j * 3 + 0).unsafe_store(ax * wv)
-                obs_out.unsafe_offset(ob + base_w + j * 3 + 1).unsafe_store(ay * wv)
-                obs_out.unsafe_offset(ob + base_w + j * 3 + 2).unsafe_store(az * wv)
+            if src < nl:
+                var jt = Int(joint_type.unsafe_offset(src).unsafe_load())
+                var qoff = Int(joint_q_off.unsafe_offset(src).unsafe_load())
+                if jt == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(_clamp(q_loc[qoff + 0], Float32(-3.15), Float32(3.15)))
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(_clamp(q_loc[qoff + 1], Float32(-3.15), Float32(3.15)))
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 2).unsafe_store(_clamp(q_loc[qoff + 2], Float32(-3.15), Float32(3.15)))
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 0).unsafe_store(_clamp(qd_loc[qoff + 0] * Float32(0.1), Float32(-4.0), Float32(4.0)))
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 1).unsafe_store(_clamp(qd_loc[qoff + 1] * Float32(0.1), Float32(-4.0), Float32(4.0)))
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 2).unsafe_store(_clamp(qd_loc[qoff + 2] * Float32(0.1), Float32(-4.0), Float32(4.0)))
+                elif qoff < nd:
+                    var ax = joint_axis.unsafe_offset(src * 3 + 0).unsafe_load()
+                    var ay = joint_axis.unsafe_offset(src * 3 + 1).unsafe_load()
+                    var az = joint_axis.unsafe_offset(src * 3 + 2).unsafe_load()
+                    var qv = _clamp(q_loc[qoff], Float32(-3.15), Float32(3.15))
+                    var wv = _clamp(qd_loc[qoff] * Float32(0.1), Float32(-4.0), Float32(4.0))
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(ax * qv)
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(ay * qv)
+                    obs_out.unsafe_offset(ob + base_q + j * 3 + 2).unsafe_store(az * qv)
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 0).unsafe_store(ax * wv)
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 1).unsafe_store(ay * wv)
+                    obs_out.unsafe_offset(ob + base_w + j * 3 + 2).unsafe_store(az * wv)
             else:
                 obs_out.unsafe_offset(ob + base_q + j * 3 + 0).unsafe_store(Float32(0.0))
                 obs_out.unsafe_offset(ob + base_q + j * 3 + 1).unsafe_store(Float32(0.0))
@@ -987,6 +1173,7 @@ def _step_gpu_featherstone_3dof_env(
 
 def _flintgym_v2_3dof_step_gpu_kernel(
     num_envs: Int32,
+    num_links: Int32,
     num_dofs: Int32,
     dt: Float32,
     substeps: Int32,
@@ -1002,6 +1189,9 @@ def _flintgym_v2_3dof_step_gpu_kernel(
     link_offset: FP,
     joint_kp: FP,
     joint_kd: FP,
+    joint_type: FP,
+    joint_q_off: FP,
+    contact_slot: FP,
     root_pos: FP,
     root_quat: FP,
     root_vel: FP,
@@ -1016,14 +1206,15 @@ def _flintgym_v2_3dof_step_gpu_kernel(
     done_out: FP,
     step_cnt: FP,
 ):
-    """Single canonical 3D Spatial 6x6 Featherstone ABA + `BatchedColliderSpec` SDF GPU RL kernel."""
+    """Single canonical 3D Spatial 6x6 Featherstone ABA (1-DOF revolute + 3-DOF ball joints) GPU RL kernel."""
     var env = Int(global_idx.x)
     if env >= Int(num_envs):
         return
     _step_gpu_featherstone_3dof_env(
-        env, Int(num_dofs), dt, Int(substeps), target_vx, Int(max_ep_steps),
+        env, Int(num_links), Int(num_dofs), dt, Int(substeps), target_vx, Int(max_ep_steps),
         use_free_base != 0, Int(num_colliders),
         colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
+        joint_type, joint_q_off, contact_slot,
         root_pos, root_quat, root_vel, root_angvel, q, qd, actions, link_pos, contact_cnt,
         obs_out, rew_out, done_out, step_cnt,
     )
@@ -1034,6 +1225,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
     emitting native 108-dim `GYM_V2_3DOF_OBS_DIM` heading-local observations (`AmpSomaBridge` 1:1)."""
 
     var num_envs: Int
+    var num_links: Int
     var num_dofs: Int
     var dt: Float32
     var substeps: Int
@@ -1049,6 +1241,9 @@ struct GpuFeatherstoneBatchedWorld(Movable):
     var link_offset: List[Float32]
     var joint_kp: List[Float32]
     var joint_kd: List[Float32]
+    var joint_type: List[Float32]
+    var joint_q_off: List[Float32]
+    var contact_slot: List[Float32]
     var root_pos: List[Float32]
     var root_quat: List[Float32]
     var root_vel: List[Float32]
@@ -1073,6 +1268,9 @@ struct GpuFeatherstoneBatchedWorld(Movable):
     var d_off: Optional[DeviceBuffer[DType.float32]]
     var d_kp: Optional[DeviceBuffer[DType.float32]]
     var d_kd: Optional[DeviceBuffer[DType.float32]]
+    var d_jtype: Optional[DeviceBuffer[DType.float32]]
+    var d_jqoff: Optional[DeviceBuffer[DType.float32]]
+    var d_cslot: Optional[DeviceBuffer[DType.float32]]
     var d_rpos: Optional[DeviceBuffer[DType.float32]]
     var d_rquat: Optional[DeviceBuffer[DType.float32]]
     var d_rvel: Optional[DeviceBuffer[DType.float32]]
@@ -1098,10 +1296,16 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         use_free_base: Bool = False,
         target_vx: Float32 = 2.0,
         max_episode_steps: Int = 512,
+        ball_joints: Bool = False,
     ):
         var ne = max(1, num_envs)
-        var nd = max(1, min(GYM_FS_MAX_DOFS, num_dofs))
+        var nl = max(1, min(GYM_FS_MAX_LINKS, num_dofs))
+        var nd = min(GYM_FS_MAX_DOFS, nl * 3) if ball_joints else max(1, min(GYM_FS_MAX_DOFS, num_dofs))
+        if ball_joints:
+            nl = min(nl, nd // 3)
+            nd = nl * 3
         self.num_envs = ne
+        self.num_links = nl
         self.num_dofs = nd
         self.dt = dt
         self.substeps = max(1, substeps)
@@ -1117,18 +1321,26 @@ struct GpuFeatherstoneBatchedWorld(Movable):
             for ci in range(len(colliders)):
                 ref c = colliders[ci]
                 self.colliders_packed.extend([Float32(c.kind), c.cx, c.cy, c.cz, c.hx, c.hy, c.hz, c.friction])
-        self.parent_idx = List[Float32](capacity=nd)
-        self.link_len = List[Float32](length=nd, fill=Float32(0.35))
-        self.link_mass = List[Float32](length=nd, fill=Float32(1.5))
-        self.joint_axis = List[Float32](capacity=nd * 3)
-        self.link_offset = List[Float32](length=nd * 3, fill=Float32(0.0))
-        self.joint_kp = List[Float32](length=nd, fill=Float32(40.0))
-        self.joint_kd = List[Float32](length=nd, fill=Float32(4.0))
-        for j in range(nd):
+        self.parent_idx = List[Float32](capacity=nl)
+        self.link_len = List[Float32](length=nl, fill=Float32(0.35))
+        self.link_mass = List[Float32](length=nl, fill=Float32(1.5))
+        self.joint_axis = List[Float32](capacity=nl * 3)
+        self.link_offset = List[Float32](length=nl * 3, fill=Float32(0.0))
+        self.joint_kp = List[Float32](length=nl, fill=Float32(40.0))
+        self.joint_kd = List[Float32](length=nl, fill=Float32(4.0))
+        self.joint_type = List[Float32](capacity=nl)
+        self.joint_q_off = List[Float32](capacity=nl)
+        self.contact_slot = List[Float32](length=nl, fill=Float32(-1.0))
+        for j in range(nl):
             self.parent_idx.append(Float32(j - 1))
             self.joint_axis.append(Float32(0.0))
             self.joint_axis.append(Float32(0.0))
             self.joint_axis.append(Float32(1.0))
+            self.joint_type.append(Float32(GYM_FS_JOINT_BALL_3DOF if ball_joints else GYM_FS_JOINT_REVOLUTE))
+            self.joint_q_off.append(Float32(j * 3 if ball_joints else j))
+        # Assign real end-effector contact sensor slot 0 to the terminal chain link
+        if nl > 0:
+            self.contact_slot[nl - 1] = Float32(0.0)
         self.root_pos = List[Float32](capacity=ne * 3)
         self.root_quat = List[Float32](capacity=ne * 4)
         for _ in range(ne):
@@ -1138,7 +1350,7 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.root_angvel = List[Float32](length=ne * 3, fill=Float32(0.0))
         self.q = List[Float32](length=ne * nd, fill=Float32(0.0))
         self.qd = List[Float32](length=ne * nd, fill=Float32(0.0))
-        self.link_pos = List[Float32](length=ne * nd * 3, fill=Float32(0.0))
+        self.link_pos = List[Float32](length=ne * nl * 3, fill=Float32(0.0))
         self.contact_cnt = List[Float32](length=ne, fill=Float32(0.0))
         self.obs = List[Float32](length=ne * GYM_V2_3DOF_OBS_DIM, fill=Float32(0.0))
         self.rew = List[Float32](length=ne, fill=Float32(0.0))
@@ -1150,11 +1362,33 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.gpu_ready = False
         self.d_cols = None; self.d_par = None; self.d_len = None; self.d_mass = None
         self.d_axis = None; self.d_off = None; self.d_kp = None; self.d_kd = None
+        self.d_jtype = None; self.d_jqoff = None; self.d_cslot = None
         self.d_rpos = None; self.d_rquat = None; self.d_rvel = None; self.d_rangvel = None
         self.d_q = None; self.d_qd = None; self.d_lpos = None; self.d_cc = None
         self.d_obs = None; self.d_rew = None; self.d_done = None; self.d_sc = None
         self.total_env_steps = 0
         self.gpu_step_dispatches = 0
+
+    def set_contact_slot(mut self, link_idx: Int, slot: Int):
+        """Maps a physical link index to one of the 4 AMP contact flags (`0..3`, or `-1` to disable)."""
+        if link_idx >= 0 and link_idx < len(self.contact_slot):
+            self.contact_slot[link_idx] = Float32(slot if (slot >= 0 and slot < 4) else -1)
+            self.gpu_ready = False
+
+    def auto_assign_leaf_contact_slots(mut self):
+        """Assigns contact sensor slots `0..3` to leaf links (links with no children)."""
+        var has_child = List[Bool](length=self.num_links, fill=False)
+        for j in range(self.num_links):
+            var p = Int(self.parent_idx[j])
+            if p >= 0 and p < self.num_links:
+                has_child[p] = True
+            self.contact_slot[j] = Float32(-1.0)
+        var slot = 0
+        for j in range(self.num_links):
+            if not has_child[j] and slot < 4:
+                self.contact_slot[j] = Float32(slot)
+                slot += 1
+        self.gpu_ready = False
 
     @staticmethod
     def from_featherstone(
@@ -1164,11 +1398,13 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         dt: Float32 = 1.0 / 60.0,
         substeps: Int = 4,
     ) -> GpuFeatherstoneBatchedWorld:
-        """Compiles any arbitrary-DOF `FeatherstoneArticulation` + `BatchedColliderSpec`s into a 3D ABA GPU world."""
-        var nd = max(1, min(GYM_FS_MAX_DOFS, len(art.links)))
+        """Compiles any arbitrary-DOF `FeatherstoneArticulation` (1-DOF revolute and 3-DOF spherical
+        ball joints) + `BatchedColliderSpec`s into a 3D ABA GPU world."""
+        var nl = max(1, min(GYM_FS_MAX_LINKS, len(art.links)))
         var free_b = len(art.links) > 0 and art.links[0].dof == 6
-        var w = GpuFeatherstoneBatchedWorld(num_envs, nd, colliders, dt, substeps, free_b)
-        for j in range(min(nd, len(art.links))):
+        var w = GpuFeatherstoneBatchedWorld(num_envs, nl, colliders, dt, substeps, free_b)
+        var dof_cursor = 0
+        for j in range(min(nl, len(art.links))):
             ref lk = art.links[j]
             w.parent_idx[j] = Float32(lk.parent)
             var r_off = lk.parent_to_joint.r
@@ -1183,6 +1419,15 @@ struct GpuFeatherstoneBatchedWorld(Movable):
             w.link_mass[j] = Float32(max(0.1, lk.inertia.mass))
             w.joint_kp[j] = Float32(lk.kp if lk.kp > 0.0 else 40.0)
             w.joint_kd[j] = Float32(lk.kd if lk.kd > 0.0 else 4.0)
+            var is_ball = lk.dof == 3 and (dof_cursor + 3 <= GYM_FS_MAX_DOFS)
+            w.joint_type[j] = Float32(GYM_FS_JOINT_BALL_3DOF if is_ball else GYM_FS_JOINT_REVOLUTE)
+            w.joint_q_off[j] = Float32(dof_cursor)
+            dof_cursor += 3 if is_ball else 1
+        w.num_dofs = max(1, min(GYM_FS_MAX_DOFS, dof_cursor))
+        if len(w.q) != w.num_envs * w.num_dofs:
+            w.q = List[Float32](length=w.num_envs * w.num_dofs, fill=Float32(0.0))
+            w.qd = List[Float32](length=w.num_envs * w.num_dofs, fill=Float32(0.0))
+        w.auto_assign_leaf_contact_slots()
         return w^
 
     def clear_colliders(mut self):
@@ -1252,6 +1497,9 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         var p_off = FP(unsafe_from_address=Int(self.link_offset.unsafe_ptr()))
         var p_kp = FP(unsafe_from_address=Int(self.joint_kp.unsafe_ptr()))
         var p_kd = FP(unsafe_from_address=Int(self.joint_kd.unsafe_ptr()))
+        var p_jtype = FP(unsafe_from_address=Int(self.joint_type.unsafe_ptr()))
+        var p_jqoff = FP(unsafe_from_address=Int(self.joint_q_off.unsafe_ptr()))
+        var p_cslot = FP(unsafe_from_address=Int(self.contact_slot.unsafe_ptr()))
         var p_rp = FP(unsafe_from_address=Int(self.root_pos.unsafe_ptr()))
         var p_rq = FP(unsafe_from_address=Int(self.root_quat.unsafe_ptr()))
         var p_rv = FP(unsafe_from_address=Int(self.root_vel.unsafe_ptr()))
@@ -1267,9 +1515,10 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         var p_sc = FP(unsafe_from_address=Int(self.step_cnt.unsafe_ptr()))
         for e in range(self.num_envs):
             _step_gpu_featherstone_3dof_env(
-                e, self.num_dofs, self.dt, self.substeps, self.target_vx, self.max_episode_steps,
+                e, self.num_links, self.num_dofs, self.dt, self.substeps, self.target_vx, self.max_episode_steps,
                 self.use_free_base, self.num_colliders,
                 p_cols, p_par, p_len, p_mass, p_axis, p_off, p_kp, p_kd,
+                p_jtype, p_jqoff, p_cslot,
                 p_rp, p_rq, p_rv, p_rw, p_q, p_qd, p_act, p_lp, p_cc,
                 p_obs, p_rew, p_done, p_sc,
             )
@@ -1300,6 +1549,9 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         self.d_off = _up(ctx, self.link_offset)
         self.d_kp = _up(ctx, self.joint_kp)
         self.d_kd = _up(ctx, self.joint_kd)
+        self.d_jtype = _up(ctx, self.joint_type)
+        self.d_jqoff = _up(ctx, self.joint_q_off)
+        self.d_cslot = _up(ctx, self.contact_slot)
         self.d_rpos = _up(ctx, self.root_pos)
         self.d_rquat = _up(ctx, self.root_quat)
         self.d_rvel = _up(ctx, self.root_vel)
@@ -1340,12 +1592,13 @@ struct GpuFeatherstoneBatchedWorld(Movable):
         ref ctx = self.gpu_ctx.value()
         var blk = 128
         ctx.enqueue_function[_flintgym_v2_3dof_step_gpu_kernel](
-            Int32(self.num_envs), Int32(self.num_dofs), self.dt, Int32(self.substeps),
+            Int32(self.num_envs), Int32(self.num_links), Int32(self.num_dofs), self.dt, Int32(self.substeps),
             self.target_vx, Int32(self.max_episode_steps),
             Int32(1 if self.use_free_base else 0), Int32(self.num_colliders),
             _dptr(self.d_cols.value()), _dptr(self.d_par.value()), _dptr(self.d_len.value()),
             _dptr(self.d_mass.value()), _dptr(self.d_axis.value()), _dptr(self.d_off.value()),
             _dptr(self.d_kp.value()), _dptr(self.d_kd.value()),
+            _dptr(self.d_jtype.value()), _dptr(self.d_jqoff.value()), _dptr(self.d_cslot.value()),
             _dptr(self.d_rpos.value()), _dptr(self.d_rquat.value()),
             _dptr(self.d_rvel.value()), _dptr(self.d_rangvel.value()),
             _dptr(self.d_q.value()), _dptr(self.d_qd.value()), d_actions,
@@ -4650,7 +4903,7 @@ def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
         var ag = aids[i] if i < len(aids) else 0
         var act = iacts[i] if i < len(iacts) else 0
         res = envs[i].step_aec(ag, act)
-    else:
+    elif ctx.mode == 2:
         ref aids = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.agent_ids_addr)[unsafe_offset=0]
         ref cacts = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
         var ag = aids[i] if i < len(aids) else 0
@@ -4660,6 +4913,22 @@ def _vec_multi_step_worker[M: MultiAgentEnv](ctx_addr: Int, i: Int):
         for d in range(cdim):
             c_vec.append(cacts[base + d] if (base + d) < len(cacts) else Float32(0.0))
         res = envs[i].step_continuous(ag, c_vec)
+    else:
+        # Mode 3: Simultaneous joint hybrid (discrete + continuous) stepping across all agents
+        ref iacts = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=ctx.int_acts_addr)[unsafe_offset=0]
+        ref cacts = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=ctx.cont_acts_addr)[unsafe_offset=0]
+        var cdim = max(1, ctx.cont_dim)
+        var d_vec = List[Int](capacity=ctx.n_agents)
+        var c_vecs = List[List[Float32]](capacity=ctx.n_agents)
+        var d_base = i * ctx.n_agents
+        for a in range(ctx.n_agents):
+            d_vec.append(iacts[d_base + a] if (d_base + a) < len(iacts) else 0)
+            var cv = List[Float32](capacity=cdim)
+            var c_base = (d_base + a) * cdim
+            for d in range(cdim):
+                cv.append(cacts[c_base + d] if (c_base + d) < len(cacts) else Float32(0.0))
+            c_vecs.append(cv^)
+        res = envs[i].step_hybrid(d_vec, c_vecs)
 
     if ctx.auto_reset and res.all_done():
         seeds[i] += UInt64(7919)
@@ -4797,6 +5066,18 @@ struct VecMultiAgentEnv[M: MultiAgentEnv](Movable):
     ) -> VecMultiAgentBatch:
         var empty_i = List[Int]()
         return self._run_batch(2, empty_i, agent_ids, action_vecs, cont_dim, pool_address, auto_reset)
+
+    def step_hybrid_batch(
+        mut self,
+        discrete_actions: List[Int],      # [num_envs * num_agents]
+        continuous_actions: List[Float32],# [num_envs * num_agents * cont_dim]
+        cont_dim: Int,
+        pool_address: Int = 0,
+        auto_reset: Bool = True,
+    ) -> VecMultiAgentBatch:
+        """`JobPool`-parallel simultaneous joint hybrid (discrete + continuous) step across all envs."""
+        var empty_ids = List[Int]()
+        return self._run_batch(3, discrete_actions, empty_ids, continuous_actions, cont_dim, pool_address, auto_reset)
 
 
 struct VecPolicyTrainer(Movable):
@@ -5642,5 +5923,113 @@ struct LeaguePolicyBridge(Movable):
         )
         # Keep the league entry for focal_idx synchronized with updated actor weights
         self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
+        return metrics
+
+    def run_neural_self_play_batch[M: MultiAgentEnv](
+        mut self,
+        mut venv: VecMultiAgentEnv[M],
+        mut focal_trainer: VecPolicyTrainer,
+        focal_idx: Int,
+        n_steps: Int = 24,
+        ppo_epochs: Int = 2,
+        pool_address: Int = 0,
+        base_seed: UInt64 = 9000,
+        randomize_seating: Bool = True,
+        snapshot_every_batches: Int = 0,
+    ) -> GymTrainMetrics:
+        """Multi-env vectorized neural self-play across all `venv.num_envs()` arenas in parallel
+        via `VecMultiAgentEnv.step_joint_batch` + `JobPool`, with per-env Elo matchmaking,
+        per-episode Elo updates, and vectorized PPO update."""
+        var n_pol = len(self.policies)
+        var n_envs = venv.num_envs()
+        if n_pol < 2 or focal_idx < 0 or focal_idx >= n_pol or n_envs <= 0:
+            return GymTrainMetrics(0, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+
+        var obs_dim = focal_trainer.trainer.obs_dim
+        var act_dim = focal_trainer.trainer.act_dim
+        var hid_dim = focal_trainer.trainer.hid_dim
+        var steps = max(1, n_steps)
+        var na = venv.n_agents
+        var opp_indices = List[Int](capacity=n_envs)
+        var focal_seats = List[Int](capacity=n_envs)
+        for ei in range(n_envs):
+            var pair = self.league.select_matchmaking_pair(focal_idx)
+            opp_indices.append(pair[1] if pair[0] == focal_idx else pair[0])
+            focal_seats.append((ei % 2) if randomize_seating else 0)
+
+        var batch = venv.reset_all(base_seed)
+        var obs_buf = List[Float32](capacity=steps * n_envs * obs_dim)
+        var mask_buf = List[List[Bool]](capacity=steps * n_envs)
+        var act_buf = List[Int](capacity=steps * n_envs)
+        var old_lp_buf = List[Float32](capacity=steps * n_envs)
+        var rew_buf = List[Float32](capacity=steps * n_envs)
+        var val_buf = List[Float32](capacity=steps * n_envs)
+        var done_buf = List[Bool](capacity=steps * n_envs)
+
+        var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
+        var logits = List[Float32](length=act_dim, fill=Float32(0.0))
+        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
+        var v_out = List[Float32](length=1, fill=Float32(0.0))
+        var x_tmp = List[Float32](length=obs_dim, fill=Float32(0.0))
+        var opp_obs = List[Float32](length=obs_dim, fill=Float32(0.0))
+        var joint_acts = List[Int](length=n_envs * na, fill=0)
+
+        for t in range(steps):
+            for ei in range(n_envs):
+                var f_seat = focal_seats[ei]
+                var o_seat = 1 - f_seat
+                var f_slot = ei * na + f_seat
+                var o_slot = ei * na + o_seat
+                var f_ob = f_slot * venv.obs_dim
+                var o_ob = o_slot * venv.obs_dim
+                for d in range(obs_dim):
+                    var fv = batch.obs[f_ob + d] if d < venv.obs_dim else Float32(0.0)
+                    x_tmp[d] = fv
+                    obs_buf.append(fv)
+                    opp_obs[d] = batch.obs[o_ob + d] if d < venv.obs_dim else Float32(0.0)
+                var mf = batch.masks[f_slot].copy()
+                var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+                focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, logits)
+                _masked_softmax_probs(logits, mf, act_dim, probs)
+                var af = _sample_categorical(probs, act_dim, focal_trainer.trainer.rng_state)
+                var lpf = log(max(Float32(1.0e-8), probs[af]))
+                focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                var opp_res = self.policies[opp_indices[ei]].select_action(
+                    opp_obs, batch.masks[o_slot], self.rng_state, deterministic=False
+                )
+                joint_acts[ei * na + f_seat] = af
+                joint_acts[ei * na + o_seat] = opp_res[0]
+                mask_buf.append(mf^)
+                act_buf.append(af)
+                old_lp_buf.append(lpf)
+                val_buf.append(v_out[0])
+
+            batch = venv.step_joint_batch(joint_acts, pool_address=pool_address, auto_reset=True)
+            for ei in range(n_envs):
+                var f_seat = focal_seats[ei]
+                var o_seat = 1 - f_seat
+                rew_buf.append(batch.rewards[ei * na + f_seat])
+                var is_done = batch.dones[ei] or (t == steps - 1)
+                done_buf.append(is_done)
+                if batch.dones[ei]:
+                    var sc_f = 0.5
+                    if batch.winners[ei] == f_seat:
+                        sc_f = 1.0
+                    elif batch.winners[ei] == o_seat:
+                        sc_f = 0.0
+                    self.league.record_match(focal_idx, opp_indices[ei], sc_f)
+                    var pair = self.league.select_matchmaking_pair(focal_idx)
+                    opp_indices[ei] = pair[1] if pair[0] == focal_idx else pair[0]
+                    if randomize_seating:
+                        focal_seats[ei] = 1 - focal_seats[ei]
+
+        var metrics = focal_trainer._ppo_update_discrete(
+            obs_buf, mask_buf, act_buf, old_lp_buf, rew_buf, val_buf, done_buf, steps, n_envs, ppo_epochs
+        )
+        self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
+        if snapshot_every_batches > 0:
+            var snap_name = self.policies[focal_idx].name + "_vec_snap_" + String(len(self.policies))
+            _ = self.snapshot_from_trainer(snap_name, focal_trainer, initial_elo=1200.0)
         return metrics
 

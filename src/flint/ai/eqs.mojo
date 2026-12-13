@@ -14,6 +14,7 @@ from std.collections import Dict, List
 from std.math import floor, sqrt, min, max, isfinite
 from flint.core.math import Vec3
 from flint.core.detmath import det_sin, det_cos, PI
+from flint.ecs.world import Entity, World
 from flint.physics.filter import CollisionFilter, CAT_ALL
 from flint.physics.world import PhysicsWorld
 from flint.nav.navmesh import NavMesh
@@ -452,6 +453,7 @@ struct CoverMap(Copyable, Movable):
 
 struct _PendingEqsJob(Copyable, Movable):
     var handle: Int
+    var requester_entity_bits: UInt64  # 0 = unbound/system query; nonzero = auto-reaped on entity despawn
     var query: EnvQuery
     var items: List[EqsItem]
     var test_order: List[Int]   # cost-ordered: cheap geometric tests first, LOS/Path last
@@ -461,8 +463,9 @@ struct _PendingEqsJob(Copyable, Movable):
     var status: Int
     var best_index: Int
 
-    def __init__(out self, handle: Int, var query: EnvQuery, var items: List[EqsItem]):
+    def __init__(out self, handle: Int, var query: EnvQuery, var items: List[EqsItem], requester_entity_bits: UInt64 = 0):
         self.handle = handle
+        self.requester_entity_bits = requester_entity_bits
         self.query = query^
         self.items = items^
         self.test_order = List[Int]()
@@ -487,13 +490,16 @@ struct _PendingEqsJob(Copyable, Movable):
 
 
 struct EnvQueryManager(Copyable, Movable):
-    """Time-sliced, frame-budgeted EQS job executor enforcing `max_ops_per_frame` and
-    cost-ordered early filtering (geometric tests before physics LOS & NavMesh path queries)."""
+    """Time-sliced, globally frame-budgeted EQS job executor enforcing `max_ops_per_frame`
+    across all active queries with round-robin fairness, cost-ordered early filtering, and
+    automatic reaping of queries whose requester entity was despawned."""
     var jobs: List[_PendingEqsJob]
     var next_handle: Int
     var max_ops_per_frame: Int
     var ops_this_frame: Int
     var completed_queries: Int
+    var reaped_queries: Int
+    var round_robin_cursor: Int
 
     def __init__(out self, max_ops_per_frame: Int = 24):
         self.jobs = List[_PendingEqsJob]()
@@ -501,16 +507,54 @@ struct EnvQueryManager(Copyable, Movable):
         self.max_ops_per_frame = max(1, max_ops_per_frame)
         self.ops_this_frame = 0
         self.completed_queries = 0
+        self.reaped_queries = 0
+        self.round_robin_cursor = 0
 
-    def submit(mut self, query: EnvQuery, nav: NavMesh) -> Int:
+    def active_count(self) -> Int:
+        var n = 0
+        for i in range(len(self.jobs)):
+            if self.jobs[i].status == EQS_STATUS_RUNNING:
+                n += 1
+        return n
+
+    def pending_count(self) -> Int:
+        return len(self.jobs)
+
+    def begin_frame(mut self):
+        """Resets the global per-frame op counter so multiple calls share `max_ops_per_frame`."""
+        self.ops_this_frame = 0
+
+    def submit(mut self, query: EnvQuery, nav: NavMesh, requester_entity_bits: UInt64 = 0) -> Int:
         var items = query.generate(nav)
         var handle = self.next_handle
         self.next_handle += 1
-        var job = _PendingEqsJob(handle, query.copy(), items^)
+        var job = _PendingEqsJob(handle, query.copy(), items^, requester_entity_bits)
         if job.status == EQS_STATUS_DONE:
             self.completed_queries += 1
         self.jobs.append(job^)
         return handle
+
+    def submit_for_entity(mut self, entity: Entity, query: EnvQuery, nav: NavMesh) -> Int:
+        """Submits an EQS query bound to `entity`; automatically reaped if `entity` despawns."""
+        return self.submit(query, nav, entity.to_bits())
+
+    def reap_despawned(mut self, ecs_world: World) -> Int:
+        """Reaps any active or completed queries whose bound requester entity was despawned."""
+        var reaped = 0
+        var i = len(self.jobs) - 1
+        while i >= 0:
+            var bits = self.jobs[i].requester_entity_bits
+            if bits != 0:
+                if not ecs_world.is_alive(Entity.from_bits(bits)):
+                    _ = self.jobs.pop(i)
+                    reaped += 1
+                    self.reaped_queries += 1
+            i -= 1
+        if len(self.jobs) > 0:
+            self.round_robin_cursor = self.round_robin_cursor % len(self.jobs)
+        else:
+            self.round_robin_cursor = 0
+        return reaped
 
     def status(self, handle: Int) -> Int:
         for i in range(len(self.jobs)):
@@ -518,95 +562,129 @@ struct EnvQueryManager(Copyable, Movable):
                 return self.jobs[i].status
         return EQS_STATUS_IDLE
 
-    def step_budgeted(mut self, nav: NavMesh, world: PhysicsWorld) -> Int:
-        """Advances pending EQS queries up to `self.max_ops_per_frame` item-test evaluations.
+    def step_budgeted_ecs(
+        mut self, ecs_world: World, nav: NavMesh, world: PhysicsWorld, reset_budget: Bool = True
+    ) -> Int:
+        """Reaps despawned-entity queries first, then steps active queries under `max_ops_per_frame`."""
+        _ = self.reap_despawned(ecs_world)
+        return self.step_budgeted(nav, world, reset_budget)
+
+    @staticmethod
+    def _finalize_test_for_job(mut job: _PendingEqsJob, ti: Int):
+        ref t = job.query.tests[ti]
+        var n_items = len(job.items)
+        if not t.filter_only:
+            var lo = Float32(1.0e30)
+            var hi = Float32(-1.0e30)
+            for k in range(n_items):
+                if job.items[k].valid:
+                    if job.raw_vals[k] < lo: lo = job.raw_vals[k]
+                    if job.raw_vals[k] > hi: hi = job.raw_vals[k]
+            var span = hi - lo
+            for k in range(n_items):
+                if not job.items[k].valid:
+                    continue
+                var norm = (job.raw_vals[k] - lo) / span if span > Float32(1.0e-6) else Float32(0.5)
+                if not t.prefer_high:
+                    norm = Float32(1.0) - norm
+                job.items[k].score += norm * t.weight
+        job.cur_test += 1
+        job.cur_item = 0
+
+    def step_budgeted(mut self, nav: NavMesh, world: PhysicsWorld, reset_budget: Bool = True) -> Int:
+        """Advances pending EQS queries up to the global `self.max_ops_per_frame` budget across all
+        active queries using round-robin fair slicing so no single query starves peers.
         Returns number of queries completed this frame."""
-        self.ops_this_frame = 0
+        if reset_budget:
+            self.ops_this_frame = 0
+        if self.ops_this_frame >= self.max_ops_per_frame or len(self.jobs) == 0:
+            return 0
         var newly_done = 0
         var filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
+        var n_jobs = len(self.jobs)
+        var running_cnt = self.active_count()
+        if running_cnt == 0:
+            return 0
+        var remaining = self.max_ops_per_frame - self.ops_this_frame
+        var slice_per_job = max(1, remaining // running_cnt)
+        var start_idx = self.round_robin_cursor % n_jobs
 
-        for ji in range(len(self.jobs)):
+        # Pass 1: fair round-robin slice per running job; Pass 2: use any leftover frame budget
+        for pass_i in range(2):
             if self.ops_this_frame >= self.max_ops_per_frame:
                 break
-            ref job = self.jobs[ji]
-            if job.status != EQS_STATUS_RUNNING:
-                continue
-            var n_items = len(job.items)
-            while job.cur_test < len(job.test_order) and self.ops_this_frame < self.max_ops_per_frame:
-                var ti = job.test_order[job.cur_test]
-                ref t = job.query.tests[ti]
-                while job.cur_item < n_items and self.ops_this_frame < self.max_ops_per_frame:
-                    var ii = job.cur_item
-                    job.cur_item += 1
-                    if not job.items[ii].valid:
-                        continue
-                    self.ops_this_frame += 1
-                    var val = Float32(0.0)
-                    var pass_filter = True
-                    if t.kind == EQS_TEST_DISTANCE:
-                        val = (job.items[ii].pos - t.ref_point).length()
-                    elif t.kind == EQS_TEST_DOT:
-                        var dv = job.items[ii].pos - t.ref_point
-                        var l = dv.length()
-                        val = (dv * (Float32(1.0) / l)).dot(t.direction) if l > Float32(1.0e-5) else Float32(0.0)
-                    elif t.kind == EQS_TEST_LOS:
-                        var eye = t.ref_point + Vec3(0.0, t.eye_height, 0.0)
-                        var target = job.items[ii].pos + Vec3(0.0, t.eye_height, 0.0)
-                        var dv = target - eye
-                        var dist = dv.length()
-                        var visible = True
-                        if dist > Float32(1.0e-3):
-                            var hit = world.raycast(eye, dv * (Float32(1.0) / dist), dist, filt)
-                            visible = not hit.hit or hit.distance >= dist - Float32(0.05)
-                        val = Float32(1.0) if visible else Float32(0.0)
-                        pass_filter = (visible == t.want_visible)
-                    elif t.kind == EQS_TEST_PATH_LENGTH:
-                        var path = nav.find_path(t.ref_point, job.items[ii].pos)
-                        if not path.found:
-                            pass_filter = False
-                            val = Float32(1.0e6)
-                        else:
-                            val = path.total_length
-                    elif t.kind == EQS_TEST_CUSTOM:
-                        if t.custom_slot >= 0 and t.custom_slot < len(job.query.custom_scores):
-                            ref cs = job.query.custom_scores[t.custom_slot]
-                            val = cs[ii] if ii < len(cs) else Float32(0.0)
+            for off in range(n_jobs):
+                if self.ops_this_frame >= self.max_ops_per_frame:
+                    break
+                var ji = (start_idx + off) % n_jobs
+                ref job = self.jobs[ji]
+                if job.status != EQS_STATUS_RUNNING:
+                    continue
+                var n_items = len(job.items)
+                var job_cap = (
+                    min(self.max_ops_per_frame, self.ops_this_frame + slice_per_job)
+                    if pass_i == 0
+                    else self.max_ops_per_frame
+                )
+                while job.cur_test < len(job.test_order) and self.ops_this_frame < job_cap:
+                    var ti = job.test_order[job.cur_test]
+                    ref t = job.query.tests[ti]
+                    while job.cur_item < n_items and self.ops_this_frame < job_cap:
+                        var ii = job.cur_item
+                        job.cur_item += 1
+                        if not job.items[ii].valid:
+                            continue
+                        self.ops_this_frame += 1
+                        var val = Float32(0.0)
+                        var pass_filter = True
+                        if t.kind == EQS_TEST_DISTANCE:
+                            val = (job.items[ii].pos - t.ref_point).length()
+                        elif t.kind == EQS_TEST_DOT:
+                            var dv = job.items[ii].pos - t.ref_point
+                            var l = dv.length()
+                            val = (dv * (Float32(1.0) / l)).dot(t.direction) if l > Float32(1.0e-5) else Float32(0.0)
+                        elif t.kind == EQS_TEST_LOS:
+                            var eye = t.ref_point + Vec3(0.0, t.eye_height, 0.0)
+                            var target = job.items[ii].pos + Vec3(0.0, t.eye_height, 0.0)
+                            var dv = target - eye
+                            var dist = dv.length()
+                            var visible = True
+                            if dist > Float32(1.0e-3):
+                                var hit = world.raycast(eye, dv * (Float32(1.0) / dist), dist, filt)
+                                visible = not hit.hit or hit.distance >= dist - Float32(0.05)
+                            val = Float32(1.0) if visible else Float32(0.0)
+                            pass_filter = (visible == t.want_visible)
+                        elif t.kind == EQS_TEST_PATH_LENGTH:
+                            var path = nav.find_path(t.ref_point, job.items[ii].pos)
+                            if not path.found:
+                                pass_filter = False
+                                val = Float32(1.0e6)
+                            else:
+                                val = path.total_length
+                        elif t.kind == EQS_TEST_CUSTOM:
+                            if t.custom_slot >= 0 and t.custom_slot < len(job.query.custom_scores):
+                                ref cs = job.query.custom_scores[t.custom_slot]
+                                val = cs[ii] if ii < len(cs) else Float32(0.0)
 
-                    if t.filter_only and not pass_filter:
-                        job.items[ii].valid = False
-                    job.raw_vals[ii] = val
+                        if t.filter_only and not pass_filter:
+                            job.items[ii].valid = False
+                        job.raw_vals[ii] = val
 
-                if job.cur_item >= n_items:
-                    # Finalize normalization & accumulate weighted score for completed test
-                    if not t.filter_only:
-                        var lo = Float32(1.0e30)
-                        var hi = Float32(-1.0e30)
-                        for k in range(n_items):
-                            if job.items[k].valid:
-                                if job.raw_vals[k] < lo: lo = job.raw_vals[k]
-                                if job.raw_vals[k] > hi: hi = job.raw_vals[k]
-                        var span = hi - lo
-                        for k in range(n_items):
-                            if not job.items[k].valid:
-                                continue
-                            var norm = (job.raw_vals[k] - lo) / span if span > Float32(1.0e-6) else Float32(0.5)
-                            if not t.prefer_high:
-                                norm = Float32(1.0) - norm
-                            job.items[k].score += norm * t.weight
-                    job.cur_test += 1
-                    job.cur_item = 0
+                    if job.cur_item >= n_items:
+                        Self._finalize_test_for_job(job, ti)
 
-            if job.cur_test >= len(job.test_order):
-                var best_i = -1
-                var best_s = Float32(-1.0e30)
-                for k in range(n_items):
-                    if job.items[k].valid and job.items[k].score > best_s:
-                        best_s = job.items[k].score
-                        best_i = k
-                job.best_index = best_i
-                job.status = EQS_STATUS_DONE
-                self.completed_queries += 1
-                newly_done += 1
+                if job.cur_test >= len(job.test_order):
+                    var best_i = -1
+                    var best_s = Float32(-1.0e30)
+                    for k in range(n_items):
+                        if job.items[k].valid and job.items[k].score > best_s:
+                            best_s = job.items[k].score
+                            best_i = k
+                    job.best_index = best_i
+                    job.status = EQS_STATUS_DONE
+                    self.completed_queries += 1
+                    newly_done += 1
+        self.round_robin_cursor = (start_idx + 1) % n_jobs
         return newly_done
 
     def cancel(mut self, handle: Int) -> Bool:

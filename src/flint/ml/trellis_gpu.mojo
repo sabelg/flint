@@ -17,9 +17,17 @@ from max.gpu.host import DeviceBuffer, DeviceContext
 from max.gpu.memory import AddressSpace
 from max.gpu.primitives.warp import shuffle_xor
 from std.utils import StaticTuple
-from flint.ml.gen3d_gpu_runtime import (
+from flint.ml.gen3d_gpu import (
+    Gen3dGpuRuntime,
+    _g3d_bias_half_kernel,
     _g3d_concat_cols_kernel,
     _g3d_cross_attn_kernel,
+    _g3d_dense_mma_f16_kernel,
+    _g3d_segment_attention_kernel,
+    _g3d_to_half_kernel,
+    _G3D_BM,
+    _G3D_BN,
+    _G3D_SEG_ROWS,
 )
 from flint.ml.gpu import TC_ACT_NONE, launch_tc_matmul_dev
 from flint.ml.pixal3d_decoder import _sparse_product
@@ -29,8 +37,6 @@ from flint.ml.tensor import Tensor
 comptime FP = Pointer[Float32, MutAnyOrigin]
 comptime IP = Pointer[Int32, MutAnyOrigin]
 comptime HP = Pointer[Float16, MutAnyOrigin]
-comptime _ROWS: Int = 64  # query rows (threads) per attention block
-comptime _KEYS: Int = 32  # keys per shared-memory tile
 comptime _EW: Int = 256
 comptime _LN: Int = 256
 
@@ -59,18 +65,6 @@ def _act(v: Float32, act: Int32) -> Float32:
 
 
 # ---------------------------------------------------------------- kernels
-
-
-def _to_half(src: FP, dst: HP, n: Int32):
-    var i = Int(global_idx.x)
-    if i < Int(n):
-        dst.unsafe_store(i, Float16(src.unsafe_load(i)))
-
-
-def _bias_half(y: FP, b: FP, n: Int32, cols: Int32):
-    var i = Int(global_idx.x)
-    if i < Int(n):
-        y.unsafe_store(i, half(y.unsafe_load(i) + b.unsafe_load(i % Int(cols))))
 
 
 def _unary(x: FP, n: Int32, act: Int32):
@@ -183,19 +177,6 @@ def _mean_children(src: FP, first: IP, child: IP, dst: FP, rows: Int32, cols: In
         dst.unsafe_store(i, half(s / Float32(b - a + 1)))
 
 
-def _concat(a: FP, b: FP, dst: FP, rows: Int32, ca: Int32, cb: Int32):
-    var i = Int(global_idx.x)
-    var w = Int(ca) + Int(cb)
-    if i < Int(rows) * w:
-        var r = i // w
-        var c = i % w
-        if c < Int(ca):
-            dst.unsafe_store(i, a.unsafe_load(r * Int(ca) + c))
-        else:
-            dst.unsafe_store(i, b.unsafe_load(r * Int(cb) + c - Int(ca)))
-
-
-
 comptime _GN_CHUNKS: Int = 256
 
 
@@ -269,146 +250,6 @@ def _dense32(x: FP, w: FP, b: FP, y: FP, rows: Int32, ci: Int32, co: Int32):
         for k in range(Int(ci)):
             acc += x.unsafe_load(r * Int(ci) + k) * w.unsafe_load(c * Int(ci) + k)
         y.unsafe_store(i, acc)
-
-
-def _segment_attention[DP: Int](
-    qsrc: FP, kvsrc: FP, dst: FP, seg: IP,
-    rows: Int32, heads: Int32, dim: Int32, q_stride: Int32, q_off: Int32,
-    kv_stride: Int32, k_off: Int32, v_off: Int32, scale: Float32, row_blocks: Int32,
-):
-    """softmax(scale q k^T) v, one query row per thread, keys limited to [seg[2r], seg[2r+1]);
-    output fp16-rounded, [rows, heads * dim]."""
-    var Ks = stack_allocation[_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
-    var Vs = stack_allocation[_KEYS * DP, Float32, address_space=AddressSpace.SHARED]()
-    var t = Int(thread_idx.x)
-    var blk = Int(block_idx.x)
-    var rb = blk % Int(row_blocks)
-    var h = blk // Int(row_blocks)
-    var dd = Int(dim)
-    var first = rb * _ROWS
-    var last = min(Int(rows), first + _ROWS) - 1
-    var r = first + t
-    var live = r < Int(rows)
-    # Every row of a block shares the staged tiles, so stage the union of their segments.
-    var lo = Int(seg.unsafe_load(2 * first))
-    var hi = Int(seg.unsafe_load(2 * last + 1))
-    var mine_lo = lo
-    var mine_hi = lo
-    var qv = SIMD[DType.float32, DP](0)
-    if live:
-        mine_lo = Int(seg.unsafe_load(2 * r))
-        mine_hi = Int(seg.unsafe_load(2 * r + 1))
-        var qb = r * Int(q_stride) + Int(q_off) + h * dd
-        for d in range(dd):
-            qv[d] = qsrc.unsafe_load(qb + d) * scale
-    var acc = SIMD[DType.float32, DP](0)
-    var mx: Float32 = -3.0e38
-    var den: Float32 = 0
-    var s0 = lo
-    while s0 < hi:
-        var e = t
-        while e < _KEYS * DP:
-            var j = e // DP
-            var d = e % DP
-            var kv: Float32 = 0
-            var vv: Float32 = 0
-            if s0 + j < hi and d < dd:
-                var base = (s0 + j) * Int(kv_stride) + h * dd + d
-                kv = kvsrc.unsafe_load(base + Int(k_off))
-                vv = kvsrc.unsafe_load(base + Int(v_off))
-            Ks[unsafe_offset=e] = kv
-            Vs[unsafe_offset=e] = vv
-            e += _ROWS
-        barrier()
-        if live:
-            var a = max(mine_lo, s0)
-            var b = min(mine_hi, s0 + _KEYS)
-            for key in range(a, b):
-                var j = key - s0
-                var kr = SIMD[DType.float32, DP](0)
-                var vr = SIMD[DType.float32, DP](0)
-                comptime for d in range(DP):
-                    kr[d] = Ks[unsafe_offset=j * DP + d]
-                    vr[d] = Vs[unsafe_offset=j * DP + d]
-                var sc = (qv * kr).reduce_add()
-                if sc > mx:
-                    var corr = exp(mx - sc)
-                    acc = acc * corr
-                    den = den * corr
-                    mx = sc
-                var p = exp(sc - mx)
-                den += p
-                acc += vr * p
-        barrier()
-        s0 += _KEYS
-    if live:
-        var ob = (r * Int(heads) + h) * dd
-        var inv = 1.0 / den if den > 0 else Float32(0)
-        for d in range(dd):
-            dst.unsafe_store(ob + d, half(acc[d] * inv))
-
-
-comptime _BM: Int = 64  # dense product tile rows
-comptime _BN: Int = 64  # dense product tile outputs
-comptime _BK: Int = 32  # inputs staged per step
-comptime _LDS: Int = _BK + 8  # padded shared row, in halves
-
-
-def _dense_mma(x: HP, w: HP, y: FP, rows: Int32, ci: Int32, co: Int32, col_blocks: Int32):
-    """float32 y = x @ w^T for fp16 x [rows, ci] and w [co, ci]: a 64 x 64 tile per block of
-    four warps (32 x 32 each), staged through shared memory 32 inputs at a time. Every output
-    accumulates the same m16n8k16 products in the same input order as `_sparse_product` with
-    one tap, so the results are bit-identical; only the memory traffic changes."""
-    var As = stack_allocation[_BM * _LDS, Float16, address_space=AddressSpace.SHARED]()
-    var Bs = stack_allocation[_BN * _LDS, Float16, address_space=AddressSpace.SHARED]()
-    var t = Int(thread_idx.x)
-    var lane = t % 32
-    var warp = t // 32
-    var group = lane // 4
-    var pair = (lane % 4) * 2
-    var r0 = (Int(block_idx.x) // Int(col_blocks)) * _BM
-    var c0 = (Int(block_idx.x) % Int(col_blocks)) * _BN
-    var wm = (warp // 2) * 32
-    var wn = (warp % 2) * 32
-    var acc = StaticTuple[SIMD[DType.float32, 4], 8](fill=0)
-    var k0 = 0
-    while k0 < Int(ci):
-        comptime for part in range(2):
-            var v = t + 128 * part
-            var r = v // 4
-            var k = (v % 4) * 8
-            var av = SIMD[DType.float16, 8](0)
-            var bv = SIMD[DType.float16, 8](0)
-            if r0 + r < Int(rows) and k0 + k < Int(ci):
-                av = x.unsafe_load[width=8, alignment=16]((r0 + r) * Int(ci) + k0 + k)
-            if c0 + r < Int(co) and k0 + k < Int(ci):
-                bv = w.unsafe_load[width=8, alignment=16]((c0 + r) * Int(ci) + k0 + k)
-            comptime for j in range(8):
-                As[unsafe_offset=r * _LDS + k + j] = av[j]
-                Bs[unsafe_offset=r * _LDS + k + j] = bv[j]
-        barrier()
-        comptime for kk in range(0, _BK, 16):
-            if k0 + kk < Int(ci):
-                var a = StaticTuple[SIMD[DType.float16, 8], 2](fill=0)
-                comptime for mt in range(2):
-                    comptime for j in range(8):
-                        a[mt][j] = As[unsafe_offset=(wm + mt * 16 + group + 8 * ((j // 2) % 2)) * _LDS + kk + pair + j % 2 + 8 * (j // 4)]
-                comptime for nt in range(4):
-                    var b = SIMD[DType.float16, 4](0)
-                    comptime for j in range(4):
-                        b[j] = Bs[unsafe_offset=(wn + nt * 8 + group) * _LDS + kk + pair + j % 2 + 8 * (j // 2)]
-                    comptime for mt in range(2):
-                        var prev = acc[mt * 4 + nt]
-                        mma(acc[mt * 4 + nt], a[mt], b, prev)
-        barrier()
-        k0 += _BK
-    comptime for mt in range(2):
-        comptime for nt in range(4):
-            comptime for j in range(4):
-                var r = r0 + wm + mt * 16 + group + 8 * (j // 2)
-                var c = c0 + wn + nt * 8 + pair + j % 2
-                if r < Int(rows) and c < Int(co):
-                    y.unsafe_store(r * Int(co) + c, acc[mt * 4 + nt][j])
 
 
 def _mma_attention[D: Int](
@@ -535,9 +376,11 @@ struct Rows(Movable):
 
 
 struct TrellisGpu(Movable):
-    """Resident fp16 weights, float32 vectors and index tables on one MAX device."""
+    """Resident fp16 weights, float32 vectors and index tables on one MAX device,
+    sharing `Gen3dGpuRuntime` and consolidated `flint.ml.gen3d_gpu` kernels."""
 
     var ctx: DeviceContext
+    var rt: Gen3dGpuRuntime
     var names: Dict[String, Int]
     var kernels: List[DeviceBuffer[DType.float16]]
     var kernel_bias: List[Int]
@@ -549,10 +392,11 @@ struct TrellisGpu(Movable):
     var scratch_size: Int
     var keep: List[DeviceBuffer[DType.float32]]
     var tensor_core_attention: Bool  # `full_attention` on fp16 tensor cores (head size 80)
-    var tiled_products: Bool  # dense products through `_dense_mma` (bit-identical, faster)
+    var tiled_products: Bool  # dense products through `_g3d_dense_mma_f16_kernel` (bit-identical, faster)
 
     def __init__(out self) raises:
         self.ctx = DeviceContext()
+        self.rt = Gen3dGpuRuntime.from_context(self.ctx, use_tensor_cores=True)
         self.names = Dict[String, Int]()
         self.kernels = List[DeviceBuffer[DType.float16]]()
         self.kernel_bias = List[Int]()
@@ -738,11 +582,13 @@ struct TrellisGpu(Movable):
             self.scratch = self.ctx.enqueue_create_buffer[DType.float16](self.scratch_size)
         var n = rows * ci
         var sp = HP(unsafe_from_address=Int(self.scratch.unsafe_ptr()))
-        self.ctx.enqueue_function[_to_half](_fp(x.address()), sp, Int32(n), grid_dim=(n + _EW - 1) // _EW, block_dim=_EW)
+        self.ctx.enqueue_function[_g3d_to_half_kernel](
+            _fp(x.address()), sp, Int32(n), grid_dim=(n + _EW - 1) // _EW, block_dim=_EW
+        )
         var y = self.empty(outs, co)
         if taps == 1 and self.tiled_products:
-            var col_blocks = (co + _BN - 1) // _BN
-            self.ctx.enqueue_function[_dense_mma](
+            var col_blocks = (co + _G3D_BN - 1) // _G3D_BN
+            self.ctx.enqueue_function[_g3d_dense_mma_f16_kernel](
                 sp,
                 HP(unsafe_from_address=Int(self.kernels[id].unsafe_ptr())),
                 _fp(y.address()),
@@ -750,7 +596,7 @@ struct TrellisGpu(Movable):
                 Int32(ci),
                 Int32(co),
                 Int32(col_blocks),
-                grid_dim=((outs + _BM - 1) // _BM) * col_blocks,
+                grid_dim=((outs + _G3D_BM - 1) // _G3D_BM) * col_blocks,
                 block_dim=128,
             )
         else:
@@ -771,7 +617,7 @@ struct TrellisGpu(Movable):
                 block_dim=128,
             )
         var m = outs * co
-        self.ctx.enqueue_function[_bias_half](
+        self.ctx.enqueue_function[_g3d_bias_half_kernel](
             _fp(y.address()), self._vp(self.kernel_bias[id]), Int32(m), Int32(co),
             grid_dim=(m + _EW - 1) // _EW, block_dim=_EW,
         )
@@ -953,21 +799,21 @@ struct TrellisGpu(Movable):
         if dim > 128:
             raise Error("Head size over 128")
         var out = self.empty(q.rows, heads * dim)
-        var row_blocks = (q.rows + _ROWS - 1) // _ROWS
+        var row_blocks = (q.rows + _G3D_SEG_ROWS - 1) // _G3D_SEG_ROWS
         var scale = Float32(1) / sqrt(Float32(dim))
         if dim <= 64:
-            self.ctx.enqueue_function[_segment_attention[64]](
+            self.ctx.enqueue_function[_g3d_segment_attention_kernel[64]](
                 _fp(q.address()), _fp(kv.address()), _fp(out.address()), self._tp(segments),
                 Int32(q.rows), Int32(heads), Int32(dim), Int32(q.cols), Int32(q_off),
-                Int32(kv.cols), Int32(k_off), Int32(v_off), scale, Int32(row_blocks),
-                grid_dim=row_blocks * heads, block_dim=_ROWS,
+                Int32(kv.cols), Int32(k_off), Int32(v_off), scale, Int32(row_blocks), Int32(1),
+                grid_dim=row_blocks * heads, block_dim=_G3D_SEG_ROWS,
             )
         else:
-            self.ctx.enqueue_function[_segment_attention[128]](
+            self.ctx.enqueue_function[_g3d_segment_attention_kernel[128]](
                 _fp(q.address()), _fp(kv.address()), _fp(out.address()), self._tp(segments),
                 Int32(q.rows), Int32(heads), Int32(dim), Int32(q.cols), Int32(q_off),
-                Int32(kv.cols), Int32(k_off), Int32(v_off), scale, Int32(row_blocks),
-                grid_dim=row_blocks * heads, block_dim=_ROWS,
+                Int32(kv.cols), Int32(k_off), Int32(v_off), scale, Int32(row_blocks), Int32(1),
+                grid_dim=row_blocks * heads, block_dim=_G3D_SEG_ROWS,
             )
         return out^
 

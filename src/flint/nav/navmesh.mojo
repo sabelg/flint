@@ -336,6 +336,29 @@ struct NavObstacle(Copyable, ImplicitlyCopyable, Movable):
     def cylinder(id: Int, pos: Vec3, radius: Float32, half_height: Float32) -> Self:
         return Self(id, OBSTACLE_CYLINDER, pos, Quat(), Vec3(radius, half_height, radius), radius, half_height, True)
 
+    def world_aabb(self, pad: Float32 = 0.0) -> Tuple[Vec3, Vec3]:
+        var r = max(self.radius, self.half_extents.length()) + pad
+        var hy = max(self.half_height, self.half_extents.y) + pad
+        return (
+            Vec3(self.pos.x - r, self.pos.y - hy, self.pos.z - r),
+            Vec3(self.pos.x + r, self.pos.y + hy, self.pos.z + r),
+        )
+
+    def overlaps_point(self, p: Vec3, pad: Float32 = 0.0) -> Bool:
+        if not self.active:
+            return False
+        if self.shape == OBSTACLE_CYLINDER:
+            var dx = p.x - self.pos.x
+            var dz = p.z - self.pos.z
+            var r = self.radius + pad
+            return (dx * dx + dz * dz) <= r * r and abs(p.y - self.pos.y) <= self.half_height + pad
+        var local_p = self.rot.normalized().conjugate().rotate(p - self.pos)
+        return (
+            abs(local_p.x) <= self.half_extents.x + pad
+            and abs(local_p.y) <= self.half_extents.y + pad
+            and abs(local_p.z) <= self.half_extents.z + pad
+        )
+
 
 @fieldwise_init
 struct OffMeshLink(Copyable, ImplicitlyCopyable, Movable):
@@ -743,6 +766,23 @@ struct NavConvexVolume(Copyable, Movable):
         v.append(Vec3(hi.x, lo.y, hi.z))
         v.append(Vec3(lo.x, lo.y, hi.z))
         return NavConvexVolume(v, lo.y, hi.y, area)
+
+    def world_aabb(self) -> Tuple[Vec3, Vec3]:
+        if len(self.verts) == 0:
+            return (Vec3(), Vec3())
+        var minx = self.verts[0].x
+        var maxx = self.verts[0].x
+        var minz = self.verts[0].z
+        var maxz = self.verts[0].z
+        for i in range(1, len(self.verts)):
+            minx = min(minx, self.verts[i].x)
+            maxx = max(maxx, self.verts[i].x)
+            minz = min(minz, self.verts[i].z)
+            maxz = max(maxz, self.verts[i].z)
+        return (Vec3(minx, self.hmin, minz), Vec3(maxx, self.hmax, maxz))
+
+    def contains_point(self, p: Vec3) -> Bool:
+        return p.y >= self.hmin and p.y <= self.hmax and self.contains_xz(p.x, p.z)
 
     def contains_xz(self, x: Float32, z: Float32) -> Bool:
         var n = len(self.verts)
@@ -2298,13 +2338,86 @@ struct NavMesh(Copyable, Movable):
                         self.chf.spans[s].area = vol.area
         return (ix0, ix1, iz0, iz1)
 
+    def _sparse_slots_for_aabb(self, lo: Vec3, hi: Vec3) -> List[Int]:
+        """Returns existing sparse tile slots overlapping world XZ AABB `[lo, hi]`."""
+        var out = List[Int]()
+        if not self.sparse_tile_mode or len(self.sparse_tile_map) == 0 or self.sparse_tile_world_size <= Float32(1.0e-5):
+            return out^
+        var inv_tw64 = 1.0 / Float64(self.sparse_tile_world_size)
+        var tx0 = Int(floor(Float64(lo.x) * inv_tw64))
+        var tx1 = Int(floor(Float64(hi.x) * inv_tw64))
+        var tz0 = Int(floor(Float64(lo.z) * inv_tw64))
+        var tz1 = Int(floor(Float64(hi.z) * inv_tw64))
+        for tz in range(tz0, tz1 + 1):
+            for tx in range(tx0, tx1 + 1):
+                var slot = self.find_sparse_tile(tx, tz)
+                if slot >= 0 and slot < len(self.tiles):
+                    out.append(slot)
+        return out^
+
+    def _carve_sparse_poly_area(self, pid: Int) -> UInt8:
+        """Evaluates effective polygon area from `area_volumes` and active `obstacles` in sparse mode."""
+        ref p = self.polys[pid]
+        var eff_area = NAV_AREA_WALKABLE
+        for vi in range(len(self.area_volumes)):
+            ref vol = self.area_volumes[vi]
+            if vol.contains_point(p.center):
+                eff_area = vol.area
+        var pad = max(Float32(0.0), self.cfg.walkable_radius * Float32(0.5))
+        for oi in range(len(self.obstacles)):
+            ref obs = self.obstacles[oi]
+            if not obs.active:
+                continue
+            if obs.overlaps_point(p.center, pad):
+                return NAV_AREA_NULL
+            var inside_verts = 0
+            for vi in range(len(p.verts)):
+                if obs.overlaps_point(p.verts[vi], Float32(0.0)):
+                    inside_verts += 1
+            if len(p.verts) > 0 and inside_verts * 2 >= len(p.verts):
+                return NAV_AREA_NULL
+        return eff_area
+
+    def _carve_sparse_slots(mut self, slots: List[Int]) -> Int:
+        """Applies `area_volumes` and active `obstacles` ONLY to polygons in `slots` (sparse O(delta))."""
+        var touched = 0
+        for si in range(len(slots)):
+            var slot = slots[si]
+            if slot < 0 or slot >= len(self.tiles):
+                continue
+            var n_p = len(self.tiles[slot].poly_ids)
+            for k in range(n_p):
+                var pid = self.tiles[slot].poly_ids[k]
+                if pid < 0 or pid >= len(self.polys):
+                    continue
+                var new_area = self._carve_sparse_poly_area(pid)
+                if self.polys[pid].area != new_area:
+                    self.polys[pid].area = new_area
+                    touched += 1
+        if len(slots) > 0:
+            self.epoch += 1
+        return touched
+
+    def carve_sparse_all(mut self) -> Int:
+        """Re-applies all active `area_volumes` and `obstacles` across all loaded sparse tiles."""
+        if not self.sparse_tile_mode:
+            return 0
+        var slots = List[Int](capacity=len(self.tiles))
+        for s in range(len(self.tiles)):
+            slots.append(s)
+        return self._carve_sparse_slots(slots)
+
     def mark_area(mut self, var vol: NavConvexVolume) -> Int:
-        """Marks a convex area volume (Recast `rcMarkConvexPolyArea`) and incrementally rebuilds the
-        touched tiles so new polygons carry `vol.area`. Marking is cumulative (later volumes win);
-        `area == NAV_AREA_NULL` permanently removes the walkable surface. Returns the volume index."""
+        """Marks a convex area volume (Recast `rcMarkConvexPolyArea`) and incrementally updates
+        ONLY the touched tiles (both voxel CHF mode and `sparse_tile_mode`). Returns the volume index."""
+        var ab = vol.world_aabb()
         var b = self._apply_volume_to_spans(vol)
         var idx = len(self.area_volumes)
         self.area_volumes.append(vol^)
+        if self.sparse_tile_mode:
+            var slots = self._sparse_slots_for_aabb(ab[0], ab[1])
+            _ = self._carve_sparse_slots(slots)
+            return idx
         if b[0] > b[1] or len(self.tiles) == 0:
             return idx
         var mask = List[Bool](length=len(self.tiles), fill=False)
@@ -2544,6 +2657,12 @@ struct NavMesh(Copyable, Movable):
     def add_obstacle(mut self, obs: NavObstacle) -> Int:
         var idx = len(self.obstacles)
         self.obstacles.append(obs)
+        if self.sparse_tile_mode:
+            if obs.active:
+                var ab = obs.world_aabb(self.cfg.walkable_radius)
+                var slots = self._sparse_slots_for_aabb(ab[0], ab[1])
+                _ = self._carve_sparse_slots(slots)
+            return idx
         if len(self.tiles) > 0 and obs.active:
             var mask = List[Bool](length=len(self.tiles), fill=False)
             self._mark_obs_tiles(obs, mask)
@@ -2551,6 +2670,27 @@ struct NavMesh(Copyable, Movable):
         return idx
 
     def update_obstacle(mut self, obs: NavObstacle):
+        if self.sparse_tile_mode:
+            var slots = List[Int]()
+            var found = False
+            for i in range(len(self.obstacles)):
+                if self.obstacles[i].id == obs.id:
+                    var old_ab = self.obstacles[i].world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(old_ab[0], old_ab[1]):
+                        slots.append(s)
+                    self.obstacles[i] = obs
+                    var new_ab = obs.world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(new_ab[0], new_ab[1]):
+                        slots.append(s)
+                    found = True
+            if not found:
+                self.obstacles.append(obs)
+                if obs.active:
+                    var ab = obs.world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(ab[0], ab[1]):
+                        slots.append(s)
+            _ = self._carve_sparse_slots(slots)
+            return
         var mask = List[Bool](length=len(self.tiles), fill=False)
         var found = False
         for i in range(len(self.obstacles)):
@@ -2569,6 +2709,16 @@ struct NavMesh(Copyable, Movable):
             self._rebuild_dirty_tiles(mask)
 
     def set_obstacle_active(mut self, obs_id: Int, active: Bool):
+        if self.sparse_tile_mode:
+            var slots = List[Int]()
+            for i in range(len(self.obstacles)):
+                if self.obstacles[i].id == obs_id and self.obstacles[i].active != active:
+                    self.obstacles[i].active = active
+                    var ab = self.obstacles[i].world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(ab[0], ab[1]):
+                        slots.append(s)
+            _ = self._carve_sparse_slots(slots)
+            return
         var mask = List[Bool](length=len(self.tiles), fill=False)
         for i in range(len(self.obstacles)):
             if self.obstacles[i].id == obs_id:
@@ -2580,6 +2730,19 @@ struct NavMesh(Copyable, Movable):
             self._rebuild_dirty_tiles(mask)
 
     def remove_obstacle(mut self, obs_id: Int):
+        if self.sparse_tile_mode:
+            var slots = List[Int]()
+            var kept = List[NavObstacle](capacity=len(self.obstacles))
+            for i in range(len(self.obstacles)):
+                if self.obstacles[i].id == obs_id:
+                    var ab = self.obstacles[i].world_aabb(self.cfg.walkable_radius)
+                    for s in self._sparse_slots_for_aabb(ab[0], ab[1]):
+                        slots.append(s)
+                else:
+                    kept.append(self.obstacles[i])
+            self.obstacles = kept^
+            _ = self._carve_sparse_slots(slots)
+            return
         var mask = List[Bool](length=len(self.tiles), fill=False)
         var kept = List[NavObstacle](capacity=len(self.obstacles))
         for i in range(len(self.obstacles)):
@@ -2593,7 +2756,10 @@ struct NavMesh(Copyable, Movable):
             self._rebuild_dirty_tiles(mask)
 
     def carve_obstacles(mut self):
-        """Re-carves all tiles touched by obstacles (or all tiles if resetting)."""
+        """Re-carves all tiles touched by obstacles (both voxel CHF and `sparse_tile_mode`)."""
+        if self.sparse_tile_mode:
+            _ = self.carve_sparse_all()
+            return
         if len(self.tiles) == 0:
             return
         var mask = List[Bool](length=len(self.tiles), fill=True)
@@ -2634,6 +2800,8 @@ struct NavMesh(Copyable, Movable):
                 for k in range(len(c_pids)):
                     var pid = c_pids[k]
                     if pid < 0 or pid >= len(self.polys):
+                        continue
+                    if self.polys[pid].area == NAV_AREA_NULL:
                         continue
                     if use_filter and not self.poly_passes(pid, filter):
                         continue

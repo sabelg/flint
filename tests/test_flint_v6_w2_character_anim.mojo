@@ -56,6 +56,7 @@ from flint.anim.flrig import (
 )
 from flint.anim.geodesic_rig import (
     CONSTRAINT_DISTANCE,
+    CONSTRAINT_HINGE_LIMIT,
     RigBoneSegment,
     WindingBvh,
     bind_mesh_geodesic_voxel,
@@ -99,6 +100,7 @@ from flint.anim.mocap_types import (
     SOMA77_HIPS,
     soma77_skeleton,
 )
+from flint.anim.mm_database import MmDatabase
 from flint.anim.motion_matching import (
     MM_BACKEND_MM_DB,
     MotionDatabase,
@@ -115,6 +117,7 @@ from flint.anim.plugin import (
     FullBodyIkComponent,
     PhysicalAnimComponent,
     PostIkDeformationComponent,
+    RigComponent,
     SkeletonComponent,
     TwoHandGripComponent,
     register_anim_codecs,
@@ -160,7 +163,19 @@ from flint.scene.sequencer import (
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance
 from flint.anim.rig_pipe import eval_rig_pipe_with_mesh
-from flint.anim.skinning import SKIN_COR, SKIN_MAX_INFLUENCES, compute_cor_n, skin_mesh_n
+from flint.anim.skinning import (
+    SKIN_COR,
+    SKIN_LBS,
+    SKIN_MAX_INFLUENCES,
+    bind_manifest_rbf_drivers,
+    compute_cor,
+    compute_cor_n,
+    evaluate_manifest_rbf_drivers,
+    skin_mesh_n,
+    skin_mesh_with_rbf,
+    skin_mesh_with_tangents,
+)
+from flint.assets.manifest import ManifestRbfCenter, ManifestRbfDriver
 from flint.anim.soma_retarget import retarget_soma_unified
 from flint.assets.model import (
     NativeAnimation,
@@ -1720,6 +1735,206 @@ def test_v10_cutover_physical_anim_ragdoll_spring_heaps() raises:
     _ = SpringBones
 
 
+def test_v11_cutover_unified_mm_flrig_skinning() raises:
+    print("  [9/9] v11-D Cutover: Single-Path Unified MmDatabase.search_unified (#048), FlRig Twist Writeback (#046) & 8-Weight CoR/MorphTangents/RBF (#052)...")
+
+    # 1. #048: Single-Path Unified Motion Matching (MotionDatabase delegates storage & SIMD8 search to MmDatabase)
+    var db = MotionDatabase()
+    for f in range(128):
+        var feat = MotionFeature()
+        var phase = Float32(f) * Float32(0.08)
+        feat.traj_pos_200 = Vec3(sin(phase) * Float32(0.4), Float32(0.0), Float32(f) * Float32(0.05))
+        feat.traj_pos_400 = Vec3(sin(phase) * Float32(0.8), Float32(0.0), Float32(f) * Float32(0.10))
+        feat.traj_pos_800 = Vec3(sin(phase) * Float32(1.2), Float32(0.0), Float32(f) * Float32(0.15))
+        feat.traj_facing_200 = Float32(0.0)
+        feat.traj_facing_400 = Float32(0.0)
+        feat.traj_facing_800 = Float32(0.0)
+        feat.left_foot_pos = Vec3(Float32(-0.12), Float32(0.05), sin(phase) * Float32(0.25))
+        feat.right_foot_pos = Vec3(Float32(0.12), Float32(0.05), -sin(phase) * Float32(0.25))
+        feat.hip_vel = Vec3(Float32(0.0), Float32(0.0), Float32(2.5))
+        feat.stance_tag = 0 if f < 64 else 1
+        db.add_frame(0 if f < 64 else 1, f % 64, Float32(f % 64) / Float32(60.0), feat)
+    db.finalize_and_normalize()
+
+    # Verify unified SoA storage lives strictly inside db.mm_db (33-ch) and chunk counts match
+    assert_true(db.mm_db.padded_count >= 128)
+    assert_equal(len(db.mm_db.soa_features), db.mm_db.padded_count * 33)
+    assert_equal(db.chunk_count(), db.mm_db.lr_chunk_count())
+    assert_true(db.chunk_count() >= 2)
+
+    # Exact parity against brute force + positive AABB chunk pruning
+    var query_f = db.frames[91].feature.copy()
+    var match_res = db.find_best_match(query_f)
+    assert_equal(match_res[0], 1)  # clip 1
+    assert_true(abs(match_res[1] - Float32(91 % 64) / Float32(60.0)) < Float32(1.0e-4))
+    assert_true(match_res[2] < Float32(1.0e-4))
+    var qi_res = db.query_inertial(query_f, -1, Float32(-10.0), Float32(0.0), Float32(0.0))
+    assert_equal(qi_res[0], 91)
+    var pruned = db.count_pruned_chunks(query_f)
+    assert_true(pruned >= 1, "Unified MmDatabase 64-frame AABB bounds must prune distant chunks")
+
+    # Verify 27-ch LMM MmDatabase also routes through unified search_unified
+    var db27 = MmDatabase()
+    db27.nfeatures = 27
+    db27.nframes = 96
+    db27.features = List[Float32](length=96 * 27, fill=Float32(0.0))
+    db27.features_offset = List[Float32](length=27, fill=Float32(0.0))
+    db27.features_scale = List[Float32](length=27, fill=Float32(1.0))
+    db27.range_starts = [0]
+    db27.range_stops = [96]
+    for f in range(96):
+        for d in range(27):
+            db27.features[f * 27 + d] = Float32(f) * Float32(0.1) + Float32(d) * Float32(0.02)
+    db27.build_bounds()
+    var q27 = List[Float32](length=27, fill=Float32(0.0))
+    for d in range(27):
+        q27[d] = db27.features[73 * 27 + d]
+    var idx27 = -1
+    var cost27 = Float32(1.0e30)
+    db27.search(q27, idx27, cost27, transition_cost=Float32(0.0), ignore_range_end=0, ignore_surrounding=0)
+    assert_equal(idx27, 73)
+    assert_true(cost27 < Float32(1.0e-5))
+
+    # Trajectory intent preservation: desired_vel_world drives predicted trajectory, NOT overwritten by slow kcc velocity
+    var rm_mm = _make_test_humanoid_model()
+    rm_mm.animations.append(_make_simple_clip("walk", 1, Float32(0.95), Float32(1.05)))
+    rm_mm.animations.append(_make_simple_clip("run", 1, Float32(0.95), Float32(1.10)))
+    var sk_mm = SkeletonInstance()
+    sk_mm.reset_to_rest(rm_mm)
+    var g_mm = AnimGraphDef()
+    var s_walk = StateDef()
+    s_walk.name = "walk"; s_walk.clip = 0
+    var s_run = StateDef()
+    s_run.name = "run"; s_run.clip = 1
+    g_mm.states.append(s_walk^)
+    g_mm.states.append(s_run^)
+    var anim_mm = Animator()
+    anim_mm.configure(g_mm, [ClipInfo("walk", Float32(1.0), True, Float32(1.0)), ClipInfo("run", Float32(1.0), True, Float32(1.0))])
+    var mm_ctrl = MotionMatchingController()
+    for _ in range(15):
+        _ = mm_ctrl.update(
+            db,
+            anim_mm,
+            sk_mm,
+            rm_mm,
+            0,
+            desired_vel_world=Vec3(Float32(0.0), Float32(0.0), Float32(3.0)),
+            desired_facing_rad=Float32(0.0),
+            dt=Float32(1.0 / 30.0),
+            stride_vel_world=Vec3(Float32(0.0), Float32(0.0), Float32(0.4)),
+            use_stride_vel=True,
+        )
+    assert_true(
+        mm_ctrl.last_query.traj_pos_800.z > Float32(1.2),
+        "Predicted trajectory must preserve desired_vel_world stick intent instead of slow KCC velocity",
+    )
+    assert_true(
+        mm_ctrl.stride_warp_scale < Float32(0.95),
+        "stride_warp_scale must reflect slower actual KCC velocity",
+    )
+
+    # 2. #046: Real twist angle extraction + angular writeback in _sys_anim_flrig_runtime
+    var app_rig = EngineApp(AppConfig("v11_flrig_twist"))
+    AnimPlugin().build(app_rig)
+    var ent_rig = app_rig.world.spawn()
+    var sk_rig = SkeletonComponent(UInt64(0))
+    sk_rig.skeleton.reset_to_rest(rm_mm)
+    # Twist bone 1 by 1.2 rad around Y (exceeds hinge limit [-0.4, 0.4])
+    sk_rig.skeleton.pose.r[1] = Quat.from_axis_angle(Vec3(Float32(0.0), Float32(1.0), Float32(0.0)), Float32(1.2))
+    var rc = RigComponent()
+    rc.bound = True
+    rc.v2_applied = True
+    for _ in range(len(rm_mm.nodes)):
+        rc.twist_axes.append(Vec3(Float32(0.0), Float32(1.0), Float32(0.0)))
+    var c_lim = FrigConstraintDef()
+    c_lim.kind = CONSTRAINT_HINGE_LIMIT
+    c_lim.node_a = 1
+    c_lim.node_b = 1
+    c_lim.min_limit = Float32(-0.4)
+    c_lim.max_limit = Float32(0.4)
+    c_lim.stiffness = Float32(1.0)
+    rc.constraints.append(c_lim^)
+    _ = app_rig.world.insert[LocalTransform](ent_rig, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = app_rig.world.insert[SkeletonComponent](ent_rig, sk_rig^)
+    _ = app_rig.world.insert[RigComponent](ent_rig, rc^)
+    app_rig.step_one_frame(Float32(1.0 / 60.0))
+    var sk_after = app_rig.world.get_ptr[SkeletonComponent](ent_rig).value()
+    # Check clamped angle around Y is now <= 0.45 rad (was 1.2 rad before _sys_anim_flrig_runtime)
+    var q_after = sk_after[].skeleton.pose.r[1]
+    var sin_half = abs(q_after.y)
+    var ang_after = Float32(2.0) * sin_half  # small-angle upper bound check: sin(0.45/2)=0.223 < 0.25
+    assert_true(sin_half < Float32(0.25) and isfinite(ang_after), "_sys_anim_flrig_runtime must extract real twist and write back hinge clamp into skel.pose.r")
+    app_rig.shutdown()
+
+    # 3. #052: 8-influence compute_cor auto-stride, morph_tangents & ManifestRbfDriver binding
+    var pos_t: List[Float32] = [Float32(0.0), 0.0, 0.0, Float32(1.0), 0.0, 0.0, Float32(0.0), 1.0, 0.0]
+    var idx_t: List[Int] = [0, 1, 2]
+    var j8_t = List[UInt16](length=3 * 8, fill=UInt16(0))
+    var w8_t = List[Float32](length=3 * 8, fill=Float32(0.0))
+    for v in range(3):
+        w8_t[v * 8 + 0] = Float32(0.4)
+        w8_t[v * 8 + 1] = Float32(0.3)
+        w8_t[v * 8 + 2] = Float32(0.2)
+        w8_t[v * 8 + 3] = Float32(0.05)
+        w8_t[v * 8 + 4] = Float32(0.05)
+        j8_t[v * 8 + 1] = UInt16(1)
+        j8_t[v * 8 + 2] = UInt16(2)
+    var cor_auto = compute_cor(pos_t, idx_t, j8_t, w8_t)
+    var cor_exp = compute_cor_n(pos_t, idx_t, j8_t, w8_t, influences_per_vertex=8)
+    assert_equal(len(cor_auto), 9)
+    for ci in range(9):
+        assert_true(abs(cor_auto[ci] - cor_exp[ci]) < Float32(1.0e-5))
+
+    # Build a small skinned NativeModel with morph_tangents and ManifestRbfDriver
+    var m_sk = _make_test_humanoid_model()
+    if len(m_sk.skins) == 0:
+        var sk_def = NativeSkin()
+        sk_def.joints = [0]
+        sk_def.inverse_bind = [
+            Float32(1.0), 0.0, 0.0, 0.0,
+            Float32(0.0), 1.0, 0.0, 0.0,
+            Float32(0.0), 0.0, 1.0, 0.0,
+            Float32(0.0), 0.0, 0.0, 1.0,
+        ]
+        m_sk.skins.append(sk_def^)
+    var msh = NativeMesh()
+    msh.positions = [Float32(0.0), 0.0, 0.0, Float32(1.0), 0.0, 0.0, Float32(0.0), 1.0, 0.0]
+    msh.normals = [Float32(0.0), 0.0, 1.0, Float32(0.0), 0.0, 1.0, Float32(0.0), 0.0, 1.0]
+    msh.tangents = [Float32(1.0), 0.0, 0.0, 1.0, Float32(1.0), 0.0, 0.0, 1.0, Float32(1.0), 0.0, 0.0, 1.0]
+    msh.indices = [0, 1, 2]
+    msh.joints = List[UInt16](length=3 * 4, fill=UInt16(0))
+    msh.weights = List[Float32](length=3 * 4, fill=Float32(0.0))
+    for v in range(3):
+        msh.weights[v * 4 + 0] = Float32(1.0)
+    msh.skin = 0
+    msh.morph_count = 1
+    msh.morph_names = ["elbow_corrective"]
+    msh.morph_positions = [Float32(0.0), 0.1, 0.0, Float32(0.0), 0.1, 0.0, Float32(0.0), 0.1, 0.0]
+    msh.morph_normals = List[Float32](length=9, fill=Float32(0.0))
+    msh.morph_tangents = [Float32(0.0), 0.5, 0.0, Float32(0.0), 0.5, 0.0, Float32(0.0), 0.5, 0.0]
+    m_sk.meshes.append(msh^)
+    m_sk.morph_names = ["elbow_corrective"]
+    m_sk.morph_weights = [Float32(1.0)]
+    var sk_t = skin_mesh_with_tangents(m_sk, 0, SKIN_LBS)
+    assert_equal(len(sk_t), 3 * 12)
+    assert_true(sk_t[9] > Float32(0.35), "skin_mesh_with_tangents must apply morph_tangents delta")
+
+    # ManifestRbfDriver binding & evaluation
+    var rbf_spec = ManifestRbfDriver(m_sk.nodes[1].name, use_twist=False, sigma=Float32(0.8))
+    rbf_spec.morphs = ["elbow_corrective"]
+    rbf_spec.centers.append(ManifestRbfCenter(Float32(0.0), Float32(0.0), Float32(0.0), List[Float32](), [Float32(0.0)]))
+    rbf_spec.centers.append(ManifestRbfCenter(Float32(0.6), Float32(0.0), Float32(0.0), List[Float32](), [Float32(1.0)]))
+    var specs = List[ManifestRbfDriver]()
+    specs.append(rbf_spec^)
+    var bound_rbf = bind_manifest_rbf_drivers(m_sk, specs)
+    assert_equal(len(bound_rbf), 1)
+    m_sk.morph_weights = [Float32(0.0)]
+    m_sk.nodes[1].rotation = Quat.from_axis_angle(Vec3(Float32(1.0), Float32(0.0), Float32(0.0)), Float32(0.6))
+    var skinned_rbf = skin_mesh_with_rbf(m_sk, 0, SKIN_LBS, bound_rbf)
+    assert_true(m_sk.morph_weights[0] > Float32(0.5), "Bound ManifestRbfDriver must drive corrective morph weight")
+    assert_equal(len(skinned_rbf), 3 * 8)
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -1730,4 +1945,5 @@ def main() raises:
     test_round3_v7_character_anim_cutover()
     test_round5_v9_cutover()
     test_v10_cutover_physical_anim_ragdoll_spring_heaps()
-    print("[PASS] test_flint_v6_w2_character_anim (all 8 suites verified)")
+    test_v11_cutover_unified_mm_flrig_skinning()
+    print("[PASS] test_flint_v6_w2_character_anim (all 9 suites verified)")

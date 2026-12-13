@@ -75,7 +75,10 @@ from flint.core.math import Vec3
 from flint.core.transform import Quat, Mat4
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.ecs import run_parallel_ctx
+from flint.assets.manifest import ManifestRbfDriver
 from flint.assets.model import NativeModel, NativeSkin
+from flint.anim.correctives import RbfPoseCenter, RbfPoseDriver
+from flint.anim.pose import Pose
 
 comptime SKIN_LBS: Int = 0
 comptime SKIN_DQS: Int = 1
@@ -496,6 +499,146 @@ def morphed(position: Vec3, normal: Vec3, vertex: Int, vertex_count: Int, morph_
     return (p, n)
 
 
+def morphed_with_tangent(
+    position: Vec3,
+    normal: Vec3,
+    tangent: Vec3,
+    vertex: Int,
+    vertex_count: Int,
+    morph_positions: List[Float32],
+    morph_normals: List[Float32],
+    morph_tangents: List[Float32],
+    draw: SkinDraw,
+) -> Tuple[Vec3, Vec3, Vec3]:
+    """Applies bind-space position, normal, and tangent (`morph_tangents`) morph deltas."""
+    var p = position
+    var n = normal
+    var t = tangent
+    var has_tang = len(morph_tangents) == draw.morph_count * vertex_count * 3
+    var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.morph_weights)
+    for morph in range(draw.morph_count):
+        var weight = weights[unsafe_offset=morph]
+        if weight == 0:
+            continue
+        var at = (morph * vertex_count + vertex) * 3
+        p = p + Vec3(morph_positions[at], morph_positions[at + 1], morph_positions[at + 2]) * weight
+        n = n + Vec3(morph_normals[at], morph_normals[at + 1], morph_normals[at + 2]) * weight
+        if has_tang:
+            t = t + Vec3(morph_tangents[at], morph_tangents[at + 1], morph_tangents[at + 2]) * weight
+    return (p, n, t)
+
+
+def skin_tangent_n(
+    draw: SkinDraw,
+    tangent: Vec3,
+    skinned_normal: Vec3,
+    joints_address: Int,
+    weights_address: Int,
+    influences_per_vertex: Int,
+) -> Vec3:
+    """Transforms a morphed vertex tangent by the skinned joint palette and Gram-Schmidt
+    orthonormalizes it against `skinned_normal`."""
+    var n_inf = max(1, min(SKIN_MAX_INFLUENCES, influences_per_vertex))
+    var palette = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.palette)
+    var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_address)
+    var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_address)
+    var st = Vec3()
+    var total = Float32(0.0)
+    for i in range(n_inf):
+        var wi = weights[unsafe_offset=i]
+        if wi <= Float32(0.0):
+            continue
+        var ji = Int(joints[unsafe_offset=i])
+        if ji < 0 or ji >= draw.joint_count:
+            continue
+        var m = ji * PALETTE_FLOATS
+        var ti = Vec3(
+            palette[unsafe_offset=m] * tangent.x + palette[unsafe_offset=m + 1] * tangent.y + palette[unsafe_offset=m + 2] * tangent.z,
+            palette[unsafe_offset=m + 4] * tangent.x + palette[unsafe_offset=m + 5] * tangent.y + palette[unsafe_offset=m + 6] * tangent.z,
+            palette[unsafe_offset=m + 8] * tangent.x + palette[unsafe_offset=m + 9] * tangent.y + palette[unsafe_offset=m + 10] * tangent.z,
+        )
+        st = st + ti * wi
+        total += wi
+    var out_t = st * (Float32(1.0) / total) if total > Float32(1.0e-5) else tangent
+    # Gram-Schmidt orthogonalize against skinned_normal
+    out_t = out_t - skinned_normal * out_t.dot(skinned_normal)
+    var tl = out_t.length()
+    if tl > Float32(1.0e-6):
+        return out_t * (Float32(1.0) / tl)
+    return tangent
+
+
+def bind_manifest_rbf_driver(model: NativeModel, spec: ManifestRbfDriver) -> RbfPoseDriver:
+    """Binds a `ManifestRbfDriver` specification onto `model`'s node and morph-target indices
+    and precomputes `Phi^-1` / `W = Phi^-1 * Y` for zero-allocation corrective evaluation."""
+    var drv = RbfPoseDriver(-1, spec.use_twist)
+    var d_nodes = List[Int]()
+    for i in range(len(spec.driver_bones)):
+        var ni = model.find_node(spec.driver_bones[i])
+        if ni >= 0:
+            d_nodes.append(ni)
+    if len(d_nodes) == 0 and spec.bone.byte_length() > 0:
+        var ni = model.find_node(spec.bone)
+        if ni >= 0:
+            d_nodes.append(ni)
+    if len(d_nodes) == 0:
+        return drv^
+    drv.set_driver_nodes(d_nodes)
+
+    var m_targets = List[Int]()
+    for i in range(len(spec.morphs)):
+        var m_idx = -1
+        for k in range(len(model.morph_names)):
+            if model.morph_names[k] == spec.morphs[i]:
+                m_idx = k
+                break
+        if m_idx >= 0:
+            m_targets.append(m_idx)
+    if len(m_targets) == 0:
+        return drv^
+    drv.morph_targets = m_targets.copy()
+
+    var k_morphs = len(m_targets)
+    for ci in range(len(spec.centers)):
+        ref c = spec.centers[ci]
+        var w = List[Float32](length=k_morphs, fill=Float32(0.0))
+        for mi in range(min(k_morphs, len(c.target_weights))):
+            w[mi] = c.target_weights[mi]
+        if len(c.channels) > 0:
+            drv.centers.append(RbfPoseCenter.multi(c.channels.copy(), w^))
+        else:
+            drv.centers.append(RbfPoseCenter(c.swing_x, c.swing_z, c.twist, w^))
+    drv.finalize(spec.sigma)
+    return drv^
+
+
+def bind_manifest_rbf_drivers(model: NativeModel, specs: List[ManifestRbfDriver]) -> List[RbfPoseDriver]:
+    """Binds every `ManifestRbfDriver` from a manifest onto `model`."""
+    var out = List[RbfPoseDriver](capacity=len(specs))
+    for i in range(len(specs)):
+        var drv = bind_manifest_rbf_driver(model, specs[i])
+        if drv.is_bound:
+            out.append(drv^)
+    return out^
+
+
+def evaluate_manifest_rbf_drivers(mut drivers: List[RbfPoseDriver], mut model: NativeModel):
+    """Evaluates bound `ManifestRbfDriver` correctives directly into `model.morph_weights`."""
+    for i in range(len(drivers)):
+        drivers[i].apply(model)
+
+
+def evaluate_manifest_rbf_drivers_to_pose(
+    mut drivers: List[RbfPoseDriver],
+    pose: Pose,
+    model: NativeModel,
+    mut out_morph_weights: List[Float32],
+):
+    """Evaluates bound `ManifestRbfDriver` correctives non-mutatingly into `out_morph_weights`."""
+    for i in range(len(drivers)):
+        drivers[i].apply_to_pose(pose, model, out_morph_weights)
+
+
 struct CorWork(Copyable, Movable):
     """What the threads of `compute_cor` / `compute_cor_n` share: addresses of its lists."""
     var count: Int
@@ -598,177 +741,18 @@ def _cor_job_entry(context: Int, job_idx: Int):
 
 
 @no_inline
-def compute_cor(
+def _compute_cor_core(
     positions: List[Float32],
     indices: List[Int],
     joints: List[UInt16],
     weights: List[Float32],
+    influences_per_vertex: Int,
     pool_address: Int = 0,
 ) -> List[Float32]:
-    """Every vertex's center of rotation, three floats each, in bind space."""
-    var count = len(positions) // 3
-    var centers = positions.copy()
-    if count == 0 or len(weights) != count * 4 or len(joints) != count * 4:
-        return centers^
-    # Each vertex's influences: joints merged, weights summing to one.
-    var vj = List[Int32](length=count * 4, fill=-1)
-    var vw = List[Float32](length=count * 4, fill=0)
-    var vn = List[UInt8](length=count, fill=0)
-    var joint_count = 0
-    for v in range(count):
-        var total = Float32(0)
-        var n = 0
-        for i in range(4):
-            var weight = weights[v * 4 + i]
-            if weight <= 0:
-                continue
-            var joint = Int32(joints[v * 4 + i])
-            total += weight
-            var found = -1
-            for k in range(n):
-                if vj[v * 4 + k] == joint:
-                    found = k
-            if found < 0:
-                found = n
-                vj[v * 4 + n] = joint
-                n += 1
-            vw[v * 4 + found] += weight
-            joint_count = max(joint_count, Int(joint) + 1)
-        if total > 0.00001:
-            for k in range(n):
-                vw[v * 4 + k] = vw[v * 4 + k] / total
-            vn[v] = UInt8(n)
-    if joint_count < 2 or joint_count > COR_MAX_JOINTS:
-        return centers^
-    # Triangles: averaged weights (at most twelve joints), centroid, area.
-    var triangles = len(indices) // 3
-    var tj = List[Int32](length=triangles * 12, fill=-1)
-    var tw = List[Float32](length=triangles * 12, fill=0)
-    var tn = List[UInt8](length=triangles, fill=0)
-    var area = List[Float64](length=triangles, fill=0)
-    var centroid = List[Float64](length=triangles * 3, fill=0)
-    var pair_start = List[Int](length=joint_count * joint_count + 1, fill=0)
-    for t in range(triangles):
-        var a = indices[t * 3]
-        var b = indices[t * 3 + 1]
-        var c = indices[t * 3 + 2]
-        if a < 0 or b < 0 or c < 0 or a >= count or b >= count or c >= count:
-            continue
-        var ax = Float64(positions[a * 3])
-        var ay = Float64(positions[a * 3 + 1])
-        var az = Float64(positions[a * 3 + 2])
-        var ux = Float64(positions[b * 3]) - ax
-        var uy = Float64(positions[b * 3 + 1]) - ay
-        var uz = Float64(positions[b * 3 + 2]) - az
-        var wx = Float64(positions[c * 3]) - ax
-        var wy = Float64(positions[c * 3 + 1]) - ay
-        var wz = Float64(positions[c * 3 + 2]) - az
-        var nx = uy * wz - uz * wy
-        var ny = uz * wx - ux * wz
-        var nz = ux * wy - uy * wx
-        var size = 0.5 * sqrt(nx * nx + ny * ny + nz * nz)
-        if size <= 0:
-            continue
-        area[t] = size
-        centroid[t * 3] = ax + (ux + wx) / 3.0
-        centroid[t * 3 + 1] = ay + (uy + wy) / 3.0
-        centroid[t * 3 + 2] = az + (uz + wz) / 3.0
-        var n = 0
-        for corner in range(3):
-            var v = indices[t * 3 + corner]
-            for k in range(Int(vn[v])):
-                var joint = vj[v * 4 + k]
-                var found = -1
-                for e in range(n):
-                    if tj[t * 12 + e] == joint:
-                        found = e
-                if found < 0:
-                    found = n
-                    tj[t * 12 + n] = joint
-                    n += 1
-                tw[t * 12 + found] += vw[v * 4 + k] / 3.0
-        tn[t] = UInt8(n)
-        for e in range(n):
-            for f in range(e + 1, n):
-                var low = min(Int(tj[t * 12 + e]), Int(tj[t * 12 + f]))
-                var high = max(Int(tj[t * 12 + e]), Int(tj[t * 12 + f]))
-                pair_start[low * joint_count + high + 1] += 1
-    for key in range(joint_count * joint_count):
-        pair_start[key + 1] += pair_start[key]
-    var entries = pair_start[joint_count * joint_count]
-    var entry_triangle = List[Int32](length=entries, fill=0)
-    var entry_low = List[Float32](length=entries, fill=0)
-    var entry_high = List[Float32](length=entries, fill=0)
-    var cursor = List[Int](length=joint_count * joint_count, fill=0)
-    for t in range(triangles):
-        var n = Int(tn[t])
-        for e in range(n):
-            for f in range(e + 1, n):
-                var je = Int(tj[t * 12 + e])
-                var jf = Int(tj[t * 12 + f])
-                var key = min(je, jf) * joint_count + max(je, jf)
-                var at = pair_start[key] + cursor[key]
-                cursor[key] += 1
-                entry_triangle[at] = Int32(t)
-                entry_low[at] = tw[t * 12 + e] if je < jf else tw[t * 12 + f]
-                entry_high[at] = tw[t * 12 + f] if je < jf else tw[t * 12 + e]
-    var work = CorWork()
-    work.count = count
-    work.joint_count = joint_count
-    work.vj = Int(vj.unsafe_ptr())
-    work.vw = Int(vw.unsafe_ptr())
-    work.vn = Int(vn.unsafe_ptr())
-    work.pair_start = Int(pair_start.unsafe_ptr())
-    work.entry_triangle = Int(entry_triangle.unsafe_ptr())
-    work.entry_low = Int(entry_low.unsafe_ptr())
-    work.entry_high = Int(entry_high.unsafe_ptr())
-    work.area = Int(area.unsafe_ptr())
-    work.centroid = Int(centroid.unsafe_ptr())
-    work.centers = Int(centers.unsafe_ptr())
-    # A big mesh is millions of (vertex, triangle) terms: spread the vertices
-    # over `JobPool` workers. Each writes only its own vertices' centers, so the
-    # result does not depend on how many workers run.
-    var threads = 1
-    if count * (entries // max(joint_count, 1) + 1) > COR_THREAD_WORK:
-        if pool_address != 0:
-            ref ext_pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
-            threads = max(1, min(COR_MAX_THREADS, ext_pool.workers + 1))
-        else:
-            threads = max(1, min(COR_MAX_THREADS, default_worker_count()))
-    work.step = threads
-    if threads <= 1:
-        cor_vertices(work, 0)
-    elif pool_address != 0:
-        ref ext_pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
-        run_parallel_ctx(ext_pool, threads, work, _cor_job_entry)
-    else:
-        var pool = JobPool()
-        if pool.allocate() and pool.start(threads - 1):
-            run_parallel_ctx(pool, threads, work, _cor_job_entry)
-            pool.stop()
-        else:
-            for idx in range(threads):
-                cor_vertices(work, idx)
-    # The lists the workers read stay alive until here.
-    _ = len(vj) + len(vw) + len(vn) + len(pair_start) + len(entry_triangle) + len(entry_low) + len(entry_high) + len(area) + len(centroid)
-    return centers^
-
-
-@no_inline
-def compute_cor_n(
-    positions: List[Float32],
-    indices: List[Int],
-    joints: List[UInt16],
-    weights: List[Float32],
-    influences_per_vertex: Int = 8,
-    pool_address: Int = 0,
-) -> List[Float32]:
-    """Full N-influence (up to `SKIN_MAX_INFLUENCES` = 8) Center-of-Rotation (Le & Hodgins 2016)
+    """Unified N-influence (up to `SKIN_MAX_INFLUENCES` = 8) Center-of-Rotation (Le & Hodgins 2016)
     precomputation in bind space across all vertex joint pairs without top-4 truncation."""
     var count = len(positions) // 3
     var stride = max(1, min(SKIN_MAX_INFLUENCES, influences_per_vertex))
-    if stride == 4 and len(weights) == count * 4 and len(joints) == count * 4:
-        return compute_cor(positions, indices, joints, weights, pool_address)
     var centers = positions.copy()
     if count == 0 or len(weights) < count * stride or len(joints) < count * stride:
         return centers^
@@ -918,6 +902,44 @@ def compute_cor_n(
     return centers^
 
 
+@no_inline
+def compute_cor(
+    positions: List[Float32],
+    indices: List[Int],
+    joints: List[UInt16],
+    weights: List[Float32],
+    pool_address: Int = 0,
+    influences_per_vertex: Int = 0,
+) -> List[Float32]:
+    """Every vertex's center of rotation, three floats each, in bind space.
+    Automatically supports both 4-influence and 8-influence (`SKIN_MAX_INFLUENCES`) weight arrays."""
+    var count = len(positions) // 3
+    if count == 0 or len(weights) != len(joints) or len(weights) == 0:
+        return positions.copy()
+    var stride = influences_per_vertex
+    if stride <= 0:
+        if len(weights) % count != 0:
+            return positions.copy()
+        stride = len(weights) // count
+    if stride < 1 or stride > SKIN_MAX_INFLUENCES:
+        return positions.copy()
+    return _compute_cor_core(positions, indices, joints, weights, stride, pool_address)
+
+
+@no_inline
+def compute_cor_n(
+    positions: List[Float32],
+    indices: List[Int],
+    joints: List[UInt16],
+    weights: List[Float32],
+    influences_per_vertex: Int = 8,
+    pool_address: Int = 0,
+) -> List[Float32]:
+    """Full N-influence (up to `SKIN_MAX_INFLUENCES` = 8) Center-of-Rotation (Le & Hodgins 2016)
+    precomputation in bind space across all vertex joint pairs without top-4 truncation."""
+    return _compute_cor_core(positions, indices, joints, weights, influences_per_vertex, pool_address)
+
+
 def skin_mesh_n(
     mut model: NativeModel,
     mesh_index: Int,
@@ -1030,6 +1052,95 @@ def skin_mesh(mut model: NativeModel, mesh_index: Int, method: Int) -> List[Floa
         out[vertex * 8 + 6] = result[1].z
     _ = len(palette) + len(weights)
     return out^
+
+
+def skin_mesh_with_tangents(
+    mut model: NativeModel,
+    mesh_index: Int,
+    method: Int,
+) -> List[Float32]:
+    """Skins a mesh (supporting 4 or 8 bone influences + position/normal/tangent morph deltas)
+    into 12 floats per vertex: `(px, py, pz, 0, nx, ny, nz, 0, tx, ty, tz, tw)`."""
+    var count = model.meshes[mesh_index].vertex_count()
+    var out = List[Float32](length=count * 12, fill=Float32(0.0))
+    var skin_index = model.meshes[mesh_index].skin
+    if skin_index < 0 or skin_index >= len(model.skins) or len(model.meshes[mesh_index].weights) != count * 4:
+        return out^
+    var transforms = model.global_transforms()
+    var palette = List[Float32](length=max(1, len(model.skins[skin_index].joints)) * PALETTE_FLOATS, fill=Float32(0.0))
+    var draw = SkinDraw()
+    draw.palette = Int(palette.unsafe_ptr())
+    draw.joint_count = len(model.skins[skin_index].joints)
+    var rigid = fill_palette(draw.palette, model.skins[skin_index], transforms)
+    var has_centers = len(model.meshes[mesh_index].centers) == count * 3
+    draw.method = effective_method(method, rigid, has_centers)
+    var weights = model.morph_weights.copy()
+    var morphs = model.meshes[mesh_index].morph_count
+    if morphs > 0 and len(weights) >= morphs and len(model.meshes[mesh_index].morph_normals) == morphs * count * 3:
+        draw.morph_count = morphs
+        draw.morph_weights = Int(weights.unsafe_ptr())
+    ref mesh = model.meshes[mesh_index]
+    var has_tang = len(mesh.tangents) == count * 4
+    var has_extra = mesh.has_extra_influences()
+    var j8 = List[UInt16]()
+    var w8 = List[Float32]()
+    if has_extra:
+        j8 = List[UInt16](length=count * 8, fill=UInt16(0))
+        w8 = List[Float32](length=count * 8, fill=Float32(0.0))
+        for v in range(count):
+            for k in range(4):
+                j8[v * 8 + k] = mesh.joints[v * 4 + k]
+                w8[v * 8 + k] = mesh.weights[v * 4 + k]
+                j8[v * 8 + 4 + k] = mesh.joints_extra[v * 4 + k]
+                w8[v * 8 + 4 + k] = mesh.weights_extra[v * 4 + k]
+    var stride = 8 if has_extra else 4
+    var j_base_addr = Int(j8.unsafe_ptr()) if has_extra else Int(mesh.joints.unsafe_ptr())
+    var w_base_addr = Int(w8.unsafe_ptr()) if has_extra else Int(mesh.weights.unsafe_ptr())
+    for vertex in range(count):
+        var position = Vec3(mesh.positions[vertex * 3], mesh.positions[vertex * 3 + 1], mesh.positions[vertex * 3 + 2])
+        var normal = Vec3(mesh.normals[vertex * 3], mesh.normals[vertex * 3 + 1], mesh.normals[vertex * 3 + 2])
+        var tangent = Vec3(
+            mesh.tangents[vertex * 4], mesh.tangents[vertex * 4 + 1], mesh.tangents[vertex * 4 + 2]
+        ) if has_tang else Vec3(Float32(1.0), Float32(0.0), Float32(0.0))
+        var t_sign = mesh.tangents[vertex * 4 + 3] if has_tang else Float32(1.0)
+        if draw.morph_count > 0:
+            var moved = morphed_with_tangent(
+                position, normal, tangent, vertex, count,
+                mesh.morph_positions, mesh.morph_normals, mesh.morph_tangents, draw,
+            )
+            position = moved[0]
+            normal = moved[1]
+            tangent = moved[2]
+        var center = position
+        if has_centers:
+            center = Vec3(mesh.centers[vertex * 3], mesh.centers[vertex * 3 + 1], mesh.centers[vertex * 3 + 2])
+        var j_addr = j_base_addr + vertex * stride * 2
+        var w_addr = w_base_addr + vertex * stride * 4
+        var result = skin_vertex_n(draw, position, normal, center, j_addr, w_addr, stride)
+        var out_t = skin_tangent_n(draw, tangent, result[1], j_addr, w_addr, stride)
+        out[vertex * 12] = result[0].x
+        out[vertex * 12 + 1] = result[0].y
+        out[vertex * 12 + 2] = result[0].z
+        out[vertex * 12 + 4] = result[1].x
+        out[vertex * 12 + 5] = result[1].y
+        out[vertex * 12 + 6] = result[1].z
+        out[vertex * 12 + 8] = out_t.x
+        out[vertex * 12 + 9] = out_t.y
+        out[vertex * 12 + 10] = out_t.z
+        out[vertex * 12 + 11] = t_sign
+    _ = len(palette) + len(weights) + len(j8) + len(w8)
+    return out^
+
+
+def skin_mesh_with_rbf(
+    mut model: NativeModel,
+    mesh_index: Int,
+    method: Int,
+    mut rbf_drivers: List[RbfPoseDriver],
+) -> List[Float32]:
+    """Evaluates bound `ManifestRbfDriver` correctives into `model.morph_weights` and skins the mesh."""
+    evaluate_manifest_rbf_drivers(rbf_drivers, model)
+    return skin_mesh(model, mesh_index, method)
 
 
 struct SkinStretch(Copyable, ImplicitlyCopyable, Movable):
