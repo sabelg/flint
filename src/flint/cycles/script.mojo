@@ -632,6 +632,8 @@ struct Track(Copyable, Movable):
 
 def builtin_arity(name: String) -> Int:
     """Arguments a builtin takes; -1 if `name` is not a builtin."""
+    if name == "delay":
+        return 4
     if param_id(name) >= 0:
         return 1
     if name.startswith("d") and name.byte_length() <= 3:
@@ -647,9 +649,9 @@ def builtin_arity(name: String) -> Int:
         "synthdef", "osc", "fold", "mix"]
     var three: List[String] = ["every", "off", "euclid", "euclidInv", "range", "sometimesBy", "someCyclesBy",
         "inside", "outside", "compose", "secR", "secL", "every'", "chunk", "chunk'", "within", "within'",
-        "fix", "unfix", "swingBy", "striateBy", "splice", "slice", "svf", "svf_hp", "svf_bp"]
-    var four: List[String] = ["whenmod", "euclidOff", "euclidOffFull"]
-    var five: List[String] = ["adsr"]
+        "fix", "unfix", "swingBy", "striateBy", "splice", "slice", "svf", "svf_hp", "svf_bp", "lfo_ugen"]
+    var four: List[String] = ["whenmod", "euclidOff", "euclidOffFull", "delay", "fm_ugen"]
+    var five: List[String] = ["adsr", "svf_mod"]
     for s in one:
         if s == name:
             return 1
@@ -786,6 +788,11 @@ struct Program(Movable):
         if k == V_LIST:
             raise Error("expected a pattern, got a list (did you mean `stack [...]`?)")
         if k == V_FUN:
+            # Allow 1-arg `delay 0.5` as Tidal P_DELAY control while 4-arg `delay ms fb wet src` builds UGEN_DELAY
+            if self.vals[id].text == "delay" and len(self.vals[id].items) == 1:
+                var dpid = param_id("delay")
+                if dpid >= 0:
+                    return self.pat.control(dpid, self.to_pattern(self.vals[id].items[0]))
             raise Error("expected a pattern, got the function '" + self.vals[id].text + "' (missing an argument?)")
         raise Error("expected a pattern")
 
@@ -953,6 +960,12 @@ struct Program(Movable):
     # ---- builtins
 
     def call(mut self, name: String, args: List[Int]) raises -> Int:
+        if name == "delay" and len(args) == 4:
+            var delay_ms = Float32(self.to_numbers(args[0])[0])
+            var fb = Float32(self.to_numbers(args[1])[0])
+            var wet = Float32(self.to_numbers(args[2])[0])
+            var src = self.to_ugen(args[3])
+            return self.ugen_val(UgenNodeSpec(UGEN_DELAY, src, -1, -1, delay_ms, fb, wet, 0.0))
         var pid = param_id(name)
         if pid >= 0:
             return self.pat_val(self.pat.control(pid, self.to_pattern(args[0])))
@@ -1361,6 +1374,34 @@ struct Program(Movable):
             var src = self.to_ugen(args[2])
             var op = UGEN_SVF_LP if name == "svf" else (UGEN_SVF_HP if name == "svf_hp" else UGEN_SVF_BP)
             return self.ugen_val(UgenNodeSpec(op, src, -1, -1, cutoff, q, 0.0, 0.0))
+        if name == "svf_mod":
+            var cutoff = Float32(self.to_numbers(args[0])[0])
+            var q = Float32(self.to_numbers(args[1])[0])
+            var mod_in = self.to_ugen(args[2])
+            var mod_depth = Float32(self.to_numbers(args[3])[0])
+            var src = self.to_ugen(args[4])
+            return self.ugen_val(UgenNodeSpec(UGEN_SVF_LP, src, mod_in, -1, cutoff, q, mod_depth, 0.0))
+        if name == "lfo_ugen":
+            var rate = Float32(self.to_numbers(args[0])[0])
+            var depth = Float32(self.to_numbers(args[1])[0])
+            var shape_v: Float32
+            if self.vals[args[2]].kind == V_STR:
+                var sh = self.vals[args[2]].text
+                if sh == "tri" or sh == "triangle":
+                    shape_v = Float32(1.0)
+                elif sh == "saw":
+                    shape_v = Float32(2.0)
+                else:
+                    shape_v = Float32(0.0)
+            else:
+                shape_v = Float32(self.to_numbers(args[2])[0])
+            return self.ugen_val(UgenNodeSpec(UGEN_LFO, -1, -1, -1, rate, depth, shape_v, 0.0))
+        if name == "fm_ugen":
+            var c_ratio = Float32(self.to_numbers(args[0])[0])
+            var m_ratio = Float32(self.to_numbers(args[1])[0])
+            var m_index = Float32(self.to_numbers(args[2])[0])
+            var decay = Float32(self.to_numbers(args[3])[0])
+            return self.ugen_val(UgenNodeSpec(UGEN_FM, -1, -1, -1, c_ratio, m_ratio, m_index, decay))
         if name == "fold":
             var drive = Float32(self.to_numbers(args[0])[0])
             var src = self.to_ugen(args[1])

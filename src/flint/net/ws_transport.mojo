@@ -42,8 +42,13 @@ from flint.net.relay import (
     RELAY_FLAG_REGISTER,
     RELAY_HEADER_BYTES,
     RelayForwardHeader,
+    RelayServer,
     STUN_BINDING_REQUEST,
+    STUN_HEADER_BYTES,
+    STUN_MAGIC_COOKIE,
     StunMessage,
+    UDP_DEMUX_DTLS,
+    classify_udp_datagram,
 )
 from flint.net.room import (
     ROOM_CTRL_HEADER_BYTES,
@@ -53,16 +58,32 @@ from flint.net.room import (
 )
 from flint.net.socket_udp import (
     CURRENT_SOCK_OS,
+    DARWIN_EAGAIN,
     DARWIN_F_GETFL,
+    DARWIN_F_SETFD,
     DARWIN_F_SETFL,
+    DARWIN_FD_CLOEXEC,
     DARWIN_O_NONBLOCK,
     DARWIN_SO_NOSIGPIPE,
     DatagramView,
+    IS_WINDOWS,
     NetEndpoint,
     NetTransport,
     OS_AF_INET6,
     OS_IPV6_V6ONLY,
     OS_SOCK_STREAM,
+    WIN32_AF_INET6,
+    WIN32_FIONBIO,
+    WIN32_IPV6_V6ONLY,
+    WIN32_SOL_SOCKET,
+    WIN32_SO_REUSEADDR,
+    WIN32_WSADATA_BYTES,
+    WIN32_WSAEINTR,
+    WIN32_WSAEWOULDBLOCK,
+    _darwin_arm64_fcntl,
+    _darwin_errno,
+    _wsa_load_dll_utf16,
+    _wsa_proc,
     OS_SOL_SOCKET,
     OS_SO_REUSEADDR,
     SOCK_OS_LINUX,
@@ -635,9 +656,36 @@ def _erase_prefix(mut buf: List[UInt8], n: Int):
     buf.resize(unsafe_uninit_length=rem)
 
 
+def _ws_darwin_fcntl(fd: Int32, cmd: Int32, arg: Int) -> Int32:
+    comptime if CompilationTarget.is_macos() and not CompilationTarget.is_x86():
+        return _darwin_arm64_fcntl(fd, cmd, arg)
+    elif CompilationTarget.is_macos():
+        return external_call["fcntl", Int32](fd, cmd, Int32(arg))
+    else:
+        _ = fd
+        _ = cmd
+        _ = arg
+        return -1
+
+
+def _ws_close_socket(fd: Int, wsa_lib: Int):
+    if fd < 0:
+        return
+    comptime if IS_WINDOWS:
+        if wsa_lib != 0:
+            var fn_close = _wsa_proc(wsa_lib, "closesocket")
+            if fn_close != 0:
+                comptime CloseFn = def(Int) thin abi("C") -> Int32
+                _ = Pointer(to=fn_close).unsafe_bitcast[CloseFn]()[unsafe_offset=0](fd)
+    else:
+        _ = close_fd(fd)
+
+
 struct WsTransport(NetTransport):
     """Pure-Mojo RFC 6455 WebSocket `NetTransport` for `NetHub[WsTransport]` & `WebBridgeGateway`."""
     var listen_fd: Int
+    var wsa_lib: Int
+    var wsa_active: Bool
     var bound_endpoint: NetEndpoint
     var conns: List[_WsConnSlot]
     var next_conn_id: Int
@@ -654,6 +702,8 @@ struct WsTransport(NetTransport):
 
     def __init__(out self, port: Int = 0):
         self.listen_fd = -1
+        self.wsa_lib = 0
+        self.wsa_active = False
         self.bound_endpoint = NetEndpoint.any_dual_stack(port)
         self.conns = List[_WsConnSlot](capacity=WS_MAX_CONNS)
         for _ in range(WS_MAX_CONNS):
@@ -676,14 +726,22 @@ struct WsTransport(NetTransport):
 
     def __deinit__(deinit self):
         if self.listen_fd >= 0:
-            _ = close_fd(self.listen_fd)
+            _ws_close_socket(self.listen_fd, self.wsa_lib)
         for i in range(len(self.conns)):
             if self.conns[i].active and not self.conns[i].is_virtual and self.conns[i].fd >= 0:
-                _ = close_fd(self.conns[i].fd)
+                _ws_close_socket(self.conns[i].fd, self.wsa_lib)
+        comptime if IS_WINDOWS:
+            if self.wsa_active and self.wsa_lib != 0:
+                var fn_clean = _wsa_proc(self.wsa_lib, "WSACleanup")
+                if fn_clean != 0:
+                    comptime WsaCleanFn = def() thin abi("C") -> Int32
+                    _ = Pointer(to=fn_clean).unsafe_bitcast[WsaCleanFn]()[unsafe_offset=0]()
+            if self.wsa_lib != 0:
+                _ = external_call["FreeLibrary", Int32](self.wsa_lib)
 
     @staticmethod
     def bind_tcp(port: Int) -> Self:
-        """Binds a non-blocking dual-stack `AF_INET6`/`SOCK_STREAM` RFC 6455 TCP listener on Linux."""
+        """Binds a non-blocking dual-stack `AF_INET6`/`SOCK_STREAM` RFC 6455 TCP listener (Linux/macOS/Windows)."""
         var ws = Self(port)
         comptime if CompilationTarget.is_linux():
             var fd = Int(external_call["socket", Int32](_LINUX_AF_INET6, _LINUX_SOCK_STREAM_NB, Int32(0)))
@@ -721,9 +779,10 @@ struct WsTransport(NetTransport):
                 _ = external_call["setsockopt", Int32](Int32(fd), OS_SOL_SOCKET, OS_SO_REUSEADDR, Pointer(to=one), UInt32(4))
                 _ = external_call["setsockopt", Int32](Int32(fd), OS_SOL_SOCKET, DARWIN_SO_NOSIGPIPE, Pointer(to=one), UInt32(4))
                 _ = external_call["setsockopt", Int32](Int32(fd), _LINUX_IPPROTO_IPV6, OS_IPV6_V6ONLY, Pointer(to=zero), UInt32(4))
-                var fl = external_call["fcntl", Int32](Int32(fd), DARWIN_F_GETFL, Int32(0))
+                _ = _ws_darwin_fcntl(Int32(fd), DARWIN_F_SETFD, Int(DARWIN_FD_CLOEXEC))
+                var fl = _ws_darwin_fcntl(Int32(fd), DARWIN_F_GETFL, 0)
                 if fl >= 0:
-                    _ = external_call["fcntl", Int32](Int32(fd), DARWIN_F_SETFL, fl | DARWIN_O_NONBLOCK)
+                    _ = _ws_darwin_fcntl(Int32(fd), DARWIN_F_SETFL, Int(fl | DARWIN_O_NONBLOCK))
                 var addr = List[UInt8](length=28, fill=UInt8(0))
                 addr[0] = UInt8(28)
                 addr[1] = UInt8(OS_AF_INET6 & 0xFF)
@@ -733,8 +792,92 @@ struct WsTransport(NetTransport):
                 _ = len(addr)
                 if rc == 0 and external_call["listen", Int32](Int32(fd), Int32(32)) == 0:
                     ws.listen_fd = fd
+                    var bound_addr = List[UInt8](length=28, fill=UInt8(0))
+                    var slen = UInt32(28)
+                    if external_call["getsockname", Int32](Int32(fd), bound_addr.unsafe_ptr(), Pointer(to=slen)) == 0:
+                        var bport = (Int(bound_addr[2]) << 8) | Int(bound_addr[3])
+                        ws.bound_endpoint = NetEndpoint.any_dual_stack(bport)
+                    _ = len(bound_addr)
                 else:
                     _ = close_fd(fd)
+        elif IS_WINDOWS:
+            var lib = _wsa_load_dll_utf16()
+            if lib != 0:
+                ws.wsa_lib = lib
+                var fn_startup = _wsa_proc(lib, "WSAStartup")
+                var fn_socket = _wsa_proc(lib, "socket")
+                var fn_setsockopt = _wsa_proc(lib, "setsockopt")
+                var fn_ioctlsocket = _wsa_proc(lib, "ioctlsocket")
+                var fn_bind = _wsa_proc(lib, "bind")
+                var fn_listen = _wsa_proc(lib, "listen")
+                var fn_getsockname = _wsa_proc(lib, "getsockname")
+                if (
+                    fn_startup != 0
+                    and fn_socket != 0
+                    and fn_setsockopt != 0
+                    and fn_ioctlsocket != 0
+                    and fn_bind != 0
+                    and fn_listen != 0
+                    and fn_getsockname != 0
+                ):
+                    comptime WsaStartFn = def(UInt16, Int) thin abi("C") -> Int32
+                    comptime SockFn = def(Int32, Int32, Int32) thin abi("C") -> Int
+                    comptime SetOptFn = def(Int, Int32, Int32, Int, Int32) thin abi("C") -> Int32
+                    comptime IoctlFn = def(Int, UInt32, Int) thin abi("C") -> Int32
+                    comptime BindFn = def(Int, Int, Int32) thin abi("C") -> Int32
+                    comptime ListenFn = def(Int, Int32) thin abi("C") -> Int32
+                    comptime GetSockFn = def(Int, Int, Int) thin abi("C") -> Int32
+                    var wsa_buf = List[UInt8](length=WIN32_WSADATA_BYTES, fill=UInt8(0))
+                    var src = Pointer(to=fn_startup).unsafe_bitcast[WsaStartFn]()[unsafe_offset=0](
+                        UInt16(0x0202), Int(wsa_buf.unsafe_ptr())
+                    )
+                    _ = len(wsa_buf)
+                    if src == 0:
+                        ws.wsa_active = True
+                        var fd = Pointer(to=fn_socket).unsafe_bitcast[SockFn]()[unsafe_offset=0](
+                            WIN32_AF_INET6, Int32(1), Int32(6)
+                        )
+                        if fd != -1:
+                            var one = Int32(1)
+                            var zero = Int32(0)
+                            var nb = UInt32(1)
+                            _ = Pointer(to=fn_setsockopt).unsafe_bitcast[SetOptFn]()[unsafe_offset=0](
+                                fd, WIN32_SOL_SOCKET, WIN32_SO_REUSEADDR, Int(Pointer(to=one)), Int32(4)
+                            )
+                            _ = Pointer(to=fn_setsockopt).unsafe_bitcast[SetOptFn]()[unsafe_offset=0](
+                                fd, Int32(41), WIN32_IPV6_V6ONLY, Int(Pointer(to=zero)), Int32(4)
+                            )
+                            _ = Pointer(to=fn_ioctlsocket).unsafe_bitcast[IoctlFn]()[unsafe_offset=0](
+                                fd, WIN32_FIONBIO, Int(Pointer(to=nb))
+                            )
+                            var addr = List[UInt8](length=28, fill=UInt8(0))
+                            addr[0] = UInt8(WIN32_AF_INET6 & 0xFF)
+                            addr[2] = UInt8((port >> 8) & 0xFF)
+                            addr[3] = UInt8(port & 0xFF)
+                            var rc = Pointer(to=fn_bind).unsafe_bitcast[BindFn]()[unsafe_offset=0](
+                                fd, Int(addr.unsafe_ptr()), Int32(28)
+                            )
+                            _ = len(addr)
+                            var lrc = (
+                                Pointer(to=fn_listen).unsafe_bitcast[ListenFn]()[unsafe_offset=0](fd, Int32(32))
+                                if rc == 0
+                                else Int32(-1)
+                            )
+                            if rc == 0 and lrc == 0:
+                                ws.listen_fd = fd
+                                var bound_addr = List[UInt8](length=28, fill=UInt8(0))
+                                var slen = Int32(28)
+                                if (
+                                    Pointer(to=fn_getsockname).unsafe_bitcast[GetSockFn]()[unsafe_offset=0](
+                                        fd, Int(bound_addr.unsafe_ptr()), Int(Pointer(to=slen))
+                                    )
+                                    == 0
+                                ):
+                                    var bport = (Int(bound_addr[2]) << 8) | Int(bound_addr[3])
+                                    ws.bound_endpoint = NetEndpoint.any_dual_stack(bport)
+                                _ = len(bound_addr)
+                            else:
+                                _ws_close_socket(fd, lib)
         return ws^
 
     @staticmethod
@@ -762,7 +905,7 @@ struct WsTransport(NetTransport):
         if slot < 0 or slot >= len(self.conns):
             return
         if not self.conns[slot].is_virtual and self.conns[slot].fd >= 0:
-            _ = close_fd(self.conns[slot].fd)
+            _ws_close_socket(self.conns[slot].fd, self.wsa_lib)
         self.conns[slot].active = False
         self.conns[slot].fd = -1
         self.conns[slot].upgraded = False
@@ -945,6 +1088,136 @@ struct WsTransport(NetTransport):
                     if err_no != 11 and err_no != 4:
                         self._close_conn(i)
             _ = len(tmp)
+        elif CompilationTarget.is_macos():
+            if self.listen_fd >= 0:
+                for _ in range(16):
+                    var cfd = Int(external_call["accept", Int32](Int32(self.listen_fd), Int(0), Int(0)))
+                    if cfd < 0:
+                        break
+                    var one = Int32(1)
+                    _ = external_call["setsockopt", Int32](
+                        Int32(cfd), OS_SOL_SOCKET, DARWIN_SO_NOSIGPIPE, Pointer(to=one), UInt32(4)
+                    )
+                    _ = _ws_darwin_fcntl(Int32(cfd), DARWIN_F_SETFD, Int(DARWIN_FD_CLOEXEC))
+                    var fl = _ws_darwin_fcntl(Int32(cfd), DARWIN_F_GETFL, 0)
+                    if fl >= 0:
+                        _ = _ws_darwin_fcntl(Int32(cfd), DARWIN_F_SETFL, Int(fl | DARWIN_O_NONBLOCK))
+                    var placed = False
+                    for i in range(len(self.conns)):
+                        if not self.conns[i].active:
+                            var cid = self.next_conn_id
+                            self.next_conn_id += 1
+                            self.conns[i] = _WsConnSlot()
+                            self.conns[i].active = True
+                            self.conns[i].is_virtual = False
+                            self.conns[i].fd = cfd
+                            self.conns[i].conn_id = cid
+                            self.conns[i].endpoint = ws_endpoint_for_conn(cid)
+                            placed = True
+                            break
+                    if not placed:
+                        _ = close_fd(cfd)
+            var tmp = List[UInt8](unsafe_uninit_length=4096)
+            for i in range(len(self.conns)):
+                if not self.conns[i].active or self.conns[i].is_virtual or self.conns[i].fd < 0:
+                    continue
+                var got = Int(external_call["recv", Int64](
+                    Int32(self.conns[i].fd), tmp.unsafe_ptr(), Int64(4096), Int32(0)
+                ))
+                if got > 0:
+                    if self.tls_enabled:
+                        if len(self.conns[i].tls_raw_rx) + got > WS_MAX_RX_BUF_BYTES:
+                            self.buffer_overflows += 1
+                            self._close_conn(i)
+                            continue
+                        for k in range(got):
+                            self.conns[i].tls_raw_rx.append(tmp[k])
+                    else:
+                        if len(self.conns[i].rx_buf) + got > WS_MAX_RX_BUF_BYTES:
+                            self.buffer_overflows += 1
+                            self._close_conn(i)
+                            continue
+                        for k in range(got):
+                            self.conns[i].rx_buf.append(tmp[k])
+                elif got == 0:
+                    self._close_conn(i)
+                else:
+                    var err_no = Int(_darwin_errno())
+                    if err_no != Int(DARWIN_EAGAIN) and err_no != 4:
+                        self._close_conn(i)
+            _ = len(tmp)
+        elif IS_WINDOWS:
+            if self.wsa_lib == 0:
+                return
+            var fn_accept = _wsa_proc(self.wsa_lib, "WSAAccept")
+            var fn_ioctl = _wsa_proc(self.wsa_lib, "ioctlsocket")
+            var fn_recv = _wsa_proc(self.wsa_lib, "recv")
+            var fn_err = _wsa_proc(self.wsa_lib, "WSAGetLastError")
+            comptime WsaAcceptFn = def(Int, Int, Int, Int, Int) thin abi("C") -> Int
+            comptime IoctlFn = def(Int, UInt32, Int) thin abi("C") -> Int32
+            comptime RecvFn = def(Int, Int, Int32, Int32) thin abi("C") -> Int32
+            comptime ErrFn = def() thin abi("C") -> Int32
+            if self.listen_fd != -1 and fn_accept != 0:
+                for _ in range(16):
+                    var cfd = Pointer(to=fn_accept).unsafe_bitcast[WsaAcceptFn]()[unsafe_offset=0](
+                        self.listen_fd, 0, 0, 0, 0
+                    )
+                    if cfd == -1:
+                        break
+                    if fn_ioctl != 0:
+                        var nb = UInt32(1)
+                        _ = Pointer(to=fn_ioctl).unsafe_bitcast[IoctlFn]()[unsafe_offset=0](
+                            cfd, WIN32_FIONBIO, Int(Pointer(to=nb))
+                        )
+                    var placed = False
+                    for i in range(len(self.conns)):
+                        if not self.conns[i].active:
+                            var cid = self.next_conn_id
+                            self.next_conn_id += 1
+                            self.conns[i] = _WsConnSlot()
+                            self.conns[i].active = True
+                            self.conns[i].is_virtual = False
+                            self.conns[i].fd = cfd
+                            self.conns[i].conn_id = cid
+                            self.conns[i].endpoint = ws_endpoint_for_conn(cid)
+                            placed = True
+                            break
+                    if not placed:
+                        _ws_close_socket(cfd, self.wsa_lib)
+            if fn_recv != 0:
+                var tmp = List[UInt8](unsafe_uninit_length=4096)
+                for i in range(len(self.conns)):
+                    if not self.conns[i].active or self.conns[i].is_virtual or self.conns[i].fd == -1:
+                        continue
+                    var got = Int(Pointer(to=fn_recv).unsafe_bitcast[RecvFn]()[unsafe_offset=0](
+                        self.conns[i].fd, Int(tmp.unsafe_ptr()), Int32(4096), Int32(0)
+                    ))
+                    if got > 0:
+                        if self.tls_enabled:
+                            if len(self.conns[i].tls_raw_rx) + got > WS_MAX_RX_BUF_BYTES:
+                                self.buffer_overflows += 1
+                                self._close_conn(i)
+                                continue
+                            for k in range(got):
+                                self.conns[i].tls_raw_rx.append(tmp[k])
+                        else:
+                            if len(self.conns[i].rx_buf) + got > WS_MAX_RX_BUF_BYTES:
+                                self.buffer_overflows += 1
+                                self._close_conn(i)
+                                continue
+                            for k in range(got):
+                                self.conns[i].rx_buf.append(tmp[k])
+                    elif got == 0:
+                        self._close_conn(i)
+                    else:
+                        var err_no = (
+                            Int(Pointer(to=fn_err).unsafe_bitcast[ErrFn]()[unsafe_offset=0]())
+                            if fn_err != 0
+                            else Int(WIN32_WSAEWOULDBLOCK)
+                        )
+                        if err_no != Int(WIN32_WSAEWOULDBLOCK) and err_no != Int(WIN32_WSAEINTR):
+                            self._close_conn(i)
+                _ = len(tmp)
 
     def _flush_conn_tx(mut self, slot: Int):
         if self.conns[slot].is_virtual or self.conns[slot].fd < 0 or len(self.conns[slot].tx_buf) == 0:
@@ -962,6 +1235,58 @@ struct WsTransport(NetTransport):
                 var err_no = Int(last_errno())
                 if err_no != 11 and err_no != 4:
                     self._close_conn(slot)
+        elif CompilationTarget.is_macos():
+            var sent = Int(external_call["send", Int64](
+                Int32(self.conns[slot].fd),
+                self.conns[slot].tx_buf.unsafe_ptr(),
+                Int64(len(self.conns[slot].tx_buf)),
+                Int32(0),
+            ))
+            if sent > 0:
+                _erase_prefix(self.conns[slot].tx_buf, sent)
+            elif sent < 0:
+                var err_no = Int(_darwin_errno())
+                if err_no != Int(DARWIN_EAGAIN) and err_no != 4:
+                    self._close_conn(slot)
+        elif IS_WINDOWS:
+            if self.wsa_lib == 0:
+                return
+            var fn_send = _wsa_proc(self.wsa_lib, "send")
+            var fn_err = _wsa_proc(self.wsa_lib, "WSAGetLastError")
+            if fn_send != 0:
+                comptime SendFn = def(Int, Int, Int32, Int32) thin abi("C") -> Int32
+                comptime ErrFn = def() thin abi("C") -> Int32
+                var sent = Int(Pointer(to=fn_send).unsafe_bitcast[SendFn]()[unsafe_offset=0](
+                    self.conns[slot].fd,
+                    Int(self.conns[slot].tx_buf.unsafe_ptr()),
+                    Int32(len(self.conns[slot].tx_buf)),
+                    Int32(0),
+                ))
+                if sent > 0:
+                    _erase_prefix(self.conns[slot].tx_buf, sent)
+                elif sent < 0:
+                    var err_no = (
+                        Int(Pointer(to=fn_err).unsafe_bitcast[ErrFn]()[unsafe_offset=0]())
+                        if fn_err != 0
+                        else Int(WIN32_WSAEWOULDBLOCK)
+                    )
+                    if err_no != Int(WIN32_WSAEWOULDBLOCK) and err_no != Int(WIN32_WSAEINTR):
+                        self._close_conn(slot)
+
+    def send_preencoded_frame(mut self, dst: NetEndpoint, frame_bytes: List[UInt8]) -> Bool:
+        """Transmits a pre-encoded RFC 6455 `ws_frame` directly without re-framing (zero O(N) re-encode)."""
+        if len(frame_bytes) == 0 or len(frame_bytes) > WS_MAX_TX_BUF_BYTES:
+            if len(frame_bytes) > WS_MAX_TX_BUF_BYTES:
+                self.buffer_overflows += 1
+            return False
+        var slot = self._find_slot_by_endpoint(dst)
+        if slot < 0 or not self.conns[slot].upgraded:
+            return False
+        if not self._append_tx(slot, frame_bytes):
+            return False
+        self._flush_conn_tx(slot)
+        self.frames_sent += 1
+        return True
 
     def send_text(mut self, dst: NetEndpoint, text: String) -> Bool:
         var slot = self._find_slot_by_endpoint(dst)
@@ -1188,17 +1513,21 @@ struct _BridgePeer(Copyable, Movable):
 
 
 struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
-    """Bridges `<flint-stage room="...">` browser WebSocket peers into native UDP `NetHub` / `RollbackSession` rooms
-    and relays lightweight JSON `RTCDataChannel` SDP/ICE signaling between browser peers."""
+    """Bridges `<flint-stage room="...">` browser WebSocket & WebRTC DTLS/SCTP peers into native UDP
+    `NetHub` / `RollbackSession` rooms and serves SDP `a=fingerprint`/`a=ice-ufrag` answers."""
     var ws: WsTransport
     var udp: Self.U
     var native_relay_ep: NetEndpoint
     var bridge_peers: List[_BridgePeer]
     var ws_views: List[DatagramView]
     var udp_views: List[DatagramView]
+    var rtc_session: WebRtcTransportSession
     var bridged_to_native: Int
     var bridged_to_browser: Int
     var signaling_relayed: Int
+    var sdp_answers_sent: Int
+    var dtls_handshakes_completed: Int
+    var rtc_frames_bridged: Int
     var auto_register_relay: Bool
     var seq: UInt16
 
@@ -1217,9 +1546,13 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             self.bridge_peers.append(_BridgePeer())
         self.ws_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
         self.udp_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
+        self.rtc_session = WebRtcTransportSession(is_server=True)
         self.bridged_to_native = 0
         self.bridged_to_browser = 0
         self.signaling_relayed = 0
+        self.sdp_answers_sent = 0
+        self.dtls_handshakes_completed = 0
+        self.rtc_frames_bridged = 0
         self.auto_register_relay = auto_register_relay
         self.seq = 0
 
@@ -1367,6 +1700,70 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 return i
         return -1
 
+    @staticmethod
+    def _is_sdp_offer_text(txt: String) -> Bool:
+        return txt.find('"type":"offer"') >= 0 or txt.find('"type": "offer"') >= 0
+
+    def _handle_dtls_datagram(mut self, sender: NetEndpoint, pkt: List[UInt8]) -> Int:
+        """Processes an incoming RFC 7983 DTLS/SCTP UDP datagram via `self.rtc_session`."""
+        if len(pkt) < DTLS_RECORD_HEADER_BYTES:
+            return 0
+        var moved = 0
+        var was_done = self.rtc_session.dtls.handshake_complete
+        if pkt[0] == TLS_CONTENT_HANDSHAKE or not was_done:
+            var hs_res = self.rtc_session.handle_dtls_record(pkt, sender)
+            if hs_res[0]:
+                if len(hs_res[1]) > 0:
+                    _ = self.udp.send_raw(sender, Int(hs_res[1].unsafe_ptr()), len(hs_res[1]))
+                    _ = len(hs_res[1])
+                if not was_done and self.rtc_session.dtls.handshake_complete:
+                    self.dtls_handshakes_completed += 1
+                moved += 1
+            return moved
+        # Epoch >= 1 application data: decrypt DTLS + SCTP DataChannelFrame and bridge to native relay
+        var dc = self.rtc_session.open_data_channel_frame(pkt)
+        if dc[0] and len(dc[1].payload) > 0:
+            self.rtc_frames_bridged += 1
+            moved += 1
+            # Forward bridged DataChannel payload to native relay if an active bridge slot exists
+            for b in range(len(self.bridge_peers)):
+                if not self.bridge_peers[b].active:
+                    continue
+                if RELAY_HEADER_BYTES + len(dc[1].payload) <= UDP_MAX_DATAGRAM_BYTES:
+                    self.seq += 1
+                    var hdr = RelayForwardHeader(
+                        session_token=self.bridge_peers[b].session_token,
+                        src_peer=self.bridge_peers[b].peer_id,
+                        dst_peer=self.bridge_peers[b].default_dst_peer,
+                        flags=RELAY_FLAG_DATA,
+                        seq=self.seq,
+                        hop_ttl=1,
+                    )
+                    var out = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES + len(dc[1].payload))
+                    hdr.write_into(out)
+                    _ = external_call["memcpy", Int](
+                        Int(out.unsafe_ptr()) + RELAY_HEADER_BYTES,
+                        Int(dc[1].payload.unsafe_ptr()),
+                        Int64(len(dc[1].payload)),
+                    )
+                    if self.udp.send_raw(self.native_relay_ep, Int(out.unsafe_ptr()), len(out)):
+                        self.bridged_to_native += 1
+                    _ = len(out)
+                break
+        return moved
+
+    def poll_with_relay(mut self, mut relay: RelayServer) -> Int:
+        """Drains RFC 7983 DTLS datagrams demuxed by `relay.pop_dtls_datagram()` into `rtc_session`
+        and executes normal `WebBridgeGateway.poll()`."""
+        var moved = 0
+        while True:
+            var dm = relay.pop_dtls_datagram()
+            if not dm[0]:
+                break
+            moved += self._handle_dtls_datagram(dm[1], dm[2])
+        moved += self.poll()
+        return moved
+
     def poll(mut self) -> Int:
         var moved = 0
         # 1. Browser WS -> Native UDP (`RelayForwardHeader` encapsulation)
@@ -1423,7 +1820,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 moved += 1
             _ = len(out)
 
-        # 2. Browser WS_OP_TEXT -> handle `{type:'join'}` -> `{type:'roster'}` + RTCDataChannel SDP/ICE fan-out
+        # 2. Browser WS_OP_TEXT -> handle `{type:'join'}`, SDP `offer` -> gateway `answer`, + peer SDP/ICE fan-out
         for slot in range(len(self.ws.conns)):
             if not self.ws.conns[slot].active or not self.ws.conns[slot].upgraded:
                 continue
@@ -1449,20 +1846,70 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                                 if self._send_roster_json(other):
                                     moved += 1
                     continue
+                if Self._is_sdp_offer_text(txt):
+                    var relayed_peer = False
+                    if self.bridge_peers[slot].active:
+                        var tok = self.bridge_peers[slot].session_token
+                        for other in range(len(self.bridge_peers)):
+                            if other != slot and self.bridge_peers[other].active and self.bridge_peers[other].session_token == tok:
+                                if self.ws.send_text(self.bridge_peers[other].ws_endpoint, txt):
+                                    self.signaling_relayed += 1
+                                    moved += 1
+                                    relayed_peer = True
+                    # Direct WebRTC gateway SDP answer with live a=fingerprint / a=ice-ufrag
+                    if (not relayed_peer) or txt.find('"target":"gateway"') >= 0:
+                        var udp_port = Int(self.udp.local_endpoint().port)
+                        var ans = self.rtc_session.build_sdp_answer_json(
+                            txt, "127.0.0.1", udp_port if udp_port > 0 else 7777
+                        )
+                        var ans_ep = self.ws.conns[slot].endpoint
+                        if self.ws.send_text(ans_ep, ans):
+                            self.sdp_answers_sent += 1
+                            moved += 1
+                    continue
                 if not self.bridge_peers[slot].active:
                     continue
                 var tok = self.bridge_peers[slot].session_token
-                # Relay SDP offer / answer / ICE candidate JSON to other browser peers in the same room
+                # Relay SDP answer / ICE candidate JSON to other browser peers in the same room
                 for other in range(len(self.bridge_peers)):
                     if other != slot and self.bridge_peers[other].active and self.bridge_peers[other].session_token == tok:
                         if self.ws.send_text(self.bridge_peers[other].ws_endpoint, txt):
                             self.signaling_relayed += 1
                             moved += 1
 
-        # 3. Native UDP (`RelayForwardHeader`) -> Browser WS binary frame
+        # 3. Native UDP: STUN / DTLS (RFC 7983) / `RelayForwardHeader` -> Browser WS binary frame
         var n_udp = self.udp.recv_batch(self.udp_views)
         for i in range(n_udp):
             var v = self.udp_views[i]
+            if v.length <= 0 or v.data_ptr == 0:
+                continue
+            var p0 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=v.data_ptr)
+            # 3a. RFC 5389 STUN Binding Request
+            if v.length >= STUN_HEADER_BYTES and (p0[unsafe_offset=0] & UInt8(0xC0)) == 0:
+                var cookie_be = (
+                    (UInt32(p0[unsafe_offset=4]) << 24)
+                    | (UInt32(p0[unsafe_offset=5]) << 16)
+                    | (UInt32(p0[unsafe_offset=6]) << 8)
+                    | UInt32(p0[unsafe_offset=7])
+                )
+                if cookie_be == STUN_MAGIC_COOKIE:
+                    var sraw = List[UInt8](capacity=v.length)
+                    for b in range(v.length):
+                        sraw.append(p0[unsafe_offset=b])
+                    var sres = self.rtc_session.handle_stun_binding(sraw, v.sender)
+                    if sres[0] and len(sres[1]) > 0:
+                        _ = self.udp.send_raw(v.sender, Int(sres[1].unsafe_ptr()), len(sres[1]))
+                        _ = len(sres[1])
+                        moved += 1
+                    continue
+            # 3b. RFC 7983 DTLS handshake or SCTP application record
+            if v.length >= DTLS_RECORD_HEADER_BYTES and classify_udp_datagram(p0[unsafe_offset=0]) == UDP_DEMUX_DTLS:
+                var draw = List[UInt8](capacity=v.length)
+                for b in range(v.length):
+                    draw.append(p0[unsafe_offset=b])
+                moved += self._handle_dtls_datagram(v.sender, draw)
+                continue
+            # 3c. Native RelayForwardHeader -> Browser WS
             if v.length <= RELAY_HEADER_BYTES:
                 continue
             var parsed = RelayForwardHeader.parse_from_ptr(v.data_ptr, v.length)
@@ -2861,13 +3308,97 @@ struct DataChannelFrame(Copyable, Movable):
         return (True, out^)
 
 
+comptime DTLS_HS_HELLO_VERIFY_REQUEST: UInt8 = 3
+comptime DTLS_HANDSHAKE_HEADER_BYTES: Int = 12
+
+
+def _dtls_wrap_handshake_epoch0(
+    msg_type: UInt8,
+    msg_seq: UInt16,
+    record_seq: UInt64,
+    body: List[UInt8],
+) -> List[UInt8]:
+    """Wraps a DTLS 1.2 epoch-0 handshake payload in a 13-byte DTLS record header + 12-byte DTLS handshake header
+    (`msg_type(1)|length(3)|message_seq(2)|fragment_offset(3)|fragment_length(3)`)."""
+    var blen = len(body)
+    var hs_len = DTLS_HANDSHAKE_HEADER_BYTES + blen
+    var out = List[UInt8](capacity=DTLS_RECORD_HEADER_BYTES + hs_len)
+    # 13-byte DTLS record header (epoch=0)
+    out.append(TLS_CONTENT_HANDSHAKE)
+    _tls_put_u16_be(out, DTLS_VERSION_1_2)
+    _tls_put_u16_be(out, UInt16(0))  # epoch 0
+    for s in range(6):
+        out.append(UInt8((record_seq >> UInt64(40 - s * 8)) & UInt64(0xFF)))
+    _tls_put_u16_be(out, UInt16(hs_len))
+    # 12-byte DTLS handshake header (RFC 6347 §4.2.2)
+    out.append(msg_type)
+    _tls_put_u24_be(out, blen)
+    _tls_put_u16_be(out, msg_seq)
+    _tls_put_u24_be(out, 0)  # fragment_offset = 0
+    _tls_put_u24_be(out, blen)  # fragment_length = blen
+    for i in range(blen):
+        out.append(body[i])
+    return out^
+
+
+def _dtls_unwrap_handshake_epoch0(
+    record: List[UInt8],
+) -> Tuple[Bool, UInt8, UInt16, List[UInt8]]:
+    """Parses a 13-byte epoch-0 DTLS record header + 12-byte DTLS handshake header."""
+    if (
+        len(record) < DTLS_RECORD_HEADER_BYTES + DTLS_HANDSHAKE_HEADER_BYTES
+        or record[0] != TLS_CONTENT_HANDSHAKE
+    ):
+        return (False, UInt8(0), UInt16(0), List[UInt8]())
+    var ver = _tls_get_u16_be(record, 1)
+    var epoch = _tls_get_u16_be(record, 3)
+    var rec_len = Int(_tls_get_u16_be(record, 11))
+    if (
+        ver != DTLS_VERSION_1_2
+        or epoch != UInt16(0)
+        or DTLS_RECORD_HEADER_BYTES + rec_len > len(record)
+        or rec_len < DTLS_HANDSHAKE_HEADER_BYTES
+    ):
+        return (False, UInt8(0), UInt16(0), List[UInt8]())
+    var off = DTLS_RECORD_HEADER_BYTES
+    var msg_type = record[off]
+    var total_len = _tls_get_u24_be(record, off + 1)
+    var msg_seq = _tls_get_u16_be(record, off + 4)
+    var frag_off = _tls_get_u24_be(record, off + 6)
+    var frag_len = _tls_get_u24_be(record, off + 9)
+    if (
+        frag_off != 0
+        or frag_len != total_len
+        or DTLS_HANDSHAKE_HEADER_BYTES + frag_len > rec_len
+    ):
+        return (False, UInt8(0), UInt16(0), List[UInt8]())
+    var body = List[UInt8](capacity=frag_len)
+    for i in range(frag_len):
+        body.append(record[off + DTLS_HANDSHAKE_HEADER_BYTES + i])
+    return (True, msg_type, msg_seq, body^)
+
+
+def _hex_upper_byte(b: UInt8) -> String:
+    comptime HEX = "0123456789ABCDEF"
+    var hb = HEX.as_bytes()
+    var out = List[UInt8](capacity=2)
+    out.append(hb[Int((b >> 4) & 0x0F)])
+    out.append(hb[Int(b & 0x0F)])
+    return String(unsafe_from_utf8=out)
+
+
 struct WebRtcTransportSession(Movable):
-    """Pure-Mojo WebRTC ICE-Lite + 13-byte DTLS + RFC 4960/3758 SCTP `RTCDataChannel` session."""
+    """Pure-Mojo WebRTC ICE-Lite + epoch-0 DTLS 1.2 handshake + 13-byte DTLS + RFC 4960/3758 SCTP `RTCDataChannel` session."""
     var ice_ufrag: String
     var ice_pwd: List[UInt8]
     var ice_nominated: Bool
     var remote_endpoint: NetEndpoint
     var dtls: Tls13Session
+    var dtls_cookie_secret: List[UInt8]
+    var dtls_hs_tx_seq: UInt64
+    var dtls_hs_msg_seq: UInt16
+    var dtls_hvr_sent: Int
+    var dtls_cookie_verified: Bool
     var sctp_local_port: UInt16
     var sctp_remote_port: UInt16
     var sctp_local_vtag: UInt32
@@ -2889,10 +3420,22 @@ struct WebRtcTransportSession(Movable):
         ice_pwd: List[UInt8] = List[UInt8](),
     ):
         self.ice_ufrag = ice_ufrag
-        self.ice_pwd = ice_pwd.copy()
+        if len(ice_pwd) > 0:
+            self.ice_pwd = ice_pwd.copy()
+        else:
+            var def_pwd = String("flint-webrtc-ice-pwd-v10")
+            self.ice_pwd = List[UInt8](capacity=def_pwd.byte_length())
+            for i in range(def_pwd.byte_length()):
+                self.ice_pwd.append(def_pwd.as_bytes()[i])
         self.ice_nominated = False
         self.remote_endpoint = NetEndpoint()
         self.dtls = Tls13Session(is_server=is_server)
+        self.dtls_cookie_secret = List[UInt8]()
+        _ = fill_secure_random(self.dtls_cookie_secret, 32)
+        self.dtls_hs_tx_seq = 0
+        self.dtls_hs_msg_seq = 0
+        self.dtls_hvr_sent = 0
+        self.dtls_cookie_verified = False
         self.sctp_local_port = 5000
         self.sctp_remote_port = 5000
         self.sctp_local_vtag = UInt32(0x464C4E54) if is_server else UInt32(0x57525443)
@@ -2906,6 +3449,203 @@ struct WebRtcTransportSession(Movable):
         self.frames_received = 0
         self.sacks_sent = 0
         self.forward_tsns_sent = 0
+
+    def _compute_dtls_cookie(self, sender: NetEndpoint) -> List[UInt8]:
+        var msg = List[UInt8](capacity=18)
+        for s in range(8):
+            msg.append(UInt8((sender.addr_hi >> UInt64(s * 8)) & 0xFF))
+        for s in range(8):
+            msg.append(UInt8((sender.addr_lo >> UInt64(s * 8)) & 0xFF))
+        _tls_put_u16_be(msg, sender.port)
+        var mac = hmac_sha256(self.dtls_cookie_secret, msg)
+        var out = List[UInt8](capacity=16)
+        for i in range(16):
+            out.append(mac[i])
+        return out^
+
+    def cert_fingerprint_sha256(mut self) -> String:
+        """Returns the RFC 8122 SHA-256 certificate fingerprint (`XX:XX:...`) for SDP `a=fingerprint`."""
+        _ = self.dtls._ensure_server_cert()
+        var digest = sha256(self.dtls.cert_der)
+        var out = String("")
+        for i in range(len(digest)):
+            if i > 0:
+                out += ":"
+            out += _hex_upper_byte(digest[i])
+        return out
+
+    def build_sdp_answer(
+        mut self,
+        offer_sdp: String,
+        host_ip: String = String("127.0.0.1"),
+        udp_port: Int = 7777,
+    ) -> String:
+        """Generates a WebRTC SDP answer containing `a=fingerprint:sha-256`, `a=ice-ufrag`, `a=ice-pwd`,
+        `a=ice-lite`, and `m=application ... UDP/DTLS/SCTP webrtc-datachannel`."""
+        _ = offer_sdp
+        var fp = self.cert_fingerprint_sha256()
+        var pwd_str = String(unsafe_from_utf8=self.ice_pwd)
+        return (
+            "v=0\r\n"
+            + "o=- 4611731400430051336 2 IN IP4 " + host_ip + "\r\n"
+            + "s=flint-webrtc\r\n"
+            + "t=0 0\r\n"
+            + "a=ice-lite\r\n"
+            + "a=group:BUNDLE 0\r\n"
+            + "m=application " + String(udp_port) + " UDP/DTLS/SCTP webrtc-datachannel\r\n"
+            + "c=IN IP4 " + host_ip + "\r\n"
+            + "a=mid:0\r\n"
+            + "a=ice-ufrag:" + self.ice_ufrag + "\r\n"
+            + "a=ice-pwd:" + pwd_str + "\r\n"
+            + "a=fingerprint:sha-256 " + fp + "\r\n"
+            + "a=setup:passive\r\n"
+            + "a=sctp-port:" + String(Int(self.sctp_local_port)) + "\r\n"
+            + "a=candidate:1 1 UDP 2130706431 " + host_ip + " " + String(udp_port) + " typ host\r\n"
+        )
+
+    def build_sdp_answer_json(
+        mut self,
+        offer_json: String,
+        host_ip: String = String("127.0.0.1"),
+        udp_port: Int = 7777,
+    ) -> String:
+        """Wraps `build_sdp_answer` in signaling JSON with `a=fingerprint` & `a=ice-ufrag` escaped cleanly."""
+        var sdp = self.build_sdp_answer(offer_json, host_ip, udp_port)
+        var fp = self.cert_fingerprint_sha256()
+        var esc = String("")
+        var sb = sdp.as_bytes()
+        for i in range(len(sb)):
+            var c = sb[i]
+            if c == UInt8(13):
+                esc += "\\r"
+            elif c == UInt8(10):
+                esc += "\\n"
+            elif c == UInt8(ord('"')):
+                esc += '\\"'
+            else:
+                var tmp = List[UInt8](capacity=1)
+                tmp.append(c)
+                esc += String(unsafe_from_utf8=tmp)
+        return (
+            '{"type":"answer","sdp":"'
+            + esc
+            + '","fingerprint":"sha-256 '
+            + fp
+            + '","iceUfrag":"'
+            + self.ice_ufrag
+            + '"}'
+        )
+
+    def build_dtls_client_hello(
+        mut self,
+        cookie: List[UInt8] = List[UInt8](),
+        sni_host: String = String("rtc.flint.dev"),
+    ) -> List[UInt8]:
+        """Builds an epoch-0 DTLS 1.2 ClientHello record with 12-byte DTLS handshake header + optional cookie."""
+        var inner_ch = tls13_build_client_hello(self.dtls, sni_host)
+        var body = List[UInt8](capacity=3 + len(cookie) + len(inner_ch))
+        _tls_put_u16_be(body, DTLS_VERSION_1_2)
+        body.append(UInt8(min(255, len(cookie))))
+        for i in range(min(255, len(cookie))):
+            body.append(cookie[i])
+        for i in range(len(inner_ch)):
+            body.append(inner_ch[i])
+        var seq = self.dtls_hs_tx_seq
+        var mseq = self.dtls_hs_msg_seq
+        self.dtls_hs_tx_seq += 1
+        self.dtls_hs_msg_seq += 1
+        return _dtls_wrap_handshake_epoch0(TLS_HS_CLIENT_HELLO, mseq, seq, body)
+
+    def handle_dtls_record(
+        mut self, record: List[UInt8], sender: NetEndpoint
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Advances the epoch-0 DTLS 1.2 handshake (`ClientHello` -> `HelloVerifyRequest` -> `ClientHello(cookie)`
+        -> `ServerHello+Cert+Verify+Finished` -> `ClientFinished` -> `handshake_complete=True`)."""
+        var unw = _dtls_unwrap_handshake_epoch0(record)
+        if not unw[0]:
+            return (False, List[UInt8]())
+        var msg_type = unw[1]
+        ref body = unw[3]
+
+        if self.dtls.is_server:
+            if msg_type == TLS_HS_CLIENT_HELLO:
+                if len(body) < 3:
+                    return (False, List[UInt8]())
+                var c_len = Int(body[2])
+                if 3 + c_len > len(body):
+                    return (False, List[UInt8]())
+                var expected_cookie = self._compute_dtls_cookie(sender)
+                var cookie_ok = False
+                if c_len == len(expected_cookie):
+                    var got_cookie = List[UInt8](capacity=c_len)
+                    for i in range(c_len):
+                        got_cookie.append(body[3 + i])
+                    cookie_ok = constant_time_eq(got_cookie, expected_cookie)
+                if not cookie_ok:
+                    # RFC 6347 §4.2.1: emit stateless HelloVerifyRequest (msg_type = 3)
+                    var hvr_body = List[UInt8](capacity=3 + len(expected_cookie))
+                    _tls_put_u16_be(hvr_body, DTLS_VERSION_1_2)
+                    hvr_body.append(UInt8(len(expected_cookie)))
+                    for i in range(len(expected_cookie)):
+                        hvr_body.append(expected_cookie[i])
+                    var seq = self.dtls_hs_tx_seq
+                    var mseq = self.dtls_hs_msg_seq
+                    self.dtls_hs_tx_seq += 1
+                    self.dtls_hs_msg_seq += 1
+                    self.dtls_hvr_sent += 1
+                    return (
+                        True,
+                        _dtls_wrap_handshake_epoch0(DTLS_HS_HELLO_VERIFY_REQUEST, mseq, seq, hvr_body),
+                    )
+                self.dtls_cookie_verified = True
+                self.remote_endpoint = sender
+                var inner_ch = List[UInt8](capacity=len(body) - (3 + c_len))
+                for i in range(3 + c_len, len(body)):
+                    inner_ch.append(body[i])
+                var sh = tls13_build_server_hello(self.dtls, inner_ch)
+                if not sh[0]:
+                    return (False, List[UInt8]())
+                var seq = self.dtls_hs_tx_seq
+                var mseq = self.dtls_hs_msg_seq
+                self.dtls_hs_tx_seq += 1
+                self.dtls_hs_msg_seq += 1
+                return (
+                    True,
+                    _dtls_wrap_handshake_epoch0(TLS_HS_SERVER_HELLO, mseq, seq, sh[1]),
+                )
+            elif msg_type == TLS_HS_FINISHED:
+                var ok = tls13_process_client_finished(self.dtls, body)
+                return (ok, List[UInt8]())
+            return (False, List[UInt8]())
+        else:
+            if msg_type == DTLS_HS_HELLO_VERIFY_REQUEST:
+                if len(body) < 3:
+                    return (False, List[UInt8]())
+                var c_len = Int(body[2])
+                if 3 + c_len > len(body):
+                    return (False, List[UInt8]())
+                var cookie = List[UInt8](capacity=c_len)
+                for i in range(c_len):
+                    cookie.append(body[3 + i])
+                # Reset TLS 1.3 handshake transcript before retrying ClientHello with cookie
+                self.dtls = Tls13Session(is_server=False)
+                var retry_ch = self.build_dtls_client_hello(cookie)
+                return (True, retry_ch^)
+            elif msg_type == TLS_HS_SERVER_HELLO:
+                if not tls13_process_server_hello(self.dtls, body):
+                    return (False, List[UInt8]())
+                var cfin = tls13_build_client_finished(self.dtls)
+                if len(cfin) == 0:
+                    return (False, List[UInt8]())
+                var seq = self.dtls_hs_tx_seq
+                var mseq = self.dtls_hs_msg_seq
+                self.dtls_hs_tx_seq += 1
+                self.dtls_hs_msg_seq += 1
+                return (
+                    True,
+                    _dtls_wrap_handshake_epoch0(TLS_HS_FINISHED, mseq, seq, cfin),
+                )
+            return (False, List[UInt8]())
 
     def handle_stun_binding(
         mut self, req_bytes: List[UInt8], sender: NetEndpoint

@@ -39,10 +39,12 @@ from flint.audio.acoustics import (
     trace_multiband_room_acoustics,
 )
 from flint.audio.ambisonics import (
+    HOA_CHANNELS,
     HoaBus,
     HoaDecoder,
     HoaRotator,
     HrirBinauralDecoder,
+    encode_sofa_hdf5_bytes,
     hoa_encode_dir,
 )
 from flint.audio.beat_sync import LiveBeatClock
@@ -129,6 +131,7 @@ from flint.audio.wasm_worklet import (
     flint_audio_get_telemetry,
     flint_audio_init,
     flint_audio_load_foley_params,
+    flint_audio_load_foley_recipe_40f,
     flint_audio_render_128,
 )
 from flint.assets.json import parse_json
@@ -161,6 +164,7 @@ from flint.net.voip import (
     VOIP_CH_TEAM,
     VOIP_FRAME_SAMPLES,
     VOIP_SAMPLE_RATE,
+    VOIP_WIDEBAND_SAMPLE_RATE,
     VoipChannelPacket,
     VoipJitterBuffer,
     VoipPeerAoi,
@@ -1545,6 +1549,192 @@ def test_round5_v9f_audio_wasm_cad_terrain_cutover() raises:
     print("  [PASS] Round 5 v9-F Cutover: Opcode-40, VoiceTap, BiomeAudio v2, MagentaRT, 32-float WASM, scalar_expr/mate/edit, STEP RT & Terrain Flow")
 
 
+def test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip() raises:
+    # 1. True 3rd-order HOA mode in AudioServer + FFT PartitionedConvolver SH-HRIR + SOFA/HDF5 reader
+    var hrir = HrirBinauralDecoder(Float32(48000.0))
+    var src_mono = List[Float32](length=128, fill=Float32(0.0))
+    for i in range(128):
+        src_mono[i] = sin(Float32(i) * Float32(0.18)) * Float32(0.5)
+    var out_lr = List[Float32](length=256, fill=Float32(0.0))
+    hrir.render_source_hrir(src_mono, Float32(0.6), Float32(0.15), out_lr, 128, additive=False)
+    assert_true(_rms_interleaved(out_lr, 0, 128) > Float32(0.01))
+    # Pure-Mojo SOFA/HDF5 v2 encode -> load_sofa_bytes round-trip
+    var sofa_az = List[Float32]()
+    var sofa_el = List[Float32]()
+    var sofa_irl = List[Float32]()
+    var sofa_irr = List[Float32]()
+    var sofa_m = 4
+    var sofa_n = 32
+    for mi in range(sofa_m):
+        sofa_az.append(Float32(mi) * Float32(90.0))
+        sofa_el.append(Float32(0.0))
+        for ni in range(sofa_n):
+            sofa_irl.append(Float32(0.8) if ni == 2 else Float32(0.0))
+            sofa_irr.append(Float32(0.6) if ni == 4 else Float32(0.0))
+    var sofa_bytes = encode_sofa_hdf5_bytes(Float32(48000.0), sofa_az, sofa_el, sofa_irl, sofa_irr, sofa_n)
+    assert_true(hrir.load_sofa_bytes(sofa_bytes))
+    assert_true(hrir.sofa_loaded)
+    assert_equal(hrir.sofa_measurements_loaded, sofa_m)
+    # PartitionedConvolver FFT SH-HRIR decode on 16-ch HoaBus
+    var hbus = HoaBus(128)
+    var w16 = hoa_encode_dir(Vec3(0.7, 0.2, 0.68).normalized())
+    for i in range(128):
+        var s = src_mono[i]
+        var base = i * HOA_CHANNELS
+        for ch in range(HOA_CHANNELS):
+            hbus.samples[base + ch] = s * w16[ch]
+    var hoa_lr = List[Float32](length=256, fill=Float32(0.0))
+    hrir.decode_hoa_binaural_frames(hbus, hoa_lr, 128, additive=False)
+    assert_true(hrir.fft_blocks_processed >= 2)
+    assert_true(_rms_interleaved(hoa_lr, 0, 128) > Float32(0.01))
+
+    # Live AudioServer in true 3rd-order HOA mode
+    var srv_hoa = AudioServer(48000, 128)
+    srv_hoa.set_hrir_binaural_mode(True, use_hoa=True)
+    srv_hoa.set_listener(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 1.0), Vec3(0.0, 1.0, 0.0), Vec3())
+    var tone_pcm16 = List[Int16](length=2048, fill=Int16(0))
+    for i in range(2048):
+        tone_pcm16[i] = Int16(Int(sin(Float32(i) * Float32(0.09)) * Float32(18000.0)))
+    var aid_hoa = srv_hoa.register_pcm16_asset(tone_pcm16, 1, 48000)
+    assert_true(aid_hoa >= 0)
+    _ = srv_hoa.play_3d(aid_hoa, Vec3(3.0, 0.5, 2.0), Vec3(), Float32(1.0))
+    var hoa_pcm = _render_offline_block(srv_hoa, 512)
+    assert_true(_rms_interleaved(hoa_pcm, 64, 448) > Float32(0.005))
+    srv_hoa.stop()
+
+    # 2. ModalMaterialRecipe JSON "na"/"nd" round-trip + 40-float WASM foley loader
+    var rec = ModalMaterialRecipe("v10_ceramic")
+    rec.base_freq_hz = Float32(520.0)
+    rec.noise_attack_sec = Float32(0.009)
+    rec.noise_decay_sec = Float32(0.145)
+    rec.scrape_gain = Float32(0.35)
+    rec.noise_bands[2] = Float32(0.45)
+    rec.noise_bands[5] = Float32(0.30)
+    var rec_json = rec.to_json()
+    assert_true(rec_json.find('"na":') >= 0 and rec_json.find('"nd":') >= 0)
+    var rec_rt = ModalMaterialRecipe.from_json(rec_json)
+    assert_true(abs(rec_rt.noise_attack_sec - Float32(0.009)) < Float32(0.002))
+    assert_true(abs(rec_rt.noise_decay_sec - Float32(0.145)) < Float32(0.005))
+
+    var params40 = rec_rt.to_wasm_worklet_params_full()
+    assert_equal(len(params40), 40)
+    var weng40 = WasmAudioEngine()
+    var wptr40 = Int(Pointer(to=weng40))
+    assert_equal(flint_audio_init(wptr40, Float32(48000.0)), Int32(0))
+    var mat40_id = flint_audio_load_foley_recipe_40f(wptr40, Int32(3), Int(params40.unsafe_ptr()))
+    assert_equal(mat40_id, Int32(11))
+    assert_true(weng40.custom_foley[3].active)
+    assert_true(abs(weng40.custom_foley[3].noise_decay_sec - Float32(0.145)) < Float32(0.005))
+    _ = flint_audio_foley_hit(wptr40, mat40_id, Float32(0.85), Float32(1.0), Float32(0.1))
+    var wl40 = List[Float32](length=128, fill=Float32(0.0))
+    var wr40 = List[Float32](length=128, fill=Float32(0.0))
+    _ = flint_audio_render_128(wptr40, Int(wl40.unsafe_ptr()), Int(wr40.unsafe_ptr()))
+    var e40 = Float32(0.0)
+    for i in range(128):
+        e40 += abs(wl40[i]) + abs(wr40[i])
+    assert_true(e40 > Float32(0.05))
+    _ = len(params40)
+    _ = weng40.sample_rate
+
+    # 3. Cycles: SynthDef redefinition overwrites engine_a on crossfade + new delay/lfo_ugen/fm_ugen/svf_mod builtins
+    var prog_ugens = run_program(
+        'synthdef "v10pad" (delay 18 0.45 0.35 (svf_mod 900 1.4 (lfo_ugen 4.0 300.0 "tri") 0.8 (fm_ugen 1.0 2.0 1.5 0.4)))\n'
+        'd1 (s "v10pad" # delay 0.35 # gain 0.6)\n'
+    )
+    assert_true(len(prog_ugens.synthdefs) == 1)
+    assert_true(len(prog_ugens.synthdefs[0].nodes) >= 4)
+
+    var stem = CyclesStemNode(48000)
+    var src_v1 = 'setcps 2.0\nsynthdef "lead" (osc "sine" 1.0)\nd1 (s "lead" # note "0 4 7 12")\n'
+    var src_v2 = 'setcps 2.0\nsynthdef "lead" (osc "saw" 1.0)\nd1 (s "lead" # note "0 4 7 12")\n'
+    var p_v2 = run_program(src_v2)
+    assert_true(stem.load_pattern(src_v1))
+    assert_true(stem.queue_quantized_transition(src_v2, crossfade_cycles=Float32(0.125)))
+    var stem_lr = List[Float32](length=2048, fill=Float32(0.0))
+    for _ in range(40):
+        stem.mix_into_bus(stem_lr, 1024)
+    assert_false(stem.has_pending_transition)
+    assert_false(stem.crossfading)
+    var sidx = stem.engine_a.find_synthdef("lead")
+    assert_true(sidx >= 0)
+    assert_equal(stem.engine_a.synthdefs[sidx].nodes[0].op, p_v2.synthdefs[0].nodes[0].op)
+
+    # 4. Wideband 24 kHz VOIP defaults + session AeadKey provisioning + auto-spawn VoipTalkerComponent + SR re-reg
+    var vsim2 = VirtualNetSim(seed=0x10E08, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var srv_hub2 = NetHub[VirtualEndpoint](vsim2.create_ipv4_peer(0, 9650), True)
+    var srv_ep2 = srv_hub2.local_endpoint()
+    var cli_hub2 = NetHub[VirtualEndpoint](vsim2.create_ipv4_peer(1, 9650), False)
+    var cid2 = cli_hub2.connect(srv_ep2)
+    assert_true(cli_hub2.send_unreliable(cid2, List[UInt8](), vsim2.now_ms()))
+
+    var srv_v = EngineApp(AppConfig(worker_threads=0))
+    srv_v.add_plugin(TransformPlugin())
+    srv_v.add_plugin(AudioPlugin(headless=True))
+    srv_v.add_plugin(VoipPlugin(local_talker_id=UInt32(1), loopback_mic=True))
+    srv_v.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    srv_v.add_plugin(NetPlugin())
+    srv_v.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(srv_hub2^)
+
+    var cli_v = EngineApp(AppConfig(worker_threads=0))
+    cli_v.add_plugin(TransformPlugin())
+    cli_v.add_plugin(AudioPlugin(headless=True))
+    cli_v.add_plugin(VoipPlugin(local_talker_id=UInt32(2), loopback_mic=True))
+    cli_v.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    cli_v.add_plugin(NetPlugin())
+    cli_v.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli_hub2^)
+
+    # Verify 24 kHz wideband default
+    assert_equal(
+        cli_v.resources.get_ptr[VoipRuntimeResource]().value()[unsafe_offset=0].sample_rate,
+        VOIP_WIDEBAND_SAMPLE_RATE,
+    )
+    # Run handshake frames so server welcomes client with session AeadKey + per-talker salt
+    var dt_v = Float32(0.02)
+    for _ in range(6):
+        cli_v.step_one_frame(dt_v)
+        vsim2.advance_ms(16.0)
+        srv_v.step_one_frame(dt_v)
+        vsim2.advance_ms(16.0)
+    assert_true(srv_v.resources.get_ptr[VoipRuntimeResource]().value()[unsafe_offset=0].voip_aead_enabled)
+    assert_true(cli_v.resources.get_ptr[VoipRuntimeResource]().value()[unsafe_offset=0].voip_aead_enabled)
+    assert_true(cli_v.resources.get_ptr[VoipRuntimeResource]().value()[unsafe_offset=0].voip_per_talker_salt)
+
+    # Now push wideband mic audio on client -> encrypted packet relayed -> server auto-spawns VoipTalkerComponent!
+    cli_v.resources.get_ptr_mut[VoipRuntimeResource]().value()[unsafe_offset=0].capture.push_loopback_sine(
+        Float32(420.0), Float32(0.7), 480 * 6
+    )
+    for _ in range(10):
+        cli_v.step_one_frame(dt_v)
+        vsim2.advance_ms(16.0)
+        srv_v.step_one_frame(dt_v)
+        vsim2.advance_ms(16.0)
+    ref srv_voip = srv_v.resources.get_ptr_mut[VoipRuntimeResource]().value()[unsafe_offset=0]
+    assert_true(srv_voip.auto_spawned_talkers >= 1)
+    assert_true(srv_voip.packets_rx >= 1)
+    # Dynamic live_ring_addr re-registration on sample_rate change
+    var t_ents = srv_v.world.query_entities(srv_v.world.bit_for[VoipTalkerComponent]())
+    assert_true(len(t_ents) >= 1)
+    var tc_ptr = srv_v.world.get_ptr_mut[VoipTalkerComponent](t_ents[0]).value()
+    tc_ptr[unsafe_offset=0].sample_rate = 16000
+    srv_v.step_one_frame(dt_v)
+    assert_true(srv_voip.ring_reregistrations >= 1)
+    cli_v.shutdown()
+    srv_v.shutdown()
+    _ = vsim2.now_ms()
+
+    # 5. MagentaRT atomic prompt synchronization
+    var mag_app = EngineApp(AppConfig(worker_threads=0))
+    mag_app.add_plugin(AudioPlugin(headless=True))
+    mag_app.add_plugin(MagentaRtMusicPlugin())
+    ref mag_res = mag_app.resources.get_ptr_mut[MagentaRtMusicResource]().value()[unsafe_offset=0]
+    mag_res.set_prompt("ambient warm analog synth pad", morph_seconds=1.5)
+    mag_app.step_one_frame(Float32(0.02))
+    assert_true(mag_res.box_addr != 0)
+    mag_app.shutdown()
+
+    print("  [PASS] Round 6 v10-E Cutover: True 3rd-Order HOA, FFT/SOFA HRIR, 40f WASM Foley, Cycles UGens/Redef, Wideband Encrypted Auto-Spawn VOIP & MagentaRT Lock")
+
+
 def main() raises:
     print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9 Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
@@ -1555,4 +1745,5 @@ def main() raises:
     test_round3_v7_audio_opus_and_worlds_cutovers()
     test_round4_v8_audio_opus_cycles_cutover()
     test_round5_v9f_audio_wasm_cad_terrain_cutover()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 + ROUND 5 v9-F CUTOVERS PASSED!")
+    test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 + ROUND 5 v9-F + ROUND 6 v10-E CUTOVERS PASSED!")

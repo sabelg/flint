@@ -61,6 +61,8 @@ from flint.net.voip import (
     VOIP_CH_TEAM,
     VOIP_FRAME_SAMPLES,
     VOIP_SAMPLE_RATE,
+    VOIP_WIDEBAND_FRAME_SAMPLES,
+    VOIP_WIDEBAND_SAMPLE_RATE,
     VoipChannelPacket,
     VoipJitterBuffer,
     VoipPeerAoi,
@@ -72,7 +74,13 @@ from flint.net.voip import (
 )
 from flint.platform.audio import AudioCaptureBackend
 from flint.platform.dsp import CytomicSVF, soft_clip_tanh
-from flint.scene.transform_hierarchy import GlobalTransform
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
+
+
+@always_inline
+def voip_talker_nonce_salt(session_salt: UInt32, talker_id: UInt32) -> UInt32:
+    """Derives a distinct per-talker 32-bit AEAD nonce salt under a shared session `AeadKey`."""
+    return session_salt ^ (talker_id * UInt32(0x9E3779B1))
 
 
 # ---------------------------------------------------------------------------
@@ -96,6 +104,7 @@ struct VoipTalkerComponent(Component, Copyable, Movable):
     var radio_bandpass: Bool
     var enable_occlusion: Bool
     var sample_rate: Int
+    var registered_sample_rate: Int
     var live_ring_addr: Int
     var asset_id: Int
     var handle: SoundHandle
@@ -123,7 +132,7 @@ struct VoipTalkerComponent(Component, Copyable, Movable):
         max_dist: Float32 = 35.0,
         radio_bandpass: Bool = False,
         enable_occlusion: Bool = True,
-        sample_rate: Int = VOIP_SAMPLE_RATE,
+        sample_rate: Int = VOIP_WIDEBAND_SAMPLE_RATE,
     ):
         self.talker_id = talker_id
         self.channel = channel
@@ -135,6 +144,7 @@ struct VoipTalkerComponent(Component, Copyable, Movable):
         self.radio_bandpass = radio_bandpass or (channel == VOIP_CH_RADIO)
         self.enable_occlusion = enable_occlusion
         self.sample_rate = max(8000, min(48000, sample_rate))
+        self.registered_sample_rate = 0
         self.live_ring_addr = 0
         self.asset_id = -1
         self.handle = SoundHandle()
@@ -192,12 +202,16 @@ struct VoipRuntimeResource(Resource, Movable):
     var voip_aead_enabled: Bool
     var voip_aead_key: AeadKey
     var voip_aead_salt: UInt32
+    var voip_per_talker_salt: Bool
+    var auto_spawn_talkers: Bool
+    var auto_spawned_talkers: Int
+    var ring_reregistrations: Int
 
     def __init__(
         out self,
         local_talker_id: UInt32 = 1,
-        sample_rate: Int = VOIP_SAMPLE_RATE,
-        frame_samples: Int = VOIP_FRAME_SAMPLES,
+        sample_rate: Int = VOIP_WIDEBAND_SAMPLE_RATE,
+        frame_samples: Int = VOIP_WIDEBAND_FRAME_SAMPLES,
     ):
         var sr = max(8000, min(48000, sample_rate))
         var fs = max(64, min(2048, frame_samples))
@@ -231,12 +245,29 @@ struct VoipRuntimeResource(Resource, Movable):
         self.voip_aead_enabled = False
         self.voip_aead_key = AeadKey()
         self.voip_aead_salt = UInt32(0)
+        self.voip_per_talker_salt = False
+        self.auto_spawn_talkers = True
+        self.auto_spawned_talkers = 0
+        self.ring_reregistrations = 0
 
-    def set_voice_aead_key(mut self, key: AeadKey, nonce_salt: UInt32 = 0):
-        """Enables ChaCha20-Poly1305 AEAD encryption on wideband Opus VOIP frames."""
+    def set_voice_aead_key(
+        mut self,
+        key: AeadKey,
+        nonce_salt: UInt32 = 0,
+        per_talker_salt: Bool = False,
+    ):
+        """Enables ChaCha20-Poly1305 AEAD encryption on wideband Opus VOIP frames.
+        When `per_talker_salt=True`, derives a unique per-talker salt via `voip_talker_nonce_salt`."""
         self.voip_aead_key = key
         self.voip_aead_salt = nonce_salt
+        self.voip_per_talker_salt = per_talker_salt
         self.voip_aead_enabled = True
+
+    @always_inline
+    def _effective_salt(self, talker_id: UInt32) -> UInt32:
+        if self.voip_per_talker_salt:
+            return voip_talker_nonce_salt(self.voip_aead_salt, talker_id)
+        return self.voip_aead_salt
 
     def open_loopback_mic(mut self):
         self.capture.open_loopback(self.sample_rate, 1, self.frame_samples)
@@ -283,13 +314,14 @@ struct VoipRuntimeResource(Resource, Movable):
                 self.frames_suppressed_vad += 1
                 continue
             var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
+            var tx_salt = self._effective_salt(self.local_talker_id)
             var encoded_voice = (
                 encode_voice_frame_opus_with(
                     self.opus_encoder,
                     clean_pcm,
                     self.local_seq,
                     key_opt,
-                    self.voip_aead_salt,
+                    tx_salt,
                 )
                 if self.use_opus_codec
                 else encode_voice_frame(clean_pcm, self.local_seq)
@@ -378,6 +410,7 @@ struct VoipRuntimeResource(Resource, Movable):
                 )
 
         # 1. Decode & dispatch inbound VOIP packets into matching talker jitter buffers
+        #    Auto-spawn a `VoipTalkerComponent` entity when an authenticated server-relayed packet arrives for an unknown talker.
         var t_mask = world.bit_for[VoipTalkerComponent]()
         var t_entities = world.query_entities(t_mask)
         var inbound = self.inbound_queue^
@@ -387,6 +420,7 @@ struct VoipRuntimeResource(Resource, Movable):
             if not dec[0]:
                 continue
             var tid = dec[1].talker_id
+            var matched = False
             for ei in range(len(t_entities)):
                 var tc_opt = world.get_ptr_mut[VoipTalkerComponent](t_entities[ei])
                 if not tc_opt:
@@ -394,13 +428,39 @@ struct VoipRuntimeResource(Resource, Movable):
                 ref tc = tc_opt.value()[unsafe_offset=0]
                 if tc.talker_id == tid:
                     var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
-                    tc.jitter.push_packet(dec[1].adpcm_payload, key_opt, self.voip_aead_salt)
+                    var rx_salt = self._effective_salt(tid)
+                    tc.jitter.push_packet(dec[1].adpcm_payload, key_opt, rx_salt)
                     tc.packets_received += 1
                     tc.channel = dec[1].channel
                     tc.spatial = dec[1].channel == VOIP_CH_PROXIMITY
                     tc.radio_bandpass = dec[1].channel == VOIP_CH_RADIO
                     self.packets_rx += 1
+                    matched = True
                     break
+            if not matched and self.auto_spawn_talkers and tid != self.local_talker_id:
+                var new_e = world.spawn()
+                var lt = LocalTransform()
+                lt.translation = dec[1].pos
+                var gt = GlobalTransform()
+                gt.translation = dec[1].pos
+                _ = world.insert[LocalTransform](new_e, lt)
+                _ = world.insert[GlobalTransform](new_e, gt^)
+                var new_tc = VoipTalkerComponent(
+                    talker_id=tid,
+                    channel=dec[1].channel,
+                    team_id=dec[1].team_id,
+                    spatial=dec[1].channel == VOIP_CH_PROXIMITY,
+                    max_dist=max(Float32(4.0), dec[1].max_range),
+                    sample_rate=self.sample_rate,
+                )
+                var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
+                var rx_salt = self._effective_salt(tid)
+                new_tc.jitter.push_packet(dec[1].adpcm_payload, key_opt, rx_salt)
+                new_tc.packets_received = 1
+                _ = world.insert[VoipTalkerComponent](new_e, new_tc^)
+                t_entities.append(new_e)
+                self.auto_spawned_talkers += 1
+                self.packets_rx += 1
 
         # 2. Pump each talker's jitter buffer -> lock-free SPSC live PCM -> AudioServer BUS_VOICE
         var total_pushed = 0
@@ -412,11 +472,21 @@ struct VoipRuntimeResource(Resource, Movable):
                 continue
             ref tc = tc_opt.value()[unsafe_offset=0]
 
-            # Lazy-register lock-free SPSC live-PCM asset on AudioServer
-            if tc.asset_id < 0 or tc.live_ring_addr == 0:
-                var reg = server.register_live_pcm_ring(tc.sample_rate)
+            # Lazy-register or dynamically re-register lock-free SPSC live-PCM asset when sample_rate changes
+            var sr_clamped = max(8000, min(48000, tc.sample_rate))
+            if tc.asset_id < 0 or tc.live_ring_addr == 0 or tc.registered_sample_rate != sr_clamped:
+                if tc.handle.is_valid():
+                    _ = server.stop_sound(tc.handle)
+                    tc.handle = SoundHandle()
+                var had_prev = tc.registered_sample_rate != 0 and tc.registered_sample_rate != sr_clamped
+                var reg = server.register_live_pcm_ring(sr_clamped)
                 tc.asset_id = reg[0]
                 tc.live_ring_addr = reg[1]
+                tc.registered_sample_rate = sr_clamped
+                tc.sample_rate = sr_clamped
+                tc.radio_bp.set_params(Float32(1450.0), Float32(1.35), Float32(sr_clamped))
+                if had_prev:
+                    self.ring_reregistrations += 1
             if tc.asset_id < 0 or tc.live_ring_addr == 0:
                 continue
 
@@ -625,8 +695,8 @@ struct VoipPlugin(EnginePlugin, Copyable, Movable):
     def __init__(
         out self,
         local_talker_id: UInt32 = 1,
-        sample_rate: Int = VOIP_SAMPLE_RATE,
-        frame_samples: Int = VOIP_FRAME_SAMPLES,
+        sample_rate: Int = VOIP_WIDEBAND_SAMPLE_RATE,
+        frame_samples: Int = VOIP_WIDEBAND_FRAME_SAMPLES,
         loopback_mic: Bool = False,
     ):
         self.local_talker_id = local_talker_id

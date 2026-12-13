@@ -17,7 +17,7 @@ from std.collections import Dict, List
 from std.math import isfinite, max
 from std.memory import bitcast
 from flint.core.math import Quat, Vec3
-from flint.core.serial import fourcc
+from flint.core.serial import BlobWriter, fourcc
 from flint.net.crypto import constant_time_eq, hmac_sha256
 
 comptime EDLT_V2_FOURCC: UInt32 = fourcc("EDLT")
@@ -36,7 +36,8 @@ comptime OP_CAP_META: UInt32 = 1 << 4
 comptime OP_CAP_REPARENT: UInt32 = 1 << 5
 comptime OP_CAP_ENV_TWEAK: UInt32 = 1 << 6
 comptime OP_CAP_ADMIN_ANY_ENTITY: UInt32 = 1 << 7
-comptime OP_CAP_ALL: UInt32 = 0xFF
+comptime OP_CAP_COMPONENT: UInt32 = 1 << 8
+comptime OP_CAP_ALL: UInt32 = 0x1FF
 
 comptime EDLT_OP_SPAWN: UInt8 = 1
 comptime EDLT_OP_DESPAWN: UInt8 = 2
@@ -46,6 +47,7 @@ comptime EDLT_OP_PATCH_MATERIAL: UInt8 = 5
 comptime EDLT_OP_PATCH_META: UInt8 = 6
 comptime EDLT_OP_ENV_PATCH: UInt8 = 7
 comptime EDLT_OP_TWEAK_SET: UInt8 = 8
+comptime EDLT_OP_PATCH_COMPONENT: UInt8 = 9
 
 comptime ACTOR_HUMAN: UInt8 = 0
 comptime ACTOR_AI_AGENT: UInt8 = 1
@@ -352,7 +354,30 @@ def decode_edlt_v2_batch(buf: List[UInt8]) -> List[CoopOp]:
     return ops^
 
 
-@fieldwise_init
+def encode_component_payload(schema_fourcc: UInt32, blob: List[UInt8]) -> List[UInt8]:
+    """Encodes a generic `EDLT_OP_PATCH_COMPONENT` payload (`[u32 SCHEMA_FOURCC | u32 blob_len | blob...]`)."""
+    var out = List[UInt8](capacity=8 + len(blob))
+    _co_put_u32_le(out, schema_fourcc)
+    _co_put_u32_le(out, UInt32(len(blob)))
+    for i in range(len(blob)):
+        out.append(blob[i])
+    return out^
+
+
+def decode_component_payload(buf: List[UInt8]) -> Tuple[Bool, UInt32, List[UInt8]]:
+    """Decodes an `EDLT_OP_PATCH_COMPONENT` payload into `(ok, schema_fourcc, blob)`."""
+    if len(buf) < 8:
+        return (False, UInt32(0), List[UInt8]())
+    var fourcc_val = _co_get_u32_le(buf, 0)
+    var blen = Int(_co_get_u32_le(buf, 4))
+    if fourcc_val == UInt32(0) or blen < 0 or 8 + blen > len(buf):
+        return (False, UInt32(0), List[UInt8]())
+    var blob = List[UInt8](capacity=blen)
+    for i in range(blen):
+        blob.append(buf[8 + i])
+    return (True, fourcc_val, blob^)
+
+
 struct CoopEntityState(Copyable, Movable):
     """Per-entity CRDT/LWW state with independent per-component HLC registers."""
     var entity_id: UInt64
@@ -377,6 +402,11 @@ struct CoopEntityState(Copyable, Movable):
     var meta_name: String
     var meta_hlc: HybridLogicalClock
 
+    # Arbitrary ECS component patches keyed by `SCHEMA_FOURCC` with independent LWW HLCs
+    var comp_fourccs: List[UInt32]
+    var comp_blobs: List[List[UInt8]]
+    var comp_hlcs: List[HybridLogicalClock]
+
     def __init__(out self, entity_id: UInt64 = 0):
         self.entity_id = entity_id
         self.alive = False
@@ -396,6 +426,38 @@ struct CoopEntityState(Copyable, Movable):
         self.material_hlc = HybridLogicalClock()
         self.meta_name = String()
         self.meta_hlc = HybridLogicalClock()
+        self.comp_fourccs = List[UInt32]()
+        self.comp_blobs = List[List[UInt8]]()
+        self.comp_hlcs = List[HybridLogicalClock]()
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.alive = copy.alive
+        self.spawn_hlc = copy.spawn_hlc
+        self.despawn_hlc = copy.despawn_hlc
+        self.parent_id = copy.parent_id
+        self.parent_hlc = copy.parent_hlc
+        self.pos = copy.pos
+        self.rot = copy.rot
+        self.scale = copy.scale
+        self.transform_hlc = copy.transform_hlc
+        self.base_color = copy.base_color
+        self.roughness = copy.roughness
+        self.metallic = copy.metallic
+        self.emissive = copy.emissive
+        self.opacity = copy.opacity
+        self.material_hlc = copy.material_hlc
+        self.meta_name = copy.meta_name
+        self.meta_hlc = copy.meta_hlc
+        self.comp_fourccs = copy.comp_fourccs.copy()
+        self.comp_blobs = copy.comp_blobs.copy()
+        self.comp_hlcs = copy.comp_hlcs.copy()
+
+    def get_component_blob(self, schema_fourcc: UInt32) -> Tuple[Bool, List[UInt8]]:
+        for i in range(len(self.comp_fourccs)):
+            if self.comp_fourccs[i] == schema_fourcc:
+                return (True, self.comp_blobs[i].copy())
+        return (False, List[UInt8]())
 
 
 @fieldwise_init
@@ -562,6 +624,8 @@ struct CoopOpLog(Movable):
             return OP_CAP_META
         if op_kind == EDLT_OP_ENV_PATCH or op_kind == EDLT_OP_TWEAK_SET:
             return OP_CAP_ENV_TWEAK
+        if op_kind == EDLT_OP_PATCH_COMPONENT:
+            return OP_CAP_COMPONENT
         return UInt32(0xFFFFFFFF)
 
     @staticmethod
@@ -604,6 +668,8 @@ struct CoopOpLog(Movable):
                 return False
             var val = _co_get_f32_le(op.payload, 2 + klen)
             return isfinite(val)
+        if op.op_kind == EDLT_OP_PATCH_COMPONENT:
+            return decode_component_payload(op.payload)[0]
         return True
 
     def alloc_entity_id(mut self) -> UInt64:
@@ -807,6 +873,22 @@ struct CoopOpLog(Movable):
                 var nb = op.payload.copy()
                 self.entities[idx].meta_name = String(unsafe_from_utf8=nb)
                 self.entities[idx].meta_hlc = op.hlc
+        elif op.op_kind == EDLT_OP_PATCH_COMPONENT:
+            var dec = decode_component_payload(op.payload)
+            if dec[0]:
+                var fourcc_val = dec[1]
+                var found_c = -1
+                for ci in range(len(self.entities[idx].comp_fourccs)):
+                    if self.entities[idx].comp_fourccs[ci] == fourcc_val:
+                        found_c = ci
+                        break
+                if found_c < 0:
+                    self.entities[idx].comp_fourccs.append(fourcc_val)
+                    self.entities[idx].comp_blobs.append(dec[2].copy())
+                    self.entities[idx].comp_hlcs.append(op.hlc)
+                elif op.hlc > self.entities[idx].comp_hlcs[found_c]:
+                    self.entities[idx].comp_blobs[found_c] = dec[2].copy()
+                    self.entities[idx].comp_hlcs[found_c] = op.hlc
         return True
 
     def emit_spawn(
@@ -865,6 +947,37 @@ struct CoopOpLog(Movable):
         _ = self.apply_op(op, physical_ms)
         return op^
 
+    def emit_patch_component(
+        mut self,
+        entity_id: UInt64,
+        schema_fourcc: UInt32,
+        blob: List[UInt8],
+        physical_ms: UInt64,
+    ) -> CoopOp:
+        """Emits a generic `EDLT_OP_PATCH_COMPONENT` op carrying `(entity_id, SCHEMA_FOURCC, BlobWriter payload)`."""
+        var ts = self.clock.tick_local(physical_ms)
+        var op = CoopOp(
+            ts,
+            EDLT_OP_PATCH_COMPONENT,
+            self.actor_kind,
+            entity_id,
+            0,
+            schema_fourcc,
+            encode_component_payload(schema_fourcc, blob),
+        )
+        _ = self.apply_op(op, physical_ms)
+        return op^
+
+    def emit_patch_component_writer(
+        mut self,
+        entity_id: UInt64,
+        schema_fourcc: UInt32,
+        writer: BlobWriter,
+        physical_ms: UInt64,
+    ) -> CoopOp:
+        """Convenience overload accepting a `BlobWriter` directly for `EDLT_OP_PATCH_COMPONENT`."""
+        return self.emit_patch_component(entity_id, schema_fourcc, writer.data, physical_ms)
+
     def ops_since(self, since_hlc: HybridLogicalClock) -> List[CoopOp]:
         var out = List[CoopOp]()
         for i in range(len(self.log)):
@@ -908,6 +1021,27 @@ struct CoopOpLog(Movable):
             h = _fnv64_u64(h, UInt64(e.meta_name.byte_length()))
             for mb in e.meta_name.as_bytes():
                 h = (h ^ UInt64(mb)) * UInt64(1099511628211)
+            # Include generic component blobs sorted canonically by SCHEMA_FOURCC
+            var nc = len(e.comp_fourccs)
+            h = _fnv64_u64(h, UInt64(nc))
+            if nc > 0:
+                var corder = List[Int](capacity=nc)
+                for ci in range(nc):
+                    corder.append(ci)
+                for ci in range(1, nc):
+                    var ck = corder[ci]
+                    var cj = ci - 1
+                    while cj >= 0 and e.comp_fourccs[corder[cj]] > e.comp_fourccs[ck]:
+                        corder[cj + 1] = corder[cj]
+                        cj -= 1
+                    corder[cj + 1] = ck
+                for ci in range(nc):
+                    var idx_c = corder[ci]
+                    h = _fnv64_u64(h, UInt64(e.comp_fourccs[idx_c]))
+                    ref cb = e.comp_blobs[idx_c]
+                    h = _fnv64_u64(h, UInt64(len(cb)))
+                    for bi in range(len(cb)):
+                        h = (h ^ UInt64(cb[bi])) * UInt64(1099511628211)
         # Include tweaks sorted canonically by key
         var torder = List[Int](capacity=len(self.tweaks_keys))
         for i in range(len(self.tweaks_keys)):

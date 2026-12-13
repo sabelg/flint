@@ -28,6 +28,7 @@ from flint.net.crypto import (
     zeroize_key,
 )
 from flint.net.kex import (
+    ED25519_PUBLIC_BYTES,
     ED25519_SEED_BYTES,
     ENCRYPTED_CONNECT_TOKEN_BYTES,
     NOISE_PATTERN_IK,
@@ -523,9 +524,16 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         Fail-closed default: enables stateless HMAC-SHA256 cookie gating (`require_cookie=True`) unless
         explicitly opted out, auto-seeding a CSPRNG cookie key if `enable_cookie_handshake` was not called."""
         if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
+            self.kx_rejected += 1
+            return False
+        if len(ed25519_seed) > 0 and (
+            len(ed25519_seed) != ED25519_SEED_BYTES or is_all_zero(ed25519_seed)
+        ):
+            self.kx_rejected += 1
             return False
         var pub = x25519_public_key(static_priv)
         if is_all_zero(pub):
+            self.kx_rejected += 1
             return False
         self.kx_private = static_priv.copy()
         self.kx_public = pub^
@@ -565,6 +573,13 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         For `NOISE_PATTERN_XX`, `client_id` and `connect_token` are withheld from cleartext `MSG1`
         and transmitted exclusively inside AEAD-encrypted `MSG3`."""
         if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
+            self.kx_rejected += 1
+            return False
+        if len(expected_server_ed_pub) > 0 and (
+            len(expected_server_ed_pub) != ED25519_PUBLIC_BYTES
+            or is_all_zero(expected_server_ed_pub)
+        ):
+            self.kx_rejected += 1
             return False
         var hs = NoiseHandshakeState(
             pattern=pattern,

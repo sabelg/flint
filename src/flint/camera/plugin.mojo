@@ -27,7 +27,7 @@ from flint.core.detmath import det_atan2
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.physics.world import PhysicsWorld
-from flint.render.render_world import RenderCameraPacket, RenderWorld
+from flint.render.render_world import RenderCameraPacket, RenderWorld, ScalableRenderer
 from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import SequencePlayerComponent
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, SerializableComponent
@@ -240,12 +240,18 @@ struct CameraBrainResource(Resource, Movable):
     var optics: CameraOpticsPacket
     var entity_to_vcam: Dict[UInt64, Int]
     var fallback_world: PhysicsWorld
+    var was_physical_lens: Bool
+    var enable_bokeh_dof: Bool
+    var motion_blur_shutter: Float32
 
     def __init__(out self):
         self.brain = CameraBrain()
         self.optics = CameraOpticsPacket()
         self.entity_to_vcam = Dict[UInt64, Int]()
         self.fallback_world = PhysicsWorld()
+        self.was_physical_lens = False
+        self.enable_bokeh_dof = False
+        self.motion_blur_shutter = Float32(0.0)
 
     def add_trauma(mut self, amount: Float32):
         self.brain.add_trauma(amount)
@@ -423,6 +429,25 @@ def _sys_camera_brain(
         st.optics = CameraOpticsPacket.from_lens(
             st.brain.lens, st.brain.has_physical_lens, dt
         )
+        if st.brain.has_physical_lens:
+            st.enable_bokeh_dof = st.optics.coc_scale_mm > Float32(0.0)
+            st.motion_blur_shutter = st.optics.shutter_angle_deg / Float32(360.0)
+            st.was_physical_lens = True
+        else:
+            st.optics.use_physical_lens = False
+            st.optics.coc_scale_mm = Float32(0.0)
+            st.optics.shutter_angle_deg = Float32(0.0)
+            st.optics.vignette_intensity = Float32(0.0)
+            st.enable_bokeh_dof = False
+            st.motion_blur_shutter = Float32(0.0)
+            if st.was_physical_lens:
+                st.was_physical_lens = False
+                var sr_opt = resources.get_ptr_mut[ScalableRenderer]()
+                if sr_opt:
+                    ref sr = sr_opt.value()[unsafe_offset=0]
+                    if len(sr.gpu_slot) > 0:
+                        sr.gpu_slot[0].enable_bokeh_dof = False
+                        sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
         var rw_opt = resources.get_ptr_mut[RenderWorld]()
         if rw_opt:
             var eye = st.brain.pos
@@ -490,6 +515,7 @@ struct CameraPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             var cam_r_writes = List[UInt64]()
             cam_r_writes.append(CameraBrainResource.RESOURCE_ID)
             cam_r_writes.append(RenderWorld.RESOURCE_ID)
+            cam_r_writes.append(ScalableRenderer.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_POST_UPDATE,
                 "flint.camera.brain",

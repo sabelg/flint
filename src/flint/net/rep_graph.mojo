@@ -10,7 +10,7 @@ Pure-Mojo v6 large-world replication architecture:
 - `ShardHandoffToken`: HMAC-SHA256 authenticated cross-shard entity authority transfer ticket.
 """
 from std.collections import Dict, List
-from std.math import abs, floor, isfinite, max, min
+from std.math import abs, floor, isfinite, max, min, sqrt
 from flint.core.detmath import f32_bits, f32_from_bits
 from flint.core.detsort import mix64, stable_order
 from flint.core.math import Quat, Vec3
@@ -146,7 +146,21 @@ struct RepEntityRecord(Copyable, ImplicitlyCopyable, Movable):
         self.authority = UInt8(0)
 
 
-struct RepGraphUpdate(Copyable, ImplicitlyCopyable, Movable):
+struct RepPodSlotPayload(Copyable, Movable):
+    """Variable-length `NetPodComponent` dirty-slot payload carried inside `FLR2` updates."""
+    var slot: UInt8
+    var data: List[UInt8]
+
+    def __init__(out self, slot: UInt8 = 0, var data: List[UInt8] = List[UInt8]()):
+        self.slot = slot
+        self.data = data^
+
+    def __init__(out self, *, copy: Self):
+        self.slot = copy.slot
+        self.data = copy.data.copy()
+
+
+struct RepGraphUpdate(Copyable, Movable):
     """Single entity replication delta emitted by `ReplicationGraph` for a client."""
     var op: UInt8
     var net_id: Int
@@ -159,6 +173,7 @@ struct RepGraphUpdate(Copyable, ImplicitlyCopyable, Movable):
     var prefab_id: UInt32
     var owner_peer_id: UInt16
     var authority: UInt8
+    var pod_slots: List[RepPodSlotPayload]
 
     def __init__(
         out self,
@@ -185,6 +200,27 @@ struct RepGraphUpdate(Copyable, ImplicitlyCopyable, Movable):
         self.prefab_id = prefab_id
         self.owner_peer_id = owner_peer_id
         self.authority = authority
+        self.pod_slots = List[RepPodSlotPayload]()
+
+    def __init__(out self, *, copy: Self):
+        self.op = copy.op
+        self.net_id = copy.net_id
+        self.tier = copy.tier
+        self.version = copy.version
+        self.pos = copy.pos
+        self.rot = copy.rot
+        self.vel = copy.vel
+        self.state_flags = copy.state_flags
+        self.prefab_id = copy.prefab_id
+        self.owner_peer_id = copy.owner_peer_id
+        self.authority = copy.authority
+        self.pod_slots = copy.pod_slots.copy()
+
+    def wire_byte_cost(self) -> Int:
+        var cost = 46
+        for i in range(len(self.pod_slots)):
+            cost += 3 + len(self.pod_slots[i].data)
+        return cost
 
 
 @fieldwise_init
@@ -538,6 +574,7 @@ struct ReplicationGraph(Movable):
     var low_freq_divisor: Int
 
     var entities: Dict[Int, RepEntityRecord]
+    var entity_pod_slots: Dict[Int, List[RepPodSlotPayload]]
     var cells: Dict[UInt64, List[Int]]
     var dirty_ids: List[Int]
     var client_slots: List[_RepGraphClient]
@@ -550,6 +587,8 @@ struct ReplicationGraph(Movable):
     var dense_scans: Int
     var handoffs_issued: Int
     var handoffs_accepted: Int
+    var budget_deferred_updates: Int
+    var frustum_culled_updates: Int
 
     def __init__(
         out self,
@@ -566,6 +605,7 @@ struct ReplicationGraph(Movable):
         self.low_freq_radius = max(self.active_radius, low_freq_radius)
         self.low_freq_divisor = max(2, low_freq_divisor)
         self.entities = Dict[Int, RepEntityRecord]()
+        self.entity_pod_slots = Dict[Int, List[RepPodSlotPayload]]()
         self.cells = Dict[UInt64, List[Int]]()
         self.dirty_ids = List[Int]()
         self.client_slots = List[_RepGraphClient]()
@@ -576,6 +616,8 @@ struct ReplicationGraph(Movable):
         self.dense_scans = 0
         self.handoffs_issued = 0
         self.handoffs_accepted = 0
+        self.budget_deferred_updates = 0
+        self.frustum_culled_updates = 0
 
     def entity_count(self) -> Int:
         return len(self.entities)
@@ -688,6 +730,56 @@ struct ReplicationGraph(Movable):
         if slot_opt:
             self.client_slots[slot_opt.value()] = _RepGraphClient(client_id)
 
+    def set_entity_pod_slot(mut self, net_id: Int, slot: Int, data: List[UInt8]) -> Bool:
+        """Sets variable-length `NetPodComponent` slot bytes on `net_id`; bumps entity version & `dirty_ids` if changed."""
+        if slot < 0 or slot > 255:
+            return False
+        var e_opt = self.entities.get(net_id)
+        if not e_opt:
+            return False
+        var slot_u8 = UInt8(slot)
+        var slots = List[RepPodSlotPayload]()
+        var existing_opt = self.entity_pod_slots.get(net_id)
+        if existing_opt:
+            slots = existing_opt.value().copy()
+        var found = -1
+        for i in range(len(slots)):
+            if slots[i].slot == slot_u8:
+                found = i
+                break
+        var changed = False
+        if len(data) == 0:
+            if found >= 0:
+                _ = slots.pop(found)
+                changed = True
+        else:
+            if found >= 0:
+                if len(slots[found].data) != len(data):
+                    changed = True
+                else:
+                    for b in range(len(data)):
+                        if slots[found].data[b] != data[b]:
+                            changed = True
+                            break
+                if changed:
+                    slots[found].data = data.copy()
+            else:
+                slots.append(RepPodSlotPayload(slot_u8, data.copy()))
+                changed = True
+        if changed:
+            if len(slots) == 0:
+                try:
+                    _ = self.entity_pod_slots.pop(net_id)
+                except:
+                    pass
+            else:
+                self.entity_pod_slots[net_id] = slots^
+            var rec = e_opt.value()
+            rec.version += 1
+            self.entities[net_id] = rec
+            self.dirty_ids.append(net_id)
+        return changed
+
     def remove_entity(mut self, net_id: Int) -> Bool:
         var prev_opt = self.entities.get(net_id)
         if not prev_opt:
@@ -695,6 +787,10 @@ struct ReplicationGraph(Movable):
         self._cell_remove(prev_opt.value().cell_key, net_id)
         try:
             _ = self.entities.pop(net_id)
+        except:
+            pass
+        try:
+            _ = self.entity_pod_slots.pop(net_id)
         except:
             pass
         return True
@@ -788,9 +884,14 @@ struct ReplicationGraph(Movable):
         observer_pos: Vec3,
         aoi_radius: Float32,
         tick: Int,
+        has_frustum: Bool = False,
+        observer_fwd: Vec3 = Vec3(0.0, 0.0, -1.0),
+        cos_half_fov: Float32 = Float32(-1.0),
+        max_bytes_budget: Int = 0,
     ) -> Tuple[UInt16, List[RepGraphUpdate]]:
         """Computes sparse CoW delta updates for `client_id` in-place (zero per-packet `Dict` deep-copies)
-        with spatial AOI, `REP_OP_REMOVE` on exit/destroy, and dormancy/LOD frequency gating."""
+        intersecting `self.dirty_ids` with camera-frustum & priority-sorted spatial AOI cells under an
+        optional per-client byte budget (`max_bytes_budget == 0` = unlimited)."""
         self.register_client(client_id)
         var slot = self.client_id_to_slot.get(client_id).value()
         var cand_ids = self.query_spatial_aoi(observer_pos, aoi_radius)
@@ -804,6 +905,9 @@ struct ReplicationGraph(Movable):
         for ci in range(len(cand_ids)):
             visible_set[cand_ids[ci]] = True
 
+        var bytes_used = 20  # FLR2 header overhead
+        var budget_active = max_bytes_budget > 0
+
         # Check previously ACKed entities that exited AOI or were destroyed
         var removed_ids = List[Int]()
         for item in self.client_slots[slot].acked_versions.items():
@@ -816,62 +920,135 @@ struct ReplicationGraph(Movable):
             var rem_order = stable_order(removed_ids)
             for ri in range(len(rem_order)):
                 var rnid = removed_ids[rem_order[ri]]
-                updates.append(
-                    RepGraphUpdate(
-                        op=REP_OP_REMOVE,
-                        net_id=rnid,
-                        tier=REP_TIER_DORMANT,
-                        version=UInt64(0),
-                        pos=Vec3(),
-                        rot=Quat.identity(),
-                        vel=Vec3(),
-                        state_flags=UInt32(0),
-                    )
+                var rem_upd = RepGraphUpdate(
+                    op=REP_OP_REMOVE,
+                    net_id=rnid,
+                    tier=REP_TIER_DORMANT,
+                    version=UInt64(0),
+                    pos=Vec3(),
+                    rot=Quat.identity(),
+                    vel=Vec3(),
+                    state_flags=UInt32(0),
                 )
+                var cost = rem_upd.wire_byte_cost()
+                if budget_active and bytes_used + cost > max_bytes_budget:
+                    self.budget_deferred_updates += 1
+                    continue
+                bytes_used += cost
+                updates.append(rem_upd^)
                 cow_pkt.deltas.append(_CowDeltaEntry(rnid, UInt64(0), True))
 
-        # Sort candidate IDs deterministically by ascending net_id
-        var order = stable_order(cand_ids)
+        # Build dirty_ids lookup for fast dirty-set intersection with AOI cells
+        var dirty_set = Dict[Int, Bool]()
+        for di in range(len(self.dirty_ids)):
+            dirty_set[self.dirty_ids[di]] = True
+        var has_dirty_changelist = len(self.dirty_ids) > 0
 
-        for oi in range(len(order)):
-            var nid = cand_ids[order[oi]]
+        var fwd_norm = observer_fwd.normalized() if has_frustum else Vec3(0.0, 0.0, -1.0)
+        if has_frustum and fwd_norm.length_squared() < Float32(1.0e-6):
+            fwd_norm = Vec3(0.0, 0.0, -1.0)
+
+        # Intersect dirty_ids with AOI cells (plus newly entering/unacked/deferred entities)
+        var eligible_ids = List[Int]()
+        var eligible_scores = List[Float32]()
+        var eligible_tiers = List[UInt8]()
+
+        for ci in range(len(cand_ids)):
+            var nid = cand_ids[ci]
             var e_opt = self.entities.get(nid)
             if not e_opt:
                 continue
             var rec = e_opt.value()
-            var tier = self.classify_tier(observer_pos, rec)
             var known = self._effective_client_version(self.client_slots[slot], nid)
+            if known[0] and known[1] == rec.version:
+                continue
+            if has_dirty_changelist and known[0] and not dirty_set.get(nid):
+                # Still allow previously deferred (low-freq/budget) entities whose version > known[1]
+                if known[1] >= rec.version:
+                    continue
 
+            var tier = self.classify_tier(observer_pos, rec)
             if tier == REP_TIER_DORMANT:
-                # Dormant entities do not emit periodic updates once client already knows their state
-                if known[0]:
+                if known[0] or rec.dormant:
                     continue
-                if rec.dormant:
-                    continue
-
             if tier == REP_TIER_LOW_FREQ and known[0]:
                 var last_opt = self.client_slots[slot].last_sent_tick.get(nid)
                 if last_opt and (tick - last_opt.value()) < self.low_freq_divisor:
                     continue
 
-            if known[0] and known[1] == rec.version:
-                continue
+            var delta_v = rec.pos - observer_pos
+            var d2 = delta_v.length_squared()
+            if has_frustum and d2 > Float32(16.0):  # Keep close <4m proximity bubble regardless of facing
+                var inv_d = Float32(1.0) / sqrt(d2)
+                var dot_f = (delta_v.x * fwd_norm.x + delta_v.y * fwd_norm.y + delta_v.z * fwd_norm.z) * inv_d
+                if dot_f < cos_half_fov:
+                    self.frustum_culled_updates += 1
+                    continue
 
-            updates.append(
-                RepGraphUpdate(
-                    op=REP_OP_UPDATE,
-                    net_id=nid,
-                    tier=tier,
-                    version=rec.version,
-                    pos=rec.pos,
-                    rot=rec.rot,
-                    vel=rec.vel,
-                    state_flags=rec.state_flags,
-                    prefab_id=rec.prefab_id,
-                    owner_peer_id=rec.owner_peer_id,
-                    authority=rec.authority,
-                )
+            var tier_boost = Float32(2.0) if tier == REP_TIER_ACTIVE else Float32(1.0)
+            var dirty_boost = Float32(1.5) if dirty_set.get(nid) else Float32(1.0)
+            var frustum_boost = Float32(2.0) if has_frustum else Float32(1.0)
+            var dist_atten = Float32(1.0) / (Float32(1.0) + sqrt(max(Float32(0.0), d2)) * Float32(0.02))
+            var score = rec.base_priority * tier_boost * dirty_boost * frustum_boost * dist_atten
+            eligible_ids.append(nid)
+            eligible_scores.append(score)
+            eligible_tiers.append(tier)
+
+        # Deterministic ordering: priority-descending (tie-break ascending net_id) when frustum/budget active,
+        # else priority/tier-sorted with ascending net_id tie-break (preserves ACTIVE before LOW_FREQ).
+        var m = len(eligible_ids)
+        var order = List[Int](capacity=m)
+        for i in range(m):
+            order.append(i)
+        if has_frustum or budget_active:
+            for i in range(1, m):
+                var key_idx = order[i]
+                var key_sc = eligible_scores[key_idx]
+                var key_id = eligible_ids[key_idx]
+                var j = i - 1
+                while j >= 0:
+                    var cur_idx = order[j]
+                    var cur_sc = eligible_scores[cur_idx]
+                    var cur_id = eligible_ids[cur_idx]
+                    if cur_sc < key_sc or (cur_sc == key_sc and cur_id > key_id):
+                        order[j + 1] = cur_idx
+                        j -= 1
+                    else:
+                        break
+                order[j + 1] = key_idx
+        else:
+            order = stable_order(eligible_ids)
+
+        for oi in range(m):
+            var idx = order[oi]
+            var nid = eligible_ids[idx]
+            var tier = eligible_tiers[idx]
+            var e_opt = self.entities.get(nid)
+            if not e_opt:
+                continue
+            var rec = e_opt.value()
+            var upd = RepGraphUpdate(
+                op=REP_OP_UPDATE,
+                net_id=nid,
+                tier=tier,
+                version=rec.version,
+                pos=rec.pos,
+                rot=rec.rot,
+                vel=rec.vel,
+                state_flags=rec.state_flags,
+                prefab_id=rec.prefab_id,
+                owner_peer_id=rec.owner_peer_id,
+                authority=rec.authority,
             )
+            var ps_opt = self.entity_pod_slots.get(nid)
+            if ps_opt:
+                upd.pod_slots = ps_opt.value().copy()
+            var cost = upd.wire_byte_cost()
+            if budget_active and bytes_used + cost > max_bytes_budget:
+                self.budget_deferred_updates += 1
+                continue
+            bytes_used += cost
+            updates.append(upd^)
             cow_pkt.deltas.append(_CowDeltaEntry(nid, rec.version, False))
             self.client_slots[slot].last_sent_tick[nid] = tick
 
@@ -920,7 +1097,7 @@ struct ReplicationGraph(Movable):
         _rg_put_u16(out, UInt16(min(65535, n)))
         _rg_put_u32(out, UInt32(max(0, tick)))
         for i in range(n):
-            var u = updates[i]
+            ref u = updates[i]
             out.append(u.op)
             out.append(u.tier)
             _rg_put_u32(out, UInt32(u.net_id))
@@ -965,7 +1142,7 @@ struct ReplicationGraph(Movable):
             )
             u.state_flags = _rg_get_u32(data, cur + 34)
             cur += 38
-            out.append(u)
+            out.append(u^)
         return (True, seq, tick, out^)
 
     @staticmethod
@@ -977,9 +1154,9 @@ struct ReplicationGraph(Movable):
         server_time_ms: UInt32 = 0,
     ) -> List[UInt8]:
         """Encodes `RepGraphUpdate` list into extended `FLR2` binary bytes carrying prefab/owner/authority,
-        `input_ack_tick`, and `server_time_ms` for full `NetPlugin` parity."""
+        `input_ack_tick`, `server_time_ms`, and variable-length `NetPodComponent` dirty-slot payloads."""
         var n = len(updates)
-        var out = List[UInt8](capacity=20 + n * 45)
+        var out = List[UInt8](capacity=20 + n * 48)
         _rg_put_u32(out, REP_SNAP_EXT_MAGIC)
         _rg_put_u16(out, seq)
         _rg_put_u16(out, UInt16(min(65535, n)))
@@ -987,7 +1164,7 @@ struct ReplicationGraph(Movable):
         _rg_put_u32(out, UInt32(input_ack_tick & 0xFFFFFFFF))
         _rg_put_u32(out, server_time_ms)
         for i in range(n):
-            var u = updates[i]
+            ref u = updates[i]
             out.append(u.op)
             out.append(u.tier)
             _rg_put_u32(out, UInt32(u.net_id))
@@ -1002,14 +1179,23 @@ struct ReplicationGraph(Movable):
             _rg_put_f32(out, u.vel.y)
             _rg_put_f32(out, u.vel.z)
             _rg_put_u32(out, u.state_flags)
+            var pcnt = min(255, len(u.pod_slots))
+            out.append(UInt8(pcnt))
+            for pi in range(pcnt):
+                ref ps = u.pod_slots[pi]
+                out.append(ps.slot)
+                var blen = min(65535, len(ps.data))
+                _rg_put_u16(out, UInt16(blen))
+                for bi in range(blen):
+                    out.append(ps.data[bi])
         return out^
 
     @staticmethod
     def decode_updates_ext(
         data: List[UInt8],
     ) -> Tuple[Bool, UInt16, Int, Int, UInt32, List[RepGraphUpdate]]:
-        """Decodes either `FLR2` or legacy `FLRG` snapshot bytes into
-        `(ok, seq, tick, input_ack_tick, server_time_ms, updates)`."""
+        """Decodes `FLR2` (with variable-length POD slot payloads or legacy 45B fixed records) or `FLRG`
+        snapshot bytes into `(ok, seq, tick, input_ack_tick, server_time_ms, updates)`."""
         var out = List[RepGraphUpdate]()
         if len(data) < 12:
             return (False, UInt16(0), 0, -1, UInt32(0), out^)
@@ -1026,10 +1212,13 @@ struct ReplicationGraph(Movable):
         var input_ack_tick = ack_raw - 0x100000000 if ack_raw >= 0x80000000 else ack_raw
         var srv_ms = _rg_get_u32(data, 16)
         var cur = 20
-        if cur + n * 45 > len(data):
+        var legacy_fixed = (n > 0) and (len(data) == 20 + n * 45)
+        if not legacy_fixed and cur + n * 46 > len(data):
             return (False, seq, tick, input_ack_tick, srv_ms, out^)
         out.reserve(n)
         for _ in range(n):
+            if cur + 45 > len(data):
+                return (False, seq, tick, input_ack_tick, srv_ms, out^)
             var u = RepGraphUpdate()
             u.op = data[cur]
             u.tier = data[cur + 1]
@@ -1050,7 +1239,25 @@ struct ReplicationGraph(Movable):
             )
             u.state_flags = _rg_get_u32(data, cur + 41)
             cur += 45
-            out.append(u)
+            if not legacy_fixed:
+                if cur >= len(data):
+                    return (False, seq, tick, input_ack_tick, srv_ms, out^)
+                var pcnt = Int(data[cur])
+                cur += 1
+                for _ in range(pcnt):
+                    if cur + 3 > len(data):
+                        return (False, seq, tick, input_ack_tick, srv_ms, out^)
+                    var s_id = data[cur]
+                    var blen = Int(_rg_get_u16(data, cur + 1))
+                    cur += 3
+                    if cur + blen > len(data):
+                        return (False, seq, tick, input_ack_tick, srv_ms, out^)
+                    var pdata = List[UInt8](capacity=blen)
+                    for bi in range(blen):
+                        pdata.append(data[cur + bi])
+                    cur += blen
+                    u.pod_slots.append(RepPodSlotPayload(s_id, pdata^))
+            out.append(u^)
         return (True, seq, tick, input_ack_tick, srv_ms, out^)
 
     def build_client_snapshot_chunks(
@@ -1078,9 +1285,22 @@ struct ReplicationGraph(Movable):
         input_ack_tick: Int = -1,
         server_time_ms: UInt32 = 0,
         mtu_bytes: Int = REP_CHUNK_DEFAULT_MTU,
+        has_frustum: Bool = False,
+        observer_fwd: Vec3 = Vec3(0.0, 0.0, -1.0),
+        cos_half_fov: Float32 = Float32(-1.0),
+        max_bytes_budget: Int = 0,
     ) -> Tuple[UInt32, UInt16, List[List[UInt8]]]:
-        """Collects CoW updates, encodes extended `FLR2` identity/clock/ack snapshot, and fragments into MTU chunks."""
-        var res = self.collect_client_updates(client_id, observer_pos, aoi_radius, tick)
+        """Collects CoW updates, encodes extended `FLR2` identity/clock/ack/POD snapshot, and fragments into MTU chunks."""
+        var res = self.collect_client_updates(
+            client_id,
+            observer_pos,
+            aoi_radius,
+            tick,
+            has_frustum=has_frustum,
+            observer_fwd=observer_fwd,
+            cos_half_fov=cos_half_fov,
+            max_bytes_budget=max_bytes_budget,
+        )
         var payload = Self.encode_updates_ext(
             res[0], tick, res[1], input_ack_tick=input_ack_tick, server_time_ms=server_time_ms
         )

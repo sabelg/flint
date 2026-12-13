@@ -961,6 +961,7 @@ struct NoiseHandshakeState(Movable):
     var ed_seed: List[UInt8]
     var ed_pub: List[UInt8]
     var remote_ed_pub: List[UInt8]
+    var invalid_config: Bool
 
     def __init__(
         out self,
@@ -975,6 +976,7 @@ struct NoiseHandshakeState(Movable):
         self.is_initiator = is_initiator
         self.step = 0
         self.complete = False
+        self.invalid_config = False
         var proto = (
             String("Noise_XX_25519_ChaChaPoly_SHA256")
             if pattern == NOISE_PATTERN_XX
@@ -989,8 +991,20 @@ struct NoiseHandshakeState(Movable):
         self.has_k = False
         self.nonce = 0
 
+        if len(static_priv) != 32 or is_all_zero(static_priv):
+            self.invalid_config = True
+        if len(ed25519_seed) > 0 and (
+            len(ed25519_seed) != ED25519_SEED_BYTES or is_all_zero(ed25519_seed)
+        ):
+            self.invalid_config = True
+        if len(expected_remote_ed_pub) > 0 and (
+            len(expected_remote_ed_pub) != ED25519_PUBLIC_BYTES
+            or is_all_zero(expected_remote_ed_pub)
+        ):
+            self.invalid_config = True
+
         self.s_priv = static_priv.copy()
-        self.s_pub = x25519_public_key(static_priv)
+        self.s_pub = x25519_public_key(static_priv) if len(static_priv) == 32 else List[UInt8]()
         self.e_priv = List[UInt8]()
         self.e_pub = List[UInt8]()
         self.rs_pub = remote_static_pub.copy()
@@ -998,7 +1012,7 @@ struct NoiseHandshakeState(Movable):
         self.ed_seed = ed25519_seed.copy()
         self.ed_pub = (
             ed25519_public_key(ed25519_seed)
-            if len(ed25519_seed) == ED25519_SEED_BYTES
+            if len(ed25519_seed) == ED25519_SEED_BYTES and not is_all_zero(ed25519_seed)
             else List[UInt8]()
         )
         self.remote_ed_pub = expected_remote_ed_pub.copy()
@@ -1065,6 +1079,8 @@ struct NoiseHandshakeState(Movable):
     def write_message(mut self, payload: List[UInt8] = List[UInt8]()) -> Tuple[Bool, List[UInt8]]:
         """Generates the next Noise_XX or Noise_IK handshake message."""
         var out = List[UInt8]()
+        if self.invalid_config:
+            return (False, out^)
         if self.pattern == NOISE_PATTERN_XX:
             if self.step == 0 and self.is_initiator:
                 # -> e
@@ -1176,6 +1192,8 @@ struct NoiseHandshakeState(Movable):
 
     def read_message(mut self, msg: List[UInt8]) -> Tuple[Bool, List[UInt8]]:
         """Processes an incoming Noise_XX or Noise_IK handshake message and verifies identity/MACs."""
+        if self.invalid_config:
+            return (False, List[UInt8]())
         if self.pattern == NOISE_PATTERN_XX:
             if self.step == 0 and not self.is_initiator:
                 if len(msg) < 32:

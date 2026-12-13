@@ -514,6 +514,7 @@ struct NarrativeResource(Resource, Movable):
     var quests: QuestLog
     var items: ItemDatabase
     var inventory: Inventory
+    var parse_errors: List[String]
 
     def __init__(out self, inventory_capacity: Int = 32):
         self.flags = Dict[String, Bool]()
@@ -521,6 +522,10 @@ struct NarrativeResource(Resource, Movable):
         self.quests = QuestLog()
         self.items = ItemDatabase()
         self.inventory = Inventory(inventory_capacity)
+        self.parse_errors = List[String]()
+
+    def has_parse_errors(self) -> Bool:
+        return len(self.parse_errors) > 0
 
     def set_flag(mut self, name: String, value: Bool = True):
         if name.byte_length() > 0:
@@ -601,27 +606,37 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
     def build(self, mut app: EngineApp):
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
+        # Keep authoring-only NarrativeResource available (also collects surfaced parse diagnostics).
+        if not app.resources.has[NarrativeResource]():
+            app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))
         var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
+        var nar_opt = app.resources.get_ptr_mut[NarrativeResource]()
         if cat_opt:
             ref cat = cat_opt.value()[unsafe_offset=0]
             for i in range(len(self.items_jsons)):
                 try:
                     _ = compile_items_json_to_catalog(self.items_jsons[i], cat)
-                except:
-                    pass
+                except e:
+                    var msg = String("[NarrativePlugin] items[") + String(i) + String("] parse error: ") + String(e)
+                    print(msg)
+                    if nar_opt:
+                        nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
             for i in range(len(self.quests_jsons)):
                 try:
                     _ = compile_quests_json_to_catalog(self.quests_jsons[i], cat)
-                except:
-                    pass
+                except e:
+                    var msg = String("[NarrativePlugin] quests[") + String(i) + String("] parse error: ") + String(e)
+                    print(msg)
+                    if nar_opt:
+                        nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
             for i in range(len(self.dialogue_jsons)):
                 try:
                     _ = compile_dialogue_json_to_catalog(self.dialogue_jsons[i], cat)
-                except:
-                    pass
-        # Keep authoring-only NarrativeResource available for legacy offline tests without runtime sync shims.
-        if not app.resources.has[NarrativeResource]():
-            app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))
+                except e:
+                    var msg = String("[NarrativePlugin] dialogue[") + String(i) + String("] parse error: ") + String(e)
+                    print(msg)
+                    if nar_opt:
+                        nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
 
 
 # ---------------------------------------------------------------------------

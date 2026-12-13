@@ -22,6 +22,7 @@ Threading contract (lock-free, single producer / single consumer per channel):
 from std.atomic import Atomic
 from std.collections import List
 from std.ffi import external_call
+from std.sys.info import CompilationTarget
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
 from flint.platform.os import open_read, close_fd, file_size, os_sleep_ms
 from flint.audio.qoa import (
@@ -206,24 +207,46 @@ struct StreamSourceInfo(Copyable, Movable):
         self.loop_length = -1
 
 
+def _dup_fd_cloexec(src_fd: Int) -> Int:
+    comptime if CompilationTarget.is_linux():
+        return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(1030), Int32(0)))
+    elif CompilationTarget.is_macos():
+        return Int(external_call["fcntl", Int32](Int32(src_fd), Int32(67), Int32(0)))
+    else:
+        _ = src_fd
+        return -1
+
+
 def _pread_fd(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:
-    """Reads up to `count` bytes at `offset`; returns bytes read (short only at EOF)."""
-    var done = 0
-    while done < count:
-        var got = Int(
-            external_call["pread", Int64](
-                Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+    """Reads up to `count` bytes at `offset`; returns bytes read (short only at EOF).
+    Guarded by `CompilationTarget` for Linux/macOS POSIX `pread` (safe no-op on non-POSIX)."""
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var done = 0
+        while done < count:
+            var got = Int(
+                external_call["pread", Int64](
+                    Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
+                )
             )
-        )
-        if got < 0:
-            var err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-            if err == 4:
-                continue
-            return done
-        if got == 0:
-            return done
-        done += got
-    return done
+            if got < 0:
+                var err = 0
+                comptime if CompilationTarget.is_linux():
+                    err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+                elif CompilationTarget.is_macos():
+                    err = Int(external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
+                if err == 4:
+                    continue
+                return done
+            if got == 0:
+                return done
+            done += got
+        return done
+    else:
+        _ = fd
+        _ = dst_addr
+        _ = count
+        _ = offset
+        return 0
 
 
 @always_inline
@@ -521,7 +544,7 @@ struct AudioStreamPool(Movable):
             return -1
         stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_CLAIMED)
         var fd = (
-            Int(external_call["fcntl", Int32](Int32(info.archive_fd), Int32(1030), Int32(0)))
+            _dup_fd_cloexec(info.archive_fd)
             if info.archive_fd >= 0 else open_read(info.path)
         )
         if fd < 0:

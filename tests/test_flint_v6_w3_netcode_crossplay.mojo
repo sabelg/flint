@@ -21,7 +21,7 @@ from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime, FrameTime
-from flint.app.flow import GameFlow
+from flint.app.flow import GameFlow, SaveSlotStore
 from flint.assets.json import parse_json
 from flint.assets.replay_stream import CameraPathKnot
 from flint.camera.physical import PhysicalCameraModel
@@ -44,7 +44,8 @@ from flint.camera.vcam import (
     eval_camera_blend_curve,
 )
 from flint.core.math import Quat, Vec2, Vec3
-from flint.core.serial import BlobReader, BlobWriter
+from flint.core.serial import BlobReader, BlobWriter, fourcc
+from flint.ecs.world import Entity, STORAGE_TABLE, comp_hash64
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import (
     DialogueRunnerComponent,
@@ -80,7 +81,7 @@ from flint.platform.input import (
     PAD_AXIS_LEFT_Y,
     PAD_AXIS_RT,
 )
-from flint.platform.os import read_bytes, remove_file
+from flint.platform.os import read_bytes, remove_file, write_bytes
 from flint.narrative.kit import (
     DialogueGraph as NarDialogueGraph,
     ItemDatabase,
@@ -97,6 +98,8 @@ from flint.narrative.kit import (
 from flint.net.combat_net import (
     COMBAT_BTN_LIGHT,
     CombatAttackIntent,
+    CombatNetPlugin,
+    CombatNetResource,
     HURTBOX_ZONE_HEAD,
     MultiPartHurtboxRig,
     PredictedComboInput,
@@ -108,10 +111,12 @@ from flint.net.coop_oplog import (
     CoopOp,
     CoopOpLog,
     EDLT_OP_DESPAWN,
+    EDLT_OP_PATCH_COMPONENT,
     EDLT_OP_PATCH_TRANSFORM,
     FIELD_MASK_TRANSFORM_ALL,
     HybridLogicalClock,
     MAX_HLC_DRIFT_MS,
+    OP_CAP_ALL,
     OP_CAP_SPAWN,
     OP_CAP_TRANSFORM,
     encode_transform_payload,
@@ -123,12 +128,15 @@ from flint.net.plugin import (
     NET_MODE_VIRTUAL,
     NetConfigResource,
     NetPlugin,
+    NetPodComponent,
     NetReplicationResource,
     NetTransportResource,
     NetworkIdentityComponent,
     PredictionResource,
     ReplicationComponent,
     ReplicationGraphResource,
+    RollbackDriverResource,
+    register_net_pod_component,
 )
 from flint.net.lag_comp import StaticOcclusionWorld
 from flint.net.prediction import PredictedState, PredictionCollisionWorld
@@ -166,6 +174,7 @@ from flint.net.rep_graph import (
     REP_TIER_DORMANT,
     REP_TIER_LOW_FREQ,
     RepChunkAssembler,
+    RepGraphUpdate,
     ReplicationGraph,
 )
 from flint.net.bitpack import BitReader, BitWriter
@@ -184,6 +193,8 @@ from flint.net.rollback import (
 from flint.net.room import RoomCode, RoomDirectoryRelay, RoomSession
 from flint.net.socket_udp import DatagramView, NetEndpoint
 from flint.net.spectator_fanout import (
+    CinemaEntityDelta,
+    CinemaWorldFrame,
     SpectatorFanoutChannel,
     decode_cinema_wire_frame,
 )
@@ -210,8 +221,10 @@ from flint.net.ws_transport import (
     tls13_process_server_hello,
     tls13_unwrap_record,
     tls13_wrap_record,
+    ws_decode_frame,
     ws_encode_frame,
 )
+from flint.physics.plugin import PhysicsPlugin
 from flint.physics.world import PhysicsWorld
 from flint.procedural.brep import (
     SURFACE_PLANE,
@@ -1968,6 +1981,316 @@ def test_round5_v9f_text_ui_cutover() raises:
     assert_equal(pad_layout_from_vendor_id(VENDOR_ID_SONY), PAD_LAYOUT_SONY)
 
 
+struct _V10HealthPod(NetPodComponent, ImplicitlyCopyable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.test.V10HealthPod")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var hp: Int32
+    var shield: Int32
+
+    def __init__(out self, hp: Int32 = 100, shield: Int32 = 25):
+        self.hp = hp
+        self.shield = shield
+
+    def net_encode(self, mut w: BitWriter):
+        w.write_u32(UInt32(Int(self.hp)))
+        w.write_u32(UInt32(Int(self.shield)))
+
+    @staticmethod
+    def net_decode(mut r: BitReader) -> Self:
+        var hp = Int32(Int(r.read_u32()))
+        var sh = Int32(Int(r.read_u32()))
+        return Self(hp, sh)
+
+
+def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
+    # 1. Single-path FLR2 ReplicationGraph with NetPodComponent dirty-slot payloads (no fallback to rep.replicator!)
+    var sim = VirtualNetSim(seed=0x10E01, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var srv_hub = NetHub[VirtualEndpoint](sim.create_ipv4_peer(0, 9701), True)
+    var srv_ep = srv_hub.local_endpoint()
+    var cli_hub = NetHub[VirtualEndpoint](sim.create_ipv4_peer(1, 9701), False)
+    var c_cid = cli_hub.connect(srv_ep)
+    assert_true(cli_hub.send_unreliable(c_cid, List[UInt8](), sim.now_ms()))
+
+    var srv_app = EngineApp(AppConfig(worker_threads=0))
+    srv_app.add_plugin(TransformPlugin())
+    srv_app.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    srv_app.add_plugin(NetPlugin())
+    _ = srv_app.world.register_component[_V10HealthPod]()
+    assert_true(
+        register_net_pod_component[_V10HealthPod](
+            srv_app.resources.get_ptr_mut[NetReplicationResource]().value()[unsafe_offset=0], 0
+        )
+    )
+    srv_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(srv_hub^)
+
+    var cli_app = EngineApp(AppConfig(worker_threads=0))
+    cli_app.add_plugin(TransformPlugin())
+    cli_app.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    cli_app.add_plugin(NetPlugin())
+    _ = cli_app.world.register_component[_V10HealthPod]()
+    assert_true(
+        register_net_pod_component[_V10HealthPod](
+            cli_app.resources.get_ptr_mut[NetReplicationResource]().value()[unsafe_offset=0], 0
+        )
+    )
+    cli_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli_hub^)
+
+    var e_srv = srv_app.world.spawn()
+    _ = srv_app.world.insert(e_srv, LocalTransform(Vec3(3.0, 1.0, 5.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = srv_app.world.insert(e_srv, GlobalTransform())
+    _ = srv_app.world.insert(e_srv, NetworkIdentityComponent(7, 0, False, 0, UInt32(0)))
+    _ = srv_app.world.insert(e_srv, ReplicationComponent())
+    _ = srv_app.world.insert(e_srv, _V10HealthPod(77, 42))
+
+    var dt = Float32(1.0 / 30.0)
+    for _ in range(10):
+        srv_app.step_one_frame(dt)
+        sim.advance_ms(16.0)
+        cli_app.step_one_frame(dt)
+        sim.advance_ms(16.0)
+
+    ref srv_rep = srv_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0]
+    ref cli_rep = cli_app.resources.get_ptr[NetReplicationResource]().value()[unsafe_offset=0]
+    # FLR2 ReplicationGraph path ran directly (zero SnapshotReplicator dual-write!)
+    assert_true(srv_rep.rg_chunks_sent >= 1)
+    assert_true(cli_rep.rg_snapshots_applied >= 1)
+    assert_false(srv_rep.replicator.entities[7].active)
+    var ce_bits = cli_rep.net_id_to_entity.get(7)
+    assert_true(Bool(ce_bits))
+    var hp_opt = cli_app.world.get_ptr[_V10HealthPod](Entity.from_bits(ce_bits.value()))
+    assert_true(Bool(hp_opt))
+    assert_equal(hp_opt.value()[unsafe_offset=0].hp, Int32(77))
+    assert_equal(hp_opt.value()[unsafe_offset=0].shield, Int32(42))
+    cli_app.shutdown()
+    srv_app.shutdown()
+    _ = sim.now_ms()
+
+    # 2. ReplicationGraph.collect_client_updates: dirty-ID intersection + frustum culling + priority byte budget
+    var rg = ReplicationGraph(shard_id=1, cell_size=Float32(32.0), active_radius=Float32(64.0), low_freq_radius=Float32(256.0))
+    rg.upsert_entity(1, Vec3(0.0, 0.0, 20.0), Quat.identity(), Vec3(), UInt32(1), Float32(10.0))   # front, high priority
+    rg.upsert_entity(2, Vec3(0.0, 0.0, 22.0), Quat.identity(), Vec3(), UInt32(2), Float32(1.0))    # front, low priority
+    rg.upsert_entity(3, Vec3(0.0, 0.0, -30.0), Quat.identity(), Vec3(), UInt32(3), Float32(5.0))   # behind camera -> culled
+    var u_frust = rg.collect_client_updates(
+        0,
+        Vec3(0.0, 0.0, 0.0),
+        Float32(100.0),
+        1,
+        has_frustum=True,
+        observer_fwd=Vec3(0.0, 0.0, 1.0),
+        cos_half_fov=Float32(0.5),
+        max_bytes_budget=80,  # 20B header + 46B for 1 entity = 66B <= 80B; defers 2nd entity (112B > 80B)
+    )
+    assert_equal(len(u_frust[1]), 1)
+    assert_equal(u_frust[1][0].net_id, 1)
+    assert_true(rg.frustum_culled_updates >= 1)
+    assert_true(rg.budget_deferred_updates >= 1)
+
+    # 3. SpectatorFanoutChannel transmits pre-encoded RFC 6455 ws_frame (no double-framing!)
+    var spec_sim = VirtualNetSim(seed=0x10E03, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var ws_srv = WsTransport(0)
+    var vc_pair = ws_srv.inject_virtual_client()
+    var spec_slot = vc_pair[0]
+    var spec_ep = vc_pair[1]
+    assert_true(spec_slot >= 0)
+    ws_srv.conns[spec_slot].upgraded = True
+    var gw = WebBridgeGateway[VirtualEndpoint](
+        ws_srv^,
+        spec_sim.create_ipv4_peer(0, 9812),
+        NetEndpoint.ipv4(127, 0, 0, 1, 9813),
+        auto_register_relay=False,
+    )
+    var fan = SpectatorFanoutChannel()
+    assert_true(fan.add_spectator(UInt64(1), spec_ep, has_ws_endpoint=True) >= 0)
+    var cframe = CinemaWorldFrame(10, 100.0, False)
+    cframe.camera = CameraPathKnot(10, Vec3(), Vec3(0.0, 0.0, 1.0), Float32(60.0))
+    var ced = CinemaEntityDelta()
+    ced.net_id = 42
+    ced.pos = Vec3(10.0, 2.0, 3.0)
+    cframe.entities.append(ced)
+    var sent_sp = fan.publish_live_frame_to_gateway(cframe^, gw)
+    assert_equal(sent_sp, 1)
+    var tx_raw = gw.ws.drain_virtual_server_bytes(spec_slot)
+    var dec_ws = ws_decode_frame(tx_raw)
+    assert_equal(dec_ws.status, 0)  # WS_DECODE_OK == 0
+    assert_equal(dec_ws.opcode, WS_OP_BINARY)
+    var cin = decode_cinema_wire_frame(dec_ws.payload)
+    assert_true(cin.tick == 10 and len(cin.entities) == 1)
+    _ = spec_sim.now_ms()
+
+    # 4. RTT/shard-load-weighted MatchmakingQueue provisioning in NetTransportResource
+    var mm_sim = VirtualNetSim(seed=0x10E04, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var mm_relay = RoomDirectoryRelay[VirtualEndpoint](mm_sim.create_ipv4_peer(0, 9820))
+    var tr_mm = NetTransportResource()
+    tr_mm.matchmaking = MatchmakingQueue(team_size=1)
+    tr_mm.register_shard_metric(UInt32(10), "us-west", rtt_ms=Float32(80.0), active_load=Float32(80.0), max_capacity=Float32(100.0))
+    tr_mm.register_shard_metric(UInt32(20), "us-west", rtt_ms=Float32(18.0), active_load=Float32(10.0), max_capacity=Float32(100.0))
+    var p1 = List[UInt64](); p1.append(UInt64(101))
+    var p2 = List[UInt64](); p2.append(UInt64(102))
+    assert_true(tr_mm.matchmaking.enqueue_party(p1^, Float32(1200.0), "us-west", 1.0) > UInt64(0))
+    assert_true(tr_mm.matchmaking.enqueue_party(p2^, Float32(1210.0), "us-west", 1.0) > UInt64(0))
+    var prov_n = tr_mm.poll_matchmaking_provisioning(2.0, mm_relay)
+    assert_equal(prov_n, 1)
+    assert_equal(len(tr_mm.provisioned_room_shards), 1)
+    assert_equal(tr_mm.provisioned_room_shards[0], UInt32(20))
+    _ = mm_sim.now_ms()
+
+    # 5. Live WebRTC epoch-0 DTLS 1.2 handshake (HelloVerifyRequest + 12B headers) + SDP answer + RelayServer.pop_dtls_datagram
+    var dtls_cli = WebRtcTransportSession(is_server=False)
+    var dtls_srv = WebRtcTransportSession(is_server=True)
+    var ch1 = dtls_cli.build_dtls_client_hello(List[UInt8]())
+    var r1 = dtls_srv.handle_dtls_record(ch1, NetEndpoint.ipv4(127, 0, 0, 1, 5000))
+    assert_true(r1[0] and len(r1[1]) >= 25)  # HelloVerifyRequest with cookie
+    var r2 = dtls_cli.handle_dtls_record(r1[1], NetEndpoint.ipv4(127, 0, 0, 1, 5001))
+    assert_true(r2[0] and len(r2[1]) >= 25)  # ClientHello with echoed cookie
+    var r3 = dtls_srv.handle_dtls_record(r2[1], NetEndpoint.ipv4(127, 0, 0, 1, 5000))
+    assert_true(r3[0] and len(r3[1]) >= 25)  # ServerHello + Finished
+    var r4 = dtls_cli.handle_dtls_record(r3[1], NetEndpoint.ipv4(127, 0, 0, 1, 5001))
+    assert_true(r4[0] and dtls_cli.dtls.handshake_complete)
+    var r5 = dtls_srv.handle_dtls_record(r4[1], NetEndpoint.ipv4(127, 0, 0, 1, 5000))
+    assert_true(r5[0] and dtls_srv.dtls.handshake_complete)
+    var sdp_ans = dtls_srv.build_sdp_answer("v=0\r\na=ice-ufrag:cli0\r\na=ice-pwd:pass012345678901234567\r\n", "127.0.0.1", 9830)
+    assert_true(sdp_ans.find("a=fingerprint:sha-256 ") >= 0)
+    assert_true(sdp_ans.find("a=ice-ufrag:") >= 0)
+    # RelayServer DTLS demux -> WebBridgeGateway.poll_with_relay
+    var rly_sim = VirtualNetSim(seed=0x10E05, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var rly = RelayServer()
+    var rly_ep = rly_sim.create_ipv4_peer(0, 9834)
+    var cli_dtls_tx = rly_sim.create_ipv4_peer(1, 9831)
+    assert_true(cli_dtls_tx.send_raw(rly_ep.local_endpoint(), Int(ch1.unsafe_ptr()), len(ch1)))
+    _ = len(ch1)
+    rly_sim.advance_ms(5.0)
+    _ = rly.poll(rly_ep, rly_sim.now_ms())
+    var gw2 = WebBridgeGateway[VirtualEndpoint](
+        WsTransport(0),
+        rly_sim.create_ipv4_peer(2, 9832),
+        NetEndpoint.ipv4(127, 0, 0, 1, 9833),
+        auto_register_relay=False,
+    )
+    var dtls_handled = gw2.poll_with_relay(rly)
+    assert_true(dtls_handled >= 1 and gw2.rtc_session.dtls_hvr_sent >= 1)
+    _ = rly_sim.now_ms()
+
+    # 6. NetPlugin zero-alloc RollbackDriverResource + dynamic World rebind + CombatNetPlugin auto-sync/rig cache
+    var rb_app = EngineApp(AppConfig(worker_threads=0))
+    rb_app.add_plugin(TransformPlugin())
+    rb_app.add_plugin(PhysicsPlugin())
+    rb_app.add_plugin(NetPlugin())
+    rb_app.add_plugin(CombatNetPlugin())
+    var e_rb = rb_app.world.spawn()
+    _ = rb_app.world.insert(e_rb, LocalTransform(Vec3(1.0, 2.0, 3.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = rb_app.world.insert(e_rb, GlobalTransform())
+    _ = rb_app.world.insert(e_rb, NetworkIdentityComponent(1, 0, False, 0, UInt32(0)))
+    _ = rb_app.world.insert(e_rb, ReplicationComponent())
+    _ = rb_app.world.insert(e_rb, HurtboxComponent())
+    # Add a static wall box into PhysicsWorld and step fixed update
+    var pw_ptr = rb_app.resources.get_ptr_mut[PhysicsWorld]().value()
+    _ = pw_ptr[unsafe_offset=0].add_box(Vec3(0.0, 1.0, 5.0), Vec3(4.0, 2.0, 0.5), Float32(0.0))
+    _ = pw_ptr[unsafe_offset=0].add_sphere(Vec3(0.0, 10.0, 0.0), Float32(0.5), Float32(1.0))
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    var tick_snap = rb_app.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0].last_captured_tick
+    var pos_at_snap = rb_app.world.get_ptr[LocalTransform](e_rb).value()[unsafe_offset=0].translation
+    var body_y_at_snap = pw_ptr[unsafe_offset=0].bodies[1].pos.y
+    # Mutate entity transform & advance physics, then restore zero-alloc via RollbackDriverResource
+    rb_app.world.get_ptr_mut[LocalTransform](e_rb).value()[unsafe_offset=0].translation = Vec3(99.0, 88.0, 77.0)
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    ref rb_res = rb_app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0]
+    assert_true(rb_res.ecs_captures >= 2 and rb_res.physics_captures >= 2)
+    assert_true(rb_res.restore_now(tick_snap, rb_app.world, rb_app.resources.get_ptr_mut[PhysicsWorld]()))
+    var pos_restored = rb_app.world.get_ptr[LocalTransform](e_rb).value()[unsafe_offset=0].translation
+    assert_true(abs(pos_restored.x - pos_at_snap.x) < Float32(1.0e-4))
+    assert_true(abs(pw_ptr[unsafe_offset=0].bodies[1].pos.y - body_y_at_snap) < Float32(1.0e-4))
+    # Spawn new archetype entity -> verify automatic column rebind on next fixed step
+    var prev_rebinds = rb_res.ecs_arena.rebind_count
+    var e_rb2 = rb_app.world.spawn()
+    _ = rb_app.world.insert(e_rb2, LocalTransform(Vec3(5.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(rb_res.ecs_arena.rebind_count > prev_rebinds)
+    # CombatNetPlugin auto-synced StaticOcclusionWorld from PhysicsWorld and cached MultiPartHurtboxRig
+    ref cnet = rb_app.resources.get_ptr[CombatNetResource]().value()[unsafe_offset=0]
+    assert_true(cnet.static_occlusion_syncs >= 1)
+    assert_true(len(cnet.resolver.walls.walls) >= 1)
+    assert_true(cnet.rig_cache_hits >= 1)
+    rb_app.shutdown()
+
+    # 7. Fail-closed Ed25519 key/pin length validation (!= 32B rejected!) + CoopOpLog EDLT_OP_PATCH_COMPONENT
+    var bad_seed = List[UInt8](length=16, fill=UInt8(7))
+    var hs_bad = NoiseHandshakeState(NOISE_PATTERN_XX, True, x25519_generate_private(), ed25519_seed=bad_seed)
+    assert_true(hs_bad.invalid_config)
+    var msg_bad = hs_bad.write_message(List[UInt8]())
+    assert_false(msg_bad[0])
+    var hub_sim = VirtualNetSim(seed=0x10E07, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var hub_bad = NetHub[VirtualEndpoint](hub_sim.create_ipv4_peer(0, 9840), True)
+    var short_pin = List[UInt8](length=12, fill=UInt8(9))
+    assert_false(hub_bad.enable_noise_pfs_handshake(x25519_generate_private(), ed25519_seed=short_pin, pattern=NOISE_PATTERN_XX))
+    assert_true(hub_bad.kx_rejected >= 1)
+    _ = hub_sim.now_ms()
+
+    var oplog_a = CoopOpLog(peer_id=1)
+    var oplog_b = CoopOpLog(peer_id=2)
+    oplog_b.grant_peer_caps(1, OP_CAP_ALL)
+    var sp_op = oplog_a.emit_spawn(1000, Vec3(1.0, 2.0, 3.0))
+    var eid_c = sp_op.entity_id
+    assert_true(oplog_b.apply_op(sp_op, physical_ms=1000))
+    var bw = BlobWriter()
+    bw.u32(UInt32(1337))
+    bw.f32(Float32(98.5))
+    var comp_op = oplog_a.emit_patch_component_writer(eid_c, fourcc("HLTH"), bw, physical_ms=1001)
+    assert_equal(comp_op.op_kind, EDLT_OP_PATCH_COMPONENT)
+    assert_true(oplog_b.apply_op(comp_op, physical_ms=1001))
+    assert_equal(oplog_a.state_hash(), oplog_b.state_hash())
+    var ent_b = oplog_b.get_entity(eid_c)
+    assert_true(ent_b[0])
+    var got_blob = ent_b[1].get_component_blob(fourcc("HLTH"))
+    assert_true(got_blob[0] and len(got_blob[1]) == 8)
+
+    # 8. Quick wins: SaveSlotStore .flsav, NarrativePlugin parse errors, CameraPlugin lens reset
+    var sstore = SaveSlotStore("/tmp")
+    var flsav_path = "/tmp/flint_v10_slot_test.flsav"
+    var dummy_sav = List[UInt8](length=8, fill=UInt8(0x46))
+    assert_true(write_bytes(flsav_path, dummy_sav))
+    assert_true(sstore.has_slot("flint_v10_slot_test"))
+    var slots_list = sstore.list_slots()
+    var found_v10 = False
+    for si in range(len(slots_list)):
+        if slots_list[si] == "flint_v10_slot_test":
+            found_v10 = True
+    assert_true(found_v10)
+    assert_true(sstore.delete_slot("flint_v10_slot_test"))
+    assert_false(sstore.has_slot("flint_v10_slot_test"))
+
+    var nar_app = EngineApp(AppConfig(worker_threads=0))
+    nar_app.add_plugin(GameplayPlugin())
+    var nar_plug = NarrativePlugin()
+    nar_plug.dialogue_jsons.append("{broken json")
+    nar_app.add_plugin(nar_plug)
+    ref nar_res = nar_app.resources.get_ptr[NarrativeResource]().value()[unsafe_offset=0]
+    assert_true(nar_res.has_parse_errors())
+    nar_app.shutdown()
+
+    var cam_app = EngineApp(AppConfig(worker_threads=0))
+    cam_app.add_plugin(TransformPlugin())
+    cam_app.add_plugin(CameraPlugin())
+    var cam_e = cam_app.world.spawn()
+    _ = cam_app.world.insert(cam_e, LocalTransform(Vec3(0.0, 2.0, -5.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = cam_app.world.insert(cam_e, GlobalTransform())
+    var vc = VirtualCameraComponent()
+    vc.use_physical_lens = True
+    vc.aperture_fstop = Float32(1.4)
+    vc.shutter_speed_s = Float32(1.0 / 60.0)
+    _ = cam_app.world.insert(cam_e, vc)
+    cam_app.step_one_frame(Float32(1.0 / 60.0))
+    ref brain_res = cam_app.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
+    assert_true(brain_res.enable_bokeh_dof)
+    assert_true(brain_res.motion_blur_shutter > Float32(0.0))
+    # Flip use_physical_lens -> False and verify stale DoF/shutter are reset
+    cam_app.world.get_ptr_mut[VirtualCameraComponent](cam_e).value()[unsafe_offset=0].use_physical_lens = False
+    cam_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_false(brain_res.enable_bokeh_dof)
+    assert_equal(brain_res.motion_blur_shutter, Float32(0.0))
+    cam_app.shutdown()
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -1987,4 +2310,6 @@ def main() raises:
     print("[PASS] Round 4 v8 Cutover: Prediction Reconcile/ClockPacer/StaticSync, Canonical Rollback/FlatRing/SimdColumns/MTU-Resync, Fail-Closed Noise/CoopOpLog/TLS-Finished/Spectator, Glyphs, Retained Glass UI & AccessibilityProfile JSON")
     test_round5_v9f_text_ui_cutover()
     print("[PASS] Round 5 v9-F Cutover: UAX #29 Grapheme-Safe Breaking, SafeArea/VirtualKeyboard UiContext & Switch VID 0x057E")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9 NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v10_e_live_cutover_netcode_security_and_quickwins()
+    print("[PASS] Round 6 v10-E Cutover: Single-Path FLR2 POD, Frustum/Budget AOI, Spectator WS Flush, Shard Matchmaking, DTLS 1.2/SDP, Zero-Alloc RollbackDriver, Ed25519 Fail-Closed, CoopOpLog Component & Quick Wins")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

@@ -64,8 +64,15 @@ from flint.ecs.world import (
 )
 from flint.ecs.world import Component
 from flint.net.bitpack import BitReader, BitWriter
+from flint.net.crypto import AeadKey
 from flint.net.hub import NetHub
+from flint.net.kex import fill_secure_random
 from flint.net.lag_comp import HitboxPose, LagCompHistory
+from flint.net.matchmaking import (
+    MatchmakingQueue,
+    ProvisionedMatchRoom,
+    provision_room_from_match,
+)
 from flint.net.prediction import (
     ClientPredictionBuffer,
     PredictedState,
@@ -85,8 +92,15 @@ from flint.net.replicator import (
     SnapshotInterpolationBuffer,
     SnapshotReplicator,
 )
-from flint.net.rollback import ClockPacer, RollbackInput, RollbackSession, VisualSmoother
-from flint.net.room import RelayedTransport, RoomCode, RoomSession
+from flint.net.rollback import (
+    ClockPacer,
+    EcsRollbackArena,
+    PhysicsRollbackAdapter,
+    RollbackInput,
+    RollbackSession,
+    VisualSmoother,
+)
+from flint.net.room import RelayedTransport, RoomCode, RoomDirectoryRelay, RoomSession
 from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
 from flint.net.spectator_fanout import CameraPathKnot, SpectatorFanoutChannel
 from flint.net.virtual_sim import VirtualEndpoint
@@ -94,6 +108,7 @@ from flint.net.voip import VoipChannelPacket, VoipPeerAoi, filter_voip_aoi_recip
 from flint.net.ws_transport import WebBridgeGateway, WsTransport
 from flint.audio.voip_plugin import VoipRuntimeResource
 from flint.physics.plugin import RigidBodyComponent
+from flint.physics.world import PhysicsWorld
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -341,6 +356,10 @@ struct NetReplicationResource(Resource, Movable):
     var rg_chunks_sent: Int
     var rg_snapshots_applied: Int
     var clock_pacer: ClockPacer
+    # v10: Session-provisioned VOIP AEAD key + base nonce salt (per-talker derived via `voip_talker_nonce_salt`)
+    var voip_session_key: AeadKey
+    var voip_session_salt: UInt32
+    var voip_session_key_ready: Bool
 
     def __init__(
         out self,
@@ -408,6 +427,23 @@ struct NetReplicationResource(Resource, Movable):
         self.rg_chunks_sent = 0
         self.rg_snapshots_applied = 0
         self.clock_pacer = ClockPacer()
+        var vrand = List[UInt8](length=36, fill=UInt8(0))
+        var ok_rand = fill_secure_random(vrand, 36)
+        if not ok_rand:
+            # Deterministic non-zero fallback if OS entropy is unavailable in headless/WASM builds
+            for i in range(36):
+                vrand[i] = UInt8(((i * 73 + 0x5A) ^ 0xA7) & 0xFF)
+        self.voip_session_key = AeadKey.from_bytes(vrand)
+        var salt_u32 = (
+            UInt32(vrand[32])
+            | (UInt32(vrand[33]) << 8)
+            | (UInt32(vrand[34]) << 16)
+            | (UInt32(vrand[35]) << 24)
+        )
+        if salt_u32 == UInt32(0):
+            salt_u32 = UInt32(0x564F4950)
+        self.voip_session_salt = salt_u32
+        self.voip_session_key_ready = True
 
     def set_voip_peer_authority(
         mut self,
@@ -535,8 +571,55 @@ struct NetReplicationResource(Resource, Movable):
         self.peer_welcomed[cid] = False
 
 
+struct ShardLoadMetric(Copyable, Movable):
+    """Per-shard RTT and capacity telemetry used by RTT/shard-load-weighted matchmaking."""
+    var shard_id: UInt32
+    var region: String
+    var rtt_ms: Float32
+    var active_load: Float32
+    var max_capacity: Float32
+    var relay_endpoint: NetEndpoint
+    var active: Bool
+
+    def __init__(
+        out self,
+        shard_id: UInt32 = 1,
+        region: String = "us-west",
+        rtt_ms: Float32 = 25.0,
+        active_load: Float32 = 0.0,
+        max_capacity: Float32 = 100.0,
+        relay_endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
+        active: Bool = True,
+    ):
+        self.shard_id = shard_id
+        self.region = region
+        self.rtt_ms = max(Float32(0.0), rtt_ms) if isfinite(rtt_ms) else Float32(999.0)
+        self.active_load = max(Float32(0.0), active_load) if isfinite(active_load) else Float32(0.0)
+        self.max_capacity = max(Float32(1.0), max_capacity) if isfinite(max_capacity) else Float32(100.0)
+        self.relay_endpoint = relay_endpoint
+        self.active = active
+
+    def __init__(out self, *, copy: Self):
+        self.shard_id = copy.shard_id
+        self.region = copy.region
+        self.rtt_ms = copy.rtt_ms
+        self.active_load = copy.active_load
+        self.max_capacity = copy.max_capacity
+        self.relay_endpoint = copy.relay_endpoint
+        self.active = copy.active
+
+    def load_ratio(self) -> Float32:
+        return self.active_load / max(Float32(1.0), self.max_capacity)
+
+    def weighted_cost(
+        self, rtt_weight: Float32 = Float32(1.0), load_weight: Float32 = Float32(100.0)
+    ) -> Float32:
+        return self.rtt_ms * rtt_weight + self.load_ratio() * load_weight
+
+
 struct NetTransportResource(Resource, Movable):
-    """RAII `Resource` lazily owning `NetHub`s, `RoomSession`, `RelayedTransport`, and `WebBridgeGateway`."""
+    """RAII `Resource` lazily owning `NetHub`s, `RoomSession`, `RelayedTransport`, `WebBridgeGateway`,
+    and RTT/shard-load-weighted `MatchmakingQueue` room provisioning."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.NetTransportResource")
     var udp_hubs: List[NetHub[UdpSocket]]
     var virtual_hubs: List[NetHub[VirtualEndpoint]]
@@ -545,6 +628,10 @@ struct NetTransportResource(Resource, Movable):
     var room_sessions: List[RoomSession[UdpSocket]]
     var ws_bridges: List[WebBridgeGateway[UdpSocket]]
     var peer_cids: List[Int]
+    var matchmaking: MatchmakingQueue
+    var shard_metrics: List[ShardLoadMetric]
+    var provisioned_rooms: List[ProvisionedMatchRoom]
+    var provisioned_room_shards: List[UInt32]
 
     def __init__(out self):
         self.udp_hubs = List[NetHub[UdpSocket]]()
@@ -554,6 +641,96 @@ struct NetTransportResource(Resource, Movable):
         self.room_sessions = List[RoomSession[UdpSocket]]()
         self.ws_bridges = List[WebBridgeGateway[UdpSocket]]()
         self.peer_cids = List[Int]()
+        self.matchmaking = MatchmakingQueue()
+        self.shard_metrics = List[ShardLoadMetric]()
+        self.provisioned_rooms = List[ProvisionedMatchRoom]()
+        self.provisioned_room_shards = List[UInt32]()
+
+    def register_shard_metric(
+        mut self,
+        shard_id: UInt32,
+        region: String,
+        rtt_ms: Float32,
+        active_load: Float32,
+        max_capacity: Float32 = 100.0,
+        relay_endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
+        active: Bool = True,
+    ):
+        """Registers or updates a shard's RTT and load telemetry for matchmaking provisioning."""
+        var m = ShardLoadMetric(
+            shard_id, region, rtt_ms, active_load, max_capacity, relay_endpoint, active
+        )
+        for i in range(len(self.shard_metrics)):
+            if self.shard_metrics[i].shard_id == shard_id:
+                self.shard_metrics[i] = m^
+                return
+        self.shard_metrics.append(m^)
+
+    def select_best_shard(
+        self,
+        region: String,
+        rtt_weight: Float32 = Float32(1.0),
+        load_weight: Float32 = Float32(100.0),
+    ) -> Tuple[Bool, Int, UInt32]:
+        """Selects the lowest-cost active shard (preferring matching `region`, falling back globally)."""
+        var best_idx = -1
+        var best_cost = Float32(1.0e30)
+        # First pass: exact region match with available capacity
+        for i in range(len(self.shard_metrics)):
+            ref sm = self.shard_metrics[i]
+            if not sm.active or sm.region != region:
+                continue
+            if sm.active_load >= sm.max_capacity:
+                continue
+            var cost = sm.weighted_cost(rtt_weight, load_weight)
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = i
+        if best_idx >= 0:
+            return (True, best_idx, self.shard_metrics[best_idx].shard_id)
+        # Second pass: cross-region fallback (with +150 ms cross-region penalty)
+        for i in range(len(self.shard_metrics)):
+            ref sm = self.shard_metrics[i]
+            if not sm.active or sm.active_load >= sm.max_capacity:
+                continue
+            var penalty = Float32(0.0) if sm.region == region else Float32(150.0)
+            var cost = sm.weighted_cost(rtt_weight, load_weight) + penalty
+            if cost < best_cost:
+                best_cost = cost
+                best_idx = i
+        if best_idx >= 0:
+            return (True, best_idx, self.shard_metrics[best_idx].shard_id)
+        return (False, -1, UInt32(0))
+
+    def poll_matchmaking_provisioning[
+        T: NetTransport & Deinitable
+    ](
+        mut self,
+        now_sec: Float64,
+        mut relay: RoomDirectoryRelay[T],
+        seed_salt: UInt64 = UInt64(0x4D4D3652),
+        rtt_weight: Float32 = Float32(1.0),
+        load_weight: Float32 = Float32(100.0),
+    ) -> Int:
+        """Polls `self.matchmaking`, selects the best RTT/load-weighted shard for each match,
+        and provisions dynamic rooms on `relay`. Returns the number of rooms provisioned."""
+        var lobbies = self.matchmaking.poll_matches(now_sec)
+        var added = 0
+        for i in range(len(lobbies)):
+            ref lobby = lobbies[i]
+            var pick = self.select_best_shard(lobby.region, rtt_weight, load_weight)
+            var chosen_shard = pick[2] if pick[0] else UInt32(1)
+            var salt = seed_salt ^ (UInt64(chosen_shard) << 32)
+            var prov = provision_room_from_match(
+                lobby, relay, seed_salt=salt, now_ms=now_sec * 1000.0
+            )
+            if prov.provisioned:
+                if pick[0] and pick[1] >= 0 and pick[1] < len(self.shard_metrics):
+                    self.shard_metrics[pick[1]].active_load += Float32(lobby.total_players())
+                self.provisioned_rooms.append(prov^)
+                self.provisioned_room_shards.append(chosen_shard)
+                added += 1
+        return added
 
     def bind_udp(
         mut self,
@@ -690,6 +867,84 @@ struct ReplicationGraphResource(Resource, Movable):
         self.spectator_observer_pos = Vec3()
         self.spectator_aoi_radius = low_freq_radius
         self.spectator_frames_published = 0
+
+
+struct RollbackDriverResource(Resource, Movable):
+    """Zero-allocation ECS + Physics rollback driver (`EcsRollbackArena` + `PhysicsRollbackAdapter`).
+
+    Directly captures and restores `World` dense POD columns (automatically rebinding when
+    archetype/chunk/row counts change) and `PhysicsWorld` flat body buffers without any
+    `BlobWriter` / `BlobReader` serialization round-trips.
+    """
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.RollbackDriverResource")
+    var enabled: Bool
+    var auto_capture: Bool
+    var ecs_arena: EcsRollbackArena
+    var physics_adapter: PhysicsRollbackAdapter
+    var current_tick: Int
+    var last_captured_tick: Int
+    var last_ecs_hash: UInt64
+    var pending_restore_tick: Int
+    var ecs_captures: Int
+    var physics_captures: Int
+    var ecs_restores: Int
+    var physics_restores: Int
+
+    def __init__(out self, capacity: Int = 64, slot_bytes: Int = 65536):
+        self.enabled = True
+        self.auto_capture = True
+        self.ecs_arena = EcsRollbackArena(ring_capacity=capacity, raw_slot_capacity=slot_bytes)
+        self.physics_adapter = PhysicsRollbackAdapter()
+        self.current_tick = 0
+        self.last_captured_tick = -1
+        self.last_ecs_hash = UInt64(0)
+        self.pending_restore_tick = -1
+        self.ecs_captures = 0
+        self.physics_captures = 0
+        self.ecs_restores = 0
+        self.physics_restores = 0
+
+    def request_restore(mut self, tick: Int):
+        """Queues a zero-alloc rollback restore to `tick` on the next `STAGE_FIXED_UPDATE`."""
+        self.pending_restore_tick = tick
+
+    def capture_tick(
+        mut self,
+        tick: Int,
+        mut world: World,
+        pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
+    ) -> Bool:
+        """Captures `World` POD columns and optional `PhysicsWorld` flat ring at `tick`."""
+        var h = self.ecs_arena.capture_world_columns(tick, world)
+        self.last_ecs_hash = h
+        self.last_captured_tick = tick
+        self.current_tick = tick
+        self.ecs_captures += 1
+        if pw_opt:
+            self.physics_adapter.capture_flat_ring_from(tick, pw_opt.value()[unsafe_offset=0])
+            self.physics_captures += 1
+        return True
+
+    def restore_now(
+        mut self,
+        tick: Int,
+        mut world: World,
+        pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
+    ) -> Bool:
+        """Immediately restores `World` POD columns and optional `PhysicsWorld` from `tick`."""
+        var ok_ecs = self.ecs_arena.restore_world_columns(tick, world)
+        if ok_ecs:
+            self.ecs_restores += 1
+        var ok_phys = True
+        if pw_opt:
+            ok_phys = self.physics_adapter.restore_flat_ring_into(
+                tick, pw_opt.value()[unsafe_offset=0]
+            )
+            if ok_phys:
+                self.physics_restores += 1
+        if ok_ecs:
+            self.current_tick = tick
+        return ok_ecs and ok_phys
 
 
 struct PredictionResource[InputT: RollbackInput](Resource, Movable):
@@ -1288,6 +1543,7 @@ def _client_handle_reliable(
     mut cfg: NetConfigResource,
     mut rep: NetReplicationResource,
     pkt: List[UInt8],
+    voip_opt: Optional[Pointer[VoipRuntimeResource, MutAnyOrigin]] = None,
 ):
     var r = BitReader(pkt)
     if r.read_u16() != _NET_MSG_MAGIC:
@@ -1298,6 +1554,28 @@ def _client_handle_reliable(
         if r.overflowed:
             return
         cfg.local_peer_id = peer
+        # v10: optional session VOIP AEAD key (32 B) + base nonce_salt (4 B) appended to welcome
+        if len(pkt) >= 42:
+            var has_voip_key = r.read_u8()
+            if not r.overflowed and has_voip_key == UInt8(1):
+                var w0 = r.read_u32()
+                var w1 = r.read_u32()
+                var w2 = r.read_u32()
+                var w3 = r.read_u32()
+                var w4 = r.read_u32()
+                var w5 = r.read_u32()
+                var w6 = r.read_u32()
+                var w7 = r.read_u32()
+                var vsalt = r.read_u32()
+                if not r.overflowed:
+                    var vkey = AeadKey(w0, w1, w2, w3, w4, w5, w6, w7)
+                    rep.voip_session_key = vkey
+                    rep.voip_session_salt = vsalt
+                    rep.voip_session_key_ready = True
+                    if voip_opt:
+                        voip_opt.value()[unsafe_offset=0].set_voice_aead_key(
+                            vkey, vsalt, per_talker_salt=True
+                        )
         var nid_entities = world.query_entities(world.bit_for[NetworkIdentityComponent]())
         for i in range(len(nid_entities)):
             var nc_opt = world.get_ptr_mut[NetworkIdentityComponent](nid_entities[i])
@@ -1456,13 +1734,6 @@ def _encode_rg_ack(seq: UInt16) -> List[UInt8]:
     return pkt^
 
 
-def _has_any_pod_slot(rep: NetReplicationResource) -> Bool:
-    for s in range(REPL_EXTRA_SLOTS):
-        if rep.pod_slot_used[s]:
-            return True
-    return False
-
-
 def _apply_rep_graph_updates(
     world_ptr: Pointer[World, MutAnyOrigin],
     mut cfg: NetConfigResource,
@@ -1486,7 +1757,7 @@ def _apply_rep_graph_updates(
 
     var interp_on = cfg.interp_delay_ms > 0.0
     for i in range(len(updates)):
-        var u = updates[i]
+        ref u = updates[i]
         var e_opt = rep.net_id_to_entity.get(u.net_id)
         if u.op == REP_OP_REMOVE:
             if u.net_id >= 0 and u.net_id < len(rep.receiver.entities):
@@ -1540,6 +1811,17 @@ def _apply_rep_graph_updates(
         var rc_opt = world.get_ptr_mut[ReplicationComponent](e)
         if rc_opt and rc_opt.value()[unsafe_offset=0].replicate_state:
             rc_opt.value()[unsafe_offset=0].state_flags = u.state_flags
+        # v10: Decode variable-length NetPodComponent dirty-slot payloads directly from FLR2
+        for pi in range(len(u.pod_slots)):
+            var slot = Int(u.pod_slots[pi].slot)
+            if slot < 0 or slot >= REPL_EXTRA_SLOTS or not rep.pod_slot_used[slot]:
+                continue
+            if len(u.pod_slots[pi].data) == 0:
+                continue
+            var reader = BitReader(u.pod_slots[pi].data)
+            var dec_fn = rep.pod_decode_fns[slot]
+            _ = dec_fn(world_ptr, e.to_bits(), Int(Pointer(to=reader)))
+            _ = reader.overflowed
     rep.interp.push_snapshot(snap_t, rep.receiver.entities)
     rep.rg_snapshots_applied += 1
     cfg.packets_received += 1
@@ -1680,11 +1962,27 @@ def _server_handle_unreliable(
         _server_apply_client_state(world, rep, cid, pkt)
 
 
-def _encode_welcome(peer_id: Int) -> List[UInt8]:
-    var w = BitWriter(8)
+def _encode_welcome(
+    peer_id: Int,
+    voip_key: AeadKey = AeadKey(),
+    voip_salt: UInt32 = UInt32(0),
+    include_voip_key: Bool = False,
+) -> List[UInt8]:
+    var w = BitWriter(48 if include_voip_key else 8)
     w.write_u16(_NET_MSG_MAGIC)
     w.write_u8(_NET_MSG_WELCOME)
     w.write_u16(UInt16(peer_id & 0xFFFF))
+    if include_voip_key:
+        w.write_u8(UInt8(1))
+        w.write_u32(voip_key.w0)
+        w.write_u32(voip_key.w1)
+        w.write_u32(voip_key.w2)
+        w.write_u32(voip_key.w3)
+        w.write_u32(voip_key.w4)
+        w.write_u32(voip_key.w5)
+        w.write_u32(voip_key.w6)
+        w.write_u32(voip_key.w7)
+        w.write_u32(voip_salt)
     return w.finish()
 
 
@@ -1722,7 +2020,7 @@ def _poll_hub[T: NetTransport & Deinitable](
                 var rel = hub.pop_reliable(cid)
                 if not rel[0]:
                     break
-                _client_handle_reliable(world, cfg, rep, rel[1])
+                _client_handle_reliable(world, cfg, rep, rel[1], voip_opt)
             var ack_needed = False
             var ack_seq = UInt16(0)
             var rg_ack_needed = False
@@ -1759,6 +2057,10 @@ def _poll_hub[T: NetTransport & Deinitable](
             if rg_ack_needed:
                 _ = hub.send_unreliable(cid, _encode_rg_ack(rg_ack_seq), cfg.now_ms)
     elif is_server_hub:
+        if voip_opt and rep.voip_session_key_ready and not voip_opt.value()[unsafe_offset=0].voip_aead_enabled:
+            voip_opt.value()[unsafe_offset=0].set_voice_aead_key(
+                rep.voip_session_key, rep.voip_session_salt, per_talker_salt=True
+            )
         _server_after_hub_poll(hub, rep, rg_opt)
         for cid in range(hub.count):
             if not hub.is_open(cid):
@@ -1768,7 +2070,15 @@ def _poll_hub[T: NetTransport & Deinitable](
                     rep._reset_client_slot(cid)
                 continue
             if cid < len(rep.peer_welcomed) and not rep.peer_welcomed[cid]:
-                if hub.send_reliable(cid, _encode_welcome(net_peer_id_for_client(cid))):
+                if hub.send_reliable(
+                    cid,
+                    _encode_welcome(
+                        net_peer_id_for_client(cid),
+                        rep.voip_session_key,
+                        rep.voip_session_salt,
+                        rep.voip_session_key_ready,
+                    ),
+                ):
                     rep.peer_welcomed[cid] = True
             while True:
                 var msg = hub.pop_unreliable(cid)
@@ -1987,7 +2297,7 @@ def _server_send_hub[T: NetTransport & Deinitable](
     var is_server_hub = (cfg.mode == NET_MODE_SERVER) or (cfg.mode == NET_MODE_VIRTUAL and hub.accept)
     if not is_server_hub:
         return
-    var use_rg = cfg.use_replication_graph and Bool(rg_opt) and not _has_any_pod_slot(rep)
+    var use_rg = cfg.use_replication_graph and Bool(rg_opt)
     var srv_ms_u32 = UInt32(Int(cfg.now_ms) & 0xFFFFFFFF)
     for cid in range(hub.count):
         if cid >= rep.replicator.max_clients or not hub.is_open(cid):
@@ -2199,59 +2509,49 @@ def _sys_net_replicate(
         return
 
     var rg_opt = resources.get_ptr_mut[ReplicationGraphResource]()
-    rep.replicator.ext_enabled = True
-    rep.replicator.server_time_ms = cfg.now_ms
-    var live_ids = List[Bool](length=rep.replicator.max_entities, fill=False)
+    var use_rg = cfg.use_replication_graph and Bool(rg_opt)
     var mask = world.bit_for[NetworkIdentityComponent]().union(world.bit_for[ReplicationComponent]())
     var entities = world.query_entities(mask)
     var pod_writer = BitWriter(64)
-    for i in range(len(entities)):
-        var e = entities[i]
-        var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
-        var rc_opt = world.get_ptr[ReplicationComponent](e)
-        if not nc_opt or not rc_opt:
-            continue
-        var nc = nc_opt.value()[unsafe_offset=0]
-        var rc = rc_opt.value()[unsafe_offset=0]
-        rep.net_id_to_entity[nc.net_id] = e.to_bits()
-        if nc.net_id < 0 or nc.net_id >= rep.replicator.max_entities:
-            continue
-        live_ids[nc.net_id] = True
+    if use_rg and rg_opt:
+        # v10 single-path FLR2 ReplicationGraph: zero O(max_entities) SnapshotReplicator dual-write!
+        ref rg = rg_opt.value()[unsafe_offset=0]
+        var live_set = Dict[Int, Bool]()
+        for i in range(len(entities)):
+            var e = entities[i]
+            var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
+            var rc_opt = world.get_ptr[ReplicationComponent](e)
+            if not nc_opt or not rc_opt:
+                continue
+            var nc = nc_opt.value()[unsafe_offset=0]
+            var rc = rc_opt.value()[unsafe_offset=0]
+            rep.net_id_to_entity[nc.net_id] = e.to_bits()
+            if nc.net_id < 0:
+                continue
+            live_set[nc.net_id] = True
 
-        var pos = Vec3()
-        var rot = Quat()
-        var gt_opt = world.get_ptr[GlobalTransform](e)
-        if gt_opt:
-            pos = gt_opt.value()[unsafe_offset=0].translation
-            rot = gt_opt.value()[unsafe_offset=0].rotation
-        else:
-            var lt_opt = world.get_ptr[LocalTransform](e)
-            if lt_opt:
-                pos = lt_opt.value()[unsafe_offset=0].translation
-                rot = lt_opt.value()[unsafe_offset=0].rotation
+            var pos = Vec3()
+            var rot = Quat()
+            var gt_opt = world.get_ptr[GlobalTransform](e)
+            if gt_opt:
+                pos = gt_opt.value()[unsafe_offset=0].translation
+                rot = gt_opt.value()[unsafe_offset=0].rotation
+            else:
+                var lt_opt = world.get_ptr[LocalTransform](e)
+                if lt_opt:
+                    pos = lt_opt.value()[unsafe_offset=0].translation
+                    rot = lt_opt.value()[unsafe_offset=0].rotation
 
-        var vel = Vec3()
-        if rc.replicate_vel:
-            var rb_opt = world.get_ptr[RigidBodyComponent](e)
-            if rb_opt:
-                vel = rb_opt.value()[unsafe_offset=0].linear_vel
+            var vel = Vec3()
+            if rc.replicate_vel:
+                var rb_opt = world.get_ptr[RigidBodyComponent](e)
+                if rb_opt:
+                    vel = rb_opt.value()[unsafe_offset=0].linear_vel
 
-        var eff_pos = pos if rc.replicate_pos else Vec3()
-        var eff_rot = rot if rc.replicate_rot else Quat.identity()
-        var eff_flags = rc.state_flags if rc.replicate_state else UInt32(0)
-        rep.replicator.set_entity(
-            nc.net_id,
-            eff_pos,
-            eff_rot,
-            vel,
-            eff_flags,
-            rc.base_priority,
-            nc.prefab_id,
-            nc.owner_peer_id,
-            nc.authority,
-        )
-        if rg_opt:
-            rg_opt.value()[unsafe_offset=0].graph.upsert_entity(
+            var eff_pos = pos if rc.replicate_pos else Vec3()
+            var eff_rot = rot if rc.replicate_rot else Quat.identity()
+            var eff_flags = rc.state_flags if rc.replicate_state else UInt32(0)
+            rg.graph.upsert_entity(
                 nc.net_id,
                 eff_pos,
                 eff_rot,
@@ -2263,25 +2563,90 @@ def _sys_net_replicate(
                 owner_peer_id=nc.owner_peer_id,
                 authority=nc.authority,
             )
-        for slot in range(REPL_EXTRA_SLOTS):
-            if not rep.pod_slot_used[slot]:
-                continue
-            pod_writer.clear()
-            var enc = rep.pod_encode_fns[slot]
-            if enc(world_ptr, e.to_bits(), Int(Pointer(to=pod_writer))):
-                _ = rep.replicator.set_extra(nc.net_id, slot, pod_writer.finish())
-            else:
-                _ = rep.replicator.set_extra(nc.net_id, slot, List[UInt8]())
+            for slot in range(REPL_EXTRA_SLOTS):
+                if not rep.pod_slot_used[slot]:
+                    continue
+                pod_writer.clear()
+                var enc = rep.pod_encode_fns[slot]
+                if enc(world_ptr, e.to_bits(), Int(Pointer(to=pod_writer))):
+                    _ = rg.graph.set_entity_pod_slot(nc.net_id, slot, pod_writer.finish())
+                else:
+                    _ = rg.graph.set_entity_pod_slot(nc.net_id, slot, List[UInt8]())
 
-    for nid in range(rep.replicator.max_entities):
-        if rep.replicator.entities[nid].active and not live_ids[nid]:
-            rep.replicator.destroy_entity(nid)
-            if rg_opt:
-                _ = rg_opt.value()[unsafe_offset=0].graph.remove_entity(nid)
+        # Remove despawned entities from sparse ReplicationGraph only
+        var to_remove = List[Int]()
+        for item in rg.graph.entities.items():
+            if not live_set.get(item.key):
+                to_remove.append(item.key)
+        for ri in range(len(to_remove)):
+            var nid = to_remove[ri]
+            _ = rg.graph.remove_entity(nid)
             _ = rep.net_id_to_entity.pop(nid, 0)
+    else:
+        rep.replicator.ext_enabled = True
+        rep.replicator.server_time_ms = cfg.now_ms
+        var live_ids = List[Bool](length=rep.replicator.max_entities, fill=False)
+        for i in range(len(entities)):
+            var e = entities[i]
+            var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
+            var rc_opt = world.get_ptr[ReplicationComponent](e)
+            if not nc_opt or not rc_opt:
+                continue
+            var nc = nc_opt.value()[unsafe_offset=0]
+            var rc = rc_opt.value()[unsafe_offset=0]
+            rep.net_id_to_entity[nc.net_id] = e.to_bits()
+            if nc.net_id < 0 or nc.net_id >= rep.replicator.max_entities:
+                continue
+            live_ids[nc.net_id] = True
+
+            var pos = Vec3()
+            var rot = Quat()
+            var gt_opt = world.get_ptr[GlobalTransform](e)
+            if gt_opt:
+                pos = gt_opt.value()[unsafe_offset=0].translation
+                rot = gt_opt.value()[unsafe_offset=0].rotation
+            else:
+                var lt_opt = world.get_ptr[LocalTransform](e)
+                if lt_opt:
+                    pos = lt_opt.value()[unsafe_offset=0].translation
+                    rot = lt_opt.value()[unsafe_offset=0].rotation
+
+            var vel = Vec3()
+            if rc.replicate_vel:
+                var rb_opt = world.get_ptr[RigidBodyComponent](e)
+                if rb_opt:
+                    vel = rb_opt.value()[unsafe_offset=0].linear_vel
+
+            var eff_pos = pos if rc.replicate_pos else Vec3()
+            var eff_rot = rot if rc.replicate_rot else Quat.identity()
+            var eff_flags = rc.state_flags if rc.replicate_state else UInt32(0)
+            rep.replicator.set_entity(
+                nc.net_id,
+                eff_pos,
+                eff_rot,
+                vel,
+                eff_flags,
+                rc.base_priority,
+                nc.prefab_id,
+                nc.owner_peer_id,
+                nc.authority,
+            )
+            for slot in range(REPL_EXTRA_SLOTS):
+                if not rep.pod_slot_used[slot]:
+                    continue
+                pod_writer.clear()
+                var enc = rep.pod_encode_fns[slot]
+                if enc(world_ptr, e.to_bits(), Int(Pointer(to=pod_writer))):
+                    _ = rep.replicator.set_extra(nc.net_id, slot, pod_writer.finish())
+                else:
+                    _ = rep.replicator.set_extra(nc.net_id, slot, List[UInt8]())
+
+        for nid in range(rep.replicator.max_entities):
+            if rep.replicator.entities[nid].active and not live_ids[nid]:
+                rep.replicator.destroy_entity(nid)
+                _ = rep.net_id_to_entity.pop(nid, 0)
 
     cfg.last_server_tick = UInt16((Int(cfg.last_server_tick) + 1) & 0xFFFF)
-    var use_rg = cfg.use_replication_graph and Bool(rg_opt) and not _has_any_pod_slot(rep)
     if not use_rg:
         rep.replicator.prepare_tick()
 
@@ -2310,10 +2675,38 @@ def _sys_net_replicate(
                 rg.spectator_aoi_radius,
                 cam_knot,
             )
+            for bi in range(len(tr.ws_bridges)):
+                _ = rg.spectator_fanout.flush_spectators_to_gateway(tr.ws_bridges[bi])
             rg.spectator_frames_published += 1
         rg.graph.clear_dirty_changelist()
     rep.rpc_out_peer.clear()
     rep.rpc_out_bytes.clear()
+
+
+def _sys_net_rollback_driver(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var rb_opt = resources.get_ptr_mut[RollbackDriverResource]()
+    var fix_opt = resources.get_ptr[FixedTime]()
+    if not rb_opt or not fix_opt:
+        return
+    ref rb = rb_opt.value()[unsafe_offset=0]
+    if not rb.enabled:
+        return
+    var tick = Int(fix_opt.value()[].tick_count)
+    var pw_opt = resources.get_ptr_mut[PhysicsWorld]()
+    if rb.pending_restore_tick >= 0:
+        var target = rb.pending_restore_tick
+        rb.pending_restore_tick = -1
+        _ = rb.restore_now(target, world, pw_opt)
+    if rb.auto_capture:
+        _ = rb.capture_tick(tick, world, pw_opt)
 
 
 def _sys_net_shutdown(
@@ -2385,6 +2778,8 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                     low_freq_radius=max(Float32(256.0), self.world_bounds),
                 )
             )
+        if not app.resources.has[RollbackDriverResource]():
+            app.insert_resource[RollbackDriverResource](RollbackDriverResource())
 
         var b_nid = app.world.bit_for[NetworkIdentityComponent]()
         var b_rep = app.world.bit_for[ReplicationComponent]()
@@ -2406,6 +2801,13 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 "flint.net.fixed_step",
                 _sys_net_fixed_step,
                 reads=b_nid.union(b_rep).union(b_lt).union(b_gt),
+                exclusive=True,
+            )
+        if not _has_net_system(app, STAGE_FIXED_UPDATE, "flint.net.rollback_driver"):
+            _ = app.add_system(
+                STAGE_FIXED_UPDATE,
+                "flint.net.rollback_driver",
+                _sys_net_rollback_driver,
                 exclusive=True,
             )
         if not _has_net_system(app, STAGE_POST_UPDATE, "flint.net.replicate"):

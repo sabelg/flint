@@ -254,8 +254,11 @@ struct SaveSlotStore(Copyable, Movable):
         return self.base_dir + "/" + slot_name + ".json"
 
     def has_slot(self, slot_name: String) -> Bool:
-        var p = self._slot_path(slot_name)
-        return p.byte_length() > 0 and file_size(p) >= 0
+        var p_json = self._slot_path(slot_name)
+        if p_json.byte_length() > 0 and file_size(p_json) >= 0:
+            return True
+        var p_bin = self.binary_slot_path(slot_name)
+        return p_bin.byte_length() > 0 and file_size(p_bin) >= 0
 
     def save_slot(self, slot_name: String, payload: String) -> Bool:
         var p = self._slot_path(slot_name)
@@ -413,10 +416,15 @@ struct SaveSlotStore(Copyable, Movable):
         var entries = list_directory(self.base_dir)
         for i in range(len(entries)):
             var name = entries[i]
-            if not _ends_with_ascii(name, ".json"):
+            var ext_len: Int
+            if _ends_with_ascii(name, ".json"):
+                ext_len = 5
+            elif _ends_with_ascii(name, ".flsav"):
+                ext_len = 6
+            else:
                 continue
             var nb = name.as_bytes()
-            var stem_len = len(nb) - 5
+            var stem_len = len(nb) - ext_len
             if stem_len <= 0:
                 continue
             var stem_bytes = List[UInt8](capacity=stem_len)
@@ -424,14 +432,26 @@ struct SaveSlotStore(Copyable, Movable):
                 stem_bytes.append(nb[k])
             var stem = String(unsafe_from_utf8=stem_bytes)
             if Self._is_valid_slot_name(stem) and file_size(self.base_dir + "/" + name) >= 0:
-                out.append(stem)
+                var dup = False
+                for oi in range(len(out)):
+                    if out[oi] == stem:
+                        dup = True
+                        break
+                if not dup:
+                    out.append(stem)
         return out^
 
     def delete_slot(self, slot_name: String) -> Bool:
-        var p = self._slot_path(slot_name)
-        if p.byte_length() == 0 or file_size(p) < 0:
-            return False
-        return remove_file(p)
+        var removed = False
+        var p_json = self._slot_path(slot_name)
+        if p_json.byte_length() > 0 and file_size(p_json) >= 0:
+            if remove_file(p_json):
+                removed = True
+        var p_bin = self.binary_slot_path(slot_name)
+        if p_bin.byte_length() > 0 and file_size(p_bin) >= 0:
+            if remove_file(p_bin):
+                removed = True
+        return removed
 
 
 struct SavedSlot(Copyable, Movable):

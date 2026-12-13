@@ -731,26 +731,35 @@ struct SpectatorFanoutChannel(Movable):
 
         return delivered
 
-    def publish_live_frame_to_gateway[U: NetTransport & Deinitable](
+    def flush_spectators_to_gateway[U: NetTransport & Deinitable](
         mut self,
-        var frame: CinemaWorldFrame,
         mut gateway: WebBridgeGateway[U],
     ) -> Int:
-        """Encodes `frame` ONCE and delivers directly over `WebBridgeGateway.ws` to all WS-bound spectators."""
-        var delivered = self.publish_live_frame(frame^)
+        """Flushes each WS-bound spectator's pre-encoded RFC 6455 `ws_frame` directly over `gateway.ws`."""
+        var flushed = 0
         for i in range(self.max_spectators):
             if not self.spectators[i].active or not self.spectators[i].has_ws_endpoint:
                 continue
             var tk = self.spectators[i].last_sent_tick
             if not self.dvr.has_tick(tk):
                 continue
-            ref payload = self.dvr.slots[tk % self.dvr.capacity].wire_payload
-            if len(payload) > 0:
-                _ = gateway.ws.send_raw(
+            ref ws_frame = self.dvr.slots[tk % self.dvr.capacity].ws_frame
+            if len(ws_frame) > 0:
+                if gateway.ws.send_preencoded_frame(
                     self.spectators[i].ws_endpoint,
-                    Int(payload.unsafe_ptr()),
-                    len(payload),
-                )
+                    ws_frame,
+                ):
+                    flushed += 1
+        return flushed
+
+    def publish_live_frame_to_gateway[U: NetTransport & Deinitable](
+        mut self,
+        var frame: CinemaWorldFrame,
+        mut gateway: WebBridgeGateway[U],
+    ) -> Int:
+        """Encodes `frame` ONCE into an RFC 6455 `ws_frame` and transmits it directly over `WebBridgeGateway.ws`."""
+        var delivered = self.publish_live_frame(frame^)
+        _ = self.flush_spectators_to_gateway(gateway)
         return delivered
 
     def fork_spectator_here(
@@ -793,7 +802,7 @@ struct SpectatorFanoutChannel(Movable):
         var frame = CinemaWorldFrame(tick, time_ms, is_keyframe)
         frame.camera = camera
         for i in range(len(upd[1])):
-            var u = upd[1][i]
+            ref u = upd[1][i]
             frame.entities.append(
                 CinemaEntityDelta(
                     UInt16(u.net_id & 0xFFFF),

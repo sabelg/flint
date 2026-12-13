@@ -12,9 +12,11 @@ Pure-Mojo 1.2 spatial soundfield engine:
 """
 from std.collections import List
 from std.math import abs, atan2, cos, exp, floor, isfinite, max, min, sin, sqrt
+from std.memory import bitcast
 from flint.core.math import Quat, Vec3
 from flint.platform.dsp import CytomicSVF, DSP_PI, DSP_TAU, soft_clip_tanh
-from flint.audio.convolution import fft_radix2
+from flint.platform.os import read_bytes
+from flint.audio.convolution import PartitionedConvolver, fft_radix2
 
 comptime FOA_CH_W: Int = 0
 comptime FOA_CH_Y: Int = 1
@@ -898,12 +900,348 @@ def _synthesize_kemar_hrir_pair(
         h_r[i] = re_r[i] * win
 
 
+# ==============================================================================
+# Pure-Mojo AES69 SOFA / HDF5 Reader & Minimal SOFA-HDF5 Writer
+# ==============================================================================
+
+comptime _HDF5_SIG: Array[UInt8, 8] = [0x89, 0x48, 0x44, 0x46, 0x0D, 0x0A, 0x1A, 0x0A]
+comptime _HDF5_MSG_DATASPACE: UInt8 = 0x01
+comptime _HDF5_MSG_DATATYPE: UInt8 = 0x03
+comptime _HDF5_MSG_LAYOUT: UInt8 = 0x08
+comptime _HDF5_MSG_LINK: UInt8 = 0x06
+
+
+@always_inline
+def _sofa_put_u16_le(mut out: List[UInt8], v: UInt16):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+
+
+@always_inline
+def _sofa_put_u32_le(mut out: List[UInt8], v: UInt32):
+    out.append(UInt8(v & 0xFF))
+    out.append(UInt8((v >> 8) & 0xFF))
+    out.append(UInt8((v >> 16) & 0xFF))
+    out.append(UInt8((v >> 24) & 0xFF))
+
+
+@always_inline
+def _sofa_put_u64_le(mut out: List[UInt8], v: UInt64):
+    for s in range(8):
+        out.append(UInt8((v >> UInt64(s * 8)) & UInt64(0xFF)))
+
+
+@always_inline
+def _sofa_put_f32_le(mut out: List[UInt8], v: Float32):
+    _sofa_put_u32_le(out, bitcast[DType.uint32](v if isfinite(v) else Float32(0.0)))
+
+
+@always_inline
+def _sofa_get_u16_le(data: List[UInt8], off: Int) -> UInt16:
+    return UInt16(data[off]) | (UInt16(data[off + 1]) << 8)
+
+
+@always_inline
+def _sofa_get_u32_le(data: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(data[off])
+        | (UInt32(data[off + 1]) << 8)
+        | (UInt32(data[off + 2]) << 16)
+        | (UInt32(data[off + 3]) << 24)
+    )
+
+
+@always_inline
+def _sofa_get_u64_le(data: List[UInt8], off: Int) -> UInt64:
+    var v = UInt64(0)
+    for s in range(8):
+        v |= UInt64(data[off + s]) << UInt64(s * 8)
+    return v
+
+
+@always_inline
+def _sofa_get_f32_le(data: List[UInt8], off: Int) -> Float32:
+    return bitcast[DType.float32](_sofa_get_u32_le(data, off))
+
+
+@always_inline
+def _sofa_get_f64_le(data: List[UInt8], off: Int) -> Float64:
+    return bitcast[DType.float64](_sofa_get_u64_le(data, off))
+
+
+def _sofa_write_ohdr_dataset(
+    mut out: List[UInt8],
+    dims: List[Int],
+    elem_bytes: Int,
+    data_offset: UInt64,
+    data_size: UInt64,
+):
+    """Writes a standard HDF5 v2 Object Header (`OHDR`) containing Dataspace, Float Datatype, and Contiguous Layout."""
+    # Build messages payload first
+    var msgs = List[UInt8](capacity=96)
+    # 1. Dataspace message (type=0x01, v2: ver=2, rank, flags=0, type=1(simple), dims[rank]*u64)
+    var ds_len = 4 + len(dims) * 8
+    msgs.append(_HDF5_MSG_DATASPACE)
+    _sofa_put_u16_le(msgs, UInt16(ds_len))
+    msgs.append(UInt8(0))
+    msgs.append(UInt8(2))  # version 2
+    msgs.append(UInt8(len(dims)))
+    msgs.append(UInt8(0))  # flags
+    msgs.append(UInt8(1))  # simple dataspace
+    for d in range(len(dims)):
+        _sofa_put_u64_le(msgs, UInt64(max(0, dims[d])))
+    # 2. Datatype message (type=0x03, IEEE float LE: class=1 | ver=1 -> 0x11, bitfields, size=elem_bytes)
+    msgs.append(_HDF5_MSG_DATATYPE)
+    _sofa_put_u16_le(msgs, UInt16(8))
+    msgs.append(UInt8(0))
+    msgs.append(UInt8(0x11))  # class=1 (float), version=1
+    msgs.append(UInt8(0x20))  # little-endian
+    msgs.append(UInt8(0x00))
+    msgs.append(UInt8(0x00))
+    _sofa_put_u32_le(msgs, UInt32(elem_bytes))
+    # 3. Data Layout message (type=0x08, v3 contiguous: ver=3, class=1(contiguous), addr(u64), size(u64))
+    msgs.append(_HDF5_MSG_LAYOUT)
+    _sofa_put_u16_le(msgs, UInt16(18))
+    msgs.append(UInt8(0))
+    msgs.append(UInt8(3))  # version 3
+    msgs.append(UInt8(1))  # contiguous storage
+    _sofa_put_u64_le(msgs, data_offset)
+    _sofa_put_u64_le(msgs, data_size)
+
+    # OHDR v2 header: "OHDR"(4), ver=2(1), flags=0x01(2-byte chunk0 size), chunk0_size(2), msgs
+    out.append(UInt8(ord("O"))); out.append(UInt8(ord("H"))); out.append(UInt8(ord("D"))); out.append(UInt8(ord("R")))
+    out.append(UInt8(2))
+    out.append(UInt8(0x01))  # 2-byte chunk 0 size field
+    _sofa_put_u16_le(out, UInt16(len(msgs)))
+    for i in range(len(msgs)):
+        out.append(msgs[i])
+
+
+def encode_sofa_hdf5_bytes(
+    sample_rate: Float32,
+    az_deg: List[Float32],
+    el_deg: List[Float32],
+    ir_l: List[Float32],
+    ir_r: List[Float32],
+    ir_len: Int = HRIR_TAPS,
+) -> List[UInt8]:
+    """Encodes measured HRIR data into a valid AES69 SOFA HDF5 v2 binary file (`Data.SamplingRate`,
+    `SourcePosition` `[M, 3]`, and `Data.IR` `[M, 2, N]`) readable by `HrirBinauralDecoder.load_sofa_bytes`."""
+    var m = min(len(az_deg), len(el_deg))
+    var n = max(1, ir_len)
+    var out = List[UInt8](capacity=512 + m * (12 + 2 * n * 4))
+    var sig = materialize[_HDF5_SIG]()
+    # HDF5 Superblock v2 (48 bytes):
+    # [0..7] sig, [8] ver=2, [9] size_of_offsets=8, [10] size_of_lengths=8, [11] flags=0,
+    # [12..19] base_addr=0, [20..27] superblock_ext=undef, [28..35] eof_addr, [36..43] root_ohdr_addr=48, [44..47] crc
+    for i in range(8):
+        out.append(sig[i])
+    out.append(UInt8(2))  # superblock version 2
+    out.append(UInt8(8))  # sizeof_addr
+    out.append(UInt8(8))  # sizeof_size
+    out.append(UInt8(0))  # flags
+    _sofa_put_u64_le(out, UInt64(0))  # base_addr
+    _sofa_put_u64_le(out, UInt64.MAX)  # superblock ext undef
+    var eof_patch_off = len(out)
+    _sofa_put_u64_le(out, UInt64(0))  # eof_addr placeholder
+    _sofa_put_u64_le(out, UInt64(48))  # root group OHDR at offset 48
+    _sofa_put_u32_le(out, UInt32(0))  # checksum placeholder
+
+    # Pre-compute root group OHDR with 3 HDF5 Link messages ("Data.SamplingRate", "SourcePosition", "Data.IR")
+    var names = List[String]()
+    names.append("Data.SamplingRate")
+    names.append("SourcePosition")
+    names.append("Data.IR")
+    var link_addr_patches = List[Int]()
+    var root_msgs = List[UInt8](capacity=128)
+    for ni in range(3):
+        var nb = names[ni].as_bytes()
+        var lmsg_len = 2 + 1 + len(nb) + 8  # ver(1)+flags(1)+name_len(1)+name+obj_addr(8)
+        root_msgs.append(_HDF5_MSG_LINK)
+        _sofa_put_u16_le(root_msgs, UInt16(lmsg_len))
+        root_msgs.append(UInt8(0))
+        root_msgs.append(UInt8(1))  # link message version 1
+        root_msgs.append(UInt8(0x00))  # hard link, 1-byte name len
+        root_msgs.append(UInt8(len(nb)))
+        for k in range(len(nb)):
+            root_msgs.append(nb[k])
+        link_addr_patches.append(48 + 8 + len(root_msgs))
+        _sofa_put_u64_le(root_msgs, UInt64(0))  # dataset OHDR offset placeholder
+
+    # Write Root Group OHDR at offset 48
+    out.append(UInt8(ord("O"))); out.append(UInt8(ord("H"))); out.append(UInt8(ord("D"))); out.append(UInt8(ord("R")))
+    out.append(UInt8(2))
+    out.append(UInt8(0x01))
+    _sofa_put_u16_le(out, UInt16(len(root_msgs)))
+    for i in range(len(root_msgs)):
+        out.append(root_msgs[i])
+
+    # Reserve dataset OHDRs after computing raw data offsets
+    var ohdr0_off = len(out)
+    var sr_dims = List[Int](); sr_dims.append(1)
+    var sp_dims = List[Int](); sp_dims.append(m); sp_dims.append(3)
+    var ir_dims = List[Int](); ir_dims.append(m); ir_dims.append(2); ir_dims.append(n)
+    # Build dummy OHDRs to measure exact lengths
+    var tmp_ohdr0 = List[UInt8](); _sofa_write_ohdr_dataset(tmp_ohdr0, sr_dims, 4, 0, 4)
+    var tmp_ohdr1 = List[UInt8](); _sofa_write_ohdr_dataset(tmp_ohdr1, sp_dims, 4, 0, UInt64(m * 3 * 4))
+    var tmp_ohdr2 = List[UInt8](); _sofa_write_ohdr_dataset(tmp_ohdr2, ir_dims, 4, 0, UInt64(m * 2 * n * 4))
+
+    var ohdr1_off = ohdr0_off + len(tmp_ohdr0)
+    var ohdr2_off = ohdr1_off + len(tmp_ohdr1)
+    var data0_off = ohdr2_off + len(tmp_ohdr2)
+    var data1_off = data0_off + 4
+    var data2_off = data1_off + m * 3 * 4
+
+    # Write actual dataset OHDRs pointing to raw contiguous arrays
+    _sofa_write_ohdr_dataset(out, sr_dims, 4, UInt64(data0_off), UInt64(4))
+    _sofa_write_ohdr_dataset(out, sp_dims, 4, UInt64(data1_off), UInt64(m * 3 * 4))
+    _sofa_write_ohdr_dataset(out, ir_dims, 4, UInt64(data2_off), UInt64(m * 2 * n * 4))
+
+    # Write contiguous dataset payloads
+    _sofa_put_f32_le(out, sample_rate)
+    for i in range(m):
+        _sofa_put_f32_le(out, az_deg[i])
+        _sofa_put_f32_le(out, el_deg[i])
+        _sofa_put_f32_le(out, Float32(1.4))  # standard KEMAR radius (m)
+    for i in range(m):
+        var base = i * n
+        for k in range(n):
+            _sofa_put_f32_le(out, ir_l[base + k] if base + k < len(ir_l) else Float32(0.0))
+        for k in range(n):
+            _sofa_put_f32_le(out, ir_r[base + k] if base + k < len(ir_r) else Float32(0.0))
+
+    # Patch root link offsets and EOF address
+    var ohdr_offs = [UInt64(ohdr0_off), UInt64(ohdr1_off), UInt64(ohdr2_off)]
+    for li in range(3):
+        var p = link_addr_patches[li]
+        var v = ohdr_offs[li]
+        for s in range(8):
+            out[p + s] = UInt8((v >> UInt64(s * 8)) & UInt64(0xFF))
+    var eof_v = UInt64(len(out))
+    for s in range(8):
+        out[eof_patch_off + s] = UInt8((eof_v >> UInt64(s * 8)) & UInt64(0xFF))
+    return out^
+
+
+struct _Hdf5DatasetMeta(Copyable, Movable):
+    var valid: Bool
+    var dims: List[Int]
+    var elem_bytes: Int
+    var data_offset: Int
+    var data_size: Int
+
+    def __init__(out self):
+        self.valid = False
+        self.dims = List[Int]()
+        self.elem_bytes = 4
+        self.data_offset = 0
+        self.data_size = 0
+
+    def __init__(out self, *, copy: Self):
+        self.valid = copy.valid
+        self.dims = copy.dims.copy()
+        self.elem_bytes = copy.elem_bytes
+        self.data_offset = copy.data_offset
+        self.data_size = copy.data_size
+
+
+def _parse_hdf5_ohdr_v2_dataset(data: List[UInt8], off: Int, sizeof_addr: Int, sizeof_size: Int) -> _Hdf5DatasetMeta:
+    """Parses an HDF5 v2 Object Header (`OHDR`) for Dataspace, Float Datatype, and Contiguous Data Layout."""
+    var meta = _Hdf5DatasetMeta()
+    if off < 0 or off + 8 > len(data):
+        return meta^
+    if (
+        data[off] != UInt8(ord("O"))
+        or data[off + 1] != UInt8(ord("H"))
+        or data[off + 2] != UInt8(ord("D"))
+        or data[off + 3] != UInt8(ord("R"))
+        or data[off + 4] != UInt8(2)
+    ):
+        return meta^
+    var flags = data[off + 5]
+    var cur = off + 6
+    if (flags & 0x20) != 0:
+        cur += 16  # timestamps
+    if (flags & 0x10) != 0:
+        cur += 4  # phase change values
+    var size_field_bytes = 1 << Int(flags & 0x03)
+    if cur + size_field_bytes > len(data):
+        return meta^
+    var chunk0_len = 0
+    for s in range(size_field_bytes):
+        chunk0_len |= Int(data[cur + s]) << (s * 8)
+    cur += size_field_bytes
+    var end = min(len(data), cur + chunk0_len)
+    var has_order = (flags & 0x04) != 0
+    var has_ds = False
+    var has_layout = False
+
+    while cur + 4 <= end:
+        var mtype = data[cur]
+        var msize = Int(_sofa_get_u16_le(data, cur + 1))
+        cur += 4
+        if has_order:
+            cur += 2
+        if cur + msize > end:
+            break
+        if mtype == _HDF5_MSG_DATASPACE and msize >= 4:
+            var ver = data[cur]
+            var rank = Int(data[cur + 1])
+            var dim_off = cur + (8 if ver == 1 else 4)
+            if dim_off + rank * sizeof_size <= cur + msize:
+                meta.dims.clear()
+                for r in range(rank):
+                    var dval = (
+                        Int(_sofa_get_u64_le(data, dim_off + r * 8))
+                        if sizeof_size == 8
+                        else Int(_sofa_get_u32_le(data, dim_off + r * 4))
+                    )
+                    meta.dims.append(dval)
+                has_ds = True
+        elif mtype == _HDF5_MSG_DATATYPE and msize >= 8:
+            var eb = Int(_sofa_get_u32_le(data, cur + 4))
+            if eb == 4 or eb == 8:
+                meta.elem_bytes = eb
+        elif mtype == _HDF5_MSG_LAYOUT and msize >= 2 + sizeof_addr + sizeof_size:
+            var ver = data[cur]
+            var lclass = data[cur + 1]
+            if (ver == 3 or ver == 4) and lclass == 1:
+                var aoff = cur + 2
+                var addr = (
+                    Int(_sofa_get_u64_le(data, aoff))
+                    if sizeof_addr == 8
+                    else Int(_sofa_get_u32_le(data, aoff))
+                )
+                var sz = (
+                    Int(_sofa_get_u64_le(data, aoff + sizeof_addr))
+                    if sizeof_size == 8
+                    else Int(_sofa_get_u32_le(data, aoff + sizeof_addr))
+                )
+                meta.data_offset = addr
+                meta.data_size = sz
+                has_layout = True
+        cur += msize
+
+    meta.valid = has_ds and has_layout and meta.data_offset >= 0 and meta.data_offset + meta.data_size <= len(data)
+    return meta^
+
+
+def _sofa_read_float_elem(data: List[UInt8], base: Int, idx: Int, elem_bytes: Int) -> Float32:
+    var off = base + idx * elem_bytes
+    if off < 0 or off + elem_bytes > len(data):
+        return Float32(0.0)
+    if elem_bytes == 8:
+        return Float32(_sofa_get_f64_le(data, off))
+    return _sofa_get_f32_le(data, off)
+
+
 struct HrirBinauralDecoder(Copyable, Movable):
-    """Pure-Mojo MagLS SOFA/KEMAR HRIR Binaural Decoder.
+    """Pure-Mojo MagLS SOFA/KEMAR HRIR Binaural Decoder backed by `PartitionedConvolver` FFT blocks.
     Supports:
-      1. Direct point-source binaural FIR convolution with bilinear azimuth/elevation HRIR interpolation.
-      2. SH-domain MagLS (Magnitude Least-Squares) binaural decoding of 3rd-order `HoaBus` (16 ch)
-         and 1st-order `FoaBus` (4 ch) with high-frequency diffuse-field magnitude preservation."""
+      1. Zero-allocation direct point-source binaural FIR convolution with bilinear azimuth/elevation HRIR interpolation.
+      2. FFT `PartitionedConvolver`-backed SH-domain MagLS binaural decoding of 3rd-order `HoaBus` (16 ch)
+         and 1st-order `FoaBus` (4 ch) with high-frequency diffuse-field magnitude preservation.
+      3. Pure-Mojo AES69 SOFA/HDF5 binary dataset loading (`load_sofa_bytes` / `load_sofa_file`)."""
     var sample_rate: Float32
     var num_az: Int
     var num_el: Int
@@ -915,7 +1253,19 @@ struct HrirBinauralDecoder(Copyable, Movable):
     var sh_hrir_l: List[Float32]
     var sh_hrir_r: List[Float32]
     var magls_cutoff_hz: Float32
-    # Circular history rings for zero-allocation RT convolution
+    # FFT PartitionedConvolver bank for SH-domain HRIR decoding (16 channels x L/R)
+    var fft_block_size: Int
+    var sh_conv_l: List[PartitionedConvolver]
+    var sh_conv_r: List[PartitionedConvolver]
+    var fft_in_buf: List[Float32]
+    var fft_out_l: List[Float32]
+    var fft_out_r: List[Float32]
+    var fft_acc_l: List[Float32]
+    var fft_acc_r: List[Float32]
+    var fft_blocks_processed: Int
+    var sofa_loaded: Bool
+    var sofa_measurements_loaded: Int
+    # Circular history rings for zero-allocation RT point-source & sub-block remainder convolution
     var sh_hist: List[Float32]       # [HOA_CHANNELS * ir_len]
     var sh_hist_head: Int
     var mono_hist: List[Float32]     # [ir_len]
@@ -936,6 +1286,20 @@ struct HrirBinauralDecoder(Copyable, Movable):
         self.sh_hrir_r = List[Float32](length=HOA_CHANNELS * HRIR_TAPS, fill=Float32(0.0))
         # Spatial aliasing frequency for 3rd-order HOA: f_c = (3 + 0.5) * 343 / (2*pi*0.0875) ≈ 2180 Hz
         self.magls_cutoff_hz = Float32(2180.0)
+        self.fft_block_size = HRIR_TAPS
+        self.sh_conv_l = List[PartitionedConvolver](capacity=HOA_CHANNELS)
+        self.sh_conv_r = List[PartitionedConvolver](capacity=HOA_CHANNELS)
+        for _ in range(HOA_CHANNELS):
+            self.sh_conv_l.append(PartitionedConvolver(block_size=HRIR_TAPS))
+            self.sh_conv_r.append(PartitionedConvolver(block_size=HRIR_TAPS))
+        self.fft_in_buf = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
+        self.fft_out_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
+        self.fft_out_r = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
+        self.fft_acc_l = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
+        self.fft_acc_r = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
+        self.fft_blocks_processed = 0
+        self.sofa_loaded = False
+        self.sofa_measurements_loaded = 0
         self.sh_hist = List[Float32](length=HOA_CHANNELS * HRIR_TAPS, fill=Float32(0.0))
         self.sh_hist_head = 0
         self.mono_hist = List[Float32](length=HRIR_TAPS, fill=Float32(0.0))
@@ -966,6 +1330,160 @@ struct HrirBinauralDecoder(Copyable, Movable):
         for i in range(len(self.mono_hist)):
             self.mono_hist[i] = Float32(0.0)
         self.mono_hist_head = 0
+        for ch in range(len(self.sh_conv_l)):
+            self.sh_conv_l[ch].reset()
+            self.sh_conv_r[ch].reset()
+
+    def load_sofa_bytes(mut self, data: List[UInt8]) -> Bool:
+        """Pure-Mojo AES69 SOFA/HDF5 reader: validates HDF5 superblock (`\\x89HDF\\r\\n\\x1a\\n`),
+        reads `Data.SamplingRate`, `SourcePosition`, and `Data.IR`, populates the spherical HRIR grid,
+        and rebuilds MagLS SH-domain FFT `PartitionedConvolver` filters."""
+        if len(data) < 48:
+            return False
+        var sig = materialize[_HDF5_SIG]()
+        for i in range(8):
+            if data[i] != sig[i]:
+                return False
+        var sb_ver = data[8]
+        if sb_ver != 2 and sb_ver != 3:
+            return False
+        var sizeof_addr = Int(data[9])
+        var sizeof_size = Int(data[10])
+        if (sizeof_addr != 4 and sizeof_addr != 8) or (sizeof_size != 4 and sizeof_size != 8):
+            return False
+        var r_off = 12 + 3 * sizeof_addr
+        if r_off + sizeof_addr > len(data):
+            return False
+        var root_ohdr_off = (
+            Int(_sofa_get_u64_le(data, r_off))
+            if sizeof_addr == 8
+            else Int(_sofa_get_u32_le(data, r_off))
+        )
+
+        if root_ohdr_off < 0 or root_ohdr_off + 8 > len(data):
+            return False
+        if (
+            data[root_ohdr_off] != UInt8(ord("O"))
+            or data[root_ohdr_off + 1] != UInt8(ord("H"))
+            or data[root_ohdr_off + 2] != UInt8(ord("D"))
+            or data[root_ohdr_off + 3] != UInt8(ord("R"))
+            or data[root_ohdr_off + 4] != UInt8(2)
+        ):
+            return False
+
+        var rflags = data[root_ohdr_off + 5]
+        var cur = root_ohdr_off + 6
+        if (rflags & 0x20) != 0:
+            cur += 16
+        if (rflags & 0x10) != 0:
+            cur += 4
+        var sz_bytes = 1 << Int(rflags & 0x03)
+        if cur + sz_bytes > len(data):
+            return False
+        var chunk0_len = 0
+        for s in range(sz_bytes):
+            chunk0_len |= Int(data[cur + s]) << (s * 8)
+        cur += sz_bytes
+        var end = min(len(data), cur + chunk0_len)
+        var has_order = (rflags & 0x04) != 0
+
+        var sr_ohdr = -1
+        var sp_ohdr = -1
+        var ir_ohdr = -1
+
+        while cur + 4 <= end:
+            var mtype = data[cur]
+            var msize = Int(_sofa_get_u16_le(data, cur + 1))
+            cur += 4
+            if has_order:
+                cur += 2
+            if cur + msize > end:
+                break
+            if mtype == _HDF5_MSG_LINK and msize >= 4:
+                var lcur = cur
+                var lflags = data[lcur + 1]
+                lcur += 2
+                var link_type = 0
+                if (lflags & 0x08) != 0 and lcur < cur + msize:
+                    link_type = Int(data[lcur])
+                    lcur += 1
+                if (lflags & 0x04) != 0:
+                    lcur += 8  # creation order
+                if (lflags & 0x10) != 0:
+                    lcur += 1  # charset
+                var nlen_bytes = 1 << Int(lflags & 0x03)
+                if link_type == 0 and lcur + nlen_bytes <= cur + msize:
+                    var nlen = 0
+                    for s in range(nlen_bytes):
+                        nlen |= Int(data[lcur + s]) << (s * 8)
+                    lcur += nlen_bytes
+                    if lcur + nlen + sizeof_addr <= cur + msize:
+                        var nb = List[UInt8](capacity=nlen)
+                        for k in range(nlen):
+                            nb.append(data[lcur + k])
+                        var lname = String(unsafe_from_utf8=nb)
+                        var obj_addr = (
+                            Int(_sofa_get_u64_le(data, lcur + nlen))
+                            if sizeof_addr == 8
+                            else Int(_sofa_get_u32_le(data, lcur + nlen))
+                        )
+                        if lname == "Data.SamplingRate":
+                            sr_ohdr = obj_addr
+                        elif lname == "SourcePosition":
+                            sp_ohdr = obj_addr
+                        elif lname == "Data.IR":
+                            ir_ohdr = obj_addr
+            cur += msize
+
+        if sp_ohdr < 0 or ir_ohdr < 0:
+            return False
+        var sp_meta = _parse_hdf5_ohdr_v2_dataset(data, sp_ohdr, sizeof_addr, sizeof_size)
+        var ir_meta = _parse_hdf5_ohdr_v2_dataset(data, ir_ohdr, sizeof_addr, sizeof_size)
+        if not sp_meta.valid or not ir_meta.valid:
+            return False
+        if len(sp_meta.dims) < 2 or sp_meta.dims[1] < 2 or len(ir_meta.dims) < 3:
+            return False
+        var m_cnt = min(sp_meta.dims[0], ir_meta.dims[0])
+        var r_cnt = ir_meta.dims[1]
+        var n_taps = ir_meta.dims[2]
+        if m_cnt <= 0 or r_cnt < 2 or n_taps <= 0:
+            return False
+
+        if sr_ohdr >= 0:
+            var sr_meta = _parse_hdf5_ohdr_v2_dataset(data, sr_ohdr, sizeof_addr, sizeof_size)
+            if sr_meta.valid and sr_meta.data_size >= sr_meta.elem_bytes:
+                var sr_v = _sofa_read_float_elem(data, sr_meta.data_offset, 0, sr_meta.elem_bytes)
+                if isfinite(sr_v) and sr_v >= Float32(8000.0):
+                    self.sample_rate = sr_v
+
+        var taps_l = List[Float32](length=self.ir_len, fill=Float32(0.0))
+        var taps_r = List[Float32](length=self.ir_len, fill=Float32(0.0))
+        var copy_n = min(self.ir_len, n_taps)
+        for mi in range(m_cnt):
+            var az_d = _sofa_read_float_elem(data, sp_meta.data_offset, mi * sp_meta.dims[1] + 0, sp_meta.elem_bytes)
+            var el_d = _sofa_read_float_elem(data, sp_meta.data_offset, mi * sp_meta.dims[1] + 1, sp_meta.elem_bytes)
+            var az_wrap = az_d - floor(az_d / Float32(360.0)) * Float32(360.0)
+            var az_idx = Int(floor(az_wrap / Float32(360.0) * Float32(self.num_az) + Float32(0.5))) % self.num_az
+            var el_clamped = max(Float32(-45.0), min(Float32(45.0), el_d))
+            var el_idx = max(0, min(self.num_el - 1, Int(floor((el_clamped + Float32(45.0)) / Float32(15.0) + Float32(0.5)))))
+            var ir_base_l = (mi * r_cnt + 0) * n_taps
+            var ir_base_r = (mi * r_cnt + 1) * n_taps
+            for k in range(self.ir_len):
+                taps_l[k] = _sofa_read_float_elem(data, ir_meta.data_offset, ir_base_l + k, ir_meta.elem_bytes) if k < copy_n else Float32(0.0)
+                taps_r[k] = _sofa_read_float_elem(data, ir_meta.data_offset, ir_base_r + k, ir_meta.elem_bytes) if k < copy_n else Float32(0.0)
+            self.set_hrir_pair(az_idx, el_idx, taps_l, taps_r)
+
+        self.sofa_loaded = True
+        self.sofa_measurements_loaded = m_cnt
+        self.rebuild_magls_sh_filters()
+        return True
+
+    def load_sofa_file(mut self, path: String) -> Bool:
+        """Loads an AES69 SOFA/HDF5 file from disk into this `HrirBinauralDecoder`."""
+        var raw = read_bytes(path)
+        if len(raw) < 48:
+            return False
+        return self.load_sofa_bytes(raw)
 
     def set_hrir_pair(mut self, az_idx: Int, el_idx: Int, taps_l: List[Float32], taps_r: List[Float32]):
         """Installs custom measured SOFA HRIR taps at `(az_idx, el_idx)`."""
@@ -1117,9 +1635,10 @@ struct HrirBinauralDecoder(Copyable, Movable):
                     sh_spec_re_r[ch * n + k] *= g_r
                     sh_spec_im_r[ch * n + k] *= g_r
 
-        # IFFT each SH channel filter into time-domain 64-tap FIR kernels
+        # IFFT each SH channel filter into time-domain 64-tap FIR kernels & load into FFT PartitionedConvolvers
         var work_re = List[Float32](length=n, fill=Float32(0.0))
         var work_im = List[Float32](length=n, fill=Float32(0.0))
+        var ir_tmp = List[Float32](length=n, fill=Float32(0.0))
         for ch in range(HOA_CHANNELS):
             for k in range(half_n + 1):
                 work_re[k] = sh_spec_re_l[ch * n + k]
@@ -1130,6 +1649,8 @@ struct HrirBinauralDecoder(Copyable, Movable):
             fft_radix2(work_re, work_im, True)
             for k in range(n):
                 self.sh_hrir_l[ch * n + k] = work_re[k]
+                ir_tmp[k] = work_re[k]
+            self.sh_conv_l[ch].load_ir(ir_tmp)
 
             for k in range(half_n + 1):
                 work_re[k] = sh_spec_re_r[ch * n + k]
@@ -1140,6 +1661,42 @@ struct HrirBinauralDecoder(Copyable, Movable):
             fft_radix2(work_re, work_im, True)
             for k in range(n):
                 self.sh_hrir_r[ch * n + k] = work_re[k]
+                ir_tmp[k] = work_re[k]
+            self.sh_conv_r[ch].load_ir(ir_tmp)
+
+    def _sample_hrir_into_scratch(mut self, az_rad: Float32, el_rad: Float32):
+        """Zero-allocation bilinear HRIR interpolation directly into preallocated `self.scratch_hl`/`scratch_hr`."""
+        var n = self.ir_len
+        var az = _fin_f32(az_rad, 0.0)
+        az = az - floor(az / Float32(DSP_TAU)) * Float32(DSP_TAU)
+        var az_f = az / Float32(DSP_TAU) * Float32(self.num_az)
+        var a0 = Int(floor(az_f)) % self.num_az
+        var a1 = (a0 + 1) % self.num_az
+        var wa = az_f - floor(az_f)
+
+        var el_deg = max(Float32(-45.0), min(Float32(45.0), _fin_f32(el_rad, 0.0) * Float32(180.0 / DSP_PI)))
+        var el_f = (el_deg + Float32(45.0)) / Float32(15.0)
+        var e0 = max(0, min(self.num_el - 1, Int(floor(el_f))))
+        var e1 = min(self.num_el - 1, e0 + 1)
+        var we = el_f - Float32(e0)
+
+        var b00 = (e0 * self.num_az + a0) * n
+        var b10 = (e0 * self.num_az + a1) * n
+        var b01 = (e1 * self.num_az + a0) * n
+        var b11 = (e1 * self.num_az + a1) * n
+        var w00 = (Float32(1.0) - wa) * (Float32(1.0) - we)
+        var w10 = wa * (Float32(1.0) - we)
+        var w01 = (Float32(1.0) - wa) * we
+        var w11 = wa * we
+        for k in range(n):
+            self.scratch_hl[k] = (
+                self.grid_l[b00 + k] * w00 + self.grid_l[b10 + k] * w10
+                + self.grid_l[b01 + k] * w01 + self.grid_l[b11 + k] * w11
+            )
+            self.scratch_hr[k] = (
+                self.grid_r[b00 + k] * w00 + self.grid_r[b10 + k] * w10
+                + self.grid_r[b01 + k] * w01 + self.grid_r[b11 + k] * w11
+            )
 
     def render_source_hrir(
         mut self,
@@ -1151,15 +1708,14 @@ struct HrirBinauralDecoder(Copyable, Movable):
         additive: Bool = False,
     ):
         """Renders a mono point source at `(azimuth_rad, elevation_rad)` through bilinearly
-        interpolated 64-tap KEMAR/SOFA HRIR filters into interleaved stereo `out_lr`."""
+        interpolated 64-tap KEMAR/SOFA HRIR filters into interleaved stereo `out_lr` using
+        preallocated `self.scratch_hl`/`self.scratch_hr` (zero per-call heap allocations)."""
         var n = len(mono) if frames < 0 else min(len(mono), frames)
         if n <= 0:
             return
         if len(out_lr) < n * 2:
             out_lr.resize(n * 2, Float32(0.0))
-        var hl = List[Float32](length=self.ir_len, fill=Float32(0.0))
-        var hr = List[Float32](length=self.ir_len, fill=Float32(0.0))
-        self.sample_hrir_interpolated(azimuth_rad, elevation_rad, hl, hr)
+        self._sample_hrir_into_scratch(azimuth_rad, elevation_rad)
         var mask = self.ir_len - 1
         for i in range(n):
             self.mono_hist[self.mono_hist_head] = _fin_f32(mono[i], 0.0)
@@ -1168,8 +1724,8 @@ struct HrirBinauralDecoder(Copyable, Movable):
             for k in range(self.ir_len):
                 var idx = (self.mono_hist_head - k) & mask
                 var x = self.mono_hist[idx]
-                acc_l += x * hl[k]
-                acc_r += x * hr[k]
+                acc_l += x * self.scratch_hl[k]
+                acc_r += x * self.scratch_hr[k]
             self.mono_hist_head = (self.mono_hist_head + 1) & mask
             if additive:
                 out_lr[i * 2 + 0] += acc_l
@@ -1181,67 +1737,133 @@ struct HrirBinauralDecoder(Copyable, Movable):
     def decode_hoa_binaural_frames(
         mut self, bus: HoaBus, mut out_lr: List[Float32], frames: Int, additive: Bool = False
     ):
-        """Zero-allocation RT MagLS SH-domain binaural decode of a 16-channel 3rd-order `HoaBus`."""
+        """Zero-allocation RT MagLS SH-domain binaural decode of a 16-channel 3rd-order `HoaBus`
+        backed by `PartitionedConvolver` FFT overlap-add blocks."""
         var n = min(bus.frames, max(0, frames))
         if n <= 0:
             return
         if len(out_lr) < n * 2:
             out_lr.resize(n * 2, Float32(0.0))
-        var tlen = self.ir_len
-        var mask = tlen - 1
-        for i in range(n):
-            var src_base = i * HOA_CHANNELS
+        var bs = self.fft_block_size
+        var pos = 0
+        while pos + bs <= n:
+            for i in range(bs):
+                self.fft_acc_l[i] = Float32(0.0)
+                self.fft_acc_r[i] = Float32(0.0)
             for ch in range(HOA_CHANNELS):
-                self.sh_hist[ch * tlen + self.sh_hist_head] = bus.samples[src_base + ch]
-            var acc_l = Float32(0.0)
-            var acc_r = Float32(0.0)
-            for ch in range(HOA_CHANNELS):
-                var h_off = ch * tlen
-                for k in range(tlen):
-                    var idx = (self.sh_hist_head - k) & mask
-                    var x = self.sh_hist[h_off + idx]
-                    acc_l += x * self.sh_hrir_l[h_off + k]
-                    acc_r += x * self.sh_hrir_r[h_off + k]
-            self.sh_hist_head = (self.sh_hist_head + 1) & mask
-            var l_out = soft_clip_tanh(acc_l * Float32(0.25))
-            var r_out = soft_clip_tanh(acc_r * Float32(0.25))
-            if additive:
-                out_lr[i * 2 + 0] += l_out
-                out_lr[i * 2 + 1] += r_out
-            else:
-                out_lr[i * 2 + 0] = l_out
-                out_lr[i * 2 + 1] = r_out
+                var active_ch = False
+                for i in range(bs):
+                    var s = bus.samples[(pos + i) * HOA_CHANNELS + ch]
+                    self.fft_in_buf[i] = s
+                    if s != Float32(0.0):
+                        active_ch = True
+                # Always step convolver so overlap-add tails decay seamlessly even on silent blocks
+                _ = active_ch
+                self.sh_conv_l[ch].process_block(self.fft_in_buf, self.fft_out_l)
+                self.sh_conv_r[ch].process_block(self.fft_in_buf, self.fft_out_r)
+                for i in range(bs):
+                    self.fft_acc_l[i] += self.fft_out_l[i]
+                    self.fft_acc_r[i] += self.fft_out_r[i]
+            for i in range(bs):
+                var l_out = soft_clip_tanh(self.fft_acc_l[i] * Float32(0.25))
+                var r_out = soft_clip_tanh(self.fft_acc_r[i] * Float32(0.25))
+                var dst = (pos + i) * 2
+                if additive:
+                    out_lr[dst + 0] += l_out
+                    out_lr[dst + 1] += r_out
+                else:
+                    out_lr[dst + 0] = l_out
+                    out_lr[dst + 1] = r_out
+            self.fft_blocks_processed += 1
+            pos += bs
+
+        # Trailing sub-block remainder (< fft_block_size) via zero-alloc circular FIR ring
+        if pos < n:
+            var tlen = self.ir_len
+            var mask = tlen - 1
+            for i in range(pos, n):
+                var src_base = i * HOA_CHANNELS
+                for ch in range(HOA_CHANNELS):
+                    self.sh_hist[ch * tlen + self.sh_hist_head] = bus.samples[src_base + ch]
+                var acc_l = Float32(0.0)
+                var acc_r = Float32(0.0)
+                for ch in range(HOA_CHANNELS):
+                    var h_off = ch * tlen
+                    for k in range(tlen):
+                        var idx = (self.sh_hist_head - k) & mask
+                        var x = self.sh_hist[h_off + idx]
+                        acc_l += x * self.sh_hrir_l[h_off + k]
+                        acc_r += x * self.sh_hrir_r[h_off + k]
+                self.sh_hist_head = (self.sh_hist_head + 1) & mask
+                var l_out = soft_clip_tanh(acc_l * Float32(0.25))
+                var r_out = soft_clip_tanh(acc_r * Float32(0.25))
+                if additive:
+                    out_lr[i * 2 + 0] += l_out
+                    out_lr[i * 2 + 1] += r_out
+                else:
+                    out_lr[i * 2 + 0] = l_out
+                    out_lr[i * 2 + 1] = r_out
 
     def decode_foa_binaural_frames(
         mut self, bus: FoaBus, mut out_lr: List[Float32], frames: Int, additive: Bool = False
     ):
-        """Zero-allocation RT MagLS SH-domain binaural decode of a 4-channel `FoaBus`."""
+        """Zero-allocation RT MagLS SH-domain binaural decode of a 4-channel `FoaBus`
+        backed by `PartitionedConvolver` FFT overlap-add blocks."""
         var n = min(bus.frames, max(0, frames))
         if n <= 0:
             return
         if len(out_lr) < n * 2:
             out_lr.resize(n * 2, Float32(0.0))
-        var tlen = self.ir_len
-        var mask = tlen - 1
-        for i in range(n):
-            var f = bus.get_frame(i)
+        var bs = self.fft_block_size
+        var pos = 0
+        while pos + bs <= n:
+            for i in range(bs):
+                self.fft_acc_l[i] = Float32(0.0)
+                self.fft_acc_r[i] = Float32(0.0)
             for ch in range(FOA_CHANNELS):
-                self.sh_hist[ch * tlen + self.sh_hist_head] = f[ch]
-            var acc_l = Float32(0.0)
-            var acc_r = Float32(0.0)
-            for ch in range(FOA_CHANNELS):
-                var h_off = ch * tlen
-                for k in range(tlen):
-                    var idx = (self.sh_hist_head - k) & mask
-                    var x = self.sh_hist[h_off + idx]
-                    acc_l += x * self.sh_hrir_l[h_off + k]
-                    acc_r += x * self.sh_hrir_r[h_off + k]
-            self.sh_hist_head = (self.sh_hist_head + 1) & mask
-            var l_out = soft_clip_tanh(acc_l * Float32(0.5))
-            var r_out = soft_clip_tanh(acc_r * Float32(0.5))
-            if additive:
-                out_lr[i * 2 + 0] += l_out
-                out_lr[i * 2 + 1] += r_out
-            else:
-                out_lr[i * 2 + 0] = l_out
-                out_lr[i * 2 + 1] = r_out
+                for i in range(bs):
+                    var f = bus.get_frame(pos + i)
+                    self.fft_in_buf[i] = f[ch]
+                self.sh_conv_l[ch].process_block(self.fft_in_buf, self.fft_out_l)
+                self.sh_conv_r[ch].process_block(self.fft_in_buf, self.fft_out_r)
+                for i in range(bs):
+                    self.fft_acc_l[i] += self.fft_out_l[i]
+                    self.fft_acc_r[i] += self.fft_out_r[i]
+            for i in range(bs):
+                var l_out = soft_clip_tanh(self.fft_acc_l[i] * Float32(0.5))
+                var r_out = soft_clip_tanh(self.fft_acc_r[i] * Float32(0.5))
+                var dst = (pos + i) * 2
+                if additive:
+                    out_lr[dst + 0] += l_out
+                    out_lr[dst + 1] += r_out
+                else:
+                    out_lr[dst + 0] = l_out
+                    out_lr[dst + 1] = r_out
+            self.fft_blocks_processed += 1
+            pos += bs
+
+        if pos < n:
+            var tlen = self.ir_len
+            var mask = tlen - 1
+            for i in range(pos, n):
+                var f = bus.get_frame(i)
+                for ch in range(FOA_CHANNELS):
+                    self.sh_hist[ch * tlen + self.sh_hist_head] = f[ch]
+                var acc_l = Float32(0.0)
+                var acc_r = Float32(0.0)
+                for ch in range(FOA_CHANNELS):
+                    var h_off = ch * tlen
+                    for k in range(tlen):
+                        var idx = (self.sh_hist_head - k) & mask
+                        var x = self.sh_hist[h_off + idx]
+                        acc_l += x * self.sh_hrir_l[h_off + k]
+                        acc_r += x * self.sh_hrir_r[h_off + k]
+                self.sh_hist_head = (self.sh_hist_head + 1) & mask
+                var l_out = soft_clip_tanh(acc_l * Float32(0.5))
+                var r_out = soft_clip_tanh(acc_r * Float32(0.5))
+                if additive:
+                    out_lr[i * 2 + 0] += l_out
+                    out_lr[i * 2 + 1] += r_out
+                else:
+                    out_lr[i * 2 + 0] = l_out
+                    out_lr[i * 2 + 1] = r_out

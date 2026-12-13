@@ -230,8 +230,14 @@ struct WasmPatternStep(Copyable, ImplicitlyCopyable, Movable):
         self.duration_sec = 0.25
 
 
+comptime _WASM_DDSP_BAND_HZ: Array[Float32, 8] = [
+    Float32(180.0), Float32(380.0), Float32(720.0), Float32(1300.0),
+    Float32(2400.0), Float32(4800.0), Float32(7600.0), Float32(11520.0),
+]
+
+
 struct WasmSynthVoice(Copyable, Movable):
-    """Zero-allocation freestanding Cycles + ModalResonator + CytomicSVF voice."""
+    """Zero-allocation freestanding Cycles + 8-Mode ModalResonator + 8-Band CytomicSVF DDSP/Scrape voice."""
     var active: Bool
     var kind: Int
     var t: Int
@@ -246,8 +252,17 @@ struct WasmSynthVoice(Copyable, Movable):
     var phase0: Float32
     var phase1: Float32
     var svf: CytomicSVF
-    var modes: Array[ModalResonator, 6]
+    var modes: Array[ModalResonator, 8]
     var mode_count: Int
+    var ddsp_enabled: Bool
+    var ddsp_svf: Array[CytomicSVF, 8]
+    var ddsp_gains: Array[Float32, 8]
+    var scrape_svf: CytomicSVF
+    var scrape_gain: Float32
+    var scrape_roughness: Float32
+    var noise_attack_sec: Float32
+    var noise_decay_sec: Float32
+    var hardness: Float32
     var noise_seed: Int
     var is_spatial: Bool
     var foa_w: Float32
@@ -270,14 +285,89 @@ struct WasmSynthVoice(Copyable, Movable):
         self.phase0 = 0.0
         self.phase1 = 0.0
         self.svf = CytomicSVF()
-        self.modes = Array[ModalResonator, 6](fill=ModalResonator())
+        self.modes = Array[ModalResonator, 8](fill=ModalResonator())
         self.mode_count = 0
+        self.ddsp_enabled = False
+        self.ddsp_svf = Array[CytomicSVF, 8](fill=CytomicSVF())
+        self.ddsp_gains = Array[Float32, 8](fill=Float32(0.0))
+        self.scrape_svf = CytomicSVF()
+        self.scrape_gain = 0.0
+        self.scrape_roughness = 0.4
+        self.noise_attack_sec = 0.005
+        self.noise_decay_sec = 0.08
+        self.hardness = 0.75
         self.noise_seed = 0
         self.is_spatial = False
         self.foa_w = 1.0
         self.foa_y = 0.0
         self.foa_z = 0.0
         self.foa_x = 1.0
+
+    def trigger_foley_recipe(
+        mut self,
+        recipe: WasmFoleyParams,
+        pitch_scale: Float32,
+        velocity: Float32,
+        pan: Float32,
+        sample_rate: Float32,
+        seed: Int,
+    ):
+        """Triggers full 40-float 8-mode + 8-band CytomicSVF DDSP noise + resonant scrape foley recipe."""
+        var sr = _w_clamp(sample_rate, 8000.0, 192000.0, 48000.0)
+        var vel = _w_clamp(velocity, 0.01, 2.0, 0.8)
+        var pg = equal_power_gains(_w_clamp(pan, -1.0, 1.0, 0.0))
+        var base_hz = _w_clamp(recipe.base_freq_hz * pitch_scale, 45.0, 4800.0, recipe.base_freq_hz)
+
+        self.active = True
+        self.kind = WASM_VOICE_MODAL
+        self.t = 0
+        self.freq = base_hz
+        self.amp = vel * Float32(0.48)
+        self.gain_l = pg[0]
+        self.gain_r = pg[1]
+        self.room_send = Float32(0.22)
+        self.phase0 = 0.0
+        self.phase1 = 0.0
+        self.noise_seed = seed
+        self.is_spatial = False
+        self.foa_w = 1.0
+        self.foa_y = 0.0
+        self.foa_z = 0.0
+        self.foa_x = 1.0
+        self.hardness = _w_clamp(recipe.hardness, 0.05, 1.0, 0.75)
+
+        var max_tau = Float32(0.08)
+        for i in range(8):
+            var r = _w_clamp(recipe.mode_ratios[i], 0.25, 24.0, Float32(1.0 + Float32(i) * 0.6))
+            var tau = _w_clamp(recipe.mode_decays_sec[i], 0.01, 4.0, recipe.base_decay_sec)
+            var g = _w_clamp(recipe.mode_gains[i], 0.0, 2.0, Float32(0.5))
+            var mf = min(sr * Float32(0.45), base_hz * r)
+            self.modes[i] = ModalResonator(mf, tau, g, sr)
+            if tau > max_tau:
+                max_tau = tau
+        self.mode_count = 8
+
+        var bands_hz = materialize[_WASM_DDSP_BAND_HZ]()
+        var any_ddsp = False
+        for b in range(8):
+            var nb_g = _w_clamp(recipe.noise_bands[b], 0.0, 2.0, 0.0)
+            self.ddsp_gains[b] = nb_g
+            self.ddsp_svf[b] = CytomicSVF(min(sr * Float32(0.45), bands_hz[b]), Float32(2.0), sr)
+            if nb_g > Float32(1.0e-4):
+                any_ddsp = True
+        self.scrape_gain = _w_clamp(recipe.scrape_gain, 0.0, 2.0, 0.0)
+        self.scrape_roughness = _w_clamp(recipe.scrape_roughness, 0.05, 1.0, 0.4)
+        var sc_hz = _w_clamp(recipe.scrape_center_hz, 120.0, sr * Float32(0.45), 2200.0)
+        var sc_q = _w_clamp(recipe.scrape_q, 0.5, 12.0, 2.4)
+        self.scrape_svf = CytomicSVF(sc_hz, sc_q, sr)
+        self.noise_attack_sec = _w_clamp(recipe.noise_attack_sec, 0.0005, 0.25, 0.005)
+        self.noise_decay_sec = _w_clamp(recipe.noise_decay_sec, 0.01, 2.0, 0.08)
+        self.ddsp_enabled = any_ddsp or self.scrape_gain > Float32(1.0e-4)
+
+        var total_tau = max(max_tau, self.noise_decay_sec)
+        self.life = Int(min(Float32(3.5), total_tau * Float32(4.2)) * sr)
+        self.gate = self.life
+        self.release = 1
 
     def trigger(
         mut self,
@@ -309,6 +399,9 @@ struct WasmSynthVoice(Copyable, Movable):
         self.phase1 = 0.0
         self.noise_seed = seed
         self.mode_count = 0
+        self.ddsp_enabled = False
+        self.scrape_gain = Float32(0.0)
+        self.hardness = Float32(0.75)
         self.is_spatial = False
         self.foa_w = 1.0
         self.foa_y = 0.0
@@ -422,10 +515,27 @@ struct WasmSynthVoice(Copyable, Movable):
             _ = self.svf.process(noise)
             x = self.svf.bp * env * Float32(1.5)
         elif k == WASM_VOICE_BELL or k == WASM_VOICE_MODAL:
-            var exc = Float32(1.0) if self.t < 4 else Float32(0.0)
+            var exc_len = max(1, Int((Float32(1.1) - self.hardness) * Float32(8.0))) if self.ddsp_enabled else 4
+            var exc = Float32(1.0) if self.t < exc_len else Float32(0.0)
             for i in range(self.mode_count):
                 x += self.modes[i].step(exc)
             x *= Float32(1.8)
+            if self.ddsp_enabled:
+                var atk = Float32(1.0) - exp(-ts / max(Float32(0.0005), self.noise_attack_sec))
+                var dec = exp(-ts / max(Float32(0.01), self.noise_decay_sec))
+                var n_env = atk * dec
+                var ddsp_sum = Float32(0.0)
+                for b in range(8):
+                    if self.ddsp_gains[b] > Float32(1.0e-4):
+                        _ = self.ddsp_svf[b].process(noise)
+                        ddsp_sum += self.ddsp_svf[b].bp * self.ddsp_gains[b]
+                var scrape_s = Float32(0.0)
+                if self.scrape_gain > Float32(1.0e-4):
+                    _ = self.scrape_svf.process(noise)
+                    var rough_s = Float32(0.25) + Float32(0.75) * self.scrape_roughness
+                    var s_env = exp(-ts / max(Float32(0.04), self.noise_decay_sec * Float32(1.5)))
+                    scrape_s = self.scrape_svf.bp * self.scrape_gain * rough_s * s_env
+                x += ddsp_sum * n_env * Float32(0.45) + scrape_s * Float32(0.40)
         elif k == WASM_VOICE_SAW or k == WASM_VOICE_BASS:
             var dt = self.freq / sr
             self.phase0 = _w_wrap01(self.phase0 + dt)
@@ -1118,17 +1228,28 @@ struct WasmVehicleChannel(Copyable, Movable):
 
 
 comptime WASM_MAX_CUSTOM_FOLEY: Int = 16
+comptime WASM_FOLEY_RECIPE_FLOATS: Int = 40
 
 
-@fieldwise_init
-struct WasmFoleyParams(Copyable, ImplicitlyCopyable, Movable):
-    """Freestanding `.flfoley` / DDSP material parameter slot inside `WasmAudioEngine`."""
+struct WasmFoleyParams(Copyable, Movable):
+    """Full 40-float freestanding `.flfoley` / DDSP material parameter slot inside `WasmAudioEngine`,
+    matching `ModalMaterialRecipe.to_wasm_worklet_params_full()` layout."""
     var active: Bool
     var base_freq_hz: Float32
     var base_decay_sec: Float32
     var hardness: Float32
     var ddsp_gain: Float32
     var ddsp_centroid_hz: Float32
+    var mode_ratios: Array[Float32, 8]
+    var mode_decays_sec: Array[Float32, 8]
+    var mode_gains: Array[Float32, 8]
+    var scrape_center_hz: Float32
+    var scrape_q: Float32
+    var scrape_roughness: Float32
+    var scrape_gain: Float32
+    var noise_attack_sec: Float32
+    var noise_decay_sec: Float32
+    var noise_bands: Array[Float32, 8]
 
     def __init__(out self):
         self.active = False
@@ -1137,6 +1258,75 @@ struct WasmFoleyParams(Copyable, ImplicitlyCopyable, Movable):
         self.hardness = 0.5
         self.ddsp_gain = 0.0
         self.ddsp_centroid_hz = 1800.0
+        self.mode_ratios = [
+            Float32(1.000), Float32(1.583), Float32(2.241), Float32(2.917),
+            Float32(3.762), Float32(4.614), Float32(5.480), Float32(6.390),
+        ]
+        self.mode_decays_sec = [
+            Float32(0.24), Float32(0.18), Float32(0.14), Float32(0.11),
+            Float32(0.09), Float32(0.07), Float32(0.055), Float32(0.045),
+        ]
+        self.mode_gains = [
+            Float32(1.00), Float32(0.72), Float32(0.54), Float32(0.38),
+            Float32(0.28), Float32(0.18), Float32(0.12), Float32(0.08),
+        ]
+        self.scrape_center_hz = 1800.0
+        self.scrape_q = 2.4
+        self.scrape_roughness = 0.4
+        self.scrape_gain = 0.0
+        self.noise_attack_sec = 0.005
+        self.noise_decay_sec = 0.08
+        self.noise_bands = Array[Float32, 8](fill=Float32(0.0))
+
+    @staticmethod
+    def from_simple(
+        base_freq_hz: Float32,
+        base_decay_sec: Float32,
+        hardness: Float32,
+        ddsp_gain: Float32,
+        ddsp_centroid_hz: Float32,
+    ) -> Self:
+        var p = Self()
+        p.active = True
+        p.base_freq_hz = _w_clamp(base_freq_hz, 40.0, 4800.0, 280.0)
+        p.base_decay_sec = _w_clamp(base_decay_sec, 0.02, 4.0, 0.24)
+        p.hardness = _w_clamp(hardness, 0.05, 1.0, 0.5)
+        p.ddsp_gain = _w_clamp(ddsp_gain, 0.0, 2.0, 0.0)
+        p.ddsp_centroid_hz = _w_clamp(ddsp_centroid_hz, 120.0, 12000.0, 1800.0)
+        p.scrape_center_hz = p.ddsp_centroid_hz
+        p.scrape_gain = p.ddsp_gain
+        for i in range(8):
+            p.mode_decays_sec[i] = max(Float32(0.015), p.base_decay_sec / (Float32(1.0) + Float32(i) * Float32(0.45)))
+            p.noise_bands[i] = p.ddsp_gain * Float32(0.15)
+        return p^
+
+    @staticmethod
+    def from_ptr_40f(params_ptr: Int) -> Self:
+        """Loads all 40 floats matching `ModalMaterialRecipe.to_wasm_worklet_params_full()`."""
+        var p = Self()
+        var ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=params_ptr)
+        p.active = True
+        p.base_freq_hz = _w_clamp(ptr[unsafe_offset=0], 40.0, 4800.0, 280.0)
+        p.hardness = _w_clamp(ptr[unsafe_offset=1], 0.05, 1.0, 0.75)
+        p.scrape_center_hz = _w_clamp(ptr[unsafe_offset=2], 120.0, 12000.0, 2200.0)
+        p.scrape_gain = _w_clamp(ptr[unsafe_offset=3], 0.0, 2.0, 0.0)
+        p.ddsp_centroid_hz = p.scrape_center_hz
+        p.ddsp_gain = p.scrape_gain
+        var max_dec = Float32(0.02)
+        for i in range(8):
+            p.mode_ratios[i] = _w_clamp(ptr[unsafe_offset=4 + i], 0.25, 24.0, Float32(1.0 + Float32(i) * 0.6))
+            p.mode_decays_sec[i] = _w_clamp(ptr[unsafe_offset=12 + i], 0.01, 4.0, 0.2)
+            p.mode_gains[i] = _w_clamp(ptr[unsafe_offset=20 + i], 0.0, 2.0, 0.5)
+            if p.mode_decays_sec[i] > max_dec:
+                max_dec = p.mode_decays_sec[i]
+        p.base_decay_sec = max_dec
+        p.scrape_q = _w_clamp(ptr[unsafe_offset=28], 0.5, 12.0, 2.4)
+        p.scrape_roughness = _w_clamp(ptr[unsafe_offset=29], 0.05, 1.0, 0.4)
+        p.noise_attack_sec = _w_clamp(ptr[unsafe_offset=30], 0.0005, 0.25, 0.005)
+        p.noise_decay_sec = _w_clamp(ptr[unsafe_offset=31], 0.01, 2.0, 0.08)
+        for i in range(8):
+            p.noise_bands[i] = _w_clamp(ptr[unsafe_offset=32 + i], 0.0, 2.0, 0.0)
+        return p^
 
 
 struct WasmAudioEngine(Copyable, Movable):
@@ -1417,6 +1607,40 @@ struct WasmAudioEngine(Copyable, Movable):
             self.snare_env = max(self.snare_env, v_env)
         elif voice_kind == WASM_VOICE_HH or voice_kind == WASM_VOICE_OH:
             self.hat_env = max(self.hat_env, v_env)
+        return slot
+
+    def note_on_foley_recipe(
+        mut self,
+        foley_slot: Int,
+        pitch_scale: Float32 = 1.0,
+        velocity: Float32 = 0.85,
+        pan: Float32 = 0.0,
+    ) -> Int:
+        """Triggers a full 40-float custom foley recipe slot (`0..15`) on an available `WasmSynthVoice`."""
+        if foley_slot < 0 or foley_slot >= WASM_MAX_CUSTOM_FOLEY or not self.custom_foley[foley_slot].active:
+            return -1
+        var slot = -1
+        var oldest_t = -1
+        var oldest_slot = 0
+        for i in range(WASM_MAX_VOICES):
+            if not self.voices[i].active:
+                slot = i
+                break
+            if self.voices[i].t > oldest_t:
+                oldest_t = self.voices[i].t
+                oldest_slot = i
+        if slot < 0:
+            slot = oldest_slot
+        self.seed_counter += 1
+        var rec = self.custom_foley[foley_slot].copy()
+        self.voices[slot].trigger_foley_recipe(
+            rec,
+            pitch_scale,
+            velocity,
+            pan,
+            self.sample_rate,
+            self.seed_counter * 101 + slot * 17,
+        )
         return slot
 
     def set_param(mut self, param_id: Int, value: Float32) -> Bool:
@@ -1964,8 +2188,9 @@ def flint_audio_foley_hit(
     elif m_id >= 8 and m_id < 8 + WASM_MAX_CUSTOM_FOLEY:
         var cidx = m_id - 8
         if eng.custom_foley[cidx].active:
-            base_hz = eng.custom_foley[cidx].base_freq_hz
-            dur_s = eng.custom_foley[cidx].base_decay_sec
+            var pitch_scale_c = exp(-Float32(0.28) * log_approx_f32(mass))
+            var vel_c = _w_clamp(imp / (imp + Float32(3.5)), 0.05, 1.5, 0.5)
+            return Int32(eng.note_on_foley_recipe(cidx, pitch_scale_c, vel_c, _w_clamp(pan, -1.0, 1.0, 0.0)))
     # Mass pitch scaling: f ~ m^(-0.28)
     var pitch_scale = exp(-Float32(0.28) * log_approx_f32(mass))
     var hz = _w_clamp(base_hz * pitch_scale, 45.0, 4800.0, base_hz)
@@ -1983,7 +2208,7 @@ def flint_audio_load_foley_params(
     ddsp_gain: Float32,
     ddsp_centroid_hz: Float32,
 ) abi("C") -> Int32:
-    """Loads custom `.flfoley` / DDSP modal foley parameters into `WasmAudioEngine` slot `0..15`.
+    """Loads compact custom `.flfoley` / DDSP modal foley parameters into `WasmAudioEngine` slot `0..15`.
     Returns the runtime `material_id` (`8 + slot`) usable in `flint_audio_foley_hit` / `flint_audio_foley_3d`."""
     if engine_ptr == 0:
         return Int32(-1)
@@ -1991,14 +2216,32 @@ def flint_audio_load_foley_params(
     if s < 0 or s >= WASM_MAX_CUSTOM_FOLEY:
         return Int32(-2)
     ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
-    eng.custom_foley[s] = WasmFoleyParams(
-        True,
-        _w_clamp(base_freq_hz, 40.0, 4800.0, 280.0),
-        _w_clamp(base_decay_sec, 0.02, 4.0, 0.24),
-        _w_clamp(hardness, 0.05, 1.0, 0.5),
-        _w_clamp(ddsp_gain, 0.0, 2.0, 0.0),
-        _w_clamp(ddsp_centroid_hz, 120.0, 12000.0, 1800.0),
+    eng.custom_foley[s] = WasmFoleyParams.from_simple(
+        base_freq_hz,
+        base_decay_sec,
+        hardness,
+        ddsp_gain,
+        ddsp_centroid_hz,
     )
+    return Int32(8 + s)
+
+
+@export("flint_audio_load_foley_recipe_40f")
+def flint_audio_load_foley_recipe_40f(
+    engine_ptr: Int,
+    slot: Int32,
+    params_ptr: Int,
+) abi("C") -> Int32:
+    """Loads a full 40-float `ModalMaterialRecipe.to_wasm_worklet_params_full()` buffer (8 modal
+    ratios/decays/gains + scrape Q/roughness + 8-band CytomicSVF DDSP noise) into `WasmAudioEngine`
+    slot `0..15`. Returns the runtime `material_id` (`8 + slot`)."""
+    if engine_ptr == 0 or params_ptr == 0:
+        return Int32(-1)
+    var s = Int(slot)
+    if s < 0 or s >= WASM_MAX_CUSTOM_FOLEY:
+        return Int32(-2)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    eng.custom_foley[s] = WasmFoleyParams.from_ptr_40f(params_ptr)
     return Int32(8 + s)
 
 

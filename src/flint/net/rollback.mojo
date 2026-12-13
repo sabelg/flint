@@ -2276,6 +2276,20 @@ struct PhysicsRollbackAdapter(RollbackWorld):
     var flat_ring: List[PhysicsFlatStateSlot]
     var flat_restores_performed: Int
 
+    def __init__(out self):
+        """Lightweight standalone flat-ring adapter for driving an external ECS `PhysicsWorld` resource."""
+        self.world = PhysicsWorld()
+        self.world.settings.force_serial = True
+        self.player_body_ids = List[Int]()
+        self.fixed_dt = Float32(1.0 / 60.0)
+        self.snapshot_load_failed = False
+        self.snapshot_load_failures = 0
+        self.snapshot_load_error = String("")
+        self.flat_ring = List[PhysicsFlatStateSlot](capacity=ROLLBACK_SNAPSHOT_RING)
+        for _ in range(ROLLBACK_SNAPSHOT_RING):
+            self.flat_ring.append(PhysicsFlatStateSlot(16))
+        self.flat_restores_performed = 0
+
     def __init__(
         out self,
         var world: PhysicsWorld,
@@ -2395,6 +2409,114 @@ struct PhysicsRollbackAdapter(RollbackWorld):
         pw.bodies[center_sphere].linear_damping = 0.12
 
         return PhysicsRollbackAdapter(pw^, pids, fixed_dt=fixed_dt)
+
+    def capture_flat_ring_from(mut self, tick: Int, pw: PhysicsWorld):
+        """Captures an external `PhysicsWorld` dynamic state into pre-allocated `flat_ring[tick & 63]`
+        with zero `BlobWriter` round-trips."""
+        var s = tick & ROLLBACK_SNAPSHOT_MASK
+        ref slot = self.flat_ring[s]
+        var nb = len(pw.bodies)
+        if nb > len(slot.bodies):
+            slot.bodies.resize(nb, PhysicsFlatBodyState())
+        slot.tick = tick
+        slot.time_s = pw.time_s
+        slot.body_count = nb
+        for i in range(nb):
+            ref b = pw.bodies[i]
+            slot.bodies[i] = PhysicsFlatBodyState(
+                b.pos, b.rot, b.linear_vel, b.angular_vel,
+                b.force_accum, b.torque_accum,
+                b.awake, b.sleep_ticks, b.in_water, b.water_volume_id, b.active,
+            )
+        slot.cache_next_id = pw.cache.next_id
+        slot.cache_entries.clear()
+        for i in range(len(pw.cache.entries)):
+            slot.cache_entries.append(pw.cache.entries[i])
+        slot.touching_a.clear()
+        slot.touching_b.clear()
+        for i in range(len(pw.cache.touching_a)):
+            slot.touching_a.append(pw.cache.touching_a[i])
+            slot.touching_b.append(pw.cache.touching_b[i])
+        slot.island_labels.clear()
+        for i in range(len(pw.islands.label)):
+            slot.island_labels.append(pw.islands.label[i])
+        slot.island_link_a.clear()
+        slot.island_link_b.clear()
+        for i in range(len(pw.islands.link_a)):
+            slot.island_link_a.append(pw.islands.link_a[i])
+            slot.island_link_b.append(pw.islands.link_b[i])
+        slot.island_pending.clear()
+        for i in range(len(pw.islands.pending)):
+            slot.island_pending.append(pw.islands.pending[i])
+        slot.island_splits = pw.islands.splits
+        slot.island_merges = pw.islands.merges
+        slot.graph_keys.clear()
+        slot.graph_colours.clear()
+        for i in range(len(pw.graph.keys)):
+            slot.graph_keys.append(pw.graph.keys[i])
+            slot.graph_colours.append(pw.graph.colours[i])
+        slot.graph_overflow = pw.graph.overflow
+        slot.graph_used = pw.graph.used
+
+    def restore_flat_ring_into(mut self, tick: Int, mut pw: PhysicsWorld) -> Bool:
+        """Restores an external `PhysicsWorld` in-place from `flat_ring[tick & 63]` with zero `BlobReader` allocs."""
+        var s = tick & ROLLBACK_SNAPSHOT_MASK
+        ref slot = self.flat_ring[s]
+        if slot.tick != tick or slot.body_count != len(pw.bodies):
+            return False
+        pw.tick = tick
+        pw.time_s = slot.time_s
+        for i in range(slot.body_count):
+            var fb = slot.bodies[i]
+            pw.bodies[i].pos = fb.pos
+            pw.bodies[i].rot = fb.rot
+            pw.bodies[i].linear_vel = fb.linear_vel
+            pw.bodies[i].angular_vel = fb.angular_vel
+            pw.bodies[i].force_accum = fb.force_accum
+            pw.bodies[i].torque_accum = fb.torque_accum
+            pw.bodies[i].awake = fb.awake
+            pw.bodies[i].sleep_ticks = fb.sleep_ticks
+            pw.bodies[i].in_water = fb.in_water
+            pw.bodies[i].water_volume_id = fb.water_volume_id
+            pw.bodies[i].active = fb.active
+        pw.cache.next_id = slot.cache_next_id
+        pw.cache.entries.clear()
+        for i in range(len(slot.cache_entries)):
+            pw.cache.entries.append(slot.cache_entries[i])
+        pw.cache.touching_a.clear()
+        pw.cache.touching_b.clear()
+        for i in range(len(slot.touching_a)):
+            pw.cache.touching_a.append(slot.touching_a[i])
+            pw.cache.touching_b.append(slot.touching_b[i])
+        pw.cache.tick_pairs.clear()
+        pw.cache._entries_dirty = True
+        pw.islands.label.clear()
+        for i in range(len(slot.island_labels)):
+            pw.islands.label.append(slot.island_labels[i])
+        pw.islands.link_a.clear()
+        pw.islands.link_b.clear()
+        for i in range(len(slot.island_link_a)):
+            pw.islands.link_a.append(slot.island_link_a[i])
+            pw.islands.link_b.append(slot.island_link_b[i])
+        pw.islands.pending.clear()
+        for i in range(len(slot.island_pending)):
+            pw.islands.pending.append(slot.island_pending[i])
+        pw.islands.splits = slot.island_splits
+        pw.islands.merges = slot.island_merges
+        pw._island_index_dirty = True
+        pw._bp_topology_dirty = True
+        pw.graph.keys.clear()
+        pw.graph.colours.clear()
+        for i in range(len(slot.graph_keys)):
+            pw.graph.keys.append(slot.graph_keys[i])
+            pw.graph.colours.append(slot.graph_colours[i])
+        pw.graph.overflow = slot.graph_overflow
+        pw.graph.used = slot.graph_used
+        pw.events.clear()
+        pw.trigger_events.clear()
+        pw.settings.force_serial = True
+        self.flat_restores_performed += 1
+        return True
 
     def capture_flat_ring(mut self, tick: Int):
         """Captures `self.world` dynamic state into pre-allocated `flat_ring[tick & 63]` with zero heap allocs."""
@@ -2924,6 +3046,10 @@ struct EcsRollbackArena(Movable):
     var raw_flat: List[UInt8]
     var column_bindings: List[EcsColumnSpanBinding]
     var bound_column_bytes: Int
+    var bound_archetype_count: Int
+    var bound_total_chunks: Int
+    var bound_total_rows: Int
+    var rebind_count: Int
     var heap_allocs_per_tick: Int
     var captures_performed: Int
     var restores_performed: Int
@@ -2955,6 +3081,10 @@ struct EcsRollbackArena(Movable):
         )
         self.column_bindings = List[EcsColumnSpanBinding]()
         self.bound_column_bytes = 0
+        self.bound_archetype_count = -1
+        self.bound_total_chunks = -1
+        self.bound_total_rows = -1
+        self.rebind_count = 0
         self.heap_allocs_per_tick = 0
         self.captures_performed = 0
         self.restores_performed = 0
@@ -2963,10 +3093,23 @@ struct EcsRollbackArena(Movable):
         self.desync_count = 0
         self.resyncs_applied = 0
 
+    @staticmethod
+    def _world_layout_counts(world: World) -> Tuple[Int, Int, Int]:
+        var n_arch = len(world.archetypes)
+        var n_chunks = 0
+        var n_rows = 0
+        for ai in range(n_arch):
+            ref arch = world.archetypes[ai]
+            n_chunks += len(arch.chunks)
+            for chi in range(len(arch.chunks)):
+                n_rows += arch.chunks[chi].count
+        return (n_arch, n_chunks, n_rows)
+
     def bind_world_columns(mut self, world: World) -> Int:
         """Binds directly to all POD `ecs.World` archetype chunk `SimdColumn` spans and pre-sizes
-        `raw_flat` once during setup so per-tick capture/restore perform zero heap allocations."""
+        `raw_flat` once during setup (or automatically when archetype/chunk layout changes)."""
         self.column_bindings.clear()
+        var layout = Self._world_layout_counts(world)
         var offset = 0
         for ai in range(len(world.archetypes)):
             ref arch = world.archetypes[ai]
@@ -2985,14 +3128,25 @@ struct EcsRollbackArena(Movable):
                     )
                     offset += blen
         self.bound_column_bytes = offset
+        self.bound_archetype_count = layout[0]
+        self.bound_total_chunks = layout[1]
+        self.bound_total_rows = layout[2]
+        self.rebind_count += 1
         if offset > 0:
             self.ensure_raw_capacity(offset)
         return offset
 
     def capture_world_columns(mut self, tick: Int, world: World) -> UInt64:
         """Copies all bound `ecs.World` archetype `SimdColumn` spans directly into `raw_flat`
-        at `tick`'s ring slot with zero heap allocations and returns its canonical 64-bit hash."""
-        if len(self.column_bindings) == 0:
+        at `tick`'s ring slot with zero heap allocations (auto-rebinding if `World` archetype/chunk
+        or row counts changed) and returns its canonical 64-bit hash."""
+        var layout = Self._world_layout_counts(world)
+        if (
+            len(self.column_bindings) == 0
+            or layout[0] != self.bound_archetype_count
+            or layout[1] != self.bound_total_chunks
+            or layout[2] != self.bound_total_rows
+        ):
             _ = self.bind_world_columns(world)
         var slot = self._slot_index(tick)
         var raw_base = slot * self.raw_slot_capacity

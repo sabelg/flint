@@ -931,6 +931,7 @@ struct _MagentaRtWorkerBox(Movable):
     var max_frames_per_pump: Int
     var in_flight_addr: Int
     var frames_pumped_addr: Int
+    var prompt_lock_addr: Int
     var pending_prompt: String
     var pending_morph_sec: Float64
     var has_pending_prompt: Bool
@@ -941,6 +942,7 @@ struct _MagentaRtWorkerBox(Movable):
         self.max_frames_per_pump = max(1, max_frames_per_pump)
         self.in_flight_addr = external_call["calloc", Int](Int(1), Int(64))
         self.frames_pumped_addr = external_call["calloc", Int](Int(1), Int(64))
+        self.prompt_lock_addr = external_call["calloc", Int](Int(1), Int(64))
         self.pending_prompt = String("")
         self.pending_morph_sec = 0.0
         self.has_pending_prompt = False
@@ -950,12 +952,30 @@ struct _MagentaRtWorkerBox(Movable):
             external_call["free", NoneType](self.in_flight_addr)
         if self.frames_pumped_addr != 0:
             external_call["free", NoneType](self.frames_pumped_addr)
+        if self.prompt_lock_addr != 0:
+            external_call["free", NoneType](self.prompt_lock_addr)
         if self.stream_ptr != 0:
             var sp = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=self.stream_ptr)
             var owned_s = __get_address_as_owned_value(sp._mlir_value)
             _ = owned_s^
             external_call["free", NoneType](self.stream_ptr)
         self.ring.destroy()
+
+    def lock_prompt(self):
+        if self.prompt_lock_addr == 0:
+            return
+        var lk = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self.prompt_lock_addr)
+        while True:
+            var expected = Int64(0)
+            if lk[unsafe_offset=0].compare_exchange(expected, Int64(1)):
+                return
+
+    def unlock_prompt(self):
+        if self.prompt_lock_addr == 0:
+            return
+        Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self.prompt_lock_addr)[
+            unsafe_offset=0
+        ].store[ordering=Ordering.RELEASE](Int64(0))
 
 
 def _magenta_rt_pump_job(ctx: Int, _chunk: Int):
@@ -965,9 +985,18 @@ def _magenta_rt_pump_job(ctx: Int, _chunk: Int):
     ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=ctx)[unsafe_offset=0]
     if box.stream_ptr != 0:
         ref stream = Pointer[MagentaRtStream, MutAnyOrigin](unsafe_from_address=box.stream_ptr)[unsafe_offset=0]
+        var apply_prompt = False
+        var prompt_text = String("")
+        var prompt_morph = Float64(0.0)
+        box.lock_prompt()
         if box.has_pending_prompt:
-            stream.set_prompt(box.pending_prompt, box.pending_morph_sec)
+            apply_prompt = True
+            prompt_text = box.pending_prompt
+            prompt_morph = box.pending_morph_sec
             box.has_pending_prompt = False
+        box.unlock_prompt()
+        if apply_prompt:
+            stream.set_prompt(prompt_text, prompt_morph)
         try:
             var produced = stream.pump(box.ring, box.max_frames_per_pump)
             if produced > 0 and box.frames_pumped_addr != 0:
@@ -1051,9 +1080,11 @@ struct MagentaRtMusicResource(Resource, Movable):
         if self.box_addr == 0:
             return
         ref box = Pointer[_MagentaRtWorkerBox, MutAnyOrigin](unsafe_from_address=self.box_addr)[unsafe_offset=0]
+        box.lock_prompt()
         box.pending_prompt = text
         box.pending_morph_sec = morph_seconds
         box.has_pending_prompt = True
+        box.unlock_prompt()
 
     def ring_copy(self) -> PcmStreamRing:
         if self.box_addr == 0:

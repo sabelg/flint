@@ -36,7 +36,7 @@ from flint.core.detmath import det_atan2, det_cos, det_sin, f32_bits
 from flint.core.detsort import mix64
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
-from flint.ecs.world import ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.ecs.world import Component, ParallelCommands, STORAGE_SPARSE, STORAGE_TABLE, World, comp_hash64
 from flint.gameplay.combat import (
     CombatStateComponent,
     DMG_PHYSICAL,
@@ -64,7 +64,7 @@ from flint.net.prediction import (
     step_kinematic_colliding,
 )
 from flint.net.rollback import RollbackInput, VisualSmoother
-from flint.physics.world import PhysicsWorld
+from flint.physics.world import BODY_MOTION_STATIC, PhysicsWorld
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
 
 # Hurtbox zone identifiers for multi-part lag-compensated rewind
@@ -573,14 +573,21 @@ struct HurtboxZoneSpec(Copyable, Movable):
         self.hurtbox = HurtboxComponent()
 
 
-struct MultiPartHurtboxRig(Copyable, Movable):
-    """Multi-part anatomical `HurtboxComponent` collection for one combatant entity."""
+struct MultiPartHurtboxRig(Component, Copyable, Movable):
+    """Multi-part anatomical `HurtboxComponent` collection for one combatant entity (usable directly as an ECS Component)."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.net.MultiPartHurtboxRig")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+
     var entity_id: Int
     var zones: List[HurtboxZoneSpec]
 
     def __init__(out self, entity_id: Int = -1):
         self.entity_id = entity_id
         self.zones = List[HurtboxZoneSpec]()
+
+    def __init__(out self, *, copy: Self):
+        self.entity_id = copy.entity_id
+        self.zones = copy.zones.copy()
 
     @staticmethod
     def humanoid_default(entity_id: Int) -> Self:
@@ -998,11 +1005,18 @@ struct KillcamRecorder(Movable):
 # ==============================================================================
 
 struct CombatNetResource(Resource, Movable):
-    """ECS Resource hosting `ServerCombatLagCompResolver` and automatic `KillcamRecorder`."""
+    """ECS Resource hosting `ServerCombatLagCompResolver`, cached per-entity `MultiPartHurtboxRig`s,
+    auto-synced `StaticOcclusionWorld`, and automatic `KillcamRecorder`."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.CombatNetResource")
 
     var resolver: ServerCombatLagCompResolver
     var killcam: KillcamRecorder
+    var cached_rigs: Dict[Int, MultiPartHurtboxRig]
+    var last_static_body_sig: UInt64
+    var has_static_body_sync: Bool
+    var static_occlusion_syncs: Int
+    var rig_cache_hits: Int
+    var rig_cache_misses: Int
     var sim_tick: Int
     var sim_time_sec: Float64
 
@@ -1016,8 +1030,36 @@ struct CombatNetResource(Resource, Movable):
             max_rewind_ms=max_rewind_ms,
         )
         self.killcam = KillcamRecorder(fps=killcam_fps, clip_duration_sec=4.0, seed=1337)
+        self.cached_rigs = Dict[Int, MultiPartHurtboxRig]()
+        self.last_static_body_sig = UInt64(0)
+        self.has_static_body_sync = False
+        self.static_occlusion_syncs = 0
+        self.rig_cache_hits = 0
+        self.rig_cache_misses = 0
         self.sim_tick = 0
         self.sim_time_sec = 0.0
+
+    def set_entity_rig(mut self, entity_id: Int, rig: MultiPartHurtboxRig):
+        var copy_rig = rig.copy()
+        copy_rig.entity_id = entity_id
+        self.cached_rigs[entity_id] = copy_rig^
+
+
+def _compute_static_physics_signature(pw: PhysicsWorld) -> UInt64:
+    var h = UInt64(0x51A71C0CC1050001)
+    var static_cnt = 0
+    for i in range(len(pw.bodies)):
+        ref b = pw.bodies[i]
+        if not b.active or (not b.is_static and b.motion_mode != BODY_MOTION_STATIC):
+            continue
+        static_cnt += 1
+        h = mix64(h ^ UInt64(i) ^ (UInt64(b.shape) << 32))
+        h = mix64(h ^ UInt64(f32_bits(b.pos.x)) ^ (UInt64(f32_bits(b.pos.y)) << 32))
+        h = mix64(h ^ UInt64(f32_bits(b.pos.z)) ^ (UInt64(f32_bits(b.radius)) << 32))
+        h = mix64(h ^ UInt64(f32_bits(b.half_extents.x)) ^ (UInt64(f32_bits(b.half_extents.y)) << 32))
+        h = mix64(h ^ UInt64(f32_bits(b.half_extents.z)) ^ (UInt64(f32_bits(b.half_height)) << 32))
+        h = mix64(h ^ UInt64(f32_bits(b.rot.x)) ^ (UInt64(f32_bits(b.rot.w)) << 32))
+    return mix64(h ^ UInt64(static_cnt))
 
 
 def _sys_combat_net_record(
@@ -1027,8 +1069,9 @@ def _sys_combat_net_record(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Fixed-step system recording live ECS `HurtboxComponent` poses into `ServerCombatLagCompResolver`
-    and sampling combatant transforms into `KillcamRecorder`."""
+    """Fixed-step system auto-syncing `StaticOcclusionWorld` from `PhysicsWorld` on static-body changes,
+    recording live ECS `HurtboxComponent` + cached `MultiPartHurtboxRig` poses into
+    `ServerCombatLagCompResolver`, and sampling combatant transforms into `KillcamRecorder`."""
     ref world = world_ptr[unsafe_offset=0]
     ref res = res_ptr[unsafe_offset=0]
     var cnr_opt = res.get_ptr_mut[CombatNetResource]()
@@ -1042,9 +1085,20 @@ def _sys_combat_net_record(
     cnr.sim_tick += 1
     cnr.sim_time_sec += dt
 
+    # Auto-sync StaticOcclusionWorld whenever static bodies in PhysicsWorld change
+    var pw_opt = res.get_ptr[PhysicsWorld]()
+    if pw_opt:
+        ref pw = pw_opt.value()[unsafe_offset=0]
+        var sig = _compute_static_physics_signature(pw)
+        if not cnr.has_static_body_sync or sig != cnr.last_static_body_sig:
+            _ = cnr.resolver.sync_static_colliders_from_physics(pw)
+            cnr.last_static_body_sig = sig
+            cnr.has_static_body_sync = True
+            cnr.static_occlusion_syncs += 1
+
     var mask = world.bit_for[HurtboxComponent]()
     var entities = world.query_entities(mask)
-    var poses = List[HitboxPose](capacity=len(entities))
+    var poses = List[HitboxPose](capacity=len(entities) * 4)
     for i in range(len(entities)):
         var e = entities[i]
         var hb_opt = world.get_ptr[HurtboxComponent](e)
@@ -1065,8 +1119,20 @@ def _sys_combat_net_record(
                 pos = lt_opt.value()[unsafe_offset=0].translation
                 rot = lt_opt.value()[unsafe_offset=0].rotation
         var eid = Int(e.index)
-        var rig = MultiPartHurtboxRig.humanoid_default(eid)
-        rig.emit_world_poses(pos, rot, poses)
+        var rig_comp_opt = world.get_ptr[MultiPartHurtboxRig](e)
+        if rig_comp_opt:
+            rig_comp_opt.value()[unsafe_offset=0].emit_world_poses(pos, rot, poses)
+            cnr.rig_cache_hits += 1
+        else:
+            var cached_opt = cnr.cached_rigs.get(eid)
+            if cached_opt:
+                cached_opt.value().emit_world_poses(pos, rot, poses)
+                cnr.rig_cache_hits += 1
+            else:
+                var rig = MultiPartHurtboxRig.humanoid_default(eid)
+                rig.emit_world_poses(pos, rot, poses)
+                cnr.cached_rigs[eid] = rig^
+                cnr.rig_cache_misses += 1
         if cnr.sim_tick % 3 == 0:
             cnr.killcam.record_pose(
                 eid,
@@ -1081,7 +1147,7 @@ def _sys_combat_net_record(
 
 
 struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
-    """Registers `CombatNetResource` and fixed-step lag-compensated hurtbox + killcam capture."""
+    """Registers `CombatNetResource`, `MultiPartHurtboxRig` component, and fixed-step lag-compensated hurtbox + killcam capture."""
     var max_rewind_ms: Float64
     var killcam_fps: Int
 
@@ -1097,6 +1163,7 @@ struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
         return "CombatNetPlugin"
 
     def build(self, mut app: EngineApp):
+        _ = app.world.register_component[MultiPartHurtboxRig]()
         app.insert_resource[CombatNetResource](
             CombatNetResource(self.max_rewind_ms, self.killcam_fps)
         )

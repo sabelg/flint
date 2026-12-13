@@ -65,7 +65,7 @@ from flint.platform.dsp import (
     SPEED_OF_SOUND,
 )
 from flint.cycles.pattern import Event, Frac
-from flint.cycles.synth import CyclesEngine, Voice, VK_NONE
+from flint.cycles.synth import CyclesEngine, SampleBank, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
 from flint.audio.acoustics import CLEAR_CUTOFF_HZ, MultiBandRoomAcoustics, RoomProbeResult
@@ -73,11 +73,13 @@ from flint.audio.ambisonics import (
     FoaBus,
     FoaDecoder,
     FoaRotator,
+    HOA_CHANNELS,
     HoaBus,
     HoaDecoder,
     HoaRotator,
     HrirBinauralDecoder,
     foa_encode_dir,
+    hoa_encode_dir,
 )
 from flint.audio.attenuation import AttenuationPreset
 from flint.audio.biome_soundscape import (
@@ -2016,6 +2018,39 @@ struct CyclesStemNode(Movable):
             if isfinite(cps) and cps > Float32(0.01):
                 self.engine_b.set_cps(Float64(cps))
 
+    def merge_preloaded_bank(mut self, preloaded: SampleBank):
+        """Merges off-thread preloaded query-horizon `Clip`s into `engine_b.bank` & `engine_a.bank` with zero disk I/O."""
+        if len(preloaded.clips) == 0:
+            return
+        if len(self.engine_a.bank.clips) == 0 and len(self.engine_b.bank.clips) == 0:
+            self.engine_a.bank.root = preloaded.root
+            self.engine_a.bank.folders.clear()
+            for i in range(len(preloaded.folders)):
+                self.engine_a.bank.folders.append(preloaded.folders[i].copy())
+            self.engine_a.bank.clips.clear()
+            for i in range(len(preloaded.clips)):
+                self.engine_a.bank.clips.append(preloaded.clips[i].copy())
+            self._sync_bank_and_defs_a_to_b()
+            return
+        # Append any newly preloaded folders & clips into both banks
+        for fi in range(len(preloaded.folders)):
+            ref src_f = preloaded.folders[fi]
+            var dst_fi = -1
+            for existing in range(len(self.engine_a.bank.folders)):
+                if self.engine_a.bank.folders[existing].name == src_f.name:
+                    dst_fi = existing
+                    break
+            if dst_fi < 0:
+                var remapped = src_f.copy()
+                for ci in range(len(remapped.clip_ids)):
+                    var old_cid = remapped.clip_ids[ci]
+                    if old_cid >= 0 and old_cid < len(preloaded.clips):
+                        var new_cid = len(self.engine_a.bank.clips)
+                        self.engine_a.bank.clips.append(preloaded.clips[old_cid].copy())
+                        remapped.clip_ids[ci] = new_cid
+                self.engine_a.bank.folders.append(remapped^)
+        self._sync_bank_and_defs_a_to_b()
+
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
         if not self.active or frames <= 0:
             return
@@ -2062,8 +2097,7 @@ struct CyclesStemNode(Movable):
             self.engine_a.cps = self.engine_b.cps
             self.engine_a.cps_frac = self.engine_b.cps_frac
             for i in range(len(self.engine_b.synthdefs)):
-                if self.engine_a.find_synthdef(self.engine_b.synthdefs[i].name) < 0:
-                    _ = self.engine_a.register_synthdef(self.engine_b.synthdefs[i].copy())
+                _ = self.engine_a.register_synthdef(self.engine_b.synthdefs[i].copy())
             self.engine_b.voices.clear()
             self.crossfading = False
 
@@ -2203,14 +2237,17 @@ comptime _RETIRE_BOX_FOA_NUPOLA_IR: UInt32 = 13
 
 struct _StemTransitionPayload(Movable):
     var program: Program
+    var preloaded_bank: SampleBank
     var crossfade_cycles: Float32
 
     def __init__(
         out self,
         var program: Program,
+        var preloaded_bank: SampleBank,
         crossfade_cycles: Float32,
     ):
         self.program = program^
+        self.preloaded_bank = preloaded_bank^
         self.crossfade_cycles = crossfade_cycles
 
     def take_program(deinit self) -> Program:
@@ -2578,6 +2615,7 @@ struct AudioRtEngine(Movable):
     var foa_decoder: FoaDecoder
     var foa_binaural: Bool
     var hoa_bus: HoaBus
+    var hoa_decoder: HoaDecoder
     var hrir_decoder: HrirBinauralDecoder
     var use_hrir_binaural: Bool
     var use_hoa_mode: Bool
@@ -2810,6 +2848,7 @@ struct AudioRtEngine(Movable):
         self.foa_decoder = FoaDecoder(self.sr_f)
         self.foa_binaural = True
         self.hoa_bus = HoaBus(MAX_QUANTUM_FRAMES)
+        self.hoa_decoder = HoaDecoder(self.sr_f)
         self.hrir_decoder = HrirBinauralDecoder(self.sr_f)
         self.use_hrir_binaural = True
         self.use_hoa_mode = False
@@ -3450,6 +3489,7 @@ struct AudioRtEngine(Movable):
                         )
                         var tr = _heap_box_take_nofree[_StemTransitionPayload](p)
                         var xfade = tr.crossfade_cycles
+                        self.cycles_stem[sid].merge_preloaded_bank(tr.preloaded_bank)
                         _ = self.cycles_stem[sid].queue_quantized_transition_program_swap(
                             tr.program, xfade
                         )
@@ -4650,7 +4690,10 @@ struct AudioRtEngine(Movable):
                 self.aux_send_r[z_off + f] = 0.0
         # Unconditionally clear FOA bus at start of quantum so spatial emitters, foley, biome & vehicles all feed it
         self.foa_bus.clear_frames(n_frames)
+        if self.use_hoa_mode:
+            self.hoa_bus.clear_frames(n_frames)
         var foa_has_signal = False
+        var hoa_has_signal = False
 
         var inv_frames = Float32(1.0) / Float32(n_frames)
 
@@ -4726,6 +4769,8 @@ struct AudioRtEngine(Movable):
             )
             var tgt_rev = Float32(0.0)
             var em_foa_coeffs = SIMD[DType.float32, 4](0.0)
+            var em_hoa_coeffs = Array[Float32, HOA_CHANNELS](fill=Float32(0.0))
+            var em_hoa_gain = Float32(0.0)
 
             if em.spatial:
                 var eff_pos = em.virtual_pos if em.use_virtual_pos else em.pos
@@ -4759,6 +4804,9 @@ struct AudioRtEngine(Movable):
                 var em_dir = em_dvec if em_dvec.length_squared() > Float32(1.0e-6) else self.listener_fwd
                 var em_foa_send = max(tgt_rev, Float32(0.12)) * Float32(0.5) * (tgt_gl + tgt_gr) * em.rtpc_gain
                 em_foa_coeffs = foa_encode_dir(em_dir) * em_foa_send
+                if self.use_hoa_mode:
+                    em_hoa_coeffs = hoa_encode_dir(em_dir)
+                    em_hoa_gain = em_foa_send
                 self.voices[v].pinna_svf_l.set_params(
                     hrtf.cutoff_l_hz, 0.707, self.sr_f
                 )
@@ -4898,9 +4946,15 @@ struct AudioRtEngine(Movable):
                         if tgt_rev > Float32(0.001):
                             self.aux_send_l[rev_z3_off + f] += out_l * tgt_rev
                             self.aux_send_r[rev_z3_off + f] += out_r * tgt_rev
-                        # Feed FOA Ambisonics bus POST-occlusion LPF (prevents bright reverb leakage on occluded voices)
+                        # Feed FOA / true 3rd-order HOA bus POST-occlusion LPF
                         self.foa_bus.add_frame(f, em_foa_coeffs * (em_mono_for_foa * env))
                         foa_has_signal = True
+                        if self.use_hoa_mode:
+                            var h_sig = em_mono_for_foa * env * em_hoa_gain
+                            var hb = f * HOA_CHANNELS
+                            for hch in range(HOA_CHANNELS):
+                                self.hoa_bus.samples[hb + hch] += em_hoa_coeffs[hch] * h_sig
+                            hoa_has_signal = True
 
                     pos += stp
                     if em.looping and total_f > 0.0 and not is_stream:
@@ -5006,6 +5060,10 @@ struct AudioRtEngine(Movable):
                 var f_dl = Float32(0.0)
                 var f_dr = Float32(0.0)
                 var f_foa_c = foa_encode_dir(self.listener_fwd) * (max(frev, Float32(0.15)) * f_scale)
+                var f_hoa_c = Array[Float32, HOA_CHANNELS](fill=Float32(0.0))
+                var f_hoa_g = max(frev, Float32(0.15)) * f_scale
+                if self.use_hoa_mode:
+                    f_hoa_c = hoa_encode_dir(self.listener_fwd)
                 if is_sp:
                     var wp = self.foley_bank.impact_voices[iv].world_pos
                     var hrtf = compute_woodworth_hrtf(
@@ -5030,7 +5088,10 @@ struct AudioRtEngine(Movable):
                     self.foley_imp_lpf_r[iv].set_params(hrtf.cutoff_r_hz, 0.707, self.sr_f)
                     var dvec = wp - self.listener_pos
                     var fdir = dvec if dvec.length_squared() > Float32(1.0e-6) else self.listener_fwd
-                    f_foa_c = foa_encode_dir(fdir) * (max(frev, hrtf.reverb_send) * Float32(0.5) * (f_gl + f_gr))
+                    f_hoa_g = max(frev, hrtf.reverb_send) * Float32(0.5) * (f_gl + f_gr)
+                    f_foa_c = foa_encode_dir(fdir) * f_hoa_g
+                    if self.use_hoa_mode:
+                        f_hoa_c = hoa_encode_dir(fdir)
                 for f in range(n_frames):
                     if not self.foley_bank.impact_voices[iv].active:
                         break
@@ -5056,8 +5117,14 @@ struct AudioRtEngine(Movable):
                         self.aux_send_r[fz_off + f] += fr * frev
                     self.foa_bus.add_frame(f, f_foa_c * foa_ms)
                     foa_has_signal = True
+                    if self.use_hoa_mode:
+                        var h_sig = foa_ms * f_hoa_g
+                        var hb = f * HOA_CHANNELS
+                        for hch in range(HOA_CHANNELS):
+                            self.hoa_bus.samples[hb + hch] += f_hoa_c[hch] * h_sig
+                        hoa_has_signal = True
 
-            # Per-voice continuous scrape/roll/splash foley (Woodworth ITD delay + BVH8 occlusion LPF + FOA bus)
+            # Per-voice continuous scrape/roll/splash foley (Woodworth ITD delay + BVH8 occlusion LPF + FOA/HOA bus)
             for cv in range(FOLEY_MAX_CONTINUOUS_VOICES):
                 if not self.foley_bank.cont_voices[cv].active:
                     continue
@@ -5067,6 +5134,10 @@ struct AudioRtEngine(Movable):
                 var f_dl = Float32(0.0)
                 var f_dr = Float32(0.0)
                 var f_foa_c = foa_encode_dir(self.listener_fwd) * (max(frev, Float32(0.15)) * f_scale)
+                var f_hoa_c = Array[Float32, HOA_CHANNELS](fill=Float32(0.0))
+                var f_hoa_g = max(frev, Float32(0.15)) * f_scale
+                if self.use_hoa_mode:
+                    f_hoa_c = hoa_encode_dir(self.listener_fwd)
                 if is_sp:
                     var wp = self.foley_bank.cont_voices[cv].world_pos
                     var hrtf = compute_woodworth_hrtf(
@@ -5091,7 +5162,10 @@ struct AudioRtEngine(Movable):
                     self.foley_cont_lpf_r[cv].set_params(hrtf.cutoff_r_hz, 0.707, self.sr_f)
                     var dvec = wp - self.listener_pos
                     var fdir = dvec if dvec.length_squared() > Float32(1.0e-6) else self.listener_fwd
-                    f_foa_c = foa_encode_dir(fdir) * (max(frev, hrtf.reverb_send) * Float32(0.5) * (f_gl + f_gr))
+                    f_hoa_g = max(frev, hrtf.reverb_send) * Float32(0.5) * (f_gl + f_gr)
+                    f_foa_c = foa_encode_dir(fdir) * f_hoa_g
+                    if self.use_hoa_mode:
+                        f_hoa_c = hoa_encode_dir(fdir)
                 for f in range(n_frames):
                     if not self.foley_bank.cont_voices[cv].active:
                         break
@@ -5117,8 +5191,14 @@ struct AudioRtEngine(Movable):
                         self.aux_send_r[fz_off + f] += fr * frev
                     self.foa_bus.add_frame(f, f_foa_c * foa_ms)
                     foa_has_signal = True
+                    if self.use_hoa_mode:
+                        var h_sig = foa_ms * f_hoa_g
+                        var hb = f * HOA_CHANNELS
+                        for hch in range(HOA_CHANNELS):
+                            self.hoa_bus.samples[hb + hch] += f_hoa_c[hch] * h_sig
+                        hoa_has_signal = True
 
-        # Mix zero-WAV FOA Biome Weather, Spatialized Vehicle Soundscapes & FOA Room Acoustics into BUS_AMBIENCE
+        # Mix zero-WAV FOA/HOA Biome Weather, Spatialized Vehicle Soundscapes & Room Acoustics into BUS_AMBIENCE
         var any_vehicle = False
         for vi in range(MAX_VEHICLE_AUDIO_SLOTS):
             if self.vehicle_active[vi]:
@@ -5130,6 +5210,16 @@ struct AudioRtEngine(Movable):
                 self.biome_gen.render_foa_frames(
                     self.biome_weather, self.foa_bus, n_frames, self.biome_gain
                 )
+                if self.use_hoa_mode:
+                    # Copy world-space 1st-order biome field into HOA channels 0..3 BEFORE single HoaRotator pass
+                    for f in range(n_frames):
+                        var fr = self.foa_bus.get_frame(f)
+                        var hb = f * HOA_CHANNELS
+                        self.hoa_bus.samples[hb + 0] += fr[0]
+                        self.hoa_bus.samples[hb + 1] += fr[1]
+                        self.hoa_bus.samples[hb + 2] += fr[2]
+                        self.hoa_bus.samples[hb + 3] += fr[3]
+                    hoa_has_signal = True
             if any_vehicle:
                 for vi in range(MAX_VEHICLE_AUDIO_SLOTS):
                     if not self.vehicle_active[vi]:
@@ -5141,74 +5231,104 @@ struct AudioRtEngine(Movable):
                     var dist = dvec.length()
                     var atten = Float32(3.5) / max(Float32(3.5), dist)
                     var dir_w = dvec if dist > Float32(1.0e-3) else self.listener_fwd
+                    var vgain = self.vehicle_gains[vi] * atten
                     self.foa_bus.encode_mono_frames(
                         self.vehicle_mono_buf,
                         n_frames,
                         dir_w,
-                        self.vehicle_gains[vi] * atten,
+                        vgain,
                     )
+                    if self.use_hoa_mode:
+                        self.hoa_bus.encode_mono_frames(
+                            self.vehicle_mono_buf,
+                            n_frames,
+                            dir_w,
+                            vgain,
+                        )
+                        hoa_has_signal = True
             foa_has_signal = True
 
-        if foa_has_signal or self.foa_convolver_enabled:
-            # Single head-orientation rotation (never double-rotated when decoding via HOA/HRIR!)
-            var rot = FoaRotator.from_basis(
-                self.listener_fwd, self.listener_right, self.listener_up
-            )
-            rot.rotate_bus_frames(self.foa_bus, n_frames)
-            # Amortized 4-channel FOA NUPOLA convolution (diffuse 3D tail, zero `ir[0]` spike)
-            if self.foa_convolver_enabled and n_frames <= MAX_QUANTUM_FRAMES:
-                for f in range(n_frames):
-                    var fr = self.foa_bus.get_frame(f)
-                    self.foa_in_w[f] = fr[0]
-                    self.foa_in_y[f] = fr[1]
-                    self.foa_in_z[f] = fr[2]
-                    self.foa_in_x[f] = fr[3]
-                self.foa_convolver.process_block(
-                    self.foa_in_w, self.foa_in_y, self.foa_in_z, self.foa_in_x,
-                    self.foa_wet_w, self.foa_wet_y, self.foa_wet_z, self.foa_wet_x,
+        if foa_has_signal or hoa_has_signal or self.foa_convolver_enabled:
+            if self.use_hoa_mode:
+                # True 3rd-order HOA: single world->listener rotation via HoaRotator.from_basis over all 16 channels
+                var hrot = HoaRotator.from_basis(
+                    self.listener_fwd, self.listener_right, self.listener_up
                 )
-                var fw = self.foa_convolver_wet
-                for f in range(n_frames):
-                    var wet_v = SIMD[DType.float32, 4](
-                        self.foa_wet_w[f] * fw,
-                        self.foa_wet_y[f] * fw,
-                        self.foa_wet_z[f] * fw,
-                        self.foa_wet_x[f] * fw,
+                hrot.rotate_bus_frames(self.hoa_bus, n_frames)
+                if self.foa_convolver_enabled and n_frames <= MAX_QUANTUM_FRAMES:
+                    for f in range(n_frames):
+                        var hb = f * HOA_CHANNELS
+                        self.foa_in_w[f] = self.hoa_bus.samples[hb + 0]
+                        self.foa_in_y[f] = self.hoa_bus.samples[hb + 1]
+                        self.foa_in_z[f] = self.hoa_bus.samples[hb + 2]
+                        self.foa_in_x[f] = self.hoa_bus.samples[hb + 3]
+                    self.foa_convolver.process_block(
+                        self.foa_in_w, self.foa_in_y, self.foa_in_z, self.foa_in_x,
+                        self.foa_wet_w, self.foa_wet_y, self.foa_wet_z, self.foa_wet_x,
                     )
-                    if foa_dry_has_signal:
-                        self.foa_bus.add_frame(f, wet_v)
-                    else:
-                        # Emitters/foley already rendered dry binaural direct path on BUS_SFX;
-                        # emit pure wet 3D FOA room tail on BUS_AMBIENCE without doubling dry sound.
-                        self.foa_bus.set_frame(f, wet_v)
-            if foa_dry_has_signal or self.foa_convolver_enabled:
-                var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
-                if self.foa_binaural and self.use_hrir_binaural:
-                    if self.use_hoa_mode:
-                        self.hoa_bus.clear_frames(n_frames)
-                        for f in range(n_frames):
-                            var fr = self.foa_bus.get_frame(f)
-                            var hb = f * 16
-                            self.hoa_bus.samples[hb + 0] = fr[0]
-                            self.hoa_bus.samples[hb + 1] = fr[1]
-                            self.hoa_bus.samples[hb + 2] = fr[2]
-                            self.hoa_bus.samples[hb + 3] = fr[3]
-                        # Already rotated in `self.foa_bus` above; decode directly (no double rotation!)
+                    var fw = self.foa_convolver_wet
+                    for f in range(n_frames):
+                        var hb = f * HOA_CHANNELS
+                        self.hoa_bus.samples[hb + 0] += self.foa_wet_w[f] * fw
+                        self.hoa_bus.samples[hb + 1] += self.foa_wet_y[f] * fw
+                        self.hoa_bus.samples[hb + 2] += self.foa_wet_z[f] * fw
+                        self.hoa_bus.samples[hb + 3] += self.foa_wet_x[f] * fw
+                if hoa_has_signal or foa_dry_has_signal or self.foa_convolver_enabled:
+                    var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
+                    if self.foa_binaural and self.use_hrir_binaural:
                         self.hrir_decoder.decode_hoa_binaural_frames(
                             self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
                         )
                     else:
+                        self.hoa_decoder.decode_dualband_stereo_frames(
+                            self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                        )
+            else:
+                # 1st-order FOA path: single head-orientation rotation
+                var rot = FoaRotator.from_basis(
+                    self.listener_fwd, self.listener_right, self.listener_up
+                )
+                rot.rotate_bus_frames(self.foa_bus, n_frames)
+                # Amortized 4-channel FOA NUPOLA convolution (diffuse 3D tail, zero `ir[0]` spike)
+                if self.foa_convolver_enabled and n_frames <= MAX_QUANTUM_FRAMES:
+                    for f in range(n_frames):
+                        var fr = self.foa_bus.get_frame(f)
+                        self.foa_in_w[f] = fr[0]
+                        self.foa_in_y[f] = fr[1]
+                        self.foa_in_z[f] = fr[2]
+                        self.foa_in_x[f] = fr[3]
+                    self.foa_convolver.process_block(
+                        self.foa_in_w, self.foa_in_y, self.foa_in_z, self.foa_in_x,
+                        self.foa_wet_w, self.foa_wet_y, self.foa_wet_z, self.foa_wet_x,
+                    )
+                    var fw = self.foa_convolver_wet
+                    for f in range(n_frames):
+                        var wet_v = SIMD[DType.float32, 4](
+                            self.foa_wet_w[f] * fw,
+                            self.foa_wet_y[f] * fw,
+                            self.foa_wet_z[f] * fw,
+                            self.foa_wet_x[f] * fw,
+                        )
+                        if foa_dry_has_signal:
+                            self.foa_bus.add_frame(f, wet_v)
+                        else:
+                            # Emitters/foley already rendered dry binaural direct path on BUS_SFX;
+                            # emit pure wet 3D FOA room tail on BUS_AMBIENCE without doubling dry sound.
+                            self.foa_bus.set_frame(f, wet_v)
+                if foa_dry_has_signal or self.foa_convolver_enabled:
+                    var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
+                    if self.foa_binaural and self.use_hrir_binaural:
                         self.hrir_decoder.decode_foa_binaural_frames(
                             self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
                         )
-                elif self.foa_binaural:
-                    self.foa_decoder.decode_binaural_frames(
-                        self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
-                    )
-                else:
-                    self.foa_decoder.decode_stereo_frames(
-                        self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
-                    )
+                    elif self.foa_binaural:
+                        self.foa_decoder.decode_binaural_frames(
+                            self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                        )
+                    else:
+                        self.foa_decoder.decode_stereo_frames(
+                            self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                        )
 
         # Advance equal-power MixSnapshot bus transition (cos/sin curve)
         if self.snap_active:
@@ -5953,7 +6073,10 @@ struct AudioRtEngine(Movable):
                     self.alsa_poll_buf[5] = 0
                     self.alsa_poll_buf[6] = 0
                     self.alsa_poll_buf[7] = 0
-                    _ = external_call["poll", Int32](self.alsa_poll_buf.unsafe_ptr(), UInt64(1), Int32(10))
+                    comptime if CompilationTarget.is_linux():
+                        _ = external_call["poll", Int32](self.alsa_poll_buf.unsafe_ptr(), UInt64(1), Int32(10))
+                    else:
+                        os_sleep_ms(2)
                 else:
                     self._drop_backend()
             elif self.backend == AUDIO_BACKEND_WASAPI:
@@ -6767,7 +6890,11 @@ struct AudioServer(Resource, Movable):
             if retained:
                 info.archive_fd = retained.value()
             else:
-                var fd = Int(external_call["fcntl", Int32](Int32(info.archive_fd), Int32(1030), Int32(0)))
+                var fd = -1
+                comptime if CompilationTarget.is_linux():
+                    fd = Int(external_call["fcntl", Int32](Int32(info.archive_fd), Int32(1030), Int32(0)))
+                elif CompilationTarget.is_macos():
+                    fd = Int(external_call["fcntl", Int32](Int32(info.archive_fd), Int32(67), Int32(0)))
                 if fd < 0:
                     return -1
                 info.archive_fd = fd
@@ -6970,8 +7097,13 @@ struct AudioServer(Resource, Movable):
         var prog = run_program(code)
         if len(prog.errors) > 0:
             return
+        # Preload query-horizon disk `Clip`s off-thread so the RT crossfade never performs disk I/O
+        var preloaded = SampleBank()
+        for ti in range(len(prog.tracks)):
+            var evs = prog.pat.query_node(prog.tracks[ti].root, Frac(0, 1), Frac.of(4))
+            preloaded.preload_events(evs)
         var boxed = _heap_box_alloc[_StemTransitionPayload](
-            _StemTransitionPayload(prog^, crossfade_cycles)
+            _StemTransitionPayload(prog^, preloaded^, crossfade_cycles)
         )
         var cmd = AudioCmd()
         cmd.kind = CMD_TRANSITION_STEM

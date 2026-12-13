@@ -461,6 +461,24 @@ def _fmt_f2(v: Float32) -> String:
     return s
 
 
+def _fmt_f3(v: Float32) -> String:
+    var s = String("")
+    var x = v
+    if x < Float32(0.0):
+        s = "-"
+        x = -x
+    var scaled = Int(x * Float32(1000.0) + Float32(0.5))
+    var whole = scaled // 1000
+    var frac = scaled % 1000
+    s += String(whole) + "."
+    if frac < 100:
+        s += "0"
+    if frac < 10:
+        s += "0"
+    s += String(frac)
+    return s
+
+
 struct ModalMaterialRecipe(Copyable, Movable):
     """`<1 KB` zero-WAV procedural modal + DDSP foley recipe compatible with `foley.mojo` & `wasm_worklet.mojo`."""
 
@@ -521,7 +539,9 @@ struct ModalMaterialRecipe(Copyable, Movable):
             if i > 0:
                 s += ","
             s += _fmt_f2(self.noise_bands[i])
-        s += '],"sc":' + _fmt_f2(self.scrape_center_hz)
+        s += '],"na":' + _fmt_f3(self.noise_attack_sec)
+        s += ',"nd":' + _fmt_f3(self.noise_decay_sec)
+        s += ',"sc":' + _fmt_f2(self.scrape_center_hz)
         s += ',"sq":' + _fmt_f2(self.scrape_q)
         s += ',"sr":' + _fmt_f2(self.scrape_roughness)
         s += ',"sg":' + _fmt_f2(self.scrape_gain) + "}"
@@ -546,6 +566,12 @@ struct ModalMaterialRecipe(Copyable, Movable):
         var h_n = doc.object_get(doc.root, "h")
         if h_n >= 0:
             out.hardness = Float32(doc.number(h_n, 0.75))
+        var na_n = doc.object_get(doc.root, "na")
+        if na_n >= 0:
+            out.noise_attack_sec = Float32(doc.number(na_n, 0.005))
+        var nd_n = doc.object_get(doc.root, "nd")
+        if nd_n >= 0:
+            out.noise_decay_sec = Float32(doc.number(nd_n, 0.08))
         var sc_n = doc.object_get(doc.root, "sc")
         if sc_n >= 0:
             out.scrape_center_hz = Float32(doc.number(sc_n, 2200.0))

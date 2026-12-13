@@ -1,6 +1,6 @@
 // A sketch can share one listener with the viewer camera and place sources in world metres.
 function createFlintSpatialAudio() {
-  let ctx, muted=false, master, portalFilter;
+  let ctx, muted=false, master, portalFilter, convolver, reverbWetGain;
   const BUS_NAMES = ["master", "sfx", "music", "voice", "ambient", "ui"];
   const buses = {};
   const busState = {
@@ -14,6 +14,7 @@ function createFlintSpatialAudio() {
   let portalOpenness = 1.0;
   let roomRt60Sec = 0.8;
   let roomWetMix = 0.2;
+  let builtRt60Sec = -1;
   const samples=new Map(), recorded=new Map();
   let scheduled=false;
   function resolveBusName(bus) {
@@ -32,6 +33,43 @@ function createFlintSpatialAudio() {
     if (!portalFilter || !ctx) return;
     const hz = 450 + Math.pow(Math.max(0, Math.min(1, portalOpenness)), 1.6) * 19550;
     portalFilter.frequency.setTargetAtTime(hz, ctx.currentTime, 0.025);
+  }
+  function buildExponentialReverbIr(audioCtx, rt60Sec) {
+    const sr = audioCtx.sampleRate || 48000;
+    const dur = Math.max(0.1, Math.min(6.0, rt60Sec));
+    const len = Math.max(64, Math.ceil(sr * dur));
+    const buf = audioCtx.createBuffer(2, len, sr);
+    const decayRate = 6.907755278982137 / dur; // ln(1000) / RT60 -> -60 dB at rt60Sec
+    const preDelay = Math.min(len - 1, Math.floor(sr * 0.012));
+    const attack = Math.max(1, Math.floor(sr * 0.005));
+    for (let ch = 0; ch < 2; ch++) {
+      const data = buf.getChannelData(ch);
+      let seed = (ch === 0 ? 0x12345678 : 0x9E3779B9) >>> 0;
+      let lp = 0.0;
+      for (let i = 0; i < len; i++) {
+        if (i < preDelay) {
+          data[i] = 0.0;
+          continue;
+        }
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const white = (seed / 2147483648.0) - 1.0;
+        const t = (i - preDelay) / sr;
+        const env = Math.min(1.0, (i - preDelay) / attack) * Math.exp(-decayRate * t);
+        // Gentle air-absorption lowpass darkening as tail decays
+        const alpha = Math.max(0.15, 0.85 - 0.55 * Math.min(1.0, t / dur));
+        lp += alpha * (white - lp);
+        data[i] = lp * env * 0.35;
+      }
+    }
+    return buf;
+  }
+  function applyRoomReverbState(forceIr = false) {
+    if (!ctx || !convolver || !reverbWetGain) return;
+    if (forceIr || Math.abs(builtRt60Sec - roomRt60Sec) > 0.01) {
+      convolver.buffer = buildExponentialReverbIr(ctx, roomRt60Sec);
+      builtRt60Sec = roomRt60Sec;
+    }
+    reverbWetGain.gain.setTargetAtTime(Math.max(0, Math.min(1.0, roomWetMix)), ctx.currentTime, 0.03);
   }
   function decodeSamples() {
     if(scheduled)return;
@@ -61,6 +99,9 @@ function createFlintSpatialAudio() {
         master=ctx.createGain();master.gain.value=busState.master.muted?0:busState.master.gain;
         portalFilter=ctx.createBiquadFilter();portalFilter.type="lowpass";portalFilter.Q.value=0.707;
         portalFilter.connect(master);master.connect(ctx.destination);
+        convolver=ctx.createConvolver();convolver.normalize=true;
+        reverbWetGain=ctx.createGain();reverbWetGain.gain.value=roomWetMix;
+        portalFilter.connect(convolver);convolver.connect(reverbWetGain);reverbWetGain.connect(master);
         buses.master = master;
         for (const name of BUS_NAMES) {
           if (name === "master") continue;
@@ -70,6 +111,7 @@ function createFlintSpatialAudio() {
           buses[name] = g;
         }
         applyPortalState();
+        applyRoomReverbState(true);
       }
       decodeSamples();
       ctx.resume().then(()=>{if(camera)listener(...camera)}).catch(()=>{});
@@ -88,6 +130,7 @@ function createFlintSpatialAudio() {
   function setRoomRt60(rt60Sec=0.8, wet=0.2) {
     roomRt60Sec = Math.max(0.08, Math.min(6.0, Number(rt60Sec)));
     roomWetMix = Math.max(0, Math.min(1.0, Number(wet)));
+    applyRoomReverbState(false);
   }
   function emitter(x,y,z,bus="sfx") {
     if(!ctx||muted||document.hidden)return;
