@@ -43,7 +43,7 @@ from flint.anim.mm_springs import (
     mm_simple_spring_scalar, mm_simple_spring_quat, mm_spring_character_update, mm_damp_adjustment_vec,
     mm_damp_adjustment_quat,
 )
-from flint.anim.mm_database import MmDatabase, MM_BIG
+from flint.anim.mm_database import MmDatabase, MmSearchScratch, MM_BIG
 from flint.anim.lmm import LmmNetworks
 
 comptime _RAD2DEG: Float32 = 57.29577951308232
@@ -274,6 +274,7 @@ struct MmController(Copyable, Movable):
     var features_proj: List[Float32]
     var latent_proj: List[Float32]
     var query: List[Float32]
+    var search_scratch: MmSearchScratch
     var searches: Int
     var transitions: Int
     var last_cost: Float32
@@ -317,6 +318,7 @@ struct MmController(Copyable, Movable):
         self.features_proj = List[Float32](length=db.nfeatures, fill=0)
         self.latent_proj = List[Float32]()
         self.query = List[Float32](length=db.nfeatures, fill=0)
+        self.search_scratch = MmSearchScratch(db.nfeatures)
         self.searches = 0
         self.transitions = 0
         self.last_cost = 0
@@ -396,24 +398,28 @@ struct MmController(Copyable, Movable):
         var step = Float32(20.0) / Float32(60.0)
         var sp = self._speeds()
         self.traj_desired_rot[0] = self.desired_rotation
-        for i in range(1, 4):
-            self.traj_desired_rot[i] = self._desired_rotation(self.traj_desired_rot[i - 1], inp, self.traj_desired_vel[i])
-        for i in range(4):
-            self.traj_rot[i] = self.sim_rotation
-            self.traj_ang[i] = self.sim_angular_velocity
-        for i in range(1, 4):
-            mm_simple_spring_quat(self.traj_rot[i], self.traj_ang[i], self.traj_desired_rot[i], self.cfg.rotation_halflife, Float32(i) * step)
         self.traj_desired_vel[0] = self.desired_velocity
-        for i in range(1, 4):
-            self.traj_desired_vel[i] = self._desired_velocity(inp.move, inp.camera_azimuth, self.traj_rot[i], sp[0], sp[1], sp[2])
+        self.traj_rot[0] = self.sim_rotation
+        self.traj_ang[0] = self.sim_angular_velocity
         self.traj_pos[0] = self.sim_position
         self.traj_vel[0] = self.sim_velocity
         self.traj_acc[0] = self.sim_acceleration
         for i in range(1, 4):
+            # Evaluate fresh desired velocity from predicted heading BEFORE computing desired rotation (no 1-tick stale read)
+            var dv_est = self._desired_velocity(inp.move, inp.camera_azimuth, self.traj_rot[i - 1], sp[0], sp[1], sp[2])
+            self.traj_desired_rot[i] = self._desired_rotation(self.traj_desired_rot[i - 1], inp, dv_est)
+            self.traj_rot[i] = self.sim_rotation
+            self.traj_ang[i] = self.sim_angular_velocity
+            mm_simple_spring_quat(
+                self.traj_rot[i], self.traj_ang[i], self.traj_desired_rot[i], self.cfg.rotation_halflife, Float32(i) * step
+            )
+            self.traj_desired_vel[i] = self._desired_velocity(inp.move, inp.camera_azimuth, self.traj_rot[i], sp[0], sp[1], sp[2])
             self.traj_pos[i] = self.traj_pos[i - 1]
             self.traj_vel[i] = self.traj_vel[i - 1]
             self.traj_acc[i] = self.traj_acc[i - 1]
-            mm_spring_character_update(self.traj_pos[i], self.traj_vel[i], self.traj_acc[i], self.traj_desired_vel[i], self.cfg.velocity_halflife, step)
+            mm_spring_character_update(
+                self.traj_pos[i], self.traj_vel[i], self.traj_acc[i], self.traj_desired_vel[i], self.cfg.velocity_halflife, step
+            )
 
     def _build_query(mut self):
         var nf = self.db.nfeatures
@@ -472,9 +478,9 @@ struct MmController(Copyable, Movable):
         var end_of_anim = self.db.trajectory_index_clamp(self.frame_index, 1) == self.frame_index
         if force or self.search_timer <= 0 or end_of_anim:
             self.searches += 1
-            var qn = self.db.normalize_query(self.query)
+            self.db.normalize_query_into(self.query, self.search_scratch)
             if self.lmm_enabled and len(self.nets) > 0:
-                var res = self.nets[0].project(self.features_proj, self.latent_proj, qn, self.features_curr, self.cfg.transition_cost)
+                var res = self.nets[0].project(self.features_proj, self.latent_proj, self.search_scratch.q_norm, self.features_curr, self.cfg.transition_cost)
                 self.last_cost = res[1]
                 if res[0]:
                     var root_p = self.curr.pos[0]
@@ -490,8 +496,8 @@ struct MmController(Copyable, Movable):
                     self.just_transitioned = True
             else:
                 var curr_idx = -1 if end_of_anim else self.frame_index
-                var res = self.db.search_unified(
-                    qn,
+                var res = self.db.search_unified_scratch(
+                    self.search_scratch,
                     query_stance=-1,
                     cont_idx=-1,
                     continuing_bias=Float32(0.0),

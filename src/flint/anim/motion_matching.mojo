@@ -21,8 +21,8 @@ from flint.assets.model import NativeModel
 from flint.anim.animator import Animator
 from flint.anim.inertialize import spring_damper_exact_f32, spring_damper_exact_vec3
 from flint.anim.mm_controller import MmController, MmInput
-from flint.anim.mm_database import MmDatabase, MM_FPS, mm_fk_velocity
-from flint.anim.mm_springs import mm_quat_inv_mul_vec, mm_quat_yaw
+from flint.anim.mm_database import MmDatabase, MmSearchScratch, MM_FPS, mm_fk_velocity
+from flint.anim.mm_springs import mm_quat_inv_mul_vec, mm_quat_yaw, mm_yaw_quat
 from flint.anim.pose import Pose, SkeletonInstance, sample_pose, det_quat_to_scaled_angle
 from flint.ecs.world import Component, STORAGE_TABLE, comp_hash64
 from flint.physics.character import CharacterController
@@ -487,17 +487,17 @@ struct MotionDatabase(Copyable, Movable):
         continuing_bias: Float32 = 0.08,
         exclude_window: Float32 = 0.12,
     ) -> Tuple[Int, Float32]:
-        """Delegates query evaluation directly to the embedded unified `MmDatabase` AABB index."""
+        """Delegates query evaluation directly to the embedded unified `MmDatabase` AABB index
+        using stack-allocated zero-heap-alloc query normalization."""
         if not self.is_finalized or self.mm_db.nframes == 0:
             return (-1, Float32(1.0e30))
         var q_norm = Array[Float32, MM_DIM](fill=0.0)
         self._normalize_query(query, q_norm)
-        var q_list = List[Float32](capacity=MM_DIM)
-        for d in range(MM_DIM):
-            q_list.append(q_norm[d])
+        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
         var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
-        return self.mm_db.search_unified(
-            q_list,
+        return self.mm_db.search_unified_ptr(
+            q_ptr,
+            MM_DIM,
             query.stance_tag,
             cont_idx,
             continuing_bias,
@@ -513,6 +513,14 @@ struct MotionDatabase(Copyable, Movable):
         _extract_raw_channels(query, raw)
         for d in range(MM_DIM):
             q_norm[d] = (raw[d] - self.means[d]) * self.scales[d]
+
+    def normalize_query_into(self, query: MotionFeature, mut scratch: MmSearchScratch):
+        """Zero-allocation 33-channel query normalization into a reusable `MmSearchScratch`."""
+        scratch.ensure(MM_DIM)
+        var raw = Array[Float32, MM_DIM](fill=0.0)
+        _extract_raw_channels(query, raw)
+        for d in range(MM_DIM):
+            scratch.q_norm[d] = (raw[d] - self.means[d]) * self.scales[d]
 
     def _normalize_query_list(self, query: MotionFeature) -> List[Float32]:
         var q_norm = Array[Float32, MM_DIM](fill=0.0)
@@ -554,20 +562,25 @@ struct MotionDatabase(Copyable, Movable):
         """Returns how many 64-frame chunks unified `MmDatabase` AABB branch-and-bound prunes."""
         if not self.is_finalized or self.mm_db.lr_chunk_count() <= 1:
             return 0
-        var q_list = self._normalize_query_list(query)
-        return self.mm_db.count_pruned_lr_chunks(q_list, query.stance_tag, self.stance_mismatch_cost)
+        var q_norm = Array[Float32, MM_DIM](fill=0.0)
+        self._normalize_query(query, q_norm)
+        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+        return self.mm_db.count_pruned_lr_chunks_ptr(q_ptr, MM_DIM, query.stance_tag, self.stance_mismatch_cost)
 
     def find_best_match(self, query: MotionFeature) -> Tuple[Int, Float32, Float32]:
-        """Finds closest feature match via unified SIMD8 `MmDatabase.search_unified`.
+        """Finds closest feature match via zero-alloc unified SIMD8 `MmDatabase.search_unified_ptr`.
         Returns `(clip_index, time_seconds, cost)`."""
         var n = len(self.frames)
         if n == 0:
             return (-1, Float32(0.0), Float32(1.0e30))
 
         if self.is_finalized and self.mm_db.nframes == n:
-            var q_list = self._normalize_query_list(query)
-            var res = self.mm_db.search_unified(
-                q_list,
+            var q_norm = Array[Float32, MM_DIM](fill=0.0)
+            self._normalize_query(query, q_norm)
+            var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+            var res = self.mm_db.search_unified_ptr(
+                q_ptr,
+                MM_DIM,
                 query_stance=query.stance_tag,
                 cont_idx=-1,
                 continuing_bias=Float32(0.0),
@@ -651,9 +664,12 @@ struct MotionDatabase(Copyable, Movable):
         var cont_idx = self.continuation_frame(cur_clip, cur_time, exclude_window)
 
         if self.is_finalized and self.mm_db.nframes == n:
-            var q_list = self._normalize_query_list(query)
-            var res = self.mm_db.search_unified(
-                q_list,
+            var q_norm = Array[Float32, MM_DIM](fill=0.0)
+            self._normalize_query(query, q_norm)
+            var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](Pointer(to=q_norm[0]))
+            var res = self.mm_db.search_unified_ptr(
+                q_ptr,
+                MM_DIM,
                 query_stance=query.stance_tag,
                 cont_idx=cont_idx,
                 continuing_bias=continuing_bias,
@@ -1056,13 +1072,17 @@ struct MotionMatchingController(Copyable, Movable):
         if self._has_prev_pose:
             var vh_w = (p_hip - self._prev_hip_pos) * inv_dt
             var vh_local = Vec3(vh_w.x * cy + vh_w.z * sy, vh_w.y, -vh_w.x * sy + vh_w.z * cy)
+            # Never double-count root-motion velocity with controller velocity: use measured
+            # skeleton hip velocity when the skeleton moves horizontally, else controller velocity.
+            var has_skel_xz = vh_local.x * vh_local.x + vh_local.z * vh_local.z > Float32(1.0e-4)
             out_feature.hip_vel = Vec3(
-                ctrl_vel_local.x + vh_local.x,
+                vh_local.x if has_skel_xz else ctrl_vel_local.x,
                 vh_local.y if abs(vh_local.y) > Float32(1.0e-4) else ctrl_vel_local.y,
-                ctrl_vel_local.z + vh_local.z,
+                vh_local.z if has_skel_xz else ctrl_vel_local.z,
             )
             var dyaw = _wrap_signed_angle(yaw - self._prev_hip_yaw) * inv_dt
-            out_feature.ang_vel = Vec3(Float32(0.0), self.current_ang_vel_y + dyaw, Float32(0.0))
+            var eff_ang_y = dyaw if abs(dyaw) > Float32(1.0e-4) else self.current_ang_vel_y
+            out_feature.ang_vel = Vec3(Float32(0.0), eff_ang_y, Float32(0.0))
         else:
             out_feature.hip_vel = ctrl_vel_local
             out_feature.ang_vel = Vec3(Float32(0.0), self.current_ang_vel_y, Float32(0.0))
@@ -1471,6 +1491,15 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         skel.ensure_topology(model)
         var nb = mc.out.count()
         var n_map = len(self.lmm_bone_to_node)
+        if nb > 0:
+            var root_node = self.lmm_bone_to_node[0] if n_map > 0 else 0
+            if root_node >= 0 and root_node < skel.pose.count():
+                var root_yaw = mm_yaw_quat(mm_quat_yaw(mc.out.rot[0]))
+                # Preserve inertialized/smoothed root residual tilt & offset relative to world root
+                skel.pose.t[root_node] = root_rot_world.normalized().conjugate().rotate(
+                    mc.out.pos[0] - root_pos_world
+                )
+                skel.pose.r[root_node] = root_yaw.conjugate().multiply(mc.out.rot[0]).normalized()
         for bi in range(1, nb):
             var node_i = self.lmm_bone_to_node[bi] if bi < n_map else bi
             if node_i >= 0 and node_i < skel.pose.count():
@@ -1601,14 +1630,22 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
             self.lmm_controllers[0].update_kcc(inp, kcc, dt)
         else:
             self.lmm_controllers[0].update(inp, dt)
-        var sim_p = self.lmm_controllers[0].sim_position
-        var sim_r = self.lmm_controllers[0].sim_rotation
-        var eff_root_p = sim_p if (self.clamp_to_kcc and kcc_addr != 0) else out_root_pos
-        var eff_root_r = sim_r if (self.clamp_to_kcc and kcc_addr != 0) else out_root_rot
+        var out_p = (
+            self.lmm_controllers[0].out.pos[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_position
+        )
+        var out_r = (
+            self.lmm_controllers[0].out.rot[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_rotation
+        )
+        var eff_root_p = out_p if (self.clamp_to_kcc and kcc_addr != 0) else out_root_pos
+        var eff_root_r = out_r if (self.clamp_to_kcc and kcc_addr != 0) else out_root_rot
         self._apply_mm_pose_and_contacts(
             skel, model, dt, stride_vel, eff_root_p, eff_root_r, phys_addr, ignore_body_id
         )
-        return (True, sim_p, sim_r)
+        return (True, out_p, out_r)
 
     def step_mm_controller_kcc(
         mut self,
@@ -1620,17 +1657,26 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         ignore_body_id: Int = -1,
     ) -> Tuple[Bool, Vec3, Quat]:
         """Standalone KCC-coupled step invoking `MmController.update_kcc(inp, kcc, physics, dt)` directly,
-        plus world-space terrain-raycast foot locking and spatial stride warping."""
+        plus smoothed `mc.out.pos[0]`/`rot[0]` root application, world-space terrain-raycast foot locking,
+        and spatial stride warping."""
         if len(self.lmm_controllers) == 0:
             return (False, Vec3(), Quat.identity())
         var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
         self.lmm_controllers[0].update_kcc(inp, kcc, physics, dt)
-        var sim_p = self.lmm_controllers[0].sim_position
-        var sim_r = self.lmm_controllers[0].sim_rotation
+        var out_p = (
+            self.lmm_controllers[0].out.pos[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_position
+        )
+        var out_r = (
+            self.lmm_controllers[0].out.rot[0]
+            if self.lmm_controllers[0].out.count() > 0
+            else self.lmm_controllers[0].sim_rotation
+        )
         var eff_vel = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
         if eff_vel.length_squared() <= Float32(1.0e-4):
             eff_vel = self.desired_vel_world
         self._apply_mm_pose_and_contacts(
-            skel, model, dt, eff_vel, sim_p, sim_r, Int(Pointer(to=physics)), ignore_body_id
+            skel, model, dt, eff_vel, out_p, out_r, Int(Pointer(to=physics)), ignore_body_id
         )
-        return (True, sim_p, sim_r)
+        return (True, out_p, out_r)

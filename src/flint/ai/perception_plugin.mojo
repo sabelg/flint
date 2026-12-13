@@ -71,11 +71,15 @@ struct PerceptionResource(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.ai.PerceptionResource")
     var system: PerceptionSystem
     var entity_to_perceiver: Dict[UInt64, Int]
+    var ecs_stimuli: Dict[UInt64, Bool]
+    var reaped_entities: Int
     var fallback_world: PhysicsWorld
 
     def __init__(out self):
         self.system = PerceptionSystem()
         self.entity_to_perceiver = Dict[UInt64, Int]()
+        self.ecs_stimuli = Dict[UInt64, Bool]()
+        self.reaped_entities = 0
         self.fallback_world = PhysicsWorld()
 
     def report_noise(mut self, pos: Vec3, radius: Float32, source: UInt64 = 0, team: Int = -1, ttl: Float32 = 0.0):
@@ -120,6 +124,53 @@ def _sys_ai_perception(
         var raw = ft_opt.value()[unsafe_offset=0].delta_seconds
         dt = max(Float32(0.0), raw) if isfinite(raw) else Float32(0.0)
 
+    # 0. Reap despawned (or component-stripped) ECS stimuli & perceivers
+    var dead_stim = List[UInt64]()
+    for k in st.ecs_stimuli.keys():
+        var ent = Entity.from_bits(k)
+        if not world.is_alive(ent) or not world.has[StimulusComponent](ent):
+            dead_stim.append(k)
+    for di in range(len(dead_stim)):
+        var bits = dead_stim[di]
+        st.system.unregister_stimulus(bits)
+        try:
+            _ = st.ecs_stimuli.pop(bits)
+        except:
+            pass
+        st.reaped_entities += 1
+
+    var dead_perc = List[UInt64]()
+    for k in st.entity_to_perceiver.keys():
+        var ent = Entity.from_bits(k)
+        if not world.is_alive(ent) or not world.has[PerceiverComponent](ent):
+            dead_perc.append(k)
+    for di in range(len(dead_perc)):
+        var bits = dead_perc[di]
+        var idx_opt = st.entity_to_perceiver.get(bits)
+        if idx_opt:
+            var idx = idx_opt.value()
+            if idx >= 0 and idx < len(st.system.perceivers):
+                var last = len(st.system.perceivers) - 1
+                if idx != last:
+                    var moved_bits = st.system.perceivers[last].entity
+                    st.system.perceivers[idx] = st.system.perceivers[last].copy()
+                    st.entity_to_perceiver[moved_bits] = idx
+                    var moved_ent = Entity.from_bits(moved_bits)
+                    if world.is_alive(moved_ent):
+                        var mpc = world.get_ptr_mut[PerceiverComponent](moved_ent)
+                        if mpc:
+                            mpc.value()[unsafe_offset=0].perceiver_index = idx
+                _ = st.system.perceivers.pop()
+        try:
+            _ = st.entity_to_perceiver.pop(bits)
+        except:
+            pass
+        st.reaped_entities += 1
+    if len(st.system.perceivers) > 0:
+        st.system.perceiver_cursor = st.system.perceiver_cursor % len(st.system.perceivers)
+    else:
+        st.system.perceiver_cursor = 0
+
     # Stimuli
     var s_ents = world.query_entities(world.bit_for[StimulusComponent]())
     for i in range(len(s_ents)):
@@ -131,8 +182,10 @@ def _sys_ai_perception(
         var pose = _pose_of(world, e)
         if not pose[0]:
             continue
-        var si = st.system.register_stimulus(e.to_bits(), pose[1] + Vec3(0.0, sc.height, 0.0), sc.team, sc.body_id)
+        var e_bits = e.to_bits()
+        var si = st.system.register_stimulus(e_bits, pose[1] + Vec3(0.0, sc.height, 0.0), sc.team, sc.body_id)
         st.system.set_stimulus_active(si, sc.active)
+        st.ecs_stimuli[e_bits] = True
 
     # Perceivers
     var p_ents = world.query_entities(world.bit_for[PerceiverComponent]())

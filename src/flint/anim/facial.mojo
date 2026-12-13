@@ -261,6 +261,43 @@ def _accumulate_viseme_to_arkit(
         out_weights[ARKIT_MOUTH_PUCKER] = max(out_weights[ARKIT_MOUTH_PUCKER], s * Float32(0.92))
 
 
+struct A2fQueuedFrame(Copyable, Movable):
+    """Single queued Audio2Face output frame for smooth sub-frame playback."""
+    var arkit52: List[Float32]
+    var tongue: List[Float32]
+    var jaw_mat: List[Float32]
+    var eyes_deg: List[Float32]
+    var blend: Float32
+
+    def __init__(out self):
+        self.arkit52 = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+        self.tongue = List[Float32]()
+        self.jaw_mat = List[Float32]()
+        self.eyes_deg = List[Float32]()
+        self.blend = Float32(1.0)
+
+    def __init__(
+        out self,
+        var arkit52: List[Float32],
+        var tongue: List[Float32],
+        var jaw_mat: List[Float32],
+        var eyes_deg: List[Float32],
+        blend: Float32 = Float32(1.0),
+    ):
+        self.arkit52 = arkit52^
+        self.tongue = tongue^
+        self.jaw_mat = jaw_mat^
+        self.eyes_deg = eyes_deg^
+        self.blend = _f_clamp01(blend)
+
+    def __init__(out self, *, copy: Self):
+        self.arkit52 = copy.arkit52.copy()
+        self.tongue = copy.tongue.copy()
+        self.jaw_mat = copy.jaw_mat.copy()
+        self.eyes_deg = copy.eyes_deg.copy()
+        self.blend = copy.blend
+
+
 struct FacialRigComponent(SerializableComponent):
     """ARKit-52 coarticulated facial blendshape + hybrid jaw/eye bone controller with
     15-viseme spectral/PCM audio lip-sync, lookahead coarticulation, expression-conflict
@@ -304,6 +341,12 @@ struct FacialRigComponent(SerializableComponent):
     var a2f_has_eye_angles: Bool
     var a2f_right_eye_deg: Vec3
     var a2f_left_eye_deg: Vec3
+    # Audio2Face intermediate-frame FIFO queue & sub-frame cursor
+    var a2f_queue: List[A2fQueuedFrame]
+    var a2f_queue_head: Int
+    var clip_time_sec: Float32
+    var a2f_clip_fps: Float32
+    var a2f_frames_stepped: Int
 
     def __init__(out self):
         self.weights = Array[Float32, ARKIT_BLENDSHAPE_COUNT](fill=Float32(0.0))
@@ -337,6 +380,11 @@ struct FacialRigComponent(SerializableComponent):
         self.a2f_has_eye_angles = False
         self.a2f_right_eye_deg = Vec3()
         self.a2f_left_eye_deg = Vec3()
+        self.a2f_queue = List[A2fQueuedFrame]()
+        self.a2f_queue_head = 0
+        self.clip_time_sec = Float32(0.0)
+        self.a2f_clip_fps = Float32(30.0)
+        self.a2f_frames_stepped = 0
 
     def __init__(out self, *, copy: Self):
         self.weights = copy.weights.copy()
@@ -370,6 +418,11 @@ struct FacialRigComponent(SerializableComponent):
         self.a2f_has_eye_angles = copy.a2f_has_eye_angles
         self.a2f_right_eye_deg = copy.a2f_right_eye_deg
         self.a2f_left_eye_deg = copy.a2f_left_eye_deg
+        self.a2f_queue = copy.a2f_queue.copy()
+        self.a2f_queue_head = copy.a2f_queue_head
+        self.clip_time_sec = copy.clip_time_sec
+        self.a2f_clip_fps = copy.a2f_clip_fps
+        self.a2f_frames_stepped = copy.a2f_frames_stepped
 
     def write_bin(self, mut out: BlobWriter):
         out.integer(self.active_viseme)
@@ -825,6 +878,133 @@ struct FacialRigComponent(SerializableComponent):
                 eyes_deg.append(clip.eyes[frame_idx * 6 + k])
 
         self.apply_a2f_frame(arkit52, blend, tongue, jaw_mat, eyes_deg)
+
+    def queued_a2f_frames(self) -> Int:
+        return max(0, len(self.a2f_queue) - self.a2f_queue_head)
+
+    def clear_a2f_queue(mut self):
+        self.a2f_queue.clear()
+        self.a2f_queue_head = 0
+        self.clip_time_sec = Float32(0.0)
+
+    def enqueue_a2f_clip(
+        mut self,
+        clip: A2fClip,
+        skin_to_arkit: List[Int] = List[Int](),
+        blend: Float32 = Float32(1.0),
+    ) -> Int:
+        """Queues ALL frames `0 .. clip.frames - 1` from an `A2fClip` for smooth sub-frame
+        stepping by `step_a2f_queue(dt)` instead of discarding intermediate frames."""
+        if clip.frames <= 0:
+            return 0
+        if clip.fps > 0:
+            self.a2f_clip_fps = Float32(clip.fps)
+        var ns = len(clip.skin_names)
+        if ns == 0:
+            ns = len(clip.skin) // clip.frames
+        var local_map = List[Int]()
+        if len(skin_to_arkit) >= ns and ns > 0:
+            local_map = skin_to_arkit.copy()
+        elif len(clip.skin_names) == ns and ns > 0:
+            local_map = _build_a2f_skin_map(clip.skin_names)
+        var nt = len(clip.tongue_names)
+        if nt == 0 and len(clip.tongue) >= clip.frames:
+            nt = len(clip.tongue) // clip.frames
+
+        for fi in range(clip.frames):
+            var arkit52 = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+            var skin_base = fi * ns
+            if len(local_map) >= ns and ns > 0:
+                for j in range(ns):
+                    var ch = local_map[j]
+                    if ch >= 0 and ch < ARKIT_BLENDSHAPE_COUNT and skin_base + j < len(clip.skin):
+                        arkit52[ch] = clip.skin[skin_base + j]
+            else:
+                var n_copy = min(ARKIT_BLENDSHAPE_COUNT, ns)
+                for j in range(n_copy):
+                    if skin_base + j < len(clip.skin):
+                        arkit52[j] = clip.skin[skin_base + j]
+            var tongue = List[Float32]()
+            if nt > 0 and (fi + 1) * nt <= len(clip.tongue):
+                for ti in range(nt):
+                    tongue.append(clip.tongue[fi * nt + ti])
+            var jaw_mat = List[Float32]()
+            if (fi + 1) * 16 <= len(clip.jaw):
+                for k in range(16):
+                    jaw_mat.append(clip.jaw[fi * 16 + k])
+            var eyes_deg = List[Float32]()
+            if (fi + 1) * 6 <= len(clip.eyes):
+                for k in range(6):
+                    eyes_deg.append(clip.eyes[fi * 6 + k])
+            self.a2f_queue.append(A2fQueuedFrame(arkit52^, tongue^, jaw_mat^, eyes_deg^, blend))
+
+        # Bound queue length to 4 seconds to avoid unbounded lag under extreme bursts
+        var max_q = max(60, Int(self.a2f_clip_fps * Float32(4.0)))
+        if len(self.a2f_queue) - self.a2f_queue_head > max_q:
+            self.a2f_queue_head = len(self.a2f_queue) - max_q
+        return clip.frames
+
+    def step_a2f_queue(mut self, dt: Float32) -> Bool:
+        """Advances the sub-frame `clip_time_sec` cursor across queued `A2fClip` frames with
+        smooth linear interpolation between adjacent frames. Returns `True` if a frame was driven."""
+        var avail = len(self.a2f_queue) - self.a2f_queue_head
+        if avail <= 0:
+            return False
+        var safe_dt = max(Float32(0.0), dt) if isfinite(dt) else Float32(0.0)
+        var frame_dt = Float32(1.0) / max(Float32(1.0), self.a2f_clip_fps)
+        self.clip_time_sec += safe_dt
+
+        while self.clip_time_sec >= frame_dt and self.a2f_queue_head + 1 < len(self.a2f_queue):
+            self.clip_time_sec -= frame_dt
+            self.a2f_queue_head += 1
+            self.a2f_frames_stepped += 1
+
+        var cur_i = self.a2f_queue_head
+        var has_next = cur_i + 1 < len(self.a2f_queue)
+        if has_next:
+            var t = _f_clamp01(self.clip_time_sec / frame_dt)
+            var inv_t = Float32(1.0) - t
+            ref fa = self.a2f_queue[cur_i]
+            ref fb = self.a2f_queue[cur_i + 1]
+            var interp_arkit = List[Float32](length=ARKIT_BLENDSHAPE_COUNT, fill=Float32(0.0))
+            for k in range(ARKIT_BLENDSHAPE_COUNT):
+                var va = fa.arkit52[k] if k < len(fa.arkit52) else Float32(0.0)
+                var vb = fb.arkit52[k] if k < len(fb.arkit52) else Float32(0.0)
+                interp_arkit[k] = va * inv_t + vb * t
+            var interp_tongue = List[Float32]()
+            var nt = min(len(fa.tongue), len(fb.tongue))
+            for k in range(nt):
+                interp_tongue.append(fa.tongue[k] * inv_t + fb.tongue[k] * t)
+            var interp_jaw = List[Float32]()
+            if len(fa.jaw_mat) >= 16 and len(fb.jaw_mat) >= 16:
+                for k in range(16):
+                    interp_jaw.append(fa.jaw_mat[k] * inv_t + fb.jaw_mat[k] * t)
+            elif len(fa.jaw_mat) >= 16:
+                interp_jaw = fa.jaw_mat.copy()
+            var interp_eyes = List[Float32]()
+            if len(fa.eyes_deg) >= 6 and len(fb.eyes_deg) >= 6:
+                for k in range(6):
+                    interp_eyes.append(fa.eyes_deg[k] * inv_t + fb.eyes_deg[k] * t)
+            elif len(fa.eyes_deg) >= 6:
+                interp_eyes = fa.eyes_deg.copy()
+            var b_mix = fa.blend * inv_t + fb.blend * t
+            self.apply_a2f_frame(interp_arkit, b_mix, interp_tongue, interp_jaw, interp_eyes)
+        else:
+            var fa = self.a2f_queue[cur_i].copy()
+            self.apply_a2f_frame(fa.arkit52, fa.blend, fa.tongue, fa.jaw_mat, fa.eyes_deg)
+            if self.clip_time_sec >= frame_dt:
+                self.a2f_frames_stepped += 1
+                self.a2f_queue.clear()
+                self.a2f_queue_head = 0
+                self.clip_time_sec = Float32(0.0)
+
+        if self.a2f_queue_head >= 32 and self.a2f_queue_head < len(self.a2f_queue):
+            var kept = List[A2fQueuedFrame](capacity=len(self.a2f_queue) - self.a2f_queue_head)
+            for k in range(self.a2f_queue_head, len(self.a2f_queue)):
+                kept.append(self.a2f_queue[k].copy())
+            self.a2f_queue = kept^
+            self.a2f_queue_head = 0
+        return True
 
     def apply_to_skeleton(
         self, mut skel: SkeletonInstance, model: NativeModel, additive: Bool = True
@@ -1339,20 +1519,25 @@ def _sys_facial_rig_update(
                     try:
                         var clip = a2f_res.stream_push_pcm_for_entity(e.to_bits(), pcm_chunk, vm.sample_rate)
                         if clip.frames > 0:
-                            fac.apply_a2f_clip_frame(
-                                clip, clip.frames - 1, a2f_res.skin_to_arkit, vm.a2f_blend
-                            )
-                            vm.frames_consumed += clip.frames
-                        driven_by_voice = True
+                            var enq = fac.enqueue_a2f_clip(clip, a2f_res.skin_to_arkit, vm.a2f_blend)
+                            vm.frames_consumed += enq
+                        if fac.step_a2f_queue(dt):
+                            driven_by_voice = True
                     except:
                         if len(pcm_chunk) >= 64:
                             fac.drive_lip_sync_from_pcm(pcm_chunk, Float32(vm.sample_rate))
                             vm.frames_consumed += 1
                             driven_by_voice = True
+                elif fac.queued_a2f_frames() > 0:
+                    if fac.step_a2f_queue(dt):
+                        driven_by_voice = True
                 elif len(vm.pcm_ring) >= 64:
                     fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
                     vm.pcm_ring.clear()
                     vm.frames_consumed += 1
+                    driven_by_voice = True
+            elif fac.queued_a2f_frames() > 0:
+                if fac.step_a2f_queue(dt):
                     driven_by_voice = True
             if (not driven_by_voice) and fac.audio_bus_drive and audio_opt:
                 ref srv = audio_opt.value()[unsafe_offset=0]

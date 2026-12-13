@@ -112,6 +112,7 @@ from flint.physics.islands import (
     ConstraintGraph,
     CcdToiEvent,
     SolverIslandPartition,
+    SolverIslandSlice,
     partition_solver_islands,
     GRAPH_COLOURS,
     OVERFLOW_COLOUR,
@@ -1108,6 +1109,201 @@ def _run_narrowphase_job(context: Int, chunk: Int):
         var vel_spec = min(Float32(0.25), (rel_v.length() + rel_ang) * dt * Float32(0.5))
         var eff_spec = max(spec, vel_spec)
         world._collide_pair_into(row_a, row_b, out_buf, eff_spec)
+
+
+comptime _CCD_SWEEP_PAIRS_PER_JOB: Int = 4
+comptime _CCD_SWEEP_PARALLEL_MIN: Int = 8
+comptime _CCD_ISLAND_PARALLEL_MIN: Int = 2
+
+
+@fieldwise_init
+struct _CcdDeferredImpulse(Copyable, ImplicitlyCopyable, Movable):
+    var mover: Int
+    var obstacle: Int
+    var point: Vec3
+    var normal: Vec3
+
+
+struct _CcdSweepJobShared(Movable):
+    var world_addr: Int
+    var cand_a_addr: Int
+    var cand_b_addr: Int
+    var v_eff_addr: Int
+    var w_eff_addr: Int
+    var axis_addr: Int
+    var angle_addr: Int
+    var is_ang_fast_addr: Int
+    var has_hit_addr: Int
+    var events_addr: Int
+    var n_cand: Int
+    var dt: Float32
+    var inv_dt: Float32
+
+    def __init__(
+        out self,
+        world_addr: Int,
+        cand_a_addr: Int,
+        cand_b_addr: Int,
+        v_eff_addr: Int,
+        w_eff_addr: Int,
+        axis_addr: Int,
+        angle_addr: Int,
+        is_ang_fast_addr: Int,
+        has_hit_addr: Int,
+        events_addr: Int,
+        n_cand: Int,
+        dt: Float32,
+        inv_dt: Float32,
+    ):
+        self.world_addr = world_addr
+        self.cand_a_addr = cand_a_addr
+        self.cand_b_addr = cand_b_addr
+        self.v_eff_addr = v_eff_addr
+        self.w_eff_addr = w_eff_addr
+        self.axis_addr = axis_addr
+        self.angle_addr = angle_addr
+        self.is_ang_fast_addr = is_ang_fast_addr
+        self.has_hit_addr = has_hit_addr
+        self.events_addr = events_addr
+        self.n_cand = n_cand
+        self.dt = dt
+        self.inv_dt = inv_dt
+
+
+def _run_ccd_sweep_job(context: Int, chunk: Int):
+    ref sh = Pointer[_CcdSweepJobShared, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    ref world = Pointer[PhysicsWorld, origin=ImmutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
+    ref cand_a = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=sh.cand_a_addr)[unsafe_offset=0]
+    ref cand_b = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=sh.cand_b_addr)[unsafe_offset=0]
+    ref v_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.v_eff_addr)[unsafe_offset=0]
+    ref w_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.w_eff_addr)[unsafe_offset=0]
+    ref axis_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.axis_addr)[unsafe_offset=0]
+    ref angle_all = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=sh.angle_addr)[unsafe_offset=0]
+    ref is_ang_fast = Pointer[List[Bool], origin=ImmutAnyOrigin](unsafe_from_address=sh.is_ang_fast_addr)[unsafe_offset=0]
+    ref has_hit = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=sh.has_hit_addr)[unsafe_offset=0]
+    ref events = Pointer[List[CcdToiEvent], origin=MutAnyOrigin](unsafe_from_address=sh.events_addr)[unsafe_offset=0]
+    var first = chunk * _CCD_SWEEP_PAIRS_PER_JOB
+    var end = min(sh.n_cand, first + _CCD_SWEEP_PAIRS_PER_JOB)
+    var dt = sh.dt
+    var inv_dt = sh.inv_dt
+    for ck in range(first, end):
+        var mover = cand_a[ck]
+        var obstacle = cand_b[ck]
+        var tgt_awake = world.bodies[obstacle].awake and not world.bodies[obstacle].is_static
+        var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
+        var wb = w_eff_all[obstacle] if tgt_awake else Vec3()
+        var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
+        var rca = world._sweep_pair_rca(
+            mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, Float32(1.0)
+        )
+        if not rca.hit:
+            continue
+        if rca.toi <= Float32(1.0e-6):
+            var rel_pt_v = (v_eff_all[mover] + w_eff_all[mover].cross(rca.point - world.bodies[mover].pos)) - (
+                vb + wb.cross(rca.point - world.bodies[obstacle].pos) if tgt_awake else Vec3()
+            )
+            if rca.min_distance <= Float32(1.0e-5) or rel_pt_v.dot(rca.normal) >= Float32(0.0):
+                continue
+        var tgt_delta = vb * dt
+        has_hit[ck] = True
+        events[ck] = CcdToiEvent(
+            rca.toi,
+            mover,
+            obstacle,
+            rca.point.x, rca.point.y, rca.point.z,
+            rca.normal.x, rca.normal.y, rca.normal.z,
+            tgt_delta.x, tgt_delta.y, tgt_delta.z,
+            is_ang_fast[mover],
+        )
+
+
+struct _CcdIslandJobShared(Movable):
+    var world_addr: Int
+    var partition_addr: Int
+    var active_islands_addr: Int
+    var v_eff_addr: Int
+    var w_eff_addr: Int
+    var axis_addr: Int
+    var angle_addr: Int
+    var is_ang_fast_addr: Int
+    var r_core_addr: Int
+    var resolved_addr: Int
+    var pos_scale_addr: Int
+    var grav_done_addr: Int
+    var wake_lists_addr: Int
+    var defer_lists_addr: Int
+    var dt: Float32
+
+    def __init__(
+        out self,
+        world_addr: Int,
+        partition_addr: Int,
+        active_islands_addr: Int,
+        v_eff_addr: Int,
+        w_eff_addr: Int,
+        axis_addr: Int,
+        angle_addr: Int,
+        is_ang_fast_addr: Int,
+        r_core_addr: Int,
+        resolved_addr: Int,
+        pos_scale_addr: Int,
+        grav_done_addr: Int,
+        wake_lists_addr: Int,
+        defer_lists_addr: Int,
+        dt: Float32,
+    ):
+        self.world_addr = world_addr
+        self.partition_addr = partition_addr
+        self.active_islands_addr = active_islands_addr
+        self.v_eff_addr = v_eff_addr
+        self.w_eff_addr = w_eff_addr
+        self.axis_addr = axis_addr
+        self.angle_addr = angle_addr
+        self.is_ang_fast_addr = is_ang_fast_addr
+        self.r_core_addr = r_core_addr
+        self.resolved_addr = resolved_addr
+        self.pos_scale_addr = pos_scale_addr
+        self.grav_done_addr = grav_done_addr
+        self.wake_lists_addr = wake_lists_addr
+        self.defer_lists_addr = defer_lists_addr
+        self.dt = dt
+
+
+def _run_ccd_island_job(context: Int, job_idx: Int):
+    ref sh = Pointer[_CcdIslandJobShared, origin=MutAnyOrigin](unsafe_from_address=context)[unsafe_offset=0]
+    ref world = Pointer[PhysicsWorld, origin=MutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
+    ref partition = Pointer[SolverIslandPartition, origin=MutAnyOrigin](unsafe_from_address=sh.partition_addr)[unsafe_offset=0]
+    ref active_islands = Pointer[List[Int], origin=ImmutAnyOrigin](unsafe_from_address=sh.active_islands_addr)[unsafe_offset=0]
+    ref v_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.v_eff_addr)[unsafe_offset=0]
+    ref w_eff_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.w_eff_addr)[unsafe_offset=0]
+    ref axis_all = Pointer[List[Vec3], origin=ImmutAnyOrigin](unsafe_from_address=sh.axis_addr)[unsafe_offset=0]
+    ref angle_all = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=sh.angle_addr)[unsafe_offset=0]
+    ref is_ang_fast = Pointer[List[Bool], origin=ImmutAnyOrigin](unsafe_from_address=sh.is_ang_fast_addr)[unsafe_offset=0]
+    ref r_core_all = Pointer[List[Float32], origin=ImmutAnyOrigin](unsafe_from_address=sh.r_core_addr)[unsafe_offset=0]
+    ref resolved_body = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=sh.resolved_addr)[unsafe_offset=0]
+    ref ccd_pos_scale = Pointer[List[Float32], origin=MutAnyOrigin](unsafe_from_address=sh.pos_scale_addr)[unsafe_offset=0]
+    ref ccd_grav_done = Pointer[List[Bool], origin=MutAnyOrigin](unsafe_from_address=sh.grav_done_addr)[unsafe_offset=0]
+    ref wake_lists = Pointer[List[List[Int]], origin=MutAnyOrigin](unsafe_from_address=sh.wake_lists_addr)[unsafe_offset=0]
+    ref defer_lists = Pointer[List[List[_CcdDeferredImpulse]], origin=MutAnyOrigin](unsafe_from_address=sh.defer_lists_addr)[unsafe_offset=0]
+    var isl_i = active_islands[job_idx]
+    world._resolve_ccd_island(
+        isl_i,
+        partition.islands[isl_i],
+        partition.body_to_island,
+        sh.dt,
+        v_eff_all,
+        w_eff_all,
+        axis_all,
+        angle_all,
+        is_ang_fast,
+        r_core_all,
+        resolved_body,
+        ccd_pos_scale,
+        ccd_grav_done,
+        True,
+        wake_lists[job_idx],
+        defer_lists[job_idx],
+    )
 
 
 def _shortest_arc_quat(a: Vec3, b: Vec3) -> Quat:
@@ -5871,8 +6067,18 @@ struct PhysicsWorld(Resource, Movable):
             term += lever.z * lever.z / iz
         return term
 
-    def _apply_ccd_impulse(mut self, slot: Int, obstacle: Int, point: Vec3, normal: Vec3):
-        """Bilateral angular-coupled normal + Coulomb friction impulse at `point` via `apply_impulse_at`."""
+    def _apply_ccd_impulse_impl(
+        mut self,
+        slot: Int,
+        obstacle: Int,
+        point: Vec3,
+        normal: Vec3,
+        defer_wake: Bool,
+        mut wake_slots: List[Int],
+    ):
+        """Bilateral angular-coupled normal + Coulomb friction impulse at `point` via `apply_impulse_at`.
+        When `defer_wake` is True (parallel CCD island solve), queues sleeping dynamic partners in
+        `wake_slots` instead of mutating shared `self.events`."""
         var n = normal.normalized()
         var other_dyn = obstacle >= 0 and not self.bodies[obstacle].is_static and self.bodies[obstacle].inv_mass > Float32(0.0)
         var arm_a = point - self.bodies[slot].world_com()
@@ -5903,7 +6109,10 @@ struct PhysicsWorld(Resource, Movable):
             return
 
         if other_dyn and not self.bodies[obstacle].awake:
-            self.wake(obstacle)
+            if defer_wake:
+                wake_slots.append(obstacle)
+            else:
+                self.wake(obstacle)
         self.apply_impulse_at(slot, n * j_n, point)
         if other_dyn:
             self.apply_impulse_at(obstacle, -n * j_n, point)
@@ -5927,6 +6136,11 @@ struct PhysicsWorld(Resource, Movable):
                     if other_dyn:
                         self.apply_impulse_at(obstacle, -t * j_t, point)
 
+    def _apply_ccd_impulse(mut self, slot: Int, obstacle: Int, point: Vec3, normal: Vec3):
+        """Bilateral angular-coupled normal + Coulomb friction impulse at `point` via `apply_impulse_at`."""
+        var dummy_wake = List[Int]()
+        self._apply_ccd_impulse_impl(slot, obstacle, point, normal, False, dummy_wake)
+
     def _apply_angular_ccd_impulse(mut self, slot: Int, obstacle: Int, point: Vec3, normal: Vec3):
         self._apply_ccd_impulse(slot, obstacle, point, normal)
 
@@ -5949,6 +6163,178 @@ struct PhysicsWorld(Resource, Movable):
             hit.body_id = self.bodies[target_slot].id
         return hit^
 
+    def _resolve_ccd_island(
+        mut self,
+        isl_i: Int,
+        mut isl: SolverIslandSlice,
+        body_to_island: List[Int],
+        dt: Float32,
+        v_eff_all: List[Vec3],
+        w_eff_all: List[Vec3],
+        axis_all: List[Vec3],
+        angle_all: List[Float32],
+        is_ang_fast: List[Bool],
+        r_core_all: List[Float32],
+        mut resolved_body: List[Bool],
+        mut ccd_pos_scale: List[Float32],
+        mut ccd_grav_done: List[Bool],
+        parallel_mode: Bool,
+        mut wake_slots: List[Int],
+        mut defer_impulses: List[_CcdDeferredImpulse],
+    ):
+        """Resolves a single disjoint CCD island's TOI min-heap in strict earliest-TOI order.
+        Safe to execute concurrently across disjoint islands via `JobPool` (`parallel_mode=True`)."""
+        while len(isl.ccd_toi_events) > 0:
+            var ev = isl.pop_min_ccd_event()
+            var i = ev.mover_slot
+            var best_slot = ev.obstacle_slot
+            var best_is_dyn = not self.bodies[best_slot].is_static
+            if resolved_body[i] or (best_is_dyn and resolved_body[best_slot]):
+                continue
+            resolved_body[i] = True
+
+            var best_toi = ev.toi
+            var best_normal = Vec3(ev.normal_x, ev.normal_y, ev.normal_z).normalized()
+            var best_point = Vec3(ev.point_x, ev.point_y, ev.point_z)
+            var best_target_delta = Vec3(ev.target_dx, ev.target_dy, ev.target_dz)
+            var v_eff = v_eff_all[i]
+            var w_eff = w_eff_all[i]
+            var step_vec = v_eff * dt
+            var p0 = self.bodies[i].pos
+            var r_core = r_core_all[i]
+
+            self.bodies[i].linear_vel = v_eff
+            self.bodies[i].angular_vel = w_eff
+            self.bodies[i].force_accum = Vec3()
+            self.bodies[i].torque_accum = Vec3()
+            ccd_grav_done[i] = True
+
+            if best_is_dyn:
+                # Synchronize dynamic partner to earliest TOI so its resolved state cannot be overwritten
+                resolved_body[best_slot] = True
+                self.bodies[best_slot].linear_vel = v_eff_all[best_slot]
+                self.bodies[best_slot].angular_vel = w_eff_all[best_slot]
+                self.bodies[best_slot].force_accum = Vec3()
+                self.bodies[best_slot].torque_accum = Vec3()
+                ccd_grav_done[best_slot] = True
+
+            if ev.angular:
+                self.bodies[i].pos = p0 + step_vec * best_toi
+                self.bodies[i].rot = (angle_axis(angle_all[i] * best_toi, axis_all[i]) * self.bodies[i].rot).normalized()
+                if best_is_dyn:
+                    self.bodies[best_slot].pos = self.bodies[best_slot].pos + best_target_delta * best_toi
+                    if is_ang_fast[best_slot]:
+                        self.bodies[best_slot].rot = (
+                            angle_axis(angle_all[best_slot] * best_toi, axis_all[best_slot]) * self.bodies[best_slot].rot
+                        ).normalized()
+                self._apply_ccd_impulse_impl(i, best_slot, best_point, best_normal, parallel_mode, wake_slots)
+                if best_toi > Float32(0.05):
+                    ccd_pos_scale[i] = Float32(0.0)
+                    if best_is_dyn:
+                        ccd_pos_scale[best_slot] = Float32(0.0)
+                else:
+                    var rem_frac = max(Float32(0.0), Float32(1.0) - best_toi)
+                    var v_post_len = self.bodies[i].linear_vel.length()
+                    var w_post_len = self.bodies[i].angular_vel.length()
+                    var post_travel = (v_post_len + w_post_len * self.bodies[i].radius) * dt
+                    var safe_travel = max(Float32(0.005), r_core * Float32(0.5))
+                    var scale = rem_frac
+                    if post_travel * scale > safe_travel:
+                        scale = min(scale, safe_travel / max(Float32(1.0e-6), post_travel))
+                    ccd_pos_scale[i] = max(Float32(0.0), min(Float32(1.0), scale))
+                    if best_is_dyn:
+                        ccd_pos_scale[best_slot] = max(Float32(0.0), min(Float32(1.0), rem_frac))
+            else:
+                var impact_pos = p0 + step_vec * best_toi
+                var tgt_p0 = self.bodies[best_slot].pos
+                var tgt_disp = best_target_delta * best_toi
+                if best_is_dyn:
+                    self.bodies[best_slot].pos = tgt_p0 + tgt_disp
+                self.bodies[i].pos = impact_pos - best_normal * Float32(0.002)
+                var m_hit = self._collide_pair(i, best_slot)
+                var contact_pt = best_point
+                if m_hit.has_collision and m_hit.count > 0:
+                    var pt_sum = Vec3()
+                    for pi in range(m_hit.count):
+                        pt_sum = pt_sum + m_hit.get_point(pi).point
+                    contact_pt = pt_sum * (Float32(1.0) / Float32(m_hit.count))
+                self.bodies[i].pos = impact_pos + best_normal * Float32(0.001)
+                self._apply_ccd_impulse_impl(i, best_slot, contact_pt, best_normal, parallel_mode, wake_slots)
+                if best_is_dyn:
+                    ccd_pos_scale[best_slot] = max(Float32(0.0), min(Float32(1.0), Float32(1.0) - best_toi))
+
+                # Multi-hit bounce/slide continuation within the same island
+                var rem_frac = Float32(1.0) - best_toi
+                var last_hit_slot = best_slot
+                var last_n = best_normal
+                for _bounce in range(2):
+                    if rem_frac <= Float32(0.05):
+                        break
+                    var v_next = self.bodies[i].linear_vel
+                    if v_next.dot(last_n) < Float32(-1.0e-4):
+                        break
+                    var dt_rem = dt * rem_frac
+                    var step_rem = v_next * dt_rem
+                    if step_rem.length_squared() <= r_core * r_core * Float32(0.25):
+                        break
+                    var p_cur = self.bodies[i].pos
+                    var b2 = self.bodies[i].tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
+                    var lo2 = b2[0] + Vec3(min(Float32(0), step_rem.x), min(Float32(0), step_rem.y), min(Float32(0), step_rem.z))
+                    var hi2 = b2[1] + Vec3(max(Float32(0), step_rem.x), max(Float32(0), step_rem.y), max(Float32(0), step_rem.z))
+                    var cands2 = List[Int]()
+                    self._query_bvh8_aabb_candidates(lo2, hi2, self.bodies[i].filter, self.bodies[i].id, cands2)
+                    var toi2 = Float32(1.0)
+                    var n2 = Vec3(0.0, 1.0, 0.0)
+                    var pt2 = p_cur
+                    var slot2 = -1
+                    for ck2 in range(len(cands2)):
+                        var s2 = cands2[ck2]
+                        if s2 == i or s2 == last_hit_slot or not self.bodies[s2].active:
+                            continue
+                        if parallel_mode and not self.bodies[s2].is_static:
+                            var s2_isl = body_to_island[s2] if s2 < len(body_to_island) else -1
+                            if s2_isl >= 0 and s2_isl != isl_i:
+                                # Skip dynamic bodies owned by another concurrently executing CCD island
+                                continue
+                        var rca2 = self._sweep_pair_rca(i, s2, v_next, Vec3(), Vec3(), Vec3(), dt_rem, toi2)
+                        if rca2.hit and rca2.toi < toi2:
+                            toi2 = rca2.toi
+                            n2 = rca2.normal
+                            pt2 = rca2.point
+                            slot2 = s2
+                    if slot2 < 0 or toi2 >= Float32(1.0):
+                        self.bodies[i].pos = p_cur + step_rem
+                        rem_frac = Float32(0.0)
+                        break
+                    var nn2 = n2.normalized()
+                    var imp2 = p_cur + step_rem * toi2
+                    self.bodies[i].pos = imp2 + nn2 * Float32(0.001)
+                    var s2_dyn_outside = (
+                        parallel_mode
+                        and not self.bodies[slot2].is_static
+                        and (slot2 >= len(body_to_island) or body_to_island[slot2] != isl_i)
+                    )
+                    if s2_dyn_outside:
+                        defer_impulses.append(_CcdDeferredImpulse(i, slot2, pt2, nn2))
+                        rem_frac = rem_frac * (Float32(1.0) - toi2)
+                        break
+                    self._apply_ccd_impulse_impl(i, slot2, pt2, nn2, parallel_mode, wake_slots)
+                    last_hit_slot = slot2
+                    last_n = nn2
+                    rem_frac = rem_frac * (Float32(1.0) - toi2)
+
+                if rem_frac > Float32(0.0):
+                    var v_post_len = self.bodies[i].linear_vel.length()
+                    var w_post_len = self.bodies[i].angular_vel.length()
+                    var post_travel = (v_post_len + w_post_len * self.bodies[i].radius) * dt
+                    var safe_travel = max(Float32(0.005), r_core * Float32(0.5))
+                    var scale = rem_frac
+                    if post_travel * scale > safe_travel:
+                        scale = min(scale, safe_travel / max(Float32(1.0e-6), post_travel))
+                    ccd_pos_scale[i] = max(Float32(0.0), min(Float32(1.0), scale))
+                else:
+                    ccd_pos_scale[i] = Float32(0.0)
+
     def _run_ccd_clamp(
         mut self,
         dt: Float32,
@@ -5958,11 +6344,13 @@ struct PhysicsWorld(Resource, Movable):
         veh_dw: List[Vec3],
         mut ccd_pos_scale: List[Float32],
         mut ccd_grav_done: List[Bool],
+        pool_address: Int = 0,
     ):
         """Island-partitioned TOI-sorted swept RCA CCD running AFTER `split_broadphase.query_pairs`.
         Routes ALL convex cores, compound children, and BVH8/heightfield leaf proxies through
-        `swept_support_rca`, enqueues hits into per-island `SolverIslandPartition.ccd_toi_events`
-        min-heaps, and resolves every island in deterministic earliest-TOI order."""
+        `swept_support_rca`, dispatches Step 3 pair sweeps and Step 4 disjoint `SolverIslandPartition`
+        TOI loops across `JobPool` via `run_parallel_ctx` (falling back sequentially when
+        `pool_address == 0` or small workload), and preserves deterministic earliest-TOI resolution."""
         var n_bodies = len(self.bodies)
         if n_bodies < 2 or dt <= Float32(0.0):
             return
@@ -6063,6 +6451,11 @@ struct PhysicsWorld(Resource, Movable):
             if canon_key in seen_pairs:
                 continue
             seen_pairs[canon_key] = True
+            # Ensure sleeping dynamic partners are also unioned into disjoint islands
+            if not self.bodies[lo].is_static:
+                body_moves[lo] = True
+            if not self.bodies[hi].is_static:
+                body_moves[hi] = True
             # Canonical dynamic-dynamic pair `(lo, hi)` emitted once; single-fast pair puts mover first
             if is_fast[lo]:
                 cand_a.append(lo)
@@ -6071,7 +6464,8 @@ struct PhysicsWorld(Resource, Movable):
                 cand_a.append(hi)
                 cand_b.append(lo)
 
-        if len(cand_a) == 0:
+        var n_cand = len(cand_a)
+        if n_cand == 0:
             return
 
         var empty_int = List[Int]()
@@ -6079,180 +6473,155 @@ struct PhysicsWorld(Resource, Movable):
             n_bodies, body_moves, cand_a, cand_b, empty_int, empty_int, empty_int, empty_int
         )
 
-        # 3. Sweep all candidate pairs via unified `_sweep_pair_rca` and push hits into per-island TOI min-heaps
+        # 3. Sweep all candidate pairs via unified `_sweep_pair_rca` (parallel over JobPool when enabled)
         var inv_dt = Float32(1.0) / dt
-        for ck in range(len(cand_a)):
-            var mover = cand_a[ck]
-            var obstacle = cand_b[ck]
-            var tgt_awake = self.bodies[obstacle].awake and not self.bodies[obstacle].is_static
-            var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
-            var wb = w_eff_all[obstacle] if tgt_awake else Vec3()
-            var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
-            var rca = self._sweep_pair_rca(
-                mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, Float32(1.0)
+        if pool_address != 0 and n_cand >= _CCD_SWEEP_PARALLEL_MIN:
+            var pair_has_hit = List[Bool](length=n_cand, fill=False)
+            var pair_events = List[CcdToiEvent](
+                length=n_cand,
+                fill=CcdToiEvent(Float32(1.0), 0, 0, Float32(0), Float32(0), Float32(0), Float32(0), Float32(1), Float32(0), Float32(0), Float32(0), Float32(0), False),
             )
-            if not rca.hit:
-                continue
-            if rca.toi <= Float32(1.0e-6):
-                # Existing overlap at t=0 belongs to discrete narrowphase unless approaching strictly
-                var rel_pt_v = (v_eff_all[mover] + w_eff_all[mover].cross(rca.point - self.bodies[mover].pos)) - (
-                    vb + wb.cross(rca.point - self.bodies[obstacle].pos) if tgt_awake else Vec3()
+            var sweep_jobs = (n_cand + _CCD_SWEEP_PAIRS_PER_JOB - 1) // _CCD_SWEEP_PAIRS_PER_JOB
+            var sweep_shared = _CcdSweepJobShared(
+                Int(Pointer(to=self)),
+                Int(Pointer(to=cand_a)),
+                Int(Pointer(to=cand_b)),
+                Int(Pointer(to=v_eff_all)),
+                Int(Pointer(to=w_eff_all)),
+                Int(Pointer(to=axis_all)),
+                Int(Pointer(to=angle_all)),
+                Int(Pointer(to=is_ang_fast)),
+                Int(Pointer(to=pair_has_hit)),
+                Int(Pointer(to=pair_events)),
+                n_cand,
+                dt,
+                inv_dt,
+            )
+            ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, sweep_jobs, sweep_shared, _run_ccd_sweep_job)
+            # Keep backing buffers alive across parallel sweep dispatch
+            _ = sweep_shared.n_cand
+            _ = len(cand_a)
+            _ = len(cand_b)
+            _ = len(v_eff_all)
+            _ = len(w_eff_all)
+            _ = len(axis_all)
+            _ = len(angle_all)
+            _ = len(is_ang_fast)
+            for ck in range(n_cand):
+                if pair_has_hit[ck]:
+                    ccd_partition.push_ccd_event(pair_events[ck])
+            _ = len(pair_has_hit)
+            _ = len(pair_events)
+        else:
+            for ck in range(n_cand):
+                var mover = cand_a[ck]
+                var obstacle = cand_b[ck]
+                var tgt_awake = self.bodies[obstacle].awake and not self.bodies[obstacle].is_static
+                var vb = v_eff_all[obstacle] if tgt_awake else Vec3()
+                var wb = w_eff_all[obstacle] if tgt_awake else Vec3()
+                var wa = (axis_all[mover] * (angle_all[mover] * inv_dt)) if is_ang_fast[mover] else Vec3()
+                var rca = self._sweep_pair_rca(
+                    mover, obstacle, v_eff_all[mover], wa, vb, wb, dt, Float32(1.0)
                 )
-                if rca.min_distance <= Float32(1.0e-5) or rel_pt_v.dot(rca.normal) >= Float32(0.0):
+                if not rca.hit:
                     continue
-            var tgt_delta = vb * dt
-            ccd_partition.push_ccd_event(
-                CcdToiEvent(
-                    rca.toi,
-                    mover,
-                    obstacle,
-                    rca.point.x, rca.point.y, rca.point.z,
-                    rca.normal.x, rca.normal.y, rca.normal.z,
-                    tgt_delta.x, tgt_delta.y, tgt_delta.z,
-                    is_ang_fast[mover],
+                if rca.toi <= Float32(1.0e-6):
+                    # Existing overlap at t=0 belongs to discrete narrowphase unless approaching strictly
+                    var rel_pt_v = (v_eff_all[mover] + w_eff_all[mover].cross(rca.point - self.bodies[mover].pos)) - (
+                        vb + wb.cross(rca.point - self.bodies[obstacle].pos) if tgt_awake else Vec3()
+                    )
+                    if rca.min_distance <= Float32(1.0e-5) or rel_pt_v.dot(rca.normal) >= Float32(0.0):
+                        continue
+                var tgt_delta = vb * dt
+                ccd_partition.push_ccd_event(
+                    CcdToiEvent(
+                        rca.toi,
+                        mover,
+                        obstacle,
+                        rca.point.x, rca.point.y, rca.point.z,
+                        rca.normal.x, rca.normal.y, rca.normal.z,
+                        tgt_delta.x, tgt_delta.y, tgt_delta.z,
+                        is_ang_fast[mover],
+                    )
                 )
-            )
 
-        # 4. Resolve each island's TOI min-heap in strict earliest-TOI order with per-body resolved tracking
+        # 4. Resolve each disjoint island's TOI min-heap (parallel over JobPool when >= 2 active islands)
         var resolved_body = List[Bool](length=n_bodies, fill=False)
+        var active_islands = List[Int]()
         for isl_i in range(len(ccd_partition.islands)):
-            ref isl = ccd_partition.islands[isl_i]
-            while len(isl.ccd_toi_events) > 0:
-                var ev = isl.pop_min_ccd_event()
-                var i = ev.mover_slot
-                var best_slot = ev.obstacle_slot
-                var best_is_dyn = not self.bodies[best_slot].is_static
-                if resolved_body[i] or (best_is_dyn and resolved_body[best_slot]):
-                    continue
-                resolved_body[i] = True
+            if len(ccd_partition.islands[isl_i].ccd_toi_events) > 0:
+                active_islands.append(isl_i)
 
-                var best_toi = ev.toi
-                var best_normal = Vec3(ev.normal_x, ev.normal_y, ev.normal_z).normalized()
-                var best_point = Vec3(ev.point_x, ev.point_y, ev.point_z)
-                var best_target_delta = Vec3(ev.target_dx, ev.target_dy, ev.target_dz)
-                var v_eff = v_eff_all[i]
-                var w_eff = w_eff_all[i]
-                var step_vec = v_eff * dt
-                var p0 = self.bodies[i].pos
-                var r_core = r_core_all[i]
-
-                self.bodies[i].linear_vel = v_eff
-                self.bodies[i].angular_vel = w_eff
-                self.bodies[i].force_accum = Vec3()
-                self.bodies[i].torque_accum = Vec3()
-                ccd_grav_done[i] = True
-
-                if best_is_dyn:
-                    # Synchronize dynamic partner to earliest TOI so its resolved state cannot be overwritten
-                    resolved_body[best_slot] = True
-                    self.bodies[best_slot].linear_vel = v_eff_all[best_slot]
-                    self.bodies[best_slot].angular_vel = w_eff_all[best_slot]
-                    self.bodies[best_slot].force_accum = Vec3()
-                    self.bodies[best_slot].torque_accum = Vec3()
-                    ccd_grav_done[best_slot] = True
-
-                if ev.angular:
-                    self.bodies[i].pos = p0 + step_vec * best_toi
-                    self.bodies[i].rot = (angle_axis(angle_all[i] * best_toi, axis_all[i]) * self.bodies[i].rot).normalized()
-                    if best_is_dyn:
-                        self.bodies[best_slot].pos = self.bodies[best_slot].pos + best_target_delta * best_toi
-                        if is_ang_fast[best_slot]:
-                            self.bodies[best_slot].rot = (
-                                angle_axis(angle_all[best_slot] * best_toi, axis_all[best_slot]) * self.bodies[best_slot].rot
-                            ).normalized()
-                    self._apply_ccd_impulse(i, best_slot, best_point, best_normal)
-                    if best_toi > Float32(0.05):
-                        ccd_pos_scale[i] = Float32(0.0)
-                        if best_is_dyn:
-                            ccd_pos_scale[best_slot] = Float32(0.0)
-                    else:
-                        var rem_frac = max(Float32(0.0), Float32(1.0) - best_toi)
-                        var v_post_len = self.bodies[i].linear_vel.length()
-                        var w_post_len = self.bodies[i].angular_vel.length()
-                        var post_travel = (v_post_len + w_post_len * self.bodies[i].radius) * dt
-                        var safe_travel = max(Float32(0.005), r_core * Float32(0.5))
-                        var scale = rem_frac
-                        if post_travel * scale > safe_travel:
-                            scale = min(scale, safe_travel / max(Float32(1.0e-6), post_travel))
-                        ccd_pos_scale[i] = max(Float32(0.0), min(Float32(1.0), scale))
-                        if best_is_dyn:
-                            ccd_pos_scale[best_slot] = max(Float32(0.0), min(Float32(1.0), rem_frac))
-                else:
-                    var impact_pos = p0 + step_vec * best_toi
-                    var tgt_p0 = self.bodies[best_slot].pos
-                    var tgt_disp = best_target_delta * best_toi
-                    if best_is_dyn:
-                        self.bodies[best_slot].pos = tgt_p0 + tgt_disp
-                    self.bodies[i].pos = impact_pos - best_normal * Float32(0.002)
-                    var m_hit = self._collide_pair(i, best_slot)
-                    var contact_pt = best_point
-                    if m_hit.has_collision and m_hit.count > 0:
-                        var pt_sum = Vec3()
-                        for pi in range(m_hit.count):
-                            pt_sum = pt_sum + m_hit.get_point(pi).point
-                        contact_pt = pt_sum * (Float32(1.0) / Float32(m_hit.count))
-                    self.bodies[i].pos = impact_pos + best_normal * Float32(0.001)
-                    self._apply_ccd_impulse(i, best_slot, contact_pt, best_normal)
-                    if best_is_dyn:
-                        ccd_pos_scale[best_slot] = max(Float32(0.0), min(Float32(1.0), Float32(1.0) - best_toi))
-
-                    # Multi-hit bounce/slide continuation within the same island
-                    var rem_frac = Float32(1.0) - best_toi
-                    var last_hit_slot = best_slot
-                    var last_n = best_normal
-                    for _bounce in range(2):
-                        if rem_frac <= Float32(0.05):
-                            break
-                        var v_next = self.bodies[i].linear_vel
-                        if v_next.dot(last_n) < Float32(-1.0e-4):
-                            break
-                        var dt_rem = dt * rem_frac
-                        var step_rem = v_next * dt_rem
-                        if step_rem.length_squared() <= r_core * r_core * Float32(0.25):
-                            break
-                        var p_cur = self.bodies[i].pos
-                        var b2 = self.bodies[i].tight_aabb_full(self.hulls, self.meshes, self.heightfields, self.compounds)
-                        var lo2 = b2[0] + Vec3(min(Float32(0), step_rem.x), min(Float32(0), step_rem.y), min(Float32(0), step_rem.z))
-                        var hi2 = b2[1] + Vec3(max(Float32(0), step_rem.x), max(Float32(0), step_rem.y), max(Float32(0), step_rem.z))
-                        var cands2 = List[Int]()
-                        self._query_bvh8_aabb_candidates(lo2, hi2, self.bodies[i].filter, self.bodies[i].id, cands2)
-                        var toi2 = Float32(1.0)
-                        var n2 = Vec3(0.0, 1.0, 0.0)
-                        var pt2 = p_cur
-                        var slot2 = -1
-                        for ck2 in range(len(cands2)):
-                            var s2 = cands2[ck2]
-                            if s2 == i or s2 == last_hit_slot or not self.bodies[s2].active:
-                                continue
-                            var rca2 = self._sweep_pair_rca(i, s2, v_next, Vec3(), Vec3(), Vec3(), dt_rem, toi2)
-                            if rca2.hit and rca2.toi < toi2:
-                                toi2 = rca2.toi
-                                n2 = rca2.normal
-                                pt2 = rca2.point
-                                slot2 = s2
-                        if slot2 < 0 or toi2 >= Float32(1.0):
-                            self.bodies[i].pos = p_cur + step_rem
-                            rem_frac = Float32(0.0)
-                            break
-                        var nn2 = n2.normalized()
-                        var imp2 = p_cur + step_rem * toi2
-                        self.bodies[i].pos = imp2 + nn2 * Float32(0.001)
-                        self._apply_ccd_impulse(i, slot2, pt2, nn2)
-                        last_hit_slot = slot2
-                        last_n = nn2
-                        rem_frac = rem_frac * (Float32(1.0) - toi2)
-
-                    if rem_frac > Float32(0.0):
-                        var v_post_len = self.bodies[i].linear_vel.length()
-                        var w_post_len = self.bodies[i].angular_vel.length()
-                        var post_travel = (v_post_len + w_post_len * self.bodies[i].radius) * dt
-                        var safe_travel = max(Float32(0.005), r_core * Float32(0.5))
-                        var scale = rem_frac
-                        if post_travel * scale > safe_travel:
-                            scale = min(scale, safe_travel / max(Float32(1.0e-6), post_travel))
-                        ccd_pos_scale[i] = max(Float32(0.0), min(Float32(1.0), scale))
-                    else:
-                        ccd_pos_scale[i] = Float32(0.0)
+        var n_active_isl = len(active_islands)
+        if pool_address != 0 and n_active_isl >= _CCD_ISLAND_PARALLEL_MIN:
+            var wake_lists = List[List[Int]](capacity=n_active_isl)
+            var defer_lists = List[List[_CcdDeferredImpulse]](capacity=n_active_isl)
+            for _ in range(n_active_isl):
+                wake_lists.append(List[Int]())
+                defer_lists.append(List[_CcdDeferredImpulse]())
+            var isl_shared = _CcdIslandJobShared(
+                Int(Pointer(to=self)),
+                Int(Pointer(to=ccd_partition)),
+                Int(Pointer(to=active_islands)),
+                Int(Pointer(to=v_eff_all)),
+                Int(Pointer(to=w_eff_all)),
+                Int(Pointer(to=axis_all)),
+                Int(Pointer(to=angle_all)),
+                Int(Pointer(to=is_ang_fast)),
+                Int(Pointer(to=r_core_all)),
+                Int(Pointer(to=resolved_body)),
+                Int(Pointer(to=ccd_pos_scale)),
+                Int(Pointer(to=ccd_grav_done)),
+                Int(Pointer(to=wake_lists)),
+                Int(Pointer(to=defer_lists)),
+                dt,
+            )
+            ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+            run_parallel_ctx(pool, n_active_isl, isl_shared, _run_ccd_island_job)
+            # Keep all backing buffers alive across parallel island dispatch
+            _ = isl_shared.dt
+            _ = len(ccd_partition.islands)
+            _ = len(active_islands)
+            _ = len(v_eff_all)
+            _ = len(w_eff_all)
+            _ = len(axis_all)
+            _ = len(angle_all)
+            _ = len(is_ang_fast)
+            _ = len(r_core_all)
+            _ = len(resolved_body)
+            # Deterministic post-join drain of deferred wakes and cross-island secondary bounce impulses
+            for j in range(n_active_isl):
+                for wk in range(len(wake_lists[j])):
+                    self.wake(wake_lists[j][wk])
+                for dk in range(len(defer_lists[j])):
+                    var di = defer_lists[j][dk]
+                    self._apply_ccd_impulse(di.mover, di.obstacle, di.point, di.normal)
+            _ = len(wake_lists)
+            _ = len(defer_lists)
+        else:
+            var wake_seq = List[Int]()
+            var defer_seq = List[_CcdDeferredImpulse]()
+            for ai in range(n_active_isl):
+                var isl_i = active_islands[ai]
+                self._resolve_ccd_island(
+                    isl_i,
+                    ccd_partition.islands[isl_i],
+                    ccd_partition.body_to_island,
+                    dt,
+                    v_eff_all,
+                    w_eff_all,
+                    axis_all,
+                    angle_all,
+                    is_ang_fast,
+                    r_core_all,
+                    resolved_body,
+                    ccd_pos_scale,
+                    ccd_grav_done,
+                    False,
+                    wake_seq,
+                    defer_seq,
+                )
 
     def sweep_multi_hit(
         self,
@@ -6613,7 +6982,7 @@ struct PhysicsWorld(Resource, Movable):
             ccd_grav_done.resize(n_rows, False)
         for i in range(n_rows):
             ccd_grav_done[i] = False
-        self._run_ccd_clamp(step_dt, bp_res.pairs, is_veh, veh_dv, veh_dw, ccd_pos_scale, ccd_grav_done)
+        self._run_ccd_clamp(step_dt, bp_res.pairs, is_veh, veh_dv, veh_dw, ccd_pos_scale, ccd_grav_done, pool_address)
 
         # 4. Discrete + Speculative Narrowphase (parallel over JobPool with deterministic chunk-order merge)
         var raw_manifolds = List[ContactManifold]()
@@ -7130,8 +7499,9 @@ struct PhysicsWorld(Resource, Movable):
             for ai in range(len(self.articulations)):
                 var n_links = len(self.articulations[ai].links)
                 if len(self.articulations[ai].colliders) == 0:
-                    var ext_copy = self.articulations[ai].ext_forces.copy()
-                    self.articulations[ai].step(Float64(step_dt), grav_d, ext_copy, substeps=n_sub)
+                    self._artic_workspaces[ai].step_articulation_ws(
+                        self.articulations[ai], Float64(step_dt), grav_d, use_step_ext=False, substeps=n_sub
+                    )
                     continue
                 for _ in range(n_sub):
                     self._artic_workspaces[ai].prepare_kinematics(self.articulations[ai])
@@ -7183,6 +7553,10 @@ struct PhysicsWorld(Resource, Movable):
                             var b_sidx = self.bodies[bs].shape_index
                             var b_lin_vel = self.bodies[bs].linear_vel
                             var b_ang_vel = self.bodies[bs].angular_vel
+                            if bs < len(row_to_solver) and row_to_solver[bs] >= 0:
+                                var sbi_r = row_to_solver[bs]
+                                b_lin_vel = Vec3(sbodies.vx[sbi_r], sbodies.vy[sbi_r], sbodies.vz[sbi_r])
+                                b_ang_vel = Vec3(sbodies.wx[sbi_r], sbodies.wy[sbi_r], sbodies.wz[sbi_r])
                             var b_is_static = self.bodies[bs].is_static
                             var b_inv_mass = self.bodies[bs].inv_mass
                             var cm = ContactManifold()
@@ -7267,13 +7641,14 @@ struct PhysicsWorld(Resource, Movable):
                             if not cm.has_collision or cm.count == 0:
                                 continue
                             var inv_pts = 1.0 / Float64(cm.count)
+                            var b_com = self.bodies[bs].world_com()
                             for cpi in range(cm.count):
                                 var cp = cm.get_point(cpi)
                                 if cp.depth <= Float32(0.0):
                                     continue
                                 var n_out = Vec3d.from_vec3(-cp.normal).normalized()
                                 var cp_w = Vec3d.from_vec3(cp.point)
-                                var b_arm = cp.point - b_pos
+                                var b_arm = cp.point - b_com
                                 var v_body = Vec3d.from_vec3(b_lin_vel + b_ang_vel.cross(b_arm))
                                 var basis = _orthonormal_basis_d(n_out)
                                 var b_inv_n = (
@@ -7290,7 +7665,7 @@ struct PhysicsWorld(Resource, Movable):
                                     Float64(cp.depth), col.friction, col.restitution,
                                     b_arm, v_body, b_inv_n, b_inv_t1, b_inv_t2, inv_pts,
                                 )
-                    # Assemble articulated Delassus matrix ONCE and iteratively solve multi-contact impulses + friction
+                    # Assemble articulated Delassus matrix ONCE (zero-alloc ABA) and iteratively solve multi-contact impulses + friction
                     var n_solved = self._artic_workspaces[ai].solve_contacts_delassus(self.articulations[ai], sub_h_d, 8)
                     for ci_s in range(n_solved):
                         var c_sol = self._artic_workspaces[ai].contacts[ci_s]
@@ -7300,13 +7675,21 @@ struct PhysicsWorld(Resource, Movable):
                             if bs_s >= 0 and bs_s < len(row_to_solver) and row_to_solver[bs_s] >= 0:
                                 var sbi = row_to_solver[bs_s]
                                 var imp_b = j_body * Float32(c_sol.b_inv_mass)
+                                var dw_b = sbodies.inertia(sbi).apply(c_sol.b_arm.cross(j_body))
                                 sbodies.vx[sbi] += imp_b.x
                                 sbodies.vy[sbi] += imp_b.y
                                 sbodies.vz[sbi] += imp_b.z
+                                sbodies.wx[sbi] += dw_b.x
+                                sbodies.wy[sbi] += dw_b.y
+                                sbodies.wz[sbi] += dw_b.z
+                                self.bodies[bs_s].linear_vel = Vec3(sbodies.vx[sbi], sbodies.vy[sbi], sbodies.vz[sbi])
+                                self.bodies[bs_s].angular_vel = Vec3(sbodies.wx[sbi], sbodies.wy[sbi], sbodies.wz[sbi])
                             elif bs_s >= 0 and bs_s < len(self.bodies):
                                 self.wake(bs_s)
                                 self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
-                    self.articulations[ai].step(sub_h_d, grav_d, self._artic_workspaces[ai].step_ext, substeps=1)
+                    self._artic_workspaces[ai].step_articulation_ws(
+                        self.articulations[ai], sub_h_d, grav_d, use_step_ext=True, substeps=1
+                    )
 
         # 6. Convert narrowphase ContactManifolds into solver Manifolds (explicit A->B to B->A normal negation!)
         var solver_manifolds = List[Manifold]()

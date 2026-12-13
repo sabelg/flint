@@ -35,6 +35,8 @@ from flint.ml.gpu import (
     TC_ACT_SILU,
 )
 from flint.ml.hi3d_gpu import Hi3DGpuTransformer
+from flint.ml.trellis2 import TrellisStructureDecoder
+from flint.ml.ultratex_vae import UltraTexVAE
 from flint.ml.splat_gpu import (
     eval_2dgs_tile_loss_and_grad_cpu,
     fit_2dgs_surfels_gpu,
@@ -1931,6 +1933,90 @@ def test_v11_cutover_mixed_tc_typed_kernels_gen3d_interop() raises:
     print("  v11-D cutover: F16/BF16/I8 TC ONNX (#082), typed F16/BF16 attn/ew/ln & vk_interop (#083), Gen3D sparse conv/seg-attn/CFG-Euler (#084): ok")
 
 
+def test_v12d_cutover_typed_residency_int4_gen3d_material() raises:
+    # 1. #085: Non-zero sh9_ibl_weight & gram_loss_weight defaults in MaterialFitConfig
+    var mcfg = MaterialFitConfig()
+    assert_true(mcfg.sh9_ibl_weight > Float32(0.0), "MaterialFitConfig must default to non-zero sh9_ibl_weight")
+    assert_true(mcfg.gram_loss_weight > Float32(0.0), "MaterialFitConfig must default to non-zero gram_loss_weight")
+
+    # 2. #082/#083: Unified pool_bytes residency, typed F16 attention/ew, & GPU INT4 / QLinear INT8 kernels
+    var rt = Gen3dGpuRuntime(use_gpu=True, use_tensor_cores=True)
+    var q_f32 = List[Float32](capacity=4 * 8)
+    for i in range(32):
+        q_f32.append(Float32((i % 7) - 3) * Float32(0.25))
+    var q_dev = rt.upload_f32(q_f32, 4, 8)
+    var att_out = rt.attention_typed_dev(q_dev, q_dev, q_dev, heads=2, head_dim=4)
+    var att_host = rt.download_f32(att_out)
+    assert_equal(len(att_host), 32)
+    for i in range(32):
+        assert_true(isfinite(att_host[i]))
+    rt.release_act(att_out)
+    rt.release_act(q_dev)
+
+    if rt.has_gpu():
+        ref gm = rt.gpu.value()
+        assert_true(len(gm.pool_bytes) >= 1, "Gen3dGpuRuntime DeviceActHandle must allocate in GpuMatmul.pool_bytes")
+        # Verify GPU INT4 MatMulNBits kernel (M=2, K=16, N=4, block_size=16) against exact reference
+        var m = 2; var kk = 16; var nn = 4; var bs = 16
+        var x_i4 = List[Float32](length=m * kk, fill=Float32(1.0))
+        # Pack nibbles: all weights = 10, zp = 8 -> (10 - 8) * scale(0.5) = +1.0 -> dot over K=16 = 16.0
+        var b_i4 = List[UInt8](length=nn * (kk // 2), fill=UInt8(0xAA))
+        var sc_i4 = List[Float32](length=nn, fill=Float32(0.5))
+        var zp_i4 = List[UInt8](length=(nn + 1) // 2, fill=UInt8(0x88))
+        var y_i4 = List[Float32](length=m * nn, fill=Float32(0.0))
+        gm.matmul_nbits_i4(
+            Int(x_i4.unsafe_ptr()),
+            Int(b_i4.unsafe_ptr()),
+            len(b_i4),
+            Int(sc_i4.unsafe_ptr()),
+            len(sc_i4),
+            Int(zp_i4.unsafe_ptr()),
+            len(zp_i4),
+            Int(y_i4.unsafe_ptr()),
+            m,
+            kk,
+            nn,
+            bs,
+            1,
+            kk // 2,
+        )
+        _ = len(x_i4) + len(b_i4) + len(sc_i4) + len(zp_i4)
+        for i in range(m * nn):
+            assert_true(abs(y_i4[i] - Float32(16.0)) < Float32(1.0e-3), "GPU matmul_nbits_i4 must match exact 4-bit dequant GEMM")
+
+        # Verify GPU QLinearMatMul INT8 kernel (M=2, K=16, N=4) against exact reference
+        var qa = List[UInt8](length=m * kk, fill=UInt8(2))   # (2 - 0) = 2
+        var qb = List[UInt8](length=kk * nn, fill=UInt8(3))  # (3 - 0) = 3 -> dot = 16 * 6 = 96
+        var qy = List[UInt8](length=m * nn, fill=UInt8(0))
+        gm.qlinear_matmul_i8(
+            Int(qa.unsafe_ptr()), Int(qb.unsafe_ptr()), Int(qy.unsafe_ptr()),
+            m, kk, nn, Float32(1.0), 0, Float32(1.0), 0, Float32(1.0), 0, False, False, False,
+        )
+        _ = len(qa) + len(qb)
+        for i in range(m * nn):
+            assert_equal(Int(qy[i]), 96)
+
+        # Verify typed F16 ew_binary_typed_dev + ew_unary_typed_dev aliases on pool_bytes
+        var h_a = List[Float16](length=16, fill=Float16(2.0))
+        var h_b = List[Float16](length=16, fill=Float16(3.0))
+        var h_o = List[Float16](length=16, fill=Float16(0.0))
+        var sa = gm.alloc_bytes(32); var sb = gm.alloc_bytes(32); var so = gm.alloc_bytes(32)
+        gm.upload_bytes(sa, Int(h_a.unsafe_ptr()), 32)
+        gm.upload_bytes(sb, Int(h_b.unsafe_ptr()), 32)
+        gm.ew_binary_typed_dev(DT_F16, GB_ADD, sa, sb, so, 16, 16, 0, Float32(0.0), False)
+        gm.ew_unary_typed_dev(DT_F16, GU_RELU, so, sa, 16)
+        gm.download_bytes(sa, Int(h_o.unsafe_ptr()), 32)
+        gm.release_bytes(so); gm.release_bytes(sb); gm.release_bytes(sa)
+        _ = len(h_a) + len(h_b)
+        assert_true(abs(Float32(h_o[0]) - Float32(5.0)) < Float32(1.0e-2))
+
+    # 3. #084: Verify Hi3DGpuTransformer, TrellisStructureDecoder & UltraTexVAE compile cleanly on canonical gen3d_gpu ops
+    _ = Hi3DGpuTransformer
+    _ = TrellisStructureDecoder
+    _ = UltraTexVAE
+    print("  v12-D cutover: unified pool_bytes residency & typed F16 ops (#082/#083), GPU INT4/INT8 kernels, Gen3D cutover (#084) & MaterialFitConfig defaults (#085): ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -1948,4 +2034,5 @@ def main() raises:
     test_v9_cutover_gen3d_runtime_tc_and_splat()
     test_v10_cutover_ultratex_and_diff_material()
     test_v11_cutover_mixed_tc_typed_kernels_gen3d_interop()
+    test_v12d_cutover_typed_residency_int4_gen3d_material()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

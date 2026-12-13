@@ -4793,10 +4793,13 @@ def _sample_categorical(probs: List[Float32], n_act: Int, mut rng: UInt32) -> In
 
 
 struct LeaguePolicy(Copyable, Movable):
-    """Named neural policy snapshot usable inside `SelfPlayLeague` / `LeaguePolicyBridge`."""
+    """Named neural policy snapshot usable inside `SelfPlayLeague` / `LeaguePolicyBridge`
+    across Discrete, Continuous, and Hybrid (`ActionSpec`) spaces."""
 
     var name: String
     var policy: NeuralPolicyComponent
+    var action_spec: ActionSpec
+    var log_std: List[Float32]
     var frozen: Bool
     var elo_index: Int
 
@@ -4806,9 +4809,20 @@ struct LeaguePolicy(Copyable, Movable):
         var policy: NeuralPolicyComponent,
         frozen: Bool = True,
         elo_index: Int = -1,
+        action_spec: ActionSpec = ActionSpec.discrete(0),
+        log_std: List[Float32] = List[Float32](),
     ):
+        var spec = action_spec.copy()
+        if spec.kind == ACTION_SPACE_DISCRETE and spec.num_discrete <= 1 and policy.act_dim > 1:
+            spec = ActionSpec.discrete(policy.act_dim)
+        var cdim = max(1, spec.continuous_dim if spec.continuous_dim > 0 else policy.act_dim)
+        var ls = List[Float32](length=cdim, fill=Float32(-0.4))
+        for i in range(min(cdim, len(log_std))):
+            ls[i] = log_std[i]
         self.name = name
         self.policy = policy^
+        self.action_spec = spec^
+        self.log_std = ls^
         self.frozen = frozen
         self.elo_index = elo_index
 
@@ -4839,6 +4853,81 @@ struct LeaguePolicy(Copyable, Movable):
             act = _sample_categorical(probs, n_act, rng)
         var lp = log(max(Float32(1.0e-8), probs[act]))
         return (act, lp)
+
+    def select_continuous_action(
+        self,
+        obs: List[Float32],
+        spec: ActionSpec,
+        mut rng: UInt32,
+        deterministic: Bool = False,
+    ) -> Tuple[List[Float32], Float32]:
+        """Samples a bounded diagonal-Gaussian continuous action vector and its log-prob."""
+        var cdim = max(1, spec.continuous_dim if spec.continuous_dim > 0 else self.policy.act_dim)
+        var p_obs = List[Float32](length=self.policy.obs_dim, fill=Float32(0.0))
+        for i in range(min(self.policy.obs_dim, len(obs))):
+            p_obs[i] = obs[i]
+        var raw = List[Float32](length=max(1, self.policy.act_dim), fill=Float32(0.0))
+        self.policy.evaluate_into(p_obs, raw)
+        var c_act = List[Float32](length=cdim, fill=Float32(0.0))
+        var lp = Float32(0.0)
+        for d in range(cdim):
+            var mu_d = raw[d] if d < len(raw) else Float32(0.0)
+            var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+            var sigma = exp(ls)
+            var val = mu_d if deterministic else (mu_d + sigma * _rand_normal(rng))
+            var lo = spec.low[d] if d < len(spec.low) else Float32(-1.0)
+            var hi = spec.high[d] if d < len(spec.high) else Float32(1.0)
+            var ca = _clamp(val, lo, hi)
+            c_act[d] = ca
+            var z = (ca - mu_d) / max(Float32(1.0e-4), sigma)
+            lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+        return (c_act^, lp)
+
+    def select_hybrid_action(
+        self,
+        obs: List[Float32],
+        mask: List[Bool],
+        spec: ActionSpec,
+        mut rng: UInt32,
+        deterministic: Bool = False,
+    ) -> Tuple[Int, List[Float32], Float32]:
+        """Samples a joint discrete + continuous hybrid action and total log-prob."""
+        var out_dim = max(1, self.policy.act_dim)
+        var nd = max(1, min(spec.num_discrete, max(1, out_dim - 1)))
+        var cdim = max(1, spec.continuous_dim if spec.continuous_dim > 0 else max(1, out_dim - nd))
+        var p_obs = List[Float32](length=self.policy.obs_dim, fill=Float32(0.0))
+        for i in range(min(self.policy.obs_dim, len(obs))):
+            p_obs[i] = obs[i]
+        var raw = List[Float32](length=out_dim, fill=Float32(0.0))
+        self.policy.evaluate_into(p_obs, raw)
+        var d_logits = List[Float32](length=nd, fill=Float32(0.0))
+        for a in range(nd):
+            d_logits[a] = raw[a]
+        var probs = List[Float32](length=nd, fill=Float32(0.0))
+        _masked_softmax_probs(d_logits, mask, nd, probs)
+        var a_disc = 0
+        if deterministic:
+            var best_p = Float32(-1.0)
+            for a in range(nd):
+                if probs[a] > best_p:
+                    best_p = probs[a]
+                    a_disc = a
+        else:
+            a_disc = _sample_categorical(probs, nd, rng)
+        var lp = log(max(Float32(1.0e-8), probs[a_disc]))
+        var c_act = List[Float32](length=cdim, fill=Float32(0.0))
+        for d in range(cdim):
+            var mu_d = raw[nd + d] if (nd + d) < len(raw) else Float32(0.0)
+            var ls = self.log_std[d] if d < len(self.log_std) else Float32(-0.4)
+            var sigma = exp(ls)
+            var val = mu_d if deterministic else (mu_d + sigma * _rand_normal(rng))
+            var lo = spec.low[d] if d < len(spec.low) else Float32(-1.0)
+            var hi = spec.high[d] if d < len(spec.high) else Float32(1.0)
+            var ca = _clamp(val, lo, hi)
+            c_act[d] = ca
+            var z = (ca - mu_d) / max(Float32(1.0e-4), sigma)
+            lp += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+        return (a_disc, c_act^, lp)
 
 
 struct VecMultiAgentBatch(Copyable, Movable):
@@ -5188,7 +5277,13 @@ struct VecPolicyTrainer(Movable):
         return mean_r
 
     def export_league_policy(self, name: String, frozen: Bool = True) -> LeaguePolicy:
-        return LeaguePolicy(name, self.trainer.export_policy_component(), frozen=frozen)
+        return LeaguePolicy(
+            name,
+            self.trainer.export_policy_component(),
+            frozen=frozen,
+            action_spec=self.action_spec,
+            log_std=self.log_std,
+        )
 
     def _ppo_update_discrete(
         mut self,
@@ -5686,17 +5781,24 @@ struct VecPolicyTrainer(Movable):
         base_seed: UInt64 = 100,
         pool_address: Int = 0,
     ) -> GymTrainMetrics:
-        """Runs a vectorized hybrid (`ACTION_SPACE_HYBRID`) masked-Categorical + Gaussian PPO rollout
-        over `VecMultiAgentEnv`, updating both discrete & continuous heads jointly."""
+        """Runs a vectorized `ActionSpec`-dispatched rollout over `VecMultiAgentEnv`:
+        - `ACTION_SPACE_HYBRID`: simultaneous `step_hybrid_batch` + joint masked-Categorical + Gaussian PPO.
+        - `ACTION_SPACE_CONTINUOUS`: `step_continuous_batch` + diagonal-Gaussian PPO.
+        - `ACTION_SPACE_DISCRETE`: `step_joint_batch` + masked-Categorical PPO."""
+        var spec = vec_env.action_spec(agent_id)
+        var effective_kind = self.action_spec.kind if self.action_spec.kind != ACTION_SPACE_DISCRETE else spec.kind
+        if effective_kind == ACTION_SPACE_CONTINUOUS:
+            return self.train_iteration_continuous(vec_env, agent_id, horizon, ppo_epochs, base_seed, pool_address)
+
         var n_envs = vec_env.num_envs()
         var n_steps = max(2, horizon)
         var obs_dim = self.trainer.obs_dim
-        var spec = vec_env.action_spec(agent_id)
         var nd = max(1, min(spec.num_discrete, max(1, self.trainer.act_dim - 1)))
         var cdim = max(1, min(spec.continuous_dim if spec.continuous_dim > 0 else 1, max(1, self.trainer.act_dim - nd)))
         var hid_dim = self.trainer.hid_dim
         var total = n_steps * n_envs
         var ag = max(0, min(vec_env.n_agents - 1, agent_id))
+        var na = vec_env.n_agents
 
         var obs_buf = List[Float32](length=total * obs_dim, fill=Float32(0.0))
         var mask_buf = List[List[Bool]](capacity=total)
@@ -5714,15 +5816,14 @@ struct VecPolicyTrainer(Movable):
         var d_logits = List[Float32](length=nd, fill=Float32(0.0))
         var probs = List[Float32](length=nd, fill=Float32(0.0))
         var v_out = List[Float32](length=1, fill=Float32(0.0))
-        var agent_ids = List[Int](length=n_envs, fill=ag)
 
         for t in range(n_steps):
-            var step_joint = List[Int](length=n_envs * vec_env.n_agents, fill=0)
-            var step_c = List[Float32](length=n_envs * cdim, fill=Float32(0.0))
+            var step_joint = List[Int](length=n_envs * na, fill=0)
+            var step_cont_all = List[Float32](length=n_envs * na * cdim, fill=Float32(0.0))
             for e in range(n_envs):
                 var idx = t * n_envs + e
                 var dst_off = idx * obs_dim
-                var src_slot = e * vec_env.n_agents + ag
+                var src_slot = e * na + ag
                 var src_off = src_slot * vec_env.obs_dim
                 for d in range(min(obs_dim, vec_env.obs_dim)):
                     obs_buf[dst_off + d] = batch.obs[src_off + d]
@@ -5743,7 +5844,7 @@ struct VecPolicyTrainer(Movable):
                     var hi = spec.high[d] if d < len(spec.high) else Float32(1.0)
                     var ca = _clamp(raw_a, lo, hi)
                     cont_buf[idx * cdim + d] = ca
-                    step_c[e * cdim + d] = ca
+                    step_cont_all[(e * na + ag) * cdim + d] = ca
                     var z_eff = (ca - mu_d) / max(Float32(1.0e-4), sigma)
                     lp += Float32(-0.5) * z_eff * z_eff - ls - _LOG_SQRT_2PI
                 disc_buf[idx] = a_disc
@@ -5751,16 +5852,20 @@ struct VecPolicyTrainer(Movable):
                 self.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
                 val_buf[idx] = v_out[0]
                 mask_buf.append(m_copy^)
-                for a_i in range(vec_env.n_agents):
-                    step_joint[e * vec_env.n_agents + a_i] = a_disc if a_i == ag else ((t + e + a_i) % nd)
-            # Alternate discrete joint & continuous stepping so both branches train end-to-end
-            if t % 2 == 0:
-                batch = vec_env.step_joint_batch(step_joint, pool_address, auto_reset=True)
-            else:
-                batch = vec_env.step_continuous_batch(agent_ids, step_c, cdim, pool_address, auto_reset=True)
+                for a_i in range(na):
+                    if a_i == ag:
+                        step_joint[e * na + a_i] = a_disc
+                    else:
+                        step_joint[e * na + a_i] = (t + e + a_i) % nd
+                        for d in range(cdim):
+                            var lo = spec.low[d] if d < len(spec.low) else Float32(-1.0)
+                            var hi = spec.high[d] if d < len(spec.high) else Float32(1.0)
+                            step_cont_all[(e * na + a_i) * cdim + d] = Float32(0.5) * (lo + hi)
+            # Simultaneous joint hybrid stepping on EVERY tick via `step_hybrid_batch`
+            batch = vec_env.step_hybrid_batch(step_joint, step_cont_all, cdim, pool_address, auto_reset=True)
             for e in range(n_envs):
                 var idx = t * n_envs + e
-                rew_buf[idx] = batch.rewards[e * vec_env.n_agents + ag]
+                rew_buf[idx] = batch.rewards[e * na + ag]
                 done_buf[idx] = batch.dones[e]
 
         return self._ppo_update_hybrid(
@@ -5938,8 +6043,8 @@ struct LeaguePolicyBridge(Movable):
         snapshot_every_batches: Int = 0,
     ) -> GymTrainMetrics:
         """Multi-env vectorized neural self-play across all `venv.num_envs()` arenas in parallel
-        via `VecMultiAgentEnv.step_joint_batch` + `JobPool`, with per-env Elo matchmaking,
-        per-episode Elo updates, and vectorized PPO update."""
+        via `ActionSpec`-dispatched `step_joint_batch` (discrete) or `step_hybrid_batch`
+        (continuous / hybrid) + `JobPool`, with per-env Elo matchmaking and PPO updates."""
         var n_pol = len(self.policies)
         var n_envs = venv.num_envs()
         if n_pol < 2 or focal_idx < 0 or focal_idx >= n_pol or n_envs <= 0:
@@ -5950,6 +6055,17 @@ struct LeaguePolicyBridge(Movable):
         var hid_dim = focal_trainer.trainer.hid_dim
         var steps = max(1, n_steps)
         var na = venv.n_agents
+        var env_spec = venv.action_spec(0)
+        var eff_kind = focal_trainer.action_spec.kind
+        var use_spec = focal_trainer.action_spec.copy()
+        if eff_kind == ACTION_SPACE_DISCRETE and env_spec.kind != ACTION_SPACE_DISCRETE:
+            if (
+                (env_spec.kind == ACTION_SPACE_HYBRID and act_dim >= env_spec.num_discrete + env_spec.continuous_dim)
+                or (env_spec.kind == ACTION_SPACE_CONTINUOUS and act_dim >= env_spec.continuous_dim)
+            ):
+                eff_kind = env_spec.kind
+                use_spec = env_spec.copy()
+
         var opp_indices = List[Int](capacity=n_envs)
         var focal_seats = List[Int](capacity=n_envs)
         for ei in range(n_envs):
@@ -5968,13 +6084,164 @@ struct LeaguePolicyBridge(Movable):
 
         var h0 = List[Float32](length=hid_dim, fill=Float32(0.0))
         var h1 = List[Float32](length=hid_dim, fill=Float32(0.0))
-        var logits = List[Float32](length=act_dim, fill=Float32(0.0))
-        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
+        var raw_out = List[Float32](length=act_dim, fill=Float32(0.0))
         var v_out = List[Float32](length=1, fill=Float32(0.0))
         var x_tmp = List[Float32](length=obs_dim, fill=Float32(0.0))
         var opp_obs = List[Float32](length=obs_dim, fill=Float32(0.0))
         var joint_acts = List[Int](length=n_envs * na, fill=0)
 
+        if eff_kind == ACTION_SPACE_HYBRID:
+            var nd = max(1, min(use_spec.num_discrete, max(1, act_dim - 1)))
+            var cdim = max(1, min(use_spec.continuous_dim if use_spec.continuous_dim > 0 else 1, max(1, act_dim - nd)))
+            var d_logits = List[Float32](length=nd, fill=Float32(0.0))
+            var probs = List[Float32](length=nd, fill=Float32(0.0))
+            var cont_buf = List[Float32](capacity=steps * n_envs * cdim)
+            var joint_cont = List[Float32](length=n_envs * na * cdim, fill=Float32(0.0))
+            for t in range(steps):
+                for ei in range(n_envs):
+                    var f_seat = focal_seats[ei]
+                    var o_seat = 1 - f_seat
+                    var f_slot = ei * na + f_seat
+                    var o_slot = ei * na + o_seat
+                    var f_ob = f_slot * venv.obs_dim
+                    var o_ob = o_slot * venv.obs_dim
+                    for d in range(obs_dim):
+                        var fv = batch.obs[f_ob + d] if d < venv.obs_dim else Float32(0.0)
+                        x_tmp[d] = fv
+                        obs_buf.append(fv)
+                        opp_obs[d] = batch.obs[o_ob + d] if d < venv.obs_dim else Float32(0.0)
+                    var mf = batch.masks[f_slot].copy()
+                    var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+                    focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, raw_out)
+                    for a in range(nd):
+                        d_logits[a] = raw_out[a]
+                    _masked_softmax_probs(d_logits, mf, nd, probs)
+                    var af = _sample_categorical(probs, nd, focal_trainer.trainer.rng_state)
+                    var lpf = log(max(Float32(1.0e-8), probs[af]))
+                    for d in range(cdim):
+                        var mu_d = raw_out[nd + d] if (nd + d) < len(raw_out) else Float32(0.0)
+                        var ls = focal_trainer.log_std[d] if d < len(focal_trainer.log_std) else Float32(-0.4)
+                        var sigma = exp(ls)
+                        var raw_a = mu_d + sigma * _rand_normal(focal_trainer.trainer.rng_state)
+                        var lo = use_spec.low[d] if d < len(use_spec.low) else Float32(-1.0)
+                        var hi = use_spec.high[d] if d < len(use_spec.high) else Float32(1.0)
+                        var ca = _clamp(raw_a, lo, hi)
+                        cont_buf.append(ca)
+                        joint_cont[f_slot * cdim + d] = ca
+                        var z = (ca - mu_d) / max(Float32(1.0e-4), sigma)
+                        lpf += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+                    focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                    var opp_res = self.policies[opp_indices[ei]].select_hybrid_action(
+                        opp_obs, batch.masks[o_slot], use_spec, self.rng_state, deterministic=False
+                    )
+                    joint_acts[f_slot] = af
+                    joint_acts[o_slot] = opp_res[0]
+                    for d in range(cdim):
+                        joint_cont[o_slot * cdim + d] = opp_res[1][d] if d < len(opp_res[1]) else Float32(0.0)
+                    mask_buf.append(mf^)
+                    act_buf.append(af)
+                    old_lp_buf.append(lpf)
+                    val_buf.append(v_out[0])
+                batch = venv.step_hybrid_batch(joint_acts, joint_cont, cdim, pool_address=pool_address, auto_reset=True)
+                for ei in range(n_envs):
+                    var f_seat = focal_seats[ei]
+                    var o_seat = 1 - f_seat
+                    rew_buf.append(batch.rewards[ei * na + f_seat])
+                    done_buf.append(batch.dones[ei] or (t == steps - 1))
+                    if batch.dones[ei]:
+                        var sc_f = 0.5
+                        if batch.winners[ei] == f_seat:
+                            sc_f = 1.0
+                        elif batch.winners[ei] == o_seat:
+                            sc_f = 0.0
+                        self.league.record_match(focal_idx, opp_indices[ei], sc_f)
+                        var pair = self.league.select_matchmaking_pair(focal_idx)
+                        opp_indices[ei] = pair[1] if pair[0] == focal_idx else pair[0]
+                        if randomize_seating:
+                            focal_seats[ei] = 1 - focal_seats[ei]
+            var metrics = focal_trainer._ppo_update_hybrid(
+                obs_buf, mask_buf, act_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf,
+                nd, cdim, steps, n_envs, ppo_epochs,
+            )
+            self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
+            self.policies[focal_idx].action_spec = use_spec.copy()
+            self.policies[focal_idx].log_std = focal_trainer.log_std.copy()
+            if snapshot_every_batches > 0:
+                var snap_name = self.policies[focal_idx].name + "_vec_snap_" + String(len(self.policies))
+                _ = self.snapshot_from_trainer(snap_name, focal_trainer, initial_elo=1200.0)
+            return metrics
+
+        if eff_kind == ACTION_SPACE_CONTINUOUS:
+            var cdim = max(1, min(use_spec.continuous_dim if use_spec.continuous_dim > 0 else act_dim, act_dim))
+            var cont_buf = List[Float32](capacity=steps * n_envs * cdim)
+            var joint_cont = List[Float32](length=n_envs * na * cdim, fill=Float32(0.0))
+            for t in range(steps):
+                for ei in range(n_envs):
+                    var f_seat = focal_seats[ei]
+                    var o_seat = 1 - f_seat
+                    var f_slot = ei * na + f_seat
+                    var o_slot = ei * na + o_seat
+                    var f_ob = f_slot * venv.obs_dim
+                    var o_ob = o_slot * venv.obs_dim
+                    for d in range(obs_dim):
+                        var fv = batch.obs[f_ob + d] if d < venv.obs_dim else Float32(0.0)
+                        x_tmp[d] = fv
+                        obs_buf.append(fv)
+                        opp_obs[d] = batch.obs[o_ob + d] if d < venv.obs_dim else Float32(0.0)
+                    var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
+                    focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, raw_out)
+                    var lpf = Float32(0.0)
+                    for d in range(cdim):
+                        var mu_d = raw_out[d]
+                        var ls = focal_trainer.log_std[d] if d < len(focal_trainer.log_std) else Float32(-0.4)
+                        var sigma = exp(ls)
+                        var raw_a = mu_d + sigma * _rand_normal(focal_trainer.trainer.rng_state)
+                        var lo = use_spec.low[d] if d < len(use_spec.low) else Float32(-1.0)
+                        var hi = use_spec.high[d] if d < len(use_spec.high) else Float32(1.0)
+                        var ca = _clamp(raw_a, lo, hi)
+                        cont_buf.append(ca)
+                        joint_cont[f_slot * cdim + d] = ca
+                        var z = (ca - mu_d) / max(Float32(1.0e-4), sigma)
+                        lpf += Float32(-0.5) * z * z - ls - _LOG_SQRT_2PI
+                    focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)
+                    var opp_res = self.policies[opp_indices[ei]].select_continuous_action(
+                        opp_obs, use_spec, self.rng_state, deterministic=False
+                    )
+                    joint_acts[f_slot] = 0
+                    joint_acts[o_slot] = 0
+                    for d in range(cdim):
+                        joint_cont[o_slot * cdim + d] = opp_res[0][d] if d < len(opp_res[0]) else Float32(0.0)
+                    old_lp_buf.append(lpf)
+                    val_buf.append(v_out[0])
+                batch = venv.step_hybrid_batch(joint_acts, joint_cont, cdim, pool_address=pool_address, auto_reset=True)
+                for ei in range(n_envs):
+                    var f_seat = focal_seats[ei]
+                    var o_seat = 1 - f_seat
+                    rew_buf.append(batch.rewards[ei * na + f_seat])
+                    done_buf.append(batch.dones[ei] or (t == steps - 1))
+                    if batch.dones[ei]:
+                        var sc_f = 0.5
+                        if batch.winners[ei] == f_seat:
+                            sc_f = 1.0
+                        elif batch.winners[ei] == o_seat:
+                            sc_f = 0.0
+                        self.league.record_match(focal_idx, opp_indices[ei], sc_f)
+                        var pair = self.league.select_matchmaking_pair(focal_idx)
+                        opp_indices[ei] = pair[1] if pair[0] == focal_idx else pair[0]
+                        if randomize_seating:
+                            focal_seats[ei] = 1 - focal_seats[ei]
+            var metrics = focal_trainer._ppo_update_continuous(
+                obs_buf, cont_buf, old_lp_buf, rew_buf, val_buf, done_buf, cdim, steps, n_envs, ppo_epochs
+            )
+            self.policies[focal_idx].policy = focal_trainer.trainer.export_policy_component()
+            self.policies[focal_idx].action_spec = use_spec.copy()
+            self.policies[focal_idx].log_std = focal_trainer.log_std.copy()
+            if snapshot_every_batches > 0:
+                var snap_name = self.policies[focal_idx].name + "_vec_snap_" + String(len(self.policies))
+                _ = self.snapshot_from_trainer(snap_name, focal_trainer, initial_elo=1200.0)
+            return metrics
+
+        var probs = List[Float32](length=act_dim, fill=Float32(0.0))
         for t in range(steps):
             for ei in range(n_envs):
                 var f_seat = focal_seats[ei]
@@ -5990,8 +6257,8 @@ struct LeaguePolicyBridge(Movable):
                     opp_obs[d] = batch.obs[o_ob + d] if d < venv.obs_dim else Float32(0.0)
                 var mf = batch.masks[f_slot].copy()
                 var x_ptr = FP(unsafe_from_address=Int(x_tmp.unsafe_ptr()))
-                focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, logits)
-                _masked_softmax_probs(logits, mf, act_dim, probs)
+                focal_trainer.trainer.actor.forward_into(x_ptr, h0, h1, raw_out)
+                _masked_softmax_probs(raw_out, mf, act_dim, probs)
                 var af = _sample_categorical(probs, act_dim, focal_trainer.trainer.rng_state)
                 var lpf = log(max(Float32(1.0e-8), probs[af]))
                 focal_trainer.trainer.critic.forward_into(x_ptr, h0, h1, v_out)

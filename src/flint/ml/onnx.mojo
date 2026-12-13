@@ -29,7 +29,7 @@ from flint.ml.ops_ext import (
 )
 from flint.ml.ops_conv2d import conv2d_nchw, conv2d_nchw_gpu
 from flint.ml.ops_image import par_leaky_relu, par_clip, resize2d, pad2d_constant
-from flint.ml.gpu import GpuMatmul, FP, gpu_binary_supported, gpu_unary_supported, GU_BF16
+from flint.ml.gpu import GpuMatmul, FP, dtype_byte_size, gpu_binary_supported, gpu_unary_supported, GU_BF16
 from flint.ml.tensor import (
     Tensor,
     DT_F32,
@@ -605,8 +605,10 @@ struct OnnxModel(Movable):
     var use_tensor_cores: Bool
     var resident: Bool
     var dslot: List[Int]
+    var dslot_dtype: List[Int]
     var host_ok: List[Bool]
     var pend_slot: List[Int]
+    var pend_dtype: List[Int]
     var pend_host: List[Bool]
     var split_outs: List[Tensor]
     var ext: ExternalData        # mapped `.onnx.data` side files (graphs saved with external data)
@@ -637,8 +639,10 @@ struct OnnxModel(Movable):
         self.use_tensor_cores = False
         self.resident = False
         self.dslot = List[Int]()
+        self.dslot_dtype = List[Int]()
         self.host_ok = List[Bool]()
         self.pend_slot = List[Int]()
+        self.pend_dtype = List[Int]()
         self.pend_host = List[Bool]()
         self.split_outs = List[Tensor]()
         self.ext = ExternalData(String())
@@ -735,6 +739,18 @@ struct OnnxModel(Movable):
             return Tensor()
         var qshape = q.shape.copy()
         if self.resident:
+            var dt = self._slot_dtype(qi)
+            if dt == self._slot_dtype(ki) and dt == self._slot_dtype(vi):
+                var sq = self._dev_slot(qi)
+                var sk = self._dev_slot(ki)
+                var sv = self._dev_slot(vi)
+                var outd = self._dev_out(qshape^, dt)
+                if self.gpu.value().attention_typed_dev(dt, sq, sk, sv, self._pend_slot(), X, L, S, H, D, self.fuse_scale[k]):
+                    return outd^
+                self.gpu.value().release_bytes(self.pend_slot.pop())
+                _ = self.pend_dtype.pop()
+                _ = self.pend_host.pop()
+                return Tensor()
             var pq = self._dev(qi)
             var pk = self._dev(ki)
             var pv = self._dev(vi)
@@ -1029,59 +1045,106 @@ struct OnnxModel(Movable):
             return self.gpu.value().name()
         return String("cpu")
 
-    # ------------------------------------------------------------------ device residency
+    # ------------------------------------------------------------------ device residency (byte-typed VRAM pool)
 
     def _grow_slots(mut self):
         while len(self.dslot) < len(self.values):
             self.dslot.append(-1)
+            self.dslot_dtype.append(DT_F32)
             self.host_ok.append(True)
 
     def _on_gpu(self, v: Int) -> Bool:
         return v >= 0 and v < len(self.dslot) and self.dslot[v] >= 0
 
+    def _slot_dtype(self, v: Int) -> Int:
+        if self._on_gpu(v) and v < len(self.dslot_dtype):
+            return self.dslot_dtype[v]
+        if v >= 0 and v < len(self.values):
+            var dt = self.values[v].dtype
+            if dt == DT_F16 or dt == DT_BF16:
+                return dt
+        return DT_F32
+
     def _drop_slot(mut self, v: Int):
         if self._on_gpu(v):
-            self.gpu.value().release(self.dslot[v])
+            self.gpu.value().release_bytes(self.dslot[v])
             self.dslot[v] = -1
+            self.dslot_dtype[v] = DT_F32
             self.host_ok[v] = True
 
     def _ensure_host(mut self, v: Int) raises:
-        """Fills the host copy of a device-resident value (once)."""
+        """Fills the host copy of a device-resident byte-pooled value (F32 / F16 / BF16) once."""
         if not self._on_gpu(v) or self.host_ok[v]:
             return
         var n = self.values[v].numel()
-        self.values[v].f = List[Float32](length=n, fill=0.0)
+        var dt = self.dslot_dtype[v] if v < len(self.dslot_dtype) else DT_F32
+        var bpe = dtype_byte_size(dt)
         self.values[v].ext = 0
-        self.gpu.value().download(self.dslot[v], Int(self.values[v].f.unsafe_ptr()), n)
+        if dt == DT_F16 or dt == DT_BF16:
+            self.values[v].dtype = dt
+            self.values[v].raw = List[UInt8](length=n * bpe, fill=0)
+            self.gpu.value().download_bytes(self.dslot[v], Int(self.values[v].raw.unsafe_ptr()), n * bpe)
+            self.values[v].f = List[Float32](length=n, fill=0.0)
+            var raw_addr = Int(self.values[v].raw.unsafe_ptr())
+            for i in range(n):
+                self.values[v].f[i] = _read_compact_elem(raw_addr, dt, Float32(1.0), 0, i)
+        else:
+            self.values[v].dtype = DT_F32
+            self.values[v].f = List[Float32](length=n, fill=0.0)
+            self.gpu.value().download_bytes(self.dslot[v], Int(self.values[v].f.unsafe_ptr()), n * 4)
         self.host_ok[v] = True
 
-    def _dev(mut self, v: Int) raises -> FP:
-        """Device pointer of a float value: its resident buffer, the weight cache for initializers,
-        else an upload (which then stays resident until the value's last use)."""
+    def _dev_slot(mut self, v: Int) raises -> Int:
+        """Byte-pooled VRAM slot (`GpuMatmul.alloc_bytes`) for value `v`, uploading in native F32/F16/BF16 if needed."""
         if self._on_gpu(v):
-            return self.gpu.value().ptr(self.dslot[v])
+            return self.dslot[v]
+        var n = self.values[v].numel()
+        var dt = self.values[v].dtype
+        var use_dt = dt if (dt == DT_F16 or dt == DT_BF16) else DT_F32
+        var bpe = dtype_byte_size(use_dt)
+        var src = self.values[v].raw_ptr() if (use_dt == DT_F16 or use_dt == DT_BF16) else self.values[v].fptr()
+        var slot = self.gpu.value().alloc_bytes(n * bpe)
+        self.gpu.value().upload_bytes(slot, src, n * bpe)
+        self._grow_slots()
+        self.dslot[v] = slot
+        self.dslot_dtype[v] = use_dt
+        self.host_ok[v] = True
+        return slot
+
+    def _dev(mut self, v: Int) raises -> FP:
+        """Device FP32 pointer of a float value: its resident byte-pooled buffer, the weight cache
+        for initializers, else an upload via `alloc_bytes`."""
+        if self._on_gpu(v):
+            return self.gpu.value().ptr_as_fp_bytes(self.dslot[v])
         var n = self.values[v].numel()
         var src = self.values[v].fptr()
         if self.static_value[v]:
             return self.gpu.value().wptr(self.gpu.value().weight((3 << 40) + v * 4, src, 1, n, False))
-        var slot = self.gpu.value().alloc(n)
-        self.gpu.value().upload(slot, src, n)
+        var slot = self.gpu.value().alloc_bytes(n * 4)
+        self.gpu.value().upload_bytes(slot, src, n * 4)
         self._grow_slots()
         self.dslot[v] = slot
+        self.dslot_dtype[v] = DT_F32
         self.host_ok[v] = True
-        return self.gpu.value().ptr(slot)
+        return self.gpu.value().ptr_as_fp_bytes(slot)
 
-    def _dev_out(mut self, var shape: List[Int]) raises -> Tensor:
-        """A float result that lives only on the device (pending for the node's next output)."""
-        var slot = self.gpu.value().alloc(numel_of(shape))
+    def _dev_out(mut self, var shape: List[Int], dtype: Int = DT_F32) raises -> Tensor:
+        """A typed (`DT_F32`/`DT_F16`/`DT_BF16`) result allocated in `GpuMatmul.alloc_bytes`."""
+        var bpe = dtype_byte_size(dtype)
+        var slot = self.gpu.value().alloc_bytes(numel_of(shape) * bpe)
         self.pend_slot.append(slot)
+        self.pend_dtype.append(dtype)
         self.pend_host.append(False)
         var t = Tensor()
+        t.dtype = dtype
         t.shape = shape^
         return t^
 
+    def _pend_slot(self) -> Int:
+        return self.pend_slot[len(self.pend_slot) - 1]
+
     def _pend_ptr(self) -> FP:
-        return self.gpu.value().ptr(self.pend_slot[len(self.pend_slot) - 1])
+        return self.gpu.value().ptr_as_fp_bytes(self._pend_slot())
 
     def _gpu_elementwise(mut self, k: Int) raises -> Tensor:
         """Binary / unary / Cast->BF16 / Gather / Concat / Split / LayerNorm on the GPU when an
@@ -1139,6 +1202,20 @@ struct OnnxModel(Movable):
                     return Tensor()
                 mode = 2
             var scalar: Float32 = 0
+            var dt_a = self._slot_dtype(big)
+            var dt_b = self._slot_dtype(small) if mode != 1 else dt_a
+            if dt_a == dt_b and (dt_a == DT_F16 or dt_a == DT_BF16 or dt_a == DT_F32):
+                var sb: Int
+                if mode == 1:
+                    self._ensure_host(small)
+                    scalar = self.values[small].fget(0)
+                    sb = self._dev_slot(big)
+                else:
+                    sb = self._dev_slot(small)
+                var sa = self._dev_slot(big)
+                var out = self._dev_out(self.values[big].shape.copy(), dt_a)
+                self.gpu.value().ew_binary_typed_dev(dt_a, code, sa, sb, self._pend_slot(), nbig, nsmall, mode, scalar, swap)
+                return out^
             var pb: FP
             if mode == 1:
                 self._ensure_host(small)
@@ -1152,18 +1229,20 @@ struct OnnxModel(Movable):
             return out^
         if op == OP_CAST and self.nodes[k].attr_i("to", DT_F32) == DT_BF16 and self._on_gpu(a) \
                 and self.values[a].is_float() and self.values[a].numel() > 0:
-            var pc = self._dev(a)
-            var outc = self._dev_out(self.values[a].shape.copy())
-            self.gpu.value().unary_dev(GU_BF16, pc, self._pend_ptr(), self.values[a].numel())
+            var dt_a = self._slot_dtype(a)
+            var sa = self._dev_slot(a)
+            var outc = self._dev_out(self.values[a].shape.copy(), dt_a)
+            self.gpu.value().ew_unary_typed_dev(dt_a, GU_BF16, sa, self._pend_slot(), self.values[a].numel())
             return outc^
         if op >= OP_UNARY and op < OP_BINARY:
             var code = op - OP_UNARY
             if not gpu_unary_supported(code) or not self._on_gpu(a) or not self.values[a].is_float() \
                     or self.values[a].numel() <= 0:
                 return Tensor()
-            var pa = self._dev(a)
-            var out = self._dev_out(self.values[a].shape.copy())
-            self.gpu.value().unary_dev(code, pa, self._pend_ptr(), self.values[a].numel())
+            var dt_a = self._slot_dtype(a)
+            var sa = self._dev_slot(a)
+            var out = self._dev_out(self.values[a].shape.copy(), dt_a)
+            self.gpu.value().ew_unary_typed_dev(dt_a, code, sa, self._pend_slot(), self.values[a].numel())
             return out^
         if op == OP_GATHER and self._on_gpu(a) and self.values[a].is_float() and nin == 2:
             var r = self.values[a].rank()
@@ -1318,6 +1397,16 @@ struct OnnxModel(Movable):
             if gi < 0 or gi >= len(self.values) or not self.static_value[gi] or self.values[gi].numel() != n \
                     or (bi >= 0 and (bi >= len(self.values) or not self.static_value[bi] or self.values[bi].numel() != n)):
                 return Tensor()
+            var dt_a = self._slot_dtype(a)
+            if (dt_a == DT_F16 or dt_a == DT_BF16) and self.values[gi].dtype == dt_a and (bi < 0 or self.values[bi].dtype == dt_a):
+                var sx = self._dev_slot(a)
+                var sg = self._dev_slot(gi)
+                var sb = self._dev_slot(bi) if bi >= 0 else sg
+                var out = self._dev_out(self.values[a].shape.copy(), dt_a)
+                self.gpu.value().layer_norm_typed_dev(
+                    dt_a, sx, sg, sb, self._pend_slot(), self.values[a].numel() // n, n, eps, bi >= 0
+                )
+                return out^
             var pg = self._dev(gi)
             var pbb = pg
             if bi >= 0:
@@ -1654,6 +1743,7 @@ struct OnnxModel(Movable):
                 continue
             var outs: List[Tensor]
             self.pend_slot.clear()
+            self.pend_dtype.clear()
             self.pend_host.clear()
             var t0 = perf_counter_ns() if self.profiling else 0
             try:
@@ -1678,6 +1768,7 @@ struct OnnxModel(Movable):
             while j >= 0:
                 var t = outs.pop()
                 var ps = self.pend_slot[j] if j < len(self.pend_slot) else -1
+                var pdt = self.pend_dtype[j] if j < len(self.pend_dtype) else DT_F32
                 if j < len(self.nodes[k].outputs) and self.nodes[k].outputs[j] >= 0:
                     var v = self.nodes[k].outputs[j]
                     if trace:
@@ -1687,9 +1778,10 @@ struct OnnxModel(Movable):
                     self.values[v] = t^
                     if ps >= 0:
                         self.dslot[v] = ps
+                        self.dslot_dtype[v] = pdt
                         self.host_ok[v] = self.pend_host[j]
                 elif ps >= 0:
-                    self.gpu.value().release(ps)
+                    self.gpu.value().release_bytes(ps)
                 j -= 1
             for ii in range(len(self.nodes[k].inputs)):
                 var v = self.nodes[k].inputs[ii]
@@ -1832,8 +1924,10 @@ struct OnnxModel(Movable):
             if self._on_gpu(in0_opt):
                 # the device buffer moves with the value
                 self.pend_slot.append(self.dslot[in0_opt])
+                self.pend_dtype.append(self.dslot_dtype[in0_opt])
                 self.pend_host.append(self.host_ok[in0_opt])
                 self.dslot[in0_opt] = -1
+                self.dslot_dtype[in0_opt] = DT_F32
                 self.host_ok[in0_opt] = True
             self.values.append(Tensor())
             self.values.swap_elements(in0_opt, len(self.values) - 1)
@@ -2305,8 +2399,28 @@ struct OnnxModel(Movable):
             var bp_addr = bp.ext if bp.ext != 0 else (Int(bp.raw.unsafe_ptr()) if len(bp.raw) > 0 else 0)
             var bp_len = bp.numel() if bp.ext != 0 else len(bp.raw)
             var dst = Tensor.zeros([m, n_out])
+            # GPU INT4 MatMulNBits kernel when GPU is active and weights are 4-bit
+            if self.gpu and bits == 4 and m * n_out >= 32 and bp_addr != 0 and x.dtype == DT_F32 and bsc.dtype == DT_F32:
+                var zp_addr = 0
+                var zp_len = 0
+                if zpi >= 0:
+                    ref zt = self.values[zpi]
+                    zp_addr = zt.ext if zt.ext != 0 else (Int(zt.raw.unsafe_ptr()) if len(zt.raw) > 0 else 0)
+                    zp_len = zt.numel() if zt.ext != 0 else len(zt.raw)
+                self.gpu.value().matmul_nbits_i4(
+                    x.fptr(), bp_addr, bp_len, bsc.fptr(), bsc.numel(), zp_addr, zp_len,
+                    dst.fptr(), m, kk, n_out, block_size, n_blocks, blob_bytes,
+                )
+                out.append(dst^)
+                return out^
+            # SIMD8 vectorized CPU INT4/INT8 block-quantized MatMulNBits
+            var x_addr = x.fptr() if x.dtype == DT_F32 else 0
+            var xp = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=x_addr)
+            var bpp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr)
             for r in range(m):
+                var row_base = r * kk
                 for col in range(n_out):
+                    var acc_v = SIMD[DType.float32, 8](0.0)
                     var acc = Float32(0.0)
                     for bi in range(n_blocks):
                         var sc_idx = col * n_blocks + bi
@@ -2325,19 +2439,39 @@ struct OnnxModel(Movable):
                         var b_base = (col * n_blocks + bi) * blob_bytes
                         var k_start = bi * block_size
                         var k_end = min(kk, k_start + block_size)
-                        for ki in range(k_start, k_end):
+                        var ki = k_start
+                        if bits == 4 and bp_addr != 0 and x_addr != 0:
+                            var zp_vec = SIMD[DType.float32, 8](zp_v)
+                            var sc_vec = SIMD[DType.float32, 8](sc_v)
+                            while ki + 8 <= k_end and (b_base + ((ki - k_start) >> 1) + 4) <= bp_len:
+                                var bo = b_base + ((ki - k_start) >> 1)
+                                var b0 = Int(bpp.unsafe_offset(bo + 0).unsafe_load())
+                                var b1 = Int(bpp.unsafe_offset(bo + 1).unsafe_load())
+                                var b2 = Int(bpp.unsafe_offset(bo + 2).unsafe_load())
+                                var b3 = Int(bpp.unsafe_offset(bo + 3).unsafe_load())
+                                var qv = SIMD[DType.float32, 8](
+                                    Float32(b0 & 0xF), Float32((b0 >> 4) & 0xF),
+                                    Float32(b1 & 0xF), Float32((b1 >> 4) & 0xF),
+                                    Float32(b2 & 0xF), Float32((b2 >> 4) & 0xF),
+                                    Float32(b3 & 0xF), Float32((b3 >> 4) & 0xF),
+                                )
+                                var xv = xp.unsafe_offset(row_base + ki).unsafe_load[width=8]()
+                                acc_v = xv.fma((qv - zp_vec) * sc_vec, acc_v)
+                                ki += 8
+                        while ki < k_end:
                             var local_k = ki - k_start
-                            var qv: Float32
+                            var qv_s: Float32
                             if bits == 4:
                                 var byte_idx = b_base + (local_k >> 1)
-                                var bval = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr).unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
-                                qv = Float32((bval & 0xF) if (local_k & 1) == 0 else ((bval >> 4) & 0xF))
+                                var bval = Int(bpp.unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
+                                qv_s = Float32((bval & 0xF) if (local_k & 1) == 0 else ((bval >> 4) & 0xF))
                             else:
                                 var byte_idx = b_base + local_k
-                                var bval = Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=bp_addr).unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
-                                qv = Float32(bval)
-                            acc += x.fget(r * kk + ki) * ((qv - zp_v) * sc_v)
-                    dst.f[r * n_out + col] = acc
+                                var bval = Int(bpp.unsafe_offset(byte_idx).unsafe_load()) if (bp_addr != 0 and byte_idx < bp_len) else 0
+                                qv_s = Float32(bval)
+                            acc += x.fget(row_base + ki) * ((qv_s - zp_v) * sc_v)
+                            ki += 1
+                    dst.f[r * n_out + col] = acc + acc_v.reduce_add()
             out.append(dst^)
         elif op == OP_QLINEAR_MATMUL:
             # Inputs: a, a_scale, a_zp, b, b_scale, b_zp, y_scale, y_zp
@@ -2361,20 +2495,47 @@ struct OnnxModel(Movable):
             var yzp = y_zp.int_at(0)
             var is_signed = y_zp.dtype == DT_I8
             var raw = List[UInt8](length=m * n, fill=0)
-            for r in range(m):
-                for c in range(n):
-                    var acc = Float32(0.0)
+            var a_raw_addr = x.ext if x.ext != 0 else (Int(x.raw.unsafe_ptr()) if len(x.raw) >= m * kk else 0)
+            var b_raw_addr = b_t.ext if b_t.ext != 0 else (Int(b_t.raw.unsafe_ptr()) if len(b_t.raw) >= kk * n else 0)
+            if self.gpu and m * n >= 64 and a_raw_addr != 0 and b_raw_addr != 0 and (x.dtype == DT_I8 or x.dtype == DT_U8) and (b_t.dtype == DT_I8 or b_t.dtype == DT_U8):
+                self.gpu.value().qlinear_matmul_i8(
+                    a_raw_addr, b_raw_addr, Int(raw.unsafe_ptr()), m, kk, n,
+                    asc, azp, bsc, bzp, ysc, yzp, x.dtype == DT_I8, b_t.dtype == DT_I8, is_signed,
+                )
+            else:
+                # SIMD8 vectorized CPU QLinearMatMul with transposed B packing
+                var a_f = List[Float32](length=m * kk, fill=Float32(0.0))
+                var bt_f = List[Float32](length=n * kk, fill=Float32(0.0))
+                var comb_scale = (asc * bsc) / ysc
+                for r in range(m):
                     for q in range(kk):
-                        var av = Float32(x.int_at(r * kk + q) - azp) * asc
-                        var bv = Float32(b_t.int_at(q * n + c) - bzp) * bsc
-                        acc += av * bv
-                    var qf = acc / ysc + Float32(yzp)
-                    var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
-                    if is_signed:
-                        qi = max(-128, min(127, qi))
-                    else:
-                        qi = max(0, min(255, qi))
-                    raw[r * n + c] = UInt8(qi & 0xFF)
+                        a_f[r * kk + q] = Float32(x.int_at(r * kk + q) - azp)
+                for q in range(kk):
+                    for c in range(n):
+                        bt_f[c * kk + q] = Float32(b_t.int_at(q * n + c) - bzp)
+                var ap = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(a_f.unsafe_ptr()))
+                var bp_f = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=Int(bt_f.unsafe_ptr()))
+                for r in range(m):
+                    var ar = r * kk
+                    for c in range(n):
+                        var br = c * kk
+                        var acc_v = SIMD[DType.float32, 8](0.0)
+                        var q = 0
+                        while q + 8 <= kk:
+                            acc_v = ap.unsafe_offset(ar + q).unsafe_load[width=8]().fma(bp_f.unsafe_offset(br + q).unsafe_load[width=8](), acc_v)
+                            q += 8
+                        var acc = acc_v.reduce_add()
+                        while q < kk:
+                            acc += a_f[ar + q] * bt_f[br + q]
+                            q += 1
+                        var qf = acc * comb_scale + Float32(yzp)
+                        var qi = Int(qf + Float32(0.5)) if qf >= Float32(0.0) else Int(qf - Float32(0.5))
+                        if is_signed:
+                            qi = max(-128, min(127, qi))
+                        else:
+                            qi = max(0, min(255, qi))
+                        raw[r * n + c] = UInt8(qi & 0xFF)
+                _ = len(a_f); _ = len(bt_f)
             if is_signed:
                 out.append(Tensor.int8([m, n], raw^, ysc, yzp))
             else:
@@ -2389,12 +2550,32 @@ struct OnnxModel(Movable):
             var kk = x.shape[1]
             var n = b_t.shape[1]
             var dst = List[Int](length=m * n, fill=0)
+            # SIMD8 vectorized INT32 MatMulInteger with transposed B packing
+            var a_i = List[Int32](length=m * kk, fill=Int32(0))
+            var bt_i = List[Int32](length=n * kk, fill=Int32(0))
             for r in range(m):
+                for q in range(kk):
+                    a_i[r * kk + q] = Int32(x.int_at(r * kk + q) - azp)
+            for q in range(kk):
                 for c in range(n):
-                    var acc = 0
-                    for q in range(kk):
-                        acc += (x.int_at(r * kk + q) - azp) * (b_t.int_at(q * n + c) - bzp)
+                    bt_i[c * kk + q] = Int32(b_t.int_at(q * n + c) - bzp)
+            var ap = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=Int(a_i.unsafe_ptr()))
+            var bp_i = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=Int(bt_i.unsafe_ptr()))
+            for r in range(m):
+                var ar = r * kk
+                for c in range(n):
+                    var br = c * kk
+                    var acc_v = SIMD[DType.int32, 8](0)
+                    var q = 0
+                    while q + 8 <= kk:
+                        acc_v += ap.unsafe_offset(ar + q).unsafe_load[width=8]() * bp_i.unsafe_offset(br + q).unsafe_load[width=8]()
+                        q += 8
+                    var acc = Int(acc_v.reduce_add())
+                    while q < kk:
+                        acc += Int(a_i[ar + q]) * Int(bt_i[br + q])
+                        q += 1
                     dst[r * n + c] = acc
+            _ = len(a_i); _ = len(bt_i)
             out.append(Tensor.ints(DT_I32, [m, n], dst^))
         else:
             raise Error("operator not implemented")

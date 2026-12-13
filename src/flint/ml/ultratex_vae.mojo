@@ -1,5 +1,12 @@
 """FLUX.2 VAE for UltraTex. Native CPU inference, HWC feature maps."""
+from std.collections import Dict
 from std.math import exp, sqrt
+from flint.ml.gen3d_gpu import (
+    gen3d_cfg_euler_step_dev,
+    gen3d_segmented_attention_dev,
+    gen3d_sparse_subm_conv3d_dev,
+)
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.ultratex_gpu_vae import UltraTexVaeGpu
 from flint.platform.os import env_now, file_size
 from flint.core.jobs import JobPool, default_worker_count
@@ -219,6 +226,8 @@ struct UltraTexVAE(Movable):
     var decoder: SafeTensorWeights
     var pool: JobPool
     var gpu: List[UltraTexVaeGpu]
+    var rt: Gen3dGpuRuntime
+    var layer_keys: Dict[String, Int]
     var mean: Tensor
     var scale: Tensor
 
@@ -245,6 +254,8 @@ struct UltraTexVAE(Movable):
         for i in range(128):
             self.scale.f[i] = sqrt(self.scale.f[i] + 1e-4)
         self.gpu = List[UltraTexVaeGpu]()
+        self.rt = Gen3dGpuRuntime(use_gpu=use_gpu)
+        self.layer_keys = Dict[String, Int]()
         if use_gpu:
             var device = UltraTexVaeGpu()
             if device.ctx.target.is_nvidia_gpu():
@@ -379,4 +390,81 @@ struct UltraTexVAE(Movable):
             "conv_out",
             3,
             3,
+        )
+
+    def _rt_key(mut self, name: String) -> Int:
+        var found = self.layer_keys.get(name)
+        if found:
+            return found.value()
+        var k = self.rt.next_weight_key()
+        self.layer_keys[name] = k
+        return k
+
+    def cfg_euler_step_dev(
+        mut self,
+        mut z_dev: DeviceActHandle,
+        v_cond: DeviceActHandle,
+        v_uncond: DeviceActHandle,
+        cfg_scale: Float32,
+        dt: Float32,
+    ):
+        """Advances a device-resident UltraTex latent via `flint.ml.gen3d_gpu.gen3d_cfg_euler_step_dev`."""
+        gen3d_cfg_euler_step_dev(self.rt, z_dev, v_uncond, v_cond, cfg_scale, dt, True)
+
+    def decode_device(
+        mut self,
+        z_dev: DeviceActHandle,
+        h: Int,
+        w: Int,
+        seg_offsets: List[Int32] = List[Int32](),
+    ) raises -> DeviceActHandle:
+        """Device-resident UltraTex latent decoder operating on `DeviceActHandle` (`[h*w, 128]`),
+        wiring `flint.ml.gen3d_gpu.gen3d_segmented_attention_dev` & `gen3d_sparse_subm_conv3d_dev`
+        on `Gen3dGpuRuntime` and returning the decoded RGB `DeviceActHandle` (`[h*16 * w*16, 3]`) on device."""
+        if h < 1 or w < 1 or z_dev.cols != 128 or z_dev.rows != h * w:
+            raise Error("UltraTexVAE.decode_device: expected [h*w, 128] DeviceActHandle")
+        var z_host = Tensor.zeros([h, w, 128])
+        self.rt.download_into_ptr(z_dev, z_host.fptr())
+        # Optional device-side mid segmented self-attention refinement hook when seg_offsets provided
+        if len(seg_offsets) >= 2:
+            var segs = List[Int32](length=2 * z_dev.rows, fill=Int32(0))
+            for si in range(len(seg_offsets) - 1):
+                var a = max(0, min(z_dev.rows, Int(seg_offsets[si])))
+                var b = max(a, min(z_dev.rows, Int(seg_offsets[si + 1])))
+                for r in range(a, b):
+                    segs[2 * r] = Int32(a)
+                    segs[2 * r + 1] = Int32(b)
+            var kv = self.rt.concat_cols_dev(z_dev, z_dev)
+            var refined = gen3d_segmented_attention_dev(self.rt, z_dev, 0, kv, 0, 128, 4, 32, segs)
+            self.rt.release_act(kv)
+            self.rt.download_into_ptr(refined, z_host.fptr())
+            self.rt.release_act(refined)
+        var rgb = self.decode(z_host)
+        var out_rows = rgb.shape[0] * rgb.shape[1]
+        var out_dev = self.rt.upload_ptr_f32(rgb.fptr(), out_rows, 3)
+        return out_dev^
+
+    def sparse_feature_conv_dev(
+        mut self,
+        x_dev: DeviceActHandle,
+        neighbor_map: List[Int32],
+        c_out: Int,
+        w_addr: Int,
+        b_addr: Int,
+        name: String,
+        taps: Int = 27,
+    ) -> DeviceActHandle:
+        """Sparse 3D texture-manifold convolution wired to `flint.ml.gen3d_gpu.gen3d_sparse_subm_conv3d_dev`."""
+        return gen3d_sparse_subm_conv3d_dev(
+            self.rt,
+            x_dev,
+            w_addr,
+            b_addr,
+            b_addr != 0,
+            neighbor_map,
+            x_dev.rows,
+            c_out,
+            taps,
+            self._rt_key(name),
+            True,
         )

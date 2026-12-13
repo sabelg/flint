@@ -1543,6 +1543,123 @@ def _dequant_i8_to_f32_kernel(
         dst.unsafe_offset(i).unsafe_store(q * scale)
 
 
+def _copy_bytes_kernel(
+    src: Pointer[UInt8, MutAnyOrigin],
+    dst: Pointer[UInt8, MutAnyOrigin],
+    n_bytes: Int32,
+):
+    var i = Int(global_idx.x)
+    if i < Int(n_bytes):
+        dst.unsafe_offset(i).unsafe_store(src.unsafe_offset(i).unsafe_load())
+
+
+def _matmul_nbits_i4_kernel(
+    a: FP,
+    bp: Pointer[UInt8, MutAnyOrigin],
+    scales: FP,
+    zp: Pointer[UInt8, MutAnyOrigin],
+    c: FP,
+    m: Int32,
+    kk: Int32,
+    n_out: Int32,
+    block_size: Int32,
+    n_blocks: Int32,
+    blob_bytes: Int32,
+    has_zp: Int32,
+):
+    """GPU INT4 block-quantized MatMulNBits kernel (`A[M,K] @ dequant(B_i4[N,n_blocks,blob])^T`)."""
+    var idx = Int(global_idx.x)
+    var total = Int(m) * Int(n_out)
+    if idx >= total:
+        return
+    var r = idx // Int(n_out)
+    var col = idx % Int(n_out)
+    var K = Int(kk)
+    var bs = Int(block_size)
+    var nb = Int(n_blocks)
+    var bb = Int(blob_bytes)
+    var acc = Float32(0.0)
+    var a_row = r * K
+    for bi in range(nb):
+        var sc_idx = col * nb + bi
+        var sc_v = scales.unsafe_offset(sc_idx).unsafe_load()
+        var zp_v = Float32(8.0)
+        if has_zp != 0:
+            var zb = Int(zp.unsafe_offset(sc_idx >> 1).unsafe_load())
+            zp_v = Float32((zb & 0xF) if (sc_idx & 1) == 0 else ((zb >> 4) & 0xF))
+        var b_base = sc_idx * bb
+        var k_start = bi * bs
+        var k_end = min(K, k_start + bs)
+        var ki = k_start
+        while ki + 1 < k_end:
+            var lk = ki - k_start
+            var bval = Int(bp.unsafe_offset(b_base + (lk >> 1)).unsafe_load())
+            var q0 = Float32(bval & 0xF)
+            var q1 = Float32((bval >> 4) & 0xF)
+            acc += a.unsafe_offset(a_row + ki).unsafe_load() * ((q0 - zp_v) * sc_v)
+            acc += a.unsafe_offset(a_row + ki + 1).unsafe_load() * ((q1 - zp_v) * sc_v)
+            ki += 2
+        if ki < k_end:
+            var lk = ki - k_start
+            var bval = Int(bp.unsafe_offset(b_base + (lk >> 1)).unsafe_load())
+            var q0 = Float32((bval & 0xF) if (lk & 1) == 0 else ((bval >> 4) & 0xF))
+            acc += a.unsafe_offset(a_row + ki).unsafe_load() * ((q0 - zp_v) * sc_v)
+    c.unsafe_offset(idx).unsafe_store(acc)
+
+
+def _matmul_qlinear_i8_kernel(
+    a: Pointer[UInt8, MutAnyOrigin],
+    b: Pointer[UInt8, MutAnyOrigin],
+    y: Pointer[UInt8, MutAnyOrigin],
+    m: Int32,
+    kk: Int32,
+    n: Int32,
+    asc: Float32,
+    azp: Int32,
+    bsc: Float32,
+    bzp: Int32,
+    inv_ysc: Float32,
+    yzp: Int32,
+    a_signed: Int32,
+    b_signed: Int32,
+    y_signed: Int32,
+):
+    """GPU INT8/UINT8 QLinearMatMul kernel (`Y = quant((A - azp)*asc @ (B - bzp)*bsc)`)."""
+    var idx = Int(global_idx.x)
+    var total = Int(m) * Int(n)
+    if idx >= total:
+        return
+    var r = idx // Int(n)
+    var col = idx % Int(n)
+    var K = Int(kk)
+    var N = Int(n)
+    var acc_i = Int32(0)
+    var a_row = r * K
+    for q in range(K):
+        var av_u = Int32(Int(a.unsafe_offset(a_row + q).unsafe_load()))
+        var bv_u = Int32(Int(b.unsafe_offset(q * N + col).unsafe_load()))
+        var av = (av_u - Int32(256)) if (a_signed != 0 and av_u >= Int32(128)) else av_u
+        var bv = (bv_u - Int32(256)) if (b_signed != 0 and bv_u >= Int32(128)) else bv_u
+        acc_i += (av - azp) * (bv - bzp)
+    var qf = Float32(acc_i) * (asc * bsc * inv_ysc) + Float32(yzp)
+    var qi = Int32(qf + Float32(0.5)) if qf >= Float32(0.0) else Int32(qf - Float32(0.5))
+    if y_signed != 0:
+        qi = max(Int32(-128), min(Int32(127), qi))
+    else:
+        qi = max(Int32(0), min(Int32(255), qi))
+    y.unsafe_offset(idx).unsafe_store(UInt8(Int(qi) & 0xFF))
+
+
+@always_inline
+def dtype_byte_size(dtype: Int) -> Int:
+    """Byte width per element for ONNX/Gen3D dtypes (`DT_F32`=4, `DT_F16`/`DT_BF16`=2, else 1)."""
+    if dtype == DT_F32:
+        return 4
+    if dtype == DT_F16 or dtype == DT_BF16:
+        return 2
+    return 1
+
+
 struct GpuMatmul(Movable):
     """Resident weights on one MAX `DeviceContext`, keyed by (value id, transposed)."""
     var ctx: DeviceContext
@@ -1834,23 +1951,12 @@ struct GpuMatmul(Movable):
     # ------------------------------------------------------------------ device-resident values
 
     def alloc(mut self, n: Int) raises -> Int:
-        """A free pooled device buffer of at least `n` floats (best fit, else a new one)."""
-        var best = -1
-        for s in range(len(self.pool)):
-            if not self.pool_used[s] and self.pool_cap[s] >= n and (best < 0 or self.pool_cap[s] < self.pool_cap[best]):
-                best = s
-        if best < 0:
-            best = len(self.pool)
-            var cap = max(n, 1)
-            self.pool.append(self.ctx.enqueue_create_buffer[DType.float32](cap))
-            self.pool_cap.append(cap)
-            self.pool_used.append(False)
-        self.pool_used[best] = True
-        return best
+        """A free pooled device buffer of at least `n` floats, unified on `pool_bytes` (`alloc_bytes`)."""
+        return self.alloc_bytes(max(1, n) * 4)
 
     def alloc_bytes(mut self, n_bytes: Int) raises -> Int:
-        """Allocate a free pooled byte-typed (`UInt8`) VRAM buffer of at least `n_bytes` bytes."""
-        var req = max(1, n_bytes)
+        """Allocate a free pooled byte-typed (`UInt8`) VRAM buffer of at least `n_bytes` bytes (4-byte aligned)."""
+        var req = max(4, (n_bytes + 3) & ~3)
         var best = -1
         for s in range(len(self.pool_bytes)):
             if (
@@ -1864,7 +1970,10 @@ struct GpuMatmul(Movable):
             self.pool_bytes.append(self.ctx.enqueue_create_buffer[DType.uint8](req))
             self.pool_bytes_cap.append(req)
             self.pool_bytes_used.append(False)
+            self.pool_cap.append(req // 4)
+            self.pool_used.append(False)
         self.pool_bytes_used[best] = True
+        self.pool_used[best] = True
         return best
 
     def ptr_bytes(self, slot: Int) -> Pointer[UInt8, MutAnyOrigin]:
@@ -1873,6 +1982,22 @@ struct GpuMatmul(Movable):
         if ext:
             return Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ext.value())
         return Pointer[UInt8, MutAnyOrigin](unsafe_from_address=Int(self.pool_bytes[slot].unsafe_ptr()))
+
+    def ptr_as_fp_bytes(self, slot: Int) -> FP:
+        """Typed `FP` view over a `pool_bytes` (or external typed) slot holding F32 data."""
+        return FP(unsafe_from_address=Int(self.ptr_bytes(slot)))
+
+    def copy_bytes_dev(mut self, src_slot: Int, dst_slot: Int, n_bytes: Int) raises:
+        """Device-to-device byte copy between two `pool_bytes` / external slots (zero host sync)."""
+        if n_bytes <= 0:
+            return
+        self.ctx.enqueue_function[_copy_bytes_kernel](
+            self.ptr_bytes(src_slot),
+            self.ptr_bytes(dst_slot),
+            Int32(n_bytes),
+            grid_dim=(n_bytes + EW_BLOCK - 1) // EW_BLOCK,
+            block_dim=EW_BLOCK,
+        )
 
     def _reserve_host_bytes(mut self, n_bytes: Int) raises:
         if n_bytes > self.host_bytes_cap:
@@ -1911,6 +2036,8 @@ struct GpuMatmul(Movable):
             return
         if slot >= 0 and slot < len(self.pool_bytes_used):
             self.pool_bytes_used[slot] = False
+        if slot >= 0 and slot < len(self.pool_used):
+            self.pool_used[slot] = False
 
     def bind_external(mut self, slot: Int, dev_ptr: FP, n: Int) raises:
         """Bind an external GPU buffer (`SharedGpuBuffer` / zero-copy Vulkan interop) at `slot`."""
@@ -2028,41 +2155,23 @@ struct GpuMatmul(Movable):
         return 0
 
     def release(mut self, slot: Int):
-        """Returns a pooled buffer; later kernels on the in-order stream may reuse it safely."""
-        if slot in self.ext_ptrs:
-            self.unbind_external(slot)
-            return
-        if slot >= 0 and slot < len(self.pool_used):
-            self.pool_used[slot] = False
+        """Returns a pooled buffer to the unified `pool_bytes` allocator; safe for in-order reuse."""
+        self.release_bytes(slot)
 
     def sync(mut self) raises:
         self.ctx.synchronize()
 
     def ptr(self, slot: Int) -> FP:
-        var ext = self.ext_ptrs.get(slot)
-        if ext:
-            return FP(unsafe_from_address=ext.value())
-        return _dptr(self.pool[slot])
+        return self.ptr_as_fp_bytes(slot)
 
     def wptr(self, w: Int) -> FP:
         return _dptr(self.buffers[w])
 
     def upload(mut self, slot: Int, src: Int, n: Int) raises:
-        self._reserve(n, 1, 1)
-        self.ctx.synchronize()
-        _ = external_call["memcpy", Int](Int(self.host_a.unsafe_ptr()), src, n * 4)
-        self.ctx.enqueue_copy(self.pool[slot].create_sub_buffer[DType.float32](0, n),
-                              self.host_a.create_sub_buffer[DType.float32](0, n))
-        self.ctx.synchronize()
-        self.uploads += 1
+        self.upload_bytes(slot, src, n * 4)
 
     def download(mut self, slot: Int, dst: Int, n: Int) raises:
-        self._reserve(1, n, 1)
-        self.ctx.enqueue_copy(self.host_c.create_sub_buffer[DType.float32](0, n),
-                              self.pool[slot].create_sub_buffer[DType.float32](0, n))
-        self.ctx.synchronize()
-        _ = external_call["memcpy", Int](dst, Int(self.host_c.unsafe_ptr()), n * 4)
-        self.downloads += 1
+        self.download_bytes(slot, dst, n * 4)
 
     def _launch_mm(mut self, pa: FP, pw: FP, pc: FP, pb: FP, has_bias: Bool, m: Int, k: Int, n: Int) raises:
         if m >= 64:
@@ -2535,7 +2644,7 @@ struct GpuMatmul(Movable):
         var slot = self.alloc(n)
         self.upload(slot, Int(idx.unsafe_ptr()), n)
         var total = n * row
-        self.ctx.enqueue_function[_gather_rows_kernel](src, _dptr(self.pool[slot]), dst, Int32(total), Int32(row),
+        self.ctx.enqueue_function[_gather_rows_kernel](src, self.ptr(slot), dst, Int32(total), Int32(row),
                                                        grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK)
         self.release(slot)
 
@@ -2791,8 +2900,144 @@ struct GpuMatmul(Movable):
         var sc = self.alloc(m * n)
         self.upload(sa, pa_host, m * k)
         self.matmul_compact_dev(
-            dtype, _dptr(self.pool[sa]), w_idx, _dptr(self.pool[sc]), m, k, n, trans_b, bias, bias_key, use_tc
+            dtype, self.ptr(sa), w_idx, self.ptr(sc), m, k, n, trans_b, bias, bias_key, use_tc
         )
         self.download(sc, pc_host, m * n)
         self.release(sc)
         self.release(sa)
+
+    def ew_binary_typed_dev(
+        mut self,
+        dtype: Int,
+        code: Int,
+        slot_a: Int,
+        slot_b: Int,
+        slot_o: Int,
+        n: Int,
+        period: Int,
+        mode: Int,
+        scalar: Float32,
+        swap: Bool,
+    ) raises:
+        """Alias forwarding to `binary_typed_dev` for typed F16/BF16/F32 elementwise binary ops."""
+        self.binary_typed_dev(dtype, code, slot_a, slot_b, slot_o, n, period, mode, scalar, swap)
+
+    def ew_unary_typed_dev(
+        mut self,
+        dtype: Int,
+        code: Int,
+        slot_a: Int,
+        slot_o: Int,
+        n: Int,
+    ) raises:
+        """Alias forwarding to `unary_typed_dev` for typed F16/BF16/F32 elementwise unary ops."""
+        self.unary_typed_dev(dtype, code, slot_a, slot_o, n)
+
+    def matmul_nbits_i4(
+        mut self,
+        a_host: Int,
+        bp_host: Int,
+        bp_bytes: Int,
+        scales_host: Int,
+        scales_len: Int,
+        zp_host: Int,
+        zp_bytes: Int,
+        c_host: Int,
+        m: Int,
+        kk: Int,
+        n_out: Int,
+        block_size: Int,
+        n_blocks: Int,
+        blob_bytes: Int,
+    ) raises:
+        """GPU INT4 block-quantized `MatMulNBits` over byte-pooled VRAM buffers."""
+        var total = m * n_out
+        if total <= 0 or kk <= 0 or bp_bytes <= 0:
+            return
+        var sa = self.alloc_bytes(m * kk * 4)
+        var sb = self.alloc_bytes(bp_bytes)
+        var ss = self.alloc_bytes(max(1, scales_len) * 4)
+        var sz = self.alloc_bytes(max(1, zp_bytes))
+        var sc = self.alloc_bytes(total * 4)
+        self.upload_bytes(sa, a_host, m * kk * 4)
+        self.upload_bytes(sb, bp_host, bp_bytes)
+        self.upload_bytes(ss, scales_host, scales_len * 4)
+        var has_zp = Int32(1 if (zp_host != 0 and zp_bytes > 0) else 0)
+        if has_zp != 0:
+            self.upload_bytes(sz, zp_host, zp_bytes)
+        self.ctx.enqueue_function[_matmul_nbits_i4_kernel](
+            self.ptr_as_fp_bytes(sa),
+            self.ptr_bytes(sb),
+            self.ptr_as_fp_bytes(ss),
+            self.ptr_bytes(sz),
+            self.ptr_as_fp_bytes(sc),
+            Int32(m),
+            Int32(kk),
+            Int32(n_out),
+            Int32(block_size),
+            Int32(n_blocks),
+            Int32(blob_bytes),
+            has_zp,
+            grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK,
+            block_dim=EW_BLOCK,
+        )
+        self.download_bytes(sc, c_host, total * 4)
+        self.release_bytes(sc)
+        self.release_bytes(sz)
+        self.release_bytes(ss)
+        self.release_bytes(sb)
+        self.release_bytes(sa)
+        self.products += 1
+
+    def qlinear_matmul_i8(
+        mut self,
+        a_host: Int,
+        b_host: Int,
+        y_host: Int,
+        m: Int,
+        kk: Int,
+        n: Int,
+        asc: Float32,
+        azp: Int,
+        bsc: Float32,
+        bzp: Int,
+        ysc: Float32,
+        yzp: Int,
+        a_signed: Bool,
+        b_signed: Bool,
+        y_signed: Bool,
+    ) raises:
+        """GPU INT8/UINT8 `QLinearMatMul` over byte-pooled VRAM buffers."""
+        var total = m * n
+        if total <= 0 or kk <= 0:
+            return
+        var sa = self.alloc_bytes(m * kk)
+        var sb = self.alloc_bytes(kk * n)
+        var sy = self.alloc_bytes(total)
+        self.upload_bytes(sa, a_host, m * kk)
+        self.upload_bytes(sb, b_host, kk * n)
+        var inv_ysc = Float32(1.0) / (ysc if ysc != Float32(0.0) else Float32(1.0))
+        self.ctx.enqueue_function[_matmul_qlinear_i8_kernel](
+            self.ptr_bytes(sa),
+            self.ptr_bytes(sb),
+            self.ptr_bytes(sy),
+            Int32(m),
+            Int32(kk),
+            Int32(n),
+            asc,
+            Int32(azp),
+            bsc,
+            Int32(bzp),
+            inv_ysc,
+            Int32(yzp),
+            Int32(1 if a_signed else 0),
+            Int32(1 if b_signed else 0),
+            Int32(1 if y_signed else 0),
+            grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK,
+            block_dim=EW_BLOCK,
+        )
+        self.download_bytes(sy, y_host, total)
+        self.release_bytes(sy)
+        self.release_bytes(sb)
+        self.release_bytes(sa)
+        self.products += 1

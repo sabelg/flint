@@ -1203,6 +1203,64 @@ def lift_coco17_3d_to_soma77_frame(
     return mf^
 
 
+def _pad_bbox_to_aspect(
+    box: MocapBBox,
+    aspect_w_over_h: Float32 = Float32(192.0) / Float32(256.0),
+    pad_scale: Float32 = Float32(1.25),
+) -> MocapBBox:
+    """Expands `box` symmetrically around its center with `pad_scale` margin while enforcing
+    exact `aspect_w_over_h` (3:4 for RTMPose 192x256) so person crops never squash or stretch."""
+    var aspect = max(Float32(0.1), aspect_w_over_h)
+    var margin = max(Float32(1.0), pad_scale)
+    var cx = (box.x0 + box.x1) * Float32(0.5)
+    var cy = (box.y0 + box.y1) * Float32(0.5)
+    var bw = max(Float32(1.0), box.width()) * margin
+    var bh = max(Float32(1.0), box.height()) * margin
+    if bw > bh * aspect:
+        bh = bw / aspect
+    else:
+        bw = bh * aspect
+    return MocapBBox(
+        cx - bw * Float32(0.5),
+        cy - bh * Float32(0.5),
+        cx + bw * Float32(0.5),
+        cy + bh * Float32(0.5),
+        box.confidence,
+    )
+
+
+def plan_mocap_temporal_chunks(
+    num_frames: Int,
+    clip_window: Int = 243,
+    overlap: Int = 81,
+) -> List[Tuple[Int, Int]]:
+    """Plans overlapping `(start_frame, valid_len)` windows of length `clip_window` (243 for
+    MotionBERT DSTFormer) covering `[0, num_frames)` with edge-padding for short/tail clips."""
+    var chunks = List[Tuple[Int, Int]]()
+    if num_frames <= 0:
+        return chunks^
+    var win = max(1, clip_window)
+    if num_frames <= win:
+        chunks.append((0, num_frames))
+        return chunks^
+    var ov = max(0, min(win - 1, overlap))
+    var stride = max(1, win - ov)
+    var start = 0
+    while start < num_frames:
+        var valid = min(win, num_frames - start)
+        chunks.append((start, valid))
+        if start + win >= num_frames:
+            break
+        start += stride
+        if start + win > num_frames and num_frames > win:
+            # Align final chunk cleanly onto the tail [num_frames - win, num_frames)
+            var tail_start = num_frames - win
+            if tail_start > chunks[len(chunks) - 1][0]:
+                chunks.append((tail_start, win))
+            break
+    return chunks^
+
+
 struct RtmPoseMotionBertRunner(Movable):
     """Pure-Mojo ONNX inference runner for `rtmpose_body.onnx` (SimCC 2D pose) +
     `motionbert_dstformer.onnx` (DSTFormer temporal 2D->3D lifting)."""
@@ -1230,25 +1288,33 @@ struct RtmPoseMotionBertRunner(Movable):
         self.clip_window = 243
 
     def detect_2d_frame(mut self, frame: GxFrame, box: MocapBBox) raises -> List[Float32]:
-        """Runs `rtmpose_body.onnx` on a cropped/resized RGB frame and returns `[17*3]` `(x,y,conf)`."""
+        """Runs `rtmpose_body.onnx` on a 3:4 aspect-preserving padded RGB crop and returns `[17*3]` `(x,y,conf)`."""
         var ih = self.input_h
         var iw = self.input_w
+        var aspect = Float32(iw) / Float32(max(1, ih))
+        var crop_box = _pad_bbox_to_aspect(box, aspect)
         var inp = Tensor.zeros([1, 3, ih, iw])
-        var bw = max(Float32(1.0), box.width())
-        var bh = max(Float32(1.0), box.height())
+        var bw = max(Float32(1.0), crop_box.width())
+        var bh = max(Float32(1.0), crop_box.height())
         # ImageNet mean/std normalization
         var mean_r = Float32(123.675); var mean_g = Float32(116.28); var mean_b = Float32(103.53)
         var inv_r = Float32(1.0 / 58.395); var inv_g = Float32(1.0 / 57.12); var inv_b = Float32(1.0 / 57.375)
         var fw = max(1, frame.width)
         var fh = max(1, frame.height)
         for py in range(ih):
-            var sy = max(0, min(fh - 1, Int(box.y0 + (Float32(py) + Float32(0.5)) / Float32(ih) * bh)))
+            var sy_f = crop_box.y0 + (Float32(py) + Float32(0.5)) / Float32(ih) * bh
+            var sy = Int(sy_f)
+            var in_y = sy >= 0 and sy < fh
             for px in range(iw):
-                var sx = max(0, min(fw - 1, Int(box.x0 + (Float32(px) + Float32(0.5)) / Float32(iw) * bw)))
-                var base = (sy * fw + sx) * 3
-                var r = Float32(frame.rgb[base + 0]) if base + 2 < len(frame.rgb) else Float32(0.0)
-                var g = Float32(frame.rgb[base + 1]) if base + 2 < len(frame.rgb) else Float32(0.0)
-                var b = Float32(frame.rgb[base + 2]) if base + 2 < len(frame.rgb) else Float32(0.0)
+                var sx_f = crop_box.x0 + (Float32(px) + Float32(0.5)) / Float32(iw) * bw
+                var sx = Int(sx_f)
+                var r = Float32(0.0); var g = Float32(0.0); var b = Float32(0.0)
+                if in_y and sx >= 0 and sx < fw:
+                    var base = (sy * fw + sx) * 3
+                    if base + 2 < len(frame.rgb):
+                        r = Float32(frame.rgb[base + 0])
+                        g = Float32(frame.rgb[base + 1])
+                        b = Float32(frame.rgb[base + 2])
                 inp.f[0 * ih * iw + py * iw + px] = (r - mean_r) * inv_r
                 inp.f[1 * ih * iw + py * iw + px] = (g - mean_g) * inv_g
                 inp.f[2 * ih * iw + py * iw + px] = (b - mean_b) * inv_b
@@ -1263,7 +1329,7 @@ struct RtmPoseMotionBertRunner(Movable):
         var oy = self.rtmpose.output(out_names[1])
         var bx = ox.shape[len(ox.shape) - 1] if len(ox.shape) > 0 else iw * 2
         var by = oy.shape[len(oy.shape) - 1] if len(oy.shape) > 0 else ih * 2
-        return decode_simcc_keypoints_17(ox.f, oy.f, bx, by, box)
+        return decode_simcc_keypoints_17(ox.f, oy.f, bx, by, crop_box)
 
     def lift_2d_sequence_to_3d(
         mut self,
@@ -1271,42 +1337,68 @@ struct RtmPoseMotionBertRunner(Movable):
         width: Int,
         height: Int,
     ) raises -> List[List[Vec3]]:
-        """Runs `motionbert_dstformer.onnx` on `[T][17*3]` normalized 2D keypoints -> `[T][17]` 3D joints."""
+        """Runs `motionbert_dstformer.onnx` using fixed-length (`self.clip_window = 243`) edge-padded
+        overlapping temporal windows with smooth triangular overlap blending -> `[T][17]` 3D joints."""
         var nf = len(kpts2d_seq)
         var out = List[List[Vec3]](capacity=nf)
         if nf == 0:
             return out^
+        var win = max(1, self.clip_window)
+        var overlap = win // 3 if win >= 3 else 0
+        var chunks = plan_mocap_temporal_chunks(nf, win, overlap)
         var scale_xy = Float32(max(1, max(width, height))) * Float32(0.5)
         var cx = Float32(width) * Float32(0.5)
         var cy = Float32(height) * Float32(0.5)
-        var inp = Tensor.zeros([1, nf, 17, 3])
-        for f in range(nf):
-            ref kp = kpts2d_seq[f]
-            for j in range(17):
-                var x = (kp[j * 3 + 0] - cx) / scale_xy if j * 3 + 2 < len(kp) else Float32(0.0)
-                var y = (kp[j * 3 + 1] - cy) / scale_xy if j * 3 + 2 < len(kp) else Float32(0.0)
-                var c = kp[j * 3 + 2] if j * 3 + 2 < len(kp) else Float32(0.0)
-                var off = (f * 17 + j) * 3
-                inp.f[off + 0] = x
-                inp.f[off + 1] = y
-                inp.f[off + 2] = c
+
+        var acc_pts = List[Vec3](length=nf * 17, fill=Vec3())
+        var acc_w = List[Float32](length=nf, fill=Float32(0.0))
         var in_names = self.motionbert.input_names()
         var in_name = in_names[0] if len(in_names) > 0 else String("input")
-        self.motionbert.set_input(in_name, inp^)
-        self.motionbert.run()
-        var out_names = self.motionbert.output_names()
-        if len(out_names) == 0:
-            raise Error("rgbmocap: motionbert_dstformer.onnx produced no output")
-        var o3 = self.motionbert.output(out_names[0])
+        var half_win = Float32(win) * Float32(0.5)
+
+        for ci in range(len(chunks)):
+            var c_start = chunks[ci][0]
+            var c_valid = chunks[ci][1]
+            var inp = Tensor.zeros([1, win, 17, 3])
+            for t in range(win):
+                var src_f = max(0, min(nf - 1, c_start + t))
+                ref kp = kpts2d_seq[src_f]
+                for j in range(17):
+                    var x = (kp[j * 3 + 0] - cx) / scale_xy if j * 3 + 2 < len(kp) else Float32(0.0)
+                    var y = (kp[j * 3 + 1] - cy) / scale_xy if j * 3 + 2 < len(kp) else Float32(0.0)
+                    var c = kp[j * 3 + 2] if j * 3 + 2 < len(kp) else Float32(0.0)
+                    var off = (t * 17 + j) * 3
+                    inp.f[off + 0] = x
+                    inp.f[off + 1] = y
+                    inp.f[off + 2] = c
+            self.motionbert.set_input(in_name, inp^)
+            self.motionbert.run()
+            var out_names = self.motionbert.output_names()
+            if len(out_names) == 0:
+                raise Error("rgbmocap: motionbert_dstformer.onnx produced no output")
+            var o3 = self.motionbert.output(out_names[0])
+            for t in range(c_valid):
+                var dst_f = c_start + t
+                if dst_f < 0 or dst_f >= nf:
+                    continue
+                # Triangular interior weight favors frames farthest from window boundary
+                var dist_edge = min(Float32(t + 1), Float32(win - t))
+                var w_t = Float32(1.0) if len(chunks) == 1 else max(Float32(0.05), min(Float32(1.0), dist_edge / max(Float32(1.0), half_win)))
+                acc_w[dst_f] += w_t
+                for j in range(17):
+                    var off = (t * 17 + j) * 3
+                    var pt = (
+                        Vec3(o3.f[off + 0], -o3.f[off + 1] + Float32(0.92), o3.f[off + 2])
+                        if off + 2 < len(o3.f)
+                        else Vec3(0.0, 0.92, 0.0)
+                    )
+                    acc_pts[dst_f * 17 + j] = acc_pts[dst_f * 17 + j] + pt * w_t
+
         for f in range(nf):
+            var inv_w = Float32(1.0) / max(Float32(1.0e-6), acc_w[f])
             var pts = List[Vec3](capacity=17)
             for j in range(17):
-                var off = (f * 17 + j) * 3
-                if off + 2 < len(o3.f):
-                    # Convert camera-space (X right, Y down, Z forward) -> Flint Y-up metres
-                    pts.append(Vec3(o3.f[off + 0], -o3.f[off + 1] + Float32(0.92), o3.f[off + 2]))
-                else:
-                    pts.append(Vec3(0.0, 0.92, 0.0))
+                pts.append(acc_pts[f * 17 + j] * inv_w)
             out.append(pts^)
         return out^
 

@@ -26,6 +26,7 @@ from flint.ml.gpu import (
     TC_ACT_RELU,
     TC_ACT_SILU,
     TC_ACT_TANH,
+    dtype_byte_size,
     try_create_max_context,
 )
 from flint.ml.tensor import DT_BF16, DT_F16, DT_F32
@@ -621,8 +622,8 @@ struct Gen3dGpuRuntime(Movable):
         if self.gpu and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s = gm.alloc(n)
-                gm.upload(s, Int(data.unsafe_ptr()), n)
+                var s = gm.alloc_bytes(n * 4)
+                gm.upload_bytes(s, Int(data.unsafe_ptr()), n * 4)
                 h.slot = s
                 h.on_device = True
                 self.host_uploads += 1
@@ -642,8 +643,8 @@ struct Gen3dGpuRuntime(Movable):
         if self.gpu and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s = gm.alloc(n)
-                gm.upload(s, src_addr, n)
+                var s = gm.alloc_bytes(n * 4)
+                gm.upload_bytes(s, src_addr, n * 4)
                 h.slot = s
                 h.on_device = True
                 self.host_uploads += 1
@@ -656,12 +657,60 @@ struct Gen3dGpuRuntime(Movable):
         h.on_device = False
         return h^
 
+    def upload_typed(mut self, src_addr: Int, rows: Int, cols: Int, dtype: Int) -> DeviceActHandle:
+        """Upload a typed (`DT_F32`/`DT_F16`/`DT_BF16`) activation directly into `GpuMatmul.alloc_bytes`."""
+        var h = DeviceActHandle()
+        h.rows = rows
+        h.cols = cols
+        h.dtype = dtype
+        var n = rows * cols
+        var bpe = dtype_byte_size(dtype)
+        if self.gpu and n > 0 and src_addr != 0:
+            try:
+                ref gm = self.gpu.value()
+                var s = gm.alloc_bytes(n * bpe)
+                gm.upload_bytes(s, src_addr, n * bpe)
+                h.slot = s
+                h.on_device = True
+                self.host_uploads += 1
+                return h^
+            except:
+                pass
+        h.host = List[Float32](length=max(0, n), fill=Float32(0.0))
+        if n > 0 and src_addr != 0:
+            if dtype == DT_F16:
+                var p16 = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=src_addr)
+                for i in range(n):
+                    h.host[i] = Float32(p16.unsafe_offset(i).unsafe_load())
+            elif dtype == DT_BF16:
+                var pb16 = Pointer[BFloat16, ImmutAnyOrigin](unsafe_from_address=src_addr)
+                for i in range(n):
+                    h.host[i] = Float32(pb16.unsafe_offset(i).unsafe_load())
+            else:
+                _ = external_call["memcpy", Int](Int(h.host.unsafe_ptr()), src_addr, n * 4)
+        h.on_device = False
+        return h^
+
     def download_f32(mut self, act: DeviceActHandle) -> List[Float32]:
         var n = act.numel()
         if act.on_device and self.gpu and act.slot >= 0 and n > 0:
             var out = List[Float32](length=n, fill=Float32(0.0))
             try:
-                self.gpu.value().download(act.slot, Int(out.unsafe_ptr()), n)
+                if act.dtype == DT_F16 or act.dtype == DT_BF16:
+                    var raw = List[UInt8](length=n * 2, fill=0)
+                    self.gpu.value().download_bytes(act.slot, Int(raw.unsafe_ptr()), n * 2)
+                    var raddr = Int(raw.unsafe_ptr())
+                    if act.dtype == DT_F16:
+                        var p16 = Pointer[Float16, ImmutAnyOrigin](unsafe_from_address=raddr)
+                        for i in range(n):
+                            out[i] = Float32(p16.unsafe_offset(i).unsafe_load())
+                    else:
+                        var pb16 = Pointer[BFloat16, ImmutAnyOrigin](unsafe_from_address=raddr)
+                        for i in range(n):
+                            out[i] = Float32(pb16.unsafe_offset(i).unsafe_load())
+                    _ = len(raw)
+                else:
+                    self.gpu.value().download_bytes(act.slot, Int(out.unsafe_ptr()), n * 4)
                 self.host_downloads += 1
                 return out^
             except:
@@ -672,34 +721,45 @@ struct Gen3dGpuRuntime(Movable):
         var n = act.numel()
         if n <= 0 or dst_addr == 0:
             return
+        var bpe = dtype_byte_size(act.dtype)
         if act.on_device and self.gpu and act.slot >= 0:
             try:
-                self.gpu.value().download(act.slot, dst_addr, n)
+                self.gpu.value().download_bytes(act.slot, dst_addr, n * bpe)
                 self.host_downloads += 1
                 return
             except:
                 pass
         if len(act.host) >= n:
-            _ = external_call["memcpy", Int](dst_addr, Int(act.host.unsafe_ptr()), n * 4)
+            if act.dtype == DT_F16:
+                var p16 = Pointer[Float16, MutAnyOrigin](unsafe_from_address=dst_addr)
+                for i in range(n):
+                    p16.unsafe_offset(i).unsafe_store(Float16(act.host[i]))
+            elif act.dtype == DT_BF16:
+                var pb16 = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=dst_addr)
+                for i in range(n):
+                    pb16.unsafe_offset(i).unsafe_store(BFloat16(act.host[i]))
+            else:
+                _ = external_call["memcpy", Int](dst_addr, Int(act.host.unsafe_ptr()), n * 4)
 
     def release_act(mut self, mut act: DeviceActHandle):
         if act.on_device and self.gpu and act.slot >= 0:
-            self.gpu.value().release(act.slot)
+            self.gpu.value().release_bytes(act.slot)
         act.slot = -1
         act.on_device = False
 
     def clone_act(mut self, src: DeviceActHandle) -> DeviceActHandle:
-        """Clone a device-resident activation handle on GPU (or host mirror on CPU)."""
+        """Clone a device-resident byte-pooled activation handle on GPU (or host mirror on CPU)."""
         var dst = DeviceActHandle()
         dst.rows = src.rows
         dst.cols = src.cols
         dst.dtype = src.dtype
         var n = src.numel()
+        var bpe = dtype_byte_size(src.dtype)
         if src.on_device and self.gpu and src.slot >= 0 and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s = gm.alloc(n)
-                gm.copy_dev(gm.ptr(src.slot), gm.ptr(s), 1, n, n, 0, n, 0)
+                var s = gm.alloc_bytes(n * bpe)
+                gm.copy_bytes_dev(src.slot, s, n * bpe)
                 dst.slot = s
                 dst.on_device = True
                 self.gpu_ops += 1
@@ -738,18 +798,18 @@ struct Gen3dGpuRuntime(Movable):
                     w_in if trans_b else w_out,
                     trans_b,
                 )
-                var s_out = gm.alloc(m * w_out)
+                var s_out = gm.alloc_bytes(m * w_out * 4)
                 var bp = b_ptr if has_bias else 0
                 var bk = weight_key * 4 + 2
                 var use_tc = self.use_tensor_cores or (m >= 32 and w_in >= 32 and w_out >= 32)
                 if use_tc:
-                    gm.matmul_tc_dev_w(gm.ptr(x.slot), widx, gm.ptr(s_out), bp, bk, m, w_in, w_out, act_mode)
+                    gm.matmul_tc_dev_w(gm.ptr_as_fp_bytes(x.slot), widx, gm.ptr_as_fp_bytes(s_out), bp, bk, m, w_in, w_out, act_mode)
                 else:
-                    gm.matmul_dev(gm.ptr(x.slot), widx, gm.ptr(s_out), bp, bk, m, w_in, w_out)
+                    gm.matmul_dev(gm.ptr_as_fp_bytes(x.slot), widx, gm.ptr_as_fp_bytes(s_out), bp, bk, m, w_in, w_out)
                     if act_mode != TC_ACT_NONE:
                         var tot = m * w_out
                         gm.ctx.enqueue_function[_g3d_unary_kernel](
-                            gm.ptr(s_out), gm.ptr(s_out), Int32(tot), act_mode,
+                            gm.ptr_as_fp_bytes(s_out), gm.ptr_as_fp_bytes(s_out), Int32(tot), act_mode,
                             grid_dim=(tot + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                         )
                 out.slot = s_out
@@ -817,18 +877,18 @@ struct Gen3dGpuRuntime(Movable):
         if x.on_device and self.gpu and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s_out = gm.alloc(n)
+                var s_out = gm.alloc_bytes(n * 4)
                 var has_aff = gain_ptr != 0 and bias_ptr != 0
-                var pg = gm.ptr(x.slot)
-                var pb = gm.ptr(x.slot)
+                var pg = gm.ptr_as_fp_bytes(x.slot)
+                var pb = gm.ptr_as_fp_bytes(x.slot)
                 if has_aff:
                     pg = gm.wptr(gm.weight(gain_key * 4 + 1, gain_ptr, 1, x.cols, False))
                     pb = gm.wptr(gm.weight(gain_key * 4 + 2, bias_ptr, 1, x.cols, False))
                 gm.ctx.enqueue_function[_g3d_layer_norm_kernel](
-                    gm.ptr(x.slot),
+                    gm.ptr_as_fp_bytes(x.slot),
                     pg,
                     pb,
-                    gm.ptr(s_out),
+                    gm.ptr_as_fp_bytes(s_out),
                     Int32(x.cols),
                     eps,
                     Int32(1 if has_aff else 0),
@@ -886,11 +946,11 @@ struct Gen3dGpuRuntime(Movable):
         if x.on_device and mod_act.on_device and self.gpu and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s_out = gm.alloc(n)
+                var s_out = gm.alloc_bytes(n * 4)
                 gm.ctx.enqueue_function[_g3d_adaln_zero_kernel](
-                    gm.ptr(x.slot),
-                    gm.ptr(mod_act.slot),
-                    gm.ptr(s_out),
+                    gm.ptr_as_fp_bytes(x.slot),
+                    gm.ptr_as_fp_bytes(mod_act.slot),
+                    gm.ptr_as_fp_bytes(s_out),
                     Int32(x.cols),
                     Int32(shift_idx * x.cols),
                     Int32(scale_idx * x.cols),
@@ -943,9 +1003,9 @@ struct Gen3dGpuRuntime(Movable):
             try:
                 ref gm = self.gpu.value()
                 gm.ctx.enqueue_function[_g3d_gated_res_add_kernel](
-                    gm.ptr(dst.slot),
-                    gm.ptr(src.slot),
-                    gm.ptr(mod_act.slot),
+                    gm.ptr_as_fp_bytes(dst.slot),
+                    gm.ptr_as_fp_bytes(src.slot),
+                    gm.ptr_as_fp_bytes(mod_act.slot),
                     Int32(dst.rows),
                     Int32(dst.cols),
                     Int32(gate_idx * dst.cols),
@@ -971,9 +1031,9 @@ struct Gen3dGpuRuntime(Movable):
             try:
                 ref gm = self.gpu.value()
                 gm.ctx.enqueue_function[_g3d_gated_res_add_kernel](
-                    gm.ptr(dst.slot),
-                    gm.ptr(src.slot),
-                    gm.ptr(dst.slot),
+                    gm.ptr_as_fp_bytes(dst.slot),
+                    gm.ptr_as_fp_bytes(src.slot),
+                    gm.ptr_as_fp_bytes(dst.slot),
                     Int32(dst.rows),
                     Int32(dst.cols),
                     Int32(0),
@@ -1000,11 +1060,11 @@ struct Gen3dGpuRuntime(Movable):
         if a.on_device and b.on_device and self.gpu and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s_out = gm.alloc(n)
+                var s_out = gm.alloc_bytes(n * 4)
                 gm.ctx.enqueue_function[_g3d_concat_cols_kernel](
-                    gm.ptr(a.slot),
-                    gm.ptr(b.slot),
-                    gm.ptr(s_out),
+                    gm.ptr_as_fp_bytes(a.slot),
+                    gm.ptr_as_fp_bytes(b.slot),
+                    gm.ptr_as_fp_bytes(s_out),
                     Int32(a.rows),
                     Int32(a.cols),
                     Int32(b.cols),
@@ -1037,9 +1097,9 @@ struct Gen3dGpuRuntime(Movable):
         if x.on_device and self.gpu and n > 0:
             try:
                 ref gm = self.gpu.value()
-                var s_out = gm.alloc(n)
+                var s_out = gm.alloc_bytes(n * 4)
                 gm.ctx.enqueue_function[_g3d_unary_kernel](
-                    gm.ptr(x.slot), gm.ptr(s_out), Int32(n), TC_ACT_SILU,
+                    gm.ptr_as_fp_bytes(x.slot), gm.ptr_as_fp_bytes(s_out), Int32(n), TC_ACT_SILU,
                     grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
                 out.slot = s_out
@@ -1062,7 +1122,7 @@ struct Gen3dGpuRuntime(Movable):
             try:
                 ref gm = self.gpu.value()
                 gm.ctx.enqueue_function[_g3d_clamp_kernel](
-                    gm.ptr(x.slot), Int32(n), lo, hi,
+                    gm.ptr_as_fp_bytes(x.slot), Int32(n), lo, hi,
                     grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
                 self.gpu_ops += 1
@@ -1098,18 +1158,18 @@ struct Gen3dGpuRuntime(Movable):
                 ref gm = self.gpu.value()
                 var total_h = n_tok * num_heads
                 if has_rope or qk_norm:
-                    var p_xyz = gm.ptr(qkv.slot)
+                    var p_xyz = gm.ptr_as_fp_bytes(qkv.slot)
                     if has_rope and len(coords_xyz) >= n_tok * 3:
                         p_xyz = gm.wptr(gm.weight(part_key * 8 + 7, Int(coords_xyz.unsafe_ptr()), n_tok, 3, False))
                     var hr = Int32(1 if (has_rope and len(coords_xyz) >= n_tok * 3) else 0)
                     var qn = Int32(1 if qk_norm else 0)
                     gm.ctx.enqueue_function[_g3d_rope_qk_norm_kernel](
-                        gm.ptr(qkv.slot), p_xyz, Int32(n_tok), Int32(3 * hidden), Int32(0),
+                        gm.ptr_as_fp_bytes(qkv.slot), p_xyz, Int32(n_tok), Int32(3 * hidden), Int32(0),
                         Int32(num_heads), Int32(head_dim), hr, qn, Float32(1.0e-6),
                         grid_dim=(total_h + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                     )
                     gm.ctx.enqueue_function[_g3d_rope_qk_norm_kernel](
-                        gm.ptr(qkv.slot), p_xyz, Int32(n_tok), Int32(3 * hidden), Int32(hidden),
+                        gm.ptr_as_fp_bytes(qkv.slot), p_xyz, Int32(n_tok), Int32(3 * hidden), Int32(hidden),
                         Int32(num_heads), Int32(head_dim), hr, qn, Float32(1.0e-6),
                         grid_dim=(total_h + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                     )
@@ -1136,9 +1196,9 @@ struct Gen3dGpuRuntime(Movable):
                 var p_wid = gm.wptr(gm.weight(part_key * 8 + 2, Int(f_wid.unsafe_ptr()), 1, n_tok, False))
                 var p_ws = gm.wptr(gm.weight(part_key * 8 + 3, Int(f_ws.unsafe_ptr()), 1, max(1, n_win), False))
                 var p_wl = gm.wptr(gm.weight(part_key * 8 + 4, Int(f_wl.unsafe_ptr()), 1, max(1, n_win), False))
-                var s_out = gm.alloc(n_tok * hidden)
+                var s_out = gm.alloc_bytes(n_tok * hidden * 4)
                 gm.ctx.enqueue_function[_g3d_window_attn_kernel](
-                    gm.ptr(qkv.slot), p_fwd, p_wid, p_ws, p_wl, gm.ptr(s_out),
+                    gm.ptr_as_fp_bytes(qkv.slot), p_fwd, p_wid, p_ws, p_wl, gm.ptr_as_fp_bytes(s_out),
                     Int32(n_tok), Int32(hidden), Int32(num_heads), Int32(head_dim), scale,
                     grid_dim=(total_h + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
@@ -1227,19 +1287,19 @@ struct Gen3dGpuRuntime(Movable):
                 var total_k = n_cond * num_heads
                 if qk_norm:
                     gm.ctx.enqueue_function[_g3d_rope_qk_norm_kernel](
-                        gm.ptr(q.slot), gm.ptr(q.slot), Int32(n_tok), Int32(hidden), Int32(0),
+                        gm.ptr_as_fp_bytes(q.slot), gm.ptr_as_fp_bytes(q.slot), Int32(n_tok), Int32(hidden), Int32(0),
                         Int32(num_heads), Int32(head_dim), Int32(0), Int32(1), Float32(1.0e-6),
                         grid_dim=(total_q + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                     )
                     gm.ctx.enqueue_function[_g3d_rope_qk_norm_kernel](
-                        gm.ptr(kv.slot), gm.ptr(kv.slot), Int32(n_cond), Int32(2 * hidden), Int32(0),
+                        gm.ptr_as_fp_bytes(kv.slot), gm.ptr_as_fp_bytes(kv.slot), Int32(n_cond), Int32(2 * hidden), Int32(0),
                         Int32(num_heads), Int32(head_dim), Int32(0), Int32(1), Float32(1.0e-6),
                         grid_dim=(total_k + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                     )
                     self.gpu_ops += 2
-                var s_out = gm.alloc(n_tok * hidden)
+                var s_out = gm.alloc_bytes(n_tok * hidden * 4)
                 gm.ctx.enqueue_function[_g3d_cross_attn_kernel](
-                    gm.ptr(q.slot), gm.ptr(kv.slot), gm.ptr(s_out),
+                    gm.ptr_as_fp_bytes(q.slot), gm.ptr_as_fp_bytes(kv.slot), gm.ptr_as_fp_bytes(s_out),
                     Int32(n_tok), Int32(n_cond), Int32(hidden), Int32(num_heads), Int32(head_dim), scale,
                     grid_dim=(total_q + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
@@ -1325,9 +1385,9 @@ struct Gen3dGpuRuntime(Movable):
                 ref gm = self.gpu.value()
                 var ps = gm.wptr(gm.weight(key * 4 + 1, scale_ptr, 1, c, False))
                 var pb = gm.wptr(gm.weight(key * 4 + 2, bias_ptr, 1, c, False))
-                var sy = gm.alloc(total)
+                var sy = gm.alloc_bytes(total * 4)
                 gm.ctx.enqueue_function[_g3d_group_norm_silu_ncdhw_kernel](
-                    gm.ptr(x.slot), ps, pb, gm.ptr(sy),
+                    gm.ptr_as_fp_bytes(x.slot), ps, pb, gm.ptr_as_fp_bytes(sy),
                     Int32(c), Int32(sites), Int32(max(1, groups)), Int32(1 if half_round else 0),
                     grid_dim=(sites + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
@@ -1391,15 +1451,15 @@ struct Gen3dGpuRuntime(Movable):
             try:
                 ref gm = self.gpu.value()
                 var tile = min(sites, 512)
-                var sp = gm.alloc(k * tile)
-                var sprod = gm.alloc(c_out * tile)
-                var sy = gm.alloc(c_out * sites)
+                var sp = gm.alloc_bytes(k * tile * 4)
+                var sprod = gm.alloc_bytes(c_out * tile * 4)
+                var sy = gm.alloc_bytes(c_out * sites * 4)
                 var widx = gm.weight(key * 4 + 1, w_ptr, c_out, k, False)
                 var bidx = gm.weight(key * 4 + 2, b_ptr, 1, c_out, False)
-                var px = gm.ptr(x.slot)
-                var pp = gm.ptr(sp)
-                var pprod = gm.ptr(sprod)
-                var py = gm.ptr(sy)
+                var px = gm.ptr_as_fp_bytes(x.slot)
+                var pp = gm.ptr_as_fp_bytes(sp)
+                var pprod = gm.ptr_as_fp_bytes(sprod)
+                var py = gm.ptr_as_fp_bytes(sy)
                 var pw = gm.wptr(widx)
                 var pb = gm.wptr(bidx)
                 for first in range(0, sites, tile):
@@ -1416,8 +1476,8 @@ struct Gen3dGpuRuntime(Movable):
                         Int32(1 if half_round else 0),
                         grid_dim=(sc_total + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                     )
-                gm.release(sprod)
-                gm.release(sp)
+                gm.release_bytes(sprod)
+                gm.release_bytes(sp)
                 out.slot = sy
                 out.on_device = True
                 self.gpu_products += 1
@@ -1460,9 +1520,9 @@ struct Gen3dGpuRuntime(Movable):
         if x.on_device and self.gpu and total > 0:
             try:
                 ref gm = self.gpu.value()
-                var sy = gm.alloc(total)
+                var sy = gm.alloc_bytes(total * 4)
                 gm.ctx.enqueue_function[_g3d_shuffle_2x_kernel](
-                    gm.ptr(x.slot), gm.ptr(sy), Int32(c_out), Int32(edge),
+                    gm.ptr_as_fp_bytes(x.slot), gm.ptr_as_fp_bytes(sy), Int32(c_out), Int32(edge),
                     grid_dim=(total + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
                 out.slot = sy
@@ -1494,7 +1554,7 @@ struct Gen3dGpuRuntime(Movable):
             try:
                 ref gm = self.gpu.value()
                 gm.ctx.enqueue_function[_g3d_res_add_half_kernel](
-                    gm.ptr(y.slot), gm.ptr(x.slot), Int32(n),
+                    gm.ptr_as_fp_bytes(y.slot), gm.ptr_as_fp_bytes(x.slot), Int32(n),
                     grid_dim=(n + _G3D_BLOCK - 1) // _G3D_BLOCK, block_dim=_G3D_BLOCK,
                 )
                 self.gpu_ops += 1
@@ -1528,3 +1588,68 @@ struct Gen3dGpuRuntime(Movable):
         )
         self.gpu_products += 1
         self.gpu_ops += 1
+
+    # ------------------------------------------------------------------ Typed F16/BF16 Attention
+
+    def attention_typed_dev(
+        mut self,
+        q: DeviceActHandle,
+        k: DeviceActHandle,
+        v: DeviceActHandle,
+        heads: Int,
+        head_dim: Int,
+        scale: Float32 = Float32(0.0),
+    ) -> DeviceActHandle:
+        """Native `DT_F16` / `DT_BF16` / `DT_F32` device-resident attention over `DeviceActHandle`s."""
+        var out = DeviceActHandle()
+        out.rows = q.rows
+        out.cols = q.cols
+        out.dtype = q.dtype
+        var sc = scale if scale > Float32(0.0) else (Float32(1.0) / sqrt(Float32(max(1, head_dim))))
+        var n = out.numel()
+        var bpe = dtype_byte_size(out.dtype)
+        if q.on_device and k.on_device and v.on_device and self.gpu and n > 0:
+            try:
+                ref gm = self.gpu.value()
+                var s_out = gm.alloc_bytes(n * bpe)
+                if gm.attention_typed_dev(q.dtype, q.slot, k.slot, v.slot, s_out, 1, q.rows, k.rows, heads, head_dim, sc):
+                    out.slot = s_out
+                    out.on_device = True
+                    self.gpu_ops += 1
+                    return out^
+                gm.release_bytes(s_out)
+            except:
+                pass
+        # Deterministic CPU fallback
+        self.cpu_fallbacks += 1
+        var hidden = heads * head_dim
+        var y = List[Float32](length=max(0, q.rows * hidden), fill=Float32(0.0))
+        var scores = List[Float32](length=max(1, k.rows), fill=Float32(0.0))
+        for r in range(q.rows):
+            for h in range(heads):
+                var q_off = r * hidden + h * head_dim
+                var max_s = Float32(-1.0e30)
+                for ki in range(k.rows):
+                    var k_off = ki * hidden + h * head_dim
+                    var dot = Float32(0.0)
+                    for d in range(head_dim):
+                        dot += q.host[q_off + d] * k.host[k_off + d]
+                    var s = dot * sc
+                    scores[ki] = s
+                    if s > max_s:
+                        max_s = s
+                var sum_e = Float32(0.0)
+                for ki in range(k.rows):
+                    var e = exp(scores[ki] - max_s)
+                    scores[ki] = e
+                    sum_e += e
+                var inv_e = Float32(1.0) / max(Float32(1.0e-8), sum_e)
+                for d in range(head_dim):
+                    var acc = Float32(0.0)
+                    for ki in range(k.rows):
+                        acc += scores[ki] * inv_e * v.host[ki * hidden + h * head_dim + d]
+                    y[q_off + d] = acc
+        out.host = y^
+        out.dtype = DT_F32
+        out.on_device = False
+        return out^

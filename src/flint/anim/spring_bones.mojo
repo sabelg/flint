@@ -231,8 +231,16 @@ struct SpringBones(Copyable, Movable):
     def count(self) -> Int:
         return len(self.bones)
 
-    def bind(mut self, model: NativeModel, handle: Int, skeleton: List[ManifestBone], volumes: List[ManifestVolume]):
-        """Spring bones and colliders for this model, from its manifest."""
+    def bind(
+        mut self,
+        model: NativeModel,
+        handle: Int,
+        skeleton: List[ManifestBone],
+        volumes: List[ManifestVolume],
+        default_max_cone_angle_rad: Float32 = Float32(1.2217305),
+        cone_angles_rad: List[Float32] = List[Float32](),
+    ):
+        """Spring bones, swing-cone limits, and colliders for this model, from its manifest."""
         if handle == self.handle:
             return
         var same_rig = self.handle > 0
@@ -243,7 +251,9 @@ struct SpringBones(Copyable, Movable):
                 if child >= 0 and child < len(parents):
                     parents[child] = index
         var bones = List[SpringBone]()
-        for entry in skeleton:
+        var spring_ord = 0
+        for sk_i in range(len(skeleton)):
+            ref entry = skeleton[sk_i]
             if not entry.spring:
                 continue
             var node = model.find_node(entry.name)
@@ -266,6 +276,13 @@ struct SpringBones(Copyable, Movable):
             bone.gravity = entry.gravity
             bone.radius = entry.radius
             bone.wind = entry.wind
+            var cone_rad = default_max_cone_angle_rad
+            if sk_i < len(cone_angles_rad) and cone_angles_rad[sk_i] > Float32(0.0):
+                cone_rad = cone_angles_rad[sk_i]
+            elif spring_ord < len(cone_angles_rad) and len(cone_angles_rad) < len(skeleton) and cone_angles_rad[spring_ord] > Float32(0.0):
+                cone_rad = cone_angles_rad[spring_ord]
+            bone.max_cone_angle_rad = max(Float32(0.0), min(Float32(3.13), cone_rad))
+            spring_ord += 1
             if bone.length > Float32(0.0001):
                 var at = len(bones)
                 while at > 0 and bones[at - 1].depth > depth:
@@ -302,6 +319,13 @@ struct SpringBones(Copyable, Movable):
         self.colliders = colliders^
         if changed or not same_rig:
             self.reset()
+
+    def set_cone_limit(mut self, bone_node: Int, max_cone_angle_rad: Float32):
+        """Sets per-bone swing-cone angle limit (radians) for a bound spring bone."""
+        var clamped = max(Float32(0.0), min(Float32(3.13), max_cone_angle_rad))
+        for i in range(len(self.bones)):
+            if self.bones[i].node == bone_node:
+                self.bones[i].max_cone_angle_rad = clamped
 
     def reset(mut self):
         self.ready = False

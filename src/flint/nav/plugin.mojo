@@ -13,7 +13,7 @@ Provides:
   (`flint.nav.debug_extract`) before `RenderPlugin` draws `STAGE_LAST`.
 """
 from std.collections import Dict, List
-from std.math import abs, isfinite, max, min
+from std.math import abs, floor, isfinite, max, min
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -113,6 +113,7 @@ struct NavPluginStateResource(Resource, Movable):
     var entity_to_bridge: Dict[UInt64, Int]
     var entity_to_obstacle: Dict[UInt64, Int]
     var entity_obstacle_cache: Dict[UInt64, NavObstacle]
+    var entity_to_offmesh: Dict[UInt64, Int]
     var next_obstacle_id: Int
     var max_repaths_per_frame: Int
 
@@ -128,6 +129,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_bridge = Dict[UInt64, Int]()
         self.entity_to_obstacle = Dict[UInt64, Int]()
         self.entity_obstacle_cache = Dict[UInt64, NavObstacle]()
+        self.entity_to_offmesh = Dict[UInt64, Int]()
         self.next_obstacle_id = 1
         self.max_repaths_per_frame = max_repaths_per_frame
 
@@ -143,6 +145,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_bridge.clear()
         self.entity_to_obstacle.clear()
         self.entity_obstacle_cache.clear()
+        self.entity_to_offmesh.clear()
         self.last_poly_count = self.navmesh.poly_count()
         self.baked = self.last_poly_count > 0
         return self.last_poly_count
@@ -163,6 +166,7 @@ struct NavPluginStateResource(Resource, Movable):
         self.entity_to_bridge.clear()
         self.entity_to_obstacle.clear()
         self.entity_obstacle_cache.clear()
+        self.entity_to_offmesh.clear()
         self.last_poly_count = self.navmesh.poly_count()
         self.baked = self.last_poly_count > 0
         return self.nav_set.count()
@@ -664,45 +668,94 @@ def bake_from_physics(
 # Systems
 # ---------------------------------------------------------------------------
 
+@always_inline
+def _pack_cache_tile_key(tx: Int, tz: Int) -> Int64:
+    return (Int64(tx) << 32) ^ (Int64(tz) & Int64(0xFFFFFFFF))
+
+
 def _apply_sparse_carve_to_cache_tiles(
     mut cache: StreamingNavTileCache,
     nav: NavMesh,
     lo: Vec3,
     hi: Vec3,
 ) -> Int:
-    """Applies active `nav.area_volumes` and `nav.obstacles` directly onto overlapping
-    sparse `StreamingNavTileCache.tiles` polygons in O(touched tiles) without full rebuild."""
+    """Applies voxel-level `base_area`-preserving carving of active `nav.area_volumes` and
+    `nav.obstacles` onto overlapping sparse `StreamingNavTileCache.tiles` using O(1) tile lookup."""
+    var n_tiles = len(cache.tiles)
+    if n_tiles == 0:
+        return 0
+    var tile_lookup = Dict[Int64, Int]()
+    for i in range(n_tiles):
+        tile_lookup[_pack_cache_tile_key(cache.tiles[i].tx, cache.tiles[i].tz)] = i
     var tw = max(Float32(1.0e-3), cache.cfg.tile_world_size)
-    var tx0 = Int(lo.x // tw) - (1 if lo.x < Float32(0.0) else 0)
-    var tx1 = Int(hi.x // tw)
-    var tz0 = Int(lo.z // tw) - (1 if lo.z < Float32(0.0) else 0)
-    var tz1 = Int(hi.z // tw)
+    var inv_tw64 = 1.0 / Float64(tw)
+    var tx0 = Int(floor(Float64(lo.x) * inv_tw64))
+    var tx1 = Int(floor(Float64(hi.x) * inv_tw64))
+    var tz0 = Int(floor(Float64(lo.z) * inv_tw64))
+    var tz1 = Int(floor(Float64(hi.z) * inv_tw64))
     var pad = max(Float32(0.0), nav.cfg.walkable_radius * Float32(0.5))
+    var cs = max(Float32(0.15), nav.cfg.cell_size)
     var touched_polys = 0
     for tz in range(tz0, tz1 + 1):
         for tx in range(tx0, tx1 + 1):
-            var slot = cache.find_tile(tx, tz)
-            if slot < 0 or slot >= len(cache.tiles):
+            var slot_opt = tile_lookup.get(_pack_cache_tile_key(tx, tz))
+            if not slot_opt:
+                continue
+            var slot = slot_opt.value()
+            if slot < 0 or slot >= n_tiles:
                 continue
             ref tile = cache.tiles[slot]
             for pi in range(len(tile.polys)):
                 ref p = tile.polys[pi]
-                var eff = NAV_AREA_WALKABLE
+                if p.base_area == NAV_AREA_NULL and p.area != NAV_AREA_NULL:
+                    p.base_area = p.area
+                var eff = p.base_area if p.base_area != NAV_AREA_NULL else NAV_AREA_WALKABLE
                 for vi in range(len(nav.area_volumes)):
                     if nav.area_volumes[vi].contains_point(p.center):
                         eff = nav.area_volumes[vi].area
+                var nv = len(p.verts)
+                var min_x = p.center.x
+                var max_x = p.center.x
+                var min_z = p.center.z
+                var max_z = p.center.z
+                for vi in range(nv):
+                    min_x = min(min_x, p.verts[vi].x)
+                    max_x = max(max_x, p.verts[vi].x)
+                    min_z = min(min_z, p.verts[vi].z)
+                    max_z = max(max_z, p.verts[vi].z)
                 for oi in range(len(nav.obstacles)):
                     ref o = nav.obstacles[oi]
                     if not o.active:
                         continue
+                    var oab = o.world_aabb(pad)
+                    if oab[1].x < min_x or oab[0].x > max_x or oab[1].z < min_z or oab[0].z > max_z:
+                        continue
                     if o.overlaps_point(p.center, pad):
                         eff = NAV_AREA_NULL
                         break
+                    var nx = max(1, min(16, Int(floor(Float64((max_x - min_x) / cs))) + 1))
+                    var nz = max(1, min(16, Int(floor(Float64((max_z - min_z) / cs))) + 1))
+                    var dx = (max_x - min_x) / Float32(nx)
+                    var dz = (max_z - min_z) / Float32(nz)
+                    var total_vox = 0
+                    var blocked_vox = 0
+                    for iz in range(nz):
+                        var vz = min_z + (Float32(iz) + Float32(0.5)) * dz
+                        for ix in range(nx):
+                            var vx = min_x + (Float32(ix) + Float32(0.5)) * dx
+                            var vpt = Vec3(vx, p.sample_y(vx, vz), vz)
+                            if p.contains_xz(vpt, Float32(1.0e-3)):
+                                total_vox += 1
+                                if o.overlaps_point(vpt, pad):
+                                    blocked_vox += 1
+                    if total_vox > 0 and blocked_vox * 2 >= total_vox:
+                        eff = NAV_AREA_NULL
+                        break
                     var inside_v = 0
-                    for k in range(len(p.verts)):
+                    for k in range(nv):
                         if o.overlaps_point(p.verts[k], Float32(0.0)):
                             inside_v += 1
-                    if len(p.verts) > 0 and inside_v * 2 >= len(p.verts):
+                    if nv > 0 and inside_v * 2 >= nv:
                         eff = NAV_AREA_NULL
                         break
                 if p.area != eff:
@@ -789,6 +842,7 @@ def _sys_nav_crowd_step(
         ref cache_set = cache_set_opt.value()[unsafe_offset=0]
         if dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0:
             ref dq = dq_opt.value()[unsafe_offset=0]
+            var n_caches = len(cache_set.caches)
             for i in range(len(dq.nav_dirty_bounds)):
                 var ev = dq.nav_dirty_bounds[i]
                 var obs_opt = state.entity_to_obstacle.get(ev.parent_entity_bits)
@@ -801,10 +855,15 @@ def _sys_nav_crowd_step(
                         _ = state.entity_obstacle_cache.pop(ev.parent_entity_bits)
                     except:
                         pass
-                for ci in range(len(cache_set.caches)):
-                    _ = cache_set.caches[ci].notify_sdf_edit_bounds(ev.bounds_min, ev.bounds_max)
-                dq.total_nav_invalidations += 1
-            dq.nav_dirty_bounds.clear()
+                var fy = min(ev.bounds_min.y, ev.bounds_max.y)
+                for ci in range(n_caches - 1):
+                    _ = cache_set.caches[ci].notify_breach_bounds(
+                        ev.bounds_min, ev.bounds_max, floor_y=fy, rubble_height=Float32(0.75)
+                    )
+            if n_caches > 0:
+                _ = cache_set.caches[n_caches - 1].consume_destruction_queue(dq)
+            else:
+                dq.nav_dirty_bounds.clear()
         if cache_set.dirty_tile_count() > 0:
             var pw_opt = resources.get_ptr[PhysicsWorld]()
             var rebuilt = 0
@@ -830,7 +889,10 @@ def _sys_nav_crowd_step(
                 state.last_poly_count = state.total_poly_count()
                 if state.last_poly_count > 0:
                     state.baked = True
-    elif cache_opt and cache_opt.value()[unsafe_offset=0].tile_count() > 0:
+    elif cache_opt and (
+        cache_opt.value()[unsafe_offset=0].tile_count() > 0
+        or (dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0)
+    ):
         ref cache = cache_opt.value()[unsafe_offset=0]
         if dq_opt and len(dq_opt.value()[unsafe_offset=0].nav_dirty_bounds) > 0:
             ref dq = dq_opt.value()[unsafe_offset=0]
@@ -1038,7 +1100,20 @@ def _sys_nav_crowd_step(
                     for ci in range(min(len(cset.caches), state.nav_set.count())):
                         _ = _apply_sparse_carve_to_cache_tiles(cset.caches[ci], state.nav_set.meshes[ci], u_lo, u_hi)
 
-    # Sync OffMeshLinkComponent entities into `state.navmesh` AND all meshes of `state.nav_set`
+    # Bidirectional sync of OffMeshLinkComponent entities <-> `state.navmesh` & `state.nav_set`
+    var om_reap = List[UInt64]()
+    for bits in state.entity_to_offmesh.keys():
+        var e_chk = Entity.from_bits(bits)
+        if not world.is_alive(e_chk) or not world.has[OffMeshLinkComponent](e_chk):
+            om_reap.append(bits)
+    for bits in om_reap:
+        var dead_slot = state.entity_to_offmesh.pop(bits, -1)
+        if dead_slot >= 0:
+            _ = state.navmesh.set_off_mesh_link_enabled(dead_slot, False)
+            if use_set:
+                for mi in range(state.nav_set.count()):
+                    _ = state.nav_set.meshes[mi].set_off_mesh_link_enabled(dead_slot, False)
+
     var om_mask = world.bit_for[OffMeshLinkComponent]()
     var om_ents = world.query_entities(om_mask)
     for i in range(len(om_ents)):
@@ -1047,16 +1122,40 @@ def _sys_nav_crowd_step(
         if not om_opt:
             continue
         ref om = om_opt.value()[unsafe_offset=0]
-        if om.enabled and om.registered_slot < 0:
-            var base_pos = Vec3()
-            var gt_opt = world.get_ptr[GlobalTransform](e)
-            if gt_opt:
-                base_pos = gt_opt.value()[unsafe_offset=0].translation
-            else:
-                var lt_opt = world.get_ptr[LocalTransform](e)
-                if lt_opt:
-                    base_pos = lt_opt.value()[unsafe_offset=0].translation
-            var link_id = len(state.navmesh.off_mesh_links) + 1
+        var bits = e.to_bits()
+        var base_pos = Vec3()
+        var gt_opt = world.get_ptr[GlobalTransform](e)
+        if gt_opt:
+            base_pos = gt_opt.value()[unsafe_offset=0].translation
+        else:
+            var lt_opt = world.get_ptr[LocalTransform](e)
+            if lt_opt:
+                base_pos = lt_opt.value()[unsafe_offset=0].translation
+        var existing_slot = state.entity_to_offmesh.get(bits)
+        if existing_slot:
+            om.registered_slot = existing_slot.value()
+        if om.registered_slot < 0 or om.registered_slot >= len(state.navmesh.off_mesh_links):
+            if om.enabled:
+                var link_id = len(state.navmesh.off_mesh_links) + 1
+                var link = OffMeshLink(
+                    link_id,
+                    base_pos + om.start_offset,
+                    base_pos + om.end_offset,
+                    om.radius,
+                    om.kind,
+                    om.bidirectional,
+                    om.cost_scale,
+                )
+                link.enabled = om.enabled
+                var slot = state.navmesh.add_off_mesh_link(link.copy())
+                om.registered_slot = slot
+                state.entity_to_offmesh[bits] = slot
+                if use_set:
+                    for mi in range(state.nav_set.count()):
+                        _ = state.nav_set.meshes[mi].add_off_mesh_link(link.copy())
+        else:
+            var slot = om.registered_slot
+            var link_id = state.navmesh.off_mesh_links[slot].id
             var link = OffMeshLink(
                 link_id,
                 base_pos + om.start_offset,
@@ -1066,10 +1165,13 @@ def _sys_nav_crowd_step(
                 om.bidirectional,
                 om.cost_scale,
             )
-            om.registered_slot = state.navmesh.add_off_mesh_link(link.copy())
+            link.enabled = om.enabled
+            _ = state.navmesh.update_off_mesh_link(slot, link)
             if use_set:
                 for mi in range(state.nav_set.count()):
-                    _ = state.nav_set.meshes[mi].add_off_mesh_link(link.copy())
+                    _ = state.nav_set.meshes[mi].update_off_mesh_link(slot, link)
+            # Sync resolved state back to component bidirectionally
+            om.enabled = state.navmesh.off_mesh_links[slot].enabled
 
     var dt = Float32(1.0 / 60.0)
     var fix_opt = resources.get_ptr[FixedTime]()
@@ -1197,7 +1299,16 @@ def _sys_nav_crowd_step(
                 pf.goal_applied = True
         else:
             pf.agent_id = state.bridge.agent_id_at(pf.bridge_idx)
+            # Bidirectional sync: push user mutations from `pf.follower` -> `state.bridge.followers` & `crowd`
             state.bridge.followers[pf.bridge_idx].filter = pf.follower.filter
+            state.bridge.followers[pf.bridge_idx].max_speed = pf.follower.max_speed
+            state.bridge.followers[pf.bridge_idx].arrival_radius = pf.follower.arrival_radius
+            state.bridge.followers[pf.bridge_idx].corner_radius = pf.follower.corner_radius
+            if pf.agent_id >= 0 and pf.agent_id < len(state.crowd.max_speed):
+                state.crowd.max_speed[pf.agent_id] = max(Float32(0.0), pf.follower.max_speed)
+            if pf.goal_applied and (pf.follower.goal - state.bridge.followers[pf.bridge_idx].goal).length_squared() > Float32(1.0e-6):
+                # User directly updated `pf.follower.goal` — propagate back to `pf.goal`
+                pf.goal = pf.follower.goal
             if (not pf.goal_applied) or (state.bridge.followers[pf.bridge_idx].goal - pf.goal).length_squared() > Float32(1.0e-6):
                 if use_set:
                     state.bridge.set_goal_set(pf.bridge_idx, state.crowd, state.nav_set, pf.goal)

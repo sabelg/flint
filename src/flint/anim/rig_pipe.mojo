@@ -32,11 +32,12 @@ from flint.anim.geodesic_rig import (
 from flint.anim.inertialize import InertializeScalar
 from flint.anim.jacobian_ik import IkChain, IkJoint, solve_ik_fabrik, solve_ik_sdls, solve_two_bone_positions
 from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import encode_png
-from flint.assets.model import NativeMesh
+from flint.assets.model import NativeMesh, NativeModel, NativeNode
 from flint.core.math import Quat, Vec3
 from flint.ml.unirig import UrSkeleton
-from flint.platform.os import read_bytes
+from flint.platform.os import read_bytes, write_file_durable
 from flint.physics.poly_inertia import compute_brep_inertia
 from flint.physics.rca_ccd import (
     xpbd_gear_couple,
@@ -516,7 +517,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     active_mesh = mdl.meshes[0].copy()
                     res.summary = "load_glb(verts=" + String(active_mesh.vertex_count()) + ")"
 
-        elif op == "autorig":
+        elif op == "autorig" or op == "auto_rig":
             var kind = toks[1] if len(toks) > 1 else String("humanoid")
             var grid_res = _to_int(toks[2], 32) if len(toks) > 2 else 32
             if active_mesh.vertex_count() == 0:
@@ -658,6 +659,51 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                 res.ok = False
                 res.errors.append("save_flrig_failed:" + out_path)
             res.summary = "save_flrig(" + out_path + ")"
+
+        elif op == "save_glb":
+            var out_path = toks[1] if len(toks) > 1 else String("out.glb")
+            var mdl = NativeModel()
+            var mesh_to_save = res.bound_mesh.copy() if res.has_bound_mesh else active_mesh.copy()
+            if mesh_to_save.vertex_count() > 0:
+                mdl.meshes.append(mesh_to_save^)
+            var n_j = len(res.rig.joints) if len(res.rig.joints) > 0 else len(bones)
+            for ji in range(n_j):
+                var nd = NativeNode()
+                if ji < len(res.rig.joints):
+                    nd.name = res.rig.joints[ji].name
+                    nd.translation = res.rig.joints[ji].translation
+                    nd.rotation = res.rig.joints[ji].rotation
+                    nd.scale = res.rig.joints[ji].scale
+                    nd.base_translation = nd.translation
+                    nd.base_rotation = nd.rotation
+                    nd.base_scale = nd.scale
+                else:
+                    nd.name = "Bone_" + String(ji)
+                    nd.translation = bones[ji].head
+                    nd.base_translation = nd.translation
+                    nd.scale = Vec3(1.0, 1.0, 1.0)
+                    nd.base_scale = nd.scale
+                mdl.nodes.append(nd^)
+            for ji in range(n_j):
+                var par = res.rig.joints[ji].parent_index if ji < len(res.rig.joints) else (bones[ji].parent if ji < len(bones) else -1)
+                if par >= 0 and par < n_j:
+                    mdl.nodes[par].children.append(ji)
+                else:
+                    mdl.roots.append(ji)
+            if len(mdl.meshes) > 0:
+                var mesh_nd = NativeNode()
+                mesh_nd.name = "RigPipeMesh"
+                mesh_nd.mesh = 0
+                mesh_nd.scale = Vec3(1.0, 1.0, 1.0)
+                mesh_nd.base_scale = mesh_nd.scale
+                var m_node_idx = len(mdl.nodes)
+                mdl.nodes.append(mesh_nd^)
+                mdl.roots.append(m_node_idx)
+            var glb_bytes = encode_native_glb(mdl)
+            if len(glb_bytes) < 12 or not write_file_durable(out_path, glb_bytes):
+                res.ok = False
+                res.errors.append("save_glb_failed:" + out_path)
+            res.summary = "save_glb(" + out_path + ",bytes=" + String(len(glb_bytes)) + ")"
 
         elif op == "ik_sdls":
             var tx = _to_f32(toks[1], Float32(0.8)) if len(toks) > 1 else Float32(0.8)

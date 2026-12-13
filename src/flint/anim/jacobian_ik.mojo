@@ -705,6 +705,49 @@ def _solve_spd_6x6(mut a: Array[Float32, 36], b: Array[Float32, 6]) -> Array[Flo
     return x^
 
 
+def _solve_spd_nxn(
+    a: List[Float32],
+    b: List[Float32],
+    m: Int,
+    mut l: List[Float32],
+    mut z: List[Float32],
+    mut x: List[Float32],
+):
+    """Zero-allocation Cholesky solver for coupled `m x m` SPD DLS normal equations `A x = b`."""
+    if m <= 0:
+        return
+    if len(l) < m * m:
+        l.resize(m * m, Float32(0.0))
+    if len(z) < m:
+        z.resize(m, Float32(0.0))
+    if len(x) < m:
+        x.resize(m, Float32(0.0))
+    for i in range(m):
+        var row_i = i * m
+        for j in range(i + 1):
+            var row_j = j * m
+            var s = a[row_i + j]
+            for k in range(j):
+                s -= l[row_i + k] * l[row_j + k]
+            if i == j:
+                l[row_i + j] = _det_sqrt(max(Float32(1.0e-10), s))
+            else:
+                l[row_i + j] = s / max(Float32(1.0e-7), l[row_j + j])
+    for i in range(m):
+        var row_i = i * m
+        var s = b[i]
+        for k in range(i):
+            s -= l[row_i + k] * z[k]
+        z[i] = s / max(Float32(1.0e-7), l[row_i + i])
+    var ii = m - 1
+    while ii >= 0:
+        var s = z[ii]
+        for k in range(ii + 1, m):
+            s -= l[k * m + ii] * x[k]
+        x[ii] = s / max(Float32(1.0e-7), l[ii * m + ii])
+        ii -= 1
+
+
 @fieldwise_init
 struct FullBodyIkResult(Copyable, ImplicitlyCopyable, Movable):
     var converged: Bool
@@ -742,6 +785,20 @@ struct FullBodyIkSolver(Copyable, Movable):
     var _scratch_tiers: List[Int]       # reusable sorted unique priority tiers
     var _scratch_saved_r: List[Quat]    # reusable pose rotation snapshot for weighted blending
     var _scratch_saved_t: List[Vec3]    # reusable pose translation snapshot for weighted blending
+    # Coupled active-tier Jacobian & chain-level `I - J^+ J` null-space scratch workspace
+    var _ns_active_joints: List[Int]
+    var _ns_node_to_col: List[Int]
+    var _ns_dof_comp: List[Float32]
+    var _ns_j_tier: List[Float32]
+    var _ns_j_eff: List[Float32]
+    var _ns_rhs: List[Float32]
+    var _ns_gram: List[Float32]
+    var _ns_chol: List[Float32]
+    var _ns_z: List[Float32]
+    var _ns_y: List[Float32]
+    var _ns_dq: List[Float32]
+    var _ns_basis_rows: List[Float32]
+    var _ns_basis_count: Int
     var _prepared_nodes: Int
 
     def __init__(out self, pelvis_node: Int = 0):
@@ -764,6 +821,19 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._scratch_tiers = List[Int]()
         self._scratch_saved_r = List[Quat]()
         self._scratch_saved_t = List[Vec3]()
+        self._ns_active_joints = List[Int]()
+        self._ns_node_to_col = List[Int]()
+        self._ns_dof_comp = List[Float32]()
+        self._ns_j_tier = List[Float32]()
+        self._ns_j_eff = List[Float32]()
+        self._ns_rhs = List[Float32]()
+        self._ns_gram = List[Float32]()
+        self._ns_chol = List[Float32]()
+        self._ns_z = List[Float32]()
+        self._ns_y = List[Float32]()
+        self._ns_dq = List[Float32]()
+        self._ns_basis_rows = List[Float32]()
+        self._ns_basis_count = 0
         self._prepared_nodes = 0
 
     def prepare(mut self, node_count: Int):
@@ -782,12 +852,81 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._scratch_tiers = List[Int](capacity=16)
         self._scratch_saved_r = List[Quat](length=node_count, fill=Quat.identity())
         self._scratch_saved_t = List[Vec3](length=node_count, fill=Vec3())
+        self._ns_active_joints = List[Int](capacity=max(32, node_count))
+        self._ns_node_to_col = List[Int](length=node_count, fill=-1)
+        var max_d = max(48, node_count * 3)
+        self._ns_dof_comp = List[Float32](length=max_d, fill=Float32(1.0))
+        self._ns_dq = List[Float32](length=max_d, fill=Float32(0.0))
+        self._ns_j_tier = List[Float32](capacity=24 * max_d)
+        self._ns_j_eff = List[Float32](capacity=24 * max_d)
+        self._ns_rhs = List[Float32](capacity=64)
+        self._ns_gram = List[Float32](capacity=64 * 64)
+        self._ns_chol = List[Float32](capacity=64 * 64)
+        self._ns_z = List[Float32](capacity=64)
+        self._ns_y = List[Float32](capacity=64)
+        self._ns_basis_rows = List[Float32](capacity=24 * max_d)
+        self._ns_basis_count = 0
         for i in range(len(self.joint_limits)):
             var bn = self.joint_limits[i].bone_node
             if bn >= 0 and bn < node_count:
                 self.node_to_limit[bn] = i
                 self.bone_stiffness[bn] = self.joint_limits[i].stiffness
                 self.bone_mass[bn] = self.joint_limits[i].mass_weight
+
+    @staticmethod
+    def _project_chain_nullspace(
+        basis_rows: List[Float32],
+        rank: Int,
+        mut vec: List[Float32],
+        offset: Int,
+        d_dim: Int,
+    ):
+        """Projects `vec[offset .. offset + d_dim)` orthogonally onto `P = I - V_ns^T V_ns`
+        (`I - J_high^+ J_high` across the full coupled active-joint DOF space `R^D`)."""
+        for k in range(rank):
+            var b_off = k * d_dim
+            var dot = Float32(0.0)
+            for d in range(d_dim):
+                dot += basis_rows[b_off + d] * vec[offset + d]
+            if abs(dot) > Float32(1.0e-12):
+                for d in range(d_dim):
+                    vec[offset + d] -= dot * basis_rows[b_off + d]
+
+    @staticmethod
+    def _append_chain_nullspace_row(
+        mut basis_rows: List[Float32],
+        mut rank: Int,
+        j_buf: List[Float32],
+        row_off: Int,
+        d_dim: Int,
+    ):
+        """Modified Gram-Schmidt inserts a Jacobian row into the chain-level constrained basis `V_ns`."""
+        if rank >= d_dim:
+            return
+        var dst_off = rank * d_dim
+        if len(basis_rows) < (rank + 1) * d_dim:
+            basis_rows.resize((rank + 1) * d_dim, Float32(0.0))
+        for d in range(d_dim):
+            basis_rows[dst_off + d] = j_buf[row_off + d]
+        # Two-pass modified Gram-Schmidt for numerical orthogonality
+        for _ in range(2):
+            for k in range(rank):
+                var b_off = k * d_dim
+                var dot = Float32(0.0)
+                for d in range(d_dim):
+                    dot += basis_rows[b_off + d] * basis_rows[dst_off + d]
+                if abs(dot) > Float32(1.0e-12):
+                    for d in range(d_dim):
+                        basis_rows[dst_off + d] -= dot * basis_rows[b_off + d]
+        var n2 = Float32(0.0)
+        for d in range(d_dim):
+            var v = basis_rows[dst_off + d]
+            n2 += v * v
+        if n2 > Float32(1.0e-8):
+            var inv_n = Float32(1.0) / _det_sqrt(n2)
+            for d in range(d_dim):
+                basis_rows[dst_off + d] *= inv_n
+            rank += 1
 
     def _ns_add_axis(mut self, jn: Int, axis_raw: Vec3):
         """Gram-Schmidt inserts a constrained rotation axis into joint `jn`'s higher-priority basis."""
@@ -891,10 +1030,48 @@ struct FullBodyIkSolver(Copyable, Movable):
             self._scratch_tiers[tj + 1] = key
         var num_tiers = len(self._scratch_tiers)
 
+        # Collect active joints across all effectors into compact DOF table `0 .. M-1` (`D = 3*M`)
+        self._ns_active_joints.clear()
+        for i in range(n):
+            self._ns_node_to_col[i] = -1
+        for ei in range(len(effectors)):
+            ref eff = effectors[ei]
+            var eb = eff.bone_node
+            if eb < 0 or eb >= n:
+                continue
+            if self._ns_node_to_col[eb] < 0:
+                self._ns_node_to_col[eb] = len(self._ns_active_joints)
+                self._ns_active_joints.append(eb)
+            var cur_a = skel.parents[eb]
+            var stop_a = eff.chain_root_node
+            var guard_a = 0
+            while cur_a >= 0 and cur_a < n and guard_a < len(self._scratch_ancestors):
+                if self._ns_node_to_col[cur_a] < 0:
+                    self._ns_node_to_col[cur_a] = len(self._ns_active_joints)
+                    self._ns_active_joints.append(cur_a)
+                if cur_a == stop_a:
+                    break
+                cur_a = skel.parents[cur_a]
+                guard_a += 1
+
+        var m_joints = len(self._ns_active_joints)
+        var d_dim = m_joints * 3
+        if d_dim == 0:
+            return FullBodyIkResult(True, 0, Float32(0.0), Float32(0.0), self.compute_com(skel), Vec3())
+        if len(self._ns_dof_comp) < d_dim:
+            self._ns_dof_comp.resize(d_dim, Float32(1.0))
+        if len(self._ns_dq) < d_dim:
+            self._ns_dq.resize(d_dim, Float32(0.0))
+        for u in range(m_joints):
+            var jn = self._ns_active_joints[u]
+            var comp = max(Float32(0.0), Float32(1.0) - self.bone_stiffness[jn])
+            self._ns_dof_comp[u * 3 + 0] = comp
+            self._ns_dof_comp[u * 3 + 1] = comp
+            self._ns_dof_comp[u * 3 + 2] = comp
+
         for it in range(n_iters):
             iters = it + 1
-            for i in range(n):
-                self._scratch_ns_rank[i] = 0
+            self._ns_basis_count = 0
 
             var iter_pos_err = Float32(0.0)
             var iter_rot_err = Float32(0.0)
@@ -933,13 +1110,15 @@ struct FullBodyIkSolver(Copyable, Movable):
                     skel.pose.t[self.pelvis_node] = cand_t
                     skel.update_matrices(model)
 
-            # 2. Prioritized tier-by-tier 6-DOF Jacobian solve with orthogonal null-space projection
+            # 2. Prioritized coupled active-tier Jacobian solve with exact chain-level `I - J^+ J` null-space projection
             for tier_idx in range(num_tiers):
                 var cur_tier = self._scratch_tiers[tier_idx]
-                for i in range(n):
-                    self._scratch_rot_acc[i] = Vec3()
-                    self._scratch_rot_w[i] = Float32(0.0)
+                var n_rows = 0
+                for d in range(d_dim):
+                    self._ns_dq[d] = Float32(0.0)
 
+                # First pass: assemble coupled Jacobian rows `J_tier` [R x D] and residual vector `rhs` [R]
+                # for ALL active effectors in `cur_tier` simultaneously.
                 for ei in range(len(effectors)):
                     ref eff = effectors[ei]
                     if eff.priority != cur_tier:
@@ -950,7 +1129,6 @@ struct FullBodyIkSolver(Copyable, Movable):
                     var end_pos = skel.global_position(eb)
                     var end_rot = skel.global_rotation(eb)
 
-                    # Gather ancestor chain up to chain_root_node (or skeleton root)
                     var chain_len = 0
                     var cur = skel.parents[eb]
                     var stop_node = eff.chain_root_node
@@ -961,7 +1139,6 @@ struct FullBodyIkSolver(Copyable, Movable):
                             break
                         cur = skel.parents[cur]
 
-                    # Coupled 6-DOF Damped Least-Squares (exact 6x6 Cholesky on J W^-1 J^T + lambda^2 I)
                     var e_pos = eff.target_pos - end_pos if eff.pos_weight > Float32(0.0) else Vec3()
                     var pe_len = e_pos.length() if eff.pos_weight > Float32(0.0) else Float32(0.0)
                     if pe_len > iter_pos_err:
@@ -993,66 +1170,64 @@ struct FullBodyIkSolver(Copyable, Movable):
                                 e_ang = e_ang + (cross_d * (ang_l / cl)) * eff.look_weight
                                 ang_w += eff.look_weight
 
-                    if (eff.pos_weight > Float32(0.0) and pe_len > tol * Float32(0.25)) or (ang_w > Float32(0.0) and e_ang.length() > tol * Float32(0.5)):
-                        var pw = max(Float32(0.0), eff.pos_weight)
-                        var rw_eff = max(Float32(0.0), ang_w)
-                        var a6 = Array[Float32, 36](fill=Float32(0.0))
-                        for d in range(6):
-                            a6[d * 6 + d] = lam2 + Float32(1.0e-5)
-                        for ci in range(-1, chain_len):
-                            var jn = eb if ci < 0 else self._scratch_ancestors[ci]
-                            if tier_idx > 0 and self._scratch_ns_rank[jn] >= 3:
-                                continue
-                            var comp = Float32(1.0) - self.bone_stiffness[jn]
-                            if comp <= Float32(1.0e-5):
-                                continue
-                            var r_vec = Vec3() if ci < 0 else (end_pos - skel.global_position(jn))
-                            var rx = r_vec.x; var ry = r_vec.y; var rz = r_vec.z
-                            var cp2 = comp * pw * pw
-                            var cr2 = comp * rw_eff * rw_eff
-                            var cpr = comp * pw * rw_eff
-                            if pw > Float32(0.0) and ci >= 0:
-                                a6[0 * 6 + 0] += cp2 * (ry * ry + rz * rz)
-                                a6[1 * 6 + 1] += cp2 * (rx * rx + rz * rz)
-                                a6[2 * 6 + 2] += cp2 * (rx * rx + ry * ry)
-                                a6[0 * 6 + 1] -= cp2 * (rx * ry)
-                                a6[1 * 6 + 0] -= cp2 * (rx * ry)
-                                a6[0 * 6 + 2] -= cp2 * (rx * rz)
-                                a6[2 * 6 + 0] -= cp2 * (rx * rz)
-                                a6[1 * 6 + 2] -= cp2 * (ry * rz)
-                                a6[2 * 6 + 1] -= cp2 * (ry * rz)
-                            if rw_eff > Float32(0.0):
-                                a6[3 * 6 + 3] += cr2
-                                a6[4 * 6 + 4] += cr2
-                                a6[5 * 6 + 5] += cr2
-                            if pw > Float32(0.0) and rw_eff > Float32(0.0) and ci >= 0:
-                                a6[0 * 6 + 4] += cpr * rz; a6[4 * 6 + 0] += cpr * rz
-                                a6[0 * 6 + 5] -= cpr * ry; a6[5 * 6 + 0] -= cpr * ry
-                                a6[1 * 6 + 3] -= cpr * rz; a6[3 * 6 + 1] -= cpr * rz
-                                a6[1 * 6 + 5] += cpr * rx; a6[5 * 6 + 1] += cpr * rx
-                                a6[2 * 6 + 3] += cpr * ry; a6[3 * 6 + 2] += cpr * ry
-                                a6[2 * 6 + 4] -= cpr * rx; a6[4 * 6 + 2] -= cpr * rx
+                    var need_pos = eff.pos_weight > Float32(0.0)
+                    var need_rot = ang_w > Float32(0.0)
+                    var add_rows = (3 if need_pos else 0) + (3 if need_rot else 0)
+                    if add_rows > 0:
+                        var new_rows = n_rows + add_rows
+                        if len(self._ns_j_tier) < new_rows * d_dim:
+                            self._ns_j_tier.resize(new_rows * d_dim, Float32(0.0))
+                        if len(self._ns_rhs) < new_rows:
+                            self._ns_rhs.resize(new_rows, Float32(0.0))
+                        for rr in range(n_rows, new_rows):
+                            var r_off = rr * d_dim
+                            for d in range(d_dim):
+                                self._ns_j_tier[r_off + d] = Float32(0.0)
 
-                        var rhs = Array[Float32, 6](fill=Float32(0.0))
-                        rhs[0] = e_pos.x * pw; rhs[1] = e_pos.y * pw; rhs[2] = e_pos.z * pw
-                        rhs[3] = e_ang.x; rhs[4] = e_ang.y; rhs[5] = e_ang.z
-                        var y6 = _solve_spd_6x6(a6, rhs)
-                        var yp = Vec3(y6[0], y6[1], y6[2]) * pw
-                        var yr = Vec3(y6[3], y6[4], y6[5]) * rw_eff
-                        var task_w = max(pw, rw_eff)
-                        for ci in range(-1, chain_len):
-                            var jn = eb if ci < 0 else self._scratch_ancestors[ci]
-                            var comp = Float32(1.0) - self.bone_stiffness[jn]
-                            if comp <= Float32(1.0e-5):
-                                continue
-                            var r_vec = Vec3() if ci < 0 else (end_pos - skel.global_position(jn))
-                            var d_omega = (r_vec.cross(yp) + yr) * comp
-                            if tier_idx > 0:
-                                d_omega = self._ns_project(jn, d_omega)
-                            self._scratch_rot_acc[jn] = self._scratch_rot_acc[jn] + d_omega
-                            self._scratch_rot_w[jn] += task_w
+                        if need_pos:
+                            var pw = max(Float32(0.0), eff.pos_weight)
+                            var r0 = n_rows * d_dim
+                            var r1 = (n_rows + 1) * d_dim
+                            var r2 = (n_rows + 2) * d_dim
+                            self._ns_rhs[n_rows + 0] = e_pos.x * pw
+                            self._ns_rhs[n_rows + 1] = e_pos.y * pw
+                            self._ns_rhs[n_rows + 2] = e_pos.z * pw
+                            for ci in range(chain_len):
+                                var jn = self._scratch_ancestors[ci]
+                                var col = self._ns_node_to_col[jn]
+                                if col < 0:
+                                    continue
+                                var rv = end_pos - skel.global_position(jn)
+                                var c3 = col * 3
+                                # d_p = d_omega x rv => row_x=(0, rz, -ry), row_y=(-rz, 0, rx), row_z=(ry, -rx, 0)
+                                self._ns_j_tier[r0 + c3 + 1] = rv.z * pw
+                                self._ns_j_tier[r0 + c3 + 2] = -rv.y * pw
+                                self._ns_j_tier[r1 + c3 + 0] = -rv.z * pw
+                                self._ns_j_tier[r1 + c3 + 2] = rv.x * pw
+                                self._ns_j_tier[r2 + c3 + 0] = rv.y * pw
+                                self._ns_j_tier[r2 + c3 + 1] = -rv.x * pw
+                            n_rows += 3
 
-                    # Per-chain pole-vector swivel hint (aligns mid-joint bend plane toward `eff.pole_pos`)
+                        if need_rot:
+                            var rw_eff = max(Float32(0.0), ang_w)
+                            var r0 = n_rows * d_dim
+                            var r1 = (n_rows + 1) * d_dim
+                            var r2 = (n_rows + 2) * d_dim
+                            self._ns_rhs[n_rows + 0] = e_ang.x
+                            self._ns_rhs[n_rows + 1] = e_ang.y
+                            self._ns_rhs[n_rows + 2] = e_ang.z
+                            for ci in range(-1, chain_len):
+                                var jn = eb if ci < 0 else self._scratch_ancestors[ci]
+                                var col = self._ns_node_to_col[jn]
+                                if col < 0:
+                                    continue
+                                var c3 = col * 3
+                                self._ns_j_tier[r0 + c3 + 0] = rw_eff
+                                self._ns_j_tier[r1 + c3 + 1] = rw_eff
+                                self._ns_j_tier[r2 + c3 + 2] = rw_eff
+                            n_rows += 3
+
+                    # Per-chain pole-vector swivel hint accumulated into `_ns_dq` (projected via `P` below)
                     if eff.has_pole and eff.pole_weight > Float32(0.0) and chain_len >= 2:
                         var mid_node = self._scratch_ancestors[0]
                         var root_node = self._scratch_ancestors[chain_len - 1]
@@ -1070,20 +1245,58 @@ struct FullBodyIkSolver(Copyable, Movable):
                                 var ang_p = det_atan2(cb.cross(wb).dot(n_re), cb.dot(wb))
                                 var sw_comp = Float32(1.0) - self.bone_stiffness[root_node]
                                 var d_pole = n_re * (ang_p * eff.pole_weight * Float32(0.5) * sw_comp)
-                                if tier_idx > 0:
-                                    d_pole = self._ns_project(root_node, d_pole)
-                                self._scratch_rot_acc[root_node] = self._scratch_rot_acc[root_node] + d_pole
-                                self._scratch_rot_w[root_node] += eff.pole_weight * Float32(0.5)
+                                var r_col = self._ns_node_to_col[root_node]
+                                if r_col >= 0:
+                                    self._ns_dq[r_col * 3 + 0] += d_pole.x
+                                    self._ns_dq[r_col * 3 + 1] += d_pole.y
+                                    self._ns_dq[r_col * 3 + 2] += d_pole.z
 
-                # Apply this tier's accumulated rotations & clamp swing-twist cones
+                # Coupled DLS solve: `J_eff = J_tier * P`, `(J_eff * W * J_eff^T + lam2 * I) y = rhs`,
+                # `dq = P * (W * J_eff^T * y + dq_pole)`
+                if n_rows > 0:
+                    if len(self._ns_j_eff) < n_rows * d_dim:
+                        self._ns_j_eff.resize(n_rows * d_dim, Float32(0.0))
+                    for rr in range(n_rows):
+                        var r_off = rr * d_dim
+                        for d in range(d_dim):
+                            self._ns_j_eff[r_off + d] = self._ns_j_tier[r_off + d]
+                        if tier_idx > 0 and self._ns_basis_count > 0:
+                            Self._project_chain_nullspace(self._ns_basis_rows, self._ns_basis_count, self._ns_j_eff, r_off, d_dim)
+
+                    if len(self._ns_gram) < n_rows * n_rows:
+                        self._ns_gram.resize(n_rows * n_rows, Float32(0.0))
+                    for r_a in range(n_rows):
+                        var off_a = r_a * d_dim
+                        for r_b in range(r_a + 1):
+                            var off_b = r_b * d_dim
+                            var s = Float32(0.0)
+                            for d in range(d_dim):
+                                s += self._ns_j_eff[off_a + d] * self._ns_dof_comp[d] * self._ns_j_eff[off_b + d]
+                            if r_a == r_b:
+                                s += lam2 + Float32(1.0e-5)
+                            self._ns_gram[r_a * n_rows + r_b] = s
+                            self._ns_gram[r_b * n_rows + r_a] = s
+
+                    _solve_spd_nxn(
+                        self._ns_gram, self._ns_rhs, n_rows, self._ns_chol, self._ns_z, self._ns_y
+                    )
+                    for rr in range(n_rows):
+                        var yr = self._ns_y[rr]
+                        if abs(yr) <= Float32(1.0e-12):
+                            continue
+                        var r_off = rr * d_dim
+                        for d in range(d_dim):
+                            self._ns_dq[d] += self._ns_dof_comp[d] * self._ns_j_eff[r_off + d] * yr
+
+                # Exact chain-level null-space projection `dq <- (I - J_high^+ J_high) dq`
+                if tier_idx > 0 and self._ns_basis_count > 0:
+                    Self._project_chain_nullspace(self._ns_basis_rows, self._ns_basis_count, self._ns_dq, 0, d_dim)
+
+                # Apply coupled tier step to skeleton joints & clamp swing-twist cones
                 var tier_moved = False
-                for jn in range(n):
-                    var rw = self._scratch_rot_w[jn]
-                    if rw <= Float32(1.0e-6):
-                        continue
-                    var d_w = self._scratch_rot_acc[jn] * (Float32(1.0) / max(Float32(1.0), rw))
-                    if tier_idx > 0:
-                        d_w = self._ns_project(jn, d_w)
+                for u in range(m_joints):
+                    var jn = self._ns_active_joints[u]
+                    var d_w = Vec3(self._ns_dq[u * 3 + 0], self._ns_dq[u * 3 + 1], self._ns_dq[u * 3 + 2])
                     var d_mag = d_w.length()
                     if d_mag <= Float32(1.0e-8):
                         continue
@@ -1107,49 +1320,11 @@ struct FullBodyIkSolver(Copyable, Movable):
                 if tier_moved:
                     skel.update_matrices(model)
 
-                # Record constrained rotation subspace of this tier so lower-priority tiers solve in its null-space
+                # Update chain-level constrained subspace `V_ns` with this tier's Jacobian rows
+                # so all lower-priority tiers project onto `I - J_high^+ J_high`
                 if tier_idx + 1 < num_tiers:
-                    for ei in range(len(effectors)):
-                        ref eff = effectors[ei]
-                        if eff.priority != cur_tier:
-                            continue
-                        var eb = eff.bone_node
-                        if eb < 0 or eb >= n:
-                            continue
-                        var end_pos = skel.global_position(eb)
-                        var end_rot = skel.global_rotation(eb)
-                        var cur = skel.parents[eb]
-                        var stop_node = eff.chain_root_node
-                        var depth_c = 0
-                        if eff.rot_weight > Float32(0.0):
-                            self._ns_add_axis(eb, Vec3(1.0, 0.0, 0.0))
-                            self._ns_add_axis(eb, Vec3(0.0, 1.0, 0.0))
-                            self._ns_add_axis(eb, Vec3(0.0, 0.0, 1.0))
-                        elif eff.look_weight > Float32(0.0):
-                            var ld = end_rot.rotate(eff.look_axis_local).normalized()
-                            var ref_a = Vec3(1.0, 0.0, 0.0) if abs(ld.x) < Float32(0.9) else Vec3(0.0, 1.0, 0.0)
-                            var t1 = ld.cross(ref_a).normalized()
-                            var t2 = ld.cross(t1).normalized()
-                            self._ns_add_axis(eb, t1)
-                            self._ns_add_axis(eb, t2)
-                        while cur >= 0 and cur < n and depth_c < len(self._scratch_ancestors):
-                            if eff.rot_weight > Float32(0.0):
-                                self._ns_add_axis(cur, Vec3(1.0, 0.0, 0.0))
-                                self._ns_add_axis(cur, Vec3(0.0, 1.0, 0.0))
-                                self._ns_add_axis(cur, Vec3(0.0, 0.0, 1.0))
-                            elif eff.pos_weight > Float32(0.0):
-                                var r_vec = end_pos - skel.global_position(cur)
-                                if r_vec.length_squared() > Float32(1.0e-8):
-                                    var rn = r_vec.normalized()
-                                    var ref_u = Vec3(1.0, 0.0, 0.0) if abs(rn.x) < Float32(0.9) else Vec3(0.0, 1.0, 0.0)
-                                    var b1 = rn.cross(ref_u).normalized()
-                                    var b2 = rn.cross(b1).normalized()
-                                    self._ns_add_axis(cur, b1)
-                                    self._ns_add_axis(cur, b2)
-                            if cur == stop_node:
-                                break
-                            cur = skel.parents[cur]
-                            depth_c += 1
+                    for rr in range(n_rows):
+                        Self._append_chain_nullspace_row(self._ns_basis_rows, self._ns_basis_count, self._ns_j_tier, rr * d_dim, d_dim)
 
             if iter_pos_err <= tol and iter_rot_err <= tol * Float32(2.0):
                 break

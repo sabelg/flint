@@ -406,6 +406,7 @@ struct NavPoly(Copyable, Movable):
     var area_cost: Float32
     var region_id: Int32
     var area: UInt8
+    var base_area: UInt8
 
     def __init__(out self):
         self.verts = List[Vec3]()
@@ -418,6 +419,7 @@ struct NavPoly(Copyable, Movable):
         self.area_cost = 1.0
         self.region_id = 0
         self.area = NAV_AREA_WALKABLE
+        self.base_area = NAV_AREA_WALKABLE
 
     def sample_y(self, x: Float32, z: Float32) -> Float32:
         if abs(self.plane_n.y) > Float32(1.0e-4):
@@ -1227,7 +1229,13 @@ struct NavMesh(Copyable, Movable):
         self.sparse_tile_world_size = max(Float32(0.0), tile_world_size)
 
     def set_sparse_tile(mut self, tx: Int, tz: Int, poly_ids: List[Int]):
-        """Inserts or replaces a single `(tx, tz)` tile entry in the O(1) sparse hash table."""
+        """Inserts or replaces a single `(tx, tz)` tile entry in the O(1) sparse hash table,
+        snapshotting each polygon's pre-carve `base_area`."""
+        for k in range(len(poly_ids)):
+            var pid = poly_ids[k]
+            if pid >= 0 and pid < len(self.polys):
+                if self.polys[pid].area != NAV_AREA_NULL:
+                    self.polys[pid].base_area = self.polys[pid].area
         var key = _pack_sparse_tile_key(tx, tz)
         var existing = self.sparse_tile_map.get(key)
         if existing:
@@ -2039,6 +2047,7 @@ struct NavMesh(Copyable, Movable):
             np.plane_n = pn * (Float32(1.0) / pnl) if pnl > Float32(1.0e-7) else Vec3(0, 1, 0)
             np.plane_d = np.plane_n.dot(np.center)
             np.area = seed_area
+            np.base_area = seed_area
             out.append(np^)
 
     # =========================================================================
@@ -2077,6 +2086,7 @@ struct NavMesh(Copyable, Movable):
         var np = NavPoly()
         np.region_id = reg
         np.area = area
+        np.base_area = area
         var csum = Vec3()
         for k in range(len(idxs)):
             var v = idxs[k]
@@ -2356,35 +2366,74 @@ struct NavMesh(Copyable, Movable):
         return out^
 
     def _carve_sparse_poly_area(self, pid: Int) -> UInt8:
-        """Evaluates effective polygon area from `area_volumes` and active `obstacles` in sparse mode."""
+        """Evaluates voxel-level `base_area`-preserving effective polygon area from baked
+        `NavPoly.base_area`, `area_volumes`, and active `obstacles` in sparse tile mode."""
         ref p = self.polys[pid]
-        var eff_area = NAV_AREA_WALKABLE
+        var eff_area = p.base_area if p.base_area != NAV_AREA_NULL else NAV_AREA_WALKABLE
         for vi in range(len(self.area_volumes)):
             ref vol = self.area_volumes[vi]
             if vol.contains_point(p.center):
                 eff_area = vol.area
+        if len(self.obstacles) == 0:
+            return eff_area
         var pad = max(Float32(0.0), self.cfg.walkable_radius * Float32(0.5))
+        var cs = max(Float32(0.15), self.cfg.cell_size)
+        var nv = len(p.verts)
+        var min_x = p.center.x
+        var max_x = p.center.x
+        var min_z = p.center.z
+        var max_z = p.center.z
+        for vi in range(nv):
+            min_x = min(min_x, p.verts[vi].x)
+            max_x = max(max_x, p.verts[vi].x)
+            min_z = min(min_z, p.verts[vi].z)
+            max_z = max(max_z, p.verts[vi].z)
         for oi in range(len(self.obstacles)):
             ref obs = self.obstacles[oi]
             if not obs.active:
                 continue
+            var oab = obs.world_aabb(pad)
+            if oab[1].x < min_x or oab[0].x > max_x or oab[1].z < min_z or oab[0].z > max_z:
+                continue
             if obs.overlaps_point(p.center, pad):
                 return NAV_AREA_NULL
+            # Voxel-level sub-cell test across polygon interior at `cfg.cell_size` resolution
+            var nx = max(1, min(16, Int(floor(Float64((max_x - min_x) / cs))) + 1))
+            var nz = max(1, min(16, Int(floor(Float64((max_z - min_z) / cs))) + 1))
+            var dx = (max_x - min_x) / Float32(nx)
+            var dz = (max_z - min_z) / Float32(nz)
+            var total_vox = 0
+            var blocked_vox = 0
+            for iz in range(nz):
+                var vz = min_z + (Float32(iz) + Float32(0.5)) * dz
+                for ix in range(nx):
+                    var vx = min_x + (Float32(ix) + Float32(0.5)) * dx
+                    var vpt = Vec3(vx, p.sample_y(vx, vz), vz)
+                    if p.contains_xz(vpt, Float32(1.0e-3)):
+                        total_vox += 1
+                        if obs.overlaps_point(vpt, pad):
+                            blocked_vox += 1
+            if total_vox > 0 and blocked_vox * 2 >= total_vox:
+                return NAV_AREA_NULL
             var inside_verts = 0
-            for vi in range(len(p.verts)):
+            for vi in range(nv):
                 if obs.overlaps_point(p.verts[vi], Float32(0.0)):
                     inside_verts += 1
-            if len(p.verts) > 0 and inside_verts * 2 >= len(p.verts):
+            if nv > 0 and inside_verts * 2 >= nv:
                 return NAV_AREA_NULL
         return eff_area
 
     def _carve_sparse_slots(mut self, slots: List[Int]) -> Int:
-        """Applies `area_volumes` and active `obstacles` ONLY to polygons in `slots` (sparse O(delta))."""
+        """Applies voxel-level `base_area`-preserving carving of `area_volumes` and active
+        `obstacles` ONLY to tiles in `slots` (O(delta) sparse lookup)."""
         var touched = 0
+        var has_chf = self.chf.width > 0 and len(self.chf.spans) > 0
         for si in range(len(slots)):
             var slot = slots[si]
             if slot < 0 or slot >= len(self.tiles):
                 continue
+            if has_chf and len(self.tiles[slot].span_indices) > 0:
+                self._carve_tile_spans(slot)
             var n_p = len(self.tiles[slot].poly_ids)
             for k in range(n_p):
                 var pid = self.tiles[slot].poly_ids[k]
@@ -2978,7 +3027,48 @@ struct NavMesh(Copyable, Movable):
         link.end_poly = e[0]
         var idx = len(self.off_mesh_links)
         self.off_mesh_links.append(link^)
+        self.epoch += 1
         return idx
+
+    def update_off_mesh_link(mut self, slot: Int, link: OffMeshLink) -> Bool:
+        """Updates an existing `OffMeshLink` slot in-place and rebinds endpoints if moved."""
+        if slot < 0 or slot >= len(self.off_mesh_links):
+            return False
+        ref cur = self.off_mesh_links[slot]
+        var moved = (
+            (cur.start_pos - link.start_pos).length_squared() > Float32(1.0e-5)
+            or (cur.end_pos - link.end_pos).length_squared() > Float32(1.0e-5)
+            or abs(cur.radius - link.radius) > Float32(1.0e-4)
+        )
+        var changed = (
+            moved
+            or cur.kind != link.kind
+            or cur.bidirectional != link.bidirectional
+            or abs(cur.cost_scale - link.cost_scale) > Float32(1.0e-4)
+            or cur.enabled != link.enabled
+        )
+        if not changed:
+            return False
+        var updated = link
+        if moved or cur.start_poly < 0 or cur.end_poly < 0:
+            var rad_search = max(Float32(2.0), updated.radius * Float32(3.0))
+            updated.start_poly = self.find_nearest_poly(updated.start_pos, rad_search)[0]
+            updated.end_poly = self.find_nearest_poly(updated.end_pos, rad_search)[0]
+        else:
+            updated.start_poly = cur.start_poly
+            updated.end_poly = cur.end_poly
+        self.off_mesh_links[slot] = updated
+        self.epoch += 1
+        return True
+
+    def set_off_mesh_link_enabled(mut self, slot: Int, enabled: Bool) -> Bool:
+        if slot < 0 or slot >= len(self.off_mesh_links):
+            return False
+        if self.off_mesh_links[slot].enabled == enabled:
+            return False
+        self.off_mesh_links[slot].enabled = enabled
+        self.epoch += 1
+        return True
 
     def _find_poly_containing_probe(self, p: Vec3, ref_y: Float32, max_dy: Float32) -> Int:
         if not _nav_vec3_isfinite(p) or not isfinite(ref_y) or not isfinite(max_dy):
@@ -3797,7 +3887,9 @@ struct NavMesh(Copyable, Movable):
         if ver >= 2:
             self.cfg.poly_mode = r.integer()
             for pi in range(n_polys):
-                self.polys[pi].area = r.u8()
+                var a_des = r.u8()
+                self.polys[pi].area = a_des
+                self.polys[pi].base_area = a_des if a_des != NAV_AREA_NULL else NAV_AREA_WALKABLE
             for a in range(NAV_MAX_AREAS):
                 self.area_flags[a] = UInt16(r.integer() & 0xFFFF)
             var n_vol = r.integer()

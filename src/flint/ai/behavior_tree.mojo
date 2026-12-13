@@ -17,6 +17,7 @@ from flint.ai.eqs import (
     CoverMap,
     CoverPoint,
     EQS_STATUS_DONE,
+    EQS_STATUS_IDLE,
     EnvQuery,
     EnvQueryManager,
     EqsResult,
@@ -32,7 +33,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.detmath import det_atan2, det_cos, det_exp, det_pow
 from flint.core.serial import BlobReader, BlobWriter, fourcc
-from flint.ecs.world import ParallelCommands, STORAGE_TABLE, World, comp_hash64
+from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.nav.navmesh import NavMesh
 from flint.nav.pathfollow import (
     NAV_FOLLOW_ARRIVED,
@@ -1834,9 +1835,11 @@ struct BtTaskLibrary(Copyable, Movable):
         mut cover_map: CoverMap,
         mut eqs_mgr: EnvQueryManager,
         dt: Float32,
+        entity: Entity = Entity.from_bits(0),
     ) -> UInt8:
         """Executes `BT_TASK_FIND_COVER` via cached spatial-hashed `CoverMap` and
-        `BT_TASK_RUN_EQS` asynchronously across frames via `eqs_handle` + `eqs_mgr.take_result`."""
+        `BT_TASK_RUN_EQS` asynchronously across frames via `eqs_handle` + `eqs_mgr.take_result`.
+        Global frame budget is enforced once per frame by `eqs_mgr.step_budgeted_ecs`."""
         var sp = self.specs[i]
         if sp.kind == BT_TASK_FIND_COVER:
             var threat = bb.get_vec3(sp.aux_key) if sp.aux_key >= 0 else Vec3()
@@ -1856,12 +1859,18 @@ struct BtTaskLibrary(Copyable, Movable):
             if hid < 0:
                 var q = self.eqs_queries[q_idx].copy()
                 q.center = ctx.position
-                hid = eqs_mgr.submit(q, nav)
+                if entity.to_bits() != 0:
+                    hid = eqs_mgr.submit_for_entity(entity, q, nav)
+                else:
+                    hid = eqs_mgr.submit(q, nav)
                 self.eqs_handle[i] = hid
                 if hid < 0:
                     return BT_FAILURE
-                _ = eqs_mgr.step_budgeted(nav, physics)
-            if eqs_mgr.status(hid) != EQS_STATUS_DONE:
+            var q_status = eqs_mgr.status(hid)
+            if q_status == EQS_STATUS_IDLE:
+                self.eqs_handle[i] = -1
+                return BT_FAILURE
+            if q_status != EQS_STATUS_DONE:
                 return BT_RUNNING
             var res = eqs_mgr.take_result(hid)
             self.eqs_handle[i] = -1
@@ -1883,6 +1892,7 @@ struct BtTaskLibrary(Copyable, Movable):
         mut cover_map: CoverMap,
         mut eqs_mgr: EnvQueryManager,
         dt: Float32,
+        entity: Entity = Entity.from_bits(0),
     ) -> UInt8:
         """Full tactical BT tick routing cover & EQS tasks through shared `CoverMap` & `EnvQueryManager`."""
         var safe_dt = dt if (isfinite(dt) and dt > Float32(0.0)) else Float32(0.0)
@@ -1908,7 +1918,7 @@ struct BtTaskLibrary(Copyable, Movable):
                         self.eqs_handle[i] = -1
                     self._start(i, bb, ctx, nav)
                     self.phase[i] = _TASK_ACTIVE
-                var r = self._step_with_tactical(i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt)
+                var r = self._step_with_tactical(i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt, entity)
                 if r != BT_RUNNING:
                     self.phase[i] = _TASK_DONE
                     state.set_action_status(aid, r)
@@ -2905,9 +2915,10 @@ def _sys_ai_behavior_tree_tick(
     var phys_opt = resources.get_ptr[PhysicsWorld]()
     var empty_nav = NavMesh()
 
-    # 1. Advance time-sliced budgeted EQS queries once per frame
+    # 1. Advance time-sliced budgeted EQS queries once per frame (reaping despawned entities first)
     if tac_opt and nav_opt and phys_opt:
-        _ = tac_opt.value()[unsafe_offset=0].eqs_manager.step_budgeted(
+        _ = tac_opt.value()[unsafe_offset=0].eqs_manager.step_budgeted_ecs(
+            world,
             nav_opt.value()[unsafe_offset=0].navmesh,
             phys_opt.value()[unsafe_offset=0],
         )
@@ -2977,14 +2988,14 @@ def _sys_ai_behavior_tree_tick(
                         btc.blackboard, btc.state, btc.ctx,
                         nav_opt.value()[unsafe_offset=0].navmesh,
                         phys_opt.value()[unsafe_offset=0],
-                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt,
+                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
                     )
                 else:
                     btc.last_status = btc.tasks.tick_with_tactical(
                         btc.tree, btc.blackboard, btc.state, btc.ctx,
                         nav_opt.value()[unsafe_offset=0].navmesh,
                         phys_opt.value()[unsafe_offset=0],
-                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt,
+                        tac_ref.cover_map, tac_ref.eqs_manager, step_dt, e,
                     )
             elif nav_opt and phys_opt:
                 if use_shared:

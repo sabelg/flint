@@ -1946,8 +1946,8 @@ struct MaterialFitConfig(Copyable, ImplicitlyCopyable, Movable):
         light_dir: Vec3 = Vec3(0.35, 0.45, 0.82),
         light_intensity: Float32 = 1.35,
         ambient: Float32 = 0.25,
-        sh9_ibl_weight: Float32 = 0.0,
-        gram_loss_weight: Float32 = 0.0,
+        sh9_ibl_weight: Float32 = 0.35,
+        gram_loss_weight: Float32 = 0.05,
     ):
         self.num_starts = max(1, num_starts)
         self.steps = max(1, steps)

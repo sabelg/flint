@@ -45,6 +45,31 @@ comptime MM_FPS: Float32 = 60.0
 comptime MM_BIG: Float32 = 3.0e38
 
 
+struct MmSearchScratch(Copyable, Movable):
+    """Zero-allocation reusable normalized-query scratch buffer shared across both
+    33-channel (`MotionDatabase`) and 27-channel (`MmDatabase` / LMM) search schemas."""
+    var q_norm: List[Float32]
+    var active_dim: Int
+
+    def __init__(out self, capacity: Int = MM_UNIFIED_NFEATURES):
+        var cap = max(MM_UNIFIED_NFEATURES, capacity)
+        self.q_norm = List[Float32](capacity=cap)
+        self.q_norm.resize(cap, Float32(0.0))
+        self.active_dim = cap
+
+    def ensure(mut self, dim: Int):
+        var d = max(0, dim)
+        if len(self.q_norm) < d:
+            self.q_norm.resize(d, Float32(0.0))
+        elif len(self.q_norm) > d:
+            self.q_norm.shrink(d)
+        self.active_dim = d
+
+    @always_inline
+    def ptr(self) -> Pointer[Float32, ImmutAnyOrigin]:
+        return rebind[Pointer[Float32, ImmutAnyOrigin]](self.q_norm.unsafe_ptr())
+
+
 # ----------------------------------------------------------------------------- byte IO
 
 struct MmBytes(Movable):
@@ -452,6 +477,12 @@ struct MmDatabase(Copyable, Movable):
             q[j] = (query[j] - self.features_offset[j]) / self.features_scale[j]
         return q^
 
+    def normalize_query_into(self, query: List[Float32], mut scratch: MmSearchScratch):
+        """Zero-allocation query normalization into a reusable `MmSearchScratch` buffer."""
+        scratch.ensure(self.nfeatures)
+        for j in range(self.nfeatures):
+            scratch.q_norm[j] = (query[j] - self.features_offset[j]) / self.features_scale[j]
+
     def denormalized_feature(self, frame: Int, j: Int) -> Float32:
         return self.features[frame * self.nfeatures + j] * self.features_scale[j] + self.features_offset[j]
 
@@ -502,9 +533,9 @@ struct MmDatabase(Copyable, Movable):
                 return stance_mismatch_cost
         return Float32(0.0)
 
-    def _eval_slice_simd8(
+    def _eval_slice_simd8_ptr(
         self,
-        q: List[Float32],
+        q_ptr: Pointer[Float32, ImmutAnyOrigin],
         f_start: Int,
         f_end: Int,
         query_stance: Int,
@@ -527,7 +558,6 @@ struct MmDatabase(Copyable, Movable):
         var g_start = f_start // MM_LANES
         var g_end = (f_end + MM_LANES - 1) // MM_LANES
         var soa_ptr = self.soa_features.unsafe_ptr()
-        var q_ptr = q.unsafe_ptr()
 
         for g in range(g_start, g_end):
             var g_soa_base = g * nf * MM_LANES
@@ -563,9 +593,9 @@ struct MmDatabase(Copyable, Movable):
                             best_cost = cost
                             best_idx = idx
 
-    def _eval_lr_chunk_unified(
+    def _eval_lr_chunk_unified_ptr(
         self,
-        q: List[Float32],
+        q_ptr: Pointer[Float32, ImmutAnyOrigin],
         i_lr: Int,
         lr_start: Int,
         lr_end: Int,
@@ -592,11 +622,11 @@ struct MmDatabase(Copyable, Movable):
             var sm_start_cost = transition_cost + self._stance_box_penalty(
                 self.bound_sm_stance_masks, i_sm, query_stance, stance_mismatch_cost
             )
-            if self._box_cost(q, self.bound_sm_min, self.bound_sm_max, i_sm, sm_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
+            if self._box_cost_ptr(q_ptr, self.bound_sm_min, self.bound_sm_max, i_sm, sm_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
                 i = i_sm_next
                 continue
-            self._eval_slice_simd8(
-                q,
+            self._eval_slice_simd8_ptr(
+                q_ptr,
                 i,
                 i_sm_next,
                 query_stance,
@@ -616,6 +646,141 @@ struct MmDatabase(Copyable, Movable):
             )
             i = i_sm_next
 
+    def search_unified_ptr(
+        self,
+        q_ptr: Pointer[Float32, ImmutAnyOrigin],
+        q_len: Int,
+        query_stance: Int = -1,
+        cont_idx: Int = -1,
+        continuing_bias: Float32 = 0.0,
+        cur_clip: Int = -1,
+        cur_time: Float32 = 0.0,
+        exclude_window: Float32 = 0.0,
+        stance_mismatch_cost: Float32 = 100.0,
+        transition_cost: Float32 = 0.0,
+        curr_ignore_idx: Int = -1,
+        ignore_range_end: Int = 0,
+        ignore_surrounding: Int = 0,
+        respect_ranges: Bool = False,
+    ) -> Tuple[Int, Float32]:
+        """Zero-allocation SIMD8 SoA + 16/64-frame AABB unified search shared by BOTH
+        `MotionMatchingController` (33-ch) and `MmController` (27-ch LMM)."""
+        if self.nframes == 0 or self.nfeatures == 0 or q_len < self.nfeatures:
+            return (-1, MM_BIG)
+        var best_idx = -1
+        var best_cost = MM_BIG
+        var has_stances = len(self.frame_stances) == self.nframes
+        var has_clips = len(self.frame_clip_indices) == self.nframes and len(self.frame_times) == self.nframes
+        var bias_allow = max(Float32(0.0), continuing_bias) if cont_idx >= 0 else Float32(0.0)
+
+        if respect_ranges:
+            if curr_ignore_idx >= 0 and curr_ignore_idx < self.nframes:
+                best_idx = curr_ignore_idx
+                best_cost = self._frame_cost_ptr(q_ptr, curr_ignore_idx, Float32(0.0), MM_BIG)
+            for r in range(len(self.range_starts)):
+                var i = self.range_starts[r]
+                var range_end = self.range_stops[r] - ignore_range_end
+                while i < range_end:
+                    var i_lr = i // MM_BOUND_LR
+                    var i_lr_next = min(range_end, (i_lr + 1) * MM_BOUND_LR)
+                    var lr_start_cost = transition_cost + self._stance_box_penalty(
+                        self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
+                    )
+                    if self._box_cost_ptr(q_ptr, self.bound_lr_min, self.bound_lr_max, i_lr, lr_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
+                        i = i_lr_next
+                        continue
+                    self._eval_lr_chunk_unified_ptr(
+                        q_ptr, i_lr, i, i_lr_next, query_stance, has_stances, has_clips,
+                        cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
+                        exclude_window, stance_mismatch_cost, transition_cost,
+                        curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+                    )
+                    i = i_lr_next
+            return (best_idx, best_cost)
+
+        # Seed with continuation chunk (or tightest LR AABB chunk) for immediate pruning
+        var nlr = (self.nframes + MM_BOUND_LR - 1) // MM_BOUND_LR
+        var seed_lr = 0
+        if cont_idx >= 0 and cont_idx < self.nframes:
+            var c0 = self._frame_cost_ptr(q_ptr, cont_idx, Float32(0.0), MM_BIG)
+            if query_stance >= 0 and has_stances and self.frame_stances[cont_idx] != query_stance:
+                c0 += stance_mismatch_cost
+            c0 -= continuing_bias
+            best_idx = cont_idx
+            best_cost = c0
+            seed_lr = cont_idx // MM_BOUND_LR
+        else:
+            var min_lb = MM_BIG
+            for c in range(nlr):
+                var lb_start = transition_cost + self._stance_box_penalty(
+                    self.bound_lr_stance_masks, c, query_stance, stance_mismatch_cost
+                )
+                var lb = self._box_cost_ptr(q_ptr, self.bound_lr_min, self.bound_lr_max, c, lb_start, min_lb)
+                if lb < min_lb:
+                    min_lb = lb
+                    seed_lr = c
+
+        var seed_s = seed_lr * MM_BOUND_LR
+        var seed_e = min(self.nframes, seed_s + MM_BOUND_LR)
+        self._eval_lr_chunk_unified_ptr(
+            q_ptr, seed_lr, seed_s, seed_e, query_stance, has_stances, has_clips,
+            cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
+            exclude_window, stance_mismatch_cost, transition_cost,
+            curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+        )
+
+        for i_lr in range(nlr):
+            if i_lr == seed_lr:
+                continue
+            var lr_start_cost = transition_cost + self._stance_box_penalty(
+                self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
+            )
+            if self._box_cost_ptr(q_ptr, self.bound_lr_min, self.bound_lr_max, i_lr, lr_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
+                continue
+            var cs = i_lr * MM_BOUND_LR
+            var ce = min(self.nframes, cs + MM_BOUND_LR)
+            self._eval_lr_chunk_unified_ptr(
+                q_ptr, i_lr, cs, ce, query_stance, has_stances, has_clips,
+                cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
+                exclude_window, stance_mismatch_cost, transition_cost,
+                curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+            )
+        return (best_idx, best_cost)
+
+    def search_unified_scratch(
+        self,
+        scratch: MmSearchScratch,
+        query_stance: Int = -1,
+        cont_idx: Int = -1,
+        continuing_bias: Float32 = 0.0,
+        cur_clip: Int = -1,
+        cur_time: Float32 = 0.0,
+        exclude_window: Float32 = 0.0,
+        stance_mismatch_cost: Float32 = 100.0,
+        transition_cost: Float32 = 0.0,
+        curr_ignore_idx: Int = -1,
+        ignore_range_end: Int = 0,
+        ignore_surrounding: Int = 0,
+        respect_ranges: Bool = False,
+    ) -> Tuple[Int, Float32]:
+        """Zero-allocation search reading directly from a reusable `MmSearchScratch`."""
+        return self.search_unified_ptr(
+            scratch.ptr(),
+            scratch.active_dim,
+            query_stance,
+            cont_idx,
+            continuing_bias,
+            cur_clip,
+            cur_time,
+            exclude_window,
+            stance_mismatch_cost,
+            transition_cost,
+            curr_ignore_idx,
+            ignore_range_end,
+            ignore_surrounding,
+            respect_ranges,
+        )
+
     def search_unified(
         self,
         q: List[Float32],
@@ -634,97 +799,34 @@ struct MmDatabase(Copyable, Movable):
     ) -> Tuple[Int, Float32]:
         """Single-path SIMD8 SoA + 16/64-frame AABB unified search shared by BOTH
         `MotionMatchingController` (33-ch) and `MmController` (27-ch LMM)."""
-        if self.nframes == 0 or self.nfeatures == 0 or len(q) < self.nfeatures:
-            return (-1, MM_BIG)
-        var best_idx = -1
-        var best_cost = MM_BIG
-        var has_stances = len(self.frame_stances) == self.nframes
-        var has_clips = len(self.frame_clip_indices) == self.nframes and len(self.frame_times) == self.nframes
-        var bias_allow = max(Float32(0.0), continuing_bias) if cont_idx >= 0 else Float32(0.0)
-
-        if respect_ranges:
-            if curr_ignore_idx >= 0 and curr_ignore_idx < self.nframes:
-                best_idx = curr_ignore_idx
-                best_cost = self._frame_cost(q, curr_ignore_idx, Float32(0.0), MM_BIG)
-            for r in range(len(self.range_starts)):
-                var i = self.range_starts[r]
-                var range_end = self.range_stops[r] - ignore_range_end
-                while i < range_end:
-                    var i_lr = i // MM_BOUND_LR
-                    var i_lr_next = min(range_end, (i_lr + 1) * MM_BOUND_LR)
-                    var lr_start_cost = transition_cost + self._stance_box_penalty(
-                        self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
-                    )
-                    if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, lr_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
-                        i = i_lr_next
-                        continue
-                    self._eval_lr_chunk_unified(
-                        q, i_lr, i, i_lr_next, query_stance, has_stances, has_clips,
-                        cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
-                        exclude_window, stance_mismatch_cost, transition_cost,
-                        curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
-                    )
-                    i = i_lr_next
-            return (best_idx, best_cost)
-
-        # Seed with continuation chunk (or tightest LR AABB chunk) for immediate pruning
-        var nlr = (self.nframes + MM_BOUND_LR - 1) // MM_BOUND_LR
-        var seed_lr = 0
-        if cont_idx >= 0 and cont_idx < self.nframes:
-            var c0 = self._frame_cost(q, cont_idx, Float32(0.0), MM_BIG)
-            if query_stance >= 0 and has_stances and self.frame_stances[cont_idx] != query_stance:
-                c0 += stance_mismatch_cost
-            c0 -= continuing_bias
-            best_idx = cont_idx
-            best_cost = c0
-            seed_lr = cont_idx // MM_BOUND_LR
-        else:
-            var min_lb = MM_BIG
-            for c in range(nlr):
-                var lb_start = transition_cost + self._stance_box_penalty(
-                    self.bound_lr_stance_masks, c, query_stance, stance_mismatch_cost
-                )
-                var lb = self._box_cost(q, self.bound_lr_min, self.bound_lr_max, c, lb_start, min_lb)
-                if lb < min_lb:
-                    min_lb = lb
-                    seed_lr = c
-
-        var seed_s = seed_lr * MM_BOUND_LR
-        var seed_e = min(self.nframes, seed_s + MM_BOUND_LR)
-        self._eval_lr_chunk_unified(
-            q, seed_lr, seed_s, seed_e, query_stance, has_stances, has_clips,
-            cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
-            exclude_window, stance_mismatch_cost, transition_cost,
-            curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
+        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        return self.search_unified_ptr(
+            q_ptr,
+            len(q),
+            query_stance,
+            cont_idx,
+            continuing_bias,
+            cur_clip,
+            cur_time,
+            exclude_window,
+            stance_mismatch_cost,
+            transition_cost,
+            curr_ignore_idx,
+            ignore_range_end,
+            ignore_surrounding,
+            respect_ranges,
         )
 
-        for i_lr in range(nlr):
-            if i_lr == seed_lr:
-                continue
-            var lr_start_cost = transition_cost + self._stance_box_penalty(
-                self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
-            )
-            if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, lr_start_cost, best_cost + bias_allow) - bias_allow >= best_cost:
-                continue
-            var cs = i_lr * MM_BOUND_LR
-            var ce = min(self.nframes, cs + MM_BOUND_LR)
-            self._eval_lr_chunk_unified(
-                q, i_lr, cs, ce, query_stance, has_stances, has_clips,
-                cont_idx, continuing_bias, bias_allow, cur_clip, cur_time,
-                exclude_window, stance_mismatch_cost, transition_cost,
-                curr_ignore_idx, ignore_surrounding, best_idx, best_cost,
-            )
-        return (best_idx, best_cost)
-
-    def count_pruned_lr_chunks(
+    def count_pruned_lr_chunks_ptr(
         self,
-        q: List[Float32],
+        q_ptr: Pointer[Float32, ImmutAnyOrigin],
+        q_len: Int,
         query_stance: Int = -1,
         stance_mismatch_cost: Float32 = 100.0,
     ) -> Int:
-        """Returns how many 64-frame AABB chunks `search_unified` prunes for `q`."""
+        """Zero-allocation count of 64-frame AABB chunks pruned by `search_unified`."""
         var nlr = self.lr_chunk_count()
-        if nlr <= 1 or len(q) < self.nfeatures:
+        if nlr <= 1 or q_len < self.nfeatures:
             return 0
         var has_stances = len(self.frame_stances) == self.nframes
         var seed_lr = 0
@@ -733,7 +835,7 @@ struct MmDatabase(Copyable, Movable):
             var lb_start = self._stance_box_penalty(
                 self.bound_lr_stance_masks, c, query_stance, stance_mismatch_cost
             )
-            var lb = self._box_cost(q, self.bound_lr_min, self.bound_lr_max, c, lb_start, min_lb)
+            var lb = self._box_cost_ptr(q_ptr, self.bound_lr_min, self.bound_lr_max, c, lb_start, min_lb)
             if lb < min_lb:
                 min_lb = lb
                 seed_lr = c
@@ -741,8 +843,8 @@ struct MmDatabase(Copyable, Movable):
         var best_cost = MM_BIG
         var seed_s = seed_lr * MM_BOUND_LR
         var seed_e = min(self.nframes, seed_s + MM_BOUND_LR)
-        self._eval_lr_chunk_unified(
-            q, seed_lr, seed_s, seed_e, query_stance, has_stances, False,
+        self._eval_lr_chunk_unified_ptr(
+            q_ptr, seed_lr, seed_s, seed_e, query_stance, has_stances, False,
             -1, Float32(0.0), Float32(0.0), -1, Float32(0.0), Float32(0.0),
             stance_mismatch_cost, Float32(0.0), -1, 0, best_idx, best_cost,
         )
@@ -753,30 +855,45 @@ struct MmDatabase(Copyable, Movable):
             var lb_start = self._stance_box_penalty(
                 self.bound_lr_stance_masks, i_lr, query_stance, stance_mismatch_cost
             )
-            if self._box_cost(q, self.bound_lr_min, self.bound_lr_max, i_lr, lb_start, best_cost) >= best_cost:
+            if self._box_cost_ptr(q_ptr, self.bound_lr_min, self.bound_lr_max, i_lr, lb_start, best_cost) >= best_cost:
                 pruned += 1
             else:
                 var cs = i_lr * MM_BOUND_LR
                 var ce = min(self.nframes, cs + MM_BOUND_LR)
-                self._eval_lr_chunk_unified(
-                    q, i_lr, cs, ce, query_stance, has_stances, False,
+                self._eval_lr_chunk_unified_ptr(
+                    q_ptr, i_lr, cs, ce, query_stance, has_stances, False,
                     -1, Float32(0.0), Float32(0.0), -1, Float32(0.0), Float32(0.0),
                     stance_mismatch_cost, Float32(0.0), -1, 0, best_idx, best_cost,
                 )
         return pruned
 
+    def count_pruned_lr_chunks(
+        self,
+        q: List[Float32],
+        query_stance: Int = -1,
+        stance_mismatch_cost: Float32 = 100.0,
+    ) -> Int:
+        """Returns how many 64-frame AABB chunks `search_unified` prunes for `q`."""
+        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        return self.count_pruned_lr_chunks_ptr(q_ptr, len(q), query_stance, stance_mismatch_cost)
+
     # ------------------------------------------------------------------ search
 
-    def _frame_cost(self, q: List[Float32], i: Int, start: Float32, best: Float32) -> Float32:
+    @always_inline
+    def _frame_cost_ptr(self, q_ptr: Pointer[Float32, ImmutAnyOrigin], i: Int, start: Float32, best: Float32) -> Float32:
         var c = start
         var nf = self.nfeatures
         var base = i * nf
         for j in range(nf):
-            var d = q[j] - self.features[base + j]
+            var d = q_ptr[unsafe_offset=j] - self.features[base + j]
             c += d * d
             if c >= best:
                 break
         return c
+
+    def _frame_cost(self, q: List[Float32], i: Int, start: Float32, best: Float32) -> Float32:
+        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        return self._frame_cost_ptr(q_ptr, i, start, best)
 
     def search_brute(
         self, q: List[Float32], mut best_index: Int, mut best_cost: Float32,
@@ -798,17 +915,24 @@ struct MmDatabase(Copyable, Movable):
                     best_cost = c
 
     @always_inline
-    def _box_cost(self, q: List[Float32], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32) -> Float32:
+    def _box_cost_ptr(
+        self, q_ptr: Pointer[Float32, ImmutAnyOrigin], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32
+    ) -> Float32:
         var c = start
         var nf = self.nfeatures
         var base = box * nf
         for j in range(nf):
-            var v = q[j]
+            var v = q_ptr[unsafe_offset=j]
             var cl = min(max(v, lo[base + j]), hi[base + j])
             c += (v - cl) * (v - cl)
             if c >= best:
                 break
         return c
+
+    @always_inline
+    def _box_cost(self, q: List[Float32], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32) -> Float32:
+        var q_ptr = rebind[Pointer[Float32, ImmutAnyOrigin]](q.unsafe_ptr())
+        return self._box_cost_ptr(q_ptr, lo, hi, box, start, best)
 
     def search(
         self, q: List[Float32], mut best_index: Int, mut best_cost: Float32,

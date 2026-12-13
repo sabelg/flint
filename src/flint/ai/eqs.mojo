@@ -333,28 +333,98 @@ def cover_protects(cp: CoverPoint, threat_pos: Vec3, min_dot: Float32 = 0.3) -> 
 
 
 def find_best_cover(
-    points: List[CoverPoint], agent_pos: Vec3, threat_pos: Vec3, world: PhysicsWorld, crouch_height: Float32 = 0.8
+    points: List[CoverPoint],
+    agent_pos: Vec3,
+    threat_pos: Vec3,
+    world: PhysicsWorld,
+    crouch_height: Float32 = 0.8,
+    max_dist: Float32 = -1.0,
 ) -> Int:
-    """Nearest cover point (to `agent_pos`) whose wall faces the threat and blocks its line of sight."""
-    var best = -1
-    var best_d2 = Float32(1.0e30)
-    var filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
-    for i in range(len(points)):
+    """Nearest cover point (to `agent_pos`) whose wall faces the threat and blocks its line of sight.
+    Distance-prunes and evaluates candidates in ascending squared-distance order via a min-heap so the
+    first LOS-occluded point wins with minimal physics raycasts."""
+    var n = len(points)
+    if n == 0:
+        return -1
+    var has_max = isfinite(max_dist) and max_dist > Float32(0.0)
+    var max_d2 = max_dist * max_dist if has_max else Float32(1.0e30)
+    var heap_idx = List[Int](capacity=n)
+    var heap_d2 = List[Float32](capacity=n)
+    for i in range(n):
+        var d2 = (points[i].pos - agent_pos).length_squared()
+        if has_max and d2 > max_d2:
+            continue
         if not cover_protects(points[i], threat_pos):
             continue
-        var c = points[i].pos + Vec3(0.0, crouch_height, 0.0)
+        heap_idx.append(i)
+        heap_d2.append(d2)
+    var m = len(heap_idx)
+    if m == 0:
+        return -1
+
+    # Floyd bottom-up O(M) min-heap build on (d2, idx)
+    var start = (m // 2) - 1
+    while start >= 0:
+        var cur = start
+        while True:
+            var l = cur * 2 + 1
+            if l >= m:
+                break
+            var r = l + 1
+            var sm = l
+            if r < m and (
+                heap_d2[r] < heap_d2[l]
+                or (heap_d2[r] == heap_d2[l] and heap_idx[r] < heap_idx[l])
+            ):
+                sm = r
+            if heap_d2[sm] < heap_d2[cur] or (
+                heap_d2[sm] == heap_d2[cur] and heap_idx[sm] < heap_idx[cur]
+            ):
+                var td = heap_d2[cur]; heap_d2[cur] = heap_d2[sm]; heap_d2[sm] = td
+                var ti = heap_idx[cur]; heap_idx[cur] = heap_idx[sm]; heap_idx[sm] = ti
+                cur = sm
+            else:
+                break
+        start -= 1
+
+    var filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
+    var hlen = m
+    while hlen > 0:
+        var idx = heap_idx[0]
+        hlen -= 1
+        if hlen > 0:
+            heap_idx[0] = heap_idx[hlen]
+            heap_d2[0] = heap_d2[hlen]
+            var cur = 0
+            while True:
+                var l = cur * 2 + 1
+                if l >= hlen:
+                    break
+                var r = l + 1
+                var sm = l
+                if r < hlen and (
+                    heap_d2[r] < heap_d2[l]
+                    or (heap_d2[r] == heap_d2[l] and heap_idx[r] < heap_idx[l])
+                ):
+                    sm = r
+                if heap_d2[sm] < heap_d2[cur] or (
+                    heap_d2[sm] == heap_d2[cur] and heap_idx[sm] < heap_idx[cur]
+                ):
+                    var td = heap_d2[cur]; heap_d2[cur] = heap_d2[sm]; heap_d2[sm] = td
+                    var ti = heap_idx[cur]; heap_idx[cur] = heap_idx[sm]; heap_idx[sm] = ti
+                    cur = sm
+                else:
+                    break
+
+        var c = points[idx].pos + Vec3(0.0, crouch_height, 0.0)
         var dv = c - threat_pos
         var dist = dv.length()
         if dist < Float32(1.0e-3):
             continue
         var hit = world.raycast(threat_pos, dv * (Float32(1.0) / dist), dist, filt)
-        if not hit.hit or hit.distance >= dist - Float32(0.05):
-            continue
-        var d2 = (points[i].pos - agent_pos).length_squared()
-        if d2 < best_d2:
-            best_d2 = d2
-            best = i
-    return best
+        if hit.hit and hit.distance < dist - Float32(0.05):
+            return idx
+    return -1
 
 
 # =========================================================================

@@ -399,11 +399,12 @@ struct TearableCloth(Copyable, Movable):
             return -1
 
         # Duplicate vertex with half mass on each side (2x inv_mass clamped safely)
+        var orig_pos = self.position[v_idx]
         var orig_im = self.inv_mass[v_idx]
         var half_im = min(Float32(100.0), orig_im * Float32(2.0))
         self.inv_mass[v_idx] = half_im
         var eps_sep = n * Float32(0.004)
-        var dup_pos = _safe_vec3(self.position[v_idx] + eps_sep)
+        var dup_pos = _safe_vec3(orig_pos + eps_sep)
         var dup_vel = _clamp_vel(self.velocity[v_idx])
         var dup_idx = len(self.position)
         self.position.append(dup_pos)
@@ -411,7 +412,7 @@ struct TearableCloth(Copyable, Movable):
         self.velocity.append(dup_vel)
         self.inv_mass.append(half_im)
         self.uv.append(self.uv[v_idx])
-        self.position[v_idx] = _safe_vec3(self.position[v_idx] - eps_sep)
+        self.position[v_idx] = _safe_vec3(orig_pos - eps_sep)
 
         # Re-index triangles on the +side to the duplicated vertex
         for pi in range(len(pos_tris)):
@@ -436,6 +437,38 @@ struct TearableCloth(Copyable, Movable):
                 if (self.position[other] - plane_pt).dot(n) > Float32(0.0):
                     self.edges[ei].b = dup_idx
 
+        # Re-index or deactivate dihedral bending constraints across the split plane
+        for bi in range(len(self.bends)):
+            if not self.bends[bi].active:
+                continue
+            var b0 = self.bends[bi].i0
+            var b1 = self.bends[bi].i1
+            var b2 = self.bends[bi].opp_a
+            var b3 = self.bends[bi].opp_b
+            if b0 != v_idx and b1 != v_idx and b2 != v_idx and b3 != v_idx:
+                continue
+            var p0 = orig_pos if b0 == v_idx else self.position[b0]
+            var p1 = orig_pos if b1 == v_idx else self.position[b1]
+            var p2 = orig_pos if b2 == v_idx else self.position[b2]
+            var p3 = orig_pos if b3 == v_idx else self.position[b3]
+            var cent_a = (p0 + p1 + p2) * Float32(0.33333334)
+            var cent_b = (p0 + p1 + p3) * Float32(0.33333334)
+            var pos_a = (cent_a - plane_pt).dot(n) >= Float32(0.0)
+            var pos_b = (cent_b - plane_pt).dot(n) >= Float32(0.0)
+            if pos_a != pos_b:
+                # Two triangles are now on opposite sides of the tear plane: sever hinge!
+                self.bends[bi].active = False
+                self.bends[bi].lam = Float32(0.0)
+            elif pos_a:
+                if b0 == v_idx:
+                    self.bends[bi].i0 = dup_idx
+                if b1 == v_idx:
+                    self.bends[bi].i1 = dup_idx
+                if b2 == v_idx:
+                    self.bends[bi].opp_a = dup_idx
+                if b3 == v_idx:
+                    self.bends[bi].opp_b = dup_idx
+
         self.split_vertex_count += 1
         return dup_idx
 
@@ -451,6 +484,16 @@ struct TearableCloth(Copyable, Movable):
         self.edges[edge_idx].lam = Float32(0.0)
         self.torn_edge_count += 1
 
+        # Deactivate any bending constraint hinged directly across the torn edge `(a, b)`
+        for bi in range(len(self.bends)):
+            if not self.bends[bi].active:
+                continue
+            var b0 = self.bends[bi].i0
+            var b1 = self.bends[bi].i1
+            if (b0 == a and b1 == b) or (b0 == b and b1 == a):
+                self.bends[bi].active = False
+                self.bends[bi].lam = Float32(0.0)
+
         var pa = self.position[a]
         var pb = self.position[b]
         var mid = (pa + pb) * Float32(0.5)
@@ -461,13 +504,12 @@ struct TearableCloth(Copyable, Movable):
         _ = self._split_vertex_across_plane(a, mid, n)
         _ = self._split_vertex_across_plane(b, mid, n)
 
-        # Deactivate any degenerate triangle whose all 3 edges are broken
+        # Deactivate any degenerate triangle spanning the broken structural edge without splitting
         for ti in range(len(self.triangles)):
             ref tr = self.triangles[ti]
             if not tr.active:
                 continue
             if (tr.v0 == a and tr.v1 == b) or (tr.v1 == a and tr.v0 == b) or (tr.v1 == a and tr.v2 == b) or (tr.v2 == a and tr.v1 == b) or (tr.v2 == a and tr.v0 == b) or (tr.v0 == a and tr.v2 == b):
-                # Keep triangles unless they directly span the broken structural edge without splitting
                 if self.edges[edge_idx].is_structural:
                     var spans_broken = (
                         (tr.v0 == a or tr.v1 == a or tr.v2 == a)
@@ -475,6 +517,19 @@ struct TearableCloth(Copyable, Movable):
                     )
                     if spans_broken:
                         tr.active = False
+                        # Also deactivate any bend constraint attached to this deactivated triangle
+                        for bi in range(len(self.bends)):
+                            if not self.bends[bi].active:
+                                continue
+                            var b0 = self.bends[bi].i0
+                            var b1 = self.bends[bi].i1
+                            var b2 = self.bends[bi].opp_a
+                            var b3 = self.bends[bi].opp_b
+                            var ta_has_ab = (b0 == a or b1 == a or b2 == a) and (b0 == b or b1 == b or b2 == b)
+                            var tb_has_ab = (b0 == a or b1 == a or b3 == a) and (b0 == b or b1 == b or b3 == b)
+                            if ta_has_ab or tb_has_ab:
+                                self.bends[bi].active = False
+                                self.bends[bi].lam = Float32(0.0)
         return True
 
     def slice_segment(mut self, seg_a: Vec3, seg_b: Vec3, radius: Float32 = 0.14) -> Int:
@@ -525,6 +580,8 @@ struct TearableCloth(Copyable, Movable):
             # Reset Lagrange multipliers for this substep
             for ei in range(len(self.edges)):
                 self.edges[ei].lam = Float32(0.0)
+            for bi in range(len(self.bends)):
+                self.bends[bi].lam = Float32(0.0)
 
             # Semi-implicit Euler prediction with wind drag & gravity
             var drag_a = min(Float32(0.9), max(Float32(0.0), self.wind_drag * h))
@@ -572,6 +629,8 @@ struct TearableCloth(Copyable, Movable):
                         self.position[a] = _safe_vec3(self.position[a] - n_dir * (dl * wa), self.position[a])
                     if wb > Float32(0.0):
                         self.position[b] = _safe_vec3(self.position[b] + n_dir * (dl * wb), self.position[b])
+                if len(self.bends) > 0:
+                    self._project_bending(inv_h2)
 
             # Evaluate strain-threshold tearing AFTER projection (real over-strain causes rip)
             var overstrained = List[Int]()

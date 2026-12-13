@@ -36,8 +36,10 @@ from flint.ai.eqs import (
     CoverMap,
     EQS_STATUS_DONE,
     EQS_STATUS_IDLE,
+    EQS_STATUS_RUNNING,
     EnvQuery,
     EnvQueryManager,
+    find_best_cover,
 )
 from flint.ai.learning_envs import BigOWarehouseEnv
 from flint.ai.perception import (
@@ -58,6 +60,8 @@ from flint.ml.diff_physics import (
     MultiBodyDiffState,
     check_multibody_adjoint_vs_finite_diff,
     diff_featherstone_sdf_adjoint_checkpointed,
+    fit_physics_from_trajectory_featherstone,
+    verify_fs_aba6_adjoint_fd,
 )
 from flint.ml.flintgym import (
     BatchedArticulatedWorld,
@@ -87,7 +91,10 @@ from flint.nav.navmesh import (
 )
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
 from flint.nav.plugin import (
+    NavPathFollowerComponent,
+    NavPlugin,
     NavPluginStateResource,
+    OffMeshLinkComponent,
     carve_obstacle_on_streaming_cache,
     mark_convex_volume_on_streaming_cache,
 )
@@ -2028,6 +2035,254 @@ def test_v11_cutover_ccd_featherstone_3dof_eqs_nav_arena() raises:
     print("[PASS] v11-D Cutover: CCD Dedup (#039), Delassus Workspace (#040), Unified KCC (#041), 3-DOF Ball-Joint GPU Featherstone (#045/#054), Budgeted/Reaped EQS (#086), Sparse StreamingNav Carving (#087) & Hybrid VecMultiAgent/League Batch (#088)")
 
 
+def test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo() raises:
+    # 1. #086: Entity-scoped EQS submission without inline step_budgeted drain, distance-pruned find_best_cover, & perception despawn reaping
+    var ecs_t = World()
+    var e_ai = ecs_t.spawn()
+    var nav_t = _make_bridge_navmesh()
+    var pw_t = PhysicsWorld()
+    _ = pw_t.add_box(Vec3(2.0, 0.75, 2.35), Vec3(2.0, 0.75, 0.25), Float32(0.0))
+    var eq_mgr = EnvQueryManager()
+    eq_mgr.max_ops_per_frame = 32
+    var cmap_t = CoverMap(Float32(4.0))
+    _ = cmap_t.bake(nav_t, pw_t, spacing=Float32(1.0))
+
+    var bt_eq = BehaviorTree()
+    _ = bt_eq.add_action(10)
+    var lib_eq = BtTaskLibrary()
+    var bb_eq = Blackboard()
+    var k_out = bb_eq.def_key("best_pos")
+    var q_ent = EnvQuery.ring(Vec3(2.0, 0.0, 1.0), Float32(0.5), Float32(2.0), rings=2, points_per_ring=8)
+    _ = q_ent.add_distance_test(Vec3(4.0, 0.0, 1.0), Float32(1.0), prefer_far=False)
+    _ = lib_eq.add_run_eqs(10, k_out, q_ent^)
+    var st_eq = BtExecutionState()
+    lib_eq.prime(st_eq)
+    var ctx_eq = BtAgentContext(Vec3(2.0, 0.0, 1.0))
+    # First tick must submit for `e_ai` WITHOUT inline `step_budgeted` execution (ops_this_frame stays 0!)
+    _ = lib_eq.tick_with_tactical(bt_eq, bb_eq, st_eq, ctx_eq, nav_t, pw_t, cmap_t, eq_mgr, Float32(0.05), e_ai)
+    assert_equal(eq_mgr.ops_this_frame, 0)
+    assert_equal(len(eq_mgr.jobs), 1)
+    assert_equal(eq_mgr.jobs[0].requester_entity_bits, e_ai.to_bits())
+    assert_equal(eq_mgr.status(eq_mgr.jobs[0].handle), EQS_STATUS_RUNNING)
+    # Global `step_budgeted_ecs` completes it once per frame
+    for _ in range(4):
+        _ = eq_mgr.step_budgeted_ecs(ecs_t, nav_t, pw_t, reset_budget=True)
+    assert_equal(eq_mgr.status(eq_mgr.jobs[0].handle), EQS_STATUS_DONE)
+
+    # Distance-pruned find_best_cover excludes cover beyond max_dist
+    var far_cover = cmap_t.find_best_cover(Vec3(20.0, 0.0, 20.0), Vec3(2.0, 1.0, 5.0), pw_t, search_radius=Float32(0.5))
+    assert_true(not far_cover[0], "CoverMap.find_best_cover with tight search_radius must prune distant cover")
+    var far_cover2 = find_best_cover(cmap_t.points, Vec3(20.0, 0.0, 20.0), Vec3(2.0, 1.0, 5.0), pw_t, max_dist=Float32(0.5))
+    assert_true(far_cover2 < 0, "find_best_cover with tight max_dist must prune distant cover")
+
+    # PerceptionPlugin reaps despawned PerceiverComponent & StimulusComponent entities
+    var app_perc = EngineApp(AppConfig(worker_threads=0))
+    app_perc.insert_resource[PhysicsWorld](PhysicsWorld())
+    PerceptionPlugin().build(app_perc)
+    var ep = app_perc.world.spawn()
+    var es = app_perc.world.spawn()
+    _ = app_perc.world.insert[LocalTransform](ep, LocalTransform(Vec3(0.0, 1.0, 0.0)))
+    _ = app_perc.world.insert[PerceiverComponent](ep, PerceiverComponent())
+    _ = app_perc.world.insert[LocalTransform](es, LocalTransform(Vec3(2.0, 1.0, 0.0)))
+    _ = app_perc.world.insert[StimulusComponent](es, StimulusComponent())
+    app_perc.step_one_frame(Float32(1.0 / 60.0))
+    _ = app_perc.world.despawn(ep)
+    _ = app_perc.world.despawn(es)
+    app_perc.step_one_frame(Float32(1.0 / 60.0))
+    var pres = app_perc.resources.get_ptr[PerceptionResource]().value()
+    assert_true(pres[].reaped_entities >= 2, "_sys_ai_perception must reap despawned perceiver & stimulus entities")
+    app_perc.shutdown()
+
+    # 2. #043: TearableCloth bend constraint deactivation & re-indexing across torn edges/splits
+    var cloth = TearableCloth.create_banner(Vec3(0.0, 2.0, 0.0), Float32(1.0), Float32(1.0), 4, 4, Float32(0.25))
+    cloth.build_bending_constraints(Float32(0.0))
+    assert_true(len(cloth.bends) > 0)
+    var active_before = 0
+    for bi in range(len(cloth.bends)):
+        if cloth.bends[bi].active:
+            active_before += 1
+    var sliced = cloth.slice_segment(Vec3(-0.6, 1.5, -0.4), Vec3(0.6, 1.5, 0.4), Float32(0.35))
+    assert_true(sliced > 0)
+    var active_after = 0
+    for bi in range(len(cloth.bends)):
+        if cloth.bends[bi].active:
+            active_after += 1
+    assert_true(active_after < active_before, "Tearing cloth must deactivate ClothBendConstraints crossing the torn seam")
+    # Ensure no active bend still references a torn shared edge
+    _ = cloth.step(Float32(1.0 / 60.0), substeps=2, iterations=2)
+    assert_true(isfinite(cloth.position[0].y))
+
+    # 3. #039: Parallel CCD (JobPool) matches sequential CCD deterministically across >=8 pairs & >=2 islands
+    var pw_seq = PhysicsWorld()
+    var pw_par = PhysicsWorld()
+    for wi in range(2):
+        var is_par = wi == 1
+        ref pw_cur = pw_par if is_par else pw_seq
+        for isl in range(4):
+            var ox = Float32(isl) * Float32(12.0)
+            # Static target wall + 3 fast-moving spheres per disjoint island -> 12 candidate pairs, 4 islands
+            _ = pw_cur.add_box(Vec3(ox + Float32(2.0), 1.0, 0.0), Vec3(0.2, 2.0, 3.0), Float32(0.0))
+            for k in range(3):
+                var s = pw_cur.add_sphere(Vec3(ox, Float32(0.4 + Float32(k) * 0.6), Float32(k) * Float32(0.8) - Float32(0.8)), Float32(0.2), Float32(1.0))
+                pw_cur.bodies[s].linear_vel = Vec3(Float32(180.0), Float32(0.0), Float32(0.0))
+                pw_cur.bodies[s].enable_ccd = True
+        pw_cur.rebuild_broadphase()
+    var ccd_pool = JobPool()
+    _ = ccd_pool.start(2)
+    pw_seq.step(Float32(1.0 / 60.0), pool_address=0)
+    pw_par.step(Float32(1.0 / 60.0), pool_address=Int(Pointer(to=ccd_pool)))
+    ccd_pool.stop()
+    assert_equal(len(pw_seq.bodies), len(pw_par.bodies))
+    for bi in range(len(pw_seq.bodies)):
+        assert_true(
+            (pw_seq.bodies[bi].pos - pw_par.bodies[bi].pos).length() < Float32(1.0e-4),
+            "Parallel CCD must match sequential CCD positions deterministically",
+        )
+        assert_true(
+            (pw_seq.bodies[bi].linear_vel - pw_par.bodies[bi].linear_vel).length() < Float32(1.0e-3),
+            "Parallel CCD must match sequential CCD velocities deterministically",
+        )
+
+    # 4. #040: Zero-alloc FeatherstoneWorkspace.aba_forward_dynamics_ws + angular recoil on dynamic SolverBodies
+    var art = FeatherstoneArticulation("ws_bot")
+    var l0 = art.add_link(ArticulationLink("base", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(4.0, 0.2)))
+    _ = art.add_link(ArticulationLink("arm", l0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.3, 0.0)), SpatialInertia.from_sphere(2.0, 0.15)))
+    art.q[4] = 1.0
+    art.q[6] = 0.35
+    art.qd[6] = -0.5
+    var tau_test = List[Float64](length=art.total_dof, fill=0.0)
+    tau_test[6] = 2.5
+    var qdd_ref = art.aba_forward_dynamics(art.q, art.qd, tau_test, Vec3d(0.0, -9.81, 0.0))
+    var fs_ws = FeatherstoneWorkspace()
+    fs_ws.aba_forward_dynamics_ws(art, art.q, art.qd, tau_test, Vec3d(0.0, -9.81, 0.0))
+    assert_equal(len(fs_ws.aba_qdd), len(qdd_ref))
+    for d in range(len(qdd_ref)):
+        assert_true(abs(fs_ws.aba_qdd[d] - qdd_ref[d]) < 1.0e-10, "aba_forward_dynamics_ws must match aba_forward_dynamics to <1e-10")
+    assert_equal(fs_ws.aba_ws_calls, 1)
+
+    # Verify articulation hitting off-center corner of dynamic box imparts BOTH linear & angular recoil!
+    var pw_rec = PhysicsWorld()
+    var dyn_box = pw_rec.add_box(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.2, 1.0), Float32(2.0))
+    pw_rec.bodies[dyn_box].gravity_scale = Float32(0.0)
+    var art_hit = FeatherstoneArticulation("impactor")
+    var hl = art_hit.add_link(ArticulationLink("ball", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(4.0, 0.2)))
+    _ = art_hit.add_link_collider(hl, 0.2, Vec3d(), 0.5, 0.4)
+    art_hit.q[3] = 0.75  # off-center X = +0.75 m on top of the 2m wide box
+    art_hit.q[4] = 0.35  # overlapping top surface (0.2 + 0.2 = 0.40 -> depth 0.05)
+    art_hit.qd[4] = -5.0  # slamming downward
+    _ = pw_rec.add_articulation(art_hit^)
+    pw_rec.step(Float32(1.0 / 60.0))
+    assert_true(pw_rec.bodies[dyn_box].linear_vel.y < Float32(-0.05), "Articulation impact must impart linear impulse to dynamic body")
+    assert_true(abs(pw_rec.bodies[dyn_box].angular_vel.z) > Float32(0.05), "Off-center articulation impact must impart angular impulse to dynamic body")
+
+    # 5. #045: 6-DOF SHAC Adjoint finite-difference verification (free-base + root_quat/angvel + BALL_3DOF + dIA/dq) & GpuFeatherstoneBatchedWorld SysID
+    var fd_cols = List[BatchedColliderSpec]()
+    fd_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.8)))
+    var fs_rev = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=fd_cols, dt=Float32(0.01), substeps=1, use_free_base=True, ball_joints=False)
+    fs_rev.root_pos[1] = Float32(1.2)
+    fs_rev.root_angvel[0] = Float32(0.4); fs_rev.root_angvel[1] = Float32(-0.3); fs_rev.root_angvel[2] = Float32(0.25)
+    fs_rev.q[0] = Float32(0.3); fs_rev.q[1] = Float32(-0.25); fs_rev.q[2] = Float32(0.2)
+    fs_rev.qd[0] = Float32(0.5); fs_rev.qd[1] = Float32(-0.4); fs_rev.qd[2] = Float32(0.3)
+    var fd_rev = verify_fs_aba6_adjoint_fd(fs_rev, [Float32(0.3), Float32(-0.2), Float32(0.4)])
+    assert_true(fd_rev[2], "6-DOF revolute SHAC adjoint must pass finite-difference gradient check")
+
+    var fs_ball = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=fd_cols, dt=Float32(0.01), substeps=1, use_free_base=True, ball_joints=True)
+    fs_ball.root_pos[1] = Float32(1.2)
+    fs_ball.root_angvel[0] = Float32(0.25); fs_ball.root_angvel[1] = Float32(0.15); fs_ball.root_angvel[2] = Float32(-0.2)
+    fs_ball.q[0] = Float32(0.2); fs_ball.q[1] = Float32(-0.15); fs_ball.q[2] = Float32(0.1)
+    var fd_ball = verify_fs_aba6_adjoint_fd(fs_ball, [Float32(0.25), Float32(-0.3), Float32(0.2)])
+    assert_true(fd_ball[2], "GYM_FS_JOINT_BALL_3DOF 6-DOF SHAC adjoint must pass finite-difference gradient check")
+
+    # GpuFeatherstoneBatchedWorld SysID trajectory fit
+    var sys_w = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=2, colliders=fd_cols, dt=Float32(0.02), substeps=1, use_free_base=True)
+    var obs_tr = List[Float32]()
+    var act_tr = List[Float32]()
+    for t in range(5):
+        var a0 = Float32(0.2) * Float32(t + 1)
+        var a1 = Float32(-0.15) * Float32(t + 1)
+        act_tr.append(a0); act_tr.append(a1)
+        sys_w.step_cpu([a0, a1])
+        obs_tr.append(sys_w.root_pos[0]); obs_tr.append(sys_w.root_pos[1]); obs_tr.append(sys_w.root_pos[2])
+        obs_tr.append(sys_w.root_vel[0]); obs_tr.append(sys_w.root_vel[1]); obs_tr.append(sys_w.root_vel[2])
+        obs_tr.append(sys_w.q[0]); obs_tr.append(sys_w.q[1])
+    var fit_w = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=2, colliders=fd_cols, dt=Float32(0.02), substeps=1, use_free_base=True)
+    var sys_res = fit_physics_from_trajectory_featherstone(fit_w, obs_tr, act_tr, h=Float32(0.02), num_starts=3, steps=12, lr=Float32(0.08))
+    assert_true(isfinite(sys_res.final_loss) and sys_res.final_loss <= sys_res.initial_loss + Float32(1.0e-3))
+
+    # 6. #087: Sparse nav carving preserves baked base_area + O(1) lookup + bidirectional OffMeshLink/pf.follower sync
+    var pw_ba = PhysicsWorld()
+    _ = pw_ba.add_box(Vec3(2.0, -0.5, 2.0), Vec3(3.0, 0.5, 3.0), Float32(0.0))
+    var cfg_ba = StreamingNavConfig()
+    cfg_ba.tile_world_size = Float32(4.0)
+    cfg_ba.tile_pad_m = Float32(0.5)
+    var sc_ba = StreamingNavTileCache(cfg_ba)
+    var nm_ba = NavMesh()
+    _ = sc_ba.ensure_tile(0, 0)
+    _ = sc_ba.step_rebuild_sync(pw_ba, nm_ba, max_tiles_override=4)
+    assert_true(nm_ba.sparse_tile_mode and len(nm_ba.polys) > 0)
+    var p_water = 0
+    nm_ba.polys[p_water].area = 3
+    nm_ba.polys[p_water].base_area = 3
+    assert_equal(nm_ba.polys[p_water].base_area, 3)
+    var p_center = nm_ba.polys[p_water].center
+    var dyn_obs = NavObstacle.box(901, p_center, Vec3(1.5, 1.0, 1.5))
+    _ = nm_ba.add_obstacle(dyn_obs)
+    assert_equal(nm_ba.polys[p_water].area, NAV_AREA_NULL)
+    _ = nm_ba.remove_obstacle(901)
+    assert_equal(nm_ba.polys[p_water].area, 3)  # MUST restore baked base_area=3, NOT default 1!
+
+    # Bidirectional OffMeshLinkComponent + NavPathFollowerComponent sync in NavPlugin
+    var app_nv = EngineApp(AppConfig(worker_threads=0))
+    app_nv.insert_resource[PhysicsWorld](PhysicsWorld())
+    app_nv.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    NavPlugin().build(app_nv)
+    var nv_res = app_nv.resources.get_ptr_mut[NavPluginStateResource]().value()
+    nv_res[].navmesh = _make_bridge_navmesh()
+    nv_res[].baked = True
+    var e_link = app_nv.world.spawn()
+    _ = app_nv.world.insert[LocalTransform](e_link, LocalTransform())
+    var olc = OffMeshLinkComponent(Vec3(1.0, 0.0, 1.0), Vec3(6.0, 0.0, 1.0), radius=Float32(0.6))
+    _ = app_nv.world.insert[OffMeshLinkComponent](e_link, olc)
+    var e_fol = app_nv.world.spawn()
+    _ = app_nv.world.insert[LocalTransform](e_fol, LocalTransform(Vec3(1.0, 0.0, 1.0)))
+    var pf_c = NavPathFollowerComponent(max_speed=Float32(4.2), goal=Vec3(6.0, 0.0, 1.0), has_goal=True)
+    _ = app_nv.world.insert[NavPathFollowerComponent](e_fol, pf_c^)
+    app_nv.step_one_frame(Float32(1.0 / 60.0))
+    var olc_after = app_nv.world.get_ptr[OffMeshLinkComponent](e_link).value()
+    assert_true(olc_after[].registered_slot >= 0, "NavPlugin must register OffMeshLinkComponent into NavMesh")
+    # Toggle enabled -> False and verify bidirectional sync updates NavMesh off_mesh_links
+    app_nv.world.get_ptr_mut[OffMeshLinkComponent](e_link).value()[].enabled = False
+    app_nv.step_one_frame(Float32(1.0 / 60.0))
+    var nv_chk = app_nv.resources.get_ptr[NavPluginStateResource]().value()
+    var lslot = olc_after[].registered_slot
+    assert_true(
+        lslot >= 0 and lslot < len(nv_chk[].navmesh.off_mesh_links) and not nv_chk[].navmesh.off_mesh_links[lslot].enabled,
+        "NavPlugin must propagate OffMeshLinkComponent enabled toggle into NavMesh",
+    )
+    var pf_after = app_nv.world.get_ptr[NavPathFollowerComponent](e_fol).value()
+    assert_true(abs(pf_after[].follower.max_speed - Float32(4.2)) < Float32(1.0e-4), "NavPlugin must keep pf.follower.max_speed in sync")
+    app_nv.shutdown()
+
+    # 7. #088: Simultaneous step_hybrid_batch in train_iteration_hybrid & ActionSpec-dispatched LeaguePolicyBridge
+    var vma_h = VecMultiAgentEnv[ZeroSumDuelEnv](ZeroSumDuelEnv(), num_envs=4)
+    var tr_hyb = VecPolicyTrainer(
+        obs_dim=vma_h.obs_dim, act_dim=6, hid_dim=16, seed=UInt32(41),
+        action_spec=ActionSpec.hybrid(4, 2, Float32(-1.0), Float32(1.0)),
+    )
+    var m_hyb = tr_hyb.train_iteration_hybrid(vma_h, agent_id=0, horizon=6, ppo_epochs=1, base_seed=UInt64(900))
+    assert_true(m_hyb.total_env_steps == 24 and isfinite(m_hyb.policy_loss))
+    var lpb_h = LeaguePolicyBridge(seed=UInt64(123))
+    var pf_h = lpb_h.register_policy(tr_hyb.export_league_policy("hyb_focal", frozen=False))
+    var tr_opp = VecPolicyTrainer(
+        obs_dim=vma_h.obs_dim, act_dim=6, hid_dim=16, seed=UInt32(43),
+        action_spec=ActionSpec.hybrid(4, 2, Float32(-1.0), Float32(1.0)),
+    )
+    _ = lpb_h.register_policy(tr_opp.export_league_policy("hyb_opp", frozen=True))
+    var m_sp_h = lpb_h.run_neural_self_play_batch(vma_h, tr_hyb, pf_h, n_steps=6, ppo_epochs=1, base_seed=UInt64(901))
+    assert_true(m_sp_h.total_env_steps >= 24 and isfinite(m_sp_h.policy_loss))
+    print("[PASS] v12-D Cutover: Entity EQS/Perception Reap (#086), Tear Bend Deactivation (#043), Parallel CCD (#039), Zero-Alloc Featherstone+Angular Recoil (#040), 6-DOF/Ball SHAC Adjoint+SysID (#045), Base-Area Sparse Nav+OffMesh Sync (#087) & Hybrid PPO Self-Play (#088)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -2044,4 +2299,5 @@ def main() raises:
     test_v9_cutover_physics_artic_kcc_vehicle_rl()
     test_v10_cutover_featherstone_gpu_shac_cloth_ai()
     test_v11_cutover_ccd_featherstone_3dof_eqs_nav_arena()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (15/15)")
+    test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (16/16)")

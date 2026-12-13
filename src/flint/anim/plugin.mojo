@@ -21,7 +21,9 @@ from flint.anim.correctives import PostIkDeformationStack, RbfPoseCenter, RbfPos
 from flint.anim.facial import Audio2FaceResource, FacialPlugin, FacialRigComponent, VoiceMorphStream
 from flint.anim.flanim_ecs import (
     BoneSocketAttachment,
+    RAGDOLL_SM_ACTIVE_PD,
     RAGDOLL_SM_ANIMATED,
+    RAGDOLL_SM_LIMP,
     RagdollStateMachine,
     solve_foot_plant_world,
 )
@@ -45,7 +47,7 @@ from flint.anim.jacobian_ik import (
 from flint.anim.mecha_ik import DigitigradeLegDriver, FourBarLinkageDriver
 from flint.anim.motion_matching import MM_BACKEND_SIMD8_DB, MotionMatchingComponent
 from flint.anim.neural_motion import NeuralInbetweenComponent
-from flint.anim.physical_anim import PA_IDLE, PhysicalAnimator
+from flint.anim.physical_anim import PA_BLEND, PA_FALLEN, PA_IDLE, PhysicalAnimator
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
 from flint.anim.spring_bones import DirectSpringChain
@@ -57,6 +59,7 @@ from flint.app.engine_app import (
     FrameTime,
     Resource,
     Resources,
+    STAGE_FIXED_UPDATE,
     STAGE_PRE_UPDATE,
     STAGE_UPDATE,
 )
@@ -2558,6 +2561,10 @@ def _sys_anim_foot_plant(
         if rag and rag.value()[].state_machine.state != RAGDOLL_SM_ANIMATED:
             ac.foot_plant.reset()
             continue
+        var pac = world.get_ptr[PhysicalAnimComponent](e)
+        if pac and pac.value()[unsafe_offset=0].enabled and pac.value()[unsafe_offset=0].animator.state != PA_IDLE:
+            ac.foot_plant.reset()
+            continue
         var placement = _placement_from_world(world, e)
         var nm_opt = world.get_ptr[NeuralInbetweenComponent](e)
         if nm_opt and nm_opt.value()[unsafe_offset=0].enabled and nm_opt.value()[unsafe_offset=0].last_used_neural:
@@ -2623,6 +2630,181 @@ def _sys_anim_ragdoll_cleanup(
         else:
             keep_rags.append(rec)
     sync.tracked_ragdolls = keep_rags^
+
+
+def _sys_anim_ragdoll_pd_fixed(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Pushes fresh ragdoll & physical-animation PD motor targets into `PhysicsWorld` in
+    `STAGE_FIXED_UPDATE` strictly BEFORE `flint.physics.fixed_step` (`PhysicsWorld.step`) so
+    active PD motors never lag by a full frame."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    if not phys_opt or not cache_opt:
+        return
+    ref physics = phys_opt.value()[unsafe_offset=0]
+    ref cache = cache_opt.value()[unsafe_offset=0]
+    var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
+
+    var dt = Float32(1.0 / 60.0)
+    var fx_opt = resources.get_ptr[FixedTime]()
+    if fx_opt:
+        dt = max(Float32(1.0e-5), fx_opt.value()[unsafe_offset=0].dt)
+
+    # 1. RagdollComponent active PD target push
+    var rag_mask = world.bit_for[RagdollComponent]().union(world.bit_for[SkeletonComponent]())
+    var rag_ents = world.query_entities(rag_mask)
+    for i in range(len(rag_ents)):
+        var e = rag_ents[i]
+        var rc_opt = world.get_ptr_mut[RagdollComponent](e)
+        var sk_opt = world.get_ptr[SkeletonComponent](e)
+        if not rc_opt or not sk_opt:
+            continue
+        ref rc = rc_opt.value()[unsafe_offset=0]
+        if len(rc.state_machine.ragdoll.limbs) == 0:
+            continue
+        if rc.state_machine.state != RAGDOLL_SM_ACTIVE_PD and rc.state_machine.state != RAGDOLL_SM_LIMP:
+            continue
+        var m_idx = cache.find_model(sk_opt.value()[unsafe_offset=0].model_id)
+        if m_idx < 0:
+            continue
+        ref model = cache.models[m_idx]
+        if rc.state_machine.world_ragdoll_slot < 0 or rc.state_machine._world_dirty:
+            _ = rc.state_machine.attach_to_world(physics)
+        physics.set_ragdoll_active(rc.state_machine.world_ragdoll_slot, True)
+        if sync_opt and rc.state_machine.world_ragdoll_slot >= 0:
+            sync_opt.value()[unsafe_offset=0].record_ragdoll(e, rc.state_machine.world_ragdoll_slot)
+        if rc.state_machine.state == RAGDOLL_SM_ACTIVE_PD:
+            var anim_pose = Pose()
+            var ac_opt = world.get_ptr[AnimatorComponent](e)
+            if ac_opt and ac_opt.value()[unsafe_offset=0].animator.pose.count() == len(model.nodes):
+                anim_pose = ac_opt.value()[unsafe_offset=0].animator.pose.copy()
+            else:
+                anim_pose.rest(model)
+            var placement = _placement_from_world(world, e)
+            var nm_opt = world.get_ptr[NeuralInbetweenComponent](e)
+            if nm_opt and nm_opt.value()[unsafe_offset=0].enabled:
+                ref nm = nm_opt.value()[unsafe_offset=0]
+                if nm.last_used_neural and len(nm.last_mb_pose) > 0:
+                    nm.drive_active_pd_ragdoll(
+                        rc.state_machine.ragdoll,
+                        nm.last_mb_pose,
+                        anim_pose,
+                        nm.joint_to_node,
+                        placement.yaw * DEG,
+                    )
+                if nm.last_out_pose.count() == len(model.nodes):
+                    anim_pose = nm.last_out_pose.copy()
+            rc.state_machine.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
+            var targets = List[Quat](capacity=len(rc.state_machine.ragdoll.states))
+            for k in range(len(rc.state_machine.ragdoll.states)):
+                targets.append(rc.state_machine.ragdoll.states[k].target_local_rot)
+            physics.set_ragdoll_targets(
+                rc.state_machine.world_ragdoll_slot,
+                targets,
+                rc.state_machine.ragdoll.target_root_world_rot,
+                rc.state_machine.ragdoll.motor_scale,
+                False,
+            )
+
+    # 2. PhysicalAnimComponent PD / world-target push before PhysicsWorld.step()
+    var pa_mask = world.bit_for[PhysicalAnimComponent]().union(world.bit_for[SkeletonComponent]())
+    var pa_ents = world.query_entities(pa_mask)
+    for i in range(len(pa_ents)):
+        var e = pa_ents[i]
+        var pac_opt = world.get_ptr_mut[PhysicalAnimComponent](e)
+        var sk_opt = world.get_ptr[SkeletonComponent](e)
+        if not pac_opt or not sk_opt:
+            continue
+        ref pac = pac_opt.value()[unsafe_offset=0]
+        if not pac.enabled or pac.animator.limb_count() == 0:
+            continue
+        if pac.animator.state == PA_IDLE and not pac.animator._blending_needed():
+            continue
+        var m_idx = cache.find_model(sk_opt.value()[unsafe_offset=0].model_id)
+        if m_idx < 0:
+            continue
+        ref model = cache.models[m_idx]
+        var anim_pose = Pose()
+        var ac_opt = world.get_ptr[AnimatorComponent](e)
+        if ac_opt and ac_opt.value()[unsafe_offset=0].animator.pose.count() == len(model.nodes):
+            anim_pose = ac_opt.value()[unsafe_offset=0].animator.pose.copy()
+        else:
+            anim_pose.rest(model)
+        if anim_pose.count() != len(model.nodes):
+            continue
+        var placement = _placement_from_world(world, e)
+        var n_limbs = pac.animator.rsm.ragdoll.limb_count()
+        pac.animator._ensure_limbs()
+        if pac.animator.state == PA_BLEND or (pac.animator.state == PA_IDLE and pac.animator._blending_needed()):
+            pac.animator.anim_skel.ensure_topology(model)
+            pac.animator.anim_skel.apply_pose(anim_pose, model)
+            pac.animator.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
+            pac.animator._animated_targets(placement)
+            pac.animator.rsm.ragdoll.set_world_targets(pac.animator.targets_pos, pac.animator.targets_rot, dt)
+            for li in range(n_limbs):
+                var lvl = pac.animator.hit_level[li]
+                pac.animator.rsm.ragdoll.drive_strength[li] = max(Float32(0.0), Float32(1.0) - pac.animator.strength_drop * lvl)
+                pac.animator.rsm.ragdoll.limb_motor[li] = max(Float32(0.0), Float32(1.0) - pac.animator.motor_drop * lvl)
+            var slot = pac.animator.rsm.world_ragdoll_slot
+            if slot < 0 or slot >= len(physics.ragdolls):
+                pac.animator.rsm.ragdoll.is_active = True
+                pac.animator.rsm.ragdoll.is_limp = False
+                slot = physics.add_ragdoll(pac.animator.rsm.ragdoll.copy())
+                pac.animator.rsm.world_ragdoll_slot = slot
+                pac.animator._world_sync_dirty = False
+            elif pac.animator._world_sync_dirty or not physics.ragdolls[slot].rag.is_active:
+                pac.animator.rsm.ragdoll.is_active = True
+                pac.animator.rsm.ragdoll.is_limp = False
+                physics.sync_ragdoll_from_state(slot, pac.animator.rsm.ragdoll)
+                physics.set_ragdoll_active(slot, True)
+                pac.animator._world_sync_dirty = False
+            var target_rots = List[Quat](capacity=n_limbs)
+            for li in range(n_limbs):
+                target_rots.append(pac.animator.rsm.ragdoll.states[li].target_local_rot)
+            physics.set_ragdoll_targets(
+                slot,
+                target_rots,
+                pac.animator.rsm.ragdoll.target_root_world_rot,
+                Float32(1.0),
+                False,
+                pac.animator.rsm.ragdoll.limb_motor,
+            )
+            physics.set_ragdoll_world_targets(
+                slot,
+                pac.animator.targets_pos,
+                pac.animator.targets_rot,
+                pac.animator.rsm.ragdoll.drive_strength,
+                pac.animator.rsm.ragdoll.limb_motor,
+                dt,
+                False,
+            )
+            if sync_opt and slot >= 0:
+                sync_opt.value()[unsafe_offset=0].record_ragdoll(e, slot)
+        elif pac.animator.state == PA_FALLEN and pac.animator.rsm.state == RAGDOLL_SM_ACTIVE_PD:
+            if pac.animator.rsm.world_ragdoll_slot < 0 or pac.animator.rsm._world_dirty:
+                _ = pac.animator.rsm.attach_to_world(physics)
+            var slot = pac.animator.rsm.world_ragdoll_slot
+            physics.set_ragdoll_active(slot, True)
+            pac.animator.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
+            var target_rots = List[Quat](capacity=n_limbs)
+            for li in range(n_limbs):
+                target_rots.append(pac.animator.rsm.ragdoll.states[li].target_local_rot)
+            physics.set_ragdoll_targets(
+                slot,
+                target_rots,
+                pac.animator.rsm.ragdoll.target_root_world_rot,
+                pac.animator.rsm.ragdoll.motor_scale,
+                False,
+            )
+            if sync_opt and slot >= 0:
+                sync_opt.value()[unsafe_offset=0].record_ragdoll(e, slot)
 
 
 def _sys_anim_ragdoll(
@@ -3362,6 +3544,10 @@ def _sys_anim_flrig_runtime(
                         )
                 rc.constraints = rig_copy.constraints.copy()
                 rc.sockets = rig_copy.sockets.copy()
+                rc.twist_axes.clear()
+                rc.twist_axes.reserve(len(rig_copy.joints))
+                for ji in range(len(rig_copy.joints)):
+                    rc.twist_axes.append(rig_copy.joints[ji].twist_axis)
                 # Apply FrigSocketDef offsets to any matching BoneSocketComponent referencing this skeleton
                 for si in range(len(rc.sockets)):
                     ref sdef = rc.sockets[si]
@@ -3545,6 +3731,25 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 exclusive=True,
             )
 
+        if not _has_anim_system(app, STAGE_FIXED_UPDATE, "flint.anim.ragdoll_pd_fixed"):
+            var pd_r_reads = List[UInt64]()
+            pd_r_reads.append(AnimAssetCache.RESOURCE_ID)
+            pd_r_reads.append(FixedTime.RESOURCE_ID)
+            var pd_r_writes = List[UInt64]()
+            pd_r_writes.append(PhysicsWorld.RESOURCE_ID)
+            pd_r_writes.append(AnimSyncStateResource.RESOURCE_ID)
+            _ = app.add_system_before_name(
+                STAGE_FIXED_UPDATE,
+                "flint.anim.ragdoll_pd_fixed",
+                "flint.physics.fixed_step",
+                _sys_anim_ragdoll_pd_fixed,
+                reads=all_anim,
+                writes=b_rag.union(b_phys_anim),
+                exclusive=False,
+                res_reads=pd_r_reads,
+                res_writes=pd_r_writes,
+            )
+
         if _has_anim_system(app, STAGE_UPDATE, "flint.anim.update"):
             return
 
@@ -3623,7 +3828,6 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=rag_r_reads,
             res_writes=rag_r_writes,
         )
-        _ = id_phys_anim
         var ik_r_reads = List[UInt64]()
         ik_r_reads.append(AnimAssetCache.RESOURCE_ID)
         ik_r_reads.append(PhysicsWorld.RESOURCE_ID)
@@ -3635,7 +3839,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=b_skel.union(b_anim),
             exclusive=False,
-            after_system_id=id_rag,
+            after_system_id=id_phys_anim,
             res_reads=ik_r_reads,
         )
         var fbik_r_reads = List[UInt64]()

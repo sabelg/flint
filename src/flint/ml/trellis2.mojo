@@ -9,6 +9,11 @@ through `Gen3dGpuRuntime` with ZERO intermediate host-RAM roundtrips!
 from std.collections import Dict
 from std.memory import bitcast
 from std.math import exp, sqrt
+from flint.ml.gen3d_gpu import (
+    gen3d_cfg_euler_step_dev,
+    gen3d_segmented_attention_dev,
+    gen3d_sparse_subm_conv3d_dev,
+)
 from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.safetensors import SafeTensorWeights
 from flint.core.jobs import JobPool
@@ -69,6 +74,71 @@ struct TrellisStructureDecoder(Movable):
         _ = scale.fptr()
         _ = bias.fptr()
         return y^
+
+    def sparse_subm_conv_dev(
+        mut self,
+        x: DeviceActHandle,
+        neighbor_map: List[Int32],
+        name: String,
+        channels: Int,
+        half: Bool = True,
+    ) raises -> DeviceActHandle:
+        """Sparse 3x3x3 submanifold convolution routed through `flint.ml.gen3d_gpu.gen3d_sparse_subm_conv3d_dev`."""
+        var c_in = x.cols
+        var w = self.weights.tensor(name + ".weight", [channels, c_in, 3, 3, 3])
+        var b = self.weights.tensor(name + ".bias", [channels])
+        var w_packed = List[Float32](length=channels * 27 * c_in, fill=Float32(0.0))
+        for oc in range(channels):
+            for ic in range(c_in):
+                for tp in range(27):
+                    w_packed[(oc * 27 + tp) * c_in + ic] = w.fget((oc * c_in + ic) * 27 + tp)
+        var key = self._key(name)
+        var y = gen3d_sparse_subm_conv3d_dev(
+            self.rt, x, Int(w_packed.unsafe_ptr()), b.fptr(), True, neighbor_map, x.rows, channels, 27, key, half
+        )
+        _ = len(w_packed); _ = w.fptr(); _ = b.fptr()
+        return y^
+
+    def segmented_attn_dev(
+        mut self,
+        q: DeviceActHandle,
+        k: DeviceActHandle,
+        v: DeviceActHandle,
+        seg_offsets: List[Int32],
+        heads: Int,
+        head_dim: Int,
+    ) -> DeviceActHandle:
+        """Device-resident segmented attention routed through `flint.ml.gen3d_gpu.gen3d_segmented_attention_dev`."""
+        var segs = List[Int32](length=2 * q.rows, fill=Int32(0))
+        if len(seg_offsets) >= 2:
+            for si in range(len(seg_offsets) - 1):
+                var a = max(0, min(q.rows, Int(seg_offsets[si])))
+                var b = max(a, min(q.rows, Int(seg_offsets[si + 1])))
+                var kb = max(a, min(k.rows, Int(seg_offsets[si + 1])))
+                for r in range(a, b):
+                    segs[2 * r] = Int32(a)
+                    segs[2 * r + 1] = Int32(kb)
+        else:
+            for r in range(q.rows):
+                segs[2 * r] = Int32(0)
+                segs[2 * r + 1] = Int32(k.rows)
+        var kv = self.rt.concat_cols_dev(k, v)
+        var out = gen3d_segmented_attention_dev(
+            self.rt, q, 0, kv, 0, heads * head_dim, heads, head_dim, segs
+        )
+        self.rt.release_act(kv)
+        return out^
+
+    def cfg_euler_step_dev(
+        mut self,
+        mut x: DeviceActHandle,
+        v_cond: DeviceActHandle,
+        v_uncond: DeviceActHandle,
+        cfg_scale: Float32,
+        dt: Float32,
+    ):
+        """Device-resident CFG Euler flow step routed through `flint.ml.gen3d_gpu.gen3d_cfg_euler_step_dev`."""
+        gen3d_cfg_euler_step_dev(self.rt, x, v_uncond, v_cond, cfg_scale, dt, True)
 
     def _residual_dev(
         mut self,

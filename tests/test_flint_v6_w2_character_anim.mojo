@@ -100,7 +100,8 @@ from flint.anim.mocap_types import (
     SOMA77_HIPS,
     soma77_skeleton,
 )
-from flint.anim.mm_database import MmDatabase
+from flint.anim.mm_database import MmDatabase, MmSearchScratch
+from flint.anim.mm_controller import MmController, MmInput, mm_stick_biped_skeleton
 from flint.anim.motion_matching import (
     MM_BACKEND_MM_DB,
     MotionDatabase,
@@ -135,13 +136,20 @@ from flint.anim.spring_bones import (
 from flint.anim.ragdoll import ArticulatedLimbDef, ArticulatedRagdoll
 from flint.ai.agent_env import ZeroSumDuelEnv
 from flint.ai.arena import SelfPlayLeague
-from flint.app.engine_app import AppConfig, EngineApp, STAGE_UPDATE
+from flint.app.engine_app import AppConfig, EngineApp, STAGE_FIXED_UPDATE, STAGE_UPDATE
+from flint.ml.audio2face import A2fClip
+from flint.platform.os import file_size
 from flint.camera.plugin import CameraBrainResource, CameraPlugin, VirtualCameraComponent
 from flint.camera.vcam import VCAM_FIXED
 from flint.core.jobs import JobPool
 from flint.core.serial import BlobReader, BlobWriter
 from flint.ml.neural_motion_bridge import KimodoWorker
-from flint.ml.rgbmocap import RtmPoseMotionBertRunner
+from flint.ml.rgbmocap import (
+    MocapBBox,
+    RtmPoseMotionBertRunner,
+    _pad_bbox_to_aspect,
+    plan_mocap_temporal_chunks,
+)
 from flint.nav.navmesh import NavMesh, NavMeshConfig
 from flint.nav.orca import CrowdNavBridge, CrowdSimulator
 from flint.nav.pathfollow import NavMeshSet
@@ -175,7 +183,7 @@ from flint.anim.skinning import (
     skin_mesh_with_rbf,
     skin_mesh_with_tangents,
 )
-from flint.assets.manifest import ManifestRbfCenter, ManifestRbfDriver
+from flint.assets.manifest import ManifestBone, ManifestRbfCenter, ManifestRbfDriver, ManifestVolume
 from flint.anim.soma_retarget import retarget_soma_unified
 from flint.assets.model import (
     NativeAnimation,
@@ -1935,6 +1943,259 @@ def test_v11_cutover_unified_mm_flrig_skinning() raises:
     assert_equal(len(skinned_rbf), 3 * 8)
 
 
+def test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap() raises:
+    print("  [10/10] v12-D Cutover: MM Live Bugs/Scratch (#048), Coupled Null-Space IK (#049), FixedUpdate/SpringCone/Crossfade (#050), A2F Queue (#051), RigPipe/TwistAxis (#052) & RGBMocap (#053)...")
+
+    # 1. #048: (a) extract_live_feature zero double-counting of hip_vel & ang_vel
+    var model = _make_test_humanoid_model()
+    var sk = SkeletonInstance(len(model.nodes))
+    sk.reset_to_rest(model)
+    sk.update_matrices(model)
+    var mmc = MotionMatchingController()
+    mmc.hip_node = 1
+    mmc.left_foot_node = 4
+    mmc.right_foot_node = 5
+    var f0 = MotionFeature()
+    mmc.extract_live_feature(sk, Float32(0.1), f0)
+    # Advance hip by +0.2 m along +Z and yaw by +0.1 rad over dt=0.1 s -> hip_vel.z ~= 2.0, ang_vel ~= 1.0
+    sk.pose.t[1] = sk.pose.t[1] + Vec3(0.0, 0.0, 0.2)
+    sk.pose.r[1] = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.1))
+    sk.update_matrices(model)
+    var f1 = MotionFeature()
+    mmc.extract_live_feature(sk, Float32(0.1), f1)
+    assert_true(
+        abs(f1.hip_vel.z - Float32(2.0)) < Float32(0.25),
+        "extract_live_feature must not double-count hip_vel",
+    )
+    assert_true(
+        abs(f1.ang_vel.y - Float32(1.0)) < Float32(0.25),
+        "extract_live_feature must not double-count hip ang_vel",
+    )
+
+    # (b) MmController._predict non-stale traj_desired_vel on tick 0 + (c) step_mm_controller root smoothing
+    var mm_db = MmDatabase()
+    var skel21 = mm_stick_biped_skeleton()
+    var n_j = len(skel21.names)
+    mm_db.nbones = n_j
+    mm_db.nframes = 8
+    mm_db.nfeatures = 27
+    mm_db.ncontacts = 2
+    mm_db.names = skel21.names.copy()
+    mm_db.parents = skel21.parents.copy()
+    mm_db.range_starts = [0]
+    mm_db.range_stops = [8]
+    mm_db.pos = List[Vec3](length=8 * n_j, fill=Vec3(0.0, 0.0, 0.0))
+    mm_db.rot = List[Quat](length=8 * n_j, fill=Quat.identity())
+    mm_db.vel = List[Vec3](length=8 * n_j, fill=Vec3(0.0, 0.0, 0.0))
+    mm_db.ang = List[Vec3](length=8 * n_j, fill=Vec3(0.0, 0.0, 0.0))
+    mm_db.contacts = List[Bool](length=8 * 2, fill=False)
+    mm_db.features = List[Float32](length=8 * 27, fill=Float32(0.0))
+    mm_db.features_offset = List[Float32](length=27, fill=Float32(0.0))
+    mm_db.features_scale = List[Float32](length=27, fill=Float32(1.0))
+    for fi in range(8):
+        mm_db.pos[fi * n_j + 0] = Vec3(0.0, 0.0, Float32(fi) * Float32(0.05))
+        mm_db.features[fi * 27 + 15] = Float32(fi) * Float32(0.1)
+    mm_db.build_bounds()
+
+    var mc = MmController(mm_db.copy())
+    var inp = MmInput(Vec3(0.0, 0.0, 1.0), Vec3(0.0, 0.0, 1.0), False, False, Float32(0.0))
+    mc.update(inp, Float32(1.0 / 60.0))
+    assert_true(
+        mc.traj_pos[1].z > Float32(1.0e-4),
+        "MmController._predict must update traj_desired_vel before integrating traj_pos on tick 0",
+    )
+    var mm_comp = MotionMatchingComponent()
+    mm_comp.lmm_controllers.append(mc^)
+    mm_comp.desired_vel_world = Vec3(0.0, 0.0, 1.5)
+    var step_res = mm_comp.step_mm_controller(sk, model, Float32(1.0 / 60.0), Vec3())
+    assert_true(step_res[0])
+    assert_true(
+        abs(step_res[1].z - mm_comp.lmm_controllers[0].out.pos[0].z) < Float32(1.0e-5),
+        "step_mm_controller must output mc.out.pos[0] smoothed root position",
+    )
+
+    # (d) Zero-alloc reusable MmSearchScratch across 27-ch & 33-ch schemas
+    var scratch = MmSearchScratch()
+    scratch.ensure(27)
+    for d in range(27):
+        scratch.q_norm[d] = Float32(0.0)
+    scratch.q_norm[15] = Float32(0.3)
+    var hit27 = mm_db.search_unified_scratch(scratch)
+    assert_true(hit27[0] >= 0 and hit27[0] < 8)
+    var db33 = MotionDatabase()
+    for fi in range(6):
+        var ft = MotionFeature()
+        ft.hip_vel = Vec3(0.0, 0.0, Float32(fi) * Float32(0.4))
+        ft.traj_pos_400 = Vec3(0.0, 0.0, Float32(fi) * Float32(0.2))
+        db33.add_frame(0, fi, Float32(fi) * Float32(0.1), ft)
+    db33.finalize_and_normalize()
+    scratch.ensure(33)
+    for d in range(33):
+        scratch.q_norm[d] = Float32(0.0)
+    scratch.q_norm[12] = Float32(0.8)
+    var hit33 = db33.as_mm_database().search_unified_scratch(scratch)
+    assert_true(hit33[0] >= 0 and hit33[0] < 6)
+
+    # 2. #049: Coupled active-tier Jacobian solve + chain-level (I - J^+ J) null-space projection
+    var sk_ik = SkeletonInstance(len(model.nodes))
+    sk_ik.reset_to_rest(model)
+    sk_ik.update_matrices(model)
+    var solver_ik = FullBodyIkSolver(pelvis_node=1)
+    var effs_ik = List[IkEffectorTarget]()
+    var tgt_p0 = sk_ik.global_position(10) + Vec3(-0.10, 0.06, 0.12)
+    var tgt_p1 = sk_ik.global_position(14) + Vec3(0.10, 0.05, 0.12)
+    effs_ik.append(IkEffectorTarget.position_rot(bone_node=10, target_pos=tgt_p0, pos_weight=Float32(1.0), priority=0))
+    effs_ik.append(IkEffectorTarget.position_rot(bone_node=14, target_pos=tgt_p1, pos_weight=Float32(1.0), priority=1))
+    var err0_before = (sk_ik.global_position(10) - tgt_p0).length()
+    var err1_before = (sk_ik.global_position(14) - tgt_p1).length()
+    _ = solver_ik.solve(sk_ik, model, effs_ik)
+    sk_ik.update_matrices(model)
+    var err0_after = (sk_ik.global_position(10) - tgt_p0).length()
+    var err1_after = (sk_ik.global_position(14) - tgt_p1).length()
+    assert_true(err0_after < err0_before * Float32(0.5), "Priority-0 effector must converge under coupled active-tier Jacobian solve")
+    assert_true(err1_after < err1_before * Float32(0.85), "Priority-1 effector must progress inside chain-level I - J^+ J null-space")
+
+    # 3. #050: FixedUpdate ragdoll/physical_anim ordering, SpringBones.bind cone limit, isolated CrossfadeSlot
+    var app_ord = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app_ord)
+    var found_fixed_pd = False
+    ref fixed_sys = app_ord.schedule.stages[STAGE_FIXED_UPDATE].systems
+    for si in range(len(fixed_sys)):
+        if fixed_sys[si].name == "flint.anim.ragdoll_pd_fixed":
+            found_fixed_pd = True
+    assert_true(found_fixed_pd, "AnimPlugin must schedule flint.anim.ragdoll_pd_fixed in STAGE_FIXED_UPDATE")
+    var idx_phys_anim = -1
+    var idx_foot_plant = -1
+    ref upd_sys = app_ord.schedule.stages[STAGE_UPDATE].systems
+    for si in range(len(upd_sys)):
+        if upd_sys[si].name == "flint.anim.physical_anim":
+            idx_phys_anim = si
+        if upd_sys[si].name == "flint.anim.foot_plant":
+            idx_foot_plant = si
+    assert_true(idx_phys_anim >= 0 and idx_foot_plant >= 0)
+    app_ord.shutdown()
+
+    # SpringBones.bind cone limit enforcement
+    var sb = SpringBones()
+    var mbones = List[ManifestBone]()
+    var mb0 = ManifestBone(model.nodes[8].name, model.nodes[7].name, Vec3(0.0, 0.0, 0.0))
+    mb0.spring = True
+    mb0.tail = Vec3(0.0, -0.35, 0.0)
+    mb0.stiffness = Float32(0.05)
+    mb0.drag = Float32(0.1)
+    mb0.gravity = Float32(0.0)
+    mb0.wind = Float32(1.0)
+    mbones.append(mb0^)
+    sb.bind(model, handle=101, skeleton=mbones, volumes=List[ManifestVolume](), default_max_cone_angle_rad=Float32(0.30))
+    assert_equal(sb.count(), 1)
+    assert_true(abs(sb.bones[0].max_cone_angle_rad - Float32(0.30)) < Float32(1.0e-5))
+    sb.set_cone_limit(8, Float32(0.25))
+    assert_true(abs(sb.bones[0].max_cone_angle_rad - Float32(0.25)) < Float32(1.0e-5))
+
+    # Isolated CrossfadeSlot per-slot node_times
+    var rm_cf = _make_test_humanoid_model()
+    rm_cf.animations.append(_make_simple_clip("cf0", 1, Float32(0.90), Float32(1.05)))
+    rm_cf.animations.append(_make_simple_clip("cf1", 1, Float32(0.95), Float32(1.15)))
+    var g_cf = AnimGraphDef()
+    g_cf.params.append("go")
+    var bn0 = g_cf.add_blend_node(BlendNodeDef.clip_node(0, rate=Float32(1.0), loop=True))
+    var bn1 = g_cf.add_blend_node(BlendNodeDef.clip_node(1, rate=Float32(2.0), loop=True))
+    var sa = StateDef(); sa.name = "S0"; sa.clip = -1; sa.blend_node = bn0
+    var sb_st = StateDef(); sb_st.name = "S1"; sb_st.clip = -1; sb_st.blend_node = bn1
+    g_cf.states.append(sa^); g_cf.states.append(sb_st^)
+    _ = g_cf.add_directed_transition(0, 1, Float32(0.3), [Condition(0, OP_GT, Float32(0.5))], False, Float32(0.0), True, 1)
+    var anim_cf = Animator()
+    var clips_cf = List[ClipInfo]()
+    clips_cf.append(ClipInfo("cf0", Float32(1.0), True, Float32(1.0)))
+    clips_cf.append(ClipInfo("cf1", Float32(1.0), True, Float32(1.0)))
+    anim_cf.configure(g_cf, clips_cf)
+    anim_cf.crossfade = CrossfadeStack(enabled=True)
+    anim_cf.update(rm_cf, 9, Float32(0.10))
+    anim_cf.set(0, Float32(1.0))
+    anim_cf.update(rm_cf, 9, Float32(0.05))
+    assert_true(anim_cf.crossfade.active_count() >= 1)
+    assert_equal(len(anim_cf.crossfade.slots[0].node_times), 2)
+    assert_true(
+        abs(anim_cf.crossfade.slots[0].node_times[bn0] - anim_cf.node_times[bn0]) > Float32(0.01)
+        or anim_cf.crossfade.slots[0].node_times[bn0] > Float32(0.09),
+        "CrossfadeSlot must maintain isolated per-slot node_times",
+    )
+
+    # 4. #051: FacialRigComponent A2fClip FIFO queue + sub-frame clip_time_sec interpolation
+    var fac_q = FacialRigComponent()
+    fac_q.auto_blink = False
+    fac_q.auto_saccades = False
+    var a2f_clip = A2fClip()
+    a2f_clip.fps = 30
+    a2f_clip.frames = 4
+    a2f_clip.skin_names = [String("jawOpen")]
+    a2f_clip.skin = [Float32(0.0), Float32(0.3), Float32(0.6), Float32(0.9)]
+    var n_enq = fac_q.enqueue_a2f_clip(a2f_clip)
+    assert_equal(n_enq, 4)
+    # Step half a frame (1/60 s at 30 fps) -> exact sub-frame interpolated jawOpen (~0.15), NOT 0.9!
+    assert_true(fac_q.step_a2f_queue(Float32(1.0 / 60.0)))
+    fac_q.step(Float32(1.0 / 60.0))
+    assert_true(
+        abs(fac_q.lip_sync_weights[ARKIT_JAW_OPEN] - Float32(0.15)) < Float32(0.02),
+        "FacialRigComponent A2fClip queue must interpolate intermediate frames smoothly instead of skipping to last frame",
+    )
+    assert_true(fac_q.step_a2f_queue(Float32(1.0 / 60.0)))
+    fac_q.step(Float32(1.0 / 60.0))
+    assert_true(
+        abs(fac_q.lip_sync_weights[ARKIT_JAW_OPEN] - Float32(0.30)) < Float32(0.02),
+        "FacialRigComponent A2fClip queue must advance to frame 1 (0.30) after one full 30fps frame",
+    )
+    for _ in range(12):
+        _ = fac_q.step_a2f_queue(Float32(1.0 / 60.0))
+        fac_q.step(Float32(1.0 / 60.0))
+    assert_true(fac_q.weights[ARKIT_JAW_OPEN] > Float32(0.65), "A2fClip queue must converge toward final frame after full clip duration")
+
+    # 5. #052: _sys_anim_flrig_runtime copies twist_axis into RigComponent.twist_axes + auto_rig / save_glb
+    var app_tw = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app_tw)
+    var m_tw = _make_test_humanoid_model()
+    var mid_tw = UInt64(9902)
+    app_tw.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model(mid_tw, m_tw^)
+    var e_tw = app_tw.world.spawn()
+    var sk_tw = SkeletonComponent(mid_tw)
+    var rc_tw = RigComponent()
+    var fr_tw = FrigRigDef("twist_v12")
+    var jf0 = FrigJointDef("pelvis", -1, Vec3(0.0, 0.9, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    var jf1 = FrigJointDef("spine", 0, Vec3(0.0, 0.2, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    jf1.set_dof_limits(Float32(0.8), Float32(0.8), Float32(-0.4), Float32(0.4), Vec3(0.0, 0.0, 1.0))
+    fr_tw.joints.append(jf0^)
+    fr_tw.joints.append(jf1^)
+    var rid_tw = UInt64(9903)
+    app_tw.resources.get_ptr_mut[AnimAssetCache]().value()[].register_rig(rid_tw, fr_tw^)
+    rc_tw.rig_id = rid_tw
+    _ = app_tw.world.insert[LocalTransform](e_tw, LocalTransform())
+    _ = app_tw.world.insert[SkeletonComponent](e_tw, sk_tw^)
+    _ = app_tw.world.insert[RigComponent](e_tw, rc_tw^)
+    app_tw.step_one_frame(Float32(1.0 / 60.0))
+    var rc_after = app_tw.world.get_ptr[RigComponent](e_tw).value()
+    assert_true(rc_after[].v2_applied and len(rc_after[].twist_axes) >= 2)
+    assert_true(abs(rc_after[].twist_axes[1].z - Float32(1.0)) < Float32(1.0e-4), "RigComponent.twist_axes must copy joint twist_axis on v2_applied")
+    app_tw.shutdown()
+
+    var box_lvl = BrushLevel()
+    _ = box_lvl.add_box(Vec3(-0.3, 0.0, -0.1), Vec3(0.3, 1.2, 0.1))
+    var box_m = box_lvl.build_mesh()
+    var glb_out = String("/tmp/t_12d_rigpipe.glb")
+    var rp_glb = eval_rig_pipe_with_mesh("template humanoid | auto_rig 32 3.0 1 | save_glb " + glb_out, box_m)
+    assert_true(rp_glb.ok and rp_glb.has_bound_mesh and file_size(glb_out) > 64, "eval_rig_pipe_with_mesh must support auto_rig & save_glb")
+
+    # 6. #053: 3:4 aspect-preserving _pad_bbox_to_aspect & 243-frame edge-padded overlapping chunking
+    var wide_box = MocapBBox(Float32(100.0), Float32(200.0), Float32(300.0), Float32(300.0), Float32(0.95))
+    var padded = _pad_bbox_to_aspect(wide_box)
+    assert_true(abs(padded.width() / padded.height() - Float32(0.75)) < Float32(1.0e-3), "_pad_bbox_to_aspect must enforce 3:4 aspect ratio")
+    assert_true(abs((padded.x0 + padded.x1) * Float32(0.5) - Float32(200.0)) < Float32(1.0e-3))
+    var chunks500 = plan_mocap_temporal_chunks(500, clip_window=243, overlap=81)
+    assert_true(len(chunks500) >= 3 and chunks500[0][0] == 0 and chunks500[len(chunks500) - 1][0] + chunks500[len(chunks500) - 1][1] == 500)
+    var chunks50 = plan_mocap_temporal_chunks(50, clip_window=243, overlap=81)
+    assert_equal(len(chunks50), 1)
+    assert_equal(chunks50[0][1], 50)
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -1946,4 +2207,5 @@ def main() raises:
     test_round5_v9_cutover()
     test_v10_cutover_physical_anim_ragdoll_spring_heaps()
     test_v11_cutover_unified_mm_flrig_skinning()
-    print("[PASS] test_flint_v6_w2_character_anim (all 9 suites verified)")
+    test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap()
+    print("[PASS] test_flint_v6_w2_character_anim (all 10 suites verified)")

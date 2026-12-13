@@ -10,11 +10,17 @@ Activations are float32 rows holding fp16-rounded values, matching the CPU port'
 rounding points. Cross-attention keys and values depend only on the fixed image (or zero)
 condition, so they are computed once per block and kept.
 """
+from std.collections import Dict
 from std.math import cos, exp, sin
 from max.gpu import global_idx
 from max.gpu.host import DeviceBuffer
 from flint.core.jobs import JobPool, default_worker_count
-from flint.ml.gen3d_gpu_runtime import Gen3dGpuRuntime
+from flint.ml.gen3d_gpu import (
+    gen3d_cfg_euler_step_dev,
+    gen3d_segmented_attention_dev,
+    gen3d_sparse_subm_conv3d_dev,
+)
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
 from flint.ml.hi3d_flow import Hi3DVelocityModel
 from flint.ml.hi3d_sparse import SparseGrid, SparseParents
 from flint.ml.safetensors import SafeTensorWeights
@@ -88,6 +94,9 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
     var context_rows: Int
     var fine_map: Int
     var coarse_map: Int
+    var fine_table: List[Int32]
+    var coarse_table: List[Int32]
+    var layer_keys: Dict[String, Int]
     var parent: Int
     var first: Int
     var child: Int
@@ -120,8 +129,11 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         var coarse = SparseParents(fine)
         self.rows = fine.xyz.shape[0]
         self.coarse_rows = len(coarse.divisor)
-        self.fine_map = self.gpu.table(_table(fine))
-        self.coarse_map = self.gpu.table(_table(coarse.grid))
+        self.fine_table = _table(fine)
+        self.coarse_table = _table(coarse.grid)
+        self.layer_keys = Dict[String, Int]()
+        self.fine_map = self.gpu.table(self.fine_table)
+        self.coarse_map = self.gpu.table(self.coarse_table)
         var parent = List[Int32](capacity=self.rows)
         var counts = List[Int](length=self.coarse_rows + 1, fill=0)
         for p in coarse.parent:
@@ -249,6 +261,89 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         _ = n1.count() + qkv.count() + sa.count() + so.count() + n2.count() + q.count() + kv.count()
         _ = ca.count() + co.count() + n3.count() + up.count() + down.count()
 
+    def _rt_key(mut self, name: String) -> Int:
+        var found = self.layer_keys.get(name)
+        if found:
+            return found.value()
+        var k = self.rt.next_weight_key()
+        self.layer_keys[name] = k
+        return k
+
+    def sparse_subm_conv_dev(
+        mut self, x: DeviceActHandle, key: String, c_out: Int, coarse: Bool = False
+    ) raises -> DeviceActHandle:
+        """Device-resident 3x3x3 sparse submanifold conv routed through `flint.ml.gen3d_gpu.gen3d_sparse_subm_conv3d_dev`."""
+        var c_in = x.cols
+        var w = self.w.tensor(key + ".weight", [c_out, c_in, 3, 3, 3])
+        var b = self.w.tensor(key + ".bias", [c_out])
+        var w_packed = List[Float32](length=c_out * 27 * c_in, fill=Float32(0.0))
+        for oc in range(c_out):
+            for ic in range(c_in):
+                for tp in range(27):
+                    w_packed[(oc * 27 + tp) * c_in + ic] = w.fget((oc * c_in + ic) * 27 + tp)
+        var k = self._rt_key(key)
+        var y = gen3d_sparse_subm_conv3d_dev(
+            self.rt,
+            x,
+            Int(w_packed.unsafe_ptr()),
+            b.fptr(),
+            True,
+            self.coarse_table if coarse else self.fine_table,
+            x.rows,
+            c_out,
+            27,
+            k,
+            True,
+        )
+        _ = len(w_packed); _ = w.fptr(); _ = b.fptr()
+        return y^
+
+    def segmented_attn_dev(
+        mut self,
+        q: DeviceActHandle,
+        k: DeviceActHandle,
+        v: DeviceActHandle,
+        seg_offsets: List[Int32] = List[Int32](),
+    ) -> DeviceActHandle:
+        """Device-resident segmented multi-head attention routed through `flint.ml.gen3d_gpu.gen3d_segmented_attention_dev`."""
+        var segs = List[Int32](length=2 * q.rows, fill=Int32(0))
+        if len(seg_offsets) >= 2:
+            for si in range(len(seg_offsets) - 1):
+                var a = max(0, min(q.rows, Int(seg_offsets[si])))
+                var b = max(a, min(q.rows, Int(seg_offsets[si + 1])))
+                var kb = max(a, min(k.rows, Int(seg_offsets[si + 1])))
+                for r in range(a, b):
+                    segs[2 * r] = Int32(a)
+                    segs[2 * r + 1] = Int32(kb)
+        else:
+            for r in range(q.rows):
+                segs[2 * r] = Int32(0)
+                segs[2 * r + 1] = Int32(k.rows)
+        var kv = self.rt.concat_cols_dev(k, v)
+        var out = gen3d_segmented_attention_dev(
+            self.rt, q, 0, kv, 0, _HEADS * _D, _HEADS, _D, segs, True
+        )
+        self.rt.release_act(kv)
+        return out^
+
+    def cfg_euler_step_dev(
+        mut self,
+        mut x: DeviceActHandle,
+        time: Float32,
+        dt: Float32,
+        cfg_scale: Float32,
+    ) raises:
+        """Evaluates conditional + unconditional velocities and advances `x` via `flint.ml.gen3d_gpu.gen3d_cfg_euler_step_dev`."""
+        var x_host = Tensor.zeros([self.rows, 32])
+        self.rt.download_into_ptr(x, x_host.fptr())
+        var vc_t = self.velocity(x_host, time, True)
+        var vu_t = self.velocity(x_host, time, False)
+        var vc = self.rt.upload_ptr_f32(vc_t.fptr(), self.rows, 32)
+        var vu = self.rt.upload_ptr_f32(vu_t.fptr(), self.rows, 32)
+        gen3d_cfg_euler_step_dev(self.rt, x, vu, vc, cfg_scale, dt, True)
+        self.rt.release_act(vu)
+        self.rt.release_act(vc)
+
     def velocity(mut self, x: Tensor, time: Float32, conditional: Bool) raises -> Tensor:
         if x.shape != [self.rows, 32] or x.dtype != DT_F32 or len(x.f) != x.numel():
             raise Error("Expected [N,32] Hi3D latents")
@@ -293,4 +388,14 @@ struct Hi3DGpuTransformer(Hi3DVelocityModel, Movable):
         var out = self.gpu.download(normed)
         _ = act.count() + mrows.count() + h.count() + pooled.count() + t.count() + joined.count() + fine.count()
         _ = o0.count() + j1.count()
-        return weighted_linear_gpu(self.rt.gpu.value(), self.w, out, "out_layer", 32)
+        # Final output projection chained on `Gen3dGpuRuntime` `DeviceActHandle`
+        var out_w = self.w.tensor("out_layer.weight", [32, 256])
+        var out_b = self.w.tensor("out_layer.bias", [32])
+        var out_h = self.rt.upload_ptr_f32(out.fptr(), self.rows, 256)
+        var vel_h = self.rt.linear_dev(out_h, out_w.fptr(), 32, 256, out_b.fptr(), True, self._rt_key("out_layer"), True)
+        self.rt.release_act(out_h)
+        var vel = Tensor.zeros([self.rows, 32])
+        self.rt.download_into_ptr(vel_h, vel.fptr())
+        self.rt.release_act(vel_h)
+        _ = out_w.fptr(); _ = out_b.fptr()
+        return vel^
