@@ -404,7 +404,19 @@ def tile_range_extract_shader(
     s.return_if(s.uge(gid, n))
 
     var cur_tile = s.shr(s.load_word(b_keys, gid), s.uint(16))
-    s.return_if(s.uge(cur_tile, num_tiles))
+    var cur_oob = s.uge(cur_tile, num_tiles)
+    s.begin_if(cur_oob)
+    # Close `prev_tile` before returning when encountering a `0xFFFFFFFF` sentinel tail!
+    var has_prev_s = s.ine(gid, s.uint(0))
+    s.begin_if(has_prev_s)
+    var prev_tile_s = s.shr(s.load_word(b_keys, s.isub(gid, s.uint(1))), s.uint(16))
+    var prev_ok_s = s.ult(prev_tile_s, num_tiles)
+    s.begin_if(prev_ok_s)
+    s.store_word(b_ranges, s.iadd(r_off, s.iadd(s.imul(prev_tile_s, s.uint(2)), s.uint(1))), gid)
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    s.return_if(cur_oob)
 
     var is_first = s.ieq(gid, s.uint(0))
     s.begin_if(is_first)

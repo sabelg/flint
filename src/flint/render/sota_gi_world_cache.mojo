@@ -38,7 +38,6 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_CLUSTERS,
     BIND_AAA_ENV_CUBE,
     BIND_AAA_GLOBALS,
-    BIND_AAA_HDR_OUT,
     BIND_AAA_INDICES,
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
@@ -46,7 +45,6 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_TLAS,
     BIND_AAA_VERTICES,
     emit_mat4_mul_dir,
-    emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
 )
@@ -101,25 +99,18 @@ from flint.render.sota_gi_core import (
     SOTA_FLAG_REFL_WRC,
     SOTA_FLAG_WRC_FEEDS_SURFCACHE,
     SOTA_FLAG_WRC_VALID,
-    SOTA_GI_ACCUM_WORDS,
     SOTA_GI_BASE,
     SOTA_GI_CELL_BIAS,
-    SOTA_GI_CTRL_WORDS,
     SOTA_GI_GBUF_WORDS,
-    SOTA_GI_LOWRES_WORDS,
-    SOTA_GI_MAX_PROBES,
     SOTA_GI_MODE_HYBRID,
     SOTA_GI_MODE_LEGACY,
     SOTA_GI_MODE_PATH,
     SOTA_GI_MODE_WRC,
     SOTA_GI_PROBE_RAYS,
     SOTA_GI_PROBE_WORDS,
-    SOTA_GI_SURFCACHE_TRIS,
     SOTA_PROBE_BACKFACE,
     SOTA_PROBE_HIST,
     SOTA_PROBE_KEY,
-    SOTA_PROBE_SH,
-    SOTA_PROBE_VIS,
     SOTA_RESTIR_DI,
     SOTA_RESTIR_GI,
     SOTA_RESTIR_HIST_VALID,
@@ -127,7 +118,6 @@ from flint.render.sota_gi_core import (
     _PI,
     _ctrl,
     _ctrl_f,
-    _emit_cosine_dir,
     _emit_hash,
     _emit_sh9_basis,
     emit_sota_gi_mode,
@@ -140,17 +130,9 @@ from flint.render.sota_gi_core import (
     sota_gi_hist_offset,
     sota_gi_lowres_offset,
     sota_gi_bayer_offset,
-    sota_gi_region_words,
     sota_sh9_band_weight,
 )
-from flint.render.sota_gi_restir import (
-    SotaGiReservoir,
-    emit_sota_gi_stream_candidate,
-    emit_sota_oct_pack,
-    emit_sota_oct_unpack,
-    emit_sota_hist_write,
-    emit_sota_restir_gi_reuse,
-)
+from flint.render.sota_gi_restir import emit_sota_hist_write
 
 # ---------------------------------------------------------------------------------------------
 # Settings (the renderer owns one; every field is a cvar)
@@ -361,12 +343,13 @@ struct SotaGiSettings(Copyable, Movable):
         inst_count: Int,
         restir_di: Bool = False,
         region_ready: Bool = False,
+        base_word_offset: Int = SOTA_GI_BASE,
     ):
         """Packs the control block for this frame (call once per frame before recording).
         `restir_di`: the renderer runs ReSTIR DI this frame and wants reuse; `region_ready`: the
         area-B region (history and reservoir banks) is allocated."""
         self.clamp_dims()
-        var base = SOTA_GI_BASE
+        var base = base_word_offset
         var c = self.wrc_center
         if not self.wrc_center_fixed:
             var half_z = Float32(self.wrc_dims_z) * self.wrc_spacing * Float32(0.5)
@@ -994,544 +977,9 @@ def sota_wrc_update_shader(enable_ray_query: Bool) -> List[UInt32]:
     return s.finish()
 
 
-# ---------------------------------------------------------------------------------------------
-# Pass 2: per-pixel GI resolve (probe GI / hybrid / path tracer)
-# ---------------------------------------------------------------------------------------------
-def sota_gi_resolve_shader(enable_ray_query: Bool) -> List[UInt32]:
-    """Push[0] = render_w, Push[1] = render_h, Push[2] = 1 when SVGF demodulates GI."""
-    var s = AaaSpirvModule(
-        MODEL_GL_COMPUTE,
-        group_width=8,
-        group_height=8,
-        push_words=AAA_PUSH_WORDS,
-        enable_bindless=True,
-        enable_ray_query=enable_ray_query,
-    )
-    var b_verts = s.buffer(BIND_AAA_VERTICES)
-    var b_indices = s.buffer(BIND_AAA_INDICES)
-    var b_instances = s.buffer(BIND_AAA_INSTANCES)
-    var b_materials = s.buffer(BIND_AAA_MATERIALS)
-    var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_sc = s.buffer(BIND_AAA_SURFCACHE)
-    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
-    var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
-    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
-    var tlas_var: UInt32 = 0
-    if enable_ray_query:
-        tlas_var = s.acceleration_structure(BIND_AAA_TLAS)
-
-    var lx = s.invocation_axis(0)
-    var ly = s.invocation_axis(1)
-    var w_u = s.push_word(0)
-    var h_u = s.push_word(1)
-    var demod = s.ine(s.push_word(2), s.uint(0))
-    # Round 3: reduced-resolution resolve. One thread per `sc x sc` block traces for one
-    # representative pixel (sub-pixel `(jx, jy)`, rotated per frame) and writes a low-res record that
-    # `sota_gi_upsample_shader` spreads back with depth / normal weights. `sc <= 1` is the full-res path.
-    var sc = s.umax(s.push_word(3), s.uint(1))
-    var lowres = s.uge(sc, s.uint(2))
-    var jx = s.push_word(4)
-    var jy = s.push_word(5)
-    var lw = s.udiv(s.iadd(w_u, s.isub(sc, s.uint(1))), sc)
-    var lh = s.udiv(s.iadd(h_u, s.isub(sc, s.uint(1))), sc)
-    s.return_if(s.logical_or(s.uge(lx, lw), s.uge(ly, lh)))
-
-    var mode = _ctrl(s, b_sc, SOTA_CTRL_MODE)
-    var flags = _ctrl(s, b_sc, SOTA_CTRL_FLAGS)
-    var frame = _ctrl(s, b_sc, SOTA_CTRL_FRAME)
-    var gb_base = _ctrl(s, b_sc, SOTA_CTRL_GBUF)
-    var stamp_want = s.iadd(frame, s.uint(1))
-    var bx0 = s.imul(lx, sc)
-    var by0 = s.imul(ly, sc)
-    var px_v = s.uvar(s.umin(s.iadd(bx0, jx), s.isub(w_u, s.uint(1))))
-    var py_v = s.uvar(s.umin(s.iadd(by0, jy), s.isub(h_u, s.uint(1))))
-    var st0 = s.load_word(
-        b_sc,
-        s.iadd(s.iadd(gb_base, s.imul(s.iadd(s.imul(s.load_u(py_v), w_u), s.load_u(px_v)), s.uint(UInt32(SOTA_GI_GBUF_WORDS)))), s.uint(15)),
-    )
-    var found_v = s.uvar(s.select_u(s.ieq(st0, stamp_want), s.uint(1), s.uint(0)))
-    # The rotated pixel is sky / not shaded: take the first shaded pixel of the block instead
-    s.begin_if(s.logical_and(lowres, s.ieq(s.load_u(found_v), s.uint(0))))
-    var k_s = s.uvar(s.uint(0))
-    var n_s = s.imul(sc, sc)
-    s.begin_loop()
-    var ks = s.load_u(k_s)
-    s.break_if(s.logical_or(s.uge(ks, n_s), s.ine(s.load_u(found_v), s.uint(0))))
-    var cx = s.umin(s.iadd(bx0, s.umod(ks, sc)), s.isub(w_u, s.uint(1)))
-    var cy = s.umin(s.iadd(by0, s.udiv(ks, sc)), s.isub(h_u, s.uint(1)))
-    var st_c = s.load_word(b_sc, s.iadd(s.iadd(gb_base, s.imul(s.iadd(s.imul(cy, w_u), cx), s.uint(UInt32(SOTA_GI_GBUF_WORDS)))), s.uint(15)))
-    s.begin_if(s.ieq(st_c, stamp_want))
-    s.store(px_v, cx)
-    s.store(py_v, cy)
-    s.store(found_v, s.uint(1))
-    s.end_if()
-    s.store(k_s, s.iadd(ks, s.uint(1)))
-    s.end_loop()
-    s.end_if()
-    # Round 4: 4-word f16 record (word 3 = 0 marks "no record")
-    var lo = s.iadd(_ctrl(s, b_sc, SOTA_CTRL_LOWRES), s.imul(s.iadd(s.imul(ly, lw), lx), s.uint(UInt32(SOTA_GI_LOWRES_WORDS))))
-    var found = s.ine(s.load_u(found_v), s.uint(0))
-    s.begin_if(s.logical_and(lowres, s.logical_not(found)))
-    s.store_word(b_sc, s.iadd(lo, s.uint(3)), s.uint(0))
-    s.end_if()
-    s.return_if(s.logical_not(found))
-    s.return_if(s.ieq(mode, s.uint(0)))
-    var px = s.load_u(px_v)
-    var py = s.load_u(py_v)
-    var pix = s.iadd(s.imul(py, w_u), px)
-    var gb = s.iadd(gb_base, s.imul(pix, s.uint(UInt32(SOTA_GI_GBUF_WORDS))))
-
-    var wx = s.load_float(b_sc, gb)
-    var wy = s.load_float(b_sc, s.iadd(gb, s.uint(1)))
-    var wz = s.load_float(b_sc, s.iadd(gb, s.uint(2)))
-    var nx = s.load_float(b_sc, s.iadd(gb, s.uint(3)))
-    var ny = s.load_float(b_sc, s.iadd(gb, s.uint(4)))
-    var nz = s.load_float(b_sc, s.iadd(gb, s.uint(5)))
-    var gnx = s.load_float(b_sc, s.iadd(gb, s.uint(6)))
-    var gny = s.load_float(b_sc, s.iadd(gb, s.uint(7)))
-    var gnz = s.load_float(b_sc, s.iadd(gb, s.uint(8)))
-
-    var cur_bank = _ctrl(s, b_sc, SOTA_CTRL_CUR_BANK)
-    var wrc_on = s.ine(s.bit_and(flags, s.uint(SOTA_FLAG_WRC_VALID)), s.uint(0))
-    var terminate = s.logical_and(wrc_on, s.ine(s.bit_and(flags, s.uint(SOTA_FLAG_PT_WRC_TERMINATE)), s.uint(0)))
-    var n_rays = _ctrl(s, b_sc, SOTA_CTRL_PIXEL_RAYS)
-    var n_bounce = _ctrl(s, b_sc, SOTA_CTRL_PT_BOUNCES)
-    var clamp_v = _ctrl_f(s, b_sc, SOTA_CTRL_CLAMP)
-    var ibl_int = s.load_float(b_globals, s.uint(55))
-
-    var gi_r = s.fvar(s.float(0.0))
-    var gi_g = s.fvar(s.float(0.0))
-    var gi_b = s.fvar(s.float(0.0))
-
-    # Mode 1: probe-only GI. The WRC pass already ran this frame, so the current bank is fresh.
-    s.begin_if(s.ieq(mode, s.uint(UInt32(SOTA_GI_MODE_WRC))))
-    s.begin_if(wrc_on)
-    var wi = emit_sota_wrc_irradiance(s, b_sc, cur_bank, wx, wy, wz, nx, ny, nz)
-    s.store(gi_r, wi[0])
-    s.store(gi_g, wi[1])
-    s.store(gi_b, wi[2])
-    if enable_ray_query:
-        # Near-field contact rays: probes cannot resolve occluders closer than about one probe
-        # spacing, so short rays that hit something use that surface (direct + albedo * WRC there)
-        # and unoccluded rays keep the probe irradiance (near-field / far-field split).
-        var n_c = _ctrl(s, b_sc, SOTA_CTRL_CONTACT_RAYS)
-        s.begin_if(s.ine(n_c, s.uint(0)))
-        var c_rad = _ctrl_f(s, b_sc, SOTA_CTRL_CONTACT_RADIUS)
-        var inv_c = s.fdiv(s.float(1.0), s.float_from_uint(n_c))
-        var ca_r = s.fvar(s.float(0.0))
-        var ca_g = s.fvar(s.float(0.0))
-        var ca_b = s.fvar(s.float(0.0))
-        var c_seed = s.uvar(s.iadd(s.imul(pix, s.uint(7919)), s.imul(frame, s.uint(104729))))
-        var c_o_x = s.fma(gnx, s.float(0.004), wx)
-        var c_o_y = s.fma(gny, s.float(0.004), wy)
-        var c_o_z = s.fma(gnz, s.float(0.004), wz)
-        var ck_v = s.uvar(s.uint(0))
-        s.begin_loop()
-        var ck = s.load_u(ck_v)
-        s.break_if(s.uge(ck, n_c))
-        var ch1 = _emit_hash(s, s.load_u(c_seed))
-        var ch2 = _emit_hash(s, ch1[0])
-        s.store(c_seed, ch2[0])
-        var cu1 = s.fmul(s.fadd(s.float_from_uint(ck), ch1[1]), inv_c)
-        var cdir = _emit_cosine_dir(s, nx, ny, nz, cu1, ch2[1])
-        var chh = emit_sota_trace_surface(
-            s, tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr,
-            c_o_x, c_o_y, c_o_z, cdir[0], cdir[1], cdir[2], c_rad,
-        )
-        var cl_r = s.fvar(wi[0])
-        var cl_g = s.fvar(wi[1])
-        var cl_b = s.fvar(wi[2])
-        s.begin_if(chh.hit)
-        s.begin_if(chh.backface)
-        s.store(cl_r, s.float(0.0))
-        s.store(cl_g, s.float(0.0))
-        s.store(cl_b, s.float(0.0))
-        s.begin_else()
-        var chx = s.fma(chh.nx, s.float(0.002), chh.px)
-        var chy = s.fma(chh.ny, s.float(0.002), chh.py)
-        var chz = s.fma(chh.nz, s.float(0.002), chh.pz)
-        var cdl = emit_sota_direct_at(s, tlas_var, b_verts, b_indices, b_instances, b_materials, b_globals, b_clusters, bindless_arr, chx, chy, chz, chh.nx, chh.ny, chh.nz)
-        var cwh = emit_sota_wrc_irradiance(s, b_sc, cur_bank, chh.px, chh.py, chh.pz, chh.nx, chh.ny, chh.nz)
-        s.store(cl_r, s.fma(chh.kd_r, s.fadd(cdl[0], cwh[0]), chh.em_r))
-        s.store(cl_g, s.fma(chh.kd_g, s.fadd(cdl[1], cwh[1]), chh.em_g))
-        s.store(cl_b, s.fma(chh.kd_b, s.fadd(cdl[2], cwh[2]), chh.em_b))
-        s.end_if()
-        s.end_if()
-        s.store(ca_r, s.fadd(s.load_f(ca_r), s.load_f(cl_r)))
-        s.store(ca_g, s.fadd(s.load_f(ca_g), s.load_f(cl_g)))
-        s.store(ca_b, s.fadd(s.load_f(ca_b), s.load_f(cl_b)))
-        s.store(ck_v, s.iadd(ck, s.uint(1)))
-        s.end_loop()
-        s.store(gi_r, s.fmul(s.load_f(ca_r), inv_c))
-        s.store(gi_g, s.fmul(s.load_f(ca_g), inv_c))
-        s.store(gi_b, s.fmul(s.load_f(ca_b), inv_c))
-        s.end_if()
-    s.end_if()
-    s.end_if()
-
-    if enable_ray_query:
-        s.begin_if(s.uge(mode, s.uint(UInt32(SOTA_GI_MODE_HYBRID))))
-        var is_hybrid = s.ieq(mode, s.uint(UInt32(SOTA_GI_MODE_HYBRID)))
-        var max_b = s.select_u(is_hybrid, s.uint(1), n_bounce)
-        var inv_n = s.fdiv(s.float(1.0), s.float_from_uint(n_rays))
-        var seed0 = s.iadd(s.imul(pix, s.uint(1973)), s.imul(frame, s.uint(9277)))
-        var restir_on = s.ine(s.bit_and(_ctrl(s, b_sc, SOTA_CTRL_RESTIR_FLAGS), s.uint(SOTA_RESTIR_GI)), s.uint(0))
-        var res = SotaGiReservoir(s)
-        var r_seed = s.uvar(s.iadd(s.imul(pix, s.uint(48271)), s.imul(frame, s.uint(69621))))
-        var k_v = s.uvar(s.uint(0))
-        s.begin_loop()
-        var k_c = s.load_u(k_v)
-        s.break_if(s.uge(k_c, n_rays))
-        # One path: start at the primary surface
-        var o_x = s.fvar(s.fma(gnx, s.float(0.004), wx))
-        var o_y = s.fvar(s.fma(gny, s.float(0.004), wy))
-        var o_z = s.fvar(s.fma(gnz, s.float(0.004), wz))
-        var s_nx = s.fvar(nx)
-        var s_ny = s.fvar(ny)
-        var s_nz = s.fvar(nz)
-        var tp_r = s.fvar(s.float(1.0))
-        var tp_g = s.fvar(s.float(1.0))
-        var tp_b = s.fvar(s.float(1.0))
-        var lp_r = s.fvar(s.float(0.0))
-        var lp_g = s.fvar(s.float(0.0))
-        var lp_b = s.fvar(s.float(0.0))
-        var alive = s.uvar(s.uint(1))
-        # ReSTIR GI candidate: the first vertex of this path (a far point for sky rays)
-        var cs_x = s.fvar(s.float(0.0))
-        var cs_y = s.fvar(s.float(0.0))
-        var cs_z = s.fvar(s.float(0.0))
-        var cn_x = s.fvar(s.float(0.0))
-        var cn_y = s.fvar(s.float(1.0))
-        var cn_z = s.fvar(s.float(0.0))
-        var seed_v = s.uvar(s.iadd(seed0, s.imul(k_c, s.uint(26699))))
-        var b_v = s.uvar(s.uint(0))
-        s.begin_loop()
-        var b_c = s.load_u(b_v)
-        s.break_if(s.logical_or(s.uge(b_c, max_b), s.ieq(s.load_u(alive), s.uint(0))))
-        var h1 = _emit_hash(s, s.load_u(seed_v))
-        var h2 = _emit_hash(s, h1[0])
-        s.store(seed_v, h2[0])
-        # Stratify the first bounce over the per-pixel rays
-        var u1 = s.select_f(s.ieq(b_c, s.uint(0)), s.fmul(s.fadd(s.float_from_uint(k_c), h1[1]), inv_n), h1[1])
-        var dvec = _emit_cosine_dir(s, s.load_f(s_nx), s.load_f(s_ny), s.load_f(s_nz), u1, h2[1])
-        var h = emit_sota_trace_surface(
-            s, tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr,
-            s.load_f(o_x), s.load_f(o_y), s.load_f(o_z), dvec[0], dvec[1], dvec[2], s.float(1000.0),
-        )
-        s.begin_if(s.ieq(b_c, s.uint(0)))
-        s.store(cs_x, s.select_f(h.hit, h.px, s.fma(dvec[0], s.float(10000.0), wx)))
-        s.store(cs_y, s.select_f(h.hit, h.py, s.fma(dvec[1], s.float(10000.0), wy)))
-        s.store(cs_z, s.select_f(h.hit, h.pz, s.fma(dvec[2], s.float(10000.0), wz)))
-        s.store(cn_x, s.select_f(h.hit, h.nx, s.fneg(dvec[0])))
-        s.store(cn_y, s.select_f(h.hit, h.ny, s.fneg(dvec[1])))
-        s.store(cn_z, s.select_f(h.hit, h.nz, s.fneg(dvec[2])))
-        s.end_if()
-        s.begin_if(h.hit)
-        s.begin_if(h.backface)
-        s.store(alive, s.uint(0))
-        s.begin_else()
-        var use_sc = s.logical_and(is_hybrid, s.ine(h.sc_base, s.uint(0xFFFFFF)))
-        s.begin_if(use_sc)
-        # Hybrid: the surface cache holds the full outgoing radiance of the hit triangle
-        var scw = s.imul(s.iadd(h.sc_base, h.prim), s.uint(4))
-        s.store(lp_r, s.fma(s.load_f(tp_r), s.load_float(b_sc, scw), s.load_f(lp_r)))
-        s.store(lp_g, s.fma(s.load_f(tp_g), s.load_float(b_sc, s.iadd(scw, s.uint(1))), s.load_f(lp_g)))
-        s.store(lp_b, s.fma(s.load_f(tp_b), s.load_float(b_sc, s.iadd(scw, s.uint(2))), s.load_f(lp_b)))
-        s.store(alive, s.uint(0))
-        s.begin_else()
-        var hox = s.fma(h.nx, s.float(0.002), h.px)
-        var hoy = s.fma(h.ny, s.float(0.002), h.py)
-        var hoz = s.fma(h.nz, s.float(0.002), h.pz)
-        var dl = emit_sota_direct_at(s, tlas_var, b_verts, b_indices, b_instances, b_materials, b_globals, b_clusters, bindless_arr, hox, hoy, hoz, h.nx, h.ny, h.nz)
-        s.store(lp_r, s.fma(s.load_f(tp_r), s.fma(h.kd_r, dl[0], h.em_r), s.load_f(lp_r)))
-        s.store(lp_g, s.fma(s.load_f(tp_g), s.fma(h.kd_g, dl[1], h.em_g), s.load_f(lp_g)))
-        s.store(lp_b, s.fma(s.load_f(tp_b), s.fma(h.kd_b, dl[2], h.em_b), s.load_f(lp_b)))
-        s.store(tp_r, s.fmul(s.load_f(tp_r), h.kd_r))
-        s.store(tp_g, s.fmul(s.load_f(tp_g), h.kd_g))
-        s.store(tp_b, s.fmul(s.load_f(tp_b), h.kd_b))
-        var last = s.uge(s.iadd(b_c, s.uint(1)), max_b)
-        s.begin_if(s.logical_and(last, s.logical_or(terminate, is_hybrid)))
-        # End the path in the world radiance cache (the remaining bounces, pre-integrated)
-        s.begin_if(wrc_on)
-        var wt = emit_sota_wrc_irradiance(s, b_sc, cur_bank, h.px, h.py, h.pz, h.nx, h.ny, h.nz)
-        s.store(lp_r, s.fma(s.load_f(tp_r), wt[0], s.load_f(lp_r)))
-        s.store(lp_g, s.fma(s.load_f(tp_g), wt[1], s.load_f(lp_g)))
-        s.store(lp_b, s.fma(s.load_f(tp_b), wt[2], s.load_f(lp_b)))
-        s.end_if()
-        s.end_if()
-        s.store(o_x, hox)
-        s.store(o_y, hoy)
-        s.store(o_z, hoz)
-        s.store(s_nx, h.nx)
-        s.store(s_ny, h.ny)
-        s.store(s_nz, h.nz)
-        s.end_if()
-        s.end_if()
-        s.begin_else()
-        var env = s.sample_cube_lod(env_cube, s.vec3(dvec[0], dvec[1], dvec[2]), s.float(0.0))
-        s.store(lp_r, s.fma(s.load_f(tp_r), s.fmul(s.extract_f(env, 0), ibl_int), s.load_f(lp_r)))
-        s.store(lp_g, s.fma(s.load_f(tp_g), s.fmul(s.extract_f(env, 1), ibl_int), s.load_f(lp_g)))
-        s.store(lp_b, s.fma(s.load_f(tp_b), s.fmul(s.extract_f(env, 2), ibl_int), s.load_f(lp_b)))
-        s.store(alive, s.uint(0))
-        s.end_if()
-        s.store(b_v, s.iadd(b_c, s.uint(1)))
-        s.end_loop()
-
-        # Optional firefly clamp on the path's luminance
-        var pr = s.load_f(lp_r)
-        var pg = s.load_f(lp_g)
-        var pbv = s.load_f(lp_b)
-        var lum = s.fma(pr, s.float(0.2126), s.fma(pg, s.float(0.7152), s.fmul(pbv, s.float(0.0722))))
-        var cl = s.select_f(
-            s.logical_and(s.fgt(clamp_v, s.float(0.0)), s.fgt(lum, clamp_v)),
-            s.fdiv(clamp_v, s.nmax(lum, s.float(1e-6))),
-            s.float(1.0),
-        )
-        s.store(gi_r, s.fma(pr, s.fmul(cl, inv_n), s.load_f(gi_r)))
-        s.store(gi_g, s.fma(pg, s.fmul(cl, inv_n), s.load_f(gi_g)))
-        s.store(gi_b, s.fma(pbv, s.fmul(cl, inv_n), s.load_f(gi_b)))
-        s.begin_if(restir_on)
-        var rh = _emit_hash(s, s.load_u(r_seed))
-        s.store(r_seed, rh[0])
-        emit_sota_gi_stream_candidate(
-            s, res, rh[1], wx, wy, wz, nx, ny, nz,
-            s.load_f(cs_x), s.load_f(cs_y), s.load_f(cs_z), s.load_f(cn_x), s.load_f(cn_y), s.load_f(cn_z),
-            s.fmul(pr, cl), s.fmul(pg, cl), s.fmul(pbv, cl),
-        )
-        s.end_if()
-        s.store(k_v, s.iadd(k_c, s.uint(1)))
-        s.end_loop()
-        # ReSTIR GI: temporal + spatial reuse replaces the plain per-pixel average
-        s.begin_if(restir_on)
-        var rg = emit_sota_restir_gi_reuse(
-            s, b_sc, b_hdr, res, px, py, w_u, h_u, wx, wy, wz, nx, ny, nz, gnx, gny, gnz,
-            tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr,
-            snap=sc, snap_jx=s.push_word(6), snap_jy=s.push_word(7),
-        )
-        s.store(gi_r, rg[0])
-        s.store(gi_g, rg[1])
-        s.store(gi_b, rg[2])
-        s.end_if()
-        s.end_if()
-
-    # Progressive accumulation (photo mode)
-    s.begin_if(s.ine(s.bit_and(flags, s.uint(SOTA_FLAG_ACCUMULATE)), s.uint(0)))
-    var acc_off = s.iadd(_ctrl(s, b_sc, SOTA_CTRL_ACCUM), s.imul(pix, s.uint(UInt32(SOTA_GI_ACCUM_WORDS))))
-    var n_acc = s.float_from_uint(_ctrl(s, b_sc, SOTA_CTRL_ACCUM_N))
-    var has_hist = s.fgt(n_acc, s.float(0.5))
-    var a_r = s.select_f(has_hist, s.load_float(b_sc, acc_off), s.float(0.0))
-    var a_g = s.select_f(has_hist, s.load_float(b_sc, s.iadd(acc_off, s.uint(1))), s.float(0.0))
-    var a_b = s.select_f(has_hist, s.load_float(b_sc, s.iadd(acc_off, s.uint(2))), s.float(0.0))
-    var inv_acc = s.fdiv(s.float(1.0), s.fadd(n_acc, s.float(1.0)))
-    var m_r = s.fma(s.fsub(s.load_f(gi_r), a_r), inv_acc, a_r)
-    var m_g = s.fma(s.fsub(s.load_f(gi_g), a_g), inv_acc, a_g)
-    var m_b = s.fma(s.fsub(s.load_f(gi_b), a_b), inv_acc, a_b)
-    s.store_float(b_sc, acc_off, m_r)
-    s.store_float(b_sc, s.iadd(acc_off, s.uint(1)), m_g)
-    s.store_float(b_sc, s.iadd(acc_off, s.uint(2)), m_b)
-    s.store(gi_r, m_r)
-    s.store(gi_g, m_g)
-    s.store(gi_b, m_b)
-    s.end_if()
-
-    var g_r = s.load_f(gi_r)
-    var g_g = s.load_f(gi_g)
-    var g_b = s.load_f(gi_b)
-    s.begin_if(lowres)
-    # Position relative to this frame's camera: f16 then keeps ~5e-4 of the camera distance
-    var rdx = s.fsub(wx, _ctrl_f(s, b_sc, SOTA_CTRL_CAM_X))
-    var rdy = s.fsub(wy, _ctrl_f(s, b_sc, SOTA_CTRL_CAM_X + 1))
-    var rdz = s.fsub(wz, _ctrl_f(s, b_sc, SOTA_CTRL_CAM_X + 2))
-    s.store_word(b_sc, lo, s.pack_f16x2(g_r, g_g))
-    s.store_word(b_sc, s.iadd(lo, s.uint(1)), s.pack_f16x2(g_b, rdx))
-    s.store_word(b_sc, s.iadd(lo, s.uint(2)), s.pack_f16x2(rdy, rdz))
-    s.store_word(b_sc, s.iadd(lo, s.uint(3)), emit_sota_oct_pack(s, nx, ny, nz))
-    s.begin_else()
-    _emit_sota_gi_store_hdr(s, b_sc, b_hdr, gb, pix, demod, g_r, g_g, g_b)
-    s.end_if()
-    return s.finish()
-
-
-def _emit_sota_gi_store_hdr(
-    mut s: AaaSpirvModule, b_sc: UInt32, b_hdr: UInt32, gb: UInt32, pix: UInt32, demod: UInt32, g_r: UInt32, g_g: UInt32, g_b: UInt32
-):
-    """Writes the GI of one pixel to `BIND_AAA_HDR_OUT`: demodulated for SVGF, else remodulated with
-    the crisp (direct + specular) term and the diffuse weight from the G-buffer record at `gb`."""
-    var ob = s.imul(pix, s.uint(8))
-    # Round 4: the demodulated path (SVGF on, the usual case) no longer loads the 6 remodulation words
-    s.begin_if(demod)
-    s.store_float(b_hdr, ob, g_r)
-    s.store_float(b_hdr, s.iadd(ob, s.uint(1)), g_g)
-    s.store_float(b_hdr, s.iadd(ob, s.uint(2)), g_b)
-    s.begin_else()
-    var crisp_r = s.load_float(b_sc, s.iadd(gb, s.uint(9)))
-    var crisp_g = s.load_float(b_sc, s.iadd(gb, s.uint(10)))
-    var crisp_b = s.load_float(b_sc, s.iadd(gb, s.uint(11)))
-    var dw_r = s.load_float(b_sc, s.iadd(gb, s.uint(12)))
-    var dw_g = s.load_float(b_sc, s.iadd(gb, s.uint(13)))
-    var dw_b = s.load_float(b_sc, s.iadd(gb, s.uint(14)))
-    s.store_float(b_hdr, ob, s.fma(dw_r, g_r, crisp_r))
-    s.store_float(b_hdr, s.iadd(ob, s.uint(1)), s.fma(dw_g, g_g, crisp_g))
-    s.store_float(b_hdr, s.iadd(ob, s.uint(2)), s.fma(dw_b, g_b, crisp_b))
-    s.end_if()
-
-
-# ---------------------------------------------------------------------------------------------
-# Pass 3 (round 3): depth / normal-aware upsample of the reduced-resolution resolve
-# ---------------------------------------------------------------------------------------------
-def sota_gi_upsample_shader() -> List[UInt32]:
-    """Push[0..2] as the resolve; Push[3] = scale (2 or 4), Push[4], Push[5] = this frame's sub-pixel of
-    the representative pixel in each block, Push[8] = tent radius in blocks (float, 0 = 1).
-
-    Joint-bilateral upsample (Kopf et al. 2007 "Joint Bilateral Upsampling"; depth / normal weights
-    as in the usual geometry-aware upsampling of half-res GI, e.g. the AMD GI-1.0 paper, Boisse et al.
-    2023): every full-res pixel gathers the 3x3 low-res records around its block. Each weight is a
-    tent around the block's representative pixel (plus a small floor so the whole 3x3 ring takes part)
-    x a plane-distance weight relative to the camera distance x `max(0, n . n_s)^8`. Pixels with no
-    geometrically similar record (thin features, a whole block disoccluded) fall back to the world
-    radiance cache at their own position when it is valid, else to the plain tent average.
-
-    An 8x8 workgroup first stages the `(8 / scale + 2)^2` low-res records it touches in shared memory
-    (36 at half res), so each record is read from memory once per workgroup instead of 9x per pixel.
-    Round 4: the records are 4-word f16 (`SOTA_GI_LOWRES_WORDS`, half the round-3 traffic) and are
-    unpacked once while staging, so the 9 taps per pixel read plain floats (normal included)."""
-    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
-    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
-    var b_sc = s.buffer(BIND_AAA_SURFCACHE)
-    comptime TILE_MAX = 36  # (8 / 2 + 2)^2
-    comptime REC = 10  # r, g, b, x, y, z (relative to the camera), nx, ny, nz, valid (1 / 0)
-    var lds = s.workgroup_array_f32(TILE_MAX * REC)
-    var px = s.invocation_axis(0)
-    var py = s.invocation_axis(1)
-    var w_u = s.push_word(0)
-    var h_u = s.push_word(1)
-    var demod = s.ine(s.push_word(2), s.uint(0))
-    var sc = s.umax(s.push_word(3), s.uint(2))
-    var jx = s.push_word(4)
-    var jy = s.push_word(5)
-    var mode = _ctrl(s, b_sc, SOTA_CTRL_MODE)
-    var flags = _ctrl(s, b_sc, SOTA_CTRL_FLAGS)
-    var frame = _ctrl(s, b_sc, SOTA_CTRL_FRAME)
-    var stamp_want = s.iadd(frame, s.uint(1))
-    var lw = s.udiv(s.iadd(w_u, s.isub(sc, s.uint(1))), sc)
-    var lh = s.udiv(s.iadd(h_u, s.isub(sc, s.uint(1))), sc)
-    var lo_base = _ctrl(s, b_sc, SOTA_CTRL_LOWRES)
-
-    # Stage the tile: blocks [wgb - 1, wgb + 8 / sc] in x and y, clamped to the low-res grid
-    var tile_w = s.iadd(s.udiv(s.uint(8), sc), s.uint(2))
-    var tile_n = s.imul(tile_w, tile_w)
-    var wgbx = s.udiv(s.imul(s.workgroup_axis(0), s.uint(8)), sc)
-    var wgby = s.udiv(s.imul(s.workgroup_axis(1), s.uint(8)), sc)
-    var li = s.iadd(s.local_axis(0), s.imul(s.local_axis(1), s.uint(8)))
-    s.begin_if(s.ult(li, tile_n))
-    var tbx = s.umin(s.isub(s.umax(s.iadd(wgbx, s.umod(li, tile_w)), s.uint(1)), s.uint(1)), s.isub(lw, s.uint(1)))
-    var tby = s.umin(s.isub(s.umax(s.iadd(wgby, s.udiv(li, tile_w)), s.uint(1)), s.uint(1)), s.isub(lh, s.uint(1)))
-    var lo = s.iadd(lo_base, s.imul(s.iadd(s.imul(tby, lw), tbx), s.uint(UInt32(SOTA_GI_LOWRES_WORDS))))
-    var w0 = s.unpack_f16x2(s.load_word(b_sc, lo))
-    var w1 = s.unpack_f16x2(s.load_word(b_sc, s.iadd(lo, s.uint(1))))
-    var w2 = s.unpack_f16x2(s.load_word(b_sc, s.iadd(lo, s.uint(2))))
-    var nw = s.load_word(b_sc, s.iadd(lo, s.uint(3)))
-    var sn = emit_sota_oct_unpack(s, nw)
-    var valid_t = s.ine(nw, s.uint(0))
-    var vals = [w0[0], w0[1], w1[0], w1[1], w2[0], w2[1], sn[0], sn[1], sn[2], s.select_f(valid_t, s.float(1.0), s.float(0.0))]
-    var lb = s.imul(li, s.uint(UInt32(REC)))
-    for k in range(REC):
-        s.store_workgroup_f32(lds[0], lds[1], s.iadd(lb, s.uint(UInt32(k))), vals[k])
-    s.end_if()
-    s.workgroup_barrier()
-
-    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
-    var pix = s.iadd(s.imul(py, w_u), px)
-    var gb = s.iadd(_ctrl(s, b_sc, SOTA_CTRL_GBUF), s.imul(pix, s.uint(UInt32(SOTA_GI_GBUF_WORDS))))
-    s.return_if(s.ine(s.load_word(b_sc, s.iadd(gb, s.uint(15))), stamp_want))
-    s.return_if(s.ieq(mode, s.uint(0)))
-    var wx = s.load_float(b_sc, gb)
-    var wy = s.load_float(b_sc, s.iadd(gb, s.uint(1)))
-    var wz = s.load_float(b_sc, s.iadd(gb, s.uint(2)))
-    var nx = s.load_float(b_sc, s.iadd(gb, s.uint(3)))
-    var ny = s.load_float(b_sc, s.iadd(gb, s.uint(4)))
-    var nz = s.load_float(b_sc, s.iadd(gb, s.uint(5)))
-    # Camera-relative position (the records store theirs relative to the same camera)
-    var cdx = s.fsub(wx, _ctrl_f(s, b_sc, SOTA_CTRL_CAM_X))
-    var cdy = s.fsub(wy, _ctrl_f(s, b_sc, SOTA_CTRL_CAM_X + 1))
-    var cdz = s.fsub(wz, _ctrl_f(s, b_sc, SOTA_CTRL_CAM_X + 2))
-    var cam_d = s.fsqrt(s.nmax(s.float(1e-8), emit_vec3_dot(s, cdx, cdy, cdz, cdx, cdy, cdz)))
-    var inv_plane = s.fdiv(s.float(1.0), s.fmul(cam_d, s.float(0.01)))
-
-    var tent_k = s.push_float(8)
-    var tent_r = s.fmul(s.float_from_uint(sc), s.select_f(s.fgt(tent_k, s.float(0.0)), tent_k, s.float(1.0)))
-    var inv_sc = s.fdiv(s.float(1.0), tent_r)
-    var fpx = s.float_from_uint(px)
-    var fpy = s.float_from_uint(py)
-    var cbx = s.udiv(px, sc)
-    var cby = s.udiv(py, sc)
-    # Tile coordinate of block (cbx + ox - 1) is (cbx - wgb + ox)
-    var tx0 = s.isub(cbx, wgbx)
-    var ty0 = s.isub(cby, wgby)
-    var acc_r = s.fvar(s.float(0.0))
-    var acc_g = s.fvar(s.float(0.0))
-    var acc_b = s.fvar(s.float(0.0))
-    var acc_w = s.fvar(s.float(0.0))
-    var tnt_r = s.fvar(s.float(0.0))
-    var tnt_g = s.fvar(s.float(0.0))
-    var tnt_b = s.fvar(s.float(0.0))
-    var tnt_w = s.fvar(s.float(0.0))
-    for oy in range(3):
-        for ox in range(3):
-            var tx = s.iadd(tx0, s.uint(UInt32(ox)))
-            var ty = s.iadd(ty0, s.uint(UInt32(oy)))
-            var tb = s.imul(s.iadd(s.imul(ty, tile_w), tx), s.uint(UInt32(REC)))
-            var valid = s.fgt(s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(9))), s.float(0.5))
-            s.begin_if(valid)
-            var r = s.load_workgroup_f32(lds[0], lds[1], tb)
-            var g = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(1)))
-            var b = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(2)))
-            var sx = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(3)))
-            var sy = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(4)))
-            var sz = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(5)))
-            var snx = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(6)))
-            var sny = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(7)))
-            var snz = s.load_workgroup_f32(lds[0], lds[1], s.iadd(tb, s.uint(8)))
-            # Tent around the representative pixel of that (clamped) block
-            var bxi = s.umin(s.isub(s.umax(s.iadd(cbx, s.uint(UInt32(ox))), s.uint(1)), s.uint(1)), s.isub(lw, s.uint(1)))
-            var byi = s.umin(s.isub(s.umax(s.iadd(cby, s.uint(UInt32(oy))), s.uint(1)), s.uint(1)), s.isub(lh, s.uint(1)))
-            var rpx = s.float_from_uint(s.iadd(s.imul(bxi, sc), jx))
-            var rpy = s.float_from_uint(s.iadd(s.imul(byi, sc), jy))
-            var tx_w = s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(s.fabs(s.fsub(fpx, rpx)), inv_sc)))
-            var ty_w = s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(s.fabs(s.fsub(fpy, rpy)), inv_sc)))
-            var tent = s.fadd(s.fmul(tx_w, ty_w), s.float(0.02))
-            var plane = s.fmul(s.fabs(emit_vec3_dot(s, nx, ny, nz, s.fsub(sx, cdx), s.fsub(sy, cdy), s.fsub(sz, cdz))), inv_plane)
-            var w_p = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.fmul(plane, plane)))
-            var nd = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, snx, sny, snz))
-            var nd2 = s.fmul(nd, nd)
-            var nd4 = s.fmul(nd2, nd2)
-            var w_g = s.fmul(tent, s.fmul(w_p, s.fmul(nd4, nd4)))
-            s.store(acc_r, s.fma(w_g, r, s.load_f(acc_r)))
-            s.store(acc_g, s.fma(w_g, g, s.load_f(acc_g)))
-            s.store(acc_b, s.fma(w_g, b, s.load_f(acc_b)))
-            s.store(acc_w, s.fadd(s.load_f(acc_w), w_g))
-            s.store(tnt_r, s.fma(tent, r, s.load_f(tnt_r)))
-            s.store(tnt_g, s.fma(tent, g, s.load_f(tnt_g)))
-            s.store(tnt_b, s.fma(tent, b, s.load_f(tnt_b)))
-            s.store(tnt_w, s.fadd(s.load_f(tnt_w), tent))
-            s.end_if()
-    var aw = s.load_f(acc_w)
-    var ok = s.fgt(aw, s.float(1e-3))
-    var inv_aw = s.fdiv(s.float(1.0), s.nmax(aw, s.float(1e-8)))
-    var inv_tw = s.fdiv(s.float(1.0), s.nmax(s.load_f(tnt_w), s.float(1e-8)))
-    var o_r = s.fvar(s.select_f(ok, s.fmul(s.load_f(acc_r), inv_aw), s.fmul(s.load_f(tnt_r), inv_tw)))
-    var o_g = s.fvar(s.select_f(ok, s.fmul(s.load_f(acc_g), inv_aw), s.fmul(s.load_f(tnt_g), inv_tw)))
-    var o_b = s.fvar(s.select_f(ok, s.fmul(s.load_f(acc_b), inv_aw), s.fmul(s.load_f(tnt_b), inv_tw)))
-    var wrc_on = s.ine(s.bit_and(flags, s.uint(SOTA_FLAG_WRC_VALID)), s.uint(0))
-    s.begin_if(s.logical_and(s.logical_not(ok), wrc_on))
-    var wi = emit_sota_wrc_irradiance(s, b_sc, _ctrl(s, b_sc, SOTA_CTRL_CUR_BANK), wx, wy, wz, nx, ny, nz)
-    s.store(o_r, wi[0])
-    s.store(o_g, wi[1])
-    s.store(o_b, wi[2])
-    s.end_if()
-    _emit_sota_gi_store_hdr(s, b_sc, b_hdr, gb, pix, demod, s.load_f(o_r), s.load_f(o_g), s.load_f(o_b))
-    return s.finish()
+def sota_gi_probe_update_shader(enable_ray_query: Bool = True) -> List[UInt32]:
+    """Alias for `sota_wrc_update_shader` (live DDGI World Radiance Cache probe update)."""
+    return sota_wrc_update_shader(enable_ray_query)
 
 
 # ---------------------------------------------------------------------------------------------

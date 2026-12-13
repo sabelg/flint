@@ -390,6 +390,17 @@ struct RgResourceAccess(Copyable, Movable):
         self.write_version = write_version
 
 
+comptime RgPassFn = def(Int, Int, Int, Int) thin -> Bool
+
+
+def _rg_noop_pass(ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int) -> Bool:
+    _ = ctx_addr
+    _ = pass_id
+    _ = cmd_slot
+    _ = batch_idx
+    return False
+
+
 struct RgPassNode(Copyable, Movable):
     var name: String
     var queue_kind: Int
@@ -399,6 +410,8 @@ struct RgPassNode(Copyable, Movable):
     var culled: Bool
     var topo_rank: Int
     var merged_group_id: Int
+    var callback: RgPassFn
+    var has_callback: Bool
 
     def __init__(
         out self,
@@ -406,6 +419,8 @@ struct RgPassNode(Copyable, Movable):
         queue_kind: Int = RG_QUEUE_GRAPHICS,
         side_effect: Bool = False,
         can_merge_dynamic_rendering: Bool = False,
+        callback: RgPassFn = _rg_noop_pass,
+        has_callback: Bool = False,
     ):
         self.name = name
         self.queue_kind = queue_kind
@@ -415,6 +430,8 @@ struct RgPassNode(Copyable, Movable):
         self.culled = False
         self.topo_rank = -1
         self.merged_group_id = -1
+        self.callback = callback
+        self.has_callback = has_callback
 
 
 struct RgBarrierRecord(Copyable, Movable):
@@ -544,6 +561,9 @@ struct AaaRenderGraph(Movable):
     var batched_barrier_calls_last_frame: Int
     var aliasing_barriers_compiled: Int
     var passes_executed_last_frame: Int
+    var last_executed_batches: Int
+    var last_overlap_batches_submitted: Int
+    var last_callbacks_invoked: Int
     var compiled_pass_order: List[Int]
     var ssa_edges: List[RgSsaEdge]
     var merge_groups: List[RgDynamicRenderingMergeGroup]
@@ -571,6 +591,9 @@ struct AaaRenderGraph(Movable):
         self.batched_barrier_calls_last_frame = 0
         self.aliasing_barriers_compiled = 0
         self.passes_executed_last_frame = 0
+        self.last_executed_batches = 0
+        self.last_overlap_batches_submitted = 0
+        self.last_callbacks_invoked = 0
         self.compiled_pass_order = List[Int]()
         self.ssa_edges = List[RgSsaEdge]()
         self.merge_groups = List[RgDynamicRenderingMergeGroup]()
@@ -581,6 +604,9 @@ struct AaaRenderGraph(Movable):
         self.buffer_barriers_emitted_last_frame = 0
         self.batched_barrier_calls_last_frame = 0
         self.passes_executed_last_frame = 0
+        self.last_executed_batches = 0
+        self.last_overlap_batches_submitted = 0
+        self.last_callbacks_invoked = 0
 
     def add_resource(
         mut self,
@@ -673,12 +699,63 @@ struct AaaRenderGraph(Movable):
         """Schedule a MAX GPU Tensor-Core compute pass (`RG_QUEUE_MAX_COMPUTE`) synchronized via `SharedGpuTimeline`."""
         return self.add_pass(name, accesses, RG_QUEUE_MAX_COMPUTE)
 
+    def find_pass_id(self, pass_name: String) -> Int:
+        for i in range(len(self.passes)):
+            if self.passes[i].name == pass_name:
+                return i
+        return -1
+
+    def register_pass_callback_by_id(mut self, pass_id: Int, cb: RgPassFn) -> Bool:
+        if pass_id < 0 or pass_id >= len(self.passes):
+            return False
+        self.passes[pass_id].callback = cb
+        self.passes[pass_id].has_callback = True
+        return True
+
+    def register_pass_callback(mut self, pass_name: String, cb: RgPassFn) -> Bool:
+        var pid = self.find_pass_id(pass_name)
+        return self.register_pass_callback_by_id(pid, cb)
+
+    def invoke_pass(mut self, pass_id: Int, ctx_addr: Int, cmd_slot: Int, batch_idx: Int) -> Bool:
+        """Invokes the registered `RgPassFn` callback for `pass_id` if live and registered."""
+        if pass_id < 0 or pass_id >= len(self.passes):
+            return False
+        if self.passes[pass_id].culled or not self.passes[pass_id].has_callback:
+            return False
+        var fn_ptr = self.passes[pass_id].callback
+        var ran = fn_ptr(ctx_addr, pass_id, cmd_slot, batch_idx)
+        self.last_callbacks_invoked += 1
+        self.passes_executed_last_frame += 1
+        return ran
+
+    def execute_compiled_batches(mut self, ctx_addr: Int, cmd_slot: Int = 0) -> Int:
+        """Iterates `self.command_batches` and `self.compiled_pass_order`, invoking registered `RgPassFn` callbacks."""
+        var executed = 0
+        for bi in range(len(self.command_batches)):
+            var first_p = self.command_batches[bi].first_pass
+            var last_p = self.command_batches[bi].last_pass
+            var is_ov = self.command_batches[bi].overlap_capable
+            for r_i in range(first_p, last_p + 1):
+                if r_i >= 0 and r_i < len(self.compiled_pass_order):
+                    var pid = self.compiled_pass_order[r_i]
+                    if self.invoke_pass(pid, ctx_addr, cmd_slot, bi):
+                        executed += 1
+            self.last_executed_batches += 1
+            if is_ov:
+                self.last_overlap_batches_submitted += 1
+        return executed
+
     def has_max_compute_handoff(self, pass_index: Int) -> Bool:
         """Returns True if `pass_index` requires a cross-API Vulkan <-> MAX GPU `SharedGpuTimeline` handoff."""
         for b in self.barriers:
             if b.pass_index == pass_index and b.cross_queue_handoff:
                 return True
         return False
+
+    def ssa_current_version(self, rid: Int) -> ResourceVersion:
+        if rid < 0 or rid >= len(self.resources):
+            return ResourceVersion(rid, 0)
+        return ResourceVersion(rid, self.resources[rid].current_version)
 
     def add_opt_in_neural_lighting_passes(
         mut self,
@@ -694,7 +771,8 @@ struct AaaRenderGraph(Movable):
         restir_di_rid: Int,
         restir_gi_rid: Int,
     ) -> Tuple[Int, Int, Int]:
-        """Register opt-in Spatio-Temporal ReSTIR DI/GI & MAX GPU TC-NRC passes into `AaaRenderGraph`.
+        """Register opt-in Spatio-Temporal ReSTIR DI/GI & MAX GPU TC-NRC passes into `AaaRenderGraph`
+        using explicit SSA `ResourceVersion` reads/writes so `compile(cull_dead_passes=True)` preserves them.
 
         Strictly no-op (returns `(-1, -1, -1)`) when all three opt-in flags are False so baseline
         golden renders incur zero extra passes or barriers.
@@ -704,38 +782,50 @@ struct AaaRenderGraph(Movable):
         var p_nrc = -1
         if enable_restir_di and restir_di_rid >= 0 and clusters_rid >= 0:
             var acc_di = List[RgResourceAccess]()
-            acc_di.append(RgResourceAccess(clusters_rid, RG_USAGE_COMPUTE_READ))
-            acc_di.append(RgResourceAccess(restir_di_rid, RG_USAGE_COMPUTE_WRITE))
+            acc_di.append(self.ssa_read(self.ssa_current_version(clusters_rid), RG_USAGE_COMPUTE_READ))
+            var w_di = self.ssa_write(restir_di_rid, RG_USAGE_COMPUTE_WRITE)
+            acc_di.append(w_di[0].copy())
             if hdr_rid >= 0:
-                acc_di.append(RgResourceAccess(hdr_rid, RG_USAGE_COMPUTE_WRITE))
-            p_di = self.add_pass("ReSTIR_DI_SpatioTemporal", acc_di, RG_QUEUE_GRAPHICS)
+                var w_h = self.ssa_write(hdr_rid, RG_USAGE_COMPUTE_WRITE)
+                acc_di.append(w_h[0].copy())
+            p_di = self.add_pass_ssa("ReSTIR_DI_SpatioTemporal", acc_di, RG_QUEUE_GRAPHICS)
 
         if (enable_restir_gi or enable_neural_nrc) and nrc_queries_rid >= 0:
             var acc_gen = List[RgResourceAccess]()
             if surfcache_rid >= 0:
-                acc_gen.append(RgResourceAccess(surfcache_rid, RG_USAGE_COMPUTE_READ))
-            acc_gen.append(RgResourceAccess(nrc_queries_rid, RG_USAGE_COMPUTE_WRITE))
+                acc_gen.append(self.ssa_read(self.ssa_current_version(surfcache_rid), RG_USAGE_COMPUTE_READ))
+            if hdr_rid >= 0:
+                acc_gen.append(self.ssa_read(self.ssa_current_version(hdr_rid), RG_USAGE_COMPUTE_READ))
+            var w_nq = self.ssa_write(nrc_queries_rid, RG_USAGE_COMPUTE_WRITE)
+            acc_gen.append(w_nq[0].copy())
             if nrc_train_rid >= 0:
-                acc_gen.append(RgResourceAccess(nrc_train_rid, RG_USAGE_COMPUTE_WRITE))
+                var w_nt = self.ssa_write(nrc_train_rid, RG_USAGE_COMPUTE_WRITE)
+                acc_gen.append(w_nt[0].copy())
             if restir_gi_rid >= 0:
-                acc_gen.append(RgResourceAccess(restir_gi_rid, RG_USAGE_COMPUTE_WRITE))
-            p_gi = self.add_pass("ReSTIR_GI_And_NRC_Export", acc_gen, RG_QUEUE_GRAPHICS)
+                var w_rgi = self.ssa_write(restir_gi_rid, RG_USAGE_COMPUTE_WRITE)
+                acc_gen.append(w_rgi[0].copy())
+            p_gi = self.add_pass_ssa("ReSTIR_GI_And_NRC_Export", acc_gen, RG_QUEUE_GRAPHICS)
 
         if enable_neural_nrc and nrc_queries_rid >= 0 and nrc_radiance_rid >= 0:
             var acc_max = List[RgResourceAccess]()
-            acc_max.append(RgResourceAccess(nrc_queries_rid, RG_USAGE_MAX_READ))
+            acc_max.append(self.ssa_read(self.ssa_current_version(nrc_queries_rid), RG_USAGE_MAX_READ))
             if nrc_train_rid >= 0:
-                acc_max.append(RgResourceAccess(nrc_train_rid, RG_USAGE_MAX_READ))
-            acc_max.append(RgResourceAccess(nrc_radiance_rid, RG_USAGE_MAX_WRITE))
+                acc_max.append(self.ssa_read(self.ssa_current_version(nrc_train_rid), RG_USAGE_MAX_READ))
+            var w_nr = self.ssa_write(nrc_radiance_rid, RG_USAGE_MAX_WRITE)
+            acc_max.append(w_nr[0].copy())
             p_nrc = self.add_max_compute_pass("MAX_TC_NRC_OnlineTrainAndInfer", acc_max)
 
-            if hdr_rid >= 0:
-                var acc_merge = List[RgResourceAccess]()
-                acc_merge.append(RgResourceAccess(nrc_radiance_rid, RG_USAGE_COMPUTE_READ))
-                if restir_gi_rid >= 0:
-                    acc_merge.append(RgResourceAccess(restir_gi_rid, RG_USAGE_COMPUTE_WRITE))
-                acc_merge.append(RgResourceAccess(hdr_rid, RG_USAGE_COMPUTE_WRITE))
-                _ = self.add_pass("ReSTIR_GI_NRC_Merge", acc_merge, RG_QUEUE_GRAPHICS)
+        if (enable_restir_gi or enable_neural_nrc) and hdr_rid >= 0:
+            var acc_merge = List[RgResourceAccess]()
+            if enable_neural_nrc and nrc_radiance_rid >= 0:
+                acc_merge.append(self.ssa_read(self.ssa_current_version(nrc_radiance_rid), RG_USAGE_COMPUTE_READ))
+            if restir_gi_rid >= 0:
+                acc_merge.append(self.ssa_read(self.ssa_current_version(restir_gi_rid), RG_USAGE_COMPUTE_READ))
+                var w_rgm = self.ssa_write(restir_gi_rid, RG_USAGE_COMPUTE_WRITE)
+                acc_merge.append(w_rgm[0].copy())
+            var w_hm = self.ssa_write(hdr_rid, RG_USAGE_COMPUTE_WRITE)
+            acc_merge.append(w_hm[0].copy())
+            _ = self.add_pass_ssa("ReSTIR_GI_NRC_Merge", acc_merge, RG_QUEUE_GRAPHICS)
 
         return (p_di, p_gi, p_nrc)
 

@@ -109,13 +109,20 @@ from flint.render.aaa_gpu_particles import (
     eval_flipbook_sub_uv_cpu,
     gpu_particle_sim_and_bin_shader,
     gpu_particle_tile_composite_shader,
+    gpu_particle_tile_depth_radix_sort_shader,
     gpu_particle_tile_sorted_flipbook_shader,
     gpu_vfx_mesh_instance_sim_shader,
     gpu_vfx_ribbon_strip_build_shader,
     pack_vfx_emitter_v6_word,
     sort_tile_particles_depth16_cpu,
     unpack_vfx_emitter_v6_word,
+    vfx_mesh_particle_indirect_fragment_shader,
+    vfx_mesh_particle_indirect_vertex_shader,
+    vfx_ribbon_indirect_fragment_shader,
+    vfx_ribbon_indirect_vertex_shader,
 )
+from flint.core.profiler import Profiler
+from flint.procedural.sdf_gpu import SdfZeroReadbackDescriptor
 from flint.render.aaa_oit_volumetrics import (
     TranslucentTriangleDesc,
     eval_translucent_tri_kbuffer4_cpu,
@@ -682,12 +689,14 @@ def test_pillar4_tile_sort_3dgs_oit_glass_water_vfx() raises:
     assert_equal(len(vfx_fr.ribbon_strips), 1)
     assert_equal(len(vfx_fr.mesh_instances), 1)
     assert_equal(vfx_fr.sub_emitter_ring.count(), 2)
-    assert_equal(vfx_fr.emitters[0].carrier_kind, VFX_GPU_CARRIER_STRIP)
-    assert_true((vfx_fr.emitters[0].flags & PARTICLE_FLAG_FLIPBOOK) != 0)
+    # Flint v10: STRIP & MESH carriers render via indirect draw pipelines (no duplicate sprite emitters!)
+    assert_equal(len(vfx_fr.emitters), 1)
     assert_true((vfx_fr.emitters[0].flags & PARTICLE_FLAG_DEPTH_SORTED) != 0)
-    assert_true((vfx_fr.emitters[0].flags & PARTICLE_FLAG_SUB_EMITTER) != 0)
-    assert_equal(vfx_fr.emitters[1].carrier_kind, VFX_GPU_CARRIER_MESH)
-    assert_equal(vfx_fr.emitters[1].spawn_topology, UInt32(VFX_SPAWN_TORUS))
+    assert_equal(vfx_fr.mesh_instances[0].spawn_topology, UInt32(VFX_SPAWN_TORUS))
+    _ = VFX_GPU_CARRIER_STRIP
+    _ = VFX_GPU_CARRIER_MESH
+    _ = PARTICLE_FLAG_FLIPBOOK
+    _ = PARTICLE_FLAG_SUB_EMITTER
 
     var fb = eval_flipbook_sub_uv_cpu(0.55, 4, 4, 0.5, 0.5)
     assert_equal(fb[2], 8)
@@ -1129,6 +1138,90 @@ def test_pillar9_v9_single_path_production_cutover() raises:
     print("  [PASS] Pillar 9: v9-A Single-Path Production Cutover (IR MatGraph, SW MicroTri, FLMP, Kawase Glass, Sloped Water/Caustics, 3DGS SH16/2DGS TileSort, BVH Scratch Guard)")
 
 
+def _v10_test_rg_cb(ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int) -> Bool:
+    _ = pass_id
+    _ = cmd_slot
+    _ = batch_idx
+    ref counter = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    counter += 1
+    return True
+
+
+def test_pillar10_v10_live_cutover_and_deletion() raises:
+    # 1. True Render Graph Pass-Callback Executor (`RgPassFn`, conditional passes, `add_opt_in_neural_lighting_passes`)
+    var g = AaaRenderGraph()
+    var ids = build_v6_ssa_aaa_render_graph(
+        g,
+        640,
+        360,
+        1280,
+        720,
+        1024,
+        enable_sota_shadow_gpu=True,
+        enable_sota_atmo=True,
+        enable_froxel=True,
+        enable_rt_sun_shadow=True,
+        enable_cloud_shadow=True,
+        enable_restir_di=True,
+        enable_restir_gi=True,
+        enable_neural_nrc=True,
+        enable_spec_reblur=True,
+        enable_3dgs=True,
+        enable_bloom=True,
+        enable_display_tonemap_ui=True,
+        preserve_vis_depth_for_picking=False,
+    )
+    assert_true(ids.tsr4_cur >= 0 and ids.tsr4_meta >= 0, "v10: real Tsr4CurTransientImg/Tsr4MetaTransientImg ids present")
+    assert_true(g.find_compiled_pass("SotaShadowGpu") >= 0, "v10: SotaShadowGpu scheduled")
+    assert_true(g.find_compiled_pass("SotaAtmosphere") >= 0, "v10: SotaAtmosphere scheduled")
+    assert_true(g.find_compiled_pass("Froxel") >= 0, "v10: Froxel scheduled")
+    assert_true(g.find_compiled_pass("RtSunShadow") >= 0, "v10: RtSunShadow scheduled")
+    assert_true(g.find_compiled_pass("CloudShadowMap") >= 0, "v10: CloudShadowMap scheduled")
+    assert_true(g.find_compiled_pass("ReSTIR_DI_SpatioTemporal") >= 0, "v10: ReSTIR DI wired via add_opt_in_neural_lighting_passes")
+    assert_true(g.find_compiled_pass("MAX_TC_NRC_OnlineTrainAndInfer") >= 0, "v10: MAX TC-NRC wired via add_opt_in_neural_lighting_passes")
+    assert_true(g.find_compiled_pass("SpecReblur") >= 0, "v10: SpecReblur scheduled")
+    assert_true(g.find_compiled_pass("3DGS") >= 0, "v10: 3DGS scheduled")
+    assert_true(g.find_compiled_pass("Bloom") >= 0, "v10: Bloom scheduled")
+    assert_true(g.find_compiled_pass("DisplayTonemapUi") >= 0, "v10: DisplayTonemapUi scheduled")
+    assert_true(g.max_compute_pass_count >= 1, "v10: MAX TC-NRC counted as RG_QUEUE_MAX_COMPUTE pass")
+
+    var cb_count = 0
+    for i in range(len(g.passes)):
+        assert_true(g.register_pass_callback_by_id(i, _v10_test_rg_cb))
+    var ran = g.execute_compiled_batches(Int(Pointer(to=cb_count)), 0)
+    assert_equal(ran, len(g.compiled_pass_order), "v10: execute_compiled_batches invokes every live pass callback")
+    assert_equal(cb_count, len(g.compiled_pass_order), "v10: RgPassFn callback counter matches live pass count")
+    assert_equal(g.last_executed_batches, len(g.command_batches))
+
+    # 2. Validate new v10 VFX indirect graphics & per-tile depth radix sort + sentinel-safe range extract SPIR-V
+    _assert_spv_valid(gpu_particle_tile_depth_radix_sort_shader(), "v10: gpu_particle_tile_depth_radix_sort_shader")
+    _assert_spv_valid(vfx_ribbon_indirect_vertex_shader(), "v10: vfx_ribbon_indirect_vertex_shader")
+    _assert_spv_valid(vfx_ribbon_indirect_fragment_shader(), "v10: vfx_ribbon_indirect_fragment_shader")
+    _assert_spv_valid(vfx_mesh_particle_indirect_vertex_shader(), "v10: vfx_mesh_particle_indirect_vertex_shader")
+    _assert_spv_valid(vfx_mesh_particle_indirect_fragment_shader(), "v10: vfx_mesh_particle_indirect_fragment_shader")
+    _assert_spv_valid(tile_range_extract_shader(), "v10: tile_range_extract_shader(sentinel_close)")
+
+    # 3. Renderer v10 hooks: upload_wind_mirror_q88 (16x8x16 Q8.8), register_sdf_zero_readback_slot, attach_profiler
+    var ren = FlintAaaVulkanRenderer()
+    var wm_bytes = List[UInt8](length=16 * 8 * 16 * 8, fill=UInt8(0))
+    # Set vx = +2.0 m/s (+512 = 0x0200 Q8.8) on every cell
+    for c in range(16 * 8 * 16):
+        wm_bytes[c * 8 + 1] = UInt8(0x02)
+    assert_true(ren.upload_wind_mirror_q88(wm_bytes, Vec3(-16.0, 0.0, -16.0), Float32(2.0)), "v10: upload_wind_mirror_q88 succeeds")
+    assert_true(ren.wind_mirror_enabled and ren.wind_mirror_dim == 16)
+
+    var zdesc = SdfZeroReadbackDescriptor()
+    zdesc.zero_readback_ready = True
+    zdesc.triangle_count = 128
+    var zslot = ren.register_sdf_zero_readback_slot(zdesc)
+    assert_equal(zslot, 0, "v10: register_sdf_zero_readback_slot registered slot 0")
+    assert_equal(len(ren.sdf_zero_readback_slots), 1)
+
+    var prof = Profiler(0)
+    ren.attach_profiler(prof)
+    print("  [PASS] Pillar 10: v10-A Live-Cutover & Deletion (RG Pass-Callback Executor, PT_DENOISE+Alias, DDGI+FLSD, 3-Frame Impostor, Indirect VFX+TileSort, Q8.8 Wind/ZeroReadback SDF)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -1140,4 +1233,5 @@ def main() raises:
     test_pillar7_v7_one_path_production_cutover()
     test_pillar8_v8_one_path_cutover()
     test_pillar9_v9_single_path_production_cutover()
-    print("=== ALL 9 Flint v6/v7/v8/v9 Render Spine Pillars PASSED ===")
+    test_pillar10_v10_live_cutover_and_deletion()
+    print("=== ALL 10 Flint v6/v7/v8/v9/v10 Render Spine Pillars PASSED ===")

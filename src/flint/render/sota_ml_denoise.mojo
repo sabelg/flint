@@ -95,6 +95,7 @@ comptime SOTA_ML_TILE_H: Int = 16
 comptime SOTA_ML_GI_MODES_DEFAULT: Int = (1 << 0) | (1 << 2) | (1 << 3)
 comptime SOTA_ML_MODE_LEARNED: Int = 0
 comptime SOTA_ML_MODE_ANALYTIC: Int = 1  # SVGF weights inside this path (ablation, and GPU tests without weights)
+comptime SOTA_ML_MODE_PT_DENOISE: Int = 2  # Dedicated Path-Tracer spatial denoise: bypass vel reprojection, ingest Welford variance, skip albedo remodulation
 comptime SOTA_ML_ANALYTIC_LEVELS: Int = 4
 comptime SOTA_ML_SCRATCH_WORDS_PER_PIXEL: Int = 12  # A, B, C (2 each) + G (3) + capture D (3)
 comptime SOTA_ML_POST_BASE: Int = 1024  # `BIND_AAA_POST_SCRATCH[1024 + 8 * pix]`: crisp rgb, albedo rgb, velocity
@@ -353,8 +354,11 @@ def _temporal_eval(
     hist_in: GpuU32,
     reset: GpuBool,
     max_len: GpuF32,
+    pt_denoise: GpuBool,
 ) -> _TemporalOut:
-    """Reprojects and accumulates one pixel (no stores)."""
+    """Reprojects and accumulates one pixel (no stores).
+    When `pt_denoise` is True (path-tracer output): bypasses `vel_u/vel_v` reprojection,
+    ingests Welford `sample_var` directly from `b_hdr[+4]`, and sets `len = max(1, max_len)`."""
     var pix = py * w_u + px
     var c_base = b_hdr.base_word(pix)
     var cur_rgb = b_hdr.load_vec3(c_base)
@@ -366,6 +370,18 @@ def _temporal_eval(
     var luma_w = dsl.vec3_const(0.2126, 0.7152, 0.0722)
     var cur_l = dot(cur_rgb, luma_w)
 
+    var r_rgb = dsl.var_vec3(cur_rgb)
+    var r_m1 = dsl.var_f32(cur_l)
+    var r_m2 = dsl.var_f32(cur_l * cur_l)
+    var r_len = dsl.var_f32_const(1.0)
+    var r_var = dsl.var_f32_const(0.0)
+
+    dsl.if_then(pt_denoise)
+    # Path-tracer PT_DENOISE mode: `vel_u` holds online Welford sample variance `M2 / (n - 1)`,
+    # `max_len` holds accumulated sample count `n` (>= 1.0); skip motion-vector reprojection completely!
+    r_len.set(max_f(max_len, 1.0))
+    r_var.set(max_f(vel_u, 0.0))
+    dsl.else_branch()
     var fw = w_u.to_f32()
     var fh = h_u.to_f32()
     var prev_u = (px.to_f32() + dsl.f32(0.5)) / fw - vel_u
@@ -386,10 +402,6 @@ def _temporal_eval(
     var ok = in_bounds & dz_ok & abs_f(cur_nx - prev_nx).lt(0.25) & cur_z.lt(1e5) & prev_len.ge(1.0)
     # --- end sota:gi hook ---
 
-    var r_rgb = dsl.var_vec3(cur_rgb)
-    var r_m1 = dsl.var_f32(cur_l)
-    var r_m2 = dsl.var_f32(cur_l * cur_l)
-    var r_len = dsl.var_f32_const(1.0)
     dsl.if_then(ok)
     var nl = min_f(prev_len + dsl.f32(1.0), max_len)
     var al = dsl.f32(1.0) / nl
@@ -399,13 +411,13 @@ def _temporal_eval(
     r_m2.set(cur_l * cur_l * al + prev_m2 * om)
     r_len.set(nl)
     dsl.end_if()
-    var f_rgb = r_rgb.get()
-    var f_m1 = r_m1.get()
-    var f_m2 = r_m2.get()
-    var f_len = r_len.get()
-    var raw_var = max_f(f_m2 - f_m1 * f_m1, 0.0)
-    var var_l = select_f(f_len.lt(4.0), raw_var * (dsl.f32(4.0) / f_len), raw_var)
-    return _TemporalOut(f_rgb, f_len, f_m1, f_m2, var_l, cur_z, cur_nx, cur_ny)
+    var f_m1_t = r_m1.get()
+    var f_m2_t = r_m2.get()
+    var f_len_t = r_len.get()
+    var raw_var = max_f(f_m2_t - f_m1_t * f_m1_t, 0.0)
+    r_var.set(select_f(f_len_t.lt(4.0), raw_var * (dsl.f32(4.0) / f_len_t), raw_var))
+    dsl.end_if()
+    return _TemporalOut(r_rgb.get(), r_len.get(), r_m1.get(), r_m2.get(), r_var.get(), cur_z, cur_nx, cur_ny)
 
 
 def _temporal_store(mut dsl: ShaderDsl, b_hist: BufferRef[1], pix: GpuU32, hist_out: GpuU32, g_off: GpuU32, t: _TemporalOut):
@@ -431,7 +443,7 @@ def _store_a(mut dsl: ShaderDsl, b_hist: BufferRef[1], pix: GpuU32, a_off: GpuU3
 
 def sota_ml_temporal_shader(group_w: Int = SOTA_ML_GROUP_W, group_h: Int = SOTA_ML_GROUP_H) -> List[UInt32]:
     """Reprojection + luma moments with a private history (8 words/pixel: rgb, len, m1, m2, z, nx).
-    Push: 0 w, 1 h, 2 hist_in, 3 hist_out, 4 reset, 5 A offset, 6 G offset, 7 max history (f32)."""
+    Push: 0 w, 1 h, 2 hist_in, 3 hist_out, 4 reset, 5 A offset, 6 G offset, 7 max history (f32), 8 pt_denoise."""
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=group_w, group_height=group_h, push_words=AAA_PUSH_WORDS)
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)
@@ -445,8 +457,9 @@ def sota_ml_temporal_shader(group_w: Int = SOTA_ML_GROUP_W, group_h: Int = SOTA_
     var a_off = dsl.push_u32(5)
     var g_off = dsl.push_u32(6)
     var max_len = dsl.push_f32(7)
+    var pt_denoise = dsl.push_u32(8).ne(0)
     dsl.return_if(px.ge(w_u) | py.ge(h_u))
-    var t = _temporal_eval(dsl, b_hdr, b_hist, px, py, w_u, h_u, hist_in, reset, max_len)
+    var t = _temporal_eval(dsl, b_hdr, b_hist, px, py, w_u, h_u, hist_in, reset, max_len, pt_denoise)
     var pix = py * w_u + px
     _temporal_store(dsl, b_hist, pix, hist_out, g_off, t)
     _store_a(dsl, b_hist, pix, a_off, t)
@@ -555,13 +568,18 @@ def _level_store(
     d_off: GpuU32,
     f_rgb: GpuVec3,
     f_var: GpuF32,
+    pt_denoise: GpuBool,
 ):
-    """Packed f16 level output; the final level also remodulates into HDR_OUT (and captures D)."""
+    """Packed f16 level output; the final level writes into HDR_OUT.
+    In `pt_denoise` mode (path-tracer output already albedo-modulated), double albedo remodulation is disabled."""
     var d_base = dst_off + pix * dsl.u32(2)
     b_hist.store_u32(d_base, _pack2(dsl, f_rgb.x(), f_rgb.y()))
     b_hist.store_u32(d_base + 1, _pack2(dsl, f_rgb.z(), f_var))
     dsl.if_then(final_pass)
     var c_base = b_hdr.base_word(pix)
+    dsl.if_then(pt_denoise)
+    b_hdr.store_vec3(c_base, f_rgb)
+    dsl.else_branch()
     var p_base = dsl.u32(UInt32(SOTA_ML_POST_BASE)) + c_base
     var crisp = b_post.load_vec3(p_base)
     var alb = b_post.load_vec3(p_base + UInt32(3))
@@ -575,14 +593,15 @@ def _level_store(
     b_hist.store_u32(dd + 2, _pack2(dsl, alb.y(), alb.z()))
     dsl.end_if()
     dsl.end_if()
+    dsl.end_if()
 
 
 def sota_ml_atrous_shader(
     w: SotaMlWeights, level: Int, analytic: Bool, sigma_luma: Float32 = 0.65, group_w: Int = SOTA_ML_GROUP_W, group_h: Int = SOTA_ML_GROUP_H
 ) -> List[UInt32]:
     """One dilated 3x3 level with learned (or, `analytic`, SVGF) tap weights baked in as constants.
-    Push: 0 w, 1 h, 2 step, 3 src offset, 4 dst offset, 5 G offset, 6 final (remodulate into HDR_OUT),
-    7 capture (final pass also stores crisp + albedo as f16 at push 8 = D offset)."""
+    Push: 0 w, 1 h, 2 step, 3 src offset, 4 dst offset, 5 G offset, 6 final (write into HDR_OUT),
+    7 capture (final pass also stores crisp + albedo as f16 at push 8 = D offset), 9 pt_denoise."""
     var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=group_w, group_height=group_h, push_words=AAA_PUSH_WORDS)
     var b_hdr = dsl.buffer[8](BIND_AAA_HDR_OUT)
     var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)
@@ -598,6 +617,7 @@ def sota_ml_atrous_shader(
     var final_pass = dsl.push_u32(6).ne(0)
     var capture = dsl.push_u32(7).ne(0)
     var d_off = dsl.push_u32(8)
+    var pt_denoise = dsl.push_u32(9).ne(0)
     dsl.return_if(px.ge(w_u) | py.ge(h_u))
 
     var t_rgb = List[GpuVec3]()
@@ -630,7 +650,7 @@ def sota_ml_atrous_shader(
     var pix = py * w_u + px
     var c_inv_len = b_hist.load_f32(g_off + pix * dsl.u32(3) + 2)
     var f = _level_filter(dsl, w, level, analytic, sigma_luma, c_inv_len, t_rgb, t_var, t_z, t_n0, t_n1)
-    _level_store(dsl, b_hdr, b_hist, b_post, pix, dst_off, final_pass, capture, d_off, f[0], f[1])
+    _level_store(dsl, b_hdr, b_hist, b_post, pix, dst_off, final_pass, capture, d_off, f[0], f[1], pt_denoise)
     return dsl.finish()
 
 
@@ -640,7 +660,7 @@ def sota_ml_fused_shader[TW: Int, TH: Int](w: SotaMlWeights, analytic: Bool, sig
     f16-rounded result in shared memory, and filters its own pixel from there. Same numbers as the
     separate temporal + level-0 dispatches, without the A round trip and level 0's 9-tap global gathers.
     Push: 0 w, 1 h, 2 hist_in, 3 hist_out, 4 reset, 5 A offset (written only with capture), 6 G offset,
-    7 max history (f32), 8 dst offset, 9 final, 10 capture, 11 D offset."""
+    7 max history (f32), 8 dst offset, 9 final, 10 capture, 11 D offset, 12 pt_denoise."""
     comptime CW = TW + 2
     comptime CELLS = (TW + 2) * (TH + 2)
     comptime THREADS = TW * TH
@@ -661,6 +681,7 @@ def sota_ml_fused_shader[TW: Int, TH: Int](w: SotaMlWeights, analytic: Bool, sig
     var final_pass = dsl.push_u32(9).ne(0)
     var capture = dsl.push_u32(10).ne(0)
     var d_off = dsl.push_u32(11)
+    var pt_denoise = dsl.push_u32(12).ne(0)
     var lx = GpuU32(dsl.mod_addr, dsl.raw_module()[].local_axis(0))
     var ly = GpuU32(dsl.mod_addr, dsl.raw_module()[].local_axis(1))
     var gx0 = GpuU32(dsl.mod_addr, dsl.raw_module()[].workgroup_axis(0)) * UInt32(TW)
@@ -679,7 +700,7 @@ def sota_ml_fused_shader[TW: Int, TH: Int](w: SotaMlWeights, analytic: Bool, sig
         var ry = gy0 + cy
         var gx = select_u(rx.ge(dsl.u32(1)), min_u(rx - 1, w_u - 1), dsl.u32(0))
         var gy = select_u(ry.ge(dsl.u32(1)), min_u(ry - 1, h_u - 1), dsl.u32(0))
-        var t = _temporal_eval(dsl, b_hdr, b_hist, gx, gy, w_u, h_u, hist_in, reset, max_len)
+        var t = _temporal_eval(dsl, b_hdr, b_hist, gx, gy, w_u, h_u, hist_in, reset, max_len, pt_denoise)
         var own = cx.ge(dsl.u32(1)) & cx.lt(dsl.u32(UInt32(TW + 1))) & cy.ge(dsl.u32(1)) & cy.lt(dsl.u32(UInt32(TH + 1)))
         own = own & (rx - 1).lt(w_u) & (ry - 1).lt(h_u)
         dsl.if_then(own)
@@ -726,7 +747,7 @@ def sota_ml_fused_shader[TW: Int, TH: Int](w: SotaMlWeights, analytic: Bool, sig
             t_n1.append(sh.load(sb + 6))
     var c_inv_len = sh.load(((ly + 1) * UInt32(CW) + lx + 1) * UInt32(8) + 7)
     var f = _level_filter(dsl, w, 0, analytic, sigma_luma, c_inv_len, t_rgb, t_var, t_z, t_n0, t_n1)
-    _level_store(dsl, b_hdr, b_hist, b_post, py * w_u + px, dst_off, final_pass, capture, d_off, f[0], f[1])
+    _level_store(dsl, b_hdr, b_hist, b_post, py * w_u + px, dst_off, final_pass, capture, d_off, f[0], f[1], pt_denoise)
     dsl.end_if()
     return dsl.finish()
 
@@ -822,7 +843,9 @@ struct SotaMlDenoiser(Movable):
         return self.scratch_base + 9 * self.scratch_max_pix
 
     def levels(self) -> Int:
-        return SOTA_ML_ANALYTIC_LEVELS if self.mode == SOTA_ML_MODE_ANALYTIC else self.weights.levels
+        if self.mode == SOTA_ML_MODE_ANALYTIC or (self.mode == SOTA_ML_MODE_PT_DENOISE and not self.weights.valid()):
+            return SOTA_ML_ANALYTIC_LEVELS
+        return self.weights.levels
 
     def final_offset(self) -> Int:
         """Scratch region holding the last level's packed demodulated output (`B` for odd level counts)."""
@@ -869,22 +892,25 @@ struct SotaMlDenoiser(Movable):
         self.built_mode = -1
         self.built_version = -1
 
-    def ready(mut self, mut vk: VulkanGpu, pipe_layout: Int, gi_mode: Int = 0) -> Bool:
-        """True when this frame should take the learned path (enabled, GI mode allowed, weights present,
-        pipelines built)."""
+    def ready(mut self, mut vk: VulkanGpu, pipe_layout: Int, gi_mode: Int = 0, pt_denoise: Bool = False) -> Bool:
+        """True when this frame should take the learned or PT_DENOISE path (enabled, GI mode allowed or
+        `pt_denoise=True`, weights present when `SOTA_ML_MODE_LEARNED`, pipelines built)."""
         if not self.enabled or self.scratch_base < 0 or self.scratch_max_pix <= 0:
             return False
-        if gi_mode < 0 or gi_mode > 30 or ((self.gi_modes >> gi_mode) & 1) == 0:
+        var is_pt = pt_denoise or (self.mode == SOTA_ML_MODE_PT_DENOISE)
+        if not is_pt and (gi_mode < 0 or gi_mode > 30 or ((self.gi_modes >> gi_mode) & 1) == 0):
             return False
-        if self.mode == SOTA_ML_MODE_LEARNED:
+        if self.mode == SOTA_ML_MODE_LEARNED and not is_pt:
             self._try_load()
             if not self.weights.valid():
                 return False
-        var ver = (self.weights_version if self.mode == SOTA_ML_MODE_LEARNED else -7) * 4096 + self.group_w * 64 + self.group_h
+        elif is_pt and not self.weights_tried:
+            self._try_load()
+        var analytic = (self.mode == SOTA_ML_MODE_ANALYTIC) or (is_pt and not self.weights.valid())
+        var ver = (self.weights_version if not analytic else -7) * 4096 + self.group_w * 64 + self.group_h
         if self.built_mode != self.mode or self.built_version != ver:
             self._destroy_pipes(vk)
             self.pipe_temporal = vk.create_aaa_compute_pipeline(pipe_layout, sota_ml_temporal_shader(self.group_w, self.group_h))
-            var analytic = self.mode == SOTA_ML_MODE_ANALYTIC
             self.pipe_fused = vk.create_aaa_compute_pipeline(
                 pipe_layout, sota_ml_fused_shader[SOTA_ML_TILE_W, SOTA_ML_TILE_H](self.weights, analytic, 0.65)
             )
@@ -902,8 +928,23 @@ struct SotaMlDenoiser(Movable):
                 return False
         return True
 
-    def record(mut self, mut vk: VulkanGpu, slot: Int, pipe_layout: Int, desc_set: Int, w: Int, h: Int):
-        """Records temporal + `K` levels; the last level remodulates into `BIND_AAA_HDR_OUT` like SVGF."""
+    def record(
+        mut self,
+        mut vk: VulkanGpu,
+        slot: Int,
+        pipe_layout: Int,
+        desc_set: Int,
+        w: Int,
+        h: Int,
+        pt_denoise: Bool = False,
+        sample_count: Float32 = 0.0,
+    ):
+        """Records temporal + `K` levels; the last level writes into `BIND_AAA_HDR_OUT`.
+        When `pt_denoise` is True (or `mode == SOTA_ML_MODE_PT_DENOISE`), bypasses velocity
+        reprojection, ingests Welford `sample_var` from `b_hdr[+4]`, and disables double albedo remodulation."""
+        var is_pt = pt_denoise or (self.mode == SOTA_ML_MODE_PT_DENOISE)
+        var pt_flag = UInt32(1) if is_pt else UInt32(0)
+        var eff_max_len = max(Float32(1.0), sample_count) if (is_pt and sample_count > Float32(0.0)) else self.max_history
         var gx = (w + self.group_w - 1) // self.group_w
         var gy = (h + self.group_h - 1) // self.group_h
         var hist = self.history_offsets()
@@ -914,20 +955,21 @@ struct SotaMlDenoiser(Movable):
             push_f[1] = UInt32(h)
             push_f[2] = UInt32(hist[0])
             push_f[3] = UInt32(hist[1])
-            push_f[4] = UInt32(1) if self.valid_frames == 0 else UInt32(0)
+            push_f[4] = UInt32(1) if (self.valid_frames == 0 or is_pt) else UInt32(0)
             push_f[5] = UInt32(self.a_offset())
             push_f[6] = UInt32(self.g_offset())
-            push_f[7] = bitcast[DType.uint32](self.max_history)
+            push_f[7] = bitcast[DType.uint32](eff_max_len)
             push_f[8] = UInt32(self.b_offset())
             push_f[9] = UInt32(1) if n == 1 else UInt32(0)
-            push_f[10] = UInt32(1) if self.capture else UInt32(0)
+            push_f[10] = UInt32(1) if (self.capture and not is_pt) else UInt32(0)
             push_f[11] = UInt32(self.d_offset())
+            push_f[12] = pt_flag
             vk.dispatch_aaa(
                 slot, self.pipe_fused, pipe_layout, desc_set, push_f, (w + SOTA_ML_TILE_W - 1) // SOTA_ML_TILE_W, (h + SOTA_ML_TILE_H - 1) // SOTA_ML_TILE_H
             )
             vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
             for k in range(1, n):
-                self._record_level(vk, slot, pipe_layout, desc_set, w, h, k, n, gx, gy)
+                self._record_level(vk, slot, pipe_layout, desc_set, w, h, k, n, gx, gy, pt_flag)
             self.parity += 1
             self.valid_frames += 1
             self.ran_last_frame = True
@@ -937,19 +979,33 @@ struct SotaMlDenoiser(Movable):
         push_t[1] = UInt32(h)
         push_t[2] = UInt32(hist[0])
         push_t[3] = UInt32(hist[1])
-        push_t[4] = UInt32(1) if self.valid_frames == 0 else UInt32(0)
+        push_t[4] = UInt32(1) if (self.valid_frames == 0 or is_pt) else UInt32(0)
         push_t[5] = UInt32(self.a_offset())
         push_t[6] = UInt32(self.g_offset())
-        push_t[7] = bitcast[DType.uint32](self.max_history)
+        push_t[7] = bitcast[DType.uint32](eff_max_len)
+        push_t[8] = pt_flag
         vk.dispatch_aaa(slot, self.pipe_temporal, pipe_layout, desc_set, push_t, gx, gy)
         vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
         for k in range(n):
-            self._record_level(vk, slot, pipe_layout, desc_set, w, h, k, n, gx, gy)
+            self._record_level(vk, slot, pipe_layout, desc_set, w, h, k, n, gx, gy, pt_flag)
         self.parity += 1
         self.valid_frames += 1
         self.ran_last_frame = True
 
-    def _record_level(mut self, mut vk: VulkanGpu, slot: Int, pipe_layout: Int, desc_set: Int, w: Int, h: Int, k: Int, n: Int, gx: Int, gy: Int):
+    def _record_level(
+        mut self,
+        mut vk: VulkanGpu,
+        slot: Int,
+        pipe_layout: Int,
+        desc_set: Int,
+        w: Int,
+        h: Int,
+        k: Int,
+        n: Int,
+        gx: Int,
+        gy: Int,
+        pt_flag: UInt32 = UInt32(0),
+    ):
         var src = self.a_offset() if k == 0 else (self.b_offset() if ((k - 1) & 1) == 0 else self.c_offset())
         var dst = self.b_offset() if (k & 1) == 0 else self.c_offset()
         var push_a = List[UInt32](length=16, fill=0)
@@ -960,8 +1016,9 @@ struct SotaMlDenoiser(Movable):
         push_a[4] = UInt32(dst)
         push_a[5] = UInt32(self.g_offset())
         push_a[6] = UInt32(1) if k + 1 == n else UInt32(0)
-        push_a[7] = UInt32(1) if self.capture else UInt32(0)
+        push_a[7] = UInt32(1) if (self.capture and pt_flag == UInt32(0)) else UInt32(0)
         push_a[8] = UInt32(self.d_offset())
+        push_a[9] = pt_flag
         vk.dispatch_aaa(slot, self.pipes_level[k], pipe_layout, desc_set, push_a, gx, gy)
         vk.memory_barrier2(slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE))
 

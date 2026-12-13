@@ -6,14 +6,26 @@ GI Surface-Cache dispatch to handle up to `AAA_SURFCACHE_MAX_INSTANCES` (4,096) 
 and `AAA_SURFCACHE_MAX_MESH_TRIS` (65,536) triangles/hero mesh without wasting workgroups!
 """
 from std.memory import bitcast
+from flint.core.math import Vec3
 from flint.platform.vulkan import (
     ACCESS_SHADER_READ,
     ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER_READ,
+    ACCESS_TRANSFER_WRITE,
+    GpuBuffer,
     PIPELINE_BOTTOM,
     PIPELINE_COMPUTE,
     PIPELINE_TOP,
+    PIPELINE_TRANSFER,
     VulkanGpu,
 )
+from flint.render.sota_gi_core import (
+    SOTA_GI_BASE,
+    SOTA_GI_CTRL_WORDS,
+    SOTA_GI_PROBE_WORDS,
+    sota_gi_bank_offset,
+)
+from flint.render.sota_gi_world_cache import SotaGiSettings
 from flint.render.aaa_froxel_volumetrics import (
     AAA_FROXEL_X,
     AAA_FROXEL_Y,
@@ -721,4 +733,159 @@ def record_restir_gi_nrc_passes(
         nrc_rad_off, nrc_blend, replace_hdr_gi, push_scratch, use_prof, next_q, q_limit, prof_pairs,
         ping_off=ping_off, pong_off=pong_off,
     )
+    return True
+
+
+def record_wrc_probe_update_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    mut sota_gi: SotaGiSettings,
+    mode: Int,
+    frame_index: Int,
+    cam_pos: Vec3,
+    cam_fwd: Vec3,
+    render_w: Int,
+    render_h: Int,
+    max_pix: Int,
+    inst_count: Int,
+    restir_di: Bool,
+    ctrl_staging: GpuBuffer,
+    prev_surfcache: GpuBuffer,
+    cur_surfcache: GpuBuffer,
+    pipe_wrc_update: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+) -> Bool:
+    """Flint v10 live DDGI World Radiance Cache pass: uploads `SOTA_CTRL_*`, propagates previous probe bank
+    across frame-ring `BIND_AAA_SURFCACHE` slots, and dispatches `sota_gi_probe_update_shader` so
+    `emit_sota_wrc_irradiance` in `restir_gi_spatiotemporal_nrc_merge_shader` reads live probes!"""
+    if pipe_wrc_update == 0 or ctrl_staging.cpu_address == 0 or cur_surfcache.vk_buffer == 0:
+        return False
+    if not sota_gi.uses_wrc(mode):
+        return False
+
+    var q_wrc = next_q
+    if use_prof and q_wrc + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_wrc, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("DdgiWrcProbeUpdate"), q_wrc))
+
+    # 1. Pack `SOTA_CTRL_*` control block into host-visible staging buffer at word offset 0
+    sota_gi.write_ctrl(
+        ctrl_staging.cpu_address,
+        mode,
+        frame_index,
+        cam_pos,
+        cam_fwd,
+        render_w,
+        render_h,
+        max_pix,
+        inst_count,
+        restir_di=restir_di,
+        region_ready=True,
+        base_word_offset=0,
+    )
+
+    # 2. Copy `SOTA_CTRL_*` (64 words) + previous probe bank (for ping-pong temporal hysteresis) into `cur_surfcache`
+    var ctrl_bytes = SOTA_GI_CTRL_WORDS * 4
+    var ctrl_dst_off = SOTA_GI_BASE * 4
+    if cur_surfcache.size >= ctrl_dst_off + ctrl_bytes:
+        vk.copy_buffer(cur_slot, ctrl_staging, 0, cur_surfcache, ctrl_dst_off, ctrl_bytes)
+    var probe_cnt = sota_gi.probe_count()
+    var prev_bank = sota_gi.wrc_frames & 1
+    var prev_bank_byte_off = sota_gi_bank_offset(prev_bank) * 4
+    var bank_bytes = probe_cnt * SOTA_GI_PROBE_WORDS * 4
+    if (
+        sota_gi.wrc_frames > 0
+        and prev_surfcache.vk_buffer != 0
+        and prev_surfcache.vk_buffer != cur_surfcache.vk_buffer
+        and prev_surfcache.size >= prev_bank_byte_off + bank_bytes
+        and cur_surfcache.size >= prev_bank_byte_off + bank_bytes
+    ):
+        vk.copy_buffer(cur_slot, prev_surfcache, prev_bank_byte_off, cur_surfcache, prev_bank_byte_off, bank_bytes)
+
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_TRANSFER,
+        Int(ACCESS_TRANSFER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+    # 3. Dispatch 1 workgroup (64 rays) per DDGI probe
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(probe_cnt)
+    vk.dispatch_aaa(cur_slot, pipe_wrc_update, pipe_layout, desc_set, push_scratch, probe_cnt, 1)
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+    if use_prof and q_wrc + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_wrc + 1, PIPELINE_BOTTOM)
+    return True
+
+
+def record_sdf_gi_volume_cone_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_sdf_cone: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    render_w: Int,
+    render_h: Int,
+    vol_word_off: Int,
+    ao_weight: Float32,
+    gi_weight: Float32,
+    demod_gi: Bool,
+    mut push_scratch: List[UInt32],
+    use_prof: Bool,
+    mut next_q: Int,
+    q_limit: Int,
+    mut prof_pairs: List[Tuple[String, Int]],
+) -> Bool:
+    """Flint v10 live non-RT 5-cone SDF Volume AO + 1-bounce GI pass reading `FLSD` volume in `BIND_AAA_HISTORY`."""
+    if pipe_sdf_cone == 0 or vol_word_off < 0:
+        return False
+
+    var q_sd = next_q
+    if use_prof and q_sd + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_sd, PIPELINE_TOP)
+        next_q += 2
+        prof_pairs.append((String("SdfGiVolumeConeAoGi"), q_sd))
+
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(render_w)
+    push_scratch[1] = UInt32(render_h)
+    push_scratch[2] = UInt32(vol_word_off)
+    push_scratch[3] = bitcast[DType.uint32](ao_weight)
+    push_scratch[4] = bitcast[DType.uint32](gi_weight)
+    push_scratch[5] = UInt32(1) if demod_gi else UInt32(0)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_sdf_cone,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (render_w + 7) // 8,
+        (render_h + 7) // 8,
+    )
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+
+    if use_prof and q_sd + 1 < q_limit:
+        vk.write_timestamp(cur_slot, q_sd + 1, PIPELINE_BOTTOM)
     return True

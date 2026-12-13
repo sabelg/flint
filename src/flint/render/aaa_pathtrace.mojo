@@ -16,7 +16,10 @@ Implements a `ShaderDsl` + `SPV_KHR_ray_query` compute pipeline (`aaa_pathtrace_
   4. Progressive `RGBA32F` accumulation in `BIND_AAA_HISTORY` (`1 / sample_idx` arithmetic mean)
      resolved into `BIND_AAA_HDR_OUT` (`pix * 8`) for Bloom, Auto-Exposure, Display Tonemap & Readback.
 """
-from std.math import cos, sin, sqrt
+from std.collections import List
+from std.math import cos, max, min, sin, sqrt
+from std.memory import bitcast
+from flint.core.math import Vec3
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.shader_dsl import ShaderDsl
 from flint.render.aaa_visbuffer import (
@@ -44,7 +47,7 @@ from flint.render.aaa_visbuffer import (
     emit_vec3_dot,
     emit_vec3_normalize,
 )
-from flint.render.aaa_bsdf import emit_bsdf_eval_spv, emit_bsdf_pdf_spv
+from flint.render.aaa_bsdf import emit_bsdf_eval_spv, emit_bsdf_pdf_spv, emit_bsdf_sample_spv
 from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_LIGHTS_BASE,
     AAA_CLUSTER_LIGHT_WORDS,
@@ -66,11 +69,7 @@ from flint.render.aaa_sky_atmosphere import (
     emit_eval_sky_and_clouds_for_ray_spv,
     emit_oct_encode_normal_spv,
 )
-from flint.render.aaa_visbuffer_shade import (
-    emit_cosine_hemisphere_dir,
-    emit_heitz_bounded_vndf_dir,
-    emit_pcg_hash_f01,
-)
+from flint.render.aaa_visbuffer_shade import emit_pcg_hash_f01
 
 # Verified-free `BIND_AAA_GLOBALS` slots (`[226..255]` and `[520..599]`)
 comptime AAA_GLOBALS_PT_FLAGS_WORD: Int = 226
@@ -91,6 +90,8 @@ comptime AAA_GLOBALS_PT_N_INSTANCES_WORD: Int = 240
 comptime AAA_GLOBALS_PT_N_MATERIALS_WORD: Int = 241
 comptime AAA_GLOBALS_PT_N_LIGHTS_WORD: Int = 242
 comptime AAA_GLOBALS_PT_FIREFLY_CLAMP_WORD: Int = 243
+comptime AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD: Int = 244
+comptime AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD: Int = 245
 
 # Block B: `[520..535]` shutter-start camera basis (`prev_cam_pos, prev_near_z, prev_fwd, prev_tan_x, prev_right, prev_tan_y, prev_up, prev_fov_y`)
 comptime AAA_GLOBALS_PT_PREV_CAM_WORD: Int = 520
@@ -101,122 +102,248 @@ comptime AAA_PT_FLAG_DOF_ENABLED: UInt32 = 4
 comptime AAA_PT_FLAG_CAM_SHUTTER_INTERP: UInt32 = 8
 comptime AAA_PT_FLAG_ORTHO: UInt32 = 16
 comptime AAA_PT_FLAG_RESET_ACCUM: UInt32 = 32
+comptime AAA_PT_FLAG_ADAPTIVE_SEM: UInt32 = 64
 comptime AAA_PT_ACCUM_WORDS: Int = 6  # [sum_r, sum_g, sum_b, cnt_f, welford_m2, mean_luma]
 
+# Precomputed 64x32 equal-solid-angle HDRI Vose Alias Table (`cos_theta in [-1, 1]` x `phi in [0, 2*pi]`)
+comptime PT_ENV_ALIAS_W: Int = 64
+comptime PT_ENV_ALIAS_H: Int = 32
+comptime PT_ENV_ALIAS_CELLS: Int = PT_ENV_ALIAS_W * PT_ENV_ALIAS_H  # 2048 cells
+comptime PT_ENV_ALIAS_WORDS: Int = PT_ENV_ALIAS_CELLS * 2  # 2 u32/cell: [alias_u16 | prob_q16<<16, pdf_f32]
 
-def _pt_env_2d_cdf_weights(
-    mut s: AaaSpirvModule, env_cube: Tuple[UInt32, UInt32]
-) -> Tuple[List[UInt32], List[UInt32], UInt32]:
-    """Builds a 4x4 equal-solid-angle spherical 2D-CDF (`cos_theta in [-1, 1]`, `phi in [0, 2*pi]`)
-    directly from coarse `lod = 4.0` cubemap taps so HDRI NEE and miss-ray MIS share an identical
-    analytical solid-angle PDF `(4 / pi) * (w_rc / tot_w)`."""
-    var cells = List[UInt32](capacity=16)
-    var row_w = List[UInt32](capacity=4)
-    var tot_w = s.float(0.0)
-    for r in range(4):
-        var cos_t = Float32(-1.0) + (Float32(r) + Float32(0.5)) * Float32(0.5)
+
+def build_hdri_env_alias_table(cell_weights: List[Float32]) -> List[UInt32]:
+    """Builds a 64x32 (`2048`-cell) Vose Alias Table for O(1) HDRI importance sampling.
+    Each cell covers equal solid angle `4*pi / 2048`, so `pdf_i = (2048 / (4*pi)) * (w_i / sum_w)`.
+    Packed layout (`PT_ENV_ALIAS_WORDS = 4096` u32 words):
+      - `word[i*2 + 0] = (alias_idx & 0xFFFF) | (prob_q16 << 16)`
+      - `word[i*2 + 1] = bitcast[u32](pdf_i)`
+    """
+    var n = PT_ENV_ALIAS_CELLS
+    var w = List[Float32](length=n, fill=Float32(1.0e-3))
+    var tot = Float32(0.0)
+    for i in range(n):
+        var v = cell_weights[i] if i < len(cell_weights) else Float32(1.0e-3)
+        var clamped = max(Float32(1.0e-4), v)
+        w[i] = clamped
+        tot += clamped
+    if tot <= Float32(1.0e-8):
+        tot = Float32(n)
+
+    var scaled = List[Float32](capacity=n)
+    var small = List[Int](capacity=n)
+    var large = List[Int](capacity=n)
+    var inv_tot = Float32(1.0) / tot
+    var fn_f = Float32(n)
+    for i in range(n):
+        var s_i = w[i] * inv_tot * fn_f
+        scaled.append(s_i)
+        if s_i < Float32(1.0):
+            small.append(i)
+        else:
+            large.append(i)
+
+    var prob = List[Float32](length=n, fill=Float32(1.0))
+    var alias = List[Int](length=n, fill=0)
+    for i in range(n):
+        alias[i] = i
+
+    while len(small) > 0 and len(large) > 0:
+        var l = small.pop()
+        var g = large.pop()
+        prob[l] = max(Float32(0.0), min(Float32(1.0), scaled[l]))
+        alias[l] = g
+        scaled[g] = (scaled[g] + scaled[l]) - Float32(1.0)
+        if scaled[g] < Float32(1.0):
+            small.append(g)
+        else:
+            large.append(g)
+    while len(large) > 0:
+        var g = large.pop()
+        prob[g] = Float32(1.0)
+        alias[g] = g
+    while len(small) > 0:
+        var l = small.pop()
+        prob[l] = Float32(1.0)
+        alias[l] = l
+
+    # Solid angle per equal-area `(cos_theta, phi)` cell = `4*pi / 2048` -> inv = `2048 / (4*pi)`
+    var inv_cell_omega = Float32(n) / Float32(12.566370614)
+    var out = List[UInt32](capacity=n * 2)
+    for i in range(n):
+        var pq = max(0, min(65535, Int(prob[i] * Float32(65535.0) + Float32(0.5))))
+        var packed = UInt32(alias[i] & 0xFFFF) | (UInt32(pq) << UInt32(16))
+        var pdf_i = max(Float32(1.0e-5), (w[i] * inv_tot) * inv_cell_omega)
+        out.append(packed)
+        out.append(bitcast[DType.uint32](pdf_i))
+    return out^
+
+
+def build_hdri_env_alias_table_from_sh9(
+    sh9: List[Vec3],
+    sun_dir: Vec3 = Vec3(0.0, 1.0, 0.0),
+    sun_radiance: Vec3 = Vec3(0.0, 0.0, 0.0),
+) -> List[UInt32]:
+    """Precomputes a 64x32 HDRI Vose Alias Table by evaluating spherical-harmonic environment + optional sun luminance."""
+    var weights = List[Float32](capacity=PT_ENV_ALIAS_CELLS)
+    var has_sh = len(sh9) >= 9
+    var sun_lum = Float32(0.2126) * max(Float32(0.0), sun_radiance.x) + Float32(0.7152) * max(Float32(0.0), sun_radiance.y) + Float32(0.0722) * max(Float32(0.0), sun_radiance.z)
+    var sd = sun_dir.normalized() if sun_lum > Float32(1e-4) else Vec3(0.0, 1.0, 0.0)
+    for r in range(PT_ENV_ALIAS_H):
+        var cos_t = Float32(-1.0) + (Float32(r) + Float32(0.5)) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
         var sin_t = sqrt(max(Float32(0.0), Float32(1.0) - cos_t * cos_t))
-        var rw = s.float(0.0)
-        for c in range(4):
-            var phi = (Float32(c) + Float32(0.5)) * Float32(1.57079633)
+        for c in range(PT_ENV_ALIAS_W):
+            var phi = (Float32(c) + Float32(0.5)) * (Float32(6.28318531) / Float32(PT_ENV_ALIAS_W))
             var dx = sin_t * cos(phi)
+            var dy = cos_t
             var dz = sin_t * sin(phi)
-            var tap = s.sample_cube_lod(env_cube, s.vec3(s.float(dx), s.float(cos_t), s.float(dz)), s.float(4.0))
-            var luma = s.fma(
-                s.extract_f(tap, 0), s.float(0.2126),
-                s.fma(s.extract_f(tap, 1), s.float(0.7152), s.fmul(s.extract_f(tap, 2), s.float(0.0722))),
+            var lum = Float32(1.0)
+            if has_sh:
+                var y0 = Float32(0.282095)
+                var y1 = Float32(0.488603) * dy
+                var y2 = Float32(0.488603) * dz
+                var y3 = Float32(0.488603) * dx
+                var y4 = Float32(1.092548) * dx * dy
+                var y5 = Float32(1.092548) * dy * dz
+                var y6 = Float32(0.315392) * (Float32(3.0) * dz * dz - Float32(1.0))
+                var y7 = Float32(1.092548) * dx * dz
+                var y8 = Float32(0.546274) * (dx * dx - dy * dy)
+                var col = (
+                    sh9[0] * y0 + sh9[1] * y1 + sh9[2] * y2 + sh9[3] * y3
+                    + sh9[4] * y4 + sh9[5] * y5 + sh9[6] * y6 + sh9[7] * y7 + sh9[8] * y8
+                )
+                lum = max(Float32(1.0e-3), Float32(0.2126) * max(Float32(0.0), col.x) + Float32(0.7152) * max(Float32(0.0), col.y) + Float32(0.0722) * max(Float32(0.0), col.z))
+            if sun_lum > Float32(1e-4):
+                var d_sun = max(Float32(0.0), dx * sd.x + dy * sd.y + dz * sd.z)
+                var d2 = d_sun * d_sun
+                var d8 = d2 * d2 * d2 * d2
+                lum += sun_lum * d8 * d8 * Float32(0.5)
+            weights.append(lum)
+    return build_hdri_env_alias_table(weights)
+
+
+def build_hdri_env_alias_table_from_hdr(hdr_rgb: List[Float32], img_w: Int, img_h: Int) -> List[UInt32]:
+    """Precomputes a 64x32 equal-solid-angle HDRI Vose Alias Table directly from an equirectangular HDR image."""
+    var weights = List[Float32](capacity=PT_ENV_ALIAS_CELLS)
+    if img_w <= 0 or img_h <= 0 or len(hdr_rgb) < img_w * img_h * 3:
+        return build_hdri_env_alias_table(weights)
+    for r in range(PT_ENV_ALIAS_H):
+        var cos_t = Float32(-1.0) + (Float32(r) + Float32(0.5)) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
+        # Equirectangular v = acos(cos_t) / pi (approx via monotonic acos approximation or exact acos)
+        var v_eq = (Float32(1.0) - cos_t) * Float32(0.5)
+        var sy = max(0, min(img_h - 1, Int(v_eq * Float32(img_h))))
+        for c in range(PT_ENV_ALIAS_W):
+            var u_eq = (Float32(c) + Float32(0.5)) / Float32(PT_ENV_ALIAS_W)
+            var sx = max(0, min(img_w - 1, Int(u_eq * Float32(img_w))))
+            var idx = (sy * img_w + sx) * 3
+            var lum = max(
+                Float32(1.0e-3),
+                Float32(0.2126) * max(Float32(0.0), hdr_rgb[idx])
+                + Float32(0.7152) * max(Float32(0.0), hdr_rgb[idx + 1])
+                + Float32(0.0722) * max(Float32(0.0), hdr_rgb[idx + 2]),
             )
-            var w_rc = s.nmax(s.float(1.0e-3), luma)
-            cells.append(w_rc)
-            rw = s.fadd(rw, w_rc)
-        row_w.append(rw)
-        tot_w = s.fadd(tot_w, rw)
-    return (cells^, row_w^, s.nmax(s.float(1.0e-4), tot_w))
+            weights.append(lum)
+    return build_hdri_env_alias_table(weights)
 
 
-def _pt_env_2d_cdf_sample(
+def sample_hdri_env_alias_cpu(
+    alias_words: List[UInt32], u0: Float32, u1: Float32, u2: Float32
+) -> Tuple[Vec3, Float32]:
+    """CPU twin of `_pt_env_alias_sample`: O(1) Vose alias draw returning `(dir, solid_angle_pdf)`."""
+    if len(alias_words) < PT_ENV_ALIAS_WORDS:
+        var cos_t = Float32(-1.0) + Float32(2.0) * u0
+        var sin_t = sqrt(max(Float32(0.0), Float32(1.0) - cos_t * cos_t))
+        var phi = u1 * Float32(6.28318531)
+        return (Vec3(sin_t * cos(phi), cos_t, sin_t * sin(phi)), Float32(0.07957747))
+    var scaled = max(Float32(0.0), min(Float32(PT_ENV_ALIAS_CELLS - 1), u0 * Float32(PT_ENV_ALIAS_CELLS)))
+    var idx = Int(scaled)
+    var frac = scaled - Float32(idx)
+    var packed = alias_words[idx * 2]
+    var alias_i = Int(packed & UInt32(0xFFFF))
+    var prob_f = Float32(Int((packed >> UInt32(16)) & UInt32(0xFFFF))) * Float32(1.0 / 65535.0)
+    var sel = idx if frac < prob_f else alias_i
+    var row = sel // PT_ENV_ALIAS_W
+    var col = sel % PT_ENV_ALIAS_W
+    var cos_t = Float32(-1.0) + (Float32(row) + u1) * (Float32(2.0) / Float32(PT_ENV_ALIAS_H))
+    var sin_t = sqrt(max(Float32(0.0), Float32(1.0) - cos_t * cos_t))
+    var phi = (Float32(col) + u2) * (Float32(6.28318531) / Float32(PT_ENV_ALIAS_W))
+    var pdf_i = bitcast[DType.float32](alias_words[sel * 2 + 1])
+    return (Vec3(sin_t * cos(phi), cos_t, sin_t * sin(phi)), max(Float32(1.0e-5), pdf_i))
+
+
+def _pt_env_alias_sample(
     mut s: AaaSpirvModule,
-    env_cube: Tuple[UInt32, UInt32],
+    b_hist: UInt32,
+    alias_off: UInt32,
     u0: UInt32,
     u1: UInt32,
+    u2: UInt32,
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
-    """Importance-samples a direction from the 4x4 equal-solid-angle HDRI 2D-CDF.
-    Returns `(dx, dy, dz, pdf_solid_angle)`."""
-    var cdf = _pt_env_2d_cdf_weights(s, env_cube)
-    var cells = cdf[0].copy()
-    var row_w = cdf[1].copy()
-    var tot_w = cdf[2]
+    """O(1) GPU 64x32 HDRI Vose Alias Table lookup from `BIND_AAA_HISTORY[alias_off..]`.
+    Returns `(dx, dy, dz, pdf_solid_angle)` with uniform-sphere fallback if `alias_off == 0`."""
+    var has_tbl = s.ine(alias_off, s.uint(0))
+    var out_dx = s.fvar(s.float(0.0))
+    var out_dy = s.fvar(s.float(1.0))
+    var out_dz = s.fvar(s.float(0.0))
+    var out_pdf = s.fvar(s.float(0.07957747))  # 1 / (4*pi)
 
-    # Marginal 1D row inversion (`cos_theta` stratum `r in 0..3`)
-    var target_r = s.fmul(u0, tot_w)
-    var r0 = row_w[0]
-    var r01 = s.fadd(r0, row_w[1])
-    var r012 = s.fadd(r01, row_w[2])
-    var is_r0 = s.flt(target_r, r0)
-    var is_r1 = s.logical_and(s.logical_not(is_r0), s.flt(target_r, r01))
-    var is_r2 = s.logical_and(s.logical_not(s.logical_or(is_r0, is_r1)), s.flt(target_r, r012))
-
-    var r_base = s.select_f(is_r0, s.float(-1.0), s.select_f(is_r1, s.float(-0.5), s.select_f(is_r2, s.float(0.0), s.float(0.5))))
-    var r_cdf_lo = s.select_f(is_r0, s.float(0.0), s.select_f(is_r1, r0, s.select_f(is_r2, r01, r012)))
-    var r_sel_w = s.nmax(s.float(1.0e-4), s.select_f(is_r0, row_w[0], s.select_f(is_r1, row_w[1], s.select_f(is_r2, row_w[2], row_w[3]))))
-    var frac_r = s.nclamp(s.fdiv(s.fsub(target_r, r_cdf_lo), r_sel_w), s.float(0.0), s.float(1.0))
-    var cos_t = s.nclamp(s.fma(frac_r, s.float(0.5), r_base), s.float(-0.9999), s.float(0.9999))
+    s.begin_if(has_tbl)
+    var f_idx = s.fmul(u0, s.float(Float32(PT_ENV_ALIAS_CELLS)))
+    var idx = s.umin(s.uint(UInt32(PT_ENV_ALIAS_CELLS - 1)), s.saturate_uint(f_idx))
+    var frac = s.fsub(f_idx, s.float_from_uint(idx))
+    var entry_addr = s.iadd(alias_off, s.imul(idx, s.uint(2)))
+    var packed = s.load_word(b_hist, entry_addr)
+    var alias_i = s.bit_and(packed, s.uint(0xFFFF))
+    var prob_f = s.fmul(s.float_from_uint(s.shr(packed, s.uint(16))), s.float(1.0 / 65535.0))
+    var sel = s.select_u(s.flt(frac, prob_f), idx, alias_i)
+    var row = s.udiv(sel, s.uint(UInt32(PT_ENV_ALIAS_W)))
+    var col = s.umod(sel, s.uint(UInt32(PT_ENV_ALIAS_W)))
+    var cos_t = s.nclamp(
+        s.fma(s.fadd(s.float_from_uint(row), u1), s.float(2.0 / Float32(PT_ENV_ALIAS_H)), s.float(-1.0)),
+        s.float(-0.9999),
+        s.float(0.9999),
+    )
     var sin_t = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(cos_t, cos_t))))
-
-    # Conditional 1D column inversion (`phi` stratum `c in 0..3` for selected row)
-    var c0 = s.select_f(is_r0, cells[0], s.select_f(is_r1, cells[4], s.select_f(is_r2, cells[8], cells[12])))
-    var c1 = s.select_f(is_r0, cells[1], s.select_f(is_r1, cells[5], s.select_f(is_r2, cells[9], cells[13])))
-    var c2 = s.select_f(is_r0, cells[2], s.select_f(is_r1, cells[6], s.select_f(is_r2, cells[10], cells[14])))
-    var c3 = s.select_f(is_r0, cells[3], s.select_f(is_r1, cells[7], s.select_f(is_r2, cells[11], cells[15])))
-
-    var target_c = s.fmul(u1, r_sel_w)
-    var c01 = s.fadd(c0, c1)
-    var c012 = s.fadd(c01, c2)
-    var is_c0 = s.flt(target_c, c0)
-    var is_c1 = s.logical_and(s.logical_not(is_c0), s.flt(target_c, c01))
-    var is_c2 = s.logical_and(s.logical_not(s.logical_or(is_c0, is_c1)), s.flt(target_c, c012))
-
-    var c_base = s.select_f(is_c0, s.float(0.0), s.select_f(is_c1, s.float(1.57079633), s.select_f(is_c2, s.float(3.14159265), s.float(4.71238898))))
-    var c_cdf_lo = s.select_f(is_c0, s.float(0.0), s.select_f(is_c1, c0, s.select_f(is_c2, c01, c012)))
-    var c_sel_w = s.nmax(s.float(1.0e-4), s.select_f(is_c0, c0, s.select_f(is_c1, c1, s.select_f(is_c2, c2, c3))))
-    var frac_c = s.nclamp(s.fdiv(s.fsub(target_c, c_cdf_lo), c_sel_w), s.float(0.0), s.float(1.0))
-    var phi = s.fma(frac_c, s.float(1.57079633), c_base)
-
-    var dx = s.fmul(sin_t, s.fcos(phi))
-    var dz = s.fmul(sin_t, s.fsin(phi))
-    # Each of the 16 cells has solid angle `4*pi / 16 = pi / 4` -> `pdf = (4 / pi) * (c_sel_w / tot_w)`
-    var pdf_env = s.nmax(s.float(1.0e-5), s.fmul(s.float(1.27323954), s.fdiv(c_sel_w, tot_w)))
-    return (dx, cos_t, dz, pdf_env)
+    var phi = s.fmul(s.fadd(s.float_from_uint(col), u2), s.float(6.28318531 / Float32(PT_ENV_ALIAS_W)))
+    var pdf_i = s.nmax(s.float(1.0e-5), s.load_float(b_hist, s.iadd(alias_off, s.iadd(s.imul(sel, s.uint(2)), s.uint(1)))))
+    s.store(out_dx, s.fmul(sin_t, s.fcos(phi)))
+    s.store(out_dy, cos_t)
+    s.store(out_dz, s.fmul(sin_t, s.fsin(phi)))
+    s.store(out_pdf, pdf_i)
+    s.begin_else()
+    var cos_u = s.nclamp(s.fma(u0, s.float(2.0), s.float(-1.0)), s.float(-0.9999), s.float(0.9999))
+    var sin_u = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.float(1.0), s.fmul(cos_u, cos_u))))
+    var phi_u = s.fmul(u1, s.float(6.28318531))
+    s.store(out_dx, s.fmul(sin_u, s.fcos(phi_u)))
+    s.store(out_dy, cos_u)
+    s.store(out_dz, s.fmul(sin_u, s.fsin(phi_u)))
+    s.store(out_pdf, s.float(0.07957747))
+    s.end_if()
+    return (s.load_f(out_dx), s.load_f(out_dy), s.load_f(out_dz), s.load_f(out_pdf))
 
 
-def _pt_env_2d_cdf_pdf(
+def _pt_env_alias_pdf(
     mut s: AaaSpirvModule,
-    env_cube: Tuple[UInt32, UInt32],
+    b_hist: UInt32,
+    alias_off: UInt32,
     dx: UInt32,
     dy: UInt32,
     dz: UInt32,
 ) -> UInt32:
-    """Exact matching solid-angle PDF `(4 / pi) * (w_rc / tot_w)` for miss rays against `_pt_env_2d_cdf_sample`."""
-    var cdf = _pt_env_2d_cdf_weights(s, env_cube)
-    var cells = cdf[0].copy()
-    var tot_w = cdf[2]
-
-    var is_r0 = s.flt(dy, s.float(-0.5))
-    var is_r1 = s.logical_and(s.logical_not(is_r0), s.flt(dy, s.float(0.0)))
-    var is_r2 = s.logical_and(s.logical_not(s.logical_or(is_r0, is_r1)), s.flt(dy, s.float(0.5)))
-
+    """O(1) exact solid-angle PDF matching `_pt_env_alias_sample` for miss-ray Veach MIS."""
+    var out_pdf = s.fvar(s.float(0.07957747))
+    s.begin_if(s.ine(alias_off, s.uint(0)))
+    var r_f = s.fmul(s.nclamp(s.fma(dy, s.float(0.5), s.float(0.5)), s.float(0.0), s.float(0.9999)), s.float(Float32(PT_ENV_ALIAS_H)))
+    var row = s.umin(s.uint(UInt32(PT_ENV_ALIAS_H - 1)), s.saturate_uint(r_f))
     var phi_raw = s.fatan2(dz, dx)
     var phi = s.select_f(s.flt(phi_raw, s.float(0.0)), s.fadd(phi_raw, s.float(6.28318531)), phi_raw)
-    var is_c0 = s.flt(phi, s.float(1.57079633))
-    var is_c1 = s.logical_and(s.logical_not(is_c0), s.flt(phi, s.float(3.14159265)))
-    var is_c2 = s.logical_and(s.logical_not(s.logical_or(is_c0, is_c1)), s.flt(phi, s.float(4.71238898)))
-
-    var c0 = s.select_f(is_r0, cells[0], s.select_f(is_r1, cells[4], s.select_f(is_r2, cells[8], cells[12])))
-    var c1 = s.select_f(is_r0, cells[1], s.select_f(is_r1, cells[5], s.select_f(is_r2, cells[9], cells[13])))
-    var c2 = s.select_f(is_r0, cells[2], s.select_f(is_r1, cells[6], s.select_f(is_r2, cells[10], cells[14])))
-    var c3 = s.select_f(is_r0, cells[3], s.select_f(is_r1, cells[7], s.select_f(is_r2, cells[11], cells[15])))
-    var c_sel_w = s.select_f(is_c0, c0, s.select_f(is_c1, c1, s.select_f(is_c2, c2, c3)))
-    return s.nmax(s.float(1.0e-5), s.fmul(s.float(1.27323954), s.fdiv(c_sel_w, tot_w)))
+    var c_f = s.fmul(s.nclamp(s.fmul(phi, s.float(0.15915494)), s.float(0.0), s.float(0.9999)), s.float(Float32(PT_ENV_ALIAS_W)))
+    var col = s.umin(s.uint(UInt32(PT_ENV_ALIAS_W - 1)), s.saturate_uint(c_f))
+    var sel = s.iadd(s.imul(row, s.uint(UInt32(PT_ENV_ALIAS_W))), col)
+    var pdf_i = s.nmax(s.float(1.0e-5), s.load_float(b_hist, s.iadd(alias_off, s.iadd(s.imul(sel, s.uint(2)), s.uint(1)))))
+    s.store(out_pdf, pdf_i)
+    s.end_if()
+    return s.load_f(out_pdf)
 
 
 @always_inline
@@ -312,6 +439,31 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var reset_accum = s.ine(s.push_word(6), s.uint(0))
     var pt_flags = s.push_word(7)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+
+    # Adaptive Welford SEM early-out gate: skip ray loops when `sample_var / fin_cnt < tol^2` (for `n >= 8`)
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var acc_base = s.iadd(accum_off, s.imul(pix, s.uint(UInt32(AAA_PT_ACCUM_WORDS))))
+    var adaptive_on = s.logical_and(
+        s.logical_not(reset_accum),
+        s.ine(s.bit_and(pt_flags, s.uint(UInt32(AAA_PT_FLAG_ADAPTIVE_SEM))), s.uint(0)),
+    )
+    var adaptive_tol = s.load_float(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_ADAPTIVE_TOL_WORD)))
+    var env_alias_off = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_PT_ENV_ALIAS_OFF_WORD)))
+    var sem_converged = s.uvar(s.uint(0))
+    s.begin_if(s.logical_and(adaptive_on, s.fgt(adaptive_tol, s.float(0.0))))
+    var chk_n = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(3))), Float32(1.0e12))
+    s.begin_if(s.fge(chk_n, s.float(8.0)))
+    var chk_m2 = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(4))), Float32(1.0e24))
+    var chk_ml = _pt_sanitize_nonneg(s, s.load_float(b_hist, s.iadd(acc_base, s.uint(5))), Float32(1.0e20))
+    var chk_var = s.fdiv(chk_m2, s.fsub(chk_n, s.float(1.0)))
+    var chk_sem2 = s.fdiv(chk_var, chk_n)
+    var tol2 = s.fmul(s.fmul(adaptive_tol, adaptive_tol), s.nmax(s.float(1.0), s.fmul(chk_ml, chk_ml)))
+    s.begin_if(s.flt(chk_sem2, tol2))
+    s.store(sem_converged, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.end_if()
+    s.return_if(s.ine(s.load_u(sem_converged), s.uint(0)))
 
     var fw = s.float_from_uint(w_u)
     var fh = s.float_from_uint(h_u)
@@ -601,10 +753,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    # Power-heuristic Veach MIS against 2D-CDF HDRI NEE on non-delta indirect bounces (exact matching `pdf_env`!)
+    # Power-heuristic Veach MIS against precomputed 64x32 HDRI Vose Alias Table on non-delta indirect bounces
     var miss_mis = s.fvar(s.float(1.0))
     s.begin_if(s.logical_and(s.ine(b_cur, s.uint(0)), s.logical_and(s.ieq(s.load_u(prev_was_delta), s.uint(0)), s.fgt(ibl_int, s.float(1.0e-4)))))
-    var pdf_env = _pt_env_2d_cdf_pdf(s, env_cube, cur_dx, cur_dy, cur_dz)
+    var pdf_env = _pt_env_alias_pdf(s, b_hist, env_alias_off, cur_dx, cur_dy, cur_dz)
     s.store(miss_mis, _pt_mis_power2(s, s.load_f(prev_bsdf_pdf), pdf_env))
     s.end_if()
     var mw_f = s.load_f(miss_mis)
@@ -922,11 +1074,12 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.end_if()
     s.end_if()
 
-    # NEE 3: 2D-CDF HDRI / Environment Importance Sampling with Exact Matching Veach MIS PDF
+    # NEE 3: Precomputed 64x32 HDRI Vose Alias Table Importance Sampling with Exact Matching Veach MIS PDF
     s.begin_if(s.fgt(ibl_int, s.float(1.0e-4)))
     var u_e0 = _pt_rand_f01(s, rng)
     var u_e1 = _pt_rand_f01(s, rng)
-    var l_env = _pt_env_2d_cdf_sample(s, env_cube, u_e0, u_e1)
+    var u_e2 = _pt_rand_f01(s, rng)
+    var l_env = _pt_env_alias_sample(s, b_hist, env_alias_off, u_e0, u_e1, u_e2)
     var ndotl_e = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, l_env[0], l_env[1], l_env[2]))
     var ngdotl_e = emit_vec3_dot(s, gnx, gny, gnz, l_env[0], l_env[1], l_env[2])
     s.begin_if(s.logical_and(s.fgt(ndotl_e, s.float(0.005)), s.fgt(ngdotl_e, s.float(0.005))))
@@ -971,83 +1124,46 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     # Stop if no remaining bounces
     s.break_if(s.uge(s.iadd(b_cur, s.uint(1)), max_bounces))
 
-    # Multi-Lobe Indirect BSDF Importance Sampling (GGX-VNDF + Kulla-Conty + Clearcoat + Charlie Sheen + Cosine Diffuse)
-    var ess = s.nmax(s.float(0.05), s.fadd(lut_a, lut_b))
-    var kulla_scale = s.fdiv(s.fsub(s.float(1.0), ess), ess)
-    var kc_r = s.fma(f0_r, kulla_scale, s.float(1.0))
-    var kc_g = s.fma(f0_g, kulla_scale, s.float(1.0))
-    var kc_b = s.fma(f0_b, kulla_scale, s.float(1.0))
+    # Unified Multi-Lobe Indirect BSDF Importance Sampling via `aaa_bsdf.emit_bsdf_sample_spv`
+    # (Dupuy-Benyoub 2023 Spherical-Cap GGX-VNDF + Cosine Diffuse + `emit_bsdf_eval_spv` multi-lobe throughput)
     var cc_w = s.nclamp(s.load_f(g_cc), s.float(0.0), s.float(1.0))
     var cc_r = s.nclamp(s.load_f(g_ccr), s.float(0.03), s.float(1.0))
     var cc_fres = s.fmul(cc_w, s.fma(s.float(0.96), om_nv5_m, s.float(0.04)))
-    var cc_atten = s.fsub(s.float(1.0), s.fmul(cc_fres, s.float(0.5)))
-    var sheen_max = s.nmax(s.load_f(g_shr), s.nmax(s.load_f(g_shg), s.load_f(g_shb)))
-    var sheen_atten = s.fsub(s.float(1.0), s.fmul(s.nclamp(sheen_max, s.float(0.0), s.float(1.0)), s.float(0.28)))
+    var eff_spec_r = s.select_f(s.fgt(cc_fres, s.float(0.15)), s.nmin(rough, cc_r), rough)
 
     var u_lobe = _pt_rand_f01(s, rng)
     var u_b1 = _pt_rand_f01(s, rng)
     var u_b2 = _pt_rand_f01(s, rng)
-    var sample_spec = s.flt(u_lobe, p_spec)
+    var smp = emit_bsdf_sample_spv(s, nx, ny, nz, vx, vy, vz, eff_spec_r, p_spec, u_lobe, u_b1, u_b2)
+    var lx_b = smp[0]
+    var ly_b = smp[1]
+    var lz_b = smp[2]
+    var sample_spec = smp[4]
+    var ndotl_b = emit_vec3_dot(s, nx, ny, nz, lx_b, ly_b, lz_b)
+    var ngdotl_b = emit_vec3_dot(s, gnx, gny, gnz, lx_b, ly_b, lz_b)
+    s.break_if(s.logical_or(s.fle(ndotl_b, s.float(0.0001)), s.fle(ngdotl_b, s.float(0.0001))))
 
-    s.begin_if(sample_spec)
-    var eff_spec_r = s.select_f(s.fgt(cc_fres, s.float(0.15)), s.nmin(rough, cc_r), rough)
-    var l_sp = emit_heitz_bounded_vndf_dir(
-        s, nx, ny, nz, gnx, gny, gnz, vx, vy, vz, eff_spec_r, u_b1, u_b2, s.fgt(eff_spec_r, s.float(0.048)),
+    var bsdf_ind = emit_bsdf_eval_spv(
+        s, nx, ny, nz, vx, vy, vz, lx_b, ly_b, lz_b,
+        alb_r, alb_g, alb_b, f0_r, f0_g, f0_b, f90,
+        rough, metal,
+        cc_w, cc_r,
+        s.load_f(g_shr), s.load_f(g_shg), s.load_f(g_shb), s.load_f(g_sh_rgh),
+        s.load_f(g_sssr), s.load_f(g_sssg), s.load_f(g_sssb),
+        lut_a, lut_b,
     )
-    var ndotl_sp = emit_vec3_dot(s, nx, ny, nz, l_sp[0], l_sp[1], l_sp[2])
-    var ngdotl_sp = emit_vec3_dot(s, gnx, gny, gnz, l_sp[0], l_sp[1], l_sp[2])
-    s.break_if(s.logical_or(s.fle(ndotl_sp, s.float(0.0001)), s.fle(ngdotl_sp, s.float(0.0001))))
-    var h_sp = emit_vec3_normalize(s, s.fadd(vx, l_sp[0]), s.fadd(vy, l_sp[1]), s.fadd(vz, l_sp[2]))
-    var ndoth_sp = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_sp[0], h_sp[1], h_sp[2]))
-    var vdoth_sp = s.nmax(s.float(0.0), emit_vec3_dot(s, vx, vy, vz, h_sp[0], h_sp[1], h_sp[2]))
-    var om_sp = s.fsub(s.float(1.0), vdoth_sp)
-    var om2_sp = s.fmul(om_sp, om_sp)
-    var om5_sp = s.fmul(s.fmul(om2_sp, om2_sp), om_sp)
-    var f_sp_r = s.fma(s.fmul(s.fma(s.fsub(s.float(1.0), f0_r), om5_sp, f0_r), kc_r), cc_atten, cc_fres)
-    var f_sp_g = s.fma(s.fmul(s.fma(s.fsub(s.float(1.0), f0_g), om5_sp, f0_g), kc_g), cc_atten, cc_fres)
-    var f_sp_b = s.fma(s.fmul(s.fma(s.fsub(s.float(1.0), f0_b), om5_sp, f0_b), kc_b), cc_atten, cc_fres)
-
-    var alpha_sp = s.nmax(s.float(0.002), s.fmul(eff_spec_r, eff_spec_r))
-    var a2_sp = s.fmul(alpha_sp, alpha_sp)
-    var g1_l = s.fdiv(
-        s.fmul(s.float(2.0), ndotl_sp),
-        s.nmax(s.float(1.0e-4), s.fadd(ndotl_sp, s.fsqrt(s.fma(s.fmul(ndotl_sp, ndotl_sp), s.fsub(s.float(1.0), a2_sp), a2_sp)))),
-    )
-    var w_sp_scale = s.fdiv(g1_l, p_spec)
-    s.store(tp_r, s.fmul(s.load_f(tp_r), s.fmul(f_sp_r, w_sp_scale)))
-    s.store(tp_g, s.fmul(s.load_f(tp_g), s.fmul(f_sp_g, w_sp_scale)))
-    s.store(tp_b, s.fmul(s.load_f(tp_b), s.fmul(f_sp_b, w_sp_scale)))
-    s.store(rd_x, l_sp[0]); s.store(rd_y, l_sp[1]); s.store(rd_z, l_sp[2])
-    s.store(ray_rough_a, s.nmax(s.load_f(ray_rough_a), alpha_sp))
-    s.store(prev_bsdf_pdf, _pt_eval_bsdf_pdf(s, ndotl_sp, ndotv, ndoth_sp, eff_spec_r, p_spec, cc_w, cc_r))
+    var h_b = emit_vec3_normalize(s, s.fadd(vx, lx_b), s.fadd(vy, ly_b), s.fadd(vz, lz_b))
+    var ndoth_b = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_b[0], h_b[1], h_b[2]))
+    var pdf_b = _pt_eval_bsdf_pdf(s, ndotl_b, ndotv, ndoth_b, eff_spec_r, p_spec, cc_w, cc_r)
+    var inv_pdf_b = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-5), pdf_b))
+    s.store(tp_r, s.fmul(s.load_f(tp_r), s.fmul(bsdf_ind[0], inv_pdf_b)))
+    s.store(tp_g, s.fmul(s.load_f(tp_g), s.fmul(bsdf_ind[1], inv_pdf_b)))
+    s.store(tp_b, s.fmul(s.load_f(tp_b), s.fmul(bsdf_ind[2], inv_pdf_b)))
+    s.store(rd_x, lx_b); s.store(rd_y, ly_b); s.store(rd_z, lz_b)
+    var alpha_b = s.nmax(s.float(0.002), s.fmul(eff_spec_r, eff_spec_r))
+    s.store(ray_rough_a, s.select_f(sample_spec, s.nmax(s.load_f(ray_rough_a), alpha_b), s.float(0.5)))
+    s.store(prev_bsdf_pdf, pdf_b)
     s.store(prev_was_delta, s.uint(0))
-
-    s.begin_else()
-    var l_df = emit_cosine_hemisphere_dir(s, nx, ny, nz, u_b1, u_b2)
-    var ndotl_df = s.nmax(s.float(0.0001), emit_vec3_dot(s, nx, ny, nz, l_df[0], l_df[1], l_df[2]))
-    var ngdotl_df = emit_vec3_dot(s, gnx, gny, gnz, l_df[0], l_df[1], l_df[2])
-    s.break_if(s.fle(ngdotl_df, s.float(0.0001)))
-    var h_df = emit_vec3_normalize(s, s.fadd(vx, l_df[0]), s.fadd(vy, l_df[1]), s.fadd(vz, l_df[2]))
-    var ndoth_df = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_df[0], h_df[1], h_df[2]))
-    var vdoth_df = s.nmax(s.float(0.0), emit_vec3_dot(s, vx, vy, vz, h_df[0], h_df[1], h_df[2]))
-    var om_df = s.fsub(s.float(1.0), vdoth_df)
-    var om2_df = s.fmul(om_df, om_df)
-    var om5_df = s.fmul(s.fmul(om2_df, om2_df), om_df)
-    var f_df_r = s.fma(s.fsub(s.float(1.0), f0_r), om5_df, f0_r)
-    var f_df_g = s.fma(s.fsub(s.float(1.0), f0_g), om5_df, f0_g)
-    var f_df_b = s.fma(s.fsub(s.float(1.0), f0_b), om5_df, f0_b)
-    var inv_pd = s.fmul(s.fmul(cc_atten, sheen_atten), s.fdiv(one_m_met, s.fsub(s.float(1.0), p_spec)))
-    var kd_r = s.fma(alb_r, s.fmul(s.fsub(s.float(1.0), f_df_r), inv_pd), s.fmul(s.load_f(g_shr), s.float(0.25)))
-    var kd_g = s.fma(alb_g, s.fmul(s.fsub(s.float(1.0), f_df_g), inv_pd), s.fmul(s.load_f(g_shg), s.float(0.25)))
-    var kd_b = s.fma(alb_b, s.fmul(s.fsub(s.float(1.0), f_df_b), inv_pd), s.fmul(s.load_f(g_shb), s.float(0.25)))
-    s.store(tp_r, s.fmul(s.load_f(tp_r), kd_r))
-    s.store(tp_g, s.fmul(s.load_f(tp_g), kd_g))
-    s.store(tp_b, s.fmul(s.load_f(tp_b), kd_b))
-    s.store(rd_x, l_df[0]); s.store(rd_y, l_df[1]); s.store(rd_z, l_df[2])
-    s.store(ray_rough_a, s.float(0.5))
-    s.store(prev_bsdf_pdf, _pt_eval_bsdf_pdf(s, ndotl_df, ndotv, ndoth_df, rough, p_spec, cc_w, cc_r))
-    s.store(prev_was_delta, s.uint(0))
-    s.end_if()
 
     var eps_b = s.float(0.002)
     s.store(ro_x, s.fma(gnx, eps_b, hx))
@@ -1076,8 +1192,6 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var sample_b = _pt_sanitize_nonneg(s, s.load_f(rad_b))
     var samp_luma = s.fma(sample_r, s.float(0.2126), s.fma(sample_g, s.float(0.7152), s.fmul(sample_b, s.float(0.0722))))
 
-    var pix = s.iadd(s.imul(py, w_u), px)
-    var acc_base = s.iadd(accum_off, s.imul(pix, s.uint(UInt32(AAA_PT_ACCUM_WORDS))))
     var sum_r = s.fvar(sample_r)
     var sum_g = s.fvar(sample_g)
     var sum_b = s.fvar(sample_b)

@@ -357,9 +357,11 @@ struct VsmPageManager(Movable):
         world_max: Vec3,
         cascade_matrices: List[List[Float32]],
         use_cascades: Bool,
+        toroidal_offsets: List[Tuple[Int, Int]] = List[Tuple[Int, Int]](),
     ) -> Int:
         """Invalidates ONLY the VSM virtual pages overlapped by world-space `[world_min, world_max]`
-        across active cascades (+1 page border for PCSS), preserving all untouched static shadow pages.
+        across active cascades (+1 page border for PCSS), applying toroidal cascade slot wrap
+        `((lx + ox) & 63, (ly + oy) & 63)` when `toroidal_offsets` is supplied.
         Returns the number of virtual pages invalidated."""
         if len(cascade_matrices) == 0:
             self.invalidate_all()
@@ -398,16 +400,20 @@ struct VsmPageManager(Movable):
             var v1 = max(Float32(0.0), min(Float32(1.0), max_v))
             if use_cascades:
                 var q = vsm_cascade_quadrant_origin(ci)
+                var ox = (toroidal_offsets[ci][0] & 63) if ci < len(toroidal_offsets) else 0
+                var oy = (toroidal_offsets[ci][1] & 63) if ci < len(toroidal_offsets) else 0
                 var lx0 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(u0 * Float32(VSM_CASCADE_PAGES_DIM)) - 1))
                 var ly0 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(v0 * Float32(VSM_CASCADE_PAGES_DIM)) - 1))
                 var lx1 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(u1 * Float32(VSM_CASCADE_PAGES_DIM)) + 1))
                 var ly1 = max(0, min(VSM_CASCADE_PAGES_DIM - 1, Int(v1 * Float32(VSM_CASCADE_PAGES_DIM)) + 1))
                 for ly in range(ly0, ly1 + 1):
-                    var row = (q[1] + ly) * VSM_VIRTUAL_PAGES_DIM + q[0]
+                    var ty = (ly + oy) & 63
+                    var row = (q[1] + ty) * VSM_VIRTUAL_PAGES_DIM + q[0]
                     for lx in range(lx0, lx1 + 1):
-                        if self.virtual_valid[row + lx]:
+                        var tx = (lx + ox) & 63
+                        if self.virtual_valid[row + tx]:
                             invalidated += 1
-                        self.virtual_valid[row + lx] = False
+                        self.virtual_valid[row + tx] = False
             else:
                 var x0 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(u0 * Float32(VSM_VIRTUAL_PAGES_DIM)) - 1))
                 var y0 = max(0, min(VSM_VIRTUAL_PAGES_DIM - 1, Int(v0 * Float32(VSM_VIRTUAL_PAGES_DIM)) - 1))

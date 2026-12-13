@@ -2474,8 +2474,9 @@ def test_f15_f16_f19_staging_aliasing_growth_and_direct_present(mut ren: FlintAa
         and ren.buf_hdr_out.vk_suballoc_block == -2
         and ren.vis_img.suballoc_block == -2
         and ren.depth_img.suballoc_block == -2
-        and ren.post_alias_img.suballoc_block == -2,
-        "F16: Transient targets bound to aliased heaps with sentinel suballoc_block == -2",
+        and ren.tsr4_cur_img.suballoc_block == -2
+        and ren.tsr4_meta_img.suballoc_block == -2,
+        "F16: Transient targets (including real tsr4_cur_img/tsr4_meta_img) bound to aliased heaps with sentinel suballoc_block == -2",
     )
     _assert(
         ren.render_graph.aliased_buf_peak_bytes > 0
@@ -2501,6 +2502,8 @@ def test_f15_f16_f19_staging_aliasing_growth_and_direct_present(mut ren: FlintAa
     ren.draw_instance(small_e.mesh_id, trs(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)))
     _assert(ren.render_frame(capture_readback=True), "F15/F16: Steady-state frame rendered")
     _assert(ren.render_graph.buffer_barriers_emitted_last_frame > 0, "F16: AaaRenderGraph emits real VkBufferMemoryBarrier2 barriers")
+    _assert(ren.render_graph.last_callbacks_invoked >= 6, "F16/v10: True RenderGraph pass-callback executor invoked live passes")
+    _assert(ren.render_graph.last_executed_batches >= 2, "F16/v10: RenderGraph executor traversed compiled command batches")
     if ren.vk.has_side_queue():
         _assert(ren.last_async_compute_submits >= 1, "F16: VsmMarkPages executed via submit_side async compute queue")
     else:

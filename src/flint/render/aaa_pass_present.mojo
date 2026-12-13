@@ -457,10 +457,11 @@ def record_display_tonemap_and_ui_pass(
         push_scratch[6] = bitcast[DType.uint32](ui_time_sec)
         push_scratch[7] = bitcast[DType.uint32](ui_dpi_scale)
         push_scratch[8] = ui_global_flags
-        push_scratch[9] = UInt32(1) if hdr10_gfx_linear_bg else UInt32(glass_mip_off)
+        push_scratch[9] = UInt32(glass_mip_off)
         push_scratch[10] = UInt32(1) if is_srgb_sw else UInt32(0)
         push_scratch[11] = bitcast[DType.uint32](hdr_peak_nits)
         push_scratch[12] = bitcast[DType.uint32](hdr_paper_white_nits)
+        push_scratch[13] = UInt32(1) if hdr10_gfx_linear_bg else UInt32(0)
 
         if direct_used_gfx:
             vk.bind_graphics_pipeline(cur_slot, pipe_ui_present_gfx, pipe_layout, desc_set, push_scratch)

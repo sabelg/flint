@@ -351,6 +351,7 @@ def execute_effect_tree(
             eff_count = max(1, Int(Float32(eff_count) * (Float32(0.25) + Float32(0.75) * pulse)))
 
         # 4a. True connected ribbon strip carrier (`VFX_CARRIER_STRIP` / `VFX_KIND_PARTICLE_STRIP`)
+        # Flint v10: Rendered directly via indirect `vk.draw_indirect` ribbon graphics pipeline — no duplicate sprite emitter!
         var is_strip = el.kind == VFX_KIND_PARTICLE_STRIP or el.carrier == VFX_CARRIER_STRIP
         if is_strip:
             var strip = GpuRibbonStripDesc(
@@ -370,8 +371,9 @@ def execute_effect_tree(
             )
             frame.ribbon_strips.append(strip^)
             frame.report.strips_emitted += 1
+            continue
 
-        # 4b. True instanced GPU mesh particle carrier (`VFX_CARRIER_MESH`) — zero degradation!
+        # 4b. True instanced GPU mesh particle carrier (`VFX_CARRIER_MESH`) — indirect `vk.draw_indexed_indirect`, no duplicate sprite!
         if el.carrier == VFX_CARRIER_MESH:
             var m_inst = GpuMeshParticleInstance(
                 element_id=el.id,
@@ -388,6 +390,7 @@ def execute_effect_tree(
             )
             frame.mesh_instances.append(m_inst^)
             frame.report.meshes_emitted += 1
+            continue
 
         var flags = resolved.particle_flags | PARTICLE_FLAG_DEPTH_SORTED
         if el.blend == VFX_BLEND_ADDITIVE:
@@ -505,6 +508,8 @@ struct VfxBenchResult(Copyable, Movable):
     var score: Float32
     var total_degradations: Int
     var peak_emitters: Int
+    var peak_strips: Int
+    var peak_meshes: Int
     var peak_lights: Int
     var peak_decals: Int
     var has_screen_impulse: Bool
@@ -517,6 +522,8 @@ struct VfxBenchResult(Copyable, Movable):
         self.score = Float32(0.0)
         self.total_degradations = 0
         self.peak_emitters = 0
+        self.peak_strips = 0
+        self.peak_meshes = 0
         self.peak_lights = 0
         self.peak_decals = 0
         self.has_screen_impulse = False
@@ -529,6 +536,8 @@ struct VfxBenchResult(Copyable, Movable):
         self.score = copy.score
         self.total_degradations = copy.total_degradations
         self.peak_emitters = copy.peak_emitters
+        self.peak_strips = copy.peak_strips
+        self.peak_meshes = copy.peak_meshes
         self.peak_lights = copy.peak_lights
         self.peak_decals = copy.peak_decals
         self.has_screen_impulse = copy.has_screen_impulse
@@ -565,6 +574,8 @@ def evaluate_vfx_checklist(
             res.executable = False
         res.total_degradations += len(fr.report.degradations)
         res.peak_emitters = max(res.peak_emitters, fr.report.emitters_emitted)
+        res.peak_strips = max(res.peak_strips, fr.report.strips_emitted)
+        res.peak_meshes = max(res.peak_meshes, fr.report.meshes_emitted)
         res.peak_lights = max(res.peak_lights, fr.report.lights_emitted)
         res.peak_decals = max(res.peak_decals, fr.report.decals_emitted)
         if fr.screen.has_any_impulse():
@@ -584,7 +595,16 @@ def evaluate_vfx_checklist(
             r.failed_items.append(name)
 
     _check(res, "executable", res.executable)
-    _check(res, "has_visible_output", res.peak_emitters > 0 or res.peak_lights > 0 or res.peak_decals > 0 or res.has_screen_impulse)
+    _check(
+        res,
+        "has_visible_output",
+        res.peak_emitters > 0
+        or res.peak_strips > 0
+        or res.peak_meshes > 0
+        or res.peak_lights > 0
+        or res.peak_decals > 0
+        or res.has_screen_impulse,
+    )
     _check(res, "phase_appear", saw_appear)
     _check(res, "phase_peak_elements", saw_peak)
     _check(res, "phase_dissipate_or_loop", saw_end_fade)

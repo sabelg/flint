@@ -20,11 +20,13 @@ from flint.render.octa_impostor import (
     bake_octa_impostor_atlas,
     dir_to_hemi_oct,
     export_impostor_atlas_pngs,
-    export_impostor_rint_glsl,
     hemi_oct_to_dir,
     hemi_oct_tri_weights,
+    impostor_resolve_normal_ao_shader,
     impostor_visbuffer_fragment_shader,
     impostor_visbuffer_vertex_shader,
+    impostor_vsm_shadow_fragment_shader,
+    impostor_vsm_shadow_vertex_shader,
     raymarch_octa_impostor,
     stochastic_lod_select,
 )
@@ -80,9 +82,8 @@ def test_octa_impostor_bake_parallax_raymarch_and_stochastic_lod() raises:
     assert_equal(Int(pngs[0][1]), 80)  # 'P'
     assert_equal(Int(pngs[1][1]), 80)
     assert_equal(Int(pngs[2][1]), 80)
-    assert_true(export_impostor_rint_glsl().find("dirToHemiOct") >= 0)
 
-    # v8-A: verify linear vertex-color baking + 3-ring edge dilation + VisBuffer64 impostor shaders
+    # v8-A: verify linear vertex-color baking + 3-ring edge dilation + v10 3-frame parallax/VSM/AO shaders
     var colored_mesh = sphere(Float32(1.0), 14, True)
     var nv = len(colored_mesh.positions) // 3
     colored_mesh.colors = List[UInt8](capacity=nv * 4)
@@ -111,6 +112,12 @@ def test_octa_impostor_bake_parallax_raymarch_and_stochastic_lod() raises:
     assert_true(vs_rep.valid, "impostor_visbuffer_vertex_shader SPIR-V invalid")
     var fs_rep = validate_spirv_module(impostor_visbuffer_fragment_shader())
     assert_true(fs_rep.valid, "impostor_visbuffer_fragment_shader SPIR-V invalid")
+    var vsm_vs_rep = validate_spirv_module(impostor_vsm_shadow_vertex_shader())
+    assert_true(vsm_vs_rep.valid, "impostor_vsm_shadow_vertex_shader SPIR-V invalid")
+    var vsm_fs_rep = validate_spirv_module(impostor_vsm_shadow_fragment_shader())
+    assert_true(vsm_fs_rep.valid, "impostor_vsm_shadow_fragment_shader SPIR-V invalid")
+    var ao_rep = validate_spirv_module(impostor_resolve_normal_ao_shader())
+    assert_true(ao_rep.valid, "impostor_resolve_normal_ao_shader SPIR-V invalid")
 
 
 def test_fluvial_erosion_and_8_biome_forest_succession() raises:

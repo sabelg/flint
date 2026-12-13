@@ -10,7 +10,8 @@
   - Finite-shell parallax depth ray-marcher (`raymarch_octa_impostor`) preventing underside
     extrusion artifacts when viewed from below.
   - Shared-RNG coherent stochastic LOD dissolve (`stochastic_lod_select`) eliminating popping
-    between full-detail meshes and impostors, plus Vulkan `.rint` GLSL shader export.
+    between full-detail meshes and impostors, plus 100% Pure-Mojo SPIR-V 3-frame parallax
+    VisBuffer, Normal/AO resolve, and VSM shadow-caster pipelines.
 """
 from std.collections import List
 from std.math import abs, exp, floor, log, max, min, sqrt
@@ -19,7 +20,9 @@ from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.render.spirv import (
+    AaaSpirvModule,
     MODEL_FRAGMENT,
+    MODEL_GL_COMPUTE,
     MODEL_VERTEX,
     OP_LOAD,
     OP_STORE,
@@ -35,6 +38,7 @@ from flint.render.shader_dsl import (
     abs_f,
     clamp_f,
     max_f,
+    min_f,
     select_f,
 )
 from flint.render.aaa_visbuffer import (
@@ -43,10 +47,14 @@ from flint.render.aaa_visbuffer import (
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
     BIND_AAA_GLOBALS,
+    BIND_AAA_HDR_OUT,
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
+    BIND_AAA_VIS_TEX,
+    emit_vec3_normalize,
 )
 from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
+from flint.render.aaa_sky_atmosphere import emit_oct_encode_normal_spv
 
 
 @always_inline
@@ -561,59 +569,73 @@ def export_impostor_atlas_pngs(mut atlas: OctaImpostorAtlas) -> Tuple[List[UInt8
     return (p_alb^, p_nrm^, p_dep^)
 
 
-def export_impostor_rint_glsl() -> String:
-    """Exports a Vulkan `VK_KHR_ray_tracing_pipeline` parallax hemi-octahedral intersection shader."""
-    return (
-        "#version 460\n"
-        "#extension GL_EXT_ray_tracing : require\n"
-        "// Flint Engine v5 Hemi-Octahedral Parallax Impostor Intersection Shader (MIT)\n"
-        "vec2 dirToHemiOct(vec3 d) {\n"
-        "    d = normalize(vec3(d.x, max(0.0, d.y), d.z));\n"
-        "    vec2 o = d.xz / max(1e-6, abs(d.x) + d.y + abs(d.z));\n"
-        "    return clamp(vec2(0.5 * (o.x + o.y) + 0.5, 0.5 * (o.x - o.y) + 0.5), 0.0, 1.0);\n"
-        "}\n"
-        "vec3 hemiOctToDir(vec2 uv) {\n"
-        "    float ox = (uv.x + uv.y) - 1.0;\n"
-        "    float oz = uv.x - uv.y;\n"
-        "    float oy = max(0.0, 1.0 - abs(ox) - abs(oz));\n"
-        "    return normalize(vec3(ox, oy, oz));\n"
-        "}\n"
-        "// Coherent stochastic LOD dissolve (shared per-ray random u01 with mesh any-hit):\n"
-        "bool acceptImpostorLod(float dist, float lodStart, float lodEnd, float u01) {\n"
-        "    float t = clamp((dist - lodStart) / max(1e-4, lodEnd - lodStart), 0.0, 1.0);\n"
-        "    return u01 < t;\n"
-        "}\n"
-    )
+# ---------------------------------------------------------------------------
+# 4. Pure-Mojo `ShaderDsl` 3-Frame Parallax VisBuffer64, VSM Shadow & Normal/AO Resolve
+# ---------------------------------------------------------------------------
 
 
-# ---------------------------------------------------------------------------
-# 4. Pure-Mojo `ShaderDsl` VisBuffer64 Hemi-Octahedral Impostor Pipeline
-# ---------------------------------------------------------------------------
+def _emit_hemi_oct_tri_dsl(
+    mut dsl: ShaderDsl,
+    view_d: GpuVec3,
+    grid_n_f: GpuF32,
+) -> Tuple[GpuU32, GpuU32, GpuU32, GpuU32, GpuU32, GpuU32, GpuF32, GpuF32, GpuF32]:
+    """Emits exact 3-frame hemi-octahedral triangle cell selection & barycentric weights (`hemi_oct_tri_weights`)."""
+    var raw = dsl.raw_module()
+    var l1 = max_f(abs_f(view_d.x()) + max_f(view_d.y(), Float32(0.0)) + abs_f(view_d.z()), Float32(1e-6))
+    var ox = view_d.x() / l1
+    var oz = view_d.z() / l1
+    var ho_u = clamp_f(Float32(0.5) * (ox + oz) + Float32(0.5), Float32(0.0), Float32(1.0))
+    var ho_v = clamp_f(Float32(0.5) * (ox - oz) + Float32(0.5), Float32(0.0), Float32(1.0))
+    var gn_m1 = max_f(grid_n_f - Float32(1.0), Float32(1.0))
+    var gx = ho_u * gn_m1
+    var gy = ho_v * gn_m1
+    var fx_f = min_f(GpuF32(dsl.mod_addr, raw[].ffloor(gx.id)), gn_m1 - Float32(1.0))
+    var fy_f = min_f(GpuF32(dsl.mod_addr, raw[].ffloor(gy.id)), gn_m1 - Float32(1.0))
+    var tx = clamp_f(gx - fx_f, Float32(0.0), Float32(1.0))
+    var ty = clamp_f(gy - fy_f, Float32(0.0), Float32(1.0))
+    var x0 = GpuU32(dsl.mod_addr, raw[].uint_from_float(fx_f.id))
+    var y0 = GpuU32(dsl.mod_addr, raw[].uint_from_float(fy_f.id))
+    var upper = tx.ge(ty)
+    var x1 = x0 + UInt32(1)
+    var y1 = y0 + UInt32(1)
+    var x2 = GpuU32(dsl.mod_addr, raw[].select_u(upper.id, (x0 + UInt32(1)).id, x0.id))
+    var y2 = GpuU32(dsl.mod_addr, raw[].select_u(upper.id, y0.id, (y0 + UInt32(1)).id))
+    var w0 = select_f(upper, Float32(1.0) - tx, Float32(1.0) - ty)
+    var w1 = select_f(upper, ty, tx)
+    var w2 = select_f(upper, tx - ty, ty - tx)
+    return (x0, y0, x1, y1, x2, y2, w0, w1, w2)
 
 
 def impostor_visbuffer_vertex_shader() -> List[UInt32]:
-    """Pure-Mojo `ShaderDsl` VisBuffer64 vertex shader for hemi-octahedral billboard impostors.
+    """Pure-Mojo `ShaderDsl` VisBuffer64 vertex shader for 3-frame parallax hemi-octahedral impostors.
 
-    Reads instance world transform (`BIND_AAA_INSTANCES[inst_id * AAA_INSTANCE_WORDS]`) and camera
-    basis (`BIND_AAA_GLOBALS`), generates a camera-facing quad (`6` vertices per instance), maps
-    the object-space view direction to the nearest hemi-octahedral atlas cell `(gx, gy)`, and emits
-    `(atlas_uv, inst_id, mat_id)` for `impostor_visbuffer_fragment_shader`.
+    Computes the 3 nearest hemi-octahedral atlas cells and barycentric weights (`hemi_oct_tri_weights`),
+    camera-distance LOD parameter, and tangent-plane view vector for finite-shell parallax in
+    `impostor_visbuffer_fragment_shader`.
 
     Push constants:
       - `push[0]`: first_instance_id (UInt32)
       - `push[1]`: grid_n (UInt32, e.g. 4 or 8)
       - `push[2]`: impostor_radius_f32 (Float32)
-      - `push[3]`: bindless_depth_cov_slot (UInt32)
+      - `push[3]`: bindless_albedo_cov_slot (UInt32)
       - `push[4]`: meshlet_id_base (UInt32)
+      - `push[5]`: lod_start_f32 (Float32, 0 = always accept)
+      - `push[6]`: lod_end_f32 (Float32)
+      - `push[7]`: bindless_normal_slot (UInt32)
+      - `push[8]`: bindless_depth_slot (UInt32, >= AAA_MAX_BINDLESS uses slot 3)
+      - `push[9]`: parallax_scale_f32 (Float32, default 0.18 when 0)
     """
     var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
     var b_inst = dsl.buffer[AAA_INSTANCE_WORDS](BIND_AAA_INSTANCES)
     var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
 
     var raw = dsl.raw_module()
-    var out_uv = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=0, flat=False)
+    var out_uv_dist = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec4, location=0, flat=False)
     var out_vis = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec2, location=1, flat=True)
-    var out_slot = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uint, location=2, flat=True)
+    var out_cells_a = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec4, location=2, flat=True)
+    var out_cells_b = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec4, location=3, flat=True)
+    var out_weights = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec4, location=4, flat=True)
+    var out_view_tan = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec2, location=5, flat=False)
 
     var vtx_id = GpuU32(dsl.mod_addr, raw[].vertex_index())
     var inst_slot = GpuU32(dsl.mod_addr, raw[].instance_index())
@@ -623,22 +645,22 @@ def impostor_visbuffer_vertex_shader() -> List[UInt32]:
     var radius = max_f(dsl.push_f32(2), Float32(0.05))
     var tex_slot = dsl.push_u32(3)
     var ml_id = dsl.push_u32(4)
+    var depth_slot = dsl.push_u32(8)
+    var p_scale_raw = dsl.push_f32(9)
+    var parallax_scale = select_f(p_scale_raw.gt(Float32(1e-4)), p_scale_raw, dsl.f32(0.18))
 
     var ibase = b_inst.base_word(inst_id)
-    # World center from column 3 of instance model matrix (`words 12..14`)
     var cx = b_inst.load_f32(ibase + UInt32(12))
     var cy = b_inst.load_f32(ibase + UInt32(13))
     var cz = b_inst.load_f32(ibase + UInt32(14))
     var mat_id = b_inst.load_u32(ibase + UInt32(32))
 
-    # Camera position & basis from `BIND_AAA_GLOBALS` (`[32..34]` pos, `[40..42]` right, `[44..46]` up)
     var cam_x = b_glob.load_f32(dsl.u32(32))
     var cam_y = b_glob.load_f32(dsl.u32(33))
     var cam_z = b_glob.load_f32(dsl.u32(34))
     var rgt = GpuVec3(b_glob.load_f32(dsl.u32(40)), b_glob.load_f32(dsl.u32(41)), b_glob.load_f32(dsl.u32(42))).normalized()
     var up_v = GpuVec3(b_glob.load_f32(dsl.u32(44)), b_glob.load_f32(dsl.u32(45)), b_glob.load_f32(dsl.u32(46))).normalized()
 
-    # Quad corner from `vtx_id % 6`: (0=(-1,-1), 1=(1,-1), 2=(1,1), 3=(-1,-1), 4=(1,1), 5=(-1,1))
     var c_idx = vtx_id % UInt32(6)
     var is_r = c_idx.eq(UInt32(1)) | c_idx.eq(UInt32(2)) | c_idx.eq(UInt32(4))
     var is_t = c_idx.eq(UInt32(2)) | c_idx.eq(UInt32(4)) | c_idx.eq(UInt32(5))
@@ -663,37 +685,40 @@ def impostor_visbuffer_vertex_shader() -> List[UInt32]:
         clip.w().id,
     )
 
-    # Hemi-octahedral view cell selection from camera-to-object view direction
-    var view_d = GpuVec3(cam_x - cx, max_f(cam_y - cy, Float32(0.0)), cam_z - cz).normalized()
-    var l1 = max_f(abs_f(view_d.x()) + view_d.y() + abs_f(view_d.z()), Float32(1e-6))
-    var ox = view_d.x() / l1
-    var oz = view_d.z() / l1
-    var ho_u = clamp_f(Float32(0.5) * (ox + oz) + Float32(0.5), Float32(0.0), Float32(0.9999))
-    var ho_v = clamp_f(Float32(0.5) * (ox - oz) + Float32(0.5), Float32(0.0), Float32(0.9999))
-    var cell_x = GpuF32(dsl.mod_addr, raw[].ffloor((ho_u * grid_n_f).id))
-    var cell_y = GpuF32(dsl.mod_addr, raw[].ffloor((ho_v * grid_n_f).id))
-    var inv_gn = Float32(1.0) / grid_n_f
-    var atlas_u = (cell_x + lu) * inv_gn
-    var atlas_v = (cell_y + lv) * inv_gn
+    var dx_c = cam_x - cx
+    var dy_c = cam_y - cy
+    var dz_c = cam_z - cz
+    var dist = GpuF32(dsl.mod_addr, raw[].fsqrt((dx_c * dx_c + dy_c * dy_c + dz_c * dz_c + Float32(1e-6)).id))
+    var view_d = GpuVec3(dx_c, max_f(dy_c, Float32(0.0)), dz_c).normalized()
+    var tri = _emit_hemi_oct_tri_dsl(dsl, view_d, grid_n_f)
 
-    # Pack VisBuffer64 payload matching `aaa_visbuffer.mojo` (`vis0 = inst_lo<<22 | (ml+1)`, `vis1 = mat<<16 | inst_hi<<8 | tri`)
+    # Tangent-plane view ray for finite-shell parallax UV offset per corner
+    var frag_ray = GpuVec3(wp.x() - cam_x, wp.y() - cam_y, wp.z() - cam_z).normalized()
+    var tan_u = frag_ray.x() * rgt.x() + frag_ray.y() * rgt.y() + frag_ray.z() * rgt.z()
+    var tan_v = -(frag_ray.x() * up_v.x() + frag_ray.y() * up_v.y() + frag_ray.z() * up_v.z())
+
     var inst_lo = inst_id & UInt32(0x3FF)
     var inst_hi = (inst_id >> UInt32(10)) & UInt32(0xFF)
     var vis0 = (inst_lo << UInt32(22)) | ((ml_id + UInt32(1)) & UInt32(0x3FFFFF))
     var vis1 = ((mat_id & UInt32(0xFFFF)) << UInt32(16)) | (inst_hi << UInt32(8))
 
-    emit(raw[].code, OP_STORE, out_uv[1], raw[].vec2(atlas_u.id, atlas_v.id))
+    emit(raw[].code, OP_STORE, out_uv_dist[1], raw[].vec4(lu.id, lv.id, dist.id, grid_n_f.id))
     emit(raw[].code, OP_STORE, out_vis[1], raw[].uvec2(vis0.id, vis1.id))
-    emit(raw[].code, OP_STORE, out_slot[1], tex_slot.id)
+    emit(raw[].code, OP_STORE, out_cells_a[1], raw[].uvec4(tri[0].id, tri[1].id, tri[2].id, tri[3].id))
+    emit(raw[].code, OP_STORE, out_cells_b[1], raw[].uvec4(tri[4].id, tri[5].id, tex_slot.id, depth_slot.id))
+    emit(raw[].code, OP_STORE, out_weights[1], raw[].vec4(tri[6].id, tri[7].id, tri[8].id, parallax_scale.id))
+    emit(raw[].code, OP_STORE, out_view_tan[1], raw[].vec2(tan_u.id, tan_v.id))
     return dsl.finish()
 
 
 def impostor_visbuffer_fragment_shader() -> List[UInt32]:
-    """Pure-Mojo `ShaderDsl` VisBuffer64 fragment shader for hemi-octahedral impostors.
+    """Pure-Mojo `ShaderDsl` VisBuffer64 fragment shader for 3-frame parallax hemi-octahedral impostors.
 
-    Samples the bindless impostor atlas alpha/coverage channel at `in_uv`, discards transparent
-    silhouette fragments (`OpKill` when `alpha < 0.5`), and writes the `R32G32_UINT` VisBuffer64
-    payload directly into the active unified VisBuffer render pass.
+    Evaluates:
+      1. Coherent screen-space `stochastic_lod_select` LOD dither discard when `push[6] > push[5]`.
+      2. 3-frame finite-shell parallax UV shift (`depth_cov` channel) across the 3 barycentric
+         hemi-octahedral frames `(c0, c1, c2)`.
+      3. 3-frame weighted coverage cutout (`OpKill` when `cov < 0.5`) and `R32G32_UINT` VisBuffer64 output.
     """
     var dsl = ShaderDsl(
         exec_model=MODEL_FRAGMENT,
@@ -704,19 +729,63 @@ def impostor_visbuffer_fragment_shader() -> List[UInt32]:
     var raw = dsl.raw_module()
     var bindless_arr = raw[].bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
 
-    var in_uv = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec2, location=0, flat=False)
+    var in_uv_dist = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec4, location=0, flat=False)
     var in_vis = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uvec2, location=1, flat=True)
-    var in_slot = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uint, location=2, flat=True)
+    var in_cells_a = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uvec4, location=2, flat=True)
+    var in_cells_b = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uvec4, location=3, flat=True)
+    var in_weights = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec4, location=4, flat=True)
+    var in_view_tan = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec2, location=5, flat=False)
     var out_vis = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec2, location=0, flat=False)
 
-    var uv_id = raw[].fresh()
-    emit(raw[].code, OP_LOAD, raw[].type_vec2, uv_id, in_uv[1])
+    var uvd_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_vec4, uvd_id, in_uv_dist[1])
     var vis_id = raw[].fresh()
     emit(raw[].code, OP_LOAD, raw[].type_uvec2, vis_id, in_vis[1])
-    var slot_id = raw[].fresh()
-    emit(raw[].code, OP_LOAD, raw[].type_uint, slot_id, in_slot[1])
+    var ca_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uvec4, ca_id, in_cells_a[1])
+    var cb_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uvec4, cb_id, in_cells_b[1])
+    var wt_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_vec4, wt_id, in_weights[1])
+    var vt_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_vec2, vt_id, in_view_tan[1])
 
-    var slot_u = GpuU32(dsl.mod_addr, slot_id)
+    var lu = GpuF32(dsl.mod_addr, raw[].extract_f(uvd_id, 0))
+    var lv = GpuF32(dsl.mod_addr, raw[].extract_f(uvd_id, 1))
+    var dist = GpuF32(dsl.mod_addr, raw[].extract_f(uvd_id, 2))
+    var grid_n_f = max_f(GpuF32(dsl.mod_addr, raw[].extract_f(uvd_id, 3)), Float32(2.0))
+    var inv_gn = Float32(1.0) / grid_n_f
+
+    # 1. Coherent stochastic LOD dissolve (`stochastic_lod_select`)
+    var lod_start = dsl.push_f32(5)
+    var lod_end = dsl.push_f32(6)
+    dsl.if_then(lod_end.gt(lod_start + Float32(1e-3)))
+    var fc = raw[].frag_coord()
+    var fx_u = GpuU32(dsl.mod_addr, raw[].uint_from_float(raw[].extract_f(fc, 0)))
+    var fy_u = GpuU32(dsl.mod_addr, raw[].uint_from_float(raw[].extract_f(fc, 1)))
+    var h = (fx_u * UInt32(1973) + fy_u * UInt32(9277) + UInt32(26699))
+    var h2 = (h ^ (h >> UInt32(13))) * UInt32(1274126177)
+    var u01 = ((h2 ^ (h2 >> UInt32(16))) & UInt32(0xFFFF)).to_f32() * Float32(1.0 / 65535.0)
+    var lod_t = clamp_f((dist - lod_start) / max_f(lod_end - lod_start, Float32(1e-4)), Float32(0.0), Float32(1.0))
+    raw[].discard_if(u01.ge(lod_t).id)
+    dsl.end_if()
+
+    var x0 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 0)).to_f32()
+    var y0 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 1)).to_f32()
+    var x1 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 2)).to_f32()
+    var y1 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 3)).to_f32()
+    var x2 = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 0)).to_f32()
+    var y2 = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 1)).to_f32()
+    var slot_u = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 2))
+    var depth_slot_u = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 3))
+
+    var w0 = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 0))
+    var w1 = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 1))
+    var w2 = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 2))
+    var p_scale = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 3))
+    var tan_u = GpuF32(dsl.mod_addr, raw[].extract_f(vt_id, 0))
+    var tan_v = GpuF32(dsl.mod_addr, raw[].extract_f(vt_id, 1))
+
     var vis1 = GpuU32(dsl.mod_addr, raw[].extract_u(vis_id, 1))
     var mat_id = vis1 >> UInt32(16)
     var m_w24 = b_mats.load_u32(b_mats.base_word(mat_id) + UInt32(24))
@@ -725,13 +794,265 @@ def impostor_visbuffer_fragment_shader() -> List[UInt32]:
     dsl.if_then(slot_u.ge(UInt32(AAA_MAX_BINDLESS)))
     use_slot.set(mat_alb_slot)
     dsl.end_if()
-
     var eff_slot = use_slot.get()
+    var eff_dslot_v = dsl.var_u32(depth_slot_u)
+    dsl.if_then(depth_slot_u.ge(UInt32(AAA_MAX_BINDLESS)))
+    eff_dslot_v.set(eff_slot)
+    dsl.end_if()
+    var eff_dslot = eff_dslot_v.get()
+
+    # 2. 3-frame finite-shell parallax UV shift & weighted coverage blend
     dsl.if_then(eff_slot.lt(UInt32(AAA_MAX_BINDLESS)))
-    var tex_rgba = raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv_id, raw[].float(0.0))
-    var alpha = GpuF32(dsl.mod_addr, raw[].extract_f(tex_rgba, 3))
-    raw[].discard_if(alpha.lt(Float32(0.5)).id)
+    var uv0_base = raw[].vec2(((x0 + lu) * inv_gn).id, ((y0 + lv) * inv_gn).id)
+    var uv1_base = raw[].vec2(((x1 + lu) * inv_gn).id, ((y1 + lv) * inv_gn).id)
+    var uv2_base = raw[].vec2(((x2 + lu) * inv_gn).id, ((y2 + lv) * inv_gn).id)
+    var d0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv0_base, raw[].float(0.0)), 0))
+    var d1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv1_base, raw[].float(0.0)), 0))
+    var d2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv2_base, raw[].float(0.0)), 0))
+    var s0 = clamp_f(d0 - Float32(0.5), Float32(-0.5), Float32(0.5)) * p_scale
+    var s1 = clamp_f(d1 - Float32(0.5), Float32(-0.5), Float32(0.5)) * p_scale
+    var s2 = clamp_f(d2 - Float32(0.5), Float32(-0.5), Float32(0.5)) * p_scale
+    var uv0_p = raw[].vec2(((x0 + clamp_f(lu + tan_u * s0, Float32(0.0), Float32(1.0))) * inv_gn).id, ((y0 + clamp_f(lv + tan_v * s0, Float32(0.0), Float32(1.0))) * inv_gn).id)
+    var uv1_p = raw[].vec2(((x1 + clamp_f(lu + tan_u * s1, Float32(0.0), Float32(1.0))) * inv_gn).id, ((y1 + clamp_f(lv + tan_v * s1, Float32(0.0), Float32(1.0))) * inv_gn).id)
+    var uv2_p = raw[].vec2(((x2 + clamp_f(lu + tan_u * s2, Float32(0.0), Float32(1.0))) * inv_gn).id, ((y2 + clamp_f(lv + tan_v * s2, Float32(0.0), Float32(1.0))) * inv_gn).id)
+    var a0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv0_p, raw[].float(0.0)), 3))
+    var a1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv1_p, raw[].float(0.0)), 3))
+    var a2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv2_p, raw[].float(0.0)), 3))
+    var cov = w0 * a0 + w1 * a1 + w2 * a2
+    raw[].discard_if(cov.lt(Float32(0.5)).id)
     dsl.end_if()
 
     emit(raw[].code, OP_STORE, out_vis[1], vis_id)
     return dsl.finish()
+
+
+def impostor_vsm_shadow_vertex_shader() -> List[UInt32]:
+    """Matching VSM shadow-caster vertex shader for 3-frame hemi-octahedral impostors.
+
+    Projects light-facing impostor quads into the active VSM cascade light-space view-projection matrix
+    (`BIND_AAA_GLOBALS[144 + cascade * 16]`) and forwards 3-frame hemi-octahedral cells + weights to
+    `impostor_vsm_shadow_fragment_shader` so impostors cast matching silhouette shadows.
+    Push[0]=first_inst, Push[1]=grid_n, Push[2]=radius, Push[3]=cov_slot, Push[4]=cascade_idx,
+    Push[5]=depth_slot, Push[6]=parallax_scale.
+    """
+    var dsl = ShaderDsl(exec_model=MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var b_inst = dsl.buffer[AAA_INSTANCE_WORDS](BIND_AAA_INSTANCES)
+    var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
+
+    var raw = dsl.raw_module()
+    var out_uv_gn = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec4, location=0, flat=False)
+    var out_cells_a = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec4, location=1, flat=True)
+    var out_cells_b = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_uvec4, location=2, flat=True)
+    var out_weights = raw[].add_stage_io(STORAGE_OUTPUT, raw[].type_vec4, location=3, flat=True)
+
+    var vtx_id = GpuU32(dsl.mod_addr, raw[].vertex_index())
+    var inst_slot = GpuU32(dsl.mod_addr, raw[].instance_index())
+    var inst_id = dsl.push_u32(0) + inst_slot
+    var grid_n_f = max_f(dsl.push_u32(1).to_f32(), Float32(2.0))
+    var radius = max_f(dsl.push_f32(2), Float32(0.05))
+    var cov_slot = dsl.push_u32(3)
+    var cascade = dsl.push_u32(4) & UInt32(3)
+    var depth_slot = dsl.push_u32(5)
+    var p_raw = dsl.push_f32(6)
+    var p_scale = select_f(p_raw.gt(Float32(1e-4)), p_raw, dsl.f32(0.12))
+
+    var ibase = b_inst.base_word(inst_id)
+    var cx = b_inst.load_f32(ibase + UInt32(12))
+    var cy = b_inst.load_f32(ibase + UInt32(13))
+    var cz = b_inst.load_f32(ibase + UInt32(14))
+
+    # Build orthonormal billboard basis perpendicular to sun light direction (`globals[48..50]`)
+    var l_dir = GpuVec3(
+        b_glob.load_f32(dsl.u32(48)),
+        max_f(b_glob.load_f32(dsl.u32(49)), Float32(0.05)),
+        b_glob.load_f32(dsl.u32(50)),
+    ).normalized()
+    var rgt = GpuVec3(-l_dir.z(), dsl.f32(0.0), l_dir.x()).normalized()
+    var up_v = GpuVec3(
+        l_dir.y() * rgt.z() - l_dir.z() * rgt.y(),
+        l_dir.z() * rgt.x() - l_dir.x() * rgt.z(),
+        l_dir.x() * rgt.y() - l_dir.y() * rgt.x(),
+    ).normalized()
+
+    var c_idx = vtx_id % UInt32(6)
+    var is_r = c_idx.eq(UInt32(1)) | c_idx.eq(UInt32(2)) | c_idx.eq(UInt32(4))
+    var is_t = c_idx.eq(UInt32(2)) | c_idx.eq(UInt32(4)) | c_idx.eq(UInt32(5))
+    var qx = select_f(is_r, dsl.f32(1.0), dsl.f32(-1.0))
+    var qy = select_f(is_t, dsl.f32(1.0), dsl.f32(-1.0))
+    var lu = select_f(is_r, dsl.f32(1.0), dsl.f32(0.0))
+    var lv = select_f(is_t, dsl.f32(0.0), dsl.f32(1.0))
+
+    var wp = GpuVec3(
+        cx + (rgt.x() * qx + up_v.x() * qy) * radius,
+        cy + (rgt.y() * qx + up_v.y() * qy) * radius,
+        cz + (rgt.z() * qx + up_v.z() * qy) * radius,
+    )
+    var lvp = b_glob.load_mat4(dsl.u32(144) + cascade * UInt32(16))
+    var clip = lvp.mul_point(wp)
+    raw[].write_clip_position(clip.x().id, clip.y().id, clip.z().id, clip.w().id)
+
+    var tri = _emit_hemi_oct_tri_dsl(dsl, l_dir, grid_n_f)
+    emit(raw[].code, OP_STORE, out_uv_gn[1], raw[].vec4(lu.id, lv.id, grid_n_f.id, p_scale.id))
+    emit(raw[].code, OP_STORE, out_cells_a[1], raw[].uvec4(tri[0].id, tri[1].id, tri[2].id, tri[3].id))
+    emit(raw[].code, OP_STORE, out_cells_b[1], raw[].uvec4(tri[4].id, tri[5].id, cov_slot.id, depth_slot.id))
+    emit(raw[].code, OP_STORE, out_weights[1], raw[].vec4(tri[6].id, tri[7].id, tri[8].id, dsl.f32(0.0).id))
+    return dsl.finish()
+
+
+def impostor_vsm_shadow_fragment_shader() -> List[UInt32]:
+    """Matching VSM shadow-caster depth-only fragment shader with 3-frame hemi-octahedral alpha cutout."""
+    var dsl = ShaderDsl(
+        exec_model=MODEL_FRAGMENT,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+    )
+    var raw = dsl.raw_module()
+    var bindless_arr = raw[].bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+
+    var in_uv_gn = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec4, location=0, flat=False)
+    var in_cells_a = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uvec4, location=1, flat=True)
+    var in_cells_b = raw[].add_stage_io(STORAGE_INPUT, raw[].type_uvec4, location=2, flat=True)
+    var in_weights = raw[].add_stage_io(STORAGE_INPUT, raw[].type_vec4, location=3, flat=True)
+
+    var ug_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_vec4, ug_id, in_uv_gn[1])
+    var ca_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uvec4, ca_id, in_cells_a[1])
+    var cb_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_uvec4, cb_id, in_cells_b[1])
+    var wt_id = raw[].fresh()
+    emit(raw[].code, OP_LOAD, raw[].type_vec4, wt_id, in_weights[1])
+
+    var lu = GpuF32(dsl.mod_addr, raw[].extract_f(ug_id, 0))
+    var lv = GpuF32(dsl.mod_addr, raw[].extract_f(ug_id, 1))
+    var inv_gn = Float32(1.0) / max_f(GpuF32(dsl.mod_addr, raw[].extract_f(ug_id, 2)), Float32(2.0))
+    var x0 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 0)).to_f32()
+    var y0 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 1)).to_f32()
+    var x1 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 2)).to_f32()
+    var y1 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 3)).to_f32()
+    var x2 = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 0)).to_f32()
+    var y2 = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 1)).to_f32()
+    var cov_slot = GpuU32(dsl.mod_addr, raw[].extract_u(cb_id, 2))
+    var w0 = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 0))
+    var w1 = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 1))
+    var w2 = GpuF32(dsl.mod_addr, raw[].extract_f(wt_id, 2))
+
+    dsl.if_then(cov_slot.lt(UInt32(AAA_MAX_BINDLESS)))
+    var uv0 = raw[].vec2(((x0 + lu) * inv_gn).id, ((y0 + lv) * inv_gn).id)
+    var uv1 = raw[].vec2(((x1 + lu) * inv_gn).id, ((y1 + lv) * inv_gn).id)
+    var uv2 = raw[].vec2(((x2 + lu) * inv_gn).id, ((y2 + lv) * inv_gn).id)
+    var a0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv0, raw[].float(0.0)), 3))
+    var a1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv1, raw[].float(0.0)), 3))
+    var a2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv2, raw[].float(0.0)), 3))
+    var cov = w0 * a0 + w1 * a1 + w2 * a2
+    raw[].discard_if(cov.lt(Float32(0.5)).id)
+    dsl.end_if()
+    return dsl.finish()
+
+
+def impostor_resolve_normal_ao_shader() -> List[UInt32]:
+    """Compute resolve pass for impostor pixels in `BIND_AAA_VIS_TEX`: blends 3-frame hemi-octahedral
+    object-space normals (`normal_spread` slot) and baked AO (`albedo_ao` alpha) into `BIND_AAA_HDR_OUT`.
+
+    Push[0]=render_w, Push[1]=render_h, Push[2]=grid_n, Push[3]=albedo_ao_slot, Push[4]=normal_slot,
+    Push[5]=impostor_ml_id, Push[6]=ao_strength_bits.
+    """
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+    )
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_inst = s.buffer(BIND_AAA_INSTANCES)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var grid_n_f = s.nmax(s.float(2.0), s.float_from_uint(s.push_word(2)))
+    var alb_slot = s.push_word(3)
+    var nrm_slot = s.push_word(4)
+    var imp_ml_id = s.push_word(5)
+    var ao_str = s.push_float(6)
+    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+
+    var vis = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
+    var vis0 = s.extract_u(vis, 0)
+    var vis1 = s.extract_u(vis, 1)
+    var ml_p1 = s.bit_and(vis0, s.uint(0x3FFFFF))
+    s.return_if(s.ine(ml_p1, s.iadd(imp_ml_id, s.uint(1))))
+
+    var inst_lo = s.shr(vis0, s.uint(22))
+    var inst_hi = s.bit_and(s.shr(vis1, s.uint(8)), s.uint(0xFF))
+    var inst_id = s.bit_or(inst_lo, s.shl(inst_hi, s.uint(10)))
+    var ib = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var cx = s.load_float(b_inst, s.iadd(ib, s.uint(12)))
+    var cy = s.load_float(b_inst, s.iadd(ib, s.uint(13)))
+    var cz = s.load_float(b_inst, s.iadd(ib, s.uint(14)))
+    var cam_x = s.load_float(b_globals, s.uint(32))
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var cam_z = s.load_float(b_globals, s.uint(34))
+
+    var vd = emit_vec3_normalize(s, s.fsub(cam_x, cx), s.nmax(s.float(0.0), s.fsub(cam_y, cy)), s.fsub(cam_z, cz))
+    var l1 = s.nmax(s.float(1e-6), s.fadd(s.fadd(s.fabs(vd[0]), vd[1]), s.fabs(vd[2])))
+    var ox = s.fdiv(vd[0], l1)
+    var oz = s.fdiv(vd[2], l1)
+    var ho_u = s.nclamp(s.fma(s.fadd(ox, oz), s.float(0.5), s.float(0.5)), s.float(0.0), s.float(1.0))
+    var ho_v = s.nclamp(s.fma(s.fsub(ox, oz), s.float(0.5), s.float(0.5)), s.float(0.0), s.float(1.0))
+    var gn_m1 = s.nmax(s.float(1.0), s.fsub(grid_n_f, s.float(1.0)))
+    var gx = s.fmul(ho_u, gn_m1)
+    var gy = s.fmul(ho_v, gn_m1)
+    var fx = s.nmin(s.ffloor(gx), s.fsub(gn_m1, s.float(1.0)))
+    var fy = s.nmin(s.ffloor(gy), s.fsub(gn_m1, s.float(1.0)))
+    var tx = s.nclamp(s.fsub(gx, fx), s.float(0.0), s.float(1.0))
+    var ty = s.nclamp(s.fsub(gy, fy), s.float(0.0), s.float(1.0))
+    var upper = s.fge(tx, ty)
+    var w0 = s.select_f(upper, s.fsub(s.float(1.0), tx), s.fsub(s.float(1.0), ty))
+    var w1 = s.select_f(upper, ty, tx)
+    var w2 = s.select_f(upper, s.fsub(tx, ty), s.fsub(ty, tx))
+    var c2x = s.select_f(upper, s.fadd(fx, s.float(1.0)), fx)
+    var c2y = s.select_f(upper, fy, s.fadd(fy, s.float(1.0)))
+    var inv_gn = s.fdiv(s.float(1.0), grid_n_f)
+
+    # Sample cell centers (`+0.5`) across the 3 blended hemi-octahedral frames for normal & AO
+    var uv0 = s.vec2(s.fmul(s.fadd(fx, s.float(0.5)), inv_gn), s.fmul(s.fadd(fy, s.float(0.5)), inv_gn))
+    var uv1 = s.vec2(s.fmul(s.fadd(fx, s.float(1.5)), inv_gn), s.fmul(s.fadd(fy, s.float(1.5)), inv_gn))
+    var uv2 = s.vec2(s.fmul(s.fadd(c2x, s.float(0.5)), inv_gn), s.fmul(s.fadd(c2y, s.float(0.5)), inv_gn))
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var hb = s.imul(pix, s.uint(8))
+
+    s.begin_if(s.ult(nrm_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var n0 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv0, s.float(0.0))
+    var n1 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv1, s.float(0.0))
+    var n2 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv2, s.float(0.0))
+    var bx = s.fma(w0, s.extract_f(n0, 0), s.fma(w1, s.extract_f(n1, 0), s.fmul(w2, s.extract_f(n2, 0))))
+    var by = s.fma(w0, s.extract_f(n0, 1), s.fma(w1, s.extract_f(n1, 1), s.fmul(w2, s.extract_f(n2, 1))))
+    var bz = s.fma(w0, s.extract_f(n0, 2), s.fma(w1, s.extract_f(n1, 2), s.fmul(w2, s.extract_f(n2, 2))))
+    var wn = emit_vec3_normalize(
+        s,
+        s.fma(bx, s.float(2.0), s.float(-1.0)),
+        s.fma(by, s.float(2.0), s.float(-1.0)),
+        s.fma(bz, s.float(2.0), s.float(-1.0)),
+    )
+    var oct_n = emit_oct_encode_normal_spv(s, wn[0], wn[1], wn[2])
+    s.store_float(b_hdr, s.iadd(hb, s.uint(6)), oct_n[0])
+    s.store_float(b_hdr, s.iadd(hb, s.uint(7)), oct_n[1])
+    s.end_if()
+
+    s.begin_if(s.ult(alb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var a0 = s.extract_f(s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0)), 3)
+    var a1 = s.extract_f(s.sample_bindless_lod(bindless_arr, alb_slot, uv1, s.float(0.0)), 3)
+    var a2 = s.extract_f(s.sample_bindless_lod(bindless_arr, alb_slot, uv2, s.float(0.0)), 3)
+    var ao_val = s.nclamp(s.fma(w0, a0, s.fma(w1, a1, s.fmul(w2, a2))), s.float(0.15), s.float(1.0))
+    var ao_mul = s.fsub(s.float(1.0), s.fmul(ao_str, s.fsub(s.float(1.0), ao_val)))
+    s.store_float(b_hdr, hb, s.fmul(s.load_float(b_hdr, hb), ao_mul))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(1))), ao_mul))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fmul(s.load_float(b_hdr, s.iadd(hb, s.uint(2))), ao_mul))
+    s.end_if()
+    return s.finish()

@@ -1,4 +1,9 @@
-"""Area D round 3 (sota:camera): HDR display output (HDR10 PQ and scRGB) as a display mapping after AgX.
+"""[DEPRECATED in Flint v10] Legacy Area D round 3 (sota:camera) HDR display mapping helper.
+
+DEPRECATED: Superseded at runtime by the canonical closed-loop HDR10 PQ / Extended Linear scRGB
+display pipeline in `aaa_pass_present.mojo` (`record_display_tonemap_and_ui_pass`) and
+`aaa_post_tsr.mojo` (`aaa_display_tonemap_shader`, `HdrDisplayConfig`). Retained solely for
+source compatibility with `sota_camera_post.mojo` and legacy math unit tests.
 
 Pipeline. The SDR path stays exactly as it was: scene-referred HDR -> exposure -> AgX (Rec.709, sRGB
 encoded, then the display grade) -> 8-bit BGRA. With `SotaHdrOutput.enable` and an HDR swapchain the

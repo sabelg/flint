@@ -538,6 +538,8 @@ def record_gpu_particles_pass(
     pipe_flipbook_comp: Int = 0,
     cam_pos: Vec3 = Vec3(),
     buf_post_scratch: GpuBuffer = GpuBuffer(),
+    pipe_tile_depth_sort: Int = 0,
+    mesh_particle_index_count: Int = 24,
 ):
     """Records `64K` GPU Compute Particle Simulation, `16x16` Tile Binning, dedicated 8-word Multi-Carrier
     GPU Ribbon/Mesh Indirect Dispatch (`gpu_vfx_ribbon_strip_build_shader`, `gpu_vfx_mesh_instance_sim_shader`),
@@ -669,6 +671,7 @@ def record_gpu_particles_pass(
         push_scratch[4] = UInt32(mesh_inst_off)
         push_scratch[5] = UInt32(AAA_VFX_MESH_IND_WORD)
         push_scratch[6] = UInt32(AAA_VFX_SUB_RING_WORD)
+        push_scratch[7] = UInt32(max(3, mesh_particle_index_count))
         vk.dispatch_aaa(
             cur_slot, pipe_mesh_sim, pipe_layout, desc_set, push_scratch, (n_mesh_inst + 63) // 64, 1
         )
@@ -681,7 +684,7 @@ def record_gpu_particles_pass(
         Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
     )
 
-    # Pass 1: 64K Particle Sim + Binning (consumes indirect draw args `[64..]` & sub-emitter ring triggers `[80..]`!)
+    # Pass 1: 64K Particle Sim + Binning (consumes sub-emitter ring triggers `[80..]`! Ribbons/meshes draw via `vk.draw_indirect`/`vk.draw_indexed_indirect`)
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)
     push_scratch[1] = UInt32(render_h)
@@ -692,7 +695,6 @@ def record_gpu_particles_pass(
     push_scratch[6] = UInt32(t_cnt_off)
     push_scratch[7] = UInt32(t_bin_off)
     push_scratch[8] = UInt32(AAA_VFX_SUB_RING_WORD) if has_post_scratch else UInt32(0)
-    push_scratch[9] = UInt32(AAA_VFX_RIBBON_IND_WORD) if has_post_scratch else UInt32(0)
     vk.dispatch_aaa(
         cur_slot, pipe_sim, pipe_layout, desc_set, push_scratch, (AAA_MAX_PARTICLES + 63) // 64, 1
     )
@@ -703,6 +705,23 @@ def record_gpu_particles_pass(
         PIPELINE_COMPUTE,
         Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
     )
+
+    # Flint v10: GPU per-tile 16-bit depth 4-bit radix sort (`gpu_tile_sort` semantics) BEFORE composite & `pipe_flipbook_comp`!
+    if pipe_tile_depth_sort != 0 and num_tiles > 0:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(num_tiles)
+        push_scratch[1] = UInt32(pool_off)
+        push_scratch[2] = UInt32(t_cnt_off)
+        push_scratch[3] = UInt32(t_bin_off)
+        push_scratch[4] = bitcast[DType.uint32](Float32(200.0))
+        vk.dispatch_aaa(cur_slot, pipe_tile_depth_sort, pipe_layout, desc_set, push_scratch, num_tiles, 1)
+        vk.memory_barrier2(
+            cur_slot,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+        )
 
     zero_push_scratch(push_scratch)
     push_scratch[0] = UInt32(render_w)

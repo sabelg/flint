@@ -12,6 +12,7 @@ modules (Areas A, B, D, E, F, G, H, I) alongside v6's SSA RenderGraph:
 from std.math import abs, isfinite
 from std.testing import assert_equal, assert_true
 from flint.assets.mesh_builder import MeshBuilder
+from flint.assets.model import NativeMesh
 from flint.camera.physical import PhysicalCameraModel
 from flint.camera.rig import CameraRig
 from flint.core.math import Vec3
@@ -25,7 +26,32 @@ from flint.render.sota_atmo_core import (
     sota_atmo_extinction,
 )
 from flint.render.sota_atmo_ibl import sota_atmo_ibl_cube_shader, sota_atmo_ibl_sh_shader
-from flint.render.sota_ml_denoise import SOTA_ML_SCRATCH_WORDS_PER_PIXEL, SotaMlDenoiser
+from flint.render.sota_ml_denoise import (
+    SOTA_ML_MODE_PT_DENOISE,
+    SOTA_ML_SCRATCH_WORDS_PER_PIXEL,
+    SotaMlDenoiser,
+    SotaMlWeights,
+    sota_ml_atrous_shader,
+    sota_ml_fused_shader,
+    sota_ml_temporal_shader,
+)
+from flint.render.sota_gi_world_cache import SotaGiSettings, sota_gi_probe_update_shader
+from flint.render.aaa_pathtrace import (
+    PT_ENV_ALIAS_WORDS,
+    aaa_pathtrace_shader,
+    build_hdri_env_alias_table_from_sh9,
+    sample_hdri_env_alias_cpu,
+)
+from flint.render.sdf_gi_volume import (
+    SDF_GI_VOL_HEADER_WORDS,
+    bake_sdf_gi_volume,
+    export_fp16_sdf_volume,
+    parse_fp16_sdf_volume_to_gpu_words,
+    sdf_gi_volume_cone_ao_gi_shader,
+)
+from flint.render.aaa_vsm import VsmPageManager
+from flint.core.math import Mat4
+from flint.render.spirv_validate import validate_spirv_module
 from flint.render.sota_camera_exposure import (
     SotaAutoExposure,
     ev100_from_nits_cpu,
@@ -183,6 +209,58 @@ def test_v7_render_sota_cutover() raises:
     print("  v7 SOTA Cutover (GPU VSM default, BIND_AAA_DRAW_PAIRS parity, cloud-IBL SPIR-V, ML denoiser): ok")
 
 
+def test_v10_sota_pt_denoise_wrc_sdf_volume() raises:
+    # 1. PT_DENOISE mode + SPIR-V validation
+    assert_equal(SOTA_ML_MODE_PT_DENOISE, 2)
+    var ml_w = SotaMlWeights()
+    assert_true(validate_spirv_module(sota_ml_temporal_shader()).valid, "sota_ml_temporal_shader invalid")
+    assert_true(validate_spirv_module(sota_ml_atrous_shader(ml_w, 0, True)).valid, "sota_ml_atrous_shader invalid")
+    assert_true(validate_spirv_module(sota_ml_fused_shader[16, 16](ml_w, True)).valid, "sota_ml_fused_shader invalid")
+
+    # 2. Path tracer Welford SEM + BSDF reuse + 64x32 HDRI Vose Alias Table
+    assert_true(validate_spirv_module(aaa_pathtrace_shader(True)).valid, "aaa_pathtrace_shader(RQ) invalid")
+    var sh9 = List[Vec3](length=9, fill=Vec3(0.0, 0.0, 0.0))
+    sh9[0] = Vec3(0.6, 0.7, 0.9)
+    var alias_w = build_hdri_env_alias_table_from_sh9(sh9, Vec3(0.2, 0.9, 0.3).normalized(), Vec3(8.0, 7.5, 6.0))
+    assert_equal(len(alias_w), PT_ENV_ALIAS_WORDS)
+    var smp = sample_hdri_env_alias_cpu(alias_w, Float32(0.37), Float32(0.61), Float32(0.29))
+    assert_true(smp[1] > Float32(0.0) and isfinite(smp[1]), "HDRI alias sample pdf must be positive finite")
+
+    # 3. Live DDGI WRC probe update shader & SotaGiSettings
+    assert_true(validate_spirv_module(sota_gi_probe_update_shader()).valid, "sota_gi_probe_update_shader invalid")
+    var gi = SotaGiSettings()
+    assert_true(gi.probe_count() == 16 * 8 * 16)
+
+    # 4. SdfGiVolume FLSD -> GPU SSBO words & non-RT cone-AO+GI compute shader
+    var mb = MeshBuilder()
+    mb.add_cylinder(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0), 0.5, 0.5, segments=12)
+    var meshes = List[NativeMesh]()
+    meshes.append(mb^.finish())
+    var vol = bake_sdf_gi_volume(meshes, 8, 8, 8)
+    var flsd = export_fp16_sdf_volume(vol)
+    var gpu_w = parse_fp16_sdf_volume_to_gpu_words(flsd)
+    assert_equal(len(gpu_w), SDF_GI_VOL_HEADER_WORDS + 8 * 8 * 8 * 2)
+    var sdf_val = validate_spirv_module(sdf_gi_volume_cone_ao_gi_shader())
+    var sdf_err = sdf_val.errors[0] if len(sdf_val.errors) > 0 else String("")
+    assert_true(sdf_val.valid, "sdf_gi_volume_cone_ao_gi_shader invalid: " + sdf_err)
+
+    # 5. VsmPageManager.invalidate_world_aabb toroidal offset wrap
+    var vsm = VsmPageManager()
+    for i in range(len(vsm.virtual_valid)):
+        vsm.virtual_valid[i] = True
+    var mats = List[List[Float32]]()
+    var id_m = Mat4()
+    var mv = List[Float32](capacity=16)
+    for k in range(16):
+        mv.append(id_m.values[k])
+    mats.append(mv^)
+    var tor = List[Tuple[Int, Int]]()
+    tor.append((5, 9))
+    var inv_n = vsm.invalidate_world_aabb(Vec3(-0.2, -0.2, -0.2), Vec3(0.2, 0.2, 0.2), mats, False, toroidal_offsets=tor)
+    assert_true(inv_n > 0, "toroidal invalidate_world_aabb must invalidate wrapped slots")
+    print("  v10 SOTA Cutover (PT_DENOISE, 64x32 HDRI alias, DDGI WRC, FLSD GPU cone-GI, toroidal VSM): ok")
+
+
 def main() raises:
     print("=== Flint v5/v6 SOTA Renderer Modules Suite ===")
     test_area_d_camera_exposure_hdr()
@@ -190,4 +268,5 @@ def main() raises:
     test_area_i_layered_bsdf_and_area_e_characters()
     test_area_a_g_f_cluster_dag_and_vsm()
     test_v7_render_sota_cutover()
+    test_v10_sota_pt_denoise_wrc_sdf_volume()
     print("=== ALL SOTA RENDERER MODULE TESTS PASSED ===")

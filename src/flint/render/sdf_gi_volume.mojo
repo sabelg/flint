@@ -16,6 +16,17 @@ from std.math import abs, cos, floor, isfinite, max, min, sin, sqrt
 from std.memory import bitcast
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
+from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.aaa_visbuffer import (
+    AAA_PUSH_WORDS,
+    BIND_AAA_GLOBALS,
+    BIND_AAA_HDR_OUT,
+    BIND_AAA_HISTORY,
+    emit_mat4_mul_point,
+    emit_vec3_cross,
+    emit_vec3_normalize,
+)
+from flint.render.aaa_sky_atmosphere import emit_oct_decode_normal_spv
 
 
 # ---------------------------------------------------------------------------
@@ -522,3 +533,272 @@ def denoise_reblur_lite(
         cur = nxt^
         step *= 2
     return cur^
+
+
+# ---------------------------------------------------------------------------
+# 5. Live Vulkan GPU Upload & Non-RT SDF Cone-AO + 1-Bounce GI Compute Pass
+# ---------------------------------------------------------------------------
+
+comptime SDF_GI_VOL_HEADER_WORDS: Int = 12
+
+
+@always_inline
+def _read_u32_le(data: List[UInt8], off: Int) -> UInt32:
+    return (
+        UInt32(data[off])
+        | (UInt32(data[off + 1]) << UInt32(8))
+        | (UInt32(data[off + 2]) << UInt32(16))
+        | (UInt32(data[off + 3]) << UInt32(24))
+    )
+
+
+def parse_fp16_sdf_volume_to_gpu_words(
+    flsd_bytes: List[UInt8],
+    max_dist: Float32 = Float32(2.5),
+    gi_strength: Float32 = Float32(0.55),
+) -> List[UInt32]:
+    """Parses an `export_fp16_sdf_volume` (`FLSD`) binary payload into GPU SSBO `UInt32` words.
+
+    Layout in `BIND_AAA_HISTORY[vol_word_off ..]`:
+      - Header (`SDF_GI_VOL_HEADER_WORDS = 12` words):
+        `[0]=nx, [1]=ny, [2]=nz, [3]=flags(1=valid), [4..6]=bounds_min.xyz (f32 bits),
+         [7..9]=bounds_max.xyz (f32 bits), [10]=max_dist (f32 bits), [11]=gi_strength (f32 bits)`
+      - Voxels (`2 * nx * ny * nz` words):
+        For voxel `k = (y * nz + z) * nx + x`:
+          - `word0`: `pack_f16x2(dist_f16, albedo_r_f16)`
+          - `word1`: `pack_f16x2(albedo_g_f16, albedo_b_f16)`
+    Returns an empty list if the `FLSD` header or byte length is invalid.
+    """
+    var out = List[UInt32]()
+    if len(flsd_bytes) < 44:
+        return out^
+    # Verify magic "FLSD"
+    if (
+        flsd_bytes[0] != UInt8(0x46)
+        or flsd_bytes[1] != UInt8(0x4C)
+        or flsd_bytes[2] != UInt8(0x53)
+        or flsd_bytes[3] != UInt8(0x44)
+    ):
+        return out^
+    var version = Int(_read_u32_le(flsd_bytes, 4))
+    if version != 1:
+        return out^
+    var nx = Int(_read_u32_le(flsd_bytes, 8))
+    var ny = Int(_read_u32_le(flsd_bytes, 12))
+    var nz = Int(_read_u32_le(flsd_bytes, 16))
+    if nx < 2 or ny < 2 or nz < 2:
+        return out^
+    var n = nx * ny * nz
+    if len(flsd_bytes) < 44 + n * 5:
+        return out^
+
+    out.reserve(SDF_GI_VOL_HEADER_WORDS + n * 2)
+    out.append(UInt32(nx))
+    out.append(UInt32(ny))
+    out.append(UInt32(nz))
+    out.append(UInt32(1))
+    out.append(_read_u32_le(flsd_bytes, 20))  # bounds_min.x
+    out.append(_read_u32_le(flsd_bytes, 24))  # bounds_min.y
+    out.append(_read_u32_le(flsd_bytes, 28))  # bounds_min.z
+    out.append(_read_u32_le(flsd_bytes, 32))  # bounds_max.x
+    out.append(_read_u32_le(flsd_bytes, 36))  # bounds_max.y
+    out.append(_read_u32_le(flsd_bytes, 40))  # bounds_max.z
+    out.append(bitcast[DType.uint32](max(Float32(0.25), max_dist)))
+    out.append(bitcast[DType.uint32](max(Float32(0.0), gi_strength)))
+
+    var dist_base = 44
+    var alb_base = 44 + n * 2
+    var inv255 = Float32(1.0) / Float32(255.0)
+    for i in range(n):
+        var h_dist = UInt32(flsd_bytes[dist_base + i * 2]) | (UInt32(flsd_bytes[dist_base + i * 2 + 1]) << UInt32(8))
+        var h_r = UInt32(f32_to_f16_bits(Float32(flsd_bytes[alb_base + i * 3 + 0]) * inv255))
+        var h_g = UInt32(f32_to_f16_bits(Float32(flsd_bytes[alb_base + i * 3 + 1]) * inv255))
+        var h_b = UInt32(f32_to_f16_bits(Float32(flsd_bytes[alb_base + i * 3 + 2]) * inv255))
+        out.append(h_dist | (h_r << UInt32(16)))
+        out.append(h_g | (h_b << UInt32(16)))
+    return out^
+
+
+def sdf_gi_volume_cone_ao_gi_shader() -> List[UInt32]:
+    """Live Vulkan non-RT 5-cone SDF AO + 1-bounce indirect GI compute shader.
+
+    Reads the `FLSD`-uploaded FP16 distance + RGB8 albedo 3D volume from `BIND_AAA_HISTORY[push[2]..]`
+    and modulates/injects short-range cone AO and 1-bounce albedo GI into `BIND_AAA_HDR_OUT` for
+    non-RT frames (zero BVH / zero hardware ray queries required).
+
+    Push constants:
+      - `push[0]`: `render_w`
+      - `push[1]`: `render_h`
+      - `push[2]`: `vol_word_off` in `BIND_AAA_HISTORY`
+      - `push[3]`: `ao_weight_bits` (Float32, e.g. `0.55`)
+      - `push[4]`: `gi_weight_bits` (Float32, e.g. `0.45`)
+      - `push[5]`: `demod_gi_flag` (1 when `BIND_AAA_HDR_OUT[0..2]` holds demodulated GI)
+    """
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+    )
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var vol_off = s.push_word(2)
+    var ao_w = s.push_float(3)
+    var gi_w = s.push_float(4)
+    var demod_gi = s.ine(s.push_word(5), s.uint(0))
+    s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
+
+    # Validate volume header
+    var valid_flag = s.load_word(b_hist, s.iadd(vol_off, s.uint(3)))
+    s.return_if(s.ieq(valid_flag, s.uint(0)))
+
+    var pix = s.iadd(s.imul(py, w_u), px)
+    var h_base = s.imul(pix, s.uint(8))
+    var z_lin = s.load_float(b_hdr, s.iadd(h_base, s.uint(3)))
+    s.return_if(s.fgt(z_lin, s.float(50000.0)))
+
+    # Reconstruct world position from pixel ray & linear depth (camera-to-surface ray)
+    var u_ndc = s.fsub(s.fmul(s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), s.float_from_uint(w_u)), s.float(2.0)), s.float(1.0))
+    var v_ndc = s.fsub(s.float(1.0), s.fmul(s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), s.float_from_uint(h_u)), s.float(2.0)))
+    var far_p = emit_mat4_mul_point(s, b_globals, s.uint(16), u_ndc, v_ndc, s.float(0.5))
+    var cam_x = s.load_float(b_globals, s.uint(32))
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var cam_z = s.load_float(b_globals, s.uint(34))
+    var rdir = emit_vec3_normalize(s, s.fsub(far_p[0], cam_x), s.fsub(far_p[1], cam_y), s.fsub(far_p[2], cam_z))
+    var wx = s.fma(rdir[0], z_lin, cam_x)
+    var wy = s.fma(rdir[1], z_lin, cam_y)
+    var wz = s.fma(rdir[2], z_lin, cam_z)
+
+    # Decode octahedral surface normal from `b_hdr[6..7]`
+    var oct_x = s.load_float(b_hdr, s.iadd(h_base, s.uint(6)))
+    var oct_y = s.load_float(b_hdr, s.iadd(h_base, s.uint(7)))
+    var wn = emit_oct_decode_normal_spv(s, oct_x, oct_y)
+
+    # Load volume header
+    var nx_u = s.load_word(b_hist, vol_off)
+    var ny_u = s.load_word(b_hist, s.iadd(vol_off, s.uint(1)))
+    var nz_u = s.load_word(b_hist, s.iadd(vol_off, s.uint(2)))
+    var nx_f = s.float_from_uint(nx_u)
+    var ny_f = s.float_from_uint(ny_u)
+    var nz_f = s.float_from_uint(nz_u)
+    var bmin_x = s.load_float(b_hist, s.iadd(vol_off, s.uint(4)))
+    var bmin_y = s.load_float(b_hist, s.iadd(vol_off, s.uint(5)))
+    var bmin_z = s.load_float(b_hist, s.iadd(vol_off, s.uint(6)))
+    var bmax_x = s.load_float(b_hist, s.iadd(vol_off, s.uint(7)))
+    var bmax_y = s.load_float(b_hist, s.iadd(vol_off, s.uint(8)))
+    var bmax_z = s.load_float(b_hist, s.iadd(vol_off, s.uint(9)))
+    var max_dist = s.load_float(b_hist, s.iadd(vol_off, s.uint(10)))
+    var vol_str = s.load_float(b_hist, s.iadd(vol_off, s.uint(11)))
+    var vox_base = s.iadd(vol_off, s.uint(UInt32(SDF_GI_VOL_HEADER_WORDS)))
+
+    # Early-out if surface point is outside SDF volume AABB
+    var out_box = s.logical_or(
+        s.logical_or(s.flt(wx, bmin_x), s.fgt(wx, bmax_x)),
+        s.logical_or(
+            s.logical_or(s.flt(wy, bmin_y), s.fgt(wy, bmax_y)),
+            s.logical_or(s.flt(wz, bmin_z), s.fgt(wz, bmax_z)),
+        ),
+    )
+    s.return_if(out_box)
+
+    var inv_ex = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), s.fsub(bmax_x, bmin_x)))
+    var inv_ey = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), s.fsub(bmax_y, bmin_y)))
+    var inv_ez = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), s.fsub(bmax_z, bmin_z)))
+    var vs_x = s.fdiv(s.fsub(bmax_x, bmin_x), nx_f)
+    var vs_y = s.fdiv(s.fsub(bmax_y, bmin_y), ny_f)
+    var vs_z = s.fdiv(s.fsub(bmax_z, bmin_z), nz_f)
+    var bias = s.fmul(s.nmax(vs_x, s.nmax(vs_y, vs_z)), s.float(0.65))
+
+    # Tangent basis around surface normal for 5-cone fan
+    var use_x = s.fge(s.fabs(wn[1]), s.float(0.9))
+    var rx = s.select_f(use_x, s.float(1.0), s.float(0.0))
+    var ry = s.select_f(use_x, s.float(0.0), s.float(1.0))
+    var rz = s.float(0.0)
+    var t1_raw = emit_vec3_cross(s, rx, ry, rz, wn[0], wn[1], wn[2])
+    var t1 = emit_vec3_normalize(s, t1_raw[0], t1_raw[1], t1_raw[2])
+    var t2_raw = emit_vec3_cross(s, wn[0], wn[1], wn[2], t1[0], t1[1], t1[2])
+    var t2 = emit_vec3_normalize(s, t2_raw[0], t2_raw[1], t2_raw[2])
+
+    var ao_acc = s.fvar(s.float(0.0))
+    var gi_r_acc = s.fvar(s.float(0.0))
+    var gi_g_acc = s.fvar(s.float(0.0))
+    var gi_b_acc = s.fvar(s.float(0.0))
+    var nx_m1 = s.isub(nx_u, s.uint(1))
+    var ny_m1 = s.isub(ny_u, s.uint(1))
+    var nz_m1 = s.isub(nz_u, s.uint(1))
+
+    # 5 cones: normal + 4 tilted 48-degree hemisphere cones
+    var cone_dirs = [
+        wn,
+        emit_vec3_normalize(s, s.fma(t1[0], s.float(0.76), s.fmul(wn[0], s.float(0.65))), s.fma(t1[1], s.float(0.76), s.fmul(wn[1], s.float(0.65))), s.fma(t1[2], s.float(0.76), s.fmul(wn[2], s.float(0.65)))),
+        emit_vec3_normalize(s, s.fma(t1[0], s.float(-0.76), s.fmul(wn[0], s.float(0.65))), s.fma(t1[1], s.float(-0.76), s.fmul(wn[1], s.float(0.65))), s.fma(t1[2], s.float(-0.76), s.fmul(wn[2], s.float(0.65)))),
+        emit_vec3_normalize(s, s.fma(t2[0], s.float(0.76), s.fmul(wn[0], s.float(0.65))), s.fma(t2[1], s.float(0.76), s.fmul(wn[1], s.float(0.65))), s.fma(t2[2], s.float(0.76), s.fmul(wn[2], s.float(0.65)))),
+        emit_vec3_normalize(s, s.fma(t2[0], s.float(-0.76), s.fmul(wn[0], s.float(0.65))), s.fma(t2[1], s.float(-0.76), s.fmul(wn[1], s.float(0.65))), s.fma(t2[2], s.float(-0.76), s.fmul(wn[2], s.float(0.65)))),
+    ]
+    for ci in range(5):
+        var cd = cone_dirs[ci]
+        var occ = s.fvar(s.float(0.0))
+        var wt = s.fvar(s.float(0.5))
+        var hr = s.fvar(s.float(0.0))
+        var hg = s.fvar(s.float(0.0))
+        var hb = s.fvar(s.float(0.0))
+        var got_hit = s.uvar(s.uint(0))
+        for st in range(1, 6):
+            var frac = Float32(st * st) / Float32(25.0)
+            var t = s.fma(max_dist, s.float(frac), bias)
+            var sx = s.fma(cd[0], t, wx)
+            var sy = s.fma(cd[1], t, wy)
+            var sz = s.fma(cd[2], t, wz)
+            var gx_f = s.nmax(s.float(0.0), s.nmin(s.fsub(nx_f, s.float(1.0)), s.fmul(s.fmul(s.fsub(sx, bmin_x), inv_ex), nx_f)))
+            var gy_f = s.nmax(s.float(0.0), s.nmin(s.fsub(ny_f, s.float(1.0)), s.fmul(s.fmul(s.fsub(sy, bmin_y), inv_ey), ny_f)))
+            var gz_f = s.nmax(s.float(0.0), s.nmin(s.fsub(nz_f, s.float(1.0)), s.fmul(s.fmul(s.fsub(sz, bmin_z), inv_ez), nz_f)))
+            var vx_u = s.umin(s.uint_from_float(gx_f), nx_m1)
+            var vy_u = s.umin(s.uint_from_float(gy_f), ny_m1)
+            var vz_u = s.umin(s.uint_from_float(gz_f), nz_m1)
+            var vidx = s.iadd(s.imul(s.iadd(s.imul(vy_u, nz_u), vz_u), nx_u), vx_u)
+            var v_off = s.iadd(vox_base, s.imul(vidx, s.uint(2)))
+            var w0 = s.unpack_f16x2(s.load_word(b_hist, v_off))
+            var w1 = s.unpack_f16x2(s.load_word(b_hist, s.iadd(v_off, s.uint(1))))
+            var d_val = w0[0]
+            var exp_r = s.nmax(s.float(1e-4), s.fmul(t, s.float(0.55)))
+            var ratio = s.nmax(s.float(0.0), s.nmin(s.float(1.0), s.fdiv(d_val, exp_r)))
+            s.store(occ, s.fma(s.fsub(s.float(1.0), ratio), s.load_f(wt), s.load_f(occ)))
+            var is_hit = s.logical_and(s.ieq(s.load_u(got_hit), s.uint(0)), s.flt(d_val, s.fmul(exp_r, s.float(0.55))))
+            s.begin_if(is_hit)
+            s.store(hr, s.fmul(w0[1], s.float(0.65)))
+            s.store(hg, s.fmul(w1[0], s.float(0.65)))
+            s.store(hb, s.fmul(w1[1], s.float(0.65)))
+            s.store(got_hit, s.uint(1))
+            s.end_if()
+            s.store(wt, s.fmul(s.load_f(wt), s.float(0.55)))
+        var vis = s.nmax(s.float(0.0), s.nmin(s.float(1.0), s.fsub(s.float(1.0), s.load_f(occ))))
+        var inv_vis = s.fsub(s.float(1.0), vis)
+        s.store(ao_acc, s.fadd(s.load_f(ao_acc), vis))
+        s.store(gi_r_acc, s.fadd(s.load_f(gi_r_acc), s.fmul(s.load_f(hr), inv_vis)))
+        s.store(gi_g_acc, s.fadd(s.load_f(gi_g_acc), s.fmul(s.load_f(hg), inv_vis)))
+        s.store(gi_b_acc, s.fadd(s.load_f(gi_b_acc), s.fmul(s.load_f(hb), inv_vis)))
+
+    var ao_final = s.fmul(s.load_f(ao_acc), s.float(0.2))
+    var gi_scale = s.fmul(s.fmul(gi_w, vol_str), s.float(0.2))
+    var gi_r = s.fmul(s.load_f(gi_r_acc), gi_scale)
+    var gi_g = s.fmul(s.load_f(gi_g_acc), gi_scale)
+    var gi_b = s.fmul(s.load_f(gi_b_acc), gi_scale)
+    var ao_mul = s.fsub(s.float(1.0), s.fmul(ao_w, s.fsub(s.float(1.0), ao_final)))
+
+    var cur_r = s.load_float(b_hdr, h_base)
+    var cur_g = s.load_float(b_hdr, s.iadd(h_base, s.uint(1)))
+    var cur_b = s.load_float(b_hdr, s.iadd(h_base, s.uint(2)))
+    var out_r = s.fma(cur_r, ao_mul, gi_r)
+    var out_g = s.fma(cur_g, ao_mul, gi_g)
+    var out_b = s.fma(cur_b, ao_mul, gi_b)
+    _ = demod_gi
+    s.store_float(b_hdr, h_base, out_r)
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(1)), out_g)
+    s.store_float(b_hdr, s.iadd(h_base, s.uint(2)), out_b)
+    return s.finish()
