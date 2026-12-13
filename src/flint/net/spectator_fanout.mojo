@@ -25,6 +25,7 @@ from flint.assets.flrp_ghost import (
     encode_flrp_ghost_v4,
     encode_ghost_hash,
 )
+from flint.assets.json import parse_json
 from flint.assets.replay_stream import CameraPathKnot
 from flint.core.detmath import f32_bits, f32_from_bits
 from flint.core.detsort import mix64
@@ -33,7 +34,21 @@ from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.net.rep_graph import ReplicationGraph
 from flint.net.room import RoomCode
 from flint.net.socket_udp import NetEndpoint, NetTransport
-from flint.net.ws_transport import WS_OP_BINARY, WebBridgeGateway, ws_encode_frame
+from flint.net.ws_transport import (
+    WS_DECODE_ERROR,
+    WS_DECODE_OK,
+    WS_MAX_TEXT_INBOX,
+    WS_OP_BINARY,
+    WS_OP_CLOSE,
+    WS_OP_PING,
+    WS_OP_PONG,
+    WS_OP_TEXT,
+    WebBridgeGateway,
+    ws_build_handshake_response,
+    ws_decode_frame,
+    ws_encode_frame,
+    ws_parse_handshake_request,
+)
 
 comptime CINEMA_WIRE_MAGIC: UInt32 = fourcc("FCIN")
 comptime CINEMA_WIRE_VERSION_V1: UInt16 = 1
@@ -565,6 +580,10 @@ struct SpectatorFanoutChannel(Movable):
     var total_fanout_deliveries: UInt64
     var total_backpressure_drops: UInt64
     var total_forks_minted: Int
+    var total_clips_exported: Int
+    var total_ws_commands_handled: Int
+    var last_clip_ghost_hash: String
+    var last_fork_room_code: String
     var last_broadcast_wire_bytes: Int
     var last_broadcast_ws_bytes: Int
 
@@ -586,6 +605,10 @@ struct SpectatorFanoutChannel(Movable):
         self.total_fanout_deliveries = 0
         self.total_backpressure_drops = 0
         self.total_forks_minted = 0
+        self.total_clips_exported = 0
+        self.total_ws_commands_handled = 0
+        self.last_clip_ghost_hash = String()
+        self.last_fork_room_code = String()
         self.last_broadcast_wire_bytes = 0
         self.last_broadcast_ws_bytes = 0
 
@@ -816,3 +839,326 @@ struct SpectatorFanoutChannel(Movable):
                 )
             )
         return self.publish_live_frame(frame^)
+
+    def find_spectator_by_endpoint(self, ep: NetEndpoint) -> Int:
+        """Returns the `spectator_id` bound to WebSocket endpoint `ep`, or `-1` if not subscribed."""
+        for i in range(self.max_spectators):
+            if self.spectators[i].active and self.spectators[i].has_ws_endpoint and self.spectators[i].ws_endpoint == ep:
+                return self.spectators[i].spectator_id
+        return -1
+
+    @staticmethod
+    def _erase_prefix_bytes(mut buf: List[UInt8], n: Int):
+        if n <= 0:
+            return
+        if n >= len(buf):
+            buf.clear()
+            return
+        var rem = len(buf) - n
+        for i in range(rem):
+            buf[i] = buf[i + n]
+        buf.resize(rem, UInt8(0))
+
+    def poll_web_bridge[U: NetTransport & Deinitable](
+        mut self,
+        mut gw: WebBridgeGateway[U],
+        pump_ws: Bool = True,
+    ) -> Int:
+        """Polls `gw.ws` for incoming browser spectator join/leave messages and 3D DVR control
+        commands (`dvr_seek`, `dvr_rewind`, `dvr_live`, `dvr_speed`, `clip_ghost`, `fork_here`),
+        preserving all non-spectator text & binary frames for `gw.poll()` (`#093`)."""
+        var handled = 0
+
+        # 1. Optionally pump raw TCP/virtual RFC 6455 frames, decoding WS_OP_TEXT/control frames
+        #    while leaving WS_OP_BINARY payloads untouched in `rx_buf` for `gw.poll()`.
+        if pump_ws:
+            gw.ws._accept_and_read_tcp()
+            for slot in range(len(gw.ws.conns)):
+                if not gw.ws.conns[slot].active:
+                    continue
+                if not gw.ws.conns[slot].upgraded:
+                    var hs = ws_parse_handshake_request(gw.ws.conns[slot].rx_buf)
+                    if hs.header_bytes > 0:
+                        Self._erase_prefix_bytes(gw.ws.conns[slot].rx_buf, hs.header_bytes)
+                        if hs.valid:
+                            gw.ws.conns[slot].upgraded = True
+                            gw.ws.conns[slot].room_code = hs.room_code
+                            var resp = ws_build_handshake_response(hs.sec_key, hs.subprotocol)
+                            if not gw.ws._append_tx(slot, resp):
+                                gw.ws._close_conn(slot)
+                                continue
+                            gw.ws._flush_conn_tx(slot)
+                        else:
+                            gw.ws.protocol_errors += 1
+                            gw.ws._close_conn(slot)
+                            continue
+                    else:
+                        continue
+                while len(gw.ws.conns[slot].rx_buf) >= 2:
+                    var fr = ws_decode_frame(gw.ws.conns[slot].rx_buf, 0, require_masked=True)
+                    if fr.status == WS_DECODE_ERROR:
+                        gw.ws.protocol_errors += 1
+                        gw.ws._close_conn(slot)
+                        break
+                    if fr.status != WS_DECODE_OK:
+                        break
+                    if fr.opcode == WS_OP_TEXT and fr.fin:
+                        Self._erase_prefix_bytes(gw.ws.conns[slot].rx_buf, fr.consumed)
+                        gw.ws.frames_received += 1
+                        if len(gw.ws.conns[slot].text_inbox) < WS_MAX_TEXT_INBOX:
+                            gw.ws.conns[slot].text_inbox.append(String(unsafe_from_utf8=fr.payload))
+                    elif fr.opcode == WS_OP_PING:
+                        Self._erase_prefix_bytes(gw.ws.conns[slot].rx_buf, fr.consumed)
+                        var pong = ws_encode_frame(WS_OP_PONG, fr.payload, True, False, 0)
+                        if gw.ws._append_tx(slot, pong):
+                            gw.ws._flush_conn_tx(slot)
+                            gw.ws.pongs_sent += 1
+                    elif fr.opcode == WS_OP_CLOSE:
+                        Self._erase_prefix_bytes(gw.ws.conns[slot].rx_buf, fr.consumed)
+                        var cf = ws_encode_frame(WS_OP_CLOSE, List[UInt8](), True, False, 0)
+                        if gw.ws._append_tx(slot, cf):
+                            gw.ws._flush_conn_tx(slot)
+                        gw.ws._close_conn(slot)
+                        break
+                    else:
+                        # Leave binary / continuation frames untouched for `gw.poll()`
+                        break
+
+        # 2. Reclaim spectator slots whose WebSocket connection closed
+        for i in range(self.max_spectators):
+            if not self.spectators[i].active or not self.spectators[i].has_ws_endpoint:
+                continue
+            var alive = False
+            var ep = self.spectators[i].ws_endpoint
+            for slot in range(len(gw.ws.conns)):
+                if gw.ws.conns[slot].active and gw.ws.conns[slot].endpoint == ep:
+                    alive = True
+                    break
+            if not alive:
+                self.spectators[i] = SpectatorSlot()
+                self.active_count = max(0, self.active_count - 1)
+
+        # 3. Parse incoming JSON text messages for spectator join/leave & DVR control commands
+        for slot in range(len(gw.ws.conns)):
+            if not gw.ws.conns[slot].active or not gw.ws.conns[slot].upgraded:
+                continue
+            if len(gw.ws.conns[slot].text_inbox) == 0:
+                continue
+            var ep = gw.ws.conns[slot].endpoint
+            var msgs = gw.ws.drain_text_messages(slot)
+            var passthrough = List[String]()
+            for m in range(len(msgs)):
+                var txt = msgs[m]
+                var tb = txt.as_bytes()
+                var raw = List[UInt8](capacity=len(tb))
+                for bi in range(len(tb)):
+                    raw.append(tb[bi])
+                var doc = parse_json(raw)
+                if not doc.valid or doc.root < 0:
+                    passthrough.append(txt)
+                    continue
+                var root = doc.root
+                var cmd = doc.text(doc.object_get(root, "type"), "")
+                if cmd.byte_length() == 0:
+                    cmd = doc.text(doc.object_get(root, "cmd"), "")
+                var is_spec_join = cmd == "spectator_join" or (
+                    cmd == "join"
+                    and (
+                        doc.text(doc.object_get(root, "role"), "") == "spectator"
+                        or doc.boolean(doc.object_get(root, "spectator"), False)
+                    )
+                )
+                if is_spec_join:
+                    var sid = self.find_spectator_by_endpoint(ep)
+                    if sid < 0:
+                        var tok = UInt64(max(0, doc.integer(doc.object_get(root, "room_token"), 0)))
+                        var rc_str = doc.text(doc.object_get(root, "room"), "")
+                        if rc_str.byte_length() >= 6:
+                            var parsed_rc = RoomCode.parse(rc_str)
+                            if parsed_rc[0]:
+                                tok = parsed_rc[1].session_token()
+                        sid = self.add_spectator(room_token=tok, ws_endpoint=ep, has_ws_endpoint=True)
+                    var resp = (
+                        '{"type":"spectator_joined","spectator_id":'
+                        + String(sid)
+                        + ',"latest_tick":'
+                        + String(self.dvr.latest_tick)
+                        + ',"oldest_tick":'
+                        + String(self.dvr.oldest_tick)
+                        + "}"
+                    )
+                    _ = gw.ws.send_text(ep, resp)
+                    handled += 1
+                    continue
+
+                if cmd == "spectator_leave" or cmd == "leave":
+                    var sid = self.find_spectator_by_endpoint(ep)
+                    if sid >= 0:
+                        _ = self.remove_spectator(sid)
+                        _ = gw.ws.send_text(
+                            ep, '{"type":"spectator_left","spectator_id":' + String(sid) + "}"
+                        )
+                        handled += 1
+                        continue
+                    if cmd == "spectator_leave":
+                        handled += 1
+                        continue
+                    passthrough.append(txt)
+                    continue
+
+                var is_dvr_cmd = (
+                    cmd == "dvr_seek"
+                    or cmd == "dvr_rewind"
+                    or cmd == "dvr_live"
+                    or cmd == "dvr_speed"
+                    or cmd == "clip_ghost"
+                    or cmd == "fork_here"
+                )
+                if not is_dvr_cmd:
+                    passthrough.append(txt)
+                    continue
+
+                var sid = self.find_spectator_by_endpoint(ep)
+                if sid < 0:
+                    var explicit_sid = doc.integer(doc.object_get(root, "spectator_id"), -1)
+                    if explicit_sid >= 0 and self._find_slot(explicit_sid) >= 0:
+                        sid = explicit_sid
+                    else:
+                        sid = self.add_spectator(room_token=UInt64(0), ws_endpoint=ep, has_ws_endpoint=True)
+
+                if cmd == "dvr_seek":
+                    var req_tick = doc.integer(doc.object_get(root, "tick"), self.dvr.latest_tick)
+                    var clamped = self.seek_spectator(sid, req_tick)
+                    _ = gw.ws.send_text(
+                        ep,
+                        '{"type":"dvr_state","cmd":"dvr_seek","spectator_id":'
+                        + String(sid)
+                        + ',"tick":'
+                        + String(clamped)
+                        + ',"is_live":false}',
+                    )
+                    handled += 1
+                elif cmd == "dvr_rewind":
+                    var ticks_node = doc.object_get(root, "ticks")
+                    var clamped: Int
+                    if ticks_node >= 0:
+                        var dt_ticks = max(0, doc.integer(ticks_node, 0))
+                        var sidx = self._find_slot(sid)
+                        var cur_tk = (
+                            self.dvr.latest_tick
+                            if (sidx < 0 or self.spectators[sidx].is_live)
+                            else self.spectators[sidx].dvr_cursor_tick
+                        )
+                        clamped = self.seek_spectator(sid, cur_tk - dt_ticks)
+                    else:
+                        var sec_node = doc.object_get(root, "seconds")
+                        if sec_node < 0:
+                            sec_node = doc.object_get(root, "sec")
+                        var sec = Float32(doc.number(sec_node, 5.0))
+                        clamped = self.rewind_spectator(sid, sec)
+                    _ = gw.ws.send_text(
+                        ep,
+                        '{"type":"dvr_state","cmd":"dvr_rewind","spectator_id":'
+                        + String(sid)
+                        + ',"tick":'
+                        + String(clamped)
+                        + ',"is_live":false}',
+                    )
+                    handled += 1
+                elif cmd == "dvr_live":
+                    _ = self.return_spectator_to_live(sid)
+                    _ = gw.ws.send_text(
+                        ep,
+                        '{"type":"dvr_state","cmd":"dvr_live","spectator_id":'
+                        + String(sid)
+                        + ',"tick":'
+                        + String(self.dvr.latest_tick)
+                        + ',"is_live":true}',
+                    )
+                    handled += 1
+                elif cmd == "dvr_speed":
+                    var spd = Float32(doc.number(doc.object_get(root, "speed"), 1.0))
+                    _ = self.set_spectator_speed(sid, spd)
+                    _ = gw.ws.send_text(
+                        ep,
+                        '{"type":"dvr_state","cmd":"dvr_speed","spectator_id":'
+                        + String(sid)
+                        + ',"speed":'
+                        + String(Float64(spd))
+                        + "}",
+                    )
+                    handled += 1
+                elif cmd == "clip_ghost":
+                    var slot_idx = self._find_slot(sid)
+                    var cur_t = (
+                        self.spectators[slot_idx].dvr_cursor_tick
+                        if (slot_idx >= 0 and not self.spectators[slot_idx].is_live)
+                        else self.dvr.latest_tick
+                    )
+                    var end_t = doc.integer(doc.object_get(root, "end_tick"), cur_t)
+                    var start_t = doc.integer(
+                        doc.object_get(root, "start_tick"), max(self.dvr.oldest_tick, end_t - 100)
+                    )
+                    var max_tr = doc.integer(doc.object_get(root, "max_tracks"), 4)
+                    var seed_v = UInt32(max(0, doc.integer(doc.object_get(root, "seed"), 1337)))
+                    try:
+                        var clip = self.dvr.export_ghost_clip(start_t, end_t, max_tr, seed_v)
+                        self.total_clips_exported += 1
+                        self.last_clip_ghost_hash = clip[1]
+                        _ = gw.ws.send_text(
+                            ep,
+                            '{"type":"clip_ghost","spectator_id":'
+                            + String(sid)
+                            + ',"bytes":'
+                            + String(len(clip[0]))
+                            + ',"ghost_hash":"'
+                            + clip[1]
+                            + '"}',
+                        )
+                    except:
+                        _ = gw.ws.send_text(
+                            ep, '{"type":"clip_ghost","spectator_id":' + String(sid) + ',"error":"empty_dvr"}'
+                        )
+                    handled += 1
+                elif cmd == "fork_here":
+                    var seed_node = doc.object_get(root, "remix_seed")
+                    if seed_node < 0:
+                        seed_node = doc.object_get(root, "seed")
+                    var seed_v = UInt32(max(0, doc.integer(seed_node, 1337)))
+                    var tick_node = doc.object_get(root, "tick")
+                    try:
+                        var fork: TimelineForkSnapshot
+                        if tick_node >= 0:
+                            var req_t = doc.integer(tick_node, self.dvr.latest_tick)
+                            fork = self.dvr.fork_timeline_at_tick(req_t, seed_v, sid)
+                            self.total_forks_minted += 1
+                        else:
+                            fork = self.fork_spectator_here(sid, seed_v)
+                        self.last_fork_room_code = fork.fork_room_code
+                        _ = gw.ws.send_text(
+                            ep,
+                            '{"type":"fork_here","spectator_id":'
+                            + String(sid)
+                            + ',"room_code":"'
+                            + fork.fork_room_code
+                            + '","source_tick":'
+                            + String(fork.source_tick)
+                            + ',"keyframe_tick":'
+                            + String(fork.keyframe_tick)
+                            + ',"trailing_deltas":'
+                            + String(fork.trailing_delta_count)
+                            + "}",
+                        )
+                    except:
+                        _ = gw.ws.send_text(
+                            ep, '{"type":"fork_here","spectator_id":' + String(sid) + ',"error":"empty_dvr"}'
+                        )
+                    handled += 1
+
+            # Restore non-spectator text frames (e.g. player join, WebRTC offer/answer/ICE) for `gw.poll()`
+            for pi in range(len(passthrough)):
+                if len(gw.ws.conns[slot].text_inbox) < WS_MAX_TEXT_INBOX:
+                    gw.ws.conns[slot].text_inbox.append(passthrough[pi])
+
+        self.total_ws_commands_handled += handled
+        return handled

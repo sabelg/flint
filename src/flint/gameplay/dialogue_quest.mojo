@@ -477,6 +477,25 @@ struct DialogueGraph(Copyable, Movable):
         return -1
 
 
+def apply_quest_effect_checked(
+    mut quest_log: QuestLogComponent,
+    eff: GameplayEffect,
+    quests: List[QuestDef],
+) -> Bool:
+    """Applies `eff` to `quest_log`, enforcing `QuestLogComponent.can_start_quest` prerequisites
+    whenever `EFF_SET_QUEST_STATE` attempts to activate a registered quest (`#095`)."""
+    if eff.kind == EFF_SET_QUEST_STATE and eff.int_value == QUEST_ACTIVE:
+        for qi in range(len(quests)):
+            if quests[qi].quest_id == eff.key:
+                if not quest_log.can_start_quest(quests[qi]):
+                    return False
+                break
+        quest_log.set_quest_state(eff.key, eff.int_value)
+        return True
+    quest_log.apply_effect(eff)
+    return True
+
+
 struct DialogueRunner(Copyable, Movable):
     """Deterministic branching dialogue runner evaluating conditions and firing effects."""
     var active: Bool
@@ -488,7 +507,15 @@ struct DialogueRunner(Copyable, Movable):
         self.current_node_id = -1
         self.visited_nodes = List[Int]()
 
-    def start(mut self, graph: DialogueGraph, start_node_id: Int, mut quest_log: QuestLogComponent) -> Bool:
+    def start(
+        mut self,
+        graph: DialogueGraph,
+        start_node_id: Int,
+        mut quest_log: QuestLogComponent,
+        quests: List[QuestDef] = List[QuestDef](),
+    ) -> Bool:
+        """Enters `start_node_id` and routes all `on_enter_effects` through
+        `apply_quest_effect_checked` so quest activations enforce `can_start_quest` (`#095`)."""
         var idx = graph.find_node(start_node_id)
         if idx < 0:
             self.active = False
@@ -499,15 +526,15 @@ struct DialogueRunner(Copyable, Movable):
         self.visited_nodes.append(start_node_id)
         ref nd = graph.nodes[idx]
         for i in range(len(nd.on_enter_effects)):
-            quest_log.apply_effect(nd.on_enter_effects[i])
+            _ = apply_quest_effect_checked(quest_log, nd.on_enter_effects[i], quests)
         return True
 
     def available_choice_indices(
         self,
         graph: DialogueGraph,
         quest_log: QuestLogComponent,
-        held_item_id: Int = -1,
-        held_item_count: Int = 0,
+        item_id: Int = -1,
+        item_count: Int = 0,
     ) -> List[Int]:
         var out = List[Int]()
         if not self.active:
@@ -521,7 +548,7 @@ struct DialogueRunner(Copyable, Movable):
             var ok = True
             for k in range(len(ch.conditions)):
                 ref cond = ch.conditions[k]
-                var ic = held_item_count if (cond.kind == COND_HAS_ITEM and cond.item_id == held_item_id) else 0
+                var ic = item_count if (cond.kind == COND_HAS_ITEM and cond.item_id == item_id) else 0
                 if not quest_log.eval_condition(cond, ic):
                     ok = False
                     break
@@ -534,8 +561,9 @@ struct DialogueRunner(Copyable, Movable):
         graph: DialogueGraph,
         choice_index: Int,
         mut quest_log: QuestLogComponent,
-        held_item_id: Int = -1,
-        held_item_count: Int = 0,
+        item_id: Int = -1,
+        item_count: Int = 0,
+        quests: List[QuestDef] = List[QuestDef](),
     ) -> Bool:
         if not self.active:
             return False
@@ -548,32 +576,31 @@ struct DialogueRunner(Copyable, Movable):
         ref ch = nd.choices[choice_index]
         for k in range(len(ch.conditions)):
             ref cond = ch.conditions[k]
-            var ic = held_item_count if (cond.kind == COND_HAS_ITEM and cond.item_id == held_item_id) else 0
+            var ic = item_count if (cond.kind == COND_HAS_ITEM and cond.item_id == item_id) else 0
             if not quest_log.eval_condition(cond, ic):
                 return False
         for e_idx in range(len(ch.effects)):
-            quest_log.apply_effect(ch.effects[e_idx])
+            _ = apply_quest_effect_checked(quest_log, ch.effects[e_idx], quests)
         if ch.next_node_id < 0:
             self.active = False
             self.current_node_id = -1
             return True
-        return self.start(graph, ch.next_node_id, quest_log)
+        return self.start(graph, ch.next_node_id, quest_log, quests)
 
 
 struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
-    """ECS Component wrapping a live `DialogueRunner` ticked inside `GameplayPlugin`."""
+    """ECS Component wrapping a live `DialogueRunner` ticked inside `GameplayPlugin`.
+    Item conditions are evaluated directly against the entity's canonical `InventoryComponent` (`#095`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.DialogueRunnerComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "DialogueRunner"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("DLGR")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var graph_id: String
     var runner: DialogueRunner
     var pending_start_node: Int
     var pending_choice_idx: Int
-    var held_item_id: Int
-    var held_item_count: Int
     var choices_executed: Int
 
     def __init__(
@@ -585,8 +612,6 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
         self.runner = DialogueRunner()
         self.pending_start_node = start_node
         self.pending_choice_idx = -1
-        self.held_item_id = -1
-        self.held_item_count = 0
         self.choices_executed = 0
 
     def __init__(out self, *, copy: Self):
@@ -594,8 +619,6 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
         self.runner = copy.runner.copy()
         self.pending_start_node = copy.pending_start_node
         self.pending_choice_idx = copy.pending_choice_idx
-        self.held_item_id = copy.held_item_id
-        self.held_item_count = copy.held_item_count
         self.choices_executed = copy.choices_executed
 
     def queue_start(mut self, graph_id: String, start_node_id: Int):
@@ -615,8 +638,6 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             out.integer(self.runner.visited_nodes[i])
         out.integer(self.pending_start_node)
         out.integer(self.pending_choice_idx)
-        out.integer(self.held_item_id)
-        out.integer(self.held_item_count)
         out.integer(self.choices_executed)
 
     @staticmethod
@@ -630,8 +651,10 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             c.runner.visited_nodes.append(reader.integer())
         c.pending_start_node = reader.integer()
         c.pending_choice_idx = reader.integer()
-        c.held_item_id = reader.integer()
-        c.held_item_count = reader.integer()
+        if version < 2:
+            # Skip legacy v1 single-item fields removed in v13 (#095)
+            _ = reader.integer()
+            _ = reader.integer()
         c.choices_executed = reader.integer()
         return c^
 
@@ -646,8 +669,6 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             s += String(self.runner.visited_nodes[i])
         s += '],"pending_start_node":' + String(self.pending_start_node)
         s += ',"pending_choice_idx":' + String(self.pending_choice_idx)
-        s += ',"held_item_id":' + String(self.held_item_id)
-        s += ',"held_item_count":' + String(self.held_item_count)
         s += ',"choices_executed":' + String(self.choices_executed) + "}"
         return s
 
@@ -662,7 +683,5 @@ struct DialogueRunnerComponent(SerializableComponent, Copyable, Movable):
             c.runner.visited_nodes.append(doc.integer(doc.at(v_arr, i), -1))
         c.pending_start_node = doc.integer(doc.object_get(node, "pending_start_node"), -1)
         c.pending_choice_idx = doc.integer(doc.object_get(node, "pending_choice_idx"), -1)
-        c.held_item_id = doc.integer(doc.object_get(node, "held_item_id"), -1)
-        c.held_item_count = doc.integer(doc.object_get(node, "held_item_count"), 0)
         c.choices_executed = doc.integer(doc.object_get(node, "choices_executed"), 0)
         return c^

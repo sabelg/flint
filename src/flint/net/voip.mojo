@@ -17,6 +17,8 @@ from flint.audio.opus import (
     OPUS_MODE_CELT,
     OpusDecoder,
     OpusEncoder,
+    _opus_resample_interleaved,
+    decode_opus_packet_toc,
 )
 from flint.core.math import Vec3
 from flint.net.crypto import (
@@ -189,8 +191,11 @@ def encode_voice_frame_opus(
     nonce_salt: UInt32 = 0,
     bitrate_bps: Int = 48000,
 ) -> List[UInt8]:
-    """Convenience wrapper encoding a single mono wideband `Int16` voice frame using RFC 6716 Opus."""
+    """Convenience wrapper encoding a single mono wideband `Int16` voice frame using unified RFC 6716 Opus."""
     var sr = sample_rate if (sample_rate == 16000 or sample_rate == 24000 or sample_rate == 48000) else 24000
+    # 320-sample VOIP frames (VOIP_FRAME_SAMPLES) correspond to 20 ms @ 16 kHz in RFC 6716 CELT WB
+    if len(pcm) == VOIP_FRAME_SAMPLES and sr == VOIP_WIDEBAND_SAMPLE_RATE:
+        sr = VOIP_SAMPLE_RATE
     var enc = OpusEncoder(sr, 1, max(64, len(pcm)), bitrate_bps, OPUS_MODE_CELT)
     return encode_voice_frame_opus_with(enc, pcm, seq, aead_key, nonce_salt)
 
@@ -201,15 +206,16 @@ def decode_voice_frame_opus_with(
     aead_key: Optional[AeadKey] = None,
     nonce_salt: UInt32 = 0,
 ) -> Tuple[UInt16, List[Int16]]:
-    """Decodes an RFC 6716 Opus (optionally AEAD-encrypted) VOIP frame using a persistent `OpusDecoder`."""
-    if len(packet) < 8:
+    """Decodes an RFC 6716 Opus (optionally AEAD-encrypted) VOIP frame through the unified
+    `decode_opus_packet_toc` RFC 6716 CELT decoder path using a persistent `OpusDecoder` (`#058`)."""
+    if len(packet) < 6:
         return (UInt16(0), List[Int16]())
     var seq = UInt16(packet[0]) | (UInt16(packet[1]) << UInt16(8))
     var sr = Int(packet[2]) * 1000
     var magic = packet[3]
     var opus_payload = List[UInt8]()
     if magic == VOIP_FRAME_MAGIC_OPUS_AEAD:
-        if not aead_key or len(packet) < 4 + AEAD_TAG_BYTES + 4:
+        if not aead_key or len(packet) < 4 + AEAD_TAG_BYTES + 2:
             return (seq, List[Int16]())
         var ct_len = len(packet) - 4 - AEAD_TAG_BYTES
         var ok = aead_open_raw(
@@ -235,10 +241,19 @@ def decode_voice_frame_opus_with(
         return (seq, List[Int16]())
     if sr > 0 and dec.sample_rate != sr:
         dec.sample_rate = sr
-    var res = dec.decode_frame_i16(opus_payload)
+    var res = decode_opus_packet_toc(dec, opus_payload, rfc6716_celt=True)
     if not res[0]:
         return (seq, List[Int16]())
-    return (seq, res[3].copy())
+    var f32_pcm = (
+        _opus_resample_interleaved(res[3], res[2], res[1], dec.sample_rate)
+        if (dec.sample_rate > 0 and res[1] != dec.sample_rate)
+        else res[3].copy()
+    )
+    var out = List[Int16](capacity=len(f32_pcm))
+    for i in range(len(f32_pcm)):
+        var q = Int(max(Float32(-1.0), min(Float32(1.0), f32_pcm[i])) * Float32(32767.0))
+        out.append(Int16(q))
+    return (seq, out^)
 
 
 def decode_voice_frame_opus(

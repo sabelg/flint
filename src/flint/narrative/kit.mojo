@@ -527,13 +527,16 @@ struct Inventory(Copyable, Movable):
 # ---------------------------------------------------------------------------
 
 struct NarrativeResource(Resource, Movable):
-    """ECS `Resource` uniting story flags, `.fldlg` dialogues, `.flquest` quests, and `.flitems` inventory."""
+    """Deprecated compatibility delegate over canonical ECS `QuestLogComponent` and
+    `GameplayCatalogResource` (`#095`). Authoring JSON should be compiled directly into
+    `GameplayCatalogResource` via `NarrativePlugin` / `compile_*_json_to_catalog`."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.narrative.NarrativeResource")
     var flags: Dict[String, Bool]
     var dialogues: List[DialogueGraph]
     var quests: QuestLog
     var items: ItemDatabase
     var inventory: Inventory
+    var quest_log: QuestLogComponent
     var parse_errors: List[String]
 
     def __init__(out self, inventory_capacity: Int = 32):
@@ -542,6 +545,7 @@ struct NarrativeResource(Resource, Movable):
         self.quests = QuestLog()
         self.items = ItemDatabase()
         self.inventory = Inventory(inventory_capacity)
+        self.quest_log = QuestLogComponent()
         self.parse_errors = List[String]()
 
     def has_parse_errors(self) -> Bool:
@@ -550,30 +554,28 @@ struct NarrativeResource(Resource, Movable):
     def set_flag(mut self, name: String, value: Bool = True):
         if name.byte_length() > 0:
             self.flags[name] = value
+            if value:
+                self.quest_log.set_flag(name)
+            else:
+                self.quest_log.clear_flag(name)
 
     def has_flag(self, name: String) -> Bool:
+        if self.quest_log.has_flag(name):
+            return True
         var f = self.flags.get(name)
         return Bool(f) and f.value()
 
     def choose_dialogue_option(
         mut self, dialogue_idx: Int, node_id: String, choice_idx: Int
     ) -> String:
-        """Executes a dialogue choice, applying side-effect flags & quest triggers; returns next node ID."""
-        if dialogue_idx < 0 or dialogue_idx >= len(self.dialogues):
-            return ""
-        var ni = self.dialogues[dialogue_idx].find_node(node_id)
-        if ni < 0:
-            return ""
-        if choice_idx < 0 or choice_idx >= len(self.dialogues[dialogue_idx].nodes[ni].choices):
-            return ""
-        var ch = self.dialogues[dialogue_idx].nodes[ni].choices[choice_idx].copy()
-        if ch.require_flag.byte_length() > 0 and not self.has_flag(ch.require_flag):
-            return ""
-        if ch.set_flag.byte_length() > 0:
-            self.set_flag(ch.set_flag, True)
-        if ch.start_quest.byte_length() > 0:
-            _ = self.quests.start_quest(ch.start_quest)
-        return ch.next_node
+        """Deprecated wrapper: delegates directly to canonical `QuestLogComponent` via
+        `choose_dialogue_option_into_quest_log` so prerequisites are enforced identically (`#095`)."""
+        var ql_copy = self.quest_log.copy()
+        var next_node = self.choose_dialogue_option_into_quest_log(
+            dialogue_idx, node_id, choice_idx, ql_copy
+        )
+        self.quest_log = ql_copy^
+        return next_node
 
     def choose_dialogue_option_into_quest_log(
         mut self,
@@ -625,7 +627,10 @@ struct NarrativeResource(Resource, Movable):
             return False
         var was_active = self.quests.quests[qi].status == QUEST_ACTIVE
         var ok = self.quests.advance_objective(quest_id, objective_id, delta)
+        if ok:
+            self.quest_log.add_counter(quest_id + ":" + objective_id, delta)
         if ok and was_active and self.quests.quests[qi].status == QUEST_COMPLETED:
+            self.quest_log.set_quest_state(quest_id, 2)
             var rflag = self.quests.quests[qi].reward_flag
             var ritem = self.quests.quests[qi].reward_item
             var rcnt = self.quests.quests[qi].reward_count
@@ -638,7 +643,7 @@ struct NarrativeResource(Resource, Movable):
 
 struct NarrativePlugin(EnginePlugin, Copyable, Movable):
     """Compiles `.fldlg`, `.flquest`, and `.flitems` authoring assets directly into the canonical
-    `GameplayCatalogResource` on `EngineApp` (no parallel runtime sync shims)."""
+    `GameplayCatalogResource` on `EngineApp` (including `parse_errors` diagnostics, `#095`)."""
     var inventory_capacity: Int
     var items_jsons: List[String]
     var quests_jsons: List[String]
@@ -668,7 +673,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
     def build(self, mut app: EngineApp):
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
-        # Keep authoring-only NarrativeResource available (also collects surfaced parse diagnostics).
+        # Keep deprecated NarrativeResource delegate available for backwards compatibility.
         if not app.resources.has[NarrativeResource]():
             app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))
         var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
@@ -681,6 +686,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                 except e:
                     var msg = String("[NarrativePlugin] items[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
+                    cat.add_parse_error(msg)
                     if nar_opt:
                         nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
             for i in range(len(self.quests_jsons)):
@@ -689,6 +695,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                 except e:
                     var msg = String("[NarrativePlugin] quests[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
+                    cat.add_parse_error(msg)
                     if nar_opt:
                         nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
             for i in range(len(self.dialogue_jsons)):
@@ -697,6 +704,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                 except e:
                     var msg = String("[NarrativePlugin] dialogue[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
+                    cat.add_parse_error(msg)
                     if nar_opt:
                         nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
 

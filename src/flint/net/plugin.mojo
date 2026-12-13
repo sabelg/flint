@@ -53,6 +53,7 @@ from flint.app.engine_app import (
     SystemFn,
 )
 from flint.assets.json import JsonDocument
+from flint.core.detsort import mix64
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3, Quat
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -103,7 +104,14 @@ from flint.net.rollback import (
     RollbackSession,
     VisualSmoother,
 )
-from flint.net.room import RelayedTransport, RoomCode, RoomDirectoryRelay, RoomSession
+from flint.net.room import (
+    ROOM_MAX_DYNAMIC_PEERS,
+    ROOM_MAX_PEERS,
+    RelayedTransport,
+    RoomCode,
+    RoomDirectoryRelay,
+    RoomSession,
+)
 from flint.net.socket_udp import NetEndpoint, NetTransport, UdpSocket
 from flint.net.spectator_fanout import CameraPathKnot, SpectatorFanoutChannel
 from flint.net.virtual_sim import VirtualEndpoint
@@ -681,11 +689,15 @@ struct NetTransportResource(Resource, Movable):
     var ws_hubs: List[NetHub[WsTransport]]
     var room_sessions: List[RoomSession[UdpSocket]]
     var ws_bridges: List[WebBridgeGateway[UdpSocket]]
+    var ws_virtual_bridges: List[WebBridgeGateway[VirtualEndpoint]]
+    var directory_relays: List[RoomDirectoryRelay[UdpSocket]]
+    var virtual_relays: List[RoomDirectoryRelay[VirtualEndpoint]]
     var peer_cids: List[Int]
     var matchmaking: MatchmakingQueue
     var shard_metrics: List[ShardLoadMetric]
     var provisioned_rooms: List[ProvisionedMatchRoom]
     var provisioned_room_shards: List[UInt32]
+    var matchmaking_polls: Int
 
     def __init__(out self):
         self.udp_hubs = List[NetHub[UdpSocket]]()
@@ -694,11 +706,15 @@ struct NetTransportResource(Resource, Movable):
         self.ws_hubs = List[NetHub[WsTransport]]()
         self.room_sessions = List[RoomSession[UdpSocket]]()
         self.ws_bridges = List[WebBridgeGateway[UdpSocket]]()
+        self.ws_virtual_bridges = List[WebBridgeGateway[VirtualEndpoint]]()
+        self.directory_relays = List[RoomDirectoryRelay[UdpSocket]]()
+        self.virtual_relays = List[RoomDirectoryRelay[VirtualEndpoint]]()
         self.peer_cids = List[Int]()
         self.matchmaking = MatchmakingQueue()
         self.shard_metrics = List[ShardLoadMetric]()
         self.provisioned_rooms = List[ProvisionedMatchRoom]()
         self.provisioned_room_shards = List[UInt32]()
+        self.matchmaking_polls = 0
 
     def register_shard_metric(
         mut self,
@@ -784,7 +800,55 @@ struct NetTransportResource(Resource, Movable):
                 self.provisioned_rooms.append(prov^)
                 self.provisioned_room_shards.append(chosen_shard)
                 added += 1
+        self.matchmaking_polls += 1
         return added
+
+    def poll_matchmaking_local(
+        mut self,
+        now_sec: Float64,
+        seed_salt: UInt64 = UInt64(0x4D4D3652),
+        rtt_weight: Float32 = Float32(1.0),
+        load_weight: Float32 = Float32(100.0),
+    ) -> Int:
+        """Polls `self.matchmaking` without an external relay, selecting the lowest-cost shard
+        and minting deterministic `ProvisionedMatchRoom` allocations directly (`#093`)."""
+        var lobbies = self.matchmaking.poll_matches(now_sec)
+        var added = 0
+        for i in range(len(lobbies)):
+            ref lobby = lobbies[i]
+            var pick = self.select_best_shard(lobby.region, rtt_weight, load_weight)
+            var chosen_shard = pick[2] if pick[0] else UInt32(1)
+            var salt = seed_salt ^ (UInt64(chosen_shard) << 32)
+            var code = RoomCode.from_seed(mix64(lobby.match_id ^ salt))
+            var prov = ProvisionedMatchRoom()
+            prov.match_id = lobby.match_id
+            prov.region = lobby.region
+            prov.room_code = code
+            prov.room_slot = len(self.provisioned_rooms)
+            prov.max_peers = max(ROOM_MAX_PEERS, min(ROOM_MAX_DYNAMIC_PEERS, lobby.total_players()))
+            prov.session_token = code.session_token()
+            prov.team_a = lobby.team_a.copy()
+            prov.team_b = lobby.team_b.copy()
+            prov.provisioned = True
+            if pick[0] and pick[1] >= 0 and pick[1] < len(self.shard_metrics):
+                self.shard_metrics[pick[1]].active_load += Float32(lobby.total_players())
+            self.provisioned_rooms.append(prov^)
+            self.provisioned_room_shards.append(chosen_shard)
+            added += 1
+        self.matchmaking_polls += 1
+        return added
+
+    def attach_virtual_ws_bridge(mut self, var gw: WebBridgeGateway[VirtualEndpoint]):
+        self.ws_virtual_bridges.clear()
+        self.ws_virtual_bridges.append(gw^)
+
+    def attach_directory_relay(mut self, var relay: RoomDirectoryRelay[UdpSocket]):
+        self.directory_relays.clear()
+        self.directory_relays.append(relay^)
+
+    def attach_virtual_relay(mut self, var relay: RoomDirectoryRelay[VirtualEndpoint]):
+        self.virtual_relays.clear()
+        self.virtual_relays.append(relay^)
 
     def bind_udp(
         mut self,
@@ -868,6 +932,9 @@ struct NetTransportResource(Resource, Movable):
         self.ws_hubs.clear()
         self.room_sessions.clear()
         self.ws_bridges.clear()
+        self.ws_virtual_bridges.clear()
+        self.directory_relays.clear()
+        self.virtual_relays.clear()
         self.peer_cids.clear()
 
     def __deinit__(deinit self):
@@ -1747,13 +1814,12 @@ def _client_handle_reliable(
                 var auth_tid = r.read_u32()
                 if not r.overflowed and auth_tid != UInt32(0) and voip_opt:
                     voip_opt.value()[unsafe_offset=0].set_local_talker_id(auth_tid)
-        var nid_entities = world.query_entities(world.bit_for[NetworkIdentityComponent]())
-        for i in range(len(nid_entities)):
-            var nc_opt = world.get_ptr_mut[NetworkIdentityComponent](nid_entities[i])
-            if nc_opt:
-                ref nc = nc_opt.value()[unsafe_offset=0]
-                if nc.owner_peer_id == peer:
-                    nc.is_local = _local_flag(cfg, nc.owner_peer_id, nc.authority)
+        def _sync_local_peer(_e: Entity, nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin]) capturing:
+            ref nc = nc_ptr[unsafe_offset=0]
+            if nc.owner_peer_id == peer:
+                nc.is_local = _local_flag(cfg, nc.owner_peer_id, nc.authority)
+
+        _ = world.for_each1[NetworkIdentityComponent, _sync_local_peer]()
     elif kind == _NET_MSG_RPC:
         var rpc_id = r.read_u16()
         var target = _u32_to_signed(r.read_u32())
@@ -2336,14 +2402,11 @@ def _sys_net_poll(
     if ft_opt:
         cfg.now_ms += Float64(max(Float32(0.0), ft_opt.value()[unsafe_offset=0].delta_seconds)) * 1000.0
 
-    # Refresh net_id -> entity map for local entities
-    var nid_mask = world.bit_for[NetworkIdentityComponent]()
-    var nid_entities = world.query_entities(nid_mask)
-    for i in range(len(nid_entities)):
-        var e = nid_entities[i]
-        var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
-        if nc_opt:
-            rep.net_id_to_entity[nc_opt.value()[unsafe_offset=0].net_id] = e.to_bits()
+    # Refresh net_id -> entity map for local entities via zero-alloc `for_each1` (`#019`)
+    def _index_net_id(e: Entity, nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin]) capturing:
+        rep.net_id_to_entity[nc_ptr[unsafe_offset=0].net_id] = e.to_bits()
+
+    _ = world.for_each1[NetworkIdentityComponent, _index_net_id](read_only=True)
 
     var rg_opt = resources.get_ptr_mut[ReplicationGraphResource]()
     var voip_opt = resources.get_ptr_mut[VoipRuntimeResource]()
@@ -2379,7 +2442,22 @@ def _sys_net_poll(
     for ri in range(len(tr.room_sessions)):
         tr.room_sessions[ri].poll(cfg.now_ms)
     for bi in range(len(tr.ws_bridges)):
+        if rg_opt:
+            _ = rg_opt.value()[unsafe_offset=0].spectator_fanout.poll_web_bridge(tr.ws_bridges[bi])
         _ = tr.ws_bridges[bi].poll()
+    for bi in range(len(tr.ws_virtual_bridges)):
+        if rg_opt:
+            _ = rg_opt.value()[unsafe_offset=0].spectator_fanout.poll_web_bridge(tr.ws_virtual_bridges[bi])
+        _ = tr.ws_virtual_bridges[bi].poll()
+    # Live matchmaking queue polling & shard-weighted room provisioning (`#093`)
+    if len(tr.matchmaking.tickets) > 0:
+        var now_sec = cfg.now_ms * 0.001
+        if len(tr.directory_relays) > 0:
+            _ = tr.poll_matchmaking_provisioning(now_sec, tr.directory_relays[0])
+        elif len(tr.virtual_relays) > 0:
+            _ = tr.poll_matchmaking_provisioning(now_sec, tr.virtual_relays[0])
+        else:
+            _ = tr.poll_matchmaking_local(now_sec)
     if any_client:
         _apply_interpolation(world, cfg, rep)
 
@@ -2444,32 +2522,34 @@ def _sys_net_fixed_step(
             )
             cfg.clock_step_delta = rep.clock_pacer.recommended_step_delta()
 
-    var mask = world.bit_for[NetworkIdentityComponent]().union(world.bit_for[ReplicationComponent]())
-    var entities = world.query_entities(mask)
-    var poses = List[HitboxPose](capacity=len(entities))
-    for i in range(len(entities)):
-        var e = entities[i]
-        var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
-        var rc_opt = world.get_ptr[ReplicationComponent](e)
-        if not nc_opt or not rc_opt:
-            continue
-        if not rc_opt.value()[unsafe_offset=0].record_lag_comp:
-            continue
+    var poses = List[HitboxPose]()
+
+    def _collect_lag_comp_pose(
+        e: Entity,
+        nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
+        rc_ptr: Pointer[ReplicationComponent, MutAnyOrigin],
+    ) capturing:
+        if not rc_ptr[unsafe_offset=0].record_lag_comp:
+            return
         var pos = Vec3()
-        var gt_opt = world.get_ptr[GlobalTransform](e)
+        var gt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](e)
         if gt_opt:
             pos = gt_opt.value()[unsafe_offset=0].translation
         else:
-            var lt_opt = world.get_ptr[LocalTransform](e)
+            var lt_opt = world_ptr[unsafe_offset=0].get_ptr[LocalTransform](e)
             if lt_opt:
                 pos = lt_opt.value()[unsafe_offset=0].translation
         poses.append(
             HitboxPose.sphere(
-                nc_opt.value()[unsafe_offset=0].net_id,
+                nc_ptr[unsafe_offset=0].net_id,
                 pos,
-                rc_opt.value()[unsafe_offset=0].hitbox_radius,
+                rc_ptr[unsafe_offset=0].hitbox_radius,
             )
         )
+
+    _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent, _collect_lag_comp_pose](
+        read_only=True
+    )
     if len(poses) > 0:
         rep.lag_comp.record_tick(tick, poses)
 
@@ -2568,24 +2648,24 @@ def _build_client_state_packet(mut world: World, cfg: NetConfigResource) -> List
     var ids = List[Int]()
     var poses = List[Vec3]()
     var rots = List[Quat]()
-    var entities = world.query_entities(world.bit_for[NetworkIdentityComponent]())
-    for i in range(len(entities)):
-        var nc_opt = world.get_ptr[NetworkIdentityComponent](entities[i])
-        if not nc_opt:
-            continue
-        ref nc = nc_opt.value()[unsafe_offset=0]
-        if not nc.is_local or nc.owner_peer_id != cfg.local_peer_id:
-            continue
-        if nc.authority != NET_AUTHORITY_CLIENT and nc.authority != NET_AUTHORITY_SHARED:
-            continue
-        var lt_opt = world.get_ptr[LocalTransform](entities[i])
-        if not lt_opt:
-            continue
-        ids.append(nc.net_id)
-        poses.append(lt_opt.value()[unsafe_offset=0].translation)
-        rots.append(lt_opt.value()[unsafe_offset=0].rotation)
+
+    def _gather_cstate(
+        _e: Entity,
+        nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
+        lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
+    ) capturing:
         if len(ids) >= 30:  # 32 B each: stays inside one 1180 B datagram
-            break
+            return
+        ref nc = nc_ptr[unsafe_offset=0]
+        if not nc.is_local or nc.owner_peer_id != cfg.local_peer_id:
+            return
+        if nc.authority != NET_AUTHORITY_CLIENT and nc.authority != NET_AUTHORITY_SHARED:
+            return
+        ids.append(nc.net_id)
+        poses.append(lt_ptr[unsafe_offset=0].translation)
+        rots.append(lt_ptr[unsafe_offset=0].rotation)
+
+    _ = world.for_each2[NetworkIdentityComponent, LocalTransform, _gather_cstate](read_only=True)
     if len(ids) == 0:
         return List[UInt8]()
     var w = BitWriter(8 + 32 * len(ids))
@@ -2699,41 +2779,39 @@ def _sys_net_replicate(
 
     var rg_opt = resources.get_ptr_mut[ReplicationGraphResource]()
     var use_rg = cfg.use_replication_graph and Bool(rg_opt)
-    var mask = world.bit_for[NetworkIdentityComponent]().union(world.bit_for[ReplicationComponent]())
-    var entities = world.query_entities(mask)
     var pod_writer = BitWriter(64)
     if use_rg and rg_opt:
-        # v10 single-path FLR2 ReplicationGraph: zero O(max_entities) SnapshotReplicator dual-write!
+        # v10/v13 single-path FLR2 ReplicationGraph via zero-alloc `for_each2` (`#019`)
         ref rg = rg_opt.value()[unsafe_offset=0]
         var live_set = Dict[Int, Bool]()
-        for i in range(len(entities)):
-            var e = entities[i]
-            var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
-            var rc_opt = world.get_ptr[ReplicationComponent](e)
-            if not nc_opt or not rc_opt:
-                continue
-            var nc = nc_opt.value()[unsafe_offset=0]
-            var rc = rc_opt.value()[unsafe_offset=0]
+
+        def _sync_rg_entity(
+            e: Entity,
+            nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
+            rc_ptr: Pointer[ReplicationComponent, MutAnyOrigin],
+        ) capturing:
+            var nc = nc_ptr[unsafe_offset=0]
+            var rc = rc_ptr[unsafe_offset=0]
             rep.net_id_to_entity[nc.net_id] = e.to_bits()
             if nc.net_id < 0:
-                continue
+                return
             live_set[nc.net_id] = True
 
             var pos = Vec3()
             var rot = Quat()
-            var gt_opt = world.get_ptr[GlobalTransform](e)
+            var gt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](e)
             if gt_opt:
                 pos = gt_opt.value()[unsafe_offset=0].translation
                 rot = gt_opt.value()[unsafe_offset=0].rotation
             else:
-                var lt_opt = world.get_ptr[LocalTransform](e)
+                var lt_opt = world_ptr[unsafe_offset=0].get_ptr[LocalTransform](e)
                 if lt_opt:
                     pos = lt_opt.value()[unsafe_offset=0].translation
                     rot = lt_opt.value()[unsafe_offset=0].rotation
 
             var vel = Vec3()
             if rc.replicate_vel:
-                var rb_opt = world.get_ptr[RigidBodyComponent](e)
+                var rb_opt = world_ptr[unsafe_offset=0].get_ptr[RigidBodyComponent](e)
                 if rb_opt:
                     vel = rb_opt.value()[unsafe_offset=0].linear_vel
 
@@ -2762,6 +2840,10 @@ def _sys_net_replicate(
                 else:
                     _ = rg.graph.set_entity_pod_slot(nc.net_id, slot, List[UInt8]())
 
+        _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent, _sync_rg_entity](
+            read_only=True
+        )
+
         # Remove despawned entities from sparse ReplicationGraph only
         var to_remove = List[Int]()
         for item in rg.graph.entities.items():
@@ -2775,34 +2857,34 @@ def _sys_net_replicate(
         rep.replicator.ext_enabled = True
         rep.replicator.server_time_ms = cfg.now_ms
         var live_ids = List[Bool](length=rep.replicator.max_entities, fill=False)
-        for i in range(len(entities)):
-            var e = entities[i]
-            var nc_opt = world.get_ptr[NetworkIdentityComponent](e)
-            var rc_opt = world.get_ptr[ReplicationComponent](e)
-            if not nc_opt or not rc_opt:
-                continue
-            var nc = nc_opt.value()[unsafe_offset=0]
-            var rc = rc_opt.value()[unsafe_offset=0]
+
+        def _sync_legacy_entity(
+            e: Entity,
+            nc_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
+            rc_ptr: Pointer[ReplicationComponent, MutAnyOrigin],
+        ) capturing:
+            var nc = nc_ptr[unsafe_offset=0]
+            var rc = rc_ptr[unsafe_offset=0]
             rep.net_id_to_entity[nc.net_id] = e.to_bits()
             if nc.net_id < 0 or nc.net_id >= rep.replicator.max_entities:
-                continue
+                return
             live_ids[nc.net_id] = True
 
             var pos = Vec3()
             var rot = Quat()
-            var gt_opt = world.get_ptr[GlobalTransform](e)
+            var gt_opt = world_ptr[unsafe_offset=0].get_ptr[GlobalTransform](e)
             if gt_opt:
                 pos = gt_opt.value()[unsafe_offset=0].translation
                 rot = gt_opt.value()[unsafe_offset=0].rotation
             else:
-                var lt_opt = world.get_ptr[LocalTransform](e)
+                var lt_opt = world_ptr[unsafe_offset=0].get_ptr[LocalTransform](e)
                 if lt_opt:
                     pos = lt_opt.value()[unsafe_offset=0].translation
                     rot = lt_opt.value()[unsafe_offset=0].rotation
 
             var vel = Vec3()
             if rc.replicate_vel:
-                var rb_opt = world.get_ptr[RigidBodyComponent](e)
+                var rb_opt = world_ptr[unsafe_offset=0].get_ptr[RigidBodyComponent](e)
                 if rb_opt:
                     vel = rb_opt.value()[unsafe_offset=0].linear_vel
 
@@ -2829,6 +2911,10 @@ def _sys_net_replicate(
                     _ = rep.replicator.set_extra(nc.net_id, slot, pod_writer.finish())
                 else:
                     _ = rep.replicator.set_extra(nc.net_id, slot, List[UInt8]())
+
+        _ = world.for_each2[NetworkIdentityComponent, ReplicationComponent, _sync_legacy_entity](
+            read_only=True
+        )
 
         for nid in range(rep.replicator.max_entities):
             if rep.replicator.entities[nid].active and not live_ids[nid]:
@@ -2866,6 +2952,8 @@ def _sys_net_replicate(
             )
             for bi in range(len(tr.ws_bridges)):
                 _ = rg.spectator_fanout.flush_spectators_to_gateway(tr.ws_bridges[bi])
+            for bi in range(len(tr.ws_virtual_bridges)):
+                _ = rg.spectator_fanout.flush_spectators_to_gateway(tr.ws_virtual_bridges[bi])
             rg.spectator_frames_published += 1
         rg.graph.clear_dirty_changelist()
     rep.rpc_out_peer.clear()

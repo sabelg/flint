@@ -92,6 +92,8 @@ from flint.audio.opus import (
     OpusStreamCursor,
     _celt_imdct_inverse,
     _celt_mdct_forward,
+    alg_quant,
+    alg_unquant,
     compute_allocation,
     cwrs_count,
     cwrs_decode,
@@ -105,6 +107,7 @@ from flint.audio.opus import (
     is_ogg_opus,
     parse_opus_toc,
 )
+from flint.audio.pcm_stream import PcmStreamRing
 from flint.audio.plugin import (
     AudioListenerComponent,
     AudioPlugin,
@@ -161,6 +164,7 @@ from flint.audio.wasm_worklet import (
     flint_audio_render_128,
 )
 from flint.assets.json import parse_json
+from flint.core.memory import global_flint_heap
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.cycles.pattern import Event, Frac, P_CUTOFF, PatternQueryArena, mini
@@ -196,6 +200,7 @@ from flint.net.voip import (
     VoipJitterBuffer,
     VoipPeerAoi,
     decode_voice_frame_opus,
+    decode_voice_frame_opus_with,
     encode_voice_frame,
     encode_voice_frame_opus,
     encode_voice_frame_opus_with,
@@ -2216,8 +2221,153 @@ def test_v12_e_audio_voip_acoustics_celt_flpk() raises:
     print("  [PASS] Round 8 v12-E Cutover: Shared DDSP Bands, 48->16 kHz Resample, 1024-Tap PBFDAF AEC + DTD, 3-Band Occlusion + 4-Tap ER, FlintHeap Audio, RFC 6716 Mixed-Radix CELT + Ogg Pre-Skip/CRC32 & Zero-Copy mmap .flpk")
 
 
+def test_v13_e_unified_opus_flintheap_foreach() raises:
+    """Round 9 v13-E Activation & Deletion Sprint verification:
+      1. `#058`: Single-path RFC 6716 CELT decoder with persistent overlap-add scratch buffers,
+         exact `packet_bytes*8 - ec_tell()` bit-accounting, recursive `theta` PVQ `alg_quant`/
+         `alg_unquant`, unified `decode_opus_packet_toc` wired into `OpusStreamCursor` (with
+         Ogg CRC-32 rejection + `pre_skip` trimming) and `voip.mojo`.
+      2. `#020`: Unified `global_flint_heap()` (`MEM_AUDIO`) backing both `audio/stream.mojo`
+         and `audio/pcm_stream.mojo` (`PcmStreamRing`) with zero raw libc malloc/calloc.
+      3. `#019`: Hot-path ECS `world.for_each1/2` in `AudioPlugin`.
+    """
+    # 1a. Recursive theta PVQ band-splitting (`N = 32` bins > 16 split threshold)
+    var src_vec = List[Float32](capacity=32)
+    var norm_sq = Float32(0.0)
+    for i in range(32):
+        var v = sin(Float32(i + 1) * Float32(0.41)) * Float32(0.8 if i < 16 else 0.35)
+        src_vec.append(v)
+        norm_sq += v * v
+    var inv_n = Float32(1.0) / sqrt(norm_sq)
+    for i in range(32):
+        src_vec[i] *= inv_n
+    var re_pvq = OpusRangeEncoder()
+    var p_scratch = List[Int8](length=32, fill=Int8(0))
+    alg_quant(src_vec, 0, 32, 12, re_pvq, p_scratch, 120)
+    var pvq_bytes = re_pvq.done()
+    var rd_pvq = OpusRangeDecoder(pvq_bytes)
+    var uq_vec = List[Float32](length=32, fill=Float32(0.0))
+    alg_unquant(uq_vec, 0, 32, 12, rd_pvq, p_scratch, 120)
+    var dot = Float32(0.0)
+    var uq_norm = Float32(0.0)
+    for i in range(32):
+        dot += src_vec[i] * uq_vec[i]
+        uq_norm += uq_vec[i] * uq_vec[i]
+    assert_true(abs(sqrt(uq_norm) - Float32(1.0)) < Float32(0.05))
+    assert_true(dot > Float32(0.75))
+
+    # 1b. Persistent overlap-add scratch buffers + exact `packet_bytes*8 - ec_tell()` bit-accounting
+    var enc = OpusEncoder(48000, 1, 960, 64000, OPUS_MODE_CELT)
+    var dec = OpusDecoder(48000, 1)
+    var tone_a = List[Float32](capacity=960)
+    var tone_b = List[Float32](capacity=960)
+    for i in range(960):
+        tone_a.append(Float32(0.55) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+        tone_b.append(Float32(0.55) * sin(Float32(6.2831853 * 440.0) * Float32(i + 960) / Float32(48000.0)))
+    var pkt_a = enc.encode_celt_rfc6716_frame(tone_a)
+    var pkt_b = enc.encode_celt_rfc6716_frame(tone_b)
+    var dec_a = decode_opus_packet_toc(dec, pkt_a, rfc6716_celt=True)
+    assert_true(dec_a[0] and len(dec_a[3]) == 960)
+    assert_true(dec.last_ec_tell > 0)
+    # Opus packet has 1 TOC byte + (len(pkt) - 1) CELT range-coded payload bytes
+    assert_equal(dec.last_remaining_bits, (len(pkt_a) - 1) * 8 - dec.last_ec_tell)
+    assert_true(len(dec.ola_l) == 120 and len(dec.scratch_spec) >= 960)
+    var dec_b = decode_opus_packet_toc(dec, pkt_b, rfc6716_celt=True)
+    assert_true(dec_b[0] and len(dec_b[3]) == 960)
+    assert_equal(dec.last_remaining_bits, (len(pkt_b) - 1) * 8 - dec.last_ec_tell)
+    # Continuous sine across frames should preserve strong RMS energy after overlap-add
+    var rms_b = Float32(0.0)
+    for i in range(len(dec_b[3])):
+        var sb = dec_b[3][i]
+        rms_b += sb * sb
+    rms_b = sqrt(rms_b / Float32(len(dec_b[3])))
+    assert_true(rms_b > Float32(0.15) and rms_b < Float32(1.0))
+
+    # 1c. OpusStreamCursor wired to unified `decode_opus_packet_toc` + Ogg CRC-32 check + pre_skip trim
+    var stream_pcm = List[Float32](capacity=2880)
+    for i in range(2880):
+        stream_pcm.append(Float32(0.5) * sin(Float32(6.2831853 * 330.0) * Float32(i) / Float32(48000.0)))
+    var ogg_good = encode_ogg_opus(stream_pcm, sample_rate=48000, channels=1, pre_skip=312)
+    var good_path = "/tmp/flint_v13e_cursor_good.opus"
+    var bad_path = "/tmp/flint_v13e_cursor_bad.opus"
+    assert_true(write_bytes(good_path, ogg_good))
+    var ogg_corrupt = ogg_good.copy()
+    ogg_corrupt[len(ogg_corrupt) - 4] ^= UInt8(0x5A)
+    assert_true(write_bytes(bad_path, ogg_corrupt))
+
+    var cur_good = OpusStreamCursor()
+    assert_true(cur_good.open_file(good_path))
+    assert_true(cur_good.valid)
+    assert_equal(cur_good.pre_skip, 312)
+    var pulled = List[Float32](length=1920 * 2, fill=Float32(0.0))
+    var n_read = cur_good.read_stereo_frames(pulled, 1920)
+    assert_equal(n_read, 1920)
+    var cur_rms = Float32(0.0)
+    for i in range(n_read * 2):
+        cur_rms += pulled[i] * pulled[i]
+    assert_true(sqrt(cur_rms / Float32(n_read * 2)) > Float32(0.05))
+    cur_good.close()
+    # Corrupted Ogg page MUST be rejected by OpusStreamCursor CRC-32 verification!
+    var cur_bad = OpusStreamCursor()
+    assert_false(cur_bad.open_file(bad_path))
+    assert_false(cur_bad.valid)
+    _ = remove_file(good_path)
+    _ = remove_file(bad_path)
+
+    # 1d. VOIP `encode_voice_frame_opus_with` / `decode_voice_frame_opus_with` shares unified RFC 6716 CELT path
+    var voip_in = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    for i in range(VOIP_FRAME_SAMPLES):
+        var s = Float32(14000.0) * sin(Float32(6.2831853 * 500.0) * Float32(i) / Float32(VOIP_SAMPLE_RATE))
+        voip_in.append(Int16(Int(s)))
+    var v_enc = OpusEncoder(VOIP_SAMPLE_RATE, 1, VOIP_FRAME_SAMPLES, 24000, OPUS_MODE_CELT)
+    var v_dec = OpusDecoder(48000, 1)
+    var v_pkt1 = encode_voice_frame_opus_with(v_enc, voip_in, seq=1)
+    var v_pkt2 = encode_voice_frame_opus_with(v_enc, voip_in, seq=2)
+    var v_out1 = decode_voice_frame_opus_with(v_dec, v_pkt1)
+    var v_out2 = decode_voice_frame_opus_with(v_dec, v_pkt2)
+    assert_equal(Int(v_out1[0]), 1)
+    assert_equal(Int(v_out2[0]), 2)
+    assert_equal(len(v_out1[1]), VOIP_FRAME_SAMPLES)
+    assert_equal(len(v_out2[1]), VOIP_FRAME_SAMPLES)
+    assert_true(v_dec.last_ec_tell > 0)
+    assert_true(voice_frame_rms(v_out2[1]) > Float32(0.08))
+
+    # 2. `#020`: Unified `global_flint_heap()` backing `audio/stream.mojo` AND `audio/pcm_stream.mojo`
+    var gheap_opt = global_flint_heap()
+    assert_true(Bool(gheap_opt))
+    var base_live = gheap_opt.value()[unsafe_offset=0].live_bytes()
+    assert_equal(audio_heap_live_bytes(), base_live)
+    var ring = PcmStreamRing.create(512)
+    assert_true(ring.raw != 0)
+    var after_ring_live = gheap_opt.value()[unsafe_offset=0].live_bytes()
+    assert_true(after_ring_live > base_live)
+    assert_equal(audio_heap_live_bytes(), after_ring_live)
+    ring.destroy()
+    assert_equal(gheap_opt.value()[unsafe_offset=0].live_bytes(), base_live)
+
+    # 3. `#019`: Hot-path ECS `world.for_each1/2` in `AudioPlugin`
+    var a_app = EngineApp(AppConfig(title="V13EAudioForEach", headless=True, worker_threads=0))
+    a_app.add_plugin(AudioPlugin(headless=True))
+    var le = a_app.world.spawn()
+    var lgt = GlobalTransform()
+    lgt.translation = Vec3(1.0, 2.0, 3.0)
+    _ = a_app.world.insert(le, lgt^)
+    _ = a_app.world.insert(le, AudioListenerComponent())
+    var be = a_app.world.spawn()
+    _ = a_app.world.insert(be, BiomeAudioComponent())
+    var ve = a_app.world.spawn()
+    _ = a_app.world.insert(ve, VoiceMorphStream())
+    a_app.step_one_frame(Float32(1.0 / 60.0))
+    var sync_st = a_app.resources.get_ptr[AudioSyncStateResource]().value()
+    assert_true(sync_st[unsafe_offset=0].has_prev_listener)
+    assert_true(abs(sync_st[unsafe_offset=0].prev_listener_pos.x - Float32(1.0)) < Float32(1.0e-4))
+    a_app.shutdown()
+
+    print("  [PASS] Round 9 v13-E Cutover: Single-Path RFC 6716 CELT (PVQ Split, Persistent OLA, Bit Accounting, OpusStreamCursor CRC32/PreSkip, Unified VOIP), Shared FlintHeap Audio & AudioPlugin for_each1/2")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -2229,4 +2379,5 @@ def main() raises:
     test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip()
     test_v11_e_audio_planar_voip_celt_voicetap_cutover()
     test_v12_e_audio_voip_acoustics_celt_flpk()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-8 v7/v8/v9/v10-E/v11-E/v12-E CUTOVERS PASSED!")
+    test_v13_e_unified_opus_flintheap_foreach()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-9 v7/v8/v9/v10-E/v11-E/v12-E/v13-E CUTOVERS PASSED!")

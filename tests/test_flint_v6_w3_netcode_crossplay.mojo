@@ -242,6 +242,7 @@ from flint.net.ws_transport import (
     TLS_CONTENT_APPLICATION_DATA,
     Tls13Session,
     WS_OP_BINARY,
+    WS_OP_TEXT,
     WebBridgeGateway,
     WebRtcTransportSession,
     WsTransport,
@@ -1231,16 +1232,15 @@ def test_round2_netcode_ui_camera_cad_regressions() raises:
     assert_equal(ql_rt.pending_item_deltas[0].delta_qty, 3)
 
     var dr_j = DialogueRunnerComponent("elder_intro", start_node=1)
-    dr_j.held_item_id = 77
-    dr_j.held_item_count = 4
+    dr_j.choices_executed = 4
     var dr_json = dr_j.write_json()
     var dr_jb = List[UInt8](capacity=dr_json.byte_length())
     for b in dr_json.as_bytes():
         dr_jb.append(b)
     var dr_doc = parse_json(dr_jb)
     var dr_rt = DialogueRunnerComponent.read_json(dr_doc, dr_doc.root)
-    assert_equal(dr_rt.held_item_id, 77)
-    assert_equal(dr_rt.held_item_count, 4)
+    assert_equal(dr_rt.graph_id, "elder_intro")
+    assert_equal(dr_rt.choices_executed, 4)
 
     var big_snap = GameplaySaveSnapshot("lz4_world_test", tick=999)
     for i in range(40):
@@ -1548,8 +1548,7 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     dlg_comp.runner.current_node_id = 2
     dlg_comp.runner.visited_nodes.append(0)
     dlg_comp.runner.visited_nodes.append(2)
-    dlg_comp.held_item_id = blade_id
-    dlg_comp.held_item_count = 1
+    dlg_comp.choices_executed = 3
     var dbw = BlobWriter()
     dlg_comp.write_bin(dbw)
     var dbr = BlobReader(dbw.data.copy())
@@ -1557,7 +1556,7 @@ def test_round3_v7_netcode_ui_camera_world_cutovers() raises:
     assert_equal(dlg_rt.graph_id, "elder_intro")
     assert_equal(dlg_rt.runner.current_node_id, 2)
     assert_equal(len(dlg_rt.runner.visited_nodes), 2)
-    assert_equal(dlg_rt.held_item_id, blade_id)
+    assert_equal(dlg_rt.choices_executed, 3)
 
     var reg = ComponentRegistry()
     register_gameplay_codecs(reg)
@@ -2308,6 +2307,8 @@ def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
     var nar_plug = NarrativePlugin()
     nar_plug.dialogue_jsons.append("{broken json")
     nar_app.add_plugin(nar_plug)
+    ref cat_res = nar_app.resources.get_ptr[GameplayCatalogResource]().value()[unsafe_offset=0]
+    assert_true(cat_res.has_parse_errors())
     ref nar_res = nar_app.resources.get_ptr[NarrativeResource]().value()[unsafe_offset=0]
     assert_true(nar_res.has_parse_errors())
     nar_app.shutdown()
@@ -3127,14 +3128,14 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
 
     var ql12 = QuestLogComponent()
     var run12 = DialogueRunner()
-    assert_true(run12.start(dg, 0, ql12))
-    assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, -1, 0, qlist))
+    assert_true(run12.start(dg, 0, ql12, qlist))
+    assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, qlist))
     # Prereq `q_intro` NOT completed -> `q_boss` MUST remain QUEST_LOCKED!
     assert_equal(ql12.get_quest_state("q_boss"), QUEST_LOCKED)
     # Complete prereq `q_intro`, retry dialogue -> `q_boss` now activates!
     ql12.set_quest_state("q_intro", QUEST_COMPLETED)
-    assert_true(run12.start(dg, 0, ql12))
-    assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, -1, 0, qlist))
+    assert_true(run12.start(dg, 0, ql12, qlist))
+    assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, qlist))
     assert_equal(ql12.get_quest_state("q_boss"), QUEST_ACTIVE)
 
     # NarrativeResource.choose_dialogue_option_into_quest_log also enforces prereq!
@@ -3224,6 +3225,243 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
     assert_equal(rich_2lines.lines, 2)
 
 
+def test_v13_e_spectator_matchmaking_dialogue_save_foreach() raises:
+    """Round 9 v13-E Activation & Deletion Sprint verification:
+      1. `#093`: Live `SpectatorFanoutChannel.poll_web_bridge` (join/leave + DVR seek/rewind/
+         live/speed/clip_ghost/fork_here + non-spectator text passthrough) & live matchmaking
+         queue polling inside `NetPlugin`.
+      2. `#095`: `DialogueRunner.start` quest prerequisite gate on `on_enter_effects` (direct,
+         choice transition, and live `GameplayPlugin` via `cat.quests`), `GameplayCatalogResource`
+         `parse_errors`, `GameplaySaveSnapshot` -> canonical `FSAV` v4 `WorldSaveSnapshot`
+         delegation, and `NarrativeResource` delegate prerequisite enforcement.
+      3. `#019`: Hot-path ECS `world.for_each1/2` in `NetPlugin` and `GameplayPlugin`.
+    """
+    # ------------------------------------------------------------------
+    # 1. `#093` + `#019`: Live SpectatorFanoutChannel.poll_web_bridge + Matchmaking in NetPlugin
+    # ------------------------------------------------------------------
+    var app = EngineApp(AppConfig(title="V13ENet", headless=True, worker_threads=0))
+    app.add_plugin(NetPlugin(NET_MODE_SERVER))
+    var ntr_ptr = app.resources.get_ptr_mut[NetTransportResource]().value()
+    var rg_ptr = app.resources.get_ptr_mut[ReplicationGraphResource]().value()
+
+    # Seed DVR history with 20 frames (ticks 1..20)
+    for tk in range(1, 21):
+        var cf = CinemaWorldFrame(tk, Float64(tk) * 16.0, tk == 1)
+        cf.entities.append(
+            CinemaEntityDelta(UInt16(42), Vec3(Float32(tk), Float32(1.0), Float32(0.0)), Float32(0.0), UInt8(0), UInt8(0))
+        )
+        _ = rg_ptr[unsafe_offset=0].spectator_fanout.publish_live_frame(cf^)
+
+    # Attach a virtual WebBridgeGateway with an upgraded WebSocket spectator client
+    var vsim = VirtualNetSim(seed=0x13E93, one_way_latency_ms=0.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var ws_srv = WsTransport(0)
+    var vc = ws_srv.inject_virtual_client()
+    var ws_slot = vc[0]
+    var ws_ep = vc[1]
+    assert_true(ws_slot >= 0)
+    ws_srv.conns[ws_slot].upgraded = True
+    var vgw = WebBridgeGateway[VirtualEndpoint](
+        ws_srv^,
+        vsim.create_ipv4_peer(1, 9941),
+        NetEndpoint.ipv4(127, 0, 0, 1, 9942),
+        auto_register_relay=False,
+    )
+    ntr_ptr[unsafe_offset=0].attach_virtual_ws_bridge(vgw^)
+    assert_equal(len(ntr_ptr[unsafe_offset=0].ws_virtual_bridges), 1)
+
+    # Also attach a live MatchmakingQueue with 2 queued players ready to match!
+    var mm = MatchmakingQueue(team_size=1, base_mmr_window=Float32(200.0))
+    var p1 = List[UInt64]()
+    p1.append(UInt64(101))
+    var p2 = List[UInt64]()
+    p2.append(UInt64(102))
+    assert_true(mm.enqueue_party(p1^, Float32(1500.0), "us-west", 0.0) != UInt64(0))
+    assert_true(mm.enqueue_party(p2^, Float32(1550.0), "us-west", 1.0) != UInt64(0))
+    ntr_ptr[unsafe_offset=0].matchmaking = mm^
+
+    # Spawn a replicated entity to exercise NetPlugin's zero-alloc `for_each2` replication pass
+    var rep_e = app.world.spawn()
+    _ = app.world.insert(rep_e, NetworkIdentityComponent(77))
+    _ = app.world.insert(rep_e, ReplicationComponent())
+
+    # Feed incoming WebSocket spectator_join + DVR seek + speed + clip_ghost + fork_here
+    var join_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"type":"spectator_join","spectator_id":9001}'),
+        fin=True,
+        masked=True,
+    )
+    var seek_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"cmd":"dvr_seek","tick":8}'),
+        fin=True,
+        masked=True,
+    )
+    var speed_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"cmd":"dvr_speed","speed":0.5}'),
+        fin=True,
+        masked=True,
+    )
+    var clip_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"cmd":"clip_ghost","start_tick":4,"end_tick":12,"label":"clutch"}'),
+        fin=True,
+        masked=True,
+    )
+    var fork_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"cmd":"fork_here","tick":10,"seed":777}'),
+        fin=True,
+        masked=True,
+    )
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, join_f))
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, seek_f))
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, speed_f))
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, clip_f))
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, fork_f))
+
+    # Step one frame: NetPlugin automatically runs poll_web_bridge AND polls MatchmakingQueue!
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    assert_equal(rg_ptr[unsafe_offset=0].spectator_fanout.active_count, 1)
+    assert_true(rg_ptr[unsafe_offset=0].spectator_fanout.find_spectator_by_endpoint(ws_ep) > 0)
+    assert_false(rg_ptr[unsafe_offset=0].spectator_fanout.spectators[0].is_live)
+    assert_equal(rg_ptr[unsafe_offset=0].spectator_fanout.spectators[0].dvr_cursor_tick, 8)
+    assert_true(
+        abs(rg_ptr[unsafe_offset=0].spectator_fanout.spectators[0].playback_speed - Float32(0.5))
+        < Float32(1.0e-4)
+    )
+    assert_true(rg_ptr[unsafe_offset=0].spectator_fanout.total_clips_exported >= 1)
+    assert_true(rg_ptr[unsafe_offset=0].spectator_fanout.last_clip_ghost_hash.byte_length() > 0)
+    assert_true(rg_ptr[unsafe_offset=0].spectator_fanout.last_fork_room_code.byte_length() >= 4)
+    assert_true(rg_ptr[unsafe_offset=0].spectator_fanout.total_ws_commands_handled >= 5)
+    # MatchmakingQueue was polled live and provisioned a room!
+    assert_true(ntr_ptr[unsafe_offset=0].matchmaking_polls >= 1)
+    assert_equal(len(ntr_ptr[unsafe_offset=0].matchmaking.tickets), 0)
+    assert_true(len(ntr_ptr[unsafe_offset=0].provisioned_rooms) >= 1)
+
+    # Now test dvr_rewind -> dvr_live -> spectator_leave live through NetPlugin
+    var rew_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"cmd":"dvr_rewind","ticks":3}'),
+        fin=True,
+        masked=True,
+    )
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, rew_f))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(rg_ptr[unsafe_offset=0].spectator_fanout.spectators[0].dvr_cursor_tick, 5)
+
+    var live_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"cmd":"dvr_live"}'),
+        fin=True,
+        masked=True,
+    )
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, live_f))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(rg_ptr[unsafe_offset=0].spectator_fanout.spectators[0].is_live)
+
+    var leave_f = ws_encode_frame(
+        WS_OP_TEXT,
+        _bytes_from_str('{"type":"spectator_leave"}'),
+        fin=True,
+        masked=True,
+    )
+    assert_true(ntr_ptr[unsafe_offset=0].ws_virtual_bridges[0].ws.feed_virtual_client_bytes(ws_slot, leave_f))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(rg_ptr[unsafe_offset=0].spectator_fanout.active_count, 0)
+    app.shutdown()
+
+    # ------------------------------------------------------------------
+    # 2. `#095` + `#019`: DialogueRunner.start quest prereq gate, GameplayPlugin for_each1/2,
+    #    GameplayCatalogResource.parse_errors & GameplaySaveSnapshot -> FSAV v4 delegation
+    # ------------------------------------------------------------------
+    var q_req = QuestDef("q_req_v13", "Prerequisite Trial")
+    var q_gated = QuestDef("q_gated_v13", "Inner Sanctum")
+    q_gated.add_prerequisite("q_req_v13")
+    q_gated.add_objective("clear_sanctum", "Clear the Inner Sanctum", "sanctum_cleared", 1)
+    var q_defs = List[QuestDef]()
+    q_defs.append(q_req.copy())
+    q_defs.append(q_gated.copy())
+
+    var dg_enter = DialogueGraph("sanctum_gate")
+    var n_enter = DialogueNode(0, "Oracle", "Enter the sanctum.")
+    n_enter.add_enter_effect(GameplayEffect.set_flag("spoke_oracle"))
+    n_enter.add_enter_effect(GameplayEffect.set_quest_state("q_gated_v13", QUEST_ACTIVE))
+    var ch_next = DialogueChoice("Proceed", 1)
+    n_enter.add_choice(ch_next^)
+    var n_inner = DialogueNode(1, "Oracle", "Now face the sanctum.")
+    n_inner.add_enter_effect(GameplayEffect.set_quest_state("q_gated_v13", QUEST_ACTIVE))
+    _ = dg_enter.add_node(n_enter^)
+    _ = dg_enter.add_node(n_inner^)
+
+    # Direct DialogueRunner.start enforces prereqs on on_enter_effects!
+    var ql_dir = QuestLogComponent()
+    var r_dir = DialogueRunner()
+    assert_true(r_dir.start(dg_enter, 0, ql_dir, q_defs))
+    assert_true(ql_dir.has_flag("spoke_oracle"))
+    assert_equal(ql_dir.get_quest_state("q_gated_v13"), QUEST_LOCKED)
+    # Transitioning via choice to node 1 also enforces prereq on node 1's on_enter_effects!
+    assert_true(select_dialogue_choice_with_inventory(r_dir, dg_enter, 0, ql_dir, None, q_defs))
+    assert_equal(ql_dir.get_quest_state("q_gated_v13"), QUEST_LOCKED)
+    # Complete prereq -> re-entering node 0 now activates q_gated_v13!
+    ql_dir.set_quest_state("q_req_v13", QUEST_COMPLETED)
+    assert_true(r_dir.start(dg_enter, 0, ql_dir, q_defs))
+    assert_equal(ql_dir.get_quest_state("q_gated_v13"), QUEST_ACTIVE)
+
+    # Live GameplayPlugin passes `cat.quests` to `dr.runner.start` (and runs all passes via for_each1/2)
+    var gp_app = EngineApp(AppConfig(title="V13EGameplay", headless=True, worker_threads=0))
+    gp_app.add_plugin(GameplayPlugin())
+    var gcat_ptr = gp_app.resources.get_ptr_mut[GameplayCatalogResource]().value()
+    gcat_ptr[unsafe_offset=0].add_quest(q_req.copy())
+    gcat_ptr[unsafe_offset=0].add_quest(q_gated.copy())
+    gcat_ptr[unsafe_offset=0].add_dialogue(dg_enter.copy())
+    var pe = gp_app.world.spawn()
+    _ = gp_app.world.insert(pe, QuestLogComponent())
+    _ = gp_app.world.insert(pe, DialogueRunnerComponent("sanctum_gate", start_node=0))
+    gp_app.step_one_frame(Float32(1.0 / 60.0))
+    var ql_live = gp_app.world.get_ptr_mut[QuestLogComponent](pe).value()
+    assert_true(ql_live[unsafe_offset=0].has_flag("spoke_oracle"))
+    assert_equal(ql_live[unsafe_offset=0].get_quest_state("q_gated_v13"), QUEST_LOCKED)
+    # Complete prereq and re-queue start node 0 -> GameplayPlugin activates q_gated_v13!
+    ql_live[unsafe_offset=0].set_quest_state("q_req_v13", QUEST_COMPLETED)
+    gp_app.world.get_ptr_mut[DialogueRunnerComponent](pe).value()[unsafe_offset=0].queue_start("sanctum_gate", 0)
+    gp_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(ql_live[unsafe_offset=0].get_quest_state("q_gated_v13"), QUEST_ACTIVE)
+    gp_app.shutdown()
+
+    # Deprecated NarrativeResource.choose_dialogue_option delegates to QuestLogComponent & enforces prereqs
+    var nar_del = NarrativeResource()
+    nar_del.quests.quests.append(NarQuestDef("q_req_v13", "Req"))
+    nar_del.quests.quests.append(NarQuestDef("q_gated_v13", "Gated", "q_req_v13"))
+    var nar_dg = NarDialogueGraph.from_json(
+        '{"id":"del_d","entry":"n0","nodes":[{"id":"n0","speaker":"Sage","text":"Test","choices":[{"text":"Go","next":"n0","start_quest":"q_gated_v13"}]}]}'
+    )
+    nar_del.dialogues.append(nar_dg^)
+    _ = nar_del.choose_dialogue_option(0, "n0", 0)
+    assert_equal(nar_del.quest_log.get_quest_state("q_gated_v13"), QUEST_LOCKED)
+    nar_del.quest_log.set_quest_state("q_req_v13", QUEST_COMPLETED)
+    _ = nar_del.choose_dialogue_option(0, "n0", 0)
+    assert_equal(nar_del.quest_log.get_quest_state("q_gated_v13"), QUEST_ACTIVE)
+
+    # Deprecated GameplaySaveSnapshot delegates directly to canonical FSAV v4 WorldSaveSnapshot!
+    var gsnap = GameplaySaveSnapshot("v13_canonical_fsav", tick=1313)
+    gsnap.player_pos = Vec3(9.0, 2.0, -4.0)
+    gsnap.combat.hp = Float32(88.5)
+    gsnap.quest_log.set_flag("entered_sanctum")
+    var gblob = gsnap.serialize_blob()
+    var wsnap_rt = WorldSaveSnapshot.deserialize_blob(gblob.copy())
+    assert_equal(wsnap_rt.label, "v13_canonical_fsav")
+    assert_equal(wsnap_rt.tick, 1313)
+    var gsnap_rt = GameplaySaveSnapshot.deserialize_blob(gblob^)
+    assert_equal(gsnap_rt.label, "v13_canonical_fsav")
+    assert_equal(gsnap_rt.tick, 1313)
+    assert_true(abs(gsnap_rt.player_pos.x - Float32(9.0)) < Float32(1.0e-4))
+    assert_true(abs(gsnap_rt.combat.hp - Float32(88.5)) < Float32(1.0e-3))
+    assert_true(gsnap_rt.quest_log.has_flag("entered_sanctum"))
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -3249,4 +3487,6 @@ def main() raises:
     print("[PASS] Round 7 v11-E Cutover: Mutual Ed25519 Noise_XX/IK, _RepGraphClient Frustum/Budget, Canonical .flsav v4 + Multi-Item Dialogue/QuestLog, Canonical PhysicalCameraModel->AaaPhysicalCamera & RTL GPOS Mark Compensation")
     test_v12_e_rollback_spectator_webrtc_gameplay_richtext()
     print("[PASS] Round 8 v12-E Cutover: Multi-Tick ECS Rollback Resim + Topology/CustomBin, MultiPartHurtboxRig, Spectator TX Drain + Sparse >512 Client Store, O(1) Relay DTLS + Per-Endpoint DTLS/SCTP/DCEP, Quest Prereqs, .flseq v3 & Pre-Shaped BiDi Rich Text")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v13_e_spectator_matchmaking_dialogue_save_foreach()
+    print("[PASS] Round 9 v13-E Cutover: Live Spectator poll_web_bridge + Matchmaking in NetPlugin, DialogueRunner.start Prereqs + Canonical FSAV v4 Delegate + Hot-Path ECS for_each1/2")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

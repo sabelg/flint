@@ -8,7 +8,7 @@ counted. Call `destroy()` once, after the server has stopped.
 """
 
 from std.atomic import Atomic
-from std.ffi import external_call
+from flint.core.memory import MEM_AUDIO, global_flint_heap
 
 comptime _PCM_WRITE: Int = 0
 comptime _PCM_READ: Int = 64
@@ -28,13 +28,25 @@ struct PcmStreamRing(Copyable, ImplicitlyCopyable, Movable):
 
     @staticmethod
     def create(min_frames: Int) -> PcmStreamRing:
+        """Allocates a cache-line-aligned stereo ring on the shared `FlintHeap` (`MEM_AUDIO`, zero libc `#020`)."""
         var r = PcmStreamRing()
         var cap = 256
         while cap < min_frames:
             cap *= 2
-        var blk = external_call["calloc", Int](Int(1), _PCM_DATA + cap * 8 + 64)
+        var total_bytes = _PCM_DATA + cap * 8 + 64
+        var heap_opt = global_flint_heap()
+        if not heap_opt:
+            return r^
+        var blk = heap_opt.value()[unsafe_offset=0].alloc_tagged(total_bytes, MEM_AUDIO).ptr
         if blk == 0:
             return r^
+        var qwords = total_bytes // 8
+        var p64 = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=blk)
+        for i in range(qwords):
+            p64[unsafe_offset=i] = UInt64(0)
+        var p8 = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=blk)
+        for i in range(qwords * 8, total_bytes):
+            p8[unsafe_offset=i] = UInt8(0)
         r.raw = blk
         r.base = (blk + 63) & ~63
         r.capacity = cap
@@ -42,7 +54,9 @@ struct PcmStreamRing(Copyable, ImplicitlyCopyable, Movable):
 
     def destroy(mut self):
         if self.raw != 0:
-            external_call["free", NoneType](self.raw)
+            var heap_opt = global_flint_heap()
+            if heap_opt:
+                _ = heap_opt.value()[unsafe_offset=0].free(self.raw)
             self.raw = 0
             self.base = 0
             self.capacity = 0

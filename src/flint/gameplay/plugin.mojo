@@ -40,11 +40,9 @@ from flint.gameplay.dialogue_quest import (
     DialogueGraph,
     DialogueRunner,
     DialogueRunnerComponent,
-    EFF_SET_QUEST_STATE,
-    GameplayEffect,
-    QUEST_ACTIVE,
     QuestDef,
     QuestLogComponent,
+    apply_quest_effect_checked,
 )
 from flint.gameplay.inventory_save import (
     GameplayCatalogResource,
@@ -175,37 +173,17 @@ def available_dialogue_choices_with_inventory(
     return out^
 
 
-def apply_quest_effect_checked(
-    mut quest_log: QuestLogComponent,
-    eff: GameplayEffect,
-    quests: List[QuestDef],
-) -> Bool:
-    """Applies `eff` to `quest_log`, enforcing `QuestLogComponent.can_start_quest` prerequisites
-    whenever `EFF_SET_QUEST_STATE` attempts to activate a registered quest (`#095`)."""
-    if eff.kind == EFF_SET_QUEST_STATE and eff.int_value == QUEST_ACTIVE:
-        for qi in range(len(quests)):
-            if quests[qi].quest_id == eff.key:
-                if not quest_log.can_start_quest(quests[qi]):
-                    return False
-                break
-        quest_log.set_quest_state(eff.key, eff.int_value)
-        return True
-    quest_log.apply_effect(eff)
-    return True
-
-
 def select_dialogue_choice_with_inventory(
     mut runner: DialogueRunner,
     graph: DialogueGraph,
     choice_index: Int,
     mut quest_log: QuestLogComponent,
     inv_opt: Optional[Pointer[InventoryComponent, ImmutAnyOrigin]],
-    fallback_item_id: Int = -1,
-    fallback_item_count: Int = 0,
     quests: List[QuestDef] = List[QuestDef](),
 ) -> Bool:
-    """Executes `choice_index` using full multi-item `InventoryComponent` condition lookup and routes
-    every effect (including `EFF_SET_QUEST_STATE`) through prerequisite-checked `QuestLogComponent` updates (`#095`)."""
+    """Executes `choice_index` using canonical multi-item `InventoryComponent` condition lookup and routes
+    every effect (including `EFF_SET_QUEST_STATE` on both choices and target node `on_enter_effects`)
+    through prerequisite-checked `QuestLogComponent` updates (`#095`)."""
     if not runner.active:
         return False
     var idx = graph.find_node(runner.current_node_id)
@@ -218,11 +196,8 @@ def select_dialogue_choice_with_inventory(
     for k in range(len(ch.conditions)):
         ref cond = ch.conditions[k]
         var ic = 0
-        if cond.kind == COND_HAS_ITEM:
-            if inv_opt:
-                ic = inv_opt.value()[unsafe_offset=0].count_item(cond.item_id)
-            elif cond.item_id == fallback_item_id:
-                ic = fallback_item_count
+        if cond.kind == COND_HAS_ITEM and inv_opt:
+            ic = inv_opt.value()[unsafe_offset=0].count_item(cond.item_id)
         if not quest_log.eval_condition(cond, ic):
             return False
     for e_idx in range(len(ch.effects)):
@@ -232,7 +207,26 @@ def select_dialogue_choice_with_inventory(
         runner.active = False
         runner.current_node_id = -1
         return True
-    return runner.start(graph, ch.next_node_id, quest_log)
+    return runner.start(graph, ch.next_node_id, quest_log, quests)
+
+
+struct _ActiveHitboxEntry(Copyable, Movable):
+    var entity: Entity
+    var hb: HitboxComponent
+    var wpos: Vec3
+    var attacker_id: Int
+
+    def __init__(out self, entity: Entity, var hb: HitboxComponent, wpos: Vec3, attacker_id: Int):
+        self.entity = entity
+        self.hb = hb^
+        self.wpos = wpos
+        self.attacker_id = attacker_id
+
+    def __init__(out self, *, copy: Self):
+        self.entity = copy.entity
+        self.hb = copy.hb.copy()
+        self.wpos = copy.wpos
+        self.attacker_id = copy.attacker_id
 
 
 def _sys_gameplay_fixed(
@@ -242,7 +236,8 @@ def _sys_gameplay_fixed(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Fixed-tick combat step, hitbox vs hurtbox resolution, knockback, audio foley, and quest/inventory sync."""
+    """Fixed-tick combat step, hitbox vs hurtbox resolution, knockback, audio foley, and quest/inventory sync.
+    Uses zero-alloc ECS `world.for_each1/2` iteration across all hot passes (`#019`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
 
@@ -255,145 +250,140 @@ def _sys_gameplay_fixed(
     var audio_opt = resources.get_ptr[AudioServer]()
     var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
 
-    # 1. Step all CombatStateComponents
-    var c_mask = world.bit_for[CombatStateComponent]()
-    var c_entities = world.query_entities(c_mask)
-    for i in range(len(c_entities)):
-        var cs_opt = world.get_ptr_mut[CombatStateComponent](c_entities[i])
-        if cs_opt:
-            step_combat_tick(cs_opt.value()[unsafe_offset=0], dt)
+    # 1. Step all CombatStateComponents via zero-alloc for_each1
+    def _step_combat(e: Entity, cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin]) capturing:
+        _ = e
+        step_combat_tick(cs_ptr[unsafe_offset=0], dt)
 
-    # 2. Resolve active HitboxComponents against HurtboxComponents
-    var hb_mask = world.bit_for[HitboxComponent]()
-    var hurt_mask = world.bit_for[HurtboxComponent]().union(c_mask)
-    var hb_entities = world.query_entities(hb_mask)
-    var hurt_entities = world.query_entities(hurt_mask)
+    _ = world.for_each1[CombatStateComponent, _step_combat]()
 
-    for hi in range(len(hb_entities)):
-        var ae = hb_entities[hi]
-        var hb_opt = world.get_ptr_mut[HitboxComponent](ae)
-        if not hb_opt:
-            continue
-        # Sync hitbox active window automatically when attacker has CombatStateComponent attacking
-        var a_cs_opt = world.get_ptr_mut[CombatStateComponent](ae)
+    # 2. Collect active HitboxComponents (for_each1), then resolve against HurtboxComponents (for_each2)
+    var active_hitboxes = List[_ActiveHitboxEntry]()
+
+    def _collect_hitboxes(ae: Entity, hb_ptr: Pointer[HitboxComponent, MutAnyOrigin]) capturing:
+        ref hb = hb_ptr[unsafe_offset=0]
+        var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr[CombatStateComponent](ae)
         if a_cs_opt and a_cs_opt.value()[unsafe_offset=0].is_attacking:
             var atick = a_cs_opt.value()[unsafe_offset=0].attack_tick
-            hb_opt.value()[unsafe_offset=0].active = hb_opt.value()[unsafe_offset=0].is_window_active(atick)
-        if not hb_opt.value()[unsafe_offset=0].active:
-            continue
-
-        var hb_copy = hb_opt.value()[unsafe_offset=0].copy()
-        var hb_wpos = _world_point_for_entity(world, ae, hb_copy.local_offset)
+            hb.active = hb.is_window_active(atick)
+        if not hb.active:
+            return
+        var hb_copy = hb.copy()
+        var hb_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb_copy.local_offset)
         var attacker_id = Int(ae.to_bits() & UInt64(0x7FFFFFFF))
+        active_hitboxes.append(_ActiveHitboxEntry(ae, hb_copy^, hb_wpos, attacker_id))
 
-        for di in range(len(hurt_entities)):
-            var de = hurt_entities[di]
-            if de == ae:
-                continue
-            var hurt_opt = world.get_ptr[HurtboxComponent](de)
-            var d_cs_opt = world.get_ptr_mut[CombatStateComponent](de)
-            if not hurt_opt or not d_cs_opt:
-                continue
-            var hurt_copy = hurt_opt.value()[unsafe_offset=0].copy()
-            var hurt_wpos = _world_point_for_entity(world, de, hurt_copy.local_offset)
+    _ = world.for_each1[HitboxComponent, _collect_hitboxes]()
+
+    if len(active_hitboxes) > 0:
+        def _resolve_hurtbox(
+            de: Entity,
+            hurt_ptr: Pointer[HurtboxComponent, MutAnyOrigin],
+            d_cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin],
+        ) capturing:
+            var hurt_copy = hurt_ptr[unsafe_offset=0].copy()
+            var hurt_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], de, hurt_copy.local_offset)
             var defender_id = Int(de.to_bits() & UInt64(0x7FFFFFFF))
-
-            var dummy_attacker = CombatStateComponent()
-            var has_att_state = Bool(a_cs_opt)
-            var res = (
-                evaluate_combat_hit(
-                    hb_copy,
-                    hb_wpos,
-                    a_cs_opt.value()[unsafe_offset=0],
-                    hurt_copy,
-                    hurt_wpos,
-                    d_cs_opt.value()[unsafe_offset=0],
-                    attacker_id,
-                    defender_id,
-                )
-                if has_att_state
-                else evaluate_combat_hit(
-                    hb_copy,
-                    hb_wpos,
-                    dummy_attacker,
-                    hurt_copy,
-                    hurt_wpos,
-                    d_cs_opt.value()[unsafe_offset=0],
-                    attacker_id,
-                    defender_id,
-                )
-            )
-            if res[0]:
-                var ev = res[1]
-                # Apply knockback velocity to defender's CharacterController or RigidBody
-                var kcc_opt = world.get_ptr_mut[CharacterControllerComponent](de)
-                if kcc_opt:
-                    kcc_opt.value()[unsafe_offset=0].controller.velocity = (
-                        kcc_opt.value()[unsafe_offset=0].controller.velocity + ev.knockback_vel
+            for hi in range(len(active_hitboxes)):
+                var ae = active_hitboxes[hi].entity
+                if de == ae:
+                    continue
+                var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CombatStateComponent](ae)
+                var dummy_attacker = CombatStateComponent()
+                var has_att_state = Bool(a_cs_opt)
+                var res = (
+                    evaluate_combat_hit(
+                        active_hitboxes[hi].hb,
+                        active_hitboxes[hi].wpos,
+                        a_cs_opt.value()[unsafe_offset=0],
+                        hurt_copy,
+                        hurt_wpos,
+                        d_cs_ptr[unsafe_offset=0],
+                        active_hitboxes[hi].attacker_id,
+                        defender_id,
                     )
-                else:
-                    var rb_opt = world.get_ptr_mut[RigidBodyComponent](de)
-                    if rb_opt and phys_opt:
-                        var bslot = phys_opt.value()[unsafe_offset=0].find_slot_by_id_any(
-                            rb_opt.value()[unsafe_offset=0].body_id
+                    if has_att_state
+                    else evaluate_combat_hit(
+                        active_hitboxes[hi].hb,
+                        active_hitboxes[hi].wpos,
+                        dummy_attacker,
+                        hurt_copy,
+                        hurt_wpos,
+                        d_cs_ptr[unsafe_offset=0],
+                        active_hitboxes[hi].attacker_id,
+                        defender_id,
+                    )
+                )
+                if res[0]:
+                    var ev = res[1]
+                    # Apply knockback velocity to defender's CharacterController or RigidBody
+                    var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](de)
+                    if kcc_opt:
+                        kcc_opt.value()[unsafe_offset=0].controller.velocity = (
+                            kcc_opt.value()[unsafe_offset=0].controller.velocity + ev.knockback_vel
                         )
-                        if bslot >= 0:
-                            phys_opt.value()[unsafe_offset=0].bodies[bslot].linear_vel = (
-                                phys_opt.value()[unsafe_offset=0].bodies[bslot].linear_vel + ev.knockback_vel
+                    else:
+                        var rb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[RigidBodyComponent](de)
+                        if rb_opt and phys_opt:
+                            var bslot = phys_opt.value()[unsafe_offset=0].find_slot_by_id_any(
+                                rb_opt.value()[unsafe_offset=0].body_id
                             )
-                # Spatial modal foley impact
-                if audio_opt:
-                    _ = audio_opt.value()[unsafe_offset=0].trigger_foley_impact(
-                        FOLEY_MAT_STEEL,
-                        max(Float32(1.0), ev.final_damage * Float32(0.12)),
-                        max(Float32(2.0), ev.knockback_vel.length()),
-                        Float32(1.5),
-                        ev.hit_point,
-                        True,
-                    )
-                if bus_opt:
-                    ref bus = bus_opt.value()[unsafe_offset=0]
-                    bus.damage_events.append(ev)
-                    bus.total_hits_resolved += 1
-                    if ev.caused_stagger:
-                        bus.total_staggers += 1
-                    if ev.caused_kill:
-                        bus.total_kills += 1
+                            if bslot >= 0:
+                                phys_opt.value()[unsafe_offset=0].bodies[bslot].linear_vel = (
+                                    phys_opt.value()[unsafe_offset=0].bodies[bslot].linear_vel + ev.knockback_vel
+                                )
+                    # Spatial modal foley impact
+                    if audio_opt:
+                        _ = audio_opt.value()[unsafe_offset=0].trigger_foley_impact(
+                            FOLEY_MAT_STEEL,
+                            max(Float32(1.0), ev.final_damage * Float32(0.12)),
+                            max(Float32(2.0), ev.knockback_vel.length()),
+                            Float32(1.5),
+                            ev.hit_point,
+                            True,
+                        )
+                    if bus_opt:
+                        ref bus = bus_opt.value()[unsafe_offset=0]
+                        bus.damage_events.append(ev)
+                        bus.total_hits_resolved += 1
+                        if ev.caused_stagger:
+                            bus.total_staggers += 1
+                        if ev.caused_kill:
+                            bus.total_kills += 1
+
+        _ = world.for_each2[HurtboxComponent, CombatStateComponent, _resolve_hurtbox]()
 
     # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents & drain item deltas
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()
 
-    # 3a. Live DialogueRunnerComponent ticking (start queued graph or execute queued choice)
+    # 3a. Live DialogueRunnerComponent ticking (start queued graph with quest prereq check or execute queued choice)
     if cat_opt:
-        ref cat = cat_opt.value()[unsafe_offset=0]
-        var dlg_mask = world.bit_for[DialogueRunnerComponent]().union(world.bit_for[QuestLogComponent]())
-        var dlg_entities = world.query_entities(dlg_mask)
-        for di in range(len(dlg_entities)):
-            var de = dlg_entities[di]
-            var dr_opt = world.get_ptr_mut[DialogueRunnerComponent](de)
-            var ql_opt = world.get_ptr_mut[QuestLogComponent](de)
-            if not dr_opt or not ql_opt:
-                continue
-            ref dr = dr_opt.value()[unsafe_offset=0]
-            ref ql = ql_opt.value()[unsafe_offset=0]
+        var cat_ptr = cat_opt.value()
+
+        def _tick_dialogue(
+            de: Entity,
+            dr_ptr: Pointer[DialogueRunnerComponent, MutAnyOrigin],
+            ql_ptr: Pointer[QuestLogComponent, MutAnyOrigin],
+        ) capturing:
+            ref cat = cat_ptr[unsafe_offset=0]
+            ref dr = dr_ptr[unsafe_offset=0]
+            ref ql = ql_ptr[unsafe_offset=0]
             var gidx = cat.find_dialogue(dr.graph_id)
             if gidx < 0:
-                continue
+                return
             if dr.pending_start_node >= 0:
-                if dr.runner.start(cat.dialogues[gidx], dr.pending_start_node, ql):
+                if dr.runner.start(cat.dialogues[gidx], dr.pending_start_node, ql, cat.quests):
                     if bus_opt:
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_start_node = -1
             if dr.pending_choice_idx >= 0 and dr.runner.active:
-                var inv_opt = world.get_ptr[InventoryComponent](de)
+                var inv_opt = world_ptr[unsafe_offset=0].get_ptr[InventoryComponent](de)
                 if select_dialogue_choice_with_inventory(
                     dr.runner,
                     cat.dialogues[gidx],
                     dr.pending_choice_idx,
                     ql,
                     inv_opt,
-                    dr.held_item_id,
-                    dr.held_item_count,
                     cat.quests,
                 ):
                     dr.choices_executed += 1
@@ -401,35 +391,37 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_choice_idx = -1
 
-    # 3b. Advance all QuestLogComponents against registered QuestDefs (canonical ECS state; no per-tick NarrativeResource shim)
-    var ql_only_mask = world.bit_for[QuestLogComponent]()
-    var ql_entities = world.query_entities(ql_only_mask)
-    for qi in range(len(ql_entities)):
-        var qe = ql_entities[qi]
-        var ql_opt = world.get_ptr_mut[QuestLogComponent](qe)
-        if not ql_opt:
-            continue
-        ref ql = ql_opt.value()[unsafe_offset=0]
-        if cat_opt and len(cat_opt.value()[unsafe_offset=0].quests) > 0:
-            var done = ql.advance_quests(cat_opt.value()[unsafe_offset=0].quests)
+        _ = world.for_each2[DialogueRunnerComponent, QuestLogComponent, _tick_dialogue]()
+
+    # 3b. Advance all QuestLogComponents against registered QuestDefs via for_each1
+    if cat_opt and len(cat_opt.value()[unsafe_offset=0].quests) > 0:
+        var cat_ptr_q = cat_opt.value()
+
+        def _advance_quests_cb(
+            qe: Entity, ql_ptr: Pointer[QuestLogComponent, MutAnyOrigin]
+        ) capturing:
+            _ = qe
+            var done = ql_ptr[unsafe_offset=0].advance_quests(cat_ptr_q[unsafe_offset=0].quests)
             if bus_opt and len(done) > 0:
                 bus_opt.value()[unsafe_offset=0].total_quests_completed += len(done)
 
-    # 3c. Drain QuestLogComponent.pending_item_deltas into sibling InventoryComponent
-    var q_mask = world.bit_for[QuestLogComponent]().union(world.bit_for[InventoryComponent]())
-    var q_entities = world.query_entities(q_mask)
-    if cat_opt and len(q_entities) > 0:
-        ref catalog = cat_opt.value()[unsafe_offset=0].items
-        for qi in range(len(q_entities)):
-            var qe = q_entities[qi]
-            var ql_opt = world.get_ptr_mut[QuestLogComponent](qe)
-            var inv_opt = world.get_ptr_mut[InventoryComponent](qe)
-            if not ql_opt or not inv_opt:
-                continue
-            ref ql = ql_opt.value()[unsafe_offset=0]
-            ref inv = inv_opt.value()[unsafe_offset=0]
+        _ = world.for_each1[QuestLogComponent, _advance_quests_cb]()
+
+    # 3c. Drain QuestLogComponent.pending_item_deltas into sibling InventoryComponent via for_each2
+    if cat_opt:
+        var cat_ptr_i = cat_opt.value()
+
+        def _drain_item_deltas_cb(
+            qe: Entity,
+            ql_ptr: Pointer[QuestLogComponent, MutAnyOrigin],
+            inv_ptr: Pointer[InventoryComponent, MutAnyOrigin],
+        ) capturing:
+            _ = qe
+            ref ql = ql_ptr[unsafe_offset=0]
+            ref inv = inv_ptr[unsafe_offset=0]
             if len(ql.pending_item_deltas) == 0:
-                continue
+                return
+            ref catalog = cat_ptr_i[unsafe_offset=0].items
             for di in range(len(ql.pending_item_deltas)):
                 var pd = ql.pending_item_deltas[di]
                 if pd.delta_qty > 0:
@@ -439,6 +431,8 @@ def _sys_gameplay_fixed(
                 if bus_opt:
                     bus_opt.value()[unsafe_offset=0].total_item_deltas_applied += 1
             ql.pending_item_deltas.clear()
+
+        _ = world.for_each2[QuestLogComponent, InventoryComponent, _drain_item_deltas_cb]()
 
     if bus_opt:
         bus_opt.value()[unsafe_offset=0].fixed_ticks_stepped += 1
