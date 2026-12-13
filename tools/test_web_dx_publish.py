@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -46,6 +47,25 @@ def _make_minimal_scene_v6() -> bytes:
     # v3+ hierarchy: name_count=0, node_count=0
     out.extend(struct.pack("<II", 0, 0))
     return bytes(out)
+
+
+class TestCallbackFallback(unittest.TestCase):
+    def test_failed_direct_build_retries_pinned_only_in_auto_mode(self):
+        with mock.patch.dict(os.environ, {"FLINT_MOJO_WASM_TARGET": "auto"}), \
+             mock.patch.object(sketch_wasm, "direct_sdk_compiler", return_value="sdk-mojo"), \
+             mock.patch.object(sketch_wasm, "_compile_callback") as compile_one:
+            failure = subprocess.CalledProcessError(1, ["sdk-mojo", "build"])
+            compile_one.side_effect = [failure, None]
+            sketch_wasm.compile_callback("pinned-mojo", "input", "output")
+            self.assertEqual(compile_one.call_args_list, [
+                mock.call("sdk-mojo", "input", "output", False, "direct"),
+                mock.call("pinned-mojo", "input", "output", False, "pinned"),
+            ])
+            compile_one.reset_mock()
+            compile_one.side_effect = failure
+            with self.assertRaises(subprocess.CalledProcessError):
+                sketch_wasm.compile_callback("sdk-mojo", "input", "output", target="direct")
+            compile_one.assert_called_once_with("sdk-mojo", "input", "output", False, "direct")
 
 
 class TestFlintCliTemplatesAndDoctor(unittest.TestCase):

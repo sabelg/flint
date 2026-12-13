@@ -19,6 +19,7 @@ from flint.ml.tensor import Tensor, f32_from_bits
 from flint.ml.npz import Npz
 from flint.ml.ops import B_ADD, B_MUL
 from flint.ml.ops_more import instance_norm, reduce_max, gru, chan_binary_applies, par_chan_binary
+from flint.anim.facial import Audio2FaceResource
 from flint.ml.audio2face import (
     a2f_frame_count, a2f_target_sample, a2f_window, bvls, rigid_fit, morph_name_matches, morph_map,
     A2fClip, Audio2Face,
@@ -394,6 +395,24 @@ def _maxdiff(a: List[Float32], b: List[Float32]) -> Float32:
     return m
 
 
+def test_stream_resource() raises:
+    # Sub-window chunks exercise real model state switching without external weights.
+    var resource = Audio2FaceResource()
+    resource.attach(Audio2Face())
+    var a = List[Float32](length=160, fill=0.25)
+    var b = List[Float32](length=320, fill=-0.25)
+    _ = resource.stream_push_pcm_for_entity(1, a)
+    _ = resource.stream_push_pcm_for_entity(2, b)
+    _ = resource.stream_push_pcm_for_entity(1, a)
+    assert_equal(resource.entity_buffered_samples(1), 320)
+    assert_equal(resource.entity_buffered_samples(2), 320)
+    resource.reset_entity(1)
+    assert_equal(resource.entity_buffered_samples(1), 0)
+    assert_equal(resource.entity_buffered_samples(2), 320)
+    resource.attach(Audio2Face())
+    assert_equal(resource.entity_stream_count(), 0)
+
+
 def test_model() raises:
     var dir = _env("A2F_DIR", "")
     var want = _env("A2F_REF", "")
@@ -443,5 +462,6 @@ def main() raises:
     test_rigid_fit()
     test_ops()
     test_morphs_and_clip()
+    test_stream_resource()
     test_model()
     print("=== ALL FLINT v5 AUDIO2FACE TESTS PASSED ===")

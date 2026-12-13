@@ -1025,6 +1025,7 @@ struct Audio2FaceResource(Resource, Movable):
     def load[M: FacialStreamModel](
         dir: String, gpu: Bool = True, fps: Int = 30, batch: Int = 32
     ) raises -> Self:
+        """Load an optional provider, e.g. Audio2FaceResource.load[Audio2Face](dir)."""
         var res = Self()
         res.attach(M.load(dir, gpu=gpu, fps=fps, batch=batch))
         return res^
