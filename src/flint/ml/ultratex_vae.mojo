@@ -480,7 +480,7 @@ struct UltraTexVAE(Movable):
         var kv = self.rt.concat_cols_dev(k, v)
         self.rt.release_act(k)
         self.rt.release_act(v)
-        var att = self.rt.cross_attn_dev(q, kv, 1, 512)
+        var att = self.rt.cross_attn_dev(q, kv, 1, False)
         self.rt.release_act(q)
         self.rt.release_act(kv)
         var proj = self._conv_dec_dev(att, h, w, 512, 512, 1, "mid.attn_1.proj_out")
@@ -534,13 +534,12 @@ struct UltraTexVAE(Movable):
         self.rt.release_act(z_cur)
         var cur_h = h * 2
         var cur_w = w * 2
-        var cur_c = 32
 
         var pq = self._conv_dec_dev(unpacked, cur_h, cur_w, 32, 32, 1, "post_quant_conv")
         self.rt.release_act(unpacked)
         var x = self._conv_dec_dev(pq, cur_h, cur_w, 32, 512, 3, "conv_in")
         self.rt.release_act(pq)
-        cur_c = 512
+        var cur_c = 512
 
         var mid_out = self._mid_dec_dev(x, cur_h, cur_w)
         self.rt.release_act(x)

@@ -49,8 +49,11 @@ from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fnv64, fourcc
 from flint.ecs.world import (
+    ComponentBitSet,
     Entity,
+    MAX_CHUNK_QUERY_COLS,
     ParallelCommands,
+    QueryState,
     STORAGE_TABLE,
     World,
     comp_hash64,
@@ -2003,6 +2006,195 @@ def release_scene_skin(mut state: RenderPluginStateResource, mut renderer: Scala
     _ = state.skinned_invalidated.pop(key, False)
 
 
+def _extract_one_skinned_mesh(
+    se: Entity,
+    sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
+    mut world: World,
+    anim_cache: AnimAssetCache,
+    mut renderer: ScalableRenderer,
+    mut state: RenderPluginStateResource,
+):
+    ref sk = sk_ptr[unsafe_offset=0]
+    var skey = se.to_bits()
+    var m_idx = anim_cache.find_model(sk.model_id)
+    if sk.model_id == 0 or m_idx < 0:
+        return
+    ref model = anim_cache.models[m_idx]
+    if len(model.skins) == 0 or len(model.meshes) == 0:
+        return
+    var invalid = state.skinned_invalidated.get(skey)
+    var needs_reload = Bool(invalid) and invalid.value()
+    var old_id = state.skinned_model_ids.get(skey)
+    var mc = world.get_ptr_mut[MeshRendererComponent](se)
+    if (
+        not old_id
+        or old_id.value() != sk.model_id
+        or needs_reload
+        or skey not in state.skinned_parts
+    ):
+        release_scene_skin(state, renderer, skey)
+        var parts = List[SkinnedPrimitive]()
+        var sources = _skinned_primitives(model)
+        if not _fits_skin_parts(renderer, model, sources):
+            if mc:
+                mc.value()[].mesh_id = -1
+            return
+        for source in sources:
+            var mi = source[0]
+            var skin = source[1]
+            var mat = -1
+            if mc and (
+                len(parts) == 0
+                or not mc.value()[].material_ref.is_empty()
+                or mc.value()[].mesh_ref.is_empty()
+            ):
+                mat = mc.value()[].material_id
+            var owns_material = mat < 0
+            if owns_material:
+                var material = renderer.build_native_mesh_material(model.meshes[mi], model)
+                if len(state.free_skin_materials) > 0:
+                    mat = state.free_skin_materials.pop()
+                    renderer.update_material_asset_deferred(mat, material)
+                else:
+                    mat = renderer.register_material(material)
+            var entry = renderer.add_skinned_mesh(model.meshes[mi], mat, len(model.skins[skin].joints))
+            if entry.mesh_entry.mesh_id >= 0:
+                parts.append(SkinnedPrimitive(source[2], skin, owns_material, entry^, mi))
+        if len(parts) > 0:
+            state.skinned_entries[skey] = parts[0].entry.copy()
+        state.skinned_parts[skey] = parts^
+        state.skinned_model_ids[skey] = sk.model_id
+        state.skinned_invalidated[skey] = False
+    var bound_parts = state.skinned_parts.get(skey)
+    if not bound_parts:
+        return
+    ref parts = bound_parts.value()
+    if len(parts) == 0:
+        if mc:
+            mc.value()[].mesh_id = -1
+        return
+    if mc:
+        mc.value()[].mesh_id = parts[0].entry.mesh_entry.mesh_id
+    var preview_skel = state.preview_skeletons.get(skey)
+    if preview_skel:
+        _sync_skin_parts(parts, model, preview_skel.value(), skey, state, renderer)
+    elif len(sk.skeleton.world_matrices) == 0 and sk.skeleton.node_count > 0:
+        var tmp = sk.skeleton.copy()
+        tmp.ensure_topology(model)
+        tmp.update_matrices(model)
+        tmp.snapshot_prev_matrices()
+        _sync_skin_parts(parts, model, tmp, skey, state, renderer)
+    else:
+        _sync_skin_parts(parts, model, sk.skeleton, skey, state, renderer)
+
+
+def _extract_one_scene_mesh(
+    e: Entity,
+    mc_ptr: Pointer[MeshRendererComponent, MutAnyOrigin],
+    gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+    world: World,
+    mut render_world: RenderWorld,
+    mut renderer: ScalableRenderer,
+    mut state: RenderPluginStateResource,
+    frame_tag: UInt64,
+    alpha: Float32,
+):
+    ref mc = mc_ptr[unsafe_offset=0]
+    if not mc.visible or mc.mesh_id < 0:
+        return
+    var key = e.to_bits()
+    var eff_mat = mc.material_id
+    var override_all_parts = not mc.material_ref.is_empty() or mc.mesh_ref.is_empty()
+    var studio_mat_opt = state.studio_override_mat_ids.get(key)
+    if studio_mat_opt:
+        override_all_parts = True
+        eff_mat = studio_mat_opt.value()
+    else:
+        var ov_opt = world.get_ptr[MaterialOverrideComponent](e)
+        if ov_opt and ov_opt.value()[unsafe_offset=0].enabled:
+            override_all_parts = True
+            ref ov = ov_opt.value()[unsafe_offset=0]
+            var base_mat_id = ov.material_id if ov.material_id >= 0 else mc.material_id
+            if base_mat_id < 0 and mc.mesh_id >= 0 and mc.mesh_id < len(renderer.cpu_mesh_materials):
+                base_mat_id = renderer.cpu_mesh_materials[mc.mesh_id]
+            var base_mat_sig = _material_asset_sig(renderer, base_mat_id)
+            var cached_opt = state.override_slots.get(key)
+            if (
+                cached_opt
+                and cached_opt.value().slot_id >= 0
+                and cached_opt.value().slot_id < len(renderer.materials)
+            ):
+                var entry = cached_opt.value().copy()
+                entry.last_seen_frame = frame_tag
+                if (
+                    entry.base_mat_id != base_mat_id
+                    or entry.last_base_mat_sig != base_mat_sig
+                    or not _ov_equals(entry.last_ov, ov)
+                ):
+                    var mat = build_overridden_material(renderer, base_mat_id, ov)
+                    renderer.update_material_asset_deferred(entry.slot_id, mat)
+                    entry.base_mat_id = base_mat_id
+                    entry.last_base_mat_sig = base_mat_sig
+                    entry.last_ov = ov.copy()
+                eff_mat = entry.slot_id
+                state.override_slots[key] = entry^
+            else:
+                var mat = build_overridden_material(renderer, base_mat_id, ov)
+                var slot_id = -1
+                while len(state.free_override_slots) > 0:
+                    var cand = state.free_override_slots.pop()
+                    if cand >= 0 and cand < len(renderer.materials):
+                        slot_id = cand
+                        renderer.update_material_asset_deferred(slot_id, mat)
+                        break
+                if slot_id < 0:
+                    slot_id = renderer.register_material(mat)
+                if slot_id >= 0:
+                    state.override_slots[key] = _OverrideSlotCacheEntry(
+                        slot_id, base_mat_id, base_mat_sig, ov.copy(), frame_tag
+                    )
+                    eff_mat = slot_id
+
+    var gt = _interpolated_gt_direct(world, e, gt_ptr[unsafe_offset=0], alpha)
+    var prev_wm_opt = state.preview_world_transforms.get(key)
+    var world_mat = prev_wm_opt.value().copy() if prev_wm_opt else gt.matrix.copy()
+    var sm_opt = state.entity_smear_scales.get(key)
+    if sm_opt:
+        var sm = sm_opt.value()
+        var sm_mat = Mat4()
+        sm_mat.set(0, 0, sm.x)
+        sm_mat.set(1, 1, sm.y)
+        sm_mat.set(2, 2, sm.z)
+        world_mat = world_mat.multiply(sm_mat)
+    if key in state.instance_batches:
+        try:
+            state.instance_batches[key].extract(render_world, key, world_mat, mc.mesh_id, eff_mat, mc.cast_shadows)
+        except:
+            pass
+        return
+    state.extractor.extract_entity(
+        render_world,
+        key,
+        mc.mesh_id,
+        world_mat,
+        eff_mat,
+        mc.cast_shadows,
+    )
+
+    # Sibling primitives share the entity transform, including its previous
+    # matrix. Recording that transform again would erase its motion vector.
+    var extra = state.skinned_parts.get(key)
+    if extra and len(extra.value()) > 1 and extra.value()[0].entry.mesh_entry.mesh_id == mc.mesh_id:
+        var first = len(render_world.instances) - 1
+        for pi in range(1, len(extra.value())):
+            ref entry = extra.value()[pi].entry.mesh_entry
+            var packet = render_world.instances[first].copy()
+            packet.mesh_id = entry.mesh_id
+            if not override_all_parts:
+                packet.material_id = entry.material_id
+            render_world.instances.append(packet^)
+
+
 def extract_scene_meshes(
     mut world: World,
     mut resources: Resources,
@@ -2031,190 +2223,59 @@ def extract_scene_meshes(
         if mc and previous and mc.value()[].mesh_id == previous.value().mesh_entry.mesh_id:
             mc.value()[].mesh_id = -1
         release_scene_skin(state, renderer, key)
-    # 1.5 Sync Skinned Meshes (SkeletonComponent -> per-entity DualQuat bone palette, zero-alloc `for_each1`)
-    var world_addr = Int(Pointer(to=world))
-    if world.component_id[SkeletonComponent]() >= 0:
+    # 1.5 Sync Skinned Meshes (SkeletonComponent -> per-entity DualQuat bone palette, zero-alloc QueryCache)
+    var sk_tid = world.find_component_by_hash(SkeletonComponent.COMPONENT_ID)
+    if sk_tid >= 0:
         var anim_cache_opt = resources.get_ptr[AnimAssetCache]()
         if anim_cache_opt:
-            var anim_cache_addr = Int(anim_cache_opt.value())
+            var sk_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+            sk_req[0] = sk_tid
+            var sk_idx = world.query_cache.get_or_create_index(sk_req, 1, ComponentBitSet())
+            var sk_qs = QueryState()
+            swap(sk_qs, world.query_cache.entries[sk_idx])
+            _ = world._build_query_chunk_views(sk_qs, ComponentBitSet(), 0)
+            for si in range(len(sk_qs._chunk_scratch)):
+                ref view = sk_qs._chunk_scratch[si]
+                var n = view.len()
+                for r in range(n):
+                    _extract_one_skinned_mesh(
+                        view.entity(r),
+                        view.cell_ptr[SkeletonComponent](0, r),
+                        world,
+                        anim_cache_opt.value()[unsafe_offset=0],
+                        renderer,
+                        state,
+                    )
+            swap(sk_qs, world.query_cache.entries[sk_idx])
 
-            def _visit_skel(se: Entity, sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin]) capturing:
-                ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-                ref anim_cache = Pointer[AnimAssetCache, MutAnyOrigin](unsafe_from_address=anim_cache_addr)[unsafe_offset=0]
-                ref sk = sk_ptr[unsafe_offset=0]
-                var skey = se.to_bits()
-                var m_idx = anim_cache.find_model(sk.model_id)
-                if sk.model_id == 0 or m_idx < 0:
-                    return
-                ref model = anim_cache.models[m_idx]
-                if len(model.skins) == 0 or len(model.meshes) == 0:
-                    return
-                var invalid = state.skinned_invalidated.get(skey)
-                var needs_reload = Bool(invalid) and invalid.value()
-                var old_id = state.skinned_model_ids.get(skey)
-                var mc = w_ref.get_ptr_mut[MeshRendererComponent](se)
-                if (not old_id or old_id.value() != sk.model_id or needs_reload
-                    or skey not in state.skinned_parts):
-                    release_scene_skin(state, renderer, skey)
-                    var parts = List[SkinnedPrimitive]()
-                    var sources = _skinned_primitives(model)
-                    if not _fits_skin_parts(renderer, model, sources):
-                        if mc:
-                            mc.value()[].mesh_id = -1
-                        return
-                    for source in sources:
-                        var mi = source[0]
-                        var skin = source[1]
-                        var mat = -1
-                        if mc and (len(parts) == 0 or not mc.value()[].material_ref.is_empty()
-                                   or mc.value()[].mesh_ref.is_empty()):
-                            mat = mc.value()[].material_id
-                        var owns_material = mat < 0
-                        if owns_material:
-                            var material = renderer.build_native_mesh_material(model.meshes[mi], model)
-                            if len(state.free_skin_materials) > 0:
-                                mat = state.free_skin_materials.pop()
-                                renderer.update_material_asset_deferred(mat, material)
-                            else:
-                                mat = renderer.register_material(material)
-                        var entry = renderer.add_skinned_mesh(model.meshes[mi], mat, len(model.skins[skin].joints))
-                        if entry.mesh_entry.mesh_id >= 0:
-                            parts.append(SkinnedPrimitive(source[2], skin, owns_material, entry^, mi))
-                    if len(parts) > 0:
-                        state.skinned_entries[skey] = parts[0].entry.copy()
-                    state.skinned_parts[skey] = parts^
-                    state.skinned_model_ids[skey] = sk.model_id
-                    state.skinned_invalidated[skey] = False
-                var bound_parts = state.skinned_parts.get(skey)
-                if not bound_parts:
-                    return
-                ref parts = bound_parts.value()
-                if len(parts) == 0:
-                    if mc:
-                        mc.value()[].mesh_id = -1
-                    return
-                if mc:
-                    mc.value()[].mesh_id = parts[0].entry.mesh_entry.mesh_id
-                var preview_skel = state.preview_skeletons.get(skey)
-                if preview_skel:
-                    _sync_skin_parts(parts, model, preview_skel.value(), skey, state, renderer)
-                elif len(sk.skeleton.world_matrices) == 0 and sk.skeleton.node_count > 0:
-                    var tmp = sk.skeleton.copy()
-                    tmp.ensure_topology(model)
-                    tmp.update_matrices(model)
-                    tmp.snapshot_prev_matrices()
-                    _sync_skin_parts(parts, model, tmp, skey, state, renderer)
-                else:
-                    _sync_skin_parts(parts, model, sk.skeleton, skey, state, renderer)
-
-            _ = world.for_each1[SkeletonComponent, _visit_skel](read_only=True)
-            _ = anim_cache_addr
-
-    # 2. Extract MeshRendererComponents (+ isolated per-entity MaterialOverrideComponent slots, zero-alloc `for_each2`)
+    # 2. Extract MeshRendererComponents (+ isolated per-entity MaterialOverrideComponent slots, zero-alloc QueryCache)
     var frame_tag = state.rendered_frames + 1
-
-    def _visit_mesh(
-        e: Entity,
-        mc_ptr: Pointer[MeshRendererComponent, MutAnyOrigin],
-        gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
-    ) capturing:
-        ref mc = mc_ptr[unsafe_offset=0]
-        if not mc.visible or mc.mesh_id < 0:
-            return
-        ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
-        var key = e.to_bits()
-        var eff_mat = mc.material_id
-        var override_all_parts = not mc.material_ref.is_empty() or mc.mesh_ref.is_empty()
-        var studio_mat_opt = state.studio_override_mat_ids.get(key)
-        if studio_mat_opt:
-            override_all_parts = True
-            eff_mat = studio_mat_opt.value()
-        else:
-            var ov_opt = w_ref.get_ptr[MaterialOverrideComponent](e)
-            if ov_opt and ov_opt.value()[unsafe_offset=0].enabled:
-                override_all_parts = True
-                ref ov = ov_opt.value()[unsafe_offset=0]
-                var base_mat_id = ov.material_id if ov.material_id >= 0 else mc.material_id
-                if base_mat_id < 0 and mc.mesh_id >= 0 and mc.mesh_id < len(renderer.cpu_mesh_materials):
-                    base_mat_id = renderer.cpu_mesh_materials[mc.mesh_id]
-                var base_mat_sig = _material_asset_sig(renderer, base_mat_id)
-                var cached_opt = state.override_slots.get(key)
-                if (
-                    cached_opt
-                    and cached_opt.value().slot_id >= 0
-                    and cached_opt.value().slot_id < len(renderer.materials)
-                ):
-                    var entry = cached_opt.value().copy()
-                    entry.last_seen_frame = frame_tag
-                    if (
-                        entry.base_mat_id != base_mat_id
-                        or entry.last_base_mat_sig != base_mat_sig
-                        or not _ov_equals(entry.last_ov, ov)
-                    ):
-                        var mat = build_overridden_material(renderer, base_mat_id, ov)
-                        renderer.update_material_asset_deferred(entry.slot_id, mat)
-                        entry.base_mat_id = base_mat_id
-                        entry.last_base_mat_sig = base_mat_sig
-                        entry.last_ov = ov.copy()
-                    eff_mat = entry.slot_id
-                    state.override_slots[key] = entry^
-                else:
-                    var mat = build_overridden_material(renderer, base_mat_id, ov)
-                    var slot_id = -1
-                    while len(state.free_override_slots) > 0:
-                        var cand = state.free_override_slots.pop()
-                        if cand >= 0 and cand < len(renderer.materials):
-                            slot_id = cand
-                            renderer.update_material_asset_deferred(slot_id, mat)
-                            break
-                    if slot_id < 0:
-                        slot_id = renderer.register_material(mat)
-                    if slot_id >= 0:
-                        state.override_slots[key] = _OverrideSlotCacheEntry(
-                            slot_id, base_mat_id, base_mat_sig, ov.copy(), frame_tag
-                        )
-                        eff_mat = slot_id
-
-        var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
-        var prev_wm_opt = state.preview_world_transforms.get(key)
-        var world_mat = prev_wm_opt.value().copy() if prev_wm_opt else gt.matrix.copy()
-        var sm_opt = state.entity_smear_scales.get(key)
-        if sm_opt:
-            var sm = sm_opt.value()
-            var sm_mat = Mat4()
-            sm_mat.set(0, 0, sm.x)
-            sm_mat.set(1, 1, sm.y)
-            sm_mat.set(2, 2, sm.z)
-            world_mat = world_mat.multiply(sm_mat)
-        if key in state.instance_batches:
-            try:
-                state.instance_batches[key].extract(render_world, key, world_mat, mc.mesh_id, eff_mat, mc.cast_shadows)
-            except:
-                pass
-            return
-        state.extractor.extract_entity(
-            render_world,
-            key,
-            mc.mesh_id,
-            world_mat,
-            eff_mat,
-            mc.cast_shadows,
-        )
-
-        # Sibling primitives share the entity transform, including its previous
-        # matrix. Recording that transform again would erase its motion vector.
-        var extra = state.skinned_parts.get(key)
-        if extra and len(extra.value()) > 1 and extra.value()[0].entry.mesh_entry.mesh_id == mc.mesh_id:
-            var first = len(render_world.instances) - 1
-            for pi in range(1, len(extra.value())):
-                ref entry = extra.value()[pi].entry.mesh_entry
-                var packet = render_world.instances[first].copy()
-                packet.mesh_id = entry.mesh_id
-                if not override_all_parts:
-                    packet.material_id = entry.material_id
-                render_world.instances.append(packet^)
-
-    _ = world.for_each2[MeshRendererComponent, GlobalTransform, _visit_mesh](read_only=True)
+    var mc_tid = world.find_component_by_hash(MeshRendererComponent.COMPONENT_ID)
+    var gt_tid = world.find_component_by_hash(GlobalTransform.COMPONENT_ID)
+    if mc_tid >= 0 and gt_tid >= 0:
+        var m_req = Array[Int, MAX_CHUNK_QUERY_COLS](fill=-1)
+        m_req[0] = mc_tid
+        m_req[1] = gt_tid
+        var m_idx = world.query_cache.get_or_create_index(m_req, 2, ComponentBitSet())
+        var m_qs = QueryState()
+        swap(m_qs, world.query_cache.entries[m_idx])
+        _ = world._build_query_chunk_views(m_qs, ComponentBitSet(), 0)
+        for si in range(len(m_qs._chunk_scratch)):
+            ref view = m_qs._chunk_scratch[si]
+            var n = view.len()
+            for r in range(n):
+                _extract_one_scene_mesh(
+                    view.entity(r),
+                    view.cell_ptr[MeshRendererComponent](0, r),
+                    view.cell_ptr[GlobalTransform](1, r),
+                    world,
+                    render_world,
+                    renderer,
+                    state,
+                    frame_tag,
+                    alpha,
+                )
+        swap(m_qs, world.query_cache.entries[m_idx])
 
     var stale_ov_keys = List[UInt64]()
     for item in state.override_slots.items():

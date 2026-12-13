@@ -3522,12 +3522,18 @@ struct World(Movable):
         req[0] = tid0
         var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0)
 
-        def _visit_chunk(view: ChunkView):
+        var idx = self.query_cache.get_or_create_index(req, 1, without_mask)
+        var qs = QueryState()
+        swap(qs, self.query_cache.entries[idx])
+        var visited = self._build_query_chunk_views(qs, wmask, changed_since)
+        var n_slices = len(qs._chunk_scratch)
+        for si in range(n_slices):
+            ref view = qs._chunk_scratch[si]
             var n = view.len()
             for r in range(n):
                 body(view.entity(r), view.cell_ptr[C0](0, r))
-
-        return self.for_each_cached_chunk_fixed[_visit_chunk](req, 1, without_mask, wmask, changed_since)
+        swap(qs, self.query_cache.entries[idx])
+        return visited
 
     def for_each2[
         C0: Component,
@@ -3550,12 +3556,18 @@ struct World(Movable):
         req[1] = tid1
         var wmask = ComponentBitSet() if read_only else ComponentBitSet().with_bit(tid0).with_bit(tid1)
 
-        def _visit_chunk(view: ChunkView):
+        var idx = self.query_cache.get_or_create_index(req, 2, without_mask)
+        var qs = QueryState()
+        swap(qs, self.query_cache.entries[idx])
+        var visited = self._build_query_chunk_views(qs, wmask, changed_since)
+        var n_slices = len(qs._chunk_scratch)
+        for si in range(n_slices):
+            ref view = qs._chunk_scratch[si]
             var n = view.len()
             for r in range(n):
                 body(view.entity(r), view.cell_ptr[C0](0, r), view.cell_ptr[C1](1, r))
-
-        return self.for_each_cached_chunk_fixed[_visit_chunk](req, 2, without_mask, wmask, changed_since)
+        swap(qs, self.query_cache.entries[idx])
+        return visited
 
     def for_each3[
         C0: Component,
@@ -3590,7 +3602,13 @@ struct World(Movable):
             else ComponentBitSet().with_bit(tid0).with_bit(tid1).with_bit(tid2)
         )
 
-        def _visit_chunk(view: ChunkView):
+        var idx = self.query_cache.get_or_create_index(req, 3, without_mask)
+        var qs = QueryState()
+        swap(qs, self.query_cache.entries[idx])
+        var visited = self._build_query_chunk_views(qs, wmask, changed_since)
+        var n_slices = len(qs._chunk_scratch)
+        for si in range(n_slices):
+            ref view = qs._chunk_scratch[si]
             var n = view.len()
             for r in range(n):
                 body(
@@ -3599,8 +3617,8 @@ struct World(Movable):
                     view.cell_ptr[C1](1, r),
                     view.cell_ptr[C2](2, r),
                 )
-
-        return self.for_each_cached_chunk_fixed[_visit_chunk](req, 3, without_mask, wmask, changed_since)
+        swap(qs, self.query_cache.entries[idx])
+        return visited
 
     def par_for_each1[C0: Component](
         mut self,

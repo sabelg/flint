@@ -66,10 +66,13 @@ from flint.render.aaa_2dgs import (
     rasterize_2dgs_cpu,
     surfel_2dgs_project_shader,
     surfel_2dgs_radix_hist_shader,
-    surfel_2dgs_radix_scan_shader,
     surfel_2dgs_radix_scatter_shader,
     surfel_2dgs_raster_shader,
     unpack_flgs,
+)
+from flint.render.gpu_tile_sort import (
+    blelloch_block_add_shader,
+    blelloch_block_scan_shader,
 )
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.aaa_caustics_rt import (
@@ -127,7 +130,8 @@ def test_1_spirv_validation_and_2dgs_codecs() raises:
     # Validate all 11 Bet J pure-Mojo SPIR-V compute shaders
     _check_spv(surfel_2dgs_project_shader(), "2dgs_project")
     _check_spv(surfel_2dgs_radix_hist_shader(), "2dgs_radix_hist")
-    _check_spv(surfel_2dgs_radix_scan_shader(), "2dgs_radix_scan")
+    _check_spv(blelloch_block_scan_shader(), "2dgs_blelloch_scan")
+    _check_spv(blelloch_block_add_shader(), "2dgs_blelloch_add")
     _check_spv(surfel_2dgs_radix_scatter_shader(), "2dgs_radix_scatter")
     _check_spv(surfel_2dgs_raster_shader(), "2dgs_raster")
     _check_spv(caustics_photon_splat_shader(False), "caustics_splat_norq")

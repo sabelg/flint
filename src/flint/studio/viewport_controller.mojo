@@ -864,6 +864,7 @@ struct StudioViewportController(Movable):
             _ = self.pane_targets[pane_idx].ensure_logical_size(eff_sw, eff_sh)
             self.pane_targets[pane_idx].render_w = pane_ren_w
             self.pane_targets[pane_idx].render_h = pane_ren_h
+        gpu.set_pane_viewport_extent(eff_sw, eff_sh)
         self.isolated_pane_renders += 1
         return st^
 
@@ -876,6 +877,7 @@ struct StudioViewportController(Movable):
         Hi-Z flags, and saved TSR/temporal state after rendering a secondary pane (`#100`)."""
         if not st.active:
             return
+        gpu.clear_pane_viewport_extent()
         if st.swapped_images and st.pane_idx >= 0 and st.pane_idx < MAX_VIEWPORT_PANES:
             if gpu.active and gpu.vk.device != 0:
                 gpu._wait_cmd_slot0()

@@ -1794,9 +1794,9 @@ struct GpuSdfVolume(Movable):
         self._last_vert_ptr = 0
 
         var brick_span = self.voxel_size * Float32(SDF_BRICK_DIM)
-        var nx = max(1, Int(floor((bmax.x - bmin.x) / brick_span)) + 1)
-        var ny = max(1, Int(floor((bmax.y - bmin.y) / brick_span)) + 1)
-        var nz = max(1, Int(floor((bmax.z - bmin.z) / brick_span)) + 1)
+        var nx = max(1, Int(floor((bmax.x - bmin.x) / brick_span - Float32(1.0e-4))) + 1)
+        var ny = max(1, Int(floor((bmax.y - bmin.y) / brick_span - Float32(1.0e-4))) + 1)
+        var nz = max(1, Int(floor((bmax.z - bmin.z) / brick_span - Float32(1.0e-4))) + 1)
 
         var flat_pack = flatten_sdf_graph_for_gpu(graph)
         var nodes_flat = flat_pack[0].copy()
