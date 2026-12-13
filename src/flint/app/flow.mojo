@@ -39,12 +39,21 @@ comptime SAVE_ENVELOPE_FORMAT: Int = 1
 comptime SAVE_BLOB_TAG: UInt32 = fourcc("FSAV")
 comptime SAVE_BLOB_VERSION: Int = 1
 comptime SAVE_BLOB_VERSION_V2: Int = 2
-comptime SAVE_BLOB_VERSION_V3: Int = 3  # Canonical LZ4-compressed binary save payload
+comptime SAVE_BLOB_VERSION_V3: Int = 3  # Legacy LZ4-compressed binary save payload (WSAV/WRAW/SPAY)
+comptime SAVE_BLOB_VERSION_V4: Int = 4  # Unified canonical `.flsav` container (`#095`)
 comptime SAVE_META_TAG: UInt32 = fourcc("SMET")
+comptime CANONICAL_SAVE_BODY_TAG: UInt32 = fourcc("CSAV")
+comptime CANONICAL_SAVE_BODY_VERSION: Int = 1
+comptime FLSAV_KIND_WORLD: UInt8 = 1      # ECS ComponentRegistry flscnb world save (replaces WSAV)
+comptime FLSAV_KIND_RAW_WORLD: UInt8 = 2  # Raw World.snapshot_blob() save (replaces WRAW)
+comptime FLSAV_KIND_PAYLOAD: UInt8 = 3    # Structured gameplay/inventory/quest payload (replaces SPAY)
+# Read-only legacy compatibility fourcc tags
 comptime WORLD_SAVE_TAG: UInt32 = fourcc("WSAV")
 comptime WORLD_SAVE_VERSION: Int = 1
 comptime WORLD_RAW_SAVE_TAG: UInt32 = fourcc("WRAW")
 comptime WORLD_RAW_SAVE_VERSION: Int = 1
+comptime LEGACY_SPAY_TAG: UInt32 = fourcc("SPAY")
+comptime LEGACY_SPAY_VERSION: Int = 1
 
 comptime TWEEN_LINEAR: Int = 0
 comptime TWEEN_EASE_IN: Int = 1
@@ -52,13 +61,13 @@ comptime TWEEN_EASE_OUT: Int = 2
 comptime TWEEN_EASE_IN_OUT: Int = 3
 
 
-def pack_lz4_save_envelope(raw_payload: List[UInt8]) -> List[UInt8]:
-    """Wraps any binary payload in the canonical LZ4 + `hash_list` `FSAV` v3 envelope."""
+def pack_lz4_save_envelope(raw_payload: List[UInt8], envelope_version: Int = SAVE_BLOB_VERSION_V3) -> List[UInt8]:
+    """Wraps any binary payload in the canonical LZ4 + `hash_list` `FSAV` envelope."""
     var packed = lz4_pack(raw_payload)
     var csum = hash_list(packed)
     var outer = BlobWriter()
-    outer.begin(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
-    outer.begin(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
+    outer.begin(SAVE_BLOB_TAG, envelope_version)
+    outer.begin(SAVE_META_TAG, envelope_version)
     outer.u64(csum)
     outer.integer(len(packed))
     outer.end()
@@ -69,10 +78,10 @@ def pack_lz4_save_envelope(raw_payload: List[UInt8]) -> List[UInt8]:
 
 
 def unpack_lz4_save_envelope(var bytes: List[UInt8]) raises -> List[UInt8]:
-    """Verifies `hash_list` integrity and decompresses the canonical `FSAV` v3 LZ4 envelope."""
+    """Verifies `hash_list` integrity and decompresses `FSAV` v3/v4 LZ4 envelopes."""
     var reader = BlobReader(bytes^)
-    var outer_ver = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V3)
-    _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V3)
+    var outer_ver = reader.enter(SAVE_BLOB_TAG, SAVE_BLOB_VERSION_V4)
+    _ = reader.enter(SAVE_META_TAG, SAVE_BLOB_VERSION_V4)
     var expected_csum = reader.u64()
     var plen = reader.integer()
     reader.leave()
@@ -89,8 +98,136 @@ def unpack_lz4_save_envelope(var bytes: List[UInt8]) raises -> List[UInt8]:
     return raw^
 
 
+struct CanonicalSaveEnvelope(Copyable, Movable):
+    """Single versioned canonical `.flsav` envelope collapsing `WSAV`/`WRAW`/`SPAY` (`#095`)."""
+    var kind: UInt8
+    var payload_version: Int
+    var label: String
+    var tick: Int
+    var payload: List[UInt8]
+    var from_legacy_tag: Bool
+
+    def __init__(
+        out self,
+        kind: UInt8 = FLSAV_KIND_WORLD,
+        payload_version: Int = 1,
+        label: String = "",
+        tick: Int = 0,
+    ):
+        self.kind = kind
+        self.payload_version = payload_version
+        self.label = label
+        self.tick = tick
+        self.payload = List[UInt8]()
+        self.from_legacy_tag = False
+
+    def __init__(out self, *, copy: Self):
+        self.kind = copy.kind
+        self.payload_version = copy.payload_version
+        self.label = copy.label
+        self.tick = copy.tick
+        self.payload = copy.payload.copy()
+        self.from_legacy_tag = copy.from_legacy_tag
+
+
+def pack_canonical_flsav(
+    kind: UInt8,
+    payload: List[UInt8],
+    label: String = "",
+    tick: Int = 0,
+    payload_version: Int = 1,
+) -> List[UInt8]:
+    """Canonical `.flsav` writer (`FSAV` v4 -> LZ4 -> `CSAV` v1) used by all world & payload saves."""
+    var body = BlobWriter()
+    body.begin(CANONICAL_SAVE_BODY_TAG, CANONICAL_SAVE_BODY_VERSION)
+    body.u8(kind)
+    body.integer(payload_version)
+    body.text(label)
+    body.integer(tick)
+    body.integer(len(payload))
+    for i in range(len(payload)):
+        body.u8(payload[i])
+    body.end()
+    return pack_lz4_save_envelope(body.data, SAVE_BLOB_VERSION_V4)
+
+
+def _peek_fourcc_le(data: List[UInt8], off: Int = 0) -> UInt32:
+    if off < 0 or off + 4 > len(data):
+        return UInt32(0)
+    return (
+        UInt32(data[off])
+        | (UInt32(data[off + 1]) << 8)
+        | (UInt32(data[off + 2]) << 16)
+        | (UInt32(data[off + 3]) << 24)
+    )
+
+
+def unpack_canonical_flsav(var bytes: List[UInt8]) raises -> CanonicalSaveEnvelope:
+    """Canonical `.flsav` reader supporting unified `CSAV` (`FSAV` v4) plus read-only legacy
+    `WSAV`, `WRAW`, and `SPAY` envelopes (`#095`)."""
+    var outer_tag = _peek_fourcc_le(bytes, 0)
+    var raw: List[UInt8]
+    if outer_tag == SAVE_BLOB_TAG:
+        raw = unpack_lz4_save_envelope(bytes^)
+    elif outer_tag == LEGACY_SPAY_TAG or outer_tag == WORLD_SAVE_TAG or outer_tag == WORLD_RAW_SAVE_TAG:
+        raw = bytes^
+    else:
+        raise Error("Unrecognized .flsav container magic")
+
+    var inner_tag = _peek_fourcc_le(raw, 0)
+    if inner_tag == CANONICAL_SAVE_BODY_TAG:
+        var pr = BlobReader(raw^)
+        _ = pr.enter(CANONICAL_SAVE_BODY_TAG, CANONICAL_SAVE_BODY_VERSION)
+        var env = CanonicalSaveEnvelope()
+        env.kind = pr.u8()
+        env.payload_version = pr.integer()
+        env.label = pr.text()
+        env.tick = pr.integer()
+        var plen = max(0, pr.integer())
+        env.payload = List[UInt8](capacity=plen)
+        for _ in range(plen):
+            env.payload.append(pr.u8())
+        pr.leave()
+        env.from_legacy_tag = False
+        return env^
+
+    if inner_tag == WORLD_SAVE_TAG:
+        var pr = BlobReader(raw^)
+        var ver = pr.enter(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
+        var env = CanonicalSaveEnvelope(FLSAV_KIND_WORLD, ver)
+        env.label = pr.text()
+        env.tick = pr.integer()
+        var slen = max(0, pr.integer())
+        env.payload = List[UInt8](capacity=slen)
+        for _ in range(slen):
+            env.payload.append(pr.u8())
+        pr.leave()
+        env.from_legacy_tag = True
+        return env^
+
+    if inner_tag == WORLD_RAW_SAVE_TAG:
+        var pr = BlobReader(raw^)
+        var ver = pr.enter(WORLD_RAW_SAVE_TAG, WORLD_RAW_SAVE_VERSION)
+        var env = CanonicalSaveEnvelope(FLSAV_KIND_RAW_WORLD, ver)
+        var slen = max(0, pr.integer())
+        env.payload = List[UInt8](capacity=slen)
+        for _ in range(slen):
+            env.payload.append(pr.u8())
+        pr.leave()
+        env.from_legacy_tag = True
+        return env^
+
+    if inner_tag == LEGACY_SPAY_TAG:
+        var env = CanonicalSaveEnvelope(FLSAV_KIND_PAYLOAD, LEGACY_SPAY_VERSION)
+        env.payload = raw^
+        env.from_legacy_tag = True
+        return env^
+
+    raise Error("Unsupported inner .flsav payload tag")
+
+
 struct WorldSaveSnapshot(Copyable, Movable):
-    """Canonical `ComponentRegistry`-driven ECS World save snapshot stored as raw LZ4 binary (`WSAV`).
+    """Canonical `ComponentRegistry`-driven ECS World save snapshot stored in unified `.flsav` (`FSAV` v4 / `CSAV`).
     Captures every registered `SerializableComponent` across the entire `World` without bespoke field lists."""
     var label: String
     var tick: Int
@@ -128,29 +265,17 @@ struct WorldSaveSnapshot(Copyable, Movable):
         return ser.load_flscnb_bytes(world, registry, self.scene_lz4, clear_existing)
 
     def serialize_blob(self) -> List[UInt8]:
-        var pay = BlobWriter()
-        pay.begin(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
-        pay.text(self.label)
-        pay.integer(self.tick)
-        pay.integer(len(self.scene_lz4))
-        for i in range(len(self.scene_lz4)):
-            pay.u8(self.scene_lz4[i])
-        pay.end()
-        return pack_lz4_save_envelope(pay.data)
+        return pack_canonical_flsav(
+            FLSAV_KIND_WORLD, self.scene_lz4, self.label, self.tick, WORLD_SAVE_VERSION
+        )
 
     @staticmethod
     def deserialize_blob(var bytes: List[UInt8]) raises -> Self:
-        var raw = unpack_lz4_save_envelope(bytes^)
-        var pr = BlobReader(raw^)
-        _ = pr.enter(WORLD_SAVE_TAG, WORLD_SAVE_VERSION)
-        var snap = Self()
-        snap.label = pr.text()
-        snap.tick = pr.integer()
-        var slen = max(0, pr.integer())
-        snap.scene_lz4 = List[UInt8](capacity=slen)
-        for _ in range(slen):
-            snap.scene_lz4.append(pr.u8())
-        pr.leave()
+        var env = unpack_canonical_flsav(bytes^)
+        if env.kind != FLSAV_KIND_WORLD:
+            raise Error("WorldSaveSnapshot: expected FLSAV_KIND_WORLD envelope")
+        var snap = Self(env.label, env.tick)
+        snap.scene_lz4 = env.payload.copy()
         return snap^
 
 
@@ -362,40 +487,29 @@ struct SaveSlotStore(Copyable, Movable):
         return (snap^, ents^)
 
     def save_world(self, slot_name: String, world: World) -> Bool:
-        """Thin compatibility alias routing raw `world.snapshot_blob()` through the canonical LZ4 `.flsav` envelope."""
+        """Routes raw `world.snapshot_blob()` through the single canonical `.flsav` v4 envelope."""
         var p = self.binary_slot_path(slot_name)
         if p.byte_length() == 0 or not make_dirs(self.base_dir):
             return False
         try:
             var raw_snap = world.snapshot_blob()
-            var pay = BlobWriter()
-            pay.begin(WORLD_RAW_SAVE_TAG, WORLD_RAW_SAVE_VERSION)
-            pay.integer(len(raw_snap))
-            for i in range(len(raw_snap)):
-                pay.u8(raw_snap[i])
-            pay.end()
-            var blob = pack_lz4_save_envelope(pay.data)
+            var blob = pack_canonical_flsav(FLSAV_KIND_RAW_WORLD, raw_snap, slot_name, 0, WORLD_RAW_SAVE_VERSION)
             return write_file_durable(p, blob)
         except:
             return False
 
     def load_world(self, slot_name: String, mut world: World) -> Bool:
-        """Thin compatibility alias restoring a canonical LZ4 `.flsav` (or legacy `.world`) snapshot."""
+        """Restores a canonical `.flsav` v4 (or read-only legacy `WRAW` / `.world`) snapshot."""
         var p = self.binary_slot_path(slot_name)
         if p.byte_length() == 0:
             return False
         if file_size(p) > 0:
             var blob = read_bytes(p)
             try:
-                var raw = unpack_lz4_save_envelope(blob^)
-                var pr = BlobReader(raw^)
-                _ = pr.enter(WORLD_RAW_SAVE_TAG, WORLD_RAW_SAVE_VERSION)
-                var slen = max(0, pr.integer())
-                var wblob = List[UInt8](capacity=slen)
-                for _ in range(slen):
-                    wblob.append(pr.u8())
-                pr.leave()
-                world.restore_blob(Span(wblob))
+                var env = unpack_canonical_flsav(blob^)
+                if env.kind != FLSAV_KIND_RAW_WORLD:
+                    return False
+                world.restore_blob(Span(env.payload))
                 return True
             except:
                 return False
@@ -408,6 +522,32 @@ struct SaveSlotStore(Copyable, Movable):
             return True
         except:
             return False
+
+    def save_payload_slot(
+        self,
+        slot_name: String,
+        payload: List[UInt8],
+        label: String = "",
+        tick: Int = 0,
+        payload_version: Int = 1,
+    ) -> Bool:
+        """Writes an arbitrary gameplay/inventory/quest binary payload into the canonical `.flsav` v4 envelope."""
+        var p = self.binary_slot_path(slot_name)
+        if p.byte_length() == 0 or not make_dirs(self.base_dir):
+            return False
+        var blob = pack_canonical_flsav(FLSAV_KIND_PAYLOAD, payload, label, tick, payload_version)
+        return write_file_durable(p, blob)
+
+    def load_payload_slot(self, slot_name: String) raises -> CanonicalSaveEnvelope:
+        """Reads a canonical `.flsav` v4 (or legacy `SPAY`) payload slot."""
+        var p = self.binary_slot_path(slot_name)
+        if p.byte_length() == 0 or file_size(p) <= 0:
+            raise Error("Payload save slot not found: " + slot_name)
+        var raw = read_bytes(p)
+        var env = unpack_canonical_flsav(raw^)
+        if env.kind != FLSAV_KIND_PAYLOAD:
+            raise Error("Save slot is not a payload envelope: " + slot_name)
+        return env^
 
     def list_slots(self) -> List[String]:
         var out = List[String]()

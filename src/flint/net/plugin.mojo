@@ -333,6 +333,7 @@ struct NetReplicationResource(Resource, Movable):
     var client_input_ticks: List[List[Int]]
     var client_input_data: List[List[List[UInt8]]]
     var client_last_input_tick: List[Int]
+    var client_acked_input_seq: List[Int]
     var peer_welcomed: List[Bool]
     # Reliable RPCs
     var rpc_out_peer: List[Int]
@@ -407,6 +408,7 @@ struct NetReplicationResource(Resource, Movable):
             self.client_input_ticks.append(List[Int]())
             self.client_input_data.append(List[List[UInt8]]())
         self.client_last_input_tick = List[Int](length=mc, fill=-1)
+        self.client_acked_input_seq = List[Int](length=mc, fill=-1)
         self.peer_welcomed = List[Bool](length=mc, fill=False)
         self.rpc_out_peer = List[Int]()
         self.rpc_out_bytes = List[List[UInt8]]()
@@ -533,6 +535,8 @@ struct NetReplicationResource(Resource, Movable):
             nd.append(self.client_input_data[cid][i].copy())
         self.client_input_ticks[cid] = nt^
         self.client_input_data[cid] = nd^
+        if cid < len(self.client_acked_input_seq):
+            self.client_acked_input_seq[cid] = tick
         self.replicator.set_client_acked_input_seq(cid, tick)
         return (True, tick, data^)
 
@@ -568,6 +572,8 @@ struct NetReplicationResource(Resource, Movable):
         self.client_input_ticks[cid].clear()
         self.client_input_data[cid].clear()
         self.client_last_input_tick[cid] = -1
+        if cid < len(self.client_acked_input_seq):
+            self.client_acked_input_seq[cid] = -1
         self.peer_welcomed[cid] = False
 
 
@@ -867,6 +873,33 @@ struct ReplicationGraphResource(Resource, Movable):
         self.spectator_observer_pos = Vec3()
         self.spectator_aoi_radius = low_freq_radius
         self.spectator_frames_published = 0
+
+    def set_client_observer(
+        mut self,
+        client_id: Int,
+        observer_pos: Vec3,
+        interest_radius: Float32 = Float32(0.0),
+        observer_fwd: Vec3 = Vec3(0.0, 0.0, -1.0),
+        cos_half_fov: Float32 = Float32(-1.0),
+        has_frustum: Bool = False,
+        max_bytes_budget: Int = -1,
+    ):
+        """Configures per-client AOI observer, camera frustum & byte budget directly on `_RepGraphClient`."""
+        self.graph.set_client_observer(
+            client_id,
+            observer_pos,
+            interest_radius=interest_radius,
+            observer_fwd=observer_fwd,
+            cos_half_fov=cos_half_fov,
+            has_frustum=has_frustum,
+            max_bytes_budget=max_bytes_budget,
+        )
+
+    def set_client_budget(mut self, client_id: Int, max_bytes_budget: Int):
+        self.graph.set_client_budget(client_id, max_bytes_budget)
+
+    def set_client_acked_input_seq(mut self, client_id: Int, seq: Int):
+        self.graph.set_client_acked_input_seq(client_id, seq)
 
 
 struct RollbackDriverResource(Resource, Movable):
@@ -1554,10 +1587,10 @@ def _client_handle_reliable(
         if r.overflowed:
             return
         cfg.local_peer_id = peer
-        # v10: optional session VOIP AEAD key (32 B) + base nonce_salt (4 B) appended to welcome
-        if len(pkt) >= 42:
+        # v10/v11: optional session VOIP AEAD key (32 B) + base nonce_salt (4 B) + server-assigned `auth_talker_id` (4 B)
+        if len(pkt) >= 6:
             var has_voip_key = r.read_u8()
-            if not r.overflowed and has_voip_key == UInt8(1):
+            if not r.overflowed and has_voip_key == UInt8(1) and len(pkt) >= 42:
                 var w0 = r.read_u32()
                 var w1 = r.read_u32()
                 var w2 = r.read_u32()
@@ -1567,6 +1600,9 @@ def _client_handle_reliable(
                 var w6 = r.read_u32()
                 var w7 = r.read_u32()
                 var vsalt = r.read_u32()
+                var auth_tid = UInt32(0)
+                if len(pkt) >= 46:
+                    auth_tid = r.read_u32()
                 if not r.overflowed:
                     var vkey = AeadKey(w0, w1, w2, w3, w4, w5, w6, w7)
                     rep.voip_session_key = vkey
@@ -1576,6 +1612,12 @@ def _client_handle_reliable(
                         voip_opt.value()[unsafe_offset=0].set_voice_aead_key(
                             vkey, vsalt, per_talker_salt=True
                         )
+                        if auth_tid != UInt32(0):
+                            voip_opt.value()[unsafe_offset=0].set_local_talker_id(auth_tid)
+            elif not r.overflowed and has_voip_key == UInt8(2) and len(pkt) >= 10:
+                var auth_tid = r.read_u32()
+                if not r.overflowed and auth_tid != UInt32(0) and voip_opt:
+                    voip_opt.value()[unsafe_offset=0].set_local_talker_id(auth_tid)
         var nid_entities = world.query_entities(world.bit_for[NetworkIdentityComponent]())
         for i in range(len(nid_entities)):
             var nc_opt = world.get_ptr_mut[NetworkIdentityComponent](nid_entities[i])
@@ -1827,6 +1869,28 @@ def _apply_rep_graph_updates(
     cfg.packets_received += 1
 
 
+def _resolve_auth_talker_id[T: NetTransport & Deinitable](
+    hub: NetHub[T],
+    rep: NetReplicationResource,
+    cid: Int,
+    voip_opt: Optional[Pointer[VoipRuntimeResource, MutAnyOrigin]] = None,
+) -> UInt32:
+    """Resolves the server-authoritative VOIP `talker_id` for connected client slot `cid` (`#057`)."""
+    var s_tid_opt = rep.voip_peer_talker.get(cid)
+    if s_tid_opt and s_tid_opt.value() != UInt32(0):
+        return s_tid_opt.value()
+    var cid_auth_id = hub.peer_client_id(cid)
+    var masked_id = UInt32(cid_auth_id & UInt64(0xFFFFFFFF))
+    if cid_auth_id != UInt64(0) and masked_id != UInt32(0):
+        return masked_id
+    var fallback_tid = UInt32(net_peer_id_for_client(cid))
+    if voip_opt and voip_opt.value()[unsafe_offset=0].local_talker_id != UInt32(0):
+        var srv_tid = voip_opt.value()[unsafe_offset=0].local_talker_id
+        if fallback_tid >= srv_tid:
+            fallback_tid += UInt32(1)
+    return fallback_tid
+
+
 def _server_relay_voip[T: NetTransport & Deinitable](
     mut hub: NetHub[T],
     cfg: NetConfigResource,
@@ -1848,20 +1912,7 @@ def _server_relay_voip[T: NetTransport & Deinitable](
         var s_muted_opt = rep.voip_peer_muted.get(src_cid)
         if s_muted_opt and s_muted_opt.value():
             return
-        var s_tid_opt = rep.voip_peer_talker.get(src_cid)
-        var cid_auth_id = hub.peer_client_id(src_cid)
-        var fallback_tid = UInt32(net_peer_id_for_client(src_cid))
-        if voip_opt and fallback_tid == voip_opt.value()[unsafe_offset=0].local_talker_id:
-            fallback_tid = UInt32(net_peer_id_for_client(src_cid) + 1)
-        auth_talker_id = (
-            s_tid_opt.value()
-            if s_tid_opt
-            else (
-                UInt32(cid_auth_id & UInt64(0xFFFFFFFF))
-                if cid_auth_id != UInt64(0)
-                else fallback_tid
-            )
-        )
+        auth_talker_id = _resolve_auth_talker_id(hub, rep, src_cid, voip_opt)
         var s_team_opt = rep.voip_peer_team.get(src_cid)
         auth_team_id = s_team_opt.value() if s_team_opt else UInt16(0)
         var s_pos_opt = rep.voip_peer_pos.get(src_cid)
@@ -1967,8 +2018,9 @@ def _encode_welcome(
     voip_key: AeadKey = AeadKey(),
     voip_salt: UInt32 = UInt32(0),
     include_voip_key: Bool = False,
+    auth_talker_id: UInt32 = UInt32(0),
 ) -> List[UInt8]:
-    var w = BitWriter(48 if include_voip_key else 8)
+    var w = BitWriter(52 if include_voip_key else 12)
     w.write_u16(_NET_MSG_MAGIC)
     w.write_u8(_NET_MSG_WELCOME)
     w.write_u16(UInt16(peer_id & 0xFFFF))
@@ -1983,6 +2035,10 @@ def _encode_welcome(
         w.write_u32(voip_key.w6)
         w.write_u32(voip_key.w7)
         w.write_u32(voip_salt)
+        w.write_u32(auth_talker_id)
+    elif auth_talker_id != UInt32(0):
+        w.write_u8(UInt8(2))
+        w.write_u32(auth_talker_id)
     return w.finish()
 
 
@@ -2070,6 +2126,7 @@ def _poll_hub[T: NetTransport & Deinitable](
                     rep._reset_client_slot(cid)
                 continue
             if cid < len(rep.peer_welcomed) and not rep.peer_welcomed[cid]:
+                var auth_tid = _resolve_auth_talker_id(hub, rep, cid, voip_opt)
                 if hub.send_reliable(
                     cid,
                     _encode_welcome(
@@ -2077,6 +2134,7 @@ def _poll_hub[T: NetTransport & Deinitable](
                         rep.voip_session_key,
                         rep.voip_session_salt,
                         rep.voip_session_key_ready,
+                        auth_talker_id=auth_tid,
                     ),
                 ):
                     rep.peer_welcomed[cid] = True
@@ -2300,31 +2358,34 @@ def _server_send_hub[T: NetTransport & Deinitable](
     var use_rg = cfg.use_replication_graph and Bool(rg_opt)
     var srv_ms_u32 = UInt32(Int(cfg.now_ms) & 0xFFFFFFFF)
     for cid in range(hub.count):
-        if cid >= rep.replicator.max_clients or not hub.is_open(cid):
+        if not hub.is_open(cid):
+            continue
+        if not use_rg and cid >= rep.replicator.max_clients:
             continue
         if use_rg and rg_opt:
             ref rg = rg_opt.value()[unsafe_offset=0]
-            var obs = (
-                rep.replicator.clients[cid].observer_pos
-                if cid < len(rep.replicator.clients)
-                else Vec3()
-            )
-            var aoi_r = (
-                rep.replicator.clients[cid].interest_radius
-                if cid < len(rep.replicator.clients) and rep.replicator.clients[cid].interest_radius > Float32(0.0)
-                else rg.graph.low_freq_radius
-            )
-            var ack_tick = (
-                Int(rep.replicator.clients[cid].last_acked_input_seq)
-                if cid < len(rep.replicator.clients) and rep.replicator.clients[cid].has_acked_input_seq
-                else -1
-            )
-            var snap = rg.graph.build_client_snapshot_chunks_ext(
+            rg.graph.register_client(cid)
+            var slot = rg.graph.client_id_to_slot.get(cid).value()
+            # Sync consumed input tick directly onto `_RepGraphClient` (decoupled from legacy `SnapshotReplicator`)
+            if cid < len(rep.client_acked_input_seq) and rep.client_acked_input_seq[cid] >= 0:
+                rg.graph.set_client_acked_input_seq(cid, rep.client_acked_input_seq[cid])
+            elif (
+                not rg.graph.client_slots[slot].has_acked_input_seq
+                and cid < len(rep.replicator.clients)
+                and rep.replicator.clients[cid].has_acked_input_seq
+            ):
+                rg.graph.set_client_acked_input_seq(
+                    cid, Int(rep.replicator.clients[cid].last_acked_input_seq)
+                )
+            # Legacy fallback only if caller mutated `rep.replicator.clients[cid]` without calling `rg.set_client_observer`
+            if not rg.graph.client_slots[slot].observer_configured and cid < len(rep.replicator.clients):
+                var leg_obs = rep.replicator.clients[cid].observer_pos
+                var leg_r = rep.replicator.clients[cid].interest_radius
+                if leg_obs.length_squared() > Float32(0.0) or leg_r > Float32(0.0):
+                    rg.graph.set_client_observer(cid, leg_obs, interest_radius=leg_r)
+            var snap = rg.graph.build_client_snapshot_chunks_for_client(
                 cid,
-                obs,
-                aoi_r,
                 Int(cfg.last_server_tick),
-                input_ack_tick=ack_tick,
                 server_time_ms=srv_ms_u32,
             )
             for ci in range(len(snap[2])):

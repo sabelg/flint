@@ -2869,11 +2869,13 @@ struct TrueTypeFont(Copyable, Movable):
         pos_start: Int,
         pos_end: Int,
         depth: Int,
+        rtl: Bool = False,
     ):
         if depth > 4 or lookup < gpos or lookup + 6 > gpos_end:
             return
         var kind = self.u16(lookup)
         var lookup_flag = self.u16(lookup + 2)
+        var is_rtl_marks = rtl or ((lookup_flag & LOOKUP_FLAG_RIGHT_TO_LEFT) != 0)
         var count = min(self.u16(lookup + 4), (gpos_end - lookup - 6) // 2)
         var mfs = -1
         if (lookup_flag & LOOKUP_FLAG_USE_MARK_FILTERING_SET) != 0:
@@ -3018,7 +3020,7 @@ struct TrueTypeFont(Copyable, Movable):
                         break
 
                 elif sub_kind == 4:
-                    # MarkBasePos (LookupType 4, Format 1)
+                    # MarkBasePos (LookupType 4, Format 1): v11-E `#098` RTL visual-order compensation
                     if self.u16(sub) != 1 or sub + 12 > gpos_end:
                         continue
                     var mark_cov = sub + self.u16(sub + 2)
@@ -3029,12 +3031,16 @@ struct TrueTypeFont(Copyable, Movable):
                     var midx = self.coverage_index(mark_cov, gid)
                     if midx < 0 or cc == 0 or mark_arr + 2 > gpos_end or base_arr + 2 > gpos_end:
                         continue
-                    # Find preceding base glyph (skip intervening marks)
+                    # Find preceding base glyph (skip intervening marks and LookupFlag-ignored glyphs)
                     var bi = i - 1
                     var sum_adv = Float32(0.0)
-                    while bi >= 0 and self.gdef_glyph_class(gids[bi]) == GDEF_CLASS_MARK:
-                        sum_adv += x_adv[bi]
-                        bi -= 1
+                    while bi >= 0:
+                        var cls_b = self.gdef_glyph_class(gids[bi])
+                        if cls_b == GDEF_CLASS_MARK or self.should_ignore_glyph(gids[bi], lookup_flag, mfs):
+                            sum_adv += x_adv[bi]
+                            bi -= 1
+                            continue
+                        break
                     if bi < 0:
                         continue
                     var bidx = self.coverage_index(base_cov, gids[bi])
@@ -3058,13 +3064,17 @@ struct TrueTypeFont(Copyable, Movable):
                     var ma = self._read_anchor(mark_arr + ma_rel, gpos, gpos_end)
                     var ba = self._read_anchor(base_arr + ba_rel, gpos, gpos_end)
                     if ma[0] and ba[0]:
-                        x_off[i] = x_off[bi] + (ba[1] - ma[1]) - x_adv[bi] - sum_adv
+                        if is_rtl_marks:
+                            # Visual RTL reversal places mark before base: strip LTR `-x_adv[bi]` shift
+                            x_off[i] = x_off[bi] + (ba[1] - ma[1]) + sum_adv
+                        else:
+                            x_off[i] = x_off[bi] + (ba[1] - ma[1]) - x_adv[bi] - sum_adv
                         y_off[i] = y_off[bi] + (ba[2] - ma[2])
                         x_adv[i] = Float32(0.0)
                         break
 
                 elif sub_kind == 5:
-                    # MarkLigPos (LookupType 5, Format 1)
+                    # MarkLigPos (LookupType 5, Format 1): v11-E `#098` RTL visual-order compensation
                     if self.u16(sub) != 1 or sub + 12 > gpos_end:
                         continue
                     var mark_cov = sub + self.u16(sub + 2)
@@ -3078,10 +3088,18 @@ struct TrueTypeFont(Copyable, Movable):
                     var li = i - 1
                     var mark_seq = 0
                     var sum_adv = Float32(0.0)
-                    while li >= 0 and self.gdef_glyph_class(gids[li]) == GDEF_CLASS_MARK:
-                        sum_adv += x_adv[li]
-                        mark_seq += 1
-                        li -= 1
+                    while li >= 0:
+                        var cls_l = self.gdef_glyph_class(gids[li])
+                        if cls_l == GDEF_CLASS_MARK:
+                            sum_adv += x_adv[li]
+                            mark_seq += 1
+                            li -= 1
+                            continue
+                        if self.should_ignore_glyph(gids[li], lookup_flag, mfs):
+                            sum_adv += x_adv[li]
+                            li -= 1
+                            continue
+                        break
                     if li < 0:
                         continue
                     var lidx = self.coverage_index(lig_cov, gids[li])
@@ -3109,13 +3127,17 @@ struct TrueTypeFont(Copyable, Movable):
                     var ma = self._read_anchor(mark_arr + ma_rel, gpos, gpos_end)
                     var la = self._read_anchor(lat + la_rel, gpos, gpos_end)
                     if ma[0] and la[0]:
-                        x_off[i] = x_off[li] + (la[1] - ma[1]) - x_adv[li] - sum_adv
+                        if is_rtl_marks:
+                            # Visual RTL reversal places mark before ligature: strip LTR `-x_adv[li]` shift
+                            x_off[i] = x_off[li] + (la[1] - ma[1]) + sum_adv
+                        else:
+                            x_off[i] = x_off[li] + (la[1] - ma[1]) - x_adv[li] - sum_adv
                         y_off[i] = y_off[li] + (la[2] - ma[2])
                         x_adv[i] = Float32(0.0)
                         break
 
                 elif sub_kind == 6:
-                    # MarkMarkPos (LookupType 6, Format 1)
+                    # MarkMarkPos (LookupType 6, Format 1): v11-E `#098` RTL visual-order compensation
                     if self.u16(sub) != 1 or sub + 12 > gpos_end:
                         continue
                     var m1_cov = sub + self.u16(sub + 2)
@@ -3148,7 +3170,14 @@ struct TrueTypeFont(Copyable, Movable):
                     var ma1 = self._read_anchor(m1_arr + ma1_rel, gpos, gpos_end)
                     var ma2 = self._read_anchor(m2_arr + ma2_rel, gpos, gpos_end)
                     if ma1[0] and ma2[0]:
-                        x_off[i] = x_off[prev_m] + (ma2[1] - ma1[1])
+                        var sum_adv_mm = Float32(0.0)
+                        for k_mm in range(prev_m + 1, i):
+                            sum_adv_mm += x_adv[k_mm]
+                        if is_rtl_marks:
+                            # Visual RTL reversal places mark `i` before `prev_m`: strip LTR `-x_adv[prev_m]` shift
+                            x_off[i] = x_off[prev_m] + (ma2[1] - ma1[1]) + sum_adv_mm
+                        else:
+                            x_off[i] = x_off[prev_m] + (ma2[1] - ma1[1]) - x_adv[prev_m] - sum_adv_mm
                         y_off[i] = y_off[prev_m] + (ma2[2] - ma1[2])
                         x_adv[i] = Float32(0.0)
                         break
@@ -3216,7 +3245,7 @@ struct TrueTypeFont(Copyable, Movable):
                                                         var nested = lookup_list + self.u16(lookup_list + 2 + l_idx * 2)
                                                         self._apply_gpos_lookup_at(
                                                             nested, gpos, gpos_end, lookup_list, lookup_count,
-                                                            gids, x_adv, x_off, y_off, target_pos, target_pos + 1, depth + 1,
+                                                            gids, x_adv, x_off, y_off, target_pos, target_pos + 1, depth + 1, rtl,
                                                         )
                                                 matched_rule = True
                                                 break
@@ -3261,6 +3290,7 @@ struct TrueTypeFont(Copyable, Movable):
                                             target_pos,
                                             target_pos + 1,
                                             depth + 1,
+                                            rtl,
                                         )
                                 break
 
@@ -3364,7 +3394,7 @@ struct TrueTypeFont(Copyable, Movable):
                                                         var nested = lookup_list + self.u16(lookup_list + 2 + lk_idx * 2)
                                                         self._apply_gpos_lookup_at(
                                                             nested, gpos, gpos_end, lookup_list, lookup_count,
-                                                            gids, x_adv, x_off, y_off, target_pos, target_pos + 1, depth + 1,
+                                                            gids, x_adv, x_off, y_off, target_pos, target_pos + 1, depth + 1, rtl,
                                                         )
                                                 matched_rule = True
                                                 break
@@ -3442,6 +3472,7 @@ struct TrueTypeFont(Copyable, Movable):
                                         target_pos,
                                         target_pos + 1,
                                         depth + 1,
+                                        rtl,
                                     )
                             break
 
@@ -3453,10 +3484,12 @@ struct TrueTypeFont(Copyable, Movable):
         mut y_off: List[Float32],
         script_tag: String,
         lang_tag: String = "",
+        rtl: Bool = False,
     ):
         """Unified OpenType GPOS positioning engine driven by `find_gpos_lookups(script_tag, lang_tag)`
         covering LookupTypes 1–9 (Single, Pair, Cursive, MarkBase, MarkLig, MarkMark, Context,
-        ChainContext, Extension) with GDEF `LookupFlag` mark-skipping and legacy `kern` fallback."""
+        ChainContext, Extension) with GDEF `LookupFlag` mark-skipping, RTL visual-order mark
+        compensation (`rtl=True` / `LOOKUP_FLAG_RIGHT_TO_LEFT`), and legacy `kern` fallback."""
         var n = len(gids)
         if n == 0:
             return
@@ -3492,6 +3525,7 @@ struct TrueTypeFont(Copyable, Movable):
                 0,
                 n,
                 0,
+                rtl,
             )
 
     def find_gsub_lookups(self, script_tag: String, lang_tag: String = "") -> List[Tuple[Int, UInt32]]:

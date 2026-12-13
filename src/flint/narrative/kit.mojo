@@ -56,6 +56,10 @@ struct DialogueChoice(Copyable, Movable):
     var require_flag: String
     var set_flag: String
     var start_quest: String
+    var require_item: String
+    var require_item_count: Int
+    var set_quest_id: String
+    var set_quest_state: Int
 
     def __init__(
         out self,
@@ -64,12 +68,20 @@ struct DialogueChoice(Copyable, Movable):
         require_flag: String = "",
         set_flag: String = "",
         start_quest: String = "",
+        require_item: String = "",
+        require_item_count: Int = 1,
+        set_quest_id: String = "",
+        set_quest_state: Int = -1,
     ):
         self.text = text
         self.next_node = next_node
         self.require_flag = require_flag
         self.set_flag = set_flag
         self.start_quest = start_quest
+        self.require_item = require_item
+        self.require_item_count = max(1, require_item_count)
+        self.set_quest_id = set_quest_id
+        self.set_quest_state = set_quest_state
 
     def __init__(out self, *, copy: Self):
         self.text = copy.text
@@ -77,6 +89,10 @@ struct DialogueChoice(Copyable, Movable):
         self.require_flag = copy.require_flag
         self.set_flag = copy.set_flag
         self.start_quest = copy.start_quest
+        self.require_item = copy.require_item
+        self.require_item_count = copy.require_item_count
+        self.set_quest_id = copy.set_quest_id
+        self.set_quest_state = copy.set_quest_state
 
 
 struct DialogueNode(Copyable, Movable):
@@ -183,6 +199,10 @@ struct DialogueGraph(Copyable, Movable):
                                 doc.text(doc.object_get(cn, "require_flag"), ""),
                                 doc.text(doc.object_get(cn, "set_flag"), ""),
                                 doc.text(doc.object_get(cn, "start_quest"), ""),
+                                doc.text(doc.object_get(cn, "require_item"), ""),
+                                doc.integer(doc.object_get(cn, "require_item_count"), 1),
+                                doc.text(doc.object_get(cn, "set_quest_id"), ""),
+                                doc.integer(doc.object_get(cn, "set_quest_state"), -1),
                             )
                         )
                 g.nodes.append(dn^)
@@ -555,6 +575,35 @@ struct NarrativeResource(Resource, Movable):
             _ = self.quests.start_quest(ch.start_quest)
         return ch.next_node
 
+    def choose_dialogue_option_into_quest_log(
+        mut self,
+        dialogue_idx: Int,
+        node_id: String,
+        choice_idx: Int,
+        mut quest_log: QuestLogComponent,
+    ) -> String:
+        """Executes a dialogue choice routing `set_flag`, `start_quest`, and `EFF_SET_QUEST_STATE`
+        directly through the canonical ECS `QuestLogComponent` (`#095`)."""
+        if dialogue_idx < 0 or dialogue_idx >= len(self.dialogues):
+            return ""
+        var ni = self.dialogues[dialogue_idx].find_node(node_id)
+        if ni < 0:
+            return ""
+        if choice_idx < 0 or choice_idx >= len(self.dialogues[dialogue_idx].nodes[ni].choices):
+            return ""
+        var ch = self.dialogues[dialogue_idx].nodes[ni].choices[choice_idx].copy()
+        if ch.require_flag.byte_length() > 0 and not (self.has_flag(ch.require_flag) or quest_log.has_flag(ch.require_flag)):
+            return ""
+        if ch.set_flag.byte_length() > 0:
+            self.set_flag(ch.set_flag, True)
+            quest_log.apply_effect(GameplayEffect.set_flag(ch.set_flag))
+        if ch.start_quest.byte_length() > 0:
+            _ = self.quests.start_quest(ch.start_quest)
+            quest_log.apply_effect(GameplayEffect.set_quest_state(ch.start_quest, GP_QUEST_ACTIVE))
+        if ch.set_quest_id.byte_length() > 0 and ch.set_quest_state >= 0:
+            quest_log.apply_effect(GameplayEffect.set_quest_state(ch.set_quest_id, ch.set_quest_state))
+        return ch.next_node
+
     def advance_quest_and_grant_rewards(
         mut self, quest_id: String, objective_id: String, delta: Int = 1
     ) -> Bool:
@@ -666,10 +715,18 @@ def compile_dialogue_to_gameplay(
             var gc = GameplayDialogueChoice(sc.text, next_id)
             if sc.require_flag.byte_length() > 0:
                 gc.add_condition(GameplayCondition.flag_true(sc.require_flag))
+            if sc.require_item.byte_length() > 0:
+                gc.add_condition(
+                    GameplayCondition.has_item(
+                        _narrative_item_id_hash(sc.require_item), max(1, sc.require_item_count)
+                    )
+                )
             if sc.set_flag.byte_length() > 0:
                 gc.add_effect(GameplayEffect.set_flag(sc.set_flag))
             if sc.start_quest.byte_length() > 0:
                 gc.add_effect(GameplayEffect.set_quest_state(sc.start_quest, GP_QUEST_ACTIVE))
+            if sc.set_quest_id.byte_length() > 0 and sc.set_quest_state >= 0:
+                gc.add_effect(GameplayEffect.set_quest_state(sc.set_quest_id, sc.set_quest_state))
             gn.add_choice(gc^)
         _ = out.add_node(gn^)
     return (out^, entry_id)

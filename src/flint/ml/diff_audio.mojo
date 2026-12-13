@@ -31,6 +31,7 @@ from flint.audio.foley import (
     ModalMaterialPreset,
     save_flfoley_file,
 )
+from flint.audio.wasm_worklet import DDSP_NOISE_BAND_CENTERS_HZ
 from flint.ml.gpu import FP, _dptr
 
 # ---------------------------------------------------------------------------
@@ -125,22 +126,9 @@ def _audio_param_hi(k: Int) -> Float32:
 
 @always_inline
 def _noise_band_center_hz(band: Int) -> Float32:
-    # 8 log-spaced noise bands from 180 Hz to 11520 Hz
-    if band == 0:
-        return Float32(180.0)
-    if band == 1:
-        return Float32(360.0)
-    if band == 2:
-        return Float32(720.0)
-    if band == 3:
-        return Float32(1440.0)
-    if band == 4:
-        return Float32(2880.0)
-    if band == 5:
-        return Float32(4800.0)
-    if band == 6:
-        return Float32(7600.0)
-    return Float32(11520.0)
+    # Unified 8 log-spaced DDSP noise bands imported from `DDSP_NOISE_BAND_CENTERS_HZ`
+    var centers = materialize[DDSP_NOISE_BAND_CENTERS_HZ]()
+    return centers[max(0, min(7, band))]
 
 
 # ---------------------------------------------------------------------------

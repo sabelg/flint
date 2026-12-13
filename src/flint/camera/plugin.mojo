@@ -11,7 +11,7 @@ target entity `GlobalTransform`s (falling back to `LocalTransform`) into the bra
 `FrameTime.delta_seconds`.
 """
 from std.collections import Dict, List
-from std.math import isfinite, max
+from std.math import isfinite, max, min
 from flint.app.engine_app import (
     EngineApp,
     EnginePlugin,
@@ -27,6 +27,7 @@ from flint.core.detmath import det_atan2
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.physics.world import PhysicsWorld
+from flint.render.aaa_post_tsr import AaaPhysicalCamera
 from flint.render.render_world import RenderCameraPacket, RenderWorld, ScalableRenderer
 from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import SequencePlayerComponent
@@ -40,6 +41,54 @@ from flint.camera.vcam import (
     VCAM_FIXED,
     VCAM_LOCK_ON,
 )
+
+
+def sync_aaa_physical_camera(
+    lens: PhysicalCameraModel, mut aaa_cam: AaaPhysicalCamera, enabled: Bool = True
+):
+    """Projects canonical `PhysicalCameraModel` optics onto `AaaPhysicalCamera` (v11-E `#096`).
+
+    Eliminates duplicate drifting lens parameters between `CameraRig`/`CameraBrain` and the
+    renderer's `AaaPhysicalCamera` so focal length, aperture, shutter, ISO, sensor height,
+    focus plane, diaphragm blades, and optical vignetting share one canonical source of truth.
+    """
+    aaa_cam.focal_length_mm = max(Float32(8.0), lens.focal_length_mm)
+    aaa_cam.aperture_fstop = max(Float32(0.7), lens.fstop)
+    aaa_cam.shutter_seconds = max(Float32(1.0e-5), lens.shutter_s)
+    aaa_cam.iso = max(Float32(10.0), lens.iso)
+    aaa_cam.sensor_height_mm = max(Float32(1.0), lens.sensor_height_mm)
+    aaa_cam.focus_distance_m = max(Float32(0.15), lens.focus_distance_m)
+    aaa_cam.diaphragm_blades = max(5, min(12, lens.aperture_blades))
+    aaa_cam.vignette_strength = (
+        max(Float32(0.0), min(Float32(1.0), lens.optical_vignette_strength()))
+        if enabled
+        else Float32(0.0)
+    )
+
+
+def to_aaa_physical_camera(
+    lens: PhysicalCameraModel, enabled: Bool = True
+) -> AaaPhysicalCamera:
+    """Builds an `AaaPhysicalCamera` directly from canonical `PhysicalCameraModel`."""
+    var cam = AaaPhysicalCamera()
+    sync_aaa_physical_camera(lens, cam, enabled)
+    return cam^
+
+
+def from_aaa_physical_camera(
+    aaa_cam: AaaPhysicalCamera, sensor_width_mm: Float32 = Float32(36.0)
+) -> PhysicalCameraModel:
+    """Converts an `AaaPhysicalCamera` snapshot back into canonical `PhysicalCameraModel`."""
+    return PhysicalCameraModel(
+        focal_length_mm=aaa_cam.focal_length_mm,
+        fstop=aaa_cam.aperture_fstop,
+        shutter_s=aaa_cam.shutter_seconds,
+        iso=aaa_cam.iso,
+        focus_distance_m=aaa_cam.focus_distance_m,
+        sensor_width_mm=sensor_width_mm,
+        sensor_height_mm=aaa_cam.sensor_height_mm,
+        aperture_blades=aaa_cam.diaphragm_blades,
+    )
 
 
 @always_inline
@@ -82,6 +131,7 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
     var look_offset: Vec3
     var follow_yaw_from_target: Bool  # VCAM_FOLLOW: chase the follow entity's facing (rotation yaw)
     var use_physical_lens: Bool
+    var lens: PhysicalCameraModel  # v11-E `#096`: canonical lens model shared with CameraBrain & AaaPhysicalCamera
     var focal_length_mm: Float32
     var aperture_fstop: Float32
     var focus_distance_m: Float32
@@ -106,17 +156,48 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         self.look_offset = Vec3(0.0, 1.5, 0.0)
         self.follow_yaw_from_target = True
         self.use_physical_lens = False
-        self.focal_length_mm = 35.0
-        self.aperture_fstop = 2.8
-        self.focus_distance_m = 5.0
-        self.shutter_speed_s = Float32(1.0 / 60.0)
-        self.iso = 100.0
-        self.sensor_width_mm = 36.0
+        self.lens = PhysicalCameraModel(
+            focal_length_mm=Float32(35.0),
+            fstop=Float32(2.8),
+            shutter_s=Float32(1.0 / 60.0),
+            iso=Float32(100.0),
+            focus_distance_m=Float32(5.0),
+            sensor_width_mm=Float32(36.0),
+        )
+        self.focal_length_mm = self.lens.focal_length_mm
+        self.aperture_fstop = self.lens.fstop
+        self.focus_distance_m = self.lens.focus_distance_m
+        self.shutter_speed_s = self.lens.shutter_s
+        self.iso = self.lens.iso
+        self.sensor_width_mm = self.lens.sensor_width_mm
         self.dead_zone_radius = 0.0
         self.look_ahead_time = 0.0
         self.vcam_id = -1
 
+    def set_physical_lens(mut self, lens: PhysicalCameraModel):
+        """Sets the canonical `PhysicalCameraModel` and mirrors legacy flat fields for compatibility."""
+        self.use_physical_lens = True
+        self.lens = lens
+        self.focal_length_mm = lens.focal_length_mm
+        self.aperture_fstop = lens.fstop
+        self.focus_distance_m = lens.focus_distance_m
+        self.shutter_speed_s = lens.shutter_s
+        self.iso = lens.iso
+        self.sensor_width_mm = lens.sensor_width_mm
+
+    def canonical_lens(self) -> PhysicalCameraModel:
+        """Returns canonical `PhysicalCameraModel`, incorporating any direct legacy flat-field edits."""
+        var out = self.lens
+        out.focal_length_mm = max(Float32(4.0), self.focal_length_mm)
+        out.fstop = max(Float32(0.7), self.aperture_fstop)
+        out.focus_distance_m = max(Float32(0.05), self.focus_distance_m)
+        out.shutter_s = max(Float32(1.0e-5), self.shutter_speed_s)
+        out.iso = max(Float32(25.0), self.iso)
+        out.sensor_width_mm = max(Float32(1.0), self.sensor_width_mm)
+        return out
+
     def write_bin(self, mut out: BlobWriter):
+        var l = self.canonical_lens()
         out.integer(self.priority)
         out.u8(self.mode)
         out.boolean(self.enabled)
@@ -130,12 +211,12 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         out.vec3(self.look_offset)
         out.boolean(self.follow_yaw_from_target)
         out.boolean(self.use_physical_lens)
-        out.f32(self.focal_length_mm)
-        out.f32(self.aperture_fstop)
-        out.f32(self.focus_distance_m)
-        out.f32(self.shutter_speed_s)
-        out.f32(self.iso)
-        out.f32(self.sensor_width_mm)
+        out.f32(l.focal_length_mm)
+        out.f32(l.fstop)
+        out.f32(l.focus_distance_m)
+        out.f32(l.shutter_s)
+        out.f32(l.iso)
+        out.f32(l.sensor_width_mm)
         out.f32(self.dead_zone_radius)
         out.f32(self.look_ahead_time)
 
@@ -167,20 +248,35 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         out.follow_yaw_from_target = fyaw
         if version >= 2:
             out.use_physical_lens = reader.boolean()
-            out.focal_length_mm = reader.f32()
-            out.aperture_fstop = reader.f32()
-            out.focus_distance_m = reader.f32()
-            out.shutter_speed_s = reader.f32()
-            out.iso = reader.f32()
-            out.sensor_width_mm = reader.f32()
+            var fl = reader.f32()
+            var ap = reader.f32()
+            var fd = reader.f32()
+            var ss = reader.f32()
+            var iso = reader.f32()
+            var sw = reader.f32()
             out.dead_zone_radius = reader.f32()
             out.look_ahead_time = reader.f32()
             if reader.failed:
                 raise Error("VirtualCameraComponent: truncated v2 blob")
+            out.lens = PhysicalCameraModel(
+                focal_length_mm=fl,
+                fstop=ap,
+                shutter_s=ss,
+                iso=iso,
+                focus_distance_m=fd,
+                sensor_width_mm=sw,
+            )
+            out.focal_length_mm = fl
+            out.aperture_fstop = ap
+            out.focus_distance_m = fd
+            out.shutter_speed_s = ss
+            out.iso = iso
+            out.sensor_width_mm = sw
         out.vcam_id = -1
         return out
 
     def write_json(self) -> String:
+        var l = self.canonical_lens()
         return (
             "{\"priority\": " + String(self.priority)
             + ", \"mode\": " + String(Int(self.mode))
@@ -195,12 +291,12 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
             + ", \"look_offset\": " + _cam_vec3_json(self.look_offset)
             + ", \"follow_yaw_from_target\": " + ("true" if self.follow_yaw_from_target else "false")
             + ", \"use_physical_lens\": " + ("true" if self.use_physical_lens else "false")
-            + ", \"focal_length_mm\": " + _cam_f32_s(self.focal_length_mm)
-            + ", \"aperture_fstop\": " + _cam_f32_s(self.aperture_fstop)
-            + ", \"focus_distance_m\": " + _cam_f32_s(self.focus_distance_m)
-            + ", \"shutter_speed_s\": " + _cam_f32_s(self.shutter_speed_s)
-            + ", \"iso\": " + _cam_f32_s(self.iso)
-            + ", \"sensor_width_mm\": " + _cam_f32_s(self.sensor_width_mm)
+            + ", \"focal_length_mm\": " + _cam_f32_s(l.focal_length_mm)
+            + ", \"aperture_fstop\": " + _cam_f32_s(l.fstop)
+            + ", \"focus_distance_m\": " + _cam_f32_s(l.focus_distance_m)
+            + ", \"shutter_speed_s\": " + _cam_f32_s(l.shutter_s)
+            + ", \"iso\": " + _cam_f32_s(l.iso)
+            + ", \"sensor_width_mm\": " + _cam_f32_s(l.sensor_width_mm)
             + ", \"dead_zone_radius\": " + _cam_f32_s(self.dead_zone_radius)
             + ", \"look_ahead_time\": " + _cam_f32_s(self.look_ahead_time)
             + "}"
@@ -222,12 +318,26 @@ struct VirtualCameraComponent(SerializableComponent, ImplicitlyCopyable):
         out.look_offset = _cam_read_vec3_json(doc, doc.object_get(node, "look_offset"), Vec3(0.0, 1.5, 0.0))
         out.follow_yaw_from_target = doc.boolean(doc.object_get(node, "follow_yaw_from_target"), True)
         out.use_physical_lens = doc.boolean(doc.object_get(node, "use_physical_lens"), False)
-        out.focal_length_mm = Float32(doc.number(doc.object_get(node, "focal_length_mm"), 35.0))
-        out.aperture_fstop = Float32(doc.number(doc.object_get(node, "aperture_fstop"), 2.8))
-        out.focus_distance_m = Float32(doc.number(doc.object_get(node, "focus_distance_m"), 5.0))
-        out.shutter_speed_s = Float32(doc.number(doc.object_get(node, "shutter_speed_s"), 1.0 / 60.0))
-        out.iso = Float32(doc.number(doc.object_get(node, "iso"), 100.0))
-        out.sensor_width_mm = Float32(doc.number(doc.object_get(node, "sensor_width_mm"), 36.0))
+        var fl = Float32(doc.number(doc.object_get(node, "focal_length_mm"), 35.0))
+        var ap = Float32(doc.number(doc.object_get(node, "aperture_fstop"), 2.8))
+        var fd = Float32(doc.number(doc.object_get(node, "focus_distance_m"), 5.0))
+        var ss = Float32(doc.number(doc.object_get(node, "shutter_speed_s"), 1.0 / 60.0))
+        var iso = Float32(doc.number(doc.object_get(node, "iso"), 100.0))
+        var sw = Float32(doc.number(doc.object_get(node, "sensor_width_mm"), 36.0))
+        out.lens = PhysicalCameraModel(
+            focal_length_mm=fl,
+            fstop=ap,
+            shutter_s=ss,
+            iso=iso,
+            focus_distance_m=fd,
+            sensor_width_mm=sw,
+        )
+        out.focal_length_mm = fl
+        out.aperture_fstop = ap
+        out.focus_distance_m = fd
+        out.shutter_speed_s = ss
+        out.iso = iso
+        out.sensor_width_mm = sw
         out.dead_zone_radius = Float32(doc.number(doc.object_get(node, "dead_zone_radius"), 0.0))
         out.look_ahead_time = Float32(doc.number(doc.object_get(node, "look_ahead_time"), 0.0))
         out.vcam_id = -1
@@ -238,6 +348,7 @@ struct CameraBrainResource(Resource, Movable):
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.camera.CameraBrainResource")
     var brain: CameraBrain
     var optics: CameraOpticsPacket
+    var aaa_camera: AaaPhysicalCamera  # v11-E `#096`: synced directly from `brain.lens`
     var entity_to_vcam: Dict[UInt64, Int]
     var fallback_world: PhysicsWorld
     var was_physical_lens: Bool
@@ -247,11 +358,18 @@ struct CameraBrainResource(Resource, Movable):
     def __init__(out self):
         self.brain = CameraBrain()
         self.optics = CameraOpticsPacket()
+        self.aaa_camera = to_aaa_physical_camera(self.brain.lens, False)
         self.entity_to_vcam = Dict[UInt64, Int]()
         self.fallback_world = PhysicsWorld()
         self.was_physical_lens = False
         self.enable_bokeh_dof = False
         self.motion_blur_shutter = Float32(0.0)
+
+    def sync_canonical_lens(mut self):
+        """Projects `self.brain.lens` onto `self.aaa_camera` so both share one lens source."""
+        sync_aaa_physical_camera(
+            self.brain.lens, self.aaa_camera, self.brain.has_physical_lens
+        )
 
     def add_trauma(mut self, amount: Float32):
         self.brain.add_trauma(amount)
@@ -333,15 +451,7 @@ def _sys_camera_brain(
         cam.rig.look_ahead_time = vc.look_ahead_time
         cam.lock_distance = vc.distance
         if vc.use_physical_lens:
-            var lens = PhysicalCameraModel(
-                focal_length_mm=vc.focal_length_mm,
-                fstop=vc.aperture_fstop,
-                shutter_s=vc.shutter_speed_s,
-                iso=vc.iso,
-                sensor_width_mm=vc.sensor_width_mm,
-                focus_distance_m=vc.focus_distance_m,
-            )
-            cam.set_physical_lens(lens)
+            cam.set_physical_lens(vc.canonical_lens())
         else:
             cam.use_physical_lens = False
         var own = _entity_pose(world, bits)
@@ -424,15 +534,23 @@ def _sys_camera_brain(
     else:
         st.brain.update(st.fallback_world, dt)
 
-    # Sync active blended CameraBrain pose & full PhysicalCameraModel optics into CameraBrainResource & RenderWorld
+    # Sync active blended CameraBrain pose & full PhysicalCameraModel optics into CameraBrainResource, AaaPhysicalCamera & RenderWorld
     if st.brain.active_id >= 0:
         st.optics = CameraOpticsPacket.from_lens(
             st.brain.lens, st.brain.has_physical_lens, dt
         )
+        st.sync_canonical_lens()
         if st.brain.has_physical_lens:
             st.enable_bokeh_dof = st.optics.coc_scale_mm > Float32(0.0)
             st.motion_blur_shutter = st.optics.shutter_angle_deg / Float32(360.0)
             st.was_physical_lens = True
+            var sr_opt = resources.get_ptr_mut[ScalableRenderer]()
+            if sr_opt:
+                ref sr = sr_opt.value()[unsafe_offset=0]
+                if len(sr.gpu_slot) > 0:
+                    sync_aaa_physical_camera(st.brain.lens, sr.gpu_slot[0].camera_lens, True)
+                    sr.gpu_slot[0].enable_bokeh_dof = st.enable_bokeh_dof
+                    sr.gpu_slot[0].motion_blur_shutter = st.motion_blur_shutter
         else:
             st.optics.use_physical_lens = False
             st.optics.coc_scale_mm = Float32(0.0)
@@ -446,6 +564,7 @@ def _sys_camera_brain(
                 if sr_opt:
                     ref sr = sr_opt.value()[unsafe_offset=0]
                     if len(sr.gpu_slot) > 0:
+                        sync_aaa_physical_camera(st.brain.lens, sr.gpu_slot[0].camera_lens, False)
                         sr.gpu_slot[0].enable_bokeh_dof = False
                         sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
         var rw_opt = resources.get_ptr_mut[RenderWorld]()

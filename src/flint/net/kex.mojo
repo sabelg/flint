@@ -937,9 +937,25 @@ comptime NOISE_PATTERN_XX: Int = 0
 comptime NOISE_PATTERN_IK: Int = 1
 
 
+def derive_authenticated_peer_id(auth_public_key: List[UInt8]) -> UInt64:
+    """Derives a non-zero deterministic 64-bit peer identity strictly from an authenticated
+    peer Ed25519 (or verified Noise static X25519) public key (`#094`). Never trusts self-asserted IDs."""
+    if len(auth_public_key) == 0 or is_all_zero(auth_public_key):
+        return UInt64(0)
+    var tag = String("flint.net.v11.peer_id:")
+    var buf = List[UInt8](capacity=tag.byte_length() + len(auth_public_key))
+    for i in range(tag.byte_length()):
+        buf.append(tag.as_bytes()[i])
+    for i in range(len(auth_public_key)):
+        buf.append(auth_public_key[i])
+    var digest = sha256(buf)
+    var id = _get_u64_le(digest, 0)
+    return id if id != UInt64(0) else UInt64(1)
+
+
 struct NoiseHandshakeState(Movable):
-    """Pure-Mojo Noise_XX / Noise_IK ephemeral-over-static X25519 + Ed25519 + ChaCha20-Poly1305
-    handshake providing Perfect Forward Secrecy (fresh ephemeral keys per session)."""
+    """Pure-Mojo Noise_XX / Noise_IK ephemeral-over-static X25519 + mutual Ed25519 + ChaCha20-Poly1305
+    handshake providing Perfect Forward Secrecy and fail-closed mutual identity verification (`#094`)."""
     var pattern: Int
     var is_initiator: Bool
     var step: Int
@@ -957,10 +973,13 @@ struct NoiseHandshakeState(Movable):
     var rs_pub: List[UInt8]
     var re_pub: List[UInt8]
 
-    # Optional Ed25519 long-term identity key for authenticating ephemeral X25519 transcripts
+    # Mutual Ed25519 long-term identity keys authenticating Noise_XX / Noise_IK transcripts
     var ed_seed: List[UInt8]
     var ed_pub: List[UInt8]
     var remote_ed_pub: List[UInt8]
+    var peer_ed_pub: List[UInt8]
+    var remote_ed_verified: Bool
+    var require_remote_ed_sig: Bool
     var invalid_config: Bool
 
     def __init__(
@@ -971,6 +990,7 @@ struct NoiseHandshakeState(Movable):
         remote_static_pub: List[UInt8] = List[UInt8](),
         ed25519_seed: List[UInt8] = List[UInt8](),
         expected_remote_ed_pub: List[UInt8] = List[UInt8](),
+        require_remote_ed_sig: Bool = False,
     ):
         self.pattern = pattern
         self.is_initiator = is_initiator
@@ -1016,6 +1036,11 @@ struct NoiseHandshakeState(Movable):
             else List[UInt8]()
         )
         self.remote_ed_pub = expected_remote_ed_pub.copy()
+        self.peer_ed_pub = List[UInt8]()
+        self.remote_ed_verified = False
+        self.require_remote_ed_sig = (
+            require_remote_ed_sig or len(expected_remote_ed_pub) == ED25519_PUBLIC_BYTES
+        )
 
         # Noise_IK pre-message: <- s
         if pattern == NOISE_PATTERN_IK:
@@ -1025,6 +1050,70 @@ struct NoiseHandshakeState(Movable):
             elif not is_initiator and len(self.s_pub) == 32:
                 var sp = self.s_pub.copy()
                 self._mix_hash(sp)
+
+    def authenticated_peer_id(self) -> UInt64:
+        """Returns the authenticated 64-bit peer ID bound to the verified peer Ed25519 key
+        (or verified Noise static X25519 key when Ed25519 is not used)."""
+        if self.remote_ed_verified and len(self.peer_ed_pub) == ED25519_PUBLIC_BYTES:
+            return derive_authenticated_peer_id(self.peer_ed_pub)
+        if len(self.rs_pub) == X25519_KEY_BYTES and not is_all_zero(self.rs_pub):
+            return derive_authenticated_peer_id(self.rs_pub)
+        return UInt64(0)
+
+    def _wrap_ed25519_body(self, payload: List[UInt8]) -> List[UInt8]:
+        """Signs the current Noise transcript hash `self.h` with `self.ed_seed` when configured:
+        `[1 | ed_pub(32) | ed_sig(64) | payload]` or `[0 | payload]`."""
+        var body = List[UInt8]()
+        if len(self.ed_seed) == ED25519_SEED_BYTES and len(self.ed_pub) == ED25519_PUBLIC_BYTES:
+            var sig = ed25519_sign(self.ed_seed, self.h)
+            body.append(UInt8(1))
+            for i in range(ED25519_PUBLIC_BYTES):
+                body.append(self.ed_pub[i])
+            for i in range(len(sig)):
+                body.append(sig[i])
+        else:
+            body.append(UInt8(0))
+        for i in range(len(payload)):
+            body.append(payload[i])
+        return body^
+
+    def _unwrap_ed25519_body(
+        mut self, h_before: List[UInt8], body: List[UInt8]
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Fail-closed Ed25519 transcript verification. Rejects unsigned messages when
+        `require_remote_ed_sig` or `remote_ed_pub` is set, and rejects mismatched or forged signatures."""
+        if len(body) < 1:
+            return (False, List[UInt8]())
+        var flag = body[0]
+        var payload_off = 1
+        if flag == UInt8(1):
+            if len(body) < 1 + ED25519_PUBLIC_BYTES + ED25519_SIGNATURE_BYTES:
+                return (False, List[UInt8]())
+            var pub = List[UInt8](capacity=ED25519_PUBLIC_BYTES)
+            for i in range(ED25519_PUBLIC_BYTES):
+                pub.append(body[1 + i])
+            if is_all_zero(pub):
+                return (False, List[UInt8]())
+            var sig = List[UInt8](capacity=ED25519_SIGNATURE_BYTES)
+            for i in range(ED25519_SIGNATURE_BYTES):
+                sig.append(body[1 + ED25519_PUBLIC_BYTES + i])
+            if len(self.remote_ed_pub) == ED25519_PUBLIC_BYTES:
+                if not constant_time_eq(pub, self.remote_ed_pub):
+                    return (False, List[UInt8]())
+            if not ed25519_verify(pub, h_before, sig):
+                return (False, List[UInt8]())
+            self.peer_ed_pub = pub^
+            self.remote_ed_verified = True
+            payload_off = 1 + ED25519_PUBLIC_BYTES + ED25519_SIGNATURE_BYTES
+        elif flag == UInt8(0):
+            if self.require_remote_ed_sig or len(self.remote_ed_pub) == ED25519_PUBLIC_BYTES:
+                return (False, List[UInt8]())
+        else:
+            return (False, List[UInt8]())
+        var user_p = List[UInt8](capacity=len(body) - payload_off)
+        for i in range(payload_off, len(body)):
+            user_p.append(body[i])
+        return (True, user_p^)
 
     def _mix_hash(mut self, data: List[UInt8]):
         var buf = List[UInt8](capacity=len(self.h) + len(data))
@@ -1112,23 +1201,14 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(es):
                     return (False, out^)
                 self._mix_key(es)
-                var body = List[UInt8]()
-                if len(self.ed_seed) == ED25519_SEED_BYTES:
-                    var sig = ed25519_sign(self.ed_seed, self.h)
-                    body.append(UInt8(1))
-                    for i in range(len(sig)):
-                        body.append(sig[i])
-                else:
-                    body.append(UInt8(0))
-                for i in range(len(payload)):
-                    body.append(payload[i])
+                var body = self._wrap_ed25519_body(payload)
                 var enc_p = self._encrypt_and_hash(body)
                 for i in range(len(enc_p)):
                     out.append(enc_p[i])
                 self.step = 2
                 return (True, out^)
             if self.step == 2 and self.is_initiator:
-                # -> s, se
+                # -> s, se (+ mutual Ed25519 signature over transcript)
                 if len(self.re_pub) != 32:
                     return (False, out^)
                 var enc_s = self._encrypt_and_hash(self.s_pub.copy())
@@ -1138,14 +1218,15 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(se):
                     return (False, out^)
                 self._mix_key(se)
-                var enc_p = self._encrypt_and_hash(payload)
+                var body = self._wrap_ed25519_body(payload)
+                var enc_p = self._encrypt_and_hash(body)
                 for i in range(len(enc_p)):
                     out.append(enc_p[i])
                 self.step = 3
                 self.complete = True
                 return (True, out^)
         else:
-            # Noise_IK: -> e, es, s, ss ; <- e, ee, se
+            # Noise_IK: -> e, es, s, ss (+ client Ed25519 sig) ; <- e, ee, se (+ server Ed25519 sig)
             if self.step == 0 and self.is_initiator:
                 if not self._ensure_ephemeral() or len(self.rs_pub) != 32:
                     return (False, out^)
@@ -1163,7 +1244,8 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(ss):
                     return (False, out^)
                 self._mix_key(ss)
-                var enc_p = self._encrypt_and_hash(payload)
+                var body = self._wrap_ed25519_body(payload)
+                var enc_p = self._encrypt_and_hash(body)
                 for i in range(len(enc_p)):
                     out.append(enc_p[i])
                 self.step = 1
@@ -1182,7 +1264,8 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(se):
                     return (False, out^)
                 self._mix_key(se)
-                var enc_p = self._encrypt_and_hash(payload)
+                var body = self._wrap_ed25519_body(payload)
+                var enc_p = self._encrypt_and_hash(body)
                 for i in range(len(enc_p)):
                     out.append(enc_p[i])
                 self.step = 2
@@ -1239,27 +1322,11 @@ struct NoiseHandshakeState(Movable):
                 var dec_p = self._decrypt_and_hash(enc_p)
                 if not dec_p[0] or len(dec_p[1]) < 1:
                     return (False, List[UInt8]())
-                var body = dec_p[1].copy()
-                var has_sig = body[0] != 0
-                var payload_off = 1
-                if has_sig:
-                    if len(body) < 1 + ED25519_SIGNATURE_BYTES:
-                        return (False, List[UInt8]())
-                    var sig = List[UInt8](capacity=ED25519_SIGNATURE_BYTES)
-                    for i in range(ED25519_SIGNATURE_BYTES):
-                        sig.append(body[1 + i])
-                    if len(self.remote_ed_pub) == ED25519_PUBLIC_BYTES:
-                        if not ed25519_verify(self.remote_ed_pub, h_before_body, sig):
-                            return (False, List[UInt8]())
-                    payload_off = 1 + ED25519_SIGNATURE_BYTES
-                elif len(self.remote_ed_pub) == ED25519_PUBLIC_BYTES:
-                    # Remote Ed25519 identity was pinned but server sent unsigned message
+                var unwrapped = self._unwrap_ed25519_body(h_before_body, dec_p[1])
+                if not unwrapped[0]:
                     return (False, List[UInt8]())
-                var user_p = List[UInt8](capacity=len(body) - payload_off)
-                for i in range(payload_off, len(body)):
-                    user_p.append(body[i])
                 self.step = 2
-                return (True, user_p^)
+                return (True, unwrapped[1].copy())
             if self.step == 2 and not self.is_initiator:
                 if len(msg) < 48 + AEAD_TAG_BYTES:
                     return (False, List[UInt8]())
@@ -1274,17 +1341,21 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(se):
                     return (False, List[UInt8]())
                 self._mix_key(se)
+                var h_before_body = self.h.copy()
                 var enc_p = List[UInt8](capacity=len(msg) - 48)
                 for i in range(48, len(msg)):
                     enc_p.append(msg[i])
                 var dec_p = self._decrypt_and_hash(enc_p)
                 if not dec_p[0]:
                     return (False, List[UInt8]())
+                var unwrapped = self._unwrap_ed25519_body(h_before_body, dec_p[1])
+                if not unwrapped[0]:
+                    return (False, List[UInt8]())
                 self.step = 3
                 self.complete = True
-                return (True, dec_p[1].copy())
+                return (True, unwrapped[1].copy())
         else:
-            # Noise_IK
+            # Noise_IK (mutual Ed25519 verification on MSG1 & MSG2)
             if self.step == 0 and not self.is_initiator:
                 if len(msg) < 32 + 48 + AEAD_TAG_BYTES:
                     return (False, List[UInt8]())
@@ -1307,14 +1378,18 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(ss):
                     return (False, List[UInt8]())
                 self._mix_key(ss)
+                var h_before_body = self.h.copy()
                 var enc_p = List[UInt8](capacity=len(msg) - 80)
                 for i in range(80, len(msg)):
                     enc_p.append(msg[i])
                 var dec_p = self._decrypt_and_hash(enc_p)
                 if not dec_p[0]:
                     return (False, List[UInt8]())
+                var unwrapped = self._unwrap_ed25519_body(h_before_body, dec_p[1])
+                if not unwrapped[0]:
+                    return (False, List[UInt8]())
                 self.step = 1
-                return (True, dec_p[1].copy())
+                return (True, unwrapped[1].copy())
             if self.step == 1 and self.is_initiator:
                 if len(msg) < 32 + AEAD_TAG_BYTES:
                     return (False, List[UInt8]())
@@ -1330,15 +1405,19 @@ struct NoiseHandshakeState(Movable):
                 if is_all_zero(se):
                     return (False, List[UInt8]())
                 self._mix_key(se)
+                var h_before_body = self.h.copy()
                 var enc_p = List[UInt8](capacity=len(msg) - 32)
                 for i in range(32, len(msg)):
                     enc_p.append(msg[i])
                 var dec_p = self._decrypt_and_hash(enc_p)
                 if not dec_p[0]:
                     return (False, List[UInt8]())
+                var unwrapped = self._unwrap_ed25519_body(h_before_body, dec_p[1])
+                if not unwrapped[0]:
+                    return (False, List[UInt8]())
                 self.step = 2
                 self.complete = True
-                return (True, dec_p[1].copy())
+                return (True, unwrapped[1].copy())
         return (False, List[UInt8]())
 
     def split_transport_keys(mut self) -> Tuple[AeadKey, AeadKey]:

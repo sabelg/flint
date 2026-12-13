@@ -245,11 +245,20 @@ struct _CowPendingPacket(Copyable, Movable):
 
 
 struct _RepGraphClient(Copyable, Movable):
-    """Per-client sparse ACKed baseline + Copy-on-Write unacked delta log."""
+    """Per-client sparse ACKed baseline, CoW unacked delta log, camera frustum/AOI, byte budget & input ACK (`#093`)."""
     var client_id: Int
     var next_seq: UInt16
     var last_acked_seq: UInt16
     var has_acked: Bool
+    var observer_pos: Vec3
+    var observer_fwd: Vec3
+    var has_frustum: Bool
+    var cos_half_fov: Float32
+    var interest_radius: Float32
+    var max_bytes_budget: Int
+    var last_acked_input_seq: Int
+    var has_acked_input_seq: Bool
+    var observer_configured: Bool
     var acked_versions: Dict[Int, UInt64]  # Sparse: only entities known by this client
     var last_sent_tick: Dict[Int, Int]
     var pending_cow: List[_CowPendingPacket]
@@ -259,6 +268,15 @@ struct _RepGraphClient(Copyable, Movable):
         self.next_seq = 1
         self.last_acked_seq = 0
         self.has_acked = False
+        self.observer_pos = Vec3()
+        self.observer_fwd = Vec3(0.0, 0.0, -1.0)
+        self.has_frustum = False
+        self.cos_half_fov = Float32(-1.0)
+        self.interest_radius = Float32(0.0)
+        self.max_bytes_budget = 0
+        self.last_acked_input_seq = -1
+        self.has_acked_input_seq = False
+        self.observer_configured = False
         self.acked_versions = Dict[Int, UInt64]()
         self.last_sent_tick = Dict[Int, Int]()
         self.pending_cow = List[_CowPendingPacket]()
@@ -268,6 +286,15 @@ struct _RepGraphClient(Copyable, Movable):
         self.next_seq = copy.next_seq
         self.last_acked_seq = copy.last_acked_seq
         self.has_acked = copy.has_acked
+        self.observer_pos = copy.observer_pos
+        self.observer_fwd = copy.observer_fwd
+        self.has_frustum = copy.has_frustum
+        self.cos_half_fov = copy.cos_half_fov
+        self.interest_radius = copy.interest_radius
+        self.max_bytes_budget = copy.max_bytes_budget
+        self.last_acked_input_seq = copy.last_acked_input_seq
+        self.has_acked_input_seq = copy.has_acked_input_seq
+        self.observer_configured = copy.observer_configured
         self.acked_versions = copy.acked_versions.copy()
         self.last_sent_tick = copy.last_sent_tick.copy()
         self.pending_cow = copy.pending_cow.copy()
@@ -817,6 +844,124 @@ struct ReplicationGraph(Movable):
             var slot = len(self.client_slots)
             self.client_slots.append(_RepGraphClient(client_id))
             self.client_id_to_slot[client_id] = slot
+
+    def set_client_observer(
+        mut self,
+        client_id: Int,
+        observer_pos: Vec3,
+        interest_radius: Float32 = Float32(0.0),
+        observer_fwd: Vec3 = Vec3(0.0, 0.0, -1.0),
+        cos_half_fov: Float32 = Float32(-1.0),
+        has_frustum: Bool = False,
+        max_bytes_budget: Int = -1,
+    ):
+        """Sets per-client spatial observer, camera frustum & optional byte budget directly on `_RepGraphClient` (`#093`)."""
+        self.register_client(client_id)
+        var slot = self.client_id_to_slot.get(client_id).value()
+        ref cl = self.client_slots[slot]
+        cl.observer_pos = observer_pos
+        cl.observer_fwd = observer_fwd
+        cl.has_frustum = has_frustum
+        cl.cos_half_fov = cos_half_fov
+        if interest_radius > Float32(0.0) and isfinite(interest_radius):
+            cl.interest_radius = interest_radius
+        if max_bytes_budget >= 0:
+            cl.max_bytes_budget = max_bytes_budget
+        cl.observer_configured = True
+
+    def set_client_budget(mut self, client_id: Int, max_bytes_budget: Int):
+        """Sets per-client snapshot byte budget directly on `_RepGraphClient` (`0` = unlimited)."""
+        self.register_client(client_id)
+        var slot = self.client_id_to_slot.get(client_id).value()
+        self.client_slots[slot].max_bytes_budget = max(0, max_bytes_budget)
+
+    def set_client_acked_input_seq(mut self, client_id: Int, seq: Int):
+        """Records the latest consumed client input tick directly on `_RepGraphClient` (`#093`)."""
+        self.register_client(client_id)
+        var slot = self.client_id_to_slot.get(client_id).value()
+        self.client_slots[slot].last_acked_input_seq = seq
+        self.client_slots[slot].has_acked_input_seq = True
+
+    def get_client_observer_pos(self, client_id: Int) -> Vec3:
+        var slot_opt = self.client_id_to_slot.get(client_id)
+        if not slot_opt:
+            return Vec3()
+        return self.client_slots[slot_opt.value()].observer_pos
+
+    def get_client_acked_input_seq(self, client_id: Int) -> Int:
+        var slot_opt = self.client_id_to_slot.get(client_id)
+        if not slot_opt:
+            return -1
+        ref cl = self.client_slots[slot_opt.value()]
+        return cl.last_acked_input_seq if cl.has_acked_input_seq else -1
+
+    def collect_client_updates_for_client(
+        mut self,
+        client_id: Int,
+        tick: Int,
+    ) -> Tuple[UInt16, List[RepGraphUpdate]]:
+        """Collects sparse CoW delta updates using the per-client observer, frustum & budget stored on `_RepGraphClient`."""
+        self.register_client(client_id)
+        var slot = self.client_id_to_slot.get(client_id).value()
+        var obs = self.client_slots[slot].observer_pos
+        var aoi_r = (
+            self.client_slots[slot].interest_radius
+            if self.client_slots[slot].interest_radius > Float32(0.0)
+            else self.low_freq_radius
+        )
+        var has_fr = self.client_slots[slot].has_frustum
+        var fwd = self.client_slots[slot].observer_fwd
+        var chf = self.client_slots[slot].cos_half_fov
+        var budget = self.client_slots[slot].max_bytes_budget
+        return self.collect_client_updates(
+            client_id,
+            obs,
+            aoi_r,
+            tick,
+            has_frustum=has_fr,
+            observer_fwd=fwd,
+            cos_half_fov=chf,
+            max_bytes_budget=budget,
+        )
+
+    def build_client_snapshot_chunks_for_client(
+        mut self,
+        client_id: Int,
+        tick: Int,
+        server_time_ms: UInt32 = 0,
+        mtu_bytes: Int = REP_CHUNK_DEFAULT_MTU,
+    ) -> Tuple[UInt32, UInt16, List[List[UInt8]]]:
+        """Builds an `FLR2` chunked snapshot entirely from `_RepGraphClient` state (zero `SnapshotReplicator` dependency)."""
+        self.register_client(client_id)
+        var slot = self.client_id_to_slot.get(client_id).value()
+        var obs = self.client_slots[slot].observer_pos
+        var aoi_r = (
+            self.client_slots[slot].interest_radius
+            if self.client_slots[slot].interest_radius > Float32(0.0)
+            else self.low_freq_radius
+        )
+        var has_fr = self.client_slots[slot].has_frustum
+        var fwd = self.client_slots[slot].observer_fwd
+        var chf = self.client_slots[slot].cos_half_fov
+        var budget = self.client_slots[slot].max_bytes_budget
+        var ack_tick = (
+            self.client_slots[slot].last_acked_input_seq
+            if self.client_slots[slot].has_acked_input_seq
+            else -1
+        )
+        return self.build_client_snapshot_chunks_ext(
+            client_id,
+            obs,
+            aoi_r,
+            tick,
+            input_ack_tick=ack_tick,
+            server_time_ms=server_time_ms,
+            mtu_bytes=mtu_bytes,
+            has_frustum=has_fr,
+            observer_fwd=fwd,
+            cos_half_fov=chf,
+            max_bytes_budget=budget,
+        )
 
     def classify_tier(
         self, observer_pos: Vec3, entity: RepEntityRecord

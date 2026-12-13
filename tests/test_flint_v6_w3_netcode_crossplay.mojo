@@ -21,7 +21,16 @@ from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime, FrameTime
-from flint.app.flow import GameFlow, SaveSlotStore
+from flint.app.flow import (
+    FLSAV_KIND_PAYLOAD,
+    FLSAV_KIND_RAW_WORLD,
+    FLSAV_KIND_WORLD,
+    GameFlow,
+    SAVE_BLOB_VERSION_V4,
+    SaveSlotStore,
+    pack_canonical_flsav,
+    unpack_canonical_flsav,
+)
 from flint.assets.json import parse_json
 from flint.assets.replay_stream import CameraPathKnot
 from flint.camera.physical import PhysicalCameraModel
@@ -30,7 +39,11 @@ from flint.camera.plugin import (
     CameraOpticsPacket,
     CameraPlugin,
     VirtualCameraComponent,
+    from_aaa_physical_camera,
+    sync_aaa_physical_camera,
+    to_aaa_physical_camera,
 )
+from flint.render.aaa_post_tsr import AaaPhysicalCamera
 from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CAM_MODE_RAIL_DOLLY, CameraRig
 from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath
 from flint.camera.vcam import (
@@ -48,7 +61,11 @@ from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import Entity, STORAGE_TABLE, comp_hash64
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import (
+    DialogueChoice,
+    DialogueGraph,
+    DialogueNode,
     DialogueRunnerComponent,
+    GameplayCondition,
     GameplayEffect,
     QUEST_ACTIVE,
     QUEST_COMPLETED,
@@ -66,6 +83,8 @@ from flint.gameplay.plugin import (
     GameplayCatalogResource,
     GameplayEventBus,
     GameplayPlugin,
+    available_dialogue_choices_with_inventory,
+    select_dialogue_choice_with_inventory,
 )
 from flint.input.input_map import (
     BIND_PAD_AXIS_1D,
@@ -145,6 +164,7 @@ from flint.net.kex import (
     NOISE_PATTERN_IK,
     NOISE_PATTERN_XX,
     NoiseHandshakeState,
+    derive_authenticated_peer_id,
     ed25519_public_key,
     ed25519_sign,
     ed25519_verify,
@@ -255,7 +275,13 @@ from flint.text.bidi import is_grapheme_boundary, next_grapheme_boundary
 from flint.text.line_break import break_allowed, break_allowed_at
 from flint.text.rich_text import resolve_rich_button_prompt
 from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters
-from flint.text.ttf import FEAT_PREF, FEAT_RPHF
+from flint.text.ttf import (
+    FEAT_PREF,
+    FEAT_RPHF,
+    LOOKUP_FLAG_RIGHT_TO_LEFT,
+    TrueTypeFont,
+    tag_value,
+)
 from flint.ui.button_glyphs import (
     ACTION_JUMP,
     BUTTON_A,
@@ -1073,7 +1099,9 @@ def test_round2_netcode_ui_camera_cad_regressions() raises:
         pfs_sim.advance_ms(10.0)
     assert_true(pfs_cli.is_open(0))
     assert_true(pfs_srv.is_open(0))
-    assert_equal(pfs_srv.peer_client_id(0), UInt64(9001))
+    # v11-E `#094`: NetHub rejects self-asserted wire client_id (9001) and binds strictly to authenticated key
+    assert_equal(pfs_srv.peer_client_id(0), derive_authenticated_peer_id(x25519_public_key(cli_priv)))
+    assert_true(pfs_srv.peer_client_id(0) != UInt64(9001))
     _ = pfs_sim.now_ms()
 
     var auth_log = CoopOpLog(1)
@@ -2291,6 +2319,415 @@ def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
     cam_app.shutdown()
 
 
+# ==============================================================================
+# Round 7 v11-E Cutover: Mutual Ed25519 Noise_XX/IK, _RepGraphClient Frustum/Budget,
+#   Unified Canonical .flsav v4 + Multi-Item Inventory Dialogue + QuestLog Routing,
+#   Canonical PhysicalCameraModel -> AaaPhysicalCamera, RTL GPOS Mark Compensation
+# ==============================================================================
+
+def _v11e_u16_be(mut buf: List[UInt8], v: Int):
+    buf.append(UInt8((v >> 8) & 0xFF))
+    buf.append(UInt8(v & 0xFF))
+
+
+def _v11e_s16_be(mut buf: List[UInt8], v: Int):
+    var u = v & 0xFFFF
+    buf.append(UInt8((u >> 8) & 0xFF))
+    buf.append(UInt8(u & 0xFF))
+
+
+def _v11e_u32_be(mut buf: List[UInt8], v: Int):
+    buf.append(UInt8((v >> 24) & 0xFF))
+    buf.append(UInt8((v >> 16) & 0xFF))
+    buf.append(UInt8((v >> 8) & 0xFF))
+    buf.append(UInt8(v & 0xFF))
+
+
+def _v11e_make_gpos_mark_font(
+    lookup_type: Int,
+    base_gid: Int,
+    mark_gid: Int,
+    base_x: Int,
+    base_y: Int,
+    mark_x: Int,
+    mark_y: Int,
+    lookup_flag: Int = 0,
+) -> TrueTypeFont:
+    """Builds a minimal synthetic `TrueTypeFont` with OpenType GPOS LookupType 4/5/6."""
+    var gpos = List[UInt8]()
+    # Header @ 0 (10 B)
+    _v11e_u16_be(gpos, 1)
+    _v11e_u16_be(gpos, 0)
+    _v11e_u16_be(gpos, 10)
+    _v11e_u16_be(gpos, 12)
+    _v11e_u16_be(gpos, 28)
+    # ScriptList @ 10 (2 B)
+    _v11e_u16_be(gpos, 0)
+    # FeatureList @ 12 (16 B)
+    _v11e_u16_be(gpos, 1)
+    _v11e_u32_be(gpos, tag_value("mark"))
+    _v11e_u16_be(gpos, 8)
+    _v11e_u16_be(gpos, 0)
+    _v11e_u16_be(gpos, 1)
+    _v11e_u16_be(gpos, 0)
+    _v11e_u16_be(gpos, 0)
+    # LookupList @ 28 (4 B)
+    _v11e_u16_be(gpos, 1)
+    _v11e_u16_be(gpos, 4)
+    # LookupTable @ 32 (8 B)
+    _v11e_u16_be(gpos, lookup_type)
+    _v11e_u16_be(gpos, lookup_flag)
+    _v11e_u16_be(gpos, 1)
+    _v11e_u16_be(gpos, 8)
+    # Format 1 subtable @ 40 (12 B)
+    _v11e_u16_be(gpos, 1)
+    _v11e_u16_be(gpos, 12)  # markCov -> 52
+    _v11e_u16_be(gpos, 18)  # base/lig/mark2Cov -> 58
+    _v11e_u16_be(gpos, 1)   # classCount = 1
+    _v11e_u16_be(gpos, 24)  # markArr -> 64
+    _v11e_u16_be(gpos, 38)  # base/lig/mark2Arr -> 78
+    # MarkCoverage @ 52 (6 B)
+    _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, mark_gid)
+    # Base/Lig/Mark2 Coverage @ 58 (6 B)
+    _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, base_gid)
+    # MarkArray @ 64 (14 B)
+    _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, 0); _v11e_u16_be(gpos, 6)
+    _v11e_u16_be(gpos, 1); _v11e_s16_be(gpos, mark_x); _v11e_s16_be(gpos, mark_y)
+    _v11e_u16_be(gpos, 0)
+    if lookup_type == 5:
+        # LigArray @ 78 -> LigAttach @ 82 -> Anchor @ 86
+        _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, 4)
+        _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, 4)
+        _v11e_u16_be(gpos, 1); _v11e_s16_be(gpos, base_x); _v11e_s16_be(gpos, base_y)
+    else:
+        # BaseArray / Mark2Array @ 78 -> Anchor @ 82
+        _v11e_u16_be(gpos, 1); _v11e_u16_be(gpos, 4)
+        _v11e_u16_be(gpos, 1); _v11e_s16_be(gpos, base_x); _v11e_s16_be(gpos, base_y)
+
+    var font = TrueTypeFont()
+    font.data = gpos^
+    font.tables[tag_value("GPOS")] = 0
+    font.lengths[tag_value("GPOS")] = len(font.data)
+    font.valid = True
+    return font^
+
+
+def test_v11_e_netcode_saves_camera_bidi_cutover() raises:
+    # ------------------------------------------------------------------
+    # 1. `#094`: Mutual Ed25519 signatures on Noise_XX & Noise_IK + NetHub fail-closed identity
+    # ------------------------------------------------------------------
+    var srv_ed_seed = List[UInt8](length=32, fill=UInt8(0x41))
+    var cli_ed_seed = List[UInt8](length=32, fill=UInt8(0x7B))
+    var wrong_ed_seed = List[UInt8](length=32, fill=UInt8(0x99))
+    var srv_ed_pub = ed25519_public_key(srv_ed_seed)
+    var cli_ed_pub = ed25519_public_key(cli_ed_seed)
+    var wrong_ed_pub = ed25519_public_key(wrong_ed_seed)
+    var s_xpriv = x25519_generate_private()
+    var s_xpub = x25519_public_key(s_xpriv)
+    var c_xpriv = x25519_generate_private()
+
+    # 1a. Mutual Ed25519 Noise_XX succeeds and verifies both peers
+    var xx_cli = NoiseHandshakeState(NOISE_PATTERN_XX, True, c_xpriv, List[UInt8](), cli_ed_seed, srv_ed_pub, True)
+    var xx_srv = NoiseHandshakeState(NOISE_PATTERN_XX, False, s_xpriv, List[UInt8](), srv_ed_seed, cli_ed_pub, True)
+    var xx_m1 = xx_cli.write_message(List[UInt8]())
+    assert_true(xx_m1[0] and xx_srv.read_message(xx_m1[1])[0])
+    var xx_m2 = xx_srv.write_message(List[UInt8]())
+    assert_true(xx_m2[0] and xx_cli.read_message(xx_m2[1])[0])
+    var xx_m3 = xx_cli.write_message(List[UInt8]())
+    assert_true(xx_m3[0] and xx_srv.read_message(xx_m3[1])[0])
+    assert_true(xx_cli.complete and xx_srv.complete)
+    assert_true(xx_cli.remote_ed_verified and xx_srv.remote_ed_verified)
+    assert_true(constant_time_eq(xx_srv.peer_ed_pub, cli_ed_pub))
+    assert_true(constant_time_eq(xx_cli.peer_ed_pub, srv_ed_pub))
+    assert_equal(xx_srv.authenticated_peer_id(), derive_authenticated_peer_id(cli_ed_pub))
+
+    # 1b. Unsigned client rejected fail-closed by Noise_XX server requiring Ed25519
+    var xx_cli_unsig = NoiseHandshakeState(NOISE_PATTERN_XX, True, c_xpriv, List[UInt8](), List[UInt8](), srv_ed_pub, True)
+    var xx_srv_req = NoiseHandshakeState(NOISE_PATTERN_XX, False, s_xpriv, List[UInt8](), srv_ed_seed, List[UInt8](), True)
+    var u1 = xx_cli_unsig.write_message(List[UInt8]())
+    assert_true(u1[0] and xx_srv_req.read_message(u1[1])[0])
+    var u2 = xx_srv_req.write_message(List[UInt8]())
+    assert_true(u2[0] and xx_cli_unsig.read_message(u2[1])[0])
+    var u3 = xx_cli_unsig.write_message(List[UInt8]())
+    assert_true(u3[0])
+    assert_false(xx_srv_req.read_message(u3[1])[0])  # Fail-closed!
+
+    # 1c. Mutual Ed25519 Noise_IK succeeds & rejects mismatched expected client Ed25519 key
+    var ik_cli = NoiseHandshakeState(NOISE_PATTERN_IK, True, c_xpriv, s_xpub, cli_ed_seed, srv_ed_pub, True)
+    var ik_srv = NoiseHandshakeState(NOISE_PATTERN_IK, False, s_xpriv, List[UInt8](), srv_ed_seed, cli_ed_pub, True)
+    var ik_m1 = ik_cli.write_message(List[UInt8]())
+    assert_true(ik_m1[0] and ik_srv.read_message(ik_m1[1])[0])
+    var ik_m2 = ik_srv.write_message(List[UInt8]())
+    assert_true(ik_m2[0] and ik_cli.read_message(ik_m2[1])[0])
+    assert_true(ik_cli.complete and ik_srv.complete)
+    assert_true(ik_cli.remote_ed_verified and ik_srv.remote_ed_verified)
+    assert_equal(ik_srv.authenticated_peer_id(), derive_authenticated_peer_id(cli_ed_pub))
+
+    var ik_srv_bad = NoiseHandshakeState(NOISE_PATTERN_IK, False, s_xpriv, List[UInt8](), srv_ed_seed, wrong_ed_pub, True)
+    assert_false(ik_srv_bad.read_message(ik_m1[1])[0])
+
+    # 1d. NetHub end-to-end mutual Ed25519 Noise_XX binds peer_client_id strictly to Ed25519 pub
+    var ed_sim = VirtualNetSim(seed=0x11E94, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var ed_srv = NetHub[VirtualEndpoint](ed_sim.create_ipv4_peer(0, 9740), True)
+    var ed_srv_ep = ed_srv.local_endpoint()
+    var ed_cli = NetHub[VirtualEndpoint](ed_sim.create_ipv4_peer(1, 9741), False)
+    assert_true(
+        ed_srv.enable_noise_pfs_handshake(
+            s_xpriv, srv_ed_seed, NOISE_PATTERN_XX, True, True, cli_ed_pub
+        )
+    )
+    assert_true(
+        ed_cli.enable_noise_pfs_handshake(
+            c_xpriv, cli_ed_seed, NOISE_PATTERN_XX, True, True, srv_ed_pub
+        )
+    )
+    assert_true(
+        ed_cli.begin_noise_pfs_connect(
+            ed_srv_ep,
+            c_xpriv,
+            UInt64(424242),
+            srv_ed_pub,
+            List[UInt8](),
+            List[UInt8](),
+            NOISE_PATTERN_XX,
+            cli_ed_seed,
+            True,
+        )
+    )
+    for _ in range(20):
+        _ = ed_srv.poll(ed_sim.now_ms())
+        ed_sim.advance_ms(10.0)
+        _ = ed_cli.poll(ed_sim.now_ms())
+        ed_sim.advance_ms(10.0)
+    assert_true(ed_srv.is_open(0) and ed_cli.is_open(0))
+    assert_true(constant_time_eq(ed_srv.peer_ed25519_pub(0), cli_ed_pub))
+    assert_equal(ed_srv.peer_client_id(0), derive_authenticated_peer_id(cli_ed_pub))
+    assert_true(ed_srv.peer_client_id(0) != UInt64(424242))
+    _ = ed_sim.now_ms()
+
+    # ------------------------------------------------------------------
+    # 2. `#093`: Per-client _RepGraphClient frustum/radius/budget/acked_seq decoupled from SnapshotReplicator
+    # ------------------------------------------------------------------
+    var rg = ReplicationGraph(cell_size=Float32(32.0))
+    rg.register_client(1)
+    rg.register_client(2)
+    rg.set_client_observer(
+        1,
+        Vec3(0.0, 0.0, 0.0),
+        interest_radius=Float32(50.0),
+        observer_fwd=Vec3(0.0, 0.0, 1.0),
+        cos_half_fov=Float32(0.5),
+        has_frustum=True,
+        max_bytes_budget=4096,
+    )
+    rg.set_client_acked_input_seq(1, 33)
+    rg.set_client_observer(
+        2,
+        Vec3(0.0, 0.0, 0.0),
+        interest_radius=Float32(50.0),
+        observer_fwd=Vec3(0.0, 0.0, -1.0),
+        cos_half_fov=Float32(0.5),
+        has_frustum=True,
+        max_bytes_budget=4096,
+    )
+    rg.set_client_acked_input_seq(2, 77)
+    assert_equal(rg.get_client_acked_input_seq(1), 33)
+    assert_equal(rg.get_client_acked_input_seq(2), 77)
+    # Entity 10 is directly in front of client 1 (+Z), Entity 20 is in front of client 2 (-Z)
+    rg.upsert_entity(10, Vec3(0.0, 0.0, 20.0))
+    rg.upsert_entity(20, Vec3(0.0, 0.0, -20.0))
+    var u_c1 = rg.collect_client_updates_for_client(1, tick=1)
+    var u_c2 = rg.collect_client_updates_for_client(2, tick=1)
+    assert_equal(len(u_c1[1]), 1)
+    assert_equal(u_c1[1][0].net_id, 10)
+    assert_equal(len(u_c2[1]), 1)
+    assert_equal(u_c2[1][0].net_id, 20)
+    var chunks_c1 = rg.build_client_snapshot_chunks_for_client(1, tick=2)
+    assert_true(len(chunks_c1) >= 0)
+
+    # ------------------------------------------------------------------
+    # 3. `#095`: Unified canonical .flsav v4 (+ legacy WSAV/WRAW/SPAY read compat),
+    #    multi-item InventoryComponent dialogue conditions & EFF_SET_QUEST_STATE -> QuestLogComponent
+    # ------------------------------------------------------------------
+    var raw_payload = List[UInt8](length=16, fill=UInt8(0x5A))
+    var v4_world = pack_canonical_flsav(FLSAV_KIND_WORLD, raw_payload, "canonical_world", 123, 1)
+    var dec_v4_w = unpack_canonical_flsav(v4_world^)
+    assert_false(dec_v4_w.from_legacy_tag)
+    assert_equal(dec_v4_w.kind, FLSAV_KIND_WORLD)
+    assert_equal(dec_v4_w.label, "canonical_world")
+    assert_equal(dec_v4_w.tick, 123)
+    assert_equal(len(dec_v4_w.payload), 16)
+
+    # SaveSlotStore canonical FLSAV_KIND_PAYLOAD round-trip
+    var store = SaveSlotStore("/tmp")
+    assert_true(store.save_payload_slot("v11e_payload_slot", raw_payload, "slot_lbl", 456))
+    var loaded_pay = store.load_payload_slot("v11e_payload_slot")
+    assert_equal(loaded_pay.kind, FLSAV_KIND_PAYLOAD)
+    assert_equal(loaded_pay.label, "slot_lbl")
+    assert_equal(loaded_pay.tick, 456)
+    assert_equal(len(loaded_pay.payload), 16)
+    assert_true(store.delete_slot("v11e_payload_slot"))
+
+    # Read-only legacy SPAY compatibility
+    var spay_w = BlobWriter()
+    spay_w.u32(fourcc("SPAY"))
+    for i in range(len(raw_payload)):
+        spay_w.u8(raw_payload[i])
+    var dec_spay = unpack_canonical_flsav(spay_w.data.copy())
+    assert_true(dec_spay.from_legacy_tag)
+    assert_equal(dec_spay.kind, FLSAV_KIND_PAYLOAD)
+    assert_equal(len(dec_spay.payload), 20)  # Full SPAY inner blob preserved for legacy reader
+
+    # Multi-item InventoryComponent dialogue conditions in _sys_gameplay_fixed + EFF_SET_QUEST_STATE -> QuestLogComponent
+    var gp_app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    gp_app.add_plugin(GameplayPlugin())
+    var dg = DialogueGraph("multi_item_gate")
+    var n0 = DialogueNode(0, "Guard", "Bring both the Key and the Seal.")
+    var ch = DialogueChoice("Hand over Key + Seal", -1)
+    ch.conditions.append(GameplayCondition.has_item(10, 1))
+    ch.conditions.append(GameplayCondition.has_item(20, 2))
+    ch.effects.append(GameplayEffect.set_quest_state("gate_quest", QUEST_COMPLETED))
+    n0.add_choice(ch^)
+    _ = dg.add_node(n0^)
+    ref gp_cat = gp_app.resources.get_ptr_mut[GameplayCatalogResource]().value()[unsafe_offset=0]
+    gp_cat.items.register(ItemDef(10, "Key", 99, 1, 1, Float32(0.1), -1))
+    gp_cat.items.register(ItemDef(20, "Seal", 99, 1, 1, Float32(0.1), -1))
+    gp_cat.add_dialogue(dg^)
+
+    var hero = gp_app.world.spawn()
+    var inv = InventoryComponent(16)
+    assert_equal(inv.add_item(gp_cat.items, 10, 1), 1)
+    assert_equal(inv.add_item(gp_cat.items, 20, 1), 1)  # Only 1 of item 20 -> still short!
+    _ = gp_app.world.insert(hero, inv^)
+    var qlog = QuestLogComponent()
+    qlog.set_quest_state("gate_quest", QUEST_ACTIVE)
+    _ = gp_app.world.insert(hero, qlog^)
+    var drc = DialogueRunnerComponent("multi_item_gate", 0)
+    drc.pending_choice_idx = 0
+    _ = gp_app.world.insert(hero, drc^)
+
+    gp_app.step_one_frame(Float32(1.0 / 60.0))
+    # Choice must be blocked because InventoryComponent only has 1x item 20 (needs 2)
+    assert_equal(
+        gp_app.world.get_ptr[QuestLogComponent](hero).value()[unsafe_offset=0].get_quest_state("gate_quest"),
+        QUEST_ACTIVE,
+    )
+    # Add second item 20 -> both COND_HAS_ITEM checks now pass simultaneously without held_item_id!
+    assert_equal(
+        gp_app.world.get_ptr_mut[InventoryComponent](hero).value()[unsafe_offset=0].add_item(
+            gp_app.resources.get_ptr[GameplayCatalogResource]().value()[unsafe_offset=0].items, 20, 1
+        ),
+        1,
+    )
+    gp_app.world.get_ptr_mut[DialogueRunnerComponent](hero).value()[unsafe_offset=0].pending_choice_idx = 0
+    gp_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(
+        gp_app.world.get_ptr[QuestLogComponent](hero).value()[unsafe_offset=0].get_quest_state("gate_quest"),
+        QUEST_COMPLETED,
+    )
+    gp_app.shutdown()
+
+    # NarrativeResource.choose_dialogue_option_into_quest_log routes quest state updates into QuestLogComponent
+    var nar_res_ql = NarrativeResource()
+    var nar_json = (
+        "{\"id\": \"sage\", \"start\": \"root\", \"nodes\": ["
+        "{\"id\": \"root\", \"speaker\": \"Sage\", \"text\": \"Proceed.\", \"choices\": ["
+        "{\"text\": \"Complete\", \"next\": \"done\", \"set_quest_id\": \"q_sage\", \"set_quest_state\": 2}"
+        "]}]}"
+    )
+    nar_res_ql.dialogues.append(NarDialogueGraph.from_json(nar_json))
+    assert_false(nar_res_ql.has_parse_errors())
+    var qlog_nar = QuestLogComponent()
+    qlog_nar.set_quest_state("q_sage", QUEST_ACTIVE)
+    var next_id = nar_res_ql.choose_dialogue_option_into_quest_log(0, "root", 0, qlog_nar)
+    assert_equal(next_id, "done")
+    assert_equal(qlog_nar.get_quest_state("q_sage"), QUEST_COMPLETED)
+
+    # ------------------------------------------------------------------
+    # 4. `#096`: Single canonical PhysicalCameraModel driving both CameraRig/Brain & AaaPhysicalCamera
+    # ------------------------------------------------------------------
+    var canon_lens = PhysicalCameraModel(
+        focal_length_mm=Float32(85.0),
+        fstop=Float32(1.8),
+        shutter_s=Float32(1.0 / 250.0),
+        iso=Float32(400.0),
+        focus_distance_m=Float32(3.5),
+        sensor_width_mm=Float32(36.0),
+        sensor_height_mm=Float32(24.0),
+        aperture_blades=8,
+    )
+    var aaa_proj = to_aaa_physical_camera(canon_lens, True)
+    assert_true(abs(aaa_proj.focal_length_mm - Float32(85.0)) < Float32(1.0e-3))
+    assert_true(abs(aaa_proj.aperture_fstop - Float32(1.8)) < Float32(1.0e-3))
+    assert_true(abs(aaa_proj.compute_ev100() - canon_lens.ev100()) < Float32(1.0e-3))
+    assert_equal(aaa_proj.diaphragm_blades, 8)
+    var roundtrip_lens = from_aaa_physical_camera(aaa_proj, Float32(36.0))
+    assert_true(abs(roundtrip_lens.focal_length_mm - Float32(85.0)) < Float32(1.0e-3))
+
+    var cam_v11 = EngineApp(AppConfig(headless=True, worker_threads=0))
+    cam_v11.add_plugin(TransformPlugin())
+    cam_v11.add_plugin(CameraPlugin())
+    var ce11 = cam_v11.world.spawn()
+    _ = cam_v11.world.insert(ce11, LocalTransform(Vec3(0.0, 1.5, -4.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = cam_v11.world.insert(ce11, GlobalTransform())
+    var vc11 = VirtualCameraComponent()
+    vc11.set_physical_lens(canon_lens)
+    _ = cam_v11.world.insert(ce11, vc11)
+    cam_v11.step_one_frame(Float32(1.0 / 60.0))
+    ref br11 = cam_v11.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
+    assert_true(abs(br11.aaa_camera.focal_length_mm - Float32(85.0)) < Float32(0.05))
+    assert_true(abs(br11.aaa_camera.aperture_fstop - Float32(1.8)) < Float32(0.05))
+    assert_true(abs(br11.aaa_camera.compute_ev100() - br11.brain.lens.ev100()) < Float32(0.05))
+    cam_v11.shutdown()
+
+    # ------------------------------------------------------------------
+    # 5. `#098`: RTL MarkBasePos / MarkLigPos / MarkMarkPos x_offset compensation
+    # ------------------------------------------------------------------
+    # MarkBasePos: base anchor=(400, 700), mark anchor=(100, 600), base advance=600
+    #   LTR: x_off[mark] = (400 - 100) - 600 = -300
+    #   RTL: x_off[mark] = (400 - 100)       = +300 (strips LTR `-x_adv[base]` for visual reversal!)
+    var mb_font = _v11e_make_gpos_mark_font(4, 10, 20, 400, 700, 100, 600, 0)
+    var mb_gids = List[Int]()
+    mb_gids.append(10); mb_gids.append(20)
+    var ltr_adv = List[Float32](); ltr_adv.append(Float32(600.0)); ltr_adv.append(Float32(0.0))
+    var ltr_x = List[Float32](length=2, fill=Float32(0.0))
+    var ltr_y = List[Float32](length=2, fill=Float32(0.0))
+    mb_font.apply_gpos(mb_gids, ltr_adv, ltr_x, ltr_y, "latn", "", rtl=False)
+    assert_true(abs(ltr_x[1] - Float32(-300.0)) < Float32(0.1))
+    assert_true(abs(ltr_y[1] - Float32(100.0)) < Float32(0.1))
+
+    var rtl_adv = List[Float32](); rtl_adv.append(Float32(600.0)); rtl_adv.append(Float32(0.0))
+    var rtl_x = List[Float32](length=2, fill=Float32(0.0))
+    var rtl_y = List[Float32](length=2, fill=Float32(0.0))
+    mb_font.apply_gpos(mb_gids, rtl_adv, rtl_x, rtl_y, "arab", "", rtl=True)
+    assert_true(abs(rtl_x[1] - Float32(300.0)) < Float32(0.1))
+    assert_true(abs(rtl_y[1] - Float32(100.0)) < Float32(0.1))
+
+    # LookupFlag RightToLeft (0x0001) also triggers RTL compensation on MarkLigPos (Type 5)
+    var ml_font = _v11e_make_gpos_mark_font(5, 30, 40, 500, 800, 150, 650, LOOKUP_FLAG_RIGHT_TO_LEFT)
+    var ml_gids = List[Int](); ml_gids.append(30); ml_gids.append(40)
+    var ml_adv = List[Float32](); ml_adv.append(Float32(900.0)); ml_adv.append(Float32(0.0))
+    var ml_x = List[Float32](length=2, fill=Float32(0.0))
+    var ml_y = List[Float32](length=2, fill=Float32(0.0))
+    ml_font.apply_gpos(ml_gids, ml_adv, ml_x, ml_y, "arab", "", rtl=False)
+    assert_true(abs(ml_x[1] - Float32(350.0)) < Float32(0.1))
+    assert_true(abs(ml_y[1] - Float32(150.0)) < Float32(0.1))
+
+    # MarkMarkPos (Type 6) RTL compensation when prev mark has non-zero advance
+    var mm_font = _v11e_make_gpos_mark_font(6, 50, 51, 200, 900, 80, 750, 0)
+    var mm_gids = List[Int](); mm_gids.append(50); mm_gids.append(51)
+    var mm_adv_ltr = List[Float32](); mm_adv_ltr.append(Float32(100.0)); mm_adv_ltr.append(Float32(0.0))
+    var mm_x_ltr = List[Float32](length=2, fill=Float32(0.0))
+    var mm_y_ltr = List[Float32](length=2, fill=Float32(0.0))
+    mm_font.apply_gpos(mm_gids, mm_adv_ltr, mm_x_ltr, mm_y_ltr, "latn", "", rtl=False)
+    assert_true(abs(mm_x_ltr[1] - Float32(20.0)) < Float32(0.1))
+    var mm_adv_rtl = List[Float32](); mm_adv_rtl.append(Float32(100.0)); mm_adv_rtl.append(Float32(0.0))
+    var mm_x_rtl = List[Float32](length=2, fill=Float32(0.0))
+    var mm_y_rtl = List[Float32](length=2, fill=Float32(0.0))
+    mm_font.apply_gpos(mm_gids, mm_adv_rtl, mm_x_rtl, mm_y_rtl, "arab", "", rtl=True)
+    assert_true(abs(mm_x_rtl[1] - Float32(120.0)) < Float32(0.1))
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -2312,4 +2749,6 @@ def main() raises:
     print("[PASS] Round 5 v9-F Cutover: UAX #29 Grapheme-Safe Breaking, SafeArea/VirtualKeyboard UiContext & Switch VID 0x057E")
     test_v10_e_live_cutover_netcode_security_and_quickwins()
     print("[PASS] Round 6 v10-E Cutover: Single-Path FLR2 POD, Frustum/Budget AOI, Spectator WS Flush, Shard Matchmaking, DTLS 1.2/SDP, Zero-Alloc RollbackDriver, Ed25519 Fail-Closed, CoopOpLog Component & Quick Wins")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v11_e_netcode_saves_camera_bidi_cutover()
+    print("[PASS] Round 7 v11-E Cutover: Mutual Ed25519 Noise_XX/IK, _RepGraphClient Frustum/Budget, Canonical .flsav v4 + Multi-Item Dialogue/QuestLog, Canonical PhysicalCameraModel->AaaPhysicalCamera & RTL GPOS Mark Compensation")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

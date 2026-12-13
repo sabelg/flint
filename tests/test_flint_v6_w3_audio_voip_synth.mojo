@@ -26,6 +26,7 @@ from std.math import abs, isfinite, sin, sqrt
 from std.sys import size_of
 from std.testing import assert_equal, assert_false, assert_true
 
+from flint.anim.facial import VoiceMorphStream
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr
 from flint.audio.acoustics import (
@@ -55,6 +56,7 @@ from flint.audio.biome_soundscape import (
 )
 from flint.audio.convolution import (
     CrossfadingConvolver,
+    CrossfadingFoaConvolver,
     FoaNupolaConvolver,
     NupolaConvolver,
     synthesize_multiband_foa_ir,
@@ -83,7 +85,10 @@ from flint.audio.opus import (
     cwrs_count,
     cwrs_decode,
     cwrs_encode,
+    decode_celt_rfc6716,
     decode_ogg_opus,
+    decode_opus_packet_toc,
+    encode_celt_rfc6716,
     encode_flopus_container,
     encode_ogg_opus,
     is_ogg_opus,
@@ -95,20 +100,26 @@ from flint.audio.plugin import (
     AudioSyncStateResource,
     BiomeAudioComponent,
     FoleyMaterialComponent,
+    SpeechQueueResource,
 )
 from flint.audio.server import (
     ACMD_REGISTER_FOLEY_ASSET,
+    AUDIO_BACKEND_AAUDIO,
+    AUDIO_FAR_REF_SAMPLE_RATE,
     AudioCmd,
     AudioServer,
     BUS_AMBIENCE,
     BUS_MASTER,
     BUS_MUSIC,
     BUS_SFX,
+    BUS_VOICE,
     CMD_ADD_PCM_STREAM,
     CyclesStemNode,
     DspEffectSlot,
+    MAX_VOICE_TAP_SLOTS,
     MixGraph,
     MixSnapshot,
+    resolve_platform_audio_backend_id,
 )
 from flint.audio.stream import (
     AudioStreamPool,
@@ -122,6 +133,7 @@ from flint.audio.stream import (
 from flint.audio.voip_plugin import VoipPlugin, VoipRuntimeResource, VoipTalkerComponent
 from flint.audio.vorbis import VorbisStreamCursor
 from flint.audio.wasm_worklet import (
+    DDSP_NOISE_BAND_CENTERS_HZ,
     WASM_BUS_MUSIC,
     WASM_BUS_SFX,
     WASM_TELEM_FLOATS,
@@ -142,6 +154,7 @@ from flint.cycles.script import run_program
 from flint.cycles.synth import CyclesEngine, SynthDef
 from flint.ml.diff_audio import (
     ModalMaterialRecipe,
+    _noise_band_center_hz,
     fit_modal_audio_cpu,
     synthesize_modal_ddsp_waveform,
 )
@@ -217,6 +230,8 @@ from flint.procedural.terrain_graph import (
 from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.platform.audio import load_wav
 from flint.platform.os import (
+    TARGET_OS_ANDROID,
+    TARGET_OS_IOS,
     close_fd,
     file_size,
     open_read,
@@ -1735,8 +1750,237 @@ def test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip() raises:
     print("  [PASS] Round 6 v10-E Cutover: True 3rd-Order HOA, FFT/SOFA HRIR, 40f WASM Foley, Cycles UGens/Redef, Wideband Encrypted Auto-Spawn VOIP & MagentaRT Lock")
 
 
+# ==============================================================================
+# Round 7 v11-E Cutover: Planar MixGraph, 24 kHz AEC Far-Ref, Unified DDSP Bands,
+#   CrossfadingFoaConvolver, 8-Slot Voice Tap -> VoiceMorphStream, SpeechQueue,
+#   AAudio + iOS AVAudioSession Interruption Recovery, RFC 6716 CELT & VOIP Auth ID
+# ==============================================================================
+
+def test_v11_e_audio_planar_voip_celt_voicetap_cutover() raises:
+    # 1. `#062`: Single shared 8-band DDSP noise center frequency array across wasm_worklet & diff_audio
+    var ddsp_ref = materialize[DDSP_NOISE_BAND_CENTERS_HZ]()
+    assert_equal(ddsp_ref[0], Float32(180.0))
+    assert_equal(ddsp_ref[7], Float32(11520.0))
+    for b in range(8):
+        assert_equal(_noise_band_center_hz(b), ddsp_ref[b])
+
+    # 2. `#059` + `#055` + `#032`: 24 kHz far-ref AEC rate, planar CompiledMixGraph render,
+    #    isolated biome_foa_scratch (no HOA double-count), AAudio backend & iOS interruption recovery
+    assert_equal(AUDIO_FAR_REF_SAMPLE_RATE, VOIP_WIDEBAND_SAMPLE_RATE)
+    assert_equal(MAX_VOICE_TAP_SLOTS, 8)
+    assert_equal(resolve_platform_audio_backend_id("aaudio:default"), AUDIO_BACKEND_AAUDIO)
+    assert_equal(resolve_platform_audio_backend_id("", TARGET_OS_ANDROID), AUDIO_BACKEND_AAUDIO)
+    assert_true(resolve_platform_audio_backend_id("", TARGET_OS_IOS) >= 0)
+
+    var srv = AudioServer(sample_rate=48000, quantum_frames=256)
+    assert_false(srv.is_audio_interrupted())
+    assert_true(srv.on_audio_interruption_began())
+    assert_true(srv.is_audio_interrupted())
+    assert_true(srv.on_audio_interruption_ended(True))
+    assert_false(srv.is_audio_interrupted())
+    assert_equal(srv.audio_interruption_recoveries(), 1)
+
+    var tone_a = List[Int16](capacity=2048)
+    var tone_b = List[Int16](capacity=2048)
+    for i in range(2048):
+        tone_a.append(Int16(Int(Float32(14000.0) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))))
+        tone_b.append(Int16(Int(Float32(14000.0) * sin(Float32(6.2831853 * 880.0) * Float32(i) / Float32(48000.0)))))
+    var aid_a = srv.register_pcm16_asset(tone_a, 1, 48000)
+    var aid_b = srv.register_pcm16_asset(tone_b, 1, 48000)
+    var h_a = srv.play_2d(aid_a, Float32(0.8), Float32(1.0), Float32(-0.3), BUS_VOICE, True)
+    var h_b = srv.play_2d(aid_b, Float32(0.8), Float32(1.0), Float32(0.3), BUS_VOICE, True)
+    assert_true(h_a.is_valid() and h_b.is_valid())
+
+    # `#051`: Bind 2 concurrent voices in the 8-slot lock-free SPSC voice tap pool
+    assert_true(srv.bind_voice_tap(101, h_a))
+    assert_true(srv.bind_voice_tap(202, h_b))
+
+    var out_lr = List[Float32](length=512, fill=Float32(0.0))
+    srv.render_offline_quantum(out_lr, 256)
+    assert_equal(srv.active_voice_tap_count(), 2)
+    var peak_out = Float32(0.0)
+    for i in range(len(out_lr)):
+        assert_true(isfinite(out_lr[i]))
+        var a = abs(out_lr[i])
+        if a > peak_out:
+            peak_out = a
+    assert_true(peak_out > Float32(0.01))
+
+    # 256 stereo frames at 48 kHz -> 128 mono far-reference samples at 24 kHz
+    assert_true(srv.far_end_reference_available() >= 120)
+    var far_dst = List[Int16](capacity=480)
+    var far_n = srv.read_far_end_reference(far_dst, 480)
+    assert_true(far_n >= 120 and far_n <= 136)
+
+    # Independent per-voice tap PCM streams for voice_id 101 and 202
+    var tap_a = List[Float32](capacity=512)
+    var tap_b = List[Float32](capacity=512)
+    var na = srv.tap_voice_pcm(101, tap_a, 512)
+    var nb = srv.tap_voice_pcm(202, tap_b, 512)
+    assert_equal(na, 256)
+    assert_equal(nb, 256)
+    var diff_ab = Float32(0.0)
+    for i in range(256):
+        diff_ab += abs(tap_a[i] - tap_b[i])
+    assert_true(diff_ab > Float32(1.0))  # Distinct 440 Hz vs 880 Hz streams
+    assert_true(srv.release_voice_tap(h_a))
+    srv.render_offline_quantum(out_lr, 256)
+    assert_equal(srv.active_voice_tap_count(), 1)
+
+    # `#059` HOA biome_foa_scratch isolation: biome + spatial emitter renders finite non-double-counted HOA
+    srv.set_hrir_binaural_mode(True, True)
+    _ = srv.set_biome_weather(BiomeWeatherState())
+    var hoa_lr = List[Float32](length=512, fill=Float32(0.0))
+    srv.render_offline_quantum(hoa_lr, 256)
+    for i in range(len(hoa_lr)):
+        assert_true(isfinite(hoa_lr[i]))
+        assert_true(abs(hoa_lr[i]) <= Float32(2.0))
+    srv.stop_all()
+
+    # 3. `#056`: Dual-slot equal-power CrossfadingFoaConvolver click-free IR transition
+    var xfoa = CrossfadingFoaConvolver(256)
+    var ac1 = MultiBandRoomAcoustics()
+    ac1.rt60_low = Float32(0.8); ac1.rt60_mid = Float32(0.6); ac1.rt60_high = Float32(0.4)
+    var ac2 = MultiBandRoomAcoustics()
+    ac2.rt60_low = Float32(1.6); ac2.rt60_mid = Float32(1.2); ac2.rt60_high = Float32(0.8)
+    var ir1 = synthesize_multiband_foa_ir(ac1, Float32(48000.0), 4096)
+    var ir2 = synthesize_multiband_foa_ir(ac2, Float32(48000.0), 4096)
+    xfoa.load_foa_ir(ir1[0], ir1[1], ir1[2], ir1[3])
+    var in_w = List[Float32](length=256, fill=Float32(0.0))
+    var in_y = List[Float32](length=256, fill=Float32(0.0))
+    var in_z = List[Float32](length=256, fill=Float32(0.0))
+    var in_x = List[Float32](length=256, fill=Float32(0.0))
+    for i in range(256):
+        in_w[i] = Float32(0.4) * sin(Float32(6.2831853 * 300.0) * Float32(i) / Float32(48000.0))
+        in_x[i] = in_w[i] * Float32(0.5)
+    var ow = List[Float32](length=256, fill=Float32(0.0))
+    var oy = List[Float32](length=256, fill=Float32(0.0))
+    var oz = List[Float32](length=256, fill=Float32(0.0))
+    var ox = List[Float32](length=256, fill=Float32(0.0))
+    xfoa.process_block(in_w, in_y, in_z, in_x, ow, oy, oz, ox)
+    assert_false(xfoa.xfade_active)
+    xfoa.load_foa_ir(ir2[0], ir2[1], ir2[2], ir2[3])
+    assert_true(xfoa.xfade_active)
+    xfoa.process_block(in_w, in_y, in_z, in_x, ow, oy, oz, ox)
+    assert_false(xfoa.xfade_active)  # Crossfade completed smoothly over 1 quantum
+    for i in range(256):
+        assert_true(isfinite(ow[i]) and isfinite(oy[i]) and isfinite(oz[i]) and isfinite(ox[i]))
+
+    # 4. `#035` + `#051`: AudioPlugin polls SpeechQueueResource live & pumps VoiceMorphStream.voice_id
+    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    app.add_plugin(TransformPlugin())
+    app.add_plugin(AudioPlugin(headless=True))
+    assert_true(app.resources.has[SpeechQueueResource]())
+    ref sq_res = app.resources.get_ptr_mut[SpeechQueueResource]().value()[unsafe_offset=0]
+    _ = sq_res.enqueue("hello flint", interrupt=True)
+    assert_equal(sq_res.pending_count(), 1)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(sq_res.is_speaking())
+    assert_true(sq_res.queue.active_audio_handle.is_valid())
+
+    # Spawn entity with VoiceMorphStream bound to voice_id 77 & pump PCM from AudioServer tap pool
+    var talk_e = app.world.spawn()
+    var vms = VoiceMorphStream()
+    vms.voice_id = 77
+    _ = app.world.insert(talk_e, vms^)
+    ref app_srv = app.resources.get_ptr_mut[AudioServer]().value()[unsafe_offset=0]
+    app_srv.stop_realtime_thread()
+    var v_aid = app_srv.register_pcm16_asset(tone_a, 1, 48000)
+    var v_h = app_srv.play_2d(v_aid, Float32(0.8), Float32(1.0), Float32(0.0), BUS_VOICE, True)
+    assert_true(app_srv.bind_voice_tap(77, v_h))
+    var dummy_mix = List[Float32](length=512, fill=Float32(0.0))
+    app_srv.render_offline_quantum(dummy_mix, 256)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    ref vm_after = app.world.get_ptr[VoiceMorphStream](talk_e).value()[unsafe_offset=0]
+    assert_true(len(vm_after.pcm_ring) >= 256)
+    app.shutdown()
+
+    # 5. `#058`: RFC 6716 Section 4.3 CELT 48 kHz encode/decode & TOC dispatch
+    var celt_in = List[Float32](capacity=480)
+    for i in range(480):
+        celt_in.append(Float32(0.55) * sin(Float32(6.2831853 * 660.0) * Float32(i) / Float32(48000.0)))
+    var celt_pkt = encode_celt_rfc6716(celt_in, channels=1, frame_samples=480, bitrate_bps=64000)
+    assert_true(len(celt_pkt) >= 16)
+    var toc = parse_opus_toc(celt_pkt[0])
+    assert_equal(toc.mode, OPUS_MODE_CELT)
+    var celt_dec = decode_celt_rfc6716(celt_pkt)
+    assert_true(celt_dec[0])
+    assert_equal(celt_dec[1], 48000)
+    assert_equal(celt_dec[2], 1)
+    assert_equal(len(celt_dec[3]), 480)
+    var celt_rms = Float32(0.0)
+    for i in range(480):
+        var cs = celt_dec[3][i]
+        assert_true(isfinite(cs))
+        celt_rms += cs * cs
+    assert_true(sqrt(celt_rms / Float32(480.0)) > Float32(0.05))
+    var odec_toc = OpusDecoder(48000, 1)
+    var toc_dec = decode_opus_packet_toc(odec_toc, celt_pkt, rfc6716_celt=True)
+    assert_true(toc_dec[0])
+    assert_equal(len(toc_dec[3]), 480)
+    # Silence frame round-trip
+    var sil_in = List[Float32](length=480, fill=Float32(0.0))
+    var sil_pkt = encode_celt_rfc6716(sil_in, channels=1, frame_samples=480, bitrate_bps=32000)
+    var sil_dec = decode_celt_rfc6716(sil_pkt)
+    assert_true(sil_dec[0])
+    assert_equal(len(sil_dec[3]), 480)
+
+    # 6. `#057`: Server-assigned `auth_talker_id` synced via Welcome into `VoipRuntimeResource.local_talker_id`
+    var vsim_id = VirtualNetSim(seed=0x11E57, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var srv_hub_id = NetHub[VirtualEndpoint](vsim_id.create_ipv4_peer(0, 9660), True)
+    var srv_ep_id = srv_hub_id.local_endpoint()
+    var cli1_hub = NetHub[VirtualEndpoint](vsim_id.create_ipv4_peer(1, 9661), False)
+    var cli2_hub = NetHub[VirtualEndpoint](vsim_id.create_ipv4_peer(2, 9662), False)
+    var c1_cid = cli1_hub.connect(srv_ep_id)
+    var c2_cid = cli2_hub.connect(srv_ep_id)
+    assert_true(cli1_hub.send_unreliable(c1_cid, List[UInt8](), vsim_id.now_ms()))
+    assert_true(cli2_hub.send_unreliable(c2_cid, List[UInt8](), vsim_id.now_ms()))
+
+    var srv_id_app = EngineApp(AppConfig(worker_threads=0))
+    srv_id_app.add_plugin(TransformPlugin())
+    srv_id_app.add_plugin(AudioPlugin(headless=True))
+    srv_id_app.add_plugin(VoipPlugin(local_talker_id=UInt32(1), loopback_mic=True))
+    srv_id_app.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    srv_id_app.add_plugin(NetPlugin())
+    srv_id_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(srv_hub_id^)
+
+    # Both clients intentionally boot with default local_talker_id=1
+    var cli1_app = EngineApp(AppConfig(worker_threads=0))
+    cli1_app.add_plugin(TransformPlugin())
+    cli1_app.add_plugin(AudioPlugin(headless=True))
+    cli1_app.add_plugin(VoipPlugin(local_talker_id=UInt32(1), loopback_mic=True))
+    cli1_app.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    cli1_app.add_plugin(NetPlugin())
+    cli1_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli1_hub^)
+
+    var cli2_app = EngineApp(AppConfig(worker_threads=0))
+    cli2_app.add_plugin(TransformPlugin())
+    cli2_app.add_plugin(AudioPlugin(headless=True))
+    cli2_app.add_plugin(VoipPlugin(local_talker_id=UInt32(1), loopback_mic=True))
+    cli2_app.insert_resource(NetConfigResource(NET_MODE_VIRTUAL))
+    cli2_app.add_plugin(NetPlugin())
+    cli2_app.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_virtual_hub(cli2_hub^)
+
+    for _ in range(8):
+        cli1_app.step_one_frame(Float32(0.02))
+        cli2_app.step_one_frame(Float32(0.02))
+        vsim_id.advance_ms(16.0)
+        srv_id_app.step_one_frame(Float32(0.02))
+        vsim_id.advance_ms(16.0)
+    var id1 = cli1_app.resources.get_ptr[VoipRuntimeResource]().value()[unsafe_offset=0].local_talker_id
+    var id2 = cli2_app.resources.get_ptr[VoipRuntimeResource]().value()[unsafe_offset=0].local_talker_id
+    assert_true(id1 != UInt32(0) and id2 != UInt32(0))
+    assert_true(id1 != id2)  # Distinct server-assigned talker IDs eliminate AEAD per-talker salt collision!
+    cli1_app.shutdown()
+    cli2_app.shutdown()
+    srv_id_app.shutdown()
+    _ = vsim_id.now_ms()
+
+    print("  [PASS] Round 7 v11-E Cutover: Planar MixGraph, 24 kHz AEC Far-Ref, Unified DDSP Bands, CrossfadingFoaConvolver, 8-Slot VoiceTap->VoiceMorphStream, SpeechQueue, AAudio/iOS Interruption, RFC 6716 CELT & Server-Assigned VOIP Talker ID")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9 Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -1746,4 +1990,5 @@ def main() raises:
     test_round4_v8_audio_opus_cycles_cutover()
     test_round5_v9f_audio_wasm_cad_terrain_cutover()
     test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 + ROUND 5 v9-F + ROUND 6 v10-E CUTOVERS PASSED!")
+    test_v11_e_audio_planar_voip_celt_voicetap_cutover()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 + ROUND 5 v9-F + ROUND 6 v10-E + ROUND 7 v11-E CUTOVERS PASSED!")

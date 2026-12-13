@@ -26,9 +26,11 @@ from flint.app.engine_app import (
     Resource,
     Resources,
     STAGE_LAST,
+    STAGE_PRE_UPDATE,
     STAGE_SHUTDOWN,
     STAGE_STARTUP,
 )
+from flint.anim.facial import VoiceMorphStream
 from flint.assets.asset_ref import AssetRef
 from flint.assets.flpk_v3 import ASSET_KIND_AUDIO
 from flint.assets.json import JsonDocument
@@ -59,8 +61,14 @@ from flint.audio.server import (
     AUX_REVERB_ZONES,
     AudioServer,
     BUS_SFX,
+    BUS_VOICE,
     MAX_VEHICLE_AUDIO_SLOTS,
     SoundHandle,
+)
+from flint.platform.speech import (
+    FV_DEFAULT,
+    SPEECH_PRIO_NORMAL,
+    SpeechQueue,
 )
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
@@ -1668,6 +1676,103 @@ def _sys_audio_sync(
     if design_opt:
         design_opt.value()[unsafe_offset=0].bank.update(server, dt)
 
+    # 8. Poll accessibility `SpeechQueueResource` live: clear finished `AudioServer` clips & flush `FormantTTS` (`#035`)
+    var speech_opt = resources.get_ptr_mut[SpeechQueueResource]()
+    if speech_opt:
+        ref sq = speech_opt.value()[unsafe_offset=0]
+        if sq.queue.speaking and sq.queue.active_audio_handle.is_valid():
+            if not server.is_playing(sq.queue.active_audio_handle):
+                sq.queue.mark_finished()
+                sq.queue.active_audio_handle = SoundHandle()
+        if sq.queue.pending_count() > 0:
+            _ = sq.queue.flush_to_audio_server(
+                server,
+                allow_atspi2=sq.allow_atspi2,
+                volume=sq.volume,
+                bus_id=sq.bus_id,
+            )
+
+
+struct SpeechQueueResource(Resource, Movable):
+    """ECS `Resource` wrapping `SpeechQueue`, polled live by `AudioPlugin` onto `BUS_VOICE` (`#035`)."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.audio.SpeechQueueResource")
+
+    var queue: SpeechQueue
+    var allow_atspi2: Bool
+    var volume: Float32
+    var bus_id: Int
+
+    def __init__(
+        out self,
+        prefer_atspi2: Bool = False,
+        allow_atspi2: Bool = False,
+        volume: Float32 = Float32(0.9),
+        bus_id: Int = BUS_VOICE,
+    ):
+        self.queue = SpeechQueue(prefer_atspi2=prefer_atspi2)
+        self.allow_atspi2 = allow_atspi2
+        self.volume = volume
+        self.bus_id = bus_id
+
+    def enqueue(
+        mut self,
+        text: String,
+        priority: Int = SPEECH_PRIO_NORMAL,
+        interrupt: Bool = False,
+        voice_id: Int = FV_DEFAULT,
+        rate_wpm: Int = 180,
+    ) -> Int:
+        return self.queue.enqueue(text, priority, interrupt, voice_id, rate_wpm)
+
+    def interrupt_all(mut self) -> Int:
+        return self.queue.interrupt_all()
+
+    def is_speaking(self) -> Bool:
+        return self.queue.is_speaking()
+
+    def pending_count(self) -> Int:
+        return self.queue.pending_count()
+
+
+def _sys_audio_voice_tap_pump(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Pumps per-voice PCM from `AudioServer`'s 8-slot lock-free SPSC ring pool into each
+    `VoiceMorphStream` keyed by `VoiceMorphStream.voice_id` before `FacialPlugin` runs (`#051`)."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var srv_opt = resources.get_ptr[AudioServer]()
+    if not srv_opt:
+        return
+    ref server = srv_opt.value()[unsafe_offset=0]
+    var mask = world.bit_for[VoiceMorphStream]()
+    var ents = world.query_entities(mask)
+    if len(ents) == 0:
+        return
+    var pcm_buf = List[Float32](capacity=1024)
+    for i in range(len(ents)):
+        var e = ents[i]
+        var vm_opt = world.get_ptr_mut[VoiceMorphStream](e)
+        if not vm_opt:
+            continue
+        ref vm = vm_opt.value()[unsafe_offset=0]
+        var vid = vm.voice_id
+        if vid < 0:
+            var em_opt = world.get_ptr[AudioEmitterComponent](e)
+            if em_opt and em_opt.value()[unsafe_offset=0].handle.is_valid():
+                var h = em_opt.value()[unsafe_offset=0].handle
+                vid = Int(h.slot)
+                vm.voice_id = vid
+                _ = server.bind_voice_tap(vid, h)
+        if vid >= 0:
+            var got = server.tap_voice_pcm(vid, pcm_buf, 1024)
+            if got > 0:
+                vm.push_pcm(pcm_buf)
+
 
 def _sys_audio_shutdown(
     _world_ptr: Pointer[World, MutAnyOrigin],
@@ -1733,6 +1838,8 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[AudioSyncStateResource](AudioSyncStateResource(eff_headless))
         if not app.resources.has[AudioDesignResource]():
             app.insert_resource[AudioDesignResource](AudioDesignResource())
+        if not app.resources.has[SpeechQueueResource]():
+            app.insert_resource[SpeechQueueResource](SpeechQueueResource())
         var sync_opt = app.resources.get_ptr_mut[AudioSyncStateResource]()
         if sync_opt:
             sync_opt.value()[unsafe_offset=0].occlusion_every_n = self.occlusion_every_n_frames
@@ -1747,6 +1854,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_prt = app.world.bit_for[AcousticPortalComponent]()
         var b_bio = app.world.bit_for[BiomeAudioComponent]()
         var b_veh = app.world.bit_for[VehicleComponent]()
+        var b_vm = app.world.bit_for[VoiceMorphStream]()
 
         if not _has_audio_system(app, STAGE_STARTUP, "flint.audio.startup"):
             _ = app.add_system(
@@ -1754,6 +1862,18 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 "flint.audio.startup",
                 _sys_audio_startup,
                 exclusive=True,
+            )
+        if not _has_audio_system(app, STAGE_PRE_UPDATE, "flint.audio.voice_tap_pump"):
+            var tap_r_reads = List[UInt64]()
+            tap_r_reads.append(AudioServer.RESOURCE_ID)
+            _ = app.add_system(
+                STAGE_PRE_UPDATE,
+                "flint.audio.voice_tap_pump",
+                _sys_audio_voice_tap_pump,
+                reads=b_emt,
+                writes=b_vm,
+                exclusive=False,
+                res_reads=tap_r_reads,
             )
         if not _has_audio_system(app, STAGE_LAST, "flint.audio.sync"):
             var aud_r_reads = List[UInt64]()
@@ -1765,6 +1885,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             aud_r_writes.append(AudioServer.RESOURCE_ID)
             aud_r_writes.append(AudioSyncStateResource.RESOURCE_ID)
             aud_r_writes.append(AudioDesignResource.RESOURCE_ID)
+            aud_r_writes.append(SpeechQueueResource.RESOURCE_ID)
             aud_r_writes.append(AssetServer.RESOURCE_ID)
             _ = app.add_system(
                 STAGE_LAST,

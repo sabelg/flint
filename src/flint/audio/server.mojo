@@ -40,17 +40,24 @@ from flint.platform.os import (
     TARGET_OS_LINUX,
     TARGET_OS_WINDOWS,
     TARGET_OS_MACOS,
+    TARGET_OS_ANDROID,
+    TARGET_OS_IOS,
     current_target_os,
 )
 from flint.platform.pulse import PulseClient
 from flint.platform.win32_audio import Win32WasapiSink, enumerate_wasapi_output_devices
 from flint.platform.macos_audio import MacOsAudioUnitSink, enumerate_coreaudio_output_devices
 from flint.platform.audio import (
+    AAudioBackend,
+    AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
+    AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
     WavClip,
     alsa_open_pcm,
     alsa_write_interleaved,
     alsa_close_pcm,
+    configure_ios_audio_session,
     decode_wav,
+    set_audio_session_active,
     _alsa_configure_fd,
 )
 from flint.platform.dsp import (
@@ -90,7 +97,7 @@ from flint.audio.biome_soundscape import (
 )
 from flint.audio.convolution import (
     CrossfadingConvolver,
-    FoaNupolaConvolver,
+    CrossfadingFoaConvolver,
     PrebakedConvolutionIr,
     PrebakedFoaNupolaIr,
     PrebakedNupolaIr,
@@ -233,6 +240,8 @@ comptime MAX_SNAP_FX_TARGETS: Int = 16
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 comptime MAX_BUS_FX_SLOTS: Int = 6
 comptime MAX_BUS_SENDS: Int = 4
+comptime MAX_VOICE_TAP_SLOTS: Int = 8
+comptime AUDIO_FAR_REF_SAMPLE_RATE: Int = 24000  # Matches VOIP_WIDEBAND_SAMPLE_RATE (24 kHz AEC)
 comptime LIVE_PCM_RING_FRAMES: Int = 16384
 comptime LIVE_PCM_RING_MASK: Int = LIVE_PCM_RING_FRAMES - 1
 
@@ -252,20 +261,25 @@ comptime AUDIO_BACKEND_ALSA: Int = 2
 comptime AUDIO_BACKEND_HEADLESS: Int = 3
 comptime AUDIO_BACKEND_COREAUDIO: Int = 4
 comptime AUDIO_BACKEND_WASAPI: Int = 5
+comptime AUDIO_BACKEND_AAUDIO: Int = 6
 
 
 def default_platform_audio_backend() -> String:
-    """Returns the native audio output stack selected for the active `CompilationTarget`."""
-    comptime if CompilationTarget.is_macos():
+    """Returns the native audio output stack selected for the active `CompilationTarget` / OS."""
+    var os_id = current_target_os()
+    if os_id == TARGET_OS_ANDROID:
+        return "aaudio"
+    if os_id == TARGET_OS_IOS or os_id == TARGET_OS_MACOS:
         return "coreaudio"
-    elif CompilationTarget.is_linux():
-        return "pulse_alsa"
-    else:
+    if os_id == TARGET_OS_WINDOWS:
         return "wasapi"
+    return "pulse_alsa"
 
 
 def resolve_platform_audio_backend_id(preferred_device: String, target_os: Int = -1) -> Int:
     """Resolves the target `AUDIO_BACKEND_*` ID from `preferred_device` prefix or OS default."""
+    if preferred_device.startswith("aaudio:"):
+        return AUDIO_BACKEND_AAUDIO
     if preferred_device.startswith("wasapi:"):
         return AUDIO_BACKEND_WASAPI
     if preferred_device.startswith("coreaudio:"):
@@ -275,9 +289,11 @@ def resolve_platform_audio_backend_id(preferred_device: String, target_os: Int =
     if preferred_device.startswith("pulse:"):
         return AUDIO_BACKEND_PULSE
     var os_id = target_os if target_os > 0 else current_target_os()
+    if os_id == TARGET_OS_ANDROID:
+        return AUDIO_BACKEND_AAUDIO
     if os_id == TARGET_OS_WINDOWS:
         return AUDIO_BACKEND_WASAPI
-    if os_id == TARGET_OS_MACOS:
+    if os_id == TARGET_OS_MACOS or os_id == TARGET_OS_IOS:
         return AUDIO_BACKEND_COREAUDIO
     return AUDIO_BACKEND_PULSE
 comptime RECONNECT_BACKOFF_MIN_MS: Int = 100
@@ -1835,9 +1851,9 @@ struct AudioBus(Copyable, Movable):
     # Per-quantum RMS energy (used by sidechain followers & UI meters)
     var last_rms_db: Float32
     var last_peak: Float32
-    # Pre-allocated stereo mix buffer (MAX_QUANTUM_FRAMES * 2) + 1-quantum feedback send carry
-    var buf_lr: List[Float32]
-    var feedback_lr: List[Float32]
+    # Planar 1-quantum feedback send carry (`MAX_QUANTUM_FRAMES` per channel)
+    var feedback_l: List[Float32]
+    var feedback_r: List[Float32]
     var has_feedback: Bool
 
     def __init__(out self, id: Int, name: String, parent_bus: Int = BUS_MASTER, sample_rate: Float32 = 48000.0):
@@ -1875,8 +1891,8 @@ struct AudioBus(Copyable, Movable):
         self.sends = List[MixSend](capacity=MAX_BUS_SENDS)
         self.last_rms_db = -100.0
         self.last_peak = 0.0
-        self.buf_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
-        self.feedback_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
+        self.feedback_l = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
+        self.feedback_r = List[Float32](length=MAX_QUANTUM_FRAMES, fill=0.0)
         self.has_feedback = False
 
     def set_eq_db(mut self, low_db: Float32, mid_db: Float32, high_db: Float32):
@@ -2050,6 +2066,61 @@ struct CyclesStemNode(Movable):
                         remapped.clip_ids[ci] = new_cid
                 self.engine_a.bank.folders.append(remapped^)
         self._sync_bank_and_defs_a_to_b()
+
+    def mix_into_bus_planar(
+        mut self,
+        mut dst_l: List[Float32],
+        mut dst_r: List[Float32],
+        dst_off: Int,
+        frames: Int,
+    ):
+        """Renders this `CyclesStemNode` directly into planar `CompiledMixGraph` `(dst_l, dst_r)`."""
+        if not self.active or frames <= 0:
+            return
+        if self.has_pending_transition and not self.crossfading:
+            var cur_cyc = self.engine_a.now().to_float()
+            if cur_cyc >= Float64(self.transition_start_cycle):
+                self.engine_b.base_cycle = self.engine_a.now()
+                self.engine_b.frames_since = 0
+                self.crossfading = True
+                self.has_pending_transition = False
+                self.crossfade_frames_done = 0
+
+        self.engine_a.render_into(frames, self.scratch_a)
+        if not self.crossfading:
+            var g = self.gain
+            for f in range(frames):
+                dst_l[dst_off + f] += self.scratch_a[f * 2] * g
+                dst_r[dst_off + f] += self.scratch_a[f * 2 + 1] * g
+            return
+
+        self.engine_b.render_into(frames, self.scratch_b)
+        var total = max(1, self.crossfade_frames_total)
+        var g = self.gain
+        for f in range(frames):
+            var t = min(Float32(1.0), Float32(self.crossfade_frames_done) / Float32(total))
+            var angle = t * (DSP_PI * Float32(0.5))
+            var wa = cos(angle) * g
+            var wb = sin(angle) * g
+            dst_l[dst_off + f] += self.scratch_a[f * 2] * wa + self.scratch_b[f * 2] * wb
+            dst_r[dst_off + f] += self.scratch_a[f * 2 + 1] * wa + self.scratch_b[f * 2 + 1] * wb
+            if self.crossfade_frames_done < total:
+                self.crossfade_frames_done += 1
+
+        if self.crossfade_frames_done >= total:
+            swap(self.engine_a.program, self.engine_b.program)
+            swap(self.engine_a.voices, self.engine_b.voices)
+            swap(self.engine_a.orbits, self.engine_b.orbits)
+            swap(self.engine_a.ks_pool, self.engine_b.ks_pool)
+            swap(self.engine_a.ugen_delay_pool, self.engine_b.ugen_delay_pool)
+            self.engine_a.base_cycle = self.engine_b.base_cycle
+            self.engine_a.frames_since = self.engine_b.frames_since
+            self.engine_a.cps = self.engine_b.cps
+            self.engine_a.cps_frac = self.engine_b.cps_frac
+            for i in range(len(self.engine_b.synthdefs)):
+                _ = self.engine_a.register_synthdef(self.engine_b.synthdefs[i].copy())
+            self.engine_b.voices.clear()
+            self.crossfading = False
 
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
         if not self.active or frames <= 0:
@@ -2384,16 +2455,15 @@ struct CompiledMixGraph(Copyable, Movable):
         return b * MAX_QUANTUM_FRAMES
 
     @always_inline
-    def deinterleave_bus(mut self, bus_id: Int, buf_lr: List[Float32], n_frames: Int):
+    def clear_bus(mut self, bus_id: Int, n_frames: Int):
         var off = self.bus_offset(bus_id)
         for f in range(n_frames):
-            self.bus_planar_l[off + f] = buf_lr[f * 2]
-            self.bus_planar_r[off + f] = buf_lr[f * 2 + 1]
+            self.bus_planar_l[off + f] = Float32(0.0)
+            self.bus_planar_r[off + f] = Float32(0.0)
 
     @always_inline
-    def interleave_bus_and_meter(
-        self, bus_id: Int, mut buf_lr: List[Float32], n_frames: Int
-    ) -> Tuple[Float32, Float32]:
+    def meter_bus_planar(self, bus_id: Int, n_frames: Int) -> Tuple[Float32, Float32]:
+        """Pure-planar SIMD4 `(sum_sq, peak)` bus meter (zero interleaving roundtrips)."""
         var off = self.bus_offset(bus_id)
         var sum_sq_v = SIMD[DType.float32, 4](0.0)
         var peak_v = SIMD[DType.float32, 4](0.0)
@@ -2412,10 +2482,6 @@ struct CompiledMixGraph(Copyable, Movable):
                 self.bus_planar_r[off + f + 2],
                 self.bus_planar_r[off + f + 3],
             )
-            buf_lr[(f + 0) * 2] = xl[0]; buf_lr[(f + 0) * 2 + 1] = xr[0]
-            buf_lr[(f + 1) * 2] = xl[1]; buf_lr[(f + 1) * 2 + 1] = xr[1]
-            buf_lr[(f + 2) * 2] = xl[2]; buf_lr[(f + 2) * 2 + 1] = xr[2]
-            buf_lr[(f + 3) * 2] = xl[3]; buf_lr[(f + 3) * 2 + 1] = xr[3]
             sum_sq_v += SIMD[DType.float32, 4](0.5) * (xl * xl + xr * xr)
             peak_v = max(peak_v, max(abs(xl), abs(xr)))
             f += 4
@@ -2424,8 +2490,6 @@ struct CompiledMixGraph(Copyable, Movable):
         while f < n_frames:
             var xl = self.bus_planar_l[off + f]
             var xr = self.bus_planar_r[off + f]
-            buf_lr[f * 2] = xl
-            buf_lr[f * 2 + 1] = xr
             sum_sq += Float32(0.5) * (xl * xl + xr * xr)
             peak = max(peak, max(abs(xl), abs(xr)))
             f += 1
@@ -2433,8 +2497,7 @@ struct CompiledMixGraph(Copyable, Movable):
 
 
 @always_inline
-def _simd4_planar_gain_ramp_and_meter_at(
-    mut buf_lr: List[Float32],
+def _simd4_planar_gain_ramp_inplace_and_meter(
     mut planar_l: List[Float32],
     mut planar_r: List[Float32],
     offset: Int,
@@ -2442,9 +2505,8 @@ def _simd4_planar_gain_ramp_and_meter_at(
     g_start: Float32,
     g_end: Float32,
 ) -> Tuple[Float32, Float32]:
-    """Deinterleaves `buf_lr` into per-bus planar `(planar_l[offset..], planar_r[offset..])`,
-    applies per-sample SIMD4 linear gain slew `[g_start -> g_end]`, writes back to `buf_lr`,
-    and computes `(sum_sq, peak)` in a single vectorized pass (zero heap allocations)."""
+    """Pure-planar SIMD4 linear gain slew `[g_start -> g_end]` + `(sum_sq, peak)` meter in-place
+    directly on `CompiledMixGraph.(bus_planar_l, bus_planar_r)` (zero interleave/deinterleave)."""
     var inv_n = Float32(1.0) / Float32(max(1, n_frames))
     var dg = (g_end - g_start) * inv_n
     var sum_sq_v = SIMD[DType.float32, 4](0.0)
@@ -2452,11 +2514,12 @@ def _simd4_planar_gain_ramp_and_meter_at(
     var f = 0
     var n_vec = n_frames & ~3
     while f < n_vec:
+        var o = offset + f
         var xl = SIMD[DType.float32, 4](
-            buf_lr[(f + 0) * 2], buf_lr[(f + 1) * 2], buf_lr[(f + 2) * 2], buf_lr[(f + 3) * 2]
+            planar_l[o + 0], planar_l[o + 1], planar_l[o + 2], planar_l[o + 3]
         )
         var xr = SIMD[DType.float32, 4](
-            buf_lr[(f + 0) * 2 + 1], buf_lr[(f + 1) * 2 + 1], buf_lr[(f + 2) * 2 + 1], buf_lr[(f + 3) * 2 + 1]
+            planar_r[o + 0], planar_r[o + 1], planar_r[o + 2], planar_r[o + 3]
         )
         var gv = SIMD[DType.float32, 4](
             g_start + dg * Float32(f),
@@ -2466,86 +2529,19 @@ def _simd4_planar_gain_ramp_and_meter_at(
         )
         xl *= gv
         xr *= gv
-        var o = offset + f
         planar_l[o + 0] = xl[0]; planar_l[o + 1] = xl[1]; planar_l[o + 2] = xl[2]; planar_l[o + 3] = xl[3]
         planar_r[o + 0] = xr[0]; planar_r[o + 1] = xr[1]; planar_r[o + 2] = xr[2]; planar_r[o + 3] = xr[3]
-        buf_lr[(f + 0) * 2] = xl[0]; buf_lr[(f + 0) * 2 + 1] = xr[0]
-        buf_lr[(f + 1) * 2] = xl[1]; buf_lr[(f + 1) * 2 + 1] = xr[1]
-        buf_lr[(f + 2) * 2] = xl[2]; buf_lr[(f + 2) * 2 + 1] = xr[2]
-        buf_lr[(f + 3) * 2] = xl[3]; buf_lr[(f + 3) * 2 + 1] = xr[3]
         sum_sq_v += SIMD[DType.float32, 4](0.5) * (xl * xl + xr * xr)
-        var pk4 = max(abs(xl), abs(xr))
-        peak_v = max(peak_v, pk4)
+        peak_v = max(peak_v, max(abs(xl), abs(xr)))
         f += 4
     var sum_sq = sum_sq_v.reduce_add()
     var peak = max(max(peak_v[0], peak_v[1]), max(peak_v[2], peak_v[3]))
     while f < n_frames:
         var gf = g_start + dg * Float32(f)
-        var xl = buf_lr[f * 2] * gf
-        var xr = buf_lr[f * 2 + 1] * gf
+        var xl = planar_l[offset + f] * gf
+        var xr = planar_r[offset + f] * gf
         planar_l[offset + f] = xl
         planar_r[offset + f] = xr
-        buf_lr[f * 2] = xl
-        buf_lr[f * 2 + 1] = xr
-        sum_sq += Float32(0.5) * (xl * xl + xr * xr)
-        peak = max(peak, max(abs(xl), abs(xr)))
-        f += 1
-    return (sum_sq, peak)
-
-
-@always_inline
-def _simd4_planar_gain_ramp_and_meter(
-    mut buf_lr: List[Float32],
-    mut planar_l: List[Float32],
-    mut planar_r: List[Float32],
-    n_frames: Int,
-    g_start: Float32,
-    g_end: Float32,
-) -> Tuple[Float32, Float32]:
-    """Deinterleaves `buf_lr` into planar `(planar_l, planar_r)`, applies per-sample SIMD4
-    linear gain slew `[g_start -> g_end]`, writes back to `buf_lr`, and computes `(sum_sq, peak)`
-    in a single vectorized pass (zero heap allocations)."""
-    var inv_n = Float32(1.0) / Float32(max(1, n_frames))
-    var dg = (g_end - g_start) * inv_n
-    var sum_sq_v = SIMD[DType.float32, 4](0.0)
-    var peak_v = SIMD[DType.float32, 4](0.0)
-    var f = 0
-    var n_vec = n_frames & ~3
-    while f < n_vec:
-        var xl = SIMD[DType.float32, 4](
-            buf_lr[(f + 0) * 2], buf_lr[(f + 1) * 2], buf_lr[(f + 2) * 2], buf_lr[(f + 3) * 2]
-        )
-        var xr = SIMD[DType.float32, 4](
-            buf_lr[(f + 0) * 2 + 1], buf_lr[(f + 1) * 2 + 1], buf_lr[(f + 2) * 2 + 1], buf_lr[(f + 3) * 2 + 1]
-        )
-        var gv = SIMD[DType.float32, 4](
-            g_start + dg * Float32(f),
-            g_start + dg * Float32(f + 1),
-            g_start + dg * Float32(f + 2),
-            g_start + dg * Float32(f + 3),
-        )
-        xl *= gv
-        xr *= gv
-        planar_l[f + 0] = xl[0]; planar_l[f + 1] = xl[1]; planar_l[f + 2] = xl[2]; planar_l[f + 3] = xl[3]
-        planar_r[f + 0] = xr[0]; planar_r[f + 1] = xr[1]; planar_r[f + 2] = xr[2]; planar_r[f + 3] = xr[3]
-        buf_lr[(f + 0) * 2] = xl[0]; buf_lr[(f + 0) * 2 + 1] = xr[0]
-        buf_lr[(f + 1) * 2] = xl[1]; buf_lr[(f + 1) * 2 + 1] = xr[1]
-        buf_lr[(f + 2) * 2] = xl[2]; buf_lr[(f + 2) * 2 + 1] = xr[2]
-        buf_lr[(f + 3) * 2] = xl[3]; buf_lr[(f + 3) * 2 + 1] = xr[3]
-        sum_sq_v += SIMD[DType.float32, 4](0.5) * (xl * xl + xr * xr)
-        var pk4 = max(abs(xl), abs(xr))
-        peak_v = max(peak_v, pk4)
-        f += 4
-    var sum_sq = sum_sq_v.reduce_add()
-    var peak = max(max(peak_v[0], peak_v[1]), max(peak_v[2], peak_v[3]))
-    while f < n_frames:
-        var gf = g_start + dg * Float32(f)
-        var xl = buf_lr[f * 2] * gf
-        var xr = buf_lr[f * 2 + 1] * gf
-        planar_l[f] = xl
-        planar_r[f] = xr
-        buf_lr[f * 2] = xl
-        buf_lr[f * 2 + 1] = xr
         sum_sq += Float32(0.5) * (xl * xl + xr * xr)
         peak = max(peak, max(abs(xl), abs(xr)))
         f += 1
@@ -2581,9 +2577,12 @@ struct AudioRtEngine(Movable):
     var far_ref_ring_addr: Int
     var far_ref_phase: Float64
     var far_ref_scratch: List[Float32]
-    var voice_tap_ring_addr: Int
-    var voice_tap_emitter_slot: Int
-    var voice_tap_generation: UInt32
+    var voice_tap_ring_addrs: Array[Int, MAX_VOICE_TAP_SLOTS]
+    var voice_tap_emitter_slots: Array[Int, MAX_VOICE_TAP_SLOTS]
+    var voice_tap_generations: Array[UInt32, MAX_VOICE_TAP_SLOTS]
+    var voice_tap_voice_ids: Array[Int, MAX_VOICE_TAP_SLOTS]
+    var voice_tap_rr: Int
+    var scratch_interleaved_lr: List[Float32]
     var reverb_zones: List[StereoReverbFDN]
     var aux_gains: Array[Float32, AUX_REVERB_ZONES]
     var reverb_target_fb: Array[Float32, AUX_REVERB_ZONES]
@@ -2619,9 +2618,10 @@ struct AudioRtEngine(Movable):
     var hrir_decoder: HrirBinauralDecoder
     var use_hrir_binaural: Bool
     var use_hoa_mode: Bool
-    var foa_convolver: FoaNupolaConvolver
+    var foa_convolver: CrossfadingFoaConvolver
     var foa_convolver_enabled: Bool
     var foa_convolver_wet: Float32
+    var biome_foa_scratch: FoaBus
     var foa_in_w: List[Float32]
     var foa_in_y: List[Float32]
     var foa_in_z: List[Float32]
@@ -2716,6 +2716,9 @@ struct AudioRtEngine(Movable):
     var pulse: PulseClient
     var wasapi_sink: Win32WasapiSink
     var coreaudio_sink: MacOsAudioUnitSink
+    var aaudio_sink: AAudioBackend
+    var ios_session_interrupted: Bool
+    var ios_interruption_recoveries: Int
     var alsa_fd: Int
     var alsa_period_frames: Int
     var alsa_pending_frames: Int
@@ -2746,6 +2749,7 @@ struct AudioRtEngine(Movable):
     var staged_pulse: PulseClient
     var staged_wasapi_sink: Win32WasapiSink
     var staged_coreaudio_sink: MacOsAudioUnitSink
+    var staged_aaudio_sink: AAudioBackend
     var staged_alsa_fd: Int
     var staged_alsa_period_frames: Int
 
@@ -2795,12 +2799,17 @@ struct AudioRtEngine(Movable):
         self.topo_stack_bus = List[Int](capacity=MAX_AUDIO_BUSES * 2)
         self.topo_stack_phase = List[Int](capacity=MAX_AUDIO_BUSES * 2)
         self.bus_order_pos = List[Int](length=MAX_AUDIO_BUSES, fill=0)
-        self.far_ref_ring_addr = live_pcm_ring_alloc(16000)
+        self.far_ref_ring_addr = live_pcm_ring_alloc(AUDIO_FAR_REF_SAMPLE_RATE)
         self.far_ref_phase = 0.0
         self.far_ref_scratch = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
-        self.voice_tap_ring_addr = live_pcm_ring_alloc(self.sample_rate)
-        self.voice_tap_emitter_slot = -1
-        self.voice_tap_generation = 0
+        self.voice_tap_ring_addrs = Array[Int, MAX_VOICE_TAP_SLOTS](fill=0)
+        for ti in range(MAX_VOICE_TAP_SLOTS):
+            self.voice_tap_ring_addrs[ti] = live_pcm_ring_alloc(self.sample_rate)
+        self.voice_tap_emitter_slots = Array[Int, MAX_VOICE_TAP_SLOTS](fill=-1)
+        self.voice_tap_generations = Array[UInt32, MAX_VOICE_TAP_SLOTS](fill=UInt32(0))
+        self.voice_tap_voice_ids = Array[Int, MAX_VOICE_TAP_SLOTS](fill=-1)
+        self.voice_tap_rr = 0
+        self.scratch_interleaved_lr = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=Float32(0.0))
         self.reverb_zones = List[StereoReverbFDN](capacity=AUX_REVERB_ZONES)
         self.reverb_zones.append(StereoReverbFDN(0.58, 0.48))
         self.reverb_zones.append(StereoReverbFDN(0.84, 0.28))
@@ -2852,9 +2861,10 @@ struct AudioRtEngine(Movable):
         self.hrir_decoder = HrirBinauralDecoder(self.sr_f)
         self.use_hrir_binaural = True
         self.use_hoa_mode = False
-        self.foa_convolver = FoaNupolaConvolver(self.quantum_frames)
+        self.foa_convolver = CrossfadingFoaConvolver(self.quantum_frames, Float32(0.25), self.quantum_frames)
         self.foa_convolver_enabled = False
         self.foa_convolver_wet = Float32(0.25)
+        self.biome_foa_scratch = FoaBus(MAX_QUANTUM_FRAMES)
         self.foa_in_w = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
         self.foa_in_y = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
         self.foa_in_z = List[Float32](length=MAX_QUANTUM_FRAMES, fill=Float32(0.0))
@@ -2957,6 +2967,9 @@ struct AudioRtEngine(Movable):
         self.pulse = PulseClient()
         self.wasapi_sink = Win32WasapiSink()
         self.coreaudio_sink = MacOsAudioUnitSink()
+        self.aaudio_sink = AAudioBackend()
+        self.ios_session_interrupted = False
+        self.ios_interruption_recoveries = 0
         self.alsa_fd = -1
         self.alsa_period_frames = self.quantum_frames
         self.alsa_pending_frames = 0
@@ -2986,6 +2999,7 @@ struct AudioRtEngine(Movable):
         self.staged_pulse = PulseClient()
         self.staged_wasapi_sink = Win32WasapiSink()
         self.staged_coreaudio_sink = MacOsAudioUnitSink()
+        self.staged_aaudio_sink = AAudioBackend()
         self.staged_alsa_fd = -1
         self.staged_alsa_period_frames = self.quantum_frames
 
@@ -4021,8 +4035,41 @@ struct AudioRtEngine(Movable):
                 if isfinite(cmd.p0):
                     self.portal_openness_local = max(Float32(0.0), min(Float32(1.0), cmd.p0))
             elif k == ACMD_SET_VOICE_TAP:
-                self.voice_tap_emitter_slot = Int(cmd.slot)
-                self.voice_tap_generation = cmd.generation
+                var eslot = Int(cmd.slot)
+                var egen = cmd.generation
+                var vid = Int(cmd.asset_id)
+                var clear_slot = (cmd.flags & UInt32(1)) != 0 or eslot < 0
+                if clear_slot:
+                    for ti in range(MAX_VOICE_TAP_SLOTS):
+                        if (
+                            (eslot >= 0 and self.voice_tap_emitter_slots[ti] == eslot and (egen == 0 or self.voice_tap_generations[ti] == egen))
+                            or (vid >= 0 and self.voice_tap_voice_ids[ti] == vid)
+                            or (eslot < 0 and vid < 0)
+                        ):
+                            self.voice_tap_emitter_slots[ti] = -1
+                            self.voice_tap_generations[ti] = UInt32(0)
+                            self.voice_tap_voice_ids[ti] = -1
+                else:
+                    var chosen = -1
+                    for ti in range(MAX_VOICE_TAP_SLOTS):
+                        if (
+                            (self.voice_tap_emitter_slots[ti] == eslot and self.voice_tap_generations[ti] == egen)
+                            or (vid >= 0 and self.voice_tap_voice_ids[ti] == vid)
+                        ):
+                            chosen = ti
+                            break
+                    if chosen < 0:
+                        for ti in range(MAX_VOICE_TAP_SLOTS):
+                            var cur_es = self.voice_tap_emitter_slots[ti]
+                            if cur_es < 0 or cur_es >= MAX_LOGICAL_EMITTERS or not self.emitters[cur_es].active:
+                                chosen = ti
+                                break
+                    if chosen < 0:
+                        chosen = self.voice_tap_rr
+                        self.voice_tap_rr = (self.voice_tap_rr + 1) % MAX_VOICE_TAP_SLOTS
+                    self.voice_tap_emitter_slots[chosen] = eslot
+                    self.voice_tap_generations[chosen] = egen
+                    self.voice_tap_voice_ids[chosen] = vid if vid >= 0 else eslot
             elif k == ACMD_SYNC_CYCLES_PHASE:
                 var sid = Int(cmd.slot)
                 var tgt_cyc = Float64(cmd.p0) if isfinite(cmd.p0) else Float64(0.0)
@@ -4157,9 +4204,10 @@ struct AudioRtEngine(Movable):
         if self.far_ref_ring_addr != 0:
             live_pcm_ring_free(self.far_ref_ring_addr)
             self.far_ref_ring_addr = 0
-        if self.voice_tap_ring_addr != 0:
-            live_pcm_ring_free(self.voice_tap_ring_addr)
-            self.voice_tap_ring_addr = 0
+        for ti in range(MAX_VOICE_TAP_SLOTS):
+            if self.voice_tap_ring_addrs[ti] != 0:
+                live_pcm_ring_free(self.voice_tap_ring_addrs[ti])
+                self.voice_tap_ring_addrs[ti] = 0
 
     @staticmethod
     @always_inline
@@ -4674,15 +4722,18 @@ struct AudioRtEngine(Movable):
         self._virtualize_voices(n_frames)
 
         var n_buses = len(self.buses)
+        var cg_idx = self.active_compiled_graph
         for b in range(n_buses):
+            var b_off = self.compiled_graphs[cg_idx].bus_offset(b)
             if self.buses[b].has_feedback:
-                for i in range(n_frames * 2):
-                    self.buses[b].buf_lr[i] = self.buses[b].feedback_lr[i]
-                    self.buses[b].feedback_lr[i] = 0.0
+                for f in range(n_frames):
+                    self.compiled_graphs[cg_idx].bus_planar_l[b_off + f] = self.buses[b].feedback_l[f]
+                    self.compiled_graphs[cg_idx].bus_planar_r[b_off + f] = self.buses[b].feedback_r[f]
+                    self.buses[b].feedback_l[f] = Float32(0.0)
+                    self.buses[b].feedback_r[f] = Float32(0.0)
                 self.buses[b].has_feedback = False
             else:
-                for i in range(n_frames * 2):
-                    self.buses[b].buf_lr[i] = 0.0
+                self.compiled_graphs[cg_idx].clear_bus(b, n_frames)
         for z in range(AUX_REVERB_ZONES):
             var z_off = z * MAX_QUANTUM_FRAMES
             for f in range(n_frames):
@@ -4703,7 +4754,7 @@ struct AudioRtEngine(Movable):
                     var tail_bus = max(
                         0, min(n_buses - 1, self.voices[v].steal_tail_bus_id)
                     )
-                    ref tail_buf = self.buses[tail_bus].buf_lr
+                    var tail_off = self.compiled_graphs[cg_idx].bus_offset(tail_bus)
                     for f in range(n_frames):
                         var xp = self.voices[v].steal_xfade_pos
                         if xp >= STEAL_XFADE_SAMPLES:
@@ -4712,10 +4763,10 @@ struct AudioRtEngine(Movable):
                         var fade = Float32(1.0) - (
                             Float32(xp) + Float32(0.5)
                         ) / Float32(STEAL_XFADE_SAMPLES)
-                        tail_buf[f * 2] += (
+                        self.compiled_graphs[cg_idx].bus_planar_l[tail_off + f] += (
                             self.voices[v].steal_tail_l[xp] * fade
                         )
-                        tail_buf[f * 2 + 1] += (
+                        self.compiled_graphs[cg_idx].bus_planar_r[tail_off + f] += (
                             self.voices[v].steal_tail_r[xp] * fade
                         )
                         self.voices[v].steal_xfade_pos = xp + 1
@@ -4847,6 +4898,16 @@ struct AudioRtEngine(Movable):
             var pos = em.virtual_frame_pos
             var rev_z3_off = 3 * MAX_QUANTUM_FRAMES
             var total_f = Float64(asset.total_frames)
+            var bus_poff_v = self.compiled_graphs[cg_idx].bus_offset(bus_idx)
+            var matched_tap_ring = 0
+            for ti in range(MAX_VOICE_TAP_SLOTS):
+                if (
+                    self.voice_tap_ring_addrs[ti] != 0
+                    and self.voice_tap_emitter_slots[ti] == es
+                    and (self.voice_tap_generations[ti] == UInt32(0) or em.generation == self.voice_tap_generations[ti])
+                ):
+                    matched_tap_ring = self.voice_tap_ring_addrs[ti]
+                    break
 
             for f in range(n_frames):
                 var out_l = Float32(0.0)
@@ -4985,10 +5046,11 @@ struct AudioRtEngine(Movable):
                                 + out_r * w_new
                             )
                         else:
-                            self.buses[tail_bus].buf_lr[f * 2] += (
+                            var t_off = self.compiled_graphs[cg_idx].bus_offset(tail_bus)
+                            self.compiled_graphs[cg_idx].bus_planar_l[t_off + f] += (
                                 self.voices[v].steal_tail_l[xp] * w_old
                             )
-                            self.buses[tail_bus].buf_lr[f * 2 + 1] += (
+                            self.compiled_graphs[cg_idx].bus_planar_r[t_off + f] += (
                                 self.voices[v].steal_tail_r[xp] * w_old
                             )
                             out_l *= w_new
@@ -4997,14 +5059,10 @@ struct AudioRtEngine(Movable):
                     else:
                         self.voices[v].steal_xfade_active = False
 
-                self.buses[bus_idx].buf_lr[f * 2] += out_l
-                self.buses[bus_idx].buf_lr[f * 2 + 1] += out_r
-                if (
-                    self.voice_tap_ring_addr != 0
-                    and self.voices[v].emitter_slot == self.voice_tap_emitter_slot
-                    and (self.voice_tap_generation == 0 or em.generation == self.voice_tap_generation)
-                ):
-                    _ = live_pcm_push_sample(self.voice_tap_ring_addr, (out_l + out_r) * Float32(0.5))
+                self.compiled_graphs[cg_idx].bus_planar_l[bus_poff_v + f] += out_l
+                self.compiled_graphs[cg_idx].bus_planar_r[bus_poff_v + f] += out_r
+                if matched_tap_ring != 0:
+                    _ = live_pcm_push_sample(matched_tap_ring, (out_l + out_r) * Float32(0.5))
 
                 gl += d_gl
                 gr += d_gr
@@ -5032,10 +5090,22 @@ struct AudioRtEngine(Movable):
 
         for si in range(len(self.cycles_stem)):
             var sb = max(0, min(n_buses - 1, self.cycles_stem[si].bus_id))
-            self.cycles_stem[si].mix_into_bus(self.buses[sb].buf_lr, n_frames)
+            var sb_off = self.compiled_graphs[cg_idx].bus_offset(sb)
+            self.cycles_stem[si].mix_into_bus_planar(
+                self.compiled_graphs[cg_idx].bus_planar_l,
+                self.compiled_graphs[cg_idx].bus_planar_r,
+                sb_off,
+                n_frames,
+            )
         for pi in range(len(self.pcm_streams)):
             var pb = max(0, min(n_buses - 1, self.pcm_stream_bus[pi]))
-            self.pcm_streams[pi].mix_into(self.buses[pb].buf_lr, n_frames, self.pcm_stream_gain[pi])
+            var pb_off = self.compiled_graphs[cg_idx].bus_offset(pb)
+            for i in range(n_frames * 2):
+                self.scratch_interleaved_lr[i] = Float32(0.0)
+            self.pcm_streams[pi].mix_into(self.scratch_interleaved_lr, n_frames, self.pcm_stream_gain[pi])
+            for f in range(n_frames):
+                self.compiled_graphs[cg_idx].bus_planar_l[pb_off + f] += self.scratch_interleaved_lr[f * 2]
+                self.compiled_graphs[cg_idx].bus_planar_r[pb_off + f] += self.scratch_interleaved_lr[f * 2 + 1]
 
         # Mix zero-WAV SIMD8 Modal Foley into BUS_SFX with per-voice Woodworth ITD + BVH8 occlusion LPF + FOA wet send
         var active_foley_imp = self.foley_bank.active_impact_count()
@@ -5043,6 +5113,7 @@ struct AudioRtEngine(Movable):
         var total_active_foley = active_foley_imp + active_foley_cont
         if total_active_foley > 0:
             var fb = max(0, min(n_buses - 1, self.foley_bus_id))
+            var fb_off = self.compiled_graphs[cg_idx].bus_offset(fb)
             var fz = max(0, min(AUX_REVERB_ZONES - 1, self.foley_reverb_zone))
             var fz_off = fz * MAX_QUANTUM_FRAMES
             var frev = max(Float32(0.0), min(Float32(1.0), self.foley_reverb_send))
@@ -5110,8 +5181,8 @@ struct AudioRtEngine(Movable):
                     else:
                         fl = soft_clip_tanh(ms * f_gl)
                         fr = soft_clip_tanh(ms * f_gr)
-                    self.buses[fb].buf_lr[f * 2] += fl
-                    self.buses[fb].buf_lr[f * 2 + 1] += fr
+                    self.compiled_graphs[cg_idx].bus_planar_l[fb_off + f] += fl
+                    self.compiled_graphs[cg_idx].bus_planar_r[fb_off + f] += fr
                     if frev > Float32(1.0e-4):
                         self.aux_send_l[fz_off + f] += fl * frev
                         self.aux_send_r[fz_off + f] += fr * frev
@@ -5184,8 +5255,8 @@ struct AudioRtEngine(Movable):
                     else:
                         fl = soft_clip_tanh(ms * f_gl)
                         fr = soft_clip_tanh(ms * f_gr)
-                    self.buses[fb].buf_lr[f * 2] += fl
-                    self.buses[fb].buf_lr[f * 2 + 1] += fr
+                    self.compiled_graphs[cg_idx].bus_planar_l[fb_off + f] += fl
+                    self.compiled_graphs[cg_idx].bus_planar_r[fb_off + f] += fr
                     if frev > Float32(1.0e-4):
                         self.aux_send_l[fz_off + f] += fl * frev
                         self.aux_send_r[fz_off + f] += fr * frev
@@ -5207,18 +5278,22 @@ struct AudioRtEngine(Movable):
         var foa_dry_has_signal = self.biome_enabled or any_vehicle
         if foa_dry_has_signal:
             if self.biome_enabled:
+                # Isolate biome_gen in a dedicated FOA scratch buffer so emitters/foley already in foa_bus
+                # are NEVER double-counted when copying 1st-order biome channels into hoa_bus[0..3] (`#059`).
+                self.biome_foa_scratch.clear_frames(n_frames)
                 self.biome_gen.render_foa_frames(
-                    self.biome_weather, self.foa_bus, n_frames, self.biome_gain
+                    self.biome_weather, self.biome_foa_scratch, n_frames, self.biome_gain
                 )
-                if self.use_hoa_mode:
-                    # Copy world-space 1st-order biome field into HOA channels 0..3 BEFORE single HoaRotator pass
-                    for f in range(n_frames):
-                        var fr = self.foa_bus.get_frame(f)
+                for f in range(n_frames):
+                    var fr = self.biome_foa_scratch.get_frame(f)
+                    self.foa_bus.add_frame(f, fr)
+                    if self.use_hoa_mode:
                         var hb = f * HOA_CHANNELS
                         self.hoa_bus.samples[hb + 0] += fr[0]
                         self.hoa_bus.samples[hb + 1] += fr[1]
                         self.hoa_bus.samples[hb + 2] += fr[2]
                         self.hoa_bus.samples[hb + 3] += fr[3]
+                if self.use_hoa_mode:
                     hoa_has_signal = True
             if any_vehicle:
                 for vi in range(MAX_VEHICLE_AUDIO_SLOTS):
@@ -5275,14 +5350,20 @@ struct AudioRtEngine(Movable):
                         self.hoa_bus.samples[hb + 3] += self.foa_wet_x[f] * fw
                 if hoa_has_signal or foa_dry_has_signal or self.foa_convolver_enabled:
                     var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
+                    var amb_off = self.compiled_graphs[cg_idx].bus_offset(amb_bus)
+                    for i in range(n_frames * 2):
+                        self.scratch_interleaved_lr[i] = Float32(0.0)
                     if self.foa_binaural and self.use_hrir_binaural:
                         self.hrir_decoder.decode_hoa_binaural_frames(
-                            self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                            self.hoa_bus, self.scratch_interleaved_lr, n_frames, additive=True
                         )
                     else:
                         self.hoa_decoder.decode_dualband_stereo_frames(
-                            self.hoa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                            self.hoa_bus, self.scratch_interleaved_lr, n_frames, additive=True
                         )
+                    for f in range(n_frames):
+                        self.compiled_graphs[cg_idx].bus_planar_l[amb_off + f] += self.scratch_interleaved_lr[f * 2]
+                        self.compiled_graphs[cg_idx].bus_planar_r[amb_off + f] += self.scratch_interleaved_lr[f * 2 + 1]
             else:
                 # 1st-order FOA path: single head-orientation rotation
                 var rot = FoaRotator.from_basis(
@@ -5317,18 +5398,24 @@ struct AudioRtEngine(Movable):
                             self.foa_bus.set_frame(f, wet_v)
                 if foa_dry_has_signal or self.foa_convolver_enabled:
                     var amb_bus = min(n_buses - 1, BUS_AMBIENCE)
+                    var amb_off = self.compiled_graphs[cg_idx].bus_offset(amb_bus)
+                    for i in range(n_frames * 2):
+                        self.scratch_interleaved_lr[i] = Float32(0.0)
                     if self.foa_binaural and self.use_hrir_binaural:
                         self.hrir_decoder.decode_foa_binaural_frames(
-                            self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                            self.foa_bus, self.scratch_interleaved_lr, n_frames, additive=True
                         )
                     elif self.foa_binaural:
                         self.foa_decoder.decode_binaural_frames(
-                            self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                            self.foa_bus, self.scratch_interleaved_lr, n_frames, additive=True
                         )
                     else:
                         self.foa_decoder.decode_stereo_frames(
-                            self.foa_bus, self.buses[amb_bus].buf_lr, n_frames, additive=True
+                            self.foa_bus, self.scratch_interleaved_lr, n_frames, additive=True
                         )
+                    for f in range(n_frames):
+                        self.compiled_graphs[cg_idx].bus_planar_l[amb_off + f] += self.scratch_interleaved_lr[f * 2]
+                        self.compiled_graphs[cg_idx].bus_planar_r[amb_off + f] += self.scratch_interleaved_lr[f * 2 + 1]
 
         # Advance equal-power MixSnapshot bus transition (cos/sin curve)
         if self.snap_active:
@@ -5364,25 +5451,41 @@ struct AudioRtEngine(Movable):
                 self.snap_fx_count = 0
 
         var eq_active_eps = Float32(1.0e-5)
+        var pl_base = Int(self.compiled_graphs[cg_idx].bus_planar_l.unsafe_ptr())
+        var pr_base = Int(self.compiled_graphs[cg_idx].bus_planar_r.unsafe_ptr())
         for po_i in range(len(self.post_order)):
             var b = self.post_order[po_i]
-            # Pre-fader bus-to-bus MixGraph sends (SIMD4 vectorized; feedback cycles carry to next quantum)
+            var bus_poff = self.compiled_graphs[cg_idx].bus_offset(b)
+            # Pre-fader bus-to-bus MixGraph sends (pure-planar SIMD4; feedback cycles carry to next quantum)
             for si in range(len(self.buses[b].sends)):
                 var snd = self.buses[b].sends[si]
                 if snd.pre_fader and snd.gain > Float32(1.0e-5) and snd.target_bus >= 0 and snd.target_bus < n_buses and snd.target_bus != b:
                     var dst_pos = self.bus_order_pos[snd.target_bus] if snd.target_bus < len(self.bus_order_pos) else -1
                     if dst_pos > po_i:
+                        var dst_poff = self.compiled_graphs[cg_idx].bus_offset(snd.target_bus)
                         _simd4_mix_add_scaled_ptr(
-                            Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
-                            Int(self.buses[b].buf_lr.unsafe_ptr()),
-                            n_frames * 2,
+                            pl_base + dst_poff * 4,
+                            pl_base + bus_poff * 4,
+                            n_frames,
+                            snd.gain,
+                        )
+                        _simd4_mix_add_scaled_ptr(
+                            pr_base + dst_poff * 4,
+                            pr_base + bus_poff * 4,
+                            n_frames,
                             snd.gain,
                         )
                     else:
                         _simd4_mix_add_scaled_ptr(
-                            Int(self.buses[snd.target_bus].feedback_lr.unsafe_ptr()),
-                            Int(self.buses[b].buf_lr.unsafe_ptr()),
-                            n_frames * 2,
+                            Int(self.buses[snd.target_bus].feedback_l.unsafe_ptr()),
+                            pl_base + bus_poff * 4,
+                            n_frames,
+                            snd.gain,
+                        )
+                        _simd4_mix_add_scaled_ptr(
+                            Int(self.buses[snd.target_bus].feedback_r.unsafe_ptr()),
+                            pr_base + bus_poff * 4,
+                            n_frames,
                             snd.gain,
                         )
                         self.buses[snd.target_bus].has_feedback = True
@@ -5409,16 +5512,18 @@ struct AudioRtEngine(Movable):
                         var sl = self.aux_send_l[z_off + f]
                         var sr = self.aux_send_r[z_off + f]
                         var wet = self.reverb_zones[z].process_send(sl, sr)
-                        self.buses[BUS_MASTER].buf_lr[f * 2] += wet[0] * zg
-                        self.buses[BUS_MASTER].buf_lr[f * 2 + 1] += wet[1] * zg
+                        self.compiled_graphs[cg_idx].bus_planar_l[bus_poff + f] += wet[0] * zg
+                        self.compiled_graphs[cg_idx].bus_planar_r[bus_poff + f] += wet[1] * zg
                 if self.convolver_enabled and self.convolver.has_ir():
                     var cz = max(0, min(AUX_REVERB_ZONES - 1, self.convolver_zone))
                     var cz_off = cz * MAX_QUANTUM_FRAMES
-                    self.convolver.process_wet_frames_additive(
+                    self.convolver.process_wet_frames_additive_planar(
                         self.aux_send_l,
                         self.aux_send_r,
                         cz_off,
-                        self.buses[BUS_MASTER].buf_lr,
+                        self.compiled_graphs[cg_idx].bus_planar_l,
+                        self.compiled_graphs[cg_idx].bus_planar_r,
+                        bus_poff,
                         n_frames,
                         Float32(1.0),
                     )
@@ -5458,13 +5563,9 @@ struct AudioRtEngine(Movable):
             if b < len(self.prev_bus_gains):
                 self.prev_bus_gains[b] = bus_gain
 
-            var cg_idx = self.active_compiled_graph
-            var bus_poff = self.compiled_graphs[cg_idx].bus_offset(b)
-            var planar_ready = False
             if not use_eq and not self.buses[b].comp_enabled and sc_id < 0:
-                # Per-bus planar SIMD4 vectorized gain-slew ramp + meter in one pass
-                var pm = _simd4_planar_gain_ramp_and_meter_at(
-                    self.buses[b].buf_lr,
+                # Pure-planar SIMD4 vectorized gain-slew ramp + meter in-place (zero interleave roundtrip)
+                var pm = _simd4_planar_gain_ramp_inplace_and_meter(
                     self.compiled_graphs[cg_idx].bus_planar_l,
                     self.compiled_graphs[cg_idx].bus_planar_r,
                     bus_poff,
@@ -5474,13 +5575,12 @@ struct AudioRtEngine(Movable):
                 )
                 sum_sq = pm[0]
                 peak_b = pm[1]
-                planar_ready = True
             else:
                 var dg_slew = (bus_gain - g_start) * inv_frames
                 for f in range(n_frames):
                     var g_cur = g_start + dg_slew * Float32(f)
-                    var xl = self.buses[b].buf_lr[f * 2] * g_cur
-                    var xr = self.buses[b].buf_lr[f * 2 + 1] * g_cur
+                    var xl = self.compiled_graphs[cg_idx].bus_planar_l[bus_poff + f] * g_cur
+                    var xr = self.compiled_graphs[cg_idx].bus_planar_r[bus_poff + f] * g_cur
 
                     if use_eq:
                         _ = self.buses[b].svf_low_l.process(xl)
@@ -5547,8 +5647,8 @@ struct AudioRtEngine(Movable):
                         xl *= self.buses[b].duck_env
                         xr *= self.buses[b].duck_env
 
-                    self.buses[b].buf_lr[f * 2] = xl
-                    self.buses[b].buf_lr[f * 2 + 1] = xr
+                    self.compiled_graphs[cg_idx].bus_planar_l[bus_poff + f] = xl
+                    self.compiled_graphs[cg_idx].bus_planar_r[bus_poff + f] = xr
 
                     var sq = Float32(0.5) * (xl * xl + xr * xr)
                     sum_sq += sq
@@ -5556,10 +5656,8 @@ struct AudioRtEngine(Movable):
                     if pk > peak_b:
                         peak_b = pk
 
-            # Execute modular DspEffectSlot insert rack on per-bus planar buffers (SIMD4 vectorized)
+            # Execute modular DspEffectSlot insert rack directly on planar CompiledMixGraph banks (zero roundtrips!)
             if len(self.buses[b].effect_slots) > 0:
-                if not planar_ready:
-                    self.compiled_graphs[cg_idx].deinterleave_bus(b, self.buses[b].buf_lr, n_frames)
                 for fx_i in range(len(self.buses[b].effect_slots)):
                     if self.buses[b].effect_slots[fx_i].enabled:
                         self.buses[b].effect_slots[fx_i].process_block_planar(
@@ -5569,9 +5667,7 @@ struct AudioRtEngine(Movable):
                             n_frames,
                             self.sr_f,
                         )
-                var post_m = self.compiled_graphs[cg_idx].interleave_bus_and_meter(
-                    b, self.buses[b].buf_lr, n_frames
-                )
+                var post_m = self.compiled_graphs[cg_idx].meter_bus_planar(b, n_frames)
                 sum_sq = post_m[0]
                 peak_b = post_m[1]
 
@@ -5583,23 +5679,36 @@ struct AudioRtEngine(Movable):
             )
             self.buses[b].last_peak = peak_b
 
-            # Post-fader bus-to-bus MixGraph sends (SIMD4 vectorized; feedback cycles carry to next quantum)
+            # Post-fader bus-to-bus MixGraph sends (pure-planar SIMD4; feedback cycles carry to next quantum)
             for si in range(len(self.buses[b].sends)):
                 var snd = self.buses[b].sends[si]
                 if not snd.pre_fader and snd.gain > Float32(1.0e-5) and snd.target_bus >= 0 and snd.target_bus < n_buses and snd.target_bus != b:
                     var dst_pos = self.bus_order_pos[snd.target_bus] if snd.target_bus < len(self.bus_order_pos) else -1
                     if dst_pos > po_i:
+                        var dst_poff = self.compiled_graphs[cg_idx].bus_offset(snd.target_bus)
                         _simd4_mix_add_scaled_ptr(
-                            Int(self.buses[snd.target_bus].buf_lr.unsafe_ptr()),
-                            Int(self.buses[b].buf_lr.unsafe_ptr()),
-                            n_frames * 2,
+                            pl_base + dst_poff * 4,
+                            pl_base + bus_poff * 4,
+                            n_frames,
+                            snd.gain,
+                        )
+                        _simd4_mix_add_scaled_ptr(
+                            pr_base + dst_poff * 4,
+                            pr_base + bus_poff * 4,
+                            n_frames,
                             snd.gain,
                         )
                     else:
                         _simd4_mix_add_scaled_ptr(
-                            Int(self.buses[snd.target_bus].feedback_lr.unsafe_ptr()),
-                            Int(self.buses[b].buf_lr.unsafe_ptr()),
-                            n_frames * 2,
+                            Int(self.buses[snd.target_bus].feedback_l.unsafe_ptr()),
+                            pl_base + bus_poff * 4,
+                            n_frames,
+                            snd.gain,
+                        )
+                        _simd4_mix_add_scaled_ptr(
+                            Int(self.buses[snd.target_bus].feedback_r.unsafe_ptr()),
+                            pr_base + bus_poff * 4,
+                            n_frames,
                             snd.gain,
                         )
                         self.buses[snd.target_bus].has_feedback = True
@@ -5611,21 +5720,29 @@ struct AudioRtEngine(Movable):
                         var z_off = z * MAX_QUANTUM_FRAMES
                         for f in range(n_frames):
                             self.aux_send_l[z_off + f] += (
-                                self.buses[b].buf_lr[f * 2] * s_gain
+                                self.compiled_graphs[cg_idx].bus_planar_l[bus_poff + f] * s_gain
                             )
                             self.aux_send_r[z_off + f] += (
-                                self.buses[b].buf_lr[f * 2 + 1] * s_gain
+                                self.compiled_graphs[cg_idx].bus_planar_r[bus_poff + f] * s_gain
                             )
 
                 var parent = self.buses[b].parent_bus
                 if parent >= 0 and parent < n_buses:
+                    var p_off = self.compiled_graphs[cg_idx].bus_offset(parent)
                     _simd4_mix_add_scaled_ptr(
-                        Int(self.buses[parent].buf_lr.unsafe_ptr()),
-                        Int(self.buses[b].buf_lr.unsafe_ptr()),
-                        n_frames * 2,
+                        pl_base + p_off * 4,
+                        pl_base + bus_poff * 4,
+                        n_frames,
+                        Float32(1.0),
+                    )
+                    _simd4_mix_add_scaled_ptr(
+                        pr_base + p_off * 4,
+                        pr_base + bus_poff * 4,
+                        n_frames,
                         Float32(1.0),
                     )
 
+        var master_off = self.compiled_graphs[cg_idx].bus_offset(BUS_MASTER)
         var dc_r = Float32(0.9995)
         var sub_sq = Float32(0.0)
         var mid_sq = Float32(0.0)
@@ -5633,8 +5750,8 @@ struct AudioRtEngine(Movable):
         var master_sq = Float32(0.0)
         var master_pk = Float32(0.0)
         for f in range(n_frames):
-            var ml = self.buses[BUS_MASTER].buf_lr[f * 2]
-            var mr = self.buses[BUS_MASTER].buf_lr[f * 2 + 1]
+            var ml = self.compiled_graphs[cg_idx].bus_planar_l[master_off + f]
+            var mr = self.compiled_graphs[cg_idx].bus_planar_r[master_off + f]
 
             if isnan(ml) or isinf(ml):
                 ml = 0.0
@@ -5677,9 +5794,9 @@ struct AudioRtEngine(Movable):
             if pk > master_pk:
                 master_pk = pk
 
-        # Tap final mixed stereo output (downmixed & resampled to 16 kHz mono) into lock-free AEC far-end ring
+        # Tap final mixed stereo output (downmixed & resampled to 24 kHz mono matching VOIP_WIDEBAND_SAMPLE_RATE)
         if self.far_ref_ring_addr != 0 and n_frames > 0:
-            var step = Float64(self.sample_rate) / Float64(16000.0)
+            var step = Float64(self.sample_rate) / Float64(AUDIO_FAR_REF_SAMPLE_RATE)
             var ref_n = 0
             var ph = self.far_ref_phase
             while ph < Float64(n_frames) and ref_n < len(self.far_ref_scratch):
@@ -5816,6 +5933,8 @@ struct AudioRtEngine(Movable):
             self.wasapi_sink.close()
         if self.backend == AUDIO_BACKEND_COREAUDIO or self.coreaudio_sink.connected():
             self.coreaudio_sink.close()
+        if self.backend == AUDIO_BACKEND_AAUDIO or self.aaudio_sink.is_open():
+            self.aaudio_sink.close()
         if self.alsa_fd >= 0:
             alsa_close_pcm(self.alsa_fd)
             self.alsa_fd = -1
@@ -5850,7 +5969,25 @@ struct AudioRtEngine(Movable):
             self.backend = AUDIO_BACKEND_NONE
             self._publish_backend()
             return False
+        if target_backend == AUDIO_BACKEND_AAUDIO:
+            self.aaudio_sink.close()
+            if self.aaudio_sink.open(self.sample_rate, 2, self.quantum_frames, True, False):
+                self.backend = AUDIO_BACKEND_AAUDIO
+                self._publish_backend()
+                return True
+            self.aaudio_sink.close()
+            self.backend = AUDIO_BACKEND_NONE
+            self._publish_backend()
+            return False
         if target_backend == AUDIO_BACKEND_COREAUDIO:
+            if current_target_os() == TARGET_OS_IOS:
+                _ = configure_ios_audio_session(
+                    AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
+                    AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
+                    Float64(self.sample_rate),
+                    Float64(self.quantum_frames) / Float64(max(8000, self.sample_rate)),
+                )
+                _ = set_audio_session_active(True)
             self.coreaudio_sink.close()
             if self.coreaudio_sink.open(self.sample_rate, self.quantum_frames, pref):
                 self.backend = AUDIO_BACKEND_COREAUDIO
@@ -5897,6 +6034,7 @@ struct AudioRtEngine(Movable):
         self.staged_pulse.close()
         self.staged_wasapi_sink.close()
         self.staged_coreaudio_sink.close()
+        self.staged_aaudio_sink.close()
         if self.staged_alsa_fd >= 0:
             alsa_close_pcm(self.staged_alsa_fd)
             self.staged_alsa_fd = -1
@@ -5906,6 +6044,12 @@ struct AudioRtEngine(Movable):
             return True
         var pref = self.preferred_device
         var target_backend = resolve_platform_audio_backend_id(pref)
+        if target_backend == AUDIO_BACKEND_AAUDIO:
+            if self.staged_aaudio_sink.open(self.sample_rate, 2, self.quantum_frames, True, False):
+                self.staged_backend = AUDIO_BACKEND_AAUDIO
+                return True
+            self.staged_aaudio_sink.close()
+            return False
         if target_backend == AUDIO_BACKEND_WASAPI:
             if self.staged_wasapi_sink.open(self.sample_rate, self.quantum_frames, pref):
                 self.staged_backend = AUDIO_BACKEND_WASAPI
@@ -5913,6 +6057,14 @@ struct AudioRtEngine(Movable):
             self.staged_wasapi_sink.close()
             return False
         if target_backend == AUDIO_BACKEND_COREAUDIO:
+            if current_target_os() == TARGET_OS_IOS:
+                _ = configure_ios_audio_session(
+                    AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
+                    AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
+                    Float64(self.sample_rate),
+                    Float64(self.quantum_frames) / Float64(max(8000, self.sample_rate)),
+                )
+                _ = set_audio_session_active(True)
             if self.staged_coreaudio_sink.open(self.sample_rate, self.quantum_frames, pref):
                 self.staged_backend = AUDIO_BACKEND_COREAUDIO
                 return True
@@ -5975,6 +6127,9 @@ struct AudioRtEngine(Movable):
         elif self.staged_backend == AUDIO_BACKEND_COREAUDIO:
             swap(self.coreaudio_sink, self.staged_coreaudio_sink)
             self.backend = AUDIO_BACKEND_COREAUDIO
+        elif self.staged_backend == AUDIO_BACKEND_AAUDIO:
+            swap(self.aaudio_sink, self.staged_aaudio_sink)
+            self.backend = AUDIO_BACKEND_AAUDIO
         elif self.staged_backend == AUDIO_BACKEND_ALSA:
             self.alsa_fd = self.staged_alsa_fd
             self.staged_alsa_fd = -1
@@ -6099,6 +6254,16 @@ struct AudioRtEngine(Movable):
                 if pushed < 0:
                     self._drop_backend()
                 elif pushed == 0:
+                    _rt_sleep_ns(quantum_ns // 2)
+            elif self.backend == AUDIO_BACKEND_AAUDIO:
+                if not self.aaudio_sink.is_open():
+                    self._drop_backend()
+                    continue
+                self.render_quantum(float_lr, qf)
+                var wrote = self.aaudio_sink.write_pcm_f32(float_lr, qf)
+                if wrote < 0:
+                    self._drop_backend()
+                elif wrote == 0:
                     _rt_sleep_ns(quantum_ns // 2)
             else:
                 self._drop_backend()
@@ -6325,7 +6490,7 @@ struct AudioServer(Resource, Movable):
         return self.rt_core_addr
 
     def far_end_reference_available(self) -> Int:
-        """Returns number of 16 kHz mono far-end AEC reference samples queued from `render_quantum`."""
+        """Returns number of 24 kHz mono far-end AEC reference samples queued from `render_quantum`."""
         if self.rt_core_addr == 0:
             return 0
         var addr = self._rt_core()[].far_ref_ring_addr
@@ -6333,8 +6498,8 @@ struct AudioServer(Resource, Movable):
             return 0
         return live_pcm_available(addr)
 
-    def read_far_end_reference(self, mut dst: List[Int16], max_samples: Int = 320) -> Int:
-        """Pops up to `max_samples` 16 kHz mono Int16 samples from the lock-free master mix tap
+    def read_far_end_reference(self, mut dst: List[Int16], max_samples: Int = 480) -> Int:
+        """Pops up to `max_samples` 24 kHz mono Int16 samples from the lock-free master mix tap
         for `VoipRuntimeResource.set_far_end_reference` (NLMS acoustic echo cancellation)."""
         dst.clear()
         if self.rt_core_addr == 0 or max_samples <= 0:
@@ -6373,24 +6538,49 @@ struct AudioServer(Resource, Movable):
                 self._rt_core()[]._drain_commands()
                 _ = self.drain_retired()
 
-    def enable_voice_pcm_tap(self, handle: SoundHandle) -> Bool:
-        """Targets the lock-free per-voice PCM tap ring onto `handle` for `VoiceMorphStream` lip-sync."""
+    def enable_voice_pcm_tap(self, handle: SoundHandle, voice_id: Int = -1) -> Bool:
+        """Binds one of the 8 lock-free per-voice SPSC tap rings onto `(handle.slot, handle.generation)`
+        for `VoiceMorphStream` lip-sync (`#051`)."""
         if self.rt_core_addr == 0 or not handle.is_valid():
             return False
         var cmd = AudioCmd()
         cmd.kind = ACMD_SET_VOICE_TAP
         cmd.slot = Int32(handle.slot)
         cmd.generation = handle.generation
+        cmd.asset_id = Int32(voice_id if voice_id >= 0 else Int(handle.slot))
+        cmd.flags = UInt32(0)
         return self._rt_core()[].cmd_ring.push(cmd)
 
-    def tap_voice_pcm(self, mut dst: List[Float32], max_samples: Int = 1024) -> Int:
-        """Drains up to `max_samples` mono Float32 samples from the active per-voice tap ring
-        (ready to pass straight into `VoiceMorphStream.push_pcm`)."""
-        dst.clear()
-        if self.rt_core_addr == 0 or max_samples <= 0:
+    def bind_voice_tap(self, voice_id: Int, handle: SoundHandle) -> Bool:
+        """Binds an explicit `VoiceMorphStream.voice_id` to `handle` in the 8-slot SPSC tap pool."""
+        return self.enable_voice_pcm_tap(handle, voice_id)
+
+    def release_voice_tap(self, handle: SoundHandle) -> Bool:
+        """Releases any voice tap slot bound to `handle`."""
+        if self.rt_core_addr == 0 or not handle.is_valid():
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_VOICE_TAP
+        cmd.slot = Int32(handle.slot)
+        cmd.generation = handle.generation
+        cmd.asset_id = Int32(-1)
+        cmd.flags = UInt32(1)
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def active_voice_tap_count(self) -> Int:
+        """Returns how many of the 8 lock-free voice tap slots are currently bound."""
+        if self.rt_core_addr == 0:
             return 0
-        var addr = self._rt_core()[].voice_tap_ring_addr
-        if addr == 0:
+        ref rt = self._rt_core()[unsafe_offset=0]
+        var cnt = 0
+        for ti in range(MAX_VOICE_TAP_SLOTS):
+            if rt.voice_tap_emitter_slots[ti] >= 0:
+                cnt += 1
+        return cnt
+
+    def _drain_voice_tap_ring(self, addr: Int, mut dst: List[Float32], max_samples: Int) -> Int:
+        dst.clear()
+        if addr == 0 or max_samples <= 0:
             return 0
         var got = 0
         while got < max_samples:
@@ -6401,15 +6591,49 @@ struct AudioServer(Resource, Movable):
             got += 1
         return got
 
+    def tap_voice_pcm(self, mut dst: List[Float32], max_samples: Int = 1024) -> Int:
+        """Drains up to `max_samples` mono Float32 samples from the first bound per-voice tap ring."""
+        dst.clear()
+        if self.rt_core_addr == 0 or max_samples <= 0:
+            return 0
+        ref rt = self._rt_core()[unsafe_offset=0]
+        for ti in range(MAX_VOICE_TAP_SLOTS):
+            if rt.voice_tap_emitter_slots[ti] >= 0 and rt.voice_tap_ring_addrs[ti] != 0:
+                return self._drain_voice_tap_ring(rt.voice_tap_ring_addrs[ti], dst, max_samples)
+        return self._drain_voice_tap_ring(rt.voice_tap_ring_addrs[0], dst, max_samples)
+
+    def tap_voice_pcm(
+        self, voice_id: Int, mut dst: List[Float32], max_samples: Int = 1024
+    ) -> Int:
+        """Drains up to `max_samples` mono Float32 samples from the 8-slot SPSC voice tap ring assigned
+        to `voice_id` (matching `voice_tap_voice_ids[s]` or `voice_tap_emitter_slots[s]`)."""
+        dst.clear()
+        if self.rt_core_addr == 0 or max_samples <= 0 or voice_id < 0:
+            return 0
+        ref rt = self._rt_core()[unsafe_offset=0]
+        for ti in range(MAX_VOICE_TAP_SLOTS):
+            if rt.voice_tap_emitter_slots[ti] >= 0 and (
+                rt.voice_tap_voice_ids[ti] == voice_id or rt.voice_tap_emitter_slots[ti] == voice_id
+            ):
+                return self._drain_voice_tap_ring(rt.voice_tap_ring_addrs[ti], dst, max_samples)
+        return 0
+
     def tap_voice_pcm(
         self, handle: SoundHandle, mut dst: List[Float32], max_samples: Int = 1024
     ) -> Int:
-        """Ensures the per-voice PCM tap ring tracks `handle` and drains up to `max_samples` samples."""
-        if self.rt_core_addr != 0 and handle.is_valid():
-            ref rt = self._rt_core()[unsafe_offset=0]
-            if rt.voice_tap_emitter_slot != Int(handle.slot) or rt.voice_tap_generation != handle.generation:
-                _ = self.enable_voice_pcm_tap(handle)
-        return self.tap_voice_pcm(dst, max_samples)
+        """Ensures a slot in the 8-slot SPSC pool tracks `(handle.slot, handle.generation)` and drains it."""
+        dst.clear()
+        if self.rt_core_addr == 0 or max_samples <= 0 or not handle.is_valid():
+            return 0
+        ref rt = self._rt_core()[unsafe_offset=0]
+        for ti in range(MAX_VOICE_TAP_SLOTS):
+            if (
+                rt.voice_tap_emitter_slots[ti] == Int(handle.slot)
+                and (rt.voice_tap_generations[ti] == UInt32(0) or rt.voice_tap_generations[ti] == handle.generation)
+            ):
+                return self._drain_voice_tap_ring(rt.voice_tap_ring_addrs[ti], dst, max_samples)
+        _ = self.enable_voice_pcm_tap(handle)
+        return 0
 
     # ---- Lock-Free Atomic Telemetry Getters ----
 
@@ -7931,7 +8155,56 @@ struct AudioServer(Resource, Movable):
             return "coreaudio"
         if b == AUDIO_BACKEND_WASAPI:
             return "wasapi"
+        if b == AUDIO_BACKEND_AAUDIO:
+            return "aaudio"
         return "reconnecting"
+
+    def on_audio_interruption_began(mut self) -> Bool:
+        """Mobile lifecycle hook (iOS `AVAudioSessionInterruptionTypeBegan` / Android audio focus loss):
+        pauses global audio, deactivates iOS `AVAudioSession`, and pauses active `AAudioBackend`."""
+        if self.rt_core_addr == 0:
+            return False
+        ref rt = self._rt_core()[unsafe_offset=0]
+        rt.ios_session_interrupted = True
+        _ = self.pause_all()
+        if rt.backend == AUDIO_BACKEND_AAUDIO and rt.aaudio_sink.is_open():
+            _ = rt.aaudio_sink.pause()
+        _ = set_audio_session_active(False, notify_others_on_deactivation=True)
+        return True
+
+    def on_audio_interruption_ended(mut self, should_resume: Bool = True) -> Bool:
+        """Mobile lifecycle hook (iOS `AVAudioSessionInterruptionTypeEnded` / Android focus regain):
+        re-configures & reactivates `AVAudioSession`, resumes `AAudioBackend`, and resumes playback."""
+        if self.rt_core_addr == 0:
+            return False
+        ref rt = self._rt_core()[unsafe_offset=0]
+        var was_interrupted = rt.ios_session_interrupted
+        rt.ios_session_interrupted = False
+        if should_resume:
+            _ = configure_ios_audio_session(
+                AV_AUDIO_SESSION_CATEGORY_PLAYBACK,
+                AV_AUDIO_SESSION_OPTION_MIX_WITH_OTHERS,
+                Float64(self.sample_rate),
+                Float64(self.quantum_frames) / Float64(max(8000, self.sample_rate)),
+            )
+            _ = set_audio_session_active(True, notify_others_on_deactivation=False)
+            if rt.backend == AUDIO_BACKEND_AAUDIO and rt.aaudio_sink.is_open():
+                if not rt.aaudio_sink.resume():
+                    _ = self.simulate_device_loss()
+            _ = self.resume_all()
+            if was_interrupted:
+                rt.ios_interruption_recoveries += 1
+        return True
+
+    def is_audio_interrupted(self) -> Bool:
+        if self.rt_core_addr == 0:
+            return False
+        return self._rt_core()[unsafe_offset=0].ios_session_interrupted
+
+    def audio_interruption_recoveries(self) -> Int:
+        if self.rt_core_addr == 0:
+            return 0
+        return self._rt_core()[unsafe_offset=0].ios_interruption_recoveries
 
     def reconnect_count(self) -> Int:
         """Successful output re-opens after a device loss."""
@@ -8073,6 +8346,8 @@ struct AudioServer(Resource, Movable):
         self._rt_core()[].staged_wasapi_sink.close()
         self._rt_core()[].coreaudio_sink.close()
         self._rt_core()[].staged_coreaudio_sink.close()
+        self._rt_core()[].aaudio_sink.close()
+        self._rt_core()[].staged_aaudio_sink.close()
         _ = self.drain_retired()
         if self._rt_core()[].alsa_fd >= 0:
             alsa_close_pcm(self._rt_core()[].alsa_fd)

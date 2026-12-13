@@ -165,6 +165,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var secure_sessions: Int
     var rekey_interval_packets: UInt64
     var peer_client_ids: List[UInt64]
+    var peer_ed_pubs: List[List[UInt8]]
     var kx_pending: Bool
     var kx_established: Bool
     var kx_dst: NetEndpoint
@@ -184,6 +185,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     var noise_pattern: Int
     var noise_ed_seed: List[UInt8]
     var noise_ed_pub: List[UInt8]
+    var noise_require_client_ed: Bool
+    var noise_expected_client_ed_pub: List[UInt8]
     var noise_client_hs: List[NoiseHandshakeState]
     var noise_client_dst: NetEndpoint
     var noise_client_id: UInt64
@@ -238,6 +241,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.secure_sessions = 0
         self.rekey_interval_packets = 0
         self.peer_client_ids = List[UInt64]()
+        self.peer_ed_pubs = List[List[UInt8]]()
         self.kx_pending = False
         self.kx_established = False
         self.kx_dst = NetEndpoint()
@@ -256,6 +260,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.noise_pattern = NOISE_PATTERN_XX
         self.noise_ed_seed = List[UInt8]()
         self.noise_ed_pub = List[UInt8]()
+        self.noise_require_client_ed = False
+        self.noise_expected_client_ed_pub = List[UInt8]()
         self.noise_client_hs = List[NoiseHandshakeState]()
         self.noise_client_dst = NetEndpoint()
         self.noise_client_id = 0
@@ -386,10 +392,16 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         return self._send_handshake_init_raw(dst)
 
     def peer_client_id(self, cid: Int) -> UInt64:
-        """Server: the `client_id` from the connect token that admitted `cid` (0 when none)."""
+        """Server: authenticated `client_id` from a verified connect token or bound peer Ed25519/Noise public key."""
         if cid < 0 or cid >= len(self.peer_client_ids):
             return 0
         return self.peer_client_ids[cid]
+
+    def peer_ed25519_pub(self, cid: Int) -> List[UInt8]:
+        """Returns the verified 32-byte Ed25519 public key authenticated for channel `cid` (empty if none)."""
+        if cid < 0 or cid >= len(self.peer_ed_pubs):
+            return List[UInt8]()
+        return self.peer_ed_pubs[cid].copy()
 
     def set_rekey_interval(mut self, rekey_interval_packets: UInt64):
         """Configures automatic periodic session rekeying (in packets) for all future & active channels."""
@@ -404,13 +416,17 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         mut noise_hs: NoiseHandshakeState,
         client_id: UInt64 = 0,
     ) -> Int:
-        """Installs transport keys split from a completed `Noise_XX` / `Noise_IK` PFS handshake onto a channel."""
+        """Installs transport keys split from a completed `Noise_XX` / `Noise_IK` PFS handshake onto a channel.
+        Derives peer identity strictly from a verified connect token (`client_id != 0`) or the authenticated
+        Ed25519/Noise peer public key (`noise_hs.authenticated_peer_id()`) — never self-asserted IDs (`#094`)."""
         if not noise_hs.complete:
             self.kx_rejected += 1
             return -1
         var cid = self.connect(dst)
         if cid < 0:
             return -1
+        var auth_id = client_id if client_id != UInt64(0) else noise_hs.authenticated_peer_id()
+        var auth_ed_pub = noise_hs.peer_ed_pub.copy() if noise_hs.remote_ed_verified else List[UInt8]()
         var keys = noise_hs.split_transport_keys()
         var tx_salt = UInt32(1) if noise_hs.is_initiator else UInt32(2)
         var rx_salt = UInt32(2) if noise_hs.is_initiator else UInt32(1)
@@ -419,7 +435,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         )
         if self.rekey_interval_packets > 0:
             self.chans[cid].enable_auto_rekey(self.rekey_interval_packets)
-        self.peer_client_ids[cid] = client_id
+        self.peer_client_ids[cid] = auth_id
+        self.peer_ed_pubs[cid] = auth_ed_pub^
         self.secure_sessions += 1
         self.noise_pfs_sessions += 1
         noise_hs.zeroize_secrets()
@@ -448,13 +465,13 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
     def _verify_noise_client_payload(
         mut self, payload: List[UInt8], now_ms: Float64
     ) -> Tuple[Bool, UInt64]:
+        """Verifies optional connect token inside a Noise client payload. NEVER trusts self-asserted
+        `client_id` bytes (`#094`): returns `0` when no token is required so caller derives peer ID
+        strictly from the authenticated Ed25519 / Noise public key."""
         if len(payload) < 8:
             return (not self.require_token, UInt64(0))
-        var cid_val = UInt64(0)
-        for s in range(8):
-            cid_val |= UInt64(payload[s]) << UInt64(s * 8)
         if not self.require_token:
-            return (True, cid_val)
+            return (True, UInt64(0))
         var tok_len = len(payload) - 8
         if tok_len <= 0:
             self.tokens_rejected += 1
@@ -519,15 +536,25 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         ed25519_seed: List[UInt8] = List[UInt8](),
         pattern: Int = NOISE_PATTERN_XX,
         require_cookie: Bool = True,
+        require_client_ed25519: Bool = False,
+        expected_client_ed_pub: List[UInt8] = List[UInt8](),
     ) -> Bool:
-        """Server: enables live in-band `Noise_XX` / `Noise_IK` PFS handshake with optional Ed25519 identity.
+        """Server: enables live in-band `Noise_XX` / `Noise_IK` PFS handshake with mutual Ed25519 identity.
         Fail-closed default: enables stateless HMAC-SHA256 cookie gating (`require_cookie=True`) unless
-        explicitly opted out, auto-seeding a CSPRNG cookie key if `enable_cookie_handshake` was not called."""
+        explicitly opted out, auto-seeding a CSPRNG cookie key if `enable_cookie_handshake` was not called.
+        When `require_client_ed25519=True` or `expected_client_ed_pub` is non-empty, unsigned or mismatched
+        clients are rejected fail-closed (`#094`)."""
         if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
             self.kx_rejected += 1
             return False
         if len(ed25519_seed) > 0 and (
             len(ed25519_seed) != ED25519_SEED_BYTES or is_all_zero(ed25519_seed)
+        ):
+            self.kx_rejected += 1
+            return False
+        if len(expected_client_ed_pub) > 0 and (
+            len(expected_client_ed_pub) != ED25519_PUBLIC_BYTES
+            or is_all_zero(expected_client_ed_pub)
         ):
             self.kx_rejected += 1
             return False
@@ -545,6 +572,10 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
             if len(ed25519_seed) == ED25519_SEED_BYTES
             else List[UInt8]()
         )
+        self.noise_require_client_ed = (
+            require_client_ed25519 or len(expected_client_ed_pub) == ED25519_PUBLIC_BYTES
+        )
+        self.noise_expected_client_ed_pub = expected_client_ed_pub.copy()
         if require_cookie and not self.require_cookie:
             var ck_bytes = List[UInt8]()
             if not fill_secure_random(ck_bytes, 32) or len(ck_bytes) != 32:
@@ -568,10 +599,13 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         remote_static_pub: List[UInt8] = List[UInt8](),
         connect_token: List[UInt8] = List[UInt8](),
         pattern: Int = NOISE_PATTERN_XX,
+        client_ed25519_seed: List[UInt8] = List[UInt8](),
+        require_server_ed25519: Bool = False,
     ) -> Bool:
         """Client: initiates live in-band `Noise_XX` / `Noise_IK` PFS handshake with `dst`.
-        For `NOISE_PATTERN_XX`, `client_id` and `connect_token` are withheld from cleartext `MSG1`
-        and transmitted exclusively inside AEAD-encrypted `MSG3`."""
+        Signs the client handshake transcript with `client_ed25519_seed` (or `self.noise_ed_seed` if set)
+        and enforces server Ed25519 verification fail-closed when `expected_server_ed_pub` or
+        `require_server_ed25519=True` is provided (`#094`)."""
         if len(static_priv) != X25519_KEY_BYTES or is_all_zero(static_priv):
             self.kx_rejected += 1
             return False
@@ -581,12 +615,24 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         ):
             self.kx_rejected += 1
             return False
+        var eff_ed_seed = (
+            client_ed25519_seed.copy()
+            if len(client_ed25519_seed) > 0
+            else self.noise_ed_seed.copy()
+        )
+        if len(eff_ed_seed) > 0 and (
+            len(eff_ed_seed) != ED25519_SEED_BYTES or is_all_zero(eff_ed_seed)
+        ):
+            self.kx_rejected += 1
+            return False
         var hs = NoiseHandshakeState(
             pattern=pattern,
             is_initiator=True,
             static_priv=static_priv,
             remote_static_pub=remote_static_pub,
+            ed25519_seed=eff_ed_seed,
             expected_remote_ed_pub=expected_server_ed_pub,
+            require_remote_ed_sig=require_server_ed25519,
         )
         # Never expose client_id/connect_token in cleartext XX MSG1; IK encrypts MSG1 under server static key.
         var m1_payload = (
@@ -678,6 +724,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                 self.alive[i] = True
                 self.last_rx_ms[i] = -1.0
                 self.peer_client_ids[i] = 0
+                self.peer_ed_pubs[i] = List[UInt8]()
                 self.endpoint_to_cid[e] = i
                 return i
         if self.count >= self.max_channels:
@@ -687,6 +734,7 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
         self.chans.append(ch_new^)
         self.alive.append(True)
         self.peer_client_ids.append(0)
+        self.peer_ed_pubs.append(List[UInt8]())
         self.last_rx_ms.append(-1.0)
         self.endpoint_to_cid[e] = cid
         self.count += 1
@@ -1084,6 +1132,8 @@ struct NetHub[T: NetTransport & Deinitable](Movable):
                             is_initiator=False,
                             static_priv=self.kx_private,
                             ed25519_seed=self.noise_ed_seed,
+                            expected_remote_ed_pub=self.noise_expected_client_ed_pub,
+                            require_remote_ed_sig=self.noise_require_client_ed,
                         )
                         var r1 = hs.read_message(body)
                         if not r1[0]:

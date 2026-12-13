@@ -269,6 +269,11 @@ struct VoipRuntimeResource(Resource, Movable):
             return voip_talker_nonce_salt(self.voip_aead_salt, talker_id)
         return self.voip_aead_salt
 
+    def set_local_talker_id(mut self, talker_id: UInt32):
+        """Syncs server-assigned authoritative `talker_id` so per-talker AEAD nonce salts match."""
+        if talker_id != UInt32(0):
+            self.local_talker_id = talker_id
+
     def open_loopback_mic(mut self):
         self.capture.open_loopback(self.sample_rate, 1, self.frame_samples)
 
@@ -280,7 +285,7 @@ struct VoipRuntimeResource(Resource, Movable):
         self.last_far_ref = ref_pcm.copy()
 
     def pull_far_end_reference(mut self, server: AudioServer) -> Int:
-        """Taps `AudioServer`'s mixed stereo output (16 kHz mono far-end ring) into `set_far_end_reference`."""
+        """Taps `AudioServer`'s mixed stereo output (24 kHz mono far-end ring) into `set_far_end_reference`."""
         var avail = server.far_end_reference_available()
         if avail <= 0:
             return 0

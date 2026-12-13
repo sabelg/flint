@@ -857,9 +857,9 @@ struct TextShaper(Copyable, Movable):
                     var gid = final_gsub[g_i].glyph_id
                     run_gids.append(gid)
                     raw_adv.append(self.chain.fonts[fi].advance(gid))
-                # Unified script/lang-scoped GPOS (LookupTypes 1..9 + GDEF mark-skipping)
+                # Unified script/lang-scoped GPOS (LookupTypes 1..9 + GDEF mark-skipping + RTL visual-order mark compensation)
                 self.chain.fonts[fi].apply_gpos(
-                    run_gids, raw_adv, raw_xoff, raw_yoff, sc, self.lang_tag
+                    run_gids, raw_adv, raw_xoff, raw_yoff, sc, self.lang_tag, rtl=rtl
                 )
 
             for g_i in range(m):

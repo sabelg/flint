@@ -36,8 +36,11 @@ from flint.gameplay.combat import (
     step_combat_tick,
 )
 from flint.gameplay.dialogue_quest import (
+    COND_HAS_ITEM,
     DialogueGraph,
+    DialogueRunner,
     DialogueRunnerComponent,
+    EFF_SET_QUEST_STATE,
     QuestDef,
     QuestLogComponent,
 )
@@ -139,6 +142,78 @@ def _world_point_for_entity(world: World, e: Entity, local_offset: Vec3) -> Vec3
         ref lt = lt_opt.value()[unsafe_offset=0]
         return lt.translation + lt.rotation.rotate(local_offset)
     return local_offset
+
+
+def available_dialogue_choices_with_inventory(
+    runner: DialogueRunner,
+    graph: DialogueGraph,
+    quest_log: QuestLogComponent,
+    inv: InventoryComponent,
+) -> List[Int]:
+    """Multi-item inventory dialogue choice filter: evaluates every `COND_HAS_ITEM` against
+    `InventoryComponent.count_item(cond.item_id)` instead of a single `held_item_id` (`#095`)."""
+    var out = List[Int]()
+    if not runner.active:
+        return out^
+    var idx = graph.find_node(runner.current_node_id)
+    if idx < 0:
+        return out^
+    ref nd = graph.nodes[idx]
+    for c_idx in range(len(nd.choices)):
+        ref ch = nd.choices[c_idx]
+        var ok = True
+        for k in range(len(ch.conditions)):
+            ref cond = ch.conditions[k]
+            var ic = inv.count_item(cond.item_id) if cond.kind == COND_HAS_ITEM else 0
+            if not quest_log.eval_condition(cond, ic):
+                ok = False
+                break
+        if ok:
+            out.append(c_idx)
+    return out^
+
+
+def select_dialogue_choice_with_inventory(
+    mut runner: DialogueRunner,
+    graph: DialogueGraph,
+    choice_index: Int,
+    mut quest_log: QuestLogComponent,
+    inv_opt: Optional[Pointer[InventoryComponent, ImmutAnyOrigin]],
+    fallback_item_id: Int = -1,
+    fallback_item_count: Int = 0,
+) -> Bool:
+    """Executes `choice_index` using full multi-item `InventoryComponent` condition lookup and routes
+    every effect (including `EFF_SET_QUEST_STATE`) directly through `QuestLogComponent` (`#095`)."""
+    if not runner.active:
+        return False
+    var idx = graph.find_node(runner.current_node_id)
+    if idx < 0:
+        return False
+    ref nd = graph.nodes[idx]
+    if choice_index < 0 or choice_index >= len(nd.choices):
+        return False
+    ref ch = nd.choices[choice_index]
+    for k in range(len(ch.conditions)):
+        ref cond = ch.conditions[k]
+        var ic = 0
+        if cond.kind == COND_HAS_ITEM:
+            if inv_opt:
+                ic = inv_opt.value()[unsafe_offset=0].count_item(cond.item_id)
+            elif cond.item_id == fallback_item_id:
+                ic = fallback_item_count
+        if not quest_log.eval_condition(cond, ic):
+            return False
+    for e_idx in range(len(ch.effects)):
+        ref eff = ch.effects[e_idx]
+        if eff.kind == EFF_SET_QUEST_STATE:
+            quest_log.set_quest_state(eff.key, eff.int_value)
+        else:
+            quest_log.apply_effect(eff)
+    if ch.next_node_id < 0:
+        runner.active = False
+        runner.current_node_id = -1
+        return True
+    return runner.start(graph, ch.next_node_id, quest_log)
 
 
 def _sys_gameplay_fixed(
@@ -291,13 +366,15 @@ def _sys_gameplay_fixed(
                         bus_opt.value()[unsafe_offset=0].total_dialogue_steps += 1
                 dr.pending_start_node = -1
             if dr.pending_choice_idx >= 0 and dr.runner.active:
-                var hid = dr.held_item_id
-                var hcnt = dr.held_item_count
                 var inv_opt = world.get_ptr[InventoryComponent](de)
-                if inv_opt and hid >= 0:
-                    hcnt = inv_opt.value()[unsafe_offset=0].count_item(hid)
-                if dr.runner.select_choice(
-                    cat.dialogues[gidx], dr.pending_choice_idx, ql, hid, hcnt
+                if select_dialogue_choice_with_inventory(
+                    dr.runner,
+                    cat.dialogues[gidx],
+                    dr.pending_choice_idx,
+                    ql,
+                    inv_opt,
+                    dr.held_item_id,
+                    dr.held_item_count,
                 ):
                     dr.choices_executed += 1
                     if bus_opt:

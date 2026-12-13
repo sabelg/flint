@@ -230,10 +230,11 @@ struct WasmPatternStep(Copyable, ImplicitlyCopyable, Movable):
         self.duration_sec = 0.25
 
 
-comptime _WASM_DDSP_BAND_HZ: Array[Float32, 8] = [
-    Float32(180.0), Float32(380.0), Float32(720.0), Float32(1300.0),
-    Float32(2400.0), Float32(4800.0), Float32(7600.0), Float32(11520.0),
+comptime DDSP_NOISE_BAND_CENTERS_HZ: Array[Float32, 8] = [
+    Float32(180.0), Float32(360.0), Float32(720.0), Float32(1440.0),
+    Float32(2880.0), Float32(4800.0), Float32(7600.0), Float32(11520.0),
 ]
+comptime _WASM_DDSP_BAND_HZ: Array[Float32, 8] = DDSP_NOISE_BAND_CENTERS_HZ
 
 
 struct WasmSynthVoice(Copyable, Movable):

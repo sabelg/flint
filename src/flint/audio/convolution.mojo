@@ -777,6 +777,42 @@ struct CrossfadingConvolver(Movable):
                 self._process_staged_block_wet()
                 self.stage_pos = 0
 
+    def process_wet_frames_additive_planar(
+        mut self,
+        in_l: List[Float32],
+        in_r: List[Float32],
+        in_offset: Int,
+        mut dst_l: List[Float32],
+        mut dst_r: List[Float32],
+        dst_offset: Int,
+        frames: Int,
+        send_gain: Float32 = 1.0,
+    ):
+        """RT-safe zero-alloc arbitrary-frame-count wet convolution mixed additively into planar `(dst_l, dst_r)`."""
+        if not self.has_ir() or frames <= 0 or send_gain <= Float32(1.0e-5):
+            return
+        var b = self.block_size
+        var g = self.wet_mix * send_gain
+        if self.stage_pos == 0 and frames == b:
+            for i in range(b):
+                self.stage_in_lr[i * 2 + 0] = in_l[in_offset + i]
+                self.stage_in_lr[i * 2 + 1] = in_r[in_offset + i]
+            self._process_staged_block_wet()
+            for i in range(b):
+                dst_l[dst_offset + i] += self.stage_out_lr[i * 2 + 0] * g
+                dst_r[dst_offset + i] += self.stage_out_lr[i * 2 + 1] * g
+            return
+        for i in range(frames):
+            var p = self.stage_pos
+            self.stage_in_lr[p * 2 + 0] = in_l[in_offset + i]
+            self.stage_in_lr[p * 2 + 1] = in_r[in_offset + i]
+            dst_l[dst_offset + i] += self.stage_out_lr[p * 2 + 0] * g
+            dst_r[dst_offset + i] += self.stage_out_lr[p * 2 + 1] * g
+            self.stage_pos = p + 1
+            if self.stage_pos >= b:
+                self._process_staged_block_wet()
+                self.stage_pos = 0
+
 
 def synthesize_procedural_room_ir(
     rt60_sec: Float32 = 1.2,
@@ -1224,6 +1260,140 @@ struct FoaNupolaConvolver(Copyable, Movable):
             out_foa_interleaved[i * 4 + 1] = self.scratch_out_y[i]
             out_foa_interleaved[i * 4 + 2] = self.scratch_out_z[i]
             out_foa_interleaved[i * 4 + 3] = self.scratch_out_x[i]
+
+
+struct CrossfadingFoaConvolver(Movable):
+    """Dual-slot equal-power crossfading 4-channel ACN/SN3D FOA 3-tier NUPOLA convolver (`#056`).
+    Installs incoming `PrebakedFoaNupolaIr` into the inactive slot and crossfades smoothly over
+    1 quantum (`xfade_len = base_block` by default) with zero RT-thread allocations or clicks."""
+    var base_block: Int
+    var slot_a: FoaNupolaConvolver
+    var slot_b: FoaNupolaConvolver
+    var active_slot: Int
+    var xfade_active: Bool
+    var xfade_pos: Int
+    var xfade_len: Int
+    var wet_mix: Float32
+    var tmp_a_w: List[Float32]
+    var tmp_a_y: List[Float32]
+    var tmp_a_z: List[Float32]
+    var tmp_a_x: List[Float32]
+    var tmp_b_w: List[Float32]
+    var tmp_b_y: List[Float32]
+    var tmp_b_z: List[Float32]
+    var tmp_b_x: List[Float32]
+
+    def __init__(out self, base_block: Int = 256, wet_mix: Float32 = 0.25, xfade_samples: Int = 256):
+        self.slot_a = FoaNupolaConvolver(base_block)
+        self.slot_b = FoaNupolaConvolver(base_block)
+        var b = self.slot_a.conv_w.base_block
+        self.base_block = b
+        self.active_slot = 0
+        self.xfade_active = False
+        self.xfade_pos = 0
+        self.xfade_len = max(b, xfade_samples)
+        self.wet_mix = max(Float32(0.0), min(Float32(1.0), wet_mix))
+        self.tmp_a_w = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_a_y = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_a_z = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_a_x = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_b_w = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_b_y = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_b_z = List[Float32](length=b, fill=Float32(0.0))
+        self.tmp_b_x = List[Float32](length=b, fill=Float32(0.0))
+
+    @always_inline
+    def has_ir(self) -> Bool:
+        return self.slot_a.has_ir() or self.slot_b.has_ir()
+
+    def load_foa_ir(
+        mut self,
+        ir_w: List[Float32],
+        ir_y: List[Float32],
+        ir_z: List[Float32],
+        ir_x: List[Float32],
+    ):
+        """Loads a new 4-channel FOA IR into the inactive slot and begins a click-free equal-power crossfade."""
+        var had_active = self.has_ir()
+        var target = 1 - self.active_slot if had_active else self.active_slot
+        if target == 0:
+            self.slot_a.load_foa_ir(ir_w, ir_y, ir_z, ir_x)
+        else:
+            self.slot_b.load_foa_ir(ir_w, ir_y, ir_z, ir_x)
+        self.active_slot = target
+        self.xfade_active = had_active
+        self.xfade_pos = 0
+
+    def swap_prebaked_ir(mut self, mut pre: PrebakedFoaNupolaIr):
+        """Zero-allocation RT-safe swap into the inactive slot with equal-power crossfade."""
+        var had_active = self.has_ir()
+        var target = 1 - self.active_slot if had_active else self.active_slot
+        self.wet_mix = pre.wet_mix
+        if target == 0:
+            self.slot_a.swap_prebaked_ir(pre)
+        else:
+            self.slot_b.swap_prebaked_ir(pre)
+        self.active_slot = target
+        self.xfade_active = had_active
+        self.xfade_pos = 0
+
+    def process_block(
+        mut self,
+        in_w: List[Float32],
+        in_y: List[Float32],
+        in_z: List[Float32],
+        in_x: List[Float32],
+        mut out_w: List[Float32],
+        mut out_y: List[Float32],
+        mut out_z: List[Float32],
+        mut out_x: List[Float32],
+    ):
+        """Processes one `base_block` of 4-channel FOA `(W, Y, Z, X)` with click-free equal-power crossfade."""
+        var b = self.base_block
+        if len(out_w) < b:
+            out_w.resize(b, Float32(0.0))
+        if len(out_y) < b:
+            out_y.resize(b, Float32(0.0))
+        if len(out_z) < b:
+            out_z.resize(b, Float32(0.0))
+        if len(out_x) < b:
+            out_x.resize(b, Float32(0.0))
+        if not self.has_ir():
+            for i in range(b):
+                out_w[i] = Float32(0.0)
+                out_y[i] = Float32(0.0)
+                out_z[i] = Float32(0.0)
+                out_x[i] = Float32(0.0)
+            return
+        if not self.xfade_active:
+            if self.active_slot == 0:
+                self.slot_a.process_block(in_w, in_y, in_z, in_x, out_w, out_y, out_z, out_x)
+            else:
+                self.slot_b.process_block(in_w, in_y, in_z, in_x, out_w, out_y, out_z, out_x)
+            return
+
+        # Dual-slot equal-power crossfade from outgoing slot -> newly installed active_slot
+        self.slot_a.process_block(in_w, in_y, in_z, in_x, self.tmp_a_w, self.tmp_a_y, self.tmp_a_z, self.tmp_a_x)
+        self.slot_b.process_block(in_w, in_y, in_z, in_x, self.tmp_b_w, self.tmp_b_y, self.tmp_b_z, self.tmp_b_x)
+        var inv_len = Float32(1.0) / Float32(max(1, self.xfade_len))
+        var half_pi = Float32(DSP_PI) * Float32(0.5)
+        for i in range(b):
+            var t = min(Float32(1.0), Float32(self.xfade_pos) * inv_len)
+            var g_new = sin(t * half_pi)
+            var g_old = cos(t * half_pi)
+            if self.active_slot == 0:
+                out_w[i] = self.tmp_b_w[i] * g_old + self.tmp_a_w[i] * g_new
+                out_y[i] = self.tmp_b_y[i] * g_old + self.tmp_a_y[i] * g_new
+                out_z[i] = self.tmp_b_z[i] * g_old + self.tmp_a_z[i] * g_new
+                out_x[i] = self.tmp_b_x[i] * g_old + self.tmp_a_x[i] * g_new
+            else:
+                out_w[i] = self.tmp_a_w[i] * g_old + self.tmp_b_w[i] * g_new
+                out_y[i] = self.tmp_a_y[i] * g_old + self.tmp_b_y[i] * g_new
+                out_z[i] = self.tmp_a_z[i] * g_old + self.tmp_b_z[i] * g_new
+                out_x[i] = self.tmp_a_x[i] * g_old + self.tmp_b_x[i] * g_new
+            self.xfade_pos += 1
+            if self.xfade_pos >= self.xfade_len:
+                self.xfade_active = False
 
 
 def synthesize_multiband_room_ir(
