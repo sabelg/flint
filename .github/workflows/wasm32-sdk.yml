@@ -149,6 +149,9 @@ jobs:
       - id: firefox
         uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795
       - uses: browser-actions/setup-geckodriver@78df1e66d20b8af6da82099a570868d171e5ad18
+        with:
+          geckodriver-version: '0.37.1'
+          token: ${{ github.token }}
       - name: Compile both callbacks and compare input, storage and WebGL2 frames
         env:
           FLINT_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
