@@ -75,7 +75,12 @@ from flint.cycles.pattern import Event, Frac
 from flint.cycles.synth import CyclesEngine, SampleBank, Voice, VK_NONE
 from flint.cycles.script import Program, run_program
 from flint.audio.qoa import QoaAsset, QoaStreamCursor
-from flint.audio.acoustics import CLEAR_CUTOFF_HZ, MultiBandRoomAcoustics, RoomProbeResult
+from flint.audio.acoustics import (
+    AcousticEarlyReflection,
+    CLEAR_CUTOFF_HZ,
+    MultiBandRoomAcoustics,
+    RoomProbeResult,
+)
 from flint.audio.ambisonics import (
     FoaBus,
     FoaDecoder,
@@ -120,6 +125,8 @@ from flint.audio.pcm_stream import PcmStreamRing
 from flint.audio.stream import (
     AudioStreamPool,
     StreamSourceInfo,
+    audio_heap_calloc,
+    audio_heap_free,
     probe_stream_source,
     stream_load,
     stream_store,
@@ -441,7 +448,7 @@ struct AudioMpscRing(Copyable, ImplicitlyCopyable, Movable):
         while cap < requested_capacity:
             cap *= 2
         var total_bytes = _MPSC_CELLS_OFFSET + cap * _MPSC_CELL_STRIDE + 64
-        var blk = external_call["calloc", Int](Int(1), total_bytes)
+        var blk = audio_heap_calloc(total_bytes)
         if blk == 0:
             return ring^
         ring.raw_block = blk
@@ -454,7 +461,7 @@ struct AudioMpscRing(Copyable, ImplicitlyCopyable, Movable):
 
     def destroy(mut self):
         if self.raw_block != 0:
-            external_call["free", NoneType](self.raw_block)
+            audio_heap_free(self.raw_block)
             self.raw_block = 0
             self.aligned_addr = 0
             self.capacity = 0
@@ -873,7 +880,7 @@ comptime _LPCM_DATA_OFF: Int = 192
 def live_pcm_ring_alloc(sample_rate: Int = 16000) -> Int:
     """Allocates a cache-line-isolated lock-free SPSC live-PCM float ring for VOIP / live streams."""
     var total = _LPCM_DATA_OFF + LIVE_PCM_RING_FRAMES * 4 + 64
-    var addr = external_call["calloc", Int](Int(1), total)
+    var addr = audio_heap_calloc(total)
     if addr != 0:
         Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=addr + _LPCM_SR_OFF)[unsafe_offset=0].store(
             Int64(max(8000, sample_rate))
@@ -883,7 +890,7 @@ def live_pcm_ring_alloc(sample_rate: Int = 16000) -> Int:
 
 def live_pcm_ring_free(addr: Int):
     if addr != 0:
-        external_call["free", NoneType](addr)
+        audio_heap_free(addr)
 
 
 @always_inline
@@ -973,6 +980,11 @@ struct AudioAssetSlot(Copyable, Movable):
         self.qoa = QoaAsset()
 
 
+comptime VOICE_ER_MAX_TAPS: Int = 4
+comptime VOICE_ER_RING_LEN: Int = 4096
+comptime VOICE_ER_RING_MASK: Int = VOICE_ER_RING_LEN - 1
+
+
 struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
     """Logical emitter (up to 512 simultaneous instances; top 64 audible get physical voices)."""
     var active: Bool
@@ -993,6 +1005,18 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
     var occlusion_gain: Float32
     var occlusion_cutoff_hz: Float32
     var obstruction_factor: Float32
+    var occ_gain_low: Float32
+    var occ_gain_mid: Float32
+    var occ_gain_high: Float32
+    var occ_3band_active: Bool
+    var er_count: Int
+    var er_delay_sec: SIMD[DType.float32, 4]
+    var er_dir_x: SIMD[DType.float32, 4]
+    var er_dir_y: SIMD[DType.float32, 4]
+    var er_dir_z: SIMD[DType.float32, 4]
+    var er_gain_low: SIMD[DType.float32, 4]
+    var er_gain_mid: SIMD[DType.float32, 4]
+    var er_gain_high: SIMD[DType.float32, 4]
     var use_virtual_pos: Bool
     var virtual_pos: Vec3
     var virtual_frame_pos: Float64
@@ -1036,6 +1060,18 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
         self.occlusion_gain = 1.0
         self.occlusion_cutoff_hz = CLEAR_CUTOFF_HZ
         self.obstruction_factor = 0.0
+        self.occ_gain_low = 1.0
+        self.occ_gain_mid = 1.0
+        self.occ_gain_high = 1.0
+        self.occ_3band_active = False
+        self.er_count = 0
+        self.er_delay_sec = SIMD[DType.float32, 4](Float32(0.01))
+        self.er_dir_x = SIMD[DType.float32, 4](Float32(0.0))
+        self.er_dir_y = SIMD[DType.float32, 4](Float32(0.0))
+        self.er_dir_z = SIMD[DType.float32, 4](Float32(-1.0))
+        self.er_gain_low = SIMD[DType.float32, 4](Float32(0.0))
+        self.er_gain_mid = SIMD[DType.float32, 4](Float32(0.0))
+        self.er_gain_high = SIMD[DType.float32, 4](Float32(0.0))
         self.use_virtual_pos = False
         self.virtual_pos = Vec3()
         self.virtual_frame_pos = 0.0
@@ -1059,6 +1095,7 @@ struct SpatialEmitter(Copyable, ImplicitlyCopyable, Movable):
 
 struct PhysicalVoice(Copyable, Movable):
     """Real-time DSP voice with Woodworth `ItdDelayLine` HRTF, pinna `CytomicSVF`,
+    3-band occlusion shelf `CytomicSVF`, 4-tap FOA early-reflection ring,
     streaming QOA ring cache, and 128-sample click-free steal crossfade."""
     var active: Bool
     var emitter_slot: Int
@@ -1074,6 +1111,10 @@ struct PhysicalVoice(Copyable, Movable):
     var itd_r: ItdDelayLine
     var pinna_svf_l: CytomicSVF
     var pinna_svf_r: CytomicSVF
+    var occ_svf_lo: CytomicSVF
+    var occ_svf_hi: CytomicSVF
+    var er_ring: Array[Float32, VOICE_ER_RING_LEN]
+    var er_write_pos: Int
     var qoa_cursor: QoaStreamCursor
     var qoa_ring_l: Array[Float32, 64]
     var qoa_ring_r: Array[Float32, 64]
@@ -1105,6 +1146,10 @@ struct PhysicalVoice(Copyable, Movable):
         self.itd_r = ItdDelayLine()
         self.pinna_svf_l = CytomicSVF(18000.0, 0.707, 48000.0)
         self.pinna_svf_r = CytomicSVF(18000.0, 0.707, 48000.0)
+        self.occ_svf_lo = CytomicSVF(350.0, 0.707, 48000.0)
+        self.occ_svf_hi = CytomicSVF(2800.0, 0.707, 48000.0)
+        self.er_ring = Array[Float32, VOICE_ER_RING_LEN](fill=Float32(0.0))
+        self.er_write_pos = 0
         self.qoa_cursor = QoaStreamCursor()
         self.qoa_ring_l = Array[Float32, 64](fill=0.0)
         self.qoa_ring_r = Array[Float32, 64](fill=0.0)
@@ -1115,6 +1160,20 @@ struct PhysicalVoice(Copyable, Movable):
         self.steal_tail_l = Array[Float32, STEAL_XFADE_SAMPLES](fill=0.0)
         self.steal_tail_r = Array[Float32, STEAL_XFADE_SAMPLES](fill=0.0)
 
+    @always_inline
+    def er_push(mut self, sample: Float32):
+        self.er_ring[self.er_write_pos] = sample
+        self.er_write_pos = (self.er_write_pos + 1) & VOICE_ER_RING_MASK
+
+    @always_inline
+    def er_read(self, delay_samples: Float32) -> Float32:
+        var d = max(Float32(1.0), min(Float32(VOICE_ER_RING_LEN - 2), delay_samples))
+        var d_int = Int(d)
+        var frac = d - Float32(d_int)
+        var i0 = (self.er_write_pos - 1 - d_int) & VOICE_ER_RING_MASK
+        var i1 = (i0 - 1) & VOICE_ER_RING_MASK
+        return self.er_ring[i0] + (self.er_ring[i1] - self.er_ring[i0]) * frac
+
     def reset_dsp_for_new_emitter(mut self, slot: Int, gen: UInt32):
         self.active = True
         self.emitter_slot = slot
@@ -1124,6 +1183,11 @@ struct PhysicalVoice(Copyable, Movable):
         self.itd_r.reset()
         self.pinna_svf_l = CytomicSVF(18000.0, 0.707, 48000.0)
         self.pinna_svf_r = CytomicSVF(18000.0, 0.707, 48000.0)
+        self.occ_svf_lo = CytomicSVF(350.0, 0.707, 48000.0)
+        self.occ_svf_hi = CytomicSVF(2800.0, 0.707, 48000.0)
+        for i in range(VOICE_ER_RING_LEN):
+            self.er_ring[i] = Float32(0.0)
+        self.er_write_pos = 0
         self.qoa_cursor = QoaStreamCursor()
         self.qoa_ring_head_frame = -1
         self.lp_l = 0.0
@@ -2329,7 +2393,7 @@ def _heap_box_alloc[
     T: Movable & Deinitable
 ](var val: T) -> Pointer[T, MutAnyOrigin]:
     var nbytes = max(64, size_of[T]())
-    var raw = external_call["calloc", Int](Int(1), nbytes)
+    var raw = audio_heap_calloc(nbytes)
     var p = Pointer[T, MutAnyOrigin](unsafe_from_address=raw)
     __get_address_as_uninit_lvalue(p._mlir_value) = val^
     return p
@@ -2355,7 +2419,7 @@ def _heap_box_free[T: Movable & Deinitable](p: Pointer[T, MutAnyOrigin]):
     if addr != 0:
         var owned = __get_address_as_owned_value(p._mlir_value)
         _ = owned^
-        external_call["free", NoneType](addr)
+        audio_heap_free(addr)
 
 
 @always_inline
@@ -2956,13 +3020,9 @@ struct AudioRtEngine(Movable):
         self.active_logical_local = 0
         self.active_physical_local = 0
 
-        self.telemetry_atomic = external_call["calloc", Int](
-            Int(1), _TELEM_SLAB_BYTES
-        )
-        self.liveness_atomic = external_call["calloc", Int](
-            Int(1), _LIVENESS_SLAB_BYTES
-        )
-        self.running_atomic = external_call["calloc", Int](Int(1), 64)
+        self.telemetry_atomic = audio_heap_calloc(_TELEM_SLAB_BYTES)
+        self.liveness_atomic = audio_heap_calloc(_LIVENESS_SLAB_BYTES)
+        self.running_atomic = audio_heap_calloc(64)
 
         self.pulse = PulseClient()
         self.wasapi_sink = Win32WasapiSink()
@@ -3225,7 +3285,7 @@ struct AudioRtEngine(Movable):
         if ptr_addr == 0:
             return
         if rcmd.kind == _RETIRE_RAW_PTR:
-            external_call["free", NoneType](ptr_addr)
+            audio_heap_free(ptr_addr)
         elif rcmd.kind == _RETIRE_BOX_CLIP:
             _heap_box_free[AudioAssetSlot](
                 Pointer[AudioAssetSlot, MutAnyOrigin](
@@ -3688,20 +3748,43 @@ struct AudioRtEngine(Movable):
                     and self.emitters[s].active
                     and self.emitters[s].generation == cmd.generation
                 ):
-                    self.emitters[s].occlusion_gain = max(
-                        Float32(0.0), min(Float32(1.0), cmd.p0)
-                    )
-                    self.emitters[s].occlusion_cutoff_hz = max(
-                        Float32(120.0), min(CLEAR_CUTOFF_HZ, cmd.p1)
-                    )
-                    self.emitters[s].obstruction_factor = max(
-                        Float32(0.0), min(Float32(1.0), cmd.p2)
-                    )
-                    if (cmd.flags & UInt32(1)) != 0:
-                        self.emitters[s].use_virtual_pos = True
-                        self.emitters[s].virtual_pos = Vec3(cmd.p3, cmd.p4, cmd.p5)
+                    if (cmd.flags & UInt32(4)) != 0:
+                        if (cmd.flags & UInt32(8)) != 0:
+                            self.emitters[s].er_count = 0
+                        var tidx = Int(cmd.asset_id)
+                        if tidx >= 0 and tidx < VOICE_ER_MAX_TAPS:
+                            var d_sec = cmd.p0 if isfinite(cmd.p0) else Float32(0.01)
+                            self.emitters[s].er_delay_sec[tidx] = max(Float32(0.001), min(Float32(0.084), d_sec))
+                            self.emitters[s].er_dir_x[tidx] = cmd.p1 if isfinite(cmd.p1) else Float32(0.0)
+                            self.emitters[s].er_dir_y[tidx] = cmd.p2 if isfinite(cmd.p2) else Float32(0.0)
+                            self.emitters[s].er_dir_z[tidx] = cmd.p3 if isfinite(cmd.p3) else Float32(-1.0)
+                            self.emitters[s].er_gain_low[tidx] = max(Float32(0.0), min(Float32(2.0), cmd.p4 if isfinite(cmd.p4) else Float32(0.0)))
+                            self.emitters[s].er_gain_mid[tidx] = max(Float32(0.0), min(Float32(2.0), cmd.p5 if isfinite(cmd.p5) else Float32(0.0)))
+                            self.emitters[s].er_gain_high[tidx] = max(Float32(0.0), min(Float32(2.0), cmd.p6 if isfinite(cmd.p6) else Float32(0.0)))
+                            if tidx + 1 > self.emitters[s].er_count:
+                                self.emitters[s].er_count = tidx + 1
                     else:
-                        self.emitters[s].use_virtual_pos = False
+                        self.emitters[s].occlusion_gain = max(
+                            Float32(0.0), min(Float32(1.0), cmd.p0)
+                        )
+                        self.emitters[s].occlusion_cutoff_hz = max(
+                            Float32(120.0), min(CLEAR_CUTOFF_HZ, cmd.p1)
+                        )
+                        self.emitters[s].obstruction_factor = max(
+                            Float32(0.0), min(Float32(1.0), cmd.p2)
+                        )
+                        if (cmd.flags & UInt32(1)) != 0:
+                            self.emitters[s].use_virtual_pos = True
+                            self.emitters[s].virtual_pos = Vec3(cmd.p3, cmd.p4, cmd.p5)
+                        else:
+                            self.emitters[s].use_virtual_pos = False
+                        if (cmd.flags & UInt32(2)) != 0:
+                            self.emitters[s].occ_gain_low = max(Float32(0.0), min(Float32(2.0), cmd.p6 if isfinite(cmd.p6) else self.emitters[s].occlusion_gain))
+                            self.emitters[s].occ_gain_mid = max(Float32(0.0), min(Float32(2.0), cmd.p7 if isfinite(cmd.p7) else self.emitters[s].occlusion_gain))
+                            self.emitters[s].occ_gain_high = max(Float32(0.0), min(Float32(2.0), cmd.p8 if isfinite(cmd.p8) else self.emitters[s].occlusion_gain))
+                            self.emitters[s].occ_3band_active = True
+                        else:
+                            self.emitters[s].occ_3band_active = False
             elif k == ACMD_SET_LISTENER_POS_VEL:
                 self.listener_pos = Vec3(cmd.p0, cmd.p1, cmd.p2)
                 self.listener_vel = Vec3(cmd.p3, cmd.p4, cmd.p5)
@@ -4193,13 +4276,13 @@ struct AudioRtEngine(Movable):
         self.retire_ring.destroy()
         self.retire_spill_ring.destroy()
         if self.telemetry_atomic != 0:
-            external_call["free", NoneType](self.telemetry_atomic)
+            audio_heap_free(self.telemetry_atomic)
             self.telemetry_atomic = 0
         if self.liveness_atomic != 0:
-            external_call["free", NoneType](self.liveness_atomic)
+            audio_heap_free(self.liveness_atomic)
             self.liveness_atomic = 0
         if self.running_atomic != 0:
-            external_call["free", NoneType](self.running_atomic)
+            audio_heap_free(self.running_atomic)
             self.running_atomic = 0
         if self.far_ref_ring_addr != 0:
             live_pcm_ring_free(self.far_ref_ring_addr)
@@ -4864,6 +4947,9 @@ struct AudioRtEngine(Movable):
                 self.voices[v].pinna_svf_r.set_params(
                     hrtf.cutoff_r_hz, 0.707, self.sr_f
                 )
+                if em.occ_3band_active:
+                    self.voices[v].occ_svf_lo.set_params(Float32(350.0), Float32(0.707), self.sr_f)
+                    self.voices[v].occ_svf_hi.set_params(Float32(2800.0), Float32(0.707), self.sr_f)
             elif em.direct_stereo:
                 tgt_gl = em.volume
                 tgt_gr = em.volume
@@ -4908,6 +4994,29 @@ struct AudioRtEngine(Movable):
                 ):
                     matched_tap_ring = self.voice_tap_ring_addrs[ti]
                     break
+
+            # Precompute 3-band occlusion shelf relative tilts & 4-tap early reflection FOA/stereo weights (`#056`)
+            var use_3band = em.spatial and em.occ_3band_active
+            var inv_occ_base = Float32(1.0) / max(Float32(0.01), em.occlusion_gain)
+            var occ_rel_lo = min(Float32(4.0), em.occ_gain_low * inv_occ_base)
+            var occ_rel_mid = min(Float32(4.0), em.occ_gain_mid * inv_occ_base)
+            var occ_rel_hi = min(Float32(4.0), em.occ_gain_high * inv_occ_base)
+            var er_n = em.er_count if em.spatial else 0
+            if er_n > VOICE_ER_MAX_TAPS:
+                er_n = VOICE_ER_MAX_TAPS
+            var er_d_samp = Array[Float32, VOICE_ER_MAX_TAPS](fill=Float32(64.0))
+            var er_foa_taps = Array[SIMD[DType.float32, 4], VOICE_ER_MAX_TAPS](fill=SIMD[DType.float32, 4](0.0))
+            var er_pan_l = Array[Float32, VOICE_ER_MAX_TAPS](fill=Float32(0.0))
+            var er_pan_r = Array[Float32, VOICE_ER_MAX_TAPS](fill=Float32(0.0))
+            for ti in range(er_n):
+                er_d_samp[ti] = max(Float32(1.0), min(Float32(VOICE_ER_RING_LEN - 2), em.er_delay_sec[ti] * self.sr_f))
+                var tap_dir = Vec3(em.er_dir_x[ti], em.er_dir_y[ti], em.er_dir_z[ti])
+                var tap_g = (em.er_gain_low[ti] + em.er_gain_mid[ti] + em.er_gain_high[ti]) * Float32(0.33333334) * em.volume * em.rtpc_gain
+                er_foa_taps[ti] = foa_encode_dir(tap_dir) * tap_g
+                var pan_er = max(Float32(-1.0), min(Float32(1.0), tap_dir.dot(self.listener_right)))
+                var er_pg = equal_power_gains(pan_er)
+                er_pan_l[ti] = er_pg[0] * tap_g * Float32(0.45)
+                er_pan_r[ti] = er_pg[1] * tap_g * Float32(0.45)
 
             for f in range(n_frames):
                 var out_l = Float32(0.0)
@@ -4969,12 +5078,20 @@ struct AudioRtEngine(Movable):
                         )
 
                     var em_mono_for_foa = Float32(0.0)
+                    var em_dry_mono = Float32(0.0)
                     if em.spatial:
                         var mono = (
                             (raw_l + raw_r) * Float32(0.5)
                             if asset.channels > 1
                             else raw_l
                         )
+                        em_dry_mono = mono
+                        if use_3band:
+                            var band_lo = self.voices[v].occ_svf_lo.process(mono)
+                            var band_rest = mono - band_lo
+                            var band_mid = self.voices[v].occ_svf_hi.process(band_rest)
+                            var band_hi = band_rest - band_mid
+                            mono = band_lo * occ_rel_lo + band_mid * occ_rel_mid + band_hi * occ_rel_hi
                         em_mono_for_foa = mono
                         self.voices[v].itd_l.push(mono)
                         self.voices[v].itd_r.push(mono)
@@ -5004,6 +5121,13 @@ struct AudioRtEngine(Movable):
                     out_l *= env
                     out_r *= env
                     if em.spatial:
+                        if er_n > 0:
+                            self.voices[v].er_push(em_dry_mono * env)
+                            for ti in range(er_n):
+                                var er_s = self.voices[v].er_read(er_d_samp[ti])
+                                self.foa_bus.add_frame(f, er_foa_taps[ti] * er_s)
+                                out_l += er_s * er_pan_l[ti]
+                                out_r += er_s * er_pan_r[ti]
                         if tgt_rev > Float32(0.001):
                             self.aux_send_l[rev_z3_off + f] += out_l * tgt_rev
                             self.aux_send_r[rev_z3_off + f] += out_r * tgt_rev
@@ -7795,12 +7919,21 @@ struct AudioServer(Resource, Movable):
         obstruction: Float32 = 0.0,
         virtual_pos: Vec3 = Vec3(),
         use_virtual_pos: Bool = False,
+        gain_low: Float32 = -1.0,
+        gain_mid: Float32 = -1.0,
+        gain_high: Float32 = -1.0,
     ) -> Bool:
         if not handle.is_valid() or self.rt_core_addr == 0:
             return False
         var cmd = AudioCmd()
         cmd.kind = ACMD_SET_OCCLUSION
-        cmd.flags = UInt32(1) if use_virtual_pos else UInt32(0)
+        var fl: UInt32 = UInt32(1) if use_virtual_pos else UInt32(0)
+        if gain_low >= Float32(0.0) and gain_mid >= Float32(0.0) and gain_high >= Float32(0.0):
+            fl |= UInt32(2)
+            cmd.p6 = gain_low
+            cmd.p7 = gain_mid
+            cmd.p8 = gain_high
+        cmd.flags = fl
         cmd.slot = handle.slot
         cmd.generation = handle.generation
         cmd.p0 = occlusion_gain
@@ -7810,6 +7943,44 @@ struct AudioServer(Resource, Movable):
         cmd.p4 = virtual_pos.y
         cmd.p5 = virtual_pos.z
         return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_emitter_early_reflections(
+        self,
+        handle: SoundHandle,
+        taps: List[AcousticEarlyReflection],
+    ) -> Bool:
+        """Forwards up to 4 per-emitter directional early-reflection taps over `ACMD_SET_OCCLUSION` (`#056`)."""
+        if not handle.is_valid() or self.rt_core_addr == 0:
+            return False
+        var n = min(VOICE_ER_MAX_TAPS, len(taps))
+        if n == 0:
+            var clear_cmd = AudioCmd()
+            clear_cmd.kind = ACMD_SET_OCCLUSION
+            clear_cmd.flags = UInt32(4) | UInt32(8)
+            clear_cmd.slot = handle.slot
+            clear_cmd.generation = handle.generation
+            clear_cmd.asset_id = Int32(-1)
+            return self._rt_core()[].cmd_ring.push(clear_cmd)
+        var ok_all = True
+        for i in range(n):
+            ref t = taps[i]
+            var cmd = AudioCmd()
+            cmd.kind = ACMD_SET_OCCLUSION
+            cmd.flags = (UInt32(4) | UInt32(8)) if i == 0 else UInt32(4)
+            cmd.slot = handle.slot
+            cmd.generation = handle.generation
+            cmd.asset_id = Int32(i)
+            cmd.p0 = t.delay_sec
+            cmd.p1 = t.direction.x
+            cmd.p2 = t.direction.y
+            cmd.p3 = t.direction.z
+            cmd.p4 = t.gain_low
+            cmd.p5 = t.gain_mid
+            cmd.p6 = t.gain_high
+            cmd.p7 = t.scattering
+            if not self._rt_core()[].cmd_ring.push(cmd):
+                ok_all = False
+        return ok_all
 
     def set_biome_weather(
         self,

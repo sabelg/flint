@@ -9,9 +9,10 @@ Zero-C-dependency voice communication stack for multiplayer lobbies & proximity 
   - `SpatialVoipMixer`: 3D distance-attenuated stereo pan & proximity voice summing.
 """
 from std.collections import List
-from std.math import abs, isfinite, max, min, sqrt
+from std.math import abs, isfinite, log10, max, min, sqrt
 from std.memory import bitcast
 
+from flint.audio.convolution import fft_radix2
 from flint.audio.opus import (
     OPUS_MODE_CELT,
     OpusDecoder,
@@ -599,77 +600,514 @@ struct VoipJitterBuffer(Copyable, Movable):
 
 
 # ==============================================================================
-# Lightweight NLMS Acoustic Echo Canceller (AEC) & Hangover VAD
+# 1024-Tap Partitioned-Block Frequency-Domain NLMS AEC (PBFDAF) & Hangover VAD
 # ==============================================================================
 
+comptime AEC_BLOCK_SIZE: Int = 64
+comptime AEC_FFT_SIZE: Int = 128
+comptime AEC_DEFAULT_TAPS: Int = 1024
+comptime AEC_DELAY_RING_SIZE: Int = 4096
+comptime AEC_DELAY_RING_MASK: Int = AEC_DELAY_RING_SIZE - 1
+
+
 struct NlmsEchoCanceller(Copyable, Movable):
-    """Normalized Least Mean Squares (NLMS) adaptive FIR acoustic echo canceller."""
+    """1024-tap Partitioned-Block Frequency-Domain NLMS (PBFDAF, 16x64 overlap-save)
+    acoustic echo canceller with coarse delay alignment and Geigel/residual double-talk freeze (`#062`)."""
 
     var taps: Int
+    var block_size: Int
+    var fft_size: Int
+    var num_partitions: Int
     var mu: Float32
     var eps: Float32
-    var weights: List[Float32]
-    var ref_ring: List[Float32]
-    var pos: Int
+    # Partitioned complex frequency-domain weights W[p, k] and reference spectra X[p, k]
+    var w_re: List[Float32]
+    var w_im: List[Float32]
+    var x_re: List[Float32]
+    var x_im: List[Float32]
+    var bin_power: List[Float32]
+    var part_head: Int
+    # Time-domain overlap-save buffers & delay-alignment reference history ring
+    var prev_ref_block: List[Float32]
+    var mic_accum: List[Float32]
+    var ref_accum: List[Float32]
+    var accum_pos: Int
+    var delay_ring: List[Float32]
+    var delay_write_pos: Int
+    var mic_delay_ring: List[Float32]
+    var aligned_delay_samples: Int
+    var estimated_delay_samples: Int
+    var auto_delay_align: Bool
+    var delay_probe_counter: Int
+    # Double-talk detector (DTD) & telemetry
+    var double_talk_active: Bool
+    var double_talk_freezes: Int
+    var blocks_processed: Int
+    var ref_power_ema: Float32
+    var mic_power_ema: Float32
     var last_erle_db: Float32
+    # Live first-partition impulse response for single-sample fallback
+    var w_time_head: List[Float32]
+    var fft_re: List[Float32]
+    var fft_im: List[Float32]
+    var err_re: List[Float32]
+    var err_im: List[Float32]
+    var tmp_re: List[Float32]
+    var tmp_im: List[Float32]
 
-    def __init__(out self, taps: Int = 64, mu: Float32 = 0.25, eps: Float32 = 1.0e-4):
-        var t = max(8, min(256, taps))
-        self.taps = t
+    def __init__(out self, taps: Int = AEC_DEFAULT_TAPS, mu: Float32 = 0.35, eps: Float32 = 1.0e-4):
+        var b = AEC_BLOCK_SIZE
+        var n_fft = AEC_FFT_SIZE
+        var clamped_taps = max(b, min(2048, taps))
+        var p = max(1, (clamped_taps + b - 1) // b)
+        var actual_taps = p * b
+        self.taps = actual_taps
+        self.block_size = b
+        self.fft_size = n_fft
+        self.num_partitions = p
         self.mu = max(Float32(0.01), min(Float32(1.0), mu))
         self.eps = max(Float32(1.0e-6), eps)
-        self.weights = List[Float32](length=t, fill=Float32(0.0))
-        self.ref_ring = List[Float32](length=t, fill=Float32(0.0))
-        self.pos = 0
+        var total_bins = p * n_fft
+        self.w_re = List[Float32](length=total_bins, fill=Float32(0.0))
+        self.w_im = List[Float32](length=total_bins, fill=Float32(0.0))
+        self.x_re = List[Float32](length=total_bins, fill=Float32(0.0))
+        self.x_im = List[Float32](length=total_bins, fill=Float32(0.0))
+        self.bin_power = List[Float32](length=n_fft, fill=Float32(0.01))
+        self.part_head = 0
+        self.prev_ref_block = List[Float32](length=b, fill=Float32(0.0))
+        self.mic_accum = List[Float32](length=b, fill=Float32(0.0))
+        self.ref_accum = List[Float32](length=b, fill=Float32(0.0))
+        self.accum_pos = 0
+        self.delay_ring = List[Float32](length=AEC_DELAY_RING_SIZE, fill=Float32(0.0))
+        self.delay_write_pos = 0
+        self.mic_delay_ring = List[Float32](length=AEC_DELAY_RING_SIZE, fill=Float32(0.0))
+        self.aligned_delay_samples = 0
+        self.estimated_delay_samples = 0
+        self.auto_delay_align = True
+        self.delay_probe_counter = 0
+        self.double_talk_active = False
+        self.double_talk_freezes = 0
+        self.blocks_processed = 0
+        self.ref_power_ema = Float32(0.0)
+        self.mic_power_ema = Float32(0.0)
         self.last_erle_db = Float32(0.0)
+        self.w_time_head = List[Float32](length=b, fill=Float32(0.0))
+        self.fft_re = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.fft_im = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.err_re = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.err_im = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.tmp_re = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.tmp_im = List[Float32](length=n_fft, fill=Float32(0.0))
 
     def reset(mut self):
-        for i in range(self.taps):
-            self.weights[i] = Float32(0.0)
-            self.ref_ring[i] = Float32(0.0)
-        self.pos = 0
+        var total_bins = self.num_partitions * self.fft_size
+        for i in range(total_bins):
+            self.w_re[i] = Float32(0.0)
+            self.w_im[i] = Float32(0.0)
+            self.x_re[i] = Float32(0.0)
+            self.x_im[i] = Float32(0.0)
+        for k in range(self.fft_size):
+            self.bin_power[k] = Float32(0.01)
+        for i in range(self.block_size):
+            self.prev_ref_block[i] = Float32(0.0)
+            self.mic_accum[i] = Float32(0.0)
+            self.ref_accum[i] = Float32(0.0)
+            self.w_time_head[i] = Float32(0.0)
+        for i in range(AEC_DELAY_RING_SIZE):
+            self.delay_ring[i] = Float32(0.0)
+            self.mic_delay_ring[i] = Float32(0.0)
+        self.part_head = 0
+        self.accum_pos = 0
+        self.delay_write_pos = 0
+        self.aligned_delay_samples = 0
+        self.estimated_delay_samples = 0
+        self.delay_probe_counter = 0
+        self.double_talk_active = False
+        self.double_talk_freezes = 0
+        self.blocks_processed = 0
+        self.ref_power_ema = Float32(0.0)
+        self.mic_power_ema = Float32(0.0)
         self.last_erle_db = Float32(0.0)
+
+    def _estimate_coarse_delay(mut self):
+        """Estimates coarse loudspeaker-to-mic delay via cross-correlation over `delay_ring`."""
+        var win = 256
+        var max_lag = 2048
+        var best_lag = self.estimated_delay_samples
+        var best_corr = Float32(0.0)
+        var mic_e = Float32(1.0e-8)
+        for i in range(win):
+            var mv = self.mic_delay_ring[(self.delay_write_pos - 1 - i) & AEC_DELAY_RING_MASK]
+            mic_e += mv * mv
+        if mic_e < Float32(1.0e-4):
+            return
+        # Coarse scan (stride 16) followed by fine scan around best lag
+        var coarse_best_lag = 0
+        var coarse_best_val = Float32(0.0)
+        var lag = 0
+        while lag <= max_lag:
+            var dot = Float32(0.0)
+            var ref_e = Float32(1.0e-8)
+            for i in range(0, win, 2):
+                var mv = self.mic_delay_ring[(self.delay_write_pos - 1 - i) & AEC_DELAY_RING_MASK]
+                var rv = self.delay_ring[(self.delay_write_pos - 1 - i - lag) & AEC_DELAY_RING_MASK]
+                dot += mv * rv
+                ref_e += rv * rv
+            var corr = abs(dot) / sqrt(mic_e * ref_e)
+            if corr > coarse_best_val:
+                coarse_best_val = corr
+                coarse_best_lag = lag
+            lag += 16
+        # Fine search +/- 16 samples around coarse peak
+        var f_lo = max(0, coarse_best_lag - 16)
+        var f_hi = min(max_lag, coarse_best_lag + 16)
+        for fl in range(f_lo, f_hi + 1):
+            var dot = Float32(0.0)
+            var ref_e = Float32(1.0e-8)
+            for i in range(win):
+                var mv = self.mic_delay_ring[(self.delay_write_pos - 1 - i) & AEC_DELAY_RING_MASK]
+                var rv = self.delay_ring[(self.delay_write_pos - 1 - i - fl) & AEC_DELAY_RING_MASK]
+                dot += mv * rv
+                ref_e += rv * rv
+            var corr = abs(dot) / sqrt(mic_e * ref_e)
+            if corr > best_corr:
+                best_corr = corr
+                best_lag = fl
+        if best_corr > Float32(0.45):
+            self.estimated_delay_samples = best_lag
+            # Only shift coarse alignment when lag exceeds the PBFDAF filter tail margin
+            var safe_window = max(self.block_size, self.taps - self.block_size * 2)
+            if best_lag > safe_window:
+                var target_shift = max(0, min(2048, best_lag - self.block_size))
+                if abs(target_shift - self.aligned_delay_samples) >= self.block_size:
+                    self.aligned_delay_samples = target_shift
+                    # Clear stale partitions so PBFDAF re-converges cleanly at new aligned delay
+                    var total_bins = self.num_partitions * self.fft_size
+                    for i in range(total_bins):
+                        self.w_re[i] = Float32(0.0)
+                        self.w_im[i] = Float32(0.0)
+                        self.x_re[i] = Float32(0.0)
+                        self.x_im[i] = Float32(0.0)
+
+    def _process_block_64(
+        mut self,
+        mic_blk: List[Float32],
+        ref_blk: List[Float32],
+        mut err_out: List[Float32],
+    ):
+        """Runs one 64-sample overlap-save PBFDAF step across all `num_partitions` partitions."""
+        var b = self.block_size
+        var n_fft = self.fft_size
+        var p_cnt = self.num_partitions
+
+        # 1. Push into delay history ring & read delay-aligned reference block
+        var aligned_ref = List[Float32](length=b, fill=Float32(0.0))
+        var mic_e = Float32(0.0)
+        var ref_e = Float32(0.0)
+        for i in range(b):
+            var mv = mic_blk[i] if isfinite(mic_blk[i]) else Float32(0.0)
+            var rv = ref_blk[i] if isfinite(ref_blk[i]) else Float32(0.0)
+            self.delay_ring[self.delay_write_pos] = rv
+            self.mic_delay_ring[self.delay_write_pos] = mv
+            var r_aligned = self.delay_ring[(self.delay_write_pos - self.aligned_delay_samples) & AEC_DELAY_RING_MASK]
+            self.delay_write_pos = (self.delay_write_pos + 1) & AEC_DELAY_RING_MASK
+            aligned_ref[i] = r_aligned
+            mic_e += mv * mv
+            ref_e += r_aligned * r_aligned
+
+        if self.auto_delay_align:
+            self.delay_probe_counter += 1
+            if self.blocks_processed >= 4 and (self.delay_probe_counter % 8 == 0):
+                self._estimate_coarse_delay()
+
+        # 2. Form 128-sample overlap-save reference frame [prev_ref_block | aligned_ref] and FFT
+        for i in range(b):
+            self.fft_re[i] = self.prev_ref_block[i]
+            self.fft_im[i] = Float32(0.0)
+            self.fft_re[b + i] = aligned_ref[i]
+            self.fft_im[b + i] = Float32(0.0)
+            self.prev_ref_block[i] = aligned_ref[i]
+        fft_radix2(self.fft_re, self.fft_im, False)
+
+        # Store spectrum into current partition ring slot `part_head`
+        var head_off = self.part_head * n_fft
+        for k in range(n_fft):
+            self.x_re[head_off + k] = self.fft_re[k]
+            self.x_im[head_off + k] = self.fft_im[k]
+
+        # 3. Frequency-domain partitioned convolution: Y[k] = sum_p W[p,k] * X[(head - p) mod P, k]
+        for k in range(n_fft):
+            self.tmp_re[k] = Float32(0.0)
+            self.tmp_im[k] = Float32(0.0)
+        for p in range(p_cnt):
+            var x_slot = (self.part_head - p) % p_cnt
+            if x_slot < 0:
+                x_slot += p_cnt
+            var w_off = p * n_fft
+            var x_off = x_slot * n_fft
+            for k in range(n_fft):
+                var wr = self.w_re[w_off + k]
+                var wi = self.w_im[w_off + k]
+                var xr = self.x_re[x_off + k]
+                var xi = self.x_im[x_off + k]
+                self.tmp_re[k] += wr * xr - wi * xi
+                self.tmp_im[k] += wr * xi + wi * xr
+
+        # IFFT -> keep last 64 linear-convolution samples
+        fft_radix2(self.tmp_re, self.tmp_im, True)
+        var err_e = Float32(0.0)
+        var yhat_e = Float32(0.0)
+        for i in range(b):
+            var yhat = self.tmp_re[b + i]
+            if not isfinite(yhat):
+                yhat = Float32(0.0)
+            var mv = mic_blk[i] if isfinite(mic_blk[i]) else Float32(0.0)
+            var ev = max(Float32(-1.0), min(Float32(1.0), mv - yhat))
+            err_out[i] = ev
+            err_e += ev * ev
+            yhat_e += yhat * yhat
+
+        # 4. Double-talk detector (DTD): freeze adaptation when near-end speech dominates
+        self.ref_power_ema = self.ref_power_ema * Float32(0.85) + ref_e * Float32(0.15)
+        self.mic_power_ema = self.mic_power_ema * Float32(0.85) + mic_e * Float32(0.15)
+        var ref_peak_e = max(ref_e, self.ref_power_ema)
+        var is_dt = False
+        if self.blocks_processed >= max(4, p_cnt // 2) and ref_peak_e > Float32(1.0e-6):
+            # Geigel + residual near-end dominance check
+            if mic_e > ref_peak_e * Float32(1.35) and err_e > yhat_e * Float32(1.8) and err_e > mic_e * Float32(0.55):
+                is_dt = True
+        self.double_talk_active = is_dt
+        if is_dt:
+            self.double_talk_freezes += 1
+        elif ref_peak_e > Float32(1.0e-7):
+            # 5. Zero-pad error [0..63 = 0, 64..127 = e] -> FFT -> NLMS partition update + gradient constraint
+            for i in range(b):
+                self.err_re[i] = Float32(0.0)
+                self.err_im[i] = Float32(0.0)
+                self.err_re[b + i] = err_out[i]
+                self.err_im[b + i] = Float32(0.0)
+            fft_radix2(self.err_re, self.err_im, False)
+
+            # Overlap-save PBFDAF: `bin_power[k]` already sums across all `p_cnt` partitions
+            # (with 2B-sample reference window vs B-sample error window -> stability bound < 2.0).
+            var eff_mu = min(Float32(1.5), self.mu * Float32(2.2))
+            var eps_floor = self.eps * Float32(n_fft)
+            var inst_pwr = List[Float32](length=n_fft, fill=Float32(0.0))
+            for k in range(n_fft):
+                var x_pwr = Float32(0.0)
+                for p in range(p_cnt):
+                    var x_off = p * n_fft + k
+                    var xr = self.x_re[x_off]
+                    var xi = self.x_im[x_off]
+                    x_pwr += xr * xr + xi * xi
+                inst_pwr[k] = x_pwr
+                var sp = self.bin_power[k] * Float32(0.6) + x_pwr * Float32(0.4)
+                self.bin_power[k] = sp
+
+            for p in range(p_cnt):
+                var x_slot = (self.part_head - p) % p_cnt
+                if x_slot < 0:
+                    x_slot += p_cnt
+                var w_off = p * n_fft
+                var x_off = x_slot * n_fft
+                for k in range(n_fft):
+                    var denom = max(eps_floor, max(inst_pwr[k], self.bin_power[k]))
+                    var step = eff_mu / denom
+                    var er = self.err_re[k]
+                    var ei = self.err_im[k]
+                    var xr = self.x_re[x_off + k]
+                    var xi = self.x_im[x_off + k]
+                    # E * conj(X)
+                    self.tmp_re[k] = (er * xr + ei * xi) * step
+                    self.tmp_im[k] = (ei * xr - er * xi) * step
+                # Exact linear-convolution gradient constraint: keep first 64 time taps, zero tail
+                fft_radix2(self.tmp_re, self.tmp_im, True)
+                for i in range(b):
+                    var g_t = self.tmp_re[i]
+                    self.tmp_re[i] = max(Float32(-0.5), min(Float32(0.5), g_t)) if isfinite(g_t) else Float32(0.0)
+                    self.tmp_im[i] = Float32(0.0)
+                    self.tmp_re[b + i] = Float32(0.0)
+                    self.tmp_im[b + i] = Float32(0.0)
+                fft_radix2(self.tmp_re, self.tmp_im, False)
+                for k in range(n_fft):
+                    self.w_re[w_off + k] += self.tmp_re[k]
+                    self.w_im[w_off + k] += self.tmp_im[k]
+                if p == 0:
+                    for k in range(n_fft):
+                        self.tmp_re[k] = self.w_re[w_off + k]
+                        self.tmp_im[k] = self.w_im[w_off + k]
+                    fft_radix2(self.tmp_re, self.tmp_im, True)
+                    for i in range(b):
+                        self.w_time_head[i] = max(Float32(-4.0), min(Float32(4.0), self.tmp_re[i]))
+
+        self.part_head = (self.part_head + 1) % p_cnt
+        self.blocks_processed += 1
+
+    def _eval_partial_tail(
+        mut self,
+        mic_tail: List[Float32],
+        ref_tail: List[Float32],
+        count: Int,
+        mut err_out: List[Float32],
+    ):
+        """Evaluates current PBFDAF weights on a `< 64`-sample tail without shifting partitions (zero latency)."""
+        var b = self.block_size
+        var n_fft = self.fft_size
+        var p_cnt = self.num_partitions
+        var tail_n = max(0, min(b, count))
+        if tail_n == 0:
+            return
+        # Build [prev_ref_block[tail_n..63] | prev_tail | ref_tail] -> last `tail_n` samples of IFFT
+        var keep = b - tail_n
+        for i in range(b):
+            self.fft_re[i] = self.prev_ref_block[i]
+            self.fft_im[i] = Float32(0.0)
+        for i in range(tail_n):
+            var r_cur = ref_tail[i] if isfinite(ref_tail[i]) else Float32(0.0)
+            var r_al = (
+                r_cur
+                if self.aligned_delay_samples == 0
+                else self.delay_ring[(self.delay_write_pos - self.aligned_delay_samples + i) & AEC_DELAY_RING_MASK]
+            )
+            self.fft_re[b + i] = r_al
+            self.fft_im[b + i] = Float32(0.0)
+        for i in range(tail_n, b):
+            self.fft_re[b + i] = Float32(0.0)
+            self.fft_im[b + i] = Float32(0.0)
+        fft_radix2(self.fft_re, self.fft_im, False)
+        for k in range(n_fft):
+            var wr = self.w_re[k]
+            var wi = self.w_im[k]
+            var xr = self.fft_re[k]
+            var xi = self.fft_im[k]
+            self.tmp_re[k] = wr * xr - wi * xi
+            self.tmp_im[k] = wr * xi + wi * xr
+        for p in range(1, p_cnt):
+            var x_slot = (self.part_head - p) % p_cnt
+            if x_slot < 0:
+                x_slot += p_cnt
+            var w_off = p * n_fft
+            var x_off = x_slot * n_fft
+            for k in range(n_fft):
+                var wr = self.w_re[w_off + k]
+                var wi = self.w_im[w_off + k]
+                var xr = self.x_re[x_off + k]
+                var xi = self.x_im[x_off + k]
+                self.tmp_re[k] += wr * xr - wi * xi
+                self.tmp_im[k] += wr * xi + wi * xr
+        _ = keep
+        fft_radix2(self.tmp_re, self.tmp_im, True)
+        for i in range(tail_n):
+            var mv = mic_tail[i] if isfinite(mic_tail[i]) else Float32(0.0)
+            var yhat = self.tmp_re[b + i] if isfinite(self.tmp_re[b + i]) else Float32(0.0)
+            err_out[i] = max(Float32(-1.0), min(Float32(1.0), mv - yhat))
 
     @always_inline
     def process_sample(mut self, mic: Float32, far_ref: Float32) -> Float32:
         var m = mic if isfinite(mic) else Float32(0.0)
         var r = far_ref if isfinite(far_ref) else Float32(0.0)
-        self.ref_ring[self.pos] = r
+        self.mic_accum[self.accum_pos] = m
+        self.ref_accum[self.accum_pos] = r
+        self.accum_pos += 1
+        if self.accum_pos >= self.block_size:
+            var blk_err = List[Float32](length=self.block_size, fill=Float32(0.0))
+            var mb = self.mic_accum.copy()
+            var rb = self.ref_accum.copy()
+            self._process_block_64(mb, rb, blk_err)
+            self.accum_pos = 0
+            return blk_err[self.block_size - 1]
+        # Low-latency estimate between 64-sample block boundaries via live head taps
         var est = Float32(0.0)
-        var norm = self.eps
-        var idx = self.pos
-        for k in range(self.taps):
-            var xk = self.ref_ring[idx]
-            est += self.weights[k] * xk
-            norm += xk * xk
-            idx = idx - 1 if idx > 0 else self.taps - 1
-        var err = m - est
-        var step = (self.mu * err) / norm
-        idx = self.pos
-        for k in range(self.taps):
-            var w = self.weights[k] + step * self.ref_ring[idx]
-            self.weights[k] = max(Float32(-4.0), min(Float32(4.0), w))
-            idx = idx - 1 if idx > 0 else self.taps - 1
-        self.pos = (self.pos + 1) % self.taps
-        return max(Float32(-1.0), min(Float32(1.0), err))
+        var idx = self.delay_write_pos - 1 - self.aligned_delay_samples
+        for k in range(min(self.block_size, self.accum_pos)):
+            est += self.w_time_head[k] * self.ref_accum[self.accum_pos - 1 - k]
+        _ = idx
+        return max(Float32(-1.0), min(Float32(1.0), m - est))
 
     def process_frame(mut self, mic_pcm: List[Int16], far_ref_pcm: List[Int16]) -> List[Int16]:
-        """Cancels far-end speaker echo from `mic_pcm` using `far_ref_pcm`."""
+        """Cancels far-end speaker echo from `mic_pcm` using 1024-tap PBFDAF over `far_ref_pcm`."""
         var n = len(mic_pcm)
-        var out = List[Int16](capacity=n)
+        var out = List[Int16](length=n, fill=Int16(0))
+        if n == 0:
+            return out^
+        var ref_n = len(far_ref_pcm)
+        var b = self.block_size
         var mic_pwr = Float32(1.0e-9)
         var err_pwr = Float32(1.0e-9)
-        var ref_n = len(far_ref_pcm)
-        for i in range(n):
-            var m = Float32(Int(mic_pcm[i])) / Float32(32768.0)
-            var r = Float32(Int(far_ref_pcm[i])) / Float32(32768.0) if i < ref_n else Float32(0.0)
-            var e = self.process_sample(m, r)
-            mic_pwr += m * m
-            err_pwr += e * e
-            out.append(Int16(Int(max(Float32(-1.0), min(Float32(1.0), e)) * Float32(32767.0))))
+        var blk_err = List[Float32](length=b, fill=Float32(0.0))
+
+        var i = 0
+        # Complete any carry-over partial block from a prior non-multiple-of-64 frame (e.g. 480 samples)
+        if self.accum_pos > 0:
+            var need = b - self.accum_pos
+            var take = min(need, n)
+            for k in range(take):
+                var m = Float32(Int(mic_pcm[k])) / Float32(32768.0)
+                var r = Float32(Int(far_ref_pcm[k])) / Float32(32768.0) if k < ref_n else Float32(0.0)
+                self.mic_accum[self.accum_pos + k] = m
+                self.ref_accum[self.accum_pos + k] = r
+                mic_pwr += m * m
+            var prev_pos = self.accum_pos
+            self.accum_pos += take
+            if self.accum_pos == b:
+                var mb = self.mic_accum.copy()
+                var rb = self.ref_accum.copy()
+                self._process_block_64(mb, rb, blk_err)
+                for k in range(take):
+                    var ev = blk_err[prev_pos + k]
+                    err_pwr += ev * ev
+                    out[k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
+                self.accum_pos = 0
+            else:
+                var mt = List[Float32](capacity=take)
+                var rt = List[Float32](capacity=take)
+                for k in range(take):
+                    mt.append(self.mic_accum[prev_pos + k])
+                    rt.append(self.ref_accum[prev_pos + k])
+                self._eval_partial_tail(mt, rt, take, blk_err)
+                for k in range(take):
+                    var ev = blk_err[k]
+                    err_pwr += ev * ev
+                    out[k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
+            i += take
+
+        # Process full 64-sample PBFDAF blocks
+        var mic_blk = List[Float32](length=b, fill=Float32(0.0))
+        var ref_blk = List[Float32](length=b, fill=Float32(0.0))
+        while i + b <= n:
+            for k in range(b):
+                var m = Float32(Int(mic_pcm[i + k])) / Float32(32768.0)
+                var r = Float32(Int(far_ref_pcm[i + k])) / Float32(32768.0) if (i + k) < ref_n else Float32(0.0)
+                mic_blk[k] = m
+                ref_blk[k] = r
+                mic_pwr += m * m
+            self._process_block_64(mic_blk, ref_blk, blk_err)
+            for k in range(b):
+                var ev = blk_err[k]
+                err_pwr += ev * ev
+                out[i + k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
+            i += b
+
+        # Handle trailing partial block (< 64 samples) with zero frame latency
+        var rem = n - i
+        if rem > 0:
+            for k in range(rem):
+                var m = Float32(Int(mic_pcm[i + k])) / Float32(32768.0)
+                var r = Float32(Int(far_ref_pcm[i + k])) / Float32(32768.0) if (i + k) < ref_n else Float32(0.0)
+                self.mic_accum[k] = m
+                self.ref_accum[k] = r
+                mic_blk[k] = m
+                ref_blk[k] = r
+                mic_pwr += m * m
+            self.accum_pos = rem
+            self._eval_partial_tail(mic_blk, ref_blk, rem, blk_err)
+            for k in range(rem):
+                var ev = blk_err[k]
+                err_pwr += ev * ev
+                out[i + k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
+
         if mic_pwr > err_pwr:
-            # Approximate 10*log10(mic_pwr / err_pwr) via ratio
-            self.last_erle_db = Float32(10.0) * (mic_pwr / err_pwr - Float32(1.0))
+            self.last_erle_db = Float32(10.0) * log10(mic_pwr / err_pwr)
         else:
             self.last_erle_db = Float32(0.0)
         return out^

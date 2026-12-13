@@ -235,6 +235,7 @@ struct RelayServer(Movable):
     var stun_responses_sent: Int
     var dtls_inbox_senders: List[NetEndpoint]
     var dtls_inbox_packets: List[List[UInt8]]
+    var dtls_inbox_head: Int
     var dtls_packets_demuxed: Int
     var dtls_packets_sent: Int
     var _rx_views: List[DatagramView]
@@ -264,6 +265,7 @@ struct RelayServer(Movable):
         self.stun_responses_sent = 0
         self.dtls_inbox_senders = List[NetEndpoint]()
         self.dtls_inbox_packets = List[List[UInt8]]()
+        self.dtls_inbox_head = 0
         self.dtls_packets_demuxed = 0
         self.dtls_packets_sent = 0
         self._rx_views = List[DatagramView](capacity=64)
@@ -273,19 +275,45 @@ struct RelayServer(Movable):
         )
         self._batch_ok = List[Bool](capacity=64)
 
+    def dtls_inbox_len(self) -> Int:
+        """Returns the number of pending demuxed DTLS/SCTP datagrams waiting to be popped."""
+        var rem = len(self.dtls_inbox_packets) - self.dtls_inbox_head
+        return rem if rem > 0 else 0
+
     def pop_dtls_datagram(mut self) -> Tuple[Bool, NetEndpoint, List[UInt8]]:
-        """Pops one RFC 7983 demuxed DTLS/SCTP UDP datagram received on this relay socket."""
-        if len(self.dtls_inbox_packets) == 0:
+        """Pops one RFC 7983 demuxed DTLS/SCTP UDP datagram in O(1) without per-pop reallocation."""
+        if self.dtls_inbox_head >= len(self.dtls_inbox_packets):
+            if len(self.dtls_inbox_packets) > 0:
+                self.dtls_inbox_senders.clear()
+                self.dtls_inbox_packets.clear()
+                self.dtls_inbox_head = 0
             return (False, NetEndpoint(), List[UInt8]())
-        var ep = self.dtls_inbox_senders[0]
-        var pkt = self.dtls_inbox_packets[0].copy()
-        var rem_ep = List[NetEndpoint]()
-        var rem_pkt = List[List[UInt8]]()
-        for i in range(1, len(self.dtls_inbox_packets)):
-            rem_ep.append(self.dtls_inbox_senders[i])
-            rem_pkt.append(self.dtls_inbox_packets[i].copy())
-        self.dtls_inbox_senders = rem_ep^
-        self.dtls_inbox_packets = rem_pkt^
+        var idx = self.dtls_inbox_head
+        var ep = self.dtls_inbox_senders[idx]
+        var pkt = self.dtls_inbox_packets[idx].copy()
+        self.dtls_inbox_packets[idx] = List[UInt8]()
+        self.dtls_inbox_head = idx + 1
+        if self.dtls_inbox_head >= len(self.dtls_inbox_packets):
+            self.dtls_inbox_senders.clear()
+            self.dtls_inbox_packets.clear()
+            self.dtls_inbox_head = 0
+        elif (
+            self.dtls_inbox_head >= 64
+            and self.dtls_inbox_head * 2 >= len(self.dtls_inbox_packets)
+        ):
+            var n_rem = len(self.dtls_inbox_packets) - self.dtls_inbox_head
+            for i in range(n_rem):
+                self.dtls_inbox_senders[i] = self.dtls_inbox_senders[
+                    self.dtls_inbox_head + i
+                ]
+                self.dtls_inbox_packets[i] = self.dtls_inbox_packets[
+                    self.dtls_inbox_head + i
+                ].copy()
+            while len(self.dtls_inbox_senders) > n_rem:
+                _ = self.dtls_inbox_senders.pop()
+            while len(self.dtls_inbox_packets) > n_rem:
+                _ = self.dtls_inbox_packets.pop()
+            self.dtls_inbox_head = 0
         return (True, ep, pkt^)
 
     def send_dtls_datagram[

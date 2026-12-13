@@ -25,6 +25,7 @@ from flint.app.engine_app import (
 from flint.assets.json import parse_json
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import (
     Component,
     Entity,
@@ -44,12 +45,43 @@ comptime SEQ_INTERP_STEP: Int = 0
 comptime SEQ_INTERP_LINEAR: Int = 1
 comptime SEQ_INTERP_BEZIER: Int = 2
 
+comptime FLSEQ_FORMAT_VERSION: Int = 3
+comptime FLSEQ_BIN_TAG: UInt32 = fourcc("FSEQ")
+
 comptime SEQ_CAM_BLEND_CUT: UInt8 = 0
 comptime SEQ_CAM_BLEND_LINEAR: UInt8 = 1
 comptime SEQ_CAM_BLEND_SMOOTHSTEP: UInt8 = 2
 comptime SEQ_CAM_BLEND_EASE_IN: UInt8 = 3
 comptime SEQ_CAM_BLEND_EASE_OUT: UInt8 = 4
 comptime SEQ_CAM_BLEND_CUBIC_IN_OUT: UInt8 = 5
+
+
+def _seq_json_escape(s: String) -> String:
+    var out = String('"')
+    var b = s.as_bytes()
+    for i in range(len(b)):
+        var c = b[i]
+        if c == UInt8(ord('"')):
+            out += '\\"'
+        elif c == UInt8(ord("\\")):
+            out += "\\\\"
+        elif c == UInt8(10):
+            out += "\\n"
+        elif c == UInt8(13):
+            out += "\\r"
+        elif c == UInt8(9):
+            out += "\\t"
+        else:
+            var tmp = List[UInt8](capacity=1)
+            tmp.append(c)
+            out += String(unsafe_from_utf8=tmp)
+    out += '"'
+    return out
+
+
+def _seq_fmt_f32(v: Float32) -> String:
+    var safe = v if isfinite(v) else Float32(0.0)
+    return String(Float64(safe))
 
 
 def _parse_seq_blend_curve(doc_kind: Int, int_val: Int, str_val: String) -> UInt8:
@@ -187,6 +219,7 @@ struct SequenceTrack(Copyable, Movable):
     var name: String
     var target_entity_id: Int
     var muted: Bool
+    var curve_track_idx: Int
     var keyframes: List[SequenceKeyframe]
 
     def __init__(
@@ -195,12 +228,14 @@ struct SequenceTrack(Copyable, Movable):
         kind: Int = SEQ_TRACK_ENTITY_TRS,
         name: String = "Track",
         target_entity_id: Int = -1,
+        curve_track_idx: Int = -1,
     ):
         self.track_id = track_id
         self.kind = kind
         self.name = name
         self.target_entity_id = target_entity_id
         self.muted = False
+        self.curve_track_idx = curve_track_idx
         self.keyframes = List[SequenceKeyframe]()
 
     def __init__(out self, *, copy: Self):
@@ -209,6 +244,7 @@ struct SequenceTrack(Copyable, Movable):
         self.name = copy.name
         self.target_entity_id = copy.target_entity_id
         self.muted = copy.muted
+        self.curve_track_idx = copy.curve_track_idx
         self.keyframes = copy.keyframes.copy()
 
     def add_keyframe_sorted(mut self, var kf: SequenceKeyframe):
@@ -223,24 +259,355 @@ struct SequenceTrack(Copyable, Movable):
             self.keyframes.insert(insert_at, kf^)
 
 
+struct SequenceCurveKeyframe(Copyable, Movable):
+    """`.flseq` v3 Bezier curve keyframe with incoming/outgoing tangent handles."""
+    var time_sec: Float32
+    var value: Float32
+    var in_dt: Float32
+    var in_dv: Float32
+    var out_dt: Float32
+    var out_dv: Float32
+    var tangent_mode: Int
+
+    def __init__(
+        out self,
+        time_sec: Float32 = 0.0,
+        value: Float32 = 0.0,
+        in_dt: Float32 = -0.1,
+        in_dv: Float32 = 0.0,
+        out_dt: Float32 = 0.1,
+        out_dv: Float32 = 0.0,
+        tangent_mode: Int = 0,
+    ):
+        self.time_sec = max(Float32(0.0), time_sec) if isfinite(time_sec) else Float32(0.0)
+        self.value = value if isfinite(value) else Float32(0.0)
+        self.in_dt = in_dt if isfinite(in_dt) else Float32(-0.1)
+        self.in_dv = in_dv if isfinite(in_dv) else Float32(0.0)
+        self.out_dt = out_dt if isfinite(out_dt) else Float32(0.1)
+        self.out_dv = out_dv if isfinite(out_dv) else Float32(0.0)
+        self.tangent_mode = tangent_mode
+
+    def __init__(out self, *, copy: Self):
+        self.time_sec = copy.time_sec
+        self.value = copy.value
+        self.in_dt = copy.in_dt
+        self.in_dv = copy.in_dv
+        self.out_dt = copy.out_dt
+        self.out_dv = copy.out_dv
+        self.tangent_mode = copy.tangent_mode
+
+
+struct SequenceCurveTrack(Copyable, Movable):
+    """`.flseq` v3 scalar animation curve track preserved across JSON & binary round-trips (`#096`)."""
+    var track_id: Int
+    var name: String
+    var channel: String
+    var min_value: Float32
+    var max_value: Float32
+    var muted: Bool
+    var keyframes: List[SequenceCurveKeyframe]
+
+    def __init__(
+        out self,
+        track_id: Int = 0,
+        name: String = "Curve",
+        channel: String = "value",
+        min_value: Float32 = 0.0,
+        max_value: Float32 = 1.0,
+        muted: Bool = False,
+    ):
+        self.track_id = track_id
+        self.name = name
+        self.channel = channel
+        self.min_value = min_value if isfinite(min_value) else Float32(0.0)
+        self.max_value = max_value if isfinite(max_value) else Float32(1.0)
+        self.muted = muted
+        self.keyframes = List[SequenceCurveKeyframe]()
+
+    def __init__(out self, *, copy: Self):
+        self.track_id = copy.track_id
+        self.name = copy.name
+        self.channel = copy.channel
+        self.min_value = copy.min_value
+        self.max_value = copy.max_value
+        self.muted = copy.muted
+        self.keyframes = copy.keyframes.copy()
+
+    def add_keyframe_sorted(mut self, var kf: SequenceCurveKeyframe):
+        var insert_at = len(self.keyframes)
+        for i in range(len(self.keyframes)):
+            if kf.time_sec < self.keyframes[i].time_sec:
+                insert_at = i
+                break
+        if insert_at == len(self.keyframes):
+            self.keyframes.append(kf^)
+        else:
+            self.keyframes.insert(insert_at, kf^)
+
+    def evaluate_at(self, t: Float32) -> Float32:
+        var n = len(self.keyframes)
+        if n == 0:
+            return Float32(0.0)
+        if n == 1 or t <= self.keyframes[0].time_sec:
+            return self.keyframes[0].value
+        if t >= self.keyframes[n - 1].time_sec:
+            return self.keyframes[n - 1].value
+        for i in range(n - 1):
+            ref a = self.keyframes[i]
+            ref b = self.keyframes[i + 1]
+            if t >= a.time_sec and t <= b.time_sec:
+                var span = max(Float32(1.0e-6), b.time_sec - a.time_sec)
+                var u = (t - a.time_sec) / span
+                var m0 = a.out_dv * Float32(3.0)
+                var m1 = -b.in_dv * Float32(3.0)
+                return _seq_hermite(a.value, b.value, m0, m1, u)
+        return self.keyframes[n - 1].value
+
+
 struct SequenceAsset(Copyable, Movable):
-    """Runtime `.flseq` v2 sequence asset parsed directly from Studio Timeline JSON."""
+    """Runtime `.flseq` v3 sequence asset preserving `blend_sec` and `curve_tracks` across JSON & binary (`#096`)."""
     var name: String
     var fps: Int
     var duration_sec: Float32
     var tracks: List[SequenceTrack]
+    var curve_tracks: List[SequenceCurveTrack]
 
     def __init__(out self, name: String = "Sequence", fps: Int = 60, duration_sec: Float32 = 5.0):
         self.name = name
         self.fps = max(1, fps)
         self.duration_sec = max(Float32(0.05), duration_sec)
         self.tracks = List[SequenceTrack]()
+        self.curve_tracks = List[SequenceCurveTrack]()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.fps = copy.fps
         self.duration_sec = copy.duration_sec
         self.tracks = copy.tracks.copy()
+        self.curve_tracks = copy.curve_tracks.copy()
+
+    def to_flseq_json(self) -> String:
+        """Serializes this `SequenceAsset` to `.flseq` v3 JSON, preserving `blend_sec` and `curve_tracks`."""
+        var ts = String("[")
+        for ti in range(len(self.tracks)):
+            if ti > 0:
+                ts += ","
+            ref tr = self.tracks[ti]
+            var ks = String("[")
+            for ki in range(len(tr.keyframes)):
+                if ki > 0:
+                    ks += ","
+                ref kf = tr.keyframes[ki]
+                ks += (
+                    '{"t":' + _seq_fmt_f32(kf.time_sec)
+                    + ',"v":[' + _seq_fmt_f32(kf.v0)
+                    + "," + _seq_fmt_f32(kf.v1)
+                    + "," + _seq_fmt_f32(kf.v2)
+                    + "," + _seq_fmt_f32(kf.v3)
+                    + "," + _seq_fmt_f32(kf.v4)
+                    + "," + _seq_fmt_f32(kf.v5)
+                    + '],"rot":[' + _seq_fmt_f32(kf.rot_x)
+                    + "," + _seq_fmt_f32(kf.rot_y)
+                    + "," + _seq_fmt_f32(kf.rot_z)
+                    + '],"fov":' + _seq_fmt_f32(kf.fov_deg)
+                    + ',"interp":' + String(kf.interp)
+                    + ',"label":' + _seq_json_escape(kf.label)
+                    + ',"blend_sec":' + _seq_fmt_f32(kf.blend_sec)
+                    + ',"blend_curve":' + String(Int(kf.blend_curve))
+                    + ',"priority":' + String(kf.priority)
+                    + ',"target_vcam_id":' + String(kf.target_vcam_id)
+                    + "}"
+                )
+            ks += "]"
+            ts += (
+                '{"id":' + String(tr.track_id)
+                + ',"kind":' + String(tr.kind)
+                + ',"name":' + _seq_json_escape(tr.name)
+                + ',"target_entity_id":' + String(tr.target_entity_id)
+                + ',"muted":' + ("true" if tr.muted else "false")
+                + ',"curve_track_idx":' + String(tr.curve_track_idx)
+                + ',"keyframes":' + ks
+                + "}"
+            )
+        ts += "]"
+        var cts = String("[")
+        for ci in range(len(self.curve_tracks)):
+            if ci > 0:
+                cts += ","
+            ref ct = self.curve_tracks[ci]
+            var bks = String("[")
+            for ki in range(len(ct.keyframes)):
+                if ki > 0:
+                    bks += ","
+                ref bkf = ct.keyframes[ki]
+                bks += (
+                    '{"t":' + _seq_fmt_f32(bkf.time_sec)
+                    + ',"v":' + _seq_fmt_f32(bkf.value)
+                    + ',"in_dt":' + _seq_fmt_f32(bkf.in_dt)
+                    + ',"in_dv":' + _seq_fmt_f32(bkf.in_dv)
+                    + ',"out_dt":' + _seq_fmt_f32(bkf.out_dt)
+                    + ',"out_dv":' + _seq_fmt_f32(bkf.out_dv)
+                    + ',"mode":' + String(bkf.tangent_mode)
+                    + "}"
+                )
+            bks += "]"
+            cts += (
+                '{"id":' + String(ct.track_id)
+                + ',"name":' + _seq_json_escape(ct.name)
+                + ',"channel":' + _seq_json_escape(ct.channel)
+                + ',"min_value":' + _seq_fmt_f32(ct.min_value)
+                + ',"max_value":' + _seq_fmt_f32(ct.max_value)
+                + ',"muted":' + ("true" if ct.muted else "false")
+                + ',"keyframes":' + bks
+                + "}"
+            )
+        cts += "]"
+        return (
+            '{"format":"flseq","version":' + String(FLSEQ_FORMAT_VERSION)
+            + ',"name":' + _seq_json_escape(self.name)
+            + ',"fps":' + String(self.fps)
+            + ',"duration_sec":' + _seq_fmt_f32(self.duration_sec)
+            + ',"tracks":' + ts
+            + ',"curve_tracks":' + cts
+            + "}"
+        )
+
+    def write_bin(self, mut w: BlobWriter):
+        """Writes `.flseq` v3 binary blob preserving `blend_sec`, `blend_curve`, `priority`,
+        `target_vcam_id`, and `curve_tracks` (`#096`)."""
+        w.begin(FLSEQ_BIN_TAG, FLSEQ_FORMAT_VERSION)
+        w.text(self.name)
+        w.integer(self.fps)
+        w.f32(self.duration_sec)
+        w.integer(len(self.tracks))
+        for ti in range(len(self.tracks)):
+            ref tr = self.tracks[ti]
+            w.integer(tr.track_id)
+            w.integer(tr.kind)
+            w.text(tr.name)
+            w.integer(tr.target_entity_id)
+            w.boolean(tr.muted)
+            w.integer(tr.curve_track_idx)
+            w.integer(len(tr.keyframes))
+            for ki in range(len(tr.keyframes)):
+                ref kf = tr.keyframes[ki]
+                w.f32(kf.time_sec)
+                w.f32(kf.v0)
+                w.f32(kf.v1)
+                w.f32(kf.v2)
+                w.f32(kf.v3)
+                w.f32(kf.v4)
+                w.f32(kf.v5)
+                w.f32(kf.rot_x)
+                w.f32(kf.rot_y)
+                w.f32(kf.rot_z)
+                w.f32(kf.fov_deg)
+                w.integer(kf.interp)
+                w.text(kf.label)
+                w.f32(kf.blend_sec)
+                w.u8(kf.blend_curve)
+                w.integer(kf.priority)
+                w.integer(kf.target_vcam_id)
+        w.integer(len(self.curve_tracks))
+        for ci in range(len(self.curve_tracks)):
+            ref ct = self.curve_tracks[ci]
+            w.integer(ct.track_id)
+            w.text(ct.name)
+            w.text(ct.channel)
+            w.f32(ct.min_value)
+            w.f32(ct.max_value)
+            w.boolean(ct.muted)
+            w.integer(len(ct.keyframes))
+            for ki in range(len(ct.keyframes)):
+                ref bkf = ct.keyframes[ki]
+                w.f32(bkf.time_sec)
+                w.f32(bkf.value)
+                w.f32(bkf.in_dt)
+                w.f32(bkf.in_dv)
+                w.f32(bkf.out_dt)
+                w.f32(bkf.out_dv)
+                w.integer(bkf.tangent_mode)
+        w.end()
+
+    def to_flseq_bin(self) -> List[UInt8]:
+        var w = BlobWriter()
+        self.write_bin(w)
+        return w.data.copy()
+
+    @staticmethod
+    def read_bin(mut r: BlobReader) raises -> Self:
+        """Reads `.flseq` v1..v3 binary blob, preserving `blend_sec` and `curve_tracks`."""
+        var ver = r.enter(FLSEQ_BIN_TAG, FLSEQ_FORMAT_VERSION)
+        var name = r.text()
+        var fps = max(1, r.integer())
+        var dur = max(Float32(0.05), r.f32())
+        var out = Self(name, fps, dur)
+        var nt = max(0, r.integer())
+        for _ in range(nt):
+            var tid = r.integer()
+            var kind = r.integer()
+            var tname = r.text()
+            var teid = r.integer()
+            var muted = r.boolean()
+            var ct_idx = r.integer() if ver >= 3 else -1
+            var tr = SequenceTrack(tid, kind, tname, teid, ct_idx)
+            tr.muted = muted
+            var nk = max(0, r.integer())
+            for _ in range(nk):
+                var t_val = r.f32()
+                var v0 = r.f32()
+                var v1 = r.f32()
+                var v2 = r.f32()
+                var v3 = r.f32()
+                var v4 = r.f32()
+                var v5 = r.f32()
+                var rx = r.f32()
+                var ry = r.f32()
+                var rz = r.f32()
+                var fov = r.f32()
+                var interp = r.integer()
+                var lbl = r.text()
+                var b_sec = r.f32() if ver >= 2 else Float32(0.0)
+                var b_curve = r.u8() if ver >= 2 else SEQ_CAM_BLEND_SMOOTHSTEP
+                var prio = r.integer() if ver >= 2 else 1000
+                var tvcam = r.integer() if ver >= 2 else -1
+                tr.add_keyframe_sorted(
+                    SequenceKeyframe(
+                        t_val, v0, v1, v2, v3, v4, v5, fov, interp, lbl, rx, ry, rz,
+                        b_sec, b_curve, prio, tvcam,
+                    )
+                )
+            out.tracks.append(tr^)
+        if ver >= 3 and r.remaining() > 0:
+            var nct = max(0, r.integer())
+            for _ in range(nct):
+                var ctid = r.integer()
+                var ctname = r.text()
+                var ctch = r.text()
+                var cmin = r.f32()
+                var cmax = r.f32()
+                var cmuted = r.boolean()
+                var ct = SequenceCurveTrack(ctid, ctname, ctch, cmin, cmax, cmuted)
+                var nbk = max(0, r.integer())
+                for _ in range(nbk):
+                    var bt = r.f32()
+                    var bv = r.f32()
+                    var idt = r.f32()
+                    var idv = r.f32()
+                    var odt = r.f32()
+                    var odv = r.f32()
+                    var tmode = r.integer()
+                    ct.add_keyframe_sorted(
+                        SequenceCurveKeyframe(bt, bv, idt, idv, odt, odv, tmode)
+                    )
+                out.curve_tracks.append(ct^)
+        r.leave()
+        return out^
+
+    @staticmethod
+    def from_flseq_bin(data: List[UInt8]) raises -> Self:
+        var r = BlobReader(data.copy())
+        return Self.read_bin(r)
 
     @staticmethod
     def from_flseq_json(json_str: String) raises -> Self:
@@ -269,7 +636,8 @@ struct SequenceAsset(Copyable, Movable):
                 var kind = doc.integer(doc.object_get(tn, "kind"), SEQ_TRACK_ENTITY_TRS)
                 var tname = doc.text(doc.object_get(tn, "name"), "Track")
                 var teid = doc.integer(doc.object_get(tn, "target_entity_id"), -1)
-                var tr = SequenceTrack(tid, kind, tname, teid)
+                var ct_idx = doc.integer(doc.object_get(tn, "curve_track_idx"), -1)
+                var tr = SequenceTrack(tid, kind, tname, teid, ct_idx)
                 tr.muted = doc.boolean(doc.object_get(tn, "muted"), False)
                 var k_arr = doc.object_get(tn, "keyframes")
                 if k_arr >= 0 and doc.nodes[k_arr].kind == 4:
@@ -312,6 +680,38 @@ struct SequenceAsset(Copyable, Movable):
                             )
                         )
                 out.tracks.append(tr^)
+        var ct_arr = doc.object_get(doc.root, "curve_tracks")
+        if ct_arr >= 0 and doc.nodes[ct_arr].kind == 4:
+            var nct = doc.array_size(ct_arr)
+            for ci in range(nct):
+                var cn = doc.at(ct_arr, ci)
+                if cn < 0 or doc.nodes[cn].kind != 5:
+                    continue
+                var ctid = doc.integer(doc.object_get(cn, "id"), ci + 1)
+                var ctname = doc.text(doc.object_get(cn, "name"), "Curve")
+                var ctch = doc.text(doc.object_get(cn, "channel"), "value")
+                var cmin = Float32(doc.number(doc.object_get(cn, "min_value"), 0.0))
+                var cmax = Float32(doc.number(doc.object_get(cn, "max_value"), 1.0))
+                var cmuted = doc.boolean(doc.object_get(cn, "muted"), False)
+                var ct = SequenceCurveTrack(ctid, ctname, ctch, cmin, cmax, cmuted)
+                var bk_arr = doc.object_get(cn, "keyframes")
+                if bk_arr >= 0 and doc.nodes[bk_arr].kind == 4:
+                    for ki in range(doc.array_size(bk_arr)):
+                        var bkn = doc.at(bk_arr, ki)
+                        if bkn < 0 or doc.nodes[bkn].kind != 5:
+                            continue
+                        ct.add_keyframe_sorted(
+                            SequenceCurveKeyframe(
+                                Float32(doc.number(doc.object_get(bkn, "t"), 0.0)),
+                                Float32(doc.number(doc.object_get(bkn, "v"), 0.0)),
+                                Float32(doc.number(doc.object_get(bkn, "in_dt"), -0.1)),
+                                Float32(doc.number(doc.object_get(bkn, "in_dv"), 0.0)),
+                                Float32(doc.number(doc.object_get(bkn, "out_dt"), 0.1)),
+                                Float32(doc.number(doc.object_get(bkn, "out_dv"), 0.0)),
+                                doc.integer(doc.object_get(bkn, "mode"), 0),
+                            )
+                        )
+                out.curve_tracks.append(ct^)
         return out^
 
 
@@ -562,6 +962,14 @@ def _sys_sequence_player_update(
                     val = a.v0 + (b.v0 - a.v0) * s
                 sp.curve_names.append(tr.name)
                 sp.curve_values.append(val)
+
+        # Evaluate `.flseq` v3 `curve_tracks`
+        for ci in range(len(sp.sequence.curve_tracks)):
+            ref ct = sp.sequence.curve_tracks[ci]
+            if ct.muted or len(ct.keyframes) == 0:
+                continue
+            sp.curve_names.append(ct.name)
+            sp.curve_values.append(ct.evaluate_at(next_t))
 
 
 struct SequencePlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):

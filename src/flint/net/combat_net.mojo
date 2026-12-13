@@ -36,7 +36,7 @@ from flint.core.detmath import det_atan2, det_cos, det_sin, f32_bits
 from flint.core.detsort import mix64
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
-from flint.ecs.world import Component, ParallelCommands, STORAGE_SPARSE, STORAGE_TABLE, World, comp_hash64
+from flint.ecs.world import Component, Entity, ParallelCommands, STORAGE_SPARSE, STORAGE_TABLE, World, comp_hash64
 from flint.gameplay.combat import (
     CombatStateComponent,
     DMG_PHYSICAL,
@@ -1096,17 +1096,31 @@ def _sys_combat_net_record(
             cnr.has_static_body_sync = True
             cnr.static_occlusion_syncs += 1
 
-    var mask = world.bit_for[HurtboxComponent]()
-    var entities = world.query_entities(mask)
+    var b_hurt = world.bit_for[HurtboxComponent]()
+    var b_rig = world.bit_for[MultiPartHurtboxRig]()
+    var hurt_entities = world.query_entities(b_hurt)
+    var rig_entities = world.query_entities(b_rig)
+    var seen_ents = Dict[UInt64, Bool]()
+    var entities = List[Entity](capacity=len(hurt_entities) + len(rig_entities))
+    for i in range(len(hurt_entities)):
+        var bits = hurt_entities[i].to_bits()
+        if not seen_ents.get(bits, False):
+            seen_ents[bits] = True
+            entities.append(hurt_entities[i])
+    for i in range(len(rig_entities)):
+        var bits = rig_entities[i].to_bits()
+        if not seen_ents.get(bits, False):
+            seen_ents[bits] = True
+            entities.append(rig_entities[i])
+
     var poses = List[HitboxPose](capacity=len(entities) * 4)
     for i in range(len(entities)):
         var e = entities[i]
+        var rig_comp_opt = world.get_ptr[MultiPartHurtboxRig](e)
         var hb_opt = world.get_ptr[HurtboxComponent](e)
-        if not hb_opt:
-            continue
-        ref hb = hb_opt.value()[unsafe_offset=0]
-        if not hb.enabled:
-            continue
+        if not rig_comp_opt:
+            if not hb_opt or not hb_opt.value()[unsafe_offset=0].enabled:
+                continue
         var pos = Vec3()
         var rot = Quat.identity()
         var gt_opt = world.get_ptr[GlobalTransform](e)
@@ -1119,7 +1133,6 @@ def _sys_combat_net_record(
                 pos = lt_opt.value()[unsafe_offset=0].translation
                 rot = lt_opt.value()[unsafe_offset=0].rotation
         var eid = Int(e.index)
-        var rig_comp_opt = world.get_ptr[MultiPartHurtboxRig](e)
         if rig_comp_opt:
             rig_comp_opt.value()[unsafe_offset=0].emit_world_poses(pos, rot, poses)
             cnr.rig_cache_hits += 1
@@ -1163,8 +1176,25 @@ struct CombatNetPlugin(EnginePlugin, Copyable, Movable):
         return "CombatNetPlugin"
 
     def build(self, mut app: EngineApp):
+        _ = app.world.register_component[HurtboxComponent]()
         _ = app.world.register_component[MultiPartHurtboxRig]()
         app.insert_resource[CombatNetResource](
             CombatNetResource(self.max_rewind_ms, self.killcam_fps)
         )
-        _ = app.add_system(STAGE_FIXED_UPDATE, "combat_net_record", _sys_combat_net_record)
+        var b_hurt = app.world.bit_for[HurtboxComponent]()
+        var b_rig = app.world.bit_for[MultiPartHurtboxRig]()
+        var b_gt = app.world.bit_for[GlobalTransform]()
+        var b_lt = app.world.bit_for[LocalTransform]()
+        var r_reads = List[UInt64]()
+        r_reads.append(FixedTime.RESOURCE_ID)
+        r_reads.append(PhysicsWorld.RESOURCE_ID)
+        var r_writes = List[UInt64]()
+        r_writes.append(CombatNetResource.RESOURCE_ID)
+        _ = app.add_system(
+            STAGE_FIXED_UPDATE,
+            "combat_net_record",
+            _sys_combat_net_record,
+            reads=b_hurt.union(b_rig).union(b_gt).union(b_lt),
+            res_reads=r_reads,
+            res_writes=r_writes,
+        )

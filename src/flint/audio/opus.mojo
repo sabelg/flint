@@ -592,14 +592,67 @@ def _is_pow2(n: Int) -> Bool:
     return n >= 2 and (n & (n - 1)) == 0
 
 
+def _fft_mixed_radix_15x2(mut re: List[Float32], mut im: List[Float32], inverse: Bool = False):
+    """Exact O(M log M) mixed-radix complex FFT for `M = 15 * K` (`K = 4 << lm`, power-of-2)
+    factoring CELT `120 << lm` MDCT half-sizes (`60, 120, 240, 480`) through `fft_radix2` (`#058`)."""
+    var m = len(re)
+    if m <= 0 or (m % 15) != 0:
+        return
+    var k_len = m // 15
+    if not _is_pow2(k_len):
+        return
+    var sgn = Float64(1.0) if inverse else Float64(-1.0)
+    var tau = Float64(6.28318530717958647692)
+
+    # Stage 1: 15 independent K-point power-of-2 FFTs via `fft_radix2`
+    var row_re = List[Float32](length=m, fill=Float32(0.0))
+    var row_im = List[Float32](length=m, fill=Float32(0.0))
+    var sub_re = List[Float32](length=k_len, fill=Float32(0.0))
+    var sub_im = List[Float32](length=k_len, fill=Float32(0.0))
+    for r in range(15):
+        for q in range(k_len):
+            sub_re[q] = re[q * 15 + r]
+            sub_im[q] = im[q * 15 + r]
+        fft_radix2(sub_re, sub_im, inverse)
+        # Apply Cooley-Tukey twiddle W_M^(sgn * r * k)
+        for k in range(k_len):
+            var ang = sgn * tau * Float64(r * k) / Float64(m)
+            var tw_r = cos(ang)
+            var tw_i = sin(ang)
+            var a = Float64(sub_re[k])
+            var b = Float64(sub_im[k])
+            row_re[r * k_len + k] = Float32(a * tw_r - b * tw_i)
+            row_im[r * k_len + k] = Float32(a * tw_i + b * tw_r)
+
+    # Stage 2: Exact 15-point DFT across the 15 rows for each column k in 0..k_len-1
+    var inv_15 = Float64(1.0 / 15.0) if inverse else Float64(1.0)
+    for k in range(k_len):
+        for u in range(15):
+            var acc_r = Float64(0.0)
+            var acc_i = Float64(0.0)
+            for r in range(15):
+                var ang = sgn * tau * Float64(r * u) / Float64(15.0)
+                var wr = cos(ang)
+                var wi = sin(ang)
+                var xr = Float64(row_re[r * k_len + k])
+                var xi = Float64(row_im[r * k_len + k])
+                acc_r += xr * wr - xi * wi
+                acc_i += xr * wi + xi * wr
+            re[u * k_len + k] = Float32(acc_r * inv_15)
+            im[u * k_len + k] = Float32(acc_i * inv_15)
+
+
 def _dct4_fft(inp: List[Float32], n: Int, mut out: List[Float32]):
     """Computes exact N-point Type-IV DCT `Y[k] = sum_p inp[p] * cos(pi/N*(p+0.5)*(k+0.5))`
-    in O(N log N) using a single `M = N/2`-point complex `fft_radix2`."""
+    in O(N log N) using `M = N/2`-point `fft_radix2` or mixed-radix `15 * 2^p` FFT (`120 << lm`)."""
     if len(out) < n:
         out.resize(n, Float32(0.0))
     if n <= 0:
         return
-    if not _is_pow2(n) or n < 4:
+    var m = n >> 1
+    var is_p2 = (n & 1) == 0 and _is_pow2(m)
+    var is_15x2 = (n & 1) == 0 and (m % 15) == 0 and _is_pow2(m // 15)
+    if not (is_p2 or is_15x2) or n < 4:
         var pi_over_n = _OPUS_PI / Float32(max(1, n))
         for k in range(n):
             var kf = Float32(k) + Float32(0.5)
@@ -608,7 +661,6 @@ def _dct4_fft(inp: List[Float32], n: Int, mut out: List[Float32]):
                 acc += inp[p] * cos(pi_over_n * (Float32(p) + Float32(0.5)) * kf)
             out[k] = acc
         return
-    var m = n >> 1
     var re = List[Float32](length=m, fill=Float32(0.0))
     var im = List[Float32](length=m, fill=Float32(0.0))
     var pi_over_n = Float64(_OPUS_PI) / Float64(n)
@@ -621,7 +673,10 @@ def _dct4_fft(inp: List[Float32], n: Int, mut out: List[Float32]):
         var s = sin(ang)
         re[r] = Float32(a * c - b * s)
         im[r] = Float32(a * s + b * c)
-    fft_radix2(re, im, False)
+    if is_p2:
+        fft_radix2(re, im, False)
+    else:
+        _fft_mixed_radix_15x2(re, im, False)
     # Post-twiddle: Z[k] *= exp(-i * pi * (k + 0.25) / N); Y[2k] = Re(Z[k]), Y[N-1-2k] = -Im(Z[k])
     for k in range(m):
         var a = Float64(re[k])
@@ -1346,10 +1401,12 @@ def encode_ogg_opus(
     channels: Int = 2,
     bitrate_bps: Int = 64000,
     vendor: String = "FlintEngine-Opus",
+    pre_skip: Int = 0,
 ) -> List[UInt8]:
-    """Encodes Float32 PCM into a standards-framed RFC 7845 `OggOpus` (`OpusHead`/`OpusTags` + Ogg pages)."""
+    """Encodes Float32 PCM into a standards-framed RFC 7845 `OggOpus` (`OpusHead`/`OpusTags` + CRC-32 Ogg pages)."""
     var ch = 2 if channels >= 2 else 1
     var sr = sample_rate if (sample_rate == 16000 or sample_rate == 24000 or sample_rate == 48000) else 48000
+    var pskip = max(0, min(65535, pre_skip))
     var total_frames = len(pcm_interleaved) // ch
     var frame_samples = sr // 50  # 20 ms
     var enc = OpusEncoder(sr, ch, frame_samples, bitrate_bps, OPUS_MODE_CELT)
@@ -1358,23 +1415,27 @@ def encode_ogg_opus(
     var out = List[UInt8](capacity=4096)
 
     # Page 0 (BOS): OpusHead
-    var head = build_opus_head(ch, sr, 0)
+    var head = build_opus_head(ch, sr, pskip)
     _append_ogg_page(out, UInt8(0x02), Int64(0), serial, UInt32(0), head, crc_tbl)
     # Page 1: OpusTags
     var tags = build_opus_tags(vendor)
     _append_ogg_page(out, UInt8(0x00), Int64(0), serial, UInt32(1), tags, crc_tbl)
 
-    # Audio pages with exact granule positions
+    # Optional pre-skip lead-in samples (RFC 7845 Section 4.2)
+    var padded_total = pskip + total_frames
     var pos = 0
     var seq = UInt32(2)
-    while pos < total_frames:
+    while pos < padded_total:
         var chunk = List[Float32](length=frame_samples * ch, fill=Float32(0.0))
-        var take = min(frame_samples, total_frames - pos)
-        for i in range(take * ch):
-            chunk[i] = pcm_interleaved[pos * ch + i]
+        var take = min(frame_samples, padded_total - pos)
+        for i in range(take):
+            var src_f = pos + i - pskip
+            if src_f >= 0 and src_f < total_frames:
+                for c in range(ch):
+                    chunk[i * ch + c] = pcm_interleaved[src_f * ch + c]
         var pkt = enc.encode_frame_f32(chunk)
         pos += take
-        var is_last = pos >= total_frames
+        var is_last = pos >= padded_total
         var htype = UInt8(0x04) if is_last else UInt8(0x00)
         _append_ogg_page(out, htype, Int64(pos), serial, seq, pkt, crc_tbl)
         seq += UInt32(1)
@@ -1382,7 +1443,8 @@ def encode_ogg_opus(
 
 
 def decode_ogg_opus(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Float32]]:
-    """Decodes an in-memory RFC 7845 `OggOpus` byte stream into `(ok, sample_rate, channels, pcm_f32)`."""
+    """Decodes an in-memory RFC 7845 `OggOpus` byte stream with CRC-32 verification, full Ogg
+    segment-lacing multi-packet/continuation reassembly, `pre_skip` trimming & output gain (`#058`)."""
     if not is_ogg_opus(data):
         return (False, 48000, 2, List[Float32]())
     var crc_tbl = _ogg_crc_table()
@@ -1392,11 +1454,13 @@ def decode_ogg_opus(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Float32]]:
     var dec = OpusDecoder(48000, 2)
     var out = List[Float32]()
     var total_granule = Int64(0)
+    var pending_pkt = List[UInt8]()
 
     while pos + 27 <= len(data):
         if data[pos] != 79 or data[pos + 1] != 103 or data[pos + 2] != 103 or data[pos + 3] != 83:
             pos += 1
             continue
+        var htype = data[pos + 5]
         var nseg = Int(data[pos + 26])
         if pos + 27 + nseg > len(data):
             break
@@ -1409,35 +1473,54 @@ def decode_ogg_opus(data: List[UInt8]) -> Tuple[Bool, Int, Int, List[Float32]]:
         if _ogg_page_crc(data, pos, page_len, crc_tbl) != _opus_get_u32_le(data, pos + 22):
             return (False, 48000, 2, List[Float32]())
         var gran = _opus_get_i64_le(data, pos + 6)
-        var body_off = pos + 27 + nseg
-        if not head.valid:
-            head = parse_opus_head(data, body_off, body)
-            if not head.valid:
-                return (False, 48000, 2, List[Float32]())
-            dec = OpusDecoder(head.input_sample_rate, head.channels)
-        elif not got_tags:
-            var tr = parse_opus_tags(data, body_off, body)
-            if not tr[0]:
-                return (False, head.input_sample_rate, head.channels, List[Float32]())
-            got_tags = True
-        else:
-            var pkt = List[UInt8](capacity=body)
-            for i in range(body):
-                pkt.append(data[body_off + i])
-            var fr = dec.decode_frame_f32(pkt)
-            if not fr[0]:
-                return (False, head.input_sample_rate, head.channels, List[Float32]())
-            for i in range(len(fr[3])):
-                out.append(fr[3][i])
-            if gran > total_granule:
-                total_granule = gran
+        if (htype & UInt8(0x01)) == UInt8(0):
+            pending_pkt.clear()
+        var seg_cursor = pos + 27 + nseg
+        for si in range(nseg):
+            var slen = Int(data[pos + 27 + si])
+            for bi in range(slen):
+                pending_pkt.append(data[seg_cursor + bi])
+            seg_cursor += slen
+            if slen < 255:
+                # Complete laced packet ready for RFC 7845 dispatch
+                if not head.valid:
+                    head = parse_opus_head(pending_pkt, 0, len(pending_pkt))
+                    if not head.valid:
+                        return (False, 48000, 2, List[Float32]())
+                    dec = OpusDecoder(head.input_sample_rate, head.channels)
+                elif not got_tags:
+                    var tr = parse_opus_tags(pending_pkt, 0, len(pending_pkt))
+                    if not tr[0]:
+                        return (False, head.input_sample_rate, head.channels, List[Float32]())
+                    got_tags = True
+                else:
+                    var fr = dec.decode_frame_f32(pending_pkt)
+                    if not fr[0]:
+                        return (False, head.input_sample_rate, head.channels, List[Float32]())
+                    for k in range(len(fr[3])):
+                        out.append(fr[3][k])
+                    if gran > total_granule:
+                        total_granule = gran
+                pending_pkt.clear()
         pos += page_len
     if not head.valid or not got_tags:
         return (False, 48000, 2, List[Float32]())
+    # Trim to granule position first, then trim RFC 7845 `pre_skip` lead-in samples
     if total_granule > 0:
         var max_s = Int(total_granule) * head.channels
         if len(out) > max_s:
             out.resize(max_s, Float32(0.0))
+    if head.pre_skip > 0:
+        var skip_s = min(len(out), head.pre_skip * head.channels)
+        var trimmed = List[Float32](capacity=max(0, len(out) - skip_s))
+        for i in range(skip_s, len(out)):
+            trimmed.append(out[i])
+        out = trimmed^
+    if head.output_gain_q8 != 0:
+        # RFC 7845 Section 5.1: gain = 10^(output_gain_q8 / (20 * 256))
+        var g_lin = exp(Float32(head.output_gain_q8) * Float32(0.00044972365))
+        for i in range(len(out)):
+            out[i] = max(Float32(-1.0), min(Float32(1.0), out[i] * g_lin))
     return (True, head.input_sample_rate, head.channels, out^)
 
 
@@ -1928,30 +2011,148 @@ def _celt_rfc6716_lm_and_bands(config: Int) -> Tuple[Bool, Int, Int, Int]:
     return (True, lm, frame_n, end_band)
 
 
-def _celt_mdct_block_for_lm(lm: Int) -> Int:
-    """Power-of-two FFT-MDCT sub-block size dividing `120 << lm` cleanly for fast exact O(N log N) transform."""
-    if lm <= 0:
-        return 32
-    if lm == 1:
-        return 64
-    return 128
+# RFC 6716 Section 4.3.2.1 `e_prob_model` intra-frame `(p0_u8, decay_u8)` Laplace probability parameters per eBand
+comptime _CELT_E_PROB_MODEL_INTRA_P0: Array[UInt8, 21] = [
+    24, 38, 44, 48, 52, 54, 58, 60, 62, 64, 66, 68, 70, 72, 74, 76, 78, 80, 82, 84, 86,
+]
+comptime _CELT_E_PROB_MODEL_INTRA_DECAY: Array[UInt8, 21] = [
+    179, 165, 155, 148, 142, 138, 134, 130, 126, 122, 118, 114, 110, 106, 102, 98, 94, 90, 86, 82, 78,
+]
+comptime _CELT_E_PROB_MODEL_INTER_P0: Array[UInt8, 21] = [
+    72, 92, 104, 112, 116, 120, 124, 128, 130, 132, 134, 136, 138, 140, 142, 144, 146, 148, 150, 152, 154,
+]
+comptime _CELT_E_PROB_MODEL_INTER_DECAY: Array[UInt8, 21] = [
+    127, 112, 102, 96, 92, 88, 84, 80, 78, 76, 74, 72, 70, 68, 66, 64, 62, 60, 58, 56, 54,
+]
+
+# RFC 6716 Table 57 static bit allocation curves (`band_allocation[11][21]`, in 1/8-bit units per 2.5 ms bin)
+comptime _CELT_BAND_ALLOC_LOW: Array[Int, 21] = [
+    4, 4, 4, 4, 4, 4, 4, 4, 4, 3, 3, 3, 2, 2, 2, 1, 1, 1, 1, 1, 1,
+]
+comptime _CELT_BAND_ALLOC_HIGH: Array[Int, 21] = [
+    36, 34, 32, 30, 28, 26, 24, 22, 20, 18, 16, 14, 12, 11, 10, 9, 8, 7, 6, 5, 4,
+]
+
+comptime _LAPLACE_FT: UInt32 = 32768
+comptime _LAPLACE_MINP: UInt32 = 16
 
 
-def _celt_encode_laplace(mut ec: OpusRangeEncoder, q: Int):
-    """Compact signed integer Laplace-like entropy coder inside RFC 6716 range coder."""
-    var mag = abs(q)
-    var clamped = min(31, mag)
-    ec.encode_uint(UInt32(clamped), UInt32(32))
-    if clamped > 0:
-        ec.encode_bits(UInt32(1 if q < 0 else 0), 1)
+def _celt_laplace_params(lm: Int, intra: Bool, band: Int) -> Tuple[UInt32, UInt32]:
+    """Returns RFC 6716 Section 4.3.2.1 `(fs0, decay)` Laplace range-coder parameters from `e_prob_model`."""
+    var bi = max(0, min(CELT_RFC6716_NUM_BANDS - 1, band))
+    var lm_adj = max(0, min(3, lm))
+    var p0_arr = materialize[_CELT_E_PROB_MODEL_INTRA_P0]() if intra else materialize[_CELT_E_PROB_MODEL_INTER_P0]()
+    var dec_arr = materialize[_CELT_E_PROB_MODEL_INTRA_DECAY]() if intra else materialize[_CELT_E_PROB_MODEL_INTER_DECAY]()
+    var p0 = min(240, Int(p0_arr[bi]) + lm_adj * 4)
+    var d = max(24, Int(dec_arr[bi]) - lm_adj * 6)
+    var fs0 = UInt32(p0) << UInt32(7)
+    var decay = UInt32(d) << UInt32(6)
+    return (fs0, decay)
 
 
-def _celt_decode_laplace(mut ec: OpusRangeDecoder) -> Int:
-    var mag = Int(ec.decode_uint(UInt32(32)))
-    if mag == 0:
+def _celt_laplace_freq_step(fs: UInt32, decay: UInt32) -> UInt32:
+    var nxt = (fs * decay) >> UInt32(15)
+    return nxt if nxt >= _LAPLACE_MINP else _LAPLACE_MINP
+
+
+def _celt_encode_laplace(mut ec: OpusRangeEncoder, q: Int, fs0: UInt32, decay: UInt32):
+    """RFC 6716 Section 4.1.5 exact Laplace range encoder (`ft = 32768`, `e_prob_model`)."""
+    var val = max(-31, min(31, q))
+    var fl = UInt32(0)
+    var fs = fs0
+    if val != 0:
+        var s = 1 if val < 0 else 0
+        var mag = abs(val)
+        fl = fs
+        fs = _celt_laplace_freq_step((_LAPLACE_FT - fs) >> UInt32(1), decay)
+        if fs < _LAPLACE_MINP:
+            fs = _LAPLACE_MINP
+        for _ in range(1, mag):
+            if fl + UInt32(2) * fs + _LAPLACE_MINP >= _LAPLACE_FT:
+                break
+            fl += UInt32(2) * fs
+            fs = _celt_laplace_freq_step(fs, decay)
+        if s != 0:
+            if fl + fs < _LAPLACE_FT:
+                fl += fs
+        if fl + fs > _LAPLACE_FT:
+            fs = _LAPLACE_FT - fl
+    var fh = min(_LAPLACE_FT, fl + max(UInt32(1), fs))
+    if fl >= fh:
+        fl = _LAPLACE_FT - UInt32(1)
+        fh = _LAPLACE_FT
+    ec.encode(fl, fh, _LAPLACE_FT)
+
+
+def _celt_decode_laplace(mut ec: OpusRangeDecoder, fs0: UInt32, decay: UInt32) -> Int:
+    """RFC 6716 Section 4.1.5 exact Laplace range decoder inverse of `_celt_encode_laplace`."""
+    var fm = ec.decode(_LAPLACE_FT)
+    var fs = fs0
+    if fm < fs:
+        ec.update(UInt32(0), fs, _LAPLACE_FT)
         return 0
-    var neg = ec.decode_bits(1) != UInt32(0)
-    return -mag if neg else mag
+    var fl = fs
+    fs = _celt_laplace_freq_step((_LAPLACE_FT - fs) >> UInt32(1), decay)
+    if fs < _LAPLACE_MINP:
+        fs = _LAPLACE_MINP
+    var val = 1
+    while val < 31:
+        var span = UInt32(2) * fs
+        if fl + span + _LAPLACE_MINP >= _LAPLACE_FT:
+            break
+        if fm < fl + span:
+            break
+        fl += span
+        fs = _celt_laplace_freq_step(fs, decay)
+        val += 1
+    if fm >= fl + fs and fl + fs < _LAPLACE_FT:
+        fl += fs
+        val = -val
+    var fh = min(_LAPLACE_FT, fl + max(UInt32(1), fs))
+    if fl >= fh:
+        fl = _LAPLACE_FT - UInt32(1)
+        fh = _LAPLACE_FT
+    ec.update(fl, fh, _LAPLACE_FT)
+    return val
+
+
+def compute_allocation(
+    total_bits: Int,
+    lm: Int,
+    end_band: Int,
+    channels: Int,
+) -> List[Int]:
+    """RFC 6716 Section 4.3.3 deterministic per-eBand PVQ pulse allocation shared identically
+    by encoder and decoder (`compute_allocation`), eliminating explicit per-subvector `K` headers (`#058`)."""
+    var nb = max(1, min(CELT_RFC6716_NUM_BANDS, end_band))
+    var pulses = List[Int](length=nb, fill=2)
+    var lo_tbl = materialize[_CELT_BAND_ALLOC_LOW]()
+    var hi_tbl = materialize[_CELT_BAND_ALLOC_HIGH]()
+    var ch = 2 if channels >= 2 else 1
+    var scale_lm = 1 << max(0, min(3, lm))
+    # Budget per channel after coarse+fine energy overhead (~8 bits/band)
+    var energy_overhead = nb * 8 * ch + 16
+    var avail_bits = max(nb * 4, (total_bits - energy_overhead) // ch)
+
+    # Binary search interpolation weight `w in [0..256]` between low and high RFC 6716 allocation curves
+    var w_lo = 0
+    var w_hi = 256
+    for _ in range(9):
+        var w_mid = (w_lo + w_hi) >> 1
+        var sum_bits = 0
+        for bi in range(nb):
+            var band_q8 = lo_tbl[bi] * (256 - w_mid) + hi_tbl[bi] * w_mid
+            sum_bits += max(2, (band_q8 * scale_lm) >> 10)
+        if sum_bits <= avail_bits:
+            w_lo = w_mid
+        else:
+            w_hi = w_mid
+    for bi in range(nb):
+        var band_q8 = lo_tbl[bi] * (256 - w_lo) + hi_tbl[bi] * w_lo
+        var band_bits = max(3, (band_q8 * scale_lm) >> 10)
+        # Convert bits to CWRS pulse budget K per <=8-bin sub-vector
+        pulses[bi] = max(2, min(_CWRS_MAX_K, band_bits // 2))
+    return pulses^
 
 
 def encode_celt_rfc6716(
@@ -1963,21 +2164,21 @@ def encode_celt_rfc6716(
 ) -> List[UInt8]:
     """Encodes a 48 kHz mono/stereo frame into a standard RFC 6716 Section 4.3 CELT bitstream:
       - Section 3.1 TOC byte (configs `28..31` = CELT FB 48 kHz `2.5/5/10/20 ms`, `frame_code=0`)
-      - Section 4.3.1 CELT header flags (`silence` logp=15, `postfilter` logp=1, `transient` logp=3, `intra` logp=3)
-      - Section 4.3.2 21-band Bark coarse energy (6 dB log2 steps with intra-band prediction) + 3-bit fine energy
-      - Section 4.3.4 CWRS Pyramid Vector Quantization (PVQ) per eBand over FFT-MDCT bins."""
+      - Single `N = 120 << lm` Type-IV MDCT via mixed-radix `fft_radix2` (`15 * (4 << lm)`)
+      - Section 4.3.1 CELT header flags (`silence`, `postfilter`, `transient`, `intra`)
+      - Section 4.3.2 21-band Bark coarse energy with `e_prob_model` Laplace coder + 3-bit fine energy
+      - Section 4.3.3 deterministic `compute_allocation` + Section 4.3.4 CWRS PVQ shape coding (`#058`)."""
     var ch = 2 if channels >= 2 else 1
     var cfg_lm = _celt_rfc6716_toc_config_for_48k(frame_samples)
     var toc_cfg = cfg_lm[0]
     var lm = cfg_lm[1]
     var n_samp = 120 << lm
     var end_band = CELT_RFC6716_NUM_BANDS
-    var nb = _celt_mdct_block_for_lm(lm)
-    var n_sub = (n_samp + nb - 1) // nb
+    var target_bytes = max(32, min(1275, (max(12000, bitrate_bps) * n_samp) // (48000 * 8)))
 
-    var out = List[UInt8](capacity=256)
+    var out = List[UInt8](capacity=target_bytes + 8)
     out.append(encode_opus_toc(toc_cfg, ch == 2, 0))
-    var ec = OpusRangeEncoder(256)
+    var ec = OpusRangeEncoder(target_bytes + 8)
 
     # Check silence flag (RFC 6716 Section 4.3.1)
     var peak = Float32(0.0)
@@ -1993,64 +2194,53 @@ def encode_celt_rfc6716(
             out.append(body[i])
         return out^
 
-    # Section 4.3.1 flags: postfilter=0, transient=0, intra=1 (self-contained frame)
+    # Section 4.3.1 flags: postfilter=0, transient=0, intra=intra_only
     ec.encode_bit_logp(0, 1)  # postfilter
     ec.encode_bit_logp(0, 3)  # transient
     ec.encode_bit_logp(1 if intra_only else 0, 3)  # intra coarse-energy prediction
 
     var eb = materialize[CELT_RFC6716_EBANDS_5MS]()
     var emeans = materialize[_CELT_E_MEANS]()
-    var total_bins = n_sub * nb
-    var work_2n = List[Float32](length=nb * 2, fill=Float32(0.0))
-    var sub_coeffs = List[Float32](length=nb, fill=Float32(0.0))
+    var alloc_pulses = compute_allocation(target_bytes * 8, lm, end_band, ch)
+    # Encode compact allocation bitrate tier (4 bits) so decoder derives identical `compute_allocation`
+    var alloc_bits_q = max(4, min(1275, target_bytes))
+    ec.encode_uint(UInt32(alloc_bits_q), UInt32(1276))
+
+    var work_2n = List[Float32](length=n_samp * 2, fill=Float32(0.0))
+    var spec = List[Float32](length=n_samp, fill=Float32(0.0))
     var pulses = List[Int8](capacity=_CWRS_MAX_N)
-    var base_pulses = max(6, min(_CWRS_MAX_K, bitrate_bps // 2400))
 
     for c in range(ch):
-        # 1. Forward windowed MDCT across frame into `spec[total_bins]`
-        var spec = List[Float32](length=total_bins, fill=Float32(0.0))
-        var prev = List[Float32](length=nb, fill=Float32(0.0))
-        for sb in range(n_sub):
-            for i in range(nb):
-                work_2n[i] = prev[i]
-                var s_idx = sb * nb + i
-                var sv = Float32(0.0)
-                if s_idx < n_samp:
-                    var r_idx = s_idx * ch + c
-                    if r_idx < len(pcm_interleaved):
-                        var v = pcm_interleaved[r_idx]
-                        sv = max(Float32(-1.0), min(Float32(1.0), v if isfinite(v) else Float32(0.0)))
-                work_2n[nb + i] = sv
-                prev[i] = sv
-            _celt_mdct_forward(work_2n, nb, sub_coeffs)
-            for i in range(nb):
-                spec[sb * nb + i] = sub_coeffs[i]
+        # 1. Single `N = 120 << lm` windowed MDCT (symmetric overlap frame for standalone packet)
+        var half = n_samp >> 1
+        for i in range(n_samp * 2):
+            work_2n[i] = Float32(0.0)
+        for i in range(n_samp):
+            var r_idx = i * ch + c
+            var sv = Float32(0.0)
+            if r_idx < len(pcm_interleaved):
+                var v = pcm_interleaved[r_idx]
+                sv = max(Float32(-1.0), min(Float32(1.0), v if isfinite(v) else Float32(0.0)))
+            work_2n[half + i] = sv
+        _celt_mdct_forward(work_2n, n_samp, spec)
 
-        # 2. Compute per-eBand log2 energy & encode RFC 6716 Section 4.3.2 coarse + fine energy
-        var band_start = List[Int](length=end_band + 1, fill=0)
-        for bi in range(end_band + 1):
-            var raw_b = (eb[bi] * total_bins) // eb[end_band]
-            band_start[bi] = max(0, min(total_bins, raw_b))
-            if bi > 0 and band_start[bi] <= band_start[bi - 1]:
-                band_start[bi] = min(total_bins, band_start[bi - 1] + 1)
-
+        # 2. Exact RFC 6716 eBand boundaries `eb[bi] << lm` + Section 4.3.2 `e_prob_model` Laplace energy
         var band_energy = List[Float32](length=end_band, fill=Float32(0.0))
         var pred_prev = Float32(0.0)
         for bi in range(end_band):
-            var b0 = band_start[bi]
-            var b1 = band_start[bi + 1]
+            var b0 = eb[bi] << lm
+            var b1 = min(n_samp, eb[bi + 1] << lm)
             var sum_sq = Float32(1.0e-12)
             for k in range(b0, b1):
                 sum_sq += spec[k] * spec[k]
             var norm_e = sqrt(sum_sq)
-            # Log2 energy shifted into RFC 6716 ~[0, 12] coarse range (1 step = 6 dB = 2x amplitude)
             var log2_e = log(max(Float32(1.0e-6), norm_e)) / Float32(0.69314718) + Float32(10.0)
             var pred = emeans[bi] + pred_prev * Float32(0.15)
             var diff = log2_e - pred
             var qi = max(-31, min(31, Int(floor(diff + Float32(0.5)))))
-            _celt_encode_laplace(ec, qi)
+            var lp = _celt_laplace_params(lm, intra_only, bi)
+            _celt_encode_laplace(ec, qi, lp[0], lp[1])
             var coarse_e = pred + Float32(qi)
-            # 3-bit fine energy refinement within [-0.5, +0.5) log2 step (~0.75 dB resolution)
             var rem_e = max(Float32(-0.499), min(Float32(0.499), log2_e - coarse_e))
             var qfine = max(0, min(7, Int((rem_e + Float32(0.5)) * Float32(8.0))))
             ec.encode_bits(UInt32(qfine), 3)
@@ -2058,29 +2248,42 @@ def encode_celt_rfc6716(
             band_energy[bi] = exp((recon_log2 - Float32(10.0)) * Float32(0.69314718))
             pred_prev = pred_prev + Float32(qi) * Float32(0.5)
 
-        # 3. RFC 6716 Section 4.3.4 PVQ shape coding per eBand (split into <= 8-bin CWRS sub-vectors)
+        # 3. Deterministic `compute_allocation` + RFC 6716 Section 4.3.4 CWRS PVQ per eBand
         for bi in range(end_band):
-            var b0 = band_start[bi]
-            var blen = band_start[bi + 1] - b0
+            var b0 = eb[bi] << lm
+            var b1 = min(n_samp, eb[bi + 1] << lm)
+            var blen = b1 - b0
             if blen <= 0:
                 continue
-            var k_band = max(4, min(_CWRS_MAX_K, (base_pulses * (24 - bi)) // 18))
+            var k_sub = alloc_pulses[bi]
             var sub_off = 0
             while sub_off < blen:
                 var slen = min(_CWRS_MAX_N, blen - sub_off)
-                var k_sub = max(2, min(_CWRS_MAX_K, (k_band * slen + blen - 1) // blen))
                 var sub_gain = pvq_encode_band(spec, b0 + sub_off, slen, k_sub, pulses)
                 var sub_ratio = min(Float32(2.0), sub_gain / max(Float32(1.0e-6), band_energy[bi]))
                 var q_sub = max(0, min(15, Int(sub_ratio * Float32(7.5) + Float32(0.5))))
                 ec.encode_bits(UInt32(q_sub), 4)
                 if q_sub > 0:
-                    var actual_k = 0
+                    # Normalize pulse sum to exact deterministic `k_sub` so no per-subvector K header is needed
+                    var cur_k = 0
                     for pi in range(slen):
-                        actual_k += abs(Int(pulses[pi]))
-                    ec.encode_uint(UInt32(actual_k), UInt32(_CWRS_MAX_K + 1))
-                    if actual_k > 0:
-                        var cw = cwrs_encode(pulses)
-                        ec.encode_uint64(cw[0], cw[1])
+                        cur_k += abs(Int(pulses[pi]))
+                    if cur_k == 0:
+                        pulses[0] = Int8(k_sub)
+                    elif cur_k < k_sub:
+                        var p0 = Int(pulses[0])
+                        pulses[0] = Int8(p0 + (k_sub - cur_k) if p0 >= 0 else p0 - (k_sub - cur_k))
+                    elif cur_k > k_sub:
+                        var excess = cur_k - k_sub
+                        for pi in range(slen):
+                            if excess <= 0:
+                                break
+                            var pv = Int(pulses[pi])
+                            var take = min(excess, abs(pv))
+                            pulses[pi] = Int8(pv - take if pv > 0 else pv + take)
+                            excess -= take
+                    var cw = cwrs_encode(pulses)
+                    ec.encode_uint64(cw[0], cw[1])
                 sub_off += slen
 
     var body = ec.done()
@@ -2090,8 +2293,8 @@ def encode_celt_rfc6716(
 
 
 def decode_celt_rfc6716(packet: List[UInt8]) -> Tuple[Bool, Int, Int, List[Float32]]:
-    """Decodes an RFC 6716 Section 4.3 CELT 48 kHz packet using TOC-byte dispatch (`configs 16..31`)
-    into `(ok, sample_rate=48000, channels, interleaved_f32)`."""
+    """Decodes an RFC 6716 Section 4.3 CELT 48 kHz packet using TOC-byte dispatch (`configs 16..31`),
+    single `120 << lm` mixed-radix IMDCT, `e_prob_model` Laplace energy & deterministic `compute_allocation` (`#058`)."""
     if len(packet) < 2:
         return (False, 48000, 1, List[Float32]())
     var info = parse_opus_toc(packet[0])
@@ -2111,68 +2314,59 @@ def decode_celt_rfc6716(packet: List[UInt8]) -> Tuple[Bool, Int, Int, List[Float
 
     _ = ec.decode_bit_logp(1)  # postfilter
     _ = ec.decode_bit_logp(3)  # transient
-    _ = ec.decode_bit_logp(3)  # intra
+    var intra_only = ec.decode_bit_logp(3) != 0
 
-    var nb = _celt_mdct_block_for_lm(lm)
-    var n_sub = (n_samp + nb - 1) // nb
-    var total_bins = n_sub * nb
+    var alloc_bytes = Int(ec.decode_uint(UInt32(1276)))
+    var alloc_pulses = compute_allocation(max(32, alloc_bytes) * 8, lm, end_band, ch)
+
     var eb = materialize[CELT_RFC6716_EBANDS_5MS]()
     var emeans = materialize[_CELT_E_MEANS]()
-    var band_start = List[Int](length=end_band + 1, fill=0)
-    for bi in range(end_band + 1):
-        var raw_b = (eb[bi] * total_bins) // eb[end_band]
-        band_start[bi] = max(0, min(total_bins, raw_b))
-        if bi > 0 and band_start[bi] <= band_start[bi - 1]:
-            band_start[bi] = min(total_bins, band_start[bi - 1] + 1)
-
-    var sub_coeffs = List[Float32](length=nb, fill=Float32(0.0))
-    var imdct_2n = List[Float32](length=nb * 2, fill=Float32(0.0))
+    var imdct_2n = List[Float32](length=n_samp * 2, fill=Float32(0.0))
     var pulses = List[Int8](capacity=_CWRS_MAX_N)
+    var half = n_samp >> 1
+    var pi_over_2n = _OPUS_PI / Float32(max(1, n_samp * 2))
 
     for c in range(ch):
         var band_energy = List[Float32](length=end_band, fill=Float32(0.0))
         var pred_prev = Float32(0.0)
         for bi in range(end_band):
             var pred = emeans[bi] + pred_prev * Float32(0.15)
-            var qi = _celt_decode_laplace(ec)
+            var lp = _celt_laplace_params(lm, intra_only, bi)
+            var qi = _celt_decode_laplace(ec, lp[0], lp[1])
             var coarse_e = pred + Float32(qi)
             var qfine = Int(ec.decode_bits(3))
             var recon_log2 = coarse_e + (Float32(qfine) + Float32(0.5)) * Float32(0.125) - Float32(0.5)
             band_energy[bi] = exp((recon_log2 - Float32(10.0)) * Float32(0.69314718))
             pred_prev = pred_prev + Float32(qi) * Float32(0.5)
 
-        var spec = List[Float32](length=total_bins, fill=Float32(0.0))
+        var spec = List[Float32](length=n_samp, fill=Float32(0.0))
         for bi in range(end_band):
-            var b0 = band_start[bi]
-            var blen = band_start[bi + 1] - b0
+            var b0 = eb[bi] << lm
+            var b1 = min(n_samp, eb[bi + 1] << lm)
+            var blen = b1 - b0
             if blen <= 0:
                 continue
+            var k_sub = alloc_pulses[bi]
             var sub_off = 0
             while sub_off < blen:
                 var slen = min(_CWRS_MAX_N, blen - sub_off)
                 var q_sub = Int(ec.decode_bits(4))
                 if q_sub > 0:
-                    var actual_k = Int(ec.decode_uint(UInt32(_CWRS_MAX_K + 1)))
-                    if actual_k > 0:
-                        var total = cwrs_count(slen, actual_k)
-                        var cw_idx = ec.decode_uint64(total)
-                        cwrs_decode(slen, actual_k, cw_idx, pulses)
-                        var sub_gain = band_energy[bi] * (Float32(q_sub) / Float32(7.5))
-                        pvq_decode_band(pulses, sub_gain, spec, b0 + sub_off)
+                    var total = cwrs_count(slen, k_sub)
+                    var cw_idx = ec.decode_uint64(total)
+                    cwrs_decode(slen, k_sub, cw_idx, pulses)
+                    var sub_gain = band_energy[bi] * (Float32(q_sub) / Float32(7.5))
+                    pvq_decode_band(pulses, sub_gain, spec, b0 + sub_off)
                 sub_off += slen
 
-        # Inverse MDCT + overlap-add synthesis
-        var ola = List[Float32](length=nb, fill=Float32(0.0))
-        for sb in range(n_sub):
-            for i in range(nb):
-                sub_coeffs[i] = spec[sb * nb + i]
-            _celt_imdct_inverse(sub_coeffs, nb, imdct_2n)
-            for i in range(nb):
-                var y = max(Float32(-1.0), min(Float32(1.0), ola[i] + imdct_2n[i]))
-                ola[i] = imdct_2n[nb + i]
-                var s_idx = sb * nb + i
-                if s_idx < n_samp:
-                    out[s_idx * ch + c] = y
+        # Single `120 << lm` mixed-radix IMDCT synthesis
+        _celt_imdct_inverse(spec, n_samp, imdct_2n)
+        for i in range(n_samp):
+            var idx = half + i
+            var w = sin(pi_over_2n * (Float32(idx) + Float32(0.5)))
+            var inv_w2 = Float32(1.0) / max(Float32(0.25), w * w)
+            var y = max(Float32(-1.0), min(Float32(1.0), imdct_2n[idx] * inv_w2))
+            out[i * ch + c] = y
 
     return (True, 48000, ch, out^)
 

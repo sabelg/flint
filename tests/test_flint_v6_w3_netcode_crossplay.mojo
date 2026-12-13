@@ -20,7 +20,16 @@ from std.math import abs
 from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
-from flint.app.engine_app import AppConfig, EngineApp, FixedTime, FrameTime
+from flint.app.engine_app import (
+    AppConfig,
+    EngineApp,
+    FixedTime,
+    FrameTime,
+    Resources,
+    STAGE_FIXED_UPDATE,
+)
+from flint.core.jobs import JobPool
+from flint.ecs.world import Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.app.flow import (
     FLSAV_KIND_PAYLOAD,
     FLSAV_KIND_RAW_WORLD,
@@ -58,17 +67,19 @@ from flint.camera.vcam import (
 )
 from flint.core.math import Quat, Vec2, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
-from flint.ecs.world import Entity, STORAGE_TABLE, comp_hash64
 from flint.gameplay.combat import CombatStateComponent, HitboxComponent, HurtboxComponent
 from flint.gameplay.dialogue_quest import (
     DialogueChoice,
     DialogueGraph,
     DialogueNode,
+    DialogueRunner,
     DialogueRunnerComponent,
     GameplayCondition,
     GameplayEffect,
     QUEST_ACTIVE,
     QUEST_COMPLETED,
+    QUEST_LOCKED,
+    QuestDef,
     QuestLogComponent,
 )
 from flint.gameplay.inventory_save import (
@@ -189,6 +200,7 @@ from flint.net.relay import (
     UDP_DEMUX_DTLS,
     classify_udp_datagram,
 )
+from flint.net.replicator import ReplicatedEntity
 from flint.net.rep_graph import (
     REP_TIER_ACTIVE,
     REP_TIER_DORMANT,
@@ -262,18 +274,22 @@ from flint.procedural.layout_solver import LayoutConstraint, LayoutEntityProxy
 from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.scene.scene import ComponentRegistry
 from flint.scene.sequencer import (
+    SEQ_CAM_BLEND_EASE_IN,
     SEQ_INTERP_STEP,
     SEQ_TRACK_CAMERA_CUT,
     SequenceAsset,
+    SequenceCurveKeyframe,
+    SequenceCurveTrack,
     SequenceKeyframe,
     SequencePlayerComponent,
     SequencePlugin,
     SequenceTrack,
 )
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, TransformPlugin
-from flint.text.bidi import is_grapheme_boundary, next_grapheme_boundary
-from flint.text.line_break import break_allowed, break_allowed_at
-from flint.text.rich_text import resolve_rich_button_prompt
+from flint.render.font import SdfFont
+from flint.text.bidi import BIDI_RTL, is_grapheme_boundary, next_grapheme_boundary
+from flint.text.line_break import break_allowed, break_allowed_at, wrap_shaped
+from flint.text.rich_text import layout_rich_shaped, parse_rich, resolve_rich_button_prompt
 from flint.text.shaper import UseClusterGlyph, reorder_indic_sea_clusters
 from flint.text.ttf import (
     FEAT_PREF,
@@ -2728,6 +2744,486 @@ def test_v11_e_netcode_saves_camera_bidi_cutover() raises:
     assert_true(abs(mm_x_rtl[1] - Float32(120.0)) < Float32(0.1))
 
 
+# ==============================================================================
+# Round 8 v12-E Cutover: Multi-Tick ECS Rollback Resim + Topology/CustomBin +
+#   MultiPartHurtboxRig Record, Spectator TX Drain + Sparse >512 Client Entities,
+#   O(1) Relay DTLS Pop + Multi-Endpoint WebRTC DTLS/SCTP/DCEP, Quest Prereqs,
+#   .flseq v3 blend_sec + curve_tracks Round-Trip & Pre-Shaped BiDi Rich Text
+# ==============================================================================
+
+def _v12e_resim_mover(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var rb_opt = resources.get_ptr[RollbackDriverResource]()
+    var tick = 0
+    var vx = Float32(1.0)
+    if rb_opt:
+        ref rb = rb_opt.value()[unsafe_offset=0]
+        tick = rb.active_resim_tick if rb.is_resimulating else (rb.last_captured_tick + 1)
+        var inp = rb.get_tick_input(tick)
+        if inp[0] and len(inp[1]) >= 1:
+            vx = Float32(Int(inp[1][0]))
+    var mask = world.bit_for[LocalTransform]()
+    var ents = world.query_entities(mask)
+    for i in range(len(ents)):
+        var lt_opt = world.get_ptr_mut[LocalTransform](ents[i])
+        if lt_opt:
+            lt_opt.value()[unsafe_offset=0].translation.x += vx
+
+
+def _v12e_make_arabic_lig_ttf() -> TrueTypeFont:
+    """Builds a minimal valid SFNT TrueTypeFont with space (32), Arabic Lam (0x0644),
+    Alif (0x0627), and precomposed Lam-Alif ligature (0xFEFB) so `TextShaper` collapses
+    `0x0644 + 0x0627` (unshaped 600+600=1200) into a single `0xFEFB` glyph (advance 500)."""
+    # Build Format 4 cmap for 4 single-codepoint ranges: 0x0020->1, 0x0627->2, 0x0644->3, 0xFEFB->4, plus 0xFFFF sentinel
+    var cmap = List[UInt8]()
+    _v11e_u16_be(cmap, 0); _v11e_u16_be(cmap, 1)  # version=0, numTables=1
+    _v11e_u16_be(cmap, 3); _v11e_u16_be(cmap, 1); _v11e_u32_be(cmap, 12)  # Win BMP at offset 12
+    var seg_count = 5
+    var seg_x2 = seg_count * 2
+    var fmt4_len = 16 + 4 * seg_x2
+    _v11e_u16_be(cmap, 4)
+    _v11e_u16_be(cmap, fmt4_len)
+    _v11e_u16_be(cmap, 0)
+    _v11e_u16_be(cmap, seg_x2)
+    _v11e_u16_be(cmap, 8); _v11e_u16_be(cmap, 2); _v11e_u16_be(cmap, 2)
+    var ends = List[Int](); ends.append(0x0020); ends.append(0x0627); ends.append(0x0644); ends.append(0xFEFB); ends.append(0xFFFF)
+    var starts = List[Int](); starts.append(0x0020); starts.append(0x0627); starts.append(0x0644); starts.append(0xFEFB); starts.append(0xFFFF)
+    var deltas = List[Int](); deltas.append(1 - 0x0020); deltas.append(2 - 0x0627); deltas.append(3 - 0x0644); deltas.append(4 - 0xFEFB); deltas.append(1)
+    for i in range(seg_count):
+        _v11e_u16_be(cmap, ends[i])
+    _v11e_u16_be(cmap, 0)  # reservedPad
+    for i in range(seg_count):
+        _v11e_u16_be(cmap, starts[i])
+    for i in range(seg_count):
+        _v11e_u16_be(cmap, deltas[i] & 0xFFFF)
+    for _ in range(seg_count):
+        _v11e_u16_be(cmap, 0)  # idRangeOffset
+
+    var head = List[UInt8](length=54, fill=UInt8(0))
+    head[18] = UInt8((1000 >> 8) & 0xFF); head[19] = UInt8(1000 & 0xFF)  # unitsPerEm=1000
+    head[50] = UInt8(0); head[51] = UInt8(1)  # indexToLocFormat=1
+
+    var hhea = List[UInt8](length=36, fill=UInt8(0))
+    hhea[4] = UInt8((800 >> 8) & 0xFF); hhea[5] = UInt8(800 & 0xFF)
+    hhea[6] = UInt8(((-200) >> 8) & 0xFF); hhea[7] = UInt8((-200) & 0xFF)
+    hhea[34] = UInt8(0); hhea[35] = UInt8(5)  # numberOfHMetrics=5
+
+    var maxp = List[UInt8](length=6, fill=UInt8(0))
+    maxp[1] = UInt8(1); maxp[4] = UInt8(0); maxp[5] = UInt8(5)  # numGlyphs=5
+
+    # hmtx: gid0=500, gid1(space)=250, gid2(Alif)=600, gid3(Lam)=600, gid4(Lam-Alif lig)=500
+    var hmtx = List[UInt8]()
+    var advs = List[Int](); advs.append(500); advs.append(250); advs.append(600); advs.append(600); advs.append(500)
+    for i in range(5):
+        _v11e_u16_be(hmtx, advs[i]); _v11e_s16_be(hmtx, 0)
+
+    var loca = List[UInt8](length=24, fill=UInt8(0))
+    var glyf = List[UInt8](length=4, fill=UInt8(0))
+
+    # OpenType GSUB LookupType 4 (`rlig` under `arab` script): gid 3 (Lam) + gid 2 (Alif) -> gid 4 (Lam-Alif, advance 500)
+    var gsub = List[UInt8]()
+    # Header @ 0 (10 B)
+    _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 0)
+    _v11e_u16_be(gsub, 10); _v11e_u16_be(gsub, 30); _v11e_u16_be(gsub, 46)
+    # ScriptList @ 10 (20 B): 1 script "arab" -> +8 (18) -> defaultLangSys +4 (22) -> feature 0
+    _v11e_u16_be(gsub, 1)
+    _v11e_u32_be(gsub, tag_value("arab"))
+    _v11e_u16_be(gsub, 8)
+    _v11e_u16_be(gsub, 4); _v11e_u16_be(gsub, 0)
+    _v11e_u16_be(gsub, 0); _v11e_u16_be(gsub, 0xFFFF); _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 0)
+    # FeatureList @ 30 (16 B): count=1, "rlig" -> +8 (38)
+    _v11e_u16_be(gsub, 1)
+    _v11e_u32_be(gsub, tag_value("rlig"))
+    _v11e_u16_be(gsub, 8)
+    _v11e_u16_be(gsub, 0); _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 0); _v11e_u16_be(gsub, 0)
+    # LookupList @ 46 (4 B)
+    _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 4)
+    # LookupTable @ 50 (8 B): type=4 (LigatureSubst), flag=0, count=1, subtable=+8 (58)
+    _v11e_u16_be(gsub, 4); _v11e_u16_be(gsub, 0); _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 8)
+    # LigatureSubst Format 1 @ 58 (8 B): format=1, cov=+8 (66), ligSetCount=1, ligSet=+14 (72)
+    _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 8); _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 14)
+    # Coverage Format 1 @ 66 (6 B): format=1, glyphCount=1, glyph=3 (Lam)
+    _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 3)
+    # LigatureSet @ 72 (4 B): ligCount=1, ligOffset=+4 (76)
+    _v11e_u16_be(gsub, 1); _v11e_u16_be(gsub, 4)
+    # Ligature @ 76 (6 B): ligGlyph=4 (Lam-Alif), compCount=2, comp[0]=2 (Alif)
+    _v11e_u16_be(gsub, 4); _v11e_u16_be(gsub, 2); _v11e_u16_be(gsub, 2)
+
+    var tags = List[String]()
+    tags.append("GSUB"); tags.append("cmap"); tags.append("glyf"); tags.append("head"); tags.append("hhea"); tags.append("hmtx"); tags.append("loca"); tags.append("maxp")
+    var tbls = List[List[UInt8]]()
+    tbls.append(gsub^); tbls.append(cmap^); tbls.append(glyf^); tbls.append(head^); tbls.append(hhea^); tbls.append(hmtx^); tbls.append(loca^); tbls.append(maxp^)
+
+    var sfnt = List[UInt8]()
+    _v11e_u32_be(sfnt, 0x00010000)
+    _v11e_u16_be(sfnt, len(tags))
+    _v11e_u16_be(sfnt, 128); _v11e_u16_be(sfnt, 3); _v11e_u16_be(sfnt, 0)
+    var cur_off = 12 + len(tags) * 16
+    for i in range(len(tags)):
+        var tb = tags[i].as_bytes()
+        for k in range(4):
+            sfnt.append(tb[k])
+        _v11e_u32_be(sfnt, 0)
+        _v11e_u32_be(sfnt, cur_off)
+        _v11e_u32_be(sfnt, len(tbls[i]))
+        var padded = (len(tbls[i]) + 3) & ~3
+        cur_off += padded
+    for i in range(len(tbls)):
+        for k in range(len(tbls[i])):
+            sfnt.append(tbls[i][k])
+        while (len(sfnt) & 3) != 0:
+            sfnt.append(UInt8(0))
+    var ttf = TrueTypeFont()
+    _ = ttf.load_bytes(sfnt^)
+    return ttf^
+
+
+def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
+    # ------------------------------------------------------------------
+    # 1. `#092`: Multi-tick STAGE_FIXED_UPDATE rollback resimulation,
+    #    EcsRollbackArena topology + has_custom_bin capture/restore,
+    #    and CombatNetPlugin MultiPartHurtboxRig-only recording
+    # ------------------------------------------------------------------
+    var rb_app = EngineApp(AppConfig(worker_threads=0))
+    rb_app.add_plugin(TransformPlugin())
+    rb_app.add_plugin(GameplayPlugin())
+    rb_app.add_plugin(NetPlugin())
+    rb_app.add_plugin(CombatNetPlugin())
+
+    var e_mover = rb_app.world.spawn()
+    _ = rb_app.world.insert(e_mover, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = rb_app.world.insert(e_mover, GlobalTransform())
+    var ql_rb = QuestLogComponent()
+    ql_rb.set_flag("checkpoint_a")
+    _ = rb_app.world.insert(e_mover, ql_rb^)
+
+    # Entity with ONLY MultiPartHurtboxRig (no HurtboxComponent) to verify union(b_rig) recording
+    var e_rig_only = rb_app.world.spawn()
+    _ = rb_app.world.insert(e_rig_only, LocalTransform(Vec3(4.0, 1.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = rb_app.world.insert(e_rig_only, GlobalTransform())
+    _ = rb_app.world.insert(e_rig_only, MultiPartHurtboxRig.humanoid_default(99))
+
+    var b_lt = rb_app.world.bit_for[LocalTransform]()
+    _ = rb_app.add_system(
+        STAGE_FIXED_UPDATE,
+        "test.v12e.resim_mover",
+        _v12e_resim_mover,
+        writes=b_lt,
+        exclusive=True,
+    )
+    rb_app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0].register_resim_system(
+        "test.v12e.resim_mover", _v12e_resim_mover
+    )
+    # Record vx=1.0 for ticks 1..6 and step 5 frames
+    var inp1 = List[UInt8](); inp1.append(UInt8(1))
+    for t in range(1, 7):
+        rb_app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0].record_tick_input(
+            t, inp1
+        )
+    for _ in range(5):
+        rb_app.step_one_frame(Float32(1.0 / 60.0))
+
+    # Verify MultiPartHurtboxRig-only entity was recorded into ServerCombatLagCompResolver
+    ref cnet12 = rb_app.resources.get_ptr[CombatNetResource]().value()[unsafe_offset=0]
+    assert_true(cnet12.resolver.history.count >= 1)
+
+    var x_before_resim = rb_app.world.get_ptr[LocalTransform](e_mover).value()[unsafe_offset=0].translation.x
+    assert_true(abs(x_before_resim - Float32(5.0)) < Float32(0.01))
+
+    # Now mutate custom_bin component & spawn extra entity after tick 2, update inputs for ticks 2..6 to vx=3.0,
+    # and request rollback to tick 2 -> _sys_net_rollback_driver must restore tick 2 (dropping extra entity
+    # and restoring QuestLogComponent) and resimulate ticks 2..4!
+    rb_app.world.get_ptr_mut[QuestLogComponent](e_mover).value()[unsafe_offset=0].set_flag("corrupted_future")
+    var e_extra = rb_app.world.spawn()
+    _ = rb_app.world.insert(e_extra, LocalTransform(Vec3(77.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    assert_true(rb_app.world.is_alive(e_extra))
+    ref rb12 = rb_app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0]
+    var inp3 = List[UInt8](); inp3.append(UInt8(3))
+    for t in range(2, 7):
+        rb12.record_tick_input(t, inp3)
+    rb12.request_restore(2)
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+
+    assert_true(rb12.resimulations_performed >= 1)
+    assert_true(rb12.resim_ticks_executed >= 3)
+    assert_false(rb_app.world.is_alive(e_extra))
+    ref ql_restored = rb_app.world.get_ptr[QuestLogComponent](e_mover).value()[unsafe_offset=0]
+    assert_true(ql_restored.has_flag("checkpoint_a"))
+    assert_false(ql_restored.has_flag("corrupted_future"))
+    var x_after_resim = rb_app.world.get_ptr[LocalTransform](e_mover).value()[unsafe_offset=0].translation.x
+    assert_true(x_after_resim > x_before_resim + Float32(5.0))
+    rb_app.shutdown()
+
+    # ------------------------------------------------------------------
+    # 2. `#093`: SpectatorFanoutChannel TX byte drain past 64 KiB cap
+    #    & sparse client entity store supporting `net_id > 512` (e.g. 2000)
+    # ------------------------------------------------------------------
+    var ssim = VirtualNetSim(seed=0x12E93, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var ws_srv = WsTransport(0)
+    var vc_pair = ws_srv.inject_virtual_client()
+    var spec_slot = vc_pair[0]
+    var spec_ep = vc_pair[1]
+    assert_true(spec_slot >= 0)
+    ws_srv.conns[spec_slot].upgraded = True
+    var gw_real = WebBridgeGateway[VirtualEndpoint](
+        ws_srv^,
+        ssim.create_ipv4_peer(1, 9912),
+        NetEndpoint.ipv4(127, 0, 0, 1, 9913),
+        auto_register_relay=False,
+    )
+    var sf_real = SpectatorFanoutChannel()
+    assert_true(sf_real.add_spectator(UInt64(1), spec_ep, has_ws_endpoint=True) >= 0)
+    var total_sent_bytes = 0
+    for tick_i in range(200):
+        var wf = CinemaWorldFrame(tick_i + 1, Float64(tick_i + 1) * 16.0, False)
+        wf.camera = CameraPathKnot(tick_i + 1, Vec3(), Vec3(0.0, 0.0, 1.0), Float32(60.0))
+        for k in range(48):
+            var ced = CinemaEntityDelta()
+            ced.net_id = UInt16(k + 1)
+            ced.pos = Vec3(
+                Float32((k * 73 + tick_i * 19) & 1023) * Float32(0.13),
+                Float32((k * 41 + tick_i * 29) & 511) * Float32(0.07),
+                Float32((k * 97 + tick_i * 11) & 1023) * Float32(0.17),
+            )
+            wf.entities.append(ced)
+        var sent = sf_real.publish_live_frame_to_gateway(wf^, gw_real)
+        assert_equal(sent, 1)
+        var drained = gw_real.ws.drain_virtual_server_bytes(spec_slot)
+        total_sent_bytes += len(drained)
+    assert_true(total_sent_bytes > 80000)
+    assert_equal(sf_real.total_backpressure_drops, UInt64(0))
+    assert_equal(sf_real.spectators[0].dropped_deltas, 0)
+    assert_equal(sf_real.spectators[0].tx_queued_bytes, 0)
+    _ = ssim.now_ms()
+
+    # Sparse client entity store supporting net_id = 2000 (> 512!)
+    var rep_sp = NetReplicationResource()
+    var snap2000 = ReplicatedEntity(2000)
+    snap2000.active = True
+    snap2000.pos = Vec3(12.5, 3.0, -4.5)
+    snap2000.vel = Vec3(1.0, 0.0, 0.0)
+    _ = rep_sp.upsert_client_entity(snap2000)
+    var got2000 = rep_sp.get_client_entity(2000)
+    assert_true(got2000[0])
+    assert_true(abs(got2000[1].pos.x - Float32(12.5)) < Float32(1.0e-4))
+    assert_equal(rep_sp.sparse_store.active_count, 1)
+    rep_sp.receiver.has_acked_input_seq = True
+    rep_sp.receiver.last_acked_input_seq = 5
+    var pred_sp = PredictionResource[PhysicsRollbackInput]()
+    var auth2000 = pred_sp._auth_state(rep_sp, 2000)
+    assert_true(auth2000[0])
+    assert_true(abs(auth2000[2].pos.x - Float32(12.5)) < Float32(1.0e-4))
+    rep_sp.remove_client_entity(2000)
+    assert_false(rep_sp.get_client_entity(2000)[0])
+
+    # ------------------------------------------------------------------
+    # 3. `#091`: O(1) `RelayServer.pop_dtls_datagram` & per-endpoint
+    #    DTLS 1.2 + SCTP/DCEP handshakes on `WebBridgeGateway`
+    # ------------------------------------------------------------------
+    var wsim = VirtualNetSim(seed=0x12E91, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var rly12 = RelayServer()
+    var rly_sock = wsim.create_ipv4_peer(0, 9920)
+    var peer_a = wsim.create_ipv4_peer(1, 9921)
+    var peer_b = wsim.create_ipv4_peer(2, 9922)
+    var gw_rtc = WebBridgeGateway[VirtualEndpoint](
+        WsTransport(0),
+        wsim.create_ipv4_peer(3, 9923),
+        NetEndpoint.ipv4(127, 0, 0, 1, 9924),
+        auto_register_relay=False,
+    )
+    var cli_a = WebRtcTransportSession(is_server=False)
+    var cli_b = WebRtcTransportSession(is_server=False)
+    var ep_a = peer_a.local_endpoint()
+    var ep_b = peer_b.local_endpoint()
+    # Enqueue ClientHello from BOTH endpoints onto RelayServer simultaneously -> O(1) drain!
+    var ch_a1 = cli_a.build_dtls_client_hello()
+    var ch_b1 = cli_b.build_dtls_client_hello()
+    assert_true(peer_a.send_raw(rly_sock.local_endpoint(), Int(ch_a1.unsafe_ptr()), len(ch_a1)))
+    assert_true(peer_b.send_raw(rly_sock.local_endpoint(), Int(ch_b1.unsafe_ptr()), len(ch_b1)))
+    _ = len(ch_a1); _ = len(ch_b1)
+    wsim.advance_ms(5.0)
+    _ = rly12.poll(rly_sock, wsim.now_ms())
+    assert_equal(rly12.dtls_inbox_len(), 2)
+    var h1 = gw_rtc.poll_with_relay(rly12)
+    assert_equal(h1, 2)
+    assert_equal(rly12.dtls_inbox_len(), 0)
+    assert_equal(gw_rtc.rtc_session_count(), 2)
+    # Complete independent DTLS 1.2 + SCTP INIT/INIT-ACK + DCEP OPEN/ACK handshakes for BOTH peers!
+    var rx_a = List[DatagramView]()
+    var rx_b = List[DatagramView]()
+    for _ in range(4):
+        wsim.advance_ms(5.0)
+        var na = peer_a.recv_batch(rx_a)
+        for i in range(na):
+            var pkt = List[UInt8](capacity=rx_a[i].length)
+            var p_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=rx_a[i].data_ptr)
+            for k in range(rx_a[i].length):
+                pkt.append(p_u8[unsafe_offset=k])
+            var r = cli_a.handle_dtls_record(pkt, rly_sock.local_endpoint())
+            if r[0] and len(r[1]) > 0:
+                _ = gw_rtc._handle_dtls_datagram(ep_a, r[1])
+        var nb = peer_b.recv_batch(rx_b)
+        for i in range(nb):
+            var pkt = List[UInt8](capacity=rx_b[i].length)
+            var p_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=rx_b[i].data_ptr)
+            for k in range(rx_b[i].length):
+                pkt.append(p_u8[unsafe_offset=k])
+            var r = cli_b.handle_dtls_record(pkt, rly_sock.local_endpoint())
+            if r[0] and len(r[1]) > 0:
+                _ = gw_rtc._handle_dtls_datagram(ep_b, r[1])
+    assert_true(cli_a.dtls.handshake_complete and cli_b.dtls.handshake_complete)
+    assert_true(gw_rtc.rtc_session_complete(ep_a) and gw_rtc.rtc_session_complete(ep_b))
+    assert_equal(gw_rtc.dtls_handshakes_completed, 2)
+
+    # SCTP INIT -> INIT-ACK & RFC 8832 DCEP DATA_CHANNEL_OPEN -> DATA_CHANNEL_ACK per endpoint
+    var init_a = cli_a.seal_sctp_init(is_ack=False)
+    var init_b = cli_b.seal_sctp_init(is_ack=False)
+    assert_true(init_a[0] and init_b[0])
+    assert_true(gw_rtc._handle_dtls_datagram(ep_a, init_a[1]) >= 1)
+    assert_true(gw_rtc._handle_dtls_datagram(ep_b, init_b[1]) >= 1)
+    assert_true(gw_rtc.rtc_session_sctp_ready(ep_a) and gw_rtc.rtc_session_sctp_ready(ep_b))
+    assert_equal(gw_rtc.sctp_handshakes_completed, 2)
+    var dcep_a = cli_a.seal_dcep_open(UInt16(0), "flint-state")
+    assert_true(dcep_a[0])
+    assert_true(gw_rtc._handle_dtls_datagram(ep_a, dcep_a[1]) >= 1)
+    assert_equal(gw_rtc.dcep_channels_opened, 1)
+    wsim.advance_ms(5.0)
+    var na_app = peer_a.recv_batch(rx_a)
+    assert_true(na_app >= 2)  # SCTP INIT-ACK + DCEP DATA_CHANNEL_ACK
+    for i in range(na_app):
+        var pkt = List[UInt8](capacity=rx_a[i].length)
+        var p_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=rx_a[i].data_ptr)
+        for k in range(rx_a[i].length):
+            pkt.append(p_u8[unsafe_offset=k])
+        _ = cli_a.handle_application_record(pkt)
+    assert_true(cli_a.sctp_associated)
+    assert_true(cli_a.dcep_acks_received >= 1)
+    _ = wsim.now_ms()
+
+    # ------------------------------------------------------------------
+    # 4. `#095`: Quest prerequisite enforcement in `select_dialogue_choice_with_inventory`
+    #    and `NarrativeResource.choose_dialogue_option_into_quest_log`
+    # ------------------------------------------------------------------
+    var q_intro = QuestDef("q_intro", "Intro")
+    var q_boss = QuestDef("q_boss", "Boss")
+    q_boss.add_prerequisite("q_intro")
+    var qlist = List[QuestDef]()
+    qlist.append(q_intro.copy())
+    qlist.append(q_boss.copy())
+
+    var dg = DialogueGraph("boss_gate")
+    var dn0 = DialogueNode(0, "Guard", "Are you ready?")
+    var ch_start = DialogueChoice("Start Boss Quest", -1)
+    ch_start.add_effect(GameplayEffect.set_quest_state("q_boss", QUEST_ACTIVE))
+    dn0.add_choice(ch_start^)
+    _ = dg.add_node(dn0^)
+
+    var ql12 = QuestLogComponent()
+    var run12 = DialogueRunner()
+    assert_true(run12.start(dg, 0, ql12))
+    assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, -1, 0, qlist))
+    # Prereq `q_intro` NOT completed -> `q_boss` MUST remain QUEST_LOCKED!
+    assert_equal(ql12.get_quest_state("q_boss"), QUEST_LOCKED)
+    # Complete prereq `q_intro`, retry dialogue -> `q_boss` now activates!
+    ql12.set_quest_state("q_intro", QUEST_COMPLETED)
+    assert_true(run12.start(dg, 0, ql12))
+    assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, -1, 0, qlist))
+    assert_equal(ql12.get_quest_state("q_boss"), QUEST_ACTIVE)
+
+    # NarrativeResource.choose_dialogue_option_into_quest_log also enforces prereq!
+    var nar12 = NarrativeResource()
+    var nq_intro = NarQuestDef("q_intro", "Intro")
+    var nq_boss = NarQuestDef("q_boss", "Boss", "q_intro")
+    nar12.quests.quests.append(nq_intro^)
+    nar12.quests.quests.append(nq_boss^)
+    var ndg = NarDialogueGraph.from_json(
+        '{"id":"d1","entry":"n0","nodes":[{"id":"n0","speaker":"NPC","text":"Hi","choices":[{"text":"Go","next":"n0","start_quest":"q_boss"}]}]}'
+    )
+    nar12.dialogues.append(ndg^)
+    var ql_nar = QuestLogComponent()
+    _ = nar12.choose_dialogue_option_into_quest_log(0, "n0", 0, ql_nar)
+    assert_equal(ql_nar.get_quest_state("q_boss"), QUEST_LOCKED)
+    ql_nar.set_quest_state("q_intro", QUEST_COMPLETED)
+    _ = nar12.choose_dialogue_option_into_quest_log(0, "n0", 0, ql_nar)
+    assert_equal(ql_nar.get_quest_state("q_boss"), QUEST_ACTIVE)
+
+    # ------------------------------------------------------------------
+    # 5. `#096`: `.flseq` v3 JSON & binary round-trip preserving `blend_sec` & `curve_tracks`
+    # ------------------------------------------------------------------
+    var seq = SequenceAsset("BossIntroV3", 60, Float32(4.0))
+    var tr_cam = SequenceTrack(1, SEQ_TRACK_CAMERA_CUT, "MainCam", -1, 0)
+    tr_cam.add_keyframe_sorted(
+        SequenceKeyframe(
+            Float32(0.5), Float32(1.0), Float32(2.0), Float32(3.0),
+            Float32(0.0), Float32(1.0), Float32(0.0),
+            Float32(45.0), SEQ_INTERP_STEP, "cut_a",
+            Float32(0.0), Float32(0.0), Float32(0.0),
+            Float32(0.75), SEQ_CAM_BLEND_EASE_IN, 2500, 7,
+        )
+    )
+    seq.tracks.append(tr_cam^)
+    var ct = SequenceCurveTrack(10, "Exposure", "ev100", Float32(-2.0), Float32(4.0), False)
+    ct.add_keyframe_sorted(SequenceCurveKeyframe(Float32(0.0), Float32(0.5), Float32(-0.1), Float32(0.0), Float32(0.25), Float32(0.4), 1))
+    ct.add_keyframe_sorted(SequenceCurveKeyframe(Float32(2.0), Float32(2.5), Float32(-0.25), Float32(-0.3), Float32(0.1), Float32(0.0), 2))
+    seq.curve_tracks.append(ct^)
+
+    var seq_json = seq.to_flseq_json()
+    assert_true(seq_json.find('"version":3') >= 0)
+    assert_true(seq_json.find('"blend_sec"') >= 0)
+    assert_true(seq_json.find('"curve_tracks"') >= 0)
+    var seq_from_j = SequenceAsset.from_flseq_json(seq_json)
+    assert_equal(len(seq_from_j.tracks), 1)
+    assert_true(abs(seq_from_j.tracks[0].keyframes[0].blend_sec - Float32(0.75)) < Float32(1.0e-3))
+    assert_equal(Int(seq_from_j.tracks[0].keyframes[0].blend_curve), Int(SEQ_CAM_BLEND_EASE_IN))
+    assert_equal(seq_from_j.tracks[0].keyframes[0].priority, 2500)
+    assert_equal(seq_from_j.tracks[0].keyframes[0].target_vcam_id, 7)
+    assert_equal(len(seq_from_j.curve_tracks), 1)
+    assert_equal(seq_from_j.curve_tracks[0].name, "Exposure")
+    assert_equal(len(seq_from_j.curve_tracks[0].keyframes), 2)
+    assert_true(abs(seq_from_j.curve_tracks[0].keyframes[0].out_dv - Float32(0.4)) < Float32(1.0e-3))
+
+    var seq_bin = seq.to_flseq_bin()
+    var seq_from_b = SequenceAsset.from_flseq_bin(seq_bin)
+    assert_true(abs(seq_from_b.tracks[0].keyframes[0].blend_sec - Float32(0.75)) < Float32(1.0e-5))
+    assert_equal(len(seq_from_b.curve_tracks), 1)
+    assert_equal(seq_from_b.curve_tracks[0].channel, "ev100")
+    assert_true(abs(seq_from_b.curve_tracks[0].keyframes[1].value - Float32(2.5)) < Float32(1.0e-5))
+    assert_true(abs(seq_from_b.curve_tracks[0].evaluate_at(Float32(1.0)) - seq.curve_tracks[0].evaluate_at(Float32(1.0))) < Float32(1.0e-5))
+
+    # ------------------------------------------------------------------
+    # 6. `#098`: `layout_rich_shaped` pre-shapes Arabic RTL BiDi runs into
+    #    cluster advances BEFORE `break_items` (matching `wrap_shaped`)
+    # ------------------------------------------------------------------
+    var ar_ttf = _v12e_make_arabic_lig_ttf()
+    assert_true(ar_ttf.valid)
+    var ar_sdf = SdfFont()
+    ar_sdf.source = ar_ttf.copy()
+    ar_sdf.has_source = True
+    ar_sdf.bake_px = Float32(20.0)
+    # "لا لا" = (Lam 0x0644 + Alif 0x0627) + space + (Lam 0x0644 + Alif 0x0627)
+    # Unshaped sum = (600+600 + 250 + 600+600) * 20/1000 = 53 px
+    # Shaped Lam-Alif ligatures = (500 + 250 + 500) * 20/1000 = 25 px!
+    var ar_text = String("لا لا")
+    var ar_spans = parse_rich(ar_text)
+    var ref_1line = wrap_shaped(ar_sdf.fallback_chain(), ar_text, Float32(20.0), Float32(30.0), BIDI_RTL)
+    var rich_1line = layout_rich_shaped(ar_spans, ar_sdf, ar_sdf, Float32(20.0), 0, Float32(30.0), 0, False, False, List[String](), BIDI_RTL)
+    assert_equal(len(ref_1line), 1)
+    assert_equal(rich_1line.lines, 1)
+    assert_true(rich_1line.width <= Float32(30.0) and rich_1line.width >= Float32(24.0))
+
+    var ref_2lines = wrap_shaped(ar_sdf.fallback_chain(), ar_text, Float32(20.0), Float32(20.0), BIDI_RTL)
+    var rich_2lines = layout_rich_shaped(ar_spans, ar_sdf, ar_sdf, Float32(20.0), 0, Float32(20.0), 0, False, False, List[String](), BIDI_RTL)
+    assert_equal(len(ref_2lines), 2)
+    assert_equal(rich_2lines.lines, 2)
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -2751,4 +3247,6 @@ def main() raises:
     print("[PASS] Round 6 v10-E Cutover: Single-Path FLR2 POD, Frustum/Budget AOI, Spectator WS Flush, Shard Matchmaking, DTLS 1.2/SDP, Zero-Alloc RollbackDriver, Ed25519 Fail-Closed, CoopOpLog Component & Quick Wins")
     test_v11_e_netcode_saves_camera_bidi_cutover()
     print("[PASS] Round 7 v11-E Cutover: Mutual Ed25519 Noise_XX/IK, _RepGraphClient Frustum/Budget, Canonical .flsav v4 + Multi-Item Dialogue/QuestLog, Canonical PhysicalCameraModel->AaaPhysicalCamera & RTL GPOS Mark Compensation")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v12_e_rollback_spectator_webrtc_gameplay_richtext()
+    print("[PASS] Round 8 v12-E Cutover: Multi-Tick ECS Rollback Resim + Topology/CustomBin, MultiPartHurtboxRig, Spectator TX Drain + Sparse >512 Client Store, O(1) Relay DTLS + Per-Endpoint DTLS/SCTP/DCEP, Quest Prereqs, .flseq v3 & Pre-Shaped BiDi Rich Text")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

@@ -28,8 +28,17 @@ from std.testing import assert_equal, assert_false, assert_true
 
 from flint.anim.facial import VoiceMorphStream
 from flint.app.engine_app import AppConfig, EngineApp
-from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr
+from flint.assets.flpk_v3 import (
+    ASSET_KIND_AUDIO,
+    AUDIO_STREAM_PAGE_BYTES,
+    AssetUuid,
+    FlpkBuildChunk,
+    FlpkV3MappedArchive,
+    crc64_ecma_ptr,
+    write_flpk_v3,
+)
 from flint.audio.acoustics import (
+    AcousticEarlyReflection,
     AcousticMaterialTable,
     AcousticPortal,
     MAT_CARPET,
@@ -69,6 +78,7 @@ from flint.audio.foley import (
     FOLEY_MAT_COUNT,
     FoleyMaterialAsset,
     FoleySynthesizer,
+    _ddsp_band_hz,
     load_flfoley_file,
 )
 from flint.audio.music_director import MusicDirector, MusicSection
@@ -82,6 +92,7 @@ from flint.audio.opus import (
     OpusStreamCursor,
     _celt_imdct_inverse,
     _celt_mdct_forward,
+    compute_allocation,
     cwrs_count,
     cwrs_decode,
     cwrs_encode,
@@ -100,8 +111,10 @@ from flint.audio.plugin import (
     AudioSyncStateResource,
     BiomeAudioComponent,
     FoleyMaterialComponent,
-    SpeechQueueResource,
+    evaluate_physics_occlusion,
+    resample_voice_pcm,
 )
+from flint.platform.speech import SpeechQueueResource
 from flint.audio.server import (
     ACMD_REGISTER_FOLEY_ASSET,
     AUDIO_BACKEND_AAUDIO,
@@ -125,6 +138,7 @@ from flint.audio.stream import (
     AudioStreamPool,
     STREAM_FMT_OPUS,
     STREAM_FMT_VORBIS,
+    audio_heap_live_bytes,
     probe_stream_region,
     probe_stream_source,
     stream_ring_channel_sample,
@@ -189,6 +203,7 @@ from flint.net.voip import (
     voice_frame_rms,
 )
 from flint.physics.bvh import Bvh8MeshCollider
+from flint.physics.world import PhysicsWorld
 from flint.procedural.botany import BotanySpeciesProfile
 from flint.procedural.brep import brep_box, brep_to_mesh
 from flint.procedural.brep_assembly import BRepAssembly
@@ -1872,7 +1887,7 @@ def test_v11_e_audio_planar_voip_celt_voicetap_cutover() raises:
     app.add_plugin(AudioPlugin(headless=True))
     assert_true(app.resources.has[SpeechQueueResource]())
     ref sq_res = app.resources.get_ptr_mut[SpeechQueueResource]().value()[unsafe_offset=0]
-    _ = sq_res.enqueue("hello flint", interrupt=True)
+    _ = sq_res.speak("hello flint", interrupt=True)
     assert_equal(sq_res.pending_count(), 1)
     app.step_one_frame(Float32(1.0 / 60.0))
     assert_true(sq_res.is_speaking())
@@ -1892,7 +1907,9 @@ def test_v11_e_audio_planar_voip_celt_voicetap_cutover() raises:
     app_srv.render_offline_quantum(dummy_mix, 256)
     app.step_one_frame(Float32(1.0 / 60.0))
     ref vm_after = app.world.get_ptr[VoiceMorphStream](talk_e).value()[unsafe_offset=0]
-    assert_true(len(vm_after.pcm_ring) >= 256)
+    # 256 samples @ 48 kHz resampled 3:1 to 16 kHz -> 85 samples
+    assert_equal(vm_after.sample_rate, 16000)
+    assert_true(len(vm_after.pcm_ring) >= 80 and len(vm_after.pcm_ring) <= 90)
     app.shutdown()
 
     # 5. `#058`: RFC 6716 Section 4.3 CELT 48 kHz encode/decode & TOC dispatch
@@ -1979,8 +1996,228 @@ def test_v11_e_audio_planar_voip_celt_voicetap_cutover() raises:
     print("  [PASS] Round 7 v11-E Cutover: Planar MixGraph, 24 kHz AEC Far-Ref, Unified DDSP Bands, CrossfadingFoaConvolver, 8-Slot VoiceTap->VoiceMorphStream, SpeechQueue, AAudio/iOS Interruption, RFC 6716 CELT & Server-Assigned VOIP Talker ID")
 
 
+def test_v12_e_audio_voip_acoustics_celt_flpk() raises:
+    # ------------------------------------------------------------------
+    # 1. `#059`: Shared `DDSP_NOISE_BAND_CENTERS_HZ` in `foley.mojo`
+    # ------------------------------------------------------------------
+    var shared_bands = materialize[DDSP_NOISE_BAND_CENTERS_HZ]()
+    for b in range(8):
+        assert_true(abs(_ddsp_band_hz(b) - shared_bands[b]) < Float32(1.0e-3))
+
+    # ------------------------------------------------------------------
+    # 2. `#051`: `resample_voice_pcm` 48 kHz -> 16 kHz anti-aliased decimation
+    # ------------------------------------------------------------------
+    var src48 = List[Float32](capacity=480)
+    for i in range(480):
+        src48.append(Float32(0.5) * sin(Float32(6.2831853 * 400.0) * Float32(i) / Float32(48000.0)))
+    var dst16 = resample_voice_pcm(src48, 48000, 16000)
+    assert_equal(len(dst16), 160)
+    var rms16 = Float32(0.0)
+    for i in range(len(dst16)):
+        assert_true(isfinite(dst16[i]))
+        rms16 += dst16[i] * dst16[i]
+    assert_true(sqrt(rms16 / Float32(160.0)) > Float32(0.25))
+
+    # ------------------------------------------------------------------
+    # 3. `#062`: 1024-tap PBFDAF `NlmsEchoCanceller` (delay align + double-talk freeze)
+    #    & `VoipRuntimeResource.sync_talkers` sample_rate sync
+    # ------------------------------------------------------------------
+    var aec = NlmsEchoCanceller(1024, Float32(0.45), Float32(1.0e-4))
+    assert_equal(aec.taps, 1024)
+    assert_equal(aec.num_partitions, 16)
+    # Simulate a 320-sample (13.3 ms @ 24 kHz) echo path — far beyond old 64-tap (2.67 ms) filter!
+    var echo_delay = 320
+    var far_hist = List[Float32](length=2048, fill=Float32(0.0))
+    var far_w = 0
+    var lcg = UInt32(0x12345678)
+    var erle_early = Float32(0.0)
+    var erle_late = Float32(0.0)
+    for blk in range(60):
+        var f_blk = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+        var m_blk = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+        for _ in range(VOIP_FRAME_SAMPLES):
+            lcg = lcg * UInt32(1664525) + UInt32(1013904223)
+            var nf = (Float32(Int(lcg >> 16) & 0xFFFF) / Float32(32768.0) - Float32(1.0)) * Float32(0.55)
+            far_hist[far_w & 2047] = nf
+            var d1 = far_hist[(far_w - echo_delay) & 2047]
+            var d2 = far_hist[(far_w - echo_delay - 7) & 2047]
+            var echo = Float32(0.65) * d1 - Float32(0.22) * d2
+            far_w += 1
+            f_blk.append(Int16(Int(nf * Float32(32767.0))))
+            m_blk.append(Int16(Int(echo * Float32(32767.0))))
+        var out_blk = aec.process_frame(m_blk, f_blk)
+        assert_equal(len(out_blk), VOIP_FRAME_SAMPLES)
+        if blk == 2:
+            erle_early = aec.last_erle_db
+        if blk == 59:
+            erle_late = aec.last_erle_db
+    assert_true(erle_late > Float32(8.0))
+    assert_true(erle_late > erle_early)
+    # Inject strong near-end double-talk and verify DTD freezes adaptation
+    var freezes_before = aec.double_talk_freezes
+    var dt_far = List[Int16](length=VOIP_FRAME_SAMPLES, fill=Int16(1200))
+    var dt_mic = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    for s in range(VOIP_FRAME_SAMPLES):
+        dt_mic.append(Int16(Int(Float32(22000.0) * sin(Float32(6.2831853 * 900.0) * Float32(s) / Float32(24000.0)))))
+    _ = aec.process_frame(dt_mic, dt_far)
+    assert_true(aec.double_talk_freezes > freezes_before)
+
+    # Verify `VoipRuntimeResource.sync_talkers` syncs `opus_decoder.sample_rate` -> `tc.sample_rate`
+    var vapp = EngineApp(AppConfig(headless=True, worker_threads=0))
+    vapp.add_plugin(TransformPlugin())
+    vapp.add_plugin(AudioPlugin(headless=True))
+    vapp.add_plugin(VoipPlugin(local_talker_id=UInt32(10), loopback_mic=False))
+    var te = vapp.world.spawn()
+    var tc = VoipTalkerComponent(UInt32(42))
+    tc.sample_rate = 16000  # Deliberate mismatch vs incoming 48 kHz Opus decoder
+    _ = vapp.world.insert(te, LocalTransform(Vec3(2.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = vapp.world.insert(te, GlobalTransform())
+    _ = vapp.world.insert(te, tc^)
+    var pcm48 = List[Int16](capacity=960)
+    for i in range(960):
+        pcm48.append(Int16(Int(Float32(10000.0) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))))
+    var op_frame = encode_voice_frame_opus(pcm48, seq=UInt16(1), sample_rate=48000)
+    var op_pkt = VoipChannelPacket(UInt32(42), VOIP_CH_PROXIMITY, UInt16(0), UInt16(1), Vec3(2.0, 0.0, 0.0), Float32(30.0), op_frame^)
+    ref vrt = vapp.resources.get_ptr_mut[VoipRuntimeResource]().value()[unsafe_offset=0]
+    ref vsrv = vapp.resources.get_ptr_mut[AudioServer]().value()[unsafe_offset=0]
+    vrt.inbound_queue.append(op_pkt.encode())
+    _ = vrt.sync_talkers(vapp.world, vsrv, Float32(0.02))
+    ref tc_after = vapp.world.get_ptr[VoipTalkerComponent](te).value()[unsafe_offset=0]
+    assert_equal(tc_after.sample_rate, 48000)
+    vapp.shutdown()
+
+    # ------------------------------------------------------------------
+    # 4. `#056` + `#020`: 3-band physics occlusion + 4-tap early reflections on `AudioServer`
+    #    & `FlintHeap` live bytes tracking (`audio_heap_live_bytes`)
+    # ------------------------------------------------------------------
+    var pw = PhysicsWorld()
+    _ = pw.add_box(Vec3(0.0, 0.0, 3.0), Vec3(4.0, 3.0, 0.5), Float32(0.0))
+    var mat_tbl = AcousticMaterialTable()
+    var occ = evaluate_physics_occlusion(pw, mat_tbl, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, 6.0))
+    assert_true(occ.wall_hits >= 1)
+    assert_true(occ.gain_low > occ.gain_mid and occ.gain_mid > occ.gain_high)
+    assert_true(occ.gain_high > Float32(0.0) and occ.gain_low <= Float32(1.0))
+
+    var heap_before = audio_heap_live_bytes()
+    var srv12 = AudioServer(48000)
+    srv12.stop_realtime_thread()
+    assert_true(audio_heap_live_bytes() > heap_before)
+    var tone_3b = List[Int16](capacity=2048)
+    for i in range(2048):
+        var s_lo = Float32(0.4) * sin(Float32(6.2831853 * 180.0) * Float32(i) / Float32(48000.0))
+        var s_hi = Float32(0.4) * sin(Float32(6.2831853 * 5500.0) * Float32(i) / Float32(48000.0))
+        tone_3b.append(Int16(Int((s_lo + s_hi) * Float32(20000.0))))
+    var aid_3b = srv12.register_pcm16_asset(tone_3b, 1, 48000)
+    var h_3b = srv12.play_3d(aid_3b, Vec3(3.0, 0.0, 0.0), Vec3(), Float32(0.9), Float32(1.0), BUS_SFX, True)
+    assert_true(h_3b.is_valid())
+    _ = srv12.set_emitter_occlusion(
+        h_3b,
+        occ.occlusion_gain,
+        occ.occlusion_cutoff_hz,
+        gain_low=occ.gain_low,
+        gain_mid=occ.gain_mid,
+        gain_high=occ.gain_high,
+    )
+    var er_taps = List[AcousticEarlyReflection]()
+    er_taps.append(AcousticEarlyReflection(Float32(0.008), Vec3(0.0, 0.0, 1.0), Float32(0.45), Float32(0.35), Float32(0.25), 1, Float32(0.2)))
+    er_taps.append(AcousticEarlyReflection(Float32(0.015), Vec3(-1.0, 0.0, 0.0), Float32(0.30), Float32(0.22), Float32(0.14), 1, Float32(0.2)))
+    _ = srv12.set_emitter_early_reflections(h_3b, er_taps)
+    var out_3b = List[Float32](length=1024, fill=Float32(0.0))
+    srv12.render_offline_quantum(out_3b, 512)
+    var pk_3b = Float32(0.0)
+    for i in range(len(out_3b)):
+        assert_true(isfinite(out_3b[i]))
+        var a = abs(out_3b[i])
+        if a > pk_3b:
+            pk_3b = a
+    assert_true(pk_3b > Float32(0.005))
+    srv12.stop_all()
+
+    # ------------------------------------------------------------------
+    # 5. `#058`: RFC 6716 CELT single `120<<lm` mixed-radix MDCT (`lm=0,1,2,3`),
+    #    deterministic `compute_allocation`, Ogg pre-skip + CRC-32 rejection,
+    #    and zero-copy `os_mmap_file` `FlpkV3MappedArchive.open`
+    # ------------------------------------------------------------------
+    var alloc_a = compute_allocation(320, 2, 21, 1)
+    var alloc_b = compute_allocation(320, 2, 21, 1)
+    assert_equal(len(alloc_a), 21)
+    var alloc_sum = 0
+    for bi in range(21):
+        assert_equal(alloc_a[bi], alloc_b[bi])
+        alloc_sum += alloc_a[bi]
+    assert_true(alloc_sum > 0 and alloc_sum <= 320)
+
+    var frame_sizes = List[Int]()
+    frame_sizes.append(120)
+    frame_sizes.append(240)
+    frame_sizes.append(480)
+    frame_sizes.append(960)
+    for fi in range(len(frame_sizes)):
+        var fs = frame_sizes[fi]
+        var sig = List[Float32](capacity=fs)
+        for i in range(fs):
+            sig.append(Float32(0.5) * sin(Float32(6.2831853 * 520.0) * Float32(i) / Float32(48000.0)))
+        var cp = encode_celt_rfc6716(sig, channels=1, frame_samples=fs, bitrate_bps=64000)
+        var cd = decode_celt_rfc6716(cp)
+        assert_true(cd[0])
+        assert_equal(len(cd[3]), fs)
+        var rms_c = Float32(0.0)
+        for i in range(fs):
+            var cs = cd[3][i]
+            assert_true(isfinite(cs))
+            rms_c += cs * cs
+        assert_true(sqrt(rms_c / Float32(fs)) > Float32(0.05))
+
+    # Ogg Opus pre-skip trimming & strict CRC-32 rejection
+    var ogg_pcm = List[Float32](capacity=1920)
+    for i in range(1920):
+        ogg_pcm.append(Float32(0.4) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+    var ogg_bytes = encode_ogg_opus(ogg_pcm, sample_rate=48000, channels=1, pre_skip=312)
+    assert_true(is_ogg_opus(ogg_bytes))
+    var ogg_ok = decode_ogg_opus(ogg_bytes)
+    assert_true(ogg_ok[0])
+    assert_equal(ogg_ok[1], 48000)
+    assert_equal(ogg_ok[2], 1)
+    assert_true(len(ogg_ok[3]) >= 1900 and len(ogg_ok[3]) <= 2600)
+    # Corrupt one byte inside the Ogg stream -> CRC-32 must fail cleanly
+    var ogg_bad = ogg_bytes.copy()
+    ogg_bad[len(ogg_bad) - 5] ^= UInt8(0xFF)
+    var ogg_fail = decode_ogg_opus(ogg_bad)
+    assert_false(ogg_fail[0])
+
+    # FlpkV3MappedArchive zero-copy `os_mmap_file` mapping round-trip
+    var flpk_path = "/tmp/flint_v12e_mmap_test.flpk"
+    var chunk_payload = List[UInt8](capacity=256)
+    for i in range(256):
+        chunk_payload.append(UInt8((i * 13 + 7) & 0xFF))
+    var chunks = List[FlpkBuildChunk]()
+    chunks.append(
+        FlpkBuildChunk(
+            AssetUuid.from_path("audio/v12e_test.ogg"),
+            "audio/v12e_test.ogg",
+            UInt16(0),
+            ASSET_KIND_AUDIO,
+            chunk_payload^,
+        )
+    )
+    assert_true(write_flpk_v3(flpk_path, chunks, page_align=True, sync=False))
+    var mapped = FlpkV3MappedArchive.open(flpk_path)
+    assert_true(mapped.valid)
+    assert_true(mapped.mapping.valid())
+    var sl = mapped.mmap_slice_by_uuid(AssetUuid.from_path("audio/v12e_test.ogg"))
+    assert_true(sl.valid)
+    assert_equal(sl.size, 256)
+    var sl_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=sl.addr)
+    assert_equal(sl_ptr[unsafe_offset=0], UInt8(7))
+    assert_equal(sl_ptr[unsafe_offset=17], UInt8((17 * 13 + 7) & 0xFF))
+    mapped.close()
+    _ = remove_file(flpk_path)
+
+    print("  [PASS] Round 8 v12-E Cutover: Shared DDSP Bands, 48->16 kHz Resample, 1024-Tap PBFDAF AEC + DTD, 3-Band Occlusion + 4-Tap ER, FlintHeap Audio, RFC 6716 Mixed-Radix CELT + Ogg Pre-Skip/CRC32 & Zero-Copy mmap .flpk")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -1991,4 +2228,5 @@ def main() raises:
     test_round5_v9f_audio_wasm_cad_terrain_cutover()
     test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip()
     test_v11_e_audio_planar_voip_celt_voicetap_cutover()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2 + ROUND 3 + ROUND 4 + ROUND 5 v9-F + ROUND 6 v10-E + ROUND 7 v11-E CUTOVERS PASSED!")
+    test_v12_e_audio_voip_acoustics_celt_flpk()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-8 v7/v8/v9/v10-E/v11-E/v12-E CUTOVERS PASSED!")

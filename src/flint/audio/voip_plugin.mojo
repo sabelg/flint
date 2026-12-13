@@ -216,7 +216,7 @@ struct VoipRuntimeResource(Resource, Movable):
         var sr = max(8000, min(48000, sample_rate))
         var fs = max(64, min(2048, frame_samples))
         self.capture = AudioCaptureBackend(sr, 1, fs)
-        self.aec = NlmsEchoCanceller(64, Float32(0.25), Float32(1.0e-4))
+        self.aec = NlmsEchoCanceller(1024, Float32(0.35), Float32(1.0e-4))
         self.vad = HangoverVad(Float32(0.015), Float32(2.2), 8)
         self.local_talker_id = local_talker_id
         self.local_team_id = UInt16(1)
@@ -435,6 +435,8 @@ struct VoipRuntimeResource(Resource, Movable):
                     var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
                     var rx_salt = self._effective_salt(tid)
                     tc.jitter.push_packet(dec[1].adpcm_payload, key_opt, rx_salt)
+                    if tc.jitter.opus_decoder.sample_rate > 0:
+                        tc.sample_rate = tc.jitter.opus_decoder.sample_rate
                     tc.packets_received += 1
                     tc.channel = dec[1].channel
                     tc.spatial = dec[1].channel == VOIP_CH_PROXIMITY
@@ -461,6 +463,8 @@ struct VoipRuntimeResource(Resource, Movable):
                 var key_opt: Optional[AeadKey] = self.voip_aead_key if self.voip_aead_enabled else None
                 var rx_salt = self._effective_salt(tid)
                 new_tc.jitter.push_packet(dec[1].adpcm_payload, key_opt, rx_salt)
+                if new_tc.jitter.opus_decoder.sample_rate > 0:
+                    new_tc.sample_rate = new_tc.jitter.opus_decoder.sample_rate
                 new_tc.packets_received = 1
                 _ = world.insert[VoipTalkerComponent](new_e, new_tc^)
                 t_entities.append(new_e)

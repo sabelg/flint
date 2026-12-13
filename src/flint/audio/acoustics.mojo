@@ -538,7 +538,7 @@ struct AcousticPortal(Copyable, ImplicitlyCopyable, Movable):
 
 @fieldwise_init
 struct PortalDiffractionResult(Copyable, ImplicitlyCopyable, Movable):
-    """Acoustic diffraction path, virtual arrival direction, attenuation, and HF cutoff through portals."""
+    """Acoustic diffraction path, virtual arrival direction, attenuation, 3-band gains, and HF cutoff through portals."""
     var direct_blocked: Bool
     var portal_index: Int
     var virtual_source_pos: Vec3
@@ -548,6 +548,9 @@ struct PortalDiffractionResult(Copyable, ImplicitlyCopyable, Movable):
     var attenuation_db: Float32
     var diffraction_gain: Float32
     var diffraction_cutoff_hz: Float32
+    var gain_low: Float32
+    var gain_mid: Float32
+    var gain_high: Float32
 
     def __init__(out self):
         self.direct_blocked = False
@@ -559,6 +562,9 @@ struct PortalDiffractionResult(Copyable, ImplicitlyCopyable, Movable):
         self.attenuation_db = 0.0
         self.diffraction_gain = 1.0
         self.diffraction_cutoff_hz = CLEAR_CUTOFF_HZ
+        self.gain_low = 1.0
+        self.gain_mid = 1.0
+        self.gain_high = 1.0
 
 
 def _bvh_segment_clear(bvh: Bvh8MeshCollider, has_bvh: Bool, a: Vec3, b: Vec3, eps: Float32) -> Bool:
@@ -605,6 +611,9 @@ def evaluate_portal_diffraction(
     res.attenuation_db = best_db
     res.diffraction_gain = occ.occlusion_gain
     res.diffraction_cutoff_hz = occ.occlusion_cutoff_hz
+    res.gain_low = occ.gain_low
+    res.gain_mid = occ.gain_mid
+    res.gain_high = occ.gain_high
     res.virtual_source_pos = occ.virtual_source_pos
     res.bend_angle_rad = occ.bend_angle_rad
 
@@ -646,6 +655,9 @@ def evaluate_portal_diffraction(
             res.bend_angle_rad = bend
             res.attenuation_db = total_db
             res.diffraction_gain = max(Float32(0.01), _db_to_linear(-total_db))
+            res.gain_low = max(Float32(0.01), _db_to_linear(-total_db * Float32(0.55)))
+            res.gain_mid = res.diffraction_gain
+            res.gain_high = max(Float32(0.005), _db_to_linear(-total_db * Float32(1.45)))
             res.diffraction_cutoff_hz = max(
                 Float32(380.0),
                 CLEAR_CUTOFF_HZ * exp(-bend * Float32(0.85) - (Float32(1.0) - p.openness) * Float32(1.8)),
@@ -699,6 +711,9 @@ def evaluate_portal_diffraction(
                 res.bend_angle_rad = bend
                 res.attenuation_db = total_db
                 res.diffraction_gain = max(Float32(0.01), _db_to_linear(-total_db))
+                res.gain_low = max(Float32(0.01), _db_to_linear(-total_db * Float32(0.55)))
+                res.gain_mid = res.diffraction_gain
+                res.gain_high = max(Float32(0.005), _db_to_linear(-total_db * Float32(1.45)))
                 res.diffraction_cutoff_hz = max(
                     Float32(320.0),
                     CLEAR_CUTOFF_HZ * exp(-bend * Float32(0.85) - (Float32(1.0) - min_open) * Float32(1.8)),

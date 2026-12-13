@@ -598,10 +598,23 @@ struct NarrativeResource(Resource, Movable):
             self.set_flag(ch.set_flag, True)
             quest_log.apply_effect(GameplayEffect.set_flag(ch.set_flag))
         if ch.start_quest.byte_length() > 0:
-            _ = self.quests.start_quest(ch.start_quest)
-            quest_log.apply_effect(GameplayEffect.set_quest_state(ch.start_quest, GP_QUEST_ACTIVE))
+            var qi = self.quests.find_quest(ch.start_quest)
+            var can_start = True
+            if qi >= 0:
+                var gp_q = compile_quest_to_gameplay(self.quests.quests[qi])
+                can_start = quest_log.can_start_quest(gp_q)
+            if can_start:
+                _ = self.quests.start_quest(ch.start_quest)
+                quest_log.apply_effect(GameplayEffect.set_quest_state(ch.start_quest, GP_QUEST_ACTIVE))
         if ch.set_quest_id.byte_length() > 0 and ch.set_quest_state >= 0:
-            quest_log.apply_effect(GameplayEffect.set_quest_state(ch.set_quest_id, ch.set_quest_state))
+            var allow = True
+            if ch.set_quest_state == GP_QUEST_ACTIVE:
+                var qi = self.quests.find_quest(ch.set_quest_id)
+                if qi >= 0:
+                    var gp_q = compile_quest_to_gameplay(self.quests.quests[qi])
+                    allow = quest_log.can_start_quest(gp_q)
+            if allow:
+                quest_log.apply_effect(GameplayEffect.set_quest_state(ch.set_quest_id, ch.set_quest_state))
         return ch.next_node
 
     def advance_quest_and_grant_rewards(

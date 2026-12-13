@@ -35,13 +35,13 @@ from flint.assets.meshlet import (
 )
 from flint.physics.bvh import Bvh8MeshCollider, Bvh8Node, MeshTriangle
 from flint.platform.os import (
+    OsFileMapping,
     _fstat_regular_size,
     close_fd,
     open_read,
     open_write,
-    os_pread,
-    os_virtual_alloc,
-    os_virtual_free,
+    os_mmap_file,
+    os_munmap_file,
     read_bytes,
     rename_file,
     write_bytes,
@@ -1302,10 +1302,11 @@ struct FlpkStreamWriter(Movable):
 
 
 struct FlpkV3MappedArchive(Movable):
-    """Persistent `mmap`-backed `.flpk` v3 archive with O(1) Robin-Hood UUID & Path-FNV64 lookup,
+    """Persistent zero-copy `os_mmap_file`-backed `.flpk` v3 archive with O(1) Robin-Hood UUID & Path-FNV64 lookup,
     hostile-input bounds/overflow verification, and zero per-read `mmap`/`munmap` allocations."""
     var path: String
     var fd: Int
+    var mapping: OsFileMapping
     var addr: Int
     var size: Int
     var entry_count: Int
@@ -1316,6 +1317,7 @@ struct FlpkV3MappedArchive(Movable):
     def __init__(out self):
         self.path = String()
         self.fd = -1
+        self.mapping = OsFileMapping()
         self.addr = 0
         self.size = 0
         self.entry_count = 0
@@ -1326,6 +1328,7 @@ struct FlpkV3MappedArchive(Movable):
     def __init__(out self, *, deinit move: Self):
         self.path = move.path^
         self.fd = move.fd
+        self.mapping = move.mapping
         self.addr = move.addr
         self.size = move.size
         self.entry_count = move.entry_count
@@ -1334,21 +1337,16 @@ struct FlpkV3MappedArchive(Movable):
         self.error_note = move.error_note^
 
     def __deinit__(deinit self):
-        if self.addr != 0 and self.size > 0:
-            comptime if _FLPK_IS_WINDOWS:
-                _ = os_virtual_free(self.addr, self.size)
-            else:
-                _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
+        if self.mapping.valid():
+            var m = self.mapping
+            _ = os_munmap_file(m)
         if self.fd >= 0:
             close_fd(self.fd)
 
     def close(mut self):
-        if self.addr != 0 and self.size > 0:
-            comptime if _FLPK_IS_WINDOWS:
-                _ = os_virtual_free(self.addr, self.size)
-            else:
-                _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
-            self.addr = 0
+        if self.mapping.valid():
+            _ = os_munmap_file(self.mapping)
+        self.addr = 0
         if self.fd >= 0:
             close_fd(self.fd)
             self.fd = -1
@@ -1370,29 +1368,18 @@ struct FlpkV3MappedArchive(Movable):
             arch.fd = -1
             arch.error_note = "file missing, non-regular, or smaller than 64B FlpkV3Header"
             return arch^
-        arch.size = fsize
-        var ptr: Int
-        comptime if _FLPK_IS_WINDOWS:
-            ptr = os_virtual_alloc(arch.size)
-            if ptr != 0:
-                var done = 0
-                while done < arch.size:
-                    var got = os_pread(arch.fd, ptr + done, arch.size - done, done)
-                    if got <= 0:
-                        _ = os_virtual_free(ptr, arch.size)
-                        ptr = 0
-                        break
-                    done += got
-        else:
-            # PROT_READ = 1, MAP_PRIVATE = 2
-            ptr = external_call["mmap", Int](Int(0), Int64(arch.size), Int32(1), Int32(2), Int32(arch.fd), Int64(0))
-        if ptr == 0 or ptr == -1:
+        var mapping = os_mmap_file(pack_path, writable=False)
+        if not mapping.valid() or mapping.size < FLPK_HEADER_BYTES:
+            if mapping.valid():
+                _ = os_munmap_file(mapping)
             close_fd(arch.fd)
             arch.fd = -1
             arch.size = 0
-            arch.error_note = "mmap failed"
+            arch.error_note = "os_mmap_file failed"
             return arch^
-        arch.addr = ptr
+        arch.mapping = mapping
+        arch.addr = mapping.addr
+        arch.size = mapping.size
         arch._validate_mapped_header()
         if not arch.valid:
             var saved_note = arch.error_note

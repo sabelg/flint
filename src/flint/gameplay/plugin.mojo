@@ -41,6 +41,8 @@ from flint.gameplay.dialogue_quest import (
     DialogueRunner,
     DialogueRunnerComponent,
     EFF_SET_QUEST_STATE,
+    GameplayEffect,
+    QUEST_ACTIVE,
     QuestDef,
     QuestLogComponent,
 )
@@ -173,6 +175,25 @@ def available_dialogue_choices_with_inventory(
     return out^
 
 
+def apply_quest_effect_checked(
+    mut quest_log: QuestLogComponent,
+    eff: GameplayEffect,
+    quests: List[QuestDef],
+) -> Bool:
+    """Applies `eff` to `quest_log`, enforcing `QuestLogComponent.can_start_quest` prerequisites
+    whenever `EFF_SET_QUEST_STATE` attempts to activate a registered quest (`#095`)."""
+    if eff.kind == EFF_SET_QUEST_STATE and eff.int_value == QUEST_ACTIVE:
+        for qi in range(len(quests)):
+            if quests[qi].quest_id == eff.key:
+                if not quest_log.can_start_quest(quests[qi]):
+                    return False
+                break
+        quest_log.set_quest_state(eff.key, eff.int_value)
+        return True
+    quest_log.apply_effect(eff)
+    return True
+
+
 def select_dialogue_choice_with_inventory(
     mut runner: DialogueRunner,
     graph: DialogueGraph,
@@ -181,9 +202,10 @@ def select_dialogue_choice_with_inventory(
     inv_opt: Optional[Pointer[InventoryComponent, ImmutAnyOrigin]],
     fallback_item_id: Int = -1,
     fallback_item_count: Int = 0,
+    quests: List[QuestDef] = List[QuestDef](),
 ) -> Bool:
     """Executes `choice_index` using full multi-item `InventoryComponent` condition lookup and routes
-    every effect (including `EFF_SET_QUEST_STATE`) directly through `QuestLogComponent` (`#095`)."""
+    every effect (including `EFF_SET_QUEST_STATE`) through prerequisite-checked `QuestLogComponent` updates (`#095`)."""
     if not runner.active:
         return False
     var idx = graph.find_node(runner.current_node_id)
@@ -205,10 +227,7 @@ def select_dialogue_choice_with_inventory(
             return False
     for e_idx in range(len(ch.effects)):
         ref eff = ch.effects[e_idx]
-        if eff.kind == EFF_SET_QUEST_STATE:
-            quest_log.set_quest_state(eff.key, eff.int_value)
-        else:
-            quest_log.apply_effect(eff)
+        _ = apply_quest_effect_checked(quest_log, eff, quests)
     if ch.next_node_id < 0:
         runner.active = False
         runner.current_node_id = -1
@@ -375,6 +394,7 @@ def _sys_gameplay_fixed(
                     inv_opt,
                     dr.held_item_id,
                     dr.held_item_count,
+                    cat.quests,
                 ):
                     dr.choices_executed += 1
                     if bus_opt:

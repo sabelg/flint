@@ -21,8 +21,9 @@ Threading contract (lock-free, single producer / single consumer per channel):
 """
 from std.atomic import Atomic
 from std.collections import List
-from std.ffi import external_call
+from std.ffi import _Global, external_call
 from std.sys.info import CompilationTarget
+from flint.core.memory import FlintHeap, MEM_AUDIO
 from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
 from flint.platform.os import open_read, close_fd, file_size, os_sleep_ms
 from flint.audio.qoa import (
@@ -73,6 +74,53 @@ comptime _SC_LOOP: Int = 56
 comptime _SC_CHANNELS: Int = 64
 comptime _SC_RING_CH: Int = 72
 comptime STREAM_CTRL_STRIDE: Int = 128
+
+
+def _init_audio_heap() -> FlintHeap:
+    return FlintHeap(default_tag=MEM_AUDIO)
+
+
+comptime _AUDIO_HEAP_GLOBAL = _Global["FLINT_AUDIO_HEAP_V12", _init_audio_heap]
+
+
+def audio_heap_calloc(nbytes: Int) -> Int:
+    """Allocates and zero-initializes `nbytes` from the tagged `MEM_AUDIO` `FlintHeap` (`#020`)."""
+    if nbytes <= 0:
+        return 0
+    try:
+        ref heap = _AUDIO_HEAP_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+        var ptr = heap.alloc(nbytes, MEM_AUDIO)
+        if ptr != 0:
+            var qwords = nbytes // 8
+            var p64 = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=ptr)
+            for i in range(qwords):
+                p64[unsafe_offset=i] = UInt64(0)
+            var p8 = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=ptr)
+            for i in range(qwords * 8, nbytes):
+                p8[unsafe_offset=i] = UInt8(0)
+        return ptr
+    except:
+        return 0
+
+
+def audio_heap_free(addr: Int):
+    """Frees a buffer previously allocated via `audio_heap_calloc` back to `FlintHeap` (`#020`)."""
+    if addr == 0:
+        return
+    try:
+        ref heap = _AUDIO_HEAP_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+        _ = heap.free(addr)
+    except:
+        pass
+
+
+def audio_heap_live_bytes() -> Int:
+    """Returns current live bytes allocated in the `MEM_AUDIO` `FlintHeap`."""
+    try:
+        ref heap = _AUDIO_HEAP_GLOBAL.get_or_create_ptr()[unsafe_offset=0]
+        return heap.live_bytes()
+    except:
+        return 0
 
 
 @always_inline
@@ -494,8 +542,8 @@ struct AudioStreamPool(Movable):
     var chunks_read: Int
 
     def __init__(out self):
-        self.ctrl_addr = external_call["calloc", Int](Int(1), STREAM_MAX_CHANNELS * STREAM_CTRL_STRIDE + 64)
-        self.running_addr = external_call["calloc", Int](Int(1), 64)
+        self.ctrl_addr = audio_heap_calloc(STREAM_MAX_CHANNELS * STREAM_CTRL_STRIDE + 64)
+        self.running_addr = audio_heap_calloc(64)
         self.producers = List[_StreamProducer]()
         for _ in range(STREAM_MAX_CHANNELS):
             self.producers.append(_StreamProducer())
@@ -509,13 +557,13 @@ struct AudioStreamPool(Movable):
             if self.ctrl_addr != 0:
                 var ring = Int(stream_load(self.ctrl_addr, c, _SC_RING))
                 if ring != 0:
-                    external_call["free", NoneType](ring)
+                    audio_heap_free(ring)
                     stream_store(self.ctrl_addr, c, _SC_RING, 0)
         if self.ctrl_addr != 0:
-            external_call["free", NoneType](self.ctrl_addr)
+            audio_heap_free(self.ctrl_addr)
             self.ctrl_addr = 0
         if self.running_addr != 0:
-            external_call["free", NoneType](self.running_addr)
+            audio_heap_free(self.running_addr)
             self.running_addr = 0
 
     @always_inline
@@ -551,7 +599,7 @@ struct AudioStreamPool(Movable):
             stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)
             return -1
         if stream_load(self.ctrl_addr, ch, _SC_RING) == 0:
-            var ring = external_call["calloc", Int](Int(1), STREAM_RING_FRAMES * STREAM_MAX_RING_CHANS * 4)
+            var ring = audio_heap_calloc(STREAM_RING_FRAMES * STREAM_MAX_RING_CHANS * 4)
             if ring == 0:
                 close_fd(fd)
                 stream_store(self.ctrl_addr, ch, _SC_STATE, STREAM_STATE_FREE)

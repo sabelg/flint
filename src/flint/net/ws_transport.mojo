@@ -1522,11 +1522,15 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
     var ws_views: List[DatagramView]
     var udp_views: List[DatagramView]
     var rtc_session: WebRtcTransportSession
+    var rtc_endpoints: List[NetEndpoint]
+    var rtc_sessions: List[WebRtcTransportSession]
     var bridged_to_native: Int
     var bridged_to_browser: Int
     var signaling_relayed: Int
     var sdp_answers_sent: Int
     var dtls_handshakes_completed: Int
+    var sctp_handshakes_completed: Int
+    var dcep_channels_opened: Int
     var rtc_frames_bridged: Int
     var auto_register_relay: Bool
     var seq: UInt16
@@ -1547,11 +1551,16 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         self.ws_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
         self.udp_views = List[DatagramView](capacity=UDP_RING_CAPACITY)
         self.rtc_session = WebRtcTransportSession(is_server=True)
+        _ = self.rtc_session.dtls._ensure_server_cert()
+        self.rtc_endpoints = List[NetEndpoint]()
+        self.rtc_sessions = List[WebRtcTransportSession]()
         self.bridged_to_native = 0
         self.bridged_to_browser = 0
         self.signaling_relayed = 0
         self.sdp_answers_sent = 0
         self.dtls_handshakes_completed = 0
+        self.sctp_handshakes_completed = 0
+        self.dcep_channels_opened = 0
         self.rtc_frames_bridged = 0
         self.auto_register_relay = auto_register_relay
         self.seq = 0
@@ -1704,32 +1713,94 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
     def _is_sdp_offer_text(txt: String) -> Bool:
         return txt.find('"type":"offer"') >= 0 or txt.find('"type": "offer"') >= 0
 
+    def _find_or_create_rtc_session(mut self, sender: NetEndpoint) -> Int:
+        """Looks up or creates an isolated per-endpoint DTLS 1.2 + SCTP/DCEP session."""
+        for i in range(len(self.rtc_endpoints)):
+            if self.rtc_endpoints[i] == sender:
+                return i
+        var sess = WebRtcTransportSession(
+            is_server=True,
+            ice_ufrag=self.rtc_session.ice_ufrag,
+            ice_pwd=self.rtc_session.ice_pwd,
+        )
+        # Share the gateway's advertised SDP certificate fingerprint & cookie secret
+        _ = self.rtc_session.dtls._ensure_server_cert()
+        sess.dtls.ed25519_seed = self.rtc_session.dtls.ed25519_seed.copy()
+        sess.dtls.cert_der = self.rtc_session.dtls.cert_der.copy()
+        sess.dtls_cookie_secret = self.rtc_session.dtls_cookie_secret.copy()
+        sess.remote_endpoint = sender
+        var idx = len(self.rtc_sessions)
+        self.rtc_endpoints.append(sender)
+        self.rtc_sessions.append(sess^)
+        return idx
+
+    def rtc_session_count(self) -> Int:
+        return len(self.rtc_sessions)
+
+    def rtc_session_complete(self, ep: NetEndpoint) -> Bool:
+        for i in range(len(self.rtc_endpoints)):
+            if self.rtc_endpoints[i] == ep:
+                return self.rtc_sessions[i].dtls.handshake_complete
+        return False
+
+    def rtc_session_sctp_ready(self, ep: NetEndpoint) -> Bool:
+        for i in range(len(self.rtc_endpoints)):
+            if self.rtc_endpoints[i] == ep:
+                return self.rtc_sessions[i].sctp_associated
+        return False
+
     def _handle_dtls_datagram(mut self, sender: NetEndpoint, pkt: List[UInt8]) -> Int:
-        """Processes an incoming RFC 7983 DTLS/SCTP UDP datagram via `self.rtc_session`."""
+        """Processes an incoming RFC 7983 DTLS/SCTP/DCEP UDP datagram on the per-endpoint session."""
         if len(pkt) < DTLS_RECORD_HEADER_BYTES:
             return 0
         var moved = 0
-        var was_done = self.rtc_session.dtls.handshake_complete
+        var slot = self._find_or_create_rtc_session(sender)
+        var was_done = self.rtc_sessions[slot].dtls.handshake_complete
         if pkt[0] == TLS_CONTENT_HANDSHAKE or not was_done:
-            var hs_res = self.rtc_session.handle_dtls_record(pkt, sender)
+            var hvr_before = self.rtc_sessions[slot].dtls_hvr_sent
+            var hs_res = self.rtc_sessions[slot].handle_dtls_record(pkt, sender)
             if hs_res[0]:
                 if len(hs_res[1]) > 0:
                     _ = self.udp.send_raw(sender, Int(hs_res[1].unsafe_ptr()), len(hs_res[1]))
                     _ = len(hs_res[1])
-                if not was_done and self.rtc_session.dtls.handshake_complete:
+                if self.rtc_sessions[slot].dtls_hvr_sent > hvr_before:
+                    self.rtc_session.dtls_hvr_sent += (
+                        self.rtc_sessions[slot].dtls_hvr_sent - hvr_before
+                    )
+                if self.rtc_sessions[slot].dtls_cookie_verified:
+                    self.rtc_session.dtls_cookie_verified = True
+                if not was_done and self.rtc_sessions[slot].dtls.handshake_complete:
                     self.dtls_handshakes_completed += 1
+                    self.rtc_session.dtls.handshake_complete = True
                 moved += 1
             return moved
-        # Epoch >= 1 application data: decrypt DTLS + SCTP DataChannelFrame and bridge to native relay
-        var dc = self.rtc_session.open_data_channel_frame(pkt)
-        if dc[0] and len(dc[1].payload) > 0:
+        # Epoch >= 1 application data: decrypt DTLS + handle SCTP/DCEP handshakes & DataChannelFrame
+        var was_sctp = self.rtc_sessions[slot].sctp_associated
+        var dcep_before = self.rtc_sessions[slot].dcep_channels_opened
+        var app_res = self.rtc_sessions[slot].handle_application_record(pkt)
+        if not app_res[0]:
+            return 0
+        if len(app_res[2]) > 0:
+            _ = self.udp.send_raw(sender, Int(app_res[2].unsafe_ptr()), len(app_res[2]))
+            _ = len(app_res[2])
+        if not was_sctp and self.rtc_sessions[slot].sctp_associated:
+            self.sctp_handshakes_completed += 1
+        if self.rtc_sessions[slot].dcep_channels_opened > dcep_before:
+            self.dcep_channels_opened += (
+                self.rtc_sessions[slot].dcep_channels_opened - dcep_before
+            )
+            self.rtc_session.dcep_channels_opened = self.dcep_channels_opened
+        moved += 1
+        # Bridge non-DCEP user DataChannel payloads to native relay
+        if (
+            app_res[1].ppid != SCTP_PPID_WEBRTC_DCEP
+            and len(app_res[1].payload) > 0
+        ):
             self.rtc_frames_bridged += 1
-            moved += 1
-            # Forward bridged DataChannel payload to native relay if an active bridge slot exists
             for b in range(len(self.bridge_peers)):
                 if not self.bridge_peers[b].active:
                     continue
-                if RELAY_HEADER_BYTES + len(dc[1].payload) <= UDP_MAX_DATAGRAM_BYTES:
+                if RELAY_HEADER_BYTES + len(app_res[1].payload) <= UDP_MAX_DATAGRAM_BYTES:
                     self.seq += 1
                     var hdr = RelayForwardHeader(
                         session_token=self.bridge_peers[b].session_token,
@@ -1739,12 +1810,14 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                         seq=self.seq,
                         hop_ttl=1,
                     )
-                    var out = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES + len(dc[1].payload))
+                    var out = List[UInt8](
+                        unsafe_uninit_length=RELAY_HEADER_BYTES + len(app_res[1].payload)
+                    )
                     hdr.write_into(out)
                     _ = external_call["memcpy", Int](
                         Int(out.unsafe_ptr()) + RELAY_HEADER_BYTES,
-                        Int(dc[1].payload.unsafe_ptr()),
-                        Int64(len(dc[1].payload)),
+                        Int(app_res[1].payload.unsafe_ptr()),
+                        Int64(len(app_res[1].payload)),
                     )
                     if self.udp.send_raw(self.native_relay_ep, Int(out.unsafe_ptr()), len(out)):
                         self.bridged_to_native += 1
@@ -2949,12 +3022,17 @@ def tls13_unwrap_record(
 # Pure-Mojo WebRTC ICE-Lite + DTLS 1.2/1.3 + RFC 4960/3758 SCTP (`WebRtcTransportSession`)
 # ==============================================================================
 
+comptime SCTP_PPID_WEBRTC_DCEP: UInt32 = 50
 comptime SCTP_PPID_WEBRTC_STRING: UInt32 = 51
 comptime SCTP_PPID_WEBRTC_BINARY: UInt32 = 53
+comptime DCEP_MSG_DATA_CHANNEL_ACK: UInt8 = 0x02
+comptime DCEP_MSG_DATA_CHANNEL_OPEN: UInt8 = 0x03
 comptime SCTP_CHUNK_DATA: UInt8 = 0x00
 comptime SCTP_CHUNK_INIT: UInt8 = 0x01
 comptime SCTP_CHUNK_INIT_ACK: UInt8 = 0x02
 comptime SCTP_CHUNK_SACK: UInt8 = 0x03
+comptime SCTP_CHUNK_COOKIE_ECHO: UInt8 = 0x0A
+comptime SCTP_CHUNK_COOKIE_ACK: UInt8 = 0x0B
 comptime SCTP_CHUNK_FORWARD_TSN: UInt8 = 0xC0
 comptime SCTP_FLAG_UNORDERED: UInt8 = 1 << 2
 comptime SCTP_FLAG_BEGIN: UInt8 = 1 << 1
@@ -3412,6 +3490,11 @@ struct WebRtcTransportSession(Movable):
     var frames_received: Int
     var sacks_sent: Int
     var forward_tsns_sent: Int
+    var sctp_init_acks_sent: Int
+    var dcep_channels_opened: Int
+    var dcep_acks_sent: Int
+    var dcep_acks_received: Int
+    var last_dcep_label: String
 
     def __init__(
         out self,
@@ -3449,6 +3532,11 @@ struct WebRtcTransportSession(Movable):
         self.frames_received = 0
         self.sacks_sent = 0
         self.forward_tsns_sent = 0
+        self.sctp_init_acks_sent = 0
+        self.dcep_channels_opened = 0
+        self.dcep_acks_sent = 0
+        self.dcep_acks_received = 0
+        self.last_dcep_label = String()
 
     def _compute_dtls_cookie(self, sender: NetEndpoint) -> List[UInt8]:
         var msg = List[UInt8](capacity=18)
@@ -3746,6 +3834,135 @@ struct WebRtcTransportSession(Movable):
         )
         self.frames_sent += 1
         return (True, wrapped^)
+
+    def seal_dcep_open(
+        mut self,
+        channel_id: UInt16,
+        label: String,
+        ordered: Bool = True,
+        reliable: Bool = True,
+    ) -> Tuple[Bool, List[UInt8]]:
+        """Seals an RFC 8832 DCEP `DATA_CHANNEL_OPEN` (`PPID=50`, `msg_type=0x03`) inside DTLS+SCTP."""
+        var lb = label.as_bytes()
+        var n_lbl = min(65535, len(lb))
+        var msg = List[UInt8](capacity=12 + n_lbl)
+        msg.append(DCEP_MSG_DATA_CHANNEL_OPEN)
+        var ch_type: UInt8 = 0x00
+        if reliable and not ordered:
+            ch_type = 0x80
+        elif not reliable and ordered:
+            ch_type = 0x01
+        elif not reliable and not ordered:
+            ch_type = 0x81
+        msg.append(ch_type)
+        _tls_put_u16_be(msg, UInt16(0))  # priority
+        _sctp_put_u32_be(msg, UInt32(0))  # reliability parameter
+        _tls_put_u16_be(msg, UInt16(n_lbl))
+        _tls_put_u16_be(msg, UInt16(0))  # protocol length
+        for i in range(n_lbl):
+            msg.append(lb[i])
+        return self.seal_data_channel_frame(
+            channel_id,
+            msg,
+            ordered=True,
+            reliable=True,
+            ppid=SCTP_PPID_WEBRTC_DCEP,
+        )
+
+    def seal_dcep_ack(mut self, channel_id: UInt16) -> Tuple[Bool, List[UInt8]]:
+        """Seals an RFC 8832 DCEP `DATA_CHANNEL_ACK` (`PPID=50`, `msg_type=0x02`) inside DTLS+SCTP."""
+        var msg = List[UInt8](capacity=1)
+        msg.append(DCEP_MSG_DATA_CHANNEL_ACK)
+        return self.seal_data_channel_frame(
+            channel_id,
+            msg,
+            ordered=True,
+            reliable=True,
+            ppid=SCTP_PPID_WEBRTC_DCEP,
+        )
+
+    def handle_application_record(
+        mut self, record: List[UInt8]
+    ) -> Tuple[Bool, DataChannelFrame, List[UInt8]]:
+        """Decrypts an epoch >= 1 DTLS record, handles SCTP `INIT`/`INIT-ACK`/`COOKIE-ECHO` & RFC 8832
+        DCEP `DATA_CHANNEL_OPEN`/`DATA_CHANNEL_ACK` handshakes, and returns `(ok, frame, reply_dtls_record)`."""
+        if not self.dtls.handshake_complete:
+            return (False, DataChannelFrame(), List[UInt8]())
+        var unwrapped = dtls_unwrap_record(self.dtls, record)
+        if not unwrapped[0] or unwrapped[1] != TLS_CONTENT_APPLICATION_DATA:
+            return (False, DataChannelFrame(), List[UInt8]())
+        var sctp_dec = SctpPacket.decode(unwrapped[4])
+        if not sctp_dec[0]:
+            return (False, DataChannelFrame(), List[UInt8]())
+        var ctype = sctp_dec[1].chunk_type
+        if ctype == SCTP_CHUNK_INIT:
+            if len(sctp_dec[1].chunk_bytes) >= 8:
+                self.sctp_peer_vtag = _sctp_get_u32_be(sctp_dec[1].chunk_bytes, 4)
+            self.sctp_remote_port = sctp_dec[1].src_port
+            self.sctp_associated = True
+            self.sctp_init_acks_sent += 1
+            var ack = self.seal_sctp_init(is_ack=True)
+            return (True, DataChannelFrame(), ack[1].copy() if ack[0] else List[UInt8]())
+        if ctype == SCTP_CHUNK_INIT_ACK:
+            if len(sctp_dec[1].chunk_bytes) >= 8:
+                self.sctp_peer_vtag = _sctp_get_u32_be(sctp_dec[1].chunk_bytes, 4)
+            self.sctp_remote_port = sctp_dec[1].src_port
+            self.sctp_associated = True
+            return (True, DataChannelFrame(), List[UInt8]())
+        if ctype == SCTP_CHUNK_COOKIE_ECHO:
+            self.sctp_associated = True
+            var cack = List[UInt8](capacity=4)
+            cack.append(SCTP_CHUNK_COOKIE_ACK)
+            cack.append(UInt8(0))
+            _tls_put_u16_be(cack, UInt16(4))
+            var pkt = SctpPacket(
+                self.sctp_local_port,
+                self.sctp_remote_port,
+                self.sctp_peer_vtag,
+                SCTP_CHUNK_COOKIE_ACK,
+                cack,
+            )
+            var wrapped = dtls_wrap_record(
+                self.dtls, TLS_CONTENT_APPLICATION_DATA, pkt.encode()
+            )
+            return (True, DataChannelFrame(), wrapped^)
+        if ctype == SCTP_CHUNK_COOKIE_ACK:
+            self.sctp_associated = True
+            return (True, DataChannelFrame(), List[UInt8]())
+        if ctype == SCTP_CHUNK_FORWARD_TSN:
+            if len(sctp_dec[1].chunk_bytes) >= 8:
+                self.cumulative_tsn_ack = _sctp_get_u32_be(sctp_dec[1].chunk_bytes, 4)
+            return (True, DataChannelFrame(), List[UInt8]())
+        if ctype == SCTP_CHUNK_SACK:
+            return (True, DataChannelFrame(), List[UInt8]())
+        var dec = DataChannelFrame.decode_sctp_chunk(sctp_dec[1].chunk_bytes)
+        if not dec[0]:
+            return (False, DataChannelFrame(), List[UInt8]())
+        if dec[1].tsn > self.cumulative_tsn_ack:
+            self.cumulative_tsn_ack = dec[1].tsn
+        if dec[1].ppid == SCTP_PPID_WEBRTC_DCEP and len(dec[1].payload) >= 1:
+            var dcep_type = dec[1].payload[0]
+            if dcep_type == DCEP_MSG_DATA_CHANNEL_OPEN:
+                self.dcep_channels_opened += 1
+                self.dcep_acks_sent += 1
+                if len(dec[1].payload) >= 12:
+                    var lbl_len = Int(_tls_get_u16_be(dec[1].payload, 8))
+                    if 12 + lbl_len <= len(dec[1].payload) and lbl_len > 0:
+                        var lbytes = List[UInt8](capacity=lbl_len)
+                        for k in range(lbl_len):
+                            lbytes.append(dec[1].payload[12 + k])
+                        self.last_dcep_label = String(unsafe_from_utf8=lbytes)
+                var dack = self.seal_dcep_ack(dec[1].channel_id)
+                return (
+                    True,
+                    dec[1].copy(),
+                    dack[1].copy() if dack[0] else List[UInt8](),
+                )
+            elif dcep_type == DCEP_MSG_DATA_CHANNEL_ACK:
+                self.dcep_acks_received += 1
+                return (True, dec[1].copy(), List[UInt8]())
+        self.frames_received += 1
+        return (True, dec[1].copy(), List[UInt8]())
 
     def open_data_channel_frame(
         mut self, record: List[UInt8]

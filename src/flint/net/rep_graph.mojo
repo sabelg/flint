@@ -1507,3 +1507,208 @@ struct ReplicationGraph(Movable):
         )
         self.handoffs_accepted += 1
         return True
+
+
+# ==============================================================================
+# Unbounded Sparse Client Entity Store & Interpolation Ring (`#093`)
+# ==============================================================================
+
+
+@fieldwise_init
+struct SparseClientPose(Copyable, ImplicitlyCopyable, Movable):
+    """Sparse client-side replicated entity pose record (zero dense `max_entities = 512` cap)."""
+    var net_id: Int
+    var active: Bool
+    var pos: Vec3
+    var rot: Quat
+    var vel: Vec3
+    var state_flags: UInt32
+    var prefab_id: UInt32
+    var owner_peer_id: Int
+    var authority: UInt8
+
+    def __init__(out self, net_id: Int = -1):
+        self.net_id = net_id
+        self.active = False
+        self.pos = Vec3()
+        self.rot = Quat.identity()
+        self.vel = Vec3()
+        self.state_flags = UInt32(0)
+        self.prefab_id = UInt32(0)
+        self.owner_peer_id = 0
+        self.authority = UInt8(0)
+
+
+struct _SparseInterpFrame(Copyable, Movable):
+    var valid: Bool
+    var time_ms: Float64
+    var poses: List[SparseClientPose]
+
+    def __init__(out self):
+        self.valid = False
+        self.time_ms = 0.0
+        self.poses = List[SparseClientPose]()
+
+    def __init__(out self, *, copy: Self):
+        self.valid = copy.valid
+        self.time_ms = copy.time_ms
+        self.poses = copy.poses.copy()
+
+
+struct SparseClientEntityStore(Movable):
+    """Unbounded sparse `Dict[Int, Int]` -> slot client entity cache + chronological interpolation
+    ring replacing the fixed 512-entity dense `receiver.entities[net_id]` cap (`#093`)."""
+    var net_id_to_slot: Dict[Int, Int]
+    var slots: List[SparseClientPose]
+    var free_slots: List[Int]
+    var active_count: Int
+    var interp_capacity: Int
+    var interp_frames: List[_SparseInterpFrame]
+    var interp_order: List[Int]
+    var interp_count: Int
+
+    def __init__(out self, interp_capacity: Int = 16):
+        var cap = max(4, min(64, interp_capacity))
+        self.net_id_to_slot = Dict[Int, Int]()
+        self.slots = List[SparseClientPose]()
+        self.free_slots = List[Int]()
+        self.active_count = 0
+        self.interp_capacity = cap
+        self.interp_frames = List[_SparseInterpFrame](capacity=cap)
+        self.interp_order = List[Int](capacity=cap)
+        for i in range(cap):
+            self.interp_frames.append(_SparseInterpFrame())
+            self.interp_order.append(i)
+        self.interp_count = 0
+
+    def upsert(mut self, pose: SparseClientPose) -> Int:
+        """Inserts or updates `pose` by arbitrary `pose.net_id` in O(1); returns its dense slot index."""
+        var slot_opt = self.net_id_to_slot.get(pose.net_id)
+        if slot_opt:
+            var slot = slot_opt.value()
+            if not self.slots[slot].active and pose.active:
+                self.active_count += 1
+            elif self.slots[slot].active and not pose.active:
+                self.active_count = max(0, self.active_count - 1)
+            self.slots[slot] = pose
+            return slot
+        var slot: Int
+        if len(self.free_slots) > 0:
+            slot = self.free_slots.pop()
+            self.slots[slot] = pose
+        else:
+            slot = len(self.slots)
+            self.slots.append(pose)
+        self.net_id_to_slot[pose.net_id] = slot
+        if pose.active:
+            self.active_count += 1
+        return slot
+
+    def remove(mut self, net_id: Int) -> Bool:
+        """Marks `net_id` inactive and recycles its dense slot."""
+        var slot_opt = self.net_id_to_slot.get(net_id)
+        if not slot_opt:
+            return False
+        var slot = slot_opt.value()
+        if self.slots[slot].active:
+            self.active_count = max(0, self.active_count - 1)
+        self.slots[slot] = SparseClientPose(net_id)
+        self.free_slots.append(slot)
+        try:
+            _ = self.net_id_to_slot.pop(net_id)
+        except:
+            pass
+        return True
+
+    def get(self, net_id: Int) -> Tuple[Bool, SparseClientPose]:
+        """O(1) sparse lookup of any `net_id` regardless of magnitude (`>= 512` supported)."""
+        var slot_opt = self.net_id_to_slot.get(net_id)
+        if not slot_opt:
+            return (False, SparseClientPose(net_id))
+        var slot = slot_opt.value()
+        if slot < 0 or slot >= len(self.slots) or not self.slots[slot].active:
+            return (False, SparseClientPose(net_id))
+        return (True, self.slots[slot])
+
+    def push_snapshot(mut self, server_time_ms: Float64):
+        """Records the current sparse active poses into the chronological interpolation ring."""
+        if not isfinite(server_time_ms):
+            return
+        if self.interp_count == self.interp_capacity:
+            var oldest = self.interp_order[0]
+            if server_time_ms < self.interp_frames[oldest].time_ms:
+                return
+            for i in range(self.interp_count - 1):
+                self.interp_order[i] = self.interp_order[i + 1]
+            self.interp_order[self.interp_count - 1] = oldest
+            self.interp_count -= 1
+        var slot = self.interp_order[self.interp_count]
+        self.interp_frames[slot].valid = True
+        self.interp_frames[slot].time_ms = server_time_ms
+        self.interp_frames[slot].poses = self.slots.copy()
+        var ins = self.interp_count
+        while ins > 0 and self.interp_frames[self.interp_order[ins - 1]].time_ms > server_time_ms:
+            self.interp_order[ins] = self.interp_order[ins - 1]
+            ins -= 1
+        self.interp_order[ins] = slot
+        self.interp_count += 1
+
+    def sample(
+        self,
+        render_time_ms: Float64,
+        interp_delay_ms: Float64,
+        mut out_poses: List[SparseClientPose],
+    ) -> Bool:
+        """Interpolates sparse poses at `render_time_ms - interp_delay_ms` for arbitrary `net_id`s."""
+        if self.interp_count == 0 or not isfinite(render_time_ms) or not isfinite(interp_delay_ms):
+            return False
+        var target_t = render_time_ms - interp_delay_ms
+        if not isfinite(target_t):
+            return False
+        var oldest = self.interp_order[0]
+        var newest = self.interp_order[self.interp_count - 1]
+        if self.interp_count == 1 or target_t <= self.interp_frames[oldest].time_ms:
+            out_poses = self.interp_frames[oldest].poses.copy()
+            return True
+        if target_t >= self.interp_frames[newest].time_ms:
+            out_poses = self.interp_frames[newest].poses.copy()
+            return True
+        var idx0 = oldest
+        var idx1 = oldest
+        for k in range(self.interp_count - 1):
+            var a = self.interp_order[k]
+            var b = self.interp_order[k + 1]
+            if self.interp_frames[a].time_ms <= target_t and target_t <= self.interp_frames[b].time_ms:
+                idx0 = a
+                idx1 = b
+                break
+        var dt = self.interp_frames[idx1].time_ms - self.interp_frames[idx0].time_ms
+        var alpha = Float32(0.0)
+        if dt > 1.0e-6 and isfinite(dt):
+            alpha = max(Float32(0.0), min(Float32(1.0), Float32((target_t - self.interp_frames[idx0].time_ms) / dt)))
+        var inv_a = Float32(1.0) - alpha
+        ref p0 = self.interp_frames[idx0].poses
+        ref p1 = self.interp_frames[idx1].poses
+        var n1 = len(p1)
+        out_poses = List[SparseClientPose](capacity=n1)
+        for i in range(n1):
+            var b = p1[i]
+            if not b.active:
+                continue
+            if i < len(p0) and p0[i].active and p0[i].net_id == b.net_id:
+                var a = p0[i]
+                var blended = b
+                blended.pos = a.pos * inv_a + b.pos * alpha
+                blended.vel = a.vel * inv_a + b.vel * alpha
+                var dot_q = a.rot.x * b.rot.x + a.rot.y * b.rot.y + a.rot.z * b.rot.z + a.rot.w * b.rot.w
+                var sgn = Float32(-1.0) if dot_q < Float32(0.0) else Float32(1.0)
+                blended.rot = Quat(
+                    a.rot.x * inv_a + b.rot.x * sgn * alpha,
+                    a.rot.y * inv_a + b.rot.y * sgn * alpha,
+                    a.rot.z * inv_a + b.rot.z * sgn * alpha,
+                    a.rot.w * inv_a + b.rot.w * sgn * alpha,
+                ).normalized()
+                out_poses.append(blended)
+            else:
+                out_poses.append(b)
+        return True

@@ -32,7 +32,7 @@ from flint.core.detsort import mix64
 from flint.core.lz4 import address_of, hash_list, lz4_pack, lz4_unpack
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.ecs.world import World
+from flint.ecs.world import Entity, EntityRecord, World
 from flint.net.bitpack import BitReader, BitWriter
 from flint.net.channel import seq_gt
 from flint.net.crypto import (
@@ -3031,10 +3031,95 @@ struct EcsColumnSpanBinding(Copyable, ImplicitlyCopyable, Movable):
         self.row_count = 0
 
 
+struct _ChunkSnapshotMeta(Copyable, Movable):
+    var arch_idx: Int
+    var chunk_idx: Int
+    var row_count: Int
+    var entities: List[Entity]
+
+    def __init__(
+        out self,
+        arch_idx: Int = 0,
+        chunk_idx: Int = 0,
+        row_count: Int = 0,
+        var entities: List[Entity] = List[Entity](),
+    ):
+        self.arch_idx = arch_idx
+        self.chunk_idx = chunk_idx
+        self.row_count = row_count
+        self.entities = entities^
+
+    def __init__(out self, *, copy: Self):
+        self.arch_idx = copy.arch_idx
+        self.chunk_idx = copy.chunk_idx
+        self.row_count = copy.row_count
+        self.entities = copy.entities.copy()
+
+
+struct _CustomBinColSnapshot(Copyable, Movable):
+    var arch_idx: Int
+    var chunk_idx: Int
+    var col_idx: Int
+    var comp_type_id: Int
+    var row_count: Int
+    var payload: List[UInt8]
+
+    def __init__(
+        out self,
+        arch_idx: Int = 0,
+        chunk_idx: Int = 0,
+        col_idx: Int = 0,
+        comp_type_id: Int = 0,
+        row_count: Int = 0,
+        var payload: List[UInt8] = List[UInt8](),
+    ):
+        self.arch_idx = arch_idx
+        self.chunk_idx = chunk_idx
+        self.col_idx = col_idx
+        self.comp_type_id = comp_type_id
+        self.row_count = row_count
+        self.payload = payload^
+
+    def __init__(out self, *, copy: Self):
+        self.arch_idx = copy.arch_idx
+        self.chunk_idx = copy.chunk_idx
+        self.col_idx = copy.col_idx
+        self.comp_type_id = copy.comp_type_id
+        self.row_count = copy.row_count
+        self.payload = copy.payload.copy()
+
+
+struct _WorldSlotTopology(Copyable, Movable):
+    """Per-ring-slot snapshot of `World` entity slots, free list, chunk row counts & `has_custom_bin` columns (`#092`)."""
+    var valid: Bool
+    var entities: List[EntityRecord]
+    var free_indices: List[UInt32]
+    var live_entities: Int
+    var chunks: List[_ChunkSnapshotMeta]
+    var custom_bins: List[_CustomBinColSnapshot]
+
+    def __init__(out self):
+        self.valid = False
+        self.entities = List[EntityRecord]()
+        self.free_indices = List[UInt32]()
+        self.live_entities = 0
+        self.chunks = List[_ChunkSnapshotMeta]()
+        self.custom_bins = List[_CustomBinColSnapshot]()
+
+    def __init__(out self, *, copy: Self):
+        self.valid = copy.valid
+        self.entities = copy.entities.copy()
+        self.free_indices = copy.free_indices.copy()
+        self.live_entities = copy.live_entities
+        self.chunks = copy.chunks.copy()
+        self.custom_bins = copy.custom_bins.copy()
+
+
 struct EcsRollbackArena(Movable):
     """Pre-allocated zero-heap-allocation-per-tick ring of flat ECS transform/physics/combat snapshots
-    and direct `ecs.World` archetype `SimdColumn` spans with automatic checksum verification
-    and authoritative `ResyncSnapshot` recovery."""
+    and direct `ecs.World` archetype `SimdColumn` spans (plus entity slots, chunk row counts &
+    `has_custom_bin` component snapshots) with automatic checksum verification and authoritative
+    `ResyncSnapshot` recovery."""
     var ring_capacity: Int
     var max_entities: Int
     var raw_slot_capacity: Int
@@ -3045,6 +3130,8 @@ struct EcsRollbackArena(Movable):
     var entities_flat: List[EcsRollbackEntitySlot]
     var raw_flat: List[UInt8]
     var column_bindings: List[EcsColumnSpanBinding]
+    var slot_bindings: List[List[EcsColumnSpanBinding]]
+    var slot_topologies: List[_WorldSlotTopology]
     var bound_column_bytes: Int
     var bound_archetype_count: Int
     var bound_total_chunks: Int
@@ -3080,6 +3167,11 @@ struct EcsRollbackArena(Movable):
             fill=UInt8(0),
         )
         self.column_bindings = List[EcsColumnSpanBinding]()
+        self.slot_bindings = List[List[EcsColumnSpanBinding]](capacity=self.ring_capacity)
+        self.slot_topologies = List[_WorldSlotTopology](capacity=self.ring_capacity)
+        for _ in range(self.ring_capacity):
+            self.slot_bindings.append(List[EcsColumnSpanBinding]())
+            self.slot_topologies.append(_WorldSlotTopology())
         self.bound_column_bytes = 0
         self.bound_archetype_count = -1
         self.bound_total_chunks = -1
@@ -3120,7 +3212,7 @@ struct EcsRollbackArena(Movable):
                 for ci in range(len(arch.comp_type_ids)):
                     var tid = arch.comp_type_ids[ci]
                     ref info = world.components[tid]
-                    if info.byte_size <= 0 or info.has_custom_bin:
+                    if info.byte_size <= 0 or info.has_custom_bin or not info.is_trivial_pod:
                         continue
                     var blen = chunk.count * info.byte_size
                     self.column_bindings.append(
@@ -3137,9 +3229,8 @@ struct EcsRollbackArena(Movable):
         return offset
 
     def capture_world_columns(mut self, tick: Int, world: World) -> UInt64:
-        """Copies all bound `ecs.World` archetype `SimdColumn` spans directly into `raw_flat`
-        at `tick`'s ring slot with zero heap allocations (auto-rebinding if `World` archetype/chunk
-        or row counts changed) and returns its canonical 64-bit hash."""
+        """Copies all bound `ecs.World` archetype `SimdColumn` spans, entity slots, chunk row counts,
+        and `has_custom_bin` component snapshots into `tick`'s ring slot and returns its 64-bit hash (`#092`)."""
         var layout = Self._world_layout_counts(world)
         if (
             len(self.column_bindings) == 0
@@ -3150,8 +3241,9 @@ struct EcsRollbackArena(Movable):
             _ = self.bind_world_columns(world)
         var slot = self._slot_index(tick)
         var raw_base = slot * self.raw_slot_capacity
-        var h = mix64(UInt64(tick) ^ UInt64(len(self.column_bindings)))
+        var h = mix64(UInt64(tick) ^ UInt64(len(self.column_bindings)) ^ (UInt64(world.live_entities) << UInt64(16)))
         var total = 0
+        self.slot_bindings[slot] = self.column_bindings.copy()
         for bi in range(len(self.column_bindings)):
             var bd = self.column_bindings[bi]
             if bd.arch_idx < 0 or bd.arch_idx >= len(world.archetypes):
@@ -3178,6 +3270,41 @@ struct EcsRollbackArena(Movable):
                     )
                 )
             total = max(total, bd.byte_offset_in_slot + copy_len)
+
+        # Capture entity slots, free list, chunk row counts & `has_custom_bin` columns
+        var topo = _WorldSlotTopology()
+        topo.valid = True
+        topo.entities = world.entities.copy()
+        topo.free_indices = world.free_indices.copy()
+        topo.live_entities = world.live_entities
+        for ai in range(len(world.archetypes)):
+            ref arch = world.archetypes[ai]
+            for chi in range(len(arch.chunks)):
+                ref chunk = arch.chunks[chi]
+                topo.chunks.append(_ChunkSnapshotMeta(ai, chi, chunk.count, chunk.entities.copy()))
+                h = mix64(h ^ UInt64(ai * 997 + chi * 31 + chunk.count))
+                if chunk.count <= 0 or chunk.slab_ptr == 0:
+                    continue
+                for ci in range(len(arch.comp_type_ids)):
+                    var tid = arch.comp_type_ids[ci]
+                    ref info = world.components[tid]
+                    if not info.has_custom_bin or info.byte_size <= 0:
+                        continue
+                    var col_ptr = chunk.column_ptr(ci)
+                    if col_ptr == 0:
+                        continue
+                    var bw = BlobWriter()
+                    var w_addr = Int(Pointer(to=bw))
+                    for row in range(chunk.count):
+                        info.write_custom_bin(col_ptr + row * info.byte_size, w_addr)
+                    var payload = bw.data.copy()
+                    var _keep_bw = len(bw.data)
+                    _ = _keep_bw
+                    for pb in range(len(payload)):
+                        h = mix64(h ^ (UInt64(payload[pb]) + UInt64(pb)))
+                    topo.custom_bins.append(_CustomBinColSnapshot(ai, chi, ci, tid, chunk.count, payload^))
+        self.slot_topologies[slot] = topo^
+
         self.slot_raw_lengths[slot] = total
         if h == 0:
             h = 1
@@ -3187,14 +3314,62 @@ struct EcsRollbackArena(Movable):
         return h
 
     def restore_world_columns(mut self, tick: Int, mut world: World) -> Bool:
-        """Restores all bound `ecs.World` archetype `SimdColumn` spans in-place from `tick` with zero allocs."""
+        """Restores `ecs.World` entity slots, chunk row counts, POD `SimdColumn` spans,
+        and `has_custom_bin` components in-place from `tick` (`#092`)."""
         var slot = self._slot_index(tick)
-        if self.slot_ticks[slot] != tick or len(self.column_bindings) == 0:
+        if self.slot_ticks[slot] != tick:
+            return False
+        ref bindings = self.slot_bindings[slot]
+        ref topo = self.slot_topologies[slot]
+        if len(bindings) == 0 and not topo.valid:
             return False
         var raw_base = slot * self.raw_slot_capacity
         var change_tick = world.current_tick
-        for bi in range(len(self.column_bindings)):
-            var bd = self.column_bindings[bi]
+
+        # Record previous chunk row counts before mutating topology so we drop non-trivial rows safely
+        var prev_chunk_counts = List[List[Int]](capacity=len(world.archetypes))
+        for ai in range(len(world.archetypes)):
+            var c_list = List[Int](capacity=len(world.archetypes[ai].chunks))
+            for chi in range(len(world.archetypes[ai].chunks)):
+                c_list.append(world.archetypes[ai].chunks[chi].count)
+            prev_chunk_counts.append(c_list^)
+
+        # 1. Restore chunk row counts, entity lists & World entity allocator slots
+        if topo.valid:
+            # First zero/shrink any chunk not present in `topo` or that grew since `tick`
+            for ai in range(len(world.archetypes)):
+                ref arch = world.archetypes[ai]
+                for chi in range(len(arch.chunks)):
+                    var saved_rows = 0
+                    var saved_idx = -1
+                    for si in range(len(topo.chunks)):
+                        if topo.chunks[si].arch_idx == ai and topo.chunks[si].chunk_idx == chi:
+                            saved_rows = topo.chunks[si].row_count
+                            saved_idx = si
+                            break
+                    ref chunk = arch.chunks[chi]
+                    if chunk.count > saved_rows and chunk.slab_ptr != 0:
+                        for ci in range(len(arch.comp_type_ids)):
+                            var tid = arch.comp_type_ids[ci]
+                            ref info = world.components[tid]
+                            if not info.is_trivial_pod and info.byte_size > 0:
+                                var col_ptr = chunk.column_ptr(ci)
+                                if col_ptr != 0:
+                                    for row in range(saved_rows, chunk.count):
+                                        info.drop_at(col_ptr + row * info.byte_size)
+                    if saved_idx >= 0 and saved_rows <= chunk.capacity:
+                        chunk.count = saved_rows
+                        chunk.entities = topo.chunks[saved_idx].entities.copy()
+                    elif saved_idx < 0:
+                        chunk.count = 0
+                        chunk.entities.clear()
+            world.entities = topo.entities.copy()
+            world.free_indices = topo.free_indices.copy()
+            world.live_entities = topo.live_entities
+
+        # 2. Restore POD `SimdColumn` spans using the exact per-slot `slot_bindings[slot]`
+        for bi in range(len(bindings)):
+            var bd = bindings[bi]
             if bd.arch_idx < 0 or bd.arch_idx >= len(world.archetypes):
                 continue
             ref arch = world.archetypes[bd.arch_idx]
@@ -3211,6 +3386,38 @@ struct EcsRollbackArena(Movable):
                 copy_len,
             )
             chunk.mark_all_groups_changed(bd.col_idx, change_tick)
+
+        # 3. Restore `has_custom_bin` component columns via registered binary deserializers
+        if topo.valid:
+            for cbi in range(len(topo.custom_bins)):
+                ref cb = topo.custom_bins[cbi]
+                if cb.arch_idx < 0 or cb.arch_idx >= len(world.archetypes):
+                    continue
+                ref arch = world.archetypes[cb.arch_idx]
+                if cb.chunk_idx < 0 or cb.chunk_idx >= len(arch.chunks):
+                    continue
+                if cb.comp_type_id < 0 or cb.comp_type_id >= len(world.components):
+                    continue
+                ref chunk = arch.chunks[cb.chunk_idx]
+                ref info = world.components[cb.comp_type_id]
+                var col_ptr = chunk.column_ptr(cb.col_idx)
+                if col_ptr == 0 or info.byte_size <= 0 or not info.has_custom_bin:
+                    continue
+                var old_rows = prev_chunk_counts[cb.arch_idx][cb.chunk_idx]
+                var drop_n = min(old_rows, cb.row_count)
+                if not info.is_trivial_pod:
+                    for row in range(drop_n):
+                        info.drop_at(col_ptr + row * info.byte_size)
+                var reader = BlobReader(cb.payload.copy())
+                var r_addr = Int(Pointer(to=reader))
+                var restore_rows = min(cb.row_count, chunk.capacity)
+                for row in range(restore_rows):
+                    _ = info.read_custom_bin(col_ptr + row * info.byte_size, r_addr)
+                var _keep_reader = reader.offset
+                _ = _keep_reader
+                chunk.mark_all_groups_changed(cb.col_idx, change_tick)
+
+        world.restore_epoch += UInt64(1)
         self.restores_performed += 1
         return True
 

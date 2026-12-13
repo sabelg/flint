@@ -47,6 +47,7 @@ from flint.audio.acoustics import (
     evaluate_emitter_acoustics,
     evaluate_portal_diffraction,
     probe_room_sabine_rt60,
+    trace_emitter_early_reflections,
     trace_multiband_room_acoustics,
 )
 from flint.audio.biome_soundscape import (
@@ -65,11 +66,7 @@ from flint.audio.server import (
     MAX_VEHICLE_AUDIO_SLOTS,
     SoundHandle,
 )
-from flint.platform.speech import (
-    FV_DEFAULT,
-    SPEECH_PRIO_NORMAL,
-    SpeechQueue,
-)
+from flint.platform.speech import SpeechQueueResource
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
@@ -382,6 +379,9 @@ struct AudioEmitterComponent(SerializableComponent):
     var occlusion_gain: Float32
     var cutoff_hz: Float32
     var obstruction: Float32
+    var occ_gain_low: Float32
+    var occ_gain_mid: Float32
+    var occ_gain_high: Float32
     var prev_pos: Vec3
     var has_prev_pos: Bool
     var handle: SoundHandle
@@ -427,6 +427,9 @@ struct AudioEmitterComponent(SerializableComponent):
         self.occlusion_gain = occlusion_gain
         self.cutoff_hz = cutoff_hz
         self.obstruction = obstruction
+        self.occ_gain_low = occlusion_gain
+        self.occ_gain_mid = occlusion_gain
+        self.occ_gain_high = occlusion_gain
         self.prev_pos = Vec3()
         self.has_prev_pos = False
         self.handle = SoundHandle()
@@ -851,6 +854,9 @@ def evaluate_physics_occlusion(
         return res^
     var hits = physics.raycast_all(listener_pos, rel, dist)
     var total_db = Float32(0.0)
+    var total_lo_db = Float32(0.0)
+    var total_mid_db = Float32(0.0)
+    var total_hi_db = Float32(0.0)
     var walls = 0
     var seen = List[Int]()
     for i in range(len(hits)):
@@ -873,17 +879,29 @@ def evaluate_physics_occlusion(
         var mat_id = hits[i].material_id
         var mat = materials.get(UInt16(mat_id) if mat_id >= 0 and mat_id < 65536 else UInt16(0))
         total_db += mat.transmission_loss_db
+        total_lo_db += mat.transmission_loss_low_db
+        total_mid_db += mat.transmission_loss_mid_db
+        total_hi_db += mat.transmission_loss_high_db
     res.direct_blocked = walls > 0
     res.wall_hits = walls
     if walls == 0:
         return res^
     total_db = min(total_db, Float32(80.0))
+    total_lo_db = min(total_lo_db, Float32(80.0))
+    total_mid_db = min(total_mid_db, Float32(80.0))
+    total_hi_db = min(total_hi_db, Float32(80.0))
     res.transmission_loss_db = total_db
+    res.tl_low_db = total_lo_db
+    res.tl_mid_db = total_mid_db
+    res.tl_high_db = total_hi_db
     res.room_occlusion_factor = 1.0
     res.fan_open_rays = 0
     res.portal_openness = 0.0
     res.occlusion_gain = max(Float32(0.01), exp(-total_db * Float32(0.11512925465)))
-    res.occlusion_cutoff_hz = max(Float32(220.0), CLEAR_CUTOFF_HZ * exp(-total_db * Float32(0.165)))
+    res.gain_low = max(Float32(0.01), exp(-total_lo_db * Float32(0.11512925465)))
+    res.gain_mid = max(Float32(0.01), exp(-total_mid_db * Float32(0.11512925465)))
+    res.gain_high = max(Float32(0.005), exp(-total_hi_db * Float32(0.11512925465)))
+    res.occlusion_cutoff_hz = max(Float32(220.0), CLEAR_CUTOFF_HZ * exp(-total_hi_db * Float32(0.125)))
     return res^
 
 
@@ -1379,6 +1397,9 @@ def _sys_audio_sync(
                                 em.occlusion_gain = pd.diffraction_gain
                                 em.cutoff_hz = pd.diffraction_cutoff_hz
                                 em.obstruction = Float32(1.0) if pd.direct_blocked else Float32(0.0)
+                                em.occ_gain_low = pd.gain_low
+                                em.occ_gain_mid = pd.gain_mid
+                                em.occ_gain_high = pd.gain_high
                                 if pd.portal_index >= 0:
                                     vpos = pd.virtual_source_pos
                                     use_vpos = True
@@ -1393,9 +1414,22 @@ def _sys_audio_sync(
                                 em.occlusion_gain = res.occlusion_gain
                                 em.cutoff_hz = res.occlusion_cutoff_hz
                                 em.obstruction = res.obstruction_factor
+                                em.occ_gain_low = res.gain_low
+                                em.occ_gain_mid = res.gain_mid
+                                em.occ_gain_high = res.gain_high
                                 if (res.virtual_source_pos - pos).length() > Float32(0.05):
                                     vpos = res.virtual_source_pos
                                     use_vpos = True
+                            var er_taps = trace_emitter_early_reflections(
+                                sync.occlusion_bvh[0],
+                                sync.material_table,
+                                listener_pos,
+                                pos,
+                                num_rays=8,
+                                max_ray_dist=Float32(32.0),
+                                max_taps=4,
+                            )
+                            _ = server.set_emitter_early_reflections(em.handle, er_taps)
                         elif do_phys_occ and phys_opt:
                             var pres = evaluate_physics_occlusion(
                                 phys_opt.value()[unsafe_offset=0],
@@ -1410,6 +1444,9 @@ def _sys_audio_sync(
                             em.occlusion_gain = pres.occlusion_gain
                             em.cutoff_hz = pres.occlusion_cutoff_hz
                             em.obstruction = pres.obstruction_factor
+                            em.occ_gain_low = pres.gain_low
+                            em.occ_gain_mid = pres.gain_mid
+                            em.occ_gain_high = pres.gain_high
                             if pres.direct_blocked and len(active_portals) > 0:
                                 # Also check open portals when physics geometry blocks direct LOS
                                 var empty_bvh = Bvh8MeshCollider()
@@ -1449,12 +1486,23 @@ def _sys_audio_sync(
                                                 vpos = wp
                                                 use_vpos = True
                                                 em.occlusion_gain = max(Float32(0.01), exp(-cdb * Float32(0.11512925465)))
+                                                em.occ_gain_low = max(Float32(0.01), exp(-cdb * Float32(0.55) * Float32(0.11512925465)))
+                                                em.occ_gain_mid = em.occlusion_gain
+                                                em.occ_gain_high = max(Float32(0.005), exp(-cdb * Float32(1.45) * Float32(0.11512925465)))
                                                 em.cutoff_hz = max(Float32(380.0), CLEAR_CUTOFF_HZ * exp(-(Float32(1.0) - ap.openness) * Float32(1.8)))
                                                 sync.portal_diffractions_applied += 1
                                 _ = empty_bvh
                         if occ_updated or not (has_bvh_occ or has_phys_occ):
                             _ = server.set_emitter_occlusion(
-                                em.handle, em.occlusion_gain, em.cutoff_hz, em.obstruction, vpos, use_vpos
+                                em.handle,
+                                em.occlusion_gain,
+                                em.cutoff_hz,
+                                em.obstruction,
+                                vpos,
+                                use_vpos,
+                                em.occ_gain_low,
+                                em.occ_gain_mid,
+                                em.occ_gain_high,
                             )
             else:
                 _ = server.stop_sound(em.handle)
@@ -1676,7 +1724,7 @@ def _sys_audio_sync(
     if design_opt:
         design_opt.value()[unsafe_offset=0].bank.update(server, dt)
 
-    # 8. Poll accessibility `SpeechQueueResource` live: clear finished `AudioServer` clips & flush `FormantTTS` (`#035`)
+    # 8. Poll canonical `flint.platform.speech.SpeechQueueResource` live: clear finished `AudioServer` clips & flush `FormantTTS` (`#035`)
     var speech_opt = resources.get_ptr_mut[SpeechQueueResource]()
     if speech_opt:
         ref sq = speech_opt.value()[unsafe_offset=0]
@@ -1687,51 +1735,44 @@ def _sys_audio_sync(
         if sq.queue.pending_count() > 0:
             _ = sq.queue.flush_to_audio_server(
                 server,
-                allow_atspi2=sq.allow_atspi2,
-                volume=sq.volume,
-                bus_id=sq.bus_id,
+                allow_atspi2=sq.queue.prefer_atspi2,
+                volume=Float32(0.9),
+                bus_id=BUS_VOICE,
             )
 
 
-struct SpeechQueueResource(Resource, Movable):
-    """ECS `Resource` wrapping `SpeechQueue`, polled live by `AudioPlugin` onto `BUS_VOICE` (`#035`)."""
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.audio.SpeechQueueResource")
-
-    var queue: SpeechQueue
-    var allow_atspi2: Bool
-    var volume: Float32
-    var bus_id: Int
-
-    def __init__(
-        out self,
-        prefer_atspi2: Bool = False,
-        allow_atspi2: Bool = False,
-        volume: Float32 = Float32(0.9),
-        bus_id: Int = BUS_VOICE,
-    ):
-        self.queue = SpeechQueue(prefer_atspi2=prefer_atspi2)
-        self.allow_atspi2 = allow_atspi2
-        self.volume = volume
-        self.bus_id = bus_id
-
-    def enqueue(
-        mut self,
-        text: String,
-        priority: Int = SPEECH_PRIO_NORMAL,
-        interrupt: Bool = False,
-        voice_id: Int = FV_DEFAULT,
-        rate_wpm: Int = 180,
-    ) -> Int:
-        return self.queue.enqueue(text, priority, interrupt, voice_id, rate_wpm)
-
-    def interrupt_all(mut self) -> Int:
-        return self.queue.interrupt_all()
-
-    def is_speaking(self) -> Bool:
-        return self.queue.is_speaking()
-
-    def pending_count(self) -> Int:
-        return self.queue.pending_count()
+def resample_voice_pcm(src: List[Float32], src_rate: Int, dst_rate: Int) -> List[Float32]:
+    """Anti-aliased box-decimation / linear resampler for `AudioServer` -> `VoiceMorphStream` PCM (`#051`)."""
+    var n = len(src)
+    if n == 0 or src_rate <= 0 or dst_rate <= 0 or src_rate == dst_rate:
+        return src.copy()
+    var out_n = max(1, (n * dst_rate) // src_rate)
+    var out = List[Float32](capacity=out_n)
+    var ratio = Float64(src_rate) / Float64(dst_rate)
+    if src_rate > dst_rate:
+        for i in range(out_n):
+            var s0 = Float64(i) * ratio
+            var s1 = Float64(i + 1) * ratio
+            var i0 = max(0, min(n - 1, Int(s0)))
+            var i1 = max(i0 + 1, min(n, Int(s1 + 0.999999)))
+            var acc = Float32(0.0)
+            var cnt = 0
+            for j in range(i0, i1):
+                var v = src[j]
+                if isfinite(v):
+                    acc += v
+                cnt += 1
+            out.append(acc / Float32(max(1, cnt)))
+    else:
+        for i in range(out_n):
+            var pos = Float64(i) * ratio
+            var i0 = max(0, min(n - 1, Int(pos)))
+            var i1 = min(n - 1, i0 + 1)
+            var frac = Float32(pos - Float64(i0))
+            var a = src[i0] if isfinite(src[i0]) else Float32(0.0)
+            var b = src[i1] if isfinite(src[i1]) else Float32(0.0)
+            out.append(a + (b - a) * frac)
+    return out^
 
 
 def _sys_audio_voice_tap_pump(
@@ -1742,7 +1783,8 @@ def _sys_audio_voice_tap_pump(
     _ctx: Int,
 ):
     """Pumps per-voice PCM from `AudioServer`'s 8-slot lock-free SPSC ring pool into each
-    `VoiceMorphStream` keyed by `VoiceMorphStream.voice_id` before `FacialPlugin` runs (`#051`)."""
+    `VoiceMorphStream` keyed by `VoiceMorphStream.voice_id` before `FacialPlugin` runs (`#051`).
+    Resamples 48 kHz `AudioServer` PCM to 16 kHz for `VoiceMorphStream` (or syncs `vm.sample_rate`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var srv_opt = resources.get_ptr[AudioServer]()
@@ -1753,6 +1795,7 @@ def _sys_audio_voice_tap_pump(
     var ents = world.query_entities(mask)
     if len(ents) == 0:
         return
+    var srv_sr = max(8000, server.sample_rate)
     var pcm_buf = List[Float32](capacity=1024)
     for i in range(len(ents)):
         var e = ents[i]
@@ -1771,7 +1814,15 @@ def _sys_audio_voice_tap_pump(
         if vid >= 0:
             var got = server.tap_voice_pcm(vid, pcm_buf, 1024)
             if got > 0:
-                vm.push_pcm(pcm_buf)
+                if vm.sample_rate <= 0:
+                    vm.sample_rate = srv_sr
+                    vm.push_pcm(pcm_buf)
+                elif srv_sr != vm.sample_rate:
+                    var resampled = resample_voice_pcm(pcm_buf, srv_sr, vm.sample_rate)
+                    vm.push_pcm(resampled)
+                else:
+                    vm.sample_rate = srv_sr
+                    vm.push_pcm(pcm_buf)
 
 
 def _sys_audio_shutdown(
@@ -1839,7 +1890,7 @@ struct AudioPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         if not app.resources.has[AudioDesignResource]():
             app.insert_resource[AudioDesignResource](AudioDesignResource())
         if not app.resources.has[SpeechQueueResource]():
-            app.insert_resource[SpeechQueueResource](SpeechQueueResource())
+            app.insert_resource[SpeechQueueResource](SpeechQueueResource(prefer_atspi2=not eff_headless))
         var sync_opt = app.resources.get_ptr_mut[AudioSyncStateResource]()
         if sync_opt:
             sync_opt.value()[unsafe_offset=0].occlusion_every_n = self.occlusion_every_n_frames

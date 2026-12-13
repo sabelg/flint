@@ -50,6 +50,7 @@ from flint.app.engine_app import (
     STAGE_FIXED_UPDATE,
     STAGE_POST_UPDATE,
     STAGE_SHUTDOWN,
+    SystemFn,
 )
 from flint.assets.json import JsonDocument
 from flint.core.jobs import JobPool
@@ -84,6 +85,8 @@ from flint.net.rep_graph import (
     RepChunkAssembler,
     RepGraphUpdate,
     ReplicationGraph,
+    SparseClientEntityStore,
+    SparseClientPose,
 )
 from flint.net.replicator import (
     REPL_EXTRA_SLOTS,
@@ -308,6 +311,7 @@ struct NetReplicationResource(Resource, Movable):
     var replicator: SnapshotReplicator
     var receiver: SnapshotClientReceiver
     var interp: SnapshotInterpolationBuffer
+    var sparse_store: SparseClientEntityStore
     var lag_comp: LagCompHistory
     var net_id_to_entity: Dict[Int, UInt64]
     # Spawn hooks (client)
@@ -381,6 +385,7 @@ struct NetReplicationResource(Resource, Movable):
             chunk_size=chunk_size,
         )
         self.interp = SnapshotInterpolationBuffer(max_entities=max_entities)
+        self.sparse_store = SparseClientEntityStore(interp_capacity=16)
         self.lag_comp = LagCompHistory(max_entities=max_entities)
         self.net_id_to_entity = Dict[Int, UInt64]()
         self.spawn_hook_prefabs = List[UInt32]()
@@ -575,6 +580,49 @@ struct NetReplicationResource(Resource, Movable):
         if cid < len(self.client_acked_input_seq):
             self.client_acked_input_seq[cid] = -1
         self.peer_welcomed[cid] = False
+
+    def upsert_client_entity(mut self, snap: ReplicatedEntity) -> Int:
+        """Upserts a client-side replicated entity into the unbounded sparse `Dict[Int, Int]` store (`#093`)."""
+        var pose = SparseClientPose(
+            snap.net_id,
+            snap.active,
+            snap.pos,
+            snap.rot,
+            snap.vel,
+            snap.state_flags,
+            snap.prefab_id,
+            snap.owner_peer_id,
+            snap.authority,
+        )
+        var slot = self.sparse_store.upsert(pose)
+        if snap.net_id >= 0 and snap.net_id < len(self.receiver.entities):
+            self.receiver.entities[snap.net_id] = snap
+        return slot
+
+    def remove_client_entity(mut self, net_id: Int):
+        """Removes a client-side replicated entity from the sparse store (and mirrors dense receiver if in range)."""
+        _ = self.sparse_store.remove(net_id)
+        if net_id >= 0 and net_id < len(self.receiver.entities):
+            self.receiver.entities[net_id].active = False
+
+    def get_client_entity(self, net_id: Int) -> Tuple[Bool, ReplicatedEntity]:
+        """Unbounded O(1) sparse client entity lookup replacing the 512-entity dense `receiver.entities` cap (`#093`)."""
+        var sp = self.sparse_store.get(net_id)
+        if sp[0]:
+            var p = sp[1]
+            var out = ReplicatedEntity(p.net_id)
+            out.active = p.active
+            out.pos = p.pos
+            out.rot = p.rot
+            out.vel = p.vel
+            out.state_flags = p.state_flags
+            out.prefab_id = p.prefab_id
+            out.owner_peer_id = p.owner_peer_id
+            out.authority = p.authority
+            return (True, out)
+        if net_id >= 0 and net_id < len(self.receiver.entities) and self.receiver.entities[net_id].active:
+            return (True, self.receiver.entities[net_id])
+        return (False, ReplicatedEntity(net_id))
 
 
 struct ShardLoadMetric(Copyable, Movable):
@@ -903,11 +951,12 @@ struct ReplicationGraphResource(Resource, Movable):
 
 
 struct RollbackDriverResource(Resource, Movable):
-    """Zero-allocation ECS + Physics rollback driver (`EcsRollbackArena` + `PhysicsRollbackAdapter`).
+    """Zero-allocation ECS + Physics rollback driver (`EcsRollbackArena` + `PhysicsRollbackAdapter`)
+    with live multi-tick `STAGE_FIXED_UPDATE` input-buffered resimulation (`#092`).
 
-    Directly captures and restores `World` dense POD columns (automatically rebinding when
-    archetype/chunk/row counts change) and `PhysicsWorld` flat body buffers without any
-    `BlobWriter` / `BlobReader` serialization round-trips.
+    Directly captures and restores `World` dense POD columns, entity slots, chunk row counts,
+    `has_custom_bin` components, and `PhysicsWorld` flat body buffers, and replays ticks
+    `[pending_restore_tick .. current_tick - 1]` inside `_sys_net_rollback_driver`.
     """
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.RollbackDriverResource")
     var enabled: Bool
@@ -918,10 +967,23 @@ struct RollbackDriverResource(Resource, Movable):
     var last_captured_tick: Int
     var last_ecs_hash: UInt64
     var pending_restore_tick: Int
+    var pending_resim_end_tick: Int
     var ecs_captures: Int
     var physics_captures: Int
     var ecs_restores: Int
     var physics_restores: Int
+    # Multi-tick resimulation state & buffered per-tick inputs (`#092`)
+    var input_history: Dict[Int, List[UInt8]]
+    var resim_systems: List[SystemFn]
+    var resim_ctxs: List[Int]
+    var resim_names: List[String]
+    var step_physics_on_resim: Bool
+    var is_resimulating: Bool
+    var active_resim_tick: Int
+    var resimulations_performed: Int
+    var resim_ticks_executed: Int
+    var last_resim_start_tick: Int
+    var last_resim_end_tick: Int
 
     def __init__(out self, capacity: Int = 64, slot_bytes: Int = 65536):
         self.enabled = True
@@ -932,14 +994,58 @@ struct RollbackDriverResource(Resource, Movable):
         self.last_captured_tick = -1
         self.last_ecs_hash = UInt64(0)
         self.pending_restore_tick = -1
+        self.pending_resim_end_tick = -1
         self.ecs_captures = 0
         self.physics_captures = 0
         self.ecs_restores = 0
         self.physics_restores = 0
+        self.input_history = Dict[Int, List[UInt8]]()
+        self.resim_systems = List[SystemFn]()
+        self.resim_ctxs = List[Int]()
+        self.resim_names = List[String]()
+        self.step_physics_on_resim = True
+        self.is_resimulating = False
+        self.active_resim_tick = -1
+        self.resimulations_performed = 0
+        self.resim_ticks_executed = 0
+        self.last_resim_start_tick = -1
+        self.last_resim_end_tick = -1
 
-    def request_restore(mut self, tick: Int):
-        """Queues a zero-alloc rollback restore to `tick` on the next `STAGE_FIXED_UPDATE`."""
+    def register_resim_system(mut self, name: String, fn_ptr: SystemFn, user_ctx: Int = 0):
+        """Registers a deterministic `STAGE_FIXED_UPDATE` system to execute during multi-tick rollback replay."""
+        for i in range(len(self.resim_names)):
+            if self.resim_names[i] == name:
+                self.resim_systems[i] = fn_ptr
+                self.resim_ctxs[i] = user_ctx
+                return
+        self.resim_names.append(name)
+        self.resim_systems.append(fn_ptr)
+        self.resim_ctxs.append(user_ctx)
+
+    def sync_fixed_systems_from(mut self, app: EngineApp):
+        """Snapshots all `STAGE_FIXED_UPDATE` systems (except rollback driver & lag-comp recorder) for replay."""
+        ref sys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
+        for i in range(len(sys)):
+            var nm = sys[i].name
+            if nm == "flint.net.rollback_driver" or nm == "flint.net.fixed_step":
+                continue
+            self.register_resim_system(nm, sys[i].fn_ptr, sys[i].user_ctx)
+
+    def record_tick_input(mut self, tick: Int, payload: List[UInt8]):
+        """Buffers canonical input bytes for `tick` so rollback resimulation replays identical inputs."""
+        self.input_history[tick] = payload.copy()
+
+    def get_tick_input(self, tick: Int) -> Tuple[Bool, List[UInt8]]:
+        var found = self.input_history.get(tick)
+        if found:
+            return (True, found.value().copy())
+        return (False, List[UInt8]())
+
+    def request_restore(mut self, tick: Int, resim_through_tick: Int = -1):
+        """Queues a rollback restore to `tick` and multi-tick resimulation through `resim_through_tick`
+        (defaults to `current_tick - 1` when `resim_through_tick < 0`) on the next `STAGE_FIXED_UPDATE`."""
         self.pending_restore_tick = tick
+        self.pending_resim_end_tick = resim_through_tick
 
     def capture_tick(
         mut self,
@@ -947,7 +1053,7 @@ struct RollbackDriverResource(Resource, Movable):
         mut world: World,
         pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
     ) -> Bool:
-        """Captures `World` POD columns and optional `PhysicsWorld` flat ring at `tick`."""
+        """Captures `World` POD columns, entity slots, chunk rows, `has_custom_bin` columns, and `PhysicsWorld` at `tick`."""
         var h = self.ecs_arena.capture_world_columns(tick, world)
         self.last_ecs_hash = h
         self.last_captured_tick = tick
@@ -964,7 +1070,7 @@ struct RollbackDriverResource(Resource, Movable):
         mut world: World,
         pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
     ) -> Bool:
-        """Immediately restores `World` POD columns and optional `PhysicsWorld` from `tick`."""
+        """Immediately restores `World` POD columns, entity slots, chunk rows, `has_custom_bin`, and `PhysicsWorld` from `tick`."""
         var ok_ecs = self.ecs_arena.restore_world_columns(tick, world)
         if ok_ecs:
             self.ecs_restores += 1
@@ -1014,14 +1120,13 @@ struct PredictionResource[InputT: RollbackInput](Resource, Movable):
     ) -> Tuple[Bool, Int, PredictedState]:
         if not rep.receiver.has_acked_input_seq:
             return (False, -1, PredictedState())
-        if net_id < 0 or net_id >= len(rep.receiver.entities):
-            return (False, -1, PredictedState())
         var acked = rep.receiver.last_acked_input_seq
         if self.buffer.has_acked and acked <= self.buffer.last_acked_input_seq:
             return (False, acked, PredictedState())
-        var e = rep.receiver.entities[net_id]
-        if not e.active:
+        var found = rep.get_client_entity(net_id)
+        if not found[0] or not found[1].active:
             return (False, acked, PredictedState())
+        var e = found[1]
         return (True, acked, PredictedState(e.pos, e.vel, e.rot, e.state_flags))
 
     def reconcile_from_server(
@@ -1493,6 +1598,7 @@ def _apply_received_packet(
 
     for ri in range(len(rep_res.receiver._removed_eids)):
         var net_id = rep_res.receiver._removed_eids[ri]
+        rep_res.remove_client_entity(net_id)
         var found = rep_res.net_id_to_entity.get(net_id)
         if found:
             var e = Entity.from_bits(found.value())
@@ -1511,6 +1617,7 @@ def _apply_received_packet(
     for di in range(len(rep_res.receiver._decoded_eids)):
         var net_id = rep_res.receiver._decoded_eids[di]
         var snap = rep_res.receiver.entities[net_id]
+        _ = rep_res.upsert_client_entity(snap)
         var m = _mapped_entity(world, rep_res, net_id)
         var e = m[1]
         if not m[0]:
@@ -1531,6 +1638,7 @@ def _apply_received_packet(
         var rc_opt = world.get_ptr_mut[ReplicationComponent](e)
         if rc_opt and rc_opt.value()[unsafe_offset=0].replicate_state:
             rc_opt.value()[unsafe_offset=0].state_flags = snap.state_flags
+    rep_res.sparse_store.push_snapshot(snap_t)
 
     # Extra POD component payloads
     for xi in range(len(rep_res.receiver._extra_updates)):
@@ -1554,11 +1662,32 @@ def _apply_received_packet(
 def _apply_interpolation(
     mut world: World, cfg: NetConfigResource, mut rep: NetReplicationResource
 ):
-    """Writes remote entity poses sampled `interp_delay_ms` behind the estimated server clock."""
-    if cfg.interp_delay_ms <= 0.0 or rep.interp.count == 0:
+    """Writes remote entity poses sampled `interp_delay_ms` behind the estimated server clock
+    using the unbounded sparse `SparseClientEntityStore` (no 512-entity dense cap, `#093`)."""
+    if cfg.interp_delay_ms <= 0.0:
+        return
+    var render_t = cfg.now_ms - (rep.clock_offset_ms if rep.has_clock_offset else 0.0)
+    if rep.sparse_store.interp_count > 0:
+        var sp_scratch = List[SparseClientPose]()
+        if rep.sparse_store.sample(render_t, cfg.interp_delay_ms, sp_scratch):
+            for i in range(len(sp_scratch)):
+                if not sp_scratch[i].active:
+                    continue
+                var p = sp_scratch[i]
+                var m = _mapped_entity(world, rep, p.net_id)
+                if not m[0] or _is_local_entity(world, m[1]):
+                    continue
+                var tmp = ReplicatedEntity(p.net_id)
+                tmp.active = True
+                tmp.pos = p.pos
+                tmp.rot = p.rot
+                tmp.vel = p.vel
+                tmp.state_flags = p.state_flags
+                _write_snap_transform(world, m[1], tmp)
+            return
+    if rep.interp.count == 0:
         return
     rep.interp.interp_delay_ms = cfg.interp_delay_ms
-    var render_t = cfg.now_ms - (rep.clock_offset_ms if rep.has_clock_offset else 0.0)
     var scratch = List[ReplicatedEntity]()
     if not rep.interp.sample(render_t, scratch):
         return
@@ -1802,8 +1931,7 @@ def _apply_rep_graph_updates(
         ref u = updates[i]
         var e_opt = rep.net_id_to_entity.get(u.net_id)
         if u.op == REP_OP_REMOVE:
-            if u.net_id >= 0 and u.net_id < len(rep.receiver.entities):
-                rep.receiver.entities[u.net_id].active = False
+            rep.remove_client_entity(u.net_id)
             if e_opt:
                 var e = Entity.from_bits(e_opt.value())
                 if world.is_alive(e):
@@ -1823,8 +1951,7 @@ def _apply_rep_graph_updates(
         snap.prefab_id = u.prefab_id
         snap.owner_peer_id = Int(u.owner_peer_id)
         snap.authority = u.authority
-        if u.net_id >= 0 and u.net_id < len(rep.receiver.entities):
-            rep.receiver.entities[u.net_id] = snap
+        _ = rep.upsert_client_entity(snap)
         var e: Entity
         var fresh = False
         if e_opt and world.is_alive(Entity.from_bits(e_opt.value())):
@@ -1864,6 +1991,7 @@ def _apply_rep_graph_updates(
             var dec_fn = rep.pod_decode_fns[slot]
             _ = dec_fn(world_ptr, e.to_bits(), Int(Pointer(to=reader)))
             _ = reader.overflowed
+    rep.sparse_store.push_snapshot(snap_t)
     rep.interp.push_snapshot(snap_t, rep.receiver.entities)
     rep.rg_snapshots_applied += 1
     cfg.packets_received += 1
@@ -2751,6 +2879,7 @@ def _sys_net_rollback_driver(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
+    """Live multi-tick `STAGE_FIXED_UPDATE` rollback restore & input-buffered resimulation driver (`#092`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var rb_opt = resources.get_ptr_mut[RollbackDriverResource]()
@@ -2758,14 +2887,44 @@ def _sys_net_rollback_driver(
     if not rb_opt or not fix_opt:
         return
     ref rb = rb_opt.value()[unsafe_offset=0]
-    if not rb.enabled:
+    if not rb.enabled or rb.is_resimulating:
         return
     var tick = Int(fix_opt.value()[].tick_count)
+    var step_dt = fix_opt.value()[].dt if fix_opt.value()[].dt > Float32(1.0e-6) else Float32(1.0 / 60.0)
     var pw_opt = resources.get_ptr_mut[PhysicsWorld]()
     if rb.pending_restore_tick >= 0:
         var target = rb.pending_restore_tick
+        var replay_end = (
+            rb.pending_resim_end_tick
+            if rb.pending_resim_end_tick >= 0
+            else max(rb.current_tick, tick)
+        )
         rb.pending_restore_tick = -1
-        _ = rb.restore_now(target, world, pw_opt)
+        rb.pending_resim_end_tick = -1
+        if rb.restore_now(target, world, pw_opt):
+            rb.last_resim_start_tick = target
+            rb.last_resim_end_tick = replay_end
+            if replay_end > target:
+                var sys_fns = rb.resim_systems.copy()
+                var sys_ctxs = rb.resim_ctxs.copy()
+                var sys_names = rb.resim_names.copy()
+                rb.is_resimulating = True
+                for sim_t in range(target, replay_end):
+                    rb.active_resim_tick = sim_t
+                    rb.current_tick = sim_t
+                    var ran_phys = False
+                    for si in range(len(sys_fns)):
+                        var sfn = sys_fns[si]
+                        sfn(world_ptr, res_ptr, _pool_ptr, _cmds_ptr, sys_ctxs[si])
+                        if sys_names[si] == "flint.physics.fixed_step":
+                            ran_phys = True
+                    if pw_opt and rb.step_physics_on_resim and not ran_phys:
+                        pw_opt.value()[unsafe_offset=0].step(step_dt)
+                    rb.resim_ticks_executed += 1
+                    _ = rb.capture_tick(sim_t + 1, world, pw_opt)
+                rb.is_resimulating = False
+                rb.active_resim_tick = -1
+                rb.resimulations_performed += 1
     if rb.auto_capture:
         _ = rb.capture_tick(tick, world, pw_opt)
 
@@ -2841,6 +3000,9 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             )
         if not app.resources.has[RollbackDriverResource]():
             app.insert_resource[RollbackDriverResource](RollbackDriverResource())
+        var rb_init_opt = app.resources.get_ptr_mut[RollbackDriverResource]()
+        if rb_init_opt:
+            rb_init_opt.value()[unsafe_offset=0].sync_fixed_systems_from(app)
 
         var b_nid = app.world.bit_for[NetworkIdentityComponent]()
         var b_rep = app.world.bit_for[ReplicationComponent]()

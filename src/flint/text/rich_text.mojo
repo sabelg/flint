@@ -31,6 +31,8 @@ from flint.text.bidi import (
     reorder_line,
     bidi_mirror,
     compute_arabic_forms,
+    is_grapheme_boundary,
+    prev_grapheme_boundary,
 )
 from flint.text.shaper import ShapedGlyph, ShapedRun, TextShaper, FontFallbackChain
 from flint.ui.button_glyphs import (
@@ -462,9 +464,8 @@ def layout_rich(
     var eff_layout = pad_layout if pad_layout >= 0 else (PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
     for s in range(len(spans)):
         var span = spans[s]
-        var face = span.face if span.face >= 0 else base_face
-        var span_px = _safe_span_px(px, span.scale)
         if span.kind == SPAN_BUTTON:
+            var span_px = _safe_span_px(px, span.scale)
             var h = span_px * BUTTON_HEIGHT
             if not isfinite(h):
                 h = Float32(0.0)
@@ -482,6 +483,8 @@ def layout_rich(
             advance.append(adv)
             kern_before.append(0)
             continue
+        var face = span.face if span.face >= 0 else base_face
+        var span_px = _safe_span_px(px, span.scale)
         var font_scale = _safe_font_scale(span_px, display.bake_px if face == 1 else ui.bake_px)
         var span_codes = decode_utf8(span.text)
         for i in range(len(span_codes)):
@@ -717,9 +720,8 @@ def layout_rich_shaped(
     var eff_layout = pad_layout if pad_layout >= 0 else (PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
     for s in range(len(spans)):
         var span = spans[s]
-        var face = span.face if span.face >= 0 else base_face
-        var span_px = _safe_span_px(px, span.scale)
         if span.kind == SPAN_BUTTON:
+            var span_px = _safe_span_px(px, span.scale)
             var h = span_px * BUTTON_HEIGHT
             if not isfinite(h):
                 h = Float32(0.0)
@@ -737,28 +739,103 @@ def layout_rich_shaped(
             advance.append(adv)
             kern_before.append(0.0)
             continue
-        var font_scale = _safe_font_scale(span_px, display.bake_px if face == 1 else ui.bake_px)
         var span_codes = decode_utf8(span.text)
         for i in range(len(span_codes)):
-            var code = span_codes[i]
-            codes.append(code)
+            codes.append(span_codes[i])
             owner.append(s)
-            var a: Float32 = 0.0
-            var k: Float32 = 0.0
-            if code != 0x0A and code != 0x0D and font_scale > Float32(0.0):
-                var raw_a = (display.advance_of(code) if face == 1 else ui.advance_of(code)) * font_scale
-                if isfinite(raw_a):
-                    a = raw_a
-                if i > 0:
-                    var raw_k = (display.kern(span_codes[i - 1], code) if face == 1 else ui.kern(span_codes[i - 1], code)) * font_scale
-                    if isfinite(raw_k):
-                        k = raw_k
-            advance.append(a)
-            kern_before.append(k)
+            advance.append(Float32(0.0))
+            kern_before.append(Float32(0.0))
 
     var safe_max_width = max_width if isfinite(max_width) else Float32(0.0)
     var resolved = resolve_bidi(codes, base_dir)
     var arabic_forms = compute_arabic_forms(codes)
+
+    # Pre-shape logical BiDi level runs per span into grapheme-cluster advances BEFORE
+    # `break_items` (matching `line_break.mojo:wrap_shaped`), so RTL/Arabic/Indic line
+    # wrapping measures true GSUB/GPOS cluster advances rather than unshaped codepoints (#098).
+    var n_codes = len(codes)
+    var p_idx = 0
+    while p_idx < n_codes:
+        var s_id = owner[p_idx]
+        if spans[s_id].kind == SPAN_BUTTON:
+            p_idx += 1
+            continue
+        var lvl = resolved.levels[p_idx]
+        var seg_start = p_idx
+        while (
+            p_idx < n_codes
+            and owner[p_idx] == s_id
+            and resolved.levels[p_idx] == lvl
+            and spans[owner[p_idx]].kind != SPAN_BUTTON
+        ):
+            p_idx += 1
+        var seg_end = p_idx
+        var span = spans[s_id]
+        var face = span.face if span.face >= 0 else base_face
+        var span_px = _safe_span_px(px, span.scale)
+        var sruns: List[ShapedRun]
+        if face == 1:
+            if not disp_cached:
+                sruns = disp_shaper.shape_run_slice(
+                    codes, arabic_forms, seg_start, seg_end, lvl, span_px
+                )
+            elif disp_uses_ui:
+                sruns = ui._shaper.shape_run_slice(
+                    codes, arabic_forms, seg_start, seg_end, lvl, span_px
+                )
+            else:
+                sruns = display._shaper.shape_run_slice(
+                    codes, arabic_forms, seg_start, seg_end, lvl, span_px
+                )
+        elif ui_cached:
+            sruns = ui._shaper.shape_run_slice(
+                codes, arabic_forms, seg_start, seg_end, lvl, span_px
+            )
+        else:
+            sruns = ui_shaper.shape_run_slice(
+                codes, arabic_forms, seg_start, seg_end, lvl, span_px
+            )
+
+        var shaped_glyphs = 0
+        for sr in sruns:
+            for g in sr.glyphs:
+                if g.cluster >= seg_start and g.cluster < seg_end:
+                    var cl_head = (
+                        g.cluster
+                        if is_grapheme_boundary(codes, g.cluster)
+                        else prev_grapheme_boundary(codes, g.cluster)
+                    )
+                    if cl_head < seg_start:
+                        cl_head = seg_start
+                    advance[cl_head] = _safe_add_f32(advance[cl_head], g.x_advance)
+                    shaped_glyphs += 1
+
+        # Fallback to baked SDF metrics only when the font has no TTF shaper chain attached.
+        if shaped_glyphs == 0:
+            var font_scale = _safe_font_scale(
+                span_px, display.bake_px if face == 1 else ui.bake_px
+            )
+            if font_scale > Float32(0.0):
+                for idx in range(seg_start, seg_end):
+                    var code = codes[idx]
+                    if code == 0x0A or code == 0x0D:
+                        continue
+                    var raw_a = (
+                        display.advance_of(code)
+                        if face == 1
+                        else ui.advance_of(code)
+                    ) * font_scale
+                    if isfinite(raw_a):
+                        advance[idx] = raw_a
+                    if idx > seg_start:
+                        var raw_k = (
+                            display.kern(codes[idx - 1], code)
+                            if face == 1
+                            else ui.kern(codes[idx - 1], code)
+                        ) * font_scale
+                        if isfinite(raw_k):
+                            kern_before[idx] = raw_k
+
     var lines = break_items(codes, advance, kern_before, safe_max_width)
     var layout = RichShapedLayout()
     layout.lines = len(lines)

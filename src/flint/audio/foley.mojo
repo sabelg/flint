@@ -19,6 +19,7 @@ from std.collections import List
 from std.math import abs, cos, exp, floor, isfinite, log, max, min, sin, sqrt
 from std.memory import bitcast
 from flint.assets.json import parse_json
+from flint.audio.wasm_worklet import DDSP_NOISE_BAND_CENTERS_HZ
 from flint.core.math import Vec3
 from flint.platform.os import read_bytes, write_bytes
 from flint.platform.dsp import (
@@ -403,7 +404,7 @@ struct ModalVoice8(Copyable, ImplicitlyCopyable, Movable):
     ):
         """Configures the 8-band SIMD8 Cytomic bandpass SVF filterbank for runtime `.flfoley`/DDSP noise."""
         var sr = _clamp_f32(sample_rate, 8000.0, 192000.0, 48000.0)
-        var centers = _F32x8(140.0, 280.0, 560.0, 1120.0, 2240.0, 4480.0, 8000.0, 11520.0)
+        var centers = materialize[DDSP_NOISE_BAND_CENTERS_HZ]()
         var k_damp = Float32(0.75)  # Q ≈ 1.33 musical bandpass per octave band
         var a1 = _F32x8(0.0)
         var a2 = _F32x8(0.0)
@@ -687,7 +688,7 @@ struct ContinuousFoleyVoice(Copyable, Movable):
     def configure_ddsp_noise(mut self, band_gains: _F32x8):
         """Configures 8-band SIMD8 Cytomic bandpass SVF noise shaping for continuous `.flfoley`."""
         var sr = self.sample_rate
-        var centers = _F32x8(140.0, 280.0, 560.0, 1120.0, 2240.0, 4480.0, 8000.0, 11520.0)
+        var centers = materialize[DDSP_NOISE_BAND_CENTERS_HZ]()
         var k_damp = Float32(0.75)
         var a1 = _F32x8(0.0)
         var a2 = _F32x8(0.0)
@@ -1585,21 +1586,8 @@ comptime FLFOLEY_BIN_VERSION: UInt32 = 1
 
 @always_inline
 def _ddsp_band_hz(band: Int) -> Float32:
-    if band == 0:
-        return Float32(180.0)
-    if band == 1:
-        return Float32(360.0)
-    if band == 2:
-        return Float32(720.0)
-    if band == 3:
-        return Float32(1440.0)
-    if band == 4:
-        return Float32(2880.0)
-    if band == 5:
-        return Float32(4800.0)
-    if band == 6:
-        return Float32(7600.0)
-    return Float32(11520.0)
+    var centers = materialize[DDSP_NOISE_BAND_CENTERS_HZ]()
+    return centers[max(0, min(7, band))]
 
 
 @fieldwise_init

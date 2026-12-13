@@ -749,6 +749,9 @@ struct SpectatorFanoutChannel(Movable):
                     self.spectators[i].ws_endpoint,
                     ws_frame,
                 ):
+                    self.spectators[i].tx_queued_bytes = max(
+                        0, self.spectators[i].tx_queued_bytes - len(ws_frame)
+                    )
                     flushed += 1
         return flushed
 
