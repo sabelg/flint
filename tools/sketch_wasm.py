@@ -12,6 +12,8 @@ import subprocess
 import sys
 import tempfile
 
+import sketch_wasm_abi as wasm_abi
+
 ROOT = Path(__file__).resolve().parents[1]
 TRIPLE = b"wasm32-unknown-unknown"
 TRIPLE_STR = "wasm32-unknown-unknown"
@@ -845,6 +847,14 @@ self.onmessage = async (ev) => {
     )
 
 
+class DirectMojoBackend:
+    """Mojo emits the relocatable Wasm object itself."""
+
+    def __init__(self, simd128, atomics):
+        self.simd128 = simd128
+        self.mattr = wasm_target_features(simd128=simd128, atomics=atomics)
+
+
 class CliWasmBackend:
     """Use pinned `llc` (and optional `opt`) from `.pixi/envs/default/bin` or `FLINT_WASM_LLC`."""
 
@@ -991,7 +1001,9 @@ class WasmBackend:
 
 
 def create_wasm_backend(mojo=None, *, simd128: bool = False, atomics: bool = False):
-    """Prefer pinned `.pixi/envs/default/bin/llc` (or `FLINT_WASM_LLC`), falling back to `libLLVM`."""
+    """Select Mojo object emission or the x32 LLVM lowering backend."""
+    if os.environ.get("FLINT_MOJO_WASM_TARGET") == "direct":
+        return DirectMojoBackend(simd128, atomics)
     llc = _resolve_pinned_tool("FLINT_WASM_LLC", ("llc",), mojo=mojo, fallback_path=False)
     if llc is not None:
         opt = _resolve_pinned_tool("FLINT_WASM_OPT", ("opt",), mojo=mojo, fallback_path=False)
@@ -1006,7 +1018,8 @@ def portable_ir(text):
     lifetime/attribute syntax, and pre-converts all single-precision float literals
     to exact IEEE-754 hex constants so LLVM 20–24 parse the module in one pass.
     """
-    if 'target triple = "x86_64-unknown-linux-gnux32"' not in text or "p:32:32" not in text:
+    triple = "x86_64-unknown-linux-gnux32"
+    if f'target triple = "{triple}"' not in text or "p:32:32" not in text:
         raise ValueError("Mojo did not emit the required 32-bit pointer layout.")
     lines = []
     original = text.splitlines()
@@ -1064,41 +1077,44 @@ def _mojo_subprocess_env(mojo) -> dict[str, str]:
     return env
 
 
+def _runtime_object(mojo, backend, work, source, name, exports, *, callback=False):
+    source = Path(source).resolve(strict=True)
+    ir = work / (name + ".ll")
+    obj = work / (name + ".o")
+    direct = isinstance(backend, DirectMojoBackend)
+    subprocess.run([
+        str(mojo), "build", str(source), "-I", str(ROOT / "src"), "-I", str(source.parent),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+        "--target-triple", TRIPLE_STR if direct else "x86_64-unknown-linux-gnux32",
+        "--target-cpu", "generic" if direct else "x86-64",
+        *(["--target-features", backend.mattr] if direct else []),
+        *(["-D", "FLINT_WASM_SIMD=1"] if backend.simd128 and not callback else []),
+        "--emit", "object" if direct else "llvm", "-o", str((obj if direct else ir).resolve()),
+    ], env=_mojo_subprocess_env(mojo), check=True)
+    if direct:
+        return obj  # LLD checks all required exports and the host import allowlist.
+    ir_text = portable_ir(ir.read_text(encoding="utf-8"))
+    for sym in exports:
+        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", ir_text, re.MULTILINE):
+            raise ValueError(f'{name} must export {sym} with abi("C").')
+    backend.object(ir_text, obj, callback=callback)
+    return obj
+
+
 def compile_callback(mojo, source, destination, *, simd128: bool = False):
     source = source.resolve(strict=True)
     backend = create_wasm_backend(mojo=mojo, simd128=simd128)
     linker_cmd = resolve_wasm_linker(mojo)
-    mojo_env = _mojo_subprocess_env(mojo)
-    with tempfile.TemporaryDirectory(prefix="flint-sketch-wasm-") as tmp:
-        work = Path(tmp)
-        ir = work / "callback.ll"
-        subprocess.run(
-            [
-                mojo,
-                "build",
-                source,
-                "-I",
-                ROOT / "src",
-                "-I",
-                source.parent,
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "--target-triple",
-                "x86_64-unknown-linux-gnux32",
-                "--target-cpu",
-                "x86-64",
-                "--emit",
-                "llvm",
-                "-o",
-                ir,
-            ],
-            env=mojo_env,
-            check=True,
-        )
-        backend.object(portable_ir(ir.read_text()), work / "callback.o", callback=True)
-        backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), work / "state.o")
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".flint-sketch-wasm-", dir=destination.parent) as tmp:
+        work = Path(tmp).resolve()
+        callback = _runtime_object(mojo, backend, work, source, "callback", (), callback=True)
+        state = work / "state.o"
+        if isinstance(backend, DirectMojoBackend):
+            state = _runtime_object(mojo, backend, work, Path(__file__).with_name("sketch_state.mojo"), "state", ())
+        else:
+            backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), state)
         allowed = SCENE_IMPORTS + MATH_IMPORTS + [name + "f" for name in MATH_IMPORTS]
         (work / "imports").write_text("\n".join(allowed) + "\n")
         subprocess.run(
@@ -1113,15 +1129,20 @@ def compile_callback(mojo, source, destination, *, simd128: bool = False):
                 "--export=__heap_base",
                 "--export-memory",
                 "--fatal-warnings",
-                "--strip-all",
+                "--strip-debug",
                 f"--allow-undefined-file={work / 'imports'}",
-                work / "callback.o",
-                work / "state.o",
+                callback,
+                state,
                 "-o",
-                destination,
+                work / "behavior.wasm",
             ],
             check=True,
         )
+        linked = work / "behavior.wasm"
+        abi, _, _ = wasm_abi.inspect(linked.read_bytes())
+        if abi["exports"].get("flint_frame") != [["f32", "f32"], []]:
+            raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
+        os.replace(linked, destination)
 
 
 def _check_audio_worklet_exports_ir(source: str):
@@ -1478,7 +1499,10 @@ if __name__ == "__main__":
     parser.add_argument("mojo")
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    parser.add_argument("--direct-wasm32", action="store_true", help="Compile with the direct wasm32 SDK.")
     args = parser.parse_args()
+    if args.direct_wasm32:
+        os.environ["FLINT_MOJO_WASM_TARGET"] = "direct"
     try:
         if args.unified_world_pcg or args.mode == "unified-world-pcg":
             compile_unified_world_pcg(

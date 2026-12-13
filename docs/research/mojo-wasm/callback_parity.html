@@ -1,0 +1,102 @@
+<!doctype html><meta charset="utf-8"><title>Flint sketch callback parity</title>
+<style>iframe {width:480px;height:320px;border:0}</style>
+<script src="sketch_wasm_math.js"></script>
+<script>
+const expect = (condition, message) => { if (!condition) throw Error(message); };
+const equal = (a,b) => JSON.stringify(a) === JSON.stringify(b);
+async function checkStorage(build) {
+  const module = await WebAssembly.compileStreaming(fetch(build + "-storage.wasm"));
+  const create = () => new WebAssembly.Instance(module,{env:flintWasmMathImports()}).exports;
+  const first = create(), second = create();
+  const read = e => [0,1,2,3].map(key => e.flint_read(key));
+  const initial = read(first);
+  expect(equal(initial,[0,1,0,0]), "Unexpected initial storage or prop fallback");
+  first.flint_control(1,37);
+  first.flint_frame(.5,1);
+  const saved = read(first);
+  expect(equal(saved,[37.5,38,39,40]), "Frame/control state did not persist");
+  second.flint_control(1,10);
+  const independent = read(second);
+  expect(equal(read(first),saved) && equal(independent,[10,11,12,13]) && equal(read(create()),initial),
+    "State leaked between Wasm instances");
+  return {initial,saved,independent};
+}
+
+async function trace(build, input) {
+  const iframe = document.createElement("iframe");
+  iframe.src = build + "/index.html?flintProbe&flintBackend=webgl2&flintQuality=fixed";
+  document.body.append(iframe);
+  try {
+    const w = iframe.contentWindow;
+    const deadline = performance.now() + 15000;
+    while (!w.flintViewer) {
+      if (performance.now() > deadline) throw Error("Viewer failed to start: "+w.document.querySelector("#error")?.textContent);
+      await new Promise(resolve => setTimeout(resolve,20));
+    }
+    const doc = w.document, viewer = w.flintViewer, canvas = doc.querySelector("canvas");
+    const gl = canvas.getContext("webgl2");
+    expect(gl && viewer.getBackend().backend==="webgl2","Missing WebGL2 renderer");
+    // Pause the published viewer, then supply exactly one animation timestamp per tick.
+    viewer.pause();
+    if (doc.querySelector("#play").textContent==="Play") doc.querySelector("#play").click();
+    const pending = new Map();
+    let id=0;
+    w.requestAnimationFrame = fn => {pending.set(++id,fn); return id;};
+    w.cancelAnimationFrame = n => pending.delete(n);
+    viewer.resume();
+    w.focus();
+    canvas.focus();
+    async function send(down) {
+      const kind=input==="keyboard" ? (down?"keydown":"keyup") : (down?"pointerdown":"pointerup");
+      const target=input==="keyboard" ? w : canvas;
+      let delivered=false;
+      target.addEventListener(kind,e=>{delivered=e.isTrusted;},{once:true});
+      const r=canvas.getBoundingClientRect(), iframeRect=iframe.getBoundingClientRect();
+      // The hosted tweak panel can cover the center on a small viewport.
+      const point=[[.15,.25],[.8,.2],[.2,.6],[.5,.5]].map(([u,v])=>[r.left+u*r.width,r.top+v*r.height])
+        .find(([x,y])=>doc.elementFromPoint(x,y)===canvas);
+      expect(point,"No visible canvas input target");
+      await new Promise(resolve=>{
+        window.inputRequest={input,down,x:Math.round(iframeRect.left+point[0]),y:Math.round(iframeRect.top+point[1])};
+        window.inputDelivered=()=>{window.inputRequest=null;resolve();};
+      });
+      expect(delivered,"Missing trusted "+kind+" event");
+    }
+    const samples = new Set([-24,0,8,20,40,60,120,144]);
+    const frames = [];
+    for (let tick=-30; tick<=144; tick++) {
+      if (tick===1) await send(true);
+      if (tick===2) await send(false);
+      let pixels;
+      if (samples.has(tick)) canvas.addEventListener("flint-rendered", () => {
+        pixels=new Uint8Array(gl.drawingBufferWidth*gl.drawingBufferHeight*4);
+        gl.readPixels(0,0,gl.drawingBufferWidth,gl.drawingBufferHeight,gl.RGBA,gl.UNSIGNED_BYTE,pixels);
+      },{once:true});
+      const callbacks=Array.from(pending.values());
+      pending.clear();
+      for (const fn of callbacks) fn(1000+tick*1000/60);
+      if (samples.has(tick)) {
+        expect(pixels && canvas.flintStats.drawCalls>0 && !doc.querySelector("#error").textContent,
+          "Missing rendered frame "+tick+" "+doc.querySelector("#error").textContent);
+        const hash=await crypto.subtle.digest("SHA-256",pixels);
+        frames.push({tick,sha256:Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,"0")).join("")});
+      }
+    }
+    expect(frames[0].sha256===frames[1].sha256,"Scene advanced before input");
+    expect(new Set(frames.map(f=>f.sha256)).size>=4,"Released input did not animate the scene");
+    expect(frames.at(-1).sha256===frames.at(-2).sha256,"Gate did not settle");
+    return frames;
+  } finally {iframe.remove();}
+}
+async function start() {
+  const traces={}, storage=await checkStorage("pinned");
+  expect(equal(storage,await checkStorage("direct")),"Pinned and direct storage differ");
+  for (const input of ["keyboard","pointer"]) {
+    const pinned=await trace("pinned",input), direct=await trace("direct",input);
+    expect(equal(pinned,direct),"Pinned/direct frame mismatch for "+input+" "+JSON.stringify({pinned,direct}));
+    traces[input]=direct;
+  }
+  expect(equal(traces.keyboard,traces.pointer),"Space and click did not release the same gate");
+  return {browser:navigator.userAgent,renderer:"webgl2",storage,frames:traces.keyboard,inputs:Object.keys(traces)};
+}
+</script><body></body>

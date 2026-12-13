@@ -3308,6 +3308,7 @@ cmd_sketch() {
     local fast_flag=0
     local shots_mode=0
     local frame_count="" fps="" web_preview=0 web_live=0 web_port="" web_runtime="" web_ui="" web_auto=0 web_hosted=0
+    local direct_wasm32=0
     local web_audio_wasm="" web_world_wasm="" web_custom_wgsl="" web_custom_shader="" web_room="" web_relay=""
     local headless_smoke=0
     local headless_arg=0
@@ -3343,6 +3344,7 @@ cmd_sketch() {
                 echo "  --fps N              Integer frame rate for --frames (default 24)"
                 echo "  --web-live           Interact with the running native sketch in a local browser"
                 echo "  --port N             Loopback port for --web-live (default: automatically assigned)"
+                echo "  --direct-wasm32      Compile the web callback with the direct wasm32 SDK"
                 echo "  --web-runtime FILE   Run a Mojo frame callback in an offline interactive HTML file"
                 echo "  --web                Export a sketch and its companion behavior and controls"
                 echo "  --web-hosted         Stream full textures and dense terrain after the first view"
@@ -3380,6 +3382,7 @@ cmd_sketch() {
                     return 1
                 fi
                 ;;
+            --direct-wasm32) direct_wasm32=1; shift ;;
             --web-hosted) web_hosted=1; web_auto=1; shift ;;
             --web) web_auto=1; shift ;;
             --web-ui|--web-ui=*)
@@ -3566,6 +3569,19 @@ cmd_sketch() {
             fi
         fi
     fi
+    local -a callback_compiler=()
+    if (( direct_wasm32 )) || [[ "${FLINT_MOJO_WASM_TARGET:-}" == direct && -n "$web_runtime" ]]; then
+        if [[ -z "$web_runtime" ]]; then
+            echo "[Flint Sketch] --direct-wasm32 requires a web sketch with a callback." >&2
+            return 1
+        fi
+        local wasm_mojo="${FLINT_WASM32_MOJO:-$ROOT/build/wasm32-sdk/mojo}"
+        if [[ ! -x "$wasm_mojo" ]]; then
+            echo "[Flint Sketch] Missing wasm32 compiler at $wasm_mojo. Run pixi run setup-wasm32." >&2
+            return 1
+        fi
+        callback_compiler=(--direct-wasm32 "$wasm_mojo")
+    fi
     if [[ -n "$web_runtime" ]]; then
         if (( web_preview || web_live || shots_mode || headless_smoke )) || [[ -n "$frame_count$fps" ]]; then
             echo "[Flint Sketch] ERROR: --web-runtime uses a single initial scene. Choose one export mode." >&2
@@ -3643,7 +3659,8 @@ cmd_sketch() {
     local wrap_src="${wrap_dir}/${stem}_guest.mojo"
     local wasm_args=()
     if [[ -n "$web_runtime" ]]; then
-        if ! python3 "$ROOT/tools/sketch_wasm.py" "$MOJO_BIN" "$web_runtime" "$wrap_dir/behavior.wasm"; then
+        if (( ${#callback_compiler[@]} == 0 )); then callback_compiler=("$MOJO_BIN"); fi
+        if ! python3 "$ROOT/tools/sketch_wasm.py" "${callback_compiler[@]}" "$web_runtime" "$wrap_dir/behavior.wasm"; then
             rm -rf "$wrap_dir"
             return 1
         fi

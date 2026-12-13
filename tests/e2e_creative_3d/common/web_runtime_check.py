@@ -13,7 +13,53 @@ import sys
 import time
 import zlib
 
+from urllib.error import URLError
+from urllib.request import Request, urlopen
+import socket
 from png_inspect import decode_and_validate_png
+
+
+@contextlib.contextmanager
+def firefox_session(url):
+    """Open a real Firefox page and yield a session-relative WebDriver command."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    def command(path, body=None, method=None):
+        req = Request(f"http://127.0.0.1:{port}/" + path, method=method,
+                      data=json.dumps(body).encode() if body is not None else None,
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=120) as response:
+            return json.load(response)["value"]
+    proc = subprocess.Popen(["geckodriver", "--port", str(port)], stdout=subprocess.DEVNULL)
+    session = None
+    try:
+        for _ in range(100):
+            try:
+                if command("status")["ready"]:
+                    break
+            except URLError:
+                time.sleep(.1)
+        options = {"args": ["-headless"]}
+        if os.environ.get("FLINT_FIREFOX"):
+            options["binary"] = os.environ["FLINT_FIREFOX"]
+        session = "session/" + command("session", {"capabilities": {"alwaysMatch": {
+            "browserName": "firefox", "moz:firefoxOptions": options}}})["sessionId"]
+        command(session + "/timeouts", {"script": 110000})
+        command(session + "/url", {"url": url})
+        yield lambda path, body=None: command(session + "/" + path, body)
+    finally:
+        try:
+            if session:
+                command(session, method="DELETE")
+        finally:
+            try:
+                proc.terminate()
+            except PermissionError:
+                # Ubuntu confines the Snap driver. Signal our child under its own profile.
+                subprocess.run(["snap", "run", "--shell", "firefox.geckodriver",
+                                "-c", 'kill -TERM "$1"', "sh", str(proc.pid)], check=True)
+            proc.wait()
 
 
 def check_export(page):
