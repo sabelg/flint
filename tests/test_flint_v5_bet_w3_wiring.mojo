@@ -513,7 +513,8 @@ def test_bet_a_hardening_ghosts_triggers_playtest_and_trust() raises:
     assert_equal(studio.agent_runtime.acp_command, "")
 
     # Role switching & re-briefing
-    studio.agent_runtime.acp.session_id = "acp-test-session-1"
+    _ = studio.agent_runtime._ensure_interactive_slot()
+    studio.agent_runtime.acp_pool[0].client.session_id = "acp-test-session-1"
     var p1 = studio.agent_runtime._briefed(ROLE_SCENE_BUILDER, "build room")
     assert_true(p1.byte_length() > String("build room").byte_length())
     assert_equal(Int(studio.agent_runtime.current_briefed_role()), Int(ROLE_SCENE_BUILDER))

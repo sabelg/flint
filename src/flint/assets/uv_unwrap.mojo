@@ -1357,16 +1357,22 @@ struct UvReport(Copyable, ImplicitlyCopyable, Movable, Writable):
                      " out_of_range=", self.out_of_range, " ", self.stretch, " max_chart_L2=", self.max_chart_l2)
 
 
-def uv_report(mesh: NativeMesh, chart_of_triangle: List[Int], resolution: Int) -> UvReport:
+def uv_report(
+    mesh: NativeMesh,
+    chart_of_triangle: List[Int],
+    resolution: Int,
+    use_lightmap_uv: Bool = False,
+) -> UvReport:
     """Validates an atlas: triangle-pair UV overlaps, texel-level chart overlaps (each chart's
     triangles conservatively rasterised at `resolution`), and Sander stretch (global and per chart)."""
     var nt = mesh.triangle_count()
     var uv = List[Float64](capacity=nt * 6)
     var oor = 0
+    var use_lm = use_lightmap_uv and len(mesh.texcoords1) >= mesh.vertex_count() * 2
     for i in range(nt * 3):
         var v = mesh.indices[i]
-        var u = Float64(mesh.texcoords[v * 2])
-        var w = Float64(mesh.texcoords[v * 2 + 1])
+        var u = Float64(mesh.texcoords1[v * 2]) if use_lm else Float64(mesh.texcoords[v * 2])
+        var w = Float64(mesh.texcoords1[v * 2 + 1]) if use_lm else Float64(mesh.texcoords[v * 2 + 1])
         if u < 0 or u > 1 or w < 0 or w > 1:
             oor += 1
         uv.append(u)

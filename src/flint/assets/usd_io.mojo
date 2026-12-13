@@ -1981,7 +1981,7 @@ def _crate_decode_tables(
     var n_toks = Int(_r_u64(data, tok_s))
     var tok_uncomp = Int(_r_u64(data, tok_s + 8))
     var tok_comp = Int(_r_u64(data, tok_s + 16))
-    if n_toks < 0 or tok_uncomp < 0 or tok_comp < 0 or tok_uncomp > (128 << 20) or tok_s + 24 + tok_comp > len(data):
+    if n_toks < 0 or n_toks > (4 << 20) or tok_uncomp < 0 or tok_comp < 0 or tok_uncomp > (128 << 20) or tok_s + 24 + tok_comp > len(data):
         return scene^
     var tok_bytes = List[UInt8]()
     var tok_decoded = False
@@ -2170,7 +2170,7 @@ def _crate_decode_tables(
     if spec_s < 88 or spec_n < 8 or spec_s + spec_n > len(data):
         return scene^
     var n_specs = Int(_r_u64(data, spec_s))
-    if n_specs < 0:
+    if n_specs < 0 or n_specs > (4 << 20):
         return scene^
     var specs = List[_CrateSpecRec](capacity=n_specs)
     var spec_end = spec_s + spec_n
