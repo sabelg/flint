@@ -30,12 +30,23 @@ jobs:
         with:
           run-install: false
       - run: pixi install --locked
-      - name: Capture the initial scene with the pinned callback
+      - name: Capture Plate and Gate using the headless sketch host
         run: |
-          pixi exec --spec 'llvm-tools=20.1.8' -- bash -ec '
-            export FLINT_WASM_LLC="$(command -v llc)" FLINT_WASM_OPT="$(command -v opt)"
-            test -x "$FLINT_WASM_LLC"
-            bash tools/flint.sh sketch examples/sketches/learn/plate_gate/main.mojo --web-hosted --out build/plate-gate.html'
+          # The sketch host includes GPU kernels. Select their compile target on
+          # this GPU-less VM; the initial scene capture itself runs on the CPU.
+          export MOJO_PREFIX="$PWD/.pixi/envs/default"
+          export MODULAR_HOME="$MOJO_PREFIX/share/max" LD_LIBRARY_PATH="$MOJO_PREFIX/lib"
+          export MOJO="$RUNNER_TEMP/scene-mojo"
+          cat > "$MOJO" <<'SH'
+          #!/bin/sh
+          if [ "$1" = build ]; then
+            shift
+            exec "$MOJO_PREFIX/bin/mojo" build --target-accelerator sm_80 "$@"
+          fi
+          exec "$MOJO_PREFIX/bin/mojo" "$@"
+          SH
+          chmod +x "$MOJO"
+          bash tools/flint.sh sketch examples/sketches/learn/plate_gate/main.mojo --web-preview --out build/plate-gate.html
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: plate-gate-scene
