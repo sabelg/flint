@@ -10,9 +10,10 @@ For text, TRELLIS supplies the mesh and the Gaussian decoder's colours; a front 
 that coloured mesh is the reference UltraTex follows.
 """
 from std.collections import List, Optional
-from std.math import max, min, sqrt
+from std.math import abs, max, min, sqrt
 from flint.assets.image import NativeImage
-from flint.assets.model import NativeModel, NativeTexture
+from flint.assets.model import NativeMesh, NativeModel, NativeTexture
+from flint.assets.uv_unwrap import UvUnwrapConfig, unwrap_mesh_uvs
 from flint.core.math import Vec3
 from flint.ml.hi3d_io import hi3d_read_rows
 from flint.ml.mesh_render import render_model_rgba
@@ -23,7 +24,12 @@ from flint.ml.trellis_mesh import trellis_mesh, trellis_model
 from flint.ml.trellis_text_pipeline import trellis_latent_gaussians, trellis_latent_surface, trellis_text_latent
 from flint.ml.ultratex import ultratex_noise, ultratex_views
 from flint.ml.ultratex_dit import UltraTexDiT
-from flint.ml.ultratex_mesh import UltraTexProjector
+from flint.ml.ultratex_mesh import (
+    ULTRATEX_DEFAULT_MR,
+    ULTRATEX_MIN_TRUST,
+    UltraTexProjector,
+    ultratex_pad,
+)
 from flint.ml.ultratex_vae import UltraTexVAE, ultratex_encoder_path
 from flint.platform.os import file_size
 
@@ -115,13 +121,185 @@ def bake_tangent_normal_texture(albedo: NativeTexture, strength: Float32 = Float
     return tex^
 
 
+@always_inline
+def _lscm_blender_frame(v: Vec3) -> Vec3:
+    return Vec3(v.x, -v.z, v.y)
+
+
+@always_inline
+def _lscm_camera_z(v: Vec3, tile: Int) -> Float32:
+    if tile == 0:
+        return -v.y
+    if tile == 1:
+        return -v.x
+    if tile == 2:
+        return v.x
+    if tile == 3:
+        return v.y
+    if tile == 4:
+        return v.z
+    return -v.z
+
+
+def bake_views_to_lscm_atlas(
+    mesh: NativeMesh,
+    projector: UltraTexProjector,
+    views: NativeImage,
+    atlas_size: Int,
+    linear_data: Bool = False,
+    colors: Optional[GaussianColorField] = None,
+) raises -> Tuple[NativeTexture, List[Bool]]:
+    """Bake 6-view generated imagery onto LSCM UV charts in `[0, 1]^2`.
+
+    Visible surface texels get opaque `0xFF......` pixels; occluded texels inside UV triangles
+    remain transparent (`alpha == 0`) so `MiGan.inpaint_windows` can cleanly fill hidden folds.
+    Returns `(texture, filled_mask)`.
+    """
+    var side = max(16, atlas_size)
+    var tex = NativeTexture()
+    tex.width = side
+    tex.height = side
+    tex.pixels = List[UInt32](length=side * side, fill=UInt32(0))
+    var filled = List[Bool](length=side * side, fill=False)
+    var vc = mesh.vertex_count()
+    var fc = len(mesh.indices) // 3
+    if vc < 3 or fc == 0 or len(mesh.texcoords) < vc * 2:
+        return (tex^, filled^)
+
+    var decode = List[Float32](capacity=256)
+    for j in range(256):
+        var x = Float32(j) / Float32(255.0)
+        decode.append(
+            x if linear_data else (x / Float32(12.92) if x <= Float32(0.04045) else ((x + Float32(0.055)) / Float32(1.055)) ** Float32(2.4))
+        )
+
+    var has_normals = len(mesh.normals) >= vc * 3
+    var side_f = Float32(side)
+    var v_side = projector.side
+    var v_w = 3 * v_side
+    var grey = Vec3(0.5, 0.5, 0.5)
+
+    for f in range(fc):
+        var i0 = mesh.indices[f * 3]
+        var i1 = mesh.indices[f * 3 + 1]
+        var i2 = mesh.indices[f * 3 + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var u0 = mesh.texcoords[i0 * 2] * side_f
+        var v0 = mesh.texcoords[i0 * 2 + 1] * side_f
+        var u1 = mesh.texcoords[i1 * 2] * side_f
+        var v1 = mesh.texcoords[i1 * 2 + 1] * side_f
+        var u2 = mesh.texcoords[i2 * 2] * side_f
+        var v2 = mesh.texcoords[i2 * 2 + 1] * side_f
+        var det = (v1 - v2) * (u0 - u2) + (u2 - u1) * (v0 - v2)
+        if abs(det) < Float32(1.0e-8):
+            continue
+        var inv_det = Float32(1.0) / det
+
+        var p0_y = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+        var p1_y = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+        var p2_y = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+        var p0 = _lscm_blender_frame(p0_y)
+        var p1 = _lscm_blender_frame(p1_y)
+        var p2 = _lscm_blender_frame(p2_y)
+
+        var n0: Vec3
+        var n1: Vec3
+        var n2: Vec3
+        if has_normals:
+            n0 = _lscm_blender_frame(Vec3(mesh.normals[i0 * 3], mesh.normals[i0 * 3 + 1], mesh.normals[i0 * 3 + 2]))
+            n1 = _lscm_blender_frame(Vec3(mesh.normals[i1 * 3], mesh.normals[i1 * 3 + 1], mesh.normals[i1 * 3 + 2]))
+            n2 = _lscm_blender_frame(Vec3(mesh.normals[i2 * 3], mesh.normals[i2 * 3 + 1], mesh.normals[i2 * 3 + 2]))
+        else:
+            var fn_b = (p1 - p0).cross(p2 - p0).normalized()
+            n0 = fn_b
+            n1 = fn_b
+            n2 = fn_b
+
+        var min_x = max(0, Int(min(u0, min(u1, u2))))
+        var max_x = min(side - 1, Int(max(u0, max(u1, u2))))
+        var min_y = max(0, Int(min(v0, min(v1, v2))))
+        var max_y = min(side - 1, Int(max(v0, max(v1, v2))))
+
+        for ty in range(min_y, max_y + 1):
+            var dy = Float32(ty) + Float32(0.5) - v2
+            for tx in range(min_x, max_x + 1):
+                var dx = Float32(tx) + Float32(0.5) - u2
+                var wa = ((v1 - v2) * dx + (u2 - u1) * dy) * inv_det
+                var wb = ((v2 - v0) * dx + (u0 - u2) * dy) * inv_det
+                var wc = Float32(1.0) - wa - wb
+                if wa < Float32(-1.0e-4) or wb < Float32(-1.0e-4) or wc < Float32(-1.0e-4):
+                    continue
+                var pos = p0 * wa + p1 * wb + p2 * wc
+                var normal = (n0 * wa + n1 * wb + n2 * wc).normalized()
+
+                var sum_r = Float32(0.0)
+                var sum_g = Float32(0.0)
+                var sum_b = Float32(0.0)
+                var total_w = Float32(0.0)
+                var best = Float32(0.0)
+                for view in range(6):
+                    var angle = _lscm_camera_z(normal, view)
+                    if angle <= Float32(0.0):
+                        continue
+                    var projected = projector.project(pos, view)
+                    var xx = Int(projected.x)
+                    var yy = Int(projected.y)
+                    if xx < 0 or yy < 0 or xx >= v_side or yy >= v_side:
+                        continue
+                    var sample = ((view // 3) * v_side + yy) * v_w + (view % 3) * v_side + xx
+                    var depth = projector.depth[sample]
+                    if depth <= Float32(0.0) or abs(depth - projected.z) > projected.z * Float32(2.0) / Float32(v_side):
+                        continue
+                    var trust = projector.edge[sample]
+                    var w = angle * angle * angle * angle * trust
+                    if w <= Float32(0.0):
+                        continue
+                    var vp = views.pixels[sample]
+                    sum_r += w * decode[Int((vp >> UInt32(16)) & UInt32(255))]
+                    sum_g += w * decode[Int((vp >> UInt32(8)) & UInt32(255))]
+                    sum_b += w * decode[Int(vp & UInt32(255))]
+                    total_w += w
+                    best = max(best, angle * trust)
+
+                var idx = ty * side + tx
+                if total_w > Float32(0.0) and best >= ULTRATEX_MIN_TRUST:
+                    var rr = min(Float32(1.0), max(Float32(0.0), sum_r / total_w))
+                    var gg = min(Float32(1.0), max(Float32(0.0), sum_g / total_w))
+                    var bb = min(Float32(1.0), max(Float32(0.0), sum_b / total_w))
+                    if not linear_data:
+                        rr = Float32(12.92) * rr if rr <= Float32(0.0031308) else Float32(1.055) * (rr ** Float32(1.0 / 2.4)) - Float32(0.055)
+                        gg = Float32(12.92) * gg if gg <= Float32(0.0031308) else Float32(1.055) * (gg ** Float32(1.0 / 2.4)) - Float32(0.055)
+                        bb = Float32(12.92) * bb if bb <= Float32(0.0031308) else Float32(1.055) * (bb ** Float32(1.0 / 2.4)) - Float32(0.055)
+                    var pr = UInt32(min(Float32(255.0), max(Float32(0.0), rr * Float32(255.0) + Float32(0.5))))
+                    var pg = UInt32(min(Float32(255.0), max(Float32(0.0), gg * Float32(255.0) + Float32(0.5))))
+                    var pb = UInt32(min(Float32(255.0), max(Float32(0.0), bb * Float32(255.0) + Float32(0.5))))
+                    tex.pixels[idx] = UInt32(0xFF000000) | (pr << UInt32(16)) | (pg << UInt32(8)) | pb
+                    filled[idx] = True
+                elif (not linear_data) and Bool(colors):
+                    var pos_y = p0_y * wa + p1_y * wb + p2_y * wc
+                    var rgb = colors.value().sample(pos_y, grey)
+                    var pr = UInt32(min(Float32(255.0), max(Float32(0.0), rgb.x * Float32(255.0) + Float32(0.5))))
+                    var pg = UInt32(min(Float32(255.0), max(Float32(0.0), rgb.y * Float32(255.0) + Float32(0.5))))
+                    var pb = UInt32(min(Float32(255.0), max(Float32(0.0), rgb.z * Float32(255.0) + Float32(0.5))))
+                    tex.pixels[idx] = UInt32(0xFF000000) | (pr << UInt32(16)) | (pg << UInt32(8)) | pb
+                    filled[idx] = True
+                # Else leave alpha == 0 so `_inpaint_occluded_texels` (`MiGan.inpaint_windows`) fills it.
+
+    return (tex^, filled^)
+
+
 def _inpaint_occluded_texels(
-    mut tex: NativeTexture, migan_path: String, use_gpu: Bool
+    mut tex: NativeTexture,
+    var filled: List[Bool],
+    migan_path: String,
+    use_gpu: Bool,
+    fallback_pixel: UInt32 = UInt32(0xFF808080),
 ):
-    """Fills occluded/transparent UV texels (`alpha < 128`) using `MiGan.inpaint_windows` when
-    weights are present, ensuring zero black/background seams on hidden folds."""
+    """Fills occluded/transparent LSCM UV texels (`alpha < 128`) using `MiGan.inpaint_windows`
+    when weights are present, then pads remaining UV gutters deterministically."""
     var n = tex.width * tex.height
-    if n <= 0 or len(tex.pixels) < n or migan_path.byte_length() == 0 or file_size(migan_path) <= 0:
+    if n <= 0 or len(tex.pixels) < n:
         return
     var hole = List[UInt8](length=n, fill=0)
     var holes = 0
@@ -129,16 +307,19 @@ def _inpaint_occluded_texels(
         if (tex.pixels[i] >> 24) < UInt32(128):
             hole[i] = UInt8(255)
             holes += 1
-    if holes == 0 or holes == n:
-        return
-    try:
-        var mig = MiGan.load(migan_path, use_gpu=use_gpu)
-        var filled = mig.inpaint_windows(tex.pixels, hole, tex.width, tex.height)
-        if len(filled) == n:
-            for i in range(n):
-                tex.pixels[i] = filled[i] | UInt32(0xFF000000)
-    except:
-        pass
+    var inpainted = False
+    if holes > 0 and holes < n and migan_path.byte_length() > 0 and file_size(migan_path) > 0:
+        try:
+            var mig = MiGan.load(migan_path, use_gpu=use_gpu)
+            var filled_px = mig.inpaint_windows(tex.pixels, hole, tex.width, tex.height)
+            if len(filled_px) == n:
+                for i in range(n):
+                    tex.pixels[i] = filled_px[i] | UInt32(0xFF000000)
+                inpainted = True
+        except:
+            pass
+    if not inpainted:
+        ultratex_pad(tex, filled^, max(tex.width, tex.height), fallback_pixel)
 
 
 def ultratex_texture(
@@ -155,8 +336,9 @@ def ultratex_texture(
     bake_tangent_normal: Bool = True,
     migan_onnx_path: String = "",
 ) raises -> NativeModel:
-    """Texture the single static mesh of `model` with delighted UltraTex base colour,
-    occlusion-inpainted seams (`MiGan.inpaint_windows`), tangent-space normal map, and metallic-roughness."""
+    """Texture the single static mesh of `model` onto LSCM UV charts (`flint.assets.uv_unwrap`)
+    with delighted UltraTex base colour, `MiGan.inpaint_windows` occlusion inpainting across BOTH
+    albedo and ORM maps, tangent-space normal map, and metallic-roughness."""
     if len(model.meshes) != 1 or len(model.skins) > 0 or model.meshes[0].morph_count > 0:
         raise Error("UltraTex expects a static single-mesh model")
     if not reference.valid:
@@ -171,7 +353,13 @@ def ultratex_texture(
         raise Error("Expected 512 cached Qwen3 context tokens in " + dir + "empty-context.f32")
     var net = UltraTexDiT(root + "/flux-2-klein-base-9b.safetensors", dir + "flux2/lora/dit_lora.safetensors", use_gpu=use_gpu)
     var vae = UltraTexVAE(ultratex_encoder_path(root + "/ultratex"), dir + "decoder.safetensors", use_gpu)
-    var mesh = projector.mesh_with_uvs()
+    var uv_cfg = UvUnwrapConfig(
+        crease_angle_deg=Float32(45.0),
+        padding=Float32(0.01),
+        generate_tangents=True,
+    )
+    var unwrapped = unwrap_mesh_uvs(model.meshes[0], uv_cfg)
+    var mesh = unwrapped.mesh.copy()
     for task in range(2):
         if verbose:
             print("[ultratex] generating", "base colour" if task == 0 else "metallic-roughness")
@@ -180,12 +368,10 @@ def ultratex_texture(
         var views = ultratex_views(vae, net, projector.normals, reference, ctx, Tensor(), noise, steps)
         if task == 0:
             mesh.texture = len(model.textures)
-            var base_tex = (
-                projector.blend(views, False, gaussian_atlas(projector, colors.value()), pad=False)
-                if colors
-                else projector.blend(views, False, NativeImage(), pad=False)
+            var base_tex, base_filled = bake_views_to_lscm_atlas(
+                mesh, projector, views, view_size, linear_data=False, colors=colors
             )
-            _inpaint_occluded_texels(base_tex, migan_path, use_gpu)
+            _inpaint_occluded_texels(base_tex, base_filled^, migan_path, use_gpu, UInt32(0xFF808080))
             if delight_albedo:
                 delight_albedo_texture(base_tex)
             model.textures.append(base_tex^)
@@ -196,7 +382,11 @@ def ultratex_texture(
             mesh.orm_texture = len(model.textures)
             mesh.metallic = 1
             mesh.roughness = 1
-            model.textures.append(projector.blend_material(views, model.textures[mesh.texture]))
+            var orm_tex, orm_filled = bake_views_to_lscm_atlas(
+                mesh, projector, views, view_size, linear_data=True, colors=None
+            )
+            _inpaint_occluded_texels(orm_tex, orm_filled^, migan_path, use_gpu, ULTRATEX_DEFAULT_MR)
+            model.textures.append(orm_tex^)
     model.meshes[0] = mesh^
     return model^
 

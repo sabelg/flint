@@ -45,6 +45,7 @@ from flint.anim.jacobian_ik import (
 from flint.anim.mecha_ik import DigitigradeLegDriver, FourBarLinkageDriver
 from flint.anim.motion_matching import MM_BACKEND_SIMD8_DB, MotionMatchingComponent
 from flint.anim.neural_motion import NeuralInbetweenComponent
+from flint.anim.physical_anim import PA_IDLE, PhysicalAnimator
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
 from flint.anim.spring_bones import DirectSpringChain
@@ -726,6 +727,26 @@ struct AnimatorComponent(SerializableComponent):
             for i in range(n_st):
                 out.foot_in_stance.append(doc.boolean(doc.at(stance_node, i), False))
         return out^
+
+
+struct PhysicalAnimComponent(Component, Copyable, Movable):
+    """ECS component driving two-way `PhysicsWorld`-hosted `PhysicalAnimator` (`PA_BLEND` + `PA_FALLEN`)."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.PhysicalAnimComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+
+    var animator: PhysicalAnimator
+    var pelvis_syncs_transform: Bool
+    var enabled: Bool
+
+    def __init__(
+        out self,
+        var animator: PhysicalAnimator = PhysicalAnimator(),
+        pelvis_syncs_transform: Bool = True,
+        enabled: Bool = True,
+    ):
+        self.animator = animator^
+        self.pelvis_syncs_transform = pelvis_syncs_transform
+        self.enabled = enabled
 
 
 struct RagdollComponent(SerializableComponent):
@@ -1952,6 +1973,7 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[SkeletonComponent](world)
     _register_non_trivial_anim[AnimatorComponent](world)
     _register_non_trivial_anim[RagdollComponent](world)
+    _ = world.register_component[PhysicalAnimComponent]()
     _register_non_trivial_anim[BoneSocketComponent](world)
     _register_non_trivial_anim[RigComponent](world)
     _register_non_trivial_anim[NeuralInbetweenComponent](world)
@@ -2581,11 +2603,14 @@ def _sys_anim_ragdoll_cleanup(
         var rec = sync.tracked_ragdolls[i]
         var e = Entity.from_bits(rec.entity_bits)
         var rc_opt = world.get_ptr[RagdollComponent](e)
+        var pac_opt = world.get_ptr[PhysicalAnimComponent](e)
         var alive_rag = (
             world.is_alive(e)
-            and Bool(rc_opt)
             and world.has[SkeletonComponent](e)
-            and rc_opt.value()[unsafe_offset=0].state_machine.world_ragdoll_slot == rec.slot
+            and (
+                (Bool(rc_opt) and rc_opt.value()[unsafe_offset=0].state_machine.world_ragdoll_slot == rec.slot)
+                or (Bool(pac_opt) and pac_opt.value()[unsafe_offset=0].animator.rsm.world_ragdoll_slot == rec.slot)
+            )
         )
         if not alive_rag:
             if rec.slot >= 0 and rec.slot < len(physics.ragdolls):
@@ -2676,6 +2701,77 @@ def _sys_anim_ragdoll(
                 e, rc.state_machine.world_ragdoll_slot
             )
         if rc.pelvis_syncs_transform and rc.state_machine.state != RAGDOLL_SM_ANIMATED:
+            var lt_opt = world.get_ptr_mut[LocalTransform](e)
+            if lt_opt:
+                lt_opt.value()[unsafe_offset=0].translation = placement.position
+                lt_opt.value()[unsafe_offset=0].rotation = placement.world_yaw_quat()
+
+
+def _sys_anim_physical_anim(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Drives entities with `PhysicalAnimComponent` + `SkeletonComponent` exclusively through
+    `PhysicsWorld` two-way ragdoll hosting (`PhysicalAnimator.update_world`)."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
+    if not phys_opt:
+        return
+    ref physics = phys_opt.value()[unsafe_offset=0]
+    var sync_opt = resources.get_ptr_mut[AnimSyncStateResource]()
+    var cache_opt = resources.get_ptr[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = max(Float32(1.0e-5), ft_opt.value()[unsafe_offset=0].delta_seconds)
+
+    var mask = world.bit_for[PhysicalAnimComponent]().union(world.bit_for[SkeletonComponent]())
+    var entities = world.query_entities(mask)
+    for i in range(len(entities)):
+        var e = entities[i]
+        var pac_opt = world.get_ptr_mut[PhysicalAnimComponent](e)
+        var sk_opt = world.get_ptr_mut[SkeletonComponent](e)
+        if not pac_opt or not sk_opt:
+            continue
+        ref pac = pac_opt.value()[unsafe_offset=0]
+        ref sk = sk_opt.value()[unsafe_offset=0]
+        if not pac.enabled or pac.animator.limb_count() == 0:
+            continue
+        var m_idx = cache.find_model(sk.model_id)
+        if m_idx < 0:
+            continue
+        ref model = cache.models[m_idx]
+
+        var anim_pose = Pose()
+        var ac_opt = world.get_ptr[AnimatorComponent](e)
+        if ac_opt:
+            anim_pose = ac_opt.value()[unsafe_offset=0].animator.pose.copy()
+        else:
+            anim_pose.rest(model)
+
+        var placement = _placement_from_world(world, e)
+        pac.animator.update_world(
+            physics,
+            sk.skeleton,
+            placement,
+            model,
+            anim_pose,
+            dt,
+            step_world=False,
+        )
+        if sync_opt and pac.animator.rsm.world_ragdoll_slot >= 0:
+            sync_opt.value()[unsafe_offset=0].record_ragdoll(
+                e, pac.animator.rsm.world_ragdoll_slot
+            )
+        if pac.pelvis_syncs_transform and pac.animator.state != PA_IDLE:
             var lt_opt = world.get_ptr_mut[LocalTransform](e)
             if lt_opt:
                 lt_opt.value()[unsafe_offset=0].translation = placement.position
@@ -3371,6 +3467,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_rig = app.world.bit_for[RigComponent]()
         var b_anim = app.world.bit_for[AnimatorComponent]()
         var b_rag = app.world.bit_for[RagdollComponent]()
+        var b_phys_anim = app.world.bit_for[PhysicalAnimComponent]()
         var b_sock = app.world.bit_for[BoneSocketComponent]()
         var b_neural = app.world.bit_for[NeuralInbetweenComponent]()
         var b_sec = app.world.bit_for[SecondaryMotionComponent]()
@@ -3382,7 +3479,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_fbar = app.world.bit_for[FourBarLinkageComponent]()
         var b_digi = app.world.bit_for[DigitigradeLegComponent]()
         var all_anim = (
-            b_lt.union(b_skel).union(b_rig).union(b_anim).union(b_rag).union(b_sock)
+            b_lt.union(b_skel).union(b_rig).union(b_anim).union(b_rag).union(b_phys_anim).union(b_sock)
             .union(b_neural).union(b_sec).union(b_post).union(b_fbik).union(b_fac)
             .union(b_mm).union(b_grip).union(b_fbar).union(b_digi)
         )
@@ -3394,7 +3491,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 STAGE_PRE_UPDATE,
                 "flint.anim.ragdoll_cleanup",
                 _sys_anim_ragdoll_cleanup,
-                reads=b_skel.union(b_rag),
+                reads=b_skel.union(b_rag).union(b_phys_anim),
                 exclusive=True,
             )
 
@@ -3465,6 +3562,18 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=rag_r_reads,
             res_writes=rag_r_writes,
         )
+        var id_phys_anim = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.physical_anim",
+            _sys_anim_physical_anim,
+            reads=all_anim,
+            writes=b_skel.union(b_phys_anim).union(b_lt),
+            exclusive=False,
+            after_system_id=id_rag,
+            res_reads=rag_r_reads,
+            res_writes=rag_r_writes,
+        )
+        _ = id_phys_anim
         var ik_r_reads = List[UInt64]()
         ik_r_reads.append(AnimAssetCache.RESOURCE_ID)
         ik_r_reads.append(PhysicsWorld.RESOURCE_ID)

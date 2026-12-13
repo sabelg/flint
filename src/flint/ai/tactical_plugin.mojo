@@ -9,27 +9,12 @@ are now folded directly onto `BehaviorTreeComponent` and `AiPlugin` (`flint.ai.b
 from flint.ai.behavior_tree import (
     AiPlugin,
     BehaviorTreeComponent,
-    Blackboard,
     TacticalAiResource,
 )
-from flint.ai.perception_plugin import PerceptionResource
-from flint.app.engine_app import EngineApp, EnginePlugin, Resources
+from flint.ai.perception_plugin import _sync_perception_to_bb_hook
+from flint.app.engine_app import EngineApp, EnginePlugin
 
 comptime TacticalAgentComponent = BehaviorTreeComponent
-
-
-def _sync_perception_to_bb_hook(res_addr: Int, entity_bits: UInt64, bb_addr: Int) -> Bool:
-    ref resources = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
-    var perc_opt = resources.get_ptr[PerceptionResource]()
-    if not perc_opt:
-        return False
-    ref pres = perc_opt.value()[unsafe_offset=0]
-    var p_idx_opt = pres.entity_to_perceiver.get(entity_bits)
-    if not p_idx_opt:
-        return False
-    ref bb = Pointer[Blackboard, MutAnyOrigin](unsafe_from_address=bb_addr)[unsafe_offset=0]
-    pres.system.sync_to_blackboard(p_idx_opt.value(), bb)
-    return True
 
 
 struct TacticalAiPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):

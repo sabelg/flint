@@ -970,9 +970,12 @@ struct VehicleChassis(Copyable, Movable):
         )
         var bike_lean_rad = Float32(0.0)
         if is_motorcycle:
-            # Measure current chassis roll angle about forward axis relative to world +Y
+            # Measure current chassis roll angle about forward axis relative to world +Y.
+            # Positive right-handed roll about +fwd tilts +up toward -right (left lean);
+            # `bike_lean_rad = -roll_z` is positive when leaning right (into a +steer_f right turn).
             var world_up = Vec3(0.0, 1.0, 0.0)
-            bike_lean_rad = det_atan2(right.dot(world_up), max(Float32(0.1), up.dot(world_up)))
+            var roll_z = det_atan2(right.dot(world_up), max(Float32(0.1), up.dot(world_up)))
+            bike_lean_rad = -roll_z
             var wb_m = max(Float32(0.8), abs(self.wheels[0].offset.z - self.wheels[1].offset.z))
             var steer_f = self.wheel_states[0].steer_angle if self.wheels[0].steered else self.wheel_states[1].steer_angle
             var spd_m = Float32(max(-60.0, min(60.0, fwd_speed64)))
@@ -981,7 +984,8 @@ struct VehicleChassis(Copyable, Movable):
             var roll_rate = self.angular_vel.dot(fwd)
             var lean_kp = max(Float32(600.0), self.mass * Float32(8.5))
             var lean_kd = max(Float32(120.0), self.mass * Float32(1.8))
-            var tau_lean = lean_kp * (target_lean - bike_lean_rad) - lean_kd * roll_rate
+            # Negative torque about +fwd leans right (+bike_lean_rad), damped by -lean_kd * roll_rate
+            var tau_lean = -lean_kp * (target_lean - bike_lean_rad) - lean_kd * roll_rate
             tt_x64 += Float64(fwd.x) * Float64(tau_lean)
             tt_y64 += Float64(fwd.y) * Float64(tau_lean)
             tt_z64 += Float64(fwd.z) * Float64(tau_lean)
@@ -1021,9 +1025,13 @@ struct VehicleChassis(Copyable, Movable):
                 wheel_fwd = steer_fwd.normalized()
             var wheel_lat = n_contact.cross(wheel_fwd).normalized()
 
-            var side_sign = Float32(-1.0) if cfg.offset.x < Float32(0.0) else Float32(1.0)
+            var side_sign = (
+                Float32(0.0)
+                if abs(cfg.offset.x) < Float32(1.0e-4)
+                else (Float32(-1.0) if cfg.offset.x < Float32(0.0) else Float32(1.0))
+            )
             var eff_camber = (
-                self.camber_rad
+                self.camber_rad * side_sign
                 + cfg.static_camber_rad * side_sign
                 + cfg.camber_gain_rad_per_m * self.wheel_states[i].compression * side_sign
                 + (bike_lean_rad if is_motorcycle else Float32(0.0))

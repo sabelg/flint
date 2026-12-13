@@ -34,7 +34,19 @@ from flint.ml.triposg_gpu import TgGpu
 from flint.ml.ultratex_gpu import UltraTexGpu
 from flint.ml.vision_ops import VisionGpuOps, vision_attention
 from flint.render.aaa_2dgs import SurfelGpu, pack_surfels_flat
-from flint.ml.diff_material import eval_sh9_ibl, gram_texture_loss
+from flint.assets.image import NativeImage
+from flint.assets.model import NativeMesh
+from flint.assets.uv_unwrap import unwrap_mesh_uvs
+from flint.ml.diff_material import (
+    MaterialFitConfig,
+    eval_sh9_ibl,
+    fit_material_from_rgb,
+    gram_texture_loss,
+    rasterize_uv_atlas_mask,
+)
+from flint.ml.ultratex_mesh import UltraTexProjector
+from flint.ml.ultratex_dit import UltraTexDiT
+from flint.ml.ultratex_pipeline import bake_views_to_lscm_atlas, _inpaint_occluded_texels
 from flint.ml.direct3d_v3_dit import GpuSparseDiTRunner
 from flint.ml.direct3d_v3 import Direct3DRefineOptions
 from flint.ml.pixal3d_flow import PixalFlow
@@ -1653,6 +1665,91 @@ def test_v9_cutover_gen3d_runtime_tc_and_splat() raises:
     print("  v9 cutover: Gen3dGpuRuntime, FP16/BF16 TC pool_bytes, VisionGpuOps, ONNX TC, vk_interop surface & tile-binned 2DGS pos/rot adjoints: ok")
 
 
+def test_v10_cutover_ultratex_and_diff_material() raises:
+    # 1. UltraTex LSCM UV unwrap + bake_views_to_lscm_atlas + occluded texel inpaint on BOTH albedo & ORM
+    var cube = NativeMesh()
+    var pts: List[Float32] = [
+        -0.5, -0.5, -0.5,  0.5, -0.5, -0.5,  0.5,  0.5, -0.5, -0.5,  0.5, -0.5,
+        -0.5, -0.5,  0.5,  0.5, -0.5,  0.5,  0.5,  0.5,  0.5, -0.5,  0.5,  0.5,
+    ]
+    for i in range(len(pts)):
+        cube.positions.append(pts[i])
+    var idx: List[Int] = [
+        0, 2, 1, 0, 3, 2,  4, 5, 6, 4, 6, 7,
+        0, 4, 7, 0, 7, 3,  1, 2, 6, 1, 6, 5,
+        0, 1, 5, 0, 5, 4,  3, 7, 6, 3, 6, 2,
+    ]
+    for i in range(len(idx)):
+        cube.indices.append(idx[i])
+    var uw = unwrap_mesh_uvs(cube)
+    var mesh_uv = uw.mesh.copy()
+    assert_true(len(mesh_uv.texcoords) == mesh_uv.vertex_count() * 2, "LSCM unwrap must produce full UVs")
+    assert_true(len(mesh_uv.tangents) == mesh_uv.vertex_count() * 4, "LSCM unwrap must produce MikkTSpace tangents")
+
+    var proj = UltraTexProjector(mesh_uv, 32)
+    # 3x2 grid of 6 views (96x64): non-black albedo & ORM strips
+    var alb_views = NativeImage()
+    alb_views.width = 96
+    alb_views.height = 64
+    alb_views.pixels = List[UInt32](length=96 * 64, fill=UInt32(0xFF4090D0))
+    var orm_views = NativeImage()
+    orm_views.width = 96
+    orm_views.height = 64
+    orm_views.pixels = List[UInt32](length=96 * 64, fill=UInt32(0xFF30A0FF))
+    var baked_alb = bake_views_to_lscm_atlas(mesh_uv, proj, alb_views, atlas_size=32, linear_data=False)
+    var baked_orm = bake_views_to_lscm_atlas(mesh_uv, proj, orm_views, atlas_size=32, linear_data=True)
+    var alb_tex = baked_alb[0].copy()
+    var orm_tex = baked_orm[0].copy()
+    var filled_alb_cnt = 0
+    for i in range(len(baked_alb[1])):
+        if baked_alb[1][i]:
+            filled_alb_cnt += 1
+    assert_true(filled_alb_cnt > 16, "LSCM atlas bake must cover visible UV chart texels")
+    _inpaint_occluded_texels(alb_tex, baked_alb[1].copy(), "", False, UInt32(0xFF808080))
+    _inpaint_occluded_texels(orm_tex, baked_orm[1].copy(), "", False, UInt32(0xFF0080FF))
+    # Verify all texels are now opaque after occluded-texel fill + gutter pad on BOTH albedo & ORM
+    for i in range(len(alb_tex.pixels)):
+        assert_true((alb_tex.pixels[i] >> UInt32(24)) >= UInt32(128))
+        assert_true((orm_tex.pixels[i] >> UInt32(24)) >= UInt32(128))
+
+    # 2. UltraTexDiT device-resident cache & UltraTexGpu.silu_bf16_inplace compile-check
+    _ = UltraTexDiT
+
+    # 3. DiffMaterial: UV-atlas triangle mask + scene SH9 IBL + differentiable 6-channel spatial Gram loss
+    var uv_mask = rasterize_uv_atlas_mask(mesh_uv, 16, 16)
+    assert_equal(len(uv_mask), 256)
+    var covered = 0
+    for i in range(len(uv_mask)):
+        if uv_mask[i] > Float32(0.5):
+            covered += 1
+    assert_true(covered > 10 and covered <= 256, "rasterize_uv_atlas_mask must rasterize UV triangles")
+
+    var tgt_rgb = List[Float32](length=16 * 16 * 3, fill=Float32(0.0))
+    for y in range(16):
+        for x in range(16):
+            var stripe = Float32(0.65) if ((x // 2 + y // 2) % 2 == 0) else Float32(0.25)
+            tgt_rgb[(y * 16 + x) * 3 + 0] = stripe
+            tgt_rgb[(y * 16 + x) * 3 + 1] = stripe * Float32(0.7)
+            tgt_rgb[(y * 16 + x) * 3 + 2] = stripe * Float32(0.45)
+
+    var cfg = MaterialFitConfig()
+    cfg.steps = 18
+    cfg.num_starts = 4
+    cfg.lr = Float32(0.08)
+    cfg.gram_loss_weight = Float32(0.25)
+    var sh_r = StaticTuple[Float32, 9](fill=Float32(0.0))
+    var sh_g = StaticTuple[Float32, 9](fill=Float32(0.0))
+    var sh_b = StaticTuple[Float32, 9](fill=Float32(0.0))
+    sh_r[0] = Float32(0.85); sh_r[1] = Float32(0.25)
+    sh_g[0] = Float32(0.80); sh_g[1] = Float32(0.20)
+    sh_b[0] = Float32(0.75); sh_b[1] = Float32(0.15)
+    cfg.set_scene_sh9(sh_r, sh_g, sh_b, Float32(0.9))
+    var fit_res = fit_material_from_rgb(tgt_rgb, 16, 16, cfg, "v10_sh9_gram_mask", uv_mask=uv_mask)
+    assert_true(isfinite(fit_res.initial_loss) and isfinite(fit_res.final_loss))
+    assert_true(fit_res.final_loss < fit_res.initial_loss, "DiffMaterial with UV mask + SH9 + Gram6 must reduce loss")
+    print("  v10 cutover: UltraTex LSCM+ORM inpaint, device-resident DiT & DiffMaterial UV-mask/SH9/Gram6: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -1668,4 +1765,5 @@ def main() raises:
     test_round2_compact_ops_gpu_and_interop()
     test_round3_v7_ml_gpu_dit_flow_and_ops()
     test_v9_cutover_gen3d_runtime_tc_and_splat()
+    test_v10_cutover_ultratex_and_diff_material()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

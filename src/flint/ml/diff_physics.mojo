@@ -24,7 +24,16 @@ from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.memory import AddressSpace
 from max.gpu.primitives.warp import shuffle_down
-from flint.ml.flintgym import BatchedColliderSpec, _softstep_coefficients
+from flint.ml.flintgym import (
+    BATCH_COL_BOX,
+    BATCH_COL_HEIGHTFIELD,
+    BATCH_COL_PLANE,
+    BATCH_COL_SPHERE,
+    BATCH_COL_STRIDE,
+    BatchedColliderSpec,
+    GpuFeatherstoneBatchedWorld,
+    _softstep_coefficients,
+)
 from flint.ml.gpu import FP, _dptr
 
 # ---------------------------------------------------------------------------
@@ -128,6 +137,24 @@ struct DiffPhysState(Copyable, ImplicitlyCopyable, Movable):
         return DiffPhysState(
             0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
         )
+
+    def to_featherstone_world(
+        self,
+        colliders: List[BatchedColliderSpec],
+        num_envs: Int = 1,
+        dt: Float32 = 1.0 / 60.0,
+        substeps: Int = 2,
+    ) -> GpuFeatherstoneBatchedWorld:
+        """Thin adapter projecting legacy `DiffPhysState` onto canonical `GpuFeatherstoneBatchedWorld`."""
+        var w = GpuFeatherstoneBatchedWorld(num_envs, 2, colliders, dt, substeps, use_free_base=True)
+        for e in range(w.num_envs):
+            w.root_pos[e * 3 + 0] = self.px; w.root_pos[e * 3 + 1] = self.py; w.root_pos[e * 3 + 2] = self.pz
+            w.root_vel[e * 3 + 0] = self.vx; w.root_vel[e * 3 + 1] = self.vy; w.root_vel[e * 3 + 2] = self.vz
+            w.root_quat[e * 4 + 0] = self.qx; w.root_quat[e * 4 + 1] = self.qy
+            w.root_quat[e * 4 + 2] = self.qz; w.root_quat[e * 4 + 3] = self.qw
+            w.q[e * 2 + 0] = self.q0; w.q[e * 2 + 1] = self.q1
+            w.qd[e * 2 + 0] = self.qd0; w.qd[e * 2 + 1] = self.qd1
+        return w^
 
 
 @fieldwise_init
@@ -1263,6 +1290,209 @@ struct GpuShacTrainer(Movable):
             critic_weight=critic_weight,
         )
 
+    def train_featherstone_gpu(
+        self,
+        mut ctx: DeviceContext,
+        mut world: GpuFeatherstoneBatchedWorld,
+        target_q: List[Float32] = List[Float32](),
+        steps: Int = 30,
+        lr: Float32 = 0.04,
+        checkpoint_stride: Int = 4,
+        critic_weight: Float32 = 0.2,
+    ) raises -> ShacTrainResult:
+        """Checkpointed MAX GPU SHAC directly differentiating `GpuFeatherstoneBatchedWorld` via
+        `_featherstone_shac_rollout_adjoint_gpu_kernel` with learned GPU `d_critic` terminal
+        bootstrapping & analytic 3D `BatchedColliderSpec` SDF contact gradients."""
+        var res = ShacTrainResult()
+        world.ensure_gpu_resident()
+        var ne = world.num_envs
+        var nd = max(1, min(FS_SHAC_MAX_DOFS, world.num_dofs))
+        var H = max(1, min(FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_SEG, self.horizon))
+        var K = max(1, min(FS_SHAC_MAX_SEG, checkpoint_stride))
+        if (H + K - 1) // K > FS_SHAC_MAX_CKPTS:
+            K = max(1, min(FS_SHAC_MAX_SEG, (H + FS_SHAC_MAX_CKPTS - 1) // FS_SHAC_MAX_CKPTS))
+        var n_params = fs_shac_policy_param_count(nd)
+
+        var d_theta = ctx.enqueue_create_buffer[DType.float32](n_params)
+        var d_m1 = ctx.enqueue_create_buffer[DType.float32](n_params)
+        var d_m2 = ctx.enqueue_create_buffer[DType.float32](n_params)
+        var d_loss = ctx.enqueue_create_buffer[DType.float32](ne)
+        var d_grad = ctx.enqueue_create_buffer[DType.float32](ne * n_params)
+        var d_term_obs = ctx.enqueue_create_buffer[DType.float32](ne * FS_SHAC_OBS_DIM)
+        var d_out_loss = ctx.enqueue_create_buffer[DType.float32](1)
+        var d_tgt_q = ctx.enqueue_create_buffer[DType.float32](nd)
+
+        var red_blocks = max(1, (ne + _SHAC_RED_BLK - 1) // _SHAC_RED_BLK)
+        var d_part_loss = ctx.enqueue_create_buffer[DType.float32](red_blocks)
+        var d_part_grad = ctx.enqueue_create_buffer[DType.float32](n_params * red_blocks)
+        var d_critic = ctx.enqueue_create_buffer[DType.float32](FS_SHAC_CRITIC_PARAMS)
+        var d_cm1 = ctx.enqueue_create_buffer[DType.float32](FS_SHAC_CRITIC_PARAMS)
+        var d_cm2 = ctx.enqueue_create_buffer[DType.float32](FS_SHAC_CRITIC_PARAMS)
+        var d_cgrad = ctx.enqueue_create_buffer[DType.float32](ne * FS_SHAC_CRITIC_PARAMS)
+        var d_closs = ctx.enqueue_create_buffer[DType.float32](ne)
+        var d_part_closs = ctx.enqueue_create_buffer[DType.float32](red_blocks)
+        var d_part_cgrad = ctx.enqueue_create_buffer[DType.float32](FS_SHAC_CRITIC_PARAMS * red_blocks)
+        var d_out_closs = ctx.enqueue_create_buffer[DType.float32](1)
+
+        var h_th = ctx.enqueue_create_host_buffer[DType.float32](n_params)
+        var h_z = ctx.enqueue_create_host_buffer[DType.float32](n_params)
+        var rng: UInt32 = 0xF5A7C0DE
+        for i in range(n_params):
+            rng = rng * UInt32(1664525) + UInt32(1013904223)
+            var u = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0) - Float32(0.5)
+            h_th[i] = u * Float32(0.18)
+            h_z[i] = Float32(0.0)
+        var h_c = ctx.enqueue_create_host_buffer[DType.float32](FS_SHAC_CRITIC_PARAMS)
+        var h_cz = ctx.enqueue_create_host_buffer[DType.float32](FS_SHAC_CRITIC_PARAMS)
+        var crng: UInt32 = 0xC1217F51
+        for i in range(FS_SHAC_CRITIC_PARAMS):
+            crng = crng * UInt32(1664525) + UInt32(1013904223)
+            var u = Float32((crng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0) - Float32(0.5)
+            h_c[i] = u * Float32(0.15) if i < FS_SHAC_CRITIC_PARAMS - 1 else Float32(0.0)
+            h_cz[i] = Float32(0.0)
+        var h_tq = ctx.enqueue_create_host_buffer[DType.float32](nd)
+        for j in range(nd):
+            h_tq[j] = target_q[j] if j < len(target_q) else Float32(0.25)
+        var h_l = ctx.enqueue_create_host_buffer[DType.float32](1)
+
+        ctx.enqueue_copy(d_theta, h_th)
+        ctx.enqueue_copy(d_m1, h_z)
+        ctx.enqueue_copy(d_m2, h_z)
+        ctx.enqueue_copy(d_critic, h_c)
+        ctx.enqueue_copy(d_cm1, h_cz)
+        ctx.enqueue_copy(d_cm2, h_cz)
+        ctx.enqueue_copy(d_tgt_q, h_tq)
+        ctx.synchronize()
+        _ = h_z[0]; _ = h_cz[0]; _ = h_c[0]; _ = h_tq[0]
+
+        var env_grid = (ne + _SHAC_BLK - 1) // _SHAC_BLK
+        var adam_p_grid = (n_params + 63) // 64
+        var adam_c_grid = (FS_SHAC_CRITIC_PARAMS + 63) // 64
+        var free_b_i = Int32(1 if world.use_free_base else 0)
+
+        # Initial forward+adjoint evaluation (critic_weight=0 for unbiased baseline loss)
+        ctx.enqueue_function[_featherstone_shac_rollout_adjoint_gpu_kernel](
+            _dptr(d_theta), _dptr(d_critic),
+            _dptr(world.d_cols.value()), _dptr(world.d_par.value()), _dptr(world.d_len.value()),
+            _dptr(world.d_mass.value()), _dptr(world.d_axis.value()), _dptr(world.d_off.value()),
+            _dptr(world.d_kp.value()), _dptr(world.d_kd.value()),
+            _dptr(world.d_rpos.value()), _dptr(world.d_rvel.value()),
+            _dptr(world.d_q.value()), _dptr(world.d_qd.value()),
+            _dptr(d_tgt_q),
+            _dptr(d_loss), _dptr(d_grad), _dptr(d_term_obs),
+            Int32(ne), Int32(nd), Int32(H), Int32(K),
+            world.dt, free_b_i, Int32(world.num_colliders), self.target_vx, Float32(0.0),
+            grid_dim=env_grid, block_dim=_SHAC_BLK,
+        )
+        ctx.enqueue_function[_shac_warp_reduce_loss_blocks_kernel](
+            _dptr(d_loss), _dptr(d_part_loss), Int32(ne),
+            grid_dim=red_blocks, block_dim=_SHAC_RED_BLK,
+        )
+        ctx.enqueue_function[_shac_adam_from_reduced_gpu_kernel](
+            _dptr(d_theta), _dptr(d_m1), _dptr(d_m2), _dptr(d_part_grad), _dptr(d_part_loss), _dptr(d_out_loss),
+            Int32(ne), Int32(n_params), Int32(red_blocks),
+            Float32(0.0), Float32(1.0), Float32(1.0), Int32(0),
+            grid_dim=adam_p_grid, block_dim=64,
+        )
+        ctx.enqueue_copy(h_l, d_out_loss)
+        ctx.synchronize()
+        res.initial_loss = h_l[0]
+
+        var b1_t: Float32 = 1.0
+        var b2_t: Float32 = 1.0
+        var cw_max = _clamp(critic_weight, Float32(0.0), Float32(0.5))
+        for st_i in range(steps):
+            b1_t *= Float32(0.9)
+            b2_t *= Float32(0.999)
+            var inv_b1 = Float32(1.0) / (Float32(1.0) - b1_t)
+            var inv_b2 = Float32(1.0) / (Float32(1.0) - b2_t)
+            var lr_t = lr * (Float32(0.25) + Float32(0.75) * (Float32(1.0) - Float32(st_i) / Float32(max(1, steps))))
+
+            # 1. Policy gradient warp-reduction + GPU Adam
+            ctx.enqueue_function[_shac_warp_reduce_loss_blocks_kernel](
+                _dptr(d_loss), _dptr(d_part_loss), Int32(ne),
+                grid_dim=red_blocks, block_dim=_SHAC_RED_BLK,
+            )
+            ctx.enqueue_function[_shac_warp_reduce_grad_blocks_kernel](
+                _dptr(d_grad), _dptr(d_part_grad), Int32(ne), Int32(n_params), Int32(red_blocks),
+                grid_dim=n_params * red_blocks, block_dim=_SHAC_RED_BLK,
+            )
+            ctx.enqueue_function[_shac_adam_from_reduced_gpu_kernel](
+                _dptr(d_theta), _dptr(d_m1), _dptr(d_m2), _dptr(d_part_grad), _dptr(d_part_loss), _dptr(d_out_loss),
+                Int32(ne), Int32(n_params), Int32(red_blocks),
+                lr_t, inv_b1, inv_b2, Int32(1),
+                grid_dim=adam_p_grid, block_dim=64,
+            )
+
+            # 2. GPU-resident `d_critic` MSE update on terminal observations & rollout returns
+            ctx.enqueue_function[_featherstone_shac_critic_fit_gpu_kernel](
+                _dptr(d_critic), _dptr(d_term_obs), _dptr(d_loss), _dptr(d_cgrad), _dptr(d_closs), Int32(ne),
+                grid_dim=env_grid, block_dim=_SHAC_BLK,
+            )
+            ctx.enqueue_function[_shac_warp_reduce_loss_blocks_kernel](
+                _dptr(d_closs), _dptr(d_part_closs), Int32(ne),
+                grid_dim=red_blocks, block_dim=_SHAC_RED_BLK,
+            )
+            ctx.enqueue_function[_shac_warp_reduce_grad_blocks_kernel](
+                _dptr(d_cgrad), _dptr(d_part_cgrad), Int32(ne), Int32(FS_SHAC_CRITIC_PARAMS), Int32(red_blocks),
+                grid_dim=FS_SHAC_CRITIC_PARAMS * red_blocks, block_dim=_SHAC_RED_BLK,
+            )
+            ctx.enqueue_function[_shac_adam_from_reduced_gpu_kernel](
+                _dptr(d_critic), _dptr(d_cm1), _dptr(d_cm2), _dptr(d_part_cgrad), _dptr(d_part_closs), _dptr(d_out_closs),
+                Int32(ne), Int32(FS_SHAC_CRITIC_PARAMS), Int32(red_blocks),
+                lr_t * Float32(0.5), inv_b1, inv_b2, Int32(1),
+                grid_dim=adam_c_grid, block_dim=64,
+            )
+
+            # 3. Checkpointed Featherstone + SDF rollout & reverse-mode adjoint with `d_critic` bootstrap
+            var cw_step = min(cw_max, Float32(st_i + 1) * Float32(0.02))
+            ctx.enqueue_function[_featherstone_shac_rollout_adjoint_gpu_kernel](
+                _dptr(d_theta), _dptr(d_critic),
+                _dptr(world.d_cols.value()), _dptr(world.d_par.value()), _dptr(world.d_len.value()),
+                _dptr(world.d_mass.value()), _dptr(world.d_axis.value()), _dptr(world.d_off.value()),
+                _dptr(world.d_kp.value()), _dptr(world.d_kd.value()),
+                _dptr(world.d_rpos.value()), _dptr(world.d_rvel.value()),
+                _dptr(world.d_q.value()), _dptr(world.d_qd.value()),
+                _dptr(d_tgt_q),
+                _dptr(d_loss), _dptr(d_grad), _dptr(d_term_obs),
+                Int32(ne), Int32(nd), Int32(H), Int32(K),
+                world.dt, free_b_i, Int32(world.num_colliders), self.target_vx, cw_step,
+                grid_dim=env_grid, block_dim=_SHAC_BLK,
+            )
+
+        # Evaluate final pure task loss (critic_weight = 0) for apples-to-apples comparison
+        ctx.enqueue_function[_featherstone_shac_rollout_adjoint_gpu_kernel](
+            _dptr(d_theta), _dptr(d_critic),
+            _dptr(world.d_cols.value()), _dptr(world.d_par.value()), _dptr(world.d_len.value()),
+            _dptr(world.d_mass.value()), _dptr(world.d_axis.value()), _dptr(world.d_off.value()),
+            _dptr(world.d_kp.value()), _dptr(world.d_kd.value()),
+            _dptr(world.d_rpos.value()), _dptr(world.d_rvel.value()),
+            _dptr(world.d_q.value()), _dptr(world.d_qd.value()),
+            _dptr(d_tgt_q),
+            _dptr(d_loss), _dptr(d_grad), _dptr(d_term_obs),
+            Int32(ne), Int32(nd), Int32(H), Int32(K),
+            world.dt, free_b_i, Int32(world.num_colliders), self.target_vx, Float32(0.0),
+            grid_dim=env_grid, block_dim=_SHAC_BLK,
+        )
+        ctx.enqueue_function[_shac_warp_reduce_loss_blocks_kernel](
+            _dptr(d_loss), _dptr(d_part_loss), Int32(ne),
+            grid_dim=red_blocks, block_dim=_SHAC_RED_BLK,
+        )
+        ctx.enqueue_function[_shac_adam_from_reduced_gpu_kernel](
+            _dptr(d_theta), _dptr(d_m1), _dptr(d_m2), _dptr(d_part_grad), _dptr(d_part_loss), _dptr(d_out_loss),
+            Int32(ne), Int32(n_params), Int32(red_blocks),
+            Float32(0.0), Float32(1.0), Float32(1.0), Int32(0),
+            grid_dim=adam_p_grid, block_dim=64,
+        )
+        ctx.enqueue_copy(h_l, d_out_loss)
+        ctx.enqueue_copy(h_th, d_theta)
+        ctx.synchronize()
+        res.final_loss = h_l[0]
+        res.steps = steps
+        for i in range(n_params):
+            res.policy_params.append(h_th[i])
+        return res^
+
 
 # ---------------------------------------------------------------------------
 # 2. MAX GPU Batched Multi-Start Trajectory-to-Physics System Identification
@@ -1722,6 +1952,25 @@ struct MultiBodyDiffState(Copyable, ImplicitlyCopyable, Movable):
         var rfy = self.py - _MB_L0 * cos(b01) - _MB_L1 * cos(b02)
         var rfz = self.pz + Float32(0.15)
         return (lfx, lfy, lfz, rfx, rfy, rfz)
+
+    def to_featherstone_world(
+        self,
+        colliders: List[BatchedColliderSpec],
+        num_envs: Int = 1,
+        dt: Float32 = 1.0 / 60.0,
+        substeps: Int = 2,
+    ) -> GpuFeatherstoneBatchedWorld:
+        """Thin adapter projecting legacy `MultiBodyDiffState` onto canonical `GpuFeatherstoneBatchedWorld`."""
+        var w = GpuFeatherstoneBatchedWorld(num_envs, MB_NUM_LINKS, colliders, dt, substeps, use_free_base=True)
+        w.parent_idx[0] = Float32(-1.0); w.parent_idx[1] = Float32(0.0)
+        w.parent_idx[2] = Float32(-1.0); w.parent_idx[3] = Float32(2.0)
+        w.link_offset[0 * 3 + 2] = Float32(-0.15); w.link_offset[2 * 3 + 2] = Float32(0.15)
+        for e in range(w.num_envs):
+            w.root_pos[e * 3 + 0] = self.px; w.root_pos[e * 3 + 1] = self.py; w.root_pos[e * 3 + 2] = self.pz
+            w.root_vel[e * 3 + 0] = self.vx; w.root_vel[e * 3 + 1] = self.vy; w.root_vel[e * 3 + 2] = self.vz
+            w.q[e * 4 + 0] = self.q0; w.q[e * 4 + 1] = self.q1; w.q[e * 4 + 2] = self.q2; w.q[e * 4 + 3] = self.q3
+            w.qd[e * 4 + 0] = self.qd0; w.qd[e * 4 + 1] = self.qd1; w.qd[e * 4 + 2] = self.qd2; w.qd[e * 4 + 3] = self.qd3
+        return w^
 
 
 def _collider_sdf_forward(
@@ -2950,6 +3199,44 @@ struct FeatherstoneDiffState(Copyable, Movable):
         for j in range(nd):
             self.parent.append(j - 1)
 
+    @staticmethod
+    def from_gpu_world(world: GpuFeatherstoneBatchedWorld, env: Int = 0) -> Self:
+        """Thin adapter reading a single env slice out of canonical `GpuFeatherstoneBatchedWorld`."""
+        var nd = max(1, world.num_dofs)
+        var s = Self(nd)
+        var e = max(0, min(world.num_envs - 1, env))
+        for j in range(nd):
+            s.parent[j] = Int(world.parent_idx[j])
+            s.link_len[j] = world.link_len[j]
+            s.link_mass[j] = world.link_mass[j]
+            s.kp[j] = world.joint_kp[j]
+            s.kd[j] = world.joint_kd[j]
+            s.q[j] = world.q[e * nd + j]
+            s.qd[j] = world.qd[e * nd + j]
+        return s^
+
+    def to_gpu_world(
+        self,
+        colliders: List[BatchedColliderSpec],
+        num_envs: Int = 1,
+        dt: Float32 = 1.0 / 60.0,
+        substeps: Int = 4,
+        use_free_base: Bool = False,
+    ) -> GpuFeatherstoneBatchedWorld:
+        """Thin adapter promoting `FeatherstoneDiffState` into canonical `GpuFeatherstoneBatchedWorld`."""
+        var w = GpuFeatherstoneBatchedWorld(num_envs, self.num_dofs, colliders, dt, substeps, use_free_base)
+        for j in range(w.num_dofs):
+            w.parent_idx[j] = Float32(self.parent[j])
+            w.link_len[j] = self.link_len[j]
+            w.link_mass[j] = self.link_mass[j]
+            w.joint_kp[j] = self.kp[j]
+            w.joint_kd[j] = self.kd[j]
+        for e in range(w.num_envs):
+            for j in range(w.num_dofs):
+                w.q[e * w.num_dofs + j] = self.q[j]
+                w.qd[e * w.num_dofs + j] = self.qd[j]
+        return w^
+
 
 struct FeatherstoneAdjointResult(Copyable, Movable):
     """Segmented checkpointed adjoint result for an arbitrary-DOF Featherstone + SDF rollout."""
@@ -3197,5 +3484,713 @@ def diff_featherstone_sdf_adjoint_checkpointed(
                 g_q[j] = next_gq[j]
                 g_qd[j] = next_gqd[j]
     return out^
+
+
+# ===========================================================================
+# 4. Checkpointed MAX GPU Reverse-Mode Adjoint Kernel for
+#    `GpuFeatherstoneBatchedWorld` + GPU `d_critic` SHAC (v10)
+# ===========================================================================
+
+comptime FS_SHAC_MAX_DOFS: Int = 16
+comptime FS_SHAC_OBS_DIM: Int = 16
+comptime FS_SHAC_HID_DIM: Int = 16
+comptime FS_SHAC_MAX_CKPTS: Int = 16
+comptime FS_SHAC_MAX_SEG: Int = 8
+comptime FS_SHAC_CRITIC_W1: Int = FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM  # 256
+comptime FS_SHAC_CRITIC_B1: Int = FS_SHAC_HID_DIM                    # 16
+comptime FS_SHAC_CRITIC_W2: Int = FS_SHAC_HID_DIM                    # 16
+comptime FS_SHAC_CRITIC_PARAMS: Int = FS_SHAC_CRITIC_W1 + FS_SHAC_CRITIC_B1 + FS_SHAC_CRITIC_W2 + 1  # 289
+comptime FS_SHAC_MAX_POLICY_PARAMS: Int = (
+    FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM + FS_SHAC_HID_DIM + FS_SHAC_MAX_DOFS * FS_SHAC_HID_DIM + FS_SHAC_MAX_DOFS
+)  # 544
+
+
+@always_inline
+def fs_shac_policy_param_count(num_dofs: Int) -> Int:
+    var nd = max(1, min(FS_SHAC_MAX_DOFS, num_dofs))
+    return FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM + FS_SHAC_HID_DIM + nd * FS_SHAC_HID_DIM + nd
+
+
+@always_inline
+def _fs_batched_col_sdf_smooth_fwd(
+    cols: FP, col_idx: Int, px: Float32, py: Float32, pz: Float32,
+) -> Tuple[Float32, Float32, Float32, Float32, Float32]:
+    """C^1 smooth 3D `(signed_dist, nx, ny, nz, friction)` for GPU-packed `BatchedColliderSpec`."""
+    var b = col_idx * BATCH_COL_STRIDE
+    var kind = Int(cols.unsafe_offset(b + 0).unsafe_load())
+    var cx = cols.unsafe_offset(b + 1).unsafe_load()
+    var cy = cols.unsafe_offset(b + 2).unsafe_load()
+    var cz = cols.unsafe_offset(b + 3).unsafe_load()
+    var hx = cols.unsafe_offset(b + 4).unsafe_load()
+    var hy = cols.unsafe_offset(b + 5).unsafe_load()
+    var hz = cols.unsafe_offset(b + 6).unsafe_load()
+    var fric = cols.unsafe_offset(b + 7).unsafe_load()
+    if kind == BATCH_COL_PLANE:
+        return ((px - cx) * hx + (py - cy) * hy + (pz - cz) * hz, hx, hy, hz, fric)
+    elif kind == BATCH_COL_SPHERE:
+        var rx = px - cx; var ry = py - cy; var rz = pz - cz
+        var dist = sqrt(rx * rx + ry * ry + rz * rz + Float32(1.0e-6))
+        var inv_d = Float32(1.0) / dist
+        return (dist - hx, rx * inv_d, ry * inv_d, rz * inv_d, fric)
+    elif kind == BATCH_COL_BOX:
+        var qx = px - cx; var qy = py - cy; var qz = pz - cz
+        var f0 = qx - hx; var f1 = -qx - hx
+        var f2 = qy - hy; var f3 = -qy - hy
+        var f4 = qz - hz; var f5 = -qz - hz
+        var fm = max(max(max(f0, f1), max(f2, f3)), max(f4, f5))
+        var e0 = exp(_MB_BOX_BETA * (f0 - fm)); var e1 = exp(_MB_BOX_BETA * (f1 - fm))
+        var e2 = exp(_MB_BOX_BETA * (f2 - fm)); var e3 = exp(_MB_BOX_BETA * (f3 - fm))
+        var e4 = exp(_MB_BOX_BETA * (f4 - fm)); var e5 = exp(_MB_BOX_BETA * (f5 - fm))
+        var z_sum = e0 + e1 + e2 + e3 + e4 + e5
+        var inv_z = Float32(1.0) / z_sum
+        var gx = (e0 - e1) * inv_z; var gy = (e2 - e3) * inv_z; var gz = (e4 - e5) * inv_z
+        var inv_gn = Float32(1.0) / sqrt(gx * gx + gy * gy + gz * gz + Float32(1.0e-6))
+        return (fm + log(z_sum) / _MB_BOX_BETA, gx * inv_gn, gy * inv_gn, gz * inv_gn, fric)
+    else:
+        var sx = sin(hy * px); var cx_ = cos(hy * px)
+        var sz = sin(hz * pz); var cz_ = cos(hz * pz)
+        var h_val = cy + hx * sx * cz_
+        var hx_ = hx * hy * cx_ * cz_
+        var hz_ = -hx * hz * sx * sz
+        var inv_gn = Float32(1.0) / sqrt(hx_ * hx_ + Float32(1.0) + hz_ * hz_)
+        return ((py - h_val) * inv_gn, -hx_ * inv_gn, inv_gn, -hz_ * inv_gn, fric)
+
+
+@always_inline
+def _fs_extract_obs_16(
+    ry: Float32, rvx: Float32, rvy: Float32, rvz: Float32,
+    q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    nd: Int,
+    target_vx: Float32,
+) -> StaticTuple[Float32, FS_SHAC_OBS_DIM]:
+    var o = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
+    o[0] = (ry - Float32(0.95)) * Float32(2.0)
+    o[1] = (rvx - target_vx) * Float32(0.5)
+    o[2] = rvy * Float32(0.5)
+    o[3] = rvz * Float32(0.5)
+    for j in range(6):
+        if j < nd:
+            o[4 + j] = q[j]
+            o[10 + j] = qd[j] * Float32(0.2)
+    return o
+
+
+@always_inline
+def _fs_step_3d_smooth_forward(
+    nd: Int,
+    h: Float32,
+    use_free_base: Bool,
+    num_colliders: Int,
+    colliders: FP,
+    parent_idx: FP,
+    link_len: FP,
+    link_mass: FP,
+    joint_axis: FP,
+    link_offset: FP,
+    joint_kp: FP,
+    joint_kd: FP,
+    rx: Float32, ry: Float32, rz: Float32,
+    rvx: Float32, rvy: Float32, rvz: Float32,
+    q_in: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    qd_in: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    act_in: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut rx_o: Float32, mut ry_o: Float32, mut rz_o: Float32,
+    mut rvx_o: Float32, mut rvy_o: Float32, mut rvz_o: Float32,
+    mut q_o: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut qd_o: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+):
+    """Single-source smooth differentiable 3D Featherstone articulated step + 3D SDF contacts."""
+    var g = Float32(9.81)
+    var m_root = Float32(12.0)
+    var jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var cum_ax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var cum_az = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var total_m = m_root
+    var root_fx = Float32(0.0)
+    var root_fy = -m_root * g
+    var root_fz = Float32(0.0)
+
+    for j in range(nd):
+        var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+        var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
+        var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+        total_m += lm
+        var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
+        var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
+        var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
+        var al = sqrt(ax * ax + ay * ay + az * az + Float32(1.0e-8))
+        ax /= al; ay /= al; az /= al
+        var offx = link_offset.unsafe_offset(j * 3 + 0).unsafe_load()
+        var offy = link_offset.unsafe_offset(j * 3 + 1).unsafe_load()
+        var offz = link_offset.unsafe_offset(j * 3 + 2).unsafe_load()
+
+        var px = (epx[par] if (par >= 0 and par < j) else rx) + offx
+        var py = (epy[par] if (par >= 0 and par < j) else ry) + offy
+        var pz = (epz[par] if (par >= 0 and par < j) else rz) + offz
+        jpx[j] = px; jpy[j] = py; jpz[j] = pz
+
+        var ang_x = (cum_ax[par] if (par >= 0 and par < j) else Float32(0.0)) + ax * q_in[j]
+        var ang_z = (cum_az[par] if (par >= 0 and par < j) else Float32(0.0)) + az * q_in[j]
+        cum_ax[j] = ang_x; cum_az[j] = ang_z
+
+        # 3D bone vector from local (0, -ll, 0) rotated by (ang_x around X, ang_z around Z)
+        var sx_a = sin(ang_x); var cx_a = cos(ang_x)
+        var sz_a = sin(ang_z); var cz_a = cos(ang_z)
+        var arm_x = ll * sz_a * cx_a
+        var arm_y = -ll * cz_a * cx_a
+        var arm_z = -ll * sx_a
+        var ex = px + arm_x; var ey = py + arm_y; var ez = pz + arm_z
+        epx[j] = ex; epy[j] = ey; epz[j] = ez
+
+        var kp = joint_kp.unsafe_offset(j).unsafe_load()
+        var kd = joint_kd.unsafe_offset(j).unsafe_load()
+        # Gravity torque about joint axis: (0.5*arm x (0, -lm*g, 0)) . (ax, ay, az)
+        var g_tx = Float32(0.5) * arm_z * lm * g
+        var g_tz = -Float32(0.5) * arm_x * lm * g
+        var tau = kp * (act_in[j] - q_in[j]) - kd * qd_in[j] + ax * g_tx + az * g_tz
+        root_fy += -lm * g
+
+        # Smooth 3D BatchedColliderSpec SDF contacts + Coulomb damping
+        for ci in range(num_colliders):
+            var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, ex, ey, ez)
+            var pen = Float32(0.04) - sdf[0]
+            var sp = _softplus(pen, Float32(45.0))
+            var fn_mag = Float32(220.0) * sp
+            var cfx = sdf[1] * fn_mag; var cfy = sdf[2] * fn_mag; var cfz = sdf[3] * fn_mag
+            # Contact moment arm x cf projected onto joint axis (ax, ay, az)
+            var ctx = arm_y * cfz - arm_z * cfy
+            var cty = arm_z * cfx - arm_x * cfz
+            var ctz = arm_x * cfy - arm_y * cfx
+            tau += ax * ctx + ay * cty + az * ctz - sdf[4] * Float32(8.0) * qd_in[j] * sp
+            root_fx += cfx; root_fy += cfy; root_fz += cfz
+
+        var eff_I = max(Float32(1.0e-3), lm * ll * ll * Float32(0.333333) + Float32(0.05) * lm * ll * ll)
+        var qdd = _clamp(tau / eff_I, Float32(-120.0), Float32(120.0))
+        var n_qd = _clamp(qd_in[j] + qdd * h, Float32(-25.0), Float32(25.0))
+        var n_q = _clamp(q_in[j] + n_qd * h, Float32(-3.14), Float32(3.14))
+        qd_o[j] = n_qd
+        q_o[j] = n_q
+
+    if use_free_base:
+        for ci in range(num_colliders):
+            var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, rx, ry, rz)
+            var pen = Float32(0.16) - sdf[0]
+            var sp = _softplus(pen, Float32(40.0))
+            var fn_mag = Float32(420.0) * sp
+            root_fx += sdf[1] * fn_mag - sdf[4] * Float32(10.0) * rvx * sp
+            root_fy += sdf[2] * fn_mag - Float32(18.0) * rvy * sp
+            root_fz += sdf[3] * fn_mag - sdf[4] * Float32(10.0) * rvz * sp
+        var inv_m = Float32(1.0) / max(Float32(1.0), total_m)
+        rvx_o = _clamp(rvx + root_fx * inv_m * h, Float32(-30.0), Float32(30.0))
+        rvy_o = _clamp(rvy + root_fy * inv_m * h, Float32(-30.0), Float32(30.0))
+        rvz_o = _clamp(rvz + root_fz * inv_m * h, Float32(-30.0), Float32(30.0))
+        rx_o = rx + rvx_o * h
+        ry_o = ry + rvy_o * h
+        rz_o = rz + rvz_o * h
+    else:
+        rx_o = rx; ry_o = ry; rz_o = rz
+        rvx_o = rvx; rvy_o = rvy; rvz_o = rvz
+
+
+def _featherstone_shac_rollout_adjoint_gpu_kernel(
+    theta: FP,            # [n_params] policy MLP weights
+    d_critic: FP,         # [FS_SHAC_CRITIC_PARAMS] learned GPU terminal value critic
+    colliders: FP,        # [num_colliders * BATCH_COL_STRIDE]
+    parent_idx: FP,       # [num_dofs]
+    link_len: FP,         # [num_dofs]
+    link_mass: FP,        # [num_dofs]
+    joint_axis: FP,       # [num_dofs * 3]
+    link_offset: FP,      # [num_dofs * 3]
+    joint_kp: FP,         # [num_dofs]
+    joint_kd: FP,         # [num_dofs]
+    init_root_pos: FP,    # [n_envs * 3]
+    init_root_vel: FP,    # [n_envs * 3]
+    init_q: FP,           # [n_envs * num_dofs]
+    init_qd: FP,          # [n_envs * num_dofs]
+    target_q: FP,         # [num_dofs]
+    env_loss: FP,         # [n_envs]
+    env_grad: FP,         # [n_envs * n_params]
+    term_obs_out: FP,     # [n_envs * FS_SHAC_OBS_DIM]
+    n_envs: Int32,
+    num_dofs: Int32,
+    horizon: Int32,
+    checkpoint_stride: Int32,
+    h: Float32,
+    use_free_base_i: Int32,
+    num_colliders_i: Int32,
+    target_vx: Float32,
+    critic_weight: Float32,
+):
+    """Checkpointed MAX GPU reverse-mode adjoint kernel for `GpuFeatherstoneBatchedWorld`.
+
+    Stores only `ceil(H / K)` segment checkpoints per thread, replays each `<= K`-step segment in
+    reverse, differentiates through smooth 3D Featherstone dynamics + analytic 3D `BatchedColliderSpec`
+    SDF contacts + learned GPU `d_critic` terminal bootstrapping, and writes per-env policy gradients.
+    """
+    var env = Int(global_idx.x)
+    if env >= Int(n_envs):
+        return
+    var nd = max(1, min(FS_SHAC_MAX_DOFS, Int(num_dofs)))
+    var K = max(1, min(FS_SHAC_MAX_SEG, Int(checkpoint_stride)))
+    var H = max(1, min(FS_SHAC_MAX_CKPTS * K, Int(horizon)))
+    var use_fb = use_free_base_i != 0
+    var ncols = Int(num_colliders_i)
+    var inv_h = Float32(1.0) / Float32(H)
+    var n_params = fs_shac_policy_param_count(nd)
+    var off_b1 = FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM
+    var off_w2 = off_b1 + FS_SHAC_HID_DIM
+    var off_b2 = off_w2 + nd * FS_SHAC_HID_DIM
+
+    # Load initial state from `GpuFeatherstoneBatchedWorld` device buffers
+    var r3 = env * 3
+    var rx = init_root_pos.unsafe_offset(r3 + 0).unsafe_load()
+    var ry = init_root_pos.unsafe_offset(r3 + 1).unsafe_load()
+    var rz = init_root_pos.unsafe_offset(r3 + 2).unsafe_load()
+    var rvx = init_root_vel.unsafe_offset(r3 + 0).unsafe_load()
+    var rvy = init_root_vel.unsafe_offset(r3 + 1).unsafe_load()
+    var rvz = init_root_vel.unsafe_offset(r3 + 2).unsafe_load()
+    var q_cur = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var qd_cur = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var qb = env * Int(num_dofs)
+    for j in range(nd):
+        q_cur[j] = init_q.unsafe_offset(qb + j).unsafe_load()
+        qd_cur[j] = init_qd.unsafe_offset(qb + j).unsafe_load()
+
+    # Segment checkpoints (only 1 per K steps)
+    var ck_rx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_ry = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rvx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rvy = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rvz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_q = stack_allocation[FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS, Float32]()
+    var ck_qd = stack_allocation[FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS, Float32]()
+
+    var total_loss = Float32(0.0)
+    var num_segs = 0
+
+    # Pass 1: Forward checkpointed rollout
+    for t in range(H):
+        if t % K == 0 and num_segs < FS_SHAC_MAX_CKPTS:
+            ck_rx[num_segs] = rx; ck_ry[num_segs] = ry; ck_rz[num_segs] = rz
+            ck_rvx[num_segs] = rvx; ck_rvy[num_segs] = rvy; ck_rvz[num_segs] = rvz
+            for j in range(nd):
+                ck_q.unsafe_offset(num_segs * FS_SHAC_MAX_DOFS + j).unsafe_store(q_cur[j])
+                ck_qd.unsafe_offset(num_segs * FS_SHAC_MAX_DOFS + j).unsafe_store(qd_cur[j])
+            num_segs += 1
+
+        var obs = _fs_extract_obs_16(ry, rvx, rvy, rvz, q_cur, qd_cur, nd, target_vx)
+        var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
+        for j in range(FS_SHAC_HID_DIM):
+            var acc = theta.unsafe_offset(off_b1 + j).unsafe_load()
+            for i in range(FS_SHAC_OBS_DIM):
+                acc += theta.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load() * obs[i]
+            hid[j] = tanh(acc)
+        var act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+        var act_pen = Float32(0.0)
+        for a in range(nd):
+            var z = theta.unsafe_offset(off_b2 + a).unsafe_load()
+            for j in range(FS_SHAC_HID_DIM):
+                z += theta.unsafe_offset(off_w2 + a * FS_SHAC_HID_DIM + j).unsafe_load() * hid[j]
+            var av = Float32(1.8) * tanh(z)
+            act[a] = av
+            act_pen += av * av
+
+        var rx_n = rx; var ry_n = ry; var rz_n = rz
+        var rvx_n = rvx; var rvy_n = rvy; var rvz_n = rvz
+        var q_n = q_cur; var qd_n = qd_cur
+        _fs_step_3d_smooth_forward(
+            nd, h, use_fb, ncols,
+            colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
+            rx, ry, rz, rvx, rvy, rvz, q_cur, qd_cur, act,
+            rx_n, ry_n, rz_n, rvx_n, rvy_n, rvz_n, q_n, qd_n,
+        )
+        rx = rx_n; ry = ry_n; rz = rz_n
+        rvx = rvx_n; rvy = rvy_n; rvz = rvz_n
+        q_cur = q_n; qd_cur = qd_n
+
+        var step_c = Float32(0.01) * act_pen
+        for j in range(nd):
+            var eq = q_cur[j] - target_q.unsafe_offset(j).unsafe_load()
+            step_c += eq * eq
+        if use_fb:
+            var evx = rvx - target_vx
+            var ery = ry - Float32(0.95)
+            step_c += Float32(0.5) * evx * evx + ery * ery
+        total_loss += step_c * inv_h
+
+    # Terminal value bootstrap via learned GPU `d_critic` V_phi(term_obs)
+    var term_obs = _fs_extract_obs_16(ry, rvx, rvy, rvz, q_cur, qd_cur, nd, target_vx)
+    var tob = env * FS_SHAC_OBS_DIM
+    for i in range(FS_SHAC_OBS_DIM):
+        term_obs_out.unsafe_offset(tob + i).unsafe_store(term_obs[i])
+
+    var cw = _clamp(critic_weight, Float32(0.0), Float32(0.6))
+    var qw = Float32(1.0) - cw
+    var c_hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
+    var c_off_w2 = FS_SHAC_CRITIC_W1 + FS_SHAC_CRITIC_B1
+    var c_off_b2 = c_off_w2 + FS_SHAC_CRITIC_W2
+    var c_val = d_critic.unsafe_offset(c_off_b2).unsafe_load()
+    for j in range(FS_SHAC_HID_DIM):
+        var acc = d_critic.unsafe_offset(FS_SHAC_CRITIC_W1 + j).unsafe_load()
+        for i in range(FS_SHAC_OBS_DIM):
+            acc += d_critic.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load() * term_obs[i]
+        var hv = tanh(acc)
+        c_hid[j] = hv
+        c_val += d_critic.unsafe_offset(c_off_w2 + j).unsafe_load() * hv
+
+    var term_quad = Float32(0.0)
+    for j in range(nd):
+        var eq = q_cur[j] - target_q.unsafe_offset(j).unsafe_load()
+        term_quad += Float32(0.5) * eq * eq
+    if use_fb:
+        var evx = rvx - target_vx
+        var ery = ry - Float32(0.95)
+        term_quad += Float32(0.25) * evx * evx + Float32(0.5) * ery * ery
+    total_loss += qw * term_quad + cw * max(Float32(0.0), c_val)
+    env_loss.unsafe_offset(env).unsafe_store(total_loss)
+
+    # Pass 2: Seed terminal adjoint from terminal task cost + learned `d_critic` gradient
+    var g_rx = Float32(0.0); var g_ry = Float32(0.0); var g_rz = Float32(0.0)
+    var g_rvx = Float32(0.0); var g_rvy = Float32(0.0); var g_rvz = Float32(0.0)
+    var g_q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_qd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for j in range(nd):
+        g_q[j] = qw * (q_cur[j] - target_q.unsafe_offset(j).unsafe_load())
+    if use_fb:
+        g_rvx = qw * Float32(0.5) * (rvx - target_vx)
+        g_ry = qw * (ry - Float32(0.95))
+    if cw > Float32(0.0) and c_val > Float32(0.0):
+        var g_cobs = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
+        for j in range(FS_SHAC_HID_DIM):
+            var w2j = d_critic.unsafe_offset(c_off_w2 + j).unsafe_load()
+            var g_pre = cw * w2j * (Float32(1.0) - c_hid[j] * c_hid[j])
+            for i in range(FS_SHAC_OBS_DIM):
+                g_cobs[i] += g_pre * d_critic.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load()
+        g_ry += g_cobs[0] * Float32(2.0)
+        g_rvx += g_cobs[1] * Float32(0.5)
+        g_rvy += g_cobs[2] * Float32(0.5)
+        g_rvz += g_cobs[3] * Float32(0.5)
+        for j in range(6):
+            if j < nd:
+                g_q[j] += g_cobs[4 + j]
+                g_qd[j] += g_cobs[10 + j] * Float32(0.2)
+
+    # Pass 3: Segment-by-segment reverse replay & exact VJP accumulation into `g_theta`
+    var g_theta = stack_allocation[FS_SHAC_MAX_POLICY_PARAMS, Float32]()
+    for p_i in range(n_params):
+        g_theta.unsafe_offset(p_i).unsafe_store(Float32(0.0))
+    var seg_rx = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_ry = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rz = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rvx = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rvy = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rvz = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_q = StaticTuple[Float32, (FS_SHAC_MAX_SEG + 1) * FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var seg_qd = StaticTuple[Float32, (FS_SHAC_MAX_SEG + 1) * FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var seg_act = StaticTuple[Float32, FS_SHAC_MAX_SEG * FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var seg_hid = StaticTuple[Float32, FS_SHAC_MAX_SEG * FS_SHAC_HID_DIM](fill=Float32(0.0))
+
+    var g_const = Float32(9.81)
+    for seg_rev in range(num_segs):
+        var seg = num_segs - 1 - seg_rev
+        var t0 = seg * K
+        var t1 = min(H, t0 + K)
+        var slen = t1 - t0
+        # Replay segment forward from checkpoint `seg`
+        seg_rx[0] = ck_rx[seg]; seg_ry[0] = ck_ry[seg]; seg_rz[0] = ck_rz[seg]
+        seg_rvx[0] = ck_rvx[seg]; seg_rvy[0] = ck_rvy[seg]; seg_rvz[0] = ck_rvz[seg]
+        for j in range(nd):
+            seg_q[j] = ck_q.unsafe_offset(seg * FS_SHAC_MAX_DOFS + j).unsafe_load()
+            seg_qd[j] = ck_qd.unsafe_offset(seg * FS_SHAC_MAX_DOFS + j).unsafe_load()
+
+        for k in range(slen):
+            var qk = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var qdk = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            for j in range(nd):
+                qk[j] = seg_q[k * FS_SHAC_MAX_DOFS + j]
+                qdk[j] = seg_qd[k * FS_SHAC_MAX_DOFS + j]
+            var obs = _fs_extract_obs_16(seg_ry[k], seg_rvx[k], seg_rvy[k], seg_rvz[k], qk, qdk, nd, target_vx)
+            var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
+            for j in range(FS_SHAC_HID_DIM):
+                var acc = theta.unsafe_offset(off_b1 + j).unsafe_load()
+                for i in range(FS_SHAC_OBS_DIM):
+                    acc += theta.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load() * obs[i]
+                var hv = tanh(acc)
+                hid[j] = hv
+                seg_hid[k * FS_SHAC_HID_DIM + j] = hv
+            var act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            for a in range(nd):
+                var z = theta.unsafe_offset(off_b2 + a).unsafe_load()
+                for j in range(FS_SHAC_HID_DIM):
+                    z += theta.unsafe_offset(off_w2 + a * FS_SHAC_HID_DIM + j).unsafe_load() * hid[j]
+                var av = Float32(1.8) * tanh(z)
+                act[a] = av
+                seg_act[k * FS_SHAC_MAX_DOFS + a] = av
+            var rx_n = Float32(0.0); var ry_n = Float32(0.0); var rz_n = Float32(0.0)
+            var rvx_n = Float32(0.0); var rvy_n = Float32(0.0); var rvz_n = Float32(0.0)
+            var q_n = qk; var qd_n = qdk
+            _fs_step_3d_smooth_forward(
+                nd, h, use_fb, ncols,
+                colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
+                seg_rx[k], seg_ry[k], seg_rz[k], seg_rvx[k], seg_rvy[k], seg_rvz[k], qk, qdk, act,
+                rx_n, ry_n, rz_n, rvx_n, rvy_n, rvz_n, q_n, qd_n,
+            )
+            seg_rx[k + 1] = rx_n; seg_ry[k + 1] = ry_n; seg_rz[k + 1] = rz_n
+            seg_rvx[k + 1] = rvx_n; seg_rvy[k + 1] = rvy_n; seg_rvz[k + 1] = rvz_n
+            for j in range(nd):
+                seg_q[(k + 1) * FS_SHAC_MAX_DOFS + j] = q_n[j]
+                seg_qd[(k + 1) * FS_SHAC_MAX_DOFS + j] = qd_n[j]
+
+        # Reverse pass through segment steps
+        for k_rev in range(slen):
+            var k = slen - 1 - k_rev
+            var st_rx = seg_rx[k]; var st_ry = seg_ry[k]; var st_rz = seg_rz[k]
+            var st_rvx = seg_rvx[k]; var st_rvy = seg_rvy[k]; var st_rvz = seg_rvz[k]
+            var st_q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var st_qd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var st_act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            for j in range(nd):
+                st_q[j] = seg_q[k * FS_SHAC_MAX_DOFS + j]
+                st_qd[j] = seg_qd[k * FS_SHAC_MAX_DOFS + j]
+                st_act[j] = seg_act[k * FS_SHAC_MAX_DOFS + j]
+                # Running task cost gradient w.r.t. s_{t+1}
+                g_q[j] += Float32(2.0) * (seg_q[(k + 1) * FS_SHAC_MAX_DOFS + j] - target_q.unsafe_offset(j).unsafe_load()) * inv_h
+            if use_fb:
+                g_rvx += (seg_rvx[k + 1] - target_vx) * inv_h
+                g_ry += Float32(2.0) * (seg_ry[k + 1] - Float32(0.95)) * inv_h
+
+            # Recompute forward 3D FK for exact reverse-mode VJP
+            var jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var cum_ax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var cum_az = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var total_m = Float32(12.0)
+            for j in range(nd):
+                var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+                var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
+                var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+                total_m += lm
+                var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
+                var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
+                var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
+                var al = sqrt(ax * ax + ay * ay + az * az + Float32(1.0e-8))
+                ax /= al; ay /= al; az /= al
+                var px = (epx[par] if (par >= 0 and par < j) else st_rx) + link_offset.unsafe_offset(j * 3 + 0).unsafe_load()
+                var py = (epy[par] if (par >= 0 and par < j) else st_ry) + link_offset.unsafe_offset(j * 3 + 1).unsafe_load()
+                var pz = (epz[par] if (par >= 0 and par < j) else st_rz) + link_offset.unsafe_offset(j * 3 + 2).unsafe_load()
+                jpx[j] = px; jpy[j] = py; jpz[j] = pz
+                var ang_x = (cum_ax[par] if (par >= 0 and par < j) else Float32(0.0)) + ax * st_q[j]
+                var ang_z = (cum_az[par] if (par >= 0 and par < j) else Float32(0.0)) + az * st_q[j]
+                cum_ax[j] = ang_x; cum_az[j] = ang_z
+                var sx_a = sin(ang_x); var cx_a = cos(ang_x)
+                var sz_a = sin(ang_z); var cz_a = cos(ang_z)
+                epx[j] = px + ll * sz_a * cx_a
+                epy[j] = py - ll * cz_a * cx_a
+                epz[j] = pz - ll * sx_a
+
+            # Reverse free-base integration
+            var inv_m = Float32(1.0) / max(Float32(1.0), total_m)
+            var g_rfx = Float32(0.0); var g_rfy = Float32(0.0); var g_rfz = Float32(0.0)
+            var next_grx = g_rx; var next_gry = g_ry; var next_grz = g_rz
+            var next_grvx = g_rvx; var next_grvy = g_rvy; var next_grvz = g_rvz
+            if use_fb:
+                var g_rvxn = g_rvx + g_rx * h
+                var g_rvyn = g_rvy + g_ry * h
+                var g_rvzn = g_rvz + g_rz * h
+                g_rfx = g_rvxn * inv_m * h
+                g_rfy = g_rvyn * inv_m * h
+                g_rfz = g_rvzn * inv_m * h
+                next_grvx = g_rvxn; next_grvy = g_rvyn; next_grvz = g_rvzn
+                for ci in range(ncols):
+                    var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, st_rx, st_ry, st_rz)
+                    var pen = Float32(0.16) - sdf[0]
+                    var sp = _softplus(pen, Float32(40.0))
+                    var dsp = _dsoftplus(pen, Float32(40.0))
+                    var g_sp = (
+                        g_rfx * (Float32(420.0) * sdf[1] - sdf[4] * Float32(10.0) * st_rvx)
+                        + g_rfy * (Float32(420.0) * sdf[2] - Float32(18.0) * st_rvy)
+                        + g_rfz * (Float32(420.0) * sdf[3] - sdf[4] * Float32(10.0) * st_rvz)
+                    )
+                    var g_pen = g_sp * dsp
+                    next_grx -= g_pen * sdf[1]
+                    next_gry -= g_pen * sdf[2]
+                    next_grz -= g_pen * sdf[3]
+                    next_grvx -= g_rfx * sdf[4] * Float32(10.0) * sp
+                    next_grvy -= g_rfy * Float32(18.0) * sp
+                    next_grvz -= g_rfz * sdf[4] * Float32(10.0) * sp
+
+            # Reverse 3D kinematic tree + SDF contact adjoint (`j = nd-1 .. 0`)
+            var g_epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var g_epy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var g_epz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var g_cax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var g_caz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var next_gq = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var next_gqd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var g_act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+
+            for rev_j in range(nd):
+                var j = nd - 1 - rev_j
+                var par = Int(parent_idx.unsafe_offset(j).unsafe_load())
+                var ll = max(Float32(0.05), link_len.unsafe_offset(j).unsafe_load())
+                var lm = max(Float32(0.05), link_mass.unsafe_offset(j).unsafe_load())
+                var kp = joint_kp.unsafe_offset(j).unsafe_load()
+                var kd = joint_kd.unsafe_offset(j).unsafe_load()
+                var ax = joint_axis.unsafe_offset(j * 3 + 0).unsafe_load()
+                var ay = joint_axis.unsafe_offset(j * 3 + 1).unsafe_load()
+                var az = joint_axis.unsafe_offset(j * 3 + 2).unsafe_load()
+                var al = sqrt(ax * ax + ay * ay + az * az + Float32(1.0e-8))
+                ax /= al; ay /= al; az /= al
+                var eff_I = max(Float32(1.0e-3), lm * ll * ll * Float32(0.333333) + Float32(0.05) * lm * ll * ll)
+                var g_nq = g_q[j]
+                var g_nqd = g_qd[j] + g_nq * h
+                var g_tau = (g_nqd * h) / eff_I
+                g_act[j] = g_tau * kp + Float32(0.02) * st_act[j] * inv_h
+
+                var arm_x = epx[j] - jpx[j]; var arm_y = epy[j] - jpy[j]; var arm_z = epz[j] - jpz[j]
+                var g_armx = Float32(0.0); var g_army = Float32(0.0); var g_armz = Float32(0.0)
+                var g_ex = g_epx[j]; var g_ey = g_epy[j]; var g_ez = g_epz[j]
+                var g_qdj_c = Float32(0.0)
+
+                # Gravity torque adjoint w.r.t. arm
+                g_armz += g_tau * ax * Float32(0.5) * lm * g_const
+                g_armx += -g_tau * az * Float32(0.5) * lm * g_const
+
+                # Analytic 3D SDF contact & Coulomb damping adjoint
+                for ci in range(ncols):
+                    var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, epx[j], epy[j], epz[j])
+                    var nx = sdf[1]; var ny = sdf[2]; var nz = sdf[3]; var fric = sdf[4]
+                    var pen = Float32(0.04) - sdf[0]
+                    var sp = _softplus(pen, Float32(45.0))
+                    var dsp = _dsoftplus(pen, Float32(45.0))
+                    var fn_mag = Float32(220.0) * sp
+                    var cfx = nx * fn_mag; var cfy = ny * fn_mag; var cfz = nz * fn_mag
+                    # tau += ax*(arm_y*cfz - arm_z*cfy) + ay*(arm_z*cfx - arm_x*cfz) + az*(arm_x*cfy - arm_y*cfx) - fric*8*qd*sp
+                    var g_cfx = g_rfx + g_tau * (ay * arm_z - az * arm_y)
+                    var g_cfy = g_rfy + g_tau * (az * arm_x - ax * arm_z)
+                    var g_cfz = g_rfz + g_tau * (ax * arm_y - ay * arm_x)
+                    g_armx += g_tau * (az * cfy - ay * cfz)
+                    g_army += g_tau * (ax * cfz - az * cfx)
+                    g_armz += g_tau * (ay * cfx - ax * cfy)
+                    var g_fn = g_cfx * nx + g_cfy * ny + g_cfz * nz
+                    var g_sp = g_fn * Float32(220.0) - g_tau * fric * Float32(8.0) * st_qd[j]
+                    g_qdj_c -= g_tau * fric * Float32(8.0) * sp
+                    var g_pen = g_sp * dsp
+                    g_ex -= g_pen * nx
+                    g_ey -= g_pen * ny
+                    g_ez -= g_pen * nz
+
+                g_armx += g_ex; g_army += g_ey; g_armz += g_ez
+                var ang_x = cum_ax[j]; var ang_z = cum_az[j]
+                var sx_a = sin(ang_x); var cx_a = cos(ang_x)
+                var sz_a = sin(ang_z); var cz_a = cos(ang_z)
+                var g_angx = (
+                    g_cax[j]
+                    + g_armx * (-ll * sz_a * sx_a)
+                    + g_army * (ll * cz_a * sx_a)
+                    + g_armz * (-ll * cx_a)
+                )
+                var g_angz = (
+                    g_caz[j]
+                    + g_armx * (ll * cz_a * cx_a)
+                    + g_army * (ll * sz_a * cx_a)
+                )
+                next_gq[j] = g_nq - g_tau * kp + ax * g_angx + az * g_angz
+                next_gqd[j] = g_nqd - g_tau * kd + g_qdj_c
+                if par >= 0 and par < j:
+                    g_epx[par] += g_ex; g_epy[par] += g_ey; g_epz[par] += g_ez
+                    g_cax[par] += g_angx; g_caz[par] += g_angz
+                else:
+                    next_grx += g_ex; next_gry += g_ey; next_grz += g_ez
+
+            # Backprop through policy MLP `act = 1.8 * tanh(W2 * hid + b2)`
+            var obs = _fs_extract_obs_16(st_ry, st_rvx, st_rvy, st_rvz, st_q, st_qd, nd, target_vx)
+            var g_obs = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
+            var g_hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
+            for a in range(nd):
+                var ta = st_act[a] / Float32(1.8)
+                var gz = g_act[a] * Float32(1.8) * (Float32(1.0) - ta * ta)
+                var pb2 = g_theta.unsafe_offset(off_b2 + a)
+                pb2.unsafe_store(pb2.unsafe_load() + gz)
+                for j in range(FS_SHAC_HID_DIM):
+                    var hv = seg_hid[k * FS_SHAC_HID_DIM + j]
+                    var pw2 = g_theta.unsafe_offset(off_w2 + a * FS_SHAC_HID_DIM + j)
+                    pw2.unsafe_store(pw2.unsafe_load() + gz * hv)
+                    g_hid[j] += gz * theta.unsafe_offset(off_w2 + a * FS_SHAC_HID_DIM + j).unsafe_load()
+            for j in range(FS_SHAC_HID_DIM):
+                var hv = seg_hid[k * FS_SHAC_HID_DIM + j]
+                var g_pre = g_hid[j] * (Float32(1.0) - hv * hv)
+                var pb1 = g_theta.unsafe_offset(off_b1 + j)
+                pb1.unsafe_store(pb1.unsafe_load() + g_pre)
+                for i in range(FS_SHAC_OBS_DIM):
+                    var pw1 = g_theta.unsafe_offset(j * FS_SHAC_OBS_DIM + i)
+                    pw1.unsafe_store(pw1.unsafe_load() + g_pre * obs[i])
+                    g_obs[i] += g_pre * theta.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load()
+
+            next_gry += g_obs[0] * Float32(2.0)
+            next_grvx += g_obs[1] * Float32(0.5)
+            next_grvy += g_obs[2] * Float32(0.5)
+            next_grvz += g_obs[3] * Float32(0.5)
+            for j in range(6):
+                if j < nd:
+                    next_gq[j] += g_obs[4 + j]
+                    next_gqd[j] += g_obs[10 + j] * Float32(0.2)
+
+            g_rx = next_grx; g_ry = next_gry; g_rz = next_grz
+            g_rvx = next_grvx; g_rvy = next_grvy; g_rvz = next_grvz
+            g_q = next_gq; g_qd = next_gqd
+
+    var gb = env * n_params
+    for k in range(n_params):
+        env_grad.unsafe_offset(gb + k).unsafe_store(g_theta.unsafe_offset(k).unsafe_load())
+
+
+def _featherstone_shac_critic_fit_gpu_kernel(
+    d_critic: FP,      # [FS_SHAC_CRITIC_PARAMS]
+    term_obs: FP,      # [n_envs * FS_SHAC_OBS_DIM]
+    env_loss: FP,      # [n_envs]
+    critic_grad: FP,   # [n_envs * FS_SHAC_CRITIC_PARAMS]
+    critic_loss: FP,   # [n_envs]
+    n_envs: Int32,
+):
+    """GPU-resident `d_critic` MSE forward + backward for `GpuFeatherstoneBatchedWorld` SHAC."""
+    var env = Int(global_idx.x)
+    if env >= Int(n_envs):
+        return
+    var ob = env * FS_SHAC_OBS_DIM
+    var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
+    for j in range(FS_SHAC_HID_DIM):
+        var acc = d_critic.unsafe_offset(FS_SHAC_CRITIC_W1 + j).unsafe_load()
+        for i in range(FS_SHAC_OBS_DIM):
+            acc += d_critic.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load() * term_obs.unsafe_offset(ob + i).unsafe_load()
+        hid[j] = tanh(acc)
+    var off_w2 = FS_SHAC_CRITIC_W1 + FS_SHAC_CRITIC_B1
+    var off_b2 = off_w2 + FS_SHAC_CRITIC_W2
+    var val = d_critic.unsafe_offset(off_b2).unsafe_load()
+    for j in range(FS_SHAC_HID_DIM):
+        val += d_critic.unsafe_offset(off_w2 + j).unsafe_load() * hid[j]
+    var err = val - env_loss.unsafe_offset(env).unsafe_load()
+    critic_loss.unsafe_offset(env).unsafe_store(Float32(0.5) * err * err)
+    var gb = env * FS_SHAC_CRITIC_PARAMS
+    critic_grad.unsafe_offset(gb + off_b2).unsafe_store(err)
+    for j in range(FS_SHAC_HID_DIM):
+        critic_grad.unsafe_offset(gb + off_w2 + j).unsafe_store(err * hid[j])
+        var g_pre = err * d_critic.unsafe_offset(off_w2 + j).unsafe_load() * (Float32(1.0) - hid[j] * hid[j])
+        critic_grad.unsafe_offset(gb + FS_SHAC_CRITIC_W1 + j).unsafe_store(g_pre)
+        for i in range(FS_SHAC_OBS_DIM):
+            critic_grad.unsafe_offset(gb + j * FS_SHAC_OBS_DIM + i).unsafe_store(
+                g_pre * term_obs.unsafe_offset(ob + i).unsafe_load()
+            )
 
 

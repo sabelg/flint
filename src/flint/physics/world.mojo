@@ -709,6 +709,8 @@ struct RigidBody(Copyable, Movable):
     var wind_area_over_mass: Float32
     var force_accum: Vec3
     var torque_accum: Vec3
+    var ragdoll_slot: Int
+    var ragdoll_limb: Int
 
     def __init__(out self, id: Int = 1):
         self.id = id
@@ -746,6 +748,8 @@ struct RigidBody(Copyable, Movable):
         self.wind_area_over_mass = 0.0
         self.force_accum = Vec3()
         self.torque_accum = Vec3()
+        self.ragdoll_slot = -1
+        self.ragdoll_limb = -1
 
     def set_motion_mode(mut self, mode: UInt8, dynamic_mass: Float32 = -1.0):
         self.motion_mode = mode
@@ -1235,6 +1239,8 @@ struct _HostedRagdoll(Copyable, Movable):
     var joint_indices: List[Int]
     var axis_align_quats: List[Quat]
     var filter_group: Int
+    var self_pair_n: Int
+    var self_pair_bits: List[UInt64]
 
     def __init__(out self, var rag: ArticulatedRagdoll, filter_group: Int = -10000):
         self.rag = rag^
@@ -1243,6 +1249,51 @@ struct _HostedRagdoll(Copyable, Movable):
         self.joint_indices = List[Int]()
         self.axis_align_quats = List[Quat]()
         self.filter_group = filter_group
+        self.self_pair_n = 0
+        self.self_pair_bits = List[UInt64]()
+
+    def rebuild_self_pair_bitset(mut self):
+        """Builds an explicit per-ragdoll symmetric pair bitset (unlimited limb count,
+        zero `i % 16` aliasing and zero global CollisionFilter category pollution)."""
+        var n = len(self.rag.limbs)
+        self.self_pair_n = n
+        var n_words = (n * n + 63) // 64
+        self.self_pair_bits = List[UInt64](length=max(1, n_words), fill=UInt64(0))
+        if not self.rag.enable_self_collision or n < 2:
+            return
+        var n_masks = len(self.rag.self_collision_masks)
+        for a in range(n):
+            var pa = self.rag.limbs[a].parent_limb
+            for b in range(a + 1, n):
+                var pb = self.rag.limbs[b].parent_limb
+                # Never self-collide directly parent-child connected limbs
+                if pa == b or pb == a:
+                    continue
+                var allow: Bool
+                if a < n_masks and b < 32:
+                    allow = (self.rag.self_collision_masks[a] & (UInt32(1) << UInt32(b))) != 0
+                elif b < n_masks and a < 32:
+                    allow = (self.rag.self_collision_masks[b] & (UInt32(1) << UInt32(a))) != 0
+                else:
+                    # For limbs >= 32 (beyond 32-bit mask), exclude immediate siblings as well
+                    allow = not (pa >= 0 and pa == pb)
+                if allow:
+                    var bit_ab = a * n + b
+                    var bit_ba = b * n + a
+                    self.self_pair_bits[bit_ab >> 6] |= UInt64(1) << UInt64(bit_ab & 63)
+                    self.self_pair_bits[bit_ba >> 6] |= UInt64(1) << UInt64(bit_ba & 63)
+
+    @always_inline
+    def allows_self_pair(self, la: Int, lb: Int) -> Bool:
+        if not self.rag.enable_self_collision or la == lb:
+            return False
+        if la < 0 or lb < 0 or la >= self.self_pair_n or lb >= self.self_pair_n:
+            return False
+        var idx = la * self.self_pair_n + lb
+        var word = idx >> 6
+        if word < 0 or word >= len(self.self_pair_bits):
+            return False
+        return (self.self_pair_bits[word] & (UInt64(1) << UInt64(idx & 63))) != 0
 
 
 struct _XpbdSubstepCtx(Movable):
@@ -3298,6 +3349,17 @@ struct PhysicsWorld(Resource, Movable):
     # F13: Two-Way ArticulatedRagdoll Hosting
     # =========================================================================
 
+    @always_inline
+    def _ragdoll_pair_allowed(self, row_a: Int, row_b: Int) -> Bool:
+        var ra = self.bodies[row_a].ragdoll_slot
+        if ra < 0 or ra != self.bodies[row_b].ragdoll_slot:
+            return True
+        if ra >= len(self.ragdolls):
+            return True
+        return self.ragdolls[ra].allows_self_pair(
+            self.bodies[row_a].ragdoll_limb, self.bodies[row_b].ragdoll_limb
+        )
+
     def _sync_ragdoll_joint_params(mut self, r_slot: Int):
         ref hr = self.ragdolls[r_slot]
         var n = len(hr.rag.limbs)
@@ -3313,16 +3375,18 @@ struct PhysicsWorld(Resource, Movable):
             ref st_p = hr.rag.states[p]
             var q_ax = hr.axis_align_quats[i]
             ref j6 = self.six_dof_joints[ji]
+            var lm = hr.rag.limb_motor[i] if i < len(hr.rag.limb_motor) else Float32(1.0)
+            var eff_motor = hr.rag.motor_scale * max(Float32(0.0), lm)
             var i_eff = Float32(1.0) / max(Float32(1.0e-5), st_i.inv_inertia_trans + st_p.inv_inertia_trans)
-            var kp = def_i.active_stiffness * hr.rag.motor_scale
-            var kd = def_i.active_damping * hr.rag.motor_scale
+            var kp = def_i.active_stiffness * eff_motor
+            var kd = def_i.active_damping * eff_motor
             var omega = sqrt(max(Float32(0.0), kp / i_eff))
             var hz = omega / (Float32(2.0) * PI)
             var zeta = kd / (Float32(2.0) * max(Float32(1.0e-4), i_eff * omega)) if omega > Float32(1.0e-4) else Float32(1.0)
-            j6.enable_angular_drive = (not hr.rag.is_limp) and (hr.rag.motor_scale > Float32(1.0e-5)) and (hz > Float32(1.0e-5))
+            j6.enable_angular_drive = (not hr.rag.is_limp) and (eff_motor > Float32(1.0e-5)) and (hz > Float32(1.0e-5))
             j6.angular_hertz = hz
             j6.angular_damping = max(Float32(0.1), min(Float32(4.0), zeta))
-            j6.max_angular_torque = def_i.max_torque * hr.rag.motor_scale
+            j6.max_angular_torque = def_i.max_torque * eff_motor
             j6.angular_target = ((def_i.rest_local_rot * q_ax).conjugate() * st_i.target_local_rot * q_ax).normalized()
 
     def add_ragdoll(mut self, var rag: ArticulatedRagdoll) -> Int:
@@ -3330,20 +3394,15 @@ struct PhysicsWorld(Resource, Movable):
         var group = -(10000 + r_slot)
         rag.is_active = True
         var hr = _HostedRagdoll(rag^, group)
+        hr.rebuild_self_pair_bitset()
         var n = len(hr.rag.limbs)
-        var filt = CollisionFilter(CAT_PROP_PIECE, CAT_ALL, group)
+        var filt = CollisionFilter(CAT_PROP_PIECE, CAT_ALL, 0 if hr.rag.enable_self_collision else group)
         var g_scale = Float32(1.0) if hr.rag.gravity.length_squared() > Float32(1.0e-6) else Float32(0.0)
 
         for i in range(n):
             ref def_i = hr.rag.limbs[i]
             ref st_i = hr.rag.states[i]
             var q_align = _shortest_arc_quat(Vec3(0.0, 1.0, 0.0), def_i.local_axis)
-            var limb_filt = filt
-            if hr.rag.enable_self_collision and i < len(hr.rag.self_collision_masks) and i < 32:
-                # Per-limb self-collision bitmask: group=0 so non-adjacent limbs collide per self_collision_masks
-                var cat_bit = UInt32(1) << UInt32(i % 16)
-                var sc_mask = hr.rag.self_collision_masks[i]
-                limb_filt = CollisionFilter(CAT_PROP_PIECE | cat_bit, (CAT_ALL & ~UInt32(0xFFFF)) | (sc_mask & UInt32(0xFFFF)), 0)
             var b_slot = self.add_capsule(
                 st_i.com_pos,
                 def_i.radius * hr.rag.scale,
@@ -3352,9 +3411,11 @@ struct PhysicsWorld(Resource, Movable):
                 rot=(st_i.rotation * q_align).normalized(),
                 friction=hr.rag.floor_friction,
                 restitution=Float32(0.05),
-                filter=limb_filt,
+                filter=filt,
             )
             ref b = self.bodies[b_slot]
+            b.ragdoll_slot = r_slot
+            b.ragdoll_limb = i
             var i_trans = Float32(1.0) / max(Float32(1.0e-6), st_i.inv_inertia_trans)
             var i_axial = Float32(1.0) / max(Float32(1.0e-6), st_i.inv_inertia_axial)
             b.local_inertia = Vec3(i_trans, i_axial, i_trans)
@@ -3516,10 +3577,20 @@ struct PhysicsWorld(Resource, Movable):
             dst.self_collision_masks = rag.self_collision_masks.copy()
             dst.enable_gravity_comp = rag.enable_gravity_comp
             dst.use_physical_balance = rag.use_physical_balance
+            dst.drive_on = rag.drive_on
+            dst.drive_from_pos = rag.drive_from_pos.copy()
+            dst.drive_to_pos = rag.drive_to_pos.copy()
+            dst.drive_from_rot = rag.drive_from_rot.copy()
+            dst.drive_to_rot = rag.drive_to_rot.copy()
+            dst.drive_vel = rag.drive_vel.copy()
+            dst.drive_omega = rag.drive_omega.copy()
+            dst.drive_strength = rag.drive_strength.copy()
+            dst.limb_motor = rag.limb_motor.copy()
             for i in range(len(rag.states)):
                 dst.states[i] = rag.states[i]
         else:
             self.ragdolls[slot].rag = rag.copy()
+        self.ragdolls[slot].rebuild_self_pair_bitset()
         var g_scale = Float32(1.0) if rag.gravity.length_squared() > Float32(1.0e-6) else Float32(0.0)
         var n_limbs = len(self.ragdolls[slot].limb_body_ids)
         var n_states = len(rag.states)
@@ -3576,6 +3647,7 @@ struct PhysicsWorld(Resource, Movable):
         target_root_rot: Quat,
         motor_scale: Float32,
         is_limp: Bool,
+        limb_motor: List[Float32] = List[Float32](),
     ):
         if slot < 0 or slot >= len(self.ragdolls):
             return
@@ -3585,7 +3657,34 @@ struct PhysicsWorld(Resource, Movable):
         hr.rag.is_limp = is_limp
         for i in range(min(len(hr.rag.states), len(target_local_rots))):
             hr.rag.states[i].target_local_rot = target_local_rots[i]
+        if len(limb_motor) > 0:
+            hr.rag.limb_motor = limb_motor.copy()
         self._sync_ragdoll_joint_params(slot)
+
+    def set_ragdoll_world_targets(
+        mut self,
+        slot: Int,
+        targets_pos: List[Vec3],
+        targets_rot: List[Quat],
+        drive_strength: List[Float32],
+        limb_motor: List[Float32],
+        dt: Float32,
+        snap: Bool = False,
+    ):
+        """Updates per-limb world-space PD targets, `drive_strength`, and `limb_motor` on a hosted ragdoll."""
+        if slot < 0 or slot >= len(self.ragdolls):
+            return
+        ref hr = self.ragdolls[slot]
+        hr.rag.set_world_targets(targets_pos, targets_rot, dt, snap)
+        if len(drive_strength) > 0:
+            hr.rag.drive_strength = drive_strength.copy()
+        if len(limb_motor) > 0:
+            hr.rag.limb_motor = limb_motor.copy()
+        self._sync_ragdoll_joint_params(slot)
+
+    def clear_ragdoll_world_targets(mut self, slot: Int):
+        if slot >= 0 and slot < len(self.ragdolls):
+            self.ragdolls[slot].rag.clear_world_targets()
 
     def apply_ragdoll_impulse(
         mut self,
@@ -3777,6 +3876,47 @@ struct PhysicsWorld(Resource, Movable):
                             # Equal-and-opposite reaction torque into grounded support limb
                             self.bodies[support_slot].torque_accum = self.bodies[support_slot].torque_accum - tau_r * Float32(0.5)
                         self.wake(s0)
+
+                # 3. Per-limb world-space PD drives (PhysicalAnimator PA_BLEND hosted two-way in PhysicsWorld!)
+                if self.ragdolls[ri].rag.drive_on and len(self.ragdolls[ri].rag.drive_to_pos) == n_l and len(self.ragdolls[ri].rag.drive_to_rot) == n_l:
+                    comptime TAU_DRIVE: Float32 = 6.28318530717958647692
+                    var wl = TAU_DRIVE * self.ragdolls[ri].rag.drive_linear_hz
+                    var wa = TAU_DRIVE * self.ragdolls[ri].rag.drive_angular_hz
+                    var dr_damp = self.ragdolls[ri].rag.drive_damping_ratio
+                    var dr_max_a = self.ragdolls[ri].rag.drive_max_accel
+                    var dr_max_aa = self.ragdolls[ri].rag.drive_max_ang_accel
+                    for li in range(n_l):
+                        var st_d = self.ragdolls[ri].rag.drive_strength[li] if li < len(self.ragdolls[ri].rag.drive_strength) else Float32(1.0)
+                        if st_d <= Float32(1.0e-4):
+                            continue
+                        var ls = self.find_slot_by_id(self.ragdolls[ri].limb_body_ids[li])
+                        if ls < 0 or not self.bodies[ls].active or self.bodies[ls].is_static:
+                            continue
+                        var tgt_p = self.ragdolls[ri].rag.drive_to_pos[li]
+                        var tgt_r = self.ragdolls[ri].rag.drive_to_rot[li]
+                        var dvel = self.ragdolls[ri].rag.drive_vel[li] if li < len(self.ragdolls[ri].rag.drive_vel) else Vec3()
+                        var dom = self.ragdolls[ri].rag.drive_omega[li] if li < len(self.ragdolls[ri].rag.drive_omega) else Vec3()
+                        var align_q = self.ragdolls[ri].limb_align_quats[li]
+                        var kl = wl * wl * st_d
+                        var dl = Float32(2.0) * dr_damp * wl * st_d
+                        var ka = wa * wa * st_d
+                        var da = Float32(2.0) * dr_damp * wa * st_d
+                        var e_pos = tgt_p - self.bodies[ls].pos
+                        var acc = e_pos * kl + (dvel - self.bodies[ls].linear_vel) * dl
+                        var acc_l = acc.length()
+                        if acc_l > dr_max_a and acc_l > Float32(1.0e-6):
+                            acc = acc * (dr_max_a / acc_l)
+                        self.bodies[ls].force_accum = self.bodies[ls].force_accum + acc * self.bodies[ls].mass
+
+                        var q_limb = (self.bodies[ls].rot * align_q.conjugate()).normalized()
+                        var e_rot = _quat_to_scaled_angle_w(tgt_r * q_limb.conjugate())
+                        var alpha_acc = e_rot * ka + (dom - self.bodies[ls].angular_vel) * da
+                        var aa_l = alpha_acc.length()
+                        if aa_l > dr_max_aa and aa_l > Float32(1.0e-6):
+                            alpha_acc = alpha_acc * (dr_max_aa / aa_l)
+                        var i_avg = (self.bodies[ls].local_inertia.x + self.bodies[ls].local_inertia.y + self.bodies[ls].local_inertia.z) * Float32(1.0 / 3.0)
+                        self.bodies[ls].torque_accum = self.bodies[ls].torque_accum + alpha_acc * i_avg
+                        self.wake(ls)
 
     def _sync_m2_post_solve(mut self, dt: Float32):
         for vi in range(len(self.vehicles)):
@@ -5333,6 +5473,8 @@ struct PhysicsWorld(Resource, Movable):
         """Generates one or more narrowphase contact manifolds for `(row_a, row_b)`.
         Compound shapes emit per-child manifolds (with child AABB culling) so distinct
         child face normals are never merged or corrupted into a single normal."""
+        if not self._ragdoll_pair_allowed(row_a, row_b):
+            return
         ref a = self.bodies[row_a]
         ref b = self.bodies[row_b]
         var sa = a.shape

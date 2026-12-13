@@ -421,6 +421,7 @@ struct ParkourSolver(SerializableComponent):
                         var chord_mid = (kcc.pos + end_pos) * Float32(0.5)
                         res.action = PARKOUR_VAULT
                         res.detected = True
+                        res.anchor_body_id = far_hit.body_id if far_hit.hit else -1
                         res.start_pos = kcc.pos
                         res.apex_pos = mid_target * Float32(2.0) - chord_mid
                         res.end_pos = end_pos
@@ -873,6 +874,8 @@ struct ParkourSolver(SerializableComponent):
             kcc.vertical_vel = safe_vel.dot(up)
             kcc.grounded = hit_normal.dot(up) >= self.cfg.min_walkable_normal_y
             sample.active = False
+            sample.action = PARKOUR_NONE
+            sample.wall_tilt_rad = Float32(0.0)
             sample.progress = cur_prog
             sample.position = cur_pos
             sample.velocity = safe_vel
@@ -938,6 +941,8 @@ struct ParkourSolver(SerializableComponent):
                 self.action = PARKOUR_NONE
                 kcc.grounded = False
                 sample.active = False
+                sample.action = PARKOUR_NONE
+                sample.wall_tilt_rad = Float32(0.0)
             else:
                 # Dynamically update curved wall_normal & wall_tangent and steer remaining arc
                 var new_nrm = _safe_horiz(cont_nrm, up)

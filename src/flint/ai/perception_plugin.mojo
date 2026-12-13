@@ -23,6 +23,7 @@ from flint.core.math import Vec3, Quat
 from flint.ecs.world import Component, Entity, ParallelCommands, STORAGE_TABLE, World, comp_hash64
 from flint.physics.world import PhysicsWorld
 from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform
+from flint.ai.behavior_tree import Blackboard, TacticalAiResource
 from flint.ai.perception import PerceptionSystem, Perceiver, PerceptionMemory
 
 
@@ -178,13 +179,28 @@ def _has_perception_system(app: EngineApp, stage: Int, name: StaticString) -> Bo
     return False
 
 
+def _sync_perception_to_bb_hook(res_addr: Int, entity_bits: UInt64, bb_addr: Int) -> Bool:
+    ref resources = Pointer[Resources, MutAnyOrigin](unsafe_from_address=res_addr)[unsafe_offset=0]
+    var perc_opt = resources.get_ptr[PerceptionResource]()
+    if not perc_opt:
+        return False
+    ref pres = perc_opt.value()[unsafe_offset=0]
+    var p_idx_opt = pres.entity_to_perceiver.get(entity_bits)
+    if not p_idx_opt:
+        return False
+    ref bb = Pointer[Blackboard, MutAnyOrigin](unsafe_from_address=bb_addr)[unsafe_offset=0]
+    pres.system.sync_to_blackboard(p_idx_opt.value(), bb)
+    return True
+
+
 def register_perception_components(mut world: World):
     _ = world.register_component[PerceiverComponent]()
     _ = world.register_component[StimulusComponent]()
 
 
 struct PerceptionPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
-    """Registers perception components, `PerceptionResource` and the `flint.ai.perception` system."""
+    """Registers perception components, `PerceptionResource`, live Perception->Blackboard sync
+    hook on `TacticalAiResource`, and the `flint.ai.perception` system."""
 
     def __init__(out self):
         pass
@@ -193,6 +209,11 @@ struct PerceptionPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         register_perception_components(app.world)
         if not app.resources.has[PerceptionResource]():
             app.insert_resource[PerceptionResource](PerceptionResource())
+        if not app.resources.has[TacticalAiResource]():
+            app.insert_resource[TacticalAiResource](TacticalAiResource())
+        var tac_opt = app.resources.get_ptr_mut[TacticalAiResource]()
+        if tac_opt:
+            tac_opt.value()[unsafe_offset=0].set_perception_sync_hook(_sync_perception_to_bb_hook)
         if _has_perception_system(app, STAGE_UPDATE, "flint.ai.perception"):
             return
         var b_p = app.world.bit_for[PerceiverComponent]()

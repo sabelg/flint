@@ -18,28 +18,6 @@ comptime ACT_GELU: Int = 1
 comptime ACT_SILU: Int = 2
 
 
-def _project_bf16_out(
-    a: Pointer[BFloat16, MutAnyOrigin],
-    w: Pointer[BFloat16, MutAnyOrigin],
-    result: Pointer[BFloat16, MutAnyOrigin],
-    num_rows: Int32,
-    inner: Int32,
-    num_cols: Int32,
-):
-    var idx = Int(global_idx.x)
-    var m = Int(num_rows)
-    var k = Int(inner)
-    var n = Int(num_cols)
-    if idx >= m * n:
-        return
-    var r = idx // n
-    var c = idx % n
-    var acc = Float32(0.0)
-    for i in range(k):
-        acc += Float32(a.unsafe_load(r * k + i)) * Float32(w.unsafe_load(c * k + i))
-    result.unsafe_store(idx, BFloat16(acc))
-
-
 def _euler_cfg_step_bf16(
     target: Pointer[BFloat16, MutAnyOrigin],
     vel_uncond: Pointer[BFloat16, MutAnyOrigin],
@@ -61,26 +39,6 @@ def _euler_cfg_step_bf16(
         v = Float32(BFloat16(vu + Float32(BFloat16(guidance * delta))))
     var cur = Float32(target.unsafe_load(i))
     target.unsafe_store(i, BFloat16(cur + Float32(BFloat16(dt * v))))
-
-
-def _activate_residual_bf16(
-    dst: Pointer[BFloat16, MutAnyOrigin],
-    res: Pointer[BFloat16, MutAnyOrigin],
-    total: Int32,
-    act_kind: Int32,
-    add_res: Int32,
-):
-    var i = Int(global_idx.x)
-    if i >= Int(total):
-        return
-    var v = Float32(dst.unsafe_load(i))
-    if act_kind == Int32(ACT_GELU):
-        v = v * Float32(0.5) * (Float32(1.0) + tanh(Float32(0.7978845608) * (v + Float32(0.044715) * v * v * v)))
-    elif act_kind == Int32(ACT_SILU):
-        v = v / (Float32(1.0) + exp(-v))
-    if add_res != 0:
-        v += Float32(res.unsafe_load(i))
-    dst.unsafe_store(i, BFloat16(v))
 
 
 @fieldwise_init
@@ -566,6 +524,19 @@ struct UltraTexGpu(Movable):
         for i in range(final_elems):
             out.f[i] = Float32(h_out[i])
         return (out^, ResidentRunStats(len(specs), 1, 1, 1, True))
+
+    def silu_bf16_inplace(
+        mut self,
+        buf: DeviceBuffer[DType.bfloat16],
+        total_elems: Int,
+    ) raises:
+        """Apply in-place BF16 SiLU strictly on-device via `Gen3dGpuRuntime`."""
+        if total_elems <= 0:
+            return
+        ref gm = self.rt.gpu.value()
+        var sx = gm.alloc_external_typed_slot(Int(buf.unsafe_ptr()), total_elems, DT_BF16)
+        gm.activate_typed_dev(DT_BF16, sx, sx, total_elems, TC_ACT_SILU, False)
+        gm.unbind_external(sx)
 
     def euler_cfg_step_dev(
         self,

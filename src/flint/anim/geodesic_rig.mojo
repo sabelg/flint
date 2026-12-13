@@ -17,6 +17,7 @@ from flint.anim.skinning import compute_cor, compute_cor_n
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh
 from flint.core.detmath import PI, det_atan2, det_exp, det_pow
+from flint.core.detsort import MinHeap, f32_to_sortable_u32, sortable_u32_to_f32
 from flint.core.math import Vec3
 
 
@@ -277,70 +278,6 @@ def solid_angle_winding_number(
         var den = la * lb * lc + a.dot(b) * lc + b.dot(c) * la + c.dot(a) * lb
         omega_sum += Float32(2.0) * det_atan2(num, den)
     return omega_sum / (Float32(4.0) * PI)
-
-
-struct _VoxelMinHeap(Copyable, Movable):
-    """Binary min-heap for O(E log V) Geodesic Dijkstra over occupied voxels."""
-
-    var keys: List[Float32]
-    var vals: List[Int]
-
-    def __init__(out self):
-        self.keys = List[Float32]()
-        self.vals = List[Int]()
-
-    def clear(mut self):
-        self.keys.clear()
-        self.vals.clear()
-
-    def is_empty(self) -> Bool:
-        return len(self.keys) == 0
-
-    def push(mut self, dist: Float32, node: Int):
-        var i = len(self.keys)
-        self.keys.append(dist)
-        self.vals.append(node)
-        while i > 0:
-            var p = (i - 1) >> 1
-            if self.keys[p] <= self.keys[i]:
-                break
-            var tk = self.keys[p]
-            var tv = self.vals[p]
-            self.keys[p] = self.keys[i]
-            self.vals[p] = self.vals[i]
-            self.keys[i] = tk
-            self.vals[i] = tv
-            i = p
-
-    def pop(mut self) -> Tuple[Float32, Int]:
-        var out_k = self.keys[0]
-        var out_v = self.vals[0]
-        var last = len(self.keys) - 1
-        if last > 0:
-            self.keys[0] = self.keys[last]
-            self.vals[0] = self.vals[last]
-        _ = self.keys.pop()
-        _ = self.vals.pop()
-        var n = len(self.keys)
-        var i = 0
-        while True:
-            var l = (i << 1) + 1
-            if l >= n:
-                break
-            var r = l + 1
-            var best = l
-            if r < n and self.keys[r] < self.keys[l]:
-                best = r
-            if self.keys[i] <= self.keys[best]:
-                break
-            var tk = self.keys[i]
-            var tv = self.vals[i]
-            self.keys[i] = self.keys[best]
-            self.vals[i] = self.vals[best]
-            self.keys[best] = tk
-            self.vals[best] = tv
-            i = best
-        return (out_k, out_v)
 
 
 def _ray_tri_x_hit(
@@ -812,11 +749,11 @@ def bind_mesh_geodesic_voxel(
                 csr_cost.append(nb_len[k])
         csr_off[u + 1] = len(csr_nbr)
 
-    # 5. Binary-Heap Geodesic Dijkstra per bone strictly inside active voxels
+    # 5. Deterministic Binary-Heap Geodesic Dijkstra per bone strictly inside active voxels
     var inf_d = Float32(1.0e12)
     var vert_dists = List[Float32](length=vc * nb, fill=inf_d)
     var dist = List[Float32](length=n_occ, fill=inf_d)
-    var heap = _VoxelMinHeap()
+    var heap = MinHeap[UInt32, Int]()
 
     for bi in range(nb):
         ref bn = bones[bi]
@@ -845,7 +782,7 @@ def bind_mesh_geodesic_voxel(
             var sd = _point_segment_dist(Vec3(wx, wy, wz), bn.head, bn.tail)
             if sd <= seed_r:
                 dist[u] = sd
-                heap.push(sd, u)
+                heap.push(f32_to_sortable_u32(sd), u)
                 seeded = True
 
         # Preserve the gap to the surface when a bone misses the occupied volume.
@@ -862,13 +799,13 @@ def bind_mesh_geodesic_voxel(
                     best_u = u
             if best_u >= 0:
                 dist[best_u] = best_sd
-                heap.push(best_sd, best_u)
+                heap.push(f32_to_sortable_u32(best_sd), best_u)
 
         # Binary-heap Dijkstra propagation
-        while not heap.is_empty():
+        while len(heap) > 0:
             var item = heap.pop()
-            var cd = item[0]
-            var u = item[1]
+            var cd = sortable_u32_to_f32(item.key)
+            var u = item.value
             if cd > dist[u] + Float32(1.0e-5):
                 continue
             var es = csr_off[u]
@@ -878,7 +815,7 @@ def bind_mesh_geodesic_voxel(
                 var nd = cd + csr_cost[ei]
                 if nd + Float32(1.0e-5) < dist[v]:
                     dist[v] = nd
-                    heap.push(nd, v)
+                    heap.push(f32_to_sortable_u32(nd), v)
 
         for i in range(vc):
             var vv = vert_vox[i]

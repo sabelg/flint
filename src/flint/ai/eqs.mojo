@@ -10,7 +10,7 @@ onto the navmesh, then runs weighted tests:
 Each scoring test min-max normalises its raw values over surviving items; the item score is the
 weighted sum. `generate_cover_points` samples navmesh boundary edges backed by physics walls.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.math import floor, sqrt, min, max, isfinite
 from flint.core.math import Vec3
 from flint.core.detmath import det_sin, det_cos, PI
@@ -365,20 +365,23 @@ comptime EQS_STATUS_RUNNING: Int = 1
 comptime EQS_STATUS_DONE: Int = 2
 
 
+@always_inline
+def _cover_cell_key(cx: Int, cz: Int) -> Int64:
+    return (Int64(cx) << Int64(32)) ^ (Int64(cz) & Int64(0xFFFFFFFF))
+
+
 struct CoverMap(Copyable, Movable):
-    """Pre-baked spatial-hashed cache of `CoverPoint`s enabling O(1)-cell cover queries
-    instead of regenerating all navmesh cover points every frame."""
+    """Pre-baked spatial-hashed cache of `CoverPoint`s enabling O(cells + hits) cover queries
+    via `Dict[Int64, List[Int]]` cell buckets instead of flat O(N) scans."""
     var points: List[CoverPoint]
     var cell_size: Float32
-    var cell_x: List[Int]
-    var cell_z: List[Int]
+    var buckets: Dict[Int64, List[Int]]
     var baked_epoch: Int
 
     def __init__(out self, cell_size: Float32 = 4.0):
         self.points = List[CoverPoint]()
         self.cell_size = max(Float32(0.5), cell_size)
-        self.cell_x = List[Int]()
-        self.cell_z = List[Int]()
+        self.buckets = Dict[Int64, List[Int]]()
         self.baked_epoch = -1
 
     def bake(
@@ -389,12 +392,21 @@ struct CoverMap(Copyable, Movable):
         crouch_height: Float32 = 0.8,
     ) -> Int:
         self.points = generate_cover_points(nav, world, spacing=spacing, crouch_height=crouch_height)
-        self.cell_x.clear()
-        self.cell_z.clear()
+        self.buckets.clear()
         var inv_cs = Float32(1.0) / self.cell_size
         for i in range(len(self.points)):
-            self.cell_x.append(Int(floor(self.points[i].pos.x * inv_cs)))
-            self.cell_z.append(Int(floor(self.points[i].pos.z * inv_cs)))
+            var cx = Int(floor(self.points[i].pos.x * inv_cs))
+            var cz = Int(floor(self.points[i].pos.z * inv_cs))
+            var key = _cover_cell_key(cx, cz)
+            if key in self.buckets:
+                try:
+                    self.buckets[key].append(i)
+                except:
+                    pass
+            else:
+                var cell = List[Int]()
+                cell.append(i)
+                self.buckets[key] = cell^
         self.baked_epoch = nav.epoch
         return len(self.points)
 
@@ -408,11 +420,19 @@ struct CoverMap(Copyable, Movable):
         var cx1 = Int(floor(pos.x * inv_cs)) + c_rad
         var cz0 = Int(floor(pos.z * inv_cs)) - c_rad
         var cz1 = Int(floor(pos.z * inv_cs)) + c_rad
-        for i in range(len(self.points)):
-            if self.cell_x[i] < cx0 or self.cell_x[i] > cx1 or self.cell_z[i] < cz0 or self.cell_z[i] > cz1:
-                continue
-            if (self.points[i].pos - pos).length_squared() <= r2:
-                out.append(self.points[i])
+        for cz in range(cz0, cz1 + 1):
+            for cx in range(cx0, cx1 + 1):
+                var key = _cover_cell_key(cx, cz)
+                if key not in self.buckets:
+                    continue
+                try:
+                    ref cell = self.buckets[key]
+                    for bi in range(len(cell)):
+                        var idx = cell[bi]
+                        if (self.points[idx].pos - pos).length_squared() <= r2:
+                            out.append(self.points[idx])
+                except:
+                    pass
         return out^
 
     def find_best_cover(
@@ -588,6 +608,16 @@ struct EnvQueryManager(Copyable, Movable):
                 self.completed_queries += 1
                 newly_done += 1
         return newly_done
+
+    def cancel(mut self, handle: Int) -> Bool:
+        """Cancels and removes an active or completed EQS job by handle."""
+        if handle < 0:
+            return False
+        for i in range(len(self.jobs)):
+            if self.jobs[i].handle == handle:
+                _ = self.jobs.pop(i)
+                return True
+        return False
 
     def take_result(mut self, handle: Int) -> EqsResult:
         var res = EqsResult()

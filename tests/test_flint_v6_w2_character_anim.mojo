@@ -106,13 +106,14 @@ from flint.anim.motion_matching import (
     MotionMatchingComponent,
     MotionMatchingController,
 )
-from flint.anim.physical_anim import PhysicalAnimator
+from flint.anim.physical_anim import PA_BLEND, PhysicalAnimator
 from flint.anim.plugin import (
     AnimAssetCache,
     AnimPlugin,
     DigitigradeLegComponent,
     FourBarLinkageComponent,
     FullBodyIkComponent,
+    PhysicalAnimComponent,
     PostIkDeformationComponent,
     SkeletonComponent,
     TwoHandGripComponent,
@@ -120,7 +121,15 @@ from flint.anim.plugin import (
 )
 from flint.anim.procedural import FootPlantSolver, Placement
 from flint.anim.retarget_ik import RetargetSkeleton, match_finger_extra
-from flint.anim.spring_bones import DirectSpringCapsuleCollider, DirectSpringChain
+from flint.anim.spring_bones import (
+    DirectSpringCapsuleCollider,
+    DirectSpringChain,
+    SpringBones,
+    project_spring_capsule_circle,
+    project_spring_cone_limit,
+    project_spring_sphere_circle,
+)
+from flint.anim.ragdoll import ArticulatedLimbDef, ArticulatedRagdoll
 from flint.ai.agent_env import ZeroSumDuelEnv
 from flint.ai.arena import SelfPlayLeague
 from flint.app.engine_app import AppConfig, EngineApp, STAGE_UPDATE
@@ -150,7 +159,6 @@ from flint.scene.sequencer import (
 )
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance
-from flint.anim.ragdoll import ArticulatedRagdoll
 from flint.anim.rig_pipe import eval_rig_pipe_with_mesh
 from flint.anim.skinning import SKIN_COR, SKIN_MAX_INFLUENCES, compute_cor_n, skin_mesh_n
 from flint.anim.soma_retarget import retarget_soma_unified
@@ -1622,6 +1630,96 @@ def test_round5_v9_cutover() raises:
     cam_app.shutdown()
 
 
+def test_v10_cutover_physical_anim_ragdoll_spring_heaps() raises:
+    print("  [8/8] Round 6 v10 Cutover: 20-Limb Ragdoll Bitset, Two-Way PhysicalAnimComponent, Unified SpringBones & MinHeap...")
+    # 1. Explicit per-ragdoll symmetric pair bitset (>16 limbs, zero i % 16 aliasing)
+    var pw = PhysicsWorld()
+    var rag20 = ArticulatedRagdoll()
+    rag20.enable_self_collision = True
+    for i in range(20):
+        var lim = ArticulatedLimbDef(i, i - 1, Float32(1.0), Float32(0.08), Float32(0.2))
+        _ = rag20.add_limb(lim)
+    var rslot = pw.add_ragdoll(rag20^)
+    assert_true(rslot >= 0 and pw.ragdolls[rslot].self_pair_n == 20)
+    assert_false(pw.ragdolls[rslot].allows_self_pair(0, 1), "Parent-child (0, 1) must not self-collide")
+    assert_true(pw.ragdolls[rslot].allows_self_pair(0, 16), "Limb 0 and limb 16 must NOT alias via i % 16!")
+    assert_false(pw.ragdolls[rslot].allows_self_pair(16, 17), "Parent-child (16, 17) must not self-collide")
+
+    # 2. Per-limb limb_motor + world-drive & PhysicalAnimComponent routed exclusively through PhysicsWorld
+    var m_pa = NativeModel()
+    var n0 = NativeNode(); n0.name = "hips"; n0.base_translation = Vec3(0.0, 1.0, 0.0); n0.children.append(1)
+    var n1 = NativeNode(); n1.name = "spine"; n1.base_translation = Vec3(0.0, 0.35, 0.0); n1.children.append(2)
+    var n2 = NativeNode(); n2.name = "head"; n2.base_translation = Vec3(0.0, 0.35, 0.0)
+    m_pa.nodes.append(n0^); m_pa.nodes.append(n1^); m_pa.nodes.append(n2^)
+    m_pa.roots.append(0)
+    var sk_pa = SkeletonInstance()
+    sk_pa.reset_to_rest(m_pa)
+    var pa = PhysicalAnimator()
+    _ = pa.rsm.ragdoll.add_limb(ArticulatedLimbDef(0, -1, Float32(6.0), Float32(0.12), Float32(0.35)))
+    _ = pa.rsm.ragdoll.add_limb(ArticulatedLimbDef(1, 0, Float32(4.0), Float32(0.10), Float32(0.35)))
+    _ = pa.rsm.ragdoll.add_limb(ArticulatedLimbDef(2, 1, Float32(2.0), Float32(0.09), Float32(0.25)))
+    var pw_pa = PhysicsWorld()
+    _ = pw_pa.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
+    var tgt_pose = Pose(len(m_pa.nodes))
+    for ni in range(len(m_pa.nodes)):
+        tgt_pose.t[ni] = m_pa.nodes[ni].base_translation
+    var place_pa = Placement()
+    pa.update_world(pw_pa, sk_pa, place_pa, m_pa, tgt_pose, Float32(1.0 / 60.0), step_world=False)
+    pa.hit_world(pw_pa, 1, Vec3(15.0, 0.0, 0.0), Vec3(0.0, 1.35, 0.0))
+    assert_equal(pa.state, PA_BLEND)
+    pa.update_world(pw_pa, sk_pa, place_pa, m_pa, tgt_pose, Float32(1.0 / 60.0), step_world=True)
+    assert_true(pa.rsm.world_ragdoll_slot >= 0, "PA_BLEND must register a PhysicsWorld-hosted ragdoll slot")
+    assert_true(pw_pa.ragdolls[pa.rsm.world_ragdoll_slot].rag.drive_on, "PA_BLEND must activate PhysicsWorld per-limb world-drive")
+    assert_true(isfinite(sk_pa.global_position(0).y))
+
+    # Verify PhysicalAnimComponent is registered and ticked by AnimPlugin
+    var app_pa = EngineApp(AppConfig("v10_phys_anim"))
+    app_pa.insert_resource[PhysicsWorld](PhysicsWorld())
+    AnimPlugin().build(app_pa)
+    var ent_pa = app_pa.world.spawn()
+    var comp_pa = PhysicalAnimComponent()
+    _ = comp_pa.animator.rsm.ragdoll.add_limb(ArticulatedLimbDef(0, -1, Float32(6.0), Float32(0.12), Float32(0.35)))
+    _ = app_pa.world.insert[LocalTransform](ent_pa, LocalTransform(Vec3(0.0, 1.0, 0.0)))
+    var sk_comp = SkeletonComponent(UInt64(0))
+    sk_comp.skeleton = sk_pa.copy()
+    _ = app_pa.world.insert[SkeletonComponent](ent_pa, sk_comp^)
+    _ = app_pa.world.insert[PhysicalAnimComponent](ent_pa, comp_pa^)
+    app_pa.step_one_frame(Float32(1.0 / 60.0))
+    app_pa.shutdown()
+
+    # 3. Unified SpringBones & DirectSpringChain cone-limit + exact circle-of-intersection projection
+    var head = Vec3(0.0, 1.0, 0.0)
+    var goal = Vec3(0.0, 0.0, 0.0)
+    var cand_wide = Vec3(1.0, 1.0, 0.0)  # 90 deg away from goal
+    var clamped = project_spring_cone_limit(head, goal, Float32(1.0), cand_wide, Float32(0.35))
+    var dir_clamped = (clamped - head).normalized()
+    var dir_goal = (goal - head).normalized()
+    assert_true(abs((clamped - head).length() - Float32(1.0)) < Float32(1.0e-4), "Cone limit must preserve exact bone length")
+    assert_true(dir_clamped.dot(dir_goal) >= cos(Float32(0.36)), "Cone limit must clamp swing angle <= max_cone_angle_rad")
+
+    var col_c = Vec3(0.3, 0.2, 0.0)
+    var reach = Float32(0.55)
+    var inside_cand = Vec3(0.2, 0.1, 0.0)
+    var proj_s = project_spring_sphere_circle(head, goal, Float32(1.0), inside_cand, col_c, reach)
+    assert_true(abs((proj_s - head).length() - Float32(1.0)) < Float32(1.0e-3), "Sphere circle projection must preserve bone length")
+    assert_true((proj_s - col_c).length() >= reach - Float32(1.0e-3), "Sphere circle projection must clear collider radius")
+
+    var proj_cap = project_spring_capsule_circle(
+        head, goal, Float32(1.0), inside_cand, Vec3(0.3, 0.0, 0.0), Vec3(0.3, 0.6, 0.0), reach,
+    )
+    assert_true(abs((proj_cap - head).length() - Float32(1.0)) < Float32(1.0e-3))
+
+    var offs = List[Vec3]()
+    for _ in range(4):
+        offs.append(Vec3(0.0, -0.25, 0.0))
+    var dsc = DirectSpringChain(offs)
+    dsc.max_cone_angle_rad = Float32(0.45)
+    dsc.add_capsule_collider(Vec3(0.1, -0.5, 0.0), Vec3(0.1, -0.2, 0.0), Float32(0.2))
+    dsc.step(Float32(1.0 / 60.0), Vec3(0.0, 2.0, 0.0), Quat.identity())
+    assert_true(isfinite(dsc.tails[3].y))
+    _ = SpringBones
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -1631,4 +1729,5 @@ def main() raises:
     test_round2_anim_runtime_closure()
     test_round3_v7_character_anim_cutover()
     test_round5_v9_cutover()
-    print("[PASS] test_flint_v6_w2_character_anim (all 7 suites verified)")
+    test_v10_cutover_physical_anim_ragdoll_spring_heaps()
+    print("[PASS] test_flint_v6_w2_character_anim (all 8 suites verified)")

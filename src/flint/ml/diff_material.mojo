@@ -26,6 +26,7 @@ from max.gpu.memory import AddressSpace
 from flint.assets.image import NativeImage, decode_png, srgb_u8_to_linear
 from flint.assets.jpeg import decode_jpeg
 from flint.assets.json import parse_json
+from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.devtools.tweaks import TweakPanel
 from flint.ml.gpu import FP, _dptr, max_stream_handle
@@ -623,6 +624,195 @@ def _eval_sh9_ibl_grad_n(
 
 
 @always_inline
+def _load_sh9_from_ptr(
+    sh9_ptr: FP,
+    ambient: Float32,
+    has_scene_sh9: Int32,
+) -> Tuple[StaticTuple[Float32, 9], StaticTuple[Float32, 9], StaticTuple[Float32, 9]]:
+    """Loads uploaded scene SH9 RGB coefficients `[27]` or falls back to studio dome SH9."""
+    if has_scene_sh9 == 0:
+        return _default_studio_sh9(ambient)
+    var sh_r = StaticTuple[Float32, 9](fill=Float32(0.0))
+    var sh_g = StaticTuple[Float32, 9](fill=Float32(0.0))
+    var sh_b = StaticTuple[Float32, 9](fill=Float32(0.0))
+    comptime for k in range(9):
+        sh_r[k] = sh9_ptr.unsafe_offset(k).unsafe_load()
+        sh_g[k] = sh9_ptr.unsafe_offset(9 + k).unsafe_load()
+        sh_b[k] = sh9_ptr.unsafe_offset(18 + k).unsafe_load()
+    return sh_r, sh_g, sh_b
+
+
+@always_inline
+def _eval_ggx_pixel_sh9(
+    theta: FP,
+    u: Float32,
+    v: Float32,
+    texel_step: Float32,
+    lx: Float32,
+    ly: Float32,
+    lz: Float32,
+    light_int: Float32,
+    ambient: Float32,
+    sh9_ibl_weight: Float32,
+    sh_r: StaticTuple[Float32, 9],
+    sh_g: StaticTuple[Float32, 9],
+    sh_b: StaticTuple[Float32, 9],
+) -> Tuple[Float32, Float32, Float32]:
+    """Forward GGX + optional scene SH9 diffuse IBL pixel evaluation."""
+    var _, ar, ag, ab, nx, ny, nz, rough, metal, coat = _eval_pbr_at_uv(theta, u, v, texel_step)
+    var ndotl = max(Float32(0.0), nx * lx + ny * ly + nz * lz)
+    var ndotv = max(Float32(1.0e-3), nz)
+    var hx = lx
+    var hy = ly
+    var hz = lz + Float32(1.0)
+    var inv_h = Float32(1.0) / sqrt(hx * hx + hy * hy + hz * hz + Float32(1.0e-6))
+    hx *= inv_h
+    hy *= inv_h
+    hz *= inv_h
+    var ndoth = max(Float32(0.0), nx * hx + ny * hy + nz * hz)
+    var vdoth = max(Float32(0.0), hz)
+    var a = rough * rough
+    var a2 = a * a
+    var denom = ndoth * ndoth * (a2 - Float32(1.0)) + Float32(1.0)
+    var D = a2 / (PI_F32 * denom * denom + Float32(1.0e-5))
+    var k = (rough + Float32(1.0)) * (rough + Float32(1.0)) * Float32(0.125)
+    var G = (ndotv / (ndotv * (Float32(1.0) - k) + k)) * (ndotl / (ndotl * (Float32(1.0) - k) + k + Float32(1.0e-5)))
+    var one_m_vh = Float32(1.0) - vdoth
+    var f5 = one_m_vh * one_m_vh * one_m_vh * one_m_vh * one_m_vh
+    var f0_r = Float32(0.04) * (Float32(1.0) - metal) + ar * metal
+    var f0_g = Float32(0.04) * (Float32(1.0) - metal) + ag * metal
+    var f0_b = Float32(0.04) * (Float32(1.0) - metal) + ab * metal
+    var fr_r = f0_r + (Float32(1.0) - f0_r) * f5
+    var fr_g = f0_g + (Float32(1.0) - f0_g) * f5
+    var fr_b = f0_b + (Float32(1.0) - f0_b) * f5
+    var spec_scale = (D * G) / max(Float32(4.0) * ndotv * ndotl, Float32(1.0e-3))
+    var diff_scale = (Float32(1.0) - metal) / PI_F32
+    var ca2: Float32 = 0.00020736
+    var cden = ndoth * ndoth * (ca2 - Float32(1.0)) + Float32(1.0)
+    var c_spec = coat * Float32(0.25) * (ca2 / (PI_F32 * cden * cden + Float32(1.0e-5)))
+    var amb_r = ambient
+    var amb_g = ambient
+    var amb_b = ambient
+    if sh9_ibl_weight > Float32(0.0):
+        var ibl = eval_sh9_ibl(nx, ny, nz, sh_r, sh_g, sh_b)
+        var w_sh = _clamp(sh9_ibl_weight, Float32(0.0), Float32(1.0))
+        var w_flat = Float32(1.0) - w_sh
+        amb_r = w_flat * ambient + w_sh * ibl.x
+        amb_g = w_flat * ambient + w_sh * ibl.y
+        amb_b = w_flat * ambient + w_sh * ibl.z
+    var rad = light_int * ndotl
+    return (
+        _clamp(amb_r * ar + rad * (diff_scale * ar * (Float32(1.0) - fr_r) + spec_scale * fr_r + c_spec), Float32(0.0), Float32(1.0)),
+        _clamp(amb_g * ag + rad * (diff_scale * ag * (Float32(1.0) - fr_g) + spec_scale * fr_g + c_spec), Float32(0.0), Float32(1.0)),
+        _clamp(amb_b * ab + rad * (diff_scale * ab * (Float32(1.0) - fr_b) + spec_scale * fr_b + c_spec), Float32(0.0), Float32(1.0)),
+    )
+
+
+@always_inline
+def _rgb_lum(r: Float32, g: Float32, b: Float32) -> Float32:
+    return Float32(0.299) * r + Float32(0.587) * g + Float32(0.114) * b
+
+
+@always_inline
+def _spatial_feat6(
+    buf: FP,
+    x: Int,
+    y: Int,
+    w: Int,
+    h: Int,
+) -> StaticTuple[Float32, 6]:
+    """Compute 6-channel `[R, G, B, dL/dx, dL/dy, Laplacian]` feature vector at `(x, y)`."""
+    var xm = max(0, x - 1)
+    var xp = min(w - 1, x + 1)
+    var ym = max(0, y - 1)
+    var yp = min(h - 1, y + 1)
+    var ic = (y * w + x) * 3
+    var il = (y * w + xm) * 3
+    var ir = (y * w + xp) * 3
+    var iu = (ym * w + x) * 3
+    var id_ = (yp * w + x) * 3
+    var cr = buf.unsafe_offset(ic).unsafe_load()
+    var cg = buf.unsafe_offset(ic + 1).unsafe_load()
+    var cb = buf.unsafe_offset(ic + 2).unsafe_load()
+    var lc = _rgb_lum(cr, cg, cb)
+    var ll = _rgb_lum(buf.unsafe_offset(il).unsafe_load(), buf.unsafe_offset(il + 1).unsafe_load(), buf.unsafe_offset(il + 2).unsafe_load())
+    var lr = _rgb_lum(buf.unsafe_offset(ir).unsafe_load(), buf.unsafe_offset(ir + 1).unsafe_load(), buf.unsafe_offset(ir + 2).unsafe_load())
+    var lu = _rgb_lum(buf.unsafe_offset(iu).unsafe_load(), buf.unsafe_offset(iu + 1).unsafe_load(), buf.unsafe_offset(iu + 2).unsafe_load())
+    var ld = _rgb_lum(buf.unsafe_offset(id_).unsafe_load(), buf.unsafe_offset(id_ + 1).unsafe_load(), buf.unsafe_offset(id_ + 2).unsafe_load())
+    return StaticTuple[Float32, 6](
+        cr,
+        cg,
+        cb,
+        lr - ll,
+        ld - lu,
+        Float32(4.0) * lc - ll - lr - lu - ld,
+    )
+
+
+@always_inline
+def _gram6_pixel_rgb_grad(
+    pred_buf: FP,
+    uv_mask: FP,
+    has_uv_mask: Int32,
+    px: Int,
+    py: Int,
+    w: Int,
+    h: Int,
+    gram_diff6: StaticTuple[Float32, 36],
+    gram_weight: Float32,
+    inv_active: Float32,
+) -> Tuple[Float32, Float32, Float32]:
+    """Exact analytic reverse-mode transpose of the 6-channel spatial Gram loss w.r.t. `(R, G, B)` at `(px, py)`."""
+    var gw = gram_weight * Float32(4.0 / 36.0) * inv_active
+    var d_r = Float32(0.0)
+    var d_g = Float32(0.0)
+    var d_b = Float32(0.0)
+    var d_lum = Float32(0.0)
+
+    # Check the 5 pixels `q` whose 5-point stencil can read `(px, py)`
+    for k in range(5):
+        var qx = px + (0 if k == 0 else (-1 if k == 1 else (1 if k == 2 else 0)))
+        var qy = py + (0 if k < 3 else (-1 if k == 3 else 1))
+        if qx < 0 or qx >= w or qy < 0 or qy >= h:
+            continue
+        var q_idx = qy * w + qx
+        if has_uv_mask != 0 and uv_mask.unsafe_offset(q_idx).unsafe_load() <= Float32(0.0):
+            continue
+        var fq = _spatial_feat6(pred_buf, qx, qy, w, h)
+        # Compute f_bar[a] = gw * sum_b gram_diff6[a*6 + b] * fq[b]
+        var fb = StaticTuple[Float32, 6](fill=Float32(0.0))
+        comptime for a in range(6):
+            var acc = Float32(0.0)
+            comptime for b in range(6):
+                acc += gram_diff6[a * 6 + b] * fq[b]
+            fb[a] = gw * acc
+
+        if qx == px and qy == py:
+            d_r += fb[0]
+            d_g += fb[1]
+            d_b += fb[2]
+            d_lum += Float32(4.0) * fb[5]
+        var qxm = max(0, qx - 1)
+        var qxp = min(w - 1, qx + 1)
+        var qym = max(0, qy - 1)
+        var qyp = min(h - 1, qy + 1)
+        if qxm == px and qy == py:
+            d_lum += -fb[3] - fb[5]
+        if qxp == px and qy == py:
+            d_lum += fb[3] - fb[5]
+        if qx == px and qym == py:
+            d_lum += -fb[4] - fb[5]
+        if qx == px and qyp == py:
+            d_lum += fb[4] - fb[5]
+
+    return (
+        d_r + Float32(0.299) * d_lum,
+        d_g + Float32(0.587) * d_lum,
+        d_b + Float32(0.114) * d_lum,
+    )
+
+
+@always_inline
 def _accum_pixel_forward_and_grad(
     theta: FP,
     u: Float32,
@@ -638,9 +828,13 @@ def _accum_pixel_forward_and_grad(
     ambient: Float32,
     inv_npix: Float32,
     mut g: StaticTuple[Float32, GENOME_DIM],
-    sh9_ibl_weight: Float32 = Float32(0.0),
-    gram_weight: Float32 = Float32(0.0),
-    gram_diff_rgb: StaticTuple[Float32, 9] = StaticTuple[Float32, 9](fill=Float32(0.0)),
+    sh9_ibl_weight: Float32,
+    sh_r: StaticTuple[Float32, 9],
+    sh_g: StaticTuple[Float32, 9],
+    sh_b: StaticTuple[Float32, 9],
+    extra_dL_dr: Float32 = Float32(0.0),
+    extra_dL_dg: Float32 = Float32(0.0),
+    extra_dL_db: Float32 = Float32(0.0),
 ) -> Float32:
     """Fused forward PBR/GGX evaluation + full 32-parameter analytic reverse-mode gradient accumulation."""
     var scale = theta.unsafe_offset(P_BASE_SCALE).unsafe_load()
@@ -808,7 +1002,6 @@ def _accum_pixel_forward_and_grad(
     var damb_dny = Vec3()
     var damb_dnz = Vec3()
     if sh9_ibl_weight > Float32(0.0):
-        var sh_r, sh_g, sh_b = _default_studio_sh9(ambient)
         var ibl, di_dx, di_dy, di_dz = _eval_sh9_ibl_grad_n(nx, ny, nz, sh_r, sh_g, sh_b)
         var w_sh = _clamp(sh9_ibl_weight, Float32(0.0), Float32(1.0))
         var w_flat = Float32(1.0) - w_sh
@@ -823,7 +1016,7 @@ def _accum_pixel_forward_and_grad(
     var gg = _clamp(amb_g * ag + rad * term_g, Float32(0.0), Float32(1.0))
     var bb = _clamp(amb_b * ab + rad * term_b, Float32(0.0), Float32(1.0))
 
-    # Per-pixel Charbonnier L1 loss + optional analytic Gram-matrix RGB correlation gradient
+    # Per-pixel Charbonnier L1 loss + optional 6-channel spatial Gram loss gradient
     var dr = rr - tr
     var dg = gg - tg
     var db = bb - tb
@@ -834,16 +1027,9 @@ def _accum_pixel_forward_and_grad(
     var pix_loss = (sr + sg + sb) / Float32(3.0)
 
     var scale_g = inv_npix / Float32(3.0)
-    var dL_dr = (dr / sr) * scale_g
-    var dL_dg = (dg / sg) * scale_g
-    var dL_db = (db / sb) * scale_g
-    if gram_weight > Float32(0.0):
-        # Analytic gradient of `gram_weight * (1/9) * ||G_pred - G_target||_F^2` w.r.t. (rr, gg, bb):
-        # dL/dc_a = gram_weight * (4 / (9 * N)) * sum_b D[a, b] * c_b
-        var gw = gram_weight * Float32(4.0 / 9.0) * inv_npix
-        dL_dr += gw * (gram_diff_rgb[0] * rr + gram_diff_rgb[1] * gg + gram_diff_rgb[2] * bb)
-        dL_dg += gw * (gram_diff_rgb[3] * rr + gram_diff_rgb[4] * gg + gram_diff_rgb[5] * bb)
-        dL_db += gw * (gram_diff_rgb[6] * rr + gram_diff_rgb[7] * gg + gram_diff_rgb[8] * bb)
+    var dL_dr = (dr / sr) * scale_g + extra_dL_dr
+    var dL_dg = (dg / sg) * scale_g + extra_dL_dg
+    var dL_db = (db / sb) * scale_g + extra_dL_db
 
     # --- Backward: Albedo -> Color Ramp + ramp_mid_pos + dL/dh ---
     var d_ar = amb_r + rad * (diff_scale * (Float32(1.0) - fr_r) + (spec_scale - diff_scale * ar) * metal * (Float32(1.0) - f5))
@@ -965,6 +1151,9 @@ def _accum_pixel_forward_and_grad(
 def _diff_material_grad_gpu_kernel(
     theta_batch: FP,  # [num_starts, GENOME_DIM]
     target_rgb: FP,   # [W * H * 3]
+    uv_mask: FP,      # [W * H] optional UV-atlas triangle mask
+    sh9_coeffs: FP,   # [27] uploaded scene SH9 diffuse IBL coefficients (9R, 9G, 9B)
+    pred_scratch: FP, # [num_starts, W * H * 3] forward RGB scratch for 6-ch spatial Gram loss
     out_loss: FP,     # [num_starts]
     out_grad: FP,     # [num_starts, GENOME_DIM]
     num_starts: Int32,
@@ -977,13 +1166,15 @@ def _diff_material_grad_gpu_kernel(
     ambient: Float32,
     sh9_ibl_weight: Float32,
     gram_weight: Float32,
+    has_uv_mask: Int32,
+    has_scene_sh9: Int32,
+    inv_active_pix: Float32,
 ):
-    """Fused MAX GPU forward + full 32-parameter analytic backward (SH9 IBL + Gram style loss)
-    with shared-memory reduction.
+    """Fused MAX GPU forward + full 32-parameter analytic backward with optional UV-atlas
+    triangle mask, uploaded scene SH9 IBL coefficients, and exact 6-channel spatial Gram loss.
 
     Grid: `num_starts` blocks, Block: `_GPU_GRAD_BLOCK` (128) threads.
-    Each block evaluates all `W * H` pixels for candidate start `s = block_idx.x` and reduces
-    loss + all 32 gradients deterministically in shared memory with zero atomics.
+    Reuses a single 18 KiB shared reduction slab for both 6x6 Gram and 32-param gradient reduction.
     """
     var s = Int(block_idx.x)
     if s >= Int(num_starts):
@@ -992,53 +1183,64 @@ def _diff_material_grad_gpu_kernel(
     var w = Int(width)
     var h = Int(height)
     var npix = w * h
-    var inv_npix = Float32(1.0) / Float32(max(1, npix))
     var step = Float32(1.0) / Float32(max(w, h))
     var tptr = theta_batch.unsafe_offset(s * GENOME_DIM)
+    var pbuf = pred_scratch.unsafe_offset(s * npix * 3)
+    var sh_r, sh_g, sh_b = _load_sh9_from_ptr(sh9_coeffs, ambient, has_scene_sh9)
 
-    # Optional Pass 0: compute 3x3 RGB Gram matrix difference (G_pred - G_target) / N in shared memory
-    var sh_gram = stack_allocation[_GPU_GRAD_BLOCK * 9, Float32, address_space=AddressSpace.SHARED]()
-    var gram_diff = StaticTuple[Float32, 9](fill=Float32(0.0))
+    # Single shared-memory reduction slab (128 * 36 * 4 B = 18.4 KiB)
+    var sh_slab = stack_allocation[_GPU_GRAD_BLOCK * 36, Float32, address_space=AddressSpace.SHARED]()
+
+    # Optional Pass 0: 6-channel [R, G, B, dL/dx, dL/dy, Laplacian] spatial Gram matrix difference
+    var gram_diff6 = StaticTuple[Float32, 36](fill=Float32(0.0))
     var gram_loss_val = Float32(0.0)
     if gram_weight > Float32(0.0):
-        var loc_d = StaticTuple[Float32, 9](fill=Float32(0.0))
+        # Pass 0a: evaluate forward shaded RGB into per-start device scratch
         var pix0 = tid
         while pix0 < npix:
             var px = pix0 % w
             var py = pix0 // w
             var u = (Float32(px) + Float32(0.5)) / Float32(w)
             var v = (Float32(py) + Float32(0.5)) / Float32(h)
-            var pr, pg, pb = _eval_ggx_pixel(tptr, u, v, step, lx, ly, lz, light_int, ambient)
-            var tb = pix0 * 3
-            var tr = target_rgb.unsafe_offset(tb).unsafe_load()
-            var tg = target_rgb.unsafe_offset(tb + 1).unsafe_load()
-            var tbv = target_rgb.unsafe_offset(tb + 2).unsafe_load()
-            loc_d[0] += pr * pr - tr * tr
-            loc_d[1] += pr * pg - tr * tg
-            loc_d[2] += pr * pb - tr * tbv
-            loc_d[3] += pg * pr - tg * tr
-            loc_d[4] += pg * pg - tg * tg
-            loc_d[5] += pg * pb - tg * tbv
-            loc_d[6] += pb * pr - tbv * tr
-            loc_d[7] += pb * pg - tbv * tg
-            loc_d[8] += pb * pb - tbv * tbv
+            var pr, pg, pb = _eval_ggx_pixel_sh9(
+                tptr, u, v, step, lx, ly, lz, light_int, ambient, sh9_ibl_weight, sh_r, sh_g, sh_b
+            )
+            var pb_off = pix0 * 3
+            pbuf.unsafe_offset(pb_off).unsafe_store(pr)
+            pbuf.unsafe_offset(pb_off + 1).unsafe_store(pg)
+            pbuf.unsafe_offset(pb_off + 2).unsafe_store(pb)
             pix0 += _GPU_GRAD_BLOCK
-        comptime for k in range(9):
-            sh_gram[unsafe_offset=k * _GPU_GRAD_BLOCK + tid] = loc_d[k] * inv_npix
+        barrier()
+
+        # Pass 0b: accumulate 6x6 Gram difference over active UV-atlas pixels
+        var loc_d = StaticTuple[Float32, 36](fill=Float32(0.0))
+        var pix1 = tid
+        while pix1 < npix:
+            if has_uv_mask == 0 or uv_mask.unsafe_offset(pix1).unsafe_load() > Float32(0.0):
+                var px = pix1 % w
+                var py = pix1 // w
+                var fp = _spatial_feat6(pbuf, px, py, w, h)
+                var ft = _spatial_feat6(target_rgb, px, py, w, h)
+                comptime for a in range(6):
+                    comptime for b in range(6):
+                        loc_d[a * 6 + b] += fp[a] * fp[b] - ft[a] * ft[b]
+            pix1 += _GPU_GRAD_BLOCK
+        comptime for k in range(36):
+            sh_slab[unsafe_offset=k * _GPU_GRAD_BLOCK + tid] = loc_d[k] * inv_active_pix
         barrier()
         var gs = _GPU_GRAD_BLOCK // 2
         while gs > 0:
             if tid < gs:
-                comptime for k in range(9):
+                comptime for k in range(36):
                     var off = k * _GPU_GRAD_BLOCK + tid
-                    sh_gram[unsafe_offset=off] += sh_gram[unsafe_offset=off + gs]
+                    sh_slab[unsafe_offset=off] += sh_slab[unsafe_offset=off + gs]
             barrier()
             gs //= 2
-        comptime for k in range(9):
-            var dv = sh_gram[unsafe_offset=k * _GPU_GRAD_BLOCK]
-            gram_diff[k] = dv
+        comptime for k in range(36):
+            var dv = sh_slab[unsafe_offset=k * _GPU_GRAD_BLOCK]
+            gram_diff6[k] = dv
             gram_loss_val += dv * dv
-        gram_loss_val = gram_weight * gram_loss_val / Float32(9.0)
+        gram_loss_val = gram_weight * gram_loss_val / Float32(36.0)
         barrier()
 
     var local_g = StaticTuple[Float32, GENOME_DIM](fill=Float32(0.0))
@@ -1048,41 +1250,49 @@ def _diff_material_grad_gpu_kernel(
     while pix < npix:
         var px = pix % w
         var py = pix // w
-        var u = (Float32(px) + Float32(0.5)) / Float32(w)
-        var v = (Float32(py) + Float32(0.5)) / Float32(h)
-        var tb = pix * 3
-        var tr = target_rgb.unsafe_offset(tb).unsafe_load()
-        var tg = target_rgb.unsafe_offset(tb + 1).unsafe_load()
-        var tbv = target_rgb.unsafe_offset(tb + 2).unsafe_load()
-        local_loss += _accum_pixel_forward_and_grad(
-            tptr, u, v, step, tr, tg, tbv, lx, ly, lz, light_int, ambient, inv_npix, local_g,
-            sh9_ibl_weight, gram_weight, gram_diff,
-        )
+        var active = has_uv_mask == 0 or uv_mask.unsafe_offset(pix).unsafe_load() > Float32(0.0)
+        var extra_r = Float32(0.0)
+        var extra_g = Float32(0.0)
+        var extra_b = Float32(0.0)
+        if gram_weight > Float32(0.0):
+            extra_r, extra_g, extra_b = _gram6_pixel_rgb_grad(
+                pbuf, uv_mask, has_uv_mask, px, py, w, h, gram_diff6, gram_weight, inv_active_pix
+            )
+        if active or (gram_weight > Float32(0.0) and (extra_r != Float32(0.0) or extra_g != Float32(0.0) or extra_b != Float32(0.0))):
+            var u = (Float32(px) + Float32(0.5)) / Float32(w)
+            var v = (Float32(py) + Float32(0.5)) / Float32(h)
+            var tb = pix * 3
+            var tr = target_rgb.unsafe_offset(tb).unsafe_load()
+            var tg = target_rgb.unsafe_offset(tb + 1).unsafe_load()
+            var tbv = target_rgb.unsafe_offset(tb + 2).unsafe_load()
+            var l_pix = _accum_pixel_forward_and_grad(
+                tptr, u, v, step, tr, tg, tbv, lx, ly, lz, light_int, ambient,
+                inv_active_pix if active else Float32(0.0),
+                local_g, sh9_ibl_weight, sh_r, sh_g, sh_b, extra_r, extra_g, extra_b,
+            )
+            if active:
+                local_loss += l_pix
         pix += _GPU_GRAD_BLOCK
 
-    # Shared-memory reduction for loss and all 32 gradient lanes (128 * 33 * 4 B = 16.9 KiB)
-    var sh_loss = stack_allocation[_GPU_GRAD_BLOCK, Float32, address_space=AddressSpace.SHARED]()
-    var sh_grad = stack_allocation[_GPU_GRAD_BLOCK * GENOME_DIM, Float32, address_space=AddressSpace.SHARED]()
-
-    sh_loss[unsafe_offset=tid] = local_loss * inv_npix
+    # Reuse `sh_slab` for loss (lane 32) and all 32 gradient lanes (lanes 0..31)
     comptime for k in range(GENOME_DIM):
-        sh_grad[unsafe_offset=k * _GPU_GRAD_BLOCK + tid] = local_g[k]
+        sh_slab[unsafe_offset=k * _GPU_GRAD_BLOCK + tid] = local_g[k]
+    sh_slab[unsafe_offset=GENOME_DIM * _GPU_GRAD_BLOCK + tid] = local_loss * inv_active_pix
     barrier()
 
     var stride = _GPU_GRAD_BLOCK // 2
     while stride > 0:
         if tid < stride:
-            sh_loss[unsafe_offset=tid] += sh_loss[unsafe_offset=tid + stride]
-            comptime for k in range(GENOME_DIM):
+            comptime for k in range(GENOME_DIM + 1):
                 var off = k * _GPU_GRAD_BLOCK + tid
-                sh_grad[unsafe_offset=off] += sh_grad[unsafe_offset=off + stride]
+                sh_slab[unsafe_offset=off] += sh_slab[unsafe_offset=off + stride]
         barrier()
         stride //= 2
 
     if tid == 0:
-        out_loss.unsafe_offset(s).unsafe_store(sh_loss[unsafe_offset=0] + gram_loss_val)
+        out_loss.unsafe_offset(s).unsafe_store(sh_slab[unsafe_offset=GENOME_DIM * _GPU_GRAD_BLOCK] + gram_loss_val)
     if tid < GENOME_DIM:
-        out_grad.unsafe_offset(s * GENOME_DIM + tid).unsafe_store(sh_grad[unsafe_offset=tid * _GPU_GRAD_BLOCK])
+        out_grad.unsafe_offset(s * GENOME_DIM + tid).unsafe_store(sh_slab[unsafe_offset=tid * _GPU_GRAD_BLOCK])
 
 
 def _diff_material_adam_gpu_kernel(
@@ -1138,6 +1348,49 @@ def _diff_material_adam_gpu_kernel(
 # ---------------------------------------------------------------------------
 
 
+def rasterize_uv_atlas_mask(mesh: NativeMesh, width: Int, height: Int) -> List[Float32]:
+    """Rasterizes `mesh` UV triangles into a `[width * height]` binary coverage mask (`1.0` inside, `0.0` outside)."""
+    var w = max(1, width)
+    var h = max(1, height)
+    var mask = List[Float32](length=w * h, fill=Float32(0.0))
+    var vc = mesh.vertex_count()
+    var fc = len(mesh.indices) // 3
+    if vc < 3 or fc == 0 or len(mesh.texcoords) < vc * 2:
+        return mask^
+    var wf = Float32(w)
+    var hf = Float32(h)
+    for f in range(fc):
+        var i0 = mesh.indices[f * 3]
+        var i1 = mesh.indices[f * 3 + 1]
+        var i2 = mesh.indices[f * 3 + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var x0 = mesh.texcoords[i0 * 2] * wf
+        var y0 = mesh.texcoords[i0 * 2 + 1] * hf
+        var x1 = mesh.texcoords[i1 * 2] * wf
+        var y1 = mesh.texcoords[i1 * 2 + 1] * hf
+        var x2 = mesh.texcoords[i2 * 2] * wf
+        var y2 = mesh.texcoords[i2 * 2 + 1] * hf
+        var det = (y1 - y2) * (x0 - x2) + (x2 - x1) * (y0 - y2)
+        if abs(det) < Float32(1.0e-8):
+            continue
+        var inv_det = Float32(1.0) / det
+        var min_x = max(0, Int(min(x0, min(x1, x2))))
+        var max_x = min(w - 1, Int(max(x0, max(x1, x2))))
+        var min_y = max(0, Int(min(y0, min(y1, y2))))
+        var max_y = min(h - 1, Int(max(y0, max(y1, y2))))
+        for py in range(min_y, max_y + 1):
+            var dy = Float32(py) + Float32(0.5) - y2
+            for px in range(min_x, max_x + 1):
+                var dx = Float32(px) + Float32(0.5) - x2
+                var wa = ((y1 - y2) * dx + (x2 - x1) * dy) * inv_det
+                var wb = ((y2 - y0) * dx + (x0 - x2) * dy) * inv_det
+                var wc = Float32(1.0) - wa - wb
+                if wa >= Float32(-1.0e-4) and wb >= Float32(-1.0e-4) and wc >= Float32(-1.0e-4):
+                    mask[py * w + px] = Float32(1.0)
+    return mask^
+
+
 def _eval_loss_and_grad_cpu(
     theta: List[Float32],
     target_rgb: List[Float32],
@@ -1151,70 +1404,128 @@ def _eval_loss_and_grad_cpu(
     mut grad: List[Float32],
     sh9_ibl_weight: Float32 = Float32(0.0),
     gram_weight: Float32 = Float32(0.0),
+    uv_mask: List[Float32] = List[Float32](),
+    has_scene_sh9: Bool = False,
+    scene_sh9: StaticTuple[Float32, 27] = StaticTuple[Float32, 27](fill=Float32(0.0)),
 ) -> Float32:
-    """Compute Charbonnier-L1 + optional SH9 IBL + Gram style loss and exact analytic gradients for ALL 32 parameters."""
+    """Compute Charbonnier-L1 + optional UV-atlas mask + scene SH9 IBL + 6-channel spatial Gram loss
+    and exact analytic gradients for ALL 32 parameters."""
     var npix = width * height
-    var inv_npix = Float32(1.0) / Float32(max(1, npix))
+    var has_mask = Int32(1 if len(uv_mask) >= npix else 0)
+    var active_cnt = 0
+    if has_mask != 0:
+        for i in range(npix):
+            if uv_mask[i] > Float32(0.0):
+                active_cnt += 1
+    else:
+        active_cnt = npix
+    var inv_active = Float32(1.0) / Float32(max(1, active_cnt))
     var step = Float32(1.0) / Float32(max(width, height))
     var tptr = FP(unsafe_from_address=Int(theta.unsafe_ptr()))
+    var mask_ptr = FP(unsafe_from_address=Int(uv_mask.unsafe_ptr())) if has_mask != 0 else tptr
+    var targ_ptr = FP(unsafe_from_address=Int(target_rgb.unsafe_ptr()))
+
+    var sh_r: StaticTuple[Float32, 9]
+    var sh_g: StaticTuple[Float32, 9]
+    var sh_b: StaticTuple[Float32, 9]
+    if has_scene_sh9:
+        sh_r = StaticTuple[Float32, 9](fill=Float32(0.0))
+        sh_g = StaticTuple[Float32, 9](fill=Float32(0.0))
+        sh_b = StaticTuple[Float32, 9](fill=Float32(0.0))
+        comptime for k in range(9):
+            sh_r[k] = scene_sh9[k]
+            sh_g[k] = scene_sh9[9 + k]
+            sh_b[k] = scene_sh9[18 + k]
+    else:
+        sh_r, sh_g, sh_b = _default_studio_sh9(ambient)
+
     var acc_g = StaticTuple[Float32, GENOME_DIM](fill=Float32(0.0))
     var loss_acc: Float32 = 0.0
 
-    var gram_diff = StaticTuple[Float32, 9](fill=Float32(0.0))
+    var gram_diff6 = StaticTuple[Float32, 36](fill=Float32(0.0))
     var gram_loss_val = Float32(0.0)
+    var pred_rgb = List[Float32]()
     if gram_weight > Float32(0.0):
+        pred_rgb = List[Float32](length=npix * 3, fill=Float32(0.0))
         for py in range(height):
             var v = (Float32(py) + Float32(0.5)) / Float32(height)
             for px in range(width):
                 var u = (Float32(px) + Float32(0.5)) / Float32(width)
-                var pr, pg, pb = _eval_ggx_pixel(tptr, u, v, step, lx, ly, lz, light_int, ambient)
+                var pr, pg, pb = _eval_ggx_pixel_sh9(
+                    tptr, u, v, step, lx, ly, lz, light_int, ambient, sh9_ibl_weight, sh_r, sh_g, sh_b
+                )
                 var idx = (py * width + px) * 3
-                var tr = target_rgb[idx]
-                var tg = target_rgb[idx + 1]
-                var tbv = target_rgb[idx + 2]
-                gram_diff[0] += (pr * pr - tr * tr) * inv_npix
-                gram_diff[1] += (pr * pg - tr * tg) * inv_npix
-                gram_diff[2] += (pr * pb - tr * tbv) * inv_npix
-                gram_diff[3] += (pg * pr - tg * tr) * inv_npix
-                gram_diff[4] += (pg * pg - tg * tg) * inv_npix
-                gram_diff[5] += (pg * pb - tg * tbv) * inv_npix
-                gram_diff[6] += (pb * pr - tbv * tr) * inv_npix
-                gram_diff[7] += (pb * pg - tbv * tg) * inv_npix
-                gram_diff[8] += (pb * pb - tbv * tbv) * inv_npix
-        comptime for k in range(9):
-            gram_loss_val += gram_diff[k] * gram_diff[k]
-        gram_loss_val = gram_weight * gram_loss_val / Float32(9.0)
+                pred_rgb[idx] = pr
+                pred_rgb[idx + 1] = pg
+                pred_rgb[idx + 2] = pb
+        var p_ptr = FP(unsafe_from_address=Int(pred_rgb.unsafe_ptr()))
+        for py in range(height):
+            for px in range(width):
+                var p_idx = py * width + px
+                if has_mask != 0 and uv_mask[p_idx] <= Float32(0.0):
+                    continue
+                var fp = _spatial_feat6(p_ptr, px, py, width, height)
+                var ft = _spatial_feat6(targ_ptr, px, py, width, height)
+                comptime for a in range(6):
+                    comptime for b in range(6):
+                        gram_diff6[a * 6 + b] += (fp[a] * fp[b] - ft[a] * ft[b]) * inv_active
+        comptime for k in range(36):
+            gram_loss_val += gram_diff6[k] * gram_diff6[k]
+        gram_loss_val = gram_weight * gram_loss_val / Float32(36.0)
 
+    var p_ptr_b = FP(unsafe_from_address=Int(pred_rgb.unsafe_ptr())) if len(pred_rgb) > 0 else tptr
     for py in range(height):
         var v = (Float32(py) + Float32(0.5)) / Float32(height)
         for px in range(width):
-            var u = (Float32(px) + Float32(0.5)) / Float32(width)
-            var idx = (py * width + px) * 3
-            loss_acc += _accum_pixel_forward_and_grad(
-                tptr,
-                u,
-                v,
-                step,
-                target_rgb[idx],
-                target_rgb[idx + 1],
-                target_rgb[idx + 2],
-                lx,
-                ly,
-                lz,
-                light_int,
-                ambient,
-                inv_npix,
-                acc_g,
-                sh9_ibl_weight,
-                gram_weight,
-                gram_diff,
-            )
+            var p_idx = py * width + px
+            var active = has_mask == 0 or uv_mask[p_idx] > Float32(0.0)
+            var extra_r = Float32(0.0)
+            var extra_g = Float32(0.0)
+            var extra_b = Float32(0.0)
+            if gram_weight > Float32(0.0):
+                extra_r, extra_g, extra_b = _gram6_pixel_rgb_grad(
+                    p_ptr_b, mask_ptr, has_mask, px, py, width, height, gram_diff6, gram_weight, inv_active
+                )
+            if active or (gram_weight > Float32(0.0) and (extra_r != Float32(0.0) or extra_g != Float32(0.0) or extra_b != Float32(0.0))):
+                var u = (Float32(px) + Float32(0.5)) / Float32(width)
+                var idx = p_idx * 3
+                var l_pix = _accum_pixel_forward_and_grad(
+                    tptr,
+                    u,
+                    v,
+                    step,
+                    target_rgb[idx],
+                    target_rgb[idx + 1],
+                    target_rgb[idx + 2],
+                    lx,
+                    ly,
+                    lz,
+                    light_int,
+                    ambient,
+                    inv_active if active else Float32(0.0),
+                    acc_g,
+                    sh9_ibl_weight,
+                    sh_r,
+                    sh_g,
+                    sh_b,
+                    extra_r,
+                    extra_g,
+                    extra_b,
+                )
+                if active:
+                    loss_acc += l_pix
 
     var _ka_theta = Int(Pointer(to=theta))
+    var _ka_mask = Int(Pointer(to=uv_mask))
+    var _ka_pred = Int(Pointer(to=pred_rgb))
+    var _ka_targ = Int(Pointer(to=target_rgb))
     _ = _ka_theta
+    _ = _ka_mask
+    _ = _ka_pred
+    _ = _ka_targ
     for k in range(GENOME_DIM):
         grad[k] = acc_g[k]
-    return loss_acc * inv_npix + gram_loss_val
+    return loss_acc * inv_active + gram_loss_val
 
 
 def eval_analytic_grad(
@@ -1623,6 +1934,8 @@ struct MaterialFitConfig(Copyable, ImplicitlyCopyable, Movable):
     var ambient: Float32
     var sh9_ibl_weight: Float32
     var gram_loss_weight: Float32
+    var has_scene_sh9: Bool
+    var scene_sh9: StaticTuple[Float32, 27]
 
     def __init__(
         out self,
@@ -1645,6 +1958,23 @@ struct MaterialFitConfig(Copyable, ImplicitlyCopyable, Movable):
         self.ambient = ambient
         self.sh9_ibl_weight = sh9_ibl_weight
         self.gram_loss_weight = gram_loss_weight
+        self.has_scene_sh9 = False
+        self.scene_sh9 = StaticTuple[Float32, 27](fill=Float32(0.0))
+
+    def set_scene_sh9(
+        mut self,
+        sh_r: StaticTuple[Float32, 9],
+        sh_g: StaticTuple[Float32, 9],
+        sh_b: StaticTuple[Float32, 9],
+        weight: Float32 = Float32(1.0),
+    ):
+        """Attach scene 9-band SH diffuse IBL coefficients (`27` floats) for GPU/CPU fitting."""
+        comptime for k in range(9):
+            self.scene_sh9[k] = sh_r[k]
+            self.scene_sh9[9 + k] = sh_g[k]
+            self.scene_sh9[18 + k] = sh_b[k]
+        self.has_scene_sh9 = True
+        self.sh9_ibl_weight = _clamp(weight, Float32(0.0), Float32(1.0))
 
 
 struct MaterialFitResult(Copyable, Movable):
@@ -1683,15 +2013,28 @@ def _fit_batched_gpu(
     height: Int,
     cfg: MaterialFitConfig,
     name: String,
+    uv_mask: List[Float32] = List[Float32](),
 ) raises -> MaterialFitResult:
     """Execute ALL multi-start forward + analytic-backward + Adam iterations on MAX GPU."""
     var ns = len(starts)
     var npix = width * height
     var l = cfg.light_dir.normalized()
     var stream_h = max_stream_handle(ctx)
+    var has_mask = Int32(1 if len(uv_mask) >= npix else 0)
+    var active_cnt = 0
+    if has_mask != 0:
+        for i in range(npix):
+            if uv_mask[i] > Float32(0.0):
+                active_cnt += 1
+    else:
+        active_cnt = npix
+    var inv_active = Float32(1.0) / Float32(max(1, active_cnt))
+    var has_sh9 = Int32(1 if cfg.has_scene_sh9 else 0)
 
     var h_theta = ctx.enqueue_create_host_buffer[DType.float32](ns * GENOME_DIM)
     var h_target = ctx.enqueue_create_host_buffer[DType.float32](npix * 3)
+    var h_mask = ctx.enqueue_create_host_buffer[DType.float32](max(1, npix))
+    var h_sh9 = ctx.enqueue_create_host_buffer[DType.float32](27)
     var h_zeros = ctx.enqueue_create_host_buffer[DType.float32](ns * GENOME_DIM)
     var h_init_best = ctx.enqueue_create_host_buffer[DType.float32](ns)
     var h_loss = ctx.enqueue_create_host_buffer[DType.float32](ns)
@@ -1704,6 +2047,11 @@ def _fit_batched_gpu(
     var d_best_loss = ctx.enqueue_create_buffer[DType.float32](ns)
     var d_loss = ctx.enqueue_create_buffer[DType.float32](ns)
     var d_target = ctx.enqueue_create_buffer[DType.float32](npix * 3)
+    var d_mask = ctx.enqueue_create_buffer[DType.float32](max(1, npix))
+    var d_sh9 = ctx.enqueue_create_buffer[DType.float32](27)
+    var d_pred_scratch = ctx.enqueue_create_buffer[DType.float32](
+        ns * npix * 3 if cfg.gram_loss_weight > Float32(0.0) else 1
+    )
     ctx.synchronize()
 
     for s in range(ns):
@@ -1712,6 +2060,13 @@ def _fit_batched_gpu(
             h_theta[s * GENOME_DIM + k] = starts[s][k]
             h_zeros[s * GENOME_DIM + k] = Float32(0.0)
     _ = external_call["memcpy", Int](Int(h_target.unsafe_ptr()), Int(target_rgb.unsafe_ptr()), npix * 3 * 4)
+    if has_mask != 0:
+        _ = external_call["memcpy", Int](Int(h_mask.unsafe_ptr()), Int(uv_mask.unsafe_ptr()), npix * 4)
+    else:
+        for i in range(max(1, npix)):
+            h_mask[i] = Float32(1.0)
+    comptime for k in range(27):
+        h_sh9[k] = cfg.scene_sh9[k]
 
     ctx.enqueue_copy(d_theta, h_theta)
     ctx.enqueue_copy(d_best_theta, h_theta)
@@ -1719,6 +2074,8 @@ def _fit_batched_gpu(
     ctx.enqueue_copy(d_m2, h_zeros)
     ctx.enqueue_copy(d_best_loss, h_init_best)
     ctx.enqueue_copy(d_target, h_target)
+    ctx.enqueue_copy(d_mask, h_mask)
+    ctx.enqueue_copy(d_sh9, h_sh9)
 
     var adam_total = ns * GENOME_DIM
     var adam_block = 32
@@ -1733,6 +2090,9 @@ def _fit_batched_gpu(
     ctx.enqueue_function[_diff_material_grad_gpu_kernel](
         _dptr(d_theta),
         _dptr(d_target),
+        _dptr(d_mask),
+        _dptr(d_sh9),
+        _dptr(d_pred_scratch),
         _dptr(d_loss),
         _dptr(d_grad),
         Int32(ns),
@@ -1745,6 +2105,9 @@ def _fit_batched_gpu(
         cfg.ambient,
         cfg.sh9_ibl_weight,
         cfg.gram_loss_weight,
+        has_mask,
+        has_sh9,
+        inv_active,
         grid_dim=ns,
         block_dim=_GPU_GRAD_BLOCK,
     )
@@ -1786,6 +2149,9 @@ def _fit_batched_gpu(
         ctx.enqueue_function[_diff_material_grad_gpu_kernel](
             _dptr(d_theta),
             _dptr(d_target),
+            _dptr(d_mask),
+            _dptr(d_sh9),
+            _dptr(d_pred_scratch),
             _dptr(d_loss),
             _dptr(d_grad),
             Int32(ns),
@@ -1798,6 +2164,9 @@ def _fit_batched_gpu(
             cfg.ambient,
             cfg.sh9_ibl_weight,
             cfg.gram_loss_weight,
+            has_mask,
+            has_sh9,
+            inv_active,
             grid_dim=ns,
             block_dim=_GPU_GRAD_BLOCK,
         )
@@ -1852,12 +2221,12 @@ def fit_material_from_rgb(
     cfg: MaterialFitConfig = MaterialFitConfig(),
     name: String = "fitted_pbr",
     shared_ctx: Optional[DeviceContext] = None,
+    uv_mask: List[Float32] = List[Float32](),
 ) -> MaterialFitResult:
     """Inverse-fit a compact 32-param `ProceduralMaterialRecipe` to a target linear RGB photo.
 
-    When `cfg.use_gpu` is True (or `shared_ctx` is provided), executes the entire batched
-    multi-start forward + 32-param analytic-backward + Adam loop on the MAX GPU `DeviceContext`,
-    with deterministic CPU fallback when no GPU is available.
+    Supports optional UV-atlas triangle coverage mask (`uv_mask`), uploaded scene SH9 diffuse IBL
+    coefficients (`cfg.set_scene_sh9`), and differentiable 6-channel spatial Gram loss (`cfg.gram_loss_weight`).
     """
     var starts = List[List[Float32]](capacity=cfg.num_starts)
     for s in range(cfg.num_starts):
@@ -1866,9 +2235,9 @@ def fit_material_from_rgb(
     if cfg.use_gpu or Bool(shared_ctx):
         try:
             if shared_ctx:
-                return _fit_batched_gpu(shared_ctx.value(), starts, target_rgb, width, height, cfg, name)
+                return _fit_batched_gpu(shared_ctx.value(), starts, target_rgb, width, height, cfg, name, uv_mask)
             var ctx = DeviceContext()
-            return _fit_batched_gpu(ctx, starts, target_rgb, width, height, cfg, name)
+            return _fit_batched_gpu(ctx, starts, target_rgb, width, height, cfg, name, uv_mask)
         except:
             pass
 
@@ -1880,7 +2249,7 @@ def fit_material_from_rgb(
     for s in range(cfg.num_starts):
         var sc = _eval_loss_and_grad_cpu(
             starts[s], target_rgb, width, height, l.x, l.y, l.z, cfg.light_intensity, cfg.ambient, grad,
-            cfg.sh9_ibl_weight, cfg.gram_loss_weight,
+            cfg.sh9_ibl_weight, cfg.gram_loss_weight, uv_mask, cfg.has_scene_sh9, cfg.scene_sh9,
         )
         if sc < best_init_score:
             best_init_score = sc
@@ -1899,7 +2268,7 @@ def fit_material_from_rgb(
     var best_theta = theta.copy()
     var init_loss = _eval_loss_and_grad_cpu(
         theta, target_rgb, width, height, l.x, l.y, l.z, cfg.light_intensity, cfg.ambient, grad,
-        cfg.sh9_ibl_weight, cfg.gram_loss_weight,
+        cfg.sh9_ibl_weight, cfg.gram_loss_weight, uv_mask, cfg.has_scene_sh9, cfg.scene_sh9,
     )
     var best_loss = init_loss
     history.append(init_loss)
@@ -1923,7 +2292,7 @@ def fit_material_from_rgb(
 
         var cur_loss = _eval_loss_and_grad_cpu(
             theta, target_rgb, width, height, l.x, l.y, l.z, cfg.light_intensity, cfg.ambient, grad,
-            cfg.sh9_ibl_weight, cfg.gram_loss_weight,
+            cfg.sh9_ibl_weight, cfg.gram_loss_weight, uv_mask, cfg.has_scene_sh9, cfg.scene_sh9,
         )
         history.append(cur_loss)
         if cur_loss < best_loss:

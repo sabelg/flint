@@ -12,7 +12,7 @@ Deterministic pure-Mojo 1.2 XPBD cloth and grapple-rope solvers supporting:
 
 100% Pure Mojo 1.2 — zero C/C++ wrapper libraries, zero ML imports.
 """
-from std.collections import List
+from std.collections import Dict, List
 from std.utils import StaticTuple
 from std.math import abs, acos, cos, floor, isfinite, max, min, pi, sin, sqrt
 from flint.assets.model import NativeMesh
@@ -1478,6 +1478,9 @@ struct TetMesh(Copyable, Movable):
     var split_vertices: Int
     var steps_run: Int
     var active: Bool
+    var _cached_boundary_tris: List[Int]
+    var _cached_torn_tets: Int
+    var _cached_tet_count: Int
 
     def __init__(out self):
         self.position = List[Vec3]()
@@ -1497,6 +1500,9 @@ struct TetMesh(Copyable, Movable):
         self.split_vertices = 0
         self.steps_run = 0
         self.active = True
+        self._cached_boundary_tris = List[Int]()
+        self._cached_torn_tets = -1
+        self._cached_tet_count = -1
 
     def add_vertex(mut self, pos: Vec3, inv_mass: Float32 = 1.0) -> Int:
         var idx = len(self.position)
@@ -1541,6 +1547,7 @@ struct TetMesh(Copyable, Movable):
         self.tets.append(
             TetElement(a0, a1, a2, a3, inv_res[2], v0, mu, lam, max(Float32(0.0), tear_strain), Float32(0.0), Float32(0.0), False)
         )
+        self._cached_tet_count = -1
         return True
 
     @staticmethod
@@ -1594,6 +1601,7 @@ struct TetMesh(Copyable, Movable):
                         _ = mesh.add_tet(v100, v001, v101, v111, youngs_modulus, poisson_ratio, tear_strain)
                         _ = mesh.add_tet(v011, v010, v001, v111, youngs_modulus, poisson_ratio, tear_strain)
                         _ = mesh.add_tet(v100, v010, v001, v111, youngs_modulus, poisson_ratio, tear_strain)
+        mesh.ensure_boundary_cache()
         return mesh^
 
     def total_rest_volume(self) -> Float32:
@@ -1836,6 +1844,8 @@ struct TetMesh(Copyable, Movable):
                 self.position[i].z = self.previous[i].z + dz * keep_t
             self.velocity[i] = _clamp_vel((self.position[i] - self.previous[i]) * (Float32(1.0) / safe_h))
         self.steps_run += 1
+        if self._cached_torn_tets != self.torn_tets or self._cached_tet_count != len(self.tets):
+            self.ensure_boundary_cache()
 
     def step(mut self, dt: Float32, substeps: Int = 4, iterations: Int = 3):
         """Standalone convenience stepper when not coupled to `PhysicsWorld`."""
@@ -1846,23 +1856,19 @@ struct TetMesh(Copyable, Movable):
         for sub in range(n_sub):
             self.step_substep(h, Float32(sub) * h, empty_colliders, empty_bodies, iterations)
 
-    def to_native_mesh(self, name: String = "tet_softbody") -> NativeMesh:
-        """Extracts outward-oriented boundary triangles of all intact tetrahedra into a
-        render-ready `NativeMesh` with smooth vertex normals."""
-        var mesh = NativeMesh(name)
-        var nv = len(self.position)
-        if nv == 0 or len(self.tets) == 0:
-            return mesh^
-        # Collect all 4 faces per intact tet; interior shared faces appear twice and cancel
-        var f_a = List[Int]()
-        var f_b = List[Int]()
-        var f_c = List[Int]()
-        var f_keys = List[UInt64]()
-        for ti in range(len(self.tets)):
+    def _build_boundary_tris_on(self) -> List[Int]:
+        """O(N) hash-paired extraction of outward-oriented boundary triangles for all intact tets."""
+        var nt = len(self.tets)
+        var f_a = List[Int](capacity=nt * 4)
+        var f_b = List[Int](capacity=nt * 4)
+        var f_c = List[Int](capacity=nt * 4)
+        var is_interior = List[Bool](capacity=nt * 4)
+        var seen = Dict[UInt64, Int]()
+
+        for ti in range(nt):
             ref t = self.tets[ti]
             if t.broken:
                 continue
-            # 4 outward faces of positively oriented tet (i0, i1, i2, i3)
             var faces = StaticTuple[StaticTuple[Int, 3], 4](
                 StaticTuple[Int, 3](t.i0, t.i2, t.i1),
                 StaticTuple[Int, 3](t.i0, t.i1, t.i3),
@@ -1881,25 +1887,55 @@ struct TetMesh(Copyable, Movable):
                 if s0 > s1:
                     var tmp = s0; s0 = s1; s1 = tmp
                 var key = (UInt64(s0) << 42) | (UInt64(s1) << 21) | UInt64(s2)
-                f_a.append(a); f_b.append(b); f_c.append(c); f_keys.append(key)
+                var cur_idx = len(f_a)
+                f_a.append(a); f_b.append(b); f_c.append(c)
+                var prev_idx = seen.get(key, -1)
+                if prev_idx >= 0:
+                    is_interior[prev_idx] = True
+                    is_interior.append(True)
+                    seen[key] = -2
+                elif prev_idx == -2:
+                    is_interior.append(True)
+                else:
+                    is_interior.append(False)
+                    seen[key] = cur_idx
 
-        var nf = len(f_keys)
-        var is_interior = List[Bool](length=nf, fill=False)
-        for i in range(nf):
-            if is_interior[i]:
-                continue
-            var ki = f_keys[i]
-            for j in range(i + 1, nf):
-                if not is_interior[j] and f_keys[j] == ki:
-                    is_interior[i] = True
-                    is_interior[j] = True
-                    break
+        var out = List[Int](capacity=nt * 3)
+        for i in range(len(f_a)):
+            if not is_interior[i]:
+                out.append(f_a[i])
+                out.append(f_b[i])
+                out.append(f_c[i])
+        return out^
+
+    def ensure_boundary_cache(mut self):
+        """Rebuilds cached boundary faces in O(N) only when topology changed (`torn_tets` or tet count)."""
+        if self._cached_torn_tets == self.torn_tets and self._cached_tet_count == len(self.tets):
+            return
+        self._cached_boundary_tris = self._build_boundary_tris_on()
+        self._cached_torn_tets = self.torn_tets
+        self._cached_tet_count = len(self.tets)
+
+    def to_native_mesh(self, name: String = "tet_softbody") -> NativeMesh:
+        """Extracts outward-oriented boundary triangles of all intact tetrahedra into a
+        render-ready `NativeMesh` with smooth vertex normals in O(N) using cached boundary hashes."""
+        var mesh = NativeMesh()
+        mesh.name = name
+        var nv = len(self.position)
+        if nv == 0 or len(self.tets) == 0:
+            return mesh^
+
+        var use_cache = (self._cached_torn_tets == self.torn_tets and self._cached_tet_count == len(self.tets))
+        var fallback_tris = List[Int]()
+        if not use_cache:
+            fallback_tris = self._build_boundary_tris_on()
 
         var accum_n = List[Vec3](length=nv, fill=Vec3())
-        for i in range(nf):
-            if is_interior[i]:
-                continue
-            var a = f_a[i]; var b = f_b[i]; var c = f_c[i]
+        var tri_count = (len(self._cached_boundary_tris) if use_cache else len(fallback_tris)) // 3
+        for ti in range(tri_count):
+            var a = self._cached_boundary_tris[ti * 3] if use_cache else fallback_tris[ti * 3]
+            var b = self._cached_boundary_tris[ti * 3 + 1] if use_cache else fallback_tris[ti * 3 + 1]
+            var c = self._cached_boundary_tris[ti * 3 + 2] if use_cache else fallback_tris[ti * 3 + 2]
             mesh.indices.append(a)
             mesh.indices.append(b)
             mesh.indices.append(c)

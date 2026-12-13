@@ -416,6 +416,7 @@ struct ShallowWaterGrid(Copyable, Movable):
         for i in range(len(self.vel_x)):
             self.vel_x[i] = vx
             self.vel_z[i] = vz
+        self.gpu_dirty = True
 
     def add_splash(mut self, world_x: Float32, world_z: Float32, radius: Float32, delta_h: Float32):
         """Injects a localized Gaussian surface displacement (splash/drop) into the heightfield."""
@@ -439,6 +440,7 @@ struct ShallowWaterGrid(Copyable, Movable):
                     var w = Float32(1.0) / (Float32(1.0) + d2 * inv_2r2 * Float32(4.0))
                     var k = iz * self.nx + ix
                     self.depth[k] = max(Float32(0.01), self.depth[k] + delta_h * w)
+        self.gpu_dirty = True
 
     def add_wake_impulse(
         mut self,
@@ -481,6 +483,7 @@ struct ShallowWaterGrid(Copyable, Movable):
                 elif abs(body_vel.y) > Float32(0.1):
                     var dh = max(Float32(-0.35), min(Float32(0.35), -body_vel.y * Float32(0.04) * strength * falloff))
                     self.depth[k] = max(Float32(0.01), self.depth[k] + dh)
+        self.gpu_dirty = True
 
     def step(
         mut self,

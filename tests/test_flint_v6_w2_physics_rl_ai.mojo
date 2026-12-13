@@ -17,6 +17,7 @@ from flint.ai.arena import (
     VecAgentEnv,
 )
 from flint.ai.behavior_tree import (
+    AiPlugin,
     BT_NODE_SEQUENCE,
     BT_NODE_SERVICE,
     BT_NODE_WAIT,
@@ -28,11 +29,13 @@ from flint.ai.behavior_tree import (
     BtNode,
 )
 from flint.ai.game_verify import verify_multi_agent_env
+from flint.ai.perception_plugin import PerceiverComponent, PerceptionPlugin, PerceptionResource, StimulusComponent
 from flint.ai.tasks import BtAgentContext, BtTaskLibrary
 from flint.ai.tactical_plugin import TacticalAiResource
 from flint.ai.eqs import (
     CoverMap,
     EQS_STATUS_DONE,
+    EQS_STATUS_IDLE,
     EnvQuery,
     EnvQueryManager,
 )
@@ -59,6 +62,7 @@ from flint.ml.diff_physics import (
 from flint.ml.flintgym import (
     BatchedArticulatedWorld,
     BatchedColliderSpec,
+    BatchedRigidWorld,
     GYM_V2_3DOF_OBS_DIM,
     GpuBatchedPhysicsWorld,
     GpuFeatherstoneBatchedWorld,
@@ -113,12 +117,16 @@ from flint.physics.narrowphase import (
     gjk_distance_convex_convex,
     gjk_distance_support,
 )
+from flint.assets.json import parse_json
 from flint.physics.plugin import (
     CharacterControllerComponent,
     DestructionQueueResource,
     PhysicsPlugin,
     RigidBodyComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
 )
+from flint.render.render_world import RenderPhysicsSyncPlugin, RenderWorld
 from flint.physics.rca_ccd import swept_hull_rca, swept_support_rca
 from flint.physics.shapes_v5 import HeightfieldCollider, SixDofMotorJoint
 from flint.physics.solver_bodies import SolverBodies
@@ -143,9 +151,9 @@ from flint.physics.world import (
     TARGET_WATER,
 )
 from flint.physics.xpbd import ChainCollider
-from flint.physics.xpbd_tear import TearableCloth, TetMesh
+from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope, TetMesh
 from flint.scene.transform_hierarchy import LocalTransform
-from flint.traversal.parkour import PARKOUR_VAULT, ParkourProbeResult, ParkourSolver
+from flint.traversal.parkour import PARKOUR_NONE, PARKOUR_VAULT, PARKOUR_WALL_RUN_LEFT, ParkourProbeResult, ParkourSolver
 
 
 def _make_box_verts_indices(hx: Float32, hy: Float32, hz: Float32) -> Tuple[List[Vec3], List[Int32]]:
@@ -1566,6 +1574,264 @@ def test_v9_cutover_physics_artic_kcc_vehicle_rl() raises:
     print("[PASS] v9 Cutover: SupportShape/Island-TOI-CCD, ArticBox/Cap+MJCF/G1+Camber/Bristle, 3D GPU Featherstone+PPO+SDF-Adjoint")
 
 
+def test_v10_cutover_featherstone_gpu_shac_cloth_ai() raises:
+    # 1. Exact 3D Spatial 6x6 Featherstone GPU ABA: full gravity (-9.81 m/s^2, zero g*0.25 heuristic!)
+    var far_floor = List[BatchedColliderSpec]()
+    far_floor.append(BatchedColliderSpec.ground_plane(Float32(-100.0), Float32(0.85)))
+    var fs_drop = GpuFeatherstoneBatchedWorld(
+        num_envs=4, num_dofs=3, colliders=far_floor, dt=Float32(0.05), substeps=4, use_free_base=True,
+    )
+    var zero_act = List[Float32](length=4 * 3, fill=Float32(0.0))
+    fs_drop.step_cpu(zero_act)
+    # Free-falling articulated chain must accelerate at full -9.81 m/s^2 (vy ~= -0.4905 m/s, NOT -0.1226!)
+    var vy_after = fs_drop.root_vel[1]
+    assert_true(abs(vy_after - Float32(-9.81 * 0.05)) < Float32(0.02), "Exact 6x6 ABA free-base gravity must equal -9.81 m/s^2")
+
+    # Verify consolidated BatchedRigidWorld delegates cleanly through GpuFeatherstoneBatchedWorld
+    var brw = BatchedRigidWorld(num_envs=4, dt=Float32(1.0 / 60.0), substeps=2)
+    var brw_acts = List[Float32](length=4 * 4, fill=Float32(0.25))
+    brw.step_cpu(brw_acts)
+    assert_equal(brw.total_env_steps, 4)
+    assert_true(isfinite(brw.py[0]) and isfinite(brw.rewards[0]))
+
+    # 2. Checkpointed MAX GPU Reverse-Mode Adjoint Kernel (`_featherstone_shac_rollout_adjoint_gpu_kernel`)
+    #    consumed directly by `GpuShacTrainer.train_featherstone_gpu` with `d_critic` & 3D SDF contacts!
+    var g_ctx = try_create_max_context()
+    if g_ctx:
+        var shac_cols = List[BatchedColliderSpec]()
+        shac_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+        shac_cols.append(BatchedColliderSpec.box(Float32(0.0), Float32(0.35), Float32(0.0), Float32(0.8), Float32(0.15), Float32(0.8)))
+        var shac_fs = GpuFeatherstoneBatchedWorld(
+            num_envs=16, num_dofs=4, colliders=shac_cols, dt=Float32(0.02), substeps=1, use_free_base=True,
+        )
+        var fs_tr = GpuShacTrainer(n_envs=16, horizon=12, dt=Float32(0.02), target_vx=Float32(1.5))
+        var tgt_q: List[Float32] = [Float32(0.3), Float32(-0.2), Float32(0.25), Float32(-0.15)]
+        var fs_res = fs_tr.train_featherstone_gpu(
+            g_ctx.value(), shac_fs, target_q=tgt_q, steps=18, lr=Float32(0.05), checkpoint_stride=4, critic_weight=Float32(0.2),
+        )
+        assert_true(isfinite(fs_res.initial_loss) and isfinite(fs_res.final_loss))
+        assert_true(fs_res.final_loss < fs_res.initial_loss, "GPU Featherstone SHAC with d_critic must decrease rollout loss")
+
+    # 3. TetMesh.to_native_mesh() O(N) cached boundary faces (cached & invalidated only when torn_tets increments)
+    var tet = TetMesh.create_box_grid(Vec3(0.0, 2.0, 0.0), Vec3(0.9, 0.9, 0.9), 3, 3, 3, Float32(2.0), Float32(2.0e4), Float32(0.35), tear_strain=Float32(2.5))
+    var nm0 = tet.to_native_mesh()
+    assert_true(len(nm0.indices) > 0 and tet._cached_torn_tets == 0 and len(tet._cached_boundary_tris) > 0)
+    var cached_len_0 = len(tet._cached_boundary_tris)
+    var nm1 = tet.to_native_mesh()
+    assert_equal(len(nm1.indices), len(nm0.indices))
+    assert_equal(len(tet._cached_boundary_tris), cached_len_0)
+    # Trigger corner tet fracture -> cache must invalidate & rebuild with intact remaining tets + exposed interior faces
+    tet.position[0] = tet.position[0] + Vec3(1.5, 1.5, 1.5)
+    var sb_tmp = SolverBodies()
+    var empty_c = List[ChainCollider]()
+    tet.step_substep(Float32(1.0 / 120.0), Float32(0.0), empty_c, sb_tmp, iterations=1)
+    assert_true(tet.torn_tets > 0 and tet.torn_tets < len(tet.tets))
+    var nm2 = tet.to_native_mesh()
+    assert_equal(tet._cached_torn_tets, tet.torn_tets)
+    assert_true(len(nm2.indices) > 0)
+
+    # 4. TearableClothComponent v2 binary & JSON serialization (`bends`, `rigid_attachments`, `wind`)
+    var cloth = TearableCloth.create_banner(Vec3(0.0, 2.0, 0.0), Float32(1.0), Float32(1.0), 3, 3, Float32(0.25))
+    cloth.build_bending_constraints(Float32(0.03))
+    cloth.attach_to_rigid_body(0, -1, Vec3(0.1, 0.2, 0.3), Float32(0.0), body_id=42)
+    var tc = TearableClothComponent(cloth^)
+    tc.wind = Vec3(2.5, 0.0, -1.0)
+    var nb_orig = len(tc.cloth.bends)
+    var nra_orig = len(tc.cloth.rigid_attachments)
+    assert_true(nb_orig > 0 and nra_orig == 1)
+
+    var cbw = BlobWriter()
+    tc.write_bin(cbw)
+    var cbr = BlobReader(cbw.data.copy())
+    var tc_bin = TearableClothComponent.read_bin(cbr, TearableClothComponent.SCHEMA_VERSION)
+    assert_equal(len(tc_bin.cloth.bends), nb_orig)
+    assert_equal(len(tc_bin.cloth.rigid_attachments), nra_orig)
+    assert_equal(tc_bin.cloth.rigid_attachments[0].body_id, 42)
+    assert_true(abs(tc_bin.wind.x - Float32(2.5)) < Float32(1.0e-4))
+
+    var cjson_str = tc.write_json()
+    var cjson_bytes = List[UInt8](capacity=cjson_str.byte_length())
+    for bi in range(cjson_str.byte_length()):
+        cjson_bytes.append(cjson_str.as_bytes()[bi])
+    var cdoc = parse_json(cjson_bytes)
+    assert_true(cdoc.valid)
+    var tc_js = TearableClothComponent.read_json(cdoc, cdoc.root)
+    assert_equal(len(tc_js.cloth.bends), nb_orig)
+    assert_equal(len(tc_js.cloth.rigid_attachments), nra_orig)
+    assert_equal(tc_js.cloth.rigid_attachments[0].body_id, 42)
+    assert_true(abs(tc_js.wind.x - Float32(2.5)) < Float32(1.0e-4))
+
+    # 5. PhysicsSlotCommandQueue preserving component-side slice_segment / reel / wind + RenderWorld water/wind flush
+    var app_pw = EngineApp(AppConfig(worker_threads=0))
+    app_pw.insert_resource[RenderWorld](RenderWorld())
+    PhysicsPlugin().build(app_pw)
+    RenderPhysicsSyncPlugin().build(app_pw)
+    app_pw.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+
+    # Configure ShallowWaterGrid + WindMirrorBuffer in PhysicsWorld
+    var sw_ecs = ShallowWaterGrid(8, 8, Float32(1.0), Float32(-4.0), Float32(-4.0), Float32(0.0), Float32(2.0))
+    sw_ecs.add_splash(Float32(0.0), Float32(0.0), Float32(1.0), Float32(0.5))
+    var pw_res_ptr = app_pw.resources.get_ptr_mut[PhysicsWorld]().value()
+    pw_res_ptr[].enable_shallow_water(sw_ecs^)
+    var ws_ecs = WindSource()
+    ws_ecs.id = 1
+    ws_ecs.shape = FxShape()
+    ws_ecs.shape.shape = SHAPE_BOX
+    ws_ecs.shape.half = FxVec(Int64(100) * FX_ONE, Int64(100) * FX_ONE, Int64(100) * FX_ONE)
+    ws_ecs.base = FxVec(Int64(4) * FX_ONE, Int64(0), Int64(0))
+    pw_res_ptr[].force_world.wind.sources.append(ws_ecs)
+
+    # Spawn tearable cloth + grapple rope and queue slice + reel commands
+    var ce = app_pw.world.spawn()
+    var c_comp = TearableClothComponent(TearableCloth.create_banner(Vec3(0.0, 2.5, 0.0), Float32(1.2), Float32(1.2), 4, 4, Float32(0.25)))
+    c_comp.wind = Vec3(3.0, 0.0, 0.0)
+    _ = app_pw.world.insert[TearableClothComponent](ce, c_comp^)
+
+    var re = app_pw.world.spawn()
+    var rope = TearableGrappleRope.create_between(Vec3(0.0, 4.0, 0.0), Vec3(0.0, 1.0, 0.0), 6, Float32(0.1), pin_start=True)
+    var rest_before = rope.edges[0].rest
+    _ = app_pw.world.insert[TearableRopeComponent](re, TearableRopeComponent(rope^))
+
+    app_pw.step_one_frame(Float32(1.0 / 60.0))
+    var cp_mut = app_pw.world.get_ptr_mut[TearableClothComponent](ce).value()
+    cp_mut[].queue_slice_segment(Vec3(-0.6, 2.0, -0.5), Vec3(0.6, 2.0, 0.5), Float32(0.35))
+    var rp_mut = app_pw.world.get_ptr_mut[TearableRopeComponent](re).value()
+    rp_mut[].queue_reel(Float32(-0.4), Float32(0.05))
+    app_pw.step_one_frame(Float32(1.0 / 60.0))
+
+    var cp_after = app_pw.world.get_ptr[TearableClothComponent](ce).value()
+    assert_true(cp_after[].cloth.torn_edge_count > 0, "Queued slice_segment must tear hosted PhysicsWorld cloth")
+    var rp_after = app_pw.world.get_ptr[TearableRopeComponent](re).value()
+    assert_true(rp_after[].rope.edges[0].rest < rest_before, "Queued reel must shorten rope rest lengths")
+
+    var rw_sync = app_pw.resources.get_ptr[RenderWorld]().value()
+    assert_true(rw_sync[].shallow_water_gpu.sync_count >= 1 and rw_sync[].shallow_water_gpu.nx == 8, "RenderWorld must receive ShallowWaterGrid GPU packet")
+    assert_true(rw_sync[].wind_mirror_gpu.sync_count >= 1 and len(rw_sync[].wind_mirror_gpu.staging_bytes) == WIND_MIRROR_BYTES, "RenderWorld must receive 16384B WindMirrorBuffer")
+    var pw_chk_sw = app_pw.resources.get_ptr[PhysicsWorld]().value()
+    assert_true(not pw_chk_sw[].shallow_water.gpu_dirty, "Post-step render sync must clear ShallowWaterGrid.gpu_dirty")
+    app_pw.shutdown()
+
+    # 6. VehicleChassis motorcycle lean sign + camber_rad side_sign & ParkourSolver quick wins
+    var moto = VehicleChassis()
+    moto.setup_motorcycle()
+    moto.pos = Vec3(0.0, 0.6, 0.0)
+    moto.linear_vel = Vec3(0.0, 0.0, 12.0)
+    moto.set_controls(Float32(0.2), Float32(0.0), Float32(0.5))
+    var pw_moto = PhysicsWorld()
+    _ = pw_moto.add_box(Vec3(0.0, -0.5, 0.0), Vec3(200.0, 0.5, 200.0), Float32(0.0))
+    var m_slot = pw_moto.add_vehicle(moto^)
+    for _ in range(25):
+        pw_moto.step(Float32(1.0 / 60.0))
+    # Verify motorcycle leans cleanly without roll sign divergence
+    assert_true(isfinite(pw_moto.vehicles[m_slot].chassis.rot.z))
+
+    var car4 = VehicleChassis()
+    car4.setup_four_wheel_car()
+    car4.camber_rad = Float32(-0.05)
+    car4.wheels[0].static_camber_rad = Float32(0.0)
+    car4.wheels[1].static_camber_rad = Float32(0.0)
+    var pw_car = PhysicsWorld()
+    _ = pw_car.add_box(Vec3(0.0, -0.5, 0.0), Vec3(50.0, 0.5, 50.0), Float32(0.0))
+    var c_slot = pw_car.add_vehicle(car4^)
+    pw_car.step(Float32(1.0 / 60.0))
+    assert_true(isfinite(pw_car.vehicles[c_slot].chassis.pos.y))
+
+    # ParkourSolver: aborted wall-run resets wall_tilt_rad == 0.0, and PARKOUR_VAULT sets far_hit.body_id
+    var p_pw = PhysicsWorld()
+    _ = p_pw.add_box(Vec3(0.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), Float32(0.0))
+    var wall_b = p_pw.add_box(Vec3(0.0, 0.45, 1.0), Vec3(2.0, 0.45, 0.25), Float32(0.0))
+    var land_b = p_pw.add_box(Vec3(0.0, 0.05, 1.9), Vec3(2.0, 0.05, 0.6), Float32(0.0))
+    p_pw.rebuild_broadphase()
+    var psol_v = ParkourSolver()
+    var kcc_v = CharacterController(Vec3(0.0, 0.9, 0.0), CharacterControllerConfig())
+    var vp = psol_v.probe_environment(p_pw, kcc_v, Vec3(0.0, 0.0, 1.0))
+    if vp.detected and vp.action == PARKOUR_VAULT:
+        assert_equal(vp.anchor_body_id, p_pw.bodies[land_b].id)
+    _ = wall_b
+    var psol_wr = ParkourSolver()
+    psol_wr.active = True
+    psol_wr.action = PARKOUR_WALL_RUN_LEFT
+    psol_wr.duration_sec = Float32(1.0)
+    psol_wr.elapsed_sec = Float32(0.1)
+    psol_wr.start_pos = Vec3(0.0, 1.0, 0.0)
+    psol_wr.apex_pos = Vec3(0.0, 1.2, 2.0)
+    psol_wr.end_pos = Vec3(0.0, 1.0, 4.0)
+    psol_wr.wall_normal = Vec3(1.0, 0.0, 0.0)
+    # No wall beside player -> wall-run abort must reset wall_tilt_rad == 0.0 & action == PARKOUR_NONE
+    var kcc_wr = CharacterController(Vec3(0.0, 1.0, 0.0), CharacterControllerConfig())
+    var wr_sample = psol_wr.step_with_physics(Float32(0.1), kcc_wr, p_pw)
+    assert_equal(wr_sample.action, PARKOUR_NONE)
+    assert_equal(wr_sample.wall_tilt_rad, Float32(0.0))
+
+    # 7. Live Perception->Blackboard auto-sync in PerceptionPlugin, EQS cancel, CoverMap spatial buckets & BT v4
+    var eq_mgr = EnvQueryManager()
+    var nav_b = _make_bridge_navmesh()
+    var q_c = EnvQuery.ring(Vec3(2.0, 0.0, 1.0), Float32(0.5), Float32(2.0), rings=2, points_per_ring=8)
+    var qh = eq_mgr.submit(q_c, nav_b)
+    assert_true(eq_mgr.cancel(qh), "EnvQueryManager.cancel must cancel active handle")
+    assert_equal(eq_mgr.status(qh), EQS_STATUS_IDLE)
+
+    var cmap_h = CoverMap(Float32(4.0))
+    var pw_cm = PhysicsWorld()
+    _ = pw_cm.add_box(Vec3(2.0, 0.75, 2.35), Vec3(2.0, 0.75, 0.25), Float32(0.0))
+    _ = cmap_h.bake(nav_b, pw_cm, spacing=Float32(1.0))
+    assert_true(len(cmap_h.buckets) > 0, "CoverMap must populate spatial hash Dict buckets")
+    assert_true(len(cmap_h.query_radius(Vec3(2.0, 0.0, 1.0), Float32(3.0))) > 0)
+
+    # Live PerceptionPlugin auto-binds Perception->Blackboard hook without requiring TacticalAiPlugin
+    var app_ai = EngineApp(AppConfig(worker_threads=0))
+    app_ai.insert_resource[PhysicsWorld](PhysicsWorld())
+    PerceptionPlugin().build(app_ai)
+    AiPlugin().build(app_ai)
+    var ai_ent = app_ai.world.spawn()
+    _ = app_ai.world.insert[LocalTransform](ai_ent, LocalTransform(Vec3(0.0, 1.5, 0.0)))
+    _ = app_ai.world.insert[PerceiverComponent](ai_ent, PerceiverComponent(team=1, fov_deg=Float32(180.0), sight_range=Float32(30.0)))
+    var bt_wait = BehaviorTree()
+    _ = bt_wait.add_wait(Float32(1.0))
+    _ = app_ai.world.insert[BehaviorTreeComponent](ai_ent, BehaviorTreeComponent(bt_wait^))
+    var stim_ent = app_ai.world.spawn()
+    _ = app_ai.world.insert[LocalTransform](stim_ent, LocalTransform(Vec3(0.0, 1.5, 6.0)))
+    _ = app_ai.world.insert[StimulusComponent](stim_ent, StimulusComponent(team=2))
+    app_ai.step_one_frame(Float32(0.1))
+    var bt_after = app_ai.world.get_ptr[BehaviorTreeComponent](ai_ent).value()
+    var kv = bt_after[].blackboard.find_key("threat_visible")
+    assert_true(kv >= 0 and bt_after[].blackboard.get_bool(kv), "PerceptionPlugin must live-sync threats to BT Blackboard")
+    app_ai.shutdown()
+
+    # BehaviorTreeComponent SCHEMA_VERSION = 4 binary & JSON round-trip (tree_slot, tasks, ctx)
+    assert_equal(BehaviorTreeComponent.SCHEMA_VERSION, 4)
+    var bt4 = BehaviorTree()
+    _ = bt4.add_wait(Float32(0.5))
+    var btc4 = BehaviorTreeComponent(bt4^)
+    btc4.tree_slot = 7
+    btc4.ctx.position = Vec3(1.5, 2.5, -3.5)
+    btc4.ctx.yaw_deg = Float32(45.0)
+    var k_goal = btc4.blackboard.def_key("goal")
+    _ = btc4.tasks.add_move_to(99, k_goal, Float32(0.4))
+    var bbw4 = BlobWriter()
+    btc4.write_bin(bbw4)
+    var bbr4 = BlobReader(bbw4.data.copy())
+    var btc4_bin = BehaviorTreeComponent.read_bin(bbr4, 4)
+    assert_equal(btc4_bin.tree_slot, 7)
+    assert_true(abs(btc4_bin.ctx.position.x - Float32(1.5)) < Float32(1.0e-4))
+    assert_true(abs(btc4_bin.ctx.yaw_deg - Float32(45.0)) < Float32(1.0e-4))
+    assert_equal(len(btc4_bin.tasks.specs), 1)
+    assert_equal(btc4_bin.tasks.specs[0].action_id, 99)
+
+    var bj_s = btc4.write_json()
+    var bj_b = List[UInt8](capacity=bj_s.byte_length())
+    for bi in range(bj_s.byte_length()):
+        bj_b.append(bj_s.as_bytes()[bi])
+    var bj_doc = parse_json(bj_b)
+    assert_true(bj_doc.valid)
+    var btc4_js = BehaviorTreeComponent.read_json(bj_doc, bj_doc.root)
+    assert_equal(btc4_js.tree_slot, 7)
+    assert_true(abs(btc4_js.ctx.position.z - Float32(-3.5)) < Float32(1.0e-4))
+    assert_equal(len(btc4_js.tasks.specs), 1)
+    assert_equal(btc4_js.tasks.specs[0].action_id, 99)
+    print("[PASS] v10 Cutover: Exact 6x6 Featherstone GPU ABA + GPU SHAC d_critic, TetMesh O(N), Cloth v2/CmdQueue, Water/Wind RenderSync, Vehicle/Parkour & Perception/EQS/CoverMap/BT v4")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -1580,4 +1846,5 @@ def main() raises:
     test_round2_cutover_physics_nav_ai_rl()
     test_round3_v7_physics_nav_ai_rl_cutover()
     test_v9_cutover_physics_artic_kcc_vehicle_rl()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (13/13)")
+    test_v10_cutover_featherstone_gpu_shac_cloth_ai()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (14/14)")

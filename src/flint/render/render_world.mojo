@@ -29,16 +29,27 @@ from flint.render.texture_bake import TextureBake
 from flint.core.detsort import stable_order
 from flint.core.math import Mat4, Vec3
 from flint.core.transform import Quat
-from flint.app.engine_app import Resource
+from flint.app.engine_app import (
+    EngineApp,
+    EnginePlugin,
+    Resource,
+    Resources,
+    STAGE_POST_UPDATE,
+)
 from flint.audio.server import AudioReactiveTelemetry
-from flint.ecs.world import Entity, World, comp_hash64
+from flint.core.jobs import JobPool
+from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
 from flint.physics.plugin import (
     ClothMeshComponent,
+    PhysicsRenderSyncHookResource,
     RopeChainComponent,
     TearableClothComponent,
     TearableRopeComponent,
     TetSoftBodyComponent,
 )
+from flint.physics.water import ShallowWaterGrid
+from flint.physics.wind_mirror import WIND_MIRROR_BYTES, WindMirrorBuffer
+from flint.physics.world import PhysicsWorld
 from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.platform.os import close_fd, env_flag, open_path_fd
 from flint.platform.vulkan import VulkanAccelStruct
@@ -820,6 +831,50 @@ struct CpuGaussianSplatCloud(Copyable, Movable):
         self.name = "gaussian_splats"
 
 
+struct ShallowWaterGpuPacket(Copyable, Movable):
+    """GPU-ready snapshot of `ShallowWaterGrid` surface height deltas and horizontal velocities."""
+    var nx: Int
+    var nz: Int
+    var cell_size: Float32
+    var origin_x: Float32
+    var origin_z: Float32
+    var base_level_y: Float32
+    var surface_deltas: List[Float32]
+    var vel_x: List[Float32]
+    var vel_z: List[Float32]
+    var sync_count: Int
+
+    def __init__(out self):
+        self.nx = 0
+        self.nz = 0
+        self.cell_size = Float32(1.0)
+        self.origin_x = Float32(0.0)
+        self.origin_z = Float32(0.0)
+        self.base_level_y = Float32(0.0)
+        self.surface_deltas = List[Float32]()
+        self.vel_x = List[Float32]()
+        self.vel_z = List[Float32]()
+        self.sync_count = 0
+
+
+struct WindMirrorGpuPacket(Copyable, Movable):
+    """GPU-ready 16x8x16 Q8.8 (`16384 B`) staging mirror of `PhysicsWorld.wind_mirror`."""
+    var origin: Vec3
+    var cell_size: Float32
+    var tick: Int
+    var max_speed_mps: Float32
+    var staging_bytes: List[UInt8]
+    var sync_count: Int
+
+    def __init__(out self):
+        self.origin = Vec3()
+        self.cell_size = Float32(4.0)
+        self.tick = 0
+        self.max_speed_mps = Float32(0.0)
+        self.staging_bytes = List[UInt8]()
+        self.sync_count = 0
+
+
 struct RenderWorld(Resource, Copyable, Movable):
     """Self-contained extracted snapshot of one simulation frame ready for GPU/SIMD submission."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.render.RenderWorld")
@@ -848,6 +903,9 @@ struct RenderWorld(Resource, Copyable, Movable):
     var enable_restir_gi: Bool
     var enable_fft_ocean: Bool
     var enable_vertex_displacement: Bool
+    # Live physics-to-GPU shallow-water & 16x8x16 Q8.8 wind mirror buffers
+    var shallow_water_gpu: ShallowWaterGpuPacket
+    var wind_mirror_gpu: WindMirrorGpuPacket
 
     def __init__(out self):
         self.frame_number = 0
@@ -874,6 +932,63 @@ struct RenderWorld(Resource, Copyable, Movable):
         self.enable_restir_gi = False
         self.enable_fft_ocean = False
         self.enable_vertex_displacement = False
+        self.shallow_water_gpu = ShallowWaterGpuPacket()
+        self.wind_mirror_gpu = WindMirrorGpuPacket()
+
+    def sync_shallow_water(mut self, mut grid: ShallowWaterGrid) -> Bool:
+        """Flushes `ShallowWaterGrid` surface height deltas and horizontal velocities into
+        `RenderWorld.shallow_water_gpu` and clears `grid.gpu_dirty = False`."""
+        var total = grid.nx * grid.nz
+        if total <= 0 or len(grid.depth) < total or len(grid.bed) < total:
+            return False
+        if not grid.gpu_dirty and self.shallow_water_gpu.sync_count > 0:
+            return False
+        self.shallow_water_gpu.nx = grid.nx
+        self.shallow_water_gpu.nz = grid.nz
+        self.shallow_water_gpu.cell_size = grid.cell_size
+        self.shallow_water_gpu.origin_x = grid.origin_x
+        self.shallow_water_gpu.origin_z = grid.origin_z
+        var base_y = grid.base_level
+        self.shallow_water_gpu.base_level_y = base_y
+        if len(self.shallow_water_gpu.surface_deltas) != total:
+            self.shallow_water_gpu.surface_deltas = List[Float32](length=total, fill=Float32(0.0))
+            self.shallow_water_gpu.vel_x = List[Float32](length=total, fill=Float32(0.0))
+            self.shallow_water_gpu.vel_z = List[Float32](length=total, fill=Float32(0.0))
+        for k in range(total):
+            self.shallow_water_gpu.surface_deltas[k] = (grid.bed[k] + grid.depth[k]) - base_y
+            self.shallow_water_gpu.vel_x[k] = grid.vel_x[k] if k < len(grid.vel_x) else Float32(0.0)
+            self.shallow_water_gpu.vel_z[k] = grid.vel_z[k] if k < len(grid.vel_z) else Float32(0.0)
+        grid.gpu_dirty = False
+        self.shallow_water_gpu.sync_count += 1
+        return True
+
+    def sync_wind_mirror(mut self, mirror: WindMirrorBuffer) -> Bool:
+        """Flushes `WindMirrorBuffer.staging_bytes` (exact `16384 B` 16x8x16 Q8.8) into
+        `RenderWorld.wind_mirror_gpu`."""
+        if len(mirror.staging_bytes) != WIND_MIRROR_BYTES:
+            return False
+        self.wind_mirror_gpu.origin = mirror.origin
+        self.wind_mirror_gpu.cell_size = mirror.cell_size
+        self.wind_mirror_gpu.tick = mirror.tick
+        self.wind_mirror_gpu.max_speed_mps = mirror.max_speed_mps
+        if len(self.wind_mirror_gpu.staging_bytes) != WIND_MIRROR_BYTES:
+            self.wind_mirror_gpu.staging_bytes = mirror.staging_bytes.copy()
+        else:
+            for i in range(WIND_MIRROR_BYTES):
+                self.wind_mirror_gpu.staging_bytes[i] = mirror.staging_bytes[i]
+        self.wind_mirror_gpu.sync_count += 1
+        return True
+
+    def sync_physics_water_wind(mut self, mut physics: PhysicsWorld) -> Bool:
+        """Flushes both `ShallowWaterGrid` (clearing `gpu_dirty`) and `WindMirrorBuffer` from `PhysicsWorld`."""
+        var any_synced = False
+        if physics.shallow_water_enabled and physics.shallow_water.gpu_dirty:
+            if self.sync_shallow_water(physics.shallow_water):
+                any_synced = True
+        if len(physics.wind_mirror.staging_bytes) == WIND_MIRROR_BYTES:
+            if self.sync_wind_mirror(physics.wind_mirror):
+                any_synced = True
+        return any_synced
 
     def clear_frame(
         mut self,
@@ -4487,3 +4602,51 @@ def build_rope_native_mesh(
 
     _finalize_dynamic_mesh_bounds(nm)
     return nm^
+
+
+def _sys_render_sync_physics_water_wind(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """ECS post-step render-sync system flushing `ShallowWaterGrid` surface deltas/velocities
+    (`gpu_dirty = False`) and `WindMirrorBuffer.staging_bytes` (16x8x16 Q8.8) into `RenderWorld`."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
+    var rw_opt = resources.get_ptr_mut[RenderWorld]()
+    if phys_opt and rw_opt:
+        _ = rw_opt.value()[unsafe_offset=0].sync_physics_water_wind(phys_opt.value()[unsafe_offset=0])
+
+
+struct RenderPhysicsSyncPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Binds `_sys_render_sync_physics_water_wind` onto `PhysicsRenderSyncHookResource` (and
+    schedules `flint.render.physics_water_wind_sync` in `STAGE_POST_UPDATE` when `PhysicsPlugin`
+    was not registered first) so `ShallowWaterGrid` & `WindMirrorBuffer` stay live in `RenderWorld`."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        if not app.resources.has[RenderWorld]():
+            app.insert_resource[RenderWorld](RenderWorld())
+        if not app.resources.has[PhysicsRenderSyncHookResource]():
+            app.insert_resource[PhysicsRenderSyncHookResource](PhysicsRenderSyncHookResource())
+        var hook_opt = app.resources.get_ptr_mut[PhysicsRenderSyncHookResource]()
+        if hook_opt:
+            hook_opt.value()[unsafe_offset=0].bind(_sys_render_sync_physics_water_wind)
+        # If `flint.physics.render_sync` is not already scheduled, add a dedicated POST_UPDATE system
+        ref post_sys = app.schedule.stages[STAGE_POST_UPDATE].systems
+        var has_sync = False
+        for i in range(len(post_sys)):
+            if post_sys[i].name == "flint.physics.render_sync" or post_sys[i].name == "flint.render.physics_water_wind_sync":
+                has_sync = True
+                break
+        if not has_sync:
+            _ = app.add_system(
+                STAGE_POST_UPDATE,
+                "flint.render.physics_water_wind_sync",
+                _sys_render_sync_physics_water_wind,
+                exclusive=True,
+            )

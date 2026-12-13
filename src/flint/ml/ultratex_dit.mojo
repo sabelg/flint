@@ -4,6 +4,8 @@ An empty adapter path runs the plain base model. Use ratio=1 for dense attention
 """
 from std.collections import Set
 from std.math import cos, exp, pow, sin, sqrt
+from std.memory import bitcast
+from flint.core.detsort import mix64
 from flint.core.ecs import run_parallel_ctx
 from flint.core.jobs import JobPool, default_worker_count
 from flint.ml.safetensors import SafeTensorWeights
@@ -11,13 +13,31 @@ from flint.ml.tensor import Tensor, DT_F32
 from flint.ml.ultratex_attention import _selected_attention, _precision
 from flint.ml.ops import matmul_2d
 from flint.ml.vision_ops import weighted_linear
-from flint.ml.ultratex_gpu import ACT_SILU, ResidentBlockSpec, UltraTexGpu
+from flint.ml.ultratex_gpu import UltraTexGpu
 from flint.ml.ultratex_gpu_attention import (
     gpu_sparse_attention,
     gpu_sparse_buffer,
 )
 from flint.ml.ultratex_gpu_blocks import DeviceRows, device_floats
 from max.gpu.host import DeviceBuffer
+
+
+def _tensor_sig(t: Tensor) -> UInt64:
+    """Fast deterministic content + shape signature for on-device tensor caching."""
+    var h = UInt64(0x9E3779B97F4A7C15)
+    for d in t.shape:
+        h = mix64(h ^ UInt64(d))
+    var n = len(t.f)
+    h = mix64(h ^ UInt64(n))
+    # Stride over large tensors (max 512 taps + endpoints) for O(1) amortized signature
+    var stride = max(1, n // 512)
+    var i = 0
+    while i < n:
+        h = mix64(h ^ UInt64(bitcast[DType.uint32](t.f[i])))
+        i += stride
+    if n > 0:
+        h = mix64(h ^ UInt64(bitcast[DType.uint32](t.f[n - 1])))
+    return h
 
 
 def _rows(a: Tensor, b: Tensor) -> Tensor:
@@ -202,6 +222,13 @@ struct UltraTexDiT(Movable):
     var gpu: List[UltraTexGpu]
     var qk_gains: List[DeviceRows]
     var qk_ids: Dict[String, Int]
+    var cached_txt_ids: Dict[UInt64, Int]
+    var cached_txt_in: List[DeviceRows]
+    var cached_txrot: List[DeviceBuffer[DType.float32]]
+    var cached_imrot_sig: UInt64
+    var cached_imrot: List[DeviceBuffer[DType.float32]]
+    var cached_allrot_sig: UInt64
+    var cached_allrot: List[DeviceBuffer[DType.float32]]
     var bf16: Bool
     var merged: Set[String]
     var ratio: Float32
@@ -242,6 +269,13 @@ struct UltraTexDiT(Movable):
         self.gpu = List[UltraTexGpu]()
         self.qk_gains = List[DeviceRows]()
         self.qk_ids = Dict[String, Int]()
+        self.cached_txt_ids = Dict[UInt64, Int]()
+        self.cached_txt_in = List[DeviceRows]()
+        self.cached_txrot = List[DeviceBuffer[DType.float32]]()
+        self.cached_imrot_sig = UInt64(0)
+        self.cached_imrot = List[DeviceBuffer[DType.float32]]()
+        self.cached_allrot_sig = UInt64(0)
+        self.cached_allrot = List[DeviceBuffer[DType.float32]]()
         if use_gpu:
             self.gpu.append(UltraTexGpu())
             var shared_ctx = self.gpu[0].ctx
@@ -400,7 +434,11 @@ struct UltraTexDiT(Movable):
             ) if adapt else self.gpu[bank]
             .weight_id(self.base, key, co, x.cols)
         )
-        return x.project(self.gpu[bank], weight, co)
+        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0:
+            return x.project(self.gpu[bank], weight, co)
+        var dst = DeviceRows.empty(self.gpu[bank].ctx, x.rows, co)
+        self.gpu[bank]._launch_bf16_proj(x.buf, weight, dst.buf, x.rows, x.cols, co)
+        return dst^
 
     def _device_rotate(
         mut self,
@@ -462,32 +500,73 @@ struct UltraTexDiT(Movable):
             and self.context_width % 32 == 0
         )
 
-    def _device_velocity_rows(
+    def _ensure_cached_txt_device(mut self, ctx: Tensor, d: Int) raises -> Int:
+        """Cache `txt_in(ctx)` (`DeviceRows`) and `txrot` (`DeviceBuffer`) on-device across steps."""
+        var sig = _tensor_sig(ctx)
+        var slot = self.cached_txt_ids.get(sig, -1)
+        if slot >= 0:
+            return slot
+        var device = self.gpu[0].ctx
+        var n_txt = ctx.shape[0]
+        var txt_ids = Tensor.zeros([n_txt, 4])
+        for i in range(n_txt):
+            txt_ids.f[4 * i + 3] = Float32(i)
+        var txrot_host = _angles(txt_ids, d)
+        var txt_dev = self._device_linear(DeviceRows.upload(device, ctx), "txt_in", self.width)
+        var txrot_dev = device_floats(device, txrot_host)
+        slot = len(self.cached_txt_in)
+        self.cached_txt_ids[sig] = slot
+        self.cached_txt_in.append(txt_dev^)
+        self.cached_txrot.append(txrot_dev^)
+        return slot
+
+    def _ensure_cached_rots_device(
+        mut self, image_ids: Tensor, txt_slot: Int, txt_rows: Int, d: Int
+    ) raises:
+        """Cache `imrot` and concatenated `allrot` (`DeviceBuffer`) on-device across steps."""
+        var device = self.gpu[0].ctx
+        var im_sig = _tensor_sig(image_ids)
+        if len(self.cached_imrot) == 0 or self.cached_imrot_sig != im_sig:
+            var imrot_host = _angles(image_ids, d)
+            self.cached_imrot.clear()
+            self.cached_imrot.append(device_floats(device, imrot_host))
+            self.cached_imrot_sig = im_sig
+            self.cached_allrot.clear()
+            self.cached_allrot_sig = UInt64(0)
+        var all_sig = mix64(im_sig ^ UInt64(txt_slot + 1) ^ (UInt64(txt_rows) << 32))
+        if len(self.cached_allrot) == 0 or self.cached_allrot_sig != all_sig:
+            var n_txt_f = txt_rows * d
+            var n_img_f = image_ids.shape[0] * d
+            var combined = device.enqueue_create_buffer[DType.float32](n_txt_f + n_img_f)
+            device.enqueue_copy(
+                combined.create_sub_buffer[DType.float32](0, n_txt_f),
+                self.cached_txrot[txt_slot],
+            )
+            device.enqueue_copy(
+                combined.create_sub_buffer[DType.float32](n_txt_f, n_img_f),
+                self.cached_imrot[0],
+            )
+            self.cached_allrot.clear()
+            self.cached_allrot.append(combined^)
+            self.cached_allrot_sig = all_sig
+
+    def _device_velocity_rows_resident(
         mut self,
         image_rows: DeviceRows,
-        ctx: Tensor,
-        imrot: Tensor,
-        txrot: Tensor,
-        allrot: Tensor,
-        mi: Tensor,
-        mt: Tensor,
-        ms: Tensor,
-        final_mod: Tensor,
+        txt_slot: Int,
+        im: DeviceRows,
+        tm: DeviceRows,
+        sm: DeviceRows,
+        final: DeviceRows,
     ) raises -> DeviceRows:
-        """Device-resident velocity pass taking and returning GPU `DeviceRows` with zero host sync."""
+        """Strictly GPU-resident velocity pass using cached `txt_in`/`txrot`/`imrot`/`allrot`
+        and device-resident modulation `DeviceRows` with zero host copies or syncs."""
         var device = self.gpu[0].ctx
-        var image_rot = device_floats(device, imrot)
-        var text_rot = device_floats(device, txrot)
-        var joint_rot = device_floats(device, allrot)
-        var im = DeviceRows.upload(device, mi)
-        var tm = DeviceRows.upload(device, mt)
-        var sm = DeviceRows.upload(device, ms)
-        var final = DeviceRows.upload(device, final_mod)
         var n_img = image_rows.rows
+        var n_txt = self.cached_txt_in[txt_slot].rows
         var img = self._device_linear(image_rows, "img_in", self.width)
-        var txt = self._device_linear(
-            DeviceRows.upload(device, ctx), "txt_in", self.width
-        )
+        var txt = DeviceRows.empty(device, n_txt, self.width)
+        device.enqueue_copy(txt.buf, self.cached_txt_in[txt_slot].buf)
         for i in range(self.double_depth):
             var key = "double_blocks." + String(i) + "."
             var qi = self._device_linear(
@@ -502,8 +581,8 @@ struct UltraTexDiT(Movable):
                 3 * self.width,
                 True,
             )
-            self._device_rotate(qi, image_rot, key + "img_attn.norm")
-            self._device_rotate(qt, text_rot, key + "txt_attn.norm")
+            self._device_rotate(qi, self.cached_imrot[0], key + "img_attn.norm")
+            self._device_rotate(qt, self.cached_txrot[txt_slot], key + "txt_attn.norm")
             var att = self._device_attention(DeviceRows.join(device, qt, qi))
             self._device_double_res(
                 img, att.slice(txt.rows, img.rows), im, key + "img"
@@ -520,7 +599,7 @@ struct UltraTexDiT(Movable):
             var qkv = DeviceRows.empty(device, both.rows, 3 * self.width)
             h.copy_columns(device, qkv, qkv.cols)
             var mlp = h.glu(device, 3 * self.width)
-            self._device_rotate(qkv, joint_rot, key + "norm")
+            self._device_rotate(qkv, self.cached_allrot[0], key + "norm")
             var att = self._device_attention(qkv)
             var joint = DeviceRows.empty(device, both.rows, 4 * self.width)
             att.copy_columns(device, joint, self.width)
@@ -531,28 +610,8 @@ struct UltraTexDiT(Movable):
                 sm,
                 2,
             )
-        var last = both.slice(ctx.shape[0], n_img).norm(
-            device, final, 0
-        )
+        var last = both.slice(n_txt, n_img).norm(device, final, 0)
         return self._device_linear(last, "final_layer.linear", 128)
-
-    def _device_velocity(
-        mut self,
-        image: Tensor,
-        ctx: Tensor,
-        imrot: Tensor,
-        txrot: Tensor,
-        allrot: Tensor,
-        mi: Tensor,
-        mt: Tensor,
-        ms: Tensor,
-        final_mod: Tensor,
-    ) raises -> Tensor:
-        var device = self.gpu[0].ctx
-        var img_dev = DeviceRows.upload(device, image)
-        return self._device_velocity_rows(
-            img_dev, ctx, imrot, txrot, allrot, mi, mt, ms, final_mod
-        ).host()
 
     def velocity_device(
         mut self,
@@ -561,14 +620,15 @@ struct UltraTexDiT(Movable):
         ctx: Tensor,
         time: Float32,
     ) raises -> DeviceRows:
-        """Compute velocity for GPU-resident `image_rows` returning GPU-resident `DeviceRows`."""
+        """Compute velocity for GPU-resident `image_rows` returning GPU-resident `DeviceRows`.
+
+        Caches `txt_in`, `txrot`, `imrot`, and `allrot` on-device across diffusion steps and
+        keeps `time_in` + all four AdaLN modulation projections strictly in `DeviceRows`.
+        """
         var d = self.width // self.heads
-        var txt_ids = Tensor.zeros([ctx.shape[0], 4])
-        for i in range(ctx.shape[0]):
-            txt_ids.f[4 * i + 3] = Float32(i)
-        var txrot = _angles(txt_ids, d)
-        var imrot = _angles(image_ids, d)
-        var allrot = _rows(txrot, imrot)
+        var txt_slot = self._ensure_cached_txt_device(ctx, d)
+        self._ensure_cached_rots_device(image_ids, txt_slot, ctx.shape[0], d)
+
         var time_emb = Tensor.zeros([1, 256])
         for j in range(128):
             var phase = _precision(time * 1000, self.bf16) * exp(
@@ -576,25 +636,28 @@ struct UltraTexDiT(Movable):
             )
             time_emb.f[j] = _precision(cos(phase), self.bf16)
             time_emb.f[j + 128] = _precision(sin(phase), self.bf16)
-        var t_specs = List[ResidentBlockSpec](capacity=2)
-        t_specs.append(ResidentBlockSpec("time_in.in_layer", self.width, ACT_SILU, False))
-        t_specs.append(ResidentBlockSpec("time_in.out_layer", self.width, ACT_SILU, False))
-        var t_res = self.gpu[0].run_blocks_resident(self.base, time_emb, t_specs)
-        var vec = t_res[0].copy()
-        var mi = self._linear(
-            vec, "double_stream_modulation_img.lin", 6 * self.width
+
+        var device = self.gpu[0].ctx
+        var t_dev = DeviceRows.upload(device, time_emb)
+        var vec_dev = self._device_linear(t_dev, "time_in.in_layer", self.width)
+        self.gpu[0].silu_bf16_inplace(vec_dev.buf, vec_dev.rows * vec_dev.cols)
+        vec_dev = self._device_linear(vec_dev, "time_in.out_layer", self.width)
+        self.gpu[0].silu_bf16_inplace(vec_dev.buf, vec_dev.rows * vec_dev.cols)
+
+        var im = self._device_linear(
+            vec_dev, "double_stream_modulation_img.lin", 6 * self.width
         )
-        var mt = self._linear(
-            vec, "double_stream_modulation_txt.lin", 6 * self.width
+        var tm = self._device_linear(
+            vec_dev, "double_stream_modulation_txt.lin", 6 * self.width
         )
-        var ms = self._linear(
-            vec, "single_stream_modulation.lin", 3 * self.width
+        var sm = self._device_linear(
+            vec_dev, "single_stream_modulation.lin", 3 * self.width
         )
-        var final_mod = self._linear(
-            vec, "final_layer.adaLN_modulation.1", 2 * self.width
+        var final_dev = self._device_linear(
+            vec_dev, "final_layer.adaLN_modulation.1", 2 * self.width
         )
-        return self._device_velocity_rows(
-            image_rows, ctx, imrot, txrot, allrot, mi, mt, ms, final_mod
+        return self._device_velocity_rows_resident(
+            image_rows, txt_slot, im, tm, sm, final_dev
         )
 
     def velocity(
@@ -624,6 +687,9 @@ struct UltraTexDiT(Movable):
             or len(image_ids.f) != image_ids.numel()
         ):
             raise Error("Invalid denoiser tensor storage")
+        if self.can_run_device():
+            var img_dev = DeviceRows.upload(self.gpu[0].ctx, image)
+            return self.velocity_device(img_dev, image_ids, ctx, time).host()
         var d = self.width // self.heads
         var txt_ids = Tensor.zeros([ctx.shape[0], 4])
         for i in range(ctx.shape[0]):
@@ -654,16 +720,6 @@ struct UltraTexDiT(Movable):
         var final_mod = self._linear(
             vec, "final_layer.adaLN_modulation.1", 2 * self.width
         )
-        if (
-            self.bf16
-            and d == 128
-            and len(self.gpu)
-            and self.gpu[0].ctx.target.is_nvidia_gpu()
-            and self.context_width % 32 == 0
-        ):
-            return self._device_velocity(
-                image, ctx, imrot, txrot, allrot, mi, mt, ms, final_mod
-            )
         var img = self._linear(image, "img_in", self.width)
         var txt = self._linear(ctx, "txt_in", self.width)
         for i in range(self.double_depth):

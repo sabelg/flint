@@ -808,77 +808,6 @@ struct NavQueryFilter(Copyable, ImplicitlyCopyable, Movable):
         return True
 
 
-struct _NavHeapEntry(Copyable, ImplicitlyCopyable, Movable):
-    var key: Int
-    var seq: Int
-    var value: Int
-
-    def __init__(out self, key: Int, seq: Int, value: Int):
-        self.key = key
-        self.seq = seq
-        self.value = value
-
-    @always_inline
-    def before(self, other: Self) -> Bool:
-        if self.key != other.key:
-            return self.key < other.key
-        return self.seq < other.seq
-
-
-struct _NavHeap(Copyable, Movable, Sized):
-    """Copyable deterministic binary min-heap (same ordering contract as `detsort.MinHeap`)."""
-    var entries: List[_NavHeapEntry]
-    var pushed: Int
-
-    def __init__(out self):
-        self.entries = List[_NavHeapEntry]()
-        self.pushed = 0
-
-    def __len__(self) -> Int:
-        return len(self.entries)
-
-    def clear(mut self):
-        self.entries.clear()
-        self.pushed = 0
-
-    def push(mut self, key: Int, value: Int):
-        self.entries.append(_NavHeapEntry(key, self.pushed, value))
-        self.pushed += 1
-        var at = len(self.entries) - 1
-        while at > 0:
-            var parent = (at - 1) // 2
-            if not self.entries[at].before(self.entries[parent]):
-                break
-            var swap = self.entries[at]
-            self.entries[at] = self.entries[parent]
-            self.entries[parent] = swap
-            at = parent
-
-    def pop_value(mut self) -> Int:
-        var top = self.entries[0]
-        var last = self.entries.pop()
-        var count = len(self.entries)
-        if count == 0:
-            return top.value
-        self.entries[0] = last
-        var at = 0
-        while True:
-            var left = at * 2 + 1
-            if left >= count:
-                break
-            var child = left
-            var right = left + 1
-            if right < count and self.entries[right].before(self.entries[left]):
-                child = right
-            if not self.entries[child].before(self.entries[at]):
-                break
-            var swap = self.entries[at]
-            self.entries[at] = self.entries[child]
-            self.entries[child] = swap
-            at = child
-        return top.value
-
-
 struct NavPathQuery(Copyable, Movable):
     """Time-sliced A* query state (`NavMesh.begin_path_query` / `update_path_query` / `finish_path_query`).
     Each `update_path_query(q, max_iters)` expands at most `max_iters` polygons so a game can bound
@@ -895,7 +824,7 @@ struct NavPathQuery(Copyable, Movable):
     var came_from: List[Int]
     var came_link: List[Int]
     var closed: List[Bool]
-    var heap: _NavHeap
+    var heap: MinHeap[Int, Int]
     var epoch: Int
     var iterations: Int
     var slices: Int
@@ -913,7 +842,7 @@ struct NavPathQuery(Copyable, Movable):
         self.came_from = List[Int]()
         self.came_link = List[Int]()
         self.closed = List[Bool]()
-        self.heap = _NavHeap()
+        self.heap = MinHeap[Int, Int]()
         self.epoch = -1
         self.iterations = 0
         self.slices = 0
@@ -3190,7 +3119,7 @@ struct NavMesh(Copyable, Movable):
         var goal_snapped = q.goal_snapped
         var it = 0
         while len(q.heap) > 0 and it < max(1, max_iters):
-            var best_u = q.heap.pop_value()
+            var best_u = q.heap.pop().value
             if q.closed[best_u]:
                 continue
             it += 1

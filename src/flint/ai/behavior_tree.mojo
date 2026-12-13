@@ -20,6 +20,7 @@ from flint.ai.eqs import (
     EnvQuery,
     EnvQueryManager,
     EqsResult,
+    EqsTest,
     find_best_cover,
     generate_cover_points,
 )
@@ -1652,6 +1653,21 @@ struct BtTaskLibrary(Copyable, Movable):
             ctx.follower.stop()
             ctx.velocity = Vec3()
 
+    def _abort(mut self, i: Int, mut ctx: BtAgentContext, mut eqs_mgr: EnvQueryManager):
+        if self.eqs_handle[i] >= 0:
+            _ = eqs_mgr.cancel(self.eqs_handle[i])
+        self.eqs_handle[i] = -1
+        if self.specs[i].kind == BT_TASK_MOVE_TO:
+            ctx.follower.stop()
+            ctx.velocity = Vec3()
+
+    def cancel_all_eqs(mut self, mut eqs_mgr: EnvQueryManager):
+        """Cancels any pending EQS jobs owned by this task library (cleanup / disable / abort)."""
+        for i in range(len(self.eqs_handle)):
+            if self.eqs_handle[i] >= 0:
+                _ = eqs_mgr.cancel(self.eqs_handle[i])
+                self.eqs_handle[i] = -1
+
     def _step(mut self, i: Int, mut bb: Blackboard, mut ctx: BtAgentContext, nav: NavMesh, dt: Float32) -> UInt8:
         var sp = self.specs[i]
         if sp.kind == BT_TASK_SET_BLACKBOARD:
@@ -1887,6 +1903,9 @@ struct BtTaskLibrary(Copyable, Movable):
                     state.set_action_status(aid, BT_RUNNING)
                     continue
                 if self.phase[i] == _TASK_IDLE:
+                    if self.eqs_handle[i] >= 0:
+                        _ = eqs_mgr.cancel(self.eqs_handle[i])
+                        self.eqs_handle[i] = -1
                     self._start(i, bb, ctx, nav)
                     self.phase[i] = _TASK_ACTIVE
                 var r = self._step_with_tactical(i, bb, ctx, nav, physics, cover_map, eqs_mgr, safe_dt)
@@ -1895,7 +1914,7 @@ struct BtTaskLibrary(Copyable, Movable):
                     state.set_action_status(aid, r)
             elif self.phase[i] == _TASK_ACTIVE:
                 self.phase[i] = _TASK_IDLE
-                self._abort(i, ctx)
+                self._abort(i, ctx, eqs_mgr)
         if ctx.auto_integrate:
             if ctx.follower.offmesh_landed:
                 ctx.follower.offmesh_landed = False
@@ -2008,7 +2027,7 @@ struct BehaviorTreeComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "BehaviorTreeComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AIBT")
-    comptime SCHEMA_VERSION: Int = 3
+    comptime SCHEMA_VERSION: Int = 4
 
     var tree: BehaviorTree
     var blackboard: Blackboard
@@ -2168,6 +2187,60 @@ struct BehaviorTreeComponent(SerializableComponent):
         out.u32(UInt32(len(self.tree.subtree_names)))
         for i in range(len(self.tree.subtree_names)):
             out.text(self.tree.subtree_names[i])
+        # 6. v4 extension: tree_slot, BtTaskLibrary (`tasks`), and BtAgentContext (`ctx`)
+        out.integer(self.tree_slot)
+        out.u32(UInt32(len(self.tasks.specs)))
+        for i in range(len(self.tasks.specs)):
+            ref sp = self.tasks.specs[i]
+            out.integer(sp.kind)
+            out.integer(sp.action_id)
+            out.integer(sp.bb_key)
+            out.integer(sp.value_type)
+            out.f32(sp.value_f32)
+            out.integer(sp.value_int)
+            out.vec3(sp.value_vec)
+            out.boolean(sp.value_bool)
+            out.u64(sp.value_entity)
+            out.f32(sp.radius)
+            out.integer(sp.aux_key)
+            out.f32(sp.aux_f32)
+            out.integer(self.tasks.phase[i])
+            out.integer(self.tasks.last_exec[i])
+            out.f32(self.tasks.timer[i])
+            out.vec3(self.tasks.goal_cache[i])
+        out.u32(UInt32(len(self.tasks.eqs_queries)))
+        for qi in range(len(self.tasks.eqs_queries)):
+            ref q = self.tasks.eqs_queries[qi]
+            out.integer(q.gen_kind)
+            out.vec3(q.center)
+            out.f32(q.radius)
+            out.f32(q.inner_radius)
+            out.f32(q.spacing)
+            out.integer(q.rings)
+            out.integer(q.points_per_ring)
+            out.boolean(q.project_to_navmesh)
+            out.f32(q.target_height)
+            out.u32(UInt32(len(q.tests)))
+            for ti in range(len(q.tests)):
+                ref t = q.tests[ti]
+                out.integer(t.kind)
+                out.vec3(t.ref_point)
+                out.vec3(t.direction)
+                out.f32(t.weight)
+                out.boolean(t.prefer_high)
+                out.boolean(t.filter_only)
+                out.boolean(t.want_visible)
+                out.f32(t.eye_height)
+                out.integer(t.custom_slot)
+        out.integer(self.tasks.eqs_tasks_executed)
+        out.integer(self.tasks.cover_tasks_executed)
+        out.vec3(self.ctx.position)
+        out.f32(self.ctx.yaw_deg)
+        out.f32(self.ctx.turn_rate_deg)
+        out.vec3(self.ctx.velocity)
+        out.f32(self.ctx.follower.max_speed)
+        out.f32(self.ctx.follower.arrival_radius)
+        out.boolean(self.ctx.auto_integrate)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -2322,6 +2395,91 @@ struct BehaviorTreeComponent(SerializableComponent):
             out.tree.subtree_names = List[String](capacity=n_st)
             for _ in range(n_st):
                 out.tree.subtree_names.append(reader.text())
+        if version >= 4:
+            out.tree_slot = reader.integer()
+            var n_sp = Int(reader.u32())
+            if reader.failed or n_sp < 0 or n_sp > 4096:
+                raise Error("BehaviorTreeComponent: invalid task spec count")
+            for _ in range(n_sp):
+                var kind = reader.integer()
+                var aid = reader.integer()
+                var bbk = reader.integer()
+                var vt = reader.integer()
+                var vf = reader.f32()
+                var vi = reader.integer()
+                var vv = reader.vec3()
+                var vb = reader.boolean()
+                var ve = reader.u64()
+                var rad = reader.f32()
+                var aux_k = reader.integer()
+                var aux_f = reader.f32()
+                var ph = reader.integer()
+                var le = reader.integer()
+                var tmr = reader.f32()
+                var gc = reader.vec3()
+                if reader.failed:
+                    raise Error("BehaviorTreeComponent: truncated task spec")
+                var sp = BtTaskSpec(kind, aid, bbk, rad, aux_k, aux_f)
+                sp.value_type = vt
+                sp.value_f32 = vf
+                sp.value_int = vi
+                sp.value_vec = vv
+                sp.value_bool = vb
+                sp.value_entity = ve
+                var idx = out.tasks._add(sp)
+                out.tasks.phase[idx] = ph
+                out.tasks.last_exec[idx] = le
+                out.tasks.timer[idx] = tmr
+                out.tasks.goal_cache[idx] = gc
+            var n_eqs = Int(reader.u32())
+            if reader.failed or n_eqs < 0 or n_eqs > 1024:
+                raise Error("BehaviorTreeComponent: invalid eqs query count")
+            for _ in range(n_eqs):
+                var gk = reader.integer()
+                var ctr = reader.vec3()
+                var qrad = reader.f32()
+                var irad = reader.f32()
+                var qsp = reader.f32()
+                var qrg = reader.integer()
+                var qppr = reader.integer()
+                var qproj = reader.boolean()
+                var qth = reader.f32()
+                var q = EnvQuery(gk, ctr, qrad, qsp)
+                q.inner_radius = irad
+                q.rings = max(1, qrg)
+                q.points_per_ring = max(3, qppr)
+                q.project_to_navmesh = qproj
+                q.target_height = qth
+                var n_t = Int(reader.u32())
+                if reader.failed or n_t < 0 or n_t > 256:
+                    raise Error("BehaviorTreeComponent: invalid eqs test count")
+                for _ in range(n_t):
+                    var tk = reader.integer()
+                    var trp = reader.vec3()
+                    var tdir = reader.vec3()
+                    var tw = reader.f32()
+                    var tph = reader.boolean()
+                    var tfo = reader.boolean()
+                    var twv = reader.boolean()
+                    var teh = reader.f32()
+                    var tcs = reader.integer()
+                    var t = EqsTest(tk, trp, tw, tph)
+                    t.direction = tdir
+                    t.filter_only = tfo
+                    t.want_visible = twv
+                    t.eye_height = teh
+                    t.custom_slot = tcs
+                    q.tests.append(t)
+                out.tasks.eqs_queries.append(q^)
+            out.tasks.eqs_tasks_executed = reader.integer()
+            out.tasks.cover_tasks_executed = reader.integer()
+            out.ctx.position = reader.vec3()
+            out.ctx.yaw_deg = reader.f32()
+            out.ctx.turn_rate_deg = reader.f32()
+            out.ctx.velocity = reader.vec3()
+            out.ctx.follower.max_speed = reader.f32()
+            out.ctx.follower.arrival_radius = reader.f32()
+            out.ctx.auto_integrate = reader.boolean()
         if reader.failed:
             raise Error("BehaviorTreeComponent: truncated tail")
         return out^
@@ -2370,6 +2528,75 @@ struct BehaviorTreeComponent(SerializableComponent):
             out += String(self.state.action_exec_counts[i])
         out += "]}"
         out += ', "tree_ref": ' + self.tree_ref.write_json()
+        out += ', "tree_slot": ' + String(self.tree_slot)
+        out += ', "tasks": {"specs": ['
+        for i in range(len(self.tasks.specs)):
+            if i > 0:
+                out += ", "
+            ref sp = self.tasks.specs[i]
+            out += (
+                '{"kind": ' + String(sp.kind)
+                + ', "action_id": ' + String(sp.action_id)
+                + ', "bb_key": ' + String(sp.bb_key)
+                + ', "value_type": ' + String(sp.value_type)
+                + ', "value_f32": ' + _bt_f32_s(sp.value_f32)
+                + ', "value_int": ' + String(sp.value_int)
+                + ', "value_vec": ' + _bt_vec3_json(sp.value_vec)
+                + ', "value_bool": ' + ("true" if sp.value_bool else "false")
+                + ', "value_entity": ' + String(sp.value_entity)
+                + ', "radius": ' + _bt_f32_s(sp.radius)
+                + ', "aux_key": ' + String(sp.aux_key)
+                + ', "aux_f32": ' + _bt_f32_s(sp.aux_f32)
+                + ', "phase": ' + String(self.tasks.phase[i])
+                + ', "last_exec": ' + String(self.tasks.last_exec[i])
+                + ', "timer": ' + _bt_f32_s(self.tasks.timer[i])
+                + ', "goal_cache": ' + _bt_vec3_json(self.tasks.goal_cache[i])
+                + "}"
+            )
+        out += '], "eqs_queries": ['
+        for qi in range(len(self.tasks.eqs_queries)):
+            if qi > 0:
+                out += ", "
+            ref q = self.tasks.eqs_queries[qi]
+            out += (
+                '{"gen_kind": ' + String(q.gen_kind)
+                + ', "center": ' + _bt_vec3_json(q.center)
+                + ', "radius": ' + _bt_f32_s(q.radius)
+                + ', "inner_radius": ' + _bt_f32_s(q.inner_radius)
+                + ', "spacing": ' + _bt_f32_s(q.spacing)
+                + ', "rings": ' + String(q.rings)
+                + ', "points_per_ring": ' + String(q.points_per_ring)
+                + ', "project_to_navmesh": ' + ("true" if q.project_to_navmesh else "false")
+                + ', "target_height": ' + _bt_f32_s(q.target_height)
+                + ', "tests": ['
+            )
+            for ti in range(len(q.tests)):
+                if ti > 0:
+                    out += ", "
+                ref t = q.tests[ti]
+                out += (
+                    '{"kind": ' + String(t.kind)
+                    + ', "ref_point": ' + _bt_vec3_json(t.ref_point)
+                    + ', "direction": ' + _bt_vec3_json(t.direction)
+                    + ', "weight": ' + _bt_f32_s(t.weight)
+                    + ', "prefer_high": ' + ("true" if t.prefer_high else "false")
+                    + ', "filter_only": ' + ("true" if t.filter_only else "false")
+                    + ', "want_visible": ' + ("true" if t.want_visible else "false")
+                    + ', "eye_height": ' + _bt_f32_s(t.eye_height)
+                    + ', "custom_slot": ' + String(t.custom_slot)
+                    + "}"
+                )
+            out += "]}"
+        out += '], "eqs_tasks_executed": ' + String(self.tasks.eqs_tasks_executed)
+        out += ', "cover_tasks_executed": ' + String(self.tasks.cover_tasks_executed) + "}"
+        out += ', "ctx": {'
+        out += '"position": ' + _bt_vec3_json(self.ctx.position)
+        out += ', "yaw_deg": ' + _bt_f32_s(self.ctx.yaw_deg)
+        out += ', "turn_rate_deg": ' + _bt_f32_s(self.ctx.turn_rate_deg)
+        out += ', "velocity": ' + _bt_vec3_json(self.ctx.velocity)
+        out += ', "max_speed": ' + _bt_f32_s(self.ctx.follower.max_speed)
+        out += ', "arrival_radius": ' + _bt_f32_s(self.ctx.follower.arrival_radius)
+        out += ', "auto_integrate": ' + ("true" if self.ctx.auto_integrate else "false") + "}"
         out += ', "enabled": ' + ("true" if self.enabled else "false")
         out += ', "tick_interval_sec": ' + _bt_f32_s(self.tick_interval_sec)
         out += ', "accum_sec": ' + _bt_f32_s(self.accum_sec)
@@ -2454,6 +2681,127 @@ struct BehaviorTreeComponent(SerializableComponent):
         var ref_n = doc.object_get(node, "tree_ref")
         if ref_n >= 0:
             out.tree_ref = AssetRef.read_json(doc, ref_n)
+        out.tree_slot = doc.integer(doc.object_get(node, "tree_slot"), -1)
+        var tasks_n = doc.object_get(node, "tasks")
+        if tasks_n >= 0 and doc.nodes[tasks_n].kind == 5:
+            var sp_arr = doc.object_get(tasks_n, "specs")
+            if sp_arr >= 0 and doc.nodes[sp_arr].kind == 4:
+                for i in range(doc.array_size(sp_arr)):
+                    var sn = doc.at(sp_arr, i)
+                    if sn < 0 or doc.nodes[sn].kind != 5:
+                        continue
+                    var sp = BtTaskSpec(
+                        doc.integer(doc.object_get(sn, "kind"), 0),
+                        doc.integer(doc.object_get(sn, "action_id"), 0),
+                        doc.integer(doc.object_get(sn, "bb_key"), -1),
+                        Float32(doc.number(doc.object_get(sn, "radius"), 0.0)),
+                        doc.integer(doc.object_get(sn, "aux_key"), -1),
+                        Float32(doc.number(doc.object_get(sn, "aux_f32"), 0.8)),
+                    )
+                    sp.value_type = doc.integer(doc.object_get(sn, "value_type"), BB_VALUE_FLOAT)
+                    sp.value_f32 = Float32(doc.number(doc.object_get(sn, "value_f32"), 0.0))
+                    sp.value_int = doc.integer(doc.object_get(sn, "value_int"), 0)
+                    var vv_n = doc.object_get(sn, "value_vec")
+                    if vv_n >= 0 and doc.nodes[vv_n].kind == 4 and doc.array_size(vv_n) >= 3:
+                        sp.value_vec = Vec3(
+                            Float32(doc.number(doc.at(vv_n, 0), 0.0)),
+                            Float32(doc.number(doc.at(vv_n, 1), 0.0)),
+                            Float32(doc.number(doc.at(vv_n, 2), 0.0)),
+                        )
+                    sp.value_bool = doc.boolean(doc.object_get(sn, "value_bool"), False)
+                    sp.value_entity = doc.u64(doc.object_get(sn, "value_entity"), UInt64(0))
+                    var tidx = out.tasks._add(sp)
+                    out.tasks.phase[tidx] = doc.integer(doc.object_get(sn, "phase"), _TASK_IDLE)
+                    out.tasks.last_exec[tidx] = doc.integer(doc.object_get(sn, "last_exec"), 0)
+                    out.tasks.timer[tidx] = Float32(doc.number(doc.object_get(sn, "timer"), 0.0))
+                    var gc_n = doc.object_get(sn, "goal_cache")
+                    if gc_n >= 0 and doc.nodes[gc_n].kind == 4 and doc.array_size(gc_n) >= 3:
+                        out.tasks.goal_cache[tidx] = Vec3(
+                            Float32(doc.number(doc.at(gc_n, 0), 0.0)),
+                            Float32(doc.number(doc.at(gc_n, 1), 0.0)),
+                            Float32(doc.number(doc.at(gc_n, 2), 0.0)),
+                        )
+            var eq_arr = doc.object_get(tasks_n, "eqs_queries")
+            if eq_arr >= 0 and doc.nodes[eq_arr].kind == 4:
+                for qi in range(doc.array_size(eq_arr)):
+                    var qn = doc.at(eq_arr, qi)
+                    if qn < 0 or doc.nodes[qn].kind != 5:
+                        continue
+                    var c_n = doc.object_get(qn, "center")
+                    var ctr = Vec3()
+                    if c_n >= 0 and doc.nodes[c_n].kind == 4 and doc.array_size(c_n) >= 3:
+                        ctr = Vec3(
+                            Float32(doc.number(doc.at(c_n, 0), 0.0)),
+                            Float32(doc.number(doc.at(c_n, 1), 0.0)),
+                            Float32(doc.number(doc.at(c_n, 2), 0.0)),
+                        )
+                    var q = EnvQuery(
+                        doc.integer(doc.object_get(qn, "gen_kind"), 0),
+                        ctr,
+                        Float32(doc.number(doc.object_get(qn, "radius"), 5.0)),
+                        Float32(doc.number(doc.object_get(qn, "spacing"), 1.0)),
+                    )
+                    q.inner_radius = Float32(doc.number(doc.object_get(qn, "inner_radius"), 0.0))
+                    q.rings = max(1, doc.integer(doc.object_get(qn, "rings"), 2))
+                    q.points_per_ring = max(3, doc.integer(doc.object_get(qn, "points_per_ring"), 12))
+                    q.project_to_navmesh = doc.boolean(doc.object_get(qn, "project_to_navmesh"), True)
+                    q.target_height = Float32(doc.number(doc.object_get(qn, "target_height"), 1.0))
+                    var t_arr = doc.object_get(qn, "tests")
+                    if t_arr >= 0 and doc.nodes[t_arr].kind == 4:
+                        for ti in range(doc.array_size(t_arr)):
+                            var tn = doc.at(t_arr, ti)
+                            if tn < 0 or doc.nodes[tn].kind != 5:
+                                continue
+                            var rp_n = doc.object_get(tn, "ref_point")
+                            var rp = Vec3()
+                            if rp_n >= 0 and doc.nodes[rp_n].kind == 4 and doc.array_size(rp_n) >= 3:
+                                rp = Vec3(
+                                    Float32(doc.number(doc.at(rp_n, 0), 0.0)),
+                                    Float32(doc.number(doc.at(rp_n, 1), 0.0)),
+                                    Float32(doc.number(doc.at(rp_n, 2), 0.0)),
+                                )
+                            var t = EqsTest(
+                                doc.integer(doc.object_get(tn, "kind"), 0),
+                                rp,
+                                Float32(doc.number(doc.object_get(tn, "weight"), 1.0)),
+                                doc.boolean(doc.object_get(tn, "prefer_high"), False),
+                            )
+                            var dr_n = doc.object_get(tn, "direction")
+                            if dr_n >= 0 and doc.nodes[dr_n].kind == 4 and doc.array_size(dr_n) >= 3:
+                                t.direction = Vec3(
+                                    Float32(doc.number(doc.at(dr_n, 0), 0.0)),
+                                    Float32(doc.number(doc.at(dr_n, 1), 0.0)),
+                                    Float32(doc.number(doc.at(dr_n, 2), 1.0)),
+                                )
+                            t.filter_only = doc.boolean(doc.object_get(tn, "filter_only"), False)
+                            t.want_visible = doc.boolean(doc.object_get(tn, "want_visible"), True)
+                            t.eye_height = Float32(doc.number(doc.object_get(tn, "eye_height"), 1.6))
+                            t.custom_slot = doc.integer(doc.object_get(tn, "custom_slot"), -1)
+                            q.tests.append(t)
+                    out.tasks.eqs_queries.append(q^)
+            out.tasks.eqs_tasks_executed = doc.integer(doc.object_get(tasks_n, "eqs_tasks_executed"), 0)
+            out.tasks.cover_tasks_executed = doc.integer(doc.object_get(tasks_n, "cover_tasks_executed"), 0)
+        var ctx_n = doc.object_get(node, "ctx")
+        if ctx_n >= 0 and doc.nodes[ctx_n].kind == 5:
+            var pos_n = doc.object_get(ctx_n, "position")
+            if pos_n >= 0 and doc.nodes[pos_n].kind == 4 and doc.array_size(pos_n) >= 3:
+                out.ctx.position = Vec3(
+                    Float32(doc.number(doc.at(pos_n, 0), 0.0)),
+                    Float32(doc.number(doc.at(pos_n, 1), 0.0)),
+                    Float32(doc.number(doc.at(pos_n, 2), 0.0)),
+                )
+            out.ctx.yaw_deg = Float32(doc.number(doc.object_get(ctx_n, "yaw_deg"), 0.0))
+            out.ctx.turn_rate_deg = Float32(doc.number(doc.object_get(ctx_n, "turn_rate_deg"), 360.0))
+            var vel_n = doc.object_get(ctx_n, "velocity")
+            if vel_n >= 0 and doc.nodes[vel_n].kind == 4 and doc.array_size(vel_n) >= 3:
+                out.ctx.velocity = Vec3(
+                    Float32(doc.number(doc.at(vel_n, 0), 0.0)),
+                    Float32(doc.number(doc.at(vel_n, 1), 0.0)),
+                    Float32(doc.number(doc.at(vel_n, 2), 0.0)),
+                )
+            out.ctx.follower.max_speed = Float32(doc.number(doc.object_get(ctx_n, "max_speed"), 3.5))
+            out.ctx.follower.arrival_radius = Float32(doc.number(doc.object_get(ctx_n, "arrival_radius"), 0.4))
+            out.ctx.auto_integrate = doc.boolean(doc.object_get(ctx_n, "auto_integrate"), True)
         out.enabled = doc.boolean(doc.object_get(node, "enabled"), True)
         var ti = Float32(doc.number(doc.object_get(node, "tick_interval_sec"), 0.0))
         out.tick_interval_sec = ti if isfinite(ti) else Float32(0.0)
@@ -2573,6 +2921,8 @@ def _sys_ai_behavior_tree_tick(
             continue
         ref btc = btc_opt.value()[unsafe_offset=0]
         if not btc.enabled:
+            if tac_opt:
+                btc.tasks.cancel_all_eqs(tac_opt.value()[unsafe_offset=0].eqs_manager)
             continue
 
         # 2. Resolve shared `tree_slot` in `BehaviorTreeAssetRegistry` WITHOUT copying `trees[tidx]`!
@@ -2740,6 +3090,7 @@ struct AiPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         r_reads.append(FrameTime.RESOURCE_ID)
         r_reads.append(NavPluginStateResource.RESOURCE_ID)
         r_reads.append(PhysicsWorld.RESOURCE_ID)
+        r_reads.append(comp_hash64("flint.ai.PerceptionResource"))  # PerceptionResource.RESOURCE_ID
         var r_writes = List[UInt64]()
         r_writes.append(BehaviorTreeAssetRegistry.RESOURCE_ID)
         r_writes.append(TacticalAiResource.RESOURCE_ID)
