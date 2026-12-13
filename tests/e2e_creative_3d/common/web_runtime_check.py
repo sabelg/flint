@@ -175,6 +175,10 @@ def chrome(executable, *, hardware=False):
             target = api.call("Target.createTarget", url="about:blank")["targetId"]
             api.session = api.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
             yield api
+        except Exception:
+            log.flush()
+            print(Path("chrome.log").read_text(errors="replace")[-10000:], file=sys.stderr)
+            raise
         finally:
             proc.terminate()
             try:

@@ -142,13 +142,16 @@ jobs:
         if: runner.os == 'Linux'
         run: sudo apt-get update -qq && sudo apt-get install -y xvfb xauth mesa-utils libgl1-mesa-dri libglx-mesa0 libegl-mesa0
       - id: chrome
+        if: runner.os == 'Linux'
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
         with:
           chrome-version: stable
           install-dependencies: true
       - id: firefox
+        if: runner.os == 'Linux'
         uses: browser-actions/setup-firefox@0bc507ddf224827e3b1af68e014d5e42ab93e795
-      - uses: browser-actions/setup-geckodriver@78df1e66d20b8af6da82099a570868d171e5ad18
+      - if: runner.os == 'Linux'
+        uses: browser-actions/setup-geckodriver@78df1e66d20b8af6da82099a570868d171e5ad18
         with:
           geckodriver-version: '0.37.1'
           token: ${{ github.token }}
@@ -157,6 +160,13 @@ jobs:
           FLINT_BROWSER: ${{ steps.chrome.outputs.chrome-path }}
           FLINT_FIREFOX: ${{ steps.firefox.outputs.firefox-path }}
         run: |
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            export FLINT_BROWSER="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            export FLINT_FIREFOX="/Applications/Firefox.app/Contents/MacOS/firefox"
+            "$FLINT_BROWSER" --version
+            "$FLINT_FIREFOX" --version
+            geckodriver --version
+          fi
           export FLINT_WASM32_MOJO="$RUNNER_TEMP/Flint SDK/bin/mojo"
           pixi exec --spec 'llvm-tools=20.1.8' -- bash -ec '
             export FLINT_WASM_LLC="$(command -v llc)" FLINT_WASM_OPT="$(command -v opt)"
