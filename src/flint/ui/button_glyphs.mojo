@@ -67,6 +67,27 @@ def pad_layout_from_vendor_id(vendor_id: UInt16) -> Int:
     return PAD_LAYOUT_XBOX
 
 
+def resolve_pad_layout(
+    input_map: InputMap,
+    pad_layout: Int = -1,
+    vendor_id: UInt16 = 0,
+    pad_sony: Bool = False,
+    pad_switch: Bool = False,
+    device_kind: Int = -1,
+) -> Int:
+    """Canonical controller glyph layout resolution across Xbox, PlayStation, and Nintendo Switch.
+    Avoids forcing `PAD_LAYOUT_XBOX` when `pad_sony == False` and a Switch device is active."""
+    if pad_layout >= 0:
+        return pad_layout
+    if vendor_id != UInt16(0):
+        return pad_layout_from_vendor_id(vendor_id)
+    if pad_switch or device_kind == INPUT_DEV_SWITCH or input_map.active_device == INPUT_DEV_SWITCH:
+        return PAD_LAYOUT_SWITCH
+    if pad_sony or device_kind == INPUT_DEV_SONY or input_map.active_device == INPUT_DEV_SONY:
+        return PAD_LAYOUT_SONY
+    return PAD_LAYOUT_XBOX
+
+
 def mouse_button_label(code: Int) -> String:
     """Display label for `BIND_MOUSE_BUTTON` codes (`0=LMB, 1=RMB, 2=MMB, 3=MB4, 4=MB5`)."""
     if code == 0:
@@ -444,16 +465,12 @@ def resolve_button_glyph_from_input_map(
         return ResolvedButtonGlyph(
             SHAPE_KEYCAP, BUTTON_NONE, lbl, pg.color_rgba8 & UInt32(0x00FFFFFF)
         )
-    var eff_layout = pad_layout
-    if eff_layout < 0:
-        if vendor_id != UInt16(0):
-            eff_layout = pad_layout_from_vendor_id(vendor_id)
-        elif pg.device_kind == INPUT_DEV_SONY or input_map.active_device == INPUT_DEV_SONY:
-            eff_layout = PAD_LAYOUT_SONY
-        elif pg.device_kind == INPUT_DEV_SWITCH or input_map.active_device == INPUT_DEV_SWITCH:
-            eff_layout = PAD_LAYOUT_SWITCH
-        else:
-            eff_layout = PAD_LAYOUT_XBOX
+    var eff_layout = resolve_pad_layout(
+        input_map,
+        pad_layout=pad_layout,
+        vendor_id=vendor_id,
+        device_kind=pg.device_kind,
+    )
     var btn = _find_pad_binding_button(input_map, action_name)
     if btn == BUTTON_NONE:
         btn = button_from_pad_code(pg.symbol_id)
@@ -541,10 +558,11 @@ def pad_label_for_layout(button: Int, layout: Int) -> String:
     return ""
 
 
-def pad_label(button: Int, sony: Bool) -> String:
+def pad_label(button: Int, sony: Bool, switch_layout: Bool = False) -> String:
     """Text printed on a controller button; empty where the shape says it
     (the PlayStation face buttons and the d-pad)."""
-    return pad_label_for_layout(button, PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+    var layout = PAD_LAYOUT_SWITCH if switch_layout else (PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+    return pad_label_for_layout(button, layout)
 
 
 def pad_badge_label(button: Int, layout: Int) -> String:
@@ -591,9 +609,10 @@ def face_color_for_layout(button: Int, layout: Int) -> UInt32:
     return 0xE8B53A
 
 
-def face_color(button: Int, sony: Bool) -> UInt32:
-    """Fill of a round face button (Xbox), or the symbol colour (PlayStation)."""
-    return face_color_for_layout(button, PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+def face_color(button: Int, sony: Bool, switch_layout: Bool = False) -> UInt32:
+    """Fill of a round face button (Xbox / Nintendo Switch), or the symbol colour (PlayStation)."""
+    var layout = PAD_LAYOUT_SWITCH if switch_layout else (PAD_LAYOUT_SONY if sony else PAD_LAYOUT_XBOX)
+    return face_color_for_layout(button, layout)
 
 
 def glyph_label_for_layout(

@@ -2294,6 +2294,145 @@ void main() {
         let pcgRuntime = null;
         let pcgMeshSlot = -1;
         let pcgDrawRef = null;
+        let pcgInstanceDraws = [];
+        const pcgScatterSlots = new Map();
+        const PCG_PARAM_NAME_TO_ID = {
+          seed: 0,
+          grid_res: 1,
+          world_size: 2,
+          height_scale: 3,
+          erosion_iters: 4,
+          erosion_strength: 5,
+          river_meander: 6,
+          river_width: 7,
+          river_depth: 8,
+          road_width: 9,
+          rock_count: 10,
+          arch_count: 11,
+          scatter_density: 12,
+          biome_id: 13,
+          water_level: 14,
+          wind_strength: 15,
+        };
+        function makePcgScatterPropMesh(kind) {
+          // Compact closed procedural scatter mesh (tree cone / shrub dome / grass tuft / rock / arch)
+          const isTree = kind === 1;
+          const isShrub = kind === 2;
+          const isGrass = kind === 3;
+          const h = isTree ? 2.4 : (isShrub ? 0.9 : (isGrass ? 0.45 : 1.0));
+          const r = isTree ? 0.65 : (isShrub ? 0.55 : (isGrass ? 0.35 : 0.7));
+          const col = isTree
+            ? [42, 112, 58, 255]
+            : (isShrub ? [64, 132, 66, 255] : (isGrass ? [96, 152, 68, 255] : [132, 128, 122, 255]));
+          const positions = new Float32Array([
+            0, h, 0,
+            r, 0, 0,
+            0, 0, r,
+            -r, 0, 0,
+            0, 0, -r,
+            0, 0, 0,
+          ]);
+          const normals = new Float32Array([
+            0, 1, 0,
+            0.85, 0.52, 0,
+            0, 0.52, 0.85,
+            -0.85, 0.52, 0,
+            0, 0.52, -0.85,
+            0, -1, 0,
+          ]);
+          const uvs = new Float32Array([0.5, 1, 0, 0, 0.5, 0, 1, 0, 0.5, 0, 0.5, 0.5]);
+          const colors = new Uint8Array(6 * 4);
+          for (let i = 0; i < 6; i++) {
+            colors[i * 4 + 0] = col[0];
+            colors[i * 4 + 1] = col[1];
+            colors[i * 4 + 2] = col[2];
+            colors[i * 4 + 3] = col[3];
+          }
+          const indices = new Uint32Array([
+            0, 1, 2, 0, 2, 3, 0, 3, 4, 0, 4, 1,
+            5, 2, 1, 5, 3, 2, 5, 4, 3, 5, 1, 4,
+          ]);
+          return {
+            vertices: 6,
+            indices: indices.length,
+            source: { positions, normals, uvs, colors, indices },
+            gpuBuffers: [],
+            vao: null,
+          };
+        }
+        function ensurePcgScatterSlot(kind) {
+          const k = (kind | 0) || 1;
+          if (pcgScatterSlots.has(k)) return pcgScatterSlots.get(k);
+          const mesh = makePcgScatterPropMesh(k);
+          const slot = geometry.length;
+          geometry.push(mesh);
+          uploadMesh(mesh, slot);
+          pcgScatterSlots.set(k, slot);
+          return slot;
+        }
+        function unpackPcgInstanceDraws(cooked) {
+          const raw = cooked?.instances instanceof Float32Array
+            ? cooked.instances
+            : (cooked?.instances ? new Float32Array(cooked.instances) : new Float32Array(0));
+          const maxCount = Math.floor(raw.length / 12);
+          const count = Math.min(maxCount, (cooked?.instanceCount ?? maxCount) | 0);
+          if (count <= 0) return [];
+          const out = [];
+          for (let i = 0; i < count; i++) {
+            const b = i * 12;
+            const kind = (raw[b + 0] | 0) || 1;
+            const px = raw[b + 2], py = raw[b + 3], pz = raw[b + 4];
+            let qx = raw[b + 5], qy = raw[b + 6], qz = raw[b + 7], qw = raw[b + 8];
+            const qlen = Math.hypot(qx, qy, qz, qw);
+            if (qlen > 1e-6) { qx /= qlen; qy /= qlen; qz /= qlen; qw /= qlen; }
+            else { qx = 0; qy = 0; qz = 0; qw = 1; }
+            const sx = Number.isFinite(raw[b + 9]) && Math.abs(raw[b + 9]) > 1e-4 ? raw[b + 9] : 1;
+            const sy = Number.isFinite(raw[b + 10]) && Math.abs(raw[b + 10]) > 1e-4 ? raw[b + 10] : 1;
+            const sz = Number.isFinite(raw[b + 11]) && Math.abs(raw[b + 11]) > 1e-4 ? raw[b + 11] : 1;
+            const xx = qx * qx, yy = qy * qy, zz = qz * qz;
+            const xy = qx * qy, xz = qx * qz, yz = qy * qz;
+            const wx = qw * qx, wy = qw * qy, wz = qw * qz;
+            const m = new Float32Array(16);
+            m[0] = (1 - 2 * (yy + zz)) * sx;
+            m[1] = (2 * (xy + wz)) * sx;
+            m[2] = (2 * (xz - wy)) * sx;
+            m[3] = 0;
+            m[4] = (2 * (xy - wz)) * sy;
+            m[5] = (1 - 2 * (xx + zz)) * sy;
+            m[6] = (2 * (yz + wx)) * sy;
+            m[7] = 0;
+            m[8] = (2 * (xz + wy)) * sz;
+            m[9] = (2 * (yz - wx)) * sz;
+            m[10] = (1 - 2 * (xx + yy)) * sz;
+            m[11] = 0;
+            m[12] = Number.isFinite(px) ? px : 0;
+            m[13] = Number.isFinite(py) ? py : 0;
+            m[14] = Number.isFinite(pz) ? pz : 0;
+            m[15] = 1;
+            const slot = ensurePcgScatterSlot(kind);
+            out.push({
+              id: slot,
+              matrix: m,
+              color: [1, 1, 1],
+              emission: [0, 0, 0],
+              surface: [0.76, 0.0, 1.0, 0.0],
+              uvScale: [1, 1],
+              coat: [0, 0.04],
+              blend: 0,
+              maps: [0, 0, 0, 0],
+              uvMask: 0,
+              castsShadow: true,
+              specular: 0.4,
+              sheen: null,
+              customShaderId: -1,
+              detailMap: 0,
+              isPcgInstance: true,
+              pcgKind: kind,
+              names: [`pcg_instance_${i}`],
+            });
+          }
+          return out;
+        }
         function unpackPcgMeshBuffers(cooked) {
           const vCount = (cooked?.vertexCount ?? 0) | 0;
           const iCount = (cooked?.indexCount ?? 0) | 0;
@@ -2375,10 +2514,25 @@ void main() {
           } else if (pcgDrawRef) {
             pcgDrawRef.id = pcgMeshSlot;
           }
+          if (pcgInstanceDraws.length > 0 && frames.length > 0) {
+            for (const fr of frames) {
+              fr.draws = fr.draws.filter((d) => !d?.isPcgInstance);
+            }
+          }
+          pcgInstanceDraws = unpackPcgInstanceDraws(cooked);
+          if (pcgInstanceDraws.length > 0 && frames.length > 0) {
+            for (const fr of frames) {
+              for (const instDraw of pcgInstanceDraws) {
+                fr.draws.push({ ...instDraw, handle: fr.draws.length });
+              }
+            }
+          }
           window.flintPcgMeshSlot = pcgMeshSlot;
           window.flintPcgLastCook = cooked;
+          window.flintPcgInstanceCount = pcgInstanceDraws.length;
           canvas.dataset.pcgActive = "1";
           canvas.dataset.pcgHash = String(cooked.worldHash || "");
+          canvas.dataset.pcgInstances = String(pcgInstanceDraws.length);
           return true;
         }
         if (pcgWasmSource) {
@@ -2387,6 +2541,7 @@ void main() {
               const initialCook = await worldRuntime.cookPcg();
               uploadCookedPcgToRenderer(initialCook);
               window.flintCookPcg = async (params = {}) => {
+                window.flintPcgLastParams = { ...(window.flintPcgLastParams || {}), ...(params || {}) };
                 const nextCook = await worldRuntime.cookPcg(params);
                 uploadCookedPcgToRenderer(nextCook);
                 return nextCook;
@@ -2402,6 +2557,7 @@ void main() {
                 const initialCook = pcgRuntime.cookPcg();
                 uploadCookedPcgToRenderer(initialCook);
                 window.flintCookPcg = (params = {}) => {
+                  window.flintPcgLastParams = { ...(window.flintPcgLastParams || {}), ...(params || {}) };
                   const nextCook = pcgRuntime.cookPcg(params);
                   uploadCookedPcgToRenderer(nextCook);
                   return nextCook;
@@ -2791,7 +2947,7 @@ void main() {
               if (cur !== undefined) tweaksObj[ctrl.name] = cur;
             }
           }
-          return {
+          const payload = {
             v: 1,
             c: [
               Number(yaw.toFixed(4)),
@@ -2803,10 +2959,43 @@ void main() {
             ],
             t: tweaksObj,
           };
+          if (window.flintPcgLastParams && typeof window.flintPcgLastParams === "object") {
+            payload.pcg = { ...window.flintPcgLastParams };
+          }
+          return payload;
         }
         function encodeRemixState(payload = buildRemixPayload()) {
           const bytesUtf8 = new TextEncoder().encode(JSON.stringify(payload));
           return b64urlEncodeBytes(bytesUtf8);
+        }
+        function _extractPcgParamsFromRemix(obj, tmap) {
+          const pcgParams = {};
+          let hasPcg = false;
+          const ingest = (k, v) => {
+            const numVal = Number(v);
+            if (!Number.isFinite(numVal)) return;
+            if (/^\d+$/.test(String(k))) {
+              pcgParams[Number(k)] = numVal;
+              hasPcg = true;
+              return;
+            }
+            const clean = String(k).toLowerCase().replace(/^pcg[._-]/, "");
+            if (Object.prototype.hasOwnProperty.call(PCG_PARAM_NAME_TO_ID, clean)) {
+              pcgParams[PCG_PARAM_NAME_TO_ID[clean]] = numVal;
+              hasPcg = true;
+            }
+          };
+          if (obj.pcg && typeof obj.pcg === "object") {
+            for (const [k, v] of Object.entries(obj.pcg)) ingest(k, v);
+          }
+          if (tmap && typeof tmap === "object") {
+            for (const [k, v] of Object.entries(tmap)) {
+              if (String(k).toLowerCase().startsWith("pcg.") || Object.prototype.hasOwnProperty.call(PCG_PARAM_NAME_TO_ID, String(k).toLowerCase())) {
+                ingest(k, v);
+              }
+            }
+          }
+          return hasPcg ? pcgParams : null;
         }
         function applyRemixState(token) {
           if (!token) return false;
@@ -2826,6 +3015,12 @@ void main() {
             const tmap = obj.t && typeof obj.t === "object" ? obj.t : (obj.tweaks && typeof obj.tweaks === "object" ? obj.tweaks : null);
             if (tmap && window.flintTweaks) {
               for (const [k, v] of Object.entries(tmap)) window.flintTweaks.set(k, v);
+            }
+            const pcgParams = _extractPcgParamsFromRemix(obj, tmap);
+            if (pcgParams && typeof window.flintCookPcg === "function") {
+              Promise.resolve(window.flintCookPcg(pcgParams))
+                .then(() => { renderedRevision = -1; })
+                .catch((pcgErr) => { console.warn("[Flint Remix] PCG remix recook failed:", pcgErr); });
             }
             renderedRevision = -1;
             return true;

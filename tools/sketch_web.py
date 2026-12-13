@@ -443,6 +443,11 @@ def main(argv=None):
             simd128=bool(args.simd128),
             worker=bool(args.worker),
         )
+        meta["wasm_worker"] = bool(args.worker)
+        meta["wasm_world"] = bool(has_world_wasm)
+        meta["wasm_pcg"] = bool(has_pcg_wasm)
+        meta["pcg_live_instances"] = bool(has_pcg_wasm)
+        meta["pcg_live_remix"] = bool(has_pcg_wasm)
         manifest_script = (
             f'<script id="flint-wasm-manifest" type="application/json">{_safe_script_json(manifest)}</script>\n'
             f"<script>{generate_worker_bootstrap_js(manifest)}</script>\n"

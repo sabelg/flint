@@ -51,9 +51,10 @@ from flint.ui.animator import (
     UiAnimator,
     lerp_rgba8,
 )
-from flint.input.input_map import InputMap
+from flint.input.input_map import INPUT_DEV_SONY, InputMap
 from flint.ui.button_glyphs import (
     CTRL_SYM_NONE,
+    INPUT_DEV_SWITCH,
     PAD_LAYOUT_SONY,
     PAD_LAYOUT_SWITCH,
     PAD_LAYOUT_XBOX,
@@ -466,7 +467,10 @@ struct UiContext(Movable):
     var screen_w: Float32
     var screen_h: Float32
     var safe_area: SafeAreaInsets
+    var safe_area_insets: SafeAreaInsets
     var virtual_keyboard: VirtualKeyboardConfig
+    var virtual_keyboard_visible: Bool
+    var virtual_keyboard_height: Float32
     var dt: Float32
     var mouse_x: Float32
     var mouse_y: Float32
@@ -502,6 +506,7 @@ struct UiContext(Movable):
     var pad_confirm: Bool
     var pad_cancel: Bool
     var pad_sony: Bool
+    var pad_switch: Bool
     var pad_layout: Int
     var action_prompts: Dict[String, String]
     var action_glyphs: Dict[String, ResolvedButtonGlyph]
@@ -528,6 +533,7 @@ struct UiContext(Movable):
     var hovered_id: UInt64
     var active_id: UInt64
     var focused_id: UInt64
+    var focused_label: String
     var last_item_id: UInt64
     var last_item_rect: RectF
     var bg_focusables: List[UInt64]
@@ -646,7 +652,10 @@ struct UiContext(Movable):
         self.screen_w = 1280.0
         self.screen_h = 720.0
         self.safe_area = SafeAreaInsets()
+        self.safe_area_insets = SafeAreaInsets()
         self.virtual_keyboard = VirtualKeyboardConfig()
+        self.virtual_keyboard_visible = False
+        self.virtual_keyboard_height = Float32(0.0)
         self.dt = 1.0 / 60.0
         self.mouse_x = -10000.0
         self.mouse_y = -10000.0
@@ -682,6 +691,7 @@ struct UiContext(Movable):
         self.pad_confirm = False
         self.pad_cancel = False
         self.pad_sony = False
+        self.pad_switch = False
         self.pad_layout = -1
         self.action_prompts = Dict[String, String]()
         self.action_glyphs = Dict[String, ResolvedButtonGlyph]()
@@ -706,6 +716,7 @@ struct UiContext(Movable):
         self.hovered_id = 0
         self.active_id = 0
         self.focused_id = 0
+        self.focused_label = ""
         self.last_item_id = 0
         self.last_item_rect = RectF()
         self.bg_focusables = List[UInt64]()
@@ -1086,8 +1097,10 @@ struct UiContext(Movable):
         self.pad_nav_prev = pd_up
         self.pad_confirm = input.gamepad_pressed(0, PAD_A)
         self.pad_cancel = input.gamepad_pressed(0, PAD_B)
-        self.pad_sony = input.pad_is_sony()
-        var eff_pad_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        self.pad_sony = input.pad_is_sony() or (input_map.active_device == INPUT_DEV_SONY)
+        self.pad_switch = input.pad_is_switch() or (input_map.active_device == INPUT_DEV_SWITCH)
+        self.focused_label = ""
+        var eff_pad_layout = self.effective_pad_layout()
         self.action_prompts.clear()
         self.action_glyphs.clear()
         for action in input_map.actions:
@@ -1133,24 +1146,63 @@ struct UiContext(Movable):
         self.box_stack.append(_BoxScope(UInt64(1), f_idx, root_rect, root_rect.x, root_rect.y, FLEX_COL, 4.0, 0.0, 0.0, 0.0, 0.0))
         self.id_stack.append(UInt64(0xCBF29CE484222325))
 
+    def effective_pad_layout(self) -> Int:
+        """Single canonical controller glyph layout resolution: explicit `pad_layout` override,
+        then Nintendo Switch (`pad_switch`), then Sony PlayStation (`pad_sony`), else Xbox."""
+        if self.pad_layout >= 0:
+            return self.pad_layout
+        if self.pad_switch:
+            return PAD_LAYOUT_SWITCH
+        if self.pad_sony:
+            return PAD_LAYOUT_SONY
+        return PAD_LAYOUT_XBOX
+
+    def set_focus_label(mut self, wid: UInt64, label: String):
+        """Records the accessible label of the currently focused widget for focus narration."""
+        if wid != 0 and self.focused_id == wid and label.byte_length() > 0:
+            self.focused_label = label
+
     def set_safe_area(mut self, insets: SafeAreaInsets):
         """Updates display cutout / notch / home-indicator safe-area insets for root layout & HUD."""
-        self.safe_area = insets.clamped()
+        var c = insets.clamped()
+        self.safe_area = c
+        self.safe_area_insets = c
 
     def set_virtual_keyboard(mut self, cfg: VirtualKeyboardConfig):
         """Updates on-screen virtual keyboard state & bottom inset height."""
         self.virtual_keyboard = cfg
+        self.virtual_keyboard_visible = cfg.visible
+        self.virtual_keyboard_height = (
+            max(Float32(0.0), cfg.inset_height_px)
+            if (cfg.visible and isfinite(cfg.inset_height_px))
+            else Float32(0.0)
+        )
+
+    def set_virtual_keyboard(mut self, visible: Bool, height_px: Float32):
+        """Updates on-screen virtual keyboard visibility & bottom inset height in logical pixels."""
+        var h = max(Float32(0.0), height_px) if (visible and isfinite(height_px)) else Float32(0.0)
+        self.virtual_keyboard.visible = visible
+        self.virtual_keyboard.inset_height_px = h
+        self.virtual_keyboard_visible = visible
+        self.virtual_keyboard_height = h
 
     def safe_viewport_rect(self) -> RectF:
         """Returns the display safe-area `RectF` inside `(screen_w, screen_h)`."""
-        var u = self.safe_area.usable_rect(self.screen_w, self.screen_h)
+        var eff = self.safe_area_insets if (not self.safe_area_insets.is_zero()) else self.safe_area
+        var u = eff.usable_rect(self.screen_w, self.screen_h)
         return RectF(u[0], u[1], u[2], u[3])
 
     def effective_usable_rect(self) -> RectF:
         """Returns the usable `RectF` inside `safe_area` minus any visible `virtual_keyboard` inset."""
+        var eff = self.safe_area_insets if (not self.safe_area_insets.is_zero()) else self.safe_area
         var r = self.safe_viewport_rect()
-        if self.virtual_keyboard.visible and isfinite(self.virtual_keyboard.inset_height_px) and self.virtual_keyboard.inset_height_px > Float32(0.0):
-            var kb_h = max(Float32(0.0), self.virtual_keyboard.inset_height_px - self.safe_area.bottom)
+        var kb_vis = self.virtual_keyboard_visible or self.virtual_keyboard.visible
+        var raw_kb_h = max(
+            self.virtual_keyboard_height if isfinite(self.virtual_keyboard_height) else Float32(0.0),
+            self.virtual_keyboard.inset_height_px if isfinite(self.virtual_keyboard.inset_height_px) else Float32(0.0),
+        )
+        if kb_vis and raw_kb_h > Float32(0.0):
+            var kb_h = max(Float32(0.0), raw_kb_h - eff.bottom)
             r.h = max(Float32(0.0), r.h - kb_h)
         return r
 
@@ -1258,6 +1310,9 @@ struct UiContext(Movable):
             self.cancel_ime()
         if not self._focused_text_seen:
             self.virtual_keyboard.visible = False
+            if self._focused_text_id != 0:
+                self.virtual_keyboard_visible = False
+                self.virtual_keyboard_height = Float32(0.0)
 
         var tab_next = self.key_tab_pressed and not self.key_shift
         var tab_prev = self.key_tab_pressed and self.key_shift
@@ -2803,7 +2858,7 @@ struct UiContext(Movable):
         button_id: Int = -1,
         button_color: UInt32 = UInt32(0),
     ):
-        var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        var eff_layout = self.effective_pad_layout()
         var is_pad_prompt = (button_shape >= 0 and button_shape != SHAPE_KEYCAP) or (button_shape < 0 and self.from_pad)
         if is_pad_prompt:
             var btn = button_id if button_id >= 0 else pad_button(action)
@@ -2845,7 +2900,7 @@ struct UiContext(Movable):
 
     def rich_label(mut self, markup: String, max_width: Float32 = 0.0):
         var safe_max_w = max_width if (isfinite(max_width) and max_width > Float32(0.0)) else Float32(0.0)
-        var eff_layout = self.pad_layout if self.pad_layout >= 0 else (PAD_LAYOUT_SONY if self.pad_sony else PAD_LAYOUT_XBOX)
+        var eff_layout = self.effective_pad_layout()
         var spans = parse_rich(markup, self.action_prompts, self.action_glyphs)
         # Borrow the fonts (the display face falls back to the UI face) instead of copying an SdfFont.
         var has_display = self.display_font.valid
@@ -2907,6 +2962,7 @@ struct UiContext(Movable):
         var dis = self.is_disabled()
         if not dis:
             self._register_focusable(wid)
+            self.set_focus_label(wid, label_text)
 
         var blocked = self._blocked_by_modal() or dis
         var ptr_blocked = blocked or self._is_pointer_blocked_by_popup(wid)
@@ -4232,6 +4288,8 @@ struct UiContext(Movable):
             self._focused_text_id = wid
             self._focused_text_seen = True
             self.virtual_keyboard.visible = True
+            self.virtual_keyboard_visible = True
+            self.set_focus_label(wid, id)
 
         if not focused and self.ime_active and self.ime_widget_id == wid:
             self.cancel_ime()
@@ -6239,18 +6297,61 @@ struct UiContext(Movable):
         width: Float32 = 260.0,
         height: Float32 = 42.0,
     ) -> RectF:
-        """Lays out a `DynamicIsland` inside `FlexTree` with modal-gating and renders via GPU `PRIM_GLASS_LENS`."""
+        """Lays out a `DynamicIsland` inside `FlexTree` with modal/popup/disabled gating and
+        `glass_any_unsettled` idle-sleep scheduling, rendering via GPU `PRIM_GLASS_LENS`."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        var blocked = self._blocked_by_modal() or self.pointer_blocked
+        var dis = self.is_disabled()
+        var blocked = (
+            self._blocked_by_modal()
+            or self.pointer_blocked
+            or self._is_pointer_blocked_by_popup(wid)
+            or dis
+        )
         if not blocked and r.contains(self.mouse_x, self.mouse_y):
             self.hovered_id = wid
             self.hovered_rect = self._clip_hovered_rect(r)
         island.step(self.dt, self.animator.mode)
+        if not island.is_settled(self.animator.mode):
+            self.glass_any_unsettled = True
         island.render_rect(self.draw_list, self.studio_theme, r)
         return r
+
+    def motion_direction_aware_tabs(
+        mut self,
+        id: String,
+        mut tabs: DirectionAwareTabs,
+        width: Float32 = 260.0,
+        height: Float32 = 34.0,
+    ) -> Int:
+        """Lays out `DirectionAwareTabs` inside `FlexTree` with modal/popup/disabled gating
+        and `glass_any_unsettled` idle-sleep scheduling."""
+        var wid = self.widget_id(id)
+        var r = self._alloc_item_rect(wid, width, height)
+        self.last_item_id = wid
+        self.last_item_rect = r
+        var dis = self.is_disabled()
+        var blocked = (
+            self._blocked_by_modal()
+            or self.pointer_blocked
+            or self._is_pointer_blocked_by_popup(wid)
+            or dis
+        )
+        var hov = (not blocked) and r.contains(self.mouse_x, self.mouse_y)
+        if hov:
+            self.hovered_id = wid
+            self.hovered_rect = self._clip_hovered_rect(r)
+            if self.mouse_released_l:
+                var hit = tabs.hit_test(self.mouse_x, self.mouse_y, r.x, r.y, r.w, r.h)
+                if hit >= 0:
+                    tabs.select(hit)
+        tabs.step(self.dt, r.x, r.w, self.animator.mode)
+        if not tabs.is_settled():
+            self.glass_any_unsettled = True
+        tabs.render_rect(self.draw_list, self.studio_theme, r)
+        return tabs.active_index
 
     def motion_shift_card(
         mut self,
@@ -6259,17 +6360,26 @@ struct UiContext(Movable):
         width: Float32 = 240.0,
         height: Float32 = 120.0,
     ) -> Bool:
-        """Lays out a `ShiftCard` inside `FlexTree` with modal-gated hover spring response."""
+        """Lays out a `ShiftCard` inside `FlexTree` with modal/popup/disabled-gated hover spring
+        response and `glass_any_unsettled` idle-sleep scheduling."""
         var wid = self.widget_id(id)
         var r = self._alloc_item_rect(wid, width, height)
         self.last_item_id = wid
         self.last_item_rect = r
-        var blocked = self._blocked_by_modal() or self.pointer_blocked or self._is_pointer_blocked_by_popup(wid)
+        var dis = self.is_disabled()
+        var blocked = (
+            self._blocked_by_modal()
+            or self.pointer_blocked
+            or self._is_pointer_blocked_by_popup(wid)
+            or dis
+        )
         var hov = (not blocked) and r.contains(self.mouse_x, self.mouse_y)
         if hov:
             self.hovered_id = wid
             self.hovered_rect = self._clip_hovered_rect(r)
         card.set_hovered(hov)
         card.step(self.dt, self.animator.mode)
+        if not card.is_settled():
+            self.glass_any_unsettled = True
         card.render_rect(self.draw_list, self.studio_theme, r)
         return hov and self.mouse_released_l

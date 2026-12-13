@@ -484,10 +484,15 @@ jobs:
             Write-Error "[Windows Smoke] ERROR: flint-studio-win.exe missing or empty."
             exit 1
           }
+          & ./build/flint-studio-win.exe --headless-smoke
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "[Windows Smoke] ERROR: flint-studio-win.exe --headless-smoke failed (exit $LASTEXITCODE)."
+            exit 1
+          }
           # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           & $mojoCmd build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
           & ./build/test_windows_smoke.exe
-          # Exercise real JobPool + AudioServer + SwapchainSurface + Win32Window + Win32WasapiSink + winmm + TLS/FileMap
+          # Exercise real JobPool + AudioServer + SwapchainSurface + Win32Window + Win32WasapiSink + winmm + TLS + os_mmap_file fail-closed
           @"
           from flint.app.game_runtime import GamePresentPlugin, game_present_backend_for_target
           from flint.app.window_plugin import WindowPlugin
@@ -513,6 +518,10 @@ jobs:
               var pool = JobPool(worker_count=2)
               var audio = AudioServer(sample_rate=48000)
               var ww = Win32Window()
+              var win_ok = ww.initialize(320, 240, "Flint Win32 Smoke")
+              var win_fb = ww.framebuffer_size()
+              var win_fb_ok = win_ok and win_fb[0] > 0 and win_fb[1] > 0
+              ww.shutdown()
               var ss = SwapchainSurface()
               var wasapi_devs = enumerate_wasapi_output_devices()
               var wasapi = Win32WasapiSink()
@@ -525,6 +534,9 @@ jobs:
                   _ = os_tls_set(tls_key, 0x1234)
                   tls_ok = os_tls_get(tls_key) == 0x1234
                   _ = os_tls_free(tls_key)
+              var mapping = os_mmap_file("pixi.toml", writable=False)
+              var mmap_ok = mapping.addr != 0 and mapping.size > 0
+              var munmap_ok = os_munmap_file(mapping) if mmap_ok else False
               os_yield_thread()
               print(
                   "[Windows Live Smoke]",
@@ -532,6 +544,10 @@ jobs:
                   SURFACE_WIN32,
                   pool.worker_count,
                   audio.sample_rate,
+                  "win_ok=", win_ok,
+                  "win_fb=", win_fb[0], "x", win_fb[1],
+                  "mmap_ok=", mmap_ok,
+                  "munmap_ok=", munmap_ok,
                   "wasapi_devs=", len(wasapi_devs),
                   "wasapi_open=", wasapi_open,
                   "winmm_open=", winmm_open,
@@ -544,8 +560,8 @@ jobs:
               _ = audio^
               _ = ww^
               _ = ss^
-              if not tls_ok or len(wasapi_devs) < 1:
-                  raise Error("[Windows Live Smoke] ERROR: TLS or WASAPI enumeration failed")
+              if not win_fb_ok or not mmap_ok or not munmap_ok or not tls_ok or len(wasapi_devs) < 1:
+                  raise Error("[Windows Live Smoke] ERROR: Win32Window, os_mmap_file, TLS, or WASAPI check failed")
           "@ | Set-Content -Path build/win_platform_compile_smoke.mojo -Encoding UTF8
           & $mojoCmd build build/win_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/win_platform_compile_smoke.exe
           & ./build/win_platform_compile_smoke.exe

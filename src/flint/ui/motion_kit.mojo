@@ -129,6 +129,17 @@ struct DynamicIsland(Copyable, Movable):
             if self.spinner_rad > Float32(6.2831853):
                 self.spinner_rad -= Float32(6.2831853)
 
+    def is_settled(self, mode: Int = UI_ANIM_NORMAL) -> Bool:
+        """Returns True when all capsule springs have settled and no spinner is animating."""
+        if self.state == ISLAND_PROGRESS and mode == UI_ANIM_NORMAL:
+            return False
+        return (
+            self.width_spring.is_settled()
+            and self.height_spring.is_settled()
+            and self.radius_spring.is_settled()
+            and self.progress_spring.is_settled()
+        )
+
     def bounds(self, anchor_cx: Float32, top_y: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
         var w = self.width_spring.value
         var h = self.height_spring.value
@@ -248,6 +259,13 @@ struct DirectionAwareTabs(Copyable, Movable):
         _ = self.pill_w.step(dt, mode)
         _ = self.content_offset_x.step(dt, mode)
 
+    def is_settled(self) -> Bool:
+        return (
+            self.pill_x.is_settled()
+            and self.pill_w.is_settled()
+            and self.content_offset_x.is_settled()
+        )
+
     def hit_test(self, px: Float32, py: Float32, x: Float32, y: Float32, w: Float32, h: Float32) -> Int:
         var n = len(self.labels)
         if n == 0 or not _pt_in_rect(px, py, x, y, w, h):
@@ -335,6 +353,9 @@ struct SpringDrawer(Copyable, Movable):
         _ = self.height_spring.step(dt, mode)
         _ = self.open_spring.step(dt, mode)
 
+    def is_settled(self) -> Bool:
+        return self.height_spring.is_settled() and self.open_spring.is_settled()
+
     def current_rect(self, viewport_w: Float32, viewport_h: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
         var t = max(Float32(0.0), min(Float32(1.0), self.open_spring.value))
         var w = min(self.width, viewport_w - Float32(24.0))
@@ -391,6 +412,9 @@ struct ShiftCard(Copyable, Movable):
 
     def step(mut self, dt: Float32, mode: Int = UI_ANIM_NORMAL):
         _ = self.shift_spring.step(dt, mode)
+
+    def is_settled(self) -> Bool:
+        return self.shift_spring.is_settled()
 
     def hit_test(self, px: Float32, py: Float32, x: Float32, y: Float32, w: Float32, h: Float32) -> Bool:
         return _pt_in_rect(px, py, x, y, w, h)
@@ -575,6 +599,12 @@ struct ExpandableDock(Copyable, Movable):
             self.items[i].scale_spring.set_target(target_s)
             _ = self.items[i].scale_spring.step(dt, mode)
 
+    def is_settled(self) -> Bool:
+        for i in range(len(self.items)):
+            if not self.items[i].scale_spring.is_settled():
+                return False
+        return True
+
     def hit_test(self, px: Float32, py: Float32, dock_cx: Float32, dock_bottom_y: Float32) -> Int:
         var w = self._total_width()
         var cur_x = dock_cx - w * Float32(0.5) + Float32(8.0)
@@ -699,6 +729,14 @@ struct KanbanBoard(Copyable, Movable):
             self.cards[i].y_spring.set_target(Float32(self.cards[i].row) * slot_h)
             _ = self.cards[i].y_spring.step(dt, mode)
 
+    def is_settled(self) -> Bool:
+        if self.dragging_card_idx >= 0:
+            return False
+        for i in range(len(self.cards)):
+            if not self.cards[i].y_spring.is_settled():
+                return False
+        return True
+
     def render(self, mut dl: UiDrawList, theme: StudioTheme, x: Float32, y: Float32, w: Float32, h: Float32):
         var ncols = len(self.columns)
         if ncols == 0:
@@ -791,6 +829,9 @@ struct ScrambleText(Copyable, Movable):
     def is_done(self) -> Bool:
         return self.elapsed >= self.duration
 
+    def is_settled(self) -> Bool:
+        return self.is_done()
+
     def current_text(self) -> String:
         var b = self.target.as_bytes()
         var n = len(b)
@@ -859,3 +900,6 @@ struct TextReveal(Copyable, Movable):
 
     def is_done(self) -> Bool:
         return self.elapsed >= self.total_duration()
+
+    def is_settled(self) -> Bool:
+        return self.is_done()

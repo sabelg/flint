@@ -498,6 +498,27 @@ def parse_switch_pro_input_report(
     return True
 
 
+def dualsense_bt_crc32(report: List[UInt8], length: Int = 74) -> UInt32:
+    """Computes the exact IEEE 802.3 CRC-32 (`0xEDB88320`) with the `0xA2` HIDP DATA|OUTPUT
+    seed prefix over `report[0:length]` (bytes `0..73` of DualSense Bluetooth report `0x31`)."""
+    var crc = UInt32(0xFFFFFFFF)
+    crc ^= UInt32(0xA2)
+    for _ in range(8):
+        if (crc & UInt32(1)) != UInt32(0):
+            crc = (crc >> UInt32(1)) ^ UInt32(0xEDB88320)
+        else:
+            crc >>= UInt32(1)
+    var n = min(len(report), max(0, length))
+    for i in range(n):
+        crc ^= UInt32(report[i])
+        for _ in range(8):
+            if (crc & UInt32(1)) != UInt32(0):
+                crc = (crc >> UInt32(1)) ^ UInt32(0xEDB88320)
+            else:
+                crc >>= UInt32(1)
+    return crc ^ UInt32(0xFFFFFFFF)
+
+
 def pack_dualsense_adaptive_triggers_report(
     left_force: Float32,
     right_force: Float32,
@@ -505,8 +526,9 @@ def pack_dualsense_adaptive_triggers_report(
     strong_rumble: Float32 = 0.0,
     bluetooth: Bool = False,
 ) -> List[UInt8]:
-    """Packs a DualSense HID output report (`0x02` USB 48B or `0x31` BT 78B) configuring
-    L2/R2 adaptive trigger resistance forces and dual rumble motors."""
+    """Packs a DualSense HID output report (`0x02` USB 48B or `0x31` BT 78B with IEEE 802.3
+    `0xA2`-seeded CRC-32 trailer at bytes 74..77) configuring L2/R2 adaptive trigger resistance
+    forces and dual rumble motors."""
     var lf = max(Float32(0.0), min(Float32(1.0), left_force)) if isfinite(left_force) else Float32(0.0)
     var rf = max(Float32(0.0), min(Float32(1.0), right_force)) if isfinite(right_force) else Float32(0.0)
     var wr = max(Float32(0.0), min(Float32(1.0), weak_rumble)) if isfinite(weak_rumble) else Float32(0.0)
@@ -544,6 +566,13 @@ def pack_dualsense_adaptive_triggers_report(
         pkt[base + 23] = UInt8(max(1, min(255, Int(lf * Float32(255.0) + Float32(0.5)))))
     else:
         pkt[base + 21] = DS_TRIG_MODE_OFF
+
+    if bluetooth:
+        var crc = dualsense_bt_crc32(pkt, 74)
+        pkt[74] = UInt8(crc & UInt32(0xFF))
+        pkt[75] = UInt8((crc >> UInt32(8)) & UInt32(0xFF))
+        pkt[76] = UInt8((crc >> UInt32(16)) & UInt32(0xFF))
+        pkt[77] = UInt8((crc >> UInt32(24)) & UInt32(0xFF))
     return pkt^
 
 
@@ -562,6 +591,8 @@ struct HidrawDevice(Movable):
     var pad_slot: Int
     var last_sent_tl: Float32
     var last_sent_tr: Float32
+    var last_sent_weak: Float32
+    var last_sent_strong: Float32
     var reports_received: Int
     var reports_sent: Int
 
@@ -579,6 +610,8 @@ struct HidrawDevice(Movable):
         self.pad_slot = -1
         self.last_sent_tl = -1.0
         self.last_sent_tr = -1.0
+        self.last_sent_weak = -1.0
+        self.last_sent_strong = -1.0
         self.reports_received = 0
         self.reports_sent = 0
 
@@ -596,6 +629,8 @@ struct HidrawDevice(Movable):
         self.pad_slot = existing.pad_slot
         self.last_sent_tl = existing.last_sent_tl
         self.last_sent_tr = existing.last_sent_tr
+        self.last_sent_weak = existing.last_sent_weak
+        self.last_sent_strong = existing.last_sent_strong
         self.reports_received = existing.reports_received
         self.reports_sent = existing.reports_sent
         existing.fd = -1
@@ -715,6 +750,8 @@ struct HidrawDevice(Movable):
         )
         self.last_sent_tl = left_force
         self.last_sent_tr = right_force
+        self.last_sent_weak = weak_rumble
+        self.last_sent_strong = strong_rumble
         if self.fd < 0 or not self.writable:
             return False
         comptime if not CompilationTarget.is_linux():
@@ -754,21 +791,75 @@ def pair_slot_for_device(
     return -1
 
 
+def evdev_device_signature(hub: EvdevHub) -> UInt64:
+    """Computes a deterministic FNV-1a fingerprint of connected `EvdevHub` device count,
+    slot IDs `(bustype, vendor_id, product_id)`, and `synced_gen` hotplug generations."""
+    var h = UInt64(0xCBF29CE484222325)
+    var conn_count = UInt64(0)
+    for slot in range(len(hub.pads)):
+        ref p = hub.pads[slot]
+        if p.connected:
+            conn_count += 1
+        var word = (
+            (UInt64(1) if p.connected else UInt64(0))
+            | (UInt64(p.bustype) << UInt64(1))
+            | (UInt64(p.vendor_id) << UInt64(17))
+            | (UInt64(p.product_id) << UInt64(33))
+        )
+        h = (h ^ word) * UInt64(0x100000001B3)
+        if slot < len(hub.synced_gen):
+            h = (h ^ hub.synced_gen[slot]) * UInt64(0x100000001B3)
+    h = (h ^ (conn_count | (UInt64(len(hub.companion_nodes)) << UInt64(16)))) * UInt64(0x100000001B3)
+    return h
+
+
 struct HidrawHub(Movable):
     """Manages `/dev/hidraw*` IMU, touchpad, and adaptive-trigger feedback paired with `InputState`."""
     var db: GameControllerDb
     var devices: List[HidrawDevice]
     var scanned_once: Bool
+    var last_evdev_signature: UInt64
+    var rescan_interval_ticks: Int
+    var ticks_since_scan: Int
+    var scan_count: Int
+    var pair_count: Int
+    var flush_count: Int
 
-    def __init__(out self):
+    def __init__(out self, rescan_interval_ticks: Int = 120):
         self.db = GameControllerDb()
         self.devices = List[HidrawDevice]()
         self.scanned_once = False
+        self.last_evdev_signature = 0
+        self.rescan_interval_ticks = max(1, rescan_interval_ticks)
+        self.ticks_since_scan = 0
+        self.scan_count = 0
+        self.pair_count = 0
+        self.flush_count = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.db = existing.db^
         self.devices = existing.devices^
         self.scanned_once = existing.scanned_once
+        self.last_evdev_signature = existing.last_evdev_signature
+        self.rescan_interval_ticks = existing.rescan_interval_ticks
+        self.ticks_since_scan = existing.ticks_since_scan
+        self.scan_count = existing.scan_count
+        self.pair_count = existing.pair_count
+        self.flush_count = existing.flush_count
+
+    def prune_disconnected(mut self) -> Int:
+        """Removes closed/disconnected `HidrawDevice` entries so hotplugged slots stay clean."""
+        var kept = List[HidrawDevice](capacity=len(self.devices))
+        var removed = 0
+        for i in range(len(self.devices)):
+            if self.devices[i].connected:
+                var dev = HidrawDevice()
+                swap(dev, self.devices[i])
+                kept.append(dev^)
+            else:
+                removed += 1
+        self.devices = kept^
+        return removed
 
     def pair_with_evdev_hub(mut self, hub: EvdevHub) -> Int:
         """Pairs connected `/dev/hidraw*` devices to live `EvdevHub` gamepad slots by
@@ -790,10 +881,13 @@ struct HidrawHub(Movable):
                 self.devices[i].pad_slot = slot
                 used_slots[slot] = True
                 paired += 1
+        self.pair_count += 1
         return paired
 
     def scan_devices(mut self) -> Int:
         self.scanned_once = True
+        self.ticks_since_scan = 0
+        self.scan_count += 1
         comptime if not CompilationTarget.is_linux():
             return 0
         else:
@@ -817,9 +911,29 @@ struct HidrawHub(Movable):
                     opened += 1
             return opened
 
-    def poll_and_apply_haptics(mut self, mut input: InputState) -> Int:
-        """Polls all connected `hidraw` devices for IMU/touchpad reports and dispatches
-        `HapticBus.slot_trigger_l`/`slot_trigger_r` adaptive trigger feedback."""
+    def sync_hotplug_and_pair(mut self, hub: EvdevHub) -> Int:
+        """Periodically rescans `/dev/hidraw*` and rescans immediately when `EvdevHub` device count
+        or hotplug generation changes, then pairs devices to evdev slots BEFORE any rumble/LED flush."""
+        var sig = evdev_device_signature(hub)
+        var changed = (not self.scanned_once) or (sig != self.last_evdev_signature)
+        self.ticks_since_scan += 1
+        var periodic_due = self.ticks_since_scan >= self.rescan_interval_ticks
+        if changed or periodic_due:
+            _ = self.prune_disconnected()
+            _ = self.scan_devices()
+            self.last_evdev_signature = sig
+        return self.pair_with_evdev_hub(hub)
+
+    def sync_hotplug_standalone(mut self) -> Int:
+        """Periodic hotplug rescan when running without an `EvdevHubResource`."""
+        self.ticks_since_scan += 1
+        if (not self.scanned_once) or (self.ticks_since_scan >= self.rescan_interval_ticks):
+            _ = self.prune_disconnected()
+            return self.scan_devices()
+        return 0
+
+    def poll_inputs(mut self, mut input: InputState) -> Int:
+        """Polls connected `hidraw` devices for IMU/touchpad reports and syncs vendor metadata."""
         if not self.scanned_once:
             _ = self.scan_devices()
         var total = 0
@@ -833,12 +947,38 @@ struct HidrawHub(Movable):
                     input.pads[slot].vendor_id = self.devices[i].vendor_id
                     if self.devices[i].vendor_id == UInt16(0x054C):
                         input.pads[slot].sony_layout = True
-                var tl = max(input.haptic_bus.slot_trigger_l[slot], input.pads[slot].trigger_l_force)
-                var tr = max(input.haptic_bus.slot_trigger_r[slot], input.pads[slot].trigger_r_force)
-                if tl != self.devices[i].last_sent_tl or tr != self.devices[i].last_sent_tr:
-                    _ = self.devices[i].apply_adaptive_triggers(
-                        tl, tr, input.haptic_bus.slot_weak[slot], input.haptic_bus.slot_strong[slot]
-                    )
+        return total
+
+    def flush_haptics(mut self, mut input: InputState) -> Int:
+        """Flushes DualSense adaptive-trigger resistance and rumble/LED output reports AFTER pairing
+        and `InputState.tick_haptics` have updated `HapticBus`."""
+        var flushed = 0
+        for i in range(len(self.devices)):
+            if not self.devices[i].connected:
+                continue
+            var slot = self.devices[i].pad_slot
+            if slot < 0 or slot >= MAX_PADS:
+                continue
+            var tl = max(input.haptic_bus.slot_trigger_l[slot], input.pads[slot].trigger_l_force)
+            var tr = max(input.haptic_bus.slot_trigger_r[slot], input.pads[slot].trigger_r_force)
+            var wk = input.haptic_bus.slot_weak[slot]
+            var st = input.haptic_bus.slot_strong[slot]
+            if (
+                tl != self.devices[i].last_sent_tl
+                or tr != self.devices[i].last_sent_tr
+                or wk != self.devices[i].last_sent_weak
+                or st != self.devices[i].last_sent_strong
+            ):
+                _ = self.devices[i].apply_adaptive_triggers(tl, tr, wk, st)
+                flushed += 1
+        self.flush_count += 1
+        return flushed
+
+    def poll_and_apply_haptics(mut self, mut input: InputState) -> Int:
+        """Polls all connected `hidraw` devices for IMU/touchpad reports and dispatches
+        `HapticBus.slot_trigger_l`/`slot_trigger_r` adaptive trigger feedback."""
+        var total = self.poll_inputs(input)
+        _ = self.flush_haptics(input)
         return total
 
     def close(mut self):
@@ -846,6 +986,8 @@ struct HidrawHub(Movable):
             self.devices[i].close()
         self.devices.clear()
         self.scanned_once = False
+        self.last_evdev_signature = 0
+        self.ticks_since_scan = 0
 
 
 struct HidrawHubResource(Resource, Movable):

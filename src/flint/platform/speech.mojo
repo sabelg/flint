@@ -59,6 +59,7 @@ from flint.core.serial import fnv64
 from flint.ecs.world import comp_hash64
 from flint.ml.kokoro import KokoroTTS, KOKORO_SAMPLE_RATE, KOKORO_STYLE_DIM
 from flint.ml.phonemize import G2P
+from flint.ui.context import UiContext
 
 comptime SPEECH_OUT_RATE: Int = 48000
 comptime SPEECH_OUT_SR_F: Float32 = 48000.0
@@ -992,10 +993,15 @@ def _probe_unix_socket_connectable(sock_path: String) -> Bool:
 
 
 def probe_atspi2_bus_path() -> String:
-    """Returns a connectable AT-SPI2 / D-Bus Unix socket path if present, else empty string."""
+    """Returns a connectable AT-SPI2 / D-Bus Unix socket path if present, else empty string.
+    Gracefully returns empty (triggering `FormantTTS` fallback) when both `AT_SPI_BUS_ADDRESS`
+    and `DBUS_SESSION_BUS_ADDRESS` are absent."""
     var atspi = _extract_dbus_unix_path(env_now("AT_SPI_BUS_ADDRESS"))
     if atspi.byte_length() > 0 and _probe_unix_socket_connectable(atspi):
         return atspi^
+    var dbus_session = env_now("DBUS_SESSION_BUS_ADDRESS")
+    if dbus_session.byte_length() == 0:
+        return String()
     var xdg = env_now("XDG_RUNTIME_DIR")
     if xdg.byte_length() > 0:
         var candidate = xdg + "/at-spi/bus_0"
@@ -1407,7 +1413,7 @@ struct SpeechQueue(Copyable, Movable):
     def flush_to_audio_server(
         mut self,
         mut server: AudioServer,
-        allow_atspi2: Bool = False,
+        allow_atspi2: Bool = True,
         volume: Float32 = 0.9,
         bus_id: Int = BUS_VOICE,
     ) -> Int:
@@ -1447,13 +1453,19 @@ struct SpeechQueue(Copyable, Movable):
 
 
 struct SpeechQueueResource(Resource, Movable):
-    """ECS `Resource` wrapping `SpeechQueue` so `AudioPlugin` / UI systems can enqueue,
-    cancel, and synchronize accessibility speech with live audio playback."""
+    """Canonical ECS `Resource` wrapping `SpeechQueue` so `AudioPlugin` / UI systems can enqueue,
+    cancel, narrate UI focus transitions, and synchronize accessibility speech with live audio playback."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.platform.SpeechQueueResource")
     var queue: SpeechQueue
+    var allow_atspi2: Bool
+    var last_focus_id: UInt64
+    var last_focus_label: String
 
-    def __init__(out self, prefer_atspi2: Bool = True):
+    def __init__(out self, prefer_atspi2: Bool = True, allow_atspi2: Bool = True):
         self.queue = SpeechQueue(prefer_atspi2=prefer_atspi2)
+        self.allow_atspi2 = allow_atspi2
+        self.last_focus_id = 0
+        self.last_focus_label = ""
 
     def speak(
         mut self,
@@ -1474,7 +1486,43 @@ struct SpeechQueueResource(Resource, Movable):
     def pending_count(self) -> Int:
         return self.queue.pending_count()
 
-    def poll_and_sync(mut self, is_audio_playing: Bool, allow_atspi2: Bool = True) -> Tuple[Bool, WavClip]:
+    def narrate_focus_change(
+        mut self,
+        focus_id: UInt64,
+        label: String,
+        role: String = "",
+        interrupt: Bool = True,
+    ) -> Int:
+        """Speaks a widget label on focus transition (deduplicated per `(focus_id, label)`)."""
+        if focus_id == 0:
+            self.last_focus_id = 0
+            self.last_focus_label = ""
+            return 0
+        if label.byte_length() == 0:
+            return 0
+        if focus_id == self.last_focus_id and label == self.last_focus_label:
+            return 0
+        self.last_focus_id = focus_id
+        self.last_focus_label = label
+        var phrase = (label + ", " + role) if role.byte_length() > 0 else label
+        return self.speak(phrase, priority=SPEECH_PRIO_HIGH, interrupt=interrupt)
+
+    def narrate_ui_focus(
+        mut self,
+        ctx: UiContext,
+        fallback_label: String = "",
+        role: String = "",
+        interrupt: Bool = True,
+    ) -> Int:
+        """Inspects `UiContext.focused_id` / `UiContext.focused_label` and narrates focus changes."""
+        var lbl = ctx.focused_label if ctx.focused_label.byte_length() > 0 else fallback_label
+        return self.narrate_focus_change(ctx.focused_id, lbl, role=role, interrupt=interrupt)
+
+    def poll_and_sync(mut self, is_audio_playing: Bool) -> Tuple[Bool, WavClip]:
+        """Synchronizes completion state and polls using `self.allow_atspi2` (default `True`)."""
+        return self.poll_and_sync(is_audio_playing, self.allow_atspi2)
+
+    def poll_and_sync(mut self, is_audio_playing: Bool, allow_atspi2: Bool) -> Tuple[Bool, WavClip]:
         """Synchronizes completion state with the active audio voice and polls the next queued utterance."""
         if (
             self.queue.is_speaking()
@@ -1483,3 +1531,14 @@ struct SpeechQueueResource(Resource, Movable):
         ):
             self.queue.mark_finished()
         return self.queue.poll_next(allow_atspi2=allow_atspi2)
+
+
+def narrate_ui_focus(
+    mut speech: SpeechQueueResource,
+    ctx: UiContext,
+    fallback_label: String = "",
+    role: String = "",
+    interrupt: Bool = True,
+) -> Int:
+    """Convenience helper wiring `UiContext` keyboard/gamepad focus transitions to `SpeechQueueResource`."""
+    return speech.narrate_ui_focus(ctx, fallback_label=fallback_label, role=role, interrupt=interrupt)

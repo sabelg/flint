@@ -37,6 +37,7 @@ from flint.ui.button_glyphs import (
     pad_badge_label,
     pad_button,
     resolve_button_glyph_from_input_map,
+    resolve_pad_layout,
 )
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL
@@ -315,8 +316,9 @@ def hud_subtitles(
     var pad_y = Float32(8.0) * a11y.effective_hud_scale()
     var max_text_w = max(Float32(120.0), sw - Float32(32.0) - pad_x * Float32(2.0))
 
-    var eff_layout = ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
-    var safe_bot = ctx.safe_area.bottom if not use_vp else Float32(0.0)
+    var eff_layout = ctx.effective_pad_layout()
+    var eff_safe = ctx.safe_area_insets if (not ctx.safe_area_insets.is_zero()) else ctx.safe_area
+    var safe_bot = eff_safe.bottom if not use_vp else Float32(0.0)
 
     # Route through `layout_rich_shaped` whenever a TrueType/shaper font is active so BiDi/RTL,
     # CJK line breaking, and inline `[btn=...]` prompts render accurately in subtitles.
@@ -489,7 +491,7 @@ def resolve_hud_prompt(
     if rg.shape != SHAPE_KEYCAP or (rg.label.byte_length() > 0 and rg.label != "?"):
         return (rg.shape, rg.label, rg.color_rgb)
     var aid = action_id(action_name)
-    var eff_layout = pad_layout if pad_layout >= 0 else PAD_LAYOUT_XBOX
+    var eff_layout = resolve_pad_layout(input_map, pad_layout=pad_layout)
     return resolve_rich_button_prompt(input_map, aid, fallback_label, False, eff_layout)
 
 
@@ -803,9 +805,7 @@ def _draw_hud_prompt_badge(
 ) -> Float32:
     """Draws a renderer `PRIM_CONTROLLER_SYMBOL` (0..7) for Xbox/Sony face buttons, a styled pill badge
     for Switch/shoulder/trigger/d-pad/stick buttons, or a keycap for KBM bindings."""
-    var eff_layout = pad_layout if pad_layout >= 0 else (
-        ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
-    )
+    var eff_layout = pad_layout if pad_layout >= 0 else ctx.effective_pad_layout()
     if glyph.shape != SHAPE_KEYCAP and glyph.button_id >= 0:
         var sym_id = controller_symbol_id(glyph.button_id, eff_layout)
         if sym_id != CTRL_SYM_NONE:
@@ -844,7 +844,7 @@ def _draw_hud_prompt_badge(
 
 
 def _measure_hud_prompt_badge_w(
-    ctx: UiContext,
+    mut ctx: UiContext,
     glyph: ResolvedButtonGlyph,
     font_px: Float32,
     pad_layout: Int,
@@ -874,7 +874,7 @@ def game_hud_with_input_map(
 ) -> Int:
     """Emits `game_hud` with control prompts resolved dynamically via typed `ResolvedButtonGlyph`
     (rendering true controller symbols on gamepad bindings and keycaps on KBM)."""
-    var eff_layout = ctx.pad_layout if ctx.pad_layout >= 0 else (PAD_LAYOUT_SONY if ctx.pad_sony else PAD_LAYOUT_XBOX)
+    var eff_layout = ctx.effective_pad_layout()
     var p_rg = resolve_button_glyph_from_input_map(input_map, pause_action, eff_layout)
     var e_rg = resolve_button_glyph_from_input_map(input_map, eject_action, eff_layout)
     if p_rg.shape == SHAPE_KEYCAP and (p_rg.label.byte_length() == 0 or p_rg.label == "?"):

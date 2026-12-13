@@ -112,28 +112,53 @@ def _parse_tiers(raw_tier: str) -> Tuple[str, List[int]]:
 
 
 def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
-    """Resolves Mojo 1.2 binary and returns `(mojo_bin, env_dict)`."""
+    """Resolves Mojo 1.2 binary (`FLINT_MOJO_BIN` / `MOJO` / pixi / `PATH`, supporting `mojo.exe` & `mojo`)
+    and returns `(mojo_bin, env_dict)`."""
     env = os.environ.copy()
+    is_win = sys.platform.startswith("win")
+    exe_names = ("mojo.exe", "mojo") if is_win else ("mojo", "mojo.exe")
 
-    def _apply_prefix(prefix: Path) -> Tuple[str, Dict[str, str]]:
-        mojo_path = prefix / "bin" / "mojo"
-        env["MOJO"] = str(mojo_path)
+    def _is_mojo_file(p: Path) -> bool:
+        if not p.is_file():
+            return False
+        if is_win or p.name.lower().endswith(".exe"):
+            return True
+        return os.access(str(p), os.X_OK)
+
+    def _find_in_prefix(prefix: Path) -> Optional[Path]:
+        for sub in (prefix / "bin", prefix / "Scripts", prefix):
+            for name in exe_names:
+                cand = sub / name
+                if _is_mojo_file(cand):
+                    return cand
+        return None
+
+    def _apply_prefix(prefix: Path, mojo_path: Optional[Path] = None) -> Tuple[str, Dict[str, str]]:
+        resolved_mojo = mojo_path if mojo_path is not None else (_find_in_prefix(prefix) or (prefix / "bin" / exe_names[0]))
+        env["MOJO"] = str(resolved_mojo)
+        env["FLINT_MOJO_BIN"] = str(resolved_mojo)
         env["MOJO_PREFIX"] = str(prefix)
         env["MODULAR_HOME"] = str(prefix / "share" / "max")
         lib_dir = str(prefix / "lib")
         prev_ld = env.get("LD_LIBRARY_PATH", "")
-        env["LD_LIBRARY_PATH"] = f"{lib_dir}:{prev_ld}" if prev_ld else lib_dir
+        env["LD_LIBRARY_PATH"] = f"{lib_dir}{os.pathsep}{prev_ld}" if prev_ld else lib_dir
         prev_path = env.get("PATH", "")
-        bin_dir = str(prefix / "bin")
-        env["PATH"] = f"{bin_dir}:{prev_path}" if prev_path else bin_dir
-        return (str(mojo_path), env)
+        bin_dir = str(resolved_mojo.parent)
+        env["PATH"] = f"{bin_dir}{os.pathsep}{prev_path}" if prev_path else bin_dir
+        return (str(resolved_mojo), env)
 
-    explicit = env.get("MOJO", "")
-    if explicit and os.path.isfile(explicit) and os.access(explicit, os.X_OK):
-        p = Path(explicit).resolve()
-        if p.parent.name == "bin" and (p.parent.parent / "lib").is_dir():
-            return _apply_prefix(p.parent.parent)
-        return (str(p), env)
+    for env_key in ("FLINT_MOJO_BIN", "MOJO"):
+        explicit = env.get(env_key, "").strip()
+        if not explicit:
+            continue
+        p = Path(explicit)
+        if _is_mojo_file(p):
+            rp = p.resolve()
+            if rp.parent.name.lower() in ("bin", "scripts") and (rp.parent.parent / "lib").is_dir():
+                return _apply_prefix(rp.parent.parent, rp)
+            env["MOJO"] = str(rp)
+            env["FLINT_MOJO_BIN"] = str(rp)
+            return (str(rp), env)
 
     candidates: List[Path] = [
         root / ".pixi" / "envs" / "default",
@@ -157,11 +182,11 @@ def _resolve_mojo_env(root: Path = ROOT) -> Tuple[str, Dict[str, str]]:
     candidates.append(Path.home() / ".pixi" / "envs" / "turbomojo")
 
     for prefix in candidates:
-        mojo_cand = prefix / "bin" / "mojo"
-        if mojo_cand.is_file() and os.access(mojo_cand, os.X_OK):
-            return _apply_prefix(prefix)
+        mojo_cand = _find_in_prefix(prefix)
+        if mojo_cand is not None:
+            return _apply_prefix(prefix, mojo_cand)
 
-    which_mojo = shutil.which("mojo")
+    which_mojo = shutil.which(exe_names[0]) or shutil.which(exe_names[1])
     if which_mojo:
         env["MOJO"] = which_mojo
         return (which_mojo, env)
@@ -1126,7 +1151,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "publish", "handler": "native", "category": "Project & Workflow", "usage": "publish <web|pwa|steamdeck|appimage|flatpak|itch|windows|macos|server>", "summary": "Package and stage cross-platform release bundles"},
     {"name": "doctor", "handler": "native", "category": "Toolchain & CI", "usage": "doctor [--json] [--fix]", "summary": "Check Mojo 1.2, Vulkan ICD, Wayland/X11/KMS, Audio, disk & cache health"},
     {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
-    {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net]", "summary": "Run deterministic pure-Mojo binary decoder fuzzer"},
+    {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd]", "summary": "Run deterministic pure-Mojo binary decoder fuzzer"},
     {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
     {"name": "crash", "handler": "native", "category": "Toolchain & CI", "usage": "crash symbolize <crash_log> [--binary PATH] [--symbols-dir PATH] [--json]", "summary": "Symbolize Flint crash logs against ELF binaries or split debug archives"},
     {"name": "toml-get", "handler": "native", "category": "Toolchain & CI", "usage": "toml-get <flint.toml> <section> <key>", "summary": "Query typed fields from flint.toml"},
@@ -1138,7 +1163,8 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "studies", "handler": "native", "category": "Creative & Procedural Tools", "usage": "studies <list|bake|qa|wind-check|export-glsl>", "summary": "Microstructure PBR, SDF sculpt QA & wind Jacobian"},
     {"name": "visualize", "handler": "native", "category": "Creative & Procedural Tools", "usage": "visualize <presets|route|qa|export-html>", "summary": "3D CAD cutaways, QA gate & offline HTML5 explainers"},
     {"name": "cad", "handler": "native", "category": "Creative & Procedural Tools", "usage": "cad <presets|measure|validate|boolean|export-step>", "summary": "Exact B-Rep solids, planar BSP CSG & STEP AP214 export"},
-    {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer>", "summary": "ASCII DXF inspect/diff, B-Rep extrude & CAD HTML viewer"},
+    {"name": "dxf", "handler": "native", "category": "Creative & Procedural Tools", "usage": "dxf <inspect|export|diff|extrude|viewer|ortho>", "summary": "ASCII DXF inspect/diff, B-Rep extrude, orthographic projection & CAD HTML viewer"},
+    {"name": "unrender", "handler": "native", "category": "Creative & Procedural Tools", "usage": "unrender <camera|fit|residuals|walk-clearance> [options]", "summary": "Inverse-rendering camera VP solver, closed-loop PBR/lighting fit & walk-clearance audit"},
     {"name": "rig", "handler": "native", "category": "Creative & Procedural Tools", "usage": "rig <spec|eval|inertia|contact-sheet>", "summary": "Rig-Pipe DSL, SDLS/FABRIK IK, inertia & contact sheet"},
     {"name": "game", "handler": "native", "category": "Creative & Procedural Tools", "usage": "game <list|verify|arena>", "summary": "Dual Human/RL AgentEnv verifier & AI Practice Arena"},
     {"name": "meshqa", "handler": "native", "category": "Creative & Procedural Tools", "usage": "meshqa <analyze|repair|prompts|scale|auth-test>", "summary": "Mesh QA/repair, expert 3D prompts, scale & MCP auth"},
@@ -1377,7 +1403,7 @@ def _common_project_files(app_name: str, template: str) -> Dict[str, str]:
         'version = "0.1.0"\n'
         'description = "Pure-Mojo 1.2 standalone project powered by Flint Engine v5"\n'
         'channels = ["https://conda.modular.com/max", "conda-forge"]\n'
-        'platforms = ["linux-64", "linux-aarch64"]\n\n'
+        'platforms = ["linux-64", "linux-aarch64", "osx-arm64"]\n\n'
         "[dependencies]\n"
         'mojo = ">=1.2.0,<1.3"\n\n'
         + tasks_block
@@ -2475,11 +2501,8 @@ def _bundle_windows_dlls(
     lib_dir: Path,
     search_dirs: Sequence[Path] = (),
 ) -> List[str]:
-    """Stages non-system PE imported DLLs alongside a Windows release payload."""
+    """Recursively stages transitive non-system PE imported DLLs via BFS alongside a Windows release payload."""
     bundled: List[str] = []
-    imports = _list_pe_imported_dlls(exe_path)
-    if not imports:
-        return bundled
     lib_dir.mkdir(parents=True, exist_ok=True)
     dirs: List[Path] = [exe_path.parent]
     for d in search_dirs:
@@ -2490,21 +2513,43 @@ def _bundle_windows_dlls(
             p = Path(env_path)
             if p.is_dir() and p not in dirs:
                 dirs.append(p)
-    for dll in imports:
-        low = dll.lower()
-        if low in _WINDOWS_SYSTEM_DLLS or low.startswith("api-ms-win-") or low.startswith("ext-ms-win-"):
+
+    queue: List[Path] = [exe_path]
+    scanned_paths: Set[Path] = set()
+    bundled_lower: Set[str] = set()
+
+    while queue:
+        cur = queue.pop(0)
+        cur_resolved = cur.resolve() if cur.exists() else cur
+        if cur_resolved in scanned_paths:
             continue
-        found: Optional[Path] = None
+        scanned_paths.add(cur_resolved)
+        imports = _list_pe_imported_dlls(cur)
+        if not imports:
+            continue
+        local_dirs: List[Path] = [cur.parent] if cur.parent.is_dir() else []
         for d in dirs:
-            cand = d / dll
-            if cand.is_file():
-                found = cand
-                break
-        if found is not None:
-            dst = lib_dir / dll
-            if not dst.exists():
-                shutil.copy2(found, dst)
-            bundled.append(dll)
+            if d not in local_dirs:
+                local_dirs.append(d)
+        for dll in imports:
+            low = dll.lower()
+            if low in _WINDOWS_SYSTEM_DLLS or low.startswith("api-ms-win-") or low.startswith("ext-ms-win-"):
+                continue
+            if low in bundled_lower:
+                continue
+            found: Optional[Path] = None
+            for d in local_dirs:
+                cand = d / dll
+                if cand.is_file():
+                    found = cand
+                    break
+            if found is not None:
+                dst = lib_dir / dll
+                if not dst.exists():
+                    shutil.copy2(found, dst)
+                bundled_lower.add(low)
+                bundled.append(dll)
+                queue.append(found)
     return bundled
 
 
@@ -2798,6 +2843,74 @@ def _stage_native_release_payload(
                 )
             else:
                 bundled_libs, rpath_hardened = _bundle_macos_dylibs(dst_bin, lib_dir, dry_run=dry_run)
+
+        # Stage hot-reloadable gameplay shared library (`gameplay.dll` on Windows, `gameplay.dylib` on macOS)
+        gp_ext = "dll" if target_os == "windows" else "dylib"
+        gp_name = f"gameplay.{gp_ext}"
+        gp_dst = lib_dir / gp_name
+        gp_cands = (
+            proj / "build" / gp_name,
+            proj / "build" / target_os / gp_name,
+            proj / "lib" / gp_name,
+            proj / "dist" / target_os / "lib" / gp_name,
+        )
+        gp_found: Optional[Path] = None
+        for gp_cand in gp_cands:
+            if gp_cand.is_file():
+                gp_found = gp_cand
+                break
+        if gp_found is not None:
+            if not dry_run:
+                shutil.copy2(gp_found, gp_dst)
+                if target_os == "macos":
+                    os.chmod(gp_dst, 0o755)
+            gameplay_bundled = True
+        else:
+            gp_entry_rel = str(proj_sec.get("gameplay_entry", "") or "src/gameplay.mojo")
+            gp_src = proj / gp_entry_rel
+            if gp_src.is_file() and native_host:
+                try:
+                    mojo_bin_gp, mojo_env_gp = _resolve_mojo_env(root)
+                except FileNotFoundError:
+                    mojo_bin_gp, mojo_env_gp = shutil.which("mojo.exe") or shutil.which("mojo") or "mojo", dict(os.environ)
+                gp_cmd = [
+                    mojo_bin_gp,
+                    "build",
+                    "--emit",
+                    "shared-lib",
+                    str(gp_src),
+                    "-I",
+                    str(root / "src"),
+                ]
+                if (proj / "src").is_dir():
+                    gp_cmd.extend(["-I", str(proj / "src")])
+                gp_cmd.extend(["-O3", "--fp-mode", "contract=off", "--Werror", "-o", str(gp_dst)])
+                commands.append(gp_cmd)
+                if not dry_run:
+                    gp_res = subprocess.run(gp_cmd, cwd=str(proj), env=mojo_env_gp, capture_output=True, text=True, check=False)
+                    executed.append({"cmd": gp_cmd, "returncode": gp_res.returncode, "stderr": gp_res.stderr.strip()})
+                    if gp_res.returncode != 0:
+                        detail = (gp_res.stderr or gp_res.stdout or "").strip()
+                        raise RuntimeError(f"Native {target_os} {gp_name} build failed (exit {gp_res.returncode}): {detail}")
+                    if target_os == "macos":
+                        os.chmod(gp_dst, 0o755)
+                    gameplay_bundled = gp_dst.is_file()
+        if not dry_run and gameplay_bundled and gp_dst.is_file():
+            if target_os == "windows":
+                extra_dlls = _bundle_windows_dlls(
+                    gp_dst,
+                    lib_dir,
+                    search_dirs=[proj / "build", proj / "lib", bin_dir, root / "build"],
+                )
+                for dll in extra_dlls:
+                    if dll not in bundled_libs:
+                        bundled_libs.append(dll)
+            else:
+                extra_dylibs, gp_rpath = _bundle_macos_dylibs(gp_dst, lib_dir, dry_run=dry_run)
+                for dy in extra_dylibs:
+                    if dy not in bundled_libs:
+                        bundled_libs.append(dy)
+                rpath_hardened = rpath_hardened or gp_rpath
 
         for flpk_cand in (proj / "build" / "assets.flpk", proj / "assets.flpk", *sorted(proj.glob("*.flpk"))):
             if flpk_cand.is_file():
@@ -3414,11 +3527,38 @@ def publish_project(
         vdf_path = dest / f"steampipe_{slug}_windows.vdf"
         _write_text_file(vdf_path, vdf_steam)
         artifacts.append(str(vdf_path))
-        sign_cmd = ["signtool", "sign", "/fd", "SHA256", str(win_bin_dir / exe_name)]
-        commands.append(sign_cmd)
-        if not dry_run and sys.platform.startswith("win") and os.environ.get("FLINT_SIGN_RELEASE") == "1" and shutil.which("signtool"):
-            subprocess.run(sign_cmd, check=True)
-            executed.append({"cmd": sign_cmd, "returncode": 0, "stderr": ""})
+        win_cert = os.environ.get("WINDOWS_SIGN_CERT", "").strip()
+        win_pwd = os.environ.get("WINDOWS_SIGN_PASSWORD", "").strip()
+        win_ts = os.environ.get("WINDOWS_TIMESTAMP_URL", "http://timestamp.digicert.com").strip()
+        sign_targets = [str(win_bin_dir / exe_name)]
+        if (win_bin_dir / "gameplay.dll").is_file() or payload.get("gameplay_bundled"):
+            sign_targets.append(str(win_bin_dir / "gameplay.dll"))
+        sign_cmd_exec: List[str] = ["signtool", "sign", "/fd", "SHA256", "/tr", win_ts, "/td", "SHA256"]
+        sign_cmd_log: List[str] = ["signtool", "sign", "/fd", "SHA256", "/tr", win_ts, "/td", "SHA256"]
+        if win_cert:
+            sign_cmd_exec.extend(["/f", win_cert])
+            sign_cmd_log.extend(["/f", win_cert])
+            if win_pwd:
+                sign_cmd_exec.extend(["/p", win_pwd])
+                sign_cmd_log.extend(["/p", "***"])
+        else:
+            sign_cmd_log.extend(["/f", "<WINDOWS_SIGN_CERT>"])
+        sign_cmd_exec.extend(sign_targets)
+        sign_cmd_log.extend(sign_targets)
+        commands.append(sign_cmd_log)
+        win_signed = False
+        if not dry_run and os.environ.get("FLINT_SIGN_RELEASE") == "1":
+            if not win_cert:
+                raise RuntimeError(
+                    "FLINT_SIGN_RELEASE=1 on Windows requires WINDOWS_SIGN_CERT (PFX/PKCS#12 certificate path); "
+                    "refusing unsigned/ad-hoc Windows release."
+                )
+            if sys.platform.startswith("win"):
+                if not shutil.which("signtool"):
+                    raise RuntimeError("FLINT_SIGN_RELEASE=1 requires `signtool` on PATH.")
+                subprocess.run(sign_cmd_exec, check=True)
+                executed.append({"cmd": sign_cmd_log, "returncode": 0, "stderr": ""})
+                win_signed = True
         manifest = {
             "target": "windows",
             "name": kebab,
@@ -3427,8 +3567,11 @@ def publish_project(
             "executable": f"bin/{exe_name}",
             "binary_staged": payload["binary_staged"],
             "libs_bundled": payload["libs_bundled"],
+            "gameplay_bundled": payload["gameplay_bundled"],
             "flpk_staged": payload["flpk_staged"],
             "assets_staged": payload["assets_staged"],
+            "signing_configured": bool(win_cert),
+            "signed": win_signed,
             "steampipe_vdf": vdf_path.name,
             "dry_run": dry_run,
             "commands": commands,
@@ -3476,11 +3619,48 @@ def publish_project(
         plist_path = contents / "Info.plist"
         _write_text_file(plist_path, info_plist)
         artifacts.append(str(plist_path))
-        sign_cmd = ["codesign", "--deep", "--force", "--options", "runtime", "--sign", "-", str(app_bundle)]
+        apple_identity = os.environ.get("APPLE_SIGNING_IDENTITY", "").strip()
+        notary_profile = os.environ.get("APPLE_NOTARY_PROFILE", "").strip()
+        allow_adhoc = os.environ.get("FLINT_ALLOW_ADHOC_SIGN", "") == "1"
+        if apple_identity:
+            sign_identity_arg = apple_identity
+            sign_cmd = ["codesign", "--deep", "--force", "--timestamp", "--options", "runtime", "--sign", sign_identity_arg, str(app_bundle)]
+        elif allow_adhoc:
+            sign_identity_arg = "-"
+            sign_cmd = ["codesign", "--deep", "--force", "--options", "runtime", "--sign", "-", str(app_bundle)]
+        else:
+            sign_identity_arg = ""
+            sign_cmd = ["codesign", "--deep", "--force", "--timestamp", "--options", "runtime", "--sign", "<APPLE_SIGNING_IDENTITY>", str(app_bundle)]
         commands.append(sign_cmd)
-        if not dry_run and sys.platform == "darwin" and os.environ.get("FLINT_SIGN_RELEASE") == "1" and shutil.which("codesign"):
-            subprocess.run(sign_cmd, check=True)
-            executed.append({"cmd": sign_cmd, "returncode": 0, "stderr": ""})
+        notary_zip = dest / f"{slug}-notary.zip"
+        if notary_profile:
+            commands.append(["ditto", "-c", "-k", "--keepParent", str(app_bundle), str(notary_zip)])
+            commands.append(["xcrun", "notarytool", "submit", str(notary_zip), "--keychain-profile", notary_profile, "--wait"])
+            commands.append(["xcrun", "stapler", "staple", str(app_bundle)])
+        mac_signed = False
+        mac_notarized = False
+        if not dry_run and os.environ.get("FLINT_SIGN_RELEASE") == "1":
+            if not sign_identity_arg:
+                raise RuntimeError(
+                    "FLINT_SIGN_RELEASE=1 on macOS requires APPLE_SIGNING_IDENTITY (Developer ID Application) "
+                    "to avoid silent ad-hoc signing (set FLINT_ALLOW_ADHOC_SIGN=1 only for local dev testing)."
+                )
+            if sys.platform == "darwin":
+                if not shutil.which("codesign"):
+                    raise RuntimeError("FLINT_SIGN_RELEASE=1 requires `codesign` on PATH.")
+                subprocess.run(sign_cmd, check=True)
+                executed.append({"cmd": sign_cmd, "returncode": 0, "stderr": ""})
+                mac_signed = True
+                if notary_profile:
+                    if not shutil.which("xcrun"):
+                        raise RuntimeError("APPLE_NOTARY_PROFILE requires `xcrun` on PATH.")
+                    ditto_cmd = ["ditto", "-c", "-k", "--keepParent", str(app_bundle), str(notary_zip)]
+                    submit_cmd = ["xcrun", "notarytool", "submit", str(notary_zip), "--keychain-profile", notary_profile, "--wait"]
+                    staple_cmd = ["xcrun", "stapler", "staple", str(app_bundle)]
+                    for ncmd in (ditto_cmd, submit_cmd, staple_cmd):
+                        subprocess.run(ncmd, check=True)
+                        executed.append({"cmd": ncmd, "returncode": 0, "stderr": ""})
+                    mac_notarized = True
         manifest = {
             "target": "macos",
             "name": kebab,
@@ -3490,9 +3670,14 @@ def publish_project(
             "app_bundle": str(app_bundle),
             "binary_staged": payload["binary_staged"],
             "libs_bundled": payload["libs_bundled"],
+            "gameplay_bundled": payload["gameplay_bundled"],
             "rpath_hardened": payload["rpath_hardened"],
             "flpk_staged": payload["flpk_staged"],
             "assets_staged": payload["assets_staged"],
+            "signing_identity_set": bool(apple_identity),
+            "notarization_configured": bool(notary_profile),
+            "signed": mac_signed,
+            "notarized": mac_notarized,
             "dry_run": dry_run,
             "commands": commands,
         }
@@ -4147,12 +4332,12 @@ def _cmd_bench3d(argv: Sequence[str]) -> int:
 
 
 def _cmd_dxf(argv: Sequence[str]) -> int:
-    """Pure-Mojo ASCII DXF Inspector, Revision Diff + Revision Clouds, B-Rep Extruder & Offline CAD HTML Viewer."""
+    """Pure-Mojo ASCII DXF Inspector, Revision Diff + Revision Clouds, B-Rep Extruder, Orthographic Projection & Offline CAD HTML Viewer."""
     return _run_mojo_tool(
         argv,
         name="dxf",
-        description="Pure-Mojo MLightCAD-style DXF CLI (`inspect`/`export`/`diff`/`extrude`/`viewer`).",
-        actions=("inspect", "export", "diff", "extrude", "viewer"),
+        description="Pure-Mojo MLightCAD-style DXF CLI (`inspect`/`export`/`diff`/`extrude`/`viewer`/`ortho`).",
+        actions=("inspect", "export", "diff", "extrude", "viewer", "ortho"),
         tool_src_name="dxf_tool.mojo",
         bin_name="flint-dxf",
         dep_sources=(
@@ -4162,6 +4347,252 @@ def _cmd_dxf(argv: Sequence[str]) -> int:
             ROOT / "src" / "flint" / "studio" / "dxf_html.mojo",
         ),
     )
+
+
+_UNRENDER_RUNNER_MOJO = '''"""Pure-Mojo `flint unrender` runner backed by `flint.render.unrender_fit`."""
+from std.collections import List
+from std.sys import argv
+from flint.assets.image import decode_image_auto
+from flint.core.math import Vec2, Vec3
+from flint.platform.os import read_bytes
+from flint.render.unrender_fit import (
+    ClosedLoopSceneParams,
+    WalkClearanceConfig,
+    audit_walk_clearance,
+    estimate_camera_from_image_lines,
+    optimize_unrender_closed_loop,
+    rank_image_residuals,
+    render_closed_loop_hdr,
+    solve_camera_from_vanishing_points,
+)
+
+
+def _arg_val(args: List[String], flag: String, default: String) -> String:
+    for i in range(len(args) - 1):
+        if args[i] == flag:
+            return args[i + 1]
+    return default
+
+
+def _parse_int(s: String, fallback: Int) -> Int:
+    var b = s.as_bytes()
+    if len(b) == 0:
+        return fallback
+    var v = 0
+    for i in range(len(b)):
+        if b[i] < 48 or b[i] > 57:
+            return fallback
+        v = v * 10 + Int(b[i] - 48)
+    return v
+
+
+def main():
+    var raw_args = argv()
+    var args = List[String]()
+    for i in range(len(raw_args)):
+        args.append(String(raw_args[i]))
+    var action = args[1] if len(args) > 1 else String("fit")
+    var iters = _parse_int(_arg_val(args, "--iters", "8"), 8)
+    var w = _parse_int(_arg_val(args, "--width", "32"), 32)
+    var h = _parse_int(_arg_val(args, "--height", "32"), 32)
+
+    if action == "camera":
+        var img_path = _arg_val(args, "--image", "")
+        if img_path.byte_length() > 0:
+            var raw = read_bytes(img_path)
+            var img = decode_image_auto(raw)
+            if img.width > 0 and img.height > 0:
+                var rgba = List[UInt8](capacity=len(img.pixels) * 4)
+                for k in range(len(img.pixels)):
+                    var px = img.pixels[k]
+                    rgba.append(UInt8(px & UInt32(0xFF)))
+                    rgba.append(UInt8((px >> 8) & UInt32(0xFF)))
+                    rgba.append(UInt8((px >> 16) & UInt32(0xFF)))
+                    rgba.append(UInt8((px >> 24) & UInt32(0xFF)))
+                var est = estimate_camera_from_image_lines(rgba, img.width, img.height)
+                print(
+                    '{"action":"camera","ok":'
+                    + ("true" if est[0] else "false")
+                    + ',"lines":' + String(len(est[2]))
+                    + ',"fov_y_deg":' + String(est[1].fov_y_deg)
+                    + ',"width":' + String(img.width)
+                    + ',"height":' + String(img.height) + "}"
+                )
+                return
+        var vp_res = solve_camera_from_vanishing_points(
+            Vec2(Float32(-180.0), Float32(h) * Float32(0.5)),
+            Vec2(Float32(w) + Float32(220.0), Float32(h) * Float32(0.5)),
+            w,
+            h,
+        )
+        print(
+            '{"action":"camera","ok":'
+            + ("true" if vp_res[0] else "false")
+            + ',"fov_y_deg":' + String(vp_res[1].fov_y_deg)
+            + ',"width":' + String(w)
+            + ',"height":' + String(h) + "}"
+        )
+        return
+
+    if action == "residuals":
+        var ref_px = List[UInt32](length=w * h, fill=UInt32(0xFF808080))
+        var cand_px = List[UInt32](length=w * h, fill=UInt32(0xFF707888))
+        var rep = rank_image_residuals(ref_px, cand_px, w, h)
+        print(
+            '{"action":"residuals","ok":true,"mean_error":'
+            + String(rep.mean_error)
+            + ',"patches":' + String(len(rep.patches)) + "}"
+        )
+        return
+
+    if action == "walk-clearance":
+        var verts = List[Vec3]()
+        verts.append(Vec3(0.0, 0.0, 0.0))
+        verts.append(Vec3(4.0, 0.0, 0.0))
+        verts.append(Vec3(4.0, 0.0, 4.0))
+        var tris = List[Int]()
+        tris.append(0); tris.append(1); tris.append(2)
+        var path = List[Vec3]()
+        path.append(Vec3(0.5, 0.0, 0.5))
+        path.append(Vec3(2.5, 0.0, 1.5))
+        var cfg = WalkClearanceConfig()
+        var audit = audit_walk_clearance(verts, tris, path, cfg)
+        print(
+            '{"action":"walk-clearance","ok":'
+            + ("true" if audit.passed else "false")
+            + ',"snags":' + String(len(audit.snags)) + "}"
+        )
+        return
+
+    # Default action: `fit` (closed-loop SPSA + NNLS inverse-rendering optimization)
+    var gt = ClosedLoopSceneParams(width=w, height=h)
+    gt.albedo_r = Float32(0.72)
+    gt.albedo_g = Float32(0.32)
+    gt.albedo_b = Float32(0.20)
+    gt.roughness = Float32(0.35)
+    var ref_render = render_closed_loop_hdr(ClosedLoopSceneParams(width=w, height=h)._default_mesh_placeholder() if False else _empty_mesh(), gt, w, h)
+    var init_p = ClosedLoopSceneParams(width=w, height=h)
+    init_p.albedo_r = Float32(0.45)
+    init_p.albedo_g = Float32(0.45)
+    init_p.albedo_b = Float32(0.45)
+    init_p.roughness = Float32(0.60)
+    var fit = optimize_unrender_closed_loop(ref_render[0], ref_render[1], w, h, init_p, iters=iters)
+    print(
+        '{"action":"fit","ok":true,"iterations":' + String(fit.iterations)
+        + ',"initial_loss":' + String(fit.initial_loss)
+        + ',"final_loss":' + String(fit.final_loss)
+        + ',"initial_hdr_flip":' + String(fit.initial_hdr_flip)
+        + ',"final_hdr_flip":' + String(fit.final_hdr_flip) + "}"
+    )
+
+
+def _empty_mesh() -> NativeMesh:
+    return NativeMesh()
+'''
+
+
+def _cmd_unrender(argv: Sequence[str]) -> int:
+    """Pure-Mojo inverse-rendering CLI (`flint unrender <camera|fit|residuals|walk-clearance>`) backed by `flint.render.unrender_fit`."""
+    p = argparse.ArgumentParser(
+        prog="flint unrender",
+        description="Inverse-rendering camera VP solver, closed-loop PBR/lighting fit, residual ranking & walk-clearance audit.",
+    )
+    p.add_argument(
+        "action",
+        choices=("camera", "fit", "residuals", "walk-clearance"),
+        help="Unrender pipeline action to run.",
+    )
+    p.add_argument("--image", default="", help="Input image path for `camera` estimation.")
+    p.add_argument("--iters", type=int, default=8, help="Optimization iterations for `fit` (default: 8).")
+    p.add_argument("--width", type=int, default=32, help="Raster width for `fit`/`camera`/`residuals` (default: 32).")
+    p.add_argument("--height", type=int, default=32, help="Raster height for `fit`/`camera`/`residuals` (default: 32).")
+    p.add_argument("--opt", default="-O1", choices=("-O0", "-O1", "-O2", "-O3"), help="Mojo optimization level.")
+    p.add_argument("--dry-run", action="store_true", help="Print build/run commands without executing.")
+    p.add_argument("--json", action="store_true", help="Emit JSON output.")
+    args = p.parse_args(argv)
+
+    runner_src = ROOT / "build" / ".flint_unrender_runner.mojo"
+    runner_bin = ROOT / "build" / "flint-unrender"
+    mojo_bin, mojo_env = _resolve_mojo_env(ROOT)
+    build_cmd = [
+        mojo_bin,
+        "build",
+        str(runner_src),
+        "-I",
+        str(ROOT / "src"),
+        args.opt,
+        "--fp-mode",
+        "contract=off",
+        "--Werror",
+        "-o",
+        str(runner_bin),
+    ]
+    run_cmd = [
+        str(runner_bin),
+        args.action,
+        "--iters",
+        str(args.iters),
+        "--width",
+        str(args.width),
+        "--height",
+        str(args.height),
+    ]
+    if args.image:
+        run_cmd.extend(["--image", args.image])
+    if args.dry_run:
+        payload = {
+            "ok": True,
+            "dry_run": True,
+            "action": args.action,
+            "module": "flint.render.unrender_fit",
+            "build_cmd": build_cmd,
+            "run_cmd": run_cmd,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print("Build:", " ".join(build_cmd))
+            print("Run:  ", " ".join(run_cmd))
+        return 0
+
+    runner_src.parent.mkdir(parents=True, exist_ok=True)
+    runner_body = _UNRENDER_RUNNER_MOJO.replace(
+        "from flint.assets.image import decode_image_auto\n",
+        "from flint.assets.image import decode_image_auto\nfrom flint.assets.model import NativeMesh\n",
+    ).replace(
+        "ClosedLoopSceneParams(width=w, height=h)._default_mesh_placeholder() if False else _empty_mesh()",
+        "_empty_mesh()",
+    )
+    if not runner_src.is_file() or runner_src.read_text(encoding="utf-8") != runner_body:
+        runner_src.write_text(runner_body, encoding="utf-8")
+
+    _ensure_build_stamp(mojo_bin, mojo_env, ROOT)
+    src_mtime = _newest_mojo_mtime(ROOT / "src")
+    tests_mtime = _newest_mojo_mtime(ROOT / "tests")
+    ok_build, _cached, build_err, _build_sec = _compile_mojo_incremental(
+        mojo_bin=mojo_bin,
+        src=runner_src,
+        out=runner_bin,
+        opt=args.opt,
+        env=mojo_env,
+        src_tree_mtime=src_mtime,
+        tests_tree_mtime=tests_mtime,
+        force_build=False,
+        root=ROOT,
+        cwd=ROOT,
+        werror=True,
+        deterministic_fp=True,
+    )
+    if not ok_build:
+        sys.stderr.write(build_err + ("\n" if build_err and not build_err.endswith("\n") else ""))
+        return 1
+
+    rres = subprocess.run(run_cmd, cwd=str(ROOT), env=mojo_env, capture_output=True, text=True, check=False)
+    if rres.stdout:
+        sys.stdout.write(rres.stdout)
+    if rres.stderr:
+        sys.stderr.write(rres.stderr)
+    return int(rres.returncode)
 
 
 def _cmd_video(argv: Sequence[str]) -> int:
@@ -4941,7 +5372,7 @@ def _cmd_fuzz(argv: Sequence[str]) -> int:
     p.add_argument(
         "--target",
         default="all",
-        choices=("all", "flpk", "b3dm", "webp", "mp4", "dxf", "net"),
+        choices=("all", "flpk", "b3dm", "webp", "mp4", "dxf", "net", "exr", "glb", "usd"),
         help="Decoder target to fuzz (default: all).",
     )
     p.add_argument("--opt", default="-O3", choices=("-O0", "-O1", "-O2", "-O3"), help="Mojo optimization level.")
@@ -5545,6 +5976,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_bench3d(rest)
         if sub == "dxf":
             return _cmd_dxf(rest)
+        if sub == "unrender":
+            return _cmd_unrender(rest)
         if sub == "video":
             return _cmd_video(rest)
         if sub == "vmesh":

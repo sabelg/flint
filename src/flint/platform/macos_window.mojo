@@ -521,6 +521,15 @@ struct CocoaWindow(WindowBackend):
     var fn_sel_reg: Int
     var fn_msg_send: Int
     var fn_msg_send_stret: Int
+    # Cached CoreFoundation / CoreGraphics symbols for zero-dl_sym per-frame `present_argb`
+    var fn_cf_data_create: Int
+    var fn_cf_release: Int
+    var fn_cg_prov_create: Int
+    var fn_cg_colorspace_rgb: Int
+    var fn_cg_image_create: Int
+    var fn_cg_prov_release: Int
+    var fn_cg_colorspace_release: Int
+    var fn_cg_image_release: Int
     var pending_text_utf8: String
     var pending_dropped_files: List[String]
     var active_flag: Bool
@@ -563,6 +572,14 @@ struct CocoaWindow(WindowBackend):
         self.fn_sel_reg = 0
         self.fn_msg_send = 0
         self.fn_msg_send_stret = 0
+        self.fn_cf_data_create = 0
+        self.fn_cf_release = 0
+        self.fn_cg_prov_create = 0
+        self.fn_cg_colorspace_rgb = 0
+        self.fn_cg_image_create = 0
+        self.fn_cg_prov_release = 0
+        self.fn_cg_colorspace_release = 0
+        self.fn_cg_image_release = 0
         self.pending_text_utf8 = ""
         self.pending_dropped_files = List[String]()
         self.active_flag = False
@@ -604,6 +621,14 @@ struct CocoaWindow(WindowBackend):
         self.fn_sel_reg = existing.fn_sel_reg
         self.fn_msg_send = existing.fn_msg_send
         self.fn_msg_send_stret = existing.fn_msg_send_stret
+        self.fn_cf_data_create = existing.fn_cf_data_create
+        self.fn_cf_release = existing.fn_cf_release
+        self.fn_cg_prov_create = existing.fn_cg_prov_create
+        self.fn_cg_colorspace_rgb = existing.fn_cg_colorspace_rgb
+        self.fn_cg_image_create = existing.fn_cg_image_create
+        self.fn_cg_prov_release = existing.fn_cg_prov_release
+        self.fn_cg_colorspace_release = existing.fn_cg_colorspace_release
+        self.fn_cg_image_release = existing.fn_cg_image_release
         self.pending_text_utf8 = existing.pending_text_utf8^
         self.pending_dropped_files = existing.pending_dropped_files^
         self.active_flag = existing.active_flag
@@ -633,6 +658,14 @@ struct CocoaWindow(WindowBackend):
         existing.fn_sel_reg = 0
         existing.fn_msg_send = 0
         existing.fn_msg_send_stret = 0
+        existing.fn_cf_data_create = 0
+        existing.fn_cf_release = 0
+        existing.fn_cg_prov_create = 0
+        existing.fn_cg_colorspace_rgb = 0
+        existing.fn_cg_image_create = 0
+        existing.fn_cg_prov_release = 0
+        existing.fn_cg_colorspace_release = 0
+        existing.fn_cg_image_release = 0
         existing.active_flag = False
         existing.ns_delegate = 0
         existing.delegate_state_ptr = 0
@@ -765,6 +798,16 @@ struct CocoaWindow(WindowBackend):
             self.fn_sel_reg = dl_sym(self.objc_lib, "sel_registerName")
             self.fn_msg_send = dl_sym(self.objc_lib, "objc_msgSend")
             self.fn_msg_send_stret = dl_sym(self.objc_lib, "objc_msgSend_stret")
+            if self.corefoundation_lib != 0:
+                self.fn_cf_data_create = dl_sym(self.corefoundation_lib, "CFDataCreate")
+                self.fn_cf_release = dl_sym(self.corefoundation_lib, "CFRelease")
+            if self.coregraphics_lib != 0:
+                self.fn_cg_prov_create = dl_sym(self.coregraphics_lib, "CGDataProviderCreateWithCFData")
+                self.fn_cg_colorspace_rgb = dl_sym(self.coregraphics_lib, "CGColorSpaceCreateDeviceRGB")
+                self.fn_cg_image_create = dl_sym(self.coregraphics_lib, "CGImageCreate")
+                self.fn_cg_prov_release = dl_sym(self.coregraphics_lib, "CGDataProviderRelease")
+                self.fn_cg_colorspace_release = dl_sym(self.coregraphics_lib, "CGColorSpaceRelease")
+                self.fn_cg_image_release = dl_sym(self.coregraphics_lib, "CGImageRelease")
             if self.fn_get_class == 0 or self.fn_sel_reg == 0 or self.fn_msg_send == 0:
                 self.shutdown()
                 return False
@@ -1199,6 +1242,16 @@ struct CocoaWindow(WindowBackend):
                 now = get_time()
         self.last_frame_time_s = now
 
+    def has_cached_present_symbols(self) -> Bool:
+        """Returns True when all required CoreFoundation/CoreGraphics `present_argb` symbols are cached."""
+        return (
+            self.fn_cf_data_create != 0
+            and self.fn_cf_release != 0
+            and self.fn_cg_prov_create != 0
+            and self.fn_cg_colorspace_rgb != 0
+            and self.fn_cg_image_create != 0
+        )
+
     def present_argb(mut self, pixels: List[UInt32], width: Int, height: Int):
         comptime if CompilationTarget.is_macos():
             if (
@@ -1211,14 +1264,14 @@ struct CocoaWindow(WindowBackend):
                 or len(pixels) < width * height
             ):
                 return
-            var fn_cf_data = dl_sym(self.corefoundation_lib, "CFDataCreate")
-            var fn_cf_rel = dl_sym(self.corefoundation_lib, "CFRelease")
-            var fn_prov = dl_sym(self.coregraphics_lib, "CGDataProviderCreateWithCFData")
-            var fn_cs = dl_sym(self.coregraphics_lib, "CGColorSpaceCreateDeviceRGB")
-            var fn_img = dl_sym(self.coregraphics_lib, "CGImageCreate")
-            var fn_rel_prov = dl_sym(self.coregraphics_lib, "CGDataProviderRelease")
-            var fn_rel_cs = dl_sym(self.coregraphics_lib, "CGColorSpaceRelease")
-            var fn_rel_img = dl_sym(self.coregraphics_lib, "CGImageRelease")
+            var fn_cf_data = self.fn_cf_data_create
+            var fn_cf_rel = self.fn_cf_release
+            var fn_prov = self.fn_cg_prov_create
+            var fn_cs = self.fn_cg_colorspace_rgb
+            var fn_img = self.fn_cg_image_create
+            var fn_rel_prov = self.fn_cg_prov_release
+            var fn_rel_cs = self.fn_cg_colorspace_release
+            var fn_rel_img = self.fn_cg_image_release
             if fn_cf_data == 0 or fn_cf_rel == 0 or fn_prov == 0 or fn_cs == 0 or fn_img == 0:
                 return
             comptime CfDataFn = def(Int, Int, Int) thin abi("C") -> UInt64
@@ -1398,6 +1451,14 @@ struct CocoaWindow(WindowBackend):
         self.fn_sel_reg = 0
         self.fn_msg_send = 0
         self.fn_msg_send_stret = 0
+        self.fn_cf_data_create = 0
+        self.fn_cf_release = 0
+        self.fn_cg_prov_create = 0
+        self.fn_cg_colorspace_rgb = 0
+        self.fn_cg_image_create = 0
+        self.fn_cg_prov_release = 0
+        self.fn_cg_colorspace_release = 0
+        self.fn_cg_image_release = 0
         self.active_flag = False
         self.close_requested = False
         self.backing_scale = 1.0

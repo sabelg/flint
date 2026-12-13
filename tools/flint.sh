@@ -641,26 +641,136 @@ cmd_pkg_cache() {
             echo "[Flint PkgCache] ERROR: --verify failed closed (${pkg_root#${ROOT}/}/manifest.json missing)." >&2
             return 1
         fi
-        echo "[Flint PkgCache] Verified ${verified}/${#layers[@]} precompiled layers cleanly."
+        if command -v python3 >/dev/null 2>&1; then
+            if ! python3 - "$pkg_root" "${ROOT}/src/flint" "$mojo_ver" "$strict_mode" "${layers[@]}" <<'PY'
+import hashlib, json, pathlib, sys
+pkg_root = pathlib.Path(sys.argv[1])
+src_root = pathlib.Path(sys.argv[2])
+mojo_ver = sys.argv[3]
+strict = sys.argv[4] == "1"
+layers = sys.argv[5:]
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def sha256_layer_sources(layer_dir: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    files = sorted(
+        p for p in layer_dir.rglob("*.mojo")
+        if "wasm" not in p.name and p.name != "build_stamp.mojo"
+    )
+    for p in files:
+        rel = p.relative_to(layer_dir).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
+manifest_path = pkg_root / "manifest.json"
+try:
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+except Exception as err:
+    sys.stderr.write(f"[Flint PkgCache] ERROR: corrupt manifest.json: {err}\n")
+    sys.exit(1)
+
+if strict and manifest.get("mojo_version") != mojo_ver:
+    sys.stderr.write(
+        f"[Flint PkgCache] ERROR: manifest mojo_version mismatch ({manifest.get('mojo_version')!r} != {mojo_ver!r}).\n"
+    )
+    sys.exit(1)
+
+entry_map = manifest.get("layers") or {}
+for layer in layers:
+    key = f"flint/{layer}"
+    rec = entry_map.get(key)
+    if not isinstance(rec, dict):
+        sys.stderr.write(f"[Flint PkgCache] ERROR: manifest missing entry for {key}.\n")
+        sys.exit(1)
+    rel_file = rec.get("file", "")
+    art_path = pkg_root / rel_file
+    if not art_path.is_file() or art_path.stat().st_size <= 0:
+        sys.stderr.write(f"[Flint PkgCache] ERROR: artifact missing/empty for {key}: {art_path}\n")
+        sys.exit(1)
+    expected_sha = str(rec.get("sha256", "")).strip().lower()
+    if len(expected_sha) != 64:
+        sys.stderr.write(f"[Flint PkgCache] ERROR: manifest missing valid SHA-256 digest for {key}.\n")
+        sys.exit(1)
+    actual_sha = sha256_file(art_path)
+    if actual_sha != expected_sha:
+        sys.stderr.write(
+            f"[Flint PkgCache] ERROR: SHA-256 mismatch for {key} ({actual_sha[:12]} != {expected_sha[:12]}).\n"
+        )
+        sys.exit(1)
+    expected_src_sha = str(rec.get("source_sha256", "")).strip().lower()
+    if expected_src_sha:
+        actual_src_sha = sha256_layer_sources(src_root / layer)
+        if actual_src_sha != expected_src_sha:
+            sys.stderr.write(
+                f"[Flint PkgCache] ERROR: source tree SHA-256 mismatch for {key} ({actual_src_sha[:12]} != {expected_src_sha[:12]}).\n"
+            )
+            sys.exit(1)
+    elif strict:
+        sys.stderr.write(f"[Flint PkgCache] ERROR: --strict requires source_sha256 in manifest for {key}.\n")
+        sys.exit(1)
+    print(f"[Flint PkgCache] [SHA256 OK] {key} art={actual_sha[:12]} src={expected_src_sha[:12]}")
+PY
+            then
+                return 1
+            fi
+        fi
+        echo "[Flint PkgCache] Verified ${verified}/${#layers[@]} precompiled layers cleanly (SHA-256 verified)."
         return 0
     fi
 
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$pkg_root" "$mojo_ver" "${layers[@]}" <<'PY'
-import json, pathlib, sys
+        python3 - "$pkg_root" "${ROOT}/src/flint" "$mojo_ver" "${layers[@]}" <<'PY'
+import hashlib, json, pathlib, sys
 pkg_root = pathlib.Path(sys.argv[1])
+src_root = pathlib.Path(sys.argv[2])
 ns_root = pkg_root / "flint"
-mojo_ver = sys.argv[2]
-layers = sys.argv[3:]
+mojo_ver = sys.argv[3]
+layers = sys.argv[4:]
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def sha256_layer_sources(layer_dir: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    files = sorted(
+        p for p in layer_dir.rglob("*.mojo")
+        if "wasm" not in p.name and p.name != "build_stamp.mojo"
+    )
+    for p in files:
+        rel = p.relative_to(layer_dir).as_posix()
+        h.update(rel.encode("utf-8"))
+        h.update(b"\0")
+        h.update(p.read_bytes())
+        h.update(b"\0")
+    return h.hexdigest()
+
 entries = {}
 for layer in layers:
     for ext in ("mojoc", "mojopkg"):
         p = ns_root / f"{layer}.{ext}"
         if p.is_file():
-            entries[f"flint/{layer}"] = {"file": f"flint/{p.name}", "bytes": p.stat().st_size}
+            entries[f"flint/{layer}"] = {
+                "file": f"flint/{p.name}",
+                "bytes": p.stat().st_size,
+                "sha256": sha256_file(p),
+                "source_sha256": sha256_layer_sources(src_root / layer),
+            }
             break
 (pkg_root / "manifest.json").write_text(
-    json.dumps({"mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
+    json.dumps({"manifest_version": 2, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
     encoding="utf-8",
 )
 PY
@@ -3069,6 +3179,7 @@ cmd_new() (
 cmd_gameplay_so() {
     local opt="-O1"
     local out_override=""
+    local link_engine="${FLINT_USE_ENGINE_SO:-auto}"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --fast|--debug)
@@ -3077,6 +3188,14 @@ cmd_gameplay_so() {
                 ;;
             --release)
                 opt="-O3"
+                shift
+                ;;
+            --link-engine)
+                link_engine="1"
+                shift
+                ;;
+            --no-link-engine)
+                link_engine="0"
                 shift
                 ;;
             --out)
@@ -3151,9 +3270,21 @@ cmd_gameplay_so() {
         gp_extra_inc="${CALLER_PWD}/src"
     fi
 
+    local engine_so="${FLINT_ENGINE_SO:-${ROOT}/build/libflint_engine.so}"
+    local shim_pre_inc=()
+    if [[ "$link_engine" == "1" ]] || [[ "$link_engine" == "auto" && -s "$engine_so" ]]; then
+        if [[ ! -s "$engine_so" ]]; then
+            cmd_engine_so --fast --out "$engine_so" || return 1
+        fi
+        _flint_write_engine_so_shim "$engine_so"
+        shim_pre_inc=(--pre-inc "${ROOT}/build/.flint_engine_shim")
+        export FLINT_ENGINE_SO="$engine_so"
+        echo "[Flint] Wiring thin C-ABI engine shim -> ${engine_so#${ROOT}/}"
+    fi
+
     echo "[Flint] Building gameplay plugin ${gp_entry} -> ${out_so} (${opt}) ..."
     if ! FLINT_WERROR="$eff_werror" FLINT_DETERMINISTIC_FP="$eff_det_fp" \
-        compile_mojo --shared --no-fresh "$src_path" "$out_so" "$opt" "$gp_extra_inc"; then
+        compile_mojo --shared --no-fresh "${shim_pre_inc[@]}" "$src_path" "$out_so" "$opt" "$gp_extra_inc"; then
         echo "[Flint] ERROR: Failed to build gameplay plugin shared library." >&2
         return 1
     fi
@@ -3161,17 +3292,130 @@ cmd_gameplay_so() {
     echo "[Flint] Gameplay plugin built: ${out_so}"
 }
 
+_flint_write_engine_so_shim() {
+    local so_path="${1:-${ROOT}/build/libflint_engine.so}"
+    local shim_dir="${ROOT}/build/.flint_engine_shim"
+    mkdir -p "$shim_dir"
+    cat > "${shim_dir}/flint_engine_shim.mojo" <<EOF
+"""Thin Pure-Mojo C-ABI runtime shim binding \`libflint_engine.so\` (\`flint_engine_abi_version\` / \`flint_engine_build_stamp\`)."""
+from std.collections import List
+from flint.platform.dynlib import dl_close, dl_open, dl_sym
+from flint.platform.os import env_value
+
+comptime FLINT_DEFAULT_ENGINE_SO: String = "${so_path}"
+
+
+struct FlintEngineShim(Movable):
+    """Thin C-ABI \`dlopen\` handle for \`libflint_engine.so\` used by gameplay plugins & sketches."""
+    var lib: Int
+    var fn_abi_version: Int
+    var fn_build_stamp: Int
+    var fn_world_new: Int
+    var fn_world_free: Int
+    var fn_quat_mul: Int
+    var fn_log_info: Int
+
+    def __init__(out self):
+        self.lib = 0
+        self.fn_abi_version = 0
+        self.fn_build_stamp = 0
+        self.fn_world_new = 0
+        self.fn_world_free = 0
+        self.fn_quat_mul = 0
+        self.fn_log_info = 0
+
+    def __deinit__(deinit self):
+        self.close()
+
+    def open(mut self, path_override: String = "") -> Bool:
+        self.close()
+        var p = path_override
+        if p.byte_length() == 0:
+            p = env_value("FLINT_ENGINE_SO")
+        if p.byte_length() == 0:
+            p = FLINT_DEFAULT_ENGINE_SO
+        self.lib = dl_open(p)
+        if self.lib == 0:
+            return False
+        self.fn_abi_version = dl_sym(self.lib, "flint_engine_abi_version")
+        self.fn_build_stamp = dl_sym(self.lib, "flint_engine_build_stamp")
+        self.fn_world_new = dl_sym(self.lib, "flint_engine_ecs_world_new")
+        self.fn_world_free = dl_sym(self.lib, "flint_engine_ecs_world_free")
+        self.fn_quat_mul = dl_sym(self.lib, "flint_engine_math_quat_mul")
+        self.fn_log_info = dl_sym(self.lib, "flint_engine_log_info")
+        return self.fn_abi_version != 0 and self.fn_build_stamp != 0
+
+    def abi_version(self) -> Int:
+        if self.fn_abi_version == 0:
+            return 0
+        var fp = self.fn_abi_version
+        comptime AbiFn = def() thin abi("C") -> Int32
+        return Int(Pointer(to=fp).unsafe_bitcast[AbiFn]()[unsafe_offset=0]())
+
+    def build_stamp(self) -> String:
+        if self.fn_build_stamp == 0:
+            return String("")
+        var fp = self.fn_build_stamp
+        var buf = List[UInt8](length=256, fill=UInt8(0))
+        comptime StampFn = def(Int, Int32) thin abi("C") -> Int32
+        var n = Int(Pointer(to=fp).unsafe_bitcast[StampFn]()[unsafe_offset=0](Int(buf.unsafe_ptr()), Int32(256)))
+        var copy_n = min(max(0, n), 255)
+        var out = List[UInt8](capacity=copy_n)
+        for i in range(copy_n):
+            if buf[i] == UInt8(0):
+                break
+            out.append(buf[i])
+        return String(unsafe_from_utf8=out)
+
+    def close(mut self):
+        if self.lib != 0:
+            _ = dl_close(self.lib)
+            self.lib = 0
+        self.fn_abi_version = 0
+        self.fn_build_stamp = 0
+        self.fn_world_new = 0
+        self.fn_world_free = 0
+        self.fn_quat_mul = 0
+        self.fn_log_info = 0
+EOF
+}
+
+_flint_verify_engine_so_dlopen() {
+    local so_path="$1"
+    python3 - "$so_path" <<'PY'
+import ctypes, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+if not p.is_file() or p.stat().st_size <= 0:
+    sys.stderr.write(f"[Flint EngineSO] ERROR: missing/empty {p}\n")
+    sys.exit(1)
+lib = ctypes.CDLL(str(p))
+lib.flint_engine_abi_version.restype = ctypes.c_int32
+lib.flint_engine_build_stamp.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+lib.flint_engine_build_stamp.restype = ctypes.c_int32
+abi = int(lib.flint_engine_abi_version())
+buf = ctypes.create_string_buffer(256)
+slen = int(lib.flint_engine_build_stamp(ctypes.cast(buf, ctypes.c_void_p), 256))
+stamp = buf.value.decode("utf-8", errors="replace")
+if abi < 11 or slen <= 0 or not stamp:
+    sys.stderr.write(f"[Flint EngineSO] ERROR: invalid C-ABI response abi={abi} stamp={stamp!r}\n")
+    sys.exit(1)
+size_mib = p.stat().st_size / (1024.0 * 1024.0)
+print(f"[Flint EngineSO] Verified dlopen {p.name}: abi={abi} stamp={stamp} size={size_mib:.2f} MiB")
+PY
+}
+
 cmd_engine_so() {
     # Build shared engine core library (`build/libflint_engine.so`) + C-ABI header
-    # (`build/flint_engine.h`) exporting real C-ABI runtime entry points so downstream
-    # hosts or C/FFI callers can link/dlopen Flint's core ECS, math, build-stamp, and logging layer.
+    # (`build/flint_engine.h`) + thin Pure-Mojo shim (`build/.flint_engine_shim/flint_engine_shim.mojo`).
     local opt="-O3"
     local out_so="${ROOT}/build/libflint_engine.so"
+    local verify_dlopen=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --fast|-O1) opt="-O1"; shift ;;
             --debug|-O0) opt="-O0"; shift ;;
             --release|-O3) opt="-O3"; shift ;;
+            --verify) verify_dlopen=1; shift ;;
             --out|-o)
                 out_so="${2:-}"
                 shift 2
@@ -3329,7 +3573,11 @@ int32_t flint_engine_log_info(const char *msg, int32_t msg_len);
 
 #endif /* FLINT_ENGINE_H */
 HDR
-    echo "[Flint] Shared engine library built: ${out_so} (+ ${out_hdr})"
+    _flint_write_engine_so_shim "$out_so"
+    if [[ "$verify_dlopen" -eq 1 ]]; then
+        _flint_verify_engine_so_dlopen "$out_so" || return 1
+    fi
+    echo "[Flint] Shared engine library built: ${out_so} (+ ${out_hdr} + flint_engine_shim.mojo)"
 }
 
 _flint_sketch_generate_wrapper() {
@@ -3467,6 +3715,7 @@ cmd_sketch() {
     local headless_smoke=0
     local headless_arg=0
     local out_arg=""
+    local link_engine="${FLINT_USE_ENGINE_SO:-auto}"
 
     if [[ "${1:-}" == "--new" ]]; then
         if [[ $# -ne 2 || -z "$2" ]]; then
@@ -3514,6 +3763,8 @@ cmd_sketch() {
                 echo "  --headless           Run persistent watch/hot-reload loop without a window"
                 echo "  --fast               Compile guest .so at -O0 for fast reload (non-fatal warnings locally)"
                 echo "  --release            Compile guest .so at -O3"
+                echo "  --link-engine        Wire thin C-ABI shim against build/libflint_engine.so"
+                echo "  --no-link-engine     Disable build/libflint_engine.so shim wiring"
                 echo "  -h, --help           Show this help message"
                 return 0
                 ;;
@@ -3664,6 +3915,14 @@ cmd_sketch() {
             --release)
                 opt="-O3"
                 fast_flag=0
+                shift
+                ;;
+            --link-engine)
+                link_engine="1"
+                shift
+                ;;
+            --no-link-engine)
+                link_engine="0"
                 shift
                 ;;
             --out)
@@ -3841,6 +4100,17 @@ cmd_sketch() {
     local debug_args=()
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || debug_args=(-g1)
 
+    local sketch_engine_so="${FLINT_ENGINE_SO:-${ROOT}/build/libflint_engine.so}"
+    local sketch_use_engine_so=0
+    if [[ "$link_engine" == "1" ]] || [[ "$link_engine" == "auto" && -s "$sketch_engine_so" ]]; then
+        if [[ ! -s "$sketch_engine_so" ]]; then
+            cmd_engine_so --fast --out "$sketch_engine_so" || { rm -rf "$wrap_dir"; return 1; }
+        fi
+        _flint_write_engine_so_shim "$sketch_engine_so"
+        export FLINT_ENGINE_SO="$sketch_engine_so"
+        sketch_use_engine_so=1
+    fi
+
     _compile_sketch_guest() {
         local next_so="${so_path}.next.so"
         local diag_log="${wrap_dir}/compile_diag.log"
@@ -3849,6 +4119,9 @@ cmd_sketch() {
             || ! _flint_sketch_generate_wrapper "$art_abs" "$wrap_src"; then
             rm -f "$next_so"
             return 1
+        fi
+        if [[ "$sketch_use_engine_so" -eq 1 && -f "${ROOT}/build/.flint_engine_shim/flint_engine_shim.mojo" ]]; then
+            cp "${ROOT}/build/.flint_engine_shim/flint_engine_shim.mojo" "${wrap_dir}/modules/flint_engine_shim.mojo"
         fi
         if ! compile_mojo --shared --no-fresh --diag-log "$diag_log" --pre-inc "$wrap_dir/modules" \
             "$wrap_src" "$next_so" "$opt" "$art_dir"; then

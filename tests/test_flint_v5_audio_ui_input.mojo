@@ -106,7 +106,6 @@ from flint.platform.audio import (
     K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
     configure_coreaudio_buffer_frame_size,
     CoreAudioOutputRing,
-    MobilePlatformInsets,
 )
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
@@ -161,6 +160,8 @@ from flint.input.hidraw import (
     parse_dualsense_input_report,
     parse_switch_pro_input_report,
     pack_dualsense_adaptive_triggers_report,
+    dualsense_bt_crc32,
+    evdev_device_signature,
 )
 from flint.input.evdev import (
     EvdevHub,
@@ -172,6 +173,7 @@ from flint.input.evdev import (
 from flint.platform.speech import (
     SpeechQueue,
     SpeechQueueResource,
+    narrate_ui_focus,
     SPEECH_PRIO_LOW,
     SPEECH_PRIO_NORMAL,
     SPEECH_PRIO_HIGH,
@@ -391,6 +393,22 @@ from flint.ui.context import (
     UI_KEY_LEFT_CTRL,
 )
 from flint.ui.draw_list import PRIM_LINE, PRIM_GLYPH
+from flint.ui.motion_kit import (
+    DirectionAwareTabs,
+    DynamicIsland,
+    ISLAND_COMPACT,
+    ISLAND_EXPANDED,
+    ISLAND_PROGRESS,
+    ShiftCard,
+)
+from flint.ui.button_glyphs import (
+    PAD_LAYOUT_SONY,
+    PAD_LAYOUT_SWITCH,
+    PAD_LAYOUT_XBOX,
+    resolve_button_glyph_from_input_map,
+    resolve_pad_layout,
+)
+from flint.ui.hud import game_hud_with_input_map, resolve_hud_prompt
 from flint.text.utf8 import decode_utf8, encode_utf8, REPLACEMENT
 from flint.text.ttf import TrueTypeFont
 from flint.text.sdf_bake import (
@@ -6190,16 +6208,24 @@ def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
     assert_equal(ca_ring.read_frames(dst_pcm, 64), 64)
     assert_equal(ca_ring.writable_frames(), 64)
 
-    var insets = MobilePlatformInsets()
-    insets.set_safe_area(44.0, 34.0, 12.0, 12.0)
-    assert_true(abs(insets.effective_bottom_inset() - Float32(34.0)) < Float32(0.01))
-    insets.set_virtual_keyboard(True, 320.0)
-    assert_true(abs(insets.effective_bottom_inset() - Float32(320.0)) < Float32(0.01))
-    var vp = insets.usable_viewport(1170.0, 2532.0)
-    assert_true(abs(vp[0] - Float32(12.0)) < Float32(0.01))
-    assert_true(abs(vp[1] - Float32(44.0)) < Float32(0.01))
-    assert_true(abs(vp[2] - Float32(1146.0)) < Float32(0.01))
-    assert_true(abs(vp[3] - Float32(2168.0)) < Float32(0.01))
+    var safe_insets = SafeAreaInsets(44.0, 34.0, 12.0, 12.0)
+    var ui_safe = UiContext()
+    ui_safe.screen_w = Float32(1170.0)
+    ui_safe.screen_h = Float32(2532.0)
+    ui_safe.set_safe_area(safe_insets)
+    var vp0 = ui_safe.effective_usable_rect()
+    assert_true(abs(vp0.x - Float32(12.0)) < Float32(0.01))
+    assert_true(abs(vp0.y - Float32(44.0)) < Float32(0.01))
+    assert_true(abs(vp0.w - Float32(1146.0)) < Float32(0.01))
+    assert_true(abs(vp0.h - Float32(2454.0)) < Float32(0.01))
+    ui_safe.set_virtual_keyboard(True, Float32(320.0))
+    assert_true(ui_safe.virtual_keyboard_visible)
+    assert_true(abs(ui_safe.virtual_keyboard_height - Float32(320.0)) < Float32(0.01))
+    var vp = ui_safe.effective_usable_rect()
+    assert_true(abs(vp.x - Float32(12.0)) < Float32(0.01))
+    assert_true(abs(vp.y - Float32(44.0)) < Float32(0.01))
+    assert_true(abs(vp.w - Float32(1146.0)) < Float32(0.01))
+    assert_true(abs(vp.h - Float32(2168.0)) < Float32(0.01))
 
     # 4. D-Bus Hello handshake frame + SpeechQueueResource lifecycle
     var hello = _build_dbus_hello_frame(UInt32(1))
@@ -6285,6 +6311,208 @@ def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
     assert_equal(imap.prompt_glyph_for("zoom").label, "Scroll")
 
 
+def test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea() raises:
+    """Verifies v12-B cuts (#031, #032, #035, #097, #099):
+      1. CocoaWindow cached `present_argb` symbol handles (zero per-frame `dl_sym`).
+      2. CoreAudioOutputRing `writable_frames()` gated synthesis/render (zero overrun drops).
+      3. DualSense BT `0x31` exact IEEE 802.3 CRC-32 (`0xA2` seed prefix) & HidrawHub
+         pair-before-flush + periodic/evdev-generation hotplug rescanning.
+      4. Canonical `SpeechQueueResource` (`allow_atspi2=True` default, FormantTTS fallback when
+         `DBUS_SESSION_BUS_ADDRESS` is absent) + `narrate_ui_focus(ctx)` helper.
+      5. MotionKit `is_settled()`, `UiContext` disabled/popup/idle-sleep (`glass_any_unsettled`)
+         gating, `safe_area_insets` / `virtual_keyboard_*`, and unified Switch `effective_pad_layout()`.
+    """
+    # 1. CocoaWindow cached present_argb symbol slots
+    var cw = CocoaWindow()
+    assert_false(cw.has_cached_present_symbols())
+    assert_equal(cw.fn_cf_data_create, 0)
+    assert_equal(cw.fn_cg_image_create, 0)
+    cw.fn_cf_data_create = 101
+    cw.fn_cf_release = 102
+    cw.fn_cg_prov_create = 103
+    cw.fn_cg_colorspace_rgb = 104
+    cw.fn_cg_image_create = 105
+    assert_true(cw.has_cached_present_symbols())
+    cw.shutdown()
+    assert_false(cw.has_cached_present_symbols())
+    assert_equal(cw.fn_cf_data_create, 0)
+
+    # 2. CoreAudioOutputRing writable_frames() gated render/synthesis (prevents overrun drops)
+    var ring = CoreAudioOutputRing(capacity_frames=128, channels=2, buffer_frame_size=64)
+    assert_true(ring.can_render_quantum(64))
+    var native_a = NativeAudio()
+    assert_equal(ring.render_gated_from_native(native_a, 64), 64)
+    assert_equal(ring.writable_frames(), 64)
+    assert_equal(ring.render_gated_from_native(native_a, 64), 64)
+    assert_equal(ring.writable_frames(), 0)
+    assert_false(ring.can_render_quantum(64))
+    # Ring is full -> gated render skips synthesis cleanly (zero overrun drops!)
+    assert_equal(ring.render_gated_from_native(native_a, 64), 0)
+    assert_equal(ring.overrun_skips, 1)
+    assert_equal(ring.backpressure_waits, 1)
+    assert_equal(Int(ring.frames_rendered), 128)
+    # Drain 32 frames -> still < 64 quantum, so write_quantum_gated refuses partial drop
+    var drain = List[Float32]()
+    assert_equal(ring.read_frames(drain, 32), 32)
+    assert_equal(ring.writable_frames(), 32)
+    var q_pcm = List[Float32](length=128, fill=Float32(0.1))
+    assert_equal(ring.write_quantum_gated(q_pcm, 64), 0)
+    assert_equal(ring.overrun_skips, 2)
+    assert_equal(ring.read_frames(drain, 32), 32)
+    assert_equal(ring.writable_frames(), 64)
+    assert_equal(ring.write_quantum_gated(q_pcm, 64), 64)
+
+    # 3. DualSense BT 0x31 exact IEEE 802.3 CRC-32 (`0xA2` seed prefix) + HidrawHub hotplug/pair ordering
+    var bt_pkt = pack_dualsense_adaptive_triggers_report(
+        Float32(0.6), Float32(0.8), Float32(0.25), Float32(0.5), bluetooth=True
+    )
+    assert_equal(len(bt_pkt), 78)
+    assert_equal(Int(bt_pkt[0]), 0x31)
+    var expected_crc = dualsense_bt_crc32(bt_pkt, 74)
+    var packed_crc = (
+        UInt32(bt_pkt[74])
+        | (UInt32(bt_pkt[75]) << UInt32(8))
+        | (UInt32(bt_pkt[76]) << UInt32(16))
+        | (UInt32(bt_pkt[77]) << UInt32(24))
+    )
+    assert_equal(packed_crc, expected_crc)
+    assert_true(expected_crc != UInt32(0))
+    # Independent bit-exact verification against standard IEEE 802.3 CRC-32 over [0xA2] + bt_pkt[0:74]
+    var check_crc = UInt32(0xFFFFFFFF)
+    var full_75 = List[UInt8](capacity=75)
+    full_75.append(UInt8(0xA2))
+    for i in range(74):
+        full_75.append(bt_pkt[i])
+    for i in range(75):
+        check_crc ^= UInt32(full_75[i])
+        for _ in range(8):
+            check_crc = ((check_crc >> UInt32(1)) ^ UInt32(0xEDB88320)) if ((check_crc & UInt32(1)) != UInt32(0)) else (check_crc >> UInt32(1))
+    assert_equal(packed_crc, check_crc ^ UInt32(0xFFFFFFFF))
+
+    # HidrawHub hotplug rescan on EvdevHub device count / generation change + periodic tick rescan
+    var ev_hub = EvdevHub(enable_hotplug=False)
+    var hid_hub = HidrawHub(rescan_interval_ticks=3)
+    var d_fake = HidrawDevice()
+    d_fake.connected = True
+    d_fake.protocol = HID_PROTO_DUALSENSE
+    d_fake.bustype = UInt16(0x0005)
+    d_fake.vendor_id = VID_SONY
+    d_fake.product_id = PID_DUALSENSE
+    d_fake.is_bluetooth = True
+    d_fake.pad_slot = 0
+    hid_hub.devices.append(d_fake^)
+
+    ev_hub.pads[2].connected = True
+    ev_hub.pads[2].bustype = UInt16(0x0005)
+    ev_hub.pads[2].vendor_id = VID_SONY
+    ev_hub.pads[2].product_id = PID_DUALSENSE
+    var sig1 = evdev_device_signature(ev_hub)
+    assert_equal(hid_hub.sync_hotplug_and_pair(ev_hub), 1)
+    assert_equal(hid_hub.devices[0].pad_slot, 2)  # Paired to slot 2 BEFORE any flush!
+    assert_equal(hid_hub.scan_count, 1)
+    # No change & before periodic interval -> no redundant rescan
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    assert_equal(hid_hub.scan_count, 1)
+    # Generation bump triggers immediate hotplug rescan
+    ev_hub.synced_gen[2] = UInt64(1)
+    assert_true(evdev_device_signature(ev_hub) != sig1)
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    assert_equal(hid_hub.scan_count, 2)
+    # Periodic rescan fires after rescan_interval_ticks=3
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    _ = hid_hub.sync_hotplug_and_pair(ev_hub)
+    assert_equal(hid_hub.scan_count, 3)
+
+    # Flush haptics uses paired slot 2 after tick_haptics
+    var h_in = InputState()
+    h_in.pads[2].trigger_l_force = Float32(0.75)
+    assert_equal(hid_hub.flush_haptics(h_in), 1)
+    assert_true(abs(hid_hub.devices[0].last_sent_tl - Float32(0.75)) < Float32(0.01))
+    hid_hub.close()
+    ev_hub.close()
+
+    # 4. Canonical SpeechQueueResource (`allow_atspi2=True` default) + UiContext focus-narration helper
+    var sq_def = SpeechQueueResource()
+    assert_true(sq_def.allow_atspi2)
+    var ui_ctx = UiContext()
+    var in_ui = InputState()
+    var imap_ui = InputMap()
+    ui_ctx.begin_frame(in_ui, Float32(1280.0), Float32(720.0), Float32(1.0 / 60.0), imap_ui)
+    var btn_id = ui_ctx.widget_id("launch_btn")
+    ui_ctx.focused_id = btn_id
+    _ = ui_ctx.button("launch_btn", "Launch Mission")
+    assert_equal(ui_ctx.focused_label, "Launch Mission")
+    var utt_id = narrate_ui_focus(sq_def, ui_ctx, role="button")
+    assert_true(utt_id > 0)
+    # Same focus on next frame deduplicates (no spam)
+    assert_equal(narrate_ui_focus(sq_def, ui_ctx, role="button"), 0)
+    # Polling with allow_atspi2=True gracefully falls back to FormantTTS when AT-SPI2/D-Bus is absent
+    var pol = sq_def.poll_and_sync(is_audio_playing=False)
+    assert_true(pol[0])
+    assert_true(pol[1].valid or sq_def.queue.last_route() == SPEECH_ROUTE_FORMANT)
+    ui_ctx.end_frame()
+
+    # 5. MotionKit `is_settled()`, disabled/popup gating & `glass_any_unsettled` idle-sleep scheduling
+    var island = DynamicIsland("Build")
+    assert_true(island.is_settled())
+    island.set_state(ISLAND_EXPANDED, "Expanded")
+    assert_false(island.is_settled())
+    var card = ShiftCard("Asset", "Details")
+    assert_true(card.is_settled())
+    var tabs = DirectionAwareTabs()
+    tabs.add_tab("One")
+    tabs.add_tab("Two")
+    tabs.select(1)
+    assert_false(tabs.is_settled())
+
+    # Disabled scope blocks hover/click on motion_shift_card & motion_direction_aware_tabs, while unsettled springs wake glass_any_unsettled
+    var m_ctx = UiContext()
+    var m_in = InputState()
+    m_in.move_mouse(Float32(40.0), Float32(40.0))
+    m_in.set_mouse(0, True)
+    m_in.begin_frame()
+    m_in.set_mouse(0, False)
+    m_ctx.begin_frame(m_in, Float32(800.0), Float32(600.0), Float32(1.0 / 60.0), imap_ui)
+    m_ctx.push_disabled(True)
+    assert_false(m_ctx.motion_shift_card("card_dis", card, Float32(200.0), Float32(100.0)))
+    assert_false(card.hovered)
+    _ = m_ctx.motion_dynamic_island("isl_dis", island, Float32(240.0), Float32(44.0))
+    assert_true(m_ctx.glass_any_unsettled)
+    m_ctx.pop_disabled(True)
+    m_ctx.end_frame()
+
+    # 6. Unified Switch `pad_switch` & canonical `UiContext.effective_pad_layout()` across hud + button_glyphs
+    var sw_in = InputState()
+    sw_in.pads[0].connected = True
+    sw_in.pads[0].vendor_id = VENDOR_ID_NINTENDO
+    var sw_map = InputMap()
+    _ = sw_map.register_action("pause", ACTION_BOOL)
+    _ = sw_map.register_action("eject", ACTION_BOOL)
+    var sw_ic = InputContext("game", 10)
+    sw_ic.bind_pad_button("pause", PAD_START)
+    sw_ic.bind_pad_button("eject", PAD_A)
+    sw_map.add_context(sw_ic^)
+    sw_map.push_context("game")
+    sw_map.active_device = INPUT_DEV_SWITCH
+    assert_equal(resolve_pad_layout(sw_map), PAD_LAYOUT_SWITCH)
+
+    var sw_ui = UiContext()
+    sw_ui.begin_frame(sw_in, Float32(1280.0), Float32(720.0), Float32(1.0 / 60.0), sw_map)
+    assert_true(sw_ui.pad_switch)
+    assert_false(sw_ui.pad_sony)
+    assert_equal(sw_ui.effective_pad_layout(), PAD_LAYOUT_SWITCH)
+    var p_rg = resolve_button_glyph_from_input_map(sw_map, "pause", sw_ui.effective_pad_layout())
+    var e_rg = resolve_button_glyph_from_input_map(sw_map, "eject", sw_ui.effective_pad_layout())
+    assert_equal(p_rg.label, "+")
+    assert_equal(e_rg.label, "B")
+    var hud_prims = game_hud_with_input_map(sw_ui, 80, 100, 1250, sw_map)
+    assert_true(hud_prims > 0)
+    var hp_res = resolve_hud_prompt(sw_map, "pause", "ESC")
+    assert_equal(hp_res[1], "+")
+    sw_ui.end_frame()
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -6334,6 +6562,8 @@ def main() raises:
     print("[PASS] (t) v10 KMS VT_PROCESS/HW-Cursor, X11 RANDR, OS TLS/MMap, WASAPI/ELF-Note, Hidraw/Speech/KBM-Prompt & FLINT_CVARS/VSync/Overlays")
     test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch()
     print("[PASS] (u) v11-B KMS Atomic Planes/VT Symmetry, X11 ShmCompletion Pacing, WASAPI/CoreAudio/Mobile Insets, D-Bus Hello/SpeechQueueResource & Switch 0x057E Prompts")
+    test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea()
+    print("[PASS] (v) v12-B Cocoa Cached present_argb, CoreAudio Writable-Frames Gating, DualSense BT CRC-32, Hidraw Hotplug/Order, Canonical Speech Focus, MotionKit Gating & Switch effective_pad_layout")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

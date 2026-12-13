@@ -215,36 +215,55 @@ if [[ "$pr_fast" -eq 1 ]]; then
     if [[ "$_plan_perf" == "1" && "${#_plan_labs[@]}" -gt 0 ]]; then
         _lab_lvp=""
         for _c in "${LVP_ICD_CANDIDATES[@]}"; do [[ -f "$_c" ]] && { _lab_lvp="$_c"; break; }; done
+        _lab_jobs="${FLINT_CI_JOBS:-$jobs}"
+        [[ "$_lab_jobs" =~ ^[0-9]+$ && "$_lab_jobs" -ge 1 ]] || _lab_jobs=1
+        _labs_to_run=()
         for _lab in "${_plan_labs[@]}"; do
             [[ "$_lab" == "bench" ]] && continue
-            rm -f "${ROOT}/build/labs/lab_${_lab}_perf.csv"
-            if [[ "$_lab" == "render" ]]; then
-                stamp "Running EngineBenchSuite / perf_history lab: render (headless Lavapipe)"
-                if [[ -n "$_lab_lvp" ]]; then
-                    if ! env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp" FLINT_HEADLESS=1 \
-                        bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1; then
-                        tail -n 30 "$LOG_DIR/lab_render.log"
-                        stamp "FAIL lab_render (Lavapipe)"
-                        exit 1
+            _labs_to_run+=("$_lab")
+        done
+        if [[ "${#_labs_to_run[@]}" -gt 0 ]]; then
+            stamp "Running ${#_labs_to_run[@]} impacted EngineBenchSuite lab(s) in parallel (FLINT_CI_JOBS=${_lab_jobs}): ${_labs_to_run[*]}"
+            _lab_pids=()
+            _lab_names=()
+            _lab_active=0
+            for _lab in "${_labs_to_run[@]}"; do
+                rm -f "${ROOT}/build/labs/lab_${_lab}_perf.csv"
+                if [[ "$_lab" == "render" ]]; then
+                    if [[ -n "$_lab_lvp" ]]; then
+                        env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp" FLINT_HEADLESS=1 \
+                            bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1 &
+                    else
+                        env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1 \
+                            bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1 &
                     fi
                 else
-                    if ! env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1 \
-                        bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1; then
-                        tail -n 30 "$LOG_DIR/lab_render.log"
-                        stamp "FAIL lab_render (headless)"
-                        exit 1
-                    fi
+                    bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1 &
                 fi
-            else
-                stamp "Running EngineBenchSuite / perf_history lab: ${_lab}"
-                if ! bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1; then
-                    tail -n 30 "$LOG_DIR/lab_${_lab}.log"
-                    stamp "FAIL lab_${_lab}"
-                    exit 1
+                _lab_pids+=("$!")
+                _lab_names+=("$_lab")
+                _lab_active=$(( _lab_active + 1 ))
+                if (( _lab_active >= _lab_jobs )); then
+                    wait -n || true
+                    _lab_active=$(( _lab_active - 1 ))
                 fi
+            done
+            _lab_fail=0
+            for _idx in "${!_lab_pids[@]}"; do
+                _lpid="${_lab_pids[$_idx]}"
+                _lname="${_lab_names[$_idx]}"
+                if ! wait "$_lpid"; then
+                    tail -n 30 "$LOG_DIR/lab_${_lname}.log" || true
+                    stamp "FAIL lab_${_lname}"
+                    _lab_fail=1
+                else
+                    _ran_labs+=("$_lname")
+                fi
+            done
+            if (( _lab_fail != 0 )); then
+                exit 1
             fi
-            _ran_labs+=("$_lab")
-        done
+        fi
     fi
     if [[ "$_plan_perf" == "1" && -f "${ROOT}/tools/gate_verify.mojo" && -f "${ROOT}/docs/PERF_HISTORY.csv" ]]; then
         stamp "Building & verifying tools/gate_verify.mojo (--Werror, perf_history check)"

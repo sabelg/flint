@@ -849,6 +849,237 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("if cw_init and not sc_ok:", ci_yml)
         self.assertIn("quantum_frames=256", ci_yml)
 
+    def test_v12b_engine_so_dlopen_pkg_cache_sha256_multi_os_shipping_and_cli(self):
+        import ctypes
+        from unittest import mock
+
+        # 1. `libflint_engine.so` build + ctypes dlopen (`flint_engine_abi_version`, `flint_engine_build_stamp`) + size cap
+        flint_sh_src = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn("_flint_write_engine_so_shim", flint_sh_src)
+        self.assertIn("_flint_verify_engine_so_dlopen", flint_sh_src)
+        self.assertIn("FLINT_ENGINE_SO", flint_sh_src)
+        self.assertIn("--link-engine", flint_sh_src)
+        self.assertIn("source_sha256", flint_sh_src)
+        self.assertIn("SHA-256 mismatch", flint_sh_src)
+
+        try:
+            _mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+            has_mojo = True
+        except FileNotFoundError:
+            mojo_env = os.environ.copy()
+            has_mojo = False
+
+        if has_mojo:
+            with tempfile.TemporaryDirectory(prefix="flint_v12b_engine_so_") as tmp:
+                so_path = Path(tmp) / "libflint_engine.so"
+                eres = subprocess.run(
+                    ["bash", str(TOOLS / "flint.sh"), "engine-so", "--fast", "--verify", "--out", str(so_path)],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(eres.returncode, 0, f"engine-so --verify failed:\n{eres.stdout}\n{eres.stderr}")
+                self.assertTrue(so_path.is_file())
+                # Size cap: thin C-ABI engine core library must stay well under 64 MiB
+                self.assertLess(so_path.stat().st_size, 64 * 1024 * 1024)
+                lib = ctypes.CDLL(str(so_path))
+                lib.flint_engine_abi_version.restype = ctypes.c_int32
+                abi = int(lib.flint_engine_abi_version())
+                self.assertGreaterEqual(abi, 11)
+                lib.flint_engine_build_stamp.argtypes = [ctypes.c_void_p, ctypes.c_int32]
+                lib.flint_engine_build_stamp.restype = ctypes.c_int32
+                buf = ctypes.create_string_buffer(256)
+                slen = int(lib.flint_engine_build_stamp(ctypes.addressof(buf), 256))
+                self.assertGreater(slen, 0)
+                self.assertGreater(len(buf.raw[:slen].decode("utf-8", "replace").strip()), 0)
+                self.assertTrue((ROOT / "build" / ".flint_engine_shim" / "flint_engine_shim.mojo").is_file())
+
+        # 2. Parallel `FLINT_CI_JOBS` lab execution in `tools/ci.sh --pr-fast`
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("FLINT_CI_JOBS", ci_sh_src)
+        self.assertIn("_lab_pids", ci_sh_src)
+        self.assertIn("wait -n", ci_sh_src)
+        self.assertIn("FAIL lab_${_lname}", ci_sh_src)
+
+        # 3. Windows `tools/install.ps1` SHA-256 verification + %LOCALAPPDATA%\flint\bin PATH installer
+        ps1_path = TOOLS / "install.ps1"
+        self.assertTrue(ps1_path.is_file(), "tools/install.ps1 must exist")
+        ps1_src = ps1_path.read_text(encoding="utf-8")
+        self.assertIn("Get-FileHash", ps1_src)
+        self.assertIn("-Algorithm SHA256", ps1_src)
+        self.assertIn("LOCALAPPDATA", ps1_src)
+        self.assertIn("SetEnvironmentVariable", ps1_src)
+        self.assertIn("flint-sdk-$tag-windows-x86_64.zip", ps1_src)
+        self.assertIn("Refusing unverified install", ps1_src)
+
+        # 4. Recursive PE import BFS in `_bundle_windows_dlls()`
+        with tempfile.TemporaryDirectory(prefix="flint_v12b_pe_bfs_") as tmp:
+            troot = Path(tmp)
+            bin_d = troot / "bin"
+            dep_d = troot / "deps"
+            lib_d = troot / "out_lib"
+            bin_d.mkdir()
+            dep_d.mkdir()
+            exe_p = bin_d / "app.exe"
+            mid_p = dep_d / "mid_engine.dll"
+            leaf_p = dep_d / "leaf_codec.dll"
+            sys_p = dep_d / "KERNEL32.dll"
+            for p in (exe_p, mid_p, leaf_p, sys_p):
+                p.write_bytes(b"MZ" + b"\x00" * 64)
+
+            fake_graph = {
+                exe_p.resolve(): ["mid_engine.dll", "KERNEL32.dll", "api-ms-win-crt-runtime-l1-1-0.dll"],
+                mid_p.resolve(): ["leaf_codec.dll", "ntdll.dll"],
+                leaf_p.resolve(): ["mid_engine.dll"],  # cycle check
+            }
+            with mock.patch.object(
+                flint_cli,
+                "_list_pe_imported_dlls",
+                side_effect=lambda p: fake_graph.get(Path(p).resolve(), []),
+            ):
+                bundled = flint_cli._bundle_windows_dlls(exe_p, lib_d, search_dirs=[dep_d])
+            self.assertEqual(bundled, ["mid_engine.dll", "leaf_codec.dll"])
+            self.assertTrue((lib_d / "mid_engine.dll").is_file())
+            self.assertTrue((lib_d / "leaf_codec.dll").is_file())
+            self.assertFalse((lib_d / "KERNEL32.dll").exists())
+
+        # 5. `osx-arm64` pixi scaffold + `FLINT_MOJO_BIN`/`mojo.exe` lookup
+        common_files = flint_cli._common_project_files("demo_app", "studio-game")
+        self.assertIn("osx-arm64", common_files["pixi.toml"])
+        with tempfile.TemporaryDirectory(prefix="flint_v12b_mojo_env_") as tmp:
+            fake_bin_dir = Path(tmp) / "bin"
+            fake_lib_dir = Path(tmp) / "lib"
+            fake_bin_dir.mkdir()
+            fake_lib_dir.mkdir()
+            fake_mojo_exe = fake_bin_dir / "mojo.exe"
+            fake_mojo_exe.write_bytes(b"MZ")
+            os.chmod(fake_mojo_exe, 0o755)
+            with mock.patch.dict(os.environ, {"FLINT_MOJO_BIN": str(fake_mojo_exe)}, clear=False):
+                resolved_bin, resolved_env = flint_cli._resolve_mojo_env(Path(tmp))
+            self.assertEqual(Path(resolved_bin).resolve(), fake_mojo_exe.resolve())
+            self.assertEqual(Path(resolved_env["FLINT_MOJO_BIN"]).resolve(), fake_mojo_exe.resolve())
+
+        # 6. `gameplay.dll`/`gameplay.dylib` staging & fail-closed real signing hooks (retiring silent ad-hoc `-`)
+        with tempfile.TemporaryDirectory(prefix="flint_v12b_ship_") as tmp:
+            proj = Path(tmp) / "ship_demo"
+            (proj / "build").mkdir(parents=True)
+            (proj / "assets").mkdir(parents=True)
+            (proj / "assets" / "scene.txt").write_text("ok\n", encoding="utf-8")
+            (proj / "flint.toml").write_text(
+                '[project]\nname = "ship_demo"\nversion = "1.0.0"\n',
+                encoding="utf-8",
+            )
+            (proj / "build" / "ship_demo.exe").write_bytes(b"MZ" + b"\x00" * 64)
+            (proj / "build" / "gameplay.dll").write_bytes(b"MZ" + b"\x00" * 64)
+            (proj / "build" / "macos").mkdir(parents=True)
+            (proj / "build" / "macos" / "ship_demo").write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+            (proj / "build" / "gameplay.dylib").write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 64)
+
+            # Windows stages gameplay.dll (next to exe in bin/) and fails closed if FLINT_SIGN_RELEASE=1 without WINDOWS_SIGN_CERT
+            with mock.patch.dict(os.environ, {"FLINT_SIGN_RELEASE": "0", "WINDOWS_SIGN_CERT": ""}, clear=False):
+                wres = flint_cli.publish_project("windows", project_dir=proj, out_dir=Path(tmp) / "out_win", dry_run=False, root=ROOT)
+            self.assertTrue(wres["manifest"]["gameplay_bundled"])
+            self.assertTrue((Path(wres["out_dir"]) / "bin" / "gameplay.dll").is_file())
+            with mock.patch.dict(os.environ, {"FLINT_SIGN_RELEASE": "1", "WINDOWS_SIGN_CERT": ""}, clear=False):
+                with self.assertRaises(RuntimeError):
+                    flint_cli.publish_project("windows", project_dir=proj, out_dir=Path(tmp) / "out_win_fail", dry_run=False, root=ROOT)
+
+            # macOS stages gameplay.dylib, avoids silent `--sign -`, fails closed if FLINT_SIGN_RELEASE=1 without identity,
+            # and emits Developer ID + notarytool commands when APPLE_SIGNING_IDENTITY + APPLE_NOTARY_PROFILE are set
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FLINT_SIGN_RELEASE": "0",
+                    "APPLE_SIGNING_IDENTITY": "",
+                    "APPLE_NOTARY_PROFILE": "",
+                    "FLINT_ALLOW_ADHOC_SIGN": "",
+                },
+                clear=False,
+            ):
+                mres = flint_cli.publish_project("macos", project_dir=proj, out_dir=Path(tmp) / "out_mac", dry_run=False, root=ROOT)
+            self.assertTrue(mres["manifest"]["gameplay_bundled"])
+            app_bundle = Path(mres["manifest"]["app_bundle"])
+            self.assertTrue((app_bundle / "Contents" / "Frameworks" / "gameplay.dylib").is_file())
+            sign_cmds = [c for c in mres["manifest"]["commands"] if c and c[0] == "codesign"]
+            self.assertTrue(sign_cmds)
+            self.assertNotIn("-", sign_cmds[0])
+            with mock.patch.dict(
+                os.environ,
+                {"FLINT_SIGN_RELEASE": "1", "APPLE_SIGNING_IDENTITY": "", "FLINT_ALLOW_ADHOC_SIGN": ""},
+                clear=False,
+            ):
+                with self.assertRaises(RuntimeError):
+                    flint_cli.publish_project("macos", project_dir=proj, out_dir=Path(tmp) / "out_mac_fail", dry_run=False, root=ROOT)
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "FLINT_SIGN_RELEASE": "0",
+                    "APPLE_SIGNING_IDENTITY": "Developer ID Application: Flint Test (TEAM12345)",
+                    "APPLE_NOTARY_PROFILE": "flint-notary",
+                },
+                clear=False,
+            ):
+                mres_id = flint_cli.publish_project("macos", project_dir=proj, out_dir=Path(tmp) / "out_mac_id", dry_run=True, root=ROOT)
+            self.assertTrue(mres_id["manifest"]["signing_identity_set"])
+            self.assertTrue(mres_id["manifest"]["notarization_configured"])
+            flat_cmds = [" ".join(c) for c in mres_id["manifest"]["commands"]]
+            self.assertTrue(any("Developer ID Application: Flint Test" in s for s in flat_cmds))
+            self.assertTrue(any("xcrun notarytool submit" in s for s in flat_cmds))
+            self.assertTrue(any("xcrun stapler staple" in s for s in flat_cmds))
+
+        # 7. CLI `flint unrender`, `flint dxf ortho`, `flint fuzz` 9 targets, `qualify_graphics.sh` HDR-FLIP/certify, CI/Release workflows
+        self.assertIn("unrender", flint_cli.CLI_SUBCOMMANDS)
+        ures = subprocess.run(
+            [sys.executable, str(TOOLS / "flint_cli.py"), "unrender", "fit", "--dry-run", "--json"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(ures.returncode, 0, ures.stderr)
+        udata = json.loads(ures.stdout)
+        self.assertTrue(udata["ok"])
+        self.assertEqual(udata["module"], "flint.render.unrender_fit")
+
+        dxf_help = subprocess.run(
+            [sys.executable, str(TOOLS / "flint_cli.py"), "dxf", "--help"],
+            cwd=str(ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(dxf_help.returncode, 0, dxf_help.stderr)
+        self.assertIn("ortho", dxf_help.stdout)
+
+        for tgt in ("exr", "glb", "usd"):
+            fres = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "fuzz", "--target", tgt, "--dry-run", "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(fres.returncode, 0, f"flint fuzz --target {tgt} dry-run failed: {fres.stderr}")
+
+        qual_src = (TOOLS / "qualify_graphics.sh").read_text(encoding="utf-8")
+        self.assertIn("hdr_flip_error", qual_src)
+        self.assertIn("certify_asset", qual_src)
+        self.assertIn("--verify-hdr", qual_src)
+        self.assertIn("--certify-asset", qual_src)
+
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("./build/flint-studio-win.exe --headless-smoke", ci_yml)
+        self.assertIn('ww.initialize(320, 240, "Flint Win32 Smoke")', ci_yml)
+        self.assertIn('os_mmap_file("pixi.toml"', ci_yml)
+
+        rel_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("APPLE_SIGNING_IDENTITY", rel_yml)
+        self.assertIn("APPLE_NOTARY_PROFILE", rel_yml)
+        self.assertIn("WINDOWS_SIGN_CERT", rel_yml)
+        self.assertIn("tools/install.ps1", rel_yml)
+
 
 if __name__ == "__main__":
     unittest.main()

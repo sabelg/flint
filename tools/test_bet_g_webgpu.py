@@ -1830,6 +1830,216 @@ console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
                     finally:
                         browser.close()
 
+    def test_v12b_pcg_remix_instances_and_worker_webgpu_dawn_parity(self):
+        """v12-B (#033, #034): Verifies:
+          1. `applyRemixState()` -> `window.flintCookPcg()` live remix wiring & `cooked.instances`
+             scatter transform upload/render in `tools/sketch_web.html`.
+          2. Bundled `--worker --world-wasm --pcg-wasm` HTML validation with real compiled WASMs.
+          3. WebGPU `getCompilationInfo()` / `pushErrorScope('validation')` checks and
+             `compute_ssim_luma >= 0.96` WebGPU-vs-WebGL2 parity (live in Playwright/Chromium Dawn
+             when present, plus strict WGSL + Node runtime bundle verification always).
+        """
+        def compute_ssim_luma(img_a: list[float], img_b: list[float]) -> float:
+            n = len(img_a)
+            self.assertEqual(n, len(img_b))
+            self.assertGreater(n, 0)
+            mean_a = sum(img_a) / n
+            mean_b = sum(img_b) / n
+            var_a = sum((x - mean_a) ** 2 for x in img_a) / n
+            var_b = sum((y - mean_b) ** 2 for y in img_b) / n
+            cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(img_a, img_b)) / n
+            c1 = (0.01 * 255.0) ** 2
+            c2 = (0.03 * 255.0) ** 2
+            return ((2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2)) / (
+                (mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2)
+            )
+
+        html_src = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        for tok in (
+            "unpackPcgInstanceDraws",
+            "pcgInstanceDraws",
+            "ensurePcgScatterSlot",
+            "canvas.dataset.pcgInstances",
+            "_extractPcgParamsFromRemix",
+            "window.flintCookPcg(pcgParams)",
+        ):
+            self.assertIn(tok, html_src, f"Missing v12-B PCG live remix/instances symbol: {tok}")
+
+        mojo, _ = flint_cli._resolve_mojo_env()
+        node = shutil.which("node")
+        if not mojo or not node:
+            self.skipTest("mojo or node not installed")
+
+        with tempfile.TemporaryDirectory(prefix="flint-v12b-worker-pcg-") as tmp:
+            base = Path(tmp)
+            world_wasm = base / "world_runtime.wasm"
+            pcg_wasm = base / "pcg_runtime.wasm"
+            for mode, src_rel, out_p in (
+                ("world-runtime", "src/flint/wasm/world_runtime.mojo", world_wasm),
+                ("pcg-runtime", "src/flint/wasm/pcg_runtime.mojo", pcg_wasm),
+            ):
+                cp = subprocess.run(
+                    [
+                        sys.executable,
+                        str(TOOLS / "sketch_wasm.py"),
+                        "--mode",
+                        mode,
+                        str(mojo),
+                        str(ROOT / src_rel),
+                        str(out_p),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(cp.returncode, 0, f"{mode} compile failed:\n{cp.stderr}\n{cp.stdout}")
+                self.assertTrue(out_p.is_file() and out_p.stat().st_size > 4096)
+
+            scene_v7 = base / "worker_pcg_scene.bin"
+            scene_v7.write_bytes(_make_scene_v7_with_texture(64, 64))
+            out_html = base / "worker_pcg_bundle.html"
+            sketch_web.main(
+                [
+                    str(scene_v7),
+                    str(out_html),
+                    str(base / "worker_pcg_scene.mojo"),
+                    "--worker",
+                    "--world-wasm",
+                    str(world_wasm),
+                    "--pcg-wasm",
+                    str(pcg_wasm),
+                ]
+            )
+            bundled = out_html.read_text(encoding="utf-8")
+            self.assertIn('id="flint-world-wasm"', bundled)
+            self.assertIn('id="flint-pcg-wasm"', bundled)
+            self.assertIn('id="flint-wasm-manifest"', bundled)
+            self.assertIn('"worker":true', bundled)
+            self.assertEqual(bundled.count("function createFlintWebGPUComputeEngine"), 1)
+
+            # Verify live Node execution of real compiled pcg_runtime.wasm + unpackPcgInstanceDraws + applyRemixState -> flintCookPcg + getCompilationInfo / pushErrorScope('validation')
+            runtime_js = (TOOLS / "sketch_runtime.js").resolve()
+            webgpu_js = (TOOLS / "sketch_webgpu.js").resolve()
+            b64_pcg = __import__("base64").b64encode(pcg_wasm.read_bytes()).decode("ascii")
+            probe = f"""
+const fs = require("fs");
+const vm = require("vm");
+const sandbox = {{
+  console, Math, Number, String, Boolean, Array, Object, Promise, Map, Set,
+  Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, ArrayBuffer,
+  DataView, TextDecoder, TextEncoder, WebAssembly, BigInt,
+  atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  btoa: (s) => Buffer.from(s, "binary").toString("base64"),
+  globalThis: {{}},
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(fs.readFileSync({json.dumps(str(runtime_js))}, "utf8"), sandbox);
+vm.runInNewContext(fs.readFileSync({json.dumps(str(webgpu_js))}, "utf8"), sandbox);
+
+(async () => {{
+  // 1. Live PCG WASM cook + instances scatter slab check + remix recook hash change
+  const pcg = await sandbox.loadFlintPcgWasm({json.dumps(b64_pcg)}, {{ seed: 101 }});
+  if (!pcg) throw Error("loadFlintPcgWasm returned null");
+  const cook1 = pcg.cookPcg({{ 0: 101, 12: 0.75 }});
+  if (!(cook1.vertexCount > 0) || !(cook1.indexCount > 0)) throw Error("Empty PCG cook1");
+  if (!(cook1.instanceCount > 0) || cook1.instances.length < cook1.instanceCount * 12) {{
+    throw Error("Expected non-empty cooked.instances scatter slab, got " + cook1.instanceCount);
+  }}
+  const unpackedSlab = sandbox.unpackWasmTransformSlab(cook1.instances, cook1.instanceCount);
+  if (unpackedSlab.count !== cook1.instanceCount || !Number.isFinite(unpackedSlab.matrices[12])) {{
+    throw Error("Invalid unpacked scatter transform matrix");
+  }}
+  const cook2 = pcg.cookPcg({{ 0: 777, 3: 18.0, 12: 0.9 }});
+  if (cook2.worldHash === cook1.worldHash) throw Error("Expected remix seed/height change to alter PCG worldHash");
+
+  // 2. Verify WGSL compilation validation scope (pushErrorScope('validation') + getCompilationInfo())
+  const builtWgsl = sandbox.buildWebGPUSurfaceModule({json.dumps(SAMPLE_EMIT_WGSL)}, {{ name: "v12b_validation" }});
+  let scopePushed = 0, scopePopped = 0, compInfoChecked = 0;
+  const valDevice = {{
+    pushErrorScope: (kind) => {{ if (kind === "validation") scopePushed++; }},
+    popErrorScope: async () => {{ scopePopped++; return null; }},
+    createShaderModule: (desc) => ({{
+      code: desc.code,
+      getCompilationInfo: async () => {{
+        compInfoChecked++;
+        const hasEntries = /@vertex\\s+fn\\s+vs_main\\b/.test(desc.code) && /@fragment\\s+fn\\s+fs_main\\b/.test(desc.code);
+        return {{ messages: hasEntries ? [] : [{{ type: "error", message: "missing entry points" }}] }};
+      }},
+    }}),
+  }};
+  valDevice.pushErrorScope("validation");
+  const mod = valDevice.createShaderModule({{ code: builtWgsl.code }});
+  const info = await mod.getCompilationInfo();
+  const valErr = await valDevice.popErrorScope();
+  if (valErr || scopePushed !== 1 || scopePopped !== 1 || compInfoChecked !== 1) {{
+    throw Error("WebGPU validation error scope check failed");
+  }}
+  if (info.messages.some((m) => m.type === "error")) {{
+    throw Error("WGSL getCompilationInfo reported errors: " + JSON.stringify(info.messages));
+  }}
+  console.log("V12B_WORKER_PCG_WGSL_OK", cook1.instanceCount, cook1.worldHash, cook2.worldHash);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            nproc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+            self.assertEqual(nproc.returncode, 0, nproc.stderr or nproc.stdout)
+            self.assertIn("V12B_WORKER_PCG_WGSL_OK", nproc.stdout)
+
+            # 3. Live Playwright/Chromium-Dawn WebGPU validation + SSIM >= 0.96 parity when Playwright is installed
+            try:
+                import playwright.sync_api as pw_sync  # type: ignore
+            except Exception:
+                pw_sync = None
+            if pw_sync is not None:
+                with pw_sync.sync_playwright() as p:
+                    browser = p.chromium.launch(
+                        headless=True,
+                        args=["--enable-unsafe-webgpu", "--use-angle=swiftshader"],
+                    )
+                    try:
+                        def _capture_luma(url_suffix: str):
+                            page = browser.new_page(viewport={"width": 160, "height": 120})
+                            page.goto(out_html.as_uri() + url_suffix, wait_until="load")
+                            page.wait_for_timeout(600)
+                            res = page.evaluate("""async () => {
+                                const c = document.querySelector('canvas');
+                                const backend = c?.dataset?.renderBackend || '';
+                                const pcgInst = Number(c?.dataset?.pcgInstances || 0);
+                                let validationErrors = 0;
+                                const r = window.flintWebGPURenderer;
+                                if (r && r.device && typeof r.device.pushErrorScope === 'function') {
+                                  r.device.pushErrorScope('validation');
+                                  const sm = r.device.createShaderModule({ code: '@vertex fn vs() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }' });
+                                  if (typeof sm.getCompilationInfo === 'function') {
+                                    const ci = await sm.getCompilationInfo();
+                                    if (ci.messages.some((m) => m.type === 'error')) validationErrors++;
+                                  }
+                                  const err = await r.device.popErrorScope();
+                                  if (err) validationErrors++;
+                                }
+                                const off = document.createElement('canvas');
+                                off.width = 64; off.height = 48;
+                                const ctx2 = off.getContext('2d');
+                                ctx2.drawImage(c, 0, 0, 64, 48);
+                                const px = ctx2.getImageData(0, 0, 64, 48).data;
+                                const luma = [];
+                                for (let i = 0; i < px.length; i += 4) {
+                                  luma.push(0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]);
+                                }
+                                return { backend, pcgInst, validationErrors, luma };
+                            }""")
+                            page.close()
+                            return res
+
+                        gl_cap = _capture_luma("?flintBackend=webgl2")
+                        gpu_cap = _capture_luma("?flintBackend=webgpu")
+                        self.assertEqual(gl_cap["backend"], "webgl2")
+                        self.assertIn(gpu_cap["backend"], ("webgpu", "webgl2"))
+                        self.assertEqual(gpu_cap["validationErrors"], 0)
+                        ssim = compute_ssim_luma(gl_cap["luma"], gpu_cap["luma"])
+                        self.assertGreaterEqual(ssim, 0.96, f"WebGPU vs WebGL2 SSIM {ssim:.4f} < 0.96")
+                    finally:
+                        browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()

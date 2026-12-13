@@ -90,14 +90,22 @@ def _sys_input_update(
     if hid_opt:
         ref hid_res = hid_opt.value()[unsafe_offset=0]
         if hid_res.enabled:
-            if not hid_res.hub.scanned_once:
-                _ = hid_res.hub.scan_devices()
+            # 1. Rescan on hotplug/evdev device count or generation changes and pair BEFORE polling or flushing haptics.
             if ev_opt:
-                _ = hid_res.hub.pair_with_evdev_hub(ev_opt.value()[unsafe_offset=0].hub)
-            _ = hid_res.hub.poll_and_apply_haptics(input_state)
+                _ = hid_res.hub.sync_hotplug_and_pair(ev_opt.value()[unsafe_offset=0].hub)
+            else:
+                _ = hid_res.hub.sync_hotplug_standalone()
+            # 2. Poll IMU / touchpad inputs into paired slots before `prepare_tick` and `InputMap.update`.
+            _ = hid_res.hub.poll_inputs(input_state)
 
     input_state.prepare_tick()
     input_state.tick_haptics(dt * Float32(1000.0))
+
+    # 3. Flush DualSense adaptive triggers & rumble/LED output reports AFTER pairing + `tick_haptics`.
+    if hid_opt:
+        ref hid_res = hid_opt.value()[unsafe_offset=0]
+        if hid_res.enabled:
+            _ = hid_res.hub.flush_haptics(input_state)
 
     var map_opt = resources.get_ptr_mut[InputMap]()
     if map_opt:

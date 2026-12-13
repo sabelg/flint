@@ -3,13 +3,23 @@
 # visual regression assertions and perf-history CSV emission (`tools/qualify_graphics.sh`).
 #
 # Usage:
-#   bash tools/qualify_graphics.sh [rev] [--ref-dir <golden_dir>] [--flip-limit <0.04>]
-#   bash tools/qualify_graphics.sh --verify-pair <cand.png> <ref.png> [--flip-limit <0.04>] [--heatmap <out.png>]
+#   bash tools/qualify_graphics.sh [rev] [--ref-dir <golden_dir>] [--flip-limit <0.04>] [--hdr-flip-limit <0.06>]
+#   bash tools/qualify_graphics.sh --verify-pair <cand.png> <ref.png> [--flip-limit <0.04>] [--hdr-flip-limit <0.06>] [--heatmap <out.png>]
+#   bash tools/qualify_graphics.sh --verify-hdr <cand.exr|hdr|png> <ref.exr|hdr|png> [--hdr-flip-limit <0.06>]
+#   bash tools/qualify_graphics.sh --certify-asset <mesh.glb> [--nbv-budget 6] [--min-coverage 0.70]
 set -euo pipefail
 root="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$root"
 
 prefix="$root/.pixi/envs/default"
+if [[ ! -d "$prefix" ]]; then
+    _git_common="$(git -C "$root" rev-parse --git-common-dir 2>/dev/null || true)"
+    if [[ -n "$_git_common" ]]; then
+        [[ "$_git_common" == /* ]] || _git_common="$root/$_git_common"
+        _cand_prefix="$(cd "$(dirname "$_git_common")" 2>/dev/null && pwd)/.pixi/envs/default"
+        [[ -d "$_cand_prefix" ]] && prefix="$_cand_prefix"
+    fi
+fi
 if [[ -d "$prefix" ]]; then
     export MODULAR_HOME="$prefix/share/max"
     export PATH="$prefix/bin:$PATH"
@@ -21,13 +31,16 @@ build_flip_verifier() {
     local src_out="$1"
     local bin_out="$2"
     cat > "$src_out" <<'MOJO'
-"""Pure-Mojo 1.2 perceptual FLIP verifier for `tools/qualify_graphics.sh`."""
+"""Pure-Mojo 1.2 perceptual LDR+HDR FLIP & NBV Asset Certification verifier for `tools/qualify_graphics.sh`."""
 from std.collections import List
-from std.math import isfinite
+from std.math import isfinite, pow
 from std.sys import argv
+from flint.assets.glb_native import parse_native_glb
+from flint.assets.hdr_image import decode_hdr_or_exr
 from flint.assets.image import decode_png, write_png
 from flint.platform.os import read_bytes
-from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
+from flint.render.flip import flip_error_map, flip_heat_image, flip_mean, hdr_flip_error
+from flint.render.nbv_planner import certify_asset
 
 
 def _pixel_spread(pixels: List[UInt32]) -> Int:
@@ -41,14 +54,107 @@ def _pixel_spread(pixels: List[UInt32]) -> Int:
     return diff
 
 
+def _srgb_u8_to_linear(v: UInt32) -> Float32:
+    var c = Float32(v) / Float32(255.0)
+    if c <= Float32(0.04045):
+        return c / Float32(12.92)
+    return Float32(pow(Float64((c + Float32(0.055)) / Float32(1.055)), 2.4))
+
+
+def _pixels_to_linear_hdr_rgb(pixels: List[UInt32]) -> List[Float32]:
+    var out = List[Float32](capacity=len(pixels) * 3)
+    for i in range(len(pixels)):
+        var px = pixels[i]
+        out.append(_srgb_u8_to_linear(px & UInt32(0xFF)))
+        out.append(_srgb_u8_to_linear((px >> 8) & UInt32(0xFF)))
+        out.append(_srgb_u8_to_linear((px >> 16) & UInt32(0xFF)))
+    return out^
+
+
+def _load_linear_hdr_rgb(path: String) -> Tuple[Int, Int, List[Float32]]:
+    var raw = read_bytes(path)
+    if len(raw) == 0:
+        return (0, 0, List[Float32]())
+    var low = path.lower()
+    if low.endswith(".exr") or low.endswith(".hdr"):
+        var hdr = decode_hdr_or_exr(raw)
+        if hdr.width <= 0 or hdr.height <= 0:
+            return (0, 0, List[Float32]())
+        var out = List[Float32](capacity=hdr.width * hdr.height * 3)
+        for i in range(len(hdr.pixels)):
+            out.append(hdr.pixels[i].x)
+            out.append(hdr.pixels[i].y)
+            out.append(hdr.pixels[i].z)
+        return (hdr.width, hdr.height, out^)
+    var img = decode_png(raw, 16384)
+    if img.width <= 0 or img.height <= 0:
+        return (0, 0, List[Float32]())
+    return (img.width, img.height, _pixels_to_linear_hdr_rgb(img.pixels))
+
+
+def _run_hdr_verify(cand_path: String, ref_path: String, hdr_limit: Float64) raises:
+    var cand = _load_linear_hdr_rgb(cand_path)
+    var ref_img = _load_linear_hdr_rgb(ref_path)
+    if cand[0] <= 0 or cand[1] <= 0:
+        raise Error("Invalid candidate HDR/PNG input: " + cand_path)
+    if cand[0] != ref_img[0] or cand[1] != ref_img[1]:
+        raise Error("Dimension mismatch between candidate and reference HDR/PNG")
+    var herr = Float64(hdr_flip_error(ref_img[2], cand[2], cand[0], cand[1]))
+    if not isfinite(herr):
+        raise Error("Non-finite HDR-FLIP error")
+    print(
+        "[QualifyHDRFLIP] cand="
+        + cand_path
+        + " size="
+        + String(cand[0])
+        + "x"
+        + String(cand[1])
+        + " hdr_flip="
+        + String(herr)
+        + " limit="
+        + String(hdr_limit)
+    )
+    if herr > hdr_limit:
+        raise Error("HDR-FLIP regression: hdr_flip=" + String(herr) + " > limit=" + String(hdr_limit))
+
+
+def _run_certify_asset(glb_path: String, nbv_budget: Int, min_cov: Float32) raises:
+    var raw = read_bytes(glb_path)
+    if len(raw) == 0:
+        raise Error("Missing or empty GLB asset: " + glb_path)
+    var mdl = parse_native_glb(raw, glb_path)
+    if not mdl.loaded() or len(mdl.meshes) == 0:
+        raise Error("Failed to parse GLB mesh for certification: " + glb_path)
+    var cert = certify_asset(mdl.meshes[0], glb_path, nbv_budget=nbv_budget, min_coverage=min_cov)
+    print("[QualifyCertify] " + cert.to_json())
+    if not cert.qa_passed:
+        raise Error(
+            "Asset certification failed for " + glb_path + " (coverage=" + String(cert.nbv_surface_coverage) + ")"
+        )
+
+
 def main() raises:
     var args = argv()
+    if len(args) < 3:
+        raise Error("Usage: flint-flip-check [--hdr|--certify] ...")
+    var mode = String(args[1])
+    if mode == "--hdr":
+        if len(args) < 5:
+            raise Error("Usage: flint-flip-check --hdr <cand> <ref> <hdr_limit>")
+        _run_hdr_verify(String(args[2]), String(args[3]), Float64(String(args[4])))
+        return
+    if mode == "--certify":
+        if len(args) < 5:
+            raise Error("Usage: flint-flip-check --certify <mesh.glb> <nbv_budget> <min_coverage>")
+        _run_certify_asset(String(args[2]), Int(String(args[3])), Float32(Float64(String(args[4]))))
+        return
     if len(args) < 4:
-        raise Error("Usage: flint-flip-check <cand.png> <ref.png> <flip_limit> [heatmap.png]")
+        raise Error("Usage: flint-flip-check <cand.png> <ref.png> <flip_limit> [heatmap.png] [hdr_limit]")
     var cand_path = String(args[1])
     var ref_path = String(args[2])
     var flip_limit = Float64(String(args[3]))
     var heatmap_path = String(args[4]) if len(args) >= 5 else String()
+    var hdr_limit = Float64(String(args[5])) if len(args) >= 6 else Float64(1.0)
 
     var cand_raw = read_bytes(cand_path)
     var ref_raw = read_bytes(ref_path)
@@ -64,8 +170,11 @@ def main() raises:
     var spread = _pixel_spread(cand_img.pixels)
     var err_map = flip_error_map(ref_img.pixels, cand_img.pixels, cand_img.width, cand_img.height)
     var mean_flip = flip_mean(err_map)
-    if not isfinite(mean_flip):
-        raise Error("Non-finite FLIP error")
+    var cand_lin = _pixels_to_linear_hdr_rgb(cand_img.pixels)
+    var ref_lin = _pixels_to_linear_hdr_rgb(ref_img.pixels)
+    var hdr_flip = Float64(hdr_flip_error(ref_lin, cand_lin, cand_img.width, cand_img.height))
+    if not isfinite(mean_flip) or not isfinite(hdr_flip):
+        raise Error("Non-finite FLIP/HDR-FLIP error")
     print(
         "[QualifyFLIP] cand="
         + cand_path
@@ -77,15 +186,17 @@ def main() raises:
         + String(spread)
         + " mean_flip="
         + String(mean_flip)
+        + " hdr_flip="
+        + String(hdr_flip)
         + " limit="
         + String(flip_limit)
     )
-    if mean_flip > flip_limit:
+    if mean_flip > flip_limit or hdr_flip > hdr_limit:
         if heatmap_path.byte_length() > 0:
             var heat = flip_heat_image(err_map)
             _ = write_png(heatmap_path, heat, cand_img.width, cand_img.height, stamped=False)
             print("[QualifyFLIP] Wrote FLIP failure heatmap:", heatmap_path)
-        raise Error("FLIP regression: mean_flip=" + String(mean_flip) + " > limit=" + String(flip_limit))
+        raise Error("FLIP regression: mean_flip=" + String(mean_flip) + " hdr_flip=" + String(hdr_flip))
 MOJO
     if [[ ! -f "$root/src/flint/core/build_stamp.mojo" ]]; then
         local _rev _ver
@@ -97,11 +208,17 @@ MOJO
 }
 
 verify_pair_mode=0
+verify_hdr_mode=0
+certify_asset_mode=0
 cand_png=""
 ref_png=""
+certify_mesh=""
 heatmap_png=""
 ref_dir="${FLINT_GRAPHICS_REF_DIR:-$root/tests/golden/graphics-qualification}"
 flip_limit="${FLINT_FLIP_LIMIT:-0.04}"
+hdr_flip_limit="${FLINT_HDR_FLIP_LIMIT:-0.06}"
+nbv_budget="${FLINT_NBV_BUDGET:-6}"
+min_coverage="${FLINT_MIN_COVERAGE:-0.70}"
 rev_arg=""
 
 while [[ $# -gt 0 ]]; do
@@ -112,6 +229,17 @@ while [[ $# -gt 0 ]]; do
             ref_png="${3:-}"
             shift 3
             ;;
+        --verify-hdr)
+            verify_hdr_mode=1
+            cand_png="${2:-}"
+            ref_png="${3:-}"
+            shift 3
+            ;;
+        --certify-asset)
+            certify_asset_mode=1
+            certify_mesh="${2:-}"
+            shift 2
+            ;;
         --ref-dir)
             ref_dir="${2:-}"
             shift 2
@@ -120,12 +248,24 @@ while [[ $# -gt 0 ]]; do
             flip_limit="${2:-0.04}"
             shift 2
             ;;
+        --hdr-flip-limit)
+            hdr_flip_limit="${2:-0.06}"
+            shift 2
+            ;;
+        --nbv-budget)
+            nbv_budget="${2:-6}"
+            shift 2
+            ;;
+        --min-coverage)
+            min_coverage="${2:-0.70}"
+            shift 2
+            ;;
         --heatmap)
             heatmap_png="${2:-}"
             shift 2
             ;;
         -h|--help)
-            sed -n '2,8p' "$0"
+            sed -n '2,10p' "$0"
             exit 0
             ;;
         *)
@@ -138,21 +278,42 @@ done
 mkdir -p "$root/build/graphics-qualification"
 flip_bin="$root/build/graphics-qualification/flint-flip-check"
 
+ensure_flip_bin() {
+    if [[ ! -x "$flip_bin" || "$root/tools/qualify_graphics.sh" -nt "$flip_bin" ]]; then
+        local tmp_flip
+        tmp_flip="$(mktemp -d)"
+        trap 'rm -rf "$tmp_flip"' RETURN
+        build_flip_verifier "$tmp_flip/flip_check.mojo" "$flip_bin"
+    fi
+}
+
 if [[ "$verify_pair_mode" -eq 1 ]]; then
     if [[ -z "$cand_png" || -z "$ref_png" ]]; then
         echo "[Qualify] ERROR: --verify-pair requires <cand.png> <ref.png>" >&2
         exit 2
     fi
-    if [[ ! -x "$flip_bin" ]]; then
-        tmp_flip="$(mktemp -d)"
-        trap 'rm -rf "$tmp_flip"' EXIT
-        build_flip_verifier "$tmp_flip/flip_check.mojo" "$flip_bin"
+    ensure_flip_bin
+    "$flip_bin" "$cand_png" "$ref_png" "$flip_limit" "$heatmap_png" "$hdr_flip_limit"
+    exit 0
+fi
+
+if [[ "$verify_hdr_mode" -eq 1 ]]; then
+    if [[ -z "$cand_png" || -z "$ref_png" ]]; then
+        echo "[Qualify] ERROR: --verify-hdr requires <cand.exr|hdr|png> <ref.exr|hdr|png>" >&2
+        exit 2
     fi
-    if [[ -n "$heatmap_png" ]]; then
-        "$flip_bin" "$cand_png" "$ref_png" "$flip_limit" "$heatmap_png"
-    else
-        "$flip_bin" "$cand_png" "$ref_png" "$flip_limit"
+    ensure_flip_bin
+    "$flip_bin" --hdr "$cand_png" "$ref_png" "$hdr_flip_limit"
+    exit 0
+fi
+
+if [[ "$certify_asset_mode" -eq 1 ]]; then
+    if [[ -z "$certify_mesh" ]]; then
+        echo "[Qualify] ERROR: --certify-asset requires <mesh.glb>" >&2
+        exit 2
     fi
+    ensure_flip_bin
+    "$flip_bin" --certify "$certify_mesh" "$nbv_budget" "$min_coverage"
     exit 0
 fi
 
@@ -233,8 +394,13 @@ for scene in sponza bistro forest; do
             exit 1
         fi
         heatmap="$out/$scene/${scene}_1080p_high_${variant}_flip_diff.png"
-        "$flip_bin" "$cand" "$ref_img" "$flip_limit" "$heatmap"
+        "$flip_bin" "$cand" "$ref_img" "$flip_limit" "$heatmap" "$hdr_flip_limit"
         flip_checked=$((flip_checked + 1))
     done
 done
-printf 'Qualified %d scene/variant pairs at 1080p with Pure-Mojo FLIP (skipped=%d, limit=%s). Reports and images: %s\n' "$flip_checked" "$flip_missing" "$flip_limit" "$out"
+if [[ -n "${FLINT_CERTIFY_ASSETS:-}" ]]; then
+    for cert_glb in ${FLINT_CERTIFY_ASSETS}; do
+        "$flip_bin" --certify "$cert_glb" "$nbv_budget" "$min_coverage"
+    done
+fi
+printf 'Qualified %d scene/variant pairs at 1080p with Pure-Mojo LDR+HDR FLIP (skipped=%d, limit=%s, hdr_limit=%s). Reports and images: %s\n' "$flip_checked" "$flip_missing" "$flip_limit" "$hdr_flip_limit" "$out"

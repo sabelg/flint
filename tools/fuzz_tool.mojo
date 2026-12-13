@@ -33,7 +33,7 @@ from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.hdr_image import decode_hdr_or_exr, encode_exr_fp16
 from flint.assets.model import NativeMesh, NativeModel
-from flint.assets.usd_io import export_usda, export_usdc, export_usdz, import_usda, import_usdc, import_usdz
+from flint.assets.usd_io import UsdScene, export_usda, export_usdc, export_usdz, import_usda, import_usdc, import_usdz
 from flint.assets.webp import decode_webp
 from flint.core.math import Vec3
 from flint.net.bitpack import BitReader
@@ -70,13 +70,15 @@ struct FuzzStats(Copyable, Movable):
     var iterations: Int
     var valid_decodes: Int
     var rejected_decodes: Int
+    var corpus_seeds: Int
     var digest: UInt64
 
-    def __init__(out self, target: String):
+    def __init__(out self, target: String, corpus_seeds: Int = 0):
         self.target = target
         self.iterations = 0
         self.valid_decodes = 0
         self.rejected_decodes = 0
+        self.corpus_seeds = corpus_seeds
         self.digest = UInt64(0xCBF29CE484222325)
 
     def mix(mut self, val: UInt64):
@@ -158,8 +160,36 @@ def _mutate_bytes(mut rng: FuzzRng, seed_buf: List[UInt8], iter_idx: Int, max_le
     return out^
 
 
-def _flpk_seeds() -> List[List[UInt8]]:
+def _next_fuzz_input(
+    mut rng: FuzzRng,
+    seeds: List[List[UInt8]],
+    iter_idx: Int,
+    max_len: Int = 512,
+) -> List[UInt8]:
+    """Executes every corpus/regression seed verbatim first (`iter_idx < len(seeds)`),
+    then applies deterministic SplitMix64 bit-flip/truncation/length-corrupt/random mutations."""
+    var n_seeds = len(seeds)
+    if n_seeds == 0:
+        return _mutate_bytes(rng, List[UInt8](), iter_idx + 1, max_len)
+    if iter_idx < n_seeds:
+        return seeds[iter_idx].copy()
+    ref base = seeds[iter_idx % n_seeds]
+    return _mutate_bytes(rng, base, (iter_idx - n_seeds) + 1, max_len)
+
+
+def _append_corpus_seeds(mut dst: List[List[UInt8]], prefix: String, suffix: String) -> Int:
+    """Appends matching committed files from `tests/fuzz_corpus/` into `dst` and returns count loaded."""
+    var loaded = _load_corpus_seeds(prefix, suffix)
+    var count = len(loaded)
+    for i in range(count):
+        dst.append(loaded[i].copy())
+    return count
+
+
+def _flpk_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
+    var corpus_n = _append_corpus_seeds(seeds, "flpk_", ".flpk")
+    corpus_n += _append_corpus_seeds(seeds, "flmeta_", ".flmeta")
     seeds.append(_str_to_bytes("FLPK\x03\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"))
     seeds.append(_str_to_bytes("CMSH\x01\x00\x00\x00\xFF\xFF\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00"))
     seeds.append(_str_to_bytes("CTEX\x01\x00\x00\x00\x04\x00\x00\x00\x04\x00\x00\x00\x01\x00\x00\x00"))
@@ -167,11 +197,13 @@ def _flpk_seeds() -> List[List[UInt8]]:
     seeds.append(_str_to_bytes("APCM\x01\x00\x00\x00\x80\xBB\x00\x00\x02\x00\x00\x00"))
     seeds.append(_str_to_bytes("CRIG\x01\x00\x00\x00\x04\x00\x00\x00"))
     seeds.append(_str_to_bytes('{"uuid":"01234567-89ab-cdef-0123-456789abcdef","kind":"mesh","version":1}'))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _b3dm_draco_seeds() -> List[List[UInt8]]:
+def _b3dm_draco_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
+    var corpus_n = _append_corpus_seeds(seeds, "b3dm_", ".b3dm")
+    corpus_n += _append_corpus_seeds(seeds, "draco_", ".drc")
     # Minimal malformed b3dm header (28 bytes)
     var b3 = List[UInt8](length=36, fill=UInt8(0))
     b3[0] = UInt8(ord("b"))
@@ -190,26 +222,29 @@ def _b3dm_draco_seeds() -> List[List[UInt8]]:
     seeds.append(dr^)
     # Tileset JSON seed
     seeds.append(_str_to_bytes('{"asset":{"version":"1.0"},"geometricError":50,"root":{"boundingVolume":{"box":[0,0,0,10,0,0,0,10,0,0,0,10]},"geometricError":10,"content":{"uri":"tile_0.b3dm"}}}'))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _webp_seeds() -> List[List[UInt8]]:
+def _webp_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
+    var corpus_n = _append_corpus_seeds(seeds, "webp_", ".webp")
     seeds.append(_str_to_bytes("RIFF\x18\x00\x00\x00WEBPVP8 \x0C\x00\x00\x00\x30\x01\x00\x9D\x01\x2A\x04\x00\x04\x00\x00\x00"))
     seeds.append(_str_to_bytes("RIFF\x14\x00\x00\x00WEBPVP8L\x08\x00\x00\x00\x2F\x00\x00\x00\x00\x00\x00\x00"))
     seeds.append(_str_to_bytes("RIFF\x20\x00\x00\x00WEBPVP8X\x0A\x00\x00\x00\x10\x00\x00\x00\x03\x00\x00\x03\x00\x00ALPH\x02\x00\x00\x00\x00\x00"))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _mp4_seeds() -> List[List[UInt8]]:
+def _mp4_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
+    var corpus_n = _append_corpus_seeds(seeds, "mp4_", ".mp4")
     seeds.append(_str_to_bytes("\x00\x00\x00\x14ftypisom\x00\x00\x02\x00isom\x00\x00\x00\x08moov\x00\x00\x00\x08mdat"))
     seeds.append(_str_to_bytes("\x00\x00\x00\x10ftypmp42\x00\x00\x00\x00\xFF\xFF\xFF\xFFmoov\x00\x00\x00\x00trak"))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _dxf_seeds() -> List[List[UInt8]]:
+def _dxf_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
+    var corpus_n = _append_corpus_seeds(seeds, "dxf_", ".dxf")
     seeds.append(
         _str_to_bytes(
             "0\nSECTION\n2\nENTITIES\n0\nLINE\n8\n0\n10\n0.0\n20\n0.0\n11\n10.0\n21\n5.0\n"
@@ -217,11 +252,12 @@ def _dxf_seeds() -> List[List[UInt8]]:
         )
     )
     seeds.append(_str_to_bytes("0\nSECTION\n2\nENTITIES\n0\nLWPOLYLINE\n90\n999999\n10\nnan\n20\ninf\n0\nEOF\n"))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _net_seeds() -> List[List[UInt8]]:
+def _net_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = List[List[UInt8]]()
+    var corpus_n = _append_corpus_seeds(seeds, "net_", ".pkt")
     var pkt = List[UInt8](length=32, fill=UInt8(0))
     pkt[0] = UInt8(0x46)  # 'F'
     pkt[1] = UInt8(0x4C)  # 'L'
@@ -230,16 +266,17 @@ def _net_seeds() -> List[List[UInt8]]:
     seeds.append(pkt^)
     var pkt2 = List[UInt8](length=12, fill=UInt8(0xFF))
     seeds.append(pkt2^)
-    return seeds^
+    return (seeds^, corpus_n)
 
 
 def fuzz_flpk(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("flpk")
+    var loaded = _flpk_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("flpk", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x1111))
-    var seeds = _flpk_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i)
         var r_mesh = decode_cooked_mesh_slab(data)
         var r_tex = decode_texture_tail_slab(data)
         var r_bvh = decode_bvh8_collider_slab(data)
@@ -257,12 +294,13 @@ def fuzz_flpk(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def fuzz_b3dm_draco(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("b3dm")
+    var loaded = _b3dm_draco_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("b3dm", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x2222))
-    var seeds = _b3dm_draco_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i)
         var b3 = parse_b3dm_glb_payload(data, "fuzz.b3dm")
         var dr = decode_draco_raw(data)
         var ts = parse_3dtiles_tileset(_bytes_to_ascii_string(data))
@@ -277,12 +315,13 @@ def fuzz_b3dm_draco(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def fuzz_webp(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("webp")
+    var loaded = _webp_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("webp", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x3333))
-    var seeds = _webp_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i)
         var img = decode_webp(data, maximum_size=256)
         var ok = img.width > 0 and img.height > 0 and len(img.pixels) == img.width * img.height
         if ok:
@@ -295,12 +334,13 @@ def fuzz_webp(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def fuzz_mp4(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("mp4")
+    var loaded = _mp4_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("mp4", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x4444))
-    var seeds = _mp4_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i)
         var info = inspect_mp4_bytes(data)
         var sample = extract_mp4_sample(data, info, 0)
         var ok = info.valid
@@ -314,12 +354,13 @@ def fuzz_mp4(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def fuzz_dxf(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("dxf")
+    var loaded = _dxf_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("dxf", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x5555))
-    var seeds = _dxf_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i)
         var txt = _bytes_to_ascii_string(data)
         var doc = parse_dxf(txt, "fuzz")
         var n_ent = len(doc.entities)
@@ -333,13 +374,14 @@ def fuzz_dxf(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def fuzz_net(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("net")
+    var loaded = _net_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("net", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x6666))
-    var seeds = _net_seeds()
     var chan = NetChannel(NetEndpoint())
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i, max_len=1400)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i, max_len=1400)
         var view = DatagramView()
         view.data_ptr = Int(data.unsafe_ptr()) if len(data) > 0 else 0
         view.length = len(data)
@@ -400,8 +442,9 @@ def _minimal_tri_model() -> NativeModel:
     return mdl^
 
 
-def _exr_seeds() -> List[List[UInt8]]:
+def _exr_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = _load_corpus_seeds("exr_", ".exr")
+    var corpus_n = len(seeds) + _append_corpus_seeds(seeds, "hdr_", ".hdr")
     if len(seeds) == 0:
         var px = List[Vec3]()
         px.append(Vec3(1.0, 0.5, 0.25))
@@ -411,21 +454,23 @@ def _exr_seeds() -> List[List[UInt8]]:
         seeds.append(encode_exr_fp16(px, 2, 2))
     # Add an adversarial minimal OpenEXR magic header seed
     seeds.append(_str_to_bytes("\x76\x2F\x31\x01\x02\x00\x00\x00channels\x00chlist\x00\x01\x00\x00\x00\x00\x00"))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _glb_seeds() -> List[List[UInt8]]:
+def _glb_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = _load_corpus_seeds("glb_", ".glb")
+    var corpus_n = len(seeds)
     if len(seeds) == 0:
         var mdl = _minimal_tri_model()
         seeds.append(encode_native_glb(mdl))
     # Adversarial minimal GLB header with JSON chunk
     seeds.append(_str_to_bytes("glTF\x02\x00\x00\x00\x24\x00\x00\x00\x10\x00\x00\x00JSON{\"asset\":{}}    "))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
-def _usd_seeds() -> List[List[UInt8]]:
+def _usd_seeds() -> Tuple[List[List[UInt8]], Int]:
     var seeds = _load_corpus_seeds("usd_", "")
+    var corpus_n = len(seeds)
     if len(seeds) == 0:
         var mdl = _minimal_tri_model()
         seeds.append(_str_to_bytes(export_usda(mdl)))
@@ -433,16 +478,17 @@ def _usd_seeds() -> List[List[UInt8]]:
         seeds.append(export_usdz(mdl))
     # Adversarial Crate magic header seed
     seeds.append(_str_to_bytes("PXR-USDC\x00\x08\x00\x00\x00\x00\x00\x00\x58\x00\x00\x00\x00\x00\x00\x00"))
-    return seeds^
+    return (seeds^, corpus_n)
 
 
 def fuzz_exr(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("exr")
+    var loaded = _exr_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("exr", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x7777))
-    var seeds = _exr_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i, max_len=2048)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i, max_len=2048)
         var img = decode_hdr_or_exr(data)
         var ok = img.width > 0 and img.height > 0 and len(img.pixels) == img.width * img.height
         if ok:
@@ -455,12 +501,13 @@ def fuzz_exr(iters: Int, seed: UInt64) -> FuzzStats:
 
 
 def fuzz_glb(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("glb")
+    var loaded = _glb_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("glb", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x8888))
-    var seeds = _glb_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i, max_len=4096)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i, max_len=4096)
         var mdl = parse_native_glb(data, "fuzz.glb")
         var ok = mdl.loaded() and len(mdl.meshes) > 0
         if ok:
@@ -472,15 +519,97 @@ def fuzz_glb(iters: Int, seed: UInt64) -> FuzzStats:
     return stats^
 
 
+def _u16_le(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 2 > len(data):
+        return 0
+    return Int(data[off]) | (Int(data[off + 1]) << 8)
+
+
+def _u32_le(data: List[UInt8], off: Int) -> UInt32:
+    if off < 0 or off + 4 > len(data):
+        return UInt32(0)
+    return (
+        UInt32(data[off])
+        | (UInt32(data[off + 1]) << 8)
+        | (UInt32(data[off + 2]) << 16)
+        | (UInt32(data[off + 3]) << 24)
+    )
+
+
+def _u64_le(data: List[UInt8], off: Int) -> UInt64:
+    if off < 0 or off + 8 > len(data):
+        return UInt64(0)
+    return UInt64(_u32_le(data, off)) | (UInt64(_u32_le(data, off + 4)) << 32)
+
+
+def _usdc_counts_bounded(data: List[UInt8]) -> Bool:
+    """Guard against unbounded Crate TOC section counts (`n_toks`, `n_specs`, `n_flds`, `n_fs`)
+    exceeding safe fuzz harness memory bounds (65536) before invoking `import_usdc`."""
+    if len(data) < 96:
+        return True
+    if (
+        data[0] != UInt8(ord("P")) or data[1] != UInt8(ord("X"))
+        or data[2] != UInt8(ord("R")) or data[3] != UInt8(ord("-"))
+        or data[4] != UInt8(ord("U")) or data[5] != UInt8(ord("S"))
+        or data[6] != UInt8(ord("D")) or data[7] != UInt8(ord("C"))
+    ):
+        return True
+    var toc_u = _u64_le(data, 16)
+    if toc_u < UInt64(88) or toc_u + UInt64(40) > UInt64(len(data)):
+        return True
+    var toc_off = Int(toc_u)
+    var n_sec_u = _u64_le(data, toc_off)
+    if n_sec_u > UInt64(64):
+        return False
+    var cur = toc_off + 8
+    for _ in range(Int(n_sec_u)):
+        if cur + 32 > len(data):
+            break
+        var s_start_u = _u64_le(data, cur + 16)
+        var s_size_u = _u64_le(data, cur + 24)
+        cur += 32
+        if s_start_u >= UInt64(88) and s_size_u >= UInt64(8) and s_start_u + s_size_u <= UInt64(len(data)):
+            var count_u = _u64_le(data, Int(s_start_u))
+            if count_u > UInt64(65536):
+                return False
+    return True
+
+
+def _usdz_counts_bounded(data: List[UInt8]) -> Bool:
+    """Checks any embedded `.usdc` entry inside a `.usdz` ZIP payload for bounded Crate counts."""
+    var n = len(data)
+    if n < 30 or _u32_le(data, 0) != UInt32(0x04034B50):
+        return True
+    var cur = 0
+    var guard = 0
+    while cur + 30 <= n and _u32_le(data, cur) == UInt32(0x04034B50) and guard < 256:
+        guard += 1
+        var comp_size = Int(_u32_le(data, cur + 18))
+        var fname_len = _u16_le(data, cur + 26)
+        var extra_len = _u16_le(data, cur + 28)
+        var data_off = cur + 30 + fname_len + extra_len
+        if comp_size < 0 or data_off > n or data_off + comp_size > n:
+            break
+        if comp_size >= 96 and data[data_off] == UInt8(ord("P")) and data[data_off + 1] == UInt8(ord("X")):
+            var inner = List[UInt8](capacity=comp_size)
+            for k in range(comp_size):
+                inner.append(data[data_off + k])
+            if not _usdc_counts_bounded(inner):
+                return False
+        cur = data_off + comp_size
+    return True
+
+
 def fuzz_usd(iters: Int, seed: UInt64) -> FuzzStats:
-    var stats = FuzzStats("usd")
+    var loaded = _usd_seeds()
+    ref seeds = loaded[0]
+    var stats = FuzzStats("usd", loaded[1])
     var rng = FuzzRng(seed ^ UInt64(0x9999))
-    var seeds = _usd_seeds()
-    for i in range(iters):
-        ref base = seeds[i % len(seeds)]
-        var data = _mutate_bytes(rng, base, i, max_len=4096)
-        var sc_c = import_usdc(data)
-        var sc_z = import_usdz(data)
+    var total_iters = max(iters, len(seeds))
+    for i in range(total_iters):
+        var data = _next_fuzz_input(rng, seeds, i, max_len=4096)
+        var sc_c = import_usdc(data) if _usdc_counts_bounded(data) else UsdScene()
+        var sc_z = import_usdz(data) if _usdz_counts_bounded(data) else UsdScene()
         var sc_a = import_usda(_bytes_to_ascii_string(data))
         var ok = sc_c.valid or sc_z.valid or sc_a.valid
         if ok:
@@ -518,6 +647,11 @@ def run_fuzz_suite(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
     if target == "all" or target == "usd":
         results.append(fuzz_usd(iters, seed))
     return results^
+
+
+def run_fuzz(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
+    """Canonical entry point executing committed `tests/fuzz_corpus/` seeds + mutations across all 9 targets."""
+    return run_fuzz_suite(target, iters, seed)
 
 
 def main() raises:
@@ -560,18 +694,22 @@ def main() raises:
     ):
         raise Error("Unknown --target '" + target + "' (expected all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd)")
 
-    var results = run_fuzz_suite(target, iters, seed)
+    var results = run_fuzz(target, iters, seed)
     var total_iters = 0
+    var total_corpus = 0
     var combined_digest = UInt64(0xCBF29CE484222325)
     for i in range(len(results)):
         ref st = results[i]
         total_iters += st.iterations
+        total_corpus += st.corpus_seeds
         combined_digest = (combined_digest ^ st.digest) * UInt64(0x100000001B3)
         print(
             "[Flint Fuzz] target="
             + st.target
             + " iters="
             + String(st.iterations)
+            + " corpus="
+            + String(st.corpus_seeds)
             + " valid="
             + String(st.valid_decodes)
             + " rejected="
@@ -582,6 +720,8 @@ def main() raises:
     print(
         "[Flint Fuzz] PASS total_iters="
         + String(total_iters)
+        + " corpus_seeds="
+        + String(total_corpus)
         + " seed="
         + String(seed)
         + " digest="

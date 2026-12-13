@@ -211,6 +211,24 @@ jobs:
           FLINT_HEADLESS=1 ./build/release-bin/flint-studio --headless-smoke
           pixi run mojo build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify
 
+      - name: Sign & optionally notarize macOS SDK binaries (Developer ID)
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_NOTARY_PROFILE: ${{ secrets.APPLE_NOTARY_PROFILE }}
+        run: |
+          if [[ -n "${APPLE_SIGNING_IDENTITY:-}" ]]; then
+            for bin in build/release-bin/*; do
+              [[ -f "$bin" ]] || continue
+              codesign --force --timestamp --options runtime --sign "$APPLE_SIGNING_IDENTITY" "$bin"
+            done
+            if [[ -n "${APPLE_NOTARY_PROFILE:-}" ]]; then
+              ditto -c -k --keepParent build/release-bin build/macos-release-bin-notary.zip
+              xcrun notarytool submit build/macos-release-bin-notary.zip --keychain-profile "$APPLE_NOTARY_PROFILE" --wait
+            fi
+          else
+            echo "[macOS Release] APPLE_SIGNING_IDENTITY secret not set; skipping Developer ID codesign (refusing silent ad-hoc signing)."
+          fi
+
       - name: Package macOS darwin-arm64 SDK tarball
         env:
           SDK_VERSION: ${{ steps.meta.outputs.version }}
@@ -313,6 +331,32 @@ jobs:
           & "${{ steps.mojo.outputs.mojo_bin }}" build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio.exe
           & "${{ steps.mojo.outputs.mojo_bin }}" build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify.exe
 
+      - name: Sign Windows SDK binaries when WINDOWS_SIGN_CERT is configured
+        if: steps.mojo.outputs.has_native_mojo == 'true'
+        env:
+          WINDOWS_SIGN_CERT: ${{ secrets.WINDOWS_SIGN_CERT }}
+          WINDOWS_SIGN_PASSWORD: ${{ secrets.WINDOWS_SIGN_PASSWORD }}
+          WINDOWS_TIMESTAMP_URL: ${{ vars.WINDOWS_TIMESTAMP_URL || 'http://timestamp.digicert.com' }}
+        shell: pwsh
+        run: |
+          if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_CERT)) {
+            $signtool = Get-Command signtool.exe -ErrorAction SilentlyContinue
+            if (-not $signtool) {
+              Write-Error "[Windows Release] WINDOWS_SIGN_CERT is set but signtool.exe is missing."
+              exit 1
+            }
+            $signArgs = @("sign", "/fd", "SHA256", "/tr", $env:WINDOWS_TIMESTAMP_URL, "/td", "SHA256", "/f", $env:WINDOWS_SIGN_CERT)
+            if (-not [string]::IsNullOrWhiteSpace($env:WINDOWS_SIGN_PASSWORD)) {
+              $signArgs += @("/p", $env:WINDOWS_SIGN_PASSWORD)
+            }
+            foreach ($exe in (Get-ChildItem build/release-bin/*.exe -ErrorAction SilentlyContinue)) {
+              & $signtool.Source @($signArgs + @($exe.FullName))
+              if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            }
+          } else {
+            Write-Host "[Windows Release] WINDOWS_SIGN_CERT secret not set; skipping Authenticode signing."
+          }
+
       - name: Package Windows x86_64 SDK zip
         env:
           SDK_VERSION: ${{ steps.meta.outputs.version }}
@@ -353,6 +397,10 @@ jobs:
           $h2 = (Get-FileHash $zipLatest -Algorithm SHA256).Hash.ToLower()
           "$h1  flint-sdk-$env:SDK_VERSION-windows-x86_64.zip" | Set-Content -Path "$zip.sha256" -Encoding ASCII
           "$h2  flint-sdk-latest-windows-x86_64.zip" | Set-Content -Path "$zipLatest.sha256" -Encoding ASCII
+          Copy-Item tools/install.ps1 dist/install.ps1 -Force
+          $installSmoke = Join-Path $env:RUNNER_TEMP "flint-install-ps1-smoke"
+          pwsh -File tools/install.ps1 -ArchivePath $zip -Sha256Path "$zip.sha256" -InstallDir $installSmoke -NoPathUpdate
+          & (Join-Path $installSmoke "bin\flint.cmd") version
 
       - name: Upload Windows SDK zip artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
