@@ -14,6 +14,7 @@ from std.atomic import Atomic
 from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.math import abs, isfinite, max, min, sqrt, tan
+from std.memory import bitcast
 from flint.sketch.stage_props import StagePropStore
 from flint.app import (
     AppConfig,
@@ -29,23 +30,34 @@ from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.anim.pose import decompose_trs
 from flint.assets.city_gis import (
     Frustum6,
+    I3dmInstance,
+    SUBTREE_SCHEME_OCTREE,
+    SUBTREE_SCHEME_QUADTREE,
+    TILESET_BV_BOX,
     TILESET_REFINE_ADD,
     TILESET_REFINE_REPLACE,
     TileBatchMetadata,
+    TilesetNode,
     TilesetTree,
     ecef_to_enu_pos,
     load_3dtiles_tileset,
+    morton_2d,
+    morton_3d,
+    parse_3dtiles_subtree,
     parse_b3dm_glb_payload,
     parse_b3dm_glb_payload_ex,
     parse_b3dm_glb_payload_with_origin,
     parse_b3dm_glb_payload_with_origin_ex,
+    parse_cmpt_payload,
+    parse_i3dm_payload,
+    resolve_3dtiles_uri,
     select_3dtiles_sse_culled,
     select_3dtiles_sse_report_culled,
     tileset_ecef_transform_to_enu_mat4,
 )
 from flint.assets.glb_native import parse_native_glb
 from flint.assets.jpeg import decode_image_auto
-from flint.assets.json import parse_json
+from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote, json_text
 from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.virtual_mesh_pack import parse_flvm_toc_from_file
@@ -127,6 +139,7 @@ from flint.procedural.terrain_graph import PagedTerrainAtlas, PagedTerrainStream
 from flint.procedural.textures import TexCanvas
 from flint.procedural.weathering import WeatheringAnalysis, WeatheringConfig, analyze_mesh_weathering
 from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
+from flint.render.aaa_pass_staging import AaaDrawInstance
 from flint.render.aaa_renderer import aaa_camera_basis
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_ibl import BakedIblEnvironment, bake_hdr_image_ibl_cubemap_and_sh9
@@ -471,10 +484,14 @@ def _sketch_material_asset(mat: StageMaterial, mut ren: ScalableRenderer) -> Tup
         else:
             upload_failed = True
     var ext_slots = upload_extended_pbr_maps(mat, ren)
-    if ext_slots[0] >= 0 and eff_asset.detail_normal_slot == UInt16(0xFFFF):
-        eff_asset.set_detail_normal_slot(ext_slots[0])
-    if ext_slots[1] >= 0 and eff_asset.subsurface_slot == UInt16(0xFFFF):
-        eff_asset.subsurface_slot = UInt16(min(65534, ext_slots[1]))
+    if ext_slots[0] >= 0:
+        eff_asset.set_bent_normal_slot(ext_slots[0])
+    if ext_slots[1] >= 0:
+        eff_asset.set_aux_slot(ext_slots[1])
+    if ext_slots[2] >= 0:
+        eff_asset.set_height_slot(ext_slots[2])
+    if ext_slots[3] >= 0:
+        eff_asset.set_weather_mask_slot(ext_slots[3])
     return (eff_asset^, upload_failed)
 
 
@@ -665,6 +682,41 @@ struct StageStreamingStats(Copyable, Movable):
         self.last_cut_frame = 0
 
 
+@fieldwise_init
+struct _ResidentTilePickRecord(Copyable, ImplicitlyCopyable, Movable):
+    var entity: Entity
+    var mesh_id: Int
+    var child_meta_idx: Int
+    var fixed_batch_id: Int  # >= 0 for i3dm instances; -1 to look up per-vertex `_BATCHID`
+
+
+struct TileFeaturePickHit(Copyable, Movable):
+    """Result of picking a 3D Tiles 1.1 feature by screen pixel `(x, y)` or world ray."""
+
+    var hit: Bool
+    var tileset_handle: Int
+    var node_id: Int
+    var tile_uri: String
+    var child_index: Int
+    var batch_id: Int
+    var distance_m: Float32
+    var world_pos: Vec3
+    var properties_json: String
+    var entity: Entity
+
+    def __init__(out self):
+        self.hit = False
+        self.tileset_handle = -1
+        self.node_id = -1
+        self.tile_uri = ""
+        self.child_index = 0
+        self.batch_id = -1
+        self.distance_m = Float32(0.0)
+        self.world_pos = Vec3()
+        self.properties_json = "{}"
+        self.entity = NULL_ENTITY
+
+
 struct _ResidentTileGpu(Copyable, Movable):
     var node_id: Int
     var uri: String
@@ -675,6 +727,9 @@ struct _ResidentTileGpu(Copyable, Movable):
     var byte_size: Int
     var last_used_frame: Int
     var metadata: TileBatchMetadata
+    var child_metadata: List[TileBatchMetadata]
+    var pick_records: List[_ResidentTilePickRecord]
+    var i3dm_instance_count: Int
 
     def __init__(out self, node_id: Int = -1, uri: String = "", byte_size: Int = 0, last_used_frame: Int = 0):
         self.node_id = node_id
@@ -686,6 +741,9 @@ struct _ResidentTileGpu(Copyable, Movable):
         self.byte_size = byte_size
         self.last_used_frame = last_used_frame
         self.metadata = TileBatchMetadata()
+        self.child_metadata = List[TileBatchMetadata]()
+        self.pick_records = List[_ResidentTilePickRecord]()
+        self.i3dm_instance_count = 0
 
 
 struct _TilesetStreamEntry(Copyable, Movable):
@@ -806,16 +864,56 @@ struct _PagedTerrainStreamEntry(Movable):
         self.dirty = True
 
 
-@fieldwise_init
-struct _EcologyImpostorDraw(Copyable, ImplicitlyCopyable, Movable):
-    """Per-frame VisBuffer64 impostor batch queued into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`."""
+struct _EcologyImpostorDraw(Copyable, Movable):
+    """Per-frame VisBuffer64 impostor batch queued into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`
+    with live `frame_instances` transforms and ordered `(albedo_slot, normal_slot, depth_slot)` bindings."""
 
-    var first_instance_id: Int
-    var instance_count: Int
+    var mesh_id: Int
+    var material_id: Int
     var grid_n: Int
     var radius: Float32
-    var depth_cov_slot: Int
+    var albedo_slot: Int
+    var normal_slot: Int
+    var depth_slot: Int
     var meshlet_id_base: Int
+    var transforms: List[Mat4]
+    var scales: List[Float32]
+
+    def __init__(
+        out self,
+        mesh_id: Int,
+        material_id: Int,
+        grid_n: Int,
+        radius: Float32,
+        albedo_slot: Int,
+        normal_slot: Int,
+        depth_slot: Int,
+        meshlet_id_base: Int,
+        var transforms: List[Mat4],
+        var scales: List[Float32],
+    ):
+        self.mesh_id = mesh_id
+        self.material_id = material_id
+        self.grid_n = grid_n
+        self.radius = radius
+        self.albedo_slot = albedo_slot
+        self.normal_slot = normal_slot
+        self.depth_slot = depth_slot
+        self.meshlet_id_base = meshlet_id_base
+        self.transforms = transforms^
+        self.scales = scales^
+
+    def __init__(out self, *, copy: Self):
+        self.mesh_id = copy.mesh_id
+        self.material_id = copy.material_id
+        self.grid_n = copy.grid_n
+        self.radius = copy.radius
+        self.albedo_slot = copy.albedo_slot
+        self.normal_slot = copy.normal_slot
+        self.depth_slot = copy.depth_slot
+        self.meshlet_id_base = copy.meshlet_id_base
+        self.transforms = copy.transforms.copy()
+        self.scales = copy.scales.copy()
 
 
 struct _EcologyStreamEntry(Movable):
@@ -1394,6 +1492,441 @@ def _tile_root_local_transform(ts: _TilesetStreamEntry, nid: Int, applied_rtc: B
     return LocalTransform(trs[0], trs[1], trs[2])
 
 
+def _t3d_replace_str(s: String, needle: String, repl: String) -> String:
+    var nlen = needle.byte_length()
+    var slen = s.byte_length()
+    if nlen == 0 or slen == 0:
+        return s
+    var out = String("")
+    var cur = 0
+    while cur < slen:
+        var pos = s.find(needle, cur)
+        if pos < 0:
+            out += String(s[byte=cur:slen])
+            break
+        out += String(s[byte=cur:pos])
+        out += repl
+        cur = pos + nlen
+    return out^
+
+
+def _t3d_expand_uri_template(tmpl: String, level: Int, x: Int, y: Int, z: Int) -> String:
+    var u = _t3d_replace_str(tmpl, "{level}", String(level))
+    u = _t3d_replace_str(u, "{x}", String(x))
+    u = _t3d_replace_str(u, "{y}", String(y))
+    u = _t3d_replace_str(u, "{z}", String(z))
+    return u^
+
+
+def _t3d_read_u32_le(data: List[UInt8], off: Int) -> Int:
+    if off < 0 or off + 4 > len(data):
+        return 0
+    return (
+        Int(data[off])
+        | (Int(data[off + 1]) << 8)
+        | (Int(data[off + 2]) << 16)
+        | (Int(data[off + 3]) << 24)
+    )
+
+
+def _t3d_read_f32_le(data: List[UInt8], off: Int) -> Float32:
+    if off < 0 or off + 4 > len(data):
+        return Float32(0.0)
+    var u = (
+        UInt32(data[off])
+        | (UInt32(data[off + 1]) << UInt32(8))
+        | (UInt32(data[off + 2]) << UInt32(16))
+        | (UInt32(data[off + 3]) << UInt32(24))
+    )
+    return bitcast[DType.float32](u)
+
+
+def _t3d_quat_from_up_right(up_raw: Vec3, right_raw: Vec3) -> Quat:
+    var u = up_raw.normalized()
+    var r = right_raw.normalized()
+    if u.length_squared() < Float32(1e-6) or r.length_squared() < Float32(1e-6):
+        return Quat.identity()
+    var f = r.cross(u).normalized()
+    if f.length_squared() < Float32(1e-6):
+        return Quat.identity()
+    r = u.cross(f).normalized()
+    # Rotation matrix columns = (r, u, f)
+    var m00 = r.x; var m01 = u.x; var m02 = f.x
+    var m10 = r.y; var m11 = u.y; var m12 = f.y
+    var m20 = r.z; var m21 = u.z; var m22 = f.z
+    var tr = m00 + m11 + m22
+    var qx: Float32; var qy: Float32; var qz: Float32; var qw: Float32
+    if tr > Float32(0.0):
+        var s = sqrt(tr + Float32(1.0)) * Float32(2.0)
+        qw = Float32(0.25) * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        var s = sqrt(max(Float32(1e-8), Float32(1.0) + m00 - m11 - m22)) * Float32(2.0)
+        qw = (m21 - m12) / s
+        qx = Float32(0.25) * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        var s = sqrt(max(Float32(1e-8), Float32(1.0) + m11 - m00 - m22)) * Float32(2.0)
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = Float32(0.25) * s
+        qz = (m12 + m21) / s
+    else:
+        var s = sqrt(max(Float32(1e-8), Float32(1.0) + m22 - m00 - m11)) * Float32(2.0)
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = Float32(0.25) * s
+    var inv_l = Float32(1.0) / max(Float32(1e-8), sqrt(qx * qx + qy * qy + qz * qz + qw * qw))
+    return Quat(qx * inv_l, qy * inv_l, qz * inv_l, qw * inv_l)
+
+
+def _i3dm_extract_orientations(data: List[UInt8], inst_count: Int) -> List[Quat]:
+    """Parses optional `NORMAL_UP` + `NORMAL_RIGHT` per-instance orientations from an `.i3dm` Feature Table."""
+    var rots = List[Quat](length=max(0, inst_count), fill=Quat.identity())
+    if inst_count <= 0 or len(data) < 32:
+        return rots^
+    if not (data[0] == 105 and data[1] == 51 and data[2] == 100 and data[3] == 109):  # "i3dm"
+        return rots^
+    var ft_json_len = _t3d_read_u32_le(data, 12)
+    var ft_bin_len = _t3d_read_u32_le(data, 16)
+    if ft_json_len <= 0 or 32 + ft_json_len > len(data):
+        return rots^
+    var ft_json = List[UInt8](capacity=ft_json_len)
+    for i in range(ft_json_len):
+        ft_json.append(data[32 + i])
+    var doc = parse_json(ft_json)
+    if not doc.valid:
+        return rots^
+    var bin_start = 32 + ft_json_len
+    var up_n = doc.object_get(doc.root, "NORMAL_UP")
+    var rt_n = doc.object_get(doc.root, "NORMAL_RIGHT")
+    if up_n < 0 or rt_n < 0:
+        return rots^
+    var up_bo = doc.integer(doc.object_get(up_n, "byteOffset"), -1)
+    var rt_bo = doc.integer(doc.object_get(rt_n, "byteOffset"), -1)
+    if up_bo >= 0 and rt_bo >= 0:
+        for i in range(inst_count):
+            var uo = bin_start + up_bo + i * 12
+            var ro = bin_start + rt_bo + i * 12
+            if uo + 12 <= bin_start + ft_bin_len and ro + 12 <= bin_start + ft_bin_len and uo + 12 <= len(data) and ro + 12 <= len(data):
+                var u = Vec3(_t3d_read_f32_le(data, uo), _t3d_read_f32_le(data, uo + 4), _t3d_read_f32_le(data, uo + 8))
+                var r = Vec3(_t3d_read_f32_le(data, ro), _t3d_read_f32_le(data, ro + 4), _t3d_read_f32_le(data, ro + 8))
+                rots[i] = _t3d_quat_from_up_right(u, r)
+    return rots^
+
+
+def _t3d_set_node_aabb(mut nd: TilesetNode, bmin: Vec3, bmax: Vec3):
+    nd.enu_aabb_min = bmin
+    nd.enu_aabb_max = bmax
+    var c = (bmin + bmax) * Float32(0.5)
+    var he = (bmax - bmin) * Float32(0.5)
+    nd.enu_center = c
+    nd.enu_radius = max(Float32(0.05), he.length())
+    nd.enu_obb_hx = Vec3(he.x, Float32(0.0), Float32(0.0))
+    nd.enu_obb_hy = Vec3(Float32(0.0), he.y, Float32(0.0))
+    nd.enu_obb_hz = Vec3(Float32(0.0), Float32(0.0), he.z)
+    nd.bv_kind = TILESET_BV_BOX
+    nd.bounds_valid = True
+
+
+def _t3d_expand_subtree_recursive(
+    mut tree: TilesetTree,
+    parent_nid: Int,
+    base_dir: String,
+    subtree_tmpl: String,
+    content_tmpl: String,
+    scheme: Int,
+    subtree_levels: Int,
+    avail_levels: Int,
+    root_level: Int,
+    root_x: Int,
+    root_y: Int,
+    root_z: Int,
+    root_min: Vec3,
+    root_max: Vec3,
+    root_err: Float64,
+    depth_guard: Int,
+):
+    if depth_guard > 8 or root_level >= avail_levels:
+        return
+    var sub_rel = _t3d_expand_uri_template(subtree_tmpl, root_level, root_x, root_y, root_z)
+    var sub_uri = resolve_3dtiles_uri(base_dir, sub_rel)
+    var sub_bytes = read_bytes(sub_uri)
+    if len(sub_bytes) == 0:
+        return
+    var sub = parse_3dtiles_subtree(sub_bytes, scheme, subtree_levels)
+    if not sub.valid:
+        return
+
+    var span = root_max - root_min
+    var lvl_limit = min(subtree_levels, max(1, avail_levels - root_level))
+    for lvl in range(lvl_limit):
+        var dim = 1 << lvl
+        var g_lvl = root_level + lvl
+        var inv_d = Float32(1.0) / Float32(dim)
+        var bx = root_x << lvl
+        var by = root_y << lvl
+        var bz = root_z << lvl
+        var err_lvl = root_err / Float64(1 << lvl)
+        if scheme == SUBTREE_SCHEME_OCTREE:
+            for z in range(dim):
+                for y in range(dim):
+                    for x in range(dim):
+                        var m = morton_3d(x, y, z)
+                        if sub.is_content_available(lvl, m):
+                            var rel_u = _t3d_expand_uri_template(content_tmpl, g_lvl, bx + x, by + y, bz + z)
+                            var res_u = resolve_3dtiles_uri(base_dir, rel_u)
+                            var cid = len(tree.nodes)
+                            var cn = TilesetNode(cid, parent_nid, tree.nodes[parent_nid].depth + 1 + lvl)
+                            cn.refine = TILESET_REFINE_ADD
+                            cn.has_explicit_refine = True
+                            cn.geometric_error = err_lvl
+                            cn.raw_uri = rel_u
+                            cn.resolved_uri = res_u
+                            cn.has_content = True
+                            var cmin = Vec3(
+                                root_min.x + span.x * (Float32(x) * inv_d),
+                                root_min.y + span.y * (Float32(y) * inv_d),
+                                root_min.z + span.z * (Float32(z) * inv_d),
+                            )
+                            var cmax = Vec3(
+                                root_min.x + span.x * (Float32(x + 1) * inv_d),
+                                root_min.y + span.y * (Float32(y + 1) * inv_d),
+                                root_min.z + span.z * (Float32(z + 1) * inv_d),
+                            )
+                            _t3d_set_node_aabb(cn, cmin, cmax)
+                            tree.nodes.append(cn^)
+                            tree.nodes[parent_nid].children.append(cid)
+        else:
+            for y in range(dim):
+                for x in range(dim):
+                    var m = morton_2d(x, y)
+                    if sub.is_content_available(lvl, m):
+                        var rel_u = _t3d_expand_uri_template(content_tmpl, g_lvl, bx + x, by + y, bz)
+                        var res_u = resolve_3dtiles_uri(base_dir, rel_u)
+                        var cid = len(tree.nodes)
+                        var cn = TilesetNode(cid, parent_nid, tree.nodes[parent_nid].depth + 1 + lvl)
+                        cn.refine = TILESET_REFINE_ADD
+                        cn.has_explicit_refine = True
+                        cn.geometric_error = err_lvl
+                        cn.raw_uri = rel_u
+                        cn.resolved_uri = res_u
+                        cn.has_content = True
+                        var cmin = Vec3(
+                            root_min.x + span.x * (Float32(x) * inv_d),
+                            root_min.y,
+                            root_min.z + span.z * (Float32(y) * inv_d),
+                        )
+                        var cmax = Vec3(
+                            root_min.x + span.x * (Float32(x + 1) * inv_d),
+                            root_max.y,
+                            root_min.z + span.z * (Float32(y + 1) * inv_d),
+                        )
+                        _t3d_set_node_aabb(cn, cmin, cmax)
+                        tree.nodes.append(cn^)
+                        tree.nodes[parent_nid].children.append(cid)
+
+    # Recursively expand available child subtrees at `root_level + subtree_levels`
+    var next_level = root_level + subtree_levels
+    if next_level < avail_levels and len(sub.child_subtree_availability) > 0:
+        var cdim = 1 << subtree_levels
+        var inv_cd = Float32(1.0) / Float32(cdim)
+        var nbx = root_x << subtree_levels
+        var nby = root_y << subtree_levels
+        var nbz = root_z << subtree_levels
+        var next_err = root_err / Float64(cdim)
+        if scheme == SUBTREE_SCHEME_OCTREE:
+            for z in range(cdim):
+                for y in range(cdim):
+                    for x in range(cdim):
+                        var cm = morton_3d(x, y, z)
+                        if cm >= 0 and cm < len(sub.child_subtree_availability) and sub.child_subtree_availability[cm]:
+                            var cmin = Vec3(
+                                root_min.x + span.x * (Float32(x) * inv_cd),
+                                root_min.y + span.y * (Float32(y) * inv_cd),
+                                root_min.z + span.z * (Float32(z) * inv_cd),
+                            )
+                            var cmax = Vec3(
+                                root_min.x + span.x * (Float32(x + 1) * inv_cd),
+                                root_min.y + span.y * (Float32(y + 1) * inv_cd),
+                                root_min.z + span.z * (Float32(z + 1) * inv_cd),
+                            )
+                            _t3d_expand_subtree_recursive(
+                                tree, parent_nid, base_dir, subtree_tmpl, content_tmpl, scheme,
+                                subtree_levels, avail_levels, next_level, nbx + x, nby + y, nbz + z,
+                                cmin, cmax, next_err, depth_guard + 1,
+                            )
+        else:
+            for y in range(cdim):
+                for x in range(cdim):
+                    var cm = morton_2d(x, y)
+                    if cm >= 0 and cm < len(sub.child_subtree_availability) and sub.child_subtree_availability[cm]:
+                        var cmin = Vec3(
+                            root_min.x + span.x * (Float32(x) * inv_cd),
+                            root_min.y,
+                            root_min.z + span.z * (Float32(y) * inv_cd),
+                        )
+                        var cmax = Vec3(
+                            root_min.x + span.x * (Float32(x + 1) * inv_cd),
+                            root_max.y,
+                            root_min.z + span.z * (Float32(y + 1) * inv_cd),
+                        )
+                        _t3d_expand_subtree_recursive(
+                            tree, parent_nid, base_dir, subtree_tmpl, content_tmpl, scheme,
+                            subtree_levels, avail_levels, next_level, nbx + x, nby + y, nbz,
+                            cmin, cmax, next_err, depth_guard + 1,
+                        )
+
+
+def _t3d_walk_json_for_v11(
+    doc: JsonDocument,
+    jnode: Int,
+    nid: Int,
+    base_dir: String,
+    mut tree: TilesetTree,
+):
+    if jnode < 0 or nid < 0 or nid >= len(tree.nodes):
+        return
+
+    # 1. OGC 3D Tiles 1.1 `contents[]` array support
+    var contents_arr = doc.object_get(jnode, "contents")
+    var content_uris = List[String]()
+    if contents_arr >= 0:
+        for ci in range(doc.array_size(contents_arr)):
+            var co = doc.at(contents_arr, ci)
+            var u = doc.text(doc.object_get(co, "uri"), "")
+            if u.byte_length() == 0:
+                u = doc.text(doc.object_get(co, "url"), "")
+            if u.byte_length() > 0:
+                content_uris.append(u^)
+    if len(content_uris) == 0:
+        var c_obj = doc.object_get(jnode, "content")
+        if c_obj >= 0:
+            var u = doc.text(doc.object_get(c_obj, "uri"), "")
+            if u.byte_length() == 0:
+                u = doc.text(doc.object_get(c_obj, "url"), "")
+            if u.byte_length() > 0:
+                content_uris.append(u^)
+
+    # 2. OGC 3D Tiles 1.1 `implicitTiling` (`.subtree` binary/JSON availability + quadtree/octree URI expansion)
+    var imp_obj = doc.object_get(jnode, "implicitTiling")
+    if imp_obj >= 0 and len(content_uris) > 0:
+        var scheme_str = doc.text(doc.object_get(imp_obj, "subdivisionScheme"), "QUADTREE")
+        var scheme = SUBTREE_SCHEME_OCTREE if scheme_str == "OCTREE" else SUBTREE_SCHEME_QUADTREE
+        var sub_levels = max(1, doc.integer(doc.object_get(imp_obj, "subtreeLevels"), 2))
+        var avail_levels = max(sub_levels, doc.integer(doc.object_get(imp_obj, "availableLevels"), sub_levels))
+        var sub_obj = doc.object_get(imp_obj, "subtrees")
+        var sub_tmpl = doc.text(doc.object_get(sub_obj, "uri"), "") if sub_obj >= 0 else ""
+        if sub_tmpl.byte_length() > 0:
+            # Clear template placeholder URI on container node so SSE descends into real expanded child tiles
+            if tree.nodes[nid].raw_uri.find("{") >= 0:
+                tree.nodes[nid].has_content = False
+                tree.nodes[nid].resolved_uri = ""
+                tree.nodes[nid].refine = TILESET_REFINE_ADD
+            var bmin = tree.nodes[nid].enu_aabb_min if tree.nodes[nid].bounds_valid else Vec3(-50.0, 0.0, -50.0)
+            var bmax = tree.nodes[nid].enu_aabb_max if tree.nodes[nid].bounds_valid else Vec3(50.0, 50.0, 50.0)
+            var gerr = max(1.0, tree.nodes[nid].geometric_error)
+            for ci in range(len(content_uris)):
+                _t3d_expand_subtree_recursive(
+                    tree, nid, base_dir, sub_tmpl, content_uris[ci], scheme,
+                    sub_levels, avail_levels, 0, 0, 0, 0, bmin, bmax, gerr, 0,
+                )
+    elif len(content_uris) > 0 and contents_arr >= 0:
+        # Explicit multi-content `contents[]` array: attach index 0 to node (if empty) & remaining as additive children
+        var start_ci = 0
+        if not tree.nodes[nid].has_content:
+            tree.nodes[nid].raw_uri = content_uris[0]
+            tree.nodes[nid].resolved_uri = resolve_3dtiles_uri(base_dir, content_uris[0])
+            tree.nodes[nid].has_content = True
+            start_ci = 1
+        var bmin = tree.nodes[nid].enu_aabb_min
+        var bmax = tree.nodes[nid].enu_aabb_max
+        var bvalid = tree.nodes[nid].bounds_valid
+        var gerr = tree.nodes[nid].geometric_error
+        var ndepth = tree.nodes[nid].depth
+        var tf_copy = tree.nodes[nid].transform_f64.copy()
+        for ci in range(start_ci, len(content_uris)):
+            var rel_u = content_uris[ci]
+            var res_u = resolve_3dtiles_uri(base_dir, rel_u)
+            if res_u == tree.nodes[nid].resolved_uri:
+                continue
+            var cid = len(tree.nodes)
+            var cn = TilesetNode(cid, nid, ndepth + 1)
+            cn.refine = TILESET_REFINE_ADD
+            cn.has_explicit_refine = True
+            cn.geometric_error = max(0.0, gerr * 0.5)
+            cn.raw_uri = rel_u
+            cn.resolved_uri = res_u
+            cn.has_content = True
+            cn.transform_f64 = tf_copy.copy()
+            if bvalid:
+                _t3d_set_node_aabb(cn, bmin, bmax)
+            tree.nodes.append(cn^)
+            tree.nodes[nid].children.append(cid)
+
+    # Walk matching explicit JSON children in lockstep with parsed `tree.nodes[nid].children`
+    var ch_arr = doc.object_get(jnode, "children")
+    if ch_arr >= 0:
+        var n_jch = doc.array_size(ch_arr)
+        var orig_children = tree.nodes[nid].children.copy()
+        var n_walk = min(n_jch, len(orig_children))
+        for ci in range(n_walk):
+            _t3d_walk_json_for_v11(doc, doc.at(ch_arr, ci), orig_children[ci], base_dir, tree)
+
+
+def _expand_3dtiles_1_1_features(tileset_path: String, mut tree: TilesetTree):
+    """Expands OGC 3D Tiles 1.1 `implicitTiling` (`.subtree`) and `contents[]` arrays into `tree`."""
+    if not tree.valid or tree.root < 0 or len(tree.nodes) == 0:
+        return
+    var raw = read_bytes(tileset_path)
+    if len(raw) == 0:
+        return
+    var doc = parse_json(raw)
+    if not doc.valid:
+        return
+    var root_j = doc.object_get(doc.root, "root")
+    if root_j < 0:
+        return
+    var base_dir = parent_directory(tileset_path)
+    _t3d_walk_json_for_v11(doc, root_j, tree.root, base_dir, tree)
+
+
+def _ray_tri_intersect_stage(
+    ro: Vec3, rd: Vec3, v0: Vec3, v1: Vec3, v2: Vec3
+) -> Tuple[Bool, Float32]:
+    var e1 = v1 - v0
+    var e2 = v2 - v0
+    var h = rd.cross(e2)
+    var a = e1.dot(h)
+    if abs(a) < Float32(1e-7):
+        return (False, Float32(0.0))
+    var f = Float32(1.0) / a
+    var s = ro - v0
+    var u = f * s.dot(h)
+    if u < Float32(0.0) or u > Float32(1.0):
+        return (False, Float32(0.0))
+    var q = s.cross(e1)
+    var v = f * rd.dot(q)
+    if v < Float32(0.0) or u + v > Float32(1.0):
+        return (False, Float32(0.0))
+    var t = f * e2.dot(q)
+    if t <= Float32(1e-4):
+        return (False, Float32(0.0))
+    return (True, t)
+
+
+def _transform_point_m4(m: Mat4, p: Vec3) -> Vec3:
+    return Vec3(
+        m.values[0] * p.x + m.values[4] * p.y + m.values[8] * p.z + m.values[12],
+        m.values[1] * p.x + m.values[5] * p.y + m.values[9] * p.z + m.values[13],
+        m.values[2] * p.x + m.values[6] * p.y + m.values[10] * p.z + m.values[14],
+    )
+
+
 def _commit_decoded_tile_to_gpu(
     mut ts: _TilesetStreamEntry,
     decoded: DecodedTilePayload,
@@ -1402,24 +1935,177 @@ def _commit_decoded_tile_to_gpu(
     mut renderer: ScalableRenderer,
 ) -> Bool:
     """Commits an already-decoded `DecodedTilePayload` onto the main-thread GPU renderer & ECS world,
-    retaining its `_BATCHID` / `EXT_structural_metadata` table on `_ResidentTileGpu`."""
+    propagating `.i3dm` per-instance transforms into live ECS instanced entities and retaining ALL
+    `.cmpt` child `TileBatchMetadata` tables & `_BATCHID` pick records."""
     var nid = decoded.node_id
-    if not decoded.ok or nid < 0 or nid >= len(ts.tree.nodes) or len(decoded.model.meshes) == 0:
+    if not decoded.ok or nid < 0 or nid >= len(ts.tree.nodes):
         return False
     if nid < len(ts.resident_mask) and ts.resident_mask[nid]:
         return True
-    var mdl = decoded.model.copy()
-    var applied_rtc = decoded.applied_rtc
     var uri = decoded.uri
+    var applied_rtc = decoded.applied_rtc
 
+    # Detect `.i3dm` or `.cmpt` payloads so we propagate full per-instance transforms & ALL child batch tables
+    var raw_bytes = List[UInt8]()
+    var has_raw = False
+    if uri.byte_length() > 0:
+        raw_bytes = read_bytes(uri)
+        has_raw = len(raw_bytes) >= 16
+
+    var is_i3dm = (
+        has_raw
+        and raw_bytes[0] == 105
+        and raw_bytes[1] == 51
+        and raw_bytes[2] == 100
+        and raw_bytes[3] == 109
+    )
+    var is_cmpt = (
+        has_raw
+        and raw_bytes[0] == 99
+        and raw_bytes[1] == 109
+        and raw_bytes[2] == 112
+        and raw_bytes[3] == 116
+    )
+
+    var tile = _ResidentTileGpu(nid, uri, decoded.byte_size, cut_frame)
+    var root_lt = _tile_root_local_transform(ts, nid, applied_rtc)
+    var root_ent = world.spawn()
+    var root_gt = GlobalTransform.from_local(root_lt)
+    _ = world.insert[LocalTransform](root_ent, root_lt)
+    _ = world.insert[GlobalTransform](root_ent, root_gt.copy())
+    tile.entity_handles.append(root_ent)
+
+    if is_i3dm:
+        var parsed_i = parse_i3dm_payload(raw_bytes, uri)
+        if not parsed_i[0] or len(parsed_i[1].meshes) == 0:
+            _ = despawn_recursive(world, root_ent)
+            return False
+        ref proto_mdl = parsed_i[1]
+        ref insts = parsed_i[2]
+        var rots = _i3dm_extract_orientations(raw_bytes, len(insts))
+        var uploaded = renderer.upload_native_model(proto_mdl, build_lods=True)
+        if len(uploaded.mesh_entries) == 0:
+            for mi in range(len(uploaded.material_ids)):
+                _ = renderer.remove_material(uploaded.material_ids[mi])
+            _ = despawn_recursive(world, root_ent)
+            return False
+        tile.metadata = parsed_i[3].copy()
+        tile.child_metadata.append(parsed_i[3].copy())
+        tile.i3dm_instance_count = len(insts)
+        for i in range(len(uploaded.mesh_entries)):
+            if uploaded.mesh_entries[i].mesh_id >= 0:
+                _collect_unique_id(tile.mesh_ids, uploaded.mesh_entries[i].mesh_id)
+        for i in range(len(uploaded.albedo_bindless_slots)):
+            _collect_unique_slot(tile.bindless_slots, uploaded.albedo_bindless_slots[i])
+        for i in range(len(uploaded.normal_bindless_slots)):
+            _collect_unique_slot(tile.bindless_slots, uploaded.normal_bindless_slots[i])
+        for i in range(len(uploaded.orm_bindless_slots)):
+            _collect_unique_slot(tile.bindless_slots, uploaded.orm_bindless_slots[i])
+        for i in range(len(uploaded.emissive_bindless_slots)):
+            _collect_unique_slot(tile.bindless_slots, uploaded.emissive_bindless_slots[i])
+        for i in range(len(uploaded.material_ids)):
+            var mid = uploaded.material_ids[i]
+            _collect_unique_id(tile.material_ids, mid)
+        var n_spawn = max(1, len(insts))
+        for ii in range(n_spawn):
+            var pos = insts[ii].position if ii < len(insts) else Vec3()
+            var sc = insts[ii].scale if ii < len(insts) else Vec3(1.0, 1.0, 1.0)
+            var rot = rots[ii] if ii < len(rots) else Quat.identity()
+            var bid = insts[ii].batch_id if ii < len(insts) else ii
+            var ilt = LocalTransform(pos, rot, sc)
+            var igt = root_gt.compose_child(ilt)
+            for mi in range(len(uploaded.mesh_entries)):
+                var mesh_id = uploaded.mesh_entries[mi].mesh_id
+                var mat_id = uploaded.material_ids[mi] if mi < len(uploaded.material_ids) else 0
+                if mesh_id < 0:
+                    continue
+                var ie = world.spawn()
+                _ = world.insert[LocalTransform](ie, ilt)
+                _ = world.insert[GlobalTransform](ie, igt.copy())
+                _ = set_parent(world, ie, root_ent)
+                _ = world.insert[MeshRendererComponent](
+                    ie, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=True, visible=True)
+                )
+                tile.entity_handles.append(ie)
+                tile.pick_records.append(_ResidentTilePickRecord(ie, mesh_id, 0, bid))
+        ts.resident_mask[nid] = True
+        ts.bytes_resident += tile.byte_size
+        ts.total_loads += 1
+        ts.resident_tiles.append(tile^)
+        return True
+
+    if is_cmpt:
+        var parsed_c = parse_cmpt_payload(raw_bytes, uri)
+        if not parsed_c[0] or len(parsed_c[1]) == 0:
+            _ = despawn_recursive(world, root_ent)
+            return False
+        ref child_mdls = parsed_c[1]
+        ref child_metas = parsed_c[2]
+        for ci in range(len(child_metas)):
+            tile.child_metadata.append(child_metas[ci].copy())
+        if len(child_metas) > 0:
+            tile.metadata = child_metas[0].copy()
+        var any_uploaded = False
+        for ci in range(len(child_mdls)):
+            ref cmdl = child_mdls[ci]
+            if len(cmdl.meshes) == 0:
+                continue
+            var uploaded = renderer.upload_native_model(cmdl, build_lods=True)
+            if len(uploaded.mesh_entries) == 0:
+                for mi in range(len(uploaded.material_ids)):
+                    _ = renderer.remove_material(uploaded.material_ids[mi])
+                continue
+            any_uploaded = True
+            for i in range(len(uploaded.mesh_entries)):
+                if uploaded.mesh_entries[i].mesh_id >= 0:
+                    _collect_unique_id(tile.mesh_ids, uploaded.mesh_entries[i].mesh_id)
+            for i in range(len(uploaded.albedo_bindless_slots)):
+                _collect_unique_slot(tile.bindless_slots, uploaded.albedo_bindless_slots[i])
+            for i in range(len(uploaded.normal_bindless_slots)):
+                _collect_unique_slot(tile.bindless_slots, uploaded.normal_bindless_slots[i])
+            for i in range(len(uploaded.orm_bindless_slots)):
+                _collect_unique_slot(tile.bindless_slots, uploaded.orm_bindless_slots[i])
+            for i in range(len(uploaded.emissive_bindless_slots)):
+                _collect_unique_slot(tile.bindless_slots, uploaded.emissive_bindless_slots[i])
+            for i in range(len(uploaded.material_ids)):
+                _collect_unique_id(tile.material_ids, uploaded.material_ids[i])
+            var meta_idx = ci if ci < len(tile.child_metadata) else 0
+            for mi in range(len(uploaded.mesh_entries)):
+                var mesh_id = uploaded.mesh_entries[mi].mesh_id
+                var mat_id = uploaded.material_ids[mi] if mi < len(uploaded.material_ids) else 0
+                if mesh_id < 0:
+                    continue
+                var pe = world.spawn()
+                _ = world.insert[LocalTransform](pe, LocalTransform())
+                _ = world.insert[GlobalTransform](pe, root_gt.copy())
+                _ = set_parent(world, pe, root_ent)
+                _ = world.insert[MeshRendererComponent](
+                    pe, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=True, visible=True)
+                )
+                tile.entity_handles.append(pe)
+                tile.pick_records.append(_ResidentTilePickRecord(pe, mesh_id, meta_idx, -1))
+        if not any_uploaded:
+            _ = despawn_recursive(world, root_ent)
+            return False
+        ts.resident_mask[nid] = True
+        ts.bytes_resident += tile.byte_size
+        ts.total_loads += 1
+        ts.resident_tiles.append(tile^)
+        return True
+
+    if len(decoded.model.meshes) == 0:
+        _ = despawn_recursive(world, root_ent)
+        return False
+    var mdl = decoded.model.copy()
     var uploaded = renderer.upload_native_model(mdl, build_lods=True)
     if len(uploaded.mesh_entries) == 0:
         for mi in range(len(uploaded.material_ids)):
             _ = renderer.remove_material(uploaded.material_ids[mi])
+        _ = despawn_recursive(world, root_ent)
         return False
 
-    var tile = _ResidentTileGpu(nid, uri, decoded.byte_size, cut_frame)
     tile.metadata = decoded.metadata.copy()
+    tile.child_metadata.append(decoded.metadata.copy())
     for i in range(len(uploaded.mesh_entries)):
         if uploaded.mesh_entries[i].mesh_id >= 0:
             _collect_unique_id(tile.mesh_ids, uploaded.mesh_entries[i].mesh_id)
@@ -1441,27 +2127,26 @@ def _commit_decoded_tile_to_gpu(
             _collect_unique_slot(tile.bindless_slots, Int(ma.orm_slot))
             _collect_unique_slot(tile.bindless_slots, Int(ma.emissive_slot))
 
-    var root_lt = _tile_root_local_transform(ts, nid, applied_rtc)
-    var root_ent = world.spawn()
-    _ = world.insert[LocalTransform](root_ent, root_lt)
-    _ = world.insert[GlobalTransform](root_ent, GlobalTransform.from_local(root_lt))
-    tile.entity_handles.append(root_ent)
-
     if len(mdl.nodes) > 0 and len(mdl.topo_order) > 0:
         var node_ents = List[Entity](length=len(mdl.nodes), fill=NULL_ENTITY)
+        var node_gts = List[GlobalTransform](length=len(mdl.nodes), fill=root_gt.copy())
         for ti in range(len(mdl.topo_order)):
             var ni = mdl.topo_order[ti]
             ref mnode = mdl.nodes[ni]
             var p_idx = mdl.parents[ni] if ni < len(mdl.parents) else -1
             var p_ent = root_ent
+            var p_gt = root_gt.copy()
             if p_idx >= 0 and p_idx < len(node_ents) and not node_ents[p_idx].is_null():
                 p_ent = node_ents[p_idx]
+                p_gt = node_gts[p_idx].copy()
             var nlt = node_transform(mnode)
+            var ngt = p_gt.compose_child(nlt)
             var ne = world.spawn()
             _ = world.insert[LocalTransform](ne, nlt)
-            _ = world.insert[GlobalTransform](ne, GlobalTransform.from_local(nlt))
+            _ = world.insert[GlobalTransform](ne, ngt.copy())
             _ = set_parent(world, ne, p_ent)
             node_ents[ni] = ne
+            node_gts[ni] = ngt.copy()
             tile.entity_handles.append(ne)
             for p in range(len(mnode.mesh_indices)):
                 var mi = mnode.mesh_indices[p]
@@ -1475,12 +2160,13 @@ def _commit_decoded_tile_to_gpu(
                 if p > 0:
                     prim_ent = world.spawn()
                     _ = world.insert[LocalTransform](prim_ent, LocalTransform())
-                    _ = world.insert[GlobalTransform](prim_ent, GlobalTransform.from_local(LocalTransform()))
+                    _ = world.insert[GlobalTransform](prim_ent, ngt.copy())
                     _ = set_parent(world, prim_ent, ne)
                     tile.entity_handles.append(prim_ent)
                 _ = world.insert[MeshRendererComponent](
                     prim_ent, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=True, visible=True)
                 )
+                tile.pick_records.append(_ResidentTilePickRecord(prim_ent, mesh_id, 0, -1))
     else:
         for mi in range(len(uploaded.mesh_entries)):
             var mesh_id = uploaded.mesh_entries[mi].mesh_id
@@ -1489,12 +2175,13 @@ def _commit_decoded_tile_to_gpu(
                 continue
             var pe = world.spawn()
             _ = world.insert[LocalTransform](pe, LocalTransform())
-            _ = world.insert[GlobalTransform](pe, GlobalTransform.from_local(LocalTransform()))
+            _ = world.insert[GlobalTransform](pe, root_gt.copy())
             _ = set_parent(world, pe, root_ent)
             _ = world.insert[MeshRendererComponent](
                 pe, MeshRendererComponent(mesh_id=mesh_id, material_id=mat_id, cast_shadows=True, visible=True)
             )
             tile.entity_handles.append(pe)
+            tile.pick_records.append(_ResidentTilePickRecord(pe, mesh_id, 0, -1))
 
     ts.resident_mask[nid] = True
     ts.bytes_resident += tile.byte_size
@@ -1996,11 +2683,7 @@ def _update_paged_terrain_stream(
             )
         else:
             ref rt = pt.active_tiles[found_idx]
-            var lod_or_morph_changed = (
-                rt.lod_level != se.lod_level
-                or abs(rt.morph_factor - se.morph_factor) > Float32(0.02)
-            )
-            if lod_or_morph_changed and se.mesh.vertex_count() >= 3 and se.mesh.triangle_count() > 0:
+            if rt.lod_level != se.lod_level and se.mesh.vertex_count() >= 3 and se.mesh.triangle_count() > 0:
                 var new_mid = renderer.register_mesh(se.mesh.copy(), max(0, pt.mat_id), build_lods=False)
                 if new_mid >= 0 and world.is_alive(rt.entity):
                     var old_mid = rt.mesh_id
@@ -2012,6 +2695,9 @@ def _update_paged_terrain_stream(
                     rt.mesh_id = new_mid
                     rt.lod_level = se.lod_level
                     rt.morph_factor = se.morph_factor
+            elif abs(rt.morph_factor - se.morph_factor) > Float32(0.005):
+                # Morph-only delta is driven by GPU ShaderIR vertex-WPO uniform; zero mesh re-upload!
+                rt.morph_factor = se.morph_factor
             if se.has_collider and not rt.has_collider:
                 rt.phys_body_slot = phys.add_heightfield(se.collider)
                 rt.has_collider = True
@@ -2196,7 +2882,9 @@ def _update_ecology_stream(
             var imp_mid = renderer.register_mesh(imp_mesh, imp_mat_id, build_lods=False)
             if imp_mid >= 0:
                 eco.active_mesh_ids.append(imp_mid)
-                var batch_first = imp_inst_cursor
+                var has_gpu_imp = use_vk and slots[0] >= 0
+                var imp_transforms = List[Mat4](capacity=len(batch.instances))
+                var imp_scales = List[Float32](capacity=len(batch.instances))
                 for ii in range(len(batch.instances)):
                     var tr = batch.instances[ii]
                     var sc = max(Float32(0.25), tr.scale)
@@ -2206,10 +2894,13 @@ def _update_ecology_stream(
                         Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
                         Vec3(sc, sc, sc),
                     )
+                    var gt = GlobalTransform.from_local(lt)
+                    imp_transforms.append(gt.matrix.copy())
+                    imp_scales.append(sc)
                     _ = world.insert[LocalTransform](e, lt)
-                    _ = world.insert[GlobalTransform](e, GlobalTransform.from_local(lt))
-                    # On Vulkan with valid depth_cov bindless slot, `submit_impostor_visbuffer` renders the batch
-                    var show_fallback_card = not (use_vk and slots[2] >= 0)
+                    _ = world.insert[GlobalTransform](e, gt^)
+                    # On Vulkan with valid albedo atlas bindless slot, `submit_impostor_visbuffer` renders the batch
+                    var show_fallback_card = not has_gpu_imp
                     _ = world.insert[MeshRendererComponent](
                         e,
                         MeshRendererComponent(
@@ -2221,15 +2912,19 @@ def _update_ecology_stream(
                     )
                     eco.active_entities.append(e)
                     imp_inst_cursor += 1
-                if use_vk and slots[2] >= 0:
+                if has_gpu_imp:
                     eco.impostor_draws.append(
                         _EcologyImpostorDraw(
-                            batch_first,
-                            len(batch.instances),
+                            imp_mid,
+                            imp_mat_id,
                             4,
                             max(Float32(0.5), asset.impostor_radius),
+                            slots[0],
+                            slots[1],
                             slots[2],
                             batch.asset_idx,
+                            imp_transforms^,
+                            imp_scales^,
                         )
                     )
         else:
@@ -2283,20 +2978,39 @@ def _submit_ecology_impostors_frame(
     state: StageStateResource,
     mut renderer: ScalableRenderer,
 ):
-    """Queues all active `PLANT_LOD_IMPOSTOR` batches into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`."""
+    """Appends live impostor transforms into `gpu.frame_instances` and queues all active `PLANT_LOD_IMPOSTOR`
+    batches into `FlintAaaVulkanRenderer.submit_impostor_visbuffer` with `(albedo, normal, depth)` slots."""
     if not renderer.uses_vulkan() or len(renderer.gpu_slot) == 0:
         return
+    ref gpu = renderer.gpu_slot[0]
     for ei in range(len(state.ecology_streams)):
         ref eco = state.ecology_streams[ei]
         for di in range(len(eco.impostor_draws)):
-            var d = eco.impostor_draws[di]
-            renderer.gpu_slot[0].submit_impostor_visbuffer(
-                d.first_instance_id,
-                d.instance_count,
+            ref d = eco.impostor_draws[di]
+            var n_inst = len(d.transforms)
+            if n_inst <= 0 or d.albedo_slot < 0:
+                continue
+            var first_inst = len(gpu.frame_instances)
+            for k in range(n_inst):
+                var sc = d.scales[k] if k < len(d.scales) else Float32(1.0)
+                gpu.frame_instances.append(
+                    AaaDrawInstance(
+                        d.mesh_id,
+                        d.transforms[k].copy(),
+                        material_override=d.material_id,
+                        uniform_scale=sc,
+                        batched=True,
+                    )
+                )
+            gpu.submit_impostor_visbuffer(
+                first_inst,
+                n_inst,
                 d.grid_n,
                 d.radius,
-                d.depth_cov_slot,
-                d.meshlet_id_base,
+                tex_slot=d.albedo_slot,
+                meshlet_id_base=d.meshlet_id_base,
+                normal_slot=d.normal_slot,
+                depth_slot=d.depth_slot,
             )
 
 
@@ -4954,6 +5668,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var tree = load_3dtiles_tileset(tileset_path)
         if not tree.valid or tree.root < 0 or len(tree.nodes) == 0:
             return -1
+        _expand_3dtiles_1_1_features(tileset_path, tree)
 
         var has_b = False
         var bmin = Vec3(-10.0, -10.0, -10.0)
@@ -5089,7 +5804,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     def _query_resident_tile_metadata(
         self, tileset_handle: Int, batch_id: Int, property_name: String
     ) -> String:
-        """Queries retained Batch Table / `EXT_structural_metadata` across resident tiles of a tileset."""
+        """Queries retained Batch Table / `EXT_structural_metadata` across ALL resident tiles and `.cmpt` children."""
         var st_opt = self.app.resources.get_ptr[StageStateResource]()
         if not st_opt:
             return ""
@@ -5098,11 +5813,106 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             if st.tilesets[ti].handle_id == tileset_handle:
                 ref res = st.tilesets[ti].resident_tiles
                 for ri in range(len(res)):
-                    var val = res[ri].metadata.query_feature_metadata(batch_id, property_name)
-                    if val.byte_length() > 0:
-                        return val^
+                    for ci in range(len(res[ri].child_metadata)):
+                        var val = res[ri].child_metadata[ci].query_feature_metadata(batch_id, property_name)
+                        if val.byte_length() > 0:
+                            return val^
+                    var val0 = res[ri].metadata.query_feature_metadata(batch_id, property_name)
+                    if val0.byte_length() > 0:
+                        return val0^
                 break
         return ""
+
+    def _pick_3dtiles_feature_ray(self, ray_origin: Vec3, ray_dir: Vec3) -> TileFeaturePickHit:
+        """Ray-picks all visible resident 3D Tiles entities, resolving `_BATCHID` & `.cmpt`/`.i3dm` metadata."""
+        var best = TileFeaturePickHit()
+        var rd = ray_dir.normalized()
+        if rd.length_squared() < Float32(1e-6):
+            return best^
+        var st_opt = self.app.resources.get_ptr[StageStateResource]()
+        var ren_opt = self.app.resources.get_ptr[ScalableRenderer]()
+        if not st_opt or not ren_opt:
+            return best^
+        ref st = st_opt.value()[unsafe_offset=0]
+        ref ren = ren_opt.value()[unsafe_offset=0]
+        var best_t = Float32(1.0e30)
+        for ti in range(len(st.tilesets)):
+            ref ts = st.tilesets[ti]
+            for ri in range(len(ts.resident_tiles)):
+                ref rtile = ts.resident_tiles[ri]
+                for pi in range(len(rtile.pick_records)):
+                    var rec = rtile.pick_records[pi]
+                    if rec.mesh_id < 0 or rec.mesh_id >= len(ren.cpu_meshes):
+                        continue
+                    if not self.app.world.is_alive(rec.entity):
+                        continue
+                    var mr_opt = self.app.world.get_ptr[MeshRendererComponent](rec.entity)
+                    if mr_opt and not mr_opt.value()[unsafe_offset=0].visible:
+                        continue
+                    var gt_opt = self.app.world.get_ptr[GlobalTransform](rec.entity)
+                    var mat = gt_opt.value()[unsafe_offset=0].matrix.copy() if gt_opt else Mat4()
+                    ref mesh = ren.cpu_meshes[rec.mesh_id]
+                    var nv = mesh.vertex_count()
+                    var n_tris = len(mesh.indices) // 3
+                    for tri_i in range(n_tris):
+                        var i0 = mesh.indices[tri_i * 3]
+                        var i1 = mesh.indices[tri_i * 3 + 1]
+                        var i2 = mesh.indices[tri_i * 3 + 2]
+                        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= nv or i1 >= nv or i2 >= nv:
+                            continue
+                        var v0 = _transform_point_m4(mat, Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2]))
+                        var v1 = _transform_point_m4(mat, Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2]))
+                        var v2 = _transform_point_m4(mat, Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2]))
+                        var hit_r = _ray_tri_intersect_stage(ray_origin, rd, v0, v1, v2)
+                        if hit_r[0] and hit_r[1] < best_t:
+                            best_t = hit_r[1]
+                            best.hit = True
+                            best.tileset_handle = ts.handle_id
+                            best.node_id = rtile.node_id
+                            best.tile_uri = rtile.uri
+                            best.child_index = rec.child_meta_idx
+                            best.distance_m = best_t
+                            best.world_pos = ray_origin + rd * best_t
+                            best.entity = rec.entity
+                            var bid = rec.fixed_batch_id
+                            if rec.child_meta_idx >= 0 and rec.child_meta_idx < len(rtile.child_metadata):
+                                ref meta = rtile.child_metadata[rec.child_meta_idx]
+                                if bid < 0:
+                                    bid = meta.batch_id_for_vertex(i0)
+                                    if bid < 0 and meta.feature_count > 0:
+                                        bid = 0
+                                best.batch_id = bid
+                                best.properties_json = meta.query_feature_all_json(bid) if bid >= 0 else "{}"
+                            else:
+                                if bid < 0:
+                                    bid = rtile.metadata.batch_id_for_vertex(i0)
+                                    if bid < 0 and rtile.metadata.feature_count > 0:
+                                        bid = 0
+                                best.batch_id = bid
+                                best.properties_json = rtile.metadata.query_feature_all_json(bid) if bid >= 0 else "{}"
+        return best^
+
+    def pick_3dtiles_feature_at(self, x: Int, y: Int) -> TileFeaturePickHit:
+        """Picks a 3D Tiles 1.1 feature at screen pixel `(x, y)` using `_BATCHID` & retained child Batch Tables."""
+        var rs_opt = self.app.resources.get_ptr[RenderPluginStateResource]()
+        var ren_opt = self.app.resources.get_ptr[ScalableRenderer]()
+        if not rs_opt or not ren_opt:
+            return TileFeaturePickHit()
+        ref cam = rs_opt.value()[unsafe_offset=0].editor_camera
+        ref ren = ren_opt.value()[unsafe_offset=0]
+        var vp_w = max(1, ren.width)
+        var vp_h = max(1, ren.height)
+        var aspect = Float32(vp_w) / Float32(vp_h)
+        var ndc_x = (Float32(x) + Float32(0.5)) / Float32(vp_w) * Float32(2.0) - Float32(1.0)
+        var ndc_y = Float32(1.0) - (Float32(y) + Float32(0.5)) / Float32(vp_h) * Float32(2.0)
+        var fwd = (cam.target - cam.eye).normalized()
+        var basis = aaa_camera_basis(fwd)
+        var right = basis[0]
+        var up = basis[1]
+        var half_h = tan(cam.fov_y_deg * (PI / Float32(360.0)))
+        var half_w = half_h * aspect
+        var ray_dir = (fwd + right * (ndc_x * half_w) + up * (ndc_y * half_h)).normalized()
+        return self._pick_3dtiles_feature_ray(cam.eye, ray_dir)
 
     def resident_cluster_ids(self, vm_handle: Int) -> List[Int]:
         var out = List[Int]()

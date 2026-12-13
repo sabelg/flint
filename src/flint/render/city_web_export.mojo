@@ -83,15 +83,18 @@ def _format_3dtiles_meta_panel_html(tiles_meta_json: String) -> String:
 
 def _format_3dtiles_meta_script(tiles_meta_json: String) -> String:
     if tiles_meta_json.byte_length() == 0:
-        return "window.FLINT_3DTILES_METADATA=null;\n"
+        return "window.FLINT_3DTILES_METADATA=null;window.flintShow3dTilesFeature=function(){};\n"
     return (
         "window.FLINT_3DTILES_METADATA=" + tiles_meta_json + ";\n"
-        + "(function(){const m=window.FLINT_3DTILES_METADATA;if(!m)return;"
+        + "(function(){const m=window.FLINT_3DTILES_METADATA;if(!m){window.flintShow3dTilesFeature=function(){};return;}"
         + "const cnt=document.getElementById('metaCount'),fidEl=document.getElementById('metaFid'),pre=document.getElementById('metaProps');"
-        + "const feats=Array.isArray(m.features)?m.features:[];"
-        + "if(cnt)cnt.textContent=(m.schema_class||'batch')+' ('+feats.length+')';"
-        + "function show(idx){if(!pre)return;if(feats.length===0){pre.textContent='{}';return;}const k=Math.max(0,Math.min(feats.length-1,idx|0));pre.textContent=JSON.stringify(feats[k],null,2);}"
-        + "if(fidEl){fidEl.max=String(Math.max(0,feats.length-1));fidEl.oninput=()=>show(parseInt(fidEl.value,10)||0);}show(0);})();\n"
+        + "let feats=[];"
+        + "if(Array.isArray(m.features)&&m.features.length>0){feats=m.features;}"
+        + "else if(Array.isArray(m.tiles)){m.tiles.forEach((t,ti)=>{if(t&&Array.isArray(t.features)){t.features.forEach((f,fi)=>feats.push(Object.assign({_tileIndex:ti,_localBatchId:fi},f)));}});}"
+        + "if(cnt)cnt.textContent=(m.schema_class||'3dtiles')+' ('+feats.length+')';"
+        + "function show(idx,srcLabel){if(!pre)return;if(feats.length===0){pre.textContent=srcLabel?JSON.stringify({selected:srcLabel},null,2):'{}';return;}const k=Math.max(0,Math.min(feats.length-1,(idx|0)%feats.length));if(fidEl)fidEl.value=String(k);const payload=srcLabel?Object.assign({_picked:srcLabel,_batchId:k},feats[k]):feats[k];pre.textContent=JSON.stringify(payload,null,2);}"
+        + "window.flintShow3dTilesFeature=show;"
+        + "if(fidEl){fidEl.max=String(Math.max(0,feats.length-1));fidEl.oninput=()=>show(parseInt(fidEl.value,10)||0,'inspector');}show(0,'');})();\n"
     )
 
 
@@ -276,8 +279,8 @@ const CITY_FS=`#version 300 es
 precision highp float;
 in vec3 vPos,vNrm; in vec2 vUv; in float vKind;
 out vec4 fragColor;
-uniform vec3 uEye;
-uniform float uTime,uMood,uClipSign;
+uniform vec3 uEye,uSelMin,uSelMax;
+uniform float uTime,uMood,uClipSign,uHasSel;
 float hash21(vec2 p){p=fract(p*vec2(127.1,311.7));p+=dot(p,p+34.5);return fract(p.x*p.y);}
 vec3 cosPal(float t){return 0.52+0.48*cos(6.28318*(t+vec3(0.0,0.33,0.67)));}
 void main(){
@@ -359,6 +362,14 @@ void main(){
   } else {
     // Promenade warm amber streetlights & tower crown accent lights!
     col=vec3(2.1,1.25,0.46);
+  }
+  if(uHasSel>0.5 && vKind<0.5){
+    vec3 inBox=step(uSelMin,vPos)*step(vPos,uSelMax);
+    float sel=inBox.x*inBox.y*inBox.z;
+    if(sel>0.5){
+      float pulse=0.72+0.28*sin(uTime*4.5);
+      col=mix(col,vec3(0.32,0.88,1.35)*(0.55+0.65*fres)*pulse,0.52)+vec3(0.18,0.52,0.82)*fres*pulse;
+    }
   }
   col=mix(col,hazeCol,haze);
   fragColor=vec4(col,1.0);
@@ -599,7 +610,9 @@ const uSky={
 const uCity={
   vp:gl.getUniformLocation(cityProg,'uVP'),eye:gl.getUniformLocation(cityProg,'uEye'),
   time:gl.getUniformLocation(cityProg,'uTime'),mood:gl.getUniformLocation(cityProg,'uMood'),
-  clipSign:gl.getUniformLocation(cityProg,'uClipSign')
+  clipSign:gl.getUniformLocation(cityProg,'uClipSign'),
+  selMin:gl.getUniformLocation(cityProg,'uSelMin'),selMax:gl.getUniformLocation(cityProg,'uSelMax'),
+  hasSel:gl.getUniformLocation(cityProg,'uHasSel')
 };
 const uWater={
   reflTex:gl.getUniformLocation(waterProg,'uReflTex'),vp:gl.getUniformLocation(waterProg,'uVP'),
@@ -727,12 +740,59 @@ window.addEventListener('keydown',e=>{
   else if(e.key==='m'||e.key==='M'){(mood<0.5?mDusk:mSunset).click();}
   else if(e.key==='r'||e.key==='R'){freeOrbit=false;playing=true;flyTime=0.8;playBtn.textContent='Pause';freeBtn.classList.remove('active');}
 });
-window.flintCityDebug={getState:()=>({playing,freeOrbit,flyTime,speed,exposure,mood,buildings:BUILDINGS.length,verts:cityVertCount,hdr:!!(mainFbo&&mainFbo.isHdr)})};
+let lastCam=null,lastAspect=1.77,selBuildingId=-1,selMinV=[0,0,0],selMaxV=[0,0,0],downX=0,downY=0;
+function rayAabbHit(ro,rd,mn,mx){
+  let tmin=0.1,tmax=1e9;
+  for(let a=0;a<3;a++){
+    const inv=Math.abs(rd[a])>1e-6?(1.0/rd[a]):1e9;
+    let t0=(mn[a]-ro[a])*inv,t1=(mx[a]-ro[a])*inv;
+    if(t0>t1){const tmp=t0;t0=t1;t1=tmp;}
+    tmin=Math.max(tmin,t0);tmax=Math.min(tmax,t1);
+    if(tmax<tmin)return -1;
+  }
+  return tmin;
+}
+function pickBuildingAtClient(cx,cy){
+  if(!lastCam)return -1;
+  const r=canvas.getBoundingClientRect();
+  if(r.width<=1||r.height<=1)return -1;
+  const nx=((cx-r.left)/r.width)*2.0-1.0;
+  const ny=1.0-((cy-r.top)/r.height)*2.0;
+  const th=lastCam.tanHalf,tw=th*lastAspect;
+  let rx=lastCam.fwd[0]+lastCam.right[0]*nx*tw+lastCam.up[0]*ny*th;
+  let ry=lastCam.fwd[1]+lastCam.right[1]*nx*tw+lastCam.up[1]*ny*th;
+  let rz=lastCam.fwd[2]+lastCam.right[2]*nx*tw+lastCam.up[2]*ny*th;
+  const rl=Math.hypot(rx,ry,rz)||1;const rd=[rx/rl,ry/rl,rz/rl];
+  let bestIdx=-1,bestT=1e9;
+  for(let i=0;i<BUILDINGS.length;i++){
+    const b=BUILDINGS[i];
+    const hw=b[2]*0.5+0.5,hd=b[3]*0.5+0.5;
+    const t=rayAabbHit(lastCam.eye,rd,[b[0]-hw,-0.5,b[1]-hd],[b[0]+hw,b[4]+1.0,b[1]+hd]);
+    if(t>0&&t<bestT){bestT=t;bestIdx=i;}
+  }
+  selBuildingId=bestIdx;
+  if(bestIdx>=0){
+    const b=BUILDINGS[bestIdx];
+    const hw=b[2]*0.5+0.6,hd=b[3]*0.5+0.6;
+    selMinV=[b[0]-hw,-0.5,b[1]-hd];selMaxV=[b[0]+hw,b[4]+1.5,b[1]+hd];
+    if(window.flintShow3dTilesFeature)window.flintShow3dTilesFeature(bestIdx,'building_'+bestIdx);
+  }
+  return bestIdx;
+}
+window.flintPickFeatureAt=pickBuildingAtClient;
+window.flintCityDebug={getState:()=>({playing,freeOrbit,flyTime,speed,exposure,mood,buildings:BUILDINGS.length,verts:cityVertCount,selectedBuilding:selBuildingId,hdr:!!(mainFbo&&mainFbo.isHdr)})};
 
-canvas.addEventListener('pointerdown',e=>{dragging=true;lx=e.clientX;ly=e.clientY;freeOrbit=true;playing=false;playBtn.textContent='Play';freeBtn.classList.add('active');});
-window.addEventListener('pointerup',()=>{dragging=false;});
+canvas.addEventListener('pointerdown',e=>{dragging=true;lx=e.clientX;ly=e.clientY;downX=e.clientX;downY=e.clientY;});
+window.addEventListener('pointerup',e=>{
+  if(dragging){
+    const moved=Math.hypot(e.clientX-downX,e.clientY-downY);
+    dragging=false;
+    if(moved<5){pickBuildingAtClient(e.clientX,e.clientY);}
+  }
+});
 window.addEventListener('pointermove',e=>{
   if(!dragging)return;
+  if(Math.hypot(e.clientX-downX,e.clientY-downY)>=5){freeOrbit=true;playing=false;playBtn.textContent='Play';freeBtn.classList.add('active');}
   orbYaw-=(e.clientX-lx)*0.0055; orbPitch=Math.max(0.02,Math.min(1.25,orbPitch+(e.clientY-ly)*0.0045));
   lx=e.clientX;ly=e.clientY;
 });
@@ -761,6 +821,9 @@ function drawScene(cam,aspect,t,isRefl){
   gl.uniform1f(uCity.time,t);
   gl.uniform1f(uCity.mood,mood);
   gl.uniform1f(uCity.clipSign,isRefl?1.0:0.0);
+  gl.uniform3fv(uCity.selMin,selMinV);
+  gl.uniform3fv(uCity.selMax,selMaxV);
+  gl.uniform1f(uCity.hasSel,selBuildingId>=0?1.0:0.0);
   gl.drawArrays(gl.TRIANGLES,0,cityVertCount);
 }
 
@@ -795,6 +858,7 @@ function frame(now){
     eye=s.pos;tgt=s.tgt;roll=s.roll;fov=s.fov;
   }
   const cam=buildCam(eye,tgt,roll,fov,aspect);
+  lastCam=cam;lastAspect=aspect;
   // Mirror camera across water plane Y = 0 for true planar reflections!
   const reflCam=buildCam([eye[0],-eye[1],eye[2]],[tgt[0],-tgt[1],tgt[2]],-roll,fov,aspect);
   const tSec=now*0.001;
@@ -1003,7 +1067,7 @@ in vec3 vPos,vNrm; in vec2 vUv;
 out vec4 fragColor;
 uniform sampler2D uAlbedoTex,uSkyTex;
 uniform vec3 uEye,uBaseColor;
-uniform float uTime,uMood,uClipSign,uHasTex,uHasSky;
+uniform float uTime,uMood,uClipSign,uHasTex,uHasSky,uHighlight;
 const float PI=3.14159265;
 float hash21(vec2 p){p=fract(p*vec2(127.1,311.7));p+=dot(p,p+34.5);return fract(p.x*p.y);}
 vec3 sampleSkyDir(vec3 rd){
@@ -1086,9 +1150,23 @@ void main(){
   float dist=length(uEye-vPos);
   float haze=clamp((dist-900.0)/2800.0,0.0,0.34);
   vec3 hazeCol=mix(vec3(0.14,0.16,0.26),vec3(0.05,0.07,0.14),uMood);
+  if(uHighlight>0.5){
+    float pulse=0.72+0.28*sin(uTime*4.5);
+    col=mix(col,vec3(0.32,0.88,1.35)*(0.55+0.65*fres)*pulse,0.52)+vec3(0.18,0.52,0.82)*fres*pulse;
+  }
   col=mix(col,hazeCol,haze);
   fragColor=vec4(col,1.0);
 }`;
+
+const PICK_VS=`#version 300 es
+layout(location=0) in vec3 aPos;
+uniform mat4 uVP;
+void main(){gl_Position=uVP*vec4(aPos,1.0);}`;
+const PICK_FS=`#version 300 es
+precision highp float;
+uniform vec3 uIdColor;
+out vec4 fragColor;
+void main(){fragColor=vec4(uIdColor,1.0);}`;
 
 // 3. Hero Waterfront Elements Shader (Delicate Cosmo Clock 21, Excursion Yachts, Beacons, Pier Lights)
 const HERO_VS=`#version 300 es
@@ -1428,8 +1506,51 @@ const uPlat={
   albedoTex:gl.getUniformLocation(plateauProg,'uAlbedoTex'),skyTex:gl.getUniformLocation(plateauProg,'uSkyTex'),
   baseColor:gl.getUniformLocation(plateauProg,'uBaseColor'),time:gl.getUniformLocation(plateauProg,'uTime'),
   mood:gl.getUniformLocation(plateauProg,'uMood'),clipSign:gl.getUniformLocation(plateauProg,'uClipSign'),
-  hasTex:gl.getUniformLocation(plateauProg,'uHasTex'),hasSky:gl.getUniformLocation(plateauProg,'uHasSky')
+  hasTex:gl.getUniformLocation(plateauProg,'uHasTex'),hasSky:gl.getUniformLocation(plateauProg,'uHasSky'),
+  highlight:gl.getUniformLocation(plateauProg,'uHighlight')
 };
+const pickProg=mkProg(PICK_VS,PICK_FS);
+const uPick={vp:gl.getUniformLocation(pickProg,'uVP'),idColor:gl.getUniformLocation(pickProg,'uIdColor')};
+let pickFbo=null,lastPlatCam=null,selectedChunk=-1,pDownX=0,pDownY=0;
+function ensurePickFbo(w,h){
+  const pw=Math.max(64,Math.min(512,Math.floor(w*0.25))),ph=Math.max(64,Math.min(512,Math.floor(h*0.25)));
+  if(pickFbo&&pickFbo.w===pw&&pickFbo.h===ph)return pickFbo;
+  if(pickFbo){gl.deleteFramebuffer(pickFbo.fbo);gl.deleteTexture(pickFbo.tex);gl.deleteRenderbuffer(pickFbo.rb);}
+  const fbo=gl.createFramebuffer(),tex=gl.createTexture(),rb=gl.createRenderbuffer();
+  gl.bindTexture(gl.TEXTURE_2D,tex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,pw,ph,0,gl.RGBA,gl.UNSIGNED_BYTE,null);
+  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+  gl.bindRenderbuffer(gl.RENDERBUFFER,rb);gl.renderbufferStorage(gl.RENDERBUFFER,gl.DEPTH_COMPONENT16,pw,ph);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,fbo);gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,tex,0);
+  gl.framebufferRenderbuffer(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.RENDERBUFFER,rb);gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  pickFbo={fbo,tex,rb,w:pw,h:ph};return pickFbo;
+}
+function pickPlateauAtClient(cx,cy){
+  if(!lastPlatCam||plateauChunks.length===0)return -1;
+  const r=canvas.getBoundingClientRect();
+  if(r.width<=1||r.height<=1)return -1;
+  const pf=ensurePickFbo(canvas.width,canvas.height);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,pf.fbo);gl.viewport(0,0,pf.w,pf.h);
+  gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
+  gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);
+  gl.useProgram(pickProg);gl.uniformMatrix4fv(uPick.vp,false,lastPlatCam.vp);
+  for(let i=0;i<plateauChunks.length;i++){
+    const id=i+1;
+    gl.uniform3f(uPick.idColor,(id&255)/255.0,((id>>8)&255)/255.0,((id>>16)&255)/255.0);
+    gl.bindVertexArray(plateauChunks[i].vao);
+    gl.drawElements(gl.TRIANGLES,plateauChunks[i].ni,gl.UNSIGNED_INT,0);
+  }
+  const px=Math.max(0,Math.min(pf.w-1,Math.floor(((cx-r.left)/r.width)*pf.w)));
+  const py=Math.max(0,Math.min(pf.h-1,Math.floor((1.0-((cy-r.top)/r.height))*pf.h)));
+  const pix=new Uint8Array(4);gl.readPixels(px,py,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pix);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,null);
+  const rawId=pix[0]+(pix[1]<<8)+(pix[2]<<16);
+  selectedChunk=rawId>0?(rawId-1):-1;
+  if(selectedChunk>=0&&window.flintShow3dTilesFeature){
+    window.flintShow3dTilesFeature(selectedChunk,'plateau_chunk_'+selectedChunk);
+  }
+  return selectedChunk;
+}
+window.flintPickFeatureAt=pickPlateauAtClient;
 const uHero={
   vp:gl.getUniformLocation(heroProg,'uVP'),eye:gl.getUniformLocation(heroProg,'uEye'),
   time:gl.getUniformLocation(heroProg,'uTime'),mood:gl.getUniformLocation(heroProg,'uMood'),
@@ -1561,10 +1682,17 @@ window.addEventListener('keydown',e=>{
   else if(e.key==='m'||e.key==='M'){(mood<0.5?mDusk:mSunset).click();}
   else if(e.key==='r'||e.key==='R'){freeOrbit=false;playing=true;flyTime=0.4;playBtn.textContent='Pause';freeBtn.classList.remove('active');}
 });
-canvas.addEventListener('pointerdown',e=>{dragging=true;lx=e.clientX;ly=e.clientY;freeOrbit=true;playing=false;playBtn.textContent='Play';freeBtn.classList.add('active');});
-window.addEventListener('pointerup',()=>{dragging=false;});
+canvas.addEventListener('pointerdown',e=>{dragging=true;lx=e.clientX;ly=e.clientY;pDownX=e.clientX;pDownY=e.clientY;});
+window.addEventListener('pointerup',e=>{
+  if(dragging){
+    const moved=Math.hypot(e.clientX-pDownX,e.clientY-pDownY);
+    dragging=false;
+    if(moved<5){pickPlateauAtClient(e.clientX,e.clientY);}
+  }
+});
 window.addEventListener('pointermove',e=>{
   if(!dragging)return;
+  if(Math.hypot(e.clientX-pDownX,e.clientY-pDownY)>=5){freeOrbit=true;playing=false;playBtn.textContent='Play';freeBtn.classList.add('active');}
   orbYaw-=(e.clientX-lx)*0.005; orbPitch=Math.max(0.015,Math.min(1.20,orbPitch+(e.clientY-ly)*0.004));
   lx=e.clientX;ly=e.clientY;
 });
@@ -1599,6 +1727,7 @@ function drawScene(cam,aspect,t,isRefl){
     gl.bindVertexArray(c.vao);
     gl.bindTexture(gl.TEXTURE_2D,c.tex);
     gl.uniform1f(uPlat.hasTex,c.hasTex?1.0:0.0);
+    gl.uniform1f(uPlat.highlight,i===selectedChunk?1.0:0.0);
     gl.uniform3fv(uPlat.baseColor,c.bcf);
     gl.drawElements(gl.TRIANGLES,c.ni,gl.UNSIGNED_INT,0);
   }
@@ -1647,6 +1776,7 @@ function frame(now){
     eye=s.pos;tgt=s.tgt;roll=s.roll;fov=s.fov;
   }
   const cam=buildCam(eye,tgt,roll,fov,aspect);
+  lastPlatCam=cam;
   const reflCam=buildCam([eye[0],-eye[1],eye[2]],[tgt[0],-tgt[1],tgt[2]],-roll,fov,aspect);
   const tSec=now*0.001;
 
@@ -1888,6 +2018,28 @@ def export_3dtiles_metadata_json(meta: TileBatchMetadata) -> String:
         if fid > 0:
             out += ","
         out += meta.query_feature_all_json(fid)
+    out += "]}"
+    return out^
+
+
+def export_3dtiles_cmpt_metadata_json(metas: List[TileBatchMetadata]) -> String:
+    """Serializes ALL child `TileBatchMetadata` tables of an OGC 3D Tiles `.cmpt` composite tile."""
+    var total_features = 0
+    var out = String('{"format":"cmpt","schema_class":"composite","child_count":') + String(len(metas))
+    out += ',"tiles":['
+    for i in range(len(metas)):
+        if i > 0:
+            out += ","
+        out += export_3dtiles_metadata_json(metas[i])
+        total_features += metas[i].feature_count
+    out += '],"total_features":' + String(total_features) + ',"features":['
+    var flat_i = 0
+    for i in range(len(metas)):
+        for fid in range(metas[i].feature_count):
+            if flat_i > 0:
+                out += ","
+            out += metas[i].query_feature_all_json(fid)
+            flat_i += 1
     out += "]}"
     return out^
 

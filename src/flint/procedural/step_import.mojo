@@ -10,7 +10,7 @@
 """
 from std.collections import Dict, List
 from std.math import abs, max, sqrt
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.procedural.brep import (
     AnalyticSurface,
     BRepFace,
@@ -24,12 +24,17 @@ from flint.procedural.brep import (
     SURFACE_TORUS,
     Vec3d,
 )
+from flint.procedural.brep_assembly import BRepAssembly
 
 
 struct StepImportResult(Copyable, Movable):
     var ok: Bool
     var solids: List[BRepSolid]
+    var prototype_solids: List[BRepSolid]
+    var instance_prototype_indices: List[Int]
     var instance_translations: List[Vec3]
+    var instance_rotations: List[Quat]
+    var instance_names: List[String]
     var assembly_occurrences: Int
     var analytic_surface_count: Int
     var analytic_circle_count: Int
@@ -39,12 +44,31 @@ struct StepImportResult(Copyable, Movable):
     def __init__(out self):
         self.ok = False
         self.solids = List[BRepSolid]()
+        self.prototype_solids = List[BRepSolid]()
+        self.instance_prototype_indices = List[Int]()
         self.instance_translations = List[Vec3]()
+        self.instance_rotations = List[Quat]()
+        self.instance_names = List[String]()
         self.assembly_occurrences = 0
         self.analytic_surface_count = 0
         self.analytic_circle_count = 0
         self.units_mm = False
         self.error = ""
+
+    def to_brep_assembly(self, name: String = "ImportedStepAssembly") -> BRepAssembly:
+        """Reconstructs an instanced `BRepAssembly` preserving shared prototypes and per-instance SE(3) transforms."""
+        var asm = BRepAssembly(name)
+        for pi in range(len(self.prototype_solids)):
+            _ = asm.add_solid(self.prototype_solids[pi].copy())
+        for ii in range(len(self.instance_prototype_indices)):
+            var p_idx = self.instance_prototype_indices[ii]
+            if p_idx < 0 or p_idx >= len(asm.solids):
+                continue
+            var iname = self.instance_names[ii] if ii < len(self.instance_names) else ("inst_" + String(ii))
+            var t = self.instance_translations[ii] if ii < len(self.instance_translations) else Vec3()
+            var q = self.instance_rotations[ii] if ii < len(self.instance_rotations) else Quat.identity()
+            _ = asm.place_instance(iname, p_idx, t, q)
+        return asm^
 
 
 def _split_step_lines(text: String) -> List[String]:
@@ -239,6 +263,57 @@ def _xform_dir_ax(
     )
 
 
+def _quat_from_basis_pair(
+    f_u: Vec3d,
+    f_v: Vec3d,
+    f_w: Vec3d,
+    t_u: Vec3d,
+    t_v: Vec3d,
+    t_w: Vec3d,
+) -> Quat:
+    """Computes the exact unit `Quat` for orthogonal rotation `R = [t_u t_v t_w] * [f_u f_v f_w]^T`."""
+    var m00 = t_u.x * f_u.x + t_v.x * f_v.x + t_w.x * f_w.x
+    var m01 = t_u.x * f_u.y + t_v.x * f_v.y + t_w.x * f_w.y
+    var m02 = t_u.x * f_u.z + t_v.x * f_v.z + t_w.x * f_w.z
+    var m10 = t_u.y * f_u.x + t_v.y * f_v.x + t_w.y * f_w.x
+    var m11 = t_u.y * f_u.y + t_v.y * f_v.y + t_w.y * f_w.y
+    var m12 = t_u.y * f_u.z + t_v.y * f_v.z + t_w.y * f_w.z
+    var m20 = t_u.z * f_u.x + t_v.z * f_v.x + t_w.z * f_w.x
+    var m21 = t_u.z * f_u.y + t_v.z * f_v.y + t_w.z * f_w.y
+    var m22 = t_u.z * f_u.z + t_v.z * f_v.z + t_w.z * f_w.z
+    var tr = m00 + m11 + m22
+    var qx: Float64
+    var qy: Float64
+    var qz: Float64
+    var qw: Float64
+    if tr > 0.0:
+        var s = sqrt(tr + 1.0) * 2.0
+        qw = 0.25 * s
+        qx = (m21 - m12) / s
+        qy = (m02 - m20) / s
+        qz = (m10 - m01) / s
+    elif m00 > m11 and m00 > m22:
+        var s = sqrt(max(1.0e-12, 1.0 + m00 - m11 - m22)) * 2.0
+        qw = (m21 - m12) / s
+        qx = 0.25 * s
+        qy = (m01 + m10) / s
+        qz = (m02 + m20) / s
+    elif m11 > m22:
+        var s = sqrt(max(1.0e-12, 1.0 + m11 - m00 - m22)) * 2.0
+        qw = (m02 - m20) / s
+        qx = (m01 + m10) / s
+        qy = 0.25 * s
+        qz = (m12 + m21) / s
+    else:
+        var s = sqrt(max(1.0e-12, 1.0 + m22 - m00 - m11)) * 2.0
+        qw = (m10 - m01) / s
+        qx = (m02 + m20) / s
+        qy = (m12 + m21) / s
+        qz = 0.25 * s
+    var inv_l = 1.0 / max(1.0e-12, sqrt(qx * qx + qy * qy + qz * qz + qw * qw))
+    return Quat(Float32(qx * inv_l), Float32(qy * inv_l), Float32(qz * inv_l), Float32(qw * inv_l))
+
+
 def _apply_step_idt_to_solid(
     mut solid: BRepSolid,
     from_ax: Int,
@@ -248,7 +323,7 @@ def _apply_step_idt_to_solid(
     placements_pt: Dict[Int, Int],
     placements_ax: Dict[Int, Int],
     placements_ref: Dict[Int, Int],
-) -> Vec3:
+) -> Tuple[Vec3, Quat]:
     var fb = _resolve_axis2_basis(from_ax, pts, dirs, placements_pt, placements_ax, placements_ref)
     var tb = _resolve_axis2_basis(to_ax, pts, dirs, placements_pt, placements_ax, placements_ref)
     var f_o = fb[0]; var f_u = fb[1]; var f_v = fb[2]; var f_w = fb[3]
@@ -275,8 +350,16 @@ def _apply_step_idt_to_solid(
         solid.edge_curves[ci].axis = _xform_dir_ax(
             solid.edge_curves[ci].axis, f_u, f_v, f_w, t_u, t_v, t_w
         )
-    var delta = Vec3d(t_o.x - f_o.x, t_o.y - f_o.y, t_o.z - f_o.z)
-    return delta.to_vec3()
+    var rot_q = _quat_from_basis_pair(f_u, f_v, f_w, t_u, t_v, t_w)
+    var origin_img = _xform_pt_ax(Vec3d(0.0, 0.0, 0.0), f_o, f_u, f_v, f_w, t_o, t_u, t_v, t_w)
+    return (origin_img.to_vec3(), rot_q)
+
+
+def import_brep_assembly_step(step_text: String, z_up_input: Bool = True) -> Tuple[Bool, BRepAssembly, StepImportResult]:
+    """Parses an ISO 10303-21 STEP AP214 assembly into a deduplicated instanced `BRepAssembly`."""
+    var res = import_brep_step(step_text, z_up_input)
+    var asm = res.to_brep_assembly("ImportedStepAssembly")
+    return (res.ok, asm^, res^)
 
 
 def import_brep_step(step_text: String, z_up_input: Bool = True) -> StepImportResult:
@@ -326,6 +409,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
     var placements_ref = Dict[Int, Int]()
     var idt_from = Dict[Int, Int]()
     var idt_to = Dict[Int, Int]()
+    var idt_name = Dict[Int, String]()
     var rep_to_idts = Dict[Int, List[Int]]()
     var rep_parent = Dict[Int, Int]()
     var msb_to_rep = Dict[Int, Int]()
@@ -377,6 +461,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
             if len(refs) >= 2:
                 idt_from[eid] = refs[0]
                 idt_to[eid] = refs[1]
+                idt_name[eid] = _extract_step_first_quote(body)
         elif body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION") >= 0:
             var rr_pos = body.find("REPRESENTATION_RELATIONSHIP(")
             var rrwt_pos = body.find("REPRESENTATION_RELATIONSHIP_WITH_TRANSFORMATION(")
@@ -595,6 +680,8 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 if hits >= 2:
                     solid.add_edge_curve(cir)
         solid.bind_face_edge_curves()
+        var proto_idx = len(res.prototype_solids)
+        res.prototype_solids.append(solid.copy())
         var rep_id = msb_to_rep.get(msb_id, -1)
         if rep_id >= 0 and rep_id in rep_to_idts and len(rep_to_idts[rep_id]) > 0:
             ref idts = rep_to_idts[rep_id]
@@ -602,8 +689,9 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                 var inst_solid = solid.copy()
                 var cur_idt = idts[oi]
                 var total_t = Vec3(0.0, 0.0, 0.0)
+                var total_q = Quat.identity()
                 if cur_idt in idt_from and cur_idt in idt_to:
-                    total_t = total_t + _apply_step_idt_to_solid(
+                    var xf = _apply_step_idt_to_solid(
                         inst_solid,
                         idt_from[cur_idt],
                         idt_to[cur_idt],
@@ -613,6 +701,8 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                         placements_ax,
                         placements_ref,
                     )
+                    total_t = xf[0]
+                    total_q = xf[1]
                 # Walk any ancestor assembly representation transforms (nested sub-assemblies)
                 var cur_rep = rep_parent.get(rep_id, -1)
                 var depth_guard = 0
@@ -622,7 +712,7 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                     if len(p_idts) > 0:
                         var pidt = p_idts[0]
                         if pidt in idt_from and pidt in idt_to:
-                            total_t = total_t + _apply_step_idt_to_solid(
+                            var pxf = _apply_step_idt_to_solid(
                                 inst_solid,
                                 idt_from[pidt],
                                 idt_to[pidt],
@@ -632,12 +722,23 @@ def _import_brep_step_inner(step_text: String, z_up_input: Bool = True) raises -
                                 placements_ax,
                                 placements_ref,
                             )
+                            total_t = pxf[0] + pxf[1].rotate(total_t)
+                            total_q = (pxf[1] * total_q).normalized()
                     cur_rep = rep_parent.get(cur_rep, -1)
+                var raw_iname = idt_name.get(cur_idt, "")
+                var eff_iname = raw_iname if raw_iname.byte_length() > 0 else (solid.name + "_" + String(oi))
                 res.solids.append(inst_solid^)
+                res.instance_prototype_indices.append(proto_idx)
                 res.instance_translations.append(total_t)
+                res.instance_rotations.append(total_q)
+                res.instance_names.append(eff_iname)
         else:
+            var eff_iname = solid.name
             res.solids.append(solid^)
+            res.instance_prototype_indices.append(proto_idx)
             res.instance_translations.append(Vec3(0.0, 0.0, 0.0))
+            res.instance_rotations.append(Quat.identity())
+            res.instance_names.append(eff_iname)
 
     res.ok = len(res.solids) > 0
     return res^

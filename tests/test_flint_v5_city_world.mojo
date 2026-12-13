@@ -3,9 +3,12 @@ from std.math import abs
 from std.testing import assert_equal, assert_true
 
 from flint.assets.city_gis import (
+    SUBTREE_SCHEME_QUADTREE,
+    TileBatchMetadata,
     build_yokohama_bay_demo_city,
     enu_to_wgs84,
     pack_b3dm,
+    parse_3dtiles_subtree,
     parse_3dtiles_tileset_uris,
     parse_b3dm_glb_payload,
     parse_citygml_buildings,
@@ -24,11 +27,14 @@ from flint.core.math import Vec3
 from flint.procedural.urban_twilight import (
     TwilightFacadeConfig,
     bake_twilight_facade_atlas,
+    build_cga_urban_block,
     build_ferris_wheel_mesh,
     build_waterfront_props_mesh,
     extrude_city_buildings_mesh,
 )
 from flint.render.city_web_export import (
+    export_3dtiles_cmpt_metadata_json,
+    export_3dtiles_metadata_json,
     export_plateau_twilight_web_html,
     export_twilight_city_web_html,
 )
@@ -187,8 +193,49 @@ def test_drone_spline_sunset_clouds_and_waterfront_render() raises:
     assert_true(plat_html.find("renderOffline1080pCinema") >= 0)
 
 
+def test_urban_block_clean_atlases_and_3dtiles_web_picking() raises:
+    # 1. #078 UrbanBlockOutput: no duplicate billboard_sign_mesh in combined_mesh, clean windowbox offset & atlases
+    var blk = build_cga_urban_block(Vec3(0.0, 0.0, 0.0), Float32(42.0), Float32(34.0), True, 2026, Float32(0.0), True)
+    assert_true(blk.windowbox_facade_mesh.triangle_count() > 0)
+    assert_true(blk.billboard_sign_mesh.triangle_count() > 0)
+    assert_true(blk.windowbox_albedo_tex_idx >= 0)
+    assert_true(blk.windowbox_normal_tex_idx >= 0)
+    assert_true(blk.windowbox_orm_tex_idx >= 0)
+    assert_true(blk.windowbox_emissive_tex_idx >= 0)
+    assert_equal(blk.windowbox_facade_mesh.texture, blk.windowbox_albedo_tex_idx)
+    assert_equal(blk.windowbox_facade_mesh.normal_orm_texture, blk.windowbox_normal_tex_idx)
+    assert_equal(blk.windowbox_facade_mesh.orm_texture, blk.windowbox_orm_tex_idx)
+    assert_equal(blk.windowbox_facade_mesh.emissive_texture, blk.windowbox_emissive_tex_idx)
+    # Verify combined_mesh does NOT duplicate billboard_sign_mesh triangles
+    var blk_no_atlas = build_cga_urban_block(Vec3(0.0, 0.0, 0.0), Float32(42.0), Float32(34.0), True, 2026, Float32(0.0), False)
+    assert_equal(blk.combined_mesh.triangle_count(), blk_no_atlas.combined_mesh.triangle_count())
+
+    # 2. #067 Multi-child .cmpt metadata JSON + WebGL2 canvas click-pick & highlight hooks
+    var m0 = TileBatchMetadata.parse_from_json('{"name":["TowerA","TowerB"],"height":[120,85]}', 2)
+    var m1 = TileBatchMetadata.parse_from_json('{"name":["PodiumC"],"height":[24]}', 1)
+    var metas = List[TileBatchMetadata]()
+    metas.append(m0^)
+    metas.append(m1^)
+    var cmpt_json = export_3dtiles_cmpt_metadata_json(metas)
+    assert_true(cmpt_json.find('"child_count":2') >= 0)
+    assert_true(cmpt_json.find('"total_features":3') >= 0)
+    assert_true(cmpt_json.find("TowerA") >= 0 and cmpt_json.find("PodiumC") >= 0)
+
+    var ds = build_yokohama_bay_demo_city(16)
+    var path = build_waterfront_flyover_path()
+    var web_html = export_twilight_city_web_html(ds, path, "PickTest", "", cmpt_json)
+    assert_true(web_html.find("window.flintPickFeatureAt=pickBuildingAtClient") >= 0)
+    assert_true(web_html.find("window.flintShow3dTilesFeature") >= 0)
+    assert_true(web_html.find("uHasSel") >= 0)
+    var plat_html = export_plateau_twilight_web_html("./plateau/manifest.json", "PlatPick", "", cmpt_json)
+    assert_true(plat_html.find("window.flintPickFeatureAt=pickPlateauAtClient") >= 0)
+    assert_true(plat_html.find("uHighlight") >= 0)
+    assert_true(plat_html.find("pickProg") >= 0)
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
     test_drone_spline_sunset_clouds_and_waterfront_render()
-    print("[PASS] test_flint_v5_city_world (3/3 tests)")
+    test_urban_block_clean_atlases_and_3dtiles_web_picking()
+    print("[PASS] test_flint_v5_city_world (4/4 tests)")

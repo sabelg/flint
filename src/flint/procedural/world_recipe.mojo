@@ -20,7 +20,10 @@ from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.model import NativeMesh
 from flint.assets.json import JsonDocument, parse_json
 from flint.devtools.tweaks import TweakPanel
+from flint.nav.navmesh import NavMesh, NavMeshConfig
+from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.shapes_v5 import CompoundShape, HeightfieldCollider
+from flint.physics.world import PhysicsWorld
 from flint.procedural.sdf import (
     SdfDcConfig,
     SdfGraph,
@@ -59,6 +62,8 @@ from flint.procedural.city_building import (
 )
 from flint.procedural.layout_solver import (
     CONSTRAINT_DROP_TO_SURFACE,
+    CONSTRAINT_KEEP_WALKABLE_CORRIDOR,
+    CONSTRAINT_LINE_OF_SIGHT,
     CONSTRAINT_ON_TOP_OF,
     LayoutArrangement,
     LayoutConstraint,
@@ -95,6 +100,7 @@ comptime RECIPE_BLOB_TAG: UInt32 = fourcc("WRCP")
 comptime RECIPE_BLOB_VERSION: Int = 1
 comptime RECIPE_BLOB_VERSION_V2: Int = 2  # Includes per-node RecipeNodePayload serialization
 comptime RECIPE_BLOB_VERSION_V3: Int = 3  # Includes full Valve 220 BrushPlane UVs, face_color, entities & city_program_json
+comptime RECIPE_BLOB_VERSION_V4: Int = 4  # Full LayoutConstraint + LayoutArrangement + LayoutEntityProxy + BrushLevel.entities + city_program_json
 
 
 @always_inline
@@ -236,8 +242,12 @@ struct RecipeNodePayload(Copyable, Movable):
             for i in range(len(self.layout_proxies)):
                 ref pr = self.layout_proxies[i]
                 bw.integer(pr.entity_id)
+                bw.text(pr.name)
                 bw.f32(pr.position.x); bw.f32(pr.position.y); bw.f32(pr.position.z)
+                bw.f32(pr.rotation.x); bw.f32(pr.rotation.y); bw.f32(pr.rotation.z); bw.f32(pr.rotation.w)
+                bw.f32(pr.scale.x); bw.f32(pr.scale.y); bw.f32(pr.scale.z)
                 bw.f32(pr.local_half_extents.x); bw.f32(pr.local_half_extents.y); bw.f32(pr.local_half_extents.z)
+                bw.f32(pr.mass)
                 bw.boolean(pr.movable)
             bw.integer(len(self.layout_constraints))
             for i in range(len(self.layout_constraints)):
@@ -245,7 +255,26 @@ struct RecipeNodePayload(Copyable, Movable):
                 bw.integer(c.kind)
                 bw.integer(c.subject_entity_id)
                 bw.integer(c.target_entity_id)
-                bw.f32(c.min_m); bw.f32(c.max_m); bw.f32(c.margin_m)
+                bw.f32(c.target_pos.x); bw.f32(c.target_pos.y); bw.f32(c.target_pos.z)
+                bw.boolean(c.has_target_pos)
+                bw.f32(c.start_pos.x); bw.f32(c.start_pos.y); bw.f32(c.start_pos.z)
+                bw.f32(c.goal_pos.x); bw.f32(c.goal_pos.y); bw.f32(c.goal_pos.z)
+                bw.integer(c.face)
+                bw.f32(c.min_m); bw.f32(c.max_m); bw.f32(c.margin_m); bw.f32(c.width_m)
+                bw.boolean(c.align_normal); bw.boolean(c.want_visible); bw.boolean(c.yaw_only)
+            ref arr = self.layout_arrangement
+            bw.integer(arr.kind)
+            bw.integer(arr.target_entity_id)
+            bw.f32(arr.center.x); bw.f32(arr.center.y); bw.f32(arr.center.z)
+            bw.boolean(arr.has_center)
+            bw.f32(arr.radius_m); bw.f32(arr.start_angle_deg); bw.boolean(arr.face_inward)
+            bw.integer(arr.cols); bw.integer(arr.rows)
+            bw.f32(arr.spacing_x); bw.f32(arr.spacing_z); bw.f32(arr.margin_m)
+            bw.integer(len(arr.waypoints))
+            for wi in range(len(arr.waypoints)):
+                bw.f32(arr.waypoints[wi].x); bw.f32(arr.waypoints[wi].y); bw.f32(arr.waypoints[wi].z)
+            bw.boolean(arr.align_tangent); bw.f32(arr.min_dist); bw.boolean(arr.align_normal)
+            bw.f32(arr.scale_min); bw.f32(arr.scale_max); bw.f32(arr.yaw_jitter)
         bw.text(self.biome_name)
         bw.boolean(self.strata_volcanic)
         bw.boolean(self.urban_include_interiors)
@@ -1041,9 +1070,60 @@ struct WorldRecipeGraph(Copyable, Movable):
             var proxies = nd.payload.layout_proxies.copy()
             var surf_mesh_ptr = 0
             var surf_mesh_hold = NativeMesh()
+            var layout_phys = PhysicsWorld()
+            var phys_ptr = 0
+            var layout_nav = NavMesh()
+            var nav_ptr = 0
+            var want_nav = False
+            for ci in range(len(nd.payload.layout_constraints)):
+                if nd.payload.layout_constraints[ci].kind == CONSTRAINT_KEEP_WALKABLE_CORRIDOR:
+                    want_nav = True
+                    break
             if surf_src >= 0 and self.cache.entries[surf_src].mesh.triangle_count() > 0:
                 surf_mesh_hold = self.cache.entries[surf_src].mesh.copy()
                 surf_mesh_ptr = Int(Pointer(to=surf_mesh_hold))
+                # Build BVH8 static mesh collider (and heightfield when present) for exact physics raycasts & settling
+                var n_verts = surf_mesh_hold.vertex_count()
+                if n_verts >= 3 and len(surf_mesh_hold.indices) >= 3:
+                    var bvh_verts = List[Vec3](capacity=n_verts)
+                    for vi in range(n_verts):
+                        bvh_verts.append(
+                            Vec3(
+                                surf_mesh_hold.positions[vi * 3],
+                                surf_mesh_hold.positions[vi * 3 + 1],
+                                surf_mesh_hold.positions[vi * 3 + 2],
+                            )
+                        )
+                    var bvh_idx = List[Int32](capacity=len(surf_mesh_hold.indices))
+                    for ii in range(len(surf_mesh_hold.indices)):
+                        bvh_idx.append(Int32(surf_mesh_hold.indices[ii]))
+                    var bvh = Bvh8MeshCollider.build(bvh_verts, bvh_idx)
+                    if len(bvh.triangles) > 0:
+                        _ = layout_phys.add_static_mesh(bvh)
+                        phys_ptr = Int(Pointer(to=layout_phys))
+                if self.cache.entries[surf_src].heightfield.nx >= 2 and self.cache.entries[surf_src].heightfield.nz >= 2:
+                    _ = layout_phys.add_heightfield(self.cache.entries[surf_src].heightfield)
+                    phys_ptr = Int(Pointer(to=layout_phys))
+                if want_nav and surf_mesh_hold.triangle_count() <= 16000:
+                    var nav_cfg = NavMeshConfig()
+                    nav_cfg.cell_size = max(Float32(0.4), nd.get_param("nav_cell_size", Float32(0.75)))
+                    var tri_a = List[Vec3]()
+                    var tri_b = List[Vec3]()
+                    var tri_c = List[Vec3]()
+                    var n_tris = len(surf_mesh_hold.indices) // 3
+                    tri_a.reserve(n_tris); tri_b.reserve(n_tris); tri_c.reserve(n_tris)
+                    for ti in range(n_tris):
+                        var i0 = surf_mesh_hold.indices[ti * 3]
+                        var i1 = surf_mesh_hold.indices[ti * 3 + 1]
+                        var i2 = surf_mesh_hold.indices[ti * 3 + 2]
+                        if i0 >= 0 and i1 >= 0 and i2 >= 0 and i0 < n_verts and i1 < n_verts and i2 < n_verts:
+                            tri_a.append(Vec3(surf_mesh_hold.positions[i0 * 3], surf_mesh_hold.positions[i0 * 3 + 1], surf_mesh_hold.positions[i0 * 3 + 2]))
+                            tri_b.append(Vec3(surf_mesh_hold.positions[i1 * 3], surf_mesh_hold.positions[i1 * 3 + 1], surf_mesh_hold.positions[i1 * 3 + 2]))
+                            tri_c.append(Vec3(surf_mesh_hold.positions[i2 * 3], surf_mesh_hold.positions[i2 * 3 + 1], surf_mesh_hold.positions[i2 * 3 + 2]))
+                    if len(tri_a) > 0:
+                        layout_nav = NavMesh.build_from_triangle_lists(tri_a, tri_b, tri_c, nav_cfg)
+                        if layout_nav.poly_count() > 0:
+                            nav_ptr = Int(Pointer(to=layout_nav))
                 if len(proxies) > 0:
                     var y_acc = Float32(0.0)
                     for pi in range(len(proxies)):
@@ -1061,10 +1141,12 @@ struct WorldRecipeGraph(Copyable, Movable):
                 ground_y,
                 True,
                 Float32(-9.81),
-                0,
-                0,
+                phys_ptr,
+                nav_ptr,
                 surf_mesh_ptr,
             )
+            keep(layout_phys)
+            keep(layout_nav)
             keep(surf_mesh_hold)
             # Only snap unconstrained proxies onto upstream terrain when no vertical constraints were authored
             var has_vertical_constraint = False
@@ -1228,7 +1310,7 @@ struct WorldRecipeGraph(Copyable, Movable):
         def _v3j(v: Vec3) -> String:
             return "[" + String(Float64(v.x)) + "," + String(Float64(v.y)) + "," + String(Float64(v.z)) + "]"
 
-        var out = String('{"flint_recipe":2,"extra_content_salt":') + String(self.extra_content_salt) + ',"nodes":['
+        var out = String('{"flint_recipe":4,"extra_content_salt":') + String(self.extra_content_salt) + ',"nodes":['
         for i in range(len(self.nodes)):
             if i > 0:
                 out += ","
@@ -1309,8 +1391,10 @@ struct WorldRecipeGraph(Copyable, Movable):
                     out += '{"entity_id":' + String(lp.entity_id)
                     out += ',"name":' + _escape_json_str(lp.name)
                     out += ',"pos":' + _v3j(lp.position)
+                    out += ',"rot":[' + String(Float64(lp.rotation.x)) + "," + String(Float64(lp.rotation.y)) + "," + String(Float64(lp.rotation.z)) + "," + String(Float64(lp.rotation.w)) + "]"
                     out += ',"half_extents":' + _v3j(lp.local_half_extents)
                     out += ',"scale":' + _v3j(lp.scale)
+                    out += ',"mass":' + String(Float64(lp.mass))
                     out += ',"movable":' + ("true" if lp.movable else "false") + "}"
                 out += '],"layout_constraints":['
                 for lci in range(len(pl.layout_constraints)):
@@ -1322,11 +1406,40 @@ struct WorldRecipeGraph(Copyable, Movable):
                     out += ',"target":' + String(lc.target_entity_id)
                     out += ',"target_pos":' + _v3j(lc.target_pos)
                     out += ',"has_target_pos":' + ("true" if lc.has_target_pos else "false")
+                    out += ',"start_pos":' + _v3j(lc.start_pos)
+                    out += ',"goal_pos":' + _v3j(lc.goal_pos)
                     out += ',"min_m":' + String(Float64(lc.min_m))
                     out += ',"max_m":' + String(Float64(lc.max_m))
                     out += ',"margin_m":' + String(Float64(lc.margin_m))
+                    out += ',"width_m":' + String(Float64(lc.width_m))
+                    out += ',"align_normal":' + ("true" if lc.align_normal else "false")
+                    out += ',"want_visible":' + ("true" if lc.want_visible else "false")
+                    out += ',"yaw_only":' + ("true" if lc.yaw_only else "false")
                     out += ',"face":' + String(lc.face) + "}"
-                out += "]"
+                ref la = pl.layout_arrangement
+                out += '],"layout_arrangement":{"kind":' + String(la.kind)
+                out += ',"target_entity_id":' + String(la.target_entity_id)
+                out += ',"center":' + _v3j(la.center)
+                out += ',"has_center":' + ("true" if la.has_center else "false")
+                out += ',"radius_m":' + String(Float64(la.radius_m))
+                out += ',"start_angle_deg":' + String(Float64(la.start_angle_deg))
+                out += ',"face_inward":' + ("true" if la.face_inward else "false")
+                out += ',"cols":' + String(la.cols)
+                out += ',"rows":' + String(la.rows)
+                out += ',"spacing_x":' + String(Float64(la.spacing_x))
+                out += ',"spacing_z":' + String(Float64(la.spacing_z))
+                out += ',"margin_m":' + String(Float64(la.margin_m))
+                out += ',"waypoints":['
+                for wi in range(len(la.waypoints)):
+                    if wi > 0:
+                        out += ","
+                    out += _v3j(la.waypoints[wi])
+                out += '],"align_tangent":' + ("true" if la.align_tangent else "false")
+                out += ',"min_dist":' + String(Float64(la.min_dist))
+                out += ',"align_normal":' + ("true" if la.align_normal else "false")
+                out += ',"scale_min":' + String(Float64(la.scale_min))
+                out += ',"scale_max":' + String(Float64(la.scale_max))
+                out += ',"yaw_jitter":' + String(Float64(la.yaw_jitter)) + "}"
             out += "}}"
 
         # Serialize SplineNetworkGraph
@@ -1532,13 +1645,24 @@ struct WorldRecipeGraph(Copyable, Movable):
                 if nd.payload.has_layout and lp_arr >= 0:
                     for lpi in range(doc.array_size(lp_arr)):
                         var lpo = doc.at(lp_arr, lpi)
+                        var q_rot = Quat.identity()
+                        var rot_a = doc.object_get(lpo, "rot")
+                        if rot_a >= 0 and doc.array_size(rot_a) >= 4:
+                            q_rot = Quat(
+                                Float32(doc.number(doc.at(rot_a, 0), 0.0)),
+                                Float32(doc.number(doc.at(rot_a, 1), 0.0)),
+                                Float32(doc.number(doc.at(rot_a, 2), 0.0)),
+                                Float32(doc.number(doc.at(rot_a, 3), 1.0)),
+                            )
                         nd.payload.layout_proxies.append(
                             LayoutEntityProxy(
                                 entity_id=doc.integer(doc.object_get(lpo, "entity_id"), lpi),
                                 name=doc.text(doc.object_get(lpo, "name"), ""),
                                 position=_read_v3(doc, doc.object_get(lpo, "pos")),
+                                rotation=q_rot,
                                 scale=_read_v3(doc, doc.object_get(lpo, "scale"), Vec3(1.0, 1.0, 1.0)),
                                 local_half_extents=_read_v3(doc, doc.object_get(lpo, "half_extents"), Vec3(0.5, 0.5, 0.5)),
+                                mass=Float32(doc.number(doc.object_get(lpo, "mass"), 0.0)),
                                 movable=doc.boolean(doc.object_get(lpo, "movable"), False),
                             )
                         )
@@ -1551,11 +1675,42 @@ struct WorldRecipeGraph(Copyable, Movable):
                         lc.target_entity_id = doc.integer(doc.object_get(lco, "target"), -1)
                         lc.target_pos = _read_v3(doc, doc.object_get(lco, "target_pos"))
                         lc.has_target_pos = doc.boolean(doc.object_get(lco, "has_target_pos"), False)
+                        lc.start_pos = _read_v3(doc, doc.object_get(lco, "start_pos"))
+                        lc.goal_pos = _read_v3(doc, doc.object_get(lco, "goal_pos"))
                         lc.min_m = Float32(doc.number(doc.object_get(lco, "min_m"), 0.0))
                         lc.max_m = Float32(doc.number(doc.object_get(lco, "max_m"), 100.0))
                         lc.margin_m = Float32(doc.number(doc.object_get(lco, "margin_m"), 0.0))
+                        lc.width_m = Float32(doc.number(doc.object_get(lco, "width_m"), 1.2))
+                        lc.align_normal = doc.boolean(doc.object_get(lco, "align_normal"), False)
+                        lc.want_visible = doc.boolean(doc.object_get(lco, "want_visible"), True)
+                        lc.yaw_only = doc.boolean(doc.object_get(lco, "yaw_only"), True)
                         lc.face = doc.integer(doc.object_get(lco, "face"), 0)
                         nd.payload.layout_constraints.append(lc^)
+                var la_obj = doc.object_get(pl_obj, "layout_arrangement")
+                if nd.payload.has_layout and la_obj >= 0:
+                    var la = LayoutArrangement(doc.integer(doc.object_get(la_obj, "kind"), 0))
+                    la.target_entity_id = doc.integer(doc.object_get(la_obj, "target_entity_id"), -1)
+                    la.center = _read_v3(doc, doc.object_get(la_obj, "center"))
+                    la.has_center = doc.boolean(doc.object_get(la_obj, "has_center"), False)
+                    la.radius_m = Float32(doc.number(doc.object_get(la_obj, "radius_m"), 3.0))
+                    la.start_angle_deg = Float32(doc.number(doc.object_get(la_obj, "start_angle_deg"), 0.0))
+                    la.face_inward = doc.boolean(doc.object_get(la_obj, "face_inward"), True)
+                    la.cols = doc.integer(doc.object_get(la_obj, "cols"), 0)
+                    la.rows = doc.integer(doc.object_get(la_obj, "rows"), 0)
+                    la.spacing_x = Float32(doc.number(doc.object_get(la_obj, "spacing_x"), 2.0))
+                    la.spacing_z = Float32(doc.number(doc.object_get(la_obj, "spacing_z"), 2.0))
+                    la.margin_m = Float32(doc.number(doc.object_get(la_obj, "margin_m"), 0.0))
+                    var wp_arr = doc.object_get(la_obj, "waypoints")
+                    if wp_arr >= 0:
+                        for wi in range(doc.array_size(wp_arr)):
+                            la.waypoints.append(_read_v3(doc, doc.at(wp_arr, wi)))
+                    la.align_tangent = doc.boolean(doc.object_get(la_obj, "align_tangent"), True)
+                    la.min_dist = Float32(doc.number(doc.object_get(la_obj, "min_dist"), 1.0))
+                    la.align_normal = doc.boolean(doc.object_get(la_obj, "align_normal"), False)
+                    la.scale_min = Float32(doc.number(doc.object_get(la_obj, "scale_min"), 1.0))
+                    la.scale_max = Float32(doc.number(doc.object_get(la_obj, "scale_max"), 1.0))
+                    la.yaw_jitter = Float32(doc.number(doc.object_get(la_obj, "yaw_jitter"), 0.0))
+                    nd.payload.layout_arrangement = la^
             g.nodes.append(nd^)
 
         # Restore SplineNetworkGraph
@@ -1695,7 +1850,7 @@ struct WorldRecipeGraph(Copyable, Movable):
         return g^
 
     def write_bin(self, mut out: BlobWriter):
-        out.begin(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V3)
+        out.begin(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V4)
         out.integer(len(self.nodes))
         for i in range(len(self.nodes)):
             ref nd = self.nodes[i]
@@ -1765,6 +1920,8 @@ struct WorldRecipeGraph(Copyable, Movable):
                     out.vec3(lp.local_half_extents)
                     out.vec3(lp.scale)
                     out.boolean(lp.movable)
+                    out.f32(lp.rotation.x); out.f32(lp.rotation.y); out.f32(lp.rotation.z); out.f32(lp.rotation.w)
+                    out.f32(lp.mass)
                 out.integer(len(pl.layout_constraints))
                 for lci in range(len(pl.layout_constraints)):
                     ref lc = pl.layout_constraints[lci]
@@ -1777,6 +1934,34 @@ struct WorldRecipeGraph(Copyable, Movable):
                     out.f32(lc.max_m)
                     out.f32(lc.margin_m)
                     out.integer(lc.face)
+                    out.vec3(lc.start_pos)
+                    out.vec3(lc.goal_pos)
+                    out.f32(lc.width_m)
+                    out.boolean(lc.align_normal)
+                    out.boolean(lc.want_visible)
+                    out.boolean(lc.yaw_only)
+                ref la = pl.layout_arrangement
+                out.integer(la.kind)
+                out.integer(la.target_entity_id)
+                out.vec3(la.center)
+                out.boolean(la.has_center)
+                out.f32(la.radius_m)
+                out.f32(la.start_angle_deg)
+                out.boolean(la.face_inward)
+                out.integer(la.cols)
+                out.integer(la.rows)
+                out.f32(la.spacing_x)
+                out.f32(la.spacing_z)
+                out.f32(la.margin_m)
+                out.integer(len(la.waypoints))
+                for wi in range(len(la.waypoints)):
+                    out.vec3(la.waypoints[wi])
+                out.boolean(la.align_tangent)
+                out.f32(la.min_dist)
+                out.boolean(la.align_normal)
+                out.f32(la.scale_min)
+                out.f32(la.scale_max)
+                out.f32(la.yaw_jitter)
 
         # Lossless binary tail: salt, splines, sdf_graph, biome_layers, wfc_tileset
         out.u64(self.extra_content_salt)
@@ -1864,7 +2049,7 @@ struct WorldRecipeGraph(Copyable, Movable):
 
     @staticmethod
     def read_bin(mut reader: BlobReader) raises -> Self:
-        var blob_ver = reader.enter(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V3)
+        var blob_ver = reader.enter(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V4)
         var g = Self()
         var n_nodes = reader.integer()
         for _ in range(max(0, n_nodes)):
@@ -1943,13 +2128,20 @@ struct WorldRecipeGraph(Copyable, Movable):
                         var lhe = reader.vec3()
                         var lsc = reader.vec3()
                         var lmov = reader.boolean()
+                        var lrot = Quat.identity()
+                        var lmass = Float32(0.0)
+                        if blob_ver >= RECIPE_BLOB_VERSION_V4:
+                            lrot = Quat(reader.f32(), reader.f32(), reader.f32(), reader.f32())
+                            lmass = reader.f32()
                         nd.payload.layout_proxies.append(
                             LayoutEntityProxy(
                                 entity_id=eid,
                                 name=lname,
                                 position=lpos,
+                                rotation=lrot,
                                 scale=lsc,
                                 local_half_extents=lhe,
+                                mass=lmass,
                                 movable=lmov,
                             )
                         )
@@ -1964,7 +2156,37 @@ struct WorldRecipeGraph(Copyable, Movable):
                         lc.max_m = reader.f32()
                         lc.margin_m = reader.f32()
                         lc.face = reader.integer()
+                        if blob_ver >= RECIPE_BLOB_VERSION_V4:
+                            lc.start_pos = reader.vec3()
+                            lc.goal_pos = reader.vec3()
+                            lc.width_m = reader.f32()
+                            lc.align_normal = reader.boolean()
+                            lc.want_visible = reader.boolean()
+                            lc.yaw_only = reader.boolean()
                         nd.payload.layout_constraints.append(lc^)
+                    if blob_ver >= RECIPE_BLOB_VERSION_V4:
+                        var la = LayoutArrangement(reader.integer())
+                        la.target_entity_id = reader.integer()
+                        la.center = reader.vec3()
+                        la.has_center = reader.boolean()
+                        la.radius_m = reader.f32()
+                        la.start_angle_deg = reader.f32()
+                        la.face_inward = reader.boolean()
+                        la.cols = reader.integer()
+                        la.rows = reader.integer()
+                        la.spacing_x = reader.f32()
+                        la.spacing_z = reader.f32()
+                        la.margin_m = reader.f32()
+                        var n_wp = reader.integer()
+                        for _ in range(max(0, n_wp)):
+                            la.waypoints.append(reader.vec3())
+                        la.align_tangent = reader.boolean()
+                        la.min_dist = reader.f32()
+                        la.align_normal = reader.boolean()
+                        la.scale_min = reader.f32()
+                        la.scale_max = reader.f32()
+                        la.yaw_jitter = reader.f32()
+                        nd.payload.layout_arrangement = la^
             g.nodes.append(nd^)
 
         if reader.remaining() >= 16:

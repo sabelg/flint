@@ -1,13 +1,55 @@
 """Tests for Pure-Mojo CSG Brush Level Builder & Invariant Auditor (`flint.procedural.brush_level`)."""
+from std.collections import List
 from std.math import abs
 from std.testing import assert_equal, assert_true
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
 from flint.procedural.brush_level import (
     BrushLevel,
     audit_level_leaks,
     audit_navigation_and_flanks,
     audit_sightlines_and_cover,
 )
+from flint.procedural.layout_solver import (
+    ARRANGE_RING_AROUND,
+    CONSTRAINT_KEEP_WALKABLE_CORRIDOR,
+    CONSTRAINT_LINE_OF_SIGHT,
+    LayoutArrangement,
+    LayoutConstraint,
+    LayoutEntityProxy,
+)
+from flint.procedural.pbr_atlas import (
+    make_stage_material_from_pbr,
+    synthesize_atlas_material,
+    verify_pbr_set,
+)
+from flint.procedural.terrain_graph import (
+    PagedTerrainAtlas,
+    PagedTerrainStreamer,
+    build_cdlod_geomorph_surface_shader,
+)
+from flint.procedural.world_recipe import WorldRecipeGraph
+from flint.render.stage_material import TextureUploadTarget
+
+
+struct _MockTexTarget(TextureUploadTarget):
+    var next_slot: Int
+
+    def __init__(out self):
+        self.next_slot = 1
+
+    def upload_procedural_texture(
+        mut self,
+        pixels_argb: List[UInt32],
+        w: Int,
+        h: Int,
+        kind: Int,
+        srgb: Bool = True,
+        generate_mips: Bool = True,
+    ) -> Int:
+        var s = self.next_slot
+        self.next_slot += 1
+        return s
 
 
 def test_sealed_vs_leaking_room() raises:
@@ -107,7 +149,103 @@ def test_symmetric_arena_flanks_sightlines_and_map() raises:
     assert_true(map_txt.find("alpha_bravo") >= 0)
 
 
+def test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4() raises:
+    # 1. #077 ShaderIR CDLOD geomorphing + zero CPU mesh rebuild on morph deltas + coarse splat_u24 albedo
+    var shader = build_cdlod_geomorph_surface_shader(Float32(0.45), Float32(128.0), Float32(4.0))
+    var spv = shader.compile_spirv_wpo_vertex()
+    assert_true(len(spv) > 20, "CDLOD geomorph ShaderIR must compile to valid SPIR-V WPO vertex shader")
+    assert_true(shader.compile_wpo_wgsl().byte_length() > 32)
+    assert_true(shader.compile_wpo_glsl_es300().byte_length() > 32)
+
+    var atlas = PagedTerrainAtlas.generate_km_world(4, 4, 8, 2, Float32(4.0), Float32(36.0), Float32(0.01), Float32(0.45), 77)
+    var coarse = atlas.build_block_lod_mesh(0, 0, 2, 1, Float32(0.0), Float32(4.0))
+    assert_true(coarse.vertex_count() > 20)
+    # Verify coarse block samples splat_u24 biome albedo instead of flat (128, 152, 116)
+    var varied_colors = 0
+    for vi in range(coarse.vertex_count()):
+        var r = coarse.colors[vi * 4 + 0]
+        var g = coarse.colors[vi * 4 + 1]
+        var b = coarse.colors[vi * 4 + 2]
+        if r != UInt8(128) or g != UInt8(152) or b != UInt8(116):
+            varied_colors += 1
+    assert_true(varied_colors > 0, "Coarse CDLOD block must sample splat_u24 biome albedo")
+
+    var streamer = PagedTerrainStreamer(Float32(48.0), Float32(64.0))
+    _ = streamer.update(atlas, Vec3(10.0, 20.0, 10.0))
+    var builds_after_init = streamer.cpu_mesh_rebuilds
+    var relods_after_init = streamer.tiles_re_loded
+    # Small camera step that shifts morph_factor without changing LOD should NOT rebuild CPU meshes
+    _ = streamer.update(atlas, Vec3(11.5, 20.0, 11.5))
+    assert_equal(streamer.cpu_mesh_rebuilds - builds_after_init, streamer.tiles_re_loded - relods_after_init)
+
+    # 2. #080 JobPool-parallelized PBR atlas + extended 4-slot binding (bent_normal, aux, height, weather_mask)
+    var pbr = synthesize_atlas_material("asphalt_road_worn", 64, UInt32(101))
+    var vrep = verify_pbr_set(pbr)
+    assert_true(vrep.passed, "Parallel JobPool HBAO PBR bake must pass physical verifier")
+    var mock_t = _MockTexTarget()
+    var wmask = List[UInt32](length=16 * 16, fill=UInt32(0xFF4080C0))
+    var sm = make_stage_material_from_pbr(pbr, mock_t, weather_mask_px=wmask, weather_mask_w=16, weather_mask_h=16)
+    assert_true(sm.asset.bent_normal_slot != UInt16(0xFFFF), "bent_normal_slot must be bound")
+    assert_true(sm.asset.aux_slot != UInt16(0xFFFF), "aux_slot must be bound")
+    assert_true(sm.asset.height_slot != UInt16(0xFFFF), "height_slot must be bound")
+    assert_true(sm.asset.weather_mask_slot != UInt16(0xFFFF), "weather_mask_slot must be bound")
+
+    # 3. #081 WorldRecipeGraph V4 JSON + binary round-trip + hashing + BVH/NavMesh-backed LAYOUT_SOLVE
+    var g = WorldRecipeGraph()
+    var bl = BrushLevel("v4_arena")
+    _ = bl.add_box(Vec3(-12.0, -0.5, -12.0), Vec3(12.0, 0.0, 12.0), "floor")
+    bl.add_entity("spawn_point", Vec3(-6.0, 0.5, 0.0), "alpha_spawn", Float32(90.0))
+    var bnid = g.add_brush_level_node("arena_csg", bl^)
+
+    var proxies = List[LayoutEntityProxy]()
+    proxies.append(LayoutEntityProxy(entity_id=1, name="crate_a", position=Vec3(0.0, 1.0, 0.0), rotation=Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.5)), local_half_extents=Vec3(0.5, 0.5, 0.5), mass=Float32(12.0), movable=True))
+    var constraints = List[LayoutConstraint]()
+    var lc = LayoutConstraint(CONSTRAINT_KEEP_WALKABLE_CORRIDOR)
+    lc.subject_entity_id = 1
+    lc.start_pos = Vec3(-8.0, 0.2, 0.0)
+    lc.goal_pos = Vec3(8.0, 0.2, 0.0)
+    lc.width_m = Float32(2.4)
+    lc.align_normal = True
+    lc.want_visible = False
+    lc.yaw_only = False
+    constraints.append(lc^)
+    var arr = LayoutArrangement(ARRANGE_RING_AROUND)
+    arr.radius_m = Float32(4.5)
+    arr.waypoints.append(Vec3(1.0, 0.0, 2.0))
+    var lnid = g.add_layout_solve_node("solve_crates", proxies^, constraints^, 17, [bnid])
+    g.nodes[lnid].payload.layout_arrangement = arr^
+    var cp_nid = g.add_city_program_node("city_prog", '{"program":"tower","stories":4}', 19)
+
+    var h0 = g.nodes[lnid].payload.content_hash()
+    var json_v4 = g.to_json()
+    assert_true(json_v4.find('"flint_recipe":4') >= 0)
+    var g_json = WorldRecipeGraph.from_json(json_v4)
+    assert_equal(g_json.nodes[lnid].payload.content_hash(), h0)
+    assert_equal(len(g_json.nodes[bnid].payload.brush_level.entities), 1)
+    assert_true(abs(g_json.nodes[lnid].payload.layout_constraints[0].width_m - Float32(2.4)) < Float32(1e-3))
+    assert_true(g_json.nodes[lnid].payload.layout_constraints[0].align_normal)
+    assert_true(not g_json.nodes[lnid].payload.layout_constraints[0].want_visible)
+    assert_equal(g_json.nodes[lnid].payload.layout_arrangement.kind, ARRANGE_RING_AROUND)
+    assert_equal(len(g_json.nodes[lnid].payload.layout_arrangement.waypoints), 1)
+    assert_equal(g_json.nodes[cp_nid].payload.city_program_json, '{"program":"tower","stories":4}')
+
+    var bw = BlobWriter()
+    g.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var g_bin = WorldRecipeGraph.read_bin(br)
+    assert_equal(g_bin.nodes[lnid].payload.content_hash(), h0)
+    assert_equal(len(g_bin.nodes[bnid].payload.brush_level.entities), 1)
+    assert_true(abs(g_bin.nodes[lnid].payload.layout_constraints[0].start_pos.x - Float32(-8.0)) < Float32(1e-3))
+    assert_equal(g_bin.nodes[lnid].payload.layout_arrangement.kind, ARRANGE_RING_AROUND)
+    assert_equal(g_bin.nodes[cp_nid].payload.city_program_json, '{"program":"tower","stories":4}')
+
+    # Evaluate graph exercising BVH + NavMesh backed RECIPE_OP_LAYOUT_SOLVE
+    var eval_out = g_bin.evaluate()
+    assert_true(len(eval_out.layout_result.transforms) == 1)
+
+
 def main() raises:
     test_sealed_vs_leaking_room()
     test_symmetric_arena_flanks_sightlines_and_map()
+    test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4()
     print("[PASS] test_flint_v5_brush_level")

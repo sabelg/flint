@@ -84,6 +84,7 @@ HOST_ONLY_STAGE3D_METHODS: Dict[str, str] = {
     "entity_of": "Returns raw ECS Entity (guest exposes entity_of_raw -> UInt64)",
     "handle_for": "Takes raw ECS Entity handle (host-side ECS lookup)",
     "latest_audio_telemetry": "Returns AudioReactiveTelemetry from audio subsystem",
+    "pick_3dtiles_feature_at": "Host-side 3D Tiles 1.1 _BATCHID/BatchTable feature pick returning TileFeaturePickHit",
     "set_audio_telemetry": "Takes AudioReactiveTelemetry from audio subsystem",
     "set_biome_weather": "Takes BiomeWeatherState from audio/weather subsystem",
     "set_lut3d": "Takes CubeLut3D volume buffer (guests use set_lut3d_preset)",

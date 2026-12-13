@@ -346,6 +346,35 @@ def bake_interior_windowbox_atlas_512() -> Tuple[List[UInt32], List[Vec3], List[
     return (albedo^, normals^, orm^)
 
 
+def pack_windowbox_normal_argb_512(normals: List[Vec3]) -> List[UInt32]:
+    """Packs tangent-space windowbox `Vec3` normals into `0xFF_RR_GG_BB` normal-map pixels."""
+    var n = len(normals)
+    var out = List[UInt32](length=n, fill=UInt32(0xFF8080FF))
+    for i in range(n):
+        var v = normals[i].normalized()
+        var r = max(0, min(255, Int((v.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        var g = max(0, min(255, Int((v.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        var b = max(0, min(255, Int((v.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        out[i] = UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+    return out^
+
+
+def bake_windowbox_emissive_rgb_512(albedo: List[UInt32], orm_argb: List[UInt32]) -> List[UInt32]:
+    """Derives true RGB interior-lit emissive pixels by modulating `albedo` RGB with `orm_argb` alpha emission mask."""
+    var n = min(len(albedo), len(orm_argb))
+    var out = List[UInt32](length=n, fill=UInt32(0xFF000000))
+    for i in range(n):
+        var a = Int((orm_argb[i] >> 24) & UInt32(0xFF))
+        if a <= 0:
+            continue
+        var alb = albedo[i]
+        var r = (Int((alb >> 16) & UInt32(0xFF)) * a) // 255
+        var g = (Int((alb >> 8) & UInt32(0xFF)) * a) // 255
+        var b = (Int(alb & UInt32(0xFF)) * a) // 255
+        out[i] = UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+    return out^
+
+
 # ============================================================================
 # 2. `512x512` Neo-Tokyo / Night-City Kanji & SDF Illustrated Billboards (`0..7`)
 # ============================================================================

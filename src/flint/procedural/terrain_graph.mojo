@@ -26,12 +26,87 @@ from flint.procedural.shapes import merge
 from flint.procedural.geology import StrataColumn
 from flint.procedural.fluvial_erosion import _priority_flood_receivers_rect
 from flint.physics.shapes_v5 import HeightfieldCollider
+from flint.render.shader_dsl import ShaderDsl, ShaderParamBlock
+from flint.render.surface_shader import (
+    SURFACE_SHADING_PBR_STANDARD,
+    SurfaceShader,
+    SurfaceShaderInputs,
+    SurfaceShaderOutputs,
+)
 
 comptime SPLINE_KIND_ROAD: Int = 0
 comptime SPLINE_KIND_RIVER: Int = 1
 
 comptime PAGED_TILE_CORE_DEFAULT: Int = 128
 comptime PAGED_TILE_HALO_DEFAULT: Int = 2
+comptime CDLOD_MORPH_DELTA_SCALE_M: Float32 = Float32(16.0)
+
+
+@always_inline
+def _encode_cdlod_morph_delta_u8(delta_h: Float32, scale_m: Float32 = CDLOD_MORPH_DELTA_SCALE_M) -> UInt8:
+    """Packs signed CDLOD vertex height delta `parent_h - h` into `[0, 255]` (`128 == 0.0`)."""
+    var s = max(Float32(0.25), scale_m)
+    var norm = Float32(0.5) + max(Float32(-0.5), min(Float32(0.5), delta_h / (Float32(2.0) * s)))
+    return UInt8(max(0, min(255, Int(norm * Float32(255.0) + Float32(0.5)))))
+
+
+@always_inline
+def _splat_u24_to_rgb(sp: UInt32) -> Tuple[UInt8, UInt8, UInt8]:
+    """Unpacks 24-bit biome splat weights `(rock, sediment, wet, grass)` into RGB vertex albedo."""
+    var w_rock = Float32(sp & UInt32(0xFF)) * Float32(1.0 / 255.0)
+    var w_sed = Float32((sp >> UInt32(8)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
+    var w_wet = Float32((sp >> UInt32(16)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
+    var w_grass = max(Float32(0.0), Float32(1.0) - min(Float32(1.0), w_rock + w_sed + w_wet))
+    var al_r = w_grass * Float32(0.25) + w_rock * Float32(0.43) + w_sed * Float32(0.51) + w_wet * Float32(0.18)
+    var al_g = w_grass * Float32(0.37) + w_rock * Float32(0.41) + w_sed * Float32(0.43) + w_wet * Float32(0.23)
+    var al_b = w_grass * Float32(0.17) + w_rock * Float32(0.38) + w_sed * Float32(0.31) + w_wet * Float32(0.19)
+    return (
+        UInt8(max(0, min(255, Int(al_r * Float32(255.0) + Float32(0.5))))),
+        UInt8(max(0, min(255, Int(al_g * Float32(255.0) + Float32(0.5))))),
+        UInt8(max(0, min(255, Int(al_b * Float32(255.0) + Float32(0.5))))),
+    )
+
+
+def make_cdlod_morph_params(
+    morph_factor: Float32 = Float32(0.0),
+    tile_span_m: Float32 = Float32(128.0),
+    grid_step_m: Float32 = Float32(1.0),
+    morph_delta_scale_m: Float32 = CDLOD_MORPH_DELTA_SCALE_M,
+) -> ShaderParamBlock:
+    """Creates per-instance GPU CDLOD geomorphing `ShaderParamBlock` uniforms."""
+    var params = ShaderParamBlock()
+    _ = params.param_float("morph_factor", default=max(Float32(0.0), min(Float32(1.0), morph_factor)), min_val=Float32(0.0), max_val=Float32(1.0))
+    _ = params.param_float("tile_span_m", default=max(Float32(1.0), tile_span_m), min_val=Float32(1.0), max_val=Float32(65536.0))
+    _ = params.param_float("grid_step_m", default=max(Float32(0.05), grid_step_m), min_val=Float32(0.05), max_val=Float32(1024.0))
+    _ = params.param_float("morph_delta_scale_m", default=max(Float32(0.25), morph_delta_scale_m), min_val=Float32(0.25), max_val=Float32(512.0))
+    return params^
+
+
+def _eval_cdlod_geomorph_wpo(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    """ShaderIR vertex-WPO CDLOD geomorphing over static per-LOD tile meshes using per-instance `morph_factor`."""
+    var morph_f = inp.param_f32(0)
+    var dh_scale = inp.param_f32(3)
+    var decoded_dh = (inp.vertex_ao - dsl.f32(0.5)) * (dh_scale * dsl.f32(2.0))
+    var dy = decoded_dh * morph_f
+    var wpo = dsl.vec3(dsl.f32(0.0), dy, dsl.f32(0.0))
+    return SurfaceShaderOutputs(
+        base_color=inp.color,
+        roughness=dsl.f32(0.86),
+        metallic=dsl.f32(0.0),
+        world_pos_offset=wpo,
+    )
+
+
+def build_cdlod_geomorph_surface_shader(
+    morph_factor: Float32 = Float32(0.0),
+    tile_span_m: Float32 = Float32(128.0),
+    grid_step_m: Float32 = Float32(1.0),
+    morph_delta_scale_m: Float32 = CDLOD_MORPH_DELTA_SCALE_M,
+) -> SurfaceShader:
+    """Builds a ShaderIR `SurfaceShader` performing GPU vertex-shader CDLOD geomorphing
+    (`compile_ir`, `compile_spirv_wpo_vertex`, `compile_wpo_wgsl`, `compile_wpo_glsl_es300`)."""
+    var shader = SurfaceShader("cdlod_gpu_geomorph", _eval_cdlod_geomorph_wpo, SURFACE_SHADING_PBR_STANDARD)
+    return shader.with_params(make_cdlod_morph_params(morph_factor, tile_span_m, grid_step_m, morph_delta_scale_m))
 
 comptime _DEG_TO_RAD: Float32 = 0.01745329252
 
@@ -1263,25 +1338,23 @@ struct PagedTerrainTile(Copyable, Movable):
                 var bx = cx + self.halo
                 var wx = self.world_x(cx)
                 var idx = bz * self.stride + bx
-                var h = self.heights[idx]
-
-                # CDLOD geomorph: blend odd-indexed vertices toward their coarse-grid parents
-                if morph > Float32(1.0e-4):
-                    var odd_x = (jx & 1) != 0 and jx > 0 and jx < gx_count - 1
-                    var odd_z = (jz & 1) != 0 and jz > 0 and jz < gz_count - 1
-                    if odd_x and odd_z:
-                        var h00 = self.heights[self.core_idx(max(0, cx - step), max(0, cz - step))]
-                        var h11 = self.heights[self.core_idx(min(self.core_size, cx + step), min(self.core_size, cz + step))]
-                        var h_coarse = (h00 + h11) * Float32(0.5)
-                        h = h + (h_coarse - h) * morph
-                    elif odd_x:
-                        var hl = self.heights[self.core_idx(max(0, cx - step), cz)]
-                        var hr = self.heights[self.core_idx(min(self.core_size, cx + step), cz)]
-                        h = h + ((hl + hr) * Float32(0.5) - h) * morph
-                    elif odd_z:
-                        var hd = self.heights[self.core_idx(cx, max(0, cz - step))]
-                        var hu = self.heights[self.core_idx(cx, min(self.core_size, cz + step))]
-                        h = h + ((hd + hu) * Float32(0.5) - h) * morph
+                var h_base = self.heights[idx]
+                var morph_dh = Float32(0.0)
+                var odd_x = (jx & 1) != 0 and jx > 0 and jx < gx_count - 1
+                var odd_z = (jz & 1) != 0 and jz > 0 and jz < gz_count - 1
+                if odd_x and odd_z:
+                    var h00 = self.heights[self.core_idx(max(0, cx - step), max(0, cz - step))]
+                    var h11 = self.heights[self.core_idx(min(self.core_size, cx + step), min(self.core_size, cz + step))]
+                    morph_dh = (h00 + h11) * Float32(0.5) - h_base
+                elif odd_x:
+                    var hl = self.heights[self.core_idx(max(0, cx - step), cz)]
+                    var hr = self.heights[self.core_idx(min(self.core_size, cx + step), cz)]
+                    morph_dh = (hl + hr) * Float32(0.5) - h_base
+                elif odd_z:
+                    var hd = self.heights[self.core_idx(cx, max(0, cz - step))]
+                    var hu = self.heights[self.core_idx(cx, min(self.core_size, cz + step))]
+                    morph_dh = (hd + hu) * Float32(0.5) - h_base
+                var h = h_base + morph_dh * morph if morph > Float32(1.0e-4) else h_base
 
                 var dhdx = (self.heights[bz * self.stride + min(self.stride - 1, bx + 1)] - self.heights[bz * self.stride + max(0, bx - 1)]) * inv_2cs
                 var dhdz = (self.heights[min(self.stride - 1, bz + 1) * self.stride + bx] - self.heights[max(0, bz - 1) * self.stride + bx]) * inv_2cs
@@ -1295,19 +1368,12 @@ struct PagedTerrainTile(Copyable, Movable):
                 m.texcoords.append(Float32(cx) * inv_core)
                 m.texcoords.append(Float32(cz) * inv_core)
 
-                var sp = self.splat_u24[idx]
-                var w_rock = Float32(sp & UInt32(0xFF)) * Float32(1.0 / 255.0)
-                var w_sed = Float32((sp >> UInt32(8)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
-                var w_wet = Float32((sp >> UInt32(16)) & UInt32(0xFF)) * Float32(1.0 / 255.0)
-                var w_grass = max(Float32(0.0), Float32(1.0) - min(Float32(1.0), w_rock + w_sed + w_wet))
-                var al_r = w_grass * Float32(0.25) + w_rock * Float32(0.43) + w_sed * Float32(0.51) + w_wet * Float32(0.18)
-                var al_g = w_grass * Float32(0.37) + w_rock * Float32(0.41) + w_sed * Float32(0.43) + w_wet * Float32(0.23)
-                var al_b = w_grass * Float32(0.17) + w_rock * Float32(0.38) + w_sed * Float32(0.31) + w_wet * Float32(0.19)
-                m.colors.append(UInt8(max(0, min(255, Int(al_r * Float32(255.0) + Float32(0.5))))))
-                m.colors.append(UInt8(max(0, min(255, Int(al_g * Float32(255.0) + Float32(0.5))))))
-                m.colors.append(UInt8(max(0, min(255, Int(al_b * Float32(255.0) + Float32(0.5))))))
+                var rgb = _splat_u24_to_rgb(self.splat_u24[idx])
+                m.colors.append(rgb[0])
+                m.colors.append(rgb[1])
+                m.colors.append(rgb[2])
                 m.colors.append(UInt8(255))
-                m.ao.append(UInt8(230))
+                m.ao.append(_encode_cdlod_morph_delta_u8(morph_dh))
 
         for jz in range(gz_count - 1):
             for jx in range(gx_count - 1):
@@ -2143,6 +2209,25 @@ struct PagedTerrainAtlas(Copyable, Movable):
         tf.compute_splat_weights_u24()
         return tf^
 
+    def sample_splat_u24(self, wx: Float32, wz: Float32) -> UInt32:
+        """Samples the packed 24-bit biome `splat_u24` weight word at world `(wx, wz)`."""
+        var tile_span = Float32(self.tile_core) * self.cell_size
+        if tile_span <= Float32(1.0e-5) or len(self.tiles) == 0:
+            return UInt32(0)
+        var fx = (wx - self.origin.x) / tile_span
+        var fz = (wz - self.origin.z) / tile_span
+        var tx = max(0, min(self.tiles_x - 1, Int(floor(fx))))
+        var tz = max(0, min(self.tiles_z - 1, Int(floor(fz))))
+        ref t = self.tiles[self.tile_index(tx, tz)]
+        var lfx = (wx - t.origin.x) / t.cell_size
+        var lfz = (wz - t.origin.z) / t.cell_size
+        var cx = max(0, min(t.core_size, Int(lfx + Float32(0.5))))
+        var cz = max(0, min(t.core_size, Int(lfz + Float32(0.5))))
+        var idx = t.core_idx(cx, cz)
+        if idx >= 0 and idx < len(t.splat_u24):
+            return t.splat_u24[idx]
+        return UInt32(0)
+
     def build_block_lod_mesh(
         self,
         tx0: Int,
@@ -2152,7 +2237,8 @@ struct PagedTerrainAtlas(Copyable, Movable):
         morph_factor: Float32 = Float32(0.0),
         skirt_depth: Float32 = Float32(4.0),
     ) -> NativeMesh:
-        """Builds a single coalesced coarse CDLOD mesh spanning `span_tiles x span_tiles` tiles."""
+        """Builds a single coalesced coarse CDLOD mesh spanning `span_tiles x span_tiles` tiles
+        with per-vertex `splat_u24` biome albedo and GPU vertex-shader geomorph deltas encoded in `ao`."""
         var tx1 = min(self.tiles_x, tx0 + max(1, span_tiles))
         var tz1 = min(self.tiles_z, tz0 + max(1, span_tiles))
         if tx1 <= tx0 or tz1 <= tz0:
@@ -2176,32 +2262,37 @@ struct PagedTerrainAtlas(Copyable, Movable):
         var mesh = NativeMesh()
         mesh.name = "cdlod_block_" + String(tx0) + "_" + String(tz0) + "_s" + String(span_tiles) + "_l" + String(lod_level)
         var hs = List[Float32](capacity=nx * nz)
+        var morph_dhs = List[Float32](length=nx * nz, fill=Float32(0.0))
         for iz in range(nz):
             var wz = min_z + Float32(iz) * dz
             for ix in range(nx):
                 var wx = min_x + Float32(ix) * dx
                 hs.append(self.sample_height(wx, wz))
 
-        # Apply CDLOD geomorphing on odd vertices toward parent-level interpolation
+        # Compute exact per-vertex CDLOD parent deltas for GPU vertex-shader WPO geomorphing
+        for iz in range(nz):
+            for ix in range(nx):
+                var odd_x = (ix & 1) != 0 and ix > 0 and ix < nx - 1
+                var odd_z = (iz & 1) != 0 and iz > 0 and iz < nz - 1
+                var dh = Float32(0.0)
+                if odd_x and odd_z:
+                    var parent_h = (
+                        hs[(iz - 1) * nx + (ix - 1)]
+                        + hs[(iz - 1) * nx + (ix + 1)]
+                        + hs[(iz + 1) * nx + (ix - 1)]
+                        + hs[(iz + 1) * nx + (ix + 1)]
+                    ) * Float32(0.25)
+                    dh = parent_h - hs[iz * nx + ix]
+                elif odd_x:
+                    var parent_h = (hs[iz * nx + (ix - 1)] + hs[iz * nx + (ix + 1)]) * Float32(0.5)
+                    dh = parent_h - hs[iz * nx + ix]
+                elif odd_z:
+                    var parent_h = (hs[(iz - 1) * nx + ix] + hs[(iz + 1) * nx + ix]) * Float32(0.5)
+                    dh = parent_h - hs[iz * nx + ix]
+                morph_dhs[iz * nx + ix] = dh
         if morph > Float32(1.0e-3):
-            for iz in range(nz):
-                for ix in range(nx):
-                    var odd_x = (ix & 1) != 0 and ix > 0 and ix < nx - 1
-                    var odd_z = (iz & 1) != 0 and iz > 0 and iz < nz - 1
-                    if odd_x and odd_z:
-                        var parent_h = (
-                            hs[(iz - 1) * nx + (ix - 1)]
-                            + hs[(iz - 1) * nx + (ix + 1)]
-                            + hs[(iz + 1) * nx + (ix - 1)]
-                            + hs[(iz + 1) * nx + (ix + 1)]
-                        ) * Float32(0.25)
-                        hs[iz * nx + ix] = hs[iz * nx + ix] + (parent_h - hs[iz * nx + ix]) * morph
-                    elif odd_x:
-                        var parent_h = (hs[iz * nx + (ix - 1)] + hs[iz * nx + (ix + 1)]) * Float32(0.5)
-                        hs[iz * nx + ix] = hs[iz * nx + ix] + (parent_h - hs[iz * nx + ix]) * morph
-                    elif odd_z:
-                        var parent_h = (hs[(iz - 1) * nx + ix] + hs[(iz + 1) * nx + ix]) * Float32(0.5)
-                        hs[iz * nx + ix] = hs[iz * nx + ix] + (parent_h - hs[iz * nx + ix]) * morph
+            for i in range(nx * nz):
+                hs[i] = hs[i] + morph_dhs[i] * morph
 
         for iz in range(nz):
             var wz = min_z + Float32(iz) * dz
@@ -2213,12 +2304,14 @@ struct PagedTerrainAtlas(Copyable, Movable):
                 var gx = (hs[iz * nx + xp] - hs[iz * nx + xm]) / max(Float32(0.1), Float32(xp - xm) * dx)
                 var gz = (hs[zp * nx + ix] - hs[zm * nx + ix]) / max(Float32(0.1), Float32(zp - zm) * dz)
                 var n = Vec3(-gx, Float32(1.0), -gz).normalized()
+                var rgb = _splat_u24_to_rgb(self.sample_splat_u24(wx, wz))
                 mesh.positions.append(wx); mesh.positions.append(h); mesh.positions.append(wz)
                 mesh.normals.append(n.x); mesh.normals.append(n.y); mesh.normals.append(n.z)
                 mesh.texcoords.append(Float32(ix) / Float32(quads_x))
                 mesh.texcoords.append(Float32(iz) / Float32(quads_z))
-                mesh.colors.append(UInt8(128)); mesh.colors.append(UInt8(152))
-                mesh.colors.append(UInt8(116)); mesh.colors.append(UInt8(255))
+                mesh.colors.append(rgb[0]); mesh.colors.append(rgb[1])
+                mesh.colors.append(rgb[2]); mesh.colors.append(UInt8(255))
+                mesh.ao.append(_encode_cdlod_morph_delta_u8(morph_dhs[iz * nx + ix]))
 
         for iz in range(quads_z):
             for ix in range(quads_x):
@@ -2252,8 +2345,11 @@ struct PagedTerrainAtlas(Copyable, Movable):
                 mesh.normals.append(mesh.normals[vi * 3 + 2])
                 mesh.texcoords.append(mesh.texcoords[vi * 2 + 0])
                 mesh.texcoords.append(mesh.texcoords[vi * 2 + 1])
-                mesh.colors.append(UInt8(100)); mesh.colors.append(UInt8(118))
-                mesh.colors.append(UInt8(92)); mesh.colors.append(UInt8(255))
+                mesh.colors.append(UInt8((Int(mesh.colors[vi * 4 + 0]) * 4) // 5))
+                mesh.colors.append(UInt8((Int(mesh.colors[vi * 4 + 1]) * 4) // 5))
+                mesh.colors.append(UInt8((Int(mesh.colors[vi * 4 + 2]) * 4) // 5))
+                mesh.colors.append(UInt8(255))
+                mesh.ao.append(mesh.ao[vi])
             for k in range(nb):
                 var kn = (k + 1) % nb
                 var t0 = border_idx[k]; var t1 = border_idx[kn]
@@ -2463,7 +2559,7 @@ struct PagedTerrainAtlas(Copyable, Movable):
 
 
 struct StreamedTerrainTileEntry(Copyable, Movable):
-    """Live streamed CDLOD tile or coalesced block mesh + optional AOI `HeightfieldCollider`."""
+    """Live streamed static per-LOD CDLOD tile/block mesh + per-instance GPU morph `ShaderParamBlock` + optional AOI collider."""
     var tile_x: Int
     var tile_z: Int
     var span_tiles: Int
@@ -2472,6 +2568,7 @@ struct StreamedTerrainTileEntry(Copyable, Movable):
     var has_collider: Bool
     var mesh: NativeMesh
     var collider: HeightfieldCollider
+    var morph_params: ShaderParamBlock
 
     def __init__(out self, tx: Int = 0, tz: Int = 0, lod: Int = 0, span: Int = 1, morph: Float32 = Float32(0.0)):
         self.tile_x = tx
@@ -2482,6 +2579,7 @@ struct StreamedTerrainTileEntry(Copyable, Movable):
         self.has_collider = False
         self.mesh = NativeMesh()
         self.collider = HeightfieldCollider()
+        self.morph_params = make_cdlod_morph_params(morph)
 
     def __init__(out self, *, copy: Self):
         self.tile_x = copy.tile_x
@@ -2492,12 +2590,13 @@ struct StreamedTerrainTileEntry(Copyable, Movable):
         self.has_collider = copy.has_collider
         self.mesh = copy.mesh.copy()
         self.collider = copy.collider.copy()
+        self.morph_params = copy.morph_params.copy()
 
 
 struct PagedTerrainStreamer(Copyable, Movable):
     """Camera-driven CDLOD tile/block & AOI `HeightfieldCollider` streamer for `PagedTerrainAtlas`.
-    Coalesces coarse `span_tiles > 1` CDLOD blocks, continuously refreshes `morph_factor` even at
-    constant `lod_level`, and attaches `HeightfieldCollider` strictly within `collider_aoi_radius_m`."""
+    Builds static per-LOD tile meshes once per LOD change and updates per-instance GPU ShaderIR
+    `morph_params` uniforms on morph deltas without CPU mesh rebuilds."""
     var entries: List[StreamedTerrainTileEntry]
     var active_cdlod_nodes: List[CdlodNode]
     var last_camera_pos: Vec3
@@ -2507,6 +2606,8 @@ struct PagedTerrainStreamer(Copyable, Movable):
     var tiles_re_loded: Int
     var tiles_morphed: Int
     var tiles_culled: Int
+    var cpu_mesh_rebuilds: Int
+    var morph_uniform_updates: Int
     var active_collider_count: Int
 
     def __init__(
@@ -2523,6 +2624,8 @@ struct PagedTerrainStreamer(Copyable, Movable):
         self.tiles_re_loded = 0
         self.tiles_morphed = 0
         self.tiles_culled = 0
+        self.cpu_mesh_rebuilds = 0
+        self.morph_uniform_updates = 0
         self.active_collider_count = 0
 
     def __init__(out self, *, copy: Self):
@@ -2535,6 +2638,8 @@ struct PagedTerrainStreamer(Copyable, Movable):
         self.tiles_re_loded = copy.tiles_re_loded
         self.tiles_morphed = copy.tiles_morphed
         self.tiles_culled = copy.tiles_culled
+        self.cpu_mesh_rebuilds = copy.cpu_mesh_rebuilds
+        self.morph_uniform_updates = copy.morph_uniform_updates
         self.active_collider_count = copy.active_collider_count
 
     def _find_entry(self, tx: Int, tz: Int, span: Int = 1) -> Int:
@@ -2554,7 +2659,7 @@ struct PagedTerrainStreamer(Copyable, Movable):
         skirt_depth: Float32 = Float32(4.0),
         view_cull_radius_m: Float32 = Float32(0.0),
     ) -> Int:
-        """Updates streamed CDLOD tiles/coalesced blocks, continuous morph weights, and AOI colliders."""
+        """Updates streamed static per-LOD CDLOD meshes, per-instance GPU morph uniforms, and AOI colliders."""
         self.last_camera_pos = camera_pos
         self.active_cdlod_nodes = atlas.select_cdlod_nodes(camera_pos, self.lod_range_base, Float32(0.7))
         var tile_span_m = Float32(atlas.tile_core) * atlas.cell_size
@@ -2578,32 +2683,42 @@ struct PagedTerrainStreamer(Copyable, Movable):
                 continue
 
             var want_collider = eff_span == 1 and dist_xz <= (self.collider_aoi_radius_m + tile_span_m * Float32(0.75))
+            var block_span_m = Float32(eff_span) * tile_span_m
+            var lod_step_m = atlas.cell_size * Float32(1 << min(5, max(0, nd.lod_level)))
             var eidx = self._find_entry(nd.tile_x, nd.tile_z, nd.span_tiles)
             if eidx < 0:
                 var ent = StreamedTerrainTileEntry(nd.tile_x, nd.tile_z, nd.lod_level, nd.span_tiles, nd.morph_factor)
+                # Build STATIC per-LOD mesh (`morph_factor=0.0`); vertex shader applies `morph_params[0]`.
                 ent.mesh = atlas.build_block_lod_mesh(
-                    nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, nd.morph_factor, skirt_depth
+                    nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, Float32(0.0), skirt_depth
                 )
+                ent.morph_params = make_cdlod_morph_params(nd.morph_factor, block_span_m, lod_step_m)
                 if want_collider:
                     ent.collider = atlas.tiles[atlas.tile_index(nd.tile_x, nd.tile_z)].to_heightfield_collider()
                     ent.has_collider = True
                 self.entries.append(ent^)
                 keep_flags.append(True)
                 self.tiles_streamed_in += 1
+                self.cpu_mesh_rebuilds += 1
             else:
                 keep_flags[eidx] = True
                 var lod_changed = self.entries[eidx].lod_level != nd.lod_level
-                var morph_changed = abs(self.entries[eidx].morph_factor - nd.morph_factor) > Float32(0.02)
-                if lod_changed or morph_changed:
+                var morph_changed = abs(self.entries[eidx].morph_factor - nd.morph_factor) > Float32(0.005)
+                if lod_changed:
                     self.entries[eidx].lod_level = nd.lod_level
                     self.entries[eidx].morph_factor = nd.morph_factor
                     self.entries[eidx].mesh = atlas.build_block_lod_mesh(
-                        nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, nd.morph_factor, skirt_depth
+                        nd.tile_x, nd.tile_z, nd.span_tiles, nd.lod_level, Float32(0.0), skirt_depth
                     )
-                    if lod_changed:
-                        self.tiles_re_loded += 1
-                    else:
-                        self.tiles_morphed += 1
+                    self.entries[eidx].morph_params = make_cdlod_morph_params(nd.morph_factor, block_span_m, lod_step_m)
+                    self.tiles_re_loded += 1
+                    self.cpu_mesh_rebuilds += 1
+                elif morph_changed:
+                    # GPU ShaderIR vertex-WPO morph update ONLY: zero CPU NativeMesh rebuild!
+                    self.entries[eidx].morph_factor = nd.morph_factor
+                    self.entries[eidx].morph_params.values[0] = max(Float32(0.0), min(Float32(1.0), nd.morph_factor))
+                    self.tiles_morphed += 1
+                    self.morph_uniform_updates += 1
                 if want_collider and not self.entries[eidx].has_collider:
                     self.entries[eidx].collider = atlas.tiles[atlas.tile_index(nd.tile_x, nd.tile_z)].to_heightfield_collider()
                     self.entries[eidx].has_collider = True

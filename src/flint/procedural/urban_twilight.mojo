@@ -23,11 +23,13 @@ from flint.core.math import Vec2, Vec3
 from flint.procedural.arch_kit import (
     bake_cyber_billboard_512,
     bake_interior_windowbox_atlas_512,
+    bake_windowbox_emissive_rgb_512,
     build_rooftop_hvac_chiller,
     build_rooftop_vtol_helipad,
     build_street_bollard_and_grate,
     build_street_traffic_cantilever,
     build_transit_shelter,
+    pack_windowbox_normal_argb_512,
 )
 from flint.procedural.grammar_wfc import (
     BuildingStyle,
@@ -493,9 +495,13 @@ struct UrbanBlockOutput(Copyable, Movable):
     var billboard_sign_mesh: NativeMesh
     var textures: List[NativeTexture]
     var windowbox_albedo_tex_idx: Int
+    var windowbox_normal_tex_idx: Int
+    var windowbox_orm_tex_idx: Int
     var windowbox_emissive_tex_idx: Int
     var billboard_tex_idx: Int
     var windowbox_albedo_512: List[UInt32]
+    var windowbox_normal_512: List[UInt32]
+    var windowbox_orm_512: List[UInt32]
     var windowbox_emissive_512: List[UInt32]
     var billboard_rgba_512: List[UInt32]
 
@@ -509,9 +515,13 @@ struct UrbanBlockOutput(Copyable, Movable):
         self.billboard_sign_mesh = NativeMesh()
         self.textures = List[NativeTexture]()
         self.windowbox_albedo_tex_idx = -1
+        self.windowbox_normal_tex_idx = -1
+        self.windowbox_orm_tex_idx = -1
         self.windowbox_emissive_tex_idx = -1
         self.billboard_tex_idx = -1
         self.windowbox_albedo_512 = List[UInt32]()
+        self.windowbox_normal_512 = List[UInt32]()
+        self.windowbox_orm_512 = List[UInt32]()
         self.windowbox_emissive_512 = List[UInt32]()
         self.billboard_rgba_512 = List[UInt32]()
 
@@ -558,8 +568,10 @@ def _build_parcel_windowbox_quads(p: UrbanParcel, story_h: Float32) -> NativeMes
     var u_rep_x = max(Float32(1.0), p.width_m / Float32(6.0))
     var u_rep_z = max(Float32(1.0), p.depth_m / Float32(6.0))
     var v_rep = max(Float32(1.0), Float32(max(1, p.stories - start_story)) * Float32(0.5))
-    var off_z = p.depth_m * Float32(0.5) + Float32(0.03)
-    var off_x = p.width_m * Float32(0.5) + Float32(0.03)
+    # Clear the exterior cladding wall (`wall_z + wall_half_d = 0.11m`) while remaining recessed
+    # inside the projecting 3D curtain-wall mullions (`0.30..0.44m`) & spandrels (`0.36m`).
+    var off_z = p.depth_m * Float32(0.5) + Float32(0.125)
+    var off_x = p.width_m * Float32(0.5) + Float32(0.125)
 
     # +Z front face
     _append_textured_quad_local(
@@ -839,11 +851,17 @@ def _build_cga_urban_block_impl(
     if bake_atlases:
         var wb = bake_interior_windowbox_atlas_512()
         out.windowbox_albedo_512 = wb[0].copy()
-        out.windowbox_emissive_512 = wb[2].copy()
+        out.windowbox_normal_512 = pack_windowbox_normal_argb_512(wb[1])
+        out.windowbox_orm_512 = wb[2].copy()
+        out.windowbox_emissive_512 = bake_windowbox_emissive_rgb_512(wb[0], wb[2])
         out.billboard_rgba_512 = bake_cyber_billboard_512(abs(seed) % 8)
 
         out.windowbox_albedo_tex_idx = len(out.textures)
         out.textures.append(_make_native_texture_512(out.windowbox_albedo_512))
+        out.windowbox_normal_tex_idx = len(out.textures)
+        out.textures.append(_make_native_texture_512(out.windowbox_normal_512))
+        out.windowbox_orm_tex_idx = len(out.textures)
+        out.textures.append(_make_native_texture_512(out.windowbox_orm_512))
         out.windowbox_emissive_tex_idx = len(out.textures)
         out.textures.append(_make_native_texture_512(out.windowbox_emissive_512))
         out.billboard_tex_idx = len(out.textures)
@@ -859,6 +877,8 @@ def _build_cga_urban_block_impl(
             out.windowbox_facade_mesh = merge(wb_parts)
             out.windowbox_facade_mesh.name = "urban_windowbox_facades"
             out.windowbox_facade_mesh.texture = out.windowbox_albedo_tex_idx
+            out.windowbox_facade_mesh.normal_orm_texture = out.windowbox_normal_tex_idx
+            out.windowbox_facade_mesh.orm_texture = out.windowbox_orm_tex_idx
             out.windowbox_facade_mesh.emissive_texture = out.windowbox_emissive_tex_idx
             out.windowbox_facade_mesh.emissive_color = Vec3(1.0, 0.92, 0.78)
             out.windowbox_facade_mesh.emissive_strength = Float32(1.4)
@@ -871,7 +891,6 @@ def _build_cga_urban_block_impl(
             out.billboard_sign_mesh.emissive_color = Vec3(1.0, 1.0, 1.0)
             out.billboard_sign_mesh.emissive_strength = Float32(1.8)
             out.billboard_sign_mesh.ensure_bounds()
-            parts.append(out.billboard_sign_mesh.copy())
 
     out.combined_mesh = merge(parts)
     out.combined_mesh.ensure_bounds()

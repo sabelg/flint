@@ -4,7 +4,9 @@ Subcommands:
   import-gis <file.geojson|file.gml|file.b3dm> [--glb FILE] [--metadata-out FILE]
                                                                 Ingest GeoJSON, CityGML, or 3D Tiles .b3dm into Flint ENU meters & optional .glb
   inspect-metadata <file.b3dm|file.i3dm|file.pnts|file.cmpt> [--out FILE.json]
-                                                                Inspect OGC 3D Tiles `_BATCHID` & `EXT_structural_metadata` JSON
+                                                                Inspect OGC 3D Tiles `_BATCHID` & `EXT_structural_metadata` JSON (full multi-child `.cmpt`)
+  inspect-subtree <file.subtree> [--scheme quadtree|octree] [--levels N] [--template URI] [--out FILE.json]
+                                                                Inspect OGC 3D Tiles 1.1 `implicitTiling` `.subtree` availability & expanded URIs
   build-demo [--buildings 2559] [--glb FILE]                    Generate real-scale Yokohama bay skyline (default 2,559 buildings) & optional .glb
   flyover [--buildings 256] [--width 256] [--height 144]        Render 4-beat banked drone spline flyover with sunset clouds, bay water & motion blur
           [--frames 16] [--fps 24] [--gif FILE] [--y4m FILE] [--png FILE]
@@ -20,8 +22,11 @@ from std.sys import argv
 
 from flint.assets.city_gis import (
     CityDataset,
+    SUBTREE_SCHEME_OCTREE,
+    SUBTREE_SCHEME_QUADTREE,
     TileBatchMetadata,
     build_yokohama_bay_demo_city,
+    parse_3dtiles_subtree,
     parse_b3dm_with_metadata,
     parse_b3dm_with_metadata_origin,
     parse_citygml_buildings,
@@ -43,6 +48,7 @@ from flint.procedural.urban_twilight import (
     extrude_city_buildings_mesh,
 )
 from flint.render.city_web_export import (
+    export_3dtiles_cmpt_metadata_json,
     export_3dtiles_metadata_json,
     export_plateau_twilight_web_html,
     export_twilight_city_web_html,
@@ -381,16 +387,73 @@ def _load_3dtiles_metadata_json(path: String) -> Tuple[Bool, String, String, Int
         var r = parse_cmpt_payload(data, path)
         if not r[0]:
             return (False, "cmpt", "", 0)
-        var arr = String('{"tiles":[')
         var total_f = 0
         for i in range(len(r[2])):
-            if i > 0:
-                arr += ","
-            arr += export_3dtiles_metadata_json(r[2][i])
             total_f += r[2][i].feature_count
-        arr += "]}"
-        return (True, "cmpt", arr^, total_f)
+        return (True, "cmpt", export_3dtiles_cmpt_metadata_json(r[2]), total_f)
     return (False, "unknown", "", 0)
+
+
+def _cmd_inspect_subtree(args: List[String]):
+    if len(args) < 3 or args[2] == "--help" or args[2] == "-h":
+        print(
+            '{"ok":true,"usage":"city inspect-subtree <file.subtree> [--scheme quadtree|octree] [--levels N] [--template URI] [--out FILE.json]"}'
+        )
+        return
+    var path = args[2]
+    if path.startswith("--"):
+        _fail("missing .subtree file path before flag: " + path)
+    _validate_flags(args, 3, ["--scheme", "--levels", "--template", "--out"])
+    var scheme_str = _parse_str_opt(args, 3, "--scheme", "quadtree").lower()
+    var scheme = SUBTREE_SCHEME_OCTREE if scheme_str == "octree" else SUBTREE_SCHEME_QUADTREE
+    var levels = max(1, min(10, _parse_int_opt(args, 3, "--levels", 2)))
+    var tmpl = _parse_str_opt(
+        args,
+        3,
+        "--template",
+        "tiles/{level}/{x}/{y}/{z}.glb" if scheme == SUBTREE_SCHEME_OCTREE else "tiles/{level}/{x}/{y}.glb",
+    )
+    var out_path = _parse_str_opt(args, 3, "--out", "")
+    var data = read_bytes(path)
+    if len(data) == 0:
+        _fail("failed to read .subtree file: " + path)
+    var sub = parse_3dtiles_subtree(data, scheme, levels)
+    if not sub.valid:
+        _fail("invalid OGC 3D Tiles 1.1 .subtree file: " + path)
+    var uris = sub.expand_available_uris(tmpl)
+    var child_avail_cnt = 0
+    for i in range(len(sub.child_subtree_availability)):
+        if sub.child_subtree_availability[i]:
+            child_avail_cnt += 1
+    var payload = String('{"ok":true,"format":"subtree","file":') + json_quote(path)
+    payload += ',"scheme":' + json_quote("octree" if scheme == SUBTREE_SCHEME_OCTREE else "quadtree")
+    payload += ',"subtree_levels":' + String(sub.subtree_levels)
+    payload += ',"available_tile_count":' + String(sub.available_tile_count)
+    payload += ',"available_content_count":' + String(sub.available_content_count)
+    payload += ',"available_child_subtree_count":' + String(child_avail_cnt)
+    payload += ',"uris":['
+    for i in range(len(uris)):
+        if i > 0:
+            payload += ","
+        payload += json_quote(uris[i])
+    payload += "]}"
+    if out_path.byte_length() > 0:
+        var mb = payload.as_bytes()
+        var buf = List[UInt8](capacity=len(mb))
+        for i in range(len(mb)):
+            buf.append(mb[i])
+        var ok = _write_bytes_out(out_path, buf)
+        print(
+            '{"ok":' + ("true" if ok else "false")
+            + ',"format":"subtree","file":' + json_quote(path)
+            + ',"available_content_count":' + String(sub.available_content_count)
+            + ',"bytes":' + String(payload.byte_length())
+            + ',"out":' + json_quote(out_path) + "}"
+        )
+        if not ok:
+            external_call["exit", NoneType](Int32(1))
+    else:
+        print(payload)
 
 
 def _cmd_inspect_metadata(args: List[String]):
@@ -499,12 +562,14 @@ def main():
     for i in range(len(raw)):
         args.append(String(raw[i]))
     if len(args) < 2:
-        _fail("usage: city <import-gis|inspect-metadata|build-demo|flyover|facade-atlas|export-clouds-glsl|web-export> ...")
+        _fail("usage: city <import-gis|inspect-metadata|inspect-subtree|build-demo|flyover|facade-atlas|export-clouds-glsl|web-export> ...")
     var cmd = args[1]
     if cmd == "import-gis":
         _cmd_import_gis(args)
     elif cmd == "inspect-metadata":
         _cmd_inspect_metadata(args)
+    elif cmd == "inspect-subtree":
+        _cmd_inspect_subtree(args)
     elif cmd == "build-demo":
         _cmd_build_demo(args)
     elif cmd == "flyover":

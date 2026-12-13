@@ -12,7 +12,7 @@
     `l_bracket`, `polysolid_room`.
 """
 from std.collections import Dict, List
-from std.math import abs, cos, isfinite, max, min, sin, sqrt
+from std.math import abs, atan2, cos, isfinite, max, min, sin, sqrt
 from std.memory import bitcast
 
 from flint.assets.model import NativeMesh
@@ -1363,6 +1363,21 @@ def _analytic_surface_normal(surf: AnalyticSurface, p: Vec3d, fallback: Vec3) ->
         var d = Vec3d(p.x - surf.origin.x, p.y - surf.origin.y, p.z - surf.origin.z)
         if d.x * d.x + d.y * d.y + d.z * d.z > 1.0e-18:
             n64 = _norm_f64(d)
+    elif surf.kind == SURFACE_CONE:
+        var ax = _norm_f64(surf.axis)
+        var d = Vec3d(p.x - surf.origin.x, p.y - surf.origin.y, p.z - surf.origin.z)
+        var proj = d.x * ax.x + d.y * ax.y + d.z * ax.z
+        var rad = Vec3d(d.x - ax.x * proj, d.y - ax.y * proj, d.z - ax.z * proj)
+        var rl = sqrt(rad.x * rad.x + rad.y * rad.y + rad.z * rad.z)
+        if rl > 1.0e-9:
+            var ur = Vec3d(rad.x / rl, rad.y / rl, rad.z / rl)
+            var ca = cos(surf.half_angle_rad)
+            var sa = sin(surf.half_angle_rad)
+            var n_pos = Vec3d(ur.x * ca + ax.x * sa, ur.y * ca + ax.y * sa, ur.z * ca + ax.z * sa)
+            var n_neg = Vec3d(ur.x * ca - ax.x * sa, ur.y * ca - ax.y * sa, ur.z * ca - ax.z * sa)
+            var d_pos = abs(n_pos.x * Float64(fallback.x) + n_pos.y * Float64(fallback.y) + n_pos.z * Float64(fallback.z))
+            var d_neg = abs(n_neg.x * Float64(fallback.x) + n_neg.y * Float64(fallback.y) + n_neg.z * Float64(fallback.z))
+            n64 = _norm_f64(n_pos if d_pos >= d_neg else n_neg)
     elif surf.kind == SURFACE_TORUS and surf.radius > 1.0e-9 and surf.minor_radius > 1.0e-9:
         var ax = _norm_f64(surf.axis)
         var d = Vec3d(p.x - surf.origin.x, p.y - surf.origin.y, p.z - surf.origin.z)
@@ -1469,16 +1484,29 @@ struct _BspPoly(Copyable, Movable):
     var pts: List[_Vec3d]
     var plane: _Plane
     var tag: String
+    var surface: AnalyticSurface
+    var edge_curves: List[EdgeCurve]
 
-    def __init__(out self, var pts: List[_Vec3d], plane: _Plane, tag: String = ""):
+    def __init__(
+        out self,
+        var pts: List[_Vec3d],
+        plane: _Plane,
+        tag: String = "",
+        surface: AnalyticSurface = AnalyticSurface(),
+        var edge_curves: List[EdgeCurve] = List[EdgeCurve](),
+    ):
         self.pts = pts^
         self.plane = plane
         self.tag = tag
+        self.surface = surface
+        self.edge_curves = edge_curves^
 
     def __init__(out self, *, copy: Self):
         self.pts = copy.pts.copy()
         self.plane = copy.plane
         self.tag = copy.tag
+        self.surface = copy.surface
+        self.edge_curves = copy.edge_curves.copy()
 
     def flip(mut self):
         var n = len(self.pts)
@@ -1487,6 +1515,57 @@ struct _BspPoly(Copyable, Movable):
             self.pts[i] = self.pts[n - 1 - i]
             self.pts[n - 1 - i] = tmp
         self.plane = self.plane.flip()
+
+
+def _clip_edge_curves_for_pts(curves: List[EdgeCurve], pts: List[_Vec3d]) -> List[EdgeCurve]:
+    """Clips and filters analytic `EdgeCurve` metadata to those curves remaining incident on `pts`."""
+    var out = List[EdgeCurve]()
+    if len(curves) == 0 or len(pts) < 2:
+        return out^
+    for ci in range(len(curves)):
+        ref ec = curves[ci]
+        if (ec.kind != EDGE_CIRCLE and ec.kind != EDGE_ARC) or ec.radius <= 1.0e-7:
+            continue
+        var ax = _norm_f64(ec.axis)
+        var basis = _project_2d_basis_f64(ax)
+        var bu = basis[0]
+        var bv = basis[1]
+        var tol_plane = max(2.0e-3, ec.radius * 0.02)
+        var tol_rad = max(2.0e-3, ec.radius * 0.05)
+        var hits = 0
+        var min_ang = Float64(1.0e9)
+        var max_ang = Float64(-1.0e9)
+        for pi in range(len(pts)):
+            var p = pts[pi]
+            var dx = p.x - ec.center.x
+            var dy = p.y - ec.center.y
+            var dz = p.z - ec.center.z
+            var axial = dx * ax.x + dy * ax.y + dz * ax.z
+            if abs(axial) > tol_plane:
+                continue
+            var rx = dx - ax.x * axial
+            var ry = dy - ax.y * axial
+            var rz = dz - ax.z * axial
+            var rr = sqrt(max(0.0, rx * rx + ry * ry + rz * rz))
+            if abs(rr - ec.radius) <= tol_rad:
+                hits += 1
+                var ang = atan2(rx * bv.x + ry * bv.y + rz * bv.z, rx * bu.x + ry * bu.y + rz * bu.z)
+                if ang < min_ang:
+                    min_ang = ang
+                if ang > max_ang:
+                    max_ang = ang
+        if hits >= 2:
+            var clipped = ec
+            var span = max_ang - min_ang
+            if ec.kind == EDGE_CIRCLE and span < 5.2 and span > 1.0e-4:
+                clipped.kind = EDGE_ARC
+                clipped.start_angle = min_ang
+                clipped.end_angle = max_ang
+            elif ec.kind == EDGE_ARC and span > 1.0e-4:
+                clipped.start_angle = min_ang
+                clipped.end_angle = max_ang
+            out.append(clipped)
+    return out^
 
 
 comptime _BSP_EPS: Float64 = 1e-6
@@ -1543,9 +1622,11 @@ def _split_poly_by_plane(
                     f_pts.append(v)
                     b_pts.append(v)
         if len(f_pts) >= 3:
-            front.append(_BspPoly(f_pts^, poly.plane, poly.tag))
+            var f_curves = _clip_edge_curves_for_pts(poly.edge_curves, f_pts)
+            front.append(_BspPoly(f_pts^, poly.plane, poly.tag, poly.surface, f_curves^))
         if len(b_pts) >= 3:
-            back.append(_BspPoly(b_pts^, poly.plane, poly.tag))
+            var b_curves = _clip_edge_curves_for_pts(poly.edge_curves, b_pts)
+            back.append(_BspPoly(b_pts^, poly.plane, poly.tag, poly.surface, b_curves^))
 
 
 def _choose_split_plane(polys: List[_BspPoly]) -> _Plane:
@@ -1700,6 +1781,37 @@ struct _BspTree(Copyable, Movable):
         return out^
 
 
+def _collect_face_edge_curves(solid: BRepSolid, f: BRepFace) -> List[EdgeCurve]:
+    """Extracts analytic non-line `EdgeCurve`s bound to or incident on `f`."""
+    var out = List[EdgeCurve]()
+    if len(solid.edge_curves) == 0:
+        return out^
+    var seen = List[Bool](length=len(solid.edge_curves), fill=False)
+    for ei in range(len(f.outer_edges)):
+        var idx = f.outer_edges[ei]
+        if idx >= 0 and idx < len(solid.edge_curves) and not seen[idx]:
+            var ck = solid.edge_curves[idx].kind
+            if (ck == EDGE_CIRCLE or ck == EDGE_ARC) and solid.edge_curves[idx].radius > 1.0e-7:
+                seen[idx] = True
+                out.append(solid.edge_curves[idx])
+    for hi in range(len(f.hole_edges)):
+        ref he = f.hole_edges[hi]
+        for ei in range(len(he)):
+            var idx = he[ei]
+            if idx >= 0 and idx < len(solid.edge_curves) and not seen[idx]:
+                var ck = solid.edge_curves[idx].kind
+                if (ck == EDGE_CIRCLE or ck == EDGE_ARC) and solid.edge_curves[idx].radius > 1.0e-7:
+                    seen[idx] = True
+                    out.append(solid.edge_curves[idx])
+    if len(out) == 0:
+        var f_pts = List[_Vec3d](capacity=len(f.outer))
+        for k in range(len(f.outer)):
+            var v = solid.vertex_f64(f.outer[k])
+            f_pts.append(_Vec3d(v.x, v.y, v.z))
+        out = _clip_edge_curves_for_pts(solid.edge_curves, f_pts)
+    return out^
+
+
 def _solid_to_bsp_polys(solid: BRepSolid) -> List[_BspPoly]:
     var out = List[_BspPoly]()
     var v64 = List[Vec3d](capacity=len(solid.vertices))
@@ -1707,6 +1819,7 @@ def _solid_to_bsp_polys(solid: BRepSolid) -> List[_BspPoly]:
         v64.append(solid.vertex_f64(i))
     for fi in range(len(solid.faces)):
         ref f = solid.faces[fi]
+        var face_curves = _collect_face_edge_curves(solid, f)
         if len(f.holes) == 0 and len(f.outer) >= 3:
             var pts = List[_Vec3d]()
             for k in range(len(f.outer)):
@@ -1718,7 +1831,7 @@ def _solid_to_bsp_polys(solid: BRepSolid) -> List[_BspPoly]:
             if nl > 1e-12:
                 n = n * (1.0 / nl)
                 var w = n.dot(pts[0])
-                out.append(_BspPoly(pts^, _Plane(n, w), f.tag))
+                out.append(_BspPoly(pts^, _Plane(n, w), f.tag, f.surface, face_curves^))
         else:
             var tris = triangulate_brep_face_f64(v64, f)
             var nt = len(tris) // 3
@@ -1736,18 +1849,21 @@ def _solid_to_bsp_polys(solid: BRepSolid) -> List[_BspPoly]:
                 var n = cr * (1.0 / cl)
                 var pts = List[_Vec3d]()
                 pts.append(pa); pts.append(pb); pts.append(pc)
-                out.append(_BspPoly(pts^, _Plane(n, n.dot(pa)), f.tag))
+                var tri_curves = _clip_edge_curves_for_pts(face_curves, pts)
+                out.append(_BspPoly(pts^, _Plane(n, n.dot(pa)), f.tag, f.surface, tri_curves^))
     return out^
 
 
 def _weld_and_stitch_brep(
     polys: List[_BspPoly], name: String
 ) -> Tuple[BRepSolid, Int]:
-    """Welds shared vertices in Float64 and stitches collinear T-junction vertices so the result is watertight."""
+    """Welds shared vertices in Float64, stitches collinear T-junctions, and preserves `AnalyticSurface` & `EdgeCurve` metadata."""
     var solid = BRepSolid(name)
     var vmap = Dict[UInt64, Int]()
     var raw_loops = List[List[Int]]()
     var raw_tags = List[String]()
+    var raw_surfaces = List[AnalyticSurface]()
+    var raw_curves = List[EdgeCurve]()
 
     for pi in range(len(polys)):
         ref poly = polys[pi]
@@ -1769,6 +1885,42 @@ def _weld_and_stitch_brep(
         if len(loop) >= 3:
             raw_loops.append(loop^)
             raw_tags.append(poly.tag)
+            raw_surfaces.append(poly.surface)
+            for ci in range(len(poly.edge_curves)):
+                ref ec = poly.edge_curves[ci]
+                if (ec.kind == EDGE_CIRCLE or ec.kind == EDGE_ARC) and ec.radius > 1.0e-7:
+                    var dup = False
+                    for ei in range(len(raw_curves)):
+                        ref ex = raw_curves[ei]
+                        var dc = (
+                            abs(ex.center.x - ec.center.x)
+                            + abs(ex.center.y - ec.center.y)
+                            + abs(ex.center.z - ec.center.z)
+                        )
+                        var da = (
+                            abs(ex.axis.x - ec.axis.x)
+                            + abs(ex.axis.y - ec.axis.y)
+                            + abs(ex.axis.z - ec.axis.z)
+                        )
+                        if (
+                            dc < 1.0e-4
+                            and da < 1.0e-3
+                            and abs(ex.radius - ec.radius) < 1.0e-4
+                        ):
+                            # Merge overlapping arcs on the same circle carrier
+                            if ec.kind == EDGE_CIRCLE:
+                                raw_curves[ei].kind = EDGE_CIRCLE
+                                raw_curves[ei].start_angle = 0.0
+                                raw_curves[ei].end_angle = 6.283185307179586
+                            elif raw_curves[ei].kind == EDGE_ARC:
+                                if ec.start_angle < raw_curves[ei].start_angle:
+                                    raw_curves[ei].start_angle = ec.start_angle
+                                if ec.end_angle > raw_curves[ei].end_angle:
+                                    raw_curves[ei].end_angle = ec.end_angle
+                            dup = True
+                            break
+                    if not dup:
+                        raw_curves.append(ec)
 
     # Collinear T-junction stitching in Float64: insert any welded vertex lying strictly inside edge (a, b)
     var stitched = 0
@@ -1821,7 +1973,40 @@ def _weld_and_stitch_brep(
             for si in range(len(splits_v)):
                 new_loop.append(splits_v[si])
                 stitched += 1
-        _ = solid.add_face_indices(new_loop, raw_tags[li])
+        var fid = solid.add_face_indices(new_loop, raw_tags[li])
+        if fid >= 0:
+            solid.faces[fid].surface = raw_surfaces[li]
+
+    # Rebind propagated analytic EdgeCurves to welded vertices on the output solid
+    for ci in range(len(raw_curves)):
+        var ec = raw_curves[ci]
+        var ax = _norm_f64(ec.axis)
+        var tol_plane = max(2.0e-3, ec.radius * 0.02)
+        var tol_rad = max(2.0e-3, ec.radius * 0.05)
+        var first_v = -1
+        var last_v = -1
+        var hits = 0
+        for vi in range(nv):
+            var p = solid.vertices_f64[vi]
+            var dx = p.x - ec.center.x
+            var dy = p.y - ec.center.y
+            var dz = p.z - ec.center.z
+            var axial = dx * ax.x + dy * ax.y + dz * ax.z
+            if abs(axial) > tol_plane:
+                continue
+            var rx = dx - ax.x * axial
+            var ry = dy - ax.y * axial
+            var rz = dz - ax.z * axial
+            var rr = sqrt(max(0.0, rx * rx + ry * ry + rz * rz))
+            if abs(rr - ec.radius) <= tol_rad:
+                if first_v < 0:
+                    first_v = vi
+                last_v = vi
+                hits += 1
+        if hits >= 2:
+            ec.v0 = first_v
+            ec.v1 = first_v if ec.kind == EDGE_CIRCLE else last_v
+            solid.add_edge_curve(ec)
 
     solid.bind_face_edge_curves()
     return (solid^, stitched)
@@ -2043,7 +2228,7 @@ def brep_cone_analytic(
     var r0 = max(1.0e-4, base_radius)
     var r1 = max(1.0e-4, top_radius)
     var tau64 = 6.283185307179586
-    var half_ang = abs(r0 - r1) / max(1.0e-6, height)
+    var half_ang = atan2(abs(r0 - r1), max(1.0e-6, height))
     var cone_surf = AnalyticSurface(SURFACE_CONE, Vec3d(center.x, center.y - hh, center.z), Vec3d(0.0, 1.0, 0.0), r0, half_ang)
 
     var bot = List[Int](capacity=n)
