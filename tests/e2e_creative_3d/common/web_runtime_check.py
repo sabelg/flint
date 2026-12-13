@@ -180,7 +180,12 @@ def chrome(executable, *, hardware=False):
             print(Path("chrome.log").read_text(errors="replace")[-10000:], file=sys.stderr)
             raise
         finally:
-            proc.terminate()
+            # Let Chrome flush its profile and stop its helpers before the caller
+            # removes the temporary directory (particularly on macOS).
+            if proc.poll() is None:
+                api.session = None
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                    api.call("Browser.close")
             try:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
