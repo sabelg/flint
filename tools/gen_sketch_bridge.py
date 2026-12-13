@@ -728,11 +728,20 @@ def render_guest_block() -> str:
                 self._foliage_handles.append(h)
                 uploaded += len(mats)
             offset = end
+        # Persist guest foliage handles in host StageStateResource across `_borrowed` frame ticks & hot-reloads
+        self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
+        for hi in range(len(self._foliage_handles)):
+            self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
         return uploaded if uploaded > 0 else disp.total_visible_blades
 
     def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
         if len(self._foliage_blades) == 0:
             return
+        var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
+        for hi in range(max(0, bridged_n)):
+            var bh = Int(self.state_get_i64("__flint_guest_foliage_h_" + String(hi), Int64(-1)))
+            if bh >= 0:
+                _ = self.remove(bh)
         for i in range(len(self._foliage_handles)):
             _ = self.remove(self._foliage_handles[i])
         self._foliage_handles.clear()
@@ -748,8 +757,18 @@ def render_guest_block() -> str:
             if h >= 0:
                 self._foliage_handles.append(h)
             offset = end
+        self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
+        for hi in range(len(self._foliage_handles)):
+            self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
 
     def clear_foliage_field(mut self):
+        var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
+        for hi in range(max(0, bridged_n)):
+            var bh = Int(self.state_get_i64("__flint_guest_foliage_h_" + String(hi), Int64(-1)))
+            if bh >= 0:
+                _ = self.remove(bh)
+                self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(-1))
+        self.state_set_i64("__flint_guest_foliage_n", Int64(0))
         for i in range(len(self._foliage_handles)):
             _ = self.remove(self._foliage_handles[i])
         self._foliage_handles.clear()
@@ -1050,6 +1069,20 @@ def render_guest_block() -> str:
                 _ = self.add(out.settlement_mesh, settlement_mat, name="recipe_settlement")
         if out.urban_block_mesh.vertex_count() >= 3 and out.urban_block_mesh.triangle_count() > 0:
             _ = self.add(out.urban_block_mesh, settlement_mat, name="recipe_urban_block")
+        if out.urban_block.windowbox_facade_mesh.triangle_count() > 0 and len(out.urban_block.windowbox_albedo_512) >= 512 * 512:
+            var wb_mat = StageMaterial.pbr(Vec3(0.85, 0.88, 0.92), roughness=Float32(0.24), metallic=Float32(0.12))
+            wb_mat.pending_albedo_px = out.urban_block.windowbox_albedo_512.copy()
+            wb_mat.pending_albedo_w = 512
+            wb_mat.pending_albedo_h = 512
+            _ = self.add(out.urban_block.windowbox_facade_mesh, wb_mat, name="recipe_urban_windowboxes")
+        if out.urban_block.billboard_sign_mesh.triangle_count() > 0 and len(out.urban_block.billboard_rgba_512) >= 512 * 512:
+            var bb_mat = StageMaterial.pbr(Vec3(1.0, 1.0, 1.0), roughness=Float32(0.30), metallic=Float32(0.20))
+            bb_mat.pending_albedo_px = out.urban_block.billboard_rgba_512.copy()
+            bb_mat.pending_albedo_w = 512
+            bb_mat.pending_albedo_h = 512
+            _ = self.add(out.urban_block.billboard_sign_mesh, bb_mat, name="recipe_urban_billboards")
+        if out.city_program_mesh.vertex_count() >= 3 and out.city_program_mesh.triangle_count() > 0:
+            _ = self.add(out.city_program_mesh, settlement_mat, name="recipe_city_program")
         if out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
             _ = self.add(out.brush_level_mesh, settlement_mat, name="recipe_brush_level")
         if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
@@ -1059,10 +1092,38 @@ def render_guest_block() -> str:
                 )
             else:
                 _ = self.add(out.sdf_prop_mesh, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
-        if len(out.ecology_result.plants) > 0:
+        var eco_scatter = out.scatter_result.copy()
+        var eco_biome = out.ecology_result.biome_name if out.ecology_result.biome_name.byte_length() > 0 else String("temperate")
+        if len(eco_scatter.instances) == 0 and len(out.ecology_result.plants) > 0:
+            eco_scatter = BiomeScatterResult(4)
+            for pi in range(len(out.ecology_result.plants)):
+                ref p = out.ecology_result.plants[pi]
+                eco_scatter.instances.append(
+                    BiomeInstance(
+                        Vec3(p.x, p.y, p.z),
+                        Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), p.yaw_rad),
+                        Vec3(p.scale, p.scale, p.scale),
+                        p.species_role,
+                        p.species_role,
+                        -1,
+                        Vec3(1.0, 1.0, 1.0),
+                        Vec3(0.0, 1.0, 0.0),
+                        p.age_years,
+                        p.canopy_radius,
+                        p.light_exposure,
+                        p.species_role,
+                    )
+                )
+        if len(eco_scatter.instances) > 0:
+            var prev_eco_n = Int(self.state_get_i64("__flint_guest_eco_n", Int64(0)))
+            for eh in range(max(0, prev_eco_n)):
+                var old_h = Int(self.state_get_i64("__flint_guest_eco_h_" + String(eh), Int64(-1)))
+                if old_h >= 0:
+                    _ = self.remove(old_h)
             var active_cam = self.camera_pos()
             _ = out.ecology_batches.build_batches(
-                out.ecology_result,
+                eco_scatter,
+                eco_biome,
                 active_cam,
                 Float32(80.0),
                 Float32(120.0),
@@ -1074,29 +1135,48 @@ def render_guest_block() -> str:
                 bark_mat.pending_albedo_px = out.ecology_batches.cache.bark_rgba_256.copy()
                 bark_mat.pending_albedo_w = 256
                 bark_mat.pending_albedo_h = 256
+            if len(out.ecology_batches.cache.bark_normal_rgba_256) >= 256 * 256:
+                bark_mat.pending_normal_px = out.ecology_batches.cache.bark_normal_rgba_256.copy()
+                bark_mat.pending_normal_w = 256
+                bark_mat.pending_normal_h = 256
             var oak_mat = StageMaterial.pbr(Vec3(0.32, 0.50, 0.24), roughness=Float32(0.68), metallic=Float32(0.0))
             if len(out.ecology_batches.cache.oak_sprig_rgba_512) >= 512 * 512:
                 oak_mat.pending_albedo_px = out.ecology_batches.cache.oak_sprig_rgba_512.copy()
                 oak_mat.pending_albedo_w = 512
                 oak_mat.pending_albedo_h = 512
+            if len(out.ecology_batches.cache.oak_sprig_normal_rgba_512) >= 512 * 512:
+                oak_mat.pending_normal_px = out.ecology_batches.cache.oak_sprig_normal_rgba_512.copy()
+                oak_mat.pending_normal_w = 512
+                oak_mat.pending_normal_h = 512
             var conifer_mat = StageMaterial.pbr(Vec3(0.22, 0.38, 0.22), roughness=Float32(0.72), metallic=Float32(0.0))
             if len(out.ecology_batches.cache.conifer_sprig_rgba_512) >= 512 * 512:
                 conifer_mat.pending_albedo_px = out.ecology_batches.cache.conifer_sprig_rgba_512.copy()
                 conifer_mat.pending_albedo_w = 512
                 conifer_mat.pending_albedo_h = 512
+            if len(out.ecology_batches.cache.conifer_sprig_normal_rgba_512) >= 512 * 512:
+                conifer_mat.pending_normal_px = out.ecology_batches.cache.conifer_sprig_normal_rgba_512.copy()
+                conifer_mat.pending_normal_w = 512
+                conifer_mat.pending_normal_h = 512
             var palm_mat = StageMaterial.pbr(Vec3(0.38, 0.56, 0.24), roughness=Float32(0.62), metallic=Float32(0.0))
             if len(out.ecology_batches.cache.palm_sprig_rgba_512) >= 512 * 512:
                 palm_mat.pending_albedo_px = out.ecology_batches.cache.palm_sprig_rgba_512.copy()
                 palm_mat.pending_albedo_w = 512
                 palm_mat.pending_albedo_h = 512
+            if len(out.ecology_batches.cache.palm_sprig_normal_rgba_512) >= 512 * 512:
+                palm_mat.pending_normal_px = out.ecology_batches.cache.palm_sprig_normal_rgba_512.copy()
+                palm_mat.pending_normal_w = 512
+                palm_mat.pending_normal_h = 512
+            var spawned_eco = List[Int]()
             for bi in range(len(out.ecology_batches.batches)):
                 ref batch = out.ecology_batches.batches[bi]
                 if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets) or len(batch.instances) == 0:
                     continue
                 ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
                 var mats_list = List[Mat4](capacity=len(batch.instances))
+                var avg_pos = Vec3(0.0, 0.0, 0.0)
                 for ii in range(len(batch.instances)):
                     var tr = batch.instances[ii]
+                    avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
                     var sc = max(Float32(0.25), tr.scale)
                     mats_list.append(
                         trs(
@@ -1106,13 +1186,23 @@ def render_guest_block() -> str:
                         )
                     )
                 if batch.lod_state == PLANT_LOD_IMPOSTOR:
-                    var imp_mesh = _guest_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center)
+                    var inv_n = Float32(1.0) / Float32(len(batch.instances))
+                    var view_d = active_cam - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
+                    if view_d.length_squared() < Float32(1e-6):
+                        view_d = Vec3(0.0, 0.35, 1.0)
+                    var imp_mesh = _guest_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, 4)
                     var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
                     if asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
                         imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
                         imp_mat.pending_albedo_w = asset.impostor_dim
                         imp_mat.pending_albedo_h = asset.impostor_dim
-                    _ = self.instances(imp_mesh, imp_mat, mats_list)
+                    if asset.impostor_dim > 0 and len(asset.impostor_normal_rgba) >= asset.impostor_dim * asset.impostor_dim:
+                        imp_mat.pending_normal_px = asset.impostor_normal_rgba.copy()
+                        imp_mat.pending_normal_w = asset.impostor_dim
+                        imp_mat.pending_normal_h = asset.impostor_dim
+                    var ih = self.instances(imp_mesh, imp_mat, mats_list)
+                    if ih >= 0:
+                        spawned_eco.append(ih)
                 else:
                     var leaf_mat = oak_mat.copy()
                     if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
@@ -1120,9 +1210,16 @@ def render_guest_block() -> str:
                     elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
                         leaf_mat = palm_mat.copy()
                     if asset.trunk_mesh.triangle_count() > 0:
-                        _ = self.instances(asset.trunk_mesh, bark_mat, mats_list)
+                        var th = self.instances(asset.trunk_mesh, bark_mat, mats_list)
+                        if th >= 0:
+                            spawned_eco.append(th)
                     if asset.leaf_mesh.triangle_count() > 0:
-                        _ = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
+                        var lh = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
+                        if lh >= 0:
+                            spawned_eco.append(lh)
+            self.state_set_i64("__flint_guest_eco_n", Int64(len(spawned_eco)))
+            for eh in range(len(spawned_eco)):
+                self.state_set_i64("__flint_guest_eco_h_" + String(eh), Int64(spawned_eco[eh]))
         return out^
 
     def add_xpbd_cloth(

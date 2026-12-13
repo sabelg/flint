@@ -6,13 +6,26 @@ Subcommands:
   diff <old> <new> [--html OUT.html]                         Diff two DXF drawings + scalloped revision clouds
   extrude <file_or_preset> [--height H] [--layer L]          Extrude closed DXF contours + holes into 3D B-Rep solids
   viewer <file_or_preset> --out OUT.html                     Export single-file self-contained offline CAD HTML viewer
+  ortho [preset] [--view front|top|right|iso] [--section-z Z] [--out FILE.dxf] [--html OUT.html]
+                                                             Project 3D CAD assembly to HLR orthographic DXF (`OUTLINE`/`HIDDEN`/`SECTION`)
 """
 from std.collections import List
 from std.sys import argv
 
 from flint.assets.json_write import json_quote
+from flint.core.math import Vec3
 from flint.platform.os import make_dirs, parent_directory, read_bytes, write_file_durable
 from flint.procedural.brep_query import brep_measure, brep_validate
+from flint.procedural.cad_kit import (
+    CadPart,
+    cad_base_mount,
+    cad_box_plate,
+    cad_cutaway_cylinder,
+    cad_kit_to_dxf_ortho,
+    cad_piston_plunger,
+    cad_shaft,
+    cad_spur_gear,
+)
 from flint.procedural.dxf import (
     DxfDocument,
     dxf_preset_by_name,
@@ -68,10 +81,45 @@ def _write_text(path: String, text: String) -> Bool:
     return write_file_durable(path, buf)
 
 
+def _build_ortho_cad_preset(preset: String) -> List[CadPart]:
+    var parts = List[CadPart]()
+    if preset == "gearbox":
+        parts.append(cad_base_mount("base", "Gearbox Base", Float32(1.4), Float32(0.14), Float32(0.9), Vec3(0.0, -0.45, 0.0)))
+        parts.append(cad_spur_gear("gear_a", "Drive Gear", Float32(0.32), Float32(0.16), 14, Float32(0.08), Vec3(-0.24, 0.0, 0.0)))
+        parts.append(cad_spur_gear("gear_b", "Driven Gear", Float32(0.24), Float32(0.16), 10, Float32(0.06), Vec3(0.32, 0.0, 0.0)))
+        parts.append(cad_shaft("shaft", "Main Shaft", Float32(0.07), Float32(0.85), Vec3(-0.24, 0.0, 0.0), Vec3(0.0, 0.0, 1.0)))
+        return parts^
+    if preset == "piston":
+        parts.append(cad_cutaway_cylinder("liner", "Cylinder Liner", Float32(0.42), Float32(0.36), Float32(0.9), Float32(35.0), Float32(250.0), 24, Vec3(0.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0)))
+        parts.append(cad_piston_plunger("plunger", "Piston", Float32(0.32), Float32(0.26), Float32(0.45), Vec3(0.0, -0.1, 0.0)))
+        return parts^
+    # Default stacked mechanical housing + internal shaft + base plate (produces both OUTLINE & HIDDEN lines)
+    parts.append(cad_base_mount("pedestal", "Pedestal Base", Float32(1.2), Float32(0.16), Float32(0.8), Vec3(0.0, -0.38, 0.0)))
+    parts.append(cad_box_plate("housing", "Front Housing", Vec3(0.45, 0.28, 0.16), Vec3(0.0, 0.05, 0.18)))
+    parts.append(cad_box_plate("rear_block", "Rear Manifold", Vec3(0.30, 0.20, 0.14), Vec3(0.0, 0.02, -0.22)))
+    parts.append(cad_shaft("core_shaft", "Internal Shaft", Float32(0.08), Float32(0.95), Vec3(0.0, 0.05, 0.0), Vec3(0.0, 0.0, 1.0)))
+    return parts^
+
+
+def _parse_view_dir(view_name: String) -> Vec3:
+    var low = view_name.lower()
+    if low == "top" or low == "plan":
+        return Vec3(0.0, 1.0, 0.0)
+    if low == "right" or low == "side":
+        return Vec3(1.0, 0.0, 0.0)
+    if low == "left":
+        return Vec3(-1.0, 0.0, 0.0)
+    if low == "back":
+        return Vec3(0.0, 0.0, -1.0)
+    if low == "iso":
+        return Vec3(1.0, 0.8, 1.0).normalized()
+    return Vec3(0.0, 0.0, 1.0)
+
+
 def main() raises:
     var args = argv()
     if len(args) < 2:
-        print('{"ok":false,"usage":"flint-dxf <inspect|export|diff|extrude|viewer> [args]"}')
+        print('{"ok":false,"usage":"flint-dxf <inspect|export|diff|extrude|viewer|ortho> [args]"}')
         return
     var cmd = String(args[1])
 
@@ -217,6 +265,78 @@ def main() raises:
             + ',"html_bytes":' + String(html.byte_length())
             + ',"wrote":' + ("true" if wrote else "false")
             + ',"out":' + json_quote(out_path) + "}"
+        )
+        return
+
+    if cmd == "ortho":
+        for ai in range(2, len(args)):
+            var tok = String(args[ai])
+            if tok == "--help" or tok == "-h":
+                print(
+                    '{"ok":true,"usage":"flint-dxf ortho [assembly|gearbox|piston] [--view front|top|right|left|back|iso] [--section-z Z] [--out FILE.dxf] [--html OUT.html]"}'
+                )
+                return
+        var preset = String("assembly")
+        var idx = 2
+        if len(args) >= 3 and not String(args[2]).startswith("--"):
+            preset = String(args[2])
+            idx = 3
+        var view_name = String("front")
+        var has_sec = False
+        var sec_z = Float32(0.0)
+        var dxf_out = String("")
+        var html_out = String("")
+        while idx + 1 < len(args):
+            var k = String(args[idx])
+            if k == "--view":
+                view_name = String(args[idx + 1])
+                idx += 2
+            elif k == "--section-z":
+                sec_z = _parse_f32(String(args[idx + 1]), Float32(0.0))
+                has_sec = True
+                idx += 2
+            elif k == "--out":
+                dxf_out = String(args[idx + 1])
+                idx += 2
+            elif k == "--html":
+                html_out = String(args[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+        var parts = _build_ortho_cad_preset(preset)
+        var vdir = _parse_view_dir(view_name)
+        var sec_plane = Vec3(0.0, 0.0, 1.0) if has_sec else Vec3(0.0, 0.0, 0.0)
+        var doc = cad_kit_to_dxf_ortho(parts, vdir, sec_plane, sec_z, preset + "_" + view_name)
+        var outline_cnt = 0
+        var hidden_cnt = 0
+        var section_cnt = 0
+        for ei in range(len(doc.entities)):
+            ref e = doc.entities[ei]
+            if e.layer == "OUTLINE":
+                outline_cnt += 1
+            elif e.layer == "HIDDEN":
+                hidden_cnt += 1
+            elif e.layer == "SECTION":
+                section_cnt += 1
+        var dxf_txt = export_dxf(doc)
+        var wrote_dxf = _write_text(dxf_out, dxf_txt) if dxf_out.byte_length() > 0 else False
+        var wrote_html = False
+        var html_bytes = 0
+        if html_out.byte_length() > 0:
+            var html = export_dxf_viewer_html(doc)
+            html_bytes = html.byte_length()
+            wrote_html = _write_text(html_out, html)
+        print(
+            '{"ok":true,"preset":' + json_quote(preset)
+            + ',"view":' + json_quote(view_name)
+            + ',"outline_entities":' + String(outline_cnt)
+            + ',"hidden_entities":' + String(hidden_cnt)
+            + ',"section_entities":' + String(section_cnt)
+            + ',"total_entities":' + String(len(doc.entities))
+            + ',"dxf_bytes":' + String(dxf_txt.byte_length())
+            + ',"wrote_dxf":' + ("true" if wrote_dxf else "false")
+            + ',"html_bytes":' + String(html_bytes)
+            + ',"wrote_html":' + ("true" if wrote_html else "false") + "}"
         )
         return
 

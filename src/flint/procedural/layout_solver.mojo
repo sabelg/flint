@@ -482,14 +482,112 @@ def _ray_aabb_t(origin: Vec3, dir: Vec3, lo: Vec3, hi: Vec3, max_t: Float32) -> 
     return tmin if (tmin >= Float32(0.0) and tmin <= max_t) else Float32(-1.0)
 
 
+def _sample_surface_mesh_down(
+    surf_mesh: NativeMesh,
+    wx: Float32,
+    wz: Float32,
+    max_y: Float32,
+    min_y: Float32,
+) -> Tuple[Bool, Float32, Vec3]:
+    """Finds the highest triangle surface hit at `(wx, wz)` with `hit_y in [min_y, max_y]`."""
+    var n_tris = len(surf_mesh.indices) // 3
+    var nv = len(surf_mesh.positions) // 3
+    if n_tris <= 0 or nv <= 0:
+        return (False, min_y, Vec3(0.0, 1.0, 0.0))
+    var hit = False
+    var best_y = min_y
+    var best_n = Vec3(0.0, 1.0, 0.0)
+    for ti in range(n_tris):
+        var i0 = surf_mesh.indices[ti * 3]
+        var i1 = surf_mesh.indices[ti * 3 + 1]
+        var i2 = surf_mesh.indices[ti * 3 + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= nv or i1 >= nv or i2 >= nv:
+            continue
+        var x0 = surf_mesh.positions[i0 * 3]; var y0 = surf_mesh.positions[i0 * 3 + 1]; var z0 = surf_mesh.positions[i0 * 3 + 2]
+        var x1 = surf_mesh.positions[i1 * 3]; var y1 = surf_mesh.positions[i1 * 3 + 1]; var z1 = surf_mesh.positions[i1 * 3 + 2]
+        var x2 = surf_mesh.positions[i2 * 3]; var y2 = surf_mesh.positions[i2 * 3 + 1]; var z2 = surf_mesh.positions[i2 * 3 + 2]
+        if wx < min(x0, min(x1, x2)) - Float32(1e-4) or wx > max(x0, max(x1, x2)) + Float32(1e-4):
+            continue
+        if wz < min(z0, min(z1, z2)) - Float32(1e-4) or wz > max(z0, max(z1, z2)) + Float32(1e-4):
+            continue
+        var denom = (x1 - x0) * (z2 - z0) - (z1 - z0) * (x2 - x0)
+        if abs(denom) <= Float32(1e-8):
+            continue
+        var inv_d = Float32(1.0) / denom
+        var l1 = ((wx - x0) * (z2 - z0) - (wz - z0) * (x2 - x0)) * inv_d
+        var l2 = ((x1 - x0) * (wz - z0) - (z1 - z0) * (wx - x0)) * inv_d
+        var l0 = Float32(1.0) - l1 - l2
+        if l0 >= Float32(-1e-4) and l1 >= Float32(-1e-4) and l2 >= Float32(-1e-4):
+            var hy = l0 * y0 + l1 * y1 + l2 * y2
+            if hy <= max_y + Float32(1e-3) and hy >= min_y - Float32(1e-3):
+                if (not hit) or hy > best_y:
+                    var e1 = Vec3(x1 - x0, y1 - y0, z1 - z0)
+                    var e2 = Vec3(x2 - x0, y2 - y0, z2 - z0)
+                    var n = e1.cross(e2)
+                    if n.y < Float32(0.0):
+                        n = Vec3(-n.x, -n.y, -n.z)
+                    var nl = n.length()
+                    best_n = (n * (Float32(1.0) / nl)) if nl > Float32(1e-6) else Vec3(0.0, 1.0, 0.0)
+                    best_y = hy
+                    hit = True
+    return (hit, best_y, best_n)
+
+
+def _segment_hits_surface_mesh(surf_mesh: NativeMesh, p0: Vec3, dir: Vec3, dist: Float32) -> Bool:
+    """Moller-Trumbore ray-segment vs triangle mesh occlusion test (`0.02 < t < dist - 0.02`)."""
+    var n_tris = len(surf_mesh.indices) // 3
+    var nv = len(surf_mesh.positions) // 3
+    if n_tris <= 0 or nv <= 0 or dist <= Float32(0.04):
+        return False
+    var p1 = p0 + dir * dist
+    var seg_min = Vec3(min(p0.x, p1.x), min(p0.y, p1.y), min(p0.z, p1.z))
+    var seg_max = Vec3(max(p0.x, p1.x), max(p0.y, p1.y), max(p0.z, p1.z))
+    var t_hi = dist - Float32(0.02)
+    for ti in range(n_tris):
+        var i0 = surf_mesh.indices[ti * 3]
+        var i1 = surf_mesh.indices[ti * 3 + 1]
+        var i2 = surf_mesh.indices[ti * 3 + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= nv or i1 >= nv or i2 >= nv:
+            continue
+        var v0 = Vec3(surf_mesh.positions[i0 * 3], surf_mesh.positions[i0 * 3 + 1], surf_mesh.positions[i0 * 3 + 2])
+        var v1 = Vec3(surf_mesh.positions[i1 * 3], surf_mesh.positions[i1 * 3 + 1], surf_mesh.positions[i1 * 3 + 2])
+        var v2 = Vec3(surf_mesh.positions[i2 * 3], surf_mesh.positions[i2 * 3 + 1], surf_mesh.positions[i2 * 3 + 2])
+        if max(v0.x, max(v1.x, v2.x)) < seg_min.x or min(v0.x, min(v1.x, v2.x)) > seg_max.x:
+            continue
+        if max(v0.y, max(v1.y, v2.y)) < seg_min.y or min(v0.y, min(v1.y, v2.y)) > seg_max.y:
+            continue
+        if max(v0.z, max(v1.z, v2.z)) < seg_min.z or min(v0.z, min(v1.z, v2.z)) > seg_max.z:
+            continue
+        var e1 = v1 - v0
+        var e2 = v2 - v0
+        var pvec = dir.cross(e2)
+        var det = e1.dot(pvec)
+        if abs(det) <= Float32(1e-7):
+            continue
+        var inv_det = Float32(1.0) / det
+        var tvec = p0 - v0
+        var u = tvec.dot(pvec) * inv_det
+        if u < Float32(-1e-5) or u > Float32(1.0 + 1e-5):
+            continue
+        var qvec = tvec.cross(e1)
+        var v = dir.dot(qvec) * inv_det
+        if v < Float32(-1e-5) or u + v > Float32(1.0 + 1e-5):
+            continue
+        var t = e2.dot(qvec) * inv_det
+        if t > Float32(0.02) and t < t_hi:
+            return True
+    return False
+
+
 def _segment_has_los(
     p0: Vec3,
     p1: Vec3,
     proxies: List[LayoutEntityProxy],
     ignore_idx_a: Int,
     ignore_idx_b: Int,
+    surface_mesh_ptr: Int = 0,
 ) -> Bool:
-    """True when the straight line segment `p0 -> p1` does not intersect any other proxy AABB."""
+    """True when the straight line segment `p0 -> p1` does not intersect any other proxy AABB or 3D surface mesh."""
     var d = p1 - p0
     var dist = d.length()
     if dist <= Float32(1.0e-4):
@@ -502,6 +600,10 @@ def _segment_has_los(
         var ab = proxies[i].world_aabb()
         var t = _ray_aabb_t(p0, dir, ab[0], ab[1], eps_t)
         if t > Float32(0.02) and t < eps_t:
+            return False
+    if surface_mesh_ptr != 0:
+        ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+        if _segment_hits_surface_mesh(surf_mesh, p0, dir, dist):
             return False
     return True
 
@@ -528,8 +630,11 @@ def _drop_surface_y(
     ground_plane_y: Float32,
     has_ground_plane: Bool,
     physics_ptr: Int,
+    surface_mesh_ptr: Int = 0,
 ) -> Tuple[Bool, Float32, Vec3]:
-    """Finds the highest supporting surface Y below `proxies[self_idx]` within `max_drop_m`."""
+    """Finds the highest supporting surface Y below `proxies[self_idx]` within `max_drop_m`
+    (checking `PhysicsWorld`, true 3D upstream `surface_mesh_ptr` terrain/brush geometry,
+    static/dynamic proxy AABBs, and optional fallback ground plane)."""
     var ab = proxies[self_idx].world_aabb()
     var bottom_y = ab[0].y
     var origin = Vec3(proxies[self_idx].position.x, bottom_y + Float32(0.05), proxies[self_idx].position.z)
@@ -548,6 +653,21 @@ def _drop_surface_y(
             best_hit = True
             best_y = hit.point.y
             best_n = hit.normal
+
+    # Check true 3D upstream terrain/brush surface mesh if provided
+    if surface_mesh_ptr != 0:
+        ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+        var mhit = _sample_surface_mesh_down(surf_mesh, origin.x, origin.z, origin.y, bottom_y - max_drop_m)
+        if not mhit[0]:
+            # Also handle initial proxy buried slightly below sloped terrain/brush surface
+            mhit = _sample_surface_mesh_down(
+                surf_mesh, origin.x, origin.z, origin.y + max_drop_m, bottom_y - max_drop_m
+            )
+        if mhit[0]:
+            if (not best_hit) or mhit[1] > best_y:
+                best_hit = True
+                best_y = mhit[1]
+                best_n = mhit[2]
 
     # Check all other proxy AABBs (handles scenes whose colliders aren't yet synced or static proxies)
     for i in range(len(proxies)):
@@ -946,6 +1066,20 @@ def solve_layout(
                             var up_n = proxies[ti].rotation.rotate(Vec3(0.0, 1.0, 0.0))
                             proxies[si].rotation = _shortest_arc_up(up_n)
                         max_delta = max(max_delta, (proxies[si].position - old_p).length())
+                elif surface_mesh_ptr != 0:
+                    ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+                    for k in range(len(subs)):
+                        var si = subs[k]
+                        var old_p = proxies[si].position
+                        var mhit = _sample_surface_mesh_down(
+                            surf_mesh, old_p.x, old_p.z, Float32(1.0e5), Float32(-1.0e5)
+                        )
+                        if mhit[0]:
+                            var he = proxies[si].world_half_extents()
+                            proxies[si].position = Vec3(old_p.x, mhit[1] + he.y + c.margin_m, old_p.z)
+                            if c.align_normal:
+                                proxies[si].rotation = _shortest_arc_up(mhit[2])
+                            max_delta = max(max_delta, (proxies[si].position - old_p).length())
 
             elif c.kind == CONSTRAINT_FLUSH_AGAINST:
                 var ti = _find_proxy_idx(proxies, c.target_entity_id)
@@ -978,11 +1112,13 @@ def solve_layout(
                     var si = subs[k]
                     var old_p = proxies[si].position
                     var drop = _drop_surface_y(
-                        proxies, si, c.max_m, ground_plane_y, has_ground_plane, physics_ptr
+                        proxies, si, c.max_m, ground_plane_y, has_ground_plane, physics_ptr, surface_mesh_ptr
                     )
                     if drop[0]:
                         var he = proxies[si].world_half_extents()
                         proxies[si].position.y = drop[1] + he.y + c.margin_m
+                        if c.align_normal:
+                            proxies[si].rotation = _shortest_arc_up(drop[2])
                         max_delta = max(max_delta, abs(proxies[si].position.y - old_p.y))
 
             elif c.kind == CONSTRAINT_DISTANCE_RANGE:
@@ -1029,7 +1165,7 @@ def solve_layout(
                     var si = subs[k]
                     if si == ti:
                         continue
-                    var cur_vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si)
+                    var cur_vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si, surface_mesh_ptr)
                     if cur_vis == c.want_visible:
                         continue
                     # Deterministic EQS ring search for nearest XZ offset satisfying LOS
@@ -1041,7 +1177,7 @@ def solve_layout(
                         for step_i in range(12):
                             var ang = (Float32(step_i) / Float32(12.0)) * Float32(2.0) * PI
                             var cand = Vec3(base_p.x + det_cos(ang) * rad, base_p.y, base_p.z + det_sin(ang) * rad)
-                            if _segment_has_los(from_p, cand, proxies, ti, si) == c.want_visible:
+                            if _segment_has_los(from_p, cand, proxies, ti, si, surface_mesh_ptr) == c.want_visible:
                                 found_p = cand
                                 found = True
                                 break
@@ -1167,7 +1303,24 @@ def solve_layout(
 
         if c.kind == CONSTRAINT_ON_TOP_OF:
             var ti = _find_proxy_idx(proxies, c.target_entity_id)
-            if ti < 0:
+            if ti < 0 and surface_mesh_ptr != 0:
+                ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
+                for k in range(len(subs)):
+                    var si = subs[k]
+                    var sb = proxies[si].world_aabb()
+                    var mhit = _sample_surface_mesh_down(
+                        surf_mesh, proxies[si].position.x, proxies[si].position.z, Float32(1.0e5), Float32(-1.0e5)
+                    )
+                    var gap = abs((sb[0].y - mhit[1]) - c.margin_m) if mhit[0] else Float32(1.0)
+                    var sc = max(Float32(0.0), Float32(1.0) - gap * Float32(2.0)) if mhit[0] else Float32(0.0)
+                    var sat = sc >= Float32(0.95)
+                    var msg = String("ok") if sat else ("surface_gap=" + String(gap) + "m")
+                    result.scores.append(ConstraintScore(ci, kname, proxies[si].entity_id, sc, sat, msg))
+                    if not sat:
+                        result.conflicts.append(proxies[si].name + " failed on_top_of (" + msg + ")")
+                    score_sum += sc
+                    score_cnt += 1
+            elif ti < 0:
                 result.scores.append(ConstraintScore(ci, kname, c.subject_entity_id, Float32(0.0), False, "target entity not found"))
                 result.conflicts.append("on_top_of: target entity " + String(c.target_entity_id) + " not found")
                 score_cnt += 1
@@ -1224,7 +1377,9 @@ def solve_layout(
             for k in range(len(subs)):
                 var si = subs[k]
                 var sb = proxies[si].world_aabb()
-                var drop = _drop_surface_y(proxies, si, c.max_m, ground_plane_y, has_ground_plane, physics_ptr)
+                var drop = _drop_surface_y(
+                    proxies, si, c.max_m, ground_plane_y, has_ground_plane, physics_ptr, surface_mesh_ptr
+                )
                 var err = abs((sb[0].y - drop[1]) - c.margin_m) if drop[0] else Float32(1.0)
                 var sc = max(Float32(0.0), Float32(1.0) - err * Float32(2.0)) if drop[0] else Float32(0.0)
                 var sat = sc >= Float32(0.95)
@@ -1266,7 +1421,7 @@ def solve_layout(
                 from_p = proxies[ti].position
             for k in range(len(subs)):
                 var si = subs[k]
-                var vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si)
+                var vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si, surface_mesh_ptr)
                 var sat = vis == c.want_visible
                 var sc = Float32(1.0) if sat else Float32(0.0)
                 var msg = String("ok") if sat else ("los_visible=" + ("true" if vis else "false"))

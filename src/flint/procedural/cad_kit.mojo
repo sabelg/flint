@@ -634,6 +634,80 @@ def cad_base_mount(
     )
 
 
+@fieldwise_init
+struct _OrthoProjTri(Copyable, ImplicitlyCopyable, Movable):
+    """2D-projected orthographic triangle `(u, v, depth_w)` with precomputed 2D AABB for fast HLR."""
+
+    var u0: Float32
+    var v0: Float32
+    var w0: Float32
+    var u1: Float32
+    var v1: Float32
+    var w1: Float32
+    var u2: Float32
+    var v2: Float32
+    var w2: Float32
+    var min_u: Float32
+    var max_u: Float32
+    var min_v: Float32
+    var max_v: Float32
+    var max_w: Float32
+    var area2: Float32
+
+
+@always_inline
+def _seg2d_intersect_t(
+    ax: Float32,
+    ay: Float32,
+    bx: Float32,
+    by: Float32,
+    cx: Float32,
+    cy: Float32,
+    dx: Float32,
+    dy: Float32,
+) -> Float32:
+    """Returns parameter `t in (1e-4, 1 - 1e-4)` along segment AB where it crosses segment CD, else `-1`."""
+    var rx = bx - ax
+    var ry = by - ay
+    var sx = dx - cx
+    var sy = dy - cy
+    var denom = rx * sy - ry * sx
+    if abs(denom) <= Float32(1e-8):
+        return Float32(-1.0)
+    var qpx = cx - ax
+    var qpy = cy - ay
+    var t = (qpx * sy - qpy * sx) / denom
+    var u = (qpx * ry - qpy * rx) / denom
+    if t > Float32(1e-4) and t < Float32(1.0 - 1e-4) and u >= Float32(-1e-4) and u <= Float32(1.0 + 1e-4):
+        return t
+    return Float32(-1.0)
+
+
+def _point_occluded_by_tris(
+    u: Float32,
+    v: Float32,
+    w: Float32,
+    tris: List[_OrthoProjTri],
+    depth_eps: Float32,
+) -> Bool:
+    """Returns True iff any projected 2D triangle covers `(u, v)` at strictly closer depth `w_tri > w + depth_eps`."""
+    for i in range(len(tris)):
+        ref t = tris[i]
+        if t.max_w <= w + depth_eps:
+            continue
+        if u < t.min_u - Float32(1e-5) or u > t.max_u + Float32(1e-5) or v < t.min_v - Float32(1e-5) or v > t.max_v + Float32(1e-5):
+            continue
+        var inv_a = Float32(1.0) / t.area2
+        var l0 = ((t.u1 - u) * (t.v2 - v) - (t.v1 - v) * (t.u2 - u)) * inv_a
+        var l1 = ((t.u2 - u) * (t.v0 - v) - (t.v2 - v) * (t.u0 - u)) * inv_a
+        var l2 = Float32(1.0) - l0 - l1
+        if l0 >= Float32(-1e-4) and l1 >= Float32(-1e-4) and l2 >= Float32(-1e-4):
+            var w_tri = l0 * t.w0 + l1 * t.w1 + l2 * t.w2
+            if w_tri > w + depth_eps:
+                return True
+    return False
+
+
 def cad_kit_to_dxf_ortho(
     parts: List[CadPart],
     view_dir: Vec3 = Vec3(0.0, 0.0, 1.0),
@@ -641,19 +715,55 @@ def cad_kit_to_dxf_ortho(
     section_offset: Float32 = Float32(0.0),
     name: String = "cad_ortho",
 ) -> DxfDocument:
-    """Projects 3D `CadPart` crease edges & optional section-plane cuts into a layered orthographic `DxfDocument`."""
+    """Projects 3D `CadPart` crease edges & optional section-plane cuts into a layered orthographic `DxfDocument`
+    with exact 2D-projected triangle hidden-line removal (splitting visible segments onto `OUTLINE` and
+    occluded segments onto dashed `HIDDEN`)."""
     var doc = DxfDocument(name, "m")
     doc.ensure_layer("OUTLINE", 7)
+    doc.ensure_layer("HIDDEN", 8)
     doc.ensure_layer("SECTION", 1)
     doc.ensure_layer("DIM", 2)
     doc.ensure_layer("ANNOTATIONS", 4)
 
     var basis = _basis_for_axis(view_dir)
+    var bw = basis[0]
     var bu = basis[1]
     var bv = basis[2]
 
     var has_section = section_plane.length_squared() > Float32(1e-6)
     var sec_n = section_plane.normalized() if has_section else Vec3(0.0, 0.0, 1.0)
+
+    # 1. Pre-project all mesh triangles into orthographic `(u, v, depth_w)` for HLR occlusion queries
+    var proj_tris = List[_OrthoProjTri]()
+    var w_min_all = Float32(1e30)
+    var w_max_all = Float32(-1e30)
+    for pi in range(len(parts)):
+        ref part = parts[pi]
+        var n_tris = len(part.mesh.indices) // 3
+        for ti in range(n_tris):
+            var p0 = _vert_pos(part.mesh, part.mesh.indices[ti * 3])
+            var p1 = _vert_pos(part.mesh, part.mesh.indices[ti * 3 + 1])
+            var p2 = _vert_pos(part.mesh, part.mesh.indices[ti * 3 + 2])
+            var u0 = p0.dot(bu); var v0 = p0.dot(bv); var w0 = p0.dot(bw)
+            var u1 = p1.dot(bu); var v1 = p1.dot(bv); var w1 = p1.dot(bw)
+            var u2 = p2.dot(bu); var v2 = p2.dot(bv); var w2 = p2.dot(bw)
+            w_min_all = min(w_min_all, min(w0, min(w1, w2)))
+            w_max_all = max(w_max_all, max(w0, max(w1, w2)))
+            var area2 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
+            if abs(area2) <= Float32(1e-8):
+                continue
+            proj_tris.append(
+                _OrthoProjTri(
+                    u0, v0, w0, u1, v1, w1, u2, v2, w2,
+                    min(u0, min(u1, u2)), max(u0, max(u1, u2)),
+                    min(v0, min(v1, v2)), max(v0, max(v1, v2)),
+                    max(w0, max(w1, w2)),
+                    area2,
+                )
+            )
+
+    var depth_span = max(Float32(1e-3), w_max_all - w_min_all) if w_max_all > w_min_all else Float32(1.0)
+    var depth_eps = max(Float32(2e-4), depth_span * Float32(1.5e-3))
 
     var mnu = Float32(1e30)
     var mnv = Float32(1e30)
@@ -661,23 +771,91 @@ def cad_kit_to_dxf_ortho(
     var mxv = Float32(-1e30)
     var has_pts = False
 
+    # 2. Split every projected crease edge at triangle-edge crossings and classify visible vs HIDDEN
     for pi in range(len(parts)):
         ref part = parts[pi]
-        var layer_name = "OUTLINE"
+        var vis_layer = String("OUTLINE")
         if part.is_force:
-            layer_name = "FORCE"
-            doc.ensure_layer(layer_name, 30)
+            vis_layer = "FORCE"
+            doc.ensure_layer(vis_layer, 30)
         for ei in range(len(part.edges)):
             var a = part.edges[ei].a
             var b = part.edges[ei].b
-            var ua = a.dot(bu); var va = a.dot(bv)
-            var ub = b.dot(bu); var vb = b.dot(bv)
+            var ua = a.dot(bu); var va = a.dot(bv); var wa = a.dot(bw)
+            var ub = b.dot(bu); var vb = b.dot(bv); var wb = b.dot(bw)
             if (ub - ua) * (ub - ua) + (vb - va) * (vb - va) < Float32(1e-10):
                 continue
-            doc.add_line(ua, va, ub, vb, layer_name)
             mnu = min(mnu, min(ua, ub)); mnv = min(mnv, min(va, vb))
             mxu = max(mxu, max(ua, ub)); mxv = max(mxv, max(va, vb))
             has_pts = True
+
+            var seg_min_u = min(ua, ub); var seg_max_u = max(ua, ub)
+            var seg_min_v = min(va, vb); var seg_max_v = max(va, vb)
+            var seg_min_w = min(wa, wb)
+
+            var splits = List[Float32](capacity=16)
+            splits.append(Float32(0.0))
+            splits.append(Float32(1.0))
+            for ti in range(len(proj_tris)):
+                ref tr = proj_tris[ti]
+                if tr.max_w <= seg_min_w + depth_eps:
+                    continue
+                if tr.max_u < seg_min_u - Float32(1e-5) or tr.min_u > seg_max_u + Float32(1e-5):
+                    continue
+                if tr.max_v < seg_min_v - Float32(1e-5) or tr.min_v > seg_max_v + Float32(1e-5):
+                    continue
+                var t01 = _seg2d_intersect_t(ua, va, ub, vb, tr.u0, tr.v0, tr.u1, tr.v1)
+                if t01 > Float32(0.0):
+                    splits.append(t01)
+                var t12 = _seg2d_intersect_t(ua, va, ub, vb, tr.u1, tr.v1, tr.u2, tr.v2)
+                if t12 > Float32(0.0):
+                    splits.append(t12)
+                var t20 = _seg2d_intersect_t(ua, va, ub, vb, tr.u2, tr.v2, tr.u0, tr.v0)
+                if t20 > Float32(0.0):
+                    splits.append(t20)
+
+            # Insertion-sort split parameters in [0, 1]
+            for i in range(1, len(splits)):
+                var key = splits[i]
+                var j = i - 1
+                while j >= 0 and splits[j] > key:
+                    splits[j + 1] = splits[j]
+                    j -= 1
+                splits[j + 1] = key
+
+            # Deduplicate near-equal split parameters & merge consecutive same-visibility runs
+            var run_active = False
+            var run_hidden = False
+            var run_t0 = Float32(0.0)
+            var run_t1 = Float32(0.0)
+            for si in range(len(splits) - 1):
+                var t0 = splits[si]
+                var t1 = splits[si + 1]
+                if t1 - t0 <= Float32(1e-4):
+                    continue
+                var tm = (t0 + t1) * Float32(0.5)
+                var um = ua + (ub - ua) * tm
+                var vm = va + (vb - va) * tm
+                var wm = wa + (wb - wa) * tm
+                var is_hidden = _point_occluded_by_tris(um, vm, wm, proj_tris, depth_eps)
+                if not run_active:
+                    run_active = True
+                    run_hidden = is_hidden
+                    run_t0 = t0
+                    run_t1 = t1
+                elif is_hidden == run_hidden:
+                    run_t1 = t1
+                else:
+                    var su0 = ua + (ub - ua) * run_t0; var sv0 = va + (vb - va) * run_t0
+                    var su1 = ua + (ub - ua) * run_t1; var sv1 = va + (vb - va) * run_t1
+                    doc.add_line(su0, sv0, su1, sv1, "HIDDEN" if run_hidden else vis_layer)
+                    run_hidden = is_hidden
+                    run_t0 = t0
+                    run_t1 = t1
+            if run_active:
+                var su0 = ua + (ub - ua) * run_t0; var sv0 = va + (vb - va) * run_t0
+                var su1 = ua + (ub - ua) * run_t1; var sv1 = va + (vb - va) * run_t1
+                doc.add_line(su0, sv0, su1, sv1, "HIDDEN" if run_hidden else vis_layer)
 
         if has_section:
             var n_tris = len(part.mesh.indices) // 3

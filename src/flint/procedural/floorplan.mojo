@@ -590,8 +590,115 @@ def _emit_carved_wall_spans(
                 parts.append(_translated_box(sp.coord, mid_y, tail_c, wt, wh, tail_len))
 
 
-def floorplan_to_3d_mesh(spec: FloorplanSpec, door_height_m: Float32 = Float32(2.2)) -> NativeMesh:
-    """Extrudes a walkable 3D greybox mesh (floor slab + deduplicated walls with carved doorways & lintels) in Flint Y-up meters."""
+def _emit_floor_slab_with_cutout(
+    mut parts: List[NativeMesh],
+    fw: Float32,
+    fh: Float32,
+    wt: Float32,
+    has_cutout: Bool,
+    cut_x0: Float32,
+    cut_x1: Float32,
+    cut_z0: Float32,
+    cut_z1: Float32,
+):
+    """Emits the floor slab (top at Y = 0, thickness 0.30m), optionally carving a stairwell shaft cutout."""
+    var x_min = -wt
+    var x_max = fw + wt
+    var z_min = -wt
+    var z_max = fh + wt
+    var slab_cy = Float32(-0.15)
+    var slab_h = Float32(0.30)
+
+    if not has_cutout:
+        parts.append(
+            _translated_box(
+                (x_min + x_max) * Float32(0.5),
+                slab_cy,
+                (z_min + z_max) * Float32(0.5),
+                x_max - x_min,
+                slab_h,
+                z_max - z_min,
+            )
+        )
+        return
+
+    var cx0 = max(x_min + Float32(0.05), min(x_max - Float32(0.05), cut_x0))
+    var cx1 = max(cx0, min(x_max - Float32(0.05), cut_x1))
+    var cz0 = max(z_min + Float32(0.05), min(z_max - Float32(0.05), cut_z0))
+    var cz1 = max(cz0, min(z_max - Float32(0.05), cut_z1))
+
+    if cx1 - cx0 <= Float32(0.1) or cz1 - cz0 <= Float32(0.1):
+        parts.append(
+            _translated_box(
+                (x_min + x_max) * Float32(0.5),
+                slab_cy,
+                (z_min + z_max) * Float32(0.5),
+                x_max - x_min,
+                slab_h,
+                z_max - z_min,
+            )
+        )
+        return
+
+    # 1. West strip [x_min .. cx0] x [z_min .. z_max]
+    if cx0 - x_min > Float32(0.04):
+        parts.append(
+            _translated_box(
+                (x_min + cx0) * Float32(0.5),
+                slab_cy,
+                (z_min + z_max) * Float32(0.5),
+                cx0 - x_min,
+                slab_h,
+                z_max - z_min,
+            )
+        )
+    # 2. East strip [cx1 .. x_max] x [z_min .. z_max]
+    if x_max - cx1 > Float32(0.04):
+        parts.append(
+            _translated_box(
+                (cx1 + x_max) * Float32(0.5),
+                slab_cy,
+                (z_min + z_max) * Float32(0.5),
+                x_max - cx1,
+                slab_h,
+                z_max - z_min,
+            )
+        )
+    # 3. South strip [cx0 .. cx1] x [z_min .. cz0]
+    if cz0 - z_min > Float32(0.04):
+        parts.append(
+            _translated_box(
+                (cx0 + cx1) * Float32(0.5),
+                slab_cy,
+                (z_min + cz0) * Float32(0.5),
+                cx1 - cx0,
+                slab_h,
+                cz0 - z_min,
+            )
+        )
+    # 4. North strip [cx0 .. cx1] x [cz1 .. z_max]
+    if z_max - cz1 > Float32(0.04):
+        parts.append(
+            _translated_box(
+                (cx0 + cx1) * Float32(0.5),
+                slab_cy,
+                (cz1 + z_max) * Float32(0.5),
+                cx1 - cx0,
+                slab_h,
+                z_max - cz1,
+            )
+        )
+
+
+def _floorplan_to_3d_mesh_impl(
+    spec: FloorplanSpec,
+    door_height_m: Float32,
+    has_slab_cutout: Bool,
+    cut_x0: Float32,
+    cut_x1: Float32,
+    cut_z0: Float32,
+    cut_z1: Float32,
+) -> NativeMesh:
     var parts = List[NativeMesh]()
     var fw = spec.footprint_w_m
     var fh = spec.footprint_h_m
@@ -599,8 +706,8 @@ def floorplan_to_3d_mesh(spec: FloorplanSpec, door_height_m: Float32 = Float32(2
     var wt = spec.wall_thickness_m
     var door_h = min(max(Float32(1.5), door_height_m), max(Float32(0.5), wh - Float32(0.25)))
 
-    # Floor slab centered in X/Z, top at Y = 0
-    parts.append(_translated_box(fw * Float32(0.5), Float32(-0.15), fh * Float32(0.5), fw + wt * Float32(2.0), Float32(0.30), fh + wt * Float32(2.0)))
+    # Floor slab centered in X/Z, top at Y = 0 (with optional stairwell shaft opening carved out)
+    _emit_floor_slab_with_cutout(parts, fw, fh, wt, has_slab_cutout, cut_x0, cut_x1, cut_z0, cut_z1)
 
     # Deduplicate shared room walls into horizontal (const Z) and vertical (const X) spans
     var h_spans = List[_WallSpan]()
@@ -616,6 +723,13 @@ def floorplan_to_3d_mesh(spec: FloorplanSpec, door_height_m: Float32 = Float32(2
     _emit_carved_wall_spans(parts, v_spans, spec.doors, False, wh, wt, door_h)
 
     return merge(parts)
+
+
+def floorplan_to_3d_mesh(spec: FloorplanSpec, door_height_m: Float32 = Float32(2.2)) -> NativeMesh:
+    """Extrudes a walkable 3D greybox mesh (floor slab + deduplicated walls with carved doorways & lintels) in Flint Y-up meters."""
+    return _floorplan_to_3d_mesh_impl(
+        spec, door_height_m, False, Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0)
+    )
 
 
 def _zone_fill(zone: String) -> String:
@@ -827,9 +941,14 @@ def _subdivide_wing_bsp(
 
 
 def generate_floorplan(
-    program: FloorplanProgram, seed: Int = 42, front_entry_pos_z: Bool = True
+    program: FloorplanProgram,
+    seed: Int = 42,
+    front_entry_pos_z: Bool = True,
+    reserve_stairwell: Bool = True,
 ) -> FloorplanSpec:
     """Generates a validated, 100%-reachable, door-carved `FloorplanSpec` from an architectural program.
+    Reserves a dedicated `ST1` stairwell core room connected to the main corridor when footprint allows
+    so multi-story flights never collide with interior partitions.
     When `front_entry_pos_z=True` (default), places the primary street exterior entrance centered on
     `y = fh` (`+Z` after footprint centering) so it aligns with `eval_cga_building_facades` canopies."""
     var fw = max(Float32(6.0), program.footprint_w_m)
@@ -865,22 +984,69 @@ def generate_floorplan(
             north_ids.append(i)
             north_a += entries[i].target_area_m2
 
+    var want_stair = reserve_stairwell and fw >= Float32(7.0) and fh >= Float32(6.0)
+    var stair_w = max(spec.min_corridor_width_m, min(Float32(2.6), fw * Float32(0.22))) if want_stair else Float32(0.0)
+
     if len(north_ids) == 0:
         var corr_idx = 0
+        var wing_w = (fw - stair_w) if want_stair else fw
+        var wing_h = fh - cw
         if front_entry_pos_z:
             # Single-loaded corridor on the +Z front edge (y = fh - cw) with centered +Z exterior door
             spec.rooms.append(
                 FloorplanRoom("C1", "Entry Corridor", "circulation", Float32(0.0), fh - cw, fw, cw, fw * cw, True, True)
             )
             spec.doors.append(FloorplanDoor(corr_idx, -1, fw * Float32(0.5), fh, Float32(1.4), True))
-            _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), Float32(0.0), fw, fh - cw, fh - cw, corr_idx, True, seed)
+            if want_stair and wing_h >= spec.min_corridor_width_m:
+                var st_idx = len(spec.rooms)
+                spec.rooms.append(
+                    FloorplanRoom(
+                        "ST1",
+                        "Stairwell Core",
+                        "stairwell",
+                        wing_w,
+                        Float32(0.0),
+                        stair_w,
+                        wing_h,
+                        stair_w * wing_h,
+                        True,
+                        False,
+                    )
+                )
+                spec.doors.append(
+                    FloorplanDoor(corr_idx, st_idx, wing_w + stair_w * Float32(0.5), wing_h, min(Float32(1.2), stair_w * Float32(0.6)), True)
+                )
+            else:
+                wing_w = fw
+            _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), Float32(0.0), wing_w, wing_h, wing_h, corr_idx, True, seed)
         else:
             # Single-loaded corridor on the south edge (y = 0)
             spec.rooms.append(
                 FloorplanRoom("C1", "Entry Corridor", "circulation", Float32(0.0), Float32(0.0), fw, cw, fw * cw, True, True)
             )
             spec.doors.append(FloorplanDoor(corr_idx, -1, fw * Float32(0.5), Float32(0.0), Float32(1.4), True))
-            _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), cw, fw, fh - cw, cw, corr_idx, False, seed)
+            if want_stair and wing_h >= spec.min_corridor_width_m:
+                var st_idx = len(spec.rooms)
+                spec.rooms.append(
+                    FloorplanRoom(
+                        "ST1",
+                        "Stairwell Core",
+                        "stairwell",
+                        wing_w,
+                        cw,
+                        stair_w,
+                        wing_h,
+                        stair_w * wing_h,
+                        True,
+                        False,
+                    )
+                )
+                spec.doors.append(
+                    FloorplanDoor(corr_idx, st_idx, wing_w + stair_w * Float32(0.5), cw, min(Float32(1.2), stair_w * Float32(0.6)), True)
+                )
+            else:
+                wing_w = fw
+            _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), cw, wing_w, wing_h, cw, corr_idx, False, seed)
         return spec^
 
     # Double-loaded central spine corridor
@@ -895,7 +1061,31 @@ def generate_floorplan(
         FloorplanRoom("C1", "Main Corridor", "circulation", Float32(0.0), corr_y, fw, cw, fw * cw, True, True)
     )
 
-    _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), Float32(0.0), fw, south_h, corr_y, corr_idx, True, seed + 5)
+    # Reserve dedicated stairwell core room `ST1` at east end of south wing (leaving north wing centered for +Z entry)
+    var south_wing_w = fw
+    if want_stair and south_h >= spec.min_corridor_width_m and (fw - stair_w) >= Float32(3.0):
+        south_wing_w = fw - stair_w
+        var st_idx = len(spec.rooms)
+        spec.rooms.append(
+            FloorplanRoom(
+                "ST1",
+                "Stairwell Core",
+                "stairwell",
+                south_wing_w,
+                Float32(0.0),
+                stair_w,
+                south_h,
+                stair_w * south_h,
+                True,
+                False,
+            )
+        )
+        var st_door_w = min(Float32(1.2), max(Float32(0.95), stair_w * Float32(0.55)))
+        spec.doors.append(
+            FloorplanDoor(corr_idx, st_idx, south_wing_w + stair_w * Float32(0.5), south_h, st_door_w, True)
+        )
+
+    _subdivide_wing_bsp(spec, entries, south_ids, Float32(0.0), Float32(0.0), south_wing_w, south_h, corr_y, corr_idx, True, seed + 5)
     _subdivide_wing_bsp(spec, entries, north_ids, Float32(0.0), corr_y + cw, fw, north_h, corr_y + cw, corr_idx, False, seed + 19)
 
     if front_entry_pos_z:
@@ -976,21 +1166,51 @@ def build_multistory_floorplan_mesh(
     door_height_m: Float32 = Float32(2.2),
     include_stairwell: Bool = True,
 ) -> Tuple[NativeMesh, List[PortalSpec]]:
-    """Builds multi-story floorplates, door-carved room partitions, stairwell core flights, and
-    returns `(combined_interior_mesh, exterior_portals)` ready for portal-carved CGA facade shells."""
+    """Builds multi-story floorplates with carved stairwell slab openings, door-carved room partitions,
+    stairwell core flights, and returns `(combined_interior_mesh, exterior_portals)` ready for
+    portal-carved CGA facade shells."""
     var n_st = max(1, min(12, stories))
     var sh = max(Float32(2.4), spec.wall_height_m)
     var parts = List[NativeMesh]()
     var all_portals = List[PortalSpec]()
 
-    var stair_w = min(Float32(2.4), spec.footprint_w_m * Float32(0.24))
-    var stair_d = min(Float32(3.6), spec.footprint_h_m * Float32(0.32))
-    var stair_cx = spec.footprint_w_m - stair_w * Float32(0.5) - Float32(0.35)
-    var stair_cz = spec.footprint_h_m * Float32(0.5)
+    # Locate dedicated stairwell core room (`zone == "stairwell"` or `id == "ST1"`) when present
+    var stair_x0 = spec.footprint_w_m - min(Float32(2.4), spec.footprint_w_m * Float32(0.24)) - Float32(0.35)
+    var stair_x1 = spec.footprint_w_m - Float32(0.35)
+    var default_sd = min(Float32(3.6), spec.footprint_h_m * Float32(0.32))
+    var stair_z0 = spec.footprint_h_m * Float32(0.5) - default_sd * Float32(0.5)
+    var stair_z1 = spec.footprint_h_m * Float32(0.5) + default_sd * Float32(0.5)
+    var found_stair_room = False
+    for ri in range(len(spec.rooms)):
+        ref rm = spec.rooms[ri]
+        if rm.zone == "stairwell" or rm.id == "ST1":
+            var pad = max(spec.wall_thickness_m * Float32(0.5), Float32(0.10))
+            stair_x0 = rm.x + pad
+            stair_x1 = rm.x + rm.w - pad
+            stair_z0 = rm.y + pad
+            stair_z1 = rm.y + rm.h - pad
+            found_stair_room = True
+            break
+
+    var stair_w = max(Float32(0.8), stair_x1 - stair_x0)
+    var stair_d = max(Float32(1.2), stair_z1 - stair_z0)
+    var stair_cx = (stair_x0 + stair_x1) * Float32(0.5)
+    var stair_cz = (stair_z0 + stair_z1) * Float32(0.5)
+    var need_cutout = include_stairwell and n_st > 1
 
     for s in range(n_st):
         var y0 = Float32(s) * sh
-        var floor_m = floorplan_to_3d_mesh(spec, door_height_m)
+        # Carve upper-floor slabs (s > 0) cleanly around the stairwell shaft so flights are NEVER blocked!
+        var carve_slab = need_cutout and s > 0
+        var floor_m = _floorplan_to_3d_mesh_impl(
+            spec,
+            door_height_m,
+            carve_slab,
+            stair_x0,
+            stair_x1,
+            stair_z0,
+            stair_z1,
+        )
         var nv = floor_m.vertex_count()
         for vi in range(nv):
             floor_m.positions[vi * 3 + 1] += y0
@@ -1006,18 +1226,25 @@ def build_multistory_floorplan_mesh(
             all_portals.append(PortalSpec(0, Float32(0.0), y0 + Float32(0.9), min(Float32(2.0), hw * Float32(0.5)), sh * Float32(0.5), s, False))
 
         # Vertical stairwell core enclosure & stepped flight connecting story `s` -> `s + 1`
-        if include_stairwell and n_st > 1 and s < n_st - 1:
+        if need_cutout and s < n_st - 1:
             var n_steps = 10
             var step_h = sh / Float32(n_steps)
-            var step_d = stair_d / Float32(n_steps)
+            var flight_d = stair_d * Float32(0.86)
+            var step_d = flight_d / Float32(n_steps)
+            var z_start = stair_cz - flight_d * Float32(0.5)
             for k in range(n_steps):
                 var sy = y0 + (Float32(k) + Float32(0.5)) * step_h
-                var sz = stair_cz - stair_d * Float32(0.5) + (Float32(k) + Float32(0.5)) * step_d
-                parts.append(_translated_box(stair_cx, sy, sz, stair_w * Float32(0.85), step_h, step_d))
-            # Core stringer side walls
-            var wall_t = Float32(0.14)
-            parts.append(_translated_box(stair_cx - stair_w * Float32(0.5), y0 + sh * Float32(0.5), stair_cz, wall_t, sh, stair_d))
-            parts.append(_translated_box(stair_cx + stair_w * Float32(0.5), y0 + sh * Float32(0.5), stair_cz, wall_t, sh, stair_d))
+                var sz = z_start + (Float32(k) + Float32(0.5)) * step_d
+                parts.append(_translated_box(stair_cx, sy, sz, stair_w * Float32(0.82), step_h, step_d))
+            # Core stringer side walls (only add external shaft enclosures when no dedicated room walls exist)
+            var wall_t = Float32(0.10)
+            if not found_stair_room:
+                parts.append(_translated_box(stair_cx - stair_w * Float32(0.5), y0 + sh * Float32(0.5), stair_cz, wall_t, sh, stair_d))
+                parts.append(_translated_box(stair_cx + stair_w * Float32(0.5), y0 + sh * Float32(0.5), stair_cz, wall_t, sh, stair_d))
+            else:
+                # Slim interior handrail stringers along the flight
+                parts.append(_translated_box(stair_cx - stair_w * Float32(0.43), y0 + sh * Float32(0.5), stair_cz, Float32(0.06), sh, flight_d))
+                parts.append(_translated_box(stair_cx + stair_w * Float32(0.43), y0 + sh * Float32(0.5), stair_cz, Float32(0.06), sh, flight_d))
 
     var combined = merge(parts) if len(parts) > 0 else NativeMesh()
     return (combined^, all_portals^)

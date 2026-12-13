@@ -28,6 +28,7 @@ from flint.app.game_runtime import GamePresentPlugin, GamePresentStateResource
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.anim.pose import decompose_trs
 from flint.assets.city_gis import (
+    Frustum6,
     TILESET_REFINE_ADD,
     TILESET_REFINE_REPLACE,
     TileBatchMetadata,
@@ -38,8 +39,8 @@ from flint.assets.city_gis import (
     parse_b3dm_glb_payload_ex,
     parse_b3dm_glb_payload_with_origin,
     parse_b3dm_glb_payload_with_origin_ex,
-    select_3dtiles_sse,
-    select_3dtiles_sse_report,
+    select_3dtiles_sse_culled,
+    select_3dtiles_sse_report_culled,
     tileset_ecef_transform_to_enu_mat4,
 )
 from flint.assets.glb_native import parse_native_glb
@@ -110,9 +111,11 @@ from flint.input.plugin import InputPlugin, InputStateResource
 from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
 from flint.physics.world import PhysicsWorld
 from flint.core.transform import trs
-from flint.procedural.biome_scatter import BiomeScatterGraph, BiomeScatterResult
+from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
+from flint.procedural.foliage import EcologyBatchRenderer
 from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
+from flint.render.octa_impostor import dir_to_hemi_oct
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -378,8 +381,14 @@ def upload_extended_pbr_maps(
     return (s_bn, s_aux, s_h, s_wm)
 
 
-def _build_octa_impostor_card_mesh(radius: Float32, center: Vec3) -> NativeMesh:
-    """Crossed double-sided alpha-cutout billboard card for distant `PLANT_LOD_IMPOSTOR` instances."""
+def _build_octa_impostor_card_mesh(
+    radius: Float32,
+    center: Vec3,
+    view_dir: Vec3 = Vec3(0.0, 0.35, 1.0),
+    grid_n: Int = 4,
+) -> NativeMesh:
+    """Crossed double-sided alpha-cutout billboard card for distant `PLANT_LOD_IMPOSTOR` instances
+    using view-angle hemi-octahedral atlas UV cell selection (`dir_to_hemi_oct`)."""
     var m = NativeMesh()
     m.name = "octa_impostor_card"
     m.double_sided = True
@@ -387,8 +396,15 @@ def _build_octa_impostor_card_mesh(radius: Float32, center: Vec3) -> NativeMesh:
     m.alpha_cutoff = Float32(0.35)
     var r = max(Float32(0.5), radius)
     var cy = center.y
-    var u0 = Float32(0.0); var u1 = Float32(0.25)
-    var v0 = Float32(0.0); var v1 = Float32(0.25)
+    var gn = max(2, grid_n)
+    var ho = dir_to_hemi_oct(view_dir)
+    var cell_x = min(gn - 1, max(0, Int(ho[0] * Float32(gn))))
+    var cell_y = min(gn - 1, max(0, Int(ho[1] * Float32(gn))))
+    var inv_gn = Float32(1.0) / Float32(gn)
+    var u0 = Float32(cell_x) * inv_gn
+    var u1 = Float32(cell_x + 1) * inv_gn
+    var v0 = Float32(cell_y) * inv_gn
+    var v1 = Float32(cell_y + 1) * inv_gn
     var q_pts = [
         Vec3(-r, cy - r, 0.0), Vec3(r, cy - r, 0.0), Vec3(r, cy + r, 0.0), Vec3(-r, cy + r, 0.0),
         Vec3(0.0, cy - r, -r), Vec3(0.0, cy - r, r), Vec3(0.0, cy + r, r), Vec3(0.0, cy + r, -r),
@@ -705,7 +721,7 @@ struct _TilesetStreamEntry(Copyable, Movable):
         self.anchor_entity = anchor_entity
         self.resident_mask = List[Bool](length=n_nodes, fill=False)
         self.resident_tiles = List[_ResidentTileGpu]()
-        self.async_streamer = AsyncTileStreamer(max_commits_per_frame=0, worker_threads=2)
+        self.async_streamer = AsyncTileStreamer(max_commits_per_frame=2, worker_threads=2)
         self.total_loads = 0
         self.total_evictions = 0
         self.bytes_resident = 0
@@ -790,6 +806,71 @@ struct _PagedTerrainStreamEntry(Movable):
         self.dirty = True
 
 
+@fieldwise_init
+struct _EcologyImpostorDraw(Copyable, ImplicitlyCopyable, Movable):
+    """Per-frame VisBuffer64 impostor batch queued into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`."""
+
+    var first_instance_id: Int
+    var instance_count: Int
+    var grid_n: Int
+    var radius: Float32
+    var depth_cov_slot: Int
+    var meshlet_id_base: Int
+
+
+struct _EcologyStreamEntry(Movable):
+    """Per-frame camera-driven ecology LOD streamer (`MESH`/`DISSOLVE`/`IMPOSTOR`) backed by
+    exclusion-filtered `BiomeScatterResult` and `SpeciesAssetCache` octahedral impostor atlases."""
+
+    var handle: Int
+    var biome_name: String
+    var scatter: BiomeScatterResult
+    var batches: EcologyBatchRenderer
+    var mesh_dist_m: Float32
+    var dissolve_dist_m: Float32
+    var seed: Int
+    var active_entities: List[Entity]
+    var active_mesh_ids: List[Int]
+    var impostor_draws: List[_EcologyImpostorDraw]
+    var impostor_atlas_slots: List[Tuple[Int, Int, Int]]  # (albedo_ao, normal_spread, depth_cov)
+    var bark_mat_id: Int
+    var oak_mat_id: Int
+    var conifer_mat_id: Int
+    var palm_mat_id: Int
+    var materials_ready: Bool
+    var last_cam_pos: Vec3
+    var dirty: Bool
+
+    def __init__(
+        out self,
+        handle: Int,
+        biome_name: String,
+        var scatter: BiomeScatterResult,
+        var batches: EcologyBatchRenderer,
+        mesh_dist_m: Float32 = Float32(80.0),
+        dissolve_dist_m: Float32 = Float32(120.0),
+        seed: Int = 42,
+    ):
+        self.handle = handle
+        self.biome_name = biome_name
+        self.scatter = scatter^
+        self.batches = batches^
+        self.mesh_dist_m = max(Float32(10.0), mesh_dist_m)
+        self.dissolve_dist_m = max(self.mesh_dist_m + Float32(10.0), dissolve_dist_m)
+        self.seed = seed
+        self.active_entities = List[Entity]()
+        self.active_mesh_ids = List[Int]()
+        self.impostor_draws = List[_EcologyImpostorDraw]()
+        self.impostor_atlas_slots = List[Tuple[Int, Int, Int]]()
+        self.bark_mat_id = -1
+        self.oak_mat_id = -1
+        self.conifer_mat_id = -1
+        self.palm_mat_id = -1
+        self.materials_ready = False
+        self.last_cam_pos = Vec3(Float32(1.0e9), Float32(1.0e9), Float32(1.0e9))
+        self.dirty = True
+
+
 struct StageStateResource(Resource, Movable):
     """Heap-allocated resource in `EngineApp.resources` owning all move-safe `Stage3D` scene & camera state."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.sketch.StageStateResource")
@@ -851,6 +932,7 @@ struct StageStateResource(Resource, Movable):
     var tilesets: List[_TilesetStreamEntry]
     var virtual_meshes: List[_VirtualMeshStreamEntry]
     var paged_terrains: List[_PagedTerrainStreamEntry]
+    var ecology_streams: List[_EcologyStreamEntry]
     var extended_pbr_slots: Dict[Int, Tuple[Int, Int, Int, Int]]
     var next_stream_handle: Int
     var last_stream_cam_pos: Vec3
@@ -935,6 +1017,7 @@ struct StageStateResource(Resource, Movable):
         self.tilesets = List[_TilesetStreamEntry]()
         self.virtual_meshes = List[_VirtualMeshStreamEntry]()
         self.paged_terrains = List[_PagedTerrainStreamEntry]()
+        self.ecology_streams = List[_EcologyStreamEntry]()
         self.extended_pbr_slots = Dict[Int, Tuple[Int, Int, Int, Int]]()
         self.next_stream_handle = 1
         self.last_stream_cam_pos = Vec3()
@@ -1448,7 +1531,9 @@ def _load_and_spawn_tile(
 def _update_tileset_stream(
     mut ts: _TilesetStreamEntry,
     cam_pos: Vec3,
+    cam_tgt: Vec3,
     fov_y_rad: Float32,
+    aspect: Float32,
     vp_h: Int,
     cut_frame: Int,
     mut world: World,
@@ -1456,7 +1541,17 @@ def _update_tileset_stream(
 ):
     if not ts.tree.valid:
         return
-    var ideal = select_3dtiles_sse(ts.tree, cam_pos, fov_y_rad, vp_h, ts.sse_threshold_px)
+    var far_dist = max(Float32(50000.0), (cam_pos - cam_tgt).length() * Float32(4.0))
+    var frustum = Frustum6.from_camera(
+        cam_pos,
+        cam_tgt,
+        Vec3(0.0, 1.0, 0.0),
+        fov_y_rad,
+        max(Float32(0.25), aspect),
+        Float32(0.2),
+        far_dist,
+    )
+    var ideal = select_3dtiles_sse_culled(ts.tree, cam_pos, frustum, fov_y_rad, vp_h, ts.sse_threshold_px)
 
     # Prioritize ideal SSE selections by highest SSE (tie-break closest distance) and cap to max_resident_tiles
     var n_act = len(ideal)
@@ -1715,9 +1810,9 @@ def _update_tileset_stream(
             _evict_resident_tile(ts, ev_i, world, renderer)
         _ = _commit_decoded_tile_to_gpu(ts, ready_commits[ci], cut_frame, world, renderer)
 
-    # Re-evaluate residency-aware cut (retaining ghost-bypass fallbacks if any desired child failed/exceeded cap)
-    var report = select_3dtiles_sse_report(
-        ts.tree, cam_pos, fov_y_rad, vp_h, ts.sse_threshold_px, ts.resident_mask
+    # Re-evaluate frustum-culled residency-aware cut (retaining ghost-bypass fallbacks if any desired child failed/exceeded cap)
+    var report = select_3dtiles_sse_report_culled(
+        ts.tree, cam_pos, frustum, fov_y_rad, vp_h, ts.sse_threshold_px, ts.resident_mask
     )
     for ri in range(len(ts.resident_tiles) - 1, -1, -1):
         var nid = ts.resident_tiles[ri].node_id
@@ -1928,6 +2023,283 @@ def _update_paged_terrain_stream(
     pt.dirty = False
 
 
+def _clear_ecology_stream_entities(
+    mut eco: _EcologyStreamEntry,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+):
+    for i in range(len(eco.active_entities)):
+        if world.is_alive(eco.active_entities[i]):
+            _ = despawn_recursive(world, eco.active_entities[i])
+    eco.active_entities.clear()
+    for i in range(len(eco.active_mesh_ids)):
+        if eco.active_mesh_ids[i] >= 0:
+            _ = renderer.remove_mesh(eco.active_mesh_ids[i])
+    eco.active_mesh_ids.clear()
+    eco.impostor_draws.clear()
+
+
+def _ensure_ecology_materials(
+    mut eco: _EcologyStreamEntry,
+    mut renderer: ScalableRenderer,
+):
+    if eco.materials_ready:
+        return
+    eco.batches.cache.ensure_species_atlases()
+    var bark_mat = StageMaterial.pbr(Vec3(0.38, 0.29, 0.22), roughness=Float32(0.88), metallic=Float32(0.0))
+    if len(eco.batches.cache.bark_rgba_256) >= 256 * 256:
+        bark_mat.pending_albedo_px = eco.batches.cache.bark_rgba_256.copy()
+        bark_mat.pending_albedo_w = 256
+        bark_mat.pending_albedo_h = 256
+    if len(eco.batches.cache.bark_normal_rgba_256) >= 256 * 256:
+        bark_mat.pending_normal_px = eco.batches.cache.bark_normal_rgba_256.copy()
+        bark_mat.pending_normal_w = 256
+        bark_mat.pending_normal_h = 256
+    eco.bark_mat_id = max(0, renderer.register_material(_sketch_material_asset(bark_mat, renderer)[0]))
+
+    var oak_mat = StageMaterial.pbr(Vec3(0.32, 0.50, 0.24), roughness=Float32(0.68), metallic=Float32(0.0))
+    if len(eco.batches.cache.oak_sprig_rgba_512) >= 512 * 512:
+        oak_mat.pending_albedo_px = eco.batches.cache.oak_sprig_rgba_512.copy()
+        oak_mat.pending_albedo_w = 512
+        oak_mat.pending_albedo_h = 512
+    if len(eco.batches.cache.oak_sprig_normal_rgba_512) >= 512 * 512:
+        oak_mat.pending_normal_px = eco.batches.cache.oak_sprig_normal_rgba_512.copy()
+        oak_mat.pending_normal_w = 512
+        oak_mat.pending_normal_h = 512
+    eco.oak_mat_id = max(0, renderer.register_material(_sketch_material_asset(oak_mat, renderer)[0]))
+
+    var conifer_mat = StageMaterial.pbr(Vec3(0.22, 0.38, 0.22), roughness=Float32(0.72), metallic=Float32(0.0))
+    if len(eco.batches.cache.conifer_sprig_rgba_512) >= 512 * 512:
+        conifer_mat.pending_albedo_px = eco.batches.cache.conifer_sprig_rgba_512.copy()
+        conifer_mat.pending_albedo_w = 512
+        conifer_mat.pending_albedo_h = 512
+    if len(eco.batches.cache.conifer_sprig_normal_rgba_512) >= 512 * 512:
+        conifer_mat.pending_normal_px = eco.batches.cache.conifer_sprig_normal_rgba_512.copy()
+        conifer_mat.pending_normal_w = 512
+        conifer_mat.pending_normal_h = 512
+    eco.conifer_mat_id = max(0, renderer.register_material(_sketch_material_asset(conifer_mat, renderer)[0]))
+
+    var palm_mat = StageMaterial.pbr(Vec3(0.38, 0.56, 0.24), roughness=Float32(0.62), metallic=Float32(0.0))
+    if len(eco.batches.cache.palm_sprig_rgba_512) >= 512 * 512:
+        palm_mat.pending_albedo_px = eco.batches.cache.palm_sprig_rgba_512.copy()
+        palm_mat.pending_albedo_w = 512
+        palm_mat.pending_albedo_h = 512
+    if len(eco.batches.cache.palm_sprig_normal_rgba_512) >= 512 * 512:
+        palm_mat.pending_normal_px = eco.batches.cache.palm_sprig_normal_rgba_512.copy()
+        palm_mat.pending_normal_w = 512
+        palm_mat.pending_normal_h = 512
+    eco.palm_mat_id = max(0, renderer.register_material(_sketch_material_asset(palm_mat, renderer)[0]))
+    eco.materials_ready = True
+
+
+def _update_ecology_stream(
+    mut eco: _EcologyStreamEntry,
+    cam_pos: Vec3,
+    mut world: World,
+    mut renderer: ScalableRenderer,
+):
+    """Per-frame camera-driven ecology LOD streamer: re-classifies exclusion-filtered `BiomeScatterResult`
+    into `MESH`/`DISSOLVE`/`IMPOSTOR`, uploads 3-channel octahedral impostor atlases (`albedo_ao`,
+    `normal_spread`, `depth_cov`), and routes `PLANT_LOD_IMPOSTOR` through `submit_impostor_visbuffer`
+    with view-angle hemi-octahedral UV card fallback."""
+    if not eco.dirty and (cam_pos - eco.last_cam_pos).length_squared() < Float32(6.25):
+        return
+    eco.last_cam_pos = cam_pos
+    eco.dirty = False
+
+    _ensure_ecology_materials(eco, renderer)
+    _ = eco.batches.build_batches(
+        eco.scatter,
+        eco.biome_name,
+        cam_pos,
+        eco.mesh_dist_m,
+        eco.dissolve_dist_m,
+        eco.seed,
+        True,
+    )
+
+    _clear_ecology_stream_entities(eco, world, renderer)
+
+    while len(eco.impostor_atlas_slots) < len(eco.batches.cache.assets):
+        eco.impostor_atlas_slots.append((-1, -1, -1))
+
+    var use_vk = renderer.uses_vulkan() and len(renderer.gpu_slot) > 0
+    var imp_inst_cursor = 0
+
+    for bi in range(len(eco.batches.batches)):
+        ref batch = eco.batches.batches[bi]
+        if batch.asset_idx < 0 or batch.asset_idx >= len(eco.batches.cache.assets) or len(batch.instances) == 0:
+            continue
+        ref asset = eco.batches.cache.assets[batch.asset_idx]
+
+        if batch.lod_state == PLANT_LOD_IMPOSTOR:
+            # Lazily upload all 3 baked octahedral impostor maps (`albedo_ao`, `normal_spread`, `depth_cov`)
+            var slots = eco.impostor_atlas_slots[batch.asset_idx]
+            if slots[0] < 0 and asset.impostor_dim > 0:
+                var n_px = asset.impostor_dim * asset.impostor_dim
+                var s_alb = (
+                    renderer.upload_procedural_texture(
+                        asset.impostor_rgba, asset.impostor_dim, asset.impostor_dim, 0, srgb=True, generate_mips=True
+                    )
+                    if len(asset.impostor_rgba) >= n_px
+                    else -1
+                )
+                var s_nrm = (
+                    renderer.upload_procedural_texture(
+                        asset.impostor_normal_rgba,
+                        asset.impostor_dim,
+                        asset.impostor_dim,
+                        1,
+                        srgb=False,
+                        generate_mips=True,
+                    )
+                    if len(asset.impostor_normal_rgba) >= n_px
+                    else -1
+                )
+                var s_dep = (
+                    renderer.upload_procedural_texture(
+                        asset.impostor_depth_rgba,
+                        asset.impostor_dim,
+                        asset.impostor_dim,
+                        0,
+                        srgb=False,
+                        generate_mips=False,
+                    )
+                    if len(asset.impostor_depth_rgba) >= n_px
+                    else -1
+                )
+                slots = (s_alb, s_nrm, s_dep)
+                eco.impostor_atlas_slots[batch.asset_idx] = slots
+
+            var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
+            if asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
+                imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
+                imp_mat.pending_albedo_w = asset.impostor_dim
+                imp_mat.pending_albedo_h = asset.impostor_dim
+            if asset.impostor_dim > 0 and len(asset.impostor_normal_rgba) >= asset.impostor_dim * asset.impostor_dim:
+                imp_mat.pending_normal_px = asset.impostor_normal_rgba.copy()
+                imp_mat.pending_normal_w = asset.impostor_dim
+                imp_mat.pending_normal_h = asset.impostor_dim
+            var imp_mat_id = max(0, renderer.register_material(_sketch_material_asset(imp_mat, renderer)[0]))
+
+            # Compute average camera-to-batch view direction for view-angle hemi-octahedral UV fallback
+            var avg_pos = Vec3(0.0, 0.0, 0.0)
+            for ii in range(len(batch.instances)):
+                var tr = batch.instances[ii]
+                avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
+            var inv_n = Float32(1.0) / Float32(len(batch.instances))
+            var view_d = cam_pos - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
+            if view_d.length_squared() < Float32(1e-6):
+                view_d = Vec3(0.0, 0.35, 1.0)
+
+            var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, 4)
+            var imp_mid = renderer.register_mesh(imp_mesh, imp_mat_id, build_lods=False)
+            if imp_mid >= 0:
+                eco.active_mesh_ids.append(imp_mid)
+                var batch_first = imp_inst_cursor
+                for ii in range(len(batch.instances)):
+                    var tr = batch.instances[ii]
+                    var sc = max(Float32(0.25), tr.scale)
+                    var e = world.spawn()
+                    var lt = LocalTransform(
+                        Vec3(tr.x, tr.y, tr.z),
+                        Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
+                        Vec3(sc, sc, sc),
+                    )
+                    _ = world.insert[LocalTransform](e, lt)
+                    _ = world.insert[GlobalTransform](e, GlobalTransform.from_local(lt))
+                    # On Vulkan with valid depth_cov bindless slot, `submit_impostor_visbuffer` renders the batch
+                    var show_fallback_card = not (use_vk and slots[2] >= 0)
+                    _ = world.insert[MeshRendererComponent](
+                        e,
+                        MeshRendererComponent(
+                            mesh_id=imp_mid,
+                            material_id=imp_mat_id,
+                            cast_shadows=False,
+                            visible=show_fallback_card,
+                        ),
+                    )
+                    eco.active_entities.append(e)
+                    imp_inst_cursor += 1
+                if use_vk and slots[2] >= 0:
+                    eco.impostor_draws.append(
+                        _EcologyImpostorDraw(
+                            batch_first,
+                            len(batch.instances),
+                            4,
+                            max(Float32(0.5), asset.impostor_radius),
+                            slots[2],
+                            batch.asset_idx,
+                        )
+                    )
+        else:
+            var leaf_mat_id = eco.oak_mat_id
+            if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
+                leaf_mat_id = eco.conifer_mat_id
+            elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
+                leaf_mat_id = eco.palm_mat_id
+            var trunk_mid = (
+                renderer.register_mesh(asset.trunk_mesh.copy(), eco.bark_mat_id, build_lods=False)
+                if asset.trunk_mesh.triangle_count() > 0
+                else -1
+            )
+            var leaf_mid = (
+                renderer.register_mesh(asset.leaf_mesh.copy(), leaf_mat_id, build_lods=False)
+                if asset.leaf_mesh.triangle_count() > 0
+                else -1
+            )
+            if trunk_mid >= 0:
+                eco.active_mesh_ids.append(trunk_mid)
+            if leaf_mid >= 0:
+                eco.active_mesh_ids.append(leaf_mid)
+            for ii in range(len(batch.instances)):
+                var tr = batch.instances[ii]
+                var sc = max(Float32(0.25), tr.scale)
+                var lt = LocalTransform(
+                    Vec3(tr.x, tr.y, tr.z),
+                    Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
+                    Vec3(sc, sc, sc),
+                )
+                var gt = GlobalTransform.from_local(lt)
+                if trunk_mid >= 0:
+                    var et = world.spawn()
+                    _ = world.insert[LocalTransform](et, lt)
+                    _ = world.insert[GlobalTransform](et, gt.copy())
+                    _ = world.insert[MeshRendererComponent](
+                        et, MeshRendererComponent(mesh_id=trunk_mid, material_id=eco.bark_mat_id, cast_shadows=True, visible=True)
+                    )
+                    eco.active_entities.append(et)
+                if leaf_mid >= 0:
+                    var el = world.spawn()
+                    _ = world.insert[LocalTransform](el, lt)
+                    _ = world.insert[GlobalTransform](el, gt.copy())
+                    _ = world.insert[MeshRendererComponent](
+                        el, MeshRendererComponent(mesh_id=leaf_mid, material_id=leaf_mat_id, cast_shadows=True, visible=True)
+                    )
+                    eco.active_entities.append(el)
+
+
+def _submit_ecology_impostors_frame(
+    state: StageStateResource,
+    mut renderer: ScalableRenderer,
+):
+    """Queues all active `PLANT_LOD_IMPOSTOR` batches into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`."""
+    if not renderer.uses_vulkan() or len(renderer.gpu_slot) == 0:
+        return
+    for ei in range(len(state.ecology_streams)):
+        ref eco = state.ecology_streams[ei]
+        for di in range(len(eco.impostor_draws)):
+            var d = eco.impostor_draws[di]
+            renderer.gpu_slot[0].submit_impostor_visbuffer(
+                d.first_instance_id,
+                d.instance_count,
+                d.grid_n,
+                d.radius,
+                d.depth_cov_slot,
+                d.meshlet_id_base,
+            )
+
+
 def _update_stage_streaming(
     mut world: World,
     mut state: StageStateResource,
@@ -1935,12 +2307,19 @@ def _update_stage_streaming(
     mut phys: PhysicsWorld,
     rstate: RenderPluginStateResource,
 ):
-    if len(state.tilesets) == 0 and len(state.virtual_meshes) == 0 and len(state.paged_terrains) == 0:
+    if (
+        len(state.tilesets) == 0
+        and len(state.virtual_meshes) == 0
+        and len(state.paged_terrains) == 0
+        and len(state.ecology_streams) == 0
+    ):
         return
     var cam_pos = rstate.editor_camera.eye
     var cam_tgt = rstate.editor_camera.target
     var fov_deg = rstate.editor_camera.fov_y_deg
+    var vp_w = max(64, renderer.width)
     var vp_h = max(64, renderer.height)
+    var aspect = Float32(vp_w) / Float32(vp_h)
 
     var need_update = (not state.has_streamed_once) or state.stream_dirty
     if not need_update:
@@ -1970,6 +2349,11 @@ def _update_stage_streaming(
                     if state.paged_terrains[pi].dirty:
                         need_update = True
                         break
+            if not need_update:
+                for ei in range(len(state.ecology_streams)):
+                    if state.ecology_streams[ei].dirty:
+                        need_update = True
+                        break
     if not need_update:
         return
 
@@ -1983,11 +2367,15 @@ def _update_stage_streaming(
 
     var fov_rad = fov_deg * Float32(0.017453292519943295)
     for ti in range(len(state.tilesets)):
-        _update_tileset_stream(state.tilesets[ti], cam_pos, fov_rad, vp_h, state.stream_cut_frame, world, renderer)
+        _update_tileset_stream(
+            state.tilesets[ti], cam_pos, cam_tgt, fov_rad, aspect, vp_h, state.stream_cut_frame, world, renderer
+        )
     for vi in range(len(state.virtual_meshes)):
         _update_virtual_mesh_stream(state.virtual_meshes[vi], cam_pos, fov_rad, vp_h, world, renderer)
     for pi in range(len(state.paged_terrains)):
         _update_paged_terrain_stream(state.paged_terrains[pi], cam_pos, world, renderer, phys)
+    for ei in range(len(state.ecology_streams)):
+        _update_ecology_stream(state.ecology_streams[ei], cam_pos, world, renderer)
 
 
 def _clear_stage_streaming(
@@ -2026,6 +2414,9 @@ def _clear_stage_streaming(
                 phys.remove_body(rt.phys_body_slot)
         pt.active_tiles.clear()
     state.paged_terrains.clear()
+    for ei in range(len(state.ecology_streams)):
+        _clear_ecology_stream_entities(state.ecology_streams[ei], world, renderer)
+    state.ecology_streams.clear()
     state.has_streamed_once = False
     state.stream_dirty = False
 
@@ -2195,6 +2586,7 @@ def _sys_stage_update(
         state.frame_dispatch(addr)
 
     _update_stage_streaming(world, state, renderer, phys, rstate)
+    _submit_ecology_impostors_frame(state, renderer)
 
     for i in range(len(state.strokes)):
         ref stroke = state.strokes[i]
@@ -3529,6 +3921,20 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 _ = self.add(out.settlement_mesh, settlement_mat, name="recipe_settlement")
         if out.urban_block_mesh.vertex_count() >= 3 and out.urban_block_mesh.triangle_count() > 0:
             _ = self.add(out.urban_block_mesh, settlement_mat, name="recipe_urban_block")
+        if out.urban_block.windowbox_facade_mesh.triangle_count() > 0 and len(out.urban_block.windowbox_albedo_512) >= 512 * 512:
+            var wb_mat = StageMaterial.pbr(Vec3(0.85, 0.88, 0.92), roughness=Float32(0.24), metallic=Float32(0.12))
+            wb_mat.pending_albedo_px = out.urban_block.windowbox_albedo_512.copy()
+            wb_mat.pending_albedo_w = 512
+            wb_mat.pending_albedo_h = 512
+            _ = self.add(out.urban_block.windowbox_facade_mesh, wb_mat, name="recipe_urban_windowboxes")
+        if out.urban_block.billboard_sign_mesh.triangle_count() > 0 and len(out.urban_block.billboard_rgba_512) >= 512 * 512:
+            var bb_mat = StageMaterial.pbr(Vec3(1.0, 1.0, 1.0), roughness=Float32(0.30), metallic=Float32(0.20))
+            bb_mat.pending_albedo_px = out.urban_block.billboard_rgba_512.copy()
+            bb_mat.pending_albedo_w = 512
+            bb_mat.pending_albedo_h = 512
+            _ = self.add(out.urban_block.billboard_sign_mesh, bb_mat, name="recipe_urban_billboards")
+        if out.city_program_mesh.vertex_count() >= 3 and out.city_program_mesh.triangle_count() > 0:
+            _ = self.add(out.city_program_mesh, settlement_mat, name="recipe_city_program")
         if out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
             _ = self.add(out.brush_level_mesh, settlement_mat, name="recipe_brush_level")
         if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
@@ -3537,72 +3943,50 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             else:
                 _ = self.add(out.sdf_prop_mesh, sdf_mat, pos=sdf_pos, name="recipe_sdf_prop")
 
-        # 2. Ecology batches: active-camera `classify_forest_lods` + `SpeciesAssetCache` bark & cutout sprig uploads
-        if len(out.ecology_result.plants) > 0:
-            _ = out.ecology_batches.build_batches(
-                out.ecology_result,
-                active_cam,
-                Float32(80.0),
-                Float32(120.0),
-                42,
-                True,
-            )
-            var bark_mat = StageMaterial.pbr(Vec3(0.38, 0.29, 0.22), roughness=Float32(0.88), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.bark_rgba_256) >= 256 * 256:
-                bark_mat.pending_albedo_px = out.ecology_batches.cache.bark_rgba_256.copy()
-                bark_mat.pending_albedo_w = 256
-                bark_mat.pending_albedo_h = 256
-
-            var oak_mat = StageMaterial.pbr(Vec3(0.32, 0.50, 0.24), roughness=Float32(0.68), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.oak_sprig_rgba_512) >= 512 * 512:
-                oak_mat.pending_albedo_px = out.ecology_batches.cache.oak_sprig_rgba_512.copy()
-                oak_mat.pending_albedo_w = 512
-                oak_mat.pending_albedo_h = 512
-            var conifer_mat = StageMaterial.pbr(Vec3(0.22, 0.38, 0.22), roughness=Float32(0.72), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.conifer_sprig_rgba_512) >= 512 * 512:
-                conifer_mat.pending_albedo_px = out.ecology_batches.cache.conifer_sprig_rgba_512.copy()
-                conifer_mat.pending_albedo_w = 512
-                conifer_mat.pending_albedo_h = 512
-            var palm_mat = StageMaterial.pbr(Vec3(0.38, 0.56, 0.24), roughness=Float32(0.62), metallic=Float32(0.0))
-            if len(out.ecology_batches.cache.palm_sprig_rgba_512) >= 512 * 512:
-                palm_mat.pending_albedo_px = out.ecology_batches.cache.palm_sprig_rgba_512.copy()
-                palm_mat.pending_albedo_w = 512
-                palm_mat.pending_albedo_h = 512
-
-            for bi in range(len(out.ecology_batches.batches)):
-                ref batch = out.ecology_batches.batches[bi]
-                if batch.asset_idx < 0 or batch.asset_idx >= len(out.ecology_batches.cache.assets) or len(batch.instances) == 0:
-                    continue
-                ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
-                var mats_list = List[Mat4](capacity=len(batch.instances))
-                for ii in range(len(batch.instances)):
-                    var tr = batch.instances[ii]
-                    var sc = max(Float32(0.25), tr.scale)
-                    mats_list.append(
-                        trs(
-                            Vec3(tr.x, tr.y, tr.z),
-                            Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), tr.yaw_rad),
-                            Vec3(sc, sc, sc),
-                        )
+        # 2. Per-frame `StageStateResource` ecology LOD streamer consuming exclusion-filtered `BiomeScatterResult`
+        var eco_scatter = out.scatter_result.copy()
+        var eco_biome = out.ecology_result.biome_name if out.ecology_result.biome_name.byte_length() > 0 else String("temperate")
+        if len(eco_scatter.instances) == 0 and len(out.ecology_result.plants) > 0:
+            eco_scatter = BiomeScatterResult(4)
+            for pi in range(len(out.ecology_result.plants)):
+                ref p = out.ecology_result.plants[pi]
+                eco_scatter.instances.append(
+                    BiomeInstance(
+                        Vec3(p.x, p.y, p.z),
+                        Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), p.yaw_rad),
+                        Vec3(p.scale, p.scale, p.scale),
+                        p.species_role,
+                        p.species_role,
+                        -1,
+                        Vec3(1.0, 1.0, 1.0),
+                        Vec3(0.0, 1.0, 0.0),
+                        p.age_years,
+                        p.canopy_radius,
+                        p.light_exposure,
+                        p.species_role,
                     )
-                if batch.lod_state == PLANT_LOD_IMPOSTOR:
-                    var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center)
-                    var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
-                    if asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
-                        imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
-                        imp_mat.pending_albedo_w = asset.impostor_dim
-                        imp_mat.pending_albedo_h = asset.impostor_dim
-                    _ = self.instances(imp_mesh, imp_mat, mats_list)
-                else:
-                    var leaf_mat = oak_mat.copy()
-                    if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
-                        leaf_mat = conifer_mat.copy()
-                    elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
-                        leaf_mat = palm_mat.copy()
-                    if asset.trunk_mesh.triangle_count() > 0:
-                        _ = self.instances(asset.trunk_mesh, bark_mat, mats_list)
-                    if asset.leaf_mesh.triangle_count() > 0:
-                        _ = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
+                )
+        if len(eco_scatter.instances) > 0:
+            var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+            var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+            if st_opt and rend_opt:
+                ref st = st_opt.value()[unsafe_offset=0]
+                ref ren = rend_opt.value()[unsafe_offset=0]
+                var eh = st.next_stream_handle
+                st.next_stream_handle += 1
+                var entry = _EcologyStreamEntry(
+                    eh,
+                    eco_biome,
+                    eco_scatter^,
+                    out.ecology_batches.copy(),
+                    Float32(80.0),
+                    Float32(120.0),
+                    42,
+                )
+                _update_ecology_stream(entry, active_cam, self.app.world, ren)
+                out.ecology_batches = entry.batches.copy()
+                st.ecology_streams.append(entry^)
+                st.stream_dirty = True
         return out^
 
     def bind_foliage_to_terrain_field(

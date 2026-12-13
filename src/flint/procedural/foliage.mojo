@@ -17,10 +17,11 @@ Implements Flint Engine v3 botanical assets in 100% pure Mojo:
      - `build_manicured_hedge_and_planter(length, width, height)`
      - `build_flowering_bush(seed, radius)`
 """
-from std.math import cos, floor, isfinite, max, min, sin, sqrt
+from std.math import atan2, cos, floor, isfinite, max, min, sin, sqrt
 from flint.core.math import Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_builder import MeshBuilder
+from flint.procedural.biome_scatter import BiomeScatterResult
 from flint.procedural.botany import (
     BotanySpeciesProfile,
     SPECIES_FOLIAGE_CONIFER,
@@ -1418,44 +1419,87 @@ struct SpeciesAgeAsset(Copyable, Movable):
         self.impostor_depth_rgba = copy.impostor_depth_rgba.copy()
 
 
+def _pack_normals_to_argb(normals: List[Vec3]) -> List[UInt32]:
+    var out = List[UInt32](capacity=len(normals))
+    for i in range(len(normals)):
+        var n = normals[i]
+        var r = max(0, min(255, Int((n.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        var g = max(0, min(255, Int((n.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        var b = max(0, min(255, Int((n.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5))))
+        out.append((UInt32(255) << 24) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b))
+    return out^
+
+
 struct SpeciesAssetCache(Copyable, Movable):
     """Deduplicated cache of age-binned botanical species meshes, species-matched 512x512 sprig /
-    256x256 bark atlases, and octahedral impostor sheets."""
+    256x256 bark albedo + tangent-normal atlases, and octahedral impostor sheets."""
     var assets: List[SpeciesAgeAsset]
     var bark_rgba_256: List[UInt32]
+    var bark_normals_256: List[Vec3]
+    var bark_normal_rgba_256: List[UInt32]
     var oak_sprig_rgba_512: List[UInt32]
+    var oak_sprig_normals_512: List[Vec3]
+    var oak_sprig_normal_rgba_512: List[UInt32]
     var conifer_sprig_rgba_512: List[UInt32]
+    var conifer_sprig_normals_512: List[Vec3]
+    var conifer_sprig_normal_rgba_512: List[UInt32]
     var palm_sprig_rgba_512: List[UInt32]
+    var palm_sprig_normals_512: List[Vec3]
+    var palm_sprig_normal_rgba_512: List[UInt32]
     var atlases_baked: Bool
 
     def __init__(out self):
         self.assets = List[SpeciesAgeAsset]()
         self.bark_rgba_256 = List[UInt32]()
+        self.bark_normals_256 = List[Vec3]()
+        self.bark_normal_rgba_256 = List[UInt32]()
         self.oak_sprig_rgba_512 = List[UInt32]()
+        self.oak_sprig_normals_512 = List[Vec3]()
+        self.oak_sprig_normal_rgba_512 = List[UInt32]()
         self.conifer_sprig_rgba_512 = List[UInt32]()
+        self.conifer_sprig_normals_512 = List[Vec3]()
+        self.conifer_sprig_normal_rgba_512 = List[UInt32]()
         self.palm_sprig_rgba_512 = List[UInt32]()
+        self.palm_sprig_normals_512 = List[Vec3]()
+        self.palm_sprig_normal_rgba_512 = List[UInt32]()
         self.atlases_baked = False
 
     def __init__(out self, *, copy: Self):
         self.assets = copy.assets.copy()
         self.bark_rgba_256 = copy.bark_rgba_256.copy()
+        self.bark_normals_256 = copy.bark_normals_256.copy()
+        self.bark_normal_rgba_256 = copy.bark_normal_rgba_256.copy()
         self.oak_sprig_rgba_512 = copy.oak_sprig_rgba_512.copy()
+        self.oak_sprig_normals_512 = copy.oak_sprig_normals_512.copy()
+        self.oak_sprig_normal_rgba_512 = copy.oak_sprig_normal_rgba_512.copy()
         self.conifer_sprig_rgba_512 = copy.conifer_sprig_rgba_512.copy()
+        self.conifer_sprig_normals_512 = copy.conifer_sprig_normals_512.copy()
+        self.conifer_sprig_normal_rgba_512 = copy.conifer_sprig_normal_rgba_512.copy()
         self.palm_sprig_rgba_512 = copy.palm_sprig_rgba_512.copy()
+        self.palm_sprig_normals_512 = copy.palm_sprig_normals_512.copy()
+        self.palm_sprig_normal_rgba_512 = copy.palm_sprig_normal_rgba_512.copy()
         self.atlases_baked = copy.atlases_baked
 
     def ensure_species_atlases(mut self):
-        """Lazily bakes the species-matched 512x512 sprig & 256x256 bark atlases once for GPU upload."""
+        """Lazily bakes species-matched 512x512 sprig & 256x256 bark albedo + normal atlases once for GPU upload."""
         if self.atlases_baked:
             return
         var b = bake_fissured_bark_256()
         self.bark_rgba_256 = b[0].copy()
+        self.bark_normals_256 = b[1].copy()
+        self.bark_normal_rgba_256 = _pack_normals_to_argb(self.bark_normals_256)
         var o = bake_oak_leaf_sprig_512()
         self.oak_sprig_rgba_512 = o[0].copy()
+        self.oak_sprig_normals_512 = o[1].copy()
+        self.oak_sprig_normal_rgba_512 = _pack_normals_to_argb(self.oak_sprig_normals_512)
         var c = bake_conifer_needle_sprig_512()
         self.conifer_sprig_rgba_512 = c[0].copy()
+        self.conifer_sprig_normals_512 = c[1].copy()
+        self.conifer_sprig_normal_rgba_512 = _pack_normals_to_argb(self.conifer_sprig_normals_512)
         var p = bake_palm_frond_512()
         self.palm_sprig_rgba_512 = p[0].copy()
+        self.palm_sprig_normals_512 = p[1].copy()
+        self.palm_sprig_normal_rgba_512 = _pack_normals_to_argb(self.palm_sprig_normals_512)
         self.atlases_baked = True
 
     def get_or_build(
@@ -1511,13 +1555,35 @@ struct SpeciesAssetCache(Copyable, Movable):
         return idx
 
 
-@fieldwise_init
 struct EcologyInstanceTransform(Copyable, ImplicitlyCopyable, Movable):
     var x: Float32
     var y: Float32
     var z: Float32
     var scale: Float32
     var yaw_rad: Float32
+    var species_role: Int
+    var age_years: Float32
+    var tint: Vec3
+
+    def __init__(
+        out self,
+        x: Float32,
+        y: Float32,
+        z: Float32,
+        scale: Float32,
+        yaw_rad: Float32,
+        species_role: Int = 0,
+        age_years: Float32 = Float32(55.0),
+        tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+    ):
+        self.x = x
+        self.y = y
+        self.z = z
+        self.scale = scale
+        self.yaw_rad = yaw_rad
+        self.species_role = species_role
+        self.age_years = age_years
+        self.tint = tint
 
 
 struct EcologyDrawBatch(Copyable, Movable):
@@ -1571,6 +1637,74 @@ struct EcologyBatchRenderer(Copyable, Movable):
 
     def build_batches(
         mut self,
+        scatter: BiomeScatterResult,
+        biome_name: String,
+        cam_pos: Vec3,
+        mesh_dist_m: Float32 = Float32(80.0),
+        dissolve_dist_m: Float32 = Float32(120.0),
+        seed: Int = 42,
+        bake_atlases: Bool = False,
+    ) -> Int:
+        """Consumes exclusion-filtered `BiomeScatterResult` instances (retaining `species_role`,
+        `age_years`, and `tint`), classifies camera-distance LODs (`MESH`/`DISSOLVE`/`IMPOSTOR`),
+        populates age-binned `SpeciesAssetCache` meshes/impostors, and emits instanced draw batches."""
+        var md = max(Float32(1.0), mesh_dist_m)
+        var dd = max(md + Float32(1.0), dissolve_dist_m)
+        var md2 = md * md
+        var dd2 = dd * dd
+        self.mesh_instance_count = 0
+        self.dissolve_instance_count = 0
+        self.impostor_instance_count = 0
+        self.last_cam_pos = cam_pos
+        self.batches.clear()
+        if bake_atlases:
+            self.cache.ensure_species_atlases()
+
+        for i in range(len(scatter.instances)):
+            ref inst = scatter.instances[i]
+            var dx = inst.pos.x - cam_pos.x
+            var dy = inst.pos.y - cam_pos.y
+            var dz = inst.pos.z - cam_pos.z
+            var d2 = dx * dx + dy * dy + dz * dz
+            var lod = PLANT_LOD_MESH
+            if d2 >= dd2:
+                lod = PLANT_LOD_IMPOSTOR
+                self.impostor_instance_count += 1
+            elif d2 >= md2:
+                lod = PLANT_LOD_DISSOLVE
+                self.dissolve_instance_count += 1
+            else:
+                self.mesh_instance_count += 1
+
+            var ab = ecology_age_bin(inst.age_years)
+            var aidx = self.cache.get_or_build(biome_name, inst.species_role, ab, seed)
+            var b_idx = -1
+            for bi in range(len(self.batches)):
+                if self.batches[bi].asset_idx == aidx and self.batches[bi].lod_state == lod:
+                    b_idx = bi
+                    break
+            if b_idx < 0:
+                b_idx = len(self.batches)
+                self.batches.append(EcologyDrawBatch(aidx, inst.species_role, ab, lod))
+            var fwd = inst.rot.rotate(Vec3(0.0, 0.0, 1.0))
+            var yaw = atan2(fwd.x, fwd.z)
+            var sc = max(Float32(0.1), (inst.scale.x + inst.scale.y + inst.scale.z) * Float32(0.33333334))
+            self.batches[b_idx].instances.append(
+                EcologyInstanceTransform(
+                    inst.pos.x,
+                    inst.pos.y,
+                    inst.pos.z,
+                    sc,
+                    yaw,
+                    inst.species_role,
+                    inst.age_years,
+                    inst.tint,
+                )
+            )
+        return len(self.batches)
+
+    def build_batches(
+        mut self,
         mut forest: ForestSuccessionResult,
         cam_pos: Vec3,
         mesh_dist_m: Float32 = Float32(80.0),
@@ -1602,7 +1736,9 @@ struct EcologyBatchRenderer(Copyable, Movable):
                 b_idx = len(self.batches)
                 self.batches.append(EcologyDrawBatch(aidx, p.species_role, ab, p.lod_state))
             self.batches[b_idx].instances.append(
-                EcologyInstanceTransform(p.x, p.y, p.z, p.scale, p.yaw_rad)
+                EcologyInstanceTransform(
+                    p.x, p.y, p.z, p.scale, p.yaw_rad, p.species_role, p.age_years, Vec3(1.0, 1.0, 1.0)
+                )
             )
         return len(self.batches)
 

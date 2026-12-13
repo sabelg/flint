@@ -71,11 +71,36 @@ def _serialize_spline_json(path: DroneSplinePath) -> String:
     return out^
 
 
+def _format_3dtiles_meta_panel_html(tiles_meta_json: String) -> String:
+    if tiles_meta_json.byte_length() == 0:
+        return ""
+    return (
+        "<div class='off-sep'><span>3D Tiles Metadata</span><span id='metaCount'></span></div>"
+        + "<div class='row'><span>Feature</span><input id='metaFid' type='number' min='0' value='0' style='width:68px;background:rgba(255,255,255,.08);color:#f5efe6;border:1px solid rgba(255,255,255,.18);border-radius:6px;padding:3px 6px;font-size:11px'/></div>"
+        + "<pre id='metaProps' style='margin:4px 0 0;padding:6px 8px;max-height:110px;overflow:auto;background:rgba(5,7,14,.65);border:1px solid rgba(255,255,255,.10);border-radius:8px;font-size:10.5px;line-height:1.35;color:#cfe3ff;white-space:pre-wrap;word-break:break-word'></pre>"
+    )
+
+
+def _format_3dtiles_meta_script(tiles_meta_json: String) -> String:
+    if tiles_meta_json.byte_length() == 0:
+        return "window.FLINT_3DTILES_METADATA=null;\n"
+    return (
+        "window.FLINT_3DTILES_METADATA=" + tiles_meta_json + ";\n"
+        + "(function(){const m=window.FLINT_3DTILES_METADATA;if(!m)return;"
+        + "const cnt=document.getElementById('metaCount'),fidEl=document.getElementById('metaFid'),pre=document.getElementById('metaProps');"
+        + "const feats=Array.isArray(m.features)?m.features:[];"
+        + "if(cnt)cnt.textContent=(m.schema_class||'batch')+' ('+feats.length+')';"
+        + "function show(idx){if(!pre)return;if(feats.length===0){pre.textContent='{}';return;}const k=Math.max(0,Math.min(feats.length-1,idx|0));pre.textContent=JSON.stringify(feats[k],null,2);}"
+        + "if(fidEl){fidEl.max=String(Math.max(0,feats.length-1));fidEl.oninput=()=>show(parseInt(fidEl.value,10)||0);}show(0);})();\n"
+    )
+
+
 def export_twilight_city_web_html(
     dataset: CityDataset,
     path: DroneSplinePath,
     title: String = "Yokohama Minato Mirai · Flint Engine v5",
     og_image_url: String = "https://flint-yokohama-twilight.netlify.app/og-preview.png",
+    tiles_meta_json: String = "",
 ) -> String:
     """Emits a self-contained 60 FPS WebGL2 300 ES twilight city flyover web app."""
     var bldg_json = _serialize_buildings_json(dataset)
@@ -131,7 +156,9 @@ def export_twilight_city_web_html(
         + "<div class='shots'>"
         + "<button id='shot0'>1. Water Skim</button><button id='shot1'>2. Harbor</button>"
         + "<button id='shot2'>3. Ferris Wheel</button><button id='shot3'>4. Tower Climb</button>"
-        + "</div></div></div>"
+        + "</div>"
+        + _format_3dtiles_meta_panel_html(tiles_meta_json)
+        + "</div></div>"
         + "<div class='bar'>"
         + "<div class='scrub'><button id='playBtn'>Pause</button><input id='time' type='range' min='0' max='26' step='0.05' value='0.8'/><span class='time-lbl' id='timeVal'>0.8s / 26s</span></div>"
         + "<button id='freeBtn'>Free Orbit</button>"
@@ -142,6 +169,7 @@ def export_twilight_city_web_html(
     html += "<script>\n"
     html += "const BUILDINGS=" + bldg_json + ";\n"
     html += "const SPLINE=" + spline_json + ";\n"
+    html += _format_3dtiles_meta_script(tiles_meta_json)
     html += """(function(){
 const canvas=document.getElementById('gl');
 canvas.dataset.renderBackend='webgl2-flint-city';
@@ -818,6 +846,7 @@ def export_plateau_twilight_web_html(
     manifest_url: String = "./plateau/manifest.json",
     title: String = "Yokohama Minato Mirai · Real PLATEAU LOD3 · Flint Engine v5",
     og_image_url: String = "https://flint-yokohama-twilight.netlify.app/og-preview.png",
+    tiles_meta_json: String = "",
 ) -> String:
     """Emits a photoreal 60 FPS WebGL2 300 ES twilight flyover streaming real MLIT PLATEAU 2024
     Yokohama LOD3 textured 3D Tiles + CC0 sunset sky dome + delicate Cosmo Clock 21 + harbor yachts
@@ -880,6 +909,7 @@ def export_plateau_twilight_web_html(
         + "<button id='btn4k' class='hi'>4K Still (8×AA)</button><button id='btnVid' class='hi'>1080p Cinema</button>"
         + "</div>"
         + "<div class='off-stat' id='offStat'></div>"
+        + _format_3dtiles_meta_panel_html(tiles_meta_json)
         + "</div></div>"
         + "<div class='bar'>"
         + "<div class='scrub'><button id='playBtn'>Pause</button><input id='time' type='range' min='0' max='26' step='0.05' value='0.4'/><span class='time-lbl' id='timeVal'>0.4s / 26s</span></div>"
@@ -889,6 +919,7 @@ def export_plateau_twilight_web_html(
     )
 
     html += "<script>\nconst MANIFEST_URL=" + json_quote(manifest_url) + ";\n"
+    html += _format_3dtiles_meta_script(tiles_meta_json)
     html += """(function(){
 const canvas=document.getElementById('gl');
 canvas.dataset.renderBackend='webgl2-flint-plateau-lod3';
@@ -1859,4 +1890,19 @@ def export_3dtiles_metadata_json(meta: TileBatchMetadata) -> String:
         out += meta.query_feature_all_json(fid)
     out += "]}"
     return out^
+
+
+def export_plateau_twilight_web_html_with_metadata(
+    meta: TileBatchMetadata,
+    manifest_url: String = "./plateau/manifest.json",
+    title: String = "Yokohama Minato Mirai · Real PLATEAU LOD3 · Flint Engine v5",
+    og_image_url: String = "https://flint-yokohama-twilight.netlify.app/og-preview.png",
+) -> String:
+    """Exports PLATEAU WebGL2 digital-twin HTML with embedded 3D Tiles `_BATCHID`/metadata inspection."""
+    return export_plateau_twilight_web_html(
+        manifest_url,
+        title,
+        og_image_url,
+        export_3dtiles_metadata_json(meta),
+    )
 

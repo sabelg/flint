@@ -11,6 +11,7 @@ Features:
   - Deterministic JSON (`.flrecipe`) and versioned binary (`BlobWriter`/`BlobReader`)
     parameter serialization.
 """
+from std.benchmark import keep
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.core.math import Quat, Vec3
@@ -51,8 +52,14 @@ from flint.procedural.terrain_graph import (
 from flint.procedural.geology import StrataColumn
 from flint.procedural.foliage import EcologyBatchRenderer
 from flint.procedural.forest_succession import ForestSuccessionResult
-from flint.procedural.brush_level import BrushLevel, BrushPlane, BrushSolid
+from flint.procedural.brush_level import BrushLevel, BrushPlane, BrushSolid, LevelEntity
+from flint.procedural.city_building import (
+    cga_building_to_city_program_json,
+    compile_city_program_to_mesh,
+)
 from flint.procedural.layout_solver import (
+    CONSTRAINT_DROP_TO_SURFACE,
+    CONSTRAINT_ON_TOP_OF,
     LayoutArrangement,
     LayoutConstraint,
     LayoutEntityProxy,
@@ -61,6 +68,8 @@ from flint.procedural.layout_solver import (
 )
 from flint.procedural.urban_twilight import UrbanBlockOutput, build_cga_urban_block, build_cga_urban_block_on_terrain
 from flint.procedural.grammar_wfc import (
+    BuildingStyle,
+    ScopeBox,
     WfcGrid3D,
     WfcSolveResult,
     WfcTileDef,
@@ -80,10 +89,12 @@ comptime RECIPE_OP_LAYOUT_SOLVE: Int = 7
 comptime RECIPE_OP_PAGED_TERRAIN: Int = 8
 comptime RECIPE_OP_ECOLOGY: Int = 9
 comptime RECIPE_OP_URBAN_BLOCK: Int = 10
+comptime RECIPE_OP_CITY_PROGRAM: Int = 11
 
 comptime RECIPE_BLOB_TAG: UInt32 = fourcc("WRCP")
 comptime RECIPE_BLOB_VERSION: Int = 1
 comptime RECIPE_BLOB_VERSION_V2: Int = 2  # Includes per-node RecipeNodePayload serialization
+comptime RECIPE_BLOB_VERSION_V3: Int = 3  # Includes full Valve 220 BrushPlane UVs, face_color, entities & city_program_json
 
 
 @always_inline
@@ -133,6 +144,8 @@ def recipe_op_name(op_kind: Int) -> String:
         return "ecology"
     if op_kind == RECIPE_OP_URBAN_BLOCK:
         return "urban_block"
+    if op_kind == RECIPE_OP_CITY_PROGRAM:
+        return "city_program"
     return "unknown"
 
 
@@ -171,6 +184,7 @@ struct RecipeNodePayload(Copyable, Movable):
     var biome_name: String
     var strata_volcanic: Bool
     var urban_include_interiors: Bool
+    var city_program_json: String
 
     def __init__(out self):
         self.has_brush_level = False
@@ -182,14 +196,19 @@ struct RecipeNodePayload(Copyable, Movable):
         self.biome_name = "temperate"
         self.strata_volcanic = False
         self.urban_include_interiors = True
+        self.city_program_json = ""
 
     def content_hash(self) -> UInt64:
         var bw = BlobWriter()
         bw.boolean(self.has_brush_level)
         if self.has_brush_level:
+            bw.text(self.brush_level.name)
             bw.integer(len(self.brush_level.brushes))
             for bi in range(len(self.brush_level.brushes)):
                 ref br = self.brush_level.brushes[bi]
+                bw.integer(br.brush_id)
+                bw.text(br.entity_class)
+                bw.u32(br.color)
                 bw.boolean(br.is_solid)
                 bw.integer(len(br.planes))
                 for pi in range(len(br.planes)):
@@ -197,7 +216,20 @@ struct RecipeNodePayload(Copyable, Movable):
                     bw.f32(pl.normal.x); bw.f32(pl.normal.y); bw.f32(pl.normal.z)
                     bw.f32(pl.dist)
                     bw.text(pl.material)
+                    bw.f32(pl.u_axis.x); bw.f32(pl.u_axis.y); bw.f32(pl.u_axis.z)
+                    bw.f32(pl.u_offset)
+                    bw.f32(pl.v_axis.x); bw.f32(pl.v_axis.y); bw.f32(pl.v_axis.z)
+                    bw.f32(pl.v_offset)
+                    bw.f32(pl.uv_rot_deg)
+                    bw.f32(pl.u_scale); bw.f32(pl.v_scale)
+                    bw.boolean(pl.has_explicit_uv)
+                    bw.u32(pl.face_color)
             bw.integer(len(self.brush_level.entities))
+            for ei in range(len(self.brush_level.entities)):
+                ref ent = self.brush_level.entities[ei]
+                bw.text(ent.kind); bw.text(ent.name)
+                bw.f32(ent.pos.x); bw.f32(ent.pos.y); bw.f32(ent.pos.z)
+                bw.f32(ent.yaw_deg)
         bw.boolean(self.has_layout)
         if self.has_layout:
             bw.integer(len(self.layout_proxies))
@@ -217,6 +249,7 @@ struct RecipeNodePayload(Copyable, Movable):
         bw.text(self.biome_name)
         bw.boolean(self.strata_volcanic)
         bw.boolean(self.urban_include_interiors)
+        bw.text(self.city_program_json)
         return hash_list(bw.data)
 
 
@@ -395,6 +428,8 @@ struct WorldRecipeOutput(Copyable, Movable):
     var ecology_batches: EcologyBatchRenderer
     var layout_result: LayoutSolveResult
     var urban_block_mesh: NativeMesh
+    var urban_block: UrbanBlockOutput
+    var city_program_mesh: NativeMesh
 
     def __init__(out self):
         self.terrain_mesh = NativeMesh()
@@ -423,6 +458,8 @@ struct WorldRecipeOutput(Copyable, Movable):
         self.ecology_batches = EcologyBatchRenderer()
         self.layout_result = LayoutSolveResult()
         self.urban_block_mesh = NativeMesh()
+        self.urban_block = UrbanBlockOutput()
+        self.city_program_mesh = NativeMesh()
 
 
 struct WorldRecipeGraph(Copyable, Movable):
@@ -544,6 +581,23 @@ struct WorldRecipeGraph(Copyable, Movable):
         self.nodes[nid].payload.urban_include_interiors = include_interiors
         self.nodes[nid].set_param("block_w", block_w, Float32(12.0), Float32(256.0))
         self.nodes[nid].set_param("block_d", block_d, Float32(12.0), Float32(256.0))
+        self.nodes[nid].set_param("origin_x", Float32(0.0), Float32(-1.0e5), Float32(1.0e5))
+        self.nodes[nid].set_param("origin_z", Float32(0.0), Float32(-1.0e5), Float32(1.0e5))
+        return nid
+
+    def add_city_program_node(
+        mut self,
+        name: String,
+        program_json: String = "",
+        seed: Int = 2026,
+        inputs: List[Int] = List[Int](),
+    ) -> Int:
+        """Adds a `RECIPE_OP_CITY_PROGRAM` node compiling a semantic city parts program via `compile_city_program_to_mesh`."""
+        var nid = self.add_node(name, RECIPE_OP_CITY_PROGRAM, seed, inputs)
+        self.nodes[nid].payload.city_program_json = program_json
+        self.nodes[nid].set_param("width_m", Float32(14.0), Float32(4.0), Float32(120.0))
+        self.nodes[nid].set_param("depth_m", Float32(12.0), Float32(4.0), Float32(120.0))
+        self.nodes[nid].set_param("stories", Float32(3.0), Float32(1.0), Float32(12.0))
         self.nodes[nid].set_param("origin_x", Float32(0.0), Float32(-1.0e5), Float32(1.0e5))
         self.nodes[nid].set_param("origin_z", Float32(0.0), Float32(-1.0e5), Float32(1.0e5))
         return nid
@@ -815,6 +869,11 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out.scatter_result = self.cache.entries[nid].scatter_result.copy()
             elif op == RECIPE_OP_URBAN_BLOCK:
                 out.urban_block_mesh = self.cache.entries[nid].mesh.copy()
+                out.urban_block = self.cache.entries[nid].urban_block.copy()
+                for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
+                    out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
+            elif op == RECIPE_OP_CITY_PROGRAM:
+                out.city_program_mesh = self.cache.entries[nid].mesh.copy()
                 for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
                     out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
 
@@ -978,28 +1037,47 @@ struct WorldRecipeGraph(Copyable, Movable):
             var surf_src = self._find_upstream_surface(nid, nd)
             var ground_y = nd.get_param("ground_y", Float32(0.0))
             var max_it = max(1, Int(nd.get_param("max_iterations", Float32(24.0))))
+            var settle_ticks = max(0, min(120, Int(nd.get_param("settle_ticks", Float32(0.0)))))
             var proxies = nd.payload.layout_proxies.copy()
-            if surf_src >= 0 and len(proxies) > 0:
-                var y_acc = Float32(0.0)
-                for pi in range(len(proxies)):
-                    var sy = self._sample_surface_height(surf_src, proxies[pi].position.x, proxies[pi].position.z, ground_y)
-                    y_acc += sy
-                ground_y = y_acc / Float32(len(proxies))
+            var surf_mesh_ptr = 0
+            var surf_mesh_hold = NativeMesh()
+            if surf_src >= 0 and self.cache.entries[surf_src].mesh.triangle_count() > 0:
+                surf_mesh_hold = self.cache.entries[surf_src].mesh.copy()
+                surf_mesh_ptr = Int(Pointer(to=surf_mesh_hold))
+                if len(proxies) > 0:
+                    var y_acc = Float32(0.0)
+                    for pi in range(len(proxies)):
+                        y_acc += self._sample_surface_height(
+                            surf_src, proxies[pi].position.x, proxies[pi].position.z, ground_y
+                        )
+                    ground_y = y_acc / Float32(len(proxies))
             var lres = solve_layout(
                 proxies,
                 nd.payload.layout_constraints,
                 nd.payload.layout_arrangement,
                 nd.seed,
-                0,
+                settle_ticks,
                 max_it,
                 ground_y,
                 True,
+                Float32(-9.81),
+                0,
+                0,
+                surf_mesh_ptr,
             )
-            if surf_src >= 0:
+            keep(surf_mesh_hold)
+            # Only snap unconstrained proxies onto upstream terrain when no vertical constraints were authored
+            var has_vertical_constraint = False
+            for ci in range(len(nd.payload.layout_constraints)):
+                var ck = nd.payload.layout_constraints[ci].kind
+                if ck == CONSTRAINT_ON_TOP_OF or ck == CONSTRAINT_DROP_TO_SURFACE:
+                    has_vertical_constraint = True
+                    break
+            if surf_src >= 0 and not has_vertical_constraint:
                 for pi in range(len(lres.transforms)):
                     var p = lres.transforms[pi].position
                     var sy = self._sample_surface_height(surf_src, p.x, p.z, p.y)
-                    var half_y = proxies[pi].local_half_extents.y * proxies[pi].scale.y if pi < len(proxies) else Float32(0.0)
+                    var half_y = lres.transforms[pi].half_extents.y
                     lres.transforms[pi].position = Vec3(p.x, sy + half_y, p.z)
             art.layout_result = lres^
 
@@ -1060,8 +1138,10 @@ struct WorldRecipeGraph(Copyable, Movable):
                     Float32(10.0),
                     src_tf.origin.z + Float32(src_tf.nz) * src_tf.cell_size * Float32(0.5),
                 )
+                # Build LOD batches from the exclusion-filtered `BiomeScatterResult` (retaining species_role/age/tint)
                 _ = art.ecology_batches.build_batches(
-                    art.ecology_result,
+                    art.scatter_result,
+                    nd.payload.biome_name,
                     cam_pos,
                     mesh_dist,
                     diss_dist,
@@ -1103,6 +1183,40 @@ struct WorldRecipeGraph(Copyable, Movable):
                 art.exclusion_zones.append(blk.buildings[bi].exclusion_zone.copy())
             art.mesh = blk.combined_mesh.copy()
             art.urban_block = blk^
+
+        elif nd.op_kind == RECIPE_OP_CITY_PROGRAM:
+            var ox = nd.get_param("origin_x", Float32(0.0))
+            var oz = nd.get_param("origin_z", Float32(0.0))
+            var bw = max(Float32(4.0), nd.get_param("width_m", Float32(14.0)))
+            var bd = max(Float32(4.0), nd.get_param("depth_m", Float32(12.0)))
+            var stories = max(1, min(12, Int(nd.get_param("stories", Float32(3.0)))))
+            var surf_src = self._find_upstream_surface(nid, nd)
+            var base_y = self._sample_surface_height(surf_src, ox, oz, Float32(0.0))
+            var prog_txt = nd.payload.city_program_json
+            if prog_txt.byte_length() == 0:
+                var st = BuildingStyle()
+                st.stories = stories
+                st.story_height = Float32(3.4)
+                prog_txt = cga_building_to_city_program_json(
+                    ScopeBox(Vec3(ox, base_y, oz), Vec3(bw, Float32(stories) * st.story_height, bd), Float32(0.0)),
+                    st,
+                    nd.name,
+                )
+            var raw_json = List[UInt8](capacity=prog_txt.byte_length())
+            for b in prog_txt.as_bytes():
+                raw_json.append(b)
+            var doc = parse_json(raw_json)
+            try:
+                var mesh = compile_city_program_to_mesh(doc)
+                mesh.ensure_bounds()
+                var r = max(Float32(1.0), mesh.bounds_radius)
+                var c = mesh.bounds_center
+                art.exclusion_zones.append(
+                    BiomeExclusionZone.aabb(Vec3(c.x - r, c.y - r, c.z - r), Vec3(c.x + r, c.y + r, c.z + r))
+                )
+                art.mesh = mesh^
+            except:
+                art.mesh = NativeMesh()
 
         self.cache.entries[nid] = art^
 
@@ -1146,6 +1260,7 @@ struct WorldRecipeGraph(Copyable, Movable):
             out += ',"biome_name":' + _escape_json_str(pl.biome_name)
             out += ',"strata_volcanic":' + ("true" if pl.strata_volcanic else "false")
             out += ',"urban_include_interiors":' + ("true" if pl.urban_include_interiors else "false")
+            out += ',"city_program_json":' + _escape_json_str(pl.city_program_json)
             out += ',"has_layout":' + ("true" if pl.has_layout else "false")
             if pl.has_brush_level:
                 out += ',"brush_level":{"name":' + _escape_json_str(pl.brush_level.name) + ',"brushes":['
@@ -1162,8 +1277,28 @@ struct WorldRecipeGraph(Copyable, Movable):
                         if pi > 0:
                             out += ","
                         ref bpl = br.planes[pi]
-                        out += '{"normal":' + _v3j(bpl.normal) + ',"dist":' + String(Float64(bpl.dist)) + ',"material":' + _escape_json_str(bpl.material) + "}"
+                        out += '{"normal":' + _v3j(bpl.normal)
+                        out += ',"dist":' + String(Float64(bpl.dist))
+                        out += ',"material":' + _escape_json_str(bpl.material)
+                        out += ',"u_axis":' + _v3j(bpl.u_axis)
+                        out += ',"u_offset":' + String(Float64(bpl.u_offset))
+                        out += ',"v_axis":' + _v3j(bpl.v_axis)
+                        out += ',"v_offset":' + String(Float64(bpl.v_offset))
+                        out += ',"uv_rot_deg":' + String(Float64(bpl.uv_rot_deg))
+                        out += ',"u_scale":' + String(Float64(bpl.u_scale))
+                        out += ',"v_scale":' + String(Float64(bpl.v_scale))
+                        out += ',"has_explicit_uv":' + ("true" if bpl.has_explicit_uv else "false")
+                        out += ',"face_color":' + String(Int(bpl.face_color)) + "}"
                     out += "]}"
+                out += '],"entities":['
+                for ei in range(len(pl.brush_level.entities)):
+                    if ei > 0:
+                        out += ","
+                    ref ent = pl.brush_level.entities[ei]
+                    out += '{"kind":' + _escape_json_str(ent.kind)
+                    out += ',"name":' + _escape_json_str(ent.name)
+                    out += ',"pos":' + _v3j(ent.pos)
+                    out += ',"yaw_deg":' + String(Float64(ent.yaw_deg)) + "}"
                 out += "]}"
             if pl.has_layout:
                 out += ',"layout_proxies":['
@@ -1350,6 +1485,7 @@ struct WorldRecipeGraph(Copyable, Movable):
                 nd.payload.biome_name = doc.text(doc.object_get(pl_obj, "biome_name"), "temperate")
                 nd.payload.strata_volcanic = doc.boolean(doc.object_get(pl_obj, "strata_volcanic"), False)
                 nd.payload.urban_include_interiors = doc.boolean(doc.object_get(pl_obj, "urban_include_interiors"), True)
+                nd.payload.city_program_json = doc.text(doc.object_get(pl_obj, "city_program_json"), "")
                 nd.payload.has_layout = doc.boolean(doc.object_get(pl_obj, "has_layout"), False)
                 var bl_obj = doc.object_get(pl_obj, "brush_level")
                 if nd.payload.has_brush_level and bl_obj >= 0:
@@ -1369,8 +1505,28 @@ struct WorldRecipeGraph(Copyable, Movable):
                             var bn = _read_v3(doc, doc.object_get(bpo, "normal"), Vec3(0.0, 1.0, 0.0))
                             var bd = Float32(doc.number(doc.object_get(bpo, "dist"), 0.0))
                             var bm = doc.text(doc.object_get(bpo, "material"), "stone")
-                            bs.planes.append(BrushPlane(bn, bd, bm))
+                            var u_ax = _read_v3(doc, doc.object_get(bpo, "u_axis"), Vec3())
+                            var u_off = Float32(doc.number(doc.object_get(bpo, "u_offset"), 0.0))
+                            var v_ax = _read_v3(doc, doc.object_get(bpo, "v_axis"), Vec3())
+                            var v_off = Float32(doc.number(doc.object_get(bpo, "v_offset"), 0.0))
+                            var uv_rot = Float32(doc.number(doc.object_get(bpo, "uv_rot_deg"), 0.0))
+                            var u_sc = Float32(doc.number(doc.object_get(bpo, "u_scale"), 1.0))
+                            var v_sc = Float32(doc.number(doc.object_get(bpo, "v_scale"), 1.0))
+                            var has_uv = doc.boolean(doc.object_get(bpo, "has_explicit_uv"), False)
+                            var fcol = UInt32(doc.integer(doc.object_get(bpo, "face_color"), 0))
+                            bs.planes.append(
+                                BrushPlane(bn, bd, bm, u_ax, u_off, v_ax, v_off, uv_rot, u_sc, v_sc, has_uv, fcol)
+                            )
                         bl.brushes.append(bs^)
+                    var ent_arr = doc.object_get(bl_obj, "entities")
+                    if ent_arr >= 0:
+                        for ei in range(doc.array_size(ent_arr)):
+                            var eo = doc.at(ent_arr, ei)
+                            var ek = doc.text(doc.object_get(eo, "kind"), "info_player_start")
+                            var en = doc.text(doc.object_get(eo, "name"), ek)
+                            var ep = _read_v3(doc, doc.object_get(eo, "pos"))
+                            var ey = Float32(doc.number(doc.object_get(eo, "yaw_deg"), 0.0))
+                            bl.entities.append(LevelEntity(ek, ep, en, ey))
                     nd.payload.brush_level = bl^
                 var lp_arr = doc.object_get(pl_obj, "layout_proxies")
                 if nd.payload.has_layout and lp_arr >= 0:
@@ -1539,7 +1695,7 @@ struct WorldRecipeGraph(Copyable, Movable):
         return g^
 
     def write_bin(self, mut out: BlobWriter):
-        out.begin(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V2)
+        out.begin(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V3)
         out.integer(len(self.nodes))
         for i in range(len(self.nodes)):
             ref nd = self.nodes[i]
@@ -1560,13 +1716,14 @@ struct WorldRecipeGraph(Copyable, Movable):
                 out.f32(p.min_val)
                 out.f32(p.max_val)
                 out.f32(p.step)
-            # Per-node RecipeNodePayload (v2)
+            # Per-node RecipeNodePayload (v2/v3)
             ref pl = nd.payload
             out.boolean(pl.has_brush_level)
             out.text(pl.biome_name)
             out.boolean(pl.strata_volcanic)
             out.boolean(pl.urban_include_interiors)
             out.boolean(pl.has_layout)
+            out.text(pl.city_program_json)
             if pl.has_brush_level:
                 out.text(pl.brush_level.name)
                 out.integer(len(pl.brush_level.brushes))
@@ -1582,6 +1739,22 @@ struct WorldRecipeGraph(Copyable, Movable):
                         out.vec3(bpl.normal)
                         out.f32(bpl.dist)
                         out.text(bpl.material)
+                        out.vec3(bpl.u_axis)
+                        out.f32(bpl.u_offset)
+                        out.vec3(bpl.v_axis)
+                        out.f32(bpl.v_offset)
+                        out.f32(bpl.uv_rot_deg)
+                        out.f32(bpl.u_scale)
+                        out.f32(bpl.v_scale)
+                        out.boolean(bpl.has_explicit_uv)
+                        out.u32(bpl.face_color)
+                out.integer(len(pl.brush_level.entities))
+                for ei in range(len(pl.brush_level.entities)):
+                    ref ent = pl.brush_level.entities[ei]
+                    out.text(ent.kind)
+                    out.text(ent.name)
+                    out.vec3(ent.pos)
+                    out.f32(ent.yaw_deg)
             if pl.has_layout:
                 out.integer(len(pl.layout_proxies))
                 for lpi in range(len(pl.layout_proxies)):
@@ -1691,7 +1864,7 @@ struct WorldRecipeGraph(Copyable, Movable):
 
     @staticmethod
     def read_bin(mut reader: BlobReader) raises -> Self:
-        var blob_ver = reader.enter(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V2)
+        var blob_ver = reader.enter(RECIPE_BLOB_TAG, RECIPE_BLOB_VERSION_V3)
         var g = Self()
         var n_nodes = reader.integer()
         for _ in range(max(0, n_nodes)):
@@ -1720,6 +1893,8 @@ struct WorldRecipeGraph(Copyable, Movable):
                 nd.payload.strata_volcanic = reader.boolean()
                 nd.payload.urban_include_interiors = reader.boolean()
                 nd.payload.has_layout = reader.boolean()
+                if blob_ver >= RECIPE_BLOB_VERSION_V3:
+                    nd.payload.city_program_json = reader.text()
                 if nd.payload.has_brush_level:
                     var bl = BrushLevel(reader.text())
                     var n_br = reader.integer()
@@ -1734,8 +1909,30 @@ struct WorldRecipeGraph(Copyable, Movable):
                             var bn = reader.vec3()
                             var bd = reader.f32()
                             var bm = reader.text()
-                            bs.planes.append(BrushPlane(bn, bd, bm))
+                            if blob_ver >= RECIPE_BLOB_VERSION_V3:
+                                var u_ax = reader.vec3()
+                                var u_off = reader.f32()
+                                var v_ax = reader.vec3()
+                                var v_off = reader.f32()
+                                var uv_rot = reader.f32()
+                                var u_sc = reader.f32()
+                                var v_sc = reader.f32()
+                                var has_uv = reader.boolean()
+                                var fcol = reader.u32()
+                                bs.planes.append(
+                                    BrushPlane(bn, bd, bm, u_ax, u_off, v_ax, v_off, uv_rot, u_sc, v_sc, has_uv, fcol)
+                                )
+                            else:
+                                bs.planes.append(BrushPlane(bn, bd, bm))
                         bl.brushes.append(bs^)
+                    if blob_ver >= RECIPE_BLOB_VERSION_V3:
+                        var n_ent = reader.integer()
+                        for _ in range(max(0, n_ent)):
+                            var ek = reader.text()
+                            var en = reader.text()
+                            var ep = reader.vec3()
+                            var ey = reader.f32()
+                            bl.entities.append(LevelEntity(ek, ep, en, ey))
                     nd.payload.brush_level = bl^
                 if nd.payload.has_layout:
                     var n_lp = reader.integer()

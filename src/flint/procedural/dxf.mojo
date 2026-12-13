@@ -832,7 +832,10 @@ def parse_dxf(text: String, name: String = "drawing") -> DxfDocument:
                         else:
                             ent.radius = max(Float32(1e-4), _to_f32(val))
                     elif code == 50:
-                        ent.start_deg = _to_f32(val)
+                        if ent.kind == DXF_TEXT:
+                            ent.rotation_deg = _to_f32(val)
+                        else:
+                            ent.start_deg = _to_f32(val)
                     elif code == 51:
                         ent.end_deg = _to_f32(val)
                     elif code == 1:
@@ -952,7 +955,7 @@ def export_dxf(doc: DxfDocument) -> String:
         out += _pair(2, ly.name)
         out += _pair(70, "0")
         out += _pair(62, String(ly.aci_color if ly.visible else -abs(ly.aci_color)))
-        out += _pair(6, "CONTINUOUS")
+        out += _pair(6, "DASHED" if ly.name == "HIDDEN" else "CONTINUOUS")
     out += _pair(0, "ENDTAB")
     out += _pair(0, "ENDSEC")
 
@@ -1067,20 +1070,71 @@ def _transform_dxf_entity(
     elif inst.kind == DXF_CIRCLE or inst.kind == DXF_ARC:
         var p0 = _xform_pt_2d(Vec2(inst.x0, inst.y0), bx, by, sx, sy, ca, sa, tx, ty)
         inst.x0 = p0.x; inst.y0 = p0.y
-        inst.radius *= max(abs(sx), abs(sy))
-        if inst.kind == DXF_ARC:
-            var r0 = inst.start_deg * _DEG2RAD
-            var r1 = inst.end_deg * _DEG2RAD
-            var d0 = _xform_vec_2d(Vec2(cos(r0), sin(r0)), sx, sy, ca, sa)
-            var d1 = _xform_vec_2d(Vec2(cos(r1), sin(r1)), sx, sy, ca, sa)
-            var na0 = atan2(d0.y, d0.x) / _DEG2RAD
-            var na1 = atan2(d1.y, d1.x) / _DEG2RAD
-            if reflected:
-                inst.start_deg = na1
-                inst.end_deg = na0
+        var asx = abs(sx)
+        var asy = abs(sy)
+        if abs(asx - asy) > Float32(1e-4) and max(asx, asy) > Float32(1e-6):
+            # Non-uniform scaling distorts circles/arcs into true ellipses -> promote to DXF_ELLIPSE
+            var was_arc = inst.kind == DXF_ARC
+            var orig_r = inst.radius
+            var vx = _xform_vec_2d(Vec2(orig_r, Float32(0.0)), sx, sy, ca, sa)
+            var vy = _xform_vec_2d(Vec2(Float32(0.0), orig_r), sx, sy, ca, sa)
+            inst.kind = DXF_ELLIPSE
+            inst.radius = Float32(0.0)
+            var t0 = Float32(0.0)
+            var t1 = _TAU
+            if asx >= asy:
+                inst.x1 = vx.x; inst.y1 = vx.y
+                inst.ratio = max(Float32(1e-4), asy / asx)
+                if was_arc:
+                    var r0 = inst.start_deg * _DEG2RAD
+                    var r1 = inst.end_deg * _DEG2RAD
+                    while r1 <= r0:
+                        r1 += _TAU
+                    if reflected:
+                        t0 = _TAU - r1
+                        t1 = _TAU - r0
+                    else:
+                        t0 = r0
+                        t1 = r1
             else:
-                inst.start_deg = na0
-                inst.end_deg = na1
+                inst.x1 = vy.x; inst.y1 = vy.y
+                inst.ratio = max(Float32(1e-4), asx / asy)
+                if was_arc:
+                    var r0 = inst.start_deg * _DEG2RAD
+                    var r1 = inst.end_deg * _DEG2RAD
+                    while r1 <= r0:
+                        r1 += _TAU
+                    var half_pi = _PI * Float32(0.5)
+                    if reflected:
+                        t0 = half_pi - r1
+                        t1 = half_pi - r0
+                    else:
+                        t0 = r0 - half_pi
+                        t1 = r1 - half_pi
+            if was_arc:
+                while t0 < Float32(0.0):
+                    t0 += _TAU
+                    t1 += _TAU
+                while t0 >= _TAU:
+                    t0 -= _TAU
+                    t1 -= _TAU
+            inst.start_deg = t0
+            inst.end_deg = t1
+        else:
+            inst.radius *= max(asx, asy)
+            if inst.kind == DXF_ARC:
+                var r0 = inst.start_deg * _DEG2RAD
+                var r1 = inst.end_deg * _DEG2RAD
+                var d0 = _xform_vec_2d(Vec2(cos(r0), sin(r0)), sx, sy, ca, sa)
+                var d1 = _xform_vec_2d(Vec2(cos(r1), sin(r1)), sx, sy, ca, sa)
+                var na0 = atan2(d0.y, d0.x) / _DEG2RAD
+                var na1 = atan2(d1.y, d1.x) / _DEG2RAD
+                if reflected:
+                    inst.start_deg = na1
+                    inst.end_deg = na0
+                else:
+                    inst.start_deg = na0
+                    inst.end_deg = na1
     elif inst.kind == DXF_ELLIPSE:
         var c_pt = _xform_pt_2d(Vec2(inst.x0, inst.y0), bx, by, sx, sy, ca, sa, tx, ty)
         var maj = Vec2(inst.x1, inst.y1)

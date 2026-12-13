@@ -1103,6 +1103,105 @@ def _transform_arch_mesh(mut m: NativeMesh, offset: Vec3, yaw_rad: Float32):
     m.ensure_bounds()
 
 
+def _emit_recessed_glazing_quad(
+    mut mb: MeshBuilder,
+    x0: Float32,
+    x1: Float32,
+    y0: Float32,
+    y1: Float32,
+    z_plane: Float32,
+    color: UInt32 = 0xFF4A647E,
+):
+    """Emits a crisp double-sided recessed architectural glazing quad in `[x0..x1] x [y0..y1]`."""
+    if x1 - x0 <= Float32(0.06) or y1 - y0 <= Float32(0.06):
+        return
+    var n_fwd = Vec3(0.0, 0.0, 1.0)
+    var n_bck = Vec3(0.0, 0.0, -1.0)
+    var v0 = mb.add_vertex(Vec3(x0, y0, z_plane), n_fwd, Float32(0.0), Float32(0.0), color)
+    var v1 = mb.add_vertex(Vec3(x1, y0, z_plane), n_fwd, Float32(1.0), Float32(0.0), color)
+    var v2 = mb.add_vertex(Vec3(x1, y1, z_plane), n_fwd, Float32(1.0), Float32(1.0), color)
+    var v3 = mb.add_vertex(Vec3(x0, y1, z_plane), n_fwd, Float32(0.0), Float32(1.0), color)
+    mb.add_quad(v0, v1, v2, v3)
+    # Backface for interior visibility looking outward through glazing
+    var b0 = mb.add_vertex(Vec3(x0, y0, z_plane - Float32(0.015)), n_bck, Float32(0.0), Float32(0.0), color)
+    var b1 = mb.add_vertex(Vec3(x0, y1, z_plane - Float32(0.015)), n_bck, Float32(0.0), Float32(1.0), color)
+    var b2 = mb.add_vertex(Vec3(x1, y1, z_plane - Float32(0.015)), n_bck, Float32(1.0), Float32(1.0), color)
+    var b3 = mb.add_vertex(Vec3(x1, y0, z_plane - Float32(0.015)), n_bck, Float32(1.0), Float32(0.0), color)
+    mb.add_quad(b0, b1, b2, b3)
+
+
+def _emit_solid_wall_and_glazing_bay(
+    mut mb: MeshBuilder,
+    x0: Float32,
+    x1: Float32,
+    y0: Float32,
+    y1: Float32,
+    wall_z: Float32,
+    wall_half_d: Float32,
+):
+    """Emits solid exterior wall sill/header panels + a recessed glazing quad for a non-portal bay."""
+    var bw = x1 - x0
+    var bh = y1 - y0
+    if bw <= Float32(0.08) or bh <= Float32(0.08):
+        return
+    var cx = (x0 + x1) * Float32(0.5)
+    # Solid lower wall spandrel / apron (bottom 28% of story height) + solid top header band (top 12%)
+    var sill_h = max(Float32(0.18), min(Float32(0.95), bh * Float32(0.28)))
+    var head_h = max(Float32(0.14), min(Float32(0.45), bh * Float32(0.12)))
+    if sill_h + head_h >= bh - Float32(0.22):
+        # Too small for a glazed window opening: emit solid exterior wall panel
+        mb.add_beveled_box(
+            Vec3(cx, (y0 + y1) * Float32(0.5), wall_z),
+            Vec3(bw * Float32(0.5), bh * Float32(0.5), wall_half_d),
+            bevel=0.012,
+            color=0xFFAEB5C0,
+        )
+        return
+    # Solid lower wall panel
+    mb.add_beveled_box(
+        Vec3(cx, y0 + sill_h * Float32(0.5), wall_z),
+        Vec3(bw * Float32(0.5), sill_h * Float32(0.5), wall_half_d),
+        bevel=0.012,
+        color=0xFFAEB5C0,
+    )
+    # Solid upper header panel
+    mb.add_beveled_box(
+        Vec3(cx, y1 - head_h * Float32(0.5), wall_z),
+        Vec3(bw * Float32(0.5), head_h * Float32(0.5), wall_half_d),
+        bevel=0.012,
+        color=0xFFAEB5C0,
+    )
+    # Slim solid side cheek piers framing the recessed window aperture
+    var cheek_w = min(Float32(0.12), bw * Float32(0.10))
+    var win_y0 = y0 + sill_h
+    var win_y1 = y1 - head_h
+    var win_cy = (win_y0 + win_y1) * Float32(0.5)
+    var win_hh = (win_y1 - win_y0) * Float32(0.5)
+    if cheek_w > Float32(0.03) and bw > cheek_w * Float32(3.0):
+        mb.add_beveled_box(
+            Vec3(x0 + cheek_w * Float32(0.5), win_cy, wall_z),
+            Vec3(cheek_w * Float32(0.5), win_hh, wall_half_d),
+            bevel=0.008,
+            color=0xFFA4ACB8,
+        )
+        mb.add_beveled_box(
+            Vec3(x1 - cheek_w * Float32(0.5), win_cy, wall_z),
+            Vec3(cheek_w * Float32(0.5), win_hh, wall_half_d),
+            bevel=0.008,
+            color=0xFFA4ACB8,
+        )
+    # Recessed architectural glazing quad set behind exterior wall plane
+    _emit_recessed_glazing_quad(
+        mb,
+        x0 + cheek_w,
+        x1 - cheek_w,
+        win_y0,
+        win_y1,
+        wall_z - wall_half_d * Float32(0.35),
+        color=0xFF4A6682,
+    )
+
+
 def build_facade_mullion_spandrel_grid_with_portals(
     width: Float32,
     height: Float32,
@@ -1112,8 +1211,8 @@ def build_facade_mullion_spandrel_grid_with_portals(
     face_idx: Int,
     y_offset: Float32 = Float32(0.0),
 ) -> NativeMesh:
-    """Portal-carved curtain-wall mullion & spandrel grid omitting bars inside `PortalSpec` openings
-    and framing each portal cleanly with architectural jambs and lintels."""
+    """Portal-carved curtain-wall mullion, solid exterior cladding panels, recessed glazing quads &
+    spandrel grid omitting bars/walls inside `PortalSpec` openings and framing each portal with jambs/lintels."""
     var hw = max(Float32(2.0), width * Float32(0.5))
     var n_cols = max(1, cols)
     var n_rows = max(1, rows)
@@ -1123,20 +1222,88 @@ def build_facade_mullion_spandrel_grid_with_portals(
     mb.mesh.clearcoat = 0.45
     mb.mesh.clearcoat_roughness = 0.08
 
-    # Collect portals targeting this face
-    var face_portals = List[PortalSpec]()
+    # Collect portals targeting this face and sort by horizontal offset (u_left) and vertical offset (y_bottom)
+    var face_portals_u = List[PortalSpec]()
+    var face_portals_y = List[PortalSpec]()
     for pi in range(len(portals)):
         if portals[pi].face == face_idx:
-            face_portals.append(portals[pi])
+            face_portals_u.append(portals[pi])
+            face_portals_y.append(portals[pi])
 
-    # Vertical mullions split cleanly above/below any intersecting portal
+    # Insertion-sort `face_portals_u` by portal left edge (`center_u - width_m * 0.5`)
+    for i in range(1, len(face_portals_u)):
+        var key = face_portals_u[i]
+        var key_u = key.center_u - key.width_m * Float32(0.5)
+        var j = i - 1
+        while j >= 0 and (face_portals_u[j].center_u - face_portals_u[j].width_m * Float32(0.5)) > key_u:
+            face_portals_u[j + 1] = face_portals_u[j]
+            j -= 1
+        face_portals_u[j + 1] = key
+
+    # Insertion-sort `face_portals_y` by portal bottom (`y_bottom`)
+    for i in range(1, len(face_portals_y)):
+        var key = face_portals_y[i]
+        var j = i - 1
+        while j >= 0 and face_portals_y[j].y_bottom > key.y_bottom:
+            face_portals_y[j + 1] = face_portals_y[j]
+            j -= 1
+        face_portals_y[j + 1] = key
+
+    # 1. Solid exterior wall panels + recessed glazing quads in every bay, carved cleanly around portals
+    var wall_z = Float32(0.05)
+    var wall_half_d = Float32(0.06)
+    for r in range(n_rows):
+        var ry0 = (Float32(r) / Float32(n_rows)) * h
+        var ry1 = (Float32(r + 1) / Float32(n_rows)) * h
+        for c in range(n_cols):
+            var cx0 = -hw + (Float32(c) / Float32(n_cols)) * (hw * Float32(2.0))
+            var cx1 = -hw + (Float32(c + 1) / Float32(n_cols)) * (hw * Float32(2.0))
+            # Sweep horizontally across sorted portals overlapping `[cx0, cx1] x [ry0, ry1]`
+            var cur_x = cx0
+            for pi in range(len(face_portals_u)):
+                var p = face_portals_u[pi]
+                var py0 = max(ry0, p.y_bottom - y_offset)
+                var py1 = min(ry1, p.y_bottom + p.height_m - y_offset)
+                if py1 <= py0 + Float32(0.04):
+                    continue
+                var pu0 = max(cur_x, p.center_u - p.width_m * Float32(0.5))
+                var pu1 = min(cx1, p.center_u + p.width_m * Float32(0.5))
+                if pu1 <= pu0 + Float32(0.04):
+                    continue
+                # Left solid+glazed strip before this portal
+                if pu0 > cur_x + Float32(0.08):
+                    _emit_solid_wall_and_glazing_bay(mb, cur_x, pu0, ry0, ry1, wall_z, wall_half_d)
+                # Solid wall spandrel below portal inside `[pu0, pu1]`
+                if py0 > ry0 + Float32(0.06):
+                    var bh_lo = py0 - ry0
+                    mb.add_beveled_box(
+                        Vec3((pu0 + pu1) * Float32(0.5), ry0 + bh_lo * Float32(0.5), wall_z),
+                        Vec3((pu1 - pu0) * Float32(0.5), bh_lo * Float32(0.5), wall_half_d),
+                        bevel=0.012,
+                        color=0xFFAEB5C0,
+                    )
+                # Solid wall lintel above portal inside `[pu0, pu1]`
+                if ry1 > py1 + Float32(0.06):
+                    var bh_hi = ry1 - py1
+                    mb.add_beveled_box(
+                        Vec3((pu0 + pu1) * Float32(0.5), py1 + bh_hi * Float32(0.5), wall_z),
+                        Vec3((pu1 - pu0) * Float32(0.5), bh_hi * Float32(0.5), wall_half_d),
+                        bevel=0.012,
+                        color=0xFFAEB5C0,
+                    )
+                cur_x = max(cur_x, pu1)
+            # Remaining right solid+glazed strip in this bay
+            if cx1 > cur_x + Float32(0.08):
+                _emit_solid_wall_and_glazing_bay(mb, cur_x, cx1, ry0, ry1, wall_z, wall_half_d)
+
+    # 2. Vertical mullions split cleanly above/below any intersecting portal (sorted by y_bottom)
     for c in range(n_cols + 1):
         var x = -hw + (Float32(c) / Float32(n_cols)) * (hw * Float32(2.0))
         var fin_w = Float32(0.11) if (c == 0 or c == n_cols) else Float32(0.065)
         var fin_d = Float32(0.22) if (c == 0 or c == n_cols) else Float32(0.15)
         var seg_y0 = Float32(0.0)
-        for pi in range(len(face_portals)):
-            var p = face_portals[pi]
+        for pi in range(len(face_portals_y)):
+            var p = face_portals_y[pi]
             var pu0 = p.center_u - p.width_m * Float32(0.5)
             var pu1 = p.center_u + p.width_m * Float32(0.5)
             if x > pu0 + Float32(0.05) and x < pu1 - Float32(0.05):
@@ -1150,14 +1317,14 @@ def build_facade_mullion_spandrel_grid_with_portals(
             var sh = h - seg_y0
             mb.add_beveled_box(Vec3(x, seg_y0 + sh * Float32(0.5), fin_d), Vec3(fin_w, sh * Float32(0.5), fin_d), bevel=0.018, color=0xFF454F5E)
 
-    # Horizontal spandrels split cleanly around any intersecting portal
+    # 3. Horizontal spandrels split cleanly around any intersecting portal (sorted by center_u - w/2)
     for r in range(n_rows + 1):
         var y = (Float32(r) / Float32(n_rows)) * h
         var sp_h = Float32(0.22) if (r == 0 or r == n_rows) else Float32(0.16)
         var seg_x0 = -hw - Float32(0.06)
         var end_x = hw + Float32(0.06)
-        for pi in range(len(face_portals)):
-            var p = face_portals[pi]
+        for pi in range(len(face_portals_u)):
+            var p = face_portals_u[pi]
             var py0 = p.y_bottom - y_offset
             var py1 = p.y_bottom + p.height_m - y_offset
             if y >= py0 - sp_h and y <= py1 + sp_h * Float32(0.5):
@@ -1171,9 +1338,9 @@ def build_facade_mullion_spandrel_grid_with_portals(
             var sw = end_x - seg_x0
             mb.add_beveled_box(Vec3(seg_x0 + sw * Float32(0.5), y, 0.18), Vec3(sw * Float32(0.5), sp_h, 0.18), bevel=0.025, color=0xFF343C48)
 
-    # Explicit portal jambs + lintel + canopy for door portals
-    for pi in range(len(face_portals)):
-        var p = face_portals[pi]
+    # 4. Explicit portal jambs + lintel + canopy for door portals (+ recessed glazing for window portals)
+    for pi in range(len(face_portals_u)):
+        var p = face_portals_u[pi]
         var py0 = max(Float32(0.0), p.y_bottom - y_offset)
         var ph = max(Float32(0.8), min(h - py0, p.height_m))
         var pw = max(Float32(0.8), min(width * Float32(0.5), p.width_m))
@@ -1182,6 +1349,17 @@ def build_facade_mullion_spandrel_grid_with_portals(
         var cap_z = Float32(0.22) if p.is_door else Float32(0.16)
         var cap_d = Float32(0.36) if p.is_door else Float32(0.16)
         mb.add_beveled_box(Vec3(p.center_u, py0 + ph + Float32(0.10), cap_z), Vec3(pw * Float32(0.58), Float32(0.09), cap_d), bevel=0.02, color=0xFF3A4350)
+        if not p.is_door:
+            # Upper-story window/balcony portal receives recessed glazing while doors remain walkable openings
+            _emit_recessed_glazing_quad(
+                mb,
+                p.center_u - pw * Float32(0.5),
+                p.center_u + pw * Float32(0.5),
+                py0,
+                py0 + ph,
+                Float32(0.03),
+                color=0xFF567694,
+            )
 
     var out = mb^.finish()
     _finalize_arch_ao(out, h)
@@ -1236,27 +1414,29 @@ def build_4sided_cga_facade_shell(
     var shell = mb^.finish()
     _finalize_arch_ao(shell, h)
 
-    # Attach portal-carved 4-sided mullion/spandrel grids (0=+Z front, 1=+X right, 2=-Z back, 3=-X left)
+    # Attach portal-carved 4-sided mullion/spandrel + solid-wall/glazing grids (0=+Z, 1=+X, 2=-Z, 3=-X)
     var cols_x = max(2, min(12, Int(w / bw)))
     var cols_z = max(2, min(12, Int(d / bw)))
     var fac_y0 = Float32(0.0)
-    var fac_h = max(Float32(1.2), h - Float32(0.10))
+    var fac_h = max(Float32(1.2), h - Float32(0.04))
+    var fac_w_x = max(Float32(2.0), w - p_rad * Float32(0.8))
+    var fac_w_z = max(Float32(2.0), d - p_rad * Float32(0.8))
     var out = shell.copy()
 
-    var f_posz = build_facade_mullion_spandrel_grid_with_portals(w * Float32(0.92), fac_h, cols_x, st, eff_portals, 0, fac_y0)
-    _transform_arch_mesh(f_posz, Vec3(0.0, fac_y0, hd + Float32(0.05)), Float32(0.0))
+    var f_posz = build_facade_mullion_spandrel_grid_with_portals(fac_w_x, fac_h, cols_x, st, eff_portals, 0, fac_y0)
+    _transform_arch_mesh(f_posz, Vec3(0.0, fac_y0, hd + Float32(0.02)), Float32(0.0))
     out = _merge_arch_pair(out, f_posz)
 
-    var f_posx = build_facade_mullion_spandrel_grid_with_portals(d * Float32(0.92), fac_h, cols_z, st, eff_portals, 1, fac_y0)
-    _transform_arch_mesh(f_posx, Vec3(hw + Float32(0.05), fac_y0, 0.0), Float32(1.57079633))
+    var f_posx = build_facade_mullion_spandrel_grid_with_portals(fac_w_z, fac_h, cols_z, st, eff_portals, 1, fac_y0)
+    _transform_arch_mesh(f_posx, Vec3(hw + Float32(0.02), fac_y0, 0.0), Float32(1.57079633))
     out = _merge_arch_pair(out, f_posx)
 
-    var f_negz = build_facade_mullion_spandrel_grid_with_portals(w * Float32(0.92), fac_h, cols_x, st, eff_portals, 2, fac_y0)
-    _transform_arch_mesh(f_negz, Vec3(0.0, fac_y0, -hd - Float32(0.05)), Float32(3.14159265))
+    var f_negz = build_facade_mullion_spandrel_grid_with_portals(fac_w_x, fac_h, cols_x, st, eff_portals, 2, fac_y0)
+    _transform_arch_mesh(f_negz, Vec3(0.0, fac_y0, -hd - Float32(0.02)), Float32(3.14159265))
     out = _merge_arch_pair(out, f_negz)
 
-    var f_negx = build_facade_mullion_spandrel_grid_with_portals(d * Float32(0.92), fac_h, cols_z, st, eff_portals, 3, fac_y0)
-    _transform_arch_mesh(f_negx, Vec3(-hw - Float32(0.05), fac_y0, 0.0), Float32(-1.57079633))
+    var f_negx = build_facade_mullion_spandrel_grid_with_portals(fac_w_z, fac_h, cols_z, st, eff_portals, 3, fac_y0)
+    _transform_arch_mesh(f_negx, Vec3(-hw - Float32(0.02), fac_y0, 0.0), Float32(-1.57079633))
     out = _merge_arch_pair(out, f_negx)
 
     out.ensure_bounds()

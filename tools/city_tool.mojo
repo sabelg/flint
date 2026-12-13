@@ -1,13 +1,17 @@
 """Flint v5 Pure-Mojo GIS/PLATEAU City World, Twilight Skyline, Spline Flyover & Sunset Clouds CLI (`tools/city_tool.mojo`).
 
 Subcommands:
-  import-gis <file.geojson|file.gml|file.b3dm> [--glb FILE]     Ingest GeoJSON, CityGML, or 3D Tiles .b3dm into Flint ENU meters & optional .glb
+  import-gis <file.geojson|file.gml|file.b3dm> [--glb FILE] [--metadata-out FILE]
+                                                                Ingest GeoJSON, CityGML, or 3D Tiles .b3dm into Flint ENU meters & optional .glb
+  inspect-metadata <file.b3dm|file.i3dm|file.pnts|file.cmpt> [--out FILE.json]
+                                                                Inspect OGC 3D Tiles `_BATCHID` & `EXT_structural_metadata` JSON
   build-demo [--buildings 2559] [--glb FILE]                    Generate real-scale Yokohama bay skyline (default 2,559 buildings) & optional .glb
   flyover [--buildings 256] [--width 256] [--height 144]        Render 4-beat banked drone spline flyover with sunset clouds, bay water & motion blur
           [--frames 16] [--fps 24] [--gif FILE] [--y4m FILE] [--png FILE]
   facade-atlas [--size 256] [--albedo-png FILE] [--emissive-png FILE]
   export-clouds-glsl [--out FILE]                               Export Vulkan GLSL sunset cumulus cloud sky shader
-  web-export [--buildings 2559] [--gis FILE] [--out FILE]       Export self-contained 60 FPS WebGL2 twilight flyover HTML
+  web-export [--buildings 2559] [--gis FILE] [--b3dm-meta FILE] [--out FILE]
+                                                                Export self-contained 60 FPS WebGL2 twilight flyover HTML
 """
 from std.collections import List
 from std.ffi import external_call
@@ -16,12 +20,16 @@ from std.sys import argv
 
 from flint.assets.city_gis import (
     CityDataset,
+    TileBatchMetadata,
     build_yokohama_bay_demo_city,
-    parse_b3dm_glb_payload,
-    parse_b3dm_glb_payload_with_origin,
+    parse_b3dm_with_metadata,
+    parse_b3dm_with_metadata_origin,
     parse_citygml_buildings,
     parse_citygml_lod2_surfaces,
+    parse_cmpt_payload,
     parse_geojson_buildings,
+    parse_i3dm_payload,
+    parse_pnts_payload,
 )
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.json_write import json_quote
@@ -35,6 +43,7 @@ from flint.procedural.urban_twilight import (
     extrude_city_buildings_mesh,
 )
 from flint.render.city_web_export import (
+    export_3dtiles_metadata_json,
     export_plateau_twilight_web_html,
     export_twilight_city_web_html,
 )
@@ -124,10 +133,11 @@ def _cmd_import_gis(args: List[String]):
     if path.startswith("--"):
         _fail("missing GIS file path before flag: " + path)
     if path.lower().endswith(".b3dm"):
-        _validate_flags(args, 3, ["--glb", "--origin-lat", "--origin-lon", "--origin-alt"])
+        _validate_flags(args, 3, ["--glb", "--metadata-out", "--origin-lat", "--origin-lon", "--origin-alt"])
     else:
         _validate_flags(args, 3, ["--glb"])
     var glb_out = _parse_str_opt(args, 3, "--glb", "")
+    var meta_out = _parse_str_opt(args, 3, "--metadata-out", "")
     var data = read_bytes(path)
     if len(data) == 0:
         _fail("failed to read GIS file: " + path)
@@ -142,15 +152,16 @@ def _cmd_import_gis(args: List[String]):
             _fail("--origin-alt requires --origin-lat and --origin-lon")
         var has_origin = lat_opt[0] and lon_opt[0]
         var b3 = (
-            parse_b3dm_glb_payload_with_origin(
+            parse_b3dm_with_metadata_origin(
                 data,
+                True,
                 lat_opt[1],
                 lon_opt[1],
                 alt_opt[1],
                 path,
             )
             if has_origin
-            else parse_b3dm_glb_payload(data, path)
+            else parse_b3dm_with_metadata(data, path)
         )
         if not b3[0]:
             _fail("invalid .b3dm tile payload: " + path)
@@ -165,12 +176,25 @@ def _cmd_import_gis(args: List[String]):
             wrote_b = _write_bytes_out(glb_out, glb_b)
             if not wrote_b:
                 _fail("failed to write .glb output: " + glb_out)
+        var wrote_meta = False
+        if meta_out.byte_length() > 0:
+            var mjson = export_3dtiles_metadata_json(b3[2])
+            var mb = mjson.as_bytes()
+            var mbuf = List[UInt8](capacity=len(mb))
+            for i in range(len(mb)):
+                mbuf.append(mb[i])
+            wrote_meta = _write_bytes_out(meta_out, mbuf)
+            if not wrote_meta:
+                _fail("failed to write metadata JSON output: " + meta_out)
         print(
             '{"ok":true,"format":"b3dm","file":' + json_quote(path)
             + ',"meshes":' + String(len(b3[1].meshes))
             + ',"vertices":' + String(nv_b)
             + ',"triangles":' + String(nt_b)
-            + ',"wrote_glb":' + ("true" if wrote_b else "false") + "}"
+            + ',"metadata_features":' + String(b3[2].feature_count)
+            + ',"vertex_batch_ids":' + String(len(b3[2].vertex_batch_ids))
+            + ',"wrote_glb":' + ("true" if wrote_b else "false")
+            + ',"wrote_metadata":' + ("true" if wrote_meta else "false") + "}"
         )
         return
 
@@ -332,19 +356,95 @@ def _cmd_export_clouds_glsl(args: List[String]):
         print(glsl)
 
 
+def _load_3dtiles_metadata_json(path: String) -> Tuple[Bool, String, String, Int]:
+    """Parses `.b3dm`, `.i3dm`, `.pnts`, or `.cmpt` metadata into JSON via `export_3dtiles_metadata_json`."""
+    var data = read_bytes(path)
+    if len(data) == 0:
+        return (False, "unknown", "", 0)
+    var low = path.lower()
+    if low.endswith(".b3dm"):
+        var r = parse_b3dm_with_metadata(data, path)
+        if not r[0]:
+            return (False, "b3dm", "", 0)
+        return (True, "b3dm", export_3dtiles_metadata_json(r[2]), r[2].feature_count)
+    if low.endswith(".i3dm"):
+        var r = parse_i3dm_payload(data, path)
+        if not r[0]:
+            return (False, "i3dm", "", 0)
+        return (True, "i3dm", export_3dtiles_metadata_json(r[3]), r[3].feature_count)
+    if low.endswith(".pnts"):
+        var r = parse_pnts_payload(data, path)
+        if not r[0]:
+            return (False, "pnts", "", 0)
+        return (True, "pnts", export_3dtiles_metadata_json(r[2]), r[2].feature_count)
+    if low.endswith(".cmpt"):
+        var r = parse_cmpt_payload(data, path)
+        if not r[0]:
+            return (False, "cmpt", "", 0)
+        var arr = String('{"tiles":[')
+        var total_f = 0
+        for i in range(len(r[2])):
+            if i > 0:
+                arr += ","
+            arr += export_3dtiles_metadata_json(r[2][i])
+            total_f += r[2][i].feature_count
+        arr += "]}"
+        return (True, "cmpt", arr^, total_f)
+    return (False, "unknown", "", 0)
+
+
+def _cmd_inspect_metadata(args: List[String]):
+    if len(args) < 3 or args[2] == "--help" or args[2] == "-h":
+        print('{"ok":true,"usage":"city inspect-metadata <file.b3dm|file.i3dm|file.pnts|file.cmpt> [--out FILE.json]"}')
+        return
+    var path = args[2]
+    if path.startswith("--"):
+        _fail("missing 3D Tiles file path before flag: " + path)
+    _validate_flags(args, 3, ["--out"])
+    var out_path = _parse_str_opt(args, 3, "--out", "")
+    var loaded = _load_3dtiles_metadata_json(path)
+    if not loaded[0]:
+        _fail("failed to inspect 3D Tiles metadata from: " + path)
+    if out_path.byte_length() > 0:
+        var mb = loaded[2].as_bytes()
+        var buf = List[UInt8](capacity=len(mb))
+        for i in range(len(mb)):
+            buf.append(mb[i])
+        var ok = _write_bytes_out(out_path, buf)
+        print(
+            '{"ok":' + ("true" if ok else "false")
+            + ',"format":' + json_quote(loaded[1])
+            + ',"file":' + json_quote(path)
+            + ',"features":' + String(loaded[3])
+            + ',"bytes":' + String(loaded[2].byte_length())
+            + ',"out":' + json_quote(out_path) + "}"
+        )
+        if not ok:
+            external_call["exit", NoneType](Int32(1))
+    else:
+        print(loaded[2])
+
+
 def _cmd_web_export(args: List[String]):
-    _validate_flags(args, 2, ["--buildings", "--gis", "--plateau-manifest", "--out", "--title", "--og-image"])
+    _validate_flags(args, 2, ["--buildings", "--gis", "--plateau-manifest", "--b3dm-meta", "--out", "--title", "--og-image"])
     var count = max(8, min(5000, _parse_int_opt(args, 2, "--buildings", 2559)))
     var gis_path = _parse_str_opt(args, 2, "--gis", "")
     var plateau_manifest = _parse_str_opt(args, 2, "--plateau-manifest", "")
+    var b3dm_meta_path = _parse_str_opt(args, 2, "--b3dm-meta", "")
     var out_path = _parse_str_opt(args, 2, "--out", "build/web-yokohama/index.html")
     var title = _parse_str_opt(args, 2, "--title", "Yokohama Minato Mirai · Real PLATEAU LOD3 · Flint Engine v5")
     var og_image = _parse_str_opt(
         args, 2, "--og-image", "https://flint-yokohama-twilight.netlify.app/og-preview.png"
     )
+    var tiles_meta_json = String("")
+    if b3dm_meta_path.byte_length() > 0:
+        var loaded = _load_3dtiles_metadata_json(b3dm_meta_path)
+        if not loaded[0]:
+            _fail("failed to load 3D Tiles metadata from: " + b3dm_meta_path)
+        tiles_meta_json = loaded[2]
 
     if plateau_manifest.byte_length() > 0:
-        var phtml = export_plateau_twilight_web_html(plateau_manifest, title, og_image)
+        var phtml = export_plateau_twilight_web_html(plateau_manifest, title, og_image, tiles_meta_json)
         var pb = phtml.as_bytes()
         var pbuf = List[UInt8](capacity=len(pb))
         for i in range(len(pb)):
@@ -354,6 +454,7 @@ def _cmd_web_export(args: List[String]):
             '{"ok":' + ("true" if pok else "false")
             + ',"mode":"plateau_lod3"'
             + ',"manifest":' + json_quote(plateau_manifest)
+            + ',"embedded_metadata":' + ("true" if tiles_meta_json.byte_length() > 0 else "false")
             + ',"bytes":' + String(phtml.byte_length())
             + ',"out":' + json_quote(out_path) + "}"
         )
@@ -375,7 +476,7 @@ def _cmd_web_export(args: List[String]):
         ds = build_yokohama_bay_demo_city(count)
 
     var path = build_waterfront_flyover_path()
-    var html = export_twilight_city_web_html(ds, path, title, og_image)
+    var html = export_twilight_city_web_html(ds, path, title, og_image, tiles_meta_json)
     var b = html.as_bytes()
     var buf = List[UInt8](capacity=len(b))
     for i in range(len(b)):
@@ -384,6 +485,7 @@ def _cmd_web_export(args: List[String]):
     print(
         '{"ok":' + ("true" if ok else "false")
         + ',"buildings":' + String(len(ds.buildings))
+        + ',"embedded_metadata":' + ("true" if tiles_meta_json.byte_length() > 0 else "false")
         + ',"bytes":' + String(html.byte_length())
         + ',"out":' + json_quote(out_path) + "}"
     )
@@ -397,10 +499,12 @@ def main():
     for i in range(len(raw)):
         args.append(String(raw[i]))
     if len(args) < 2:
-        _fail("usage: city <import-gis|build-demo|flyover|facade-atlas|export-clouds-glsl|web-export> ...")
+        _fail("usage: city <import-gis|inspect-metadata|build-demo|flyover|facade-atlas|export-clouds-glsl|web-export> ...")
     var cmd = args[1]
     if cmd == "import-gis":
         _cmd_import_gis(args)
+    elif cmd == "inspect-metadata":
+        _cmd_inspect_metadata(args)
     elif cmd == "build-demo":
         _cmd_build_demo(args)
     elif cmd == "flyover":

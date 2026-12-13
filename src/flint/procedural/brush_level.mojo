@@ -154,23 +154,62 @@ struct BrushSolid(Copyable, Movable):
         return Float32(-1.0)
 
     def mirrored(self, axis: Int, pivot: Float32, new_id: Int) -> BrushSolid:
-        """Returns an exact mirrored copy of this brush across `axis` (0=X, 1=Y, 2=Z)."""
+        """Returns an exact mirrored copy of this brush across `axis` (0=X, 1=Y, 2=Z),
+        preserving and mirroring Valve 220 UV projection axes/offsets/rotation/scales and `face_color`."""
         var out = BrushSolid(new_id, self.entity_class, self.color, self.is_solid)
         for i in range(len(self.planes)):
             ref pl = self.planes[i]
             var pt = pl.normal * pl.dist
             var mn: Vec3
             var mp: Vec3
+            var mu_ax = pl.u_axis
+            var mv_ax = pl.v_axis
+            var u_off = pl.u_offset
+            var v_off = pl.v_offset
+            var su = pl.u_scale if abs(pl.u_scale) > Float32(1.0e-5) else Float32(1.0)
+            var sv = pl.v_scale if abs(pl.v_scale) > Float32(1.0e-5) else Float32(1.0)
             if axis == 0:
                 mn = Vec3(-pl.normal.x, pl.normal.y, pl.normal.z)
                 mp = Vec3(Float32(2.0) * pivot - pt.x, pt.y, pt.z)
+                if pl.has_explicit_uv:
+                    mu_ax = Vec3(-pl.u_axis.x, pl.u_axis.y, pl.u_axis.z)
+                    mv_ax = Vec3(-pl.v_axis.x, pl.v_axis.y, pl.v_axis.z)
+                    u_off = pl.u_offset + Float32(2.0) * pivot * pl.u_axis.x / su
+                    v_off = pl.v_offset + Float32(2.0) * pivot * pl.v_axis.x / sv
             elif axis == 1:
                 mn = Vec3(pl.normal.x, -pl.normal.y, pl.normal.z)
                 mp = Vec3(pt.x, Float32(2.0) * pivot - pt.y, pt.z)
+                if pl.has_explicit_uv:
+                    mu_ax = Vec3(pl.u_axis.x, -pl.u_axis.y, pl.u_axis.z)
+                    mv_ax = Vec3(pl.v_axis.x, -pl.v_axis.y, pl.v_axis.z)
+                    u_off = pl.u_offset + Float32(2.0) * pivot * pl.u_axis.y / su
+                    v_off = pl.v_offset + Float32(2.0) * pivot * pl.v_axis.y / sv
             else:
                 mn = Vec3(pl.normal.x, pl.normal.y, -pl.normal.z)
                 mp = Vec3(pt.x, pt.y, Float32(2.0) * pivot - pt.z)
-            out.planes.append(BrushPlane.from_point_normal(mp, mn, pl.material))
+                if pl.has_explicit_uv:
+                    mu_ax = Vec3(pl.u_axis.x, pl.u_axis.y, -pl.u_axis.z)
+                    mv_ax = Vec3(pl.v_axis.x, pl.v_axis.y, -pl.v_axis.z)
+                    u_off = pl.u_offset + Float32(2.0) * pivot * pl.u_axis.z / su
+                    v_off = pl.v_offset + Float32(2.0) * pivot * pl.v_axis.z / sv
+            var mrot = -pl.uv_rot_deg if pl.has_explicit_uv else pl.uv_rot_deg
+            var n_norm = mn.normalized()
+            out.planes.append(
+                BrushPlane(
+                    n_norm,
+                    n_norm.dot(mp),
+                    pl.material,
+                    mu_ax,
+                    u_off,
+                    mv_ax,
+                    v_off,
+                    mrot,
+                    pl.u_scale,
+                    pl.v_scale,
+                    pl.has_explicit_uv,
+                    pl.face_color,
+                )
+            )
         return out^
 
 

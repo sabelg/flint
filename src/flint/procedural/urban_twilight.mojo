@@ -18,7 +18,7 @@ from flint.assets.city_gis import (
 )
 from flint.assets.image import encode_png
 from flint.assets.mesh_builder import MeshBuilder
-from flint.assets.model import NativeMesh
+from flint.assets.model import NativeMesh, NativeTexture
 from flint.core.math import Vec2, Vec3
 from flint.procedural.arch_kit import (
     bake_cyber_billboard_512,
@@ -482,13 +482,19 @@ struct UrbanParcel(Copyable, ImplicitlyCopyable, Movable):
 
 struct UrbanBlockOutput(Copyable, Movable):
     """Synthesized street block combining OBB parcels, 4-sided portal-carved CGA facades, interiors,
-    rooftop/street `arch_kit` dressing, and baked windowbox/billboard 512² atlases."""
+    rooftop/street `arch_kit` dressing, and mounted windowbox/billboard `NativeMesh` + `NativeTexture` atlases."""
 
     var parcels: List[UrbanParcel]
     var buildings: List[CgaBuildingWithInterior]
     var combined_mesh: NativeMesh
     var street_props_mesh: NativeMesh
     var rooftop_kits_mesh: NativeMesh
+    var windowbox_facade_mesh: NativeMesh
+    var billboard_sign_mesh: NativeMesh
+    var textures: List[NativeTexture]
+    var windowbox_albedo_tex_idx: Int
+    var windowbox_emissive_tex_idx: Int
+    var billboard_tex_idx: Int
     var windowbox_albedo_512: List[UInt32]
     var windowbox_emissive_512: List[UInt32]
     var billboard_rgba_512: List[UInt32]
@@ -499,9 +505,116 @@ struct UrbanBlockOutput(Copyable, Movable):
         self.combined_mesh = NativeMesh()
         self.street_props_mesh = NativeMesh()
         self.rooftop_kits_mesh = NativeMesh()
+        self.windowbox_facade_mesh = NativeMesh()
+        self.billboard_sign_mesh = NativeMesh()
+        self.textures = List[NativeTexture]()
+        self.windowbox_albedo_tex_idx = -1
+        self.windowbox_emissive_tex_idx = -1
+        self.billboard_tex_idx = -1
         self.windowbox_albedo_512 = List[UInt32]()
         self.windowbox_emissive_512 = List[UInt32]()
         self.billboard_rgba_512 = List[UInt32]()
+
+
+def _make_native_texture_512(pixels: List[UInt32]) -> NativeTexture:
+    var tex = NativeTexture()
+    tex.width = 512
+    tex.height = 512
+    tex.pixels = pixels.copy()
+    tex.mime = "image/raw-argb"
+    return tex^
+
+
+def _append_textured_quad_local(
+    mut mb: MeshBuilder,
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    p3: Vec3,
+    nrm: Vec3,
+    u0: Float32,
+    v0: Float32,
+    u1: Float32,
+    v1: Float32,
+):
+    var i0 = mb.add_vertex(p0, nrm, u0, v1, 0xFFFFFFFF)
+    var i1 = mb.add_vertex(p1, nrm, u1, v1, 0xFFFFFFFF)
+    var i2 = mb.add_vertex(p2, nrm, u1, v0, 0xFFFFFFFF)
+    var i3 = mb.add_vertex(p3, nrm, u0, v0, 0xFFFFFFFF)
+    mb.add_quad(i0, i1, i2, i3)
+
+
+def _build_parcel_windowbox_quads(p: UrbanParcel, story_h: Float32) -> NativeMesh:
+    """Builds UV-mapped interior-windowbox facade panels mounted behind the 4 facade faces of parcel `p`."""
+    var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.22, metallic=0.10)
+    var hw = max(Float32(2.0), p.width_m * Float32(0.46))
+    var hd = max(Float32(2.0), p.depth_m * Float32(0.46))
+    var start_story = 1 if p.stories > 1 else 0
+    var y0 = Float32(start_story) * story_h + Float32(0.35)
+    var y1 = Float32(p.stories) * story_h - Float32(0.25)
+    if y1 <= y0 + Float32(0.5):
+        y0 = Float32(0.35)
+        y1 = Float32(p.stories) * story_h - Float32(0.25)
+    var u_rep_x = max(Float32(1.0), p.width_m / Float32(6.0))
+    var u_rep_z = max(Float32(1.0), p.depth_m / Float32(6.0))
+    var v_rep = max(Float32(1.0), Float32(max(1, p.stories - start_story)) * Float32(0.5))
+    var off_z = p.depth_m * Float32(0.5) + Float32(0.03)
+    var off_x = p.width_m * Float32(0.5) + Float32(0.03)
+
+    # +Z front face
+    _append_textured_quad_local(
+        mb,
+        Vec3(-hw, y0, off_z), Vec3(hw, y0, off_z), Vec3(hw, y1, off_z), Vec3(-hw, y1, off_z),
+        Vec3(0.0, 0.0, 1.0), Float32(0.0), Float32(0.0), u_rep_x, v_rep,
+    )
+    # -Z back face
+    _append_textured_quad_local(
+        mb,
+        Vec3(hw, y0, -off_z), Vec3(-hw, y0, -off_z), Vec3(-hw, y1, -off_z), Vec3(hw, y1, -off_z),
+        Vec3(0.0, 0.0, -1.0), Float32(0.0), Float32(0.0), u_rep_x, v_rep,
+    )
+    # +X right face
+    _append_textured_quad_local(
+        mb,
+        Vec3(off_x, y0, hd), Vec3(off_x, y0, -hd), Vec3(off_x, y1, -hd), Vec3(off_x, y1, hd),
+        Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), u_rep_z, v_rep,
+    )
+    # -X left face
+    _append_textured_quad_local(
+        mb,
+        Vec3(-off_x, y0, -hd), Vec3(-off_x, y0, hd), Vec3(-off_x, y1, hd), Vec3(-off_x, y1, -hd),
+        Vec3(-1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), u_rep_z, v_rep,
+    )
+    var m = mb^.finish()
+    _transform_urban_mesh(m, p.origin, p.yaw_rad)
+    return m^
+
+
+def _build_parcel_billboard_panel(p: UrbanParcel, story_h: Float32) -> NativeMesh:
+    """Mounts a UV-mapped cyber-billboard signboard onto the street-facing `+Z` upper parapet of parcel `p`."""
+    var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.30, metallic=0.25)
+    var bw = min(Float32(5.2), max(Float32(2.4), p.width_m * Float32(0.42)))
+    var bh = min(Float32(2.4), story_h * Float32(0.68))
+    var y0 = Float32(max(1, p.stories - 1)) * story_h + Float32(0.45)
+    var y1 = y0 + bh
+    var z_face = p.depth_m * Float32(0.5) + Float32(0.32)
+    var hbw = bw * Float32(0.5)
+    # Front illuminated billboard face (full [0..1]^2 UV for 512x512 billboard atlas)
+    _append_textured_quad_local(
+        mb,
+        Vec3(-hbw, y0, z_face), Vec3(hbw, y0, z_face), Vec3(hbw, y1, z_face), Vec3(-hbw, y1, z_face),
+        Vec3(0.0, 0.0, 1.0), Float32(0.0), Float32(0.0), Float32(1.0), Float32(1.0),
+    )
+    # Backing bezel & wall brackets
+    mb.add_beveled_box(
+        Vec3(0.0, (y0 + y1) * Float32(0.5), z_face - Float32(0.08)),
+        Vec3(hbw + Float32(0.08), bh * Float32(0.5) + Float32(0.08), Float32(0.06)),
+        bevel=0.015,
+        color=0xFF28303C,
+    )
+    var m = mb^.finish()
+    _transform_urban_mesh(m, p.origin, p.yaw_rad)
+    return m^
 
 
 def _transform_urban_mesh(mut m: NativeMesh, offset: Vec3, yaw_rad: Float32):
@@ -728,6 +841,37 @@ def _build_cga_urban_block_impl(
         out.windowbox_albedo_512 = wb[0].copy()
         out.windowbox_emissive_512 = wb[2].copy()
         out.billboard_rgba_512 = bake_cyber_billboard_512(abs(seed) % 8)
+
+        out.windowbox_albedo_tex_idx = len(out.textures)
+        out.textures.append(_make_native_texture_512(out.windowbox_albedo_512))
+        out.windowbox_emissive_tex_idx = len(out.textures)
+        out.textures.append(_make_native_texture_512(out.windowbox_emissive_512))
+        out.billboard_tex_idx = len(out.textures)
+        out.textures.append(_make_native_texture_512(out.billboard_rgba_512))
+
+        var wb_parts = List[NativeMesh](capacity=len(out.parcels))
+        var bb_parts = List[NativeMesh](capacity=len(out.parcels))
+        for pi in range(len(out.parcels)):
+            var p = out.parcels[pi]
+            wb_parts.append(_build_parcel_windowbox_quads(p, Float32(3.4)))
+            bb_parts.append(_build_parcel_billboard_panel(p, Float32(3.4)))
+        if len(wb_parts) > 0:
+            out.windowbox_facade_mesh = merge(wb_parts)
+            out.windowbox_facade_mesh.name = "urban_windowbox_facades"
+            out.windowbox_facade_mesh.texture = out.windowbox_albedo_tex_idx
+            out.windowbox_facade_mesh.emissive_texture = out.windowbox_emissive_tex_idx
+            out.windowbox_facade_mesh.emissive_color = Vec3(1.0, 0.92, 0.78)
+            out.windowbox_facade_mesh.emissive_strength = Float32(1.4)
+            out.windowbox_facade_mesh.ensure_bounds()
+        if len(bb_parts) > 0:
+            out.billboard_sign_mesh = merge(bb_parts)
+            out.billboard_sign_mesh.name = "urban_billboard_signs"
+            out.billboard_sign_mesh.texture = out.billboard_tex_idx
+            out.billboard_sign_mesh.emissive_texture = out.billboard_tex_idx
+            out.billboard_sign_mesh.emissive_color = Vec3(1.0, 1.0, 1.0)
+            out.billboard_sign_mesh.emissive_strength = Float32(1.8)
+            out.billboard_sign_mesh.ensure_bounds()
+            parts.append(out.billboard_sign_mesh.copy())
 
     out.combined_mesh = merge(parts)
     out.combined_mesh.ensure_bounds()

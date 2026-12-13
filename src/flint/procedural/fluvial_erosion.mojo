@@ -15,6 +15,7 @@ from std.math import floor, max, min, pow, sqrt
 from flint.assets.image import encode_png
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh
+from flint.core.detsort import MinHeap, f32_to_sortable_u32, sortable_u32_to_f32
 from flint.core.math import Vec2, Vec3
 
 
@@ -122,52 +123,6 @@ def _fbm(x: Float32, z: Float32, seed: UInt32) -> Float32:
     return s / norm
 
 
-struct _MinHeap(Copyable, Movable):
-    var keys: List[Float32]
-    var vals: List[Int]
-
-    def __init__(out self, cap: Int = 256):
-        self.keys = List[Float32](capacity=cap)
-        self.vals = List[Int](capacity=cap)
-
-    def push(mut self, k: Float32, v: Int):
-        var i = len(self.keys)
-        self.keys.append(k)
-        self.vals.append(v)
-        while i > 0:
-            var p = (i - 1) // 2
-            if self.keys[p] <= self.keys[i]:
-                break
-            var tk = self.keys[p]; self.keys[p] = self.keys[i]; self.keys[i] = tk
-            var tv = self.vals[p]; self.vals[p] = self.vals[i]; self.vals[i] = tv
-            i = p
-
-    def pop(mut self) -> Tuple[Float32, Int]:
-        var rk = self.keys[0]
-        var rv = self.vals[0]
-        var last = len(self.keys) - 1
-        self.keys[0] = self.keys[last]
-        self.vals[0] = self.vals[last]
-        _ = self.keys.pop()
-        _ = self.vals.pop()
-        var n = len(self.keys)
-        var i = 0
-        while True:
-            var l = i * 2 + 1
-            var r = l + 1
-            var sm = i
-            if l < n and self.keys[l] < self.keys[sm]:
-                sm = l
-            if r < n and self.keys[r] < self.keys[sm]:
-                sm = r
-            if sm == i:
-                break
-            var tk = self.keys[i]; self.keys[i] = self.keys[sm]; self.keys[sm] = tk
-            var tv = self.vals[i]; self.vals[i] = self.vals[sm]; self.vals[sm] = tv
-            i = sm
-        return (rk, rv)
-
-
 def _priority_flood_receivers(
     heights: List[Float32],
     gn: Int,
@@ -177,7 +132,7 @@ def _priority_flood_receivers(
     var receiver = List[Int](length=n2, fill=-1)
     var visited = List[Bool](length=n2, fill=False)
     var topo = List[Int](capacity=n2)
-    var heap = _MinHeap(n2)
+    var heap = MinHeap[UInt32, Int](n2)
 
     for z in range(gn):
         for x in range(gn):
@@ -185,11 +140,12 @@ def _priority_flood_receivers(
                 var idx = z * gn + x
                 visited[idx] = True
                 receiver[idx] = idx
-                heap.push(heights[idx], idx)
+                heap.push(f32_to_sortable_u32(heights[idx]), idx)
 
-    while len(heap.keys) > 0:
+    while len(heap) > 0:
         var top = heap.pop()
-        var cur = top[1]
+        var top_h = sortable_u32_to_f32(top.key)
+        var cur = top.value
         topo.append(cur)
         var cx = cur % gn
         var cz = cur // gn
@@ -206,7 +162,7 @@ def _priority_flood_receivers(
                     continue
                 visited[nidx] = True
                 receiver[nidx] = cur
-                heap.push(max(heights[nidx], top[0] + Float32(1e-4)), nidx)
+                heap.push(f32_to_sortable_u32(max(heights[nidx], top_h + Float32(1e-4))), nidx)
 
     return (receiver^, topo^)
 
@@ -404,7 +360,7 @@ def _priority_flood_receivers_rect(
     var receiver = List[Int](length=n2, fill=-1)
     var visited = List[Bool](length=n2, fill=False)
     var topo = List[Int](capacity=n2)
-    var heap = _MinHeap(n2)
+    var heap = MinHeap[UInt32, Int](n2)
 
     for z in range(nz):
         for x in range(nx):
@@ -412,11 +368,12 @@ def _priority_flood_receivers_rect(
                 var idx = z * nx + x
                 visited[idx] = True
                 receiver[idx] = idx
-                heap.push(heights[idx], idx)
+                heap.push(f32_to_sortable_u32(heights[idx]), idx)
 
-    while len(heap.keys) > 0:
+    while len(heap) > 0:
         var top = heap.pop()
-        var cur = top[1]
+        var top_h = sortable_u32_to_f32(top.key)
+        var cur = top.value
         topo.append(cur)
         var cx = cur % nx
         var cz = cur // nx
@@ -433,7 +390,7 @@ def _priority_flood_receivers_rect(
                     continue
                 visited[nidx] = True
                 receiver[nidx] = cur
-                heap.push(max(heights[nidx], top[0] + Float32(1e-4)), nidx)
+                heap.push(f32_to_sortable_u32(max(heights[nidx], top_h + Float32(1e-4))), nidx)
 
     return (receiver^, topo^)
 
