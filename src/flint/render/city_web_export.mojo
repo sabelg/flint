@@ -92,7 +92,7 @@ def _format_3dtiles_meta_script(tiles_meta_json: String) -> String:
         + "if(Array.isArray(m.features)&&m.features.length>0){feats=m.features;}"
         + "else if(Array.isArray(m.tiles)){m.tiles.forEach((t,ti)=>{if(t&&Array.isArray(t.features)){t.features.forEach((f,fi)=>feats.push(Object.assign({_tileIndex:ti,_localBatchId:fi},f)));}});}"
         + "if(cnt)cnt.textContent=(m.schema_class||'3dtiles')+' ('+feats.length+')';"
-        + "function show(idx,srcLabel){if(!pre)return;if(feats.length===0){pre.textContent=srcLabel?JSON.stringify({selected:srcLabel},null,2):'{}';return;}const k=Math.max(0,Math.min(feats.length-1,(idx|0)%feats.length));if(fidEl)fidEl.value=String(k);const payload=srcLabel?Object.assign({_picked:srcLabel,_batchId:k},feats[k]):feats[k];pre.textContent=JSON.stringify(payload,null,2);}"
+        + "function show(idx,srcLabel){if(!pre)return;if(feats.length===0){pre.textContent=srcLabel?JSON.stringify({selected:srcLabel},null,2):'{}';return;}const k=Math.max(0,Math.min(feats.length-1,(idx|0)));if(fidEl)fidEl.value=String(k);const payload=srcLabel?Object.assign({_picked:srcLabel,_batchId:k},feats[k]):feats[k];pre.textContent=JSON.stringify(payload,null,2);}"
         + "window.flintShow3dTilesFeature=show;"
         + "if(fidEl){fidEl.max=String(Math.max(0,feats.length-1));fidEl.oninput=()=>show(parseInt(fidEl.value,10)||0,'inspector');}show(0,'');})();\n"
     )
@@ -1055,19 +1055,20 @@ const PLATEAU_VS=`#version 300 es
 layout(location=0) in vec3 aPos;
 layout(location=1) in vec3 aNrm;
 layout(location=2) in vec2 aUv;
+layout(location=3) in float aBatchId;
 uniform mat4 uVP;
-out vec3 vPos,vNrm; out vec2 vUv;
+out vec3 vPos,vNrm; out vec2 vUv; flat out float vBatchId;
 void main(){
-  vPos=aPos; vNrm=aNrm; vUv=aUv;
+  vPos=aPos; vNrm=aNrm; vUv=aUv; vBatchId=aBatchId;
   gl_Position=uVP*vec4(aPos,1.0);
 }`;
 const PLATEAU_FS=`#version 300 es
 precision highp float;
-in vec3 vPos,vNrm; in vec2 vUv;
+in vec3 vPos,vNrm; in vec2 vUv; flat in float vBatchId;
 out vec4 fragColor;
 uniform sampler2D uAlbedoTex,uSkyTex;
 uniform vec3 uEye,uBaseColor;
-uniform float uTime,uMood,uClipSign,uHasTex,uHasSky,uHighlight;
+uniform float uTime,uMood,uClipSign,uHasTex,uHasSky,uHighlight,uUseBatchId,uBatchBase,uSelectedBatchId;
 const float PI=3.14159265;
 float hash21(vec2 p){p=fract(p*vec2(127.1,311.7));p+=dot(p,p+34.5);return fract(p.x*p.y);}
 vec3 sampleSkyDir(vec3 rd){
@@ -1150,7 +1151,8 @@ void main(){
   float dist=length(uEye-vPos);
   float haze=clamp((dist-900.0)/2800.0,0.0,0.34);
   vec3 hazeCol=mix(vec3(0.14,0.16,0.26),vec3(0.05,0.07,0.14),uMood);
-  if(uHighlight>0.5){
+  float featHit=(uUseBatchId>0.5 && uSelectedBatchId>=0.0)?(abs(floor(vBatchId+0.5)+uBatchBase-uSelectedBatchId)<0.25?1.0:0.0):uHighlight;
+  if(featHit>0.5){
     float pulse=0.72+0.28*sin(uTime*4.5);
     col=mix(col,vec3(0.32,0.88,1.35)*(0.55+0.65*fres)*pulse,0.52)+vec3(0.18,0.52,0.82)*fres*pulse;
   }
@@ -1160,13 +1162,28 @@ void main(){
 
 const PICK_VS=`#version 300 es
 layout(location=0) in vec3 aPos;
+layout(location=3) in float aBatchId;
 uniform mat4 uVP;
-void main(){gl_Position=uVP*vec4(aPos,1.0);}`;
+uniform float uBatchBase;
+flat out uint vPickId;
+void main(){
+  gl_Position=uVP*vec4(aPos,1.0);
+  vPickId=uint(max(0.0,floor(aBatchId+0.5)+uBatchBase))+1u;
+}`;
 const PICK_FS=`#version 300 es
 precision highp float;
 uniform vec3 uIdColor;
+uniform float uUseBatchId;
+flat in uint vPickId;
 out vec4 fragColor;
-void main(){fragColor=vec4(uIdColor,1.0);}`;
+void main(){
+  if(uUseBatchId>0.5){
+    uint id=vPickId;
+    fragColor=vec4(float(id&255u)/255.0,float((id>>8u)&255u)/255.0,float((id>>16u)&255u)/255.0,1.0);
+  }else{
+    fragColor=vec4(uIdColor,1.0);
+  }
+}`;
 
 // 3. Hero Waterfront Elements Shader (Delicate Cosmo Clock 21, Excursion Yachts, Beacons, Pier Lights)
 const HERO_VS=`#version 300 es
@@ -1460,7 +1477,8 @@ fetch(MANIFEST_URL).then(r=>r.json()).then(async m=>{
   let idx=0;
   async function worker(){
     while(idx<m.chunks.length){
-      const c=m.chunks[idx++];
+      const cIdx=idx++;
+      const c=m.chunks[cIdx];
       try{
         const [ab, tex]=await Promise.all([
           fetch(baseDir+c.bin).then(r=>r.arrayBuffer()),
@@ -1468,17 +1486,49 @@ fetch(MANIFEST_URL).then(r=>r.json()).then(async m=>{
         ]);
         const hdr=new Uint32Array(ab,0,2);
         const nv=hdr[0], ni=hdr[1];
-        const vView=new Float32Array(ab,8,nv*8);
-        const iView=new Uint32Array(ab,8+nv*32,ni);
+        const hasInterleavedBatch=ab.byteLength>=(8+nv*36+ni*4);
+        const hasTrailingBatch=(!hasInterleavedBatch)&&ab.byteLength>=(8+nv*32+ni*4+nv*4);
+        const strideFloats=hasInterleavedBatch?9:8;
+        const strideBytes=strideFloats*4;
+        const vView=new Float32Array(ab,8,nv*strideFloats);
+        const iView=new Uint32Array(ab,8+nv*strideBytes,ni);
         const vao=gl.createVertexArray();gl.bindVertexArray(vao);
         const vbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,vbo);
         gl.bufferData(gl.ARRAY_BUFFER,vView,gl.STATIC_DRAW);
-        gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,32,0);
-        gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,32,12);
-        gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,32,24);
+        gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,3,gl.FLOAT,false,strideBytes,0);
+        gl.enableVertexAttribArray(1);gl.vertexAttribPointer(1,3,gl.FLOAT,false,strideBytes,12);
+        gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,strideBytes,24);
+        let hasBatchId=false, batchBase=(typeof c.batchBase==='number'?c.batchBase:0);
+        if(hasInterleavedBatch){
+          gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,1,gl.FLOAT,false,strideBytes,32);
+          hasBatchId=true;
+        }else{
+          let bArr=null;
+          if(hasTrailingBatch){
+            bArr=new Float32Array(ab,8+nv*32+ni*4,nv);
+          }else if(Array.isArray(c.batchIds)&&c.batchIds.length>=nv){
+            bArr=Float32Array.from(c.batchIds.slice(0,nv));
+          }else if(window.FLINT_3DTILES_METADATA){
+            const md=window.FLINT_3DTILES_METADATA;
+            if(Array.isArray(md.tiles)&&md.tiles[cIdx]&&Array.isArray(md.tiles[cIdx].vertex_batch_ids)&&md.tiles[cIdx].vertex_batch_ids.length>=nv){
+              bArr=Float32Array.from(md.tiles[cIdx].vertex_batch_ids.slice(0,nv));
+              if(typeof c.batchBase!=='number'){let acc=0;for(let ti=0;ti<cIdx;ti++){acc+=(md.tiles[ti]&&md.tiles[ti].feature_count)|0;}batchBase=acc;}
+            }else if(Array.isArray(md.vertex_batch_ids)&&md.vertex_batch_ids.length>=nv&&cIdx===0){
+              bArr=Float32Array.from(md.vertex_batch_ids.slice(0,nv));
+            }
+          }
+          if(bArr){
+            const bbo=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,bbo);
+            gl.bufferData(gl.ARRAY_BUFFER,bArr,gl.STATIC_DRAW);
+            gl.enableVertexAttribArray(3);gl.vertexAttribPointer(3,1,gl.FLOAT,false,4,0);
+            hasBatchId=true;
+          }else{
+            gl.disableVertexAttribArray(3);gl.vertexAttrib1f(3,0.0);
+          }
+        }
         const ibo=gl.createBuffer();gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,ibo);
         gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,iView,gl.STATIC_DRAW);
-        plateauChunks.push({vao,ni,tex:tex||dummyTex,hasTex:!!(tex&&tex!==dummyTex),bcf:c.bcf||[0.72,0.75,0.80]});
+        plateauChunks.push({vao,ni,tex:tex||dummyTex,hasTex:!!(tex&&tex!==dummyTex),bcf:c.bcf||[0.72,0.75,0.80],hasBatchId,batchBase});
         loadedTris+=(ni/3)|0;
       }catch(_e){}
       loadedChunks++;
@@ -1507,11 +1557,15 @@ const uPlat={
   baseColor:gl.getUniformLocation(plateauProg,'uBaseColor'),time:gl.getUniformLocation(plateauProg,'uTime'),
   mood:gl.getUniformLocation(plateauProg,'uMood'),clipSign:gl.getUniformLocation(plateauProg,'uClipSign'),
   hasTex:gl.getUniformLocation(plateauProg,'uHasTex'),hasSky:gl.getUniformLocation(plateauProg,'uHasSky'),
-  highlight:gl.getUniformLocation(plateauProg,'uHighlight')
+  highlight:gl.getUniformLocation(plateauProg,'uHighlight'),useBatchId:gl.getUniformLocation(plateauProg,'uUseBatchId'),
+  batchBase:gl.getUniformLocation(plateauProg,'uBatchBase'),selectedBatchId:gl.getUniformLocation(plateauProg,'uSelectedBatchId')
 };
 const pickProg=mkProg(PICK_VS,PICK_FS);
-const uPick={vp:gl.getUniformLocation(pickProg,'uVP'),idColor:gl.getUniformLocation(pickProg,'uIdColor')};
-let pickFbo=null,lastPlatCam=null,selectedChunk=-1,pDownX=0,pDownY=0;
+const uPick={
+  vp:gl.getUniformLocation(pickProg,'uVP'),idColor:gl.getUniformLocation(pickProg,'uIdColor'),
+  useBatchId:gl.getUniformLocation(pickProg,'uUseBatchId'),batchBase:gl.getUniformLocation(pickProg,'uBatchBase')
+};
+let pickFbo=null,lastPlatCam=null,selectedChunk=-1,selectedBatchId=-1,pDownX=0,pDownY=0;
 function ensurePickFbo(w,h){
   const pw=Math.max(64,Math.min(512,Math.floor(w*0.25))),ph=Math.max(64,Math.min(512,Math.floor(h*0.25)));
   if(pickFbo&&pickFbo.w===pw&&pickFbo.h===ph)return pickFbo;
@@ -1533,22 +1587,29 @@ function pickPlateauAtClient(cx,cy){
   gl.clearColor(0,0,0,1);gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
   gl.enable(gl.DEPTH_TEST);gl.depthFunc(gl.LESS);
   gl.useProgram(pickProg);gl.uniformMatrix4fv(uPick.vp,false,lastPlatCam.vp);
+  let anyBatchId=false;
   for(let i=0;i<plateauChunks.length;i++){
+    const c=plateauChunks[i];
     const id=i+1;
+    if(c.hasBatchId)anyBatchId=true;
+    gl.uniform1f(uPick.useBatchId,c.hasBatchId?1.0:0.0);
+    gl.uniform1f(uPick.batchBase,c.batchBase||0.0);
     gl.uniform3f(uPick.idColor,(id&255)/255.0,((id>>8)&255)/255.0,((id>>16)&255)/255.0);
-    gl.bindVertexArray(plateauChunks[i].vao);
-    gl.drawElements(gl.TRIANGLES,plateauChunks[i].ni,gl.UNSIGNED_INT,0);
+    gl.bindVertexArray(c.vao);
+    gl.drawElements(gl.TRIANGLES,c.ni,gl.UNSIGNED_INT,0);
   }
   const px=Math.max(0,Math.min(pf.w-1,Math.floor(((cx-r.left)/r.width)*pf.w)));
   const py=Math.max(0,Math.min(pf.h-1,Math.floor((1.0-((cy-r.top)/r.height))*pf.h)));
   const pix=new Uint8Array(4);gl.readPixels(px,py,1,1,gl.RGBA,gl.UNSIGNED_BYTE,pix);
   gl.bindFramebuffer(gl.FRAMEBUFFER,null);
   const rawId=pix[0]+(pix[1]<<8)+(pix[2]<<16);
-  selectedChunk=rawId>0?(rawId-1):-1;
-  if(selectedChunk>=0&&window.flintShow3dTilesFeature){
-    window.flintShow3dTilesFeature(selectedChunk,'plateau_chunk_'+selectedChunk);
+  const picked=rawId>0?(rawId-1):-1;
+  if(anyBatchId){selectedBatchId=picked;selectedChunk=-1;}
+  else{selectedChunk=picked;selectedBatchId=-1;}
+  if(picked>=0&&window.flintShow3dTilesFeature){
+    window.flintShow3dTilesFeature(picked,anyBatchId?('batch_'+picked):('plateau_chunk_'+picked));
   }
-  return selectedChunk;
+  return picked;
 }
 window.flintPickFeatureAt=pickPlateauAtClient;
 const uHero={
@@ -1728,6 +1789,9 @@ function drawScene(cam,aspect,t,isRefl){
     gl.bindTexture(gl.TEXTURE_2D,c.tex);
     gl.uniform1f(uPlat.hasTex,c.hasTex?1.0:0.0);
     gl.uniform1f(uPlat.highlight,i===selectedChunk?1.0:0.0);
+    gl.uniform1f(uPlat.useBatchId,c.hasBatchId?1.0:0.0);
+    gl.uniform1f(uPlat.batchBase,c.batchBase||0.0);
+    gl.uniform1f(uPlat.selectedBatchId,selectedBatchId);
     gl.uniform3fv(uPlat.baseColor,c.bcf);
     gl.drawElements(gl.TRIANGLES,c.ni,gl.UNSIGNED_INT,0);
   }
@@ -2013,6 +2077,13 @@ def export_3dtiles_metadata_json(meta: TileBatchMetadata) -> String:
     var out = String('{"schema_class":') + json_quote(meta.schema_class)
     out += ',"feature_count":' + String(meta.feature_count)
     out += ',"vertex_batch_id_count":' + String(len(meta.vertex_batch_ids))
+    if len(meta.vertex_batch_ids) > 0:
+        out += ',"vertex_batch_ids":['
+        for vi in range(len(meta.vertex_batch_ids)):
+            if vi > 0:
+                out += ","
+            out += String(meta.vertex_batch_ids[vi])
+        out += "]"
     out += ',"features":['
     for fid in range(meta.feature_count):
         if fid > 0:

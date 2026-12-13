@@ -586,8 +586,10 @@ def _segment_has_los(
     ignore_idx_a: Int,
     ignore_idx_b: Int,
     surface_mesh_ptr: Int = 0,
+    physics_ptr: Int = 0,
 ) -> Bool:
-    """True when the straight line segment `p0 -> p1` does not intersect any other proxy AABB or 3D surface mesh."""
+    """True when the straight line segment `p0 -> p1` does not intersect any other proxy AABB,
+    `PhysicsWorld` BVH8/heightfield collider (preferred O(log T) path when provided), or fallback 3D surface mesh."""
     var d = p1 - p0
     var dist = d.length()
     if dist <= Float32(1.0e-4):
@@ -601,7 +603,29 @@ def _segment_has_los(
         var t = _ray_aabb_t(p0, dir, ab[0], ab[1], eps_t)
         if t > Float32(0.02) and t < eps_t:
             return False
-    if surface_mesh_ptr != 0:
+    var used_phys_bvh = False
+    if physics_ptr != 0:
+        ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
+        var ignore_body_a = (
+            proxies[ignore_idx_a].physics_body_id
+            if (ignore_idx_a >= 0 and ignore_idx_a < len(proxies))
+            else -1
+        )
+        var ignore_body_b = (
+            proxies[ignore_idx_b].physics_body_id
+            if (ignore_idx_b >= 0 and ignore_idx_b < len(proxies))
+            else -1
+        )
+        var hit = phys.raycast(p0, dir, eps_t, ignore_body_id=ignore_body_a)
+        if (
+            hit.hit
+            and hit.distance > Float32(0.02)
+            and hit.distance < eps_t
+            and (ignore_body_b < 0 or hit.body_id != ignore_body_b)
+        ):
+            return False
+        used_phys_bvh = len(phys.meshes) > 0 or len(phys.heightfields) > 0
+    if (not used_phys_bvh) and surface_mesh_ptr != 0:
         ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
         if _segment_hits_surface_mesh(surf_mesh, p0, dir, dist):
             return False
@@ -643,19 +667,30 @@ def _drop_surface_y(
     var best_n = Vec3(0.0, 1.0, 0.0)
     var max_dist = max_drop_m + Float32(0.05)
 
-    # Check PhysicsWorld raycast if available
+    # Check PhysicsWorld BVH8/heightfield raycast first (O(log T)) when available
+    var used_phys_bvh = False
     if physics_ptr != 0:
         ref phys = Pointer[PhysicsWorld, ImmutAnyOrigin](unsafe_from_address=physics_ptr)[unsafe_offset=0]
         var hit = phys.raycast(
             origin, Vec3(0.0, -1.0, 0.0), max_dist, ignore_body_id=proxies[self_idx].physics_body_id
         )
+        if not hit.hit:
+            # Also handle initial proxy buried slightly below sloped BVH8 terrain/brush surface
+            var hi_origin = Vec3(origin.x, origin.y + max_drop_m, origin.z)
+            hit = phys.raycast(
+                hi_origin,
+                Vec3(0.0, -1.0, 0.0),
+                max_drop_m * Float32(2.0) + Float32(0.05),
+                ignore_body_id=proxies[self_idx].physics_body_id,
+            )
         if hit.hit and hit.point.y >= bottom_y - max_drop_m - Float32(1.0e-3):
             best_hit = True
             best_y = hit.point.y
             best_n = hit.normal
+        used_phys_bvh = len(phys.meshes) > 0 or len(phys.heightfields) > 0
 
-    # Check true 3D upstream terrain/brush surface mesh if provided
-    if surface_mesh_ptr != 0:
+    # Fallback: check raw 3D upstream surface mesh only when PhysicsWorld BVH8/heightfield is absent
+    if (not used_phys_bvh) and surface_mesh_ptr != 0:
         ref surf_mesh = Pointer[NativeMesh, ImmutAnyOrigin](unsafe_from_address=surface_mesh_ptr)[unsafe_offset=0]
         var mhit = _sample_surface_mesh_down(surf_mesh, origin.x, origin.z, origin.y, bottom_y - max_drop_m)
         if not mhit[0]:
@@ -1165,7 +1200,7 @@ def solve_layout(
                     var si = subs[k]
                     if si == ti:
                         continue
-                    var cur_vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si, surface_mesh_ptr)
+                    var cur_vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si, surface_mesh_ptr, physics_ptr)
                     if cur_vis == c.want_visible:
                         continue
                     # Deterministic EQS ring search for nearest XZ offset satisfying LOS
@@ -1177,7 +1212,7 @@ def solve_layout(
                         for step_i in range(12):
                             var ang = (Float32(step_i) / Float32(12.0)) * Float32(2.0) * PI
                             var cand = Vec3(base_p.x + det_cos(ang) * rad, base_p.y, base_p.z + det_sin(ang) * rad)
-                            if _segment_has_los(from_p, cand, proxies, ti, si, surface_mesh_ptr) == c.want_visible:
+                            if _segment_has_los(from_p, cand, proxies, ti, si, surface_mesh_ptr, physics_ptr) == c.want_visible:
                                 found_p = cand
                                 found = True
                                 break
@@ -1421,7 +1456,7 @@ def solve_layout(
                 from_p = proxies[ti].position
             for k in range(len(subs)):
                 var si = subs[k]
-                var vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si, surface_mesh_ptr)
+                var vis = _segment_has_los(from_p, proxies[si].position, proxies, ti, si, surface_mesh_ptr, physics_ptr)
                 var sat = vis == c.want_visible
                 var sc = Float32(1.0) if sat else Float32(0.0)
                 var msg = String("ok") if sat else ("los_visible=" + ("true" if vis else "false"))

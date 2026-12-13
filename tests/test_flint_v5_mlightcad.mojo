@@ -32,6 +32,8 @@ from flint.procedural.brep import (
 from flint.procedural.brep_assembly import BRepAssembly
 from flint.procedural.brep_query import brep_measure, brep_validate
 from flint.procedural.cad_kit import CadPart, cad_kit_to_dxf_ortho, extract_hard_edges
+from flint.procedural.model_assembly import ModelPartCache, evaluate_assembly_cached
+from flint.procedural.model_recipe import parse_model_recipe
 from flint.procedural.dxf import (
     DXF_ELLIPSE,
     DXF_TEXT,
@@ -282,6 +284,92 @@ def test_analytic_brep_cone_csg_and_instanced_step_roundtrip() raises:
     assert_true(legacy_imp.ok and len(legacy_imp.solids) == 2 and legacy_imp.assembly_occurrences == 2)
 
 
+def test_v12f_step_scale_mirror_grid_hlr_text_rot_and_part_cache() raises:
+    # 1. #073 Shared STEP emitter honoring BRepInstance.mirrored & scaled AnalyticSurface/EdgeCurve
+    var cyl = brep_cylinder_analytic(0.05, 0.10, 16, Vec3d(0.0, 0.0, 0.0), "ScaleCyl")
+    var asm = BRepAssembly("ScaleMirrorAsm")
+    var sidx = asm.add_solid(cyl^)
+    _ = asm.place_instance("scaled_2x", sidx, Vec3(0.20, 0.0, 0.0), Quat.identity(), Vec3(2.0, 2.0, 2.0))
+    _ = asm.place_instance("mirrored_x", sidx, Vec3(0.40, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0))
+    assert_true(asm.mirror_instance("mirrored_x", Vec3(0.0, 0.0, 0.0), Vec3(1.0, 0.0, 0.0)))
+    var step_sm = export_brep_assembly_tree_step(asm, "ScaleMirrorAsm", StepExportConfig())
+    # 2x scaled 0.05m radius -> 100.000000 mm in CYLINDRICAL_SURFACE and CIRCLE
+    assert_true(_contains(step_sm, "CYLINDRICAL_SURFACE('',#"), "Scaled cylinder must emit analytic CYLINDRICAL_SURFACE")
+    assert_true(_contains(step_sm, ",100.000000);"), "2x scaled cylinder/circle radius must export as 100.000000 mm")
+    # Mirrored instance translated to +0.40m then mirrored across X=0 must land at -400.000000 mm
+    assert_true(_contains(step_sm, "-400.") or _contains(step_sm, "-350.") or _contains(step_sm, "-450."), "Mirrored instance must reflect coordinates across X=0 plane")
+
+    # 2. #074 Pure DXF_TEXT.rotation_deg revision diff (same text, pos, height; rotation changed only!)
+    var rot_a = DxfDocument("rot_only_a", "mm")
+    rot_a.add_text(12.0, 24.0, "NOTE-1", 3.5, "ANNOT")
+    rot_a.entities[0].rotation_deg = Float32(15.0)
+    var rot_b = rot_a.copy()
+    rot_b.entities[0].rotation_deg = Float32(60.0)
+    var diff_rot = diff_dxf_documents(rot_a, rot_b)
+    assert_equal(diff_rot.unchanged_count, 0)
+    assert_equal(diff_rot.modified_count, 1)
+    # 0 deg vs 360 deg must compare equal
+    var rot_c = rot_a.copy()
+    rot_c.entities[0].rotation_deg = Float32(375.0)
+    var diff_wrap = diff_dxf_documents(rot_a, rot_c)
+    assert_equal(diff_wrap.unchanged_count, 1)
+    assert_equal(diff_wrap.modified_count, 0)
+
+    # 2b. #074 Uniform-grid HLR correctness on overlapping front/back 3D boxes
+    var front_mesh = brep_to_mesh(brep_box(Float32(0.8), Float32(0.8), Float32(0.1), Vec3(0.0, 0.0, 0.5), "Front"))
+    var back_mesh = brep_to_mesh(brep_box(Float32(0.4), Float32(0.4), Float32(0.1), Vec3(0.0, 0.0, -0.5), "Back"))
+    var hlr_parts = List[CadPart]()
+    var pf = CadPart("front", "Front")
+    pf.mesh = front_mesh.copy()
+    pf.edges = extract_hard_edges(front_mesh)
+    hlr_parts.append(pf^)
+    var pb = CadPart("back", "Back")
+    pb.mesh = back_mesh.copy()
+    pb.edges = extract_hard_edges(back_mesh)
+    hlr_parts.append(pb^)
+    var ortho_doc = cad_kit_to_dxf_ortho(hlr_parts, Vec3(0.0, 0.0, 1.0))
+    var n_outline = 0
+    var n_hidden = 0
+    for i in range(len(ortho_doc.entities)):
+        if ortho_doc.entities[i].layer == "OUTLINE":
+            n_outline += 1
+        elif ortho_doc.entities[i].layer == "HIDDEN":
+            n_hidden += 1
+    assert_true(n_outline > 0 and n_hidden > 0, "Uniform-grid HLR must emit both OUTLINE and HIDDEN lines")
+
+    # 3. #076 ModelPartCache must include sorted `params` so parameter edits never return stale cached meshes
+    var rec = parse_model_recipe("param B = 2.0\nparam A = 1.0\nbox A B 1.0")
+    assert_equal(rec.params_cache_key(), "A=1.0;B=2.0")
+    var cache = ModelPartCache()
+    var src1 = "assembly 1\nparam W = 1.0\npart body\n  box W 1.0 1.0\nend\nplace b body\n"
+    var src2 = "assembly 1\nparam W = 2.5\npart body\n  box W 1.0 1.0\nend\nplace b body\n"
+    var res1 = evaluate_assembly_cached(src1, 10, 16, cache, True)
+    assert_equal(res1.cache_hits, 0)
+    var mn1 = Float32(1e30)
+    var mx1 = Float32(-1e30)
+    for vi in range(res1.model.meshes[0].vertex_count()):
+        var vx = res1.model.meshes[0].positions[vi * 3]
+        if vx < mn1:
+            mn1 = vx
+        if vx > mx1:
+            mx1 = vx
+    var w1 = mx1 - mn1
+    var res2 = evaluate_assembly_cached(src2, 10, 16, cache, True)
+    assert_equal(res2.cache_hits, 0)
+    var mn2 = Float32(1e30)
+    var mx2 = Float32(-1e30)
+    for vi in range(res2.model.meshes[0].vertex_count()):
+        var vx = res2.model.meshes[0].positions[vi * 3]
+        if vx < mn2:
+            mn2 = vx
+        if vx > mx2:
+            mx2 = vx
+    var w2 = mx2 - mn2
+    assert_true(w2 > w1 + Float32(1.0), "Edited param W=2.5 must rebuild wider mesh, not return stale W=1.0 cache")
+    var res2_hit = evaluate_assembly_cached(src2, 10, 16, cache, True)
+    assert_equal(res2_hit.cache_hits, 1)
+
+
 def main() raises:
     test_dxf_ascii_roundtrip()
     print("[PASS] test_dxf_ascii_roundtrip")
@@ -295,4 +383,6 @@ def main() raises:
     print("[PASS] test_dxf_hlr_ellipse_and_rotated_text")
     test_analytic_brep_cone_csg_and_instanced_step_roundtrip()
     print("[PASS] test_analytic_brep_cone_csg_and_instanced_step_roundtrip")
-    print("ALL MLIGHTCAD TESTS PASSED (6/6)")
+    test_v12f_step_scale_mirror_grid_hlr_text_rot_and_part_cache()
+    print("[PASS] test_v12f_step_scale_mirror_grid_hlr_text_rot_and_part_cache")
+    print("ALL MLIGHTCAD TESTS PASSED (7/7)")

@@ -83,7 +83,7 @@ from flint.render.aaa_foliage_field import (
 )
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
-from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MaterialAsset
+from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_FLAG_EMISSIVE_BLOOM, MaterialAsset
 from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_transform
 from flint.assets.model import NativeMesh
 from flint.sketch.camera import StageCamera
@@ -135,7 +135,12 @@ from flint.procedural.grammar_wfc import (
     build_wfc_settlement_mesh_on_terrain,
 )
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
-from flint.procedural.terrain_graph import PagedTerrainAtlas, PagedTerrainStreamer, TerrainField
+from flint.procedural.terrain_graph import (
+    PagedTerrainAtlas,
+    PagedTerrainStreamer,
+    TerrainField,
+    build_cdlod_geomorph_surface_shader,
+)
 from flint.procedural.textures import TexCanvas
 from flint.procedural.weathering import WeatheringAnalysis, WeatheringConfig, analyze_mesh_weathering
 from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
@@ -481,6 +486,19 @@ def _sketch_material_asset(mat: StageMaterial, mut ren: ScalableRenderer) -> Tup
         )
         if s_orm >= 0:
             eff_asset.set_orm_slot(s_orm)
+        else:
+            upload_failed = True
+    if (
+        mat.pending_emissive_w > 0
+        and mat.pending_emissive_h > 0
+        and len(mat.pending_emissive_px) >= mat.pending_emissive_w * mat.pending_emissive_h
+    ):
+        var s_emi = ren.upload_procedural_texture(
+            mat.pending_emissive_px, mat.pending_emissive_w, mat.pending_emissive_h, 0, srgb=True, generate_mips=True
+        )
+        if s_emi >= 0:
+            eff_asset.set_emissive_slot(s_emi)
+            eff_asset.flags |= MAT_FLAG_EMISSIVE_BLOOM
         else:
             upload_failed = True
     var ext_slots = upload_extended_pbr_maps(mat, ren)
@@ -833,6 +851,8 @@ struct _ResidentTerrainTile(Copyable, ImplicitlyCopyable, Movable):
     var lod_level: Int
     var morph_factor: Float32
     var mesh_id: Int
+    var mat_id: Int
+    var shader_id: Int
     var entity: Entity
     var phys_body_slot: Int
     var has_collider: Bool
@@ -841,6 +861,12 @@ struct _ResidentTerrainTile(Copyable, ImplicitlyCopyable, Movable):
 struct _PagedTerrainStreamEntry(Movable):
     var handle: Int
     var mat_id: Int
+    var base_asset: MaterialAsset
+    var cdlod_spv: List[UInt32]
+    var cdlod_spv_rt: List[UInt32]
+    var cdlod_glsl: String
+    var cdlod_wgsl: String
+    var gpu_morph_uniform_pushes: Int
     var skirt_depth: Float32
     var atlas: PagedTerrainAtlas
     var streamer: PagedTerrainStreamer
@@ -854,9 +880,17 @@ struct _PagedTerrainStreamEntry(Movable):
         var atlas: PagedTerrainAtlas,
         var streamer: PagedTerrainStreamer,
         skirt_depth: Float32 = Float32(3.0),
+        base_asset: MaterialAsset = MaterialAsset(base_color=Vec3(0.45, 0.42, 0.36), roughness=0.86, metallic=0.0),
     ):
         self.handle = handle
         self.mat_id = mat_id
+        self.base_asset = base_asset.copy()
+        var cdlod_shader = build_cdlod_geomorph_surface_shader()
+        self.cdlod_spv = cdlod_shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
+        self.cdlod_spv_rt = cdlod_shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        self.cdlod_glsl = cdlod_shader.compile_glsl_es300(include_version_header=False)
+        self.cdlod_wgsl = cdlod_shader.compile_wgsl()
+        self.gpu_morph_uniform_pushes = 0
         self.skirt_depth = skirt_depth
         self.atlas = atlas^
         self.streamer = streamer^
@@ -1031,6 +1065,7 @@ struct StageStateResource(Resource, Movable):
     var virtual_meshes: List[_VirtualMeshStreamEntry]
     var paged_terrains: List[_PagedTerrainStreamEntry]
     var ecology_streams: List[_EcologyStreamEntry]
+    var direct_impostor_draws: List[_EcologyImpostorDraw]
     var extended_pbr_slots: Dict[Int, Tuple[Int, Int, Int, Int]]
     var next_stream_handle: Int
     var last_stream_cam_pos: Vec3
@@ -1116,6 +1151,7 @@ struct StageStateResource(Resource, Movable):
         self.virtual_meshes = List[_VirtualMeshStreamEntry]()
         self.paged_terrains = List[_PagedTerrainStreamEntry]()
         self.ecology_streams = List[_EcologyStreamEntry]()
+        self.direct_impostor_draws = List[_EcologyImpostorDraw]()
         self.extended_pbr_slots = Dict[Int, Tuple[Int, Int, Int, Int]]()
         self.next_stream_handle = 1
         self.last_stream_cam_pos = Vec3()
@@ -2664,27 +2700,64 @@ def _update_paged_terrain_stream(
         if found_idx < 0:
             if se.mesh.vertex_count() < 3 or se.mesh.triangle_count() <= 0:
                 continue
-            var mid = renderer.register_mesh(se.mesh.copy(), max(0, pt.mat_id), build_lods=False)
+            var tile_mat_id = max(0, pt.mat_id)
+            var tile_shader_id = -1
+            if len(pt.cdlod_spv) > 0:
+                var tile_sh_name = (
+                    "cdlod_gpu_"
+                    + String(pt.handle)
+                    + "_"
+                    + String(se.tile_x)
+                    + "_"
+                    + String(se.tile_z)
+                    + "_s"
+                    + String(se.span_tiles)
+                )
+                var reg = renderer.register_surface_shader_material_spirv(
+                    tile_sh_name,
+                    pt.cdlod_spv,
+                    pt.cdlod_spv_rt,
+                    pt.base_asset,
+                    se.morph_params,
+                    pt.cdlod_glsl,
+                    pt.cdlod_wgsl,
+                )
+                if reg[0] >= 0 and reg[1] >= 0:
+                    tile_mat_id = reg[0]
+                    tile_shader_id = reg[1]
+                    _ = renderer.set_surface_shader_params(tile_shader_id, se.morph_params)
+                    pt.gpu_morph_uniform_pushes += 1
+            var mid = renderer.register_mesh(se.mesh.copy(), tile_mat_id, build_lods=False)
             if mid < 0:
                 continue
             var e = world.spawn()
             _ = world.insert[LocalTransform](e, LocalTransform())
             _ = world.insert[GlobalTransform](e, GlobalTransform.from_local(LocalTransform()))
             _ = world.insert[MeshRendererComponent](
-                e, MeshRendererComponent(mesh_id=mid, material_id=max(0, pt.mat_id), cast_shadows=True, visible=True)
+                e, MeshRendererComponent(mesh_id=mid, material_id=tile_mat_id, cast_shadows=True, visible=True)
             )
             var body_slot = -1
             if se.has_collider:
                 body_slot = phys.add_heightfield(se.collider)
             pt.active_tiles.append(
                 _ResidentTerrainTile(
-                    se.tile_x, se.tile_z, se.span_tiles, se.lod_level, se.morph_factor, mid, e, body_slot, se.has_collider
+                    se.tile_x,
+                    se.tile_z,
+                    se.span_tiles,
+                    se.lod_level,
+                    se.morph_factor,
+                    mid,
+                    tile_mat_id,
+                    tile_shader_id,
+                    e,
+                    body_slot,
+                    se.has_collider,
                 )
             )
         else:
             ref rt = pt.active_tiles[found_idx]
             if rt.lod_level != se.lod_level and se.mesh.vertex_count() >= 3 and se.mesh.triangle_count() > 0:
-                var new_mid = renderer.register_mesh(se.mesh.copy(), max(0, pt.mat_id), build_lods=False)
+                var new_mid = renderer.register_mesh(se.mesh.copy(), max(0, rt.mat_id), build_lods=False)
                 if new_mid >= 0 and world.is_alive(rt.entity):
                     var old_mid = rt.mesh_id
                     var mrc_opt = world.get_ptr_mut[MeshRendererComponent](rt.entity)
@@ -2695,9 +2768,15 @@ def _update_paged_terrain_stream(
                     rt.mesh_id = new_mid
                     rt.lod_level = se.lod_level
                     rt.morph_factor = se.morph_factor
+                    if rt.shader_id >= 0:
+                        _ = renderer.set_surface_shader_params(rt.shader_id, se.morph_params)
+                        pt.gpu_morph_uniform_pushes += 1
             elif abs(rt.morph_factor - se.morph_factor) > Float32(0.005):
-                # Morph-only delta is driven by GPU ShaderIR vertex-WPO uniform; zero mesh re-upload!
+                # Morph-only delta updates per-tile GPU ShaderIR vertex-WPO uniform; zero CPU mesh re-upload!
                 rt.morph_factor = se.morph_factor
+                if rt.shader_id >= 0:
+                    _ = renderer.set_surface_shader_params(rt.shader_id, se.morph_params)
+                    pt.gpu_morph_uniform_pushes += 1
             if se.has_collider and not rt.has_collider:
                 rt.phys_body_slot = phys.add_heightfield(se.collider)
                 rt.has_collider = True
@@ -2974,44 +3053,52 @@ def _update_ecology_stream(
                     eco.active_entities.append(el)
 
 
+def _submit_impostor_draw_batch(
+    d: _EcologyImpostorDraw,
+    mut renderer: ScalableRenderer,
+):
+    var n_inst = len(d.transforms)
+    if n_inst <= 0 or d.albedo_slot < 0 or not renderer.uses_vulkan() or len(renderer.gpu_slot) == 0:
+        return
+    ref gpu = renderer.gpu_slot[0]
+    var first_inst = len(gpu.frame_instances)
+    for k in range(n_inst):
+        var sc = d.scales[k] if k < len(d.scales) else Float32(1.0)
+        gpu.frame_instances.append(
+            AaaDrawInstance(
+                d.mesh_id,
+                d.transforms[k].copy(),
+                material_override=d.material_id,
+                uniform_scale=sc,
+                batched=True,
+            )
+        )
+    gpu.submit_impostor_visbuffer(
+        first_inst,
+        n_inst,
+        d.grid_n,
+        d.radius,
+        tex_slot=d.albedo_slot,
+        meshlet_id_base=d.meshlet_id_base,
+        normal_slot=d.normal_slot,
+        depth_slot=d.depth_slot,
+    )
+
+
 def _submit_ecology_impostors_frame(
     state: StageStateResource,
     mut renderer: ScalableRenderer,
 ):
     """Appends live impostor transforms into `gpu.frame_instances` and queues all active `PLANT_LOD_IMPOSTOR`
-    batches into `FlintAaaVulkanRenderer.submit_impostor_visbuffer` with `(albedo, normal, depth)` slots."""
+    and bridged guest impostor batches into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`."""
     if not renderer.uses_vulkan() or len(renderer.gpu_slot) == 0:
         return
-    ref gpu = renderer.gpu_slot[0]
     for ei in range(len(state.ecology_streams)):
         ref eco = state.ecology_streams[ei]
         for di in range(len(eco.impostor_draws)):
-            ref d = eco.impostor_draws[di]
-            var n_inst = len(d.transforms)
-            if n_inst <= 0 or d.albedo_slot < 0:
-                continue
-            var first_inst = len(gpu.frame_instances)
-            for k in range(n_inst):
-                var sc = d.scales[k] if k < len(d.scales) else Float32(1.0)
-                gpu.frame_instances.append(
-                    AaaDrawInstance(
-                        d.mesh_id,
-                        d.transforms[k].copy(),
-                        material_override=d.material_id,
-                        uniform_scale=sc,
-                        batched=True,
-                    )
-                )
-            gpu.submit_impostor_visbuffer(
-                first_inst,
-                n_inst,
-                d.grid_n,
-                d.radius,
-                tex_slot=d.albedo_slot,
-                meshlet_id_base=d.meshlet_id_base,
-                normal_slot=d.normal_slot,
-                depth_slot=d.depth_slot,
-            )
+            _submit_impostor_draw_batch(eco.impostor_draws[di], renderer)
+    for di in range(len(state.direct_impostor_draws)):
+        _submit_impostor_draw_batch(state.direct_impostor_draws[di], renderer)
 
 
 def _update_stage_streaming(
@@ -3131,6 +3218,7 @@ def _clear_stage_streaming(
     for ei in range(len(state.ecology_streams)):
         _clear_ecology_stream_entities(state.ecology_streams[ei], world, renderer)
     state.ecology_streams.clear()
+    state.direct_impostor_draws.clear()
     state.has_streamed_once = False
     state.stream_dirty = False
 
@@ -4594,9 +4682,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         `HeightfieldCollider`s, roads, rivers, bridges, WFC settlement, urban blocks, brush levels,
         weathered SDF props, and camera-classified `SpeciesAssetCache` ecology batches onto `Stage3D`."""
         var out = recipe.evaluate()
-        var active_cam = self.camera_pos()
+        var active_cam = self.camera_eye()
 
-        # 1. Live per-tile CDLOD streaming + AOI HeightfieldCollider sync when PagedTerrainAtlas is present
+        # 1. Live per-tile CDLOD streaming + GPU ShaderIR morph uniforms + AOI HeightfieldCollider sync
         if len(out.paged_terrain_atlas.tiles) > 0:
             var t_mat_id = self._resolve_material(terrain_mat)
             if not self.app.resources.has[PhysicsWorld]():
@@ -4610,8 +4698,18 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 ref phys = phys_opt.value()[unsafe_offset=0]
                 var h = st.next_stream_handle
                 st.next_stream_handle += 1
+                var base_t_asset = (
+                    ren.materials[t_mat_id].copy()
+                    if (t_mat_id >= 0 and t_mat_id < len(ren.materials))
+                    else terrain_mat.asset.copy()
+                )
                 var entry = _PagedTerrainStreamEntry(
-                    h, max(0, t_mat_id), out.paged_terrain_atlas.copy(), out.terrain_streamer.copy(), Float32(3.0)
+                    h,
+                    max(0, t_mat_id),
+                    out.paged_terrain_atlas.copy(),
+                    out.terrain_streamer.copy(),
+                    Float32(3.0),
+                    base_t_asset,
                 )
                 _update_paged_terrain_stream(entry, active_cam, self.app.world, ren, phys)
                 st.paged_terrains.append(entry^)
@@ -4640,16 +4738,45 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             wb_mat.pending_albedo_px = out.urban_block.windowbox_albedo_512.copy()
             wb_mat.pending_albedo_w = 512
             wb_mat.pending_albedo_h = 512
+            if len(out.urban_block.windowbox_normal_512) >= 512 * 512:
+                wb_mat.pending_normal_px = out.urban_block.windowbox_normal_512.copy()
+                wb_mat.pending_normal_w = 512
+                wb_mat.pending_normal_h = 512
+            if len(out.urban_block.windowbox_orm_512) >= 512 * 512:
+                wb_mat.pending_orm_px = out.urban_block.windowbox_orm_512.copy()
+                wb_mat.pending_orm_w = 512
+                wb_mat.pending_orm_h = 512
+            if len(out.urban_block.windowbox_emissive_512) >= 512 * 512:
+                wb_mat.pending_emissive_px = out.urban_block.windowbox_emissive_512.copy()
+                wb_mat.pending_emissive_w = 512
+                wb_mat.pending_emissive_h = 512
+                wb_mat.asset.emissive = Vec3(1.0, 0.92, 0.78) * Float32(1.4)
+                wb_mat.asset.flags |= MAT_FLAG_EMISSIVE_BLOOM
             _ = self.add(out.urban_block.windowbox_facade_mesh, wb_mat, name="recipe_urban_windowboxes")
         if out.urban_block.billboard_sign_mesh.triangle_count() > 0 and len(out.urban_block.billboard_rgba_512) >= 512 * 512:
             var bb_mat = StageMaterial.pbr(Vec3(1.0, 1.0, 1.0), roughness=Float32(0.30), metallic=Float32(0.20))
             bb_mat.pending_albedo_px = out.urban_block.billboard_rgba_512.copy()
             bb_mat.pending_albedo_w = 512
             bb_mat.pending_albedo_h = 512
+            bb_mat.pending_emissive_px = out.urban_block.billboard_rgba_512.copy()
+            bb_mat.pending_emissive_w = 512
+            bb_mat.pending_emissive_h = 512
+            bb_mat.asset.emissive = Vec3(1.0, 1.0, 1.0) * Float32(1.8)
+            bb_mat.asset.flags |= MAT_FLAG_EMISSIVE_BLOOM
             _ = self.add(out.urban_block.billboard_sign_mesh, bb_mat, name="recipe_urban_billboards")
         if out.city_program_mesh.vertex_count() >= 3 and out.city_program_mesh.triangle_count() > 0:
             _ = self.add(out.city_program_mesh, settlement_mat, name="recipe_city_program")
-        if out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
+        if len(out.brush_level_material_meshes) > 0:
+            for bi in range(len(out.brush_level_material_meshes)):
+                ref bm = out.brush_level_material_meshes[bi]
+                if bm.vertex_count() >= 3 and bm.triangle_count() > 0:
+                    var mname = (
+                        out.brush_level_material_names[bi]
+                        if bi < len(out.brush_level_material_names)
+                        else String(bi)
+                    )
+                    _ = self.add(bm, settlement_mat, name="recipe_brush_" + mname)
+        elif out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
             _ = self.add(out.brush_level_mesh, settlement_mat, name="recipe_brush_level")
         if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
             if len(out.sdf_splats) == out.sdf_prop_mesh.vertex_count():
@@ -4702,6 +4829,110 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 st.ecology_streams.append(entry^)
                 st.stream_dirty = True
         return out^
+
+    def submit_impostor_visbuffer(
+        mut self,
+        transforms: List[Mat4],
+        radius: Float32,
+        grid_n: Int,
+        albedo_px: List[UInt32],
+        normal_px: List[UInt32],
+        depth_px: List[UInt32],
+        atlas_dim: Int,
+        center: Vec3 = Vec3(),
+        meshlet_id_base: Int = 0,
+    ) -> Int:
+        """Uploads a 3-channel octahedral impostor atlas (`albedo`, `normal`, `depth`) and queues
+        an instanced `PLANT_LOD_IMPOSTOR` batch into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`
+        (with automatic CPU fallback card rendering on Tier-0 headless)."""
+        if len(transforms) == 0:
+            return -1
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        if not st_opt or not rend_opt:
+            return -1
+        ref st = st_opt.value()[unsafe_offset=0]
+        ref ren = rend_opt.value()[unsafe_offset=0]
+        var n_px = atlas_dim * atlas_dim if atlas_dim > 0 else 0
+        var s_alb = (
+            ren.upload_procedural_texture(albedo_px, atlas_dim, atlas_dim, 0, srgb=True, generate_mips=True)
+            if (n_px > 0 and len(albedo_px) >= n_px)
+            else -1
+        )
+        var s_nrm = (
+            ren.upload_procedural_texture(normal_px, atlas_dim, atlas_dim, 1, srgb=False, generate_mips=True)
+            if (n_px > 0 and len(normal_px) >= n_px)
+            else -1
+        )
+        var s_dep = (
+            ren.upload_procedural_texture(depth_px, atlas_dim, atlas_dim, 0, srgb=False, generate_mips=False)
+            if (n_px > 0 and len(depth_px) >= n_px)
+            else -1
+        )
+
+        var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
+        if n_px > 0 and len(albedo_px) >= n_px:
+            imp_mat.pending_albedo_px = albedo_px.copy()
+            imp_mat.pending_albedo_w = atlas_dim
+            imp_mat.pending_albedo_h = atlas_dim
+        if n_px > 0 and len(normal_px) >= n_px:
+            imp_mat.pending_normal_px = normal_px.copy()
+            imp_mat.pending_normal_w = atlas_dim
+            imp_mat.pending_normal_h = atlas_dim
+        var imp_mat_id = max(0, ren.register_material(_sketch_material_asset(imp_mat, ren)[0]))
+
+        var eff_grid = max(2, min(16, grid_n))
+        var eff_rad = max(Float32(0.5), radius)
+        var imp_mesh = _build_octa_impostor_card_mesh(eff_rad, center, Vec3(0.0, 0.35, 1.0), eff_grid)
+        var imp_mid = ren.register_mesh(imp_mesh, imp_mat_id, build_lods=False)
+        if imp_mid < 0:
+            return -1
+
+        var use_gpu_imp = ren.uses_vulkan() and s_alb >= 0
+        var scales = List[Float32](capacity=len(transforms))
+        var first_handle = -1
+        for k in range(len(transforms)):
+            ref m = transforms[k]
+            var sx = sqrt(
+                m.values[0] * m.values[0] + m.values[1] * m.values[1] + m.values[2] * m.values[2]
+            )
+            var sc = max(Float32(0.25), sx)
+            scales.append(sc)
+            var pos = Vec3(m.values[12], m.values[13], m.values[14])
+            var e = self.app.world.spawn()
+            var lt = LocalTransform(pos, Quat.identity(), Vec3(sc, sc, sc))
+            var gt = GlobalTransform(m.copy(), pos, Quat.identity(), Vec3(sc, sc, sc))
+            _ = self.app.world.insert[LocalTransform](e, lt)
+            _ = self.app.world.insert[GlobalTransform](e, gt^)
+            _ = self.app.world.insert[MeshRendererComponent](
+                e,
+                MeshRendererComponent(
+                    mesh_id=imp_mid,
+                    material_id=imp_mat_id,
+                    cast_shadows=False,
+                    visible=not use_gpu_imp,
+                ),
+            )
+            var h = len(st.handles)
+            st.handles.append(e)
+            if first_handle < 0:
+                first_handle = h
+
+        st.direct_impostor_draws.append(
+            _EcologyImpostorDraw(
+                imp_mid,
+                imp_mat_id,
+                eff_grid,
+                eff_rad,
+                s_alb,
+                s_nrm,
+                s_dep,
+                meshlet_id_base,
+                transforms.copy(),
+                scales^,
+            )
+        )
+        return first_handle if first_handle >= 0 else 0
 
     def bind_foliage_to_terrain_field(
         mut self,

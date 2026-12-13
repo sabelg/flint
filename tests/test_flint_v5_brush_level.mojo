@@ -1,9 +1,12 @@
 """Tests for Pure-Mojo CSG Brush Level Builder & Invariant Auditor (`flint.procedural.brush_level`)."""
 from std.collections import List
 from std.math import abs
+from std.pathlib import Path
 from std.testing import assert_equal, assert_true
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
+from flint.physics.bvh import Bvh8MeshCollider
+from flint.physics.world import PhysicsWorld
 from flint.procedural.brush_level import (
     BrushLevel,
     audit_level_leaks,
@@ -12,17 +15,24 @@ from flint.procedural.brush_level import (
 )
 from flint.procedural.layout_solver import (
     ARRANGE_RING_AROUND,
+    CONSTRAINT_DROP_TO_SURFACE,
     CONSTRAINT_KEEP_WALKABLE_CORRIDOR,
     CONSTRAINT_LINE_OF_SIGHT,
     LayoutArrangement,
     LayoutConstraint,
     LayoutEntityProxy,
+    solve_layout,
 )
+from flint.procedural.micro_materials import synthesize_micro_material
 from flint.procedural.pbr_atlas import (
+    export_pbr_bundle,
     make_stage_material_from_pbr,
     synthesize_atlas_material,
     verify_pbr_set,
 )
+from flint.procedural.pbr_blend import blend_pbr_materials
+from flint.procedural.pbr_catalog import synthesize_catalog_material
+from flint.procedural.pbr_weather import apply_pbr_weathering, pbr_weather_preset
 from flint.procedural.terrain_graph import (
     PagedTerrainAtlas,
     PagedTerrainStreamer,
@@ -244,8 +254,96 @@ def test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4() raises:
     assert_true(len(eval_out.layout_result.transforms) == 1)
 
 
+def test_v12f_parallel_pbr_export_bvh8_layout_and_brush_materials() raises:
+    # 1. #080 All 4 parallel PBR callers + extended PBR slot metadata preserved in material.json export
+    var cat_pbr = synthesize_catalog_material("stone_cobble", 32, UInt32(11))
+    assert_true(verify_pbr_set(cat_pbr).passed)
+    var w_res = apply_pbr_weathering(cat_pbr, pbr_weather_preset("aged"))
+    assert_true(verify_pbr_set(w_res.pbr).passed)
+    var cat_b = synthesize_catalog_material("concrete_poured", 32, UInt32(22))
+    var b_res = blend_pbr_materials(cat_pbr, cat_b, factor=Float32(0.5))
+    assert_true(verify_pbr_set(b_res.pbr).passed)
+    var mic_pbr = synthesize_micro_material("brushed_anodized_alu", 32, UInt32(33))
+    assert_true(verify_pbr_set(mic_pbr).passed)
+
+    var exp = export_pbr_bundle(w_res.pbr, "/tmp/flint_v12f_pbr_exp", True, w_res.weather_mask)
+    assert_true(exp[0] and exp[1] >= 9)
+    var meta_txt = Path("/tmp/flint_v12f_pbr_exp/material.json").read_text()
+    assert_true(meta_txt.find('"ior":') >= 0)
+    assert_true(meta_txt.find('"projection":') >= 0)
+    assert_true(meta_txt.find('"extended_slots":{"bent_normal":true,"aux":true,"height":true,"weather_mask":true}') >= 0)
+
+    # 2. #081 PhysicsWorld BVH8-backed drop_to_surface and line_of_sight (with surface_mesh_ptr=0)
+    var phys = PhysicsWorld()
+    var bvh_v = List[Vec3]()
+    var bvh_i = List[Int32]()
+    # Floor quad at y=2.0 spanning [-10, 10] x [-10, 10]
+    bvh_v.append(Vec3(-10.0, 2.0, -10.0))
+    bvh_v.append(Vec3(10.0, 2.0, -10.0))
+    bvh_v.append(Vec3(10.0, 2.0, 10.0))
+    bvh_v.append(Vec3(-10.0, 2.0, 10.0))
+    bvh_i.append(0); bvh_i.append(2); bvh_i.append(1)
+    bvh_i.append(0); bvh_i.append(3); bvh_i.append(2)
+    # Blocking vertical wall at z=0.0, x in [-1.0, 1.0], y in [2.0, 6.0] (needs |x|>2.0 at z=4.0 -> within 3m ring)
+    bvh_v.append(Vec3(-1.0, 2.0, 0.0))
+    bvh_v.append(Vec3(1.0, 2.0, 0.0))
+    bvh_v.append(Vec3(1.0, 6.0, 0.0))
+    bvh_v.append(Vec3(-1.0, 6.0, 0.0))
+    bvh_i.append(4); bvh_i.append(5); bvh_i.append(6)
+    bvh_i.append(4); bvh_i.append(6); bvh_i.append(7)
+    var bvh_col = Bvh8MeshCollider.build(bvh_v, bvh_i)
+    _ = phys.add_static_mesh(bvh_col)
+    var phys_ptr = Int(Pointer(to=phys))
+
+    var proxies = List[LayoutEntityProxy]()
+    proxies.append(LayoutEntityProxy(entity_id=1, name="obs", position=Vec3(0.0, 3.0, -4.0), rotation=Quat.identity(), local_half_extents=Vec3(0.4, 0.4, 0.4), movable=False))
+    proxies.append(LayoutEntityProxy(entity_id=2, name="target", position=Vec3(0.0, 5.0, 4.0), rotation=Quat.identity(), local_half_extents=Vec3(0.5, 0.5, 0.5), movable=True))
+    var cs = List[LayoutConstraint]()
+    var c_drop = LayoutConstraint(CONSTRAINT_DROP_TO_SURFACE)
+    c_drop.subject_entity_id = 2
+    c_drop.max_m = Float32(10.0)
+    cs.append(c_drop^)
+    var c_los = LayoutConstraint(CONSTRAINT_LINE_OF_SIGHT)
+    c_los.subject_entity_id = 2
+    c_los.target_entity_id = 1
+    c_los.want_visible = True
+    cs.append(c_los^)
+
+    var sol = solve_layout(
+        proxies,
+        cs,
+        ground_plane_y=Float32(-50.0),
+        has_ground_plane=False,
+        physics_ptr=phys_ptr,
+        surface_mesh_ptr=0,
+    )
+    _ = phys^
+    assert_equal(len(sol.transforms), 1)
+    assert_true(abs(sol.transforms[0].position.y - Float32(2.5)) < Float32(0.05), "BVH8 drop_to_surface must land on y=2.0 + half_y=0.5")
+    assert_true(abs(sol.transforms[0].position.x) > Float32(0.5), "BVH8 LOS must move subject out from behind wall at z=0")
+
+    # 3. #081 Multi-material compile_level_meshes_by_material + BrushLevel.entities propagated via RECIPE_OP_BRUSH_LEVEL
+    var lvl = BrushLevel("multi_mat_hall")
+    _ = lvl.add_box(Vec3(-6.0, -0.5, -6.0), Vec3(6.0, 0.0, 6.0), "stone")
+    _ = lvl.add_box(Vec3(-1.0, 0.0, -1.0), Vec3(1.0, 3.0, 1.0), "metal")
+    lvl.add_entity("spawn_point", Vec3(-3.0, 0.5, 0.0), "p1", Float32(0.0))
+    lvl.add_entity("pickup", Vec3(3.0, 0.5, 0.0), "medkit", Float32(90.0))
+    var rg = WorldRecipeGraph()
+    _ = rg.add_brush_level_node("hall_brushes", lvl^)
+    var rout = rg.evaluate()
+    assert_equal(len(rout.brush_level_material_names), 2)
+    assert_equal(len(rout.brush_level_material_meshes), 2)
+    assert_equal(len(rout.brush_level_entities), 2)
+    var has_stone = rout.brush_level_material_names[0] == "stone" or rout.brush_level_material_names[1] == "stone"
+    var has_metal = rout.brush_level_material_names[0] == "metal" or rout.brush_level_material_names[1] == "metal"
+    assert_true(has_stone and has_metal, "RECIPE_OP_BRUSH_LEVEL must preserve per-material sub-meshes")
+    assert_equal(rout.brush_level_entities[0].kind, "spawn_point")
+    assert_equal(rout.brush_level_entities[1].kind, "pickup")
+
+
 def main() raises:
     test_sealed_vs_leaking_room()
     test_symmetric_arena_flanks_sightlines_and_map()
     test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4()
+    test_v12f_parallel_pbr_export_bvh8_layout_and_brush_materials()
     print("[PASS] test_flint_v5_brush_level")

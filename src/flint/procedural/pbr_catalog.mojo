@@ -16,6 +16,9 @@
 """
 from std.collections import List
 from std.math import abs, cos, floor, max, min, sin, sqrt
+from std.utils import StaticTuple
+from flint.core.ecs import run_parallel_ctx
+from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.procedural.textures import (
     TEX_KIND_ALBEDO,
@@ -906,7 +909,7 @@ def synthesize_catalog_material(
             )
             albedo.heights[idx] = h_val
 
-    return bake_periodic_pbr_maps(
+    return bake_periodic_pbr_maps_parallel(
         albedo,
         heights,
         roughs,
@@ -916,3 +919,318 @@ def synthesize_catalog_material(
         max(3, res // 24),
         sp.id,
     )
+
+
+struct _PbrNormalBakeCtx(Copyable, ImplicitlyCopyable, Movable):
+    var heights_ptr: Int
+    var nx_ptr: Int
+    var ny_ptr: Int
+    var nz_ptr: Int
+    var normal_px_ptr: Int
+    var w: Int
+    var h: Int
+    var slope_scale: Float32
+
+    def __init__(out self):
+        self.heights_ptr = 0
+        self.nx_ptr = 0
+        self.ny_ptr = 0
+        self.nz_ptr = 0
+        self.normal_px_ptr = 0
+        self.w = 0
+        self.h = 0
+        self.slope_scale = Float32(1.0)
+
+
+def _pbr_sobel_normal_row_worker(ctx_addr: Int, y: Int):
+    ref ctx = Pointer[_PbrNormalBakeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[]
+    var w = ctx.w
+    var h = ctx.h
+    var slope_scale = ctx.slope_scale
+    var heights = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.heights_ptr)
+    var nx_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.nx_ptr)
+    var ny_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.ny_ptr)
+    var nz_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.nz_ptr)
+    var nrm_px = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.normal_px_ptr)
+    var ym = _wrap_mod(y - 1, h)
+    var yp = _wrap_mod(y + 1, h)
+    for x in range(w):
+        var xm = _wrap_mod(x - 1, w)
+        var xp = _wrap_mod(x + 1, w)
+        var h00 = heights[unsafe_offset=ym * w + xm]
+        var h10 = heights[unsafe_offset=ym * w + x]
+        var h20 = heights[unsafe_offset=ym * w + xp]
+        var h01 = heights[unsafe_offset=y * w + xm]
+        var h21 = heights[unsafe_offset=y * w + xp]
+        var h02 = heights[unsafe_offset=yp * w + xm]
+        var h12 = heights[unsafe_offset=yp * w + x]
+        var h22 = heights[unsafe_offset=yp * w + xp]
+        var gx = (h20 + Float32(2.0) * h21 + h22) - (h00 + Float32(2.0) * h01 + h02)
+        var gy = (h02 + Float32(2.0) * h12 + h22) - (h00 + Float32(2.0) * h10 + h20)
+        var nv = Vec3(-gx * slope_scale, -gy * slope_scale, Float32(1.0)).normalized()
+        var idx = y * w + x
+        nx_buf[unsafe_offset=idx] = nv.x
+        ny_buf[unsafe_offset=idx] = nv.y
+        nz_buf[unsafe_offset=idx] = nv.z
+        nrm_px[unsafe_offset=idx] = _pack_argb(
+            255,
+            Int((nv.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+            Int((nv.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+            Int((nv.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+        )
+
+
+struct _PbrHbaoBakeCtx(Copyable, ImplicitlyCopyable, Movable):
+    var heights_ptr: Int
+    var rough_ptr: Int
+    var metal_ptr: Int
+    var nx_ptr: Int
+    var ny_ptr: Int
+    var nz_ptr: Int
+    var bent_px_ptr: Int
+    var aux_px_ptr: Int
+    var orm_px_ptr: Int
+    var row_ao_ptr: Int
+    var row_rb_ptr: Int
+    var row_ra_ptr: Int
+    var w: Int
+    var h: Int
+    var r_steps: Int
+    var h_scale: Float32
+    var has_rough: Bool
+    var has_metal: Bool
+
+    def __init__(out self):
+        self.heights_ptr = 0
+        self.rough_ptr = 0
+        self.metal_ptr = 0
+        self.nx_ptr = 0
+        self.ny_ptr = 0
+        self.nz_ptr = 0
+        self.bent_px_ptr = 0
+        self.aux_px_ptr = 0
+        self.orm_px_ptr = 0
+        self.row_ao_ptr = 0
+        self.row_rb_ptr = 0
+        self.row_ra_ptr = 0
+        self.w = 0
+        self.h = 0
+        self.r_steps = 4
+        self.h_scale = Float32(1.0)
+        self.has_rough = False
+        self.has_metal = False
+
+
+def _pbr_hbao_micro_row_worker(ctx_addr: Int, y: Int):
+    ref ctx = Pointer[_PbrHbaoBakeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[]
+    var w = ctx.w
+    var h = ctx.h
+    var r_steps = ctx.r_steps
+    var h_scale = ctx.h_scale
+    var heights = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.heights_ptr)
+    var rough_in = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.rough_ptr)
+    var metal_in = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.metal_ptr)
+    var nx_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.nx_ptr)
+    var ny_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.ny_ptr)
+    var nz_buf = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.nz_ptr)
+    var bent_px = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.bent_px_ptr)
+    var aux_px = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.aux_px_ptr)
+    var orm_px = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.orm_px_ptr)
+    var row_ao = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.row_ao_ptr)
+    var row_rb = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.row_rb_ptr)
+    var row_ra = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.row_ra_ptr)
+    var dir_x = StaticTuple[Int, 8](1, 1, 0, -1, -1, -1, 0, 1)
+    var dir_y = StaticTuple[Int, 8](0, 1, 1, 1, 0, -1, -1, -1)
+    var dir_len = StaticTuple[Float32, 8](
+        Float32(1.0), Float32(1.4142135), Float32(1.0), Float32(1.4142135),
+        Float32(1.0), Float32(1.4142135), Float32(1.0), Float32(1.4142135),
+    )
+
+    var ym = _wrap_mod(y - 1, h)
+    var yp = _wrap_mod(y + 1, h)
+    var sum_ao = Float32(0.0)
+    var sum_rb = Float32(0.0)
+    var sum_ra = Float32(0.0)
+    for x in range(w):
+        var idx = y * w + x
+        var h_c = heights[unsafe_offset=idx]
+        var vis_acc = Float32(0.0)
+        var bent_x = Float32(0.0)
+        var bent_y = Float32(0.0)
+        var bent_z = Float32(0.0)
+        for k in range(8):
+            var dx = dir_x[k]
+            var dy = dir_y[k]
+            var step_d = dir_len[k]
+            var max_sin = Float32(0.0)
+            for s in range(1, r_steps + 1):
+                var sx = _wrap_mod(x + dx * s, w)
+                var sy = _wrap_mod(y + dy * s, h)
+                var dh = (heights[unsafe_offset=sy * w + sx] - h_c) * h_scale
+                if dh > Float32(0.0):
+                    var dist = step_d * Float32(s)
+                    var sin_el = dh / sqrt(dh * dh + dist * dist)
+                    if sin_el > max_sin:
+                        max_sin = sin_el
+            var vis = Float32(1.0) - max_sin
+            vis_acc += vis
+            var inv_dl = Float32(1.0) / step_d
+            bent_x += Float32(dx) * inv_dl * vis * Float32(0.35)
+            bent_y += Float32(dy) * inv_dl * vis * Float32(0.35)
+            bent_z += vis
+
+        var ao = _clamp01(vis_acc / Float32(8.0))
+        var bn = Vec3(
+            bent_x + nx_buf[unsafe_offset=idx] * Float32(0.5),
+            bent_y + ny_buf[unsafe_offset=idx] * Float32(0.5),
+            max(Float32(0.1), bent_z / Float32(8.0) + nz_buf[unsafe_offset=idx] * Float32(0.5)),
+        ).normalized()
+        bent_px[unsafe_offset=idx] = _pack_argb(
+            255,
+            Int((bn.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+            Int((bn.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+            Int((bn.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
+        )
+
+        var xm = _wrap_mod(x - 1, w)
+        var xp = _wrap_mod(x + 1, w)
+        var avg_nb = Float32(0.25) * (
+            heights[unsafe_offset=y * w + xm]
+            + heights[unsafe_offset=y * w + xp]
+            + heights[unsafe_offset=ym * w + x]
+            + heights[unsafe_offset=yp * w + x]
+        )
+        var curv = _clamp01(Float32(0.5) + (h_c - avg_nb) * Float32(6.0))
+        var cavity = _clamp01(ao * Float32(0.65) + curv * Float32(0.35))
+        aux_px[unsafe_offset=idx] = _pack_argb(
+            255,
+            Int(_clamp01(h_c) * Float32(255.0) + Float32(0.5)),
+            Int(curv * Float32(255.0) + Float32(0.5)),
+            Int(cavity * Float32(255.0) + Float32(0.5)),
+        )
+
+        var mx = (
+            nx_buf[unsafe_offset=idx] * Float32(4.0)
+            + (nx_buf[unsafe_offset=y * w + xm] + nx_buf[unsafe_offset=y * w + xp] + nx_buf[unsafe_offset=ym * w + x] + nx_buf[unsafe_offset=yp * w + x]) * Float32(2.0)
+            + (nx_buf[unsafe_offset=ym * w + xm] + nx_buf[unsafe_offset=ym * w + xp] + nx_buf[unsafe_offset=yp * w + xm] + nx_buf[unsafe_offset=yp * w + xp])
+        ) * Float32(0.0625)
+        var my = (
+            ny_buf[unsafe_offset=idx] * Float32(4.0)
+            + (ny_buf[unsafe_offset=y * w + xm] + ny_buf[unsafe_offset=y * w + xp] + ny_buf[unsafe_offset=ym * w + x] + ny_buf[unsafe_offset=yp * w + x]) * Float32(2.0)
+            + (ny_buf[unsafe_offset=ym * w + xm] + ny_buf[unsafe_offset=ym * w + xp] + ny_buf[unsafe_offset=yp * w + xm] + ny_buf[unsafe_offset=yp * w + xp])
+        ) * Float32(0.0625)
+        var mz = (
+            nz_buf[unsafe_offset=idx] * Float32(4.0)
+            + (nz_buf[unsafe_offset=y * w + xm] + nz_buf[unsafe_offset=y * w + xp] + nz_buf[unsafe_offset=ym * w + x] + nz_buf[unsafe_offset=yp * w + x]) * Float32(2.0)
+            + (nz_buf[unsafe_offset=ym * w + xm] + nz_buf[unsafe_offset=ym * w + xp] + nz_buf[unsafe_offset=yp * w + xm] + nz_buf[unsafe_offset=yp * w + xp])
+        ) * Float32(0.0625)
+        var n_len = max(Float32(0.25), min(Float32(1.0), sqrt(mx * mx + my * my + mz * mz)))
+        var toksvig_var = (Float32(1.0) - n_len) / n_len
+
+        var r_base = _clamp01(rough_in[unsafe_offset=idx] if ctx.has_rough else Float32(0.5))
+        var alpha = r_base * r_base
+        var alpha_aa = min(Float32(1.0), sqrt(alpha * alpha + toksvig_var * Float32(0.5)))
+        var r_aa = _clamp01(sqrt(alpha_aa))
+        var met = _clamp01(metal_in[unsafe_offset=idx] if ctx.has_metal else Float32(0.0))
+
+        orm_px[unsafe_offset=idx] = _pack_argb(
+            255,
+            Int(ao * Float32(255.0) + Float32(0.5)),
+            Int(r_aa * Float32(255.0) + Float32(0.5)),
+            Int(met * Float32(255.0) + Float32(0.5)),
+        )
+        sum_ao += ao
+        sum_rb += r_base
+        sum_ra += r_aa
+    row_ao[unsafe_offset=y] = sum_ao
+    row_rb[unsafe_offset=y] = sum_rb
+    row_ra[unsafe_offset=y] = sum_ra
+
+
+def bake_periodic_pbr_maps_parallel(
+    albedo: TexCanvas,
+    heights: List[Float32],
+    roughness_map: List[Float32],
+    metallic_map: List[Float32],
+    real_world_size_m: Float32 = Float32(1.0),
+    bump_scale_m: Float32 = Float32(0.035),
+    hbao_radius_px: Int = 6,
+    material_id: String = "custom",
+) -> PeriodicPbrSet:
+    """JobPool scanline-parallelized Normal, 8-Azimuth HBAO, Bent Normal, Curvature/Cavity & Toksvig-AA ORM baker."""
+    var w = albedo.width
+    var h = albedo.height
+    var n = w * h
+    if w <= 0 or h <= 0 or len(heights) < n:
+        return bake_periodic_pbr_maps(
+            albedo, heights, roughness_map, metallic_map, real_world_size_m, bump_scale_m, hbao_radius_px, material_id
+        )
+    var out = PeriodicPbrSet(w, h, material_id, real_world_size_m)
+    out.albedo = albedo.copy()
+    out.albedo.map_kind = TEX_KIND_ALBEDO
+    out.heights = heights.copy()
+
+    var pixel_size_m = max(Float32(1.0e-4), real_world_size_m / Float32(max(w, h)))
+    var slope_scale = bump_scale_m / (Float32(8.0) * pixel_size_m)
+    var nx_buf = List[Float32](length=n, fill=Float32(0.0))
+    var ny_buf = List[Float32](length=n, fill=Float32(0.0))
+    var nz_buf = List[Float32](length=n, fill=Float32(1.0))
+
+    var pool = JobPool()
+    var n_ctx = _PbrNormalBakeCtx()
+    n_ctx.heights_ptr = Int(out.heights.unsafe_ptr())
+    n_ctx.nx_ptr = Int(nx_buf.unsafe_ptr())
+    n_ctx.ny_ptr = Int(ny_buf.unsafe_ptr())
+    n_ctx.nz_ptr = Int(nz_buf.unsafe_ptr())
+    n_ctx.normal_px_ptr = Int(out.normal.pixels.unsafe_ptr())
+    n_ctx.w = w
+    n_ctx.h = h
+    n_ctx.slope_scale = slope_scale
+    run_parallel_ctx(pool, h, n_ctx, _pbr_sobel_normal_row_worker)
+
+    var row_ao = List[Float32](length=h, fill=Float32(0.0))
+    var row_rb = List[Float32](length=h, fill=Float32(0.0))
+    var row_ra = List[Float32](length=h, fill=Float32(0.0))
+    var rough_copy = roughness_map.copy()
+    var metal_copy = metallic_map.copy()
+    var h_ctx = _PbrHbaoBakeCtx()
+    h_ctx.heights_ptr = Int(out.heights.unsafe_ptr())
+    h_ctx.rough_ptr = Int(rough_copy.unsafe_ptr()) if len(rough_copy) >= n else 0
+    h_ctx.metal_ptr = Int(metal_copy.unsafe_ptr()) if len(metal_copy) >= n else 0
+    h_ctx.nx_ptr = Int(nx_buf.unsafe_ptr())
+    h_ctx.ny_ptr = Int(ny_buf.unsafe_ptr())
+    h_ctx.nz_ptr = Int(nz_buf.unsafe_ptr())
+    h_ctx.bent_px_ptr = Int(out.bent_normal.pixels.unsafe_ptr())
+    h_ctx.aux_px_ptr = Int(out.aux.pixels.unsafe_ptr())
+    h_ctx.orm_px_ptr = Int(out.orm.pixels.unsafe_ptr())
+    h_ctx.row_ao_ptr = Int(row_ao.unsafe_ptr())
+    h_ctx.row_rb_ptr = Int(row_rb.unsafe_ptr())
+    h_ctx.row_ra_ptr = Int(row_ra.unsafe_ptr())
+    h_ctx.w = w
+    h_ctx.h = h
+    h_ctx.r_steps = max(2, min(16, hbao_radius_px))
+    h_ctx.h_scale = bump_scale_m / pixel_size_m
+    h_ctx.has_rough = len(rough_copy) >= n
+    h_ctx.has_metal = len(metal_copy) >= n
+    run_parallel_ctx(pool, h, h_ctx, _pbr_hbao_micro_row_worker)
+
+    # Keep temporary buffers alive until JobPool scanlines finish
+    _ = nx_buf^
+    _ = ny_buf^
+    _ = nz_buf^
+    _ = rough_copy^
+    _ = metal_copy^
+
+    var ao_sum = Float32(0.0)
+    var rb_sum = Float32(0.0)
+    var ra_sum = Float32(0.0)
+    for y in range(h):
+        ao_sum += row_ao[y]
+        rb_sum += row_rb[y]
+        ra_sum += row_ra[y]
+    var inv_n = Float32(1.0) / Float32(max(1, n))
+    out.mean_ao = ao_sum * inv_n
+    out.mean_roughness_before_aa = rb_sum * inv_n
+    out.mean_roughness_after_aa = ra_sum * inv_n
+    out.seam = verify_periodic_seam(out.albedo, out.heights)
+    return out^

@@ -52,7 +52,6 @@ from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
 from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
-from flint.render.octa_impostor import dir_to_hemi_oct
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -173,48 +172,6 @@ def _guest_foliage_blade_mat4(b: FoliageInstanceGpu, stamps: List[TrampleStamp])
     if bend_rad > Float32(1.0e-4):
         q = (q * Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), bend_rad)).normalized()
     return trs(b.pos, q, Vec3(w, h, w))
-
-
-def _guest_octa_impostor_card_mesh(
-    radius: Float32,
-    center: Vec3,
-    view_dir: Vec3 = Vec3(0.0, 0.35, 1.0),
-    grid_n: Int = 4,
-) -> NativeMesh:
-    var m = NativeMesh()
-    m.name = "octa_impostor_card"
-    m.double_sided = True
-    m.alpha_mode = 1
-    m.alpha_cutoff = Float32(0.35)
-    var r = max(Float32(0.5), radius)
-    var cy = center.y
-    var gn = max(2, grid_n)
-    var ho = dir_to_hemi_oct(view_dir)
-    var cell_x = min(gn - 1, max(0, Int(ho[0] * Float32(gn))))
-    var cell_y = min(gn - 1, max(0, Int(ho[1] * Float32(gn))))
-    var inv_gn = Float32(1.0) / Float32(gn)
-    var u0 = Float32(cell_x) * inv_gn
-    var u1 = Float32(cell_x + 1) * inv_gn
-    var v0 = Float32(cell_y) * inv_gn
-    var v1 = Float32(cell_y + 1) * inv_gn
-    var q_pts = [
-        Vec3(-r, cy - r, 0.0), Vec3(r, cy - r, 0.0), Vec3(r, cy + r, 0.0), Vec3(-r, cy + r, 0.0),
-        Vec3(0.0, cy - r, -r), Vec3(0.0, cy - r, r), Vec3(0.0, cy + r, r), Vec3(0.0, cy + r, -r),
-    ]
-    var q_nrm = [Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0)]
-    var q_uv = [u0, v1, u1, v1, u1, v0, u0, v0]
-    for qi in range(2):
-        var base = len(m.positions) // 3
-        var n = q_nrm[qi]
-        for k in range(4):
-            var p = q_pts[qi * 4 + k]
-            m.positions.append(p.x); m.positions.append(p.y); m.positions.append(p.z)
-            m.normals.append(n.x); m.normals.append(n.y); m.normals.append(n.z)
-            m.texcoords.append(q_uv[k * 2]); m.texcoords.append(q_uv[k * 2 + 1])
-            m.colors.append(UInt8(230)); m.colors.append(UInt8(235)); m.colors.append(UInt8(225)); m.colors.append(UInt8(255))
-        m.indices.append(base); m.indices.append(base + 1); m.indices.append(base + 2)
-        m.indices.append(base); m.indices.append(base + 2); m.indices.append(base + 3)
-    return m^
 
 
 def _guest_bind_host(api_ptr: Int, res_ptr: Int, is_reload: Int32) -> Bool:
@@ -345,6 +302,9 @@ def _fill_mat_desc(mat: StageMaterial, mut desc: GuestMaterialDesc):
     desc.orm_px_ptr = Int(mat.pending_orm_px.unsafe_ptr()) if len(mat.pending_orm_px) > 0 else 0
     desc.orm_w = mat.pending_orm_w
     desc.orm_h = mat.pending_orm_h
+    desc.emi_px_ptr = Int(mat.pending_emissive_px.unsafe_ptr()) if len(mat.pending_emissive_px) > 0 else 0
+    desc.emi_w = mat.pending_emissive_w
+    desc.emi_h = mat.pending_emissive_h
 
 
 @always_inline
@@ -2394,16 +2354,43 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             wb_mat.pending_albedo_px = out.urban_block.windowbox_albedo_512.copy()
             wb_mat.pending_albedo_w = 512
             wb_mat.pending_albedo_h = 512
+            if len(out.urban_block.windowbox_normal_512) >= 512 * 512:
+                wb_mat.pending_normal_px = out.urban_block.windowbox_normal_512.copy()
+                wb_mat.pending_normal_w = 512
+                wb_mat.pending_normal_h = 512
+            if len(out.urban_block.windowbox_orm_512) >= 512 * 512:
+                wb_mat.pending_orm_px = out.urban_block.windowbox_orm_512.copy()
+                wb_mat.pending_orm_w = 512
+                wb_mat.pending_orm_h = 512
+            if len(out.urban_block.windowbox_emissive_512) >= 512 * 512:
+                wb_mat.pending_emissive_px = out.urban_block.windowbox_emissive_512.copy()
+                wb_mat.pending_emissive_w = 512
+                wb_mat.pending_emissive_h = 512
+                wb_mat.asset.emissive = Vec3(1.0, 0.92, 0.78) * Float32(1.4)
             _ = self.add(out.urban_block.windowbox_facade_mesh, wb_mat, name="recipe_urban_windowboxes")
         if out.urban_block.billboard_sign_mesh.triangle_count() > 0 and len(out.urban_block.billboard_rgba_512) >= 512 * 512:
             var bb_mat = StageMaterial.pbr(Vec3(1.0, 1.0, 1.0), roughness=Float32(0.30), metallic=Float32(0.20))
             bb_mat.pending_albedo_px = out.urban_block.billboard_rgba_512.copy()
             bb_mat.pending_albedo_w = 512
             bb_mat.pending_albedo_h = 512
+            bb_mat.pending_emissive_px = out.urban_block.billboard_rgba_512.copy()
+            bb_mat.pending_emissive_w = 512
+            bb_mat.pending_emissive_h = 512
+            bb_mat.asset.emissive = Vec3(1.0, 1.0, 1.0) * Float32(1.8)
             _ = self.add(out.urban_block.billboard_sign_mesh, bb_mat, name="recipe_urban_billboards")
         if out.city_program_mesh.vertex_count() >= 3 and out.city_program_mesh.triangle_count() > 0:
             _ = self.add(out.city_program_mesh, settlement_mat, name="recipe_city_program")
-        if out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
+        if len(out.brush_level_material_meshes) > 0:
+            for bi in range(len(out.brush_level_material_meshes)):
+                ref bm = out.brush_level_material_meshes[bi]
+                if bm.vertex_count() >= 3 and bm.triangle_count() > 0:
+                    var mname = (
+                        out.brush_level_material_names[bi]
+                        if bi < len(out.brush_level_material_names)
+                        else String(bi)
+                    )
+                    _ = self.add(bm, settlement_mat, name="recipe_brush_" + mname)
+        elif out.brush_level_mesh.vertex_count() >= 3 and out.brush_level_mesh.triangle_count() > 0:
             _ = self.add(out.brush_level_mesh, settlement_mat, name="recipe_brush_level")
         if out.sdf_prop_mesh.vertex_count() >= 3 and out.sdf_prop_mesh.triangle_count() > 0:
             if len(out.sdf_splats) == out.sdf_prop_mesh.vertex_count():
@@ -2440,7 +2427,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 var old_h = Int(self.state_get_i64("__flint_guest_eco_h_" + String(eh), Int64(-1)))
                 if old_h >= 0:
                     _ = self.remove(old_h)
-            var active_cam = self.camera_pos()
+            var active_cam = self.camera_eye()
             _ = out.ecology_batches.build_batches(
                 eco_scatter,
                 eco_biome,
@@ -2493,10 +2480,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                     continue
                 ref asset = out.ecology_batches.cache.assets[batch.asset_idx]
                 var mats_list = List[Mat4](capacity=len(batch.instances))
-                var avg_pos = Vec3(0.0, 0.0, 0.0)
                 for ii in range(len(batch.instances)):
                     var tr = batch.instances[ii]
-                    avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
                     var sc = max(Float32(0.25), tr.scale)
                     mats_list.append(
                         trs(
@@ -2506,21 +2491,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                         )
                     )
                 if batch.lod_state == PLANT_LOD_IMPOSTOR:
-                    var inv_n = Float32(1.0) / Float32(len(batch.instances))
-                    var view_d = active_cam - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
-                    if view_d.length_squared() < Float32(1e-6):
-                        view_d = Vec3(0.0, 0.35, 1.0)
-                    var imp_mesh = _guest_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, 4)
-                    var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
-                    if asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
-                        imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
-                        imp_mat.pending_albedo_w = asset.impostor_dim
-                        imp_mat.pending_albedo_h = asset.impostor_dim
-                    if asset.impostor_dim > 0 and len(asset.impostor_normal_rgba) >= asset.impostor_dim * asset.impostor_dim:
-                        imp_mat.pending_normal_px = asset.impostor_normal_rgba.copy()
-                        imp_mat.pending_normal_w = asset.impostor_dim
-                        imp_mat.pending_normal_h = asset.impostor_dim
-                    var ih = self.instances(imp_mesh, imp_mat, mats_list)
+                    var ih = self.submit_impostor_visbuffer(
+                        mats_list,
+                        asset.impostor_radius,
+                        4,
+                        asset.impostor_rgba,
+                        asset.impostor_normal_rgba,
+                        asset.impostor_depth_rgba,
+                        asset.impostor_dim,
+                        asset.impostor_center,
+                        batch.asset_idx,
+                    )
                     if ih >= 0:
                         spawned_eco.append(ih)
                 else:
@@ -2662,6 +2643,52 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         )
         keep(rope)
         return ok
+
+    def submit_impostor_visbuffer(
+        mut self,
+        transforms: List[Mat4],
+        radius: Float32,
+        grid_n: Int,
+        albedo_px: List[UInt32],
+        normal_px: List[UInt32],
+        depth_px: List[UInt32],
+        atlas_dim: Int,
+        center: Vec3 = Vec3(),
+        meshlet_id_base: Int = 0,
+    ) -> Int:
+        if not self._valid() or len(transforms) == 0:
+            return -1
+        var t_ptr = Pointer[Mat4, ImmutAnyOrigin](unsafe_from_address=Int(transforms.unsafe_ptr()))
+        var alb_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(albedo_px.unsafe_ptr()) if len(albedo_px) > 0 else 0
+        )
+        var nrm_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(normal_px.unsafe_ptr()) if len(normal_px) > 0 else 0
+        )
+        var dep_ptr = Pointer[UInt32, ImmutAnyOrigin](
+            unsafe_from_address=Int(depth_px.unsafe_ptr()) if len(depth_px) > 0 else 0
+        )
+        var h = self._bridge()[unsafe_offset=0].v6_ext.submit_impostor_visbuffer(
+            self._host_ctx,
+            t_ptr,
+            len(transforms),
+            radius,
+            grid_n,
+            alb_ptr,
+            len(albedo_px),
+            nrm_ptr,
+            len(normal_px),
+            dep_ptr,
+            len(depth_px),
+            atlas_dim,
+            center,
+            meshlet_id_base,
+        )
+        keep(transforms)
+        keep(albedo_px)
+        keep(normal_px)
+        keep(depth_px)
+        return h
     # END GENERATED SKETCH BRIDGE V6
 
 

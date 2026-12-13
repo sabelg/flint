@@ -12,7 +12,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.procedural.pbr_catalog import (
     PeriodicPbrSet,
-    bake_periodic_pbr_maps,
+    bake_periodic_pbr_maps_parallel,
     periodic_fbm2d,
     periodic_ridged2d,
 )
@@ -351,7 +351,7 @@ def apply_pbr_weathering(src: PeriodicPbrSet, params: PbrWeatherParams) -> Weath
     res.mean_wet = acc_wet * inv_n
     res.mean_moss = acc_moss * inv_n
 
-    res.pbr = bake_periodic_pbr_maps(
+    res.pbr = bake_periodic_pbr_maps_parallel(
         new_albedo,
         new_heights,
         new_roughs,

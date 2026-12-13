@@ -9,7 +9,7 @@ from std.math import max, min
 from flint.core.ecs import run_parallel_ctx
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
-from flint.procedural.pbr_catalog import PeriodicPbrSet, bake_periodic_pbr_maps
+from flint.procedural.pbr_catalog import PeriodicPbrSet, bake_periodic_pbr_maps_parallel
 from flint.procedural.textures import TEX_KIND_ALBEDO, TexCanvas
 
 
@@ -276,7 +276,7 @@ def blend_pbr_materials(
     _ = row_wb_sums^
 
     res.mean_weight_b = acc_wb / Float32(max(1, n))
-    res.pbr = bake_periodic_pbr_maps(
+    res.pbr = bake_periodic_pbr_maps_parallel(
         new_albedo,
         new_heights,
         new_roughs,

@@ -102,10 +102,11 @@ def build_cdlod_geomorph_surface_shader(
     tile_span_m: Float32 = Float32(128.0),
     grid_step_m: Float32 = Float32(1.0),
     morph_delta_scale_m: Float32 = CDLOD_MORPH_DELTA_SCALE_M,
+    shader_name: String = "cdlod_gpu_geomorph",
 ) -> SurfaceShader:
     """Builds a ShaderIR `SurfaceShader` performing GPU vertex-shader CDLOD geomorphing
     (`compile_ir`, `compile_spirv_wpo_vertex`, `compile_wpo_wgsl`, `compile_wpo_glsl_es300`)."""
-    var shader = SurfaceShader("cdlod_gpu_geomorph", _eval_cdlod_geomorph_wpo, SURFACE_SHADING_PBR_STANDARD)
+    var shader = SurfaceShader(shader_name, _eval_cdlod_geomorph_wpo, SURFACE_SHADING_PBR_STANDARD)
     return shader.with_params(make_cdlod_morph_params(morph_factor, tile_span_m, grid_step_m, morph_delta_scale_m))
 
 comptime _DEG_TO_RAD: Float32 = 0.01745329252
@@ -2716,7 +2717,10 @@ struct PagedTerrainStreamer(Copyable, Movable):
                 elif morph_changed:
                     # GPU ShaderIR vertex-WPO morph update ONLY: zero CPU NativeMesh rebuild!
                     self.entries[eidx].morph_factor = nd.morph_factor
-                    self.entries[eidx].morph_params.values[0] = max(Float32(0.0), min(Float32(1.0), nd.morph_factor))
+                    if len(self.entries[eidx].morph_params.values) > 0:
+                        self.entries[eidx].morph_params.values[0] = max(Float32(0.0), min(Float32(1.0), nd.morph_factor))
+                    else:
+                        self.entries[eidx].morph_params = make_cdlod_morph_params(nd.morph_factor, block_span_m, lod_step_m)
                     self.tiles_morphed += 1
                     self.morph_uniform_updates += 1
                 if want_collider and not self.entries[eidx].has_collider:

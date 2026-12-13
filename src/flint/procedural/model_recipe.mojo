@@ -6,6 +6,31 @@ from flint.procedural.scalar_expr import _number, eval_scalar_expr
 from flint.procedural.sdf import SdfDcConfig, SdfGraph
 
 
+def serialize_recipe_params(params: Dict[String, Float32]) -> String:
+    """Deterministically serializes `params` sorted by key for `ModelPartCache` lookup keys."""
+    if len(params) == 0:
+        return String("")
+    var keys = List[String](capacity=len(params))
+    for k in params.keys():
+        keys.append(k)
+    for i in range(1, len(keys)):
+        var key = keys[i]
+        var j = i - 1
+        while j >= 0 and keys[j] > key:
+            keys[j + 1] = keys[j]
+            j -= 1
+        keys[j + 1] = key
+    var out = String("")
+    for i in range(len(keys)):
+        if i > 0:
+            out += ";"
+        var k = keys[i]
+        var v = params.get(k)
+        if v:
+            out += k + "=" + String(v.value())
+    return out^
+
+
 struct ModelRecipe(Movable):
     var graph: SdfGraph
     var low: Vec3
@@ -17,6 +42,10 @@ struct ModelRecipe(Movable):
         self.low = Vec3()
         self.high = Vec3()
         self.params = Dict[String, Float32]()
+
+    def params_cache_key(self) -> String:
+        """Returns a canonical sorted key=value string of `self.params` for cache-key disambiguation."""
+        return serialize_recipe_params(self.params)
 
     def _eval_num(self, word: String) raises -> Float32:
         if word in self.params:

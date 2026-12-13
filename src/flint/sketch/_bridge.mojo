@@ -3,6 +3,7 @@
 Kept free of heavy engine/renderer/ECS imports so guest `.so` sketches compile in ~1.6-2.1s.
 """
 from std.sys import size_of
+from flint.core.math import Mat4
 from flint.app.hot_reload import (
     FLINT_PLUGIN_API_V2_MAGIC,
     FLINT_PLUGIN_API_VERSION,
@@ -111,6 +112,9 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
     var orm_px_ptr: Int
     var orm_w: Int
     var orm_h: Int
+    var emi_px_ptr: Int
+    var emi_w: Int
+    var emi_h: Int
 
     def __init__(out self):
         self.kind = 0
@@ -140,6 +144,9 @@ struct GuestMaterialDesc(Copyable, ImplicitlyCopyable, Movable):
         self.orm_px_ptr = 0
         self.orm_w = 0
         self.orm_h = 0
+        self.emi_px_ptr = 0
+        self.emi_w = 0
+        self.emi_h = 0
 
 
 @fieldwise_init
@@ -507,6 +514,22 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Float32,
         Int,
     ) thin abi("C") -> Int32
+    var submit_impostor_visbuffer: def(
+        Int,
+        Pointer[Mat4, ImmutAnyOrigin],
+        Int,
+        Float32,
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Int,
+        Vec3,
+        Int,
+    ) thin abi("C") -> Int
 # END GENERATED SKETCH BRIDGE V6
 
 

@@ -21,6 +21,7 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh, NativeTexture
 from flint.core.math import Vec2, Vec3
 from flint.procedural.arch_kit import (
+    CGA_FACADE_WINDOWBOX_OFFSET_M,
     bake_cyber_billboard_512,
     bake_interior_windowbox_atlas_512,
     bake_windowbox_emissive_rgb_512,
@@ -568,10 +569,10 @@ def _build_parcel_windowbox_quads(p: UrbanParcel, story_h: Float32) -> NativeMes
     var u_rep_x = max(Float32(1.0), p.width_m / Float32(6.0))
     var u_rep_z = max(Float32(1.0), p.depth_m / Float32(6.0))
     var v_rep = max(Float32(1.0), Float32(max(1, p.stories - start_story)) * Float32(0.5))
-    # Clear the exterior cladding wall (`wall_z + wall_half_d = 0.11m`) while remaining recessed
-    # inside the projecting 3D curtain-wall mullions (`0.30..0.44m`) & spandrels (`0.36m`).
-    var off_z = p.depth_m * Float32(0.5) + Float32(0.125)
-    var off_x = p.width_m * Float32(0.5) + Float32(0.125)
+    # Clear the exterior cladding wall (`half_ext + 0.02 + wall_z(0.05) + wall_half_d(0.06) = half_ext + 0.13m`)
+    # cleanly outward to `half_ext + 0.16m`, while remaining recessed inside the 3D curtain-wall mullions (`0.32..0.46m`) & spandrels (`0.38m`).
+    var off_z = p.depth_m * Float32(0.5) + CGA_FACADE_WINDOWBOX_OFFSET_M
+    var off_x = p.width_m * Float32(0.5) + CGA_FACADE_WINDOWBOX_OFFSET_M
 
     # +Z front face
     _append_textured_quad_local(

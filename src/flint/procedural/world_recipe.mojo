@@ -55,7 +55,13 @@ from flint.procedural.terrain_graph import (
 from flint.procedural.geology import StrataColumn
 from flint.procedural.foliage import EcologyBatchRenderer
 from flint.procedural.forest_succession import ForestSuccessionResult
-from flint.procedural.brush_level import BrushLevel, BrushPlane, BrushSolid, LevelEntity
+from flint.procedural.brush_level import (
+    BrushLevel,
+    BrushPlane,
+    BrushSolid,
+    LevelEntity,
+    compile_level_meshes_by_material,
+)
 from flint.procedural.city_building import (
     cga_building_to_city_program_json,
     compile_city_program_to_mesh,
@@ -384,6 +390,9 @@ struct RecipeNodeArtifact(Copyable, Movable):
     var ecology_batches: EcologyBatchRenderer
     var layout_result: LayoutSolveResult
     var urban_block: UrbanBlockOutput
+    var brush_level_material_names: List[String]
+    var brush_level_material_meshes: List[NativeMesh]
+    var brush_level_entities: List[LevelEntity]
 
     def __init__(out self):
         self.valid = False
@@ -403,6 +412,9 @@ struct RecipeNodeArtifact(Copyable, Movable):
         self.ecology_batches = EcologyBatchRenderer()
         self.layout_result = LayoutSolveResult()
         self.urban_block = UrbanBlockOutput()
+        self.brush_level_material_names = List[String]()
+        self.brush_level_material_meshes = List[NativeMesh]()
+        self.brush_level_entities = List[LevelEntity]()
 
 
 struct RecipeCache(Copyable, Movable):
@@ -451,6 +463,9 @@ struct WorldRecipeOutput(Copyable, Movable):
     var nodes_cached: Int
     var bridge_count: Int
     var brush_level_mesh: NativeMesh
+    var brush_level_material_names: List[String]
+    var brush_level_material_meshes: List[NativeMesh]
+    var brush_level_entities: List[LevelEntity]
     var paged_terrain_atlas: PagedTerrainAtlas
     var terrain_streamer: PagedTerrainStreamer
     var ecology_result: ForestSuccessionResult
@@ -481,6 +496,9 @@ struct WorldRecipeOutput(Copyable, Movable):
         self.nodes_cached = 0
         self.bridge_count = 0
         self.brush_level_mesh = NativeMesh()
+        self.brush_level_material_names = List[String]()
+        self.brush_level_material_meshes = List[NativeMesh]()
+        self.brush_level_entities = List[LevelEntity]()
         self.paged_terrain_atlas = PagedTerrainAtlas(1, 1, 8, 1, 4.0)
         self.terrain_streamer = PagedTerrainStreamer()
         self.ecology_result = ForestSuccessionResult()
@@ -882,6 +900,9 @@ struct WorldRecipeGraph(Copyable, Movable):
                             out.settlement_splats = self.cache.entries[nid].splat_u24.copy()
             elif op == RECIPE_OP_BRUSH_LEVEL:
                 out.brush_level_mesh = self.cache.entries[nid].mesh.copy()
+                out.brush_level_material_names = self.cache.entries[nid].brush_level_material_names.copy()
+                out.brush_level_material_meshes = self.cache.entries[nid].brush_level_material_meshes.copy()
+                out.brush_level_entities = self.cache.entries[nid].brush_level_entities.copy()
                 for z_i in range(len(self.cache.entries[nid].exclusion_zones)):
                     out.exclusion_zones.append(self.cache.entries[nid].exclusion_zones[z_i].copy())
             elif op == RECIPE_OP_LAYOUT_SOLVE:
@@ -1057,6 +1078,13 @@ struct WorldRecipeGraph(Copyable, Movable):
 
         elif nd.op_kind == RECIPE_OP_BRUSH_LEVEL:
             var uv_scale = max(Float32(0.05), nd.get_param("uv_scale", Float32(0.5)))
+            var by_mat = compile_level_meshes_by_material(nd.payload.brush_level, uv_scale)
+            art.brush_level_material_names.clear()
+            art.brush_level_material_meshes.clear()
+            for mi in range(len(by_mat)):
+                art.brush_level_material_names.append(by_mat[mi][0])
+                art.brush_level_material_meshes.append(by_mat[mi][1].copy())
+            art.brush_level_entities = nd.payload.brush_level.entities.copy()
             var mesh = nd.payload.brush_level.build_mesh(uv_scale)
             var bnds = nd.payload.brush_level.compute_bounds()
             art.exclusion_zones.append(BiomeExclusionZone.aabb(bnds[0], bnds[1]))

@@ -1395,6 +1395,15 @@ def build_facade_mullion_spandrel_grid_with_portals(
     return out^
 
 
+comptime CGA_FACADE_SHELL_Z_BIAS_M: Float32 = Float32(0.02)
+comptime CGA_FACADE_WALL_Z_M: Float32 = Float32(0.05)
+comptime CGA_FACADE_WALL_HALF_D_M: Float32 = Float32(0.06)
+comptime CGA_FACADE_WALL_OUTER_OFFSET_M: Float32 = (
+    CGA_FACADE_SHELL_Z_BIAS_M + CGA_FACADE_WALL_Z_M + CGA_FACADE_WALL_HALF_D_M
+)
+comptime CGA_FACADE_WINDOWBOX_OFFSET_M: Float32 = Float32(0.16)
+
+
 def build_4sided_cga_facade_shell(
     width: Float32 = Float32(12.0),
     height: Float32 = Float32(9.6),

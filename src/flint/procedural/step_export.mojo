@@ -8,7 +8,7 @@ millimetres or metres and Y-up or Z-up, together with a structured `StepExportRe
 from std.collections import Dict, List
 from std.math import abs, round, sqrt
 
-from flint.core.math import Vec3
+from flint.core.math import Quat, Vec3
 from flint.procedural.brep import (
     BRepSolid,
     EDGE_ARC,
@@ -19,6 +19,8 @@ from flint.procedural.brep import (
     SURFACE_SPHERE,
     SURFACE_TORUS,
     Vec3d,
+    brep_mirrored,
+    brep_transformed,
 )
 from flint.procedural.brep_assembly import BRepAssembly
 from flint.procedural.brep_query import brep_validate
@@ -138,50 +140,28 @@ def _step_escape(s: String) -> String:
     return String(unsafe_from_utf8=out)
 
 
-def export_brep_step(
-    solid: BRepSolid, cfg: StepExportConfig = StepExportConfig()
-) -> Tuple[String, StepExportReport]:
-    """Exports `solid` to an ISO 10303-21 STEP AP214 string and returns `(step_text, report)`."""
-    var rep = StepExportReport()
-    rep.units_name = "mm" if cfg.units == STEP_UNIT_MM else "m"
-    rep.up_axis_name = "Z" if cfg.up_axis == STEP_UP_Z else "Y"
-    var scale = 1000.0 if cfg.units == STEP_UNIT_MM else 1.0
-    var z_up = cfg.up_axis == STEP_UP_Z
+@fieldwise_init
+struct _EmittedSolidResult(Copyable, ImplicitlyCopyable, Movable):
+    var msb_id: Int
+    var vertex_count: Int
+    var edge_count: Int
+    var face_count: Int
+    var hole_bound_count: Int
 
-    var val = brep_validate(solid)
-    rep.watertight = val.valid and val.is_closed
-    if not rep.watertight:
-        rep.warnings.append("solid_not_strictly_watertight")
 
-    var pname = _step_escape(cfg.product_name if cfg.product_name.byte_length() > 0 else solid.name)
-    var lines = List[String]()
-
-    # Boilerplate AP214 context & product header (#1..#17)
-    lines.append("#1=APPLICATION_CONTEXT('automotive design');")
-    lines.append("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);")
-    lines.append("#3=PRODUCT_CONTEXT('',#1,'mechanical');")
-    lines.append("#4=PRODUCT('" + pname + "','" + pname + "','',(#3));")
-    lines.append("#5=PRODUCT_DEFINITION_FORMATION('','',#4);")
-    lines.append("#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');")
-    lines.append("#7=PRODUCT_DEFINITION('design','',#5,#6);")
-    lines.append("#8=PRODUCT_DEFINITION_SHAPE('','',#7);")
-    if cfg.units == STEP_UNIT_MM:
-        lines.append("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));")
-    else:
-        lines.append("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));")
-    lines.append("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));")
-    lines.append("#11=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));")
-    lines.append("#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#9,'distance_accuracy_value','Flint B-Rep');")
-    lines.append("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));")
-    lines.append("#14=CARTESIAN_POINT('',(0.0,0.0,0.0));")
-    lines.append("#15=DIRECTION('',(0.0,0.0,1.0));")
-    lines.append("#16=DIRECTION('',(1.0,0.0,0.0));")
-    lines.append("#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);")
-    var next_id = 18
-
+def _emit_solid_brep_entities(
+    solid: BRepSolid,
+    pname: String,
+    scale: Float64,
+    z_up: Bool,
+    mut lines: List[String],
+    mut next_id: Int,
+) -> _EmittedSolidResult:
+    """Single-path ISO 10303-21 entity emitter for one `BRepSolid` (vertices, deduplicated analytic/linear
+    `EDGE_CURVE`s, `ADVANCED_FACE`s with analytic surfaces or `PLANE`s, `CLOSED_SHELL`, `MANIFOLD_SOLID_BREP`)."""
     # 1. Vertices -> CARTESIAN_POINT (precision Float64) + VERTEX_POINT
-    var vert_cp_id = List[Int]()
-    var vert_vp_id = List[Int]()
+    var vert_cp_id = List[Int](capacity=len(solid.vertices))
+    var vert_vp_id = List[Int](capacity=len(solid.vertices))
     for vi in range(len(solid.vertices)):
         var cp = _convert_pt_f64(solid.vertex_f64(vi), scale, z_up)
         var cid = next_id; next_id += 1
@@ -190,7 +170,6 @@ def export_brep_step(
         lines.append("#" + String(vid) + "=VERTEX_POINT('',#" + String(cid) + ");")
         vert_cp_id.append(cid)
         vert_vp_id.append(vid)
-    rep.vertex_count = len(solid.vertices)
 
     # 1b. Lazy table of analytic CIRCLE / ARC entity IDs (only emitted when linked to an EDGE_CURVE -> zero orphans!)
     var circle_step_ids = List[Int](length=len(solid.edge_curves), fill=-1)
@@ -198,10 +177,10 @@ def export_brep_step(
     # 2. Unique undirected edges -> linked analytic CIRCLE EDGE_CURVE or LINE EDGE_CURVE
     var edge_curve_id = Dict[UInt64, Int]()
     var edge_lo_v = Dict[UInt64, Int]()
+    var edge_count = 0
 
     for fi in range(len(solid.faces)):
         ref f = solid.faces[fi]
-        # Register outer + hole loop edges
         var loops = List[List[Int]]()
         loops.append(f.outer.copy())
         for hi in range(len(f.holes)):
@@ -245,7 +224,8 @@ def export_brep_step(
                                 if abs(alo) <= 1.0e-3 and abs(ahi) <= 1.0e-3:
                                     var rlo = sqrt(max(0.0, dlo.x * dlo.x + dlo.y * dlo.y + dlo.z * dlo.z - alo * alo))
                                     var rhi = sqrt(max(0.0, dhi.x * dhi.x + dhi.y * dhi.y + dhi.z * dhi.z - ahi * ahi))
-                                    if abs(rlo - ec.radius) <= max(1.0e-3, ec.radius * 0.02) and abs(rhi - ec.radius) <= max(1.0e-3, ec.radius * 0.02):
+                                    var tol = max(1.0e-3, ec.radius * 0.02)
+                                    if abs(rlo - ec.radius) <= tol and abs(rhi - ec.radius) <= tol:
                                         matched_ec = eci
                                         break
                     if matched_ec >= 0:
@@ -270,7 +250,7 @@ def export_brep_step(
                         lines.append("#" + String(ec_id) + "=EDGE_CURVE('',#" + String(vert_vp_id[lo]) + ",#" + String(vert_vp_id[hi]) + ",#" + String(cir_id) + ",.T.);")
                         edge_curve_id[ek] = ec_id
                         edge_lo_v[ek] = lo
-                        rep.edge_count += 1
+                        edge_count += 1
                     else:
                         var dvec = solid.vertices[hi] - solid.vertices[lo]
                         var dd = _convert_dir(dvec, z_up)
@@ -284,17 +264,17 @@ def export_brep_step(
                         lines.append("#" + String(ec_id) + "=EDGE_CURVE('',#" + String(vert_vp_id[lo]) + ",#" + String(vert_vp_id[hi]) + ",#" + String(line_id) + ",.T.);")
                         edge_curve_id[ek] = ec_id
                         edge_lo_v[ek] = lo
-                        rep.edge_count += 1
+                        edge_count += 1
 
-    # 3. Faces -> ORIENTED_EDGE + EDGE_LOOP + FACE_OUTER_BOUND / FACE_BOUND + PLANE + ADVANCED_FACE
+    # 3. Faces -> ORIENTED_EDGE + EDGE_LOOP + FACE_OUTER_BOUND / FACE_BOUND + analytic surface or PLANE + ADVANCED_FACE
     var adv_face_ids = List[Int]()
+    var face_count = 0
+    var hole_bound_count = 0
     for fi in range(len(solid.faces)):
         ref f = solid.faces[fi]
         if len(f.outer) < 3:
             continue
         var bound_ids = List[Int]()
-
-        # Build outer loop + hole loops
         var loops = List[List[Int]]()
         loops.append(f.outer.copy())
         for hi in range(len(f.holes)):
@@ -303,6 +283,8 @@ def export_brep_step(
         for li in range(len(loops)):
             ref lp = loops[li]
             var m = len(lp)
+            if m < 3:
+                continue
             var oe_refs = String("")
             var oe_cnt = 0
             for k in range(m):
@@ -331,13 +313,13 @@ def export_brep_step(
                 lines.append("#" + String(fb_id) + "=FACE_OUTER_BOUND('',#" + String(el_id) + ",.T.);")
             else:
                 lines.append("#" + String(fb_id) + "=FACE_BOUND('',#" + String(el_id) + ",.T.);")
-                rep.hole_bound_count += 1
+                hole_bound_count += 1
             bound_ids.append(fb_id)
 
         if len(bound_ids) == 0:
             continue
 
-        # Face surface placement: analytic CYLINDRICAL/SPHERICAL/CONICAL_SURFACE or PLANE
+        # Face surface placement: analytic CYLINDRICAL/SPHERICAL/TOROIDAL/CONICAL_SURFACE or PLANE
         var surf_id: Int
         if f.surface.kind != SURFACE_PLANE and f.surface.radius > 1.0e-7:
             var sp = _convert_pt_f64(f.surface.origin, scale, z_up)
@@ -381,9 +363,9 @@ def export_brep_step(
         var af_id = next_id; next_id += 1
         lines.append("#" + String(af_id) + "=ADVANCED_FACE('" + _step_escape(f.tag) + "',(" + b_refs + "),#" + String(surf_id) + ",.T.);")
         adv_face_ids.append(af_id)
-        rep.face_count += 1
+        face_count += 1
 
-    # 4. Closed Shell -> Manifold Solid B-Rep -> Advanced B-Rep Shape Representation
+    # 4. Closed Shell -> Manifold Solid B-Rep
     var f_refs = String("")
     for i in range(len(adv_face_ids)):
         if i > 0:
@@ -393,8 +375,58 @@ def export_brep_step(
     lines.append("#" + String(sh_id) + "=CLOSED_SHELL('',(" + f_refs + "));")
     var msb_id = next_id; next_id += 1
     lines.append("#" + String(msb_id) + "=MANIFOLD_SOLID_BREP('" + pname + "',#" + String(sh_id) + ");")
+    return _EmittedSolidResult(msb_id, len(solid.vertices), edge_count, face_count, hole_bound_count)
+
+
+def export_brep_step(
+    solid: BRepSolid, cfg: StepExportConfig = StepExportConfig()
+) -> Tuple[String, StepExportReport]:
+    """Exports `solid` to an ISO 10303-21 STEP AP214 string and returns `(step_text, report)`."""
+    var rep = StepExportReport()
+    rep.units_name = "mm" if cfg.units == STEP_UNIT_MM else "m"
+    rep.up_axis_name = "Z" if cfg.up_axis == STEP_UP_Z else "Y"
+    var scale = 1000.0 if cfg.units == STEP_UNIT_MM else 1.0
+    var z_up = cfg.up_axis == STEP_UP_Z
+
+    var val = brep_validate(solid)
+    rep.watertight = val.valid and val.is_closed
+    if not rep.watertight:
+        rep.warnings.append("solid_not_strictly_watertight")
+
+    var pname = _step_escape(cfg.product_name if cfg.product_name.byte_length() > 0 else solid.name)
+    var lines = List[String]()
+
+    # Boilerplate AP214 context & product header (#1..#17)
+    lines.append("#1=APPLICATION_CONTEXT('automotive design');")
+    lines.append("#2=APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,#1);")
+    lines.append("#3=PRODUCT_CONTEXT('',#1,'mechanical');")
+    lines.append("#4=PRODUCT('" + pname + "','" + pname + "','',(#3));")
+    lines.append("#5=PRODUCT_DEFINITION_FORMATION('','',#4);")
+    lines.append("#6=PRODUCT_DEFINITION_CONTEXT('part definition',#1,'design');")
+    lines.append("#7=PRODUCT_DEFINITION('design','',#5,#6);")
+    lines.append("#8=PRODUCT_DEFINITION_SHAPE('','',#7);")
+    if cfg.units == STEP_UNIT_MM:
+        lines.append("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.));")
+    else:
+        lines.append("#9=(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.METRE.));")
+    lines.append("#10=(NAMED_UNIT(*)PLANE_ANGLE_UNIT()SI_UNIT($,.RADIAN.));")
+    lines.append("#11=(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.));")
+    lines.append("#12=UNCERTAINTY_MEASURE_WITH_UNIT(LENGTH_MEASURE(1.E-06),#9,'distance_accuracy_value','Flint B-Rep');")
+    lines.append("#13=(GEOMETRIC_REPRESENTATION_CONTEXT(3)GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT((#12))GLOBAL_UNIT_ASSIGNED_CONTEXT((#9,#10,#11))REPRESENTATION_CONTEXT('Context3D','3D Context'));")
+    lines.append("#14=CARTESIAN_POINT('',(0.0,0.0,0.0));")
+    lines.append("#15=DIRECTION('',(0.0,0.0,1.0));")
+    lines.append("#16=DIRECTION('',(1.0,0.0,0.0));")
+    lines.append("#17=AXIS2_PLACEMENT_3D('',#14,#15,#16);")
+    var next_id = 18
+
+    var emitted = _emit_solid_brep_entities(solid, pname, scale, z_up, lines, next_id)
+    rep.vertex_count = emitted.vertex_count
+    rep.edge_count = emitted.edge_count
+    rep.face_count = emitted.face_count
+    rep.hole_bound_count = emitted.hole_bound_count
+
     var rep_id = next_id; next_id += 1
-    lines.append("#" + String(rep_id) + "=ADVANCED_BREP_SHAPE_REPRESENTATION('" + pname + "',(#" + String(msb_id) + ",#17),#13);")
+    lines.append("#" + String(rep_id) + "=ADVANCED_BREP_SHAPE_REPRESENTATION('" + pname + "',(#" + String(emitted.msb_id) + ",#17),#13);")
     var sdr_id = next_id; next_id += 1
     lines.append("#" + String(sdr_id) + "=SHAPE_DEFINITION_REPRESENTATION(#8,#" + String(rep_id) + ");")
 
@@ -437,7 +469,8 @@ def export_brep_assembly_tree_step(
 ) -> String:
     """Exports a full instanced `BRepAssembly` to ISO 10303-21 STEP AP214 with shared prototype
     `MANIFOLD_SOLID_BREP`/`ADVANCED_BREP_SHAPE_REPRESENTATION` entities and per-instance
-    `NEXT_ASSEMBLY_USAGE_OCCURRENCE` + `ITEM_DEFINED_TRANSFORMATION` placements."""
+    `NEXT_ASSEMBLY_USAGE_OCCURRENCE` + `ITEM_DEFINED_TRANSFORMATION` placements (honoring
+    `BRepInstance.mirrored` via `brep_mirrored` and scaling `AnalyticSurface`/`EdgeCurve` in lockstep)."""
     var aname = _step_escape(assembly_name)
     var scale = 1000.0 if cfg.units == STEP_UNIT_MM else 1.0
     var z_up = cfg.up_axis == STEP_UP_Z
@@ -466,8 +499,8 @@ def export_brep_assembly_tree_step(
     lines.append("#19=SHAPE_DEFINITION_REPRESENTATION(#8,#18);")
     var next_id = 20
 
-    # Cache emitted prototype solids by `(solid_index, quantized_scale)` so shared instances
-    # reuse one `MANIFOLD_SOLID_BREP` & `ADVANCED_BREP_SHAPE_REPRESENTATION` via NAUO + IDT.
+    # Cache emitted prototype solids by `(solid_index, quantized_scale)` for non-mirrored instances
+    # so shared instances reuse one `MANIFOLD_SOLID_BREP` & `ADVANCED_BREP_SHAPE_REPRESENTATION` via NAUO + IDT.
     var proto_pd_ids = Dict[String, Int]()
     var proto_rep_ids = Dict[String, Int]()
 
@@ -479,34 +512,34 @@ def export_brep_assembly_tree_step(
         var sy_q = Int(round(Float64(inst.scale.y) * 10000.0))
         var sz_q = Int(round(Float64(inst.scale.z) * 10000.0))
         var proto_key = String(inst.solid_index) + ":" + String(sx_q) + ":" + String(sy_q) + ":" + String(sz_q)
+        if inst.mirrored:
+            # Reflection across an arbitrary world plane cannot be represented by a proper rigid
+            # `AXIS2_PLACEMENT_3D`; evaluate `brep_transformed` + `brep_mirrored` matching `world_solid`.
+            proto_key += ":mirror:" + String(ii)
         var iname = _step_escape(inst.id if inst.id.byte_length() > 0 else "Inst_" + String(ii))
 
         var pd_id: Int
         var part_rep_id: Int
         var cached_pd = proto_pd_ids.get(proto_key)
         var cached_rep = proto_rep_ids.get(proto_key)
-        if cached_pd and cached_rep:
+        if (not inst.mirrored) and cached_pd and cached_rep:
             pd_id = cached_pd.value()
             part_rep_id = cached_rep.value()
         else:
-            # Emit shared prototype solid in its LOCAL part frame so `ITEM_DEFINED_TRANSFORMATION`
-            # applies each instance's `rotation` and `translation` cleanly (zero duplication).
             var s = assembly.solids[inst.solid_index].copy()
-            if (
+            var has_scale = (
                 abs(inst.scale.x - Float32(1.0)) > Float32(1.0e-6)
                 or abs(inst.scale.y - Float32(1.0)) > Float32(1.0e-6)
                 or abs(inst.scale.z - Float32(1.0)) > Float32(1.0e-6)
-            ):
-                for vi in range(len(s.vertices)):
-                    var p = s.vertex_f64(vi)
-                    var sp = Vec3d(
-                        p.x * Float64(inst.scale.x),
-                        p.y * Float64(inst.scale.y),
-                        p.z * Float64(inst.scale.z),
-                    )
-                    s.vertices[vi] = sp.to_vec3()
-                    if vi < len(s.vertices_f64):
-                        s.vertices_f64[vi] = sp
+            )
+            if inst.mirrored:
+                # Match `BRepAssembly.world_solid`: apply TRS then mirror across `(mirror_plane_point, mirror_plane_normal)`
+                s = brep_transformed(s, inst.translation, inst.rotation, inst.scale)
+                s = brep_mirrored(s, inst.mirror_plane_point, inst.mirror_plane_normal)
+            elif has_scale:
+                # Scale vertices, `AnalyticSurface` (`origin`/`axis`/`radius`/`minor_radius`), and `EdgeCurve` in lockstep
+                s = brep_transformed(s, Vec3(), Quat.identity(), inst.scale)
+
             var pname = _step_escape(s.name if s.name.byte_length() > 0 else "Solid_" + String(inst.solid_index))
             var prod_id = next_id; next_id += 1
             lines.append("#" + String(prod_id) + "=PRODUCT('" + pname + "','" + pname + "','',(#3));")
@@ -517,202 +550,15 @@ def export_brep_assembly_tree_step(
             var pds_id = next_id; next_id += 1
             lines.append("#" + String(pds_id) + "=PRODUCT_DEFINITION_SHAPE('','',#" + String(pd_id) + ");")
 
-            # Vertices
-            var vcp = List[Int]()
-            var vvp = List[Int]()
-            for vi in range(len(s.vertices)):
-                var cp = _convert_pt_f64(s.vertex_f64(vi), scale, z_up)
-                var cid = next_id; next_id += 1
-                lines.append("#" + String(cid) + "=CARTESIAN_POINT('',(" + _step_f6(cp[0]) + "," + _step_f6(cp[1]) + "," + _step_f6(cp[2]) + "));")
-                var vid = next_id; next_id += 1
-                lines.append("#" + String(vid) + "=VERTEX_POINT('',#" + String(cid) + ");")
-                vcp.append(cid); vvp.append(vid)
+            var emitted = _emit_solid_brep_entities(s, pname, scale, z_up, lines, next_id)
 
-            # Deduplicated EDGE_CURVE table per prototype solid (analytic CIRCLE/ARC + LINE)
-            var circle_step_ids = List[Int](length=len(s.edge_curves), fill=-1)
-            var edge_curve_id = Dict[UInt64, Int]()
-            var edge_lo_v = Dict[UInt64, Int]()
-            for fi in range(len(s.faces)):
-                ref f = s.faces[fi]
-                var loops = List[List[Int]]()
-                loops.append(f.outer.copy())
-                for hi in range(len(f.holes)):
-                    loops.append(f.holes[hi].copy())
-                for li in range(len(loops)):
-                    ref lp = loops[li]
-                    var m = len(lp)
-                    for k in range(m):
-                        var a = lp[k]
-                        var b = lp[(k + 1) % m]
-                        if a == b:
-                            continue
-                        var ek = _edge_key(a, b)
-                        if not edge_curve_id.get(ek):
-                            var lo = a if a < b else b
-                            var hi = b if a < b else a
-                            var matched_ec = -1
-                            if li == 0 and k < len(f.outer_edges):
-                                var cand = f.outer_edges[k]
-                                if cand >= 0 and cand < len(s.edge_curves):
-                                    var ck = s.edge_curves[cand].kind
-                                    if (ck == EDGE_CIRCLE or ck == EDGE_ARC) and s.edge_curves[cand].radius > 1.0e-7:
-                                        matched_ec = cand
-                            elif li > 0 and (li - 1) < len(f.hole_edges) and k < len(f.hole_edges[li - 1]):
-                                var cand = f.hole_edges[li - 1][k]
-                                if cand >= 0 and cand < len(s.edge_curves):
-                                    var ck = s.edge_curves[cand].kind
-                                    if (ck == EDGE_CIRCLE or ck == EDGE_ARC) and s.edge_curves[cand].radius > 1.0e-7:
-                                        matched_ec = cand
-                            if matched_ec < 0:
-                                var plo = s.vertex_f64(lo)
-                                var phi = s.vertex_f64(hi)
-                                for eci in range(len(s.edge_curves)):
-                                    ref ec = s.edge_curves[eci]
-                                    if (ec.kind == EDGE_CIRCLE or ec.kind == EDGE_ARC) and ec.radius > 1.0e-7:
-                                        var dlo = Vec3d(plo.x - ec.center.x, plo.y - ec.center.y, plo.z - ec.center.z)
-                                        var dhi = Vec3d(phi.x - ec.center.x, phi.y - ec.center.y, phi.z - ec.center.z)
-                                        var alo = dlo.x * ec.axis.x + dlo.y * ec.axis.y + dlo.z * ec.axis.z
-                                        var ahi = dhi.x * ec.axis.x + dhi.y * ec.axis.y + dhi.z * ec.axis.z
-                                        if abs(alo) <= 1.0e-3 and abs(ahi) <= 1.0e-3:
-                                            var rlo = sqrt(max(0.0, dlo.x * dlo.x + dlo.y * dlo.y + dlo.z * dlo.z - alo * alo))
-                                            var rhi = sqrt(max(0.0, dhi.x * dhi.x + dhi.y * dhi.y + dhi.z * dhi.z - ahi * ahi))
-                                            var tol = max(1.0e-3, ec.radius * 0.02)
-                                            if abs(rlo - ec.radius) <= tol and abs(rhi - ec.radius) <= tol:
-                                                matched_ec = eci
-                                                break
-                            if matched_ec >= 0:
-                                var cir_id = circle_step_ids[matched_ec]
-                                if cir_id < 0:
-                                    ref ec = s.edge_curves[matched_ec]
-                                    var cc = _convert_pt_f64(ec.center, scale, z_up)
-                                    var ca = _convert_dir(ec.axis.to_vec3(), z_up)
-                                    var rx = _convert_dir(Vec3(1.0, 0.0, 0.0) if abs(ec.axis.x) < 0.9 else Vec3(0.0, 0.0, 1.0), z_up)
-                                    var c_pt = next_id; next_id += 1
-                                    lines.append("#" + String(c_pt) + "=CARTESIAN_POINT('',(" + _step_f6(cc[0]) + "," + _step_f6(cc[1]) + "," + _step_f6(cc[2]) + "));")
-                                    var c_ax = next_id; next_id += 1
-                                    lines.append("#" + String(c_ax) + "=DIRECTION('',(" + _step_f6(ca[0]) + "," + _step_f6(ca[1]) + "," + _step_f6(ca[2]) + "));")
-                                    var c_rx = next_id; next_id += 1
-                                    lines.append("#" + String(c_rx) + "=DIRECTION('',(" + _step_f6(rx[0]) + "," + _step_f6(rx[1]) + "," + _step_f6(rx[2]) + "));")
-                                    var c_pl = next_id; next_id += 1
-                                    lines.append("#" + String(c_pl) + "=AXIS2_PLACEMENT_3D('',#" + String(c_pt) + ",#" + String(c_ax) + ",#" + String(c_rx) + ");")
-                                    cir_id = next_id; next_id += 1
-                                    lines.append("#" + String(cir_id) + "=CIRCLE('',#" + String(c_pl) + "," + _step_f6(ec.radius * scale) + ");")
-                                    circle_step_ids[matched_ec] = cir_id
-                                var ec_id = next_id; next_id += 1
-                                lines.append("#" + String(ec_id) + "=EDGE_CURVE('',#" + String(vvp[lo]) + ",#" + String(vvp[hi]) + ",#" + String(cir_id) + ",.T.);")
-                                edge_curve_id[ek] = ec_id
-                                edge_lo_v[ek] = lo
-                            else:
-                                var dd = _convert_dir(s.vertices[hi] - s.vertices[lo], z_up)
-                                var d_id = next_id; next_id += 1
-                                lines.append("#" + String(d_id) + "=DIRECTION('',(" + _step_f6(dd[0]) + "," + _step_f6(dd[1]) + "," + _step_f6(dd[2]) + "));")
-                                var vc_id = next_id; next_id += 1
-                                lines.append("#" + String(vc_id) + "=VECTOR('',#" + String(d_id) + ",1.0);")
-                                var ln_id = next_id; next_id += 1
-                                lines.append("#" + String(ln_id) + "=LINE('',#" + String(vcp[lo]) + ",#" + String(vc_id) + ");")
-                                var ec_id = next_id; next_id += 1
-                                lines.append("#" + String(ec_id) + "=EDGE_CURVE('',#" + String(vvp[lo]) + ",#" + String(vvp[hi]) + ",#" + String(ln_id) + ",.T.);")
-                                edge_curve_id[ek] = ec_id
-                                edge_lo_v[ek] = lo
-
-            var afs = List[Int]()
-            for fi in range(len(s.faces)):
-                ref f = s.faces[fi]
-                if len(f.outer) < 3:
-                    continue
-                var loops = List[List[Int]]()
-                loops.append(f.outer.copy())
-                for hi in range(len(f.holes)):
-                    loops.append(f.holes[hi].copy())
-                var bnd_refs = String("")
-                for li in range(len(loops)):
-                    ref lp = loops[li]
-                    var m = len(lp)
-                    if m < 3:
-                        continue
-                    var oe_refs = String("")
-                    var oe_cnt = 0
-                    for k in range(m):
-                        var a = lp[k]; var b = lp[(k + 1) % m]
-                        if a == b:
-                            continue
-                        var ek = _edge_key(a, b)
-                        var ec_opt = edge_curve_id.get(ek)
-                        var lo_opt = edge_lo_v.get(ek)
-                        if not ec_opt or not lo_opt:
-                            continue
-                        var same_sense = ".T." if a == lo_opt.value() else ".F."
-                        var oe_id = next_id; next_id += 1
-                        lines.append("#" + String(oe_id) + "=ORIENTED_EDGE('',*,*,#" + String(ec_opt.value()) + "," + same_sense + ");")
-                        if oe_cnt > 0:
-                            oe_refs += ","
-                        oe_refs += "#" + String(oe_id)
-                        oe_cnt += 1
-                    if oe_cnt < 3:
-                        continue
-                    var el_id = next_id; next_id += 1
-                    lines.append("#" + String(el_id) + "=EDGE_LOOP('',(" + oe_refs + "));")
-                    var fb_id = next_id; next_id += 1
-                    if li == 0:
-                        lines.append("#" + String(fb_id) + "=FACE_OUTER_BOUND('',#" + String(el_id) + ",.T.);")
-                    else:
-                        lines.append("#" + String(fb_id) + "=FACE_BOUND('',#" + String(el_id) + ",.T.);")
-                    if bnd_refs.byte_length() > 0:
-                        bnd_refs += ","
-                    bnd_refs += "#" + String(fb_id)
-                if bnd_refs.byte_length() == 0:
-                    continue
-                var surf_id: Int
-                if f.surface.kind != SURFACE_PLANE and f.surface.radius > 1.0e-7:
-                    var sp = _convert_pt_f64(f.surface.origin, scale, z_up)
-                    var sa = _convert_dir(f.surface.axis.to_vec3(), z_up)
-                    var sr = _convert_dir(Vec3(1.0, 0.0, 0.0) if abs(f.surface.axis.x) < 0.9 else Vec3(0.0, 0.0, 1.0), z_up)
-                    var sp_id = next_id; next_id += 1
-                    lines.append("#" + String(sp_id) + "=CARTESIAN_POINT('',(" + _step_f6(sp[0]) + "," + _step_f6(sp[1]) + "," + _step_f6(sp[2]) + "));")
-                    var sa_id = next_id; next_id += 1
-                    lines.append("#" + String(sa_id) + "=DIRECTION('',(" + _step_f6(sa[0]) + "," + _step_f6(sa[1]) + "," + _step_f6(sa[2]) + "));")
-                    var sr_id = next_id; next_id += 1
-                    lines.append("#" + String(sr_id) + "=DIRECTION('',(" + _step_f6(sr[0]) + "," + _step_f6(sr[1]) + "," + _step_f6(sr[2]) + "));")
-                    var sax_id = next_id; next_id += 1
-                    lines.append("#" + String(sax_id) + "=AXIS2_PLACEMENT_3D('',#" + String(sp_id) + ",#" + String(sa_id) + ",#" + String(sr_id) + ");")
-                    surf_id = next_id; next_id += 1
-                    if f.surface.kind == SURFACE_CYLINDER:
-                        lines.append("#" + String(surf_id) + "=CYLINDRICAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + ");")
-                    elif f.surface.kind == SURFACE_SPHERE:
-                        lines.append("#" + String(surf_id) + "=SPHERICAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + ");")
-                    elif f.surface.kind == SURFACE_TORUS:
-                        lines.append("#" + String(surf_id) + "=TOROIDAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + "," + _step_f6(f.surface.minor_radius * scale) + ");")
-                    else:
-                        lines.append("#" + String(surf_id) + "=CONICAL_SURFACE('',#" + String(sax_id) + "," + _step_f6(f.surface.radius * scale) + "," + _step_f6(f.surface.half_angle_rad) + ");")
-                else:
-                    var nd = _convert_dir(f.normal, z_up)
-                    var n_id = next_id; next_id += 1
-                    lines.append("#" + String(n_id) + "=DIRECTION('',(" + _step_f6(nd[0]) + "," + _step_f6(nd[1]) + "," + _step_f6(nd[2]) + "));")
-                    var rd = _convert_dir(s.vertices[f.outer[1]] - s.vertices[f.outer[0]], z_up)
-                    var r_id = next_id; next_id += 1
-                    lines.append("#" + String(r_id) + "=DIRECTION('',(" + _step_f6(rd[0]) + "," + _step_f6(rd[1]) + "," + _step_f6(rd[2]) + "));")
-                    var ax_id = next_id; next_id += 1
-                    lines.append("#" + String(ax_id) + "=AXIS2_PLACEMENT_3D('',#" + String(vcp[f.outer[0]]) + ",#" + String(n_id) + ",#" + String(r_id) + ");")
-                    surf_id = next_id; next_id += 1
-                    lines.append("#" + String(surf_id) + "=PLANE('',#" + String(ax_id) + ");")
-                var af_id = next_id; next_id += 1
-                lines.append("#" + String(af_id) + "=ADVANCED_FACE('" + _step_escape(f.tag) + "',(" + bnd_refs + "),#" + String(surf_id) + ",.T.);")
-                afs.append(af_id)
-            var f_refs = String("")
-            for i in range(len(afs)):
-                if i > 0:
-                    f_refs += ","
-                f_refs += "#" + String(afs[i])
-            var sh_id = next_id; next_id += 1
-            lines.append("#" + String(sh_id) + "=CLOSED_SHELL('',(" + f_refs + "));")
-            var msb_id = next_id; next_id += 1
-            lines.append("#" + String(msb_id) + "=MANIFOLD_SOLID_BREP('" + pname + "',#" + String(sh_id) + ");")
             part_rep_id = next_id; next_id += 1
-            lines.append("#" + String(part_rep_id) + "=ADVANCED_BREP_SHAPE_REPRESENTATION('" + pname + "',(#" + String(msb_id) + ",#17),#13);")
+            lines.append("#" + String(part_rep_id) + "=ADVANCED_BREP_SHAPE_REPRESENTATION('" + pname + "',(#" + String(emitted.msb_id) + ",#17),#13);")
             var part_sdr_id = next_id; next_id += 1
             lines.append("#" + String(part_sdr_id) + "=SHAPE_DEFINITION_REPRESENTATION(#" + String(pds_id) + ",#" + String(part_rep_id) + ");")
-            proto_pd_ids[proto_key] = pd_id
-            proto_rep_ids[proto_key] = part_rep_id
+            if not inst.mirrored:
+                proto_pd_ids[proto_key] = pd_id
+                proto_rep_ids[proto_key] = part_rep_id
 
         # Per-instance NAUO + AXIS2_PLACEMENT_3D + ITEM_DEFINED_TRANSFORMATION referencing shared prototype
         var nauo_id = next_id; next_id += 1
@@ -720,10 +566,12 @@ def export_brep_assembly_tree_step(
         var nauo_pds_id = next_id; next_id += 1
         lines.append("#" + String(nauo_pds_id) + "=PRODUCT_DEFINITION_SHAPE('','',#" + String(nauo_id) + ");")
 
-        var t_pt = _convert_pt_f64(Vec3d(Float64(inst.translation.x), Float64(inst.translation.y), Float64(inst.translation.z)), scale, z_up)
+        var eff_t = Vec3() if inst.mirrored else inst.translation
+        var eff_r = Quat.identity() if inst.mirrored else inst.rotation
+        var t_pt = _convert_pt_f64(Vec3d(Float64(eff_t.x), Float64(eff_t.y), Float64(eff_t.z)), scale, z_up)
         var local_up = Vec3(0.0, 1.0, 0.0) if z_up else Vec3(0.0, 0.0, 1.0)
-        var z_dir = _convert_dir(inst.rotation.rotate(local_up), z_up)
-        var x_dir = _convert_dir(inst.rotation.rotate(Vec3(1.0, 0.0, 0.0)), z_up)
+        var z_dir = _convert_dir(eff_r.rotate(local_up), z_up)
+        var x_dir = _convert_dir(eff_r.rotate(Vec3(1.0, 0.0, 0.0)), z_up)
         var ip_id = next_id; next_id += 1
         lines.append("#" + String(ip_id) + "=CARTESIAN_POINT('',(" + _step_f6(t_pt[0]) + "," + _step_f6(t_pt[1]) + "," + _step_f6(t_pt[2]) + "));")
         var iz_id = next_id; next_id += 1

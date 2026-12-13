@@ -683,16 +683,156 @@ def _seg2d_intersect_t(
     return Float32(-1.0)
 
 
-def _point_occluded_by_tris(
+struct _OrthoTriGrid(Movable):
+    """2D uniform grid spatial index over projected orthographic triangles for near-linear HLR."""
+
+    var min_u: Float32
+    var min_v: Float32
+    var cell_du: Float32
+    var cell_dv: Float32
+    var inv_du: Float32
+    var inv_dv: Float32
+    var nx: Int
+    var ny: Int
+    var cell_offsets: List[Int]
+    var cell_tris: List[Int]
+
+    def __init__(out self, tris: List[_OrthoProjTri], min_u: Float32, max_u: Float32, min_v: Float32, max_v: Float32):
+        var n_tris = len(tris)
+        if n_tris == 0:
+            self.min_u = Float32(0.0)
+            self.min_v = Float32(0.0)
+            self.cell_du = Float32(1.0)
+            self.cell_dv = Float32(1.0)
+            self.inv_du = Float32(1.0)
+            self.inv_dv = Float32(1.0)
+            self.nx = 1
+            self.ny = 1
+            self.cell_offsets = List[Int](length=2, fill=0)
+            self.cell_tris = List[Int]()
+            return
+        var pad = Float32(1e-4)
+        var span_u = max(Float32(1e-4), (max_u - min_u) + pad * Float32(2.0))
+        var span_v = max(Float32(1e-4), (max_v - min_v) + pad * Float32(2.0))
+        var target = max(4, min(64, Int(sqrt(Float32(n_tris)))))
+        var aspect = span_u / span_v
+        var gx = max(2, min(64, Int(Float32(target) * sqrt(max(Float32(0.25), min(Float32(4.0), aspect))))))
+        var gy = max(2, min(64, Int(Float32(target) / sqrt(max(Float32(0.25), min(Float32(4.0), aspect))))))
+        self.min_u = min_u - pad
+        self.min_v = min_v - pad
+        self.nx = gx
+        self.ny = gy
+        self.cell_du = span_u / Float32(gx)
+        self.cell_dv = span_v / Float32(gy)
+        self.inv_du = Float32(gx) / span_u
+        self.inv_dv = Float32(gy) / span_v
+
+        var n_cells = gx * gy
+        var counts = List[Int](length=n_cells, fill=0)
+        var eps = Float32(1e-5)
+        for ti in range(n_tris):
+            ref tr = tris[ti]
+            var x0 = max(0, min(gx - 1, Int((tr.min_u - eps - self.min_u) * self.inv_du)))
+            var x1 = max(0, min(gx - 1, Int((tr.max_u + eps - self.min_u) * self.inv_du)))
+            var y0 = max(0, min(gy - 1, Int((tr.min_v - eps - self.min_v) * self.inv_dv)))
+            var y1 = max(0, min(gy - 1, Int((tr.max_v + eps - self.min_v) * self.inv_dv)))
+            for cy in range(y0, y1 + 1):
+                var row = cy * gx
+                for cx in range(x0, x1 + 1):
+                    counts[row + cx] += 1
+
+        self.cell_offsets = List[Int](length=n_cells + 1, fill=0)
+        var total = 0
+        for ci in range(n_cells):
+            self.cell_offsets[ci] = total
+            total += counts[ci]
+        self.cell_offsets[n_cells] = total
+
+        self.cell_tris = List[Int](length=total, fill=0)
+        var cursor = List[Int](capacity=n_cells)
+        for ci in range(n_cells):
+            cursor.append(self.cell_offsets[ci])
+
+        for ti in range(n_tris):
+            ref tr = tris[ti]
+            var x0 = max(0, min(gx - 1, Int((tr.min_u - eps - self.min_u) * self.inv_du)))
+            var x1 = max(0, min(gx - 1, Int((tr.max_u + eps - self.min_u) * self.inv_du)))
+            var y0 = max(0, min(gy - 1, Int((tr.min_v - eps - self.min_v) * self.inv_dv)))
+            var y1 = max(0, min(gy - 1, Int((tr.max_v + eps - self.min_v) * self.inv_dv)))
+            for cy in range(y0, y1 + 1):
+                var row = cy * gx
+                for cx in range(x0, x1 + 1):
+                    var cidx = row + cx
+                    self.cell_tris[cursor[cidx]] = ti
+                    cursor[cidx] += 1
+
+
+@always_inline
+def _seg2d_hits_box(
+    ax: Float32,
+    ay: Float32,
+    bx: Float32,
+    by: Float32,
+    mnx: Float32,
+    mny: Float32,
+    mxx: Float32,
+    mxy: Float32,
+) -> Bool:
+    """Fast Liang-Barsky slab overlap test between 2D segment AB and axis-aligned cell box."""
+    var dx = bx - ax
+    var dy = by - ay
+    var t0 = Float32(0.0)
+    var t1 = Float32(1.0)
+    if abs(dx) <= Float32(1e-9):
+        if ax < mnx or ax > mxx:
+            return False
+    else:
+        var inv_dx = Float32(1.0) / dx
+        var tx0 = (mnx - ax) * inv_dx
+        var tx1 = (mxx - ax) * inv_dx
+        if tx0 > tx1:
+            var tmp = tx0; tx0 = tx1; tx1 = tmp
+        t0 = max(t0, tx0)
+        t1 = min(t1, tx1)
+        if t0 > t1:
+            return False
+    if abs(dy) <= Float32(1e-9):
+        if ay < mny or ay > mxy:
+            return False
+    else:
+        var inv_dy = Float32(1.0) / dy
+        var ty0 = (mny - ay) * inv_dy
+        var ty1 = (mxy - ay) * inv_dy
+        if ty0 > ty1:
+            var tmp = ty0; ty0 = ty1; ty1 = tmp
+        t0 = max(t0, ty0)
+        t1 = min(t1, ty1)
+        if t0 > t1:
+            return False
+    return True
+
+
+def _point_occluded_by_grid(
     u: Float32,
     v: Float32,
     w: Float32,
     tris: List[_OrthoProjTri],
+    grid: _OrthoTriGrid,
     depth_eps: Float32,
 ) -> Bool:
-    """Returns True iff any projected 2D triangle covers `(u, v)` at strictly closer depth `w_tri > w + depth_eps`."""
-    for i in range(len(tris)):
-        ref t = tris[i]
+    """Returns True iff any projected 2D triangle in the containing uniform-grid cell covers `(u, v)`
+    at strictly closer depth `w_tri > w + depth_eps`."""
+    if len(tris) == 0:
+        return False
+    var cx = Int((u - grid.min_u) * grid.inv_du)
+    var cy = Int((v - grid.min_v) * grid.inv_dv)
+    if cx < 0 or cx >= grid.nx or cy < 0 or cy >= grid.ny:
+        return False
+    var cidx = cy * grid.nx + cx
+    var beg = grid.cell_offsets[cidx]
+    var end = grid.cell_offsets[cidx + 1]
+    for k in range(beg, end):
+        ref t = tris[grid.cell_tris[k]]
         if t.max_w <= w + depth_eps:
             continue
         if u < t.min_u - Float32(1e-5) or u > t.max_u + Float32(1e-5) or v < t.min_v - Float32(1e-5) or v > t.max_v + Float32(1e-5):
@@ -716,7 +856,7 @@ def cad_kit_to_dxf_ortho(
     name: String = "cad_ortho",
 ) -> DxfDocument:
     """Projects 3D `CadPart` crease edges & optional section-plane cuts into a layered orthographic `DxfDocument`
-    with exact 2D-projected triangle hidden-line removal (splitting visible segments onto `OUTLINE` and
+    with 2D uniform-grid-accelerated triangle hidden-line removal (splitting visible segments onto `OUTLINE` and
     occluded segments onto dashed `HIDDEN`)."""
     var doc = DxfDocument(name, "m")
     doc.ensure_layer("OUTLINE", 7)
@@ -733,10 +873,14 @@ def cad_kit_to_dxf_ortho(
     var has_section = section_plane.length_squared() > Float32(1e-6)
     var sec_n = section_plane.normalized() if has_section else Vec3(0.0, 0.0, 1.0)
 
-    # 1. Pre-project all mesh triangles into orthographic `(u, v, depth_w)` for HLR occlusion queries
+    # 1. Pre-project all mesh triangles into orthographic `(u, v, depth_w)` & build 2D uniform grid
     var proj_tris = List[_OrthoProjTri]()
     var w_min_all = Float32(1e30)
     var w_max_all = Float32(-1e30)
+    var tri_min_u = Float32(1e30)
+    var tri_max_u = Float32(-1e30)
+    var tri_min_v = Float32(1e30)
+    var tri_max_v = Float32(-1e30)
     for pi in range(len(parts)):
         ref part = parts[pi]
         var n_tris = len(part.mesh.indices) // 3
@@ -752,15 +896,26 @@ def cad_kit_to_dxf_ortho(
             var area2 = (u1 - u0) * (v2 - v0) - (v1 - v0) * (u2 - u0)
             if abs(area2) <= Float32(1e-8):
                 continue
+            var t_mn_u = min(u0, min(u1, u2))
+            var t_mx_u = max(u0, max(u1, u2))
+            var t_mn_v = min(v0, min(v1, v2))
+            var t_mx_v = max(v0, max(v1, v2))
+            tri_min_u = min(tri_min_u, t_mn_u)
+            tri_max_u = max(tri_max_u, t_mx_u)
+            tri_min_v = min(tri_min_v, t_mn_v)
+            tri_max_v = max(tri_max_v, t_mx_v)
             proj_tris.append(
                 _OrthoProjTri(
                     u0, v0, w0, u1, v1, w1, u2, v2, w2,
-                    min(u0, min(u1, u2)), max(u0, max(u1, u2)),
-                    min(v0, min(v1, v2)), max(v0, max(v1, v2)),
+                    t_mn_u, t_mx_u, t_mn_v, t_mx_v,
                     max(w0, max(w1, w2)),
                     area2,
                 )
             )
+
+    var tri_grid = _OrthoTriGrid(proj_tris, tri_min_u, tri_max_u, tri_min_v, tri_max_v)
+    var tri_stamp = List[Int](length=len(proj_tris), fill=0)
+    var cur_stamp = 0
 
     var depth_span = max(Float32(1e-3), w_max_all - w_min_all) if w_max_all > w_min_all else Float32(1.0)
     var depth_eps = max(Float32(2e-4), depth_span * Float32(1.5e-3))
@@ -771,7 +926,7 @@ def cad_kit_to_dxf_ortho(
     var mxv = Float32(-1e30)
     var has_pts = False
 
-    # 2. Split every projected crease edge at triangle-edge crossings and classify visible vs HIDDEN
+    # 2. Split every projected crease edge via 2D uniform-grid traversal and classify visible vs HIDDEN
     for pi in range(len(parts)):
         ref part = parts[pi]
         var vis_layer = String("OUTLINE")
@@ -796,23 +951,47 @@ def cad_kit_to_dxf_ortho(
             var splits = List[Float32](capacity=16)
             splits.append(Float32(0.0))
             splits.append(Float32(1.0))
-            for ti in range(len(proj_tris)):
-                ref tr = proj_tris[ti]
-                if tr.max_w <= seg_min_w + depth_eps:
-                    continue
-                if tr.max_u < seg_min_u - Float32(1e-5) or tr.min_u > seg_max_u + Float32(1e-5):
-                    continue
-                if tr.max_v < seg_min_v - Float32(1e-5) or tr.min_v > seg_max_v + Float32(1e-5):
-                    continue
-                var t01 = _seg2d_intersect_t(ua, va, ub, vb, tr.u0, tr.v0, tr.u1, tr.v1)
-                if t01 > Float32(0.0):
-                    splits.append(t01)
-                var t12 = _seg2d_intersect_t(ua, va, ub, vb, tr.u1, tr.v1, tr.u2, tr.v2)
-                if t12 > Float32(0.0):
-                    splits.append(t12)
-                var t20 = _seg2d_intersect_t(ua, va, ub, vb, tr.u2, tr.v2, tr.u0, tr.v0)
-                if t20 > Float32(0.0):
-                    splits.append(t20)
+
+            if len(proj_tris) > 0:
+                cur_stamp += 1
+                var eps = Float32(1e-5)
+                var gx0 = max(0, min(tri_grid.nx - 1, Int((seg_min_u - eps - tri_grid.min_u) * tri_grid.inv_du)))
+                var gx1 = max(0, min(tri_grid.nx - 1, Int((seg_max_u + eps - tri_grid.min_u) * tri_grid.inv_du)))
+                var gy0 = max(0, min(tri_grid.ny - 1, Int((seg_min_v - eps - tri_grid.min_v) * tri_grid.inv_dv)))
+                var gy1 = max(0, min(tri_grid.ny - 1, Int((seg_max_v + eps - tri_grid.min_v) * tri_grid.inv_dv)))
+                for cy in range(gy0, gy1 + 1):
+                    var cell_v0 = tri_grid.min_v + Float32(cy) * tri_grid.cell_dv - eps
+                    var cell_v1 = cell_v0 + tri_grid.cell_dv + eps * Float32(2.0)
+                    var row = cy * tri_grid.nx
+                    for cx in range(gx0, gx1 + 1):
+                        var cell_u0 = tri_grid.min_u + Float32(cx) * tri_grid.cell_du - eps
+                        var cell_u1 = cell_u0 + tri_grid.cell_du + eps * Float32(2.0)
+                        if not _seg2d_hits_box(ua, va, ub, vb, cell_u0, cell_v0, cell_u1, cell_v1):
+                            continue
+                        var cidx = row + cx
+                        var beg = tri_grid.cell_offsets[cidx]
+                        var end = tri_grid.cell_offsets[cidx + 1]
+                        for ck in range(beg, end):
+                            var ti = tri_grid.cell_tris[ck]
+                            if tri_stamp[ti] == cur_stamp:
+                                continue
+                            tri_stamp[ti] = cur_stamp
+                            ref tr = proj_tris[ti]
+                            if tr.max_w <= seg_min_w + depth_eps:
+                                continue
+                            if tr.max_u < seg_min_u - eps or tr.min_u > seg_max_u + eps:
+                                continue
+                            if tr.max_v < seg_min_v - eps or tr.min_v > seg_max_v + eps:
+                                continue
+                            var t01 = _seg2d_intersect_t(ua, va, ub, vb, tr.u0, tr.v0, tr.u1, tr.v1)
+                            if t01 > Float32(0.0):
+                                splits.append(t01)
+                            var t12 = _seg2d_intersect_t(ua, va, ub, vb, tr.u1, tr.v1, tr.u2, tr.v2)
+                            if t12 > Float32(0.0):
+                                splits.append(t12)
+                            var t20 = _seg2d_intersect_t(ua, va, ub, vb, tr.u2, tr.v2, tr.u0, tr.v0)
+                            if t20 > Float32(0.0):
+                                splits.append(t20)
 
             # Insertion-sort split parameters in [0, 1]
             for i in range(1, len(splits)):
@@ -837,7 +1016,7 @@ def cad_kit_to_dxf_ortho(
                 var um = ua + (ub - ua) * tm
                 var vm = va + (vb - va) * tm
                 var wm = wa + (wb - wa) * tm
-                var is_hidden = _point_occluded_by_tris(um, vm, wm, proj_tris, depth_eps)
+                var is_hidden = _point_occluded_by_grid(um, vm, wm, proj_tris, tri_grid, depth_eps)
                 if not run_active:
                     run_active = True
                     run_hidden = is_hidden

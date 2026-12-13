@@ -73,6 +73,9 @@ struct StageMaterial(Copyable, Movable):
     var pending_orm_px: List[UInt32]
     var pending_orm_w: Int
     var pending_orm_h: Int
+    var pending_emissive_px: List[UInt32]
+    var pending_emissive_w: Int
+    var pending_emissive_h: Int
     var pending_bent_normal_px: List[UInt32]
     var pending_bent_normal_w: Int
     var pending_bent_normal_h: Int
@@ -112,6 +115,9 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_px = List[UInt32]()
         self.pending_orm_w = 0
         self.pending_orm_h = 0
+        self.pending_emissive_px = List[UInt32]()
+        self.pending_emissive_w = 0
+        self.pending_emissive_h = 0
         self.pending_bent_normal_px = List[UInt32]()
         self.pending_bent_normal_w = 0
         self.pending_bent_normal_h = 0
@@ -151,6 +157,9 @@ struct StageMaterial(Copyable, Movable):
         self.pending_orm_px = List[UInt32]()
         self.pending_orm_w = 0
         self.pending_orm_h = 0
+        self.pending_emissive_px = List[UInt32]()
+        self.pending_emissive_w = 0
+        self.pending_emissive_h = 0
         self.pending_bent_normal_px = List[UInt32]()
         self.pending_bent_normal_w = 0
         self.pending_bent_normal_h = 0
@@ -466,6 +475,7 @@ def stage_material_signature(mat: StageMaterial) -> UInt64:
     w.u64(_hash_pending_pixels(mat.pending_albedo_px, mat.pending_albedo_w, mat.pending_albedo_h))
     w.u64(_hash_pending_pixels(mat.pending_normal_px, mat.pending_normal_w, mat.pending_normal_h))
     w.u64(_hash_pending_pixels(mat.pending_orm_px, mat.pending_orm_w, mat.pending_orm_h))
+    w.u64(_hash_pending_pixels(mat.pending_emissive_px, mat.pending_emissive_w, mat.pending_emissive_h))
     w.u64(_hash_pending_pixels(mat.pending_bent_normal_px, mat.pending_bent_normal_w, mat.pending_bent_normal_h))
     w.u64(_hash_pending_pixels(mat.pending_aux_px, mat.pending_aux_w, mat.pending_aux_h))
     w.u64(_hash_pending_f32s(mat.pending_heights, mat.pending_heights_w, mat.pending_heights_h))

@@ -25,7 +25,7 @@ from flint.procedural.pbr_catalog import (
     GEN_WOVEN_FABRIC,
     PbrMaterialSpec,
     PeriodicPbrSet,
-    bake_periodic_pbr_maps,
+    bake_periodic_pbr_maps_parallel,
     get_pbr_catalog,
     periodic_fbm2d,
     periodic_ridged2d,
@@ -427,7 +427,7 @@ def synthesize_micro_material(
             )
             albedo.heights[idx] = h_val
 
-    return bake_periodic_pbr_maps(
+    return bake_periodic_pbr_maps_parallel(
         albedo,
         heights,
         roughs,

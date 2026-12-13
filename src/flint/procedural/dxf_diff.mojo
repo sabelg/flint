@@ -96,6 +96,16 @@ def _pt_near(ax: Float32, ay: Float32, bx: Float32, by: Float32, tol: Float32) -
     return abs(ax - bx) <= tol and abs(ay - by) <= tol
 
 
+@always_inline
+def _angle_near_deg(a: Float32, b: Float32, tol_deg: Float32 = Float32(0.25)) -> Bool:
+    var d = abs(a - b)
+    while d >= Float32(360.0):
+        d -= Float32(360.0)
+    if d > Float32(180.0):
+        d = Float32(360.0) - d
+    return d <= tol_deg
+
+
 def _entities_geom_equal(a: DxfEntity, b: DxfEntity, tol: Float32) -> Bool:
     if a.kind != b.kind or a.layer != b.layer:
         return False
@@ -116,6 +126,7 @@ def _entities_geom_equal(a: DxfEntity, b: DxfEntity, tol: Float32) -> Bool:
         return (
             _pt_near(a.x0, a.y0, b.x0, b.y0, tol)
             and abs(a.text_height - b.text_height) <= tol
+            and _angle_near_deg(a.rotation_deg, b.rotation_deg, Float32(0.25))
             and a.text == b.text
         )
     if a.kind == DXF_LWPOLYLINE:

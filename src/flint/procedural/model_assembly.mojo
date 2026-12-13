@@ -8,7 +8,7 @@ from flint.core.math import Quat, Vec2, Vec3
 from flint.procedural.model_dial import apply_dial_print
 from flint.procedural.model_probe import check_model_bore, mesh_point
 from flint.procedural.model_profile import _integer, _point, build_profile_mesh
-from flint.procedural.model_recipe import ModelRecipe, parse_model_recipe
+from flint.procedural.model_recipe import ModelRecipe, parse_model_recipe, serialize_recipe_params
 from flint.procedural.part_mating import (
     AssemblyFitReport,
     FIT_CLEARANCE,
@@ -580,7 +580,23 @@ struct _Builder(Movable):
         for i in range(len(self.pending)):
             var p = _Part(self.resolution)
             swap(p, self.pending[i])
-            var key = p.cache_input + "\n" + String(p.resolution) + "|" + String(self.limit) + "|" + String(p.material.color) + "|" + String(p.material.metal) + "|" + String(p.material.rough)
+            var key = (
+                p.cache_input
+                + "\n"
+                + String(p.resolution)
+                + "|"
+                + String(self.limit)
+                + "|"
+                + String(p.material.color)
+                + "|"
+                + String(p.material.metal)
+                + "|"
+                + String(p.material.rough)
+                + "|"
+                + p.recipe.params_cache_key()
+                + "|"
+                + serialize_recipe_params(self.params)
+            )
             if reuse and key in cache.entries:
                 ref hit = cache.entries[key]
                 var mesh = hit.mesh.copy()

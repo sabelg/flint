@@ -23,7 +23,8 @@ from flint.camera.spline_sequencer import (
     build_waterfront_flyover_path,
     evaluate_drone_spline,
 )
-from flint.core.math import Vec3
+from flint.core.math import Mat4, Vec3
+from flint.procedural.arch_kit import CGA_FACADE_WALL_OUTER_OFFSET_M, CGA_FACADE_WINDOWBOX_OFFSET_M
 from flint.procedural.urban_twilight import (
     TwilightFacadeConfig,
     bake_twilight_facade_atlas,
@@ -32,12 +33,16 @@ from flint.procedural.urban_twilight import (
     build_waterfront_props_mesh,
     extrude_city_buildings_mesh,
 )
+from flint.procedural.world_recipe import WorldRecipeGraph
 from flint.render.city_web_export import (
     export_3dtiles_cmpt_metadata_json,
     export_3dtiles_metadata_json,
     export_plateau_twilight_web_html,
+    export_plateau_twilight_web_html_with_metadata,
     export_twilight_city_web_html,
 )
+from flint.render.stage_material import StageMaterial, stage_material_signature
+from flint.sketch.stage import Stage3D, StageStateResource
 from flint.render.sunset_clouds import (
     SunsetSkyConfig,
     eval_sunset_sky_and_clouds,
@@ -233,9 +238,68 @@ def test_urban_block_clean_atlases_and_3dtiles_web_picking() raises:
     assert_true(plat_html.find("pickProg") >= 0)
 
 
+def test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors() raises:
+    # 1. #078 Windowbox offset cleanly clears half_ext + 0.13 solid cladding + StageMaterial.pending_emissive_px
+    assert_true(
+        CGA_FACADE_WINDOWBOX_OFFSET_M > CGA_FACADE_WALL_OUTER_OFFSET_M + Float32(0.01),
+        "Windowbox offset must clear half_ext + 0.13 solid cladding",
+    )
+    var m_a = StageMaterial.pbr(Vec3(0.9, 0.9, 0.9))
+    var sig_a = stage_material_signature(m_a)
+    m_a.pending_emissive_px = List[UInt32](length=16, fill=UInt32(0xFFFFAA44))
+    m_a.pending_emissive_w = 4
+    m_a.pending_emissive_h = 4
+    var sig_b = stage_material_signature(m_a)
+    assert_true(sig_a != sig_b, "pending_emissive_px must participate in stage_material_signature")
+
+    # 2. #067 Per-vertex _BATCHID picking in WebGL2 PICK_VS/PICK_FS + vertex_batch_ids JSON
+    var m_batch = TileBatchMetadata.parse_from_json('{"name":["Tower0","Tower1"],"floors":[32,18]}', 2)
+    m_batch.vertex_batch_ids.append(0)
+    m_batch.vertex_batch_ids.append(0)
+    m_batch.vertex_batch_ids.append(0)
+    m_batch.vertex_batch_ids.append(1)
+    m_batch.vertex_batch_ids.append(1)
+    m_batch.vertex_batch_ids.append(1)
+    var bjson = export_3dtiles_metadata_json(m_batch)
+    assert_true(bjson.find('"vertex_batch_ids":[0,0,0,1,1,1]') >= 0)
+    var html_b = export_plateau_twilight_web_html_with_metadata(m_batch, "./plateau/manifest.json")
+    assert_true(html_b.find("layout(location=3) in float aBatchId;") >= 0)
+    assert_true(html_b.find("flat out uint vPickId;") >= 0)
+    assert_true(html_b.find("uUseBatchId") >= 0)
+    assert_true(html_b.find("uBatchBase") >= 0)
+    assert_true(html_b.find("uSelectedBatchId") >= 0)
+
+    # 3. #077 Live GPU CDLOD ShaderIR morph uniform push + #015 Stage3D.submit_impostor_visbuffer
+    var stage = Stage3D(width=128, height=96, headless=True)
+    var g = WorldRecipeGraph()
+    var pt_id = g.add_paged_terrain_node("km_terrain", 33)
+    _ = g.set_param(pt_id, "tiles_x", Float32(2.0))
+    _ = g.set_param(pt_id, "tiles_z", Float32(2.0))
+    _ = g.set_param(pt_id, "tile_core", Float32(8.0))
+    _ = g.set_param(pt_id, "cell_size", Float32(4.0))
+    var def_m = StageMaterial.pbr(Vec3(0.5, 0.5, 0.45))
+    _ = stage.add_world_recipe(g, def_m, def_m, def_m, def_m, def_m, def_m)
+    var st_opt = stage.app.resources.get_ptr[StageStateResource]()
+    assert_true(Bool(st_opt))
+    ref st = st_opt.value()[unsafe_offset=0]
+    assert_equal(len(st.paged_terrains), 1)
+    assert_true(len(st.paged_terrains[0].active_tiles) > 0)
+    assert_true(st.paged_terrains[0].gpu_morph_uniform_pushes > 0, "CDLOD tiles must bind live ShaderIR morph uniforms")
+
+    var xforms = List[Mat4]()
+    xforms.append(Mat4())
+    var alb = List[UInt32](length=16, fill=UInt32(0xFF448844))
+    var nrm = List[UInt32](length=16, fill=UInt32(0xFF8080FF))
+    var dep = List[UInt32](length=16, fill=UInt32(0xFF808080))
+    var ih = stage.submit_impostor_visbuffer(xforms, Float32(3.5), 4, alb, nrm, dep, 4)
+    assert_true(ih >= 0)
+    assert_equal(len(stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0].direct_impostor_draws), 1)
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
     test_drone_spline_sunset_clouds_and_waterfront_render()
     test_urban_block_clean_atlases_and_3dtiles_web_picking()
-    print("[PASS] test_flint_v5_city_world (4/4 tests)")
+    test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors()
+    print("[PASS] test_flint_v5_city_world (5/5 tests)")

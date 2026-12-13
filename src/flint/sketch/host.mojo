@@ -242,6 +242,14 @@ def _mat_from_desc(desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin]) -> StageM
             out.pending_orm_px.append(p[unsafe_offset=i])
         out.pending_orm_w = d.orm_w
         out.pending_orm_h = d.orm_h
+    if d.emi_px_ptr != 0 and d.emi_w > 0 and d.emi_h > 0:
+        var n = d.emi_w * d.emi_h
+        var p = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=d.emi_px_ptr)
+        out.pending_emissive_px.reserve(n)
+        for i in range(n):
+            out.pending_emissive_px.append(p[unsafe_offset=i])
+        out.pending_emissive_w = d.emi_w
+        out.pending_emissive_h = d.emi_h
     return out^
 
 
@@ -1924,6 +1932,44 @@ def _c_v6_update_xpbd_rope(
     return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
 
 
+def _c_v6_submit_impostor_visbuffer(
+    host_ctx: Int,
+    transforms_ptr: Pointer[Mat4, ImmutAnyOrigin],
+    transforms_len: Int,
+    radius: Float32,
+    grid_n: Int,
+    albedo_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    albedo_len: Int,
+    normal_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    normal_len: Int,
+    depth_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    depth_len: Int,
+    atlas_dim: Int,
+    center: Vec3,
+    meshlet_id_base: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or transforms_len <= 0:
+        return -1
+    var xforms = List[Mat4](capacity=transforms_len)
+    for i in range(transforms_len):
+        xforms.append(transforms_ptr[unsafe_offset=i].copy())
+    var alb = List[UInt32](capacity=max(0, albedo_len))
+    if albedo_len > 0 and Int(albedo_ptr) != 0:
+        for i in range(albedo_len):
+            alb.append(albedo_ptr[unsafe_offset=i])
+    var nrm = List[UInt32](capacity=max(0, normal_len))
+    if normal_len > 0 and Int(normal_ptr) != 0:
+        for i in range(normal_len):
+            nrm.append(normal_ptr[unsafe_offset=i])
+    var dep = List[UInt32](capacity=max(0, depth_len))
+    if depth_len > 0 and Int(depth_ptr) != 0:
+        for i in range(depth_len):
+            dep.append(depth_ptr[unsafe_offset=i])
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.submit_impostor_visbuffer(
+        xforms, radius, grid_n, alb, nrm, dep, atlas_dim, center, meshlet_id_base
+    )
+
+
 def _build_v6_ext() -> SketchHostBridgeV6Ext:
     return SketchHostBridgeV6Ext(
         set_hdri=_c_v6_set_hdri,
@@ -1954,6 +2000,7 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         update_xpbd_cloth=_c_v6_update_xpbd_cloth,
         add_xpbd_rope=_c_v6_add_xpbd_rope,
         update_xpbd_rope=_c_v6_update_xpbd_rope,
+        submit_impostor_visbuffer=_c_v6_submit_impostor_visbuffer,
     )
 # END GENERATED SKETCH BRIDGE V6
 
