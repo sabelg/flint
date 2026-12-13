@@ -12,11 +12,12 @@ from std.memory import bitcast
 from std.sys import size_of
 from std.sys.info import CompilationTarget
 from flint.app.engine_app import FrameTime, Resource, Resources
-from flint.app.hot_reload import HotReloadHost
+from flint.app.hot_reload import HotReloadHost, HotReloadTrustPolicy
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.model import NativeMesh
 from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath
 from flint.core.math import Mat4, Quat, Vec3
+from flint.core.serial import BlobReader
 from flint.render.aaa_3dgs import GS3D_GPU_WORDS, GaussianSplat3D, ShRest45
 from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
@@ -31,8 +32,12 @@ from flint.render.render_world import (
     RenderExtractor,
     RenderWorld,
     ScalableRenderer,
-    build_cloth_native_mesh,
-    build_rope_native_mesh,
+)
+from flint.physics.plugin import (
+    ClothMeshComponent,
+    RopeChainComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
 )
 from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.render.shader_dsl import ShaderParamBlock
@@ -1830,6 +1835,100 @@ def _reconstruct_particle_mesh(
     return pm^
 
 
+def _c_v6_add_tearable_cloth(
+    host_ctx: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return -1
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableClothComponent.read_bin(br, TearableClothComponent.SCHEMA_VERSION)
+        var mat = _mat_from_desc(mat_desc_ptr)
+        var name = _read_c_str(name_ptr, name_len)
+        return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_cloth(
+            comp, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+        )
+    except:
+        return -1
+
+
+def _c_v6_update_tearable_cloth(
+    host_ctx: Int,
+    handle: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return Int32(0)
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableClothComponent.read_bin(br, TearableClothComponent.SCHEMA_VERSION)
+        return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_cloth(handle, comp) else Int32(0)
+    except:
+        return Int32(0)
+
+
+def _c_v6_add_tearable_rope(
+    host_ctx: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    sides: Int,
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return -1
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableRopeComponent.read_bin(br, TearableRopeComponent.SCHEMA_VERSION)
+        var mat = _mat_from_desc(mat_desc_ptr)
+        var name = _read_c_str(name_ptr, name_len)
+        return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_rope(
+            comp, mat, sides=sides, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+        )
+    except:
+        return -1
+
+
+def _c_v6_update_tearable_rope(
+    host_ctx: Int,
+    handle: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+    sides: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return Int32(0)
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableRopeComponent.read_bin(br, TearableRopeComponent.SCHEMA_VERSION)
+        return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_rope(handle, comp, sides=sides) else Int32(0)
+    except:
+        return Int32(0)
+
+
 def _c_v6_add_xpbd_cloth(
     host_ctx: Int,
     pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
@@ -1848,13 +1947,11 @@ def _c_v6_add_xpbd_cloth(
     if host_ctx == 0 or pos_len < 3:
         return -1
     var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var nm = build_cloth_native_mesh(pm, grid_cols, grid_rows)
-    if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
-        return -1
+    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
     var mat = _mat_from_desc(mat_desc_ptr)
     var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add(
-        nm, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_cloth(
+        comp, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
     )
 
 
@@ -1872,10 +1969,8 @@ def _c_v6_update_xpbd_cloth(
     if host_ctx == 0 or pos_len < 3:
         return Int32(0)
     var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var nm = build_cloth_native_mesh(pm, grid_cols, grid_rows)
-    if nm.vertex_count() < 3:
-        return Int32(0)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
+    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_cloth(handle, comp) else Int32(0)
 
 
 def _reconstruct_particle_chain(pos_ptr: Pointer[Vec3, ImmutAnyOrigin], pos_len: Int) -> ParticleChain:
@@ -1905,13 +2000,11 @@ def _c_v6_add_xpbd_rope(
     if host_ctx == 0 or pos_len < 2:
         return -1
     var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var nm = build_rope_native_mesh(pc, visual_radius, sides)
-    if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
-        return -1
+    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
     var mat = _mat_from_desc(mat_desc_ptr)
     var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add(
-        nm, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_rope(
+        comp, mat, sides=sides, parent=parent, cast_shadows=(cast_shadows != 0), name=name
     )
 
 
@@ -1926,10 +2019,8 @@ def _c_v6_update_xpbd_rope(
     if host_ctx == 0 or pos_len < 2:
         return Int32(0)
     var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var nm = build_rope_native_mesh(pc, visual_radius, sides)
-    if nm.vertex_count() < 3:
-        return Int32(0)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
+    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_rope(handle, comp, sides=sides) else Int32(0)
 
 
 def _c_v6_submit_impostor_visbuffer(
@@ -1996,6 +2087,10 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         add_splat_mesh=_c_v6_add_splat_mesh,
         set_stylized_lookdev=_c_v6_set_stylized_lookdev,
         capture_turntable_gif=_c_v6_capture_turntable_gif,
+        add_tearable_cloth=_c_v6_add_tearable_cloth,
+        update_tearable_cloth=_c_v6_update_tearable_cloth,
+        add_tearable_rope=_c_v6_add_tearable_rope,
+        update_tearable_rope=_c_v6_update_tearable_rope,
         add_xpbd_cloth=_c_v6_add_xpbd_cloth,
         update_xpbd_cloth=_c_v6_update_xpbd_cloth,
         add_xpbd_rope=_c_v6_add_xpbd_rope,
@@ -2276,6 +2371,37 @@ def _private_sketch_stage_prefix() -> String:
     return fb_leaf + "/sketch"
 
 
+def _sketch_workspace_root() -> String:
+    """Resolves the current process working directory as the default trusted workspace root (#025)."""
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        var buf = List[UInt8](length=4096, fill=0)
+        var res = external_call["getcwd", Int](buf.unsafe_ptr(), Int(4096))
+        if res == 0:
+            _ = len(buf)
+            return String(".")
+        var n = 0
+        while n < 4095 and buf[n] != 0:
+            n += 1
+        var out = List[UInt8](capacity=n)
+        for i in range(n):
+            out.append(buf[i])
+        return String(unsafe_from_utf8=out)
+    else:
+        return String(".")
+
+
+def _sketch_parent_dir(path: String) -> String:
+    var pb = path.as_bytes()
+    var last_slash = -1
+    for i in range(len(pb) - 1, -1, -1):
+        if pb[i] == 47:
+            last_slash = i
+            break
+    if last_slash <= 0:
+        return String("/") if last_slash == 0 else String()
+    return String(path[byte=0:last_slash])
+
+
 struct SketchHostContext(Movable):
     """Persistent host runtime keeping Vulkan window, `Stage3D`, camera pose, and `TweakPanel` alive."""
 
@@ -2312,6 +2438,7 @@ struct SketchHostContext(Movable):
         headless: Bool = False,
         tier: UInt32 = RENDER_TIER_2_AAA_VISBUFFER_RT,
         stage_prefix: String = "",
+        trust_policy: HotReloadTrustPolicy = HotReloadTrustPolicy(),
     ):
         self.stage = Stage3D(
             title=title,
@@ -2324,7 +2451,17 @@ struct SketchHostContext(Movable):
         var pref = stage_prefix
         if pref.byte_length() == 0:
             pref = _private_sketch_stage_prefix()
-        self.hot_reload = HotReloadHost(stage_prefix=pref)
+        var eff_policy = trust_policy.copy()
+        if not eff_policy.is_enforced():
+            # Install workspace-scoped fail-closed HotReloadTrustPolicy by default (#025)
+            eff_policy = HotReloadTrustPolicy(enabled=True)
+            var ws_root = _sketch_workspace_root()
+            if ws_root.byte_length() > 0:
+                eff_policy.add_trusted_root(ws_root)
+            var stage_dir = _sketch_parent_dir(pref)
+            if stage_dir.byte_length() > 0:
+                eff_policy.add_trusted_root(stage_dir)
+        self.hot_reload = HotReloadHost(stage_prefix=pref, trust_policy=eff_policy)
 
         self.base_mesh_count = 0
         self.base_material_count = 0
@@ -2364,6 +2501,14 @@ struct SketchHostContext(Movable):
         self.stage.app.resources.insert[SketchHostBridgeResource](
             SketchHostBridgeResource(_build_bridge(0))
         )
+
+    def set_trust_policy(mut self, policy: HotReloadTrustPolicy):
+        """Replaces the fail-closed `HotReloadTrustPolicy` on the underlying `HotReloadHost` (#025)."""
+        self.hot_reload.set_trust_policy(policy)
+
+    def add_trusted_root(mut self, root_dir: String):
+        """Appends a canonical directory root to the sketch host's `HotReloadTrustPolicy` allowlist (#025)."""
+        self.hot_reload.trust_policy.add_trusted_root(root_dir)
 
     def _sync_bridge_addr(mut self):
         var res_opt = self.stage.app.resources.get_ptr_mut[SketchHostBridgeResource]()

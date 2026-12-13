@@ -3,6 +3,15 @@ from std.ffi import external_call
 from std.testing import assert_equal, assert_false, assert_true
 from flint.core.math import Vec3
 from flint.assets.image import decode_png
+from flint.app.hot_reload import HotReloadTrustPolicy
+from flint.physics.plugin import (
+    ClothMeshComponent,
+    RopeChainComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
+)
+from flint.physics.xpbd import ParticleChain, ParticleMesh
+from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
 from flint.platform.os import env_flag, read_bytes, remove_file
 from flint.procedural.shapes import box
 from test_flint_v5_sketch_hot_reload import _compile_guest_so, _fail_source, _guest_footer_sketch_build, _resolve_mojo_and_env, _write_text
@@ -200,6 +209,105 @@ def test_material_pixels(mut stage: Stage3D) raises:
     _ = stage.remove(right)
 
 
+def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
+    # 1. #043 Canonical TearableClothComponent / TearableRopeComponent on Stage3D + GuestStage bridge
+    var host = SketchHostContext(width=96, height=64, headless=True, tier=0)
+    host._sync_bridge_addr()
+    var bridge = host.stage.app.resources.get_ptr[SketchHostBridgeResource]().value()
+    var guest = GuestStage._borrowed(Int(bridge), 0, 0)
+    var fabric_mat = mat_pbr(Vec3(0.75, 0.20, 0.18), Float32(0.8))
+    var rope_mat = mat_pbr(Vec3(0.55, 0.45, 0.30), Float32(0.85))
+
+    # Direct Stage3D canonical tearable cloth + post-tear topology update
+    var banner = TearableCloth.create_banner(Vec3(0.0, 3.0, 0.0), Float32(1.2), Float32(2.0), 5, 6)
+    var cloth_comp = TearableClothComponent(banner^)
+    var ch = host.stage.add_cloth(cloth_comp, fabric_mat, name="stage_banner")
+    assert_true(ch >= 0)
+    var ce = host.stage.entity_of(ch)
+    assert_true(Bool(host.stage.app.world.get_ptr[TearableClothComponent](ce)), "add_cloth must attach TearableClothComponent")
+    var torn_c = cloth_comp.cloth.slice_segment(Vec3(-0.2, 2.0, -0.5), Vec3(1.4, 2.0, 0.5), Float32(0.35))
+    assert_true(torn_c > 0, "expected banner slice to tear edges")
+    _ = cloth_comp.cloth.step(Float32(0.016))
+    assert_true(host.stage.update_cloth(ch, cloth_comp), "update_cloth must succeed after tear topology change")
+
+    # Guest bridge canonical TearableClothComponent round-trip
+    var g_banner = TearableCloth.create_banner(Vec3(2.0, 3.0, 0.0), Float32(1.0), Float32(1.6), 4, 5)
+    var g_cloth_comp = TearableClothComponent(g_banner^)
+    var gch = guest.add_cloth(g_cloth_comp, fabric_mat, name="guest_banner")
+    assert_true(gch >= 0)
+    var gce = host.stage.entity_of(gch)
+    assert_true(Bool(host.stage.app.world.get_ptr[TearableClothComponent](gce)))
+    _ = g_cloth_comp.cloth.slice_segment(Vec3(1.8, 2.2, -0.5), Vec3(3.2, 2.2, 0.5), Float32(0.35))
+    _ = g_cloth_comp.cloth.step(Float32(0.016))
+    assert_true(guest.update_cloth(gch, g_cloth_comp))
+
+    # Direct Stage3D + Guest bridge canonical TearableRopeComponent round-trip + snap update
+    var grapple = TearableGrappleRope.create_between(Vec3(0.0, 4.0, 0.0), Vec3(0.0, 1.0, 0.0), 8, Float32(0.05))
+    var rope_comp = TearableRopeComponent(grapple^)
+    var rh = host.stage.add_rope(rope_comp, rope_mat, sides=6, name="stage_rope")
+    assert_true(rh >= 0)
+    var re = host.stage.entity_of(rh)
+    assert_true(Bool(host.stage.app.world.get_ptr[TearableRopeComponent](re)), "add_rope must attach TearableRopeComponent")
+    var torn_r = rope_comp.rope.slice_segment(Vec3(-0.5, 2.5, 0.0), Vec3(0.5, 2.5, 0.0), Float32(0.35))
+    assert_true(torn_r > 0, "expected rope slice to snap segments")
+    _ = rope_comp.rope.step(Float32(0.016))
+    assert_true(host.stage.update_rope(rh, rope_comp, sides=6), "update_rope must succeed after snapping")
+
+    var g_rope = TearableGrappleRope.create_between(Vec3(1.0, 4.0, 0.0), Vec3(1.0, 1.0, 0.0), 6, Float32(0.05))
+    var g_rope_comp = TearableRopeComponent(g_rope^)
+    var grh = guest.add_rope(g_rope_comp, rope_mat, sides=6, name="guest_rope")
+    assert_true(grh >= 0)
+    _ = g_rope_comp.rope.slice_segment(Vec3(0.5, 2.5, 0.0), Vec3(1.5, 2.5, 0.0), Float32(0.35))
+    _ = g_rope_comp.rope.step(Float32(0.016))
+    assert_true(guest.update_rope(grh, g_rope_comp, sides=6))
+
+    # Legacy ClothMeshComponent / RopeChainComponent API compatibility routed onto canonical tearable path
+    var pm = ParticleMesh()
+    for r in range(3):
+        for c in range(3):
+            var p = Vec3(Float32(c) * Float32(0.5), Float32(2.0) - Float32(r) * Float32(0.5), Float32(0.0))
+            pm.position.append(p)
+            pm.previous.append(p)
+            pm.velocity.append(Vec3())
+            pm.inv_mass.append(Float32(1.0))
+            pm.power.append(Float32(0.0))
+            pm.accel.append(Vec3())
+    var legacy_cloth = ClothMeshComponent(pm^, grid_cols=3, grid_rows=3)
+    var lch = guest.add_xpbd_cloth(legacy_cloth, fabric_mat, name="legacy_cloth")
+    assert_true(lch >= 0)
+    assert_true(Bool(host.stage.app.world.get_ptr[TearableClothComponent](host.stage.entity_of(lch))))
+    assert_true(guest.update_xpbd_cloth(lch, legacy_cloth))
+
+    var pc = ParticleChain()
+    for i in range(4):
+        var p = Vec3(Float32(-1.0), Float32(3.0) - Float32(i) * Float32(0.5), Float32(0.0))
+        pc.position.append(p)
+        pc.previous.append(p)
+        pc.velocity.append(Vec3())
+        pc.inv_mass.append(Float32(1.0))
+    var legacy_rope = RopeChainComponent(pc^, visual_radius=Float32(0.04))
+    var lrh = guest.add_xpbd_rope(legacy_rope, rope_mat, sides=6, name="legacy_rope")
+    assert_true(lrh >= 0)
+    assert_true(Bool(host.stage.app.world.get_ptr[TearableRopeComponent](host.stage.entity_of(lrh))))
+    assert_true(guest.update_xpbd_rope(lrh, legacy_rope, sides=6))
+
+    # 2. #025 Workspace-scoped HotReloadTrustPolicy installed by default on SketchHostContext
+    assert_true(host.hot_reload.trust_policy.enabled, "SketchHostContext must enable HotReloadTrustPolicy by default")
+    assert_true(len(host.hot_reload.trust_policy.trusted_roots) >= 1)
+    var untrusted_so = "/tmp/flint_v13f_untrusted_outside_ws_" + String(external_call["getpid", Int32]()) + ".so"
+    assert_true(_write_text(untrusted_so, "not_a_real_elf_outside_workspace"))
+    assert_false(
+        host.load_or_reload(untrusted_so),
+        "default workspace-scoped HotReloadTrustPolicy must reject plugins outside trusted_roots",
+    )
+    assert_true(host.hot_reload.last_error.find("outside trusted_roots") >= 0, host.hot_reload.last_error)
+    var tight_pol = HotReloadTrustPolicy(enabled=True, require_signature=False)
+    host.set_trust_policy(tight_pol)
+    assert_false(host.load_or_reload(untrusted_so), "fail-closed empty trusted_roots policy must reject")
+    _ = remove_file(untrusted_so)
+    host.shutdown()
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -230,4 +338,5 @@ def main() raises:
     assert_false(rebuilt.update_material(shared), "a descriptor from a prior scene cannot mutate a recycled slot")
     host.shutdown()
     test_asset_reload()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps and shared material edits")
+    test_v13f_tearable_cloth_rope_cutover_and_trust_policy()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy and shared material edits")

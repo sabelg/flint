@@ -67,6 +67,10 @@ V6_BRIDGED_METHODS: Tuple[str, ...] = (
     "add_wfc_settlement",
     "add_wfc_settlement_on_terrain",
     "add_world_recipe",
+    "add_cloth",
+    "update_cloth",
+    "add_rope",
+    "update_rope",
     "add_xpbd_cloth",
     "update_xpbd_cloth",
     "add_xpbd_rope",
@@ -385,6 +389,40 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
         Pointer[GuestTurntableConfig, ImmutAnyOrigin],
         Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int32
+    var add_tearable_cloth: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_tearable_cloth: def(
+        Int,
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int32
+    var add_tearable_rope: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Int,
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_tearable_rope: def(
+        Int,
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
         Int,
     ) thin abi("C") -> Int32
     var add_xpbd_cloth: def(
@@ -1229,10 +1267,11 @@ def render_guest_block() -> str:
                         )
                     )
                 if batch.lod_state == PLANT_LOD_IMPOSTOR:
+                    var eff_grid_n = max(2, asset.impostor_grid_n)
                     var ih = self.submit_impostor_visbuffer(
                         mats_list,
                         asset.impostor_radius,
-                        4,
+                        eff_grid_n,
                         asset.impostor_rgba,
                         asset.impostor_normal_rgba,
                         asset.impostor_depth_rgba,
@@ -1253,13 +1292,166 @@ def render_guest_block() -> str:
                         if th >= 0:
                             spawned_eco.append(th)
                     if asset.leaf_mesh.triangle_count() > 0:
-                        var lh = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
-                        if lh >= 0:
-                            spawned_eco.append(lh)
+                        # Propagate `EcologyInstanceTransform.tint` into quantized guest foliage materials (#079)
+                        var tint_keys = List[Int]()
+                        var tint_rgb = List[Vec3]()
+                        var tint_buckets = List[List[Mat4]]()
+                        for ii in range(len(batch.instances)):
+                            var tr = batch.instances[ii]
+                            var t_r = max(Float32(0.05), min(Float32(2.0), tr.tint.x))
+                            var t_g = max(Float32(0.05), min(Float32(2.0), tr.tint.y))
+                            var t_b = max(Float32(0.05), min(Float32(2.0), tr.tint.z))
+                            var rq = Int(t_r * Float32(16.0) + Float32(0.5))
+                            var gq = Int(t_g * Float32(16.0) + Float32(0.5))
+                            var bq = Int(t_b * Float32(16.0) + Float32(0.5))
+                            var tkey = (rq << 16) | (gq << 8) | bq
+                            var b_found = -1
+                            for ti in range(len(tint_keys)):
+                                if tint_keys[ti] == tkey:
+                                    b_found = ti
+                                    break
+                            if b_found < 0:
+                                b_found = len(tint_keys)
+                                tint_keys.append(tkey)
+                                tint_rgb.append(Vec3(t_r, t_g, t_b))
+                                tint_buckets.append(List[Mat4]())
+                            tint_buckets[b_found].append(mats_list[ii].copy())
+                        for ti in range(len(tint_buckets)):
+                            var tinted_leaf = leaf_mat.copy()
+                            var tcol = tint_rgb[ti]
+                            tinted_leaf.base_color = Vec3(
+                                min(Float32(4.0), tinted_leaf.base_color.x * tcol.x),
+                                min(Float32(4.0), tinted_leaf.base_color.y * tcol.y),
+                                min(Float32(4.0), tinted_leaf.base_color.z * tcol.z),
+                            )
+                            var lh = self.instances(asset.leaf_mesh, tinted_leaf, tint_buckets[ti])
+                            if lh >= 0:
+                                spawned_eco.append(lh)
             self.state_set_i64("__flint_guest_eco_n", Int64(len(spawned_eco)))
             for eh in range(len(spawned_eco)):
                 self.state_set_i64("__flint_guest_eco_h_" + String(eh), Int64(spawned_eco[eh]))
         return out^
+
+    def add_cloth(
+        mut self,
+        cloth: TearableClothComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "tearable_cloth",
+    ) -> Int:
+        if not self._valid() or len(cloth.cloth.position) < 3:
+            return -1
+        var bw = BlobWriter()
+        cloth.write_bin(bw)
+        if len(bw.data) == 0:
+            return -1
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_cloth(
+            self._host_ctx,
+            bptr,
+            len(bw.data),
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(bw)
+        keep(mdesc)
+        keep(mat)
+        keep(name)
+        return h
+
+    def update_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
+        if not self._valid() or len(cloth.cloth.position) < 3:
+            return False
+        var bw = BlobWriter()
+        cloth.write_bin(bw)
+        if len(bw.data) == 0:
+            return False
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.update_tearable_cloth(
+                self._host_ctx,
+                handle,
+                bptr,
+                len(bw.data),
+            )
+            != 0
+        )
+        keep(bw)
+        return ok
+
+    def add_rope(
+        mut self,
+        rope: TearableRopeComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "tearable_rope",
+    ) -> Int:
+        if not self._valid() or len(rope.rope.position) < 2:
+            return -1
+        var bw = BlobWriter()
+        rope.write_bin(bw)
+        if len(bw.data) == 0:
+            return -1
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_rope(
+            self._host_ctx,
+            bptr,
+            len(bw.data),
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            sides,
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(bw)
+        keep(mdesc)
+        keep(mat)
+        keep(name)
+        return h
+
+    def update_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
+        if not self._valid() or len(rope.rope.position) < 2:
+            return False
+        var bw = BlobWriter()
+        rope.write_bin(bw)
+        if len(bw.data) == 0:
+            return False
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.update_tearable_rope(
+                self._host_ctx,
+                handle,
+                bptr,
+                len(bw.data),
+                sides,
+            )
+            != 0
+        )
+        keep(bw)
+        return ok
+
+    def add_xpbd_cloth(
+        mut self,
+        cloth: TearableClothComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_cloth",
+    ) -> Int:
+        return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
 
     def add_xpbd_cloth(
         mut self,
@@ -1303,6 +1495,9 @@ def render_guest_block() -> str:
         keep(name)
         return h
 
+    def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
+        return self.update_cloth(handle, cloth)
+
     def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
         if not self._valid() or len(cloth.mesh.position) < 3:
             return False
@@ -1330,6 +1525,17 @@ def render_guest_block() -> str:
         )
         keep(cloth)
         return ok
+
+    def add_xpbd_rope(
+        mut self,
+        rope: TearableRopeComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_rope",
+    ) -> Int:
+        return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
 
     def add_xpbd_rope(
         mut self,
@@ -1363,6 +1569,9 @@ def render_guest_block() -> str:
         keep(mat)
         keep(name)
         return h
+
+    def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
+        return self.update_rope(handle, rope, sides=sides)
 
     def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
         if not self._valid() or len(rope.chain.position) < 2:
@@ -1801,6 +2010,100 @@ def _reconstruct_particle_mesh(
     return pm^
 
 
+def _c_v6_add_tearable_cloth(
+    host_ctx: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return -1
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableClothComponent.read_bin(br, TearableClothComponent.SCHEMA_VERSION)
+        var mat = _mat_from_desc(mat_desc_ptr)
+        var name = _read_c_str(name_ptr, name_len)
+        return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_cloth(
+            comp, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+        )
+    except:
+        return -1
+
+
+def _c_v6_update_tearable_cloth(
+    host_ctx: Int,
+    handle: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return Int32(0)
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableClothComponent.read_bin(br, TearableClothComponent.SCHEMA_VERSION)
+        return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_cloth(handle, comp) else Int32(0)
+    except:
+        return Int32(0)
+
+
+def _c_v6_add_tearable_rope(
+    host_ctx: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
+    sides: Int,
+    parent: Int,
+    cast_shadows: Int32,
+    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    name_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return -1
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableRopeComponent.read_bin(br, TearableRopeComponent.SCHEMA_VERSION)
+        var mat = _mat_from_desc(mat_desc_ptr)
+        var name = _read_c_str(name_ptr, name_len)
+        return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_rope(
+            comp, mat, sides=sides, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+        )
+    except:
+        return -1
+
+
+def _c_v6_update_tearable_rope(
+    host_ctx: Int,
+    handle: Int,
+    blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
+    blob_len: Int,
+    sides: Int,
+) abi("C") -> Int32:
+    if host_ctx == 0 or Int(blob_ptr) == 0 or blob_len <= 0:
+        return Int32(0)
+    var buf = List[UInt8](capacity=blob_len)
+    for i in range(blob_len):
+        buf.append(blob_ptr[unsafe_offset=i])
+    var br = BlobReader(buf^)
+    try:
+        var comp = TearableRopeComponent.read_bin(br, TearableRopeComponent.SCHEMA_VERSION)
+        return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_rope(handle, comp, sides=sides) else Int32(0)
+    except:
+        return Int32(0)
+
+
 def _c_v6_add_xpbd_cloth(
     host_ctx: Int,
     pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
@@ -1819,13 +2122,11 @@ def _c_v6_add_xpbd_cloth(
     if host_ctx == 0 or pos_len < 3:
         return -1
     var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var nm = build_cloth_native_mesh(pm, grid_cols, grid_rows)
-    if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
-        return -1
+    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
     var mat = _mat_from_desc(mat_desc_ptr)
     var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add(
-        nm, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_cloth(
+        comp, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
     )
 
 
@@ -1843,10 +2144,8 @@ def _c_v6_update_xpbd_cloth(
     if host_ctx == 0 or pos_len < 3:
         return Int32(0)
     var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var nm = build_cloth_native_mesh(pm, grid_cols, grid_rows)
-    if nm.vertex_count() < 3:
-        return Int32(0)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
+    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_cloth(handle, comp) else Int32(0)
 
 
 def _reconstruct_particle_chain(pos_ptr: Pointer[Vec3, ImmutAnyOrigin], pos_len: Int) -> ParticleChain:
@@ -1876,13 +2175,11 @@ def _c_v6_add_xpbd_rope(
     if host_ctx == 0 or pos_len < 2:
         return -1
     var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var nm = build_rope_native_mesh(pc, visual_radius, sides)
-    if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
-        return -1
+    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
     var mat = _mat_from_desc(mat_desc_ptr)
     var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add(
-        nm, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_rope(
+        comp, mat, sides=sides, parent=parent, cast_shadows=(cast_shadows != 0), name=name
     )
 
 
@@ -1897,10 +2194,8 @@ def _c_v6_update_xpbd_rope(
     if host_ctx == 0 or pos_len < 2:
         return Int32(0)
     var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var nm = build_rope_native_mesh(pc, visual_radius, sides)
-    if nm.vertex_count() < 3:
-        return Int32(0)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_geometry(handle, nm) else Int32(0)
+    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
+    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_rope(handle, comp, sides=sides) else Int32(0)
 
 
 def _c_v6_submit_impostor_visbuffer(
@@ -1967,6 +2262,10 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         add_splat_mesh=_c_v6_add_splat_mesh,
         set_stylized_lookdev=_c_v6_set_stylized_lookdev,
         capture_turntable_gif=_c_v6_capture_turntable_gif,
+        add_tearable_cloth=_c_v6_add_tearable_cloth,
+        update_tearable_cloth=_c_v6_update_tearable_cloth,
+        add_tearable_rope=_c_v6_add_tearable_rope,
+        update_tearable_rope=_c_v6_update_tearable_rope,
         add_xpbd_cloth=_c_v6_add_xpbd_cloth,
         update_xpbd_cloth=_c_v6_update_xpbd_cloth,
         add_xpbd_rope=_c_v6_add_xpbd_rope,

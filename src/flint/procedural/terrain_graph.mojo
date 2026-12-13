@@ -1253,8 +1253,8 @@ struct PagedTerrainTile(Copyable, Movable):
                 var slope = sqrt(dhdx * dhdx + dhdz * dhdz)
                 var hard_bias = (self.hardness[i] - Float32(0.5)) * Float32(0.25)
                 var w_rock = _smoothstep(Float32(0.32), Float32(0.92), slope + hard_bias)
-                var w_sed = min(Float32(1.0), self.sediment[i] * Float32(0.45))
-                var w_wet = min(Float32(1.0), self.wetness[i])
+                var w_sed = min(Float32(1.0), self.sediment[i] * Float32(0.45) + self.road_mask[i])
+                var w_wet = min(Float32(1.0), self.wetness[i] + self.river_mask[i])
                 var w_grass = max(Float32(0.05), Float32(1.0) - max(w_rock, max(w_sed, w_wet)))
                 self.splat_u24[i] = _pack_u24(w_grass, w_rock, w_sed, w_wet)
 
@@ -1693,10 +1693,34 @@ struct PagedTerrainAtlas(Copyable, Movable):
                     + self.tiles[i01].heights[c01]
                     + self.tiles[i11].heights[c11]
                 ) * Float32(0.25)
+                var rvm = max(
+                    max(self.tiles[i00].river_mask[c00], self.tiles[i10].river_mask[c10]),
+                    max(self.tiles[i01].river_mask[c01], self.tiles[i11].river_mask[c11]),
+                )
+                var rdm = max(
+                    max(self.tiles[i00].road_mask[c00], self.tiles[i10].road_mask[c10]),
+                    max(self.tiles[i01].road_mask[c01], self.tiles[i11].road_mask[c11]),
+                )
+                var exm = max(
+                    max(self.tiles[i00].exclusion_mask[c00], self.tiles[i10].exclusion_mask[c10]),
+                    max(self.tiles[i01].exclusion_mask[c01], self.tiles[i11].exclusion_mask[c11]),
+                )
                 self.tiles[i00].heights[c00] = hm
                 self.tiles[i10].heights[c10] = hm
                 self.tiles[i01].heights[c01] = hm
                 self.tiles[i11].heights[c11] = hm
+                self.tiles[i00].river_mask[c00] = rvm
+                self.tiles[i10].river_mask[c10] = rvm
+                self.tiles[i01].river_mask[c01] = rvm
+                self.tiles[i11].river_mask[c11] = rvm
+                self.tiles[i00].road_mask[c00] = rdm
+                self.tiles[i10].road_mask[c10] = rdm
+                self.tiles[i01].road_mask[c01] = rdm
+                self.tiles[i11].road_mask[c11] = rdm
+                self.tiles[i00].exclusion_mask[c00] = exm
+                self.tiles[i10].exclusion_mask[c10] = exm
+                self.tiles[i01].exclusion_mask[c01] = exm
+                self.tiles[i11].exclusion_mask[c11] = exm
                 synced += 4
 
         # 4. Copy interior strips into neighbor east-west halos
@@ -1714,6 +1738,9 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         self.tiles[l_i].sediment[l_dst] = self.tiles[r_i].sediment[r_src]
                         self.tiles[l_i].flow_accumulation[l_dst] = self.tiles[r_i].flow_accumulation[r_src]
                         self.tiles[l_i].wetness[l_dst] = self.tiles[r_i].wetness[r_src]
+                        self.tiles[l_i].river_mask[l_dst] = self.tiles[r_i].river_mask[r_src]
+                        self.tiles[l_i].road_mask[l_dst] = self.tiles[r_i].road_mask[r_src]
+                        self.tiles[l_i].exclusion_mask[l_dst] = self.tiles[r_i].exclusion_mask[r_src]
                         # Right tile's left halo (-k) <- Left tile's interior (core - k)
                         var r_dst = self.tiles[r_i].core_idx(-k, cz)
                         var l_src = self.tiles[l_i].core_idx(core - k, cz)
@@ -1722,6 +1749,9 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         self.tiles[r_i].sediment[r_dst] = self.tiles[l_i].sediment[l_src]
                         self.tiles[r_i].flow_accumulation[r_dst] = self.tiles[l_i].flow_accumulation[l_src]
                         self.tiles[r_i].wetness[r_dst] = self.tiles[l_i].wetness[l_src]
+                        self.tiles[r_i].river_mask[r_dst] = self.tiles[l_i].river_mask[l_src]
+                        self.tiles[r_i].road_mask[r_dst] = self.tiles[l_i].road_mask[l_src]
+                        self.tiles[r_i].exclusion_mask[r_dst] = self.tiles[l_i].exclusion_mask[l_src]
                         synced += 2
 
         # 5. Copy interior strips (including already-updated E/W halo columns!) into N/S halos
@@ -1740,6 +1770,9 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         self.tiles[d_i].sediment[d_dst] = self.tiles[u_i].sediment[u_src]
                         self.tiles[d_i].flow_accumulation[d_dst] = self.tiles[u_i].flow_accumulation[u_src]
                         self.tiles[d_i].wetness[d_dst] = self.tiles[u_i].wetness[u_src]
+                        self.tiles[d_i].river_mask[d_dst] = self.tiles[u_i].river_mask[u_src]
+                        self.tiles[d_i].road_mask[d_dst] = self.tiles[u_i].road_mask[u_src]
+                        self.tiles[d_i].exclusion_mask[d_dst] = self.tiles[u_i].exclusion_mask[u_src]
 
                         var u_dst = self.tiles[u_i].core_idx(cx, -k)
                         var d_src = self.tiles[d_i].core_idx(cx, core - k)
@@ -1748,6 +1781,9 @@ struct PagedTerrainAtlas(Copyable, Movable):
                         self.tiles[u_i].sediment[u_dst] = self.tiles[d_i].sediment[d_src]
                         self.tiles[u_i].flow_accumulation[u_dst] = self.tiles[d_i].flow_accumulation[d_src]
                         self.tiles[u_i].wetness[u_dst] = self.tiles[d_i].wetness[d_src]
+                        self.tiles[u_i].river_mask[u_dst] = self.tiles[d_i].river_mask[d_src]
+                        self.tiles[u_i].road_mask[u_dst] = self.tiles[d_i].road_mask[d_src]
+                        self.tiles[u_i].exclusion_mask[u_dst] = self.tiles[d_i].exclusion_mask[d_src]
                         synced += 2
 
         return synced

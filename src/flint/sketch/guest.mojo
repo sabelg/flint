@@ -10,6 +10,7 @@ from std.ffi import external_call
 from flint.sketch.stage_props import StagePropStore
 from flint.assets.model import NativeMesh
 from flint.core.math import Mat4, Quat, Vec3
+from flint.core.serial import BlobWriter
 from flint.core.transform import trs
 from flint.procedural.textures import (
     BakedPbrMaps,
@@ -48,7 +49,12 @@ from flint.render.sketch_effects import (
     compile_image_effect,
     compile_image_effect_ir,
 )
-from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
+from flint.physics.plugin import (
+    ClothMeshComponent,
+    RopeChainComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
+)
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
 from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
@@ -2491,10 +2497,11 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                         )
                     )
                 if batch.lod_state == PLANT_LOD_IMPOSTOR:
+                    var eff_grid_n = max(2, asset.impostor_grid_n)
                     var ih = self.submit_impostor_visbuffer(
                         mats_list,
                         asset.impostor_radius,
-                        4,
+                        eff_grid_n,
                         asset.impostor_rgba,
                         asset.impostor_normal_rgba,
                         asset.impostor_depth_rgba,
@@ -2515,13 +2522,166 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                         if th >= 0:
                             spawned_eco.append(th)
                     if asset.leaf_mesh.triangle_count() > 0:
-                        var lh = self.instances(asset.leaf_mesh, leaf_mat, mats_list)
-                        if lh >= 0:
-                            spawned_eco.append(lh)
+                        # Propagate `EcologyInstanceTransform.tint` into quantized guest foliage materials (#079)
+                        var tint_keys = List[Int]()
+                        var tint_rgb = List[Vec3]()
+                        var tint_buckets = List[List[Mat4]]()
+                        for ii in range(len(batch.instances)):
+                            var tr = batch.instances[ii]
+                            var t_r = max(Float32(0.05), min(Float32(2.0), tr.tint.x))
+                            var t_g = max(Float32(0.05), min(Float32(2.0), tr.tint.y))
+                            var t_b = max(Float32(0.05), min(Float32(2.0), tr.tint.z))
+                            var rq = Int(t_r * Float32(16.0) + Float32(0.5))
+                            var gq = Int(t_g * Float32(16.0) + Float32(0.5))
+                            var bq = Int(t_b * Float32(16.0) + Float32(0.5))
+                            var tkey = (rq << 16) | (gq << 8) | bq
+                            var b_found = -1
+                            for ti in range(len(tint_keys)):
+                                if tint_keys[ti] == tkey:
+                                    b_found = ti
+                                    break
+                            if b_found < 0:
+                                b_found = len(tint_keys)
+                                tint_keys.append(tkey)
+                                tint_rgb.append(Vec3(t_r, t_g, t_b))
+                                tint_buckets.append(List[Mat4]())
+                            tint_buckets[b_found].append(mats_list[ii].copy())
+                        for ti in range(len(tint_buckets)):
+                            var tinted_leaf = leaf_mat.copy()
+                            var tcol = tint_rgb[ti]
+                            tinted_leaf.base_color = Vec3(
+                                min(Float32(4.0), tinted_leaf.base_color.x * tcol.x),
+                                min(Float32(4.0), tinted_leaf.base_color.y * tcol.y),
+                                min(Float32(4.0), tinted_leaf.base_color.z * tcol.z),
+                            )
+                            var lh = self.instances(asset.leaf_mesh, tinted_leaf, tint_buckets[ti])
+                            if lh >= 0:
+                                spawned_eco.append(lh)
             self.state_set_i64("__flint_guest_eco_n", Int64(len(spawned_eco)))
             for eh in range(len(spawned_eco)):
                 self.state_set_i64("__flint_guest_eco_h_" + String(eh), Int64(spawned_eco[eh]))
         return out^
+
+    def add_cloth(
+        mut self,
+        cloth: TearableClothComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "tearable_cloth",
+    ) -> Int:
+        if not self._valid() or len(cloth.cloth.position) < 3:
+            return -1
+        var bw = BlobWriter()
+        cloth.write_bin(bw)
+        if len(bw.data) == 0:
+            return -1
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_cloth(
+            self._host_ctx,
+            bptr,
+            len(bw.data),
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(bw)
+        keep(mdesc)
+        keep(mat)
+        keep(name)
+        return h
+
+    def update_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
+        if not self._valid() or len(cloth.cloth.position) < 3:
+            return False
+        var bw = BlobWriter()
+        cloth.write_bin(bw)
+        if len(bw.data) == 0:
+            return False
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.update_tearable_cloth(
+                self._host_ctx,
+                handle,
+                bptr,
+                len(bw.data),
+            )
+            != 0
+        )
+        keep(bw)
+        return ok
+
+    def add_rope(
+        mut self,
+        rope: TearableRopeComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "tearable_rope",
+    ) -> Int:
+        if not self._valid() or len(rope.rope.position) < 2:
+            return -1
+        var bw = BlobWriter()
+        rope.write_bin(bw)
+        if len(bw.data) == 0:
+            return -1
+        var mdesc = GuestMaterialDesc()
+        _fill_mat_desc(mat, mdesc)
+        var sp = _str_span(name)
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var h = self._bridge()[unsafe_offset=0].v6_ext.add_tearable_rope(
+            self._host_ctx,
+            bptr,
+            len(bw.data),
+            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
+            sides,
+            parent,
+            Int32(1) if cast_shadows else Int32(0),
+            sp[0],
+            sp[1],
+        )
+        keep(bw)
+        keep(mdesc)
+        keep(mat)
+        keep(name)
+        return h
+
+    def update_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
+        if not self._valid() or len(rope.rope.position) < 2:
+            return False
+        var bw = BlobWriter()
+        rope.write_bin(bw)
+        if len(bw.data) == 0:
+            return False
+        var bptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=Int(bw.data.unsafe_ptr()))
+        var ok = (
+            self._bridge()[unsafe_offset=0].v6_ext.update_tearable_rope(
+                self._host_ctx,
+                handle,
+                bptr,
+                len(bw.data),
+                sides,
+            )
+            != 0
+        )
+        keep(bw)
+        return ok
+
+    def add_xpbd_cloth(
+        mut self,
+        cloth: TearableClothComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_cloth",
+    ) -> Int:
+        return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
 
     def add_xpbd_cloth(
         mut self,
@@ -2565,6 +2725,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(name)
         return h
 
+    def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
+        return self.update_cloth(handle, cloth)
+
     def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
         if not self._valid() or len(cloth.mesh.position) < 3:
             return False
@@ -2592,6 +2755,17 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         )
         keep(cloth)
         return ok
+
+    def add_xpbd_rope(
+        mut self,
+        rope: TearableRopeComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_rope",
+    ) -> Int:
+        return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
 
     def add_xpbd_rope(
         mut self,
@@ -2625,6 +2799,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         keep(mat)
         keep(name)
         return h
+
+    def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
+        return self.update_rope(handle, rope, sides=sides)
 
     def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
         if not self._valid() or len(rope.chain.position) < 2:

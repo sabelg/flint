@@ -435,6 +435,7 @@ struct WfcSolveResult(Copyable, Movable):
     var backtracks: Int
     var trail_undos: Int
     var cells: List[Int]
+    var anchor_ids: List[Int]
     var walkable_connected: Bool
     var walkable_count: Int
 
@@ -446,6 +447,7 @@ struct WfcSolveResult(Copyable, Movable):
         self.backtracks = 0
         self.trail_undos = 0
         self.cells = List[Int](length=max(0, nx * ny * nz), fill=-1)
+        self.anchor_ids = List[Int](length=max(0, nx * ny * nz), fill=-1)
         self.walkable_connected = False
         self.walkable_count = 0
 
@@ -453,11 +455,19 @@ struct WfcSolveResult(Copyable, Movable):
     def at(self, x: Int, y: Int, z: Int) -> Int:
         return self.cells[(y * self.nz + z) * self.nx + x]
 
+    @always_inline
+    def anchor_at(self, x: Int, y: Int, z: Int) -> Int:
+        var idx = (y * self.nz + z) * self.nx + x
+        if idx < 0 or idx >= len(self.anchor_ids):
+            return -1
+        return self.anchor_ids[idx]
+
 
 @fieldwise_init
 struct _WfcTrailEntry(Copyable, ImplicitlyCopyable, Movable):
     var cell_idx: Int
     var prev_domain: WfcBitset
+    var prev_anchor_id: Int
 
 
 @fieldwise_init
@@ -469,12 +479,13 @@ struct _WfcDecisionFrame(Copyable, ImplicitlyCopyable, Movable):
 
 struct WfcGrid3D(Copyable, Movable):
     """Uncapped (256-tile) 3D Backtracking Wave Function Collapse solver with AC-3, multi-cell
-    `footprint_xz` occupancy propagation & undo-trail stack."""
+    `footprint_xz` instance anchor IDs & undo-trail stack."""
     var nx: Int
     var ny: Int
     var nz: Int
     var tileset: WfcTileSet
     var domains: List[WfcBitset]
+    var anchor_ids: List[Int]
     var last_result: WfcSolveResult
     var has_multicell_tiles: Bool
 
@@ -487,6 +498,7 @@ struct WfcGrid3D(Copyable, Movable):
         var n_tiles = min(WFC_MAX_TILES, len(self.tileset.tiles))
         var full_mask = WfcBitset.all_first(n_tiles)
         self.domains = List[WfcBitset](length=n_cells, fill=full_mask)
+        self.anchor_ids = List[Int](length=n_cells, fill=-1)
         self.last_result = WfcSolveResult(self.nx, self.ny, self.nz)
         self.has_multicell_tiles = False
         for t in range(n_tiles):
@@ -502,11 +514,33 @@ struct WfcGrid3D(Copyable, Movable):
         return (y * self.nz + z) * self.nx + x
 
     def _tile_has_valid_footprint_cover(self, x: Int, y: Int, z: Int, tid: Int) -> Bool:
-        """True iff there exists an in-bounds `fx x fz` rectangle covering `(x, y, z)` where every cell allows `tid`."""
+        """True iff there exists an in-bounds, anchor-consistent `fx x fz` rectangle covering `(x, y, z)`
+        where every cell allows `tid` without overlapping a distinct anchored multi-cell instance."""
         var fx = max(1, self.tileset.tiles[tid].footprint_xz[0])
         var fz = max(1, self.tileset.tiles[tid].footprint_xz[1])
+        var ci = self._idx(x, y, z)
         if fx == 1 and fz == 1:
-            return self.domains[self._idx(x, y, z)].test(tid)
+            return self.domains[ci].test(tid)
+        var cur_aid = self.anchor_ids[ci]
+        if cur_aid >= 0:
+            var layer = self.nx * self.nz
+            var ay = cur_aid // layer
+            var arem = cur_aid % layer
+            var az = arem // self.nx
+            var ax = arem % self.nx
+            if ay != y or x < ax or x >= ax + fx or z < az or z >= az + fz:
+                return False
+            if ax + fx > self.nx or az + fz > self.nz:
+                return False
+            for dz in range(fz):
+                for dx in range(fx):
+                    var fi = self._idx(ax + dx, y, az + dz)
+                    if not self.domains[fi].test(tid):
+                        return False
+                    var faid = self.anchor_ids[fi]
+                    if faid >= 0 and faid != cur_aid:
+                        return False
+            return True
         var ax_min = max(0, x - fx + 1)
         var ax_max = min(x, self.nx - fx)
         var az_min = max(0, z - fz + 1)
@@ -518,7 +552,8 @@ struct WfcGrid3D(Copyable, Movable):
                 var ok = True
                 for dz in range(fz):
                     for dx in range(fx):
-                        if not self.domains[self._idx(ax + dx, y, az + dz)].test(tid):
+                        var fi = self._idx(ax + dx, y, az + dz)
+                        if not self.domains[fi].test(tid) or self.anchor_ids[fi] >= 0:
                             ok = False
                             break
                     if not ok:
@@ -616,7 +651,7 @@ struct WfcGrid3D(Copyable, Movable):
             var cz = rem // self.nx
             var cx = rem % self.nx
 
-            # 1. Multi-cell `WfcTileDef.footprint_xz` occupancy & perimeter propagation
+            # 1. Multi-cell `WfcTileDef.footprint_xz` occupancy & instance anchor-ID propagation
             if self.has_multicell_tiles:
                 if dom.popcount() == 1:
                     var tid = dom.first_set_bit()
@@ -624,88 +659,102 @@ struct WfcGrid3D(Copyable, Movable):
                         var fx = max(1, self.tileset.tiles[tid].footprint_xz[0])
                         var fz = max(1, self.tileset.tiles[tid].footprint_xz[1])
                         if fx > 1 or fz > 1:
-                            # Check if an already-collapsed anchor covers `(cx, cy, cz)`; otherwise pick valid anchor
                             var ax_sel = -1
                             var az_sel = -1
-                            var ax_min = max(0, cx - fx + 1)
-                            var ax_max = min(cx, self.nx - fx)
-                            var az_min = max(0, cz - fz + 1)
-                            var az_max = min(cz, self.nz - fz)
-                            # Prefer existing collapsed same-tile anchor covering this cell
-                            for az in range(az_min, az_max + 1):
-                                for ax in range(ax_min, ax_max + 1):
-                                    var ai = self._idx(ax, cy, az)
-                                    if self.domains[ai].popcount() == 1 and self.domains[ai].test(tid):
-                                        var all_ok = True
-                                        for dz in range(fz):
-                                            for dx in range(fx):
-                                                if not self.domains[self._idx(ax + dx, cy, az + dz)].test(tid):
-                                                    all_ok = False
-                                                    break
-                                            if not all_ok:
-                                                break
-                                        if all_ok:
-                                            ax_sel = ax
-                                            az_sel = az
-                                            break
-                                if ax_sel >= 0:
-                                    break
-                            # Otherwise use `(cx, cz)` if in bounds & available, else any valid covering anchor
-                            if ax_sel < 0 and cx + fx <= self.nx and cz + fz <= self.nz:
-                                var all_ok = True
+                            var cur_aid = self.anchor_ids[ci]
+                            if cur_aid >= 0:
+                                # Cell already belongs to a stamped multi-cell instance; verify its exact anchor
+                                var ay_a = cur_aid // layer
+                                var arem = cur_aid % layer
+                                var az_a = arem // self.nx
+                                var ax_a = arem % self.nx
+                                if (
+                                    ay_a != cy
+                                    or cx < ax_a
+                                    or cx >= ax_a + fx
+                                    or cz < az_a
+                                    or cz >= az_a + fz
+                                    or ax_a + fx > self.nx
+                                    or az_a + fz > self.nz
+                                ):
+                                    return False
                                 for dz in range(fz):
                                     for dx in range(fx):
-                                        if not self.domains[self._idx(cx + dx, cy, cz + dz)].test(tid):
-                                            all_ok = False
-                                            break
-                                    if not all_ok:
-                                        break
-                                if all_ok:
-                                    ax_sel = cx
-                                    az_sel = cz
-                            if ax_sel < 0:
-                                for az in range(az_min, az_max + 1):
-                                    for ax in range(ax_min, ax_max + 1):
-                                        var all_ok = True
-                                        for dz in range(fz):
-                                            for dx in range(fx):
-                                                if not self.domains[self._idx(ax + dx, cy, az + dz)].test(tid):
-                                                    all_ok = False
-                                                    break
-                                            if not all_ok:
+                                        var fi = self._idx(ax_a + dx, cy, az_a + dz)
+                                        if not self.domains[fi].test(tid):
+                                            return False
+                                        var faid = self.anchor_ids[fi]
+                                        if faid >= 0 and faid != cur_aid:
+                                            return False
+                                ax_sel = ax_a
+                                az_sel = az_a
+                            else:
+                                var ax_min = max(0, cx - fx + 1)
+                                var ax_max = min(cx, self.nx - fx)
+                                var az_min = max(0, cz - fz + 1)
+                                var az_max = min(cz, self.nz - fz)
+                                # Prefer `(cx, cz)` as anchor if in bounds & all cells are unanchored and allow `tid`
+                                if cx + fx <= self.nx and cz + fz <= self.nz:
+                                    var all_ok = True
+                                    for dz in range(fz):
+                                        for dx in range(fx):
+                                            var fi = self._idx(cx + dx, cy, cz + dz)
+                                            if not self.domains[fi].test(tid) or self.anchor_ids[fi] >= 0:
+                                                all_ok = False
                                                 break
-                                        if all_ok:
-                                            ax_sel = ax
-                                            az_sel = az
+                                        if not all_ok:
                                             break
-                                    if ax_sel >= 0:
-                                        break
+                                    if all_ok:
+                                        ax_sel = cx
+                                        az_sel = cz
+                                if ax_sel < 0:
+                                    for az in range(az_min, az_max + 1):
+                                        for ax in range(ax_min, ax_max + 1):
+                                            var all_ok = True
+                                            for dz in range(fz):
+                                                for dx in range(fx):
+                                                    var fi = self._idx(ax + dx, cy, az + dz)
+                                                    if not self.domains[fi].test(tid) or self.anchor_ids[fi] >= 0:
+                                                        all_ok = False
+                                                        break
+                                                if not all_ok:
+                                                    break
+                                            if all_ok:
+                                                ax_sel = ax
+                                                az_sel = az
+                                                break
+                                        if ax_sel >= 0:
+                                            break
                             if ax_sel < 0:
                                 return False
-                            # Force all cells in `[ax_sel..ax_sel+fx) x [az_sel..az_sel+fz)` to `tid`
+                            # Stamp all cells in `[ax_sel..ax_sel+fx) x [az_sel..az_sel+fz)` with `tid` & `anchor_idx`
+                            var anchor_idx = self._idx(ax_sel, cy, az_sel)
                             var single_tid = WfcBitset.single(tid)
                             for dz in range(fz):
                                 for dx in range(fx):
                                     var fi = self._idx(ax_sel + dx, cy, az_sel + dz)
                                     var old_fd = self.domains[fi]
-                                    if not old_fd.test(tid):
+                                    var old_aid = self.anchor_ids[fi]
+                                    if not old_fd.test(tid) or (old_aid >= 0 and old_aid != anchor_idx):
                                         return False
-                                    if not old_fd.equals(single_tid):
+                                    if not old_fd.equals(single_tid) or old_aid != anchor_idx:
                                         if record_trail:
-                                            trail.append(_WfcTrailEntry(fi, old_fd))
+                                            trail.append(_WfcTrailEntry(fi, old_fd, old_aid))
                                         self.domains[fi] = single_tid
+                                        self.anchor_ids[fi] = anchor_idx
                                         if not in_q[fi]:
                                             queue.append(fi)
                                             in_q[fi] = True
 
-                # Reverse arc-consistency: for every multi-cell tile excluded from `ci`, prune nearby cells
-                # that lost their last valid in-bounds `fx x fz` footprint placement
+                # Reverse arc-consistency: for every multi-cell tile excluded from `ci` OR blocked by `ci`'s
+                # stamped anchor_id, prune nearby unanchored cells that lost their last valid `fx x fz` cover
+                var ci_aid_rev = self.anchor_ids[ci]
                 for mt in range(n_tiles):
                     var mfx = max(1, self.tileset.tiles[mt].footprint_xz[0])
                     var mfz = max(1, self.tileset.tiles[mt].footprint_xz[1])
                     if mfx <= 1 and mfz <= 1:
                         continue
-                    if dom.test(mt):
+                    if dom.test(mt) and ci_aid_rev < 0:
                         continue
                     var qx0 = max(0, cx - mfx + 1)
                     var qx1 = min(self.nx - 1, cx + mfx - 1)
@@ -716,6 +765,8 @@ struct WfcGrid3D(Copyable, Movable):
                             var qi = self._idx(qx, cy, qz)
                             if qi == ci or not self.domains[qi].test(mt):
                                 continue
+                            if ci_aid_rev >= 0 and self.anchor_ids[qi] == ci_aid_rev:
+                                continue
                             if not self._tile_has_valid_footprint_cover(qx, cy, qz, mt):
                                 var old_qd = self.domains[qi]
                                 var new_qd = old_qd
@@ -723,20 +774,23 @@ struct WfcGrid3D(Copyable, Movable):
                                 if new_qd.is_empty():
                                     return False
                                 if record_trail:
-                                    trail.append(_WfcTrailEntry(qi, old_qd))
+                                    trail.append(_WfcTrailEntry(qi, old_qd, self.anchor_ids[qi]))
                                 self.domains[qi] = new_qd
                                 if not in_q[qi]:
                                     queue.append(qi)
                                     in_q[qi] = True
 
-            # 2. Standard 6-face AC-3 socket adjacency propagation (with multi-cell interior self-occupancy)
+            # 2. Standard 6-face AC-3 socket adjacency propagation (anchor-aware interior self-occupancy)
             dom = self.domains[ci]
+            var ci_aid = self.anchor_ids[ci]
             var words = Array[UInt64, 4](fill=UInt64(0))
             words[0] = dom.w0; words[1] = dom.w1; words[2] = dom.w2; words[3] = dom.w3
             for f in range(6):
                 var ni = self._neighbor(ci, f)
                 if ni < 0:
                     continue
+                var ni_aid = self.anchor_ids[ni]
+                var allow_interior_self = (ci_aid >= 0 and ni_aid == ci_aid) or (ci_aid < 0 and ni_aid < 0)
                 var allowed = WfcBitset.empty()
                 for wi in range(4):
                     var tmp = words[wi]
@@ -748,7 +802,7 @@ struct WfcGrid3D(Copyable, Movable):
                         if (tmp & UInt64(1)) != UInt64(0):
                             var t_idx = base + b
                             allowed = allowed.bit_or(self.tileset.compat[t_idx][f])
-                            if self.has_multicell_tiles:
+                            if self.has_multicell_tiles and allow_interior_self:
                                 var tfx = self.tileset.tiles[t_idx].footprint_xz[0]
                                 var tfz = self.tileset.tiles[t_idx].footprint_xz[1]
                                 if ((f == FACE_POS_X or f == FACE_NEG_X) and tfx > 1) or (
@@ -763,7 +817,7 @@ struct WfcGrid3D(Copyable, Movable):
                     return False
                 if not new_nd.equals(old_nd):
                     if record_trail:
-                        trail.append(_WfcTrailEntry(ni, old_nd))
+                        trail.append(_WfcTrailEntry(ni, old_nd, self.anchor_ids[ni]))
                     self.domains[ni] = new_nd
                     if not in_q[ni]:
                         queue.append(ni)
@@ -866,7 +920,7 @@ struct WfcGrid3D(Copyable, Movable):
                 break
             var mark = len(trail)
             stack.append(_WfcDecisionFrame(mark, ci, chosen))
-            trail.append(_WfcTrailEntry(ci, self.domains[ci]))
+            trail.append(_WfcTrailEntry(ci, self.domains[ci], self.anchor_ids[ci]))
             self.domains[ci] = WfcBitset.single(chosen)
             if not self._propagate_from(ci, trail, True):
                 # Unwind undo-trail stack without copying the full grid!
@@ -877,13 +931,14 @@ struct WfcGrid3D(Copyable, Movable):
                     while len(trail) > frame.trail_mark:
                         var ent = trail.pop()
                         self.domains[ent.cell_idx] = ent.prev_domain
+                        self.anchor_ids[ent.cell_idx] = ent.prev_anchor_id
                         res.trail_undos += 1
                     # Ban the failed choice (record on parent's trail if nested)
                     var old_c = self.domains[frame.cell_idx]
                     var next_c = old_c
                     next_c.clear(frame.tried_tile)
                     if len(stack) > 0:
-                        trail.append(_WfcTrailEntry(frame.cell_idx, old_c))
+                        trail.append(_WfcTrailEntry(frame.cell_idx, old_c, self.anchor_ids[frame.cell_idx]))
                     self.domains[frame.cell_idx] = next_c
                     if not next_c.is_empty() and self._propagate_from(frame.cell_idx, trail, len(stack) > 0):
                         recovered = True
@@ -896,6 +951,7 @@ struct WfcGrid3D(Copyable, Movable):
             for i in range(len(self.domains)):
                 var t = self.domains[i].first_set_bit()
                 res.cells[i] = t if (t >= 0 and t < len(self.tileset.tiles)) else 0
+                res.anchor_ids[i] = self.anchor_ids[i]
             var wc = self._check_walkable_connectivity(res)
             res.walkable_connected = wc[0]
             res.walkable_count = wc[1]
@@ -933,9 +989,13 @@ struct WfcGrid3D(Copyable, Movable):
         return (len(q) == walkable_total, walkable_total)
 
     def verify_adjacency(self, res: WfcSolveResult) -> Bool:
-        """Verifies every pair of adjacent collapsed cells satisfies 6-face socket matching."""
-        if not res.solved or len(res.cells) != self.nx * self.ny * self.nz:
+        """Verifies every pair of adjacent collapsed cells satisfies 6-face socket matching,
+        using per-cell multi-cell `anchor_ids` so adjacent identical footprints never alias."""
+        var n_cells = self.nx * self.ny * self.nz
+        if not res.solved or len(res.cells) != n_cells:
             return False
+        var use_res_anchors = len(res.anchor_ids) == n_cells
+        var layer = self.nx * self.nz
         for y in range(self.ny):
             for z in range(self.nz):
                 for x in range(self.nx):
@@ -943,6 +1003,32 @@ struct WfcGrid3D(Copyable, Movable):
                     var ta = res.cells[ci]
                     if ta < 0 or ta >= len(self.tileset.tiles):
                         return False
+                    var aid_a = res.anchor_ids[ci] if use_res_anchors else self.anchor_ids[ci]
+                    var tfx = max(1, self.tileset.tiles[ta].footprint_xz[0])
+                    var tfz = max(1, self.tileset.tiles[ta].footprint_xz[1])
+                    if tfx > 1 or tfz > 1:
+                        if aid_a < 0 or aid_a >= n_cells:
+                            return False
+                        var ay_a = aid_a // layer
+                        var arem = aid_a % layer
+                        var az_a = arem // self.nx
+                        var ax_a = arem % self.nx
+                        if (
+                            ay_a != y
+                            or x < ax_a
+                            or x >= ax_a + tfx
+                            or z < az_a
+                            or z >= az_a + tfz
+                            or ax_a + tfx > self.nx
+                            or az_a + tfz > self.nz
+                        ):
+                            return False
+                        for dz in range(tfz):
+                            for dx in range(tfx):
+                                var fi = self._idx(ax_a + dx, y, az_a + dz)
+                                var faid = res.anchor_ids[fi] if use_res_anchors else self.anchor_ids[fi]
+                                if res.cells[fi] != ta or faid != aid_a:
+                                    return False
                     for f in range(6):
                         var ni = self._neighbor(ci, f)
                         if ni < 0:
@@ -950,9 +1036,8 @@ struct WfcGrid3D(Copyable, Movable):
                         var tb = res.cells[ni]
                         if tb < 0 or tb >= len(self.tileset.tiles):
                             return False
-                        if ta == tb:
-                            var tfx = self.tileset.tiles[ta].footprint_xz[0]
-                            var tfz = self.tileset.tiles[ta].footprint_xz[1]
+                        var aid_b = res.anchor_ids[ni] if use_res_anchors else self.anchor_ids[ni]
+                        if ta == tb and aid_a >= 0 and aid_a == aid_b:
                             if ((f == FACE_POS_X or f == FACE_NEG_X) and tfx > 1) or (
                                 (f == FACE_POS_Z or f == FACE_NEG_Z) and tfz > 1
                             ):
@@ -1606,11 +1691,13 @@ def _merge_wfc_building_rects(
     placements: List[WfcPlacement],
     grid: WfcGrid3D,
 ) -> List[Tuple[Int, Int, Int]]:
-    """Greedily merges adjacent same-role/same-floor WFC building placements (and honors tile `footprint_xz`)
-    into multi-cell `(placement_idx, span_x, span_z)` building rects; merged follower cells are marked `-1`."""
+    """Greedily merges adjacent same-role/same-floor WFC building placements (and honors tile
+    `footprint_xz` via `grid.anchor_ids` so adjacent identical multi-cell instances never alias)
+    into multi-cell `(placement_idx, span_x, span_z)` building rects."""
     var n = len(placements)
     var used = List[Bool](length=n, fill=False)
     var out = List[Tuple[Int, Int, Int]]()
+    var has_anchors = len(grid.anchor_ids) == grid.nx * grid.ny * grid.nz
     for i in range(n):
         if used[i]:
             continue
@@ -1621,35 +1708,80 @@ def _merge_wfc_building_rects(
         if p.tile_id >= 0 and p.tile_id < len(grid.tileset.tiles):
             fx = max(1, grid.tileset.tiles[p.tile_id].footprint_xz[0])
             fz = max(1, grid.tileset.tiles[p.tile_id].footprint_xz[1])
+        var p_aid = -1
+        if (
+            has_anchors
+            and p.grid_x >= 0 and p.grid_x < grid.nx
+            and p.grid_y >= 0 and p.grid_y < grid.ny
+            and p.grid_z >= 0 and p.grid_z < grid.nz
+        ):
+            p_aid = grid.anchor_ids[grid._idx(p.grid_x, p.grid_y, p.grid_z)]
         used[i] = True
-        # Consume follower cells belonging to the same multi-cell tile footprint `(fx x fz)`
+        # Consume follower cells belonging to the exact same multi-cell tile instance `(p_aid)`
         if fx > 1 or fz > 1:
-            for j in range(i + 1, n):
-                if used[j]:
-                    continue
-                ref q = placements[j]
-                if (
-                    q.tile_id == p.tile_id
-                    and q.grid_y == p.grid_y
-                    and q.grid_x >= p.grid_x
-                    and q.grid_x < p.grid_x + fx
-                    and q.grid_z >= p.grid_z
-                    and q.grid_z < p.grid_z + fz
-                ):
-                    used[j] = True
-            out.append((i, fx, fz))
+            if p_aid >= 0:
+                var max_gx = p.grid_x
+                var max_gz = p.grid_z
+                for j in range(i + 1, n):
+                    if used[j]:
+                        continue
+                    ref q = placements[j]
+                    if (
+                        q.grid_x >= 0 and q.grid_x < grid.nx
+                        and q.grid_y >= 0 and q.grid_y < grid.ny
+                        and q.grid_z >= 0 and q.grid_z < grid.nz
+                    ):
+                        var q_aid = grid.anchor_ids[grid._idx(q.grid_x, q.grid_y, q.grid_z)]
+                        if q_aid == p_aid and q.tile_id == p.tile_id and q.grid_y == p.grid_y:
+                            used[j] = True
+                            if q.grid_x > max_gx:
+                                max_gx = q.grid_x
+                            if q.grid_z > max_gz:
+                                max_gz = q.grid_z
+                var span_x = max(1, min(fx, max_gx - p.grid_x + 1))
+                var span_z = max(1, min(fz, max_gz - p.grid_z + 1))
+                out.append((i, span_x, span_z))
+            else:
+                for j in range(i + 1, n):
+                    if used[j]:
+                        continue
+                    ref q = placements[j]
+                    if (
+                        q.tile_id == p.tile_id
+                        and q.grid_y == p.grid_y
+                        and q.grid_x >= p.grid_x
+                        and q.grid_x < p.grid_x + fx
+                        and q.grid_z >= p.grid_z
+                        and q.grid_z < p.grid_z + fz
+                    ):
+                        used[j] = True
+                out.append((i, fx, fz))
             continue
         if not is_bldg:
             out.append((i, fx, fz))
             continue
-        # Try extending along +X if an unused same-role placement sits at (grid_x + 1, grid_y, grid_z)
+        # Try extending along +X if an unused unanchored same-role placement sits at (grid_x + span_x, grid_y, grid_z)
         var span_x = fx
         var span_z = fz
         for j in range(i + 1, n):
             if used[j]:
                 continue
             ref q = placements[j]
-            if q.role == p.role and q.grid_y == p.grid_y and q.grid_z == p.grid_z and q.grid_x == p.grid_x + span_x:
+            var q_aid = -1
+            if (
+                has_anchors
+                and q.grid_x >= 0 and q.grid_x < grid.nx
+                and q.grid_y >= 0 and q.grid_y < grid.ny
+                and q.grid_z >= 0 and q.grid_z < grid.nz
+            ):
+                q_aid = grid.anchor_ids[grid._idx(q.grid_x, q.grid_y, q.grid_z)]
+            if (
+                q_aid < 0
+                and q.role == p.role
+                and q.grid_y == p.grid_y
+                and q.grid_z == p.grid_z
+                and q.grid_x == p.grid_x + span_x
+            ):
                 used[j] = True
                 span_x += 1
         out.append((i, span_x, span_z))

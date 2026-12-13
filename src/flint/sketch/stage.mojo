@@ -15,6 +15,7 @@ from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.math import abs, isfinite, max, min, sqrt, tan
 from std.memory import bitcast
+from std.sys.info import CompilationTarget
 from flint.sketch.stage_props import StagePropStore
 from flint.app import (
     AppConfig,
@@ -62,6 +63,7 @@ from flint.assets.json_write import json_quote, json_text
 from flint.assets.model import NativeMesh, NativeModel
 from flint.assets.virtual_mesh_pack import parse_flvm_toc_from_file
 from flint.platform.os import (
+    close_fd,
     env_value,
     file_size,
     get_time,
@@ -69,6 +71,15 @@ from flint.platform.os import (
     parent_directory,
     read_bytes,
     write_file_durable,
+)
+from flint.net.ws_transport import (
+    TLS_CONTENT_APPLICATION_DATA,
+    Tls13Session,
+    tls13_build_client_finished,
+    tls13_build_client_hello,
+    tls13_process_server_hello,
+    tls13_unwrap_record,
+    tls13_wrap_record,
 )
 from flint.audio.biome_soundscape import BiomeWeatherState
 from flint.audio.server import AudioReactiveTelemetry, AudioServer, BUS_MUSIC
@@ -101,7 +112,7 @@ from flint.camera.rig import CAM_MODE_ORBIT_FOLLOW, CameraRig
 from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath, evaluate_drone_spline
 from flint.core.detmath import PI, det_atan2, det_cos, det_sin
 from flint.core.jobs import JobPool
-from flint.core.math import Mat4, Quat, Vec3
+from flint.core.math import Mat4, Quat, Vec2, Vec3
 from flint.core.serial import BlobWriter, fnv64
 from flint.devtools.tweaks import (
     TWEAK_ACTION,
@@ -120,7 +131,13 @@ from flint.ecs.world import (
     comp_hash64,
 )
 from flint.input.plugin import InputPlugin, InputStateResource
-from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
+from flint.physics.plugin import (
+    ClothMeshComponent,
+    RopeChainComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
+)
+from flint.physics.xpbd_tear import ClothTriangle, TearEdge, TearableCloth, TearableGrappleRope
 from flint.physics.world import PhysicsWorld
 from flint.core.transform import trs
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
@@ -171,8 +188,6 @@ from flint.render.render_world import (
     RENDER_TIER_2_AAA_VISBUFFER_RT,
     RenderWorld,
     ScalableRenderer,
-    build_cloth_native_mesh,
-    build_rope_native_mesh,
 )
 from flint.render.stage_material import (
     STAGE_MAT_CEL,
@@ -764,6 +779,683 @@ struct _ResidentTileGpu(Copyable, Movable):
         self.i3dm_instance_count = 0
 
 
+struct _TileHttpCache(Copyable, Movable):
+    """In-memory + on-disk cache for Pure-Mojo HTTP/1.1 + TLS 1.3 `206 Partial Content` 3D Tiles fetches (#067)."""
+
+    var cache_dir: String
+    var mem_keys: List[String]
+    var mem_paths: List[String]
+    var mem_bytes: List[List[UInt8]]
+    var mem_status_codes: List[Int]
+    var http_fetches: Int
+    var cache_hits: Int
+    var range_206_hits: Int
+
+    def __init__(out self, cache_dir: String = ""):
+        if cache_dir.byte_length() > 0:
+            self.cache_dir = cache_dir
+        else:
+            var pid = Int(external_call["getpid", Int32]())
+            self.cache_dir = "/tmp/flint_3dtiles_http_cache_" + String(pid)
+        self.mem_keys = List[String]()
+        self.mem_paths = List[String]()
+        self.mem_bytes = List[List[UInt8]]()
+        self.mem_status_codes = List[Int]()
+        self.http_fetches = 0
+        self.cache_hits = 0
+        self.range_206_hits = 0
+
+    def __init__(out self, *, copy: Self):
+        self.cache_dir = copy.cache_dir
+        self.mem_keys = copy.mem_keys.copy()
+        self.mem_paths = copy.mem_paths.copy()
+        self.mem_bytes = List[List[UInt8]](capacity=len(copy.mem_bytes))
+        for i in range(len(copy.mem_bytes)):
+            self.mem_bytes.append(copy.mem_bytes[i].copy())
+        self.mem_status_codes = copy.mem_status_codes.copy()
+        self.http_fetches = copy.http_fetches
+        self.cache_hits = copy.cache_hits
+        self.range_206_hits = copy.range_206_hits
+
+
+def _http_is_remote_uri(uri: String) -> Bool:
+    return uri.startswith("http://") or uri.startswith("https://")
+
+
+def _http_parent_url(url: String) -> String:
+    var b = url.as_bytes()
+    var n = len(b)
+    var scheme_end = url.find("://")
+    var min_slash = (scheme_end + 3) if scheme_end >= 0 else 0
+    var q_pos = url.find("?")
+    var end_i = q_pos if q_pos >= 0 else n
+    var last_slash = -1
+    for i in range(end_i - 1, min_slash - 1, -1):
+        if b[i] == 47:  # '/'
+            last_slash = i
+            break
+    if last_slash >= min_slash:
+        return String(url[byte=0 : last_slash + 1])
+    if end_i > 0:
+        return String(url[byte=0:end_i]) + "/"
+    return url
+
+
+def _http_resolve_url(base_url: String, rel: String) -> String:
+    if _http_is_remote_uri(rel):
+        return rel
+    if rel.startswith("/"):
+        var scheme_end = base_url.find("://")
+        if scheme_end >= 0:
+            var after = scheme_end + 3
+            var bb = base_url.as_bytes()
+            var host_end = len(bb)
+            for i in range(after, len(bb)):
+                if bb[i] == 47:
+                    host_end = i
+                    break
+            return String(base_url[byte=0:host_end]) + rel
+    var parent = base_url if base_url.endswith("/") else _http_parent_url(base_url)
+    var r = rel
+    while r.startswith("./"):
+        var next_r = String(r[byte=2 : r.byte_length()])
+        r = next_r^
+    return parent + r
+
+
+def _http_ascii_lower(s: String) -> String:
+    var sb = s.as_bytes()
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        var c = sb[i]
+        if c >= 65 and c <= 90:
+            out.append(c + 32)
+        else:
+            out.append(c)
+    return String(unsafe_from_utf8=out)
+
+
+def _http_trim(s: String) -> String:
+    var sb = s.as_bytes()
+    var a = 0
+    var b = len(sb)
+    while a < b and (sb[a] == 32 or sb[a] == 9 or sb[a] == 13 or sb[a] == 10):
+        a += 1
+    while b > a and (sb[b - 1] == 32 or sb[b - 1] == 9 or sb[b - 1] == 13 or sb[b - 1] == 10):
+        b -= 1
+    return String(s[byte=a:b])
+
+
+def _http_parse_int(s: String, default_val: Int = -1) -> Int:
+    var t = _http_trim(s)
+    var tb = t.as_bytes()
+    if len(tb) == 0:
+        return default_val
+    var v = 0
+    var any_d = False
+    for i in range(len(tb)):
+        var c = tb[i]
+        if c >= 48 and c <= 57:
+            v = v * 10 + Int(c - 48)
+            any_d = True
+        else:
+            break
+    return v if any_d else default_val
+
+
+def _http_parse_hex(s: String) -> Int:
+    var t = _http_trim(s)
+    var tb = t.as_bytes()
+    var v = 0
+    var any_d = False
+    for i in range(len(tb)):
+        var c = tb[i]
+        if c >= 48 and c <= 57:
+            v = (v << 4) | Int(c - 48)
+            any_d = True
+        elif c >= 97 and c <= 102:
+            v = (v << 4) | Int(c - 87)
+            any_d = True
+        elif c >= 65 and c <= 70:
+            v = (v << 4) | Int(c - 55)
+            any_d = True
+        else:
+            break
+    return v if any_d else -1
+
+
+def _http_url_ext(url: String) -> String:
+    var path_end = url.byte_length()
+    var q = url.find("?")
+    if q >= 0 and q < path_end:
+        path_end = q
+    var h = url.find("#")
+    if h >= 0 and h < path_end:
+        path_end = h
+    var pb = url.as_bytes()
+    var dot = -1
+    var slash = -1
+    for i in range(path_end - 1, -1, -1):
+        if pb[i] == 47:
+            slash = i
+            break
+        if pb[i] == 46 and dot < 0:
+            dot = i
+    if dot > slash and dot >= 0 and path_end - dot <= 12:
+        return String(url[byte=dot:path_end])
+    return ".bin"
+
+
+def _http_hex_u64(v: UInt64) -> String:
+    var digits = "0123456789abcdef".as_bytes()
+    var out = List[UInt8](capacity=16)
+    for shift in range(15, -1, -1):
+        out.append(digits[Int((v >> UInt64(shift * 4)) & UInt64(0xF))])
+    return String(unsafe_from_utf8=out)
+
+
+def _parse_http_url(url: String) -> Tuple[Bool, Bool, String, Int, String]:
+    """Parses `http://` or `https://` URL into `(ok, is_https, host, port, path)`."""
+    var is_https: Bool
+    var rest: String
+    if url.startswith("https://"):
+        is_https = True
+        rest = String(url[byte=8 : url.byte_length()])
+    elif url.startswith("http://"):
+        is_https = False
+        rest = String(url[byte=7 : url.byte_length()])
+    else:
+        return (False, False, String(), 0, String())
+    var rb = rest.as_bytes()
+    var slash_i = len(rb)
+    for i in range(len(rb)):
+        if rb[i] == 47:  # '/'
+            slash_i = i
+            break
+    var authority = String(rest[byte=0:slash_i])
+    var path = String(rest[byte=slash_i : len(rb)]) if slash_i < len(rb) else String("/")
+    if authority.byte_length() == 0:
+        return (False, is_https, String(), 0, String())
+    var host = authority
+    var port = 443 if is_https else 80
+    var ab = authority.as_bytes()
+    if ab[0] == 91:  # '[' IPv6 literal
+        var close_b = authority.find("]")
+        if close_b < 0:
+            return (False, is_https, String(), 0, String())
+        host = String(authority[byte=1:close_b])
+        if close_b + 1 < len(ab) and ab[close_b + 1] == 58:
+            var p = _http_parse_int(String(authority[byte=close_b + 2 : len(ab)]), -1)
+            if p <= 0 or p > 65535:
+                return (False, is_https, String(), 0, String())
+            port = p
+    else:
+        var colon_i = -1
+        for i in range(len(ab) - 1, -1, -1):
+            if ab[i] == 58:
+                colon_i = i
+                break
+        if colon_i >= 0:
+            host = String(authority[byte=0:colon_i])
+            var p = _http_parse_int(String(authority[byte=colon_i + 1 : len(ab)]), -1)
+            if p <= 0 or p > 65535:
+                return (False, is_https, String(), 0, String())
+            port = p
+    return (host.byte_length() > 0, is_https, host, port, path)
+
+
+def _tcp_parse_ipv4(host: String) -> Tuple[Bool, UInt32]:
+    if host == "localhost":
+        return (True, (UInt32(127) << 24) | UInt32(1))
+    var hb = host.as_bytes()
+    var parts = Array[Int, 4](fill=0)
+    var p_idx = 0
+    var cur = 0
+    var digits = 0
+    for i in range(len(hb)):
+        var c = hb[i]
+        if c == 46:  # '.'
+            if digits == 0 or cur > 255 or p_idx >= 3:
+                return (False, UInt32(0))
+            parts[p_idx] = cur
+            p_idx += 1
+            cur = 0
+            digits = 0
+        elif c >= 48 and c <= 57:
+            cur = cur * 10 + Int(c - 48)
+            digits += 1
+            if cur > 255:
+                return (False, UInt32(0))
+        else:
+            return (False, UInt32(0))
+    if digits == 0 or p_idx != 3:
+        return (False, UInt32(0))
+    parts[3] = cur
+    var ip = (
+        (UInt32(parts[0]) << 24)
+        | (UInt32(parts[1]) << 16)
+        | (UInt32(parts[2]) << 8)
+        | UInt32(parts[3])
+    )
+    return (True, ip)
+
+
+def _tcp_connect_host(host: String, port: Int, timeout_ms: Int = 3000) -> Int:
+    """Opens a blocking Pure-Mojo TCP socket to `host:port` with send/recv timeouts."""
+    comptime if CompilationTarget.is_linux():
+        comptime AF_INET: Int32 = 2
+        comptime SOCK_STREAM: Int32 = 1
+        comptime SOL_SOCKET: Int32 = 1
+        comptime SO_RCVTIMEO: Int32 = 20
+        comptime SO_SNDTIMEO: Int32 = 21
+
+        var tv = List[Int64](length=2, fill=Int64(0))
+        tv[0] = Int64(max(1, timeout_ms // 1000))
+        tv[1] = Int64((max(0, timeout_ms % 1000)) * 1000)
+
+        var ip4 = _tcp_parse_ipv4(host)
+        if ip4[0]:
+            var fd = Int(external_call["socket", Int32](AF_INET, SOCK_STREAM, Int32(0)))
+            if fd < 0:
+                return -1
+            _ = external_call["setsockopt", Int32](Int32(fd), SOL_SOCKET, SO_RCVTIMEO, tv.unsafe_ptr(), UInt32(16))
+            _ = external_call["setsockopt", Int32](Int32(fd), SOL_SOCKET, SO_SNDTIMEO, tv.unsafe_ptr(), UInt32(16))
+            var sa = List[UInt8](length=16, fill=UInt8(0))
+            sa[0] = UInt8(2)  # AF_INET little-endian
+            sa[1] = UInt8(0)
+            sa[2] = UInt8((port >> 8) & 0xFF)
+            sa[3] = UInt8(port & 0xFF)
+            sa[4] = UInt8((ip4[1] >> 24) & UInt32(0xFF))
+            sa[5] = UInt8((ip4[1] >> 16) & UInt32(0xFF))
+            sa[6] = UInt8((ip4[1] >> 8) & UInt32(0xFF))
+            sa[7] = UInt8(ip4[1] & UInt32(0xFF))
+            var rc = external_call["connect", Int32](Int32(fd), sa.unsafe_ptr(), UInt32(16))
+            _ = len(sa)
+            _ = len(tv)
+            if rc != Int32(0):
+                close_fd(fd)
+                return -1
+            return fd
+
+        # DNS fallback via POSIX getaddrinfo(3) on Linux x86_64/aarch64
+        var host_z = host
+        var port_z = String(port)
+        var hints = List[UInt8](length=48, fill=UInt8(0))
+        # ai_family = AF_INET(2) at offset 4, ai_socktype = SOCK_STREAM(1) at offset 8
+        hints[4] = UInt8(2)
+        hints[8] = UInt8(1)
+        var res_slot = List[Int](length=1, fill=0)
+        var gai = external_call["getaddrinfo", Int32](
+            host_z.as_c_string_span(),
+            port_z.as_c_string_span(),
+            hints.unsafe_ptr(),
+            res_slot.unsafe_ptr(),
+        )
+        _ = len(hints)
+        if gai != Int32(0) or res_slot[0] == 0:
+            return -1
+        var cur_ai = res_slot[0]
+        var connected_fd = -1
+        while cur_ai != 0:
+            var ai_i32 = Pointer[Int32, ImmutAnyOrigin](unsafe_from_address=cur_ai)
+            var fam = ai_i32[unsafe_offset=1]
+            var stype = ai_i32[unsafe_offset=2]
+            var proto = ai_i32[unsafe_offset=3]
+            var addrlen = UInt32(ai_i32[unsafe_offset=4])
+            var ai_i64 = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=cur_ai)
+            var ai_addr = ai_i64[unsafe_offset=3]  # offset 24 on 64-bit Linux
+            var ai_next = ai_i64[unsafe_offset=5]  # offset 40 on 64-bit Linux
+            if ai_addr != 0 and addrlen > UInt32(0) and Int(addrlen) <= 128:
+                var fd = Int(external_call["socket", Int32](fam, stype, proto))
+                if fd >= 0:
+                    _ = external_call["setsockopt", Int32](Int32(fd), SOL_SOCKET, SO_RCVTIMEO, tv.unsafe_ptr(), UInt32(16))
+                    _ = external_call["setsockopt", Int32](Int32(fd), SOL_SOCKET, SO_SNDTIMEO, tv.unsafe_ptr(), UInt32(16))
+                    var sa_buf = List[UInt8](capacity=Int(addrlen))
+                    var src_p = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=ai_addr)
+                    for bi in range(Int(addrlen)):
+                        sa_buf.append(src_p[unsafe_offset=bi])
+                    var rc = external_call["connect", Int32](Int32(fd), sa_buf.unsafe_ptr(), addrlen)
+                    _ = len(sa_buf)
+                    if rc == Int32(0):
+                        connected_fd = fd
+                        break
+                    close_fd(fd)
+            cur_ai = ai_next
+        external_call["freeaddrinfo", NoneType](res_slot[0])
+        _ = len(tv)
+        return connected_fd
+    else:
+        return -1
+
+
+def _tcp_send_all(fd: Int, data: List[UInt8]) -> Bool:
+    var total = len(data)
+    if total == 0:
+        return True
+    var sent = 0
+    while sent < total:
+        var n = Int(
+            external_call["send", Int64](
+                Int32(fd),
+                data.unsafe_ptr().unsafe_offset(sent),
+                Int64(total - sent),
+                Int32(0x4000),  # MSG_NOSIGNAL
+            )
+        )
+        if n <= 0:
+            _ = len(data)
+            return False
+        sent += n
+    _ = len(data)
+    return True
+
+
+def _tcp_recv_exact(fd: Int, n_bytes: Int) -> Tuple[Bool, List[UInt8]]:
+    var out = List[UInt8](length=max(0, n_bytes), fill=UInt8(0))
+    if n_bytes <= 0:
+        return (True, out^)
+    var got = 0
+    while got < n_bytes:
+        var n = Int(
+            external_call["recv", Int64](
+                Int32(fd),
+                out.unsafe_ptr().unsafe_offset(got),
+                Int64(n_bytes - got),
+                Int32(0),
+            )
+        )
+        if n <= 0:
+            return (False, List[UInt8]())
+        got += n
+    return (True, out^)
+
+
+def _tcp_recv_all_eof(fd: Int, max_bytes: Int = 32 * 1024 * 1024) -> List[UInt8]:
+    var out = List[UInt8]()
+    var chunk = List[UInt8](length=16384, fill=UInt8(0))
+    while len(out) < max_bytes:
+        var want = min(16384, max_bytes - len(out))
+        var n = Int(external_call["recv", Int64](Int32(fd), chunk.unsafe_ptr(), Int64(want), Int32(0)))
+        if n <= 0:
+            break
+        for i in range(n):
+            out.append(chunk[i])
+    _ = len(chunk)
+    return out^
+
+
+def _tcp_recv_tls_record(fd: Int) -> Tuple[Bool, UInt8, List[UInt8]]:
+    var hdr = _tcp_recv_exact(fd, 5)
+    if not hdr[0] or len(hdr[1]) < 5:
+        return (False, UInt8(0), List[UInt8]())
+    var rtype = hdr[1][0]
+    var rlen = (Int(hdr[1][3]) << 8) | Int(hdr[1][4])
+    if rlen < 0 or rlen > 18432:
+        return (False, rtype, List[UInt8]())
+    var body = _tcp_recv_exact(fd, rlen)
+    if not body[0]:
+        return (False, rtype, List[UInt8]())
+    var rec = List[UInt8](capacity=5 + rlen)
+    for i in range(5):
+        rec.append(hdr[1][i])
+    for i in range(rlen):
+        rec.append(body[1][i])
+    return (True, rtype, rec^)
+
+
+def _decode_http_chunked(body: List[UInt8]) -> List[UInt8]:
+    var out = List[UInt8]()
+    var i = 0
+    var n = len(body)
+    while i < n:
+        var line_end = -1
+        for j in range(i, n - 1):
+            if body[j] == 13 and body[j + 1] == 10:
+                line_end = j
+                break
+        if line_end < 0:
+            break
+        var sz_bytes = List[UInt8](capacity=line_end - i)
+        for j in range(i, line_end):
+            if body[j] == 59:  # ';' chunk extension
+                break
+            sz_bytes.append(body[j])
+        var chunk_sz = _http_parse_hex(String(unsafe_from_utf8=sz_bytes))
+        if chunk_sz <= 0:
+            break
+        var data_start = line_end + 2
+        var data_end = min(n, data_start + chunk_sz)
+        for j in range(data_start, data_end):
+            out.append(body[j])
+        i = data_end
+        if i + 1 < n and body[i] == 13 and body[i + 1] == 10:
+            i += 2
+    return out^
+
+
+def _parse_http11_response(raw: List[UInt8]) -> Tuple[Bool, Int, List[UInt8], Int, Int]:
+    """Parses HTTP/1.1 response headers & body (`200 OK` / `206 Partial Content`, Content-Length,
+    chunked transfer encoding, and Content-Range)."""
+    var n = len(raw)
+    var hdr_end = -1
+    for i in range(n - 3):
+        if raw[i] == 13 and raw[i + 1] == 10 and raw[i + 2] == 13 and raw[i + 3] == 10:
+            hdr_end = i
+            break
+    if hdr_end < 12:
+        return (False, 0, List[UInt8](), 0, -1)
+    var hdr_bytes = List[UInt8](capacity=hdr_end)
+    for i in range(hdr_end):
+        hdr_bytes.append(raw[i])
+    var hdr_str = String(unsafe_from_utf8=hdr_bytes)
+    var lines = hdr_str.split("\r\n")
+    if len(lines) == 0:
+        return (False, 0, List[UInt8](), 0, -1)
+    var status_line = String(lines[0])
+    var sp1 = status_line.find(" ")
+    if sp1 < 0:
+        return (False, 0, List[UInt8](), 0, -1)
+    var status_code = _http_parse_int(String(status_line[byte=sp1 + 1 : status_line.byte_length()]), 0)
+    var content_len = -1
+    var is_chunked = False
+    var range_start = 0
+    var range_total = -1
+    for li in range(1, len(lines)):
+        var line = String(lines[li])
+        var col = line.find(":")
+        if col <= 0:
+            continue
+        var k = _http_ascii_lower(_http_trim(String(line[byte=0:col])))
+        var v = _http_trim(String(line[byte=col + 1 : line.byte_length()]))
+        if k == "content-length":
+            content_len = _http_parse_int(v, -1)
+        elif k == "transfer-encoding":
+            if _http_ascii_lower(v).find("chunked") >= 0:
+                is_chunked = True
+        elif k == "content-range":
+            # e.g. `bytes 0-511/1024`
+            var vl = _http_ascii_lower(v)
+            var bs = vl.find("bytes ")
+            if bs >= 0:
+                var rest = String(vl[byte=bs + 6 : vl.byte_length()])
+                var dash = rest.find("-")
+                var sl = rest.find("/")
+                if dash > 0:
+                    range_start = max(0, _http_parse_int(String(rest[byte=0:dash]), 0))
+                if sl >= 0 and sl + 1 < rest.byte_length():
+                    range_total = _http_parse_int(String(rest[byte=sl + 1 : rest.byte_length()]), -1)
+
+    var body_off = hdr_end + 4
+    var raw_body_len = max(0, n - body_off)
+    if content_len >= 0 and not is_chunked and content_len < raw_body_len:
+        raw_body_len = content_len
+    var body = List[UInt8](capacity=raw_body_len)
+    for i in range(raw_body_len):
+        body.append(raw[body_off + i])
+    if is_chunked:
+        body = _decode_http_chunked(body)
+    return (status_code > 0, status_code, body^, range_start, range_total)
+
+
+def _fetch_3dtiles_http_range(
+    url: String,
+    byte_start: Int,
+    byte_end: Int,
+    mut cache: _TileHttpCache,
+) -> Tuple[Bool, Int, String, List[UInt8]]:
+    """Pure-Mojo HTTP/1.1 + `Tls13Session` `206 Partial Content` / `200 OK` 3D Tiles range fetcher (#067).
+
+    Supports `http://` and `https://`, `Range: bytes=start-end`, in-memory + disk tile caching,
+    and executes `AsyncTileStreamer.planned_http_requests` for remote `.json`/`.subtree`/`.b3dm`/`.i3dm`.
+    """
+    var eff_start = max(0, byte_start)
+    var eff_end = byte_end
+    var cache_key = url + "|" + String(eff_start) + "|" + String(eff_end)
+
+    # 1. In-memory cache hit
+    for i in range(len(cache.mem_keys)):
+        if cache.mem_keys[i] == cache_key:
+            cache.cache_hits += 1
+            return (True, cache.mem_status_codes[i], cache.mem_paths[i], cache.mem_bytes[i].copy())
+
+    # 2. On-disk cache hit (preserving `.b3dm`/`.i3dm`/`.subtree`/`.json` extension for decoders)
+    var key_bytes = List[UInt8](capacity=cache_key.byte_length())
+    for kb in cache_key.as_bytes():
+        key_bytes.append(kb)
+    var key_hash = fnv64(key_bytes)
+    var ext = _http_url_ext(url)
+    var disk_path = cache.cache_dir + "/t3d_" + _http_hex_u64(key_hash) + ext
+    var disk_bytes = read_bytes(disk_path)
+    if len(disk_bytes) > 0:
+        cache.cache_hits += 1
+        var st_code = 206 if (eff_start > 0 or eff_end >= 0) else 200
+        cache.mem_keys.append(cache_key)
+        cache.mem_paths.append(disk_path)
+        cache.mem_bytes.append(disk_bytes.copy())
+        cache.mem_status_codes.append(st_code)
+        return (True, st_code, disk_path, disk_bytes^)
+
+    # 3. Parse URL and open Pure-Mojo TCP socket
+    var parsed = _parse_http_url(url)
+    if not parsed[0]:
+        return (False, 0, String(), List[UInt8]())
+    var is_https = parsed[1]
+    var host = parsed[2]
+    var port = parsed[3]
+    var path = parsed[4]
+
+    var fd = _tcp_connect_host(host, port, 3000)
+    if fd < 0:
+        return (False, 0, String(), List[UInt8]())
+
+    var host_hdr = host
+    if (is_https and port != 443) or (not is_https and port != 80):
+        host_hdr = host + ":" + String(port)
+    var req_str = (
+        "GET " + path + " HTTP/1.1\r\n"
+        + "Host: " + host_hdr + "\r\n"
+        + "User-Agent: Flint3DTiles/1.1\r\n"
+        + "Connection: close\r\n"
+    )
+    var want_range = eff_start > 0 or eff_end >= 0
+    if want_range:
+        if eff_end >= eff_start:
+            req_str += "Range: bytes=" + String(eff_start) + "-" + String(eff_end) + "\r\n"
+        else:
+            req_str += "Range: bytes=" + String(eff_start) + "-\r\n"
+    req_str += "\r\n"
+
+    var req_bytes = List[UInt8](capacity=req_str.byte_length())
+    for b in req_str.as_bytes():
+        req_bytes.append(b)
+
+    var resp_raw = List[UInt8]()
+    if is_https:
+        var tls = Tls13Session(is_server=False)
+        var ch = tls13_build_client_hello(tls, host)
+        if not _tcp_send_all(fd, ch):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        # Read TLS 1.3 server flight: ServerHello (type 22), optional CCS (type 20), encrypted flight (type 23)
+        var r1 = _tcp_recv_tls_record(fd)
+        if not r1[0] or r1[1] != UInt8(22):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        var r2 = _tcp_recv_tls_record(fd)
+        if r2[0] and r2[1] == UInt8(20):
+            r2 = _tcp_recv_tls_record(fd)
+        if not r2[0] or r2[1] != TLS_CONTENT_APPLICATION_DATA:
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        var server_flight = List[UInt8](capacity=len(r1[2]) + len(r2[2]))
+        for i in range(len(r1[2])):
+            server_flight.append(r1[2][i])
+        for i in range(len(r2[2])):
+            server_flight.append(r2[2][i])
+        if not tls13_process_server_hello(tls, server_flight):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        var cfin = tls13_build_client_finished(tls)
+        if not _tcp_send_all(fd, cfin):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        var wrapped_req = tls13_wrap_record(tls, TLS_CONTENT_APPLICATION_DATA, req_bytes)
+        if not _tcp_send_all(fd, wrapped_req):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        # Decrypt TLS application-data records until EOF or TLS close_notify alert
+        while len(resp_raw) < 32 * 1024 * 1024:
+            var rec = _tcp_recv_tls_record(fd)
+            if not rec[0]:
+                break
+            if rec[1] == UInt8(20):
+                continue
+            if rec[1] != TLS_CONTENT_APPLICATION_DATA:
+                break
+            var unw = tls13_unwrap_record(tls, rec[2])
+            if not unw[0]:
+                break
+            if unw[1] == UInt8(21):  # TLS Alert (e.g. close_notify)
+                break
+            if unw[1] == TLS_CONTENT_APPLICATION_DATA:
+                for i in range(len(unw[2])):
+                    resp_raw.append(unw[2][i])
+    else:
+        if not _tcp_send_all(fd, req_bytes):
+            close_fd(fd)
+            return (False, 0, String(), List[UInt8]())
+        resp_raw = _tcp_recv_all_eof(fd)
+    close_fd(fd)
+
+    var parsed_resp = _parse_http11_response(resp_raw)
+    if not parsed_resp[0]:
+        return (False, 0, String(), List[UInt8]())
+    var status_code = parsed_resp[1]
+    if status_code != 200 and status_code != 206:
+        return (False, status_code, String(), List[UInt8]())
+
+    var body = parsed_resp[2].copy()
+    if status_code == 206:
+        cache.range_206_hits += 1
+    elif want_range:
+        # Server ignored Range header and returned 200 OK; honor exact requested slice
+        var b_lo = min(len(body), eff_start)
+        var b_hi = min(len(body), eff_end + 1) if eff_end >= eff_start else len(body)
+        var sliced = List[UInt8](capacity=max(0, b_hi - b_lo))
+        for i in range(b_lo, b_hi):
+            sliced.append(body[i])
+        body = sliced^
+
+    _ = make_dirs(cache.cache_dir)
+    _ = write_file_durable(disk_path, body, sync=False)
+    cache.http_fetches += 1
+    cache.mem_keys.append(cache_key)
+    cache.mem_paths.append(disk_path)
+    cache.mem_bytes.append(body.copy())
+    cache.mem_status_codes.append(status_code)
+    return (True, status_code, disk_path, body^)
+
+
 struct _TilesetStreamEntry(Copyable, Movable):
     var handle_id: Int
     var tileset_path: String
@@ -774,6 +1466,7 @@ struct _TilesetStreamEntry(Copyable, Movable):
     var resident_mask: List[Bool]
     var resident_tiles: List[_ResidentTileGpu]
     var async_streamer: AsyncTileStreamer
+    var http_cache: _TileHttpCache
     var total_loads: Int
     var total_evictions: Int
     var bytes_resident: Int
@@ -787,6 +1480,7 @@ struct _TilesetStreamEntry(Copyable, Movable):
         max_resident_tiles: Int,
         var tree: TilesetTree,
         anchor_entity: Entity,
+        http_cache: _TileHttpCache = _TileHttpCache(),
     ):
         self.handle_id = handle_id
         self.tileset_path = tileset_path
@@ -798,6 +1492,7 @@ struct _TilesetStreamEntry(Copyable, Movable):
         self.resident_mask = List[Bool](length=n_nodes, fill=False)
         self.resident_tiles = List[_ResidentTileGpu]()
         self.async_streamer = AsyncTileStreamer(max_commits_per_frame=2, worker_threads=2)
+        self.http_cache = http_cache.copy()
         self.total_loads = 0
         self.total_evictions = 0
         self.bytes_resident = 0
@@ -866,6 +1561,8 @@ struct _PagedTerrainStreamEntry(Movable):
     var cdlod_spv_rt: List[UInt32]
     var cdlod_glsl: String
     var cdlod_wgsl: String
+    var shared_mat_id: Int
+    var shared_shader_id: Int
     var gpu_morph_uniform_pushes: Int
     var skirt_depth: Float32
     var atlas: PagedTerrainAtlas
@@ -890,6 +1587,8 @@ struct _PagedTerrainStreamEntry(Movable):
         self.cdlod_spv_rt = cdlod_shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
         self.cdlod_glsl = cdlod_shader.compile_glsl_es300(include_version_header=False)
         self.cdlod_wgsl = cdlod_shader.compile_wgsl()
+        self.shared_mat_id = -1
+        self.shared_shader_id = -1
         self.gpu_morph_uniform_pushes = 0
         self.skirt_depth = skirt_depth
         self.atlas = atlas^
@@ -1062,6 +1761,7 @@ struct StageStateResource(Resource, Movable):
     var state_i64: Dict[String, Int64]
     var state_blob: List[UInt8]
     var tilesets: List[_TilesetStreamEntry]
+    var tileset_http_cache: _TileHttpCache
     var virtual_meshes: List[_VirtualMeshStreamEntry]
     var paged_terrains: List[_PagedTerrainStreamEntry]
     var ecology_streams: List[_EcologyStreamEntry]
@@ -1148,6 +1848,7 @@ struct StageStateResource(Resource, Movable):
         self.state_i64 = Dict[String, Int64]()
         self.state_blob = List[UInt8]()
         self.tilesets = List[_TilesetStreamEntry]()
+        self.tileset_http_cache = _TileHttpCache()
         self.virtual_meshes = List[_VirtualMeshStreamEntry]()
         self.paged_terrains = List[_PagedTerrainStreamEntry]()
         self.ecology_streams = List[_EcologyStreamEntry]()
@@ -1686,12 +2387,20 @@ def _t3d_expand_subtree_recursive(
     root_max: Vec3,
     root_err: Float64,
     depth_guard: Int,
+    mut http_cache: _TileHttpCache,
 ):
     if depth_guard > 8 or root_level >= avail_levels:
         return
     var sub_rel = _t3d_expand_uri_template(subtree_tmpl, root_level, root_x, root_y, root_z)
-    var sub_uri = resolve_3dtiles_uri(base_dir, sub_rel)
-    var sub_bytes = read_bytes(sub_uri)
+    var is_remote_base = _http_is_remote_uri(base_dir)
+    var sub_uri = _http_resolve_url(base_dir, sub_rel) if is_remote_base else resolve_3dtiles_uri(base_dir, sub_rel)
+    var sub_bytes = List[UInt8]()
+    if _http_is_remote_uri(sub_uri):
+        var fetched = _fetch_3dtiles_http_range(sub_uri, 0, -1, http_cache)
+        if fetched[0]:
+            sub_bytes = fetched[3].copy()
+    else:
+        sub_bytes = read_bytes(sub_uri)
     if len(sub_bytes) == 0:
         return
     var sub = parse_3dtiles_subtree(sub_bytes, scheme, subtree_levels)
@@ -1715,7 +2424,7 @@ def _t3d_expand_subtree_recursive(
                         var m = morton_3d(x, y, z)
                         if sub.is_content_available(lvl, m):
                             var rel_u = _t3d_expand_uri_template(content_tmpl, g_lvl, bx + x, by + y, bz + z)
-                            var res_u = resolve_3dtiles_uri(base_dir, rel_u)
+                            var res_u = _http_resolve_url(base_dir, rel_u) if is_remote_base else resolve_3dtiles_uri(base_dir, rel_u)
                             var cid = len(tree.nodes)
                             var cn = TilesetNode(cid, parent_nid, tree.nodes[parent_nid].depth + 1 + lvl)
                             cn.refine = TILESET_REFINE_ADD
@@ -1743,7 +2452,7 @@ def _t3d_expand_subtree_recursive(
                     var m = morton_2d(x, y)
                     if sub.is_content_available(lvl, m):
                         var rel_u = _t3d_expand_uri_template(content_tmpl, g_lvl, bx + x, by + y, bz)
-                        var res_u = resolve_3dtiles_uri(base_dir, rel_u)
+                        var res_u = _http_resolve_url(base_dir, rel_u) if is_remote_base else resolve_3dtiles_uri(base_dir, rel_u)
                         var cid = len(tree.nodes)
                         var cn = TilesetNode(cid, parent_nid, tree.nodes[parent_nid].depth + 1 + lvl)
                         cn.refine = TILESET_REFINE_ADD
@@ -1794,7 +2503,7 @@ def _t3d_expand_subtree_recursive(
                             _t3d_expand_subtree_recursive(
                                 tree, parent_nid, base_dir, subtree_tmpl, content_tmpl, scheme,
                                 subtree_levels, avail_levels, next_level, nbx + x, nby + y, nbz + z,
-                                cmin, cmax, next_err, depth_guard + 1,
+                                cmin, cmax, next_err, depth_guard + 1, http_cache,
                             )
         else:
             for y in range(cdim):
@@ -1814,7 +2523,7 @@ def _t3d_expand_subtree_recursive(
                         _t3d_expand_subtree_recursive(
                             tree, parent_nid, base_dir, subtree_tmpl, content_tmpl, scheme,
                             subtree_levels, avail_levels, next_level, nbx + x, nby + y, nbz,
-                            cmin, cmax, next_err, depth_guard + 1,
+                            cmin, cmax, next_err, depth_guard + 1, http_cache,
                         )
 
 
@@ -1824,9 +2533,11 @@ def _t3d_walk_json_for_v11(
     nid: Int,
     base_dir: String,
     mut tree: TilesetTree,
+    mut http_cache: _TileHttpCache,
 ):
     if jnode < 0 or nid < 0 or nid >= len(tree.nodes):
         return
+    var is_remote_base = _http_is_remote_uri(base_dir)
 
     # 1. OGC 3D Tiles 1.1 `contents[]` array support
     var contents_arr = doc.object_get(jnode, "contents")
@@ -1869,14 +2580,14 @@ def _t3d_walk_json_for_v11(
             for ci in range(len(content_uris)):
                 _t3d_expand_subtree_recursive(
                     tree, nid, base_dir, sub_tmpl, content_uris[ci], scheme,
-                    sub_levels, avail_levels, 0, 0, 0, 0, bmin, bmax, gerr, 0,
+                    sub_levels, avail_levels, 0, 0, 0, 0, bmin, bmax, gerr, 0, http_cache,
                 )
     elif len(content_uris) > 0 and contents_arr >= 0:
         # Explicit multi-content `contents[]` array: attach index 0 to node (if empty) & remaining as additive children
         var start_ci = 0
         if not tree.nodes[nid].has_content:
             tree.nodes[nid].raw_uri = content_uris[0]
-            tree.nodes[nid].resolved_uri = resolve_3dtiles_uri(base_dir, content_uris[0])
+            tree.nodes[nid].resolved_uri = _http_resolve_url(base_dir, content_uris[0]) if is_remote_base else resolve_3dtiles_uri(base_dir, content_uris[0])
             tree.nodes[nid].has_content = True
             start_ci = 1
         var bmin = tree.nodes[nid].enu_aabb_min
@@ -1887,7 +2598,7 @@ def _t3d_walk_json_for_v11(
         var tf_copy = tree.nodes[nid].transform_f64.copy()
         for ci in range(start_ci, len(content_uris)):
             var rel_u = content_uris[ci]
-            var res_u = resolve_3dtiles_uri(base_dir, rel_u)
+            var res_u = _http_resolve_url(base_dir, rel_u) if is_remote_base else resolve_3dtiles_uri(base_dir, rel_u)
             if res_u == tree.nodes[nid].resolved_uri:
                 continue
             var cid = len(tree.nodes)
@@ -1911,14 +2622,27 @@ def _t3d_walk_json_for_v11(
         var orig_children = tree.nodes[nid].children.copy()
         var n_walk = min(n_jch, len(orig_children))
         for ci in range(n_walk):
-            _t3d_walk_json_for_v11(doc, doc.at(ch_arr, ci), orig_children[ci], base_dir, tree)
+            _t3d_walk_json_for_v11(doc, doc.at(ch_arr, ci), orig_children[ci], base_dir, tree, http_cache)
 
 
-def _expand_3dtiles_1_1_features(tileset_path: String, mut tree: TilesetTree):
+def _expand_3dtiles_1_1_features(
+    tileset_path: String,
+    mut tree: TilesetTree,
+    mut http_cache: _TileHttpCache,
+    local_json_path: String = "",
+):
     """Expands OGC 3D Tiles 1.1 `implicitTiling` (`.subtree`) and `contents[]` arrays into `tree`."""
     if not tree.valid or tree.root < 0 or len(tree.nodes) == 0:
         return
-    var raw = read_bytes(tileset_path)
+    var raw = List[UInt8]()
+    if local_json_path.byte_length() > 0:
+        raw = read_bytes(local_json_path)
+    elif _http_is_remote_uri(tileset_path):
+        var fetched = _fetch_3dtiles_http_range(tileset_path, 0, -1, http_cache)
+        if fetched[0]:
+            raw = fetched[3].copy()
+    else:
+        raw = read_bytes(tileset_path)
     if len(raw) == 0:
         return
     var doc = parse_json(raw)
@@ -1927,8 +2651,8 @@ def _expand_3dtiles_1_1_features(tileset_path: String, mut tree: TilesetTree):
     var root_j = doc.object_get(doc.root, "root")
     if root_j < 0:
         return
-    var base_dir = parent_directory(tileset_path)
-    _t3d_walk_json_for_v11(doc, root_j, tree.root, base_dir, tree)
+    var base_dir = _http_parent_url(tileset_path) if _http_is_remote_uri(tileset_path) else parent_directory(tileset_path)
+    _t3d_walk_json_for_v11(doc, root_j, tree.root, base_dir, tree, http_cache)
 
 
 def _ray_tri_intersect_stage(
@@ -2501,6 +3225,16 @@ def _update_tileset_stream(
         if nid >= 0 and nid < len(ts.tree.nodes):
             ts.async_streamer.enqueue_tile(nid, ts.tree.nodes[nid].resolved_uri, node_sse[nid])
 
+    # Execute planned remote HTTP/HTTPS byte-range tile fetches via Pure-Mojo HTTP/1.1 + Tls13Session (#067)
+    if len(ts.async_streamer.planned_http_requests) > 0:
+        var planned = ts.async_streamer.planned_http_requests.copy()
+        ts.async_streamer.planned_http_requests.clear()
+        for pi in range(len(planned)):
+            ref req = planned[pi]
+            var fetched = _fetch_3dtiles_http_range(req.url, req.byte_start, req.byte_end, ts.http_cache)
+            if fetched[0] and fetched[2].byte_length() > 0:
+                ts.async_streamer.enqueue_tile(req.node_id, fetched[2], req.priority_sse)
+
     # Run parallel JobPool worker decode off the main thread, then commit frame-budgeted GPU uploads.
     _ = ts.async_streamer.dispatch_decode_jobs(
         ts.tree.has_geo_origin, ts.tree.origin_lat, ts.tree.origin_lon, ts.tree.origin_alt
@@ -2685,7 +3419,23 @@ def _update_paged_terrain_stream(
                 phys.remove_body(rt.phys_body_slot)
             _ = pt.active_tiles.pop(ai)
 
-    # 2. Spawn newly streamed tiles or update LOD/morph & sync AOI HeightfieldColliders
+    # 2. Register ONE shared CDLOD geomorph shader per `_PagedTerrainStreamEntry` (#077)
+    if pt.shared_shader_id < 0 and len(pt.cdlod_spv) > 0 and len(pt.streamer.entries) > 0:
+        var shared_sh_name = "cdlod_gpu_shared_" + String(pt.handle)
+        var reg = renderer.register_surface_shader_material_spirv(
+            shared_sh_name,
+            pt.cdlod_spv,
+            pt.cdlod_spv_rt,
+            pt.base_asset,
+            pt.streamer.entries[0].morph_params,
+            pt.cdlod_glsl,
+            pt.cdlod_wgsl,
+        )
+        if reg[0] >= 0 and reg[1] >= 0:
+            pt.shared_mat_id = reg[0]
+            pt.shared_shader_id = reg[1]
+
+    # 3. Spawn newly streamed tiles or update LOD/morph & sync AOI HeightfieldColliders
     for ei in range(len(pt.streamer.entries)):
         ref se = pt.streamer.entries[ei]
         var found_idx = -1
@@ -2700,33 +3450,11 @@ def _update_paged_terrain_stream(
         if found_idx < 0:
             if se.mesh.vertex_count() < 3 or se.mesh.triangle_count() <= 0:
                 continue
-            var tile_mat_id = max(0, pt.mat_id)
-            var tile_shader_id = -1
-            if len(pt.cdlod_spv) > 0:
-                var tile_sh_name = (
-                    "cdlod_gpu_"
-                    + String(pt.handle)
-                    + "_"
-                    + String(se.tile_x)
-                    + "_"
-                    + String(se.tile_z)
-                    + "_s"
-                    + String(se.span_tiles)
-                )
-                var reg = renderer.register_surface_shader_material_spirv(
-                    tile_sh_name,
-                    pt.cdlod_spv,
-                    pt.cdlod_spv_rt,
-                    pt.base_asset,
-                    se.morph_params,
-                    pt.cdlod_glsl,
-                    pt.cdlod_wgsl,
-                )
-                if reg[0] >= 0 and reg[1] >= 0:
-                    tile_mat_id = reg[0]
-                    tile_shader_id = reg[1]
-                    _ = renderer.set_surface_shader_params(tile_shader_id, se.morph_params)
-                    pt.gpu_morph_uniform_pushes += 1
+            var tile_mat_id = pt.shared_mat_id if pt.shared_mat_id >= 0 else max(0, pt.mat_id)
+            var tile_shader_id = pt.shared_shader_id
+            if tile_shader_id >= 0:
+                _ = renderer.set_surface_shader_params(tile_shader_id, se.morph_params)
+                pt.gpu_morph_uniform_pushes += 1
             var mid = renderer.register_mesh(se.mesh.copy(), tile_mat_id, build_lods=False)
             if mid < 0:
                 continue
@@ -2936,7 +3664,32 @@ def _update_ecology_stream(
                 slots = (s_alb, s_nrm, s_dep)
                 eco.impostor_atlas_slots[batch.asset_idx] = slots
 
-            var imp_mat = StageMaterial.pbr(Vec3(0.34, 0.50, 0.26), roughness=Float32(0.82), metallic=Float32(0.0))
+            # Compute average camera-to-batch view direction & batch average tint (#079)
+            var avg_pos = Vec3(0.0, 0.0, 0.0)
+            var avg_tint = Vec3(0.0, 0.0, 0.0)
+            for ii in range(len(batch.instances)):
+                var tr = batch.instances[ii]
+                avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
+                avg_tint = Vec3(
+                    avg_tint.x + max(Float32(0.05), min(Float32(2.0), tr.tint.x)),
+                    avg_tint.y + max(Float32(0.05), min(Float32(2.0), tr.tint.y)),
+                    avg_tint.z + max(Float32(0.05), min(Float32(2.0), tr.tint.z)),
+                )
+            var inv_n = Float32(1.0) / Float32(len(batch.instances))
+            avg_tint = Vec3(avg_tint.x * inv_n, avg_tint.y * inv_n, avg_tint.z * inv_n)
+            var view_d = cam_pos - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
+            if view_d.length_squared() < Float32(1e-6):
+                view_d = Vec3(0.0, 0.35, 1.0)
+
+            var imp_mat = StageMaterial.pbr(
+                Vec3(
+                    min(Float32(2.0), Float32(0.34) * avg_tint.x),
+                    min(Float32(2.0), Float32(0.50) * avg_tint.y),
+                    min(Float32(2.0), Float32(0.26) * avg_tint.z),
+                ),
+                roughness=Float32(0.82),
+                metallic=Float32(0.0),
+            )
             if asset.impostor_dim > 0 and len(asset.impostor_rgba) >= asset.impostor_dim * asset.impostor_dim:
                 imp_mat.pending_albedo_px = asset.impostor_rgba.copy()
                 imp_mat.pending_albedo_w = asset.impostor_dim
@@ -2947,17 +3700,8 @@ def _update_ecology_stream(
                 imp_mat.pending_normal_h = asset.impostor_dim
             var imp_mat_id = max(0, renderer.register_material(_sketch_material_asset(imp_mat, renderer)[0]))
 
-            # Compute average camera-to-batch view direction for view-angle hemi-octahedral UV fallback
-            var avg_pos = Vec3(0.0, 0.0, 0.0)
-            for ii in range(len(batch.instances)):
-                var tr = batch.instances[ii]
-                avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
-            var inv_n = Float32(1.0) / Float32(len(batch.instances))
-            var view_d = cam_pos - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
-            if view_d.length_squared() < Float32(1e-6):
-                view_d = Vec3(0.0, 0.35, 1.0)
-
-            var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, 4)
+            var eff_grid_n = max(2, asset.impostor_grid_n)
+            var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, eff_grid_n)
             var imp_mid = renderer.register_mesh(imp_mesh, imp_mat_id, build_lods=False)
             if imp_mid >= 0:
                 eco.active_mesh_ids.append(imp_mid)
@@ -2996,7 +3740,7 @@ def _update_ecology_stream(
                         _EcologyImpostorDraw(
                             imp_mid,
                             imp_mat_id,
-                            4,
+                            eff_grid_n,
                             max(Float32(0.5), asset.impostor_radius),
                             slots[0],
                             slots[1],
@@ -3026,6 +3770,9 @@ def _update_ecology_stream(
                 eco.active_mesh_ids.append(trunk_mid)
             if leaf_mid >= 0:
                 eco.active_mesh_ids.append(leaf_mid)
+            # Propagate `EcologyInstanceTransform.tint` into quantized per-instance leaf materials (#079)
+            var tint_keys = List[Int]()
+            var tint_mat_ids = List[Int]()
             for ii in range(len(batch.instances)):
                 var tr = batch.instances[ii]
                 var sc = max(Float32(0.25), tr.scale)
@@ -3044,11 +3791,42 @@ def _update_ecology_stream(
                     )
                     eco.active_entities.append(et)
                 if leaf_mid >= 0:
+                    var inst_leaf_mat_id = leaf_mat_id
+                    var t_r = max(Float32(0.05), min(Float32(2.0), tr.tint.x))
+                    var t_g = max(Float32(0.05), min(Float32(2.0), tr.tint.y))
+                    var t_b = max(Float32(0.05), min(Float32(2.0), tr.tint.z))
+                    if (
+                        (abs(t_r - Float32(1.0)) > Float32(0.01)
+                        or abs(t_g - Float32(1.0)) > Float32(0.01)
+                        or abs(t_b - Float32(1.0)) > Float32(0.01))
+                        and leaf_mat_id >= 0
+                        and leaf_mat_id < len(renderer.materials)
+                    ):
+                        var rq = Int(t_r * Float32(16.0) + Float32(0.5))
+                        var gq = Int(t_g * Float32(16.0) + Float32(0.5))
+                        var bq = Int(t_b * Float32(16.0) + Float32(0.5))
+                        var tkey = (rq << 16) | (gq << 8) | bq
+                        var found_tm = -1
+                        for ti in range(len(tint_keys)):
+                            if tint_keys[ti] == tkey:
+                                found_tm = tint_mat_ids[ti]
+                                break
+                        if found_tm < 0:
+                            var tinted_asset = renderer.materials[leaf_mat_id].copy()
+                            tinted_asset.base_color = Vec3(
+                                min(Float32(4.0), tinted_asset.base_color.x * t_r),
+                                min(Float32(4.0), tinted_asset.base_color.y * t_g),
+                                min(Float32(4.0), tinted_asset.base_color.z * t_b),
+                            )
+                            found_tm = max(0, renderer.register_material(tinted_asset))
+                            tint_keys.append(tkey)
+                            tint_mat_ids.append(found_tm)
+                        inst_leaf_mat_id = found_tm
                     var el = world.spawn()
                     _ = world.insert[LocalTransform](el, lt)
                     _ = world.insert[GlobalTransform](el, gt.copy())
                     _ = world.insert[MeshRendererComponent](
-                        el, MeshRendererComponent(mesh_id=leaf_mid, material_id=leaf_mat_id, cast_shadows=True, visible=True)
+                        el, MeshRendererComponent(mesh_id=leaf_mid, material_id=inst_leaf_mat_id, cast_shadows=True, visible=True)
                     )
                     eco.active_entities.append(el)
 
@@ -3406,6 +4184,56 @@ def _detect_cli_and_headless(
     headless_arg: Bool,
 ) -> Tuple[Bool, Bool, Bool, String]:
     return detect_cli_and_headless(headless_arg)
+
+
+def _cloth_mesh_component_to_tearable(cloth: ClothMeshComponent) -> TearableCloth:
+    """Converts a legacy `ClothMeshComponent` into a canonical `TearableCloth` (#043)."""
+    var nv = len(cloth.mesh.position)
+    var tc = TearableCloth(max_vertices=max(512, nv * 2))
+    if nv < 3:
+        return tc^
+    var cols = max(2, cloth.grid_cols)
+    var rows = max(2, cloth.grid_rows)
+    var inv_c = Float32(1.0) / Float32(max(1, cols - 1))
+    var inv_r = Float32(1.0) / Float32(max(1, rows - 1))
+    for i in range(nv):
+        var p = cloth.mesh.position[i]
+        var im = cloth.mesh.inv_mass[i] if i < len(cloth.mesh.inv_mass) else Float32(1.0)
+        var u = Float32(i % cols) * inv_c
+        var v = Float32(i // cols) * inv_r
+        _ = tc.add_particle(p, im, Vec2(u, v))
+    if cols * rows <= nv:
+        for r in range(rows - 1):
+            for c in range(cols - 1):
+                var i00 = r * cols + c
+                var i10 = i00 + 1
+                var i01 = i00 + cols
+                var i11 = i01 + 1
+                tc.triangles.append(ClothTriangle(i00, i10, i11, True))
+                tc.triangles.append(ClothTriangle(i00, i11, i01, True))
+    else:
+        for i in range(1, nv - 1):
+            tc.triangles.append(ClothTriangle(0, i, i + 1, True))
+    return tc^
+
+
+def _rope_chain_component_to_tearable(rope: RopeChainComponent) -> TearableGrappleRope:
+    """Converts a legacy `RopeChainComponent` into a canonical `TearableGrappleRope` (#043)."""
+    var tr = TearableGrappleRope(max(Float32(0.005), rope.visual_radius))
+    var nv = len(rope.chain.position)
+    if nv < 2:
+        return tr^
+    for i in range(nv):
+        var p = rope.chain.position[i]
+        var im = rope.chain.inv_mass[i] if i < len(rope.chain.inv_mass) else Float32(1.0)
+        tr.position.append(p)
+        tr.previous.append(p)
+        tr.velocity.append(Vec3())
+        tr.inv_mass.append(im)
+    for i in range(nv - 1):
+        var rest = max(Float32(0.01), (tr.position[i + 1] - tr.position[i]).length())
+        tr.edges.append(TearEdge(i, i + 1, rest, Float32(0.0002), Float32(1.5), Float32(0.0), False, True))
+    return tr^
 
 
 struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
@@ -5105,6 +5933,122 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 roots.append(-1)
         return (roots^, res^)
 
+    def _update_dynamic_mesh_or_retopology(mut self, handle: Int, nm: NativeMesh) -> Bool:
+        """Updates fixed-topology dynamic geometry in place, or re-registers the mesh when
+        tearing changes vertex/triangle topology (#043)."""
+        if self.update_geometry(handle, nm):
+            return True
+        var entity = self.entity_of(handle)
+        if entity.is_null() or not self.app.world.is_alive(entity):
+            return False
+        var mr = self.app.world.get_ptr_mut[MeshRendererComponent](entity)
+        var rs = self.app.resources.get_ptr_mut[ScalableRenderer]()
+        var ss = self.app.resources.get_ptr_mut[StageStateResource]()
+        if not mr or not rs or not ss:
+            return False
+        ref renderer = rs.value()[unsafe_offset=0]
+        ref state = ss.value()[unsafe_offset=0]
+        var old_mid = mr.value()[unsafe_offset=0].mesh_id
+        var mat_id = max(0, mr.value()[unsafe_offset=0].material_id)
+        var new_mid = renderer.register_mesh(nm, mat_id, build_lods=False)
+        if new_mid < 0:
+            return False
+        mr.value()[unsafe_offset=0].mesh_id = new_mid
+        var ekey = entity.to_bits()
+        var prev_dyn = state.dynamic_geometry.get(ekey)
+        if prev_dyn and prev_dyn.value() >= 0 and prev_dyn.value() != new_mid:
+            _ = renderer.remove_mesh(prev_dyn.value())
+        elif old_mid >= 0 and old_mid != new_mid:
+            _ = old_mid
+        state.dynamic_geometry[ekey] = new_mid
+        var bounds = _mesh_local_aabb(nm)
+        var bmin = bounds[0]
+        var bmax = bounds[1]
+        var updated_bound = False
+        for bi in range(len(state.mesh_bounds)):
+            if state.mesh_bounds[bi].entity == entity:
+                state.mesh_bounds[bi].local_min = bmin
+                state.mesh_bounds[bi].local_max = bmax
+                updated_bound = True
+                break
+        if not updated_bound:
+            state.mesh_bounds.append(_StageMeshBound(entity, bmin, bmax))
+        return True
+
+    def add_cloth(
+        mut self,
+        cloth: TearableClothComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "tearable_cloth",
+    ) -> Int:
+        """Meshes a canonical `TearableClothComponent` (`TearableCloth.to_native_mesh`) and spawns it on `Stage3D` (#043)."""
+        var nm = cloth.cloth.to_native_mesh()
+        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+            return -1
+        var h = self.add(nm, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+        if h >= 0:
+            var e = self.entity_of(h)
+            if not e.is_null() and self.app.world.is_alive(e):
+                _ = self.app.world.insert[TearableClothComponent](e, cloth.copy())
+        return h
+
+    def update_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
+        """Updates a `Stage3D` tearable cloth object from a simulated `TearableClothComponent` (including post-tear topology splits)."""
+        var nm = cloth.cloth.to_native_mesh()
+        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+            return False
+        var ok = self._update_dynamic_mesh_or_retopology(handle, nm)
+        if ok:
+            var e = self.entity_of(handle)
+            if not e.is_null() and self.app.world.is_alive(e):
+                _ = self.app.world.insert[TearableClothComponent](e, cloth.copy())
+        return ok
+
+    def add_rope(
+        mut self,
+        rope: TearableRopeComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "tearable_rope",
+    ) -> Int:
+        """Sweeps a canonical `TearableRopeComponent` (`TearableGrappleRope.to_native_mesh`) and spawns it on `Stage3D` (#043)."""
+        var nm = rope.rope.to_native_mesh(sides)
+        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+            return -1
+        var h = self.add(nm, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+        if h >= 0:
+            var e = self.entity_of(h)
+            if not e.is_null() and self.app.world.is_alive(e):
+                _ = self.app.world.insert[TearableRopeComponent](e, rope.copy())
+        return h
+
+    def update_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
+        """Updates a `Stage3D` tearable rope object from a simulated `TearableRopeComponent` (including snapped strands)."""
+        var nm = rope.rope.to_native_mesh(sides)
+        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
+            return False
+        var ok = self._update_dynamic_mesh_or_retopology(handle, nm)
+        if ok:
+            var e = self.entity_of(handle)
+            if not e.is_null() and self.app.world.is_alive(e):
+                _ = self.app.world.insert[TearableRopeComponent](e, rope.copy())
+        return ok
+
+    def add_xpbd_cloth(
+        mut self,
+        cloth: TearableClothComponent,
+        mat: StageMaterial,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_cloth",
+    ) -> Int:
+        """Spawns a canonical `TearableClothComponent` on `Stage3D` (#043)."""
+        return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+
     def add_xpbd_cloth(
         mut self,
         cloth: ClothMeshComponent,
@@ -5113,18 +6057,30 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         cast_shadows: Bool = True,
         name: String = "xpbd_cloth",
     ) -> Int:
-        """Meshes a `ClothMeshComponent` and spawns a live-updatable cloth object on `Stage3D`."""
-        var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
-        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
-            return -1
-        return self.add(nm, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+        """Compatibility wrapper converting `ClothMeshComponent` onto canonical `TearableClothComponent` (#043)."""
+        var tc = _cloth_mesh_component_to_tearable(cloth)
+        return self.add_cloth(TearableClothComponent(tc^), mat, parent=parent, cast_shadows=cast_shadows, name=name)
+
+    def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
+        """Updates a `Stage3D` cloth object from a simulated `TearableClothComponent` (#043)."""
+        return self.update_cloth(handle, cloth)
 
     def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
-        """Updates a `Stage3D` cloth object's vertices & normals in-place from a simulated `ClothMeshComponent`."""
-        var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
-        if nm.vertex_count() < 3:
-            return False
-        return self.update_geometry(handle, nm)
+        """Compatibility wrapper updating a `Stage3D` cloth object through canonical `TearableCloth.to_native_mesh` (#043)."""
+        var tc = _cloth_mesh_component_to_tearable(cloth)
+        return self.update_cloth(handle, TearableClothComponent(tc^))
+
+    def add_xpbd_rope(
+        mut self,
+        rope: TearableRopeComponent,
+        mat: StageMaterial,
+        sides: Int = 6,
+        parent: Int = -1,
+        cast_shadows: Bool = True,
+        name: String = "xpbd_rope",
+    ) -> Int:
+        """Spawns a canonical `TearableRopeComponent` on `Stage3D` (#043)."""
+        return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
 
     def add_xpbd_rope(
         mut self,
@@ -5135,18 +6091,18 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         cast_shadows: Bool = True,
         name: String = "xpbd_rope",
     ) -> Int:
-        """Sweeps a `RopeChainComponent` into a closed tube mesh and spawns it on `Stage3D`."""
-        var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, sides)
-        if nm.vertex_count() < 3 or nm.triangle_count() <= 0:
-            return -1
-        return self.add(nm, mat, parent=parent, cast_shadows=cast_shadows, name=name)
+        """Compatibility wrapper converting `RopeChainComponent` onto canonical `TearableRopeComponent` (#043)."""
+        var tr = _rope_chain_component_to_tearable(rope)
+        return self.add_rope(TearableRopeComponent(tr^), mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
+
+    def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
+        """Updates a `Stage3D` rope object from a simulated `TearableRopeComponent` (#043)."""
+        return self.update_rope(handle, rope, sides=sides)
 
     def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
-        """Updates a `Stage3D` rope object's vertices & normals in-place from a simulated `RopeChainComponent`."""
-        var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, sides)
-        if nm.vertex_count() < 3:
-            return False
-        return self.update_geometry(handle, nm)
+        """Compatibility wrapper updating a `Stage3D` rope object through canonical `TearableGrappleRope.to_native_mesh` (#043)."""
+        var tr = _rope_chain_component_to_tearable(rope)
+        return self.update_rope(handle, TearableRopeComponent(tr^), sides=sides)
 
     def add(
         mut self,
@@ -5892,14 +6848,27 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         sse_threshold_px: Float32 = 16.0,
         max_resident_tiles: Int = 32,
     ) -> Int:
-        """Registers an OGC 3D Tiles `tileset.json` for lazy SSE streaming inside `Stage3D` without loading tiles upfront."""
+        """Registers an OGC 3D Tiles `tileset.json` (local or remote `http://`/`https://`) for lazy SSE streaming inside `Stage3D`."""
         var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
         if not st_opt:
             return -1
-        var tree = load_3dtiles_tileset(tileset_path)
+        ref st = st_opt.value()[unsafe_offset=0]
+        var local_json_path = tileset_path
+        var is_remote = _http_is_remote_uri(tileset_path)
+        if is_remote:
+            var fetched = _fetch_3dtiles_http_range(tileset_path, 0, -1, st.tileset_http_cache)
+            if not fetched[0] or fetched[2].byte_length() == 0:
+                return -1
+            local_json_path = fetched[2]
+        var tree = load_3dtiles_tileset(local_json_path)
         if not tree.valid or tree.root < 0 or len(tree.nodes) == 0:
             return -1
-        _expand_3dtiles_1_1_features(tileset_path, tree)
+        if is_remote:
+            var remote_base = _http_parent_url(tileset_path)
+            for ni in range(len(tree.nodes)):
+                if tree.nodes[ni].raw_uri.byte_length() > 0:
+                    tree.nodes[ni].resolved_uri = _http_resolve_url(remote_base, tree.nodes[ni].raw_uri)
+        _expand_3dtiles_1_1_features(tileset_path, tree, st.tileset_http_cache, local_json_path)
 
         var has_b = False
         var bmin = Vec3(-10.0, -10.0, -10.0)
@@ -5925,7 +6894,6 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         _ = self.app.world.insert[LocalTransform](anchor, LocalTransform())
         _ = self.app.world.insert[GlobalTransform](anchor, GlobalTransform.from_local(LocalTransform()))
 
-        ref st = st_opt.value()[unsafe_offset=0]
         st.mesh_bounds.append(_StageMeshBound(anchor, bmin, bmax))
         st.cam_far_z = max(st.cam_far_z, Float32(25000.0))
         var rs_opt = self.app.resources.get_ptr_mut[RenderPluginStateResource]()
@@ -5937,7 +6905,15 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         st.next_stream_handle += 1
         var safe_thresh = sse_threshold_px if (isfinite(sse_threshold_px) and sse_threshold_px > Float32(1e-4)) else Float32(16.0)
         st.tilesets.append(
-            _TilesetStreamEntry(hid, tileset_path, safe_thresh, max(1, max_resident_tiles), tree^, anchor)
+            _TilesetStreamEntry(
+                hid,
+                tileset_path,
+                safe_thresh,
+                max(1, max_resident_tiles),
+                tree^,
+                anchor,
+                st.tileset_http_cache,
+            )
         )
         st.stream_dirty = True
         return hid

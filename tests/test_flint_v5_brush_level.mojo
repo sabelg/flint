@@ -2,11 +2,25 @@
 from std.collections import List
 from std.math import abs
 from std.pathlib import Path
-from std.testing import assert_equal, assert_true
+from std.testing import assert_equal, assert_false, assert_true
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.world import PhysicsWorld
+from flint.procedural.foliage import ECO_AGE_BIN_MATURE, SpeciesAssetCache
+from flint.procedural.grammar_wfc import (
+    SOCK_GROUND,
+    SOCK_ROOF_BASE,
+    SOCK_STREET,
+    SOCK_WALL,
+    WFC_ROLE_HOUSE,
+    WFC_ROLE_STREET,
+    WfcGrid3D,
+    WfcPlacement,
+    WfcTileDef,
+    WfcTileSet,
+    _merge_wfc_building_rects,
+)
 from flint.procedural.brush_level import (
     BrushLevel,
     audit_level_leaks,
@@ -341,9 +355,161 @@ def test_v12f_parallel_pbr_export_bvh8_layout_and_brush_materials() raises:
     assert_equal(rout.brush_level_entities[1].kind, "pickup")
 
 
+def test_v13f_road_river_splats_halos_wfc_anchors_and_8x8_impostors() raises:
+    # 1. #077 Road/River masks folded into PagedTerrainTile.compute_splat_weights_u24 & synced across halos/corners
+    var atlas = PagedTerrainAtlas(2, 2, tile_core=8, halo=2, cell_size=Float32(4.0))
+    var core = atlas.tile_core
+    # Stamp river at tile (0,0)'s east-north interior & corner (core, core) and road at tile (1,0)'s west interior
+    var t00 = atlas.tile_index(0, 0)
+    var t10 = atlas.tile_index(1, 0)
+    var t01 = atlas.tile_index(0, 1)
+    var t11 = atlas.tile_index(1, 1)
+    var c_corner = atlas.tiles[t00].core_idx(core, core)
+    atlas.tiles[t00].river_mask[c_corner] = Float32(0.95)
+    atlas.tiles[t00].exclusion_mask[c_corner] = Float32(0.95)
+    var c_ew = atlas.tiles[t10].core_idx(1, 4)
+    atlas.tiles[t10].road_mask[c_ew] = Float32(0.90)
+    atlas.tiles[t10].exclusion_mask[c_ew] = Float32(0.90)
+    var c_ns = atlas.tiles[t01].core_idx(4, 1)
+    atlas.tiles[t01].river_mask[c_ns] = Float32(0.85)
+    atlas.tiles[t01].road_mask[c_ns] = Float32(0.60)
+    atlas.tiles[t01].exclusion_mask[c_ns] = Float32(0.85)
+
+    var synced = atlas.sync_tile_halos()
+    assert_true(synced > 0)
+    # Step 3: 4-way corner synced across all 4 tiles
+    assert_true(abs(atlas.tiles[t11].river_mask[atlas.tiles[t11].core_idx(0, 0)] - Float32(0.95)) < Float32(1e-4))
+    assert_true(abs(atlas.tiles[t11].exclusion_mask[atlas.tiles[t11].core_idx(0, 0)] - Float32(0.95)) < Float32(1e-4))
+    # Step 4: east-west halo copied road_mask & exclusion_mask from t10(1,4) -> t00(core+1,4)
+    var l_halo = atlas.tiles[t00].core_idx(core + 1, 4)
+    assert_true(abs(atlas.tiles[t00].road_mask[l_halo] - Float32(0.90)) < Float32(1e-4))
+    assert_true(abs(atlas.tiles[t00].exclusion_mask[l_halo] - Float32(0.90)) < Float32(1e-4))
+    # Step 5: north-south halo copied river_mask, road_mask, exclusion_mask from t01(4,1) -> t00(4, core+1)
+    var d_halo = atlas.tiles[t00].core_idx(4, core + 1)
+    assert_true(abs(atlas.tiles[t00].river_mask[d_halo] - Float32(0.85)) < Float32(1e-4))
+    assert_true(abs(atlas.tiles[t00].road_mask[d_halo] - Float32(0.60)) < Float32(1e-4))
+    assert_true(abs(atlas.tiles[t00].exclusion_mask[d_halo] - Float32(0.85)) < Float32(1e-4))
+
+    for ti in range(len(atlas.tiles)):
+        atlas.tiles[ti].compute_splat_weights_u24()
+    var sp_road = atlas.tiles[t10].splat_u24[c_ew]
+    var sp_river = atlas.tiles[t00].splat_u24[c_corner]
+    var sp_plain = atlas.tiles[t11].splat_u24[atlas.tiles[t11].core_idx(4, 4)]
+    var sed_road = Int((sp_road >> UInt32(8)) & UInt32(0xFF))
+    var sed_plain = Int((sp_plain >> UInt32(8)) & UInt32(0xFF))
+    var wet_river = Int((sp_river >> UInt32(16)) & UInt32(0xFF))
+    var wet_plain = Int((sp_plain >> UInt32(16)) & UInt32(0xFF))
+    assert_true(sed_road > sed_plain + 100, "road_mask must fold cleanly into splat_u24 channel 2")
+    assert_true(wet_river > wet_plain + 100, "river_mask must fold cleanly into splat_u24 channel 3")
+
+    # 2. #078 WFC Multi-Cell Instance Anchor IDs (trail-recorded, anti-aliasing in _propagate_from/verify_adjacency/_merge_wfc_building_rects)
+    var ts_sym = WfcTileSet()
+    ts_sym.add_tile(
+        WfcTileDef.make(
+            0,
+            "duplex_2x1",
+            SOCK_WALL,
+            SOCK_WALL,
+            SOCK_ROOF_BASE,
+            SOCK_GROUND,
+            SOCK_WALL,
+            SOCK_WALL,
+            weight=Float32(3.0),
+            walkable=False,
+            role=WFC_ROLE_HOUSE,
+            footprint_x=2,
+            footprint_z=1,
+        )
+    )
+    ts_sym.rebuild_compatibility()
+    var g_sym = WfcGrid3D(4, 1, 1, ts_sym)
+    var r_sym = g_sym.solve(seed=7)
+    assert_true(r_sym.solved and g_sym.verify_adjacency(r_sym))
+    assert_equal(r_sym.anchor_at(0, 0, 0), 0)
+    assert_equal(r_sym.anchor_at(1, 0, 0), 0)
+    assert_equal(r_sym.anchor_at(2, 0, 0), 2)
+    assert_equal(r_sym.anchor_at(3, 0, 0), 2)
+    var pl_sym = g_sym.to_placements(r_sym)
+    var rects_full = _merge_wfc_building_rects(pl_sym, g_sym)
+    assert_equal(len(rects_full), 2)
+    assert_equal(rects_full[0][1], 2)
+    assert_equal(rects_full[1][1], 2)
+    # Drop anchor (0,0,0) as if terrain slope rejected it; follower (1,0,0) must NEVER alias into instance at (2,0,0)!
+    var pl_partial = List[WfcPlacement]()
+    for pi in range(1, len(pl_sym)):
+        pl_partial.append(pl_sym[pi].copy())
+    var rects_part = _merge_wfc_building_rects(pl_partial, g_sym)
+    assert_equal(len(rects_part), 2)
+    assert_equal(rects_part[0][1], 1)
+    assert_equal(rects_part[1][1], 2)
+
+    # Asymmetric 2x1 tile: +X is SOCK_WALL, -X is SOCK_STREET -> two identical 2x1 instances CANNOT touch directly!
+    var ts_asym = WfcTileSet()
+    ts_asym.add_tile(
+        WfcTileDef.make(
+            0,
+            "asym_hall_2x1",
+            SOCK_WALL,
+            SOCK_STREET,
+            SOCK_ROOF_BASE,
+            SOCK_GROUND,
+            SOCK_WALL,
+            SOCK_WALL,
+            weight=Float32(2.0),
+            walkable=False,
+            role=WFC_ROLE_HOUSE,
+            footprint_x=2,
+            footprint_z=1,
+        )
+    )
+    ts_asym.add_tile(
+        WfcTileDef.make(
+            1,
+            "connector_1x1",
+            SOCK_STREET,
+            SOCK_WALL,
+            SOCK_ROOF_BASE,
+            SOCK_GROUND,
+            SOCK_WALL,
+            SOCK_WALL,
+            weight=Float32(1.0),
+            walkable=True,
+            role=WFC_ROLE_STREET,
+            footprint_x=1,
+            footprint_z=1,
+        )
+    )
+    ts_asym.rebuild_compatibility()
+    var g_asym = WfcGrid3D(5, 1, 1, ts_asym)
+    assert_true(g_asym.pin_cell_tile(0, 0, 0, 0))
+    var r_asym = g_asym.solve(seed=11)
+    assert_true(r_asym.solved and g_asym.verify_adjacency(r_asym))
+    # Cell (2,0,0) must be connector_1x1 (tile 1), separating the two asymmetric 2x1 instances at 0..1 and 3..4
+    assert_equal(r_asym.at(0, 0, 0), 0)
+    assert_equal(r_asym.at(1, 0, 0), 0)
+    assert_equal(r_asym.at(2, 0, 0), 1)
+    assert_equal(r_asym.at(3, 0, 0), 0)
+    assert_equal(r_asym.at(4, 0, 0), 0)
+    assert_equal(r_asym.anchor_at(0, 0, 0), 0)
+    assert_equal(r_asym.anchor_at(3, 0, 0), 3)
+    # Tampering anchor_ids to split an interior seam of an asymmetric 2x1 must fail verify_adjacency
+    var r_bad = r_asym.copy()
+    r_bad.anchor_ids[1] = 1
+    assert_false(g_asym.verify_adjacency(r_bad), "verify_adjacency must reject mismatched anchor_ids across incompatible faces")
+
+    # 3. #079 High-Res 8x8 64px Impostor Atlas Defaults (512x512)
+    var scache = SpeciesAssetCache()
+    var aidx = scache.get_or_build("temperate", 0, ECO_AGE_BIN_MATURE, 42)
+    assert_equal(scache.assets[aidx].impostor_grid_n, 8)
+    assert_equal(scache.assets[aidx].impostor_cell_res, 64)
+    assert_equal(scache.assets[aidx].impostor_dim, 512)
+    assert_equal(len(scache.assets[aidx].impostor_rgba), 512 * 512)
+
+
 def main() raises:
     test_sealed_vs_leaking_room()
     test_symmetric_arena_flanks_sightlines_and_map()
     test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4()
     test_v12f_parallel_pbr_export_bvh8_layout_and_brush_materials()
+    test_v13f_road_river_splats_halos_wfc_anchors_and_8x8_impostors()
     print("[PASS] test_flint_v5_brush_level")

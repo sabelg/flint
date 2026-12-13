@@ -1,4 +1,5 @@
 """Flint v5 Regression Suite: GIS/PLATEAU City Importer, Twilight Facades, Drone Spline & Sunset Clouds."""
+from std.ffi import external_call
 from std.math import abs
 from std.testing import assert_equal, assert_true
 
@@ -23,8 +24,20 @@ from flint.camera.spline_sequencer import (
     build_waterfront_flyover_path,
     evaluate_drone_spline,
 )
-from flint.core.math import Mat4, Vec3
+from flint.core.math import Mat4, Quat, Vec3
+from flint.net.ws_transport import (
+    TLS_CONTENT_APPLICATION_DATA,
+    Tls13Session,
+    tls13_build_server_hello,
+    tls13_process_client_finished,
+    tls13_unwrap_record,
+    tls13_wrap_record,
+)
+from flint.platform.os import close_fd
 from flint.procedural.arch_kit import CGA_FACADE_WALL_OUTER_OFFSET_M, CGA_FACADE_WINDOWBOX_OFFSET_M
+from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterResult
+from flint.procedural.foliage import EcologyBatchRenderer
+from flint.procedural.shapes import box
 from flint.procedural.urban_twilight import (
     TwilightFacadeConfig,
     bake_twilight_facade_atlas,
@@ -41,8 +54,19 @@ from flint.render.city_web_export import (
     export_plateau_twilight_web_html_with_metadata,
     export_twilight_city_web_html,
 )
+from flint.render.plugin import MeshRendererComponent
+from flint.render.render_world import ScalableRenderer
 from flint.render.stage_material import StageMaterial, stage_material_signature
-from flint.sketch.stage import Stage3D, StageStateResource
+from flint.sketch.stage import (
+    Stage3D,
+    StageStateResource,
+    _EcologyStreamEntry,
+    _TileHttpCache,
+    _fetch_3dtiles_http_range,
+    _tcp_recv_tls_record,
+    _tcp_send_all,
+    _update_ecology_stream,
+)
 from flint.render.sunset_clouds import (
     SunsetSkyConfig,
     eval_sunset_sky_and_clouds,
@@ -296,10 +320,297 @@ def test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors() raises:
     assert_equal(len(stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0].direct_impostor_draws), 1)
 
 
+def _open_loopback_listener() -> Tuple[Int, Int]:
+    var fd = Int(external_call["socket", Int32](Int32(2), Int32(1), Int32(0)))
+    if fd < 0:
+        return (-1, 0)
+    var one = List[Int32](length=1, fill=Int32(1))
+    _ = external_call["setsockopt", Int32](Int32(fd), Int32(1), Int32(2), one.unsafe_ptr(), UInt32(4))
+    var addr = List[UInt8](length=16, fill=UInt8(0))
+    addr[0] = UInt8(2)
+    addr[4] = UInt8(127)
+    addr[7] = UInt8(1)
+    if external_call["bind", Int32](Int32(fd), addr.unsafe_ptr(), UInt32(16)) != Int32(0):
+        close_fd(fd)
+        return (-1, 0)
+    if external_call["listen", Int32](Int32(fd), Int32(8)) != Int32(0):
+        close_fd(fd)
+        return (-1, 0)
+    var bound = List[UInt8](length=16, fill=UInt8(0))
+    var slen = List[UInt32](length=1, fill=UInt32(16))
+    if external_call["getsockname", Int32](Int32(fd), bound.unsafe_ptr(), slen.unsafe_ptr()) != Int32(0):
+        close_fd(fd)
+        return (-1, 0)
+    var port = (Int(bound[2]) << 8) | Int(bound[3])
+    return (fd, port)
+
+
+def _str_to_bytes(s: String) -> List[UInt8]:
+    var out = List[UInt8](capacity=s.byte_length())
+    for b in s.as_bytes():
+        out.append(b)
+    return out^
+
+
+def _build_http_reply_for_req(
+    req_str: String,
+    tileset_json_bytes: List[UInt8],
+    b3dm_bytes: List[UInt8],
+) -> List[UInt8]:
+    var payload = b3dm_bytes.copy()
+    var ctype = String("application/octet-stream")
+    if req_str.find("GET /tileset.json") >= 0:
+        payload = tileset_json_bytes.copy()
+        ctype = String("application/json")
+    var rpos = req_str.find("Range: bytes=")
+    if rpos >= 0:
+        var rline_end = req_str.find("\r\n", rpos)
+        var rspec = String(req_str[byte=rpos + 13 : rline_end if rline_end >= 0 else req_str.byte_length()])
+        var dash = rspec.find("-")
+        var s_lo = 0
+        var s_hi = len(payload) - 1
+        if dash > 0:
+            var lo_str = String(rspec[byte=0:dash])
+            var v = 0
+            for b in lo_str.as_bytes():
+                if b >= 48 and b <= 57:
+                    v = v * 10 + Int(b - 48)
+            s_lo = max(0, min(len(payload) - 1, v))
+        if dash >= 0 and dash + 1 < rspec.byte_length():
+            var hi_str = String(rspec[byte=dash + 1 : rspec.byte_length()])
+            var v = 0
+            var any_d = False
+            for b in hi_str.as_bytes():
+                if b >= 48 and b <= 57:
+                    v = v * 10 + Int(b - 48)
+                    any_d = True
+            if any_d:
+                s_hi = max(s_lo, min(len(payload) - 1, v))
+        var slice_len = max(0, s_hi - s_lo + 1)
+        var hdr = (
+            "HTTP/1.1 206 Partial Content\r\n"
+            + "Content-Type: " + ctype + "\r\n"
+            + "Content-Range: bytes " + String(s_lo) + "-" + String(s_hi) + "/" + String(len(payload)) + "\r\n"
+            + "Content-Length: " + String(slice_len) + "\r\n"
+            + "Connection: close\r\n\r\n"
+        )
+        var out = _str_to_bytes(hdr)
+        for i in range(s_lo, s_lo + slice_len):
+            out.append(payload[i])
+        return out^
+    var hdr = (
+        "HTTP/1.1 200 OK\r\n"
+        + "Content-Type: " + ctype + "\r\n"
+        + "Content-Length: " + String(len(payload)) + "\r\n"
+        + "Connection: close\r\n\r\n"
+    )
+    var out = _str_to_bytes(hdr)
+    for i in range(len(payload)):
+        out.append(payload[i])
+    return out^
+
+
+def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
+    # 1. #077 ONE shared CDLOD surface shader per `_PagedTerrainStreamEntry` (reused across all tiles!)
+    var stage = Stage3D(width=128, height=96, headless=True, tier=0)
+    var ren_before = len(stage.app.resources.get_ptr[ScalableRenderer]().value()[unsafe_offset=0].cpu_surface_shaders)
+    var g = WorldRecipeGraph()
+    var pt_id = g.add_paged_terrain_node("shared_cdlod_terrain", 77)
+    _ = g.set_param(pt_id, "tiles_x", Float32(2.0))
+    _ = g.set_param(pt_id, "tiles_z", Float32(2.0))
+    _ = g.set_param(pt_id, "tile_core", Float32(8.0))
+    _ = g.set_param(pt_id, "cell_size", Float32(4.0))
+    var def_m = StageMaterial.pbr(Vec3(0.48, 0.44, 0.38))
+    _ = stage.add_world_recipe(g, def_m, def_m, def_m, def_m, def_m, def_m)
+    ref st = stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    ref ren = stage.app.resources.get_ptr[ScalableRenderer]().value()[unsafe_offset=0]
+    assert_equal(len(st.paged_terrains), 1)
+    assert_true(len(st.paged_terrains[0].active_tiles) >= 2, "expected >=2 streamed CDLOD tiles")
+    var shared_sh = st.paged_terrains[0].shared_shader_id
+    assert_true(shared_sh >= 0, "expected shared CDLOD shader handle")
+    for ti in range(len(st.paged_terrains[0].active_tiles)):
+        assert_equal(
+            st.paged_terrains[0].active_tiles[ti].shader_id,
+            shared_sh,
+            "every streamed CDLOD tile must share the single shader handle",
+        )
+    assert_equal(
+        len(ren.cpu_surface_shaders) - ren_before,
+        1,
+        "must register exactly ONE shared CDLOD shader per _PagedTerrainStreamEntry",
+    )
+
+    # 2. #079 Dynamic 8x8 64px impostors + live EcologyInstanceTransform.tint propagation into Stage3D materials
+    var scatter = BiomeScatterResult()
+    scatter.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 4.0),
+            Quat.identity(),
+            Vec3(1.0, 1.0, 1.0),
+            0,
+            0,
+            -1,
+            Vec3(1.6, 0.5, 0.2),  # strong autumn warm tint near camera (MESH LOD)
+            Vec3(0.0, 1.0, 0.0),
+            Float32(55.0),
+            Float32(2.5),
+            Float32(1.0),
+            0,
+        )
+    )
+    scatter.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 180.0),
+            Quat.identity(),
+            Vec3(1.0, 1.0, 1.0),
+            0,
+            0,
+            -1,
+            Vec3(0.3, 0.7, 1.8),  # frost blue tint far from camera (IMPOSTOR LOD)
+            Vec3(0.0, 1.0, 0.0),
+            Float32(55.0),
+            Float32(2.5),
+            Float32(1.0),
+            0,
+        )
+    )
+    var eco = _EcologyStreamEntry(99, "temperate", scatter^, EcologyBatchRenderer(), Float32(40.0), Float32(90.0), 42)
+    ref ren_mut = stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
+    _update_ecology_stream(eco, Vec3(0.0, 2.0, 0.0), stage.app.world, ren_mut)
+    assert_true(len(eco.batches.cache.assets) >= 1)
+    assert_equal(eco.batches.cache.assets[0].impostor_grid_n, 8)
+    assert_equal(eco.batches.cache.assets[0].impostor_dim, 512)
+    var saw_warm_leaf = False
+    var saw_cool_imp = False
+    for ei in range(len(eco.active_entities)):
+        var mrc_opt = stage.app.world.get_ptr[MeshRendererComponent](eco.active_entities[ei])
+        if mrc_opt:
+            var mid = mrc_opt.value()[unsafe_offset=0].material_id
+            if mid >= 0 and mid < len(ren_mut.materials):
+                var bc = ren_mut.materials[mid].base_color
+                if bc.x > bc.y * Float32(1.15) and bc.x > bc.z * Float32(2.0):
+                    saw_warm_leaf = True
+                if bc.z > bc.x * Float32(2.0):
+                    saw_cool_imp = True
+    assert_true(saw_warm_leaf, "near ecology MESH foliage must propagate EcologyInstanceTransform.tint")
+    assert_true(saw_cool_imp, "far ecology IMPOSTOR material must propagate EcologyInstanceTransform.tint")
+
+    # 3. #067 Pure-Mojo HTTP/1.1 + Tls13Session `206 Partial Content` 3D Tiles Fetcher
+    var cube_model = NativeModel()
+    cube_model.meshes.append(box(Float32(6.0), Float32(8.0), Float32(6.0)))
+    var glb = encode_native_glb(cube_model)
+    var b3dm = pack_b3dm(glb, '{"BATCH_LENGTH":1}', '{"name":["RemoteTower"],"height":[42]}')
+    assert_true(len(b3dm) > 40)
+    var tileset_json = (
+        '{"asset":{"version":"1.1"},"geometricError":500.0,"root":{'
+        + '"boundingVolume":{"box":[0,4,0,6,0,0,0,6,0,0,0,6]},'
+        + '"geometricError":100.0,"refine":"ADD",'
+        + '"content":{"uri":"tile.b3dm"}}}'
+    )
+    var ts_bytes = _str_to_bytes(tileset_json)
+    var pid_tag = String(external_call["getpid", Int32]())
+
+    # 3a. Live loopback HTTP/1.1 server: serves 206 Partial Content + tileset.json + tile.b3dm
+    var lst = _open_loopback_listener()
+    assert_true(lst[0] >= 0 and lst[1] > 0)
+    var http_fd = lst[0]
+    var http_port = lst[1]
+    var child_http = external_call["fork", Int32]()
+    if child_http == Int32(0):
+        # Handle 3 sequential HTTP/1.1 connections: (1) ranged 206, (2) tileset.json, (3) tile.b3dm
+        for _ in range(3):
+            var cfd = Int(external_call["accept", Int32](Int32(http_fd), Int(0), Int(0)))
+            if cfd < 0:
+                break
+            var rbuf = List[UInt8](length=4096, fill=UInt8(0))
+            var n = Int(external_call["recv", Int64](Int32(cfd), rbuf.unsafe_ptr(), Int64(4096), Int32(0)))
+            if n > 0:
+                var req_b = List[UInt8](capacity=n)
+                for k in range(n):
+                    req_b.append(rbuf[k])
+                var reply = _build_http_reply_for_req(String(unsafe_from_utf8=req_b), ts_bytes, b3dm)
+                _ = _tcp_send_all(cfd, reply)
+            close_fd(cfd)
+        close_fd(http_fd)
+        external_call["_exit", NoneType](Int32(0))
+    close_fd(http_fd)
+
+    var cache_http = _TileHttpCache("/tmp/flint_v13f_http_cache_" + pid_tag)
+    var tile_url = "http://127.0.0.1:" + String(http_port) + "/tile.b3dm"
+    var r206 = _fetch_3dtiles_http_range(tile_url, 4, 15, cache_http)
+    assert_true(r206[0], "HTTP/1.1 206 Partial Content fetch must succeed")
+    assert_equal(r206[1], 206)
+    assert_equal(len(r206[3]), 12)
+    for bi in range(12):
+        assert_equal(r206[3][bi], b3dm[4 + bi])
+    assert_equal(cache_http.http_fetches, 1)
+    assert_equal(cache_http.range_206_hits, 1)
+    # Second identical fetch hits in-memory cache (0 extra network calls)
+    var r206_cached = _fetch_3dtiles_http_range(tile_url, 4, 15, cache_http)
+    assert_true(r206_cached[0] and len(r206_cached[3]) == 12)
+    assert_equal(cache_http.http_fetches, 1)
+    assert_equal(cache_http.cache_hits, 1)
+
+    # End-to-end Stage3D.add_3dtiles_tileset over HTTP -> AsyncTileStreamer.planned_http_requests -> decoded tile!
+    var ts_url = "http://127.0.0.1:" + String(http_port) + "/tileset.json"
+    var t_handle = stage.add_3dtiles_tileset(ts_url, sse_threshold_px=Float32(4.0), max_resident_tiles=8)
+    assert_true(t_handle >= 0, "remote http:// tileset.json must load into Stage3D")
+    stage.set_camera(Vec3(0.0, 8.0, 24.0), Vec3(0.0, 4.0, 0.0), Float32(55.0))
+    assert_true(stage.step(Float32(0.016)))
+    var st_status = List[Int32](length=1, fill=Int32(0))
+    _ = external_call["waitpid", Int32](child_http, st_status.unsafe_ptr(), Int32(0))
+    ref st_after = stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    assert_equal(len(st_after.tilesets), 1)
+    assert_true(st_after.tilesets[0].total_loads >= 1, "planned_http_requests must execute and commit remote tile")
+    assert_true(st_after.tilesets[0].http_cache.http_fetches >= 1)
+
+    # 3b. Live loopback HTTPS (Pure-Mojo Tls13Session) 206 Partial Content range fetch!
+    var tlst = _open_loopback_listener()
+    assert_true(tlst[0] >= 0 and tlst[1] > 0)
+    var tls_fd = tlst[0]
+    var tls_port = tlst[1]
+    var child_tls = external_call["fork", Int32]()
+    if child_tls == Int32(0):
+        var cfd = Int(external_call["accept", Int32](Int32(tls_fd), Int(0), Int(0)))
+        if cfd >= 0:
+            var srv = Tls13Session(is_server=True)
+            var ch = _tcp_recv_tls_record(cfd)
+            if ch[0]:
+                var sh = tls13_build_server_hello(srv, ch[2])
+                if sh[0] and _tcp_send_all(cfd, sh[1]):
+                    var cfin = _tcp_recv_tls_record(cfd)
+                    if cfin[0] and tls13_process_client_finished(srv, cfin[2]):
+                        var app_req = _tcp_recv_tls_record(cfd)
+                        if app_req[0]:
+                            var unw = tls13_unwrap_record(srv, app_req[2])
+                            if unw[0]:
+                                var req_s = String(unsafe_from_utf8=unw[2])
+                                var reply = _build_http_reply_for_req(req_s, ts_bytes, b3dm)
+                                var wrapped = tls13_wrap_record(srv, TLS_CONTENT_APPLICATION_DATA, reply)
+                                _ = _tcp_send_all(cfd, wrapped)
+            close_fd(cfd)
+        close_fd(tls_fd)
+        external_call["_exit", NoneType](Int32(0))
+    close_fd(tls_fd)
+
+    var cache_tls = _TileHttpCache("/tmp/flint_v13f_tls_cache_" + pid_tag)
+    var https_url = "https://127.0.0.1:" + String(tls_port) + "/secure.b3dm"
+    var rt206 = _fetch_3dtiles_http_range(https_url, 2, 9, cache_tls)
+    var st_tls = List[Int32](length=1, fill=Int32(0))
+    _ = external_call["waitpid", Int32](child_tls, st_tls.unsafe_ptr(), Int32(0))
+    assert_true(rt206[0], "HTTPS Tls13Session 206 Partial Content fetch must succeed")
+    assert_equal(rt206[1], 206)
+    assert_equal(len(rt206[3]), 8)
+    for bi in range(8):
+        assert_equal(rt206[3][bi], b3dm[2 + bi])
+    assert_equal(cache_tls.range_206_hits, 1)
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
     test_drone_spline_sunset_clouds_and_waterfront_render()
     test_urban_block_clean_atlases_and_3dtiles_web_picking()
     test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors()
-    print("[PASS] test_flint_v5_city_world (5/5 tests)")
+    test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206()
+    print("[PASS] test_flint_v5_city_world (6/6 tests)")

@@ -468,6 +468,40 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Pointer[UInt8, ImmutAnyOrigin],
         Int,
     ) thin abi("C") -> Int32
+    var add_tearable_cloth: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_tearable_cloth: def(
+        Int,
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int32
+    var add_tearable_rope: def(
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Pointer[GuestMaterialDesc, MutAnyOrigin],
+        Int,
+        Int,
+        Int32,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_tearable_rope: def(
+        Int,
+        Int,
+        Pointer[UInt8, ImmutAnyOrigin],
+        Int,
+        Int,
+    ) thin abi("C") -> Int32
     var add_xpbd_cloth: def(
         Int,
         Pointer[Vec3, ImmutAnyOrigin],

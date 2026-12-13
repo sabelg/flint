@@ -1384,6 +1384,8 @@ struct SpeciesAgeAsset(Copyable, Movable):
     var trunk_mesh: NativeMesh
     var leaf_mesh: NativeMesh
     var impostor_dim: Int
+    var impostor_grid_n: Int
+    var impostor_cell_res: Int
     var impostor_radius: Float32
     var impostor_center: Vec3
     var impostor_rgba: List[UInt32]
@@ -1398,6 +1400,8 @@ struct SpeciesAgeAsset(Copyable, Movable):
         self.trunk_mesh = NativeMesh()
         self.leaf_mesh = NativeMesh()
         self.impostor_dim = 0
+        self.impostor_grid_n = 8
+        self.impostor_cell_res = 64
         self.impostor_radius = Float32(1.0)
         self.impostor_center = Vec3()
         self.impostor_rgba = List[UInt32]()
@@ -1412,6 +1416,8 @@ struct SpeciesAgeAsset(Copyable, Movable):
         self.trunk_mesh = copy.trunk_mesh.copy()
         self.leaf_mesh = copy.leaf_mesh.copy()
         self.impostor_dim = copy.impostor_dim
+        self.impostor_grid_n = copy.impostor_grid_n
+        self.impostor_cell_res = copy.impostor_cell_res
         self.impostor_radius = copy.impostor_radius
         self.impostor_center = copy.impostor_center
         self.impostor_rgba = copy.impostor_rgba.copy()
@@ -1508,13 +1514,19 @@ struct SpeciesAssetCache(Copyable, Movable):
         species_role: Int,
         age_bin: Int,
         seed: Int = 42,
+        grid_n: Int = 8,
+        cell_res: Int = 64,
     ) -> Int:
         var ab = max(ECO_AGE_BIN_SAPLING, min(ECO_AGE_BIN_ANCIENT, age_bin))
+        var eff_grid_n = max(2, min(16, grid_n))
+        var eff_cell_res = max(8, min(128, cell_res))
         for i in range(len(self.assets)):
             if (
                 self.assets[i].biome_name == biome_name
                 and self.assets[i].species_role == species_role
                 and self.assets[i].age_bin == ab
+                and self.assets[i].impostor_grid_n == eff_grid_n
+                and self.assets[i].impostor_cell_res == eff_cell_res
             ):
                 return i
         var prof = species_profile_for_biome_role(biome_name, species_role)
@@ -1539,12 +1551,14 @@ struct SpeciesAssetCache(Copyable, Movable):
         var combined_tree = merge(imp_parts) if len(imp_parts) > 0 else NativeMesh()
         var octa = bake_octa_impostor_atlas(
             combined_tree,
-            grid_n=4,
-            cell_res=16,
+            grid_n=eff_grid_n,
+            cell_res=eff_cell_res,
             name=biome_name + "_r" + String(species_role) + "_a" + String(ab),
             base_color=prof.leaf_outer_color,
         )
         asset.impostor_dim = octa.atlas_dim
+        asset.impostor_grid_n = octa.grid_n
+        asset.impostor_cell_res = octa.cell_res
         asset.impostor_radius = octa.radius
         asset.impostor_center = octa.center
         asset.impostor_rgba = octa.albedo_ao.copy()
