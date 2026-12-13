@@ -39,6 +39,7 @@ memory is presentation and never changes the simulation.
 from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.atomic import Atomic, Ordering
+from std.sys.info import CompilationTarget
 from flint.core.offset_allocator import (
     OA_NO_SPACE,
     OA_UNUSED,
@@ -46,6 +47,8 @@ from flint.core.offset_allocator import (
     OffsetAllocator,
 )
 from flint.platform.os import os_virtual_alloc, os_virtual_free, os_yield_thread
+
+comptime _MEM_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
 comptime MEMORY_BYTES: Int = 16384
 comptime MEMORY_MAGIC: Int = 0x314D454D4453  # "SDMEM1"
@@ -1535,7 +1538,7 @@ def _tls_tcache_discard_for_alloc_id(aid: Int64):
     var key = _get_worker_tls_key()
     if key < 0:
         return
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return
     for slot in range(_TCACHE_SLOTS):
@@ -1668,12 +1671,30 @@ def _tls_tcache_pop_chain_slot(rec: Int, slot: Int, cls: Int, max_n: Int) -> Tup
     return (head, tail, taken)
 
 
+@always_inline
+def _os_tls_get(key: Int) -> Int:
+    """Cross-OS thread-local value lookup (`FlsGetValue` on Win32 vs `pthread_getspecific` on POSIX)."""
+    comptime if _MEM_IS_WINDOWS:
+        return external_call["FlsGetValue", Int](UInt32(key))
+    else:
+        return external_call["pthread_getspecific", Int](UInt32(key))
+
+
+@always_inline
+def _os_tls_set(key: Int, val: Int):
+    """Cross-OS thread-local value store (`FlsSetValue` on Win32 vs `pthread_setspecific` on POSIX)."""
+    comptime if _MEM_IS_WINDOWS:
+        _ = external_call["FlsSetValue", Int32](UInt32(key), val)
+    else:
+        _ = external_call["pthread_setspecific", Int32](UInt32(key), val)
+
+
 def tls_tcache_flush():
     """Explicitly flushes this thread's slab tcache magazine back to its central freelist."""
     var key = _get_worker_tls_key()
     if key < 0:
         return
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec != 0:
         _tls_tcache_flush_rec(rec)
 
@@ -1688,11 +1709,17 @@ def _destroy_worker_tls_record(rec_addr: Int) abi("C"):
 
 
 def _init_worker_tls_key() -> Int:
-    var key = UInt32(0)
-    var rc = external_call["pthread_key_create", Int32](Pointer(to=key), _destroy_worker_tls_record)
-    if rc != 0:
-        return -1
-    return Int(key)
+    comptime if _MEM_IS_WINDOWS:
+        var idx = external_call["FlsAlloc", UInt32](_destroy_worker_tls_record)
+        if idx == UInt32(0xFFFFFFFF):
+            return -1
+        return Int(idx)
+    else:
+        var key = UInt32(0)
+        var rc = external_call["pthread_key_create", Int32](Pointer(to=key), _destroy_worker_tls_record)
+        if rc != 0:
+            return -1
+        return Int(key)
 
 
 comptime _WORKER_TLS_KEY_GLOBAL = _Global["FLINT_WORKER_TLS_KEY_V6", _init_worker_tls_key]
@@ -1711,7 +1738,7 @@ def _get_or_create_worker_tls_record() -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return 0
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec != 0:
         return rec
     rec = _mmap_anon(_OS_PAGE_BYTES)
@@ -1725,7 +1752,7 @@ def _get_or_create_worker_tls_record() -> Int:
     words[unsafe_offset=4] = 0    # scratch_epoch
     var arena_ptr = Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)
     __get_address_as_uninit_lvalue(arena_ptr._mlir_value) = ScratchArena(SCRATCH_DEFAULT_BYTES, MEM_FRAME)
-    _ = external_call["pthread_setspecific", Int32](UInt32(key), rec)
+    _os_tls_set(key, rec)
     return rec
 
 
@@ -1746,7 +1773,7 @@ def tls_get_worker_slot(pool_addr: Int) -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return -1
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return -1
     var words = Pointer[Int64, MutAnyOrigin](unsafe_from_address=rec)
@@ -1772,7 +1799,7 @@ def tls_get_profiler_ring(profiler_addr: Int) -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return -1
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return -1
     var words = Pointer[Int64, MutAnyOrigin](unsafe_from_address=rec)
@@ -1805,7 +1832,7 @@ def tls_scratch_reset():
     var key = _get_worker_tls_key()
     if key < 0:
         return
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec != 0:
         Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)[
             unsafe_offset=0
@@ -1819,7 +1846,7 @@ def tls_scratch_sync_epoch(epoch: Int64) -> Bool:
     var key = _get_worker_tls_key()
     if key < 0:
         return False
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return False
     var words = Pointer[Int64, MutAnyOrigin](unsafe_from_address=rec)
@@ -1836,7 +1863,7 @@ def tls_scratch_resets() -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return 0
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return 0
     return Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)[
@@ -1848,7 +1875,7 @@ def tls_scratch_used() -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return 0
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return 0
     return Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)[
@@ -1860,7 +1887,7 @@ def tls_scratch_capacity() -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return 0
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return 0
     return Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)[
@@ -1872,7 +1899,7 @@ def tls_scratch_blocks() -> Int:
     var key = _get_worker_tls_key()
     if key < 0:
         return 0
-    var rec = external_call["pthread_getspecific", Int](UInt32(key))
+    var rec = _os_tls_get(key)
     if rec == 0:
         return 0
     return Pointer[ScratchArena, MutAnyOrigin](unsafe_from_address=rec + _TLS_REC_ARENA_OFF)[

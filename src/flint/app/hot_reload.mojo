@@ -595,6 +595,9 @@ struct HotReloadHost(Movable):
     var _dispatch_slot: Int
     var _dispatch_gen: Int64
     var preserved_unknown_fields: UnknownFieldBag
+    var last_checkpoint_tlv: List[UInt8]
+    var tlv_checkpoint_count: Int
+    var tlv_restore_count: Int
 
     def __init__(
         out self,
@@ -623,6 +626,9 @@ struct HotReloadHost(Movable):
         self._dispatch_slot = -1
         self._dispatch_gen = 0
         self.preserved_unknown_fields = UnknownFieldBag()
+        self.last_checkpoint_tlv = List[UInt8]()
+        self.tlv_checkpoint_count = 0
+        self.tlv_restore_count = 0
 
     def __deinit__(deinit self):
         if self._dispatch_slot >= 0:
@@ -678,6 +684,14 @@ struct HotReloadHost(Movable):
             self.last_error = dl_error()
             return False
         return True
+
+    def reload(
+        mut self, mut world: World, mut resources: Resources, so_path: String = ""
+    ) -> Bool:
+        """Hot-reloads `so_path` (defaulting to the currently loaded `self.source_path`) with
+        automatic TLV checkpoint save before swap and TLV restore on failure/rollback."""
+        var target = so_path if so_path.byte_length() > 0 else self.source_path
+        return self.load_or_reload(target, world, resources)
 
     def load_or_reload(mut self, so_path: String, mut world: World, mut resources: Resources) -> Bool:
         """Loads `so_path` (or hot-swaps from a currently loaded `.so`) while keeping `World` and `Resources` intact."""
@@ -752,6 +766,8 @@ struct HotReloadHost(Movable):
         var before_schemas = List[PodComponentSchema]()
         var before_epoch = UInt64(0)
         var had_registry = resources.has[PodSchemaRegistryResource]()
+        var has_tlv_ckpt = False
+        var before_tlv = List[UInt8]()
         if sym_load != 0:
             try:
                 before_world = world.copy_for_reload()
@@ -765,6 +781,14 @@ struct HotReloadHost(Movable):
                 ref registry = resources.get_ptr[PodSchemaRegistryResource]().value()[unsafe_offset=0]
                 before_schemas = registry.schemas.copy()
                 before_epoch = registry.epoch
+            try:
+                before_tlv = self.save_reload_checkpoint_tlv(world, resources)
+                self.last_checkpoint_tlv = before_tlv.copy()
+                self.tlv_checkpoint_count += 1
+                has_tlv_ckpt = len(before_tlv) > 0
+            except:
+                # Non-serializable managed ECS components are still protected by `before_world`.
+                has_tlv_ckpt = False
         if not had_registry:
             resources.insert[PodSchemaRegistryResource](PodSchemaRegistryResource())
 
@@ -815,7 +839,16 @@ struct HotReloadHost(Movable):
             _ = dl_close(handle)
             _ = remove_file(staged)
             resources.gameplay_load_active = was_loading
-            world = before_world^
+            var tlv_restored = False
+            if has_tlv_ckpt:
+                try:
+                    _ = self.restore_reload_checkpoint_tlv(before_tlv, world, resources)
+                    self.tlv_restore_count += 1
+                    tlv_restored = True
+                except:
+                    tlv_restored = False
+            if not tlv_restored:
+                world = before_world^
             world.restore_epoch += 1
             resources.restore_pods(before_pods)
             if had_registry:

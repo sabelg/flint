@@ -150,3 +150,60 @@ def affine_inverse(m: Mat4) -> Mat4:
     for r in range(3):
         out.set(r, 3, -(out.at(r, 0) * m.at(0, 3) + out.at(r, 1) * m.at(1, 3) + out.at(r, 2) * m.at(2, 3)))
     return out^
+
+
+def dlinear_determinant(m: DMat4) -> Float64:
+    """Determinant of the upper 3x3 of a double-precision `DMat4`."""
+    return (
+        m.at(0, 0) * (m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1))
+        - m.at(0, 1) * (m.at(1, 0) * m.at(2, 2) - m.at(1, 2) * m.at(2, 0))
+        + m.at(0, 2) * (m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0))
+    )
+
+
+def dtransform_normal(m: DMat4, n: DVec3) -> DVec3:
+    """Transforms a normal through `m` using the inverse transpose of the upper 3x3 in `Float64`,
+    returning a unit-length `DVec3`. Correct under non-uniform scale and mirroring."""
+    var c00 = m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1)
+    var c01 = m.at(1, 2) * m.at(2, 0) - m.at(1, 0) * m.at(2, 2)
+    var c02 = m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0)
+    var c10 = m.at(0, 2) * m.at(2, 1) - m.at(0, 1) * m.at(2, 2)
+    var c11 = m.at(0, 0) * m.at(2, 2) - m.at(0, 2) * m.at(2, 0)
+    var c12 = m.at(0, 1) * m.at(2, 0) - m.at(0, 0) * m.at(2, 1)
+    var c20 = m.at(0, 1) * m.at(1, 2) - m.at(0, 2) * m.at(1, 1)
+    var c21 = m.at(0, 2) * m.at(1, 0) - m.at(0, 0) * m.at(1, 2)
+    var c22 = m.at(0, 0) * m.at(1, 1) - m.at(0, 1) * m.at(1, 0)
+    var s = -1.0 if dlinear_determinant(m) < 0.0 else 1.0
+    var x = (c00 * n.x + c01 * n.y + c02 * n.z) * s
+    var y = (c10 * n.x + c11 * n.y + c12 * n.z) * s
+    var z = (c20 * n.x + c21 * n.y + c22 * n.z) * s
+    var l = sqrt(x * x + y * y + z * z)
+    if l <= 1e-30:
+        return DVec3(0.0, 1.0, 0.0)
+    return DVec3(x / l, y / l, z / l)
+
+
+def daffine_inverse(m: DMat4) -> DMat4:
+    """Double-precision inverse of an affine `DMat4` (upper 3x3 inverted by cofactors,
+    translation undone); a singular matrix returns the identity."""
+    var d = dlinear_determinant(m)
+    var out = DMat4()
+    if abs(d) < 1e-300:
+        return out^
+    var inv = 1.0 / d
+    out.set(0, 0, (m.at(1, 1) * m.at(2, 2) - m.at(1, 2) * m.at(2, 1)) * inv)
+    out.set(0, 1, (m.at(0, 2) * m.at(2, 1) - m.at(0, 1) * m.at(2, 2)) * inv)
+    out.set(0, 2, (m.at(0, 1) * m.at(1, 2) - m.at(0, 2) * m.at(1, 1)) * inv)
+    out.set(1, 0, (m.at(1, 2) * m.at(2, 0) - m.at(1, 0) * m.at(2, 2)) * inv)
+    out.set(1, 1, (m.at(0, 0) * m.at(2, 2) - m.at(0, 2) * m.at(2, 0)) * inv)
+    out.set(1, 2, (m.at(0, 2) * m.at(1, 0) - m.at(0, 0) * m.at(1, 2)) * inv)
+    out.set(2, 0, (m.at(1, 0) * m.at(2, 1) - m.at(1, 1) * m.at(2, 0)) * inv)
+    out.set(2, 1, (m.at(0, 1) * m.at(2, 0) - m.at(0, 0) * m.at(2, 1)) * inv)
+    out.set(2, 2, (m.at(0, 0) * m.at(1, 1) - m.at(0, 1) * m.at(1, 0)) * inv)
+    for r in range(3):
+        out.set(
+            r,
+            3,
+            -(out.at(r, 0) * m.at(0, 3) + out.at(r, 1) * m.at(1, 3) + out.at(r, 2) * m.at(2, 3)),
+        )
+    return out^

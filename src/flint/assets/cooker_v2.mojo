@@ -39,6 +39,7 @@ from flint.assets.bc_compress import (
     encode_bc7_rgba,
 )
 from flint.anim.flrig import FrigJointDef, FrigRigDef, load_flrig_bytes, save_flrig_bytes
+from flint.assets.flmat import FlmatAsset
 from flint.assets.flpk_v3 import (
     ASSET_KIND_AUDIO,
     ASSET_KIND_FONT,
@@ -101,7 +102,9 @@ from flint.platform.os import (
     list_directory,
     make_dirs,
     open_read,
+    os_opendir,
     parent_directory,
+    read_at,
     read_bytes,
     remove_file,
     write_file_durable,
@@ -277,6 +280,7 @@ def _is_normal_rel_path(rel_path: String) -> Bool:
 comptime _COOK_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 comptime SUB_ID_PACKED_MESHLETS: UInt16 = 22
 comptime SUB_ID_FLMAT_MATERIALS: UInt16 = 23
+comptime SUB_ID_EMBEDDED_TEX_BASE: UInt16 = 32
 
 
 def touch_file_mtime(path: String) -> Bool:
@@ -311,34 +315,112 @@ def cook_packed_meshlets_for_model(model: NativeModel) -> List[PackedMeshletBuff
     return out^
 
 
-def encode_flmat_materials_chunk(model: NativeModel) -> List[UInt8]:
-    """Serializes per-mesh PBR material definitions from `model` into a cooked `.flmat` JSON chunk."""
+def encode_flmat_materials_chunk(
+    model: NativeModel, scene_materials: List[FlmatAsset] = List[FlmatAsset]()
+) -> List[UInt8]:
+    """Serializes per-mesh PBR material definitions from `model` merged with `scene_materials`
+    (`List[FlmatAsset]` from `.usda`/`.usdc`/`.usdz`/`.fbx`, preserving texture `AssetRef` paths
+    and PBR scalars) into a cooked `.flmat` JSON chunk."""
+    var used_scene_mat = List[Bool](length=len(scene_materials), fill=False)
     var s = String('{"format":"flmat","version":1,"materials":[')
+    var emitted = 0
     for mi in range(len(model.meshes)):
         ref m = model.meshes[mi]
-        if mi > 0:
+        if emitted > 0:
             s += ","
+        emitted += 1
         var mat_name = m.material_name if m.material_name.byte_length() > 0 else ("material_" + String(mi))
+        var sm_idx = -1
+        for k in range(len(scene_materials)):
+            if scene_materials[k].name == m.material_name and m.material_name.byte_length() > 0:
+                sm_idx = k
+                break
+        if sm_idx < 0 and len(scene_materials) == 1:
+            sm_idx = 0
+        elif sm_idx < 0 and mi < len(scene_materials) and not used_scene_mat[mi]:
+            sm_idx = mi
+
         var r = Float32((m.base_color >> 16) & 0xFF) / Float32(255.0)
         var g = Float32((m.base_color >> 8) & 0xFF) / Float32(255.0)
         var b = Float32(m.base_color & 0xFF) / Float32(255.0)
         var a = Float32((m.base_color >> 24) & 0xFF) / Float32(255.0)
+        var roughness = m.roughness
+        var metallic = m.metallic
+        var emissive = m.emissive_color
+        var clearcoat = m.clearcoat
+        var alpha_cutoff = m.alpha_cutoff
+        var albedo_path = String()
+        var normal_path = String()
+        var orm_path = String()
+        var emissive_path = String()
+
+        if sm_idx >= 0:
+            used_scene_mat[sm_idx] = True
+            ref sm = scene_materials[sm_idx]
+            if sm.name.byte_length() > 0:
+                mat_name = sm.name
+            r = sm.base_color.x
+            g = sm.base_color.y
+            b = sm.base_color.z
+            a = sm.opacity
+            roughness = sm.roughness
+            metallic = sm.metallic
+            emissive = sm.emissive
+            clearcoat = sm.clearcoat
+            alpha_cutoff = sm.alpha_cutoff
+            albedo_path = sm.albedo_tex.rel_path
+            normal_path = sm.normal_tex.rel_path
+            orm_path = sm.orm_tex.rel_path
+            emissive_path = sm.emissive_tex.rel_path
+
         s += (
             '{"mesh_index":' + String(mi)
             + ',"name":' + json_quote(mat_name)
             + ',"base_color":[' + String(r) + "," + String(g) + "," + String(b) + "," + String(a) + "]"
-            + ',"roughness":' + String(m.roughness)
-            + ',"metallic":' + String(m.metallic)
-            + ',"emissive":[' + String(m.emissive_color.x) + "," + String(m.emissive_color.y) + "," + String(m.emissive_color.z) + "]"
+            + ',"roughness":' + String(roughness)
+            + ',"metallic":' + String(metallic)
+            + ',"emissive":[' + String(emissive.x) + "," + String(emissive.y) + "," + String(emissive.z) + "]"
             + ',"emissive_strength":' + String(m.emissive_strength)
-            + ',"clearcoat":' + String(m.clearcoat)
+            + ',"clearcoat":' + String(clearcoat)
             + ',"alpha_mode":' + String(m.alpha_mode)
-            + ',"alpha_cutoff":' + String(m.alpha_cutoff)
+            + ',"alpha_cutoff":' + String(alpha_cutoff)
             + ',"double_sided":' + ("true" if m.double_sided else "false")
             + ',"texture":' + String(m.texture)
             + ',"normal_orm_texture":' + String(m.normal_orm_texture)
             + ',"orm_texture":' + String(m.orm_texture)
             + ',"emissive_texture":' + String(m.emissive_texture)
+            + ',"albedo_tex":' + json_quote(albedo_path)
+            + ',"normal_tex":' + json_quote(normal_path)
+            + ',"orm_tex":' + json_quote(orm_path)
+            + ',"emissive_tex":' + json_quote(emissive_path)
+            + "}"
+        )
+    # Preserve any remaining scene materials not explicitly bound to a mesh
+    for k in range(len(scene_materials)):
+        if used_scene_mat[k]:
+            continue
+        ref sm = scene_materials[k]
+        if emitted > 0:
+            s += ","
+        emitted += 1
+        var nm = sm.name if sm.name.byte_length() > 0 else ("scene_material_" + String(k))
+        s += (
+            '{"mesh_index":-1'
+            + ',"name":' + json_quote(nm)
+            + ',"base_color":[' + String(sm.base_color.x) + "," + String(sm.base_color.y) + "," + String(sm.base_color.z) + "," + String(sm.opacity) + "]"
+            + ',"roughness":' + String(sm.roughness)
+            + ',"metallic":' + String(sm.metallic)
+            + ',"emissive":[' + String(sm.emissive.x) + "," + String(sm.emissive.y) + "," + String(sm.emissive.z) + "]"
+            + ',"emissive_strength":1.0'
+            + ',"clearcoat":' + String(sm.clearcoat)
+            + ',"alpha_mode":0'
+            + ',"alpha_cutoff":' + String(sm.alpha_cutoff)
+            + ',"double_sided":false'
+            + ',"texture":-1,"normal_orm_texture":-1,"orm_texture":-1,"emissive_texture":-1'
+            + ',"albedo_tex":' + json_quote(sm.albedo_tex.rel_path)
+            + ',"normal_tex":' + json_quote(sm.normal_tex.rel_path)
+            + ',"orm_tex":' + json_quote(sm.orm_tex.rel_path)
+            + ',"emissive_tex":' + json_quote(sm.emissive_tex.rel_path)
             + "}"
         )
     s += "]}"
@@ -391,6 +473,7 @@ def cook_native_model_bundle(
     model: NativeModel,
     meta: AssetMeta,
     rel_path: String,
+    scene_materials: List[FlmatAsset] = List[FlmatAsset](),
 ) -> CookedAssetBundle:
     """Cooks a `NativeModel` into `AaaGeometryPool` (`QEM LOD 0..3` + `64v/124t` meshlets) + `sub_id=16` `Bvh8` collider."""
     var bundle = CookedAssetBundle()
@@ -470,12 +553,28 @@ def cook_native_model_bundle(
             FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_RIG, ASSET_KIND_MESH, rig_slab^, comp_mode)
         )
 
-    # Emit cooked `.flmat` material descriptors alongside the model bundle
-    var flmat_chunk = encode_flmat_materials_chunk(model)
+    # Emit cooked `.flmat` material descriptors (including USD/FBX `FlmatAsset` refs & PBR scalars)
+    var flmat_chunk = encode_flmat_materials_chunk(model, scene_materials)
     if len(flmat_chunk) > 0:
         bundle.chunks.append(
             FlpkBuildChunk(meta.uuid, rel_path, SUB_ID_FLMAT_MATERIALS, ASSET_KIND_RAW, flmat_chunk^, comp_mode)
         )
+
+    # Emit embedded textures (e.g., extracted from `.usdz` archives) as cooked sub-chunks
+    var max_embed_tex = min(len(model.textures), 32)
+    for ti in range(max_embed_tex):
+        ref tex = model.textures[ti]
+        if len(tex.encoded) > 0:
+            bundle.chunks.append(
+                FlpkBuildChunk(
+                    meta.uuid,
+                    rel_path,
+                    SUB_ID_EMBEDDED_TEX_BASE + UInt16(ti),
+                    ASSET_KIND_TEXTURE,
+                    tex.encoded.copy(),
+                    comp_mode,
+                )
+            )
 
     bundle.valid = True
     return bundle^
@@ -812,7 +911,7 @@ def cook_single_source_bytes(
             var bad = CookedAssetBundle()
             bad.error = "failed to decode USD/FBX mesh asset: " + rel_path
             return bad^
-        var bundle = cook_native_model_bundle(scene.model, meta, rel_path)
+        var bundle = cook_native_model_bundle(scene.model, meta, rel_path, scene.materials)
         if bundle.valid:
             var glb = encode_native_glb(scene.model)
             bundle.chunks.append(
@@ -1101,11 +1200,10 @@ def _is_dir(path: String) -> Bool:
     var clean = _strip_trailing_slashes(path)
     if is_symlink(clean):
         return False
-    var d = external_call["opendir", Int](clean.as_c_string_span())
-    if d == 0:
-        return False
-    _ = external_call["closedir", Int32](Pointer[UInt8, MutAnyOrigin](unsafe_from_address=d))
-    return True
+    var ds = os_opendir(clean)
+    var ok = ds.is_open()
+    ds.close()
+    return ok
 
 
 def _collect_workspace_sources(
@@ -1168,21 +1266,27 @@ def _workspace_signature(
 
 
 def _file_stat_tuple(path: String) -> Tuple[Int, Int, Int, Int]:
-    """Returns `(size, mtime_ns, ctime_ns, inode)` from `stat(2)`, or `(-1, 0, 0, 0)` if missing."""
+    """Returns `(size, mtime_ns, ctime_ns, inode)` from `stat(2)` on Linux, or cross-OS `file_stamp`."""
     if path.byte_length() == 0:
         return (-1, 0, 0, 0)
-    var owned = path
-    var buf = List[UInt8](length=256, fill=0)
-    if external_call["stat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+    comptime if CompilationTarget.is_linux():
+        var owned = path
+        var buf = List[UInt8](length=256, fill=0)
+        if external_call["stat", Int32](owned.as_c_string_span(), buf.unsafe_ptr()) != 0:
+            _ = len(buf)
+            return (-1, 0, 0, 0)
+        var words = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
+        var ino = Int(words[unsafe_offset=1])    # st_ino at byte 8 (x86_64 & aarch64)
+        var size = Int(words[unsafe_offset=6])   # st_size at byte 48 (x86_64 & aarch64)
+        var mtime = Int(words[unsafe_offset=11]) * 1000000000 + Int(words[unsafe_offset=12])
+        var ctime = Int(words[unsafe_offset=13]) * 1000000000 + Int(words[unsafe_offset=14])
         _ = len(buf)
-        return (-1, 0, 0, 0)
-    var words = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=Int(buf.unsafe_ptr()))
-    var ino = Int(words[unsafe_offset=1])    # st_ino at byte 8 (x86_64 & aarch64)
-    var size = Int(words[unsafe_offset=6])   # st_size at byte 48 (x86_64 & aarch64)
-    var mtime = Int(words[unsafe_offset=11]) * 1000000000 + Int(words[unsafe_offset=12])
-    var ctime = Int(words[unsafe_offset=13]) * 1000000000 + Int(words[unsafe_offset=14])
-    _ = len(buf)
-    return (size, mtime, ctime, ino)
+        return (size, mtime, ctime, ino)
+    else:
+        var st = file_stamp(path)
+        if st[0] < 0:
+            return (-1, 0, 0, 0)
+        return (st[0], st[1], st[1], 0)
 
 
 def _read_u32_le_buf(buf: List[UInt8], off: Int) -> UInt32:
@@ -1202,22 +1306,9 @@ def _read_flpk_header_crc(path: String, expected_size: Int) -> Tuple[Bool, UInt6
     """Reads only the 64-byte `FlpkV3Header` to verify magic/version/size and extract `toc_crc64`."""
     if expected_size < FLPK_HEADER_BYTES:
         return (False, UInt64(0))
-    var fd = open_read(path)
-    if fd < 0:
+    var hdr = read_at(path, 0, FLPK_HEADER_BYTES)
+    if len(hdr) != FLPK_HEADER_BYTES:
         return (False, UInt64(0))
-    var hdr = List[UInt8](length=FLPK_HEADER_BYTES, fill=0)
-    var got = 0
-    while got < FLPK_HEADER_BYTES:
-        var n = Int(
-            external_call["read", Int64](
-                Int32(fd), hdr.unsafe_ptr().unsafe_offset(got), Int64(FLPK_HEADER_BYTES - got)
-            )
-        )
-        if n <= 0:
-            close_fd(fd)
-            return (False, UInt64(0))
-        got += n
-    close_fd(fd)
     var magic = _read_u32_le_buf(hdr, 0)
     var ver = _read_u32_le_buf(hdr, 4)
     var total_bytes = _read_u64_le_buf(hdr, 48)

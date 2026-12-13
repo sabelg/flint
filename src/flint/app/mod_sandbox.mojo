@@ -1677,7 +1677,7 @@ struct ModSandboxVm(Copyable, Movable):
         self.last_results = List[WasmVal]()
         self._entity_handles = List[Entity]()
         self.pod_schemas = List[PodComponentSchema]()
-        self.require_pod_schema = False
+        self.require_pod_schema = True
 
     def __init__(out self, *, copy: Self):
         self.manifest = copy.manifest.copy()

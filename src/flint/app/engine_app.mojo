@@ -32,11 +32,11 @@ from flint.app.mod_sandbox import (
     TRAP_NONE,
     WasmVal,
 )
-from flint.core.crash import install_crash_handler
+from flint.core.crash import install_crash_handler, update_crash_flight_recorder
 from flint.core.jobs import JobPool, NO_JOB, default_worker_count, run_parallel_ctx
 from flint.core.log import LOG_SIM, log_info
 from flint.core.memory import FrameArenas, memory_check_budgets
-from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks
+from flint.core.profiler import ProfileTimeline, Profiler, ZONE_NONE, profile_ticks, read_proc_statm_rss_mb
 from flint.core.rng import DetRng
 from flint.core.schema import PodComponentSchema, UnknownFieldBag
 from flint.ecs.world import (
@@ -1793,6 +1793,34 @@ trait EnginePlugin:
         ...
 
 
+comptime _NET_CONFIG_RESOURCE_ID: UInt64 = comp_hash64("flint.net.NetConfigResource")
+
+
+struct _NetConfigClockLayout(Copyable, ImplicitlyCopyable, Movable):
+    """Exact ABI-compatible layout view of `flint.net.plugin.NetConfigResource` so
+    `EngineApp.step_one_frame` honours `clock_time_scale` & `clock_step_delta` without
+    introducing a circular import with `flint.net.plugin`."""
+    var mode: Int
+    var max_entities: Int
+    var max_clients: Int
+    var world_bounds: Float32
+    var chunk_size: Float32
+    var tick_hz: Float64
+    var snapshot_phase: Float64
+    var snapshot_due: Bool
+    var now_ms: Float64
+    var local_peer_id: Int
+    var last_server_tick: UInt16
+    var packets_sent: UInt64
+    var packets_received: UInt64
+    var interp_delay_ms: Float64
+    var input_redundancy: Int
+    var predict_owned_entities: Bool
+    var use_replication_graph: Bool
+    var clock_time_scale: Float32
+    var clock_step_delta: Int
+
+
 struct EngineApp(Movable):
     """Unified Flint v5 Engine Application hosting `World`, `Resources`, `Schedule`, and `JobPool`."""
     var config: AppConfig
@@ -1809,6 +1837,12 @@ struct EngineApp(Movable):
     var crash_handler_installed: Bool
     var started: Bool
     var shut_down: Bool
+    var _zone_rss_mb: Int
+    var _zone_frame_time: Int
+    var _last_rss_sample_ns: UInt64
+    var _flight_recorder_cadence: Int
+    var _flight_recorder_updates: Int
+    var _step_frame_counter: Int
 
     def __init__(out self, var config: AppConfig = AppConfig()):
         var fixed_hz = config.fixed_hz
@@ -1828,6 +1862,12 @@ struct EngineApp(Movable):
         self.crash_handler_installed = False
         self.started = False
         self.shut_down = False
+        self._zone_rss_mb = ZONE_NONE
+        self._zone_frame_time = ZONE_NONE
+        self._last_rss_sample_ns = UInt64(0)
+        self._flight_recorder_cadence = 30
+        self._flight_recorder_updates = 0
+        self._step_frame_counter = 0
         self.resources.insert[FixedTime](FixedTime(fixed_hz, max_steps))
         self.resources.insert[FrameTime](FrameTime())
         self.resources.insert[WorldTickSyncResource](WorldTickSyncResource())
@@ -2194,11 +2234,24 @@ struct EngineApp(Movable):
     def _profiler_addr(self) -> Int:
         return self.profiler.handle.address if self.profiler.active else 0
 
+    @always_inline
+    def _net_config_clock_ptr_mut(mut self) -> Optional[Pointer[_NetConfigClockLayout, MutAnyOrigin]]:
+        var idx = self.resources.find_index(_NET_CONFIG_RESOURCE_ID)
+        if idx < 0:
+            return None
+        if self.resources.slots[idx].byte_size != size_of[_NetConfigClockLayout]() or self.resources.slots[idx].ptr == 0:
+            return None
+        return Pointer[_NetConfigClockLayout, MutAnyOrigin](unsafe_from_address=self.resources.slots[idx].ptr)
+
     def startup(mut self):
         if self.started:
             return
         if self.config.enable_crash_handler and not self.crash_handler_installed:
             self.crash_handler_installed = install_crash_handler(self.config.title)
+        if self._zone_rss_mb == ZONE_NONE:
+            self._zone_rss_mb = self.profiler.register_zone("RSS_MB")
+        if self._zone_frame_time == ZONE_NONE:
+            self._zone_frame_time = self.profiler.register_zone("FrameTime_us")
         if self.config.enable_profiler and not self.profiler.active:
             _ = self.profiler.start(self.config.profile_path, overlay=not self.config.headless)
         _ = self.pool.allocate()
@@ -2293,7 +2346,21 @@ struct EngineApp(Movable):
             if force_one_tick:
                 due_steps = 1
             else:
-                due_steps = fix_opt.value()[unsafe_offset=0].advance_frame(game_dt)
+                var paced_dt = game_dt
+                var net_step_delta = 0
+                var net_cfg_opt = self._net_config_clock_ptr_mut()
+                if net_cfg_opt:
+                    ref ncfg = net_cfg_opt.value()[unsafe_offset=0]
+                    if isfinite(ncfg.clock_time_scale) and ncfg.clock_time_scale > Float32(0.0):
+                        var clamped_scale = max(Float32(0.25), min(Float32(4.0), ncfg.clock_time_scale))
+                        paced_dt = paced_dt * clamped_scale
+                    if ncfg.clock_step_delta != 0:
+                        net_step_delta = max(-1, min(2, ncfg.clock_step_delta))
+                        ncfg.clock_step_delta = 0
+                due_steps = fix_opt.value()[unsafe_offset=0].advance_frame(paced_dt)
+                if net_step_delta != 0 and game_dt > Float32(0.0):
+                    var max_steps = max(1, fix_opt.value()[unsafe_offset=0].max_steps_per_frame)
+                    due_steps = max(0, min(max_steps, due_steps + net_step_delta))
 
         for _ in range(due_steps):
             _ = self.world.advance_tick()
@@ -2339,9 +2406,28 @@ struct EngineApp(Movable):
         # Removed-component / despawn events stay readable for one frame after they happen.
         self.world.update_removal_events()
         _ = self.world.advance_tick()
+        self._step_frame_counter += 1
 
         if self.profiler.active:
+            var frame_us = Int64(Float64(clamped_dt) * 1_000_000.0 + 0.5)
+            if self._zone_frame_time != ZONE_NONE:
+                self.profiler.handle.record_counter(self._zone_frame_time, frame_us)
+            var now_ns = UInt64(monotonic())
+            if (
+                self._zone_rss_mb != ZONE_NONE
+                and (
+                    self._last_rss_sample_ns == UInt64(0)
+                    or (now_ns >= self._last_rss_sample_ns and (now_ns - self._last_rss_sample_ns) >= UInt64(1_000_000_000))
+                )
+            ):
+                self._last_rss_sample_ns = now_ns
+                var rss_mb = read_proc_statm_rss_mb()
+                self.profiler.handle.record_counter(self._zone_rss_mb, Int64(rss_mb + 0.5))
             self.profiler.end_frame()
+            var cad = max(1, self._flight_recorder_cadence)
+            if self._step_frame_counter == 1 or (self._step_frame_counter % cad) == 0:
+                update_crash_flight_recorder(self.profiler, 30)
+                self._flight_recorder_updates += 1
 
     def shutdown(mut self):
         if self.shut_down:

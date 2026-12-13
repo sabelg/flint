@@ -558,50 +558,50 @@ def _read_skin_attributes(
     if has_extra:
         mesh.joints_extra.reserve(4 * vertices)
         mesh.weights_extra.reserve(4 * vertices)
+    var total_lanes = len(weight_sets) * 4
+    var kept_lanes = 8 if has_extra else 4
+    var all_joints = List[UInt16](length=total_lanes, fill=UInt16(0))
+    var all_weights = List[Float32](length=total_lanes, fill=Float32(0.0))
     for vertex in range(vertices):
-        var offset = 4 * vertex
         var active = 0
+        var n_sets = len(weight_sets)
+        for s_idx in range(n_sets):
+            for lane in range(4):
+                var idx = s_idx * 4 + lane
+                var w = weight_sets[s_idx].float_value(binary, vertex, lane)
+                if not isfinite(w) or w < Float32(0.0):
+                    w = Float32(0.0)
+                var j = UInt16(joint_sets[s_idx].unsigned_value(binary, vertex, lane))
+                all_joints[idx] = j
+                all_weights[idx] = w
+                if w > Float32(0.0):
+                    active += 1
+        # Stable descending sort across ALL skin influences BEFORE normalizing and splitting top-4 / bottom-4.
+        for i in range(1, total_lanes):
+            var key_w = all_weights[i]
+            var key_j = all_joints[i]
+            var pos = i - 1
+            while pos >= 0 and all_weights[pos] < key_w:
+                all_weights[pos + 1] = all_weights[pos]
+                all_joints[pos + 1] = all_joints[pos]
+                pos -= 1
+            all_weights[pos + 1] = key_w
+            all_joints[pos + 1] = key_j
+        # Normalize all kept influences (all 8 when has_extra, else 4) together before splitting.
+        var w_sum = Float32(0.0)
+        for k in range(kept_lanes):
+            w_sum += all_weights[k]
+        if w_sum > Float32(1.0e-6) and (active > kept_lanes or abs(w_sum - Float32(1.0)) > Float32(1.0e-5)):
+            var inv_sum = Float32(1.0) / w_sum
+            for k in range(kept_lanes):
+                all_weights[k] *= inv_sum
         for lane in range(4):
-            var w0 = weight_sets[0].float_value(binary, vertex, lane)
-            if not isfinite(w0) or w0 < Float32(0.0):
-                w0 = Float32(0.0)
-            mesh.joints.append(UInt16(joint_sets[0].unsigned_value(binary, vertex, lane)))
-            mesh.weights.append(w0)
-            if w0 > Float32(0.0):
-                active += 1
+            mesh.joints.append(all_joints[lane])
+            mesh.weights.append(all_weights[lane])
         if has_extra:
             for lane in range(4):
-                var w1 = weight_sets[1].float_value(binary, vertex, lane)
-                if not isfinite(w1) or w1 < Float32(0.0):
-                    w1 = Float32(0.0)
-                mesh.joints_extra.append(UInt16(joint_sets[1].unsigned_value(binary, vertex, lane)))
-                mesh.weights_extra.append(w1)
-            for i in range(1, len(weight_sets)):
-                for lane in range(4):
-                    var weight = weight_sets[i].float_value(binary, vertex, lane)
-                    if not isfinite(weight) or weight <= Float32(0.0):
-                        continue
-                    active += 1
-                    # Keep the top-4 largest influences in primary slots for 4-bone shaders.
-                    var min_lane = 0
-                    var min_w = mesh.weights[offset]
-                    for k in range(1, 4):
-                        if mesh.weights[offset + k] < min_w:
-                            min_w = mesh.weights[offset + k]
-                            min_lane = k
-                    if weight > min_w:
-                        mesh.weights[offset + min_lane] = weight
-                        mesh.joints[offset + min_lane] = UInt16(joint_sets[i].unsigned_value(binary, vertex, lane))
-        var w_sum = (
-            mesh.weights[offset]
-            + mesh.weights[offset + 1]
-            + mesh.weights[offset + 2]
-            + mesh.weights[offset + 3]
-        )
-        if w_sum > Float32(1.0e-6) and (active > 4 or abs(w_sum - Float32(1.0)) > Float32(1.0e-5)):
-            var inv_sum = Float32(1.0) / w_sum
-            for lane in range(4):
-                mesh.weights[offset + lane] *= inv_sum
+                mesh.joints_extra.append(all_joints[4 + lane])
+                mesh.weights_extra.append(all_weights[4 + lane])
         max_influences = max(max_influences, active)
     return True
 

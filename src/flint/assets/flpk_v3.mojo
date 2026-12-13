@@ -20,6 +20,7 @@ from std.collections import Dict
 from std.ffi import external_call
 from std.math import isfinite
 from std.memory import bitcast
+from std.sys.info import CompilationTarget
 from flint.core.lz4 import address_of, lz4_compress, lz4_decompress_into
 from flint.core.math import Vec3
 from flint.core.serial import float32_bits, float32_from_bits, fnv64
@@ -38,10 +39,16 @@ from flint.platform.os import (
     close_fd,
     open_read,
     open_write,
+    os_pread,
+    os_virtual_alloc,
+    os_virtual_free,
     read_bytes,
+    rename_file,
     write_bytes,
     write_file_durable,
 )
+
+comptime _FLPK_IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
 # ============================================================================
 # 1. Constants & Asset Kinds
@@ -941,15 +948,25 @@ def _crc64_ecma_slice(buf: List[UInt8], n: Int, init: UInt64 = 0) -> UInt64:
     return res
 
 
+@always_inline
+def _flpk_write_fd(fd: Int, addr: Int, count: Int) -> Int:
+    comptime if _FLPK_IS_WINDOWS:
+        return Int(external_call["_write", Int32](Int32(fd), addr, UInt32(count)))
+    else:
+        return Int(
+            external_call["write", Int64](
+                Int32(fd),
+                Pointer[UInt8, origin=MutAnyOrigin](unsafe_from_address=addr),
+                Int64(count),
+            )
+        )
+
+
 def _stream_write_all(fd: Int, buf: List[UInt8]) -> Bool:
     var n = len(buf)
     var off = 0
     while off < n:
-        var wrote = Int(
-            external_call["write", Int64](
-                Int32(fd), buf.unsafe_ptr().unsafe_offset(off), Int64(n - off)
-            )
-        )
+        var wrote = _flpk_write_fd(fd, Int(buf.unsafe_ptr()) + off, n - off)
         if wrote <= 0:
             return False
         off += wrote
@@ -966,11 +983,7 @@ def _stream_write_zeros(fd: Int, count: Int) -> Bool:
         var n = min(left, chunk_sz)
         var off = 0
         while off < n:
-            var wrote = Int(
-                external_call["write", Int64](
-                    Int32(fd), zeros.unsafe_ptr().unsafe_offset(off), Int64(n - off)
-                )
-            )
+            var wrote = _flpk_write_fd(fd, Int(zeros.unsafe_ptr()) + off, n - off)
             if wrote <= 0:
                 return False
             off += wrote
@@ -1270,18 +1283,22 @@ struct FlpkStreamWriter(Movable):
         _write_u64_at(hdr_buf, 56, meta_crc)
 
         # Seek back to offset 0 and patch header
-        var seek_res = external_call["lseek", Int64](Int32(self.fd), Int64(0), Int32(0))
+        var seek_res: Int64
+        comptime if _FLPK_IS_WINDOWS:
+            seek_res = external_call["_lseeki64", Int64](Int32(self.fd), Int64(0), Int32(0))
+        else:
+            seek_res = external_call["lseek", Int64](Int32(self.fd), Int64(0), Int32(0))
         if seek_res != 0 or not _stream_write_all(self.fd, hdr_buf):
             self.failed = True
             return False
         if sync:
-            _ = external_call["fsync", Int32](Int32(self.fd))
+            comptime if _FLPK_IS_WINDOWS:
+                _ = external_call["_commit", Int32](Int32(self.fd))
+            else:
+                _ = external_call["fsync", Int32](Int32(self.fd))
         close_fd(self.fd)
         self.fd = -1
-        var src = self.stage_path
-        var dst = self.output_path
-        var rc = external_call["rename", Int32](src.as_c_string_span(), dst.as_c_string_span())
-        return rc == 0
+        return rename_file(self.stage_path, self.output_path)
 
 
 struct FlpkV3MappedArchive(Movable):
@@ -1318,13 +1335,19 @@ struct FlpkV3MappedArchive(Movable):
 
     def __deinit__(deinit self):
         if self.addr != 0 and self.size > 0:
-            _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
+            comptime if _FLPK_IS_WINDOWS:
+                _ = os_virtual_free(self.addr, self.size)
+            else:
+                _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
         if self.fd >= 0:
             close_fd(self.fd)
 
     def close(mut self):
         if self.addr != 0 and self.size > 0:
-            _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
+            comptime if _FLPK_IS_WINDOWS:
+                _ = os_virtual_free(self.addr, self.size)
+            else:
+                _ = external_call["munmap", Int32](Int(self.addr), Int64(self.size))
             self.addr = 0
         if self.fd >= 0:
             close_fd(self.fd)
@@ -1348,8 +1371,21 @@ struct FlpkV3MappedArchive(Movable):
             arch.error_note = "file missing, non-regular, or smaller than 64B FlpkV3Header"
             return arch^
         arch.size = fsize
-        # PROT_READ = 1, MAP_PRIVATE = 2
-        var ptr = external_call["mmap", Int](Int(0), Int64(arch.size), Int32(1), Int32(2), Int32(arch.fd), Int64(0))
+        var ptr: Int
+        comptime if _FLPK_IS_WINDOWS:
+            ptr = os_virtual_alloc(arch.size)
+            if ptr != 0:
+                var done = 0
+                while done < arch.size:
+                    var got = os_pread(arch.fd, ptr + done, arch.size - done, done)
+                    if got <= 0:
+                        _ = os_virtual_free(ptr, arch.size)
+                        ptr = 0
+                        break
+                    done += got
+        else:
+            # PROT_READ = 1, MAP_PRIVATE = 2
+            ptr = external_call["mmap", Int](Int(0), Int64(arch.size), Int32(1), Int32(2), Int32(arch.fd), Int64(0))
         if ptr == 0 or ptr == -1:
             close_fd(arch.fd)
             arch.fd = -1

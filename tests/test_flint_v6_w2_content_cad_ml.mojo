@@ -30,15 +30,18 @@ from flint.assets.bc_compress import encode_bc7_rgba
 from flint.assets.cooker_v2 import (
     AssetDepGraph,
     AssetMeta,
+    SUB_ID_EMBEDDED_TEX_BASE,
     SUB_ID_FLMAT_MATERIALS,
     TEX_FMT_BC7_SRGB,
     TEX_FMT_BC7_UNORM,
     cook_native_model_bundle,
     cook_png_texture_bundle,
+    cook_single_source_bytes,
     cook_workspace,
     prune_cook_cache_lru,
     touch_file_mtime,
 )
+from flint.assets.image import encode_png
 from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE, decode_texture_tail_slab
 from flint.assets.flmat import FlmatAsset
 from flint.assets.geometry_kit import KitOptions, process_model
@@ -135,6 +138,8 @@ from flint.assets.usd_io import (
     import_usda,
     import_usdc,
     import_usdz,
+    tf_fast_compress,
+    tf_fast_decompress,
 )
 from flint.assets.virtual_mesh_pack import (
     pack_flvm_meshlets_compressed,
@@ -2159,6 +2164,181 @@ def test_pillar9_v9_cutover_asset_plugin_retopo_gltf_ktx2_exr() raises:
     print("  [PASS] Pillar 9: Round 5 v9 AssetPlugin JobPool+dep_graph, MikkTSpace w/lightmap_uv, glTF meshopt/JOINTS_1/KHR_*/cameras/lights/filters/strip+fan, KTX2 ASTC/ETC2/BC7-SIMD, EXR alpha+Rec.709 chroma")
 
 
+def test_pillar10_v10_usd_crate_usdz_flmat_gltf8_earclip_fuzz_corpus() raises:
+    # 1. (#071) Pixar TfFastCompression round-trip + Crate v0.8.0 jumps tree + .usdz embedded textures + cooked .flmat
+    var tf_src = List[UInt8](capacity=256)
+    for i in range(256):
+        tf_src.append(UInt8((i * 7) & 0x1F))
+    var tf_comp = tf_fast_compress(tf_src)
+    assert_true(len(tf_comp) > 1 and tf_comp[0] == UInt8(0))  # single-chunk TfFastCompression header
+    var tf_dec = tf_fast_decompress(tf_comp, 256)
+    assert_true(tf_dec[0] and len(tf_dec[1]) == 256)
+    for i in range(256):
+        assert_equal(tf_dec[1][i], tf_src[i])
+
+    # Build a multi-entry .usdz with embedded 4x4 PNG albedo & KTX2 ORM + GoldTrim material
+    var u_mdl = NativeModel()
+    var um = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    um.name = "RelicBox"
+    um.material_name = "GoldTrim"
+    u_mdl.meshes.append(um.copy())
+    var u_mat = FlmatAsset("GoldTrim")
+    u_mat.base_color = Vec3(0.95, 0.78, 0.25)
+    u_mat.roughness = Float32(0.18)
+    u_mat.metallic = Float32(0.94)
+    u_mat.albedo_tex = AssetRef.from_path("textures/gold_albedo.png", ASSET_KIND_TEXTURE)
+    u_mat.orm_tex = AssetRef.from_path("textures/gold_orm.ktx2", ASSET_KIND_TEXTURE)
+
+    var png_px = List[UInt32](length=16, fill=UInt32(0xFFDDAA33))
+    var png_bytes = encode_png(png_px, 4, 4)
+    var ktx_rgba = List[UInt32](length=16, fill=UInt32(0xFF4488CC))
+    var ktx_mips = List[List[UInt8]]()
+    ktx_mips.append(encode_bc7_rgba(ktx_rgba, 4, 4, False))
+    var ktx_bytes = encode_ktx2_gpu(VK_FORMAT_BC7_UNORM, 4, 4, ktx_mips, DFD_MODEL_RGBSDA)
+
+    var emb_names: List[String] = ["textures/gold_albedo.png", "textures/gold_orm.ktx2"]
+    var emb_payloads = List[List[UInt8]]()
+    emb_payloads.append(png_bytes.copy())
+    emb_payloads.append(ktx_bytes.copy())
+    var usdz_bytes = export_usdz(
+        u_mdl, List[UsdCamera](), [u_mat.copy()], List[UsdSkeletonData](), "scene.usdc", emb_names, emb_payloads
+    )
+    var sc_z = import_usdz(usdz_bytes)
+    assert_true(sc_z.valid and sc_z.format_tag == "usdz")
+    assert_equal(len(sc_z.model.textures), 2)
+    assert_equal(sc_z.model.textures[0].width, 4)
+    assert_equal(sc_z.model.textures[0].height, 4)
+    assert_equal(sc_z.model.textures[0].mime, "image/png")
+    assert_equal(sc_z.model.textures[1].mime, "image/ktx2")
+    assert_equal(sc_z.model.meshes[0].texture, 0)
+    assert_equal(sc_z.model.meshes[0].orm_texture, 1)
+
+    # Cooker v2 threads scene.materials into SUB_ID_FLMAT_MATERIALS and cooks embedded USDZ textures!
+    var usdz_meta = AssetMeta()
+    var usdz_bundle = cook_single_source_bytes(usdz_bytes, usdz_meta, "models/relic.usdz")
+    assert_true(usdz_bundle.valid)
+    var flmat_json_txt = String()
+    var emb_tex_chunks = 0
+    for ci in range(len(usdz_bundle.chunks)):
+        var sid = usdz_bundle.chunks[ci].sub_id
+        if sid == SUB_ID_FLMAT_MATERIALS:
+            flmat_json_txt = String(unsafe_from_utf8=usdz_bundle.chunks[ci].raw_payload)
+        elif sid >= SUB_ID_EMBEDDED_TEX_BASE:
+            emb_tex_chunks += 1
+    assert_true(flmat_json_txt.find("GoldTrim") >= 0)
+    assert_true(flmat_json_txt.find("textures/gold_albedo.png") >= 0)
+    assert_true(flmat_json_txt.find("textures/gold_orm.ktx2") >= 0)
+    assert_true(flmat_json_txt.find("0.94") >= 0)
+    assert_equal(emb_tex_chunks, 2)
+
+    # 2. (#072) glTF 8-influence sorting & normalization BEFORE splitting top-4 / bottom-4
+    var skin_mdl = NativeModel()
+    var sm = _make_box_mesh(0.0, 0.0, 0.0, 1.0, 1.0, 1.0)
+    var nv_s = sm.vertex_count()
+    sm.joints = List[UInt16](length=nv_s * 4, fill=UInt16(0))
+    sm.weights = List[Float32](length=nv_s * 4, fill=Float32(0.0))
+    sm.joints_extra = List[UInt16](length=nv_s * 4, fill=UInt16(0))
+    sm.weights_extra = List[Float32](length=nv_s * 4, fill=Float32(0.0))
+    # Intentionally put SMALLER unnormalized weights in WEIGHTS_0 and LARGER weights in WEIGHTS_1!
+    for vi in range(nv_s):
+        sm.joints[vi * 4 + 0] = UInt16(0); sm.weights[vi * 4 + 0] = Float32(0.08)
+        sm.joints[vi * 4 + 1] = UInt16(1); sm.weights[vi * 4 + 1] = Float32(0.06)
+        sm.joints[vi * 4 + 2] = UInt16(2); sm.weights[vi * 4 + 2] = Float32(0.04)
+        sm.joints[vi * 4 + 3] = UInt16(3); sm.weights[vi * 4 + 3] = Float32(0.02)
+        sm.joints_extra[vi * 4 + 0] = UInt16(4); sm.weights_extra[vi * 4 + 0] = Float32(0.80)
+        sm.joints_extra[vi * 4 + 1] = UInt16(5); sm.weights_extra[vi * 4 + 1] = Float32(0.60)
+        sm.joints_extra[vi * 4 + 2] = UInt16(6); sm.weights_extra[vi * 4 + 2] = Float32(0.30)
+        sm.joints_extra[vi * 4 + 3] = UInt16(7); sm.weights_extra[vi * 4 + 3] = Float32(0.10)
+    skin_mdl.meshes.append(sm^)
+    var skin_glb = encode_native_glb(skin_mdl)
+    var skin_parsed = parse_native_glb(skin_glb, "v10_skin8.glb")
+    assert_true(skin_parsed.loaded())
+    ref pm8 = skin_parsed.meshes[0]
+    # Total raw sum = 2.0 -> normalized top-4 must be joints (4, 5, 6, 7) with (0.40, 0.30, 0.15, 0.05)
+    # and bottom-4 must be joints (0, 1, 2, 3) with (0.04, 0.03, 0.02, 0.01); total sum == 1.0!
+    assert_equal(pm8.joints[0], UInt16(4))
+    assert_equal(pm8.joints[1], UInt16(5))
+    assert_equal(pm8.joints[2], UInt16(6))
+    assert_equal(pm8.joints[3], UInt16(7))
+    assert_equal(pm8.joints_extra[0], UInt16(0))
+    assert_equal(pm8.joints_extra[1], UInt16(1))
+    assert_equal(pm8.joints_extra[2], UInt16(2))
+    assert_equal(pm8.joints_extra[3], UInt16(3))
+    assert_true(abs(pm8.weights[0] - Float32(0.40)) < Float32(1e-4))
+    assert_true(abs(pm8.weights[1] - Float32(0.30)) < Float32(1e-4))
+    assert_true(abs(pm8.weights_extra[0] - Float32(0.04)) < Float32(1e-4))
+    assert_true(abs(pm8.weights_extra[3] - Float32(0.01)) < Float32(1e-4))
+    var sum8 = (
+        pm8.weights[0] + pm8.weights[1] + pm8.weights[2] + pm8.weights[3]
+        + pm8.weights_extra[0] + pm8.weights_extra[1] + pm8.weights_extra[2] + pm8.weights_extra[3]
+    )
+    assert_true(abs(sum8 - Float32(1.0)) < Float32(1e-4))
+
+    # 3. (#064) Concave L-shaped boundary hole ear-clipping (centroid lies OUTSIDE polygon!)
+    # Concave L-shape in XZ plane at y=0:
+    # (0,0)->(4,0)->(4,1)->(1,1)->(1,4)->(0,4) with centroid at (~1.67, ~1.67) OUTSIDE the L!
+    # Extrude upward to y=1 and cap the top so only the bottom L-hole is open.
+    var l_mesh = NativeMesh()
+    l_mesh.positions = [
+        # Bottom ring (0..5) at y=0
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(4.0), Float32(0.0), Float32(0.0),
+        Float32(4.0), Float32(0.0), Float32(1.0),
+        Float32(1.0), Float32(0.0), Float32(1.0),
+        Float32(1.0), Float32(0.0), Float32(4.0),
+        Float32(0.0), Float32(0.0), Float32(4.0),
+        # Top ring (6..11) at y=1
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(4.0), Float32(1.0), Float32(0.0),
+        Float32(4.0), Float32(1.0), Float32(1.0),
+        Float32(1.0), Float32(1.0), Float32(1.0),
+        Float32(1.0), Float32(1.0), Float32(4.0),
+        Float32(0.0), Float32(1.0), Float32(4.0),
+    ]
+    # Side walls (6 quads = 12 tris) + valid top cap (4 tris)
+    var l_idx = List[Int]()
+    for i in range(6):
+        var nxt = (i + 1) % 6
+        l_idx.append(i); l_idx.append(nxt); l_idx.append(6 + nxt)
+        l_idx.append(i); l_idx.append(6 + nxt); l_idx.append(6 + i)
+    # Top L-cap: (6, 9, 7), (7, 9, 8), (6, 10, 9), (6, 11, 10)
+    l_idx.append(6); l_idx.append(9); l_idx.append(7)
+    l_idx.append(7); l_idx.append(9); l_idx.append(8)
+    l_idx.append(6); l_idx.append(10); l_idx.append(9)
+    l_idx.append(6); l_idx.append(11); l_idx.append(10)
+    l_mesh.indices = l_idx^
+    var orig_l_tris = len(l_mesh.indices) // 3
+    var hf_l = fill_boundary_holes(l_mesh)
+    assert_equal(hf_l[0], 1)
+    assert_equal(hf_l[1], 4)  # k - 2 = 6 - 2 = 4 ear-clipped triangles
+    assert_equal(l_mesh.vertex_count(), 12)  # zero fabricated centroid vertices!
+    # Every newly added bottom-cap triangle must have exact signed area > 0 and total area == 7.0 (4*1 + 1*3)
+    var cap_area = Float32(0.0)
+    for ti in range(orig_l_tris, len(l_mesh.indices) // 3):
+        var i0 = l_mesh.indices[ti * 3]
+        var i1 = l_mesh.indices[ti * 3 + 1]
+        var i2 = l_mesh.indices[ti * 3 + 2]
+        var p0 = Vec3(l_mesh.positions[i0 * 3], l_mesh.positions[i0 * 3 + 1], l_mesh.positions[i0 * 3 + 2])
+        var p1 = Vec3(l_mesh.positions[i1 * 3], l_mesh.positions[i1 * 3 + 1], l_mesh.positions[i1 * 3 + 2])
+        var p2 = Vec3(l_mesh.positions[i2 * 3], l_mesh.positions[i2 * 3 + 1], l_mesh.positions[i2 * 3 + 2])
+        var cr = (p1 - p0).cross(p2 - p0)
+        assert_true(cr.y > Float32(0.1))  # strictly consistent winding, no inverted outside-L tris!
+        cap_area += Float32(0.5) * cr.y
+    assert_true(abs(cap_area - Float32(7.0)) < Float32(1e-3))
+
+    # 4. (#107) Committed tests/fuzz_corpus/ seed files parse cleanly
+    assert_true(len(read_bytes("tests/fuzz_corpus/exr_minimal.exr")) > 0)
+    assert_true(len(read_bytes("tests/fuzz_corpus/glb_minimal.glb")) > 0)
+    assert_true(len(read_bytes("tests/fuzz_corpus/usd_minimal.usda")) > 0)
+    assert_true(len(read_bytes("tests/fuzz_corpus/usd_minimal.usdc")) > 0)
+    assert_true(len(read_bytes("tests/fuzz_corpus/usd_minimal.usdz")) > 0)
+    var seed_usdc = import_usdc(read_bytes("tests/fuzz_corpus/usd_minimal.usdc"))
+    assert_true(seed_usdc.valid and len(seed_usdc.model.meshes) == 1)
+    var seed_glb = parse_native_glb(read_bytes("tests/fuzz_corpus/glb_minimal.glb"), "glb_minimal.glb")
+    assert_true(seed_glb.loaded() and len(seed_glb.meshes) == 1)
+    print("  [PASS] Pillar 10: Round 6 v10 OpenUSD Crate v0.8.0 jumps/TfFastCompression + USDZ embedded textures + cooked .flmat + glTF 8-influence sort + concave ear-clipping + fuzz corpus")
+
+
 def main() raises:
     print("=== Flint v6 Wave 2 — Initiative #6 Content/CAD/ML Suite ===")
     test_pillar1_ml_compact_and_resident()
@@ -2170,4 +2350,5 @@ def main() raises:
     test_pillar7_v7_assets_meshopt_ddc_bake_usd_crate_fbx_live()
     test_pillar8_v8_assets_meshlets_bake_usd_stl_unrender()
     test_pillar9_v9_cutover_asset_plugin_retopo_gltf_ktx2_exr()
-    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (9/9) ===")
+    test_pillar10_v10_usd_crate_usdz_flmat_gltf8_earclip_fuzz_corpus()
+    print("=== ALL FLINT v6 WAVE 2 INITIATIVE #6 TESTS PASSED (10/10) ===")

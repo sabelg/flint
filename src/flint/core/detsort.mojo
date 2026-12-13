@@ -107,6 +107,19 @@ def stable_order_f32_into(
     stable_order_into(encoded_keys, order, scratch)
 
 
+def stable_order_f64_into(
+    keys: List[Float64],
+    mut order: List[Int],
+    mut scratch: List[Int],
+    mut encoded_keys: List[UInt64],
+):
+    """Scratch-reusing stable sort for `Float64` keys using IEEE-754 total order (`f64_to_sortable_u64`)."""
+    encoded_keys.clear()
+    for i in range(len(keys)):
+        encoded_keys.append(f64_to_sortable_u64(keys[i]))
+    stable_order_into(encoded_keys, order, scratch)
+
+
 def stable_order(keys: List[Int]) -> List[Int]:
     """Indices that visit `keys` in ascending order; ties keep their order."""
     var order = List[Int](capacity=len(keys))
@@ -121,6 +134,15 @@ def stable_order_f32(keys: List[Float32]) -> List[Int]:
     var scratch = List[Int](capacity=len(keys))
     var encoded = List[UInt32](capacity=len(keys))
     stable_order_f32_into(keys, order, scratch, encoded)
+    return order^
+
+
+def stable_order_f64(keys: List[Float64]) -> List[Int]:
+    """Indices that visit `Float64` keys in ascending IEEE-754 total order; ties keep their order."""
+    var order = List[Int](capacity=len(keys))
+    var scratch = List[Int](capacity=len(keys))
+    var encoded = List[UInt64](capacity=len(keys))
+    stable_order_f64_into(keys, order, scratch, encoded)
     return order^
 
 

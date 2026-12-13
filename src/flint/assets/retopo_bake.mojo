@@ -11,6 +11,7 @@
 from std.collections import Dict, List
 from std.math import abs, cos, floor, max, min, sin, sqrt
 from flint.assets.model import NativeMesh, NativeTexture
+from flint.core.detsort import MinHeap, f64_to_sortable_u64
 from flint.core.math import Vec2, Vec3
 
 
@@ -40,52 +41,6 @@ struct _QemEdgeCand(Copyable, ImplicitlyCopyable, Movable):
         self.epoch_u = epoch_u
         self.epoch_v = epoch_v
         self.opt_p = opt_p
-
-
-struct _QemMinHeap(Movable):
-    var data: List[_QemEdgeCand]
-
-    def __init__(out self, cap: Int = 64):
-        self.data = List[_QemEdgeCand](capacity=cap)
-
-    def push(mut self, item: _QemEdgeCand):
-        var i = len(self.data)
-        self.data.append(item)
-        while i > 0:
-            var parent = (i - 1) // 2
-            if self.data[i].cost < self.data[parent].cost:
-                var tmp = self.data[parent]
-                self.data[parent] = self.data[i]
-                self.data[i] = tmp
-                i = parent
-            else:
-                break
-
-    def pop(mut self) -> _QemEdgeCand:
-        var top = self.data[0]
-        var last = self.data.pop()
-        var n = len(self.data)
-        if n > 0:
-            self.data[0] = last
-            var i = 0
-            while True:
-                var l = i * 2 + 1
-                var r = l + 1
-                var best = i
-                if l < n and self.data[l].cost < self.data[best].cost:
-                    best = l
-                if r < n and self.data[r].cost < self.data[best].cost:
-                    best = r
-                if best == i:
-                    break
-                var tmp = self.data[i]
-                self.data[i] = self.data[best]
-                self.data[best] = tmp
-                i = best
-        return top
-
-    def empty(self) -> Bool:
-        return len(self.data) == 0
 
 
 # ---------------------------------------------------------------------------
@@ -782,7 +737,7 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
 
     # 2. Binary min-heap skin-aware & seam-locked QEM edge collapse (O(F log F))
     var vert_epoch = List[Int](length=vc, fill=0)
-    var heap = _QemMinHeap(fc * 3)
+    var heap = MinHeap[UInt64, _QemEdgeCand](fc * 3)
 
     # Helper inline evaluation and push for edge (a, b)
     var seen_edges = Dict[UInt64, Bool]()
@@ -820,13 +775,13 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
                 var jf = _joint_transition_factor(joints, weights, u, v)
                 if jf > 0.01:
                     cost = (cost + 1.0e-5) * (1.0 + Float64(cfg.joint_protect) * jf)
-            heap.push(_QemEdgeCand(cost, raw_err, u, v, 0, 0, cand_p))
+            heap.push(f64_to_sortable_u64(cost), _QemEdgeCand(cost, raw_err, u, v, 0, 0, cand_p))
 
     var max_iters = max(1, (fc - target) * 6 + 64)
     var iters_used = 0
-    while active_faces > target and not heap.empty() and iters_used < max_iters:
+    while active_faces > target and len(heap) > 0 and iters_used < max_iters:
         iters_used += 1
-        var top = heap.pop()
+        var top = heap.pop().value
         var best_u = top.u
         var best_v = top.v
         if not vert_alive[best_u] or not vert_alive[best_v]:
@@ -971,7 +926,10 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
                 var jf = _joint_transition_factor(joints, weights, u, v)
                 if jf > 0.01:
                     cost = (cost + 1.0e-5) * (1.0 + Float64(cfg.joint_protect) * jf)
-            heap.push(_QemEdgeCand(cost, raw_err, u, v, vert_epoch[u], vert_epoch[v], cand_p))
+            heap.push(
+                f64_to_sortable_u64(cost),
+                _QemEdgeCand(cost, raw_err, u, v, vert_epoch[u], vert_epoch[v], cand_p),
+            )
 
         res.collapses_performed += 1
         if best_raw_err > res.max_collapse_error:

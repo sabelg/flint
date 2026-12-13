@@ -14,6 +14,7 @@ Architecture:
 from std.collections import Dict, Optional
 from std.ffi import external_call
 from std.sys import size_of
+from std.sys.info import CompilationTarget
 from flint.app.engine_app import Resource
 from flint.core.jobs import JobPool, NO_JOB
 from flint.ecs.world import comp_hash64
@@ -70,7 +71,7 @@ from flint.audio.qoa import decode_qoa
 from flint.audio.stream import StreamSourceInfo, probe_stream_region, probe_stream_source
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.platform.audio import decode_wav
-from flint.platform.os import file_size, is_symlink, list_directory, read_bytes
+from flint.platform.os import file_size, is_symlink, list_directory, open_read, os_opendir, read_bytes
 from flint.platform.vulkan import (
     FORMAT_BC5_UNORM,
     FORMAT_BC6H_UFLOAT,
@@ -1016,12 +1017,10 @@ def _infer_queued_bc7_dims(byte_size: Int, mip_level: Int) -> Tuple[Int, Int, In
 def _server_is_dir(path: String) -> Bool:
     if path.byte_length() == 0 or is_symlink(path):
         return False
-    var owned = path
-    var d = external_call["opendir", Int](owned.as_c_string_span())
-    if d == 0:
-        return False
-    _ = external_call["closedir", Int32](Pointer[UInt8, MutAnyOrigin](unsafe_from_address=d))
-    return True
+    var ds = os_opendir(path)
+    var ok = ds.is_open()
+    ds.close()
+    return ok
 
 
 struct AssetServer(Resource, Movable):
@@ -1683,8 +1682,14 @@ struct AssetServer(Resource, Movable):
                 )
                 if not info.valid:
                     return StreamSourceInfo()
-                # Duplicate the archive fd with O_CLOEXEC (F_DUPFD_CLOEXEC = 1030) so streaming outlives mount closure.
-                var dup_fd = Int(external_call["fcntl", Int32](Int32(pack.fd), Int32(1030), Int32(0)))
+                # Duplicate the archive fd with O_CLOEXEC so streaming outlives mount closure.
+                var dup_fd: Int
+                comptime if CompilationTarget.is_linux():
+                    dup_fd = Int(external_call["fcntl", Int32](Int32(pack.fd), Int32(1030), Int32(0)))
+                elif CompilationTarget.is_macos():
+                    dup_fd = Int(external_call["fcntl", Int32](Int32(pack.fd), Int32(67), Int32(0)))
+                else:
+                    dup_fd = open_read(pack.path)
                 if dup_fd < 0:
                     return StreamSourceInfo()
                 info.archive_fd = dup_fd

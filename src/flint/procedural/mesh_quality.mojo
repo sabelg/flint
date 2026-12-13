@@ -700,8 +700,170 @@ def fix_winding_consistent_outward(mut mesh: NativeMesh) -> Int:
     return flipped_cnt
 
 
+@always_inline
+def _mq_cross2d(ax: Float64, ay: Float64, bx: Float64, by: Float64, cx: Float64, cy: Float64) -> Float64:
+    return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+
+
+@always_inline
+def _mq_point_in_tri2d(
+    px: Float64, py: Float64,
+    ax: Float64, ay: Float64,
+    bx: Float64, by: Float64,
+    cx: Float64, cy: Float64,
+) -> Bool:
+    var c1 = _mq_cross2d(ax, ay, bx, by, px, py)
+    var c2 = _mq_cross2d(bx, by, cx, cy, px, py)
+    var c3 = _mq_cross2d(cx, cy, ax, ay, px, py)
+    return c1 >= -1.0e-10 and c2 >= -1.0e-10 and c3 >= -1.0e-10
+
+
+def _ear_clip_boundary_loop(mut mesh: NativeMesh, loop: List[Int]) -> Int:
+    """Triangulates a closed 3D boundary loop (including concave loops) via Newell best-fit
+    plane projection and quality-prioritized ear-clipping. Preserves exact boundary winding
+    and inserts zero extra vertices (keeping all vertex attributes 100% intact)."""
+    var k = len(loop)
+    if k < 3:
+        return 0
+    if k == 3:
+        mesh.indices.append(loop[0])
+        mesh.indices.append(loop[1])
+        mesh.indices.append(loop[2])
+        return 1
+
+    # 1. Newell best-fit plane normal + centroid in Float64
+    var cx = Float64(0.0); var cy = Float64(0.0); var cz = Float64(0.0)
+    var nx = Float64(0.0); var ny = Float64(0.0); var nz = Float64(0.0)
+    for i in range(k):
+        var p = _vert_pos(mesh, loop[i])
+        var q = _vert_pos(mesh, loop[(i + 1) % k])
+        cx += Float64(p.x); cy += Float64(p.y); cz += Float64(p.z)
+        nx += Float64(p.y - q.y) * Float64(p.z + q.z)
+        ny += Float64(p.z - q.z) * Float64(p.x + q.x)
+        nz += Float64(p.x - q.x) * Float64(p.y + q.y)
+    var inv_k = 1.0 / Float64(k)
+    cx *= inv_k; cy *= inv_k; cz *= inv_k
+
+    var nlen = sqrt(nx * nx + ny * ny + nz * nz)
+    if nlen < 1.0e-12:
+        # Fallback: first non-collinear triangle normal along loop
+        for i in range(1, k - 1):
+            var p0 = _vert_pos(mesh, loop[0])
+            var p1 = _vert_pos(mesh, loop[i])
+            var p2 = _vert_pos(mesh, loop[i + 1])
+            var cr = (p1 - p0).cross(p2 - p0)
+            var cl = Float64(cr.length())
+            if cl > 1.0e-12:
+                nx = Float64(cr.x); ny = Float64(cr.y); nz = Float64(cr.z)
+                nlen = cl
+                break
+        if nlen < 1.0e-12:
+            nx = 0.0; ny = 1.0; nz = 0.0; nlen = 1.0
+    nx /= nlen; ny /= nlen; nz /= nlen
+
+    # 2. Build right-handed orthonormal basis (U, V, N) in the best-fit plane
+    var rx = 1.0 if abs(nx) < 0.9 else 0.0
+    var ry = 0.0 if abs(nx) < 0.9 else 1.0
+    var rz = 0.0
+    # U = normalize(cross(ref, N))
+    var ux = ry * nz - rz * ny
+    var uy = rz * nx - rx * nz
+    var uz = rx * ny - ry * nx
+    var ulen = sqrt(ux * ux + uy * uy + uz * uz)
+    if ulen < 1.0e-12:
+        ux = 1.0; uy = 0.0; uz = 0.0; ulen = 1.0
+    ux /= ulen; uy /= ulen; uz /= ulen
+    # V = cross(N, U) so det([U, V, N]) == +1
+    var vx = ny * uz - nz * uy
+    var vy = nz * ux - nx * uz
+    var vz = nx * uy - ny * ux
+
+    var px = List[Float64](capacity=k)
+    var py = List[Float64](capacity=k)
+    for i in range(k):
+        var p = _vert_pos(mesh, loop[i])
+        var dx = Float64(p.x) - cx
+        var dy = Float64(p.y) - cy
+        var dz = Float64(p.z) - cz
+        px.append(dx * ux + dy * uy + dz * uz)
+        py.append(dx * vx + dy * vy + dz * vz)
+
+    # Ensure CCW 2D orientation (positive signed area) without changing loop vertex order
+    var area2 = Float64(0.0)
+    for i in range(k):
+        var j = (i + 1) % k
+        area2 += px[i] * py[j] - px[j] * py[i]
+    if area2 < 0.0:
+        for i in range(k):
+            py[i] = -py[i]
+
+    # 3. Quality-prioritized ear-clipping triangulation
+    var poly = List[Int](capacity=k)
+    for i in range(k):
+        poly.append(i)
+    var tris_added = 0
+    while len(poly) > 3:
+        var m = len(poly)
+        var best_ear = -1
+        var best_qual = Float64(-1.0)
+        for i in range(m):
+            var ia = poly[(i + m - 1) % m]
+            var ib = poly[i]
+            var ic = poly[(i + 1) % m]
+            var ax = px[ia]; var ay = py[ia]
+            var bx = px[ib]; var by = py[ib]
+            var cx2 = px[ic]; var cy2 = py[ic]
+            var cr = _mq_cross2d(ax, ay, bx, by, cx2, cy2)
+            if cr <= 1.0e-10:
+                continue  # reflex or collinear vertex — not a convex ear
+            var contains_other = False
+            for j in range(m):
+                var id = poly[j]
+                if id == ia or id == ib or id == ic:
+                    continue
+                if _mq_point_in_tri2d(px[id], py[id], ax, ay, bx, by, cx2, cy2):
+                    contains_other = True
+                    break
+            if contains_other:
+                continue
+            var e0 = (bx - ax) * (bx - ax) + (by - ay) * (by - ay)
+            var e1 = (cx2 - bx) * (cx2 - bx) + (cy2 - by) * (cy2 - by)
+            var e2 = (ax - cx2) * (ax - cx2) + (ay - cy2) * (ay - cy2)
+            var qual = cr / max(1.0e-18, e0 + e1 + e2)
+            if qual > best_qual:
+                best_qual = qual
+                best_ear = i
+        if best_ear < 0:
+            # Degenerate/collinear fallback: pick vertex with largest signed cross product
+            var max_cr = Float64(-1.0e30)
+            best_ear = 0
+            for i in range(m):
+                var ia = poly[(i + m - 1) % m]
+                var ib = poly[i]
+                var ic = poly[(i + 1) % m]
+                var cr = _mq_cross2d(px[ia], py[ia], px[ib], py[ib], px[ic], py[ic])
+                if cr > max_cr:
+                    max_cr = cr
+                    best_ear = i
+        var ea = poly[(best_ear + m - 1) % m]
+        var eb = poly[best_ear]
+        var ec = poly[(best_ear + 1) % m]
+        mesh.indices.append(loop[ea])
+        mesh.indices.append(loop[eb])
+        mesh.indices.append(loop[ec])
+        tris_added += 1
+        _ = poly.pop(best_ear)
+
+    mesh.indices.append(loop[poly[0]])
+    mesh.indices.append(loop[poly[1]])
+    mesh.indices.append(loop[poly[2]])
+    tris_added += 1
+    return tris_added
+
+
 def fill_boundary_holes(mut mesh: NativeMesh) -> Tuple[Int, Int]:
-    """Detects closed boundary edge loops and triangulates holes (fan/centroid cap).
+    """Detects closed boundary edge loops and triangulates holes using best-fit plane-projected
+    ear-clipping (handling concave boundary loops cleanly with zero extra vertices).
     Returns `(holes_filled, triangles_added)`."""
     var nt = len(mesh.indices) // 3
     var nv = len(mesh.positions) // 3
@@ -709,7 +871,6 @@ def fill_boundary_holes(mut mesh: NativeMesh) -> Tuple[Int, Int]:
         return (0, 0)
 
     var edge_count = Dict[UInt64, Int]()
-    var dir_edge_end = Dict[UInt64, Int]()
     var out_next = Dict[Int, List[Int]]()
 
     for t in range(nt):
@@ -734,22 +895,10 @@ def fill_boundary_holes(mut mesh: NativeMesh) -> Tuple[Int, Int]:
                     out_next[b].append(a)
                 except:
                     pass
-                dir_edge_end[(UInt64(b) << UInt64(32)) | UInt64(a)] = 1
 
     var used_edge = Dict[UInt64, Bool]()
     var holes_filled = 0
     var tris_added = 0
-    var orig_nv = nv
-    var has_n = len(mesh.normals) >= orig_nv * 3
-    var has_tang = len(mesh.tangents) >= orig_nv * 4
-    var has_uv = len(mesh.texcoords) >= orig_nv * 2
-    var has_uv1 = len(mesh.texcoords1) >= orig_nv * 2
-    var has_col = len(mesh.colors) >= orig_nv * 4
-    var has_ao = len(mesh.ao) >= orig_nv
-    var has_joints = len(mesh.joints) >= orig_nv * 4
-    var has_weights = len(mesh.weights) >= orig_nv * 4
-    var has_centers = len(mesh.centers) >= orig_nv * 3
-    var added_loops = List[List[Int]]()
 
     for t in range(nt):
         var vs = [mesh.indices[t * 3], mesh.indices[t * 3 + 1], mesh.indices[t * 3 + 2]]
@@ -789,132 +938,8 @@ def fill_boundary_holes(mut mesh: NativeMesh) -> Tuple[Int, Int]:
                 cur = nxt
             if cur == b and len(loop) >= 3:
                 holes_filled += 1
-                if len(loop) == 3:
-                    mesh.indices.append(loop[0])
-                    mesh.indices.append(loop[1])
-                    mesh.indices.append(loop[2])
-                    tris_added += 1
-                else:
-                    # Insert centroid vertex (interpolating all present vertex attributes) and fan-triangulate
-                    var lcnt = len(loop)
-                    var inv_l = Float32(1.0) / Float32(lcnt)
-                    var cen = Vec3(0.0, 0.0, 0.0)
-                    for li in range(lcnt):
-                        cen = cen + _vert_pos(mesh, loop[li])
-                    cen = cen * inv_l
-                    var c_idx = len(mesh.positions) // 3
-                    mesh.positions.append(cen.x)
-                    mesh.positions.append(cen.y)
-                    mesh.positions.append(cen.z)
-                    if has_n:
-                        var nsum = Vec3(0.0, 0.0, 0.0)
-                        for li in range(lcnt):
-                            var lv = loop[li]
-                            nsum = nsum + Vec3(mesh.normals[lv * 3], mesh.normals[lv * 3 + 1], mesh.normals[lv * 3 + 2])
-                        var nrm = nsum.normalized()
-                        if nrm.length_squared() < Float32(1.0e-6):
-                            nrm = Vec3(0.0, 1.0, 0.0)
-                        mesh.normals.append(nrm.x); mesh.normals.append(nrm.y); mesh.normals.append(nrm.z)
-                    if has_tang:
-                        var tsum = Vec3(0.0, 0.0, 0.0)
-                        var wsum = Float32(0.0)
-                        for li in range(lcnt):
-                            var lv = loop[li]
-                            tsum = tsum + Vec3(mesh.tangents[lv * 4], mesh.tangents[lv * 4 + 1], mesh.tangents[lv * 4 + 2])
-                            wsum += mesh.tangents[lv * 4 + 3]
-                        var tn = tsum.normalized()
-                        if tn.length_squared() < Float32(1.0e-6):
-                            tn = Vec3(1.0, 0.0, 0.0)
-                        mesh.tangents.append(tn.x); mesh.tangents.append(tn.y); mesh.tangents.append(tn.z)
-                        mesh.tangents.append(Float32(1.0) if wsum >= Float32(0.0) else Float32(-1.0))
-                    if has_uv:
-                        var u = Float32(0.0); var v_uv = Float32(0.0)
-                        for li in range(lcnt):
-                            var lv = loop[li]
-                            u += mesh.texcoords[lv * 2]; v_uv += mesh.texcoords[lv * 2 + 1]
-                        mesh.texcoords.append(u * inv_l); mesh.texcoords.append(v_uv * inv_l)
-                    if has_uv1:
-                        var u1 = Float32(0.0); var v1 = Float32(0.0)
-                        for li in range(lcnt):
-                            var lv = loop[li]
-                            u1 += mesh.texcoords1[lv * 2]; v1 += mesh.texcoords1[lv * 2 + 1]
-                        mesh.texcoords1.append(u1 * inv_l); mesh.texcoords1.append(v1 * inv_l)
-                    if has_col:
-                        var cr = 0; var cg = 0; var cb = 0; var ca = 0
-                        for li in range(lcnt):
-                            var lv = loop[li]
-                            cr += Int(mesh.colors[lv * 4]); cg += Int(mesh.colors[lv * 4 + 1])
-                            cb += Int(mesh.colors[lv * 4 + 2]); ca += Int(mesh.colors[lv * 4 + 3])
-                        mesh.colors.append(UInt8(cr // lcnt)); mesh.colors.append(UInt8(cg // lcnt))
-                        mesh.colors.append(UInt8(cb // lcnt)); mesh.colors.append(UInt8(ca // lcnt))
-                    if has_ao:
-                        var aos = 0
-                        for li in range(lcnt):
-                            aos += Int(mesh.ao[loop[li]])
-                        mesh.ao.append(UInt8(aos // lcnt))
-                    if has_joints:
-                        var lv0 = loop[0]
-                        for k in range(4):
-                            mesh.joints.append(mesh.joints[lv0 * 4 + k])
-                    if has_weights:
-                        var lv0 = loop[0]
-                        for k in range(4):
-                            mesh.weights.append(mesh.weights[lv0 * 4 + k])
-                    if has_centers:
-                        var csum = Vec3(0.0, 0.0, 0.0)
-                        for li in range(lcnt):
-                            var lv = loop[li]
-                            csum = csum + Vec3(mesh.centers[lv * 3], mesh.centers[lv * 3 + 1], mesh.centers[lv * 3 + 2])
-                        csum = csum * inv_l
-                        mesh.centers.append(csum.x); mesh.centers.append(csum.y); mesh.centers.append(csum.z)
-                    added_loops.append(loop.copy())
-                    for li in range(lcnt):
-                        var v0 = loop[li]
-                        var v1 = loop[(li + 1) % lcnt]
-                        mesh.indices.append(v0)
-                        mesh.indices.append(v1)
-                        mesh.indices.append(c_idx)
-                        tris_added += 1
+                tris_added += _ear_clip_boundary_loop(mesh, loop)
 
-    # Rebuild morph target deltas so every newly inserted centroid vertex has exact averaged morph displacements
-    if len(added_loops) > 0 and mesh.morph_count > 0:
-        var new_nv = len(mesh.positions) // 3
-        if len(mesh.morph_positions) >= mesh.morph_count * orig_nv * 3:
-            var new_mp = List[Float32](capacity=mesh.morph_count * new_nv * 3)
-            for mi in range(mesh.morph_count):
-                var base = mi * orig_nv * 3
-                for vi in range(orig_nv * 3):
-                    new_mp.append(mesh.morph_positions[base + vi])
-                for li in range(len(added_loops)):
-                    ref lp = added_loops[li]
-                    var inv_l = Float32(1.0) / Float32(max(1, len(lp)))
-                    var dx = Float32(0.0); var dy = Float32(0.0); var dz = Float32(0.0)
-                    for k in range(len(lp)):
-                        var lv = lp[k]
-                        if lv < orig_nv:
-                            dx += mesh.morph_positions[base + lv * 3]
-                            dy += mesh.morph_positions[base + lv * 3 + 1]
-                            dz += mesh.morph_positions[base + lv * 3 + 2]
-                    new_mp.append(dx * inv_l); new_mp.append(dy * inv_l); new_mp.append(dz * inv_l)
-            mesh.morph_positions = new_mp^
-        if len(mesh.morph_normals) >= mesh.morph_count * orig_nv * 3:
-            var new_mn = List[Float32](capacity=mesh.morph_count * new_nv * 3)
-            for mi in range(mesh.morph_count):
-                var base = mi * orig_nv * 3
-                for vi in range(orig_nv * 3):
-                    new_mn.append(mesh.morph_normals[base + vi])
-                for li in range(len(added_loops)):
-                    ref lp = added_loops[li]
-                    var inv_l = Float32(1.0) / Float32(max(1, len(lp)))
-                    var dx = Float32(0.0); var dy = Float32(0.0); var dz = Float32(0.0)
-                    for k in range(len(lp)):
-                        var lv = lp[k]
-                        if lv < orig_nv:
-                            dx += mesh.morph_normals[base + lv * 3]
-                            dy += mesh.morph_normals[base + lv * 3 + 1]
-                            dz += mesh.morph_normals[base + lv * 3 + 2]
-                    new_mn.append(dx * inv_l); new_mn.append(dy * inv_l); new_mn.append(dz * inv_l)
-            mesh.morph_normals = new_mn^
     return (holes_filled, tris_added)
 
 

@@ -15,8 +15,10 @@ from flint.assets.asset_ref import AssetRef
 from flint.assets.flmat import FlmatAsset
 from flint.assets.flpk_v3 import ASSET_KIND_TEXTURE
 from flint.assets.image import inflate_zlib
-from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin
-from flint.core.lz4 import lz4_compress, lz4_decompress
+from flint.assets.jpeg import decode_image_auto
+from flint.assets.ktx2 import KTX2_TARGET_BC7, decode_ktx2_gpu, is_ktx2_magic
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin, NativeTexture
+from flint.core.lz4 import address_of, lz4_compress, lz4_decompress, lz4_decompress_into
 from flint.core.math import Quat, Vec3
 
 
@@ -67,6 +69,7 @@ struct UsdScene(Copyable, Movable):
     var materials: List[FlmatAsset]
     var cameras: List[UsdCamera]
     var skeletons: List[UsdSkeletonData]
+    var embedded_texture_paths: List[String]
 
     def __init__(out self):
         self.valid = False
@@ -77,6 +80,7 @@ struct UsdScene(Copyable, Movable):
         self.materials = List[FlmatAsset]()
         self.cameras = List[UsdCamera]()
         self.skeletons = List[UsdSkeletonData]()
+        self.embedded_texture_paths = List[String]()
 
 
 # ---------------------------------------------------------------------------
@@ -680,46 +684,152 @@ def import_usda(text: String) -> UsdScene:
 # 2. OpenUSD Crate Binary (`.usdc`, `PXR-USDC`) & `.usdz` Archive Codec
 # ---------------------------------------------------------------------------
 
-# Pixar Crate ValueRep type IDs & bitflags (OpenUSD Crate v0.8.0 layout)
+# Pixar Crate v0.8.0 ValueRep type IDs & bitflags (`pxr/usd/sdf/crateDataTypes.h`)
 comptime _CRATE_TYPE_BOOL: UInt64 = 1
+comptime _CRATE_TYPE_UCHAR: UInt64 = 2
 comptime _CRATE_TYPE_INT: UInt64 = 3
-comptime _CRATE_TYPE_FLOAT: UInt64 = 7
-comptime _CRATE_TYPE_DOUBLE: UInt64 = 8
-comptime _CRATE_TYPE_STRING: UInt64 = 9
-comptime _CRATE_TYPE_TOKEN: UInt64 = 10
-comptime _CRATE_TYPE_VEC2F: UInt64 = 17
-comptime _CRATE_TYPE_VEC3F: UInt64 = 20
-comptime _CRATE_TYPE_MATRIX4D: UInt64 = 24
-comptime _CRATE_TYPE_ASSET_PATH: UInt64 = 38
+comptime _CRATE_TYPE_UINT: UInt64 = 4
+comptime _CRATE_TYPE_INT64: UInt64 = 5
+comptime _CRATE_TYPE_UINT64: UInt64 = 6
+comptime _CRATE_TYPE_HALF: UInt64 = 7
+comptime _CRATE_TYPE_FLOAT: UInt64 = 8
+comptime _CRATE_TYPE_DOUBLE: UInt64 = 9
+comptime _CRATE_TYPE_STRING: UInt64 = 10
+comptime _CRATE_TYPE_TOKEN: UInt64 = 11
+comptime _CRATE_TYPE_ASSET_PATH: UInt64 = 12
+comptime _CRATE_TYPE_MATRIX2D: UInt64 = 13
+comptime _CRATE_TYPE_MATRIX3D: UInt64 = 14
+comptime _CRATE_TYPE_MATRIX4D: UInt64 = 15
+comptime _CRATE_TYPE_QUATD: UInt64 = 16
+comptime _CRATE_TYPE_QUATF: UInt64 = 17
+comptime _CRATE_TYPE_QUATH: UInt64 = 18
+comptime _CRATE_TYPE_VEC2D: UInt64 = 19
+comptime _CRATE_TYPE_VEC2F: UInt64 = 20
+comptime _CRATE_TYPE_VEC2H: UInt64 = 21
+comptime _CRATE_TYPE_VEC2I: UInt64 = 22
+comptime _CRATE_TYPE_VEC3D: UInt64 = 23
+comptime _CRATE_TYPE_VEC3F: UInt64 = 24
+comptime _CRATE_TYPE_VEC3H: UInt64 = 25
+comptime _CRATE_TYPE_VEC3I: UInt64 = 26
+comptime _CRATE_TYPE_VEC4D: UInt64 = 27
+comptime _CRATE_TYPE_VEC4F: UInt64 = 28
+comptime _CRATE_TYPE_VEC4H: UInt64 = 29
+comptime _CRATE_TYPE_VEC4I: UInt64 = 30
 
 comptime _CRATE_FLAG_COMPRESSED: UInt64 = UInt64(1) << UInt64(61)
 comptime _CRATE_FLAG_INLINED: UInt64 = UInt64(1) << UInt64(62)
 comptime _CRATE_FLAG_ARRAY: UInt64 = UInt64(1) << UInt64(63)
+comptime _CRATE_TYPE_SHIFT: UInt64 = 48
+comptime _CRATE_TYPE_MASK: UInt64 = UInt64(0xFF)
 comptime _CRATE_PAYLOAD_MASK: UInt64 = (UInt64(1) << UInt64(48)) - UInt64(1)
 
-comptime _CRATE_SPEC_ATTRIBUTE: UInt32 = 2
-comptime _CRATE_SPEC_RELATIONSHIP: UInt32 = 4
-comptime _CRATE_SPEC_PRIM: UInt32 = 5
-comptime _CRATE_SPEC_PSEUDOROOT: UInt32 = 6
+# Pixar SdfSpecType enum values (`pxr/usd/sdf/types.h`)
+comptime _CRATE_SPEC_ATTRIBUTE: UInt32 = 1
+comptime _CRATE_SPEC_PRIM: UInt32 = 6
+comptime _CRATE_SPEC_PSEUDOROOT: UInt32 = 7
+comptime _CRATE_SPEC_RELATIONSHIP: UInt32 = 8
 comptime _CRATE_FIELDSET_END: UInt32 = 0xFFFFFFFF
 
+# Legacy pre-v10 spec type values retained for backward-compatible reading
+comptime _CRATE_LEGACY_SPEC_ATTRIBUTE: UInt32 = 2
+comptime _CRATE_LEGACY_SPEC_RELATIONSHIP: UInt32 = 4
+comptime _CRATE_LEGACY_SPEC_PRIM: UInt32 = 5
+comptime _CRATE_LEGACY_SPEC_PSEUDOROOT: UInt32 = 6
+
 
 # ---------------------------------------------------------------------------
-# OpenUSD Crate v0.8.0 Integer Compression (Delta + Common + 2-bit Code + LZ4)
+# Pixar TfFastCompression LZ4 Chunk Framing + Crate v0.8.0 Integer Coding
 # ---------------------------------------------------------------------------
 
+comptime _TF_FAST_CHUNK_MAX: Int = 127 * 1024 * 1024
 
-def _crate_int_compress_u32(vals: List[UInt32]) -> Tuple[List[UInt8], Int]:
-    """Encode `UInt32` array with OpenUSD Crate v0.8.0 integer coding + LZ4.
 
-    Returns `(payload_bytes, uncompressed_int_coded_len)`.
-    Layout of int-coded buffer before LZ4:
-      `[Int32 common_delta][ceil(N/4) code bytes (2 bits/elem)][variable delta bytes]`
-    where 2-bit codewords are: `0=common_delta (0B)`, `1=Int8 (1B)`, `2=Int16 (2B)`, `3=Int32 (4B)`.
-    """
+def tf_fast_compress(raw: List[UInt8]) -> List[UInt8]:
+    """Pixar `TfFastCompression::CompressToBuffer` LZ4 framing:
+      - Single chunk (`<= 127 MiB`): `[u8(0)][raw LZ4 block]`
+      - Multi-chunk (`> 127 MiB`): `[u8(n_chunks)][[i32_le(comp_len)][lz4_chunk]]...`"""
+    var n = len(raw)
+    if n <= 0:
+        return List[UInt8]()
+    if n <= _TF_FAST_CHUNK_MAX:
+        var lz = lz4_compress(raw)
+        var out = List[UInt8](capacity=1 + len(lz))
+        out.append(UInt8(0))
+        for i in range(len(lz)):
+            out.append(lz[i])
+        return out^
+    var n_chunks = (n + _TF_FAST_CHUNK_MAX - 1) // _TF_FAST_CHUNK_MAX
+    var out = List[UInt8](capacity=n + 64)
+    out.append(UInt8(n_chunks))
+    var off = 0
+    while off < n:
+        var sz = min(_TF_FAST_CHUNK_MAX, n - off)
+        var slice = List[UInt8](capacity=sz)
+        for k in range(sz):
+            slice.append(raw[off + k])
+        var lz = lz4_compress(slice)
+        _w_i32(out, Int32(len(lz)))
+        for k in range(len(lz)):
+            out.append(lz[k])
+        off += sz
+    return out^
+
+
+def tf_fast_decompress(comp: List[UInt8], max_out_size: Int) -> Tuple[Bool, List[UInt8]]:
+    """Pixar `TfFastCompression::DecompressFromBuffer` decoder supporting both single-chunk (`0`)
+    and multi-chunk (`1..127`) LZ4 streams."""
+    var n = len(comp)
+    if n < 2 or max_out_size <= 0 or max_out_size > (256 << 20):
+        return (False, List[UInt8]())
+    var num_chunks = Int(comp[0])
+    if num_chunks == 0:
+        var out = List[UInt8](capacity=max_out_size + 1)
+        out.resize(unsafe_uninit_length=max_out_size)
+        var used = lz4_decompress_into(
+            address_of(comp) + 1, n - 1, address_of(out), max_out_size
+        )
+        _ = len(comp)
+        if used < 0 or used > max_out_size:
+            return (False, List[UInt8]())
+        out.resize(unsafe_uninit_length=used)
+        return (True, out^)
+    if num_chunks > 127:
+        return (False, List[UInt8]())
+    var out = List[UInt8](capacity=min(max_out_size, 65536))
+    var cur = 1
+    for _ in range(num_chunks):
+        if cur + 4 > n:
+            return (False, List[UInt8]())
+        var csz = Int(_r_i32(comp, cur))
+        cur += 4
+        if csz <= 0 or cur + csz > n:
+            return (False, List[UInt8]())
+        var rem = max_out_size - len(out)
+        if rem <= 0:
+            return (False, List[UInt8]())
+        var chunk_cap = min(rem, _TF_FAST_CHUNK_MAX)
+        var chunk_buf = List[UInt8](capacity=chunk_cap + 1)
+        chunk_buf.resize(unsafe_uninit_length=chunk_cap)
+        var used = lz4_decompress_into(
+            address_of(comp) + cur, csz, address_of(chunk_buf), chunk_cap
+        )
+        _ = len(comp)
+        if used < 0 or used > chunk_cap:
+            return (False, List[UInt8]())
+        for k in range(used):
+            out.append(chunk_buf[k])
+        cur += csz
+    if cur != n:
+        return (False, List[UInt8]())
+    return (True, out^)
+
+
+def _crate_int_encode_raw_u32(vals: List[UInt32]) -> List[UInt8]:
+    """Encode `UInt32` array into Pixar `Usd_IntegerCompression` raw delta + 2-bit code buffer:
+      `[Int32 common_delta][ceil(N/4) code bytes (2 bits/elem)][variable delta bytes]`."""
     var n = len(vals)
     if n == 0:
-        return (List[UInt8](), 0)
+        return List[UInt8]()
     var deltas = List[Int32](capacity=n)
     var freq = Dict[Int32, Int]()
     var prev = UInt32(0)
@@ -758,27 +868,91 @@ def _crate_int_compress_u32(vals: List[UInt32]) -> Tuple[List[UInt8], Int]:
             code = UInt8(3)
             _w_i32(raw, d)
         raw[4 + (i >> 2)] |= code << UInt8((i & 3) * 2)
+    return raw^
 
-    var raw_len = len(raw)
-    if raw_len >= 16:
-        var lz = lz4_compress(raw)
-        if len(lz) > 0 and len(lz) < raw_len:
-            return (lz^, raw_len)
-    return (raw^, raw_len)
+
+def _crate_int_decode_raw_u32(raw: List[UInt8], count: Int) -> Tuple[Bool, List[UInt32]]:
+    var code_bytes = (count + 3) // 4
+    if len(raw) < 4 + code_bytes:
+        return (False, List[UInt32]())
+    var common_delta = _r_i32(raw, 0)
+    var vcur = 4 + code_bytes
+    var out = List[UInt32](capacity=count)
+    var acc = UInt32(0)
+    for i in range(count):
+        var code = (Int(raw[4 + (i >> 2)]) >> ((i & 3) * 2)) & 3
+        var d = common_delta
+        if code == 1:
+            if vcur + 1 > len(raw):
+                return (False, List[UInt32]())
+            var b0 = Int(raw[vcur])
+            vcur += 1
+            d = Int32(b0 - 256 if b0 >= 128 else b0)
+        elif code == 2:
+            if vcur + 2 > len(raw):
+                return (False, List[UInt32]())
+            var u16 = Int(raw[vcur]) | (Int(raw[vcur + 1]) << 8)
+            vcur += 2
+            d = Int32(u16 - 65536 if u16 >= 32768 else u16)
+        elif code == 3:
+            if vcur + 4 > len(raw):
+                return (False, List[UInt32]())
+            d = _r_i32(raw, vcur)
+            vcur += 4
+        acc = acc + bitcast[DType.uint32](d)
+        out.append(acc)
+    if vcur != len(raw):
+        return (False, List[UInt32]())
+    return (True, out^)
 
 
 def _crate_write_compressed_u32(mut dst: List[UInt8], vals: List[UInt32]):
-    var enc = _crate_int_compress_u32(vals)
-    _w_u64(dst, UInt64(enc[1]))
-    _w_u64(dst, UInt64(len(enc[0])))
-    for i in range(len(enc[0])):
-        dst.append(enc[0][i])
+    """Writes Pixar Crate v0.8.0 compressed integer stream: `[u64 comp_len][TfFastCompression(int_coded)]`."""
+    if len(vals) == 0:
+        _w_u64(dst, UInt64(0))
+        return
+    var raw = _crate_int_encode_raw_u32(vals)
+    var tf = tf_fast_compress(raw)
+    _w_u64(dst, UInt64(len(tf)))
+    for i in range(len(tf)):
+        dst.append(tf[i])
+
+
+def _crate_read_compressed_u32_v08(
+    data: List[UInt8], cur: Int, end: Int, count: Int
+) -> Tuple[Bool, List[UInt32], Int]:
+    """Decode Pixar Crate v0.8.0 `[u64 comp_len][TfFastCompression(int_coded)]` stream."""
+    if count < 0 or cur < 88 or cur + 8 > end or end > len(data):
+        return (False, List[UInt32](), cur)
+    var comp_len = Int(_r_u64(data, cur))
+    var p = cur + 8
+    if count == 0:
+        if comp_len == 0:
+            return (True, List[UInt32](), p)
+        return (False, List[UInt32](), cur)
+    if comp_len <= 1 or p + comp_len > end or count > (32 << 20):
+        return (False, List[UInt32](), cur)
+    var cbuf = List[UInt8](capacity=comp_len)
+    for i in range(comp_len):
+        cbuf.append(data[p + i])
+    var max_raw = 4 + (count + 3) // 4 + count * 4
+    var dec = tf_fast_decompress(cbuf, max_raw)
+    if not dec[0]:
+        return (False, List[UInt32](), cur)
+    var vals = _crate_int_decode_raw_u32(dec[1], count)
+    if not vals[0]:
+        return (False, List[UInt32](), cur)
+    return (True, vals[1].copy(), p + comp_len)
 
 
 def _crate_read_compressed_u32(
     data: List[UInt8], cur: Int, end: Int, count: Int
 ) -> Tuple[Bool, List[UInt32], Int]:
-    """Decode a Crate v0.8.0 compressed `UInt32` stream; returns `(ok, values, next_cur)`."""
+    """Decode a Crate v0.8.0 compressed `UInt32` stream (Pixar `TfFastCompression` primary,
+    with legacy 2-u64 `[raw_len][comp_len]` fallback); returns `(ok, values, next_cur)`."""
+    var v08 = _crate_read_compressed_u32_v08(data, cur, end, count)
+    if v08[0]:
+        return v08^
     if count < 0 or cur < 88 or cur + 16 > end or end > len(data):
         return (False, List[UInt32](), cur)
     var raw_len = Int(_r_u64(data, cur))
@@ -802,68 +976,59 @@ def _crate_read_compressed_u32(
         raw = lz4_decompress(cbuf, raw_len)
         if len(raw) != raw_len:
             return (False, List[UInt32](), cur)
-    var code_bytes = (count + 3) // 4
-    if len(raw) < 4 + code_bytes:
+    var vals = _crate_int_decode_raw_u32(raw, count)
+    if not vals[0]:
         return (False, List[UInt32](), cur)
-    var common_delta = _r_i32(raw, 0)
-    var vcur = 4 + code_bytes
-    var out = List[UInt32](capacity=count)
-    var acc = UInt32(0)
-    for i in range(count):
-        var code = (Int(raw[4 + (i >> 2)]) >> ((i & 3) * 2)) & 3
-        var d = common_delta
-        if code == 1:
-            if vcur + 1 > len(raw):
-                return (False, List[UInt32](), cur)
-            var b0 = Int(raw[vcur])
-            vcur += 1
-            d = Int32(b0 - 256 if b0 >= 128 else b0)
-        elif code == 2:
-            if vcur + 2 > len(raw):
-                return (False, List[UInt32](), cur)
-            var u16 = Int(raw[vcur]) | (Int(raw[vcur + 1]) << 8)
-            vcur += 2
-            d = Int32(u16 - 65536 if u16 >= 32768 else u16)
-        elif code == 3:
-            if vcur + 4 > len(raw):
-                return (False, List[UInt32](), cur)
-            d = _r_i32(raw, vcur)
-            vcur += 4
-        acc = acc + bitcast[DType.uint32](d)
-        out.append(acc)
-    if vcur != len(raw):
-        return (False, List[UInt32](), cur)
-    return (True, out^, p + comp_len)
+    return (True, vals[1].copy(), p + comp_len)
 
 
 def _crate_write_lz4_u64s(mut dst: List[UInt8], vals: List[UInt64]):
+    """Writes Pixar Crate v0.8.0 `TfFastCompression`-framed `ValueRep` `UInt64` array."""
+    if len(vals) == 0:
+        _w_u64(dst, UInt64(0))
+        return
     var raw = List[UInt8](capacity=len(vals) * 8)
     for i in range(len(vals)):
         _w_u64(raw, vals[i])
-    var raw_len = len(raw)
-    if raw_len >= 16:
-        var lz = lz4_compress(raw)
-        if len(lz) > 0 and len(lz) < raw_len:
-            _w_u64(dst, UInt64(raw_len))
-            _w_u64(dst, UInt64(len(lz)))
-            for i in range(len(lz)):
-                dst.append(lz[i])
-            return
-    _w_u64(dst, UInt64(raw_len))
-    _w_u64(dst, UInt64(raw_len))
-    for i in range(raw_len):
-        dst.append(raw[i])
+    var tf = tf_fast_compress(raw)
+    _w_u64(dst, UInt64(len(tf)))
+    for i in range(len(tf)):
+        dst.append(tf[i])
 
 
 def _crate_read_lz4_u64s(
     data: List[UInt8], cur: Int, end: Int, count: Int
 ) -> Tuple[Bool, List[UInt64], Int]:
-    if count < 0 or cur < 88 or cur + 16 > end or end > len(data):
+    """Reads Crate v0.8.0 `TfFastCompression`-framed `UInt64` array (with legacy 2-u64 fallback)."""
+    if count < 0 or cur < 88 or cur + 8 > end or end > len(data):
+        return (False, List[UInt64](), cur)
+    if count == 0:
+        if _r_u64(data, cur) == UInt64(0):
+            return (True, List[UInt64](), cur + 8)
+        return (False, List[UInt64](), cur)
+    var expected = count * 8
+    if expected <= 0 or expected > (128 << 20):
+        return (False, List[UInt64](), cur)
+    # Try Pixar v0.8.0 `[u64 comp_len][TfFastCompression payload]` first
+    var comp_len_v08 = Int(_r_u64(data, cur))
+    var p08 = cur + 8
+    if comp_len_v08 > 1 and p08 + comp_len_v08 <= end:
+        var cbuf = List[UInt8](capacity=comp_len_v08)
+        for i in range(comp_len_v08):
+            cbuf.append(data[p08 + i])
+        var dec = tf_fast_decompress(cbuf, expected)
+        if dec[0] and len(dec[1]) == expected:
+            var out = List[UInt64](capacity=count)
+            for i in range(count):
+                out.append(_r_u64(dec[1], i * 8))
+            return (True, out^, p08 + comp_len_v08)
+    # Legacy `[u64 raw_len][u64 comp_len][raw/lz4]` fallback
+    if cur + 16 > end:
         return (False, List[UInt64](), cur)
     var raw_len = Int(_r_u64(data, cur))
     var comp_len = Int(_r_u64(data, cur + 8))
     var p = cur + 16
-    if raw_len != count * 8 or comp_len < 0 or comp_len > raw_len or p + comp_len > end:
+    if raw_len != expected or comp_len < 0 or comp_len > raw_len or p + comp_len > end:
         return (False, List[UInt64](), cur)
     var raw: List[UInt8]
     if comp_len == raw_len:
@@ -929,6 +1094,10 @@ struct _CrateWriter(Movable):
             self.data.append(UInt8(0))
         self.tokens = List[String]()
         self.tok_map = Dict[String, UInt32]()
+        # Reserve token 0 as empty string ("") per Pixar Crate PATHS convention so
+        # non-root prims have positive elementTokenIndex and properties have negative index.
+        self.tokens.append(String())
+        self.tok_map[String()] = UInt32(0)
         self.strings = List[UInt32]()
         self.field_names = List[UInt32]()
         self.field_reps = List[UInt64]()
@@ -974,16 +1143,16 @@ struct _CrateWriter(Movable):
         self.specs.append(_CrateSpecRec(path_idx, fieldset_idx, spec_type))
 
     def write_array_block(mut self, count: Int, raw: List[UInt8], type_id: UInt64) -> UInt64:
+        """Writes an out-of-line Crate v0.8.0 array block (`[u64 count][u64 comp_len][TfFastCompression]`)."""
         var off = len(self.data)
         _w_u64(self.data, UInt64(count))
         var compressed = False
         if len(raw) >= 64:
-            var lz = lz4_compress(raw)
-            if len(lz) > 0 and len(lz) < len(raw):
-                _w_u64(self.data, UInt64(len(raw)))
-                _w_u64(self.data, UInt64(len(lz)))
-                for i in range(len(lz)):
-                    self.data.append(lz[i])
+            var tf = tf_fast_compress(raw)
+            if len(tf) > 0 and len(tf) < len(raw):
+                _w_u64(self.data, UInt64(len(tf)))
+                for i in range(len(tf)):
+                    self.data.append(tf[i])
                 compressed = True
         if not compressed:
             for i in range(len(raw)):
@@ -1009,7 +1178,7 @@ struct _CrateWriter(Movable):
         var sec_starts = List[Int]()
         var sec_sizes = List[Int]()
 
-        # 1. TOKENS section (LZ4-compressed null-terminated UTF-8 token buffer)
+        # 1. TOKENS section (`TfFastCompression`-framed null-terminated UTF-8 token buffer)
         var tok_raw = List[UInt8]()
         for i in range(len(self.tokens)):
             var b = self.tokens[i].as_bytes()
@@ -1019,15 +1188,10 @@ struct _CrateWriter(Movable):
         var tok_start = len(self.data)
         _w_u64(self.data, UInt64(len(self.tokens)))
         _w_u64(self.data, UInt64(len(tok_raw)))
-        var tok_lz = lz4_compress(tok_raw) if len(tok_raw) >= 32 else List[UInt8]()
-        if len(tok_lz) > 0 and len(tok_lz) < len(tok_raw):
-            _w_u64(self.data, UInt64(len(tok_lz)))
-            for i in range(len(tok_lz)):
-                self.data.append(tok_lz[i])
-        else:
-            _w_u64(self.data, UInt64(len(tok_raw)))
-            for i in range(len(tok_raw)):
-                self.data.append(tok_raw[i])
+        var tok_tf = tf_fast_compress(tok_raw)
+        _w_u64(self.data, UInt64(len(tok_tf)))
+        for i in range(len(tok_tf)):
+            self.data.append(tok_tf[i])
         sec_names.append("TOKENS"); sec_starts.append(tok_start); sec_sizes.append(len(self.data) - tok_start)
 
         # 2. STRINGS section
@@ -1037,7 +1201,7 @@ struct _CrateWriter(Movable):
             _w_u32(self.data, self.strings[i])
         sec_names.append("STRINGS"); sec_starts.append(str_start); sec_sizes.append(len(self.data) - str_start)
 
-        # 3. FIELDS section (OpenUSD Crate v0.8.0 compressed integer token indices + LZ4 ValueReps)
+        # 3. FIELDS section (OpenUSD Crate v0.8.0 compressed integer token indices + TfFastCompression ValueReps)
         var fld_start = len(self.data)
         _w_u64(self.data, UInt64(len(self.field_names)))
         _crate_write_compressed_u32(self.data, self.field_names)
@@ -1050,22 +1214,83 @@ struct _CrateWriter(Movable):
         _crate_write_compressed_u32(self.data, self.fieldsets)
         sec_names.append("FIELDSETS"); sec_starts.append(fs_start); sec_sizes.append(len(self.data) - fs_start)
 
-        # 5. PATHS section (OpenUSD Crate v0.8.0 compressed integer path/parent/signed-element streams)
+        # 5. PATHS section (Pixar Crate v0.8.0 DFS `jumps` tree: num_paths, num_encoded, pathIndexes, elementTokenIndexes, jumps)
         var p_start = len(self.data)
         var n_paths = len(self.paths)
-        var p_ids = List[UInt32](capacity=n_paths)
-        var p_pars = List[UInt32](capacity=n_paths)
-        var p_elems = List[UInt32](capacity=n_paths)
+        var children = List[List[Int]](capacity=n_paths)
+        for _ in range(n_paths):
+            children.append(List[Int]())
+        var roots = List[Int]()
         for i in range(n_paths):
-            ref pr = self.paths[i]
+            var par = Int(self.paths[i].parent_idx)
+            if par >= 0 and par < n_paths and par != i:
+                children[par].append(i)
+            else:
+                roots.append(i)
+
+        # Iterative DFS pre-order emission computing exact Pixar `jumps` values:
+        #   jump > 0 : has both child (at i+1) and right sibling (at i+jump)
+        #   jump == 0: has only child (at i+1), no right sibling
+        #   jump == -1: has only right sibling (at i+1), no child
+        #   jump == -2: leaf with no right sibling
+        var p_ids = List[UInt32](capacity=n_paths)
+        var p_elems = List[UInt32](capacity=n_paths)
+        var p_jumps = List[UInt32](capacity=n_paths)
+        # Compute subtree sizes iteratively (reverse topological order)
+        var order = List[Int](capacity=n_paths)
+        var dfs_stk = List[Int]()
+        for ri in range(len(roots) - 1, -1, -1):
+            dfs_stk.append(roots[ri])
+        var has_sib = List[Bool](length=n_paths, fill=False)
+        for ri in range(len(roots) - 1):
+            has_sib[roots[ri]] = True
+        for i in range(n_paths):
+            var nc = len(children[i])
+            for ci in range(nc - 1):
+                has_sib[children[i][ci]] = True
+        while len(dfs_stk) > 0:
+            var u = dfs_stk.pop()
+            order.append(u)
+            var nc = len(children[u])
+            for ci in range(nc - 1, -1, -1):
+                dfs_stk.append(children[u][ci])
+        var sub_sz = List[Int](length=n_paths, fill=1)
+        for oi in range(len(order) - 1, -1, -1):
+            var u = order[oi]
+            var s = 1
+            for ci in range(len(children[u])):
+                s += sub_sz[children[u][ci]]
+            sub_sz[u] = s
+        for oi in range(len(order)):
+            var u = order[oi]
+            ref pr = self.paths[u]
             p_ids.append(pr.path_idx)
-            p_pars.append(bitcast[DType.uint32](pr.parent_idx))
-            var signed_tok = Int32(Int(pr.elem_tok) + 1) if pr.is_prim != 0 else Int32(-(Int(pr.elem_tok) + 1))
+            var signed_tok: Int32
+            if pr.parent_idx < 0 and pr.elem_tok == UInt32(0):
+                signed_tok = Int32(0)
+            elif pr.is_prim != 0:
+                signed_tok = Int32(pr.elem_tok)
+            else:
+                signed_tok = -Int32(pr.elem_tok)
             p_elems.append(bitcast[DType.uint32](signed_tok))
+            var hc = len(children[u]) > 0
+            var hs = has_sib[u]
+            var jmp: Int32
+            if hc and hs:
+                jmp = Int32(sub_sz[u])
+            elif hc and not hs:
+                jmp = Int32(0)
+            elif not hc and hs:
+                jmp = Int32(-1)
+            else:
+                jmp = Int32(-2)
+            p_jumps.append(bitcast[DType.uint32](jmp))
+        var n_encoded = len(order)
         _w_u64(self.data, UInt64(n_paths))
+        _w_u64(self.data, UInt64(n_encoded))
         _crate_write_compressed_u32(self.data, p_ids)
-        _crate_write_compressed_u32(self.data, p_pars)
         _crate_write_compressed_u32(self.data, p_elems)
+        _crate_write_compressed_u32(self.data, p_jumps)
         sec_names.append("PATHS"); sec_starts.append(p_start); sec_sizes.append(len(self.data) - p_start)
 
         # 6. SPECS section (OpenUSD Crate v0.8.0 compressed integer path/fieldset/specType streams)
@@ -1106,7 +1331,8 @@ struct _CrateWriter(Movable):
 
 
 def _crate_read_section_payload(data: List[UInt8], rep: UInt64, elem_bytes: Int) -> Tuple[Bool, Int, List[UInt8]]:
-    """Reads an out-of-line Crate array block (decompressed via LZ4 when `_CRATE_FLAG_COMPRESSED` is set)."""
+    """Reads an out-of-line Crate v0.8.0 array block (`TfFastCompression` when `_CRATE_FLAG_COMPRESSED`
+    is set, with legacy `[raw_len][comp_len][raw_lz4]` fallback)."""
     var off = Int(rep & _CRATE_PAYLOAD_MASK)
     if off < 88 or off + 8 > len(data):
         return (False, 0, List[UInt8]())
@@ -1116,6 +1342,20 @@ def _crate_read_section_payload(data: List[UInt8], rep: UInt64, elem_bytes: Int)
     if count < 0 or expected < 0 or expected > (256 << 20):
         return (False, 0, List[UInt8]())
     if (rep & _CRATE_FLAG_COMPRESSED) != 0:
+        if expected == 0:
+            return (True, 0, List[UInt8]())
+        # Try Pixar Crate v0.8.0 `[u64 comp_len][TfFastCompression payload]` first
+        if cur + 8 <= len(data):
+            var comp_len_v08 = Int(_r_u64(data, cur))
+            var p08 = cur + 8
+            if comp_len_v08 > 1 and p08 + comp_len_v08 <= len(data):
+                var cbuf = List[UInt8](capacity=comp_len_v08)
+                for i in range(comp_len_v08):
+                    cbuf.append(data[p08 + i])
+                var dec = tf_fast_decompress(cbuf, expected)
+                if dec[0] and len(dec[1]) >= expected:
+                    return (True, count, dec[1].copy())
+        # Legacy `[u64 raw_len][u64 comp_len][raw_lz4]` fallback
         if cur + 16 > len(data):
             return (False, 0, List[UInt8]())
         var raw_len = Int(_r_u64(data, cur))
@@ -1145,9 +1385,9 @@ def export_usdc(
     skeletons: List[UsdSkeletonData] = List[UsdSkeletonData](),
 ) -> List[UInt8]:
     """Export to real binary Pixar Crate `.usdc` (`PXR-USDC` v0.8.0) with 6 binary Crate tables:
-    `TOKENS` (LZ4), `STRINGS`, `FIELDS`, `FIELDSETS`, `PATHS`, and `SPECS`."""
+    `TOKENS` (`TfFastCompression`), `STRINGS`, `FIELDS`, `FIELDSETS`, `PATHS` (`jumps` tree), and `SPECS`."""
     var cw = _CrateWriter()
-    var root_p = cw.add_path(-1, "/", True)
+    var root_p = cw.add_path(-1, "", True)
     var root_fids = List[UInt32]()
     root_fids.append(cw.add_field("upAxis", cw.write_token_inline("Y")))
     root_fids.append(cw.add_field("metersPerUnit", cw.write_f32_inline(Float32(1.0))))
@@ -1338,24 +1578,34 @@ def _crate_decode_tables(
     var scene = UsdScene()
     if tok_s < 88 or tok_n < 24 or tok_s + tok_n > len(data):
         return scene^
-    # 1. Decode TOKENS (LZ4-decompressed or raw)
+    # 1. Decode TOKENS (`TfFastCompression` primary, with legacy raw/LZ4 fallback)
     var n_toks = Int(_r_u64(data, tok_s))
     var tok_uncomp = Int(_r_u64(data, tok_s + 8))
     var tok_comp = Int(_r_u64(data, tok_s + 16))
-    if n_toks < 0 or tok_uncomp < 0 or tok_comp < 0 or tok_s + 24 + tok_comp > len(data):
+    if n_toks < 0 or tok_uncomp < 0 or tok_comp < 0 or tok_uncomp > (128 << 20) or tok_s + 24 + tok_comp > len(data):
         return scene^
-    var tok_bytes: List[UInt8]
-    if tok_comp == tok_uncomp:
-        tok_bytes = List[UInt8](capacity=tok_uncomp)
-        for i in range(tok_uncomp):
-            tok_bytes.append(data[tok_s + 24 + i])
-    else:
-        var cbuf = List[UInt8](capacity=tok_comp)
+    var tok_bytes = List[UInt8]()
+    var tok_decoded = False
+    if tok_comp > 1 and tok_uncomp > 0:
+        var tf_buf = List[UInt8](capacity=tok_comp)
         for i in range(tok_comp):
-            cbuf.append(data[tok_s + 24 + i])
-        tok_bytes = lz4_decompress(cbuf, tok_uncomp)
-        if len(tok_bytes) != tok_uncomp:
-            return scene^
+            tf_buf.append(data[tok_s + 24 + i])
+        var tf_dec = tf_fast_decompress(tf_buf, tok_uncomp)
+        if tf_dec[0] and len(tf_dec[1]) == tok_uncomp:
+            tok_bytes = tf_dec[1].copy()
+            tok_decoded = True
+    if not tok_decoded:
+        if tok_comp == tok_uncomp:
+            tok_bytes = List[UInt8](capacity=tok_uncomp)
+            for i in range(tok_uncomp):
+                tok_bytes.append(data[tok_s + 24 + i])
+        else:
+            var cbuf = List[UInt8](capacity=tok_comp)
+            for i in range(tok_comp):
+                cbuf.append(data[tok_s + 24 + i])
+            tok_bytes = lz4_decompress(cbuf, tok_uncomp)
+            if len(tok_bytes) != tok_uncomp:
+                return scene^
     var tokens = List[String](capacity=n_toks)
     var tc = 0
     for _ in range(n_toks):
@@ -1415,34 +1665,91 @@ def _crate_decode_tables(
         for i in range(n_fs):
             fsets.append(_r_u32(data, fs_s + 8 + i * 4))
 
-    # 4. Decode PATHS (Crate v0.8.0 compressed integer streams, with legacy raw fallback)
+    # 4. Decode PATHS (Pixar Crate v0.8.0 `jumps` tree primary, with legacy parent-array & raw fallback)
     if path_s < 88 or path_n < 8 or path_s + path_n > len(data):
         return scene^
     var n_paths = Int(_r_u64(data, path_s))
-    if n_paths < 0:
+    if n_paths < 0 or n_paths > (4 << 20):
         return scene^
     var paths = List[_CratePathRec](capacity=n_paths)
     var path_end = path_s + path_n
-    var p_ids_dec = _crate_read_compressed_u32(data, path_s + 8, path_end, n_paths)
+    var decoded_paths_jumps = False
     var decoded_paths_v08 = False
-    if p_ids_dec[0]:
-        var p_pars_dec = _crate_read_compressed_u32(data, p_ids_dec[2], path_end, n_paths)
-        if p_pars_dec[0]:
-            var p_elems_dec = _crate_read_compressed_u32(data, p_pars_dec[2], path_end, n_paths)
-            if p_elems_dec[0] and p_elems_dec[2] == path_end:
-                for i in range(n_paths):
-                    var signed_tok = bitcast[DType.int32](p_elems_dec[1][i])
-                    var is_prim = UInt8(1) if signed_tok > Int32(0) else UInt8(0)
-                    var raw_tok = Int(signed_tok) - 1 if signed_tok > Int32(0) else (-Int(signed_tok)) - 1
-                    paths.append(
-                        _CratePathRec(
-                            p_ids_dec[1][i],
-                            bitcast[DType.int32](p_pars_dec[1][i]),
-                            UInt32(max(0, raw_tok)),
-                            is_prim,
+    # 4a. Pixar Crate v0.8.0 `jumps` tree: [u64 num_paths][u64 num_encoded][pathIndexes][elementTokenIndexes][jumps]
+    if path_s + 16 <= path_end:
+        var n_encoded = Int(_r_u64(data, path_s + 8))
+        if n_encoded >= 0 and n_encoded <= (4 << 20):
+            var j_ids = _crate_read_compressed_u32_v08(data, path_s + 16, path_end, n_encoded)
+            if j_ids[0]:
+                var j_elems = _crate_read_compressed_u32_v08(data, j_ids[2], path_end, n_encoded)
+                if j_elems[0]:
+                    var j_jumps = _crate_read_compressed_u32_v08(data, j_elems[2], path_end, n_encoded)
+                    if j_jumps[0] and j_jumps[2] == path_end:
+                        # Reconstruct parent links from DFS `jumps` tree safely (bounded stack)
+                        for pi in range(n_paths):
+                            paths.append(_CratePathRec(UInt32(pi), Int32(-1), UInt32(0), UInt8(1)))
+                        var stk_idx = List[Int]()
+                        var stk_par = List[Int]()
+                        if n_encoded > 0:
+                            stk_idx.append(0)
+                            stk_par.append(-1)
+                        var visited = 0
+                        while len(stk_idx) > 0 and visited < n_encoded:
+                            var cur_i = stk_idx.pop()
+                            var par_pid = stk_par.pop()
+                            if cur_i < 0 or cur_i >= n_encoded:
+                                continue
+                            visited += 1
+                            var pid = Int(j_ids[1][cur_i])
+                            var raw_etok = bitcast[DType.int32](j_elems[1][cur_i])
+                            var jmp = Int(bitcast[DType.int32](j_jumps[1][cur_i]))
+                            var is_prim = UInt8(1) if raw_etok >= Int32(0) else UInt8(0)
+                            var abs_tok = UInt32(Int(raw_etok) if raw_etok >= Int32(0) else -Int(raw_etok))
+                            if pid >= 0 and pid < n_paths:
+                                paths[pid] = _CratePathRec(UInt32(pid), Int32(par_pid), abs_tok, is_prim)
+                            if jmp > 0:
+                                # Has BOTH child (cur_i + 1) and sibling (cur_i + jmp)
+                                if cur_i + jmp < n_encoded:
+                                    stk_idx.append(cur_i + jmp)
+                                    stk_par.append(par_pid)
+                                if cur_i + 1 < n_encoded:
+                                    stk_idx.append(cur_i + 1)
+                                    stk_par.append(pid)
+                            elif jmp == 0:
+                                # Only child (cur_i + 1)
+                                if cur_i + 1 < n_encoded:
+                                    stk_idx.append(cur_i + 1)
+                                    stk_par.append(pid)
+                            elif jmp == -1:
+                                # Only sibling (cur_i + 1)
+                                if cur_i + 1 < n_encoded:
+                                    stk_idx.append(cur_i + 1)
+                                    stk_par.append(par_pid)
+                            # jmp == -2: leaf with no sibling
+                        decoded_paths_jumps = True
+                        decoded_paths_v08 = True
+    # 4b. Legacy compressed (p_ids, p_pars, p_elems) fallback
+    if not decoded_paths_v08:
+        paths.clear()
+        var p_ids_dec = _crate_read_compressed_u32(data, path_s + 8, path_end, n_paths)
+        if p_ids_dec[0]:
+            var p_pars_dec = _crate_read_compressed_u32(data, p_ids_dec[2], path_end, n_paths)
+            if p_pars_dec[0]:
+                var p_elems_dec = _crate_read_compressed_u32(data, p_pars_dec[2], path_end, n_paths)
+                if p_elems_dec[0] and p_elems_dec[2] == path_end:
+                    for i in range(n_paths):
+                        var signed_tok = bitcast[DType.int32](p_elems_dec[1][i])
+                        var is_prim = UInt8(1) if signed_tok > Int32(0) else UInt8(0)
+                        var raw_tok = Int(signed_tok) - 1 if signed_tok > Int32(0) else (-Int(signed_tok)) - 1
+                        paths.append(
+                            _CratePathRec(
+                                p_ids_dec[1][i],
+                                bitcast[DType.int32](p_pars_dec[1][i]),
+                                UInt32(max(0, raw_tok)),
+                                is_prim,
+                            )
                         )
-                    )
-                decoded_paths_v08 = True
+                    decoded_paths_v08 = True
     if not decoded_paths_v08:
         if path_s + 8 + n_paths * 13 > len(data):
             return scene^
@@ -1453,6 +1760,12 @@ def _crate_decode_tables(
             var tok = _r_u32(data, po + 8)
             var isp = data[po + 12]
             paths.append(_CratePathRec(pid, par, tok, isp))
+
+    # Select Pixar SdfSpecType enum when decoded via v0.8.0 jumps tree; legacy enum otherwise
+    var spec_attr = _CRATE_SPEC_ATTRIBUTE if decoded_paths_jumps else _CRATE_LEGACY_SPEC_ATTRIBUTE
+    var spec_rel = _CRATE_SPEC_RELATIONSHIP if decoded_paths_jumps else _CRATE_LEGACY_SPEC_RELATIONSHIP
+    var spec_prim = _CRATE_SPEC_PRIM if decoded_paths_jumps else _CRATE_LEGACY_SPEC_PRIM
+    var spec_pseudo = _CRATE_SPEC_PSEUDOROOT if decoded_paths_jumps else _CRATE_LEGACY_SPEC_PSEUDOROOT
 
     # 5. Decode SPECS (Crate v0.8.0 compressed integer streams, with legacy raw fallback)
     if spec_s < 88 or spec_n < 8 or spec_s + spec_n > len(data):
@@ -1502,7 +1815,7 @@ def _crate_decode_tables(
         var pname_tok = Int(paths[pid].elem_tok)
         var pname = tokens[pname_tok] if (pname_tok >= 0 and pname_tok < len(tokens)) else String("Prim")
         var fsi = Int(sp.fieldset_idx)
-        if sp.spec_type == _CRATE_SPEC_PSEUDOROOT:
+        if sp.spec_type == spec_pseudo:
             while fsi >= 0 and fsi < len(fsets) and fsets[fsi] != _CRATE_FIELDSET_END:
                 var fid = Int(fsets[fsi])
                 if fid >= 0 and fid < len(fld_names):
@@ -1516,7 +1829,7 @@ def _crate_decode_tables(
                     elif fname == "metersPerUnit":
                         scene.meters_per_unit = bitcast[DType.float32](UInt32(rep & UInt64(0xFFFFFFFF)))
                 fsi += 1
-        elif sp.spec_type == _CRATE_SPEC_PRIM:
+        elif sp.spec_type == spec_prim:
             var type_name = String()
             while fsi >= 0 and fsi < len(fsets) and fsets[fsi] != _CRATE_FIELDSET_END:
                 var fid = Int(fsets[fsi])
@@ -1560,7 +1873,7 @@ def _crate_decode_tables(
     # Second pass: decode Attribute & Relationship specs onto their parent Prims
     for si in range(len(specs)):
         ref sp = specs[si]
-        if sp.spec_type != _CRATE_SPEC_ATTRIBUTE and sp.spec_type != _CRATE_SPEC_RELATIONSHIP:
+        if sp.spec_type != spec_attr and sp.spec_type != spec_rel:
             continue
         var pid = Int(sp.path_idx)
         if pid < 0 or pid >= len(paths):
@@ -1787,59 +2100,122 @@ def import_usdc(data: List[UInt8]) -> UsdScene:
     return scene^
 
 
+def _usdz_basename(path: String) -> String:
+    var slash = path.rfind("/")
+    var bslash = path.rfind("\\")
+    var cut = max(slash, bslash)
+    if cut >= 0 and cut + 1 < path.byte_length():
+        return String(path[byte=cut + 1:path.byte_length()])
+    return path
+
+
+def _usdz_is_texture_entry(name: String) -> Bool:
+    var low = name.lower()
+    return low.endswith(".png") or low.endswith(".jpg") or low.endswith(".jpeg") or low.endswith(".ktx2")
+
+
+def _usdz_decode_texture_entry(name: String, payload: List[UInt8]) -> NativeTexture:
+    var tex = NativeTexture()
+    tex.encoded = payload.copy()
+    var low = name.lower()
+    if low.endswith(".ktx2") or is_ktx2_magic(payload):
+        tex.mime = "image/ktx2"
+        var k = decode_ktx2_gpu(payload, KTX2_TARGET_BC7)
+        if k.valid:
+            tex.width = k.width
+            tex.height = k.height
+            tex.gpu_vk_format = k.vk_format
+            for mi in range(len(k.mips)):
+                tex.gpu_mips.append(k.mips[mi].data.copy())
+            tex.gpu_passthrough = True
+    else:
+        tex.mime = "image/png" if low.endswith(".png") else "image/jpeg"
+        var img = decode_image_auto(payload)
+        if img.width > 0 and img.height > 0 and len(img.pixels) == img.width * img.height:
+            tex.width = img.width
+            tex.height = img.height
+            tex.pixels = img.pixels.copy()
+    return tex^
+
+
 def export_usdz(
     model: NativeModel,
     cameras: List[UsdCamera] = List[UsdCamera](),
     materials: List[FlmatAsset] = List[FlmatAsset](),
     skeletons: List[UsdSkeletonData] = List[UsdSkeletonData](),
     root_name: String = "scene.usdc",
+    embedded_names: List[String] = List[String](),
+    embedded_payloads: List[List[UInt8]] = List[List[UInt8]](),
 ) -> List[UInt8]:
-    """Build a 64-byte-aligned Store-mode `.usdz` ZIP archive containing a `.usdc` root layer."""
+    """Build a 64-byte-aligned Store-mode `.usdz` ZIP archive containing a `.usdc` root layer
+    plus any optional embedded texture/asset entries (`.png`/`.jpg`/`.ktx2`)."""
     var inner = export_usdc(model, cameras, materials, skeletons)
-    var crc = _crc32_ieee(inner)
-    var fname = List[UInt8](root_name.as_bytes())
-    # Align inner data payload to 64-byte boundary via ZIP extra field per Apple/Pixar USDZ spec
-    var base_hdr = 30 + len(fname)
-    var pad_len = (64 - (base_hdr % 64)) % 64
-    var out = List[UInt8](capacity=base_hdr + pad_len + len(inner) + 128)
-    # Local File Header (PK\x03\x04)
-    _w_u32(out, UInt32(0x04034B50))
-    _w_u16(out, 20)  # version needed
-    _w_u16(out, 0)   # flags
-    _w_u16(out, 0)   # compression = 0 (Store, required by USDZ)
-    _w_u16(out, 0); _w_u16(out, 0)  # mod time/date
-    _w_u32(out, crc)
-    _w_u32(out, UInt32(len(inner)))
-    _w_u32(out, UInt32(len(inner)))
-    _w_u16(out, len(fname))
-    _w_u16(out, pad_len)
-    for b in fname:
-        out.append(b)
-    for _ in range(pad_len):
-        out.append(UInt8(0))
-    for i in range(len(inner)):
-        out.append(inner[i])
+    var entry_names = List[String]()
+    var entry_data = List[List[UInt8]]()
+    entry_names.append(root_name)
+    entry_data.append(inner^)
+    var n_extra = min(len(embedded_names), len(embedded_payloads))
+    for i in range(n_extra):
+        if embedded_names[i].byte_length() > 0 and len(embedded_payloads[i]) > 0:
+            entry_names.append(embedded_names[i])
+            entry_data.append(embedded_payloads[i].copy())
 
-    # Central Directory File Header (PK\x01\x02)
+    var n_entries = len(entry_names)
+    var local_offsets = List[UInt32](capacity=n_entries)
+    var entry_crcs = List[UInt32](capacity=n_entries)
+    var out = List[UInt8]()
+
+    for ei in range(n_entries):
+        var lfh_off = len(out)
+        local_offsets.append(UInt32(lfh_off))
+        ref payload = entry_data[ei]
+        var crc = _crc32_ieee(payload)
+        entry_crcs.append(crc)
+        var fname = List[UInt8](entry_names[ei].as_bytes())
+        # Align each entry's data payload to a 64-byte boundary per Apple/Pixar USDZ spec
+        var base_end = lfh_off + 30 + len(fname)
+        var pad_len = (64 - (base_end % 64)) % 64
+        # Local File Header (PK\x03\x04)
+        _w_u32(out, UInt32(0x04034B50))
+        _w_u16(out, 20)  # version needed
+        _w_u16(out, 0)   # flags
+        _w_u16(out, 0)   # compression = 0 (Store, required by USDZ)
+        _w_u16(out, 0); _w_u16(out, 0)
+        _w_u32(out, crc)
+        _w_u32(out, UInt32(len(payload)))
+        _w_u32(out, UInt32(len(payload)))
+        _w_u16(out, len(fname))
+        _w_u16(out, pad_len)
+        for b in fname:
+            out.append(b)
+        for _ in range(pad_len):
+            out.append(UInt8(0))
+        for k in range(len(payload)):
+            out.append(payload[k])
+
+    # Central Directory File Headers (PK\x01\x02)
     var cd_off = len(out)
-    _w_u32(out, UInt32(0x02014B50))
-    _w_u16(out, 20); _w_u16(out, 20); _w_u16(out, 0); _w_u16(out, 0)
-    _w_u16(out, 0); _w_u16(out, 0)
-    _w_u32(out, crc)
-    _w_u32(out, UInt32(len(inner)))
-    _w_u32(out, UInt32(len(inner)))
-    _w_u16(out, len(fname))
-    _w_u16(out, 0); _w_u16(out, 0); _w_u16(out, 0); _w_u16(out, 0)
-    _w_u32(out, UInt32(0))
-    _w_u32(out, UInt32(0))  # local header offset = 0
-    for b in fname:
-        out.append(b)
+    for ei in range(n_entries):
+        var fname = List[UInt8](entry_names[ei].as_bytes())
+        var psz = UInt32(len(entry_data[ei]))
+        _w_u32(out, UInt32(0x02014B50))
+        _w_u16(out, 20); _w_u16(out, 20); _w_u16(out, 0); _w_u16(out, 0)
+        _w_u16(out, 0); _w_u16(out, 0)
+        _w_u32(out, entry_crcs[ei])
+        _w_u32(out, psz)
+        _w_u32(out, psz)
+        _w_u16(out, len(fname))
+        _w_u16(out, 0); _w_u16(out, 0); _w_u16(out, 0); _w_u16(out, 0)
+        _w_u32(out, UInt32(0))
+        _w_u32(out, local_offsets[ei])
+        for b in fname:
+            out.append(b)
     var cd_size = len(out) - cd_off
 
     # End of Central Directory Record (PK\x05\x06)
     _w_u32(out, UInt32(0x06054B50))
     _w_u16(out, 0); _w_u16(out, 0)
-    _w_u16(out, 1); _w_u16(out, 1)
+    _w_u16(out, n_entries); _w_u16(out, n_entries)
     _w_u32(out, UInt32(cd_size))
     _w_u32(out, UInt32(cd_off))
     _w_u16(out, 0)
@@ -1847,29 +2223,108 @@ def export_usdz(
 
 
 def import_usdz(data: List[UInt8]) -> UsdScene:
-    """Read an uncompressed Store-mode `.usdz` ZIP archive and decode its root `.usdc`/`.usda` layer."""
+    """Read a Store-mode `.usdz` ZIP archive, decode its root `.usdc`/`.usda` layer, and extract
+    all embedded texture entries (`.png`/`.jpg`/`.jpeg`/`.ktx2`) into `UsdScene.model.textures`."""
     var scene = UsdScene()
-    if len(data) < 30 or _r_u32(data, 0) != UInt32(0x04034B50):
+    var n = len(data)
+    if n < 30 or _r_u32(data, 0) != UInt32(0x04034B50):
         return scene^
-    var comp_method = _r_u16(data, 8)
-    if comp_method != 0:
+
+    var root_slice = List[UInt8]()
+    var has_root = False
+    var tex_names = List[String]()
+    var tex_payloads = List[List[UInt8]]()
+
+    # Walk all sequential Local File Headers (`PK\x03\x04`)
+    var cur = 0
+    var guard = 0
+    while cur + 30 <= n and _r_u32(data, cur) == UInt32(0x04034B50) and guard < 4096:
+        guard += 1
+        var comp_method = _r_u16(data, cur + 8)
+        var comp_size = Int(_r_u32(data, cur + 18))
+        var uncomp_size = Int(_r_u32(data, cur + 22))
+        var fname_len = _r_u16(data, cur + 26)
+        var extra_len = _r_u16(data, cur + 28)
+        var name_off = cur + 30
+        var data_off = name_off + fname_len + extra_len
+        if comp_size < 0 or uncomp_size < 0 or data_off > n or data_off + comp_size > n:
+            break
+        var ename = _r_str(data, name_off, fname_len)
+        if comp_method == 0 and comp_size > 0:
+            var slice = List[UInt8](capacity=comp_size)
+            for i in range(comp_size):
+                slice.append(data[data_off + i])
+            var low = ename.lower()
+            if not has_root and (
+                low.endswith(".usdc")
+                or low.endswith(".usda")
+                or (comp_size >= 8 and _r_str(slice, 0, 8) == "PXR-USDC")
+                or (comp_size >= 5 and _r_str(slice, 0, 5) == "#usda")
+            ):
+                root_slice = slice^
+                has_root = True
+            elif _usdz_is_texture_entry(ename):
+                tex_names.append(ename)
+                tex_payloads.append(slice^)
+        cur = data_off + comp_size
+
+    if not has_root:
         return scene^
-    var comp_size = Int(_r_u32(data, 18))
-    var fname_len = _r_u16(data, 26)
-    var extra_len = _r_u16(data, 28)
-    var data_off = 30 + fname_len + extra_len
-    if data_off + comp_size > len(data):
+    if len(root_slice) >= 8 and _r_str(root_slice, 0, 8) == "PXR-USDC":
+        scene = import_usdc(root_slice)
+    else:
+        scene = import_usda(_r_str(root_slice, 0, len(root_slice)))
+    if not scene.valid:
         return scene^
-    var slice = List[UInt8](capacity=comp_size)
-    for i in range(comp_size):
-        slice.append(data[data_off + i])
-    if comp_size >= 8 and _r_str(slice, 0, 8) == "PXR-USDC":
-        var parsed = import_usdc(slice)
-        parsed.format_tag = "usdz"
-        return parsed^
-    var parsed = import_usda(_r_str(slice, 0, comp_size))
-    parsed.format_tag = "usdz"
-    return parsed^
+    scene.format_tag = "usdz"
+
+    # Decode embedded `.png`/`.jpg`/`.ktx2` entries into `scene.model.textures` & bind onto meshes
+    var tex_by_path = Dict[String, Int]()
+    var tex_by_base = Dict[String, Int]()
+    for ti in range(len(tex_names)):
+        var tname = tex_names[ti]
+        var tex = _usdz_decode_texture_entry(tname, tex_payloads[ti])
+        var idx = len(scene.model.textures)
+        scene.model.textures.append(tex^)
+        scene.embedded_texture_paths.append(tname)
+        tex_by_path[tname.lower()] = idx
+        var base = _usdz_basename(tname).lower()
+        if base not in tex_by_base:
+            tex_by_base[base] = idx
+
+    if len(scene.model.textures) > 0:
+        for mi in range(len(scene.model.meshes)):
+            var mname = scene.model.meshes[mi].material_name
+            var mat_idx = -1
+            for k in range(len(scene.materials)):
+                if scene.materials[k].name == mname and mname.byte_length() > 0:
+                    mat_idx = k
+                    break
+            if mat_idx < 0 and len(scene.materials) == 1:
+                mat_idx = 0
+            if mat_idx >= 0:
+                ref mat = scene.materials[mat_idx]
+                if mat.albedo_tex.rel_path.byte_length() > 0:
+                    var k0 = mat.albedo_tex.rel_path.lower()
+                    var hit = tex_by_path.get(k0, tex_by_base.get(_usdz_basename(k0), -1))
+                    if hit >= 0:
+                        scene.model.meshes[mi].texture = hit
+                if mat.normal_tex.rel_path.byte_length() > 0:
+                    var k1 = mat.normal_tex.rel_path.lower()
+                    var hit = tex_by_path.get(k1, tex_by_base.get(_usdz_basename(k1), -1))
+                    if hit >= 0:
+                        scene.model.meshes[mi].normal_orm_texture = hit
+                if mat.orm_tex.rel_path.byte_length() > 0:
+                    var k2 = mat.orm_tex.rel_path.lower()
+                    var hit = tex_by_path.get(k2, tex_by_base.get(_usdz_basename(k2), -1))
+                    if hit >= 0:
+                        scene.model.meshes[mi].orm_texture = hit
+                if mat.emissive_tex.rel_path.byte_length() > 0:
+                    var k3 = mat.emissive_tex.rel_path.lower()
+                    var hit = tex_by_path.get(k3, tex_by_base.get(_usdz_basename(k3), -1))
+                    if hit >= 0:
+                        scene.model.meshes[mi].emissive_texture = hit
+    return scene^
 
 
 # ---------------------------------------------------------------------------

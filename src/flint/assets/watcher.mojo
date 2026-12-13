@@ -5,7 +5,8 @@ Watches any game-registered directories and file extensions (e.g., `.png`, `.glb
 and automatically disables itself during deterministic replays and CI runs.
 """
 from std.ffi import external_call
-from flint.platform.os import close_fd, get_time, list_directory
+from std.sys.info import CompilationTarget
+from flint.platform.os import close_fd, get_time, is_symlink, list_directory, os_opendir
 
 comptime IN_CLOSE_WRITE: UInt32 = 0x00000008
 comptime IN_MOVED_FROM: UInt32 = 0x00000040
@@ -26,13 +27,8 @@ comptime MAX_COALESCE_SECONDS: Float64 = 0.60
 
 
 def _is_symlink(path: String) -> Bool:
-    """Returns True if `path` is a symbolic link (`readlink >= 0`), guarding against symlink loops."""
-    if path.byte_length() == 0:
-        return False
-    var owned = path
-    var probe = List[UInt8](length=64, fill=0)
-    var r = external_call["readlink", Int64](owned.as_c_string_span(), probe.unsafe_ptr(), Int64(64))
-    return r >= 0
+    """Returns True if `path` is a symbolic link, guarding against symlink loops."""
+    return is_symlink(path)
 
 
 def _strip_trailing_slash(path: String) -> String:
@@ -48,12 +44,19 @@ def _strip_trailing_slash(path: String) -> String:
 def _is_directory_path(path: String) -> Bool:
     if path.byte_length() == 0:
         return False
-    var owned = path
-    var d = external_call["opendir", Int](owned.as_c_string_span())
-    if d == 0:
-        return False
-    _ = external_call["closedir", Int32](Pointer[UInt8, MutAnyOrigin](unsafe_from_address=d))
-    return True
+    var ds = os_opendir(path)
+    var ok = ds.is_open()
+    ds.close()
+    return ok
+
+
+def _watcher_init_fd(enabled: Bool) -> Int32:
+    if not enabled:
+        return Int32(-1)
+    comptime if CompilationTarget.is_linux():
+        return external_call["inotify_init1", Int32](IN_NONBLOCK | IN_CLOEXEC)
+    else:
+        return Int32(-1)
 
 
 struct AssetWatcher(Movable):
@@ -72,11 +75,7 @@ struct AssetWatcher(Movable):
 
     def __init__(out self, enabled: Bool = True):
         self.enabled = enabled
-        self.fd = (
-            external_call["inotify_init1", Int32](IN_NONBLOCK | IN_CLOEXEC)
-            if enabled
-            else Int32(-1)
-        )
+        self.fd = _watcher_init_fd(enabled)
         self.watch_descriptors = List[Int32]()
         self.watch_folders = List[String]()
         self.watch_roots = List[String]()
@@ -90,11 +89,7 @@ struct AssetWatcher(Movable):
 
     def __init__(out self, root_dir: String, enabled: Bool = True):
         self.enabled = enabled
-        self.fd = (
-            external_call["inotify_init1", Int32](IN_NONBLOCK | IN_CLOEXEC)
-            if enabled
-            else Int32(-1)
-        )
+        self.fd = _watcher_init_fd(enabled)
         self.watch_descriptors = List[Int32]()
         self.watch_folders = List[String]()
         self.watch_roots = List[String]()
@@ -139,11 +134,15 @@ struct AssetWatcher(Movable):
             if self.watch_folders[i] == clean_folder:
                 return 0
         var path_copy = clean_folder
-        var wd = external_call["inotify_add_watch", Int32](
-            self.fd,
-            path_copy.as_c_string_span(),
-            IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF,
-        )
+        var wd: Int32
+        comptime if CompilationTarget.is_linux():
+            wd = external_call["inotify_add_watch", Int32](
+                self.fd,
+                path_copy.as_c_string_span(),
+                IN_CLOSE_WRITE | IN_MOVED_TO | IN_CREATE | IN_DELETE | IN_MOVED_FROM | IN_DELETE_SELF | IN_MOVE_SELF,
+            )
+        else:
+            wd = Int32(-1)
         if wd < 0:
             return -1
         for i in range(len(self.watch_descriptors)):
@@ -269,7 +268,8 @@ struct AssetWatcher(Movable):
             var f = self.watch_folders[i]
             if f == dir_prefix or f.startswith(slash_prefix):
                 if self.fd >= 0 and self.watch_descriptors[i] >= 0:
-                    _ = external_call["inotify_rm_watch", Int32](self.fd, self.watch_descriptors[i])
+                    comptime if CompilationTarget.is_linux():
+                        _ = external_call["inotify_rm_watch", Int32](self.fd, self.watch_descriptors[i])
                 _ = self.watch_descriptors.pop(i)
                 _ = self.watch_folders.pop(i)
                 _ = self.watch_roots.pop(i)
@@ -386,12 +386,13 @@ struct AssetWatcher(Movable):
     def _drain_fd(mut self, t: Float64):
         if not self.enabled or self.fd < 0:
             return
-        var buf = List[UInt8](length=4096, fill=0)
-        while True:
-            var n = Int(external_call["read", Int64](self.fd, buf.unsafe_ptr(), Int64(4096)))
-            if n <= 0:
-                break
-            _ = self.process_inotify_buffer(buf, n, t)
+        comptime if CompilationTarget.is_linux():
+            var buf = List[UInt8](length=4096, fill=0)
+            while True:
+                var n = Int(external_call["read", Int64](self.fd, buf.unsafe_ptr(), Int64(4096)))
+                if n <= 0:
+                    break
+                _ = self.process_inotify_buffer(buf, n, t)
 
     def poll_ready(mut self, now: Float64 = -1.0) -> List[String]:
         """Returns coalesced modified file paths ready for hot-reload."""

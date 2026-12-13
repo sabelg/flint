@@ -25,6 +25,7 @@ from std.memory import bitcast
 from std.sys import llvm_intrinsic
 from std.sys._assembly import inlined_assembly
 from std.sys.info import CompilationTarget
+from flint.core.math import DVec3
 
 comptime PI: Float32 = 3.14159265358979323846
 comptime HALF_PI: Float32 = 1.57079632679489661923
@@ -389,44 +390,12 @@ def _cos_poly_f64(x: Float64, y: Float64) -> Float64:
 
 def det_sin_f64(x: Float64) -> Float64:
     """Deterministic `Float64` sine using exact Payne-Hanek reduction for large `|x|`."""
-    if not is_finite64(x):
-        return quiet_nan_f64()
-    if x == 0.0:
-        return x
-    if abs(x) <= QUARTER_PI_F64:
-        return _sin_poly_f64(x, 0.0)
-    var red = _payne_hanek_reduce_f64(x)
-    var r_hi = red[0]
-    var r_lo = red[1]
-    var q = red[2]
-    if q == 0:
-        return _sin_poly_f64(r_hi, r_lo)
-    if q == 1:
-        return _cos_poly_f64(r_hi, r_lo)
-    if q == 2:
-        return -_sin_poly_f64(r_hi, r_lo)
-    return -_cos_poly_f64(r_hi, r_lo)
+    return det_sin_simd[DType.float64, 1](x)
 
 
 def det_cos_f64(x: Float64) -> Float64:
     """Deterministic `Float64` cosine using exact Payne-Hanek reduction for large `|x|`."""
-    if not is_finite64(x):
-        return quiet_nan_f64()
-    if x == 0.0:
-        return 1.0
-    if abs(x) <= QUARTER_PI_F64:
-        return _cos_poly_f64(x, 0.0)
-    var red = _payne_hanek_reduce_f64(x)
-    var r_hi = red[0]
-    var r_lo = red[1]
-    var q = red[2]
-    if q == 0:
-        return _cos_poly_f64(r_hi, r_lo)
-    if q == 1:
-        return -_sin_poly_f64(r_hi, r_lo)
-    if q == 2:
-        return -_cos_poly_f64(r_hi, r_lo)
-    return _sin_poly_f64(r_hi, r_lo)
+    return det_cos_simd[DType.float64, 1](x)
 
 
 def det_sincos_f64(x: Float64) -> Tuple[Float64, Float64]:
@@ -586,100 +555,12 @@ def det_acos_f64(x: Float64) -> Float64:
 
 def det_exp_f64(x: Float64) -> Float64:
     """Deterministic `Float64` exponential (`e^x`) with Cody-Waite range reduction and degree-11 minimax polynomial."""
-    if is_nan_f64(x):
-        return quiet_nan_f64()
-    if x > 709.782712893384:
-        return infinity_f64()
-    if x < -745.1332191019412:
-        return 0.0
-    var n = floor(LOG2E_F64 * x + 0.5)
-    var r = (x - n * LN2_F64_HI) - n * LN2_F64_LO
-    var p = (
-        1.0
-        + r
-        * (
-            1.0
-            + r
-            * (
-                5.00000000000000000000e-01
-                + r
-                * (
-                    1.66666666666666657415e-01
-                    + r
-                    * (
-                        4.16666666666666643537e-02
-                        + r
-                        * (
-                            8.33333333333333321769e-03
-                            + r
-                            * (
-                                1.38888888888888894190e-03
-                                + r
-                                * (
-                                    1.98412698412698412527e-04
-                                    + r
-                                    * (
-                                        2.48015873015873015659e-05
-                                        + r
-                                        * (
-                                            2.75573192239858925107e-06
-                                            + r
-                                            * (
-                                                2.75573192239858882745e-07
-                                                + r * 2.50521083854417202299e-08
-                                            )
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-    return scale_by_pow2_f64(p, Int(n))
+    return det_exp_simd[DType.float64, 1](x)
 
 
 def det_log_f64(x: Float64) -> Float64:
     """Deterministic `Float64` natural logarithm: `-inf` at 0, canonical NaN for `< 0`."""
-    if is_nan_f64(x) or x < 0.0:
-        return quiet_nan_f64()
-    if x == 0.0:
-        return -infinity_f64()
-    if not is_finite64(x):
-        return x
-    var bits = f64_bits(x)
-    var e = 0
-    if (bits & 0x7FF0000000000000) == 0:
-        # Subnormal: scale up by 2^54 first
-        bits = f64_bits(x * f64_from_bits(UInt64(1023 + 54) << 52))
-        e = -54
-    e += Int((bits >> 52) & 0x7FF) - 1022
-    var m = f64_from_bits((bits & 0x000FFFFFFFFFFFFF) | 0x3FE0000000000000)  # in [0.5, 1.0)
-    if m < SQRT_HALF_F64:
-        e -= 1
-        m = m + m
-    var f = m - 1.0
-    var s = f / (2.0 + f)
-    var z = s * s
-    var w = z * z
-    # fdlibm Remez approximation for ln((1+s)/(1-s)) on |s| <= (sqrt(2)-1)/(sqrt(2)+1)
-    var t1 = w * (
-        3.999999999940941908e-01
-        + w * (2.222219843214978396e-01 + w * 1.531383769920937332e-01)
-    )
-    var t2 = z * (
-        6.666666666666735130e-01
-        + w * (
-            2.857142874366239149e-01
-            + w * (1.818357216161805012e-01 + w * 1.479819860511658591e-01)
-        )
-    )
-    var r = t1 + t2
-    var hfsq = 0.5 * f * f
-    var fe = Float64(e)
-    return fe * LN2_F64_HI + ((s * (hfsq + r) + fe * LN2_F64_LO) - hfsq + f)
+    return det_log_simd[DType.float64, 1](x)
 
 
 def det_pow_f64(x: Float64, y: Float64) -> Float64:
@@ -745,153 +626,434 @@ def det_pow(x: Float64, y: Float64) -> Float64:
     return det_pow_f64(x, y)
 
 
-@fieldwise_init
-struct DetVec3f64(Copyable, ImplicitlyCopyable, Movable, Equatable):
-    """Deterministic `Float64` 3D world-space vector for planetary/large-world simulation."""
-    var x: Float64
-    var y: Float64
-    var z: Float64
-
-    def __init__(out self):
-        self.x = 0.0
-        self.y = 0.0
-        self.z = 0.0
-
-    @always_inline
-    def __eq__(self, other: Self) -> Bool:
-        return self.x == other.x and self.y == other.y and self.z == other.z
-
-    @always_inline
-    def __ne__(self, other: Self) -> Bool:
-        return not (self == other)
-
-    @always_inline
-    def __add__(self, other: Self) -> Self:
-        return Self(self.x + other.x, self.y + other.y, self.z + other.z)
-
-    @always_inline
-    def __sub__(self, other: Self) -> Self:
-        return Self(self.x - other.x, self.y - other.y, self.z - other.z)
-
-    @always_inline
-    def __mul__(self, s: Float64) -> Self:
-        return Self(self.x * s, self.y * s, self.z * s)
-
-    @always_inline
-    def __truediv__(self, s: Float64) -> Self:
-        return Self(self.x / s, self.y / s, self.z / s)
-
-    @always_inline
-    def __neg__(self) -> Self:
-        return Self(-self.x, -self.y, -self.z)
-
-    @always_inline
-    def dot(self, other: Self) -> Float64:
-        return (self.x * other.x + self.y * other.y) + self.z * other.z
-
-    @always_inline
-    def cross(self, other: Self) -> Self:
-        return Self(
-            self.y * other.z - self.z * other.y,
-            self.z * other.x - self.x * other.z,
-            self.x * other.y - self.y * other.x,
-        )
-
-    @always_inline
-    def length_sq(self) -> Float64:
-        return self.dot(self)
-
-    @always_inline
-    def length(self) -> Float64:
-        return det_sqrt_f64(self.length_sq())
-
-    @always_inline
-    def distance_to(self, other: Self) -> Float64:
-        return (self - other).length()
-
-    @always_inline
-    def normalized(self) -> Self:
-        var l = self.length()
-        if l == 0.0 or not is_finite64(l):
-            return Self()
-        return Self(self.x / l, self.y / l, self.z / l)
-
-    @always_inline
-    def relative_f32(self, origin: Self) -> Tuple[Float32, Float32, Float32]:
-        """Rebases this double-precision world coordinate relative to `origin` as `Float32`."""
-        return (
-            Float32(self.x - origin.x),
-            Float32(self.y - origin.y),
-            Float32(self.z - origin.z),
-        )
-
-    @always_inline
-    def canonicalize(self) -> Self:
-        return Self(
-            normalize_zero_f64(self.x),
-            normalize_zero_f64(self.y),
-            normalize_zero_f64(self.z),
-        )
+comptime DetVec3f64 = DVec3
 
 
 # ---------------------------------------------------------------------------
-# sin and cos (Float32 with automatic Payne-Hanek fallback for |x| > 32768)
+# Parametric SIMD deterministic transcendentals (`Float32` & `Float64`, any width)
 # ---------------------------------------------------------------------------
 
 comptime _CODY_WAITE_LIMIT_F32: Float32 = 32768.0
 
 
 @always_inline
-def _sin_poly(r: Float32, z: Float32) -> Float32:
-    return ((Float32(-1.9515295891e-4) * z + Float32(8.3321608736e-3)) * z + Float32(-1.6666654611e-1)) * z * r + r
+def _sin_poly_f32_simd[width: Int](r: SIMD[DType.float32, width], z: SIMD[DType.float32, width]) -> SIMD[DType.float32, width]:
+    comptime F = SIMD[DType.float32, width]
+    return ((F(-1.9515295891e-4) * z + F(8.3321608736e-3)) * z + F(-1.6666654611e-1)) * z * r + r
 
 
 @always_inline
-def _cos_poly(z: Float32) -> Float32:
-    return ((Float32(2.443315711809948e-5) * z + Float32(-1.388731625493765e-3)) * z + Float32(4.166664568298827e-2)) * z * z - Float32(0.5) * z + Float32(1.0)
+def _cos_poly_f32_simd[width: Int](z: SIMD[DType.float32, width]) -> SIMD[DType.float32, width]:
+    comptime F = SIMD[DType.float32, width]
+    return ((F(2.443315711809948e-5) * z + F(-1.388731625493765e-3)) * z + F(4.166664568298827e-2)) * z * z - F(0.5) * z + F(1.0)
 
 
-def _quadrant(x: Float32) -> Tuple[Float32, Int]:
-    """x - j*pi/2 in [-pi/4, pi/4] and j mod 4."""
-    var j = floor(x * TWO_OVER_PI + Float32(0.5))
-    var r = ((x - j * PIO2_1) - j * PIO2_2) - j * PIO2_3
-    return (r, Int(j) & 3)
+@always_inline
+def _sin_poly_f64_simd[width: Int](x: SIMD[DType.float64, width], y: SIMD[DType.float64, width]) -> SIMD[DType.float64, width]:
+    comptime F = SIMD[DType.float64, width]
+    var z = x * x
+    var v = z * x
+    var poly = F(8.33333333332248946124e-03) + z * (
+        F(-1.98412698298579493134e-04) + z * (
+            F(2.75573137070700678489e-06) + z * (
+                F(-2.50507602534068634195e-08) + z * F(1.58969099521155010221e-10)
+            )
+        )
+    )
+    return x - ((z * (F(0.5) * y - v * poly) - y) - v * F(-1.66666666666666324348e-01))
 
 
+@always_inline
+def _cos_poly_f64_simd[width: Int](x: SIMD[DType.float64, width], y: SIMD[DType.float64, width]) -> SIMD[DType.float64, width]:
+    comptime F = SIMD[DType.float64, width]
+    var z = x * x
+    var r = z * (
+        F(4.16666666666666019037e-02) + z * (
+            F(-1.38888888888741095749e-03) + z * (
+                F(2.48015872894767294178e-05) + z * (
+                    F(-2.75573143513906633035e-07) + z * (
+                        F(2.08757232129817482790e-09) + z * F(-1.13596475577881948265e-11)
+                    )
+                )
+            )
+        )
+    )
+    var hz = F(0.5) * z
+    var w = F(1.0) - hz
+    return w + (((F(1.0) - w) - hz) + (z * r - x * y))
+
+
+@always_inline
+def scale_by_pow2_simd[dtype: DType, width: Int](
+    x: SIMD[dtype, width], n: SIMD[DType.int32, width]
+) -> SIMD[dtype, width]:
+    """Parametric `width`-lane `x * 2^n` with exact powers of two (`Float32` or `Float64`)."""
+    comptime assert dtype == DType.float32 or dtype == DType.float64
+    comptime if dtype == DType.float32:
+        comptime F = SIMD[DType.float32, width]
+        comptime I = SIMD[DType.int32, width]
+        comptime U = SIMD[DType.uint32, width]
+        comptime B = SIMD[DType.bool, width]
+        var value = rebind[F](x)
+        var e = n
+        var done = B(fill=False)
+        var pow2_hi = bitcast[DType.float32](U(UInt32(254) << 23))
+        var pow2_lo = bitcast[DType.float32](U(UInt32(1) << 23))
+        while True:
+            var gt = (~done) & e.gt(I(127))
+            if not gt.reduce_or():
+                break
+            value = gt.select(value * pow2_hi, value)
+            e = gt.select(e - I(127), e)
+            var is_fin = (bitcast[DType.uint32](value) & U(0x7F800000)).ne(U(0x7F800000))
+            var early_hi = gt & e.gt(I(127)) & (~is_fin)
+            done |= early_hi
+            var cont_hi = gt & (~early_hi) & e.gt(I(127))
+            if not cont_hi.reduce_or():
+                break
+        while True:
+            var lt = (~done) & e.lt(I(-126))
+            if not lt.reduce_or():
+                break
+            value = lt.select(value * pow2_lo, value)
+            e = lt.select(e + I(126), e)
+            var early_lo = lt & e.lt(I(-126)) & value.eq(F(0.0))
+            done |= early_lo
+            var cont_lo = lt & (~early_lo) & e.lt(I(-126))
+            if not cont_lo.reduce_or():
+                break
+        var safe_e = done.select(I(0), e)
+        var scale_bits = ((safe_e + I(127)).cast[DType.uint32]()) << U(23)
+        var scaled = value * bitcast[DType.float32](scale_bits)
+        return rebind[SIMD[dtype, width]](done.select(value, scaled))
+    else:
+        comptime F = SIMD[DType.float64, width]
+        comptime I = SIMD[DType.int32, width]
+        comptime U = SIMD[DType.uint64, width]
+        comptime B = SIMD[DType.bool, width]
+        var value = rebind[F](x)
+        var e = n
+        var done = B(fill=False)
+        var pow2_hi = bitcast[DType.float64](U(UInt64(2046) << 52))
+        var pow2_lo = bitcast[DType.float64](U(UInt64(1) << 52))
+        while True:
+            var gt = (~done) & e.gt(I(1023))
+            if not gt.reduce_or():
+                break
+            value = gt.select(value * pow2_hi, value)
+            e = gt.select(e - I(1023), e)
+            var is_fin = (bitcast[DType.uint64](value) & U(0x7FF0000000000000)).ne(U(0x7FF0000000000000))
+            var early_hi = gt & e.gt(I(1023)) & (~is_fin)
+            done |= early_hi
+            var cont_hi = gt & (~early_hi) & e.gt(I(1023))
+            if not cont_hi.reduce_or():
+                break
+        while True:
+            var lt = (~done) & e.lt(I(-1022))
+            if not lt.reduce_or():
+                break
+            value = lt.select(value * pow2_lo, value)
+            e = lt.select(e + I(1022), e)
+            var early_lo = lt & e.lt(I(-1022)) & value.eq(F(0.0))
+            done |= early_lo
+            var cont_lo = lt & (~early_lo) & e.lt(I(-1022))
+            if not cont_lo.reduce_or():
+                break
+        var safe_e = done.select(I(0), e)
+        var scale_bits = ((safe_e + I(1023)).cast[DType.uint64]()) << U(52)
+        var scaled = value * bitcast[DType.float64](scale_bits)
+        return rebind[SIMD[dtype, width]](done.select(value, scaled))
+
+
+@always_inline
+def det_sin_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype, width]:
+    """Unified parametric deterministic sine (`Float32` or `Float64`, any SIMD width)."""
+    comptime assert dtype == DType.float32 or dtype == DType.float64
+    comptime if dtype == DType.float32:
+        comptime F = SIMD[DType.float32, width]
+        comptime I = SIMD[DType.int32, width]
+        var xv = rebind[F](x)
+        var in_fast = abs(xv).le(F(_CODY_WAITE_LIMIT_F32))
+        var xr = in_fast.select(xv, F(0.0))
+        var j = floor(xr * F(TWO_OVER_PI) + F(0.5))
+        var r = ((xr - j * F(PIO2_1)) - j * F(PIO2_2)) - j * F(PIO2_3)
+        var z = r * r
+        var s = _sin_poly_f32_simd[width](r, z)
+        var c = _cos_poly_f32_simd[width](z)
+        var q = j.cast[DType.int32]() & I(3)
+        var poly = q.eq(0).select(s, q.eq(1).select(c, q.eq(2).select(-s, -c)))
+        if in_fast.reduce_and():
+            return rebind[SIMD[dtype, width]](poly)
+        var out = poly
+        comptime for lane in range(width):
+            if not in_fast[lane]:
+                var xl = xv[lane]
+                out[lane] = quiet_nan() if not is_finite32(xl) else Float32(det_sin_simd[DType.float64, 1](Float64(xl)))
+        return rebind[SIMD[dtype, width]](out)
+    else:
+        comptime F = SIMD[DType.float64, width]
+        comptime U = SIMD[DType.uint64, width]
+        comptime I = SIMD[DType.int32, width]
+        var xv = rebind[F](x)
+        var is_fin = (bitcast[DType.uint64](xv) & U(0x7FF0000000000000)).ne(U(0x7FF0000000000000))
+        var is_zero = xv.eq(F(0.0))
+        var small = is_fin & abs(xv).le(F(QUARTER_PI_F64))
+        if small.reduce_and():
+            var sp = _sin_poly_f64_simd[width](xv, F(0.0))
+            return rebind[SIMD[dtype, width]](is_zero.select(xv, sp))
+        var r_hi = F(0.0)
+        var r_lo = F(0.0)
+        var q = I(0)
+        comptime for lane in range(width):
+            if is_fin[lane]:
+                if small[lane]:
+                    r_hi[lane] = xv[lane]
+                    r_lo[lane] = 0.0
+                    q[lane] = 0
+                else:
+                    var red = _payne_hanek_reduce_f64(xv[lane])
+                    r_hi[lane] = red[0]
+                    r_lo[lane] = red[1]
+                    q[lane] = Int32(red[2])
+        var s = _sin_poly_f64_simd[width](r_hi, r_lo)
+        var c = _cos_poly_f64_simd[width](r_hi, r_lo)
+        var poly = q.eq(0).select(s, q.eq(1).select(c, q.eq(2).select(-s, -c)))
+        var qn = bitcast[DType.float64](U(CANONICAL_QNAN_F64_BITS))
+        var res = is_fin.select(is_zero.select(xv, poly), qn)
+        return rebind[SIMD[dtype, width]](res)
+
+
+@always_inline
+def det_cos_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype, width]:
+    """Unified parametric deterministic cosine (`Float32` or `Float64`, any SIMD width)."""
+    comptime assert dtype == DType.float32 or dtype == DType.float64
+    comptime if dtype == DType.float32:
+        comptime F = SIMD[DType.float32, width]
+        comptime I = SIMD[DType.int32, width]
+        var xv = rebind[F](x)
+        var in_fast = abs(xv).le(F(_CODY_WAITE_LIMIT_F32))
+        var xr = in_fast.select(xv, F(0.0))
+        var j = floor(xr * F(TWO_OVER_PI) + F(0.5))
+        var r = ((xr - j * F(PIO2_1)) - j * F(PIO2_2)) - j * F(PIO2_3)
+        var z = r * r
+        var s = _sin_poly_f32_simd[width](r, z)
+        var c = _cos_poly_f32_simd[width](z)
+        var q = j.cast[DType.int32]() & I(3)
+        var poly = q.eq(0).select(c, q.eq(1).select(-s, q.eq(2).select(-c, s)))
+        if in_fast.reduce_and():
+            return rebind[SIMD[dtype, width]](poly)
+        var out = poly
+        comptime for lane in range(width):
+            if not in_fast[lane]:
+                var xl = xv[lane]
+                out[lane] = quiet_nan() if not is_finite32(xl) else Float32(det_cos_simd[DType.float64, 1](Float64(xl)))
+        return rebind[SIMD[dtype, width]](out)
+    else:
+        comptime F = SIMD[DType.float64, width]
+        comptime U = SIMD[DType.uint64, width]
+        comptime I = SIMD[DType.int32, width]
+        var xv = rebind[F](x)
+        var is_fin = (bitcast[DType.uint64](xv) & U(0x7FF0000000000000)).ne(U(0x7FF0000000000000))
+        var is_zero = xv.eq(F(0.0))
+        var small = is_fin & abs(xv).le(F(QUARTER_PI_F64))
+        if small.reduce_and():
+            var cp = _cos_poly_f64_simd[width](xv, F(0.0))
+            return rebind[SIMD[dtype, width]](is_zero.select(F(1.0), cp))
+        var r_hi = F(0.0)
+        var r_lo = F(0.0)
+        var q = I(0)
+        comptime for lane in range(width):
+            if is_fin[lane]:
+                if small[lane]:
+                    r_hi[lane] = xv[lane]
+                    r_lo[lane] = 0.0
+                    q[lane] = 0
+                else:
+                    var red = _payne_hanek_reduce_f64(xv[lane])
+                    r_hi[lane] = red[0]
+                    r_lo[lane] = red[1]
+                    q[lane] = Int32(red[2])
+        var s = _sin_poly_f64_simd[width](r_hi, r_lo)
+        var c = _cos_poly_f64_simd[width](r_hi, r_lo)
+        var poly = q.eq(0).select(c, q.eq(1).select(-s, q.eq(2).select(-c, s)))
+        var qn = bitcast[DType.float64](U(CANONICAL_QNAN_F64_BITS))
+        var res = is_fin.select(is_zero.select(F(1.0), poly), qn)
+        return rebind[SIMD[dtype, width]](res)
+
+
+@always_inline
+def det_exp_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype, width]:
+    """Unified parametric deterministic exponential (`Float32` or `Float64`, any SIMD width)."""
+    comptime assert dtype == DType.float32 or dtype == DType.float64
+    comptime if dtype == DType.float32:
+        comptime F = SIMD[DType.float32, width]
+        comptime U = SIMD[DType.uint32, width]
+        var xv = rebind[F](x)
+        var is_nan_v = (bitcast[DType.uint32](xv) & U(0x7FFFFFFF)).gt(U(0x7F800000))
+        var ov = xv.gt(F(88.72283905206835))
+        var un = xv.lt(F(-103.97207708))
+        var in_rng = (~is_nan_v) & (~ov) & (~un)
+        var xr = in_rng.select(xv, F(0.0))
+        var n = floor(F(LOG2E) * xr + F(0.5))
+        var r = (xr - n * F(LN2_HI)) - n * F(LN2_LO)
+        var z = r * r
+        var p = (((((F(1.9875691500e-4) * r + F(1.3981999507e-3)) * r + F(8.3334519073e-3)) * r + F(4.1665795894e-2)) * r + F(1.6666665459e-1)) * r + F(5.0000001201e-1)) * z + r + F(1.0)
+        var res = scale_by_pow2_simd[DType.float32, width](p, n.cast[DType.int32]())
+        var inf_v = bitcast[DType.float32](U(0x7F800000))
+        var qn = bitcast[DType.float32](U(CANONICAL_QNAN_F32_BITS))
+        var non_nan = ov.select(inf_v, un.select(F(0.0), res))
+        return rebind[SIMD[dtype, width]](is_nan_v.select(qn, non_nan))
+    else:
+        comptime F = SIMD[DType.float64, width]
+        comptime U = SIMD[DType.uint64, width]
+        var xv = rebind[F](x)
+        var is_nan_v = (bitcast[DType.uint64](xv) & U(0x7FFFFFFFFFFFFFFF)).gt(U(0x7FF0000000000000))
+        var ov = xv.gt(F(709.782712893384))
+        var un = xv.lt(F(-745.1332191019412))
+        var in_rng = (~is_nan_v) & (~ov) & (~un)
+        var xr = in_rng.select(xv, F(0.0))
+        var n = floor(F(LOG2E_F64) * xr + F(0.5))
+        var r = (xr - n * F(LN2_F64_HI)) - n * F(LN2_F64_LO)
+        var p = (
+            F(1.0)
+            + r
+            * (
+                F(1.0)
+                + r
+                * (
+                    F(5.00000000000000000000e-01)
+                    + r
+                    * (
+                        F(1.66666666666666657415e-01)
+                        + r
+                        * (
+                            F(4.16666666666666643537e-02)
+                            + r
+                            * (
+                                F(8.33333333333333321769e-03)
+                                + r
+                                * (
+                                    F(1.38888888888888894190e-03)
+                                    + r
+                                    * (
+                                        F(1.98412698412698412527e-04)
+                                        + r
+                                        * (
+                                            F(2.48015873015873015659e-05)
+                                            + r
+                                            * (
+                                                F(2.75573192239858925107e-06)
+                                                + r
+                                                * (
+                                                    F(2.75573192239858882745e-07)
+                                                    + r * F(2.50521083854417202299e-08)
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        var res = scale_by_pow2_simd[DType.float64, width](p, n.cast[DType.int32]())
+        var inf_v = bitcast[DType.float64](U(0x7FF0000000000000))
+        var qn = bitcast[DType.float64](U(CANONICAL_QNAN_F64_BITS))
+        var non_nan = ov.select(inf_v, un.select(F(0.0), res))
+        return rebind[SIMD[dtype, width]](is_nan_v.select(qn, non_nan))
+
+
+@always_inline
+def det_log_simd[dtype: DType, width: Int](x: SIMD[dtype, width]) -> SIMD[dtype, width]:
+    """Unified parametric deterministic natural logarithm (`Float32` or `Float64`, any SIMD width)."""
+    comptime assert dtype == DType.float32 or dtype == DType.float64
+    comptime if dtype == DType.float32:
+        comptime F = SIMD[DType.float32, width]
+        comptime I = SIMD[DType.int32, width]
+        comptime U = SIMD[DType.uint32, width]
+        var xv = rebind[F](x)
+        var is_nan_v = (bitcast[DType.uint32](xv) & U(0x7FFFFFFF)).gt(U(0x7F800000))
+        var is_fin = (bitcast[DType.uint32](xv) & U(0x7F800000)).ne(U(0x7F800000))
+        var bad = is_nan_v | xv.lt(F(0.0))
+        var is_zero = xv.eq(F(0.0))
+        var is_pinf = (~bad) & (~is_zero) & (~is_fin)
+        var valid = (~bad) & (~is_zero) & (~is_pinf)
+        var xs = valid.select(xv, F(1.0))
+        var bits = bitcast[DType.uint32](xs)
+        var is_sub = (bits & U(0x7F800000)).eq(U(0))
+        bits = is_sub.select(bitcast[DType.uint32](xs * bitcast[DType.float32](U(UInt32(152) << 23))), bits)
+        var e = is_sub.select(I(-25), I(0)) + ((bits >> U(23)) & U(0xFF)).cast[DType.int32]() - I(126)
+        var m = bitcast[DType.float32]((bits & U(0x007FFFFF)) | U(0x3F000000))
+        var lt_sh = m.lt(F(SQRT_HALF))
+        e = lt_sh.select(e - I(1), e)
+        m = lt_sh.select(m + m - F(1.0), m - F(1.0))
+        var z = m * m
+        var y = ((((((((F(7.0376836292e-2) * m - F(1.1514610310e-1)) * m + F(1.1676998740e-1)) * m - F(1.2420140846e-1)) * m + F(1.4249322787e-1)) * m - F(1.6668057665e-1)) * m + F(2.0000714765e-1)) * m - F(2.4999993993e-1)) * m + F(3.3333331174e-1)) * m * z
+        var fe = e.cast[DType.float32]()
+        y = y + fe * F(LN2_LO)
+        y = y - F(0.5) * z
+        var res = (m + y) + fe * F(LN2_HI)
+        var qn = bitcast[DType.float32](U(CANONICAL_QNAN_F32_BITS))
+        var neg_inf = -bitcast[DType.float32](U(0x7F800000))
+        return rebind[SIMD[dtype, width]](bad.select(qn, is_zero.select(neg_inf, is_pinf.select(xv, res))))
+    else:
+        comptime F = SIMD[DType.float64, width]
+        comptime I = SIMD[DType.int32, width]
+        comptime U = SIMD[DType.uint64, width]
+        var xv = rebind[F](x)
+        var is_nan_v = (bitcast[DType.uint64](xv) & U(0x7FFFFFFFFFFFFFFF)).gt(U(0x7FF0000000000000))
+        var is_fin = (bitcast[DType.uint64](xv) & U(0x7FF0000000000000)).ne(U(0x7FF0000000000000))
+        var bad = is_nan_v | xv.lt(F(0.0))
+        var is_zero = xv.eq(F(0.0))
+        var is_pinf = (~bad) & (~is_zero) & (~is_fin)
+        var valid = (~bad) & (~is_zero) & (~is_pinf)
+        var xs = valid.select(xv, F(1.0))
+        var bits = bitcast[DType.uint64](xs)
+        var is_sub = (bits & U(0x7FF0000000000000)).eq(U(0))
+        bits = is_sub.select(bitcast[DType.uint64](xs * bitcast[DType.float64](U(UInt64(1023 + 54) << 52))), bits)
+        var e = is_sub.select(I(-54), I(0)) + ((bits >> U(52)) & U(0x7FF)).cast[DType.int32]() - I(1022)
+        var m = bitcast[DType.float64]((bits & U(0x000FFFFFFFFFFFFF)) | U(0x3FE0000000000000))
+        var lt_sh = m.lt(F(SQRT_HALF_F64))
+        e = lt_sh.select(e - I(1), e)
+        m = lt_sh.select(m + m, m)
+        var f = m - F(1.0)
+        var s = f / (F(2.0) + f)
+        var z = s * s
+        var w = z * z
+        var t1 = w * (
+            F(3.999999999940941908e-01)
+            + w * (F(2.222219843214978396e-01) + w * F(1.531383769920937332e-01))
+        )
+        var t2 = z * (
+            F(6.666666666666735130e-01)
+            + w * (
+                F(2.857142874366239149e-01)
+                + w * (F(1.818357216161805012e-01) + w * F(1.479819860511658591e-01))
+            )
+        )
+        var r = t1 + t2
+        var hfsq = F(0.5) * f * f
+        var fe = e.cast[DType.float64]()
+        var res = fe * F(LN2_F64_HI) + ((s * (hfsq + r) + fe * F(LN2_F64_LO)) - hfsq + f)
+        var qn = bitcast[DType.float64](U(CANONICAL_QNAN_F64_BITS))
+        var neg_inf = -bitcast[DType.float64](U(0x7FF0000000000000))
+        return rebind[SIMD[dtype, width]](bad.select(qn, is_zero.select(neg_inf, is_pinf.select(xv, res))))
+
+
+# ---------------------------------------------------------------------------
+# Scalar Float32 thin forwards
+# ---------------------------------------------------------------------------
+
+@always_inline
 def det_sin(x: Float32) -> Float32:
-    if not is_finite32(x):
-        return quiet_nan()
-    if abs(x) > _CODY_WAITE_LIMIT_F32:
-        return Float32(det_sin_f64(Float64(x)))
-    var reduced = _quadrant(x)
-    var r = reduced[0]
-    var z = r * r
-    var q = reduced[1]
-    if q == 0:
-        return _sin_poly(r, z)
-    if q == 1:
-        return _cos_poly(z)
-    if q == 2:
-        return -_sin_poly(r, z)
-    return -_cos_poly(z)
+    return det_sin_simd[DType.float32, 1](x)
 
 
+@always_inline
 def det_cos(x: Float32) -> Float32:
-    if not is_finite32(x):
-        return quiet_nan()
-    if abs(x) > _CODY_WAITE_LIMIT_F32:
-        return Float32(det_cos_f64(Float64(x)))
-    var reduced = _quadrant(x)
-    var r = reduced[0]
-    var z = r * r
-    var q = reduced[1]
-    if q == 0:
-        return _cos_poly(z)
-    if q == 1:
-        return -_sin_poly(r, z)
-    if q == 2:
-        return -_cos_poly(z)
-    return _sin_poly(r, z)
+    return det_cos_simd[DType.float32, 1](x)
 
 
 # ---------------------------------------------------------------------------
@@ -971,46 +1133,15 @@ def det_acos(x: Float32) -> Float32:
 # exp, log, pow
 # ---------------------------------------------------------------------------
 
+@always_inline
 def det_exp(x: Float32) -> Float32:
-    if is_nan(x):
-        return quiet_nan()
-    if x > Float32(88.72283905206835):
-        return infinity()
-    if x < Float32(-103.97207708):
-        return Float32(0)
-    var n = floor(LOG2E * x + Float32(0.5))
-    var r = (x - n * LN2_HI) - n * LN2_LO
-    var z = r * r
-    var p = (((((Float32(1.9875691500e-4) * r + Float32(1.3981999507e-3)) * r + Float32(8.3334519073e-3)) * r + Float32(4.1665795894e-2)) * r + Float32(1.6666665459e-1)) * r + Float32(5.0000001201e-1)) * z + r + Float32(1.0)
-    return scale_by_pow2(p, Int(n))
+    return det_exp_simd[DType.float32, 1](x)
 
 
+@always_inline
 def det_log(x: Float32) -> Float32:
     """Natural logarithm: -inf at 0, NaN below."""
-    if is_nan(x) or x < 0:
-        return quiet_nan()
-    if x == 0:
-        return -infinity()
-    if not is_finite32(x):
-        return x
-    var bits = f32_bits(x)
-    var e = 0
-    if (bits & 0x7F800000) == 0:  # subnormal: scale up by 2^25 first
-        bits = f32_bits(x * f32_from_bits(UInt32(152) << 23))
-        e = -25
-    e += Int((bits >> 23) & 0xFF) - 126
-    var m = f32_from_bits((bits & 0x007FFFFF) | 0x3F000000)  # in [0.5, 1)
-    if m < SQRT_HALF:
-        e -= 1
-        m = m + m - Float32(1.0)
-    else:
-        m = m - Float32(1.0)
-    var z = m * m
-    var y = ((((((((Float32(7.0376836292e-2) * m - Float32(1.1514610310e-1)) * m + Float32(1.1676998740e-1)) * m - Float32(1.2420140846e-1)) * m + Float32(1.4249322787e-1)) * m - Float32(1.6668057665e-1)) * m + Float32(2.0000714765e-1)) * m - Float32(2.4999993993e-1)) * m + Float32(3.3333331174e-1)) * m * z
-    var fe = Float32(e)
-    y = y + fe * LN2_LO
-    y = y - Float32(0.5) * z
-    return (m + y) + fe * LN2_HI
+    return det_log_simd[DType.float32, 1](x)
 
 
 def det_pow(x: Float32, y: Float32) -> Float32:
@@ -1078,48 +1209,8 @@ def _neg_zero8() -> _F8:
 
 @always_inline
 def scale_by_pow2(x: SIMD[DType.float32, 8], n: SIMD[DType.int32, 8]) -> SIMD[DType.float32, 8]:
-    """8-lane `x * 2^n` with exact powers of two matching scalar `scale_by_pow2`."""
-    var value = x
-    var e = n
-    var done = _B8(fill=False)
-    var pow2_127 = _f8_from_bits(_U8(UInt32(254) << 23))
-    var pow2_m126 = _f8_from_bits(_U8(UInt32(1) << 23))
-    while True:
-        var gt = (~done) & e.gt(_I8(127))
-        if not gt.reduce_or():
-            break
-        value = gt.select(value * pow2_127, value)
-        e = gt.select(e - _I8(127), e)
-        var early_hi = gt & e.gt(_I8(127)) & (~_is_finite8(value))
-        done |= early_hi
-        var cont_hi = gt & (~early_hi) & e.gt(_I8(127))
-        if not cont_hi.reduce_or():
-            break
-    while True:
-        var lt = (~done) & e.lt(_I8(-126))
-        if not lt.reduce_or():
-            break
-        value = lt.select(value * pow2_m126, value)
-        e = lt.select(e + _I8(126), e)
-        var early_lo = lt & e.lt(_I8(-126)) & value.eq(_F8(0.0))
-        done |= early_lo
-        var cont_lo = lt & (~early_lo) & e.lt(_I8(-126))
-        if not cont_lo.reduce_or():
-            break
-    var safe_e = done.select(_I8(0), e)
-    var scale_bits = ((safe_e + _I8(127)).cast[DType.uint32]()) << _U8(23)
-    var scaled = value * _f8_from_bits(scale_bits)
-    return done.select(value, scaled)
-
-
-@always_inline
-def _sin_poly8(r: _F8, z: _F8) -> _F8:
-    return ((_F8(-1.9515295891e-4) * z + _F8(8.3321608736e-3)) * z + _F8(-1.6666654611e-1)) * z * r + r
-
-
-@always_inline
-def _cos_poly8(z: _F8) -> _F8:
-    return ((_F8(2.443315711809948e-5) * z + _F8(-1.388731625493765e-3)) * z + _F8(4.166664568298827e-2)) * z * z - _F8(0.5) * z + _F8(1.0)
+    """8-lane `x * 2^n` forwarding to parametric `scale_by_pow2_simd`."""
+    return scale_by_pow2_simd[DType.float32, 8](x, n)
 
 
 @always_inline
@@ -1130,42 +1221,12 @@ def canonicalize_f32x8(x: _F8) -> _F8:
 
 @always_inline
 def det_sin(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
-    var in_fast = abs(x).le(_F8(_CODY_WAITE_LIMIT_F32))
-    var xr = in_fast.select(x, _F8(0.0))
-    var j = floor(xr * _F8(TWO_OVER_PI) + _F8(0.5))
-    var r = ((xr - j * _F8(PIO2_1)) - j * _F8(PIO2_2)) - j * _F8(PIO2_3)
-    var z = r * r
-    var s = _sin_poly8(r, z)
-    var c = _cos_poly8(z)
-    var q = j.cast[DType.int32]() & _I8(3)
-    var poly = q.eq(0).select(s, q.eq(1).select(c, q.eq(2).select(-s, -c)))
-    if in_fast.reduce_and():
-        return poly
-    var out = poly
-    for lane in range(8):
-        if not in_fast[lane]:
-            out[lane] = det_sin(x[lane])
-    return out
+    return det_sin_simd[DType.float32, 8](x)
 
 
 @always_inline
 def det_cos(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
-    var in_fast = abs(x).le(_F8(_CODY_WAITE_LIMIT_F32))
-    var xr = in_fast.select(x, _F8(0.0))
-    var j = floor(xr * _F8(TWO_OVER_PI) + _F8(0.5))
-    var r = ((xr - j * _F8(PIO2_1)) - j * _F8(PIO2_2)) - j * _F8(PIO2_3)
-    var z = r * r
-    var s = _sin_poly8(r, z)
-    var c = _cos_poly8(z)
-    var q = j.cast[DType.int32]() & _I8(3)
-    var poly = q.eq(0).select(c, q.eq(1).select(-s, q.eq(2).select(-c, s)))
-    if in_fast.reduce_and():
-        return poly
-    var out = poly
-    for lane in range(8):
-        if not in_fast[lane]:
-            out[lane] = det_cos(x[lane])
-    return out
+    return det_cos_simd[DType.float32, 8](x)
 
 
 @always_inline
@@ -1231,42 +1292,12 @@ def det_acos(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
 
 @always_inline
 def det_exp(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
-    var is_nan_v = _is_nan8(x)
-    var ov = x.gt(_F8(88.72283905206835))
-    var un = x.lt(_F8(-103.97207708))
-    var in_rng = (~is_nan_v) & (~ov) & (~un)
-    var xr = in_rng.select(x, _F8(0.0))
-    var n = floor(_F8(LOG2E) * xr + _F8(0.5))
-    var r = (xr - n * _F8(LN2_HI)) - n * _F8(LN2_LO)
-    var z = r * r
-    var p = (((((_F8(1.9875691500e-4) * r + _F8(1.3981999507e-3)) * r + _F8(8.3334519073e-3)) * r + _F8(4.1665795894e-2)) * r + _F8(1.6666665459e-1)) * r + _F8(5.0000001201e-1)) * z + r + _F8(1.0)
-    var res = scale_by_pow2(p, n.cast[DType.int32]())
-    var non_nan = ov.select(_inf8(), un.select(_F8(0.0), res))
-    return is_nan_v.select(_qnan8(), non_nan)
+    return det_exp_simd[DType.float32, 8](x)
 
 
 @always_inline
 def det_log(x: SIMD[DType.float32, 8]) -> SIMD[DType.float32, 8]:
-    var bad = _is_nan8(x) | x.lt(_F8(0.0))
-    var is_zero = x.eq(_F8(0.0))
-    var is_pinf = (~bad) & (~is_zero) & (~_is_finite8(x))
-    var valid = (~bad) & (~is_zero) & (~is_pinf)
-    var xs = valid.select(x, _F8(1.0))
-    var bits = _f8_bits(xs)
-    var is_sub = (bits & _U8(0x7F800000)).eq(_U8(0))
-    bits = is_sub.select(_f8_bits(xs * _f8_from_bits(_U8(UInt32(152) << 23))), bits)
-    var e = is_sub.select(_I8(-25), _I8(0)) + ((bits >> _U8(23)) & _U8(0xFF)).cast[DType.int32]() - _I8(126)
-    var m = _f8_from_bits((bits & _U8(0x007FFFFF)) | _U8(0x3F000000))
-    var lt_sh = m.lt(_F8(SQRT_HALF))
-    e = lt_sh.select(e - _I8(1), e)
-    m = lt_sh.select(m + m - _F8(1.0), m - _F8(1.0))
-    var z = m * m
-    var y = ((((((((_F8(7.0376836292e-2) * m - _F8(1.1514610310e-1)) * m + _F8(1.1676998740e-1)) * m - _F8(1.2420140846e-1)) * m + _F8(1.4249322787e-1)) * m - _F8(1.6668057665e-1)) * m + _F8(2.0000714765e-1)) * m - _F8(2.4999993993e-1)) * m + _F8(3.3333331174e-1)) * m * z
-    var fe = e.cast[DType.float32]()
-    y = y + fe * _F8(LN2_LO)
-    y = y - _F8(0.5) * z
-    var res = (m + y) + fe * _F8(LN2_HI)
-    return bad.select(_qnan8(), is_zero.select(-_inf8(), is_pinf.select(x, res)))
+    return det_log_simd[DType.float32, 8](x)
 
 
 @always_inline

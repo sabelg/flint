@@ -662,15 +662,425 @@ def symbolize_address_elf(symbols: List[ElfSymbol], rel_addr: UInt64) -> String:
     return symbols[best_idx].name + "+" + _hex_u64(best_dist)
 
 
+@fieldwise_init
+struct DwarfLineRow(Copyable, Movable):
+    """Decoded DWARF `.debug_line` address-to-source-line matrix entry."""
+    var address: UInt64
+    var file: String
+    var line: Int
+    var end_sequence: Bool
+
+
+def _dwarf_read_uleb128(data: List[UInt8], mut pos: Int, end: Int) -> UInt64:
+    var result = UInt64(0)
+    var shift = UInt64(0)
+    while pos < end and shift < UInt64(64):
+        var b = data[pos]
+        pos += 1
+        result |= UInt64(b & UInt8(0x7F)) << shift
+        if (b & UInt8(0x80)) == 0:
+            break
+        shift += UInt64(7)
+    return result
+
+
+def _dwarf_read_sleb128(data: List[UInt8], mut pos: Int, end: Int) -> Int64:
+    var result = Int64(0)
+    var shift = 0
+    var b = UInt8(0)
+    while pos < end and shift < 64:
+        b = data[pos]
+        pos += 1
+        result |= Int64(b & UInt8(0x7F)) << Int64(shift)
+        shift += 7
+        if (b & UInt8(0x80)) == 0:
+            break
+    if shift < 64 and (b & UInt8(0x40)) != 0:
+        result |= -(Int64(1) << Int64(shift))
+    return result
+
+
+def _elf64_find_section(data: List[UInt8], target_name: String) -> Tuple[Bool, Int, Int]:
+    """Finds an ELF64 section by name via `.shstrtab`, returning `(found, offset, size)`."""
+    var n = len(data)
+    if n < 64 or data[0] != 0x7F or data[1] != 0x45 or data[2] != 0x4C or data[3] != 0x46:
+        return (False, 0, 0)
+    if data[4] != 2 or data[5] != 1:
+        return (False, 0, 0)
+    var shoff = Int(_read_u64_le(data, 40))
+    var shentsize = Int(_read_u16_le(data, 58))
+    var shnum = Int(_read_u16_le(data, 60))
+    var shstrndx = Int(_read_u16_le(data, 62))
+    if shoff <= 0 or shentsize < 64 or shnum <= 0 or shoff >= n:
+        return (False, 0, 0)
+    if shnum > (n - shoff) // shentsize or shstrndx < 0 or shstrndx >= shnum:
+        return (False, 0, 0)
+    var str_sh = shoff + shstrndx * shentsize
+    var shstr_off = Int(_read_u64_le(data, str_sh + 24))
+    var shstr_size = Int(_read_u64_le(data, str_sh + 32))
+    if shstr_off < 0 or shstr_size <= 0 or shstr_off + shstr_size > n:
+        return (False, 0, 0)
+    var shstr_end = shstr_off + shstr_size
+    for si in range(shnum):
+        var sh = shoff + si * shentsize
+        var sh_name = Int(_read_u32_le(data, sh))
+        if sh_name >= shstr_size:
+            continue
+        var name = _read_cstr_at(data, shstr_off + sh_name, shstr_end)
+        if name == target_name:
+            var sec_off = Int(_read_u64_le(data, sh + 24))
+            var sec_size = Int(_read_u64_le(data, sh + 32))
+            if sec_off >= 0 and sec_size > 0 and sec_off + sec_size <= n:
+                return (True, sec_off, sec_size)
+    return (False, 0, 0)
+
+
+def _dwarf_read_form_str(
+    data: List[UInt8],
+    mut pos: Int,
+    end: Int,
+    form: Int,
+    is_64: Bool,
+    line_str_off: Int,
+    line_str_size: Int,
+    debug_str_off: Int,
+    debug_str_size: Int,
+) -> String:
+    # DW_FORM_string (0x08)
+    if form == 0x08:
+        var s = _read_cstr_at(data, pos, end)
+        pos += s.byte_length() + 1
+        if pos > end:
+            pos = end
+        return s^
+    # DW_FORM_strp (0x0E) / DW_FORM_line_strp (0x1F)
+    if form == 0x0E or form == 0x1F:
+        var off_sz = 8 if is_64 else 4
+        if pos + off_sz > end:
+            pos = end
+            return String()
+        var str_off = Int(_read_u64_le(data, pos)) if is_64 else Int(_read_u32_le(data, pos))
+        pos += off_sz
+        var base = line_str_off if form == 0x1F else debug_str_off
+        var lim = line_str_size if form == 0x1F else debug_str_size
+        if base > 0 and str_off >= 0 and str_off < lim:
+            return _read_cstr_at(data, base + str_off, base + lim)
+        return String()
+    # Skip non-string forms safely
+    if form == 0x0B or form == 0x0C:  # data1 / flag
+        pos = min(end, pos + 1)
+    elif form == 0x05:  # data2
+        pos = min(end, pos + 2)
+    elif form == 0x06:  # data4
+        pos = min(end, pos + 4)
+    elif form == 0x07:  # data8
+        pos = min(end, pos + 8)
+    elif form == 0x1E:  # data16 (MD5)
+        pos = min(end, pos + 16)
+    elif form == 0x0F:  # udata
+        _ = _dwarf_read_uleb128(data, pos, end)
+    elif form == 0x0D:  # sdata
+        _ = _dwarf_read_sleb128(data, pos, end)
+    return String()
+
+
+def _dwarf_read_form_uint(data: List[UInt8], mut pos: Int, end: Int, form: Int) -> Int:
+    if form == 0x0B and pos + 1 <= end:  # data1
+        var v = Int(data[pos]); pos += 1; return v
+    if form == 0x05 and pos + 2 <= end:  # data2
+        var v = Int(_read_u16_le(data, pos)); pos += 2; return v
+    if form == 0x06 and pos + 4 <= end:  # data4
+        var v = Int(_read_u32_le(data, pos)); pos += 4; return v
+    if form == 0x07 and pos + 8 <= end:  # data8
+        var v = Int(_read_u64_le(data, pos)); pos += 8; return v
+    if form == 0x0F:  # udata
+        return Int(_dwarf_read_uleb128(data, pos, end))
+    if form == 0x0D:  # sdata
+        return Int(_dwarf_read_sleb128(data, pos, end))
+    if form == 0x1E:  # data16
+        pos = min(end, pos + 16)
+        return 0
+    if form == 0x08:  # string
+        var s = _read_cstr_at(data, pos, end)
+        pos = min(end, pos + s.byte_length() + 1)
+        return 0
+    return 0
+
+
+def parse_elf64_dwarf_line(data: List[UInt8]) -> List[DwarfLineRow]:
+    """Pure-Mojo DWARF v2/v3/v4/v5 `.debug_line` state-machine parser mapping PCs to `file:line`."""
+    var rows = List[DwarfLineRow]()
+    var sec = _elf64_find_section(data, ".debug_line")
+    if not sec[0]:
+        return rows^
+    var line_str = _elf64_find_section(data, ".debug_line_str")
+    var debug_str = _elf64_find_section(data, ".debug_str")
+    var sec_end = sec[1] + sec[2]
+    var cur = sec[1]
+
+    while cur + 10 <= sec_end and len(rows) < 262144:
+        var unit_len32 = _read_u32_le(data, cur)
+        cur += 4
+        var is_64 = False
+        var unit_len = Int(unit_len32)
+        if unit_len32 == UInt32(0xFFFFFFFF):
+            if cur + 8 > sec_end:
+                break
+            is_64 = True
+            unit_len = Int(_read_u64_le(data, cur))
+            cur += 8
+        if unit_len <= 0 or cur + unit_len > sec_end:
+            break
+        var unit_end = cur + unit_len
+        if cur + 6 > unit_end:
+            cur = unit_end
+            continue
+        var version = Int(_read_u16_le(data, cur))
+        cur += 2
+        if version < 2 or version > 5:
+            cur = unit_end
+            continue
+        var addr_size = 8
+        if version == 5:
+            if cur + 2 > unit_end:
+                cur = unit_end
+                continue
+            addr_size = Int(data[cur])
+            cur += 2  # address_size + segment_selector_size
+        var hdr_len_sz = 8 if is_64 else 4
+        if cur + hdr_len_sz > unit_end:
+            cur = unit_end
+            continue
+        var hdr_len = Int(_read_u64_le(data, cur)) if is_64 else Int(_read_u32_le(data, cur))
+        cur += hdr_len_sz
+        var prog_start = cur + hdr_len
+        if hdr_len < 0 or prog_start > unit_end:
+            cur = unit_end
+            continue
+        if cur + 5 > prog_start:
+            cur = unit_end
+            continue
+        var min_inst_len = Int(data[cur]); cur += 1
+        if min_inst_len <= 0:
+            min_inst_len = 1
+        if version >= 4:
+            if cur + 1 > prog_start:
+                cur = unit_end
+                continue
+            cur += 1  # maximum_operations_per_instruction
+        if cur + 4 > prog_start:
+            cur = unit_end
+            continue
+        var default_is_stmt = data[cur] != 0; cur += 1
+        var lb_u = Int(data[cur]); cur += 1
+        var line_base = lb_u - 256 if lb_u >= 128 else lb_u
+        var line_range = Int(data[cur]); cur += 1
+        if line_range <= 0:
+            line_range = 1
+        var opcode_base = Int(data[cur]); cur += 1
+        var std_op_lens = List[Int](capacity=max(0, opcode_base - 1))
+        for _ in range(max(0, opcode_base - 1)):
+            if cur >= prog_start:
+                break
+            std_op_lens.append(Int(data[cur]))
+            cur += 1
+
+        var dirs = List[String]()
+        var files = List[String]()
+        if version <= 4:
+            # Include directories (1-based; 0 = compilation dir)
+            while cur < prog_start and data[cur] != 0:
+                var d = _read_cstr_at(data, cur, prog_start)
+                cur += d.byte_length() + 1
+                dirs.append(d^)
+            if cur < prog_start and data[cur] == 0:
+                cur += 1
+            # File names (1-based in DWARF v2-v4; insert placeholder at index 0)
+            files.append(String())
+            while cur < prog_start and data[cur] != 0:
+                var fname = _read_cstr_at(data, cur, prog_start)
+                cur += fname.byte_length() + 1
+                var dir_idx = Int(_dwarf_read_uleb128(data, cur, prog_start))
+                _ = _dwarf_read_uleb128(data, cur, prog_start)  # mtime
+                _ = _dwarf_read_uleb128(data, cur, prog_start)  # file_len
+                if dir_idx > 0 and dir_idx <= len(dirs) and dirs[dir_idx - 1].byte_length() > 0:
+                    files.append(dirs[dir_idx - 1] + "/" + fname)
+                else:
+                    files.append(fname^)
+        else:
+            # DWARF v5 directory & file tables
+            if cur < prog_start:
+                var dfmt_cnt = Int(data[cur]); cur += 1
+                var dfmt_ct = List[Int](capacity=dfmt_cnt)
+                var dfmt_fm = List[Int](capacity=dfmt_cnt)
+                for _ in range(dfmt_cnt):
+                    dfmt_ct.append(Int(_dwarf_read_uleb128(data, cur, prog_start)))
+                    dfmt_fm.append(Int(_dwarf_read_uleb128(data, cur, prog_start)))
+                var d_cnt = Int(_dwarf_read_uleb128(data, cur, prog_start))
+                for _ in range(d_cnt):
+                    var dpath = String()
+                    for fi in range(dfmt_cnt):
+                        if dfmt_ct[fi] == 1:  # DW_LNCT_path
+                            dpath = _dwarf_read_form_str(
+                                data, cur, prog_start, dfmt_fm[fi], is_64,
+                                line_str[1], line_str[2], debug_str[1], debug_str[2],
+                            )
+                        else:
+                            _ = _dwarf_read_form_str(
+                                data, cur, prog_start, dfmt_fm[fi], is_64,
+                                line_str[1], line_str[2], debug_str[1], debug_str[2],
+                            )
+                    dirs.append(dpath^)
+            if cur < prog_start:
+                var ffmt_cnt = Int(data[cur]); cur += 1
+                var ffmt_ct = List[Int](capacity=ffmt_cnt)
+                var ffmt_fm = List[Int](capacity=ffmt_cnt)
+                for _ in range(ffmt_cnt):
+                    ffmt_ct.append(Int(_dwarf_read_uleb128(data, cur, prog_start)))
+                    ffmt_fm.append(Int(_dwarf_read_uleb128(data, cur, prog_start)))
+                var f_cnt = Int(_dwarf_read_uleb128(data, cur, prog_start))
+                for _ in range(f_cnt):
+                    var fpath = String()
+                    var fdir = 0
+                    for fi in range(ffmt_cnt):
+                        if ffmt_ct[fi] == 1:  # DW_LNCT_path
+                            fpath = _dwarf_read_form_str(
+                                data, cur, prog_start, ffmt_fm[fi], is_64,
+                                line_str[1], line_str[2], debug_str[1], debug_str[2],
+                            )
+                        elif ffmt_ct[fi] == 2:  # DW_LNCT_directory_index
+                            fdir = _dwarf_read_form_uint(data, cur, prog_start, ffmt_fm[fi])
+                        else:
+                            _ = _dwarf_read_form_str(
+                                data, cur, prog_start, ffmt_fm[fi], is_64,
+                                line_str[1], line_str[2], debug_str[1], debug_str[2],
+                            )
+                    if fdir >= 0 and fdir < len(dirs) and dirs[fdir].byte_length() > 0 and not fpath.startswith("/"):
+                        files.append(dirs[fdir] + "/" + fpath)
+                    else:
+                        files.append(fpath^)
+
+        # Execute the DWARF Line Number Program state machine
+        var pc = prog_start
+        var reg_addr = UInt64(0)
+        var reg_file = 1
+        var reg_line = 1
+        var reg_is_stmt = default_is_stmt
+        while pc < unit_end and len(rows) < 262144:
+            var op = Int(data[pc])
+            pc += 1
+            if op == 0:
+                # Extended opcode
+                var ext_len = Int(_dwarf_read_uleb128(data, pc, unit_end))
+                var ext_end = min(unit_end, pc + max(0, ext_len))
+                if ext_len <= 0 or pc >= ext_end:
+                    pc = ext_end
+                    continue
+                var ext_op = Int(data[pc])
+                pc += 1
+                if ext_op == 1:  # DW_LNE_end_sequence
+                    var fname = files[reg_file] if (reg_file >= 0 and reg_file < len(files)) else String()
+                    rows.append(DwarfLineRow(reg_addr, fname^, reg_line, True))
+                    reg_addr = UInt64(0)
+                    reg_file = 1
+                    reg_line = 1
+                    reg_is_stmt = default_is_stmt
+                elif ext_op == 2:  # DW_LNE_set_address
+                    if addr_size == 8 and pc + 8 <= ext_end:
+                        reg_addr = _read_u64_le(data, pc)
+                    elif addr_size == 4 and pc + 4 <= ext_end:
+                        reg_addr = UInt64(_read_u32_le(data, pc))
+                elif ext_op == 3:  # DW_LNE_define_file
+                    var df_name = _read_cstr_at(data, pc, ext_end)
+                    pc += df_name.byte_length() + 1
+                    var df_dir = Int(_dwarf_read_uleb128(data, pc, ext_end))
+                    if df_dir > 0 and df_dir <= len(dirs) and dirs[df_dir - 1].byte_length() > 0:
+                        files.append(dirs[df_dir - 1] + "/" + df_name)
+                    else:
+                        files.append(df_name^)
+                pc = ext_end
+            elif op < opcode_base:
+                if op == 1:  # DW_LNS_copy
+                    var fname = files[reg_file] if (reg_file >= 0 and reg_file < len(files)) else String()
+                    rows.append(DwarfLineRow(reg_addr, fname^, reg_line, False))
+                elif op == 2:  # DW_LNS_advance_pc
+                    reg_addr += _dwarf_read_uleb128(data, pc, unit_end) * UInt64(min_inst_len)
+                elif op == 3:  # DW_LNS_advance_line
+                    reg_line += Int(_dwarf_read_sleb128(data, pc, unit_end))
+                elif op == 4:  # DW_LNS_set_file
+                    reg_file = Int(_dwarf_read_uleb128(data, pc, unit_end))
+                elif op == 5:  # DW_LNS_set_column
+                    _ = _dwarf_read_uleb128(data, pc, unit_end)
+                elif op == 6:  # DW_LNS_negate_stmt
+                    reg_is_stmt = not reg_is_stmt
+                elif op == 7 or op == 10 or op == 11:
+                    pass  # set_basic_block / set_prologue_end / set_epilogue_begin
+                elif op == 8:  # DW_LNS_const_add_pc
+                    var adj = 255 - opcode_base
+                    reg_addr += UInt64((adj // line_range) * min_inst_len)
+                elif op == 9:  # DW_LNS_fixed_advance_pc
+                    if pc + 2 <= unit_end:
+                        reg_addr += UInt64(_read_u16_le(data, pc))
+                        pc += 2
+                elif op == 12:  # DW_LNS_set_isa
+                    _ = _dwarf_read_uleb128(data, pc, unit_end)
+                else:
+                    var n_args = std_op_lens[op - 1] if (op - 1 < len(std_op_lens)) else 0
+                    for _ in range(n_args):
+                        _ = _dwarf_read_uleb128(data, pc, unit_end)
+            else:
+                # Special opcode
+                var adj = op - opcode_base
+                reg_addr += UInt64((adj // line_range) * min_inst_len)
+                reg_line += line_base + (adj % line_range)
+                var fname = files[reg_file] if (reg_file >= 0 and reg_file < len(files)) else String()
+                rows.append(DwarfLineRow(reg_addr, fname^, reg_line, False))
+        _ = reg_is_stmt
+        cur = unit_end
+    return rows^
+
+
+def resolve_dwarf_line(rows: List[DwarfLineRow], rel_addr: UInt64) -> Tuple[Bool, String, Int]:
+    """Resolves `rel_addr` against decoded DWARF `.debug_line` rows into `(found, file, line)`."""
+    var n = len(rows)
+    if n == 0:
+        return (False, String(), 0)
+    var best_idx = -1
+    var best_dist = UInt64(0xFFFFFFFFFFFFFFFF)
+    for i in range(n):
+        ref r = rows[i]
+        if r.end_sequence:
+            continue
+        if rel_addr < r.address:
+            continue
+        if i + 1 < n and rel_addr < rows[i + 1].address:
+            var dist = rel_addr - r.address
+            if dist < best_dist:
+                best_dist = dist
+                best_idx = i
+        elif rel_addr == r.address and best_idx < 0:
+            best_dist = UInt64(0)
+            best_idx = i
+    if best_idx < 0:
+        return (False, String(), 0)
+    return (True, rows[best_idx].file, rows[best_idx].line)
+
+
 def symbolize_crash_backtrace(
     elf_bytes: List[UInt8], addrs: List[UInt64], load_base: UInt64 = 0
 ) -> List[String]:
-    """Offline symbolizer converting raw crash PC/frame addresses into `symbol+0xoff` strings."""
+    """Offline symbolizer converting raw crash PC/frame addresses into `symbol+0xoff` strings,
+    appending ` at file:line` when DWARF `.debug_line` information is present."""
     var syms = parse_elf64_symtab(elf_bytes)
+    var line_rows = parse_elf64_dwarf_line(elf_bytes)
     var out = List[String](capacity=len(addrs))
     for i in range(len(addrs)):
         var rel = addrs[i] - load_base if addrs[i] >= load_base else addrs[i]
-        out.append(symbolize_address_elf(syms, rel))
+        var entry = symbolize_address_elf(syms, rel)
+        var loc = resolve_dwarf_line(line_rows, rel)
+        if loc[0] and loc[1].byte_length() > 0:
+            entry += " at " + loc[1] + ":" + String(loc[2])
+        out.append(entry^)
     return out^
 
 

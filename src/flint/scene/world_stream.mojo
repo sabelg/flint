@@ -685,8 +685,14 @@ struct WorldCellStreamer(Movable):
                 _ = world.despawn(cell.entities[j])
         _ = self._resident.pop(i)
 
-    def unload_all(mut self, mut world: World, registry: ComponentRegistry) raises:
-        self.checkpoint(world, registry)
+    def unload_all(
+        mut self,
+        mut world: World,
+        registry: ComponentRegistry,
+        origin_x: Float64 = 0.0,
+        origin_z: Float64 = 0.0,
+    ) raises:
+        self.checkpoint(world, registry, origin_x, origin_z)
         while len(self._resident) > 0:
             self._unload(world, len(self._resident) - 1)
             self.evictions += 1

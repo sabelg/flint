@@ -9,9 +9,12 @@ with zero crashes or unhandled panics:
   - `mp4`:  ISO-BMFF `.mp4` box inspector & sample extractor
   - `dxf`:  ASCII DXF CAD parser
   - `net`:  `NetChannel.ingest_datagram` + `BitReader` quantized / Smallest-Three quaternion reader
+  - `exr`:  OpenEXR FP16/PIZ/DWA/HDR image decoder (`decode_hdr_or_exr`)
+  - `glb`:  Native glTF 2.0 / GLB binary parser (`parse_native_glb`)
+  - `usd`:  OpenUSD `.usda` / `.usdc` (Crate v0.8.0) / `.usdz` decoders (`import_usda`, `import_usdc`, `import_usdz`)
 
 Usage:
-  flint fuzz [--iters N] [--seed S] [--target all|flpk|b3dm|webp|mp4|dxf|net]
+  flint fuzz [--iters N] [--seed S] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd]
 """
 from std.benchmark import keep
 from std.collections import List
@@ -26,10 +29,17 @@ from flint.assets.flpk_v3 import (
     decode_texture_tail_slab,
     parse_flmeta_bytes,
 )
+from flint.assets.glb_native import parse_native_glb
+from flint.assets.glb_writer import encode_native_glb
+from flint.assets.hdr_image import decode_hdr_or_exr, encode_exr_fp16
+from flint.assets.model import NativeMesh, NativeModel
+from flint.assets.usd_io import export_usda, export_usdc, export_usdz, import_usda, import_usdc, import_usdz
 from flint.assets.webp import decode_webp
+from flint.core.math import Vec3
 from flint.net.bitpack import BitReader
 from flint.net.channel import NetChannel
 from flint.net.socket_udp import DatagramView, NetEndpoint
+from flint.platform.os import list_directory, read_bytes
 from flint.procedural.dxf import parse_dxf
 from flint.studio.mp4_muxer import extract_mp4_sample, inspect_mp4_bytes
 
@@ -351,6 +361,142 @@ def fuzz_net(iters: Int, seed: UInt64) -> FuzzStats:
     return stats^
 
 
+def _load_corpus_seeds(prefix: String, suffix: String) -> List[List[UInt8]]:
+    """Loads committed deterministic seeds from `tests/fuzz_corpus/` matching `prefix` or `suffix`."""
+    var seeds = List[List[UInt8]]()
+    var corpus_dir = "tests/fuzz_corpus"
+    var entries = list_directory(corpus_dir)
+    for i in range(len(entries)):
+        var name = entries[i]
+        var low = name.lower()
+        if (prefix.byte_length() > 0 and low.startswith(prefix)) or (suffix.byte_length() > 0 and low.endswith(suffix)):
+            var raw = read_bytes(corpus_dir + "/" + name)
+            if len(raw) > 0:
+                seeds.append(raw^)
+    return seeds^
+
+
+def _minimal_tri_model() -> NativeModel:
+    var m = NativeMesh()
+    m.name = "SeedTri"
+    m.positions = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+    ]
+    m.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    m.texcoords = [
+        Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0),
+    ]
+    m.indices = [0, 1, 2]
+    var mdl = NativeModel()
+    mdl.meshes.append(m^)
+    return mdl^
+
+
+def _exr_seeds() -> List[List[UInt8]]:
+    var seeds = _load_corpus_seeds("exr_", ".exr")
+    if len(seeds) == 0:
+        var px = List[Vec3]()
+        px.append(Vec3(1.0, 0.5, 0.25))
+        px.append(Vec3(0.25, 0.75, 1.5))
+        px.append(Vec3(0.5, 0.25, 0.1))
+        px.append(Vec3(2.0, 1.0, 0.5))
+        seeds.append(encode_exr_fp16(px, 2, 2))
+    # Add an adversarial minimal OpenEXR magic header seed
+    seeds.append(_str_to_bytes("\x76\x2F\x31\x01\x02\x00\x00\x00channels\x00chlist\x00\x01\x00\x00\x00\x00\x00"))
+    return seeds^
+
+
+def _glb_seeds() -> List[List[UInt8]]:
+    var seeds = _load_corpus_seeds("glb_", ".glb")
+    if len(seeds) == 0:
+        var mdl = _minimal_tri_model()
+        seeds.append(encode_native_glb(mdl))
+    # Adversarial minimal GLB header with JSON chunk
+    seeds.append(_str_to_bytes("glTF\x02\x00\x00\x00\x24\x00\x00\x00\x10\x00\x00\x00JSON{\"asset\":{}}    "))
+    return seeds^
+
+
+def _usd_seeds() -> List[List[UInt8]]:
+    var seeds = _load_corpus_seeds("usd_", "")
+    if len(seeds) == 0:
+        var mdl = _minimal_tri_model()
+        seeds.append(_str_to_bytes(export_usda(mdl)))
+        seeds.append(export_usdc(mdl))
+        seeds.append(export_usdz(mdl))
+    # Adversarial Crate magic header seed
+    seeds.append(_str_to_bytes("PXR-USDC\x00\x08\x00\x00\x00\x00\x00\x00\x58\x00\x00\x00\x00\x00\x00\x00"))
+    return seeds^
+
+
+def fuzz_exr(iters: Int, seed: UInt64) -> FuzzStats:
+    var stats = FuzzStats("exr")
+    var rng = FuzzRng(seed ^ UInt64(0x7777))
+    var seeds = _exr_seeds()
+    for i in range(iters):
+        ref base = seeds[i % len(seeds)]
+        var data = _mutate_bytes(rng, base, i, max_len=2048)
+        var img = decode_hdr_or_exr(data)
+        var ok = img.width > 0 and img.height > 0 and len(img.pixels) == img.width * img.height
+        if ok:
+            stats.valid_decodes += 1
+        else:
+            stats.rejected_decodes += 1
+        stats.iterations += 1
+        stats.mix(UInt64(img.width) ^ (UInt64(img.height) << 16) ^ UInt64(len(data)))
+    return stats^
+
+
+def fuzz_glb(iters: Int, seed: UInt64) -> FuzzStats:
+    var stats = FuzzStats("glb")
+    var rng = FuzzRng(seed ^ UInt64(0x8888))
+    var seeds = _glb_seeds()
+    for i in range(iters):
+        ref base = seeds[i % len(seeds)]
+        var data = _mutate_bytes(rng, base, i, max_len=4096)
+        var mdl = parse_native_glb(data, "fuzz.glb")
+        var ok = mdl.loaded() and len(mdl.meshes) > 0
+        if ok:
+            stats.valid_decodes += 1
+        else:
+            stats.rejected_decodes += 1
+        stats.iterations += 1
+        stats.mix(UInt64(len(mdl.meshes)) ^ (UInt64(len(mdl.nodes)) << 8) ^ UInt64(len(data)))
+    return stats^
+
+
+def fuzz_usd(iters: Int, seed: UInt64) -> FuzzStats:
+    var stats = FuzzStats("usd")
+    var rng = FuzzRng(seed ^ UInt64(0x9999))
+    var seeds = _usd_seeds()
+    for i in range(iters):
+        ref base = seeds[i % len(seeds)]
+        var data = _mutate_bytes(rng, base, i, max_len=4096)
+        var sc_c = import_usdc(data)
+        var sc_z = import_usdz(data)
+        var sc_a = import_usda(_bytes_to_ascii_string(data))
+        var ok = sc_c.valid or sc_z.valid or sc_a.valid
+        if ok:
+            stats.valid_decodes += 1
+        else:
+            stats.rejected_decodes += 1
+        stats.iterations += 1
+        stats.mix(
+            UInt64(len(sc_c.model.meshes))
+            ^ (UInt64(len(sc_z.model.meshes)) << 8)
+            ^ (UInt64(len(sc_a.model.meshes)) << 16)
+            ^ UInt64(len(data))
+        )
+    return stats^
+
+
 def run_fuzz_suite(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
     var results = List[FuzzStats]()
     if target == "all" or target == "flpk":
@@ -365,6 +511,12 @@ def run_fuzz_suite(target: String, iters: Int, seed: UInt64) -> List[FuzzStats]:
         results.append(fuzz_dxf(iters, seed))
     if target == "all" or target == "net":
         results.append(fuzz_net(iters, seed))
+    if target == "all" or target == "exr":
+        results.append(fuzz_exr(iters, seed))
+    if target == "all" or target == "glb":
+        results.append(fuzz_glb(iters, seed))
+    if target == "all" or target == "usd":
+        results.append(fuzz_usd(iters, seed))
     return results^
 
 
@@ -387,7 +539,7 @@ def main() raises:
             target = String(args[idx + 1])
             idx += 2
         elif a == "-h" or a == "--help":
-            print("Usage: fuzz_tool [--iters N] [--seed S] [--target all|flpk|b3dm|webp|mp4|dxf|net]")
+            print("Usage: fuzz_tool [--iters N] [--seed S] [--target all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd]")
             return
         else:
             raise Error("Unknown fuzz_tool option: " + a)
@@ -402,8 +554,11 @@ def main() raises:
         and target != "mp4"
         and target != "dxf"
         and target != "net"
+        and target != "exr"
+        and target != "glb"
+        and target != "usd"
     ):
-        raise Error("Unknown --target '" + target + "' (expected all|flpk|b3dm|webp|mp4|dxf|net)")
+        raise Error("Unknown --target '" + target + "' (expected all|flpk|b3dm|webp|mp4|dxf|net|exr|glb|usd)")
 
     var results = run_fuzz_suite(target, iters, seed)
     var total_iters = 0

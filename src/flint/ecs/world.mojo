@@ -18,6 +18,7 @@ from std.atomic import Atomic, Ordering
 from std.collections import Dict, List
 from std.ffi import external_call, _Global
 from std.sys import size_of, align_of
+from std.sys.info import CompilationTarget
 from flint.core.detsort import stable_order, mix64
 from flint.core.ecs import EntityHandle, ECB_PROV_GEN, run_parallel_ctx
 from flint.core.jobs import JobPool, MAX_WORKERS
@@ -669,7 +670,8 @@ def _init_ecs_rt_ctrl() -> Int:
     var p = Pointer[Int64, origin=MutAnyOrigin](unsafe_from_address=ctrl)
     for i in range(8):
         p[unsafe_offset=i] = 0
-    _ = external_call["pthread_atfork", Int32](Int(0), Int(0), _ecs_rt_on_child_fork)
+    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        _ = external_call["pthread_atfork", Int32](Int(0), Int(0), _ecs_rt_on_child_fork)
     return ctrl
 
 
@@ -750,7 +752,11 @@ def _ecs_runtime_ensure() -> Bool:
                     return False
                 backing_ptr[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(blk))
             _ = external_call["memset", Int](blk, Int32(0), _ECS_RUNTIME_BYTES)
-            var cur_pid = Int(external_call["getpid", Int32]())
+            var cur_pid: Int
+            comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
+                cur_pid = Int(external_call["getpid", Int32]())
+            else:
+                cur_pid = Int(external_call["_getpid", Int32]())
             _rt_word_at(blk, _RT_PID_OFF)[unsafe_offset=0].store[ordering=Ordering.RELEASE](
                 Int64(cur_pid)
             )

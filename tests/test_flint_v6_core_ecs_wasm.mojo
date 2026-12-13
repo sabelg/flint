@@ -23,6 +23,7 @@ from std.testing import assert_equal, assert_false, assert_true
 from flint.app.engine_app import (
     AppConfig,
     EngineApp,
+    FixedTime,
     ModEventsResource,
     ModHostBridgePlugin,
     ModHostBridgeStateResource,
@@ -140,10 +141,14 @@ from flint.core.cvars import (
     CVarRegistry,
 )
 from flint.core.crash import (
+    DwarfLineRow,
     ElfSymbol,
     format_profiler_flight_recorder,
+    parse_elf64_dwarf_line,
     parse_elf64_symtab,
+    resolve_dwarf_line,
     symbolize_address_elf,
+    symbolize_crash_backtrace,
 )
 from flint.core.detmath import (
     CANONICAL_QNAN_F32_BITS,
@@ -157,12 +162,16 @@ from flint.core.detmath import (
     det_atan,
     det_cos,
     det_cos_f64,
+    det_cos_simd,
     det_exp,
     det_exp_f64,
+    det_exp_simd,
     det_log_f64,
+    det_log_simd,
     det_pow_f64,
     det_sin,
     det_sin_f64,
+    det_sin_simd,
     det_sqrt_f64,
     hash_canonical_f32,
     hash_canonical_f64,
@@ -176,10 +185,12 @@ from flint.core.detsort import (
     f32_to_sortable_u32,
     sortable_u32_to_f32,
     stable_order_f32_into,
+    stable_order_f64_into,
     stable_order_into,
 )
 from flint.core.math import DMat4, DQuat, DVec3
-from flint.core.transform import dtrs
+from flint.core.transform import daffine_inverse, dtransform_normal, dtrs
+from flint.net.plugin import NetConfigResource
 from flint.core.perf_history import format_memory_rss_counter, sample_memory_rss_mb
 from flint.core.profiler import read_proc_statm_rss_mb
 from flint.devtools.mcp_server import (
@@ -841,8 +852,8 @@ def test_pillar4_detmath_hardening() raises:
     var player_pos = DetVec3f64(6_371_003.0, 4.0, 0.0)
     assert_true(abs(earth_origin.distance_to(player_pos) - 5.0) < 1e-12)
     var rel = player_pos.relative_f32(earth_origin)
-    assert_true(abs(rel[0] - Float32(3.0)) < Float32(1e-6))
-    assert_true(abs(rel[1] - Float32(4.0)) < Float32(1e-6))
+    assert_true(abs(rel.x - Float32(3.0)) < Float32(1e-6))
+    assert_true(abs(rel.y - Float32(4.0)) < Float32(1e-6))
     var ux = DetVec3f64(1.0, 0.0, 0.0)
     var uy = DetVec3f64(0.0, 1.0, 0.0)
     var uz = ux.cross(uy)
@@ -1343,7 +1354,12 @@ def test_pillar6_wasm32_sandbox_and_engine_app() raises:
     var hp_tid_cap = world_cap.register_component[ModHealth]()
     var e_cap = world_cap.spawn_empty()
     _ = world_cap.insert[ModHealth](e_cap, ModHealth(Float32(50.0), 0))
+    var hp_schema_p6 = PodComponentSchema("ModHealth", 8)
+    hp_schema_p6.component_hash = ModHealth.COMPONENT_ID
+    assert_true(hp_schema_p6.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(hp_schema_p6.add_field(PodFieldDesc("bonus", POD_FIELD_INT, 4, 4)))
     var ro_vm = ModSandboxVm(ModManifest("ro-mod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=50000))
+    ro_vm.pod_schemas.append(hp_schema_p6.copy())
     ro_vm.load_wasm(v1_wasm, allow_unsigned=True)
     var exposed_cap: List[Int] = [hp_tid_cap]
     assert_equal(ro_vm.call_export_with_world("on_step", world_cap, exposed_cap), TRAP_CAPABILITY_DENIED)
@@ -1352,6 +1368,9 @@ def test_pillar6_wasm32_sandbox_and_engine_app() raises:
     # 5. Live ECS entity mutation, UI, Events, Logs + Hot-Swap + Unload inside EngineApp & Schedule!
     var app = EngineApp(AppConfig(title="v6-wasm-test", headless=True, worker_threads=2))
     var hp_tid = app.register_component[ModHealth]()
+    var pod_reg_p6 = PodSchemaRegistryResource()
+    pod_reg_p6.schemas.append(hp_schema_p6.copy())
+    app.insert_resource[PodSchemaRegistryResource](pod_reg_p6^)
     var e1 = app.world.spawn_empty()
     var e2 = app.world.spawn_empty()
     _ = app.world.insert[ModHealth](e1, ModHealth(Float32(100.0), 1))
@@ -1973,6 +1992,13 @@ def test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin() raises:
     # 1. (#25) 512-Frame Wasm Mod Soft-Lock Fix: 600 ticks emitting UI/event/log EVERY tick!
     var app = EngineApp(AppConfig(title="v7-drain-test", headless=True, worker_threads=2))
     var hp_tid = app.register_component[ModHealth]()
+    var pod_reg_p8 = PodSchemaRegistryResource()
+    var hp_schema_p8 = PodComponentSchema("ModHealth", 8)
+    hp_schema_p8.component_hash = ModHealth.COMPONENT_ID
+    assert_true(hp_schema_p8.add_field(PodFieldDesc("hp", POD_FIELD_F32, 0, 4)))
+    assert_true(hp_schema_p8.add_field(PodFieldDesc("bonus", POD_FIELD_INT, 4, 4)))
+    pod_reg_p8.schemas.append(hp_schema_p8^)
+    app.insert_resource[PodSchemaRegistryResource](pod_reg_p8^)
     var e1 = app.world.spawn_empty()
     _ = app.world.insert[ModHealth](e1, ModHealth(Float32(100.0), Int32(0)))
     var wasm_loop = _build_wasm_ecs_mod(Float32(1.0), "HUD:600")
@@ -2765,6 +2791,272 @@ def test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin() raises:
     print("  [PASS] (10) Round 5 v9: Ed25519+ModHostBridgePlugin+call_indirect+despawn+PodSchema, QueryCache+FlintHeap+JobPool MEM_FRAME, flint.core.schema TLV/min_reader, WorldOrigin cache+streamer")
 
 
+def _build_synthetic_elf64_with_dwarf_line(
+    sym_name: String, sym_addr: UInt64, sym_size: UInt64, src_file: String, src_line: Int
+) -> List[UInt8]:
+    """Builds a minimal valid ELF64 binary with `.symtab`, `.strtab`, `.shstrtab`, and DWARF v4 `.debug_line`."""
+    var shstr = List[UInt8]()
+    shstr.append(UInt8(0))
+    var off_shstr_name = len(shstr)
+    for b in String(".shstrtab").as_bytes(): shstr.append(b)
+    shstr.append(UInt8(0))
+    var off_strtab_name = len(shstr)
+    for b in String(".strtab").as_bytes(): shstr.append(b)
+    shstr.append(UInt8(0))
+    var off_symtab_name = len(shstr)
+    for b in String(".symtab").as_bytes(): shstr.append(b)
+    shstr.append(UInt8(0))
+    var off_dline_name = len(shstr)
+    for b in String(".debug_line").as_bytes(): shstr.append(b)
+    shstr.append(UInt8(0))
+
+    var strtab = List[UInt8]()
+    strtab.append(UInt8(0))
+    var off_sym_str = len(strtab)
+    for b in sym_name.as_bytes(): strtab.append(b)
+    strtab.append(UInt8(0))
+
+    # 2 Elf64_Sym entries (null + sym_name) = 48 bytes
+    var symtab = List[UInt8](length=48, fill=UInt8(0))
+    var s0 = 24
+    symtab[s0] = UInt8(off_sym_str & 0xFF)
+    symtab[s0 + 1] = UInt8((off_sym_str >> 8) & 0xFF)
+    symtab[s0 + 4] = UInt8(0x12)  # STB_GLOBAL | STT_FUNC
+    for i in range(8):
+        symtab[s0 + 8 + i] = UInt8((sym_addr >> UInt64(i * 8)) & 0xFF)
+        symtab[s0 + 16 + i] = UInt8((sym_size >> UInt64(i * 8)) & 0xFF)
+
+    # Build DWARF v4 .debug_line unit:
+    # Header body: min_inst_len(1), max_ops(1), default_is_stmt(1), line_base(-5), line_range(14), opcode_base(13)
+    var hdr_body = List[UInt8]()
+    hdr_body.append(UInt8(1))   # min_inst_len
+    hdr_body.append(UInt8(1))   # max_ops_per_inst
+    hdr_body.append(UInt8(1))   # default_is_stmt
+    hdr_body.append(UInt8(251)) # line_base = -5 (int8)
+    hdr_body.append(UInt8(14))  # line_range = 14
+    hdr_body.append(UInt8(13))  # opcode_base = 13
+    var std_lens: List[UInt8] = [0, 1, 1, 1, 1, 0, 0, 0, 1, 0, 0, 1]
+    for k in range(len(std_lens)):
+        hdr_body.append(std_lens[k])
+    # include_directories: empty terminator
+    hdr_body.append(UInt8(0))
+    # file_names: src_file\0 + dir=0 + mtime=0 + size=0 + terminator 0
+    for b in src_file.as_bytes(): hdr_body.append(b)
+    hdr_body.append(UInt8(0))
+    hdr_body.append(UInt8(0)); hdr_body.append(UInt8(0)); hdr_body.append(UInt8(0))
+    hdr_body.append(UInt8(0))
+
+    # Line Number Program:
+    # 1. DW_LNE_set_address (sym_addr)
+    var prog = List[UInt8]()
+    prog.append(UInt8(0)); prog.append(UInt8(9)); prog.append(UInt8(2))
+    for i in range(8):
+        prog.append(UInt8((sym_addr >> UInt64(i * 8)) & 0xFF))
+    # 2. DW_LNS_advance_line (src_line - 1) via unsigned 7-bit SLEB128 (valid for small positive deltas)
+    var delta = src_line - 1
+    prog.append(UInt8(3))
+    var more = True
+    var v = delta
+    while more:
+        var b = v & 0x7F
+        v >>= 7
+        if (v == 0 and (b & 0x40) == 0) or (v == -1 and (b & 0x40) != 0):
+            more = False
+        else:
+            b |= 0x80
+        prog.append(UInt8(b))
+    # 3. DW_LNS_copy -> emits row at (sym_addr, src_file, src_line)
+    prog.append(UInt8(1))
+    # 4. DW_LNS_advance_pc (sym_size) + DW_LNE_end_sequence
+    prog.append(UInt8(2))
+    var adv = sym_size
+    while True:
+        var b = UInt8(adv & UInt64(0x7F))
+        adv >>= 7
+        if adv != 0:
+            b |= UInt8(0x80)
+        prog.append(b)
+        if adv == 0:
+            break
+    prog.append(UInt8(0)); prog.append(UInt8(1)); prog.append(UInt8(1))
+
+    var dline = List[UInt8]()
+    var unit_len = 2 + 4 + len(hdr_body) + len(prog)
+    for i in range(4): dline.append(UInt8((unit_len >> (i * 8)) & 0xFF))
+    dline.append(UInt8(4)); dline.append(UInt8(0))  # DWARF v4
+    var hlen = len(hdr_body)
+    for i in range(4): dline.append(UInt8((hlen >> (i * 8)) & 0xFF))
+    for b in hdr_body: dline.append(b)
+    for b in prog: dline.append(b)
+
+    # Assemble ELF64 file: [64B ehdr][shstr][strtab][symtab][dline][5 * 64B shdrs]
+    var off_shstr = 64
+    var off_strtab = off_shstr + len(shstr)
+    var off_symtab = off_strtab + len(strtab)
+    var off_dline = off_symtab + len(symtab)
+    var off_shdrs = off_dline + len(dline)
+    var total = off_shdrs + 5 * 64
+    var elf = List[UInt8](length=total, fill=UInt8(0))
+    elf[0] = 0x7F; elf[1] = 0x45; elf[2] = 0x4C; elf[3] = 0x46
+    elf[4] = 2; elf[5] = 1; elf[6] = 1
+    _write_u64_le_buf(elf, 40, UInt64(off_shdrs))
+    elf[58] = 64; elf[59] = 0   # e_shentsize
+    elf[60] = 5; elf[61] = 0    # e_shnum
+    elf[62] = 1; elf[63] = 0    # e_shstrndx = 1
+    for i in range(len(shstr)): elf[off_shstr + i] = shstr[i]
+    for i in range(len(strtab)): elf[off_strtab + i] = strtab[i]
+    for i in range(len(symtab)): elf[off_symtab + i] = symtab[i]
+    for i in range(len(dline)): elf[off_dline + i] = dline[i]
+
+    def _put_shdr(mut buf: List[UInt8], idx: Int, sh_base: Int, name_off: Int, sh_type: Int, f_off: Int, f_sz: Int, link: Int, entsz: Int):
+        var b = sh_base + idx * 64
+        for k in range(4):
+            buf[b + k] = UInt8((name_off >> (k * 8)) & 0xFF)
+            buf[b + 4 + k] = UInt8((sh_type >> (k * 8)) & 0xFF)
+            buf[b + 40 + k] = UInt8((link >> (k * 8)) & 0xFF)
+        _write_u64_le_buf(buf, b + 24, UInt64(f_off))
+        _write_u64_le_buf(buf, b + 32, UInt64(f_sz))
+        _write_u64_le_buf(buf, b + 56, UInt64(entsz))
+
+    _put_shdr(elf, 1, off_shdrs, off_shstr_name, 3, off_shstr, len(shstr), 0, 0)      # SHT_STRTAB (.shstrtab)
+    _put_shdr(elf, 2, off_shdrs, off_strtab_name, 3, off_strtab, len(strtab), 0, 0)   # SHT_STRTAB (.strtab)
+    _put_shdr(elf, 3, off_shdrs, off_symtab_name, 2, off_symtab, len(symtab), 2, 24)  # SHT_SYMTAB (.symtab)
+    _put_shdr(elf, 4, off_shdrs, off_dline_name, 1, off_dline, len(dline), 0, 0)      # SHT_PROGBITS (.debug_line)
+    return elf^
+
+
+def test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. Parametric det_*_simd[DType.float64, 4] & [DType.float32, 4] bit-exact with scalar + DetVec3f64 == DVec3
+    var v64 = SIMD[DType.float64, 4](0.25, 1.5, -2.25, 1_000_000.0)
+    var s64 = det_sin_simd[DType.float64, 4](v64)
+    var c64 = det_cos_simd[DType.float64, 4](v64)
+    for lane in range(4):
+        assert_equal(f64_bits(s64[lane]), f64_bits(det_sin_f64(v64[lane])))
+        assert_equal(f64_bits(c64[lane]), f64_bits(det_cos_f64(v64[lane])))
+    var ve64 = SIMD[DType.float64, 4](-3.5, 0.0, 1.25, 12.75)
+    var e64 = det_exp_simd[DType.float64, 4](ve64)
+    for lane in range(4):
+        assert_equal(f64_bits(e64[lane]), f64_bits(det_exp_f64(ve64[lane])))
+    var vl64 = SIMD[DType.float64, 4](0.125, 1.0, 2.718281828459045, 1024.5)
+    var l64 = det_log_simd[DType.float64, 4](vl64)
+    for lane in range(4):
+        assert_equal(f64_bits(l64[lane]), f64_bits(det_log_f64(vl64[lane])))
+
+    # daffine_inverse & dtransform_normal
+    var dm = dtrs(DVec3(1000.0, -50.0, 2500.0), DQuat.identity(), DVec3(2.0, 0.5, 4.0))
+    var dm_inv = daffine_inverse(dm)
+    var pt = DVec3(12.5, -3.25, 7.75)
+    var rt_pt = dm_inv.transform_point(dm.transform_point(pt))
+    assert_true(rt_pt.distance_to(pt) < 1e-10)
+    var dn = dtransform_normal(dm, DVec3(1.0, 1.0, 0.0).normalized())
+    assert_true(abs(dn.length() - 1.0) < 1e-12)
+    # Non-uniform scale (2, 0.5, 4) -> inverse transpose scales normal by (0.5, 2.0, 0.25) -> y > x
+    assert_true(dn.y > dn.x * 3.5)
+
+    # stable_order_f64_into
+    var f64_keys: List[Float64] = [3.5, -0.0, 0.0, -10.25, 3.5, 1.0]
+    var ord64 = List[Int]()
+    var scr64 = List[Int]()
+    var enc64 = List[UInt64]()
+    stable_order_f64_into(f64_keys, ord64, scr64, enc64)
+    assert_equal(ord64[0], 3)  # -10.25
+    assert_equal(ord64[4], 0)  # first 3.5 stays before second 3.5 (stable)
+    assert_equal(ord64[5], 4)
+
+    # 2. Pure-Mojo DWARF .debug_line state machine inside symbolize_crash_backtrace
+    var dwarf_elf = _build_synthetic_elf64_with_dwarf_line("hero_tick", UInt64(0x401000), UInt64(0x80), "src/hero.mojo", 42)
+    var d_rows = parse_elf64_dwarf_line(dwarf_elf)
+    assert_true(len(d_rows) >= 2)
+    var loc_hit = resolve_dwarf_line(d_rows, UInt64(0x401014))
+    assert_true(loc_hit[0] and loc_hit[1] == "src/hero.mojo" and loc_hit[2] == 42)
+    var bt_syms = symbolize_crash_backtrace(dwarf_elf, [UInt64(0x401014)])
+    assert_equal(len(bt_syms), 1)
+    assert_equal(bt_syms[0], "hero_tick+0x14 at src/hero.mojo:42")
+
+    # 3. EngineApp.step_one_frame: 1 Hz RSS_MB + FrameTime_us counters, flight recorder cadence, & NetConfigResource clock pacing
+    var prof_path = "/tmp/flint_v10_counters_" + String(pid) + ".json"
+    var app_p = EngineApp(
+        AppConfig(
+            title="v10-telemetry-test",
+            headless=True,
+            worker_threads=1,
+            enable_profiler=True,
+            profile_path=prof_path,
+        )
+    )
+    app_p.insert_resource(NetConfigResource())
+    app_p.startup()
+    # Default 1x scale + 1 frame of 1/60s -> 1 fixed tick
+    app_p.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(app_p.profiler.counters_ingested >= 2)  # RSS_MB + FrameTime_us on frame 1
+    assert_true(app_p._flight_recorder_updates >= 1)
+    var ticks_after_1 = app_p.resources.get_ptr[FixedTime]().value()[unsafe_offset=0].tick_count
+    assert_equal(ticks_after_1, UInt64(1))
+    # Pace clock at 2.0x + step_delta=+1 -> 2 + 1 = 3 fixed ticks on next 1/60s frame!
+    ref net_cfg = app_p.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0]
+    net_cfg.clock_time_scale = Float32(2.0)
+    net_cfg.clock_step_delta = 1
+    app_p.step_one_frame(Float32(1.0 / 60.0))
+    var ticks_after_2 = app_p.resources.get_ptr[FixedTime]().value()[unsafe_offset=0].tick_count
+    assert_equal(ticks_after_2 - ticks_after_1, UInt64(3))
+    assert_equal(net_cfg.clock_step_delta, 0)  # consumed cleanly
+    app_p.shutdown()
+    var trace_bytes = read_bytes(prof_path)
+    var trace_txt = String(unsafe_from_utf8=trace_bytes)
+    assert_true(trace_txt.find('"ph":"C"') >= 0)
+    assert_true(trace_txt.find("RSS_MB") >= 0)
+    assert_true(trace_txt.find("FrameTime_us") >= 0)
+    _ = remove_file(prof_path)
+
+    # 4. ModSandboxVm.require_pod_schema == True by default (blocks unschematized ECS reads)
+    var def_vm = ModSandboxVm(ModManifest("def-pod", "1.0.0", MOD_CAP_ECS_READ, fuel_limit=10000))
+    assert_true(def_vm.require_pod_schema)
+    var w_un = World()
+    var tid_un = w_un.register_component[ModHealth]()
+    var e_un = w_un.spawn_empty()
+    _ = w_un.insert[ModHealth](e_un, ModHealth(Float32(77.0), 1))
+    def_vm.load_wasm(_build_wasm_read_f32_at_offset(0), allow_unsigned=True)
+    assert_equal(def_vm.call_export_with_world("probe", w_un, [tid_un]), TRAP_BOUNDS)
+
+    # 5. WorldCellStreamer.unload_all threads origin_x / origin_z when checkpointing!
+    var u_dir = "/tmp/flint_v10_unload_origin_" + String(pid)
+    _ = make_dirs(u_dir)
+    var uw = World()
+    register_transform_components(uw)
+    var ureg = ComponentRegistry()
+    ureg.register[LocalTransform]()
+    ureg.register[CellActor]()
+    var u_sc_path = u_dir + "/c_4_2.flscnb"
+    var u_empty_sc = Scene("c_4_2")
+    var u_empty_w = World()
+    assert_true(u_empty_sc.save_flscnb_file(u_sc_path, u_empty_w, ureg))
+    var u_assets = AssetServer()
+    u_assets.loose_root = u_dir
+    u_assets.index_loose_directory()
+    var u_stream = WorldCellStreamer(cell_size=64.0, radius=0, save_directory=u_dir)
+    u_stream.define_cell(WorldCell("c_4_2", 4, 2, "c_4_2.flscnb"))
+    _ = u_stream.update(uw, ureg, u_assets, Vec3(10.0, 0.0, 5.0), origin_x=256.0, origin_z=128.0)
+    var ue = uw.spawn_empty()
+    _ = uw.insert[LocalTransform](ue, LocalTransform(Vec3(10.0, 2.0, 5.0)))
+    _ = uw.insert[CellActor](ue, CellActor("tower"))
+    u_stream.adopt(uw, "c_4_2", ue)
+    u_stream.unload_all(uw, ureg, origin_x=256.0, origin_z=128.0)
+    assert_equal(u_stream.resident_count(), 0)
+    assert_true(u_stream.saves >= 1)
+    # Reload at origin (0, 0) -> world coords (266, 2, 133) preserved!
+    _ = u_stream.update(uw, ureg, u_assets, Vec3(266.0, 0.0, 133.0), origin_x=0.0, origin_z=0.0)
+    var ue2 = u_stream.resolve(uw, "c_4_2/tower")
+    assert_true(ue2.valid())
+    var ult2 = uw.get_ptr[LocalTransform](ue2).value()[unsafe_offset=0]
+    assert_true(abs(ult2.translation.x - Float32(266.0)) < Float32(1e-3))
+    assert_true(abs(ult2.translation.z - Float32(133.0)) < Float32(1e-3))
+    _ = remove_file(u_sc_path)
+    _ = remove_file(u_stream._save_path(0))
+    print("  [PASS] (11) Round 6 v10: parametric detmath F64 SIMD, daffine_inverse/dtransform_normal, stable_order_f64_into, DWARF .debug_line, 1Hz RSS/FrameTime/flight-recorder, NetConfig clock pacing, require_pod_schema=True, unload_all origin")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -2777,4 +3069,5 @@ def main() raises:
     test_pillar8_v7_core_cvars_wasm_drain_ed25519_schema_origin()
     test_pillar9_v8_cvars_detmath_detsort_crash_origin()
     test_pillar10_v9_cutover_wasm_bridge_querycache_heap_schema_origin()
+    test_pillar11_v10_parametric_detmath_dwarf_profiler_clock_sandbox()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")
