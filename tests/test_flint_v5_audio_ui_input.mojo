@@ -101,6 +101,12 @@ from flint.platform.audio import (
     AAUDIO_PERFORMANCE_MODE_LOW_LATENCY,
     configure_ios_audio_session,
     set_audio_session_active,
+    AudioSpscQueue,
+    AudioCommand,
+    K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
+    configure_coreaudio_buffer_frame_size,
+    CoreAudioOutputRing,
+    MobilePlatformInsets,
 )
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
@@ -130,6 +136,12 @@ from flint.platform.kms import (
     VT_PROCESS,
     VT_MODE_BYTES,
     pack_vt_mode,
+    DRM_PLANE_RES_BYTES,
+    DRM_PLANE_BYTES,
+    DRM_PLANE_TYPE_PRIMARY,
+    DRM_PLANE_TYPE_CURSOR,
+    pack_drm_get_plane_res,
+    pack_drm_get_plane,
 )
 from flint.input.hidraw import (
     GameControllerDb,
@@ -159,15 +171,19 @@ from flint.input.evdev import (
 )
 from flint.platform.speech import (
     SpeechQueue,
+    SpeechQueueResource,
     SPEECH_PRIO_LOW,
     SPEECH_PRIO_NORMAL,
     SPEECH_PRIO_HIGH,
     SPEECH_PRIO_CRITICAL,
     SPEECH_ROUTE_FORMANT,
+    _build_dbus_hello_frame,
     _build_atspi2_announcement_frame,
     _dbus_hex_uid,
 )
 from flint.platform.win32_audio import (
+    VTBL_ENUM_GET_DEVICE,
+    wasapi_should_use_explicit_device,
     enumerate_wasapi_output_devices,
     win32_pack_pkey_device_friendly_name,
 )
@@ -294,6 +310,7 @@ from flint.platform.x11 import (
     parse_randr_screen_resources_reply,
     parse_randr_crtc_info_reply,
     parse_randr_output_info_reply,
+    x11_pacing_remaining_ms,
 )
 from flint.platform.vulkan import VulkanGpu, get64, put32, put64
 from flint.platform.amdgpu import GpuBuffer
@@ -302,7 +319,13 @@ from flint.platform.input import (
     PAD_A,
     PAD_B,
     PAD_X,
+    PAD_Y,
     PAD_LB,
+    PAD_LT,
+    PAD_RT,
+    PAD_START,
+    PAD_BACK,
+    VENDOR_ID_NINTENDO,
     PAD_UP,
     PAD_DOWN,
     PAD_STICK_UP,
@@ -432,6 +455,11 @@ from flint.input import (
     INPUT_DEV_SONY,
     InputContext,
     InputMap,
+)
+from flint.input.input_map import (
+    INPUT_DEV_SWITCH,
+    BIND_MOUSE_WHEEL_1D,
+    InputBinding,
 )
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.net import NetTransport, UdpSocket
@@ -6055,6 +6083,208 @@ def test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover() raises:
     app_c.shutdown()
 
 
+def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
+    # 1. KMS atomic plane discovery packers, has_atomic_primary_plane(), and symmetrical VT pause/resume
+    var pres = pack_drm_get_plane_res(0x1000, 4)
+    assert_equal(len(pres), DRM_PLANE_RES_BYTES)
+    var gpl = pack_drm_get_plane(42)
+    assert_equal(len(gpl), DRM_PLANE_BYTES)
+    assert_equal(Int(gpl[0]), 42)
+    assert_equal(DRM_PLANE_TYPE_PRIMARY, 1)
+    assert_equal(DRM_PLANE_TYPE_CURSOR, 2)
+
+    var kw = KmsWindow()
+    assert_false(kw.has_atomic_primary_plane())
+    kw.atomic_enabled = True
+    kw.primary_plane_id = 31
+    kw.prop_plane_fb_id = 101
+    kw.prop_plane_crtc_id = 102
+    assert_false(kw.has_atomic_primary_plane())  # Requires SRC_* and CRTC_* geometry props too
+    kw.prop_plane_src_x = 103
+    kw.prop_plane_src_y = 104
+    kw.prop_plane_src_w = 105
+    kw.prop_plane_src_h = 106
+    kw.prop_plane_crtc_x = 107
+    kw.prop_plane_crtc_y = 108
+    kw.prop_plane_crtc_w = 109
+    kw.prop_plane_crtc_h = 110
+    assert_true(kw.has_atomic_primary_plane())
+    kw.hw_cursor_handle = 7
+    kw.hw_cursor_w = 32
+    kw.hw_cursor_h = 32
+    kw.hw_cursor_last_x = 120
+    kw.hw_cursor_last_y = 80
+    kw.hw_cursor_active = True
+    kw.hw_cursor_shown = True
+    kw.vrr_capable = True
+    kw.vrr_enabled = True
+    kw.evdev_paused = False
+    kw.session_paused = False
+    kw._pause_session_devices()
+    assert_true(kw.evdev_paused)
+    assert_true(kw.session_paused)
+    assert_false(kw.hw_cursor_shown)
+    kw._resume_session_devices()
+    assert_false(kw.evdev_paused)
+    assert_false(kw.session_paused)
+    kw.close()
+
+    # 2. X11 ShmCompletion pacing: x11_pacing_remaining_ms never wakes early ahead of RANDR target interval
+    var rem_100 = x11_pacing_remaining_ms(1.000, 1.000, 100.0)
+    assert_true(rem_100 >= 9 and rem_100 <= 10)
+    assert_equal(x11_pacing_remaining_ms(1.000, 1.010, 100.0), 0)
+    assert_equal(x11_pacing_remaining_ms(1.000, 1.020, 100.0), 0)
+    var xsv = List[Int32](length=2, fill=-1)
+    assert_equal(external_call["socketpair", Int32](Int32(1), Int32(1 | 0x800), Int32(0), Int(xsv.unsafe_ptr())), Int32(0))
+    var xw = X11Window()
+    xw.fd = Int(xsv[0])
+    xw.window_id = 10
+    xw.gc_id = 11
+    xw.width = 2
+    xw.height = 2
+    xw.max_req_words = 16384
+    xw.shm_available = False
+    xw.shm_first_event = 65
+    xw.shm_busy0 = True
+    xw.uncapped = False
+    xw.refresh_hz = 250.0  # 4 ms target frame interval
+    xw.last_present_at = get_time()
+    # Inject a synthetic ShmCompletion event immediately on the peer socket before calling present()
+    var shm_ev = List[UInt8](length=32, fill=0)
+    shm_ev[0] = UInt8(65)
+    assert_equal(Int(external_call["write", Int64](xsv[1], shm_ev.unsafe_ptr(), Int64(32))), 32)
+    var px = List[UInt32](length=4, fill=UInt32(0xFF112233))
+    var t_p0 = get_time()
+    xw.present(px, 2, 2)
+    var t_p_ms = (get_time() - t_p0) * 1000.0
+    assert_false(xw.shm_busy0)  # ShmCompletion was consumed
+    assert_true(t_p_ms >= 2.5)  # Yet pacing still respected the ~4 ms RANDR refresh target
+    xw.fd = -1
+    xw.window_id = 0
+    close_fd(Int(xsv[0]))
+    close_fd(Int(xsv[1]))
+
+    # 3. Win32 WASAPI explicit device selection + CoreAudio ring backpressure / fsiz + MobilePlatformInsets
+    assert_equal(VTBL_ENUM_GET_DEVICE, 5)
+    assert_false(wasapi_should_use_explicit_device(""))
+    assert_false(wasapi_should_use_explicit_device("wasapi:default"))
+    assert_true(wasapi_should_use_explicit_device("{0.0.0.00000000}.{1234-5678}"))
+
+    var q = AudioSpscQueue(capacity=8)
+    assert_equal(q.writable_frames(), 7)
+    assert_true(q.push(AudioCommand()))
+    assert_equal(q.writable_frames(), 6)
+
+    assert_equal(K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE, UInt32(0x6673697A))
+    assert_false(configure_coreaudio_buffer_frame_size(UInt32(0), UInt32(256)))
+    var ca_ring = CoreAudioOutputRing(capacity_frames=128, channels=2, buffer_frame_size=256)
+    assert_equal(ca_ring.writable_frames(), 128)
+    var src_pcm = List[Float32](length=200, fill=Float32(0.25))
+    assert_equal(ca_ring.write_frames(src_pcm, 100), 100)
+    assert_equal(ca_ring.writable_frames(), 28)
+    assert_equal(ca_ring.write_frames(src_pcm, 100), 28)  # backpressure caps to 28 free frames
+    assert_equal(ca_ring.writable_frames(), 0)
+    assert_equal(ca_ring.write_frames(src_pcm, 10), 0)
+    assert_equal(ca_ring.backpressure_waits, 1)
+    var dst_pcm = List[Float32]()
+    assert_equal(ca_ring.read_frames(dst_pcm, 64), 64)
+    assert_equal(ca_ring.writable_frames(), 64)
+
+    var insets = MobilePlatformInsets()
+    insets.set_safe_area(44.0, 34.0, 12.0, 12.0)
+    assert_true(abs(insets.effective_bottom_inset() - Float32(34.0)) < Float32(0.01))
+    insets.set_virtual_keyboard(True, 320.0)
+    assert_true(abs(insets.effective_bottom_inset() - Float32(320.0)) < Float32(0.01))
+    var vp = insets.usable_viewport(1170.0, 2532.0)
+    assert_true(abs(vp[0] - Float32(12.0)) < Float32(0.01))
+    assert_true(abs(vp[1] - Float32(44.0)) < Float32(0.01))
+    assert_true(abs(vp[2] - Float32(1146.0)) < Float32(0.01))
+    assert_true(abs(vp[3] - Float32(2168.0)) < Float32(0.01))
+
+    # 4. D-Bus Hello handshake frame + SpeechQueueResource lifecycle
+    var hello = _build_dbus_hello_frame(UInt32(1))
+    assert_true(len(hello) >= 64)
+    assert_equal(Int(hello[0]), 108)  # 'l' little-endian
+    assert_equal(Int(hello[1]), 1)    # METHOD_CALL
+    assert_equal(Int(hello[2]), 0)    # expect METHOD_RETURN
+    assert_equal(len(hello) % 8, 0)
+    var hello_s = String(unsafe_from_utf8=hello)
+    assert_true("org.freedesktop.DBus" in hello_s)
+    assert_true("Hello" in hello_s)
+
+    var sq_res = SpeechQueueResource(prefer_atspi2=False)
+    assert_true(sq_res.speak("Shield online", SPEECH_PRIO_NORMAL) > 0)
+    assert_true(sq_res.speak("Hull warning", SPEECH_PRIO_NORMAL) > 0)
+    assert_equal(sq_res.pending_count(), 2)
+    var r1 = sq_res.poll_and_sync(is_audio_playing=False, allow_atspi2=False)
+    assert_true(r1[0])
+    assert_true(r1[1].valid)
+    assert_true(sq_res.is_speaking())
+    # While audio is still playing, same-priority line waits
+    var r_wait = sq_res.poll_and_sync(is_audio_playing=True, allow_atspi2=False)
+    assert_false(r_wait[0])
+    # Once audio finishes, poll_and_sync marks finished and starts the next line
+    var r2 = sq_res.poll_and_sync(is_audio_playing=False, allow_atspi2=False)
+    assert_true(r2[0])
+    assert_equal(sq_res.pending_count(), 0)
+    assert_true(sq_res.cancel() >= 1)
+    assert_false(sq_res.is_speaking())
+
+    # 5. Nintendo Switch 0x057E vendor_id propagation + INPUT_DEV_SWITCH=3 + axis/stick/wheel prompt glyphs
+    assert_equal(INPUT_DEV_SWITCH, 3)
+    var st = InputState()
+    var sw_pad = EvdevGamepad()
+    sw_pad.set_vendor_product(VENDOR_ID_NINTENDO, UInt16(0x2009), "Nintendo Switch Pro Controller")
+    sw_pad.feed_raw_evdev_event(EV_KEY, UInt16(BTN_SOUTH), Int32(1))
+    sw_pad.sync_into_input_state(st, 0)
+    assert_equal(st.pad_vendor_id(0), VENDOR_ID_NINTENDO)
+    assert_true(st.pad_is_switch(0))
+
+    var imap = InputMap()
+    _ = imap.register_action("confirm", ACTION_BOOL)
+    _ = imap.register_action("cancel", ACTION_BOOL)
+    _ = imap.register_action("heavy", ACTION_BOOL)
+    _ = imap.register_action("special", ACTION_BOOL)
+    _ = imap.register_action("pause", ACTION_BOOL)
+    _ = imap.register_action("map", ACTION_BOOL)
+    _ = imap.register_action("throttle", ACTION_AXIS1D)
+    _ = imap.register_action("brake", ACTION_AXIS1D)
+    _ = imap.register_action("move", ACTION_AXIS2D)
+    _ = imap.register_action("look", ACTION_AXIS2D)
+    _ = imap.register_action("zoom", ACTION_AXIS1D)
+    var ctx = InputContext("gameplay", 10)
+    ctx.bind_pad_button("confirm", PAD_A)
+    ctx.bind_pad_button("cancel", PAD_B)
+    ctx.bind_pad_button("heavy", PAD_X)
+    ctx.bind_pad_button("special", PAD_Y)
+    ctx.bind_pad_button("pause", PAD_START)
+    ctx.bind_pad_button("map", PAD_BACK)
+    ctx.bind_pad_axis_1d("throttle", PAD_AXIS_RT)
+    ctx.bind_pad_axis_1d("brake", PAD_AXIS_LT)
+    ctx.bind_pad_stick_2d("move", 0)
+    ctx.bind_mouse_look("look")
+    ctx.bindings.append(InputBinding("zoom", BIND_MOUSE_WHEEL_1D, 0))
+    imap.add_context(ctx^)
+    imap.push_context("gameplay")
+
+    imap.update(st, Float32(1.0 / 60.0))
+    assert_equal(imap.active_device, INPUT_DEV_SWITCH)
+    assert_equal(imap.prompt_glyph_for("confirm").label, "B")
+    assert_equal(imap.prompt_glyph_for("cancel").label, "A")
+    assert_equal(imap.prompt_glyph_for("heavy").label, "Y")
+    assert_equal(imap.prompt_glyph_for("special").label, "X")
+    assert_equal(imap.prompt_glyph_for("pause").label, "+")
+    assert_equal(imap.prompt_glyph_for("map").label, "-")
+    assert_equal(imap.prompt_glyph_for("throttle").label, "ZR")
+    assert_equal(imap.prompt_glyph_for("brake").label, "ZL")
+    assert_equal(imap.prompt_glyph_for("move").label, "L Stick")
+
+    # Switch back to KBM and verify Mouse / Scroll bindings resolve in prompt_glyph_for
+    imap.active_device = INPUT_DEV_KBM
+    assert_equal(imap.prompt_glyph_for("look").label, "Mouse")
+    assert_equal(imap.prompt_glyph_for("zoom").label, "Scroll")
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -6102,6 +6332,8 @@ def main() raises:
     print("[PASS] (s) v9 Cross-OS OS/AAudio/AVAudioSession/AudioPause, iOS Touch/ABI, WindowStateResource Facade, XKB xkb_types/modifier_map & Kit Plugins")
     test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover()
     print("[PASS] (t) v10 KMS VT_PROCESS/HW-Cursor, X11 RANDR, OS TLS/MMap, WASAPI/ELF-Note, Hidraw/Speech/KBM-Prompt & FLINT_CVARS/VSync/Overlays")
+    test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch()
+    print("[PASS] (u) v11-B KMS Atomic Planes/VT Symmetry, X11 ShmCompletion Pacing, WASAPI/CoreAudio/Mobile Insets, D-Bus Hello/SpeechQueueResource & Switch 0x057E Prompts")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

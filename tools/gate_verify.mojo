@@ -11,7 +11,6 @@ from std.ffi import external_call
 from std.math import isfinite
 from std.sys import argv
 from flint.assets.image import decode_png, write_png
-from flint.core.build_stamp import BUILD_COMMIT
 from flint.core.perf_history import (
     BASELINE_ROWS,
     PerfTable,
@@ -160,14 +159,87 @@ def _verify_shot(
     )
 
 
+def _trim_ascii(s: String) -> String:
+    var b = s.as_bytes()
+    var lo = 0
+    var hi = len(b)
+    while lo < hi and (b[lo] == 32 or b[lo] == 9 or b[lo] == 10 or b[lo] == 13):
+        lo += 1
+    while hi > lo and (b[hi - 1] == 32 or b[hi - 1] == 9 or b[hi - 1] == 10 or b[hi - 1] == 13):
+        hi -= 1
+    return String(s[byte=lo:hi])
+
+
+def _parse_impacted_lab_tokens(csv: String) -> List[String]:
+    var out = List[String]()
+    for part in csv.split(","):
+        var tok = _trim_ascii(String(part))
+        if tok.byte_length() == 0:
+            continue
+        if tok.startswith("lab_") and tok.byte_length() > 4:
+            var stripped = String(tok[byte=4:tok.byte_length()])
+            tok = stripped
+        var dup = False
+        for existing in out:
+            if existing == tok:
+                dup = True
+                break
+        if not dup:
+            out.append(tok)
+    return out^
+
+
+def _resolve_expected_commit() -> String:
+    var env_c = _trim_ascii(env_value("FLINT_EXPECTED_COMMIT"))
+    if env_c.byte_length() > 0:
+        return env_c
+    var gh = _trim_ascii(env_value("GITHUB_SHA"))
+    if gh.byte_length() >= 7:
+        return String(gh[byte=0:7])
+    var stamp_txt = _read_text("src/flint/core/build_stamp.mojo")
+    if stamp_txt.byte_length() > 0:
+        var marker = String('BUILD_COMMIT: String = "')
+        var idx = stamp_txt.find(marker)
+        if idx >= 0:
+            var start = idx + marker.byte_length()
+            var end = stamp_txt.find('"', start)
+            if end > start:
+                return _trim_ascii(String(stamp_txt[byte=start:end]))
+    return String()
+
+
+def _impacted_lab_spec(lab_name: String) -> Tuple[Bool, String, String]:
+    """Maps a normalized lab name to `(valid, csv_path, perf_history_source)`."""
+    if lab_name == "physics":
+        return (True, String("build/labs/lab_physics_perf.csv"), String("lab_physics"))
+    if lab_name == "anim":
+        return (True, String("build/labs/lab_anim_perf.csv"), String("lab_anim"))
+    if lab_name == "render":
+        return (True, String("build/labs/lab_render_perf.csv"), String("lab_render"))
+    if lab_name == "audio_ui":
+        return (True, String("build/labs/lab_audio_ui_perf.csv"), String("lab_audio_ui"))
+    if lab_name == "net":
+        return (True, String("build/labs/lab_net_perf.csv"), String("lab_net"))
+    if lab_name == "bench":
+        return (True, String("build/labs/lab_bench_perf.csv"), String("lab_bench"))
+    if lab_name == "world_stream":
+        return (True, String("build/labs/lab_world_stream_perf.csv"), String("lab_world_stream"))
+    if lab_name == "build_runtime":
+        return (True, String("build/labs/build_runtime_perf.csv"), String("build_runtime"))
+    return (False, String(), String())
+
+
 def main() raises:
     var bootstrap_mode = False
     var no_rerun = env_value("FLINT_GATE_NO_RERUN") == "1"
+    var allow_stale = env_value("FLINT_GATE_ALLOW_STALE") == "1"
     var perf_only = False
     var impacted_labs = False
+    var impacted_csv = String()
     var args = argv()
-    for i in range(1, len(args)):
-        var a = String(args[i])
+    var arg_i = 1
+    while arg_i < len(args):
+        var a = String(args[arg_i])
         if a == "--bootstrap-golden":
             bootstrap_mode = True
         elif a == "--no-rerun":
@@ -175,6 +247,21 @@ def main() raises:
         elif a == "--perf-only":
             perf_only = True
         elif a == "--impacted-labs":
+            impacted_labs = True
+            if arg_i + 1 < len(args):
+                var nxt = String(args[arg_i + 1])
+                if not nxt.startswith("--"):
+                    impacted_csv = nxt
+                    arg_i += 1
+        elif a.startswith("--impacted-labs="):
+            impacted_labs = True
+            impacted_csv = String(a[byte=16:a.byte_length()])
+        arg_i += 1
+
+    if impacted_csv.byte_length() == 0:
+        var env_imp = _trim_ascii(env_value("FLINT_IMPACTED_LABS"))
+        if env_imp.byte_length() > 0:
+            impacted_csv = env_imp
             impacted_labs = True
 
     var shot_names: List[String] = [
@@ -264,37 +351,73 @@ def main() raises:
         flip_ok = flip_suite.print_summary()
 
     # 2. Merge lab CSVs and judge against docs/PERF_HISTORY.csv + docs/PERF_HISTORY.md
-    var lab_csv_paths: List[String] = [
-        "build/labs/lab_physics_perf.csv",
-        "build/labs/lab_anim_perf.csv",
-        "build/labs/lab_render_perf.csv",
-        "build/labs/lab_audio_ui_perf.csv",
-        "build/labs/lab_net_perf.csv",
-    ]
+    var lab_csv_paths = List[String]()
+    var requested_sources = List[String]()
+    if impacted_labs:
+        var tokens = _parse_impacted_lab_tokens(impacted_csv)
+        if len(tokens) == 0:
+            raise Error(
+                "[GateVerify] FAIL: --impacted-labs requested with empty lab list "
+                "(checked == 0; pass --impacted-labs <csv> or set FLINT_IMPACTED_LABS)"
+            )
+        for ti in range(len(tokens)):
+            var spec = _impacted_lab_spec(tokens[ti])
+            if not spec[0]:
+                raise Error("[GateVerify] FAIL: unknown impacted lab '" + tokens[ti] + "'")
+            lab_csv_paths.append(spec[1])
+            requested_sources.append(spec[2])
+    else:
+        lab_csv_paths = [
+            "build/labs/lab_physics_perf.csv",
+            "build/labs/lab_anim_perf.csv",
+            "build/labs/lab_render_perf.csv",
+            "build/labs/lab_audio_ui_perf.csv",
+            "build/labs/lab_net_perf.csv",
+        ]
+
     var lab_texts = List[String](capacity=len(lab_csv_paths) + 3)
+    var expected_commit = _resolve_expected_commit()
     for i in range(len(lab_csv_paths)):
-        var txt = _read_text(lab_csv_paths[i])
+        var path = lab_csv_paths[i]
+        var txt = _read_text(path)
         if txt.byte_length() == 0:
-            if not impacted_labs:
-                raise Error("missing or empty lab CSV: " + lab_csv_paths[i])
-            continue
+            raise Error("[GateVerify] FAIL: missing or empty lab CSV: " + path)
+        var parsed_lab = parse_table(txt)
+        if len(parsed_lab.rows) == 0:
+            raise Error("[GateVerify] FAIL: lab CSV has 0 data rows: " + path)
+        if impacted_labs and not allow_stale and expected_commit.byte_length() > 0 and expected_commit != "dev":
+            var c_col = parsed_lab.column("commit")
+            if c_col >= 0:
+                var last_row_commit = _trim_ascii(parsed_lab.cell(len(parsed_lab.rows) - 1, c_col))
+                if last_row_commit.byte_length() > 0 and last_row_commit != expected_commit:
+                    raise Error(
+                        "[GateVerify] FAIL: stale impacted lab CSV "
+                        + path
+                        + " (commit="
+                        + last_row_commit
+                        + ", expected="
+                        + expected_commit
+                        + ")"
+                    )
         lab_texts.append(txt)
-    # Include optional v6 extended perf CSVs when emitted by CI/bench runs.
-    var optional_csv_paths: List[String] = [
-        "build/labs/lab_bench_perf.csv",
-        "build/labs/lab_world_stream_perf.csv",
-        "build/labs/build_runtime_perf.csv",
-    ]
-    for i in range(len(optional_csv_paths)):
-        var otxt = _read_text(optional_csv_paths[i])
-        if otxt.byte_length() > 0:
-            lab_texts.append(otxt)
+    # Include optional v6 extended perf CSVs only in full-gate mode (never leak unrequested CSVs into --impacted-labs).
+    if not impacted_labs:
+        var optional_csv_paths: List[String] = [
+            "build/labs/lab_bench_perf.csv",
+            "build/labs/lab_world_stream_perf.csv",
+            "build/labs/build_runtime_perf.csv",
+        ]
+        for i in range(len(optional_csv_paths)):
+            var otxt = _read_text(optional_csv_paths[i])
+            if otxt.byte_length() > 0:
+                lab_texts.append(otxt)
     if len(lab_texts) == 0:
         raise Error("[GateVerify] FAIL: checked == 0 lab CSVs in build/labs/ (refusing silent pass)")
 
     var pkg = resolve_lab_package("v5-gate")
     var date_s = resolve_lab_date("2026-11-20")
-    var candidate = merge_lab_csvs(lab_texts, pkg, date_s, BUILD_COMMIT)
+    var commit_tag = expected_commit if expected_commit.byte_length() > 0 else String("gate")
+    var candidate = merge_lab_csvs(lab_texts, pkg, date_s, commit_tag)
 
     var res_col = candidate.column("result")
     var cand_result = (
@@ -410,25 +533,31 @@ def main() raises:
 
     var perf_suite = EngineBenchSuite("flint_v5_perf_regression_gate")
     var missing_core = List[String]()
-    if not impacted_labs:
-        for k in range(len(metrics)):
-            var src = metrics[k].source
-            var is_core_lab = (
+    for k in range(len(metrics)):
+        var src = metrics[k].source
+        var required = False
+        if impacted_labs:
+            for rs in requested_sources:
+                if src == rs:
+                    required = True
+                    break
+        else:
+            required = (
                 src == "lab_physics"
                 or src == "lab_anim"
                 or src == "lab_render"
                 or src == "lab_audio_ui"
                 or src == "lab_net"
             )
-            if not is_core_lab:
-                continue
-            var seen = False
-            for i in range(len(findings)):
-                if findings[i].metric == metrics[k].name:
-                    seen = True
-                    break
-            if not seen:
-                missing_core.append(metrics[k].name)
+        if not required:
+            continue
+        var seen = False
+        for i in range(len(findings)):
+            if findings[i].metric == metrics[k].name:
+                seen = True
+                break
+        if not seen:
+            missing_core.append(metrics[k].name)
 
     if len(findings) == 0:
         raise Error("[GateVerify] FAIL: checked == 0 perf metrics against docs/PERF_HISTORY.csv (refusing silent pass)")

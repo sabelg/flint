@@ -501,14 +501,18 @@ cmd_pkg_cache() {
     local layers=()
     local clean_first=0
     local verify_only=0
+    local strict_mode="${FLINT_PKG_CACHE_STRICT:-0}"
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --clean) clean_first=1; shift ;;
             --verify) verify_only=1; shift ;;
+            --strict) strict_mode=1; shift ;;
             -h|--help)
-                echo "Usage: bash tools/flint.sh pkg-cache [core|assets|physics|audio|render|studio ...] [--clean] [--verify]"
+                echo "Usage: bash tools/flint.sh pkg-cache [core|assets|physics|audio|render|studio ...] [--clean] [--verify] [--strict]"
                 echo "  Precompiles layered Flint subsystem packages into build/pkgs/flint/*.mojoc (+ *.mojopkg symlinks)."
+                echo "  --verify: Fail closed (exit 1) if any requested layer cache is missing, empty, or stale vs src/flint/<layer>."
+                echo "  --strict: Fail closed (exit 1) if any layer falls back to source mode during precompilation."
                 return 0
                 ;;
             *) layers+=("$1"); shift ;;
@@ -517,12 +521,19 @@ cmd_pkg_cache() {
     if [[ "${#layers[@]}" -eq 0 ]]; then
         layers=(core assets physics audio render studio)
     fi
-    if [[ "$clean_first" -eq 1 ]]; then
-        rm -rf "$pkg_root"
-    fi
-    mkdir -p "$pkg_root" "$ns_root" "$stage_root"
-    if [[ ! -f "${ns_root}/__init__.mojo" ]]; then
-        printf '"""Flint precompiled subsystem namespace package."""\n' > "${ns_root}/__init__.mojo"
+    if [[ "$verify_only" -eq 1 ]]; then
+        if [[ ! -d "$ns_root" ]]; then
+            echo "[Flint PkgCache] ERROR: --verify failed: package cache directory '${ns_root#${ROOT}/}' does not exist." >&2
+            return 1
+        fi
+    else
+        if [[ "$clean_first" -eq 1 ]]; then
+            rm -rf "$pkg_root"
+        fi
+        mkdir -p "$pkg_root" "$ns_root" "$stage_root"
+        if [[ ! -f "${ns_root}/__init__.mojo" ]]; then
+            printf '"""Flint precompiled subsystem namespace package."""\n' > "${ns_root}/__init__.mojo"
+        fi
     fi
 
     local mojo_sub="precompile"
@@ -539,23 +550,42 @@ cmd_pkg_cache() {
 
     local mojo_ver
     mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | head -n 1 || echo "unknown")"
-    local built=0 skipped=0 failed=0
+    local built=0 skipped=0 failed=0 verified=0
     local layer
     for layer in "${layers[@]}"; do
         local src_dir="${ROOT}/src/flint/${layer}"
         if [[ ! -d "$src_dir" ]]; then
-            echo "[Flint PkgCache] WARN: unknown layer '${layer}' (${src_dir} missing); skipping." >&2
+            if [[ "$verify_only" -eq 1 || "$strict_mode" -eq 1 ]]; then
+                echo "[Flint PkgCache] ERROR: unknown layer '${layer}' (${src_dir} missing)." >&2
+                failed=$((failed + 1))
+            else
+                echo "[Flint PkgCache] WARN: unknown layer '${layer}' (${src_dir} missing); skipping." >&2
+            fi
             continue
         fi
         local out_pkg="${ns_root}/${layer}.${ext}"
         local out_alias="${ns_root}/${layer}.mojopkg"
         if [[ "$verify_only" -eq 1 ]]; then
+            local found_pkg=""
             if [[ -s "$out_pkg" ]]; then
-                echo "[Flint PkgCache] [OK]   flint/${layer} -> ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
-            else
-                echo "[Flint PkgCache] [MISS] flint/${layer} (${out_pkg#${ROOT}/})"
-                failed=$((failed + 1))
+                found_pkg="$out_pkg"
+            elif [[ -s "$out_alias" ]]; then
+                found_pkg="$out_alias"
             fi
+            if [[ -z "$found_pkg" ]]; then
+                echo "[Flint PkgCache] [MISS]  flint/${layer} (${out_pkg#${ROOT}/})" >&2
+                failed=$((failed + 1))
+                continue
+            fi
+            local newer_src
+            newer_src="$(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -newer "$found_pkg" -print -quit 2>/dev/null || true)"
+            if [[ -n "$newer_src" ]]; then
+                echo "[Flint PkgCache] [STALE] flint/${layer} (${newer_src#${ROOT}/} is newer than ${found_pkg#${ROOT}/})" >&2
+                failed=$((failed + 1))
+                continue
+            fi
+            verified=$((verified + 1))
+            echo "[Flint PkgCache] [OK]    flint/${layer} -> ${found_pkg#${ROOT}/} ($(stat -c%s "$found_pkg" 2>/dev/null || stat -f%z "$found_pkg" 2>/dev/null || echo 0) bytes)"
             continue
         fi
 
@@ -603,8 +633,16 @@ cmd_pkg_cache() {
     done
 
     if [[ "$verify_only" -eq 1 ]]; then
-        [[ "$failed" -eq 0 ]]
-        return $?
+        if [[ "$failed" -ne 0 || "$verified" -eq 0 ]]; then
+            echo "[Flint PkgCache] ERROR: --verify failed closed (verified=${verified}, failed=${failed}; refusing silent source-mode fallback)." >&2
+            return 1
+        fi
+        if [[ ! -s "${pkg_root}/manifest.json" ]]; then
+            echo "[Flint PkgCache] ERROR: --verify failed closed (${pkg_root#${ROOT}/}/manifest.json missing)." >&2
+            return 1
+        fi
+        echo "[Flint PkgCache] Verified ${verified}/${#layers[@]} precompiled layers cleanly."
+        return 0
     fi
 
     if command -v python3 >/dev/null 2>&1; then
@@ -628,6 +666,10 @@ for layer in layers:
 PY
     fi
     echo "[Flint PkgCache] Done (built=${built}, up_to_date=${skipped}, source_fallback=${failed})."
+    if [[ "$strict_mode" -eq 1 && "$failed" -ne 0 ]]; then
+        echo "[Flint PkgCache] ERROR: --strict mode forbids silent source-mode fallback (${failed} layer(s) failed)." >&2
+        return 1
+    fi
     return 0
 }
 
@@ -3118,9 +3160,9 @@ cmd_gameplay_so() {
 }
 
 cmd_engine_so() {
-    # Build shared engine core library (`build/libflint_engine.so`) exporting C-ABI
-    # version/stamp hooks so downstream games or hot-reload hosts can link/dlopen
-    # Flint's core engine layer without recompiling every engine module.
+    # Build shared engine core library (`build/libflint_engine.so`) + C-ABI header
+    # (`build/flint_engine.h`) exporting real C-ABI runtime entry points so downstream
+    # hosts or C/FFI callers can link/dlopen Flint's core ECS, math, build-stamp, and logging layer.
     local opt="-O3"
     local out_so="${ROOT}/build/libflint_engine.so"
     while [[ $# -gt 0 ]]; do
@@ -3142,39 +3184,150 @@ cmd_engine_so() {
     fi
     resolve_mojo
     write_build_stamp "$MOJO_BIN"
-    mkdir -p "${ROOT}/build"
+    mkdir -p "${ROOT}/build" "$(dirname "$out_so")"
     local entry_mojo="${ROOT}/build/.flint_engine_so_entry.mojo"
     cat > "$entry_mojo" <<'EOF'
-"""Flint shared engine core library entry point (`libflint_engine.so`)."""
+"""Flint shared engine core C-ABI library entry point (`libflint_engine.so`)."""
 
+from std.ffi import external_call
+from std.sys import size_of
 from flint.core.build_info import build_stamp
-from flint.core.cvars import CVarRegistry
-from flint.core.ecs import World
+from flint.core.log import LOG_CORE, log_info
+from flint.core.math import Quat
+from flint.ecs.world import World
 from flint.platform.os import os_current_thread_id
 
 
-@export("flint_engine_api_version", ABI="C")
-def flint_engine_api_version() -> Int32:
-    return 10
+@export("flint_engine_abi_version")
+def flint_engine_abi_version() abi("C") -> Int32:
+    """Returns the Flint Engine C-ABI version (`11`)."""
+    return Int32(11)
 
 
-@export("flint_engine_stamp_len", ABI="C")
-def flint_engine_stamp_len() -> Int32:
-    var w = World()
-    var cv = CVarRegistry()
-    _ = os_current_thread_id()
+@export("flint_engine_api_version")
+def flint_engine_api_version() abi("C") -> Int32:
+    """Backwards-compatible alias for `flint_engine_abi_version()`."""
+    return Int32(11)
+
+
+@export("flint_engine_build_stamp")
+def flint_engine_build_stamp(out_buf: Int, out_cap: Int32) abi("C") -> Int32:
+    """Copies the NUL-terminated engine build stamp into `out_buf` (up to `out_cap` bytes).
+    Returns the full byte length of the stamp (excluding NUL)."""
     var stamp = build_stamp()
-    var n = Int32(stamp.byte_length())
-    _ = cv^
-    _ = w^
-    return n
+    var sb = stamp.as_bytes()
+    var total = len(sb)
+    if out_buf != 0 and out_cap > Int32(0):
+        var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=out_buf)
+        var max_copy = min(total, Int(out_cap) - 1)
+        for i in range(max_copy):
+            dst[unsafe_offset=i] = sb[i]
+        dst[unsafe_offset=max_copy] = UInt8(0)
+    _ = stamp.byte_length()
+    return Int32(total)
+
+
+@export("flint_engine_stamp_len")
+def flint_engine_stamp_len() abi("C") -> Int32:
+    """Returns the byte length of the engine build stamp."""
+    _ = os_current_thread_id()
+    return flint_engine_build_stamp(0, Int32(0))
+
+
+@export("flint_engine_ecs_world_new")
+def flint_engine_ecs_world_new() abi("C") -> Int:
+    """Allocates and constructs a new `flint.core.ecs.World` on the heap. Free via `flint_engine_ecs_world_free`."""
+    var raw = external_call["calloc", Int](Int(1), max(64, size_of[World]()))
+    if raw == 0:
+        return 0
+    var ptr = Pointer[World, MutAnyOrigin](unsafe_from_address=raw)
+    __get_address_as_uninit_lvalue(ptr._mlir_value) = World()
+    return raw
+
+
+@export("flint_engine_ecs_world_free")
+def flint_engine_ecs_world_free(world_handle: Int) abi("C") -> Int32:
+    """Destroys and frees a `World` previously returned by `flint_engine_ecs_world_new`."""
+    if world_handle == 0:
+        return Int32(0)
+    var ptr = Pointer[World, MutAnyOrigin](unsafe_from_address=world_handle)
+    var owned = __get_address_as_owned_value(ptr._mlir_value)
+    _ = owned^
+    external_call["free", NoneType](world_handle)
+    return Int32(1)
+
+
+@export("flint_engine_math_quat_mul")
+def flint_engine_math_quat_mul(a_ptr: Int, b_ptr: Int, out_ptr: Int) abi("C") -> Int32:
+    """Multiplies two `[x, y, z, w]` `Float32` quaternions and writes `[x, y, z, w]` to `out_ptr`."""
+    if a_ptr == 0 or b_ptr == 0 or out_ptr == 0:
+        return Int32(0)
+    var a = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=a_ptr)
+    var b = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=b_ptr)
+    var out = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_ptr)
+    var qa = Quat(a[unsafe_offset=0], a[unsafe_offset=1], a[unsafe_offset=2], a[unsafe_offset=3])
+    var qb = Quat(b[unsafe_offset=0], b[unsafe_offset=1], b[unsafe_offset=2], b[unsafe_offset=3])
+    var q = qa * qb
+    out[unsafe_offset=0] = q.x
+    out[unsafe_offset=1] = q.y
+    out[unsafe_offset=2] = q.z
+    out[unsafe_offset=3] = q.w
+    return Int32(1)
+
+
+@export("flint_engine_log_info")
+def flint_engine_log_info(msg_ptr: Int, msg_len: Int32) abi("C") -> Int32:
+    """Logs a UTF-8 message slice of length `msg_len` (or NUL-terminated if `msg_len < 0`) via `flint.core.log`."""
+    if msg_ptr == 0:
+        return Int32(0)
+    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=msg_ptr)
+    var n = Int(msg_len)
+    if n < 0:
+        n = 0
+        while n < 4096 and src[unsafe_offset=n] != UInt8(0):
+            n += 1
+    else:
+        n = min(n, 4096)
+    var buf = List[UInt8](capacity=n)
+    for i in range(n):
+        buf.append(src[unsafe_offset=i])
+    var text = String(unsafe_from_utf8=buf)
+    log_info(LOG_CORE, text)
+    return Int32(n)
 EOF
     echo "[Flint] Building shared engine library -> ${out_so} (${opt}) ..."
     if ! compile_mojo --shared --no-fresh "$entry_mojo" "$out_so" "$opt" ""; then
         echo "[Flint] ERROR: Failed to build shared engine library ${out_so}." >&2
         return 1
     fi
-    echo "[Flint] Shared engine library built: ${out_so}"
+    local out_hdr="$(dirname "$out_so")/flint_engine.h"
+    cat > "$out_hdr" <<'HDR'
+/* Flint Engine v11 Shared C-ABI Runtime Header (generated by `tools/flint.sh engine-so`). */
+#ifndef FLINT_ENGINE_H
+#define FLINT_ENGINE_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+int32_t flint_engine_abi_version(void);
+int32_t flint_engine_api_version(void);
+int32_t flint_engine_build_stamp(char *out_buf, int32_t out_cap);
+int32_t flint_engine_stamp_len(void);
+void *flint_engine_ecs_world_new(void);
+int32_t flint_engine_ecs_world_free(void *world_handle);
+int32_t flint_engine_math_quat_mul(const float *a_xyzw, const float *b_xyzw, float *out_xyzw);
+int32_t flint_engine_log_info(const char *msg, int32_t msg_len);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* FLINT_ENGINE_H */
+HDR
+    echo "[Flint] Shared engine library built: ${out_so} (+ ${out_hdr})"
 }
 
 _flint_sketch_generate_wrapper() {

@@ -23,7 +23,7 @@ Usage:
 
 Options:
   --from-checkout <dir>   Install `flint` wrapper pointing at a local Flint repo checkout
-  --from-release <tag>    Download & verify a Linux SDK tarball (`latest` or e.g. `v5.0.0`)
+  --from-release <tag>    Download & verify a Linux or macOS SDK tarball (`latest` or e.g. `v5.0.0`)
   --prefix <dir>          Install prefix for `bin/flint` (default: ~/.local)
   --sdk-home <dir>        SDK extraction directory for release tarballs (default: ~/.flint)
   --repo <owner/name>     GitHub repo for release downloads (default: flint-engine/flint)
@@ -131,17 +131,32 @@ if [[ "$MODE" == "checkout" ]]; then
 fi
 
 # Release tarball download & SHA-256 verification
-OS="$(uname -s)"
-if [[ "$OS" != "Linux" ]]; then
-    echo "[flint install] ERROR: Native SDK binaries target Linux (detected: ${OS}). Use browser <flint-stage> or WSL2." >&2
-    exit 1
-fi
-ARCH="$(uname -m)"
-case "$ARCH" in
-    x86_64|amd64) SDK_ARCH="x86_64" ;;
-    aarch64|arm64) SDK_ARCH="aarch64" ;;
+OS="${FLINT_INSTALL_OS_OVERRIDE:-$(uname -s)}"
+ARCH="${FLINT_INSTALL_ARCH_OVERRIDE:-$(uname -m)}"
+case "$OS" in
+    Linux)
+        SDK_OS="linux"
+        case "$ARCH" in
+            x86_64|amd64) SDK_ARCH="x86_64" ;;
+            aarch64|arm64) SDK_ARCH="aarch64" ;;
+            *)
+                echo "[flint install] ERROR: Unsupported Linux CPU architecture: ${ARCH}" >&2
+                exit 1
+                ;;
+        esac
+        ;;
+    Darwin)
+        SDK_OS="darwin"
+        case "$ARCH" in
+            arm64|aarch64) SDK_ARCH="arm64" ;;
+            *)
+                echo "[flint install] ERROR: Unsupported macOS CPU architecture: ${ARCH} (Apple Silicon arm64 required)." >&2
+                exit 1
+                ;;
+        esac
+        ;;
     *)
-        echo "[flint install] ERROR: Unsupported CPU architecture: ${ARCH}" >&2
+        echo "[flint install] ERROR: Native SDK tarballs target Linux and macOS arm64 (detected: ${OS}). On Windows, download the Windows x86_64 release zip or use WSL2." >&2
         exit 1
         ;;
 esac
@@ -157,7 +172,7 @@ if [[ "$RELEASE_TAG" == "latest" ]]; then
 else
     BASE_URL="https://github.com/${REPO}/releases/download/${RELEASE_TAG}"
 fi
-TARBALL_NAME="flint-sdk-${VER}-linux-${SDK_ARCH}.tar.gz"
+TARBALL_NAME="flint-sdk-${VER}-${SDK_OS}-${SDK_ARCH}.tar.gz"
 TARBALL_URL="${BASE_URL}/${TARBALL_NAME}"
 SUMS_URL="${BASE_URL}/SHA256SUMS.txt"
 DEST_DIR="${SDK_HOME}/sdk/${VER}"
@@ -178,6 +193,11 @@ curl -fsSL "$SUMS_URL" -o "${TMP_DIR}/SHA256SUMS.txt"
 
 if command -v sha256sum >/dev/null 2>&1; then
     (cd "$TMP_DIR" && grep " ${TARBALL_NAME}\$" SHA256SUMS.txt | sha256sum -c -)
+elif command -v shasum >/dev/null 2>&1; then
+    (cd "$TMP_DIR" && grep " ${TARBALL_NAME}\$" SHA256SUMS.txt | shasum -a 256 -c -)
+else
+    echo "[flint install] ERROR: Neither sha256sum nor shasum is available to verify ${TARBALL_NAME}." >&2
+    exit 1
 fi
 
 mkdir -p "$DEST_DIR"

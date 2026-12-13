@@ -61,6 +61,7 @@ PUBLIC_RUNTIME_SYMBOLS = (
     "loadFlintRuntime",
     "loadFlintWorldRuntime",
     "loadFlintWorldWorkerRuntime",
+    "loadFlintPcgWasm",
     "createFlintClips",
     "FlintSceneEdits",
 )
@@ -75,6 +76,7 @@ COMPAT_WINDOW_SYMBOLS = (
     "createFlintWalkControls",
     "loadFlintWorldRuntime",
     "loadFlintWorldWorkerRuntime",
+    "loadFlintPcgWasm",
     "flintAudioCamera",
     "FlintSceneEdits",
 )
@@ -417,14 +419,12 @@ def main(argv=None):
     has_pcg_wasm = bool(pcg_wasm_path and pcg_wasm_path.is_file())
     if has_pcg_wasm:
         pcg_b64 = base64.b64encode(pcg_wasm_path.read_bytes()).decode("ascii")
-        compute_js_path = Path(__file__).with_name("sketch_webgpu_compute.js")
-        compute_tag = ""
-        if compute_js_path.is_file():
-            compute_tag = f"<script>{compute_js_path.read_text(encoding='utf-8')}</script>\n"
+        # `sketch_webgpu_compute.js` is already bundled once in CORE_RUNTIME_FILES;
+        # do not inject a duplicate <script> tag here.
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
             f'<script id="flint-pcg-wasm" type="application/octet-stream">{pcg_b64}</script>\n'
-            f"{compute_tag}<!-- FLINT_WASM_RUNTIME -->",
+            f"<!-- FLINT_WASM_RUNTIME -->",
         )
     if args.worker or args.simd128 or has_pcg_wasm or has_world_wasm or args.runtime:
         from sketch_wasm import build_worker_manifest, generate_worker_bootstrap_js

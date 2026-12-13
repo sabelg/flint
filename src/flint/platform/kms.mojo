@@ -109,6 +109,8 @@ comptime DRM_OBJ_GETPROPS_BYTES: Int = 32
 comptime DRM_OBJ_SETPROP_BYTES: Int = 24
 comptime DRM_MODE_ATOMIC_BYTES: Int = 56
 comptime DRM_MODE_CURSOR2_BYTES: Int = 36
+comptime DRM_PLANE_RES_BYTES: Int = 16
+comptime DRM_PLANE_BYTES: Int = 32
 
 comptime DRM_IOCTL_SET_MASTER: Int = 0x641E
 comptime DRM_IOCTL_DROP_MASTER: Int = 0x641F
@@ -117,6 +119,10 @@ comptime DRM_CLIENT_CAP_UNIVERSAL_PLANES: Int = 2
 comptime DRM_CLIENT_CAP_ATOMIC: Int = 3
 comptime DRM_MODE_OBJECT_CRTC: Int = 0xCCCCCCCC
 comptime DRM_MODE_OBJECT_CONNECTOR: Int = 0xC0C0C0C0
+comptime DRM_MODE_OBJECT_PLANE: Int = 0xEEEEEEEE
+comptime DRM_PLANE_TYPE_OVERLAY: Int = 0
+comptime DRM_PLANE_TYPE_PRIMARY: Int = 1
+comptime DRM_PLANE_TYPE_CURSOR: Int = 2
 comptime DRM_MODE_ATOMIC_TEST_ONLY: Int = 0x0100
 comptime DRM_MODE_ATOMIC_NONBLOCK: Int = 0x0200
 comptime DRM_MODE_ATOMIC_ALLOW_MODESET: Int = 0x0400
@@ -195,6 +201,31 @@ def drm_ioctl_mode_cursor2() -> Int:
 
 def drm_ioctl_mode_atomic() -> Int:
     return drm_iowr(0xBC, DRM_MODE_ATOMIC_BYTES)
+
+
+def drm_ioctl_get_plane_resources() -> Int:
+    return drm_iowr(0xB5, DRM_PLANE_RES_BYTES)
+
+
+def drm_ioctl_get_plane() -> Int:
+    return drm_iowr(0xB6, DRM_PLANE_BYTES)
+
+
+def pack_drm_get_plane_res(plane_id_ptr: Int, count_planes: Int) -> List[UInt8]:
+    """Packs 16-byte Linux uapi `struct drm_mode_get_plane_res`."""
+    var buf = List[UInt8](length=DRM_PLANE_RES_BYTES, fill=0)
+    kput64(buf, 0, plane_id_ptr)
+    kput32(buf, 8, count_planes)
+    return buf^
+
+
+def pack_drm_get_plane(plane_id: Int, format_type_ptr: Int = 0, count_format_types: Int = 0) -> List[UInt8]:
+    """Packs 32-byte Linux uapi `struct drm_mode_get_plane`."""
+    var buf = List[UInt8](length=DRM_PLANE_BYTES, fill=0)
+    kput32(buf, 0, plane_id)
+    kput32(buf, 20, count_format_types)
+    kput64(buf, 24, format_type_ptr)
+    return buf^
 
 
 def pack_drm_set_client_cap(capability: Int, value: Int) -> List[UInt8]:
@@ -1062,6 +1093,24 @@ struct KmsWindow(WindowBackend):
     var hw_cursor_last_x: Int
     var hw_cursor_last_y: Int
     var vt_process_active: Bool
+    var crtc_index: Int
+    var primary_plane_id: Int
+    var cursor_plane_id: Int
+    var prop_plane_fb_id: Int
+    var prop_plane_crtc_id: Int
+    var prop_plane_src_x: Int
+    var prop_plane_src_y: Int
+    var prop_plane_src_w: Int
+    var prop_plane_src_h: Int
+    var prop_plane_crtc_x: Int
+    var prop_plane_crtc_y: Int
+    var prop_plane_crtc_w: Int
+    var prop_plane_crtc_h: Int
+    var prop_crtc_active: Int
+    var prop_crtc_mode_id: Int
+    var prop_conn_crtc_id: Int
+    var mode_blob_id: Int
+    var atomic_flips: Int
 
     def __init__(out self):
         self.drm_fd = -1
@@ -1146,6 +1195,24 @@ struct KmsWindow(WindowBackend):
         self.hw_cursor_last_x = -1
         self.hw_cursor_last_y = -1
         self.vt_process_active = False
+        self.crtc_index = -1
+        self.primary_plane_id = 0
+        self.cursor_plane_id = 0
+        self.prop_plane_fb_id = 0
+        self.prop_plane_crtc_id = 0
+        self.prop_plane_src_x = 0
+        self.prop_plane_src_y = 0
+        self.prop_plane_src_w = 0
+        self.prop_plane_src_h = 0
+        self.prop_plane_crtc_x = 0
+        self.prop_plane_crtc_y = 0
+        self.prop_plane_crtc_w = 0
+        self.prop_plane_crtc_h = 0
+        self.prop_crtc_active = 0
+        self.prop_crtc_mode_id = 0
+        self.prop_conn_crtc_id = 0
+        self.mode_blob_id = 0
+        self.atomic_flips = 0
 
     def __init__(out self, *, deinit move: Self):
         self.drm_fd = move.drm_fd
@@ -1230,6 +1297,24 @@ struct KmsWindow(WindowBackend):
         self.hw_cursor_last_x = move.hw_cursor_last_x
         self.hw_cursor_last_y = move.hw_cursor_last_y
         self.vt_process_active = move.vt_process_active
+        self.crtc_index = move.crtc_index
+        self.primary_plane_id = move.primary_plane_id
+        self.cursor_plane_id = move.cursor_plane_id
+        self.prop_plane_fb_id = move.prop_plane_fb_id
+        self.prop_plane_crtc_id = move.prop_plane_crtc_id
+        self.prop_plane_src_x = move.prop_plane_src_x
+        self.prop_plane_src_y = move.prop_plane_src_y
+        self.prop_plane_src_w = move.prop_plane_src_w
+        self.prop_plane_src_h = move.prop_plane_src_h
+        self.prop_plane_crtc_x = move.prop_plane_crtc_x
+        self.prop_plane_crtc_y = move.prop_plane_crtc_y
+        self.prop_plane_crtc_w = move.prop_plane_crtc_w
+        self.prop_plane_crtc_h = move.prop_plane_crtc_h
+        self.prop_crtc_active = move.prop_crtc_active
+        self.prop_crtc_mode_id = move.prop_crtc_mode_id
+        self.prop_conn_crtc_id = move.prop_conn_crtc_id
+        self.mode_blob_id = move.mode_blob_id
+        self.atomic_flips = move.atomic_flips
 
     def __deinit__(deinit self):
         self.close()
@@ -1598,7 +1683,8 @@ struct KmsWindow(WindowBackend):
         return False
 
     def enable_atomic_modeset(mut self) -> Bool:
-        """Enables DRM universal planes + atomic modesetting client capabilities on `self.drm_fd`."""
+        """Enables DRM universal planes + atomic modesetting client capabilities on `self.drm_fd`
+        and discovers primary/cursor planes and atomic property IDs."""
         if self.drm_fd < 0 or self.session_paused:
             return False
         var planes = pack_drm_set_client_cap(DRM_CLIENT_CAP_UNIVERSAL_PLANES, 1)
@@ -1606,6 +1692,282 @@ struct KmsWindow(WindowBackend):
         var atomic = pack_drm_set_client_cap(DRM_CLIENT_CAP_ATOMIC, 1)
         var ok = drm_ioctl(self.drm_fd, drm_ioctl_set_client_cap(), atomic)
         self.atomic_enabled = ok
+        if ok:
+            _ = self.discover_atomic_planes()
+        return ok
+
+    def has_atomic_primary_plane(self) -> Bool:
+        return (
+            self.primary_plane_id > 0
+            and self.prop_plane_fb_id > 0
+            and self.prop_plane_crtc_id > 0
+            and self.prop_plane_src_x > 0
+            and self.prop_plane_src_y > 0
+            and self.prop_plane_src_w > 0
+            and self.prop_plane_src_h > 0
+            and self.prop_plane_crtc_x > 0
+            and self.prop_plane_crtc_y > 0
+            and self.prop_plane_crtc_w > 0
+            and self.prop_plane_crtc_h > 0
+        )
+
+    def discover_atomic_planes(mut self) -> Bool:
+        """Discovers primary & cursor planes via `DRM_IOCTL_MODE_GETPLANERESOURCES` / `GETPLANE`
+        and resolves plane (`FB_ID`, `CRTC_ID`, `SRC_*`, `CRTC_*`), CRTC (`ACTIVE`, `MODE_ID`,
+        `VRR_ENABLED`), and connector (`CRTC_ID`) atomic property IDs."""
+        self.primary_plane_id = 0
+        self.cursor_plane_id = 0
+        self.prop_plane_fb_id = 0
+        self.prop_plane_crtc_id = 0
+        self.prop_plane_src_x = 0
+        self.prop_plane_src_y = 0
+        self.prop_plane_src_w = 0
+        self.prop_plane_src_h = 0
+        self.prop_plane_crtc_x = 0
+        self.prop_plane_crtc_y = 0
+        self.prop_plane_crtc_w = 0
+        self.prop_plane_crtc_h = 0
+        self.prop_crtc_active = 0
+        self.prop_crtc_mode_id = 0
+        self.prop_conn_crtc_id = 0
+        if self.drm_fd < 0 or self.crtc_id <= 0:
+            return False
+
+        # 1. Discover CRTC properties (`ACTIVE`, `MODE_ID`, `VRR_ENABLED`)
+        var crtc_probe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+        kput32(crtc_probe, 20, self.crtc_id)
+        kput32(crtc_probe, 24, DRM_MODE_OBJECT_CRTC)
+        if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), crtc_probe):
+            var cnt = kget32(crtc_probe, 16)
+            if cnt > 0 and cnt <= 256:
+                var props = List[UInt8](length=cnt * 4, fill=0)
+                var vals = List[UInt8](length=cnt * 8, fill=0)
+                var req = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+                kput64(req, 0, Int(props.unsafe_ptr()))
+                kput64(req, 8, Int(vals.unsafe_ptr()))
+                kput32(req, 16, cnt)
+                kput32(req, 20, self.crtc_id)
+                kput32(req, 24, DRM_MODE_OBJECT_CRTC)
+                if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), req):
+                    var n = min(cnt, kget32(req, 16))
+                    for i in range(n):
+                        var pid = kget32(props, i * 4)
+                        var pname = self._read_prop_name(self.drm_fd, pid)
+                        if pname == "ACTIVE":
+                            self.prop_crtc_active = pid
+                        elif pname == "MODE_ID":
+                            self.prop_crtc_mode_id = pid
+                        elif pname == "VRR_ENABLED":
+                            self.vrr_prop_id = pid
+                            self.vrr_enabled = kget64(vals, i * 8) != 0
+                _ = props^
+                _ = vals^
+
+        # 2. Discover Connector `CRTC_ID` property
+        if self.connector_id > 0:
+            var conn_probe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+            kput32(conn_probe, 20, self.connector_id)
+            kput32(conn_probe, 24, DRM_MODE_OBJECT_CONNECTOR)
+            if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), conn_probe):
+                var cnt = kget32(conn_probe, 16)
+                if cnt > 0 and cnt <= 256:
+                    var props = List[UInt8](length=cnt * 4, fill=0)
+                    var vals = List[UInt8](length=cnt * 8, fill=0)
+                    var req = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+                    kput64(req, 0, Int(props.unsafe_ptr()))
+                    kput64(req, 8, Int(vals.unsafe_ptr()))
+                    kput32(req, 16, cnt)
+                    kput32(req, 20, self.connector_id)
+                    kput32(req, 24, DRM_MODE_OBJECT_CONNECTOR)
+                    if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), req):
+                        var n = min(cnt, kget32(req, 16))
+                        for i in range(n):
+                            var pid = kget32(props, i * 4)
+                            if self._read_prop_name(self.drm_fd, pid) == "CRTC_ID":
+                                self.prop_conn_crtc_id = pid
+                                break
+                    _ = props^
+                    _ = vals^
+
+        # 3. Enumerate planes via `DRM_IOCTL_MODE_GETPLANERESOURCES`
+        var pres = pack_drm_get_plane_res(0, 0)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_get_plane_resources(), pres):
+            return False
+        var n_planes = kget32(pres, 8)
+        if n_planes <= 0 or n_planes > 256:
+            return False
+        var plane_ids_buf = List[UInt8](length=n_planes * 4, fill=0)
+        var pres2 = pack_drm_get_plane_res(Int(plane_ids_buf.unsafe_ptr()), n_planes)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_get_plane_resources(), pres2):
+            _ = plane_ids_buf^
+            return False
+        var actual_planes = min(n_planes, kget32(pres2, 8))
+        var crtc_mask = (1 << self.crtc_index) if (self.crtc_index >= 0 and self.crtc_index < 32) else 0
+
+        for idx in range(actual_planes):
+            var plane_id = kget32(plane_ids_buf, idx * 4)
+            if plane_id <= 0:
+                continue
+            var pinfo = pack_drm_get_plane(plane_id)
+            if not drm_ioctl(self.drm_fd, drm_ioctl_get_plane(), pinfo):
+                continue
+            var possible_crtcs = kget32(pinfo, 12)
+            if crtc_mask != 0 and (possible_crtcs & crtc_mask) == 0:
+                continue
+
+            var pprobe = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+            kput32(pprobe, 20, plane_id)
+            kput32(pprobe, 24, DRM_MODE_OBJECT_PLANE)
+            if not drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), pprobe):
+                continue
+            var pcnt = kget32(pprobe, 16)
+            if pcnt <= 0 or pcnt > 256:
+                continue
+            var pprops = List[UInt8](length=pcnt * 4, fill=0)
+            var pvals = List[UInt8](length=pcnt * 8, fill=0)
+            var preq = List[UInt8](length=DRM_OBJ_GETPROPS_BYTES, fill=0)
+            kput64(preq, 0, Int(pprops.unsafe_ptr()))
+            kput64(preq, 8, Int(pvals.unsafe_ptr()))
+            kput32(preq, 16, pcnt)
+            kput32(preq, 20, plane_id)
+            kput32(preq, 24, DRM_MODE_OBJECT_PLANE)
+            if drm_ioctl(self.drm_fd, drm_ioctl_obj_get_properties(), preq):
+                var pn = min(pcnt, kget32(preq, 16))
+                var ptype = -1
+                var p_fb = 0
+                var p_crtc = 0
+                var p_sx = 0
+                var p_sy = 0
+                var p_sw = 0
+                var p_sh = 0
+                var p_cx = 0
+                var p_cy = 0
+                var p_cw = 0
+                var p_ch = 0
+                for j in range(pn):
+                    var pid = kget32(pprops, j * 4)
+                    var pval = kget64(pvals, j * 8)
+                    var pname = self._read_prop_name(self.drm_fd, pid)
+                    if pname == "type":
+                        ptype = pval
+                    elif pname == "FB_ID":
+                        p_fb = pid
+                    elif pname == "CRTC_ID":
+                        p_crtc = pid
+                    elif pname == "SRC_X":
+                        p_sx = pid
+                    elif pname == "SRC_Y":
+                        p_sy = pid
+                    elif pname == "SRC_W":
+                        p_sw = pid
+                    elif pname == "SRC_H":
+                        p_sh = pid
+                    elif pname == "CRTC_X":
+                        p_cx = pid
+                    elif pname == "CRTC_Y":
+                        p_cy = pid
+                    elif pname == "CRTC_W":
+                        p_cw = pid
+                    elif pname == "CRTC_H":
+                        p_ch = pid
+                if ptype == DRM_PLANE_TYPE_PRIMARY and self.primary_plane_id == 0:
+                    self.primary_plane_id = plane_id
+                    self.prop_plane_fb_id = p_fb
+                    self.prop_plane_crtc_id = p_crtc
+                    self.prop_plane_src_x = p_sx
+                    self.prop_plane_src_y = p_sy
+                    self.prop_plane_src_w = p_sw
+                    self.prop_plane_src_h = p_sh
+                    self.prop_plane_crtc_x = p_cx
+                    self.prop_plane_crtc_y = p_cy
+                    self.prop_plane_crtc_w = p_cw
+                    self.prop_plane_crtc_h = p_ch
+                elif ptype == DRM_PLANE_TYPE_CURSOR and self.cursor_plane_id == 0:
+                    self.cursor_plane_id = plane_id
+            _ = pprops^
+            _ = pvals^
+        _ = plane_ids_buf^
+        return self.has_atomic_primary_plane()
+
+    def _ensure_mode_blob(mut self) -> Int:
+        if self.mode_blob_id > 0:
+            return self.mode_blob_id
+        if self.drm_fd < 0 or len(self.mode.raw) != DRM_MODEINFO_BYTES:
+            return 0
+        var create = List[UInt8](length=DRM_CREATE_BLOB_BYTES, fill=0)
+        kput64(create, 0, Int(self.mode.raw.unsafe_ptr()))
+        kput32(create, 8, DRM_MODEINFO_BYTES)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_create_prop_blob(), create):
+            return 0
+        self.mode_blob_id = kget32(create, 12)
+        return self.mode_blob_id
+
+    def atomic_commit_fb(
+        mut self,
+        fb_id: Int,
+        allow_modeset: Bool = False,
+        request_flip_event: Bool = True,
+        user_data: Int = 0,
+    ) -> Bool:
+        """Executes a `DRM_IOCTL_MODE_ATOMIC` commit binding `fb_id` to `self.primary_plane_id`
+        (`FB_ID`, `CRTC_ID`, `SRC_*`, `CRTC_*`) with `DRM_MODE_ATOMIC_NONBLOCK | DRM_MODE_PAGE_FLIP_EVENT`
+        (or `DRM_MODE_ATOMIC_ALLOW_MODESET` during initial modeset)."""
+        if self.drm_fd < 0 or self.session_paused or fb_id <= 0 or not self.has_atomic_primary_plane():
+            return False
+        var objs = List[UInt32](capacity=3)
+        var counts = List[UInt32](capacity=3)
+        var props = List[UInt32](capacity=14)
+        var vals = List[UInt64](capacity=14)
+        var flags: Int
+        if allow_modeset:
+            flags = DRM_MODE_ATOMIC_ALLOW_MODESET
+            if self.prop_conn_crtc_id > 0 and self.connector_id > 0:
+                objs.append(UInt32(self.connector_id))
+                counts.append(UInt32(1))
+                props.append(UInt32(self.prop_conn_crtc_id))
+                vals.append(UInt64(self.crtc_id))
+            var mblob = self._ensure_mode_blob()
+            if self.prop_crtc_active > 0 and self.prop_crtc_mode_id > 0 and mblob > 0:
+                objs.append(UInt32(self.crtc_id))
+                counts.append(UInt32(2))
+                props.append(UInt32(self.prop_crtc_active))
+                vals.append(UInt64(1))
+                props.append(UInt32(self.prop_crtc_mode_id))
+                vals.append(UInt64(mblob))
+        else:
+            flags = DRM_MODE_ATOMIC_NONBLOCK
+            if request_flip_event:
+                flags |= DRM_MODE_PAGE_FLIP_EVENT
+
+        objs.append(UInt32(self.primary_plane_id))
+        counts.append(UInt32(10))
+        props.append(UInt32(self.prop_plane_fb_id));   vals.append(UInt64(fb_id))
+        props.append(UInt32(self.prop_plane_crtc_id)); vals.append(UInt64(self.crtc_id))
+        props.append(UInt32(self.prop_plane_src_x));   vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_src_y));   vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_src_w));   vals.append(UInt64(self.width) << UInt64(16))
+        props.append(UInt32(self.prop_plane_src_h));   vals.append(UInt64(self.height) << UInt64(16))
+        props.append(UInt32(self.prop_plane_crtc_x));  vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_crtc_y));  vals.append(UInt64(0))
+        props.append(UInt32(self.prop_plane_crtc_w));  vals.append(UInt64(self.width))
+        props.append(UInt32(self.prop_plane_crtc_h));  vals.append(UInt64(self.height))
+
+        var req = pack_drm_atomic_req(
+            flags,
+            len(objs),
+            Int(objs.unsafe_ptr()),
+            Int(counts.unsafe_ptr()),
+            Int(props.unsafe_ptr()),
+            Int(vals.unsafe_ptr()),
+            user_data,
+        )
+        var ok = drm_ioctl(self.drm_fd, drm_ioctl_mode_atomic(), req)
+        _ = objs^
+        _ = counts^
+        _ = props^
+        _ = vals^
+        if ok:
+            self.atomic_flips += 1
         return ok
 
     def query_crtc_vrr_prop(mut self) -> Int:
@@ -1866,6 +2228,11 @@ struct KmsWindow(WindowBackend):
             self.connector_id = connector
             self.encoder_id = encoder
             self.crtc_id = crtc
+            self.crtc_index = -1
+            for ci in range(len(crtcs)):
+                if crtcs[ci] == crtc:
+                    self.crtc_index = ci
+                    break
             self.mode = modes[chosen].copy()
             self.width = self.mode.hdisplay
             self.height = self.mode.vdisplay
@@ -1930,6 +2297,9 @@ struct KmsWindow(WindowBackend):
         self.handles.clear()
 
     def set_crtc(mut self, buffer: Int) -> Bool:
+        if self.atomic_enabled and self.has_atomic_primary_plane():
+            if self.atomic_commit_fb(self.fb_ids[buffer], allow_modeset=True, request_flip_event=False):
+                return True
         var connectors = List[UInt8](length=4, fill=0)
         kput32(connectors, 0, self.connector_id)
         var crtc = List[UInt8](length=DRM_CRTC_BYTES, fill=0)
@@ -2026,22 +2396,54 @@ struct KmsWindow(WindowBackend):
                     self.vt_process_active = True
         _ = ioctl_value(self.tty_fd, KDSETMODE, KD_GRAPHICS)
 
+    def _pause_session_devices(mut self):
+        """Symmetrically hides HW cursor, pauses evdev devices, and drops DRM master on VT pause."""
+        if self.hw_cursor_shown:
+            if self.drm_fd >= 0:
+                _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+            self.hw_cursor_shown = False
+            self.hw_cursor_active = False
+        if self.drm_fd >= 0:
+            _ = ioctl_value(self.drm_fd, DRM_IOCTL_DROP_MASTER, 0)
+        if not self.session_paused:
+            self.vt_switch_count += 1
+        self.session_paused = True
+        self.focused = False
+        self.flip_pending = False
+        if not self.evdev_paused:
+            if len(self.evdev_majors) == 0:
+                self.evdev.close()
+            else:
+                for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
+                    _ = self.evdev.pause_device(self.evdev_majors[i], self.evdev_minors[i])
+            self.evdev_paused = True
+
+    def _resume_session_devices(mut self):
+        """Symmetrically re-acquires DRM master, resumes evdev, restores VRR, modeset & HW cursor on VT resume."""
+        if self.drm_fd >= 0:
+            _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
+        self.session_paused = False
+        self.focused = True
+        if self.evdev_paused:
+            self.evdev_paused = False
+            if len(self.evdev_majors) == 0 and not self.using_logind:
+                _ = self.evdev.discover_initial()
+        if self.vrr_capable and self.vrr_enabled:
+            _ = self.set_vrr_enabled(True)
+        if not self.for_vulkan and self.drm_fd >= 0:
+            if len(self.fb_ids) == 2:
+                _ = self.set_crtc(self.front)
+            elif self.crtc_id > 0 and self.connector_id > 0:
+                _ = self.start_cpu_present()
+        self.sync_hardware_cursor()
+
     def handle_vt_signals(mut self):
         """Processes pending `VT_PROCESS` release (`SIGUSR1`) and acquire (`SIGUSR2`) VT switches."""
         if self.using_logind or not rescue_ready():
             return
         if rload(R_VT_RELEASE_REQ) != 0:
             rstore(R_VT_RELEASE_REQ, 0)
-            if self.drm_fd >= 0:
-                if self.hw_cursor_shown:
-                    _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
-                    self.hw_cursor_shown = False
-                _ = ioctl_value(self.drm_fd, DRM_IOCTL_DROP_MASTER, 0)
-            if not self.session_paused:
-                self.vt_switch_count += 1
-            self.session_paused = True
-            self.focused = False
-            self.flip_pending = False
+            self._pause_session_devices()
             if self.tty_fd >= 0:
                 _ = ioctl_value(self.tty_fd, VT_RELDISP, 1)
             self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, KMS_SIGUSR1)
@@ -2050,18 +2452,7 @@ struct KmsWindow(WindowBackend):
             rstore(R_VT_ACQUIRE_REQ, 0)
             if self.tty_fd >= 0:
                 _ = ioctl_value(self.tty_fd, VT_RELDISP, VT_ACKACQ)
-            if self.drm_fd >= 0:
-                _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
-            self.session_paused = False
-            self.focused = True
-            if self.vrr_capable and self.vrr_enabled:
-                _ = self.set_vrr_enabled(True)
-            if not self.for_vulkan and self.drm_fd >= 0:
-                if len(self.fb_ids) == 2:
-                    _ = self.set_crtc(self.front)
-                elif self.crtc_id > 0 and self.connector_id > 0:
-                    _ = self.start_cpu_present()
-            self.sync_hardware_cursor()
+            self._resume_session_devices()
             self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, KMS_SIGUSR2)
             self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, KMS_SIGUSR2)
 
@@ -2140,20 +2531,7 @@ struct KmsWindow(WindowBackend):
                 or ev.major == DRM_MAJOR_DEFAULT
             )
             if is_drm:
-                if self.drm_fd >= 0:
-                    _ = ioctl_value(self.drm_fd, DRM_IOCTL_DROP_MASTER, 0)
-                if not self.session_paused:
-                    self.vt_switch_count += 1
-                self.session_paused = True
-                self.focused = False
-                self.flip_pending = False
-                if not self.evdev_paused:
-                    if len(self.evdev_majors) == 0:
-                        self.evdev.close()
-                    else:
-                        for i in range(min(len(self.evdev_majors), len(self.evdev_minors))):
-                            _ = self.evdev.pause_device(self.evdev_majors[i], self.evdev_minors[i])
-                    self.evdev_paused = True
+                self._pause_session_devices()
                 self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, ev.major)
                 self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, ev.minor)
             else:
@@ -2176,19 +2554,7 @@ struct KmsWindow(WindowBackend):
                     self.drm_fd = ev.fd
                     if rescue_ready():
                         rstore(R_DRM_FD, self.drm_fd)
-                if self.drm_fd >= 0:
-                    _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
-                self.session_paused = False
-                self.focused = True
-                if self.evdev_paused:
-                    self.evdev_paused = False
-                    if len(self.evdev_majors) == 0 and not self.using_logind:
-                        _ = self.evdev.discover_initial()
-                if not self.for_vulkan and self.drm_fd >= 0:
-                    if len(self.fb_ids) == 2:
-                        _ = self.set_crtc(self.front)
-                    elif self.crtc_id > 0 and self.connector_id > 0:
-                        _ = self.start_cpu_present()
+                self._resume_session_devices()
                 self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, ev.major)
                 self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, ev.minor)
             elif ev.fd >= 0:
@@ -2316,6 +2682,11 @@ struct KmsWindow(WindowBackend):
                 kput32(drop_blob, 0, self.hdr_metadata_blob_id)
                 _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_blob)
                 self.hdr_metadata_blob_id = 0
+            if self.mode_blob_id > 0:
+                var drop_mblob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
+                kput32(drop_mblob, 0, self.mode_blob_id)
+                _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_prop_blob(), drop_mblob)
+                self.mode_blob_id = 0
         if had_console_or_drm:
             kms_restore_console()
         self.destroy_buffers()
@@ -2479,16 +2850,27 @@ struct KmsWindow(WindowBackend):
         var back = 1 - self.front
         self.blit(pixels, source_width, source_height, back)
         self.draw_cursor(source_width, source_height, back)
-        var flip = List[UInt8](length=DRM_PAGE_FLIP_BYTES, fill=0)
-        kput32(flip, 0, self.crtc_id)
-        kput32(flip, 4, self.fb_ids[back])
-        kput32(flip, 8, DRM_MODE_PAGE_FLIP_EVENT)
-        kput64(flip, 16, self.flips + 1)
-        if drm_ioctl(self.drm_fd, drm_ioctl_page_flip(), flip):
-            self.flip_pending = True
-        elif not self.set_crtc(back):
-            self.last_error = "page flip and SETCRTC both failed (errno " + String(Int(last_errno())) + ")"
-            return
+        var flipped = False
+        if self.atomic_enabled and self.has_atomic_primary_plane():
+            if self.atomic_commit_fb(
+                self.fb_ids[back],
+                allow_modeset=False,
+                request_flip_event=True,
+                user_data=self.flips + 1,
+            ):
+                self.flip_pending = True
+                flipped = True
+        if not flipped:
+            var flip = List[UInt8](length=DRM_PAGE_FLIP_BYTES, fill=0)
+            kput32(flip, 0, self.crtc_id)
+            kput32(flip, 4, self.fb_ids[back])
+            kput32(flip, 8, DRM_MODE_PAGE_FLIP_EVENT)
+            kput64(flip, 16, self.flips + 1)
+            if drm_ioctl(self.drm_fd, drm_ioctl_page_flip(), flip):
+                self.flip_pending = True
+            elif not self.set_crtc(back):
+                self.last_error = "page flip and SETCRTC both failed (errno " + String(Int(last_errno())) + ")"
+                return
         self.front = back
         self.flips += 1
         self.last_flip_at = get_time()

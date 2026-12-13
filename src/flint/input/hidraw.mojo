@@ -676,6 +676,10 @@ struct HidrawDevice(Movable):
     def poll(mut self, mut input: InputState) -> Int:
         if self.fd < 0 or not self.connected or self.pad_slot < 0 or self.pad_slot >= len(input.pads):
             return 0
+        if self.vendor_id != UInt16(0):
+            input.pads[self.pad_slot].vendor_id = self.vendor_id
+            if self.vendor_id == UInt16(0x054C):
+                input.pads[self.pad_slot].sony_layout = True
         comptime if not CompilationTarget.is_linux():
             return 0
         else:
@@ -825,6 +829,10 @@ struct HidrawHub(Movable):
             total += self.devices[i].poll(input)
             var slot = self.devices[i].pad_slot
             if slot >= 0 and slot < MAX_PADS:
+                if self.devices[i].vendor_id != UInt16(0):
+                    input.pads[slot].vendor_id = self.devices[i].vendor_id
+                    if self.devices[i].vendor_id == UInt16(0x054C):
+                        input.pads[slot].sony_layout = True
                 var tl = max(input.haptic_bus.slot_trigger_l[slot], input.pads[slot].trigger_l_force)
                 var tr = max(input.haptic_bus.slot_trigger_r[slot], input.pads[slot].trigger_r_force)
                 if tl != self.devices[i].last_sent_tl or tr != self.devices[i].last_sent_tr:

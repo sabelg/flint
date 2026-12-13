@@ -338,6 +338,7 @@ jobs:
           test -s build/flint_spark_macos_smoke.png
           pixi run mojo build examples/studio/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-studio-macos
           test -s build/flint-studio-macos
+          FLINT_HEADLESS=1 ./build/flint-studio-macos --headless-smoke
           # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
           pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_macos_smoke
           FLINT_HEADLESS=1 ./build/test_macos_smoke
@@ -389,6 +390,8 @@ jobs:
               _ = ss^
               if not vk_ok:
                   raise Error("[macOS Live Smoke] ERROR: MoltenVK Vulkan device unavailable: " + vk_err)
+              if cw_init and not sc_ok:
+                  raise Error("[macOS Live Smoke] ERROR: MoltenVK attach_macos_surface swapchain creation failed (sc_ok=False)")
           EOF
           pixi run mojo build build/macos_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/macos_platform_compile_smoke
           ./build/macos_platform_compile_smoke
@@ -424,10 +427,22 @@ jobs:
           restore-keys: |
             pixi-${{ runner.os }}-${{ runner.arch }}-
 
-      - name: Install Mojo 1.2 toolchain via Pixi (Windows)
+      - name: Install Mojo 1.2 toolchain via Pixi or native Windows SDK
         shell: pwsh
         run: |
-          pixi install
+          # pixi.toml pins linux-64 / linux-aarch64 / osx-arm64 until Modular publishes win-64 packages.
+          # Try `pixi install` first (succeeds once win-64 is enabled), otherwise fall back to preinstalled
+          # native Mojo SDK (`FLINT_MOJO_BIN` or `mojo` on PATH) and fail closed in the next step if absent.
+          $mojoBin = $env:FLINT_MOJO_BIN
+          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
+            $mojoBin = (Get-Command mojo).Source
+          }
+          if ($mojoBin) {
+            Write-Host "[Windows Smoke] Using native Mojo SDK: $mojoBin"
+            "FLINT_MOJO_BIN=$mojoBin" | Out-File -FilePath $env:GITHUB_ENV -Append
+          } else {
+            pixi install
+          }
 
       - name: Verify CLI, bridge parity, templates & import graph on Windows
         shell: pwsh
@@ -442,18 +457,21 @@ jobs:
       - name: Native Mojo Windows engine modules (minimal_spark, JobPool, AudioServer, SwapchainSurface) compile + smoke
         shell: pwsh
         run: |
-          $mojoCmd = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
+          $mojoCmd = $env:FLINT_MOJO_BIN
+          if (-not $mojoCmd) {
+            $mojoCmd = (pixi run where.exe mojo 2>$null | Select-Object -First 1)
+          }
           if (-not $mojoCmd -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
             $mojoCmd = (Get-Command mojo).Source
           }
           if (-not $mojoCmd) {
-            Write-Error "[Windows Smoke] ERROR: Mojo toolchain missing after pixi install; refusing silent skip."
+            Write-Error "[Windows Smoke] ERROR: Mojo toolchain missing (neither win-64 pixi nor native FLINT_MOJO_BIN/mojo on PATH); refusing silent skip."
             exit 1
           }
           New-Item -ItemType Directory -Force -Path build | Out-Null
           python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
           # Compile & execute real flagship minimal_spark & Flint Studio on Windows x64 under --Werror
-          pixi run mojo build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-win.exe
+          & $mojoCmd build examples/minimal_spark/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-spark-win.exe
           $env:FLINT_HEADLESS = "1"
           & ./build/flint-spark-win.exe --headless
           & ./build/flint-spark-win.exe --headless-smoke --out build/flint_spark_win_smoke.png
@@ -461,13 +479,13 @@ jobs:
             Write-Error "[Windows Smoke] ERROR: flint-spark-win.exe headless smoke PNG missing or empty."
             exit 1
           }
-          pixi run mojo build examples/studio/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-studio-win.exe
+          & $mojoCmd build examples/studio/main.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/flint-studio-win.exe
           if (-not (Test-Path build/flint-studio-win.exe) -or ((Get-Item build/flint-studio-win.exe).Length -lt 128)) {
             Write-Error "[Windows Smoke] ERROR: flint-studio-win.exe missing or empty."
             exit 1
           }
           # Compile and run real subsystem suite (AudioServer, JobPool, Input, UI, Platforms)
-          pixi run mojo build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
+          & $mojoCmd build tests/test_flint_v5_audio_ui_input.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/test_windows_smoke.exe
           & ./build/test_windows_smoke.exe
           # Exercise real JobPool + AudioServer + SwapchainSurface + Win32Window + Win32WasapiSink + winmm + TLS/FileMap
           @"
@@ -498,7 +516,7 @@ jobs:
               var ss = SwapchainSurface()
               var wasapi_devs = enumerate_wasapi_output_devices()
               var wasapi = Win32WasapiSink()
-              var wasapi_open = wasapi.open(sample_rate=48000, buffer_ms=20)
+              var wasapi_open = wasapi.open(sample_rate=48000, quantum_frames=256)
               var winmm = Win32Audio()
               var winmm_open = winmm.open(sample_rate=48000, period_frames=256)
               var tls_key = os_tls_alloc()
@@ -529,7 +547,7 @@ jobs:
               if not tls_ok or len(wasapi_devs) < 1:
                   raise Error("[Windows Live Smoke] ERROR: TLS or WASAPI enumeration failed")
           "@ | Set-Content -Path build/win_platform_compile_smoke.mojo -Encoding UTF8
-          pixi run mojo build build/win_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/win_platform_compile_smoke.exe
+          & $mojoCmd build build/win_platform_compile_smoke.mojo -I src -I tests -O1 --fp-mode contract=off --Werror -o build/win_platform_compile_smoke.exe
           & ./build/win_platform_compile_smoke.exe
 
       - name: Upload Windows smoke artifacts

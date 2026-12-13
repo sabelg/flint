@@ -743,6 +743,112 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("flint_speech_cancel", js_src)
         self.assertIn("window.speechSynthesis", js_src)
 
+    def test_v11b_fail_closed_impacted_labs_engine_so_crash_dxf_macos_release(self):
+        # 1. Fail-closed PR CI `--impacted-labs` in gate_verify.mojo & Lavapipe render lab in ci.sh
+        gv_src = (TOOLS / "gate_verify.mojo").read_text(encoding="utf-8")
+        self.assertIn("FLINT_IMPACTED_LABS", gv_src)
+        self.assertIn("_parse_impacted_lab_tokens", gv_src)
+        self.assertIn("checked == 0 perf metrics", gv_src)
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("lab render --fast", ci_sh_src)
+        self.assertIn("VK_ICD_FILENAMES", ci_sh_src)
+
+        # 2. Real C-ABI `libflint_engine.so` exports & strict `pkg-cache --verify` in tools/flint.sh
+        flint_sh_src = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        for sym in (
+            "flint_engine_abi_version",
+            "flint_engine_build_stamp",
+            "flint_engine_ecs_world_new",
+            "flint_engine_ecs_world_free",
+            "flint_engine_math_quat_mul",
+            "flint_engine_log_info",
+        ):
+            self.assertIn(sym, flint_sh_src, f"Missing C-ABI export {sym} in tools/flint.sh")
+        self.assertIn("refusing silent source-mode fallback", flint_sh_src)
+
+        # 3. `flint crash symbolize` registered & functional against an ELF binary + crash log
+        self.assertIn("crash", flint_cli.CLI_SUBCOMMANDS)
+        with tempfile.TemporaryDirectory(prefix="flint_v11b_crash_") as tmp:
+            crash_log = Path(tmp) / "crash.txt"
+            target_bin = Path(sys.executable).resolve()
+            crash_log.write_text(
+                f"executable: {target_bin}\n"
+                "  pc 0x401000\n"
+                "  #0 0x401020\n",
+                encoding="utf-8",
+            )
+            cres = subprocess.run(
+                [sys.executable, str(TOOLS / "flint_cli.py"), "crash", "symbolize", str(crash_log), "--binary", str(target_bin), "--json"],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cres.returncode, 0, f"flint crash symbolize failed:\n{cres.stdout}\n{cres.stderr}")
+            data = json.loads(cres.stdout)
+            self.assertTrue(data["ok"])
+            self.assertEqual(len(data["frames"]), 2)
+
+        # 4. DXF HLR dep registration includes cad_kit.mojo, dxf.mojo, dxf_html.mojo
+        cli_src = (TOOLS / "flint_cli.py").read_text(encoding="utf-8")
+        dxf_idx = cli_src.index("def _cmd_dxf(")
+        dxf_block = cli_src[dxf_idx : dxf_idx + 900]
+        self.assertIn("cad_kit.mojo", dxf_block)
+        self.assertIn("dxf.mojo", dxf_block)
+        self.assertIn("dxf_html.mojo", dxf_block)
+
+        # 5. Recursive macOS `@rpath` / `@loader_path` dylib resolver unit test
+        with tempfile.TemporaryDirectory(prefix="flint_v11b_rpath_") as tmp:
+            root_d = Path(tmp)
+            exe_dir = root_d / "MacOS"
+            lib_dir = root_d / "Frameworks"
+            sub_dir = lib_dir / "nested"
+            exe_dir.mkdir(parents=True)
+            sub_dir.mkdir(parents=True)
+            lib_a = lib_dir / "libA.dylib"
+            lib_b = sub_dir / "libB.dylib"
+            lib_a.write_bytes(b"A")
+            lib_b.write_bytes(b"B")
+            otool_l_sample = (
+                "Load command 12\n"
+                "          cmd LC_RPATH\n"
+                "      cmdsize 40\n"
+                "         path @executable_path/../Frameworks (offset 12)\n"
+            )
+            rpaths = flint_cli._extract_macho_rpaths(otool_l_sample)
+            self.assertEqual(rpaths, ["@executable_path/../Frameworks"])
+            self.assertEqual(
+                flint_cli._resolve_macos_dylib_path("@rpath/libA.dylib", exe_dir, exe_dir, rpaths),
+                lib_a.resolve(),
+            )
+            self.assertEqual(
+                flint_cli._resolve_macos_dylib_path("@loader_path/nested/libB.dylib", lib_dir, exe_dir, rpaths),
+                lib_b.resolve(),
+            )
+
+        # 6. Multi-OS shipping: install.sh Darwin darwin-arm64 dry-run, release.yml macOS/Windows jobs, ci.yml sc_ok + Studio smoke
+        inst_res = subprocess.run(
+            ["bash", str(TOOLS / "install.sh"), "--from-release", "v5.1.0", "--dry-run"],
+            cwd=str(ROOT),
+            env={**os.environ, "FLINT_INSTALL_OS_OVERRIDE": "Darwin", "FLINT_INSTALL_ARCH_OVERRIDE": "arm64"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(inst_res.returncode, 0, inst_res.stderr)
+        self.assertIn("flint-sdk-5.1.0-darwin-arm64.tar.gz", inst_res.stdout)
+
+        rel_yml = (ROOT / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+        self.assertIn("build-sdk-macos:", rel_yml)
+        self.assertIn("darwin-arm64", rel_yml)
+        self.assertIn("build-sdk-windows:", rel_yml)
+        self.assertIn("windows-x86_64", rel_yml)
+
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("FLINT_HEADLESS=1 ./build/flint-studio-macos --headless-smoke", ci_yml)
+        self.assertIn("if cw_init and not sc_ok:", ci_yml)
+        self.assertIn("quantum_frames=256", ci_yml)
+
 
 if __name__ == "__main__":
     unittest.main()

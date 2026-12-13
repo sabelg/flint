@@ -208,17 +208,42 @@ if [[ "$pr_fast" -eq 1 ]]; then
     fi
 
     # Run EngineBenchSuite / perf_history gate on impacted labs + gate_verify.mojo check
+    # Includes `render` under Lavapipe when headless so render-only PRs never pass with checked==0.
     mapfile -t _plan_labs < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_labs", [])))')
     _plan_perf="$(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("1" if d.get("run_perf_gate") else "0")')"
+    _ran_labs=()
     if [[ "$_plan_perf" == "1" && "${#_plan_labs[@]}" -gt 0 ]]; then
+        _lab_lvp=""
+        for _c in "${LVP_ICD_CANDIDATES[@]}"; do [[ -f "$_c" ]] && { _lab_lvp="$_c"; break; }; done
         for _lab in "${_plan_labs[@]}"; do
-            [[ "$_lab" == "bench" || "$_lab" == "render" ]] && continue
-            stamp "Running EngineBenchSuite / perf_history lab: ${_lab}"
-            if ! bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1; then
-                tail -n 30 "$LOG_DIR/lab_${_lab}.log"
-                stamp "FAIL lab_${_lab}"
-                exit 1
+            [[ "$_lab" == "bench" ]] && continue
+            rm -f "${ROOT}/build/labs/lab_${_lab}_perf.csv"
+            if [[ "$_lab" == "render" ]]; then
+                stamp "Running EngineBenchSuite / perf_history lab: render (headless Lavapipe)"
+                if [[ -n "$_lab_lvp" ]]; then
+                    if ! env -u WAYLAND_DISPLAY -u DISPLAY VK_ICD_FILENAMES="$_lab_lvp" VK_DRIVER_FILES="$_lab_lvp" FLINT_HEADLESS=1 \
+                        bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1; then
+                        tail -n 30 "$LOG_DIR/lab_render.log"
+                        stamp "FAIL lab_render (Lavapipe)"
+                        exit 1
+                    fi
+                else
+                    if ! env -u WAYLAND_DISPLAY -u DISPLAY FLINT_HEADLESS=1 \
+                        bash tools/flint.sh lab render --fast > "$LOG_DIR/lab_render.log" 2>&1; then
+                        tail -n 30 "$LOG_DIR/lab_render.log"
+                        stamp "FAIL lab_render (headless)"
+                        exit 1
+                    fi
+                fi
+            else
+                stamp "Running EngineBenchSuite / perf_history lab: ${_lab}"
+                if ! bash tools/flint.sh lab "$_lab" --fast > "$LOG_DIR/lab_${_lab}.log" 2>&1; then
+                    tail -n 30 "$LOG_DIR/lab_${_lab}.log"
+                    stamp "FAIL lab_${_lab}"
+                    exit 1
+                fi
             fi
+            _ran_labs+=("$_lab")
         done
     fi
     if [[ "$_plan_perf" == "1" && -f "${ROOT}/tools/gate_verify.mojo" && -f "${ROOT}/docs/PERF_HISTORY.csv" ]]; then
@@ -244,16 +269,20 @@ if [[ "$pr_fast" -eq 1 ]]; then
                 exit 1
             fi
             tail -n 3 "$LOG_DIR/gate_verify.log"
-        elif [[ "${#_plan_labs[@]}" -gt 0 ]]; then
-            _plan_labs_csv="$(IFS=,; echo "${_plan_labs[*]}")"
+        elif [[ "${#_ran_labs[@]}" -gt 0 ]]; then
+            _plan_labs_csv="$(IFS=,; echo "${_ran_labs[*]}")"
+            _head_commit="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || true)"
             stamp "Enforcing Pure-Mojo perf_history gate via gate_verify.mojo --perf-only --impacted-labs ${_plan_labs_csv} (fail-closed on checked==0)"
-            if ! FLINT_GATE_NO_RERUN=1 FLINT_IMPACTED_LABS="$_plan_labs_csv" \
+            if ! FLINT_GATE_NO_RERUN=1 FLINT_EXPECTED_COMMIT="$_head_commit" FLINT_IMPACTED_LABS="$_plan_labs_csv" \
                 "$_gv_bin" --perf-only --impacted-labs "$_plan_labs_csv" --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
                 tail -n 30 "$LOG_DIR/gate_verify.log"
                 stamp "FAIL gate_verify.mojo --perf-only --impacted-labs ${_plan_labs_csv}"
                 exit 1
             fi
             tail -n 3 "$LOG_DIR/gate_verify.log"
+        elif [[ "${#_plan_labs[@]}" -gt 0 ]]; then
+            stamp "FAIL: impacted labs (${_plan_labs[*]}) produced 0 runnable perf CSVs (refusing checked==0 silent pass)"
+            exit 1
         else
             stamp "gate_verify.mojo compiled cleanly (no impacted labs scheduled in ci-plan)"
         fi

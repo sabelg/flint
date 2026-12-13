@@ -2,6 +2,9 @@
 name = "flint"
 version = "0.1.0"
 channels = ["https://conda.modular.com/max", "conda-forge"]
+# Note: Modular's conda channel currently publishes mojo/max-core for Linux & macOS arm64.
+# On Windows x64 (`win-64`), install the native Mojo SDK (`FLINT_MOJO_BIN` / `mojo` on PATH)
+# or use WSL2 (`linux-64`); CI `windows-smoke` gates native Windows SDK vs pixi win-64 automatically.
 platforms = ["linux-64", "linux-aarch64", "osx-arm64"]
 
 [dependencies]

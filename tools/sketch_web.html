@@ -209,6 +209,7 @@
           loadFlintRuntime,
           loadFlintWorldRuntime,
           loadFlintWorldWorkerRuntime,
+          loadFlintPcgWasm,
           createFlintRayQueries,
           attachFlintViewer, mountFlintContactReview,
           createFlintAudioWorklet,
@@ -2288,6 +2289,127 @@ void main() {
           } catch (worldErr) {
             console.warn("[Flint WorldRuntime] Failed to instantiate #flint-world-wasm:", worldErr);
             worldRuntime = null;
+          }
+        }
+        let pcgRuntime = null;
+        let pcgMeshSlot = -1;
+        let pcgDrawRef = null;
+        function unpackPcgMeshBuffers(cooked) {
+          const vCount = (cooked?.vertexCount ?? 0) | 0;
+          const iCount = (cooked?.indexCount ?? 0) | 0;
+          const interleaved = cooked?.vertices instanceof Float32Array
+            ? cooked.vertices
+            : (cooked?.vertices ? new Float32Array(cooked.vertices) : new Float32Array(0));
+          const idxArr = cooked?.indices instanceof Uint32Array
+            ? cooked.indices
+            : (cooked?.indices ? new Uint32Array(cooked.indices) : new Uint32Array(0));
+          const nVerts = Math.min(vCount, Math.floor(interleaved.length / 12));
+          const positions = new Float32Array(nVerts * 3);
+          const normals = new Float32Array(nVerts * 3);
+          const uvs = new Float32Array(nVerts * 2);
+          const colors = new Uint8Array(nVerts * 4);
+          for (let i = 0; i < nVerts; i++) {
+            const b = i * 12;
+            positions[i * 3 + 0] = interleaved[b + 0];
+            positions[i * 3 + 1] = interleaved[b + 1];
+            positions[i * 3 + 2] = interleaved[b + 2];
+            normals[i * 3 + 0] = interleaved[b + 3];
+            normals[i * 3 + 1] = interleaved[b + 4];
+            normals[i * 3 + 2] = interleaved[b + 5];
+            uvs[i * 2 + 0] = interleaved[b + 6];
+            uvs[i * 2 + 1] = interleaved[b + 7];
+            const ao = Number.isFinite(interleaved[b + 11]) ? Math.max(0.25, Math.min(1, interleaved[b + 11])) : 1;
+            colors[i * 4 + 0] = Math.max(0, Math.min(255, Math.round(interleaved[b + 8] * ao * 255)));
+            colors[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(interleaved[b + 9] * ao * 255)));
+            colors[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(interleaved[b + 10] * ao * 255)));
+            colors[i * 4 + 3] = 255;
+          }
+          const indices = idxArr.length === iCount ? idxArr : idxArr.subarray(0, Math.min(iCount, idxArr.length));
+          return {
+            vertices: nVerts,
+            indices: indices.length,
+            source: { positions, normals, uvs, colors, indices },
+            gpuBuffers: [],
+            vao: null,
+          };
+        }
+        function uploadCookedPcgToRenderer(cooked) {
+          if (!cooked || !(cooked.vertexCount > 0) || !(cooked.indexCount > 0)) return false;
+          const pcgMesh = pcgRuntime && typeof pcgRuntime.unpackMeshData === "function"
+            ? pcgRuntime.unpackMeshData(cooked)
+            : unpackPcgMeshBuffers(cooked);
+          if (!(pcgMesh.vertices > 0) || !(pcgMesh.indices > 0)) return false;
+          if (pcgMeshSlot >= 0 && gl && geometry[pcgMeshSlot]) {
+            const prev = geometry[pcgMeshSlot];
+            for (const buf of prev.gpuBuffers || []) gl.deleteBuffer(buf);
+            if (prev.vao) gl.deleteVertexArray(prev.vao);
+          }
+          if (pcgMeshSlot < 0) {
+            pcgMeshSlot = geometry.length;
+            geometry.push(pcgMesh);
+          } else {
+            geometry[pcgMeshSlot] = pcgMesh;
+          }
+          uploadMesh(pcgMesh, pcgMeshSlot);
+          if (!pcgDrawRef && frames.length > 0) {
+            pcgDrawRef = {
+              id: pcgMeshSlot,
+              matrix: new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]),
+              color: [1, 1, 1],
+              emission: [0, 0, 0],
+              surface: [0.68, 0.0, 1.0, 0.0],
+              uvScale: [1, 1],
+              coat: [0, 0.08],
+              blend: 0,
+              maps: [0, 0, 0, 0],
+              uvMask: 0,
+              castsShadow: true,
+              specular: 1,
+              sheen: null,
+              customShaderId: -1,
+              detailMap: 0,
+              names: ["pcg_world"],
+              handle: frames[0].draws.length,
+            };
+            for (const fr of frames) fr.draws.push(pcgDrawRef);
+          } else if (pcgDrawRef) {
+            pcgDrawRef.id = pcgMeshSlot;
+          }
+          window.flintPcgMeshSlot = pcgMeshSlot;
+          window.flintPcgLastCook = cooked;
+          canvas.dataset.pcgActive = "1";
+          canvas.dataset.pcgHash = String(cooked.worldHash || "");
+          return true;
+        }
+        if (pcgWasmSource) {
+          if (worldRuntime && worldRuntime.ready?.hasPcg && typeof worldRuntime.cookPcg === "function") {
+            try {
+              const initialCook = await worldRuntime.cookPcg();
+              uploadCookedPcgToRenderer(initialCook);
+              window.flintCookPcg = async (params = {}) => {
+                const nextCook = await worldRuntime.cookPcg(params);
+                uploadCookedPcgToRenderer(nextCook);
+                return nextCook;
+              };
+            } catch (pcgWorkerErr) {
+              console.warn("[Flint PCG Worker] Initial worldRuntime.cookPcg() failed:", pcgWorkerErr);
+            }
+          } else if (typeof loadFlintPcgWasm === "function") {
+            try {
+              pcgRuntime = await loadFlintPcgWasm(pcgWasmSource);
+              if (pcgRuntime) {
+                window.flintPcgRuntime = pcgRuntime;
+                const initialCook = pcgRuntime.cookPcg();
+                uploadCookedPcgToRenderer(initialCook);
+                window.flintCookPcg = (params = {}) => {
+                  const nextCook = pcgRuntime.cookPcg(params);
+                  uploadCookedPcgToRenderer(nextCook);
+                  return nextCook;
+                };
+              }
+            } catch (pcgErr) {
+              console.warn("[Flint PCG] Failed to instantiate #flint-pcg-wasm via loadFlintPcgWasm():", pcgErr);
+            }
           }
         }
         const runtime = moduleSource

@@ -1128,6 +1128,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "ci-plan", "handler": "native", "category": "Toolchain & CI", "usage": "ci-plan [--base <ref>] [--changed <file>] [--json]", "summary": "Compute transitive import-graph impact plan for <15m PR CI"},
     {"name": "fuzz", "handler": "native", "category": "Toolchain & CI", "usage": "fuzz [--iters N] [--target all|flpk|b3dm|webp|mp4|dxf|net]", "summary": "Run deterministic pure-Mojo binary decoder fuzzer"},
     {"name": "cache-prune", "handler": "native", "category": "Toolchain & CI", "usage": "cache-prune [--max-gb N] [--dry-run]", "summary": "LRU-prune .mojo_cache and crash dumps"},
+    {"name": "crash", "handler": "native", "category": "Toolchain & CI", "usage": "crash symbolize <crash_log> [--binary PATH] [--symbols-dir PATH] [--json]", "summary": "Symbolize Flint crash logs against ELF binaries or split debug archives"},
     {"name": "toml-get", "handler": "native", "category": "Toolchain & CI", "usage": "toml-get <flint.toml> <section> <key>", "summary": "Query typed fields from flint.toml"},
     {"name": "sdk-root", "handler": "native", "category": "Toolchain & CI", "usage": "sdk-root", "summary": "Print absolute Flint SDK root directory"},
     {"name": "version", "handler": "native", "category": "Toolchain & CI", "usage": "version", "summary": "Print Flint CLI version"},
@@ -2507,54 +2508,162 @@ def _bundle_windows_dlls(
     return bundled
 
 
+def _extract_macho_rpaths(otool_l_stdout: str) -> List[str]:
+    """Parses `LC_RPATH` load command paths from `otool -l` output."""
+    rpaths: List[str] = []
+    in_rpath = False
+    for raw in otool_l_stdout.splitlines():
+        line = raw.strip()
+        if line.startswith("cmd "):
+            in_rpath = line.split() == ["cmd", "LC_RPATH"]
+            continue
+        if in_rpath and line.startswith("path "):
+            rest = line[len("path "):].strip()
+            path_part = rest.split(" (offset", 1)[0].strip()
+            if path_part and path_part not in rpaths:
+                rpaths.append(path_part)
+            in_rpath = False
+    return rpaths
+
+
+def _resolve_macos_dylib_path(
+    dep: str,
+    loader_dir: Path,
+    exe_dir: Path,
+    rpaths: Sequence[str],
+    extra_search_dirs: Sequence[Path] = (),
+) -> Optional[Path]:
+    """Resolves a Mach-O dylib install-name (`@rpath/...`, `@loader_path/...`, `@executable_path/...`,
+    or absolute path) to an existing `.dylib` file on disk."""
+    candidates: List[Path] = []
+    if dep.startswith("@loader_path/"):
+        rel = dep[len("@loader_path/"):]
+        candidates.append((loader_dir / rel).resolve())
+    elif dep.startswith("@executable_path/"):
+        rel = dep[len("@executable_path/"):]
+        candidates.append((exe_dir / rel).resolve())
+    elif dep.startswith("@rpath/"):
+        rel = dep[len("@rpath/"):]
+        for rp in rpaths:
+            expanded = rp
+            if expanded.startswith("@loader_path"):
+                expanded = str(loader_dir) + expanded[len("@loader_path"):]
+            elif expanded.startswith("@executable_path"):
+                expanded = str(exe_dir) + expanded[len("@executable_path"):]
+            candidates.append((Path(expanded) / rel).resolve())
+        for sdir in extra_search_dirs:
+            candidates.append((sdir / rel).resolve())
+            candidates.append((sdir / Path(rel).name).resolve())
+    else:
+        candidates.append(Path(dep))
+        for sdir in extra_search_dirs:
+            candidates.append((sdir / Path(dep).name).resolve())
+
+    for cand in candidates:
+        if cand.is_file():
+            return cand
+    return None
+
+
 def _bundle_macos_dylibs(
     bin_path: Path,
     frameworks_dir: Path,
     dry_run: bool = False,
+    extra_search_dirs: Sequence[Path] = (),
 ) -> Tuple[List[str], bool]:
-    """Copies non-system Mach-O dylibs into Frameworks/ and rewrites `@rpath` via `otool -L` + `install_name_tool`."""
+    """Recursively copies non-system Mach-O dylibs (including transitive `@rpath` and `@loader_path`
+    dependencies) into `Frameworks/` and rewrites install names via `otool -L`/`-l` + `install_name_tool`."""
     bundled: List[str] = []
     rpath_hardened = False
     if dry_run or not bin_path.is_file() or not shutil.which("otool"):
         return (bundled, rpath_hardened)
-    res = subprocess.run(["otool", "-L", str(bin_path)], capture_output=True, text=True, check=False)
-    if res.returncode != 0:
-        return (bundled, rpath_hardened)
     frameworks_dir.mkdir(parents=True, exist_ok=True)
     int_tool = shutil.which("install_name_tool")
-    rewrites: List[Tuple[str, str]] = []
-    for line in res.stdout.splitlines()[1:]:
-        dep = line.strip().split(" ", 1)[0].strip()
-        if not dep:
+    exe_dir = bin_path.parent.resolve()
+
+    search_dirs: List[Path] = [exe_dir, frameworks_dir.resolve(), *list(extra_search_dirs)]
+    for env_key in ("DYLD_FALLBACK_LIBRARY_PATH", "DYLD_LIBRARY_PATH"):
+        for part in os.environ.get(env_key, "").split(":"):
+            if part and Path(part).is_dir():
+                search_dirs.append(Path(part).resolve())
+    for std_dir in (Path("/opt/homebrew/lib"), Path("/usr/local/lib")):
+        if std_dir.is_dir():
+            search_dirs.append(std_dir)
+
+    # BFS queue entries: (target_macho_to_patch, original_source_dir_for_loader_path, is_root_exe)
+    queue: List[Tuple[Path, Path, bool]] = [(bin_path, exe_dir, True)]
+    visited_targets: set[str] = set()
+    bundled_set: set[str] = set()
+    accumulated_rpaths: List[str] = []
+
+    while queue:
+        target_path, orig_loader_dir, is_root = queue.pop(0)
+        target_key = str(target_path.resolve())
+        if target_key in visited_targets:
             continue
-        if dep.startswith("/System/Library/") or dep.startswith("/usr/lib/"):
+        visited_targets.add(target_key)
+
+        res_l = subprocess.run(["otool", "-L", str(target_path)], capture_output=True, text=True, check=False)
+        if res_l.returncode != 0:
             continue
-        dep_path = Path(dep)
-        base = dep_path.name
-        if not base.endswith(".dylib"):
-            continue
-        if dep_path.is_file():
+        res_lc = subprocess.run(["otool", "-l", str(target_path)], capture_output=True, text=True, check=False)
+        item_rpaths = list(accumulated_rpaths)
+        if res_lc.returncode == 0:
+            for rp in _extract_macho_rpaths(res_lc.stdout):
+                if rp not in item_rpaths:
+                    item_rpaths.append(rp)
+                if rp not in accumulated_rpaths:
+                    accumulated_rpaths.append(rp)
+
+        lines = res_l.stdout.splitlines()
+        start_idx = 1 if is_root else 2  # dylibs list their own install name on line 1
+        rewrites: List[Tuple[str, str]] = []
+        for line in lines[start_idx:]:
+            dep = line.strip().split(" ", 1)[0].strip()
+            if not dep:
+                continue
+            if dep.startswith("/System/Library/") or dep.startswith("/usr/lib/"):
+                continue
+            base = Path(dep).name
+            if not base.endswith(".dylib"):
+                continue
+            resolved = _resolve_macos_dylib_path(dep, orig_loader_dir, exe_dir, item_rpaths, search_dirs)
+            if resolved is None:
+                continue
             dst = frameworks_dir / base
-            if not dst.exists():
-                shutil.copy2(dep_path, dst)
-                os.chmod(dst, 0o755)
-            bundled.append(base)
-            rewrites.append((dep, f"@rpath/{base}"))
-    if int_tool:
-        add_r = subprocess.run(
-            [int_tool, "-add_rpath", "@executable_path/../Frameworks", str(bin_path)],
-            capture_output=True,
-            text=True,
-            check=False,
-        )
-        rpath_hardened = add_r.returncode == 0 or "already" in (add_r.stderr or "").lower()
-        for old_dep, new_dep in rewrites:
-            subprocess.run(
-                [int_tool, "-change", old_dep, new_dep, str(bin_path)],
-                capture_output=True,
-                text=True,
-                check=False,
-            )
+            if base not in bundled_set:
+                if not dst.exists() or dst.resolve() != resolved.resolve():
+                    shutil.copy2(resolved, dst)
+                    os.chmod(dst, 0o755)
+                bundled_set.add(base)
+                bundled.append(base)
+                if int_tool:
+                    subprocess.run(
+                        [int_tool, "-id", f"@rpath/{base}", str(dst)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                queue.append((dst, resolved.parent.resolve(), False))
+            if dep != f"@rpath/{base}":
+                rewrites.append((dep, f"@rpath/{base}"))
+
+        if int_tool:
+            if is_root:
+                add_r = subprocess.run(
+                    [int_tool, "-add_rpath", "@executable_path/../Frameworks", str(target_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                rpath_hardened = add_r.returncode == 0 or "already" in (add_r.stderr or "").lower()
+            for old_dep, new_dep in rewrites:
+                subprocess.run(
+                    [int_tool, "-change", old_dep, new_dep, str(target_path)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
     return (bundled, rpath_hardened)
 
 
@@ -4047,6 +4156,7 @@ def _cmd_dxf(argv: Sequence[str]) -> int:
         tool_src_name="dxf_tool.mojo",
         bin_name="flint-dxf",
         dep_sources=(
+            ROOT / "src" / "flint" / "procedural" / "cad_kit.mojo",
             ROOT / "src" / "flint" / "procedural" / "dxf.mojo",
             ROOT / "src" / "flint" / "procedural" / "dxf_diff.mojo",
             ROOT / "src" / "flint" / "studio" / "dxf_html.mojo",
@@ -5196,6 +5306,187 @@ def _cmd_test(argv: Sequence[str], *, root: Path = ROOT) -> int:
     return 0 if failed == 0 else 1
 
 
+def _elf_build_id(elf_path: Path) -> Optional[str]:
+    readelf = shutil.which("readelf")
+    if not readelf or not elf_path.is_file():
+        return None
+    res = subprocess.run([readelf, "-nW", str(elf_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return None
+    m = re.search(r"Build ID:\s*([0-9a-fA-F]+)", res.stdout)
+    return m.group(1).lower() if m else None
+
+
+def _elf_executable_segments(elf_path: Path) -> List[Tuple[int, int, int]]:
+    readelf = shutil.which("readelf")
+    if not readelf or not elf_path.is_file():
+        return []
+    res = subprocess.run([readelf, "-lW", str(elf_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return []
+    segments: List[Tuple[int, int, int]] = []
+    for line in res.stdout.splitlines():
+        fields = line.split()
+        if fields and fields[0] == "LOAD" and "E" in "".join(fields[6:-1]):
+            try:
+                offset, vaddr, filesz = int(fields[1], 16), int(fields[2], 16), int(fields[4], 16)
+                segments.append((offset, vaddr, filesz))
+            except (ValueError, IndexError):
+                continue
+    return segments
+
+
+def _symbolize_address(symbol_file: Path, vaddr_hex: str) -> str:
+    llvm_sym = shutil.which("llvm-symbolizer")
+    if llvm_sym:
+        res = subprocess.run(
+            [llvm_sym, "--output-style=GNU", "--inlines", "-e", str(symbol_file), vaddr_hex],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            lines = [ln.strip() for ln in res.stdout.strip().splitlines() if ln.strip()]
+            if len(lines) >= 2:
+                return f"{lines[0]} at {lines[1]}"
+            return lines[0]
+    addr2line = shutil.which("addr2line")
+    if addr2line:
+        res = subprocess.run(
+            [addr2line, "-f", "-i", "-p", "-e", str(symbol_file), vaddr_hex],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if res.returncode == 0 and res.stdout.strip():
+            return res.stdout.strip()
+    return f"?? at ??:0 ({vaddr_hex})"
+
+
+def _cmd_crash(argv: Sequence[str]) -> int:
+    """Crash report utilities (`flint crash symbolize <crash_log> [--binary PATH] [--symbols-dir PATH] [--json]`)."""
+    parser = argparse.ArgumentParser(
+        prog="flint crash",
+        description="Symbolize Flint crash reports against an ELF binary or split-symbol archive.",
+    )
+    sub = parser.add_subparsers(dest="action")
+    p_sym = sub.add_parser("symbolize", help="Resolve stack frames in a Flint crash log to function/file:line")
+    p_sym.add_argument("crash_log", type=Path, help="Path to crash.txt / crash log")
+    p_sym.add_argument("--binary", type=Path, default=None, help="ELF binary or shared library (defaults to executable: in crash log)")
+    p_sym.add_argument("--symbols-dir", type=Path, default=None, help="Optional split-symbol archive dir containing <sha256>.debug")
+    p_sym.add_argument("--mapped-path", default="", help="Override mapped path filter in /proc/self/maps section")
+    p_sym.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    args = parser.parse_args(list(argv))
+    if args.action != "symbolize":
+        parser.print_help()
+        return 2
+
+    crash_path: Path = args.crash_log
+    if not crash_path.is_file():
+        sys.stderr.write(f"[flint crash] ERROR: crash log not found: {crash_path}\n")
+        return 1
+    report = crash_path.read_text(encoding="utf-8", errors="replace")
+
+    exe_match = re.search(r"^executable:\s*(.+)$", report, re.M)
+    saved_bid_match = re.search(r"^build_id:\s*([0-9a-fA-F]+)$", report, re.M)
+    saved_bid = saved_bid_match.group(1).lower() if saved_bid_match else ""
+    bin_path: Optional[Path] = args.binary
+    if bin_path is None and exe_match:
+        bin_path = Path(exe_match.group(1).strip())
+    if bin_path is None or not bin_path.is_file():
+        sys.stderr.write(f"[flint crash] ERROR: binary not found (pass --binary PATH): {bin_path}\n")
+        return 1
+
+    symbol_file = bin_path
+    if args.symbols_dir is not None:
+        digest = hashlib.sha256(bin_path.read_bytes()).hexdigest()
+        cand_sym = args.symbols_dir / f"{digest}.debug"
+        if not cand_sym.is_file():
+            sys.stderr.write(f"[flint crash] ERROR: no split symbols '{cand_sym.name}' in {args.symbols_dir}\n")
+            return 1
+        bin_bid = _elf_build_id(bin_path)
+        sym_bid = _elf_build_id(cand_sym)
+        if bin_bid and sym_bid and bin_bid != sym_bid:
+            sys.stderr.write("[flint crash] ERROR: ELF and split symbol GNU Build IDs do not match\n")
+            return 1
+        symbol_file = cand_sym
+
+    bin_bid = _elf_build_id(bin_path)
+    if saved_bid and bin_bid and saved_bid != bin_bid and not args.mapped_path:
+        sys.stderr.write(
+            f"[flint crash] ERROR: crash log build_id ({saved_bid}) does not match binary ({bin_bid})\n"
+        )
+        return 1
+
+    mapped_target = args.mapped_path or (exe_match.group(1).strip() if exe_match else str(bin_path))
+    mappings: List[Tuple[int, int, int]] = []
+    for line in report.splitlines():
+        fields = line.split(maxsplit=5)
+        if len(fields) != 6:
+            continue
+        mpath = fields[-1].removesuffix(" (deleted)")
+        if mpath != mapped_target and Path(mpath).name != bin_path.name:
+            continue
+        if "x" in fields[1] and re.fullmatch(r"[0-9a-fA-F]+-[0-9a-fA-F]+", fields[0]):
+            start_s, end_s = fields[0].split("-")
+            mappings.append((int(start_s, 16), int(end_s, 16), int(fields[2], 16)))
+
+    segments = _elf_executable_segments(bin_path)
+    raw_frames = re.findall(r"^\s*(#\d+|pc)\s+(0x[0-9a-fA-F]+)", report, re.M)
+    if not raw_frames:
+        sys.stderr.write("[flint crash] ERROR: no stack frames (`#N 0x...` or `pc 0x...`) found in crash log.\n")
+        return 1
+
+    symbolized: List[Dict[str, Any]] = []
+    for frame_label, addr_str in raw_frames:
+        pc = int(addr_str, 16) - (0 if frame_label == "pc" else 1)
+        resolved_vaddr: Optional[int] = None
+        if mappings and segments:
+            for low, high, file_base in mappings:
+                if low <= pc < high:
+                    file_off = pc - low + file_base
+                    for seg_off, seg_vaddr, seg_size in segments:
+                        if seg_off <= file_off < seg_off + seg_size:
+                            resolved_vaddr = seg_vaddr + (file_off - seg_off)
+                            break
+                    if resolved_vaddr is not None:
+                        break
+        elif segments:
+            # Direct static / non-PIE virtual address fallback when /proc/self/maps is omitted
+            for _seg_off, seg_vaddr, seg_size in segments:
+                if seg_vaddr <= pc < seg_vaddr + seg_size:
+                    resolved_vaddr = pc
+                    break
+        if resolved_vaddr is None:
+            resolved_vaddr = pc
+        vaddr_hex = hex(resolved_vaddr)
+        sym_text = _symbolize_address(symbol_file, vaddr_hex)
+        symbolized.append(
+            {
+                "frame": frame_label,
+                "address": addr_str,
+                "vaddr": vaddr_hex,
+                "symbol": sym_text,
+            }
+        )
+
+    payload = {
+        "ok": True,
+        "crash_log": str(crash_path),
+        "binary": str(bin_path),
+        "symbols": str(symbol_file),
+        "build_id": bin_bid or saved_bid,
+        "frames": symbolized,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        for fr in symbolized:
+            print(f"{fr['frame']} {fr['address']} ({fr['vaddr']}): {fr['symbol']}")
+    return 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     if raw_argv and raw_argv[0] in CLI_SUBCOMMANDS:
@@ -5226,6 +5517,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             return _cmd_fuzz(rest)
         if sub == "cache-prune":
             return _cmd_cache_prune(rest)
+        if sub == "crash":
+            return _cmd_crash(rest)
         if sub == "toml-get":
             return _cmd_toml_get(rest)
         if sub == "models":

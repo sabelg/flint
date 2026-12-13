@@ -161,9 +161,208 @@ jobs:
           name: flint-sdk-linux-${{ matrix.arch }}
           path: dist/
 
+  build-sdk-macos:
+    name: Build macOS darwin-arm64 SDK tarball
+    runs-on: macos-14
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - name: Cache pixi environment (macOS arm64)
+        uses: actions/cache@5a3ec84eff668545956fd18022155c47e93e2684 # v4.2.3
+        with:
+          path: |
+            .pixi
+            ~/Library/Caches/rattler/cache
+          key: pixi-${{ runner.os }}-arm64-${{ hashFiles('pixi.toml', 'pixi.lock') }}
+          restore-keys: |
+            pixi-${{ runner.os }}-arm64-
+
+      - name: Install Mojo 1.2 toolchain & MoltenVK
+        run: |
+          pixi install
+          brew install molten-vk vulkan-loader
+          BREW_PREFIX="$(brew --prefix)"
+          echo "VK_ICD_FILENAMES=${BREW_PREFIX}/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "VK_DRIVER_FILES=${BREW_PREFIX}/etc/vulkan/icd.d/MoltenVK_icd.json" >> "$GITHUB_ENV"
+          echo "DYLD_FALLBACK_LIBRARY_PATH=${BREW_PREFIX}/lib:${DYLD_FALLBACK_LIBRARY_PATH:-}" >> "$GITHUB_ENV"
+
+      - name: Determine release version
+        id: meta
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME}"
+          fi
+          VER="${VER#v}"
+          echo "version=${VER}" >> "$GITHUB_OUTPUT"
+          echo "tag=v${VER}" >> "$GITHUB_OUTPUT"
+
+      - name: Build & smoke precompiled macOS SDK binaries (--Werror)
+        run: |
+          mkdir -p build/release-bin
+          python3 -c 'import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())'
+          pixi run mojo build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio
+          FLINT_HEADLESS=1 ./build/release-bin/flint-studio --headless-smoke
+          pixi run mojo build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify
+
+      - name: Package macOS darwin-arm64 SDK tarball
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          STAGE="build/flint-sdk-${SDK_VERSION}-darwin-arm64"
+          rm -rf "$STAGE"
+          mkdir -p "$STAGE/bin" "$STAGE/src" "$STAGE/tools" "$STAGE/examples/sketches/learn"
+          cp -R src/flint "$STAGE/src/flint"
+          cp -R tools/* "$STAGE/tools/"
+          cp -R examples/sketch_host "$STAGE/examples/sketch_host"
+          cp -R examples/studio "$STAGE/examples/studio"
+          if [[ -f examples/sketches/learn/first_cube.mojo ]]; then
+            cp examples/sketches/learn/first_cube.mojo "$STAGE/examples/sketches/learn/"
+          fi
+          if [[ -f pixi.toml ]]; then cp pixi.toml "$STAGE/"; fi
+          if [[ -f pixi.lock ]]; then cp pixi.lock "$STAGE/"; fi
+          cp -a build/release-bin/* "$STAGE/bin/"
+          cat > "$STAGE/bin/flint" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          HERE="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+          exec python3 "$HERE/tools/flint_cli.py" "$@"
+          EOF
+          chmod +x "$STAGE/bin/flint"
+          "$STAGE/bin/flint" version
+          for doc in LICENSE README.md CHANGELOG.md; do
+            if [[ -f "$doc" ]]; then cp "$doc" "$STAGE/"; fi
+          done
+          python3 - "$STAGE/sdk-manifest.json" "$SDK_VERSION" <<'PYEOF'
+          import json, sys
+          from pathlib import Path
+          out, ver = Path(sys.argv[1]), sys.argv[2]
+          out.write_text(json.dumps({
+              "name": "flint-sdk",
+              "version": ver,
+              "os": "darwin",
+              "arch": "arm64",
+              "entrypoint": "bin/flint",
+              "include_dir": "src",
+          }, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+          mkdir -p dist
+          TARBALL="dist/flint-sdk-${SDK_VERSION}-darwin-arm64.tar.gz"
+          tar -C build -czf "$TARBALL" "flint-sdk-${SDK_VERSION}-darwin-arm64"
+          cp "$TARBALL" "dist/flint-sdk-latest-darwin-arm64.tar.gz"
+          (
+            cd dist
+            shasum -a 256 "flint-sdk-${SDK_VERSION}-darwin-arm64.tar.gz" > "flint-sdk-${SDK_VERSION}-darwin-arm64.tar.gz.sha256"
+            shasum -a 256 "flint-sdk-latest-darwin-arm64.tar.gz" > "flint-sdk-latest-darwin-arm64.tar.gz.sha256"
+          )
+
+      - name: Upload macOS SDK tarball artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-sdk-darwin-arm64
+          path: dist/
+
+  build-sdk-windows:
+    name: Build Windows x86_64 SDK package
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Determine release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            $ver = "${{ inputs.version }}"
+          } else {
+            $ver = "${{ github.ref_name }}"
+          }
+          $ver = $ver.TrimStart("v")
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+
+      - name: Resolve native Windows Mojo SDK (or pixi win-64 when available)
+        id: mojo
+        shell: pwsh
+        run: |
+          $mojoBin = $env:FLINT_MOJO_BIN
+          if (-not $mojoBin -and (Get-Command mojo -ErrorAction SilentlyContinue)) {
+            $mojoBin = (Get-Command mojo).Source
+          }
+          if ($mojoBin) {
+            "mojo_bin=$mojoBin" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            "has_native_mojo=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          } else {
+            Write-Host "[Windows Release] Native win-64 Mojo binary not preinstalled; packaging pure-Mojo SDK + Python CLI + launcher."
+            "has_native_mojo=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          }
+
+      - name: Build Windows binaries when native Mojo SDK is present
+        if: steps.mojo.outputs.has_native_mojo == 'true'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path build/release-bin | Out-Null
+          python -c "import os, tools.flint_cli as fc; fc._ensure_build_stamp(fc.ROOT, os.environ.copy())"
+          & "${{ steps.mojo.outputs.mojo_bin }}" build examples/studio/main.mojo -I src -I tests -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-studio.exe
+          & "${{ steps.mojo.outputs.mojo_bin }}" build tools/gate_verify.mojo -I src -O3 --fp-mode contract=off --Werror -o build/release-bin/flint-verify.exe
+
+      - name: Package Windows x86_64 SDK zip
+        env:
+          SDK_VERSION: ${{ steps.meta.outputs.version }}
+        shell: pwsh
+        run: |
+          $stage = "build/flint-sdk-$env:SDK_VERSION-windows-x86_64"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path "$stage/bin", "$stage/src", "$stage/tools", "$stage/examples/sketches/learn" | Out-Null
+          Copy-Item -Recurse src/flint "$stage/src/flint"
+          Copy-Item -Recurse tools/* "$stage/tools/"
+          Copy-Item -Recurse examples/sketch_host "$stage/examples/sketch_host"
+          Copy-Item -Recurse examples/studio "$stage/examples/studio"
+          if (Test-Path examples/sketches/learn/first_cube.mojo) {
+            Copy-Item examples/sketches/learn/first_cube.mojo "$stage/examples/sketches/learn/"
+          }
+          if (Test-Path pixi.toml) { Copy-Item pixi.toml "$stage/" }
+          if (Test-Path pixi.lock) { Copy-Item pixi.lock "$stage/" }
+          if (Test-Path build/release-bin) {
+            Copy-Item build/release-bin/* "$stage/bin/" -ErrorAction SilentlyContinue
+          }
+          @"
+          @echo off
+          setlocal
+          set HERE=%~dp0..
+          python "%HERE%\tools\flint_cli.py" %*
+          "@ | Set-Content -Path "$stage/bin/flint.cmd" -Encoding ASCII
+          & "$stage/bin/flint.cmd" version
+          foreach ($doc in @("LICENSE", "README.md", "CHANGELOG.md")) {
+            if (Test-Path $doc) { Copy-Item $doc "$stage/" }
+          }
+          python -c "import json, pathlib, sys; pathlib.Path(sys.argv[1]).write_text(json.dumps({'name':'flint-sdk','version':sys.argv[2],'os':'windows','arch':'x86_64','entrypoint':'bin/flint.cmd','include_dir':'src'}, indent=2)+'\n', encoding='utf-8')" "$stage/sdk-manifest.json" "$env:SDK_VERSION"
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/flint-sdk-$env:SDK_VERSION-windows-x86_64.zip"
+          $zipLatest = "dist/flint-sdk-latest-windows-x86_64.zip"
+          Compress-Archive -Path $stage -DestinationPath $zip -Force
+          Copy-Item $zip $zipLatest -Force
+          $h1 = (Get-FileHash $zip -Algorithm SHA256).Hash.ToLower()
+          $h2 = (Get-FileHash $zipLatest -Algorithm SHA256).Hash.ToLower()
+          "$h1  flint-sdk-$env:SDK_VERSION-windows-x86_64.zip" | Set-Content -Path "$zip.sha256" -Encoding ASCII
+          "$h2  flint-sdk-latest-windows-x86_64.zip" | Set-Content -Path "$zipLatest.sha256" -Encoding ASCII
+
+      - name: Upload Windows SDK zip artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-sdk-windows-x86_64
+          path: dist/
+
   publish-release:
     name: Publish GitHub Release
-    needs: build-sdk
+    needs: [build-sdk, build-sdk-macos, build-sdk-windows]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-24.04
     steps:

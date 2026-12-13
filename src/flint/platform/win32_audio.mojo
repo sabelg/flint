@@ -53,6 +53,7 @@ comptime WAIT_TIMEOUT: UInt32 = 0x00000102
 comptime VTBL_IUNKNOWN_RELEASE: Int = 2
 comptime VTBL_ENUM_ENUM_AUDIO_ENDPOINTS: Int = 3
 comptime VTBL_ENUM_GET_DEFAULT_ENDPOINT: Int = 4
+comptime VTBL_ENUM_GET_DEVICE: Int = 5
 comptime VTBL_COLLECTION_GET_COUNT: Int = 3
 comptime VTBL_COLLECTION_ITEM: Int = 4
 comptime VTBL_DEVICE_ACTIVATE: Int = 3
@@ -241,6 +242,11 @@ struct _Win32SynthVoice(Copyable, ImplicitlyCopyable, Movable):
         self.gain = 0.0
         self.age_samples = 0
         self.duration_samples = 0
+
+
+def wasapi_should_use_explicit_device(device_id: String) -> Bool:
+    """Returns `True` when `device_id` names a specific WASAPI endpoint for `IMMDeviceEnumerator::GetDevice`."""
+    return device_id.byte_length() > 0 and device_id != "wasapi:default" and device_id != "default"
 
 
 def _com_vtable_fn(obj: Int, slot: Int) -> Int:
@@ -1221,16 +1227,36 @@ struct Win32WasapiSink(Movable):
                 return False
             self.wasapi_enumerator = p_enum
 
-            var fn_ep = _com_vtable_fn(self.wasapi_enumerator, VTBL_ENUM_GET_DEFAULT_ENDPOINT)
             var p_dev = 0
-            comptime GetEpFn = def(Int, UInt32, UInt32, Int) thin abi("C") -> Int32
-            if fn_ep == 0 or not self.handle_hresult(
-                Pointer(to=fn_ep).unsafe_bitcast[GetEpFn]()[unsafe_offset=0](
-                    self.wasapi_enumerator, 0, 0, Int(Pointer(to=p_dev))
+            if wasapi_should_use_explicit_device(self.device_id):
+                var fn_get_dev = _com_vtable_fn(self.wasapi_enumerator, VTBL_ENUM_GET_DEVICE)
+                var dev_id_w = utf8_to_utf16le(self.device_id, True)
+                comptime GetDevFn = def(Int, Int, Int) thin abi("C") -> Int32
+                var got_dev = (
+                    fn_get_dev != 0
+                    and self.handle_hresult(
+                        Pointer(to=fn_get_dev).unsafe_bitcast[GetDevFn]()[unsafe_offset=0](
+                            self.wasapi_enumerator,
+                            Int(dev_id_w.unsafe_ptr()),
+                            Int(Pointer(to=p_dev)),
+                        )
+                    )
+                    and p_dev != 0
                 )
-            ) or p_dev == 0:
-                self.close()
-                return False
+                _ = len(dev_id_w)
+                if not got_dev:
+                    self.close()
+                    return False
+            else:
+                var fn_ep = _com_vtable_fn(self.wasapi_enumerator, VTBL_ENUM_GET_DEFAULT_ENDPOINT)
+                comptime GetEpFn = def(Int, UInt32, UInt32, Int) thin abi("C") -> Int32
+                if fn_ep == 0 or not self.handle_hresult(
+                    Pointer(to=fn_ep).unsafe_bitcast[GetEpFn]()[unsafe_offset=0](
+                        self.wasapi_enumerator, 0, 0, Int(Pointer(to=p_dev))
+                    )
+                ) or p_dev == 0:
+                    self.close()
+                    return False
             self.wasapi_device = p_dev
 
             var iid_client = win32_guid_iid_iaudio_client()

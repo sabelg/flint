@@ -51,10 +51,12 @@ from flint.platform.dsp import (
     tube_saturate,
     wrap_phase01,
 )
+from flint.app.engine_app import Resource
 from flint.audio.formant_tts.api import FormantTTS, FORMANT_TTS_SAMPLE_RATE
 from flint.audio.formant_tts.voices import formant_voice, FV_DEFAULT
 from flint.audio.server import AudioServer, SoundHandle, BUS_VOICE
 from flint.core.serial import fnv64
+from flint.ecs.world import comp_hash64
 from flint.ml.kokoro import KokoroTTS, KOKORO_SAMPLE_RATE, KOKORO_STYLE_DIM
 from flint.ml.phonemize import G2P
 
@@ -1039,6 +1041,81 @@ def _dbus_append_header_field_str(mut fields: List[UInt8], field_code: UInt8, si
         _dbus_append_string(fields, val)
 
 
+def _build_dbus_hello_frame(serial: UInt32 = 1) -> List[UInt8]:
+    """Builds a wire-valid D-Bus 1.0 little-endian `METHOD_CALL` message for
+    `org.freedesktop.DBus.Hello()` (`/org/freedesktop/DBus`), required by the D-Bus
+    specification as the first message after `BEGIN\\r\\n` before emitting signals."""
+    var fields = List[UInt8]()
+    _dbus_append_header_field_str(fields, UInt8(1), UInt8(111), "/org/freedesktop/DBus")  # PATH 'o'
+    _dbus_append_header_field_str(fields, UInt8(2), UInt8(115), "org.freedesktop.DBus")   # INTERFACE 's'
+    _dbus_append_header_field_str(fields, UInt8(3), UInt8(115), "Hello")                  # MEMBER 's'
+    _dbus_append_header_field_str(fields, UInt8(6), UInt8(115), "org.freedesktop.DBus")   # DESTINATION 's'
+
+    var out = List[UInt8](capacity=16 + len(fields) + 8)
+    out.append(UInt8(108))  # 'l' little-endian
+    out.append(UInt8(1))    # METHOD_CALL
+    out.append(UInt8(0))    # flags = 0 (expect METHOD_RETURN reply)
+    out.append(UInt8(1))    # protocol major version 1
+    _dbus_append_u32(out, UInt32(0))  # empty body
+    _dbus_append_u32(out, serial if serial != UInt32(0) else UInt32(1))
+    _dbus_append_u32(out, UInt32(len(fields)))
+    for i in range(len(fields)):
+        out.append(fields[i])
+    _dbus_pad_to(out, 8)
+    return out^
+
+
+def _consume_dbus_hello_reply(fd: Int, timeout_ms: Int32 = 40) -> Bool:
+    """Polls and consumes the D-Bus `METHOD_RETURN` reply to `org.freedesktop.DBus.Hello`."""
+    comptime if not CompilationTarget.is_linux():
+        return False
+    else:
+        var pfd = List[UInt8](length=8, fill=0)
+        pfd[0] = UInt8(fd & 0xFF)
+        pfd[1] = UInt8((fd >> 8) & 0xFF)
+        pfd[2] = UInt8((fd >> 16) & 0xFF)
+        pfd[3] = UInt8((fd >> 24) & 0xFF)
+        pfd[4] = UInt8(1)  # POLLIN
+        var prc = external_call["poll", Int32](pfd.unsafe_ptr(), UInt64(1), timeout_ms)
+        if prc <= Int32(0):
+            return False
+        var hdr = List[UInt8](length=16, fill=0)
+        var got = 0
+        while got < 16:
+            var n = Int(
+                external_call["read", Int64](
+                    Int32(fd), hdr.unsafe_ptr().unsafe_offset(got), Int64(16 - got)
+                )
+            )
+            if n <= 0:
+                return False
+            got += n
+        # Valid D-Bus header: endian ('l' or 'B') + METHOD_RETURN (2)
+        if (hdr[0] != UInt8(108) and hdr[0] != UInt8(66)) or hdr[1] != UInt8(2):
+            return False
+        var le = hdr[0] == UInt8(108)
+        var body_len: Int
+        var fields_len: Int
+        if le:
+            body_len = Int(hdr[4]) | (Int(hdr[5]) << 8) | (Int(hdr[6]) << 16) | (Int(hdr[7]) << 24)
+            fields_len = Int(hdr[12]) | (Int(hdr[13]) << 8) | (Int(hdr[14]) << 16) | (Int(hdr[15]) << 24)
+        else:
+            body_len = (Int(hdr[4]) << 24) | (Int(hdr[5]) << 16) | (Int(hdr[6]) << 8) | Int(hdr[7])
+            fields_len = (Int(hdr[12]) << 24) | (Int(hdr[13]) << 16) | (Int(hdr[14]) << 8) | Int(hdr[15])
+        if body_len < 0 or fields_len < 0 or body_len > 65536 or fields_len > 65536:
+            return False
+        var pad = (8 - ((16 + fields_len) % 8)) % 8
+        var rem = fields_len + pad + body_len
+        var scratch = List[UInt8](length=256, fill=0)
+        while rem > 0:
+            var chunk = min(rem, 256)
+            var nr = Int(external_call["read", Int64](Int32(fd), scratch.unsafe_ptr(), Int64(chunk)))
+            if nr <= 0:
+                return False
+            rem -= nr
+        return True
+
+
 def _build_atspi2_announcement_frame(text: String, interrupt: Bool, serial: UInt32 = 1) -> List[UInt8]:
     """Builds a wire-valid D-Bus 1.0 little-endian `SIGNAL` message for AT-SPI2
     `org.a11y.atspi.Event.Object::Announcement` (`/org/a11y/atspi/accessible/root`, signature `"si"`)."""
@@ -1163,7 +1240,14 @@ def _dispatch_atspi2_dbus(bus_path: String, text: String, interrupt: Bool, seria
             close_fd(fd)
             return False
 
-        var frame = _build_atspi2_announcement_frame(text, interrupt, serial)
+        # D-Bus spec: first message on a message bus connection must be org.freedesktop.DBus.Hello()
+        var hello_frame = _build_dbus_hello_frame(UInt32(1))
+        if not _write_all_fd(fd, hello_frame) or not _consume_dbus_hello_reply(fd, Int32(40)):
+            close_fd(fd)
+            return False
+
+        var sig_serial = serial if serial >= UInt32(2) else UInt32(2)
+        var frame = _build_atspi2_announcement_frame(text, interrupt, sig_serial)
         var ok = _write_all_fd(fd, frame)
         close_fd(fd)
         return ok
@@ -1360,3 +1444,42 @@ struct SpeechQueue(Copyable, Movable):
         )
         self.audio_clips_streamed += 1
         return asset_id
+
+
+struct SpeechQueueResource(Resource, Movable):
+    """ECS `Resource` wrapping `SpeechQueue` so `AudioPlugin` / UI systems can enqueue,
+    cancel, and synchronize accessibility speech with live audio playback."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.platform.SpeechQueueResource")
+    var queue: SpeechQueue
+
+    def __init__(out self, prefer_atspi2: Bool = True):
+        self.queue = SpeechQueue(prefer_atspi2=prefer_atspi2)
+
+    def speak(
+        mut self,
+        text: String,
+        priority: Int = SPEECH_PRIO_NORMAL,
+        interrupt: Bool = False,
+        voice_id: Int = FV_DEFAULT,
+        rate_wpm: Int = 180,
+    ) -> Int:
+        return self.queue.enqueue(text, priority, interrupt, voice_id, rate_wpm)
+
+    def cancel(mut self) -> Int:
+        return self.queue.interrupt_all()
+
+    def is_speaking(self) -> Bool:
+        return self.queue.is_speaking()
+
+    def pending_count(self) -> Int:
+        return self.queue.pending_count()
+
+    def poll_and_sync(mut self, is_audio_playing: Bool, allow_atspi2: Bool = True) -> Tuple[Bool, WavClip]:
+        """Synchronizes completion state with the active audio voice and polls the next queued utterance."""
+        if (
+            self.queue.is_speaking()
+            and not is_audio_playing
+            and self.queue.last_route() != SPEECH_ROUTE_ATSPI2
+        ):
+            self.queue.mark_finished()
+        return self.queue.poll_next(allow_atspi2=allow_atspi2)

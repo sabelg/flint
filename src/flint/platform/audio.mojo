@@ -640,6 +640,17 @@ struct AudioSpscQueue(Movable):
         var t = Int(self._tail_ptr()[unsafe_offset=0].load())
         return ((h + 1) % self.capacity) == t
 
+    @always_inline
+    def readable_frames(self) -> Int:
+        var h = Int(self._head_ptr()[unsafe_offset=0].load())
+        var t = Int(self._tail_ptr()[unsafe_offset=0].load())
+        return (h - t + self.capacity) % self.capacity
+
+    @always_inline
+    def writable_frames(self) -> Int:
+        """Returns how many commands can be pushed before hitting ring backpressure."""
+        return max(0, (self.capacity - 1) - self.readable_frames())
+
     def push(mut self, cmd: AudioCommand) -> Bool:
         var h = Int(self._head_ptr()[unsafe_offset=0].load())
         var t = Int(self._tail_ptr()[unsafe_offset=0].load())
@@ -2403,3 +2414,186 @@ def set_audio_session_active(active: Bool, notify_others_on_deactivation: Bool =
         _ = active
         _ = notify_others_on_deactivation
         return False
+
+
+# ==============================================================================
+# CoreAudio Output Buffer Frame Size & Ring Backpressure + Mobile Safe-Area Hooks
+# ==============================================================================
+
+comptime K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE: UInt32 = 0x6673697A  # 'fsiz'
+comptime K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT: UInt32 = 0x6F757470       # 'outp'
+comptime K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN: UInt32 = 0
+
+
+def configure_coreaudio_buffer_frame_size(device_id: UInt32, buffer_frames: UInt32) -> Bool:
+    """Sets `kAudioDevicePropertyBufferFrameSize` (`'fsiz'`) on a macOS CoreAudio output device
+    via `AudioObjectSetPropertyData` so the HAL callback quantum matches the engine's mix block.
+    Returns `False` gracefully on non-macOS hosts or when `device_id == 0`."""
+    if device_id == UInt32(0) or buffer_frames < UInt32(32) or buffer_frames > UInt32(8192):
+        return False
+    comptime if CompilationTarget.is_macos():
+        var ca = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
+        if ca == 0:
+            return False
+        var fn_set = dl_sym(ca, "AudioObjectSetPropertyData")
+        var ok = False
+        if fn_set != 0:
+            var addr = Array[UInt32, 3](fill=UInt32(0))
+            addr[0] = K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE
+            addr[1] = K_AUDIO_OBJECT_PROPERTY_SCOPE_OUTPUT
+            addr[2] = K_AUDIO_OBJECT_PROPERTY_ELEMENT_MAIN
+            var frames_val = buffer_frames
+            comptime SetPropFn = def(UInt32, Int, UInt32, Int, UInt32, Int) thin abi("C") -> Int32
+            var status = Pointer(to=fn_set).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
+                device_id,
+                Int(Pointer(to=addr)),
+                UInt32(0),
+                0,
+                UInt32(4),
+                Int(Pointer(to=frames_val)),
+            )
+            _ = addr[0]
+            ok = status == Int32(0)
+        _ = dl_close(ca)
+        return ok
+    else:
+        return False
+
+
+struct CoreAudioOutputRing(Movable):
+    """Lock-free stereo Float32 PCM ring buffer with explicit `writable_frames()` backpressure
+    and CoreAudio `kAudioDevicePropertyBufferFrameSize` quantum tracking."""
+    var capacity_frames: Int
+    var channels: Int
+    var buffer_frame_size: UInt32
+    var samples: List[Float32]
+    var _indices: List[Int64]
+    var underruns: Int
+    var backpressure_waits: Int
+
+    def __init__(out self, capacity_frames: Int = 2048, channels: Int = 2, buffer_frame_size: UInt32 = 256):
+        var cap = max(64, capacity_frames)
+        var ch = max(1, min(8, channels))
+        self.capacity_frames = cap
+        self.channels = ch
+        self.buffer_frame_size = max(UInt32(32), min(UInt32(8192), buffer_frame_size))
+        self.samples = List[Float32](length=cap * ch, fill=Float32(0.0))
+        self._indices = List[Int64](length=2, fill=0)
+        self.underruns = 0
+        self.backpressure_waits = 0
+
+    @always_inline
+    def _write_ptr(self) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+        return Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(self._indices.unsafe_ptr()))
+
+    @always_inline
+    def _read_ptr(self) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+        return Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=Int(self._indices.unsafe_ptr()) + 8)
+
+    @always_inline
+    def readable_frames(self) -> Int:
+        var w = Int(self._write_ptr()[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var r = Int(self._read_ptr()[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return max(0, min(self.capacity_frames, w - r))
+
+    @always_inline
+    def writable_frames(self) -> Int:
+        """Returns free frames available to write without overwriting unread CoreAudio PCM."""
+        return max(0, self.capacity_frames - self.readable_frames())
+
+    def apply_device_buffer_size(mut self, device_id: UInt32, frames: UInt32) -> Bool:
+        """Records `buffer_frame_size` and applies `kAudioDevicePropertyBufferFrameSize` on macOS."""
+        self.buffer_frame_size = max(UInt32(32), min(UInt32(8192), frames))
+        return configure_coreaudio_buffer_frame_size(device_id, self.buffer_frame_size)
+
+    def write_frames(mut self, src: List[Float32], frames: Int) -> Int:
+        """Writes up to `min(frames, writable_frames())` interleaved frames. Never drops/overwrites."""
+        var max_src = len(src) // self.channels
+        var req = min(max(0, frames), max_src)
+        var avail = self.writable_frames()
+        if req <= 0 or avail <= 0:
+            if req > 0 and avail <= 0:
+                self.backpressure_waits += 1
+            return 0
+        var n = min(req, avail)
+        var w = Int(self._write_ptr()[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        for f in range(n):
+            var slot = (w + f) % self.capacity_frames
+            var dst_off = slot * self.channels
+            var src_off = f * self.channels
+            for c in range(self.channels):
+                var s = src[src_off + c]
+                self.samples[dst_off + c] = s if isfinite(s) else Float32(0.0)
+        self._write_ptr()[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(w + n))
+        return n
+
+    def read_frames(mut self, mut dst: List[Float32], frames: Int) -> Int:
+        """Reads up to `frames` interleaved frames into `dst`, zero-filling remainder on underrun."""
+        var req = max(0, frames)
+        var needed = req * self.channels
+        if len(dst) < needed:
+            dst.resize(needed, Float32(0.0))
+        var avail = self.readable_frames()
+        var n = min(req, avail)
+        var r = Int(self._read_ptr()[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        for f in range(n):
+            var slot = (r + f) % self.capacity_frames
+            var src_off = slot * self.channels
+            var dst_off = f * self.channels
+            for c in range(self.channels):
+                dst[dst_off + c] = self.samples[src_off + c]
+        if n < req:
+            self.underruns += 1
+            for i in range(n * self.channels, needed):
+                dst[i] = Float32(0.0)
+        self._read_ptr()[unsafe_offset=0].store[ordering=Ordering.RELEASE](Int64(r + n))
+        return n
+
+
+@fieldwise_init
+struct MobilePlatformInsets(Copyable, ImplicitlyCopyable, Movable):
+    """Android/iOS safe-area cutout insets and soft virtual-keyboard viewport state hooks."""
+    var safe_top_px: Float32
+    var safe_bottom_px: Float32
+    var safe_left_px: Float32
+    var safe_right_px: Float32
+    var keyboard_visible: Bool
+    var keyboard_height_px: Float32
+    var content_scale: Float32
+    var orientation_deg: Int
+
+    def __init__(out self):
+        self.safe_top_px = 0.0
+        self.safe_bottom_px = 0.0
+        self.safe_left_px = 0.0
+        self.safe_right_px = 0.0
+        self.keyboard_visible = False
+        self.keyboard_height_px = 0.0
+        self.content_scale = 1.0
+        self.orientation_deg = 0
+
+    def set_safe_area(mut self, top: Float32, bottom: Float32, left: Float32, right: Float32):
+        self.safe_top_px = max(Float32(0.0), top) if isfinite(top) else Float32(0.0)
+        self.safe_bottom_px = max(Float32(0.0), bottom) if isfinite(bottom) else Float32(0.0)
+        self.safe_left_px = max(Float32(0.0), left) if isfinite(left) else Float32(0.0)
+        self.safe_right_px = max(Float32(0.0), right) if isfinite(right) else Float32(0.0)
+
+    def set_virtual_keyboard(mut self, visible: Bool, height_px: Float32):
+        self.keyboard_visible = visible
+        self.keyboard_height_px = (
+            max(Float32(0.0), height_px) if (visible and isfinite(height_px)) else Float32(0.0)
+        )
+
+    def effective_bottom_inset(self) -> Float32:
+        """Returns the larger of the bottom safe-area home-indicator inset and the active soft keyboard."""
+        if self.keyboard_visible:
+            return max(self.safe_bottom_px, self.keyboard_height_px)
+        return self.safe_bottom_px
+
+    def usable_viewport(self, width_px: Float32, height_px: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+        """Returns `(x, y, usable_w, usable_h)` inside safe-area cutouts and above any active IME keyboard."""
+        var x = self.safe_left_px
+        var y = self.safe_top_px
+        var uw = max(Float32(0.0), width_px - self.safe_left_px - self.safe_right_px)
+        var uh = max(Float32(0.0), height_px - self.safe_top_px - self.effective_bottom_inset())
+        return (x, y, uw, uh)

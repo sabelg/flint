@@ -688,10 +688,12 @@ struct EvdevGamepad(Movable):
                 input.pads[slot].ff_fd = -1
                 input.pads[slot].ff_writable = False
                 input.pads[slot].owns_ff_fd = False
+                input.pads[slot].vendor_id = UInt16(0)
                 input.pads[slot].clear()
             return
         input.pads[slot].connected = True
         input.pads[slot].sony_layout = self.is_sony
+        input.pads[slot].vendor_id = self.vendor_id
         input.pads[slot].ff_fd = self.fd
         input.pads[slot].ff_writable = self.writable
         input.pads[slot].owns_ff_fd = False

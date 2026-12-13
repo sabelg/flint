@@ -47,6 +47,8 @@ from flint.platform.input import (
     PAD_AXIS_DPAD_X,
     PAD_AXIS_DPAD_Y,
     MAX_PADS,
+    VENDOR_ID_NINTENDO,
+    VENDOR_ID_SONY,
 )
 
 # Action Kinds
@@ -83,6 +85,7 @@ comptime DEADZONE_AXIAL: Int = 1
 comptime INPUT_DEV_KBM: Int = 0
 comptime INPUT_DEV_XBOX: Int = 1
 comptime INPUT_DEV_SONY: Int = 2
+comptime INPUT_DEV_SWITCH: Int = 3
 
 # Modifier keycodes in InputState
 comptime _KEY_LSHIFT: Int = 340
@@ -376,7 +379,42 @@ def _keycode_display_name(key: Int) -> String:
     return "Key" + String(key)
 
 
-def _pad_control_display(ctrl: Int, sony: Bool) -> Tuple[String, UInt32]:
+def _pad_control_display_for_device(ctrl: Int, device_kind: Int) -> Tuple[String, UInt32]:
+    if device_kind == INPUT_DEV_SWITCH:
+        if ctrl == PAD_A:
+            return ("B", UInt32(0xFF464ED6))
+        if ctrl == PAD_B:
+            return ("A", UInt32(0xFF54B056))
+        if ctrl == PAD_X:
+            return ("Y", UInt32(0xFF3AB5E8))
+        if ctrl == PAD_Y:
+            return ("X", UInt32(0xFFD87F3F))
+        if ctrl == PAD_LB:
+            return ("L", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RB:
+            return ("R", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_LT:
+            return ("ZL", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RT:
+            return ("ZR", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_START:
+            return ("+", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_BACK:
+            return ("-", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_LEFT_STICK:
+            return ("L3", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RIGHT_STICK:
+            return ("R3", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_UP:
+            return ("D-Up", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_DOWN:
+            return ("D-Down", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_LEFT:
+            return ("D-Left", UInt32(0xFFD0D6E0))
+        if ctrl == PAD_RIGHT:
+            return ("D-Right", UInt32(0xFFD0D6E0))
+        return ("Pad" + String(ctrl), UInt32(0xFFD0D6E0))
+    var sony = device_kind == INPUT_DEV_SONY
     if ctrl == PAD_A:
         return ("Cross" if sony else "A", UInt32(0xFFFFAA84) if sony else UInt32(0xFF54B056))
     if ctrl == PAD_B:
@@ -397,7 +435,39 @@ def _pad_control_display(ctrl: Int, sony: Bool) -> Tuple[String, UInt32]:
         return ("Options" if sony else "Menu", UInt32(0xFFD0D6E0))
     if ctrl == PAD_BACK:
         return ("Create" if sony else "View", UInt32(0xFFD0D6E0))
+    if ctrl == PAD_LEFT_STICK:
+        return ("L3" if sony else "LS", UInt32(0xFFD0D6E0))
+    if ctrl == PAD_RIGHT_STICK:
+        return ("R3" if sony else "RS", UInt32(0xFFD0D6E0))
     return ("Pad" + String(ctrl), UInt32(0xFFD0D6E0))
+
+
+def _pad_control_display(ctrl: Int, sony: Bool) -> Tuple[String, UInt32]:
+    return _pad_control_display_for_device(ctrl, INPUT_DEV_SONY if sony else INPUT_DEV_XBOX)
+
+
+def _pad_axis_display_for_device(axis: Int, device_kind: Int) -> Tuple[String, UInt32]:
+    if axis == PAD_AXIS_LT:
+        return _pad_control_display_for_device(PAD_LT, device_kind)
+    if axis == PAD_AXIS_RT:
+        return _pad_control_display_for_device(PAD_RT, device_kind)
+    if axis == PAD_AXIS_LEFT_X or axis == PAD_AXIS_LEFT_Y:
+        return ("L Stick", UInt32(0xFFD0D6E0))
+    if axis == PAD_AXIS_RIGHT_X or axis == PAD_AXIS_RIGHT_Y:
+        return ("R Stick", UInt32(0xFFD0D6E0))
+    if axis == PAD_AXIS_DPAD_X or axis == PAD_AXIS_DPAD_Y:
+        return ("D-Pad", UInt32(0xFFD0D6E0))
+    return ("Axis" + String(axis), UInt32(0xFFD0D6E0))
+
+
+def _pad_stick_display(stick_idx: Int) -> Tuple[String, UInt32]:
+    if stick_idx == 0:
+        return ("L Stick", UInt32(0xFFD0D6E0))
+    if stick_idx == 1:
+        return ("R Stick", UInt32(0xFFD0D6E0))
+    if stick_idx == 2:
+        return ("D-Pad", UInt32(0xFFD0D6E0))
+    return ("Stick" + String(stick_idx), UInt32(0xFFD0D6E0))
 
 
 struct InputMap(Resource, Copyable, Movable):
@@ -556,7 +626,15 @@ struct InputMap(Resource, Copyable, Movable):
                 elif ax != PAD_AXIS_LT and ax != PAD_AXIS_RT and abs(v) > Float32(0.25):
                     pad_act = True
         if pad_act:
-            self.active_device = INPUT_DEV_SONY if input.pad_is_sony() else INPUT_DEV_XBOX
+            var vid = input.pad_vendor_id(self.pad_slot)
+            if vid == UInt16(0):
+                vid = input.pad_vendor_id(-1)
+            if vid == VENDOR_ID_NINTENDO or input.pad_is_switch(self.pad_slot):
+                self.active_device = INPUT_DEV_SWITCH
+            elif vid == VENDOR_ID_SONY or input.pad_is_sony():
+                self.active_device = INPUT_DEV_SONY
+            else:
+                self.active_device = INPUT_DEV_XBOX
         elif input.any_key_pressed() or input.mouse_pressed(0) or input.mouse_pressed(1) or abs(input.mouse_delta_x()) + abs(input.mouse_delta_y()) > Float32(1.0):
             self.active_device = INPUT_DEV_KBM
 
@@ -887,9 +965,38 @@ struct InputMap(Resource, Copyable, Movable):
 
     # ---- Dynamic Prompt Glyph Lookup ----
 
+    def _glyph_for_binding(self, b: InputBinding, want_pad: Bool) -> Tuple[Bool, InputPromptGlyph]:
+        if want_pad:
+            if b.source_kind == BIND_PAD_BUTTON:
+                var pd = _pad_control_display_for_device(b.code, self.active_device)
+                return (True, InputPromptGlyph(self.active_device, pd[0], b.code, pd[1]))
+            if b.source_kind == BIND_PAD_AXIS_1D:
+                var ad = _pad_axis_display_for_device(b.code, self.active_device)
+                return (True, InputPromptGlyph(self.active_device, ad[0], b.code, ad[1]))
+            if b.source_kind == BIND_PAD_STICK_2D:
+                var sd = _pad_stick_display(b.code)
+                return (True, InputPromptGlyph(self.active_device, sd[0], b.code, sd[1]))
+            return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0)))
+        if b.source_kind == BIND_KEY:
+            var prefix = String()
+            if (b.modifiers & MOD_CTRL) != 0:
+                prefix += "Ctrl+"
+            if (b.modifiers & MOD_SHIFT) != 0:
+                prefix += "Shift+"
+            if (b.modifiers & MOD_ALT) != 0:
+                prefix += "Alt+"
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0)))
+        if b.source_kind == BIND_MOUSE_BUTTON:
+            var mb_label = String("LMB") if b.code == 0 else (String("RMB") if b.code == 1 else (String("MMB") if b.code == 2 else ("M" + String(b.code))))
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, mb_label, b.code, UInt32(0xFFE6EAF0)))
+        if b.source_kind == BIND_MOUSE_DELTA_2D:
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Mouse", b.code, UInt32(0xFFE6EAF0)))
+        if b.source_kind == BIND_MOUSE_WHEEL_1D:
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Scroll", b.code, UInt32(0xFFE6EAF0)))
+        return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0)))
+
     def prompt_glyph_for(self, action_name: String) -> InputPromptGlyph:
         var want_pad = self.active_device != INPUT_DEV_KBM
-        var sony = self.active_device == INPUT_DEV_SONY
 
         var s_idx = len(self.active_stack) - 1
         while s_idx >= 0:
@@ -899,18 +1006,9 @@ struct InputMap(Resource, Copyable, Movable):
                     ref b = self.contexts[ci].bindings[bi]
                     if b.action_name != action_name:
                         continue
-                    if want_pad and b.source_kind == BIND_PAD_BUTTON:
-                        var pd = _pad_control_display(b.code, sony)
-                        return InputPromptGlyph(self.active_device, pd[0], b.code, pd[1])
-                    if (not want_pad) and b.source_kind == BIND_KEY:
-                        var prefix = String()
-                        if (b.modifiers & MOD_CTRL) != 0:
-                            prefix += "Ctrl+"
-                        if (b.modifiers & MOD_SHIFT) != 0:
-                            prefix += "Shift+"
-                        if (b.modifiers & MOD_ALT) != 0:
-                            prefix += "Alt+"
-                        return InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0))
+                    var res = self._glyph_for_binding(b, want_pad)
+                    if res[0]:
+                        return res[1]
             s_idx -= 1
 
         # Fallback: search any binding matching action_name (strictly gated by active device class)
@@ -918,21 +1016,9 @@ struct InputMap(Resource, Copyable, Movable):
             for bi in range(len(self.contexts[ci].bindings)):
                 ref b = self.contexts[ci].bindings[bi]
                 if b.action_name == action_name:
-                    if want_pad and b.source_kind == BIND_PAD_BUTTON:
-                        var pd = _pad_control_display(b.code, sony)
-                        return InputPromptGlyph(self.active_device, pd[0], b.code, pd[1])
-                    if (not want_pad) and b.source_kind == BIND_KEY:
-                        var prefix = String()
-                        if (b.modifiers & MOD_CTRL) != 0:
-                            prefix += "Ctrl+"
-                        if (b.modifiers & MOD_SHIFT) != 0:
-                            prefix += "Shift+"
-                        if (b.modifiers & MOD_ALT) != 0:
-                            prefix += "Alt+"
-                        return InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0))
-                    if (not want_pad) and b.source_kind == BIND_MOUSE_BUTTON:
-                        var mb_label = String("LMB") if b.code == 0 else (String("RMB") if b.code == 1 else (String("MMB") if b.code == 2 else ("M" + String(b.code))))
-                        return InputPromptGlyph(INPUT_DEV_KBM, mb_label, b.code, UInt32(0xFFE6EAF0))
+                    var res = self._glyph_for_binding(b, want_pad)
+                    if res[0]:
+                        return res[1]
         return InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0))
 
     # ---- Deterministic Lockstep / Replay Tick Serialization ----

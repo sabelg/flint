@@ -977,3 +977,152 @@ async function loadFlintWorldWorkerRuntime(worldWasmSource, pcgWasmSource, canva
     terminate: () => workerHost.terminate(),
   };
 }
+
+/**
+ * Instantiates `#flint-pcg-wasm` (`src/flint/wasm/pcg_runtime.mojo`) directly on the main thread
+ * (or when Dedicated Workers are disabled), cooks deterministic terrain/rock/arch meshes & scatter
+ * instances, and unpacks interleaved 12-float PCG vertices (`px,py,pz, nx,ny,nz, u,v, r,g,b, ao`)
+ * into renderer-ready Flint mesh buffers (`positions`, `normals`, `uvs`, `colors`, `indices`).
+ */
+async function loadFlintPcgWasm(pcgWasmSource, { seed = 1337, params = null, memory = null } = {}) {
+  const bytes = _decodeFlintWasmBase64(pcgWasmSource);
+  if (!bytes || bytes.byteLength === 0) return null;
+
+  const m = Math;
+  const mathOps = {
+    sin: m.sin, cos: m.cos, tan: m.tan,
+    asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
+    pow: m.pow, exp: m.exp, exp2: (x) => 2 ** x, expm1: m.expm1,
+    log: m.log, log2: m.log2, log10: m.log10, log1p: m.log1p,
+    sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
+    fmod: (a, b) => a % b, hypot: m.hypot,
+    fmin: (x, y) => (Number.isNaN(x) ? y : Number.isNaN(y) ? x : Math.min(x, y)),
+    fmax: (x, y) => (Number.isNaN(x) ? y : Number.isNaN(y) ? x : Math.max(x, y)),
+    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -Math.abs(x) : Math.abs(x)),
+    fma: (a, b, c) => a * b + c,
+    trunc: m.trunc, round: m.round, rint: m.round,
+  };
+  const env = {};
+  for (const [k, fn] of Object.entries(mathOps)) env[k] = env[k + "f"] = fn;
+
+  const mod = await WebAssembly.compile(bytes);
+  let importsMem = false;
+  try {
+    importsMem = WebAssembly.Module.imports(mod).some((imp) => imp.kind === "memory");
+  } catch (_) {}
+
+  let activeMem = memory || null;
+  if (importsMem) {
+    if (!activeMem) activeMem = new WebAssembly.Memory({ initial: 256, maximum: 2048 });
+    env.memory = activeMem;
+  }
+
+  const inst = await WebAssembly.instantiate(mod, { env });
+  const ex = inst.exports;
+  if (
+    typeof ex.flint_pcg_world_size !== "function" ||
+    typeof ex.flint_pcg_init !== "function" ||
+    typeof ex.flint_pcg_cook !== "function"
+  ) {
+    throw Error("PCG WASM module missing required flint_pcg_* exports.");
+  }
+
+  const mem = activeMem || ex.memory;
+  const pcgBytes = ex.flint_pcg_world_size() | 0;
+  const rawHeap = ex.__heap_base !== undefined && ex.__heap_base !== null
+    ? (typeof ex.__heap_base === "number" ? ex.__heap_base : Number(ex.__heap_base.value))
+    : 131072;
+  const pcgPtr = (Math.max(131072, Number.isFinite(rawHeap) ? (rawHeap | 0) : 131072) + 63) & ~63;
+  const needed = pcgPtr + pcgBytes + 4096;
+  if (needed > mem.buffer.byteLength) {
+    mem.grow(Math.ceil((needed - mem.buffer.byteLength) / 65536));
+  }
+
+  const initRc = ex.flint_pcg_init(pcgPtr, (seed >>> 0));
+  if (initRc !== 0) throw Error("flint_pcg_init failed: " + initRc);
+
+  function unpackMeshData(cooked) {
+    const vCount = (cooked?.vertexCount ?? 0) | 0;
+    const iCount = (cooked?.indexCount ?? 0) | 0;
+    const interleaved = cooked?.vertices instanceof Float32Array
+      ? cooked.vertices
+      : (cooked?.vertices ? new Float32Array(cooked.vertices) : new Float32Array(0));
+    const idxArr = cooked?.indices instanceof Uint32Array
+      ? cooked.indices
+      : (cooked?.indices ? new Uint32Array(cooked.indices) : new Uint32Array(0));
+    const nVerts = Math.min(vCount, Math.floor(interleaved.length / 12));
+    const positions = new Float32Array(nVerts * 3);
+    const normals = new Float32Array(nVerts * 3);
+    const uvs = new Float32Array(nVerts * 2);
+    const colors = new Uint8Array(nVerts * 4);
+    for (let i = 0; i < nVerts; i++) {
+      const b = i * 12;
+      positions[i * 3 + 0] = interleaved[b + 0];
+      positions[i * 3 + 1] = interleaved[b + 1];
+      positions[i * 3 + 2] = interleaved[b + 2];
+      normals[i * 3 + 0] = interleaved[b + 3];
+      normals[i * 3 + 1] = interleaved[b + 4];
+      normals[i * 3 + 2] = interleaved[b + 5];
+      uvs[i * 2 + 0] = interleaved[b + 6];
+      uvs[i * 2 + 1] = interleaved[b + 7];
+      const ao = Number.isFinite(interleaved[b + 11]) ? Math.max(0.25, Math.min(1, interleaved[b + 11])) : 1;
+      colors[i * 4 + 0] = Math.max(0, Math.min(255, Math.round(interleaved[b + 8] * ao * 255)));
+      colors[i * 4 + 1] = Math.max(0, Math.min(255, Math.round(interleaved[b + 9] * ao * 255)));
+      colors[i * 4 + 2] = Math.max(0, Math.min(255, Math.round(interleaved[b + 10] * ao * 255)));
+      colors[i * 4 + 3] = 255;
+    }
+    const indices = idxArr.length === iCount ? idxArr : idxArr.subarray(0, Math.min(iCount, idxArr.length));
+    return {
+      vertices: nVerts,
+      indices: indices.length,
+      source: { positions, normals, uvs, colors, indices },
+      gpuBuffers: [],
+      vao: null,
+    };
+  }
+
+  function cookPcg(overrideParams = null) {
+    const merged = overrideParams && typeof overrideParams === "object" ? overrideParams : params;
+    if (merged && typeof merged === "object" && typeof ex.flint_pcg_set_param === "function") {
+      for (const [pid, val] of Object.entries(merged)) {
+        ex.flint_pcg_set_param(pcgPtr, Number(pid) | 0, Number(val));
+      }
+    }
+    const triCount = ex.flint_pcg_cook(pcgPtr) | 0;
+    const vCount = ex.flint_pcg_vertex_count(pcgPtr) | 0;
+    const iCount = ex.flint_pcg_index_count(pcgPtr) | 0;
+    const instCount = typeof ex.flint_pcg_instance_count === "function" ? (ex.flint_pcg_instance_count(pcgPtr) | 0) : 0;
+    const vPtr = ex.flint_pcg_vertex_ptr(pcgPtr) >>> 0;
+    const iPtr = ex.flint_pcg_index_ptr(pcgPtr) >>> 0;
+    const instPtr = typeof ex.flint_pcg_instance_ptr === "function" ? (ex.flint_pcg_instance_ptr(pcgPtr) >>> 0) : 0;
+    const vertices = vCount > 0 ? new Float32Array(mem.buffer, vPtr, vCount * 12).slice() : new Float32Array(0);
+    const indices = iCount > 0 ? new Uint32Array(mem.buffer, iPtr, iCount).slice() : new Uint32Array(0);
+    const instances = instCount > 0 && instPtr ? new Float32Array(mem.buffer, instPtr, instCount * 12).slice() : new Float32Array(0);
+    const hashRaw = typeof ex.flint_pcg_world_hash === "function" ? ex.flint_pcg_world_hash(pcgPtr) : 0;
+    const worldHash = typeof hashRaw === "bigint" ? hashRaw.toString(16) : String(hashRaw >>> 0);
+    return {
+      triCount,
+      vertexCount: vCount,
+      indexCount: iCount,
+      instanceCount: instCount,
+      worldHash,
+      vertices,
+      indices,
+      instances,
+    };
+  }
+
+  return {
+    exports: ex,
+    memory: mem,
+    pcgPtr,
+    cookPcg,
+    unpackMeshData,
+    sampleHeight: (x, z) => (typeof ex.flint_pcg_sample_height === "function" ? ex.flint_pcg_sample_height(pcgPtr, Number(x) || 0, Number(z) || 0) : 0),
+    evalSdf: (x, y, z) => (typeof ex.flint_pcg_eval_sdf === "function" ? ex.flint_pcg_eval_sdf(pcgPtr, Number(x) || 0, Number(y) || 0, Number(z) || 0) : 1e6),
+    getWorldHash: () => {
+      const h = typeof ex.flint_pcg_world_hash === "function" ? ex.flint_pcg_world_hash(pcgPtr) : 0;
+      return typeof h === "bigint" ? h.toString(16) : String(h >>> 0);
+    },
+  };
+}

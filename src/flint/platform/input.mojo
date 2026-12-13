@@ -38,6 +38,8 @@ comptime PAD_AXIS_DPAD_Y: Int = 7
 comptime PAD_DEADZONE: Float32 = 0.12
 comptime PAD_DIRECTION: Float32 = 0.6
 comptime MAX_PADS: Int = 4
+comptime VENDOR_ID_SONY: UInt16 = 0x054C
+comptime VENDOR_ID_NINTENDO: UInt16 = 0x057E
 comptime ENODEV: Int32 = 19
 comptime EV_FF: Int = 0x15
 comptime FF_RUMBLE: Int = 0x50
@@ -388,6 +390,7 @@ struct PadState(Copyable, Movable):
     var ff_writable: Bool
     var owns_ff_fd: Bool
     var sony_layout: Bool
+    var vendor_id: UInt16
     var axes: List[Float32]
     var raw_axes: List[Float32]
     var down: List[Bool]
@@ -421,6 +424,7 @@ struct PadState(Copyable, Movable):
         self.owns_ff_fd = False
         self.ff_effect_id = -1
         self.sony_layout = False
+        self.vendor_id = UInt16(0)
         self.axes = List[Float32](length=8, fill=0)
         self.raw_axes = List[Float32](length=8, fill=0)
         self.down = List[Bool](length=PAD_CONTROLS, fill=False)
@@ -1230,7 +1234,29 @@ struct InputState(Copyable, Movable):
 
     def pad_is_sony(self) -> Bool:
         for pad in range(MAX_PADS):
-            if (self.pads[pad].connected or self.pads[pad].fd >= 0) and self.pads[pad].sony_layout:
+            if (self.pads[pad].connected or self.pads[pad].fd >= 0) and (
+                self.pads[pad].sony_layout or self.pads[pad].vendor_id == VENDOR_ID_SONY
+            ):
+                return True
+        return False
+
+    def pad_vendor_id(self, slot: Int = -1) -> UInt16:
+        """Returns the USB/Bluetooth vendor ID for `slot` (or the first connected pad when `slot < 0`)."""
+        if slot >= 0 and slot < MAX_PADS:
+            if self.pads[slot].connected or self.pads[slot].fd >= 0 or self.pads[slot].vendor_id != UInt16(0):
+                return self.pads[slot].vendor_id
+            return UInt16(0)
+        for pad in range(MAX_PADS):
+            if (self.pads[pad].connected or self.pads[pad].fd >= 0) and self.pads[pad].vendor_id != UInt16(0):
+                return self.pads[pad].vendor_id
+        return UInt16(0)
+
+    def pad_is_switch(self, slot: Int = -1) -> Bool:
+        """Returns `True` when `slot` (or any connected pad if `slot < 0`) is a Nintendo Switch controller (`0x057E`)."""
+        if slot >= 0 and slot < MAX_PADS:
+            return self.pad_vendor_id(slot) == VENDOR_ID_NINTENDO
+        for pad in range(MAX_PADS):
+            if (self.pads[pad].connected or self.pads[pad].fd >= 0) and self.pads[pad].vendor_id == VENDOR_ID_NINTENDO:
                 return True
         return False
 

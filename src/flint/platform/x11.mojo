@@ -59,6 +59,20 @@ struct X11RandrOutput(Copyable, Movable):
     var dpi: Float32
 
 
+def x11_pacing_remaining_ms(last_present_at: Float64, now: Float64, refresh_hz: Float64) -> Int:
+    """Computes remaining milliseconds until the next RANDR refresh deadline, clamped to one frame interval."""
+    var hz = max(24.0, min(1000.0, refresh_hz))
+    var target_dt = 1.0 / hz
+    if last_present_at <= 0.0:
+        return 0
+    var rem = (last_present_at + target_dt) - now
+    if rem <= 0.0:
+        return 0
+    if rem > target_dt:
+        rem = target_dt
+    return Int(rem * 1000.0)
+
+
 def x11_randr_mode_refresh_hz(dot_clock: Int, htotal: Int, vtotal: Int, flags: Int = 0) -> Float64:
     """Computes monitor refresh rate in Hz from an X11 RANDR `xRRModeInfo` timing record."""
     if dot_clock <= 0 or htotal <= 0 or vtotal <= 0:
@@ -2197,16 +2211,28 @@ struct X11Window(WindowBackend):
                     return
                 y += bh
 
-        # Real per-monitor RANDR refresh-rate pacing on asynchronous X11 sockets unless FLINT_UNCAPPED=1
+        # Real per-monitor RANDR refresh-rate pacing on asynchronous X11 sockets unless FLINT_UNCAPPED=1.
+        # Drain early X_ShmPutImage `ShmCompletion` events inside the deadline loop so they never
+        # prematurely end frame pacing ahead of the target RANDR refresh interval.
         if not self.uncapped:
-            var now = get_time()
             var hz = max(24.0, min(1000.0, self.refresh_hz))
             var target_dt = 1.0 / hz
-            var max_wait_ms = max(2, Int(target_dt * 1000.0) + 1)
-            var remain_ms = Int((target_dt - (now - self.last_present_at)) * 1000.0)
-            if remain_ms > 1 and remain_ms <= max_wait_ms:
-                _ = self.wait_io(1, remain_ms)
-            self.last_present_at = get_time()
+            var now = get_time()
+            var deadline = self.last_present_at + target_dt
+            if self.last_present_at <= 0.0:
+                deadline = now
+            elif deadline > now + target_dt:
+                deadline = now + target_dt
+            var spin_guard = 0
+            while now < deadline and not self.close_requested and spin_guard < 32:
+                var remain_ms = Int((deadline - now) * 1000.0)
+                if remain_ms < 1:
+                    break
+                if self.wait_io(1, remain_ms):
+                    self.receive()
+                now = get_time()
+                spin_guard += 1
+            self.last_present_at = now
         else:
             self.last_present_at = get_time()
 

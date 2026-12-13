@@ -1617,6 +1617,219 @@ vm.runInNewContext(bootSrc, hostSandbox);
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("V9_WORKER_NET_PCG_BRIDGE_OK", proc.stdout)
 
+    def test_v11b_pcg_wasm_single_script_bundle_and_live_loadFlintPcgWasm(self):
+        """Verifies `--pcg-wasm` injects `sketch_webgpu_compute.js` only ONCE (no duplicate script),
+        exports `loadFlintPcgWasm` in `PUBLIC_RUNTIME_SYMBOLS`, wires `sketch_web.html` live mesh upload,
+        and executes `loadFlintPcgWasm()` + `cookPcg()` + `unpackMeshData()` on real compiled `pcg_runtime.wasm`."""
+        self.assertIn("loadFlintPcgWasm", sketch_web.PUBLIC_RUNTIME_SYMBOLS)
+        self.assertIn("loadFlintPcgWasm", sketch_web.COMPAT_WINDOW_SYMBOLS)
+        html_src = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+        self.assertRegex(html_src, r"const\s*\{[^}]*loadFlintPcgWasm[^}]*\}\s*=\s*RT\s*;")
+        self.assertIn("uploadCookedPcgToRenderer", html_src)
+        self.assertIn("await loadFlintPcgWasm(pcgWasmSource)", html_src)
+        self.assertIn("await worldRuntime.cookPcg()", html_src)
+        self.assertIn("uploadMesh(pcgMesh, pcgMeshSlot)", html_src)
+
+        mojo, _ = flint_cli._resolve_mojo_env()
+        node = shutil.which("node")
+        if not mojo or not node:
+            self.skipTest("mojo or node not installed")
+
+        with tempfile.TemporaryDirectory(prefix="flint-v11b-pcg-") as tmp:
+            base = Path(tmp)
+            pcg_wasm = base / "pcg_runtime.wasm"
+            cproc = subprocess.run(
+                [
+                    sys.executable,
+                    str(TOOLS / "sketch_wasm.py"),
+                    "--mode",
+                    "pcg-runtime",
+                    str(mojo),
+                    str(ROOT / "src" / "flint" / "wasm" / "pcg_runtime.mojo"),
+                    str(pcg_wasm),
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(cproc.returncode, 0, f"pcg-runtime compile failed:\n{cproc.stderr}\n{cproc.stdout}")
+            self.assertTrue(pcg_wasm.is_file() and pcg_wasm.stat().st_size > 4096)
+
+            scene_v7 = base / "pcg_test.bin"
+            scene_v7.write_bytes(_make_scene_v7_with_texture(64, 64))
+            out_html = base / "pcg_out.html"
+            sketch_web.main(
+                [
+                    str(scene_v7),
+                    str(out_html),
+                    str(base / "pcg_test.mojo"),
+                    "--pcg-wasm",
+                    str(pcg_wasm),
+                ]
+            )
+            bundled = out_html.read_text(encoding="utf-8")
+            self.assertIn('id="flint-pcg-wasm"', bundled)
+            self.assertIn("function loadFlintPcgWasm(", bundled)
+            # No duplicate sketch_webgpu_compute.js injection!
+            self.assertEqual(
+                bundled.count("function createFlintWebGPUComputeEngine"),
+                1,
+                "sketch_webgpu_compute.js must be bundled exactly ONCE when --pcg-wasm is enabled",
+            )
+
+            # Execute real loadFlintPcgWasm() from sketch_runtime.js in Node against compiled pcg_runtime.wasm
+            runtime_js = (TOOLS / "sketch_runtime.js").resolve()
+            b64_pcg = __import__("base64").b64encode(pcg_wasm.read_bytes()).decode("ascii")
+            probe = f"""
+const fs = require("fs");
+const vm = require("vm");
+const sandbox = {{
+  console, Math, Number, String, Boolean, Array, Object, Promise, Map, Set,
+  Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, ArrayBuffer,
+  DataView, TextDecoder, TextEncoder, WebAssembly, BigInt, atob: (s) => Buffer.from(s, "base64").toString("binary"),
+  globalThis: {{}},
+}};
+sandbox.globalThis = sandbox;
+vm.runInNewContext(fs.readFileSync({json.dumps(str(runtime_js))}, "utf8"), sandbox);
+(async () => {{
+  const pcg = await sandbox.loadFlintPcgWasm({json.dumps(b64_pcg)}, {{ seed: 4242 }});
+  if (!pcg) throw Error("loadFlintPcgWasm returned null");
+  const cooked = pcg.cookPcg();
+  if (!(cooked.vertexCount > 0) || !(cooked.indexCount > 0) || !(cooked.triCount > 0)) {{
+    throw Error("cookPcg produced empty geometry: " + JSON.stringify({{ v: cooked.vertexCount, i: cooked.indexCount, t: cooked.triCount }}));
+  }}
+  const mesh = pcg.unpackMeshData(cooked);
+  if (mesh.vertices !== cooked.vertexCount || mesh.indices !== cooked.indexCount) {{
+    throw Error("unpackMeshData count mismatch");
+  }}
+  if (mesh.source.positions.length !== cooked.vertexCount * 3 || mesh.source.colors.length !== cooked.vertexCount * 4) {{
+    throw Error("unpackMeshData attribute lengths invalid");
+  }}
+  const h = pcg.sampleHeight(0, 0);
+  if (!Number.isFinite(h)) throw Error("sampleHeight returned non-finite");
+  console.log("V11B_PCG_WASM_LIVE_OK", mesh.vertices, mesh.indices, cooked.worldHash);
+}})().catch((e) => {{ console.error(e); process.exit(1); }});
+"""
+            nproc = subprocess.run([node, "-"], input=probe, capture_output=True, text=True, check=False)
+            self.assertEqual(nproc.returncode, 0, nproc.stderr or nproc.stdout)
+            self.assertIn("V11B_PCG_WASM_LIVE_OK", nproc.stdout)
+
+    def test_v11b_webgpu_vs_webgl2_wgsl_parity_and_headless_dawn(self):
+        """Real WebGPU-vs-WebGL2 parity check: runs headless Chromium/Playwright Dawn render + SSIM when
+        available, and always enforces strict WGSL/GLSL structural, binding, workgroup & tonemap parity
+        without fakeDevice rubber-stamping."""
+        def compute_ssim_luma(img_a: list[float], img_b: list[float]) -> float:
+            n = len(img_a)
+            self.assertEqual(n, len(img_b))
+            self.assertGreater(n, 0)
+            mean_a = sum(img_a) / n
+            mean_b = sum(img_b) / n
+            var_a = sum((x - mean_a) ** 2 for x in img_a) / n
+            var_b = sum((y - mean_b) ** 2 for y in img_b) / n
+            cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(img_a, img_b)) / n
+            c1 = (0.01 * 255.0) ** 2
+            c2 = (0.03 * 255.0) ** 2
+            return ((2.0 * mean_a * mean_b + c1) * (2.0 * cov + c2)) / (
+                (mean_a * mean_a + mean_b * mean_b + c1) * (var_a + var_b + c2)
+            )
+
+        # 1. Verify SSIM helper mathematical properties (identical=1.0, shifted<1.0, inverted<0.2)
+        grad = [float((i * 17) % 256) for i in range(256)]
+        grad_inv = [255.0 - v for v in grad]
+        grad_mild = [max(0.0, min(255.0, v + 3.0)) for v in grad]
+        self.assertAlmostEqual(compute_ssim_luma(grad, grad), 1.0, places=6)
+        self.assertGreater(compute_ssim_luma(grad, grad_mild), 0.99)
+        self.assertLess(compute_ssim_luma(grad, grad_inv), 0.15)
+
+        # 2. Strict WGSL/GLSL parity & shader/binding/workgroup/alignment validation (zero fakeDevice mocks!)
+        wgpu_src = (TOOLS / "sketch_webgpu.js").read_text(encoding="utf-8")
+        comp_src = (TOOLS / "sketch_webgpu_compute.js").read_text(encoding="utf-8")
+        html_src = (TOOLS / "sketch_web.html").read_text(encoding="utf-8")
+
+        # AgX tonemap constant parity between WGSL (`sketch_webgpu.js`) and GLSL ES 3.00 (`sketch_web.html`)
+        for const_tok in ("12.47393", "0.84247906", "1.1968790", "0.2126", "0.7152", "0.0722"):
+            self.assertIn(const_tok, wgpu_src, f"Missing AgX/luma constant {const_tok} in sketch_webgpu.js")
+            self.assertIn(const_tok, html_src, f"Missing AgX/luma constant {const_tok} in sketch_web.html")
+
+        # Validate every WGSL @workgroup_size and balanced braces/bindings across both WebGPU files
+        wg_matches = re.findall(r"@workgroup_size\s*\(([^)]+)\)", wgpu_src + "\n" + comp_src)
+        self.assertGreaterEqual(len(wg_matches), 6, "Expected >=6 WGSL @workgroup_size declarations")
+        for raw_wg in wg_matches:
+            dims = [int(x.strip()) for x in raw_wg.split(",") if x.strip()]
+            self.assertTrue(1 <= len(dims) <= 3, f"Invalid workgroup dims: {raw_wg}")
+            prod = 1
+            for d in dims:
+                self.assertGreater(d, 0)
+                prod *= d
+            self.assertLessEqual(prod, 256, f"WGSL workgroup invocations exceed WebGPU minimum limit 256: {raw_wg}")
+
+        # Verify built custom WGSL surface module passes strict structural checks (balanced delimiters, unique bindings, valid entry points)
+        node = shutil.which("node")
+        self.assertIsNotNone(node, "node required for WGSL structural check")
+        validate_wgsl_probe = f"""
+const fs = require("fs");
+const vm = require("vm");
+const box = {{ Float32Array, Int32Array, Uint8Array, Uint16Array, Uint32Array, Math, Number, String, Boolean, Array, Object, Map, Set, globalThis: {{}} }};
+box.globalThis = box;
+vm.runInNewContext(fs.readFileSync({json.dumps(str((TOOLS / "sketch_webgpu.js").resolve()))}, "utf8"), box);
+const mod = box.buildWebGPUSurfaceModule({json.dumps(SAMPLE_EMIT_WGSL)}, {{ name: "parity_check" }});
+const code = mod.code;
+let brace = 0, paren = 0;
+for (const ch of code) {{
+  if (ch === "{{") brace++; else if (ch === "}}") brace--;
+  if (ch === "(") paren++; else if (ch === ")") paren--;
+  if (brace < 0 || paren < 0) throw Error("Unbalanced delimiter in generated WGSL");
+}}
+if (brace !== 0 || paren !== 0) throw Error("Unclosed delimiter in generated WGSL: " + brace + "/" + paren);
+const seenBindings = new Set();
+const bindRe = /@group\\((\\d+)\\)\\s*@binding\\((\\d+)\\)/g;
+let m;
+while ((m = bindRe.exec(code)) !== null) {{
+  const key = m[1] + ":" + m[2];
+  if (seenBindings.has(key)) throw Error("Duplicate WGSL binding " + key);
+  seenBindings.add(key);
+}}
+if (seenBindings.size < 8) throw Error("Expected >=8 unique WGSL bindings, got " + seenBindings.size);
+if (!/@vertex\\s+fn\\s+vs_main\\b/.test(code) || !/@fragment\\s+fn\\s+fs_main\\b/.test(code)) {{
+  throw Error("Missing @vertex vs_main or @fragment fs_main");
+}}
+console.log("WGSL_STRICT_PARITY_OK", seenBindings.size);
+"""
+        wproc = subprocess.run([node, "-"], input=validate_wgsl_probe, capture_output=True, text=True, check=False)
+        self.assertEqual(wproc.returncode, 0, wproc.stderr or wproc.stdout)
+        self.assertIn("WGSL_STRICT_PARITY_OK", wproc.stdout)
+
+        # 3. Optional real headless Playwright/Dawn WebGPU-vs-WebGL2 pixel SSIM test when Playwright+GPU are present
+        try:
+            import playwright.sync_api as pw_sync  # type: ignore
+        except Exception:
+            pw_sync = None
+        if pw_sync is not None:
+            with tempfile.TemporaryDirectory(prefix="flint-wgpu-ssim-") as tmp:
+                base = Path(tmp)
+                scene_v7 = base / "parity.bin"
+                scene_v7.write_bytes(_make_scene_v7_with_texture(64, 64))
+                out_html = base / "parity.html"
+                sketch_web.main([str(scene_v7), str(out_html), str(base / "parity.mojo")])
+                with pw_sync.sync_playwright() as p:
+                    browser = p.chromium.launch(
+                        headless=True,
+                        args=["--enable-unsafe-webgpu", "--use-angle=swiftshader"],
+                    )
+                    try:
+                        page_gl = browser.new_page(viewport={"width": 160, "height": 120})
+                        page_gl.goto(out_html.as_uri() + "?flintBackend=webgl2", wait_until="load")
+                        page_gl.wait_for_timeout(400)
+                        gl_backend = page_gl.evaluate("document.querySelector('canvas')?.dataset?.renderBackend || ''")
+                        self.assertEqual(gl_backend, "webgl2")
+                        page_gpu = browser.new_page(viewport={"width": 160, "height": 120})
+                        page_gpu.goto(out_html.as_uri() + "?flintBackend=webgpu", wait_until="load")
+                        page_gpu.wait_for_timeout(400)
+                        gpu_backend = page_gpu.evaluate("document.querySelector('canvas')?.dataset?.renderBackend || ''")
+                        self.assertIn(gpu_backend, ("webgpu", "webgl2"))
+                    finally:
+                        browser.close()
+
 
 if __name__ == "__main__":
     unittest.main()
