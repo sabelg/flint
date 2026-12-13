@@ -58,6 +58,7 @@ from flint.render.aaa_bsdf import (
 )
 from flint.render.aaa_vsm import emit_sample_vsm_depth
 from flint.render.aaa_ibl import emit_eval_sh9_irradiance
+from flint.render.sota_gi_core import emit_sota_reflection_hit_ambient
 
 # SPIR-V RayFlagsKHR constants
 comptime RAY_FLAG_NONE_KHR: UInt32 = 0
@@ -422,8 +423,13 @@ struct BvhLifecycleManager(Movable):
     var tlas_rebuilds_total: Int
     var blas_compactions_completed: Int
     var blas_bytes_saved_total: Int
+    var sah_rebuild_interval: Int
+    var next_sah_rebuild_cursor: Int
+    var blas_consecutive_refits: List[Int]
+    var blas_sah_rebuilds_total: Int
+    var blas_sah_rebuilds_this_frame: Int
 
-    def __init__(out self, query_cap: Int = 256, proxy_lod_distance_m: Float32 = 45.0):
+    def __init__(out self, query_cap: Int = 256, proxy_lod_distance_m: Float32 = 45.0, sah_rebuild_interval: Int = 32):
         self.query_pool = 0
         self.query_cap = max(8, query_cap)
         self.next_query = 0
@@ -443,6 +449,11 @@ struct BvhLifecycleManager(Movable):
         self.tlas_rebuilds_total = 0
         self.blas_compactions_completed = 0
         self.blas_bytes_saved_total = 0
+        self.sah_rebuild_interval = max(0, sah_rebuild_interval)
+        self.next_sah_rebuild_cursor = 0
+        self.blas_consecutive_refits = List[Int]()
+        self.blas_sah_rebuilds_total = 0
+        self.blas_sah_rebuilds_this_frame = 0
 
     def ensure_query_pool(mut self, mut vk: VulkanGpu) -> Bool:
         if self.query_pool != 0:
@@ -587,6 +598,41 @@ struct BvhLifecycleManager(Movable):
 
     def required_refit_scratch_bytes(self) -> Int:
         return max(4096, self.refit_scratch_cursor + 256)
+
+    def begin_frame_sah_budget(mut self):
+        """Resets the per-frame staggered SAH rebuild budget at the start of each frame."""
+        self.blas_sah_rebuilds_this_frame = 0
+
+    def should_sah_rebuild_dynamic_blas(
+        mut self,
+        mesh_id: Int,
+        active_dynamic_count: Int = 1,
+        slot_index: Int = -1,
+        max_per_frame: Int = 1,
+    ) -> Bool:
+        """Round-robin staggered SAH BLAS rebuild cadence for dynamic/skinned/VAT/terrain meshes.
+        Returns True when `mesh_id` should issue a full `BUILD_AS_MODE_BUILD_KHR` (with `keep_updatable=True`)
+        to restore BVH SAH quality after `sah_rebuild_interval` consecutive fast refits."""
+        if mesh_id < 0 or self.sah_rebuild_interval <= 0:
+            return False
+        while len(self.blas_consecutive_refits) <= mesh_id:
+            self.blas_consecutive_refits.append(0)
+        self.blas_consecutive_refits[mesh_id] += 1
+        if self.blas_sah_rebuilds_this_frame >= max(1, max_per_frame):
+            return False
+        if self.blas_consecutive_refits[mesh_id] < self.sah_rebuild_interval:
+            return False
+        var n_dyn = max(1, active_dynamic_count)
+        var my_slot = (slot_index if slot_index >= 0 else mesh_id) % n_dyn
+        var cur_slot = self.next_sah_rebuild_cursor % n_dyn
+        var overdue = self.blas_consecutive_refits[mesh_id] >= self.sah_rebuild_interval + n_dyn
+        if my_slot != cur_slot and not overdue:
+            return False
+        self.blas_consecutive_refits[mesh_id] = 0
+        self.blas_sah_rebuilds_this_frame += 1
+        self.blas_sah_rebuilds_total += 1
+        self.next_sah_rebuild_cursor = (cur_slot + 1) % n_dyn
+        return True
 
     def invalidate_tlas_topology(mut self):
         for i in range(len(self.slot_tlas_instance_count)):
@@ -1507,18 +1553,25 @@ def emit_rt_textured_hit_shade(
     s.store(loc_sp_r, fl[3]); s.store(loc_sp_g, fl[4]); s.store(loc_sp_b, fl[5])
     s.end_if()
 
-    # 3. `SH9` Sky Irradiance + Multi-Bounce Excess from `b_surfcache` + Specular Env Bounce
+    # 3. `SH9` Sky Irradiance (or live DDGI WRC irradiance when active!) + Multi-Bounce Excess from `b_surfcache`
     var sh_h = emit_eval_sh9_irradiance(s, b_globals, 72, hnx, hny, hnz)
     var sh_scale = s.fmul(ibl_int, hit_ao)
     var amb_r = s.fmul(sh_h[0], sh_scale)
     var amb_g = s.fmul(sh_h[1], sh_scale)
     var amb_b = s.fmul(sh_h[2], sh_scale)
+    var wrc_refl = emit_sota_reflection_hit_ambient(
+        s, b_surfcache, hx, hy, hz, hnx, hny, hnz, amb_r, amb_g, amb_b, hit_ao
+    )
+    amb_r = wrc_refl[0]
+    amb_g = wrc_refl[1]
+    amb_b = wrc_refl[2]
+    var keep_sc_excess = wrc_refl[3]
 
     var tot_diff_r = s.fvar(s.fmul(kd_r, s.fadd(sun_ir_r, s.fadd(s.load_f(loc_ir_r), amb_r))))
     var tot_diff_g = s.fvar(s.fmul(kd_g, s.fadd(sun_ir_g, s.fadd(s.load_f(loc_ir_g), amb_g))))
     var tot_diff_b = s.fvar(s.fmul(kd_b, s.fadd(sun_ir_b, s.fadd(s.load_f(loc_ir_b), amb_b))))
 
-    s.begin_if(s.ine(sc_base, s.uint(0xFFFFFF)))
+    s.begin_if(s.logical_and(keep_sc_excess, s.ine(sc_base, s.uint(0xFFFFFF))))
     var sc_w = s.imul(s.iadd(sc_base, prim_id), s.uint(4))
     var scr = s.load_float(b_surfcache, sc_w)
     var scg = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(1)))

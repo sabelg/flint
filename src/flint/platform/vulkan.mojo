@@ -1633,6 +1633,27 @@ struct CommandRecorder(Movable):
             _ = call1(self.fn_end_rendering, self.cmd_buffer)
         self.recorded_commands += 1
 
+    def draw_indirect(
+        mut self,
+        indirect_buf: GpuBuffer,
+        offset: Int,
+        draw_count: Int,
+        stride: Int = 16,
+    ):
+        """Records `vkCmdDrawIndirect`."""
+        if draw_count <= 0:
+            return
+        if self.cmd_buffer != 0 and self.fn_draw_indirect != 0 and indirect_buf.vk_buffer != 0:
+            _ = call5(
+                self.fn_draw_indirect,
+                self.cmd_buffer,
+                indirect_buf.vk_buffer,
+                offset,
+                draw_count,
+                stride,
+            )
+        self.recorded_commands += 1
+
     def draw_indexed_indirect(
         mut self,
         indirect_buf: GpuBuffer,
@@ -1652,6 +1673,76 @@ struct CommandRecorder(Movable):
                 draw_count,
                 stride,
             )
+        self.recorded_commands += 1
+
+    def draw_indexed_indirect_count(
+        mut self,
+        indirect_buf: GpuBuffer,
+        offset: Int,
+        count_buf: GpuBuffer,
+        count_offset: Int,
+        max_draw_count: Int,
+        stride: Int = 20,
+    ):
+        """Records `vkCmdDrawIndexedIndirectCount` (falling back to `vkCmdDrawIndexedIndirect` when unavailable)."""
+        if max_draw_count <= 0:
+            return
+        if self.cmd_buffer != 0 and indirect_buf.vk_buffer != 0:
+            if self.fn_draw_indexed_indirect_count != 0 and count_buf.vk_buffer != 0:
+                _ = call7(
+                    self.fn_draw_indexed_indirect_count,
+                    self.cmd_buffer,
+                    indirect_buf.vk_buffer,
+                    offset,
+                    count_buf.vk_buffer,
+                    count_offset,
+                    max_draw_count,
+                    stride,
+                )
+            elif self.fn_draw_indexed_indirect != 0:
+                _ = call5(
+                    self.fn_draw_indexed_indirect,
+                    self.cmd_buffer,
+                    indirect_buf.vk_buffer,
+                    offset,
+                    max_draw_count,
+                    stride,
+                )
+        self.recorded_commands += 1
+
+    def draw_indirect_count(
+        mut self,
+        indirect_buf: GpuBuffer,
+        offset: Int,
+        count_buf: GpuBuffer,
+        count_offset: Int,
+        max_draw_count: Int,
+        stride: Int = 16,
+    ):
+        """Records `vkCmdDrawIndirectCount` (falling back to `vkCmdDrawIndirect` when unavailable)."""
+        if max_draw_count <= 0:
+            return
+        if self.cmd_buffer != 0 and indirect_buf.vk_buffer != 0:
+            if self.fn_draw_indirect_count != 0 and count_buf.vk_buffer != 0:
+                _ = call7(
+                    self.fn_draw_indirect_count,
+                    self.cmd_buffer,
+                    indirect_buf.vk_buffer,
+                    offset,
+                    count_buf.vk_buffer,
+                    count_offset,
+                    max_draw_count,
+                    stride,
+                )
+            elif self.fn_draw_indirect != 0:
+                _ = call5(
+                    self.fn_draw_indirect,
+                    self.cmd_buffer,
+                    indirect_buf.vk_buffer,
+                    offset,
+                    max_draw_count,
+                    stride,
+                )
         self.recorded_commands += 1
 
     def bind_graphics_pipeline(
@@ -2477,7 +2568,10 @@ struct VulkanGpu(Movable):
         rec.fn_reset_command_pool = self.fn_reset_command_pool
         rec.fn_begin_rendering = self.fn_begin_rendering
         rec.fn_end_rendering = self.fn_end_rendering
+        rec.fn_draw_indirect = self.fn_draw_indirect
         rec.fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
+        rec.fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
+        rec.fn_draw_indirect_count = self.fn_draw_indirect_count
         return rec^
 
     def make_command_recorder(self, frame: Int, arena_bytes: Int = 65536) -> CommandRecorder:
@@ -2601,7 +2695,10 @@ struct VulkanGpu(Movable):
         self.recorder_pool[slot].fn_reset_command_pool = self.fn_reset_command_pool
         self.recorder_pool[slot].fn_begin_rendering = self.fn_begin_rendering
         self.recorder_pool[slot].fn_end_rendering = self.fn_end_rendering
+        self.recorder_pool[slot].fn_draw_indirect = self.fn_draw_indirect
         self.recorder_pool[slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
+        self.recorder_pool[slot].fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
+        self.recorder_pool[slot].fn_draw_indirect_count = self.fn_draw_indirect_count
         return Pointer[CommandRecorder, MutAnyOrigin](
             unsafe_from_address=Int(self.recorder_pool.unsafe_ptr().unsafe_offset(slot))
         )
@@ -2614,6 +2711,15 @@ struct VulkanGpu(Movable):
         var cb = self.command_buffers[frame] if (frame >= 0 and frame < len(self.command_buffers)) else 0
         self.recorder_pool[worker_slot].rebind(cb, self.family)
         self.recorder_pool[worker_slot].has_sync2 = self.has_sync2
+        self.recorder_pool[worker_slot].fn_begin_commands = self.fn_begin_commands
+        self.recorder_pool[worker_slot].fn_end_commands = self.fn_end_commands
+        self.recorder_pool[worker_slot].fn_reset_commands = self.fn_reset_commands
+        self.recorder_pool[worker_slot].fn_bind_pipeline = self.fn_bind_pipeline
+        self.recorder_pool[worker_slot].fn_bind_descriptor_sets = self.fn_bind_descriptor_sets
+        self.recorder_pool[worker_slot].fn_push_constants = self.fn_push_constants
+        self.recorder_pool[worker_slot].fn_dispatch = self.fn_dispatch
+        self.recorder_pool[worker_slot].fn_dispatch_indirect = self.fn_dispatch_indirect
+        self.recorder_pool[worker_slot].fn_pipeline_barrier = self.fn_pipeline_barrier
         self.recorder_pool[worker_slot].fn_pipeline_barrier2 = self.fn_pipeline_barrier2
         self.recorder_pool[worker_slot].fn_copy_buffer = self.fn_copy_buffer
         self.recorder_pool[worker_slot].fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
@@ -2626,7 +2732,10 @@ struct VulkanGpu(Movable):
         self.recorder_pool[worker_slot].fn_reset_command_pool = self.fn_reset_command_pool
         self.recorder_pool[worker_slot].fn_begin_rendering = self.fn_begin_rendering
         self.recorder_pool[worker_slot].fn_end_rendering = self.fn_end_rendering
+        self.recorder_pool[worker_slot].fn_draw_indirect = self.fn_draw_indirect
         self.recorder_pool[worker_slot].fn_draw_indexed_indirect = self.fn_draw_indexed_indirect
+        self.recorder_pool[worker_slot].fn_draw_indexed_indirect_count = self.fn_draw_indexed_indirect_count
+        self.recorder_pool[worker_slot].fn_draw_indirect_count = self.fn_draw_indirect_count
         return Pointer[CommandRecorder, MutAnyOrigin](
             unsafe_from_address=Int(self.recorder_pool.unsafe_ptr().unsafe_offset(worker_slot))
         )
@@ -7961,9 +8070,11 @@ struct VulkanGpu(Movable):
         rebuild_static: Bool = False,
         opaque: Bool = True,
         scratch_offset: Int = 0,
+        keep_updatable: Bool = False,
     ):
-        """Records an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit of `accel`
-        at a 256B-aligned `scratch_offset` slice (allowing concurrent multi-mesh dynamic refits!)."""
+        """Records an in-place `VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR` refit (or full
+        `BUILD_KHR` SAH rebuild when `rebuild_static=True`; pass `keep_updatable=True` so subsequent
+        frames can continue fast refits) at a 256B-aligned `scratch_offset` slice."""
         if not self.has_ray_query or accel.handle == 0 or triangle_count <= 0 or scratch_buf.size == 0:
             return
         var scratch_addr = (self.buffer_device_address(scratch_buf) + UInt64(max(0, scratch_offset)) + 255) & ~UInt64(255)
@@ -7983,7 +8094,8 @@ struct VulkanGpu(Movable):
         var binfo = self.scratch(80)
         put32(binfo, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
         put32(binfo + 16, AS_TYPE_BOTTOM_LEVEL_KHR)
-        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | (UInt32(0) if rebuild_static else BUILD_AS_ALLOW_UPDATE_KHR))
+        var allow_upd_bit = BUILD_AS_ALLOW_UPDATE_KHR if (not rebuild_static or keep_updatable) else UInt32(0)
+        put32(binfo + 20, BUILD_AS_PREFER_FAST_TRACE_KHR | allow_upd_bit)
         put32(binfo + 24, BUILD_AS_MODE_BUILD_KHR if rebuild_static else BUILD_AS_MODE_UPDATE_KHR)
         put64(binfo + 32, 0 if rebuild_static else accel.handle)
         put64(binfo + 40, accel.handle)

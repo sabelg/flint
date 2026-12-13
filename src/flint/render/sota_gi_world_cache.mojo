@@ -45,6 +45,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_TLAS,
     BIND_AAA_VERTICES,
     emit_mat4_mul_dir,
+    emit_mat4_mul_point,
     emit_vec3_dot,
     emit_vec3_normalize,
 )
@@ -101,7 +102,6 @@ from flint.render.sota_gi_core import (
     SOTA_FLAG_WRC_VALID,
     SOTA_GI_BASE,
     SOTA_GI_CELL_BIAS,
-    SOTA_GI_GBUF_WORDS,
     SOTA_GI_MODE_HYBRID,
     SOTA_GI_MODE_LEGACY,
     SOTA_GI_MODE_PATH,
@@ -120,7 +120,6 @@ from flint.render.sota_gi_core import (
     _ctrl_f,
     _emit_hash,
     _emit_sh9_basis,
-    emit_sota_gi_mode,
     emit_sota_wrc_irradiance,
     sota_gi_accum_offset,
     sota_gi_bank_offset,
@@ -132,7 +131,6 @@ from flint.render.sota_gi_core import (
     sota_gi_bayer_offset,
     sota_sh9_band_weight,
 )
-from flint.render.sota_gi_restir import emit_sota_hist_write
 
 # ---------------------------------------------------------------------------------------------
 # Settings (the renderer owns one; every field is a cvar)
@@ -983,43 +981,8 @@ def sota_gi_probe_update_shader(enable_ray_query: Bool = True) -> List[UInt32]:
 
 
 # ---------------------------------------------------------------------------------------------
-# Hooks emitted into shared shaders (`aaa_gi_svgf.mojo`)
+# Live Surface-Cache DDGI WRC Multi-Bounce Injection (`emit_sota_surfcache_wrc_bounce`)
 # ---------------------------------------------------------------------------------------------
-def emit_sota_gi_write_gbuffer(
-    mut s: AaaSpirvModule,
-    b_surfcache: UInt32,
-    pix: UInt32,
-    frame_idx: UInt32,
-    wx: UInt32,
-    wy: UInt32,
-    wz: UInt32,
-    nx: UInt32,
-    ny: UInt32,
-    nz: UInt32,
-    gnx: UInt32,
-    gny: UInt32,
-    gnz: UInt32,
-    crisp_r: UInt32,
-    crisp_g: UInt32,
-    crisp_b: UInt32,
-    dw_r: UInt32,
-    dw_g: UInt32,
-    dw_b: UInt32,
-):
-    """Deferred-shade hook: store this pixel's GI inputs when an area-B mode is active, and the
-    surface history used by the ReSTIR passes when they run."""
-    emit_sota_hist_write(s, b_surfcache, pix, wx, wy, wz, nx, ny, nz)
-    var mode = emit_sota_gi_mode(s, b_surfcache)
-    s.begin_if(s.ine(mode, s.uint(0)))
-    var gb = s.iadd(_ctrl(s, b_surfcache, SOTA_CTRL_GBUF), s.imul(pix, s.uint(UInt32(SOTA_GI_GBUF_WORDS))))
-    var vals = [wx, wy, wz, nx, ny, nz, gnx, gny, gnz, crisp_r, crisp_g, crisp_b, dw_r, dw_g, dw_b]
-    for i in range(15):
-        s.store_float(b_surfcache, s.iadd(gb, s.uint(UInt32(i))), vals[i])
-    s.store_word(b_surfcache, s.iadd(gb, s.uint(15)), s.iadd(_ctrl(s, b_surfcache, SOTA_CTRL_FRAME), s.uint(1)))
-    s.end_if()
-    _ = frame_idx
-
-
 def emit_sota_surfcache_wrc_bounce(
     mut s: AaaSpirvModule,
     b_surfcache: UInt32,
@@ -1045,3 +1008,65 @@ def emit_sota_surfcache_wrc_bounce(
     s.store(g_b, wi[2])
     s.end_if()
     return (want, s.load_f(g_r), s.load_f(g_g), s.load_f(g_b))
+
+
+def sota_surfcache_wrc_bounce_shader() -> List[UInt32]:
+    """Live DDGI WRC -> Mesh Surface-Cache multi-bounce injector (`group = 4 x 16`).
+    Runs immediately after `record_wrc_probe_update_pass` populates `SOTA_CTRL_*` and `PREV_BANK`,
+    adding diffuse `albedo * (1 - metallic) / pi * WRC(centroid, normal)` into each active triangle's
+    surface-cache radiance slot so primary GI rays, ReSTIR GI, and RT reflections receive multi-bounce WRC!
+    Push[0]=inst_count, Push[1]=bounce_gain_f32 (default 1.0), Push[2]=inst_offset, Push[3]=tri_offset."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=4, group_height=16, push_words=AAA_PUSH_WORDS)
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_indices = s.buffer(BIND_AAA_INDICES)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
+
+    var inst_idx = s.iadd(s.push_word(2), s.invocation_axis(0))
+    var local_tri = s.iadd(s.push_word(3), s.invocation_axis(1))
+    var inst_count = s.push_word(0)
+    var gain = s.nmax(s.float(0.0), s.push_float(1))
+    s.return_if(s.uge(inst_idx, inst_count))
+
+    var hdr_off = s.imul(inst_idx, s.uint(4))
+    var sc_base = s.load_word(b_surfcache, hdr_off)
+    var first_idx = s.load_word(b_surfcache, s.iadd(hdr_off, s.uint(1)))
+    var tri_cnt = s.load_word(b_surfcache, s.iadd(hdr_off, s.uint(2)))
+    var mat_id = s.load_word(b_surfcache, s.iadd(hdr_off, s.uint(3)))
+    s.return_if(s.uge(local_tri, tri_cnt))
+
+    var idx_off = s.iadd(first_idx, s.imul(local_tri, s.uint(3)))
+    var i0 = s.imul(s.load_word(b_indices, idx_off), s.uint(12))
+    var i1 = s.imul(s.load_word(b_indices, s.iadd(idx_off, s.uint(1))), s.uint(12))
+    var i2 = s.imul(s.load_word(b_indices, s.iadd(idx_off, s.uint(2))), s.uint(12))
+
+    var inst_base = s.imul(inst_idx, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var p0 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, i0), s.load_float(b_verts, s.iadd(i0, s.uint(1))), s.load_float(b_verts, s.iadd(i0, s.uint(2))))
+    var p1 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, i1), s.load_float(b_verts, s.iadd(i1, s.uint(1))), s.load_float(b_verts, s.iadd(i1, s.uint(2))))
+    var p2 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, i2), s.load_float(b_verts, s.iadd(i2, s.uint(1))), s.load_float(b_verts, s.iadd(i2, s.uint(2))))
+
+    var third = s.float(0.33333334)
+    var cx = s.fmul(s.fadd(s.fadd(p0[0], p1[0]), p2[0]), third)
+    var cy = s.fmul(s.fadd(s.fadd(p0[1], p1[1]), p2[1]), third)
+    var cz = s.fmul(s.fadd(s.fadd(p0[2], p1[2]), p2[2]), third)
+    var n0 = emit_mat4_mul_dir(s, b_instances, inst_base, s.load_float(b_verts, s.iadd(i0, s.uint(3))), s.load_float(b_verts, s.iadd(i0, s.uint(4))), s.load_float(b_verts, s.iadd(i0, s.uint(5))))
+    var wn = emit_vec3_normalize(s, n0[0], n0[1], n0[2])
+
+    var wrc = emit_sota_surfcache_wrc_bounce(s, b_surfcache, cx, cy, cz, wn[0], wn[1], wn[2])
+    s.begin_if(wrc[0])
+    var m_base = s.imul(mat_id, s.uint(UInt32(AAA_MATERIAL_WORDS)))
+    var alb_r = s.load_float(b_materials, m_base)
+    var alb_g = s.load_float(b_materials, s.iadd(m_base, s.uint(1)))
+    var alb_b = s.load_float(b_materials, s.iadd(m_base, s.uint(2)))
+    var met = s.nclamp(s.load_float(b_materials, s.iadd(m_base, s.uint(5))), s.float(0.0), s.float(1.0))
+    var diff_scale = s.fmul(s.fsub(s.float(1.0), met), s.fmul(s.float(0.318309886), gain))
+    var sc_w = s.imul(s.iadd(sc_base, local_tri), s.uint(4))
+    var cur_r = s.load_float(b_surfcache, sc_w)
+    var cur_g = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(1)))
+    var cur_b = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(2)))
+    s.store_float(b_surfcache, sc_w, s.fma(s.fmul(alb_r, diff_scale), wrc[1], cur_r))
+    s.store_float(b_surfcache, s.iadd(sc_w, s.uint(1)), s.fma(s.fmul(alb_g, diff_scale), wrc[2], cur_g))
+    s.store_float(b_surfcache, s.iadd(sc_w, s.uint(2)), s.fma(s.fmul(alb_b, diff_scale), wrc[3], cur_b))
+    s.end_if()
+    return s.finish()

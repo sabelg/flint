@@ -42,6 +42,7 @@ from flint.render.shader_dsl import (
     select_f,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_IMPOSTOR_MESHLET_SENTINEL,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
@@ -50,12 +51,16 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_HDR_OUT,
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
+    BIND_AAA_POST_SCRATCH,
     BIND_AAA_VIS_TEX,
+    BIND_AAA_VSM_TABLE,
+    BIND_AAA_VSM_TEX,
     emit_camera_ray,
     emit_mat4_mul_point,
     emit_vec3_dot,
     emit_vec3_normalize,
 )
+from flint.render.aaa_vsm import emit_vsm_pcss_shadow
 from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
 from flint.render.aaa_sky_atmosphere import emit_oct_encode_normal_spv
 
@@ -954,15 +959,22 @@ def impostor_vsm_shadow_fragment_shader() -> List[UInt32]:
 
 
 def impostor_resolve_normal_ao_shader() -> List[UInt32]:
-    """Compute resolve pass for impostor pixels in `BIND_AAA_VIS_TEX`: reconstructs exact per-pixel
-    quad `(lu, lv)` by intersecting the camera ray with the world billboard plane `(C, rgt, up)`,
-    blends 3-frame hemi-octahedral object-space normals (`normal_spread` slot) & albedo/AO (`albedo_ao`
-    slot), decodes impostor VisBuffer pixels cleanly, and writes lit HDR + depth + velocity + oct normal
-    into `BIND_AAA_HDR_OUT`.
+    """Compute resolve pass for impostor pixels in `BIND_AAA_VIS_TEX` (Flint v13 #015):
+    reconstructs exact per-pixel quad `(lu, lv)` by intersecting the camera ray with the world
+    billboard plane `(C, rgt, up)`, applies 3-frame finite-shell parallax UV displacement
+    (`depth_slot`, `parallax_scale`) and coherent stochastic LOD dissolve (`lod_start..lod_end`),
+    blends 3-frame hemi-octahedral object-space normals (`normal_spread` slot) & albedo/AO
+    (`albedo_ao` slot), evaluates VSM PCSS sun shadows (`emit_vsm_pcss_shadow`) at the parallaxed
+    shell surface, and writes lit HDR + depth + velocity + oct normal (plus `b_post` when
+    `demod_gi != 0`) into `BIND_AAA_HDR_OUT` / `BIND_AAA_POST_SCRATCH`.
 
     Push[0]=render_w, Push[1]=render_h, Push[2]=grid_n, Push[3]=albedo_ao_slot, Push[4]=normal_slot,
-    Push[5]=impostor_ml_id, Push[6]=ao_strength_bits, Push[7]=impostor_radius_bits (0 -> instance radius),
-    Push[8]=first_instance_id, Push[9]=instance_count (0 -> match any instance with `impostor_ml_id`).
+    Push[5]=impostor_ml_id (0 -> AAA_IMPOSTOR_MESHLET_SENTINEL), Push[6]=ao_strength_bits,
+    Push[7]=impostor_radius_bits (0 -> instance radius), Push[8]=first_instance_id,
+    Push[9]=instance_count (0 -> match any instance with `impostor_ml_id`),
+    Push[10]=depth_slot (>= AAA_MAX_BINDLESS -> fallback to albedo_ao_slot),
+    Push[11]=parallax_scale_bits (<= 0 -> 0.18), Push[12]=lod_start_bits, Push[13]=lod_end_bits,
+    Push[14]=demod_gi_flag (1 if SVGF demodulation active).
     """
     var s = AaaSpirvModule(
         MODEL_GL_COMPUTE,
@@ -974,7 +986,10 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_inst = s.buffer(BIND_AAA_INSTANCES)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
+    var vsm_samp = s.sampled_image_2d(BIND_AAA_VSM_TEX)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
 
     var px = s.invocation_axis(0)
@@ -984,14 +999,21 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var grid_n_f = s.nmax(s.float(2.0), s.float_from_uint(s.push_word(2)))
     var alb_slot = s.push_word(3)
     var nrm_slot = s.push_word(4)
-    var imp_ml_id = s.push_word(5)
+    var imp_ml_raw = s.push_word(5)
+    var imp_ml_id = s.select_u(s.ieq(imp_ml_raw, s.uint(0)), s.uint(AAA_IMPOSTOR_MESHLET_SENTINEL), imp_ml_raw)
     var ao_str = s.nclamp(s.push_float(6), s.float(0.0), s.float(1.0))
     var push_radius = s.push_float(7)
     var first_inst = s.push_word(8)
     var inst_count = s.push_word(9)
+    var depth_slot_in = s.push_word(10)
+    var p_scale_raw = s.push_float(11)
+    var p_scale = s.select_f(s.fgt(p_scale_raw, s.float(1e-4)), p_scale_raw, s.float(0.18))
+    var lod_start = s.push_float(12)
+    var lod_end = s.push_float(13)
+    var demod_gi = s.ine(s.push_word(14), s.uint(0))
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
-    # Clean VisBuffer64 decode: empty sky pixels (`vis0 == 0`) or non-matching meshlet/instance early-out
+    # Clean VisBuffer64 decode: empty sky pixels (`vis0 == 0`) or non-matching sentinel/instance early-out
     var vis = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
     var vis0 = s.extract_u(vis, 0)
     var vis1 = s.extract_u(vis, 1)
@@ -1019,6 +1041,23 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
         push_radius,
         s.select_f(s.fgt(inst_rad, s.float(1e-3)), inst_rad, s.float(1.0)),
     )
+
+    var cam_x = s.load_float(b_globals, s.uint(32))
+    var cam_y = s.load_float(b_globals, s.uint(33))
+    var cam_z = s.load_float(b_globals, s.uint(34))
+    var dx_c = s.fsub(cam_x, cx)
+    var dy_c = s.fsub(cam_y, cy)
+    var dz_c = s.fsub(cam_z, cz)
+    var inst_dist = s.fsqrt(s.fadd(s.fma(dx_c, dx_c, s.fma(dy_c, dy_c, s.fmul(dz_c, dz_c))), s.float(1e-6)))
+
+    # Coherent stochastic LOD dissolve guard matching `impostor_visbuffer_fragment_shader`
+    s.begin_if(s.fgt(lod_end, s.fadd(lod_start, s.float(1e-3))))
+    var h0 = s.iadd(s.iadd(s.imul(px, s.uint(1973)), s.imul(py, s.uint(9277))), s.uint(26699))
+    var h1 = s.imul(s.bit_xor(h0, s.shr(h0, s.uint(13))), s.uint(1274126177))
+    var u01 = s.fmul(s.float_from_uint(s.bit_and(s.bit_xor(h1, s.shr(h1, s.uint(16))), s.uint(0xFFFF))), s.float(1.0 / 65535.0))
+    var lod_t = s.nclamp(s.fdiv(s.fsub(inst_dist, lod_start), s.nmax(s.fsub(lod_end, lod_start), s.float(1e-4))), s.float(0.0), s.float(1.0))
+    s.return_if(s.fge(u01, lod_t))
+    s.end_if()
 
     # Reconstruct camera ray & intersect world billboard plane `(C, fwd)` to recover exact per-pixel `(lu, lv)`!
     var fw = s.float_from_uint(w_u)
@@ -1075,10 +1114,7 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var lu = s.nclamp(s.fma(qx, s.float(0.5), s.float(0.5)), s.float(0.002), s.float(0.998))
     var lv = s.nclamp(s.fsub(s.float(0.5), s.fmul(qy, s.float(0.5))), s.float(0.002), s.float(0.998))
 
-    var cam_x = s.load_float(b_globals, s.uint(32))
-    var cam_y = s.load_float(b_globals, s.uint(33))
-    var cam_z = s.load_float(b_globals, s.uint(34))
-    var vd = emit_vec3_normalize(s, s.fsub(cam_x, cx), s.nmax(s.float(0.0), s.fsub(cam_y, cy)), s.fsub(cam_z, cz))
+    var vd = emit_vec3_normalize(s, dx_c, s.nmax(s.float(0.0), dy_c), dz_c)
     var l1 = s.nmax(s.float(1e-6), s.fadd(s.fadd(s.fabs(vd[0]), vd[1]), s.fabs(vd[2])))
     var ox = s.fdiv(vd[0], l1)
     var oz = s.fdiv(vd[2], l1)
@@ -1099,13 +1135,47 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var c2y = s.select_f(upper, fy, s.fadd(fy, s.float(1.0)))
     var inv_gn = s.fdiv(s.float(1.0), grid_n_f)
 
-    # Exact per-pixel quad `(lu, lv)` across the 3 blended hemi-octahedral frames!
-    var uv0 = s.vec2(s.fmul(s.fadd(fx, lu), inv_gn), s.fmul(s.fadd(fy, lv), inv_gn))
-    var uv1 = s.vec2(s.fmul(s.fadd(s.fadd(fx, s.float(1.0)), lu), inv_gn), s.fmul(s.fadd(s.fadd(fy, s.float(1.0)), lv), inv_gn))
-    var uv2 = s.vec2(s.fmul(s.fadd(c2x, lu), inv_gn), s.fmul(s.fadd(c2y, lv), inv_gn))
+    # 3-frame finite-shell parallax UV shift matching `impostor_visbuffer_fragment_shader`
+    var tan_u = emit_vec3_dot(s, rd[0], rd[1], rd[2], rgt[0], rgt[1], rgt[2])
+    var tan_v = s.fneg(emit_vec3_dot(s, rd[0], rd[1], rd[2], up_v[0], up_v[1], up_v[2]))
+    var uv0_b = s.vec2(s.fmul(s.fadd(fx, lu), inv_gn), s.fmul(s.fadd(fy, lv), inv_gn))
+    var uv1_b = s.vec2(s.fmul(s.fadd(s.fadd(fx, s.float(1.0)), lu), inv_gn), s.fmul(s.fadd(s.fadd(fy, s.float(1.0)), lv), inv_gn))
+    var uv2_b = s.vec2(s.fmul(s.fadd(c2x, lu), inv_gn), s.fmul(s.fadd(c2y, lv), inv_gn))
+
+    var eff_dslot = s.select_u(s.ult(depth_slot_in, s.uint(UInt32(AAA_MAX_BINDLESS))), depth_slot_in, alb_slot)
+    var s0_v = s.fvar(s.float(0.0))
+    var s1_v = s.fvar(s.float(0.0))
+    var s2_v = s.fvar(s.float(0.0))
+    var shell_d_v = s.fvar(s.float(0.5))
+    s.begin_if(s.ult(eff_dslot, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var d0 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv0_b, s.float(0.0)), 0)
+    var d1 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv1_b, s.float(0.0)), 0)
+    var d2 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv2_b, s.float(0.0)), 0)
+    s.store(s0_v, s.fmul(s.nclamp(s.fsub(d0, s.float(0.5)), s.float(-0.5), s.float(0.5)), p_scale))
+    s.store(s1_v, s.fmul(s.nclamp(s.fsub(d1, s.float(0.5)), s.float(-0.5), s.float(0.5)), p_scale))
+    s.store(s2_v, s.fmul(s.nclamp(s.fsub(d2, s.float(0.5)), s.float(-0.5), s.float(0.5)), p_scale))
+    s.store(shell_d_v, s.fma(w0, d0, s.fma(w1, d1, s.fmul(w2, d2))))
+    s.end_if()
+
+    var lu0 = s.nclamp(s.fma(tan_u, s.load_f(s0_v), lu), s.float(0.002), s.float(0.998))
+    var lv0 = s.nclamp(s.fma(tan_v, s.load_f(s0_v), lv), s.float(0.002), s.float(0.998))
+    var lu1 = s.nclamp(s.fma(tan_u, s.load_f(s1_v), lu), s.float(0.002), s.float(0.998))
+    var lv1 = s.nclamp(s.fma(tan_v, s.load_f(s1_v), lv), s.float(0.002), s.float(0.998))
+    var lu2 = s.nclamp(s.fma(tan_u, s.load_f(s2_v), lu), s.float(0.002), s.float(0.998))
+    var lv2 = s.nclamp(s.fma(tan_v, s.load_f(s2_v), lv), s.float(0.002), s.float(0.998))
+    var uv0 = s.vec2(s.fmul(s.fadd(fx, lu0), inv_gn), s.fmul(s.fadd(fy, lv0), inv_gn))
+    var uv1 = s.vec2(s.fmul(s.fadd(s.fadd(fx, s.float(1.0)), lu1), inv_gn), s.fmul(s.fadd(s.fadd(fy, s.float(1.0)), lv1), inv_gn))
+    var uv2 = s.vec2(s.fmul(s.fadd(c2x, lu2), inv_gn), s.fmul(s.fadd(c2y, lv2), inv_gn))
+
+    # Displace hit point along camera ray by parallax shell depth for VSM shadow & linear depth accuracy
+    var t_shell = s.nmax(s.float(0.05), s.fma(s.fsub(s.load_f(shell_d_v), s.float(0.5)), s.fmul(radius, s.float(1.5)), t_plane))
+    var hx_p = s.fma(rd[0], t_shell, ro[0])
+    var hy_p = s.fma(rd[1], t_shell, ro[1])
+    var hz_p = s.fma(rd[2], t_shell, ro[2])
 
     var pix = s.iadd(s.imul(py, w_u), px)
     var hb = s.imul(pix, s.uint(8))
+    var post_hb = s.iadd(s.uint(1024), hb)
 
     var wn_x = s.fvar(s.float(0.0))
     var wn_y = s.fvar(s.float(1.0))
@@ -1126,10 +1196,23 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     s.store(wn_x, wn[0])
     s.store(wn_y, wn[1])
     s.store(wn_z, wn[2])
-    var oct_n = emit_oct_encode_normal_spv(s, wn[0], wn[1], wn[2])
+    s.end_if()
+    var oct_n = emit_oct_encode_normal_spv(s, s.load_f(wn_x), s.load_f(wn_y), s.load_f(wn_z))
     s.store_float(b_hdr, s.iadd(hb, s.uint(6)), oct_n[0])
     s.store_float(b_hdr, s.iadd(hb, s.uint(7)), oct_n[1])
-    s.end_if()
+
+    # Evaluate VSM PCSS sun shadow at parallaxed shell position
+    var sun_ang_r = s.load_float(b_globals, s.uint(51))
+    var sun_vis = emit_vsm_pcss_shadow(
+        s, b_globals, b_vsm, vsm_samp, hx_p, hy_p, hz_p, s.load_f(wn_x), s.load_f(wn_y), s.load_f(wn_z), sun_ang_r
+    )
+
+    var pclip = emit_mat4_mul_point(s, b_globals, s.uint(16), hx_p, hy_p, hz_p)
+    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), pclip[3]))
+    var prev_u = s.fma(s.fmul(pclip[0], inv_pw), s.float(0.5), s.float(0.5))
+    var prev_v = s.fma(s.fneg(s.fmul(pclip[1], inv_pw)), s.float(0.5), s.float(0.5))
+    var vel_u = s.fsub(u_scr, prev_u)
+    var vel_v = s.fsub(v_scr, prev_v)
 
     s.begin_if(s.ult(alb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var a0_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0))
@@ -1144,7 +1227,7 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
         s.float(1.0),
     )
     var ao_mul = s.fsub(s.float(1.0), s.fmul(ao_str, s.fsub(s.float(1.0), ao_val)))
-    # Shade impostor pixel cleanly with decoded albedo + sun directional + hemisphere ambient + AO
+    # Shade impostor pixel cleanly with parallaxed albedo + VSM-shadowed sun + hemisphere ambient + baked AO
     var sun_x = s.load_float(b_globals, s.uint(48))
     var sun_y = s.load_float(b_globals, s.uint(49))
     var sun_z = s.load_float(b_globals, s.uint(50))
@@ -1152,23 +1235,38 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var sun_g = s.load_float(b_globals, s.uint(53))
     var sun_b = s.load_float(b_globals, s.uint(54))
     var ibl_i = s.nmax(s.float(0.15), s.load_float(b_globals, s.uint(55)))
-    var ndotl = s.nmax(s.float(0.0), emit_vec3_dot(s, s.load_f(wn_x), s.load_f(wn_y), s.load_f(wn_z), sun_x, sun_y, sun_z))
-    var hemi = s.fma(s.load_f(wn_y), s.float(0.25), s.float(0.35))
-    var lit_r = s.fmul(ar, s.fmul(s.fma(sun_r, s.fmul(ndotl, s.float(0.3183099)), s.fmul(hemi, ibl_i)), ao_mul))
-    var lit_g = s.fmul(ag, s.fmul(s.fma(sun_g, s.fmul(ndotl, s.float(0.3183099)), s.fmul(hemi, ibl_i)), ao_mul))
-    var lit_b = s.fmul(ab, s.fmul(s.fma(sun_b, s.fmul(ndotl, s.float(0.3183099)), s.fmul(hemi, ibl_i)), ao_mul))
-    s.store_float(b_hdr, hb, lit_r)
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), lit_g)
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), lit_b)
+    var ndotl_sh = s.fmul(
+        s.nmax(s.float(0.0), emit_vec3_dot(s, s.load_f(wn_x), s.load_f(wn_y), s.load_f(wn_z), sun_x, sun_y, sun_z)),
+        s.fmul(sun_vis, s.float(0.3183099)),
+    )
+    var hemi = s.fmul(s.fma(s.load_f(wn_y), s.float(0.25), s.float(0.35)), ibl_i)
+    var dir_r = s.fmul(ar, s.fmul(sun_r, ndotl_sh))
+    var dir_g = s.fmul(ag, s.fmul(sun_g, ndotl_sh))
+    var dir_b = s.fmul(ab, s.fmul(sun_b, ndotl_sh))
+    var amb_r = s.fmul(ar, s.fmul(hemi, ao_mul))
+    var amb_g = s.fmul(ag, s.fmul(hemi, ao_mul))
+    var amb_b = s.fmul(ab, s.fmul(hemi, ao_mul))
+    var lit_r = s.fadd(dir_r, amb_r)
+    var lit_g = s.fadd(dir_g, amb_g)
+    var lit_b = s.fadd(dir_b, amb_b)
+    s.begin_if(demod_gi)
+    s.store_float(b_post, post_hb, lit_r)
+    s.store_float(b_post, s.iadd(post_hb, s.uint(1)), lit_g)
+    s.store_float(b_post, s.iadd(post_hb, s.uint(2)), lit_b)
+    s.store_float(b_post, s.iadd(post_hb, s.uint(3)), s.float(0.0))
+    s.store_float(b_post, s.iadd(post_hb, s.uint(4)), s.float(0.0))
+    s.store_float(b_post, s.iadd(post_hb, s.uint(5)), s.float(0.0))
+    s.store_float(b_post, s.iadd(post_hb, s.uint(6)), vel_u)
+    s.store_float(b_post, s.iadd(post_hb, s.uint(7)), vel_v)
+    s.end_if()
+    s.store_float(b_hdr, hb, s.select_f(demod_gi, s.float(0.0), lit_r))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.select_f(demod_gi, s.float(0.0), lit_g))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.select_f(demod_gi, s.float(0.0), lit_b))
     s.end_if()
 
-    # Write linear depth & reprojected billboard motion vectors for TSR v4 stability
-    var z_lin = s.fmul(t_plane, s.nmax(s.float(0.02), denom))
+    # Write parallaxed linear depth & reprojected billboard motion vectors for TSR v4 stability
+    var z_lin = s.fmul(t_shell, s.nmax(s.float(0.02), denom))
     s.store_float(b_hdr, s.iadd(hb, s.uint(3)), z_lin)
-    var pclip = emit_mat4_mul_point(s, b_globals, s.uint(16), hx, hy, hz)
-    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1e-4), pclip[3]))
-    var prev_u = s.fma(s.fmul(pclip[0], inv_pw), s.float(0.5), s.float(0.5))
-    var prev_v = s.fma(s.fneg(s.fmul(pclip[1], inv_pw)), s.float(0.5), s.float(0.5))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(4)), s.fsub(u_scr, prev_u))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(5)), s.fsub(v_scr, prev_v))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(4)), vel_u)
+    s.store_float(b_hdr, s.iadd(hb, s.uint(5)), vel_v)
     return s.finish()

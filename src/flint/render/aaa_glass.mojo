@@ -39,6 +39,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_ENV_CUBE,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
+    BIND_AAA_HISTORY,
     BIND_AAA_INDICES,
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
@@ -68,7 +69,7 @@ from flint.render.aaa_raytracing import (
 )
 from flint.render.aaa_ibl import AAA_GLOBALS_HDRI_WORD, AAA_HDRI_FLAG_ACTIVE
 from flint.render.aaa_rt_shadow import emit_pixel_camera_ray, emit_visbuffer_surface
-from flint.render.aaa_sky_atmosphere import emit_eval_sky_and_clouds_for_ray_spv
+from flint.render.sota_atmo_clouds import emit_sota_sky_and_clouds_for_ray_spv
 
 comptime AAA_MAX_GLASS_MATERIALS: Int = 32
 comptime AAA_INSTANCE_GLASS_BIT: UInt32 = 0x00040000  # instance word 39, bit 18
@@ -219,6 +220,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var b_materials = s.buffer(BIND_AAA_MATERIALS)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
     var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
@@ -402,9 +404,10 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var bg_g = s.fvar(bg[1])
     var bg_b = s.fvar(bg[2])
     s.begin_if(s.ieq(bg[3], s.uint(0)))
-    var bg_sky = emit_eval_sky_and_clouds_for_ray_spv(
+    var bg_sky = emit_sota_sky_and_clouds_for_ray_spv(
         s,
         b_globals,
+        b_hist,
         env_cube,
         bindless_arr,
         s.load_f(ex), s.load_f(ey), s.load_f(ez),
@@ -474,9 +477,10 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var pref_fr_r = s.fmul(s.extract_f(env_front, 0), ibl_int)
     var pref_fr_g = s.fmul(s.extract_f(env_front, 1), ibl_int)
     var pref_fr_b = s.fmul(s.extract_f(env_front, 2), ibl_int)
-    var live_refl = emit_eval_sky_and_clouds_for_ray_spv(
+    var live_refl = emit_sota_sky_and_clouds_for_ray_spv(
         s,
         b_globals,
+        b_hist,
         env_cube,
         bindless_arr,
         wx, wy, wz,

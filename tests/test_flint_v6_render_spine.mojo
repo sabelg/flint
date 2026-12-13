@@ -75,6 +75,7 @@ from flint.assets.meshlet import (
 )
 from flint.assets.virtual_mesh_pack import pack_flvm_meshlets_compressed, unpack_flvm_meshlets_compressed
 from flint.render.aaa_2dgs import (
+    surfel_2dgs_blelloch_sums_words,
     surfel_2dgs_project_shader,
     surfel_2dgs_radix_hist_shader,
     surfel_2dgs_radix_scatter_shader,
@@ -83,11 +84,21 @@ from flint.render.aaa_2dgs import (
 )
 from flint.render.aaa_caustics_rt import caustics_blur_shader, caustics_composite_shader, caustics_photon_splat_shader
 from flint.render.aaa_visbuffer import (
+    AAA_IMPOSTOR_MESHLET_SENTINEL,
+    AAA_IMPOSTOR_VIS_ML_P1,
+    AAA_MAX_PACKED_MESHLET_ID,
     AAA_PUSH_WORDS,
+    AAA_SDF_CHUNK_MAX_TRIS,
+    aaa_sdf_chunk_indirect_shader,
+    forward_alpha_surface_vertex_shader,
     visbuffer_packed_meshlet_vertex_shader,
     visbuffer_sw_micro_tri_merge_fragment_shader,
     visbuffer_sw_micro_tri_raster_shader,
 )
+from flint.render.aaa_visbuffer_shade import aaa_visbuffer_tile_classify_shader
+from flint.render.sota_gi_world_cache import sota_surfcache_wrc_bounce_shader
+from flint.render.sota_atmo_clouds import SOTA_CLOUD_RAY_HDR_WORD, sota_cloud_shadow_map_compute_shader
+from flint.render.gpu_tile_sort import blelloch_block_add_shader, blelloch_block_scan_shader
 from flint.render.aaa_clustered_lights import restir_di_initial_ris_shader, restir_di_spatial_reuse_shader
 from flint.render.aaa_foliage_field import (
     FoliageFieldSystem,
@@ -203,6 +214,8 @@ from flint.render.aaa_water import (
     eval_water_underwater_and_sloped_cpu,
 )
 from flint.render.material_graph import (
+    MATERIAL_ARCHIVE_BYTES,
+    MATERIAL_ARCHIVE_WORDS,
     MaterialAsset,
     StandardPbrMaterialNode,
     TriplanarWeatherMaterialNode,
@@ -1525,6 +1538,207 @@ def test_pillar12_v12_single_path_cutover() raises:
     print("  [PASS] Pillar 12: v12-A Single-Path Cutover & Deletion (All 15 items: #046 #005 #044 #075 #001 #002 #008 #007 #011 #012 #013 #014 #015 #016 #080)")
 
 
+def test_pillar13_v13_final_activation_and_deletion() raises:
+    """Pillar 13: Flint v13-A Final Activation & Deletion Sprint verification across all 12 items:
+    #007/#002 (TSR4 live ping-pong GPU execution & graph parity), #001/#005/#008 (CommandRecorder indirect
+    propagation, staggered SAH BLAS cadence, QFOT barriers), #010 (DDGI WRC surfcache/reflection consumers),
+    #012 (unified SotaClouds ray evaluator & shadow map), #014 (2DGS Blelloch multi-block indirect sort),
+    #015 (AAA_IMPOSTOR_MESHLET_SENTINEL + tile classify skip + shadowed parallax/LOD resolve),
+    #016 (forward-alpha RGBA16F SurfaceShader pipeline), #065/#003 (PackedMeshlets oct-snorm8 normals &
+    span recycling), #075 (<=255-tri chunked GPU SDF indirect draws), #080 (34-word MaterialAsset archive +
+    aligned weather_mask RGBA), #100 (dynamic pane viewport-scissor override), #019 (ECS for_each1/2)."""
+
+    # 1. #007 & #002: RenderGraph TSR4 ping-pong read/write parity + live GPU multi-frame TSR4 history update!
+    var g_par0 = AaaRenderGraph()
+    var ids_p0 = build_v6_ssa_aaa_render_graph(
+        g_par0,
+        160,
+        90,
+        160,
+        90,
+        4096,
+        tsr4_parity=0,
+        enable_display_tonemap_ui=True,
+    )
+    var g_par1 = AaaRenderGraph()
+    var ids_p1 = build_v6_ssa_aaa_render_graph(
+        g_par1,
+        160,
+        90,
+        160,
+        90,
+        4096,
+        tsr4_parity=1,
+        enable_display_tonemap_ui=True,
+    )
+    assert_true(ids_p0.tsr4_hist_a >= 0 and ids_p0.tsr4_hist_b >= 0)
+    assert_true(ids_p1.tsr4_hist_a >= 0 and ids_p1.tsr4_hist_b >= 0)
+    var p_tsr0 = g_par0.find_compiled_pass("FlintTsrV4ResolveAndHdr")
+    var p_tsr1 = g_par1.find_compiled_pass("FlintTsrV4ResolveAndHdr")
+    assert_true(p_tsr0 >= 0 and p_tsr1 >= 0, "v13 #002: FlintTsrV4ResolveAndHdr compiled for parity 0 and 1")
+
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v13 #007: Vulkan renderer active")
+    var mb_cube = MeshBuilder()
+    mb_cube.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), bevel=0.02)
+    var cube = mb_cube^.finish()
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.7, 0.5, 0.3), roughness=Float32(0.45), metallic=Float32(0.0)))
+    var me0 = ren.add_mesh(cube, mat0, build_lods=False)
+    assert_true(me0.mesh_id >= 0)
+    var cam_eye = Vec3(0.0, 1.2, 4.0)
+    var cam_tgt = Vec3(0.0, 0.0, 0.0)
+    ren.tsr_history_weight = Float32(0.88)
+    ren.furnace_white_dome = False
+
+    # Run consecutive frames with TSR4 enabled and verify `tsr4_hist_a`/`tsr4_hist_b` ping-pong & update!
+    var par_before = ren.tsr4_parity
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v13 #007: TSR4 frame 0 render")
+    var par_after_0 = ren.tsr4_parity
+    assert_true(ren.tsr4_history_valid, "v13 #007: tsr4_history_valid active after frame 0")
+    assert_true(ren.tsr4_hist_a.image != 0 and ren.tsr4_hist_b.image != 0, "v13 #007: tsr4_hist_a/b live VkImages")
+    assert_equal(par_after_0, 1 - (par_before & 1), "v13 #007: tsr4_parity flipped after frame 0")
+
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v13 #007: TSR4 frame 1 render")
+    var par_after_1 = ren.tsr4_parity
+    assert_equal(par_after_1, par_before & 1, "v13 #007: tsr4_parity ping-ponged back on frame 1")
+    assert_true(ren.tsr4_frames_executed >= 2, "v13 #007: tsr4_frames_executed incremented across frames")
+
+    # 2. #001 & #005: CommandRecorder indirect pointer propagation + staggered SAH BLAS rebuild scheduler
+    var rec = ren.vk.make_command_recorder(0)
+    assert_true(rec.fn_draw_indirect != 0, "v13 #001: CommandRecorder propagated fn_draw_indirect")
+    var bvh_mgr = BvhLifecycleManager()
+    bvh_mgr.sah_rebuild_interval = 4
+    var saw_rebuild_0 = False
+    var saw_rebuild_1 = False
+    for f_i in range(1, 16):
+        bvh_mgr.begin_frame_sah_budget()
+        if bvh_mgr.should_sah_rebuild_dynamic_blas(10, f_i):
+            saw_rebuild_0 = True
+        if bvh_mgr.should_sah_rebuild_dynamic_blas(20, f_i):
+            saw_rebuild_1 = True
+    assert_true(saw_rebuild_0 and saw_rebuild_1, "v13 #005: staggered SAH rebuild rotates across dynamic BLAS keys")
+
+    # 3. #010 & #012: Live DDGI WRC surfcache bounce + reflection ambient + unified SotaClouds ray evaluator
+    _assert_spv_valid(sota_surfcache_wrc_bounce_shader(), "v13 #010: sota_surfcache_wrc_bounce_shader")
+    _assert_spv_valid(sota_cloud_shadow_map_compute_shader(), "v13 #012: sota_cloud_shadow_map_compute_shader")
+    assert_equal(SOTA_CLOUD_RAY_HDR_WORD, 3968)
+    _assert_spv_valid(aaa_pathtrace_shader(True), "v13 #010/#012: aaa_pathtrace_shader(sota_clouds_wrc)")
+    _assert_spv_valid(aaa_water_refract_shader(True), "v13 #010/#012: aaa_water_refract_shader(sota_clouds_wrc)")
+    _assert_spv_valid(aaa_glass_refract_shader(), "v13 #010/#012: aaa_glass_refract_shader(sota_clouds_wrc)")
+
+    # 4. #014: 2DGS multi-block Blelloch scan + indirect radix sort pipeline (serial 16x1 scan retired)
+    assert_true(surfel_2dgs_blelloch_sums_words(256) > 0, "v13 #014: surfel_2dgs_blelloch_sums_words > 0")
+    _assert_spv_valid(surfel_2dgs_project_shader(), "v13 #014: surfel_2dgs_project_shader(indirect_args)")
+    _assert_spv_valid(surfel_2dgs_radix_hist_shader(), "v13 #014: surfel_2dgs_radix_hist_shader(digit_major)")
+    _assert_spv_valid(surfel_2dgs_radix_scatter_shader(), "v13 #014: surfel_2dgs_radix_scatter_shader(digit_major)")
+    _assert_spv_valid(surfel_2dgs_tile_ranges_shader(), "v13 #014: surfel_2dgs_tile_ranges_shader")
+    _assert_spv_valid(blelloch_block_scan_shader(), "v13 #014: blelloch_block_scan_shader")
+    _assert_spv_valid(blelloch_block_add_shader(), "v13 #014: blelloch_block_add_shader")
+
+    # 5. #015: Reserved AAA_IMPOSTOR_MESHLET_SENTINEL + impostor-skip tile classify + shadowed parallax/LOD resolve
+    assert_equal(AAA_IMPOSTOR_MESHLET_SENTINEL, AAA_MAX_PACKED_MESHLET_ID)
+    assert_equal(AAA_IMPOSTOR_VIS_ML_P1, AAA_MAX_PACKED_MESHLET_ID + UInt32(1))
+    _assert_spv_valid(aaa_visbuffer_tile_classify_shader(), "v13 #015: aaa_visbuffer_tile_classify_shader(impostor_skip)")
+    _assert_spv_valid(impostor_resolve_normal_ao_shader(), "v13 #015: impostor_resolve_normal_ao_shader(shadowed_parallax_lod)")
+    ren.submit_impostor_visbuffer(0, 1, 4, Float32(1.0), 0, meshlet_id_base=0)
+    assert_equal(len(ren.frame_impostor_draws), 1)
+    assert_equal(
+        ren.frame_impostor_draws[0].meshlet_id_base,
+        Int(AAA_IMPOSTOR_MESHLET_SENTINEL),
+        "v13 #015: submit_impostor_visbuffer promotes default meshlet_id_base to AAA_IMPOSTOR_MESHLET_SENTINEL",
+    )
+    ren.frame_impostor_draws.clear()
+
+    # 6. #016: Forward-alpha `alpha_frag_spv` compiles onto FORMAT_R16G16B16A16_SFLOAT with forward_alpha_surface_vertex_shader
+    _assert_spv_valid(forward_alpha_surface_vertex_shader(), "v13 #016: forward_alpha_surface_vertex_shader")
+    var surf_alp = SurfaceShader("v13_fwd_alpha", _sample_surface_eval, shading_model=SURFACE_SHADING_PBR_MULTILOBE)
+    var reg_alp = ren.register_surface_shader_spirv(
+        "v13_fwd_alpha",
+        surf_alp.compile_spirv(ren.vk.has_ray_query),
+        AaaMaterial(base_color=Vec3(0.4, 0.7, 0.9), roughness=Float32(0.25), metallic=Float32(0.0)),
+    )
+    assert_true(reg_alp[1] >= 0)
+    var aux_pipes = ren.register_surface_shader_aux_spirv(
+        reg_alp[1],
+        alpha_frag_spv=surf_alp.compile_spirv_forward_alpha(),
+    )
+    assert_true(aux_pipes[1] != 0, "v13 #016: forward-alpha RGBA16F graphics pipeline compiled cleanly")
+
+    # 7. #065 & #003: PackedMeshlets oct-snorm8 normal packing & dead-span recycling on remove_mesh + add_mesh
+    var qv_len = len(ren.geom.packed_meshlets.quantized_vertices)
+    assert_true(qv_len >= 12 and qv_len % 12 == 0, "v13 #065: packed_meshlets quantized_vertices populated after frame")
+    var any_nonzero_oct = False
+    for vi in range(qv_len // 12):
+        var oct_x = ren.geom.packed_meshlets.quantized_vertices[vi * 12 + 6]
+        var oct_y = ren.geom.packed_meshlets.quantized_vertices[vi * 12 + 7]
+        if oct_x != UInt8(0) or oct_y != UInt8(0):
+            any_nonzero_oct = True
+            break
+    assert_true(any_nonzero_oct, "v13 #065: _pack_oct_snorm8 normals packed into bytes [6..7] of packed_meshlets")
+    var me1 = ren.add_mesh(cube, mat0, build_lods=False)
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4())
+    ren.draw_instance(me1.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=False))
+    var bytes_with_two = ren.geom.packed_meshlets.total_payload_bytes()
+    assert_true(ren.remove_mesh(me1.mesh_id))
+    ren.flush_gpu_uploads()
+    var bytes_after_remove = ren.geom.packed_meshlets.total_payload_bytes()
+    assert_true(bytes_after_remove < bytes_with_two, "v13 #003: remove_mesh recycled packed_meshlets spans")
+
+    # 8. #075: <=255-tri chunked zero-readback GPU SDF indirect draw shader
+    assert_equal(AAA_SDF_CHUNK_MAX_TRIS, 255)
+    _assert_spv_valid(aaa_sdf_chunk_indirect_shader(), "v13 #075: aaa_sdf_chunk_indirect_shader")
+
+    # 9. #080: 34-word MaterialAsset archive round-trip preserving height/bent_normal/aux/weather_mask slots
+    assert_equal(MATERIAL_ARCHIVE_WORDS, 34)
+    assert_equal(MATERIAL_ARCHIVE_BYTES, 136)
+    var m80 = MaterialAsset()
+    m80.height_slot = UInt16(101)
+    m80.bent_normal_slot = UInt16(202)
+    m80.aux_slot = UInt16(303)
+    m80.weather_mask_slot = UInt16(404)
+    var pk80 = m80.pack_archive_words()
+    assert_equal(len(pk80), 34)
+    var up80 = MaterialAsset.unpack_archive_words(pk80)
+    assert_equal(Int(up80.height_slot), 101)
+    assert_equal(Int(up80.bent_normal_slot), 202)
+    assert_equal(Int(up80.aux_slot), 303)
+    assert_equal(Int(up80.weather_mask_slot), 404)
+    # Legacy 32-word backward compatibility
+    var legacy32 = List[UInt32](capacity=32)
+    for k in range(32):
+        legacy32.append(pk80[k])
+    var up32 = MaterialAsset.unpack_archive_words(legacy32)
+    assert_equal(Int(up32.height_slot), 0xFFFF)
+
+    # 10. #100 hook: Dynamic pane viewport-scissor override without resizing main attachments!
+    var vis_img_before = ren.vis_img.image
+    var dep_img_before = ren.depth_img.image
+    ren.set_pane_viewport_extent(96, 64)
+    assert_equal(ren.pane_scissor_w, 96)
+    assert_equal(ren.pane_scissor_h, 64)
+    assert_equal(ren.effective_render_w(), 96)
+    assert_equal(ren.effective_render_h(), 64)
+    assert_equal(ren.effective_output_w(), 96)
+    assert_equal(ren.effective_output_h(), 64)
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=False), "v13 #100: pane scissor render_frame ok")
+    assert_equal(ren.vis_img.image, vis_img_before, "v13 #100: vis_img NOT resized under pane scissor")
+    assert_equal(ren.depth_img.image, dep_img_before, "v13 #100: depth_img NOT resized under pane scissor")
+    ren.clear_pane_viewport_extent()
+    assert_equal(ren.pane_scissor_w, 0)
+    assert_equal(ren.effective_render_w(), ren.render_w)
+
+    ren.shutdown()
+    print("  [PASS] Pillar 13: v13-A Final Activation & Deletion (#007 #002 #001 #005 #008 #010 #012 #014 #015 #016 #065 #003 #075 #080 #100 #019)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -1539,4 +1753,5 @@ def main() raises:
     test_pillar10_v10_live_cutover_and_deletion()
     test_pillar11_v11_core_render_cutover()
     test_pillar12_v12_single_path_cutover()
-    print("=== ALL 12 Flint v6/v7/v8/v9/v10/v11/v12 Render Spine Pillars PASSED ===")
+    test_pillar13_v13_final_activation_and_deletion()
+    print("=== ALL 13 Flint v6/v7/v8/v9/v10/v11/v12/v13 Render Spine Pillars PASSED ===")

@@ -7,6 +7,7 @@ and SVGF/ReBLUR outputs without importing SVGF / SurfaceCache / PathTracer into 
 """
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    AAA_IMPOSTOR_VIS_ML_P1,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
@@ -569,6 +570,10 @@ def emit_visbuffer_shade_preamble(
     var vis_uv4 = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
     var vis0 = s.extract_u(vis_uv4, 0)
     var vis1 = s.extract_u(vis_uv4, 1)
+    # Flint v13 #015: Reserve `AAA_IMPOSTOR_VIS_ML_P1` (`0x3FFFFF`) so impostor pixels are never decoded
+    # as meshlet triangles in either split-class or monolithic VisBuffer shade passes.
+    var vis_ml_p1 = s.bit_and(vis0, s.uint(0x3FFFFF))
+    s.return_if(s.ieq(vis_ml_p1, s.uint(AAA_IMPOSTOR_VIS_ML_P1)))
     if not is_all:
         s.return_if(s.ieq(vis0, s.uint(0)))
         var mat_id_cls = s.shr(vis1, s.uint(16))
@@ -1298,8 +1303,8 @@ def emit_visbuffer_shade_lighting_and_output(
     var ny = s.load_f(ny_v)
     var nz = s.load_f(nz_v)
 
-    # Flint v12 (#080): Decode `MaterialAsset` SSBO `words[27]` (`aux_slot`, `weather_mask_slot`)
-    # for live weathering roughness/albedo modulation & cavity micro-occlusion!
+    # Flint v13 (#080): Decode `MaterialAsset` SSBO `words[27]` (`aux_slot`, `weather_mask_slot`)
+    # with aligned `weather_mask` channels: R = wear, G = dirt/rust, B = wet, A = moss!
     var aux_slot_ex = s.bit_and(pre.mat_w27, s.uint(0xFFFF))
     var weather_slot_ex = s.shr(pre.mat_w27, s.uint(16))
     var ex_uv = s.vec2(uv_u, uv_v)
@@ -1307,20 +1312,40 @@ def emit_visbuffer_shade_lighting_and_output(
     var ex_ddy = s.vec2(ddy_u, ddy_v)
     s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ult(weather_slot_ex, s.uint(UInt32(AAA_MAX_BINDLESS)))))
     var wm_s = s.sample_bindless_grad(bindless_arr, weather_slot_ex, ex_uv, ex_ddx, ex_ddy)
-    var wm_wet = s.nclamp(s.extract_f(wm_s, 0), s.float(0.0), s.float(1.0))
-    var wm_dust = s.nclamp(s.extract_f(wm_s, 1), s.float(0.0), s.float(1.0))
-    var wm_grunge = s.nclamp(s.extract_f(wm_s, 2), s.float(0.0), s.float(1.0))
+    var wm_wear = s.nclamp(s.extract_f(wm_s, 0), s.float(0.0), s.float(1.0))  # R = wear
+    var wm_dirt = s.nclamp(s.extract_f(wm_s, 1), s.float(0.0), s.float(1.0))  # G = dirt / rust
+    var wm_wet = s.nclamp(s.extract_f(wm_s, 2), s.float(0.0), s.float(1.0))   # B = wet
+    var wm_moss = s.nclamp(s.extract_f(wm_s, 3), s.float(0.0), s.float(1.0))  # A = moss
+    # R (wear): slight edge polish/desaturation toward exposed substrate `(0.58, 0.56, 0.54)`
+    var wear_w = s.fmul(wm_wear, s.float(0.32))
+    var om_wear = s.fsub(s.float(1.0), wear_w)
+    var ar_w0 = s.fma(s.float(0.58), wear_w, s.fmul(s.load_f(alb_r), om_wear))
+    var ag_w0 = s.fma(s.float(0.56), wear_w, s.fmul(s.load_f(alb_g), om_wear))
+    var ab_w0 = s.fma(s.float(0.54), wear_w, s.fmul(s.load_f(alb_b), om_wear))
+    # G (dirt/rust): earthy/oxide layer `(0.42, 0.27, 0.16)` + AO darkening
+    var dirt_w = s.fmul(wm_dirt, s.float(0.55))
+    var om_dirt = s.fsub(s.float(1.0), dirt_w)
+    var ar_w1 = s.fma(s.float(0.42), dirt_w, s.fmul(ar_w0, om_dirt))
+    var ag_w1 = s.fma(s.float(0.27), dirt_w, s.fmul(ag_w0, om_dirt))
+    var ab_w1 = s.fma(s.float(0.16), dirt_w, s.fmul(ab_w0, om_dirt))
+    # A (moss): organic matte moss layer `(0.14, 0.24, 0.08)`
+    var moss_w = s.fmul(wm_moss, s.float(0.60))
+    var om_moss = s.fsub(s.float(1.0), moss_w)
+    var ar_w2 = s.fma(s.float(0.14), moss_w, s.fmul(ar_w1, om_moss))
+    var ag_w2 = s.fma(s.float(0.24), moss_w, s.fmul(ag_w1, om_moss))
+    var ab_w2 = s.fma(s.float(0.08), moss_w, s.fmul(ab_w1, om_moss))
+    # B (wet): porous darkening up to 35% + glossy low-roughness water film
     var wm_dk = s.fma(wm_wet, s.float(-0.35), s.float(1.0))
-    var dust_w = s.fmul(wm_dust, s.float(0.45))
-    var om_dw = s.fsub(s.float(1.0), dust_w)
-    s.store(alb_r, s.fma(s.float(0.68), dust_w, s.fmul(s.load_f(alb_r), s.fmul(wm_dk, om_dw))))
-    s.store(alb_g, s.fma(s.float(0.66), dust_w, s.fmul(s.load_f(alb_g), s.fmul(wm_dk, om_dw))))
-    s.store(alb_b, s.fma(s.float(0.62), dust_w, s.fmul(s.load_f(alb_b), s.fmul(wm_dk, om_dw))))
+    s.store(alb_r, s.fmul(ar_w2, wm_dk))
+    s.store(alb_g, s.fmul(ag_w2, wm_dk))
+    s.store(alb_b, s.fmul(ab_w2, wm_dk))
     var r_wm0 = s.load_f(rough)
-    var r_wm1 = s.fma(s.fsub(s.float(0.08), r_wm0), s.fmul(wm_wet, s.float(0.85)), r_wm0)
-    var r_wm2 = s.nclamp(s.fma(s.fsub(s.float(0.88), r_wm1), s.fmul(wm_dust, s.float(0.65)), r_wm1), s.float(0.04), s.float(1.0))
-    s.store(rough, r_wm2)
-    s.store(mat_ao, s.fmul(s.load_f(mat_ao), s.fma(wm_grunge, s.float(-0.45), s.float(1.0))))
+    var r_wm1 = s.fma(s.fsub(s.float(0.28), r_wm0), s.fmul(wm_wear, s.float(0.35)), r_wm0)
+    var r_wm2 = s.fma(s.fsub(s.float(0.88), r_wm1), s.fmul(wm_dirt, s.float(0.65)), r_wm1)
+    var r_wm3 = s.fma(s.fsub(s.float(0.92), r_wm2), s.fmul(wm_moss, s.float(0.75)), r_wm2)
+    var r_wm4 = s.nclamp(s.fma(s.fsub(s.float(0.08), r_wm3), s.fmul(wm_wet, s.float(0.85)), r_wm3), s.float(0.04), s.float(1.0))
+    s.store(rough, r_wm4)
+    s.store(mat_ao, s.fmul(s.load_f(mat_ao), s.fma(s.nmax(wm_dirt, wm_moss), s.float(-0.35), s.float(1.0))))
     s.end_if()
     s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ult(aux_slot_ex, s.uint(UInt32(AAA_MAX_BINDLESS)))))
     var aux_s = s.sample_bindless_grad(bindless_arr, aux_slot_ex, ex_uv, ex_ddx, ex_ddy)
@@ -1938,3 +1963,83 @@ def emit_visbuffer_shade_lighting_and_output(
     s.store_float(b_hdr, s.iadd(out_pix_base, s.uint(7)), oct_n[1])
     if is_all:
         s.end_if()
+
+
+def aaa_visbuffer_tile_classify_shader() -> List[UInt32]:
+    """8x8 LDS-reduced VisBuffer Material-ID Tile Classifier (`BIND_AAA_POST_SCRATCH`, Flint v13 #015).
+    Identical ABI to `aaa_tile_classify_shader`, plus skips reserved impostor sentinel pixels
+    (`(vis0 & 0x3FFFFF) == AAA_IMPOSTOR_VIS_ML_P1`) so impostor-only tiles emit zero shade workgroups.
+    Push[0]=render_w, Push[1]=render_h, Push[2]=n_mats, Push[7]=tile_base, Push[8]=num_tiles.
+    """
+    var s = AaaSpirvModule(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=False,
+        enable_ray_query=False,
+    )
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
+
+    var px = s.invocation_axis(0)
+    var py = s.invocation_axis(1)
+    var lx = s.local_axis(0)
+    var ly = s.local_axis(1)
+    var lid = s.iadd(s.imul(ly, s.uint(8)), lx)
+    var wg_x = s.workgroup_axis(0)
+    var wg_y = s.workgroup_axis(1)
+
+    var w_u = s.push_word(0)
+    var h_u = s.push_word(1)
+    var n_mats = s.push_word(2)
+    var tile_base = s.push_word(7)
+    var num_tiles = s.push_word(8)
+
+    var my_mask = s.uvar(s.uint(0))
+    var in_bounds = s.logical_and(s.ult(px, w_u), s.ult(py, h_u))
+    s.begin_if(in_bounds)
+    var vis_uv4 = s.texel_fetch_u2d(vis_samp, s.uvec2(px, py), s.uint(0))
+    var vis0 = s.extract_u(vis_uv4, 0)
+    var vis1 = s.extract_u(vis_uv4, 1)
+    var vis_ml_p1 = s.bit_and(vis0, s.uint(0x3FFFFF))
+    var is_impostor = s.ieq(vis_ml_p1, s.uint(AAA_IMPOSTOR_VIS_ML_P1))
+    s.begin_if(s.logical_not(is_impostor))
+    var mat_id = s.shr(vis1, s.uint(16))
+    var cls_surf = emit_classify_material_spv(s, b_materials, mat_id, n_mats)
+    var cls = s.select_u(s.ieq(vis0, s.uint(0)), s.uint(UInt32(AAA_SHADE_CLASS_SKY)), cls_surf)
+    s.store(my_mask, s.shl(s.uint(1), cls))
+    s.end_if()
+    s.end_if()
+
+    var lds_mask = s.workgroup_array_u32(64)
+    s.store_workgroup_u32(lds_mask[0], lds_mask[1], lid, s.load_u(my_mask))
+    s.workgroup_barrier()
+
+    for stride in [32, 16, 8, 4, 2, 1]:
+        s.begin_if(s.ult(lid, s.uint(UInt32(stride))))
+        var a_m = s.load_workgroup_u32(lds_mask[0], lds_mask[1], lid)
+        var b_m = s.load_workgroup_u32(lds_mask[0], lds_mask[1], s.iadd(lid, s.uint(UInt32(stride))))
+        s.store_workgroup_u32(lds_mask[0], lds_mask[1], lid, s.bit_or(a_m, b_m))
+        s.end_if()
+        s.workgroup_barrier()
+
+    var tile_mask = s.load_workgroup_u32(lds_mask[0], lds_mask[1], s.uint(0))
+    var tile_coord = s.bit_or(s.bit_and(wg_x, s.uint(0xFFFF)), s.shl(s.bit_and(wg_y, s.uint(0xFFFF)), s.uint(16)))
+    s.begin_if(s.ult(lid, s.uint(UInt32(AAA_SHADE_CLASS_COUNT))))
+    s.begin_if(s.logical_and(s.ieq(wg_x, s.uint(0)), s.ieq(wg_y, s.uint(0))))
+    var cmd_base = s.iadd(tile_base, s.imul(lid, s.uint(4)))
+    s.store_word(b_post, s.iadd(cmd_base, s.uint(1)), s.uint(1))
+    s.store_word(b_post, s.iadd(cmd_base, s.uint(2)), s.uint(1))
+    s.end_if()
+    s.begin_if(s.ine(s.bit_and(s.shr(tile_mask, lid), s.uint(1)), s.uint(0)))
+    var slot_idx = s.atomic_add_word(b_post, s.iadd(tile_base, s.imul(lid, s.uint(4))), s.uint(1))
+    var list_idx = s.iadd(
+        s.iadd(tile_base, s.uint(UInt32(AAA_SHADE_CLASS_COUNT * 4))),
+        s.iadd(s.imul(lid, num_tiles), slot_idx),
+    )
+    s.store_word(b_post, list_idx, tile_coord)
+    s.end_if()
+    s.end_if()
+    return s.finish()

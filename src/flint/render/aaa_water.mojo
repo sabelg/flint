@@ -16,11 +16,11 @@ from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_sky_atmosphere import (
     AAA_GLOBALS_CLOUD_SHADOW_META_WORD,
     emit_eval_hdri_or_env_sky_spv,
-    emit_eval_sky_and_clouds_for_ray_spv,
     emit_oct_decode_normal_spv,
     emit_oct_encode_normal_spv,
     emit_sample_cloud_shadow_spv,
 )
+from flint.render.sota_atmo_clouds import emit_sota_sky_and_clouds_for_ray_spv
 from flint.render.aaa_visbuffer import (
     emit_camera_ray, emit_projection_scale,
     AAA_MAX_BINDLESS,
@@ -673,9 +673,10 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
         s.store(refl_g, rt_w[1])
         s.store(refl_b, rt_w[2])
         s.begin_if(s.ieq(rt_w[3], s.uint(0)))
-        var sky_w = emit_eval_sky_and_clouds_for_ray_spv(
+        var sky_w = emit_sota_sky_and_clouds_for_ray_spv(
             s,
             b_globals,
+            b_hist,
             env_cube,
             bindless_arr,
             wx, water_y, wz,
@@ -690,9 +691,10 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
         s.store(refl_b, sky_w[2])
         s.end_if()
         s.begin_else()
-        var sky_w_fb = emit_eval_sky_and_clouds_for_ray_spv(
+        var sky_w_fb = emit_sota_sky_and_clouds_for_ray_spv(
             s,
             b_globals,
+            b_hist,
             env_cube,
             bindless_arr,
             wx, water_y, wz,
@@ -707,9 +709,10 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
         s.store(refl_b, sky_w_fb[2])
         s.end_if()
     else:
-        var sky_w_nr = emit_eval_sky_and_clouds_for_ray_spv(
+        var sky_w_nr = emit_sota_sky_and_clouds_for_ray_spv(
             s,
             b_globals,
+            b_hist,
             env_cube,
             bindless_arr,
             wx, water_y, wz,

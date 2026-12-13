@@ -952,15 +952,19 @@ def register_render_codecs(mut reg: ComponentRegistry):
 # Systems
 # ---------------------------------------------------------------------------
 
+def _interpolated_gt_direct(world: World, entity: Entity, curr: GlobalTransform, alpha: Float32) -> GlobalTransform:
+    if alpha < Float32(0.9999):
+        var prev_opt = world.get_ptr[PrevGlobalTransform](entity)
+        if prev_opt:
+            return interpolate_global_transform(prev_opt.value()[unsafe_offset=0].value, curr, alpha)
+    return curr.copy()
+
+
 def _interpolated_gt(world: World, entity: Entity, alpha: Float32) -> GlobalTransform:
     var gt_opt = world.get_ptr[GlobalTransform](entity)
     if not gt_opt:
         return GlobalTransform()
-    ref curr = gt_opt.value()[unsafe_offset=0]
-    var prev_opt = world.get_ptr[PrevGlobalTransform](entity)
-    if prev_opt:
-        return interpolate_global_transform(prev_opt.value()[unsafe_offset=0].value, curr, alpha)
-    return curr.copy()
+    return _interpolated_gt_direct(world, entity, gt_opt.value()[unsafe_offset=0], alpha)
 
 
 def _ov_equals(a: MaterialOverrideComponent, b: MaterialOverrideComponent) -> Bool:
@@ -2027,30 +2031,28 @@ def extract_scene_meshes(
         if mc and previous and mc.value()[].mesh_id == previous.value().mesh_entry.mesh_id:
             mc.value()[].mesh_id = -1
         release_scene_skin(state, renderer, key)
-    # 1.5 Sync Skinned Meshes (SkeletonComponent -> per-entity DualQuat bone palette)
+    # 1.5 Sync Skinned Meshes (SkeletonComponent -> per-entity DualQuat bone palette, zero-alloc `for_each1`)
+    var world_addr = Int(Pointer(to=world))
     if world.component_id[SkeletonComponent]() >= 0:
         var anim_cache_opt = resources.get_ptr[AnimAssetCache]()
         if anim_cache_opt:
-            ref anim_cache = anim_cache_opt.value()[unsafe_offset=0]
-            var sk_mask = world.bit_for[SkeletonComponent]()
-            var sk_entities = world.query_entities(sk_mask)
-            for si in range(len(sk_entities)):
-                var se = sk_entities[si]
-                var sk_opt = world.get_ptr[SkeletonComponent](se)
-                if not sk_opt:
-                    continue
-                ref sk = sk_opt.value()[unsafe_offset=0]
+            var anim_cache_addr = Int(anim_cache_opt.value())
+
+            def _visit_skel(se: Entity, sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin]) capturing:
+                ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+                ref anim_cache = Pointer[AnimAssetCache, MutAnyOrigin](unsafe_from_address=anim_cache_addr)[unsafe_offset=0]
+                ref sk = sk_ptr[unsafe_offset=0]
                 var skey = se.to_bits()
                 var m_idx = anim_cache.find_model(sk.model_id)
                 if sk.model_id == 0 or m_idx < 0:
-                    continue
+                    return
                 ref model = anim_cache.models[m_idx]
                 if len(model.skins) == 0 or len(model.meshes) == 0:
-                    continue
+                    return
                 var invalid = state.skinned_invalidated.get(skey)
                 var needs_reload = Bool(invalid) and invalid.value()
                 var old_id = state.skinned_model_ids.get(skey)
-                var mc = world.get_ptr_mut[MeshRendererComponent](se)
+                var mc = w_ref.get_ptr_mut[MeshRendererComponent](se)
                 if (not old_id or old_id.value() != sk.model_id or needs_reload
                     or skey not in state.skinned_parts):
                     release_scene_skin(state, renderer, skey)
@@ -2059,7 +2061,7 @@ def extract_scene_meshes(
                     if not _fits_skin_parts(renderer, model, sources):
                         if mc:
                             mc.value()[].mesh_id = -1
-                        continue
+                        return
                     for source in sources:
                         var mi = source[0]
                         var skin = source[1]
@@ -2085,12 +2087,12 @@ def extract_scene_meshes(
                     state.skinned_invalidated[skey] = False
                 var bound_parts = state.skinned_parts.get(skey)
                 if not bound_parts:
-                    continue
+                    return
                 ref parts = bound_parts.value()
                 if len(parts) == 0:
                     if mc:
                         mc.value()[].mesh_id = -1
-                    continue
+                    return
                 if mc:
                     mc.value()[].mesh_id = parts[0].entry.mesh_entry.mesh_id
                 var preview_skel = state.preview_skeletons.get(skey)
@@ -2105,18 +2107,21 @@ def extract_scene_meshes(
                 else:
                     _sync_skin_parts(parts, model, sk.skeleton, skey, state, renderer)
 
-    # 2. Extract MeshRendererComponents (+ isolated per-entity MaterialOverrideComponent slots)
+            _ = world.for_each1[SkeletonComponent, _visit_skel](read_only=True)
+            _ = anim_cache_addr
+
+    # 2. Extract MeshRendererComponents (+ isolated per-entity MaterialOverrideComponent slots, zero-alloc `for_each2`)
     var frame_tag = state.rendered_frames + 1
-    var mesh_mask = world.bit_for[MeshRendererComponent]().union(world.bit_for[GlobalTransform]())
-    var mesh_entities = world.query_entities(mesh_mask)
-    for i in range(len(mesh_entities)):
-        var e = mesh_entities[i]
-        var mc_opt = world.get_ptr[MeshRendererComponent](e)
-        if not mc_opt or not mc_opt.value()[unsafe_offset=0].visible:
-            continue
-        ref mc = mc_opt.value()[unsafe_offset=0]
-        if mc.mesh_id < 0:
-            continue
+
+    def _visit_mesh(
+        e: Entity,
+        mc_ptr: Pointer[MeshRendererComponent, MutAnyOrigin],
+        gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+    ) capturing:
+        ref mc = mc_ptr[unsafe_offset=0]
+        if not mc.visible or mc.mesh_id < 0:
+            return
+        ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
         var key = e.to_bits()
         var eff_mat = mc.material_id
         var override_all_parts = not mc.material_ref.is_empty() or mc.mesh_ref.is_empty()
@@ -2125,7 +2130,7 @@ def extract_scene_meshes(
             override_all_parts = True
             eff_mat = studio_mat_opt.value()
         else:
-            var ov_opt = world.get_ptr[MaterialOverrideComponent](e)
+            var ov_opt = w_ref.get_ptr[MaterialOverrideComponent](e)
             if ov_opt and ov_opt.value()[unsafe_offset=0].enabled:
                 override_all_parts = True
                 ref ov = ov_opt.value()[unsafe_offset=0]
@@ -2170,7 +2175,7 @@ def extract_scene_meshes(
                         )
                         eff_mat = slot_id
 
-        var gt = _interpolated_gt(world, e, alpha)
+        var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
         var prev_wm_opt = state.preview_world_transforms.get(key)
         var world_mat = prev_wm_opt.value().copy() if prev_wm_opt else gt.matrix.copy()
         var sm_opt = state.entity_smear_scales.get(key)
@@ -2186,7 +2191,7 @@ def extract_scene_meshes(
                 state.instance_batches[key].extract(render_world, key, world_mat, mc.mesh_id, eff_mat, mc.cast_shadows)
             except:
                 pass
-            continue
+            return
         state.extractor.extract_entity(
             render_world,
             key,
@@ -2208,6 +2213,8 @@ def extract_scene_meshes(
                 if not override_all_parts:
                     packet.material_id = entry.material_id
                 render_world.instances.append(packet^)
+
+    _ = world.for_each2[MeshRendererComponent, GlobalTransform, _visit_mesh](read_only=True)
 
     var stale_ov_keys = List[UInt64]()
     for item in state.override_slots.items():
@@ -2255,20 +2262,26 @@ def _sys_render_extract_and_draw(
     if state.terrain_clipmap.active:
         render_world.terrain_clipmap = state.terrain_clipmap.copy()
 
-    # 1. Extract active CameraComponent (unless Edit-mode camera override is active)
+    # 1. Extract active CameraComponent (unless Edit-mode camera override is active; zero-alloc `for_each2`)
+    var sys_world_addr = Int(world_ptr)
     if state.editor_camera_override:
         if state.has_editor_camera:
             render_world.camera = state.editor_camera
     else:
-        var cam_mask = world.bit_for[CameraComponent]().union(world.bit_for[GlobalTransform]())
-        var cam_entities = world.query_entities(cam_mask)
-        for i in range(len(cam_entities)):
-            var e = cam_entities[i]
-            var cam_opt = world.get_ptr[CameraComponent](e)
-            if not cam_opt or not cam_opt.value()[unsafe_offset=0].active:
-                continue
-            ref cam = cam_opt.value()[unsafe_offset=0]
-            var gt = _interpolated_gt(world, e, alpha)
+        var cam_found = False
+
+        def _visit_cam(
+            e: Entity,
+            cam_ptr: Pointer[CameraComponent, MutAnyOrigin],
+            gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+        ) capturing:
+            if cam_found:
+                return
+            ref cam = cam_ptr[unsafe_offset=0]
+            if not cam.active:
+                return
+            ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=sys_world_addr)[unsafe_offset=0]
+            var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
             var eye = gt.translation
             var off = cam.look_target_offset
             if off.length_squared() <= Float32(1.0e-8):
@@ -2278,20 +2291,23 @@ def _sys_render_extract_and_draw(
             render_world.camera = RenderCameraPacket(
                 eye, target, up, cam.fov_y_deg, cam.near_z, cam.far_z, cam.exposure
             )
-            break
+            cam_found = True
+
+        _ = world.for_each2[CameraComponent, GlobalTransform, _visit_cam](read_only=True)
 
     extract_scene_meshes(world, resources, render_world, renderer, state, alpha)
 
-    # 3. Extract VatCrowdComponents
-    var vat_mask = world.bit_for[VatCrowdComponent]().union(world.bit_for[GlobalTransform]())
-    var vat_entities = world.query_entities(vat_mask)
-    for i in range(len(vat_entities)):
-        var e = vat_entities[i]
-        var vc_opt = world.get_ptr[VatCrowdComponent](e)
-        if not vc_opt or not vc_opt.value()[unsafe_offset=0].visible:
-            continue
-        ref vc = vc_opt.value()[unsafe_offset=0]
-        var gt = _interpolated_gt(world, e, alpha)
+    # 3. Extract VatCrowdComponents (zero-alloc `for_each2`)
+    def _visit_vat(
+        e: Entity,
+        vc_ptr: Pointer[VatCrowdComponent, MutAnyOrigin],
+        gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+    ) capturing:
+        ref vc = vc_ptr[unsafe_offset=0]
+        if not vc.visible:
+            return
+        ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=sys_world_addr)[unsafe_offset=0]
+        var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
         state.extractor.extract_vat_crowd_entity(
             render_world,
             e.to_bits(),
@@ -2302,30 +2318,34 @@ def _sys_render_extract_and_draw(
             vc.material_id,
         )
 
-    # 3b. Extract GaussianSplatComponents
-    var gs_mask = world.bit_for[GaussianSplatComponent]().union(world.bit_for[GlobalTransform]())
-    var gs_entities = world.query_entities(gs_mask)
-    for i in range(len(gs_entities)):
-        var e = gs_entities[i]
-        var gs_opt = world.get_ptr[GaussianSplatComponent](e)
-        if not gs_opt or not gs_opt.value()[unsafe_offset=0].visible:
-            continue
-        ref gs = gs_opt.value()[unsafe_offset=0]
-        if gs.cloud_id < 0:
-            continue
-        var gt = _interpolated_gt(world, e, alpha)
+    _ = world.for_each2[VatCrowdComponent, GlobalTransform, _visit_vat](read_only=True)
+
+    # 3b. Extract GaussianSplatComponents (zero-alloc `for_each2`)
+    def _visit_gs(
+        e: Entity,
+        gs_ptr: Pointer[GaussianSplatComponent, MutAnyOrigin],
+        gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+    ) capturing:
+        ref gs = gs_ptr[unsafe_offset=0]
+        if not gs.visible or gs.cloud_id < 0:
+            return
+        ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=sys_world_addr)[unsafe_offset=0]
+        var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
         render_world.splat_clouds_3d.append(
             GaussianSplatPacket(e.to_bits(), gs.cloud_id, gt.matrix.copy(), gs.max_sh_degree)
         )
 
-    # 4. Extract PointLightComponents, SpotLightComponents & EnvironmentComponent
-    var env_mask = world.bit_for[EnvironmentComponent]()
-    var env_entities = world.query_entities(env_mask)
-    for i in range(len(env_entities)):
-        var ec_opt = world.get_ptr[EnvironmentComponent](env_entities[i])
-        if not ec_opt or not ec_opt.value()[unsafe_offset=0].enabled:
-            continue
-        ref ec = ec_opt.value()[unsafe_offset=0]
+    _ = world.for_each2[GaussianSplatComponent, GlobalTransform, _visit_gs](read_only=True)
+
+    # 4. Extract PointLightComponents, SpotLightComponents & EnvironmentComponent (zero-alloc `for_each1/2`)
+    var env_found = False
+
+    def _visit_env(_e: Entity, ec_ptr: Pointer[EnvironmentComponent, MutAnyOrigin]) capturing:
+        if env_found:
+            return
+        ref ec = ec_ptr[unsafe_offset=0]
+        if not ec.enabled:
+            return
         if ec.sun_dir.length_squared() > Float32(1.0e-8):
             render_world.sun_dir = ec.sun_dir.normalized()
         render_world.sun_radiance = Vec3(
@@ -2337,30 +2357,36 @@ def _sys_render_extract_and_draw(
             render_world.ibl_intensity = max(Float32(0.0), ec.ibl_intensity)
         if isfinite(ec.exposure):
             render_world.camera.exposure = max(Float32(0.01), ec.exposure)
-        break
+        env_found = True
 
-    var lgt_mask = world.bit_for[PointLightComponent]().union(world.bit_for[GlobalTransform]())
-    var lgt_entities = world.query_entities(lgt_mask)
-    for i in range(len(lgt_entities)):
-        var e = lgt_entities[i]
-        var lc_opt = world.get_ptr[PointLightComponent](e)
-        if not lc_opt or not lc_opt.value()[unsafe_offset=0].enabled:
-            continue
-        ref lc = lc_opt.value()[unsafe_offset=0]
-        var gt = _interpolated_gt(world, e, alpha)
+    _ = world.for_each1[EnvironmentComponent, _visit_env](read_only=True)
+
+    def _visit_point_light(
+        e: Entity,
+        lc_ptr: Pointer[PointLightComponent, MutAnyOrigin],
+        gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+    ) capturing:
+        ref lc = lc_ptr[unsafe_offset=0]
+        if not lc.enabled:
+            return
+        ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=sys_world_addr)[unsafe_offset=0]
+        var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
         render_world.cluster_lights.append(
             AaaClusterLight.point(gt.translation, lc.radiance, lc.radius)
         )
 
-    var spot_mask = world.bit_for[SpotLightComponent]().union(world.bit_for[GlobalTransform]())
-    var spot_entities = world.query_entities(spot_mask)
-    for i in range(len(spot_entities)):
-        var e = spot_entities[i]
-        var sc_opt = world.get_ptr[SpotLightComponent](e)
-        if not sc_opt or not sc_opt.value()[unsafe_offset=0].enabled:
-            continue
-        ref sc = sc_opt.value()[unsafe_offset=0]
-        var gt = _interpolated_gt(world, e, alpha)
+    _ = world.for_each2[PointLightComponent, GlobalTransform, _visit_point_light](read_only=True)
+
+    def _visit_spot_light(
+        e: Entity,
+        sc_ptr: Pointer[SpotLightComponent, MutAnyOrigin],
+        gt_ptr: Pointer[GlobalTransform, MutAnyOrigin],
+    ) capturing:
+        ref sc = sc_ptr[unsafe_offset=0]
+        if not sc.enabled:
+            return
+        ref w_ref = Pointer[World, MutAnyOrigin](unsafe_from_address=sys_world_addr)[unsafe_offset=0]
+        var gt = _interpolated_gt_direct(w_ref, e, gt_ptr[unsafe_offset=0], alpha)
         var local_dir = (
             sc.direction if sc.direction.length_squared() > Float32(1.0e-8) else Vec3(0.0, 0.0, -1.0)
         )
@@ -2375,6 +2401,8 @@ def _sys_render_extract_and_draw(
                 sc.outer_deg,
             )
         )
+
+    _ = world.for_each2[SpotLightComponent, GlobalTransform, _visit_spot_light](read_only=True)
 
     for li in range(len(state.extra_lights)):
         render_world.cluster_lights.append(state.extra_lights[li].copy())

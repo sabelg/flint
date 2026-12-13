@@ -98,6 +98,7 @@ def build_v6_ssa_aaa_render_graph(
     enable_display_tonemap_ui: Bool = False,
     preserve_vis_depth_for_picking: Bool = True,
     enable_pathtrace: Bool = False,
+    tsr4_parity: Int = 0,
 ) -> AaaRenderGraphIds:
     """Builds the live Flint v12 SSA-versioned DAG with explicit `ResourceVersion` edges,
     dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM/Atmosphere/Cloud split,
@@ -416,24 +417,27 @@ def build_v6_ssa_aaa_render_graph(
         _ = rg.add_pass_ssa("3DGS", pgs, RG_QUEUE_GRAPHICS)
 
     # TSR v4 writes real transient `Tsr4CurTransientImg` & `Tsr4MetaTransientImg` + graph-tracked `tsr4_hist/lock` ping-pong images
+    var tsr_par = tsr4_parity & 1
+    var r_tsr_h_in = r_tsr4_hist_a if tsr_par == 0 else r_tsr4_hist_b
+    var r_tsr_h_out = r_tsr4_hist_b if tsr_par == 0 else r_tsr4_hist_a
+    var r_tsr_l_in = r_tsr4_lock_a if tsr_par == 0 else r_tsr4_lock_b
+    var r_tsr_l_out = r_tsr4_lock_b if tsr_par == 0 else r_tsr4_lock_a
     var w_tsr_cur = rg.ssa_write(r_tsr4_cur, RG_USAGE_COMPUTE_WRITE)
     var w_tsr_meta = rg.ssa_write(r_tsr4_meta, RG_USAGE_COMPUTE_WRITE)
-    var w_tsr_ha = rg.ssa_write(r_tsr4_hist_a, RG_USAGE_COMPUTE_WRITE)
-    var w_tsr_hb = rg.ssa_write(r_tsr4_hist_b, RG_USAGE_COMPUTE_WRITE)
-    var w_tsr_la = rg.ssa_write(r_tsr4_lock_a, RG_USAGE_COMPUTE_WRITE)
-    var w_tsr_lb = rg.ssa_write(r_tsr4_lock_b, RG_USAGE_COMPUTE_WRITE)
+    var w_tsr_h_out = rg.ssa_write(r_tsr_h_out, RG_USAGE_COMPUTE_WRITE)
+    var w_tsr_l_out = rg.ssa_write(r_tsr_l_out, RG_USAGE_COMPUTE_WRITE)
     var w_tsr = rg.ssa_write(r_tsr, RG_USAGE_COMPUTE_WRITE)
     var p6 = List[RgResourceAccess]()
     if preserve_vis_depth_for_picking:
         p6.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
     p6.append(rg.ssa_read(rg.ssa_current_version(r_hdr), RG_USAGE_COMPUTE_READ))
     p6.append(rg.ssa_read(w_oit[1], RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(rg.ssa_current_version(r_tsr_h_in), RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(rg.ssa_current_version(r_tsr_l_in), RG_USAGE_COMPUTE_READ))
     p6.append(w_tsr_cur[0].copy())
     p6.append(w_tsr_meta[0].copy())
-    p6.append(w_tsr_ha[0].copy())
-    p6.append(w_tsr_hb[0].copy())
-    p6.append(w_tsr_la[0].copy())
-    p6.append(w_tsr_lb[0].copy())
+    p6.append(w_tsr_h_out[0].copy())
+    p6.append(w_tsr_l_out[0].copy())
     p6.append(w_tsr[0].copy())
     _ = rg.add_pass_ssa("FlintTsrV4ResolveAndHdr", p6, RG_QUEUE_GRAPHICS)
 

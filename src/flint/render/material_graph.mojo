@@ -69,10 +69,10 @@ from flint.render.aaa_visbuffer import (
 # 1. `MaterialAsset` Constants, Domains & Flags (Unified 24-Word GPU SSBO + 32-Word Archive)
 # ============================================================================
 
-comptime MATERIAL_ASSET_WORDS: Int = AAA_MATERIAL_WORDS  # 24 words (96 bytes) — unified with `FlintAaaVulkanRenderer` Binding 4!
+comptime MATERIAL_ASSET_WORDS: Int = AAA_MATERIAL_WORDS  # 28 words (112 bytes) — unified with `FlintAaaVulkanRenderer` Binding 4!
 comptime MATERIAL_ASSET_BYTES: Int = AAA_MATERIAL_WORDS * 4
-comptime MATERIAL_ARCHIVE_WORDS: Int = 32
-comptime MATERIAL_ARCHIVE_BYTES: Int = 128
+comptime MATERIAL_ARCHIVE_WORDS: Int = 34
+comptime MATERIAL_ARCHIVE_BYTES: Int = 136
 comptime BINDLESS_SLOT_NONE: UInt16 = 0xFFFF
 comptime BINDLESS_SLOT_MAX: UInt16 = 65534  # 0xFFFE
 
@@ -431,13 +431,16 @@ struct MaterialAsset(Copyable, Movable):
         out.append(_pack_u16_pair(self.detail_normal_slot, self.subsurface_slot))  # [29]
         out.append(_pack_u16_pair(self.vat_pos_slot, self.vat_nrm_slot))           # [30]
         out.append(_pack_u16_pair(f32_to_f16_bits(self.uv_scale_x), f32_to_f16_bits(self.uv_scale_y)))  # [31]
+        out.append(_pack_u16_pair(self.height_slot, self.bent_normal_slot))        # [32] Flint v13 #080
+        out.append(_pack_u16_pair(self.aux_slot, self.weather_mask_slot))          # [33] Flint v13 #080
         return out^
 
     @staticmethod
     def unpack_archive_words(words: List[UInt32], offset: Int = 0) -> MaterialAsset:
-        """Losslessly reconstructs a `MaterialAsset` (including 16-bit bindless slots `0..65,534`) from 32 archive words."""
+        """Losslessly reconstructs a `MaterialAsset` (including 16-bit bindless slots `0..65,534`) from 34 archive words
+        (backward-compatible with legacy 32-word `.flpk` records)."""
         var m = MaterialAsset()
-        if offset < 0 or offset + MATERIAL_ARCHIVE_WORDS > len(words):
+        if offset < 0 or offset + 32 > len(words):
             return m^
         m.base_color = Vec3(
             bitcast[DType.float32](words[offset + 0]),
@@ -491,6 +494,13 @@ struct MaterialAsset(Copyable, Movable):
         var uvs = _unpack_u16_pair(words[offset + 31])
         m.uv_scale_x = f16_bits_to_f32(uvs[0])
         m.uv_scale_y = f16_bits_to_f32(uvs[1])
+        if offset + MATERIAL_ARCHIVE_WORDS <= len(words):
+            var p4 = _unpack_u16_pair(words[offset + 32])
+            m.height_slot = p4[0]
+            m.bent_normal_slot = p4[1]
+            var p5 = _unpack_u16_pair(words[offset + 33])
+            m.aux_slot = p5[0]
+            m.weather_mask_slot = p5[1]
         return m^
 
     def to_aaa_material(self) -> AaaMaterial:

@@ -178,13 +178,22 @@ def surfel_2dgs_num_radix_blocks(max_surfels: Int) -> Int:
     return max(1, (max(1, max_surfels) + SURFEL_RADIX_BLOCK - 1) // SURFEL_RADIX_BLOCK)
 
 
+def surfel_2dgs_blelloch_sums_words(n_blk: Int) -> Int:
+    """Scratch words needed for hierarchical multi-level Blelloch exclusive scan over `n_blk * 16` buckets."""
+    var h_n = max(1, n_blk) * SURFEL_RADIX_BUCKETS
+    var l1 = max(1, (h_n + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+    var l2 = max(1, (l1 + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+    return l1 + l2 + 32
+
+
 def surfel_2dgs_history_words(max_surfels: Int, max_tiles: Int = SURFEL_TILE_MAX_TILES) -> Int:
-    """Total `UInt32`/`Float32` words needed in `BIND_AAA_HISTORY` for 2DGS buffers + tile-binned radix sort scratch."""
+    """Total `UInt32`/`Float32` words needed in `BIND_AAA_HISTORY` for 2DGS buffers + Blelloch tile-binned radix sort scratch."""
     var cap = max(64, max_surfels)
     var key_cap = cap * SURFEL_TILE_MAX_KEYS_MULT
     var n_blk = surfel_2dgs_num_radix_blocks(key_cap)
-    # surfels (cap*16) + keys_a/vals_a/keys_b/vals_b (key_cap*4) + meta (64) + block_hist/off (n_blk*32) + tile_ranges (max_tiles*2)
-    return cap * SURFEL_GPU_WORDS + key_cap * 4 + SURFEL_META_WORDS + n_blk * SURFEL_RADIX_BUCKETS * 2 + max(1, max_tiles) * 2
+    var b_sums = surfel_2dgs_blelloch_sums_words(n_blk)
+    # surfels (cap*16) + keys_a/vals_a/keys_b/vals_b (key_cap*4) + meta (64) + block_hist/off (n_blk*32) + blelloch_sums + tile_ranges (max_tiles*2)
+    return cap * SURFEL_GPU_WORDS + key_cap * 4 + SURFEL_META_WORDS + n_blk * SURFEL_RADIX_BUCKETS * 2 + b_sums + max(1, max_tiles) * 2
 
 
 def pack_surfels_flat(surfels: List[SurfelGpu]) -> List[Float32]:
@@ -493,6 +502,18 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
     var tkey = ((tid & UInt32(0xFFFF)) << UInt32(16)) | d16_u
     b_hist.store_u32(keys_a_off + t_slot, tkey)
     b_hist.store_u32(vals_a_off + t_slot, gid)
+    dsl.if_then((t_slot & UInt32(SURFEL_RADIX_BLOCK - 1)).eq(UInt32(0)))
+    _ = b_hist.atomic_add(meta_off + UInt32(1), dsl.u32(1))
+    dsl.end_if()
+    dsl.if_then((t_slot & UInt32(TILE_SORT_BLOCK_SIZE - 1)).eq(UInt32(0)))
+    _ = b_hist.atomic_add(meta_off + UInt32(4), dsl.u32(1))
+    dsl.end_if()
+    dsl.if_then(t_slot.eq(UInt32(0)))
+    b_hist.store_u32(meta_off + UInt32(2), dsl.u32(1))
+    b_hist.store_u32(meta_off + UInt32(3), dsl.u32(1))
+    b_hist.store_u32(meta_off + UInt32(5), dsl.u32(1))
+    b_hist.store_u32(meta_off + UInt32(6), dsl.u32(1))
+    dsl.end_if()
     dsl.end_if()
     tx_v.set(tx_c + UInt32(1))
     dsl.end_loop()
@@ -502,6 +523,13 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
     var slot = b_hist.atomic_add(meta_off, dsl.u32(1))
     b_hist.store_u32(keys_a_off + slot, d16_u)
     b_hist.store_u32(vals_a_off + slot, gid)
+    dsl.if_then((slot & UInt32(SURFEL_RADIX_BLOCK - 1)).eq(UInt32(0)))
+    _ = b_hist.atomic_add(meta_off + UInt32(1), dsl.u32(1))
+    dsl.end_if()
+    dsl.if_then(slot.eq(UInt32(0)))
+    b_hist.store_u32(meta_off + UInt32(2), dsl.u32(1))
+    b_hist.store_u32(meta_off + UInt32(3), dsl.u32(1))
+    dsl.end_if()
     dsl.end_if()
     dsl.end_if()
 
@@ -546,11 +574,13 @@ def surfel_2dgs_tile_ranges_shader() -> List[UInt32]:
 
 
 def surfel_2dgs_radix_hist_shader() -> List[UInt32]:
-    """GPU Compute Shader (`group=64x1`, hardware subgroups): Pass 1 of stable 2-level 4-bit radix sort.
+    """GPU Compute Shader (`group=64x1`, hardware subgroups): Pass 1 of Blelloch-scanned 4-bit radix sort.
 
     Uses `subgroup_add_u32` + `subgroup_elect` to accumulate per-workgroup 16-bucket digit counts
-    into `block_hist[wg_id * 16 + digit]` in `BIND_AAA_HISTORY`.
-    Push[0]=keys_in_off, Push[1]=meta_off, Push[2]=block_hist_off, Push[3]=bit_shift (0,4,8,12).
+    in digit-major layout `block_hist[digit * num_blocks + wg_id]` in `BIND_AAA_HISTORY` so a multi-block
+    `blelloch_block_scan_shader` + `blelloch_block_add_shader` computes all global offsets in parallel!
+    Push[0]=keys_in_off, Push[1]=meta_off, Push[2]=block_hist_off, Push[3]=bit_shift (0..28),
+    Push[4]=max_keys, Push[5]=num_blocks.
     """
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
@@ -565,6 +595,8 @@ def surfel_2dgs_radix_hist_shader() -> List[UInt32]:
     var block_hist_off = dsl.push_u32(2)
     var bit_shift = dsl.push_u32(3)
     var max_keys_h = dsl.push_u32(4)
+    var num_blocks_raw = dsl.push_u32(5)
+    var num_blocks = select_u(num_blocks_raw.ne(UInt32(0)), num_blocks_raw, dsl.u32(1))
 
     var m = dsl.raw_module()
     var gid = dsl.global_id_x()
@@ -593,95 +625,21 @@ def surfel_2dgs_radix_hist_shader() -> List[UInt32]:
         dsl.end_if()
 
     dsl.workgroup_barrier()
-    dsl.if_then(lid.lt(UInt32(SURFEL_RADIX_BUCKETS)))
-    var dst_idx = block_hist_off + wgid * UInt32(SURFEL_RADIX_BUCKETS) + lid
+    dsl.if_then(lid.lt(UInt32(SURFEL_RADIX_BUCKETS)) & wgid.lt(num_blocks))
+    var dst_idx = block_hist_off + lid * num_blocks + wgid
     b_hist.store_u32(dst_idx, sh_hist.load(lid))
     dsl.end_if()
 
     return dsl.finish()
 
 
-def surfel_2dgs_radix_scan_shader() -> List[UInt32]:
-    """GPU Compute Shader (`group=16x1`, 1 thread per radix digit): Pass 2 of stable 4-bit radix sort.
-
-    Computes bucket-major exclusive prefix sums across all workgroups into `block_off[wg * 16 + digit]`.
-    Push[0]=meta_off, Push[1]=block_hist_off, Push[2]=block_off_base, Push[3]=max_blocks.
-    """
-    var dsl = ShaderDsl(
-        MODEL_GL_COMPUTE,
-        group_width=SURFEL_RADIX_BUCKETS,
-        group_height=1,
-        push_words=AAA_PUSH_WORDS,
-        enable_subgroups=True,
-    )
-    var b_hist = dsl.buffer(BIND_AAA_HISTORY)
-    var meta_off = dsl.push_u32(0)
-    var block_hist_off = dsl.push_u32(1)
-    var block_off_base = dsl.push_u32(2)
-    var max_blocks = dsl.push_u32(3)
-
-    var m = dsl.raw_module()
-    var d = GpuU32(dsl.mod_addr, m[].local_axis(0))
-    dsl.return_if(d.ge(UInt32(SURFEL_RADIX_BUCKETS)))
-
-    var vis_n = b_hist.load_u32(meta_off)
-    var raw_blocks = (vis_n + UInt32(SURFEL_RADIX_BLOCK - 1)) // UInt32(SURFEL_RADIX_BLOCK)
-    var n_blocks = select_u(raw_blocks.lt(max_blocks), raw_blocks, max_blocks)
-
-    var sh_totals = dsl.shared_array_u32[SURFEL_RADIX_BUCKETS]()
-    var sh_prefix = dsl.shared_array_u32[SURFEL_RADIX_BUCKETS]()
-
-    # Step 1: Each digit thread sums its bucket across workgroups and stores per-block local prefix
-    var running = dsl.var_u32(dsl.u32(0))
-    var wg = dsl.var_u32(dsl.u32(0))
-    dsl.begin_loop()
-    var wcur = wg.get()
-    dsl.break_if(wcur.ge(n_blocks))
-    var idx = wcur * UInt32(SURFEL_RADIX_BUCKETS) + d
-    var cnt = b_hist.load_u32(block_hist_off + idx)
-    var rcur = running.get()
-    b_hist.store_u32(block_off_base + idx, rcur)
-    running.set(rcur + cnt)
-    wg.set(wcur + UInt32(1))
-    dsl.end_loop()
-
-    sh_totals.store(d, running.get())
-    dsl.workgroup_barrier()
-
-    # Step 2: Exclusive prefix sum across the 16 digit totals
-    var base_acc = dsl.var_u32(dsl.u32(0))
-    var j = dsl.var_u32(dsl.u32(0))
-    dsl.begin_loop()
-    var jcur = j.get()
-    dsl.break_if(jcur.ge(d))
-    base_acc.set(base_acc.get() + sh_totals.load(jcur))
-    j.set(jcur + UInt32(1))
-    dsl.end_loop()
-    sh_prefix.store(d, base_acc.get())
-    dsl.workgroup_barrier()
-
-    # Step 3: Add global digit base offset into every workgroup's bucket offset
-    var dig_base = sh_prefix.load(d)
-    var wg2 = dsl.var_u32(dsl.u32(0))
-    dsl.begin_loop()
-    var wcur2 = wg2.get()
-    dsl.break_if(wcur2.ge(n_blocks))
-    var idx2 = wcur2 * UInt32(SURFEL_RADIX_BUCKETS) + d
-    var loc_off = b_hist.load_u32(block_off_base + idx2)
-    b_hist.store_u32(block_off_base + idx2, dig_base + loc_off)
-    wg2.set(wcur2 + UInt32(1))
-    dsl.end_loop()
-
-    return dsl.finish()
-
-
 def surfel_2dgs_radix_scatter_shader() -> List[UInt32]:
-    """GPU Compute Shader (`group=64x1`): Pass 3 of stable 2-level 4-bit radix sort.
+    """GPU Compute Shader (`group=64x1`): Pass 3 of Blelloch-scanned 4-bit radix sort.
 
     Computes exact deterministic local rank in shared memory `sh_digits[64]` and scatters
-    `(key, val)` to `block_off[wg * 16 + digit] + local_rank` with zero global atomics.
+    `(key, val)` to `block_off[digit * num_blocks + wg_id] + local_rank` with zero global atomics.
     Push[0]=keys_in, Push[1]=vals_in, Push[2]=keys_out, Push[3]=vals_out,
-    Push[4]=meta_off, Push[5]=block_off_base, Push[6]=bit_shift.
+    Push[4]=meta_off, Push[5]=block_off_base, Push[6]=bit_shift, Push[7]=max_keys, Push[8]=num_blocks.
     """
     var dsl = ShaderDsl(
         MODEL_GL_COMPUTE,
@@ -699,6 +657,8 @@ def surfel_2dgs_radix_scatter_shader() -> List[UInt32]:
     var block_off_base = dsl.push_u32(5)
     var bit_shift = dsl.push_u32(6)
     var max_keys_s = dsl.push_u32(7)
+    var num_blocks_raw = dsl.push_u32(8)
+    var num_blocks = select_u(num_blocks_raw.ne(UInt32(0)), num_blocks_raw, dsl.u32(1))
 
     var m = dsl.raw_module()
     var gid = dsl.global_id_x()
@@ -728,7 +688,7 @@ def surfel_2dgs_radix_scatter_shader() -> List[UInt32]:
     k.set(kcur + UInt32(1))
     dsl.end_loop()
 
-    var dst = b_hist.load_u32(block_off_base + wgid * UInt32(SURFEL_RADIX_BUCKETS) + digit) + rank.get()
+    var dst = b_hist.load_u32(block_off_base + digit * num_blocks + wgid) + rank.get()
     b_hist.store_u32(keys_out + dst, key)
     b_hist.store_u32(vals_out + dst, val)
     dsl.end_if()

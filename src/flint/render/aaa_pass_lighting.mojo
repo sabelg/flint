@@ -834,6 +834,83 @@ def record_wrc_probe_update_pass(
     return True
 
 
+def record_surfcache_wrc_bounce_pass(
+    mut vk: VulkanGpu,
+    cur_slot: Int,
+    pipe_surfcache_wrc_bounce: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    sc_inst_count: Int,
+    sc_tri_counts: List[Int],
+    mut push_scratch: List[UInt32],
+    bounce_gain: Float32 = 1.0,
+) -> Bool:
+    """Injects live DDGI WRC multi-bounce indirect irradiance (`sota_surfcache_wrc_bounce_shader`)
+    into active mesh surface-cache triangles after `record_wrc_probe_update_pass` populates `SOTA_CTRL_*`."""
+    if pipe_surfcache_wrc_bounce == 0 or sc_inst_count <= 0:
+        return False
+    var sc_len = min(sc_inst_count, len(sc_tri_counts))
+    var max_base_tri = 0
+    var has_hero_tris = False
+    for s_i in range(sc_len):
+        var tc = sc_tri_counts[s_i]
+        if tc <= 0:
+            continue
+        var base_tc = min(tc, AAA_SURFCACHE_SMALL_TRI_BUCKET)
+        if base_tc > max_base_tri:
+            max_base_tri = base_tc
+        if tc > AAA_SURFCACHE_SMALL_TRI_BUCKET:
+            has_hero_tris = True
+    if max_base_tri <= 0:
+        return False
+    var gain_bits = bitcast[DType.uint32](max(Float32(0.0), bounce_gain))
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(sc_len)
+    push_scratch[1] = gain_bits
+    push_scratch[2] = UInt32(0)
+    push_scratch[3] = UInt32(0)
+    vk.dispatch_aaa(
+        cur_slot,
+        pipe_surfcache_wrc_bounce,
+        pipe_layout,
+        desc_set,
+        push_scratch,
+        (sc_len + 3) // 4,
+        (max_base_tri + 15) // 16,
+    )
+    if has_hero_tris:
+        for s_i in range(sc_len):
+            var tc = sc_tri_counts[s_i]
+            if tc <= AAA_SURFCACHE_SMALL_TRI_BUCKET:
+                continue
+            var tri_off = AAA_SURFCACHE_SMALL_TRI_BUCKET
+            while tri_off < tc:
+                var chunk = min(tc - tri_off, 65536)
+                zero_push_scratch(push_scratch)
+                push_scratch[0] = UInt32(s_i + 1)
+                push_scratch[1] = gain_bits
+                push_scratch[2] = UInt32(s_i)
+                push_scratch[3] = UInt32(tri_off)
+                vk.dispatch_aaa(
+                    cur_slot,
+                    pipe_surfcache_wrc_bounce,
+                    pipe_layout,
+                    desc_set,
+                    push_scratch,
+                    1,
+                    (chunk + 15) // 16,
+                )
+                tri_off += chunk
+    vk.memory_barrier2(
+        cur_slot,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
+    )
+    return True
+
+
 def record_sdf_gi_volume_cone_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,

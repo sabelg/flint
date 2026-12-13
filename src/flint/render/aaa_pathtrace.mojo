@@ -66,9 +66,9 @@ from flint.render.aaa_raytracing import (
     emit_rt_trace_and_unpack_gbuffer_hit,
 )
 from flint.render.aaa_sky_atmosphere import (
-    emit_eval_sky_and_clouds_for_ray_spv,
     emit_oct_encode_normal_spv,
 )
+from flint.render.sota_atmo_clouds import emit_sota_sky_and_clouds_for_ray_spv
 from flint.render.aaa_visbuffer_shade import emit_pcg_hash_f01
 
 # Verified-free `BIND_AAA_GLOBALS` slots (`[226..255]` and `[520..599]`)
@@ -766,9 +766,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var pref_r = s.fmul(s.extract_f(env_s, 0), ibl_int)
     var pref_g = s.fmul(s.extract_f(env_s, 1), ibl_int)
     var pref_b = s.fmul(s.extract_f(env_s, 2), ibl_int)
-    var sky_col = emit_eval_sky_and_clouds_for_ray_spv(
+    var sky_col = emit_sota_sky_and_clouds_for_ray_spv(
         s,
         b_globals,
+        b_hist,
         env_cube,
         bindless_arr,
         cur_ox, cur_oy, cur_oz,

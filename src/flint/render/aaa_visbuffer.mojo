@@ -71,7 +71,9 @@ comptime AAA_MAX_BINDLESS: Int = 4096
 comptime BIND_AAA_TLAS: Int = 23         # accelerationStructureKHR (Hardware BLAS/TLAS for SPV_KHR_ray_query)
 comptime BIND_AAA_SWAPCHAIN_IMG: Int = 24 # writeonly/readwrite storage image2D bound to acquired swapchain image
 
-comptime AAA_MAX_PACKED_MESHLET_ID: UInt32 = 0x3FFFFE  # 22-bit VisBuffer payload: 0 = sky, 1..0x3FFFFF = ml_id + 1
+comptime AAA_MAX_PACKED_MESHLET_ID: UInt32 = 0x3FFFFE  # 22-bit VisBuffer payload: 0 = sky, 1..0x3FFFFE = mesh ml_id + 1, 0x3FFFFF = impostor sentinel
+comptime AAA_IMPOSTOR_MESHLET_SENTINEL: UInt32 = AAA_MAX_PACKED_MESHLET_ID  # Reserved ml_id (`0x3FFFFE`) for hemi-octahedral impostor VisBuffer pixels
+comptime AAA_IMPOSTOR_VIS_ML_P1: UInt32 = AAA_MAX_PACKED_MESHLET_ID + 1     # Packed 22-bit VisBuffer0 lower payload (`0x3FFFFF`) skipped by mesh shade/tile passes
 comptime AAA_MAX_PACKED_INSTANCES: UInt32 = 0x3FFFF    # 18-bit VisBuffer payload: inst_id in 0..262143
 comptime AAA_HIZ_MAX_MIPS: Int = 8                    # Multi-mip Reverse-Z min-reduction Hi-Z pyramid (mips 0..7)
 
@@ -332,10 +334,10 @@ def meshlet_cull_shader() -> List[UInt32]:
 
     var inst_idx = s.load_u(inst_idx_var)
     var ml_id = s.load_u(ml_id_var)
-    # Guard against 22-bit ml_id (0..0x3FFFFE) and 18-bit inst_idx (0..0x3FFFF) VisBuffer limits
+    # Guard against 22-bit ml_id (0..0x3FFFFD; 0x3FFFFE = AAA_IMPOSTOR_MESHLET_SENTINEL) and 18-bit inst_idx (0..0x3FFFF)
     s.return_if(
         s.logical_or(
-            s.ult(s.uint(AAA_MAX_PACKED_MESHLET_ID), ml_id),
+            s.uge(ml_id, s.uint(AAA_MAX_PACKED_MESHLET_ID)),
             s.ult(s.uint(AAA_MAX_PACKED_INSTANCES), inst_idx),
         )
     )
@@ -1294,4 +1296,96 @@ def visbuffer_sw_micro_tri_merge_fragment_shader() -> List[UInt32]:
     var pay0 = s.load_word(b_sw_vis, s.iadd(pix_base, s.uint(1)))
     var pay1 = s.load_word(b_sw_vis, s.iadd(pix_base, s.uint(2)))
     emit(s.code, OP_STORE, out_vis[1], s.uvec2(pay0, pay1))
+    return s.finish()
+
+
+comptime AAA_SDF_CHUNK_MAX_TRIS: Int = 255  # `visbuffer_fragment_shader` packs `gl_PrimitiveID & 0xFF` (0..254)
+
+
+def forward_alpha_surface_vertex_shader() -> List[UInt32]:
+    """Indexed vertex shader matching `SurfaceShader.compile_spirv_forward_alpha()` ABI (Flint v13 #016):
+    reads `gl_VertexIndex` from 48-byte `BIND_AAA_VERTICES` and `gl_InstanceIndex` from `BIND_AAA_INSTANCES`,
+    transforms by `BIND_AAA_GLOBALS[0..15]` (`view_proj`) + TAA jitter (`[101..102]`), and outputs
+    `loc 0 = vec3 world_pos`, `loc 1 = vec3 world_normal`, `loc 2 = vec2 uv` without touching
+    `push_word(0)` (`time`), `push_word(2)` (`mat_id`), or `push_word(9)` (`shader_slot`)."""
+    var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var out_wp = s.add_stage_io(STORAGE_OUTPUT, s.type_vec3, location=0)
+    var out_n = s.add_stage_io(STORAGE_OUTPUT, s.type_vec3, location=1)
+    var out_uv = s.add_stage_io(STORAGE_OUTPUT, s.type_vec2, location=2)
+
+    var vid = s.vertex_index()
+    var inst = s.instance_index()
+    var v_base = s.imul(vid, s.uint(12))
+    var inst_base = s.imul(inst, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var wp = emit_mat4_mul_point(
+        s,
+        b_instances,
+        inst_base,
+        s.load_float(b_verts, v_base),
+        s.load_float(b_verts, s.iadd(v_base, s.uint(1))),
+        s.load_float(b_verts, s.iadd(v_base, s.uint(2))),
+    )
+    var wn = emit_mat4_mul_dir(
+        s,
+        b_instances,
+        inst_base,
+        s.load_float(b_verts, s.iadd(v_base, s.uint(3))),
+        s.load_float(b_verts, s.iadd(v_base, s.uint(4))),
+        s.load_float(b_verts, s.iadd(v_base, s.uint(5))),
+    )
+    var clip = emit_mat4_mul_point(s, b_globals, s.uint(0), wp[0], wp[1], wp[2])
+    var jx = s.load_float(b_globals, s.uint(101))
+    var jy = s.load_float(b_globals, s.uint(102))
+    s.write_clip_position(s.fma(jx, clip[3], clip[0]), s.fma(jy, clip[3], clip[1]), clip[2], clip[3])
+    emit(s.code, OP_STORE, out_wp[1], s.vec3(wp[0], wp[1], wp[2]))
+    emit(s.code, OP_STORE, out_n[1], s.vec3(wn[0], wn[1], wn[2]))
+    emit(
+        s.code,
+        OP_STORE,
+        out_uv[1],
+        s.vec2(s.load_float(b_verts, s.iadd(v_base, s.uint(9))), s.load_float(b_verts, s.iadd(v_base, s.uint(10)))),
+    )
+    return s.finish()
+
+
+def aaa_sdf_chunk_indirect_shader() -> List[UInt32]:
+    """Zero-readback GPU indirect draw chunker for Dual-Contouring SDF sculpts (Flint v13 #075).
+    Reads GPU-written `[total_idx_cnt, inst_cnt]` from `BIND_AAA_POST_SCRATCH[src_word..+2]` and emits
+    `num_chunks` `VkDrawIndexedIndirectCommand` records (5 UInt32 each) at `BIND_AAA_POST_SCRATCH[dst_word + ci*5]`,
+    each capped to `<= 255` triangles (`765` indices) so `visbuffer_fragment_shader`'s `gl_PrimitiveID & 0xFF`
+    never wraps or corrupts >256-triangle sculpts!
+    Push[0]=num_chunks, Push[1]=src_word, Push[2]=dst_word, Push[3]=base_first_index,
+    Push[4]=vertex_offset, Push[5]=first_instance, Push[6]=max_chunk_indices (765)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=64, group_height=1, push_words=AAA_PUSH_WORDS)
+    var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+
+    var ci = s.invocation_axis(0)
+    var num_chunks = s.push_word(0)
+    s.return_if(s.uge(ci, num_chunks))
+
+    var src_w = s.push_word(1)
+    var dst_w = s.push_word(2)
+    var base_first_idx = s.push_word(3)
+    var vtx_off = s.push_word(4)
+    var first_inst = s.push_word(5)
+    var chunk_cap_in = s.push_word(6)
+    var chunk_cap = s.select_u(s.ine(chunk_cap_in, s.uint(0)), chunk_cap_in, s.uint(UInt32(AAA_SDF_CHUNK_MAX_TRIS * 3)))
+
+    var total_idx = s.load_word(b_post, src_w)
+    var inst_cnt = s.load_word(b_post, s.iadd(src_w, s.uint(1)))
+    var chunk_start = s.imul(ci, chunk_cap)
+    var has_rem = s.ult(chunk_start, total_idx)
+    var rem = s.select_u(has_rem, s.isub(total_idx, chunk_start), s.uint(0))
+    var c_idx_cnt = s.umin(rem, chunk_cap)
+    var c_inst_cnt = s.select_u(s.uge(c_idx_cnt, s.uint(3)), inst_cnt, s.uint(0))
+
+    var out_w = s.iadd(dst_w, s.imul(ci, s.uint(5)))
+    s.store_word(b_post, out_w, c_idx_cnt)
+    s.store_word(b_post, s.iadd(out_w, s.uint(1)), c_inst_cnt)
+    s.store_word(b_post, s.iadd(out_w, s.uint(2)), s.iadd(base_first_idx, chunk_start))
+    s.store_word(b_post, s.iadd(out_w, s.uint(3)), vtx_off)
+    s.store_word(b_post, s.iadd(out_w, s.uint(4)), first_inst)
     return s.finish()

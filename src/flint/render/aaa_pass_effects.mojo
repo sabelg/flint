@@ -8,12 +8,14 @@ from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.vulkan import (
+    ACCESS_INDIRECT_READ,
     ACCESS_SHADER_READ,
     ACCESS_SHADER_WRITE,
     ACCESS_TRANSFER_READ,
     ACCESS_TRANSFER_WRITE,
     PIPELINE_BOTTOM,
     PIPELINE_COMPUTE,
+    PIPELINE_DRAW_INDIRECT,
     PIPELINE_TOP,
     PIPELINE_TRANSFER,
     VulkanGpu,
@@ -859,3 +861,200 @@ def record_gpu_particles_pass(
         PIPELINE_COMPUTE,
         Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE),
     )
+
+
+def record_2dgs_blelloch_scan(
+    mut vk: VulkanGpu,
+    cmd_slot: Int,
+    pipe_scan: Int,
+    pipe_add: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    n_elems: Int,
+    in_off: Int,
+    out_off: Int,
+    sums_off: Int,
+    mut push_scratch: List[UInt32],
+):
+    """Multi-level hierarchical Blelloch exclusive prefix scan over `n_elems` u32 words in `BIND_AAA_HISTORY`
+    (replaces the retired serial `16x1` `surfel_2dgs_radix_scan_shader`)."""
+    if n_elems <= 0 or pipe_scan == 0 or pipe_add == 0:
+        return
+    var n_l1 = max(1, (n_elems + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(n_elems)
+    push_scratch[1] = UInt32(in_off)
+    push_scratch[2] = UInt32(out_off)
+    push_scratch[3] = UInt32(sums_off)
+    vk.dispatch_aaa(cmd_slot, pipe_scan, pipe_layout, desc_set, push_scratch, n_l1, 1)
+    vk.memory_barrier2(
+        cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+    )
+    if n_l1 <= 1:
+        return
+    var l2_off = sums_off + n_l1
+    if n_l1 <= TILE_SORT_BLOCK_SIZE:
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_l1)
+        push_scratch[1] = UInt32(sums_off)
+        push_scratch[2] = UInt32(sums_off)
+        push_scratch[3] = UInt32(l2_off)
+        vk.dispatch_aaa(cmd_slot, pipe_scan, pipe_layout, desc_set, push_scratch, 1, 1)
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+    else:
+        var n_l2 = max(1, (n_l1 + TILE_SORT_BLOCK_SIZE - 1) // TILE_SORT_BLOCK_SIZE)
+        var l3_off = l2_off + n_l2
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_l1)
+        push_scratch[1] = UInt32(sums_off)
+        push_scratch[2] = UInt32(sums_off)
+        push_scratch[3] = UInt32(l2_off)
+        vk.dispatch_aaa(cmd_slot, pipe_scan, pipe_layout, desc_set, push_scratch, n_l2, 1)
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_l2)
+        push_scratch[1] = UInt32(l2_off)
+        push_scratch[2] = UInt32(l2_off)
+        push_scratch[3] = UInt32(l3_off)
+        vk.dispatch_aaa(cmd_slot, pipe_scan, pipe_layout, desc_set, push_scratch, 1, 1)
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(n_l1)
+        push_scratch[1] = UInt32(sums_off)
+        push_scratch[2] = UInt32(l2_off)
+        vk.dispatch_aaa(cmd_slot, pipe_add, pipe_layout, desc_set, push_scratch, n_l2, 1)
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+    zero_push_scratch(push_scratch)
+    push_scratch[0] = UInt32(n_elems)
+    push_scratch[1] = UInt32(out_off)
+    push_scratch[2] = UInt32(sums_off)
+    vk.dispatch_aaa(cmd_slot, pipe_add, pipe_layout, desc_set, push_scratch, n_l1, 1)
+    vk.memory_barrier2(
+        cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+    )
+
+
+def record_2dgs_blelloch_radix_sort(
+    mut vk: VulkanGpu,
+    cmd_slot: Int,
+    pipe_hist: Int,
+    pipe_blelloch_scan: Int,
+    pipe_blelloch_add: Int,
+    pipe_scatter: Int,
+    pipe_tile_ranges: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    buf_history: GpuBuffer,
+    layout_keys_a: Int,
+    layout_vals_a: Int,
+    layout_keys_b: Int,
+    layout_vals_b: Int,
+    layout_meta: Int,
+    layout_bhist: Int,
+    layout_boff: Int,
+    layout_bsums: Int,
+    layout_ranges: Int,
+    num_radix_passes: Int,
+    sort_blocks: Int,
+    sort_max_keys: Int,
+    use_tiled_2dgs: Bool,
+    num_tiles: Int,
+    mut push_scratch: List[UInt32],
+):
+    """Records the 2DGS multi-block Blelloch-scanned radix sort + `dispatch_indirect_aaa` tile-range extraction
+    (matching the 3DGS tile-binned indirect-dispatch architecture with zero serial `16x1` scan bottleneck)."""
+    var hist_n = max(1, sort_blocks) * TILE_SORT_BUCKETS
+    var indirect_radix_byte_off = (layout_meta + 1) * 4
+    var indirect_ranges_byte_off = (layout_meta + 4) * 4
+
+    for pass_i in range(num_radix_passes):
+        var shift = UInt32(pass_i * 4)
+        var k_in = UInt32(layout_keys_a if (pass_i % 2 == 0) else layout_keys_b)
+        var v_in = UInt32(layout_vals_a if (pass_i % 2 == 0) else layout_vals_b)
+        var k_out = UInt32(layout_keys_b if (pass_i % 2 == 0) else layout_keys_a)
+        var v_out = UInt32(layout_vals_b if (pass_i % 2 == 0) else layout_vals_a)
+
+        # Zero histogram so un-dispatched trailing blocks beyond active visible count contribute 0
+        vk.fill_buffer(cmd_slot, buf_history, layout_bhist * 4, hist_n * 4, 0)
+        vk.memory_barrier2(
+            cmd_slot,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_INDIRECT_READ),
+        )
+
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = k_in
+        push_scratch[1] = UInt32(layout_meta)
+        push_scratch[2] = UInt32(layout_bhist)
+        push_scratch[3] = shift
+        push_scratch[4] = UInt32(sort_max_keys)
+        push_scratch[5] = UInt32(sort_blocks)
+        vk.dispatch_indirect_aaa(
+            cmd_slot, pipe_hist, pipe_layout, desc_set, push_scratch, buf_history, indirect_radix_byte_off
+        )
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+        record_2dgs_blelloch_scan(
+            vk,
+            cmd_slot,
+            pipe_blelloch_scan,
+            pipe_blelloch_add,
+            pipe_layout,
+            desc_set,
+            hist_n,
+            layout_bhist,
+            layout_boff,
+            layout_bsums,
+            push_scratch,
+        )
+
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = k_in
+        push_scratch[1] = v_in
+        push_scratch[2] = k_out
+        push_scratch[3] = v_out
+        push_scratch[4] = UInt32(layout_meta)
+        push_scratch[5] = UInt32(layout_boff)
+        push_scratch[6] = shift
+        push_scratch[7] = UInt32(sort_max_keys)
+        push_scratch[8] = UInt32(sort_blocks)
+        vk.dispatch_indirect_aaa(
+            cmd_slot, pipe_scatter, pipe_layout, desc_set, push_scratch, buf_history, indirect_radix_byte_off
+        )
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )
+
+    if use_tiled_2dgs and pipe_tile_ranges != 0:
+        vk.fill_buffer(cmd_slot, buf_history, layout_ranges * 4, num_tiles * 8, 0)
+        vk.memory_barrier2(
+            cmd_slot,
+            PIPELINE_TRANSFER,
+            Int(ACCESS_TRANSFER_WRITE),
+            PIPELINE_COMPUTE | PIPELINE_DRAW_INDIRECT,
+            Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE | ACCESS_INDIRECT_READ),
+        )
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(layout_keys_a)
+        push_scratch[1] = UInt32(layout_meta)
+        push_scratch[2] = UInt32(num_tiles)
+        push_scratch[3] = UInt32(layout_ranges)
+        push_scratch[4] = UInt32(sort_max_keys)
+        vk.dispatch_indirect_aaa(
+            cmd_slot, pipe_tile_ranges, pipe_layout, desc_set, push_scratch, buf_history, indirect_ranges_byte_off
+        )
+        vk.memory_barrier2(
+            cmd_slot, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ | ACCESS_SHADER_WRITE)
+        )

@@ -36,7 +36,14 @@ from std.math import abs, cos, exp, floor, max, min, sqrt
 from flint.core.math import Vec3
 from flint.platform.vulkan import VulkanGpu
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS, BIND_AAA_GLOBALS, BIND_AAA_HDR_OUT, BIND_AAA_HISTORY
-from flint.render.spirv import MODEL_GL_COMPUTE
+from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.aaa_sky_atmosphere import (
+    AAA_GLOBALS_HDRI_WORD,
+    AAA_HDRI_FLAG_ACTIVE,
+    AAA_HDRI_FLAG_SHOW_BACKGROUND,
+    emit_eval_hdri_or_env_sky_spv,
+)
+from flint.render.sota_atmo_core import SOTA_ATMO_SKY_H, SOTA_ATMO_SKY_W
 from flint.render.shader_dsl import (
     BufferRef,
     GpuBool,
@@ -110,6 +117,13 @@ comptime CW_NO_AP: Int = 47        # 1 = skip the aerial perspective in front of
 comptime CW_PREV_CAM: Int = 48     # previous camera: pos 48, fwd 51, right 54, up 57, tan_x 60, tan_y 61
 comptime CW_HIST_VALID: Int = 62
 comptime CW_DIV: Int = 63
+
+# b_globals[3968..3975]: unified SotaAtmo + SotaClouds ray-evaluator descriptor header
+# [0]=flags (bit0=sky_view ready, bit1=sota_clouds volumes ready), [1]=sky_off, [2]=trans_off,
+# [3]=cloud_base_off, [4]=cloud_detail_off, [5]=cloud_weather_off, [6]=origin_alt_km_f32, [7]=km_per_unit_f32
+comptime SOTA_CLOUD_RAY_HDR_WORD: Int = 3968
+comptime SOTA_CLOUD_RAY_FLAG_SKY_LUT: UInt32 = 1
+comptime SOTA_CLOUD_RAY_FLAG_VOLUMES: UInt32 = 2
 
 comptime _MS_OCTAVES: Int = 3
 
@@ -1266,3 +1280,416 @@ def cloud_buffer_words(max_pix: Int) -> Int:
 
 def cloud_region_words(max_pix: Int) -> Int:
     return SOTA_CLOUD_BASE_N * SOTA_CLOUD_BASE_N * SOTA_CLOUD_BASE_N + SOTA_CLOUD_DETAIL_N * SOTA_CLOUD_DETAIL_N * SOTA_CLOUD_DETAIL_N + SOTA_CLOUD_WEATHER_N * SOTA_CLOUD_WEATHER_N * 2 + 2 * cloud_buffer_words(max_pix)
+
+
+# ============================================================================
+# Unified SotaClouds Cloud Shadow Map + Shared Ray Evaluator (PT / Water / Glass)
+# ============================================================================
+
+def sota_cloud_shadow_map_compute_shader() -> List[UInt32]:
+    """GPU Compute Shader (`group = 8 x 8`) generating a live orthographic volumetric cloud shadow map
+    by marching directly through the `SotaClouds` `64^3` base + `256^2` weather volumes in `BIND_AAA_HISTORY`.
+    Falls back cleanly to analytic coverage transmittance when `SotaClouds` volumes are inactive.
+    Push[0]=dim, Push[1]=dst_off (in `BIND_AAA_HISTORY`), Push[2]=world_origin_x_f32,
+    Push[3]=world_origin_z_f32, Push[4]=world_extent_m_f32."""
+    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS)
+    var b_glob = dsl.buffer[1](BIND_AAA_GLOBALS)
+    var b_hist = dsl.buffer[1](BIND_AAA_HISTORY)
+
+    var gx = dsl.global_id_x()
+    var gz = dsl.global_id_y()
+    var dim_u = dsl.push_u32(0)
+    var dst_off = dsl.push_u32(1)
+    var org_x = dsl.push_f32(2)
+    var org_z = dsl.push_f32(3)
+    var extent_m = max_f(dsl.push_f32(4), 16.0)
+    dsl.return_if(gx.ge(dim_u) | gz.ge(dim_u))
+
+    var cov_glob = b_glob.load_f32(dsl.u32(156))
+    var hdr_flags = b_glob.load_u32(dsl.u32(UInt32(SOTA_CLOUD_RAY_HDR_WORD)))
+    var has_vols = (hdr_flags & SOTA_CLOUD_RAY_FLAG_VOLUMES).ne(UInt32(0))
+    var tr_out = dsl.var_f32_const(1.0)
+
+    var sun_x = b_glob.load_f32(dsl.u32(48))
+    var sun_y = max_f(b_glob.load_f32(dsl.u32(49)), 0.14)
+    var sun_z = b_glob.load_f32(dsl.u32(50))
+    var fdim = dim_u.to_f32()
+    var u = (gx.to_f32() + 0.5) / fdim
+    var v = (gz.to_f32() + 0.5) / fdim
+    var wx_km = (org_x + u * extent_m) * 0.001
+    var wz_km = (org_z + v * extent_m) * 0.001
+
+    dsl.if_then(has_vols)
+    var c = _CloudG(dsl, b_glob)
+    var base_off = b_glob.load_u32(dsl.u32(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 3)))
+    var det_off = b_glob.load_u32(dsl.u32(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 4)))
+    var w_off = b_glob.load_u32(dsl.u32(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 5)))
+    var thick_km = max_f(c.top - c.bottom, 0.25)
+    var t0_km = max_f(c.bottom, 0.1) / sun_y
+    var ds_km = (thick_km / sun_y) * Float32(1.0 / 6.0)
+    var tau = dsl.var_f32_const(0.0)
+    for si in range(6):
+        var h_fr = dsl.f32((Float32(si) + Float32(0.5)) / Float32(6.0))
+        var dist_km = t0_km + (Float32(si) + Float32(0.5)) * ds_km
+        var px_km = wx_km + sun_x * dist_km
+        var py_km = c.bottom + h_fr * thick_km
+        var pz_km = wz_km + sun_z * dist_km
+        var sig = _gdensity(dsl, b_hist, base_off, det_off, w_off, c, px_km, pz_km, py_km, h_fr, False)
+        tau.set(tau.get() + sig * ds_km)
+    tr_out.set(clamp_f(_gexp(tau.get() * Float32(-0.85)), Float32(0.08), Float32(1.0)))
+    dsl.else_branch()
+    dsl.if_then(cov_glob.gt(0.01))
+    var t_an = clamp_f(_gexp(cov_glob * Float32(-1.35) / max_f(sun_y, 0.2)), Float32(0.15), Float32(1.0))
+    tr_out.set(t_an)
+    dsl.end_if()
+    dsl.end_if()
+
+    var idx = dst_off + gz * dim_u + gx
+    b_hist.store_f32(idx, tr_out.get())
+    return dsl.finish()
+
+
+def _emit_sota_tex3_spv(
+    mut s: AaaSpirvModule,
+    b_hist: UInt32,
+    off: UInt32,
+    n: Int,
+    qx_in: UInt32,
+    qy_in: UInt32,
+    qz_in: UInt32,
+) -> UInt32:
+    var fnn = s.float(Float32(n))
+    var inv_n = s.float(Float32(1.0) / Float32(n))
+    var qx0 = s.fsub(qx_in, s.float(0.5))
+    var qy0 = s.fsub(qy_in, s.float(0.5))
+    var qz0 = s.fsub(qz_in, s.float(0.5))
+    var qx = s.fsub(qx0, s.fmul(s.ffloor(s.fmul(qx0, inv_n)), fnn))
+    var qy = s.fsub(qy0, s.fmul(s.ffloor(s.fmul(qy0, inv_n)), fnn))
+    var qz = s.fsub(qz0, s.fmul(s.ffloor(s.fmul(qz0, inv_n)), fnn))
+    var nm1 = s.uint(UInt32(n - 1))
+    var un = s.uint(UInt32(n))
+    var x0 = s.umin(s.saturate_uint(s.ffloor(qx)), nm1)
+    var y0 = s.umin(s.saturate_uint(s.ffloor(qy)), nm1)
+    var z0 = s.umin(s.saturate_uint(s.ffloor(qz)), nm1)
+    var tx = s.fsub(qx, s.float_from_uint(x0))
+    var ty = s.fsub(qy, s.float_from_uint(y0))
+    var tz = s.fsub(qz, s.float_from_uint(z0))
+    var x1 = s.bit_and(s.iadd(x0, s.uint(1)), nm1)
+    var y1 = s.bit_and(s.iadd(y0, s.uint(1)), nm1)
+    var z1 = s.bit_and(s.iadd(z0, s.uint(1)), nm1)
+
+    var z0y0 = s.imul(s.iadd(s.imul(z0, un), y0), un)
+    var z0y1 = s.imul(s.iadd(s.imul(z0, un), y1), un)
+    var z1y0 = s.imul(s.iadd(s.imul(z1, un), y0), un)
+    var z1y1 = s.imul(s.iadd(s.imul(z1, un), y1), un)
+
+    var c000 = s.load_float(b_hist, s.iadd(off, s.iadd(z0y0, x0)))
+    var c100 = s.load_float(b_hist, s.iadd(off, s.iadd(z0y0, x1)))
+    var c010 = s.load_float(b_hist, s.iadd(off, s.iadd(z0y1, x0)))
+    var c110 = s.load_float(b_hist, s.iadd(off, s.iadd(z0y1, x1)))
+    var c001 = s.load_float(b_hist, s.iadd(off, s.iadd(z1y0, x0)))
+    var c101 = s.load_float(b_hist, s.iadd(off, s.iadd(z1y0, x1)))
+    var c011 = s.load_float(b_hist, s.iadd(off, s.iadd(z1y1, x0)))
+    var c111 = s.load_float(b_hist, s.iadd(off, s.iadd(z1y1, x1)))
+
+    var a0 = s.fma(s.fsub(c100, c000), tx, c000)
+    var a1 = s.fma(s.fsub(c110, c010), tx, c010)
+    var a2 = s.fma(s.fsub(c101, c001), tx, c001)
+    var a3 = s.fma(s.fsub(c111, c011), tx, c011)
+    var b0 = s.fma(s.fsub(a1, a0), ty, a0)
+    var b1 = s.fma(s.fsub(a3, a2), ty, a2)
+    return s.fma(s.fsub(b1, b0), tz, b0)
+
+
+def _emit_sota_tex2w_spv(
+    mut s: AaaSpirvModule,
+    b_hist: UInt32,
+    off: UInt32,
+    n: Int,
+    qx_in: UInt32,
+    qy_in: UInt32,
+) -> Tuple[UInt32, UInt32]:
+    var fnn = s.float(Float32(n))
+    var inv_n = s.float(Float32(1.0) / Float32(n))
+    var qx0 = s.fsub(qx_in, s.float(0.5))
+    var qy0 = s.fsub(qy_in, s.float(0.5))
+    var qx = s.fsub(qx0, s.fmul(s.ffloor(s.fmul(qx0, inv_n)), fnn))
+    var qy = s.fsub(qy0, s.fmul(s.ffloor(s.fmul(qy0, inv_n)), fnn))
+    var nm1 = s.uint(UInt32(n - 1))
+    var un = s.uint(UInt32(n))
+    var x0 = s.umin(s.saturate_uint(s.ffloor(qx)), nm1)
+    var y0 = s.umin(s.saturate_uint(s.ffloor(qy)), nm1)
+    var tx = s.fsub(qx, s.float_from_uint(x0))
+    var ty = s.fsub(qy, s.float_from_uint(y0))
+    var x1 = s.bit_and(s.iadd(x0, s.uint(1)), nm1)
+    var y1 = s.bit_and(s.iadd(y0, s.uint(1)), nm1)
+
+    var i00 = s.iadd(off, s.imul(s.iadd(s.imul(y0, un), x0), s.uint(2)))
+    var i10 = s.iadd(off, s.imul(s.iadd(s.imul(y0, un), x1), s.uint(2)))
+    var i01 = s.iadd(off, s.imul(s.iadd(s.imul(y1, un), x0), s.uint(2)))
+    var i11 = s.iadd(off, s.imul(s.iadd(s.imul(y1, un), x1), s.uint(2)))
+    var omx = s.fsub(s.float(1.0), tx)
+    var omy = s.fsub(s.float(1.0), ty)
+    var w00 = s.fmul(omx, omy)
+    var w10 = s.fmul(tx, omy)
+    var w01 = s.fmul(omx, ty)
+    var w11 = s.fmul(tx, ty)
+
+    var a = s.fma(s.load_float(b_hist, i00), w00, s.fma(s.load_float(b_hist, i10), w10, s.fma(s.load_float(b_hist, i01), w01, s.fmul(s.load_float(b_hist, i11), w11))))
+    var c = s.fma(s.load_float(b_hist, s.iadd(i00, s.uint(1))), w00, s.fma(s.load_float(b_hist, s.iadd(i10, s.uint(1))), w10, s.fma(s.load_float(b_hist, s.iadd(i01, s.uint(1))), w01, s.fmul(s.load_float(b_hist, s.iadd(i11, s.uint(1))), w11))))
+    return (a, c)
+
+
+def _emit_sota_smooth_spv(mut s: AaaSpirvModule, e0: UInt32, e1: UInt32, x: UInt32) -> UInt32:
+    var t = s.nclamp(s.fdiv(s.fsub(x, e0), s.nmax(s.float(1e-4), s.fsub(e1, e0))), s.float(0.0), s.float(1.0))
+    return s.fmul(s.fmul(t, t), s.fsub(s.float(3.0), s.fmul(t, s.float(2.0))))
+
+
+def _emit_sota_sky_view_spv(
+    mut s: AaaSpirvModule,
+    b_hist: UInt32,
+    s_off: UInt32,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Samples the `192 x 108` `SotaAtmo` Sky-View LUT stored in `b_hist[s_off..]` along unit dir `(dx, dy, dz)`."""
+    var half_pi = s.float(1.5707963268)
+    var horiz = s.fsqrt(s.nmax(s.float(0.0), s.fma(dx, dx, s.fmul(dz, dz))))
+    var el = s.fatan2(dy, horiz)
+    var v_up = s.fsub(s.float(0.5), s.fmul(s.fsqrt(s.nclamp(s.fdiv(el, half_pi), s.float(0.0), s.float(1.0))), s.float(0.5)))
+    var v_dn = s.fma(s.fsqrt(s.nclamp(s.fdiv(s.fneg(el), half_pi), s.float(0.0), s.float(1.0))), s.float(0.5), s.float(0.5))
+    var v = s.select_f(s.fge(el, s.float(0.0)), v_up, v_dn)
+    var u = s.fma(s.fatan2(dz, dx), s.float(0.159154943), s.float(0.5))
+
+    var fw = s.float(Float32(SOTA_ATMO_SKY_W))
+    var fh = s.float(Float32(SOTA_ATMO_SKY_H))
+    var fx_raw = s.fsub(s.fmul(u, fw), s.float(0.5))
+    var fx = s.fsub(fx_raw, s.fmul(s.ffloor(s.fdiv(fx_raw, fw)), fw))
+    var fy = s.nclamp(s.fsub(s.fmul(v, fh), s.float(0.5)), s.float(0.0), s.float(Float32(SOTA_ATMO_SKY_H - 1)))
+    var x0 = s.umin(s.saturate_uint(s.ffloor(fx)), s.uint(UInt32(SOTA_ATMO_SKY_W - 1)))
+    var y0 = s.umin(s.saturate_uint(s.ffloor(fy)), s.uint(UInt32(SOTA_ATMO_SKY_H - 1)))
+    var x1 = s.select_u(s.ieq(x0, s.uint(UInt32(SOTA_ATMO_SKY_W - 1))), s.uint(0), s.iadd(x0, s.uint(1)))
+    var y1 = s.umin(s.iadd(y0, s.uint(1)), s.uint(UInt32(SOTA_ATMO_SKY_H - 1)))
+    var tx = s.fsub(fx, s.float_from_uint(x0))
+    var ty = s.fsub(fy, s.float_from_uint(y0))
+    var omx = s.fsub(s.float(1.0), tx)
+    var omy = s.fsub(s.float(1.0), ty)
+    var w00 = s.fmul(omx, omy)
+    var w10 = s.fmul(tx, omy)
+    var w01 = s.fmul(omx, ty)
+    var w11 = s.fmul(tx, ty)
+
+    var sw_u = s.uint(UInt32(SOTA_ATMO_SKY_W))
+    var i00 = s.iadd(s_off, s.imul(s.iadd(s.imul(y0, sw_u), x0), s.uint(4)))
+    var i10 = s.iadd(s_off, s.imul(s.iadd(s.imul(y0, sw_u), x1), s.uint(4)))
+    var i01 = s.iadd(s_off, s.imul(s.iadd(s.imul(y1, sw_u), x0), s.uint(4)))
+    var i11 = s.iadd(s_off, s.imul(s.iadd(s.imul(y1, sw_u), x1), s.uint(4)))
+
+    var r = s.fma(s.load_float(b_hist, i00), w00, s.fma(s.load_float(b_hist, i10), w10, s.fma(s.load_float(b_hist, i01), w01, s.fmul(s.load_float(b_hist, i11), w11))))
+    var g = s.fma(s.load_float(b_hist, s.iadd(i00, s.uint(1))), w00, s.fma(s.load_float(b_hist, s.iadd(i10, s.uint(1))), w10, s.fma(s.load_float(b_hist, s.iadd(i01, s.uint(1))), w01, s.fmul(s.load_float(b_hist, s.iadd(i11, s.uint(1))), w11))))
+    var b = s.fma(s.load_float(b_hist, s.iadd(i00, s.uint(2))), w00, s.fma(s.load_float(b_hist, s.iadd(i10, s.uint(2))), w10, s.fma(s.load_float(b_hist, s.iadd(i01, s.uint(2))), w01, s.fmul(s.load_float(b_hist, s.iadd(i11, s.uint(2))), w11))))
+    return (r, g, b)
+
+
+def emit_sota_sky_and_clouds_for_ray_spv(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    b_hist: UInt32,
+    env_cube: Tuple[UInt32, UInt32],
+    bindless_arr: Tuple[UInt32, UInt32],
+    ox: UInt32,
+    oy: UInt32,
+    oz: UInt32,
+    dx: UInt32,
+    dy: UInt32,
+    dz: UInt32,
+    fh: UInt32,
+    prefiltered_env_r: UInt32,
+    prefiltered_env_g: UInt32,
+    prefiltered_env_b: UInt32,
+    roughness: UInt32,
+    cloud_steps: Int = 8,
+) -> Tuple[UInt32, UInt32, UInt32]:
+    """Unified `SotaAtmo` Sky-View LUT + `SotaClouds` volumetric ray evaluator for `aaa_pathtrace`,
+    `aaa_water`, and `aaa_glass` (replacing legacy `emit_eval_sky_and_clouds_for_ray_spv`).
+    Samples the live `64^3` base + `32^3` detail + `256^2` weather `SotaClouds` volumes directly in
+    `BIND_AAA_HISTORY` so reflections, refractions, and path-traced miss rays match primary clouds!"""
+    _ = fh
+    var base = emit_eval_hdri_or_env_sky_spv(s, b_globals, env_cube, bindless_arr, dx, dy, dz)
+    var hdri_flags = s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_HDRI_WORD)))
+    var hdri_active = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_ACTIVE)), s.uint(0))
+    var hdri_show_bg = s.ine(s.bit_and(hdri_flags, s.uint(AAA_HDRI_FLAG_SHOW_BACKGROUND)), s.uint(0))
+    var is_hdri_bg = s.logical_and(hdri_active, hdri_show_bg)
+    var ibl_int = s.load_float(b_globals, s.uint(55))
+
+    var sky_r = s.fvar(s.select_f(hdri_active, base[0], s.fmul(base[0], ibl_int)))
+    var sky_g = s.fvar(s.select_f(hdri_active, base[1], s.fmul(base[1], ibl_int)))
+    var sky_b = s.fvar(s.select_f(hdri_active, base[2], s.fmul(base[2], ibl_int)))
+
+    var hdr_flags = s.load_word(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD)))
+    var has_sky_lut = s.ine(s.bit_and(hdr_flags, s.uint(SOTA_CLOUD_RAY_FLAG_SKY_LUT)), s.uint(0))
+    var has_cloud_vols = s.ine(s.bit_and(hdr_flags, s.uint(SOTA_CLOUD_RAY_FLAG_VOLUMES)), s.uint(0))
+
+    var sun_x = s.load_float(b_globals, s.uint(48))
+    var sun_y = s.load_float(b_globals, s.uint(49))
+    var sun_z = s.load_float(b_globals, s.uint(50))
+    var sun_ang_r = s.load_float(b_globals, s.uint(51))
+    var sun_r = s.load_float(b_globals, s.uint(52))
+    var sun_g = s.load_float(b_globals, s.uint(53))
+    var sun_b = s.load_float(b_globals, s.uint(54))
+    var cos_sun = s.fma(dx, sun_x, s.fma(dy, sun_y, s.fmul(dz, sun_z)))
+
+    # 1. Sample physical `SotaAtmo` Sky-View LUT when active (and not overridden by HDRI background)
+    s.begin_if(s.logical_and(s.logical_not(is_hdri_bg), s.logical_and(s.logical_not(hdri_active), has_sky_lut)))
+    var s_off = s.load_word(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 1)))
+    var lut_sky = _emit_sota_sky_view_spv(s, b_hist, s_off, dx, dy, dz)
+    var up_blend = s.nclamp(s.fmul(dy, s.float(25.0)), s.float(0.0), s.float(1.0))
+    s.store(sky_r, s.fma(s.fsub(lut_sky[0], s.load_f(sky_r)), up_blend, s.load_f(sky_r)))
+    s.store(sky_g, s.fma(s.fsub(lut_sky[1], s.load_f(sky_g)), up_blend, s.load_f(sky_g)))
+    s.store(sky_b, s.fma(s.fsub(lut_sky[2], s.load_f(sky_b)), up_blend, s.load_f(sky_b)))
+    var cos_edge = s.fcos(s.fmul(s.nmax(s.float(0.004), sun_ang_r), s.float(2.4)))
+    s.begin_if(s.fgt(cos_sun, cos_edge))
+    var limb = s.nclamp(s.fdiv(s.fsub(cos_sun, cos_edge), s.nmax(s.float(1e-5), s.fsub(s.float(1.0), cos_edge))), s.float(0.0), s.float(1.0))
+    var d_boost = s.fmul(limb, s.float(10.0))
+    s.store(sky_r, s.fma(sun_r, d_boost, s.load_f(sky_r)))
+    s.store(sky_g, s.fma(sun_g, d_boost, s.load_f(sky_g)))
+    s.store(sky_b, s.fma(sun_b, d_boost, s.load_f(sky_b)))
+    s.end_if()
+    s.end_if()
+
+    # 2. Direct `SotaClouds` volume raymarch (sampling live `64^3` base + `32^3` detail + `256^2` weather!)
+    var cov_param = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_COVERAGE)))
+    s.begin_if(
+        s.logical_and(
+            s.logical_not(is_hdri_bg),
+            s.logical_and(has_cloud_vols, s.logical_and(s.fgt(cov_param, s.float(0.01)), s.fgt(dy, s.float(0.008)))),
+        )
+    )
+    var bottom_km = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_BOTTOM)))
+    var top_km = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_TOP)))
+    var dens_km = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_DENSITY)))
+    var wind_x = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_WIND_X)))
+    var wind_z = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_WIND_Z)))
+    var tile_km = s.nmax(s.float(1.0), s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_TILE))))
+    var base_sc = s.nmax(s.float(0.5), s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_BASE_SCALE))))
+    var det_sc = s.nmax(s.float(0.2), s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_DETAIL_SCALE))))
+    var det_str = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_DETAIL_STRENGTH)))
+    var max_dist_km = s.nmax(s.float(4.0), s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_MAX_DIST))))
+    var g_fwd = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_G_FWD)))
+    var g_back = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_G_BACK)))
+    var g_mix = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_G_MIX)))
+    var amb_c = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_AMBIENT)))
+    var type_bias = s.load_float(b_globals, s.uint(UInt32(SOTA_ATMO_G2 + CW_TYPE_BIAS)))
+
+    var base_off = s.load_word(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 3)))
+    var det_off = s.load_word(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 4)))
+    var w_off = s.load_word(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 5)))
+    var orig_alt = s.load_float(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 6)))
+    var km_per_u = s.nmax(s.float(1e-4), s.load_float(b_globals, s.uint(UInt32(SOTA_CLOUD_RAY_HDR_WORD + 7))))
+
+    var ox_km = s.fmul(ox, km_per_u)
+    var oy_km = s.fma(oy, km_per_u, orig_alt)
+    var oz_km = s.fmul(oz, km_per_u)
+    var thick_km = s.nmax(s.float(0.1), s.fsub(top_km, bottom_km))
+    var inv_dy = s.fdiv(s.float(1.0), s.nmax(s.float(0.02), dy))
+    var t0 = s.nmax(s.float(0.0), s.fmul(s.fsub(bottom_km, oy_km), inv_dy))
+    var t1 = s.nmin(max_dist_km, s.fmul(s.fsub(top_km, oy_km), inv_dy))
+
+    s.begin_if(s.fgt(t1, t0))
+    var n_steps = max(4, min(16, cloud_steps))
+    var dt = s.fdiv(s.fsub(t1, t0), s.float(Float32(n_steps)))
+    var trans = s.fvar(s.float(1.0))
+    var scat_r = s.fvar(s.float(0.0))
+    var scat_g = s.fvar(s.float(0.0))
+    var scat_b = s.fvar(s.float(0.0))
+
+    # Dual-lobe Henyey-Greenstein phase
+    var gf2 = s.fmul(g_fwd, g_fwd)
+    var df = s.nmax(s.float(1e-4), s.fsub(s.fadd(s.float(1.0), gf2), s.fmul(s.float(2.0), s.fmul(g_fwd, cos_sun))))
+    var ph_f = s.fdiv(s.fsub(s.float(1.0), gf2), s.fmul(s.float(12.566370614), s.fmul(df, s.fsqrt(df))))
+    var gb2 = s.fmul(g_back, g_back)
+    var db = s.nmax(s.float(1e-4), s.fsub(s.fadd(s.float(1.0), gb2), s.fmul(s.float(2.0), s.fmul(g_back, cos_sun))))
+    var ph_b = s.fdiv(s.fsub(s.float(1.0), gb2), s.fmul(s.float(12.566370614), s.fmul(db, s.fsqrt(db))))
+    var phase = s.fma(s.fsub(ph_b, ph_f), g_mix, ph_f)
+
+    var amb_up = emit_eval_sh9_irradiance(s, b_globals, 72, s.float(0.0), s.float(1.0), s.float(0.0))
+    var amb_dn = emit_eval_sh9_irradiance(s, b_globals, 72, s.float(0.0), s.float(-1.0), s.float(0.0))
+    var inv_tile_nw = s.fdiv(s.float(Float32(SOTA_CLOUD_WEATHER_N)), tile_km)
+    var inv_base_nb = s.fdiv(s.float(Float32(SOTA_CLOUD_BASE_N)), base_sc)
+    var inv_det_nd = s.fdiv(s.float(Float32(SOTA_CLOUD_DETAIL_N)), det_sc)
+    var cov_ramp = s.nclamp(s.fmul(cov_param, s.float(4.0)), s.float(0.0), s.float(1.0))
+
+    for si in range(n_steps):
+        var t_s = s.fma(s.float(Float32(si) + Float32(0.5)), dt, t0)
+        var px_km = s.fadd(s.fma(dx, t_s, ox_km), wind_x)
+        var py_km = s.fma(dy, t_s, oy_km)
+        var pz_km = s.fadd(s.fma(dz, t_s, oz_km), wind_z)
+        var h_fr = s.nclamp(s.fdiv(s.fsub(py_km, bottom_km), thick_km), s.float(0.0), s.float(1.0))
+
+        var wm = _emit_sota_tex2w_spv(s, b_hist, w_off, SOTA_CLOUD_WEATHER_N, s.fmul(px_km, inv_tile_nw), s.fmul(pz_km, inv_tile_nw))
+        var cov_l = s.fmul(
+            s.nclamp(s.fma(s.fsub(wm[0], s.fsub(s.float(1.0), cov_param)), s.float(2.5), s.float(0.5)), s.float(0.0), s.float(1.0)),
+            cov_ramp,
+        )
+        var typ = s.nclamp(s.fadd(wm[1], type_bias), s.float(0.0), s.float(1.0))
+        var h_top = s.fma(typ, s.float(0.7), s.float(0.3))
+        var prof = s.fmul(
+            _emit_sota_smooth_spv(s, s.float(0.0), s.float(0.08), h_fr),
+            s.fsub(s.float(1.0), _emit_sota_smooth_spv(s, s.fmul(h_top, s.float(0.55)), h_top, h_fr)),
+        )
+        var base_v = _emit_sota_tex3_spv(
+            s, b_hist, base_off, SOTA_CLOUD_BASE_N, s.fmul(px_km, inv_base_nb), s.fmul(py_km, inv_base_nb), s.fmul(pz_km, inv_base_nb)
+        )
+        var d0 = s.nclamp(
+            s.fdiv(s.fsub(s.fmul(base_v, prof), s.fsub(s.float(1.0), cov_l)), s.nmax(cov_l, s.float(0.01))),
+            s.float(0.0),
+            s.float(1.0),
+        )
+        var det_v = _emit_sota_tex3_spv(
+            s, b_hist, det_off, SOTA_CLOUD_DETAIL_N, s.fmul(px_km, inv_det_nd), s.fmul(py_km, inv_det_nd), s.fmul(pz_km, inv_det_nd)
+        )
+        var hm = s.nclamp(s.fmul(h_fr, s.float(4.0)), s.float(0.0), s.float(1.0))
+        var dm = s.fmul(s.fma(s.fsub(s.fsub(s.float(1.0), det_v), det_v), hm, det_v), det_str)
+        var sig = s.fmul(
+            s.nclamp(s.fdiv(s.fsub(d0, dm), s.nmax(s.float(0.05), s.fsub(s.float(1.0), dm))), s.float(0.0), s.float(1.0)),
+            dens_km,
+        )
+
+        # Single-step Beer-Lambert + 2-octave multi-scattering approximation toward sun
+        var od_l = s.fmul(sig, s.fmul(s.fsub(s.float(1.0), h_fr), s.fmul(thick_km, s.float(0.65))))
+        var beer = s.fma(
+            s.exp2(s.fmul(od_l, s.float(-0.5 * 1.442695))),
+            s.float(0.5),
+            s.exp2(s.fmul(od_l, s.float(-1.442695))),
+        )
+        var sun_sc = s.fmul(beer, phase)
+        var hf = s.fma(h_fr, s.float(0.65), s.float(0.35))
+        var ar = s.fmul(s.fma(s.fsub(amb_up[0], amb_dn[0]), hf, amb_dn[0]), s.fmul(amb_c, s.float(0.318309886)))
+        var ag = s.fmul(s.fma(s.fsub(amb_up[1], amb_dn[1]), hf, amb_dn[1]), s.fmul(amb_c, s.float(0.318309886)))
+        var ab = s.fmul(s.fma(s.fsub(amb_up[2], amb_dn[2]), hf, amb_dn[2]), s.fmul(amb_c, s.float(0.318309886)))
+        var src_r = s.fma(sun_r, sun_sc, ar)
+        var src_g = s.fma(sun_g, sun_sc, ag)
+        var src_b = s.fma(sun_b, sun_sc, ab)
+
+        var st = s.exp2(s.fmul(s.fmul(sig, dt), s.float(-1.442695)))
+        var tr_cur = s.load_f(trans)
+        var wgt = s.fmul(tr_cur, s.fsub(s.float(1.0), st))
+        s.store(scat_r, s.fma(src_r, wgt, s.load_f(scat_r)))
+        s.store(scat_g, s.fma(src_g, wgt, s.load_f(scat_g)))
+        s.store(scat_b, s.fma(src_b, wgt, s.load_f(scat_b)))
+        s.store(trans, s.fmul(tr_cur, st))
+
+    var tr_fin = s.load_f(trans)
+    s.store(sky_r, s.fma(s.load_f(sky_r), tr_fin, s.load_f(scat_r)))
+    s.store(sky_g, s.fma(s.load_f(sky_g), tr_fin, s.load_f(scat_g)))
+    s.store(sky_b, s.fma(s.load_f(sky_b), tr_fin, s.load_f(scat_b)))
+    s.end_if()
+    s.end_if()
+
+    # 3. Roughness-controlled anti-aliasing blend toward prefiltered IBL cubemap
+    var r_blend = s.nclamp(s.fmul(roughness, s.float(2.2)), s.float(0.0), s.float(1.0))
+    var out_r = s.fma(s.fsub(prefiltered_env_r, s.load_f(sky_r)), r_blend, s.load_f(sky_r))
+    var out_g = s.fma(s.fsub(prefiltered_env_g, s.load_f(sky_g)), r_blend, s.load_f(sky_g))
+    var out_b = s.fma(s.fsub(prefiltered_env_b, s.load_f(sky_b)), r_blend, s.load_f(sky_b))
+    return (out_r, out_g, out_b)

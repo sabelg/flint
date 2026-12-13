@@ -131,11 +131,12 @@ from flint.render.aaa_post_tsr import (
     aaa_display_tonemap_direct_shader,
     aaa_display_tonemap_shader,
     aaa_motion_blur_shader,
-    aaa_tsr_v3_resolve_shader,
+    aaa_tsr_v4_image_resolve_shader,
     eval_agx_tonemap_cpu,
     eval_display_grade_cpu,
     halton_2_3_jitter_px,
 )
+from flint.render.aaa_pass_post import aaa_fxaa_upscale_spatial_fallback_shader
 from flint.render.aaa_raytracing import build_blas_triangles_ex
 from flint.render.aaa_render_graph import (
     RG_QUEUE_GRAPHICS,
@@ -3000,7 +3001,8 @@ def test_v2_spirv_shaders_and_cpu_models():
     _validate_or_fail(froxel_raymarch_integrate_shader(), "froxel_raymarch_integrate_shader")
     _validate_or_fail(aaa_water_refract_shader(False), "aaa_water_refract_shader(RT=False)")
     _validate_or_fail(oit_and_6way_volumetric_shader(), "oit_and_6way_volumetric_shader")
-    _validate_or_fail(aaa_tsr_v3_resolve_shader(), "aaa_tsr_v3_resolve_shader")
+    _validate_or_fail(aaa_tsr_v4_image_resolve_shader(), "aaa_tsr_v4_image_resolve_shader")
+    _validate_or_fail(aaa_fxaa_upscale_spatial_fallback_shader(), "aaa_fxaa_upscale_spatial_fallback_shader")
     _validate_or_fail(aaa_motion_blur_shader(), "aaa_motion_blur_shader")
     _validate_or_fail(aaa_display_tonemap_shader(), "aaa_display_tonemap_shader")
     _validate_or_fail(aaa_adapt_exposure_shader(BIND_AAA_POST_SCRATCH), "aaa_adapt_exposure_shader")
