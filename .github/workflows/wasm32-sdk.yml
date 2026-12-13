@@ -138,6 +138,9 @@ jobs:
         with:
           run-install: false
       - run: pixi install --locked
+      - name: Install the Linux software OpenGL driver and virtual display
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y xvfb xauth mesa-utils libgl1-mesa-dri libglx-mesa0 libegl-mesa0
       - id: chrome
         uses: browser-actions/setup-chrome@48ad923757ca74d66703209fe939badbdf80f2f4
         with:
@@ -157,8 +160,9 @@ jobs:
             test -x "$FLINT_WASM_LLC"
             display=()
             if [[ "$RUNNER_OS" == Linux ]]; then
-              export LIBGL_ALWAYS_SOFTWARE=1
-              display=(xvfb-run -a)
+              export LIBGL_ALWAYS_SOFTWARE=1 FLINT_FIREFOX_SOFTWARE_GL=1 GDK_BACKEND=x11
+              display=(xvfb-run -a -s "-screen 0 1280x1024x24 +extension GLX")
+              "${display[@]}" glxinfo -B
             fi
             "${display[@]}" python3 docs/research/mojo-wasm/verify_callback.py build/compare --scene-page captured/plate-gate.html'
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

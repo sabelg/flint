@@ -41,6 +41,9 @@ def firefox_session(url):
             except URLError:
                 time.sleep(.1)
         options = {"args": ["-headless"]}
+        if os.environ.get("FLINT_FIREFOX_SOFTWARE_GL") == "1":
+            # Xvfb supplies the display. Allow Firefox to use Mesa's CPU renderer.
+            options = {"args": [], "prefs": {"webgl.force-enabled": True, "webgl.forbid-software": False}}
         if os.environ.get("FLINT_FIREFOX"):
             options["binary"] = os.environ["FLINT_FIREFOX"]
         session = "session/" + command("session", {"capabilities": {"alwaysMatch": {
