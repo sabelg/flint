@@ -300,6 +300,45 @@ is_binary_fresh() {
     return 0
 }
 
+_build_flint_elf_note_obj() {
+    # Generates a tiny allocatable ELF SHT_NOTE object containing `.note.flint.stamp`
+    # (owner="FLINT", type=0x464C4E54) so the linker emits a PT_NOTE segment readable
+    # at runtime via `dl_iterate_phdr` in `flint.core.build_info.read_elf_note_flint_stamp()`.
+    local out_obj="$1"
+    [[ "$(uname -s 2>/dev/null || echo Linux)" == "Linux" ]] || return 1
+    [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
+    command -v as >/dev/null 2>&1 || return 1
+    local commit="dev"
+    if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
+        commit="$(git -C "$ROOT" rev-parse --short HEAD)"
+    fi
+    local mojo_ver="${MOJO_VER_CACHED:-}"
+    if [[ -z "$mojo_ver" && -n "${MOJO_BIN:-}" ]]; then
+        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    fi
+    [[ -z "$mojo_ver" ]] && mojo_ver="1.2.0"
+    local stamp="${commit} mojo ${mojo_ver}"
+    local desc_len=$(( ${#stamp} + 1 ))
+    local asm_file="${out_obj}.s"
+    cat > "$asm_file" <<EOF
+.section .note.flint.stamp,"a",@note
+.p2align 2
+.long 6
+.long ${desc_len}
+.long 0x464C4E54
+.asciz "FLINT"
+.p2align 2
+.asciz "${stamp}"
+.p2align 2
+EOF
+    if as -o "$out_obj" "$asm_file" >/dev/null 2>&1; then
+        rm -f "$asm_file"
+        return 0
+    fi
+    rm -f "$asm_file" "$out_obj"
+    return 1
+}
+
 compile_mojo() {
     local emit_shared=0
     local skip_fresh=0
@@ -399,6 +438,10 @@ compile_mojo() {
     local linker_args=()
     if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
         linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
+    fi
+    local note_obj="${stage_dir}/flint_stamp_note.o"
+    if _build_flint_elf_note_obj "$note_obj"; then
+        linker_args+=("-Xlinker" "$note_obj")
     fi
     local build_rc=0
     if [[ -n "$diag_log" ]]; then
@@ -3074,6 +3117,66 @@ cmd_gameplay_so() {
     echo "[Flint] Gameplay plugin built: ${out_so}"
 }
 
+cmd_engine_so() {
+    # Build shared engine core library (`build/libflint_engine.so`) exporting C-ABI
+    # version/stamp hooks so downstream games or hot-reload hosts can link/dlopen
+    # Flint's core engine layer without recompiling every engine module.
+    local opt="-O3"
+    local out_so="${ROOT}/build/libflint_engine.so"
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            --fast|-O1) opt="-O1"; shift ;;
+            --debug|-O0) opt="-O0"; shift ;;
+            --release|-O3) opt="-O3"; shift ;;
+            --out|-o)
+                out_so="${2:-}"
+                shift 2
+                ;;
+            *)
+                shift
+                ;;
+        esac
+    done
+    if [[ "$out_so" != /* ]]; then
+        out_so="${CALLER_PWD}/${out_so}"
+    fi
+    resolve_mojo
+    write_build_stamp "$MOJO_BIN"
+    mkdir -p "${ROOT}/build"
+    local entry_mojo="${ROOT}/build/.flint_engine_so_entry.mojo"
+    cat > "$entry_mojo" <<'EOF'
+"""Flint shared engine core library entry point (`libflint_engine.so`)."""
+
+from flint.core.build_info import build_stamp
+from flint.core.cvars import CVarRegistry
+from flint.core.ecs import World
+from flint.platform.os import os_current_thread_id
+
+
+@export("flint_engine_api_version", ABI="C")
+def flint_engine_api_version() -> Int32:
+    return 10
+
+
+@export("flint_engine_stamp_len", ABI="C")
+def flint_engine_stamp_len() -> Int32:
+    var w = World()
+    var cv = CVarRegistry()
+    _ = os_current_thread_id()
+    var stamp = build_stamp()
+    var n = Int32(stamp.byte_length())
+    _ = cv^
+    _ = w^
+    return n
+EOF
+    echo "[Flint] Building shared engine library -> ${out_so} (${opt}) ..."
+    if ! compile_mojo --shared --no-fresh "$entry_mojo" "$out_so" "$opt" ""; then
+        echo "[Flint] ERROR: Failed to build shared engine library ${out_so}." >&2
+        return 1
+    fi
+    echo "[Flint] Shared engine library built: ${out_so}"
+}
+
 _flint_sketch_generate_wrapper() {
     local art_src="$1"
     local wrap_dst="$2"
@@ -3883,6 +3986,7 @@ case "$subcmd" in
     run)     cmd_run "$@" ;;
     sketch)  cmd_sketch "$@" ;;
     gameplay-so) cmd_gameplay_so "$@" ;;
+    engine-so) cmd_engine_so "$@" ;;
     character-course) cmd_character_course "$@" ;;
     model)
         resolve_mojo

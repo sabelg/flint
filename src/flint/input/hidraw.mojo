@@ -15,6 +15,9 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import isfinite, max, min
 from std.sys.info import CompilationTarget
+from flint.app.engine_app import Resource
+from flint.ecs.world import comp_hash64
+from flint.input.evdev import EvdevHub
 from flint.platform.input import (
     InputState,
     MAX_PADS,
@@ -720,6 +723,33 @@ struct HidrawDevice(Movable):
             return False
 
 
+def pair_slot_for_device(
+    bustype: UInt16,
+    vendor_id: UInt16,
+    product_id: UInt16,
+    hub: EvdevHub,
+    used_slots: List[Bool],
+) -> Int:
+    """Finds the best matching connected `EvdevHub` gamepad slot for a `/dev/hidraw*` device
+    by exact `(bustype, vendor_id, product_id)` match first, then `(vendor_id, product_id)`."""
+    var n = min(len(hub.pads), len(used_slots))
+    for slot in range(n):
+        if used_slots[slot] or not hub.pads[slot].connected:
+            continue
+        if (
+            hub.pads[slot].bustype == bustype
+            and hub.pads[slot].vendor_id == vendor_id
+            and hub.pads[slot].product_id == product_id
+        ):
+            return slot
+    for slot in range(n):
+        if used_slots[slot] or not hub.pads[slot].connected:
+            continue
+        if hub.pads[slot].vendor_id == vendor_id and hub.pads[slot].product_id == product_id:
+            return slot
+    return -1
+
+
 struct HidrawHub(Movable):
     """Manages `/dev/hidraw*` IMU, touchpad, and adaptive-trigger feedback paired with `InputState`."""
     var db: GameControllerDb
@@ -735,6 +765,28 @@ struct HidrawHub(Movable):
         self.db = existing.db^
         self.devices = existing.devices^
         self.scanned_once = existing.scanned_once
+
+    def pair_with_evdev_hub(mut self, hub: EvdevHub) -> Int:
+        """Pairs connected `/dev/hidraw*` devices to live `EvdevHub` gamepad slots by
+        `(bustype, vendor_id, product_id)` so IMU, touchpad, and adaptive-trigger I/O align
+        with the exact evdev slot. Returns number of paired devices."""
+        var used_slots = List[Bool](length=MAX_PADS, fill=False)
+        var paired = 0
+        for i in range(len(self.devices)):
+            if not self.devices[i].connected:
+                continue
+            var slot = pair_slot_for_device(
+                self.devices[i].bustype,
+                self.devices[i].vendor_id,
+                self.devices[i].product_id,
+                hub,
+                used_slots,
+            )
+            if slot >= 0 and slot < MAX_PADS:
+                self.devices[i].pad_slot = slot
+                used_slots[slot] = True
+                paired += 1
+        return paired
 
     def scan_devices(mut self) -> Int:
         self.scanned_once = True
@@ -786,3 +838,18 @@ struct HidrawHub(Movable):
             self.devices[i].close()
         self.devices.clear()
         self.scanned_once = False
+
+
+struct HidrawHubResource(Resource, Movable):
+    """RAII ECS `Resource` wrapping `HidrawHub` for live DualSense/Switch Pro IMU, touchpad,
+    and adaptive-trigger I/O paired with `EvdevHubResource`."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.input.HidrawHubResource")
+    var hub: HidrawHub
+    var enabled: Bool
+
+    def __init__(out self, enabled: Bool = False):
+        self.hub = HidrawHub()
+        self.enabled = enabled
+
+    def __deinit__(deinit self):
+        self.hub.close()

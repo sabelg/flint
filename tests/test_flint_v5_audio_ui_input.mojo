@@ -52,6 +52,13 @@ from flint.platform.os import (
     write_synced,
     make_dirs,
     remove_file,
+    os_tls_alloc,
+    os_tls_free,
+    os_tls_get,
+    os_tls_set,
+    os_mmap_file,
+    os_munmap_file,
+    OS_TLS_INVALID_KEY,
 )
 from flint.platform.android_window import (
     AndroidWindow,
@@ -118,10 +125,17 @@ from flint.platform.kms import (
     R_TTY_FD,
     R_CRTC_SAVED,
     R_TERMIOS_SAVED,
+    R_VT_RELEASE_REQ,
+    R_VT_ACQUIRE_REQ,
+    VT_PROCESS,
+    VT_MODE_BYTES,
+    pack_vt_mode,
 )
 from flint.input.hidraw import (
     GameControllerDb,
     HidrawDevice,
+    HidrawHub,
+    HidrawHubResource,
     HID_PROTO_DUALSENSE,
     HID_PROTO_SWITCH_PRO,
     VID_SONY,
@@ -137,6 +151,8 @@ from flint.input.hidraw import (
     pack_dualsense_adaptive_triggers_report,
 )
 from flint.input.evdev import (
+    EvdevHub,
+    EvdevGamepad,
     classify_evdev_companion_name,
     EVDEV_COMPANION_MOTION,
     EVDEV_COMPANION_TOUCHPAD,
@@ -148,7 +164,21 @@ from flint.platform.speech import (
     SPEECH_PRIO_HIGH,
     SPEECH_PRIO_CRITICAL,
     SPEECH_ROUTE_FORMANT,
+    _build_atspi2_announcement_frame,
+    _dbus_hex_uid,
 )
+from flint.platform.win32_audio import (
+    enumerate_wasapi_output_devices,
+    win32_pack_pkey_device_friendly_name,
+)
+from flint.core.build_info import (
+    pack_elf_note_flint_stamp,
+    parse_elf_note_flint_stamp,
+    read_elf_note_flint_stamp,
+)
+from flint.core.cvars import CVarRegistry
+from flint.devtools.overlays import FlintDevOverlays
+from flint.app.settings import GameSettings
 from flint.platform.xkb import (
     XkbKeymap,
     x11_keysym_to_codepoint,
@@ -252,7 +282,19 @@ from flint.platform.wayland_bridge import (
     set_word,
     word,
 )
-from flint.platform.x11 import X11Window, x11_put16, x11_put32, x11_get16, x11_get32
+from flint.platform.x11 import (
+    X11Window,
+    X11RandrMode,
+    X11RandrOutput,
+    x11_put16,
+    x11_put32,
+    x11_get16,
+    x11_get32,
+    x11_randr_mode_refresh_hz,
+    parse_randr_screen_resources_reply,
+    parse_randr_crtc_info_reply,
+    parse_randr_output_info_reply,
+)
 from flint.platform.vulkan import VulkanGpu, get64, put32, put64
 from flint.platform.amdgpu import GpuBuffer
 from flint.platform.input import (
@@ -5747,6 +5789,272 @@ def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
     gapp.shutdown()
 
 
+def test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover() raises:
+    """Verifies v10 Live-Cutover across KMS, X11 RANDR, OS TLS/MMap, WASAPI, ELF notes, Hidraw, Speech & CVars."""
+    # 1. KMS VT_PROCESS mode struct & VT signal lifecycle transitions
+    var vtm = pack_vt_mode(VT_PROCESS, 10, 12, 0)
+    assert_equal(len(vtm), VT_MODE_BYTES)
+    assert_equal(Int(vtm[0]), Int(VT_PROCESS))
+    assert_equal(Int(vtm[2]), 10)
+    assert_equal(Int(vtm[4]), 12)
+    _ = install_rescue()
+    var kms = KmsWindow()
+    rstore(R_VT_RELEASE_REQ, 1)
+    rstore(R_VT_ACQUIRE_REQ, 0)
+    kms.handle_vt_signals()
+    assert_true(kms.session_paused)
+    assert_equal(rload(R_VT_RELEASE_REQ), 0)
+    var ev1 = kms.poll_lifecycle_event()
+    var ev2 = kms.poll_lifecycle_event()
+    assert_true(ev1.kind != 0 and ev2.kind != 0)
+    rstore(R_VT_ACQUIRE_REQ, 1)
+    kms.handle_vt_signals()
+    assert_false(kms.session_paused)
+    assert_equal(rload(R_VT_ACQUIRE_REQ), 0)
+    kms.close()
+
+    # 2. X11 pure-wire RANDR parsing (ScreenResourcesCurrent, CrtcInfo, OutputInfo) + per-output DPI
+    var hz_144 = x11_randr_mode_refresh_hz(325080000, 2080, 1085, 0)
+    assert_true(hz_144 > 143.0 and hz_144 < 145.0)
+    # Build synthetic RRGetScreenResourcesCurrent reply: 1 crtc, 1 output, 1 mode (2560x1440@144Hz)
+    var sr_hdr = List[UInt8](length=32, fill=0)
+    sr_hdr[0] = UInt8(1)
+    x11_put16(sr_hdr, 16, 1)  # num_crtcs
+    x11_put16(sr_hdr, 18, 1)  # num_outputs
+    x11_put16(sr_hdr, 20, 1)  # num_modes
+    var sr_extra = List[UInt8](length=4 + 4 + 32, fill=0)
+    x11_put32(sr_extra, 0, 0x101)         # crtc id
+    x11_put32(sr_extra, 4, 0x201)         # output id
+    var mo = 8
+    x11_put32(sr_extra, mo, 0x301)          # mode id
+    x11_put16(sr_extra, mo + 4, 2560)       # width
+    x11_put16(sr_extra, mo + 6, 1440)       # height
+    x11_put32(sr_extra, mo + 8, 591840000)  # dot_clock (~144 Hz for 2720x1510)
+    x11_put16(sr_extra, mo + 16, 2720)      # htotal
+    x11_put16(sr_extra, mo + 24, 1510)      # vtotal
+    var sr_parsed = parse_randr_screen_resources_reply(sr_hdr, sr_extra)
+    assert_equal(len(sr_parsed[0]), 1)
+    assert_equal(len(sr_parsed[1]), 1)
+    assert_equal(len(sr_parsed[2]), 1)
+    assert_equal(sr_parsed[2][0].width, 2560)
+    assert_equal(sr_parsed[2][0].height, 1440)
+    assert_true(sr_parsed[2][0].refresh_hz > 143.0 and sr_parsed[2][0].refresh_hz < 145.0)
+
+    var crtc_rep = List[UInt8](length=32, fill=0)
+    crtc_rep[0] = UInt8(1)
+    x11_put16(crtc_rep, 12, 1920)   # x
+    x11_put16(crtc_rep, 14, 0)      # y
+    x11_put16(crtc_rep, 16, 2560)   # w
+    x11_put16(crtc_rep, 18, 1440)   # h
+    x11_put32(crtc_rep, 20, 0x301)  # mode id
+    var crtc_info = parse_randr_crtc_info_reply(crtc_rep)
+    assert_equal(crtc_info[0], 1920)
+    assert_equal(crtc_info[2], 2560)
+    assert_equal(crtc_info[3], 1440)
+    assert_equal(crtc_info[4], 0x301)
+
+    var out_hdr = List[UInt8](length=32, fill=0)
+    out_hdr[0] = UInt8(1)
+    x11_put32(out_hdr, 12, 0x101)  # crtc id
+    x11_put32(out_hdr, 16, 597)    # mm_width (~27" 1440p -> ~109 DPI)
+    x11_put32(out_hdr, 20, 336)    # mm_height
+    out_hdr[24] = UInt8(0)         # RR_Connected
+    var out_extra = List[UInt8](length=8, fill=0)
+    x11_put16(out_extra, 2, 4)     # name_len
+    out_extra[4] = UInt8(68); out_extra[5] = UInt8(80); out_extra[6] = UInt8(45); out_extra[7] = UInt8(49)  # "DP-1"
+    var out_info = parse_randr_output_info_reply(out_hdr, out_extra)
+    assert_equal(out_info[0], 0x101)
+    assert_equal(out_info[1], 597)
+    assert_equal(out_info[2], 336)
+    assert_true(out_info[3])
+    assert_equal(out_info[4], "DP-1")
+
+    var xw = X11Window()
+    var mo_list = List[X11RandrOutput]()
+    mo_list.append(
+        X11RandrOutput(
+            0x201,
+            0x101,
+            "DP-1",
+            True,
+            597,
+            336,
+            0,
+            0,
+            2560,
+            1440,
+            sr_parsed[2][0].refresh_hz,
+            Float32(2560.0 * 25.4 / 597.0),
+        )
+    )
+    xw.randr_outputs = mo_list^
+    xw.window_x = 100
+    xw.window_y = 100
+    xw.width = 1280
+    xw.height = 720
+    xw._sync_active_randr_output()
+    assert_equal(xw.dpi_source, "randr")
+    assert_true(xw.refresh_hz > 143.0 and xw.refresh_hz < 145.0)
+    assert_true(xw.dpi > Float32(108.0) and xw.dpi < Float32(110.0))
+    assert_equal(xw.dpi_scale, Float32(1.25))
+
+    # 3. Cross-OS TLS & mmap_file round-trip
+    var tls_k = os_tls_alloc()
+    assert_true(tls_k != OS_TLS_INVALID_KEY)
+    assert_equal(os_tls_get(tls_k), 0)
+    assert_true(os_tls_set(tls_k, 0x5A5A1234))
+    assert_equal(os_tls_get(tls_k), 0x5A5A1234)
+    assert_true(os_tls_free(tls_k))
+
+    var mm_path = "/tmp/flint_v10_mmap_test.bin"
+    var payload_bytes = List[UInt8]()
+    for b in String("FLINT_V10_MMAP_OK").as_bytes():
+        payload_bytes.append(b)
+    assert_true(write_synced(mm_path, payload_bytes, sync=False))
+    var mapping = os_mmap_file(mm_path, writable=False)
+    assert_true(mapping.valid())
+    assert_equal(mapping.size, len(payload_bytes))
+    var ptr_u8 = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=mapping.addr)
+    assert_equal(ptr_u8[unsafe_offset=0], UInt8(70))   # 'F'
+    assert_equal(ptr_u8[unsafe_offset=16], UInt8(75))  # 'K'
+    _ = os_munmap_file(mapping)
+    assert_false(mapping.valid())
+    _ = remove_file(mm_path)
+
+    # 4. Win32 WASAPI PKEY + enumerate fallback + ELF `.note.flint.stamp`
+    var pkey = win32_pack_pkey_device_friendly_name()
+    assert_equal(len(pkey), 20)
+    assert_equal(Int(pkey[16]), 14)  # PID = 14
+    var wdevs = enumerate_wasapi_output_devices()
+    assert_true(len(wdevs) >= 1)
+    var note_bytes = pack_elf_note_flint_stamp("abc1234 mojo 1.2.0")
+    var parsed_stamp = parse_elf_note_flint_stamp(note_bytes)
+    assert_equal(parsed_stamp, "abc1234 mojo 1.2.0")
+    _ = read_elf_note_flint_stamp()  # safe on binaries with or without embedded PT_NOTE
+
+    # 5. HidrawHub.pair_with_evdev_hub + InputPlugin HidrawHubResource + InputMap KBM prompt non-leakage
+    var ev_hub = EvdevHub(enable_hotplug=False)
+    ev_hub.pads[2].connected = True
+    ev_hub.pads[2].bustype = UInt16(0x0003)
+    ev_hub.pads[2].vendor_id = VID_SONY
+    ev_hub.pads[2].product_id = PID_DUALSENSE
+    var hid_hub = HidrawHub()
+    var ds_dev = HidrawDevice()
+    ds_dev.connected = True
+    ds_dev.bustype = UInt16(0x0003)
+    ds_dev.vendor_id = VID_SONY
+    ds_dev.product_id = PID_DUALSENSE
+    ds_dev.protocol = HID_PROTO_DUALSENSE
+    ds_dev.pad_slot = 0
+    hid_hub.devices.append(ds_dev^)
+    var paired = hid_hub.pair_with_evdev_hub(ev_hub)
+    assert_equal(paired, 1)
+    assert_equal(hid_hub.devices[0].pad_slot, 2)
+    hid_hub.close()
+    ev_hub.close()
+
+    # InputMap.prompt_glyph_for: gamepad-only action must NOT leak "A" onto KBM prompts!
+    var imap_p = InputMap()
+    _ = imap_p.register_action("pad_only_jump", ACTION_BOOL)
+    _ = imap_p.register_action("kbm_and_pad_fire", ACTION_BOOL)
+    var ctx_p = InputContext("game", 10)
+    ctx_p.bind_pad_button("pad_only_jump", PAD_A)
+    ctx_p.bind_pad_button("kbm_and_pad_fire", PAD_X)
+    ctx_p.bind_key("kbm_and_pad_fire", 70)  # 'F'
+    imap_p.add_context(ctx_p^)
+    imap_p.push_context("game")
+    imap_p.active_device = INPUT_DEV_KBM
+    var g_kbm_only_pad = imap_p.prompt_glyph_for("pad_only_jump")
+    assert_equal(g_kbm_only_pad.label, "?")  # Must NEVER leak "A"!
+    var g_kbm_fire = imap_p.prompt_glyph_for("kbm_and_pad_fire")
+    assert_equal(g_kbm_fire.label, "F")
+    imap_p.active_device = INPUT_DEV_XBOX
+    var g_pad_jump = imap_p.prompt_glyph_for("pad_only_jump")
+    assert_equal(g_pad_jump.label, "A")
+
+    # 6. SpeechQueue D-Bus 1.0 signal frame + flush_to_audio_server streaming into AudioServer
+    assert_equal(_dbus_hex_uid(1000), "31303030")
+    var dbus_frame = _build_atspi2_announcement_frame("Shield online", True, UInt32(7))
+    assert_true(len(dbus_frame) >= 64)
+    assert_equal(dbus_frame[0], UInt8(108))  # 'l' little-endian
+    assert_equal(dbus_frame[1], UInt8(4))    # SIGNAL
+    assert_equal(dbus_frame[3], UInt8(1))    # D-Bus protocol v1
+    var sq = SpeechQueue(prefer_atspi2=False)
+    var asrv = AudioServer(sample_rate=48000)
+    _ = sq.enqueue("Alert", priority=SPEECH_PRIO_HIGH, interrupt=True)
+    var streamed_id = sq.flush_to_audio_server(asrv, allow_atspi2=False)
+    assert_true(streamed_id >= 0)
+    assert_equal(sq.audio_clips_streamed, 1)
+    assert_true(sq.active_audio_handle.is_valid())
+    assert_equal(sq.last_route(), SPEECH_ROUTE_FORMANT)
+    _ = asrv^
+
+    # 7. FLINT_CVARS startup parsing, VSync swapchain recreate, input/UI forwarding & unified FlintDevOverlays
+    var env_kb = List[UInt8]()
+    for b in String("FLINT_CVARS").as_bytes():
+        env_kb.append(b)
+    env_kb.append(UInt8(0))
+    var env_vb = List[UInt8]()
+    for b in String("r.lod_bias=1.5,r.anisotropy=4,input.mouse_sensitivity=2.25,input.invert_y=1,ui.subtitles=0,ui.caption_size=27,ui.language=ja").as_bytes():
+        env_vb.append(b)
+    env_vb.append(UInt8(0))
+    _ = external_call["setenv", Int32](env_kb.unsafe_ptr(), env_vb.unsafe_ptr(), Int32(1))
+    var app_c = EngineApp(AppConfig(title="v10-cvar-test", headless=True))
+    app_c.insert_resource[GameSettings](GameSettings())
+    app_c.insert_resource[FlintDevOverlays](FlintDevOverlays())
+    var gcfg_c = GameRuntimeConfig(
+        title="v10-cvar-test",
+        width=128,
+        height=96,
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+    )
+    add_game_plugins(app_c, gcfg_c)
+    _ = external_call["unsetenv", Int32](env_kb.unsafe_ptr())
+
+    # Verify HidrawHubResource was installed by InputPlugin
+    assert_true(app_c.resources.has[HidrawHubResource]())
+    # Verify FLINT_CVARS took effect at startup + FlintDevOverlays bound to shared ECS CVarRegistry
+    var ov_p = app_c.resources.get_ptr[FlintDevOverlays]()
+    assert_true(Bool(ov_p) and ov_p.value()[unsafe_offset=0].has_bound_cvars())
+    var cv_p = app_c.resources.get_ptr_mut[CVarRegistry]()
+    assert_true(Bool(cv_p))
+    # Bind a mouse-delta action to InputMap so we verify live forwarding
+    var im_p = app_c.resources.get_ptr_mut[InputMap]()
+    assert_true(Bool(im_p))
+    _ = im_p.value()[unsafe_offset=0].register_action("look", ACTION_AXIS2D)
+    var look_ctx = InputContext("look_ctx", 1)
+    look_ctx.bind_mouse_look("look")
+    im_p.value()[unsafe_offset=0].add_context(look_ctx^)
+    im_p.value()[unsafe_offset=0].push_context("look_ctx")
+    # Run one frame so _sys_cvar_runtime_sync applies everything
+    app_c.step_one_frame(Float32(1.0 / 60.0))
+    var st_p = app_c.resources.get_ptr[GamePresentStateResource]()
+    assert_true(Bool(st_p))
+    assert_true(abs(st_p.value()[unsafe_offset=0].applied_lod_bias - Float32(1.5)) < Float32(0.01))
+    assert_equal(st_p.value()[unsafe_offset=0].applied_anisotropy, 4)
+    assert_true(abs(st_p.value()[unsafe_offset=0].applied_mouse_sensitivity - Float32(2.25)) < Float32(0.01))
+    assert_true(st_p.value()[unsafe_offset=0].applied_invert_y)
+    assert_false(st_p.value()[unsafe_offset=0].hud_accessibility.subtitles_enabled)
+    assert_true(abs(st_p.value()[unsafe_offset=0].hud_accessibility.text_scale - Float32(1.5)) < Float32(0.02))
+    assert_equal(st_p.value()[unsafe_offset=0].applied_ui_language, "ja")
+    assert_true(abs(im_p.value()[unsafe_offset=0].contexts[0].bindings[0].curve.sensitivity - Float32(2.25)) < Float32(0.01))
+    assert_true(im_p.value()[unsafe_offset=0].contexts[0].bindings[0].curve.invert_y)
+
+    # Flip video.vsync via CVarRegistry and verify swapchain recreate fires
+    var rend_p = app_c.resources.get_ptr[ScalableRenderer]()
+    assert_true(Bool(rend_p))
+    var gen_before = rend_p.value()[unsafe_offset=0].surface.resize_generations
+    var rec_before = st_p.value()[unsafe_offset=0].vsync_recreations
+    var h_vs = cv_p.value()[unsafe_offset=0].find_handle("video.vsync")
+    assert_true(h_vs.valid())
+    _ = cv_p.value()[unsafe_offset=0].set_bool(h_vs, not st_p.value()[unsafe_offset=0].vsync)
+    app_c.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(st_p.value()[unsafe_offset=0].vsync_recreations, rec_before + 1)
+    assert_true(rend_p.value()[unsafe_offset=0].surface.resize_generations > gen_before)
+    app_c.shutdown()
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -5792,6 +6100,8 @@ def main() raises:
     print("[PASS] (r) v8 Win32 OS Wiring, KMS Pause/Atomic/VRR/Cursor2, Android/iOS Bridges, Hidraw/Evdev, Multi-Slot InputMap & SpeechQueue")
     test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins()
     print("[PASS] (s) v9 Cross-OS OS/AAudio/AVAudioSession/AudioPause, iOS Touch/ABI, WindowStateResource Facade, XKB xkb_types/modifier_map & Kit Plugins")
+    test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover()
+    print("[PASS] (t) v10 KMS VT_PROCESS/HW-Cursor, X11 RANDR, OS TLS/MMap, WASAPI/ELF-Note, Hidraw/Speech/KBM-Prompt & FLINT_CVARS/VSync/Overlays")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

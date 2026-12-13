@@ -326,6 +326,27 @@ comptime K_MEDIUMRAW: Int = 2
 comptime TCGETS: Int = 0x5401
 comptime TCSETS: Int = 0x5402
 comptime TERMIOS_BYTES: Int = 64  # struct termios is 36 bytes; room to spare
+comptime VT_GETMODE: Int = 0x5601
+comptime VT_SETMODE: Int = 0x5602
+comptime VT_RELDISP: Int = 0x5605
+comptime VT_AUTO: Int = 0x00
+comptime VT_PROCESS: Int = 0x01
+comptime VT_ACKACQ: Int = 0x02
+comptime VT_MODE_BYTES: Int = 8  # struct vt_mode: u8 mode, u8 waitv, s16 relsig, s16 acqsig, s16 frsig
+comptime KMS_SIGUSR1: Int = 10
+comptime KMS_SIGUSR2: Int = 12
+comptime HW_CURSOR_DIM: Int = 64
+
+
+def pack_vt_mode(mode: Int, relsig: Int = 0, acqsig: Int = 0, waitv: Int = 0, frsig: Int = 0) -> List[UInt8]:
+    """Packs 8-byte Linux `struct vt_mode` for `VT_SETMODE` (`VT_PROCESS` / `VT_AUTO`)."""
+    var buf = List[UInt8](length=VT_MODE_BYTES, fill=0)
+    buf[0] = UInt8(mode & 0xFF)
+    buf[1] = UInt8(waitv & 0xFF)
+    kput16(buf, 2, relsig)
+    kput16(buf, 4, acqsig)
+    kput16(buf, 6, frsig)
+    return buf^
 
 comptime EV_SYN: Int = 0
 comptime EV_KEY: Int = 1
@@ -662,8 +683,12 @@ comptime R_STOP: Int = 64  # termination signals received
 comptime R_TERMIOS_SAVED: Int = 72
 comptime R_HANDLERS: Int = 80
 comptime R_CONNECTOR: Int = 96  # u32, the connector list SETCRTC points at
+comptime R_VT_MODE_SAVED: Int = 104  # 1 when R_SAVED_VT_MODE holds the previous struct vt_mode
+comptime R_VT_RELEASE_REQ: Int = 112  # 1 when SIGUSR1 (VT_PROCESS release) arrived
+comptime R_VT_ACQUIRE_REQ: Int = 120  # 1 when SIGUSR2 (VT_PROCESS acquire) arrived
 comptime R_SAVED_CRTC: Int = 128  # DRM_CRTC_BYTES
 comptime R_SAVED_TERMIOS: Int = 256  # TERMIOS_BYTES
+comptime R_SAVED_VT_MODE: Int = 320  # VT_MODE_BYTES (8 bytes)
 comptime R_OLD_ACTIONS: Int = 512  # one struct sigaction (152 bytes) per signal slot
 comptime SIGACTION_BYTES: Int = 152
 comptime R_ZERO_ACTION: Int = 2560  # a zeroed struct sigaction: SIG_DFL
@@ -846,6 +871,8 @@ def kms_restore_console():
         _ = sys(SYS_IOCTL, drm, DRM_IOCTL_DROP_MASTER, Int(0))
     var tty = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_TTY_FD)[unsafe_offset=0]
     if tty >= 0:
+        if Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_VT_MODE_SAVED)[unsafe_offset=0] == 1:
+            _ = sys(SYS_IOCTL, tty, VT_SETMODE, base + R_SAVED_VT_MODE)
         if Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_TERMIOS_SAVED)[unsafe_offset=0] == 1:
             _ = sys(SYS_IOCTL, tty, TCSETS, base + R_SAVED_TERMIOS)
         var kb = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_OLD_KB_MODE)[unsafe_offset=0]
@@ -853,6 +880,20 @@ def kms_restore_console():
             _ = sys(SYS_IOCTL, tty, KDSKBMODE, Int(kb))
         var kd = Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_OLD_KD_MODE)[unsafe_offset=0]
         _ = sys(SYS_IOCTL, tty, KDSETMODE, Int(kd if kd >= 0 else KD_TEXT))
+
+
+def kms_on_vt_signal(signal: Int32, info: Int, context: Int) abi("C"):
+    """Async-signal-safe `VT_PROCESS` handler for `SIGUSR1` (release) and `SIGUSR2` (acquire)."""
+    _ = info
+    _ = context
+    var base = _rescue_base()
+    if base == 0:
+        return
+    var num = Int(signal)
+    if num == KMS_SIGUSR1:
+        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_VT_RELEASE_REQ)[unsafe_offset=0] = 1
+    elif num == KMS_SIGUSR2:
+        Pointer[Int, origin=MutAnyOrigin](unsafe_from_address=base + R_VT_ACQUIRE_REQ)[unsafe_offset=0] = 1
 
 
 def kms_on_signal(signal: Int32, info: Int, context: Int) abi("C"):
@@ -1011,9 +1052,16 @@ struct KmsWindow(WindowBackend):
     var vrr_enabled: Bool
     var vrr_prop_id: Int
     var hw_cursor_handle: Int
+    var hw_cursor_map: Int
+    var hw_cursor_size: Int
+    var hw_cursor_pitch: Int
     var hw_cursor_w: Int
     var hw_cursor_h: Int
     var hw_cursor_active: Bool
+    var hw_cursor_shown: Bool
+    var hw_cursor_last_x: Int
+    var hw_cursor_last_y: Int
+    var vt_process_active: Bool
 
     def __init__(out self):
         self.drm_fd = -1
@@ -1088,9 +1136,16 @@ struct KmsWindow(WindowBackend):
         self.vrr_enabled = False
         self.vrr_prop_id = 0
         self.hw_cursor_handle = 0
+        self.hw_cursor_map = 0
+        self.hw_cursor_size = 0
+        self.hw_cursor_pitch = 0
         self.hw_cursor_w = 0
         self.hw_cursor_h = 0
         self.hw_cursor_active = False
+        self.hw_cursor_shown = False
+        self.hw_cursor_last_x = -1
+        self.hw_cursor_last_y = -1
+        self.vt_process_active = False
 
     def __init__(out self, *, deinit move: Self):
         self.drm_fd = move.drm_fd
@@ -1165,9 +1220,16 @@ struct KmsWindow(WindowBackend):
         self.vrr_enabled = move.vrr_enabled
         self.vrr_prop_id = move.vrr_prop_id
         self.hw_cursor_handle = move.hw_cursor_handle
+        self.hw_cursor_map = move.hw_cursor_map
+        self.hw_cursor_size = move.hw_cursor_size
+        self.hw_cursor_pitch = move.hw_cursor_pitch
         self.hw_cursor_w = move.hw_cursor_w
         self.hw_cursor_h = move.hw_cursor_h
         self.hw_cursor_active = move.hw_cursor_active
+        self.hw_cursor_shown = move.hw_cursor_shown
+        self.hw_cursor_last_x = move.hw_cursor_last_x
+        self.hw_cursor_last_y = move.hw_cursor_last_y
+        self.vt_process_active = move.vt_process_active
 
     def __deinit__(deinit self):
         self.close()
@@ -1237,6 +1299,13 @@ struct KmsWindow(WindowBackend):
         self.for_vulkan = True
         self.flip_pending = False
         self.resize_pointer_space(sc.width, sc.height)
+        if not self.atomic_enabled:
+            _ = self.enable_atomic_modeset()
+        if self.vrr_capable and not self.vrr_enabled and not env_flag("FLINT_KMS_NO_VRR"):
+            _ = self.set_vrr_enabled(True)
+        if self.hw_cursor_handle == 0:
+            _ = self.create_hw_cursor()
+        self.sync_hardware_cursor()
         return sc^
 
     def detach_vulkan(mut self, mut vk: VulkanGpu) -> Bool:
@@ -1647,7 +1716,109 @@ struct KmsWindow(WindowBackend):
                 self.hw_cursor_w = width
                 self.hw_cursor_h = height
             self.hw_cursor_active = bo_handle != 0
+            self.hw_cursor_shown = bo_handle != 0
+            if bo_handle != 0:
+                self.hw_cursor_last_x = x
+                self.hw_cursor_last_y = y
         return ok
+
+    def create_hw_cursor(mut self) -> Bool:
+        """Allocates a 64x64 ARGB8888 dumb BO, rasterizes an arrow pointer, and binds it via `set_hardware_cursor`."""
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0:
+            return False
+        if self.hw_cursor_handle != 0:
+            return True
+        var create = List[UInt8](length=DRM_CREATE_DUMB_BYTES, fill=0)
+        kput32(create, 0, HW_CURSOR_DIM)
+        kput32(create, 4, HW_CURSOR_DIM)
+        kput32(create, 8, 32)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_create_dumb(), create):
+            return False
+        var handle = kget32(create, 16)
+        var pitch = kget32(create, 20)
+        var size = kget64(create, 24)
+        var map_req = List[UInt8](length=DRM_MAP_DUMB_BYTES, fill=0)
+        kput32(map_req, 0, handle)
+        if not drm_ioctl(self.drm_fd, drm_ioctl_map_dumb(), map_req):
+            var drop = List[UInt8](length=4, fill=0)
+            kput32(drop, 0, handle)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_dumb(), drop)
+            return False
+        var addr = external_call["mmap", Int](Int(0), size, Int32(3), Int32(1), Int32(self.drm_fd), kget64(map_req, 8))
+        if addr == -1 or addr == 0:
+            var drop = List[UInt8](length=4, fill=0)
+            kput32(drop, 0, handle)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_dumb(), drop)
+            return False
+        _ = external_call["memset", Int](addr, Int32(0), size)
+        # Rasterize a crisp 20px premultiplied ARGB8888 arrow with dark outline (hotspot 0, 0).
+        var arrow_h = 20
+        for dy in range(arrow_h):
+            var span = (dy * 2) // 3 + 1
+            for dx in range(span):
+                if dx >= HW_CURSOR_DIM or dy >= HW_CURSOR_DIM:
+                    continue
+                var edge = dx == 0 or dx == span - 1 or dy == arrow_h - 1
+                var px = UInt32(0xFF101010) if edge else UInt32(0xFFF2F5F8)
+                Pointer[UInt32, origin=MutAnyOrigin](unsafe_from_address=addr + dy * pitch + dx * 4)[unsafe_offset=0] = px
+        self.hw_cursor_handle = handle
+        self.hw_cursor_map = addr
+        self.hw_cursor_size = size
+        self.hw_cursor_pitch = pitch
+        self.hw_cursor_w = HW_CURSOR_DIM
+        self.hw_cursor_h = HW_CURSOR_DIM
+        var want_show = not self.pointer_locked and self.cursor_visible
+        if want_show:
+            var ok = self.set_hardware_cursor(
+                handle, HW_CURSOR_DIM, HW_CURSOR_DIM, Int(self.cursor_x), Int(self.cursor_y), 0, 0, False
+            )
+            if not ok:
+                self.destroy_hw_cursor()
+                return False
+        return True
+
+    def sync_hardware_cursor(mut self):
+        """Synchronizes DRM hardware cursor plane visibility and position (works in both CPU KMS and KMS-Vulkan)."""
+        if self.drm_fd < 0 or self.session_paused or self.crtc_id <= 0 or self.hw_cursor_handle == 0:
+            return
+        var want_show = not self.pointer_locked and self.cursor_visible
+        if not want_show:
+            if self.hw_cursor_shown:
+                _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+                self.hw_cursor_shown = False
+                self.hw_cursor_active = False
+            return
+        var ix = Int(self.cursor_x)
+        var iy = Int(self.cursor_y)
+        if not self.hw_cursor_shown:
+            _ = self.set_hardware_cursor(
+                self.hw_cursor_handle, self.hw_cursor_w, self.hw_cursor_h, ix, iy, 0, 0, False
+            )
+        elif ix != self.hw_cursor_last_x or iy != self.hw_cursor_last_y:
+            _ = self.set_hardware_cursor(
+                self.hw_cursor_handle, self.hw_cursor_w, self.hw_cursor_h, ix, iy, 0, 0, True
+            )
+
+    def destroy_hw_cursor(mut self):
+        """Hides and frees the 64x64 ARGB8888 hardware cursor dumb BO."""
+        if self.drm_fd >= 0 and self.crtc_id > 0 and self.hw_cursor_shown:
+            _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+        if self.hw_cursor_map != 0 and self.hw_cursor_size > 0:
+            _ = external_call["munmap", Int32](self.hw_cursor_map, self.hw_cursor_size)
+        if self.drm_fd >= 0 and self.hw_cursor_handle != 0:
+            var drop = List[UInt8](length=4, fill=0)
+            kput32(drop, 0, self.hw_cursor_handle)
+            _ = drm_ioctl(self.drm_fd, drm_ioctl_destroy_dumb(), drop)
+        self.hw_cursor_handle = 0
+        self.hw_cursor_map = 0
+        self.hw_cursor_size = 0
+        self.hw_cursor_pitch = 0
+        self.hw_cursor_w = 0
+        self.hw_cursor_h = 0
+        self.hw_cursor_active = False
+        self.hw_cursor_shown = False
+        self.hw_cursor_last_x = -1
+        self.hw_cursor_last_y = -1
 
     def choose_output(mut self, fd: Int) -> Bool:
         """The first connected connector with a mode, an encoder and a CRTC."""
@@ -1794,23 +1965,32 @@ struct KmsWindow(WindowBackend):
     # -- console --------------------------------------------------------------
 
     def save_console(mut self):
-        """Remember the VT's display mode, keyboard mode and termios before anything changes them."""
+        """Remember the VT's display mode, keyboard mode, VT mode, and termios before anything changes them."""
         self.tty_fd = open_controlling_vt()
         rstore(R_TTY_FD, self.tty_fd)
         if self.tty_fd < 0:
             return
         rstore(R_OLD_KD_MODE, ioctl_read_int(self.tty_fd, KDGETMODE))
         rstore(R_OLD_KB_MODE, ioctl_read_int(self.tty_fd, KDGKBMODE))
+        var vtm = List[UInt8](length=VT_MODE_BYTES, fill=0)
+        if drm_ioctl(self.tty_fd, VT_GETMODE, vtm):
+            for index in range(VT_MODE_BYTES):
+                rstore_byte(R_SAVED_VT_MODE + index, vtm[index])
+            rstore(R_VT_MODE_SAVED, 1)
         var termios = List[UInt8](length=TERMIOS_BYTES, fill=0)
         if drm_ioctl(self.tty_fd, TCGETS, termios):
             for index in range(TERMIOS_BYTES):
                 rstore_byte(R_SAVED_TERMIOS + index, termios[index])
             rstore(R_TERMIOS_SAVED, 1)
+        rstore(R_VT_RELEASE_REQ, 0)
+        rstore(R_VT_ACQUIRE_REQ, 0)
         rstore(R_ACTIVE, 1)
 
     def claim_console(mut self):
         """KD_GRAPHICS so the text console stops drawing; raw key codes from the VT unless
-        the keyboard comes from evdev (always the case under logind, which turns it off)."""
+        the keyboard comes from evdev (always the case under logind, which turns it off).
+        When running without logind, installs `VT_SETMODE` (`VT_PROCESS`) with `SIGUSR1`/`SIGUSR2`
+        so Ctrl+Alt+Fn VT switches drop/re-acquire DRM master cleanly via `VT_RELDISP`."""
         if self.tty_fd < 0:
             return
         var termios = List[UInt8](length=TERMIOS_BYTES, fill=0)
@@ -1833,7 +2013,57 @@ struct KmsWindow(WindowBackend):
         elif not self.using_logind:
             # evdev keyboards are readable: keep the VT from also turning them into text.
             _ = ioctl_value(self.tty_fd, KDSKBMODE, 0x04)  # K_OFF
+        if not self.using_logind:
+            var action = List[Int](length=19, fill=0)
+            Pointer[KmsSignalHandler, origin=MutAnyOrigin](unsafe_from_address=Int(action.unsafe_ptr()))[unsafe_offset=0] = kms_on_vt_signal
+            action[17] = SA_SIGINFO | SA_ONSTACK
+            var sig1_ok = set_signal_action(Int32(KMS_SIGUSR1), Int(action.unsafe_ptr()), Int(0)) == 0
+            var sig2_ok = set_signal_action(Int32(KMS_SIGUSR2), Int(action.unsafe_ptr()), Int(0)) == 0
+            _ = action^
+            if sig1_ok and sig2_ok:
+                var vtm = pack_vt_mode(VT_PROCESS, KMS_SIGUSR1, KMS_SIGUSR2)
+                if drm_ioctl(self.tty_fd, VT_SETMODE, vtm):
+                    self.vt_process_active = True
         _ = ioctl_value(self.tty_fd, KDSETMODE, KD_GRAPHICS)
+
+    def handle_vt_signals(mut self):
+        """Processes pending `VT_PROCESS` release (`SIGUSR1`) and acquire (`SIGUSR2`) VT switches."""
+        if self.using_logind or not rescue_ready():
+            return
+        if rload(R_VT_RELEASE_REQ) != 0:
+            rstore(R_VT_RELEASE_REQ, 0)
+            if self.drm_fd >= 0:
+                if self.hw_cursor_shown:
+                    _ = self.set_hardware_cursor(0, 0, 0, 0, 0, 0, 0, False)
+                    self.hw_cursor_shown = False
+                _ = ioctl_value(self.drm_fd, DRM_IOCTL_DROP_MASTER, 0)
+            if not self.session_paused:
+                self.vt_switch_count += 1
+            self.session_paused = True
+            self.focused = False
+            self.flip_pending = False
+            if self.tty_fd >= 0:
+                _ = ioctl_value(self.tty_fd, VT_RELDISP, 1)
+            self._push_lifecycle(LIFECYCLE_PAUSE, self.width, self.height, KMS_SIGUSR1)
+            self._push_lifecycle(LIFECYCLE_SURFACE_LOST, 0, 0, KMS_SIGUSR1)
+        if rload(R_VT_ACQUIRE_REQ) != 0:
+            rstore(R_VT_ACQUIRE_REQ, 0)
+            if self.tty_fd >= 0:
+                _ = ioctl_value(self.tty_fd, VT_RELDISP, VT_ACKACQ)
+            if self.drm_fd >= 0:
+                _ = ioctl_value(self.drm_fd, DRM_IOCTL_SET_MASTER, 0)
+            self.session_paused = False
+            self.focused = True
+            if self.vrr_capable and self.vrr_enabled:
+                _ = self.set_vrr_enabled(True)
+            if not self.for_vulkan and self.drm_fd >= 0:
+                if len(self.fb_ids) == 2:
+                    _ = self.set_crtc(self.front)
+                elif self.crtc_id > 0 and self.connector_id > 0:
+                    _ = self.start_cpu_present()
+            self.sync_hardware_cursor()
+            self._push_lifecycle(LIFECYCLE_RESUME, self.width, self.height, KMS_SIGUSR2)
+            self._push_lifecycle(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, KMS_SIGUSR2)
 
     def keep_input_device(mut self, fd: Int) -> Bool:
         """Keep a mouse or keyboard; close anything else. True when kept."""
@@ -2055,6 +2285,11 @@ struct KmsWindow(WindowBackend):
         _ = self.evdev.discover_initial()
         if self.input_note.byte_length() > 0:
             print("FLINT_KMS_INPUT " + self.input_note)
+        # Enable DRM atomic modesetting, VRR (when panel advertises vrr_capable), and 64x64 ARGB hardware cursor.
+        _ = self.enable_atomic_modeset()
+        if self.vrr_capable and not env_flag("FLINT_KMS_NO_VRR"):
+            _ = self.set_vrr_enabled(True)
+        _ = self.create_hw_cursor()
         if self.for_vulkan:
             # Vulkan takes the connector itself; the first modeset is its swapchain's.
             self.last_flip_at = get_time()
@@ -2066,6 +2301,7 @@ struct KmsWindow(WindowBackend):
             self.last_error = "DRM_IOCTL_MODE_SETCRTC failed (errno " + String(Int(last_errno())) + ")"
             self.close()
             return False
+        self.sync_hardware_cursor()
         self.front = 0
         self.last_flip_at = get_time()
         return True
@@ -2074,6 +2310,7 @@ struct KmsWindow(WindowBackend):
         var had_console_or_drm = self.drm_fd >= 0 or self.tty_fd >= 0
         if self.drm_fd >= 0:
             self.wait_flip(100)
+            self.destroy_hw_cursor()
             if self.hdr_metadata_blob_id > 0:
                 var drop_blob = List[UInt8](length=DRM_DESTROY_BLOB_BYTES, fill=0)
                 kput32(drop_blob, 0, self.hdr_metadata_blob_id)
@@ -2114,6 +2351,10 @@ struct KmsWindow(WindowBackend):
             rstore(R_TTY_FD, -1)
             rstore(R_CRTC_SAVED, 0)
             rstore(R_TERMIOS_SAVED, 0)
+            rstore(R_VT_MODE_SAVED, 0)
+            rstore(R_VT_RELEASE_REQ, 0)
+            rstore(R_VT_ACQUIRE_REQ, 0)
+        self.vt_process_active = False
         self.flip_pending = False
 
     # -- presenting --------------------------------------------------------------
@@ -2187,6 +2428,8 @@ struct KmsWindow(WindowBackend):
 
     def draw_cursor(mut self, source_width: Int, source_height: Int, buffer: Int):
         """A small arrow at the pointer, since a bare display has no cursor of its own."""
+        if self.hw_cursor_active and self.hw_cursor_shown:
+            return
         if self.pointer_locked or not self.cursor_visible or len(self.input_fds) == 0:
             return
         var has_mouse = False
@@ -2214,6 +2457,7 @@ struct KmsWindow(WindowBackend):
     def present(mut self, mut pixels: List[UInt32], source_width: Int, source_height: Int):
         if self.session_paused:
             return
+        self.sync_hardware_cursor()
         if len(self.fb_ids) != 2:
             if kms_stop_requested():
                 self.close_requested = True
@@ -2315,6 +2559,8 @@ struct KmsWindow(WindowBackend):
                 if ev.kind == LOGIND_EVENT_NONE:
                     break
                 self.handle_logind_event(ev)
+        else:
+            self.handle_vt_signals()
         if self.session_paused:
             return
         self.evdev.poll(input)
@@ -2335,6 +2581,7 @@ struct KmsWindow(WindowBackend):
             else:
                 input.move_mouse(self.cursor_x, self.cursor_y)
             self.pending_moved = False
+        self.sync_hardware_cursor()
         self.pending_rel_x = 0
         self.pending_rel_y = 0
         for index in range(len(self.pending_buttons)):
@@ -2357,9 +2604,11 @@ struct KmsWindow(WindowBackend):
         self.pointer_locked = active
         self.pending_rel_x = 0
         self.pending_rel_y = 0
+        self.sync_hardware_cursor()
 
     def hide_cursor(mut self):
         self.cursor_visible = False
+        self.sync_hardware_cursor()
 
     def toggle_fullscreen(mut self):
         """Always fullscreen: there is nothing else on a bare display."""

@@ -136,6 +136,16 @@ if [[ "$pr_fast" -eq 1 ]]; then
     python3 tools/flint_cli.py ci-plan --base "$pr_base" --json > "$LOG_DIR/ci_plan.json"
     python3 tools/flint_cli.py ci-plan --base "$pr_base"
 
+    # Bootstrap precompiled build/pkgs/flint/*.mojoc layer cache so subsequent PR builds share cached layers
+    if [[ "${FLINT_USE_MOJOPKG:-1}" == "1" ]]; then
+        stamp "Bootstrapping precompiled layer cache (flint.sh pkg-cache)"
+        if ! bash "${ROOT}/tools/flint.sh" pkg-cache > "$LOG_DIR/pkg_cache.log" 2>&1; then
+            stamp "WARN: pkg-cache exited non-zero (see build/ci-logs/pkg_cache.log); continuing in source mode"
+        else
+            tail -n 2 "$LOG_DIR/pkg_cache.log"
+        fi
+    fi
+
     # Run Pure-Mojo deterministic decoder fuzzer (fast corpus + mutation check)
     stamp "Running Pure-Mojo decoder fuzzer (flint fuzz --iters 64)"
     if ! python3 tools/flint_cli.py fuzz --iters 64 --target all > "$LOG_DIR/fuzz.log" 2>&1; then
@@ -235,10 +245,12 @@ if [[ "$pr_fast" -eq 1 ]]; then
             fi
             tail -n 3 "$LOG_DIR/gate_verify.log"
         elif [[ "${#_plan_labs[@]}" -gt 0 ]]; then
-            stamp "Enforcing Pure-Mojo perf_history gate via gate_verify.mojo --perf-only --impacted-labs (fail-closed on checked==0)"
-            if ! FLINT_GATE_NO_RERUN=1 "$_gv_bin" --perf-only --impacted-labs --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
+            _plan_labs_csv="$(IFS=,; echo "${_plan_labs[*]}")"
+            stamp "Enforcing Pure-Mojo perf_history gate via gate_verify.mojo --perf-only --impacted-labs ${_plan_labs_csv} (fail-closed on checked==0)"
+            if ! FLINT_GATE_NO_RERUN=1 FLINT_IMPACTED_LABS="$_plan_labs_csv" \
+                "$_gv_bin" --perf-only --impacted-labs "$_plan_labs_csv" --no-rerun > "$LOG_DIR/gate_verify.log" 2>&1; then
                 tail -n 30 "$LOG_DIR/gate_verify.log"
-                stamp "FAIL gate_verify.mojo --perf-only --impacted-labs"
+                stamp "FAIL gate_verify.mojo --perf-only --impacted-labs ${_plan_labs_csv}"
                 exit 1
             fi
             tail -n 3 "$LOG_DIR/gate_verify.log"

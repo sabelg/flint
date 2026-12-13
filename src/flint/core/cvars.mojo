@@ -20,6 +20,7 @@ from std.math import abs, isfinite, max, min
 from flint.app.engine_app import Resource
 from flint.core.memory import MEM_TAGS, mem_tag_key, default_budget_mib
 from flint.ecs.world import comp_hash64
+from flint.platform.os import env_now
 
 comptime CVAR_DEBUG_DRAW: Int = 0
 comptime CVAR_DEBUG_PLAYER: Int = 1
@@ -885,6 +886,14 @@ struct CVarRegistry(Resource, Copyable, Movable):
                 continue
             applied += 1
         return applied
+
+    def apply_env(mut self, env_name: String = "FLINT_CVARS") -> Int:
+        """Reads `getenv(env_name)` (default `FLINT_CVARS`) and applies comma-separated
+        `name=value` or boolean flag overrides onto this registry. Returns applied count."""
+        var raw = env_now(env_name)
+        if raw.byte_length() == 0:
+            return 0
+        return self.apply(raw)
 
 
 comptime ConsoleVars = CVarRegistry

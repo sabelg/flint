@@ -51,8 +51,14 @@ comptime WAIT_TIMEOUT: UInt32 = 0x00000102
 
 # WASAPI COM vtable indices (64-bit)
 comptime VTBL_IUNKNOWN_RELEASE: Int = 2
+comptime VTBL_ENUM_ENUM_AUDIO_ENDPOINTS: Int = 3
 comptime VTBL_ENUM_GET_DEFAULT_ENDPOINT: Int = 4
+comptime VTBL_COLLECTION_GET_COUNT: Int = 3
+comptime VTBL_COLLECTION_ITEM: Int = 4
 comptime VTBL_DEVICE_ACTIVATE: Int = 3
+comptime VTBL_DEVICE_OPEN_PROPERTY_STORE: Int = 4
+comptime VTBL_DEVICE_GET_ID: Int = 5
+comptime VTBL_PROPSTORE_GET_VALUE: Int = 5
 comptime VTBL_CLIENT_INITIALIZE: Int = 3
 comptime VTBL_CLIENT_GET_BUFFER_SIZE: Int = 4
 comptime VTBL_CLIENT_GET_CURRENT_PADDING: Int = 6
@@ -64,6 +70,10 @@ comptime VTBL_CLIENT_SET_EVENT_HANDLE: Int = 13
 comptime VTBL_CLIENT_GET_SERVICE: Int = 14
 comptime VTBL_RENDER_GET_BUFFER: Int = 3
 comptime VTBL_RENDER_RELEASE_BUFFER: Int = 4
+
+comptime DEVICE_STATE_ACTIVE: UInt32 = 0x00000001
+comptime STGM_READ: UInt32 = 0x00000000
+comptime VT_LPWSTR: UInt16 = 31
 
 
 @always_inline
@@ -807,17 +817,216 @@ struct Win32AudioDeviceDesc(Copyable, Movable):
     var is_default: Bool
 
 
+def win32_pack_pkey_device_friendly_name() -> List[UInt8]:
+    """Packs the 20-byte Win32 `PROPERTYKEY` `PKEY_Device_FriendlyName`
+    (`{A45C254E-DF1C-4EFD-8020-67D146A850E0}`, pid=14)."""
+    var guid = win32_pack_guid(0xA45C254E, 0xDF1C, 0x4EFD, 0x80, 0x20, 0x67, 0xD1, 0x46, 0xA8, 0x50, 0xE0)
+    var pkey = List[UInt8](length=20, fill=0)
+    for i in range(16):
+        pkey[i] = guid[i]
+    _wa_put32(pkey, 16, UInt32(14))
+    return pkey^
+
+
+def _read_utf16le_ptr(ptr: Int, max_units: Int = 512) -> String:
+    """Reads a null-terminated UTF-16LE `LPWSTR` from raw memory address `ptr` into UTF-8."""
+    if ptr == 0 or max_units <= 0:
+        return String()
+    var out = List[UInt8]()
+    var p = Pointer[UInt16, origin=ImmutAnyOrigin](unsafe_from_address=ptr)
+    var i = 0
+    while i < max_units:
+        var u0 = UInt32(p[unsafe_offset=i])
+        if u0 == 0:
+            break
+        var cp = u0
+        if u0 >= 0xD800 and u0 <= 0xDBFF and i + 1 < max_units:
+            var u1 = UInt32(p[unsafe_offset=i + 1])
+            if u1 >= 0xDC00 and u1 <= 0xDFFF:
+                cp = 0x10000 + (((u0 - 0xD800) << 10) | (u1 - 0xDC00))
+                i += 1
+        if cp < 0x80:
+            out.append(UInt8(cp))
+        elif cp < 0x800:
+            out.append(UInt8(0xC0 | (cp >> 6)))
+            out.append(UInt8(0x80 | (cp & 0x3F)))
+        elif cp < 0x10000:
+            out.append(UInt8(0xE0 | (cp >> 12)))
+            out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+            out.append(UInt8(0x80 | (cp & 0x3F)))
+        else:
+            out.append(UInt8(0xF0 | (cp >> 18)))
+            out.append(UInt8(0x80 | ((cp >> 12) & 0x3F)))
+            out.append(UInt8(0x80 | ((cp >> 6) & 0x3F)))
+            out.append(UInt8(0x80 | (cp & 0x3F)))
+        i += 1
+    return String(unsafe_from_utf8=out)
+
+
+def _com_release(obj: Int):
+    if obj == 0:
+        return
+    var fn_r = _com_vtable_fn(obj, VTBL_IUNKNOWN_RELEASE)
+    if fn_r != 0:
+        comptime RelComFn = def(Int) thin abi("C") -> UInt32
+        _ = Pointer(to=fn_r).unsafe_bitcast[RelComFn]()[unsafe_offset=0](obj)
+
+
 def enumerate_wasapi_output_devices() -> List[Win32AudioDeviceDesc]:
-    """Enumerates WASAPI render endpoints (returns default render endpoint descriptor cleanly across hosts)."""
+    """Enumerates active WASAPI render endpoints via `IMMDeviceEnumerator::EnumAudioEndpoints`
+    on Windows (reading each endpoint's `GetId` and `PKEY_Device_FriendlyName`), with a safe
+    graceful fallback to the default render endpoint descriptor when COM is unavailable."""
     var out = List[Win32AudioDeviceDesc]()
-    out.append(
-        Win32AudioDeviceDesc(
-            "wasapi:default",
-            "Default Output",
-            "WASAPI Event-Driven IEEE-Float Default Render Endpoint",
-            True,
+    comptime if IS_WINDOWS:
+        var ole32 = _win32_load_dll("ole32.dll")
+        if ole32 != 0:
+            var fn_co_init = _win32_get_proc(ole32, "CoInitializeEx")
+            var fn_co_create = _win32_get_proc(ole32, "CoCreateInstance")
+            var fn_co_uninit = _win32_get_proc(ole32, "CoUninitialize")
+            var fn_co_free = _win32_get_proc(ole32, "CoTaskMemFree")
+            var fn_pv_clear = _win32_get_proc(ole32, "PropVariantClear")
+            if fn_co_init != 0 and fn_co_create != 0:
+                comptime CoInitFn = def(Int, UInt32) thin abi("C") -> Int32
+                var hr_init = Pointer(to=fn_co_init).unsafe_bitcast[CoInitFn]()[unsafe_offset=0](
+                    0, COINIT_MULTITHREADED
+                )
+                var com_ok = hr_init == 0 or hr_init == 1 or hr_init == RPC_E_CHANGED_MODE
+                var owns_uninit = hr_init == 0 or hr_init == 1
+                if com_ok:
+                    var clsid_enum = win32_guid_clsid_mm_device_enumerator()
+                    var iid_enum = win32_guid_iid_imm_device_enumerator()
+                    var p_enum = 0
+                    comptime CoCreateFn = def(Int, Int, UInt32, Int, Int) thin abi("C") -> Int32
+                    var hr = Pointer(to=fn_co_create).unsafe_bitcast[CoCreateFn]()[unsafe_offset=0](
+                        Int(clsid_enum.unsafe_ptr()),
+                        0,
+                        CLSCTX_ALL,
+                        Int(iid_enum.unsafe_ptr()),
+                        Int(Pointer(to=p_enum)),
+                    )
+                    _ = len(clsid_enum)
+                    _ = len(iid_enum)
+                    if hr >= 0 and p_enum != 0:
+                        comptime CoFreeFn = def(Int) thin abi("C") -> None
+                        comptime GetIdFn = def(Int, Int) thin abi("C") -> Int32
+                        # Query default render endpoint ID so we can tag `is_default` accurately.
+                        var default_id = String()
+                        var fn_def = _com_vtable_fn(p_enum, VTBL_ENUM_GET_DEFAULT_ENDPOINT)
+                        if fn_def != 0:
+                            var p_def_dev = 0
+                            comptime GetDefFn = def(Int, UInt32, UInt32, Int) thin abi("C") -> Int32
+                            if Pointer(to=fn_def).unsafe_bitcast[GetDefFn]()[unsafe_offset=0](
+                                p_enum, UInt32(0), UInt32(0), Int(Pointer(to=p_def_dev))
+                            ) >= 0 and p_def_dev != 0:
+                                var fn_gid = _com_vtable_fn(p_def_dev, VTBL_DEVICE_GET_ID)
+                                if fn_gid != 0:
+                                    var wptr = 0
+                                    if Pointer(to=fn_gid).unsafe_bitcast[GetIdFn]()[unsafe_offset=0](
+                                        p_def_dev, Int(Pointer(to=wptr))
+                                    ) >= 0 and wptr != 0:
+                                        default_id = _read_utf16le_ptr(wptr)
+                                        if fn_co_free != 0:
+                                            Pointer(to=fn_co_free).unsafe_bitcast[CoFreeFn]()[unsafe_offset=0](wptr)
+                                _com_release(p_def_dev)
+
+                        # Enumerate all active render endpoints (`eRender = 0`, `DEVICE_STATE_ACTIVE = 1`).
+                        var fn_enum_ep = _com_vtable_fn(p_enum, VTBL_ENUM_ENUM_AUDIO_ENDPOINTS)
+                        var p_coll = 0
+                        if fn_enum_ep != 0:
+                            comptime EnumEpFn = def(Int, UInt32, UInt32, Int) thin abi("C") -> Int32
+                            if Pointer(to=fn_enum_ep).unsafe_bitcast[EnumEpFn]()[unsafe_offset=0](
+                                p_enum, UInt32(0), DEVICE_STATE_ACTIVE, Int(Pointer(to=p_coll))
+                            ) >= 0 and p_coll != 0:
+                                var fn_cnt = _com_vtable_fn(p_coll, VTBL_COLLECTION_GET_COUNT)
+                                var fn_item = _com_vtable_fn(p_coll, VTBL_COLLECTION_ITEM)
+                                var dev_count: UInt32 = 0
+                                if fn_cnt != 0 and fn_item != 0:
+                                    comptime GetCntFn = def(Int, Int) thin abi("C") -> Int32
+                                    comptime GetItemFn = def(Int, UInt32, Int) thin abi("C") -> Int32
+                                    comptime OpenPropsFn = def(Int, UInt32, Int) thin abi("C") -> Int32
+                                    comptime GetValFn = def(Int, Int, Int) thin abi("C") -> Int32
+                                    comptime PvClearFn = def(Int) thin abi("C") -> Int32
+                                    if Pointer(to=fn_cnt).unsafe_bitcast[GetCntFn]()[unsafe_offset=0](
+                                        p_coll, Int(Pointer(to=dev_count))
+                                    ) >= 0:
+                                        var pkey = win32_pack_pkey_device_friendly_name()
+                                        var limit = min(64, Int(dev_count))
+                                        for idx in range(limit):
+                                            var p_dev = 0
+                                            if Pointer(to=fn_item).unsafe_bitcast[GetItemFn]()[unsafe_offset=0](
+                                                p_coll, UInt32(idx), Int(Pointer(to=p_dev))
+                                            ) < 0 or p_dev == 0:
+                                                continue
+                                            var ep_id = String("wasapi:endpoint_") + String(idx)
+                                            var fn_gid = _com_vtable_fn(p_dev, VTBL_DEVICE_GET_ID)
+                                            if fn_gid != 0:
+                                                var wptr = 0
+                                                if Pointer(to=fn_gid).unsafe_bitcast[GetIdFn]()[unsafe_offset=0](
+                                                    p_dev, Int(Pointer(to=wptr))
+                                                ) >= 0 and wptr != 0:
+                                                    var parsed_id = _read_utf16le_ptr(wptr)
+                                                    if parsed_id.byte_length() > 0:
+                                                        ep_id = parsed_id^
+                                                    if fn_co_free != 0:
+                                                        Pointer(to=fn_co_free).unsafe_bitcast[CoFreeFn]()[unsafe_offset=0](wptr)
+                                            var friendly = String("WASAPI Output ") + String(idx)
+                                            var fn_op = _com_vtable_fn(p_dev, VTBL_DEVICE_OPEN_PROPERTY_STORE)
+                                            if fn_op != 0:
+                                                var p_props = 0
+                                                if Pointer(to=fn_op).unsafe_bitcast[OpenPropsFn]()[unsafe_offset=0](
+                                                    p_dev, STGM_READ, Int(Pointer(to=p_props))
+                                                ) >= 0 and p_props != 0:
+                                                    var fn_gv = _com_vtable_fn(p_props, VTBL_PROPSTORE_GET_VALUE)
+                                                    if fn_gv != 0:
+                                                        # PROPVARIANT on Win64 is 24 bytes: vt (u16 @ +0), ptr (u64 @ +8)
+                                                        var pv = List[UInt8](length=24, fill=0)
+                                                        if Pointer(to=fn_gv).unsafe_bitcast[GetValFn]()[unsafe_offset=0](
+                                                            p_props, Int(pkey.unsafe_ptr()), Int(pv.unsafe_ptr())
+                                                        ) >= 0:
+                                                            var vt = _wa_get16(pv, 0)
+                                                            if vt == VT_LPWSTR:
+                                                                var str_ptr = Pointer[Int, origin=ImmutAnyOrigin](
+                                                                    unsafe_from_address=Int(pv.unsafe_ptr()) + 8
+                                                                )[unsafe_offset=0]
+                                                                var parsed_name = _read_utf16le_ptr(str_ptr)
+                                                                if parsed_name.byte_length() > 0:
+                                                                    friendly = parsed_name^
+                                                            if fn_pv_clear != 0:
+                                                                _ = Pointer(to=fn_pv_clear).unsafe_bitcast[PvClearFn]()[unsafe_offset=0](
+                                                                    Int(pv.unsafe_ptr())
+                                                                )
+                                                        _ = len(pv)
+                                                    _com_release(p_props)
+                                            var is_def = (
+                                                (default_id.byte_length() > 0 and ep_id == default_id)
+                                                or (default_id.byte_length() == 0 and idx == 0)
+                                            )
+                                            out.append(
+                                                Win32AudioDeviceDesc(
+                                                    ep_id,
+                                                    friendly,
+                                                    "WASAPI Active Render Endpoint",
+                                                    is_def,
+                                                )
+                                            )
+                                            _com_release(p_dev)
+                                        _ = len(pkey)
+                                _com_release(p_coll)
+                        _com_release(p_enum)
+                    if owns_uninit and fn_co_uninit != 0:
+                        comptime UninitFn = def() thin abi("C") -> None
+                        Pointer(to=fn_co_uninit).unsafe_bitcast[UninitFn]()[unsafe_offset=0]()
+            _win32_free_dll(ole32)
+
+    if len(out) == 0:
+        out.append(
+            Win32AudioDeviceDesc(
+                "wasapi:default",
+                "Default Output",
+                "WASAPI Event-Driven IEEE-Float Default Render Endpoint",
+                True,
+            )
         )
-    )
     return out^
 
 

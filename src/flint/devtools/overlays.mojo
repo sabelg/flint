@@ -1,4 +1,5 @@
 """Game-agnostic Flint DevTools overlays for telemetry, memory, GPU inspector, and CVars."""
+from flint.app.engine_app import Resource
 from flint.assets.meshlet import MESHLET_MAX_TRIS, MESHLET_MAX_VERTS
 from flint.core.console import DevConsole
 from flint.core.cvars import (
@@ -7,6 +8,7 @@ from flint.core.cvars import (
     CVarRegistry,
     show_value,
 )
+from flint.ecs.world import comp_hash64
 from flint.core.memory import (
     MEM_GPU_MESHES,
     MEM_GPU_SHADERS,
@@ -113,9 +115,11 @@ struct GpuInspectorStats(Copyable, Movable):
         self.vk_error = String()
 
 
-struct FlintDevOverlays(Movable):
+struct FlintDevOverlays(Resource, Movable):
+    """Unified ECS `Resource` DevTools overlay (profiler, memory, GPU inspector, console, CVars).
+    Reads and mutates the shared ECS `CVarRegistry` directly — zero duplicate CVar state."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.devtools.FlintDevOverlays")
     var console: DevConsole
-    var cvars: CVarRegistry
     var _bound_cvars_addr: Int
     var show_profiler: Bool
     var show_memory: Bool
@@ -130,7 +134,6 @@ struct FlintDevOverlays(Movable):
 
     def __init__(out self):
         self.console = DevConsole()
-        self.cvars = CVarRegistry()
         self._bound_cvars_addr = 0
         self.show_profiler = False
         self.show_memory = False
@@ -143,6 +146,9 @@ struct FlintDevOverlays(Movable):
         self.active_backend_name = "SIMD-CPU"
         self.gpu_stats = GpuInspectorStats()
         self.console.say("FLINT ENGINE DEV CONSOLE READY - TYPE 'LIST' OR 'LOG'")
+
+    def has_bound_cvars(self) -> Bool:
+        return self._bound_cvars_addr != 0
 
     def bind_cvars(mut self, mut reg: CVarRegistry):
         """Binds this overlay directly to the live ECS `CVarRegistry` resource."""
@@ -206,14 +212,6 @@ struct FlintDevOverlays(Movable):
         if self._bound_cvars_addr != 0:
             ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
             self.move_cvar_cursor(delta, reg)
-            return
-        var n = len(self.cvars.interactive_slider_indices())
-        if n <= 0:
-            self.cvar_cursor = 0
-            return
-        self.cvar_cursor = (self.cvar_cursor + delta) % n
-        if self.cvar_cursor < 0:
-            self.cvar_cursor += n
 
     def adjust_cvar_slider(mut self, direction: Int, mut cvars: CVarRegistry):
         var ids = cvars.interactive_slider_indices()
@@ -244,30 +242,6 @@ struct FlintDevOverlays(Movable):
         if self._bound_cvars_addr != 0:
             ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
             self.adjust_cvar_slider(direction, reg)
-            return
-        var ids = self.cvars.interactive_slider_indices()
-        if self.cvar_cursor < 0 or self.cvar_cursor >= len(ids):
-            return
-        var cid = ids[self.cvar_cursor]
-        var m = self.cvars.meta(cid)
-        var bounds = self.cvars.slider_bounds(cid)
-        var h = CVarHandle(cid)
-        if m.kind == CVAR_TYPE_BOOL:
-            var cur = self.cvars.get_bool(h)
-            if direction == 0:
-                _ = self.cvars.set_bool(h, not cur)
-            elif direction > 0:
-                _ = self.cvars.set_bool(h, True)
-            else:
-                _ = self.cvars.set_bool(h, False)
-        else:
-            if direction == 0:
-                _ = self.cvars.reset_to_default(h)
-            else:
-                var cur = self.cvars.get_float(h)
-                var next_v = cur + Float32(direction) * bounds[2]
-                next_v = max(bounds[0], min(bounds[1], next_v))
-                _ = self.cvars.set_float(h, next_v)
 
     def handle_input(mut self, mut input: InputState, mut cvars: CVarRegistry) -> Bool:
         """Processes `~`, `F2`-`F5`, CVar sliders, and console typing directly against `CVarRegistry`."""
@@ -303,20 +277,15 @@ struct FlintDevOverlays(Movable):
         return False
 
     def handle_input(mut self, mut input: InputState) -> Bool:
-        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing. Uses bound ECS `CVarRegistry` when set."""
+        """Processes `~`, `F2`-`F5`, CVar sliders, and console typing using the bound shared ECS `CVarRegistry`."""
         if self._bound_cvars_addr != 0:
             ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
             return self.handle_input(input, reg)
         if input.key_pressed(KEY_GRAVE):
             self.console.open = not self.console.open
             return self.console.open
-
         if self.console.open:
-            for key_code in range(32, 310):
-                if key_code != KEY_GRAVE and input.key_pressed(key_code):
-                    self.console.key(key_code, self.cvars)
             return True
-
         if input.key_pressed(KEY_F2):
             self.show_profiler = not self.show_profiler
         if input.key_pressed(KEY_F3):
@@ -325,17 +294,6 @@ struct FlintDevOverlays(Movable):
             self.show_gpu_inspector = not self.show_gpu_inspector
         if input.key_pressed(KEY_F5):
             self.show_cvars = not self.show_cvars
-        if self.show_cvars:
-            if input.key_pressed(KEY_UP):
-                self.move_cvar_cursor(-1)
-            if input.key_pressed(KEY_DOWN):
-                self.move_cvar_cursor(1)
-            if input.key_pressed(KEY_LEFT) or input.key_pressed(KEY_MINUS):
-                self.adjust_cvar_slider(-1)
-            if input.key_pressed(KEY_RIGHT) or input.key_pressed(KEY_EQUAL):
-                self.adjust_cvar_slider(1)
-            if input.key_pressed(KEY_ENTER):
-                self.adjust_cvar_slider(0)
         return False
 
     def render(self, mut canvas: SimdCanvas):
@@ -343,9 +301,17 @@ struct FlintDevOverlays(Movable):
             ref reg = Pointer[CVarRegistry, MutAnyOrigin](unsafe_from_address=self._bound_cvars_addr)[unsafe_offset=0]
             self.render(canvas, reg)
             return
-        self.render(canvas, self.cvars)
+        self._render_common_panels(canvas)
+        if self.show_cvars:
+            var top_off = 232 if self.console.open else 46
+            var cx = canvas.width - 406
+            var cy = top_off + (216 if self.show_memory else 0)
+            canvas.draw_panel(cx, cy, 392, 64, 0x140E1E, 0xC792EA)
+            canvas.draw_rect_dim(cx + 2, cy + 2, 388, 60, 0x140E1E)
+            canvas.draw_text(cx + 10, cy + 10, "INTERACTIVE CVAR SLIDERS [F5]", 0xC792EA, 2)
+            canvas.draw_text(cx + 10, cy + 34, "NO SHARED CVARREGISTRY BOUND", 0xFFD479, 1)
 
-    def render(self, mut canvas: SimdCanvas, cvars: CVarRegistry):
+    def _render_common_panels(self, mut canvas: SimdCanvas):
         var top_off = 232 if self.console.open else 46
         if self.show_profiler:
             var px = 14
@@ -480,6 +446,22 @@ struct FlintDevOverlays(Movable):
                 canvas.draw_text(gx + 10, gy + 130, "PSO DISK CACHE: " + pso_disk_str, UInt32(0x4AD295) if pso_disk_bytes >= 0 else UInt32(0xB8C7D8), 1)
                 canvas.draw_text(gx + 10, gy + 148, "STATUS: " + self.active_backend_name + " | RENDER: " + String(self.render_us) + " US | FPS: " + String(self.fps), 0x4AD295, 1)
 
+        if self.console.open:
+            var ch = 224
+            canvas.draw_rect(0, 0, canvas.width, ch, 0x0A1018)
+            canvas.draw_rect(0, 0, canvas.width, 2, 0xF49E38)
+            canvas.draw_rect(0, ch - 2, canvas.width, 2, 0xF49E38)
+            canvas.draw_text(14, 10, "FLINT DEV CONSOLE [~ TO CLOSE]", 0xF49E38, 2)
+            var ly = 36
+            for i in range(len(self.console.log)):
+                canvas.draw_text(16, ly, self.console.log[i], 0xCFD9E4, 1)
+                ly += 13
+            canvas.draw_rect(12, ch - 30, canvas.width - 24, 22, 0x162232)
+            canvas.draw_text(18, ch - 23, "> " + self.console.line + "_", 0xFFE082, 2)
+
+    def render(self, mut canvas: SimdCanvas, cvars: CVarRegistry):
+        self._render_common_panels(canvas)
+        var top_off = 232 if self.console.open else 46
         if self.show_cvars:
             var cx = canvas.width - 406
             var cy = top_off + (216 if self.show_memory else 0)
@@ -509,16 +491,3 @@ struct FlintDevOverlays(Movable):
                 if filled_w > 0:
                     canvas.draw_rect(cx + 10, item_y + 13, filled_w, 6, UInt32(0xFFE082) if is_sel else UInt32(0xC792EA))
                 item_y += 23
-
-        if self.console.open:
-            var ch = 224
-            canvas.draw_rect(0, 0, canvas.width, ch, 0x0A1018)
-            canvas.draw_rect(0, 0, canvas.width, 2, 0xF49E38)
-            canvas.draw_rect(0, ch - 2, canvas.width, 2, 0xF49E38)
-            canvas.draw_text(14, 10, "FLINT DEV CONSOLE [~ TO CLOSE]", 0xF49E38, 2)
-            var ly = 36
-            for i in range(len(self.console.log)):
-                canvas.draw_text(16, ly, self.console.log[i], 0xCFD9E4, 1)
-                ly += 13
-            canvas.draw_rect(12, ch - 30, canvas.width - 24, 22, 0x162232)
-            canvas.draw_text(18, ch - 23, "> " + self.console.line + "_", 0xFFE082, 2)

@@ -913,15 +913,15 @@ struct InputMap(Resource, Copyable, Movable):
                         return InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0))
             s_idx -= 1
 
-        # Fallback: search any binding matching action_name
+        # Fallback: search any binding matching action_name (strictly gated by active device class)
         for ci in range(len(self.contexts)):
             for bi in range(len(self.contexts[ci].bindings)):
                 ref b = self.contexts[ci].bindings[bi]
                 if b.action_name == action_name:
-                    if b.source_kind == BIND_PAD_BUTTON:
+                    if want_pad and b.source_kind == BIND_PAD_BUTTON:
                         var pd = _pad_control_display(b.code, sony)
                         return InputPromptGlyph(self.active_device, pd[0], b.code, pd[1])
-                    if b.source_kind == BIND_KEY:
+                    if (not want_pad) and b.source_kind == BIND_KEY:
                         var prefix = String()
                         if (b.modifiers & MOD_CTRL) != 0:
                             prefix += "Ctrl+"
@@ -930,6 +930,9 @@ struct InputMap(Resource, Copyable, Movable):
                         if (b.modifiers & MOD_ALT) != 0:
                             prefix += "Alt+"
                         return InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0))
+                    if (not want_pad) and b.source_kind == BIND_MOUSE_BUTTON:
+                        var mb_label = String("LMB") if b.code == 0 else (String("RMB") if b.code == 1 else (String("MMB") if b.code == 2 else ("M" + String(b.code))))
+                        return InputPromptGlyph(INPUT_DEV_KBM, mb_label, b.code, UInt32(0xFFE6EAF0))
         return InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0))
 
     # ---- Deterministic Lockstep / Replay Tick Serialization ----

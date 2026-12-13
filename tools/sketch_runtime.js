@@ -1,4 +1,32 @@
 // Browser imports for the freestanding Mojo sketch callback & 6-DOF WorldRuntime ABI.
+function _flintWebSpeechSpeak(text, interrupt = 0, rate = 1.0) {
+  if (!text || typeof window === "undefined" || !window.speechSynthesis || typeof SpeechSynthesisUtterance === "undefined") {
+    return 0;
+  }
+  try {
+    const synth = window.speechSynthesis;
+    if (interrupt) synth.cancel();
+    const utt = new SpeechSynthesisUtterance(String(text));
+    if (Number.isFinite(rate) && rate > 0.1) {
+      utt.rate = Math.max(0.5, Math.min(2.5, Number(rate)));
+    }
+    synth.speak(utt);
+    return 1;
+  } catch {
+    return 0;
+  }
+}
+
+function _flintWebSpeechCancel() {
+  if (typeof window === "undefined" || !window.speechSynthesis) return 0;
+  try {
+    window.speechSynthesis.cancel();
+    return 1;
+  } catch {
+    return 0;
+  }
+}
+
 async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, lights, camera, pick, paint, shadows, spotShadow, ghost, audioWorklet, roomClient, webgpu}) {
   const edits = new Map();
   const keys = new Set();
@@ -346,6 +374,11 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
       const st = client.getState();
       return st.connected ? (st.rtcActive ? 3 : 2) : (st.connecting ? 1 : 0);
     },
+    flint_speech_speak: (ptr, length, interrupt = 0, rate = 1.0) => {
+      if (length <= 0) return 0;
+      return _flintWebSpeechSpeak(stringAt(ptr, length), interrupt, rate);
+    },
+    flint_speech_cancel: () => _flintWebSpeechCancel(),
   };
   // LLVM emits these scalar libc symbols for Mojo's math functions on wasm32.
   // WebAssembly performs f32 parameter and result conversion at the import boundary.
@@ -681,6 +714,11 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
     const st = client.getState();
     return st.connected ? (st.rtcActive ? 3 : 2) : (st.connecting ? 1 : 0);
   };
+  env.flint_speech_speak = (ptr, len, interrupt = 0, rate = 1.0) => {
+    if (len <= 0) return 0;
+    return _flintWebSpeechSpeak(readStr(ptr, len), interrupt, rate);
+  };
+  env.flint_speech_cancel = () => _flintWebSpeechCancel();
 
   const instantiated = await WebAssembly.instantiate(bytes, { env });
   instance = instantiated.instance;

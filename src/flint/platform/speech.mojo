@@ -53,6 +53,7 @@ from flint.platform.dsp import (
 )
 from flint.audio.formant_tts.api import FormantTTS, FORMANT_TTS_SAMPLE_RATE
 from flint.audio.formant_tts.voices import formant_voice, FV_DEFAULT
+from flint.audio.server import AudioServer, SoundHandle, BUS_VOICE
 from flint.core.serial import fnv64
 from flint.ml.kokoro import KokoroTTS, KOKORO_SAMPLE_RATE, KOKORO_STYLE_DIM
 from flint.ml.phonemize import G2P
@@ -1001,28 +1002,177 @@ def probe_atspi2_bus_path() -> String:
     return String()
 
 
-def _build_atspi2_announcement_frame(text: String, interrupt: Bool) -> List[UInt8]:
-    """Builds a minimal AT-SPI2 D-Bus announcement payload frame (`org.a11y.atspi.Event.Object::Announcement`)."""
-    var out = List[UInt8]()
-    # Little-endian D-Bus header signature prefix + interrupt flag + UTF-8 utterance payload.
+def _dbus_pad_to(mut out: List[UInt8], align: Int):
+    while (len(out) % align) != 0:
+        out.append(UInt8(0))
+
+
+def _dbus_append_u32(mut out: List[UInt8], v: UInt32):
+    _dbus_pad_to(out, 4)
+    out.append(UInt8(v & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(8)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(16)) & UInt32(0xFF)))
+    out.append(UInt8((v >> UInt32(24)) & UInt32(0xFF)))
+
+
+def _dbus_append_string(mut out: List[UInt8], s: String):
+    var b = s.as_bytes()
+    _dbus_append_u32(out, UInt32(len(b)))
+    for i in range(len(b)):
+        out.append(b[i])
+    out.append(UInt8(0))
+
+
+def _dbus_append_header_field_str(mut fields: List[UInt8], field_code: UInt8, sig_char: UInt8, val: String):
+    _dbus_pad_to(fields, 8)
+    fields.append(field_code)
+    fields.append(UInt8(1))
+    fields.append(sig_char)
+    fields.append(UInt8(0))
+    if sig_char == UInt8(103):  # 'g' signature (1-byte length + NUL)
+        var b = val.as_bytes()
+        fields.append(UInt8(len(b) & 0xFF))
+        for i in range(len(b)):
+            fields.append(b[i])
+        fields.append(UInt8(0))
+    else:
+        _dbus_append_string(fields, val)
+
+
+def _build_atspi2_announcement_frame(text: String, interrupt: Bool, serial: UInt32 = 1) -> List[UInt8]:
+    """Builds a wire-valid D-Bus 1.0 little-endian `SIGNAL` message for AT-SPI2
+    `org.a11y.atspi.Event.Object::Announcement` (`/org/a11y/atspi/accessible/root`, signature `"si"`)."""
+    # Body: (s: text, i: politeness — 2=assertive/interrupt, 1=polite)
+    var body = List[UInt8]()
+    _dbus_append_string(body, text)
+    _dbus_append_u32(body, UInt32(2 if interrupt else 1))
+
+    # Header fields array `a(yv)`
+    var fields = List[UInt8]()
+    _dbus_append_header_field_str(fields, UInt8(1), UInt8(111), "/org/a11y/atspi/accessible/root")  # PATH 'o'
+    _dbus_append_header_field_str(fields, UInt8(2), UInt8(115), "org.a11y.atspi.Event.Object")      # INTERFACE 's'
+    _dbus_append_header_field_str(fields, UInt8(3), UInt8(115), "Announcement")                     # MEMBER 's'
+    _dbus_append_header_field_str(fields, UInt8(8), UInt8(103), "si")                               # SIGNATURE 'g'
+
+    var out = List[UInt8](capacity=16 + len(fields) + 8 + len(body))
     out.append(UInt8(108))  # 'l' little-endian
     out.append(UInt8(4))    # SIGNAL
     out.append(UInt8(1))    # NO_REPLY_EXPECTED
-    out.append(UInt8(1))    # protocol v1
-    out.append(UInt8(1 if interrupt else 0))
-    var tb = text.as_bytes()
-    var n = len(tb)
-    out.append(UInt8(n & 0xFF))
-    out.append(UInt8((n >> 8) & 0xFF))
-    for i in range(n):
-        out.append(tb[i])
-    out.append(UInt8(0))
+    out.append(UInt8(1))    # protocol major version 1
+    _dbus_append_u32(out, UInt32(len(body)))
+    _dbus_append_u32(out, serial if serial != UInt32(0) else UInt32(1))
+    _dbus_append_u32(out, UInt32(len(fields)))
+    for i in range(len(fields)):
+        out.append(fields[i])
+    _dbus_pad_to(out, 8)
+    for i in range(len(body)):
+        out.append(body[i])
     return out^
+
+
+def _dbus_hex_uid(uid: Int) -> String:
+    """Encodes decimal ASCII UID string as lowercase hex bytes for D-Bus SASL `AUTH EXTERNAL`."""
+    var dec = String(uid)
+    var hex_chars = StaticString("0123456789abcdef").as_bytes()
+    var out = List[UInt8](capacity=dec.byte_length() * 2)
+    for c in dec.as_bytes():
+        out.append(hex_chars[Int((c >> 4) & 0xF)])
+        out.append(hex_chars[Int(c & 0xF)])
+    return String(unsafe_from_utf8=out)
+
+
+def _write_all_fd(fd: Int, data: List[UInt8]) -> Bool:
+    comptime if not CompilationTarget.is_linux():
+        return False
+    else:
+        var sent = 0
+        var total = len(data)
+        while sent < total:
+            var n = Int(
+                external_call["write", Int64](
+                    Int32(fd),
+                    data.unsafe_ptr().unsafe_offset(sent),
+                    Int64(total - sent),
+                )
+            )
+            if n <= 0:
+                return False
+            sent += n
+        return True
+
+
+def _dispatch_atspi2_dbus(bus_path: String, text: String, interrupt: Bool, serial: UInt32 = 1) -> Bool:
+    """Connects to an AT-SPI2 / D-Bus AF_UNIX socket, performs D-Bus SASL `EXTERNAL` auth
+    (`\\0AUTH EXTERNAL <hex_uid>\\r\\n` -> `OK ` -> `BEGIN\\r\\n`), and writes the marshaled
+    `Announcement` signal frame. Returns `False` cleanly if unavailable so callers fall back
+    to `FormantTTS`."""
+    if bus_path.byte_length() == 0 or bus_path.byte_length() >= 107:
+        return False
+    comptime if not CompilationTarget.is_linux():
+        return False
+    else:
+        comptime _AF_UNIX: Int32 = 1
+        comptime _SOCK_STREAM_CLOEXEC: Int32 = 1 | 524288
+        var fd = Int(external_call["socket", Int32](_AF_UNIX, _SOCK_STREAM_CLOEXEC, Int32(0)))
+        if fd < 0:
+            return False
+        var sun = List[UInt8](length=110, fill=0)
+        sun[0] = UInt8(1)  # AF_UNIX
+        sun[1] = UInt8(0)
+        var pb = bus_path.as_bytes()
+        for i in range(len(pb)):
+            sun[2 + i] = pb[i]
+        var rc = external_call["connect", Int32](Int32(fd), sun.unsafe_ptr(), UInt32(2 + len(pb) + 1))
+        if rc != Int32(0):
+            close_fd(fd)
+            return False
+
+        # Send leading NUL byte + SASL EXTERNAL auth with hex-encoded ASCII UID
+        var uid = Int(external_call["geteuid", UInt32]())
+        var auth_str = String("AUTH EXTERNAL ") + _dbus_hex_uid(uid) + "\r\n"
+        var auth_bytes = List[UInt8](capacity=1 + auth_str.byte_length())
+        auth_bytes.append(UInt8(0))
+        for c in auth_str.as_bytes():
+            auth_bytes.append(c)
+        if not _write_all_fd(fd, auth_bytes):
+            close_fd(fd)
+            return False
+
+        # Poll briefly (up to 40 ms) for `OK <guid>\r\n` so we never stall the frame loop
+        var pfd = List[UInt8](length=8, fill=0)
+        pfd[0] = UInt8(fd & 0xFF)
+        pfd[1] = UInt8((fd >> 8) & 0xFF)
+        pfd[2] = UInt8((fd >> 16) & 0xFF)
+        pfd[3] = UInt8((fd >> 24) & 0xFF)
+        pfd[4] = UInt8(1)  # POLLIN
+        var prc = external_call["poll", Int32](pfd.unsafe_ptr(), UInt64(1), Int32(40))
+        if prc <= Int32(0):
+            close_fd(fd)
+            return False
+
+        var resp = List[UInt8](length=128, fill=0)
+        var nr = Int(external_call["read", Int64](Int32(fd), resp.unsafe_ptr(), Int64(128)))
+        if nr < 3 or resp[0] != UInt8(79) or resp[1] != UInt8(75) or resp[2] != UInt8(32):  # "OK "
+            close_fd(fd)
+            return False
+
+        var begin_bytes = List[UInt8]()
+        for c in String("BEGIN\r\n").as_bytes():
+            begin_bytes.append(c)
+        if not _write_all_fd(fd, begin_bytes):
+            close_fd(fd)
+            return False
+
+        var frame = _build_atspi2_announcement_frame(text, interrupt, serial)
+        var ok = _write_all_fd(fd, frame)
+        close_fd(fd)
+        return ok
 
 
 struct SpeechQueue(Copyable, Movable):
     """Interruptible priority accessibility speech queue with AT-SPI2 D-Bus dispatch
-    and offline Pure-Mojo `FormantTTS` audio fallback."""
+    (`EXTERNAL` SASL auth + marshaled signal), live `AudioServer` streaming, and offline
+    Pure-Mojo `FormantTTS` audio fallback."""
     var queue: List[SpeechUtterance]
     var next_id: Int
     var speaking: Bool
@@ -1033,6 +1183,9 @@ struct SpeechQueue(Copyable, Movable):
     var dispatched_count: Int
     var last_route_used: Int
     var prefer_atspi2: Bool
+    var dbus_serial: UInt32
+    var active_audio_handle: SoundHandle
+    var audio_clips_streamed: Int
 
     def __init__(out self, prefer_atspi2: Bool = True):
         self.queue = List[SpeechUtterance]()
@@ -1045,6 +1198,9 @@ struct SpeechQueue(Copyable, Movable):
         self.dispatched_count = 0
         self.last_route_used = SPEECH_ROUTE_NONE
         self.prefer_atspi2 = prefer_atspi2
+        self.dbus_serial = UInt32(1)
+        self.active_audio_handle = SoundHandle()
+        self.audio_clips_streamed = 0
 
     def enqueue(
         mut self,
@@ -1145,10 +1301,11 @@ struct SpeechQueue(Copyable, Movable):
         if allow_atspi2 and self.prefer_atspi2:
             var bus = probe_atspi2_bus_path()
             if bus.byte_length() > 0:
-                var frame = _build_atspi2_announcement_frame(utt.text, utt.interrupt)
-                _ = len(frame)
-                self.last_route_used = SPEECH_ROUTE_ATSPI2
-                return (True, WavClip())
+                var serial = self.dbus_serial
+                self.dbus_serial += UInt32(1)
+                if _dispatch_atspi2_dbus(bus, utt.text, utt.interrupt, serial):
+                    self.last_route_used = SPEECH_ROUTE_ATSPI2
+                    return (True, WavClip())
 
         # Offline Pure-Mojo FormantTTS fallback -> 24 kHz mono WavClip.
         var dry = _formant_speech_mono(utt.text, utt.voice_id, utt.rate_wpm)
@@ -1162,3 +1319,44 @@ struct SpeechQueue(Copyable, Movable):
         clip.valid = len(clip.samples) > 0
         self.last_route_used = SPEECH_ROUTE_FORMANT
         return (True, clip^)
+
+    def flush_to_audio_server(
+        mut self,
+        mut server: AudioServer,
+        allow_atspi2: Bool = False,
+        volume: Float32 = 0.9,
+        bus_id: Int = BUS_VOICE,
+    ) -> Int:
+        """Polls the next queued utterance and streams its rendered `FormantTTS` `WavClip`
+        directly through `AudioServer` (`BUS_VOICE`), stopping any preempted voice handle.
+        Returns the registered `AudioServer` asset ID (`>= 0`) when audio was streamed,
+        or `-1` if no audio clip was dispatched."""
+        var was_speaking = self.speaking
+        var prev_handle = self.active_audio_handle
+        var res = self.poll_next(allow_atspi2=allow_atspi2)
+        if not res[0]:
+            if not self.speaking and prev_handle.is_valid():
+                _ = server.stop_sound(prev_handle, fade_seconds=Float32(0.015))
+                self.active_audio_handle = SoundHandle()
+            return -1
+        if was_speaking and prev_handle.is_valid():
+            _ = server.stop_sound(prev_handle, fade_seconds=Float32(0.01))
+            self.active_audio_handle = SoundHandle()
+        if not res[1].valid:
+            return -1
+        var tag = String("speech://utterance/") + String(self.active_id)
+        var asset_id = server.register_wav_asset(res[1], tag)
+        if asset_id < 0:
+            return -1
+        self.active_audio_handle = server.play_2d(
+            asset_id,
+            volume=volume,
+            pitch=Float32(1.0),
+            pan=Float32(0.0),
+            bus_id=bus_id,
+            looping=False,
+            direct_stereo=False,
+            priority=12,
+        )
+        self.audio_clips_streamed += 1
+        return asset_id

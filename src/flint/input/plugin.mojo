@@ -21,6 +21,7 @@ from flint.app.engine_app import (
 from flint.core.jobs import JobPool
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.input.evdev import EvdevHub
+from flint.input.hidraw import HidrawHubResource
 from flint.input.input_map import InputMap
 from flint.platform.input import InputState
 
@@ -85,6 +86,16 @@ def _sys_input_update(
         if ev_res.enabled:
             ev_res.hub.poll(input_state)
 
+    var hid_opt = resources.get_ptr_mut[HidrawHubResource]()
+    if hid_opt:
+        ref hid_res = hid_opt.value()[unsafe_offset=0]
+        if hid_res.enabled:
+            if not hid_res.hub.scanned_once:
+                _ = hid_res.hub.scan_devices()
+            if ev_opt:
+                _ = hid_res.hub.pair_with_evdev_hub(ev_opt.value()[unsafe_offset=0].hub)
+            _ = hid_res.hub.poll_and_apply_haptics(input_state)
+
     input_state.prepare_tick()
     input_state.tick_haptics(dt * Float32(1000.0))
 
@@ -101,6 +112,9 @@ def _sys_input_shutdown(
     _ctx: Int,
 ):
     ref resources = res_ptr[unsafe_offset=0]
+    var hid_opt = resources.get_ptr_mut[HidrawHubResource]()
+    if hid_opt:
+        hid_opt.value()[unsafe_offset=0].hub.close()
     var ev_opt = resources.get_ptr_mut[EvdevHubResource]()
     if ev_opt:
         ev_opt.value()[unsafe_offset=0].hub.close()
@@ -151,6 +165,8 @@ struct InputPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             app.insert_resource[EvdevHubResource](
                 EvdevHubResource(enabled=use_evdev, enable_hotplug=use_evdev)
             )
+        if not app.resources.has[HidrawHubResource]():
+            app.insert_resource[HidrawHubResource](HidrawHubResource(enabled=use_evdev))
         if not app.resources.has[InputConfigResource]():
             app.insert_resource[InputConfigResource](InputConfigResource(use_evdev))
 

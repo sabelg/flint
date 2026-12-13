@@ -14,6 +14,7 @@ that wires a real game:
   read-back + `WaylandWindow.present` otherwise). It also registers the built-in primitive meshes
   scene files refer to (`mesh_id` 0 = unit cube, 1 = unit sphere) when the game has registered none.
 """
+from std.math import exp2
 from std.sys.info import CompilationTarget
 from flint.ai.behavior_tree import AiPlugin, register_ai_codecs
 from flint.ai.perception_plugin import PerceptionPlugin
@@ -36,10 +37,12 @@ from flint.camera.plugin import CameraPlugin, register_camera_codecs
 from flint.core.cvars import CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
+from flint.devtools.overlays import FlintDevOverlays
 from flint.devtools.tweaks import TweakPanel
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.gameplay.inventory_save import register_gameplay_codecs
 from flint.gameplay.plugin import GameplayPlugin
+from flint.input.input_map import BIND_MOUSE_DELTA_2D, InputMap
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.nav.plugin import NavPlugin, register_nav_codecs
 from flint.net.plugin import NetPlugin, register_net_codecs
@@ -56,6 +59,7 @@ from flint.platform.os import (
     read_bytes,
     sandboxed_save_directory,
 )
+from flint.ui.hud import HudAccessibilityConfig
 from flint.platform.traits import (
     LIFECYCLE_LOW_MEMORY,
     LIFECYCLE_PAUSE,
@@ -293,7 +297,7 @@ struct GamePresentStateResource(Resource, Movable):
     var recovery_failed: Bool
     var requested_render_scale: Float32
     var applied_render_scale: Float32
-    # v8 Live unified CVarRegistry synchronization & renderer scalability state.
+    # v8/v10 Live unified CVarRegistry synchronization, swapchain recreate & input/UI forwarding.
     var cvars_registered_from_settings: Bool
     var last_synced_quality: Int
     var applied_shadow_resolution: Int
@@ -301,6 +305,11 @@ struct GamePresentStateResource(Resource, Movable):
     var applied_ssr: Bool
     var applied_gi_bounces: Int
     var applied_anisotropy: Int
+    var vsync_recreations: Int
+    var hud_accessibility: HudAccessibilityConfig
+    var applied_mouse_sensitivity: Float32
+    var applied_invert_y: Bool
+    var applied_ui_language: String
     # v7 Cross-OS & Mobile lifecycle, safe-area, thermal, touch, and IMU runtime state.
     var surface_paused: Bool
     var app_paused: Bool
@@ -335,6 +344,11 @@ struct GamePresentStateResource(Resource, Movable):
         self.applied_ssr = True
         self.applied_gi_bounces = 1
         self.applied_anisotropy = 8
+        self.vsync_recreations = 0
+        self.hud_accessibility = HudAccessibilityConfig()
+        self.applied_mouse_sensitivity = Float32(1.0)
+        self.applied_invert_y = False
+        self.applied_ui_language = "en"
         self.surface_paused = False
         self.app_paused = False
         self.audio_paused = False
@@ -614,7 +628,13 @@ def sync_renderer_cvars(
             gpu.cloud_shadow_dim = max(64, min(512, sr // 8))
     var h_lb = cvars.find_handle("r.lod_bias")
     if h_lb.valid():
-        st.applied_lod_bias = cvars.get_float(h_lb)
+        var lb = cvars.get_float(h_lb)
+        st.applied_lod_bias = lb
+        if renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            var lod_scale = exp2(lb)
+            gpu.max_lod_error_px = max(Float32(0.25), min(Float32(8.0), lod_scale))
+            gpu.foliage_lod0_dist_sq = max(Float32(36.0), Float32(18.0 * 18.0) / max(Float32(0.25), lod_scale))
     var h_ssr = cvars.find_handle("r.ssr")
     if h_ssr.valid():
         var ssr_on = cvars.get_bool(h_ssr)
@@ -637,7 +657,35 @@ def sync_renderer_cvars(
             rw_opt.value()[unsafe_offset=0].enable_restir_gi = bounces > 0
     var h_an = cvars.find_handle("r.anisotropy")
     if h_an.valid():
-        st.applied_anisotropy = max(1, min(16, cvars.get_int(h_an)))
+        var want_aniso = max(1, min(16, cvars.get_int(h_an)))
+        var aniso_changed = want_aniso != st.applied_anisotropy
+        st.applied_anisotropy = want_aniso
+        if aniso_changed and renderer.uses_vulkan():
+            ref gpu = renderer.gpu_slot[0]
+            if gpu.active and gpu.vk.device != 0:
+                gpu.vk.wait_idle()
+                var new_samp = gpu.vk.create_sampler(
+                    linear=True,
+                    max_anisotropy=Float32(want_aniso),
+                    clamp_to_edge=False,
+                    max_lod=Float32(16.0),
+                )
+                if new_samp != 0:
+                    if gpu.samp_aniso16 != 0:
+                        gpu.vk.destroy_sampler(gpu.samp_aniso16)
+                    gpu.samp_aniso16 = new_samp
+                for m_lod in range(len(gpu.samp_aniso16_min_lod)):
+                    var ms = gpu.vk.create_sampler(
+                        linear=True,
+                        max_anisotropy=Float32(want_aniso),
+                        clamp_to_edge=False,
+                        max_lod=Float32(16.0),
+                        min_lod=Float32(m_lod),
+                    )
+                    if ms != 0:
+                        if gpu.samp_aniso16_min_lod[m_lod] != 0:
+                            gpu.vk.destroy_sampler(gpu.samp_aniso16_min_lod[m_lod])
+                        gpu.samp_aniso16_min_lod[m_lod] = ms
     var h_rs = cvars.find_handle("video.render_scale")
     if h_rs.valid():
         var want = max(Float32(0.5), min(Float32(1.0), cvars.get_float(h_rs)))
@@ -648,6 +696,40 @@ def sync_renderer_cvars(
                     st.applied_render_scale = want
             else:
                 st.applied_render_scale = want
+
+
+def sync_input_and_ui_cvars(
+    cvars: CVarRegistry,
+    mut st: GamePresentStateResource,
+    inp_map_opt: Optional[Pointer[InputMap, MutAnyOrigin]] = None,
+):
+    """Forwards `input.*` (`input.mouse_sensitivity`, `input.invert_y`) onto `InputMap` mouse-look
+    bindings and `ui.*` (`ui.subtitles`, `ui.caption_size`, `ui.language`) onto `HudAccessibilityConfig`."""
+    var h_ms = cvars.find_handle("input.mouse_sensitivity")
+    if h_ms.valid():
+        st.applied_mouse_sensitivity = max(Float32(0.05), min(Float32(10.0), cvars.get_float(h_ms)))
+    var h_iy = cvars.find_handle("input.invert_y")
+    if h_iy.valid():
+        st.applied_invert_y = cvars.get_bool(h_iy)
+    if inp_map_opt:
+        ref imap = inp_map_opt.value()[unsafe_offset=0]
+        for ci in range(len(imap.contexts)):
+            for bi in range(len(imap.contexts[ci].bindings)):
+                if imap.contexts[ci].bindings[bi].source_kind == BIND_MOUSE_DELTA_2D:
+                    imap.contexts[ci].bindings[bi].curve.sensitivity = st.applied_mouse_sensitivity
+                    imap.contexts[ci].bindings[bi].curve.invert_y = st.applied_invert_y
+    var h_sub = cvars.find_handle("ui.subtitles")
+    if h_sub.valid():
+        st.hud_accessibility.subtitles_enabled = cvars.get_bool(h_sub)
+    var h_cap = cvars.find_handle("ui.caption_size")
+    if h_cap.valid():
+        var cap_px = max(12, min(64, cvars.get_int(h_cap)))
+        st.hud_accessibility.text_scale = max(Float32(0.75), min(Float32(2.5), Float32(cap_px) / Float32(18.0)))
+    var h_lng = cvars.find_handle("ui.language")
+    if h_lng.valid():
+        var lang = cvars.get_string(h_lng)
+        if lang.byte_length() > 0:
+            st.applied_ui_language = lang
 
 
 def _run_cvar_runtime_sync(mut resources: Resources):
@@ -670,20 +752,28 @@ def _run_cvar_runtime_sync(mut resources: Resources):
             settings.sync_quality_preset_cvars(cvars)
         var win_opt = resources.get_ptr_mut[WindowStateResource]()
         if win_opt:
-            var vsync_changed = settings.apply_window(win_opt.value()[unsafe_offset=0], st.vsync)
+            ref win_res = win_opt.value()[unsafe_offset=0]
+            var vsync_changed = settings.apply_window(win_res, st.vsync)
             if vsync_changed:
                 var rend_v = resources.get_ptr_mut[ScalableRenderer]()
                 if rend_v:
-                    rend_v.value()[unsafe_offset=0].surface.present_mode = (
-                        PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
-                    )
+                    ref renderer = rend_v.value()[unsafe_offset=0]
+                    renderer.surface.present_mode = PRESENT_FIFO if st.vsync else PRESENT_MAILBOX
+                    var rw = max(64, win_res.width if win_res.width > 0 else renderer.width)
+                    var rh = max(64, win_res.height if win_res.height > 0 else renderer.height)
+                    _ = renderer.resize(rw, rh)
+                    st.vsync_recreations += 1
         if changed:
             var aud_opt = resources.get_ptr[AudioServer]()
             if aud_opt:
                 _ = settings.apply_audio(aud_opt.value()[unsafe_offset=0])
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    if ov_opt:
+        ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
     var tw_opt = resources.get_ptr_mut[TweakPanel]()
     if tw_opt:
         _ = tw_opt.value()[unsafe_offset=0].sync_cvars(cvars)
+    sync_input_and_ui_cvars(cvars, st, resources.get_ptr_mut[InputMap]())
     var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
     if rend_opt:
         sync_renderer_cvars(
@@ -921,15 +1011,30 @@ struct GamePresentPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var cv_opt = app.resources.get_ptr_mut[CVarRegistry]()
         var st_opt = app.resources.get_ptr_mut[GamePresentStateResource]()
         if cv_opt and st_opt:
-            var set_opt = app.resources.get_ptr[GameSettings]()
+            ref cvars = cv_opt.value()[unsafe_offset=0]
+            ref st = st_opt.value()[unsafe_offset=0]
+            var set_opt = app.resources.get_ptr_mut[GameSettings]()
             if set_opt:
-                set_opt.value()[unsafe_offset=0].register_and_sync_cvars(cv_opt.value()[unsafe_offset=0])
-                st_opt.value()[unsafe_offset=0].cvars_registered_from_settings = True
-                st_opt.value()[unsafe_offset=0].last_synced_quality = set_opt.value()[unsafe_offset=0].quality
+                set_opt.value()[unsafe_offset=0].register_and_sync_cvars(cvars)
+                st.cvars_registered_from_settings = True
+                st.last_synced_quality = set_opt.value()[unsafe_offset=0].quality
             else:
                 var defaults = GameSettings()
                 defaults.vsync = self.vsync
-                defaults.register_and_sync_cvars(cv_opt.value()[unsafe_offset=0])
+                defaults.register_and_sync_cvars(cvars)
+            # Parse getenv("FLINT_CVARS") overrides at startup so CLI/env CVar overrides take immediate effect.
+            var env_applied = cvars.apply_env("FLINT_CVARS")
+            if env_applied > 0:
+                if set_opt:
+                    _ = set_opt.value()[unsafe_offset=0].pull_from_cvars(cvars)
+                    st.last_synced_quality = set_opt.value()[unsafe_offset=0].quality
+                var h_vs = cvars.find_handle("video.vsync")
+                if h_vs.valid():
+                    st.vsync = cvars.get_bool(h_vs)
+            sync_input_and_ui_cvars(cvars, st, app.resources.get_ptr_mut[InputMap]())
+            var ov_opt = app.resources.get_ptr_mut[FlintDevOverlays]()
+            if ov_opt:
+                ov_opt.value()[unsafe_offset=0].bind_cvars(cvars)
         if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync") < 0:
             _ = app.add_system(
                 STAGE_PRE_UPDATE,

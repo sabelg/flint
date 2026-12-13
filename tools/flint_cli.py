@@ -349,28 +349,67 @@ def _compile_mojo_incremental(
     tests_tree_mtime: float,
     force_build: bool = False,
     root: Path = ROOT,
+    extra_inc_dirs: Sequence[Path] = (),
+    cwd: Optional[Path] = None,
+    werror: Optional[bool] = None,
+    deterministic_fp: Optional[bool] = None,
 ) -> Tuple[bool, bool, str, float]:
     """Incrementally compiles `src` -> `out` with `.deps.sha256` content-hash manifests.
 
     Returns `(ok, skipped_cached, stderr_or_stdout, elapsed_sec)`.
     """
     t0 = time.monotonic()
-    if _is_binary_fresh(src, out, opt, env, src_tree_mtime, tests_tree_mtime, force_build, root):
+    eff_env = dict(env)
+    if deterministic_fp is not None:
+        eff_env["FLINT_DETERMINISTIC_FP"] = "1" if deterministic_fp else "0"
+    if werror is not None:
+        eff_env["FLINT_WERROR"] = "1" if werror else "0"
+    inc_dirs: List[Path] = []
+    for base_d in (root / "src", root / "tests", *extra_inc_dirs):
+        if base_d.is_dir() and base_d not in inc_dirs:
+            inc_dirs.append(base_d)
+    for pkg_base in (cwd if cwd is not None else root, root):
+        pkg_dir = pkg_base / ".flint" / "packages"
+        if pkg_dir.is_dir() and pkg_dir not in inc_dirs:
+            inc_dirs.append(pkg_dir)
+
+    if _is_binary_fresh(
+        src,
+        out,
+        opt,
+        eff_env,
+        src_tree_mtime,
+        tests_tree_mtime,
+        force_build,
+        root,
+        extra_inc_dirs=extra_inc_dirs,
+    ):
         return (True, True, "", time.monotonic() - t0)
     out.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".flint-cli-link-{out.name}-", dir=str(out.parent)))
     tmp_bin = stage_dir / out.name
+    run_cwd = cwd if cwd is not None else root
     try:
-        rel_src = str(src.relative_to(root)) if root in src.parents else str(src)
-        cmd = [mojo_bin, "build", rel_src, "-o", str(tmp_bin), "-I", "src", "-I", "tests", opt]
-        if env.get("FLINT_DETERMINISTIC_FP", "1") != "0":
+        try:
+            rel_src = str(src.relative_to(run_cwd))
+        except ValueError:
+            rel_src = str(src)
+        cmd = [mojo_bin, "build", rel_src, "-o", str(tmp_bin)]
+        for inc_d in inc_dirs:
+            try:
+                inc_arg = str(inc_d.relative_to(run_cwd))
+            except ValueError:
+                inc_arg = str(inc_d)
+            cmd.extend(["-I", inc_arg])
+        cmd.append(opt)
+        if eff_env.get("FLINT_DETERMINISTIC_FP", "1") != "0":
             cmd.extend(["--fp-mode", "contract=off"])
-        if env.get("FLINT_WERROR", "1") != "0":
+        if eff_env.get("FLINT_WERROR", "1") != "0":
             cmd.append("--Werror")
         res = subprocess.run(
             cmd,
-            cwd=str(root),
-            env=env,
+            cwd=str(run_cwd),
+            env=eff_env,
             capture_output=True,
             text=True,
             check=False,
@@ -380,16 +419,12 @@ def _compile_mojo_incremental(
             return (False, False, combined.strip(), time.monotonic() - t0)
         os.chmod(tmp_bin, os.stat(tmp_bin).st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
         opt_tmp = stage_dir / f"{out.name}.opt"
-        opt_tmp.write_text(_compute_opt_tag(opt, env, root) + "\n", encoding="utf-8")
+        opt_tmp.write_text(_compute_opt_tag(opt, eff_env, root) + "\n", encoding="utf-8")
         os.replace(tmp_bin, out)
         os.replace(opt_tmp, Path(f"{out}.opt"))
         ig = _load_import_graph_module(root)
         if ig is not None:
             try:
-                inc_dirs = [root / "src", root / "tests"]
-                pkg_dir = root / ".flint" / "packages"
-                if pkg_dir.is_dir():
-                    inc_dirs.append(pkg_dir)
                 ig.write_hash_manifest(src, out, inc_dirs, exclude_build_stamp=True, root=root)
             except Exception:
                 pass
@@ -1125,6 +1160,7 @@ COMMAND_REGISTRY: Tuple[Dict[str, str], ...] = (
     {"name": "pkg-cache", "handler": "flint.sh", "category": "Engine & Build", "usage": "pkg-cache [--force]", "summary": "Build precompiled build/pkgs/flint/*.mojoc layer packages"},
     {"name": "clean", "handler": "flint.sh", "category": "Engine & Build", "usage": "clean [--all] [--cache] [--prune-cache N] [--tmp] [--dry-run]", "summary": "Remove staging dirs, stale binaries, .mojo_cache & /tmp artifacts"},
     {"name": "gameplay-so", "handler": "flint.sh", "category": "Engine & Build", "usage": "gameplay-so [--fast|--debug|--release] [--out path.so]", "summary": "Compile hot-reloadable gameplay .so plugin"},
+    {"name": "engine-so", "handler": "flint.sh", "category": "Engine & Build", "usage": "engine-so [--fast|--debug|--release] [--out path.so]", "summary": "Compile shared libflint_engine.so engine core library"},
     {"name": "pack", "handler": "flint.sh", "category": "Engine & Build", "usage": "pack <out.flpk> <files...>", "summary": "Bundle loose assets into a single .flpk VFS archive"},
     {"name": "package", "handler": "flint.sh", "category": "Engine & Build", "usage": "package [out_dir] [--profile <name>] [--symbols <dir>]", "summary": "Build self-contained release bundle (Linux ELF, Windows .exe/WSL2, macOS .app)"},
     {"name": "gate", "handler": "flint.sh", "category": "Engine & Build", "usage": "gate", "summary": "Run full standalone verification gate (sync + build + unit/e2e/v5 + shot)"},
@@ -2330,6 +2366,198 @@ def _bundle_runtime_shared_libs(binary_path: Path, lib_dir: Path) -> List[str]:
     return bundled
 
 
+_WINDOWS_SYSTEM_DLLS = frozenset({
+    "kernel32.dll",
+    "kernelbase.dll",
+    "ntdll.dll",
+    "user32.dll",
+    "gdi32.dll",
+    "advapi32.dll",
+    "shell32.dll",
+    "ole32.dll",
+    "oleaut32.dll",
+    "combase.dll",
+    "ws2_32.dll",
+    "winmm.dll",
+    "imm32.dll",
+    "shlwapi.dll",
+    "bcrypt.dll",
+    "crypt32.dll",
+    "secur32.dll",
+    "rpcrt4.dll",
+    "msvcrt.dll",
+    "ucrtbase.dll",
+    "vulkan-1.dll",
+    "d3d12.dll",
+    "dxgi.dll",
+    "xinput1_4.dll",
+    "xinput9_1_0.dll",
+    "avrt.dll",
+    "mmdevapi.dll",
+    "propsys.dll",
+})
+
+
+def _list_pe_imported_dlls(exe_path: Path) -> List[str]:
+    """Pure-Python PE32/PE32+ import directory parser returning imported DLL names."""
+    try:
+        data = exe_path.read_bytes()
+    except OSError:
+        return []
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return []
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        return []
+    num_sections = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_size = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_off + opt_size > len(data) or opt_size < 96:
+        return []
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:  # PE32+
+        dd_off = opt_off + 112
+    elif magic == 0x10B:  # PE32
+        dd_off = opt_off + 96
+    else:
+        return []
+    if dd_off + 16 > len(data):
+        return []
+    imp_rva, imp_size = struct.unpack_from("<II", data, dd_off + 8)
+    if imp_rva == 0 or imp_size == 0:
+        return []
+
+    sec_off = opt_off + opt_size
+    sections: List[Tuple[int, int, int]] = []
+    for i in range(num_sections):
+        off = sec_off + i * 40
+        if off + 40 > len(data):
+            break
+        vsize, vaddr, raw_size, raw_ptr = struct.unpack_from("<IIII", data, off + 8)
+        span = max(vsize, raw_size)
+        sections.append((vaddr, span, raw_ptr))
+
+    def _rva_to_off(rva: int) -> int:
+        for vaddr, span, raw_ptr in sections:
+            if vaddr <= rva < vaddr + span:
+                file_off = raw_ptr + (rva - vaddr)
+                if 0 <= file_off < len(data):
+                    return file_off
+        return -1
+
+    desc_off = _rva_to_off(imp_rva)
+    if desc_off < 0:
+        return []
+    dlls: List[str] = []
+    seen: set[str] = set()
+    pos = desc_off
+    while pos + 20 <= len(data):
+        orig_thunk, _ts, _fwd, name_rva, first_thunk = struct.unpack_from("<IIIII", data, pos)
+        if orig_thunk == 0 and name_rva == 0 and first_thunk == 0:
+            break
+        pos += 20
+        name_off = _rva_to_off(name_rva)
+        if name_off < 0:
+            continue
+        nul = data.find(b"\x00", name_off)
+        if nul <= name_off:
+            continue
+        dll_name = data[name_off:nul].decode("ascii", errors="ignore").strip()
+        if dll_name and dll_name.lower() not in seen:
+            seen.add(dll_name.lower())
+            dlls.append(dll_name)
+    return dlls
+
+
+def _bundle_windows_dlls(
+    exe_path: Path,
+    lib_dir: Path,
+    search_dirs: Sequence[Path] = (),
+) -> List[str]:
+    """Stages non-system PE imported DLLs alongside a Windows release payload."""
+    bundled: List[str] = []
+    imports = _list_pe_imported_dlls(exe_path)
+    if not imports:
+        return bundled
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    dirs: List[Path] = [exe_path.parent]
+    for d in search_dirs:
+        if d.is_dir() and d not in dirs:
+            dirs.append(d)
+    for env_path in os.environ.get("PATH", "").split(os.pathsep):
+        if env_path:
+            p = Path(env_path)
+            if p.is_dir() and p not in dirs:
+                dirs.append(p)
+    for dll in imports:
+        low = dll.lower()
+        if low in _WINDOWS_SYSTEM_DLLS or low.startswith("api-ms-win-") or low.startswith("ext-ms-win-"):
+            continue
+        found: Optional[Path] = None
+        for d in dirs:
+            cand = d / dll
+            if cand.is_file():
+                found = cand
+                break
+        if found is not None:
+            dst = lib_dir / dll
+            if not dst.exists():
+                shutil.copy2(found, dst)
+            bundled.append(dll)
+    return bundled
+
+
+def _bundle_macos_dylibs(
+    bin_path: Path,
+    frameworks_dir: Path,
+    dry_run: bool = False,
+) -> Tuple[List[str], bool]:
+    """Copies non-system Mach-O dylibs into Frameworks/ and rewrites `@rpath` via `otool -L` + `install_name_tool`."""
+    bundled: List[str] = []
+    rpath_hardened = False
+    if dry_run or not bin_path.is_file() or not shutil.which("otool"):
+        return (bundled, rpath_hardened)
+    res = subprocess.run(["otool", "-L", str(bin_path)], capture_output=True, text=True, check=False)
+    if res.returncode != 0:
+        return (bundled, rpath_hardened)
+    frameworks_dir.mkdir(parents=True, exist_ok=True)
+    int_tool = shutil.which("install_name_tool")
+    rewrites: List[Tuple[str, str]] = []
+    for line in res.stdout.splitlines()[1:]:
+        dep = line.strip().split(" ", 1)[0].strip()
+        if not dep:
+            continue
+        if dep.startswith("/System/Library/") or dep.startswith("/usr/lib/"):
+            continue
+        dep_path = Path(dep)
+        base = dep_path.name
+        if not base.endswith(".dylib"):
+            continue
+        if dep_path.is_file():
+            dst = frameworks_dir / base
+            if not dst.exists():
+                shutil.copy2(dep_path, dst)
+                os.chmod(dst, 0o755)
+            bundled.append(base)
+            rewrites.append((dep, f"@rpath/{base}"))
+    if int_tool:
+        add_r = subprocess.run(
+            [int_tool, "-add_rpath", "@executable_path/../Frameworks", str(bin_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        rpath_hardened = add_r.returncode == 0 or "already" in (add_r.stderr or "").lower()
+        for old_dep, new_dep in rewrites:
+            subprocess.run(
+                [int_tool, "-change", old_dep, new_dep, str(bin_path)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+    return (bundled, rpath_hardened)
+
+
 def _stage_native_release_payload(
     proj: Path,
     slug: str,
@@ -2344,10 +2572,17 @@ def _stage_native_release_payload(
     commands: List[List[str]],
     executed: List[Dict[str, Any]],
     symbols_dir: Optional[Path] = None,
+    target_os: str = "linux",
+    title: str = "",
 ) -> Dict[str, Any]:
-    """Routes native Linux release staging through `tools/flint.sh package` so every published
-    bundle receives `chrpath -r '$ORIGIN/../lib'` hardening, `--strip-all` + `--gc-sections`,
-    cooked `.flpk` assets, `lib/gameplay.so` bundling, and optional `--symbols` archiving."""
+    """Unified native release stager for Linux, Windows, and macOS.
+
+    - Linux routes through `tools/flint.sh package` (`chrpath -r '$ORIGIN/../lib'`,
+      `--strip-all` + `--gc-sections`, `.flpk`, `lib/gameplay.so`, optional `--symbols`).
+    - Windows & macOS resolve `[project] entry` / `entry_file` via `_resolve_mojo_env`,
+      stage loose `assets/`, `flint.toml`, and `.flpk` archives, and bundle PE DLL imports
+      or Mach-O `otool -L` / `@rpath` dylibs into `lib_dir`.
+    """
     bin_dir.mkdir(parents=True, exist_ok=True)
     lib_dir.mkdir(parents=True, exist_ok=True)
     assets_dir.mkdir(parents=True, exist_ok=True)
@@ -2362,13 +2597,125 @@ def _stage_native_release_payload(
     elif (proj / "main.mojo").is_file():
         resolved_entry = proj / "main.mojo"
 
-    dst_bin = bin_dir / slug
+    bin_name = f"{slug}.exe" if target_os == "windows" else slug
+    dst_bin = bin_dir / bin_name
     staged_bin = False
     bundled_libs: List[str] = []
     flpk_staged = False
     assets_staged = False
     gameplay_bundled = False
     rpath_hardened = False
+
+    if target_os in ("windows", "macos"):
+        app_title = title or slug
+        if target_os == "windows":
+            cands = (
+                proj / "build" / bin_name,
+                proj / "dist" / "windows" / "bin" / bin_name,
+                proj / "build" / f"{kebab}.exe",
+            )
+            native_host = sys.platform.startswith("win")
+        else:
+            cands = (
+                proj / "build" / "macos" / slug,
+                proj / "dist" / "macos" / f"{app_title}.app" / "Contents" / "MacOS" / slug,
+                proj / "build" / slug,
+            )
+            native_host = sys.platform == "darwin"
+
+        for cand in cands:
+            if cand.is_file():
+                if not dry_run:
+                    shutil.copy2(cand, dst_bin)
+                    if target_os == "macos":
+                        os.chmod(dst_bin, 0o755)
+                staged_bin = True
+                break
+
+        if not staged_bin and native_host and resolved_entry is not None:
+            try:
+                mojo_bin, mojo_env = _resolve_mojo_env(root)
+            except FileNotFoundError:
+                mojo_bin, mojo_env = shutil.which("mojo") or "mojo", dict(os.environ)
+            build_cmd = [
+                mojo_bin,
+                "build",
+                str(resolved_entry),
+                "-I",
+                str(root / "src"),
+            ]
+            if (proj / "src").is_dir():
+                build_cmd.extend(["-I", str(proj / "src")])
+            if (proj / ".flint" / "packages").is_dir():
+                build_cmd.extend(["-I", str(proj / ".flint" / "packages")])
+            build_cmd.extend([
+                "-O3",
+                "--fp-mode",
+                "contract=off",
+                "--Werror",
+            ])
+            if target_os == "macos":
+                build_cmd.extend(["-Xlinker", "-dead_strip"])
+            build_cmd.extend(["-o", str(dst_bin)])
+            commands.append(build_cmd)
+            if not dry_run:
+                res = subprocess.run(build_cmd, cwd=str(proj), env=mojo_env, capture_output=True, text=True, check=False)
+                executed.append({
+                    "cmd": build_cmd,
+                    "returncode": res.returncode,
+                    "stderr": res.stderr.strip(),
+                })
+                if res.returncode != 0:
+                    detail = (res.stderr or res.stdout or "").strip()
+                    raise RuntimeError(f"Native {target_os} build failed (exit {res.returncode}): {detail}")
+                if target_os == "macos":
+                    os.chmod(dst_bin, 0o755)
+                staged_bin = dst_bin.is_file()
+
+        if not dry_run and not staged_bin:
+            hint_bin = f"build/{bin_name}" if target_os == "windows" else f"build/macos/{slug}"
+            raise RuntimeError(
+                f"{target_os} native binary '{hint_bin}' was not built or found; "
+                "cross-compilation from another OS is unsupported (pass --dry-run to preview manifests only, "
+                f"or build natively on {target_os} / stage a compiled binary first)."
+            )
+
+        if not dry_run and staged_bin and dst_bin.is_file():
+            if target_os == "windows":
+                bundled_libs = _bundle_windows_dlls(
+                    dst_bin,
+                    lib_dir,
+                    search_dirs=[proj / "build", proj / "lib", bin_dir, root / "build"],
+                )
+            else:
+                bundled_libs, rpath_hardened = _bundle_macos_dylibs(dst_bin, lib_dir, dry_run=dry_run)
+
+        for flpk_cand in (proj / "build" / "assets.flpk", proj / "assets.flpk", *sorted(proj.glob("*.flpk"))):
+            if flpk_cand.is_file():
+                if not dry_run:
+                    shutil.copy2(flpk_cand, assets_dir / flpk_cand.name)
+                flpk_staged = True
+                break
+        if (proj / "flint.toml").is_file() and not dry_run:
+            shutil.copy2(proj / "flint.toml", assets_dir / "flint.toml")
+        loose_assets = proj / "assets"
+        if loose_assets.is_dir() and any(loose_assets.iterdir()):
+            if not dry_run:
+                dst_assets = assets_dir / "assets"
+                if dst_assets.exists():
+                    shutil.rmtree(dst_assets)
+                shutil.copytree(loose_assets, dst_assets)
+            assets_staged = True
+
+        return {
+            "binary_staged": staged_bin,
+            "binary_path": str(dst_bin) if staged_bin else "",
+            "libs_bundled": bundled_libs,
+            "gameplay_bundled": gameplay_bundled,
+            "rpath_hardened": rpath_hardened,
+            "flpk_staged": flpk_staged,
+            "assets_staged": assets_staged,
+        }
 
     flint_sh = root / "tools" / "flint.sh"
     use_flint_package = flint_sh.is_file() and ((proj / "flint.toml").is_file() or resolved_entry is not None)
@@ -2927,53 +3274,24 @@ def publish_project(
 
     if target == "windows":
         win_bin_dir = dest / "bin"
-        win_bin_dir.mkdir(parents=True, exist_ok=True)
         exe_name = f"{slug}.exe"
-        staged_exe = False
-        flpk_staged = False
-        for cand in (proj / "build" / exe_name, proj / "dist" / "windows" / "bin" / exe_name):
-            if cand.is_file():
-                if not dry_run:
-                    shutil.copy2(cand, win_bin_dir / exe_name)
-                staged_exe = True
-                break
-        if not staged_exe and sys.platform.startswith("win"):
-            entry_mojo = proj / "src" / "main.mojo"
-            mojo_bin = _resolve_mojo_binary(root=root) if "_resolve_mojo_binary" in globals() else shutil.which("mojo")
-            build_cmd = [
-                str(mojo_bin or "mojo"),
-                "build",
-                str(entry_mojo),
-                "-I",
-                str(root / "src"),
-                "-I",
-                str(proj / "src"),
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "-o",
-                str(win_bin_dir / exe_name),
-            ]
-            commands.append(build_cmd)
-            if not dry_run and entry_mojo.is_file() and mojo_bin:
-                proc = subprocess.run(build_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
-                if proc.returncode != 0:
-                    raise RuntimeError(f"Native Windows build failed: {proc.stderr or proc.stdout}")
-                executed.append(build_cmd)
-                staged_exe = (win_bin_dir / exe_name).is_file()
-        if not dry_run and not staged_exe:
-            raise RuntimeError(
-                f"Windows native binary 'build/{exe_name}' was not built or found; "
-                "cross-compilation from Linux is unsupported (pass --dry-run to preview manifests only, "
-                "or build natively on Windows / stage a compiled Windows .exe first)."
-            )
-        for flpk_cand in (proj / "build" / "assets.flpk", proj / "assets.flpk"):
-            if flpk_cand.is_file():
-                if not dry_run:
-                    shutil.copy2(flpk_cand, dest / "assets.flpk")
-                flpk_staged = True
-                break
+        payload = _stage_native_release_payload(
+            proj=proj,
+            slug=slug,
+            kebab=kebab,
+            proj_sec=proj_sec,
+            entry_file=entry_file,
+            bin_dir=win_bin_dir,
+            lib_dir=win_bin_dir,
+            assets_dir=dest,
+            root=root,
+            dry_run=dry_run,
+            commands=commands,
+            executed=executed,
+            symbols_dir=symbols_dir,
+            target_os="windows",
+            title=title,
+        )
         run_bat = f'@echo off\r\nsetlocal\r\n"%~dp0bin\\{exe_name}" %*\r\n'
         bat_path = dest / "run.bat"
         _write_text_file(bat_path, run_bat)
@@ -2991,15 +3309,17 @@ def publish_project(
         commands.append(sign_cmd)
         if not dry_run and sys.platform.startswith("win") and os.environ.get("FLINT_SIGN_RELEASE") == "1" and shutil.which("signtool"):
             subprocess.run(sign_cmd, check=True)
-            executed.append(sign_cmd)
+            executed.append({"cmd": sign_cmd, "returncode": 0, "stderr": ""})
         manifest = {
             "target": "windows",
             "name": kebab,
             "title": title,
             "version": app_ver,
             "executable": f"bin/{exe_name}",
-            "binary_staged": staged_exe,
-            "flpk_staged": flpk_staged,
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "flpk_staged": payload["flpk_staged"],
+            "assets_staged": payload["assets_staged"],
             "steampipe_vdf": vdf_path.name,
             "dry_run": dry_run,
             "commands": commands,
@@ -3013,61 +3333,25 @@ def publish_project(
         app_bundle = dest / f"{title}.app"
         contents = app_bundle / "Contents"
         macos_bin_dir = contents / "MacOS"
-        macos_bin_dir.mkdir(parents=True, exist_ok=True)
-        (contents / "Frameworks").mkdir(parents=True, exist_ok=True)
-        (contents / "Resources").mkdir(parents=True, exist_ok=True)
-        staged_macho = False
-        flpk_staged = False
-        for cand in (
-            proj / "build" / "macos" / slug,
-            proj / "dist" / "macos" / f"{title}.app" / "Contents" / "MacOS" / slug,
-        ):
-            if cand.is_file():
-                if not dry_run:
-                    shutil.copy2(cand, macos_bin_dir / slug)
-                    os.chmod(macos_bin_dir / slug, 0o755)
-                staged_macho = True
-                break
-        if not staged_macho and sys.platform == "darwin":
-            entry_mojo = proj / "src" / "main.mojo"
-            mojo_bin = _resolve_mojo_binary(root=root) if "_resolve_mojo_binary" in globals() else shutil.which("mojo")
-            build_cmd = [
-                str(mojo_bin or "mojo"),
-                "build",
-                str(entry_mojo),
-                "-I",
-                str(root / "src"),
-                "-I",
-                str(proj / "src"),
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "-Xlinker",
-                "-dead_strip",
-                "-o",
-                str(macos_bin_dir / slug),
-            ]
-            commands.append(build_cmd)
-            if not dry_run and entry_mojo.is_file() and mojo_bin:
-                proc = subprocess.run(build_cmd, cwd=str(proj), capture_output=True, text=True, check=False)
-                if proc.returncode != 0:
-                    raise RuntimeError(f"Native macOS build failed: {proc.stderr or proc.stdout}")
-                os.chmod(macos_bin_dir / slug, 0o755)
-                executed.append(build_cmd)
-                staged_macho = (macos_bin_dir / slug).is_file()
-        if not dry_run and not staged_macho:
-            raise RuntimeError(
-                f"macOS Mach-O binary 'build/macos/{slug}' was not built or found; "
-                "cross-compilation from Linux is unsupported (pass --dry-run to preview Info.plist/bundle layout only, "
-                "or build natively on macOS first)."
-            )
-        for flpk_cand in (proj / "build" / "assets.flpk", proj / "assets.flpk"):
-            if flpk_cand.is_file():
-                if not dry_run:
-                    shutil.copy2(flpk_cand, contents / "Resources" / "assets.flpk")
-                flpk_staged = True
-                break
+        macos_fw_dir = contents / "Frameworks"
+        macos_res_dir = contents / "Resources"
+        payload = _stage_native_release_payload(
+            proj=proj,
+            slug=slug,
+            kebab=kebab,
+            proj_sec=proj_sec,
+            entry_file=entry_file,
+            bin_dir=macos_bin_dir,
+            lib_dir=macos_fw_dir,
+            assets_dir=macos_res_dir,
+            root=root,
+            dry_run=dry_run,
+            commands=commands,
+            executed=executed,
+            symbols_dir=symbols_dir,
+            target_os="macos",
+            title=title,
+        )
         info_plist = (
             '<?xml version="1.0" encoding="UTF-8"?>\n'
             '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n'
@@ -3087,7 +3371,7 @@ def publish_project(
         commands.append(sign_cmd)
         if not dry_run and sys.platform == "darwin" and os.environ.get("FLINT_SIGN_RELEASE") == "1" and shutil.which("codesign"):
             subprocess.run(sign_cmd, check=True)
-            executed.append(sign_cmd)
+            executed.append({"cmd": sign_cmd, "returncode": 0, "stderr": ""})
         manifest = {
             "target": "macos",
             "name": kebab,
@@ -3095,8 +3379,11 @@ def publish_project(
             "app_id": resolved_app_id,
             "version": app_ver,
             "app_bundle": str(app_bundle),
-            "binary_staged": staged_macho,
-            "flpk_staged": flpk_staged,
+            "binary_staged": payload["binary_staged"],
+            "libs_bundled": payload["libs_bundled"],
+            "rpath_hardened": payload["rpath_hardened"],
+            "flpk_staged": payload["flpk_staged"],
+            "assets_staged": payload["assets_staged"],
             "dry_run": dry_run,
             "commands": commands,
         }
@@ -4584,24 +4871,27 @@ def _cmd_fuzz(argv: Sequence[str]) -> int:
             print("Run:  ", " ".join(run_cmd))
         return 0
 
-    tools_dir = str(ROOT / "tools")
-    if tools_dir not in sys.path:
-        sys.path.insert(0, tools_dir)
-    import flint_import_graph
-
-    needs_build = True
-    if fuzz_bin.is_file() and os.access(fuzz_bin, os.X_OK):
-        fresh, _, _ = flint_import_graph.check_binary_fresh(
-            fuzz_src, fuzz_bin, [ROOT / "src", ROOT / "tools"], exclude_build_stamp=True
-        )
-        needs_build = not fresh
-
-    if needs_build:
-        fuzz_bin.parent.mkdir(parents=True, exist_ok=True)
-        bres = subprocess.run(build_cmd, cwd=str(ROOT), env=mojo_env, capture_output=True, text=True, check=False)
-        if bres.returncode != 0:
-            sys.stderr.write(bres.stderr or bres.stdout)
-            return int(bres.returncode)
+    _ensure_build_stamp(mojo_bin, mojo_env, ROOT)
+    src_mtime = _newest_mojo_mtime(ROOT / "src")
+    tests_mtime = _newest_mojo_mtime(ROOT / "tests")
+    ok_build, _cached, build_err, _build_sec = _compile_mojo_incremental(
+        mojo_bin=mojo_bin,
+        src=fuzz_src,
+        out=fuzz_bin,
+        opt=args.opt,
+        env=mojo_env,
+        src_tree_mtime=src_mtime,
+        tests_tree_mtime=tests_mtime,
+        force_build=False,
+        root=ROOT,
+        extra_inc_dirs=[ROOT / "tools"],
+        cwd=ROOT,
+        werror=True,
+        deterministic_fp=True,
+    )
+    if not ok_build:
+        sys.stderr.write(build_err + ("\n" if build_err and not build_err.endswith("\n") else ""))
+        return 1
 
     rres = subprocess.run(run_cmd, cwd=str(ROOT), env=mojo_env, capture_output=True, text=True, check=False)
     if args.json:
@@ -4860,22 +5150,44 @@ def _cmd_test(argv: Sequence[str], *, root: Path = ROOT) -> int:
         return 1
     _ensure_build_stamp(mojo_bin, mojo_env, resolved_root)
     build_dir.mkdir(parents=True, exist_ok=True)
+    src_mtime = max(_newest_mojo_mtime(resolved_root / "src"), _newest_mojo_mtime(proj_dir / "src"))
+    tests_mtime = _newest_mojo_mtime(tests_dir)
+    extra_inc: List[Path] = []
+    if (proj_dir / "src").is_dir():
+        extra_inc.append(proj_dir / "src")
+    if tests_dir.is_dir():
+        extra_inc.append(tests_dir)
 
     results: List[Dict[str, Any]] = []
     failed = 0
     for it in plan_items:
-        bcmd = [mojo_bin, *it["build_cmd"][1:]]
-        bproc = subprocess.run(bcmd, cwd=str(proj_dir), env=mojo_env, capture_output=args.json, text=True, check=False)
-        if bproc.returncode != 0:
+        ok_b, cached_b, err_b, _sec_b = _compile_mojo_incremental(
+            mojo_bin=mojo_bin,
+            src=Path(it["source"]),
+            out=Path(it["binary"]),
+            opt=opt,
+            env=mojo_env,
+            src_tree_mtime=src_mtime,
+            tests_tree_mtime=tests_mtime,
+            force_build=False,
+            root=resolved_root,
+            extra_inc_dirs=extra_inc,
+            cwd=proj_dir,
+            werror=(werror_val != "false"),
+            deterministic_fp=(det_fp_val != "false"),
+        )
+        if not ok_b:
             failed += 1
-            results.append({"name": it["name"], "status": "build_failed", "rc": bproc.returncode})
+            if not args.json and err_b:
+                sys.stderr.write(err_b + "\n")
+            results.append({"name": it["name"], "status": "build_failed", "rc": 1, "cached": cached_b})
             continue
         rproc = subprocess.run([it["binary"], *extra], cwd=str(proj_dir), env=mojo_env, capture_output=args.json, text=True, check=False)
         if rproc.returncode != 0:
             failed += 1
-            results.append({"name": it["name"], "status": "failed", "rc": rproc.returncode})
+            results.append({"name": it["name"], "status": "failed", "rc": rproc.returncode, "cached": cached_b})
         else:
-            results.append({"name": it["name"], "status": "passed", "rc": 0})
+            results.append({"name": it["name"], "status": "passed", "rc": 0, "cached": cached_b})
 
     if args.json:
         print(json.dumps({"ok": failed == 0, "command": "test", "project_dir": str(proj_dir), "opt": opt, "results": results}, indent=2))

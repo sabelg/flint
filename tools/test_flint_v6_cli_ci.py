@@ -686,6 +686,63 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             )
             self.assertEqual(sg_res.returncode, 0, f"studio-game compile+smoke failed:\n{sg_res.stdout}\n{sg_res.stderr}")
 
+    def test_v10_unified_multi_os_shipping_incremental_engine_so_and_ci_parity(self):
+        # 1. `engine-so` registered in COMMAND_REGISTRY & delegated to tools/flint.sh
+        self.assertIn("engine-so", flint_cli.DELEGATED_FLINT_SH_COMMANDS)
+        flint_sh_src = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn("cmd_engine_so()", flint_sh_src)
+        self.assertIn("engine-so) cmd_engine_so", flint_sh_src)
+        self.assertIn(".note.flint.stamp", flint_sh_src)
+
+        # 2. Windows & macOS publish_project reuse `_stage_native_release_payload` & stage assets + flint.toml
+        with tempfile.TemporaryDirectory(prefix="flint_v10_pub_") as tmp:
+            proj = Path(tmp) / "multi_os_game"
+            (proj / "src").mkdir(parents=True)
+            (proj / "assets").mkdir(parents=True)
+            (proj / "build" / "macos").mkdir(parents=True)
+            (proj / "src" / "main.mojo").write_text("def main():\n    pass\n", encoding="utf-8")
+            (proj / "flint.toml").write_text('[project]\nname = "MultiOS"\nentry = "src/main.mojo"\n', encoding="utf-8")
+            (proj / "assets" / "level.txt").write_text("hello", encoding="utf-8")
+            (proj / "build" / "multios.exe").write_bytes(b"MZ" + b"\x00" * 126)
+            (proj / "build" / "macos" / "multios").write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 124)
+
+            win_res = flint_cli.publish_project(
+                "windows", project_dir=proj, out_dir=Path(tmp) / "out_win", dry_run=False
+            )
+            self.assertTrue(win_res["manifest"]["binary_staged"])
+            self.assertTrue(win_res["manifest"]["assets_staged"])
+            self.assertTrue((Path(tmp) / "out_win" / "assets" / "level.txt").is_file())
+            self.assertTrue((Path(tmp) / "out_win" / "flint.toml").is_file())
+
+            mac_res = flint_cli.publish_project(
+                "macos", project_dir=proj, out_dir=Path(tmp) / "out_mac", dry_run=False
+            )
+            self.assertTrue(mac_res["manifest"]["binary_staged"])
+            self.assertTrue(mac_res["manifest"]["assets_staged"])
+            app_bundle = Path(mac_res["manifest"]["app_bundle"])
+            self.assertTrue((app_bundle / "Contents" / "Resources" / "assets" / "level.txt").is_file())
+            self.assertTrue((app_bundle / "Contents" / "Resources" / "flint.toml").is_file())
+
+        # 3. `tools/ci.sh` --pr-fast bootstraps pkg-cache and passes explicit impacted-labs CSV
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("flint.sh\" pkg-cache", ci_sh_src)
+        self.assertIn("FLINT_IMPACTED_LABS=\"$_plan_labs_csv\"", ci_sh_src)
+
+        # 4. `.github/workflows/ci.yml` Windows WASAPI/winmm/Studio + macOS hard !vk_ok & Studio + artifact uploads
+        ci_yml_src = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("Win32WasapiSink", ci_yml_src)
+        self.assertIn("build/flint-studio-win.exe", ci_yml_src)
+        self.assertIn("windows-smoke-artifacts", ci_yml_src)
+        self.assertIn("build/flint-studio-macos", ci_yml_src)
+        self.assertIn("macos-smoke-artifacts", ci_yml_src)
+        self.assertIn("raise Error(\"[macOS Live Smoke] ERROR: MoltenVK Vulkan device unavailable:", ci_yml_src)
+
+        # 5. `tools/sketch_runtime.js` exposes `flint_speech_speak` & `flint_speech_cancel`
+        js_src = (TOOLS / "sketch_runtime.js").read_text(encoding="utf-8")
+        self.assertIn("flint_speech_speak", js_src)
+        self.assertIn("flint_speech_cancel", js_src)
+        self.assertIn("window.speechSynthesis", js_src)
+
 
 if __name__ == "__main__":
     unittest.main()

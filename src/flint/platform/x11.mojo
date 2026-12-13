@@ -18,6 +18,140 @@ comptime X11_RELEASE_HELD: Int = -1
 comptime X11_ATOM_RESOURCE_MANAGER: Int = 23  # predefined XA_RESOURCE_MANAGER
 comptime X11_PROPERTY_CHANGE_MASK: Int = 0x400000
 comptime X11_MOUSE_BUTTONS: Int = 3
+# X11 RANDR 1.3 wire minor opcodes & mode flags
+comptime RR_OP_QUERY_VERSION: Int = 0
+comptime RR_OP_SELECT_INPUT: Int = 4
+comptime RR_OP_GET_OUTPUT_INFO: Int = 9
+comptime RR_OP_GET_CRTC_INFO: Int = 20
+comptime RR_OP_GET_SCREEN_RESOURCES_CURRENT: Int = 25
+comptime RR_MODE_INTERLACE: Int = 0x0010
+comptime RR_MODE_DOUBLE_SCAN: Int = 0x0020
+comptime RR_SELECT_MASK: Int = 0x0007  # ScreenChange | CrtcChange | OutputChange
+
+
+@fieldwise_init
+struct X11RandrMode(Copyable, ImplicitlyCopyable, Movable):
+    """Decoded X11 RANDR `xRRModeInfo` timing & refresh entry."""
+    var id: Int
+    var width: Int
+    var height: Int
+    var dot_clock: Int
+    var htotal: Int
+    var vtotal: Int
+    var flags: Int
+    var refresh_hz: Float64
+
+
+@fieldwise_init
+struct X11RandrOutput(Copyable, Movable):
+    """Per-monitor X11 RANDR output geometry, active mode refresh rate, and physical DPI."""
+    var output_id: Int
+    var crtc_id: Int
+    var name: String
+    var connected: Bool
+    var mm_width: Int
+    var mm_height: Int
+    var x: Int
+    var y: Int
+    var width: Int
+    var height: Int
+    var refresh_hz: Float64
+    var dpi: Float32
+
+
+def x11_randr_mode_refresh_hz(dot_clock: Int, htotal: Int, vtotal: Int, flags: Int = 0) -> Float64:
+    """Computes monitor refresh rate in Hz from an X11 RANDR `xRRModeInfo` timing record."""
+    if dot_clock <= 0 or htotal <= 0 or vtotal <= 0:
+        return 60.0
+    var vtot = Float64(vtotal)
+    if (flags & RR_MODE_DOUBLE_SCAN) != 0:
+        vtot *= 2.0
+    if (flags & RR_MODE_INTERLACE) != 0:
+        vtot *= 0.5
+    var denom = Float64(htotal) * vtot
+    if denom <= 0.0:
+        return 60.0
+    var hz = Float64(dot_clock) / denom
+    if hz < 15.0 or hz > 1000.0:
+        return 60.0
+    return hz
+
+
+def parse_randr_screen_resources_reply(
+    pkt: List[UInt8], extra: List[UInt8]
+) -> Tuple[List[Int], List[Int], List[X11RandrMode]]:
+    """Parses a pure-wire `RRGetScreenResourcesCurrent` reply into `(crtc_ids, output_ids, modes)`."""
+    var crtcs = List[Int]()
+    var outputs = List[Int]()
+    var modes = List[X11RandrMode]()
+    if len(pkt) < 32:
+        return (crtcs^, outputs^, modes^)
+    var n_crtcs = x11_get16(pkt, 16)
+    var n_outputs = x11_get16(pkt, 18)
+    var n_modes = x11_get16(pkt, 20)
+    var off = 0
+    for _ in range(n_crtcs):
+        if off + 4 > len(extra):
+            break
+        crtcs.append(x11_get32(extra, off))
+        off += 4
+    for _ in range(n_outputs):
+        if off + 4 > len(extra):
+            break
+        outputs.append(x11_get32(extra, off))
+        off += 4
+    for _ in range(n_modes):
+        if off + 32 > len(extra):
+            break
+        var mid = x11_get32(extra, off)
+        var mw = x11_get16(extra, off + 4)
+        var mh = x11_get16(extra, off + 6)
+        var dot = x11_get32(extra, off + 8)
+        var htot = x11_get16(extra, off + 16)
+        var vtot = x11_get16(extra, off + 24)
+        var mflags = x11_get32(extra, off + 28)
+        var hz = x11_randr_mode_refresh_hz(dot, htot, vtot, mflags)
+        modes.append(X11RandrMode(mid, mw, mh, dot, htot, vtot, mflags, hz))
+        off += 32
+    return (crtcs^, outputs^, modes^)
+
+
+def parse_randr_crtc_info_reply(pkt: List[UInt8]) -> Tuple[Int, Int, Int, Int, Int]:
+    """Parses a pure-wire `RRGetCrtcInfo` 32-byte reply into `(x, y, width, height, mode_id)`."""
+    if len(pkt) < 24 or Int(pkt[1]) != 0:
+        return (0, 0, 0, 0, 0)
+    return (
+        x11_gets16(pkt, 12),
+        x11_gets16(pkt, 14),
+        x11_get16(pkt, 16),
+        x11_get16(pkt, 18),
+        x11_get32(pkt, 20),
+    )
+
+
+def parse_randr_output_info_reply(
+    pkt: List[UInt8], extra: List[UInt8]
+) -> Tuple[Int, Int, Int, Bool, String]:
+    """Parses a pure-wire `RRGetOutputInfo` reply into `(crtc_id, mm_width, mm_height, connected, name)`."""
+    if len(pkt) < 32 or Int(pkt[1]) != 0 or len(extra) < 4:
+        return (0, 0, 0, False, String())
+    var crtc = x11_get32(pkt, 12)
+    var mm_w = x11_get32(pkt, 16)
+    var mm_h = x11_get32(pkt, 20)
+    var connected = Int(pkt[24]) == 0
+    var n_crtcs = x11_get16(pkt, 26)
+    var n_modes = x11_get16(pkt, 28)
+    var n_clones = x11_get16(extra, 0)
+    var name_len = x11_get16(extra, 2)
+    var name_off = 4 + (n_crtcs + n_modes + n_clones) * 4
+    var name_bytes = List[UInt8]()
+    if name_len > 0 and name_off + name_len <= len(extra):
+        for i in range(name_len):
+            var b = extra[name_off + i]
+            if b == 0:
+                break
+            name_bytes.append(b)
+    return (crtc, mm_w, mm_h, connected, String(unsafe_from_utf8=name_bytes))
 
 
 def x11_put16(mut data: List[UInt8], offset: Int, value: Int):
@@ -451,6 +585,16 @@ struct X11Window(WindowBackend):
     var dpi_scale: Float32
     var dpi_source: String
     var resources_dirty: Bool
+    # Pure-wire X11 RANDR per-monitor mode, refresh-rate, and DPI state
+    var randr_available: Bool
+    var randr_opcode: Int
+    var randr_first_event: Int
+    var randr_dirty: Bool
+    var randr_modes: List[X11RandrMode]
+    var randr_outputs: List[X11RandrOutput]
+    var refresh_hz: Float64
+    var window_x: Int
+    var window_y: Int
 
     def __init__(out self):
         self.fd = -1
@@ -545,6 +689,15 @@ struct X11Window(WindowBackend):
         self.dpi_scale = 1.0
         self.dpi_source = String("default")
         self.resources_dirty = False
+        self.randr_available = False
+        self.randr_opcode = 0
+        self.randr_first_event = 0
+        self.randr_dirty = False
+        self.randr_modes = List[X11RandrMode]()
+        self.randr_outputs = List[X11RandrOutput]()
+        self.refresh_hz = 60.0
+        self.window_x = 0
+        self.window_y = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.fd = existing.fd
@@ -639,6 +792,15 @@ struct X11Window(WindowBackend):
         self.dpi_scale = existing.dpi_scale
         self.dpi_source = existing.dpi_source^
         self.resources_dirty = existing.resources_dirty
+        self.randr_available = existing.randr_available
+        self.randr_opcode = existing.randr_opcode
+        self.randr_first_event = existing.randr_first_event
+        self.randr_dirty = existing.randr_dirty
+        self.randr_modes = existing.randr_modes^
+        self.randr_outputs = existing.randr_outputs^
+        self.refresh_hz = existing.refresh_hz
+        self.window_x = existing.window_x
+        self.window_y = existing.window_y
         existing.fd = -1
         existing.window_id = 0
         existing.gc_id = 0
@@ -1105,6 +1267,8 @@ struct X11Window(WindowBackend):
         self.gc_id = self.allocate_xid()
         var win_x = max(0, (self.screen_width - width) // 2)
         var win_y = max(0, (self.screen_height - height) // 2)
+        self.window_x = win_x
+        self.window_y = win_y
 
         # CreateWindow (opcode 1): CWBackPixel (0x2) | CWEventMask (0x800)
         var cw = List[UInt8](length=40, fill=0)
@@ -1212,6 +1376,34 @@ struct X11Window(WindowBackend):
                     if self._send_req(sel) >= 0:
                         self.xi_opcode = xi_op
                         self.xi_raw_active = True
+
+        var rr_ext = self._query_extension("RANDR")
+        if rr_ext[0]:
+            var rr_op = rr_ext[1]
+            var rr_ver = List[UInt8](length=12, fill=0)
+            rr_ver[0] = UInt8(rr_op & 0xFF)
+            rr_ver[1] = UInt8(RR_OP_QUERY_VERSION)
+            x11_put16(rr_ver, 2, 3)
+            x11_put32(rr_ver, 4, 1)
+            x11_put32(rr_ver, 8, 3)
+            var r_seq = self._send_req(rr_ver)
+            if r_seq >= 0:
+                var r_rep = self._wait_reply(r_seq)
+                if r_rep[0] and len(r_rep[2]) >= 16:
+                    var maj = x11_get32(r_rep[2], 8)
+                    var min_v = x11_get32(r_rep[2], 12)
+                    if maj > 1 or (maj == 1 and min_v >= 2):
+                        self.randr_available = True
+                        self.randr_opcode = rr_op
+                        self.randr_first_event = rr_ext[2]
+                        var rr_sel = List[UInt8](length=12, fill=0)
+                        rr_sel[0] = UInt8(rr_op & 0xFF)
+                        rr_sel[1] = UInt8(RR_OP_SELECT_INPUT)
+                        x11_put16(rr_sel, 2, 3)
+                        x11_put32(rr_sel, 4, self.root_window)
+                        x11_put16(rr_sel, 8, RR_SELECT_MASK)
+                        _ = self._send_req(rr_sel)
+                        _ = self.refresh_randr()
 
         self.refresh_keyboard_mapping()
         self.set_title(title)
@@ -1473,15 +1665,23 @@ struct X11Window(WindowBackend):
                 self.pending_button_down.append(False)
             elif code == 22:  # ConfigureNotify (x:16, y:18, width:20, height:22)
                 var cfg_win = x11_get32(self.incoming, pos + 8)
+                var nx = x11_gets16(self.incoming, pos + 16)
+                var ny = x11_gets16(self.incoming, pos + 18)
                 var nw = x11_get16(self.incoming, pos + 20)
                 var nh = x11_get16(self.incoming, pos + 22)
                 if (cfg_win == 0 or cfg_win == self.window_id) and nw > 0 and nh > 0:
+                    var moved = nx != self.window_x or ny != self.window_y
+                    self.window_x = nx
+                    self.window_y = ny
                     self.width = nw
                     self.height = nh
                     # Pointer positions follow the window, in the pixels `framebuffer_size()` reports
                     # (every renderer resizes to it), not the size the window was created at.
                     self.logical_width = nw
                     self.logical_height = nh
+                    if moved and len(self.randr_outputs) > 0:
+                        self._sync_active_randr_output()
+                        self.resources_dirty = True
             elif code == 29:  # SelectionClear (offset 8 = window, offset 12 = selection atom)
                 if x11_get32(self.incoming, pos + 12) == self.atom_clipboard:
                     self.clipboard_owned = False
@@ -1509,6 +1709,8 @@ struct X11Window(WindowBackend):
             elif code == 28:  # PropertyNotify (window:4, atom:8)
                 if x11_get32(self.incoming, pos + 4) == self.root_window and x11_get32(self.incoming, pos + 8) == X11_ATOM_RESOURCE_MANAGER:
                     self.resources_dirty = True
+            elif self.randr_first_event != 0 and (code == self.randr_first_event or code == self.randr_first_event + 1):
+                self.randr_dirty = True
 
             pos += 32
 
@@ -1588,20 +1790,150 @@ struct X11Window(WindowBackend):
             out.append(extra[i])
         return String(unsafe_from_utf8=out)
 
+    def active_randr_output_index(self) -> Int:
+        """Selects the connected RANDR output containing the window center (or first active output)."""
+        var cx = self.window_x + self.width // 2
+        var cy = self.window_y + self.height // 2
+        var fallback = -1
+        for i in range(len(self.randr_outputs)):
+            ref o = self.randr_outputs[i]
+            if not o.connected or o.width <= 0 or o.height <= 0:
+                continue
+            if fallback < 0:
+                fallback = i
+            if cx >= o.x and cx < o.x + o.width and cy >= o.y and cy < o.y + o.height:
+                return i
+        return fallback
+
+    def _sync_active_randr_output(mut self):
+        var idx = self.active_randr_output_index()
+        if idx >= 0 and idx < len(self.randr_outputs):
+            var hz = self.randr_outputs[idx].refresh_hz
+            if hz >= 15.0 and hz <= 1000.0:
+                self.refresh_hz = hz
+            if self.dpi_source != "Xft.dpi":
+                var rr_dpi = self.randr_outputs[idx].dpi
+                if rr_dpi >= Float32(48.0) and rr_dpi <= Float32(600.0):
+                    self.dpi = rr_dpi
+                    self.dpi_source = String("randr")
+                    self.dpi_scale = x11_scale_from_dpi(self.dpi)
+
+    def refresh_randr(mut self) -> Bool:
+        """Queries X11 RANDR (`RRGetScreenResourcesCurrent`, `RRGetCrtcInfo`, `RRGetOutputInfo`)
+        over the raw AF_UNIX socket for per-monitor modes, refresh rates, and physical DPI."""
+        self.randr_dirty = False
+        if not self.randr_available or self.fd < 0 or self.root_window == 0:
+            return False
+        var req = List[UInt8](length=8, fill=0)
+        req[0] = UInt8(self.randr_opcode & 0xFF)
+        req[1] = UInt8(RR_OP_GET_SCREEN_RESOURCES_CURRENT)
+        x11_put16(req, 2, 2)
+        x11_put32(req, 4, self.root_window)
+        var seq = self._send_req(req)
+        if seq < 0:
+            return False
+        var rep = self._wait_reply(seq)
+        if not rep[0] or len(rep[2]) < 32:
+            return False
+        var config_ts = x11_get32(rep[2], 12)
+        var parsed = parse_randr_screen_resources_reply(rep[2], rep[3])
+        ref crtc_ids = parsed[0]
+        ref output_ids = parsed[1]
+        self.randr_modes = parsed[2].copy()
+
+        # Query each CRTC geometry & active mode
+        var crtc_x = List[Int](capacity=len(crtc_ids))
+        var crtc_y = List[Int](capacity=len(crtc_ids))
+        var crtc_w = List[Int](capacity=len(crtc_ids))
+        var crtc_h = List[Int](capacity=len(crtc_ids))
+        var crtc_mode = List[Int](capacity=len(crtc_ids))
+        for i in range(len(crtc_ids)):
+            var creq = List[UInt8](length=12, fill=0)
+            creq[0] = UInt8(self.randr_opcode & 0xFF)
+            creq[1] = UInt8(RR_OP_GET_CRTC_INFO)
+            x11_put16(creq, 2, 3)
+            x11_put32(creq, 4, crtc_ids[i])
+            x11_put32(creq, 8, config_ts)
+            var cseq = self._send_req(creq)
+            var cx = 0
+            var cy = 0
+            var cw = 0
+            var ch = 0
+            var cm = 0
+            if cseq >= 0:
+                var crep = self._wait_reply(cseq)
+                if crep[0]:
+                    var ci = parse_randr_crtc_info_reply(crep[2])
+                    cx = ci[0]; cy = ci[1]; cw = ci[2]; ch = ci[3]; cm = ci[4]
+            crtc_x.append(cx)
+            crtc_y.append(cy)
+            crtc_w.append(cw)
+            crtc_h.append(ch)
+            crtc_mode.append(cm)
+
+        # Query each Output for physical size, connection state, active CRTC, and name
+        self.randr_outputs.clear()
+        for i in range(len(output_ids)):
+            var oreq = List[UInt8](length=12, fill=0)
+            oreq[0] = UInt8(self.randr_opcode & 0xFF)
+            oreq[1] = UInt8(RR_OP_GET_OUTPUT_INFO)
+            x11_put16(oreq, 2, 3)
+            x11_put32(oreq, 4, output_ids[i])
+            x11_put32(oreq, 8, config_ts)
+            var oseq = self._send_req(oreq)
+            if oseq < 0:
+                continue
+            var orep = self._wait_reply(oseq)
+            if not orep[0]:
+                continue
+            var oi = parse_randr_output_info_reply(orep[2], orep[3])
+            var out_crtc = oi[0]
+            var mm_w = oi[1]
+            var mm_h = oi[2]
+            var connected = oi[3]
+            var oname = oi[4]
+            var ox = 0
+            var oy = 0
+            var ow = 0
+            var oh = 0
+            var omode = 0
+            for ci in range(len(crtc_ids)):
+                if crtc_ids[ci] == out_crtc and out_crtc != 0:
+                    ox = crtc_x[ci]; oy = crtc_y[ci]; ow = crtc_w[ci]; oh = crtc_h[ci]; omode = crtc_mode[ci]
+                    break
+            var hz = 60.0
+            for mi in range(len(self.randr_modes)):
+                if self.randr_modes[mi].id == omode and omode != 0:
+                    hz = self.randr_modes[mi].refresh_hz
+                    break
+            var odpi = x11_dpi_from_physical(ow, mm_w)
+            self.randr_outputs.append(
+                X11RandrOutput(output_ids[i], out_crtc, oname, connected, mm_w, mm_h, ox, oy, ow, oh, hz, odpi)
+            )
+        self._sync_active_randr_output()
+        return len(self.randr_outputs) > 0
+
     def apply_dpi(mut self, xft_dpi: Float32):
-        """Picks the DPI (`Xft.dpi`, else the screen's physical size) and the content scale from it."""
+        """Picks the DPI (`Xft.dpi`, else active RANDR output physical DPI, else screen physical size)
+        and computes the content scale."""
         if xft_dpi > Float32(0.0):
             self.dpi = xft_dpi
             self.dpi_source = String("Xft.dpi")
         else:
-            var phys = x11_dpi_from_physical(self.screen_width, self.screen_width_mm)
-            # Servers without real EDID data report 96 dpi or nonsense; only trust a plausible size.
-            if phys >= Float32(48.0) and phys <= Float32(600.0):
-                self.dpi = phys
-                self.dpi_source = String("physical")
+            var rr_idx = self.active_randr_output_index()
+            var rr_dpi = self.randr_outputs[rr_idx].dpi if (rr_idx >= 0 and rr_idx < len(self.randr_outputs)) else Float32(0.0)
+            if rr_dpi >= Float32(48.0) and rr_dpi <= Float32(600.0):
+                self.dpi = rr_dpi
+                self.dpi_source = String("randr")
             else:
-                self.dpi = 96.0
-                self.dpi_source = String("default")
+                var phys = x11_dpi_from_physical(self.screen_width, self.screen_width_mm)
+                # Servers without real EDID data report 96 dpi or nonsense; only trust a plausible size.
+                if phys >= Float32(48.0) and phys <= Float32(600.0):
+                    self.dpi = phys
+                    self.dpi_source = String("physical")
+                else:
+                    self.dpi = 96.0
+                    self.dpi_source = String("default")
         self.dpi_scale = x11_scale_from_dpi(self.dpi)
 
     def refresh_dpi(mut self):
@@ -1613,6 +1945,9 @@ struct X11Window(WindowBackend):
         if self.fd < 0:
             return
         self.receive()
+        if self.randr_dirty:
+            _ = self.refresh_randr()
+            self.resources_dirty = True
         if self.resources_dirty:
             self.refresh_dpi()
         # The server repeats held keys itself; InputState must not synthesize a second stream.
@@ -1862,12 +2197,14 @@ struct X11Window(WindowBackend):
                     return
                 y += bh
 
-        # Smooth ~60 Hz pacing on asynchronous X11 sockets unless FLINT_UNCAPPED=1
+        # Real per-monitor RANDR refresh-rate pacing on asynchronous X11 sockets unless FLINT_UNCAPPED=1
         if not self.uncapped:
             var now = get_time()
-            var target_dt = 1.0 / 62.0
+            var hz = max(24.0, min(1000.0, self.refresh_hz))
+            var target_dt = 1.0 / hz
+            var max_wait_ms = max(2, Int(target_dt * 1000.0) + 1)
             var remain_ms = Int((target_dt - (now - self.last_present_at)) * 1000.0)
-            if remain_ms > 1 and remain_ms <= 16:
+            if remain_ms > 1 and remain_ms <= max_wait_ms:
                 _ = self.wait_io(1, remain_ms)
             self.last_present_at = get_time()
         else:
