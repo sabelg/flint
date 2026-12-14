@@ -70,6 +70,8 @@ python3 -m tools.platform.admin backup /disco-privado/copias/flint-001
 python3 -m tools.platform.admin restore /disco-privado/copias/flint-001 /ruta/nueva/flint-restaurado
 ```
 
+El instalador activa el temporizador de usuario `flint-platform-backup.timer`. Por defecto guarda copias diarias en `~/.local/share/flint-platform-backups`. Para otro volumen indicar `FLINT_BACKUP_DIR` al instalar. Cada copia diaria comprueba sus hashes y enlaza los blobs ya verificados de la copia anterior. Conserva el espacio de reserva y todos los snapshots previos.
+
 La copia usa un snapshot SQLite y verifica todos los blobs referenciados por SHA-256. La restauración exige un directorio nuevo, comprueba integridad y revoca sesiones, tokens de acceso y tickets. Las claves maestras de aplicaciones deben custodiarse aparte. Para actualizar, guardar la revisión y una copia verificada, probar el nuevo checkout con datos separados y cambiar las unidades mediante el instalador. Para volver, usar el checkout anterior y los datos compatibles o el directorio restaurado. La copia realizada en el piloto está en el mismo dispositivo físico. Las copias externas y su política de conservación quedan a cargo del operador.
 
 Para las pruebas de integración se requieren `httpx` y, para el navegador, `playwright` con Chromium o Chrome. Ejecutar `python -m tools.platform.test_platform`, `node tools/platform/test_splats.cjs` y, con un proyecto real, `python -m tools.platform.test_viewer PROJECT JOB` (lee `FLINT_URL`, `FLINT_KEY_FILE` y opcionalmente `CHROME_BIN`). El historial de [ensayos y limitaciones](../../docs/research/platform-pilot.md) contiene los resultados con datos reales.

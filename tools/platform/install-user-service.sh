@@ -58,6 +58,43 @@ TimeoutStopSec=10
 WantedBy=default.target
 UNIT
 done
+backup_dir="${FLINT_BACKUP_DIR:-$HOME/.local/share/flint-platform-backups}"
+unit_dir="$HOME/.config/systemd/user"
+for suffix in service timer; do
+    unit="$unit_dir/flint-platform-backup.$suffix"
+    if [[ -e "$unit" ]] && ! grep -q 'Managed by Flint platform installer' "$unit"; then
+        echo "Existing unmanaged unit $unit" >&2; exit 1
+    fi
+done
+cat > "$unit_dir/flint-platform-backup.service" <<UNIT
+# Managed by Flint platform installer
+[Unit]
+Description=Verify and save a private Flint snapshot
+[Service]
+Type=oneshot
+WorkingDirectory=$root
+Environment="FLINT_DATA=$data"
+EnvironmentFile=-%h/.config/flint-platform.env
+ExecStart="$envdir/bin/python" -m tools.platform.admin daily-backup "$backup_dir"
+UMask=0077
+Nice=15
+IOSchedulingClass=idle
+CPUQuota=50%
+MemoryMax=512M
+NoNewPrivileges=true
+UNIT
+cat > "$unit_dir/flint-platform-backup.timer" <<'UNIT'
+# Managed by Flint platform installer
+[Unit]
+Description=Daily private Flint snapshot
+[Timer]
+OnCalendar=daily
+Persistent=true
+RandomizedDelaySec=20m
+[Install]
+WantedBy=timers.target
+UNIT
 systemctl --user daemon-reload
 systemctl --user enable flint-platform-api flint-platform-worker
 systemctl --user restart flint-platform-api flint-platform-worker
+systemctl --user enable --now flint-platform-backup.timer

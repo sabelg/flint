@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import os
 import shutil
 import sqlite3
 import time
@@ -20,6 +21,8 @@ def main():
     login.add_argument("name", default="operator", nargs="?")
     backup = subs.add_parser("backup")
     backup.add_argument("destination", type=Path)
+    daily = subs.add_parser("daily-backup")
+    daily.add_argument("directory", type=Path)
     restore = subs.add_parser("restore")
     restore.add_argument("snapshot", type=Path)
     restore.add_argument("destination", type=Path)
@@ -58,10 +61,32 @@ def main():
             )
         (args.destination / "RESTORED").touch()
         return
-    if args.command == "backup":
+    previous = None
+    if args.command == "daily-backup":
+        folder = args.directory.resolve()
+        if folder.is_relative_to(store.ROOT):
+            p.error("Choose a separate backup directory")
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        day = time.strftime("%Y%m%d", time.gmtime())
+        completed = sorted(
+            folder.glob("*/COMPLETE"), key=lambda f: f.stat().st_mtime, reverse=True
+        )
+        if any(
+            marker.parent.name.startswith("daily-" + day + "-") for marker in completed
+        ):
+            return
+        previous = completed[0].parent if completed else None
+        args.destination = folder / ("daily-" + day + "-" + store.uid()[:8])
+    if args.command in ("backup", "daily-backup"):
         if args.destination.resolve().is_relative_to(store.ROOT):
             p.error("Choose a separate backup directory")
         args.destination.mkdir(mode=0o700, parents=True, exist_ok=False)
+
+        def reserve(size):
+            if shutil.disk_usage(args.destination).free < store.FREE_RESERVE + size:
+                raise ValueError("Backup disk reserve reached")
+
+        reserve((store.ROOT / "platform.sqlite").stat().st_size)
         target = args.destination / "platform.sqlite"
         with store.db() as conn, sqlite3.connect(target) as copy:
             conn.backup(copy)
@@ -69,7 +94,13 @@ def main():
             dest.mkdir()
             for (sha,) in copy.execute("SELECT DISTINCT digest FROM assets"):
                 out = dest / sha
-                shutil.copyfile(store.ROOT / "blobs" / sha, out)
+                old = previous / "blobs" / sha if previous else None
+                if old and old.is_file():
+                    os.link(old, out)
+                else:
+                    source = store.ROOT / "blobs" / sha
+                    reserve(source.stat().st_size)
+                    shutil.copyfile(source, out)
                 with out.open("rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != sha:
                         raise ValueError("Backup digest mismatch")
