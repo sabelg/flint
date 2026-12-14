@@ -240,6 +240,9 @@ async function loadProjects(preferred) {
   const list = await api("/v1/projects");
   el("login").hidden = true;
   el("studio").hidden = false;
+  el("approvedHeader").hidden = !list.some((p) => p.approved);
+  el("candidateHeader").hidden = !list.some((p) => p.curated && !p.approved);
+  el("approvedProjects").replaceChildren();
   el("projects").replaceChildren();
   el("unlisted").replaceChildren();
   function select(p, initial = false) {
@@ -263,7 +266,7 @@ async function loadProjects(preferred) {
     el("preview").replaceChildren();
     el("jobs").replaceChildren();
     for (const b of document.querySelectorAll(
-      "#projects button, #unlisted button",
+      "#approvedProjects button, #projects button, #unlisted button",
     ))
       b.classList.toggle("sel", b.dataset.id === p.id);
     jobSignature = "";
@@ -273,7 +276,9 @@ async function loadProjects(preferred) {
     const b = make("button", p.name);
     b.dataset.id = p.id;
     b.onclick = () => select(p);
-    el(p.curated ? "projects" : "unlisted").append(b);
+    el(
+      p.approved ? "approvedProjects" : p.curated ? "projects" : "unlisted",
+    ).append(b);
   }
   const chosen =
     list.find(

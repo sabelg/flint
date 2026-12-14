@@ -84,7 +84,7 @@ async function main() {
   let fallback = "";
   const compatibleGPU =
     photographicMesh ||
-    (presentation.architectural_light &&
+    ((presentation.architectural_light || metrics.diameter_mm) &&
       !Object.keys(files).some((n) => n.endsWith(".splat")));
   if (compatibleGPU && navigator.gpu) {
     try {

@@ -12,6 +12,8 @@ from skimage.metrics import structural_similarity
 BUDGETS = {
     "plateau-twilight-v1": (18, 6, 0.985),
     "showroom": (18, 7, 0.985),
+    "flint-stage-v1": (18, 7, 0.985),
+    "daylight": (18, 7, 0.985),
     "outside": (18, 7, 0.985),
     "photo": (18, 6, 0.985),
     "product": (22, 4, 0.99),

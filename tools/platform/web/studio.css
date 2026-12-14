@@ -382,16 +382,19 @@ button:hover {
   background: #354044;
 }
 button.sel,
+#approvedProjects .sel,
 #projects .sel,
 .tabs .sel {
   background: #38302b;
   color: #ffcc9d;
   border-color: #a97449;
 }
+#approvedProjects,
 #projects {
   display: grid;
   gap: 4px;
 }
+#approvedProjects button,
 #projects button {
   width: 100%;
   text-align: left;

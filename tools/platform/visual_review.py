@@ -77,7 +77,13 @@ def main():
                 if page.locator("body").get_attribute("data-error"):
                     raise ValueError(page.locator("#label").inner_text())
                 latency = time.monotonic() - start
-                renderer = page.locator("canvas").first.evaluate(
+                nested = page.locator("main iframe").count() > 0
+                surface = (
+                    (page.frame_locator("main iframe") if nested else page)
+                    .locator("canvas")
+                    .first
+                )
+                renderer = surface.evaluate(
                     """c=>{if(c.dataset.renderBackend==='WebGPU')return 'WebGPU '+c.dataset.adapter;const g=c.getContext('webgl2'); const e=g?.getExtension('WEBGL_debug_renderer_info');return e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'unknown'}"""
                 )
                 if args.hardware and (
@@ -92,16 +98,29 @@ def main():
                     """async ([path,ticket])=>(await fetch(path,{headers:{"X-Flint-Viewer":ticket}})).json()""",
                     [f"/v1/view/{project}/{job}", url.split("#")[-1]],
                 )
-                profile = page.locator("#look").input_value()
+                profile = (
+                    manifest["presentation"].get("scene_profile")
+                    or page.locator("#look").input_value()
+                )
                 frames = []
 
-                def shot(index, page=page, folder=folder, frames=frames):
+                def shot(
+                    index,
+                    page=page,
+                    folder=folder,
+                    frames=frames,
+                    surface=surface,
+                    nested=nested,
+                ):
                     page.screenshot(path=folder / f"{index}.png")
                     if index in ("home", "orbit-3", "zoom", "reset"):
-                        page.screenshot(
-                            path=folder / f"{index}-canvas.png",
-                            style="main > :not(canvas){visibility:hidden!important}",
-                        )
+                        if nested:
+                            surface.screenshot(path=folder / f"{index}-canvas.png")
+                        else:
+                            page.screenshot(
+                                path=folder / f"{index}-canvas.png",
+                                style="main > :not(canvas){visibility:hidden!important}",
+                            )
                     with Image.open(folder / f"{index}.png") as img:
                         frames.append(img.convert("RGB").resize((516, 336)))
 

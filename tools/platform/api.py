@@ -511,7 +511,10 @@ def projects(app_id: Application):
         return [
             dict(r)
             for r in conn.execute(
-                "SELECT id,name,created, EXISTS(SELECT 1 FROM presentation_versions WHERE project=projects.id) AS curated FROM projects WHERE app=? ORDER BY curated DESC,created DESC",
+                """SELECT id, name, created,
+                    EXISTS(SELECT 1 FROM presentation_versions WHERE project=projects.id) AS curated,
+                    EXISTS(SELECT 1 FROM presentation_versions WHERE project=projects.id AND status='approved') AS approved
+                   FROM projects WHERE app=? ORDER BY approved DESC, curated DESC, created DESC""",
                 (app_id,),
             )
         ]
