@@ -558,7 +558,7 @@ struct VirtualMeshStreamer(Copyable, Movable):
             var flmp = pack_flvm_meshlets_compressed(built[1])
             var comp_bytes = len(flmp.compressed_bytes)
             var dec_flmp = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
-            var pay_src = dec_flmp[2] if dec_flmp[0] and len(dec_flmp[2]) > 0 else flmp.compressed_bytes
+            var pay_src = dec_flmp[2].copy() if dec_flmp[0] and len(dec_flmp[2]) > 0 else flmp.compressed_bytes.copy()
             var n_pay_w = max(1, (len(pay_src) + 3) // 4)
             var pay_words = List[UInt32](capacity=n_pay_w)
             for wi in range(n_pay_w):

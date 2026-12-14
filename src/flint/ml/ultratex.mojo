@@ -185,7 +185,7 @@ def _denoise(
     var progress = env_now("FLINT_ULTRATEX_PROGRESS") == "1"
     if net.can_run_device():
         # Keep latents & reference tokens strictly GPU-resident across all Euler/CFG steps!
-        var device = net.gpu[0].ctx
+        var device = net._ctx()
         var target_dev = DeviceRows.upload(device, target.values)
         var refs_dev = DeviceRows.upload(device, refs)
         var n_target_elems = target.values.numel()
@@ -200,20 +200,20 @@ def _denoise(
             var vel_u = net.velocity_device(input_dev, ids, ctx, time)
             if has_cfg:
                 var vel_p = net.velocity_device(input_dev, ids, positive, time)
-                net.gpu[0].euler_cfg_step_dev(
-                    target_dev.buf,
-                    vel_u.buf,
-                    vel_p.buf,
+                net.euler_cfg_step_bf16_dev(
+                    target_dev,
+                    vel_u,
+                    vel_p,
                     n_target_elems,
                     guidance,
                     dt,
                     True,
                 )
             else:
-                net.gpu[0].euler_cfg_step_dev(
-                    target_dev.buf,
-                    vel_u.buf,
-                    vel_u.buf,
+                net.euler_cfg_step_bf16_dev(
+                    target_dev,
+                    vel_u,
+                    vel_u,
                     n_target_elems,
                     guidance,
                     dt,

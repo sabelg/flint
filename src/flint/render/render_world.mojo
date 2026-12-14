@@ -40,9 +40,7 @@ from flint.audio.server import AudioReactiveTelemetry
 from flint.core.jobs import JobPool
 from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
 from flint.physics.plugin import (
-    ClothMeshComponent,
     PhysicsRenderSyncHookResource,
-    RopeChainComponent,
     TearableClothComponent,
     TearableRopeComponent,
     TetSoftBodyComponent,
@@ -50,7 +48,6 @@ from flint.physics.plugin import (
 from flint.physics.water import ShallowWaterGrid
 from flint.physics.wind_mirror import WIND_MIRROR_BYTES, WindMirrorBuffer
 from flint.physics.world import PhysicsWorld
-from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.platform.os import close_fd, env_flag, open_path_fd
 from flint.platform.vulkan import VulkanAccelStruct
 from flint.platform.wayland import WaylandWindow
@@ -4165,12 +4162,10 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         default_rope_mat_id: Int = 0,
         default_tet_mat_id: Int = 0,
     ) -> Int:
-        """Meshes all live XPBD `ClothMeshComponent`, `RopeChainComponent`, `TearableClothComponent`,
-        `TearableRopeComponent`, and `TetSoftBodyComponent` entities in `world`, updates their
-        GPU/CPU vertices in-place (automatically reallocating buffers when vertex/index counts grow
-        on cloth/rope/tet tears), prunes despawned slots, and submits `RenderInstancePacket`s into `rw`."""
-        var seen_cloth = Dict[UInt64, Bool]()
-        var seen_rope = Dict[UInt64, Bool]()
+        """Meshes all live canonical `TearableClothComponent`, `TearableRopeComponent`,
+        and `TetSoftBodyComponent` entities in `world`, updates their GPU/CPU vertices in-place
+        (automatically reallocating buffers when vertex/index counts grow on cloth/rope/tet tears),
+        prunes despawned slots, and submits `RenderInstancePacket`s into `rw`."""
         var seen_tcloth = Dict[UInt64, Bool]()
         var seen_trope = Dict[UInt64, Bool]()
         var seen_tet = Dict[UInt64, Bool]()
@@ -4182,54 +4177,6 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 continue
             var ent = Entity(UInt32(idx), world.entities[idx].generation)
             var ebits = ent.to_bits()
-
-            var cloth_opt = world.get_ptr[ClothMeshComponent](ent)
-            if cloth_opt:
-                ref cloth = cloth_opt.value()[unsafe_offset=0]
-                if cloth.mesh.count() >= 3:
-                    var nm = build_cloth_native_mesh(cloth.mesh, cloth.grid_cols, cloth.grid_rows)
-                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
-                        var mat_id = max(0, default_cloth_mat_id)
-                        var mid = self._upsert_dynamic_xpbd_mesh(0, ebits, nm, mat_id)
-                        if mid >= 0:
-                            seen_cloth[ebits] = True
-                            rw.instances.append(
-                                RenderInstancePacket(
-                                    ebits ^ UInt64(0xC107000000000001),
-                                    mid,
-                                    ident,
-                                    ident,
-                                    mat_id,
-                                    Float32(1.0),
-                                    False,
-                                    True,
-                                )
-                            )
-                            synced += 1
-
-            var rope_opt = world.get_ptr[RopeChainComponent](ent)
-            if rope_opt:
-                ref rope = rope_opt.value()[unsafe_offset=0]
-                if rope.chain.count() >= 2:
-                    var nm = build_rope_native_mesh(rope.chain, rope.visual_radius, 6)
-                    if nm.vertex_count() >= 3 and nm.triangle_count() >= 1:
-                        var mat_id = max(0, default_rope_mat_id)
-                        var mid = self._upsert_dynamic_xpbd_mesh(1, ebits, nm, mat_id)
-                        if mid >= 0:
-                            seen_rope[ebits] = True
-                            rw.instances.append(
-                                RenderInstancePacket(
-                                    ebits ^ UInt64(0xB0BE000000000001),
-                                    mid,
-                                    ident,
-                                    ident,
-                                    mat_id,
-                                    Float32(1.0),
-                                    False,
-                                    True,
-                                )
-                            )
-                            synced += 1
 
             var tcloth_opt = world.get_ptr[TearableClothComponent](ent)
             if tcloth_opt:
@@ -4303,25 +4250,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                             )
                             synced += 1
 
-        # Prune despawned cloth/rope/tearable/tet dynamic mesh entries
-        var dead_cloth = List[UInt64]()
-        for kv in self.xpbd_cloth_mesh_ids.items():
-            if kv.key not in seen_cloth:
-                dead_cloth.append(kv.key)
-        for k in dead_cloth:
-            var mid = self.xpbd_cloth_mesh_ids.pop(k, -1)
-            if mid >= 0:
-                _ = self.remove_mesh(mid)
-
-        var dead_rope = List[UInt64]()
-        for kv in self.xpbd_rope_mesh_ids.items():
-            if kv.key not in seen_rope:
-                dead_rope.append(kv.key)
-        for k in dead_rope:
-            var mid = self.xpbd_rope_mesh_ids.pop(k, -1)
-            if mid >= 0:
-                _ = self.remove_mesh(mid)
-
+        # Prune despawned tearable cloth/rope/tet dynamic mesh entries
         var dead_tcloth = List[UInt64]()
         for kv in self.xpbd_tear_cloth_mesh_ids.items():
             if kv.key not in seen_tcloth:
@@ -4360,7 +4289,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     ) -> Int:
         """Updates existing dynamic XPBD GPU/CPU mesh in-place when topology is unchanged, or
         dynamically reallocates mesh buffers whenever vertex/index counts grow or change on tears."""
-        var existing: Optional[Int] = None
+        var existing: Optional[Int]
         if kind == 0:
             existing = self.xpbd_cloth_mesh_ids.get(entity_bits)
         elif kind == 1:
@@ -4426,246 +4355,6 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
 
     def __deinit__(deinit self):
         self.shutdown()
-
-
-# ============================================================================
-# 5. XPBD Cloth & Rope Dynamic Mesh Builders (W8 Live Soft-Body Rendering)
-# ============================================================================
-
-def _finalize_dynamic_mesh_bounds(mut nm: NativeMesh):
-    var vc = len(nm.positions) // 3
-    if vc <= 0:
-        nm.bounds_center = Vec3()
-        nm.bounds_radius = Float32(0.01)
-        nm.bounds_verts = 0
-        return
-    var bmin = Vec3(nm.positions[0], nm.positions[1], nm.positions[2])
-    var bmax = bmin
-    for i in range(1, vc):
-        var px = nm.positions[i * 3 + 0]
-        var py = nm.positions[i * 3 + 1]
-        var pz = nm.positions[i * 3 + 2]
-        bmin = Vec3(min(bmin.x, px), min(bmin.y, py), min(bmin.z, pz))
-        bmax = Vec3(max(bmax.x, px), max(bmax.y, py), max(bmax.z, pz))
-    var cen = (bmin + bmax) * Float32(0.5)
-    var rad = max(Float32(0.05), (bmax - cen).length() + Float32(0.02))
-    nm.bounds_center = cen
-    nm.bounds_radius = rad
-    nm.bounds_verts = vc
-
-
-def build_cloth_native_mesh(
-    mesh: ParticleMesh,
-    cols: Int = 0,
-    rows: Int = 0,
-) -> NativeMesh:
-    """Triangulates a live XPBD `ParticleMesh` into a double-sided smooth-normal `NativeMesh`.
-    If `cols`/`rows` are zero, infers a square grid when `count()` is a perfect square, otherwise
-    synthesizes ribbon quads along XPBD links."""
-    var nm = NativeMesh()
-    nm.double_sided = True
-    var n = mesh.count()
-    if n < 3:
-        return nm^
-
-    var nc = cols
-    var nr = rows
-    if nc < 2 or nr < 2 or nc * nr > n:
-        var s = Int(sqrt(Float32(n)) + Float32(0.5))
-        if s >= 2 and s * s == n:
-            nc = s
-            nr = s
-
-    if nc >= 2 and nr >= 2 and nc * nr <= n:
-        var grid_n = nc * nr
-        # Compute smooth averaged vertex normals for the front side
-        var nrm_acc = List[Vec3](length=grid_n, fill=Vec3())
-        for r in range(nr - 1):
-            for c in range(nc - 1):
-                var i00 = r * nc + c
-                var i10 = i00 + 1
-                var i01 = i00 + nc
-                var i11 = i01 + 1
-                var p00 = mesh.position[i00]
-                var p10 = mesh.position[i10]
-                var p01 = mesh.position[i01]
-                var p11 = mesh.position[i11]
-                var fn0 = (p01 - p00).cross(p10 - p00)
-                var fn1 = (p11 - p10).cross(p01 - p10)
-                nrm_acc[i00] = nrm_acc[i00] + fn0
-                nrm_acc[i01] = nrm_acc[i01] + fn0 + fn1
-                nrm_acc[i10] = nrm_acc[i10] + fn0 + fn1
-                nrm_acc[i11] = nrm_acc[i11] + fn1
-
-        # Emit front vertices [0..grid_n-1] and back vertices [grid_n..2*grid_n-1]
-        nm.positions.reserve(grid_n * 6)
-        nm.normals.reserve(grid_n * 6)
-        nm.texcoords.reserve(grid_n * 4)
-        var inv_c = Float32(1.0) / Float32(nc - 1)
-        var inv_r = Float32(1.0) / Float32(nr - 1)
-        for side in range(2):
-            var sgn = Float32(1.0) if side == 0 else Float32(-1.0)
-            for r in range(nr):
-                for c in range(nc):
-                    var idx = r * nc + c
-                    var p = mesh.position[idx]
-                    var nv = nrm_acc[idx]
-                    var nl2 = nv.length_squared()
-                    var nrm = (nv * (Float32(1.0) / sqrt(nl2))) if nl2 > Float32(1e-10) else Vec3(0.0, 0.0, 1.0)
-                    nrm = nrm * sgn
-                    nm.positions.append(p.x)
-                    nm.positions.append(p.y)
-                    nm.positions.append(p.z)
-                    nm.normals.append(nrm.x)
-                    nm.normals.append(nrm.y)
-                    nm.normals.append(nrm.z)
-                    nm.texcoords.append(Float32(c) * inv_c)
-                    nm.texcoords.append(Float32(r) * inv_r)
-
-        var quad_cnt = (nc - 1) * (nr - 1)
-        nm.indices.reserve(quad_cnt * 12)
-        for r in range(nr - 1):
-            for c in range(nc - 1):
-                var i00 = r * nc + c
-                var i10 = i00 + 1
-                var i01 = i00 + nc
-                var i11 = i01 + 1
-                # Front face
-                nm.indices.append(i00); nm.indices.append(i01); nm.indices.append(i10)
-                nm.indices.append(i10); nm.indices.append(i01); nm.indices.append(i11)
-                # Back face (reversed winding, flipped normals)
-                var b00 = grid_n + i00
-                var b10 = grid_n + i10
-                var b01 = grid_n + i01
-                var b11 = grid_n + i11
-                nm.indices.append(b00); nm.indices.append(b10); nm.indices.append(b01)
-                nm.indices.append(b10); nm.indices.append(b11); nm.indices.append(b01)
-        _finalize_dynamic_mesh_bounds(nm)
-        return nm^
-
-    # Fallback: emit narrow ribbon quads along every XPBD link for non-grid topologies
-    var n_links = mesh.links()
-    for k in range(n_links):
-        var a = mesh.link_a[k]
-        var b = mesh.link_b[k]
-        if a < 0 or b < 0 or a >= n or b >= n:
-            continue
-        var pa = mesh.position[a]
-        var pb = mesh.position[b]
-        var d = pb - pa
-        if d.length_squared() < Float32(1e-8):
-            continue
-        var dir = d.normalized()
-        var side_v = perpendicular(dir) * Float32(0.025)
-        var nrm = dir.cross(side_v).normalized()
-        var v0 = len(nm.positions) // 3
-        var pts = [pa - side_v, pa + side_v, pb + side_v, pb - side_v]
-        for pi in range(4):
-            nm.positions.append(pts[pi].x)
-            nm.positions.append(pts[pi].y)
-            nm.positions.append(pts[pi].z)
-            nm.normals.append(nrm.x)
-            nm.normals.append(nrm.y)
-            nm.normals.append(nrm.z)
-            nm.texcoords.append(Float32(pi & 1))
-            nm.texcoords.append(Float32(pi >> 1))
-        nm.indices.append(v0); nm.indices.append(v0 + 1); nm.indices.append(v0 + 2)
-        nm.indices.append(v0); nm.indices.append(v0 + 2); nm.indices.append(v0 + 3)
-    _finalize_dynamic_mesh_bounds(nm)
-    return nm^
-
-
-def build_rope_native_mesh(
-    chain: ParticleChain,
-    radius: Float32 = 0.04,
-    sides: Int = 6,
-) -> NativeMesh:
-    """Sweeps a parallel-transport closed tube along a live XPBD `ParticleChain`."""
-    var nm = NativeMesh()
-    var n = chain.count()
-    if n < 2:
-        return nm^
-    var segs = max(4, min(16, sides))
-    var r = max(Float32(0.004), radius)
-
-    # Compute smooth tangents and parallel-transport normal/binormal frames
-    var tangents = List[Vec3](capacity=n)
-    for i in range(n):
-        var t: Vec3
-        if i == 0:
-            t = chain.position[1] - chain.position[0]
-        elif i == n - 1:
-            t = chain.position[n - 1] - chain.position[n - 2]
-        else:
-            t = chain.position[i + 1] - chain.position[i - 1]
-        var tl2 = t.length_squared()
-        tangents.append((t * (Float32(1.0) / sqrt(tl2))) if tl2 > Float32(1e-10) else Vec3(0.0, -1.0, 0.0))
-
-    var cur_n = perpendicular(tangents[0])
-    var step_ang = Float32(2.0) * Float32(pi) / Float32(segs)
-    var inv_n = Float32(1.0) / Float32(n - 1)
-    var inv_s = Float32(1.0) / Float32(segs)
-
-    nm.positions.reserve((n * segs + 2) * 3)
-    nm.normals.reserve((n * segs + 2) * 3)
-    nm.texcoords.reserve((n * segs + 2) * 2)
-
-    for i in range(n):
-        var ti = tangents[i]
-        if i > 0:
-            # Parallel-transport previous normal onto plane perpendicular to ti
-            var proj = cur_n - ti * cur_n.dot(ti)
-            var pl2 = proj.length_squared()
-            cur_n = (proj * (Float32(1.0) / sqrt(pl2))) if pl2 > Float32(1e-8) else perpendicular(ti)
-        var cur_b = ti.cross(cur_n).normalized()
-        var p = chain.position[i]
-        var v_coord = Float32(i) * inv_n
-        for s in range(segs):
-            var a = Float32(s) * step_ang
-            var rad_n = (cur_n * cos(a) + cur_b * sin(a)).normalized()
-            var vp = p + rad_n * r
-            nm.positions.append(vp.x)
-            nm.positions.append(vp.y)
-            nm.positions.append(vp.z)
-            nm.normals.append(rad_n.x)
-            nm.normals.append(rad_n.y)
-            nm.normals.append(rad_n.z)
-            nm.texcoords.append(Float32(s) * inv_s)
-            nm.texcoords.append(v_coord)
-
-    # Tube wall quads
-    nm.indices.reserve(((n - 1) * segs * 2 + segs * 2) * 3)
-    for i in range(n - 1):
-        var row0 = i * segs
-        var row1 = (i + 1) * segs
-        for s in range(segs):
-            var sn = (s + 1) % segs
-            nm.indices.append(row0 + s); nm.indices.append(row1 + s); nm.indices.append(row1 + sn)
-            nm.indices.append(row0 + s); nm.indices.append(row1 + sn); nm.indices.append(row0 + sn)
-
-    # End caps
-    var c0_idx = n * segs
-    var p0 = chain.position[0]
-    var n0 = -tangents[0]
-    nm.positions.append(p0.x); nm.positions.append(p0.y); nm.positions.append(p0.z)
-    nm.normals.append(n0.x); nm.normals.append(n0.y); nm.normals.append(n0.z)
-    nm.texcoords.append(Float32(0.5)); nm.texcoords.append(Float32(0.0))
-
-    var c1_idx = c0_idx + 1
-    var p1 = chain.position[n - 1]
-    var n1 = tangents[n - 1]
-    nm.positions.append(p1.x); nm.positions.append(p1.y); nm.positions.append(p1.z)
-    nm.normals.append(n1.x); nm.normals.append(n1.y); nm.normals.append(n1.z)
-    nm.texcoords.append(Float32(0.5)); nm.texcoords.append(Float32(1.0))
-
-    var last_row = (n - 1) * segs
-    for s in range(segs):
-        var sn = (s + 1) % segs
-        nm.indices.append(c0_idx); nm.indices.append(sn); nm.indices.append(s)
-        nm.indices.append(c1_idx); nm.indices.append(last_row + s); nm.indices.append(last_row + sn)
-
-    _finalize_dynamic_mesh_bounds(nm)
-    return nm^
 
 
 def _sys_render_sync_physics_water_wind(

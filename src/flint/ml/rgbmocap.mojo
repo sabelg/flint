@@ -1642,8 +1642,8 @@ def _run_rtmpose_mbert_impl(
         )
     var nf = len(frames_rgb)
     var kpts2d = List[List[Float32]](capacity=nf)
-    var tracks = List[MocapTrack]()
-    var resolved_tid = selected_track_id if selected_track_id > 0 else 1
+    var tracks: List[MocapTrack]
+    var resolved_tid: Int
 
     if len(detections_per_frame) > 0:
         tracks = track_person_boxes(detections_per_frame, iou_threshold=Float32(0.30), max_missed_frames=8)

@@ -3406,9 +3406,7 @@ def _apply_tile_instance_morph(mut world: World, entity: Entity, morph: Float32)
         return
     var mrc_opt = world.get_ptr_mut[MeshRendererComponent](entity)
     if mrc_opt:
-        # Integration hook for v14-A `MeshRendererComponent.instance_param`:
-        # mrc_opt.value()[unsafe_offset=0].instance_param = morph
-        _ = morph
+        mrc_opt.value()[unsafe_offset=0].instance_param = morph
 
 
 def _update_paged_terrain_stream(

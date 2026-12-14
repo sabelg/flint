@@ -5064,15 +5064,16 @@ struct FlintStudioState(Movable):
             var fh = frames[0].height
             var take: MocapTake
             var used_cpu_fb = False
+            var track_id = self.mocap.selected_track_id
             if prefer_gpu:
                 try:
                     take = (
                         run_rtmpose_mbert_image_sequence(
-                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=True
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=True, selected_track_id=track_id
                         )
                         if use_rtmpose
                         else run_gemx_image_sequence(
-                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=True
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=True, selected_track_id=track_id
                         )
                     )
                 except:
@@ -5082,22 +5083,22 @@ struct FlintStudioState(Movable):
                     )
                     take = (
                         run_rtmpose_mbert_image_sequence(
-                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False, selected_track_id=track_id
                         )
                         if use_rtmpose
                         else run_gemx_image_sequence(
-                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False, selected_track_id=track_id
                         )
                     )
             else:
                 used_cpu_fb = True
                 take = (
                     run_rtmpose_mbert_image_sequence(
-                        frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                        frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False, selected_track_id=track_id
                     )
                     if use_rtmpose
                     else run_gemx_image_sequence(
-                        frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                        frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False, selected_track_id=track_id
                     )
                 )
             self._last_mocap_used_cpu_fallback = used_cpu_fb

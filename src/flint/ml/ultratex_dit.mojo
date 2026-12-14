@@ -765,6 +765,33 @@ struct UltraTexDiT(Movable):
         out_act.on_device = False
         return out_act^
 
+    def euler_cfg_step_bf16_dev(
+        mut self,
+        mut dst: DeviceRows,
+        vel_u: DeviceRows,
+        vel_p: DeviceRows,
+        n_elems: Int,
+        guidance: Float32,
+        dt: Float32,
+        use_cfg: Bool,
+    ) raises:
+        """In-place BF16 CFG + Euler flow step on `Gen3dGpuRuntime` device buffers."""
+        if n_elems <= 0:
+            return
+        var device = self._ctx()
+        device.enqueue_function[_g3d_euler_cfg_step_bf16_kernel](
+            dst.buf.unsafe_ptr(),
+            vel_u.buf.unsafe_ptr(),
+            vel_p.buf.unsafe_ptr(),
+            Int32(n_elems),
+            guidance,
+            dt,
+            Int32(1) if use_cfg else Int32(0),
+            grid_dim=(n_elems + 255) // 256,
+            block_dim=256,
+        )
+        self.rt.gpu_ops += 1
+
     def sample_flow_dev(
         mut self,
         x_init: DeviceActHandle,

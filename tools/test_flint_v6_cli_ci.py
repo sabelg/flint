@@ -1132,8 +1132,9 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
             main_mojo = (proj / "src" / "main.mojo").read_text(encoding="utf-8")
             self.assertIn("HotReloadTrustPolicy", main_mojo)
-            self.assertIn('trust_policy.add_trusted_root(".")', main_mojo)
+            self.assertNotIn('trust_policy.add_trusted_root(".")', main_mojo)
             self.assertIn('trust_policy.add_trusted_root("build")', main_mojo)
+            self.assertIn('trust_policy.add_trusted_root("lib")', main_mojo)
             self.assertIn("gameplay.set_trust_policy(trust_policy)", main_mojo)
 
     def test_v14b_live_flint_engine_shim_mojo_guest_post_link_stamps_webgpu_and_pkg_cache(self):
