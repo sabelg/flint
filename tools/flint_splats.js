@@ -1,4 +1,4 @@
-// Browser extension for a static, degree-zero 3DGS layer synchronized to Flint's
+// Browser extension for a degree-zero 3DGS layer synchronized to Flint's
 // public orbit/look camera. Compact little-endian .splat records use WXYZ quaternions.
 (() => {
   const vertex = `#version 300 es
@@ -98,6 +98,29 @@
     return {properties,positions,width,height,count};
   }
 
+  // Apply an absolute bind-to-world affine transform (column-major, in display units).
+  // Packing the full symmetric covariance also preserves shear and nonuniform scale.
+  function poseRange(bind, properties, positions, first, count, matrix) {
+    if (!Number.isInteger(first) || !Number.isInteger(count) || first<0 || count<1 ||
+        first+count>positions.length/3 || matrix?.length!==16 || !Array.from(matrix).every(Number.isFinite) ||
+        matrix[3]!==0 || matrix[7]!==0 || matrix[11]!==0 || matrix[15]!==1)
+      throw new RangeError("Invalid Gaussian component or affine matrix");
+    const pairs=[[0,0],[0,1],[0,2],[1,1],[1,2],[2,2]];
+    const index=[[4,5,6],[5,7,8],[6,8,9]];
+    for(let i=first;i<first+count;i++) {
+      const v=i*16;
+      for(let k=0;k<3;k++)
+        positions[3*i+k]=properties[v+k]=matrix[12+k]+matrix[k]*bind[v]+matrix[4+k]*bind[v+1]+matrix[8+k]*bind[v+2];
+      for(let k=0;k<6;k++) {
+        const [r,c]=pairs[k];
+        let value=0;
+        for(let a=0;a<3;a++) for(let b=0;b<3;b++)
+          value+=matrix[a*4+r]*bind[v+index[a][b]]*matrix[b*4+c];
+        properties[v+4+k]=value;
+      }
+    }
+  }
+
   function depthSorter(positions) {
     const count=positions.length/3, order=new Uint32Array(count), depths=new Float32Array(count);
     const bins = new Uint16Array(count), offsets = new Uint32Array(65536);
@@ -146,6 +169,7 @@
     }
     try {
       const {width,height,count,properties,positions}=unpack(buffer,center,scale,gl.getParameter(gl.MAX_TEXTURE_SIZE));
+      let bindProperties;
       const program=gl.createProgram();
       const vs=compile(gl,gl.VERTEX_SHADER,vertex),fs=compile(gl,gl.FRAGMENT_SHADER,fragment);
       gl.attachShader(program,vs);gl.attachShader(program,fs);gl.linkProgram(program);
@@ -218,7 +242,17 @@
       const error=gl.getError();
       if (error!==gl.NO_ERROR) throw Error('WebGL 2 al cargar gaussianas: '+error);
       frame=viewWindow.requestAnimationFrame(loop);
-      return {count,bytes:buffer.byteLength,canvas:overlay,draw,drawCalibrated,dispose,get draws(){return draws;},
+      return {count,bytes:buffer.byteLength,canvas:overlay,draw,drawCalibrated,dispose,
+              setComponentTransform(first, length, matrix) {
+                if (stopped) throw Error("Disposed Gaussian layer");
+                bindProperties ||= properties.slice();
+                poseRange(bindProperties,properties,positions,first,length,matrix);
+                gl.bindTexture(gl.TEXTURE_2D,tex);
+                gl.texSubImage2D(gl.TEXTURE_2D,0,0,0,width,height,gl.RGBA,gl.FLOAT,properties);
+                last=lastRot='';
+                draw();
+              },
+              get draws(){return draws;},
               backend:'WebGL 2 / Flint camera'};
     } catch(error) {dispose();throw error;}
   }

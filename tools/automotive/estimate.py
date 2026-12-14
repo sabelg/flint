@@ -11,11 +11,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 from PIL import Image, ImageOps
-import pycolmap
 from scipy.spatial.transform import Rotation
 
 
 def estimate(paths, work, width):
+    import pycolmap
+
     work.mkdir(parents=True,exist_ok=True)
     done=work/'estimated/cameras-ready.json'
     if done.exists():
