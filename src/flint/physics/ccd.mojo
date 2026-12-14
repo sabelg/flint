@@ -509,7 +509,7 @@ def _reduce_gjk_simplex(mut s: List[_GjkVert]) -> Tuple[Vec3, Vec3, Vec3, Bool]:
 
     # n == 4: check if origin is strictly inside tetrahedron (s[0], s[1], s[2], s[3])
     var v0 = s[0].v; var v1 = s[1].v; var v2 = s[2].v; var v3 = s[3].v
-    var faces = [
+    var faces: Array[Tuple[Int, Int, Int, Int], 4] = [
         (0, 1, 2, 3),
         (0, 2, 3, 1),
         (0, 3, 1, 2),
@@ -522,7 +522,7 @@ def _reduce_gjk_simplex(mut s: List[_GjkVert]) -> Tuple[Vec3, Vec3, Vec3, Bool]:
     var best_sb = s[0].sb
     var best_cnt = 1
     var bk0 = s[0]; var bk1 = s[0]; var bk2 = s[0]
-    var pts = [v0, v1, v2, v3]
+    var pts: Array[Vec3, 4] = [v0, v1, v2, v3]
 
     for fi in range(4):
         var i0 = faces[fi][0]; var i1 = faces[fi][1]; var i2 = faces[fi][2]; var i_opp = faces[fi][3]

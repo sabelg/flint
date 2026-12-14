@@ -585,11 +585,12 @@ def _run_bp_query_job(context: Int, chunk: Int):
     _query_awake_chunk(input, nodes, awake_rows, first, end, shared.rows, out_lists[chunk])
 
 
-def _sort_and_dedup_pairs(mut pairs: List[Int]):
-    """In-place bottom-up merge sort + adjacent deduplication (O(P log P), deterministic)."""
+def _sort_and_dedup_pairs_with_scratch(mut pairs: List[Int], mut scratch: List[Int]):
+    """In-place bottom-up merge sort + adjacent deduplication reusing caller-owned `scratch`."""
     var count = len(pairs)
     if count >= 2:
-        var scratch = List[Int](length=count, fill=0)
+        if len(scratch) < count:
+            scratch.resize(count, 0)
         var width = 1
         while width < count:
             var start = 0
@@ -627,6 +628,12 @@ def _sort_and_dedup_pairs(mut pairs: List[Int]):
                 write += 1
         if write < count:
             pairs.resize(write, 0)
+
+
+def _sort_and_dedup_pairs(mut pairs: List[Int]):
+    """In-place bottom-up merge sort + adjacent deduplication (O(P log P), deterministic)."""
+    var scratch = List[Int](length=len(pairs), fill=0)
+    _sort_and_dedup_pairs_with_scratch(pairs, scratch)
 
 
 struct PairResult(Movable):
@@ -818,6 +825,9 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
     var static_count: Int
     var dynamic_count: Int
     var _awake_dyn: List[Int]
+    var _sort_scratch: List[Int]
+    var _chunk_pairs_dyn: List[List[Int]]
+    var _chunk_pairs_sta: List[List[Int]]
 
     def __init__(out self):
         self.static_nodes8 = List[BroadphaseNode8]()
@@ -843,6 +853,9 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
         self.static_count = 0
         self.dynamic_count = 0
         self._awake_dyn = List[Int]()
+        self._sort_scratch = List[Int]()
+        self._chunk_pairs_dyn = List[List[Int]]()
+        self._chunk_pairs_sta = List[List[Int]]()
 
     def _ensure_slot(mut self, slot: Int):
         while len(self.live) <= slot:
@@ -1313,15 +1326,16 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             self.dynamic_nodes8[ni] = node
         return leaf_seen == expected_live
 
-    def query_pairs(mut self, jobs: Int = 0) -> PairResult:
-        """Updates dynamic BVH8 (zero-copy O(N) refit directly from `self.lo`/`self.hi` when
-        topology is unchanged) and lazily rebuilds static BVH8 only when `static_dirty`, then
-        returns sorted, deduplicated `(a, b)` pairs covering dynamic-vs-dynamic AND
-        dynamic-vs-static overlaps with zero per-tick `BroadphaseInput` copies."""
-        var result = PairResult()
+    def query_pairs_into(mut self, mut result: PairResult, jobs: Int = 0):
+        """Allocation-free pair query writing sorted, deduplicated `(a, b)` pairs into
+        caller-reused `result` while reusing internal merge-sort & parallel-chunk scratch buffers."""
+        result.pairs.clear()
+        result.cells = 0
+        result.wide = 0
+        result.jobs = 0
         var rows = len(self.live)
         if rows < 2:
-            return result^
+            return
 
         if self.static_dirty:
             self.static_nodes8 = self._build_layer_bvh8(True)
@@ -1342,7 +1356,7 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
 
         var awake_count = len(self._awake_dyn)
         if awake_count == 0:
-            return result^
+            return
 
         var did_refit = False
         if not self.dynamic_dirty and len(self.dynamic_nodes8) > 0 and dyn_live > 0:
@@ -1364,9 +1378,10 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
             var filters_addr = Int(Pointer(to=self.filters))
             var awake_rows_addr = Int(Pointer(to=self._awake_dyn))
             if len(self.dynamic_nodes8) > 0:
-                var out_dyn = List[List[Int]](capacity=job_count)
-                for _ in range(job_count):
-                    out_dyn.append(List[Int]())
+                while len(self._chunk_pairs_dyn) < job_count:
+                    self._chunk_pairs_dyn.append(List[Int]())
+                for j in range(job_count):
+                    self._chunk_pairs_dyn[j].clear()
                 var sh_dyn = _BpDirectQueryShared(
                     lo_addr,
                     hi_addr,
@@ -1374,20 +1389,21 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                     filters_addr,
                     Int(Pointer(to=self.dynamic_nodes8)),
                     awake_rows_addr,
-                    Int(Pointer(to=out_dyn)),
+                    Int(Pointer(to=self._chunk_pairs_dyn)),
                     rows,
                     awake_count,
                 )
                 run_parallel_ctx(pool, job_count, sh_dyn, _run_bp_direct_query_job)
                 _ = sh_dyn.rows
                 for j in range(job_count):
-                    ref sub = out_dyn[j]
+                    ref sub = self._chunk_pairs_dyn[j]
                     for k in range(len(sub)):
                         result.pairs.append(sub[k])
             if len(self.static_nodes8) > 0:
-                var out_sta = List[List[Int]](capacity=job_count)
-                for _ in range(job_count):
-                    out_sta.append(List[Int]())
+                while len(self._chunk_pairs_sta) < job_count:
+                    self._chunk_pairs_sta.append(List[Int]())
+                for j in range(job_count):
+                    self._chunk_pairs_sta[j].clear()
                 var sh_sta = _BpDirectQueryShared(
                     lo_addr,
                     hi_addr,
@@ -1395,14 +1411,14 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                     filters_addr,
                     Int(Pointer(to=self.static_nodes8)),
                     awake_rows_addr,
-                    Int(Pointer(to=out_sta)),
+                    Int(Pointer(to=self._chunk_pairs_sta)),
                     rows,
                     awake_count,
                 )
                 run_parallel_ctx(pool, job_count, sh_sta, _run_bp_direct_query_job)
                 _ = sh_sta.rows
                 for j in range(job_count):
-                    ref sub = out_sta[j]
+                    ref sub = self._chunk_pairs_sta[j]
                     for k in range(len(sub)):
                         result.pairs.append(sub[k])
             _ = len(self._awake_dyn)
@@ -1419,6 +1435,14 @@ struct SplitBroadphaseBvh8(Copyable, Movable):
                     self.static_nodes8, self._awake_dyn, 0, awake_count, rows, result.pairs,
                 )
             result.jobs = 1
-        _sort_and_dedup_pairs(result.pairs)
+        _sort_and_dedup_pairs_with_scratch(result.pairs, self._sort_scratch)
         result.cells = len(self.static_nodes8) + len(self.dynamic_nodes8)
+
+    def query_pairs(mut self, jobs: Int = 0) -> PairResult:
+        """Updates dynamic BVH8 (zero-copy O(N) refit directly from `self.lo`/`self.hi` when
+        topology is unchanged) and lazily rebuilds static BVH8 only when `static_dirty`, then
+        returns sorted, deduplicated `(a, b)` pairs covering dynamic-vs-dynamic AND
+        dynamic-vs-static overlaps with zero per-tick `BroadphaseInput` copies."""
+        var result = PairResult()
+        self.query_pairs_into(result, jobs)
         return result^

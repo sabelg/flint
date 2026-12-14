@@ -26,6 +26,7 @@ from std.utils import StaticTuple
 from max.gpu import barrier, block_idx, global_idx, thread_idx
 from max.gpu.host import DeviceBuffer, DeviceContext, HostBuffer
 from max.gpu.memory import AddressSpace
+from flint.assets.meshlet import AAA_VERTEX_BYTES
 from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.ml.gpu import FP, _dptr
@@ -74,7 +75,7 @@ comptime SDF_BRICK_SAMPLES: Int = SDF_BRICK_CORNERS * SDF_BRICK_CORNERS * SDF_BR
 comptime SDF_BRICK_CELLS: Int = SDF_BRICK_DIM * SDF_BRICK_DIM * SDF_BRICK_DIM  # 512
 comptime SDF_GPU_NODE_FLOATS: Int = 16
 comptime SDF_GPU_MAX_NODES: Int = 64
-comptime SDF_GPU_VERT_FLOATS: Int = 6  # px, py, pz, nx, ny, nz
+comptime SDF_GPU_VERT_FLOATS: Int = AAA_VERTEX_BYTES // 4  # 12 floats = 48B AAA_VERTEX_BYTES (pos3, nrm3, tan3, uv2, meta)
 comptime _SDF_GPU_BLK: Int = 128
 
 
@@ -648,11 +649,66 @@ def _sdf_dc_acc_edge(
         b2 += enz * d
 
 
+@always_inline
+def _store_sdf_aaa_vertex_48b(
+    out_verts: FP,
+    vb: Int,
+    px: Float32,
+    py: Float32,
+    pz: Float32,
+    nx_in: Float32,
+    ny_in: Float32,
+    nz_in: Float32,
+):
+    """Packs a full 48-byte `AAA_VERTEX_BYTES` vertex `(pos3, nrm3, tan3, uv2, meta)` directly on GPU
+    so `FlintAaaVulkanRenderer` copies straight into growable `buf_vertices` without fixed-scratch drops (#075)."""
+    var nl = sqrt(max(Float32(1.0e-10), nx_in * nx_in + ny_in * ny_in + nz_in * nz_in))
+    var nx = nx_in / nl
+    var ny = ny_in / nl
+    var nz = nz_in / nl
+    var upx = Float32(0.0) if abs(ny) < Float32(0.9) else Float32(1.0)
+    var upy = Float32(1.0) if abs(ny) < Float32(0.9) else Float32(0.0)
+    var upz = Float32(0.0)
+    var tx = upy * nz - upz * ny
+    var ty = upz * nx - upx * nz
+    var tz = upx * ny - upy * nx
+    var tl = sqrt(max(Float32(1.0e-10), tx * tx + ty * ty + tz * tz))
+    tx /= tl
+    ty /= tl
+    tz /= tl
+    var ax = abs(nx)
+    var ay = abs(ny)
+    var az = abs(nz)
+    var u: Float32
+    var v: Float32
+    if ay >= ax and ay >= az:
+        u = px
+        v = pz
+    elif ax >= az:
+        u = pz
+        v = py
+    else:
+        u = px
+        v = py
+    out_verts.unsafe_offset(vb + 0).unsafe_store(px)
+    out_verts.unsafe_offset(vb + 1).unsafe_store(py)
+    out_verts.unsafe_offset(vb + 2).unsafe_store(pz)
+    out_verts.unsafe_offset(vb + 3).unsafe_store(nx)
+    out_verts.unsafe_offset(vb + 4).unsafe_store(ny)
+    out_verts.unsafe_offset(vb + 5).unsafe_store(nz)
+    out_verts.unsafe_offset(vb + 6).unsafe_store(tx)
+    out_verts.unsafe_offset(vb + 7).unsafe_store(ty)
+    out_verts.unsafe_offset(vb + 8).unsafe_store(tz)
+    out_verts.unsafe_offset(vb + 9).unsafe_store(u)
+    out_verts.unsafe_offset(vb + 10).unsafe_store(v)
+    out_verts.unsafe_offset(vb + 11).unsafe_store(Float32(0.0))
+
+
 def _sdf_dc_cells_dirty_gpu_kernel(
     brick_origins: FP,   # [num_bricks * 3]
     brick_samples: FP,   # [num_bricks * 729]
     dirty_ids: Pointer[Int32, MutAnyOrigin],  # [num_dirty]
-    out_verts: FP,       # [num_bricks * 512 * 6] (px,py,pz, nx,ny,nz)
+    out_verts: FP,       # [num_bricks * 512 * 12] (48B AAA_VERTEX_BYTES)
     out_active: FP,      # [num_bricks * 512]
     num_dirty: Int32,
     voxel_size: Float32,
@@ -718,12 +774,16 @@ def _sdf_dc_cells_dirty_gpu_kernel(
             var nrm = _trilin_normal(c000, c100, c010, c110, c001, c101, c011, c111, lx, ly, lz)
 
             var vb = (cbase + cell) * SDF_GPU_VERT_FLOATS
-            out_verts.unsafe_offset(vb + 0).unsafe_store(ox + (Float32(cx) + lx) * voxel_size)
-            out_verts.unsafe_offset(vb + 1).unsafe_store(oy + (Float32(cy) + ly) * voxel_size)
-            out_verts.unsafe_offset(vb + 2).unsafe_store(oz + (Float32(cz) + lz) * voxel_size)
-            out_verts.unsafe_offset(vb + 3).unsafe_store(nrm[0])
-            out_verts.unsafe_offset(vb + 4).unsafe_store(nrm[1])
-            out_verts.unsafe_offset(vb + 5).unsafe_store(nrm[2])
+            _store_sdf_aaa_vertex_48b(
+                out_verts,
+                vb,
+                ox + (Float32(cx) + lx) * voxel_size,
+                oy + (Float32(cy) + ly) * voxel_size,
+                oz + (Float32(cz) + lz) * voxel_size,
+                nrm[0],
+                nrm[1],
+                nrm[2],
+            )
             out_active.unsafe_offset(cbase + cell).unsafe_store(Float32(1.0))
         else:
             out_active.unsafe_offset(cbase + cell).unsafe_store(Float32(0.0))
@@ -807,12 +867,16 @@ def _sdf_dc_cells_gpu_kernel(
             var nrm = _trilin_normal(c000, c100, c010, c110, c001, c101, c011, c111, lx, ly, lz)
 
             var vb = (cbase + cell) * SDF_GPU_VERT_FLOATS
-            out_verts.unsafe_offset(vb + 0).unsafe_store(ox + (Float32(cx) + lx) * voxel_size)
-            out_verts.unsafe_offset(vb + 1).unsafe_store(oy + (Float32(cy) + ly) * voxel_size)
-            out_verts.unsafe_offset(vb + 2).unsafe_store(oz + (Float32(cz) + lz) * voxel_size)
-            out_verts.unsafe_offset(vb + 3).unsafe_store(nrm[0])
-            out_verts.unsafe_offset(vb + 4).unsafe_store(nrm[1])
-            out_verts.unsafe_offset(vb + 5).unsafe_store(nrm[2])
+            _store_sdf_aaa_vertex_48b(
+                out_verts,
+                vb,
+                ox + (Float32(cx) + lx) * voxel_size,
+                oy + (Float32(cy) + ly) * voxel_size,
+                oz + (Float32(cz) + lz) * voxel_size,
+                nrm[0],
+                nrm[1],
+                nrm[2],
+            )
             out_active.unsafe_offset(cbase + cell).unsafe_store(Float32(1.0))
         else:
             out_active.unsafe_offset(cbase + cell).unsafe_store(Float32(0.0))
@@ -1658,13 +1722,19 @@ def _sdf_init_new_bricks_gpu_kernel(
 
 struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
     """Zero-readback GPU surface extraction descriptor pointing directly into persistent VRAM
-    with a populated `VkDrawIndexedIndirectCommand` (`20` bytes) for indirect Vulkan draw."""
+    with packed 48-byte `AAA_VERTEX_BYTES` vertices, growable staging byte/element counts,
+    and a populated `VkDrawIndexedIndirectCommand` (`20` bytes) for indirect Vulkan draw (#075)."""
 
     var vertex_device_ptr: Int
     var index_device_ptr: Int
     var indirect_cmd_device_ptr: Int
     var indirect_cmd_bytes: Int
     var vertex_stride_bytes: Int
+    var vertex_buffer_bytes: Int
+    var index_buffer_bytes: Int
+    var required_vertex_floats: Int
+    var required_index_words: Int
+    var needs_staging_grow: Bool
     var allocated_bricks: Int
     var dirty_bricks_updated: Int
     var dc_bricks_dispatched: Int
@@ -1679,7 +1749,12 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
         self.index_device_ptr = 0
         self.indirect_cmd_device_ptr = 0
         self.indirect_cmd_bytes = 20
-        self.vertex_stride_bytes = SDF_GPU_VERT_FLOATS * 4
+        self.vertex_stride_bytes = AAA_VERTEX_BYTES
+        self.vertex_buffer_bytes = 0
+        self.index_buffer_bytes = 0
+        self.required_vertex_floats = 0
+        self.required_index_words = 0
+        self.needs_staging_grow = False
         self.allocated_bricks = 0
         self.dirty_bricks_updated = 0
         self.dc_bricks_dispatched = 0
@@ -1692,8 +1767,9 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
 
 struct GpuSdfVolume(Movable):
     """Persistent GPU sparse-brick `8x8x8` SDF volume with dynamic dirty-brick allocation,
-    dirty + 1-ring `+1` neighbor 3x3 Jacobi QEF Dual Contouring, 128-thread GPU prefix-sum
-    triangle compaction, and direct `VkDrawIndexedIndirectCommand` output."""
+    reusable `d_dirty` / `d_dc_ids` device buffers (growing only on capacity expansion),
+    48-byte `AAA_VERTEX_BYTES` QEF Dual Contouring, 128-thread GPU prefix-sum triangle
+    compaction, and direct `VkDrawIndexedIndirectCommand` output (#075)."""
 
     var ctx: DeviceContext
     var voxel_size: Float32
@@ -1716,6 +1792,9 @@ struct GpuSdfVolume(Movable):
     var d_total_tris: DeviceBuffer[DType.int32]
     var d_indirect_cmd: DeviceBuffer[DType.uint32]
     var d_tri_indices: DeviceBuffer[DType.uint32]
+    var d_dirty: DeviceBuffer[DType.int32]
+    var d_dc_ids: DeviceBuffer[DType.int32]
+    var dirty_buf_allocs: Int
     var total_strokes: Int
     var total_dirty_updates: Int
     var dynamic_bricks_allocated: Int
@@ -1764,6 +1843,9 @@ struct GpuSdfVolume(Movable):
         self.d_brick_tri_counts = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
         self.d_brick_tri_offsets = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
         self.d_tri_indices = self.ctx.enqueue_create_buffer[DType.uint32](new_cap * SDF_BRICK_CELLS * 18)
+        self.d_dirty = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
+        self.d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](new_cap)
+        self.dirty_buf_allocs += 1
         self.has_initial_dc = False
         if self.brick_count > 0:
             with self.d_samples.map_to_host() as hs_new:
@@ -1787,6 +1869,7 @@ struct GpuSdfVolume(Movable):
         self.brick_origins_host = List[Float32]()
         self.brick_neighbors_host = List[Int32]()
         self.dirty_bricks = List[Int]()
+        self.dirty_buf_allocs = 0
         self.total_strokes = 0
         self.total_dirty_updates = 0
         self.dynamic_bricks_allocated = 0
@@ -1844,6 +1927,9 @@ struct GpuSdfVolume(Movable):
         self.d_total_tris = self.ctx.enqueue_create_buffer[DType.int32](1)
         self.d_indirect_cmd = self.ctx.enqueue_create_buffer[DType.uint32](5)
         self.d_tri_indices = self.ctx.enqueue_create_buffer[DType.uint32](self.brick_capacity * SDF_BRICK_CELLS * 18)
+        self.d_dirty = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
+        self.d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](self.brick_capacity)
+        self.dirty_buf_allocs = 1
 
         var d_nodes = self.ctx.enqueue_create_buffer[DType.float32](max(1, len(nodes_flat)))
         with d_nodes.map_to_host() as hn:
@@ -2006,13 +2092,12 @@ struct GpuSdfVolume(Movable):
         self.total_dirty_updates += len(dirty)
         if len(dirty) == 0:
             return 0
-        var d_dirty = self.ctx.enqueue_create_buffer[DType.int32](len(dirty))
-        with d_dirty.map_to_host() as hd:
+        with self.d_dirty.map_to_host() as hd:
             for i in range(len(dirty)):
                 hd[i] = Int32(dirty[i])
         self.ctx.enqueue_function[_sdf_dirty_brush_gpu_kernel](
             _dptr(self.d_origins),
-            Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(d_dirty.unsafe_ptr())),
+            Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_dirty.unsafe_ptr())),
             _dptr(self.d_samples),
             Int32(len(dirty)),
             self.voxel_size,
@@ -2036,7 +2121,8 @@ struct GpuSdfVolume(Movable):
     ) raises -> SdfZeroReadbackDescriptor:
         """Run dirty-filtered (dirty + 1-ring `+1` neighbors) 128-thread GPU Jacobi QEF Dual Contouring
         + seam-free edge crossing + GPU prefix-sum triangle compaction + direct `VkDrawIndexedIndirectCommand`
-        population into VRAM or Vulkan-bound `SharedGpuBuffer` with ZERO CPU readback."""
+        population into VRAM or Vulkan-bound `SharedGpuBuffer` with ZERO CPU readback and 48B
+        `AAA_VERTEX_BYTES` growable staging descriptors (#075)."""
         var desc = SdfZeroReadbackDescriptor()
         var p_active = _dptr(self.d_active)
         var p_nbrs = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_neighbors.unsafe_ptr()))
@@ -2048,20 +2134,28 @@ struct GpuSdfVolume(Movable):
 
         var v_ptr = _dptr(self.d_verts)
         var i_ptr = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_tri_indices.unsafe_ptr()))
+        var req_v_slots = self.brick_count * SDF_BRICK_CELLS
+        var req_v_floats = req_v_slots * SDF_GPU_VERT_FLOATS
         var max_tris = self.brick_capacity * SDF_BRICK_CELLS * 6
+        var req_i_words = self.brick_count * SDF_BRICK_CELLS * 18
         var used_sb = False
+        var needs_grow = False
 
         if shared_verts_out:
             ref sbv = shared_verts_out.value()[unsafe_offset=0]
-            if sbv.has_gpu_device_memory() and sbv.num_floats >= self.brick_count * SDF_BRICK_CELLS * SDF_GPU_VERT_FLOATS:
+            if sbv.has_gpu_device_memory() and sbv.num_floats >= req_v_floats:
                 v_ptr = sbv.max_device_ptr()
                 used_sb = True
+            else:
+                needs_grow = True
         if shared_indices_out:
             ref sbi = shared_indices_out.value()[unsafe_offset=0]
-            if sbi.has_gpu_device_memory() and sbi.num_floats >= 6:
+            if sbi.has_gpu_device_memory() and sbi.num_floats >= req_i_words:
                 i_ptr = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(sbi.max_device_ptr()))
                 max_tris = min(max_tris, sbi.num_floats // 3)
                 used_sb = True
+            else:
+                needs_grow = True
         if shared_indirect_out:
             ref sbind = shared_indirect_out.value()[unsafe_offset=0]
             if sbind.has_gpu_device_memory() and sbind.num_floats >= 5:
@@ -2116,11 +2210,10 @@ struct GpuSdfVolume(Movable):
                 block_dim=_SDF_GPU_BLK,
             )
         elif n_dc > 0:
-            var d_dc_ids = self.ctx.enqueue_create_buffer[DType.int32](n_dc)
-            with d_dc_ids.map_to_host() as hdc:
+            with self.d_dc_ids.map_to_host() as hdc:
                 for i in range(n_dc):
                     hdc[i] = Int32(dc_bricks[i])
-            var p_dc = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(d_dc_ids.unsafe_ptr()))
+            var p_dc = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_dc_ids.unsafe_ptr()))
             self.ctx.enqueue_function[_sdf_dc_cells_dirty_gpu_kernel](
                 _dptr(self.d_origins),
                 _dptr(self.d_samples),
@@ -2174,10 +2267,16 @@ struct GpuSdfVolume(Movable):
         desc.index_device_ptr = Int(i_ptr)
         desc.indirect_cmd_device_ptr = Int(p_ind)
         desc.indirect_cmd_bytes = 20
+        desc.vertex_stride_bytes = AAA_VERTEX_BYTES
+        desc.vertex_buffer_bytes = req_v_slots * AAA_VERTEX_BYTES
+        desc.index_buffer_bytes = max_tris * 3 * 4
+        desc.required_vertex_floats = req_v_floats
+        desc.required_index_words = req_i_words
+        desc.needs_staging_grow = needs_grow
         desc.allocated_bricks = self.brick_count
         desc.dirty_bricks_updated = len(self.dirty_bricks)
         desc.dc_bricks_dispatched = n_dc
-        desc.max_vertex_slots = self.brick_count * SDF_BRICK_CELLS
+        desc.max_vertex_slots = req_v_slots
         desc.used_shared_gpu_buffer = used_sb
         desc.zero_readback_ready = (
             desc.vertex_device_ptr != 0

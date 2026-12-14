@@ -993,6 +993,7 @@ struct MjcfModel(Movable):
         var nb = len(self.bodies)
         var body_to_link = List[Int](length=nb, fill=-1)
         var joint_to_link = List[Int](length=len(self.joints), fill=-1)
+        var geom_to_collider = List[Int](length=len(self.geoms), fill=-1)
 
         for b in range(1, nb):
             ref body = self.bodies[b]
@@ -1085,34 +1086,61 @@ struct MjcfModel(Movable):
                 var loff = Vec3d(Float64(gp.x), Float64(gp.y), Float64(gp.z))
                 var gfric = g.friction if g.friction > 0.0 else friction
                 if g.kind == MJ_GEOM_SPHERE:
+                    geom_to_collider[gi] = len(art.colliders)
                     art.colliders.append(ArticulationCollider(
                         lidx, max(1.0e-3, Float64(g.size.x)), loff, 0.0, gfric,
                         ARTIC_COLLIDER_SPHERE,
                         Vec3d(Float64(g.size.x), Float64(g.size.x), Float64(g.size.x)),
                         g.quat,
                     ))
+                    art.collider_names.append(g.name)
                 elif g.kind == MJ_GEOM_CAPSULE or g.kind == MJ_GEOM_CYLINDER:
                     var rad = max(1.0e-3, Float64(g.size.x))
                     var hh = max(1.0e-3, Float64(g.size.y))
                     # MuJoCo capsules align along local +Z; Flint capsules align along local +Y (+90 deg about X)
                     var cap_rot = g.quat.multiply(Quat(_S2, Float32(0.0), Float32(0.0), _S2)).normalized()
+                    geom_to_collider[gi] = len(art.colliders)
                     art.colliders.append(ArticulationCollider(
                         lidx, rad, loff, 0.0, gfric,
                         ARTIC_COLLIDER_CAPSULE,
                         Vec3d(rad, hh, rad),
                         cap_rot,
                     ))
+                    art.collider_names.append(g.name)
                 elif g.kind == MJ_GEOM_BOX:
                     var hx = max(1.0e-3, Float64(g.size.x))
                     var hy = max(1.0e-3, Float64(g.size.y))
                     var hz = max(1.0e-3, Float64(g.size.z))
                     var br = sqrt(hx * hx + hy * hy + hz * hz)
+                    geom_to_collider[gi] = len(art.colliders)
                     art.colliders.append(ArticulationCollider(
                         lidx, br, loff, 0.0, gfric,
                         ARTIC_COLLIDER_BOX,
                         Vec3d(hx, hy, hz),
                         g.quat,
                     ))
+                    art.collider_names.append(g.name)
+
+        # Transfer MJCF `<contact>` `<exclude>` and `<pair>` collision filters onto FeatherstoneArticulation
+        var n_ex = min(len(self.exclude_body1), len(self.exclude_body2))
+        for ei in range(n_ex):
+            var b1 = self.exclude_body1[ei]
+            var b2 = self.exclude_body2[ei]
+            if b1 >= 0 and b1 < nb and b2 >= 0 and b2 < nb:
+                var l1 = body_to_link[b1]
+                var l2 = body_to_link[b2]
+                if l1 >= 0 and l2 >= 0:
+                    art.add_excluded_link_pair(l1, l2)
+        var n_pr = min(len(self.pair_geom1), len(self.pair_geom2))
+        for pi in range(n_pr):
+            var g1 = self.pair_geom1[pi]
+            var g2 = self.pair_geom2[pi]
+            if g1 >= 0 and g1 < len(geom_to_collider) and g2 >= 0 and g2 < len(geom_to_collider):
+                var c1 = geom_to_collider[g1]
+                var c2 = geom_to_collider[g2]
+                if c1 >= 0 and c2 >= 0:
+                    var pf = self.pair_friction[pi] if pi < len(self.pair_friction) else -1.0
+                    art.add_contact_pair(c1, c2, pf)
 
         # Apply <actuator> PD gains & effort limits onto their target links
         for a in self.actuators:
@@ -1208,6 +1236,7 @@ struct MjcfArticulation(Movable):
     var ground_slot: Int
     var featherstone_slot: Int  # >= 0 when hosted on `PhysicsWorld.articulations` (Featherstone ABA)
     var act_fs_link: List[Int]  # Featherstone link index per actuator
+    var last_drive_torque: List[Float64]  # Cached per-link realized PD + feedforward drive torques
 
     def __init__(out self):
         self.links = List[MjLink]()
@@ -1221,6 +1250,7 @@ struct MjcfArticulation(Movable):
         self.ground_slot = -1
         self.featherstone_slot = -1
         self.act_fs_link = List[Int]()
+        self.last_drive_torque = List[Float64]()
 
     @staticmethod
     def build_featherstone(
@@ -1646,12 +1676,48 @@ struct MjcfArticulation(Movable):
         for a in range(min(len(effort), len(self.act_effort))):
             self.act_effort[a] = effort[a]
 
-    def drive_torque(self, world: PhysicsWorld, a: Int, h: Float32) -> Float32:
-        """Actuator a's torque over the last substep of length h."""
+    def sync_drive_torques(mut self, world: PhysicsWorld, h: Float32 = Float32(1.0 / 60.0)):
+        """Copies realized per-link PD + feedforward drive torques from `world` into `self.last_drive_torque`."""
+        var n_links = len(self.links)
+        if len(self.last_drive_torque) < n_links:
+            self.last_drive_torque.resize(n_links, 0.0)
         if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
             ref fs = world.articulations[self.featherstone_slot]
+            for li in range(n_links):
+                self.last_drive_torque[li] = fs.drive_torque(li)
+            return
+        var inv_h = Float64(1.0) / Float64(max(Float32(1.0e-6), h))
+        for li in range(n_links):
+            var ji = self.links[li].joint
+            if ji >= 0 and ji < len(world.joints):
+                self.last_drive_torque[li] = Float64(world.joints[ji].motor_impulse) * inv_h
+            else:
+                self.last_drive_torque[li] = 0.0
+
+    def drive_torque(self, link_idx: Int) -> Float64:
+        """Returns the last synced realized PD + feedforward drive torque on `link_idx`."""
+        if link_idx < 0 or link_idx >= len(self.last_drive_torque):
+            return 0.0
+        return self.last_drive_torque[link_idx]
+
+    def drive_torque(self, world: PhysicsWorld, link_idx: Int) -> Float64:
+        """Returns the realized PD + feedforward drive torque on `link_idx` directly from `world`."""
+        if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
+            return world.articulations[self.featherstone_slot].drive_torque(link_idx)
+        if link_idx >= 0 and link_idx < len(self.links):
+            var ji = self.links[link_idx].joint
+            if ji >= 0 and ji < len(world.joints):
+                return Float64(world.joints[ji].motor_impulse)
+        return 0.0
+
+    def drive_torque(self, world: PhysicsWorld, a: Int, h: Float32) -> Float32:
+        """Actuator `a`'s realized PD + feedforward torque over the last substep of length `h`."""
+        if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
+            ref fs = world.articulations[self.featherstone_slot]
+            if a < 0 or a >= len(self.act_fs_link):
+                return Float32(0.0)
             var lidx = self.act_fs_link[a]
-            if lidx >= 0 and lidx < len(fs.links) and fs.links[lidx].dof == 1:
-                return Float32(fs.tau[fs.links[lidx].q_offset])
+            if lidx >= 0 and lidx < len(fs.links):
+                return Float32(fs.drive_torque(lidx))
             return Float32(0.0)
         return world.joints[self.links[self.act_link[a]].joint].motor_impulse / h

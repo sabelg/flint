@@ -301,6 +301,9 @@ struct ParkourSolver(SerializableComponent):
     var local_hand_l: Vec3
     var local_hand_r: Vec3
     var local_foot: Vec3
+    # Transient exit-frame handoff flag so TraversalPlugin defers clearing `kc.parkour_override`
+    # past `flint.physics.fixed_step` (preventing KCC double-`dt` step on maneuver exit).
+    var defer_override_clear: Bool
 
     def __init__(out self, cfg: ParkourConfig = ParkourConfig()):
         self.cfg = cfg
@@ -330,6 +333,7 @@ struct ParkourSolver(SerializableComponent):
         self.local_hand_l = Vec3()
         self.local_hand_r = Vec3()
         self.local_foot = Vec3()
+        self.defer_override_clear = False
 
     def _has_headroom(self, physics: PhysicsWorld, stand_foot: Vec3, kcc: CharacterController) -> Bool:
         """Swept-sphere headroom verification along arbitrary `kcc.cfg.up`."""
@@ -563,6 +567,7 @@ struct ParkourSolver(SerializableComponent):
         if not probe.detected or probe.action == PARKOUR_NONE:
             return False
         self.active = True
+        self.defer_override_clear = False
         self.action = probe.action
         self.elapsed_sec = 0.0
         self.duration_sec = max(Float32(0.1), probe.duration_sec)

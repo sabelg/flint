@@ -35,6 +35,37 @@ struct ContactPoint(Copyable, ImplicitlyCopyable, Movable):
         self.id = id
 
 
+struct NarrowphaseScratch(Copyable, Movable):
+    """Caller-reused narrowphase scratch buffers eliminating per-query heap `List` allocations
+    across `Bvh8MeshCollider`, `HeightfieldCollider`, compound child AABBs, and GJK loops (#038)."""
+    var cand_tris: List[Int]
+    var tri_ids: List[Int]
+    var cands: List[ContactPoint]
+    var tmp_cands: List[ContactPoint]
+    var b_lo: List[Vec3]
+    var b_hi: List[Vec3]
+    var hint_a: Int
+    var hint_b: Int
+
+    def __init__(out self):
+        self.cand_tris = List[Int](capacity=64)
+        self.tri_ids = List[Int](capacity=64)
+        self.cands = List[ContactPoint](capacity=64)
+        self.tmp_cands = List[ContactPoint](capacity=32)
+        self.b_lo = List[Vec3](capacity=16)
+        self.b_hi = List[Vec3](capacity=16)
+        self.hint_a = 0
+        self.hint_b = 0
+
+    def clear(mut self):
+        self.cand_tris.clear()
+        self.tri_ids.clear()
+        self.cands.clear()
+        self.tmp_cands.clear()
+        self.b_lo.clear()
+        self.b_hi.clear()
+
+
 struct ContactManifold(Copyable, ImplicitlyCopyable, Movable):
     var count: Int
     var p0: ContactPoint
@@ -673,6 +704,61 @@ def _box_face_quad_topo(
     return quad^
 
 
+def _box_face_quad_topo_stack(
+    pos: Vec3,
+    axes: Tuple[Vec3, Vec3, Vec3],
+    half: Vec3,
+    dir: Vec3,
+    mut dst: Array[_TopoClipVert, 16],
+) -> Int:
+    """Zero-alloc stack version writing the 4 vertices of the incident box face into `dst`."""
+    var u0 = axes[0]; var u1 = axes[1]; var u2 = axes[2]
+    var d0 = abs(u0.dot(dir))
+    var d1 = abs(u1.dot(dir))
+    var d2 = abs(u2.dot(dir))
+    var best_k = 0
+    var best_d = d0
+    if d1 > best_d:
+        best_k = 1
+        best_d = d1
+    if d2 > best_d:
+        best_k = 2
+
+    var n_ax: Vec3; var n_h: Float32
+    var t0: Vec3; var h0: Float32
+    var t1: Vec3; var h1: Float32
+    var sign_bit: UInt8
+    if best_k == 0:
+        var pos_s = u0.dot(dir) >= 0.0
+        var s = Float32(1.0) if pos_s else Float32(-1.0)
+        sign_bit = UInt8(0) if pos_s else UInt8(1)
+        n_ax = u0 * s; n_h = half.x
+        t0 = u1; h0 = half.y
+        t1 = u2; h1 = half.z
+    elif best_k == 1:
+        var pos_s = u1.dot(dir) >= 0.0
+        var s = Float32(1.0) if pos_s else Float32(-1.0)
+        sign_bit = UInt8(0) if pos_s else UInt8(1)
+        n_ax = u1 * s; n_h = half.y
+        t0 = u0; h0 = half.x
+        t1 = u2; h1 = half.z
+    else:
+        var pos_s = u2.dot(dir) >= 0.0
+        var s = Float32(1.0) if pos_s else Float32(-1.0)
+        sign_bit = UInt8(0) if pos_s else UInt8(1)
+        n_ax = u2 * s; n_h = half.z
+        t0 = u0; h0 = half.x
+        t1 = u1; h1 = half.y
+
+    var base_e = UInt8((best_k * 2 + Int(sign_bit)) * 4 + 16)
+    var c = pos + n_ax * n_h
+    dst[0] = _TopoClipVert(c + t0 * h0 + t1 * h1, base_e + 3, base_e + 0)
+    dst[1] = _TopoClipVert(c - t0 * h0 + t1 * h1, base_e + 0, base_e + 1)
+    dst[2] = _TopoClipVert(c - t0 * h0 - t1 * h1, base_e + 1, base_e + 2)
+    dst[3] = _TopoClipVert(c + t0 * h0 - t1 * h1, base_e + 2, base_e + 3)
+    return 4
+
+
 def collide_box_box(
     pos_a: Vec3,
     rot_a: Quat,
@@ -683,6 +769,7 @@ def collide_box_box(
     body_a: Int = 0,
     body_b: Int = 1,
 ) -> ContactManifold:
+    """Zero-allocation 15-axis SAT + stack Sutherland-Hodgman topological face clipping."""
     var m = ContactManifold(body_a, body_b)
     var a_axes = get_box_axes(rot_a)
     var b_axes = get_box_axes(rot_b)
@@ -756,14 +843,14 @@ def collide_box_box(
         best_normal = v2 if dp.dot(v2) >= 0.0 else -v2
         best_axis_idx = 5
 
-    # 3. Test 9 edge-edge cross axes u_i x v_j (6..14)
-    var u_list = [u0, u1, u2]
-    var v_list = [v0, v1, v2]
+    # 3. Test 9 edge-edge cross axes u_i x v_j (6..14) using stack-only arrays
+    var u_arr: Array[Vec3, 3] = [u0, u1, u2]
+    var v_arr: Array[Vec3, 3] = [v0, v1, v2]
     var best_edge_i = 0
     var best_edge_j = 0
     for ei in range(3):
         for ej in range(3):
-            var raw_axis = u_list[ei].cross(v_list[ej])
+            var raw_axis = u_arr[ei].cross(v_arr[ej])
             var len2 = raw_axis.length_squared()
             if len2 <= Float32(1.0e-6):
                 continue
@@ -781,7 +868,7 @@ def collide_box_box(
                 best_edge_i = ei
                 best_edge_j = ej
 
-    # 4. Generate contact manifold with deterministic topological feature IDs
+    # 4. Generate contact manifold with deterministic topological feature IDs (zero heap alloc)
     if best_axis_idx < 6:
         var ref_is_a = best_axis_idx < 3
         var ref_pos = pos_a if ref_is_a else pos_b
@@ -806,23 +893,27 @@ def collide_box_box(
         var t1 = ref_axes[2] if local_idx != 2 else ref_axes[1]
         var h1 = ref_half.z if local_idx != 2 else ref_half.y
 
-        var poly = _box_face_quad_topo(inc_pos, inc_axes, inc_half, -ref_n)
-        poly = _clip_poly_topo(poly, ref_face_c + t0 * h0, t0, UInt8(1))
-        poly = _clip_poly_topo(poly, ref_face_c - t0 * h0, -t0, UInt8(2))
-        poly = _clip_poly_topo(poly, ref_face_c + t1 * h1, t1, UInt8(3))
-        poly = _clip_poly_topo(poly, ref_face_c - t1 * h1, -t1, UInt8(4))
+        var clip0 = Array[_TopoClipVert, 16](fill=_TopoClipVert(Vec3(), 0, 0))
+        var clip1 = Array[_TopoClipVert, 16](fill=_TopoClipVert(Vec3(), 0, 0))
+        var pn = _box_face_quad_topo_stack(inc_pos, inc_axes, inc_half, -ref_n, clip0)
+        pn = _clip_poly_topo_stack(clip0, pn, ref_face_c + t0 * h0, t0, UInt8(1), clip1)
+        pn = _clip_poly_topo_stack(clip1, pn, ref_face_c - t0 * h0, -t0, UInt8(2), clip0)
+        pn = _clip_poly_topo_stack(clip0, pn, ref_face_c + t1 * h1, t1, UInt8(3), clip1)
+        pn = _clip_poly_topo_stack(clip1, pn, ref_face_c - t1 * h1, -t1, UInt8(4), clip0)
 
-        var cands = List[ContactPoint](capacity=len(poly))
-        for k in range(len(poly)):
-            var cv = poly[k]
+        var cands = Array[ContactPoint, 16](fill=ContactPoint())
+        var n_cands = 0
+        for k in range(pn):
+            var cv = clip0[k]
             var pen = -(cv.p - ref_face_c).dot(ref_n)
-            if pen > Float32(-1.0e-4):
+            if pen > Float32(-1.0e-4) and n_cands < 16:
                 var depth = max(Float32(0.0), pen)
                 var contact_pt = cv.p + ref_n * (depth * Float32(0.5))
                 var feat_id = (ref_face_id << 16) | (UInt32(cv.edge_in) << 8) | UInt32(cv.edge_out)
-                cands.append(ContactPoint(contact_pt, best_normal, depth, feat_id))
+                cands[n_cands] = ContactPoint(contact_pt, best_normal, depth, feat_id)
+                n_cands += 1
 
-        reduce_manifold_candidates(m, cands)
+        _reduce_manifold_candidates_stack(m, cands, n_cands)
 
         if m.count == 0:
             var sa_off = (
@@ -833,20 +924,20 @@ def collide_box_box(
             var c_pt = pos_a + sa_off - best_normal * (min_overlap * Float32(0.5))
             m.add_point(c_pt, best_normal, min_overlap, ref_face_id << 16)
     else:
-        var ha_arr = [half_a.x, half_a.y, half_a.z]
-        var hb_arr = [half_b.x, half_b.y, half_b.z]
+        var ha_arr: Array[Float32, 3] = [half_a.x, half_a.y, half_a.z]
+        var hb_arr: Array[Float32, 3] = [half_b.x, half_b.y, half_b.z]
         var pa_mid = pos_a
         for k in range(3):
             if k != best_edge_i:
-                var s = ha_arr[k] if u_list[k].dot(best_normal) >= 0.0 else -ha_arr[k]
-                pa_mid = pa_mid + u_list[k] * s
+                var s = ha_arr[k] if u_arr[k].dot(best_normal) >= 0.0 else -ha_arr[k]
+                pa_mid = pa_mid + u_arr[k] * s
         var pb_mid = pos_b
         for k in range(3):
             if k != best_edge_j:
-                var s = hb_arr[k] if v_list[k].dot(-best_normal) >= 0.0 else -hb_arr[k]
-                pb_mid = pb_mid + v_list[k] * s
-        var ea_dir = u_list[best_edge_i] * ha_arr[best_edge_i]
-        var eb_dir = v_list[best_edge_j] * hb_arr[best_edge_j]
+                var s = hb_arr[k] if v_arr[k].dot(-best_normal) >= 0.0 else -hb_arr[k]
+                pb_mid = pb_mid + v_arr[k] * s
+        var ea_dir = u_arr[best_edge_i] * ha_arr[best_edge_i]
+        var eb_dir = v_arr[best_edge_j] * hb_arr[best_edge_j]
         var cps = closest_points_segments(pa_mid - ea_dir, pa_mid + ea_dir, pb_mid - eb_dir, pb_mid + eb_dir)
         var edge_feat = (UInt32(13 + best_axis_idx - 6) << 16) | (UInt32(best_edge_i + 1) << 8) | UInt32(best_edge_j + 1)
         m.add_point((cps[0] + cps[1]) * Float32(0.5), best_normal, min_overlap, edge_feat)
@@ -2677,21 +2768,33 @@ def collide_support_support(
     return m^
 
 
+def collide_convex_convex_cached(
+    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
+    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs ConvexHull narrowphase persisting GJK hill-climbing hints."""
+    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
+        return ContactManifold(body_a, body_b)
+    var sa = SupportShape.hull(hull_a)
+    var sb = SupportShape.hull(hull_b)
+    var m = collide_support_support(sa, pos_a, rot_a, sb, pos_b, rot_b, hint_a, hint_b, body_a, body_b, speculative_dist)
+    _ = len(hull_a.vertices)
+    _ = len(hull_b.vertices)
+    return m^
+
+
 def collide_convex_convex(
     hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
     hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
     body_a: Int = 0, body_b: Int = 1,
 ) -> ContactManifold:
-    if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
-        return ContactManifold(body_a, body_b)
     var hint_a = 0
     var hint_b = 0
-    var sa = SupportShape.hull(hull_a)
-    var sb = SupportShape.hull(hull_b)
-    var m = collide_support_support(sa, pos_a, rot_a, sb, pos_b, rot_b, hint_a, hint_b, body_a, body_b)
-    _ = len(hull_a.vertices)
-    _ = len(hull_b.vertices)
-    return m^
+    return collide_convex_convex_cached(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, hint_a, hint_b, body_a, body_b)
 
 
 @fieldwise_init
@@ -2867,15 +2970,15 @@ def gjk_distance_support(
     return GjkDistanceResult(dist_final <= Float32(1.0e-5), dist_final, ca, cb, nrm_final)
 
 
-def gjk_distance_convex_convex(
+def gjk_distance_convex_convex_cached(
     hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
     hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+    mut hint_a: Int,
+    mut hint_b: Int,
 ) -> GjkDistanceResult:
-    """Zero-allocation GJK closest-point distance solver between two `ConvexHull`s."""
+    """Zero-allocation GJK closest-point distance solver persisting `hint_a`/`hint_b`."""
     if len(hull_a.vertices) == 0 or len(hull_b.vertices) == 0:
         return GjkDistanceResult(False, Float32(1.0e30), pos_a, pos_b, Vec3(1, 0, 0))
-    var hint_a = 0
-    var hint_b = 0
     var r = gjk_distance_support(
         SupportShape.hull(hull_a), pos_a, rot_a,
         SupportShape.hull(hull_b), pos_b, rot_b,
@@ -2886,18 +2989,28 @@ def gjk_distance_convex_convex(
     return r
 
 
-def collide_convex_sphere(
+def gjk_distance_convex_convex(
+    hull_a: ConvexHull, pos_a: Vec3, rot_a: Quat,
+    hull_b: ConvexHull, pos_b: Vec3, rot_b: Quat,
+) -> GjkDistanceResult:
+    """Zero-allocation GJK closest-point distance solver between two `ConvexHull`s."""
+    var hint_a = 0
+    var hint_b = 0
+    return gjk_distance_convex_convex_cached(hull_a, pos_a, rot_a, hull_b, pos_b, rot_b, hint_a, hint_b)
+
+
+def collide_convex_sphere_cached(
     hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
     center_s: Vec3, radius_s: Float32,
+    mut hint_a: Int,
     body_a: Int = 0, body_b: Int = 1,
     speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
-    """Zero-allocation ConvexHull vs Sphere narrowphase using stack `SupportShape.point()`."""
+    """Zero-allocation ConvexHull vs Sphere narrowphase persisting hull hill-climbing `hint_a`."""
     var m = ContactManifold(body_a, body_b)
     if len(hull.vertices) == 0 or radius_s <= Float32(0.0):
         return m^
     var pad = max(Float32(0.0), speculative_dist)
-    var hint_a = 0
     var hint_b = 0
     var gjk = gjk_distance_support(
         SupportShape.hull(hull), pos_h, rot_h,
@@ -2938,21 +3051,32 @@ def collide_convex_sphere(
     return m^
 
 
-def collide_convex_capsule(
+def collide_convex_sphere(
     hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
-    cap_a: Vec3, cap_b: Vec3, radius_c: Float32,
+    center_s: Vec3, radius_s: Float32,
     body_a: Int = 0, body_b: Int = 1,
     speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
-    """Zero-allocation ConvexHull vs Capsule narrowphase using stack `SupportShape.segment()`."""
+    """Zero-allocation ConvexHull vs Sphere narrowphase using stack `SupportShape.point()`."""
+    var hint_a = 0
+    return collide_convex_sphere_cached(hull, pos_h, rot_h, center_s, radius_s, hint_a, body_a, body_b, speculative_dist)
+
+
+def collide_convex_capsule_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    cap_a: Vec3, cap_b: Vec3, radius_c: Float32,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Capsule narrowphase persisting `hint_a`/`hint_b`."""
     var m = ContactManifold(body_a, body_b)
     if len(hull.vertices) == 0 or radius_c <= Float32(0.0):
         return m^
     var pad = max(Float32(0.0), speculative_dist)
     var mid = (cap_a + cap_b) * Float32(0.5)
     var seg = SupportShape.segment(cap_a - mid, cap_b - mid)
-    var hint_a = 0
-    var hint_b = 0
     var sh_hull = SupportShape.hull(hull)
     var gjk = gjk_distance_support(sh_hull, pos_h, rot_h, seg, mid, Quat(), hint_a, hint_b)
     if not gjk.overlapping:
@@ -2972,6 +3096,38 @@ def collide_convex_capsule(
     return m^
 
 
+def collide_convex_capsule(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    cap_a: Vec3, cap_b: Vec3, radius_c: Float32,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Capsule narrowphase using stack `SupportShape.segment()`."""
+    var hint_a = 0
+    var hint_b = 0
+    return collide_convex_capsule_cached(hull, pos_h, rot_h, cap_a, cap_b, radius_c, hint_a, hint_b, body_a, body_b, speculative_dist)
+
+
+def collide_convex_box_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    pos_b: Vec3, rot_b: Quat, half_b: Vec3,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs oriented Box narrowphase persisting `hint_a`/`hint_b`."""
+    if len(hull.vertices) == 0:
+        return ContactManifold(body_a, body_b)
+    var m = collide_support_support(
+        SupportShape.hull(hull), pos_h, rot_h,
+        SupportShape.box(half_b), pos_b, rot_b,
+        hint_a, hint_b, body_a, body_b, speculative_dist,
+    )
+    _ = len(hull.vertices)
+    return m^
+
+
 def collide_convex_box(
     hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
     pos_b: Vec3, rot_b: Quat, half_b: Vec3,
@@ -2980,13 +3136,25 @@ def collide_convex_box(
 ) -> ContactManifold:
     """Zero-allocation ConvexHull vs oriented Box narrowphase using stack `SupportShape.box()`
     with persistent 6-face box topology and optional speculative distance margin."""
-    if len(hull.vertices) == 0:
-        return ContactManifold(body_a, body_b)
     var hint_a = 0
     var hint_b = 0
+    return collide_convex_box_cached(hull, pos_h, rot_h, pos_b, rot_b, half_b, hint_a, hint_b, body_a, body_b, speculative_dist)
+
+
+def collide_convex_triangle_cached(
+    hull: ConvexHull, pos_h: Vec3, rot_h: Quat,
+    v0: Vec3, v1: Vec3, v2: Vec3,
+    mut hint_a: Int,
+    mut hint_b: Int,
+    body_a: Int = 0, body_b: Int = 1,
+    speculative_dist: Float32 = 0.0,
+) -> ContactManifold:
+    """Zero-allocation ConvexHull vs Triangle narrowphase persisting `hint_a`/`hint_b` across mesh loops."""
+    if len(hull.vertices) == 0:
+        return ContactManifold(body_a, body_b)
     var m = collide_support_support(
         SupportShape.hull(hull), pos_h, rot_h,
-        SupportShape.box(half_b), pos_b, rot_b,
+        SupportShape.triangle(v0, v1, v2), Vec3(), Quat(),
         hint_a, hint_b, body_a, body_b, speculative_dist,
     )
     _ = len(hull.vertices)
@@ -3000,14 +3168,6 @@ def collide_convex_triangle(
     speculative_dist: Float32 = 0.0,
 ) -> ContactManifold:
     """Zero-allocation ConvexHull vs world-space Triangle narrowphase using stack `SupportShape.triangle()`."""
-    if len(hull.vertices) == 0:
-        return ContactManifold(body_a, body_b)
     var hint_a = 0
     var hint_b = 0
-    var m = collide_support_support(
-        SupportShape.hull(hull), pos_h, rot_h,
-        SupportShape.triangle(v0, v1, v2), Vec3(), Quat(),
-        hint_a, hint_b, body_a, body_b, speculative_dist,
-    )
-    _ = len(hull.vertices)
-    return m^
+    return collide_convex_triangle_cached(hull, pos_h, rot_h, v0, v1, v2, hint_a, hint_b, body_a, body_b, speculative_dist)

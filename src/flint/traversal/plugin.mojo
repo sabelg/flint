@@ -399,11 +399,13 @@ def _sys_traversal_fixed(
                     st_opt.value()[unsafe_offset=0].maneuvers_started += 1
 
         if not ps.active:
+            ps.defer_override_clear = False
             kc.parkour_override = False
             return
 
         # Claim KCC mutual-exclusion override so PhysicsPlugin suspends normal move_and_slide
         kc.parkour_override = True
+        ps.defer_override_clear = False
         var was_wall_run = (
             ps.action == PARKOUR_WALL_RUN_LEFT or ps.action == PARKOUR_WALL_RUN_RIGHT
         )
@@ -438,7 +440,10 @@ def _sys_traversal_fixed(
             anim_opt.value()[unsafe_offset=0].enable_foot_plant = not ps.active
 
         if not ps.active:
-            kc.parkour_override = False
+            # Keep `kc.parkour_override = True` across `flint.physics.fixed_step` on the exit
+            # tick so KCC never double-steps `dt` after `ps.step_with_physics` already advanced
+            # `kc.controller` by `dt`. `_sys_traversal_post_fixed` clears it right after physics!
+            ps.defer_override_clear = True
             if st_opt:
                 if was_wall_run and sample.progress < Float32(0.99):
                     st_opt.value()[unsafe_offset=0].wall_runs_aborted += 1
@@ -446,6 +451,31 @@ def _sys_traversal_fixed(
                     st_opt.value()[unsafe_offset=0].maneuvers_completed += 1
 
     _ = world.for_each2[ParkourSolver, CharacterControllerComponent, _visit_traversal]()
+
+
+def _sys_traversal_post_fixed(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    _res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Clears deferred `CharacterControllerComponent.parkour_override` flags AFTER
+    `flint.physics.fixed_step` so maneuver exit frames never double-step KCC `dt`."""
+    ref world = world_ptr[unsafe_offset=0]
+
+    def _visit_clear(
+        _e: Entity,
+        ps_ptr: Pointer[ParkourSolver, MutAnyOrigin],
+        kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin],
+    ) capturing:
+        ref ps = ps_ptr[unsafe_offset=0]
+        ref kc = kc_ptr[unsafe_offset=0]
+        if (not ps.active) and ps.defer_override_clear:
+            kc.parkour_override = False
+            ps.defer_override_clear = False
+
+    _ = world.for_each2[ParkourSolver, CharacterControllerComponent, _visit_clear]()
 
 
 def _has_traversal_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
@@ -481,5 +511,15 @@ struct TraversalPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 _sys_traversal_fixed,
                 reads=b_ps.union(b_kc).union(b_lt).union(b_gt),
                 writes=b_ps.union(b_kc).union(b_lt).union(b_gt),
+                exclusive=True,
+            )
+        if not _has_traversal_system(app, STAGE_FIXED_UPDATE, "flint.traversal.post_fixed"):
+            _ = app.add_system_after_name(
+                STAGE_FIXED_UPDATE,
+                "flint.traversal.post_fixed",
+                "flint.physics.fixed_step",
+                _sys_traversal_post_fixed,
+                reads=b_ps.union(b_kc),
+                writes=b_ps.union(b_kc),
                 exclusive=True,
             )

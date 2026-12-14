@@ -47,6 +47,7 @@ from flint.ai.perception import (
     PerceptionSystem,
 )
 from flint.app.engine_app import AppConfig, EngineApp, FixedTime, Resources, STAGE_FIXED_UPDATE
+from flint.assets.meshlet import AAA_VERTEX_BYTES
 from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
@@ -54,15 +55,11 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import World
 from flint.ml.diff_physics import (
     DiffPhysParams,
-    FeatherstoneDiffState,
     GpuShacTrainer,
-    MultiBodyCollider,
-    MultiBodyDiffState,
-    check_multibody_adjoint_vs_finite_diff,
-    diff_featherstone_sdf_adjoint_checkpointed,
     fit_physics_from_trajectory_featherstone,
     fit_physics_from_trajectory_gpu,
     verify_fs_aba6_adjoint_fd,
+    verify_fs_aba6_param_adjoint_fd,
 )
 from flint.ml.flintgym import (
     BatchedArticulatedWorld,
@@ -132,10 +129,18 @@ from flint.physics.islands import CcdToiEvent, SolverIslandSlice
 from flint.physics.joints import JOINT_REVOLUTE, Joint, JointDef
 from flint.physics.narrowphase import (
     ConvexHull,
+    NarrowphaseScratch,
     SupportShape,
+    collide_box_box,
     collide_support_support,
     gjk_distance_convex_convex,
     gjk_distance_support,
+)
+from flint.procedural.sdf import SdfGraph
+from flint.procedural.sdf_gpu import (
+    GpuSdfVolume,
+    SDF_BRUSH_ADD,
+    SDF_GPU_VERT_FLOATS,
 )
 from flint.assets.json import parse_json
 from flint.physics.plugin import (
@@ -780,26 +785,23 @@ def test_pillar3_vehicle_aero_kcc_and_parkour() raises:
 # ===========================================================================
 
 def test_pillar4_diff_multibody_and_flintgym() raises:
-    # 1. Checkpointed reverse-mode multi-body adjoint (H = 48 > 32) vs central finite differences
-    var s0 = MultiBodyDiffState()
-    s0.py = Float32(0.86)
-    s0.vx = Float32(0.5)
-    s0.theta = Float32(0.08)
-    var cols = List[MultiBodyCollider]()
-    cols.append(MultiBodyCollider.ground_plane(Float32(0.0), Float32(1.0)))
-    cols.append(MultiBodyCollider.sphere(Float32(0.35), Float32(0.15), Float32(0.0), Float32(0.25), Float32(0.9)))
-    cols.append(MultiBodyCollider.box(Float32(-0.5), Float32(0.2), Float32(0.0), Float32(0.3), Float32(0.2), Float32(0.4), Float32(0.85)))
-    cols.append(MultiBodyCollider.heightfield(Float32(-0.05), Float32(0.06), Float32(1.2), Float32(1.0), Float32(0.9)))
-    var params = DiffPhysParams()
+    # 1. Canonical 6-DOF Featherstone ABA + multi-collider SDF analytic reverse-mode adjoint vs central FD
+    var cols = List[BatchedColliderSpec]()
+    cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(1.0)))
+    cols.append(BatchedColliderSpec.sphere(Float32(0.35), Float32(0.15), Float32(0.0), Float32(0.25), Float32(0.9)))
+    cols.append(BatchedColliderSpec.box(Float32(-0.5), Float32(0.2), Float32(0.0), Float32(0.3), Float32(0.2), Float32(0.4), Float32(0.85)))
+    cols.append(BatchedColliderSpec.heightfield(Float32(-0.05), Float32(0.06), Float32(1.2), Float32(1.0), Float32(0.9)))
+    var fs_w = GpuFeatherstoneBatchedWorld(num_envs=4, num_dofs=4, colliders=cols, dt=Float32(0.012), substeps=2, use_free_base=True)
+    fs_w.root_pos[1] = Float32(0.86)
+    fs_w.root_vel[0] = Float32(0.5)
+    var fd_act = List[Float32]()
+    fd_act.append(Float32(0.3)); fd_act.append(Float32(-0.2)); fd_act.append(Float32(0.15)); fd_act.append(Float32(-0.1))
+    var fd_chk = verify_fs_aba6_adjoint_fd(fs_w, fd_act)
+    assert_true(fd_chk[2] and fd_chk[0] < Float32(0.05) and fd_chk[1] > Float32(0.95))
 
-    var max_fd_err = check_multibody_adjoint_vs_finite_diff(s0, cols, params, horizon=48, checkpoint_stride=8, h=Float32(0.012))
-    assert_true(isfinite(max_fd_err) and max_fd_err < Float32(2.5e-2))
-
-    # 2. Checkpointed multi-body SHAC + learned value critic (H = 48, only 6 checkpoints)
-    var trainer = GpuShacTrainer(n_envs=16, horizon=16, dt=Float32(0.015), target_vx=Float32(1.2))
-    var shac_res = trainer.train_multibody_checkpointed(s0, cols, horizon=48, checkpoint_stride=8, steps=25)
-    assert_equal(shac_res.checkpoints_per_rollout, 6)
-    assert_true(shac_res.final_loss < shac_res.initial_loss)
+    # 2. Multi-substep SysID parameter adjoint vs central FD
+    var param_chk = verify_fs_aba6_param_adjoint_fd(fs_w, fd_act)
+    assert_true(param_chk[2] and param_chk[1] > Float32(0.95))
 
     # 3. GpuBatchedPhysicsWorld with multi-collider scene & distinct hierarchical per-limb FK
     var gbw = GpuBatchedPhysicsWorld(num_envs=8, dt=Float32(1.0 / 60.0), substeps=2)
@@ -1376,16 +1378,16 @@ def test_round3_v7_physics_nav_ai_rl_cutover() raises:
     p_pool.stop()
     assert_true(perc.perceivers[p_idx].knows(UInt64(100)))
 
-    # 7. Active ShacValueCritic.predict_and_grad_obs gradient bootstrapping in GpuShacTrainer
-    var s0 = MultiBodyDiffState()
-    s0.py = Float32(0.86)
-    s0.vx = Float32(0.5)
-    var cols = List[MultiBodyCollider]()
-    cols.append(MultiBodyCollider.ground_plane(Float32(0.0), Float32(1.0)))
-    var shac_tr = GpuShacTrainer(n_envs=16, horizon=16, dt=Float32(0.015), target_vx=Float32(1.2))
-    var shac_r3 = shac_tr.train_multibody_checkpointed(s0, cols, horizon=40, checkpoint_stride=8, steps=12, critic_weight=Float32(0.15))
-    assert_true(shac_r3.critic_bootstrapped_steps >= 10, "ShacValueCritic must actively bootstrap terminal gradients")
-    assert_true(isfinite(shac_r3.terminal_critic_grad_norm) and shac_r3.terminal_critic_grad_norm > Float32(0.0))
+    # 7. Canonical GPU Featherstone SHAC with learned GPU `d_critic` terminal bootstrapping
+    var cols_fs7 = List[BatchedColliderSpec]()
+    cols_fs7.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(1.0)))
+    var fs7_w = GpuFeatherstoneBatchedWorld(num_envs=8, num_dofs=3, colliders=cols_fs7, dt=Float32(0.015), substeps=2, use_free_base=True)
+    var fs7_ctx = try_create_max_context()
+    if fs7_ctx:
+        var shac_tr = GpuShacTrainer(n_envs=8, horizon=8, dt=Float32(0.015), target_vx=Float32(1.2))
+        var shac_r3 = shac_tr.train_featherstone_gpu(fs7_ctx.value(), fs7_w, steps=8, lr=Float32(0.04), checkpoint_stride=4, critic_weight=Float32(0.15))
+        assert_true(isfinite(shac_r3.initial_loss) and isfinite(shac_r3.final_loss))
+        assert_true(shac_r3.final_loss < shac_r3.initial_loss)
 
     # 8. verify_multi_agent_env + JobPool VecMultiAgentEnv + continuous/hybrid ActionSpec PPO + AEC/seat-randomized SelfPlay
     var duel_v = ZeroSumDuelEnv()
@@ -1579,20 +1581,13 @@ def test_v9_cutover_physics_artic_kcc_vehicle_rl() raises:
         var m_gfs = tr_gfs.train_iteration_gpu(gfs, epochs=1)
         assert_true(isfinite(m_gfs.policy_loss) and m_gfs.total_env_steps == 32)
 
-    # Full SDF contact gradients in checkpointed Featherstone adjoint
-    var fds = FeatherstoneDiffState(4)
-    var actions_adj = List[Float32](length=6 * 4, fill=Float32(0.2))
-    var target_q_adj = List[Float32](length=4, fill=Float32(0.35))
+    # Full 3D SDF contact gradients in canonical 6-DOF Featherstone ABA adjoint
     var sdf_cols = List[BatchedColliderSpec]()
     sdf_cols.append(BatchedColliderSpec.box(Float32(0.0), Float32(0.85), Float32(0.0), Float32(1.0), Float32(0.2), Float32(1.0)))
-    var adj_res = diff_featherstone_sdf_adjoint_checkpointed(
-        fds, actions_adj, target_q_adj, sdf_cols, horizon=6, checkpoint_stride=3, dt=Float32(1.0 / 60.0)
-    )
-    assert_true(isfinite(adj_res.total_loss) and len(adj_res.grad_actions) == 24)
-    var grad_norm: Float32 = 0.0
-    for gi in range(len(adj_res.grad_actions)):
-        grad_norm += abs(adj_res.grad_actions[gi])
-    assert_true(grad_norm > Float32(0.0))
+    var fs_sdf = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=4, colliders=sdf_cols, dt=Float32(1.0 / 60.0), substeps=2, use_free_base=True)
+    var actions_adj = List[Float32](length=4, fill=Float32(0.2))
+    var sdf_fd = verify_fs_aba6_adjoint_fd(fs_sdf, actions_adj)
+    assert_true(sdf_fd[2] and isfinite(sdf_fd[0]) and sdf_fd[1] > Float32(0.90))
     print("[PASS] v9 Cutover: SupportShape/Island-TOI-CCD, ArticBox/Cap+MJCF/G1+Camber/Bristle, 3D GPU Featherstone+PPO+SDF-Adjoint")
 
 
@@ -2572,6 +2567,263 @@ def test_v14c_cutover_traversal_substep_artic_gpu_sysid() raises:
     print("[PASS] v14-C Cutover: Traversal Schedule/Anchor (#041), Live Substep+LockFree Islands (#037), Featherstone Drive/MJCF SelfCol (#040) & GPU Analytic SysID (#045)")
 
 
+def test_v15c_cutover_traversal_mjcf_zeroalloc_ccd_sysid_sdf() raises:
+    # 1. #041: TraversalPlugin maneuver-exit single-dt fix (defer clearing kc.parkour_override past flint.physics.fixed_step)
+    var app15 = EngineApp(AppConfig(worker_threads=0))
+    app15.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    PhysicsPlugin().build(app15)
+    TraversalPlugin().build(app15)
+    # Static floor under the character
+    var floor_e = app15.world.spawn()
+    _ = app15.world.insert[LocalTransform](floor_e, LocalTransform(Vec3(0.0, -0.5, 0.0)))
+    _ = app15.world.insert[RigidBodyComponent](floor_e, RigidBodyComponent.static_body())
+    _ = app15.world.insert[ColliderComponent](floor_e, ColliderComponent.box(Vec3(20.0, 0.5, 20.0)))
+    # Character mid-vault about to exit on the very next 1/60s fixed tick
+    var char_e = app15.world.spawn()
+    var kc_init = CharacterControllerComponent(Vec3(0.0, 1.0, 0.0))
+    kc_init.desired_vel = Vec3(12.0, 0.0, 0.0)
+    kc_init.parkour_override = True
+    var ps_init = ParkourSolver()
+    ps_init.active = True
+    ps_init.action = PARKOUR_VAULT
+    ps_init.duration_sec = Float32(0.05)
+    ps_init.elapsed_sec = Float32(0.04)
+    ps_init.start_pos = Vec3(0.0, 1.0, 0.0)
+    ps_init.apex_pos = Vec3(0.5, 1.35, 0.0)
+    ps_init.end_pos = Vec3(1.0, 1.0, 0.0)
+    _ = app15.world.insert[LocalTransform](char_e, LocalTransform(Vec3(0.0, 1.0, 0.0)))
+    _ = app15.world.insert[CharacterControllerComponent](char_e, kc_init^)
+    _ = app15.world.insert[ParkourSolver](char_e, ps_init^)
+
+    # Tick 1 (maneuver-exit frame): Parkour finishes at end_pos=(1.0, 1.0, 0.0); KCC MUST NOT double-step dt!
+    app15.step_one_frame(Float32(1.0 / 60.0))
+    var kc_p = app15.world.get_ptr[CharacterControllerComponent](char_e).value()
+    var ps_p = app15.world.get_ptr[ParkourSolver](char_e).value()
+    assert_true(not ps_p[].active, "#041: parkour maneuver must exit on tick 1")
+    assert_true(not ps_p[].defer_override_clear, "#041: post_fixed must clear defer_override_clear")
+    assert_true(not kc_p[].parkour_override, "#041: post_fixed must clear parkour_override after physics step")
+    assert_true(
+        abs(kc_p[].controller.pos.x - Float32(1.0)) < Float32(0.02),
+        "#041: KCC must NOT double-step dt on maneuver-exit frame",
+    )
+    # Tick 2: Normal KCC stepping resumes cleanly in +X
+    var x_after_exit = kc_p[].controller.pos.x
+    app15.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(
+        kc_p[].controller.pos.x > x_after_exit + Float32(0.10),
+        "#041: KCC must resume normal stepping on the tick following maneuver exit",
+    )
+    app15.shutdown()
+
+    # 2. #040: MJCF PD drive_torque, <exclude>/<pair> transfer in to_featherstone, & substep-hook Featherstone stepping
+    var mjcf_xml = """<mujoco model="v15c_arm">
+  <worldbody>
+    <body name="base" pos="0 1.2 0">
+      <geom name="base_g" type="sphere" size="0.18"/>
+      <body name="arm" pos="0 0 0">
+        <joint name="shoulder" type="hinge" axis="0 0 1" damping="1.5"/>
+        <inertial pos="0.35 0 0" mass="2.0" diaginertia="0.12 0.12 0.12"/>
+        <geom name="arm_g" type="capsule" fromto="0 0 0 0.7 0 0" size="0.08"/>
+        <body name="forearm" pos="0.7 0 0">
+          <joint name="elbow" type="hinge" axis="0 0 1" damping="1.0"/>
+          <inertial pos="0.3 0 0" mass="1.5" diaginertia="0.08 0.08 0.08"/>
+          <geom name="tip_g" type="sphere" pos="0.6 0 0" size="0.14"/>
+        </body>
+      </body>
+    </body>
+  </worldbody>
+  <contact>
+    <exclude body1="arm" body2="forearm"/>
+    <pair geom1="base_g" geom2="tip_g" friction="0.42"/>
+  </contact>
+  <actuator>
+    <motor name="m_shoulder" joint="shoulder" gear="40"/>
+    <motor name="m_elbow" joint="elbow" gear="30"/>
+  </actuator>
+</mujoco>"""
+    var mj_model = MjcfModel.parse(mjcf_xml)
+    var fs_arm = mj_model.to_featherstone()
+    assert_true(len(fs_arm.exclude_link_a) >= 1, "#040: <exclude> must transfer in MjcfModel.to_featherstone")
+    assert_true(len(fs_arm.pair_collider_a) >= 1, "#040: <pair> must transfer in MjcfModel.to_featherstone")
+    assert_true(abs(fs_arm.pair_friction[0] - 0.42) < 1.0e-5, "#040: <pair friction> must transfer")
+    var c_base = fs_arm.find_collider_index("base_g")
+    var c_arm = fs_arm.find_collider_index("arm_g")
+    var c_tip = fs_arm.find_collider_index("tip_g")
+    assert_true(c_base >= 0 and c_arm >= 0 and c_tip >= 0)
+    assert_true(not fs_arm.allows_self_collision_pair(c_arm, c_tip), "#040: excluded arm/forearm pair must be filtered")
+    assert_true(fs_arm.allows_self_collision_pair(c_base, c_tip), "#040: explicit <pair> must be enabled")
+    assert_true(abs(fs_arm.pair_friction_override(c_base, c_tip) - 0.42) < 1.0e-5)
+
+    # Step MjcfArticulation inside PhysicsWorld's STAGE_SUBSTEP_HOOK against a live dynamic rigid body
+    var pw_mj = PhysicsWorld(gravity=Float32(9.81))
+    pw_mj.settings.substeps = 4
+    var mj_art = MjcfArticulation.build_featherstone(pw_mj, mj_model, ground=False)
+    # Enable PD position drive on shoulder (link 1) so drive_torque() surfaces recorded PD torque
+    var aidx_fs = mj_art.featherstone_slot
+    pw_mj.articulations[aidx_fs].set_pd_drive(1, 80.0, 6.0, 0.85, 0.0, 120.0)
+    # Place a dynamic rigid sphere overlapping the tip collider to verify live substep coupling
+    var dyn_s = pw_mj.add_sphere(Vec3(1.3, 1.2, 0.0), Float32(0.18), Float32(1.0))
+    pw_mj.rebuild_broadphase()
+    var inv_before = pw_mj._artic_substep_invocations
+    pw_mj.step(Float32(1.0 / 60.0))
+    var inv_delta = pw_mj._artic_substep_invocations - inv_before
+    assert_equal(inv_delta, 4)
+    mj_art.sync_drive_torques(pw_mj, Float32(1.0 / 60.0))
+    var drv_tau_link = mj_art.drive_torque(1)
+    var drv_tau_act = mj_art.drive_torque(pw_mj, 0, Float32(1.0 / 60.0))
+    assert_true(isfinite(drv_tau_link) and abs(drv_tau_link) > 1.0, "#040: MjcfArticulation.drive_torque(link_idx) must surface recorded PD torque")
+    assert_true(isfinite(drv_tau_act) and abs(drv_tau_act) > Float32(1.0), "#040: MjcfArticulation.drive_torque(world, act, h) must match recorded PD torque")
+    assert_true(pw_mj.bodies[dyn_s].linear_vel.length() > Float32(0.05), "#040: substep-coupled articulation must impart live impulse to colliding dynamic body")
+
+    # 3. #038 & #039: Zero-alloc collide_box_box + cross-frame GJK hint persistence + symmetric bilateral CCD
+    var scratch_np = NarrowphaseScratch()
+    assert_equal(scratch_np.hint_a, 0)
+    var m_bb = collide_box_box(
+        Vec3(0.0, 0.48, 0.0), Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.35)), Vec3(0.5, 0.5, 0.5),
+        Vec3(0.0, -0.5, 0.0), Quat(), Vec3(2.0, 0.5, 2.0),
+        0, 1,
+    )
+    assert_true(m_bb.has_collision and m_bb.count >= 4, "#038: zero-alloc stack collide_box_box must emit full face manifold")
+
+    # Cross-frame GJK hill-climbing hint persistence across PhysicsWorld ticks
+    var pw_gjk = PhysicsWorld(gravity=Float32(9.81))
+    var pts_h = List[Vec3]()
+    for sx in [-1, 1]:
+        for sy in [-1, 1]:
+            for sz in [-1, 1]:
+                pts_h.append(Vec3(Float32(sx) * Float32(0.45), Float32(sy) * Float32(0.45), Float32(sz) * Float32(0.45)))
+    pts_h.append(Vec3(Float32(0.0), Float32(0.62), Float32(0.0)))
+    pts_h.append(Vec3(Float32(0.0), Float32(-0.62), Float32(0.0)))
+    var h_a = ConvexHull(pts_h)
+    var h_b = ConvexHull(pts_h)
+    _ = pw_gjk.add_convex_hull(Vec3(0.0, 0.0, 0.0), h_a, Float32(0.0))
+    var d_h = pw_gjk.add_convex_hull(Vec3(0.15, 1.12, 0.08), h_b, Float32(1.0))
+    pw_gjk.bodies[d_h].rot = Quat.from_axis_angle(Vec3(0.3, 0.8, 0.2).normalized(), Float32(0.6))
+    pw_gjk.rebuild_broadphase()
+    for _ in range(3):
+        pw_gjk.step(Float32(1.0 / 60.0))
+    assert_true(pw_gjk.gjk_hint_count() > 0, "#038: PhysicsWorld must persist cross-frame GJK hints")
+
+    # #039: Symmetric bilateral CCD dynamic-partner `1 - best_toi` bounce continuation (prevents partner tunneling thin backstop wall!)
+    var pw_sym = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_sym.add_box(Vec3(1.2, 0.0, 0.0), Vec3(0.04, 2.0, 2.0), Float32(0.0))  # thin backstop wall
+    var partner_b = pw_sym.add_box(Vec3(0.25, 0.0, 0.0), Vec3(0.12, 0.12, 0.12), Float32(0.5))
+    pw_sym.bodies[partner_b].restitution = Float32(0.9)
+    pw_sym.bodies[partner_b].linear_damping = Float32(0.0)
+    var striker_a = pw_sym.add_box(Vec3(-0.3, 0.0, 0.0), Vec3(0.12, 0.12, 0.12), Float32(5.0))
+    pw_sym.bodies[striker_a].enable_ccd = True
+    pw_sym.bodies[striker_a].restitution = Float32(0.9)
+    pw_sym.bodies[striker_a].linear_damping = Float32(0.0)
+    pw_sym.set_velocity(striker_a, Vec3(180.0, 0.0, 0.0), Vec3())
+    pw_sym.rebuild_broadphase()
+    pw_sym.step(Float32(1.0 / 60.0))
+    assert_true(
+        pw_sym.bodies[partner_b].pos.x < Float32(1.2),
+        "#039: symmetric dynamic-partner 1-best_toi continuation must stop struck partner from tunneling thin backstop wall",
+    )
+
+    # #039: Symmetric angular CCD against dynamic partner + thin wall
+    var pw_ang_dyn = PhysicsWorld(gravity=Float32(0.0))
+    _ = pw_ang_dyn.add_box(Vec3(1.8, 0.85, 0.0), Vec3(0.04, 2.0, 2.0), Float32(0.0))
+    var target_dyn = pw_ang_dyn.add_box(Vec3(0.85, 0.85, 0.0), Vec3(0.1, 0.1, 0.15), Float32(0.5))
+    pw_ang_dyn.bodies[target_dyn].restitution = Float32(0.8)
+    var spin_bar = pw_ang_dyn.add_box(Vec3(0.0, 0.0, 0.0), Vec3(0.1, 1.5, 0.1), Float32(4.0))
+    pw_ang_dyn.bodies[spin_bar].enable_ccd = True
+    pw_ang_dyn.bodies[spin_bar].restitution = Float32(0.8)
+    pw_ang_dyn.set_velocity(spin_bar, Vec3(), Vec3(0.0, 0.0, -90.0))
+    pw_ang_dyn.rebuild_broadphase()
+    pw_ang_dyn.step(Float32(1.0 / 60.0))
+    assert_true(pw_ang_dyn.bodies[target_dyn].linear_vel.length() > Float32(1.0), "#039: spinning CCD bar must impart impulse to dynamic partner")
+    assert_true(pw_ang_dyn.bodies[target_dyn].pos.x < Float32(1.8), "#039: angular CCD dynamic partner must not tunnel backstop wall")
+
+    # 4. #045: Multi-substep GPU adjoint & SysID central FD parity (`world.substeps == 2 & 4`)
+    var sub4_cols = List[BatchedColliderSpec]()
+    sub4_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.65)))
+    var act4 = List[Float32]()
+    act4.append(Float32(0.35)); act4.append(Float32(-0.25)); act4.append(Float32(0.2))
+    var w_sub2 = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=sub4_cols, dt=Float32(0.02), substeps=2, use_free_base=True)
+    w_sub2.root_pos[1] = Float32(0.70)
+    w_sub2.root_vel[0] = Float32(0.9)
+    var fd_state2 = verify_fs_aba6_adjoint_fd(w_sub2, act4)
+    assert_true(fd_state2[2] and fd_state2[0] < Float32(0.02) and fd_state2[1] > Float32(0.99), "#045: substeps=2 state/action adjoint must match central FD")
+    var fd_param2 = verify_fs_aba6_param_adjoint_fd(w_sub2, act4)
+    assert_true(fd_param2[2] and fd_param2[0] < Float32(0.08) and fd_param2[1] > Float32(0.99), "#045: substeps=2 4-param SysID adjoint must match central FD")
+
+    var w_sub4 = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=sub4_cols, dt=Float32(0.02), substeps=4, use_free_base=True)
+    w_sub4.root_pos[1] = Float32(0.70)
+    w_sub4.root_vel[0] = Float32(0.9)
+    var fd_state4 = verify_fs_aba6_adjoint_fd(w_sub4, act4)
+    assert_true(fd_state4[2] and fd_state4[0] < Float32(0.02) and fd_state4[1] > Float32(0.99), "#045: substeps=4 state/action adjoint must match central FD")
+    var fd_param4 = verify_fs_aba6_param_adjoint_fd(w_sub4, act4)
+    assert_true(fd_param4[2] and fd_param4[0] < Float32(0.08) and fd_param4[1] > Float32(0.99), "#045: substeps=4 4-param SysID adjoint must match central FD")
+
+    var gpu_ctx = try_create_max_context()
+    if gpu_ctx:
+        # Multi-substep GPU SysID convergence with `world.substeps == 4`
+        var gt4_cols = List[BatchedColliderSpec]()
+        gt4_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.45)))
+        var gt4 = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=gt4_cols, dt=Float32(0.02), substeps=4, use_free_base=True)
+        gt4.root_pos[1] = Float32(0.22)
+        gt4.root_vel[0] = Float32(0.9)
+        for li in range(gt4.num_links):
+            gt4.link_mass[li] *= Float32(1.3)
+        for ji in range(gt4.num_dofs):
+            gt4.joint_kp[ji] = Float32(72.0)
+            gt4.joint_kd[ji] = Float32(6.0)
+        var obs4 = List[Float32]()
+        var act4_traj = List[Float32]()
+        for t in range(10):
+            var a0 = Float32(0.35) * Float32(t + 1) / Float32(10.0)
+            var a1 = Float32(-0.28) * Float32(t + 1) / Float32(10.0)
+            var a2 = Float32(0.22) * Float32(t + 1) / Float32(10.0)
+            act4_traj.append(a0); act4_traj.append(a1); act4_traj.append(a2)
+            gt4.step_cpu([a0, a1, a2])
+            obs4.append(gt4.root_pos[0]); obs4.append(gt4.root_pos[1]); obs4.append(gt4.root_pos[2])
+            obs4.append(gt4.root_vel[0]); obs4.append(gt4.root_vel[1]); obs4.append(gt4.root_vel[2])
+            obs4.append(gt4.q[0]); obs4.append(gt4.q[1]); obs4.append(gt4.q[2])
+        var fit4_cols = List[BatchedColliderSpec]()
+        fit4_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+        var fit4 = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=fit4_cols, dt=Float32(0.02), substeps=4, use_free_base=True)
+        fit4.root_pos[1] = Float32(0.22)
+        fit4.root_vel[0] = Float32(0.9)
+        var sys4_res = fit_physics_from_trajectory_gpu(
+            gpu_ctx.value(), fit4, obs4, act4_traj, h=Float32(0.02), num_starts=8, steps=45, lr=Float32(0.12),
+        )
+        assert_true(isfinite(sys4_res.initial_loss) and isfinite(sys4_res.final_loss))
+        assert_true(sys4_res.final_loss < sys4_res.initial_loss * Float32(0.25), "#045: multi-substep GPU SysID must converge on substeps=4 trajectory")
+
+    # 5. #075: Zero-Drop Growable `GpuSdfVolume` (reusable d_dirty/d_dc_ids + 48B AAA_VERTEX_BYTES staging descriptors)
+    assert_equal(SDF_GPU_VERT_FLOATS, 12)
+    assert_equal(SDF_GPU_VERT_FLOATS * 4, AAA_VERTEX_BYTES)
+    if gpu_ctx:
+        var sg = SdfGraph()
+        var root_s = sg.sphere(Float32(0.45))
+        var vol = GpuSdfVolume(gpu_ctx.value(), sg, root_s, Vec3(-0.7, -0.7, -0.7), Vec3(0.7, 0.7, 0.7), Float32(0.12))
+        var allocs_init = vol.dirty_buf_allocs
+        assert_equal(allocs_init, 1)
+        var d0 = vol.extract_surface_zero_readback(None, None, None, True)
+        assert_equal(d0.vertex_stride_bytes, AAA_VERTEX_BYTES)
+        assert_equal(d0.vertex_buffer_bytes, d0.max_vertex_slots * AAA_VERTEX_BYTES)
+        assert_equal(d0.required_vertex_floats, d0.max_vertex_slots * SDF_GPU_VERT_FLOATS)
+        assert_true(d0.zero_readback_ready and d0.triangle_count > 0)
+        # Multiple in-bounds strokes must reuse pre-allocated d_dirty / d_dc_ids with ZERO reallocations
+        for k in range(4):
+            _ = vol.apply_brush_stroke(Vec3(Float32(0.05) * Float32(k), 0.1, 0.0), Float32(0.18), Float32(0.35), SDF_BRUSH_ADD)
+            var dk = vol.extract_surface_zero_readback(None, None, None, False)
+            assert_equal(dk.vertex_stride_bytes, AAA_VERTEX_BYTES)
+            assert_true(dk.zero_readback_ready)
+        assert_equal(vol.dirty_buf_allocs, allocs_init)
+        # Large out-of-bounds additive sculpt forces dynamic brick growth without dropping triangles
+        var bricks_before = vol.brick_count
+        _ = vol.apply_brush_stroke(Vec3(2.8, 0.0, 0.0), Float32(1.2), Float32(0.5), SDF_BRUSH_ADD)
+        var d_big = vol.extract_surface_zero_readback(None, None, None, True)
+        assert_true(vol.brick_count > bricks_before, "#075: large additive sculpt must dynamically allocate bricks")
+        assert_equal(d_big.vertex_stride_bytes, AAA_VERTEX_BYTES)
+        assert_true(d_big.triangle_count > d0.triangle_count and d_big.zero_readback_ready)
+
+    print("[PASS] v15-C Cutover: Traversal Exit (#041), MJCF Substep/Drive/Exclude (#040), ZeroAlloc NP+SymCCD (#038/#039), MultiSubstep GPU SysID (#045) & ZeroDrop 48B SDF (#075)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -2591,4 +2843,5 @@ def main() raises:
     test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo()
     test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach()
     test_v14c_cutover_traversal_substep_artic_gpu_sysid()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (18/18)")
+    test_v15c_cutover_traversal_mjcf_zeroalloc_ccd_sysid_sdf()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (19/19)")
