@@ -491,7 +491,7 @@ from flint.platform.os import (
     remove_file,
     write_bytes,
 )
-from flint.app.engine_app import AppConfig, EngineApp
+from flint.app.engine_app import AppConfig, EngineApp, EnginePlugin
 from flint.assets.cooker_v2 import cook_workspace
 from flint.assets.server import AssetServer
 from flint.audio.plugin import AudioEmitterComponent, AudioListenerComponent, AudioPlugin
@@ -5701,6 +5701,27 @@ def test_v8_cross_os_kms_mobile_hidraw_input_and_speech() raises:
     assert_false(sq.is_speaking())
 
 
+@fieldwise_init
+struct _V15KitDummyPlugin(EnginePlugin, Copyable, Movable):
+    var tag: String
+
+    def name(self) -> String:
+        return self.tag
+
+    def build(self, mut app: EngineApp):
+        _ = app
+
+
+def _register_v15_test_kits(mut app: EngineApp) -> Int:
+    from flint.app.game_runtime import register_kit_plugin
+    var c = 0
+    if register_kit_plugin(app, "kit-weather", "kit_weather.WeatherPlugin", _V15KitDummyPlugin("kit_weather.WeatherPlugin")):
+        c += 1
+    if register_kit_plugin(app, "kit-weather", "kit_weather.WindPlugin", _V15KitDummyPlugin("kit_weather.WindPlugin")):
+        c += 1
+    return c
+
+
 def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
     """Verifies v9 cross-OS OS/AAudio/AVAudioSession/AudioServer lifecycle pause, iOS ABI structs,
     WindowStateResource cursor/IME/facade, CocoaWindow wait_events/wait_for_frame, XKB xkb_types
@@ -5854,42 +5875,27 @@ def test_v9_cross_os_audio_ios_xkb_window_facade_and_kit_plugins() raises:
     km.set_modifiers(0, 0, XKB_MOD_MOD2, 0)
     assert_equal(km.translate_key_to_codepoint(71), 0)
 
-    # 7. register_installed_kit_plugins wired inside add_game_plugins()
-    var kit_proj = "/tmp/flint_v9_kit_proj"
-    assert_true(make_dirs(kit_proj + "/.flint/packages"))
-    var reg_src = String(
-        'def installed_flint_kit_names() -> List[String]:\n'
-        '    var out = List[String]()\n'
-        '    out.append(String("kit-weather"))\n'
-        '    return out^\n'
-        'def installed_flint_kit_plugin_names() -> List[String]:\n'
-        '    var out = List[String]()\n'
-        '    out.append(String("kit_weather.WeatherPlugin"))\n'
-        '    out.append(String("kit_weather.WindPlugin"))\n'
-        '    return out^\n'
-    )
-    var reg_bytes = List[UInt8]()
-    for b in reg_src.as_bytes():
-        reg_bytes.append(b)
-    assert_true(write_synced(kit_proj + "/.flint/packages/flint_kits_registry.mojo", reg_bytes, sync=False))
+    # 7. Compile-time register_installed_kit_plugins wired inside add_game_plugins_with_kits() (#036)
+    from flint.app.game_runtime import add_game_plugins_with_kits
+
     var gcfg = GameRuntimeConfig(
-        title="v9-kit-test",
+        title="v15-kit-test",
         width=64,
         height=64,
         headless=True,
         render_tier=RENDER_TIER_0_HEADLESS_SIMD,
-        project_root=kit_proj,
     )
-    var gapp = EngineApp(AppConfig(title="v9-kit-test", headless=True))
-    add_game_plugins(gapp, gcfg)
+    var gapp = EngineApp(AppConfig(title="v15-kit-test", headless=True))
+    var n_kits = add_game_plugins_with_kits[_register_v15_test_kits](gapp, gcfg)
+    assert_equal(n_kits, 2)
     var kopt = gapp.resources.get_ptr[InstalledKitPluginsResource]()
     assert_true(Bool(kopt))
     assert_true(kopt.value()[unsafe_offset=0].registry_loaded)
+    assert_true(kopt.value()[unsafe_offset=0].compile_time_registered)
     assert_equal(len(kopt.value()[unsafe_offset=0].kit_names), 1)
     assert_equal(len(kopt.value()[unsafe_offset=0].plugin_names), 2)
     assert_true(kopt.value()[unsafe_offset=0].has_plugin("kit_weather.WeatherPlugin"))
     assert_true(kopt.value()[unsafe_offset=0].has_plugin("kit_weather.WindPlugin"))
-    _ = remove_file(kit_proj + "/.flint/packages/flint_kits_registry.mojo")
     gapp.shutdown()
 
 
@@ -6099,7 +6105,7 @@ def test_v10_kms_x11_os_wasapi_hidraw_speech_cvars_cutover() raises:
         env_kb.append(b)
     env_kb.append(UInt8(0))
     var env_vb = List[UInt8]()
-    for b in String("r.lod_bias=1.5,r.anisotropy=4,input.mouse_sensitivity=2.25,input.invert_y=1,ui.subtitles=0,ui.caption_size=27,ui.language=ja").as_bytes():
+    for b in String("r.lod_bias=1.5,r.anisotropy=4,input.mouse_sensitivity=2.25,input.invert_y=1,ui.subtitles=0,ui.caption_size=27,ui.text_scale=1.5,ui.language=ja").as_bytes():
         env_vb.append(b)
     env_vb.append(UInt8(0))
     _ = external_call["setenv", Int32](env_kb.unsafe_ptr(), env_vb.unsafe_ptr(), Int32(1))

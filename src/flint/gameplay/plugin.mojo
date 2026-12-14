@@ -28,10 +28,13 @@ from flint.core.math import Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import Entity, ParallelCommands, World, comp_hash64
 from flint.gameplay.combat import (
+    MAX_DAMAGE_EVENTS,
     CombatStateComponent,
     DamageEvent,
     HitboxComponent,
     HurtboxComponent,
+    append_capped_damage_event,
+    drain_damage_events,
     evaluate_combat_hit,
     step_combat_tick,
 )
@@ -130,6 +133,10 @@ struct GameplayEventBus(Resource, Movable):
         self.total_quests_completed = 0
         self.total_dialogue_steps = 0
         self.fixed_ticks_stepped = 0
+
+    def drain_damage_events(mut self) -> List[DamageEvent]:
+        """Drains and returns all buffered `DamageEvent`s since the previous tick (`#095`)."""
+        return drain_damage_events(self.damage_events)
 
 
 def _world_point_for_entity(world: World, e: Entity, local_offset: Vec3) -> Vec3:
@@ -247,6 +254,8 @@ def _sys_gameplay_fixed(
         dt = fix_opt.value()[unsafe_offset=0].dt
 
     var bus_opt = resources.get_ptr_mut[GameplayEventBus]()
+    if bus_opt:
+        _ = drain_damage_events(bus_opt.value()[unsafe_offset=0].damage_events)
     var audio_opt = resources.get_ptr[AudioServer]()
     var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
 
@@ -344,7 +353,7 @@ def _sys_gameplay_fixed(
                         )
                     if bus_opt:
                         ref bus = bus_opt.value()[unsafe_offset=0]
-                        bus.damage_events.append(ev)
+                        _ = append_capped_damage_event(bus.damage_events, ev, MAX_DAMAGE_EVENTS)
                         bus.total_hits_resolved += 1
                         if ev.caused_stagger:
                             bus.total_staggers += 1

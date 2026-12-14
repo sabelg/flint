@@ -679,8 +679,9 @@ def test_v14f_flat_rollback_arena_sparse_sets_and_driver() raises:
     var app = EngineApp(AppConfig(title="V14FRollback", headless=True, worker_threads=0))
     app.add_plugin(NetPlugin())
     app.insert_resource[_V14fResimProbe](_V14fResimProbe())
-    # Late-mount system AFTER NetPlugin() WITHOUT calling register_resim_system or sync_fixed_systems_from!
+    # Late-mount system AFTER NetPlugin(), then snapshot flat value/handle steps (#092)!
     _ = app.add_system(STAGE_FIXED_UPDATE, "test.v14f.late_resim", _v14f_late_mounted_resim_sys, exclusive=True)
+    app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0].sync_fixed_systems_from(app)
 
     for _ in range(4):
         app.step_one_frame(Float32(1.0 / 60.0))
