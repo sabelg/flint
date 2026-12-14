@@ -304,10 +304,21 @@ comptime AW_MAXD: Int = 512
 comptime AW_PER: Int = AW_MAXD // AW_THREADS
 
 
-def _attn_wide_kernel(q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32, MutAnyOrigin],
-                      v: Pointer[Float32, MutAnyOrigin], o: Pointer[Float32, MutAnyOrigin],
-                      L: Int32, S: Int32, H: Int32, D: Int32, scale: Float32, row_blocks: Int32):
-    """softmax(scale q k^T) v for head dims up to 512."""
+def _attn_wide_kernel[
+    T: DType = DType.float32
+](
+    q: Pointer[Scalar[T], MutAnyOrigin],
+    k: Pointer[Scalar[T], MutAnyOrigin],
+    v: Pointer[Scalar[T], MutAnyOrigin],
+    o: Pointer[Scalar[T], MutAnyOrigin],
+    L: Int32,
+    S: Int32,
+    H: Int32,
+    D: Int32,
+    scale: Float32,
+    row_blocks: Int32,
+):
+    """Native FP16/BF16/FP32 online-softmax(scale q k^T) v for head dims up to 512 (#083)."""
     var Qs = stack_allocation[AW_ROWS * AW_MAXD, Float32, address_space=AddressSpace.SHARED]()
     var Ps = stack_allocation[AW_ROWS * AW_THREADS, Float32, address_space=AddressSpace.SHARED]()
     var Red = stack_allocation[AW_ROWS * AW_THREADS, Float32, address_space=AddressSpace.SHARED]()
@@ -328,7 +339,7 @@ def _attn_wide_kernel(q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32, Mut
         while d < AW_MAXD:
             var qv: Float32 = 0
             if l < ll and d < dd:
-                qv = q.unsafe_offset(((x * ll + l) * hh + h) * dd + d).unsafe_load() * scale
+                qv = Float32(q.unsafe_offset(((x * ll + l) * hh + h) * dd + d).unsafe_load()) * scale
             Qs[unsafe_offset=r * AW_MAXD + d] = qv
             d += AW_THREADS
     barrier()
@@ -343,7 +354,7 @@ def _attn_wide_kernel(q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32, Mut
             sc = SIMD[DType.float32, AW_ROWS](0)
             var kb = ((x * ss + j) * hh + h) * dd
             for d in range(dd):
-                var kv = k.unsafe_offset(kb + d).unsafe_load()
+                var kv = Float32(k.unsafe_offset(kb + d).unsafe_load())
                 comptime for r in range(AW_ROWS):
                     sc[r] += Qs[unsafe_offset=r * AW_MAXD + d] * kv
         comptime for r in range(AW_ROWS):
@@ -389,7 +400,7 @@ def _attn_wide_kernel(q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32, Mut
             comptime for i in range(AW_PER):
                 var d = t + i * AW_THREADS
                 if d < dd:
-                    var vv = v.unsafe_offset(vb + d).unsafe_load()
+                    var vv = Float32(v.unsafe_offset(vb + d).unsafe_load())
                     comptime for r in range(AW_ROWS):
                         acc[r * AW_PER + i] += Ps[unsafe_offset=r * AW_THREADS + jj] * vv
         barrier()
@@ -402,7 +413,7 @@ def _attn_wide_kernel(q: Pointer[Float32, MutAnyOrigin], k: Pointer[Float32, Mut
             comptime for i in range(AW_PER):
                 var d = t + i * AW_THREADS
                 if d < dd:
-                    o.unsafe_offset(ob + d).unsafe_store(acc[r * AW_PER + i] * inv)
+                    o.unsafe_offset(ob + d).unsafe_store(Scalar[T](acc[r * AW_PER + i] * inv))
 
 
 comptime FP = Pointer[Float32, MutAnyOrigin]
@@ -1690,27 +1701,83 @@ def _surf2d_write_u32(surf: UInt64, byte_x: Int32, y: Int32, val: UInt32):
 
 
 @always_inline
+def _surf2d_read_u64(surf: UInt64, byte_x: Int32, y: Int32) -> UInt64:
+    comptime if is_nvidia_gpu():
+        return inlined_assembly[
+            "suld.b.2d.b64.clamp $0, [$1, {$2, $3}];",
+            UInt64,
+            constraints="=l,l,r,r",
+            has_side_effect=False,
+        ](surf, byte_x, y)
+    return UInt64(0)
+
+
+@always_inline
+def _surf2d_write_u64(surf: UInt64, byte_x: Int32, y: Int32, val: UInt64):
+    comptime if is_nvidia_gpu():
+        inlined_assembly[
+            "sust.b.2d.b64.clamp [$0, {$1, $2}], $3;",
+            NoneType,
+            constraints="l,r,r,l",
+            has_side_effect=True,
+        ](surf, byte_x, y, val)
+
+
+@always_inline
+def _surf2d_read_v4_u32(surf: UInt64, byte_x: Int32, y: Int32) -> SIMD[DType.uint32, 4]:
+    var tmp = stack_allocation[4, UInt32]()
+    tmp[unsafe_offset=0] = UInt32(0)
+    tmp[unsafe_offset=1] = UInt32(0)
+    tmp[unsafe_offset=2] = UInt32(0)
+    tmp[unsafe_offset=3] = UInt32(0)
+    comptime if is_nvidia_gpu():
+        inlined_assembly[
+            "{ .reg .b32 r0, r1, r2, r3; suld.b.2d.v4.b32.clamp {r0, r1, r2, r3}, [$0, {$1, $2}]; st.v4.b32 [$3], {r0, r1, r2, r3}; }",
+            NoneType,
+            constraints="l,r,r,l",
+            has_side_effect=True,
+        ](surf, byte_x, y, UInt64(Int(tmp)))
+    return SIMD[DType.uint32, 4](
+        tmp[unsafe_offset=0], tmp[unsafe_offset=1], tmp[unsafe_offset=2], tmp[unsafe_offset=3]
+    )
+
+
+@always_inline
+def _surf2d_write_v4_u32(
+    surf: UInt64, byte_x: Int32, y: Int32, v0: UInt32, v1: UInt32, v2: UInt32, v3: UInt32
+):
+    comptime if is_nvidia_gpu():
+        inlined_assembly[
+            "sust.b.2d.v4.b32.clamp [$0, {$1, $2}], {$3, $4, $5, $6};",
+            NoneType,
+            constraints="l,r,r,r,r,r,r",
+            has_side_effect=True,
+        ](surf, byte_x, y, v0, v1, v2, v3)
+
+
+@always_inline
 def _surf2d_load_rgba(surf: UInt64, x: Int32, y: Int32, dtype: Int32) -> SIMD[DType.float32, 4]:
     if dtype == Int32(DT_F32):
-        var bx = x * Int32(16)
-        var r = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(0), y))
-        var g = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(4), y))
-        var b = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(8), y))
-        var a = bitcast[DType.float32](_surf2d_read_u32(surf, bx + Int32(12), y))
-        return SIMD[DType.float32, 4](r, g, b, a)
+        var v = _surf2d_read_v4_u32(surf, x * Int32(16), y)
+        return SIMD[DType.float32, 4](
+            bitcast[DType.float32](v[0]),
+            bitcast[DType.float32](v[1]),
+            bitcast[DType.float32](v[2]),
+            bitcast[DType.float32](v[3]),
+        )
     elif dtype == Int32(DT_F16):
-        var bx = x * Int32(8)
-        var rg = _surf2d_read_u32(surf, bx + Int32(0), y)
-        var ba = _surf2d_read_u32(surf, bx + Int32(4), y)
+        var pk64 = _surf2d_read_u64(surf, x * Int32(8), y)
+        var rg = UInt32(pk64 & UInt64(0xFFFFFFFF))
+        var ba = UInt32((pk64 >> UInt64(32)) & UInt64(0xFFFFFFFF))
         var r = Float32(bitcast[DType.float16](UInt16(rg & UInt32(0xFFFF))))
         var g = Float32(bitcast[DType.float16](UInt16((rg >> UInt32(16)) & UInt32(0xFFFF))))
         var b = Float32(bitcast[DType.float16](UInt16(ba & UInt32(0xFFFF))))
         var a = Float32(bitcast[DType.float16](UInt16((ba >> UInt32(16)) & UInt32(0xFFFF))))
         return SIMD[DType.float32, 4](r, g, b, a)
     elif dtype == Int32(DT_BF16):
-        var bx = x * Int32(8)
-        var rg = _surf2d_read_u32(surf, bx + Int32(0), y)
-        var ba = _surf2d_read_u32(surf, bx + Int32(4), y)
+        var pk64 = _surf2d_read_u64(surf, x * Int32(8), y)
+        var rg = UInt32(pk64 & UInt64(0xFFFFFFFF))
+        var ba = UInt32((pk64 >> UInt64(32)) & UInt64(0xFFFFFFFF))
         var r = bitcast[DType.float32]((rg & UInt32(0xFFFF)) << UInt32(16))
         var g = bitcast[DType.float32](rg & UInt32(0xFFFF0000))
         var b = bitcast[DType.float32]((ba & UInt32(0xFFFF)) << UInt32(16))
@@ -1730,27 +1797,31 @@ def _surf2d_load_rgba(surf: UInt64, x: Int32, y: Int32, dtype: Int32) -> SIMD[DT
 @always_inline
 def _surf2d_store_rgba(surf: UInt64, x: Int32, y: Int32, dtype: Int32, px: SIMD[DType.float32, 4]):
     if dtype == Int32(DT_F32):
-        var bx = x * Int32(16)
-        _surf2d_write_u32(surf, bx + Int32(0), y, bitcast[DType.uint32](px[0]))
-        _surf2d_write_u32(surf, bx + Int32(4), y, bitcast[DType.uint32](px[1]))
-        _surf2d_write_u32(surf, bx + Int32(8), y, bitcast[DType.uint32](px[2]))
-        _surf2d_write_u32(surf, bx + Int32(12), y, bitcast[DType.uint32](px[3]))
+        _surf2d_write_v4_u32(
+            surf,
+            x * Int32(16),
+            y,
+            bitcast[DType.uint32](px[0]),
+            bitcast[DType.uint32](px[1]),
+            bitcast[DType.uint32](px[2]),
+            bitcast[DType.uint32](px[3]),
+        )
     elif dtype == Int32(DT_F16):
-        var bx = x * Int32(8)
         var r16 = UInt32(bitcast[DType.uint16](Float16(px[0])))
         var g16 = UInt32(bitcast[DType.uint16](Float16(px[1])))
         var b16 = UInt32(bitcast[DType.uint16](Float16(px[2])))
         var a16 = UInt32(bitcast[DType.uint16](Float16(px[3])))
-        _surf2d_write_u32(surf, bx + Int32(0), y, r16 | (g16 << UInt32(16)))
-        _surf2d_write_u32(surf, bx + Int32(4), y, b16 | (a16 << UInt32(16)))
+        var rg = UInt64(r16 | (g16 << UInt32(16)))
+        var ba = UInt64(b16 | (a16 << UInt32(16)))
+        _surf2d_write_u64(surf, x * Int32(8), y, rg | (ba << UInt64(32)))
     elif dtype == Int32(DT_BF16):
-        var bx = x * Int32(8)
         var r16 = (bitcast[DType.uint32](px[0]) >> UInt32(16)) & UInt32(0xFFFF)
         var g16 = (bitcast[DType.uint32](px[1]) >> UInt32(16)) & UInt32(0xFFFF)
         var b16 = (bitcast[DType.uint32](px[2]) >> UInt32(16)) & UInt32(0xFFFF)
         var a16 = (bitcast[DType.uint32](px[3]) >> UInt32(16)) & UInt32(0xFFFF)
-        _surf2d_write_u32(surf, bx + Int32(0), y, r16 | (g16 << UInt32(16)))
-        _surf2d_write_u32(surf, bx + Int32(4), y, b16 | (a16 << UInt32(16)))
+        var rg = UInt64(r16 | (g16 << UInt32(16)))
+        var ba = UInt64(b16 | (a16 << UInt32(16)))
+        _surf2d_write_u64(surf, x * Int32(8), y, rg | (ba << UInt64(32)))
     else:
         var r8 = UInt32(Int(max(Float32(0.0), min(Float32(255.0), px[0] * Float32(255.0) + Float32(0.5)))))
         var g8 = UInt32(Int(max(Float32(0.0), min(Float32(255.0), px[1] * Float32(255.0) + Float32(0.5)))))
@@ -1956,6 +2027,7 @@ struct GpuMatmul(Movable):
     var ext_dtypes: Dict[Int, Int]                # dtype tag per external slot (DT_F32/DT_F16/DT_BF16/DT_I8)
     var ext_bytes: Dict[Int, Int]                 # raw byte capacity per external slot
     var ext_images: Dict[Int, StaticTuple[Int, 7]] # externally bound VkImage->CUDA/HIP mipmapped arrays + CUsurfObject (#083)
+    var typed_weight_slots: Dict[Int, Int]         # cached external typed slots for compact FP16/BF16 static weights (#083)
     var next_ext_slot: Int
     var downloads: Int
     var uploads: Int
@@ -2005,6 +2077,7 @@ struct GpuMatmul(Movable):
         self.ext_dtypes = Dict[Int, Int]()
         self.ext_bytes = Dict[Int, Int]()
         self.ext_images = Dict[Int, StaticTuple[Int, 7]]()
+        self.typed_weight_slots = Dict[Int, Int]()
         self.next_ext_slot = -1
         self.downloads = 0
         self.uploads = 0
@@ -2050,7 +2123,7 @@ struct GpuMatmul(Movable):
         var grid = X * H * rbk
         if D > 128:
             var wbk = (L + AW_ROWS - 1) // AW_ROWS
-            self.ctx.enqueue_function[_attn_wide_kernel](
+            self.ctx.enqueue_function[_attn_wide_kernel[DType.float32]](
                 _dptr(self.att_dev[0]), _dptr(self.att_dev[1]), _dptr(self.att_dev[2]), _dptr(self.att_dev[3]),
                 Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(wbk), grid_dim=X * H * wbk, block_dim=AW_THREADS)
         elif D <= 16:
@@ -2758,7 +2831,7 @@ struct GpuMatmul(Movable):
         var grid = X * H * rbk
         if D > 128:
             var wbk = (L + AW_ROWS - 1) // AW_ROWS
-            self.ctx.enqueue_function[_attn_wide_kernel](pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale,
+            self.ctx.enqueue_function[_attn_wide_kernel[DType.float32]](pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale,
                                                          Int32(wbk), grid_dim=X * H * wbk, block_dim=AW_THREADS)
         elif D <= 16:
             self.ctx.enqueue_function[_attn_kernel[16]](pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale,
@@ -2802,8 +2875,8 @@ struct GpuMatmul(Movable):
         D: Int,
         scale: Float32,
     ) raises -> Bool:
-        """Native `DT_F16` / `DT_BF16` / `DT_F32` online-softmax multi-head attention over byte-pooled or external typed slots."""
-        if D > 128 or D <= 0:
+        """Native `DT_F16` / `DT_BF16` / `DT_F32` online-softmax multi-head attention over byte-pooled or external typed slots (up to `D <= 512`, #083)."""
+        if D > AW_MAXD or D <= 0:
             return False
         var rbk = (L + AT_ROWS - 1) // AT_ROWS
         var grid = X * H * rbk
@@ -2816,7 +2889,11 @@ struct GpuMatmul(Movable):
             var pk = Pointer[Float16, MutAnyOrigin](unsafe_from_address=ak)
             var pv = Pointer[Float16, MutAnyOrigin](unsafe_from_address=av)
             var po = Pointer[Float16, MutAnyOrigin](unsafe_from_address=ao)
-            if D <= 16:
+            if D > 128:
+                var wbk = (L + AW_ROWS - 1) // AW_ROWS
+                self.ctx.enqueue_function[_attn_wide_kernel[DType.float16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(wbk), grid_dim=X * H * wbk, block_dim=AW_THREADS)
+            elif D <= 16:
                 self.ctx.enqueue_function[_attn_kernel[16, DType.float16]](
                     pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
             elif D <= 32:
@@ -2834,7 +2911,11 @@ struct GpuMatmul(Movable):
             var pk = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ak)
             var pv = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=av)
             var po = Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=ao)
-            if D <= 16:
+            if D > 128:
+                var wbk = (L + AW_ROWS - 1) // AW_ROWS
+                self.ctx.enqueue_function[_attn_wide_kernel[DType.bfloat16]](
+                    pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(wbk), grid_dim=X * H * wbk, block_dim=AW_THREADS)
+            elif D <= 16:
                 self.ctx.enqueue_function[_attn_kernel[16, DType.bfloat16]](
                     pq, pk, pv, po, Int32(L), Int32(S), Int32(H), Int32(D), scale, Int32(rbk), grid_dim=grid, block_dim=AT_ROWS)
             elif D <= 32:
@@ -3030,6 +3111,27 @@ struct GpuMatmul(Movable):
         self.weights_bf16[key] = idx
         self.uploaded_bytes += n * 2
         return idx
+
+    def weight_typed_slot(mut self, key: Int, dtype: Int, src_raw: Int, rows: Int, cols: Int) raises -> Int:
+        """Upload/cache a compact `DT_F16` / `DT_BF16` weight matrix and return a persistent typed VRAM slot for `matmul_tc_typed_dev` (#083)."""
+        var skey = (key << 3) | (dtype & 7)
+        var found = self.typed_weight_slots.get(skey)
+        if found:
+            return found.value()
+        var n = rows * cols
+        var dev_addr: Int
+        if dtype == DT_F16:
+            var widx = self.weight_f16(key, src_raw, rows, cols)
+            dev_addr = Int(self.buffers_f16[widx].unsafe_ptr())
+        elif dtype == DT_BF16:
+            var widx = self.weight_bf16(key, src_raw, rows, cols)
+            dev_addr = Int(self.buffers_bf16[widx].unsafe_ptr())
+        else:
+            var widx = self.weight(key, src_raw, rows, cols, False)
+            dev_addr = Int(self.buffers[widx].unsafe_ptr())
+        var slot = self.alloc_external_typed_slot(dev_addr, n, dtype)
+        self.typed_weight_slots[skey] = slot
+        return slot
 
     def weight_i8(
         mut self, key: Int, src_raw: Int, rows: Int, cols: Int, scale: Float32, zero_point: Int = 0

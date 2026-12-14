@@ -243,6 +243,7 @@ comptime ACMD_SET_HRIR_BINAURAL_MODE: UInt32 = 42
 comptime CMD_ADD_PCM_STREAM: UInt32 = 43
 comptime ACMD_SET_VOICE_TAP: UInt32 = 44
 comptime ACMD_SYNC_CYCLES_PHASE: UInt32 = 45
+comptime ACMD_SET_CYCLES_TRACK_MASK: UInt32 = 46
 comptime MAX_SNAP_FX_TARGETS: Int = 16
 comptime MAX_VEHICLE_AUDIO_SLOTS: Int = 4
 comptime MAX_BUS_FX_SLOTS: Int = 6
@@ -1990,6 +1991,7 @@ struct CyclesStemNode(Movable):
     var crossfade_frames_done: Int
     var scratch_a: List[Float32]
     var scratch_b: List[Float32]
+    var track_mute_mask: UInt64
 
     def __init__(out self, sample_rate: Int = 48000, bus_id: Int = BUS_MUSIC):
         self.active = False
@@ -2006,6 +2008,13 @@ struct CyclesStemNode(Movable):
         self.crossfade_frames_done = 0
         self.scratch_a = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
         self.scratch_b = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
+        self.track_mute_mask = ~UInt64(0)
+
+    def set_track_mute_mask(mut self, mask: UInt64):
+        """Updates per-track audibility bitmask instantaneously on both `engine_a` and `engine_b` (`#063`)."""
+        self.track_mute_mask = mask
+        self.engine_a.set_track_mute_mask(mask)
+        self.engine_b.set_track_mute_mask(mask)
 
     def _sync_bank_and_defs_a_to_b(mut self):
         """Mirrors `engine_a`'s loaded `SampleBank` and `SynthDef`s into `engine_b` so transitions
@@ -3278,6 +3287,15 @@ struct AudioRtEngine(Movable):
             var bid = self.post_order[i]
             if bid >= 0 and bid < len(self.bus_order_pos):
                 self.bus_order_pos[bid] = i
+        if self.active_compiled_graph >= 0 and self.active_compiled_graph < len(self.compiled_graphs):
+            var cg_i = self.active_compiled_graph
+            self.compiled_graphs[cg_i].bus_count = len(self.buses)
+            self.compiled_graphs[cg_i].order.clear()
+            for i in range(len(self.post_order)):
+                self.compiled_graphs[cg_i].order.append(self.post_order[i])
+            for b in range(min(len(self.buses), self.compiled_graphs[cg_i].max_buses)):
+                self.compiled_graphs[cg_i].target_gains[b] = self.buses[b].gain
+                self.compiled_graphs[cg_i].muted[b] = self.buses[b].muted
 
     @staticmethod
     def _free_retired_cmd(rcmd: AudioCmd):
@@ -3480,8 +3498,11 @@ struct AudioRtEngine(Movable):
                     if sub == _BUS_CFG_GAIN_MUTE:
                         if cmd.p0 >= Float32(0.0):
                             self.buses[b].gain = cmd.p0
+                            self.compiled_graphs[self.active_compiled_graph].target_gains[b] = cmd.p0
                         if cmd.p1 >= Float32(0.0):
-                            self.buses[b].muted = cmd.p1 > Float32(0.5)
+                            var is_m = cmd.p1 > Float32(0.5)
+                            self.buses[b].muted = is_m
+                            self.compiled_graphs[self.active_compiled_graph].muted[b] = is_m
                     elif sub == _BUS_CFG_EQ_DB:
                         self.buses[b].set_eq_db(cmd.p0, cmd.p1, cmd.p2)
                     elif sub == _BUS_CFG_COMPRESSOR:
@@ -3801,7 +3822,9 @@ struct AudioRtEngine(Movable):
             elif k == ACMD_SET_BUS_GAIN:
                 var b = Int(cmd.bus_id)
                 if b >= 0 and b < len(self.buses):
-                    self.buses[b].gain = max(Float32(0.0), cmd.p0)
+                    var g = max(Float32(0.0), cmd.p0)
+                    self.buses[b].gain = g
+                    self.compiled_graphs[self.active_compiled_graph].target_gains[b] = g
             elif k == ACMD_SET_ROOM_PROBE:
                 var z = max(0, min(AUX_REVERB_ZONES - 1, Int(cmd.slot)))
                 var fb_in = cmd.p0 if isfinite(cmd.p0) else self.reverb_target_fb[z]
@@ -4012,6 +4035,9 @@ struct AudioRtEngine(Movable):
                     var next_slot = 1 - self.active_compiled_graph
                     self.compiled_graphs[next_slot].version = mg.version
                     self.compiled_graphs[next_slot].bus_count = len(self.buses)
+                    for b_init in range(min(len(self.buses), self.compiled_graphs[next_slot].max_buses)):
+                        self.compiled_graphs[next_slot].target_gains[b_init] = self.buses[b_init].gain
+                        self.compiled_graphs[next_slot].muted[b_init] = self.buses[b_init].muted
                     for ni in range(len(mg.nodes)):
                         var bid = mg.nodes[ni].bus_id
                         if bid >= 0 and bid < len(self.buses):
@@ -4023,11 +4049,8 @@ struct AudioRtEngine(Movable):
                             self.compiled_graphs[next_slot].muted[bid] = mg.nodes[ni].muted
                             swap(self.buses[bid].effect_slots, mg.nodes[ni].effect_slots)
                             swap(self.buses[bid].sends, mg.nodes[ni].sends)
-                    self.rebuild_topology()
-                    self.compiled_graphs[next_slot].order.clear()
-                    for oi in range(len(self.post_order)):
-                        self.compiled_graphs[next_slot].order.append(self.post_order[oi])
                     self.active_compiled_graph = next_slot
+                    self.rebuild_topology()
                     _heap_box_put[MixGraph](p, mg^)
                     self._retire_ptr(_RETIRE_BOX_MIX_GRAPH, ptr_addr)
             elif k == ACMD_APPLY_MIX_SNAPSHOT:
@@ -4042,9 +4065,12 @@ struct AudioRtEngine(Movable):
                     if tot_f <= 0:
                         self.snap_active = False
                         self.snap_fx_count = 0
+                        var cg_cur = self.active_compiled_graph
                         for b in range(nb):
                             self.buses[b].gain = snap.bus_gains[b]
                             self.buses[b].muted = snap.bus_mutes[b]
+                            self.compiled_graphs[cg_cur].target_gains[b] = snap.bus_gains[b]
+                            self.compiled_graphs[cg_cur].muted[b] = snap.bus_mutes[b]
                         for fi in range(len(snap.fx_targets)):
                             var ft = snap.fx_targets[fi]
                             if ft.bus_id >= 0 and ft.bus_id < len(self.buses) and ft.slot_idx >= 0 and ft.slot_idx < len(self.buses[ft.bus_id].effect_slots):
@@ -4162,6 +4188,16 @@ struct AudioRtEngine(Movable):
                         self.cycles_stem[si].sync_phase_cycles(tgt_cyc, tgt_cps)
                 elif sid < len(self.cycles_stem):
                     self.cycles_stem[sid].sync_phase_cycles(tgt_cyc, tgt_cps)
+            elif k == ACMD_SET_CYCLES_TRACK_MASK:
+                var sid = Int(cmd.slot)
+                var lo = UInt64(bitcast[DType.uint32](cmd.p0))
+                var hi = UInt64(bitcast[DType.uint32](cmd.p1))
+                var mask = lo | (hi << UInt64(32))
+                if sid < 0:
+                    for si in range(len(self.cycles_stem)):
+                        self.cycles_stem[si].set_track_mute_mask(mask)
+                elif sid < len(self.cycles_stem):
+                    self.cycles_stem[sid].set_track_mute_mask(mask)
             elif k == ACMD_SET_CYCLES_SWING:
                 if isfinite(cmd.p0):
                     self.cycles_swing_local = max(Float32(0.0), min(Float32(0.5), cmd.p0))
@@ -4604,8 +4640,16 @@ struct AudioRtEngine(Movable):
                 )
                 pv.itd_l.push(mono)
                 pv.itd_r.push(mono)
-                var sl = pv.pinna_svf_l.process(pv.itd_l.read_delayed(dl)) * gl
-                var sr = pv.pinna_svf_r.process(pv.itd_r.read_delayed(dr)) * gr
+                var sl = (
+                    pv.itd_l.read_delayed(dl) * gl
+                    if em.occ_3band_active
+                    else pv.pinna_svf_l.process(pv.itd_l.read_delayed(dl)) * gl
+                )
+                var sr = (
+                    pv.itd_r.read_delayed(dr) * gr
+                    if em.occ_3band_active
+                    else pv.pinna_svf_r.process(pv.itd_r.read_delayed(dr)) * gr
+                )
                 pv.steal_tail_l[i] = sl
                 pv.steal_tail_r[i] = sr
             else:
@@ -4923,7 +4967,7 @@ struct AudioRtEngine(Movable):
                     em.ref_dist,
                     em.max_dist,
                     eff_occ_gain,
-                    max(Float32(220.0), eff_occ_cut),
+                    Float32(20000.0) if em.occ_3band_active else max(Float32(220.0), eff_occ_cut),
                     self.sr_f,
                     preset_att,
                 )
@@ -5095,18 +5139,23 @@ struct AudioRtEngine(Movable):
                         em_mono_for_foa = mono
                         self.voices[v].itd_l.push(mono)
                         self.voices[v].itd_r.push(mono)
-                        out_l = (
-                            self.voices[v].pinna_svf_l.process(
-                                self.voices[v].itd_l.read_delayed(dl)
+                        if use_3band:
+                            # 3-band occlusion shelf already shapes HF attenuation; bypass pinna SVF cutoff (#055)
+                            out_l = self.voices[v].itd_l.read_delayed(dl) * gl
+                            out_r = self.voices[v].itd_r.read_delayed(dr) * gr
+                        else:
+                            out_l = (
+                                self.voices[v].pinna_svf_l.process(
+                                    self.voices[v].itd_l.read_delayed(dl)
+                                )
+                                * gl
                             )
-                            * gl
-                        )
-                        out_r = (
-                            self.voices[v].pinna_svf_r.process(
-                                self.voices[v].itd_r.read_delayed(dr)
+                            out_r = (
+                                self.voices[v].pinna_svf_r.process(
+                                    self.voices[v].itd_r.read_delayed(dr)
+                                )
+                                * gr
                             )
-                            * gr
-                        )
                     else:
                         out_l = raw_l * gl
                         out_r = raw_r * gr
@@ -5553,10 +5602,14 @@ struct AudioRtEngine(Movable):
                 var g0 = self.snap_start_gains[b]
                 var g1 = self.snap_target_gains[b]
                 # Equal-power crossfade preserves perceived loudness across transitions
-                self.buses[b].gain = (g0 * w_old + g1 * w_new) * (Float32(1.0) if abs(g0 - g1) < Float32(1.0e-4) else eq_norm)
+                var g_cur = (g0 * w_old + g1 * w_new) * (Float32(1.0) if abs(g0 - g1) < Float32(1.0e-4) else eq_norm)
+                self.buses[b].gain = g_cur
+                self.compiled_graphs[cg_idx].target_gains[b] = g_cur
                 if u >= Float32(1.0):
                     self.buses[b].gain = g1
                     self.buses[b].muted = self.snap_target_mutes[b]
+                    self.compiled_graphs[cg_idx].target_gains[b] = g1
+                    self.compiled_graphs[cg_idx].muted[b] = self.snap_target_mutes[b]
             for fi in range(self.snap_fx_count):
                 var fb = self.snap_fx_bus[fi]
                 var fs = self.snap_fx_slot[fi]
@@ -5577,8 +5630,12 @@ struct AudioRtEngine(Movable):
         var eq_active_eps = Float32(1.0e-5)
         var pl_base = Int(self.compiled_graphs[cg_idx].bus_planar_l.unsafe_ptr())
         var pr_base = Int(self.compiled_graphs[cg_idx].bus_planar_r.unsafe_ptr())
-        for po_i in range(len(self.post_order)):
-            var b = self.post_order[po_i]
+        var use_cg_order = len(self.compiled_graphs[cg_idx].order) > 0
+        var order_len = len(self.compiled_graphs[cg_idx].order) if use_cg_order else len(self.post_order)
+        for po_i in range(order_len):
+            var b = self.compiled_graphs[cg_idx].order[po_i] if use_cg_order else self.post_order[po_i]
+            if b < 0 or b >= n_buses:
+                continue
             var bus_poff = self.compiled_graphs[cg_idx].bus_offset(b)
             # Pre-fader bus-to-bus MixGraph sends (pure-planar SIMD4; feedback cycles carry to next quantum)
             for si in range(len(self.buses[b].sends)):
@@ -5652,9 +5709,17 @@ struct AudioRtEngine(Movable):
                         Float32(1.0),
                     )
 
-            var bus_gain = (
-                Float32(0.0) if self.buses[b].muted else self.buses[b].gain
+            var cg_muted = (
+                self.compiled_graphs[cg_idx].muted[b]
+                if b < len(self.compiled_graphs[cg_idx].muted)
+                else self.buses[b].muted
             )
+            var cg_gain = (
+                self.compiled_graphs[cg_idx].target_gains[b]
+                if b < len(self.compiled_graphs[cg_idx].target_gains)
+                else self.buses[b].gain
+            )
+            var bus_gain = Float32(0.0) if cg_muted else cg_gain
             var use_eq = (
                 abs(self.buses[b].eq_low_gain - Float32(1.0)) > eq_active_eps
                 or abs(self.buses[b].eq_mid_gain - Float32(1.0))
@@ -6986,6 +7051,18 @@ struct AudioServer(Resource, Movable):
         cmd.slot = Int32(stem_idx)
         cmd.p0 = Float32(cycle_pos)
         cmd.p1 = cps
+        return self._rt_core()[].cmd_ring.push(cmd)
+
+    def set_cycles_track_mute_mask(self, stem_idx: Int, mask: UInt64) -> Bool:
+        """Sets per-track audibility bitmask on `CyclesStemNode` `stem_idx` (or all stems when `< 0`)
+        lock-free and instantaneously without re-parsing or crossfading (`#063`)."""
+        if self.rt_core_addr == 0:
+            return False
+        var cmd = AudioCmd()
+        cmd.kind = ACMD_SET_CYCLES_TRACK_MASK
+        cmd.slot = Int32(stem_idx)
+        cmd.p0 = bitcast[DType.float32](UInt32(mask & UInt64(0xFFFFFFFF)))
+        cmd.p1 = bitcast[DType.float32](UInt32((mask >> UInt64(32)) & UInt64(0xFFFFFFFF)))
         return self._rt_core()[].cmd_ring.push(cmd)
 
     # ---- Lock-Free SIMD8 Modal Foley Bus (`ACMD_FOLEY_*`) ----

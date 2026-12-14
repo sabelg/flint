@@ -21,7 +21,11 @@ from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.memory import AddressSpace
 from std.memory import stack_allocation
 from flint.ml.gen3d_gpu_runtime import (
+    DeviceActHandle,
+    Gen3dGpuRuntime,
+    _G3D_FA_ROWS,
     _G3D_LN_THREADS,
+    _g3d_cross_attn_flash_kernel,
     _g3d_cross_attn_kernel,
     _g3d_layer_norm_kernel,
     _g3d_unary_kernel,
@@ -424,11 +428,15 @@ def _tg_freq_embed_kernel(p: FP, o: FP, n: Int32):
 
 
 struct TgGpu(Movable):
+    """TripoSG GPU executor backed by `Gen3dGpuRuntime` (retains `mm` alias for `triposg.mojo`, #084)."""
+
     var mm: GpuMatmul
+    var rt: Gen3dGpuRuntime
     var fast: Bool
 
     def __init__(out self) raises:
         self.mm = GpuMatmul()
+        self.rt = Gen3dGpuRuntime.from_context(self.mm.ctx, use_tensor_cores=True)
         self.fast = True
 
     def name(self) raises -> String:
@@ -529,10 +537,29 @@ struct TgGpu(Movable):
     def shared_cross_attention(
         mut self, q: FP, kv: FP, dst: FP, n_tok: Int, n_cond: Int, heads: Int, hd: Int
     ) raises:
-        """Delegate multi-head cross-attention to `Gen3dGpuRuntime`'s shared `_g3d_cross_attn_kernel`."""
-        var total = n_tok * heads
+        """Delegate multi-head cross-attention to `Gen3dGpuRuntime`'s shared-memory tiled FlashAttention kernel (#084)."""
         var scale = Float32(1.0) / sqrt(Float32(max(1, hd)))
-        self.mm.ctx.enqueue_function[_g3d_cross_attn_kernel](
-            q, kv, dst, Int32(n_tok), Int32(n_cond), Int32(heads * hd), Int32(heads), Int32(hd), scale,
-            grid_dim=(total + 127) // 128, block_dim=128,
-        )
+        var row_blocks = (n_tok + _G3D_FA_ROWS - 1) // _G3D_FA_ROWS
+        if hd <= 64:
+            self.mm.ctx.enqueue_function[_g3d_cross_attn_flash_kernel[64]](
+                q, kv, dst, Int32(n_tok), Int32(n_cond), Int32(heads * hd), Int32(heads), Int32(hd), scale,
+                Int32(row_blocks), grid_dim=row_blocks * heads, block_dim=_G3D_FA_ROWS,
+            )
+        elif hd <= 128:
+            self.mm.ctx.enqueue_function[_g3d_cross_attn_flash_kernel[128]](
+                q, kv, dst, Int32(n_tok), Int32(n_cond), Int32(heads * hd), Int32(heads), Int32(hd), scale,
+                Int32(row_blocks), grid_dim=row_blocks * heads, block_dim=_G3D_FA_ROWS,
+            )
+        else:
+            var total = n_tok * heads
+            self.mm.ctx.enqueue_function[_g3d_cross_attn_kernel](
+                q, kv, dst, Int32(n_tok), Int32(n_cond), Int32(heads * hd), Int32(heads), Int32(hd), scale,
+                grid_dim=(total + 127) // 128, block_dim=128,
+            )
+        self.rt.gpu_ops += 1
+
+    def cross_attn_act(
+        mut self, mut q: DeviceActHandle, mut kv: DeviceActHandle, heads: Int, qk_norm: Bool = False
+    ) -> DeviceActHandle:
+        """Device-resident `DeviceActHandle` cross-attention routed directly through `Gen3dGpuRuntime` (#084)."""
+        return self.rt.cross_attn_dev(q, kv, heads, qk_norm)

@@ -18,11 +18,8 @@ aoTuV encoder emits:
 `decode_ogg_vorbis_f32` the raw float output.
 """
 from std.collections import List
-from std.ffi import external_call
 from std.math import sin, cos, exp, log, floor, abs, min, max
-from std.sys.info import CompilationTarget
-from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
-from flint.platform.os import read_at
+from flint.audio.opus import FlpkVerifiedReader, _flpk_pread_raw
 
 comptime _EMPTY: Int32 = -2147483647
 comptime _PI: Float64 = 3.141592653589793
@@ -1728,38 +1725,8 @@ comptime _VORBIS_IO_BUF_BYTES: Int = 16384
 
 
 def _vorbis_pread(fd: Int, dst_addr: Int, count: Int, offset: Int, path: String = "") -> Int:
-    """Cross-OS positioned read: uses `pread(2)` on POSIX and `flint.platform.os.read_at` elsewhere."""
-    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
-        var done = 0
-        while done < count:
-            var got = Int(
-                external_call["pread", Int64](
-                    Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
-                )
-            )
-            if got < 0:
-                var err: Int
-                comptime if CompilationTarget.is_linux():
-                    err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-                else:
-                    err = Int(external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-                if err == 4:
-                    continue
-                return done
-            if got == 0:
-                return done
-            done += got
-        return done
-    else:
-        if path.byte_length() == 0 or count <= 0:
-            return 0
-        var chunk = read_at(path, offset, count)
-        var n = min(count, len(chunk))
-        if n > 0:
-            var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=dst_addr)
-            for i in range(n):
-                dst[unsafe_offset=i] = chunk[i]
-        return n
+    """Delegates positioned read to unified `FlpkVerifiedReader` (`_flpk_pread_raw`, `#058`)."""
+    return _flpk_pread_raw(fd, dst_addr, count, offset, path)
 
 
 def _ogg_page_crc(buf: List[UInt8], p: Int, page_len: Int, crc: List[UInt32]) -> UInt32:
@@ -1788,9 +1755,7 @@ struct VorbisStreamCursor(Movable):
     var region_start: Int
     var region_end: Int
     var checksums_offset: Int
-    var cached_page: Int
-    var page_buffer: List[UInt8]
-    var crc_expected: List[UInt8]
+    var reader: FlpkVerifiedReader
     var crc_error: Bool
     var audio_start_offset: Int
     var file_pos: Int
@@ -1829,9 +1794,7 @@ struct VorbisStreamCursor(Movable):
         self.region_start = 0
         self.region_end = 0
         self.checksums_offset = -1
-        self.cached_page = -1
-        self.page_buffer = List[UInt8]()
-        self.crc_expected = List[UInt8](length=8, fill=0)
+        self.reader = FlpkVerifiedReader()
         self.crc_error = False
         self.audio_start_offset = 0
         self.file_pos = 0
@@ -1863,37 +1826,11 @@ struct VorbisStreamCursor(Movable):
         self.seek_probe = List[UInt8](length=8192, fill=0)
 
     def _read_verified(mut self, dst_addr: Int, count: Int, offset: Int) -> Int:
-        """Reads `[offset, offset + count)` from `self.fd`, enforcing `.flpk` 64 KiB CRC-64-ECMA
-        page checksums whenever `self.checksums_offset >= 0`."""
-        if offset < self.region_start or count <= 0 or offset > self.region_end - count:
-            return 0
-        if self.checksums_offset < 0:
-            return _vorbis_pread(self.fd, dst_addr, count, offset, self.path)
-        if len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
-            self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
-        var done = 0
-        while done < count:
-            var rel = offset + done - self.region_start
-            var index = rel // AUDIO_STREAM_PAGE_BYTES
-            var base = self.region_start + index * AUDIO_STREAM_PAGE_BYTES
-            var size = min(AUDIO_STREAM_PAGE_BYTES, self.region_end - base)
-            if self.cached_page != index:
-                self.cached_page = -1
-                var exp_addr = Int(self.crc_expected.unsafe_ptr())
-                var page_addr = Int(self.page_buffer.unsafe_ptr())
-                if (
-                    _vorbis_pread(self.fd, exp_addr, 8, self.checksums_offset + index * 8, self.path) != 8
-                    or _vorbis_pread(self.fd, page_addr, size, base, self.path) != size
-                    or crc64_ecma_ptr(page_addr, size, 0) != _ptr_u64(exp_addr, 0)
-                ):
-                    self.crc_error = True
-                    return done
-                self.cached_page = index
-            var page_pos = rel % AUDIO_STREAM_PAGE_BYTES
-            var take = min(count - done, size - page_pos)
-            _ = external_call["memcpy", Int](dst_addr + done, Int(self.page_buffer.unsafe_ptr()) + page_pos, take)
-            done += take
-        return done
+        """Delegates to single canonical `FlpkVerifiedReader` (`#058`)."""
+        var got = self.reader.read_verified(dst_addr, count, offset)
+        if self.reader.crc_error:
+            self.crc_error = True
+        return got
 
     def _refill_io(mut self) -> Bool:
         if self.io_pos > 0:
@@ -2055,10 +1992,8 @@ struct VorbisStreamCursor(Movable):
         self.region_start = region_start
         self.region_end = region_end
         self.checksums_offset = checksums_offset
-        self.cached_page = -1
+        self.reader.bind(fd, region_start, region_end, checksums_offset, self.path)
         self.crc_error = False
-        if checksums_offset >= 0 and len(self.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
-            self.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
         self.file_pos = region_start
         self.io_len = 0
         self.io_pos = 0
@@ -2219,11 +2154,93 @@ struct VorbisStreamCursor(Movable):
 def probe_vorbis_region_fd(
     fd: Int, region_start: Int, region_end: Int, checksums_offset: Int = -1
 ) -> Tuple[Bool, Int, Int, Int, Int, Int]:
-    """Probes an Ogg Vorbis header + final granule from `fd` without decoding audio packets.
+    """Header-only O(1) probe for Ogg Vorbis over `[region_start, region_end)` using `FlpkVerifiedReader`
+    (parses ONLY ident + comment headers + tail granule, skipping Vorbis setup/codebook decode!, `#058`).
     Returns `(valid, channels, sample_rate, total_frames, loop_start, loop_length)`."""
-    var cur = VorbisStreamCursor()
-    if not cur.open_region(fd, region_start, region_end, checksums_offset):
+    if fd < 0 or region_end - region_start < 58:
         return (False, 0, 0, 0, -1, -1)
-    if cur.crc_error:
+    var rdr = FlpkVerifiedReader()
+    rdr.bind(fd, region_start, region_end, checksums_offset)
+    var crc = _crc_table()
+    # Read initial header chunk (ident + comment headers fit within first 16 KiB)
+    var head_len = min(16384, region_end - region_start)
+    var hbuf = List[UInt8](length=head_len, fill=0)
+    var got_h = rdr.read_verified(Int(hbuf.unsafe_ptr()), head_len, region_start)
+    if rdr.crc_error or got_h < 58:
         return (False, 0, 0, 0, -1, -1)
-    return (True, cur.channels, cur.sample_rate, cur.total_frames, cur.loop_start, cur.loop_length)
+    var dec = VorbisDecoder()
+    var pkt = List[UInt8](capacity=1024)
+    var serial = UInt32(0)
+    var have_ident = False
+    var have_comment = False
+    var p = 0
+    while p + 27 <= got_h and not have_comment:
+        if hbuf[p] != 79 or hbuf[p + 1] != 103 or hbuf[p + 2] != 103 or hbuf[p + 3] != 83:
+            break
+        var nseg = Int(hbuf[p + 26])
+        if p + 27 + nseg > got_h:
+            break
+        var body = 0
+        for i in range(nseg):
+            body += Int(hbuf[p + 27 + i])
+        var plen = 27 + nseg + body
+        if p + plen > got_h:
+            break
+        if _ogg_page_crc(hbuf, p, plen, crc) != _le32u(hbuf, p + 22):
+            return (False, 0, 0, 0, -1, -1)
+        var sn = _le32u(hbuf, p + 14)
+        if not have_ident:
+            serial = sn
+        elif sn != serial:
+            p += plen
+            continue
+        var cont = (hbuf[p + 5] & 1) != 0
+        if not cont:
+            pkt.clear()
+        var bpos = p + 27 + nseg
+        for si in range(nseg):
+            var lace = Int(hbuf[p + 27 + si])
+            for k in range(lace):
+                pkt.append(hbuf[bpos + k])
+            bpos += lace
+            if lace < 255:
+                if not have_ident:
+                    if not dec.parse_ident(pkt, 0, len(pkt)):
+                        return (False, 0, 0, 0, -1, -1)
+                    have_ident = True
+                elif not have_comment:
+                    if not dec.parse_comment(pkt, 0, len(pkt)):
+                        return (False, 0, 0, 0, -1, -1)
+                    have_comment = True
+                    break
+                pkt.clear()
+        p += plen
+    if not have_ident or dec.channels < 1 or dec.channels > 8 or dec.sample_rate <= 0:
+        return (False, 0, 0, 0, -1, -1)
+    # Scan tail window (<= 64 KiB) for final granule position
+    var tail_len = min(65536, region_end - region_start)
+    var tail_off = region_end - tail_len
+    var tail = List[UInt8](length=tail_len, fill=0)
+    var got_t = rdr.read_verified(Int(tail.unsafe_ptr()), tail_len, tail_off)
+    if rdr.crc_error or got_t < 27:
+        return (False, 0, 0, 0, -1, -1)
+    var best = Int64(-1)
+    var tp = 0
+    while tp + 27 <= got_t:
+        if tail[tp] == 79 and tail[tp + 1] == 103 and tail[tp + 2] == 103 and tail[tp + 3] == 83:
+            var nseg = Int(tail[tp + 26])
+            if tp + 27 + nseg <= got_t:
+                var body = 0
+                for i in range(nseg):
+                    body += Int(tail[tp + 27 + i])
+                var plen = 27 + nseg + body
+                if tp + plen <= got_t and tail[tp + 4] == 0:
+                    if _le32u(tail, tp + 14) == serial and _ogg_page_crc(tail, tp, plen, crc) == _le32u(tail, tp + 22):
+                        var g = _ogg_le64(tail, tp + 6)
+                        if g >= 0:
+                            best = g
+                        tp += plen
+                        continue
+        tp += 1
+    var total_frames = Int(best) if best > 0 else 0
+    return (True, dec.channels, dec.sample_rate, total_frames, Int(dec.loop_start), Int(dec.loop_length))

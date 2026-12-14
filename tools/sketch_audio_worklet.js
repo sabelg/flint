@@ -56,10 +56,11 @@
     BASS: 25,
     FM: 28,
     NOISE: 29,
+    VOICE: 30,
   });
 
   const WORKLET_PROCESSOR_NAME = "flint-wasm-audio-processor";
-  const FLINT_AUDIO_TELEMETRY_FLOATS = 32;
+  const FLINT_AUDIO_TELEMETRY_FLOATS = 41;
   const FLINT_AUDIO_TELEM_LAYOUT = Object.freeze({
     BPM_PHASE: 0,
     CYCLE_PHASE: 1,
@@ -81,6 +82,10 @@
     BUS_PEAKS_BASE: 24,     // 6 floats [24..29] matching AudioServer.reactive_telemetry().bus_peaks
     SPECTRAL_CENTROID_HZ: 30,
     TRUE_PEAK_DBTP: 31,
+    ACTIVE_RT60_SEC: 32,    // Sabine RT60 estimate
+    BUS_RMS_BASE: 33,       // 6 floats [33..38] true per-bus linear RMS accumulators (MASTER..UI)
+    LUFS_INTEGRATED: 39,    // ITU-R BS.1770-4 K-weighted integrated LUFS
+    LUFS_SHORT_TERM: 40,    // ITU-R BS.1770-4 K-weighted 3s short-term LUFS
   });
 
   // Self-contained AudioWorkletProcessor source loaded via Blob URL (zero external files).
@@ -105,16 +110,14 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
     this.ring = new Array(256);
     this.ringHead = 0;
     this.ringTail = 0;
-    // 32-float Pure-Mojo reactive telemetry buffer aligned with native AudioServer.reactive_telemetry()
-    this.telemFloats = 32;
-    this.telemOut = new Float32Array(32);
+    // 41-float Pure-Mojo reactive telemetry buffer (0..31 base + 32 RT60 + 33..38 per-bus RMS + 39..40 K-weighted LUFS)
+    this.telemFloats = 41;
+    this.telemOut = new Float32Array(41);
     this.busGains = new Float32Array([1.0, 1.0, 1.0, 1.0, 1.0, 1.0]);
     this.busMuted = new Uint8Array(6);
     this.busPeaks = new Float32Array(6);
     this.busRmsDb = new Float32Array([-100, -100, -100, -100, -100, -100]);
     this.activeRt60Sec = 0.18;
-    this.integratedEnergySum = 0.0;
-    this.integratedBlocks = 0;
 
     this.port.onmessage = (ev) => {
       const msg = ev.data;
@@ -380,31 +383,7 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
         }
       } else if (cmd.type === "reset") {
         this.activeRt60Sec = 0.18;
-        this.integratedEnergySum = 0.0;
-        this.integratedBlocks = 0;
         this.wasm.flint_audio_init(this.enginePtr, sampleRate);
-      }
-    }
-  }
-
-  _updateTelemetryMeters() {
-    // Pure-Mojo WASM computes all 32 floats (0..15 base, 16..23 8-band Goertzel, 24..29 6-bus peaks,
-    // 30 spectral centroid Hz, 31 4x true-peak dBTP) directly inside flint_audio_get_telemetry.
-    const rms = this.telemOut[10];
-    if (rms > 1e-5) {
-      this.integratedEnergySum += rms * rms;
-      this.integratedBlocks += 1;
-    }
-    for (let b = 0; b < 6; b++) {
-      const pk = this.telemOut[24 + b];
-      this.busPeaks[b] = pk;
-      const rmsBus = pk * 0.70710678;
-      this.busRmsDb[b] = rmsBus > 1e-5 ? Math.max(-100.0, 20.0 * Math.log10(rmsBus)) : -100.0;
-    }
-    if (typeof this.wasm.flint_audio_get_rt60 === "function") {
-      const rt = this.wasm.flint_audio_get_rt60(this.enginePtr);
-      if (Number.isFinite(rt) && rt > 0.0) {
-        this.activeRt60Sec = rt;
       }
     }
   }
@@ -444,18 +423,39 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
         const filled = Math.min(this.telemFloats, n);
         const view = new Float32Array(this.mem.buffer, this.telemPtr, filled);
         this.telemOut.set(view);
-        this._updateTelemetryMeters();
-        const intLufs = this.integratedBlocks > 0
-          ? Math.max(-100.0, -0.691 + 10.0 * Math.log10(Math.max(1e-10, this.integratedEnergySum / this.integratedBlocks)))
-          : -100.0;
+        // Read real per-bus peaks [24..29], true per-bus linear RMS [33..38], Sabine RT60 [32],
+        // and ITU-R BS.1770-4 K-weighted momentary [12] / integrated [39] / short-term [40] LUFS
+        // directly from Pure-Mojo WASM telemetry (zero JS RMS/LUFS approximation).
+        const hasExt = filled >= 41;
+        for (let b = 0; b < 6; b++) {
+          this.busPeaks[b] = this.telemOut[24 + b];
+          const rmsBus = hasExt ? this.telemOut[33 + b] : 0.0;
+          this.busRmsDb[b] = rmsBus > 1e-5 ? Math.max(-100.0, 20.0 * Math.log10(rmsBus)) : -100.0;
+        }
+        if (filled >= 33 && Number.isFinite(this.telemOut[32]) && this.telemOut[32] > 0.0) {
+          this.activeRt60Sec = this.telemOut[32];
+        } else if (typeof this.wasm.flint_audio_get_rt60 === "function") {
+          const rt = this.wasm.flint_audio_get_rt60(this.enginePtr);
+          if (Number.isFinite(rt) && rt > 0.0) {
+            this.activeRt60Sec = rt;
+          }
+        }
+        const intLufs = hasExt && Number.isFinite(this.telemOut[39]) ? this.telemOut[39] : this.telemOut[12];
+        const stLufs = hasExt && Number.isFinite(this.telemOut[40]) ? this.telemOut[40] : this.telemOut[12];
         const bandEnergies = [
           this.telemOut[16], this.telemOut[17], this.telemOut[18], this.telemOut[19],
           this.telemOut[20], this.telemOut[21], this.telemOut[22], this.telemOut[23],
         ];
         const busPeaks = [
-          this.telemOut[24], this.telemOut[25], this.telemOut[26],
-          this.telemOut[27], this.telemOut[28], this.telemOut[29],
+          this.busPeaks[0], this.busPeaks[1], this.busPeaks[2],
+          this.busPeaks[3], this.busPeaks[4], this.busPeaks[5],
         ];
+        const busRms = hasExt
+          ? [
+              this.telemOut[33], this.telemOut[34], this.telemOut[35],
+              this.telemOut[36], this.telemOut[37], this.telemOut[38],
+            ]
+          : [0, 0, 0, 0, 0, 0];
         const busRmsDb = [
           this.busRmsDb[0], this.busRmsDb[1], this.busRmsDb[2],
           this.busRmsDb[3], this.busRmsDb[4], this.busRmsDb[5],
@@ -477,11 +477,13 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
           lufs: this.telemOut[12],
           momentaryLufs: this.telemOut[12],
           integratedLufs: intLufs,
+          shortTermLufs: stLufs,
           activeVoices: this.telemOut[13] | 0,
           qoaPlaying: this.telemOut[14] > 0.5,
           quantumsRendered: this.telemOut[15] | 0,
           bandEnergies,
           busPeaks,
+          busRms,
           busRmsDb,
           spectralCentroidHz: this.telemOut[30],
           truePeakDbtp: this.telemOut[31],
@@ -522,11 +524,13 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       lufs: -100,
       momentaryLufs: -100,
       integratedLufs: -100,
+      shortTermLufs: -100,
       activeVoices: 0,
       qoaPlaying: false,
       quantumsRendered: 0,
       bandEnergies: [0, 0, 0, 0, 0, 0, 0, 0],
       busPeaks: [0, 0, 0, 0, 0, 0],
+      busRms: [0, 0, 0, 0, 0, 0],
       busRmsDb: [-100, -100, -100, -100, -100, -100],
       spectralCentroidHz: 0,
       truePeakDbtp: -100,
@@ -645,11 +649,13 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
               lufs: msg.lufs,
               momentaryLufs: msg.momentaryLufs ?? msg.lufs,
               integratedLufs: msg.integratedLufs ?? -100,
+              shortTermLufs: msg.shortTermLufs ?? msg.lufs ?? -100,
               activeVoices: msg.activeVoices,
               qoaPlaying: msg.qoaPlaying,
               quantumsRendered: msg.quantumsRendered,
               bandEnergies: Array.isArray(msg.bandEnergies) ? msg.bandEnergies.slice(0, 8) : [0, 0, 0, 0, 0, 0, 0, 0],
               busPeaks: Array.isArray(msg.busPeaks) ? msg.busPeaks.slice(0, 6) : [0, 0, 0, 0, 0, 0],
+              busRms: Array.isArray(msg.busRms) ? msg.busRms.slice(0, 6) : [0, 0, 0, 0, 0, 0],
               busRmsDb: Array.isArray(msg.busRmsDb) ? msg.busRmsDb.slice(0, 6) : [-100, -100, -100, -100, -100, -100],
               spectralCentroidHz: Number(msg.spectralCentroidHz) || 0,
               truePeakDbtp: Number.isFinite(msg.truePeakDbtp) ? msg.truePeakDbtp : -100,

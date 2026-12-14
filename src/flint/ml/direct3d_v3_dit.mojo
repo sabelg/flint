@@ -780,19 +780,23 @@ struct GpuSparseDiTRunner(Movable):
         return out^
 
 
-def sparse_dit_forward_gpu(
+def sparse_dit_forward_dev(
     mut runner: GpuSparseDiTRunner,
     weights: SparseDiTWeights,
-    x_latents: List[Float32],
+    x_dev: DeviceActHandle,
     patch_coords: List[PatchCoord],
     timestep: Float32,
-    cond_tokens: List[Float32],
+    cond_dev: DeviceActHandle,
     n_cond: Int,
-) -> List[Float32]:
-    """End-to-end device-resident `SparseDiT` + `PixelAttentionDecoder` forward pass on `Gen3dGpuRuntime`.
+    win0: WindowPartition,
+    win1: WindowPartition,
+    pkey0: Int,
+    pkey1: Int,
+) -> DeviceActHandle:
+    """100% GPU-resident `SparseDiT` + `PixelAttentionDecoder` forward pass returning `DeviceActHandle` (#084).
 
-    Uploads inputs once, keeps all norms, adaLN-Zero modulations, QK-norm windowed self-attention,
-    cross-attention, skip concats, and MLPs strictly on device, and downloads final SDF logits once.
+    Operates strictly on device-resident `x_dev` (`[n_tok, patch_dim]`) and `cond_dev`
+    (`n_cond > 0`) with ZERO host-RAM roundtrips, returning `sdf_dev` (`[n_tok, patch_dim]`).
     """
     var cfg = weights.cfg
     var n_tok = len(patch_coords)
@@ -800,24 +804,11 @@ def sparse_dit_forward_gpu(
     var dh = cfg.decoder_hidden_size
     var p3 = cfg.patch_size * cfg.patch_size * cfg.patch_size
     if n_tok == 0:
-        return List[Float32]()
-    if not runner.has_gpu():
-        return sparse_dit_forward(weights, x_latents, patch_coords, timestep, cond_tokens, n_cond)
-
-    var win0 = calc_window_partition(patch_coords, cfg.window_size, 0)
-    var win1 = calc_window_partition(patch_coords, cfg.window_size, cfg.shift_window)
-    var pkey0 = 50000 + n_tok * 13 + cfg.window_size * 7
-    var pkey1 = pkey0 + 1
-
-    # Single host -> device upload for x_latents, timestep embedding, and optional conditioning tokens.
-    var x_dev = runner.rt.upload_f32(x_latents, n_tok, cfg.patch_dim())
-    var t_sin = _sinusoidal_timestep_embed(timestep * cfg.time_factor, h)
-    var t_sin_dev = runner.rt.upload_f32(t_sin, 1, h)
-    var cond_dev = DeviceActHandle()
-    if n_cond > 0:
-        cond_dev = runner.rt.upload_f32(cond_tokens, n_cond, cfg.context_dim)
+        return DeviceActHandle()
 
     var s = runner.linear_act(x_dev, weights.x_embedder, 1001)
+    # Device-resident sinusoidal timestep embedding (sin_first=True matches Direct3D-V3, zero host upload!)
+    var t_sin_dev = runner.rt.timestep_emb_dev(timestep * cfg.time_factor, h, False, True)
     var t_emb = runner.linear_gelu_linear_act(t_sin_dev, weights.t_mlp_0, weights.t_mlp_2, 1002, 1003)
     runner.rt.release_act(t_sin_dev)
     var t_silu = runner.rt.silu_dev(t_emb)
@@ -839,7 +830,7 @@ def sparse_dit_forward_gpu(
 
         var mod = runner.linear_act(t_silu, blk.adaln, base_k + 1)
 
-        # 1. Fused adaLN-Zero + Windowed Self-Attention (QK-norm on device) + Gated Residual
+        # 1. Fused adaLN-Zero + FlashAttention Windowed Self-Attention (QK-norm on device) + Gated Residual
         var s_n1 = runner.rt.adaln_zero_dev(s, mod, shift_idx=0, scale_idx=1, per_row_mod=False)
         var qkv = runner.linear_act(s_n1, blk.qkv, base_k + 4)
         runner.rt.release_act(s_n1)
@@ -854,7 +845,7 @@ def sparse_dit_forward_gpu(
         runner.rt.gated_res_add_dev(s, att_out, mod, gate_idx=2, per_row_mod=False)
         runner.rt.release_act(att_out)
 
-        # 2. Device-Resident Cross-Attention
+        # 2. Device-Resident Tiled Cross-Attention
         if n_cond > 0:
             var s_n2 = runner.rt.layer_norm_dev(s)
             var cq = runner.linear_act(s_n2, blk.cross_q, base_k + 6)
@@ -880,18 +871,21 @@ def sparse_dit_forward_gpu(
             skips.append(runner.rt.clone_act(s))
 
     runner.rt.release_act(t_silu)
-    if n_cond > 0:
-        runner.rt.release_act(cond_dev)
     while len(skips) > 0:
         var sk_rem = skips.pop()
         runner.rt.release_act(sk_rem)
 
-    # PixelAttentionDecoder: view x_dev as [n_vox, in_channels] (zero copy!)
+    # PixelAttentionDecoder: view x_dev as [n_vox, in_channels] (zero copy, non-destructive clone view!)
     var n_vox = n_tok * p3
-    x_dev.rows = n_vox
-    x_dev.cols = cfg.in_channels
-    var px = runner.linear_act(x_dev, weights.dec_in, 8001)
-    runner.rt.release_act(x_dev)
+    var x_vox = DeviceActHandle()
+    x_vox.slot = x_dev.slot
+    x_vox.rows = n_vox
+    x_vox.cols = cfg.in_channels
+    x_vox.dtype = x_dev.dtype
+    x_vox.on_device = x_dev.on_device
+    if not x_dev.on_device:
+        x_vox.host = x_dev.host.copy()
+    var px = runner.linear_act(x_vox, weights.dec_in, 8001)
 
     var s_silu = runner.rt.silu_dev(s)
     runner.rt.release_act(s)
@@ -900,12 +894,10 @@ def sparse_dit_forward_gpu(
         ref pb = weights.dec_blocks[bi]
         var dk = 9000 + bi * 16
         var pmod = runner.linear_act(s_silu, pb.adaln, dk + 0)
-        # Reinterpret [n_tok, p3 * 6 * dh] as [n_vox, 6 * dh] (zero copy!)
         pmod.rows = n_vox
         pmod.cols = 6 * dh
 
         var mod_flat = runner.rt.adaln_zero_dev(px, pmod, shift_idx=0, scale_idx=1, per_row_mod=True)
-        # Reinterpret [n_vox, dh] as [n_tok, p3 * dh] (zero copy!)
         mod_flat.rows = n_tok
         mod_flat.cols = p3 * dh
         var compact = runner.linear_act(mod_flat, pb.compact_proj, dk + 1)
@@ -941,8 +933,46 @@ def sparse_dit_forward_gpu(
     var sdf_dev = runner.linear_act(final_in, weights.dec_out, 8002)
     runner.rt.release_act(final_in)
     runner.rt.clamp_dev(sdf_dev, Float32(-1.0), Float32(1.0))
+    sdf_dev.rows = n_tok
+    sdf_dev.cols = cfg.patch_dim()
+    runner._sync_stats()
+    return sdf_dev^
 
-    # Single device -> host download at end of full DiT + Decoder forward pass.
+
+def sparse_dit_forward_gpu(
+    mut runner: GpuSparseDiTRunner,
+    weights: SparseDiTWeights,
+    x_latents: List[Float32],
+    patch_coords: List[PatchCoord],
+    timestep: Float32,
+    cond_tokens: List[Float32],
+    n_cond: Int,
+) -> List[Float32]:
+    """End-to-end device-resident `SparseDiT` + `PixelAttentionDecoder` forward pass on `Gen3dGpuRuntime`."""
+    var cfg = weights.cfg
+    var n_tok = len(patch_coords)
+    if n_tok == 0:
+        return List[Float32]()
+    if not runner.has_gpu():
+        return sparse_dit_forward(weights, x_latents, patch_coords, timestep, cond_tokens, n_cond)
+
+    var win0 = calc_window_partition(patch_coords, cfg.window_size, 0)
+    var win1 = calc_window_partition(patch_coords, cfg.window_size, cfg.shift_window)
+    var pkey0 = 50000 + n_tok * 13 + cfg.window_size * 7
+    var pkey1 = pkey0 + 1
+
+    var x_dev = runner.rt.upload_f32(x_latents, n_tok, cfg.patch_dim())
+    var cond_dev = DeviceActHandle()
+    if n_cond > 0:
+        cond_dev = runner.rt.upload_f32(cond_tokens, n_cond, cfg.context_dim)
+
+    var sdf_dev = sparse_dit_forward_dev(
+        runner, weights, x_dev, patch_coords, timestep, cond_dev, n_cond, win0, win1, pkey0, pkey1
+    )
+    runner.rt.release_act(x_dev)
+    if n_cond > 0:
+        runner.rt.release_act(cond_dev)
+
     var sdf_out = runner.rt.download_f32(sdf_dev)
     runner.rt.release_act(sdf_dev)
     runner._sync_stats()
@@ -961,7 +991,11 @@ def sample_x0_gpu(
     cfg_high: Float32 = 1.0,
     seed: UInt64 = 2026,
 ) -> List[Float32]:
-    """Persistent-GPU x0-prediction diffusion sampler backed by `GpuSparseDiTRunner`."""
+    """100% GPU-resident x0-prediction diffusion sampler backed by `GpuSparseDiTRunner` (#084).
+
+    Uploads initial latents and conditioning tokens ONCE, runs ALL denoising steps (CFG +
+    x0-Euler step + Box-Muller Gaussian noise injection) strictly in VRAM with ZERO per-step
+    host-RAM roundtrips, and downloads the final SDF patch latents ONCE."""
     var n_tok = len(patch_coords)
     var pd = weights.cfg.patch_dim()
     var total = n_tok * pd
@@ -973,20 +1007,69 @@ def sample_x0_gpu(
         latents.append(_gauss_next(rng))
     var use_cfg = guidance_scale > Float32(1.0) and n_cond > 0
     var uncond = List[Float32](length=len(cond_tokens), fill=Float32(0.0))
+
+    if not runner.has_gpu():
+        for step in range(steps):
+            var t = Float32(step) / Float32(steps)
+            var t_next = Float32(step + 1) / Float32(steps)
+            var x_cond = sparse_dit_forward(weights, latents, patch_coords, t, cond_tokens, n_cond)
+            var pred: List[Float32]
+            if use_cfg and t < cfg_high and (cfg_low == Float32(0.0) or t > cfg_low):
+                var x_uncond = sparse_dit_forward(weights, latents, patch_coords, t, uncond, n_cond)
+                pred = List[Float32](capacity=total)
+                for i in range(total):
+                    var v = x_uncond[i] + guidance_scale * (x_cond[i] - x_uncond[i])
+                    pred.append(max(Float32(-1.0), min(Float32(1.0), v)))
+            else:
+                pred = x_cond^
+            for i in range(total):
+                var eps = _gauss_next(rng)
+                latents[i] = pred[i] * t_next + (Float32(1.0) - t_next) * eps
+        return latents^
+
+    var cfg = weights.cfg
+    var win0 = calc_window_partition(patch_coords, cfg.window_size, 0)
+    var win1 = calc_window_partition(patch_coords, cfg.window_size, cfg.shift_window)
+    var pkey0 = 50000 + n_tok * 13 + cfg.window_size * 7
+    var pkey1 = pkey0 + 1
+
+    # Upload ONCE before denoising loop!
+    var latents_dev = runner.rt.upload_f32(latents, n_tok, pd)
+    var cond_dev = DeviceActHandle()
+    var uncond_dev = DeviceActHandle()
+    if n_cond > 0:
+        cond_dev = runner.rt.upload_f32(cond_tokens, n_cond, cfg.context_dim)
+        if use_cfg:
+            uncond_dev = runner.rt.upload_f32(uncond, n_cond, cfg.context_dim)
+
+    # Zero per-step host-RAM roundtrips!
     for step in range(steps):
         var t = Float32(step) / Float32(steps)
         var t_next = Float32(step + 1) / Float32(steps)
-        var x_cond = sparse_dit_forward_gpu(runner, weights, latents, patch_coords, t, cond_tokens, n_cond)
-        var pred: List[Float32]
-        if use_cfg and t < cfg_high and (cfg_low == Float32(0.0) or t > cfg_low):
-            var x_uncond = sparse_dit_forward_gpu(runner, weights, latents, patch_coords, t, uncond, n_cond)
-            pred = List[Float32](capacity=total)
-            for i in range(total):
-                var v = x_uncond[i] + guidance_scale * (x_cond[i] - x_uncond[i])
-                pred.append(max(Float32(-1.0), min(Float32(1.0), v)))
+        var x_cond_dev = sparse_dit_forward_dev(
+            runner, weights, latents_dev, patch_coords, t, cond_dev, n_cond, win0, win1, pkey0, pkey1
+        )
+        var do_cfg = use_cfg and t < cfg_high and (cfg_low == Float32(0.0) or t > cfg_low)
+        if do_cfg:
+            var x_uncond_dev = sparse_dit_forward_dev(
+                runner, weights, latents_dev, patch_coords, t, uncond_dev, n_cond, win0, win1, pkey0, pkey1
+            )
+            runner.rt.x0_cfg_noise_step_dev(
+                latents_dev, x_cond_dev, x_uncond_dev, True, guidance_scale, t_next, seed, step
+            )
+            runner.rt.release_act(x_uncond_dev)
         else:
-            pred = x_cond^
-        for i in range(total):
-            var eps = _gauss_next(rng)
-            latents[i] = pred[i] * t_next + (Float32(1.0) - t_next) * eps
-    return latents^
+            runner.rt.x0_cfg_noise_step_dev(
+                latents_dev, x_cond_dev, x_cond_dev, False, Float32(1.0), t_next, seed, step
+            )
+        runner.rt.release_act(x_cond_dev)
+
+    # Download ONCE after all denoising steps complete!
+    var out = runner.rt.download_f32(latents_dev)
+    runner.rt.release_act(latents_dev)
+    if n_cond > 0:
+        runner.rt.release_act(cond_dev)
+        if use_cfg:
+            runner.rt.release_act(uncond_dev)
+    runner._sync_stats()
+    return out^

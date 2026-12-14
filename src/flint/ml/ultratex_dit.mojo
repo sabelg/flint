@@ -2,7 +2,8 @@
 
 An empty adapter path runs the plain base model. Use ratio=1 for dense attention.
 """
-from std.collections import Set
+from std.collections import Dict, List, Set
+from std.ffi import external_call
 from std.math import cos, exp, pow, sin, sqrt
 from std.memory import bitcast
 from flint.core.detsort import mix64
@@ -13,14 +14,19 @@ from flint.ml.tensor import Tensor, DT_F32
 from flint.ml.ultratex_attention import _selected_attention, _precision
 from flint.ml.ops import matmul_2d
 from flint.ml.vision_ops import weighted_linear
-from flint.ml.gen3d_gpu_runtime import DeviceActHandle
-from flint.ml.ultratex_gpu import UltraTexGpu
+from flint.ml.gen3d_gpu import (
+    _g3d_adapter_merge_bf16_kernel,
+    _g3d_euler_cfg_step_bf16_kernel,
+    _project_tiled,
+)
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime
+from flint.ml.gpu import TC_ACT_SILU
 from flint.ml.ultratex_gpu_attention import (
     gpu_sparse_attention,
     gpu_sparse_buffer,
 )
 from flint.ml.ultratex_gpu_blocks import DeviceRows, device_floats
-from max.gpu.host import DeviceBuffer
+from max.gpu.host import DeviceBuffer, DeviceContext
 
 
 def _tensor_sig(t: Tensor) -> UInt64:
@@ -220,7 +226,11 @@ struct UltraTexDiT(Movable):
     var single_depth: Int
     var context_width: Int
     var rank: Int
-    var gpu: List[UltraTexGpu]
+    var rt: Gen3dGpuRuntime
+    var base_weights: List[DeviceBuffer[DType.bfloat16]]
+    var base_names: Dict[String, Int]
+    var adapt_weights: List[DeviceBuffer[DType.bfloat16]]
+    var adapt_names: Dict[String, Int]
     var qk_gains: List[DeviceRows]
     var qk_ids: Dict[String, Int]
     var cached_txt_ids: Dict[UInt64, Int]
@@ -267,7 +277,11 @@ struct UltraTexDiT(Movable):
         self.double_depth = double_depth
         self.single_depth = single_depth
         self.context_width = context_width
-        self.gpu = List[UltraTexGpu]()
+        self.rt = Gen3dGpuRuntime(use_gpu=use_gpu, use_tensor_cores=True)
+        self.base_weights = List[DeviceBuffer[DType.bfloat16]]()
+        self.base_names = Dict[String, Int]()
+        self.adapt_weights = List[DeviceBuffer[DType.bfloat16]]()
+        self.adapt_names = Dict[String, Int]()
         self.qk_gains = List[DeviceRows]()
         self.qk_ids = Dict[String, Int]()
         self.cached_txt_ids = Dict[UInt64, Int]()
@@ -277,22 +291,19 @@ struct UltraTexDiT(Movable):
         self.cached_imrot = List[DeviceBuffer[DType.float32]]()
         self.cached_allrot_sig = UInt64(0)
         self.cached_allrot = List[DeviceBuffer[DType.float32]]()
-        if use_gpu:
-            self.gpu.append(UltraTexGpu())
-            var shared_ctx = self.gpu[0].ctx
-            self.gpu.append(UltraTexGpu(shared_ctx))
         self.rank = rank
         self.ratio = ratio
         self.pool = JobPool()
         _ = self.pool.start(default_worker_count())
 
+    def _ctx(self) -> DeviceContext:
+        return self.rt.gpu.value().ctx
+
     def load_adapter(mut self, path: String) raises:
-        """Switch material tasks while retaining the resident FLUX.2 backbone.
-        """
+        """Switch material tasks while retaining the resident FLUX.2 backbone on `Gen3dGpuRuntime` (#084)."""
         var next = SafeTensorWeights(path, 2 << 30)
-        if len(self.gpu):
-            var shared_ctx = self.gpu[0].ctx
-            self.gpu[1] = UltraTexGpu(shared_ctx)
+        self.adapt_weights.clear()
+        self.adapt_names.clear()
         if len(self.merged):
             self.base.discard_private_changes()
             self.merged.clear()
@@ -338,15 +349,70 @@ struct UltraTexDiT(Movable):
         _ = b.fptr()
         self.merged.add(key)
 
+    def _upload_bf16_weight(
+        mut self, key: String, co: Int, k: Int, adapt: Bool
+    ) raises -> Int:
+        """Upload & cache a BF16 weight matrix (with optional GPU LoRA merge) directly on `Gen3dGpuRuntime` (#084)."""
+        if adapt:
+            var existing = self.adapt_names.get(key, -1)
+            if existing >= 0:
+                return existing
+        else:
+            var existing = self.base_names.get(key, -1)
+            if existing >= 0:
+                return existing
+        var device = self._ctx()
+        var offset, dtype = self.base.storage(key + ".weight", [co, k])
+        var buf = device.enqueue_create_buffer[DType.bfloat16](co * k)
+        var host = device.enqueue_create_host_buffer[DType.bfloat16](co * k)
+        if dtype == "BF16":
+            _ = external_call["memcpy", Int](Int(host.unsafe_ptr()), self.base.address() + offset, 2 * co * k)
+        else:
+            var w = self.base.tensor(key + ".weight", [co, k])
+            for i in range(len(w.f)):
+                host[i] = BFloat16(w.f[i])
+        device.enqueue_copy(buf, host)
+        device.synchronize()
+        if adapt:
+            var prefix = "base_model.model." + key + ".lora_"
+            var down_t = self.adapters[0].tensor(prefix + "A.default.weight", [self.rank, k])
+            var up_t = self.adapters[0].tensor(prefix + "B.default.weight", [co, self.rank])
+            var down = device.enqueue_create_buffer[DType.float32](len(down_t.f))
+            with down.map_to_host() as hd:
+                for i in range(len(down_t.f)):
+                    var bits = bitcast[DType.uint32](down_t.f[i])
+                    hd[i] = bitcast[DType.float32]((bits + 4095 + ((bits >> 13) & 1)) & 0xFFFFE000)
+            var up = device.enqueue_create_buffer[DType.float32](len(up_t.f))
+            with up.map_to_host() as hu:
+                for i in range(len(up_t.f)):
+                    var bits = bitcast[DType.uint32](up_t.f[i])
+                    hu[i] = bitcast[DType.float32]((bits + 4095 + ((bits >> 13) & 1)) & 0xFFFFE000)
+            var warps = ((co + 15) // 16) * ((k + 7) // 8)
+            device.enqueue_function[_g3d_adapter_merge_bf16_kernel](
+                down.unsafe_ptr(), up.unsafe_ptr(), buf.unsafe_ptr(),
+                Int32(co), Int32(k), Int32(self.rank),
+                grid_dim=(warps + 3) // 4, block_dim=128,
+            )
+            var id = len(self.adapt_weights)
+            self.adapt_weights.append(buf^)
+            self.adapt_names[key] = id
+            return id
+        var id = len(self.base_weights)
+        self.base_weights.append(buf^)
+        self.base_names[key] = id
+        return id
+
     def _linear(
         mut self, x: Tensor, key: String, co: Int, lora: Bool = False
     ) raises -> Tensor:
         var adapt = lora and len(self.adapters) > 0
+        if self.rt.has_gpu():
+            var dx = DeviceRows.upload(self._ctx(), x)
+            var dy = self._device_linear(dx, key, co, lora)
+            return dy.host()
         if self.bf16 and adapt:
             self._merge(key, co, x.shape[1])
-        var out = self.gpu[Int(adapt)].linear(self.base, x, key, co) if len(
-            self.gpu
-        ) else weighted_linear(self.base, self.pool, x, key, co, False)
+        var out = weighted_linear(self.base, self.pool, x, key, co, False)
         if self.bf16:
             for i in range(len(out.f)):
                 out.f[i] = Float32(BFloat16(out.f[i]))
@@ -377,10 +443,10 @@ struct UltraTexDiT(Movable):
         if (
             self.bf16
             and d == 128
-            and len(self.gpu)
-            and self.gpu[0].ctx.target.is_nvidia_gpu()
+            and self.rt.has_gpu()
+            and self._ctx().target.is_nvidia_gpu()
         ):
-            return gpu_sparse_attention(self.gpu[0].ctx, qkv, self.heads, keep)
+            return gpu_sparse_attention(self._ctx(), qkv, self.heads, keep)
         # Parallelize independent heads. Bound simultaneous Q/K/V scratch at
         # high resolution and avoid nested worker dispatch within each head.
         var lanes = min(self.heads, max(1, (128 << 20) // (4 * 4 * n * d)))
@@ -427,18 +493,27 @@ struct UltraTexDiT(Movable):
         mut self, x: DeviceRows, key: String, co: Int, lora: Bool = False
     ) raises -> DeviceRows:
         var adapt = lora and len(self.adapters) > 0
-        var bank = Int(adapt)
-        var weight = (
-            self.gpu[bank]
-            .adapted_weight_id(
-                self.base, self.adapters[0], key, co, x.cols, self.rank
-            ) if adapt else self.gpu[bank]
-            .weight_id(self.base, key, co, x.cols)
+        var id = self._upload_bf16_weight(key, co, x.cols, adapt)
+        var device = self._ctx()
+        var w_addr = Int(self.adapt_weights[id].unsafe_ptr()) if adapt else Int(self.base_weights[id].unsafe_ptr())
+        var dst = DeviceRows.empty(device, x.rows, co)
+        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0 and device.target.is_nvidia_gpu():
+            device.enqueue_function[_project_tiled[DType.bfloat16]](
+                x.buf.unsafe_ptr(),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=w_addr),
+                dst.buf.unsafe_ptr(),
+                Int32(x.rows),
+                Int32(x.cols),
+                Int32(co),
+                grid_dim=((co + 63) // 64, (x.rows + 63) // 64),
+                block_dim=128,
+            )
+            self.rt.gpu_products += 1
+            self.rt.gpu_ops += 1
+            return dst^
+        self.rt.bf16_linear_ptr_dev(
+            Int(x.buf.unsafe_ptr()), w_addr, Int(dst.buf.unsafe_ptr()), x.rows, x.cols, co
         )
-        if x.rows >= 32 and co % 32 == 0 and x.cols % 32 == 0:
-            return x.project(self.gpu[bank], weight, co)
-        var dst = DeviceRows.empty(self.gpu[bank].ctx, x.rows, co)
-        self.gpu[bank]._launch_bf16_proj(x.buf, weight, dst.buf, x.rows, x.cols, co)
         return dst^
 
     def _ensure_qk_gain(mut self, key: String) raises -> Int:
@@ -452,7 +527,7 @@ struct UltraTexDiT(Movable):
                 gains.f[c + 128] = k.f[c]
             id = len(self.qk_gains)
             self.qk_ids[key] = id
-            self.qk_gains.append(DeviceRows.upload(self.gpu[0].ctx, gains))
+            self.qk_gains.append(DeviceRows.upload(self._ctx(), gains))
         return id
 
     def _device_rotate(
@@ -462,14 +537,14 @@ struct UltraTexDiT(Movable):
         key: String,
     ) raises:
         var id = self._ensure_qk_gain(key)
-        x.rotate(self.gpu[0].ctx, rot, self.qk_gains[id], self.heads)
+        x.rotate(self._ctx(), rot, self.qk_gains[id], self.heads)
 
     def _device_attention(self, x: DeviceRows) raises -> DeviceRows:
         var keep = Int(self.ratio * Float32((x.rows + 63) // 64))
         if keep < 1:
             raise Error("Sparse attention selected zero key blocks")
         return DeviceRows(
-            gpu_sparse_buffer(self.gpu[0].ctx, x.buf, x.rows, self.heads, keep),
+            gpu_sparse_buffer(self._ctx(), x.buf, x.rows, self.heads, keep),
             x.rows,
             self.width,
         )
@@ -477,7 +552,7 @@ struct UltraTexDiT(Movable):
     def _device_double_res(
         mut self, mut x: DeviceRows, y: DeviceRows, m: DeviceRows, key: String
     ) raises:
-        var device = self.gpu[0].ctx
+        var device = self._ctx()
         x.residual(
             device,
             self._device_linear(y, key + "_attn.proj", self.width, True),
@@ -495,13 +570,13 @@ struct UltraTexDiT(Movable):
         )
 
     def can_run_device(self) -> Bool:
-        """True when this DiT can execute full BF16 diffusion steps strictly GPU-resident."""
+        """True when this DiT can execute full BF16 diffusion steps strictly GPU-resident on `Gen3dGpuRuntime` (#084)."""
         var d = self.width // self.heads
         return (
             self.bf16
             and d == 128
-            and len(self.gpu) > 0
-            and self.gpu[0].ctx.target.is_nvidia_gpu()
+            and self.rt.has_gpu()
+            and self._ctx().target.is_nvidia_gpu()
             and self.context_width % 32 == 0
         )
 
@@ -511,7 +586,7 @@ struct UltraTexDiT(Movable):
         var slot = self.cached_txt_ids.get(sig, -1)
         if slot >= 0:
             return slot
-        var device = self.gpu[0].ctx
+        var device = self._ctx()
         var n_txt = ctx.shape[0]
         var txt_ids = Tensor.zeros([n_txt, 4])
         for i in range(n_txt):
@@ -529,7 +604,7 @@ struct UltraTexDiT(Movable):
         mut self, image_ids: Tensor, txt_slot: Int, txt_rows: Int, d: Int
     ) raises:
         """Cache `imrot` and concatenated `allrot` (`DeviceBuffer`) on-device across steps."""
-        var device = self.gpu[0].ctx
+        var device = self._ctx()
         var im_sig = _tensor_sig(image_ids)
         if len(self.cached_imrot) == 0 or self.cached_imrot_sig != im_sig:
             var imrot_host = _angles(image_ids, d)
@@ -566,7 +641,7 @@ struct UltraTexDiT(Movable):
     ) raises -> DeviceRows:
         """Strictly GPU-resident velocity pass using cached `txt_in`/`txrot`/`imrot`/`allrot`
         and device-resident modulation `DeviceRows` with zero host copies or syncs."""
-        var device = self.gpu[0].ctx
+        var device = self._ctx()
         var n_img = image_rows.rows
         var n_txt = self.cached_txt_in[txt_slot].rows
         var img = self._device_linear(image_rows, "img_in", self.width)
@@ -628,25 +703,20 @@ struct UltraTexDiT(Movable):
         ctx: Tensor,
         time: Float32,
     ) raises -> DeviceRows:
-        """Compute velocity for GPU-resident `image_rows` returning GPU-resident `DeviceRows`.
-
-        Caches `txt_in`, `txrot`, `imrot`, and `allrot` on-device across diffusion steps and
-        keeps `time_in` + all four AdaLN modulation projections strictly in `DeviceRows`.
-        """
+        """Compute velocity for GPU-resident `image_rows` returning GPU-resident `DeviceRows` directly on `Gen3dGpuRuntime` (#084)."""
         var d = self.width // self.heads
         var txt_slot = self._ensure_cached_txt_device(ctx, d)
         self._ensure_cached_rots_device(image_ids, txt_slot, ctx.shape[0], d)
 
-        # Generate sinusoidal [1, 256] timestep embedding 100% on GPU (zero per-step host upload, #084).
-        var device = self.gpu[0].ctx
-        var t_act = self.gpu[0].rt.timestep_emb_dev(time * Float32(1000.0), 256, self.bf16)
+        var device = self._ctx()
+        var t_act = self.rt.timestep_emb_dev(time * Float32(1000.0), 256, self.bf16)
         var t_dev = DeviceRows.empty(device, 1, 256)
-        self.gpu[0].rt.f32_to_bf16_ptr_dev(self.gpu[0].rt.device_ptr(t_act), Int(t_dev.buf.unsafe_ptr()), 256)
-        self.gpu[0].rt.release_act(t_act)
+        self.rt.f32_to_bf16_ptr_dev(self.rt.device_ptr(t_act), Int(t_dev.buf.unsafe_ptr()), 256)
+        self.rt.release_act(t_act)
         var vec_dev = self._device_linear(t_dev, "time_in.in_layer", self.width)
-        self.gpu[0].silu_bf16_inplace(vec_dev.buf, vec_dev.rows * vec_dev.cols)
+        self.rt.bf16_activate_ptr_dev(Int(vec_dev.buf.unsafe_ptr()), Int(vec_dev.buf.unsafe_ptr()), vec_dev.rows * vec_dev.cols, TC_ACT_SILU, False)
         vec_dev = self._device_linear(vec_dev, "time_in.out_layer", self.width)
-        self.gpu[0].silu_bf16_inplace(vec_dev.buf, vec_dev.rows * vec_dev.cols)
+        self.rt.bf16_activate_ptr_dev(Int(vec_dev.buf.unsafe_ptr()), Int(vec_dev.buf.unsafe_ptr()), vec_dev.rows * vec_dev.cols, TC_ACT_SILU, False)
 
         var im = self._device_linear(
             vec_dev, "double_stream_modulation_img.lin", 6 * self.width
@@ -675,18 +745,18 @@ struct UltraTexDiT(Movable):
         var n_img = x_dev.rows
         var n_cols = x_dev.cols
         var total = n_img * n_cols
-        var device = self.gpu[0].ctx
+        var device = self._ctx()
         var in_rows = DeviceRows.empty(device, n_img, n_cols)
-        self.gpu[0].rt.f32_to_bf16_ptr_dev(self.gpu[0].rt.device_ptr(x_dev), Int(in_rows.buf.unsafe_ptr()), total)
+        self.rt.f32_to_bf16_ptr_dev(self.rt.device_ptr(x_dev), Int(in_rows.buf.unsafe_ptr()), total)
         var vel_rows = self.velocity_device(in_rows, image_ids, ctx, time)
         var out_act = DeviceActHandle()
         out_act.rows = vel_rows.rows
         out_act.cols = vel_rows.cols
         var out_n = out_act.numel()
-        if self.gpu[0].rt.has_gpu() and out_n > 0:
-            ref gm = self.gpu[0].rt.gpu.value()
-            var slot = gm.alloc_bytes(out_n * 4)
-            self.gpu[0].rt.bf16_to_f32_ptr_dev(Int(vel_rows.buf.unsafe_ptr()), Int(gm.ptr_bytes(slot)), out_n)
+        if self.rt.has_gpu() and out_n > 0:
+            var slot = self.rt.gpu.value().alloc_bytes(out_n * 4)
+            var dst_addr = Int(self.rt.gpu.value().ptr_bytes(slot))
+            self.rt.bf16_to_f32_ptr_dev(Int(vel_rows.buf.unsafe_ptr()), dst_addr, out_n)
             out_act.slot = slot
             out_act.on_device = True
             return out_act^
@@ -708,20 +778,25 @@ struct UltraTexDiT(Movable):
         var n_img = x_init.rows
         var n_cols = x_init.cols
         var total = n_img * n_cols
-        var device = self.gpu[0].ctx
+        var device = self._ctx()
         var cur = DeviceRows.empty(device, n_img, n_cols)
-        self.gpu[0].rt.f32_to_bf16_ptr_dev(self.gpu[0].rt.device_ptr(x_init), Int(cur.buf.unsafe_ptr()), total)
+        self.rt.f32_to_bf16_ptr_dev(self.rt.device_ptr(x_init), Int(cur.buf.unsafe_ptr()), total)
         for s in range(n_steps):
             var t = Float32(1.0) - Float32(s) * dt
             var vel = self.velocity_device(cur, image_ids, ctx, t)
-            self.gpu[0].euler_cfg_step_dev(cur.buf, vel.buf, vel.buf, total, Float32(1.0), -dt, False)
+            device.enqueue_function[_g3d_euler_cfg_step_bf16_kernel](
+                cur.buf.unsafe_ptr(), vel.buf.unsafe_ptr(), vel.buf.unsafe_ptr(),
+                Int32(total), Float32(1.0), -dt, Int32(0),
+                grid_dim=(total + 255) // 256, block_dim=256,
+            )
+            self.rt.gpu_ops += 1
         var out_act = DeviceActHandle()
         out_act.rows = cur.rows
         out_act.cols = cur.cols
-        if self.gpu[0].rt.has_gpu() and total > 0:
-            ref gm = self.gpu[0].rt.gpu.value()
-            var slot = gm.alloc_bytes(total * 4)
-            self.gpu[0].rt.bf16_to_f32_ptr_dev(Int(cur.buf.unsafe_ptr()), Int(gm.ptr_bytes(slot)), total)
+        if self.rt.has_gpu() and total > 0:
+            var slot = self.rt.gpu.value().alloc_bytes(total * 4)
+            var dst_addr = Int(self.rt.gpu.value().ptr_bytes(slot))
+            self.rt.bf16_to_f32_ptr_dev(Int(cur.buf.unsafe_ptr()), dst_addr, total)
             out_act.slot = slot
             out_act.on_device = True
             return out_act^
@@ -758,7 +833,7 @@ struct UltraTexDiT(Movable):
         ):
             raise Error("Invalid denoiser tensor storage")
         if self.can_run_device():
-            var img_dev = DeviceRows.upload(self.gpu[0].ctx, image)
+            var img_dev = DeviceRows.upload(self._ctx(), image)
             return self.velocity_device(img_dev, image_ids, ctx, time).host()
         var d = self.width // self.heads
         var txt_ids = Tensor.zeros([ctx.shape[0], 4])

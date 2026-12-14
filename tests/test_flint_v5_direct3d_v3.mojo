@@ -186,12 +186,21 @@ def test_sparse_dit_forward_x0_sampler_and_end_to_end() raises:
     for i in range(len(pred)):
         assert_true(abs(pred_gpu[i] - pred[i]) < Float32(1.0e-3))
     if gpu_runner.has_gpu():
-        # Strictly 3 input uploads (x_latents, t_sin, cond_tokens) and 1 final download across all DiT + Decoder blocks!
-        assert_equal(gpu_runner.rt.host_uploads, 3)
+        # Strictly 2 input uploads (x_latents, cond_tokens — t_sin generated on GPU!) and 1 final download!
+        assert_equal(gpu_runner.rt.host_uploads, 2)
         assert_equal(gpu_runner.rt.host_downloads, 1)
         assert_true(gpu_runner.gpu_resident_ops > 20)
-    var s_gpu = sample_x0_gpu(gpu_runner, weights, patches, cond, 4, steps=2, guidance_scale=2.0, seed=42)
+        assert_true(len(gpu_runner.rt.win_table_cache) >= 2, "Window partition tables must be cached by integer key")
+
+    # 100% GPU-resident multi-step CFG x0 sampler: ZERO per-step host uploads/downloads!
+    gpu_runner.rt.reset_counters()
+    var s_gpu = sample_x0_gpu(gpu_runner, weights, patches, cond, 4, steps=3, guidance_scale=2.0, seed=42)
     assert_equal(len(s_gpu), len(patches) * cfg.patch_dim())
+    if gpu_runner.has_gpu():
+        # Strictly 3 initial uploads (latents, cond, uncond) and 1 final download across ALL 3 CFG steps!
+        assert_equal(gpu_runner.rt.host_uploads, 3)
+        assert_equal(gpu_runner.rt.host_downloads, 1)
+        assert_true(gpu_runner.gpu_resident_ops > 100)
 
     # Multi-step x0-prediction CFG sampler runs deterministically
     var s1 = sample_x0(weights, patches, cond, 4, steps=3, guidance_scale=4.0, seed=42)

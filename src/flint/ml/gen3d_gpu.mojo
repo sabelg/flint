@@ -436,11 +436,12 @@ def gen3d_sparse_subm_conv3d_dev(
     taps: Int,
     weight_key: Int,
     half_round: Bool = False,
+    map_key: Int = 0,
 ) -> DeviceActHandle:
     """Device-resident sparse submanifold 3D convolution on `Gen3dGpuRuntime`.
 
     Operates directly on `DeviceActHandle` `x [in_rows, ci]` using resident weights
-    `[co, taps, ci]` and neighbor table `[out_rows, taps]` (`-1` for empty voxel slots),
+    `[co, taps, ci]` and integer-key-cached neighbor table `[out_rows, taps]` (`-1` for empty voxel slots),
     falling back deterministically on CPU when no MAX GPU hardware context is present."""
     var out = DeviceActHandle()
     out.rows = out_rows
@@ -450,23 +451,29 @@ def gen3d_sparse_subm_conv3d_dev(
     var total = out_rows * co
     if x.on_device and rt.gpu and total > 0 and ci > 0 and taps > 0 and len(neighbor_map) >= out_rows * taps:
         try:
+            var map_slot = -1
+            var map_addr = 0
+            if map_key != 0:
+                map_addr = rt.cache_int32_table(map_key, neighbor_map)
             ref gm = rt.gpu.value()
             var widx = gm.weight(weight_key * 4 + 1, w_ptr, co, taps * ci, False)
             var pw = gm.wptr(widx)
             var pb = pw
             if has_bias and b_ptr != 0:
                 pb = gm.wptr(gm.weight(weight_key * 4 + 2, b_ptr, 1, co, False))
-            var map_bytes = len(neighbor_map) * 4
-            var map_slot = gm.alloc_bytes(map_bytes)
-            gm.upload_bytes(map_slot, Int(neighbor_map.unsafe_ptr()), map_bytes)
-            var pmap = G3D_IP(unsafe_from_address=Int(gm.ptr_bytes(map_slot)))
-            var s_out = gm.alloc(total)
+            if map_addr == 0:
+                var map_bytes = len(neighbor_map) * 4
+                map_slot = gm.alloc_bytes(map_bytes)
+                gm.upload_bytes(map_slot, Int(neighbor_map.unsafe_ptr()), map_bytes)
+                map_addr = Int(gm.ptr_bytes(map_slot))
+            var pmap = G3D_IP(unsafe_from_address=map_addr)
+            var s_out = gm.alloc_bytes(total * 4)
             gm.ctx.enqueue_function[_g3d_sparse_subm_conv3d_f32_kernel](
-                gm.ptr(x.slot),
+                gm.ptr_as_fp_bytes(x.slot),
                 pw,
                 pb,
                 pmap,
-                gm.ptr(s_out),
+                gm.ptr_as_fp_bytes(s_out),
                 Int32(out_rows),
                 Int32(ci),
                 Int32(co),
@@ -476,7 +483,8 @@ def gen3d_sparse_subm_conv3d_dev(
                 grid_dim=(total + _G3D_EW - 1) // _G3D_EW,
                 block_dim=_G3D_EW,
             )
-            gm.release_bytes(map_slot)
+            if map_slot >= 0:
+                gm.release_bytes(map_slot)
             out.slot = s_out
             out.on_device = True
             rt.gpu_products += 1
@@ -519,10 +527,12 @@ def gen3d_segmented_attention_dev(
     dim: Int,
     segments: List[Int32],
     half_round: Bool = False,
+    seg_key: Int = 0,
 ) -> DeviceActHandle:
     """Device-resident variable-length segmented multi-head attention on `Gen3dGpuRuntime`.
 
-    Each query row `r` attends exclusively to keys in `[segments[2*r], segments[2*r + 1])`.
+    Each query row `r` attends exclusively to keys in `[segments[2*r], segments[2*r + 1])`
+    with integer-key-cached segment tables (`seg_key != 0`, #084).
     Supports `dim <= 128` on GPU and arbitrary `dim` on CPU fallback."""
     var out = DeviceActHandle()
     out.rows = q.rows
@@ -539,17 +549,23 @@ def gen3d_segmented_attention_dev(
         and len(segments) >= 2 * q.rows
     ):
         try:
+            var seg_slot = -1
+            var seg_addr = 0
+            if seg_key != 0:
+                seg_addr = rt.cache_int32_table(seg_key, segments)
             ref gm = rt.gpu.value()
-            var seg_bytes = len(segments) * 4
-            var seg_slot = gm.alloc_bytes(seg_bytes)
-            gm.upload_bytes(seg_slot, Int(segments.unsafe_ptr()), seg_bytes)
-            var pseg = G3D_IP(unsafe_from_address=Int(gm.ptr_bytes(seg_slot)))
-            var s_out = gm.alloc(total)
+            if seg_addr == 0:
+                var seg_bytes = len(segments) * 4
+                seg_slot = gm.alloc_bytes(seg_bytes)
+                gm.upload_bytes(seg_slot, Int(segments.unsafe_ptr()), seg_bytes)
+                seg_addr = Int(gm.ptr_bytes(seg_slot))
+            var pseg = G3D_IP(unsafe_from_address=seg_addr)
+            var s_out = gm.alloc_bytes(total * 4)
             var row_blocks = (q.rows + _G3D_SEG_ROWS - 1) // _G3D_SEG_ROWS
             var hr = Int32(1 if half_round else 0)
             if dim <= 64:
                 gm.ctx.enqueue_function[_g3d_segment_attention_kernel[64]](
-                    gm.ptr(q.slot), gm.ptr(kv.slot), gm.ptr(s_out), pseg,
+                    gm.ptr_as_fp_bytes(q.slot), gm.ptr_as_fp_bytes(kv.slot), gm.ptr_as_fp_bytes(s_out), pseg,
                     Int32(q.rows), Int32(heads), Int32(dim),
                     Int32(q.cols), Int32(q_off), Int32(kv.cols), Int32(k_off), Int32(v_off),
                     scale, Int32(row_blocks), hr,
@@ -557,13 +573,14 @@ def gen3d_segmented_attention_dev(
                 )
             else:
                 gm.ctx.enqueue_function[_g3d_segment_attention_kernel[128]](
-                    gm.ptr(q.slot), gm.ptr(kv.slot), gm.ptr(s_out), pseg,
+                    gm.ptr_as_fp_bytes(q.slot), gm.ptr_as_fp_bytes(kv.slot), gm.ptr_as_fp_bytes(s_out), pseg,
                     Int32(q.rows), Int32(heads), Int32(dim),
                     Int32(q.cols), Int32(q_off), Int32(kv.cols), Int32(k_off), Int32(v_off),
                     scale, Int32(row_blocks), hr,
                     grid_dim=row_blocks * heads, block_dim=_G3D_SEG_ROWS,
                 )
-            gm.release_bytes(seg_slot)
+            if seg_slot >= 0:
+                gm.release_bytes(seg_slot)
             out.slot = s_out
             out.on_device = True
             rt.gpu_ops += 1

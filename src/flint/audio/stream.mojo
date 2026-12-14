@@ -24,7 +24,6 @@ from std.collections import List
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
 from flint.core.memory import MEM_AUDIO, global_flint_heap
-from flint.assets.flpk_v3 import AUDIO_STREAM_PAGE_BYTES, crc64_ecma_ptr, _ptr_u64
 from flint.platform.os import open_read, close_fd, file_size, os_sleep_ms
 from flint.audio.qoa import (
     QOA_MAGIC,
@@ -37,7 +36,9 @@ from flint.audio.qoa import (
 )
 from flint.audio.opus import (
     FLOPUS_MAGIC,
+    FlpkVerifiedReader,
     OpusStreamCursor,
+    _flpk_pread_raw,
     probe_flopus_header_bytes,
     probe_opus_region_fd,
 )
@@ -256,35 +257,8 @@ def _dup_fd_cloexec(src_fd: Int) -> Int:
 
 
 def _pread_fd(fd: Int, dst_addr: Int, count: Int, offset: Int) -> Int:
-    """Reads up to `count` bytes at `offset`; returns bytes read (short only at EOF).
-    Guarded by `CompilationTarget` for Linux/macOS POSIX `pread` (safe no-op on non-POSIX)."""
-    comptime if CompilationTarget.is_linux() or CompilationTarget.is_macos():
-        var done = 0
-        while done < count:
-            var got = Int(
-                external_call["pread", Int64](
-                    Int32(fd), dst_addr + done, Int64(count - done), Int64(offset + done)
-                )
-            )
-            if got < 0:
-                var err = 0
-                comptime if CompilationTarget.is_linux():
-                    err = Int(external_call["__errno_location", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-                elif CompilationTarget.is_macos():
-                    err = Int(external_call["__error", Pointer[Int32, origin=MutAnyOrigin]]()[unsafe_offset=0])
-                if err == 4:
-                    continue
-                return done
-            if got == 0:
-                return done
-            done += got
-        return done
-    else:
-        _ = fd
-        _ = dst_addr
-        _ = count
-        _ = offset
-        return 0
+    """Delegates positioned read to unified `FlpkVerifiedReader` (`_flpk_pread_raw`, POSIX `pread` + non-POSIX `lseek`+`read` fallback, `#058`)."""
+    return _flpk_pread_raw(fd, dst_addr, count, offset)
 
 
 @always_inline
@@ -462,8 +436,7 @@ struct _StreamProducer(Movable):
     var qoa_cached_len: Int
     var region_start: Int
     var checksums_offset: Int
-    var cached_page: Int
-    var page_buffer: List[UInt8]
+    var reader: FlpkVerifiedReader
     var ring_channels: Int
     var vorbis_cursor: VorbisStreamCursor
     var vorbis_scratch: List[Float32]
@@ -487,8 +460,7 @@ struct _StreamProducer(Movable):
         self.qoa_cached_len = 0
         self.region_start = 0
         self.checksums_offset = -1
-        self.cached_page = -1
-        self.page_buffer = List[UInt8]()
+        self.reader = FlpkVerifiedReader()
         self.ring_channels = 2
         self.vorbis_cursor = VorbisStreamCursor()
         self.vorbis_scratch = List[Float32]()
@@ -496,32 +468,8 @@ struct _StreamProducer(Movable):
         self.opus_scratch = List[Float32]()
 
     def read_samples(mut self, dest: Int, count: Int, offset: Int) -> Int:
-        if offset < self.region_start or count < 0 or offset > self.file_bytes - count:
-            return 0
-        if self.checksums_offset < 0:
-            return _pread_fd(self.fd, dest, count, offset)
-        var done = 0
-        while done < count:
-            var rel = offset + done - self.region_start
-            var index = rel // AUDIO_STREAM_PAGE_BYTES
-            var base = self.region_start + index * AUDIO_STREAM_PAGE_BYTES
-            var size = min(AUDIO_STREAM_PAGE_BYTES, self.file_bytes - base)
-            if self.cached_page != index:
-                self.cached_page = -1
-                var expected = Array[UInt8, 8](fill=0)
-                var addr = Int(self.page_buffer.unsafe_ptr())
-                if (
-                    _pread_fd(self.fd, Int(Pointer(to=expected)), 8, self.checksums_offset + index * 8) != 8
-                    or _pread_fd(self.fd, addr, size, base) != size
-                    or crc64_ecma_ptr(addr, size, 0) != _ptr_u64(Int(Pointer(to=expected)), 0)
-                ):
-                    return done
-                self.cached_page = index
-            var page_pos = rel % AUDIO_STREAM_PAGE_BYTES
-            var take = min(count - done, size - page_pos)
-            _ = external_call["memcpy", Int](dest + done, Int(self.page_buffer.unsafe_ptr()) + page_pos, take)
-            done += take
-        return done
+        """Delegates `.flpk` CRC-64 verified reads to single canonical `FlpkVerifiedReader` (`#058`)."""
+        return self.reader.read_verified(dest, count, offset)
 
 
 struct AudioStreamPool(Movable):
@@ -609,9 +557,7 @@ struct AudioStreamPool(Movable):
         p.file_bytes = info.file_bytes
         p.region_start = info.region_start
         p.checksums_offset = info.checksums_offset
-        p.cached_page = -1
-        if info.checksums_offset >= 0 and len(p.page_buffer) < AUDIO_STREAM_PAGE_BYTES:
-            p.page_buffer.resize(AUDIO_STREAM_PAGE_BYTES, 0)
+        p.reader.bind(fd, info.region_start, info.file_bytes, info.checksums_offset, info.path)
         p.looping = looping
         p.qoa_cached_frame = -1
         p.qoa_cached_len = 0

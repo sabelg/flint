@@ -200,23 +200,21 @@ def encode_voice_frame_opus(
     return encode_voice_frame_opus_with(enc, pcm, seq, aead_key, nonce_salt)
 
 
-def decode_voice_frame_opus_with(
-    mut dec: OpusDecoder,
+def _extract_voip_opus_payload(
     packet: List[UInt8],
     aead_key: Optional[AeadKey] = None,
     nonce_salt: UInt32 = 0,
-) -> Tuple[UInt16, List[Int16]]:
-    """Decodes an RFC 6716 Opus (optionally AEAD-encrypted) VOIP frame through the unified
-    `decode_opus_packet_toc` RFC 6716 CELT decoder path using a persistent `OpusDecoder` (`#058`)."""
+) -> Tuple[Bool, UInt16, Int, List[UInt8]]:
+    """Validates and (if AEAD) decrypts an Opus VOIP frame header without advancing stateful `OpusDecoder`."""
     if len(packet) < 6:
-        return (UInt16(0), List[Int16]())
+        return (False, UInt16(0), 0, List[UInt8]())
     var seq = UInt16(packet[0]) | (UInt16(packet[1]) << UInt16(8))
     var sr = Int(packet[2]) * 1000
     var magic = packet[3]
     var opus_payload = List[UInt8]()
     if magic == VOIP_FRAME_MAGIC_OPUS_AEAD:
         if not aead_key or len(packet) < 4 + AEAD_TAG_BYTES + 2:
-            return (seq, List[Int16]())
+            return (False, seq, sr, List[UInt8]())
         var ct_len = len(packet) - 4 - AEAD_TAG_BYTES
         var ok = aead_open_raw(
             aead_key.value(),
@@ -231,19 +229,30 @@ def decode_voice_frame_opus_with(
             opus_payload,
         )
         _ = packet[0]
-        if not ok:
-            return (seq, List[Int16]())
+        if not ok or len(opus_payload) < 2:
+            return (False, seq, sr, List[UInt8]())
     elif magic == VOIP_FRAME_MAGIC_OPUS:
         opus_payload = List[UInt8](capacity=len(packet) - 4)
         for i in range(4, len(packet)):
             opus_payload.append(packet[i])
+        if len(opus_payload) < 2:
+            return (False, seq, sr, List[UInt8]())
     else:
-        return (seq, List[Int16]())
+        return (False, seq, sr, List[UInt8]())
+    return (True, seq, sr, opus_payload^)
+
+
+def _decode_opus_payload_to_i16(
+    mut dec: OpusDecoder,
+    opus_payload: List[UInt8],
+    sr: Int,
+) -> List[Int16]:
+    """Decodes an extracted RFC 6716 Opus payload through stateful `dec` and converts to `Int16` PCM."""
     if sr > 0 and dec.sample_rate != sr:
         dec.sample_rate = sr
     var res = decode_opus_packet_toc(dec, opus_payload, rfc6716_celt=True)
     if not res[0]:
-        return (seq, List[Int16]())
+        return List[Int16]()
     var f32_pcm = (
         _opus_resample_interleaved(res[3], res[2], res[1], dec.sample_rate)
         if (dec.sample_rate > 0 and res[1] != dec.sample_rate)
@@ -253,7 +262,22 @@ def decode_voice_frame_opus_with(
     for i in range(len(f32_pcm)):
         var q = Int(max(Float32(-1.0), min(Float32(1.0), f32_pcm[i])) * Float32(32767.0))
         out.append(Int16(q))
-    return (seq, out^)
+    return out^
+
+
+def decode_voice_frame_opus_with(
+    mut dec: OpusDecoder,
+    packet: List[UInt8],
+    aead_key: Optional[AeadKey] = None,
+    nonce_salt: UInt32 = 0,
+) -> Tuple[UInt16, List[Int16]]:
+    """Decodes an RFC 6716 Opus (optionally AEAD-encrypted) VOIP frame through the unified
+    `decode_opus_packet_toc` RFC 6716 CELT decoder path using a persistent `OpusDecoder` (`#058`)."""
+    var ext = _extract_voip_opus_payload(packet, aead_key, nonce_salt)
+    if not ext[0]:
+        return (ext[1], List[Int16]())
+    var out = _decode_opus_payload_to_i16(dec, ext[3], ext[2])
+    return (ext[1], out^)
 
 
 def decode_voice_frame_opus(
@@ -327,16 +351,25 @@ struct _JitterSlot(Copyable, Movable):
     var valid: Bool
     var seq: UInt16
     var pcm: List[Int16]
+    var is_opus: Bool
+    var opus_sr: Int
+    var opus_payload: List[UInt8]
 
     def __init__(out self):
         self.valid = False
         self.seq = UInt16(0)
         self.pcm = List[Int16]()
+        self.is_opus = False
+        self.opus_sr = 0
+        self.opus_payload = List[UInt8]()
 
     def __init__(out self, *, copy: Self):
         self.valid = copy.valid
         self.seq = copy.seq
         self.pcm = copy.pcm.copy()
+        self.is_opus = copy.is_opus
+        self.opus_sr = copy.opus_sr
+        self.opus_payload = copy.opus_payload.copy()
 
 
 @always_inline
@@ -351,6 +384,7 @@ struct VoipJitterBuffer(Copyable, Movable):
     and pitch-synchronous LPC/waveform Packet-Loss Concealment (PLC)."""
     var slots: List[_JitterSlot]
     var next_play_seq: UInt16
+    var next_decode_seq: UInt16
     var primed: Bool
     var packets_received: Int
     var packets_concealed: Int
@@ -374,6 +408,7 @@ struct VoipJitterBuffer(Copyable, Movable):
         for _ in range(cap):
             self.slots.append(_JitterSlot())
         self.next_play_seq = UInt16(0)
+        self.next_decode_seq = UInt16(0)
         self.primed = False
         self.packets_received = 0
         self.packets_concealed = 0
@@ -393,6 +428,7 @@ struct VoipJitterBuffer(Copyable, Movable):
     def __init__(out self, *, copy: Self):
         self.slots = copy.slots.copy()
         self.next_play_seq = copy.next_play_seq
+        self.next_decode_seq = copy.next_decode_seq
         self.primed = copy.primed
         self.packets_received = copy.packets_received
         self.packets_concealed = copy.packets_concealed
@@ -413,7 +449,11 @@ struct VoipJitterBuffer(Copyable, Movable):
         for i in range(len(self.slots)):
             self.slots[i].valid = False
             self.slots[i].pcm.clear()
+            self.slots[i].is_opus = False
+            self.slots[i].opus_sr = 0
+            self.slots[i].opus_payload.clear()
         self.next_play_seq = UInt16(0)
+        self.next_decode_seq = UInt16(0)
         self.primed = False
         self.jitter_est_frames = Float32(0.5)
         self.target_delay_frames = 2
@@ -545,18 +585,34 @@ struct VoipJitterBuffer(Copyable, Movable):
         aead_key: Optional[AeadKey] = None,
         nonce_salt: UInt32 = 0,
     ):
-        var dec: Tuple[UInt16, List[Int16]]
-        if len(packet) >= 8 and (packet[3] == VOIP_FRAME_MAGIC_OPUS or packet[3] == VOIP_FRAME_MAGIC_OPUS_AEAD):
-            dec = decode_voice_frame_opus_with(self.opus_decoder, packet, aead_key, nonce_salt)
+        var is_opus_pkt = len(packet) >= 6 and (
+            packet[3] == VOIP_FRAME_MAGIC_OPUS or packet[3] == VOIP_FRAME_MAGIC_OPUS_AEAD
+        )
+        var seq: UInt16
+        var opus_sr = 0
+        var opus_payload = List[UInt8]()
+        var pcm = List[Int16]()
+        if is_opus_pkt:
+            # Authenticate/decrypt header+payload here, but defer stateful `OpusDecoder` decoding
+            # to `pop_frame()` so out-of-order arrivals always decode in strict sequence order (`#062`).
+            var ext = _extract_voip_opus_payload(packet, aead_key, nonce_salt)
+            if not ext[0]:
+                self.packets_dropped += 1
+                return
+            seq = ext[1]
+            opus_sr = ext[2]
+            opus_payload = ext[3].copy()
         else:
-            dec = decode_voice_frame(packet, aead_key, nonce_salt)
-        var seq = dec[0]
-        if len(dec[1]) == 0:
-            self.packets_dropped += 1
-            return
+            var dec = decode_voice_frame(packet, aead_key, nonce_salt)
+            seq = dec[0]
+            pcm = dec[1].copy()
+            if len(pcm) == 0:
+                self.packets_dropped += 1
+                return
         var cap = len(self.slots)
         if not self.has_seq_anchor:
             self.next_play_seq = seq
+            self.next_decode_seq = seq
             self.has_seq_anchor = True
         else:
             var delta = _voip_seq_delta(seq, self.next_play_seq)
@@ -564,6 +620,7 @@ struct VoipJitterBuffer(Copyable, Movable):
             # packet within `(-cap/2, 0)` to pull the playout anchor back so it plays in order.
             if not self.primed and delta < 0 and (-delta) < (cap // 2):
                 self.next_play_seq = seq
+                self.next_decode_seq = seq
             elif delta < 0 or delta >= cap:
                 # Enforce strict non-aliasing sequence window `[0, cap)` so stale/replayed or
                 # far-future spoofed packets cannot overwrite buffered audio or starve playback.
@@ -585,11 +642,40 @@ struct VoipJitterBuffer(Copyable, Movable):
             return
         self.slots[idx].valid = True
         self.slots[idx].seq = seq
-        self.slots[idx].pcm = dec[1].copy()
+        self.slots[idx].is_opus = is_opus_pkt
+        self.slots[idx].opus_sr = opus_sr
+        if is_opus_pkt:
+            if opus_sr > 0 and self.opus_decoder.sample_rate != opus_sr:
+                self.opus_decoder.sample_rate = opus_sr
+            self.slots[idx].opus_payload = opus_payload^
+            self.slots[idx].pcm.clear()
+        else:
+            self.slots[idx].pcm = pcm^
+            self.slots[idx].opus_payload.clear()
         self.packets_received += 1
         # Enforce playout buffering: only mark `primed = True` once `target_delay_frames` are queued!
         if not self.primed and self.buffered_count() >= self.target_delay_frames:
             self.primed = True
+        if self.primed:
+            self._decode_contiguous_in_order()
+
+    def _decode_contiguous_in_order(mut self):
+        """Advances stateful `opus_decoder` strictly in contiguous sequence order starting at `next_decode_seq`.
+        Out-of-order packets beyond a missing gap remain raw until the gap arrives or `pop_frame` conceals it (`#062`)."""
+        var cap = len(self.slots)
+        if _voip_seq_delta(self.next_decode_seq, self.next_play_seq) < 0:
+            self.next_decode_seq = self.next_play_seq
+        for _ in range(cap):
+            var idx = Int(self.next_decode_seq) % cap
+            if not (self.slots[idx].valid and self.slots[idx].seq == self.next_decode_seq):
+                break
+            if self.slots[idx].is_opus:
+                var raw_opus = self.slots[idx].opus_payload.copy()
+                var sr = self.slots[idx].opus_sr
+                self.slots[idx].is_opus = False
+                self.slots[idx].opus_payload.clear()
+                self.slots[idx].pcm = _decode_opus_payload_to_i16(self.opus_decoder, raw_opus, sr)
+            self.next_decode_seq = UInt16((Int(self.next_decode_seq) + 1) & 0xFFFF)
 
     def pop_frame(mut self, fallback_samples: Int = VOIP_FRAME_SAMPLES) -> List[Int16]:
         var clamped_fallback = max(0, min(VOIP_MAX_FRAME_SAMPLES, fallback_samples))
@@ -600,15 +686,32 @@ struct VoipJitterBuffer(Copyable, Movable):
                 return List[Int16](length=clamped_fallback, fill=Int16(0))
         var idx = Int(self.next_play_seq) % len(self.slots)
         if self.slots[idx].valid and self.slots[idx].seq == self.next_play_seq:
+            var cur_seq = self.next_play_seq
             self.slots[idx].valid = False
             self.next_play_seq = UInt16((Int(self.next_play_seq) + 1) & 0xFFFF)
-            var frame = self.slots[idx].pcm.copy()
+            var frame: List[Int16]
+            if self.slots[idx].is_opus:
+                var raw_opus = self.slots[idx].opus_payload.copy()
+                var sr = self.slots[idx].opus_sr
+                self.slots[idx].is_opus = False
+                self.slots[idx].opus_payload.clear()
+                frame = _decode_opus_payload_to_i16(self.opus_decoder, raw_opus, sr)
+                if _voip_seq_delta(self.next_decode_seq, cur_seq) <= 0:
+                    self.next_decode_seq = self.next_play_seq
+            else:
+                frame = self.slots[idx].pcm.copy()
+            if len(frame) == 0:
+                self.packets_concealed += 1
+                self.plc_streak += 1
+                return self._conceal_frame(clamped_fallback)
             self.last_good_pcm = frame.copy()
             self._analyze_plc_model(frame)
             self.plc_streak = 0
             self.plc_phase = 0
             return frame^
         self.next_play_seq = UInt16((Int(self.next_play_seq) + 1) & 0xFFFF)
+        if _voip_seq_delta(self.next_decode_seq, self.next_play_seq) < 0:
+            self.next_decode_seq = self.next_play_seq
         self.packets_concealed += 1
         self.plc_streak += 1
         return self._conceal_frame(clamped_fallback)

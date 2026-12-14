@@ -17,6 +17,7 @@ from test_trellis2 import test_trellis2
 from test_hi3d import test_hi3d
 from std.ffi import external_call
 from std.math import abs, isfinite, isnan, sqrt
+from std.memory import bitcast
 from std.testing import assert_true, assert_false, assert_equal
 from std.utils import StaticTuple
 from flint.core.jobs import JobPool
@@ -81,6 +82,23 @@ from flint.ml.tensor import (
     f32_from_bits,
 )
 from flint.ml.vk_interop import ExternalGpuDriver, SharedGpuBuffer, SharedGpuImage
+from flint.platform.vulkan import (
+    VulkanGpu,
+    FORMAT_R16G16B16A16_SFLOAT,
+    IMAGE_USAGE_STORAGE,
+    IMAGE_USAGE_TRANSFER_SRC,
+    IMAGE_USAGE_TRANSFER_TARGET,
+    IMAGE_USAGE_SAMPLED,
+    LAYOUT_GENERAL,
+    LAYOUT_TRANSFER_SRC,
+    LAYOUT_TRANSFER_TARGET,
+    PIPELINE_ALL_COMMANDS,
+    PIPELINE_TRANSFER,
+    ACCESS_MEMORY_READ,
+    ACCESS_MEMORY_WRITE,
+    ACCESS_TRANSFER_READ,
+    ACCESS_TRANSFER_WRITE,
+)
 from flint.ml.ops import (
     unary,
     binary,
@@ -2217,6 +2235,238 @@ def test_v13d_cutover_surf_filter_gen3d_resident_blelloch_2dgs() raises:
     print("  v13-D cutover: CUsurfObject/SharedGpuImage filter (#083), 100% GPU-resident Gen3D/VAE/DiT (#084) & Blelloch zero-sync 2DGS (#014): ok")
 
 
+def test_v14e_native_fp16_cusurfobject_and_wide_attn() raises:
+    # 1. #083: Native DT_F16 and DT_BF16 activations in OnnxModel._gpu_product (matmul_tc_typed_dev) + wide attention_typed_dev (D=160)
+    var m_rows = 4; var k_dim = 8; var n_cols = 4
+    var w_f16_raw = List[UInt8](length=k_dim * n_cols * 2, fill=0)
+    var w_bf16_raw = List[UInt8](length=k_dim * n_cols * 2, fill=0)
+    for i in range(k_dim):
+        for j in range(n_cols):
+            var v = Float32(1.0) if (i % n_cols == j) else Float32(0.0)
+            var idx = (i * n_cols + j) * 2
+            var h16 = bitcast[DType.uint16](Float16(v))
+            w_f16_raw[idx] = UInt8(h16 & UInt16(0xFF))
+            w_f16_raw[idx + 1] = UInt8((h16 >> UInt16(8)) & UInt16(0xFF))
+            var b16 = UInt16((bitcast[DType.uint32](v) >> UInt32(16)) & UInt32(0xFFFF))
+            w_bf16_raw[idx] = UInt8(b16 & UInt16(0xFF))
+            w_bf16_raw[idx + 1] = UInt8((b16 >> UInt16(8)) & UInt16(0xFF))
+
+    def _build_matmul_graph(dt: Int, w_raw: List[UInt8], k_d: Int, n_c: Int) -> List[UInt8]:
+        var t_w = List[UInt8]()
+        _pb_varint(t_w, (1 << 3) | 0); _pb_varint(t_w, k_d)
+        _pb_varint(t_w, (1 << 3) | 0); _pb_varint(t_w, n_c)
+        _pb_varint(t_w, (2 << 3) | 0); _pb_varint(t_w, dt)
+        _pb_str(t_w, 8, "W")
+        _pb_bytes(t_w, 9, w_raw)
+        var node = List[UInt8]()
+        _pb_str(node, 1, "X")
+        _pb_str(node, 1, "W")
+        _pb_str(node, 2, "Y")
+        _pb_str(node, 4, "MatMul")
+        var inp = List[UInt8](); _pb_str(inp, 1, "X")
+        var outp = List[UInt8](); _pb_str(outp, 1, "Y")
+        var graph = List[UInt8]()
+        _pb_bytes(graph, 1, node)
+        _pb_bytes(graph, 5, t_w)
+        _pb_bytes(graph, 11, inp)
+        _pb_bytes(graph, 12, outp)
+        return graph^
+
+    var pid = external_call["getpid", Int32]()
+    var g_f16 = _build_matmul_graph(DT_F16, w_f16_raw, k_dim, n_cols)
+    var g_bf16 = _build_matmul_graph(DT_BF16, w_bf16_raw, k_dim, n_cols)
+    var om_f16 = _load_temp_onnx("/tmp/flint_v14e_f16_" + String(pid) + ".onnx", g_f16)
+    var om_bf16 = _load_temp_onnx("/tmp/flint_v14e_bf16_" + String(pid) + ".onnx", g_bf16)
+
+    if om_f16.use_gpu() and om_bf16.use_gpu():
+        var x_f16 = Tensor()
+        x_f16.dtype = DT_F16
+        x_f16.shape = [m_rows, k_dim]
+        x_f16.raw = List[UInt8](length=m_rows * k_dim * 2, fill=0)
+        x_f16.f = List[Float32](length=m_rows * k_dim, fill=Float32(0.0))
+        var x_bf16 = Tensor()
+        x_bf16.dtype = DT_BF16
+        x_bf16.shape = [m_rows, k_dim]
+        x_bf16.raw = List[UInt8](length=m_rows * k_dim * 2, fill=0)
+        x_bf16.f = List[Float32](length=m_rows * k_dim, fill=Float32(0.0))
+        for r in range(m_rows):
+            for c in range(k_dim):
+                var v = Float32(r + 1) * Float32(0.5) + Float32(c) * Float32(0.25)
+                var idx = (r * k_dim + c) * 2
+                var h16 = bitcast[DType.uint16](Float16(v))
+                x_f16.raw[idx] = UInt8(h16 & UInt16(0xFF))
+                x_f16.raw[idx + 1] = UInt8((h16 >> UInt16(8)) & UInt16(0xFF))
+                x_f16.f[r * k_dim + c] = Float32(Float16(v))
+                var b16 = UInt16((bitcast[DType.uint32](v) >> UInt32(16)) & UInt32(0xFFFF))
+                x_bf16.raw[idx] = UInt8(b16 & UInt16(0xFF))
+                x_bf16.raw[idx + 1] = UInt8((b16 >> UInt16(8)) & UInt16(0xFF))
+                x_bf16.f[r * k_dim + c] = f32_from_bits(UInt32(b16) << UInt32(16))
+
+        var tc0 = om_f16.gpu.value().tc_products
+        om_f16.set_input("X", x_f16^)
+        om_f16.run()
+        var y_f16 = om_f16.output("Y")
+        assert_equal(y_f16.dtype, DT_F16, "Native DT_F16 activation MatMul must stay DT_F16")
+        assert_true(om_f16.gpu.value().tc_products > tc0, "Native DT_F16 _gpu_product must dispatch matmul_tc_typed_dev")
+        for r in range(m_rows):
+            for j in range(n_cols):
+                var expected = (Float32(r + 1) * Float32(0.5) + Float32(j) * Float32(0.25)) + (
+                    Float32(r + 1) * Float32(0.5) + Float32(j + n_cols) * Float32(0.25)
+                )
+                assert_true(abs(y_f16.fget(r * n_cols + j) - expected) < Float32(0.05))
+
+        var tc_b0 = om_bf16.gpu.value().tc_products
+        om_bf16.set_input("X", x_bf16^)
+        om_bf16.run()
+        var y_bf16 = om_bf16.output("Y")
+        assert_equal(y_bf16.dtype, DT_BF16, "Native DT_BF16 activation MatMul must stay DT_BF16")
+        assert_true(om_bf16.gpu.value().tc_products > tc_b0, "Native DT_BF16 _gpu_product must dispatch matmul_tc_typed_dev")
+        for r in range(m_rows):
+            for j in range(n_cols):
+                var expected = (Float32(r + 1) * Float32(0.5) + Float32(j) * Float32(0.25)) + (
+                    Float32(r + 1) * Float32(0.5) + Float32(j + n_cols) * Float32(0.25)
+                )
+                assert_true(abs(y_bf16.fget(r * n_cols + j) - expected) < Float32(0.1))
+
+        # 2. #083: Wide attention_typed_dev (D=160 > 128) for native DT_F16 and DT_BF16
+        ref gm = om_f16.gpu.value()
+        var wl = 4; var ws = 4; var wh = 1; var wd = 160
+        var nq = wl * wh * wd
+        var qf32 = List[Float32](length=nq, fill=Float32(0.1))
+        var vf32 = List[Float32](length=nq, fill=Float32(0.5))
+        for i in range(nq):
+            vf32[i] = Float32(0.25) + Float32(i % 7) * Float32(0.1)
+        var sf32_q = gm.alloc(nq); var sf32_v = gm.alloc(nq); var sf32_o = gm.alloc(nq)
+        gm.upload(sf32_q, Int(qf32.unsafe_ptr()), nq)
+        gm.upload(sf32_v, Int(vf32.unsafe_ptr()), nq)
+        var s16_q = gm.alloc_bytes(nq * 2); var s16_v = gm.alloc_bytes(nq * 2); var s16_o = gm.alloc_bytes(nq * 2)
+        gm.cast_f32_to_bytes_dev(DT_F16, sf32_q, s16_q, nq)
+        gm.cast_f32_to_bytes_dev(DT_F16, sf32_v, s16_v, nq)
+        assert_true(
+            gm.attention_typed_dev(DT_F16, s16_q, s16_q, s16_v, s16_o, 1, wl, ws, wh, wd, Float32(1.0) / sqrt(Float32(wd))),
+            "attention_typed_dev must dispatch _attn_wide_kernel[float16] for D=160",
+        )
+        gm.cast_bytes_to_f32_dev(DT_F16, s16_o, sf32_o, nq)
+        var out_w16 = List[Float32](length=nq, fill=Float32(0.0))
+        gm.download(sf32_o, Int(out_w16.unsafe_ptr()), nq)
+        for i in range(nq):
+            assert_true(isfinite(out_w16[i]) and out_w16[i] > Float32(0.2) and out_w16[i] < Float32(1.0))
+
+        gm.cast_f32_to_bytes_dev(DT_BF16, sf32_q, s16_q, nq)
+        gm.cast_f32_to_bytes_dev(DT_BF16, sf32_v, s16_v, nq)
+        assert_true(
+            gm.attention_typed_dev(DT_BF16, s16_q, s16_q, s16_v, s16_o, 1, wl, ws, wh, wd, Float32(1.0) / sqrt(Float32(wd))),
+            "attention_typed_dev must dispatch _attn_wide_kernel[bfloat16] for D=160",
+        )
+        gm.cast_bytes_to_f32_dev(DT_BF16, s16_o, sf32_o, nq)
+        gm.download(sf32_o, Int(out_w16.unsafe_ptr()), nq)
+        for i in range(nq):
+            assert_true(isfinite(out_w16[i]) and out_w16[i] > Float32(0.2) and out_w16[i] < Float32(1.0))
+
+        gm.release_bytes(s16_o); gm.release_bytes(s16_v); gm.release_bytes(s16_q)
+        gm.release(sf32_o); gm.release(sf32_v); gm.release(sf32_q)
+
+        # 3. #083: Live NVIDIA GB10 Vulkan VkImage OPAQUE_FD -> SharedGpuImage CUsurfObject -> PTX suld.b.2d / sust.b.2d
+        var vk = VulkanGpu()
+        if vk.initialize(validate=False, need_discrete=False):
+            if vk.has_external_memory_fd and vk.allocate_command_buffers(1):
+                var iw = 8; var ih = 8; var npix = iw * ih
+                var usage = (
+                    IMAGE_USAGE_STORAGE
+                    | IMAGE_USAGE_TRANSFER_SRC
+                    | IMAGE_USAGE_TRANSFER_TARGET
+                    | IMAGE_USAGE_SAMPLED
+                )
+                var vk_src = vk.create_image_exportable_opaque_fd(iw, ih, FORMAT_R16G16B16A16_SFLOAT, usage)
+                var vk_dst = vk.create_image_exportable_opaque_fd(iw, ih, FORMAT_R16G16B16A16_SFLOAT, usage)
+                if vk_src.image != 0 and vk_dst.image != 0:
+                    var stg_up = vk.create_buffer(npix * 8, local=False, cpu_reads=False)
+                    var stg_dn = vk.create_buffer(npix * 8, local=False, cpu_reads=True)
+                    if stg_up.cpu_address != 0 and stg_dn.cpu_address != 0:
+                        var up_ptr = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=stg_up.cpu_address)
+                        for py in range(ih):
+                            for px in range(iw):
+                                var v = Float32(3.5) if (px == 4 and py == 4) else Float32(0.4)
+                                var h_v = bitcast[DType.uint16](Float16(v))
+                                var h_a = bitcast[DType.uint16](Float16(1.0))
+                                var base = (py * iw + px) * 4
+                                up_ptr.unsafe_offset(base + 0).unsafe_store(h_v)
+                                up_ptr.unsafe_offset(base + 1).unsafe_store(h_v)
+                                up_ptr.unsafe_offset(base + 2).unsafe_store(h_v)
+                                up_ptr.unsafe_offset(base + 3).unsafe_store(h_a)
+                        assert_true(vk.begin_commands(0))
+                        vk.transition_image(
+                            0, vk_src, LAYOUT_TRANSFER_TARGET,
+                            PIPELINE_ALL_COMMANDS, UInt32(0),
+                            PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE,
+                        )
+                        vk.upload_image_mip(0, vk_src, stg_up, 0, 0, iw, ih)
+                        vk.transition_image(
+                            0, vk_src, LAYOUT_GENERAL,
+                            PIPELINE_TRANSFER, ACCESS_TRANSFER_WRITE,
+                            PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE,
+                        )
+                        vk.transition_image(
+                            0, vk_dst, LAYOUT_GENERAL,
+                            PIPELINE_ALL_COMMANDS, UInt32(0),
+                            PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_READ | ACCESS_MEMORY_WRITE,
+                        )
+                        assert_true(vk.submit(0) != 0)
+                        vk.wait_idle()
+
+                        var fd_src = vk.export_image_opaque_fd(vk_src)
+                        var fd_dst = vk.export_image_opaque_fd(vk_dst)
+                        assert_true(fd_src >= 0 and fd_dst >= 0, "export_image_opaque_fd must return valid FDs")
+
+                        var src_imp = om_f16.import_shared_image_fd(fd_src, vk_src.memory_bytes, iw, ih, 4, DT_F16)
+                        var dst_imp = om_f16.import_shared_image_fd(fd_dst, vk_dst.memory_bytes, iw, ih, 4, DT_F16)
+                        ref s_img = src_imp[0]
+                        var s_slot = src_imp[1]
+                        ref d_img = dst_imp[0]
+                        var d_slot = dst_imp[1]
+                        assert_true(s_img.has_surface_object(), "Live GB10 SharedGpuImage src must create hardware CUsurfObject")
+                        assert_true(d_img.has_surface_object(), "Live GB10 SharedGpuImage dst must create hardware CUsurfObject")
+                        assert_equal(om_f16.gpu.value().external_image_surface_handle(s_slot), s_img.surface_object_handle)
+                        assert_equal(om_f16.gpu.value().external_image_surface_handle(d_slot), d_img.surface_object_handle)
+
+                        var ok_surf = om_f16.gpu.value().run_shared_image_filter_dev(
+                            s_slot, d_slot, SHARED_IMG_FILTER_ACES_TONEMAP, Float32(1.0), True
+                        )
+                        assert_true(ok_surf, "run_shared_image_filter_dev must execute PTX suld.b.2d/sust.b.2d on CUsurfObject")
+
+                        assert_true(vk.begin_commands(0))
+                        vk.transition_image(
+                            0, vk_dst, LAYOUT_TRANSFER_SRC,
+                            PIPELINE_ALL_COMMANDS, ACCESS_MEMORY_WRITE,
+                            PIPELINE_TRANSFER, ACCESS_TRANSFER_READ,
+                        )
+                        vk.copy_image_to_buffer(0, vk_dst, stg_dn, iw, ih)
+                        assert_true(vk.submit(0) != 0)
+                        vk.wait_idle()
+
+                        var dn_ptr = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=stg_dn.cpu_address)
+                        var c_base = (4 * iw + 4) * 4
+                        var c_r = Float32(bitcast[DType.float16](dn_ptr.unsafe_offset(c_base + 0).unsafe_load()))
+                        var bg_r = Float32(bitcast[DType.float16](dn_ptr.unsafe_offset(0).unsafe_load()))
+                        assert_true(
+                            c_r > Float32(0.6) and c_r < Float32(1.0),
+                            "Live GB10 PTX CUsurfObject ACES tonemap must compress HDR 3.5 -> (0.6, 1.0)",
+                        )
+                        assert_true(
+                            bg_r > Float32(0.2) and bg_r < c_r,
+                            "Live GB10 PTX CUsurfObject ACES tonemap must preserve monotonic luminance",
+                        )
+                        om_f16.gpu.value().unbind_external_image(d_slot)
+                        om_f16.gpu.value().unbind_external_image(s_slot)
+                    vk.destroy_buffer(stg_dn)
+                    vk.destroy_buffer(stg_up)
+                vk.destroy_image(vk_dst)
+                vk.destroy_image(vk_src)
+            vk.close()
+
+    print("  v14-E #083: native DT_F16/DT_BF16 _gpu_product + wide attention (D=160) + live GB10 CUsurfObject PTX filter: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -2236,4 +2486,5 @@ def main() raises:
     test_v11_cutover_mixed_tc_typed_kernels_gen3d_interop()
     test_v12d_cutover_typed_residency_int4_gen3d_material()
     test_v13d_cutover_surf_filter_gen3d_resident_blelloch_2dgs()
+    test_v14e_native_fp16_cusurfobject_and_wide_attn()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

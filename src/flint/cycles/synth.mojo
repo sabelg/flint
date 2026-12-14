@@ -593,6 +593,7 @@ struct Voice(Copyable, Movable):
     var sig_pan: Int
     var sig_note: Int
     var start_cycle_f: Float64
+    var track_idx: Int
 
     def __init__(out self, kind: Int):
         self.kind = kind
@@ -651,6 +652,7 @@ struct Voice(Copyable, Movable):
         self.sig_pan = -1
         self.sig_note = -1
         self.start_cycle_f = 0.0
+        self.track_idx = -1
 
 
 struct CyclesEngine(Movable):
@@ -691,6 +693,7 @@ struct CyclesEngine(Movable):
     var beat_pulse: Float32
     var last_beat_idx: Int
     var rt_noalloc: Bool
+    var track_mute_mask: UInt64  # bit i == 1 means track i audible (lock-free mute/solo `#063`)
 
     def __init__(out self, sample_rate: Int = 48000):
         var sr_safe = 48000 if sample_rate <= 0 else min(sample_rate, 384000)
@@ -734,6 +737,11 @@ struct CyclesEngine(Movable):
         self.beat_pulse = 0.0
         self.last_beat_idx = -1
         self.rt_noalloc = False
+        self.track_mute_mask = ~UInt64(0)
+
+    def set_track_mute_mask(mut self, mask: UInt64):
+        """Sets per-track audibility bitmask instantaneously (bit `i` = 1 audible, 0 muted) without re-parsing."""
+        self.track_mute_mask = mask
 
     def register_synthdef(mut self, var sd: SynthDef) -> Int:
         """Registers (or replaces by name) a compiled modular `SynthDef` for live pattern playback."""
@@ -878,7 +886,7 @@ struct CyclesEngine(Movable):
             return hi
         return Int(v)
 
-    def spawn(mut self, ev: Event, offset: Int, default_orbit: Int = 0):
+    def spawn(mut self, ev: Event, offset: Int, default_orbit: Int = 0, track_idx: Int = -1):
         ref p = ev.value
         if p.raw:
             return
@@ -920,6 +928,7 @@ struct CyclesEngine(Movable):
             steal_slot = oldest
         var v = Voice(kind)
         v.wait = offset
+        v.track_idx = track_idx
         v.synthdef_idx = synthdef_idx
         v.noise_seed = Int(ev.whole_b.num * 7919 + ev.whole_b.den * 104729 + self.events_played * 31)
         v.sig_cutoff = p.get_signal(P_CUTOFF)
@@ -1466,6 +1475,8 @@ struct CyclesEngine(Movable):
         var num_tracks = len(self.program.tracks)
         if span > 0.0 and num_tracks > 0:
             for ti in range(num_tracks):
+                if ti < 64 and ((self.track_mute_mask >> UInt64(ti)) & UInt64(1)) == UInt64(0):
+                    continue
                 var root = self.program.tracks[ti].root
                 self.event_scratch.clear()
                 self.program.pat.query_into_arena(root, begin, end, self.query_arena, self.event_scratch)
@@ -1481,7 +1492,7 @@ struct CyclesEngine(Movable):
                         0,
                     )
                     var ev_copy = self.event_scratch[i].copy()
-                    self.spawn(ev_copy, max(0, min(frames - 1, off)), def_orbit)
+                    self.spawn(ev_copy, max(0, min(frames - 1, off)), def_orbit, ti)
         var n_orbits = len(self.orbits)
         for oi in range(n_orbits):
             self.orbits[oi].prepare_block(frames)
@@ -1490,9 +1501,14 @@ struct CyclesEngine(Movable):
             # Move-swap voice out to avoid per-block List[Voice] element copies on RT threads.
             var v = Voice(VK_NONE)
             swap(self.voices[vi], v)
+            var v_audible = (
+                v.track_idx < 0
+                or v.track_idx >= 64
+                or ((self.track_mute_mask >> UInt64(v.track_idx)) & UInt64(1)) != UInt64(0)
+            )
             var oi = max(0, min(n_orbits - 1, v.orbit))
-            var has_room = v.room > Float32(0.0)
-            var has_delay = v.delay_send > Float32(0.0)
+            var has_room = v_audible and v.room > Float32(0.0)
+            var has_delay = v_audible and v.delay_send > Float32(0.0)
             if has_room or has_delay:
                 self.orbits[oi].has_activity = True
             for f in range(v.wait, frames):
@@ -1500,6 +1516,8 @@ struct CyclesEngine(Movable):
                     break
                 var x = self._sample(v)
                 v.t += 1
+                if not v_audible:
+                    continue
                 var l = x * v.gain_l
                 var r = x * v.gain_r
                 out[f * 2] += l

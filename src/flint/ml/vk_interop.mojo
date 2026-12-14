@@ -1337,10 +1337,15 @@ struct SharedGpuImage(Movable):
                 var cu_fmt = UInt32(0x20) if dtype == DT_F32 else (UInt32(0x10) if (dtype == DT_F16 or dtype == DT_BF16) else UInt32(0x01))
                 _put_u32(md, 32, cu_fmt)
                 _put_u32(md, 36, UInt32(img.channels))
-                _put_u32(md, 40, UInt32(0))
+                # CUDA_ARRAY3D_SURFACE_LDST (0x02) enables hardware `CUsurfObject` (`suld.b.2d` / `sust.b.2d`)
+                _put_u32(md, 40, UInt32(0x02))
                 _put_u32(md, 48, UInt32(max(1, num_levels)))
                 var mip_slot = List[UInt64](length=1, fill=0)
                 var rc2 = _call3(drv.fn_map_ext_mip_array, Int(mip_slot.unsafe_ptr()), ext_h, md)
+                if rc2 != CU_SUCCESS or mip_slot[0] == 0:
+                    _put_u32(md, 40, UInt32(0))
+                    mip_slot[0] = 0
+                    rc2 = _call3(drv.fn_map_ext_mip_array, Int(mip_slot.unsafe_ptr()), ext_h, md)
                 var _ka_md = Int(Pointer(to=mdesc))
                 _ = _ka_md
                 var mip_h = Int(mip_slot[0])

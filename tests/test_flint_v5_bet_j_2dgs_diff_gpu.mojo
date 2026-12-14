@@ -228,8 +228,34 @@ def test_2_relightable_2dgs_max_gpu_and_live_vulkan(mut ctx: DeviceContext) rais
         Float32(0.55), Float32(0.55), ren.sun_dir, ren.sun_radiance, zc_fit, steps=45, lr=0.055,
     )
     assert_true(fit_res.used_zero_copy)
+    assert_true(fit_res.used_blelloch_scan)
+    assert_equal(fit_res.loop_syncs, 0)
     assert_true(fit_res.initial_loss > Float32(1.0e-4))
     assert_true(fit_res.final_loss < fit_res.initial_loss * Float32(0.45))
+
+    # 2c-ii. #014 Two-Pass Blelloch Tile Binning VRAM scaling: sparse surfels at 256x256 (256 tiles)
+    var sparse_sf = List[SurfelGpu]()
+    for si in range(16):
+        var sf = SurfelGpu()
+        sf.pos = Vec3(Float32((si % 4) - 2) * Float32(0.15), Float32(0.8) + Float32(si // 4) * Float32(0.12), Float32(0.0))
+        sf.rot = Quat.identity()
+        sf.scale_u = Float32(0.06); sf.scale_v = Float32(0.06)
+        sf.albedo = Vec3(Float32(0.6), Float32(0.3), Float32(0.2))
+        sf.opacity = Float32(0.9); sf.roughness = Float32(0.4)
+        sparse_sf.append(sf)
+    var dummy_rgb = List[Float32](length=256 * 256 * 3, fill=Float32(0.3))
+    var no_zc = Optional[SharedGpuBuffer](None)
+    var sparse_fit = fit_2dgs_surfels_gpu(
+        ctx, sparse_sf, dummy_rgb, 256, 256,
+        Vec3(0.0, 1.0, -4.0), Vec3(0.0, 0.0, 1.0), Vec3(1.0, 0.0, 0.0), Vec3(0.0, 1.0, 0.0),
+        Float32(0.6), Float32(0.6), ren.sun_dir, ren.sun_radiance, no_zc, steps=2, lr=0.02,
+    )
+    assert_true(sparse_fit.touched_pairs > 0)
+    assert_true(
+        sparse_fit.allocated_pair_cap < len(sparse_sf) * 256,
+        "Two-pass Blelloch binning must allocate O(touched_pairs) << n * num_tiles VRAM",
+    )
+    assert_equal(sparse_fit.loop_syncs, 0)
 
     # 2d. Live Vulkan GPU Subgroup Radix Sort + VisBuffer Depth-Interleaved Relightable 2DGS Rendering!
     ren.enable_2dgs_surfels = True

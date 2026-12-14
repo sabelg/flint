@@ -574,6 +574,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var dirty_audio_sync: Bool
     var cycles_code_dirty: Bool
     var last_synced_cycles_code: String
+    var last_server_cycles_code: String
+    var stem_transition_count: Int
     var track_names: List[String]
     var track_muted: List[Bool]
     var track_solo: List[Bool]
@@ -616,6 +618,8 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         self.dirty_audio_sync = True
         self.cycles_code_dirty = False
         self.last_synced_cycles_code = self.cycles_code
+        self.last_server_cycles_code = String("")
+        self.stem_transition_count = 0
         self.track_names = [String("d1")]
         self.track_muted = [False]
         self.track_solo = [False]
@@ -892,17 +896,24 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         return self.last_report.copy()
 
     def sync_to_audio_server(mut self, mut srv: AudioServer):
-        """Pushes live deck state (Cycles stem filtered by `track_muted`/`track_solo` bitmask, swing,
-        transport pause, 6-bus mixer, FOA biome weather, portal_openness, room_rt60_sec, wet_mix)
+        """Pushes live deck state (lock-free `UInt64` track-mute bitmask via `set_cycles_track_mute_mask`,
+        swing, transport pause, 6-bus mixer, FOA biome weather, portal_openness, room_rt60_sec, wet_mix)
         into `AudioServer` and pulls live 8-band FFT, LUFS, true-peak, centroid & per-bus meters back."""
         var cur_mask = self.active_track_mask()
-        if self.dirty_audio_sync or cur_mask != self.last_synced_track_mask:
+        var mask_changed = cur_mask != self.last_synced_track_mask
+        if self.dirty_audio_sync or mask_changed:
             if self.last_synced_cycles_code.byte_length() > 0 and self.last_parse_ok and (not self.cycles_code_dirty):
-                var eff_code = self.muted_cycles_script_for_audio_server(self.last_synced_cycles_code)
+                var code_changed = self.last_synced_cycles_code != self.last_server_cycles_code
                 if self.active_stem_id < 0:
-                    self.active_stem_id = srv.add_cycles_stem(eff_code, BUS_MUSIC)
-                else:
-                    srv.transition_cycles_stem(self.active_stem_id, eff_code, Float32(0.25))
+                    self.active_stem_id = srv.add_cycles_stem(self.last_synced_cycles_code, BUS_MUSIC)
+                    self.last_server_cycles_code = self.last_synced_cycles_code
+                elif code_changed:
+                    # Only crossfade/re-parse when the actual Cycles pattern script changed (`#063`)
+                    srv.transition_cycles_stem(self.active_stem_id, self.last_synced_cycles_code, Float32(0.25))
+                    self.last_server_cycles_code = self.last_synced_cycles_code
+                    self.stem_transition_count += 1
+                # Lock-free instantaneous per-track mute/solo bitmask (zero re-parse, zero crossfade `#063`)
+                _ = srv.set_cycles_track_mute_mask(self.active_stem_id, cur_mask)
                 var eff_stem_gain = (
                     self.bus_gains[BUS_MUSIC]
                     if (self.is_playing and cur_mask != UInt64(0))
@@ -914,6 +925,9 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                     self.bpm / Float32(240.0),
                     self.cutoff_scale,
                 )
+                self.last_synced_track_mask = cur_mask
+            elif mask_changed and self.active_stem_id >= 0:
+                _ = srv.set_cycles_track_mute_mask(self.active_stem_id, cur_mask)
                 self.last_synced_track_mask = cur_mask
             _ = srv.set_cycles_swing(self.swing)
             _ = srv.set_bus_paused(BUS_MUSIC, not self.is_playing)

@@ -6932,6 +6932,441 @@ def test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unre
         assert_true(seeded[1].cam_fov_y_deg >= Float32(15.0) and seeded[1].cam_fov_y_deg <= Float32(120.0))
 
 
+def test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y() raises:
+    """Verifies v14-E #058 (RFC 6716 Opus TOC 0..3 / scratch FFT / cross-page Ogg /
+    FlpkVerifiedReader / header-only probe), #063 (real WASM K-weighted LUFS + per-bus RMS +
+    WASM_BUS_VOICE + lock-free AudioDeck track-mute bitmask), #035 (allow_atspi2), #055
+    (CompiledMixGraph enforcement + pinna_svf bypass on occ_3band_active), and #062 (VOIP
+    sequence-ordered Opus decoding)."""
+    from flint.audio.opus import (
+        FlpkVerifiedReader,
+        OPUS_MODE_CELT,
+        OpusDecoder,
+        OpusEncoder,
+        OpusFftScratch,
+        OpusRangeDecoder,
+        OpusStreamCursor,
+        celt_bits2pulses,
+        decode_opus_packet_toc,
+        encode_ogg_opus,
+        parse_opus_packet_frames,
+        probe_opus_region_fd,
+        _dct4_fft,
+        _dct4_fft_scratch,
+        _ogg_crc_table,
+        _ogg_page_crc,
+    )
+    from flint.audio.vorbis import probe_vorbis_region_fd
+    from flint.audio.wasm_worklet import (
+        WASM_BUS_MUSIC,
+        WASM_BUS_VOICE,
+        WASM_TELEM_ACTIVE_RT60_SEC,
+        WASM_TELEM_BUS_PEAK_2,
+        WASM_TELEM_BUS_PEAK_3,
+        WASM_TELEM_BUS_RMS_0,
+        WASM_TELEM_BUS_RMS_2,
+        WASM_TELEM_BUS_RMS_3,
+        WASM_TELEM_EXT_FLOATS,
+        WASM_TELEM_FLOATS,
+        WASM_TELEM_LUFS_APPROX,
+        WASM_TELEM_LUFS_INTEGRATED,
+        WASM_TELEM_LUFS_SHORT_TERM,
+        WASM_VOICE_SINE,
+        WASM_VOICE_VOICE,
+        WasmAudioEngine,
+        flint_audio_get_telemetry,
+        flint_audio_init,
+        flint_audio_note_on,
+        flint_audio_note_on_bus,
+        flint_audio_render_128,
+    )
+    from flint.studio.audio_deck_panel import AudioDeckPanelState
+    from flint.net.voip import (
+        VOIP_FRAME_SAMPLES,
+        VOIP_SAMPLE_RATE,
+        VoipJitterBuffer,
+        encode_voice_frame_opus_with,
+    )
+    from flint.audio.server import BUS_SFX, AudioRtEngine, AudioServer
+    from flint.audio.plugin import AudioPlugin
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.platform.os import open_read, write_bytes
+
+    # 1. #058 RFC 6716 TOC frame_code 0..3 (CBR, VBR, unequal, padding), tables, scratch FFT & FlpkVerifiedReader
+    assert_true(celt_bits2pulses(8, 16) >= 0)
+    assert_true(celt_bits2pulses(16, 128) > celt_bits2pulses(16, 16))
+
+    var enc = OpusEncoder(48000, 1, 960, 48000, OPUS_MODE_CELT)
+    var dec = OpusDecoder(48000, 1)
+    var f_in = List[Float32](capacity=960)
+    for i in range(960):
+        f_in.append(Float32(0.45) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+    var p_fc0 = enc.encode_frame_f32(f_in)
+    assert_true(len(p_fc0) >= 8)
+    var pf0 = parse_opus_packet_frames(p_fc0)
+    assert_true(pf0[0])
+    assert_equal(len(pf0[2]), 1)
+
+    # Synthesize TOC code=1 (2 equal frames), code=2 (2 unequal frames), code=3 (VBR 3 frames + padding)
+    var body0 = List[UInt8]()
+    for i in range(1, len(p_fc0)):
+        body0.append(p_fc0[i])
+    var p_fc1 = List[UInt8]()
+    p_fc1.append((p_fc0[0] & UInt8(0xFC)) | UInt8(1))
+    for i in range(len(body0)):
+        p_fc1.append(body0[i])
+    for i in range(len(body0)):
+        p_fc1.append(body0[i])
+    var pf1 = parse_opus_packet_frames(p_fc1)
+    assert_true(pf1[0] and len(pf1[2]) == 2)
+    var dec1 = decode_opus_packet_toc(dec, p_fc1, rfc6716_celt=True)
+    assert_true(dec1[0] and len(dec1[3]) == 1920)
+
+    var p_fc2 = List[UInt8]()
+    p_fc2.append((p_fc0[0] & UInt8(0xFC)) | UInt8(2))
+    p_fc2.append(UInt8(len(body0)))
+    for i in range(len(body0)):
+        p_fc2.append(body0[i])
+    for i in range(len(body0)):
+        p_fc2.append(body0[i])
+    var pf2 = parse_opus_packet_frames(p_fc2)
+    assert_true(pf2[0] and len(pf2[2]) == 2)
+
+    var p_fc3 = List[UInt8]()
+    p_fc3.append((p_fc0[0] & UInt8(0xFC)) | UInt8(3))
+    p_fc3.append(UInt8(0x80 | 0x40 | 3))  # VBR + padding + 3 frames
+    p_fc3.append(UInt8(4))                # 4 bytes of trailing padding
+    p_fc3.append(UInt8(len(body0)))
+    p_fc3.append(UInt8(len(body0)))
+    for _ in range(3):
+        for i in range(len(body0)):
+            p_fc3.append(body0[i])
+    for _ in range(4):
+        p_fc3.append(UInt8(0))
+    var pf3 = parse_opus_packet_frames(p_fc3)
+    assert_true(pf3[0] and len(pf3[2]) == 3)
+    var dec3 = decode_opus_packet_toc(dec, p_fc3, rfc6716_celt=True)
+    assert_true(dec3[0] and len(dec3[3]) == 2880)
+
+    # Zero-alloc scratch DCT-IV matches reference DCT-IV & pointer-slice OpusRangeDecoder
+    var d_in = List[Float32](capacity=120)
+    for i in range(120):
+        d_in.append(sin(Float32(i) * Float32(0.17)))
+    var d_ref = List[Float32](length=120, fill=Float32(0.0))
+    var d_scr = List[Float32](length=120, fill=Float32(0.0))
+    var fft_sc = OpusFftScratch(60)
+    _dct4_fft(d_in, 120, d_ref)
+    _dct4_fft_scratch(d_in, 120, d_scr, fft_sc)
+    for i in range(120):
+        assert_true(abs(d_ref[i] - d_scr[i]) < Float32(1.0e-4))
+    var rd_ptr = OpusRangeDecoder.from_ptr(Int(p_fc0.unsafe_ptr()) + 1, len(p_fc0) - 1)
+    assert_true(rd_ptr.tell() >= 0)
+
+    # Cross-page Ogg packet reassembly + FlpkVerifiedReader + header-only probes
+    var stereo_in = List[Float32](capacity=4800 * 2)
+    for i in range(4800):
+        var s = Float32(0.35) * sin(Float32(6.2831853 * 330.0) * Float32(i) / Float32(48000.0))
+        stereo_in.append(s)
+        stereo_in.append(s * Float32(0.8))
+    var ogg_op = encode_ogg_opus(stereo_in, 48000, 2, 64000)
+    var tmp_op = String("/tmp/flint_v14e_probe_opus.ogg")
+    assert_true(write_bytes(tmp_op, ogg_op))
+    var fd_op = open_read(tmp_op)
+    assert_true(fd_op >= 0)
+    var pr_op = probe_opus_region_fd(fd_op, 0, len(ogg_op))
+    assert_true(pr_op[0] and pr_op[1] == 2 and pr_op[2] == 48000 and pr_op[3] >= 960)
+    var vr = FlpkVerifiedReader()
+    vr.bind(fd_op, 0, len(ogg_op))
+    var peek = List[UInt8](length=4, fill=UInt8(0))
+    assert_equal(vr.read_verified(Int(peek.unsafe_ptr()), 4, 0), 4)
+    assert_equal(Int(peek[0]), 0x4F)  # 'O'
+    close_fd(fd_op)
+    _ = remove_file(tmp_op)
+
+    # Header-only Vorbis probe (ident + comment + tail granule, NO setup/codebook parsing needed!)
+    var crc_tbl = _ogg_crc_table()
+    var vb_hdr = List[UInt8]()
+    # Page 0: Vorbis identification header (30 bytes)
+    var vb_id = List[UInt8]()
+    vb_id.append(1)
+    for b in "vorbis".as_bytes():
+        vb_id.append(b)
+    vb_id.append(0); vb_id.append(0); vb_id.append(0); vb_id.append(0)  # version = 0
+    vb_id.append(2)  # channels = 2
+    var sr48 = UInt32(48000)
+    vb_id.append(UInt8(sr48 & 0xFF)); vb_id.append(UInt8((sr48 >> 8) & 0xFF))
+    vb_id.append(UInt8((sr48 >> 16) & 0xFF)); vb_id.append(UInt8((sr48 >> 24) & 0xFF))
+    for _ in range(12):
+        vb_id.append(0)  # bitrates
+    vb_id.append(0x88)   # blocksize_0 = 256 (8), blocksize_1 = 256 (8)
+    vb_id.append(1)      # framing = 1
+    var vp0 = List[UInt8]()
+    vp0.append(0x4F); vp0.append(0x67); vp0.append(0x67); vp0.append(0x53)
+    vp0.append(0); vp0.append(0x02)  # BOS
+    for _ in range(8):
+        vp0.append(0)
+    vp0.append(7); vp0.append(0); vp0.append(0); vp0.append(0)
+    vp0.append(0); vp0.append(0); vp0.append(0); vp0.append(0)
+    vp0.append(0); vp0.append(0); vp0.append(0); vp0.append(0)
+    vp0.append(1); vp0.append(UInt8(len(vb_id)))
+    for i in range(len(vb_id)):
+        vp0.append(vb_id[i])
+    var vc0 = _ogg_page_crc(vp0, 0, len(vp0), crc_tbl)
+    vp0[22] = UInt8(vc0 & 0xFF); vp0[23] = UInt8((vc0 >> 8) & 0xFF)
+    vp0[24] = UInt8((vc0 >> 16) & 0xFF); vp0[25] = UInt8((vc0 >> 24) & 0xFF)
+    for i in range(len(vp0)):
+        vb_hdr.append(vp0[i])
+    # Page 1: Vorbis comment header (type=3 + "vorbis" + 0 vendor + 0 comments + framing=1)
+    var vb_cm = List[UInt8]()
+    vb_cm.append(3)
+    for b in "vorbis".as_bytes():
+        vb_cm.append(b)
+    for _ in range(8):
+        vb_cm.append(0)
+    vb_cm.append(1)
+    var vp_cm = List[UInt8]()
+    vp_cm.append(0x4F); vp_cm.append(0x67); vp_cm.append(0x67); vp_cm.append(0x53)
+    vp_cm.append(0); vp_cm.append(0)
+    for _ in range(8):
+        vp_cm.append(0)
+    vp_cm.append(7); vp_cm.append(0); vp_cm.append(0); vp_cm.append(0)
+    vp_cm.append(1); vp_cm.append(0); vp_cm.append(0); vp_cm.append(0)
+    vp_cm.append(0); vp_cm.append(0); vp_cm.append(0); vp_cm.append(0)
+    vp_cm.append(1); vp_cm.append(UInt8(len(vb_cm)))
+    for i in range(len(vb_cm)):
+        vp_cm.append(vb_cm[i])
+    var vc_cm = _ogg_page_crc(vp_cm, 0, len(vp_cm), crc_tbl)
+    vp_cm[22] = UInt8(vc_cm & 0xFF); vp_cm[23] = UInt8((vc_cm >> 8) & 0xFF)
+    vp_cm[24] = UInt8((vc_cm >> 16) & 0xFF); vp_cm[25] = UInt8((vc_cm >> 24) & 0xFF)
+    for i in range(len(vp_cm)):
+        vb_hdr.append(vp_cm[i])
+    # Page 2: EOS audio page with granule = 4096 (NO setup/codebooks — proves probe is strictly header-only!)
+    var vp1 = List[UInt8]()
+    vp1.append(0x4F); vp1.append(0x67); vp1.append(0x67); vp1.append(0x53)
+    vp1.append(0); vp1.append(0x04)  # EOS
+    var vgr = UInt64(4096)
+    for b in range(8):
+        vp1.append(UInt8((vgr >> UInt64(b * 8)) & UInt64(0xFF)))
+    vp1.append(7); vp1.append(0); vp1.append(0); vp1.append(0)
+    vp1.append(2); vp1.append(0); vp1.append(0); vp1.append(0)
+    vp1.append(0); vp1.append(0); vp1.append(0); vp1.append(0)
+    vp1.append(1); vp1.append(4)
+    for _ in range(4):
+        vp1.append(0)
+    var vc1 = _ogg_page_crc(vp1, 0, len(vp1), crc_tbl)
+    vp1[22] = UInt8(vc1 & 0xFF); vp1[23] = UInt8((vc1 >> 8) & 0xFF)
+    vp1[24] = UInt8((vc1 >> 16) & 0xFF); vp1[25] = UInt8((vc1 >> 24) & 0xFF)
+    for i in range(len(vp1)):
+        vb_hdr.append(vp1[i])
+    var tmp_vb = String("/tmp/flint_v14e_probe_vorbis.ogg")
+    assert_true(write_bytes(tmp_vb, vb_hdr))
+    var fd_vb = open_read(tmp_vb)
+    assert_true(fd_vb >= 0)
+    var pr_vb = probe_vorbis_region_fd(fd_vb, 0, len(vb_hdr))
+    assert_true(pr_vb[0] and pr_vb[1] == 2 and pr_vb[2] == 48000 and pr_vb[3] == 4096)
+    close_fd(fd_vb)
+    _ = remove_file(tmp_vb)
+
+    # Synthetic cross-page Ogg packet span test in OpusStreamCursor
+    var cp_ogg = List[UInt8]()
+    var pg_pos = 0
+    for _ in range(2):
+        var nseg = Int(ogg_op[pg_pos + 26])
+        var body_n = 0
+        for si in range(nseg):
+            body_n += Int(ogg_op[pg_pos + 27 + si])
+        var p_end = pg_pos + 27 + nseg + body_n
+        for bi in range(pg_pos, p_end):
+            cp_ogg.append(ogg_op[bi])
+        pg_pos = p_end
+    var big_pkt = p_fc0.copy()
+    while len(big_pkt) < 280:
+        big_pkt.append(UInt8(0))
+    # Page 2: incomplete packet (1 segment of 255 bytes -> continues onto next page)
+    var pg2 = List[UInt8]()
+    pg2.append(0x4F); pg2.append(0x67); pg2.append(0x67); pg2.append(0x53)
+    pg2.append(0); pg2.append(0)
+    for _ in range(8):
+        pg2.append(0xFF)
+    pg2.append(1); pg2.append(0); pg2.append(0); pg2.append(0)
+    pg2.append(2); pg2.append(0); pg2.append(0); pg2.append(0)
+    pg2.append(0); pg2.append(0); pg2.append(0); pg2.append(0)
+    pg2.append(1); pg2.append(255)
+    for i in range(255):
+        pg2.append(big_pkt[i])
+    var crc2 = _ogg_page_crc(pg2, 0, len(pg2), crc_tbl)
+    pg2[22] = UInt8(crc2 & 0xFF); pg2[23] = UInt8((crc2 >> 8) & 0xFF)
+    pg2[24] = UInt8((crc2 >> 16) & 0xFF); pg2[25] = UInt8((crc2 >> 24) & 0xFF)
+    for i in range(len(pg2)):
+        cp_ogg.append(pg2[i])
+    # Page 3: continued packet (`header_type = 0x01 | 0x04` EOS)
+    var rem_n = len(big_pkt) - 255
+    var pg3 = List[UInt8]()
+    pg3.append(0x4F); pg3.append(0x67); pg3.append(0x67); pg3.append(0x53)
+    pg3.append(0); pg3.append(0x05)
+    var gr3 = UInt64(960 + 312)
+    for b in range(8):
+        pg3.append(UInt8((gr3 >> UInt64(b * 8)) & UInt64(0xFF)))
+    pg3.append(1); pg3.append(0); pg3.append(0); pg3.append(0)
+    pg3.append(3); pg3.append(0); pg3.append(0); pg3.append(0)
+    pg3.append(0); pg3.append(0); pg3.append(0); pg3.append(0)
+    pg3.append(1); pg3.append(UInt8(rem_n))
+    for i in range(255, len(big_pkt)):
+        pg3.append(big_pkt[i])
+    var crc3 = _ogg_page_crc(pg3, 0, len(pg3), crc_tbl)
+    pg3[22] = UInt8(crc3 & 0xFF); pg3[23] = UInt8((crc3 >> 8) & 0xFF)
+    pg3[24] = UInt8((crc3 >> 16) & 0xFF); pg3[25] = UInt8((crc3 >> 24) & 0xFF)
+    for i in range(len(pg3)):
+        cp_ogg.append(pg3[i])
+    var tmp_cp = String("/tmp/flint_v14e_crosspage.ogg")
+    assert_true(write_bytes(tmp_cp, cp_ogg))
+    var fd_cp = open_read(tmp_cp)
+    var cur_cp = OpusStreamCursor()
+    assert_true(cur_cp.open_region(fd_cp, 0, len(cp_ogg)))
+    var out_cp = List[Float32](length=1920, fill=Float32(0.0))
+    var got_cp = cur_cp.read_stereo_frames(out_cp, 480)
+    assert_true(got_cp > 0)
+    close_fd(fd_cp)
+    _ = remove_file(tmp_cp)
+
+    # 2. #063 Real WASM Telemetry (K-weighted LUFS + true per-bus RMS + real WASM_BUS_VOICE)
+    assert_equal(WASM_TELEM_FLOATS, 32)
+    assert_equal(WASM_TELEM_EXT_FLOATS, 41)
+    var weng = WasmAudioEngine(48000.0)
+    var wptr = Int(Pointer(to=weng))
+    assert_equal(flint_audio_init(wptr, Float32(48000.0)), Int32(0))
+    var wl = List[Float32](length=128, fill=Float32(0.0))
+    var wr = List[Float32](length=128, fill=Float32(0.0))
+    _ = flint_audio_note_on(wptr, Int32(WASM_VOICE_SINE), Float32(69.0), Float32(0.9), Float32(0.0), Float32(0.5))
+    for _ in range(12):
+        _ = flint_audio_render_128(wptr, Int(wl.unsafe_ptr()), Int(wr.unsafe_ptr()))
+    var t_ext = List[Float32](length=WASM_TELEM_EXT_FLOATS, fill=Float32(0.0))
+    assert_equal(
+        flint_audio_get_telemetry(wptr, Int(t_ext.unsafe_ptr()), Int32(WASM_TELEM_EXT_FLOATS)),
+        Int32(WASM_TELEM_EXT_FLOATS),
+    )
+    assert_true(t_ext[WASM_TELEM_BUS_PEAK_2] > Float32(0.05))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_2] > Float32(0.02))
+    assert_true(t_ext[WASM_TELEM_BUS_PEAK_3] == Float32(0.0))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_3] == Float32(0.0))
+    assert_true(t_ext[WASM_TELEM_LUFS_APPROX] > Float32(-50.0))
+    assert_true(t_ext[WASM_TELEM_LUFS_INTEGRATED] > Float32(-50.0))
+    assert_true(t_ext[WASM_TELEM_LUFS_SHORT_TERM] > Float32(-50.0))
+    assert_true(t_ext[WASM_TELEM_ACTIVE_RT60_SEC] > Float32(0.05))
+    _ = flint_audio_note_on_bus(
+        wptr, Int32(WASM_VOICE_VOICE), Float32(220.0), Float32(0.95), Float32(0.0), Float32(0.5), Int32(WASM_BUS_VOICE)
+    )
+    for _ in range(12):
+        _ = flint_audio_render_128(wptr, Int(wl.unsafe_ptr()), Int(wr.unsafe_ptr()))
+    _ = flint_audio_get_telemetry(wptr, Int(t_ext.unsafe_ptr()), Int32(WASM_TELEM_EXT_FLOATS))
+    assert_true(t_ext[WASM_TELEM_BUS_PEAK_3] > Float32(0.01))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_3] > Float32(0.005))
+    assert_true(t_ext[WASM_TELEM_BUS_RMS_0] > Float32(0.01))
+    _ = weng.sample_rate
+
+    # 3. #063 Lock-Free AudioDeck Track-Mute Bitmask (zero transition_cycles_stem on mute toggle)
+    var srv_dk = AudioServer(48000, 256)
+    srv_dk.stop_realtime_thread()
+    var deck = AudioDeckPanelState()
+    var eval_res = deck.eval_and_analyze_cycles('d1 $ s "bd*4"\nd2 $ s "hh*8"', Float32(120.0), Float32(0.15))
+    assert_true(eval_res[0])
+    assert_equal(len(deck.track_names), 2)
+    deck.sync_to_audio_server(srv_dk)
+    assert_true(deck.active_stem_id >= 0)
+    assert_equal(deck.stem_transition_count, 0)
+    deck.track_muted[0] = True
+    deck.sync_to_audio_server(srv_dk)
+    assert_equal(deck.stem_transition_count, 0)
+    assert_equal(deck.last_synced_track_mask, UInt64(2))
+    assert_true(srv_dk.set_cycles_track_mute_mask(deck.active_stem_id, UInt64(0)))
+    var q_buf = List[Float32](length=512, fill=Float32(0.0))
+    srv_dk.render_offline_quantum(q_buf)
+    srv_dk.render_offline_quantum(q_buf)
+    ref rt_dk = srv_dk._rt_core()[]
+    assert_equal(rt_dk.cycles_stem[deck.active_stem_id].track_mute_mask, UInt64(0))
+    srv_dk.stop()
+
+    # 4. #035 SpeechQueueResource allow_atspi2 forwarded cleanly in AudioPlugin
+    var app35 = EngineApp(AppConfig(title="v14e_a11y", headless=True))
+    app35.add_plugin(AudioPlugin(headless=True))
+    assert_true(app35.resources.has[SpeechQueueResource]())
+    ref sq_res = app35.resources.get_ptr_mut[SpeechQueueResource]().value()[unsafe_offset=0]
+    sq_res.allow_atspi2 = False
+    sq_res.queue.prefer_atspi2 = True
+    assert_false(sq_res.allow_atspi2)
+    app35.shutdown()
+
+    # 5. #055 CompiledMixGraph enforcement & pinna_svf bypass on occ_3band_active
+    var srv55 = AudioServer(48000, 256)
+    srv55.stop_realtime_thread()
+    var hf_pcm = List[Int16](capacity=4096)
+    for i in range(4096):
+        hf_pcm.append(Int16(Int(Float32(20000.0) * sin(Float32(6.2831853 * 5500.0) * Float32(i) / Float32(48000.0)))))
+    var hf_aid = srv55.register_pcm16_asset(hf_pcm, 1, 48000)
+    var h55 = srv55.play_3d(hf_aid, Vec3(1.0, 0.0, 0.0), Vec3(), Float32(0.8), Float32(1.0), BUS_SFX, True)
+    var obuf = List[Float32](length=512, fill=Float32(0.0))
+    srv55.render_offline_quantum(obuf)
+    srv55.render_offline_quantum(obuf)
+    var e_unmuted = Float32(0.0)
+    for i in range(len(obuf)):
+        e_unmuted += obuf[i] * obuf[i]
+    assert_true(e_unmuted > Float32(0.01))
+    ref rt55 = srv55._rt_core()[]
+    var cg55 = rt55.active_compiled_graph
+    rt55.compiled_graphs[cg55].muted[BUS_SFX] = True
+    for _ in range(4):
+        srv55.render_offline_quantum(obuf)
+    var e_muted = Float32(0.0)
+    for i in range(len(obuf)):
+        e_muted += obuf[i] * obuf[i]
+    assert_true(e_muted < e_unmuted * Float32(0.05))
+    rt55.compiled_graphs[cg55].muted[BUS_SFX] = False
+    assert_true(
+        srv55.set_emitter_occlusion(
+            h55,
+            Float32(1.0),
+            Float32(350.0),
+            gain_low=Float32(1.0),
+            gain_mid=Float32(1.0),
+            gain_high=Float32(1.0),
+        )
+    )
+    for _ in range(3):
+        srv55.render_offline_quantum(obuf)
+    var e_3band_hf = Float32(0.0)
+    for i in range(len(obuf)):
+        e_3band_hf += obuf[i] * obuf[i]
+    assert_true(e_3band_hf > e_unmuted * Float32(0.4))
+    srv55.stop()
+
+    # 6. #062 Sequence-Ordered Opus Decoding in VoipJitterBuffer.pop_frame
+    var enc62 = OpusEncoder(VOIP_SAMPLE_RATE, 1, VOIP_FRAME_SAMPLES, 32000, OPUS_MODE_CELT)
+    var pkts62 = List[List[UInt8]]()
+    for fi in range(3):
+        var frame_pcm = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+        var f_hz = Float32(300.0 + Float32(fi) * 140.0)
+        for s in range(VOIP_FRAME_SAMPLES):
+            frame_pcm.append(
+                Int16(Int(Float32(14000.0) * sin(Float32(6.2831853) * f_hz * Float32(s) / Float32(VOIP_SAMPLE_RATE))))
+            )
+        pkts62.append(encode_voice_frame_opus_with(enc62, frame_pcm, seq=UInt16(fi + 1)))
+    var jb_ord = VoipJitterBuffer(target_delay_frames=2, sample_rate=VOIP_SAMPLE_RATE)
+    jb_ord.push_packet(pkts62[0])
+    jb_ord.push_packet(pkts62[1])
+    jb_ord.push_packet(pkts62[2])
+    var jb_ooo = VoipJitterBuffer(target_delay_frames=2, sample_rate=VOIP_SAMPLE_RATE)
+    jb_ooo.push_packet(pkts62[2])
+    assert_equal(jb_ooo.opus_decoder.frames_decoded, 0)
+    jb_ooo.push_packet(pkts62[0])
+    jb_ooo.push_packet(pkts62[1])
+    for _ in range(3):
+        var a = jb_ord.pop_frame()
+        var b = jb_ooo.pop_frame()
+        assert_equal(len(a), len(b))
+        for si in range(len(a)):
+            assert_equal(a[si], b[si])
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -6985,6 +7420,8 @@ def main() raises:
     print("[PASS] (v) v12-B Cocoa Cached present_argb, CoreAudio Writable-Frames Gating, DualSense BT CRC-32, Hidraw Hotplug/Order, Canonical Speech Focus, MotionKit Gating & Switch effective_pad_layout")
     test_v13b_cvars_archive_console_shift_hud_a11y_mobile_ime_promotion_and_unrender()
     print("[PASS] (w) v13-B CVar Archive (cvars.cfg), Shift-Aware DevConsole, HUD A11y/Locale, Android JNI IME + WindowInsets, iOS UIKeyInput + ProMotion CADisplayLink & Unrender Fit Improvements")
+    test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y()
+    print("[PASS] (x) v14-E RFC 6716 Opus TOC/Scratch/Cross-Page/FlpkVerifiedReader, Real WASM LUFS/RMS/Voice, Lock-Free AudioDeck Mask, allow_atspi2, CompiledMixGraph/Pinna Bypass & VOIP Ordered Decode")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

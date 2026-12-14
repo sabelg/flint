@@ -156,6 +156,142 @@ def _splat_project_depth_gpu_kernel(
     vals_out.unsafe_offset(i).unsafe_store(UInt32(i))
 
 
+@always_inline
+def _surfel_tile_bounds_dev(
+    surfels: FP,
+    i: Int,
+    w: Int32,
+    h: Int32,
+    tiles_x: Int32,
+    tiles_y: Int32,
+    cam_x: Float32, cam_y: Float32, cam_z: Float32,
+    fwd_x: Float32, fwd_y: Float32, fwd_z: Float32,
+    rgt_x: Float32, rgt_y: Float32, rgt_z: Float32,
+    up_x: Float32, up_y: Float32, up_z: Float32,
+    tan_hx: Float32, tan_hy: Float32,
+) -> Tuple[Bool, Int, Int, Int, Int, UInt32]:
+    """Compute screen-space 16x16 tile bounds `(visible, tx0, tx1, ty0, ty1, depth16)` for surfel `i`."""
+    var base = i * SURFEL_GPU_WORDS
+    var px = surfels.unsafe_offset(base + 0).unsafe_load()
+    var py = surfels.unsafe_offset(base + 1).unsafe_load()
+    var pz = surfels.unsafe_offset(base + 2).unsafe_load()
+    var op = surfels.unsafe_offset(base + 3).unsafe_load()
+    var su = max(Float32(0.02), surfels.unsafe_offset(base + 8).unsafe_load())
+    var sv = max(Float32(0.02), surfels.unsafe_offset(base + 9).unsafe_load())
+    if op <= Float32(0.01):
+        return (False, 0, -1, 0, -1, UInt32(0))
+
+    var dx = px - cam_x
+    var dy = py - cam_y
+    var dz = pz - cam_z
+    var z = dx * fwd_x + dy * fwd_y + dz * fwd_z
+    var r_world = Float32(2.6) * max(su, sv)
+    if z + r_world <= Float32(0.05):
+        return (False, 0, -1, 0, -1, UInt32(0))
+    var z_safe = max(Float32(0.08), z)
+    var vx = dx * rgt_x + dy * rgt_y + dz * rgt_z
+    var vy = dx * up_x + dy * up_y + dz * up_z
+    var ndc_x = vx / (z_safe * max(Float32(1.0e-4), tan_hx))
+    var ndc_y = vy / (z_safe * max(Float32(1.0e-4), tan_hy))
+    var rad_ndc_x = r_world / (max(Float32(0.05), z_safe - r_world * Float32(0.5)) * max(Float32(1.0e-4), tan_hx))
+    var rad_ndc_y = r_world / (max(Float32(0.05), z_safe - r_world * Float32(0.5)) * max(Float32(1.0e-4), tan_hy))
+
+    var fw = Float32(w)
+    var fh = Float32(h)
+    var cx_px = (ndc_x + Float32(1.0)) * Float32(0.5) * fw
+    var cy_px = (Float32(1.0) - ndc_y) * Float32(0.5) * fh
+    var rx_px = rad_ndc_x * Float32(0.5) * fw + Float32(2.0)
+    var ry_px = rad_ndc_y * Float32(0.5) * fh + Float32(2.0)
+    if cx_px + rx_px < Float32(0.0) or cx_px - rx_px > fw or cy_px + ry_px < Float32(0.0) or cy_px - ry_px > fh:
+        return (False, 0, -1, 0, -1, UInt32(0))
+
+    var tx0 = max(0, min(Int(tiles_x) - 1, Int((cx_px - rx_px) / Float32(_TILE_SZ))))
+    var tx1 = max(0, min(Int(tiles_x) - 1, Int((cx_px + rx_px) / Float32(_TILE_SZ))))
+    var ty0 = max(0, min(Int(tiles_y) - 1, Int((cy_px - ry_px) / Float32(_TILE_SZ))))
+    var ty1 = max(0, min(Int(tiles_y) - 1, Int((cy_px + ry_px) / Float32(_TILE_SZ))))
+    var zq = _clamp(max(Float32(0.0), z) * Float32(64.0), Float32(0.0), Float32(65534.0))
+    var depth16 = UInt32(Int(zq)) & UInt32(0xFFFF)
+    return (True, tx0, tx1, ty0, ty1, depth16)
+
+
+def _splat_tile_touch_count_gpu_kernel(
+    surfels: FP,
+    tile_counts: _UP,
+    n_surfels: Int32,
+    w: Int32,
+    h: Int32,
+    tiles_x: Int32,
+    tiles_y: Int32,
+    cam_x: Float32, cam_y: Float32, cam_z: Float32,
+    fwd_x: Float32, fwd_y: Float32, fwd_z: Float32,
+    rgt_x: Float32, rgt_y: Float32, rgt_z: Float32,
+    up_x: Float32, up_y: Float32, up_z: Float32,
+    tan_hx: Float32, tan_hy: Float32,
+):
+    """Pass 1 of Two-Pass Blelloch Tile Binning (#014): count touched 16x16 tiles per surfel (plus sentinel at `n_surfels`)."""
+    var i = Int(global_idx.x)
+    var n_i = Int(n_surfels)
+    if i > n_i:
+        return
+    if i == n_i:
+        tile_counts.unsafe_offset(i).unsafe_store(UInt32(0))
+        return
+    var b = _surfel_tile_bounds_dev(
+        surfels, i, w, h, tiles_x, tiles_y,
+        cam_x, cam_y, cam_z, fwd_x, fwd_y, fwd_z, rgt_x, rgt_y, rgt_z, up_x, up_y, up_z, tan_hx, tan_hy,
+    )
+    if not b[0]:
+        tile_counts.unsafe_offset(i).unsafe_store(UInt32(0))
+        return
+    var cnt = (b[2] - b[1] + 1) * (b[4] - b[3] + 1)
+    tile_counts.unsafe_offset(i).unsafe_store(UInt32(cnt))
+
+
+def _splat_tile_bin_emit_offsets_gpu_kernel(
+    surfels: FP,
+    tile_offsets: _UP,
+    keys_out: _UP,
+    vals_out: _UP,
+    max_pairs: Int32,
+    n_surfels: Int32,
+    w: Int32,
+    h: Int32,
+    tiles_x: Int32,
+    tiles_y: Int32,
+    cam_x: Float32, cam_y: Float32, cam_z: Float32,
+    fwd_x: Float32, fwd_y: Float32, fwd_z: Float32,
+    rgt_x: Float32, rgt_y: Float32, rgt_z: Float32,
+    up_x: Float32, up_y: Float32, up_z: Float32,
+    tan_hx: Float32, tan_hy: Float32,
+):
+    """Pass 2 of Two-Pass Blelloch Tile Binning (#014): deterministic atomic-free emit using scanned `tile_offsets[i]`."""
+    var i = Int(global_idx.x)
+    if i >= Int(n_surfels):
+        return
+    var b = _surfel_tile_bounds_dev(
+        surfels, i, w, h, tiles_x, tiles_y,
+        cam_x, cam_y, cam_z, fwd_x, fwd_y, fwd_z, rgt_x, rgt_y, rgt_z, up_x, up_y, up_z, tan_hx, tan_hy,
+    )
+    if not b[0]:
+        return
+    var tx0 = b[1]; var tx1 = b[2]; var ty0 = b[3]; var ty1 = b[4]; var depth16 = b[5]
+    var cur = Int(tile_offsets.unsafe_offset(i).unsafe_load())
+    for ty in range(ty0, ty1 + 1):
+        for tx in range(tx0, tx1 + 1):
+            if cur < Int(max_pairs):
+                var tile_id = UInt32(ty * Int(tiles_x) + tx) & UInt32(0xFFFF)
+                keys_out.unsafe_offset(cur).unsafe_store((tile_id << UInt32(16)) | depth16)
+                vals_out.unsafe_offset(cur).unsafe_store(UInt32(i))
+            cur += 1
+
+
+def _splat_copy_u32_clamped_gpu_kernel(src: _UP, src_idx: Int32, dst: _UP, max_val: Int32):
+    if Int(global_idx.x) == 0:
+        var v = src.unsafe_offset(Int(src_idx)).unsafe_load()
+        var mv = UInt32(max(0, Int(max_val)))
+        dst.unsafe_offset(0).unsafe_store(v if v < mv else mv)
+
+
 def _splat_tile_bin_emit_gpu_kernel(
     surfels: FP,
     keys_out: _UP,
@@ -177,47 +313,13 @@ def _splat_tile_bin_emit_gpu_kernel(
     var i = Int(global_idx.x)
     if i >= Int(n_surfels):
         return
-    var base = i * SURFEL_GPU_WORDS
-    var px = surfels.unsafe_offset(base + 0).unsafe_load()
-    var py = surfels.unsafe_offset(base + 1).unsafe_load()
-    var pz = surfels.unsafe_offset(base + 2).unsafe_load()
-    var op = surfels.unsafe_offset(base + 3).unsafe_load()
-    var su = max(Float32(0.02), surfels.unsafe_offset(base + 8).unsafe_load())
-    var sv = max(Float32(0.02), surfels.unsafe_offset(base + 9).unsafe_load())
-    if op <= Float32(0.01):
+    var b = _surfel_tile_bounds_dev(
+        surfels, i, w, h, tiles_x, tiles_y,
+        cam_x, cam_y, cam_z, fwd_x, fwd_y, fwd_z, rgt_x, rgt_y, rgt_z, up_x, up_y, up_z, tan_hx, tan_hy,
+    )
+    if not b[0]:
         return
-
-    var dx = px - cam_x
-    var dy = py - cam_y
-    var dz = pz - cam_z
-    var z = dx * fwd_x + dy * fwd_y + dz * fwd_z
-    var r_world = Float32(2.6) * max(su, sv)
-    if z + r_world <= Float32(0.05):
-        return
-    var z_safe = max(Float32(0.08), z)
-    var vx = dx * rgt_x + dy * rgt_y + dz * rgt_z
-    var vy = dx * up_x + dy * up_y + dz * up_z
-    var ndc_x = vx / (z_safe * max(Float32(1.0e-4), tan_hx))
-    var ndc_y = vy / (z_safe * max(Float32(1.0e-4), tan_hy))
-    var rad_ndc_x = r_world / (max(Float32(0.05), z_safe - r_world * Float32(0.5)) * max(Float32(1.0e-4), tan_hx))
-    var rad_ndc_y = r_world / (max(Float32(0.05), z_safe - r_world * Float32(0.5)) * max(Float32(1.0e-4), tan_hy))
-
-    var fw = Float32(w)
-    var fh = Float32(h)
-    var cx_px = (ndc_x + Float32(1.0)) * Float32(0.5) * fw
-    var cy_px = (Float32(1.0) - ndc_y) * Float32(0.5) * fh
-    var rx_px = rad_ndc_x * Float32(0.5) * fw + Float32(2.0)
-    var ry_px = rad_ndc_y * Float32(0.5) * fh + Float32(2.0)
-
-    var tx0 = max(0, min(Int(tiles_x) - 1, Int((cx_px - rx_px) / Float32(_TILE_SZ))))
-    var tx1 = max(0, min(Int(tiles_x) - 1, Int((cx_px + rx_px) / Float32(_TILE_SZ))))
-    var ty0 = max(0, min(Int(tiles_y) - 1, Int((cy_px - ry_px) / Float32(_TILE_SZ))))
-    var ty1 = max(0, min(Int(tiles_y) - 1, Int((cy_px + ry_px) / Float32(_TILE_SZ))))
-    if cx_px + rx_px < Float32(0.0) or cx_px - rx_px > fw or cy_px + ry_px < Float32(0.0) or cy_px - ry_px > fh:
-        return
-
-    var zq = _clamp(max(Float32(0.0), z) * Float32(64.0), Float32(0.0), Float32(65534.0))
-    var depth16 = UInt32(Int(zq)) & UInt32(0xFFFF)
+    var tx0 = b[1]; var tx1 = b[2]; var ty0 = b[3]; var ty1 = b[4]; var depth16 = b[5]
     var n_tiles = (tx1 - tx0 + 1) * (ty1 - ty0 + 1)
     var slot0 = Int(_atomic_add_u32(pair_counter, UInt32(n_tiles)))
     var cur = slot0
@@ -1011,6 +1113,8 @@ struct SplatFitResult(Copyable, Movable):
     var used_zero_copy: Bool
     var used_blelloch_scan: Bool
     var loop_syncs: Int
+    var touched_pairs: Int
+    var allocated_pair_cap: Int
 
     def __init__(out self):
         self.surfels = List[SurfelGpu]()
@@ -1020,6 +1124,8 @@ struct SplatFitResult(Copyable, Movable):
         self.used_zero_copy = False
         self.used_blelloch_scan = False
         self.loop_syncs = 0
+        self.touched_pairs = 0
+        self.allocated_pair_cap = 0
 
 
 def _blelloch_exclusive_scan_u32_gpu(
@@ -1234,8 +1340,10 @@ def project_and_tile_sort_surfels_gpu(
     tan_hx: Float32,
     tan_hy: Float32,
 ) raises -> Tuple[List[UInt32], List[UInt32], List[UInt32]]:
-    """Tile-binned 16x16 `(tile_id, depth16)` key emission + 8-pass 4-bit GPU Radix Sort.
+    """Two-pass Blelloch tile-binned 16x16 `(tile_id, depth16)` key emission + 8-pass 4-bit GPU Radix Sort (#014).
 
+    Pass 1 counts touched tiles per surfel and runs `_blelloch_exclusive_scan_u32_gpu` so pair
+    buffers allocate strictly `O(actual_touched_pairs)` VRAM (never worst-case `n * num_tiles`).
     Returns `(sorted_keys, sorted_vals, tile_ranges)` where `sorted_keys` are ascending
     `(tile_id << 16) | depth16` keys and `tile_ranges[2*t .. 2*t+1]` is `[start, end)` for tile `t`.
     """
@@ -1243,62 +1351,76 @@ def project_and_tile_sort_surfels_gpu(
     var tiles_x = max(1, (w + _TILE_SZ - 1) // _TILE_SZ)
     var tiles_y = max(1, (h + _TILE_SZ - 1) // _TILE_SZ)
     var num_tiles = tiles_x * tiles_y
-    var max_pairs = max(1, n * num_tiles)
-    var n_blk = (max_pairs + _RADIX_BLK - 1) // _RADIX_BLK
+    var cf = cam_fwd.normalized()
 
-    var d_keys_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
-    var d_vals_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
-    var d_keys_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
-    var d_vals_b = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
+    # Pass 1: count touched tiles per surfel + hierarchical Blelloch exclusive scan -> exact `n_pairs`
+    var n_cnt = n + 1
+    var d_tile_counts = ctx.enqueue_create_buffer[DType.uint32](n_cnt)
+    var d_tile_offsets = ctx.enqueue_create_buffer[DType.uint32](n_cnt)
+    var cnt_l1 = max(1, (n_cnt + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var cnt_l2 = max(1, (cnt_l1 + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var d_cnt_l1 = ctx.enqueue_create_buffer[DType.uint32](cnt_l1)
+    var d_cnt_l2 = ctx.enqueue_create_buffer[DType.uint32](cnt_l2)
+    ctx.enqueue_function[_splat_tile_touch_count_gpu_kernel](
+        src_shared.max_device_ptr(), _uptr(d_tile_counts), Int32(n),
+        Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
+        cam_pos.x, cam_pos.y, cam_pos.z, cf.x, cf.y, cf.z,
+        cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
+        grid_dim=(n_cnt + 127) // 128, block_dim=128,
+    )
+    _blelloch_exclusive_scan_u32_gpu(ctx, _uptr(d_tile_counts), _uptr(d_tile_offsets), n_cnt, d_cnt_l1, d_cnt_l2)
+    var h_cnt = ctx.enqueue_create_host_buffer[DType.uint32](1)
+    ctx.enqueue_copy(h_cnt, d_tile_offsets.create_sub_buffer[DType.uint32](n, 1))
+    ctx.synchronize()
+    var n_pairs = Int(h_cnt[0])
+
+    var out_k = List[UInt32](capacity=n_pairs)
+    var out_v = List[UInt32](capacity=n_pairs)
+    var out_r = List[UInt32](capacity=num_tiles * 2)
+    if n_pairs <= 0:
+        for _ in range(num_tiles * 2):
+            out_r.append(UInt32(0))
+        return (out_k^, out_v^, out_r^)
+
+    # Pass 2: allocate pair VRAM strictly to `n_pairs` (NOT worst-case `n * num_tiles`) and emit deterministically
+    var n_blk = (n_pairs + _RADIX_BLK - 1) // _RADIX_BLK
+    var d_keys_a = ctx.enqueue_create_buffer[DType.uint32](n_pairs)
+    var d_vals_a = ctx.enqueue_create_buffer[DType.uint32](n_pairs)
+    var d_keys_b = ctx.enqueue_create_buffer[DType.uint32](n_pairs)
+    var d_vals_b = ctx.enqueue_create_buffer[DType.uint32](n_pairs)
     var d_bhist = ctx.enqueue_create_buffer[DType.uint32](n_blk * _RADIX_BKT)
     var d_boff = ctx.enqueue_create_buffer[DType.uint32](n_blk * _RADIX_BKT)
-    var d_cnt = ctx.enqueue_create_buffer[DType.uint32](1)
     var d_ranges = ctx.enqueue_create_buffer[DType.uint32](num_tiles * 2)
 
-    ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
     ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
         _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
     )
-    var cf = cam_fwd.normalized()
-    ctx.enqueue_function[_splat_tile_bin_emit_gpu_kernel](
-        src_shared.max_device_ptr(),
-        _uptr(d_keys_a), _uptr(d_vals_a), _uptr(d_cnt), Int32(max_pairs), Int32(n),
+    ctx.enqueue_function[_splat_tile_bin_emit_offsets_gpu_kernel](
+        src_shared.max_device_ptr(), _uptr(d_tile_offsets),
+        _uptr(d_keys_a), _uptr(d_vals_a), Int32(n_pairs), Int32(n),
         Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
         cam_pos.x, cam_pos.y, cam_pos.z, cf.x, cf.y, cf.z,
         cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
         grid_dim=(n + 127) // 128, block_dim=128,
     )
-    var h_cnt = ctx.enqueue_create_host_buffer[DType.uint32](1)
-    ctx.enqueue_copy(h_cnt, d_cnt)
+    _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
+    ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
+        _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
+        grid_dim=(n_pairs + 127) // 128, block_dim=128,
+    )
+
+    var hk = ctx.enqueue_create_host_buffer[DType.uint32](n_pairs)
+    var hv = ctx.enqueue_create_host_buffer[DType.uint32](n_pairs)
+    ctx.enqueue_copy(hk, d_keys_a)
+    ctx.enqueue_copy(hv, d_vals_a)
+    var hr = ctx.enqueue_create_host_buffer[DType.uint32](num_tiles * 2)
+    ctx.enqueue_copy(hr, d_ranges)
     ctx.synchronize()
-    var n_pairs = min(max_pairs, Int(h_cnt[0]))
-
-    if n_pairs > 0:
-        _radix_sort_u32_pairs_gpu(ctx, d_keys_a, d_vals_a, d_keys_b, d_vals_b, d_bhist, d_boff, n_pairs, 8)
-        ctx.enqueue_function[_splat_tile_ranges_gpu_kernel](
-            _uptr(d_keys_a), _uptr(d_ranges), Int32(n_pairs), Int32(num_tiles),
-            grid_dim=(n_pairs + 127) // 128, block_dim=128,
-        )
-
-    var out_k = List[UInt32](capacity=n_pairs)
-    var out_v = List[UInt32](capacity=n_pairs)
-    var out_r = List[UInt32](capacity=num_tiles * 2)
-    if n_pairs > 0:
-        var hk = ctx.enqueue_create_host_buffer[DType.uint32](n_pairs)
-        var hv = ctx.enqueue_create_host_buffer[DType.uint32](n_pairs)
-        ctx.enqueue_copy(hk, d_keys_a.create_sub_buffer[DType.uint32](0, n_pairs))
-        ctx.enqueue_copy(hv, d_vals_a.create_sub_buffer[DType.uint32](0, n_pairs))
-        var hr = ctx.enqueue_create_host_buffer[DType.uint32](num_tiles * 2)
-        ctx.enqueue_copy(hr, d_ranges)
-        ctx.synchronize()
-        for i in range(n_pairs):
-            out_k.append(hk[i])
-            out_v.append(hv[i])
-        for i in range(num_tiles * 2):
-            out_r.append(hr[i])
-    else:
-        for _ in range(num_tiles * 2):
-            out_r.append(UInt32(0))
+    for i in range(n_pairs):
+        out_k.append(hk[i])
+        out_v.append(hv[i])
+    for i in range(num_tiles * 2):
+        out_r.append(hr[i])
     return (out_k^, out_v^, out_r^)
 
 
@@ -1353,7 +1475,31 @@ def fit_2dgs_surfels_gpu(
     var tiles_x = max(1, (w + _TILE_SZ - 1) // _TILE_SZ)
     var tiles_y = max(1, (h + _TILE_SZ - 1) // _TILE_SZ)
     var num_tiles = tiles_x * tiles_y
-    var max_pairs = max(1, n * num_tiles)
+
+    # Two-pass Blelloch tile-touch counting BEFORE pair allocation so VRAM scales with actual touched pairs (#014)
+    var n_cnt = n + 1
+    var d_tile_counts = ctx.enqueue_create_buffer[DType.uint32](n_cnt)
+    var d_tile_offsets = ctx.enqueue_create_buffer[DType.uint32](n_cnt)
+    var cnt_l1 = max(1, (n_cnt + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var cnt_l2 = max(1, (cnt_l1 + _BLELLOCH_ELEMS - 1) // _BLELLOCH_ELEMS)
+    var d_cnt_l1 = ctx.enqueue_create_buffer[DType.uint32](cnt_l1)
+    var d_cnt_l2 = ctx.enqueue_create_buffer[DType.uint32](cnt_l2)
+    ctx.enqueue_function[_splat_tile_touch_count_gpu_kernel](
+        s_ptr, _uptr(d_tile_counts), Int32(n),
+        Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
+        cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+        cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
+        grid_dim=(n_cnt + 127) // 128, block_dim=128,
+    )
+    _blelloch_exclusive_scan_u32_gpu(ctx, _uptr(d_tile_counts), _uptr(d_tile_offsets), n_cnt, d_cnt_l1, d_cnt_l2)
+    var h_init_pairs = ctx.enqueue_create_host_buffer[DType.uint32](1)
+    ctx.enqueue_copy(h_init_pairs, d_tile_offsets.create_sub_buffer[DType.uint32](n, 1))
+    ctx.synchronize()
+    var initial_pairs = Int(h_init_pairs[0])
+    var worst_pairs = max(1, n * num_tiles)
+    var max_pairs = min(worst_pairs, max(64, initial_pairs * 2 + 128))
+    res.touched_pairs = initial_pairs
+    res.allocated_pair_cap = max_pairs
     var pair_blks = (max_pairs + _RADIX_BLK - 1) // _RADIX_BLK
 
     var d_keys_a = ctx.enqueue_create_buffer[DType.uint32](max_pairs)
@@ -1393,13 +1539,15 @@ def fit_2dgs_surfels_gpu(
     var grad_total = n * _SPLAT_GRAD_DIM
     var adam_grid = (grad_total + 127) // 128
 
-    # Helper inline: bin & sort tiles with multi-block Blelloch scan (zero host sync!) + forward pass
-    ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
+    # Initial Pass 2 emit using already-scanned `d_tile_offsets` + radix sort + forward pass
+    ctx.enqueue_function[_splat_copy_u32_clamped_gpu_kernel](
+        _uptr(d_tile_offsets), Int32(n), _uptr(d_cnt), Int32(max_pairs), grid_dim=1, block_dim=1
+    )
     ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
         _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
     )
-    ctx.enqueue_function[_splat_tile_bin_emit_gpu_kernel](
-        s_ptr, _uptr(d_keys_a), _uptr(d_vals_a), _uptr(d_cnt), Int32(max_pairs), Int32(n),
+    ctx.enqueue_function[_splat_tile_bin_emit_offsets_gpu_kernel](
+        s_ptr, _uptr(d_tile_offsets), _uptr(d_keys_a), _uptr(d_vals_a), Int32(max_pairs), Int32(n),
         Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
         cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
         cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
@@ -1459,13 +1607,23 @@ def fit_2dgs_surfels_gpu(
             s_ptr, Int32(n), grid_dim=(n + 127) // 128, block_dim=128,
         )
 
-        # Refresh tile bins strictly on GPU with multi-block Blelloch scan & ZERO per-step ctx.synchronize()! (#014)
-        ctx.enqueue_function[_splat_zero_u32_gpu_kernel](_uptr(d_cnt), Int32(1), grid_dim=1, block_dim=1)
+        # Two-pass Blelloch tile binning strictly on GPU with ZERO per-step ctx.synchronize()! (#014)
+        ctx.enqueue_function[_splat_tile_touch_count_gpu_kernel](
+            s_ptr, _uptr(d_tile_counts), Int32(n),
+            Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
+            cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
+            cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,
+            grid_dim=(n_cnt + 127) // 128, block_dim=128,
+        )
+        _blelloch_exclusive_scan_u32_gpu(ctx, _uptr(d_tile_counts), _uptr(d_tile_offsets), n_cnt, d_cnt_l1, d_cnt_l2)
+        ctx.enqueue_function[_splat_copy_u32_clamped_gpu_kernel](
+            _uptr(d_tile_offsets), Int32(n), _uptr(d_cnt), Int32(max_pairs), grid_dim=1, block_dim=1
+        )
         ctx.enqueue_function[_splat_zero_u32_gpu_kernel](
             _uptr(d_ranges), Int32(num_tiles * 2), grid_dim=(num_tiles * 2 + 127) // 128, block_dim=128
         )
-        ctx.enqueue_function[_splat_tile_bin_emit_gpu_kernel](
-            s_ptr, _uptr(d_keys_a), _uptr(d_vals_a), _uptr(d_cnt), Int32(max_pairs), Int32(n),
+        ctx.enqueue_function[_splat_tile_bin_emit_offsets_gpu_kernel](
+            s_ptr, _uptr(d_tile_offsets), _uptr(d_keys_a), _uptr(d_vals_a), Int32(max_pairs), Int32(n),
             Int32(w), Int32(h), Int32(tiles_x), Int32(tiles_y),
             cam_pos.x, cam_pos.y, cam_pos.z, cam_fwd.x, cam_fwd.y, cam_fwd.z,
             cam_right.x, cam_right.y, cam_right.z, cam_up.x, cam_up.y, cam_up.z, tan_hx, tan_hy,

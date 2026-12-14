@@ -735,7 +735,7 @@ struct OnnxModel(Movable):
             if kk.shape[d] != q.shape[d] or v.shape[d] != q.shape[d]:
                 return Tensor()
             X *= q.shape[d]
-        if D > 64 or D <= 0 or H <= 0 or L <= 0 or S <= 0 or X <= 0:
+        if D > 512 or D <= 0 or H <= 0 or L <= 0 or S <= 0 or X <= 0:
             return Tensor()
         var qshape = q.shape.copy()
         if self.resident:
@@ -1436,7 +1436,11 @@ struct OnnxModel(Movable):
             return Tensor()
         ref x = self.values[xi]
         ref w = self.values[wid]
-        if x.dtype != DT_F32 or (not self._on_gpu(xi) and not x.has_valid_storage()):
+        if not x.is_float():
+            return Tensor()
+        var x_dt = self._slot_dtype(xi)
+        var x_half = (x_dt == DT_F16 or x_dt == DT_BF16)
+        if (x_dt != DT_F32 and not x_half) or (not self._on_gpu(xi) and not x.has_valid_storage()):
             return Tensor()
         if node.op == OP_MATMUL:
             if w.rank() != 2 or x.rank() < 2:
@@ -1457,6 +1461,36 @@ struct OnnxModel(Movable):
             s[len(s) - 1] = n
             if numel_of(s) < 0:
                 return Tensor()
+            if x_half:
+                if w_dt != x_dt:
+                    return Tensor()
+                var wb_slot = self.gpu.value().weight_typed_slot(wid * 4, w_dt, w.raw_ptr(), kk, n)
+                if self.resident:
+                    var sa_slot = self._dev_slot(xi)
+                    var outd = self._dev_out(s^, x_dt)
+                    self.gpu.value().matmul_tc_typed_dev[False](
+                        x_dt, sa_slot, wb_slot, self._pend_slot(), self._pend_ptr(), False, m, kk, n
+                    )
+                    return outd^
+                var bpe = dtype_byte_size(x_dt)
+                var sa = self.gpu.value().alloc_bytes(m * kk * bpe)
+                var sc = self.gpu.value().alloc_bytes(m * n * bpe)
+                self.gpu.value().upload_bytes(sa, x.raw_ptr(), m * kk * bpe)
+                self.gpu.value().matmul_tc_typed_dev[False](
+                    x_dt, sa, wb_slot, sc, self.gpu.value().ptr_as_fp_bytes(sc), False, m, kk, n
+                )
+                var out = Tensor()
+                out.dtype = x_dt
+                out.shape = s^
+                out.raw = List[UInt8](length=m * n * bpe, fill=0)
+                self.gpu.value().download_bytes(sc, Int(out.raw.unsafe_ptr()), m * n * bpe)
+                self.gpu.value().release_bytes(sc)
+                self.gpu.value().release_bytes(sa)
+                out.f = List[Float32](length=m * n, fill=0.0)
+                var raddr = Int(out.raw.unsafe_ptr())
+                for ii in range(m * n):
+                    out.f[ii] = _read_compact_elem(raddr, x_dt, Float32(1.0), 0, ii)
+                return out^
             if w_compact:
                 var widx: Int
                 if w_dt == DT_F16:
@@ -1513,17 +1547,68 @@ struct OnnxModel(Movable):
             var ci = self._in(k, 2)
             var bias = 0
             var bias_key = 0
+            var bias_tmp = List[Float32]()
             if ci >= 0:
                 if ci >= len(self.values) or not self.static_value[ci]:
                     return Tensor()
                 ref c = self.values[ci]
-                if c.dtype != DT_F32 or not c.has_valid_storage():
+                if (c.dtype != DT_F32 and c.dtype != DT_F16 and c.dtype != DT_BF16) or not c.has_valid_storage():
                     return Tensor()
                 var is_row_bias = (c.rank() == 1 and c.shape[0] == n) or (c.rank() == 2 and c.shape[0] == 1 and c.shape[1] == n)
                 if not is_row_bias:
                     return Tensor()
-                bias = c.fptr()
+                if c.dtype == DT_F32:
+                    bias = c.fptr()
+                else:
+                    bias_tmp = List[Float32](length=n, fill=0.0)
+                    var caddr = c.raw_ptr()
+                    for bi_i in range(n):
+                        bias_tmp[bi_i] = _read_compact_elem(caddr, c.dtype, Float32(1.0), 0, bi_i)
+                    bias = Int(bias_tmp.unsafe_ptr())
                 bias_key = ci * 4 + 2
+            if x_half:
+                if w_dt != x_dt:
+                    return Tensor()
+                var wkey = wid * 4 + (1 if tb else 0)
+                var wb_slot = self.gpu.value().weight_typed_slot(wkey, w_dt, w.raw_ptr(), w.shape[0], w.shape[1])
+                var has_b = bias != 0
+                var pb = self.gpu.value().wptr(self.gpu.value().weight(bias_key, bias, 1, n, False)) if has_b else self.gpu.value().ptr_as_fp_bytes(wb_slot)
+                var _ka_bt = Int(Pointer(to=bias_tmp))
+                _ = _ka_bt
+                if self.resident:
+                    var sa_slot = self._dev_slot(xi)
+                    var outd = self._dev_out([m, n], x_dt)
+                    if tb:
+                        self.gpu.value().matmul_tc_typed_dev[True](
+                            x_dt, sa_slot, wb_slot, self._pend_slot(), pb, has_b, m, kk, n
+                        )
+                    else:
+                        self.gpu.value().matmul_tc_typed_dev[False](
+                            x_dt, sa_slot, wb_slot, self._pend_slot(), pb, has_b, m, kk, n
+                        )
+                    return outd^
+                var bpe = dtype_byte_size(x_dt)
+                var sa = self.gpu.value().alloc_bytes(m * kk * bpe)
+                var sc = self.gpu.value().alloc_bytes(m * n * bpe)
+                self.gpu.value().upload_bytes(sa, x.raw_ptr(), m * kk * bpe)
+                if tb:
+                    self.gpu.value().matmul_tc_typed_dev[True](x_dt, sa, wb_slot, sc, pb, has_b, m, kk, n)
+                else:
+                    self.gpu.value().matmul_tc_typed_dev[False](x_dt, sa, wb_slot, sc, pb, has_b, m, kk, n)
+                var out = Tensor()
+                out.dtype = x_dt
+                out.shape = [m, n]
+                out.raw = List[UInt8](length=m * n * bpe, fill=0)
+                self.gpu.value().download_bytes(sc, Int(out.raw.unsafe_ptr()), m * n * bpe)
+                self.gpu.value().release_bytes(sc)
+                self.gpu.value().release_bytes(sa)
+                out.f = List[Float32](length=m * n, fill=0.0)
+                var raddr = Int(out.raw.unsafe_ptr())
+                for ii in range(m * n):
+                    out.f[ii] = _read_compact_elem(raddr, x_dt, Float32(1.0), 0, ii)
+                return out^
+            var _ka_bt2 = Int(Pointer(to=bias_tmp))
+            _ = _ka_bt2
             if w_compact:
                 var widx: Int
                 var wkey = wid * 4 + (1 if tb else 0)
@@ -1565,6 +1650,8 @@ struct OnnxModel(Movable):
                 self.gpu.value().matmul(x.fptr(), widx, out.fptr(), bias, bias_key, m, kk, n)
             return out^
         # Conv1d: im2col^T [t, cin*kw] @ W^T [cin*kw, cout] (supports F32 and compact F16/BF16/INT8!)
+        if x_half:
+            return Tensor()
         if x.rank() != 3 or w.rank() != 3 or node.attr_i("group", 1) != 1:
             return Tensor()
         var strides = node.attr_ints("strides")
@@ -1689,6 +1776,7 @@ struct OnnxModel(Movable):
                 img.width,
                 img.height,
                 img.dtype,
+                img.surface_object_handle,
             )
         return (img^, slot)
 

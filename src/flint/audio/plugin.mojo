@@ -1739,7 +1739,7 @@ def _sys_audio_sync(
         if sq.queue.pending_count() > 0:
             _ = sq.queue.flush_to_audio_server(
                 server,
-                allow_atspi2=sq.queue.prefer_atspi2,
+                allow_atspi2=sq.allow_atspi2,
                 volume=Float32(0.9),
                 bus_id=BUS_VOICE,
             )

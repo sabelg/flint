@@ -13,7 +13,7 @@ zero heap allocations, zero OS syscalls, and exact 128-sample Web Audio quanta:
       `flint_audio_get_telemetry`.
 """
 from std.collections import List
-from std.math import abs, cos, exp, floor, isfinite, log10, max, min, sin, sqrt
+from std.math import abs, cos, exp, floor, isfinite, log10, max, min, sin, sqrt, tan
 from std.sys import size_of
 from flint.platform.dsp import (
     CytomicSVF,
@@ -35,6 +35,7 @@ comptime WASM_MAX_VOICES: Int = 16
 comptime WASM_MAX_PATTERN_STEPS: Int = 64
 comptime WASM_QOA_BUF_BYTES: Int = 65536
 comptime WASM_TELEM_FLOATS: Int = 32
+comptime WASM_TELEM_EXT_FLOATS: Int = 41  # 0..31 base + 32 RT60 + 33..38 per-bus RMS + 39 integrated LUFS + 40 short-term LUFS
 
 # Built-in voice kinds (aligned with `flint.cycles.synth`)
 comptime WASM_VOICE_NONE: Int = 0
@@ -52,6 +53,7 @@ comptime WASM_VOICE_TRI: Int = 23
 comptime WASM_VOICE_BASS: Int = 25
 comptime WASM_VOICE_FM: Int = 28
 comptime WASM_VOICE_NOISE: Int = 29
+comptime WASM_VOICE_VOICE: Int = 30  # Formant vocal voice routed directly to `WASM_BUS_VOICE` (`#063`)
 
 # Parameter IDs for `flint_audio_set_param`
 comptime WASM_PARAM_MASTER_GAIN: Int = 0
@@ -116,6 +118,227 @@ comptime WASM_TELEM_BUS_PEAK_4: Int = 28
 comptime WASM_TELEM_BUS_PEAK_5: Int = 29
 comptime WASM_TELEM_SPECTRAL_CENTROID_HZ: Int = 30
 comptime WASM_TELEM_TRUE_PEAK_DBTP: Int = 31
+# Extended real-time telemetry (`#063`: max_floats = WASM_TELEM_EXT_FLOATS = 41)
+comptime WASM_TELEM_ACTIVE_RT60_SEC: Int = 32
+comptime WASM_TELEM_BUS_RMS_0: Int = 33
+comptime WASM_TELEM_BUS_RMS_1: Int = 34
+comptime WASM_TELEM_BUS_RMS_2: Int = 35
+comptime WASM_TELEM_BUS_RMS_3: Int = 36
+comptime WASM_TELEM_BUS_RMS_4: Int = 37
+comptime WASM_TELEM_BUS_RMS_5: Int = 38
+comptime WASM_TELEM_LUFS_INTEGRATED: Int = 39
+comptime WASM_TELEM_LUFS_SHORT_TERM: Int = 40
+
+
+struct _WasmBiquadF64(Copyable, ImplicitlyCopyable, Movable):
+    """Freestanding Direct Form II Transposed Float64 biquad for ITU-R BS.1770-4 K-weighting."""
+    var b0: Float64
+    var b1: Float64
+    var b2: Float64
+    var a1: Float64
+    var a2: Float64
+    var z1: Float64
+    var z2: Float64
+
+    def __init__(
+        out self,
+        b0: Float64 = 1.0,
+        b1: Float64 = 0.0,
+        b2: Float64 = 0.0,
+        a1: Float64 = 0.0,
+        a2: Float64 = 0.0,
+    ):
+        self.b0 = b0
+        self.b1 = b1
+        self.b2 = b2
+        self.a1 = a1
+        self.a2 = a2
+        self.z1 = 0.0
+        self.z2 = 0.0
+
+    @always_inline
+    def reset(mut self):
+        self.z1 = 0.0
+        self.z2 = 0.0
+
+    @always_inline
+    def process(mut self, x: Float64) -> Float64:
+        var y = self.b0 * x + self.z1
+        self.z1 = self.b1 * x - self.a1 * y + self.z2
+        self.z2 = self.b2 * x - self.a2 * y
+        return y
+
+
+struct WasmKWeightedLufsMeter(Copyable, Movable):
+    """Freestanding zero-alloc ITU-R BS.1770-4 K-weighted loudness meter (`#063`).
+    Implements exact Stage 1 high-shelf pre-filter + Stage 2 RLB high-pass,
+    400 ms momentary window, 3 s short-term window, and integrated LUFS."""
+    var pre_l: _WasmBiquadF64
+    var pre_r: _WasmBiquadF64
+    var rlb_l: _WasmBiquadF64
+    var rlb_r: _WasmBiquadF64
+    var block_frames_target: Int
+    var cur_block_frames: Int
+    var cur_sum_l: Float64
+    var cur_sum_r: Float64
+    var window_energy: Array[Float64, 16]   # 16 x 25 ms = 400 ms momentary window
+    var window_idx: Int
+    var window_filled: Int
+    var st_energy: Array[Float64, 30]       # 30 x 100 ms = 3.0 s short-term window
+    var st_idx: Int
+    var st_filled: Int
+    var st_sub_acc: Float64
+    var st_sub_cnt: Int
+    var integrated_energy_sum: Float64
+    var integrated_samples: Int
+
+    def __init__(out self, sample_rate: Float32 = 48000.0):
+        self.pre_l = _WasmBiquadF64()
+        self.pre_r = _WasmBiquadF64()
+        self.rlb_l = _WasmBiquadF64()
+        self.rlb_r = _WasmBiquadF64()
+        self.block_frames_target = 1200
+        self.cur_block_frames = 0
+        self.cur_sum_l = 0.0
+        self.cur_sum_r = 0.0
+        self.window_energy = Array[Float64, 16](fill=0.0)
+        self.window_idx = 0
+        self.window_filled = 0
+        self.st_energy = Array[Float64, 30](fill=0.0)
+        self.st_idx = 0
+        self.st_filled = 0
+        self.st_sub_acc = 0.0
+        self.st_sub_cnt = 0
+        self.integrated_energy_sum = 0.0
+        self.integrated_samples = 0
+        self.reset(sample_rate)
+
+    def reset(mut self, sample_rate: Float32 = 48000.0):
+        var fs = Float64(_w_clamp(sample_rate, 8000.0, 192000.0, 48000.0))
+        var pi_f64 = Float64(3.14159265358979323846)
+        # Stage 1: pre-filter high-shelf (+3.99984 dB, f0 = 1681.974 Hz, Q = 0.707175)
+        var f0_pre = Float64(1681.974450955533)
+        var q_pre = Float64(0.7071752369554196)
+        var vh = Float64(1.5848647011308556)
+        var vb = Float64(1.2587209302325617)
+        var k_pre = tan(pi_f64 * f0_pre / fs)
+        var k_pre2 = k_pre * k_pre
+        var a0_pre = Float64(1.0) + k_pre / q_pre + k_pre2
+        var pre = _WasmBiquadF64(
+            (vh + vb * k_pre / q_pre + k_pre2) / a0_pre,
+            Float64(2.0) * (k_pre2 - vh) / a0_pre,
+            (vh - vb * k_pre / q_pre + k_pre2) / a0_pre,
+            Float64(2.0) * (k_pre2 - Float64(1.0)) / a0_pre,
+            (Float64(1.0) - k_pre / q_pre + k_pre2) / a0_pre,
+        )
+        # Stage 2: RLB 2nd-order high-pass (f0 = 38.135 Hz, Q = 0.500327)
+        var f0_rlb = Float64(38.13547087602444)
+        var q_rlb = Float64(0.5003270373238773)
+        var k_rlb = tan(pi_f64 * f0_rlb / fs)
+        var k_rlb2 = k_rlb * k_rlb
+        var a0_rlb = Float64(1.0) + k_rlb / q_rlb + k_rlb2
+        var rlb = _WasmBiquadF64(
+            Float64(1.0),
+            Float64(-2.0),
+            Float64(1.0),
+            Float64(2.0) * (k_rlb2 - Float64(1.0)) / a0_rlb,
+            (Float64(1.0) - k_rlb / q_rlb + k_rlb2) / a0_rlb,
+        )
+        self.pre_l = pre
+        self.pre_r = pre
+        self.rlb_l = rlb
+        self.rlb_r = rlb
+        self.block_frames_target = max(64, Int(fs) // 40)  # 25 ms sub-blocks
+        self.cur_block_frames = 0
+        self.cur_sum_l = 0.0
+        self.cur_sum_r = 0.0
+        for i in range(16):
+            self.window_energy[i] = 0.0
+        self.window_idx = 0
+        self.window_filled = 0
+        for i in range(30):
+            self.st_energy[i] = 0.0
+        self.st_idx = 0
+        self.st_filled = 0
+        self.st_sub_acc = 0.0
+        self.st_sub_cnt = 0
+        self.integrated_energy_sum = 0.0
+        self.integrated_samples = 0
+
+    @always_inline
+    def process_frame(mut self, l: Float32, r: Float32):
+        var sl = Float64(l) if isfinite(l) else Float64(0.0)
+        var sr = Float64(r) if isfinite(r) else Float64(0.0)
+        var kl = self.rlb_l.process(self.pre_l.process(sl))
+        var kr = self.rlb_r.process(self.pre_r.process(sr))
+        if not isfinite(kl):
+            kl = 0.0
+        if not isfinite(kr):
+            kr = 0.0
+        var e_pair = 0.5 * (kl * kl + kr * kr)
+        self.cur_sum_l += kl * kl
+        self.cur_sum_r += kr * kr
+        self.cur_block_frames += 1
+
+        if self.window_filled >= 1 and e_pair > 1.0e-10:
+            self.integrated_energy_sum += e_pair
+            self.integrated_samples += 1
+
+        if self.cur_block_frames >= self.block_frames_target:
+            var mean_e = 0.5 * (self.cur_sum_l + self.cur_sum_r) / Float64(self.cur_block_frames)
+            self.window_energy[self.window_idx] = mean_e
+            self.window_idx = (self.window_idx + 1) & 15
+            if self.window_filled < 16:
+                self.window_filled += 1
+            self.st_sub_acc += mean_e
+            self.st_sub_cnt += 1
+            if self.st_sub_cnt >= 4:
+                self.st_energy[self.st_idx] = self.st_sub_acc * 0.25
+                self.st_idx = (self.st_idx + 1) % 30
+                if self.st_filled < 30:
+                    self.st_filled += 1
+                self.st_sub_acc = 0.0
+                self.st_sub_cnt = 0
+            self.cur_sum_l = 0.0
+            self.cur_sum_r = 0.0
+            self.cur_block_frames = 0
+
+    def momentary_lufs(self) -> Float32:
+        var n = self.window_filled
+        if n <= 0:
+            if self.cur_block_frames <= 0:
+                return Float32(-100.0)
+            var e0 = 0.5 * (self.cur_sum_l + self.cur_sum_r) / Float64(self.cur_block_frames)
+            if e0 <= 1.0e-10:
+                return Float32(-100.0)
+            return Float32(max(-100.0, -0.691 + 10.0 * log10(e0)))
+        var acc = Float64(0.0)
+        for i in range(n):
+            acc += self.window_energy[i]
+        var mean_e = acc / Float64(n)
+        if mean_e <= 1.0e-10:
+            return Float32(-100.0)
+        return Float32(max(-100.0, -0.691 + 10.0 * log10(mean_e)))
+
+    def short_term_lufs(self) -> Float32:
+        var n = self.st_filled
+        if n <= 0:
+            return self.momentary_lufs()
+        var acc = Float64(0.0)
+        for i in range(n):
+            acc += self.st_energy[i]
+        var mean_e = acc / Float64(n)
+        if mean_e <= 1.0e-10:
+            return Float32(-100.0)
+        return Float32(max(-100.0, -0.691 + 10.0 * log10(mean_e)))
+
+    def integrated_lufs(self) -> Float32:
+        if self.integrated_samples <= 0:
+            return self.momentary_lufs()
+        var mean_e = self.integrated_energy_sum / Float64(self.integrated_samples)
+        if mean_e <= 1.0e-10:
+            return Float32(-100.0)
+        return Float32(max(-100.0, -0.691 + 10.0 * log10(mean_e)))
 
 
 @always_inline
@@ -206,6 +429,8 @@ def wasm_voice_kind_from_name(name: String) -> Int:
         return WASM_VOICE_FM
     if name == "noise" or name == "white":
         return WASM_VOICE_NOISE
+    if name == "voice" or name == "vox" or name == "speech" or name == "dialog" or name == "dialogue":
+        return WASM_VOICE_VOICE
     return WASM_VOICE_SINE
 
 
@@ -266,6 +491,7 @@ struct WasmSynthVoice(Copyable, Movable):
     var hardness: Float32
     var noise_seed: Int
     var is_spatial: Bool
+    var bus_id: Int  # -1 = infer from kind/spatial; 0..5 = explicit WASM_BUS_* override (`#063`)
     var foa_w: Float32
     var foa_y: Float32
     var foa_z: Float32
@@ -299,6 +525,7 @@ struct WasmSynthVoice(Copyable, Movable):
         self.hardness = 0.75
         self.noise_seed = 0
         self.is_spatial = False
+        self.bus_id = -1
         self.foa_w = 1.0
         self.foa_y = 0.0
         self.foa_z = 0.0
@@ -331,6 +558,7 @@ struct WasmSynthVoice(Copyable, Movable):
         self.phase1 = 0.0
         self.noise_seed = seed
         self.is_spatial = False
+        self.bus_id = WASM_BUS_SFX
         self.foa_w = 1.0
         self.foa_y = 0.0
         self.foa_z = 0.0
@@ -404,6 +632,7 @@ struct WasmSynthVoice(Copyable, Movable):
         self.scrape_gain = Float32(0.0)
         self.hardness = Float32(0.75)
         self.is_spatial = False
+        self.bus_id = WASM_BUS_VOICE if kind == WASM_VOICE_VOICE else -1
         self.foa_w = 1.0
         self.foa_y = 0.0
         self.foa_z = 0.0
@@ -559,6 +788,17 @@ struct WasmSynthVoice(Copyable, Movable):
             x = sin(self.phase0 * DSP_TAU + sin(self.phase1 * DSP_TAU) * idx) * exp(-ts * Float32(1.4)) * self._env(sr) * Float32(0.75)
         elif k == WASM_VOICE_NOISE:
             x = self.svf.process(noise) * self._env(sr) * Float32(0.45)
+        elif k == WASM_VOICE_VOICE:
+            # Formant-filtered glottal sawtooth voice routed to `WASM_BUS_VOICE` (`#063`)
+            var dt = self.freq / sr
+            self.phase0 = _w_wrap01(self.phase0 + dt)
+            self.phase1 = _w_wrap01(self.phase1 + Float32(5.2) / sr)
+            var vib = Float32(1.0) + Float32(0.012) * sin(self.phase1 * DSP_TAU)
+            var glot = poly_blep_saw(_w_wrap01(self.phase0 * vib), dt) + Float32(0.35) * sin(self.phase0 * DSP_TAU)
+            if self.t == 0:
+                self.svf.set_params(min(sr * Float32(0.42), Float32(820.0)), Float32(3.2), sr)
+            _ = self.svf.process(glot)
+            x = (self.svf.bp * Float32(1.25) + self.svf.lp * Float32(0.35)) * self._env(sr) * Float32(0.75)
         else:
             # WASM_VOICE_SINE
             self.phase0 = _w_wrap01(self.phase0 + self.freq / sr)
@@ -1369,6 +1609,9 @@ struct WasmAudioEngine(Copyable, Movable):
     var rms_level: Float32
     var peak_level: Float32
     var lufs_approx: Float32
+    var lufs_integrated: Float32
+    var lufs_short_term: Float32
+    var lufs_meter: WasmKWeightedLufsMeter
     var active_rt60_sec: Float32
     var tp_hist_l0: Float32
     var tp_hist_l1: Float32
@@ -1377,12 +1620,13 @@ struct WasmAudioEngine(Copyable, Movable):
     var tp_hist_r1: Float32
     var tp_hist_r2: Float32
     var bus_peaks: Array[Float32, WASM_NUM_BUSES]
+    var bus_rms: Array[Float32, WASM_NUM_BUSES]
     var goertzel_bands: Array[Float32, 8]
     var mono_hann: Array[Float32, WASM_QUANTUM_FRAMES]
     var hann_win: Array[Float32, WASM_QUANTUM_FRAMES]
     var spectral_centroid_hz: Float32
     var true_peak_dbtp: Float32
-    var telemetry: Array[Float32, WASM_TELEM_FLOATS]
+    var telemetry: Array[Float32, WASM_TELEM_EXT_FLOATS]
 
     def __init__(out self, sample_rate: Float32 = 48000.0):
         var sr = _w_clamp(sample_rate, 8000.0, 192000.0, 48000.0)
@@ -1423,6 +1667,9 @@ struct WasmAudioEngine(Copyable, Movable):
         self.rms_level = 0.0
         self.peak_level = 0.0
         self.lufs_approx = -100.0
+        self.lufs_integrated = -100.0
+        self.lufs_short_term = -100.0
+        self.lufs_meter = WasmKWeightedLufsMeter(sr)
         self.active_rt60_sec = 0.18
         self.tp_hist_l0 = 0.0
         self.tp_hist_l1 = 0.0
@@ -1431,6 +1678,7 @@ struct WasmAudioEngine(Copyable, Movable):
         self.tp_hist_r1 = 0.0
         self.tp_hist_r2 = 0.0
         self.bus_peaks = Array[Float32, WASM_NUM_BUSES](fill=0.0)
+        self.bus_rms = Array[Float32, WASM_NUM_BUSES](fill=0.0)
         self.goertzel_bands = Array[Float32, 8](fill=0.0)
         self.mono_hann = Array[Float32, WASM_QUANTUM_FRAMES](fill=0.0)
         self.hann_win = Array[Float32, WASM_QUANTUM_FRAMES](fill=0.0)
@@ -1440,9 +1688,12 @@ struct WasmAudioEngine(Copyable, Movable):
             )
         self.spectral_centroid_hz = 0.0
         self.true_peak_dbtp = -100.0
-        self.telemetry = Array[Float32, WASM_TELEM_FLOATS](fill=0.0)
+        self.telemetry = Array[Float32, WASM_TELEM_EXT_FLOATS](fill=0.0)
         self.telemetry[WASM_TELEM_LUFS_APPROX] = -100.0
         self.telemetry[WASM_TELEM_TRUE_PEAK_DBTP] = -100.0
+        self.telemetry[WASM_TELEM_ACTIVE_RT60_SEC] = 0.18
+        self.telemetry[WASM_TELEM_LUFS_INTEGRATED] = -100.0
+        self.telemetry[WASM_TELEM_LUFS_SHORT_TERM] = -100.0
 
     def reset(mut self, sample_rate: Float32 = 48000.0):
         """In-place zero-allocation initializer safe on zeroed WASM linear memory."""
@@ -1472,6 +1723,7 @@ struct WasmAudioEngine(Copyable, Movable):
             self.bus_gains[i] = 1.0
             self.bus_mutes[i] = False
             self.bus_peaks[i] = 0.0
+            self.bus_rms[i] = 0.0
         self.swing = 0.0
         self.portal_openness = 1.0
         self.sub_svf = CytomicSVF(120.0, 0.707, sr)
@@ -1490,6 +1742,9 @@ struct WasmAudioEngine(Copyable, Movable):
         self.rms_level = 0.0
         self.peak_level = 0.0
         self.lufs_approx = -100.0
+        self.lufs_integrated = -100.0
+        self.lufs_short_term = -100.0
+        self.lufs_meter.reset(sr)
         self.active_rt60_sec = 0.18
         self.tp_hist_l0 = 0.0
         self.tp_hist_l1 = 0.0
@@ -1506,10 +1761,13 @@ struct WasmAudioEngine(Copyable, Movable):
             )
         self.spectral_centroid_hz = 0.0
         self.true_peak_dbtp = -100.0
-        for i in range(WASM_TELEM_FLOATS):
+        for i in range(WASM_TELEM_EXT_FLOATS):
             self.telemetry[i] = 0.0
         self.telemetry[WASM_TELEM_LUFS_APPROX] = -100.0
         self.telemetry[WASM_TELEM_TRUE_PEAK_DBTP] = -100.0
+        self.telemetry[WASM_TELEM_ACTIVE_RT60_SEC] = 0.18
+        self.telemetry[WASM_TELEM_LUFS_INTEGRATED] = -100.0
+        self.telemetry[WASM_TELEM_LUFS_SHORT_TERM] = -100.0
 
     def clear_pattern(mut self):
         self.pattern_step_count = 0
@@ -1608,6 +1866,21 @@ struct WasmAudioEngine(Copyable, Movable):
             self.snare_env = max(self.snare_env, v_env)
         elif voice_kind == WASM_VOICE_HH or voice_kind == WASM_VOICE_OH:
             self.hat_env = max(self.hat_env, v_env)
+        return slot
+
+    def note_on_bus(
+        mut self,
+        voice_kind: Int,
+        midi_or_hz: Float32 = 60.0,
+        velocity: Float32 = 0.85,
+        pan: Float32 = 0.0,
+        duration_sec: Float32 = 0.3,
+        bus_id: Int = WASM_BUS_VOICE,
+    ) -> Int:
+        """Triggers a voice routed explicitly to `bus_id` (e.g. `WASM_BUS_VOICE`, `WASM_BUS_SFX`, `WASM_BUS_UI`)."""
+        var slot = self.note_on(voice_kind, midi_or_hz, velocity, pan, duration_sec)
+        if slot >= 0 and slot < WASM_MAX_VOICES and bus_id >= 0 and bus_id < WASM_NUM_BUSES:
+            self.voices[slot].bus_id = bus_id
         return slot
 
     def note_on_foley_recipe(
@@ -1767,6 +2040,7 @@ struct WasmAudioEngine(Copyable, Movable):
         var pk = Float32(0.0)
         var pk_4x = Float32(0.0)
         var q_bus_pk = Array[Float32, WASM_NUM_BUSES](fill=Float32(0.0))
+        var q_bus_sq = Array[Float32, WASM_NUM_BUSES](fill=Float32(0.0))
 
         var g_master = self._effective_bus_gain(WASM_BUS_MASTER) * self.master_gain
         var g_sfx = self._effective_bus_gain(WASM_BUS_SFX)
@@ -1785,23 +2059,42 @@ struct WasmAudioEngine(Copyable, Movable):
             var foa_y = Float32(0.0)
             var foa_z = Float32(0.0)
             var foa_x = Float32(0.0)
-            var sfx_acc = Float32(0.0)
-            var mus_acc = Float32(0.0)
-            var ui_acc = Float32(0.0)
+            var sfx_sum = Float32(0.0)
+            var mus_sum = Float32(0.0)
+            var vox_sum = Float32(0.0)
+            var ui_sum = Float32(0.0)
 
             for vi in range(WASM_MAX_VOICES):
                 if self.voices[vi].active:
                     var s = self.voices[vi].step(sr)
-                    var is_sfx = self.voices[vi].is_spatial or self.voices[vi].kind == WASM_VOICE_MODAL
-                    var is_ui = self.voices[vi].kind == WASM_VOICE_BELL and not self.voices[vi].is_spatial
-                    var v_bus_g = g_sfx if is_sfx else (g_ui if is_ui else g_music)
+                    var v_bus = self.voices[vi].bus_id
+                    if v_bus < 0 or v_bus >= WASM_NUM_BUSES:
+                        if self.voices[vi].is_spatial or self.voices[vi].kind == WASM_VOICE_MODAL:
+                            v_bus = WASM_BUS_SFX
+                        elif self.voices[vi].kind == WASM_VOICE_VOICE:
+                            v_bus = WASM_BUS_VOICE
+                        elif self.voices[vi].kind == WASM_VOICE_BELL:
+                            v_bus = WASM_BUS_UI
+                        else:
+                            v_bus = WASM_BUS_MUSIC
+                    var v_bus_g = g_music
+                    if v_bus == WASM_BUS_SFX:
+                        v_bus_g = g_sfx
+                    elif v_bus == WASM_BUS_VOICE:
+                        v_bus_g = g_voice
+                    elif v_bus == WASM_BUS_AMBIENT:
+                        v_bus_g = g_ambient
+                    elif v_bus == WASM_BUS_UI:
+                        v_bus_g = g_ui
                     s *= v_bus_g
-                    if is_sfx:
-                        sfx_acc += abs(s)
-                    elif is_ui:
-                        ui_acc += abs(s)
+                    if v_bus == WASM_BUS_SFX:
+                        sfx_sum += s
+                    elif v_bus == WASM_BUS_VOICE:
+                        vox_sum += s
+                    elif v_bus == WASM_BUS_UI:
+                        ui_sum += s
                     else:
-                        mus_acc += abs(s)
+                        mus_sum += s
                     if self.voices[vi].is_spatial:
                         var sp_s = s * portal_scale
                         foa_w += sp_s * self.voices[vi].foa_w
@@ -1826,7 +2119,8 @@ struct WasmAudioEngine(Copyable, Movable):
             foa_y += b_foa[1] * g_ambient
             foa_z += b_foa[2] * g_ambient
             foa_x += b_foa[3] * g_ambient
-            q_bus_pk[WASM_BUS_AMBIENT] = max(q_bus_pk[WASM_BUS_AMBIENT], abs(bw))
+            q_bus_pk[WASM_BUS_AMBIENT] = max(q_bus_pk[WASM_BUS_AMBIENT], min(Float32(1.0), abs(bw)))
+            q_bus_sq[WASM_BUS_AMBIENT] += bw * bw
 
             var v_foa = self.vehicle.step_foa(sr)
             var vw = v_foa[0] * g_sfx
@@ -1834,7 +2128,7 @@ struct WasmAudioEngine(Copyable, Movable):
             foa_y += v_foa[1] * g_sfx
             foa_z += v_foa[2] * g_sfx
             foa_x += v_foa[3] * g_sfx
-            sfx_acc += abs(vw)
+            sfx_sum += vw
 
             var f_e = foa_w * foa_w + foa_y * foa_y + foa_z * foa_z + foa_x * foa_x
             if f_e > Float32(1e-12):
@@ -1853,12 +2147,16 @@ struct WasmAudioEngine(Copyable, Movable):
                 mix_r += qr
                 rev_l += ql * Float32(0.12)
                 rev_r += qr * Float32(0.12)
-                mus_acc += max(abs(ql), abs(qr))
+                mus_sum += (ql + qr) * Float32(0.5)
 
-            q_bus_pk[WASM_BUS_SFX] = max(q_bus_pk[WASM_BUS_SFX], min(Float32(1.0), sfx_acc))
-            q_bus_pk[WASM_BUS_MUSIC] = max(q_bus_pk[WASM_BUS_MUSIC], min(Float32(1.0), mus_acc))
-            q_bus_pk[WASM_BUS_UI] = max(q_bus_pk[WASM_BUS_UI], min(Float32(1.0), ui_acc))
-            _ = g_voice
+            q_bus_pk[WASM_BUS_SFX] = max(q_bus_pk[WASM_BUS_SFX], min(Float32(1.0), abs(sfx_sum)))
+            q_bus_pk[WASM_BUS_MUSIC] = max(q_bus_pk[WASM_BUS_MUSIC], min(Float32(1.0), abs(mus_sum)))
+            q_bus_pk[WASM_BUS_VOICE] = max(q_bus_pk[WASM_BUS_VOICE], min(Float32(1.0), abs(vox_sum)))
+            q_bus_pk[WASM_BUS_UI] = max(q_bus_pk[WASM_BUS_UI], min(Float32(1.0), abs(ui_sum)))
+            q_bus_sq[WASM_BUS_SFX] += sfx_sum * sfx_sum
+            q_bus_sq[WASM_BUS_MUSIC] += mus_sum * mus_sum
+            q_bus_sq[WASM_BUS_VOICE] += vox_sum * vox_sum
+            q_bus_sq[WASM_BUS_UI] += ui_sum * ui_sum
 
             var wet = self.reverb.process_send(rev_l, rev_r)
             var fl = soft_clip_tanh((mix_l + wet[0]) * g_master)
@@ -1869,6 +2167,8 @@ struct WasmAudioEngine(Copyable, Movable):
                 fr = Float32(0.0)
             out_l[unsafe_offset=f] = fl
             out_r[unsafe_offset=f] = fr
+            self.lufs_meter.process_frame(fl, fr)
+            q_bus_sq[WASM_BUS_MASTER] += Float32(0.5) * (fl * fl + fr * fr)
 
             # 4x cubic Hermite inter-sample true-peak detector (BS.1770 dBTP)
             var a = max(abs(fl), abs(fr))
@@ -1937,17 +2237,15 @@ struct WasmAudioEngine(Copyable, Movable):
             if pk_4x > Float32(1.0e-5)
             else Float32(-100.0)
         )
+        var inv = Float32(1.0 / Float64(WASM_QUANTUM_FRAMES))
         q_bus_pk[WASM_BUS_MASTER] = min(Float32(1.0), pk_4x)
-        q_bus_pk[WASM_BUS_VOICE] = min(
-            Float32(1.0),
-            max(self.goertzel_bands[3], self.goertzel_bands[4]) * self._effective_bus_gain(WASM_BUS_VOICE),
-        )
         for bi in range(WASM_NUM_BUSES):
             self.bus_peaks[bi] = max(q_bus_pk[bi], self.bus_peaks[bi] * Float32(0.72))
+            var b_rms = sqrt(max(Float32(0.0), q_bus_sq[bi] * inv))
+            self.bus_rms[bi] = self.bus_rms[bi] * Float32(0.6) + b_rms * Float32(0.4)
 
         # Update telemetry snapshot (zero alloc)
-        self.foa.last_foa_energy = foa_energy_acc * Float32(1.0 / Float64(WASM_QUANTUM_FRAMES))
-        var inv = Float32(1.0 / Float64(WASM_QUANTUM_FRAMES))
+        self.foa.last_foa_energy = foa_energy_acc * inv
         var dt_sec = Float32(WASM_QUANTUM_FRAMES) / sr
         var decay_fast = exp(-dt_sec * Float32(9.5))
         var decay_med = exp(-dt_sec * Float32(6.5))
@@ -1971,11 +2269,9 @@ struct WasmAudioEngine(Copyable, Movable):
         self.high_band = max(q_high, self.high_band * Float32(0.75) + q_high * Float32(0.25))
         self.rms_level = self.rms_level * Float32(0.6) + q_rms * Float32(0.4)
         self.peak_level = max(pk, self.peak_level * Float32(0.72))
-        self.lufs_approx = (
-            Float32(20.0 * log10(Float64(self.rms_level))) - Float32(0.691)
-            if self.rms_level > Float32(1.0e-5)
-            else Float32(-100.0)
-        )
+        self.lufs_approx = self.lufs_meter.momentary_lufs()
+        self.lufs_integrated = self.lufs_meter.integrated_lufs()
+        self.lufs_short_term = self.lufs_meter.short_term_lufs()
 
         var active_v = 0
         for vi in range(WASM_MAX_VOICES):
@@ -2004,8 +2300,12 @@ struct WasmAudioEngine(Copyable, Movable):
             self.telemetry[WASM_TELEM_BAND_0 + bi] = self.goertzel_bands[bi]
         for bi in range(WASM_NUM_BUSES):
             self.telemetry[WASM_TELEM_BUS_PEAK_0 + bi] = self.bus_peaks[bi]
+            self.telemetry[WASM_TELEM_BUS_RMS_0 + bi] = self.bus_rms[bi]
         self.telemetry[WASM_TELEM_SPECTRAL_CENTROID_HZ] = self.spectral_centroid_hz
         self.telemetry[WASM_TELEM_TRUE_PEAK_DBTP] = self.true_peak_dbtp
+        self.telemetry[WASM_TELEM_ACTIVE_RT60_SEC] = self.active_rt60_sec
+        self.telemetry[WASM_TELEM_LUFS_INTEGRATED] = self.lufs_integrated
+        self.telemetry[WASM_TELEM_LUFS_SHORT_TERM] = self.lufs_short_term
         return WASM_QUANTUM_FRAMES
 
     def render_128(mut self, mut out_l: List[Float32], mut out_r: List[Float32]) -> Int:
@@ -2083,21 +2383,38 @@ def flint_audio_feed_qoa(
     return Int32(0) if ok else Int32(-2)
 
 
+@export("flint_audio_note_on_bus")
+def flint_audio_note_on_bus(
+    engine_ptr: Int,
+    voice_kind: Int32,
+    midi_or_hz: Float32,
+    velocity: Float32,
+    pan: Float32,
+    duration_sec: Float32,
+    bus_id: Int32,
+) abi("C") -> Int32:
+    """Triggers a voice routed explicitly to `bus_id` (e.g. `WASM_BUS_VOICE`) in `WasmAudioEngine`."""
+    if engine_ptr == 0:
+        return Int32(-1)
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    return Int32(eng.note_on_bus(Int(voice_kind), midi_or_hz, velocity, pan, duration_sec, Int(bus_id)))
+
+
 @export("flint_audio_get_telemetry")
 def flint_audio_get_telemetry(
     engine_ptr: Int, out_telem_ptr: Int, max_floats: Int32
 ) abi("C") -> Int32:
-    """Copies up to 32 beat-sync, 8-band Goertzel, 6-bus peak, centroid, 4x true-peak dBTP & LUFS floats
-    into `out_telem_ptr` (and writes `active_rt60_sec` at index 32 when `max_floats >= 33`)."""
+    """Copies up to `WASM_TELEM_EXT_FLOATS` (41) real-time telemetry floats into `out_telem_ptr`:
+    `[0..31]` base beat-sync/8-band/6-bus peaks/centroid/dBTP/K-weighted momentary LUFS,
+    `[32]` Sabine `active_rt60_sec`, `[33..38]` true per-bus linear RMS,
+    `[39]` ITU-R BS.1770-4 K-weighted integrated LUFS, `[40]` 3s short-term LUFS (`#063`)."""
     if engine_ptr == 0 or out_telem_ptr == 0 or max_floats <= 0:
         return Int32(-1)
     ref eng = Pointer[WasmAudioEngine, ImmutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
     var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_telem_ptr)
-    var count = min(WASM_TELEM_FLOATS, Int(max_floats))
+    var count = min(WASM_TELEM_EXT_FLOATS, Int(max_floats))
     for i in range(count):
         dst[unsafe_offset=i] = eng.telemetry[i]
-    if Int(max_floats) > WASM_TELEM_FLOATS:
-        dst[unsafe_offset=WASM_TELEM_FLOATS] = eng.active_rt60_sec
     return Int32(count)
 
 
