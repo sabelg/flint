@@ -7,6 +7,7 @@ to the pre-built `flint-sketch-host` via `SketchHostBridge`.
 from std.benchmark import keep
 from std.collections import List
 from std.ffi import external_call
+from std.math import atan2, sqrt
 from flint.sketch.stage_props import StagePropStore
 from flint.assets.model import NativeMesh
 from flint.core.math import Mat4, Quat, Vec3
@@ -159,22 +160,35 @@ def _guest_foliage_blade_mesh() -> NativeMesh:
 def _guest_foliage_blade_mat4(b: FoliageInstanceGpu, stamps: List[TrampleStamp]) -> Mat4:
     var w = max(Float32(0.01), b.width)
     var h = max(Float32(0.05), b.height)
-    var bend_rad = Float32(0.0)
+    var max_push = Float32(0.0)
+    var push_x = Float32(0.0)
+    var push_z = Float32(0.0)
     var yaw = b.yaw_rad
     for si in range(len(stamps)):
         var st = stamps[si]
         var r = max(Float32(0.05), st.radius)
         var dx = b.pos.x - st.center.x
+        var dy = b.pos.y - st.center.y
         var dz = b.pos.z - st.center.z
-        var d2 = dx * dx + dz * dz
+        var d2 = dx * dx + dy * dy + dz * dz
         if d2 < r * r:
-            var frac = Float32(1.0) - (d2 / (r * r))
-            var push = frac * max(Float32(0.0), min(Float32(1.0), st.strength))
-            if push > bend_rad:
-                bend_rad = push * Float32(1.25)
+            var dist = sqrt(max(Float32(0.0), d2))
+            var t = max(Float32(0.0), min(Float32(1.0), dist / r))
+            var falloff = Float32(1.0) - t * t * (Float32(3.0) - Float32(2.0) * t)
+            var push = falloff * max(Float32(0.0), min(Float32(1.0), st.strength))
+            if push > max_push:
+                max_push = push
+            push_x += (dx + st.velocity_xz.x * Float32(0.35)) * push
+            push_z += (dz + st.velocity_xz.y * Float32(0.35)) * push
+    var bend_rad = max_push * Float32(1.25)
     var q = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), yaw)
     if bend_rad > Float32(1.0e-4):
-        q = (q * Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), bend_rad)).normalized()
+        var plen = sqrt(push_x * push_x + push_z * push_z)
+        var bend_yaw = atan2(push_x, push_z) if plen > Float32(1.0e-5) else yaw
+        var q_bend = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), bend_yaw) * Quat.from_axis_angle(
+            Vec3(1.0, 0.0, 0.0), bend_rad
+        )
+        q = q_bend.normalized()
     return trs(b.pos, q, Vec3(w, h, w))
 
 
@@ -2026,6 +2040,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
             keep(lod1_words)
             keep(wind_words)
             keep(trample_words)
+            if host_uploaded > 0:
+                return host_uploaded
         self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
         for i in range(len(disp.lod0_instances)):
             self._foliage_blades.append(disp.lod0_instances[i])

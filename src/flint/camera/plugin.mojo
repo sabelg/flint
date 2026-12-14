@@ -534,6 +534,14 @@ def _sys_camera_brain(
     else:
         st.brain.update(st.fallback_world, dt)
 
+    var has_enabled_vcam = False
+    for vi in range(len(st.brain.vcams)):
+        if st.brain.vcams[vi].enabled:
+            has_enabled_vcam = True
+            break
+    if not has_enabled_vcam:
+        st.brain.active_id = -1
+
     # Sync active blended CameraBrain pose & full PhysicalCameraModel optics into CameraBrainResource, AaaPhysicalCamera & RenderWorld
     if st.brain.active_id >= 0:
         st.optics = CameraOpticsPacket.from_lens(
@@ -594,6 +602,29 @@ def _sys_camera_brain(
                 prev_cam.ortho_height,
                 st.optics,
             )
+    else:
+        # Reset optics, blend/shake/override, and renderer physical-lens state cleanly when no vcam is active (#096)
+        st.brain.blending = False
+        st.brain.blend_t = Float32(0.0)
+        st.brain.blend_duration = Float32(0.0)
+        st.brain.trauma = Float32(0.0)
+        st.brain.has_physical_lens = False
+        st.brain.blend_stack.clear()
+        st.optics = CameraOpticsPacket()
+        st.enable_bokeh_dof = False
+        st.motion_blur_shutter = Float32(0.0)
+        if st.was_physical_lens:
+            st.was_physical_lens = False
+            var sr_opt = resources.get_ptr_mut[ScalableRenderer]()
+            if sr_opt:
+                ref sr = sr_opt.value()[unsafe_offset=0]
+                if len(sr.gpu_slot) > 0:
+                    sync_aaa_physical_camera(st.brain.lens, sr.gpu_slot[0].camera_lens, False)
+                    sr.gpu_slot[0].enable_bokeh_dof = False
+                    sr.gpu_slot[0].motion_blur_shutter = Float32(0.0)
+        var rw_opt = resources.get_ptr_mut[RenderWorld]()
+        if rw_opt:
+            rw_opt.value()[unsafe_offset=0].camera.optics = st.optics
 
 
 def _has_camera_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:

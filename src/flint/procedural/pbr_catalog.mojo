@@ -320,163 +320,17 @@ def bake_periodic_pbr_maps(
     material_id: String = "custom",
 ) -> PeriodicPbrSet:
     """Derives seamless Normal, 8-Azimuth HBAO, Bent Normal, Curvature/Cavity & Toksvig-AA ORM maps."""
-    var w = albedo.width
-    var h = albedo.height
-    var n = w * h
-    var out = PeriodicPbrSet(w, h, material_id, real_world_size_m)
-    out.albedo = albedo.copy()
-    out.albedo.map_kind = TEX_KIND_ALBEDO
-    out.heights = heights.copy()
-
-    # Step 1: Circular Sobel tangent-space normals
-    var pixel_size_m = max(Float32(1.0e-4), real_world_size_m / Float32(max(w, h)))
-    var slope_scale = bump_scale_m / (Float32(8.0) * pixel_size_m)
-    var nx_buf = List[Float32](length=n, fill=Float32(0.0))
-    var ny_buf = List[Float32](length=n, fill=Float32(0.0))
-    var nz_buf = List[Float32](length=n, fill=Float32(1.0))
-
-    for y in range(h):
-        var ym = _wrap_mod(y - 1, h)
-        var yp = _wrap_mod(y + 1, h)
-        for x in range(w):
-            var xm = _wrap_mod(x - 1, w)
-            var xp = _wrap_mod(x + 1, w)
-            var h00 = heights[ym * w + xm]
-            var h10 = heights[ym * w + x]
-            var h20 = heights[ym * w + xp]
-            var h01 = heights[y * w + xm]
-            var h21 = heights[y * w + xp]
-            var h02 = heights[yp * w + xm]
-            var h12 = heights[yp * w + x]
-            var h22 = heights[yp * w + xp]
-            var gx = (h20 + Float32(2.0) * h21 + h22) - (h00 + Float32(2.0) * h01 + h02)
-            var gy = (h02 + Float32(2.0) * h12 + h22) - (h00 + Float32(2.0) * h10 + h20)
-            var nv = Vec3(-gx * slope_scale, -gy * slope_scale, Float32(1.0)).normalized()
-            var idx = y * w + x
-            nx_buf[idx] = nv.x
-            ny_buf[idx] = nv.y
-            nz_buf[idx] = nv.z
-            out.normal.pixels[idx] = _pack_argb(
-                255,
-                Int((nv.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                Int((nv.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                Int((nv.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-            )
-
-    # Step 2: 8-Azimuth Horizon-Based AO + Bent Normals + Circular Curvature/Cavity + Toksvig Specular AA
-    var dir_x: List[Int] = [1, 1, 0, -1, -1, -1, 0, 1]
-    var dir_y: List[Int] = [0, 1, 1, 1, 0, -1, -1, -1]
-    var dir_len: List[Float32] = [
-        Float32(1.0), Float32(1.4142135), Float32(1.0), Float32(1.4142135),
-        Float32(1.0), Float32(1.4142135), Float32(1.0), Float32(1.4142135),
-    ]
-    var r_steps = max(2, min(16, hbao_radius_px))
-    var h_scale = bump_scale_m / pixel_size_m
-
-    var ao_sum = Float32(0.0)
-    var r_before_sum = Float32(0.0)
-    var r_after_sum = Float32(0.0)
-
-    for y in range(h):
-        var ym = _wrap_mod(y - 1, h)
-        var yp = _wrap_mod(y + 1, h)
-        for x in range(w):
-            var idx = y * w + x
-            var h_c = heights[idx]
-
-            # 8-azimuth horizon march for exact toroidal HBAO & Bent Normal
-            var vis_acc = Float32(0.0)
-            var bent_x = Float32(0.0)
-            var bent_y = Float32(0.0)
-            var bent_z = Float32(0.0)
-            for k in range(8):
-                var dx = dir_x[k]
-                var dy = dir_y[k]
-                var step_d = dir_len[k]
-                var max_sin = Float32(0.0)
-                for s in range(1, r_steps + 1):
-                    var sx = _wrap_mod(x + dx * s, w)
-                    var sy = _wrap_mod(y + dy * s, h)
-                    var dh = (heights[sy * w + sx] - h_c) * h_scale
-                    if dh > Float32(0.0):
-                        var dist = step_d * Float32(s)
-                        var sin_el = dh / sqrt(dh * dh + dist * dist)
-                        if sin_el > max_sin:
-                            max_sin = sin_el
-                var vis = Float32(1.0) - max_sin
-                vis_acc += vis
-                var inv_dl = Float32(1.0) / step_d
-                # Unoccluded sky cone direction along azimuth k
-                bent_x += Float32(dx) * inv_dl * vis * Float32(0.35)
-                bent_y += Float32(dy) * inv_dl * vis * Float32(0.35)
-                bent_z += vis
-
-            var ao = _clamp01(vis_acc / Float32(8.0))
-            var bn = Vec3(bent_x + nx_buf[idx] * Float32(0.5), bent_y + ny_buf[idx] * Float32(0.5), max(Float32(0.1), bent_z / Float32(8.0) + nz_buf[idx] * Float32(0.5))).normalized()
-            out.bent_normal.pixels[idx] = _pack_argb(
-                255,
-                Int((bn.x * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                Int((bn.y * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-                Int((bn.z * Float32(0.5) + Float32(0.5)) * Float32(255.0) + Float32(0.5)),
-            )
-
-            # Circular Laplacian curvature & cavity
-            var xm = _wrap_mod(x - 1, w)
-            var xp = _wrap_mod(x + 1, w)
-            var avg_nb = Float32(0.25) * (
-                heights[y * w + xm] + heights[y * w + xp] + heights[ym * w + x] + heights[yp * w + x]
-            )
-            var lap = (h_c - avg_nb) * Float32(6.0)
-            var curv = _clamp01(Float32(0.5) + lap)
-            var cavity = _clamp01(ao * Float32(0.65) + curv * Float32(0.35))
-            out.aux.pixels[idx] = _pack_argb(
-                255,
-                Int(_clamp01(h_c) * Float32(255.0) + Float32(0.5)),
-                Int(curv * Float32(255.0) + Float32(0.5)),
-                Int(cavity * Float32(255.0) + Float32(0.5)),
-            )
-
-            # Kaplanyan / Toksvig Specular Anti-Aliasing via 3x3 circular Gaussian normal average
-            var mx = (
-                nx_buf[idx] * Float32(4.0)
-                + (nx_buf[y * w + xm] + nx_buf[y * w + xp] + nx_buf[ym * w + x] + nx_buf[yp * w + x]) * Float32(2.0)
-                + (nx_buf[ym * w + xm] + nx_buf[ym * w + xp] + nx_buf[yp * w + xm] + nx_buf[yp * w + xp])
-            ) * Float32(0.0625)
-            var my = (
-                ny_buf[idx] * Float32(4.0)
-                + (ny_buf[y * w + xm] + ny_buf[y * w + xp] + ny_buf[ym * w + x] + ny_buf[yp * w + x]) * Float32(2.0)
-                + (ny_buf[ym * w + xm] + ny_buf[ym * w + xp] + ny_buf[yp * w + xm] + ny_buf[yp * w + xp])
-            ) * Float32(0.0625)
-            var mz = (
-                nz_buf[idx] * Float32(4.0)
-                + (nz_buf[y * w + xm] + nz_buf[y * w + xp] + nz_buf[ym * w + x] + nz_buf[yp * w + x]) * Float32(2.0)
-                + (nz_buf[ym * w + xm] + nz_buf[ym * w + xp] + nz_buf[yp * w + xm] + nz_buf[yp * w + xp])
-            ) * Float32(0.0625)
-            var n_len = max(Float32(0.25), min(Float32(1.0), sqrt(mx * mx + my * my + mz * mz)))
-            var toksvig_var = (Float32(1.0) - n_len) / n_len
-
-            var r_base = _clamp01(roughness_map[idx] if idx < len(roughness_map) else Float32(0.5))
-            var alpha = r_base * r_base
-            var alpha_aa = min(Float32(1.0), sqrt(alpha * alpha + toksvig_var * Float32(0.5)))
-            var r_aa = _clamp01(sqrt(alpha_aa))
-            var met = _clamp01(metallic_map[idx] if idx < len(metallic_map) else Float32(0.0))
-
-            out.orm.pixels[idx] = _pack_argb(
-                255,
-                Int(ao * Float32(255.0) + Float32(0.5)),
-                Int(r_aa * Float32(255.0) + Float32(0.5)),
-                Int(met * Float32(255.0) + Float32(0.5)),
-            )
-            ao_sum += ao
-            r_before_sum += r_base
-            r_after_sum += r_aa
-
-    var inv_n = Float32(1.0) / Float32(max(1, n))
-    out.mean_ao = ao_sum * inv_n
-    out.mean_roughness_before_aa = r_before_sum * inv_n
-    out.mean_roughness_after_aa = r_after_sum * inv_n
-    out.seam = verify_periodic_seam(out.albedo, out.heights)
-    return out^
+    return _bake_periodic_pbr_maps_impl(
+        albedo,
+        heights,
+        roughness_map,
+        metallic_map,
+        real_world_size_m,
+        bump_scale_m,
+        hbao_radius_px,
+        material_id,
+        use_parallel=False,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1147,7 +1001,7 @@ def _pbr_hbao_micro_row_worker(ctx_addr: Int, y: Int):
     row_ra[unsafe_offset=y] = sum_ra
 
 
-def bake_periodic_pbr_maps_parallel(
+def _bake_periodic_pbr_maps_impl(
     albedo: TexCanvas,
     heights: List[Float32],
     roughness_map: List[Float32],
@@ -1156,18 +1010,19 @@ def bake_periodic_pbr_maps_parallel(
     bump_scale_m: Float32 = Float32(0.035),
     hbao_radius_px: Int = 6,
     material_id: String = "custom",
+    use_parallel: Bool = False,
 ) -> PeriodicPbrSet:
-    """JobPool scanline-parallelized Normal, 8-Azimuth HBAO, Bent Normal, Curvature/Cavity & Toksvig-AA ORM baker."""
+    """Single-source periodic PBR Normal, 8-Azimuth HBAO, Bent Normal, Curvature/Cavity & Toksvig-AA ORM baker."""
     var w = albedo.width
     var h = albedo.height
     var n = w * h
-    if w <= 0 or h <= 0 or len(heights) < n:
-        return bake_periodic_pbr_maps(
-            albedo, heights, roughness_map, metallic_map, real_world_size_m, bump_scale_m, hbao_radius_px, material_id
-        )
     var out = PeriodicPbrSet(w, h, material_id, real_world_size_m)
     out.albedo = albedo.copy()
     out.albedo.map_kind = TEX_KIND_ALBEDO
+    if w <= 0 or h <= 0 or len(heights) < n:
+        out.heights = heights.copy()
+        out.seam = verify_periodic_seam(out.albedo, out.heights)
+        return out^
     out.heights = heights.copy()
 
     var pixel_size_m = max(Float32(1.0e-4), real_world_size_m / Float32(max(w, h)))
@@ -1176,7 +1031,6 @@ def bake_periodic_pbr_maps_parallel(
     var ny_buf = List[Float32](length=n, fill=Float32(0.0))
     var nz_buf = List[Float32](length=n, fill=Float32(1.0))
 
-    var pool = JobPool()
     var n_ctx = _PbrNormalBakeCtx()
     n_ctx.heights_ptr = Int(out.heights.unsafe_ptr())
     n_ctx.nx_ptr = Int(nx_buf.unsafe_ptr())
@@ -1186,7 +1040,6 @@ def bake_periodic_pbr_maps_parallel(
     n_ctx.w = w
     n_ctx.h = h
     n_ctx.slope_scale = slope_scale
-    run_parallel_ctx(pool, h, n_ctx, _pbr_sobel_normal_row_worker)
 
     var row_ao = List[Float32](length=h, fill=Float32(0.0))
     var row_rb = List[Float32](length=h, fill=Float32(0.0))
@@ -1212,14 +1065,27 @@ def bake_periodic_pbr_maps_parallel(
     h_ctx.h_scale = bump_scale_m / pixel_size_m
     h_ctx.has_rough = len(rough_copy) >= n
     h_ctx.has_metal = len(metal_copy) >= n
-    run_parallel_ctx(pool, h, h_ctx, _pbr_hbao_micro_row_worker)
 
-    # Keep temporary buffers alive until JobPool scanlines finish
+    if use_parallel:
+        var pool = JobPool()
+        run_parallel_ctx(pool, h, n_ctx, _pbr_sobel_normal_row_worker)
+        run_parallel_ctx(pool, h, h_ctx, _pbr_hbao_micro_row_worker)
+    else:
+        var n_ctx_addr = Int(Pointer(to=n_ctx))
+        for y in range(h):
+            _pbr_sobel_normal_row_worker(n_ctx_addr, y)
+        var h_ctx_addr = Int(Pointer(to=h_ctx))
+        for y in range(h):
+            _pbr_hbao_micro_row_worker(h_ctx_addr, y)
+
+    # Keep temporary buffers alive until scanline workers finish
     _ = nx_buf^
     _ = ny_buf^
     _ = nz_buf^
     _ = rough_copy^
     _ = metal_copy^
+    _ = n_ctx
+    _ = h_ctx
 
     var ao_sum = Float32(0.0)
     var rb_sum = Float32(0.0)
@@ -1234,3 +1100,27 @@ def bake_periodic_pbr_maps_parallel(
     out.mean_roughness_after_aa = ra_sum * inv_n
     out.seam = verify_periodic_seam(out.albedo, out.heights)
     return out^
+
+
+def bake_periodic_pbr_maps_parallel(
+    albedo: TexCanvas,
+    heights: List[Float32],
+    roughness_map: List[Float32],
+    metallic_map: List[Float32],
+    real_world_size_m: Float32 = Float32(1.0),
+    bump_scale_m: Float32 = Float32(0.035),
+    hbao_radius_px: Int = 6,
+    material_id: String = "custom",
+) -> PeriodicPbrSet:
+    """JobPool scanline-parallelized Normal, 8-Azimuth HBAO, Bent Normal, Curvature/Cavity & Toksvig-AA ORM baker."""
+    return _bake_periodic_pbr_maps_impl(
+        albedo,
+        heights,
+        roughness_map,
+        metallic_map,
+        real_world_size_m,
+        bump_scale_m,
+        hbao_radius_px,
+        material_id,
+        use_parallel=True,
+    )

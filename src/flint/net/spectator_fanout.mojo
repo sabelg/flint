@@ -128,14 +128,14 @@ def _sf_get_f32_le(data: List[UInt8], off: Int) -> Float32:
 # 1. Quantized Cinema World Frame & Wire Codec
 # ==============================================================================
 
-@fieldwise_init
 struct CinemaEntityDelta(Copyable, ImplicitlyCopyable, Movable):
-    """Compact quantized entity pose delta (12 bytes on wire) for 200-spectator fan-out."""
+    """Quantized entity pose delta (`FCIN` v2 carries full 32-bit `net_id` via `net_id` + `net_id_hi`)."""
     var net_id: UInt16
     var pos: Vec3
     var yaw: Float32
     var anim_state: UInt8
     var flags: UInt8
+    var net_id_hi: UInt16
 
     def __init__(out self):
         self.net_id = 0
@@ -143,6 +143,49 @@ struct CinemaEntityDelta(Copyable, ImplicitlyCopyable, Movable):
         self.yaw = 0.0
         self.anim_state = 0
         self.flags = 0
+        self.net_id_hi = 0
+
+    def __init__(
+        out self,
+        net_id: UInt16,
+        pos: Vec3,
+        yaw: Float32,
+        anim_state: UInt8,
+        flags: UInt8,
+        net_id_hi: UInt16 = 0,
+    ):
+        self.net_id = net_id
+        self.pos = pos
+        self.yaw = yaw
+        self.anim_state = anim_state
+        self.flags = flags
+        self.net_id_hi = net_id_hi
+
+    @always_inline
+    def full_net_id(self) -> UInt32:
+        return (UInt32(self.net_id_hi) << 16) | UInt32(self.net_id)
+
+    @always_inline
+    def set_full_net_id(mut self, net_id32: UInt32):
+        self.net_id = UInt16(net_id32 & UInt32(0xFFFF))
+        self.net_id_hi = UInt16((net_id32 >> 16) & UInt32(0xFFFF))
+
+    @staticmethod
+    def from_net_id32(
+        net_id32: UInt32,
+        pos: Vec3,
+        yaw: Float32 = 0.0,
+        anim_state: UInt8 = 0,
+        flags: UInt8 = 0,
+    ) -> Self:
+        return Self(
+            UInt16(net_id32 & UInt32(0xFFFF)),
+            pos,
+            yaw,
+            anim_state,
+            flags,
+            UInt16((net_id32 >> 16) & UInt32(0xFFFF)),
+        )
 
 
 struct CinemaWorldFrame(Copyable, Movable):
@@ -167,11 +210,11 @@ struct CinemaWorldFrame(Copyable, Movable):
         self.ws_frame = List[UInt8]()
 
     def encode_wire_once(mut self):
-        """Encodes this frame ONCE into v2 full-range binary `wire_payload` (no `+/-256 m` clamp,
-        supports `>10 km` coordinates + inline LZ4 checkpoint bytes) + RFC 6455 `ws_frame`."""
+        """Encodes this frame ONCE into `FCIN` v2 full-range binary `wire_payload` (32-bit `net_id`,
+        full float32 coordinates >10 km + inline LZ4 checkpoint bytes) + RFC 6455 `ws_frame`."""
         var n_ent = min(65535, len(self.entities))
         var ck_len = min(65535, len(self.checkpoint_lz4))
-        var out = List[UInt8](capacity=48 + n_ent * 18 + ck_len)
+        var out = List[UInt8](capacity=48 + n_ent * 20 + ck_len)
         _sf_put_u32_le(out, CINEMA_WIRE_MAGIC)
         _sf_put_u16_le(out, CINEMA_WIRE_VERSION)
         var fl: UInt8 = CINEMA_FRAME_FLAG_KEYFRAME if self.is_keyframe else UInt8(0)
@@ -190,10 +233,10 @@ struct CinemaWorldFrame(Copyable, Movable):
         _sf_put_u16_le(out, UInt16(n_ent))
         _sf_put_u16_le(out, UInt16(ck_len))
 
-        # v2 full-range 18-byte entity deltas: net_id(2), x(4), y(4), z(4), qyaw(2), anim(1), flags(1)
+        # v2 full-range 20-byte entity deltas: net_id32(4), x(4), y(4), z(4), qyaw(2), anim(1), flags(1) (#093)
         for i in range(n_ent):
             var e = self.entities[i]
-            _sf_put_u16_le(out, e.net_id)
+            _sf_put_u32_le(out, e.full_net_id())
             _sf_put_f32_le(out, e.pos.x)
             _sf_put_f32_le(out, e.pos.y)
             _sf_put_f32_le(out, e.pos.z)
@@ -209,12 +252,14 @@ struct CinemaWorldFrame(Copyable, Movable):
 
 
 def decode_cinema_wire_frame(data: List[UInt8]) raises -> CinemaWorldFrame:
-    """Decodes a binary `FCIN` v1 or v2 cinema wire payload back into `CinemaWorldFrame`."""
+    """Decodes a binary `FCIN` v1 (16-bit `net_id`) or v2 (32-bit `net_id`, `#093`) cinema wire payload."""
     if len(data) < 48:
         raise Error("Cinema wire frame too short")
     if _sf_get_u32_le(data, 0) != CINEMA_WIRE_MAGIC:
         raise Error("Invalid FCIN cinema frame magic")
     var ver = _sf_get_u16_le(data, 4)
+    if ver != CINEMA_WIRE_VERSION_V1 and ver != CINEMA_WIRE_VERSION:
+        raise Error("Unsupported FCIN cinema wire version")
     var fl = data[6]
     var tick = Int(_sf_get_u32_le(data, 8))
     var t_ms = Float64(_sf_get_u32_le(data, 12))
@@ -240,19 +285,21 @@ def decode_cinema_wire_frame(data: List[UInt8]) raises -> CinemaWorldFrame:
             cur += 12
             f.entities.append(CinemaEntityDelta(nid, Vec3(x, y, z), yaw, anim, efl))
     else:
-        if cur + n_ent * 18 > len(data):
+        if cur + n_ent * 20 > len(data):
             raise Error("Truncated FCIN v2 entity delta payload")
+        if cur + n_ent * 20 + ck_len > len(data):
+            raise Error("Truncated FCIN v2 checkpoint payload")
         for _ in range(n_ent):
-            var nid = _sf_get_u16_le(data, cur)
-            var x = _sf_get_f32_le(data, cur + 2)
-            var y = _sf_get_f32_le(data, cur + 6)
-            var z = _sf_get_f32_le(data, cur + 10)
-            var yaw = Float32(_sf_get_i16_le(data, cur + 14)) * Float32(1.0 / 4096.0)
-            var anim = data[cur + 16]
-            var efl = data[cur + 17]
-            cur += 18
-            f.entities.append(CinemaEntityDelta(nid, Vec3(x, y, z), yaw, anim, efl))
-        if ck_len > 0 and cur + ck_len <= len(data):
+            var nid32 = _sf_get_u32_le(data, cur)
+            var x = _sf_get_f32_le(data, cur + 4)
+            var y = _sf_get_f32_le(data, cur + 8)
+            var z = _sf_get_f32_le(data, cur + 12)
+            var yaw = Float32(_sf_get_i16_le(data, cur + 16)) * Float32(1.0 / 4096.0)
+            var anim = data[cur + 18]
+            var efl = data[cur + 19]
+            cur += 20
+            f.entities.append(CinemaEntityDelta.from_net_id32(nid32, Vec3(x, y, z), yaw, anim, efl))
+        if ck_len > 0:
             f.checkpoint_lz4.reserve(ck_len)
             for b in range(ck_len):
                 f.checkpoint_lz4.append(data[cur + b])
@@ -830,8 +877,8 @@ struct SpectatorFanoutChannel(Movable):
         for i in range(len(upd[1])):
             ref u = upd[1][i]
             frame.entities.append(
-                CinemaEntityDelta(
-                    UInt16(u.net_id & 0xFFFF),
+                CinemaEntityDelta.from_net_id32(
+                    UInt32(u.net_id & 0xFFFFFFFF),
                     u.pos,
                     Float32(0.0),
                     u.tier,

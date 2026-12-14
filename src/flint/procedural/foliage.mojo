@@ -18,7 +18,7 @@ Implements Flint Engine v3 botanical assets in 100% pure Mojo:
      - `build_flowering_bush(seed, radius)`
 """
 from std.math import atan2, cos, floor, isfinite, max, min, sin, sqrt
-from flint.core.math import Vec3
+from flint.core.math import Vec2, Vec3
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_builder import MeshBuilder
 from flint.procedural.biome_scatter import BiomeScatterResult
@@ -1578,6 +1578,7 @@ struct EcologyInstanceTransform(Copyable, ImplicitlyCopyable, Movable):
     var species_role: Int
     var age_years: Float32
     var tint: Vec3
+    var dissolve_factor: Float32
 
     def __init__(
         out self,
@@ -1589,6 +1590,7 @@ struct EcologyInstanceTransform(Copyable, ImplicitlyCopyable, Movable):
         species_role: Int = 0,
         age_years: Float32 = Float32(55.0),
         tint: Vec3 = Vec3(1.0, 1.0, 1.0),
+        dissolve_factor: Float32 = Float32(0.0),
     ):
         self.x = x
         self.y = y
@@ -1598,6 +1600,92 @@ struct EcologyInstanceTransform(Copyable, ImplicitlyCopyable, Movable):
         self.species_role = species_role
         self.age_years = age_years
         self.tint = tint
+        self.dissolve_factor = max(Float32(0.0), min(Float32(1.0), dissolve_factor))
+
+
+def eval_foliage_lod_dither_fade(
+    dissolve_factor: Float32, screen_x: Int, screen_y: Int
+) -> Tuple[Bool, Bool]:
+    """4x4 Bayer ordered dither crossfade for `PLANT_LOD_DISSOLVE` (`0.0 = 100% mesh`, `1.0 = 100% impostor`).
+    Returns `(draw_mesh_pixel, draw_impostor_pixel)` with complementary coverage and zero gaps."""
+    var d = max(Float32(0.0), min(Float32(1.0), dissolve_factor))
+    if d <= Float32(1.0e-5):
+        return (True, False)
+    if d >= Float32(1.0 - 1.0e-5):
+        return (False, True)
+    var bx = ((screen_x % 4) + 4) % 4
+    var by = ((screen_y % 4) + 4) % 4
+    var idx = by * 4 + bx
+    var bayer: Int
+    if idx == 0:
+        bayer = 0
+    elif idx == 1:
+        bayer = 8
+    elif idx == 2:
+        bayer = 2
+    elif idx == 3:
+        bayer = 10
+    elif idx == 4:
+        bayer = 12
+    elif idx == 5:
+        bayer = 4
+    elif idx == 6:
+        bayer = 14
+    elif idx == 7:
+        bayer = 6
+    elif idx == 8:
+        bayer = 3
+    elif idx == 9:
+        bayer = 11
+    elif idx == 10:
+        bayer = 1
+    elif idx == 11:
+        bayer = 9
+    elif idx == 12:
+        bayer = 15
+    elif idx == 13:
+        bayer = 7
+    elif idx == 14:
+        bayer = 13
+    else:
+        bayer = 5
+    var thresh = (Float32(bayer) + Float32(0.5)) * Float32(1.0 / 16.0)
+    var draw_mesh = d < thresh
+    return (draw_mesh, not draw_mesh)
+
+
+def eval_trample_stamp_spatial_offset(
+    base_pos: Vec3,
+    stamp_center: Vec3,
+    radius: Float32,
+    strength: Float32,
+    velocity_xz: Vec2 = Vec2(0.0, 0.0),
+    height_frac: Float32 = Float32(1.0),
+) -> Vec3:
+    """Computes world-space foliage trample displacement for a single `TrampleStamp` using exact
+    3D spatial offset `(base_pos - stamp_center)` (including vertical `dy` separation), smoothstep
+    radial falloff, and velocity-biased outward bend (`height_frac == 0` stays root-pinned)."""
+    var h = max(Float32(0.0), min(Float32(1.0), height_frac))
+    var s = max(Float32(0.0), min(Float32(1.0), strength))
+    var r = max(Float32(0.05), radius)
+    if h <= Float32(1.0e-6) or s <= Float32(1.0e-6):
+        return Vec3(0.0, 0.0, 0.0)
+    var rx = base_pos.x - stamp_center.x
+    var ry = base_pos.y - stamp_center.y
+    var rz = base_pos.z - stamp_center.z
+    var d2 = rx * rx + ry * ry + rz * rz
+    if d2 >= r * r:
+        return Vec3(0.0, 0.0, 0.0)
+    var dist = sqrt(max(Float32(0.0), d2))
+    var t = max(Float32(0.0), min(Float32(1.0), dist / r))
+    var falloff = (Float32(1.0) - t * t * (Float32(3.0) - Float32(2.0) * t)) * s
+    var px = rx + velocity_xz.x * Float32(0.35)
+    var pz = rz + velocity_xz.y * Float32(0.35)
+    var plen = sqrt(px * px + pz * pz)
+    var dir_x = px / plen if plen > Float32(1.0e-5) else Float32(1.0)
+    var dir_z = pz / plen if plen > Float32(1.0e-5) else Float32(0.0)
+    var bend_amt = falloff * r * Float32(0.48) * h
+    return Vec3(dir_x * bend_amt, -falloff * Float32(0.42) * h, dir_z * bend_amt)
 
 
 struct EcologyDrawBatch(Copyable, Movable):
@@ -1681,11 +1769,15 @@ struct EcologyBatchRenderer(Copyable, Movable):
             var dz = inst.pos.z - cam_pos.z
             var d2 = dx * dx + dy * dy + dz * dz
             var lod = PLANT_LOD_MESH
+            var dissolve_f = Float32(0.0)
             if d2 >= dd2:
                 lod = PLANT_LOD_IMPOSTOR
+                dissolve_f = Float32(1.0)
                 self.impostor_instance_count += 1
             elif d2 >= md2:
                 lod = PLANT_LOD_DISSOLVE
+                var dist = sqrt(max(Float32(0.0), d2))
+                dissolve_f = max(Float32(0.0), min(Float32(1.0), (dist - md) / max(Float32(1.0e-4), dd - md)))
                 self.dissolve_instance_count += 1
             else:
                 self.mesh_instance_count += 1
@@ -1713,6 +1805,7 @@ struct EcologyBatchRenderer(Copyable, Movable):
                     inst.species_role,
                     inst.age_years,
                     inst.tint,
+                    dissolve_f,
                 )
             )
         return len(self.batches)
@@ -1728,7 +1821,9 @@ struct EcologyBatchRenderer(Copyable, Movable):
     ) -> Int:
         """Runs `classify_forest_lods`, populates age-binned species assets in `SpeciesAssetCache`,
         and partitions all plants into instanced `MESH`/`DISSOLVE`/`IMPOSTOR` draw batches."""
-        var lod_counts = classify_forest_lods(forest, cam_pos, mesh_dist_m, dissolve_dist_m)
+        var md = max(Float32(1.0), mesh_dist_m)
+        var dd = max(md + Float32(1.0), dissolve_dist_m)
+        var lod_counts = classify_forest_lods(forest, cam_pos, md, dd)
         self.mesh_instance_count = lod_counts[0]
         self.dissolve_instance_count = lod_counts[1]
         self.impostor_instance_count = lod_counts[2]
@@ -1749,9 +1844,18 @@ struct EcologyBatchRenderer(Copyable, Movable):
             if b_idx < 0:
                 b_idx = len(self.batches)
                 self.batches.append(EcologyDrawBatch(aidx, p.species_role, ab, p.lod_state))
+            var dissolve_f = Float32(0.0)
+            if p.lod_state == PLANT_LOD_IMPOSTOR:
+                dissolve_f = Float32(1.0)
+            elif p.lod_state == PLANT_LOD_DISSOLVE:
+                var pdx = p.x - cam_pos.x
+                var pdy = p.y - cam_pos.y
+                var pdz = p.z - cam_pos.z
+                var pdist = sqrt(max(Float32(0.0), pdx * pdx + pdy * pdy + pdz * pdz))
+                dissolve_f = max(Float32(0.0), min(Float32(1.0), (pdist - md) / max(Float32(1.0e-4), dd - md)))
             self.batches[b_idx].instances.append(
                 EcologyInstanceTransform(
-                    p.x, p.y, p.z, p.scale, p.yaw_rad, p.species_role, p.age_years, Vec3(1.0, 1.0, 1.0)
+                    p.x, p.y, p.z, p.scale, p.yaw_rad, p.species_role, p.age_years, Vec3(1.0, 1.0, 1.0), dissolve_f
                 )
             )
         return len(self.batches)

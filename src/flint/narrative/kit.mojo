@@ -7,15 +7,14 @@
     with prerequisites, incremental objective progress (`advance_objective`), and item/flag rewards.
   - `.flitems` `ItemDatabase` & `Inventory`: typed item definitions (max stack, tags, value) with
     stack-merging `add_item` / `remove_item` / `count_item` / `has_tag`.
-  - `NarrativeResource` & `NarrativePlugin`: single ECS resource uniting flags, dialogues, quests,
-    and player inventory inside `EngineApp`.
+  - `NarrativePlugin`: compiles `.fldlg`, `.flquest`, and `.flitems` authoring JSON directly
+    into the canonical `GameplayCatalogResource` inside `EngineApp`.
 """
 from std.collections import Dict, List
 from std.math import max, min
 
-from flint.app.engine_app import EngineApp, EnginePlugin, Resource
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.assets.json import parse_json
-from flint.ecs.world import comp_hash64
 from flint.gameplay.dialogue_quest import (
     DialogueChoice as GameplayDialogueChoice,
     DialogueGraph as GameplayDialogueGraph,
@@ -27,7 +26,6 @@ from flint.gameplay.dialogue_quest import (
     QUEST_FAILED as GP_QUEST_FAILED,
     QUEST_LOCKED as GP_QUEST_LOCKED,
     QuestDef as GameplayQuestDef,
-    QuestLogComponent,
 )
 from flint.gameplay.inventory_save import (
     EQUIP_SLOT_ACCESSORY,
@@ -523,122 +521,8 @@ struct Inventory(Copyable, Movable):
 
 
 # ---------------------------------------------------------------------------
-# Unified ECS Resource & Plugin
+# Unified ECS Narrative Compiler Plugin (`GameplayCatalogResource`)
 # ---------------------------------------------------------------------------
-
-struct NarrativeResource(Resource, Movable):
-    """Deprecated compatibility delegate over canonical ECS `QuestLogComponent` and
-    `GameplayCatalogResource` (`#095`). Authoring JSON should be compiled directly into
-    `GameplayCatalogResource` via `NarrativePlugin` / `compile_*_json_to_catalog`."""
-    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.narrative.NarrativeResource")
-    var flags: Dict[String, Bool]
-    var dialogues: List[DialogueGraph]
-    var quests: QuestLog
-    var items: ItemDatabase
-    var inventory: Inventory
-    var quest_log: QuestLogComponent
-    var parse_errors: List[String]
-
-    def __init__(out self, inventory_capacity: Int = 32):
-        self.flags = Dict[String, Bool]()
-        self.dialogues = List[DialogueGraph]()
-        self.quests = QuestLog()
-        self.items = ItemDatabase()
-        self.inventory = Inventory(inventory_capacity)
-        self.quest_log = QuestLogComponent()
-        self.parse_errors = List[String]()
-
-    def has_parse_errors(self) -> Bool:
-        return len(self.parse_errors) > 0
-
-    def set_flag(mut self, name: String, value: Bool = True):
-        if name.byte_length() > 0:
-            self.flags[name] = value
-            if value:
-                self.quest_log.set_flag(name)
-            else:
-                self.quest_log.clear_flag(name)
-
-    def has_flag(self, name: String) -> Bool:
-        if self.quest_log.has_flag(name):
-            return True
-        var f = self.flags.get(name)
-        return Bool(f) and f.value()
-
-    def choose_dialogue_option(
-        mut self, dialogue_idx: Int, node_id: String, choice_idx: Int
-    ) -> String:
-        """Deprecated wrapper: delegates directly to canonical `QuestLogComponent` via
-        `choose_dialogue_option_into_quest_log` so prerequisites are enforced identically (`#095`)."""
-        var ql_copy = self.quest_log.copy()
-        var next_node = self.choose_dialogue_option_into_quest_log(
-            dialogue_idx, node_id, choice_idx, ql_copy
-        )
-        self.quest_log = ql_copy^
-        return next_node
-
-    def choose_dialogue_option_into_quest_log(
-        mut self,
-        dialogue_idx: Int,
-        node_id: String,
-        choice_idx: Int,
-        mut quest_log: QuestLogComponent,
-    ) -> String:
-        """Executes a dialogue choice routing `set_flag`, `start_quest`, and `EFF_SET_QUEST_STATE`
-        directly through the canonical ECS `QuestLogComponent` (`#095`)."""
-        if dialogue_idx < 0 or dialogue_idx >= len(self.dialogues):
-            return ""
-        var ni = self.dialogues[dialogue_idx].find_node(node_id)
-        if ni < 0:
-            return ""
-        if choice_idx < 0 or choice_idx >= len(self.dialogues[dialogue_idx].nodes[ni].choices):
-            return ""
-        var ch = self.dialogues[dialogue_idx].nodes[ni].choices[choice_idx].copy()
-        if ch.require_flag.byte_length() > 0 and not (self.has_flag(ch.require_flag) or quest_log.has_flag(ch.require_flag)):
-            return ""
-        if ch.set_flag.byte_length() > 0:
-            self.set_flag(ch.set_flag, True)
-            quest_log.apply_effect(GameplayEffect.set_flag(ch.set_flag))
-        if ch.start_quest.byte_length() > 0:
-            var qi = self.quests.find_quest(ch.start_quest)
-            var can_start = True
-            if qi >= 0:
-                var gp_q = compile_quest_to_gameplay(self.quests.quests[qi])
-                can_start = quest_log.can_start_quest(gp_q)
-            if can_start:
-                _ = self.quests.start_quest(ch.start_quest)
-                quest_log.apply_effect(GameplayEffect.set_quest_state(ch.start_quest, GP_QUEST_ACTIVE))
-        if ch.set_quest_id.byte_length() > 0 and ch.set_quest_state >= 0:
-            var allow = True
-            if ch.set_quest_state == GP_QUEST_ACTIVE:
-                var qi = self.quests.find_quest(ch.set_quest_id)
-                if qi >= 0:
-                    var gp_q = compile_quest_to_gameplay(self.quests.quests[qi])
-                    allow = quest_log.can_start_quest(gp_q)
-            if allow:
-                quest_log.apply_effect(GameplayEffect.set_quest_state(ch.set_quest_id, ch.set_quest_state))
-        return ch.next_node
-
-    def advance_quest_and_grant_rewards(
-        mut self, quest_id: String, objective_id: String, delta: Int = 1
-    ) -> Bool:
-        var qi = self.quests.find_quest(quest_id)
-        if qi < 0:
-            return False
-        var was_active = self.quests.quests[qi].status == QUEST_ACTIVE
-        var ok = self.quests.advance_objective(quest_id, objective_id, delta)
-        if ok:
-            self.quest_log.add_counter(quest_id + ":" + objective_id, delta)
-        if ok and was_active and self.quests.quests[qi].status == QUEST_COMPLETED:
-            self.quest_log.set_quest_state(quest_id, 2)
-            var rflag = self.quests.quests[qi].reward_flag
-            var ritem = self.quests.quests[qi].reward_item
-            var rcnt = self.quests.quests[qi].reward_count
-            if rflag.byte_length() > 0:
-                self.set_flag(rflag, True)
-            if ritem.byte_length() > 0 and rcnt > 0:
-                _ = self.inventory.add_item(self.items, ritem, rcnt)
-        return ok
 
 
 struct NarrativePlugin(EnginePlugin, Copyable, Movable):
@@ -673,11 +557,7 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
     def build(self, mut app: EngineApp):
         if not app.resources.has[GameplayCatalogResource]():
             app.insert_resource[GameplayCatalogResource](GameplayCatalogResource())
-        # Keep deprecated NarrativeResource delegate available for backwards compatibility.
-        if not app.resources.has[NarrativeResource]():
-            app.insert_resource[NarrativeResource](NarrativeResource(self.inventory_capacity))
         var cat_opt = app.resources.get_ptr_mut[GameplayCatalogResource]()
-        var nar_opt = app.resources.get_ptr_mut[NarrativeResource]()
         if cat_opt:
             ref cat = cat_opt.value()[unsafe_offset=0]
             for i in range(len(self.items_jsons)):
@@ -687,8 +567,6 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                     var msg = String("[NarrativePlugin] items[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
                     cat.add_parse_error(msg)
-                    if nar_opt:
-                        nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
             for i in range(len(self.quests_jsons)):
                 try:
                     _ = compile_quests_json_to_catalog(self.quests_jsons[i], cat)
@@ -696,8 +574,6 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                     var msg = String("[NarrativePlugin] quests[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
                     cat.add_parse_error(msg)
-                    if nar_opt:
-                        nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
             for i in range(len(self.dialogue_jsons)):
                 try:
                     _ = compile_dialogue_json_to_catalog(self.dialogue_jsons[i], cat)
@@ -705,8 +581,6 @@ struct NarrativePlugin(EnginePlugin, Copyable, Movable):
                     var msg = String("[NarrativePlugin] dialogue[") + String(i) + String("] parse error: ") + String(e)
                     print(msg)
                     cat.add_parse_error(msg)
-                    if nar_opt:
-                        nar_opt.value()[unsafe_offset=0].parse_errors.append(msg)
 
 
 # ---------------------------------------------------------------------------
@@ -851,15 +725,3 @@ def compile_dialogue_json_to_catalog(
     var compiled = compile_dialogue_to_gameplay(dg)
     catalog.add_dialogue(compiled[0].copy())
     return compiled[1]
-
-
-def compile_narrative_to_catalog(
-    nar: NarrativeResource, mut catalog: GameplayCatalogResource
-):
-    """Compiles all authoring assets from a `NarrativeResource` directly into `GameplayCatalogResource`."""
-    _ = compile_items_to_gameplay(nar.items, catalog.items)
-    for i in range(len(nar.dialogues)):
-        var compiled = compile_dialogue_to_gameplay(nar.dialogues[i])
-        catalog.add_dialogue(compiled[0].copy())
-    for i in range(len(nar.quests.quests)):
-        catalog.add_quest(compile_quest_to_gameplay(nar.quests.quests[i]))

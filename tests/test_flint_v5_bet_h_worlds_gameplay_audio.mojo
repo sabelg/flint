@@ -15,7 +15,9 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
 from flint.devtools.tweaks import TweakPanel
+from flint.ecs.world import World
 from flint.scene.scene import ComponentRegistry
+from flint.scene.transform_hierarchy import LocalTransform
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.character import CharacterController
 from flint.physics.vehicle import VehicleChassis
@@ -61,6 +63,8 @@ from flint.gameplay import (
     CombatStateComponent,
     DMG_FIRE,
     DMG_PHYSICAL,
+    DamageEvent,
+    DamageEventRing,
     DialogueChoice,
     DialogueGraph,
     DialogueNode,
@@ -68,7 +72,6 @@ from flint.gameplay import (
     EQUIP_SLOT_WEAPON,
     GameplayCondition,
     GameplayEffect,
-    GameplaySaveSnapshot,
     HitboxComponent,
     HurtboxComponent,
     InventoryComponent,
@@ -80,6 +83,7 @@ from flint.gameplay import (
     QuestDef,
     QuestLogComponent,
     SaveSlotManager,
+    WorldSaveSnapshot,
     evaluate_combat_hit,
     register_gameplay_codecs,
     step_combat_tick,
@@ -426,33 +430,56 @@ def test_gameplay_combat_dialogue_quest_inventory_save() raises:
     inv.apply_quest_item_deltas(catalog, qlog)
     assert_equal(inv.count_item(30), 1)
 
-    # 4. Versioned BlobWriter / BlobReader Save-Slot Manager round-trip & tamper detection
-    var snap = GameplaySaveSnapshot("chapter_1", 1234)
-    snap.player_pos = Vec3(12.5, 3.25, -7.5)
-    snap.combat = defender.copy()
-    snap.quest_log = qlog.copy()
-    snap.inventory = inv.copy()
+    # 4. Canonical ECS WorldSaveSnapshot (`FSAV` v4) Save-Slot Manager round-trip & tamper detection
+    var save_reg = ComponentRegistry()
+    save_reg.register[LocalTransform]()
+    register_gameplay_codecs(save_reg)
+    var save_world = World()
+    var pe = save_world.spawn()
+    _ = save_world.insert[LocalTransform](pe, LocalTransform(Vec3(12.5, 3.25, -7.5)))
+    _ = save_world.insert[CombatStateComponent](pe, defender.copy())
+    _ = save_world.insert[QuestLogComponent](pe, qlog.copy())
+    _ = save_world.insert[InventoryComponent](pe, inv.copy())
 
     var mgr = SaveSlotManager()
-    assert_true(mgr.save_slot("slot_01", snap))
+    assert_true(mgr.save_world_slot("slot_01", save_world, save_reg, "chapter_1", 1234))
     assert_true(mgr.has_slot("slot_01"))
-    var loaded = mgr.load_slot("slot_01")
-    assert_equal(loaded.tick, 1234)
-    assert_true(abs(loaded.player_pos.x - Float32(12.5)) < Float32(1.0e-5))
-    assert_true(abs(loaded.combat.hp - defender.hp) < Float32(1.0e-5))
-    assert_equal(loaded.quest_log.get_quest_state("q_ruins"), QUEST_COMPLETED)
-    assert_equal(loaded.inventory.count_item(30), 1)
-    assert_equal(loaded.inventory.equipped[EQUIP_SLOT_WEAPON], 10)
+    var load_world = World()
+    var loaded_res = mgr.load_world_slot("slot_01", load_world, save_reg)
+    assert_equal(loaded_res[0].tick, 1234)
+    assert_equal(loaded_res[0].label, "chapter_1")
+    assert_equal(len(loaded_res[1]), 1)
+    var le = loaded_res[1][0]
+    assert_true(abs(load_world.get_ptr[LocalTransform](le).value()[unsafe_offset=0].translation.x - Float32(12.5)) < Float32(1.0e-5))
+    assert_true(abs(load_world.get_ptr[CombatStateComponent](le).value()[unsafe_offset=0].hp - defender.hp) < Float32(1.0e-5))
+    assert_equal(load_world.get_ptr[QuestLogComponent](le).value()[unsafe_offset=0].get_quest_state("q_ruins"), QUEST_COMPLETED)
+    assert_equal(load_world.get_ptr[InventoryComponent](le).value()[unsafe_offset=0].count_item(30), 1)
+    assert_equal(load_world.get_ptr[InventoryComponent](le).value()[unsafe_offset=0].equipped[EQUIP_SLOT_WEAPON], 10)
 
     # Tampered blob must fail checksum verification
-    var raw_blob = snap.serialize_blob()
+    var raw_blob = WorldSaveSnapshot.capture(save_world, save_reg, "chapter_1", 1234).serialize_blob()
     raw_blob[len(raw_blob) - 1] ^= UInt8(0xFF)
     var tampered_failed = False
     try:
-        _ = GameplaySaveSnapshot.deserialize_blob(raw_blob^)
+        _ = WorldSaveSnapshot.deserialize_blob(raw_blob^)
     except:
         tampered_failed = True
     assert_true(tampered_failed)
+
+    # Bounded DamageEventRing cap & auto-drain (#095)
+    var ev_ring = DamageEventRing(max_events=4)
+    for k in range(10):
+        var dev = DamageEvent()
+        dev.attacker_id = k
+        dev.final_damage = Float32(k + 1)
+        ev_ring.push(dev)
+    assert_equal(len(ev_ring.events), 4)
+    assert_equal(ev_ring.total_recorded, 10)
+    assert_equal(ev_ring.total_evicted, 6)
+    assert_equal(ev_ring.events[0].attacker_id, 6)
+    var drained_evs = ev_ring.drain()
+    assert_equal(len(drained_evs), 4)
+    assert_equal(len(ev_ring.events), 0)
 
     # JSON round-trip on SerializableComponent codecs
     var c_json = defender.write_json()

@@ -51,7 +51,6 @@ from flint.app.engine_app import (
     STAGE_POST_UPDATE,
     STAGE_SHUTDOWN,
     SystemFn,
-    _StageGraph,
 )
 from flint.assets.json import JsonDocument
 from flint.core.detsort import mix64
@@ -1018,13 +1017,25 @@ struct ReplicationGraphResource(Resource, Movable):
         self.graph.set_client_acked_input_seq(client_id, seq)
 
 
+@fieldwise_init
+struct RollbackStepEntry(Copyable, Movable):
+    """Flat value/handle entry for a deterministic rollback resimulation step (zero raw schedule pointers, `#092`)."""
+    var handle: Int
+    var name: String
+    var fn_ptr: SystemFn
+    var user_ctx: Int
+    var order: Int
+    var active: Bool
+
+
 struct RollbackDriverResource(Resource, Movable):
     """Zero-allocation ECS + Physics rollback driver (`EcsRollbackArena` + `PhysicsRollbackAdapter`)
-    with live multi-tick `STAGE_FIXED_UPDATE` input-buffered resimulation (`#092`).
+    built on a flat value/handle-based resimulation step table (zero raw `_StageGraph` pointer
+    indirection, `#092`).
 
     Directly captures and restores `World` dense POD columns, entity slots, chunk row counts,
-    `has_custom_bin` components, and `PhysicsWorld` flat body buffers, and replays ticks
-    `[pending_restore_tick .. current_tick - 1]` inside `_sys_net_rollback_driver`.
+    `has_custom_bin` components, `sparse_sets`, and `PhysicsWorld` flat body buffers, and replays
+    ticks `[pending_restore_tick .. current_tick - 1]` inside `_sys_net_rollback_driver`.
     """
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.net.RollbackDriverResource")
     var enabled: Bool
@@ -1040,12 +1051,10 @@ struct RollbackDriverResource(Resource, Movable):
     var physics_captures: Int
     var ecs_restores: Int
     var physics_restores: Int
-    # Multi-tick resimulation state & buffered per-tick inputs (`#092`)
+    # Flat value/handle-based multi-tick resimulation step table & buffered per-tick inputs (`#092`)
     var input_history: Dict[Int, List[UInt8]]
-    var resim_systems: List[SystemFn]
-    var resim_ctxs: List[Int]
-    var resim_names: List[String]
-    var fixed_stage_graph_addr: Int
+    var resim_steps: List[RollbackStepEntry]
+    var next_step_handle: Int
     var step_physics_on_resim: Bool
     var is_resimulating: Bool
     var active_resim_tick: Int
@@ -1069,10 +1078,8 @@ struct RollbackDriverResource(Resource, Movable):
         self.ecs_restores = 0
         self.physics_restores = 0
         self.input_history = Dict[Int, List[UInt8]]()
-        self.resim_systems = List[SystemFn]()
-        self.resim_ctxs = List[Int]()
-        self.resim_names = List[String]()
-        self.fixed_stage_graph_addr = 0
+        self.resim_steps = List[RollbackStepEntry]()
+        self.next_step_handle = 1
         self.step_physics_on_resim = True
         self.is_resimulating = False
         self.active_resim_tick = -1
@@ -1081,41 +1088,53 @@ struct RollbackDriverResource(Resource, Movable):
         self.last_resim_start_tick = -1
         self.last_resim_end_tick = -1
 
+    def register_resim_step(
+        mut self, name: String, fn_ptr: SystemFn, user_ctx: Int = 0, order: Int = 0
+    ) -> Int:
+        """Registers or updates a flat value/handle resimulation step and returns its stable handle (`#092`)."""
+        for i in range(len(self.resim_steps)):
+            if self.resim_steps[i].name == name:
+                self.resim_steps[i].fn_ptr = fn_ptr
+                self.resim_steps[i].user_ctx = user_ctx
+                self.resim_steps[i].order = order
+                self.resim_steps[i].active = True
+                return self.resim_steps[i].handle
+        var h = self.next_step_handle
+        self.next_step_handle += 1
+        self.resim_steps.append(RollbackStepEntry(h, name, fn_ptr, user_ctx, order, True))
+        return h
+
+    def unregister_resim_step(mut self, handle: Int) -> Bool:
+        """Removes a registered resimulation step by its flat handle."""
+        for i in range(len(self.resim_steps)):
+            if self.resim_steps[i].handle == handle and self.resim_steps[i].active:
+                self.resim_steps[i].active = False
+                return True
+        return False
+
+    def active_resim_step_count(self) -> Int:
+        var cnt = 0
+        for i in range(len(self.resim_steps)):
+            if self.resim_steps[i].active:
+                cnt += 1
+        return cnt
+
+    def clear_resim_steps(mut self):
+        self.resim_steps.clear()
+
     def register_resim_system(mut self, name: String, fn_ptr: SystemFn, user_ctx: Int = 0):
-        """Registers a deterministic `STAGE_FIXED_UPDATE` system to execute during multi-tick rollback replay."""
-        for i in range(len(self.resim_names)):
-            if self.resim_names[i] == name:
-                self.resim_systems[i] = fn_ptr
-                self.resim_ctxs[i] = user_ctx
-                return
-        self.resim_names.append(name)
-        self.resim_systems.append(fn_ptr)
-        self.resim_ctxs.append(user_ctx)
+        """Registers a deterministic `STAGE_FIXED_UPDATE` system into the flat resimulation table."""
+        _ = self.register_resim_step(name, fn_ptr, user_ctx, len(self.resim_steps))
 
     def sync_fixed_systems_from(mut self, app: EngineApp):
-        """Snapshots all `STAGE_FIXED_UPDATE` systems (except rollback driver & lag-comp recorder)
-        and binds `fixed_stage_graph_addr` so late-mounted systems are auto-resolved during replay (`#092`)."""
-        self.fixed_stage_graph_addr = Int(Pointer(to=app.schedule.stages[STAGE_FIXED_UPDATE]))
+        """Safely snapshots all `STAGE_FIXED_UPDATE` systems by value into the flat `resim_steps`
+        table without retaining any raw pointer to `app.schedule` (`#092`)."""
         ref sys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
         for i in range(len(sys)):
             var nm = sys[i].name
             if nm == "flint.net.rollback_driver" or nm == "flint.net.fixed_step":
                 continue
-            self.register_resim_system(nm, sys[i].fn_ptr, sys[i].user_ctx)
-
-    def sync_late_mounted_systems(mut self):
-        """Auto-discovers any `STAGE_FIXED_UPDATE` systems added after `NetPlugin.build()` (`#092`)."""
-        if self.fixed_stage_graph_addr == 0:
-            return
-        ref graph = Pointer[_StageGraph, ImmutAnyOrigin](
-            unsafe_from_address=self.fixed_stage_graph_addr
-        )[unsafe_offset=0]
-        ref sys = graph.systems
-        for i in range(len(sys)):
-            var nm = sys[i].name
-            if nm == "flint.net.rollback_driver" or nm == "flint.net.fixed_step":
-                continue
-            self.register_resim_system(nm, sys[i].fn_ptr, sys[i].user_ctx)
+            _ = self.register_resim_step(nm, sys[i].fn_ptr, sys[i].user_ctx, i)
 
     def record_tick_input(mut self, tick: Int, payload: List[UInt8]):
         """Buffers canonical input bytes for `tick` so rollback resimulation replays identical inputs."""
@@ -2460,6 +2479,11 @@ def _sys_net_poll(
             any_client = True
     for ri in range(len(tr.room_sessions)):
         tr.room_sessions[ri].poll(cfg.now_ms)
+    # Pump attached room directory relays automatically on every transport tick (#091/#093)
+    for ri in range(len(tr.directory_relays)):
+        _ = tr.directory_relays[ri].poll(cfg.now_ms)
+    for ri in range(len(tr.virtual_relays)):
+        _ = tr.virtual_relays[ri].poll(cfg.now_ms)
     for bi in range(len(tr.ws_bridges)):
         if rg_opt:
             _ = rg_opt.value()[unsafe_offset=0].spectator_fanout.poll_web_bridge(tr.ws_bridges[bi])
@@ -3016,21 +3040,32 @@ def _sys_net_rollback_driver(
             rb.last_resim_end_tick = replay_end
             fix.tick_count = UInt64(target)
             if replay_end > target:
-                # Resolve any STAGE_FIXED_UPDATE systems mounted after NetPlugin.build()
-                rb.sync_late_mounted_systems()
-                var sys_fns = rb.resim_systems.copy()
-                var sys_ctxs = rb.resim_ctxs.copy()
-                var sys_names = rb.resim_names.copy()
+                # Copy active flat value/handle steps in deterministic order (zero raw schedule pointers, #092)
+                var steps = List[RollbackStepEntry](capacity=len(rb.resim_steps))
+                for si in range(len(rb.resim_steps)):
+                    if rb.resim_steps[si].active:
+                        steps.append(rb.resim_steps[si].copy())
+                # Stable insertion sort by `(order, handle)` for deterministic replay order
+                for i in range(1, len(steps)):
+                    var key = steps[i].copy()
+                    var j = i - 1
+                    while j >= 0 and (
+                        steps[j].order > key.order
+                        or (steps[j].order == key.order and steps[j].handle > key.handle)
+                    ):
+                        steps[j + 1] = steps[j].copy()
+                        j -= 1
+                    steps[j + 1] = key^
                 rb.is_resimulating = True
                 for sim_t in range(target, replay_end):
                     rb.active_resim_tick = sim_t
                     rb.current_tick = sim_t
                     fix.tick_count = UInt64(sim_t)
                     var ran_phys = False
-                    for si in range(len(sys_fns)):
-                        var sfn = sys_fns[si]
-                        sfn(world_ptr, res_ptr, _pool_ptr, _cmds_ptr, sys_ctxs[si])
-                        if sys_names[si] == "flint.physics.fixed_step":
+                    for si in range(len(steps)):
+                        var sfn = steps[si].fn_ptr
+                        sfn(world_ptr, res_ptr, _pool_ptr, _cmds_ptr, steps[si].user_ctx)
+                        if steps[si].name == "flint.physics.fixed_step":
                             ran_phys = True
                     world.flush_commands(_cmds_ptr[unsafe_offset=0])
                     if pw_opt and rb.step_physics_on_resim and not ran_phys:

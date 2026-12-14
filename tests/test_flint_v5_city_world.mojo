@@ -24,7 +24,7 @@ from flint.camera.spline_sequencer import (
     build_waterfront_flyover_path,
     evaluate_drone_spline,
 )
-from flint.core.math import Mat4, Quat, Vec3
+from flint.core.math import Mat4, Quat, Vec2, Vec3
 from flint.net.ws_transport import (
     TLS_CONTENT_APPLICATION_DATA,
     Tls13Session,
@@ -42,7 +42,12 @@ from flint.procedural.arch_kit import (
     CGA_FACADE_WINDOWBOX_OFFSET_M,
 )
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterResult
-from flint.procedural.foliage import EcologyBatchRenderer
+from flint.procedural.foliage import (
+    EcologyBatchRenderer,
+    eval_foliage_lod_dither_fade,
+    eval_trample_stamp_spatial_offset,
+)
+from flint.procedural.forest_succession import PLANT_LOD_DISSOLVE
 from flint.procedural.shapes import box
 from flint.procedural.urban_twilight import (
     TwilightFacadeConfig,
@@ -436,6 +441,14 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
     assert_true(len(st.paged_terrains[0].active_tiles) >= 2, "expected >=2 streamed CDLOD tiles")
     var shared_sh = st.paged_terrains[0].shared_shader_id
     assert_true(shared_sh >= 0, "expected shared CDLOD shader handle")
+    assert_true(
+        ren.has_surface_shader_wpo(shared_sh),
+        "shared CDLOD terrain shader must bind GPU MODEL_VERTEX WPO SPIR-V (#077)",
+    )
+    assert_true(
+        len(ren.get_surface_shader_wpo_spirv(shared_sh)) > 0,
+        "CDLOD WPO vertex SPIR-V must be cached on ScalableRenderer (#077)",
+    )
     for ti in range(len(st.paged_terrains[0].active_tiles)):
         assert_equal(
             st.paged_terrains[0].active_tiles[ti].shader_id,
@@ -446,6 +459,56 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
         len(ren.cpu_surface_shaders) - ren_before,
         1,
         "must register exactly ONE shared CDLOD shader per _PagedTerrainStreamEntry",
+    )
+
+    # 1b. #104 TrampleStamp 3D spatial offset & PLANT_LOD_DISSOLVE dither cross-fade
+    var off_hit = eval_trample_stamp_spatial_offset(
+        Vec3(1.0, 0.0, 0.0), Vec3(0.5, 0.0, 0.0), Float32(1.5), Float32(0.9), Vec2(1.0, 0.0)
+    )
+    assert_true(off_hit.x > Float32(0.05) and off_hit.y < Float32(-0.05), "trample inside sphere must bend outward & down")
+    var off_high = eval_trample_stamp_spatial_offset(
+        Vec3(1.0, 0.0, 0.0), Vec3(0.5, 12.0, 0.0), Float32(1.5), Float32(0.9), Vec2(1.0, 0.0)
+    )
+    assert_true(
+        abs(off_high.x) < Float32(1.0e-5) and abs(off_high.y) < Float32(1.0e-5),
+        "vertically distant TrampleStamp must not trample ground blades",
+    )
+    var mesh_hits = 0
+    var imp_hits = 0
+    for py in range(4):
+        for px in range(4):
+            var df = eval_foliage_lod_dither_fade(Float32(0.5), px, py)
+            assert_true(df[0] != df[1], "dither crossfade must be complementary with zero gaps")
+            if df[0]:
+                mesh_hits += 1
+            if df[1]:
+                imp_hits += 1
+    assert_equal(mesh_hits, 8)
+    assert_equal(imp_hits, 8)
+    var diss_scatter = BiomeScatterResult()
+    diss_scatter.instances.append(
+        BiomeInstance(
+            Vec3(0.0, 0.0, 100.0),
+            Quat.identity(),
+            Vec3(1.0, 1.0, 1.0),
+            0,
+            0,
+            -1,
+            Vec3(1.0, 1.0, 1.0),
+            Vec3(0.0, 1.0, 0.0),
+            Float32(55.0),
+            Float32(2.5),
+            Float32(1.0),
+        )
+    )
+    var diss_ebr = EcologyBatchRenderer()
+    _ = diss_ebr.build_batches(diss_scatter, "temperate_forest", Vec3(0.0, 0.0, 0.0), Float32(80.0), Float32(120.0), 42, False)
+    assert_equal(diss_ebr.dissolve_instance_count, 1)
+    assert_equal(len(diss_ebr.batches), 1)
+    assert_equal(diss_ebr.batches[0].lod_state, PLANT_LOD_DISSOLVE)
+    assert_true(
+        abs(diss_ebr.batches[0].instances[0].dissolve_factor - Float32(0.5)) < Float32(0.02),
+        "PLANT_LOD_DISSOLVE midpoint must compute 0.5 dissolve_factor",
     )
 
     # 2. #079 Dynamic 8x8 64px impostors + live EcologyInstanceTransform.tint propagation into Stage3D materials

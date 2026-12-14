@@ -768,34 +768,54 @@ def encode_native_glb(
                 + '], "sheenRoughnessFactor": ' + fmt_f32(mesh.sheen_roughness) + "}"
             )
         var mext_idx = scene_extras.find_material_ext(len(materials_json))
+        var eff_transmission = mesh.transmission_factor
+        var eff_has_ior = abs(mesh.ior - Float32(1.5)) > Float32(0.0001)
+        var eff_ior = mesh.ior
+        var eff_has_volume = mesh.volume_thickness > Float32(0.0001)
+        var eff_vol_thick = mesh.volume_thickness
+        var eff_vol_dist = mesh.volume_attenuation_distance
+        var eff_vol_col = mesh.volume_attenuation_color
+        var eff_unlit = mesh.unlit
         if mext_idx >= 0:
             ref mext = scene_extras.materials[mext_idx]
-            if mext.transmission_factor > 0.0001:
-                extensions_used["KHR_materials_transmission"] = True
-                ext_parts.append(
-                    '"KHR_materials_transmission": {"transmissionFactor": ' + fmt_f32(mext.transmission_factor) + "}"
-                )
-            if mext.has_ior or abs(mext.ior - Float32(1.5)) > 0.0001:
-                extensions_used["KHR_materials_ior"] = True
-                ext_parts.append('"KHR_materials_ior": {"ior": ' + fmt_f32(mext.ior) + "}")
-            if mext.has_volume or mext.volume_thickness > 0.0001:
-                extensions_used["KHR_materials_volume"] = True
-                var vol_s = '"KHR_materials_volume": {"thicknessFactor": ' + fmt_f32(mext.volume_thickness)
-                if mext.volume_attenuation_distance > 0.0001:
-                    vol_s += ', "attenuationDistance": ' + fmt_f32(mext.volume_attenuation_distance)
-                vol_s += (
-                    ', "attenuationColor": ['
-                    + fmt_f32(mext.volume_attenuation_color.x)
-                    + ", "
-                    + fmt_f32(mext.volume_attenuation_color.y)
-                    + ", "
-                    + fmt_f32(mext.volume_attenuation_color.z)
-                    + "]}"
-                )
-                ext_parts.append(vol_s)
+            if mext.transmission_factor > Float32(0.0001):
+                eff_transmission = mext.transmission_factor
+            if mext.has_ior or abs(mext.ior - Float32(1.5)) > Float32(0.0001):
+                eff_has_ior = True
+                eff_ior = mext.ior
+            if mext.has_volume or mext.volume_thickness > Float32(0.0001):
+                eff_has_volume = True
+                eff_vol_thick = mext.volume_thickness
+                eff_vol_dist = mext.volume_attenuation_distance
+                eff_vol_col = mext.volume_attenuation_color
             if mext.unlit:
-                extensions_used["KHR_materials_unlit"] = True
-                ext_parts.append('"KHR_materials_unlit": {}')
+                eff_unlit = True
+        if eff_transmission > Float32(0.0001):
+            extensions_used["KHR_materials_transmission"] = True
+            ext_parts.append(
+                '"KHR_materials_transmission": {"transmissionFactor": ' + fmt_f32(eff_transmission) + "}"
+            )
+        if eff_has_ior:
+            extensions_used["KHR_materials_ior"] = True
+            ext_parts.append('"KHR_materials_ior": {"ior": ' + fmt_f32(eff_ior) + "}")
+        if eff_has_volume:
+            extensions_used["KHR_materials_volume"] = True
+            var vol_s = '"KHR_materials_volume": {"thicknessFactor": ' + fmt_f32(eff_vol_thick)
+            if eff_vol_dist > Float32(0.0001):
+                vol_s += ', "attenuationDistance": ' + fmt_f32(eff_vol_dist)
+            vol_s += (
+                ', "attenuationColor": ['
+                + fmt_f32(eff_vol_col.x)
+                + ", "
+                + fmt_f32(eff_vol_col.y)
+                + ", "
+                + fmt_f32(eff_vol_col.z)
+                + "]}"
+            )
+            ext_parts.append(vol_s)
+        if eff_unlit:
+            extensions_used["KHR_materials_unlit"] = True
+            ext_parts.append('"KHR_materials_unlit": {}')
         if len(ext_parts) > 0:
             mat_str += ', "extensions": {'
             for e_i in range(len(ext_parts)):

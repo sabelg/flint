@@ -94,7 +94,12 @@ from flint.render.aaa_foliage_field import (
 )
 from flint.render.aaa_skinning_rt import DualQuat
 from flint.render.aaa_visbuffer import AAA_IMPOSTOR_MESHLET_SENTINEL, AAA_MAX_BINDLESS
-from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_FLAG_EMISSIVE_BLOOM, MaterialAsset
+from flint.render.material_graph import (
+    MAT_FLAG_ALPHA_BLEND,
+    MAT_FLAG_ALPHA_MASKED,
+    MAT_FLAG_EMISSIVE_BLOOM,
+    MaterialAsset,
+)
 from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_transform
 from flint.assets.model import NativeMesh
 from flint.sketch.camera import StageCamera
@@ -140,7 +145,7 @@ from flint.core.transform import trs
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
 from flint.procedural.botany import SPECIES_FOLIAGE_CONIFER, SPECIES_FOLIAGE_PALM
 from flint.procedural.foliage import EcologyBatchRenderer
-from flint.procedural.forest_succession import PLANT_LOD_IMPOSTOR
+from flint.procedural.forest_succession import PLANT_LOD_DISSOLVE, PLANT_LOD_IMPOSTOR
 from flint.render.octa_impostor import dir_to_hemi_oct
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
@@ -1553,8 +1558,10 @@ struct _PagedTerrainStreamEntry(Movable):
     var handle: Int
     var mat_id: Int
     var base_asset: MaterialAsset
+    var cdlod_shader: SurfaceShader
     var cdlod_spv: List[UInt32]
     var cdlod_spv_rt: List[UInt32]
+    var cdlod_wpo_spv: List[UInt32]
     var cdlod_glsl: String
     var cdlod_wgsl: String
     var shared_mat_id: Int
@@ -1578,11 +1585,15 @@ struct _PagedTerrainStreamEntry(Movable):
         self.handle = handle
         self.mat_id = mat_id
         self.base_asset = base_asset.copy()
-        var cdlod_shader = build_cdlod_geomorph_surface_shader()
+        var cdlod_shader = build_cdlod_geomorph_surface_shader(
+            shader_name="cdlod_gpu_shared_" + String(handle)
+        )
         self.cdlod_spv = cdlod_shader.compile_spirv(enable_ray_query=False, use_tile_list=True)
         self.cdlod_spv_rt = cdlod_shader.compile_spirv(enable_ray_query=True, use_tile_list=True)
+        self.cdlod_wpo_spv = cdlod_shader.compile_spirv_wpo_vertex()
         self.cdlod_glsl = cdlod_shader.compile_glsl_es300(include_version_header=False)
         self.cdlod_wgsl = cdlod_shader.compile_wgsl()
+        self.cdlod_shader = cdlod_shader^
         self.shared_mat_id = -1
         self.shared_shader_id = -1
         self.gpu_morph_uniform_pushes = 0
@@ -3439,21 +3450,19 @@ def _update_paged_terrain_stream(
                 phys.remove_body(rt.phys_body_slot)
             _ = pt.active_tiles.pop(ai)
 
-    # 2. Register ONE shared CDLOD geomorph shader per `_PagedTerrainStreamEntry` (#077)
-    if pt.shared_shader_id < 0 and len(pt.cdlod_spv) > 0 and len(pt.streamer.entries) > 0:
-        var shared_sh_name = "cdlod_gpu_shared_" + String(pt.handle)
-        var reg = renderer.register_surface_shader_material_spirv(
-            shared_sh_name,
-            pt.cdlod_spv,
-            pt.cdlod_spv_rt,
-            pt.base_asset,
-            pt.streamer.entries[0].morph_params,
-            pt.cdlod_glsl,
-            pt.cdlod_wgsl,
-        )
+    # 2. Register ONE shared CDLOD GPU WPO geomorph surface shader per `_PagedTerrainStreamEntry` (#077)
+    #    Using `register_surface_shader_material` compiles & binds the `MODEL_VERTEX` WPO SPIR-V
+    #    (`compile_spirv_wpo_vertex`) alongside opaque VisBuffer SPIR-V/GLSL/WGSL so Vulkan builds
+    #    live `surface_shader_wpo_pipes` & `surface_shader_wpo_shadow_pipes`.
+    if pt.shared_shader_id < 0 and len(pt.streamer.entries) > 0:
+        var shared_shader = pt.cdlod_shader.with_params(pt.streamer.entries[0].morph_params)
+        var reg = renderer.register_surface_shader_material(shared_shader, pt.base_asset)
         if reg[0] >= 0 and reg[1] >= 0:
             pt.shared_mat_id = reg[0]
             pt.shared_shader_id = reg[1]
+            var reg_wpo = renderer.get_surface_shader_wpo_spirv(reg[1])
+            if len(reg_wpo) > 0:
+                pt.cdlod_wpo_spv = reg_wpo^
 
     # 3. Spawn newly streamed tiles or update per-tile LOD/morph & sync AOI HeightfieldColliders
     for ei in range(len(pt.streamer.entries)):
@@ -3645,7 +3654,9 @@ def _update_ecology_stream(
             continue
         ref asset = eco.batches.cache.assets[batch.asset_idx]
 
-        if batch.lod_state == PLANT_LOD_IMPOSTOR:
+        var is_impostor_only = batch.lod_state == PLANT_LOD_IMPOSTOR
+        var is_dissolve = batch.lod_state == PLANT_LOD_DISSOLVE
+        if is_impostor_only or is_dissolve:
             # Lazily upload all 3 baked octahedral impostor maps (`albedo_ao`, `normal_spread`, `depth_cov`)
             var slots = eco.impostor_atlas_slots[batch.asset_idx]
             if slots[0] < 0 and asset.impostor_dim > 0:
@@ -3684,9 +3695,10 @@ def _update_ecology_stream(
                 slots = (s_alb, s_nrm, s_dep)
                 eco.impostor_atlas_slots[batch.asset_idx] = slots
 
-            # Compute average camera-to-batch view direction & batch average tint (#079)
+            # Compute average camera-to-batch view direction, tint, and dissolve weight (#079)
             var avg_pos = Vec3(0.0, 0.0, 0.0)
             var avg_tint = Vec3(0.0, 0.0, 0.0)
+            var avg_dissolve = Float32(0.0)
             for ii in range(len(batch.instances)):
                 var tr = batch.instances[ii]
                 avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
@@ -3695,8 +3707,10 @@ def _update_ecology_stream(
                     avg_tint.y + max(Float32(0.05), min(Float32(2.0), tr.tint.y)),
                     avg_tint.z + max(Float32(0.05), min(Float32(2.0), tr.tint.z)),
                 )
+                avg_dissolve += tr.dissolve_factor
             var inv_n = Float32(1.0) / Float32(len(batch.instances))
             avg_tint = Vec3(avg_tint.x * inv_n, avg_tint.y * inv_n, avg_tint.z * inv_n)
+            avg_dissolve = max(Float32(0.05), min(Float32(0.95), avg_dissolve * inv_n))
             var view_d = cam_pos - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
             if view_d.length_squared() < Float32(1e-6):
                 view_d = Vec3(0.0, 0.35, 1.0)
@@ -3718,7 +3732,12 @@ def _update_ecology_stream(
                 imp_mat.pending_normal_px = asset.impostor_normal_rgba.copy()
                 imp_mat.pending_normal_w = asset.impostor_dim
                 imp_mat.pending_normal_h = asset.impostor_dim
-            var imp_mat_id = max(0, renderer.register_material(_sketch_material_asset(imp_mat, renderer)[0]))
+            var imp_asset = _sketch_material_asset(imp_mat, renderer)[0].copy()
+            if is_dissolve:
+                imp_asset.flags |= MAT_FLAG_ALPHA_MASKED
+                imp_asset.alpha_cutoff = max(Float32(0.05), min(Float32(0.95), Float32(1.0) - avg_dissolve))
+                imp_asset.opacity = avg_dissolve
+            var imp_mat_id = max(0, renderer.register_material(imp_asset))
 
             var eff_grid_n = max(2, asset.impostor_grid_n)
             var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, eff_grid_n)
@@ -3772,19 +3791,38 @@ def _update_ecology_stream(
                             lod_end=eco.dissolve_dist_m,
                         )
                     )
-        else:
+        if not is_impostor_only:
             var leaf_mat_id = eco.oak_mat_id
             if asset.foliage_style == SPECIES_FOLIAGE_CONIFER:
                 leaf_mat_id = eco.conifer_mat_id
             elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
                 leaf_mat_id = eco.palm_mat_id
+            var eff_bark_mat_id = eco.bark_mat_id
+            var eff_leaf_base_mat_id = leaf_mat_id
+            if is_dissolve:
+                var avg_d = Float32(0.0)
+                for ii in range(len(batch.instances)):
+                    avg_d += batch.instances[ii].dissolve_factor
+                avg_d = max(Float32(0.05), min(Float32(0.95), avg_d / Float32(max(1, len(batch.instances)))))
+                if eff_bark_mat_id >= 0 and eff_bark_mat_id < len(renderer.materials):
+                    var bark_diss = renderer.materials[eff_bark_mat_id].copy()
+                    bark_diss.flags |= MAT_FLAG_ALPHA_MASKED
+                    bark_diss.alpha_cutoff = avg_d
+                    bark_diss.opacity = Float32(1.0) - avg_d
+                    eff_bark_mat_id = max(0, renderer.register_material(bark_diss))
+                if eff_leaf_base_mat_id >= 0 and eff_leaf_base_mat_id < len(renderer.materials):
+                    var leaf_diss = renderer.materials[eff_leaf_base_mat_id].copy()
+                    leaf_diss.flags |= MAT_FLAG_ALPHA_MASKED
+                    leaf_diss.alpha_cutoff = max(leaf_diss.alpha_cutoff, avg_d)
+                    leaf_diss.opacity = Float32(1.0) - avg_d
+                    eff_leaf_base_mat_id = max(0, renderer.register_material(leaf_diss))
             var trunk_mid = (
-                renderer.register_mesh(asset.trunk_mesh.copy(), eco.bark_mat_id, build_lods=False)
+                renderer.register_mesh(asset.trunk_mesh.copy(), eff_bark_mat_id, build_lods=False)
                 if asset.trunk_mesh.triangle_count() > 0
                 else -1
             )
             var leaf_mid = (
-                renderer.register_mesh(asset.leaf_mesh.copy(), leaf_mat_id, build_lods=False)
+                renderer.register_mesh(asset.leaf_mesh.copy(), eff_leaf_base_mat_id, build_lods=False)
                 if asset.leaf_mesh.triangle_count() > 0
                 else -1
             )
@@ -3809,11 +3847,11 @@ def _update_ecology_stream(
                     _ = world.insert[LocalTransform](et, lt)
                     _ = world.insert[GlobalTransform](et, gt.copy())
                     _ = world.insert[MeshRendererComponent](
-                        et, MeshRendererComponent(mesh_id=trunk_mid, material_id=eco.bark_mat_id, cast_shadows=True, visible=True)
+                        et, MeshRendererComponent(mesh_id=trunk_mid, material_id=eff_bark_mat_id, cast_shadows=not is_dissolve, visible=True)
                     )
                     eco.active_entities.append(et)
                 if leaf_mid >= 0:
-                    var inst_leaf_mat_id = leaf_mat_id
+                    var inst_leaf_mat_id = eff_leaf_base_mat_id
                     var t_r = max(Float32(0.05), min(Float32(2.0), tr.tint.x))
                     var t_g = max(Float32(0.05), min(Float32(2.0), tr.tint.y))
                     var t_b = max(Float32(0.05), min(Float32(2.0), tr.tint.z))
@@ -3821,8 +3859,8 @@ def _update_ecology_stream(
                         (abs(t_r - Float32(1.0)) > Float32(0.01)
                         or abs(t_g - Float32(1.0)) > Float32(0.01)
                         or abs(t_b - Float32(1.0)) > Float32(0.01))
-                        and leaf_mat_id >= 0
-                        and leaf_mat_id < len(renderer.materials)
+                        and eff_leaf_base_mat_id >= 0
+                        and eff_leaf_base_mat_id < len(renderer.materials)
                     ):
                         var rq = Int(t_r * Float32(16.0) + Float32(0.5))
                         var gq = Int(t_g * Float32(16.0) + Float32(0.5))
@@ -3834,7 +3872,7 @@ def _update_ecology_stream(
                                 found_tm = tint_mat_ids[ti]
                                 break
                         if found_tm < 0:
-                            var tinted_asset = renderer.materials[leaf_mat_id].copy()
+                            var tinted_asset = renderer.materials[eff_leaf_base_mat_id].copy()
                             tinted_asset.base_color = Vec3(
                                 min(Float32(4.0), tinted_asset.base_color.x * t_r),
                                 min(Float32(4.0), tinted_asset.base_color.y * t_g),
@@ -3848,7 +3886,7 @@ def _update_ecology_stream(
                     _ = world.insert[LocalTransform](el, lt)
                     _ = world.insert[GlobalTransform](el, gt.copy())
                     _ = world.insert[MeshRendererComponent](
-                        el, MeshRendererComponent(mesh_id=leaf_mid, material_id=inst_leaf_mat_id, cast_shadows=True, visible=True)
+                        el, MeshRendererComponent(mesh_id=leaf_mid, material_id=inst_leaf_mat_id, cast_shadows=not is_dissolve, visible=True)
                     )
                     eco.active_entities.append(el)
 

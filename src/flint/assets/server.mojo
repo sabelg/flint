@@ -347,16 +347,26 @@ struct TypedAssetStorage[T: AssetPayload](Movable):
         return String(uuid.hi) + ":" + String(uuid.lo)
 
     def find_slot_by_path(self, rel_path: String) -> Int:
-        var found = self.path_to_slot.get(rel_path)
+        var lookup = rel_path
+        var norm = normalize_asset_rel_path(rel_path)
+        if norm[0] and norm[1].byte_length() > 0:
+            lookup = norm[1]
+        var found = self.path_to_slot.get(lookup)
         if found:
             var s = found.value()
-            if s >= 0 and s < len(self.occupied) and self.occupied[s] and self.rel_paths[s] == rel_path:
+            if s >= 0 and s < len(self.occupied) and self.occupied[s] and self.rel_paths[s] == lookup:
                 return s
+        if lookup != rel_path:
+            var raw_found = self.path_to_slot.get(rel_path)
+            if raw_found:
+                var s = raw_found.value()
+                if s >= 0 and s < len(self.occupied) and self.occupied[s] and self.rel_paths[s] == rel_path:
+                    return s
         var alt = String()
-        if rel_path.startswith("assets/") and rel_path.byte_length() > 7:
-            alt = String(rel_path[byte=7:])
-        elif rel_path.byte_length() > 0:
-            alt = String("assets/") + rel_path
+        if lookup.startswith("assets/") and lookup.byte_length() > 7:
+            alt = String(lookup[byte=7:])
+        elif lookup.byte_length() > 0:
+            alt = String("assets/") + lookup
         if alt.byte_length() > 0:
             var alt_found = self.path_to_slot.get(alt)
             if alt_found:
@@ -980,8 +990,9 @@ def _hot_reload_async_job_worker(box_addr: Int, _chunk: Int):
         return
 
     if job.kind == _HOT_RELOAD_MESH:
-        var meta = load_or_init_flmeta(job.full_path, job.rel_path, ASSET_KIND_MESH, persist_if_missing=False)
-        var ddc_m = lookup_or_cook_ddc(raw, meta, job.rel_path, job.full_path, job.cache_dir)
+        var mesh_rel = job.tex_rel if job.tex_rel.byte_length() > 0 else job.rel_path
+        var meta = load_or_init_flmeta(job.full_path, mesh_rel, ASSET_KIND_MESH, persist_if_missing=False)
+        var ddc_m = lookup_or_cook_ddc(raw, meta, mesh_rel, job.full_path, job.cache_dir)
         job.used_ddc = True
         job.was_ddc_hit = ddc_m[1]
         ref b = ddc_m[0]
@@ -1460,11 +1471,41 @@ struct AssetServer(Resource, Movable):
 
     @staticmethod
     def _assets_prefix_alt(rel_path: String) -> String:
-        if rel_path.startswith("assets/") and rel_path.byte_length() > 7:
-            return String(rel_path[byte=7:])
-        if rel_path.byte_length() > 0:
-            return String("assets/") + rel_path
+        var norm = normalize_asset_rel_path(rel_path)
+        var clean = norm[1] if (norm[0] and norm[1].byte_length() > 0) else rel_path
+        if clean.startswith("assets/") and clean.byte_length() > 7:
+            return String(clean[byte=7:])
+        if clean.byte_length() > 0:
+            return String("assets/") + clean
         return String()
+
+    def _sync_mesh_embedded_textures(mut self, mesh_rel: String, mut asset: CookedMeshAsset):
+        """Registers or updates-in-place `asset.embedded_textures` into `self.textures`,
+        preserving existing handle slots/generations across mesh hot-reloads (#068)."""
+        asset.embedded_texture_handles.clear()
+        var norm = normalize_asset_rel_path(mesh_rel)
+        var base_rel = norm[1] if (norm[0] and norm[1].byte_length() > 0) else mesh_rel
+        for ti in range(len(asset.embedded_textures)):
+            var tpath = base_rel + "#embedded_tex_" + String(ti)
+            var existing_slot = self.textures.find_slot_by_path(tpath)
+            if existing_slot >= 0:
+                var h_existing = Handle[CookedTextureAsset](
+                    UInt32(existing_slot), self.textures.generations[existing_slot]
+                )
+                _ = self.textures.replace_in_place(
+                    h_existing, asset.embedded_textures[ti].copy(), self.current_tick
+                )
+                self._upload_resident_mips_to_gpu(h_existing)
+                asset.embedded_texture_handles.append(h_existing)
+            else:
+                var h_t = self.textures.insert(
+                    asset.embedded_textures[ti].copy(),
+                    AssetUuid.from_path(tpath),
+                    tpath,
+                    self.current_tick,
+                )
+                self._upload_resident_mips_to_gpu(h_t)
+                asset.embedded_texture_handles.append(h_t)
 
     def _find_in_mounts_by_path(self, rel_path: String, sub_id: UInt16 = 0) -> Tuple[Int, Int]:
         var alt = Self._assets_prefix_alt(rel_path)
@@ -1553,15 +1594,7 @@ struct AssetServer(Resource, Movable):
                     var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)
                     if dec[0]:
                         _apply_mesh_bundle_subchunks(asset, b)
-                        for ti in range(len(asset.embedded_textures)):
-                            var tpath = clean_rel + "#embedded_tex_" + String(ti)
-                            var h_t = self.textures.insert(
-                                asset.embedded_textures[ti].copy(),
-                                AssetUuid.from_path(tpath),
-                                tpath,
-                                self.current_tick,
-                            )
-                            asset.embedded_texture_handles.append(h_t)
+                        self._sync_mesh_embedded_textures(clean_rel, asset)
                         return self.meshes.insert(asset^, meta.uuid, clean_rel, self.current_tick)
         return Handle[CookedMeshAsset]()
 
@@ -1681,6 +1714,10 @@ struct AssetServer(Resource, Movable):
             s = self.textures.find_slot_by_path(clean_rel)
         if s >= 0:
             var prev_role_opt = self.texture_roles.get(clean_rel)
+            if not prev_role_opt:
+                var alt_role_rel = Self._assets_prefix_alt(clean_rel)
+                if alt_role_rel.byte_length() > 0:
+                    prev_role_opt = self.texture_roles.get(alt_role_rel)
             var role_changed = (role != 0) and (not prev_role_opt or prev_role_opt.value() != role)
             if clean_rel.byte_length() > 0 and role != 0:
                 self.texture_roles[clean_rel] = role
@@ -1879,15 +1916,8 @@ struct AssetServer(Resource, Movable):
             if tpay[0]:
                 var tdec = _decode_embedded_texture_payload(tpay[1])
                 if tdec[0]:
-                    var tpath = rpath + "#embedded_tex_" + String(ti)
-                    var h_t = self.textures.insert(
-                        tdec[1].copy(),
-                        AssetUuid.from_path(tpath),
-                        tpath,
-                        self.current_tick,
-                    )
                     asset.embedded_textures.append(tdec[1].copy())
-                    asset.embedded_texture_handles.append(h_t)
+        self._sync_mesh_embedded_textures(rpath, asset)
 
         return self.meshes.insert(asset^, entry.uuid, rpath, self.current_tick)
 
@@ -2451,6 +2481,7 @@ struct AssetServer(Resource, Movable):
                 self.dep_graph.scan_asset_dependencies(job.full_path, job.rel_path)
             var moved = CookedMeshAsset()
             swap(moved, job.asset)
+            self._sync_mesh_embedded_textures(job.rel_path, moved)
             _ = self.meshes.set_loaded(h, moved^, self.current_tick)
         else:
             _ = self.meshes.set_failed(h)
@@ -2652,6 +2683,7 @@ struct AssetServer(Resource, Movable):
                     kind = _HOT_RELOAD_MESH
                     slot_idx = ms
                     slot_gen = self.meshes.generations[ms]
+                    tex_rel = self.meshes.rel_paths[ms]
                 else:
                     var hs = self.hdrs.find_slot_by_path(clean_rel)
                     if hs >= 0:
@@ -2729,7 +2761,10 @@ struct AssetServer(Resource, Movable):
             return False
         if job.kind == _HOT_RELOAD_MESH:
             var h = Handle[CookedMeshAsset](UInt32(job.slot_idx), job.slot_gen)
-            if self.meshes.replace_in_place(h, job.mesh_asset.copy(), self.current_tick):
+            var mesh_rel = job.tex_rel if job.tex_rel.byte_length() > 0 else job.rel_path
+            var updated = job.mesh_asset.copy()
+            self._sync_mesh_embedded_textures(mesh_rel, updated)
+            if self.meshes.replace_in_place(h, updated^, self.current_tick):
                 self.hot_reloads_applied += 1
                 return True
             return False
@@ -2843,8 +2878,9 @@ struct AssetServer(Resource, Movable):
         # Check meshes (O(1) lookup)
         var ms = self.meshes.find_slot_by_path(clean_rel)
         if ms >= 0:
-            var meta = load_or_init_flmeta(full, clean_rel, ASSET_KIND_MESH)
-            var ddc_m = lookup_or_cook_ddc(raw, meta, clean_rel, full, self.cook_cache_dir)
+            var mesh_rel = self.meshes.rel_paths[ms]
+            var meta = load_or_init_flmeta(full, mesh_rel, ASSET_KIND_MESH)
+            var ddc_m = lookup_or_cook_ddc(raw, meta, mesh_rel, full, self.cook_cache_dir)
             if ddc_m[1]:
                 self.ddc_hits += 1
             else:
@@ -2854,10 +2890,8 @@ struct AssetServer(Resource, Movable):
                 var asset = CookedMeshAsset()
                 var dec = decode_cooked_mesh_slab_into(b.chunks[0].raw_payload, asset.geom)
                 if dec[0]:
-                    if len(b.chunks) > 1 and b.chunks[1].sub_id == SUB_ID_BVH8_COLLIDER:
-                        var cdec = decode_bvh8_collider_slab(b.chunks[1].raw_payload)
-                        asset.has_collider = cdec[0]
-                        asset.collider = cdec[1].copy()
+                    _apply_mesh_bundle_subchunks(asset, b)
+                    self._sync_mesh_embedded_textures(mesh_rel, asset)
                     var h = Handle[CookedMeshAsset](UInt32(ms), self.meshes.generations[ms])
                     if self.meshes.replace_in_place(h, asset^, self.current_tick):
                         self.hot_reloads_applied += 1
@@ -3071,25 +3105,39 @@ struct AssetServer(Resource, Movable):
         # When a `JobPool` is attached, offload hot-reload I/O & DDC cooking onto worker threads!
         var changed = self.watcher.poll_ready(now)
         var reloaded_set = Dict[String, Bool]()
-        for rel_p in changed:
+        for rel_p_raw in changed:
+            var norm_p = normalize_asset_rel_path(rel_p_raw)
+            var rel_p = norm_p[1] if (norm_p[0] and norm_p[1].byte_length() > 0) else rel_p_raw
+            var alt_p = Self._assets_prefix_alt(rel_p)
             # Rescan outgoing dependency edges for modified files so edited manifests/materials/scenes
             # immediately drop removed dependencies and register newly added ones.
             if self.loose_root.byte_length() > 0:
                 var full_changed = self._resolve_loose_disk_path(rel_p, allow_empty=True)
                 self.dep_graph.clear_asset(rel_p)
+                if alt_p.byte_length() > 0:
+                    self.dep_graph.clear_asset(alt_p)
                 if full_changed.byte_length() > 0:
                     self.dep_graph.scan_asset_dependencies(full_changed, rel_p)
             if not reloaded_set.get(rel_p, False):
                 reloaded_set[rel_p] = True
+                if alt_p.byte_length() > 0:
+                    reloaded_set[alt_p] = True
                 if self.async_pool_addr != 0:
                     _ = self._enqueue_hot_reload_async(rel_p, self.async_pool_addr)
                 elif self._hot_reload_path(rel_p):
                     work_done += 1
             var dependents = self.dep_graph.dependents_of(rel_p)
+            if alt_p.byte_length() > 0:
+                var alt_deps = self.dep_graph.dependents_of(alt_p)
+                for adi in range(len(alt_deps)):
+                    dependents.append(alt_deps[adi])
             for di in range(len(dependents)):
                 var dep_rel = dependents[di]
+                var dep_alt = Self._assets_prefix_alt(dep_rel)
                 if not reloaded_set.get(dep_rel, False):
                     reloaded_set[dep_rel] = True
+                    if dep_alt.byte_length() > 0:
+                        reloaded_set[dep_alt] = True
                     if self.async_pool_addr != 0:
                         _ = self._enqueue_hot_reload_async(dep_rel, self.async_pool_addr)
                     elif self._hot_reload_path(dep_rel):
@@ -3101,11 +3149,16 @@ struct AssetServer(Resource, Movable):
             )[unsafe_offset=0]
             work_done += self.poll_async_loads(attached_pool2)
         var deleted = self.watcher.poll_deleted(now)
-        for del_p in deleted:
+        for del_p_raw in deleted:
+            var norm_d = normalize_asset_rel_path(del_p_raw)
+            var del_p = norm_d[1] if (norm_d[0] and norm_d[1].byte_length() > 0) else del_p_raw
+            var del_alt = Self._assets_prefix_alt(del_p)
             self.dep_graph.clear_asset(del_p)
+            if del_alt.byte_length() > 0:
+                self.dep_graph.clear_asset(del_alt)
             var del_keys = List[String]()
             for item in self.loose_uuid_to_rel.items():
-                if item.value == del_p:
+                if item.value == del_p or (del_alt.byte_length() > 0 and item.value == del_alt):
                     del_keys.append(item.key)
             for dk in del_keys:
                 _ = self.loose_uuid_to_rel.pop(dk, String())

@@ -25,6 +25,7 @@ from flint.app.engine_app import (
     EngineApp,
     FixedTime,
     FrameTime,
+    Resource,
     Resources,
     STAGE_FIXED_UPDATE,
 )
@@ -83,7 +84,6 @@ from flint.gameplay.dialogue_quest import (
     QuestLogComponent,
 )
 from flint.gameplay.inventory_save import (
-    GameplaySaveSnapshot,
     InventoryComponent,
     ItemDef,
     SavedWorldEntity,
@@ -116,12 +116,10 @@ from flint.narrative.kit import (
     DialogueGraph as NarDialogueGraph,
     ItemDatabase,
     NarrativePlugin,
-    NarrativeResource,
     QuestDef as NarQuestDef,
     compile_dialogue_json_to_catalog,
     compile_dialogue_to_gameplay,
     compile_items_json_to_catalog,
-    compile_narrative_to_catalog,
     compile_quests_json_to_catalog,
     narrative_item_id_hash,
 )
@@ -927,43 +925,41 @@ def test_pillar4_gameplay_narrative_saves_and_sequencer_camera() raises:
     assert_true(bus[unsafe_offset=0].total_dialogue_steps >= 2)
     assert_true(bus[unsafe_offset=0].total_quests_completed >= 1)
 
-    # 2. Multi-entity GameplaySaveSnapshot v2 persistence (player + NPCs + dialogue history + narrative flags)
-    var snap = GameplaySaveSnapshot("chapter_2", tick=420)
-    snap.player_pos = Vec3(12.0, 1.5, -8.0)
-    snap.combat.hp = Float32(73.0)
-    snap.dialogue_visited_nodes.append(0)
-    snap.dialogue_visited_nodes.append(1)
-    snap.narrative_flags.append("hero_of_pass")
-
-    var npc = SavedWorldEntity(entity_id=202, name="Blacksmith")
-    npc.pos = Vec3(20.0, 0.0, 5.0)
-    npc.has_combat = True
-    npc.combat.hp = Float32(140.0)
-    npc.has_inventory = True
-    npc.inventory.currency = 950
-    npc.visited_dialogue_nodes.append(7)
-    snap.add_world_entity(npc^)
-
+    # 2. Multi-entity WorldSaveSnapshot FSAV v4 persistence (player + NPCs + dialogue history + narrative flags)
+    var save_reg = ComponentRegistry()
+    register_gameplay_codecs(save_reg)
+    var npc_e = app.world.spawn()
+    var npc_cb = CombatStateComponent()
+    npc_cb.hp = Float32(140.0)
+    _ = app.world.insert(npc_e, npc_cb^)
+    var npc_inv = InventoryComponent()
+    npc_inv.currency = 950
+    _ = app.world.insert(npc_e, npc_inv^)
     var cat_mut = app.resources.get_ptr_mut[GameplayCatalogResource]().value()
-    assert_true(cat_mut[unsafe_offset=0].saves.save_slot("slot_v2", snap))
-    var loaded = cat_mut[unsafe_offset=0].saves.load_slot("slot_v2")
-    assert_equal(loaded.label, "chapter_2")
-    assert_equal(loaded.tick, 420)
-    assert_equal(len(loaded.world_entities), 1)
-    assert_equal(loaded.world_entities[0].name, "Blacksmith")
-    assert_true(abs(loaded.world_entities[0].combat.hp - Float32(140.0)) < Float32(0.01))
-    assert_equal(loaded.world_entities[0].inventory.currency, 950)
-    assert_equal(len(loaded.dialogue_visited_nodes), 2)
-    assert_equal(loaded.narrative_flags[0], "hero_of_pass")
+    assert_true(cat_mut[unsafe_offset=0].saves.save_world_slot("slot_v2", app.world, save_reg, "chapter_2", tick=420))
+    var load_app = EngineApp(AppConfig(worker_threads=0))
+    load_app.add_plugin(GameplayPlugin())
+    var loaded = cat_mut[unsafe_offset=0].saves.load_world_slot("slot_v2", load_app.world, save_reg)
+    assert_equal(loaded[0].label, "chapter_2")
+    assert_equal(loaded[0].tick, 420)
+    var loaded_q = load_app.world.query_entities(load_app.world.bit_for[QuestLogComponent]())
+    assert_equal(len(loaded_q), 1)
+    assert_true(load_app.world.get_ptr[QuestLogComponent](loaded_q[0]).value()[unsafe_offset=0].has_flag("hero_of_pass"))
+    var loaded_invs = load_app.world.query_entities(load_app.world.bit_for[InventoryComponent]())
+    var found_npc_950 = False
+    for ii in range(len(loaded_invs)):
+        if load_app.world.get_ptr[InventoryComponent](loaded_invs[ii]).value()[unsafe_offset=0].currency == 950:
+            found_npc_950 = True
+    assert_true(found_npc_950)
+    load_app.shutdown()
 
-    # Backwards-compat v1 snapshot (no world entities / narrative flags -> writes v1)
-    var snap_v1 = GameplaySaveSnapshot("legacy_v1", tick=12)
-    snap_v1.player_pos = Vec3(3.0, 4.0, 5.0)
-    var v1_bytes = snap_v1.serialize_blob()
-    var dec_v1 = GameplaySaveSnapshot.deserialize_blob(v1_bytes^)
-    assert_equal(dec_v1.label, "legacy_v1")
-    assert_equal(dec_v1.tick, 12)
-    assert_equal(len(dec_v1.world_entities), 0)
+    # Empty-world WorldSaveSnapshot round-trip
+    var empty_w = World()
+    var snap_min = WorldSaveSnapshot.capture(empty_w, save_reg, "legacy_v1", tick=12)
+    var min_bytes = snap_min.serialize_blob()
+    var dec_min = WorldSaveSnapshot.deserialize_blob(min_bytes^)
+    assert_equal(dec_min.label, "legacy_v1")
+    assert_equal(dec_min.tick, 12)
 
     # 3. Sequencer (`SEQ_TRACK_CAMERA_CUT`) -> `CameraBrain` live camera cuts
     var cam_app = EngineApp(AppConfig(worker_threads=0))
@@ -1242,20 +1238,27 @@ def test_round2_netcode_ui_camera_cad_regressions() raises:
     assert_equal(dr_rt.graph_id, "elder_intro")
     assert_equal(dr_rt.choices_executed, 4)
 
-    var big_snap = GameplaySaveSnapshot("lz4_world_test", tick=999)
-    for i in range(40):
-        var we = SavedWorldEntity(entity_id=1000 + i, name="TownGuard_Standard_Patrol_Unit")
-        we.pos = Vec3(Float32(i), Float32(0.0), Float32(-i))
-        we.has_combat = True
-        we.combat.hp = Float32(100.0)
-        big_snap.add_world_entity(we^)
-    var raw_blob = big_snap.serialize_blob(compress=False)
-    var lz4_blob = big_snap.serialize_blob(compress=True)
-    assert_true(len(lz4_blob) < len(raw_blob))
-    var dec_lz4 = GameplaySaveSnapshot.deserialize_blob(lz4_blob^)
+    var big_reg = ComponentRegistry()
+    register_gameplay_codecs(big_reg)
+    var big_w = World()
+    for _ in range(40):
+        var ge = big_w.spawn()
+        var gcb = CombatStateComponent()
+        gcb.hp = Float32(100.0)
+        _ = big_w.insert(ge, gcb^)
+        var ginv = InventoryComponent()
+        ginv.currency = 500
+        _ = big_w.insert(ge, ginv^)
+    var big_snap = WorldSaveSnapshot.capture(big_w, big_reg, "lz4_world_test", tick=999)
+    var lz4_blob = big_snap.serialize_blob()
+    assert_true(len(lz4_blob) > 0 and len(big_snap.scene_lz4) > 0)
+    var dec_lz4 = WorldSaveSnapshot.deserialize_blob(lz4_blob^)
     assert_equal(dec_lz4.label, "lz4_world_test")
-    assert_equal(len(dec_lz4.world_entities), 40)
-    assert_equal(dec_lz4.world_entities[39].name, "TownGuard_Standard_Patrol_Unit")
+    assert_equal(dec_lz4.tick, 999)
+    var big_w_rt = World()
+    var restored_big = dec_lz4.restore(big_w_rt, big_reg)
+    assert_equal(len(restored_big), 40)
+    assert_equal(len(big_w_rt.query_entities(big_w_rt.bit_for[CombatStateComponent]())), 40)
 
     # ------------------------------------------------------------------
     # R2-96: CameraBrain PhysicalCameraModel optics forwarding + .flseq blend curves + VCAM_RAIL_DOLLY
@@ -2186,11 +2189,13 @@ def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
     var r2 = dtls_cli.handle_dtls_record(r1[1], NetEndpoint.ipv4(127, 0, 0, 1, 5001))
     assert_true(r2[0] and len(r2[1]) >= 25)  # ClientHello with echoed cookie
     var r3 = dtls_srv.handle_dtls_record(r2[1], NetEndpoint.ipv4(127, 0, 0, 1, 5000))
-    assert_true(r3[0] and len(r3[1]) >= 25)  # ServerHello + Finished
+    assert_true(r3[0] and len(r3[1]) >= 25)  # ServerHello + Certificate + ServerKeyExchange + ServerHelloDone
     var r4 = dtls_cli.handle_dtls_record(r3[1], NetEndpoint.ipv4(127, 0, 0, 1, 5001))
-    assert_true(r4[0] and dtls_cli.dtls.handshake_complete)
+    assert_true(r4[0] and len(r4[1]) >= 25)  # ClientKeyExchange + ChangeCipherSpec + Client Finished
     var r5 = dtls_srv.handle_dtls_record(r4[1], NetEndpoint.ipv4(127, 0, 0, 1, 5000))
-    assert_true(r5[0] and dtls_srv.dtls.handshake_complete)
+    assert_true(r5[0] and dtls_srv.dtls.handshake_complete and len(r5[1]) >= 25)  # ChangeCipherSpec + Server Finished
+    var r6 = dtls_cli.handle_dtls_record(r5[1], NetEndpoint.ipv4(127, 0, 0, 1, 5001))
+    assert_true(r6[0] and dtls_cli.dtls.handshake_complete and dtls_cli.dtls_server_finished_verified)
     var sdp_ans = dtls_srv.build_sdp_answer("v=0\r\na=ice-ufrag:cli0\r\na=ice-pwd:pass012345678901234567\r\n", "127.0.0.1", 9830)
     assert_true(sdp_ans.find("a=fingerprint:sha-256 ") >= 0)
     assert_true(sdp_ans.find("a=ice-ufrag:") >= 0)
@@ -2309,8 +2314,6 @@ def test_v10_e_live_cutover_netcode_security_and_quickwins() raises:
     nar_app.add_plugin(nar_plug)
     ref cat_res = nar_app.resources.get_ptr[GameplayCatalogResource]().value()[unsafe_offset=0]
     assert_true(cat_res.has_parse_errors())
-    ref nar_res = nar_app.resources.get_ptr[NarrativeResource]().value()[unsafe_offset=0]
-    assert_true(nar_res.has_parse_errors())
     nar_app.shutdown()
 
     var cam_app = EngineApp(AppConfig(worker_threads=0))
@@ -2644,20 +2647,23 @@ def test_v11_e_netcode_saves_camera_bidi_cutover() raises:
     )
     gp_app.shutdown()
 
-    # NarrativeResource.choose_dialogue_option_into_quest_log routes quest state updates into QuestLogComponent
-    var nar_res_ql = NarrativeResource()
+    # Canonical NarrativePlugin -> GameplayCatalogResource -> DialogueRunner routes quest state into QuestLogComponent
+    var nar_cat_ql = GameplayCatalogResource()
     var nar_json = (
         "{\"id\": \"sage\", \"start\": \"root\", \"nodes\": ["
         "{\"id\": \"root\", \"speaker\": \"Sage\", \"text\": \"Proceed.\", \"choices\": ["
         "{\"text\": \"Complete\", \"next\": \"done\", \"set_quest_id\": \"q_sage\", \"set_quest_state\": 2}"
         "]}]}"
     )
-    nar_res_ql.dialogues.append(NarDialogueGraph.from_json(nar_json))
-    assert_false(nar_res_ql.has_parse_errors())
+    var sage_entry = compile_dialogue_json_to_catalog(nar_json, nar_cat_ql)
+    assert_true(sage_entry >= 0)
+    assert_false(nar_cat_ql.has_parse_errors())
     var qlog_nar = QuestLogComponent()
     qlog_nar.set_quest_state("q_sage", QUEST_ACTIVE)
-    var next_id = nar_res_ql.choose_dialogue_option_into_quest_log(0, "root", 0, qlog_nar)
-    assert_equal(next_id, "done")
+    assert_true(len(nar_cat_ql.dialogues) >= 1)
+    var dr_sage = DialogueRunner()
+    assert_true(dr_sage.start(nar_cat_ql.dialogues[0], sage_entry, qlog_nar, nar_cat_ql.quests))
+    assert_true(dr_sage.select_choice(nar_cat_ql.dialogues[0], 0, qlog_nar, quests=nar_cat_ql.quests))
     assert_equal(qlog_nar.get_quest_state("q_sage"), QUEST_COMPLETED)
 
     # ------------------------------------------------------------------
@@ -3138,21 +3144,21 @@ def test_v12_e_rollback_spectator_webrtc_gameplay_richtext() raises:
     assert_true(select_dialogue_choice_with_inventory(run12, dg, 0, ql12, None, qlist))
     assert_equal(ql12.get_quest_state("q_boss"), QUEST_ACTIVE)
 
-    # NarrativeResource.choose_dialogue_option_into_quest_log also enforces prereq!
-    var nar12 = NarrativeResource()
-    var nq_intro = NarQuestDef("q_intro", "Intro")
-    var nq_boss = NarQuestDef("q_boss", "Boss", "q_intro")
-    nar12.quests.quests.append(nq_intro^)
-    nar12.quests.quests.append(nq_boss^)
-    var ndg = NarDialogueGraph.from_json(
-        '{"id":"d1","entry":"n0","nodes":[{"id":"n0","speaker":"NPC","text":"Hi","choices":[{"text":"Go","next":"n0","start_quest":"q_boss"}]}]}'
-    )
-    nar12.dialogues.append(ndg^)
+    # NarrativePlugin compiled JSON quests + dialogues also enforce quest prerequisites in GameplayCatalogResource!
+    var nar12_cat = GameplayCatalogResource()
+    var q12_json = '{"quests":[{"id":"q_intro","title":"Intro"},{"id":"q_boss","title":"Boss","prereq":"q_intro"}]}'
+    var d12_json = '{"id":"d1","entry":"n0","nodes":[{"id":"n0","speaker":"NPC","text":"Hi","choices":[{"text":"Go","next":"n0","start_quest":"q_boss"}]}]}'
+    assert_true(compile_quests_json_to_catalog(q12_json, nar12_cat) >= 2)
+    var d12_entry = compile_dialogue_json_to_catalog(d12_json, nar12_cat)
+    assert_true(d12_entry >= 0)
     var ql_nar = QuestLogComponent()
-    _ = nar12.choose_dialogue_option_into_quest_log(0, "n0", 0, ql_nar)
+    var run_nar = DialogueRunner()
+    assert_true(run_nar.start(nar12_cat.dialogues[0], d12_entry, ql_nar, nar12_cat.quests))
+    _ = run_nar.select_choice(nar12_cat.dialogues[0], 0, ql_nar, quests=nar12_cat.quests)
     assert_equal(ql_nar.get_quest_state("q_boss"), QUEST_LOCKED)
     ql_nar.set_quest_state("q_intro", QUEST_COMPLETED)
-    _ = nar12.choose_dialogue_option_into_quest_log(0, "n0", 0, ql_nar)
+    assert_true(run_nar.start(nar12_cat.dialogues[0], d12_entry, ql_nar, nar12_cat.quests))
+    _ = run_nar.select_choice(nar12_cat.dialogues[0], 0, ql_nar, quests=nar12_cat.quests)
     assert_equal(ql_nar.get_quest_state("q_boss"), QUEST_ACTIVE)
 
     # ------------------------------------------------------------------
@@ -3431,35 +3437,283 @@ def test_v13_e_spectator_matchmaking_dialogue_save_foreach() raises:
     assert_equal(ql_live[unsafe_offset=0].get_quest_state("q_gated_v13"), QUEST_ACTIVE)
     gp_app.shutdown()
 
-    # Deprecated NarrativeResource.choose_dialogue_option delegates to QuestLogComponent & enforces prereqs
-    var nar_del = NarrativeResource()
-    nar_del.quests.quests.append(NarQuestDef("q_req_v13", "Req"))
-    nar_del.quests.quests.append(NarQuestDef("q_gated_v13", "Gated", "q_req_v13"))
-    var nar_dg = NarDialogueGraph.from_json(
-        '{"id":"del_d","entry":"n0","nodes":[{"id":"n0","speaker":"Sage","text":"Test","choices":[{"text":"Go","next":"n0","start_quest":"q_gated_v13"}]}]}'
-    )
-    nar_del.dialogues.append(nar_dg^)
-    _ = nar_del.choose_dialogue_option(0, "n0", 0)
-    assert_equal(nar_del.quest_log.get_quest_state("q_gated_v13"), QUEST_LOCKED)
-    nar_del.quest_log.set_quest_state("q_req_v13", QUEST_COMPLETED)
-    _ = nar_del.choose_dialogue_option(0, "n0", 0)
-    assert_equal(nar_del.quest_log.get_quest_state("q_gated_v13"), QUEST_ACTIVE)
-
-    # Deprecated GameplaySaveSnapshot delegates directly to canonical FSAV v4 WorldSaveSnapshot!
-    var gsnap = GameplaySaveSnapshot("v13_canonical_fsav", tick=1313)
-    gsnap.player_pos = Vec3(9.0, 2.0, -4.0)
-    gsnap.combat.hp = Float32(88.5)
-    gsnap.quest_log.set_flag("entered_sanctum")
-    var gblob = gsnap.serialize_blob()
-    var wsnap_rt = WorldSaveSnapshot.deserialize_blob(gblob.copy())
+    # Canonical FSAV v4 WorldSaveSnapshot round-trip with entity combat & quest flags!
+    var v13_reg = ComponentRegistry()
+    register_gameplay_codecs(v13_reg)
+    var v13_w = World()
+    var v13_e = v13_w.spawn()
+    var v13_cb = CombatStateComponent()
+    v13_cb.hp = Float32(88.5)
+    _ = v13_w.insert(v13_e, v13_cb^)
+    var v13_ql = QuestLogComponent()
+    v13_ql.set_flag("entered_sanctum")
+    _ = v13_w.insert(v13_e, v13_ql^)
+    var wsnap = WorldSaveSnapshot.capture(v13_w, v13_reg, "v13_canonical_fsav", tick=1313)
+    var gblob = wsnap.serialize_blob()
+    var wsnap_rt = WorldSaveSnapshot.deserialize_blob(gblob^)
     assert_equal(wsnap_rt.label, "v13_canonical_fsav")
     assert_equal(wsnap_rt.tick, 1313)
-    var gsnap_rt = GameplaySaveSnapshot.deserialize_blob(gblob^)
-    assert_equal(gsnap_rt.label, "v13_canonical_fsav")
-    assert_equal(gsnap_rt.tick, 1313)
-    assert_true(abs(gsnap_rt.player_pos.x - Float32(9.0)) < Float32(1.0e-4))
-    assert_true(abs(gsnap_rt.combat.hp - Float32(88.5)) < Float32(1.0e-3))
-    assert_true(gsnap_rt.quest_log.has_flag("entered_sanctum"))
+    var v13_w2 = World()
+    _ = wsnap_rt.restore(v13_w2, v13_reg)
+    var v13_ents = v13_w2.query_entities(v13_w2.bit_for[CombatStateComponent]())
+    assert_equal(len(v13_ents), 1)
+    assert_true(abs(v13_w2.get_ptr[CombatStateComponent](v13_ents[0]).value()[unsafe_offset=0].hp - Float32(88.5)) < Float32(1.0e-3))
+    assert_true(v13_w2.get_ptr[QuestLogComponent](v13_ents[0]).value()[unsafe_offset=0].has_flag("entered_sanctum"))
+
+
+# ==============================================================================
+# Round 10 v15-F Cutover: RFC 6347 DTLS 1.2 + Anti-Replay + WebBridgeGateway
+#   Return Bridging + Flat Value/Handle RollbackDriver + FCIN v2 32-bit net_id +
+#   CameraPlugin Inactive Reset Branch
+# ==============================================================================
+
+struct _V15fTraceResource(Resource, Copyable, Movable):
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.test.V15fTraceResource")
+    var log: List[Int]
+
+    def __init__(out self):
+        self.log = List[Int]()
+
+    def __init__(out self, *, copy: Self):
+        self.log = copy.log.copy()
+
+    def __init__(out self, *, deinit move: Self):
+        self.log = move.log^
+
+
+def _v15f_resim_step_a(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _stage: Int,
+):
+    var cnt = res_ptr[unsafe_offset=0].get_ptr_mut[_V15fTraceResource]()
+    if cnt:
+        cnt.value()[unsafe_offset=0].log.append(101)
+    _ = world_ptr[unsafe_offset=0].entity_count()
+
+
+def _v15f_resim_step_b(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _stage: Int,
+):
+    var cnt = res_ptr[unsafe_offset=0].get_ptr_mut[_V15fTraceResource]()
+    if cnt:
+        cnt.value()[unsafe_offset=0].log.append(202)
+    _ = world_ptr[unsafe_offset=0].entity_count()
+
+
+def test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset() raises:
+    # 1. #091 RFC 6347 DTLS 1.2 6-flight handshake + tampered ServerKeyExchange fail-closed + anti-replay window
+    var cli = WebRtcTransportSession(is_server=False)
+    var srv = WebRtcTransportSession(is_server=True)
+    var ep_c = NetEndpoint.ipv4(127, 0, 0, 1, 51500)
+    var ep_s = NetEndpoint.ipv4(127, 0, 0, 1, 51501)
+    var fl1 = cli.build_dtls_client_hello(List[UInt8]())
+    var fl2 = srv.handle_dtls_record(fl1, ep_c)
+    assert_true(fl2[0] and len(fl2[1]) >= 25)
+    var fl3 = cli.handle_dtls_record(fl2[1], ep_s)
+    assert_true(fl3[0] and len(fl3[1]) >= 25)
+    var fl4 = srv.handle_dtls_record(fl3[1], ep_c)
+    assert_true(fl4[0] and len(fl4[1]) > 80)  # ServerHello + Cert + ServerKeyExchange(X25519+Ed25519) + SHD
+
+    # Tampered Flight 4 (flip byte inside ServerKeyExchange 64B Ed25519 signature, before 25B ServerHelloDone) MUST fail closed!
+    var cli_tamper = WebRtcTransportSession(is_server=False)
+    var srv_tamper = WebRtcTransportSession(is_server=True)
+    var fl1_t = cli_tamper.build_dtls_client_hello(List[UInt8]())
+    var fl2_t = srv_tamper.handle_dtls_record(fl1_t, ep_c)
+    var fl3_t = cli_tamper.handle_dtls_record(fl2_t[1], ep_s)
+    var fl4_t = srv_tamper.handle_dtls_record(fl3_t[1], ep_c)
+    var bad_fl4 = fl4_t[1].copy()
+    bad_fl4[len(bad_fl4) - 40] = bad_fl4[len(bad_fl4) - 40] ^ UInt8(0xFF)
+    var tamper_res = cli_tamper.handle_dtls_record(bad_fl4, ep_s)
+    assert_false(tamper_res[0], "tampered DTLS 1.2 ServerKeyExchange Ed25519 signature must fail closed")
+    assert_false(cli_tamper.dtls.handshake_complete)
+
+    # Honest Flight 5 (CKE + CCS + AEAD ClientFinished) & Flight 6 (CCS + AEAD ServerFinished)
+    var fl5 = cli.handle_dtls_record(fl4[1], ep_s)
+    assert_true(fl5[0] and len(fl5[1]) >= 40)
+    var fl6 = srv.handle_dtls_record(fl5[1], ep_c)
+    assert_true(fl6[0] and srv.dtls.handshake_complete and len(fl6[1]) >= 30)
+    var fl6_cli = cli.handle_dtls_record(fl6[1], ep_s)
+    assert_true(fl6_cli[0] and cli.dtls.handshake_complete and cli.dtls_server_finished_verified)
+
+    # AEAD-sealed DataChannel frame round-trip + 64-packet anti-replay window rejection!
+    var pay = List[UInt8]()
+    pay.append(UInt8(0xCA))
+    pay.append(UInt8(0xFE))
+    pay.append(UInt8(0xBA))
+    pay.append(UInt8(0xBE))
+    var sealed = cli.seal_data_channel_frame(UInt16(0), pay, ordered=True, reliable=True, ppid=SCTP_PPID_WEBRTC_BINARY)
+    assert_true(sealed[0] and len(sealed[1]) > 40)
+    var opened = srv.open_data_channel_frame(sealed[1])
+    assert_true(opened[0])
+    assert_equal(len(opened[1].payload), 4)
+    assert_equal(opened[1].payload[0], UInt8(0xCA))
+    assert_equal(opened[1].payload[3], UInt8(0xBE))
+    # Replaying the exact same DTLS application record MUST be rejected by DtlsReplayWindow!
+    var replayed = srv.open_data_channel_frame(sealed[1])
+    assert_false(replayed[0], "replayed DTLS 1.2 AEAD application record must be rejected")
+    assert_true(srv.dtls_rx_replay.replays_rejected >= 1)
+
+    # 2. #091 WebBridgeGateway (session_token, peer_id) bidirectional return bridging
+    var bsim = VirtualNetSim(seed=0x15F91, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
+    var gw_udp = bsim.create_ipv4_peer(0, 9950)
+    var native_udp = bsim.create_ipv4_peer(1, 9951)
+    var browser_udp = bsim.create_ipv4_peer(2, 9952)
+    var gw = WebBridgeGateway[VirtualEndpoint](
+        WsTransport(0),
+        gw_udp^,
+        native_udp.local_endpoint(),
+        auto_register_relay=False,
+    )
+    var br_cli = WebRtcTransportSession(is_server=False)
+    var br_ep = browser_udp.local_endpoint()
+    var room_code = RoomCode.from_seed(9951).to_string()
+    assert_true(gw.bind_rtc_peer(br_ep, room_code, peer_id=7, default_dst_peer=0))
+    # Complete DTLS handshake between br_cli and gw
+    var b_ch1 = br_cli.build_dtls_client_hello()
+    assert_true(gw._handle_dtls_datagram(br_ep, b_ch1) >= 1)
+    var b_rx = List[DatagramView]()
+    for _ in range(5):
+        bsim.advance_ms(5.0)
+        var nb = browser_udp.recv_batch(b_rx)
+        for i in range(nb):
+            var pkt = List[UInt8](capacity=b_rx[i].length)
+            var pu = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=b_rx[i].data_ptr)
+            for k in range(b_rx[i].length):
+                pkt.append(pu[unsafe_offset=k])
+            var rr = br_cli.handle_dtls_record(pkt, gw.udp.local_endpoint())
+            if rr[0] and len(rr[1]) > 0:
+                _ = gw._handle_dtls_datagram(br_ep, rr[1])
+    assert_true(br_cli.dtls.handshake_complete and br_cli.dtls_server_finished_verified)
+    assert_true(gw.rtc_session_complete(br_ep))
+    # Native server sends RelayForwardHeader packet addressed to (session_token, dst_peer=7) -> gw bridges back to br_cli!
+    var parsed_rc = RoomCode.parse(room_code)
+    assert_true(parsed_rc[0])
+    var ret_hdr = RelayForwardHeader(parsed_rc[1].session_token(), src_peer=0, dst_peer=7)
+    var ret_pkt = ret_hdr.encode_bytes()
+    ret_pkt.append(UInt8(0x55))
+    ret_pkt.append(UInt8(0x66))
+    ret_pkt.append(UInt8(0x77))
+    assert_true(native_udp.send_raw(gw.udp.local_endpoint(), Int(ret_pkt.unsafe_ptr()), len(ret_pkt)))
+    _ = len(ret_pkt)
+    bsim.advance_ms(5.0)
+    var bridged = gw.poll()
+    assert_true(bridged >= 1)
+    assert_true(gw.rtc_frames_bridged_to_browser >= 1)
+    bsim.advance_ms(5.0)
+    var nb_ret = browser_udp.recv_batch(b_rx)
+    assert_true(nb_ret >= 1)
+    var got_return_payload = False
+    for i in range(nb_ret):
+        var pkt = List[UInt8](capacity=b_rx[i].length)
+        var pu = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=b_rx[i].data_ptr)
+        for k in range(b_rx[i].length):
+            pkt.append(pu[unsafe_offset=k])
+        var un = br_cli.open_data_channel_frame(pkt)
+        if un[0] and len(un[1].payload) == 3 and un[1].payload[0] == UInt8(0x55) and un[1].payload[2] == UInt8(0x77):
+            got_return_payload = True
+    assert_true(got_return_payload, "browser WebRTC peer must receive AEAD-sealed return packet from native UDP peer")
+    _ = bsim.now_ms()
+
+    # 3. #092 Flat value/handle RollbackDriverResource (zero unsafe fixed_stage_graph_addr!)
+    var rb_app = EngineApp(AppConfig(worker_threads=0))
+    rb_app.add_plugin(TransformPlugin())
+    rb_app.add_plugin(NetPlugin())
+    _ = rb_app.resources.insert(_V15fTraceResource())
+    var e_flat = rb_app.world.spawn()
+    _ = rb_app.world.insert(e_flat, LocalTransform(Vec3(1.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = rb_app.world.insert(e_flat, GlobalTransform())
+    ref rbd = rb_app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0]
+    var base_steps = rbd.active_resim_step_count()
+    assert_true(base_steps >= 1)  # TransformPlugin fixed system synced by value!
+    var h_b = rbd.register_resim_step("step_b", _v15f_resim_step_b, order=20)
+    var h_a = rbd.register_resim_step("step_a", _v15f_resim_step_a, order=10)
+    assert_true(h_a > 0 and h_b > 0 and h_a != h_b)
+    assert_equal(rbd.active_resim_step_count(), base_steps + 2)
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    var target_t = rbd.last_captured_tick - 1
+    rbd.request_restore(target_t, resim_through_tick=rbd.last_captured_tick)
+    rb_app.step_one_frame(Float32(1.0 / 60.0))
+    ref trace = rb_app.resources.get_ptr[_V15fTraceResource]().value()[unsafe_offset=0].log
+    assert_true(len(trace) >= 2)
+    assert_equal(trace[0], 101)
+    assert_equal(trace[1], 202)
+    assert_true(rbd.unregister_resim_step(h_a))
+    assert_false(rbd.unregister_resim_step(h_a))
+    assert_equal(rbd.active_resim_step_count(), base_steps + 1)
+    rb_app.shutdown()
+
+    # 4. #093 FCIN v2 32-bit net_id (> 65535) serialization & strict decode validation
+    var big_id = UInt32(0x00123456)
+    var f2 = CinemaWorldFrame(tick=77)
+    f2.entities.append(
+        CinemaEntityDelta.from_net_id32(
+            big_id,
+            Vec3(10.0, 20.0, 30.0),
+            yaw=Float32(0.5),
+            anim_state=UInt8(3),
+            flags=UInt8(1),
+        )
+    )
+    f2.encode_wire_once()
+    var dec2 = decode_cinema_wire_frame(f2.wire_payload)
+    assert_equal(dec2.tick, 77)
+    assert_equal(len(dec2.entities), 1)
+    assert_equal(dec2.entities[0].full_net_id(), big_id)
+    assert_equal(dec2.entities[0].net_id, UInt16(0x3456))
+    assert_equal(dec2.entities[0].net_id_hi, UInt16(0x0012))
+    # Invalid version (version = 99) and truncated payload must raise cleanly
+    var bad_ver = f2.wire_payload.copy()
+    bad_ver[4] = UInt8(99)
+    bad_ver[5] = UInt8(0)
+    var bad_ver_failed = False
+    try:
+        _ = decode_cinema_wire_frame(bad_ver)
+    except:
+        bad_ver_failed = True
+    assert_true(bad_ver_failed, "FCIN decode must reject unsupported wire version")
+    var trunc = List[UInt8]()
+    for bi in range(52):
+        trunc.append(f2.wire_payload[bi])
+    var trunc_failed = False
+    try:
+        _ = decode_cinema_wire_frame(trunc)
+    except:
+        trunc_failed = True
+    assert_true(trunc_failed, "FCIN v2 decode must reject truncated entity delta payload")
+
+    # 5. #096 CameraPlugin inactive `else:` reset branch clears DoF/shutter/physical lens when all vcams inactive
+    var c_app = EngineApp(AppConfig(worker_threads=0))
+    c_app.add_plugin(TransformPlugin())
+    c_app.add_plugin(CameraPlugin())
+    var ce = c_app.world.spawn()
+    _ = c_app.world.insert(ce, LocalTransform(Vec3(0.0, 3.0, -6.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = c_app.world.insert(ce, GlobalTransform())
+    var vc_phys = VirtualCameraComponent()
+    vc_phys.use_physical_lens = True
+    vc_phys.aperture_fstop = Float32(1.4)
+    vc_phys.shutter_speed_s = Float32(1.0 / 60.0)
+    _ = c_app.world.insert(ce, vc_phys)
+    c_app.step_one_frame(Float32(1.0 / 60.0))
+    ref cb_res = c_app.resources.get_ptr[CameraBrainResource]().value()[unsafe_offset=0]
+    assert_true(cb_res.enable_bokeh_dof)
+    assert_true(cb_res.motion_blur_shutter > Float32(0.0))
+    assert_true(cb_res.brain.has_physical_lens)
+    # Deactivate the only virtual camera -> `else:` branch must reset physical lens, bokeh DoF, and motion blur!
+    c_app.world.get_ptr_mut[VirtualCameraComponent](ce).value()[unsafe_offset=0].enabled = False
+    c_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_false(cb_res.enable_bokeh_dof)
+    assert_equal(cb_res.motion_blur_shutter, Float32(0.0))
+    assert_false(cb_res.brain.has_physical_lens)
+    assert_false(cb_res.was_physical_lens)
+    c_app.shutdown()
 
 
 def main() raises:
@@ -3489,4 +3743,6 @@ def main() raises:
     print("[PASS] Round 8 v12-E Cutover: Multi-Tick ECS Rollback Resim + Topology/CustomBin, MultiPartHurtboxRig, Spectator TX Drain + Sparse >512 Client Store, O(1) Relay DTLS + Per-Endpoint DTLS/SCTP/DCEP, Quest Prereqs, .flseq v3 & Pre-Shaped BiDi Rich Text")
     test_v13_e_spectator_matchmaking_dialogue_save_foreach()
     print("[PASS] Round 9 v13-E Cutover: Live Spectator poll_web_bridge + Matchmaking in NetPlugin, DialogueRunner.start Prereqs + Canonical FSAV v4 Delegate + Hot-Path ECS for_each1/2")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v15_f_dtls12_bridge_flat_rollback_fcin_v2_and_camera_reset()
+    print("[PASS] Round 10 v15-F Cutover: RFC 6347 DTLS 1.2 + Anti-Replay + WebBridgeGateway Return Bridging + Flat Handle RollbackDriver + FCIN v2 32-bit net_id + CameraPlugin Inactive Reset")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

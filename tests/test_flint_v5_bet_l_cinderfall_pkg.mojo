@@ -45,10 +45,12 @@ from flint.gameplay.dialogue_quest import (
     QuestLogComponent,
 )
 from flint.gameplay.inventory_save import (
-    GameplaySaveSnapshot,
     InventoryComponent,
     ItemDef,
+    register_gameplay_codecs,
 )
+from flint.ecs.world import World
+from flint.scene.scene import ComponentRegistry
 from flint.gameplay.plugin import GameplayCatalogResource, GameplayEventBus
 from flint.nav.navmesh import NavMesh
 from flint.nav.streaming_cache import (
@@ -366,13 +368,19 @@ def test_cinderfall_gameplay_audio_and_save_slots() raises:
     _ = ql_opt.value()[unsafe_offset=0].advance_quests(cat_opt.value()[unsafe_offset=0].quests)
     assert_equal(ql_opt.value()[unsafe_offset=0].get_quest_state("breach_cinderfall"), QUEST_COMPLETED)
 
-    var snap = GameplaySaveSnapshot("bet_l_slot", 4)
-    snap.quest_log = ql_opt.value()[unsafe_offset=0].copy()
-    snap.inventory = inv_opt.value()[unsafe_offset=0].copy()
-    assert_true(cat_opt.value()[unsafe_offset=0].saves.save_slot("slot0", snap))
-    var loaded = cat_opt.value()[unsafe_offset=0].saves.load_slot("slot0")
-    assert_equal(loaded.label, "bet_l_slot")
-    assert_equal(loaded.quest_log.get_quest_state("breach_cinderfall"), QUEST_COMPLETED)
+    var save_reg = ComponentRegistry()
+    save_reg.register[LocalTransform]()
+    register_gameplay_codecs(save_reg)
+    assert_true(cat_opt.value()[unsafe_offset=0].saves.save_world_slot("slot0", app.world, save_reg, "bet_l_slot", 4))
+    var restored_world = World()
+    var loaded_res = cat_opt.value()[unsafe_offset=0].saves.load_world_slot("slot0", restored_world, save_reg)
+    assert_equal(loaded_res[0].label, "bet_l_slot")
+    var found_completed_quest = False
+    for ei in range(len(loaded_res[1])):
+        var q_ptr = restored_world.get_ptr[QuestLogComponent](loaded_res[1][ei])
+        if q_ptr and q_ptr.value()[unsafe_offset=0].get_quest_state("breach_cinderfall") == QUEST_COMPLETED:
+            found_completed_quest = True
+    assert_true(found_completed_quest)
     app.shutdown()
 
     # AcousticPortal diffraction + BiomeWeatherState + TweakPanel

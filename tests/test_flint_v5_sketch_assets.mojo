@@ -1,18 +1,28 @@
 """Scene-level GLB instances, animation isolation, file textures, and live material edits."""
 from std.ffi import external_call
+from std.math import abs, sqrt
 from std.testing import assert_equal, assert_false, assert_true
 from flint.core.math import Mat4, Vec3
+from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import decode_png
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeTexture
+from flint.assets.retopo_bake import RetopoConfig, retopo_mesh
+from flint.assets.server import AssetServer, CookedTextureAsset
+from flint.assets.uv_unwrap import uv_report
 from flint.app.hot_reload import HotReloadTrustPolicy
 from flint.physics.plugin import (
     TearableClothComponent,
     TearableRopeComponent,
 )
 from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
-from flint.platform.os import env_flag, read_bytes, remove_file
-from flint.procedural.shapes import box
+from flint.platform.os import env_flag, make_dirs, read_bytes, remove_file, write_bytes
+from flint.procedural.pbr_catalog import (
+    bake_periodic_pbr_maps,
+    bake_periodic_pbr_maps_parallel,
+)
+from flint.procedural.shapes import box, sphere
+from flint.procedural.textures import TexCanvas, mat_pbr
 from test_flint_v5_sketch_hot_reload import _compile_guest_so, _fail_source, _guest_footer_sketch_build, _resolve_mojo_and_env, _write_text
-from flint.procedural.textures import mat_pbr
 from flint.render.aaa_foliage_field import (
     FoliageFieldDispatch,
     FoliageFieldSystem,
@@ -312,7 +322,23 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
         )
     )
     disp.total_visible_blades = 1
+    # Verify #104: when host GPU `v6_ext.set_foliage_field` returns > 0, guest skips CPU `_GUEST_SCATTER_CHUNK`!
+    var bridge_mut = host.stage.app.resources.get_ptr_mut[SketchHostBridgeResource]().value()
+    var saved_set_foliage = bridge_mut[unsafe_offset=0].bridge.v6_ext.set_foliage_field
+    bridge_mut[unsafe_offset=0].bridge.v6_ext.set_foliage_field = _mock_v6_set_foliage_field_gpu_ok
+    var gpu_mock_guest = GuestStage._borrowed(Int(bridge_mut), Float32(0.016), Float32(0.016))
+    assert_equal(gpu_mock_guest.set_foliage_field(disp, fsys), 7)
+    assert_equal(
+        len(gpu_mock_guest._foliage_handles),
+        0,
+        "guest.set_foliage_field must skip duplicate CPU _GUEST_SCATTER_CHUNK instances when host upload succeeds (#104)",
+    )
+    assert_equal(Int(gpu_mock_guest.state_get_i64("__flint_guest_foliage_n", Int64(0))), 0)
+    bridge_mut[unsafe_offset=0].bridge.v6_ext.set_foliage_field = saved_set_foliage
+    # Real bridge call (CPU fallback on headless Tier-0, GPU-only on Vulkan):
     assert_true(guest.set_foliage_field(disp, fsys) >= 1)
+    if host.stage.uses_vulkan():
+        assert_equal(len(guest._foliage_handles), 0)
     # Construct a fresh `_borrowed` guest wrapper (simulating next frame tick with empty `_foliage_blades`)
     var next_frame_guest = GuestStage._borrowed(Int(bridge), Float32(0.016), Float32(0.016))
     fsys.trample_stamps.append(TrampleStamp.make(Vec3(0.1, 0.0, 0.1), Float32(1.5), Float32(0.9)))
@@ -365,6 +391,173 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
     host.shutdown()
 
 
+def _mock_v6_set_foliage_field_gpu_ok(
+    _ctx: Int,
+    _lod0_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    _lod0_n: Int,
+    _lod1_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    _lod1_n: Int,
+    _tr_pos: Pointer[UInt32, ImmutAnyOrigin],
+    _tr_vel: Pointer[UInt32, ImmutAnyOrigin],
+    _tr_n: Int,
+) abi("C") -> Int:
+    return 7
+
+
+def test_v15f_assets_retopo_uv_glb_server_pbr() raises:
+    # 1. #069 Retopo automatic MikkT-style vertex tangents
+    var hi = sphere(Float32(1.0), 20)
+    var rcfg = RetopoConfig(target_faces=120, crease_angle_deg=Float32(45.0))
+    var rres = retopo_mesh(hi, rcfg)
+    var vc = rres.mesh.vertex_count()
+    assert_true(vc > 0)
+    assert_equal(len(rres.mesh.tangents), vc * 4, "retopo_mesh must populate MikkT tangents (vc * 4)")
+    for vi in range(vc):
+        var tx = rres.mesh.tangents[vi * 4 + 0]
+        var ty = rres.mesh.tangents[vi * 4 + 1]
+        var tz = rres.mesh.tangents[vi * 4 + 2]
+        var tw = rres.mesh.tangents[vi * 4 + 3]
+        var tlen = sqrt(tx * tx + ty * ty + tz * tz)
+        assert_true(abs(tlen - Float32(1.0)) < Float32(1.0e-3))
+        assert_true(abs(abs(tw) - Float32(1.0)) < Float32(1.0e-4))
+        var nx = rres.mesh.normals[vi * 3 + 0]
+        var ny = rres.mesh.normals[vi * 3 + 1]
+        var nz = rres.mesh.normals[vi * 3 + 2]
+        assert_true(abs(tx * nx + ty * ny + tz * nz) < Float32(1.0e-2))
+
+    # 2. #069 uv_report bounds guards on empty / truncated / out-of-range UV sets
+    var empty_m = NativeMesh()
+    var rep_empty = uv_report(empty_m, List[Int](), 64)
+    assert_equal(rep_empty.overlapping_pairs, 0)
+    var bad_m = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    bad_m.texcoords = List[Float32]()
+    bad_m.texcoords.append(Float32(0.1))
+    bad_m.texcoords.append(Float32(0.2))
+    bad_m.indices.append(9999)
+    bad_m.indices.append(9998)
+    bad_m.indices.append(9997)
+    var rep_bad = uv_report(bad_m, List[Int](), 0)
+    assert_true(rep_bad.out_of_range >= 0)
+
+    # 3. #064 glb_writer promoted glTF 2.0 extension fields directly from NativeMesh
+    var mdl = NativeModel()
+    var gm = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    gm.name = "glass_cube"
+    gm.texture = 0
+    gm.clearcoat = Float32(0.8)
+    gm.clearcoat_roughness = Float32(0.12)
+    gm.sheen_color = Vec3(0.9, 0.8, 0.7)
+    gm.sheen_roughness = Float32(0.35)
+    gm.emissive_strength = Float32(3.5)
+    gm.transmission_factor = Float32(0.85)
+    gm.ior = Float32(1.52)
+    gm.volume_thickness = Float32(0.35)
+    gm.volume_attenuation_distance = Float32(2.5)
+    gm.volume_attenuation_color = Vec3(0.7, 0.9, 1.0)
+    gm.unlit = True
+    mdl.meshes.append(gm^)
+    var tex0 = NativeTexture()
+    tex0.width = 4
+    tex0.height = 4
+    tex0.pixels = List[UInt32](length=16, fill=UInt32(0xFF44AAEE))
+    mdl.textures.append(tex0^)
+    var root_n = NativeNode()
+    root_n.name = "root"
+    root_n.mesh = 0
+    mdl.nodes.append(root_n^)
+    var glb_bytes = encode_native_glb(mdl)
+    assert_true(len(glb_bytes) > 64)
+    # Extract GLB JSON chunk (starts at offset 20, length in LE u32 at offset 12)
+    var json_len = (
+        Int(glb_bytes[12])
+        | (Int(glb_bytes[13]) << 8)
+        | (Int(glb_bytes[14]) << 16)
+        | (Int(glb_bytes[15]) << 24)
+    )
+    var jbytes = List[UInt8](capacity=json_len)
+    for bi in range(20, 20 + json_len):
+        jbytes.append(glb_bytes[bi])
+    var glb_json = String(unsafe_from_utf8=jbytes)
+    assert_true(glb_json.find("KHR_materials_clearcoat") >= 0)
+    assert_true(glb_json.find("KHR_materials_sheen") >= 0)
+    assert_true(glb_json.find("KHR_materials_transmission") >= 0)
+    assert_true(glb_json.find("KHR_materials_ior") >= 0)
+    assert_true(glb_json.find("KHR_materials_volume") >= 0)
+    assert_true(glb_json.find("KHR_materials_emissive_strength") >= 0)
+    assert_true(glb_json.find("KHR_materials_unlit") >= 0)
+
+    # 4. #068 AssetServer hot-reload preserves mesh subchunks/embedded textures + assets/ alias normalization
+    var tmp_root = "/tmp/flint_v15f_srv_" + String(external_call["getpid", Int32]())
+    _ = make_dirs(tmp_root + "/assets")
+    var glb_path = tmp_root + "/assets/glass_prop.glb"
+    assert_true(write_bytes(glb_path, glb_bytes))
+    var srv = AssetServer(enable_watcher=False)
+    srv.loose_root = tmp_root
+    var h_mesh = srv.load_mesh("assets/glass_prop.glb")
+    assert_true(srv.meshes.is_loaded(h_mesh))
+    # Alias lookup without `assets/` must hit the exact same slot!
+    var h_alias = srv.load_mesh("glass_prop.glb")
+    assert_equal(h_alias.slot(), h_mesh.slot())
+    assert_equal(h_alias.generation(), h_mesh.generation())
+    assert_equal(srv.meshes.find_slot_by_path("./glass_prop.glb"), Int(h_mesh.slot()))
+    var m0_ptr = srv.meshes.get_ptr(h_mesh)
+    assert_true(Bool(m0_ptr))
+    assert_true(m0_ptr.value()[unsafe_offset=0].has_collider)
+    assert_true(len(m0_ptr.value()[unsafe_offset=0].materials) >= 1)
+    # Verify `_sync_mesh_embedded_textures` registers & updates embedded texture handles in-place across hot-reload
+    var emb_mesh = m0_ptr.value()[unsafe_offset=0].copy()
+    var emb_tex = CookedTextureAsset()
+    emb_tex.width = 4
+    emb_tex.height = 4
+    emb_tex.mip_count = 1
+    emb_tex.mips.append(List[UInt8](length=64, fill=UInt8(0xAA)))
+    emb_mesh.embedded_textures.append(emb_tex^)
+    srv._sync_mesh_embedded_textures("assets/glass_prop.glb", emb_mesh)
+    assert_equal(len(emb_mesh.embedded_texture_handles), 1)
+    var tex_h_before = emb_mesh.embedded_texture_handles[0]
+    # Update via stripped alias (`glass_prop.glb`) -> must preserve handle slot & generation in-place!
+    emb_mesh.embedded_textures[0].mips[0] = List[UInt8](length=64, fill=UInt8(0x55))
+    srv._sync_mesh_embedded_textures("glass_prop.glb", emb_mesh)
+    assert_equal(len(emb_mesh.embedded_texture_handles), 1)
+    assert_equal(emb_mesh.embedded_texture_handles[0].slot(), tex_h_before.slot())
+    assert_equal(emb_mesh.embedded_texture_handles[0].generation(), tex_h_before.generation())
+    # Modify GLB and hot-reload via the stripped alias (`glass_prop.glb`) -> must preserve FLMAT materials + BVH8 collider!
+    mdl.textures[0].pixels = List[UInt32](length=16, fill=UInt32(0xFFDD5522))
+    var glb_bytes_v2 = encode_native_glb(mdl)
+    assert_true(write_bytes(glb_path, glb_bytes_v2))
+    assert_true(srv._hot_reload_path("glass_prop.glb"))
+    var m1_ptr = srv.meshes.get_ptr(h_mesh)
+    assert_true(Bool(m1_ptr))
+    assert_true(m1_ptr.value()[unsafe_offset=0].has_collider, "hot-reload must preserve BVH8 collider subchunk")
+    assert_true(len(m1_ptr.value()[unsafe_offset=0].materials) >= 1, "hot-reload must preserve FLMAT materials subchunk")
+    _ = remove_file(glb_path)
+    _ = remove_file(glb_path + ".flmeta")
+
+    # 5. #080 Deduplicated pbr_catalog serial vs parallel bit-exact parity
+    var w = 32
+    var h = 32
+    var alb = TexCanvas(w, h)
+    var heights = List[Float32](length=w * h, fill=Float32(0.0))
+    var roughs = List[Float32](length=w * h, fill=Float32(0.45))
+    var metals = List[Float32](length=w * h, fill=Float32(0.1))
+    for py in range(h):
+        for px in range(w):
+            var idx = py * w + px
+            alb.pixels[idx] = UInt32(0xFF708090)
+            heights[idx] = Float32(((px * 7 + py * 13) % 31)) / Float32(31.0)
+            roughs[idx] = Float32(0.25) + Float32(0.5) * heights[idx]
+    var p_ser = bake_periodic_pbr_maps(alb, heights, roughs, metals, material_id="parity_test")
+    var p_par = bake_periodic_pbr_maps_parallel(alb, heights, roughs, metals, material_id="parity_test")
+    assert_equal(len(p_ser.normal.pixels), len(p_par.normal.pixels))
+    for i in range(w * h):
+        assert_equal(p_ser.normal.pixels[i], p_par.normal.pixels[i])
+        assert_equal(p_ser.bent_normal.pixels[i], p_par.bent_normal.pixels[i])
+        assert_equal(p_ser.aux.pixels[i], p_par.aux.pixels[i])
+        assert_equal(p_ser.orm.pixels[i], p_par.orm.pixels[i])
+    assert_true(abs(p_ser.mean_ao - p_par.mean_ao) < Float32(1.0e-5))
+    assert_true(abs(p_ser.mean_roughness_after_aa - p_par.mean_roughness_after_aa) < Float32(1.0e-5))
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -396,4 +589,5 @@ def main() raises:
     host.shutdown()
     test_asset_reload()
     test_v13f_tearable_cloth_rope_cutover_and_trust_policy()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy and shared material edits")
+    test_v15f_assets_retopo_uv_glb_server_pbr()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR & shared material edits")

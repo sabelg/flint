@@ -23,6 +23,7 @@ comptime DMG_ICE: Int = 2
 comptime DMG_LIGHTNING: Int = 3
 comptime DMG_TRUE: Int = 4
 comptime DMG_TYPE_COUNT: Int = 5
+comptime MAX_DAMAGE_EVENTS: Int = 256
 
 
 @always_inline
@@ -561,3 +562,61 @@ def evaluate_combat_hit(
         damage_type=hitbox.damage_type,
     )
     return (True, ev)
+
+
+def append_capped_damage_event(
+    mut events: List[DamageEvent],
+    ev: DamageEvent,
+    max_events: Int = MAX_DAMAGE_EVENTS,
+) -> Int:
+    """Appends `ev` to a combat `damage_events` buffer while enforcing a strict upper bound
+    (`max_events`, dropping the oldest entries when full so long sessions never leak memory, `#095`).
+    Returns the number of evicted oldest events."""
+    var cap = max(1, max_events)
+    var evicted = 0
+    if len(events) >= cap:
+        var drop = len(events) - cap + 1
+        var kept = List[DamageEvent](capacity=cap)
+        for i in range(drop, len(events)):
+            kept.append(events[i])
+        events = kept^
+        evicted = drop
+    events.append(ev)
+    return evicted
+
+
+def drain_damage_events(mut events: List[DamageEvent]) -> List[DamageEvent]:
+    """Moves all queued `DamageEvent`s out of `events` and clears the buffer for the next frame."""
+    var out = events.copy()
+    events.clear()
+    return out^
+
+
+struct DamageEventRing(Copyable, Movable):
+    """Bounded auto-draining combat `DamageEvent` buffer with lifetime drop accounting (`#095`)."""
+    var events: List[DamageEvent]
+    var max_events: Int
+    var total_recorded: Int
+    var total_evicted: Int
+
+    def __init__(out self, max_events: Int = MAX_DAMAGE_EVENTS):
+        self.events = List[DamageEvent]()
+        self.max_events = max(1, max_events)
+        self.total_recorded = 0
+        self.total_evicted = 0
+
+    def __init__(out self, *, copy: Self):
+        self.events = copy.events.copy()
+        self.max_events = copy.max_events
+        self.total_recorded = copy.total_recorded
+        self.total_evicted = copy.total_evicted
+
+    def push(mut self, ev: DamageEvent):
+        self.total_evicted += append_capped_damage_event(self.events, ev, self.max_events)
+        self.total_recorded += 1
+
+    def drain(mut self) -> List[DamageEvent]:
+        return drain_damage_events(self.events)
+
+    def clear(mut self):
+        self.events.clear()

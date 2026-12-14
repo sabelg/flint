@@ -6,7 +6,7 @@
   3. Texel-density-normalized skyline atlas island packing into `[0, 1]^2` with gutter margin.
   4. MikkTSpace-consistent Gram-Schmidt tangent + handedness (`vec4`) generation.
 """
-from std.math import abs, atan2, ceil, cos, floor, max, min, sin, sqrt
+from std.math import abs, atan2, ceil, cos, floor, isfinite, max, min, sin, sqrt
 from std.collections import List
 from flint.assets.model import NativeMesh
 from flint.assets.mesh_kit import (
@@ -1364,16 +1364,29 @@ def uv_report(
     use_lightmap_uv: Bool = False,
 ) -> UvReport:
     """Validates an atlas: triangle-pair UV overlaps, texel-level chart overlaps (each chart's
-    triangles conservatively rasterised at `resolution`), and Sander stretch (global and per chart)."""
+    triangles conservatively rasterised at `resolution`), and Sander stretch (global and per chart).
+    Bounds-guarded against empty/degenerate meshes, missing UVs, and mismatched chart arrays (#069)."""
+    var vc = mesh.vertex_count()
     var nt = mesh.triangle_count()
+    var use_lm = use_lightmap_uv and len(mesh.texcoords1) >= vc * 2 and vc > 0
+    var tc_len = len(mesh.texcoords1) if use_lm else len(mesh.texcoords)
+    if nt <= 0 or vc <= 0 or len(mesh.indices) < nt * 3 or tc_len < 2:
+        return UvReport(0, 0, 0, 0, StretchStats(0.0, 0.0, 0, nt), 0.0)
+    var safe_res = max(1, resolution)
     var uv = List[Float64](capacity=nt * 6)
     var oor = 0
-    var use_lm = use_lightmap_uv and len(mesh.texcoords1) >= mesh.vertex_count() * 2
     for i in range(nt * 3):
         var v = mesh.indices[i]
-        var u = Float64(mesh.texcoords1[v * 2]) if use_lm else Float64(mesh.texcoords[v * 2])
-        var w = Float64(mesh.texcoords1[v * 2 + 1]) if use_lm else Float64(mesh.texcoords[v * 2 + 1])
-        if u < 0 or u > 1 or w < 0 or w > 1:
+        var u = Float64(0.0)
+        var w = Float64(0.0)
+        if v >= 0 and v * 2 + 1 < tc_len:
+            u = Float64(mesh.texcoords1[v * 2]) if use_lm else Float64(mesh.texcoords[v * 2])
+            w = Float64(mesh.texcoords1[v * 2 + 1]) if use_lm else Float64(mesh.texcoords[v * 2 + 1])
+        if (not isfinite(u)) or (not isfinite(w)):
+            u = 0.0
+            w = 0.0
+            oor += 1
+        elif u < 0 or u > 1 or w < 0 or w > 1:
             oor += 1
         uv.append(u)
         uv.append(w)
@@ -1381,26 +1394,30 @@ def uv_report(
     # conservative raster per chart
     var nchart = 0
     for t in range(nt):
-        nchart = max(nchart, chart_of_triangle[t] + 1)
-    var owner = List[Int](length=resolution * resolution, fill=-1)
+        var ct = chart_of_triangle[t] if t < len(chart_of_triangle) else 0
+        if ct >= 0:
+            nchart = max(nchart, ct + 1)
+    if nchart <= 0:
+        nchart = 1
+    var owner = List[Int](length=safe_res * safe_res, fill=-1)
     var texel_over = 0
-    var R = Float64(resolution)
+    var R = Float64(safe_res)
     for t in range(nt):
-        var c = chart_of_triangle[t]
+        var c = chart_of_triangle[t] if (t < len(chart_of_triangle) and chart_of_triangle[t] >= 0) else 0
         var x0 = Int(floor(min(uv[t * 6], min(uv[t * 6 + 2], uv[t * 6 + 4])) * R))
         var x1 = Int(floor(max(uv[t * 6], max(uv[t * 6 + 2], uv[t * 6 + 4])) * R))
         var y0 = Int(floor(min(uv[t * 6 + 1], min(uv[t * 6 + 3], uv[t * 6 + 5])) * R))
         var y1 = Int(floor(max(uv[t * 6 + 1], max(uv[t * 6 + 3], uv[t * 6 + 5])) * R))
-        for y in range(max(0, y0), min(resolution - 1, y1) + 1):
-            for x in range(max(0, x0), min(resolution - 1, x1) + 1):
+        for y in range(max(0, y0), min(safe_res - 1, y1) + 1):
+            for x in range(max(0, x0), min(safe_res - 1, x1) + 1):
                 if not _tri_touches_texel(uv, t, Float64(x) / R, Float64(y) / R, 1.0 / R):
                     continue
-                var o = owner[y * resolution + x]
+                var o = owner[y * safe_res + x]
                 if o < 0:
-                    owner[y * resolution + x] = c
+                    owner[y * safe_res + x] = c
                 elif o != c:
                     texel_over += 1
-                    owner[y * resolution + x] = c
+                    owner[y * safe_res + x] = c
     # stretch, global and per chart
     var sum_a3: Float64 = 0
     var sum_auv: Float64 = 0
@@ -1416,6 +1433,9 @@ def uv_report(
         var i0 = mesh.indices[t * 3]
         var i1 = mesh.indices[t * 3 + 1]
         var i2 = mesh.indices[t * 3 + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            degenerate += 1
+            continue
         var q1 = vpos(mesh, i0)
         var q2 = vpos(mesh, i1)
         var q3 = vpos(mesh, i2)
@@ -1433,7 +1453,7 @@ def uv_report(
         sum_auv += r[0]
         sum_l2 += r[1] * a3
         linfs.append(r[2])
-        var c = chart_of_triangle[t]
+        var c = chart_of_triangle[t] if (t < len(chart_of_triangle) and chart_of_triangle[t] >= 0 and chart_of_triangle[t] < nchart) else 0
         c_a3[c] += a3
         c_auv[c] += r[0]
         c_l2[c] += r[1] * a3

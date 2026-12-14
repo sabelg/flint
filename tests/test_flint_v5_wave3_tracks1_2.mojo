@@ -12,7 +12,7 @@ Covers:
     * Physics multi-hit CCD bounce & `PhysicsWorld.sweep_multi_hit`
     * `ParkourSolver.apply_to_neural_inbetween` propagating hand/foot IK targets & weights
     * `MotionBricksWorker.auto_load` graceful fallback
-    * Data-driven `.fldlg` / `.flquest` / `.flitems` `NarrativeResource` & `NarrativePlugin`
+    * Data-driven `.fldlg` / `.flquest` / `.flitems` `NarrativePlugin` -> `GameplayCatalogResource`
       + cooker extension registration
 """
 from std.collections import List
@@ -43,12 +43,18 @@ from flint.app.flow import (
 from flint.assets.cooker_v2 import _classify_asset_ext
 from flint.core.math import Quat, Vec3
 from flint.ml.neural_motion_bridge import MotionBricksWorker, make_default_soma_skeleton
+from flint.gameplay.dialogue_quest import (
+    DialogueRunner,
+    QUEST_ACTIVE as GP_QUEST_ACTIVE,
+    QUEST_COMPLETED as GP_QUEST_COMPLETED,
+    QuestLogComponent,
+)
+from flint.gameplay.inventory_save import GameplayCatalogResource, InventoryComponent
 from flint.narrative.kit import (
-    DialogueGraph,
+    Inventory,
+    ItemDatabase,
     NarrativePlugin,
-    NarrativeResource,
-    QUEST_ACTIVE,
-    QUEST_COMPLETED,
+    narrative_item_id_hash,
 )
 from flint.nav.navmesh import NavMeshConfig
 from flint.nav.plugin import (
@@ -102,7 +108,7 @@ def test_nav_tactical_ai_and_streaming_plugins() raises:
     var found_tac = False
     ref upd_sys = app.schedule.stages[STAGE_UPDATE].systems
     for i in range(len(upd_sys)):
-        if upd_sys[i].name == "flint.ai.tactical":
+        if upd_sys[i].name == "flint.ai.tactical" or upd_sys[i].name == "flint.ai.behavior_tree_tick":
             found_tac = True
             assert_true(not upd_sys[i].exclusive)
     assert_true(found_tac)
@@ -249,42 +255,62 @@ def test_physics_multi_hit_ccd_and_parkour_ik_and_motionbricks() raises:
 
 
 def test_narrative_fldlg_flquest_flitems_kit() raises:
-    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
-    NarrativePlugin(inventory_capacity=8).build(app)
-    assert_true(app.resources.has[NarrativeResource]())
-    var nar = app.resources.get_ptr_mut[NarrativeResource]().value()
-
     var items_json = '{"items":[{"id":"gold_coin","name":"Gold Coin","max_stack":50,"value":1,"tags":["currency"]},{"id":"iron_key","name":"Iron Key","max_stack":1,"value":10,"tags":["key","quest"]}]}'
-    assert_equal(nar[unsafe_offset=0].items.load_json(items_json), 2)
-
     var quest_json = '{"quests":[{"id":"q_gate","title":"Unlock the Gate","reward_item":"gold_coin","reward_count":75,"reward_flag":"gate_done","objectives":[{"id":"find_key","desc":"Find the iron key","count":2}]}]}'
-    assert_equal(nar[unsafe_offset=0].quests.load_json(quest_json), 1)
-
     var dlg_json = '{"id":"guard_intro","entry":"n0","nodes":[{"id":"n0","speaker":"Guard","text":"Halt!","choices":[{"text":"Secret passphrase","next":"n_vip","require_flag":"has_badge"},{"text":"I will find the key","next":"n_accept","set_flag":"met_guard","start_quest":"q_gate"}]}]}'
-    var graph = DialogueGraph.from_json(dlg_json)
-    nar[unsafe_offset=0].dialogues.append(graph^)
+
+    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    var nplug = NarrativePlugin(inventory_capacity=8)
+    nplug.add_items_json(items_json)
+    nplug.add_quests_json(quest_json)
+    nplug.add_dialogue_json(dlg_json)
+    nplug.build(app)
+
+    assert_true(app.resources.has[GameplayCatalogResource]())
+    ref cat = app.resources.get_ptr[GameplayCatalogResource]().value()[unsafe_offset=0]
+    assert_true(not cat.has_parse_errors())
+    assert_true(cat.find_dialogue("guard_intro") >= 0)
+    assert_true(cat.find_quest("q_gate") >= 0)
+
+    # Canonical ECS DialogueRunner + QuestLogComponent + InventoryComponent flow
+    ref dg = cat.dialogues[cat.find_dialogue("guard_intro")]
+    var qlog = QuestLogComponent()
+    var runner = DialogueRunner()
+    assert_true(runner.start(dg, 0, qlog, cat.quests))
 
     # Before `has_badge` is set, only choice 1 is available
-    var avail = nar[unsafe_offset=0].dialogues[0].available_choices("n0", nar[unsafe_offset=0].flags)
+    var avail = runner.available_choice_indices(dg, qlog)
     assert_equal(len(avail), 1)
     assert_equal(avail[0], 1)
 
     # Selecting choice 1 sets `met_guard` and starts `q_gate`
-    var nxt = nar[unsafe_offset=0].choose_dialogue_option(0, "n0", 1)
-    assert_equal(nxt, "n_accept")
-    assert_true(nar[unsafe_offset=0].has_flag("met_guard"))
-    assert_equal(nar[unsafe_offset=0].quests.quests[0].status, QUEST_ACTIVE)
+    assert_true(runner.select_choice(dg, 1, qlog, quests=cat.quests))
+    assert_true(qlog.has_flag("met_guard"))
+    assert_equal(qlog.get_quest_state("q_gate"), GP_QUEST_ACTIVE)
 
-    # Advancing objective to completion grants 75 gold_coins (split across 2 stacks of 50+25) + reward_flag!
-    assert_true(nar[unsafe_offset=0].advance_quest_and_grant_rewards("q_gate", "find_key", 1))
-    assert_equal(nar[unsafe_offset=0].quests.quests[0].status, QUEST_ACTIVE)
-    assert_true(nar[unsafe_offset=0].advance_quest_and_grant_rewards("q_gate", "find_key", 1))
-    assert_equal(nar[unsafe_offset=0].quests.quests[0].status, QUEST_COMPLETED)
-    assert_true(nar[unsafe_offset=0].has_flag("gate_done"))
-    assert_equal(nar[unsafe_offset=0].inventory.count_item("gold_coin"), 75)
-    assert_equal(len(nar[unsafe_offset=0].inventory.slots), 2)
-    assert_true(nar[unsafe_offset=0].inventory.remove_item("gold_coin", 30))
-    assert_equal(nar[unsafe_offset=0].inventory.count_item("gold_coin"), 45)
+    # Advancing objective to completion grants 75 gold_coins + reward_flag into InventoryComponent!
+    qlog.add_counter("q_gate:find_key", 1)
+    _ = qlog.advance_quests(cat.quests)
+    assert_equal(qlog.get_quest_state("q_gate"), GP_QUEST_ACTIVE)
+    qlog.add_counter("q_gate:find_key", 1)
+    var done_q = qlog.advance_quests(cat.quests)
+    assert_equal(len(done_q), 1)
+    assert_equal(qlog.get_quest_state("q_gate"), GP_QUEST_COMPLETED)
+    assert_true(qlog.has_flag("gate_done"))
+    var inv_comp = InventoryComponent(8, 4)
+    inv_comp.apply_quest_item_deltas(cat.items, qlog)
+    var gold_id = narrative_item_id_hash("gold_coin")
+    assert_equal(inv_comp.count_item(gold_id), 75)
+
+    # Also verify standalone authoring ItemDatabase + Inventory stack splitting
+    var idb = ItemDatabase()
+    assert_equal(idb.load_json(items_json), 2)
+    var inv = Inventory(8)
+    assert_true(inv.add_item(idb, "gold_coin", 75))
+    assert_equal(inv.count_item("gold_coin"), 75)
+    assert_equal(len(inv.slots), 2)
+    assert_true(inv.remove_item("gold_coin", 30))
+    assert_equal(inv.count_item("gold_coin"), 45)
 
     # Verify asset cooker recognizes .fldlg, .flquest, .flitems, and .ogg
     assert_true(_classify_asset_ext("story/guard.fldlg")[0])

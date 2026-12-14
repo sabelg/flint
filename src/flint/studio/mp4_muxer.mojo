@@ -11,9 +11,10 @@
     with even-dimension enforcement (`w = width & (~1), h = height & (~1)`) and exact `stco` patching.
   - Pure-Mojo ISO BMFF inspection (`inspect_mp4_bytes`) and sample extraction (`extract_mp4_sample`).
 """
+from std.benchmark import keep
 from std.collections import List
 from std.ffi import external_call
-from std.math import abs, cos, max, min, sqrt
+from std.math import abs, cos, floor, log2, max, min, pow, sin, sqrt
 
 from flint.platform.os import close_fd, fsync_path, make_dirs, open_read, open_write, parent_directory, remove_file, write_file_durable
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
@@ -928,6 +929,10 @@ struct Mp4ValidationInfo(Copyable, Movable):
     var moov_before_mdat: Bool
     var is_fragmented: Bool
     var moof_count: Int
+    var has_mp4a_esds: Bool
+    var aac_object_type: Int
+    var aac_sample_rate: Int
+    var aac_channels: Int
 
     def __init__(out self):
         self.valid = False
@@ -959,6 +964,10 @@ struct Mp4ValidationInfo(Copyable, Movable):
         self.moov_before_mdat = False
         self.is_fragmented = False
         self.moof_count = 0
+        self.has_mp4a_esds = False
+        self.aac_object_type = 0
+        self.aac_sample_rate = 0
+        self.aac_channels = 0
 
 
 @always_inline
@@ -1305,6 +1314,8 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
                                 var sd_b = _find_child_box(data, sb_b[2], sb_b[3], "stsd")
                                 if sd_b[0] and sd_b[3] - sd_b[2] >= 16:
                                     info.audio_codec_tag = _read_fourcc(data, sd_b[2] + 12)
+                                    if info.audio_codec_tag == "mp4a":
+                                        _inspect_mp4a_esds(data, sd_b[2] + 8, sd_b[3], info)
             mo_off += bsz
         info.sample_count = frag_video_samples
         info.audio_chunk_count = frag_audio_chunks
@@ -1450,6 +1461,8 @@ def inspect_mp4_bytes(data: List[UInt8]) -> Mp4ValidationInfo:
                             var astsd = _find_child_box(data, astbl[2], astbl[3], "stsd")
                             if astsd[0] and astsd[3] - astsd[2] >= 16:
                                 info.audio_codec_tag = _read_fourcc(data, astsd[2] + 12)
+                                if info.audio_codec_tag == "mp4a":
+                                    _inspect_mp4a_esds(data, astsd[2] + 8, astsd[3], info)
                             var a_off0 = -1
                             var astco = _find_child_box(data, astbl[2], astbl[3], "stco")
                             var aco64 = _find_child_box(data, astbl[2], astbl[3], "co64")
@@ -4862,6 +4875,510 @@ def _encode_alac_uncompressed_frame(pcm_i16: List[Int16], offset: Int, count: In
     return encode_alac_frame(pcm_i16, offset, count)
 
 
+# ---------------------------------------------------------------------------
+# Pure-Mojo ISO/IEC 14496-3 AAC-LC (`mp4a` + `esds` AudioSpecificConfig + ADTS) (#070)
+# ---------------------------------------------------------------------------
+
+comptime AAC_LC_OBJECT_TYPE: Int = 2
+comptime _AAC_PI: Float64 = 3.14159265358979323846
+
+
+def aac_sampling_frequency_index(sample_rate: Int) -> Int:
+    """Returns ISO/IEC 14496-3 Table 1.18 `samplingFrequencyIndex` (`0..12`, or `15` for explicit)."""
+    if sample_rate == 96000:
+        return 0
+    if sample_rate == 88200:
+        return 1
+    if sample_rate == 64000:
+        return 2
+    if sample_rate == 48000:
+        return 3
+    if sample_rate == 44100:
+        return 4
+    if sample_rate == 32000:
+        return 5
+    if sample_rate == 24000:
+        return 6
+    if sample_rate == 22050:
+        return 7
+    if sample_rate == 16000:
+        return 8
+    if sample_rate == 12000:
+        return 9
+    if sample_rate == 11025:
+        return 10
+    if sample_rate == 8000:
+        return 11
+    if sample_rate == 7350:
+        return 12
+    return 15
+
+
+def aac_sampling_frequency_from_index(idx: Int) -> Int:
+    if idx == 0:
+        return 96000
+    if idx == 1:
+        return 88200
+    if idx == 2:
+        return 64000
+    if idx == 3:
+        return 48000
+    if idx == 4:
+        return 44100
+    if idx == 5:
+        return 32000
+    if idx == 6:
+        return 24000
+    if idx == 7:
+        return 22050
+    if idx == 8:
+        return 16000
+    if idx == 9:
+        return 12000
+    if idx == 10:
+        return 11025
+    if idx == 11:
+        return 8000
+    if idx == 12:
+        return 7350
+    return 0
+
+
+def build_aac_lc_audio_specific_config(sample_rate: Int, channels: Int = 1) -> List[UInt8]:
+    """Builds ISO/IEC 14496-3 `AudioSpecificConfig` for AAC-LC (`audioObjectType = 2`, 1024-sample frames)."""
+    var sf_idx = aac_sampling_frequency_index(sample_rate)
+    var ch = max(1, min(7, channels))
+    var bw = _H264BitWriter(8)
+    bw.write_bits(AAC_LC_OBJECT_TYPE, 5)
+    bw.write_bits(sf_idx, 4)
+    if sf_idx == 15:
+        bw.write_bits(max(8000, sample_rate) & 0xFFFFFF, 24)
+    bw.write_bits(ch, 4)
+    # GASpecificConfig: frameLengthFlag=0 (1024), dependsOnCoreCoder=0, extensionFlag=0
+    bw.write_bits(0, 3)
+    bw.align_zero()
+    return bw.raw.copy()
+
+
+def parse_aac_lc_audio_specific_config(asc: List[UInt8]) -> Tuple[Bool, Int, Int, Int]:
+    """Parses ISO/IEC 14496-3 `AudioSpecificConfig` -> `(valid, audio_object_type, sample_rate, channels)`."""
+    if len(asc) < 2:
+        return (False, 0, 0, 0)
+    var br = _BitReader(asc)
+    var aot = br.read_bits(5)
+    var sf_idx = br.read_bits(4)
+    var sr: Int
+    if sf_idx == 15:
+        if len(asc) < 5:
+            return (False, aot, 0, 0)
+        sr = br.read_bits(24)
+    else:
+        sr = aac_sampling_frequency_from_index(sf_idx)
+    var ch = br.read_bits(4)
+    if aot <= 0 or sr <= 0 or ch <= 0:
+        return (False, aot, sr, ch)
+    return (True, aot, sr, ch)
+
+
+def _inspect_mp4a_esds(
+    data: List[UInt8], entry_start: Int, stsd_end: Int, mut info: Mp4ValidationInfo
+):
+    """Validates `mp4a` child `esds` (`OTI = 0x40` MPEG-4 Audio + `AudioSpecificConfig` AAC-LC)."""
+    if entry_start + 36 > stsd_end:
+        return
+    var entry_sz = _read_be32_int(data, entry_start)
+    var entry_end = min(stsd_end, entry_start + max(36, entry_sz))
+    # AudioSampleEntry fixed header is 28 bytes after 8-byte box header (total 36 bytes)
+    var esds = _find_child_box(data, entry_start + 36, entry_end, "esds")
+    if not esds[0] or esds[3] - esds[2] < 18:
+        return
+    # Skip 4-byte FullBox version/flags inside esds payload
+    var p = esds[2] + 4
+    var end = esds[3]
+    var found_oti_40 = False
+    while p + 2 <= end:
+        var tag = Int(data[p])
+        p += 1
+        var dlen = 0
+        for _ in range(4):
+            if p >= end:
+                return
+            var b = Int(data[p])
+            p += 1
+            dlen = (dlen << 7) | (b & 0x7F)
+            if (b & 0x80) == 0:
+                break
+        if tag == 0x03:
+            if p + 3 > end:
+                return
+            var flags = Int(data[p + 2])
+            p += 3
+            if (flags & 0x80) != 0:
+                p += 2
+            if (flags & 0x40) != 0 and p < end:
+                p += 1 + Int(data[p])
+            if (flags & 0x20) != 0:
+                p += 2
+        elif tag == 0x04:
+            if p + 13 > end:
+                return
+            var oti = Int(data[p])
+            if oti == 0x40:
+                found_oti_40 = True
+            p += 13
+        elif tag == 0x05:
+            if p + dlen > end or dlen < 2:
+                return
+            var asc = List[UInt8](capacity=dlen)
+            for k in range(dlen):
+                asc.append(data[p + k])
+            var parsed = parse_aac_lc_audio_specific_config(asc)
+            if found_oti_40 and parsed[0]:
+                info.has_mp4a_esds = True
+                info.aac_object_type = parsed[1]
+                info.aac_sample_rate = parsed[2]
+                info.aac_channels = parsed[3]
+            return
+        else:
+            p += dlen
+
+
+def _aac_swb_offsets_48() -> List[Int]:
+    """ISO/IEC 14496-3 Table 4.129 1024-line long-window scalefactor band offsets (48/44.1 kHz, 49 SFBs)."""
+    var offs: List[Int] = [
+        0, 4, 8, 12, 16, 20, 24, 28, 32, 36, 40,
+        48, 56, 64, 72, 80, 88, 96,
+        108, 120, 132, 144,
+        160, 176,
+        196, 216,
+        240, 264,
+        292, 320,
+        352, 384, 416, 448, 480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800, 832, 864, 896, 928,
+        1024,
+    ]
+    return offs^
+
+
+def _aac_write_hcb11_escape(mut bw: _H264BitWriter, val: Int):
+    """ISO/IEC 14496-3 §4.6.3.3 codebook-11 escape sequence for `val >= 16` (`N` ones + `0` + `(N+4)` bits)."""
+    var v = max(16, min(8191, val))
+    var n = 0
+    while (1 << (n + 5)) <= v:
+        n += 1
+    for _ in range(n):
+        bw.write_bit(1)
+    bw.write_bit(0)
+    bw.write_bits(v - (1 << (n + 4)), n + 4)
+
+
+def _aac_read_hcb11_escape(mut br: _BitReader) -> Int:
+    var n = 0
+    while n < 12 and br.read_bit() == 1:
+        n += 1
+    var rem = br.read_bits(n + 4)
+    return (1 << (n + 4)) + rem
+
+
+def encode_aac_lc_frame(
+    pcm_i16: List[Int16], offset: Int, count: Int, sample_rate: Int = 48000
+) -> List[UInt8]:
+    """Pure-Mojo ISO/IEC 14496-3 AAC-LC mono 1024-sample `raw_data_block()` encoder (`ID_SCE` + `ID_END`)."""
+    _ = sample_rate
+    var n_in = max(0, min(1024, min(count, len(pcm_i16) - offset)))
+    var x_win = List[Float64](length=1024, fill=0.0)
+    var peak_abs = 0.0
+    for i in range(n_in):
+        var s = Float64(Int(pcm_i16[offset + i])) / 32768.0
+        var w = sin(_AAC_PI * (Float64(i) + 0.5) / 1024.0)
+        var v = s * w
+        x_win[i] = v
+        if abs(v) > peak_abs:
+            peak_abs = abs(v)
+
+    var bw = _H264BitWriter(128)
+    bw.write_bits(0, 3)  # ID_SCE (000)
+    bw.write_bits(0, 4)  # element_instance_tag (0000)
+
+    if peak_abs < 1.0e-5:
+        bw.write_bits(0, 8)   # global_gain
+        bw.write_bit(0)       # ics_reserved_bit
+        bw.write_bits(0, 2)   # ONLY_LONG_SEQUENCE
+        bw.write_bit(0)       # window_shape = SINE
+        bw.write_bits(0, 6)   # max_sfb = 0
+        bw.write_bit(0)       # predictor_data_present = 0
+        bw.write_bit(0)       # pulse_data_present = 0
+        bw.write_bit(0)       # tns_data_present = 0
+        bw.write_bit(0)       # gain_control_data_present = 0
+        bw.write_bits(7, 3)   # ID_END (111)
+        bw.align_zero()
+        return bw.raw.copy()
+
+    comptime ACTIVE_BINS: Int = 96
+    comptime ACTIVE_MAX_SFB: Int = 17  # swb_offsets[17] == 96
+    var spec = List[Float64](length=ACTIVE_BINS, fill=0.0)
+    var max_spec = 0.0
+    var norm_f = sqrt(2.0 / 1024.0)
+    for k in range(ACTIVE_BINS):
+        var acc = 0.0
+        var fk = _AAC_PI / 1024.0 * (Float64(k) + 0.5)
+        for n in range(0, 1024, 2):
+            acc += x_win[n] * cos(fk * (Float64(n) + 0.5))
+            acc += x_win[n + 1] * cos(fk * (Float64(n + 1) + 0.5))
+        var val = acc * norm_f * 16384.0
+        spec[k] = val
+        if abs(val) > max_spec:
+            max_spec = abs(val)
+
+    var target_q_43 = pow(24.0, 4.0 / 3.0)
+    var raw_sf = 100.0 + 4.0 * log2(max(1.0e-6, max_spec / target_q_43))
+    var global_gain = max(1, min(255, Int(floor(raw_sf + 0.5))))
+    var inv_step = pow(2.0, -0.25 * Float64(global_gain - 100))
+
+    var qspec = List[Int](length=ACTIVE_BINS, fill=0)
+    for k in range(ACTIVE_BINS):
+        var mag = abs(spec[k]) * inv_step
+        var qm = Int(floor(pow(mag, 0.75) + 0.4054))
+        if qm >= 2 and qm < 16:
+            qm = 16 if qm >= 9 else 1
+        elif qm > 8191:
+            qm = 8191
+        qspec[k] = qm if spec[k] >= 0.0 else -qm
+
+    for k in range(0, ACTIVE_BINS, 2):
+        var ax = abs(qspec[k])
+        var ay = abs(qspec[k + 1])
+        if ax >= 16 and ay < 16:
+            qspec[k + 1] = 16 if spec[k + 1] >= 0.0 else -16
+        elif ay >= 16 and ax < 16:
+            qspec[k] = 16 if spec[k] >= 0.0 else -16
+
+    var swb = _aac_swb_offsets_48()
+    var sfb_active = List[Bool](length=ACTIVE_MAX_SFB, fill=False)
+    var max_sfb = 0
+    for sfb in range(ACTIVE_MAX_SFB):
+        var b0 = swb[sfb]
+        var b1 = swb[sfb + 1]
+        var any_nz = False
+        for k in range(b0, b1):
+            if qspec[k] != 0:
+                any_nz = True
+                break
+        sfb_active[sfb] = any_nz
+        if any_nz:
+            max_sfb = sfb + 1
+
+    bw.write_bits(global_gain, 8)
+    bw.write_bit(0)
+    bw.write_bits(0, 2)
+    bw.write_bit(0)
+    bw.write_bits(max_sfb, 6)
+    bw.write_bit(0)
+
+    var s_idx = 0
+    while s_idx < max_sfb:
+        var cb = 11 if sfb_active[s_idx] else 0
+        var run = 1
+        while s_idx + run < max_sfb and (sfb_active[s_idx + run] == sfb_active[s_idx]) and run < 31:
+            run += 1
+        bw.write_bits(cb, 4)
+        bw.write_bits(run, 5)
+        s_idx += run
+
+    for sfb in range(max_sfb):
+        if sfb_active[sfb]:
+            bw.write_bit(0)
+
+    bw.write_bit(0)
+    bw.write_bit(0)
+    bw.write_bit(0)
+
+    for sfb in range(max_sfb):
+        if not sfb_active[sfb]:
+            continue
+        var b0 = swb[sfb]
+        var b1 = swb[sfb + 1]
+        for k in range(b0, b1, 2):
+            var qx = qspec[k]
+            var qy = qspec[k + 1]
+            var ax = abs(qx)
+            var ay = abs(qy)
+            if ax == 0 and ay == 0:
+                bw.write_bits(0x00, 4)
+            elif ax == 0 and ay == 1:
+                bw.write_bits(0x02, 5)
+                bw.write_bit(1 if qy < 0 else 0)
+            elif ax == 1 and ay == 0:
+                bw.write_bits(0x03, 5)
+                bw.write_bit(1 if qx < 0 else 0)
+            elif ax == 1 and ay == 1:
+                bw.write_bits(0x04, 5)
+                bw.write_bit(1 if qx < 0 else 0)
+                bw.write_bit(1 if qy < 0 else 0)
+            else:
+                bw.write_bits(0x05, 5)
+                bw.write_bit(1 if qx < 0 else 0)
+                bw.write_bit(1 if qy < 0 else 0)
+                _aac_write_hcb11_escape(bw, max(16, ax))
+                _aac_write_hcb11_escape(bw, max(16, ay))
+
+    bw.write_bits(7, 3)  # ID_END (111)
+    bw.align_zero()
+    return bw.raw.copy()
+
+
+def decode_aac_lc_frame(pkt: List[UInt8], sample_rate: Int = 48000) -> List[Int16]:
+    """Pure-Mojo ISO/IEC 14496-3 AAC-LC mono `raw_data_block()` decoder returning 1024 PCM samples."""
+    _ = sample_rate
+    var out = List[Int16](length=1024, fill=Int16(0))
+    if len(pkt) < 3:
+        return out^
+    var br = _BitReader(pkt)
+    var syn_id = br.read_bits(3)
+    if syn_id != 0:
+        return out^
+    _ = br.read_bits(4)
+    var global_gain = br.read_bits(8)
+    _ = br.read_bit()
+    var win_seq = br.read_bits(2)
+    _ = br.read_bit()
+    if win_seq != 0:
+        return out^
+    var max_sfb = br.read_bits(6)
+    var pred = br.read_bit()
+    if pred != 0 or max_sfb > 49:
+        return out^
+
+    var sfb_cb = List[Int](length=max_sfb, fill=0)
+    var idx = 0
+    while idx < max_sfb:
+        var cb = br.read_bits(4)
+        var run = br.read_bits(5)
+        while run == 31 and idx < max_sfb:
+            for _ in range(31):
+                if idx < max_sfb:
+                    sfb_cb[idx] = cb
+                    idx += 1
+            run = br.read_bits(5)
+        for _ in range(run):
+            if idx < max_sfb:
+                sfb_cb[idx] = cb
+                idx += 1
+
+    var sfb_gain = List[Int](length=max_sfb, fill=global_gain)
+    for sfb in range(max_sfb):
+        if sfb_cb[sfb] != 0:
+            _ = br.read_bit()
+            sfb_gain[sfb] = global_gain
+
+    var pulse = br.read_bit()
+    var tns = br.read_bit()
+    var gain_ctrl = br.read_bit()
+    if pulse != 0 or tns != 0 or gain_ctrl != 0:
+        return out^
+
+    var swb = _aac_swb_offsets_48()
+    var spec = List[Float64](length=1024, fill=0.0)
+    var active_limit = 0
+    for sfb in range(max_sfb):
+        if sfb_cb[sfb] != 11:
+            continue
+        var b0 = swb[sfb]
+        var b1 = swb[sfb + 1]
+        active_limit = max(active_limit, b1)
+        var step = pow(2.0, 0.25 * Float64(sfb_gain[sfb] - 100))
+        for k in range(b0, b1, 2):
+            var p4 = br.read_bits(4)
+            var qx = 0
+            var qy = 0
+            if p4 == 0:
+                qx = 0
+                qy = 0
+            else:
+                var c5 = (p4 << 1) | br.read_bit()
+                if c5 == 0x02:
+                    qy = -1 if br.read_bit() == 1 else 1
+                elif c5 == 0x03:
+                    qx = -1 if br.read_bit() == 1 else 1
+                elif c5 == 0x04:
+                    qx = -1 if br.read_bit() == 1 else 1
+                    qy = -1 if br.read_bit() == 1 else 1
+                elif c5 == 0x05:
+                    var sx = br.read_bit()
+                    var sy = br.read_bit()
+                    var vx = _aac_read_hcb11_escape(br)
+                    var vy = _aac_read_hcb11_escape(br)
+                    qx = -vx if sx == 1 else vx
+                    qy = -vy if sy == 1 else vy
+            if qx != 0:
+                var fx = pow(Float64(abs(qx)), 4.0 / 3.0) * step
+                spec[k] = -fx if qx < 0 else fx
+            if qy != 0:
+                var fy = pow(Float64(abs(qy)), 4.0 / 3.0) * step
+                spec[k + 1] = -fy if qy < 0 else fy
+
+    if active_limit == 0:
+        return out^
+    var inv_norm = sqrt(2.0 / 1024.0) / 16384.0
+    for n in range(1024):
+        var acc = 0.0
+        var fn_a = _AAC_PI / 1024.0 * (Float64(n) + 0.5)
+        for k in range(active_limit):
+            if spec[k] != 0.0:
+                acc += spec[k] * cos(fn_a * (Float64(k) + 0.5))
+        var w = max(0.08, sin(_AAC_PI * (Float64(n) + 0.5) / 1024.0))
+        var s_f = (acc * inv_norm / w) * 32768.0
+        var s_i = max(-32768, min(32767, Int(floor(s_f + 0.5))))
+        out[n] = Int16(s_i)
+    return out^
+
+
+def wrap_aac_lc_adts_frame(
+    raw_aac: List[UInt8], sample_rate: Int = 48000, channels: Int = 1
+) -> List[UInt8]:
+    """Wraps a raw AAC-LC frame in a standard 7-byte ISO/IEC 14496-3 ADTS header (CRC absent)."""
+    var sf_idx = aac_sampling_frequency_index(sample_rate)
+    if sf_idx == 15:
+        sf_idx = 3
+    var ch = max(1, min(7, channels))
+    var frame_len = 7 + len(raw_aac)
+    var out = List[UInt8](capacity=frame_len)
+    out.append(UInt8(0xFF))
+    out.append(UInt8(0xF1))
+    out.append(UInt8((1 << 6) | ((sf_idx & 0x0F) << 2) | ((ch >> 2) & 0x01)))
+    out.append(UInt8(((ch & 0x03) << 6) | ((frame_len >> 11) & 0x03)))
+    out.append(UInt8((frame_len >> 3) & 0xFF))
+    out.append(UInt8(((frame_len & 0x07) << 5) | 0x1F))
+    out.append(UInt8(0xFC))
+    for i in range(len(raw_aac)):
+        out.append(raw_aac[i])
+    return out^
+
+
+def unwrap_aac_lc_adts_frame(adts: List[UInt8]) -> Tuple[Bool, Int, Int, List[UInt8]]:
+    """Parses a 7-byte ADTS header and returns `(valid, sample_rate, channels, raw_aac_payload)`."""
+    if len(adts) < 7 or adts[0] != UInt8(0xFF) or (adts[1] & UInt8(0xF6)) != UInt8(0xF0):
+        return (False, 0, 0, List[UInt8]())
+    var hdr_len = 7 if (adts[1] & UInt8(0x01)) != 0 else 9
+    var sf_idx = Int((adts[2] >> 2) & UInt8(0x0F))
+    var ch = Int(((adts[2] & UInt8(0x01)) << 2) | ((adts[3] >> 6) & UInt8(0x03)))
+    var frame_len = (
+        (Int(adts[3] & UInt8(0x03)) << 11)
+        | (Int(adts[4]) << 3)
+        | Int((adts[5] >> 5) & UInt8(0x07))
+    )
+    if frame_len < hdr_len or frame_len > len(adts):
+        return (False, 0, 0, List[UInt8]())
+    var sr = aac_sampling_frequency_from_index(sf_idx)
+    var pay = List[UInt8](capacity=frame_len - hdr_len)
+    for i in range(hdr_len, frame_len):
+        pay.append(adts[i])
+    return (sr > 0 and ch > 0, sr, ch, pay^)
+
+
+def _is_aac_codec(audio_codec: String) -> Bool:
+    return audio_codec == "mp4a" or audio_codec == "aac" or audio_codec == "aac-lc"
+
+
 def _append_be64(mut out: List[UInt8], v: Int):
     var u = UInt64(v)
     for s in range(7, -1, -1):
@@ -4897,23 +5414,30 @@ def _append_stsc_runs(mut out: List[UInt8], chunk_counts: List[Int]):
     _end_box(out, stsc)
 
 
-def _write_fd_all(fd: Int, mut data: List[UInt8]) -> Bool:
-    if fd < 0:
+def _write_fd_ptr_all(fd: Int, data_ptr: Int, length: Int) -> Bool:
+    """Writes `length` bytes directly from `data_ptr` with zero temporary buffer copies (#070)."""
+    if fd < 0 or length < 0:
         return False
     var off = 0
-    var n = len(data)
-    while off < n:
+    var base = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+    while off < length:
         var written = Int(
             external_call["write", Int64](
                 Int32(fd),
-                data.unsafe_ptr().unsafe_offset(off),
-                Int64(n - off),
+                base.unsafe_offset(off),
+                Int64(length - off),
             )
         )
         if written <= 0:
             return False
         off += written
     return True
+
+
+def _write_fd_all(fd: Int, mut data: List[UInt8]) -> Bool:
+    var ok = _write_fd_ptr_all(fd, Int(data.unsafe_ptr()), len(data))
+    keep(data)
+    return ok
 
 
 def _pwrite_fd_all(fd: Int, mut data: List[UInt8], file_offset: Int) -> Bool:
@@ -4954,6 +5478,7 @@ def _build_avc1_moov_box(
     audio_chunk_offsets: List[Int],
     use_co64: Bool,
     is_fragmented_init: Bool = False,
+    audio_codec: String = "alac",
 ) -> Tuple[List[UInt8], Int, Int]:
     """Builds a complete ISO BMFF `moov` box for H.264/AVC (`avc1`/`avcC` + BT.709 `colr` + `stss`)
     and optional `soun` ALAC track, supporting multi-chunk interleaved `stsc` + `stco`/`co64`.
@@ -5162,26 +5687,62 @@ def _build_avc1_moov_box(
         var astbl = _begin_box(out, "stbl")
         var astsd = _begin_full_box(out, "stsd", 0, 0)
         _append_be32(out, 1)
-        var alac_entry = _begin_box(out, "alac")
-        _append_zeros(out, 6)
-        _append_be16(out, 1)
-        _append_zeros(out, 8)
-        _append_be16(out, 1)
-        _append_be16(out, 16)
-        _append_be16(out, 0); _append_be16(out, 0)
-        _append_be32(out, audio_sample_rate << 16)
-        var alac_cfg = _begin_full_box(out, "alac", 0, 0)
-        _append_be32(out, 1024)
-        out.append(UInt8(0))
-        out.append(UInt8(16))
-        out.append(UInt8(40)); out.append(UInt8(10)); out.append(UInt8(14))
-        out.append(UInt8(1))
-        _append_be16(out, 255)
-        _append_be32(out, 4096)
-        _append_be32(out, audio_sample_rate * 16)
-        _append_be32(out, audio_sample_rate)
-        _end_box(out, alac_cfg)
-        _end_box(out, alac_entry)
+        if _is_aac_codec(audio_codec):
+            var mp4a_entry = _begin_box(out, "mp4a")
+            _append_zeros(out, 6)
+            _append_be16(out, 1)
+            _append_zeros(out, 8)
+            _append_be16(out, 1)  # mono channelcount
+            _append_be16(out, 16) # samplesize
+            _append_be16(out, 0); _append_be16(out, 0)
+            _append_be32(out, audio_sample_rate << 16)
+            var asc = build_aac_lc_audio_specific_config(audio_sample_rate, 1)
+            var esds_box = _begin_full_box(out, "esds", 0, 0)
+            # ES_Descriptor (tag 0x03)
+            out.append(UInt8(0x03))
+            out.append(UInt8(23 + len(asc)))
+            _append_be16(out, 2)  # ES_ID = track 2
+            out.append(UInt8(0))  # flags
+            # DecoderConfigDescriptor (tag 0x04)
+            out.append(UInt8(0x04))
+            out.append(UInt8(15 + len(asc)))
+            out.append(UInt8(0x40))  # objectTypeIndication = MPEG-4 Audio (ISO/IEC 14496-3)
+            out.append(UInt8(0x15))  # streamType = AudioStream (5 << 2 | 1)
+            _append_be24(out, 6144)  # bufferSizeDB
+            _append_be32(out, 128000)  # maxBitrate
+            _append_be32(out, 64000)   # avgBitrate
+            # DecoderSpecificInfo (tag 0x05) -> AudioSpecificConfig
+            out.append(UInt8(0x05))
+            out.append(UInt8(len(asc)))
+            for ai in range(len(asc)):
+                out.append(asc[ai])
+            # SLConfigDescriptor (tag 0x06)
+            out.append(UInt8(0x06))
+            out.append(UInt8(1))
+            out.append(UInt8(0x02))
+            _end_box(out, esds_box)
+            _end_box(out, mp4a_entry)
+        else:
+            var alac_entry = _begin_box(out, "alac")
+            _append_zeros(out, 6)
+            _append_be16(out, 1)
+            _append_zeros(out, 8)
+            _append_be16(out, 1)
+            _append_be16(out, 16)
+            _append_be16(out, 0); _append_be16(out, 0)
+            _append_be32(out, audio_sample_rate << 16)
+            var alac_cfg = _begin_full_box(out, "alac", 0, 0)
+            _append_be32(out, 1024)
+            out.append(UInt8(0))
+            out.append(UInt8(16))
+            out.append(UInt8(40)); out.append(UInt8(10)); out.append(UInt8(14))
+            out.append(UInt8(1))
+            _append_be16(out, 255)
+            _append_be32(out, 4096)
+            _append_be32(out, audio_sample_rate * 16)
+            _append_be32(out, audio_sample_rate)
+            _end_box(out, alac_cfg)
+            _end_box(out, alac_entry)
         _end_box(out, astsd)
 
         var astts = _begin_full_box(out, "stts", 0, 0)
@@ -5239,10 +5800,11 @@ def mux_mp4_avc1_frames(
     audio_sample_rate: Int = 44100,
     use_co64: Bool = False,
     interleave_chunk_frames: Int = 0,
+    audio_codec: String = "alac",
 ) -> List[UInt8]:
     """Mux pre-encoded H.264/AVC AVCC samples into an ISO BMFF `.mp4` with `avc1`/`avcC`,
-    `colr` BT.709, `stss`, optional `co64`, optional `soun` ALAC audio track, and optional
-    multi-chunk interleaved audio/video framing when `interleave_chunk_frames > 0`."""
+    `colr` BT.709, `stss`, optional `co64`, optional `soun` ALAC or `mp4a` AAC-LC audio track,
+    and optional multi-chunk interleaved audio/video framing when `interleave_chunk_frames > 0`."""
     var empty = List[UInt8]()
     var w = width & (~1)
     var h = height & (~1)
@@ -5250,8 +5812,9 @@ def mux_mp4_avc1_frames(
     if n_frames == 0 or w < 2 or h < 2 or len(sps) == 0 or len(pps) == 0:
         return empty^
 
-    # Prepare optional ALAC audio packets (1024 samples per packet)
+    # Prepare optional audio packets (1024 samples per packet: AAC-LC `mp4a` or ALAC)
     var has_audio = len(audio_pcm_i16) > 0 and audio_sample_rate > 0
+    var use_aac = _is_aac_codec(audio_codec)
     var audio_packets = List[List[UInt8]]()
     var audio_sample_counts = List[Int]()
     var audio_packet_sizes = List[Int]()
@@ -5260,10 +5823,14 @@ def mux_mp4_avc1_frames(
         var off = 0
         while off < len(audio_pcm_i16):
             var cnt = min(pkt_sz, len(audio_pcm_i16) - off)
-            var pkt = _encode_alac_uncompressed_frame(audio_pcm_i16, off, cnt)
+            var pkt = (
+                encode_aac_lc_frame(audio_pcm_i16, off, cnt, audio_sample_rate)
+                if use_aac
+                else _encode_alac_uncompressed_frame(audio_pcm_i16, off, cnt)
+            )
             audio_packet_sizes.append(len(pkt))
             audio_packets.append(pkt^)
-            audio_sample_counts.append(cnt)
+            audio_sample_counts.append(1024 if use_aac else cnt)
             off += cnt
 
     var video_sample_sizes = List[Int](capacity=n_frames)
@@ -5331,6 +5898,7 @@ def mux_mp4_avc1_frames(
         a_chunk_counts,
         zero_a_offs,
         use_co64,
+        audio_codec=audio_codec,
     )
     ref moov_bytes = moov_res[0]
     var v_table_pos = moov_base + moov_res[1]
@@ -5385,6 +5953,7 @@ def encode_mp4_avc1_bytes(
     use_co64: Bool = False,
     qp: Int = 26,
     interleave_chunk_frames: Int = 0,
+    audio_codec: String = "alac",
 ) -> List[UInt8]:
     """Encode ARGB frames into a compressed Constrained-Baseline H.264/AVC (`avc1`/`avcC`, CAVLC 4x4 DCT) BT.709 A/V `.mp4`."""
     var n = len(frames)
@@ -5432,6 +6001,7 @@ def encode_mp4_avc1_bytes(
         audio_sample_rate,
         use_co64,
         interleave_chunk_frames,
+        audio_codec,
     )
 
 
@@ -5445,9 +6015,12 @@ def write_mp4_avc1_video(
     audio_sample_rate: Int = 44100,
     use_co64: Bool = False,
     qp: Int = 26,
+    audio_codec: String = "alac",
 ) -> Tuple[Bool, Int]:
     """Encode and durably write a compressed browser-universal H.264/AVC (`avc1`, CAVLC 4x4 DCT) A/V `.mp4`."""
-    var buf = encode_mp4_avc1_bytes(frames, width, height, fps, 30, audio_pcm_i16, audio_sample_rate, use_co64, qp)
+    var buf = encode_mp4_avc1_bytes(
+        frames, width, height, fps, 30, audio_pcm_i16, audio_sample_rate, use_co64, qp, 0, audio_codec
+    )
     return write_mp4_bytes_durable(path, buf)
 
 
@@ -5464,6 +6037,7 @@ def _build_fmp4_init_moov(
     pps: List[UInt8],
     has_audio: Bool,
     audio_sample_rate: Int,
+    audio_codec: String = "alac",
 ) -> List[UInt8]:
     """Builds an ISO BMFF fragmented fMP4 initialization `moov` box (empty sample tables + `mvex`/`trex`)."""
     var empty_ints = List[Int]()
@@ -5474,6 +6048,7 @@ def _build_fmp4_init_moov(
         empty_ints, empty_ints, empty_ints, empty_ints,
         False,
         is_fragmented_init=True,
+        audio_codec=audio_codec,
     )
     var moov = base[0].copy()
     # Append `mvex` (`trex` for track 1 and optional track 2) inside `moov` and patch `moov` box size
@@ -5606,6 +6181,7 @@ struct Mp4StreamWriter(Movable):
     var gop: Int
     var qp: Int
     var audio_sample_rate: Int
+    var audio_codec: String
     var chunk_frames: Int
     var faststart: Bool
     var fragmented: Bool
@@ -5659,6 +6235,7 @@ struct Mp4StreamWriter(Movable):
         qp: Int = 26,
         faststart: Bool = True,
         fragmented: Bool = False,
+        audio_codec: String = "alac",
     ):
         self.path = path
         self.staging_path = path + ".mdat.tmp"
@@ -5669,6 +6246,7 @@ struct Mp4StreamWriter(Movable):
         self.gop = max(1, min(255, keyframe_interval))
         self.qp = qp
         self.audio_sample_rate = audio_sample_rate
+        self.audio_codec = audio_codec
         self.chunk_frames = max(1, chunk_frames)
         self.faststart = faststart and (not fragmented)
         self.fragmented = fragmented
@@ -5734,6 +6312,7 @@ struct Mp4StreamWriter(Movable):
             var init_moov = _build_fmp4_init_moov(
                 self.width, self.height, self.fps, self.sps, self.pps,
                 self.audio_sample_rate > 0, self.audio_sample_rate,
+                audio_codec=self.audio_codec,
             )
             var hdr = List[UInt8](capacity=len(self.ftyp_bytes) + len(init_moov))
             for i in range(len(self.ftyp_bytes)):
@@ -5782,8 +6361,13 @@ struct Mp4StreamWriter(Movable):
             self.audio_tail_pcm.append(pcm_i16[i])
         var off = 0
         var total = len(self.audio_tail_pcm)
+        var use_aac = _is_aac_codec(self.audio_codec)
         while total - off >= 1024:
-            var pkt = encode_alac_frame(self.audio_tail_pcm, off, 1024)
+            var pkt = (
+                encode_aac_lc_frame(self.audio_tail_pcm, off, 1024, self.audio_sample_rate)
+                if use_aac
+                else encode_alac_frame(self.audio_tail_pcm, off, 1024)
+            )
             self.audio_sample_counts.append(1024)
             self.audio_packet_sizes.append(len(pkt))
             self.pending_audio_durations.append(1024)
@@ -5851,10 +6435,16 @@ struct Mp4StreamWriter(Movable):
             return False
         if drain_audio_tail and len(self.audio_tail_pcm) > 0:
             var rem_cnt = len(self.audio_tail_pcm)
-            var pkt = encode_alac_frame(self.audio_tail_pcm, 0, rem_cnt)
-            self.audio_sample_counts.append(rem_cnt)
+            var use_aac = _is_aac_codec(self.audio_codec)
+            var pkt = (
+                encode_aac_lc_frame(self.audio_tail_pcm, 0, rem_cnt, self.audio_sample_rate)
+                if use_aac
+                else encode_alac_frame(self.audio_tail_pcm, 0, rem_cnt)
+            )
+            var dur_s = 1024 if use_aac else rem_cnt
+            self.audio_sample_counts.append(dur_s)
             self.audio_packet_sizes.append(len(pkt))
-            self.pending_audio_durations.append(rem_cnt)
+            self.pending_audio_durations.append(dur_s)
             self.pending_audio_sizes.append(len(pkt))
             for j in range(len(pkt)):
                 self.pending_audio_bytes.append(pkt[j])
@@ -5963,6 +6553,7 @@ struct Mp4StreamWriter(Movable):
                 self.audio_sample_counts, self.audio_packet_sizes,
                 self.audio_chunk_counts, self.audio_chunk_offsets,
                 True,
+                audio_codec=self.audio_codec,
             )
             var moov_size = len(moov_probe[0])
             var mdat_payload_base = len(self.ftyp_bytes) + moov_size + 16
@@ -5980,6 +6571,7 @@ struct Mp4StreamWriter(Movable):
                 self.audio_sample_counts, self.audio_packet_sizes,
                 self.audio_chunk_counts, shifted_a,
                 True,
+                audio_codec=self.audio_codec,
             )
             var moov_bytes = moov_final[0].copy()
 
@@ -6005,7 +6597,9 @@ struct Mp4StreamWriter(Movable):
                 close_fd(out_fd)
                 _ = remove_file(self.staging_path)
                 return (False, 0)
+            # Reuse a single 64 KiB buffer across the entire faststart copy (zero per-chunk allocations, #070)
             var copy_buf = List[UInt8](length=65536, fill=UInt8(0))
+            var copy_ptr = Int(copy_buf.unsafe_ptr())
             var copied = 0
             while True:
                 var nr = Int(
@@ -6015,15 +6609,14 @@ struct Mp4StreamWriter(Movable):
                 )
                 if nr <= 0:
                     break
-                var chunk = List[UInt8](capacity=nr)
-                for i in range(nr):
-                    chunk.append(copy_buf[i])
-                if not _write_fd_all(out_fd, chunk):
+                if not _write_fd_ptr_all(out_fd, copy_ptr, nr):
+                    keep(copy_buf)
                     close_fd(in_fd)
                     close_fd(out_fd)
                     _ = remove_file(self.staging_path)
                     return (False, 0)
                 copied += nr
+            keep(copy_buf)
             close_fd(in_fd)
             _ = remove_file(self.staging_path)
             _ = external_call["fsync", Int32](Int32(out_fd))
@@ -6060,6 +6653,7 @@ struct Mp4StreamWriter(Movable):
             self.audio_chunk_counts,
             self.audio_chunk_offsets,
             True,  # Always use 64-bit `co64` for streaming >4GB-safe files
+            audio_codec=self.audio_codec,
         )
         var moov_bytes = moov_res[0].copy()
         if not _write_fd_all(self.fd, moov_bytes):
@@ -6089,13 +6683,24 @@ def write_mp4_avc1_streaming(
     qp: Int = 26,
     faststart: Bool = True,
     fragmented: Bool = False,
+    audio_codec: String = "alac",
 ) -> Tuple[Bool, Int]:
-    """Streams ARGB video frames and interleaved predictive ALAC audio chunks directly to disk with O(chunk) RAM."""
+    """Streams ARGB video frames and interleaved ALAC or AAC-LC (`mp4a`) audio chunks directly to disk with O(chunk) RAM."""
     var n = len(frames)
     if n == 0 or width < 2 or height < 2:
         return (False, 0)
     var writer = Mp4StreamWriter(
-        path, width, height, fps, keyframe_interval, audio_sample_rate, chunk_frames, qp, faststart, fragmented
+        path,
+        width,
+        height,
+        fps,
+        keyframe_interval,
+        audio_sample_rate,
+        chunk_frames,
+        qp,
+        faststart,
+        fragmented,
+        audio_codec,
     )
     if not writer.open():
         return (False, 0)

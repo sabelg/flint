@@ -768,6 +768,8 @@ def render_guest_block() -> str:
             keep(lod1_words)
             keep(wind_words)
             keep(trample_words)
+            if host_uploaded > 0:
+                return host_uploaded
         self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
         for i in range(len(disp.lod0_instances)):
             self._foliage_blades.append(disp.lod0_instances[i])

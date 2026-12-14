@@ -1014,21 +1014,86 @@ def retopo_mesh(src: NativeMesh, cfg: RetopoConfig) -> RetopoResult:
             out.indices.append(remap[vi])
 
     _recompute_crease_normals(out, cfg.crease_angle_deg)
-    # Orthonormalize preserved tangents against recomputed normals when no crease split occurred
-    if has_tan and len(out.tangents) == out.vertex_count() * 4 and len(out.normals) >= out.vertex_count() * 3:
-        for vi in range(out.vertex_count()):
-            var gn = Vec3(out.normals[vi * 3], out.normals[vi * 3 + 1], out.normals[vi * 3 + 2])
-            var tv = Vec3(out.tangents[vi * 4], out.tangents[vi * 4 + 1], out.tangents[vi * 4 + 2])
-            var to = tv - gn * gn.dot(tv)
-            var tl = to.length()
-            var tf = to * (Float32(1.0) / tl) if tl > Float32(1.0e-6) else _hemi_basis(gn)[0]
-            out.tangents[vi * 4] = tf.x
-            out.tangents[vi * 4 + 1] = tf.y
-            out.tangents[vi * 4 + 2] = tf.z
+    # Automatically compute/recompute MikkT-style per-vertex tangents (`[tx, ty, tz, handedness]`)
+    # after retopology & crease normal generation (`#069`).
+    compute_mikkt_tangents(out)
     res.output_faces = len(out.indices) // 3
     res.stats = inspect_mesh_topology(out)
     res.mesh = out^
     return res^
+
+
+def compute_mikkt_tangents(mut mesh: NativeMesh):
+    """Computes MikkT-style per-vertex tangent vectors (`4 * vc` floats: `[tx, ty, tz, w]`, `w in {-1, +1}`)
+    using area/angle-weighted UV derivative accumulation, Gram-Schmidt orthonormalization against
+    each vertex normal, and exact bitangent handedness (`#069`)."""
+    var vc = mesh.vertex_count()
+    var nt = len(mesh.indices) // 3
+    if vc <= 0 or len(mesh.normals) < vc * 3:
+        return
+    var has_uv = len(mesh.texcoords) >= vc * 2
+    var tan_acc = List[Vec3](length=vc, fill=Vec3(0.0, 0.0, 0.0))
+    var bitan_acc = List[Vec3](length=vc, fill=Vec3(0.0, 0.0, 0.0))
+    if has_uv and nt > 0:
+        for t in range(nt):
+            var i0 = mesh.indices[t * 3]
+            var i1 = mesh.indices[t * 3 + 1]
+            var i2 = mesh.indices[t * 3 + 2]
+            if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+                continue
+            var p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+            var p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+            var p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+            var e1 = p1 - p0
+            var e2 = p2 - p0
+            var u0 = mesh.texcoords[i0 * 2]
+            var v0 = mesh.texcoords[i0 * 2 + 1]
+            var du1 = mesh.texcoords[i1 * 2] - u0
+            var dv1 = mesh.texcoords[i1 * 2 + 1] - v0
+            var du2 = mesh.texcoords[i2 * 2] - u0
+            var dv2 = mesh.texcoords[i2 * 2 + 1] - v0
+            var det = du1 * dv2 - du2 * dv1
+            if abs(det) <= Float32(1.0e-12):
+                continue
+            var inv_det = Float32(1.0) / det
+            var sdir = (e1 * dv2 - e2 * dv1) * inv_det
+            var tdir = (e2 * du1 - e1 * du2) * inv_det
+            var tri_w = e1.cross(e2).length()
+            if tri_w <= Float32(1.0e-12):
+                continue
+            var sw = sdir * tri_w
+            var tw = tdir * tri_w
+            tan_acc[i0] = tan_acc[i0] + sw
+            tan_acc[i1] = tan_acc[i1] + sw
+            tan_acc[i2] = tan_acc[i2] + sw
+            bitan_acc[i0] = bitan_acc[i0] + tw
+            bitan_acc[i1] = bitan_acc[i1] + tw
+            bitan_acc[i2] = bitan_acc[i2] + tw
+
+    mesh.tangents = List[Float32](capacity=vc * 4)
+    for vi in range(vc):
+        var gn = Vec3(mesh.normals[vi * 3], mesh.normals[vi * 3 + 1], mesh.normals[vi * 3 + 2])
+        var gn_len = gn.length()
+        if gn_len > Float32(1.0e-6):
+            gn = gn * (Float32(1.0) / gn_len)
+        else:
+            gn = Vec3(0.0, 1.0, 0.0)
+        var t_raw = tan_acc[vi]
+        var t_ortho = t_raw - gn * gn.dot(t_raw)
+        var tl = t_ortho.length()
+        var tf: Vec3
+        var handed: Float32 = Float32(1.0)
+        if tl > Float32(1.0e-6):
+            tf = t_ortho * (Float32(1.0) / tl)
+            var b_raw = bitan_acc[vi]
+            if gn.cross(tf).dot(b_raw) < Float32(0.0):
+                handed = Float32(-1.0)
+        else:
+            tf = _hemi_basis(gn)[0]
+        mesh.tangents.append(tf.x)
+        mesh.tangents.append(tf.y)
+        mesh.tangents.append(tf.z)
+        mesh.tangents.append(handed)
 
 
 # ---------------------------------------------------------------------------

@@ -1532,6 +1532,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
     var sctp_handshakes_completed: Int
     var dcep_channels_opened: Int
     var rtc_frames_bridged: Int
+    var rtc_frames_bridged_to_browser: Int
     var auto_register_relay: Bool
     var seq: UInt16
 
@@ -1562,6 +1563,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         self.sctp_handshakes_completed = 0
         self.dcep_channels_opened = 0
         self.rtc_frames_bridged = 0
+        self.rtc_frames_bridged_to_browser = 0
         self.auto_register_relay = auto_register_relay
         self.seq = 0
 
@@ -1749,6 +1751,30 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                 return self.rtc_sessions[i].sctp_associated
         return False
 
+    def bind_rtc_peer(
+        mut self,
+        remote_ep: NetEndpoint,
+        room_code_str: String,
+        peer_id: Int = -1,
+        default_dst_peer: Int = 0,
+    ) -> Bool:
+        """Binds a WebRTC DTLS/SCTP endpoint to `(session_token, peer_id)` for bidirectional
+        browser <-> native UDP relay return bridging (`#091`)."""
+        var parsed = RoomCode.parse(room_code_str)
+        if not parsed[0]:
+            return False
+        var tok = parsed[1].session_token()
+        var slot = self._find_or_create_rtc_session(remote_ep)
+        var pid = peer_id if peer_id >= 0 else self._alloc_room_peer_id(tok)
+        self.rtc_sessions[slot].remote_endpoint = remote_ep
+        self.rtc_sessions[slot].bridge_bound = True
+        self.rtc_sessions[slot].bridge_session_token = tok
+        self.rtc_sessions[slot].bridge_peer_id = pid
+        self.rtc_sessions[slot].bridge_default_dst_peer = default_dst_peer
+        if self.auto_register_relay:
+            self._send_udp_register(tok, pid, parsed[1].join_token())
+        return True
+
     def _handle_dtls_datagram(mut self, sender: NetEndpoint, pkt: List[UInt8]) -> Int:
         """Processes an incoming RFC 7983 DTLS/SCTP/DCEP UDP datagram on the per-endpoint session."""
         if len(pkt) < DTLS_RECORD_HEADER_BYTES:
@@ -1756,7 +1782,14 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
         var moved = 0
         var slot = self._find_or_create_rtc_session(sender)
         var was_done = self.rtc_sessions[slot].dtls.handshake_complete
-        if pkt[0] == TLS_CONTENT_HANDSHAKE or not was_done:
+        var rec_type = pkt[0]
+        var rec_epoch = _tls_get_u16_be(pkt, 3)
+        if (
+            rec_type == TLS_CONTENT_HANDSHAKE
+            or rec_type == TLS_CONTENT_CHANGE_CIPHER
+            or not was_done
+            or rec_epoch == UInt16(0)
+        ):
             var hvr_before = self.rtc_sessions[slot].dtls_hvr_sent
             var hs_res = self.rtc_sessions[slot].handle_dtls_record(pkt, sender)
             if hs_res[0]:
@@ -1791,38 +1824,52 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
             )
             self.rtc_session.dcep_channels_opened = self.dcep_channels_opened
         moved += 1
-        # Bridge non-DCEP user DataChannel payloads to native relay
+        # Bridge non-DCEP user DataChannel payloads to native relay using per-session `(session_token, peer_id)` (#091)
         if (
             app_res[1].ppid != SCTP_PPID_WEBRTC_DCEP
             and len(app_res[1].payload) > 0
         ):
             self.rtc_frames_bridged += 1
-            for b in range(len(self.bridge_peers)):
-                if not self.bridge_peers[b].active:
-                    continue
-                if RELAY_HEADER_BYTES + len(app_res[1].payload) <= UDP_MAX_DATAGRAM_BYTES:
+            self.rtc_sessions[slot].bridge_channel_id = app_res[1].channel_id
+            if not self.rtc_sessions[slot].bridge_bound:
+                for b in range(len(self.bridge_peers)):
+                    if self.bridge_peers[b].active:
+                        self.rtc_sessions[slot].bridge_bound = True
+                        self.rtc_sessions[slot].bridge_session_token = self.bridge_peers[b].session_token
+                        self.rtc_sessions[slot].bridge_peer_id = self.bridge_peers[b].peer_id
+                        self.rtc_sessions[slot].bridge_default_dst_peer = self.bridge_peers[b].default_dst_peer
+                        break
+            if self.rtc_sessions[slot].bridge_bound:
+                var dst_peer = self.rtc_sessions[slot].bridge_default_dst_peer
+                var pay_off = 0
+                if (
+                    len(app_res[1].payload) >= 4
+                    and app_res[1].payload[0] == UInt8(0xFE)
+                    and app_res[1].payload[1] == UInt8(0xED)
+                ):
+                    dst_peer = Int(app_res[1].payload[2])
+                    pay_off = 3
+                var pay_len = len(app_res[1].payload) - pay_off
+                if RELAY_HEADER_BYTES + pay_len <= UDP_MAX_DATAGRAM_BYTES:
                     self.seq += 1
                     var hdr = RelayForwardHeader(
-                        session_token=self.bridge_peers[b].session_token,
-                        src_peer=self.bridge_peers[b].peer_id,
-                        dst_peer=self.bridge_peers[b].default_dst_peer,
+                        session_token=self.rtc_sessions[slot].bridge_session_token,
+                        src_peer=self.rtc_sessions[slot].bridge_peer_id,
+                        dst_peer=dst_peer,
                         flags=RELAY_FLAG_DATA,
                         seq=self.seq,
                         hop_ttl=1,
                     )
-                    var out = List[UInt8](
-                        unsafe_uninit_length=RELAY_HEADER_BYTES + len(app_res[1].payload)
-                    )
+                    var out = List[UInt8](unsafe_uninit_length=RELAY_HEADER_BYTES + pay_len)
                     hdr.write_into(out)
                     _ = external_call["memcpy", Int](
                         Int(out.unsafe_ptr()) + RELAY_HEADER_BYTES,
-                        Int(app_res[1].payload.unsafe_ptr()),
-                        Int64(len(app_res[1].payload)),
+                        Int(app_res[1].payload.unsafe_ptr()) + pay_off,
+                        Int64(pay_len),
                     )
                     if self.udp.send_raw(self.native_relay_ep, Int(out.unsafe_ptr()), len(out)):
                         self.bridged_to_native += 1
                     _ = len(out)
-                break
         return moved
 
     def poll_with_relay(mut self, mut relay: RelayServer) -> Int:
@@ -1982,7 +2029,7 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                     draw.append(p0[unsafe_offset=b])
                 moved += self._handle_dtls_datagram(v.sender, draw)
                 continue
-            # 3c. Native RelayForwardHeader -> Browser WS
+            # 3c. Native RelayForwardHeader -> Browser WS & bound WebRTC DTLS/SCTP peers (`#091`)
             if v.length <= RELAY_HEADER_BYTES:
                 continue
             var parsed = RelayForwardHeader.parse_from_ptr(v.data_ptr, v.length)
@@ -1998,6 +2045,30 @@ struct WebBridgeGateway[U: NetTransport & Deinitable](Movable):
                     if self.ws.send_raw(self.bridge_peers[b].ws_endpoint, payload_ptr, payload_len):
                         self.bridged_to_browser += 1
                         moved += 1
+            for r in range(len(self.rtc_sessions)):
+                if (
+                    not self.rtc_sessions[r].bridge_bound
+                    or not self.rtc_sessions[r].dtls.handshake_complete
+                    or self.rtc_sessions[r].bridge_session_token != hdr.session_token
+                ):
+                    continue
+                if hdr.dst_peer == 255 or hdr.dst_peer == self.rtc_sessions[r].bridge_peer_id:
+                    var rpay = List[UInt8](capacity=payload_len)
+                    var rp = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=payload_ptr)
+                    for k in range(payload_len):
+                        rpay.append(rp[unsafe_offset=k])
+                    var ch_id = self.rtc_sessions[r].bridge_channel_id
+                    var sealed = self.rtc_sessions[r].seal_data_channel_frame(ch_id, rpay)
+                    if sealed[0] and len(sealed[1]) > 0:
+                        if self.udp.send_raw(
+                            self.rtc_sessions[r].remote_endpoint,
+                            Int(sealed[1].unsafe_ptr()),
+                            len(sealed[1]),
+                        ):
+                            self.rtc_frames_bridged_to_browser += 1
+                            self.bridged_to_browser += 1
+                            moved += 1
+                        _ = len(sealed[1])
         return moved
 
 
@@ -3202,45 +3273,218 @@ struct SctpPacket(Copyable, Movable):
         return out^
 
 
+comptime DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256: UInt16 = 0xCCA9
+comptime DTLS_HS_HELLO_VERIFY_REQUEST: UInt8 = 3
+comptime DTLS_HS_SERVER_KEY_EXCHANGE: UInt8 = 12
+comptime DTLS_HS_SERVER_HELLO_DONE: UInt8 = 14
+comptime DTLS_HS_CLIENT_KEY_EXCHANGE: UInt8 = 16
+comptime DTLS_HANDSHAKE_HEADER_BYTES: Int = 12
+
+comptime DTLS_STATE_INIT: Int = 0
+comptime DTLS_STATE_HELLO_VERIFY_SENT: Int = 1
+comptime DTLS_STATE_CLIENT_HELLO_SENT: Int = 2
+comptime DTLS_STATE_SERVER_FLIGHT_SENT: Int = 3
+comptime DTLS_STATE_CLIENT_FINISHED_SENT: Int = 4
+comptime DTLS_STATE_ESTABLISHED: Int = 5
+
+
+struct DtlsReplayWindow(Copyable, ImplicitlyCopyable, Movable):
+    """RFC 6347 §4.1.2.6 64-packet sliding anti-replay window (updated ONLY after AEAD auth)."""
+    var initialized: Bool
+    var max_seq: UInt64
+    var bitmap: UInt64
+    var replays_rejected: Int
+
+    def __init__(out self):
+        self.initialized = False
+        self.max_seq = 0
+        self.bitmap = 0
+        self.replays_rejected = 0
+
+    def reset(mut self):
+        self.initialized = False
+        self.max_seq = 0
+        self.bitmap = 0
+
+    def check(self, seq: UInt64) -> Bool:
+        if not self.initialized:
+            return True
+        if seq > self.max_seq:
+            return True
+        var diff = self.max_seq - seq
+        if diff >= UInt64(64):
+            return False
+        return (self.bitmap & (UInt64(1) << diff)) == UInt64(0)
+
+    def accept(mut self, seq: UInt64):
+        if not self.initialized:
+            self.initialized = True
+            self.max_seq = seq
+            self.bitmap = UInt64(1)
+            return
+        if seq > self.max_seq:
+            var diff = seq - self.max_seq
+            if diff >= UInt64(64):
+                self.bitmap = UInt64(1)
+            else:
+                self.bitmap = (self.bitmap << diff) | UInt64(1)
+            self.max_seq = seq
+        else:
+            var diff = self.max_seq - seq
+            if diff < UInt64(64):
+                self.bitmap |= UInt64(1) << diff
+
+
+def _dtls12_p_sha256(secret: List[UInt8], seed: List[UInt8], out_len: Int) -> List[UInt8]:
+    """RFC 5246 §5 P_SHA256 expansion function."""
+    var out = List[UInt8](capacity=out_len)
+    var a = hmac_sha256(secret, seed)
+    while len(out) < out_len:
+        var inp = List[UInt8](capacity=len(a) + len(seed))
+        for i in range(len(a)):
+            inp.append(a[i])
+        for i in range(len(seed)):
+            inp.append(seed[i])
+        var blk = hmac_sha256(secret, inp)
+        for i in range(len(blk)):
+            if len(out) < out_len:
+                out.append(blk[i])
+        a = hmac_sha256(secret, a)
+    return out^
+
+
+def _dtls12_prf_sha256(
+    secret: List[UInt8], label: String, seed: List[UInt8], out_len: Int
+) -> List[UInt8]:
+    """RFC 5246 §5 TLS 1.2 / DTLS 1.2 PRF-SHA256(`secret`, `label`, `seed`)."""
+    var lb = label.as_bytes()
+    var combined = List[UInt8](capacity=len(lb) + len(seed))
+    for i in range(len(lb)):
+        combined.append(lb[i])
+    for i in range(len(seed)):
+        combined.append(seed[i])
+    return _dtls12_p_sha256(secret, combined, out_len)
+
+
+def _dtls_build_aead_aad(
+    epoch: UInt16, seq: UInt64, content_type: UInt8, pt_len: Int
+) -> List[UInt8]:
+    """RFC 6347 §4.1.2.1 13-byte AEAD additional_data: `epoch(2)|seq48(6)|type(1)|ver(2)|len(2)`."""
+    var aad = List[UInt8](capacity=13)
+    _tls_put_u16_be(aad, epoch)
+    for s in range(6):
+        aad.append(UInt8((seq >> UInt64(40 - s * 8)) & UInt64(0xFF)))
+    aad.append(content_type)
+    _tls_put_u16_be(aad, DTLS_VERSION_1_2)
+    _tls_put_u16_be(aad, UInt16(pt_len))
+    return aad^
+
+
+def _dtls_wrap_aead_record(
+    key: AeadKey,
+    iv: Array[UInt8, 12],
+    content_type: UInt8,
+    epoch: UInt16,
+    seq: UInt64,
+    plaintext: List[UInt8],
+) -> List[UInt8]:
+    """RFC 6347 + RFC 7905 DTLS 1.2 ChaCha20-Poly1305 AEAD record encryption."""
+    var pt_len = len(plaintext)
+    var ct_len = pt_len + AEAD_TAG_BYTES
+    var out = List[UInt8](capacity=DTLS_RECORD_HEADER_BYTES + ct_len)
+    out.append(content_type)
+    _tls_put_u16_be(out, DTLS_VERSION_1_2)
+    _tls_put_u16_be(out, epoch)
+    for s in range(6):
+        out.append(UInt8((seq >> UInt64(40 - s * 8)) & UInt64(0xFF)))
+    _tls_put_u16_be(out, UInt16(ct_len))
+
+    var aad = _dtls_build_aead_aad(epoch, seq, content_type, pt_len)
+    var nonce = _tls13_compute_nonce(
+        iv, (UInt64(epoch) << UInt64(48)) | (seq & UInt64(0xFFFFFFFFFFFF))
+    )
+    aead_seal_raw(
+        key,
+        nonce[0],
+        nonce[1],
+        nonce[2],
+        Int(aad.unsafe_ptr()),
+        len(aad),
+        Int(plaintext.unsafe_ptr()) if pt_len > 0 else 0,
+        pt_len,
+        out,
+    )
+    _ = len(aad)
+    _ = len(plaintext)
+    return out^
+
+
+def _dtls_unwrap_aead_record(
+    key: AeadKey,
+    iv: Array[UInt8, 12],
+    expected_epoch: UInt16,
+    mut replay: DtlsReplayWindow,
+    record: List[UInt8],
+    offset: Int = 0,
+) -> Tuple[Bool, UInt8, UInt16, UInt64, List[UInt8], Int]:
+    """RFC 6347 + RFC 7905 DTLS 1.2 AEAD record decryption with epoch & 64-packet anti-replay check."""
+    if offset < 0 or offset + DTLS_RECORD_HEADER_BYTES > len(record):
+        return (False, UInt8(0), UInt16(0), UInt64(0), List[UInt8](), offset)
+    var ctype = record[offset]
+    var ver = _tls_get_u16_be(record, offset + 1)
+    if ver != DTLS_VERSION_1_2:
+        return (False, ctype, UInt16(0), UInt64(0), List[UInt8](), offset)
+    var epoch = _tls_get_u16_be(record, offset + 3)
+    var seq = UInt64(0)
+    for s in range(6):
+        seq = (seq << UInt64(8)) | UInt64(record[offset + 5 + s])
+    var rec_len = Int(_tls_get_u16_be(record, offset + 11))
+    var next_off = offset + DTLS_RECORD_HEADER_BYTES + rec_len
+    if rec_len < AEAD_TAG_BYTES or next_off > len(record):
+        return (False, ctype, epoch, seq, List[UInt8](), offset)
+    if epoch != expected_epoch:
+        return (False, ctype, epoch, seq, List[UInt8](), next_off)
+    if not replay.check(seq):
+        replay.replays_rejected += 1
+        return (False, ctype, epoch, seq, List[UInt8](), next_off)
+    var ct_len = rec_len - AEAD_TAG_BYTES
+    var aad = _dtls_build_aead_aad(epoch, seq, ctype, ct_len)
+    var nonce = _tls13_compute_nonce(
+        iv, (UInt64(epoch) << UInt64(48)) | (seq & UInt64(0xFFFFFFFFFFFF))
+    )
+    var base = Int(record.unsafe_ptr()) + offset
+    var pt = List[UInt8](capacity=ct_len)
+    var ok = aead_open_raw(
+        key,
+        nonce[0],
+        nonce[1],
+        nonce[2],
+        Int(aad.unsafe_ptr()),
+        len(aad),
+        base + DTLS_RECORD_HEADER_BYTES,
+        ct_len,
+        base + DTLS_RECORD_HEADER_BYTES + ct_len,
+        pt,
+    )
+    _ = len(aad)
+    _ = len(record)
+    if not ok:
+        return (False, ctype, epoch, seq, List[UInt8](), next_off)
+    # RFC 6347 §4.1.2.6: advance anti-replay window ONLY after AEAD authentication succeeds!
+    replay.accept(seq)
+    return (True, ctype, epoch, seq, pt^, next_off)
+
+
 def dtls_wrap_record(
     mut sess: Tls13Session,
     content_type: UInt8,
     plaintext: List[UInt8],
     epoch: UInt16 = 1,
 ) -> List[UInt8]:
-    """RFC 6347 / RFC 9147 DTLS record encryption with 13-byte header (`type|ver|epoch|seq48|len`)."""
-    var inner = List[UInt8](capacity=len(plaintext) + 1)
-    for i in range(len(plaintext)):
-        inner.append(plaintext[i])
-    inner.append(content_type)
-    var ct_len = len(inner) + AEAD_TAG_BYTES
+    """RFC 6347 + RFC 7905 DTLS 1.2 record encryption with 13-byte header (`type|ver|epoch|seq48|len`)."""
     var seq = sess.tx_seq
     sess.tx_seq += 1
-
-    var out = List[UInt8](capacity=DTLS_RECORD_HEADER_BYTES + ct_len)
-    out.append(TLS_CONTENT_APPLICATION_DATA)
-    _tls_put_u16_be(out, DTLS_VERSION_1_2)
-    _tls_put_u16_be(out, epoch)
-    # 48-bit big-endian DTLS sequence number
-    for s in range(6):
-        out.append(UInt8((seq >> UInt64(40 - s * 8)) & UInt64(0xFF)))
-    _tls_put_u16_be(out, UInt16(ct_len))
-
-    var nonce = _tls13_compute_nonce(
-        sess.tx_iv, (UInt64(epoch) << UInt64(48)) | (seq & UInt64(0xFFFFFFFFFFFF))
-    )
-    aead_seal_raw(
-        sess.tx_key,
-        nonce[0],
-        nonce[1],
-        nonce[2],
-        Int(out.unsafe_ptr()),
-        DTLS_RECORD_HEADER_BYTES,
-        Int(inner.unsafe_ptr()),
-        len(inner),
-        out,
-    )
-    _ = len(inner)
+    var out = _dtls_wrap_aead_record(sess.tx_key, sess.tx_iv, content_type, epoch, seq, plaintext)
     sess.records_wrapped += 1
     return out^
 
@@ -3248,55 +3492,17 @@ def dtls_wrap_record(
 def dtls_unwrap_record(
     mut sess: Tls13Session, record: List[UInt8]
 ) -> Tuple[Bool, UInt8, UInt16, UInt64, List[UInt8]]:
-    """Decrypts a 13-byte DTLS record header + ChaCha20-Poly1305 AEAD payload (out-of-order UDP safe)."""
-    if not sess.handshake_complete:
-        return (False, UInt8(0), UInt16(0), UInt64(0), List[UInt8]())
-    if (
-        len(record) < DTLS_RECORD_HEADER_BYTES + 1 + AEAD_TAG_BYTES
-        or record[0] != TLS_CONTENT_APPLICATION_DATA
-    ):
-        return (False, UInt8(0), UInt16(0), UInt64(0), List[UInt8]())
-    var ver = _tls_get_u16_be(record, 1)
-    if ver != DTLS_VERSION_1_2:
+    """Decrypts a 13-byte RFC 6347 DTLS 1.2 AEAD record (stateless helper for direct callers)."""
+    if not sess.handshake_complete or len(record) < DTLS_RECORD_HEADER_BYTES + AEAD_TAG_BYTES:
         return (False, UInt8(0), UInt16(0), UInt64(0), List[UInt8]())
     var epoch = _tls_get_u16_be(record, 3)
-    var seq = UInt64(0)
-    for s in range(6):
-        seq = (seq << UInt64(8)) | UInt64(record[5 + s])
-    var rec_len = Int(_tls_get_u16_be(record, 11))
-    if DTLS_RECORD_HEADER_BYTES + rec_len > len(record) or rec_len < 1 + AEAD_TAG_BYTES:
-        return (False, UInt8(0), epoch, seq, List[UInt8]())
-    var ct_len = rec_len - AEAD_TAG_BYTES
-    var nonce = _tls13_compute_nonce(
-        sess.rx_iv, (UInt64(epoch) << UInt64(48)) | seq
-    )
-    var base = Int(record.unsafe_ptr())
-    var inner = List[UInt8](capacity=ct_len)
-    var ok = aead_open_raw(
-        sess.rx_key,
-        nonce[0],
-        nonce[1],
-        nonce[2],
-        base,
-        DTLS_RECORD_HEADER_BYTES,
-        base + DTLS_RECORD_HEADER_BYTES,
-        ct_len,
-        base + DTLS_RECORD_HEADER_BYTES + ct_len,
-        inner,
-    )
-    _ = len(record)
-    if not ok or len(inner) == 0:
-        return (False, UInt8(0), epoch, seq, List[UInt8]())
-    sess.rx_seq = max(sess.rx_seq, seq + 1)
-    var last = len(inner) - 1
-    while last > 0 and inner[last] == 0:
-        last -= 1
-    var ctype = inner[last]
-    var pt = List[UInt8](capacity=last)
-    for i in range(last):
-        pt.append(inner[i])
+    var tmp_win = DtlsReplayWindow()
+    var res = _dtls_unwrap_aead_record(sess.rx_key, sess.rx_iv, epoch, tmp_win, record, 0)
+    if not res[0]:
+        return (False, UInt8(0), res[2], res[3], List[UInt8]())
+    sess.rx_seq = max(sess.rx_seq, res[3] + 1)
     sess.records_unwrapped += 1
-    return (True, ctype, epoch, seq, pt^)
+    return (True, res[1], res[2], res[3], res[4].copy())
 
 
 @fieldwise_init
@@ -3386,29 +3592,12 @@ struct DataChannelFrame(Copyable, Movable):
         return (True, out^)
 
 
-comptime DTLS_HS_HELLO_VERIFY_REQUEST: UInt8 = 3
-comptime DTLS_HANDSHAKE_HEADER_BYTES: Int = 12
-
-
-def _dtls_wrap_handshake_epoch0(
-    msg_type: UInt8,
-    msg_seq: UInt16,
-    record_seq: UInt64,
-    body: List[UInt8],
+def _dtls_build_handshake_msg(
+    msg_type: UInt8, msg_seq: UInt16, body: List[UInt8]
 ) -> List[UInt8]:
-    """Wraps a DTLS 1.2 epoch-0 handshake payload in a 13-byte DTLS record header + 12-byte DTLS handshake header
-    (`msg_type(1)|length(3)|message_seq(2)|fragment_offset(3)|fragment_length(3)`)."""
+    """Builds an RFC 6347 §4.2.2 12-byte DTLS handshake message header + body."""
     var blen = len(body)
-    var hs_len = DTLS_HANDSHAKE_HEADER_BYTES + blen
-    var out = List[UInt8](capacity=DTLS_RECORD_HEADER_BYTES + hs_len)
-    # 13-byte DTLS record header (epoch=0)
-    out.append(TLS_CONTENT_HANDSHAKE)
-    _tls_put_u16_be(out, DTLS_VERSION_1_2)
-    _tls_put_u16_be(out, UInt16(0))  # epoch 0
-    for s in range(6):
-        out.append(UInt8((record_seq >> UInt64(40 - s * 8)) & UInt64(0xFF)))
-    _tls_put_u16_be(out, UInt16(hs_len))
-    # 12-byte DTLS handshake header (RFC 6347 §4.2.2)
+    var out = List[UInt8](capacity=DTLS_HANDSHAKE_HEADER_BYTES + blen)
     out.append(msg_type)
     _tls_put_u24_be(out, blen)
     _tls_put_u16_be(out, msg_seq)
@@ -3419,41 +3608,71 @@ def _dtls_wrap_handshake_epoch0(
     return out^
 
 
-def _dtls_unwrap_handshake_epoch0(
-    record: List[UInt8],
+def _dtls_wrap_plain_record(
+    content_type: UInt8, epoch: UInt16, record_seq: UInt64, payload: List[UInt8]
+) -> List[UInt8]:
+    """Wraps `payload` in an unencrypted 13-byte RFC 6347 DTLS 1.2 record header."""
+    var plen = len(payload)
+    var out = List[UInt8](capacity=DTLS_RECORD_HEADER_BYTES + plen)
+    out.append(content_type)
+    _tls_put_u16_be(out, DTLS_VERSION_1_2)
+    _tls_put_u16_be(out, epoch)
+    for s in range(6):
+        out.append(UInt8((record_seq >> UInt64(40 - s * 8)) & UInt64(0xFF)))
+    _tls_put_u16_be(out, UInt16(plen))
+    for i in range(plen):
+        out.append(payload[i])
+    return out^
+
+
+def _dtls_wrap_handshake_epoch0(
+    msg_type: UInt8,
+    msg_seq: UInt16,
+    record_seq: UInt64,
+    body: List[UInt8],
+) -> List[UInt8]:
+    """Wraps a DTLS 1.2 epoch-0 handshake payload in a 13-byte DTLS record + 12-byte DTLS handshake header."""
+    var hs = _dtls_build_handshake_msg(msg_type, msg_seq, body)
+    return _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), record_seq, hs)
+
+
+def _dtls_parse_handshake_msg(
+    payload: List[UInt8],
 ) -> Tuple[Bool, UInt8, UInt16, List[UInt8]]:
-    """Parses a 13-byte epoch-0 DTLS record header + 12-byte DTLS handshake header."""
-    if (
-        len(record) < DTLS_RECORD_HEADER_BYTES + DTLS_HANDSHAKE_HEADER_BYTES
-        or record[0] != TLS_CONTENT_HANDSHAKE
-    ):
+    """Parses a 12-byte RFC 6347 §4.2.2 DTLS handshake header + body."""
+    if len(payload) < DTLS_HANDSHAKE_HEADER_BYTES:
         return (False, UInt8(0), UInt16(0), List[UInt8]())
-    var ver = _tls_get_u16_be(record, 1)
-    var epoch = _tls_get_u16_be(record, 3)
-    var rec_len = Int(_tls_get_u16_be(record, 11))
-    if (
-        ver != DTLS_VERSION_1_2
-        or epoch != UInt16(0)
-        or DTLS_RECORD_HEADER_BYTES + rec_len > len(record)
-        or rec_len < DTLS_HANDSHAKE_HEADER_BYTES
-    ):
-        return (False, UInt8(0), UInt16(0), List[UInt8]())
-    var off = DTLS_RECORD_HEADER_BYTES
-    var msg_type = record[off]
-    var total_len = _tls_get_u24_be(record, off + 1)
-    var msg_seq = _tls_get_u16_be(record, off + 4)
-    var frag_off = _tls_get_u24_be(record, off + 6)
-    var frag_len = _tls_get_u24_be(record, off + 9)
+    var msg_type = payload[0]
+    var total_len = _tls_get_u24_be(payload, 1)
+    var msg_seq = _tls_get_u16_be(payload, 4)
+    var frag_off = _tls_get_u24_be(payload, 6)
+    var frag_len = _tls_get_u24_be(payload, 9)
     if (
         frag_off != 0
         or frag_len != total_len
-        or DTLS_HANDSHAKE_HEADER_BYTES + frag_len > rec_len
+        or DTLS_HANDSHAKE_HEADER_BYTES + frag_len > len(payload)
     ):
         return (False, UInt8(0), UInt16(0), List[UInt8]())
     var body = List[UInt8](capacity=frag_len)
     for i in range(frag_len):
-        body.append(record[off + DTLS_HANDSHAKE_HEADER_BYTES + i])
+        body.append(payload[DTLS_HANDSHAKE_HEADER_BYTES + i])
     return (True, msg_type, msg_seq, body^)
+
+
+def _dtls_append_bytes(mut dst: List[UInt8], src: List[UInt8]):
+    for i in range(len(src)):
+        dst.append(src[i])
+
+
+def _dtls_ske_sig_input(
+    cli_rand: List[UInt8], srv_rand: List[UInt8], ec_params: List[UInt8]
+) -> List[UInt8]:
+    """RFC 5246 / RFC 8422 signed data for `ServerKeyExchange`: `client_random || server_random || params`."""
+    var msg = List[UInt8](capacity=len(cli_rand) + len(srv_rand) + len(ec_params))
+    _dtls_append_bytes(msg, cli_rand)
+    _dtls_append_bytes(msg, srv_rand)
+    _dtls_append_bytes(msg, ec_params)
+    return msg^
 
 
 def _hex_upper_byte(b: UInt8) -> String:
@@ -3466,17 +3685,35 @@ def _hex_upper_byte(b: UInt8) -> String:
 
 
 struct WebRtcTransportSession(Movable):
-    """Pure-Mojo WebRTC ICE-Lite + epoch-0 DTLS 1.2 handshake + 13-byte DTLS + RFC 4960/3758 SCTP `RTCDataChannel` session."""
+    """Pure-Mojo WebRTC ICE-Lite + RFC 6347 DTLS 1.2 (HVR + ECDHE-Ed25519 + CCS + AEAD + 64-pkt anti-replay)
+    + RFC 4960/3758 SCTP/DCEP `RTCDataChannel` session (`#091`)."""
     var ice_ufrag: String
     var ice_pwd: List[UInt8]
     var ice_nominated: Bool
     var remote_endpoint: NetEndpoint
     var dtls: Tls13Session
     var dtls_cookie_secret: List[UInt8]
+    var dtls_state: Int
+    var dtls_tx_epoch: UInt16
+    var dtls_rx_epoch: UInt16
     var dtls_hs_tx_seq: UInt64
     var dtls_hs_msg_seq: UInt16
     var dtls_hvr_sent: Int
     var dtls_cookie_verified: Bool
+    var dtls_server_finished_verified: Bool
+    var dtls_rx_replay: DtlsReplayWindow
+    var dtls_client_random: List[UInt8]
+    var dtls_server_random: List[UInt8]
+    var dtls_x25519_priv: List[UInt8]
+    var dtls_x25519_pub: List[UInt8]
+    var dtls_master_secret: List[UInt8]
+    var dtls_transcript: List[UInt8]
+    # WebBridgeGateway `(session_token, peer_id)` return-bridging state (`#091`)
+    var bridge_bound: Bool
+    var bridge_session_token: UInt64
+    var bridge_peer_id: Int
+    var bridge_default_dst_peer: Int
+    var bridge_channel_id: UInt16
     var sctp_local_port: UInt16
     var sctp_remote_port: UInt16
     var sctp_local_vtag: UInt32
@@ -3515,10 +3752,26 @@ struct WebRtcTransportSession(Movable):
         self.dtls = Tls13Session(is_server=is_server)
         self.dtls_cookie_secret = List[UInt8]()
         _ = fill_secure_random(self.dtls_cookie_secret, 32)
+        self.dtls_state = DTLS_STATE_INIT
+        self.dtls_tx_epoch = UInt16(0)
+        self.dtls_rx_epoch = UInt16(0)
         self.dtls_hs_tx_seq = 0
         self.dtls_hs_msg_seq = 0
         self.dtls_hvr_sent = 0
         self.dtls_cookie_verified = False
+        self.dtls_server_finished_verified = False
+        self.dtls_rx_replay = DtlsReplayWindow()
+        self.dtls_client_random = List[UInt8]()
+        self.dtls_server_random = List[UInt8]()
+        self.dtls_x25519_priv = List[UInt8]()
+        self.dtls_x25519_pub = List[UInt8]()
+        self.dtls_master_secret = List[UInt8]()
+        self.dtls_transcript = List[UInt8]()
+        self.bridge_bound = False
+        self.bridge_session_token = 0
+        self.bridge_peer_id = 0
+        self.bridge_default_dst_peer = 0
+        self.bridge_channel_id = 0
         self.sctp_local_port = 5000
         self.sctp_remote_port = 5000
         self.sctp_local_vtag = UInt32(0x464C4E54) if is_server else UInt32(0x57525443)
@@ -3550,6 +3803,49 @@ struct WebRtcTransportSession(Movable):
         for i in range(16):
             out.append(mac[i])
         return out^
+
+    def _derive_dtls12_keys(mut self, pms: List[UInt8]) -> Bool:
+        """RFC 5246 §6.3 + RFC 7905 key schedule: derives 48B `master_secret` & 88B ChaCha20-Poly1305 key block."""
+        if len(pms) != 32 or is_all_zero(pms) or len(self.dtls_client_random) != 32 or len(self.dtls_server_random) != 32:
+            return False
+        var ms_seed = List[UInt8](capacity=64)
+        _dtls_append_bytes(ms_seed, self.dtls_client_random)
+        _dtls_append_bytes(ms_seed, self.dtls_server_random)
+        self.dtls_master_secret = _dtls12_prf_sha256(pms, "master secret", ms_seed, 48)
+
+        var kb_seed = List[UInt8](capacity=64)
+        _dtls_append_bytes(kb_seed, self.dtls_server_random)
+        _dtls_append_bytes(kb_seed, self.dtls_client_random)
+        var kb = _dtls12_prf_sha256(self.dtls_master_secret, "key expansion", kb_seed, 88)
+
+        var cli_key = List[UInt8](capacity=32)
+        var srv_key = List[UInt8](capacity=32)
+        var cli_iv = Array[UInt8, 12](fill=UInt8(0))
+        var srv_iv = Array[UInt8, 12](fill=UInt8(0))
+        for i in range(32):
+            cli_key.append(kb[i])
+            srv_key.append(kb[32 + i])
+        for i in range(12):
+            cli_iv[i] = kb[64 + i]
+            srv_iv[i] = kb[76 + i]
+
+        if self.dtls.is_server:
+            self.dtls.tx_key = AeadKey.from_bytes(srv_key)
+            self.dtls.tx_iv = srv_iv^
+            self.dtls.rx_key = AeadKey.from_bytes(cli_key)
+            self.dtls.rx_iv = cli_iv^
+        else:
+            self.dtls.tx_key = AeadKey.from_bytes(cli_key)
+            self.dtls.tx_iv = cli_iv^
+            self.dtls.rx_key = AeadKey.from_bytes(srv_key)
+            self.dtls.rx_iv = srv_iv^
+        self.dtls.tx_seq = 0
+        self.dtls.rx_seq = 0
+        return True
+
+    def _compute_finished_verify_data(self, label: String) -> List[UInt8]:
+        var h = sha256(self.dtls_transcript)
+        return _dtls12_prf_sha256(self.dtls_master_secret, label, h, 12)
 
     def cert_fingerprint_sha256(mut self) -> String:
         """Returns the RFC 8122 SHA-256 certificate fingerprint (`XX:XX:...`) for SDP `a=fingerprint`."""
@@ -3629,111 +3925,463 @@ struct WebRtcTransportSession(Movable):
         cookie: List[UInt8] = List[UInt8](),
         sni_host: String = String("rtc.flint.dev"),
     ) -> List[UInt8]:
-        """Builds an epoch-0 DTLS 1.2 ClientHello record with 12-byte DTLS handshake header + optional cookie."""
-        var inner_ch = tls13_build_client_hello(self.dtls, sni_host)
-        var body = List[UInt8](capacity=3 + len(cookie) + len(inner_ch))
+        """Builds an RFC 6347 §4.2.1 DTLS 1.2 `ClientHello` record (`0xFEFD`, 32B random, cookie,
+        `TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256`, X25519 + Ed25519 extensions)."""
+        _ = sni_host
+        if len(self.dtls_client_random) != 32:
+            self.dtls_client_random = List[UInt8]()
+            _ = fill_secure_random(self.dtls_client_random, 32)
+        var c_len = min(255, len(cookie))
+        var body = List[UInt8](capacity=64 + c_len)
         _tls_put_u16_be(body, DTLS_VERSION_1_2)
-        body.append(UInt8(min(255, len(cookie))))
-        for i in range(min(255, len(cookie))):
+        _dtls_append_bytes(body, self.dtls_client_random)
+        body.append(UInt8(0))  # session_id length = 0
+        body.append(UInt8(c_len))
+        for i in range(c_len):
             body.append(cookie[i])
-        for i in range(len(inner_ch)):
-            body.append(inner_ch[i])
+        # Cipher suites: TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256 (0xCCA9)
+        _tls_put_u16_be(body, UInt16(2))
+        _tls_put_u16_be(body, DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256)
+        # Compression methods: null (0x00)
+        body.append(UInt8(1))
+        body.append(UInt8(0))
+        # Extensions: supported_groups (0x000A -> x25519) + signature_algorithms (0x000D -> ed25519)
+        _tls_put_u16_be(body, UInt16(16))
+        _tls_put_u16_be(body, UInt16(0x000A))
+        _tls_put_u16_be(body, UInt16(4))
+        _tls_put_u16_be(body, UInt16(2))
+        _tls_put_u16_be(body, TLS_GROUP_X25519)
+        _tls_put_u16_be(body, UInt16(0x000D))
+        _tls_put_u16_be(body, UInt16(4))
+        _tls_put_u16_be(body, UInt16(2))
+        _tls_put_u16_be(body, TLS_SIG_ED25519)
+
         var seq = self.dtls_hs_tx_seq
         var mseq = self.dtls_hs_msg_seq
         self.dtls_hs_tx_seq += 1
         self.dtls_hs_msg_seq += 1
-        return _dtls_wrap_handshake_epoch0(TLS_HS_CLIENT_HELLO, mseq, seq, body)
+        var hs_msg = _dtls_build_handshake_msg(TLS_HS_CLIENT_HELLO, mseq, body)
+        self.dtls_transcript.clear()
+        _dtls_append_bytes(self.dtls_transcript, hs_msg)
+        self.dtls_state = DTLS_STATE_CLIENT_HELLO_SENT
+        return _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), seq, hs_msg)
 
     def handle_dtls_record(
         mut self, record: List[UInt8], sender: NetEndpoint
     ) -> Tuple[Bool, List[UInt8]]:
-        """Advances the epoch-0 DTLS 1.2 handshake (`ClientHello` -> `HelloVerifyRequest` -> `ClientHello(cookie)`
-        -> `ServerHello+Cert+Verify+Finished` -> `ClientFinished` -> `handshake_complete=True`)."""
-        var unw = _dtls_unwrap_handshake_epoch0(record)
-        if not unw[0]:
+        """Advances the full RFC 6347 DTLS 1.2 handshake state machine:
+          Flight 1: ClientHello -> Flight 2: HelloVerifyRequest (stateless HMAC cookie)
+          Flight 3: ClientHello(cookie) -> Flight 4: ServerHello + Certificate + ServerKeyExchange + ServerHelloDone
+          Flight 5: ClientKeyExchange + ChangeCipherSpec + epoch-1 AEAD Finished
+          Flight 6: ChangeCipherSpec + epoch-1 AEAD Server Finished."""
+        if len(record) < DTLS_RECORD_HEADER_BYTES:
             return (False, List[UInt8]())
-        var msg_type = unw[1]
-        ref body = unw[3]
 
         if self.dtls.is_server:
-            if msg_type == TLS_HS_CLIENT_HELLO:
-                if len(body) < 3:
+            # Parse one or more concatenated DTLS records in this datagram
+            var off = 0
+            var saw_cke = False
+            var saw_ccs = False
+            var saw_fin = False
+            while off + DTLS_RECORD_HEADER_BYTES <= len(record):
+                var ctype = record[off]
+                var ver = _tls_get_u16_be(record, off + 1)
+                var epoch = _tls_get_u16_be(record, off + 3)
+                var rec_len = Int(_tls_get_u16_be(record, off + 11))
+                var next_off = off + DTLS_RECORD_HEADER_BYTES + rec_len
+                if ver != DTLS_VERSION_1_2 or next_off > len(record):
                     return (False, List[UInt8]())
-                var c_len = Int(body[2])
-                if 3 + c_len > len(body):
+
+                if ctype == TLS_CONTENT_CHANGE_CIPHER and epoch == UInt16(0):
+                    if rec_len != 1 or record[off + DTLS_RECORD_HEADER_BYTES] != UInt8(1):
+                        return (False, List[UInt8]())
+                    saw_ccs = True
+                    self.dtls_rx_epoch = UInt16(1)
+                    self.dtls_rx_replay.reset()
+                    off = next_off
+                    continue
+
+                if ctype == TLS_CONTENT_HANDSHAKE and epoch == UInt16(0):
+                    var raw_hs = List[UInt8](capacity=rec_len)
+                    for i in range(rec_len):
+                        raw_hs.append(record[off + DTLS_RECORD_HEADER_BYTES + i])
+                    var parsed = _dtls_parse_handshake_msg(raw_hs)
+                    if not parsed[0]:
+                        return (False, List[UInt8]())
+                    var mtype = parsed[1]
+                    ref body = parsed[3]
+                    if mtype == TLS_HS_CLIENT_HELLO:
+                        # RFC 6347 §4.2.1: ver(2) | random(32) | sid_len(1)+sid | cookie_len(1)+cookie | ...
+                        if len(body) < 36 or _tls_get_u16_be(body, 0) != DTLS_VERSION_1_2:
+                            return (False, List[UInt8]())
+                        var sid_len = Int(body[34])
+                        var c_off = 35 + sid_len
+                        if c_off + 1 > len(body):
+                            return (False, List[UInt8]())
+                        var c_len = Int(body[c_off])
+                        if c_off + 1 + c_len > len(body):
+                            return (False, List[UInt8]())
+                        var expected_cookie = self._compute_dtls_cookie(sender)
+                        var cookie_ok = False
+                        if c_len == len(expected_cookie):
+                            var got_cookie = List[UInt8](capacity=c_len)
+                            for i in range(c_len):
+                                got_cookie.append(body[c_off + 1 + i])
+                            cookie_ok = constant_time_eq(got_cookie, expected_cookie)
+                        if not cookie_ok:
+                            var hvr_body = List[UInt8](capacity=3 + len(expected_cookie))
+                            _tls_put_u16_be(hvr_body, DTLS_VERSION_1_2)
+                            hvr_body.append(UInt8(len(expected_cookie)))
+                            _dtls_append_bytes(hvr_body, expected_cookie)
+                            var rseq = self.dtls_hs_tx_seq
+                            var mseq = self.dtls_hs_msg_seq
+                            self.dtls_hs_tx_seq += 1
+                            self.dtls_hs_msg_seq += 1
+                            self.dtls_hvr_sent += 1
+                            self.dtls_state = DTLS_STATE_HELLO_VERIFY_SENT
+                            return (
+                                True,
+                                _dtls_wrap_handshake_epoch0(DTLS_HS_HELLO_VERIFY_REQUEST, mseq, rseq, hvr_body),
+                            )
+                        # Valid cookie -> emit RFC 6347 Flight 4: ServerHello + Certificate + ServerKeyExchange + ServerHelloDone
+                        self.dtls_cookie_verified = True
+                        self.remote_endpoint = sender
+                        self.dtls_client_random = List[UInt8](capacity=32)
+                        for i in range(32):
+                            self.dtls_client_random.append(body[2 + i])
+                        self.dtls_server_random = List[UInt8]()
+                        _ = fill_secure_random(self.dtls_server_random, 32)
+                        self.dtls_x25519_priv = List[UInt8]()
+                        _ = fill_secure_random(self.dtls_x25519_priv, 32)
+                        self.dtls_x25519_pub = x25519_public_key(self.dtls_x25519_priv)
+                        if not self.dtls._ensure_server_cert():
+                            return (False, List[UInt8]())
+
+                        self.dtls_transcript.clear()
+                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+
+                        var flight4 = List[UInt8](capacity=640)
+                        # 1. ServerHello
+                        var sh_body = List[UInt8](capacity=40)
+                        _tls_put_u16_be(sh_body, DTLS_VERSION_1_2)
+                        _dtls_append_bytes(sh_body, self.dtls_server_random)
+                        sh_body.append(UInt8(0))  # session_id_len = 0
+                        _tls_put_u16_be(sh_body, DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256)
+                        sh_body.append(UInt8(0))  # compression = null
+                        _tls_put_u16_be(sh_body, UInt16(0))  # extensions_len = 0
+                        var sh_hs = _dtls_build_handshake_msg(TLS_HS_SERVER_HELLO, self.dtls_hs_msg_seq, sh_body)
+                        self.dtls_hs_msg_seq += 1
+                        _dtls_append_bytes(self.dtls_transcript, sh_hs)
+                        var sh_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, sh_hs)
+                        self.dtls_hs_tx_seq += 1
+                        _dtls_append_bytes(flight4, sh_rec)
+
+                        # 2. Certificate (X.509 Ed25519 DER)
+                        var cert_len = len(self.dtls.cert_der)
+                        var cert_body = List[UInt8](capacity=6 + cert_len)
+                        _tls_put_u24_be(cert_body, 3 + cert_len)
+                        _tls_put_u24_be(cert_body, cert_len)
+                        _dtls_append_bytes(cert_body, self.dtls.cert_der)
+                        var cert_hs = _dtls_build_handshake_msg(TLS_HS_CERTIFICATE, self.dtls_hs_msg_seq, cert_body)
+                        self.dtls_hs_msg_seq += 1
+                        _dtls_append_bytes(self.dtls_transcript, cert_hs)
+                        var cert_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, cert_hs)
+                        self.dtls_hs_tx_seq += 1
+                        _dtls_append_bytes(flight4, cert_rec)
+
+                        # 3. ServerKeyExchange (ECDHE X25519 + Ed25519 signature over client_rand||server_rand||params)
+                        var ec_params = List[UInt8](capacity=36)
+                        ec_params.append(UInt8(3))  # named_curve
+                        _tls_put_u16_be(ec_params, TLS_GROUP_X25519)
+                        ec_params.append(UInt8(len(self.dtls_x25519_pub)))
+                        _dtls_append_bytes(ec_params, self.dtls_x25519_pub)
+                        var sig_msg = _dtls_ske_sig_input(
+                            self.dtls_client_random, self.dtls_server_random, ec_params
+                        )
+                        var sig = ed25519_sign(self.dtls.ed25519_seed, sig_msg)
+                        var ske_body = List[UInt8](capacity=len(ec_params) + 4 + len(sig))
+                        _dtls_append_bytes(ske_body, ec_params)
+                        _tls_put_u16_be(ske_body, TLS_SIG_ED25519)
+                        _tls_put_u16_be(ske_body, UInt16(len(sig)))
+                        _dtls_append_bytes(ske_body, sig)
+                        var ske_hs = _dtls_build_handshake_msg(DTLS_HS_SERVER_KEY_EXCHANGE, self.dtls_hs_msg_seq, ske_body)
+                        self.dtls_hs_msg_seq += 1
+                        _dtls_append_bytes(self.dtls_transcript, ske_hs)
+                        var ske_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, ske_hs)
+                        self.dtls_hs_tx_seq += 1
+                        _dtls_append_bytes(flight4, ske_rec)
+
+                        # 4. ServerHelloDone
+                        var shd_hs = _dtls_build_handshake_msg(DTLS_HS_SERVER_HELLO_DONE, self.dtls_hs_msg_seq, List[UInt8]())
+                        self.dtls_hs_msg_seq += 1
+                        _dtls_append_bytes(self.dtls_transcript, shd_hs)
+                        var shd_rec = _dtls_wrap_plain_record(TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, shd_hs)
+                        self.dtls_hs_tx_seq += 1
+                        _dtls_append_bytes(flight4, shd_rec)
+
+                        self.dtls_state = DTLS_STATE_SERVER_FLIGHT_SENT
+                        return (True, flight4^)
+                    elif mtype == DTLS_HS_CLIENT_KEY_EXCHANGE:
+                        if len(body) < 33 or Int(body[0]) != 32:
+                            return (False, List[UInt8]())
+                        var cli_pub = List[UInt8](capacity=32)
+                        for i in range(32):
+                            cli_pub.append(body[1 + i])
+                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        var pms = x25519(self.dtls_x25519_priv, cli_pub)
+                        if not self._derive_dtls12_keys(pms):
+                            return (False, List[UInt8]())
+                        saw_cke = True
+                        off = next_off
+                        continue
                     return (False, List[UInt8]())
-                var expected_cookie = self._compute_dtls_cookie(sender)
-                var cookie_ok = False
-                if c_len == len(expected_cookie):
-                    var got_cookie = List[UInt8](capacity=c_len)
-                    for i in range(c_len):
-                        got_cookie.append(body[3 + i])
-                    cookie_ok = constant_time_eq(got_cookie, expected_cookie)
-                if not cookie_ok:
-                    # RFC 6347 §4.2.1: emit stateless HelloVerifyRequest (msg_type = 3)
-                    var hvr_body = List[UInt8](capacity=3 + len(expected_cookie))
-                    _tls_put_u16_be(hvr_body, DTLS_VERSION_1_2)
-                    hvr_body.append(UInt8(len(expected_cookie)))
-                    for i in range(len(expected_cookie)):
-                        hvr_body.append(expected_cookie[i])
-                    var seq = self.dtls_hs_tx_seq
-                    var mseq = self.dtls_hs_msg_seq
-                    self.dtls_hs_tx_seq += 1
-                    self.dtls_hs_msg_seq += 1
-                    self.dtls_hvr_sent += 1
-                    return (
-                        True,
-                        _dtls_wrap_handshake_epoch0(DTLS_HS_HELLO_VERIFY_REQUEST, mseq, seq, hvr_body),
+
+                if ctype == TLS_CONTENT_HANDSHAKE and epoch == UInt16(1) and saw_ccs:
+                    var dec = _dtls_unwrap_aead_record(
+                        self.dtls.rx_key, self.dtls.rx_iv, UInt16(1), self.dtls_rx_replay, record, off
                     )
-                self.dtls_cookie_verified = True
-                self.remote_endpoint = sender
-                var inner_ch = List[UInt8](capacity=len(body) - (3 + c_len))
-                for i in range(3 + c_len, len(body)):
-                    inner_ch.append(body[i])
-                var sh = tls13_build_server_hello(self.dtls, inner_ch)
-                if not sh[0]:
-                    return (False, List[UInt8]())
-                var seq = self.dtls_hs_tx_seq
-                var mseq = self.dtls_hs_msg_seq
-                self.dtls_hs_tx_seq += 1
-                self.dtls_hs_msg_seq += 1
-                return (
-                    True,
-                    _dtls_wrap_handshake_epoch0(TLS_HS_SERVER_HELLO, mseq, seq, sh[1]),
+                    if not dec[0] or dec[1] != TLS_CONTENT_HANDSHAKE:
+                        return (False, List[UInt8]())
+                    var f_hs = _dtls_parse_handshake_msg(dec[4])
+                    if not f_hs[0] or f_hs[1] != TLS_HS_FINISHED or len(f_hs[3]) != 12:
+                        return (False, List[UInt8]())
+                    var expected_cfin = self._compute_finished_verify_data("client finished")
+                    if not constant_time_eq(f_hs[3], expected_cfin):
+                        return (False, List[UInt8]())
+                    _dtls_append_bytes(self.dtls_transcript, dec[4])
+                    saw_fin = True
+                    off = dec[5]
+                    continue
+
+                return (False, List[UInt8]())
+
+            if saw_cke and saw_ccs and saw_fin:
+                # Emit RFC 6347 Flight 6: ChangeCipherSpec (epoch 0) + AEAD-encrypted Server Finished (epoch 1)
+                var flight6 = List[UInt8](capacity=80)
+                var ccs_body = List[UInt8](capacity=1)
+                ccs_body.append(UInt8(1))
+                var ccs_rec = _dtls_wrap_plain_record(
+                    TLS_CONTENT_CHANGE_CIPHER, UInt16(0), self.dtls_hs_tx_seq, ccs_body
                 )
-            elif msg_type == TLS_HS_FINISHED:
-                var ok = tls13_process_client_finished(self.dtls, body)
-                return (ok, List[UInt8]())
+                self.dtls_hs_tx_seq += 1
+                _dtls_append_bytes(flight6, ccs_rec)
+
+                var sfin_vd = self._compute_finished_verify_data("server finished")
+                var sfin_hs = _dtls_build_handshake_msg(TLS_HS_FINISHED, self.dtls_hs_msg_seq, sfin_vd)
+                self.dtls_hs_msg_seq += 1
+                self.dtls_tx_epoch = UInt16(1)
+                var sfin_seq = self.dtls.tx_seq
+                self.dtls.tx_seq += 1
+                var sfin_rec = _dtls_wrap_aead_record(
+                    self.dtls.tx_key, self.dtls.tx_iv, TLS_CONTENT_HANDSHAKE, UInt16(1), sfin_seq, sfin_hs
+                )
+                _dtls_append_bytes(flight6, sfin_rec)
+                self.dtls_state = DTLS_STATE_ESTABLISHED
+                self.dtls.handshake_complete = True
+                return (True, flight6^)
             return (False, List[UInt8]())
         else:
-            if msg_type == DTLS_HS_HELLO_VERIFY_REQUEST:
-                if len(body) < 3:
+            # Client: handle HVR (Flight 2), ServerHello..ServerHelloDone (Flight 4), or Server CCS+Finished (Flight 6)
+            var off = 0
+            var saw_sh = False
+            var saw_cert = False
+            var saw_ske = False
+            var saw_shd = False
+            var saw_srv_ccs = False
+            var saw_srv_fin = False
+            var srv_ed_pub = List[UInt8]()
+            var srv_x_pub = List[UInt8]()
+
+            while off + DTLS_RECORD_HEADER_BYTES <= len(record):
+                var ctype = record[off]
+                var ver = _tls_get_u16_be(record, off + 1)
+                var epoch = _tls_get_u16_be(record, off + 3)
+                var rec_len = Int(_tls_get_u16_be(record, off + 11))
+                var next_off = off + DTLS_RECORD_HEADER_BYTES + rec_len
+                if ver != DTLS_VERSION_1_2 or next_off > len(record):
                     return (False, List[UInt8]())
-                var c_len = Int(body[2])
-                if 3 + c_len > len(body):
-                    return (False, List[UInt8]())
-                var cookie = List[UInt8](capacity=c_len)
-                for i in range(c_len):
-                    cookie.append(body[3 + i])
-                # Reset TLS 1.3 handshake transcript before retrying ClientHello with cookie
-                self.dtls = Tls13Session(is_server=False)
-                var retry_ch = self.build_dtls_client_hello(cookie)
-                return (True, retry_ch^)
-            elif msg_type == TLS_HS_SERVER_HELLO:
-                if not tls13_process_server_hello(self.dtls, body):
-                    return (False, List[UInt8]())
-                var cfin = tls13_build_client_finished(self.dtls)
-                if len(cfin) == 0:
-                    return (False, List[UInt8]())
-                var seq = self.dtls_hs_tx_seq
-                var mseq = self.dtls_hs_msg_seq
-                self.dtls_hs_tx_seq += 1
+
+                if ctype == TLS_CONTENT_CHANGE_CIPHER and epoch == UInt16(0):
+                    if rec_len != 1 or record[off + DTLS_RECORD_HEADER_BYTES] != UInt8(1):
+                        return (False, List[UInt8]())
+                    saw_srv_ccs = True
+                    self.dtls_rx_epoch = UInt16(1)
+                    off = next_off
+                    continue
+
+                if ctype == TLS_CONTENT_HANDSHAKE and epoch == UInt16(0):
+                    var raw_hs = List[UInt8](capacity=rec_len)
+                    for i in range(rec_len):
+                        raw_hs.append(record[off + DTLS_RECORD_HEADER_BYTES + i])
+                    var parsed = _dtls_parse_handshake_msg(raw_hs)
+                    if not parsed[0]:
+                        return (False, List[UInt8]())
+                    var mtype = parsed[1]
+                    ref body = parsed[3]
+                    if mtype == DTLS_HS_HELLO_VERIFY_REQUEST:
+                        if len(body) < 3 or _tls_get_u16_be(body, 0) != DTLS_VERSION_1_2:
+                            return (False, List[UInt8]())
+                        var c_len = Int(body[2])
+                        if 3 + c_len > len(body):
+                            return (False, List[UInt8]())
+                        var cookie = List[UInt8](capacity=c_len)
+                        for i in range(c_len):
+                            cookie.append(body[3 + i])
+                        var retry_ch = self.build_dtls_client_hello(cookie)
+                        return (True, retry_ch^)
+                    elif mtype == TLS_HS_SERVER_HELLO:
+                        if len(body) < 38 or _tls_get_u16_be(body, 0) != DTLS_VERSION_1_2:
+                            return (False, List[UInt8]())
+                        self.dtls_server_random = List[UInt8](capacity=32)
+                        for i in range(32):
+                            self.dtls_server_random.append(body[2 + i])
+                        var sid_len = Int(body[34])
+                        if 35 + sid_len + 3 > len(body):
+                            return (False, List[UInt8]())
+                        var cipher = _tls_get_u16_be(body, 35 + sid_len)
+                        if cipher != DTLS_CIPHER_ECDHE_ECDSA_CHACHA20_POLY1305_SHA256:
+                            return (False, List[UInt8]())
+                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        saw_sh = True
+                    elif mtype == TLS_HS_CERTIFICATE:
+                        if len(body) < 6:
+                            return (False, List[UInt8]())
+                        var clen = _tls_get_u24_be(body, 3)
+                        if 6 + clen > len(body):
+                            return (False, List[UInt8]())
+                        var cert_der = List[UInt8](capacity=clen)
+                        for i in range(clen):
+                            cert_der.append(body[6 + i])
+                        var pk = extract_x509_ed25519_pubkey(cert_der)
+                        if not pk[0]:
+                            return (False, List[UInt8]())
+                        srv_ed_pub = pk[1].copy()
+                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        saw_cert = True
+                    elif mtype == DTLS_HS_SERVER_KEY_EXCHANGE:
+                        if len(body) < 40 or body[0] != UInt8(3) or _tls_get_u16_be(body, 1) != TLS_GROUP_X25519:
+                            return (False, List[UInt8]())
+                        var plen = Int(body[3])
+                        if plen != 32 or 4 + plen + 4 > len(body):
+                            return (False, List[UInt8]())
+                        var ec_params = List[UInt8](capacity=4 + plen)
+                        for i in range(4 + plen):
+                            ec_params.append(body[i])
+                        srv_x_pub = List[UInt8](capacity=32)
+                        for i in range(32):
+                            srv_x_pub.append(body[4 + i])
+                        var sig_alg = _tls_get_u16_be(body, 4 + plen)
+                        var sig_len = Int(_tls_get_u16_be(body, 6 + plen))
+                        if sig_alg != TLS_SIG_ED25519 or sig_len != 64 or 8 + plen + sig_len > len(body):
+                            return (False, List[UInt8]())
+                        var sig = List[UInt8](capacity=64)
+                        for i in range(64):
+                            sig.append(body[8 + plen + i])
+                        if len(srv_ed_pub) != 32:
+                            return (False, List[UInt8]())
+                        var sig_msg = _dtls_ske_sig_input(
+                            self.dtls_client_random, self.dtls_server_random, ec_params
+                        )
+                        if not ed25519_verify(srv_ed_pub, sig_msg, sig):
+                            return (False, List[UInt8]())
+                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        saw_ske = True
+                    elif mtype == DTLS_HS_SERVER_HELLO_DONE:
+                        _dtls_append_bytes(self.dtls_transcript, raw_hs)
+                        saw_shd = True
+                    else:
+                        return (False, List[UInt8]())
+                    off = next_off
+                    continue
+
+                if ctype == TLS_CONTENT_HANDSHAKE and epoch == UInt16(1) and saw_srv_ccs:
+                    var dec = _dtls_unwrap_aead_record(
+                        self.dtls.rx_key, self.dtls.rx_iv, UInt16(1), self.dtls_rx_replay, record, off
+                    )
+                    if not dec[0] or dec[1] != TLS_CONTENT_HANDSHAKE:
+                        return (False, List[UInt8]())
+                    var f_hs = _dtls_parse_handshake_msg(dec[4])
+                    if not f_hs[0] or f_hs[1] != TLS_HS_FINISHED or len(f_hs[3]) != 12:
+                        return (False, List[UInt8]())
+                    var expected_sfin = self._compute_finished_verify_data("server finished")
+                    if not constant_time_eq(f_hs[3], expected_sfin):
+                        return (False, List[UInt8]())
+                    self.dtls_server_finished_verified = True
+                    self.dtls_state = DTLS_STATE_ESTABLISHED
+                    saw_srv_fin = True
+                    off = dec[5]
+                    continue
+
+                return (False, List[UInt8]())
+
+            if saw_sh and saw_cert and saw_ske and saw_shd:
+                # Build RFC 6347 Flight 5: ClientKeyExchange + ChangeCipherSpec + epoch-1 AEAD Client Finished
+                self.dtls_x25519_priv = List[UInt8]()
+                _ = fill_secure_random(self.dtls_x25519_priv, 32)
+                self.dtls_x25519_pub = x25519_public_key(self.dtls_x25519_priv)
+                var cke_body = List[UInt8](capacity=33)
+                cke_body.append(UInt8(32))
+                _dtls_append_bytes(cke_body, self.dtls_x25519_pub)
+                var cke_hs = _dtls_build_handshake_msg(DTLS_HS_CLIENT_KEY_EXCHANGE, self.dtls_hs_msg_seq, cke_body)
                 self.dtls_hs_msg_seq += 1
-                return (
-                    True,
-                    _dtls_wrap_handshake_epoch0(TLS_HS_FINISHED, mseq, seq, cfin),
+                _dtls_append_bytes(self.dtls_transcript, cke_hs)
+
+                var pms = x25519(self.dtls_x25519_priv, srv_x_pub)
+                if not self._derive_dtls12_keys(pms):
+                    return (False, List[UInt8]())
+
+                var flight5 = List[UInt8](capacity=160)
+                var cke_rec = _dtls_wrap_plain_record(
+                    TLS_CONTENT_HANDSHAKE, UInt16(0), self.dtls_hs_tx_seq, cke_hs
                 )
+                self.dtls_hs_tx_seq += 1
+                _dtls_append_bytes(flight5, cke_rec)
+
+                var ccs_body = List[UInt8](capacity=1)
+                ccs_body.append(UInt8(1))
+                var ccs_rec = _dtls_wrap_plain_record(
+                    TLS_CONTENT_CHANGE_CIPHER, UInt16(0), self.dtls_hs_tx_seq, ccs_body
+                )
+                self.dtls_hs_tx_seq += 1
+                _dtls_append_bytes(flight5, ccs_rec)
+
+                var cfin_vd = self._compute_finished_verify_data("client finished")
+                var cfin_hs = _dtls_build_handshake_msg(TLS_HS_FINISHED, self.dtls_hs_msg_seq, cfin_vd)
+                self.dtls_hs_msg_seq += 1
+                _dtls_append_bytes(self.dtls_transcript, cfin_hs)
+                self.dtls_tx_epoch = UInt16(1)
+                self.dtls_rx_epoch = UInt16(1)
+                self.dtls_rx_replay.reset()
+                var cfin_seq = self.dtls.tx_seq
+                self.dtls.tx_seq += 1
+                var cfin_rec = _dtls_wrap_aead_record(
+                    self.dtls.tx_key, self.dtls.tx_iv, TLS_CONTENT_HANDSHAKE, UInt16(1), cfin_seq, cfin_hs
+                )
+                _dtls_append_bytes(flight5, cfin_rec)
+
+                self.dtls_state = DTLS_STATE_CLIENT_FINISHED_SENT
+                self.dtls.handshake_complete = True
+                return (True, flight5^)
+
+            if saw_srv_ccs and saw_srv_fin:
+                return (True, List[UInt8]())
             return (False, List[UInt8]())
+
+    def _unwrap_app_dtls_record(
+        mut self, record: List[UInt8]
+    ) -> Tuple[Bool, UInt8, UInt16, UInt64, List[UInt8]]:
+        """Decrypts an application-data DTLS 1.2 record enforcing active epoch & 64-packet anti-replay."""
+        if not self.dtls.handshake_complete:
+            return (False, UInt8(0), UInt16(0), UInt64(0), List[UInt8]())
+        var expected_ep = self.dtls_rx_epoch if self.dtls_rx_epoch > UInt16(0) else UInt16(1)
+        var res = _dtls_unwrap_aead_record(
+            self.dtls.rx_key, self.dtls.rx_iv, expected_ep, self.dtls_rx_replay, record, 0
+        )
+        if not res[0]:
+            return (False, res[1], res[2], res[3], List[UInt8]())
+        self.dtls.rx_seq = max(self.dtls.rx_seq, res[3] + 1)
+        self.dtls.records_unwrapped += 1
+        return (True, res[1], res[2], res[3], res[4].copy())
 
     def handle_stun_binding(
         mut self, req_bytes: List[UInt8], sender: NetEndpoint
@@ -3884,11 +4532,12 @@ struct WebRtcTransportSession(Movable):
     def handle_application_record(
         mut self, record: List[UInt8]
     ) -> Tuple[Bool, DataChannelFrame, List[UInt8]]:
-        """Decrypts an epoch >= 1 DTLS record, handles SCTP `INIT`/`INIT-ACK`/`COOKIE-ECHO` & RFC 8832
-        DCEP `DATA_CHANNEL_OPEN`/`DATA_CHANNEL_ACK` handshakes, and returns `(ok, frame, reply_dtls_record)`."""
+        """Decrypts an epoch >= 1 DTLS record (with anti-replay enforcement), handles SCTP `INIT`/`INIT-ACK`/
+        `COOKIE-ECHO` & RFC 8832 DCEP `DATA_CHANNEL_OPEN`/`DATA_CHANNEL_ACK` handshakes, and returns
+        `(ok, frame, reply_dtls_record)`."""
         if not self.dtls.handshake_complete:
             return (False, DataChannelFrame(), List[UInt8]())
-        var unwrapped = dtls_unwrap_record(self.dtls, record)
+        var unwrapped = self._unwrap_app_dtls_record(record)
         if not unwrapped[0] or unwrapped[1] != TLS_CONTENT_APPLICATION_DATA:
             return (False, DataChannelFrame(), List[UInt8]())
         var sctp_dec = SctpPacket.decode(unwrapped[4])
@@ -3967,10 +4616,11 @@ struct WebRtcTransportSession(Movable):
     def open_data_channel_frame(
         mut self, record: List[UInt8]
     ) -> Tuple[Bool, DataChannelFrame]:
-        """Decrypts a 13-byte DTLS record, verifies SCTP common header & CRC32c, and decodes `DataChannelFrame`."""
+        """Decrypts a 13-byte DTLS record (with anti-replay enforcement), verifies SCTP common header
+        & CRC32c, and decodes `DataChannelFrame`."""
         if not self.dtls.handshake_complete:
             return (False, DataChannelFrame())
-        var unwrapped = dtls_unwrap_record(self.dtls, record)
+        var unwrapped = self._unwrap_app_dtls_record(record)
         if not unwrapped[0] or unwrapped[1] != TLS_CONTENT_APPLICATION_DATA:
             return (False, DataChannelFrame())
         var sctp_dec = SctpPacket.decode(unwrapped[4])

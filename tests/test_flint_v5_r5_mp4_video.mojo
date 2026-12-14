@@ -15,8 +15,12 @@ from flint.core.detmath import quiet_nan
 from flint.platform.os import file_mode, read_bytes, remove_file
 from flint.procedural.brep import brep_to_mesh, cad_preset_by_name
 from flint.studio.mp4_muxer import (
+    AAC_LC_OBJECT_TYPE,
     Mp4StreamWriter,
+    build_aac_lc_audio_specific_config,
+    decode_aac_lc_frame,
     decode_alac_frame,
+    encode_aac_lc_frame,
     encode_alac_frame,
     encode_h264_pps,
     encode_mp4_avc1_bytes,
@@ -24,6 +28,9 @@ from flint.studio.mp4_muxer import (
     encode_mp4_video_argb,
     extract_mp4_sample,
     inspect_mp4_bytes,
+    parse_aac_lc_audio_specific_config,
+    unwrap_aac_lc_adts_frame,
+    wrap_aac_lc_adts_frame,
     write_mp4_avc1_streaming,
 )
 from flint.studio.render_reel import ReelConfig, render_product_reel
@@ -1041,6 +1048,103 @@ def test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4() raises:
     _ = remove_file(frag_path)
 
 
+def test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse() raises:
+    # 1. Exact ISO/IEC 14496-3 AudioSpecificConfig verification
+    var asc_48 = build_aac_lc_audio_specific_config(48000, 1)
+    assert_equal(len(asc_48), 2)
+    assert_equal(Int(asc_48[0]), 0x11)
+    assert_equal(Int(asc_48[1]), 0x88)
+    var p48 = parse_aac_lc_audio_specific_config(asc_48)
+    assert_true(p48[0])
+    assert_equal(p48[1], AAC_LC_OBJECT_TYPE)
+    assert_equal(p48[2], 48000)
+    assert_equal(p48[3], 1)
+
+    var asc_44 = build_aac_lc_audio_specific_config(44100, 2)
+    assert_equal(Int(asc_44[0]), 0x12)
+    assert_equal(Int(asc_44[1]), 0x10)
+
+    # 2. Pure-Mojo AAC-LC raw frame encode + ADTS wrap/unwrap + IMDCT decode energy check
+    var pcm = List[Int16](capacity=2048)
+    for i in range(2048):
+        var ph = Float64(i) * (2.0 * 3.141592653589793 * 440.0 / 48000.0)
+        # Simple 3-term sine approximation inside integer range without extra import
+        var x = ph - 6.283185307179586 * Float64(Int(ph / 6.283185307179586))
+        if x > 3.141592653589793:
+            x -= 6.283185307179586
+        var s = x * (1.0 - (x * x) / 6.0 + (x * x * x * x) / 120.0)
+        pcm.append(Int16(max(-30000, min(30000, Int(s * 14000.0)))))
+
+    var aac_raw = encode_aac_lc_frame(pcm, 0, 1024, 48000)
+    assert_true(len(aac_raw) >= 4 and len(aac_raw) < 1024, "AAC-LC frame must compress cleanly")
+    var adts = wrap_aac_lc_adts_frame(aac_raw, 48000, 1)
+    assert_equal(len(adts), len(aac_raw) + 7)
+    var unw = unwrap_aac_lc_adts_frame(adts)
+    assert_true(unw[0])
+    assert_equal(unw[1], 48000)
+    assert_equal(unw[2], 1)
+    assert_equal(len(unw[3]), len(aac_raw))
+
+    var dec_aac = decode_aac_lc_frame(unw[3], 48000)
+    assert_equal(len(dec_aac), 1024)
+    var dec_energy: Int64 = 0
+    for i in range(1024):
+        dec_energy += Int64(abs(Int(dec_aac[i])))
+    assert_true(dec_energy > Int64(50000), "decoded AAC-LC tone frame must retain audible energy")
+
+    var silent_pcm = List[Int16](length=1024, fill=Int16(0))
+    var aac_sil = encode_aac_lc_frame(silent_pcm, 0, 1024, 48000)
+    assert_true(len(aac_sil) <= 6, "silent AAC-LC frame must be tiny")
+
+    # 3. Spec-compliant `mp4a` + `esds` (OTI 0x40, AAC-LC) muxing in faststart streaming + fMP4
+    var w = 64
+    var h = 48
+    var frames = List[List[UInt32]]()
+    for fi in range(6):
+        var fb = List[UInt32](length=w * h, fill=UInt32(0xFF182838))
+        for y in range(h):
+            for x in range(w):
+                var r = (x * 3 + fi * 12) & 255
+                var g = (y * 4 + fi * 7) & 255
+                var b = ((x + y) * 2) & 255
+                fb[y * w + x] = UInt32(0xFF000000) | (UInt32(r) << 16) | (UInt32(g) << 8) | UInt32(b)
+        frames.append(fb^)
+
+    var aac_fs_path = "build/test_v15_mp4a_faststart.mp4"
+    _ = remove_file(aac_fs_path)
+    var fs_res = write_mp4_avc1_streaming(
+        aac_fs_path, frames, w, h, fps=24, audio_pcm_i16=pcm, audio_sample_rate=48000,
+        chunk_frames=3, keyframe_interval=3, qp=26, faststart=True, fragmented=False, audio_codec="mp4a",
+    )
+    assert_true(fs_res[0] and fs_res[1] > 500)
+    var fs_bytes = read_bytes(aac_fs_path)
+    var fs_info = inspect_mp4_bytes(fs_bytes)
+    assert_true(fs_info.valid, "mp4a faststart MP4 must validate: " + fs_info.error)
+    assert_true(fs_info.moov_before_mdat)
+    assert_true(fs_info.has_audio_track and fs_info.audio_codec_tag == "mp4a")
+    assert_true(fs_info.has_mp4a_esds, "mp4a track must contain valid esds OTI 0x40 + AudioSpecificConfig")
+    assert_equal(fs_info.aac_object_type, AAC_LC_OBJECT_TYPE)
+    assert_equal(fs_info.aac_sample_rate, 48000)
+    assert_equal(fs_info.aac_channels, 1)
+    _ = remove_file(aac_fs_path)
+
+    var aac_frag_path = "build/test_v15_mp4a_frag.mp4"
+    _ = remove_file(aac_frag_path)
+    var fr_res = write_mp4_avc1_streaming(
+        aac_frag_path, frames, w, h, fps=24, audio_pcm_i16=pcm, audio_sample_rate=48000,
+        chunk_frames=3, keyframe_interval=3, qp=26, faststart=False, fragmented=True, audio_codec="aac",
+    )
+    assert_true(fr_res[0] and fr_res[1] > 500)
+    var fr_bytes = read_bytes(aac_frag_path)
+    var fr_info = inspect_mp4_bytes(fr_bytes)
+    assert_true(fr_info.valid, "mp4a fMP4 must validate: " + fr_info.error)
+    assert_true(fr_info.is_fragmented and fr_info.has_audio_track and fr_info.audio_codec_tag == "mp4a")
+    assert_true(fr_info.has_mp4a_esds)
+    assert_equal(fr_info.aac_object_type, AAC_LC_OBJECT_TYPE)
+    assert_equal(fr_info.aac_sample_rate, 48000)
+    _ = remove_file(aac_frag_path)
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -1060,4 +1164,6 @@ def main() raises:
     print("[PASS] test_v8_h264_inter_me_deblock_and_default_streaming")
     test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4()
     print("[PASS] test_v10_predictive_alac_halfpel_i4x4_faststart_and_fmp4")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (9/9)")
+    test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse()
+    print("[PASS] test_v15_mp4a_aac_lc_esds_adts_and_faststart_reuse")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (10/10)")
