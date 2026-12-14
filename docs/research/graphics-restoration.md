@@ -28,9 +28,10 @@ Con un proyecto privado, dos directorios de resultados distintos, una pantalla c
 python -m tools.platform.visual_review casos.json referencia --hardware
 python -m tools.platform.visual_review casos.json candidata --hardware
 python -m tools.platform.graphics_gate referencia candidata
+python -m tools.platform.portrait_review "$PROYECTO" "$TRABAJO_ENCUADRADO" retrato
 python -m tools.platform.plateau_parity "$URL_ARCHIVO_LOCAL" "$PROYECTO" "$TRABAJO" paridad
 ```
 
-Conserva la primera referencia aceptada. El control compara apertura, órbita, acercamiento y restablecimiento. Verifica cámara, recursos, adaptador, resolución y perfil, además de la distribución de tiempos de fotograma y el tiempo de apertura. La validación desplegada recorrió seis escenas a 860 × 560 en Chrome sobre la GB10, con una mediana cercana a 30 FPS. Las capturas, órbitas y grabaciones pertenecen al proyecto privado. Studio las enlaza desde Archivos y mediciones. La revisión humana sigue siendo necesaria al proponer un cambio intencional de aspecto.
+Conserva la primera referencia aceptada. El control compara apertura, órbita, acercamiento y restablecimiento. Verifica cámara, recursos, adaptador, resolución y perfil, además de la distribución de tiempos de fotograma y el tiempo de apertura. La validación desplegada recorrió seis escenas a 860 × 560 en Chrome sobre la GB10, con una mediana cercana a 30 FPS. Las capturas, órbitas y grabaciones pertenecen al proyecto privado. Studio las enlaza desde Archivos y mediciones. El coche y el edificio conservan la composición en un panel vertical de 390 × 700. Se comparó la franja central con una vista horizontal de igual densidad de píxeles. La revisión humana sigue siendo necesaria al proponer un cambio intencional de aspecto.
 
 En el Honda se ensayó la selección de texturas por visibilidad con geometría fija. En una vista de validación, sobre 30.252 centros de cara comunes, el PSNR pasó de 9,546 a 9,721 dB y la cobertura bajó en 306 centros de cara. La variante queda en el laboratorio. La comparación de exteriores completos requiere los derivados originales del Mac. La validación móvil física y la equivalencia visual del trazado de rayos nativo en Studio siguen pendientes.

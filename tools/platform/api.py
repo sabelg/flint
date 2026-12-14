@@ -84,6 +84,7 @@ class OpeningView(Model):
     target: tuple[float, float, float]
     up: tuple[float, float, float]
     vertical_fov_deg: float = Field(default=45, ge=12, le=100)
+    reference_aspect: float | None = Field(default=None, ge=0.2, le=5)
 
 
 class VisualReview(Model):
@@ -847,7 +848,7 @@ def opening_view(body: OpeningView, key: Id, project: OwnedProject):
         result = json.loads(row["result"] or "{}")
         if not result or not visual_files(result):
             raise HTTPException(422, "Choose a viewable job")
-        encoded = body.model_dump_json()
+        encoded = body.model_dump_json(exclude_none=True)
         uid = store.uid()
         conn.execute(
             "INSERT INTO opening_views VALUES(?,?,?,?,?) ON CONFLICT(project,job,camera) DO UPDATE SET created=excluded.created",

@@ -141,13 +141,19 @@ async function main() {
     layer?.update?.(cam, canvas);
     renderer.render(scene, cam);
   }
+  let referenceAspect = null;
+  function fitProjection(aspect) {
+    cam.aspect = aspect;
+    // Preserve both axes of an authored composition in portrait and split panes.
+    cam.zoom = referenceAspect ? Math.min(1, aspect / referenceAspect) : 1;
+    cam.updateProjectionMatrix();
+  }
   function resize() {
     const w = canvas.clientWidth,
       h = canvas.clientHeight;
     if (!w || !h) return;
     renderer.setSize(w, h, false);
-    cam.aspect = w / h;
-    cam.updateProjectionMatrix();
+    fitProjection(w / h);
     draw();
   }
   new ResizeObserver(resize).observe(canvas);
@@ -177,6 +183,7 @@ async function main() {
         : view === "capture"
           ? metrics.opening_view
           : null;
+    referenceAspect = chosen?.reference_aspect || null;
     cam.fov = chosen?.vertical_fov_deg || homeView?.vertical_fov_deg || 44;
     cam.up.copy(sceneUp);
     orbit.target.copy(center);
@@ -213,7 +220,7 @@ async function main() {
     orbit.maxDistance = size * 30;
     orbit.rotateSpeed = 0.72;
     orbit.zoomSpeed = 0.9;
-    cam.updateProjectionMatrix();
+    fitProjection(cam.aspect);
     orbit.update();
     draw();
   }
@@ -966,8 +973,7 @@ async function main() {
         (gl.drawingBufferHeight ?? canvas.height) !== 2160
       )
         throw Error("El dispositivo no admite este tamaño");
-      cam.aspect = 3840 / 2160;
-      cam.updateProjectionMatrix();
+      fitProjection(3840 / 2160);
       draw();
       const png = await new Promise((resolve) =>
         canvas.toBlob(resolve, "image/png"),
@@ -984,8 +990,7 @@ async function main() {
     } finally {
       renderer.setPixelRatio(ratio);
       renderer.setSize(previous.x, previous.y, false);
-      cam.aspect = aspect;
-      cam.updateProjectionMatrix();
+      fitProjection(aspect);
       draw();
       button.disabled = false;
     }
