@@ -644,7 +644,7 @@ def rigid_fit(source: List[Float32], target: List[Float32], points: Int) -> List
 
 # ----------------------------------------------------------------------------- results
 
-struct A2fClip(Movable):
+struct A2fClip(Copyable, Movable):
     """Per-frame Audio2Face output at `fps`."""
     var fps: Int
     var frames: Int

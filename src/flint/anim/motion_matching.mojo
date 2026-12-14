@@ -259,7 +259,11 @@ struct MotionDatabase(Copyable, Movable):
             var root_yaw = mm_quat_yaw(root_r)
 
             var feat = MotionFeature()
-            feat.stance_tag = stance_tag
+            feat.stance_tag = (
+                src.frame_stances[f]
+                if (f < len(src.frame_stances) and src.frame_stances[f] >= 0)
+                else stance_tag
+            )
             if src.bone_left_foot >= 0 and src.bone_left_foot < nb:
                 var gl = mm_fk_velocity(src.pos, src.vel, src.rot, src.ang, b, src.parents, src.bone_left_foot)
                 feat.left_foot_pos = mm_quat_inv_mul_vec(root_r, gl[0] - root_p)

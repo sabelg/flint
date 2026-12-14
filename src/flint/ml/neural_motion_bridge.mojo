@@ -37,7 +37,7 @@ from flint.anim.neural_motion import (
 from flint.app.engine_app import Resource
 from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.ecs.world import Entity, World, comp_hash64
-from flint.ml.kimodo import Kimodo, KimodoConditioner
+from flint.ml.kimodo import KIMODO_MAX_TOKENS, Kimodo, KimodoConditioner
 from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
 from flint.ml.motionbricks import (
     MB_MAX_TOKENS,
@@ -321,6 +321,42 @@ def synthesize_procedural_inbetween(
 # ---------------------------------------------------------------------------
 
 
+struct _AtomicMutexBox(Movable):
+    """Heap-pinned atomic spinlock serializing shared ONNX / text-encoder execution across worker slots."""
+
+    var locked: Atomic[Int64]
+    var acquisitions: Atomic[Int64]
+    var active_holders: Atomic[Int64]
+    var peak_concurrent_holders: Atomic[Int64]
+
+    def __init__(out self):
+        self.locked = Atomic[Int64](0)
+        self.acquisitions = Atomic[Int64](0)
+        self.active_holders = Atomic[Int64](0)
+        self.peak_concurrent_holders = Atomic[Int64](0)
+
+    def lock(mut self):
+        while True:
+            var expected = Int64(0)
+            if self.locked.compare_exchange[
+                success_ordering=Ordering.ACQUIRE,
+                failure_ordering=Ordering.RELAXED,
+            ](expected, Int64(1)):
+                break
+        _ = self.acquisitions.fetch_add(Int64(1))
+        var cur = self.active_holders.fetch_add(Int64(1)) + Int64(1)
+        while True:
+            var peak = self.peak_concurrent_holders.load[ordering=Ordering.RELAXED]()
+            if cur <= peak:
+                break
+            if self.peak_concurrent_holders.compare_exchange(peak, cur):
+                break
+
+    def unlock(mut self):
+        _ = self.active_holders.fetch_add(Int64(-1))
+        self.locked.store[ordering=Ordering.RELEASE](Int64(0))
+
+
 struct _AsyncJobBox(Movable):
     """Heap-pinned job state shared between main thread and low-priority `JobPool` worker."""
 
@@ -334,6 +370,7 @@ struct _AsyncJobBox(Movable):
     var fallback_frames: Int
     var use_neural: Bool
     var model_ptr: Int  # stable heap-pinned address of MotionBricks in `model_box[0]`
+    var model_lock_ptr: Int  # stable heap-pinned address of `_AtomicMutexBox` serializing ONNX execution
     var result_clip: NeuralMotionClip
     var last_error: String
 
@@ -348,6 +385,7 @@ struct _AsyncJobBox(Movable):
         self.fallback_frames = 26
         self.use_neural = False
         self.model_ptr = 0
+        self.model_lock_ptr = 0
         self.result_clip = NeuralMotionClip()
         self.last_error = String()
 
@@ -356,6 +394,8 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
     """Low-priority `JobPool` body executing MotionBricks ONNX inference or procedural fallback."""
     ref box = Pointer[_AsyncJobBox, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     if box.use_neural and box.model_ptr != 0:
+        if box.model_lock_ptr != 0:
+            Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.model_lock_ptr)[unsafe_offset=0].lock()
         try:
             ref mb = Pointer[MotionBricks, MutAnyOrigin](unsafe_from_address=box.model_ptr)[unsafe_offset=0]
             var motion = mb.generate(box.context_poses, box.target_poses, box.cfg)
@@ -370,6 +410,9 @@ def _run_motionbricks_job(ctx_addr: Int, _chunk: Int):
         except err:
             # Never crash live gameplay: fall back to deterministic procedural inbetween
             box.last_error = String(err)
+        finally:
+            if box.model_lock_ptr != 0:
+                Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.model_lock_ptr)[unsafe_offset=0].unlock()
 
     box.result_clip = synthesize_procedural_inbetween(
         box.context_poses,
@@ -396,6 +439,7 @@ struct MotionBricksWorker(Movable):
 
     var skeleton: MbSkeleton
     var model_box: List[MotionBricks]  # Heap-pinned 0-or-1-element box (address invariant across moves!)
+    var model_lock_box: List[_AtomicMutexBox]  # Heap-pinned 1-element spinlock serializing ONNX runs
     var has_weights: Bool
     var using_gpu: Bool
     var default_fallback_frames: Int
@@ -416,6 +460,8 @@ struct MotionBricksWorker(Movable):
     ):
         self.skeleton = skeleton.copy()
         self.model_box = List[MotionBricks](capacity=1)
+        self.model_lock_box = List[_AtomicMutexBox](capacity=1)
+        self.model_lock_box.append(_AtomicMutexBox())
         self.has_weights = False
         self.using_gpu = False
         self.default_fallback_frames = max(6, min(58, fallback_frames))
@@ -549,6 +595,7 @@ struct MotionBricksWorker(Movable):
         box.fallback_frames = self.default_fallback_frames
         box.use_neural = self.has_weights and pinned_model != 0
         box.model_ptr = pinned_model if box.use_neural else 0
+        box.model_lock_ptr = Int(self.model_lock_box.unsafe_ptr()) if len(self.model_lock_box) > 0 else 0
         box.status.store[ordering=Ordering.RELEASE](WORKER_RUNNING)
         self.jobs_submitted += 1
         return True
@@ -761,8 +808,17 @@ struct _KimodoJobBox(Movable):
     var entity_bits: UInt64
     var generation_id: UInt64
     var model_addr: Int
+    var model_lock_addr: Int
+    var encoder_addr: Int
+    var tokenizer_addr: Int
+    var encoder_lock_addr: Int
     var has_model: Bool
     var conditioner: KimodoConditioner
+    var pending_prompt: String
+    var pending_token_ids: List[Int]
+    var encode_prompt_off_thread: Bool
+    var encoded_off_thread: Bool
+    var used_neural_encoder: Bool
     var frames: Int
     var steps: Int
     var seed: UInt32
@@ -776,8 +832,17 @@ struct _KimodoJobBox(Movable):
         self.entity_bits = 0
         self.generation_id = 0
         self.model_addr = 0
+        self.model_lock_addr = 0
+        self.encoder_addr = 0
+        self.tokenizer_addr = 0
+        self.encoder_lock_addr = 0
         self.has_model = False
         self.conditioner = KimodoConditioner()
+        self.pending_prompt = String()
+        self.pending_token_ids = List[Int]()
+        self.encode_prompt_off_thread = False
+        self.encoded_off_thread = False
+        self.used_neural_encoder = False
         self.frames = 30
         self.steps = 20
         self.seed = 1
@@ -860,17 +925,54 @@ def _kimodo_clip_from_mb(clip_in: MbClip, generation_id: UInt64) -> NeuralMotion
 def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
     ref box = Pointer[_KimodoJobBox, origin=MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
     try:
+        # 1. Off-thread prompt encoding so 32-layer KimodoTextEncoder never blocks UI/main thread (#054)
+        if box.encode_prompt_off_thread:
+            if box.encoder_addr != 0:
+                if box.encoder_lock_addr != 0:
+                    Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.encoder_lock_addr)[unsafe_offset=0].lock()
+                try:
+                    ref enc = Pointer[KimodoTextEncoder, MutAnyOrigin](unsafe_from_address=box.encoder_addr)[unsafe_offset=0]
+                    if enc.is_loaded():
+                        if len(box.pending_token_ids) >= 2:
+                            box.conditioner.encode_prompt_ids_with_encoder(
+                                box.pending_token_ids, enc, box.pending_prompt
+                            )
+                        elif box.tokenizer_addr != 0:
+                            ref tok = Pointer[KimodoTokenizer, ImmutAnyOrigin](unsafe_from_address=box.tokenizer_addr)[unsafe_offset=0]
+                            if tok.is_loaded():
+                                box.conditioner.encode_prompt_with_encoder(box.pending_prompt, tok, enc)
+                            else:
+                                box.conditioner.encode_prompt(box.pending_prompt)
+                        else:
+                            box.conditioner.encode_prompt(box.pending_prompt)
+                    else:
+                        box.conditioner.encode_prompt(box.pending_prompt)
+                finally:
+                    if box.encoder_lock_addr != 0:
+                        Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.encoder_lock_addr)[unsafe_offset=0].unlock()
+            else:
+                box.conditioner.encode_prompt(box.pending_prompt)
+            box.used_neural_encoder = box.conditioner.used_neural_encoder
+            box.encoded_off_thread = True
+
+        # 2. Strictly serialized ONNX/GPU Kimodo sampling across all worker slots (#054)
         if box.has_model and box.model_addr != 0:
-            ref mdl = Pointer[Kimodo, origin=MutAnyOrigin](unsafe_from_address=box.model_addr)[unsafe_offset=0]
-            var mb = mdl.sample_conditioned(
-                box.conditioner,
-                box.frames,
-                box.steps,
-                box.seed,
-                box.text_guidance,
-                box.spatial_guidance,
-            )
-            box.output = _kimodo_clip_from_mb(mb, box.generation_id)
+            if box.model_lock_addr != 0:
+                Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.model_lock_addr)[unsafe_offset=0].lock()
+            try:
+                ref mdl = Pointer[Kimodo, origin=MutAnyOrigin](unsafe_from_address=box.model_addr)[unsafe_offset=0]
+                var mb = mdl.sample_conditioned(
+                    box.conditioner,
+                    box.frames,
+                    box.steps,
+                    box.seed,
+                    box.text_guidance,
+                    box.spatial_guidance,
+                )
+                box.output = _kimodo_clip_from_mb(mb, box.generation_id)
+            finally:
+                if box.model_lock_addr != 0:
+                    Pointer[_AtomicMutexBox, MutAnyOrigin](unsafe_from_address=box.model_lock_addr)[unsafe_offset=0].unlock()
         else:
             box.output = _synthesize_procedural_kimodo_clip(box.conditioner, box.frames, box.generation_id)
         box.error_msg = String()
@@ -883,9 +985,17 @@ def _kimodo_worker_entry(box_addr: Int, _job_idx: Int):
 
 struct KimodoWorker(Movable):
     """Non-blocking `JobPool` + synchronous worker bridging `flint.ml.kimodo.Kimodo`
-    (`KimodoConditioner`) into `NeuralInbetweenComponent` / `NeuralMotionClip`."""
+    (`KimodoConditioner`) into `NeuralInbetweenComponent` / `NeuralMotionClip`.
+
+    Serializes shared `OnnxModel` execution and off-thread `KimodoTextEncoder` runs via
+    heap-pinned atomic spinlocks (`model_lock_box`, `encoder_lock_box`) so concurrent
+    multi-slot async submissions never race on ONNX tensors or block the UI thread."""
 
     var model_box: List[Kimodo]
+    var model_lock_box: List[_AtomicMutexBox]
+    var encoder_box: List[KimodoTextEncoder]
+    var tokenizer_box: List[KimodoTokenizer]
+    var encoder_lock_box: List[_AtomicMutexBox]
     var has_model: Bool
     var box_store: List[_KimodoJobBox]
     var job_handles: List[Int]
@@ -894,6 +1004,12 @@ struct KimodoWorker(Movable):
 
     def __init__(out self, slots: Int = DEFAULT_WORKER_SLOTS):
         self.model_box = List[Kimodo](capacity=1)
+        self.model_lock_box = List[_AtomicMutexBox](capacity=1)
+        self.model_lock_box.append(_AtomicMutexBox())
+        self.encoder_box = List[KimodoTextEncoder](capacity=1)
+        self.tokenizer_box = List[KimodoTokenizer](capacity=1)
+        self.encoder_lock_box = List[_AtomicMutexBox](capacity=1)
+        self.encoder_lock_box.append(_AtomicMutexBox())
         self.has_model = False
         var n_slots = max(1, slots)
         self.box_store = List[_KimodoJobBox](capacity=n_slots)
@@ -902,6 +1018,14 @@ struct KimodoWorker(Movable):
             self.box_store.append(_KimodoJobBox())
         self.next_gen_id = 1
         self.completions = 0
+
+    @staticmethod
+    def from_kimodo(var model: Kimodo, slots: Int = DEFAULT_WORKER_SLOTS) -> Self:
+        """Wraps a pre-constructed `Kimodo` model in a thread-safe, move-safe `KimodoWorker`."""
+        var w = Self(slots)
+        w.model_box.append(model^)
+        w.has_model = True
+        return w^
 
     @staticmethod
     def load_or_fallback(model_dir: String = "", gpu: Bool = True, slots: Int = DEFAULT_WORKER_SLOTS) -> Self:
@@ -915,6 +1039,63 @@ struct KimodoWorker(Movable):
                 w.has_model = False
         return w^
 
+    def attach_text_encoder(mut self, var encoder: KimodoTextEncoder, var tokenizer: KimodoTokenizer):
+        """Attaches heap-pinned `KimodoTextEncoder` + `KimodoTokenizer` for off-thread prompt encoding."""
+        self.encoder_box.clear()
+        self.tokenizer_box.clear()
+        self.encoder_box.append(encoder^)
+        self.tokenizer_box.append(tokenizer^)
+
+    def load_text_encoder(mut self, text_path: String, tok_path: String) -> Bool:
+        """Loads `KimodoTextEncoder` + `KimodoTokenizer` into heap-pinned storage for off-thread encoding."""
+        if (
+            text_path.byte_length() == 0
+            or tok_path.byte_length() == 0
+            or file_size(text_path) <= 0
+            or file_size(tok_path) <= 0
+        ):
+            return False
+        try:
+            var tok = KimodoTokenizer(tok_path)
+            var enc = KimodoTextEncoder(text_path)
+            self.attach_text_encoder(enc^, tok^)
+            return True
+        except:
+            return False
+
+    def has_text_encoder(self) -> Bool:
+        return len(self.encoder_box) > 0 and self.encoder_box[0].is_loaded()
+
+    def model_lock_acquisitions(self) -> Int64:
+        if len(self.model_lock_box) == 0:
+            return 0
+        return self.model_lock_box[0].acquisitions.load[ordering=Ordering.ACQUIRE]()
+
+    def model_lock_peak_concurrent(self) -> Int64:
+        if len(self.model_lock_box) == 0:
+            return 0
+        return self.model_lock_box[0].peak_concurrent_holders.load[ordering=Ordering.ACQUIRE]()
+
+    def encoder_lock_acquisitions(self) -> Int64:
+        if len(self.encoder_lock_box) == 0:
+            return 0
+        return self.encoder_lock_box[0].acquisitions.load[ordering=Ordering.ACQUIRE]()
+
+    def encoder_lock_peak_concurrent(self) -> Int64:
+        if len(self.encoder_lock_box) == 0:
+            return 0
+        return self.encoder_lock_box[0].peak_concurrent_holders.load[ordering=Ordering.ACQUIRE]()
+
+    def last_slot_encoded_off_thread(self, slot: Int) -> Bool:
+        if slot < 0 or slot >= len(self.box_store):
+            return False
+        return self.box_store[slot].encoded_off_thread
+
+    def last_slot_used_neural_encoder(self, slot: Int) -> Bool:
+        if slot < 0 or slot >= len(self.box_store):
+            return False
+        return self.box_store[slot].used_neural_encoder
+
     def sample_sync(
         mut self,
         conditioner: KimodoConditioner,
@@ -927,15 +1108,32 @@ struct KimodoWorker(Movable):
         var gen = self.next_gen_id
         self.next_gen_id += 1
         self.completions += 1
+        var eff_cond = conditioner.copy()
+        if eff_cond.num_tokens == 0 and eff_cond.pending_prompt.byte_length() > 0:
+            if self.has_text_encoder() and len(self.tokenizer_box) > 0 and self.tokenizer_box[0].is_loaded():
+                self.encoder_lock_box[0].lock()
+                try:
+                    eff_cond.encode_prompt_with_encoder(
+                        eff_cond.pending_prompt, self.tokenizer_box[0], self.encoder_box[0]
+                    )
+                except:
+                    eff_cond.encode_prompt(eff_cond.pending_prompt)
+                finally:
+                    self.encoder_lock_box[0].unlock()
+            else:
+                eff_cond.encode_prompt(eff_cond.pending_prompt)
         if self.has_model and len(self.model_box) > 0:
+            self.model_lock_box[0].lock()
             try:
                 var mb = self.model_box[0].sample_conditioned(
-                    conditioner, frames, steps, seed, text_guidance, spatial_guidance
+                    eff_cond, frames, steps, seed, text_guidance, spatial_guidance
                 )
                 return _kimodo_clip_from_mb(mb, gen)
             except:
                 pass
-        return _synthesize_procedural_kimodo_clip(conditioner, frames, gen)
+            finally:
+                self.model_lock_box[0].unlock()
+        return _synthesize_procedural_kimodo_clip(eff_cond, frames, gen)
 
     def submit_async(
         mut self,
@@ -947,8 +1145,17 @@ struct KimodoWorker(Movable):
         seed: UInt32 = 1,
         text_guidance: Float32 = 2.0,
         spatial_guidance: Float32 = 2.0,
+        pending_prompt: String = "",
+        pending_token_ids: List[Int] = List[Int](),
+        encoder_addr: Int = 0,
+        tokenizer_addr: Int = 0,
     ) -> Int:
-        """Submits an async Kimodo conditioned generation job on `pool`; returns slot index or -1."""
+        """Submits an async Kimodo conditioned generation job on `pool`; returns slot index or -1.
+
+        When `pending_prompt` / `conditioner.pending_prompt` or `pending_token_ids` are supplied,
+        text encoding (including 32-layer `KimodoTextEncoder.encode_sequence`) runs off-thread
+        inside the background `JobPool` worker rather than blocking the UI/caller thread.
+        """
         var slot = -1
         for i in range(len(self.box_store)):
             if self.box_store[i].state.load[ordering=Ordering.ACQUIRE]() == WORKER_IDLE:
@@ -958,12 +1165,30 @@ struct KimodoWorker(Movable):
             return -1
         var gen = self.next_gen_id
         self.next_gen_id += 1
+        var eff_prompt = pending_prompt if pending_prompt.byte_length() > 0 else conditioner.pending_prompt
+        var do_off_thread_encode = eff_prompt.byte_length() > 0 or len(pending_token_ids) >= 2
+        var eff_enc_addr = encoder_addr
+        var eff_tok_addr = tokenizer_addr
+        if do_off_thread_encode and eff_enc_addr == 0 and len(self.encoder_box) > 0:
+            eff_enc_addr = Int(self.encoder_box.unsafe_ptr())
+        if do_off_thread_encode and eff_tok_addr == 0 and len(self.tokenizer_box) > 0:
+            eff_tok_addr = Int(self.tokenizer_box.unsafe_ptr())
+
         ref box = self.box_store[slot]
         box.entity_bits = entity_bits
         box.generation_id = gen
         box.has_model = self.has_model
         box.model_addr = Int(self.model_box.unsafe_ptr()) if self.has_model else 0
+        box.model_lock_addr = Int(self.model_lock_box.unsafe_ptr()) if len(self.model_lock_box) > 0 else 0
+        box.encoder_addr = eff_enc_addr
+        box.tokenizer_addr = eff_tok_addr
+        box.encoder_lock_addr = Int(self.encoder_lock_box.unsafe_ptr()) if len(self.encoder_lock_box) > 0 else 0
         box.conditioner = conditioner.copy()
+        box.pending_prompt = eff_prompt
+        box.pending_token_ids = pending_token_ids.copy()
+        box.encode_prompt_off_thread = do_off_thread_encode
+        box.encoded_off_thread = False
+        box.used_neural_encoder = False
         box.frames = max(6, min(300, frames))
         box.steps = max(2, min(1000, steps))
         box.seed = seed
@@ -997,13 +1222,33 @@ struct KimodoWorker(Movable):
         spatial_guidance: Float32 = 2.0,
         heading_rad: Float32 = 0.0,
     ) raises -> Int:
-        """Encodes `prompt` via `KimodoTextEncoder.encode_sequence` (falling back to deterministic
-        embeddings when weights are absent) and submits an async Kimodo diffusion job on `pool`."""
+        """Dispatches off-thread `KimodoTextEncoder.encode_sequence` + Kimodo diffusion on `pool`
+        so 32-layer text encoding never blocks Studio's UI thread."""
         var cond = KimodoConditioner()
         cond.first_heading_angle = heading_rad
-        cond.encode_prompt_with_encoder(prompt, tokenizer, encoder)
+        var tok_ids = List[Int]()
+        var enc_addr = 0
+        if encoder.is_loaded():
+            enc_addr = Int(Pointer(to=encoder))
+            if tokenizer.is_loaded():
+                tok_ids = tokenizer.encode(prompt)
+                if len(tok_ids) > KIMODO_MAX_TOKENS + 1:
+                    var trimmed = List[Int](capacity=KIMODO_MAX_TOKENS + 1)
+                    for i in range(KIMODO_MAX_TOKENS + 1):
+                        trimmed.append(tok_ids[i])
+                    tok_ids = trimmed^
         return self.submit_async(
-            pool, entity_bits, cond, frames, steps, seed, text_guidance, spatial_guidance
+            pool,
+            entity_bits,
+            cond,
+            frames,
+            steps,
+            seed,
+            text_guidance,
+            spatial_guidance,
+            pending_prompt=prompt,
+            pending_token_ids=tok_ids,
+            encoder_addr=enc_addr,
         )
 
     def submit_prompt_ids_async(
@@ -1020,14 +1265,23 @@ struct KimodoWorker(Movable):
         spatial_guidance: Float32 = 2.0,
         heading_rad: Float32 = 0.0,
     ) raises -> Int:
-        """Encodes pre-tokenized `token_ids` through `KimodoTextEncoder.encode_sequence`
-        (falling back cleanly to deterministic semantic embeddings when weights are unloaded)
-        and dispatches asynchronous `NeuralMotionClip` synthesis via `submit_async`."""
+        """Dispatches off-thread `KimodoTextEncoder.encode_sequence(token_ids)` + Kimodo diffusion
+        on `pool` (falling back off-thread to deterministic semantic embeddings when weights are unloaded)."""
         var cond = KimodoConditioner()
         cond.first_heading_angle = heading_rad
-        cond.encode_prompt_ids_with_encoder(token_ids, encoder, prompt)
+        var enc_addr = Int(Pointer(to=encoder)) if encoder.is_loaded() else 0
         return self.submit_async(
-            pool, entity_bits, cond, frames, steps, seed, text_guidance, spatial_guidance
+            pool,
+            entity_bits,
+            cond,
+            frames,
+            steps,
+            seed,
+            text_guidance,
+            spatial_guidance,
+            pending_prompt=prompt,
+            pending_token_ids=token_ids,
+            encoder_addr=enc_addr,
         )
 
     def sample_prompt_sync(

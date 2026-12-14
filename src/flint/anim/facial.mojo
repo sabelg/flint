@@ -7,6 +7,7 @@ Provides a 100% Pure-Mojo facial animation stack ready to drive `AaaRenderer` mo
   - Autonomous natural eye-blink & subtle eye-saccade micro-animation.
   - ECS `FacialRigComponent` + `FacialPlugin` (`STAGE_UPDATE`, `exclusive=False`).
 """
+from std.atomic import Atomic, Ordering
 from std.collections import Dict, List
 from std.math import abs, isfinite, max, min, sqrt
 from flint.anim.pose import SkeletonInstance
@@ -23,11 +24,12 @@ from flint.assets.model import NativeModel
 from flint.audio.server import AudioServer
 from flint.core.detmath import PI, det_cos, det_exp, det_sin
 from flint.core.ik import angle_axis
-from flint.core.jobs import JobPool
+from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.ecs.world import (
     Component,
+    Entity,
     ParallelCommands,
     STORAGE_TABLE,
     World,
@@ -1257,24 +1259,134 @@ struct A2fEntityStreamState(Copyable, Movable):
         self.tongue_prev = model.tongue.prev.copy()
 
 
+comptime A2F_JOB_IDLE: Int64 = 0
+comptime A2F_JOB_RUNNING: Int64 = 1
+comptime A2F_JOB_READY: Int64 = 2
+comptime A2F_ASYNC_SLOTS: Int = 8
+
+
+struct _A2fSpinLock(Movable):
+    var locked: Atomic[Int64]
+    var acquisitions: Atomic[Int64]
+
+    def __init__(out self):
+        self.locked = Atomic[Int64](0)
+        self.acquisitions = Atomic[Int64](0)
+
+    def lock(mut self):
+        while True:
+            var expected = Int64(0)
+            if self.locked.compare_exchange[
+                success_ordering=Ordering.ACQUIRE,
+                failure_ordering=Ordering.RELAXED,
+            ](expected, Int64(1)):
+                break
+        _ = self.acquisitions.fetch_add(Int64(1))
+
+    def unlock(mut self):
+        self.locked.store[ordering=Ordering.RELEASE](Int64(0))
+
+
+struct _A2fAsyncJobBox(Movable):
+    """Heap-pinned single-slot async Audio2Face job box (address invariant across resource moves)."""
+
+    var state: Atomic[Int64]
+    var entity_bits: UInt64
+    var model_addr: Int
+    var lock_addr: Int
+    var loaded: Bool
+    var pcm16: List[Float32]
+    var stream_state: A2fEntityStreamState
+    var result_clip: A2fClip
+    var blend: Float32
+    var had_error: Bool
+    var error_msg: String
+
+    def __init__(out self):
+        self.state = Atomic[Int64](A2F_JOB_IDLE)
+        self.entity_bits = 0
+        self.model_addr = 0
+        self.lock_addr = 0
+        self.loaded = False
+        self.pcm16 = List[Float32]()
+        self.stream_state = A2fEntityStreamState()
+        self.result_clip = A2fClip()
+        self.blend = Float32(1.0)
+        self.had_error = False
+        self.error_msg = String()
+
+
+def _a2f_worker_entry(box_addr: Int, _chunk: Int):
+    """Background `JobPool` worker running Audio2Face ONNX inference off the main ECS thread."""
+    ref box = Pointer[_A2fAsyncJobBox, MutAnyOrigin](unsafe_from_address=box_addr)[unsafe_offset=0]
+    box.had_error = False
+    box.error_msg = String()
+    box.result_clip = A2fClip()
+    try:
+        if box.loaded and box.model_addr != 0:
+            if box.lock_addr != 0:
+                Pointer[_A2fSpinLock, MutAnyOrigin](unsafe_from_address=box.lock_addr)[unsafe_offset=0].lock()
+            try:
+                ref mdl = Pointer[Audio2Face, MutAnyOrigin](unsafe_from_address=box.model_addr)[unsafe_offset=0]
+                box.stream_state.load_into(mdl)
+                var clip = mdl.stream_push(box.pcm16)
+                box.stream_state.save_from(mdl)
+                box.stream_state.frames_inferred += clip.frames
+                box.result_clip = clip^
+            finally:
+                if box.lock_addr != 0:
+                    Pointer[_A2fSpinLock, MutAnyOrigin](unsafe_from_address=box.lock_addr)[unsafe_offset=0].unlock()
+        else:
+            for i in range(len(box.pcm16)):
+                box.stream_state.sbuf.append(box.pcm16[i])
+            if len(box.stream_state.sbuf) > 16000:
+                var drop = len(box.stream_state.sbuf) - 16000
+                var kept = List[Float32](capacity=16000)
+                for i in range(drop, len(box.stream_state.sbuf)):
+                    kept.append(box.stream_state.sbuf[i])
+                box.stream_state.sbuf = kept^
+                box.stream_state.sbase += drop
+    except e:
+        box.had_error = True
+        box.error_msg = String(e)
+    box.state.store[ordering=Ordering.RELEASE](A2F_JOB_READY)
+
+
 struct Audio2FaceResource(Resource, Movable):
     """ECS Resource hosting a live `Audio2Face` neural speech-to-ARKit-52 streaming runner
-    with per-entity isolated streaming buffers and temporal filter state."""
+    with per-entity isolated streaming buffers, move-safe heap-pinned storage, and
+    non-blocking async `JobPool` inference dispatch."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.anim.Audio2FaceResource")
 
-    var model: Audio2Face
+    var model_box: List[Audio2Face]
+    var model_lock_box: List[_A2fSpinLock]
+    var job_boxes: List[_A2fAsyncJobBox]
+    var job_handles: List[Int]
     var loaded: Bool
+    var async_enabled: Bool
     var model_dir: String
     var skin_to_arkit: List[Int]
     var frames_inferred: Int
+    var async_jobs_submitted: Int
+    var async_jobs_completed: Int
     var entity_streams: Dict[UInt64, A2fEntityStreamState]
 
     def __init__(out self):
-        self.model = Audio2Face()
+        self.model_box = List[Audio2Face](capacity=1)
+        self.model_box.append(Audio2Face())
+        self.model_lock_box = List[_A2fSpinLock](capacity=1)
+        self.model_lock_box.append(_A2fSpinLock())
+        self.job_boxes = List[_A2fAsyncJobBox](capacity=A2F_ASYNC_SLOTS)
+        self.job_handles = List[Int](length=A2F_ASYNC_SLOTS, fill=NO_JOB)
+        for _ in range(A2F_ASYNC_SLOTS):
+            self.job_boxes.append(_A2fAsyncJobBox())
         self.loaded = False
+        self.async_enabled = True
         self.model_dir = String()
         self.skin_to_arkit = List[Int]()
         self.frames_inferred = 0
+        self.async_jobs_submitted = 0
+        self.async_jobs_completed = 0
         self.entity_streams = Dict[UInt64, A2fEntityStreamState]()
 
     @staticmethod
@@ -1288,21 +1400,28 @@ struct Audio2FaceResource(Resource, Movable):
     def attach(mut self, var a2f: Audio2Face):
         self.model_dir = a2f.dir
         self.skin_to_arkit = _build_a2f_skin_map(a2f.skin.names)
-        self.model = a2f^
+        if len(self.model_box) == 0:
+            self.model_box.append(a2f^)
+        else:
+            self.model_box[0] = a2f^
         self.loaded = True
         self.frames_inferred = 0
         self.entity_streams.clear()
 
     def reset(mut self):
-        if self.loaded:
-            self.model.stream_reset()
+        if self.loaded and len(self.model_box) > 0:
+            self.model_lock_box[0].lock()
+            self.model_box[0].stream_reset()
+            self.model_lock_box[0].unlock()
         self.entity_streams.clear()
 
     def reset_entity(mut self, entity_bits: UInt64):
         """Resets isolated streaming state for a single entity without disturbing other speakers."""
         if entity_bits in self.entity_streams:
             try:
-                self.entity_streams[entity_bits].reset(self.model.skin.k, self.model.tongue.k)
+                var sk_k = self.model_box[0].skin.k if len(self.model_box) > 0 else 0
+                var tg_k = self.model_box[0].tongue.k if len(self.model_box) > 0 else 0
+                self.entity_streams[entity_bits].reset(sk_k, tg_k)
             except:
                 pass
 
@@ -1326,6 +1445,123 @@ struct Audio2FaceResource(Resource, Movable):
             return len(opt.value().sbuf)
         return 0
 
+    def _find_entity_job_slot(self, entity_bits: UInt64) -> Int:
+        for s in range(len(self.job_boxes)):
+            var st = self.job_boxes[s].state.load[ordering=Ordering.ACQUIRE]()
+            if st != A2F_JOB_IDLE and self.job_boxes[s].entity_bits == entity_bits:
+                return s
+        return -1
+
+    def _find_free_job_slot(self) -> Int:
+        for s in range(len(self.job_boxes)):
+            if self.job_boxes[s].state.load[ordering=Ordering.ACQUIRE]() == A2F_JOB_IDLE:
+                return s
+        return -1
+
+    def is_entity_busy(self, entity_bits: UInt64) -> Bool:
+        var slot = self._find_entity_job_slot(entity_bits)
+        if slot < 0:
+            return False
+        return self.job_boxes[slot].state.load[ordering=Ordering.ACQUIRE]() == A2F_JOB_RUNNING
+
+    def submit_pcm_async(
+        mut self,
+        mut pool: JobPool,
+        entity_bits: UInt64,
+        samples: List[Float32],
+        sample_rate: Int = 16000,
+        blend: Float32 = Float32(1.0),
+    ) -> Bool:
+        """Dispatches non-blocking background `Audio2Face` inference for `entity_bits` on `pool`."""
+        if len(samples) == 0:
+            return False
+        if self._find_entity_job_slot(entity_bits) >= 0:
+            return False
+        var slot = self._find_free_job_slot()
+        if slot < 0:
+            return False
+        var pcm16 = _resample_pcm_to_16k(samples, sample_rate)
+        var sk_k = self.model_box[0].skin.k if len(self.model_box) > 0 else 0
+        var tg_k = self.model_box[0].tongue.k if len(self.model_box) > 0 else 0
+        if not (entity_bits in self.entity_streams):
+            self.entity_streams[entity_bits] = A2fEntityStreamState(sk_k, tg_k)
+        var st = A2fEntityStreamState(sk_k, tg_k)
+        try:
+            st = self.entity_streams[entity_bits].copy()
+        except:
+            pass
+        st.total_samples_pushed += len(pcm16)
+
+        ref box = self.job_boxes[slot]
+        box.entity_bits = entity_bits
+        box.model_addr = Int(self.model_box.unsafe_ptr()) if len(self.model_box) > 0 else 0
+        box.lock_addr = Int(self.model_lock_box.unsafe_ptr()) if len(self.model_lock_box) > 0 else 0
+        box.loaded = self.loaded
+        box.pcm16 = pcm16^
+        box.stream_state = st^
+        box.result_clip = A2fClip()
+        box.blend = _f_clamp01(blend)
+        box.had_error = False
+        box.error_msg = String()
+        box.state.store[ordering=Ordering.RELEASE](A2F_JOB_RUNNING)
+        self.async_jobs_submitted += 1
+
+        var box_addr = Int(Pointer(to=self.job_boxes[slot]))
+        if pool.workers > 0 and pool.address != 0:
+            var handle = pool.create(_a2f_worker_entry, box_addr, chunks=1)
+            if handle == NO_JOB:
+                box.state.store[ordering=Ordering.RELEASE](A2F_JOB_IDLE)
+                return False
+            self.job_handles[slot] = handle
+            pool.submit(handle, priority=JOB_PRIO_LOW)
+        else:
+            _a2f_worker_entry(box_addr, 0)
+            self.job_handles[slot] = NO_JOB
+        return True
+
+    def poll_entity_async(
+        mut self, mut pool: JobPool, entity_bits: UInt64
+    ) -> Tuple[Bool, A2fClip, Float32, Bool]:
+        """Non-blocking poll for `entity_bits`: returns `(completed, clip, blend, had_error)`."""
+        var slot = self._find_entity_job_slot(entity_bits)
+        if slot < 0:
+            return (False, A2fClip(), Float32(1.0), False)
+        if self.job_boxes[slot].state.load[ordering=Ordering.ACQUIRE]() != A2F_JOB_READY:
+            return (False, A2fClip(), Float32(1.0), False)
+        var h = self.job_handles[slot]
+        if h != NO_JOB and pool.address != 0:
+            pool.wait(h)
+        self.job_handles[slot] = NO_JOB
+        ref box = self.job_boxes[slot]
+        self.entity_streams[entity_bits] = box.stream_state.copy()
+        var clip = A2fClip()
+        swap(clip, box.result_clip)
+        var blend = box.blend
+        var had_err = box.had_error
+        self.frames_inferred += clip.frames
+        self.async_jobs_completed += 1
+        box.entity_bits = 0
+        box.state.store[ordering=Ordering.RELEASE](A2F_JOB_IDLE)
+        return (True, clip^, blend, had_err)
+
+    def wait_entity_async(
+        mut self, mut pool: JobPool, entity_bits: UInt64
+    ) -> Tuple[Bool, A2fClip, Float32, Bool]:
+        """Blocks until `entity_bits`'s in-flight Audio2Face job completes and returns its result."""
+        var slot = self._find_entity_job_slot(entity_bits)
+        if slot < 0:
+            return (False, A2fClip(), Float32(1.0), False)
+        var h = self.job_handles[slot]
+        if h != NO_JOB and pool.address != 0:
+            pool.wait(h)
+        return self.poll_entity_async(pool, entity_bits)
+
+    def wait_all(mut self, mut pool: JobPool):
+        for s in range(len(self.job_handles)):
+            if self.job_handles[s] != NO_JOB and pool.address != 0:
+                pool.wait(self.job_handles[s])
+                self.job_handles[s] = NO_JOB
+
     def stream_push_pcm_for_entity(
         mut self, entity_bits: UInt64, samples: List[Float32], sample_rate: Int = 16000
     ) raises -> A2fClip:
@@ -1334,11 +1570,17 @@ struct Audio2FaceResource(Resource, Movable):
         if len(samples) == 0:
             return A2fClip()
         var pcm16 = _resample_pcm_to_16k(samples, sample_rate)
+        var sk_k = self.model_box[0].skin.k if len(self.model_box) > 0 else 0
+        var tg_k = self.model_box[0].tongue.k if len(self.model_box) > 0 else 0
         if not (entity_bits in self.entity_streams):
-            self.entity_streams[entity_bits] = A2fEntityStreamState(self.model.skin.k, self.model.tongue.k)
-        var st = self.entity_streams[entity_bits].copy()
+            self.entity_streams[entity_bits] = A2fEntityStreamState(sk_k, tg_k)
+        var st = A2fEntityStreamState(sk_k, tg_k)
+        try:
+            st = self.entity_streams[entity_bits].copy()
+        except:
+            pass
         st.total_samples_pushed += len(pcm16)
-        if not self.loaded:
+        if not self.loaded or len(self.model_box) == 0:
             for i in range(len(pcm16)):
                 st.sbuf.append(pcm16[i])
             if len(st.sbuf) > 16000:
@@ -1350,9 +1592,16 @@ struct Audio2FaceResource(Resource, Movable):
                 st.sbase += drop
             self.entity_streams[entity_bits] = st^
             return A2fClip()
-        st.load_into(self.model)
-        var clip = self.model.stream_push(pcm16)
-        st.save_from(self.model)
+        self.model_lock_box[0].lock()
+        var clip: A2fClip
+        try:
+            st.load_into(self.model_box[0])
+            clip = self.model_box[0].stream_push(pcm16)
+            st.save_from(self.model_box[0])
+        except e:
+            self.model_lock_box[0].unlock()
+            raise e^
+        self.model_lock_box[0].unlock()
         st.frames_inferred += clip.frames
         self.frames_inferred += clip.frames
         self.entity_streams[entity_bits] = st^
@@ -1360,12 +1609,19 @@ struct Audio2FaceResource(Resource, Movable):
 
     def stream_finish_for_entity(mut self, entity_bits: UInt64) raises -> A2fClip:
         """Flushes remaining buffered frames for a single entity's isolated Audio2Face stream."""
-        if not self.loaded or not (entity_bits in self.entity_streams):
+        if not self.loaded or len(self.model_box) == 0 or not (entity_bits in self.entity_streams):
             return A2fClip()
         var st = self.entity_streams[entity_bits].copy()
-        st.load_into(self.model)
-        var clip = self.model.stream_finish()
-        st.save_from(self.model)
+        self.model_lock_box[0].lock()
+        var clip: A2fClip
+        try:
+            st.load_into(self.model_box[0])
+            clip = self.model_box[0].stream_finish()
+            st.save_from(self.model_box[0])
+        except e:
+            self.model_lock_box[0].unlock()
+            raise e^
+        self.model_lock_box[0].unlock()
         st.frames_inferred += clip.frames
         self.frames_inferred += clip.frames
         self.entity_streams[entity_bits] = st^
@@ -1478,46 +1734,65 @@ struct VoiceMorphStream(Component, Copyable, Movable):
 def _sys_facial_rig_update(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
-    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    pool_ptr: Pointer[JobPool, MutAnyOrigin],
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
+    """Zero-allocation `for_each1` facial rig, async non-blocking Audio2Face dispatch,
+    and voice morph update."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
+    ref pool = pool_ptr[unsafe_offset=0]
     var dt = Float32(1.0 / 60.0)
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
         dt = ft_opt.value()[unsafe_offset=0].delta_seconds
     var audio_opt = resources.get_ptr[AudioServer]()
     var a2f_opt = resources.get_ptr_mut[Audio2FaceResource]()
-    var mask = world.bit_for[FacialRigComponent]()
-    var ents = world.query_entities(mask)
-    for i in range(len(ents)):
-        var e = ents[i]
-        var fp = world.get_ptr_mut[FacialRigComponent](e)
-        if fp:
-            ref fac = fp.value()[unsafe_offset=0]
-            var driven_by_voice = False
-            var vm_opt = world.get_ptr_mut[VoiceMorphStream](e)
-            if vm_opt:
-                ref vm = vm_opt.value()[unsafe_offset=0]
-                if vm.has_a2f_frame:
-                    fac.apply_a2f_frame(
-                        vm.a2f_arkit_frame,
-                        vm.a2f_blend,
-                        vm.a2f_tongue_frame,
-                        vm.a2f_jaw_mat,
-                        vm.a2f_eyes_deg,
-                    )
-                    vm.has_a2f_frame = False
-                    vm.frames_consumed += 1
-                    driven_by_voice = True
-                elif a2f_opt and a2f_opt.value()[unsafe_offset=0].loaded and len(vm.pcm_ring) > 0:
-                    ref a2f_res = a2f_opt.value()[unsafe_offset=0]
+
+    def _visit_fac(e: Entity, fp: Pointer[FacialRigComponent, MutAnyOrigin]) capturing:
+        ref w_ro = world_ptr[unsafe_offset=0]
+        ref fac = fp[unsafe_offset=0]
+        var e_bits = e.to_bits()
+        var driven_by_voice = False
+        var vm_opt = w_ro.get_ptr_mut[VoiceMorphStream](e)
+
+        # 1. Non-blocking poll of any finished async Audio2Face job for this entity
+        if a2f_opt:
+            ref a2f_poll = a2f_opt.value()[unsafe_offset=0]
+            var done_res = a2f_poll.poll_entity_async(pool, e_bits)
+            if done_res[0] and done_res[1].frames > 0:
+                var enq = fac.enqueue_a2f_clip(done_res[1], a2f_poll.skin_to_arkit, done_res[2])
+                if vm_opt:
+                    vm_opt.value()[unsafe_offset=0].frames_consumed += enq
+
+        if vm_opt:
+            ref vm = vm_opt.value()[unsafe_offset=0]
+            if vm.has_a2f_frame:
+                fac.apply_a2f_frame(
+                    vm.a2f_arkit_frame,
+                    vm.a2f_blend,
+                    vm.a2f_tongue_frame,
+                    vm.a2f_jaw_mat,
+                    vm.a2f_eyes_deg,
+                )
+                vm.has_a2f_frame = False
+                vm.frames_consumed += 1
+                driven_by_voice = True
+            elif a2f_opt and a2f_opt.value()[unsafe_offset=0].loaded and len(vm.pcm_ring) > 0:
+                ref a2f_res = a2f_opt.value()[unsafe_offset=0]
+                if a2f_res.async_enabled and pool.workers > 0 and pool.address != 0:
+                    if not a2f_res.is_entity_busy(e_bits):
+                        var pcm_chunk = vm.pcm_ring.copy()
+                        if a2f_res.submit_pcm_async(pool, e_bits, pcm_chunk, vm.sample_rate, vm.a2f_blend):
+                            vm.pcm_ring.clear()
+                    if fac.step_a2f_queue(dt):
+                        driven_by_voice = True
+                else:
                     var pcm_chunk = vm.pcm_ring.copy()
                     vm.pcm_ring.clear()
                     try:
-                        var clip = a2f_res.stream_push_pcm_for_entity(e.to_bits(), pcm_chunk, vm.sample_rate)
+                        var clip = a2f_res.stream_push_pcm_for_entity(e_bits, pcm_chunk, vm.sample_rate)
                         if clip.frames > 0:
                             var enq = fac.enqueue_a2f_clip(clip, a2f_res.skin_to_arkit, vm.a2f_blend)
                             vm.frames_consumed += enq
@@ -1528,35 +1803,37 @@ def _sys_facial_rig_update(
                             fac.drive_lip_sync_from_pcm(pcm_chunk, Float32(vm.sample_rate))
                             vm.frames_consumed += 1
                             driven_by_voice = True
-                elif fac.queued_a2f_frames() > 0:
-                    if fac.step_a2f_queue(dt):
-                        driven_by_voice = True
-                elif len(vm.pcm_ring) >= 64:
-                    fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
-                    vm.pcm_ring.clear()
-                    vm.frames_consumed += 1
-                    driven_by_voice = True
             elif fac.queued_a2f_frames() > 0:
                 if fac.step_a2f_queue(dt):
                     driven_by_voice = True
-            if (not driven_by_voice) and fac.audio_bus_drive and audio_opt:
-                ref srv = audio_opt.value()[unsafe_offset=0]
-                var telem = srv.reactive_telemetry()
-                var flux = max(Float32(0.0), telem.peak_level - telem.rms_level)
-                var zcr = min(
-                    Float32(0.8),
-                    telem.high_band / max(Float32(0.05), telem.sub_band + telem.mid_band + telem.high_band),
-                )
-                fac.drive_lip_sync_from_spectrum(
-                    telem.rms_level,
-                    telem.sub_band,
-                    telem.mid_band * Float32(0.55),
-                    telem.mid_band * Float32(0.45),
-                    telem.high_band,
-                    zcr,
-                    flux,
-                )
-            fac.step(dt)
+            elif len(vm.pcm_ring) >= 64:
+                fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
+                vm.pcm_ring.clear()
+                vm.frames_consumed += 1
+                driven_by_voice = True
+        elif fac.queued_a2f_frames() > 0:
+            if fac.step_a2f_queue(dt):
+                driven_by_voice = True
+        if (not driven_by_voice) and fac.audio_bus_drive and audio_opt:
+            ref srv = audio_opt.value()[unsafe_offset=0]
+            var telem = srv.reactive_telemetry()
+            var flux = max(Float32(0.0), telem.peak_level - telem.rms_level)
+            var zcr = min(
+                Float32(0.8),
+                telem.high_band / max(Float32(0.05), telem.sub_band + telem.mid_band + telem.high_band),
+            )
+            fac.drive_lip_sync_from_spectrum(
+                telem.rms_level,
+                telem.sub_band,
+                telem.mid_band * Float32(0.55),
+                telem.mid_band * Float32(0.45),
+                telem.high_band,
+                zcr,
+                flux,
+            )
+        fac.step(dt)
+
+    _ = world.for_each1[FacialRigComponent, _visit_fac]()
 
 
 struct FacialPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):

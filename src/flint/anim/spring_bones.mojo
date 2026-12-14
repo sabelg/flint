@@ -14,6 +14,7 @@ Upgrades in Flint v4:
 from std.math import abs, max, min, sqrt
 from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3
+from flint.core.serial import BlobReader, BlobWriter
 from flint.core.transform import Quat
 from flint.assets.model import NativeModel
 from flint.assets.manifest import ManifestBone, ManifestVolume
@@ -742,3 +743,85 @@ struct DirectSpringChain(Copyable, Movable):
         var rest_world_dir = self.last_root_rot.rotate(self.rest_local_offsets[c_idx]).normalized()
         var live_world_dir = (self.tails[c_idx] - self.heads[c_idx]).normalized()
         return rotation_between(rest_world_dir, live_world_dir).multiply(self.last_root_rot).normalized()
+
+    def write_bin(self, mut out: BlobWriter):
+        """Lossless binary snapshot codec for deterministic save/rollback roundtrips."""
+        var n = len(self.rest_local_offsets)
+        out.u32(UInt32(n))
+        for i in range(n):
+            out.vec3(self.rest_local_offsets[i])
+            out.f32(self.rest_lengths[i] if i < len(self.rest_lengths) else self.rest_local_offsets[i].length())
+            out.vec3(self.heads[i] if i < len(self.heads) else Vec3())
+            out.vec3(self.tails[i] if i < len(self.tails) else Vec3())
+            out.vec3(self.previous[i] if i < len(self.previous) else Vec3())
+        out.u32(UInt32(len(self.colliders)))
+        for i in range(len(self.colliders)):
+            out.vec3(self.colliders[i].local_center)
+            out.f32(self.colliders[i].radius)
+        out.u32(UInt32(len(self.capsule_colliders)))
+        for i in range(len(self.capsule_colliders)):
+            out.vec3(self.capsule_colliders[i].local_a)
+            out.vec3(self.capsule_colliders[i].local_b)
+            out.f32(self.capsule_colliders[i].radius)
+        out.f32(self.stiffness)
+        out.f32(self.drag)
+        out.f32(self.gravity)
+        out.f32(self.wind_scale)
+        out.f32(self.link_radius)
+        out.f32(self.max_root_step)
+        out.f32(self.max_cone_angle_rad)
+        out.f32(self.accumulator)
+        out.vec3(self.last_root_pos)
+        out.quat(self.last_root_rot)
+        out.boolean(self.ready)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader) raises -> Self:
+        var n = Int(reader.u32())
+        if reader.failed or n < 0 or n > 4096:
+            raise Error("DirectSpringChain: invalid link count")
+        var offsets = List[Vec3](capacity=n)
+        var lengths = List[Float32](capacity=n)
+        var heads = List[Vec3](capacity=n)
+        var tails = List[Vec3](capacity=n)
+        var prevs = List[Vec3](capacity=n)
+        for _ in range(n):
+            offsets.append(reader.vec3())
+            lengths.append(reader.f32())
+            heads.append(reader.vec3())
+            tails.append(reader.vec3())
+            prevs.append(reader.vec3())
+        var chain = Self(offsets)
+        chain.rest_lengths = lengths^
+        chain.heads = heads^
+        chain.tails = tails^
+        chain.previous = prevs^
+        var ns = Int(reader.u32())
+        if reader.failed or ns < 0 or ns > 1024:
+            raise Error("DirectSpringChain: invalid sphere collider count")
+        for _ in range(ns):
+            var lc = reader.vec3()
+            var r = reader.f32()
+            chain.colliders.append(DirectSpringSphereCollider(lc, r))
+        var nc = Int(reader.u32())
+        if reader.failed or nc < 0 or nc > 1024:
+            raise Error("DirectSpringChain: invalid capsule collider count")
+        for _ in range(nc):
+            var la = reader.vec3()
+            var lb = reader.vec3()
+            var r = reader.f32()
+            chain.capsule_colliders.append(DirectSpringCapsuleCollider(la, lb, r))
+        chain.stiffness = reader.f32()
+        chain.drag = reader.f32()
+        chain.gravity = reader.f32()
+        chain.wind_scale = reader.f32()
+        chain.link_radius = reader.f32()
+        chain.max_root_step = reader.f32()
+        chain.max_cone_angle_rad = reader.f32()
+        chain.accumulator = reader.f32()
+        chain.last_root_pos = reader.vec3()
+        chain.last_root_rot = reader.quat()
+        chain.ready = reader.boolean()
+        if reader.failed:
+            raise Error("DirectSpringChain: truncated binary payload")
+        return chain^

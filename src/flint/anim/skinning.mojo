@@ -77,7 +77,11 @@ from flint.core.jobs import JobPool, default_worker_count
 from flint.core.ecs import run_parallel_ctx
 from flint.assets.manifest import ManifestRbfDriver
 from flint.assets.model import NativeModel, NativeSkin
-from flint.anim.correctives import RbfPoseCenter, RbfPoseDriver
+from flint.anim.correctives import (
+    RbfPoseDriver,
+    bind_manifest_rbf_driver as _bind_manifest_rbf_driver,
+    bind_manifest_rbf_drivers as _bind_manifest_rbf_drivers,
+)
 from flint.anim.pose import Pose
 
 comptime SKIN_LBS: Int = 0
@@ -571,55 +575,12 @@ def skin_tangent_n(
 def bind_manifest_rbf_driver(model: NativeModel, spec: ManifestRbfDriver) -> RbfPoseDriver:
     """Binds a `ManifestRbfDriver` specification onto `model`'s node and morph-target indices
     and precomputes `Phi^-1` / `W = Phi^-1 * Y` for zero-allocation corrective evaluation."""
-    var drv = RbfPoseDriver(-1, spec.use_twist)
-    var d_nodes = List[Int]()
-    for i in range(len(spec.driver_bones)):
-        var ni = model.find_node(spec.driver_bones[i])
-        if ni >= 0:
-            d_nodes.append(ni)
-    if len(d_nodes) == 0 and spec.bone.byte_length() > 0:
-        var ni = model.find_node(spec.bone)
-        if ni >= 0:
-            d_nodes.append(ni)
-    if len(d_nodes) == 0:
-        return drv^
-    drv.set_driver_nodes(d_nodes)
-
-    var m_targets = List[Int]()
-    for i in range(len(spec.morphs)):
-        var m_idx = -1
-        for k in range(len(model.morph_names)):
-            if model.morph_names[k] == spec.morphs[i]:
-                m_idx = k
-                break
-        if m_idx >= 0:
-            m_targets.append(m_idx)
-    if len(m_targets) == 0:
-        return drv^
-    drv.morph_targets = m_targets.copy()
-
-    var k_morphs = len(m_targets)
-    for ci in range(len(spec.centers)):
-        ref c = spec.centers[ci]
-        var w = List[Float32](length=k_morphs, fill=Float32(0.0))
-        for mi in range(min(k_morphs, len(c.target_weights))):
-            w[mi] = c.target_weights[mi]
-        if len(c.channels) > 0:
-            drv.centers.append(RbfPoseCenter.multi(c.channels.copy(), w^))
-        else:
-            drv.centers.append(RbfPoseCenter(c.swing_x, c.swing_z, c.twist, w^))
-    drv.finalize(spec.sigma)
-    return drv^
+    return _bind_manifest_rbf_driver(model, spec)
 
 
 def bind_manifest_rbf_drivers(model: NativeModel, specs: List[ManifestRbfDriver]) -> List[RbfPoseDriver]:
     """Binds every `ManifestRbfDriver` from a manifest onto `model`."""
-    var out = List[RbfPoseDriver](capacity=len(specs))
-    for i in range(len(specs)):
-        var drv = bind_manifest_rbf_driver(model, specs[i])
-        if drv.is_bound:
-            out.append(drv^)
-    return out^
+    return _bind_manifest_rbf_drivers(model, specs)
 
 
 def evaluate_manifest_rbf_drivers(mut drivers: List[RbfPoseDriver], mut model: NativeModel):

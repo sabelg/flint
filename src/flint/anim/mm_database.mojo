@@ -472,16 +472,46 @@ struct MmDatabase(Copyable, Movable):
         return (self.nframes + MM_BOUND_LR - 1) // MM_BOUND_LR
 
     def normalize_query(self, query: List[Float32]) -> List[Float32]:
-        var q = List[Float32](length=self.nfeatures, fill=0)
-        for j in range(self.nfeatures):
-            q[j] = (query[j] - self.features_offset[j]) / self.features_scale[j]
+        var nf = self.nfeatures
+        var q = List[Float32](length=nf, fill=0)
+        if nf <= 0:
+            return q^
+        var q_in = query.unsafe_ptr()
+        var q_out = q.unsafe_ptr()
+        var off_p = self.features_offset.unsafe_ptr()
+        var sc_p = self.features_scale.unsafe_ptr()
+        var j = 0
+        while j + MM_LANES <= nf:
+            var v = (
+                q_in.unsafe_load[width=MM_LANES](j) - off_p.unsafe_load[width=MM_LANES](j)
+            ) / sc_p.unsafe_load[width=MM_LANES](j)
+            q_out.unsafe_store[width=MM_LANES](j, v)
+            j += MM_LANES
+        while j < nf:
+            q_out[unsafe_offset=j] = (q_in[unsafe_offset=j] - off_p[unsafe_offset=j]) / sc_p[unsafe_offset=j]
+            j += 1
         return q^
 
     def normalize_query_into(self, query: List[Float32], mut scratch: MmSearchScratch):
-        """Zero-allocation query normalization into a reusable `MmSearchScratch` buffer."""
-        scratch.ensure(self.nfeatures)
-        for j in range(self.nfeatures):
-            scratch.q_norm[j] = (query[j] - self.features_offset[j]) / self.features_scale[j]
+        """Zero-allocation SIMD8 query normalization into a reusable `MmSearchScratch` buffer."""
+        var nf = self.nfeatures
+        scratch.ensure(nf)
+        if nf <= 0:
+            return
+        var q_in = query.unsafe_ptr()
+        var q_out = scratch.q_norm.unsafe_ptr()
+        var off_p = self.features_offset.unsafe_ptr()
+        var sc_p = self.features_scale.unsafe_ptr()
+        var j = 0
+        while j + MM_LANES <= nf:
+            var v = (
+                q_in.unsafe_load[width=MM_LANES](j) - off_p.unsafe_load[width=MM_LANES](j)
+            ) / sc_p.unsafe_load[width=MM_LANES](j)
+            q_out.unsafe_store[width=MM_LANES](j, v)
+            j += MM_LANES
+        while j < nf:
+            q_out[unsafe_offset=j] = (q_in[unsafe_offset=j] - off_p[unsafe_offset=j]) / sc_p[unsafe_offset=j]
+            j += 1
 
     def denormalized_feature(self, frame: Int, j: Int) -> Float32:
         return self.features[frame * self.nfeatures + j] * self.features_scale[j] + self.features_offset[j]
@@ -561,10 +591,10 @@ struct MmDatabase(Copyable, Movable):
 
         for g in range(g_start, g_end):
             var g_soa_base = g * nf * MM_LANES
-            var acc = MM_F8(0.0)
+            var acc = MM_F8(transition_cost)
             for d in range(nf):
                 var col = soa_ptr.unsafe_load[width=MM_LANES](g_soa_base + d * MM_LANES)
-                var diff = col - MM_F8(q_ptr[unsafe_offset=d])
+                var diff = MM_F8(q_ptr[unsafe_offset=d]) - col
                 acc += diff * diff
 
             var frame0 = g * MM_LANES
@@ -584,7 +614,7 @@ struct MmDatabase(Copyable, Movable):
                     ):
                         excluded = True
                     if not excluded:
-                        var cost = acc[lane] + transition_cost
+                        var cost = acc[lane]
                         if query_stance >= 0 and has_stances and self.frame_stances[idx] != query_stance:
                             cost += stance_mismatch_cost
                         if idx == cont_idx:
@@ -918,15 +948,57 @@ struct MmDatabase(Copyable, Movable):
     def _box_cost_ptr(
         self, q_ptr: Pointer[Float32, ImmutAnyOrigin], lo: List[Float32], hi: List[Float32], box: Int, start: Float32, best: Float32
     ) -> Float32:
+        """SIMD8-vectorized AABB lower-bound distance evaluation over all `nfeatures` channels."""
         var c = start
+        if c >= best:
+            return c
         var nf = self.nfeatures
         var base = box * nf
-        for j in range(nf):
+        var lo_ptr = lo.unsafe_ptr().unsafe_offset(base)
+        var hi_ptr = hi.unsafe_ptr().unsafe_offset(base)
+        var acc = MM_F8(0.0)
+        var j = 0
+        while j + MM_LANES <= nf:
+            var v = q_ptr.unsafe_load[width=MM_LANES](j)
+            var vlo = lo_ptr.unsafe_load[width=MM_LANES](j)
+            var vhi = hi_ptr.unsafe_load[width=MM_LANES](j)
+            var cl = min(max(v, vlo), vhi)
+            var d = v - cl
+            acc += d * d
+            var cur = c + acc.reduce_add()
+            if cur >= best:
+                return cur * Float32(0.999999)
+            j += MM_LANES
+        c += acc.reduce_add()
+        while j < nf:
             var v = q_ptr[unsafe_offset=j]
-            var cl = min(max(v, lo[base + j]), hi[base + j])
-            c += (v - cl) * (v - cl)
+            var cl = min(max(v, lo_ptr[unsafe_offset=j]), hi_ptr[unsafe_offset=j])
+            var d = v - cl
+            c += d * d
             if c >= best:
-                break
+                return c * Float32(0.999999)
+            j += 1
+        return c * Float32(0.999999)
+
+    @always_inline
+    def frame_cost_simd8_ptr(
+        self, q_ptr: Pointer[Float32, ImmutAnyOrigin], i: Int, start: Float32 = Float32(0.0)
+    ) -> Float32:
+        """SIMD8-vectorized feature distance evaluation for a single database frame `i`."""
+        var nf = self.nfeatures
+        var base = i * nf
+        var f_ptr = self.features.unsafe_ptr().unsafe_offset(base)
+        var acc = MM_F8(0.0)
+        var j = 0
+        while j + MM_LANES <= nf:
+            var d = q_ptr.unsafe_load[width=MM_LANES](j) - f_ptr.unsafe_load[width=MM_LANES](j)
+            acc += d * d
+            j += MM_LANES
+        var c = start + acc.reduce_add()
+        while j < nf:
+            var d = q_ptr[unsafe_offset=j] - f_ptr[unsafe_offset=j]
+            c += d * d
+            j += 1
         return c
 
     @always_inline
@@ -1138,8 +1210,15 @@ struct MmDatabaseBuilder(Movable):
         self.skeleton = skeleton^
         self.db.resolve_bones()
 
-    def add_clip(mut self, clip: RetargetClip, mirror: Bool = False, start: Int = 0, stop: Int = -1):
-        """Appends frames [start, stop) of `clip` (resampled to 60 Hz) as one range."""
+    def add_clip(
+        mut self,
+        clip: RetargetClip,
+        mirror: Bool = False,
+        start: Int = 0,
+        stop: Int = -1,
+        stance: Int = 0,
+    ):
+        """Appends frames [start, stop) of `clip` (resampled to 60 Hz) as one range with `stance` tag."""
         var sk = self.skeleton.copy()
         var nj = sk.count()
         var s_end = clip.frame_count() if stop < 0 else min(stop, clip.frame_count())
@@ -1263,6 +1342,12 @@ struct MmDatabaseBuilder(Movable):
             self.db.vel.append(vel[i])
             self.db.rot.append(qr[i])
             self.db.ang.append(ang[i])
+        var clip_idx = len(self.db.range_starts)
+        for f in range(nf):
+            self.db.frame_clip_indices.append(clip_idx)
+            self.db.frame_source_indices.append(f)
+            self.db.frame_times.append(Float32(f) / MM_FPS)
+            self.db.frame_stances.append(stance)
         self.db.nframes += nf
         self.db.range_starts.append(first)
         self.db.range_stops.append(first + nf)

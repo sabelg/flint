@@ -43,7 +43,7 @@ from flint.anim.mm_springs import (
     mm_simple_spring_scalar, mm_simple_spring_quat, mm_spring_character_update, mm_damp_adjustment_vec,
     mm_damp_adjustment_quat,
 )
-from flint.anim.mm_database import MmDatabase, MmSearchScratch, MM_BIG
+from flint.anim.mm_database import MmDatabase, MmSearchScratch, MM_BIG, MM_LANES
 from flint.anim.lmm import LmmNetworks
 
 comptime _RAD2DEG: Float32 = 57.29577951308232
@@ -431,11 +431,29 @@ struct MmController(Copyable, Movable):
 
     def _build_query(mut self):
         var nf = self.db.nfeatures
-        for j in range(15):
-            if self.lmm_enabled:
-                self.query[j] = self.features_curr[j] * self.db.features_scale[j] + self.db.features_offset[j]
-            else:
-                self.query[j] = self.db.denormalized_feature(self.frame_index, j)
+        if nf >= 15 and len(self.db.features_scale) >= 15 and len(self.db.features_offset) >= 15:
+            var q_out = self.query.unsafe_ptr()
+            var sc_p = self.db.features_scale.unsafe_ptr()
+            var of_p = self.db.features_offset.unsafe_ptr()
+            var src_p = (
+                self.features_curr.unsafe_ptr()
+                if self.lmm_enabled
+                else self.db.features.unsafe_ptr().unsafe_offset(self.frame_index * nf)
+            )
+            # SIMD8 denormalize first 8 channels + scalar tail for channels 8..14
+            var v8 = (
+                src_p.unsafe_load[width=MM_LANES](0) * sc_p.unsafe_load[width=MM_LANES](0)
+                + of_p.unsafe_load[width=MM_LANES](0)
+            )
+            q_out.unsafe_store[width=MM_LANES](0, v8)
+            for j in range(MM_LANES, 15):
+                q_out[unsafe_offset=j] = src_p[unsafe_offset=j] * sc_p[unsafe_offset=j] + of_p[unsafe_offset=j]
+        else:
+            for j in range(min(15, nf)):
+                if self.lmm_enabled:
+                    self.query[j] = self.features_curr[j] * self.db.features_scale[j] + self.db.features_offset[j]
+                else:
+                    self.query[j] = self.db.denormalized_feature(self.frame_index, j)
         var rp = self.out.pos[0]
         var rr = self.out.rot[0]
         var k = 15
@@ -449,7 +467,13 @@ struct MmController(Copyable, Movable):
             self.query[k] = d.x
             self.query[k + 1] = d.z
             k += 2
-        _ = nf
+
+    def evaluate_feature_cost_simd8(mut self, frame: Int) -> Float32:
+        """Evaluates SIMD8 feature distance between the current normalized query and `frame`."""
+        if frame < 0 or frame >= self.db.nframes or self.db.nfeatures <= 0:
+            return MM_BIG
+        self.db.normalize_query_into(self.query, self.search_scratch)
+        return self.db.frame_cost_simd8_ptr(self.search_scratch.ptr(), frame)
 
     # ------------------------------------------------------------------ per frame
 

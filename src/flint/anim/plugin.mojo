@@ -18,7 +18,13 @@ from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.anim.animator import Animator
 from flint.anim.correctives import PostIkDeformationStack, RbfPoseCenter, RbfPoseDriver
-from flint.anim.facial import Audio2FaceResource, FacialPlugin, FacialRigComponent, VoiceMorphStream
+from flint.anim.facial import (
+    Audio2FaceResource,
+    FacialPlugin,
+    FacialRigComponent,
+    VoiceMorphStream,
+    _sys_facial_rig_update,
+)
 from flint.anim.flanim_ecs import (
     BoneSocketAttachment,
     RAGDOLL_SM_ACTIVE_PD,
@@ -66,6 +72,7 @@ from flint.app.engine_app import (
 from flint.assets.asset_ref import AssetRef
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
+from flint.assets.manifest import AssetManifest
 from flint.assets.model import NativeModel
 from flint.audio.server import AudioServer
 from flint.core.ecs import run_parallel_ctx
@@ -187,6 +194,9 @@ struct AnimAssetCache(Resource, Movable):
     var rig_ids: List[UInt64]
     var rigs: List[FrigRigDef]
     var rig_versions: List[Int]
+    var manifest_model_ids: List[UInt64]
+    var manifests: List[AssetManifest]
+    var manifest_versions: List[Int]
 
     def __init__(out self):
         self.model_ids = List[UInt64]()
@@ -199,6 +209,9 @@ struct AnimAssetCache(Resource, Movable):
         self.rig_ids = List[UInt64]()
         self.rigs = List[FrigRigDef]()
         self.rig_versions = List[Int]()
+        self.manifest_model_ids = List[UInt64]()
+        self.manifests = List[AssetManifest]()
+        self.manifest_versions = List[Int]()
 
     def register_model(mut self, model_id: UInt64, var model: NativeModel):
         var idx = self.find_model(model_id)
@@ -209,6 +222,30 @@ struct AnimAssetCache(Resource, Movable):
         self.model_ids.append(model_id)
         self.models.append(model^)
         self.model_versions.append(1)
+
+    def register_manifest(mut self, model_id: UInt64, var manifest: AssetManifest):
+        """Registers an `AssetManifest` for `model_id` so `AnimPlugin` auto-binds its
+        `rbf_drivers`, `correctives`, and helper joints into `PostIkDeformationComponent`."""
+        var idx = self.find_manifest(model_id)
+        if idx >= 0:
+            self.manifests[idx] = manifest^
+            self.manifest_versions[idx] += 1
+            return
+        self.manifest_model_ids.append(model_id)
+        self.manifests.append(manifest^)
+        self.manifest_versions.append(1)
+
+    def register_model_with_manifest(
+        mut self, model_id: UInt64, var model: NativeModel, var manifest: AssetManifest
+    ):
+        self.register_model(model_id, model^)
+        self.register_manifest(model_id, manifest^)
+
+    def find_manifest(self, model_id: UInt64) -> Int:
+        for i in range(len(self.manifest_model_ids)):
+            if self.manifest_model_ids[i] == model_id:
+                return i
+        return -1
 
     def find_model(self, model_id: UInt64) -> Int:
         for i in range(len(self.model_ids)):
@@ -735,10 +772,14 @@ struct AnimatorComponent(SerializableComponent):
         return out^
 
 
-struct PhysicalAnimComponent(Component, Copyable, Movable):
-    """ECS component driving two-way `PhysicsWorld`-hosted `PhysicalAnimator` (`PA_BLEND` + `PA_FALLEN`)."""
+struct PhysicalAnimComponent(SerializableComponent):
+    """ECS component driving two-way `PhysicsWorld`-hosted `PhysicalAnimator` (`PA_BLEND` + `PA_FALLEN`)
+    with lossless binary save/rollback serialization."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.PhysicalAnimComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "PhysicalAnimComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("APHA")
+    comptime SCHEMA_VERSION: Int = 1
 
     var animator: PhysicalAnimator
     var pelvis_syncs_transform: Bool
@@ -753,6 +794,49 @@ struct PhysicalAnimComponent(Component, Copyable, Movable):
         self.animator = animator^
         self.pelvis_syncs_transform = pelvis_syncs_transform
         self.enabled = enabled
+
+    def write_bin(self, mut out: BlobWriter):
+        out.boolean(self.pelvis_syncs_transform)
+        out.boolean(self.enabled)
+        self.animator.write_bin(out)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var sync_t = reader.boolean()
+        var en = reader.boolean()
+        var pa = PhysicalAnimator.read_bin(reader)
+        if reader.failed:
+            raise Error("PhysicalAnimComponent: truncated binary blob")
+        return Self(pa^, sync_t, en)
+
+    def write_json(self) -> String:
+        return (
+            "{\"state\": " + String(self.animator.state)
+            + ", \"pelvis_syncs_transform\": " + ("true" if self.pelvis_syncs_transform else "false")
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"hit_halflife\": " + _f32_s(self.animator.hit_halflife)
+            + ", \"weight_gain\": " + _f32_s(self.animator.weight_gain)
+            + ", \"knockdown_impulse\": " + _f32_s(self.animator.knockdown_impulse)
+            + ", \"fall_distance\": " + _f32_s(self.animator.fall_distance)
+            + ", \"hits\": " + String(self.animator.hits)
+            + ", \"falls\": " + String(self.animator.falls)
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var pa = PhysicalAnimator()
+        pa.state = doc.integer(doc.object_get(node, "state"), PA_IDLE)
+        pa.hit_halflife = Float32(doc.number(doc.object_get(node, "hit_halflife"), 0.3))
+        pa.weight_gain = Float32(doc.number(doc.object_get(node, "weight_gain"), 1.5))
+        pa.knockdown_impulse = Float32(doc.number(doc.object_get(node, "knockdown_impulse"), 160.0))
+        pa.fall_distance = Float32(doc.number(doc.object_get(node, "fall_distance"), 0.45))
+        pa.hits = doc.integer(doc.object_get(node, "hits"), 0)
+        pa.falls = doc.integer(doc.object_get(node, "falls"), 0)
+        var sync_t = doc.boolean(doc.object_get(node, "pelvis_syncs_transform"), True)
+        var en = doc.boolean(doc.object_get(node, "enabled"), True)
+        return Self(pa^, sync_t, en)
 
 
 struct RagdollComponent(SerializableComponent):
@@ -1109,8 +1193,9 @@ def _bone_socket_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: In
                 bs.skeleton_entity = pe
 
 
-struct SecondaryMotionComponent(Component, Copyable, Movable):
-    """Per-entity spring-bone secondary motion chain (hair, cape, tail, props).
+struct SecondaryMotionComponent(SerializableComponent):
+    """Per-entity spring-bone secondary motion chain (hair, cape, tail, props) with
+    lossless binary save/rollback serialization.
 
     Steps automatically in `STAGE_UPDATE` after foot-planting. When
     `target_bone_nodes` is populated, simulated link orientations are written
@@ -1118,6 +1203,9 @@ struct SecondaryMotionComponent(Component, Copyable, Movable):
     """
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.SecondaryMotionComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "SecondaryMotionComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("ASMC")
+    comptime SCHEMA_VERSION: Int = 1
 
     var chain: DirectSpringChain
     var target_bone_nodes: List[Int]
@@ -1149,6 +1237,85 @@ struct SecondaryMotionComponent(Component, Copyable, Movable):
         self.enabled = copy.enabled
         self.steps_executed = copy.steps_executed
 
+    def write_bin(self, mut out: BlobWriter):
+        self.chain.write_bin(out)
+        out.u32(UInt32(len(self.target_bone_nodes)))
+        for i in range(len(self.target_bone_nodes)):
+            out.integer(self.target_bone_nodes[i])
+        out.vec3(self.root_local_offset)
+        out.vec3(self.wind)
+        out.boolean(self.enabled)
+        out.integer(self.steps_executed)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var ch = DirectSpringChain.read_bin(reader)
+        var nt = Int(reader.u32())
+        if reader.failed or nt < 0 or nt > 4096:
+            raise Error("SecondaryMotionComponent: invalid target_bone_nodes count")
+        var nodes = List[Int](capacity=nt)
+        for _ in range(nt):
+            nodes.append(reader.integer())
+        var r_off = reader.vec3()
+        var wnd = reader.vec3()
+        var en = reader.boolean()
+        var steps = reader.integer()
+        if reader.failed:
+            raise Error("SecondaryMotionComponent: truncated binary blob")
+        var comp = Self(ch^, nodes^, r_off, wnd, en)
+        comp.steps_executed = steps
+        return comp^
+
+    def write_json(self) -> String:
+        var offs_s = String("[")
+        for i in range(len(self.chain.rest_local_offsets)):
+            if i > 0:
+                offs_s += ", "
+            offs_s += _vec3_json(self.chain.rest_local_offsets[i])
+        offs_s += "]"
+        var nodes_s = String("[")
+        for i in range(len(self.target_bone_nodes)):
+            if i > 0:
+                nodes_s += ", "
+            nodes_s += String(self.target_bone_nodes[i])
+        nodes_s += "]"
+        return (
+            "{\"rest_local_offsets\": " + offs_s
+            + ", \"target_bone_nodes\": " + nodes_s
+            + ", \"root_local_offset\": " + _vec3_json(self.root_local_offset)
+            + ", \"wind\": " + _vec3_json(self.wind)
+            + ", \"stiffness\": " + _f32_s(self.chain.stiffness)
+            + ", \"drag\": " + _f32_s(self.chain.drag)
+            + ", \"gravity\": " + _f32_s(self.chain.gravity)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"steps_executed\": " + String(self.steps_executed)
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var offs = List[Vec3]()
+        var onode = doc.object_get(node, "rest_local_offsets")
+        if onode >= 0:
+            for i in range(min(4096, doc.array_size(onode))):
+                offs.append(_read_vec3_json(doc, doc.at(onode, i), Vec3(0.0, -0.1, 0.0)))
+        var nodes = List[Int]()
+        var nnode = doc.object_get(node, "target_bone_nodes")
+        if nnode >= 0:
+            for i in range(min(4096, doc.array_size(nnode))):
+                nodes.append(doc.integer(doc.at(nnode, i), -1))
+        var stiff = Float32(doc.number(doc.object_get(node, "stiffness"), 18.0))
+        var drag = Float32(doc.number(doc.object_get(node, "drag"), 0.14))
+        var grav = Float32(doc.number(doc.object_get(node, "gravity"), -6.5))
+        var ch = DirectSpringChain(offs, stiffness=stiff, drag=drag, gravity=grav)
+        var r_off = _read_vec3_json(doc, doc.object_get(node, "root_local_offset"), Vec3())
+        var wnd = _read_vec3_json(doc, doc.object_get(node, "wind"), Vec3())
+        var en = doc.boolean(doc.object_get(node, "enabled"), True)
+        var comp = Self(ch^, nodes^, r_off, wnd, en)
+        comp.steps_executed = doc.integer(doc.object_get(node, "steps_executed"), 0)
+        return comp^
+
 
 struct PostIkDeformationComponent(SerializableComponent):
     """Per-entity post-IK deformation stage (`HelperJoints -> RbfPoseDriver -> Correctives`)
@@ -1161,6 +1328,8 @@ struct PostIkDeformationComponent(SerializableComponent):
 
     var stack: PostIkDeformationStack
     var enabled: Bool
+    var bound_manifest_model_id: UInt64
+    var bound_manifest_version: Int
 
     def __init__(
         out self,
@@ -1169,10 +1338,14 @@ struct PostIkDeformationComponent(SerializableComponent):
     ):
         self.stack = stack^
         self.enabled = enabled
+        self.bound_manifest_model_id = 0
+        self.bound_manifest_version = 0
 
     def __init__(out self, *, copy: Self):
         self.stack = copy.stack.copy()
         self.enabled = copy.enabled
+        self.bound_manifest_model_id = copy.bound_manifest_model_id
+        self.bound_manifest_version = copy.bound_manifest_version
 
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.enabled)
@@ -1982,7 +2155,7 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[SkeletonComponent](world)
     _register_non_trivial_anim[AnimatorComponent](world)
     _register_non_trivial_anim[RagdollComponent](world)
-    _ = world.register_component[PhysicalAnimComponent]()
+    _register_non_trivial_anim[PhysicalAnimComponent](world)
     _register_non_trivial_anim[BoneSocketComponent](world)
     _register_non_trivial_anim[RigComponent](world)
     _register_non_trivial_anim[NeuralInbetweenComponent](world)
@@ -1992,16 +2165,17 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[TwoHandGripComponent](world)
     _register_non_trivial_anim[FourBarLinkageComponent](world)
     _register_non_trivial_anim[DigitigradeLegComponent](world)
+    _register_non_trivial_anim[SecondaryMotionComponent](world)
     _ = world.register_component[VoiceMorphStream]()
-    _ = world.register_component[SecondaryMotionComponent]()
     _ = world.register_component[MotionMatchingComponent]()
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
-    """Registers all 12 animation `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 14 animation `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[SkeletonComponent]()
     reg.register[AnimatorComponent]()
     reg.register[RagdollComponent]()
+    reg.register[PhysicalAnimComponent]()
     reg.register[BoneSocketComponent]()
     reg.set_slot_hooks[BoneSocketComponent](
         _bone_socket_write_bin_slots,
@@ -2016,6 +2190,7 @@ def register_anim_codecs(mut reg: ComponentRegistry):
     reg.register[TwoHandGripComponent]()
     reg.register[FourBarLinkageComponent]()
     reg.register[DigitigradeLegComponent]()
+    reg.register[SecondaryMotionComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -3061,6 +3236,11 @@ def _sys_anim_motion_matching(
                 else:
                     ac_mm.foot_in_stance[0] = mm.last_contacts[0]
                     ac_mm.foot_in_stance[1] = mm.last_contacts[1]
+                # Blend upper-body / masked / additive Animator.layers cleanly on top of MmController locomotion (#047/#048)
+                if ac_mm.animator.configured() and len(ac_mm.animator.graph.layers) > 0:
+                    ac_mm.animator.apply_layers_to_skeleton(
+                        sk.skeleton, cache.models[m_idx], m_idx, dt, advance_layers=not ac_mm.bound
+                    )
             if lmm_res[0] and lt_opt and not mm.clamp_to_kcc:
                 lt_opt.value()[unsafe_offset=0].translation = lmm_res[1]
                 lt_opt.value()[unsafe_offset=0].rotation = lmm_res[2].normalized()
@@ -3261,15 +3441,17 @@ def _sys_anim_post_ik_deformation(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
     _pool_ptr: Pointer[JobPool, MutAnyOrigin],
-    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
     """Post-IK deformation stage executing:
-    1. `HelperJoints -> RbfPoseDriver -> Correctives` (`PostIkDeformationComponent`).
-    2. `FacialRigComponent` hybrid jaw/eye bone & additive `skel.pose.morphs` sync
+    1. Auto-binding `AssetManifest.rbf_drivers` / `correctives` / helper joints from `AnimAssetCache`.
+    2. `HelperJoints -> RbfPoseDriver -> Correctives` (`PostIkDeformationComponent`).
+    3. `FacialRigComponent` hybrid jaw/eye bone & additive `skel.pose.morphs` sync
        (never clobbering post-IK morphs and never mutating shared `AnimAssetCache.models`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
+    ref cmds = cmds_ptr[unsafe_offset=0]
     var cache_opt = resources.get_ptr[AnimAssetCache]()
     if not cache_opt:
         return
@@ -3287,9 +3469,47 @@ def _sys_anim_post_ik_deformation(
         var m_idx = cache.find_model(sk.model_id)
         if m_idx < 0:
             return
+        var mf_idx = cache.find_manifest(sk.model_id)
+        if mf_idx >= 0:
+            var mf_ver = cache.manifest_versions[mf_idx]
+            if dc.bound_manifest_model_id != sk.model_id or dc.bound_manifest_version != mf_ver:
+                _ = dc.stack.bind_manifest(cache.models[m_idx], m_idx + mf_ver * 65536, cache.manifests[mf_idx])
+                dc.bound_manifest_model_id = sk.model_id
+                dc.bound_manifest_version = mf_ver
         dc.stack.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
 
     _ = world.for_each2[PostIkDeformationComponent, SkeletonComponent, _visit_def]()
+
+    # Auto-bind & attach `PostIkDeformationComponent` for SkeletonComponents whose registered
+    # `AssetManifest` declares `rbf_drivers` or `correctives` (#046)
+    if len(cache.manifests) > 0:
+        def _visit_skel_manifest(
+            e: Entity,
+            sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
+        ) capturing:
+            ref w_ro = world_ptr[unsafe_offset=0]
+            if w_ro.has[PostIkDeformationComponent](e):
+                return
+            ref sk = sk_ptr[unsafe_offset=0]
+            var mf_idx = cache.find_manifest(sk.model_id)
+            if mf_idx < 0:
+                return
+            ref mf = cache.manifests[mf_idx]
+            if len(mf.rbf_drivers) == 0 and len(mf.correctives) == 0:
+                return
+            var m_idx = cache.find_model(sk.model_id)
+            if m_idx < 0:
+                return
+            var mf_ver = cache.manifest_versions[mf_idx]
+            var dc = PostIkDeformationComponent()
+            var bound_cnt = dc.stack.bind_manifest(cache.models[m_idx], m_idx + mf_ver * 65536, mf)
+            if bound_cnt > 0:
+                dc.bound_manifest_model_id = sk.model_id
+                dc.bound_manifest_version = mf_ver
+                dc.stack.apply_to_skeleton(sk.skeleton, cache.models[m_idx])
+                cmds.insert[PostIkDeformationComponent](0, e, dc^)
+
+        _ = world.for_each1[SkeletonComponent, _visit_skel_manifest]()
 
     def _visit_fac(
         _e: Entity,
@@ -3666,90 +3886,6 @@ def _sys_anim_bone_sockets(
             lt_opt.value()[unsafe_offset=0].scale = ws
 
     _ = world.for_each1[BoneSocketComponent, _visit_bs]()
-
-
-def _sys_facial_rig_update(
-    world_ptr: Pointer[World, MutAnyOrigin],
-    res_ptr: Pointer[Resources, MutAnyOrigin],
-    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
-    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
-    _ctx: Int,
-):
-    """Zero-allocation `for_each1`-based facial rig, Audio2Face queue, and voice morph update."""
-    ref world = world_ptr[unsafe_offset=0]
-    ref resources = res_ptr[unsafe_offset=0]
-    var dt = Float32(1.0 / 60.0)
-    var ft_opt = resources.get_ptr[FrameTime]()
-    if ft_opt:
-        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
-    var audio_opt = resources.get_ptr[AudioServer]()
-    var a2f_opt = resources.get_ptr_mut[Audio2FaceResource]()
-
-    def _visit_fac(e: Entity, fp: Pointer[FacialRigComponent, MutAnyOrigin]) capturing:
-        ref w_ro = world_ptr[unsafe_offset=0]
-        ref fac = fp[unsafe_offset=0]
-        var driven_by_voice = False
-        var vm_opt = w_ro.get_ptr_mut[VoiceMorphStream](e)
-        if vm_opt:
-            ref vm = vm_opt.value()[unsafe_offset=0]
-            if vm.has_a2f_frame:
-                fac.apply_a2f_frame(
-                    vm.a2f_arkit_frame,
-                    vm.a2f_blend,
-                    vm.a2f_tongue_frame,
-                    vm.a2f_jaw_mat,
-                    vm.a2f_eyes_deg,
-                )
-                vm.has_a2f_frame = False
-                vm.frames_consumed += 1
-                driven_by_voice = True
-            elif a2f_opt and a2f_opt.value()[unsafe_offset=0].loaded and len(vm.pcm_ring) > 0:
-                ref a2f_res = a2f_opt.value()[unsafe_offset=0]
-                var pcm_chunk = vm.pcm_ring.copy()
-                vm.pcm_ring.clear()
-                try:
-                    var clip = a2f_res.stream_push_pcm_for_entity(e.to_bits(), pcm_chunk, vm.sample_rate)
-                    if clip.frames > 0:
-                        var enq = fac.enqueue_a2f_clip(clip, a2f_res.skin_to_arkit, vm.a2f_blend)
-                        vm.frames_consumed += enq
-                    if fac.step_a2f_queue(dt):
-                        driven_by_voice = True
-                except:
-                    if len(pcm_chunk) >= 64:
-                        fac.drive_lip_sync_from_pcm(pcm_chunk, Float32(vm.sample_rate))
-                        vm.frames_consumed += 1
-                        driven_by_voice = True
-            elif fac.queued_a2f_frames() > 0:
-                if fac.step_a2f_queue(dt):
-                    driven_by_voice = True
-            elif len(vm.pcm_ring) >= 64:
-                fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
-                vm.pcm_ring.clear()
-                vm.frames_consumed += 1
-                driven_by_voice = True
-        elif fac.queued_a2f_frames() > 0:
-            if fac.step_a2f_queue(dt):
-                driven_by_voice = True
-        if (not driven_by_voice) and fac.audio_bus_drive and audio_opt:
-            ref srv = audio_opt.value()[unsafe_offset=0]
-            var telem = srv.reactive_telemetry()
-            var flux = max(Float32(0.0), telem.peak_level - telem.rms_level)
-            var zcr = min(
-                Float32(0.8),
-                telem.high_band / max(Float32(0.05), telem.sub_band + telem.mid_band + telem.high_band),
-            )
-            fac.drive_lip_sync_from_spectrum(
-                telem.rms_level,
-                telem.sub_band,
-                telem.mid_band * Float32(0.55),
-                telem.mid_band * Float32(0.45),
-                telem.high_band,
-                zcr,
-                flux,
-            )
-        fac.step(dt)
-
-    _ = world.for_each1[FacialRigComponent, _visit_fac]()
 
 
 def _swap_anim_events(res_ptr: Pointer[Resources, MutAnyOrigin]):

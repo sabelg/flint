@@ -26,6 +26,11 @@ struct KimodoTokenizer(Movable):
     var vocab: Dict[String, Int]
     var merges: Dict[String, Int]
 
+    def __init__(out self):
+        """Constructs an empty unloaded `KimodoTokenizer` (`is_loaded() == False`)."""
+        self.vocab = Dict[String, Int]()
+        self.merges = Dict[String, Int]()
+
     def __init__(out self, path: String) raises:
         var doc = parse_json(read_bytes(path))
         var model = doc.object_get(doc.root, "model")
@@ -41,6 +46,9 @@ struct KimodoTokenizer(Movable):
             )
         for i in range(doc.array_size(merges)):
             self.merges[doc.text(doc.at(merges, i))] = i
+
+    def is_loaded(self) -> Bool:
+        return len(self.vocab) > 0
 
     def encode(
         self, text: String, *, qwen: Bool = False, clip: Bool = False

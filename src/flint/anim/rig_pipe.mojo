@@ -42,7 +42,7 @@ from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
 from flint.ml.make_it_animatable import MakeItAnimatable, mia_parents, rig_native_model
 from flint.ml.unirig import UrGenConfig, UrSkeleton
-from flint.ml.unirig_rig import UniRig, top_influences
+from flint.ml.unirig_rig import UniRig, rig_native_model as unirig_rig_native_model, top_influences
 from flint.ml.unirig_skin import voxel_skin
 from flint.platform.os import file_size, read_bytes, write_file_durable
 from flint.physics.poly_inertia import compute_brep_inertia
@@ -408,14 +408,28 @@ def _compile_flrig_from_state(
     rig.compute_inverse_bind_matrices()
 
 
-def ur_skeleton_to_bones(skel: UrSkeleton) -> List[RigBoneSegment]:
-    """Converts a UniRig `UrSkeleton` into geodesic-binding `RigBoneSegment`s."""
+@always_inline
+def _ur_zup_to_yup(x: Float32, y: Float32, z: Float32) -> Vec3:
+    """Inverse of `unirig_rig._yup_to_zup` `(x, -z, y)` -> glTF/Flint Y-up `(x, z, -y)`."""
+    return Vec3(x, z, -y)
+
+
+def ur_skeleton_to_bones(skel: UrSkeleton, convert_zup_to_yup: Bool = True) -> List[RigBoneSegment]:
+    """Converts a UniRig `UrSkeleton` (Z-up by default) into Y-up geodesic-binding `RigBoneSegment`s."""
     var nb = skel.num_bones()
     var out = List[RigBoneSegment](capacity=nb)
     for i in range(nb):
-        var h = Vec3(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+        var h = (
+            _ur_zup_to_yup(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+            if convert_zup_to_yup
+            else Vec3(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+        )
         var t = (
-            Vec3(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+            (
+                _ur_zup_to_yup(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+                if convert_zup_to_yup
+                else Vec3(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+            )
             if i < len(skel.tails)
             else h + Vec3(Float32(0.0), Float32(0.05), Float32(0.0))
         )
@@ -426,21 +440,35 @@ def ur_skeleton_to_bones(skel: UrSkeleton) -> List[RigBoneSegment]:
     return out^
 
 
-def ur_skeleton_to_flrig(skel: UrSkeleton, name: String = "unirig") -> FrigRigDef:
-    """Exports a UniRig `UrSkeleton` directly into a compiled `.flrig` v2 `FrigRigDef`
+def ur_skeleton_to_flrig(
+    skel: UrSkeleton, name: String = "unirig", convert_zup_to_yup: Bool = True
+) -> FrigRigDef:
+    """Exports a UniRig `UrSkeleton` directly into a Y-up compiled `.flrig` v2 `FrigRigDef`
     with local translations, swing-twist DOF limits, and precomputed inverse-bind matrices."""
     var rig = FrigRigDef(name if name.byte_length() > 0 else "unirig")
     var nb = skel.num_bones()
     for i in range(nb):
-        var h = Vec3(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+        var h = (
+            _ur_zup_to_yup(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+            if convert_zup_to_yup
+            else Vec3(skel.joints[i].x, skel.joints[i].y, skel.joints[i].z)
+        )
         var t = (
-            Vec3(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+            (
+                _ur_zup_to_yup(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+                if convert_zup_to_yup
+                else Vec3(skel.tails[i].x, skel.tails[i].y, skel.tails[i].z)
+            )
             if i < len(skel.tails)
             else h + Vec3(Float32(0.0), Float32(0.05), Float32(0.0))
         )
         var par = skel.parents[i] if i < len(skel.parents) else -1
         var par_pos = (
-            Vec3(skel.joints[par].x, skel.joints[par].y, skel.joints[par].z)
+            (
+                _ur_zup_to_yup(skel.joints[par].x, skel.joints[par].y, skel.joints[par].z)
+                if convert_zup_to_yup
+                else Vec3(skel.joints[par].x, skel.joints[par].y, skel.joints[par].z)
+            )
             if (par >= 0 and par < nb)
             else Vec3()
         )
@@ -454,6 +482,97 @@ def ur_skeleton_to_flrig(skel: UrSkeleton, name: String = "unirig") -> FrigRigDe
         rig.joints.append(jd^)
     rig.compute_inverse_bind_matrices()
     return rig^
+
+
+def extract_rig_pipe_from_native_model(
+    mut mdl: NativeModel,
+    name: String,
+    mut bones: List[RigBoneSegment],
+    mut rig: FrigRigDef,
+    mut res: RigPipeResult,
+) -> Bool:
+    """Extracts Y-up skeleton bones, `.flrig` v2 `FrigRigDef`, and bound mesh with CoR pivots
+    from a skinned `NativeModel` (e.g. produced by `unirig_rig.rig_native_model`)."""
+    if len(mdl.meshes) == 0 or len(mdl.skins) == 0:
+        return False
+    var wxf = mdl.global_transforms()
+    ref sk_joints = mdl.skins[0].joints
+    var nj = len(sk_joints)
+    if nj == 0:
+        return False
+
+    var bound_m = mdl.meshes[0].copy()
+    if len(bound_m.centers) != bound_m.vertex_count() * 3 and bound_m.vertex_count() > 0:
+        bound_m.centers = compute_cor(
+            bound_m.positions, bound_m.indices, bound_m.joints, bound_m.weights
+        )
+    res.bound_vertices = bound_m.vertex_count()
+    res.cor_computed = len(bound_m.centers) == res.bound_vertices * 3
+    res.bound_mesh = bound_m^
+    res.has_bound_mesh = True
+
+    var n_nodes = len(mdl.nodes)
+    var node_parent = List[Int](length=n_nodes, fill=-1)
+    for ni in range(n_nodes):
+        for ci in range(len(mdl.nodes[ni].children)):
+            var ch = mdl.nodes[ni].children[ci]
+            if ch >= 0 and ch < n_nodes:
+                node_parent[ch] = ni
+    var node_to_joint = List[Int](length=n_nodes, fill=-1)
+    for ji in range(nj):
+        var nid = sk_joints[ji]
+        if nid >= 0 and nid < n_nodes:
+            node_to_joint[nid] = ji
+
+    var j_world = List[Vec3](capacity=nj)
+    var j_par = List[Int](capacity=nj)
+    for ji in range(nj):
+        var nid = sk_joints[ji]
+        var wp = (
+            Vec3(wxf[nid].values[12], wxf[nid].values[13], wxf[nid].values[14])
+            if (nid >= 0 and nid < len(wxf))
+            else Vec3()
+        )
+        j_world.append(wp)
+        var pn = node_parent[nid] if (nid >= 0 and nid < n_nodes) else -1
+        j_par.append(node_to_joint[pn] if (pn >= 0 and pn < n_nodes) else -1)
+
+    bones.clear()
+    rig = FrigRigDef(name if name.byte_length() > 0 else "unirig")
+    res.joints.clear()
+    res.edges_a.clear()
+    res.edges_b.clear()
+    for ji in range(nj):
+        var nid = sk_joints[ji]
+        var par = j_par[ji]
+        var jname = (
+            mdl.nodes[nid].name
+            if (nid >= 0 and nid < n_nodes and mdl.nodes[nid].name.byte_length() > 0)
+            else ("bone_" + String(ji))
+        )
+        var lt = mdl.nodes[nid].translation if (nid >= 0 and nid < n_nodes) else Vec3()
+        var lr = mdl.nodes[nid].rotation if (nid >= 0 and nid < n_nodes) else Quat.identity()
+        var ls = mdl.nodes[nid].scale if (nid >= 0 and nid < n_nodes) else Vec3(1.0, 1.0, 1.0)
+        var tail_p = j_world[ji] + Vec3(0.0, 0.05, 0.0)
+        for cj in range(nj):
+            if j_par[cj] == ji:
+                tail_p = j_world[cj]
+                break
+        var blen = max(Float32(0.02), (tail_p - j_world[ji]).length())
+        bones.append(RigBoneSegment(jname, par, j_world[ji], tail_p, max(Float32(0.02), blen * Float32(0.25))))
+        var axis_local = (tail_p - j_world[ji]).normalized()
+        if axis_local.length_squared() < Float32(1.0e-6):
+            axis_local = Vec3(0.0, 1.0, 0.0)
+        var jd = FrigJointDef(jname, par, lt, lr, ls)
+        if par >= 0:
+            jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
+        rig.joints.append(jd^)
+        res.joints.append(j_world[ji])
+        if par >= 0 and par < nj:
+            res.edges_a.append(par)
+            res.edges_b.append(ji)
+    rig.compute_inverse_bind_matrices()
+    return True
 
 
 def autorig_mesh_to_flrig(
@@ -558,34 +677,21 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                 grid_res = _to_int(toks[3], 32) if len(toks) > 3 else 32
                 try:
                     var ur = UniRig.load(toks[2], gpu=False)
-                    var ur_res = ur.rig(active_mesh.positions, active_mesh.indices, UrGenConfig.greedy())
-                    bones = ur_skeleton_to_bones(ur_res.skeleton)
-                    rig = ur_skeleton_to_flrig(ur_res.skeleton, "unirig")
-                    var bound_m = active_mesh.copy()
-                    var j4 = List[UInt16]()
-                    var w4 = List[Float32]()
-                    top_influences(ur_res.weights, max(1, ur_res.skeleton.num_bones()), j4, w4)
-                    bound_m.joints = j4^
-                    bound_m.weights = w4^
-                    bound_m.joints_extra.clear()
-                    bound_m.weights_extra.clear()
-                    bound_m.centers = compute_cor(
-                        bound_m.positions, bound_m.indices, bound_m.joints, bound_m.weights
+                    var src_mdl = NativeModel()
+                    src_mdl.meshes.append(active_mesh.copy())
+                    var src_nd = NativeNode()
+                    src_nd.name = "unirig_src"
+                    src_nd.mesh = 0
+                    src_mdl.nodes.append(src_nd^)
+                    src_mdl.roots.append(0)
+                    # Route through `unirig_rig.rig_native_model` so `_yup_to_zup` / `_zup_to_yup`
+                    # coordinate transforms and weight cleanup are always applied consistently (#052)
+                    var ur_mdl = unirig_rig_native_model(
+                        ur, src_mdl, UrGenConfig.greedy(), centers=True, cleanup=True
                     )
-                    res.cor_computed = len(bound_m.centers) == active_mesh.vertex_count() * 3
-                    res.bound_mesh = bound_m^
-                    res.has_bound_mesh = True
-                    res.bound_vertices = active_mesh.vertex_count()
-                    res.autorig_mode = "unirig_onnx"
-                    res.joints.clear()
-                    res.edges_a.clear()
-                    res.edges_b.clear()
-                    for bi in range(len(bones)):
-                        res.joints.append(bones[bi].head)
-                        if bones[bi].parent >= 0:
-                            res.edges_a.append(bones[bi].parent)
-                            res.edges_b.append(bi)
-                    used_unirig_ml = True
+                    if extract_rig_pipe_from_native_model(ur_mdl, "unirig", bones, rig, res):
+                        res.autorig_mode = "unirig_onnx"
+                        used_unirig_ml = True
                 except:
                     used_unirig_ml = False
             elif kind == "mia" and len(toks) > 2 and file_size(toks[2] + "/mia_coarse.onnx") > 0:

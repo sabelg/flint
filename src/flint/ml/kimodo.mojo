@@ -123,6 +123,7 @@ struct KimodoConditioner(Copyable, Movable):
     var token_embeddings: List[Float32]
     var num_tokens: Int
     var used_neural_encoder: Bool
+    var pending_prompt: String
     var first_heading_angle: Float32
     var spatial_constraints: List[KimodoSpatialConstraint]
     var prefix_frames: List[List[Float32]]
@@ -131,9 +132,14 @@ struct KimodoConditioner(Copyable, Movable):
         self.token_embeddings = List[Float32]()
         self.num_tokens = 0
         self.used_neural_encoder = False
+        self.pending_prompt = String()
         self.first_heading_angle = Float32(0.0)
         self.spatial_constraints = List[KimodoSpatialConstraint]()
         self.prefix_frames = List[List[Float32]]()
+
+    def set_pending_prompt(mut self, prompt: String):
+        """Stages `prompt` for deferred off-thread encoding inside `KimodoWorker.submit_async`."""
+        self.pending_prompt = prompt
 
     def set_token_embeddings(mut self, embeddings: List[Float32]) raises:
         """Load precomputed token embeddings of shape `[T * 4096]` (`1 <= T <= 50`)."""
@@ -149,6 +155,7 @@ struct KimodoConditioner(Copyable, Movable):
             self.token_embeddings.append(embeddings[i])
         self.num_tokens = nt
         self.used_neural_encoder = False
+        self.pending_prompt = String()
 
     def encode_prompt_with_encoder(
         mut self,
@@ -195,6 +202,7 @@ struct KimodoConditioner(Copyable, Movable):
         distinct, non-zero conditioning signal.
         """
         self.used_neural_encoder = False
+        self.pending_prompt = String()
         var words = _split_prompt_tokens(prompt)
         var nt = min(KIMODO_MAX_TOKENS, len(words))
         if nt == 0:

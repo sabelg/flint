@@ -14,7 +14,7 @@ from flint.core.detmath import det_asin, det_atan2, det_sin, det_cos, det_exp
 from flint.core.serial import BlobReader, BlobWriter
 from flint.core.transform import Quat
 from flint.assets.model import NativeModel
-from flint.assets.manifest import ManifestCorrective
+from flint.assets.manifest import AssetManifest, ManifestCorrective, ManifestRbfDriver
 from flint.anim.helper_joints import HelperJoints
 from flint.anim.pose import Pose, SkeletonInstance
 
@@ -573,6 +573,60 @@ struct RbfPoseDriver(Copyable, Movable):
         return drv^
 
 
+def bind_manifest_rbf_driver(model: NativeModel, spec: ManifestRbfDriver) -> RbfPoseDriver:
+    """Binds a `ManifestRbfDriver` specification onto `model`'s node and morph-target indices
+    and precomputes `Phi^-1` / `W = Phi^-1 * Y` for zero-allocation corrective evaluation."""
+    var drv = RbfPoseDriver(-1, spec.use_twist)
+    var d_nodes = List[Int]()
+    for i in range(len(spec.driver_bones)):
+        var ni = model.find_node(spec.driver_bones[i])
+        if ni >= 0:
+            d_nodes.append(ni)
+    if len(d_nodes) == 0 and spec.bone.byte_length() > 0:
+        var ni = model.find_node(spec.bone)
+        if ni >= 0:
+            d_nodes.append(ni)
+    if len(d_nodes) == 0:
+        return drv^
+    drv.set_driver_nodes(d_nodes)
+
+    var m_targets = List[Int]()
+    for i in range(len(spec.morphs)):
+        var m_idx = -1
+        for k in range(len(model.morph_names)):
+            if model.morph_names[k] == spec.morphs[i]:
+                m_idx = k
+                break
+        if m_idx >= 0:
+            m_targets.append(m_idx)
+    if len(m_targets) == 0:
+        return drv^
+    drv.morph_targets = m_targets.copy()
+
+    var k_morphs = len(m_targets)
+    for ci in range(len(spec.centers)):
+        ref c = spec.centers[ci]
+        var w = List[Float32](length=k_morphs, fill=Float32(0.0))
+        for mi in range(min(k_morphs, len(c.target_weights))):
+            w[mi] = c.target_weights[mi]
+        if len(c.channels) > 0:
+            drv.centers.append(RbfPoseCenter.multi(c.channels.copy(), w^))
+        else:
+            drv.centers.append(RbfPoseCenter(c.swing_x, c.swing_z, c.twist, w^))
+    drv.finalize(spec.sigma)
+    return drv^
+
+
+def bind_manifest_rbf_drivers(model: NativeModel, specs: List[ManifestRbfDriver]) -> List[RbfPoseDriver]:
+    """Binds every `ManifestRbfDriver` from a manifest onto `model`."""
+    var out = List[RbfPoseDriver](capacity=len(specs))
+    for i in range(len(specs)):
+        var drv = bind_manifest_rbf_driver(model, specs[i])
+        if drv.is_bound:
+            out.append(drv^)
+    return out^
+
+
 struct PostIkDeformationStack(Copyable, Movable):
     """Unified post-IK deformation stage executing:
     `HelperJoints.apply_to_pose` -> multi-bone zero-alloc `RbfPoseDriver`s -> `Correctives.apply_to_pose`,
@@ -591,6 +645,24 @@ struct PostIkDeformationStack(Copyable, Movable):
         self.morph_node = morph_node
         self.morph_buffer = List[Float32]()
         self.evaluations = 0
+
+    def bind_manifest(mut self, model: NativeModel, handle: Int, manifest: AssetManifest) -> Int:
+        """Auto-binds `manifest.skeleton` helper joints, `manifest.rbf_drivers`, and
+        `manifest.correctives` onto `model`. Returns total bound deformation items."""
+        if len(manifest.skeleton) > 0:
+            self.helpers.bind(model, handle, manifest.skeleton)
+        if len(manifest.rbf_drivers) > 0:
+            self.rbf_drivers = bind_manifest_rbf_drivers(model, manifest.rbf_drivers)
+        if len(manifest.correctives) > 0:
+            self.correctives.bind(model, handle, manifest.correctives)
+        # Auto-resolve morph_node to the first mesh node carrying morph targets when unset/default
+        if self.morph_node <= 0 and len(model.nodes) > 0:
+            for ni in range(len(model.nodes)):
+                var mi = model.nodes[ni].mesh
+                if mi >= 0 and mi < len(model.meshes) and model.meshes[mi].morph_count > 0:
+                    self.morph_node = ni
+                    break
+        return self.helpers.count() + len(self.rbf_drivers) + self.correctives.count()
 
     def apply_to_skeleton(mut self, mut skel: SkeletonInstance, model: NativeModel):
         """Runs HelperJoints -> RbfPoseDrivers -> Correctives into `skel`."""

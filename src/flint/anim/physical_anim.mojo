@@ -24,6 +24,7 @@ clips on `pa.rsm` (`supine_getup_clip`, `prone_getup_clip`). Everything uses
 `flint.core.detmath`, so identical inputs give identical poses.
 """
 from flint.core.math import Vec3
+from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.core.transform import Quat
 from flint.core.detmath import det_exp
 from flint.core.ik import angle_axis
@@ -483,3 +484,145 @@ struct PhysicalAnimator(Copyable, Movable):
             self.state = PA_IDLE
             world.clear_ragdoll_world_targets(slot)
             world.set_ragdoll_active(slot, False)
+
+    # ------------------------------------------------------------------ binary rollback codec
+
+    def write_bin(self, mut out: BlobWriter):
+        """Lossless binary snapshot codec for save/rollback roundtrips."""
+        out.integer(self.state)
+        out.integer(self.rsm.state)
+        self.rsm.ragdoll.serialize(out)
+        out.integer(self.rsm.supine_getup_clip)
+        out.integer(self.rsm.prone_getup_clip)
+        out.f32(self.rsm.getup_duration)
+        out.f32(self.rsm.getup_time)
+        out.f32(self.rsm.getup_halflife)
+        out.f32(self.rsm.active_pd_duration)
+        out.f32(self.rsm.active_pd_timer)
+        out.f32(self.rsm.min_limp_time)
+        out.f32(self.rsm.limp_timer)
+        out.integer(self.rsm.ignore_body_id)
+        out.integer(self.rsm.chest_limb_index)
+        out.f32(self.rsm.last_pelvis_snap_m)
+        out.integer(self.rsm.recovery_count)
+        out.f32(self.rsm.query_padding)
+        out.u32(self.rsm.filter.category)
+        out.u32(self.rsm.filter.mask)
+        out.integer(Int(self.rsm.filter.group))
+        out.f32(self.rsm.authored_floor_y)
+        out.begin(fourcc("PAIH"), 1)
+        self.rsm.inertial.write_history(out)
+        out.end()
+
+        out.u32(UInt32(len(self.hit_level)))
+        for i in range(len(self.hit_level)):
+            out.f32(self.hit_level[i])
+        out.u32(UInt32(len(self.base_weight)))
+        for i in range(len(self.base_weight)):
+            out.f32(self.base_weight[i])
+        out.f32(self.hit_halflife)
+        out.f32(self.weight_gain)
+        out.f32(self.strength_drop)
+        out.f32(self.motor_drop)
+        out.f32(self.impulse_ref)
+        out.f32(self.reach)
+        out.f32(self.knockdown_impulse)
+        out.f32(self.fall_distance)
+        out.f32(self.recover_seconds)
+        out.integer(self.substeps)
+        out.integer(self.falls)
+        out.integer(self.hits)
+        out.vec3(self.prev_place.position)
+        out.vec3(self.prev_place.scale)
+        out.f32(self.prev_place.yaw)
+        out.boolean(self.has_prev)
+        out.f32(self.recover_timer)
+        out.boolean(self.recovering)
+        out.u32(UInt32(len(self.targets_pos)))
+        for i in range(len(self.targets_pos)):
+            out.vec3(self.targets_pos[i])
+        out.u32(UInt32(len(self.targets_rot)))
+        for i in range(len(self.targets_rot)):
+            out.quat(self.targets_rot[i])
+        out.f32(self.last_pelvis_error)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader) raises -> Self:
+        var pa = Self()
+        pa.state = reader.integer()
+        pa.rsm.state = reader.integer()
+        pa.rsm.ragdoll.deserialize(reader)
+        pa.rsm.supine_getup_clip = reader.integer()
+        pa.rsm.prone_getup_clip = reader.integer()
+        pa.rsm.getup_duration = reader.f32()
+        pa.rsm.getup_time = reader.f32()
+        pa.rsm.getup_halflife = reader.f32()
+        pa.rsm.active_pd_duration = reader.f32()
+        pa.rsm.active_pd_timer = reader.f32()
+        pa.rsm.min_limp_time = reader.f32()
+        pa.rsm.limp_timer = reader.f32()
+        pa.rsm.ignore_body_id = reader.integer()
+        pa.rsm.chest_limb_index = reader.integer()
+        pa.rsm.last_pelvis_snap_m = reader.f32()
+        pa.rsm.recovery_count = reader.integer()
+        pa.rsm.query_padding = reader.f32()
+        pa.rsm.filter.category = reader.u32()
+        pa.rsm.filter.mask = reader.u32()
+        pa.rsm.filter.group = reader.integer()
+        pa.rsm.authored_floor_y = reader.f32()
+        pa.rsm.world_ragdoll_slot = -1
+        pa.rsm._world_dirty = True
+
+        _ = reader.enter(fourcc("PAIH"), 1)
+        pa.rsm.inertial.read_history(reader)
+        reader.leave()
+
+        var nh = Int(reader.u32())
+        if reader.failed or nh < 0 or nh > 512:
+            raise Error("PhysicalAnimator: invalid hit_level count")
+        pa.hit_level = List[Float32](capacity=nh)
+        for _ in range(nh):
+            pa.hit_level.append(reader.f32())
+        var nb = Int(reader.u32())
+        if reader.failed or nb < 0 or nb > 512:
+            raise Error("PhysicalAnimator: invalid base_weight count")
+        pa.base_weight = List[Float32](capacity=nb)
+        for _ in range(nb):
+            pa.base_weight.append(reader.f32())
+        pa.hit_halflife = reader.f32()
+        pa.weight_gain = reader.f32()
+        pa.strength_drop = reader.f32()
+        pa.motor_drop = reader.f32()
+        pa.impulse_ref = reader.f32()
+        pa.reach = reader.f32()
+        pa.knockdown_impulse = reader.f32()
+        pa.fall_distance = reader.f32()
+        pa.recover_seconds = reader.f32()
+        pa.substeps = reader.integer()
+        pa.falls = reader.integer()
+        pa.hits = reader.integer()
+        var pp_pos = reader.vec3()
+        var pp_scl = reader.vec3()
+        var pp_yaw = reader.f32()
+        pa.prev_place = Placement(pp_pos, pp_scl, pp_yaw)
+        pa.has_prev = reader.boolean()
+        pa.recover_timer = reader.f32()
+        pa.recovering = reader.boolean()
+        var ntp = Int(reader.u32())
+        if reader.failed or ntp < 0 or ntp > 512:
+            raise Error("PhysicalAnimator: invalid targets_pos count")
+        pa.targets_pos = List[Vec3](capacity=ntp)
+        for _ in range(ntp):
+            pa.targets_pos.append(reader.vec3())
+        var ntr = Int(reader.u32())
+        if reader.failed or ntr < 0 or ntr > 512:
+            raise Error("PhysicalAnimator: invalid targets_rot count")
+        pa.targets_rot = List[Quat](capacity=ntr)
+        for _ in range(ntr):
+            pa.targets_rot.append(reader.quat())
+        pa.last_pelvis_error = reader.f32()
+        pa._world_sync_dirty = True
+        if reader.failed:
+            raise Error("PhysicalAnimator: truncated binary payload")
+        pa._build_hops()
+        return pa^
