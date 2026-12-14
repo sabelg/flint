@@ -75,3 +75,38 @@ El instalador activa el temporizador de usuario `flint-platform-backup.timer`. P
 La copia usa un snapshot SQLite y verifica todos los blobs referenciados por SHA-256. La restauración exige un directorio nuevo, comprueba integridad y revoca sesiones, tokens de acceso y tickets. Las claves maestras de aplicaciones deben custodiarse aparte. Para actualizar, guardar la revisión y una copia verificada, probar el nuevo checkout con datos separados y cambiar las unidades mediante el instalador. Para volver, usar el checkout anterior y los datos compatibles o el directorio restaurado. La copia realizada en el piloto está en el mismo dispositivo físico. Las copias externas y su política de conservación quedan a cargo del operador.
 
 Para las pruebas de integración se requieren `httpx` y, para el navegador, `playwright` con Chromium o Chrome. Ejecutar `python -m tools.platform.test_platform`, `node tools/platform/test_splats.cjs` y, con un proyecto real, `python -m tools.platform.test_viewer PROJECT JOB` (lee `FLINT_URL`, `FLINT_KEY_FILE` y opcionalmente `CHROME_BIN`). El historial de [ensayos y limitaciones](../../docs/research/platform-pilot.md) contiene los resultados con datos reales.
+
+## Studio y reconstrucción profesional
+
+La sesión v1 conserva el almacén, la cola y las claves existentes. Abre un proyecto y selecciona un recurso en el inspector. El visor ocupa la columna central. Los casos revisados incluyen observaciones, comparativas y órbitas descargables en **Archivos y mediciones**. Una revisión visual identifica el recurso como parcial, experimental, conceptual o de referencia. El estado del worker se conserva por separado.
+
+Las rutas de la tabla son relativas a `/v1/projects/{project}`. El esquema completo está en `/v1/openapi.json`. Las operaciones de procesamiento devuelven un trabajo consultable.
+
+| Operación | Entrada y resultado |
+| --- | --- |
+| `POST /dense-surfaces` | ID de reconstrucción SfM y resolución 480, 640 o 960. COLMAP rectifica las cámaras, estima profundidad, fusiona observaciones y exporta PLY, parches texturizados GLB y mapas geométricos. Acepta de 3 a 64 vistas registradas. |
+| `POST /dense-surfaces` con `georeference` | Añade DSM, ortomosaico RGBA y malla georreferenciada a partir de las observaciones fusionadas y los GPS de las cámaras. El resultado comunica el CRS, la referencia vertical declarada o desconocida y la fracción respaldada. |
+| `POST /terrain-tiles` | ID del trabajo de levantamiento en `survey`. El visor carga la vista general y, al acercarse, pide sólo regiones visibles. Hasta dos peticiones simultáneas y seis regiones detalladas residentes. |
+| `POST /terrain-proposals` | ID del levantamiento y lista de operaciones con tipo, posición local en metros y giro. Devuelve una escena GLB y operaciones JSON en una versión independiente. El catálogo incluye casa, piscina, camino, muro y árbol conceptuales. |
+| `POST /video-frames` y `/foreground-masks` | Selección de fotogramas de un MP4/MOV por ventana temporal, nitidez, exposición y semejanza de imagen. Las máscaras GrabCut requieren un rectángulo normalizado aportado por el usuario. Revisa las máscaras antes de indicar su `mask_job` en SfM. |
+| `POST /capture-merges` | Entre 2 y 12 sesiones compatibles del proyecto. Deduplica referencias a originales y conserva las sesiones de procedencia. |
+| `POST /metric-models` | Trabajo y GLB originales, dos puntos en su espacio y distancia medida en mm. Publica una versión con escala métrica y conserva la referencia. Una medida establece escala uniforme; la validación dimensional necesita medidas independientes. |
+| `POST /gaussian-splats` | Admite `resume_job`, `steps`, `max_splats` y `sh_degree` 0 o 1. La recuperación Brush desde PLY restaura los parámetros de gaussianas e inicializa de nuevo el optimizador. |
+| `POST /jobs/{job}/opening-views` | Guarda la posición, objetivo, vertical y campo de visión para la apertura. Las posiciones anteriores permanecen versionadas. La cámara fotográfica se puede seleccionar por separado. |
+| `POST /jobs/{job}/visual-reviews` | Registra una comparación JPEG/PNG, una órbita WebP, observaciones y mediciones del visor. Los permisos del proyecto protegen estas evidencias. |
+
+El SDK añade `camera("side")`, `lighting("product")`, `orbit(45)`, `zoom(0.8)` y `component("left", 0.6)`. Los eventos `flint-design`, `flint-proposal` y `flint-scale` permiten al cliente guardar la edición como otra versión desde su backend. Para una escena híbrida, importa un GLB y un splat compacto con el mismo marco y `metadata.alignment="shared-coordinate-frame"`. Las mallas opacas y gaussianas comparten el búfer de profundidad de WebGL 2. Los materiales transparentes complejos requieren evaluación por recurso.
+
+Cuando una captura ya tiene cámaras, `metadata.colmap_cameras` acepta un registro por ID de foto. Cada registro contiene `qwxyz`, `translation` (mundo a cámara óptica COLMAP) y `pinhole=[width,height,fx,fy,cx,cy]` en los píxeles originales. Las dimensiones y rotaciones se verifican en el worker. Con `metadata.axis="Z-up"`, el análisis compara las inclinaciones de las cámaras y el gimbal DJI declarado en XMP, cuando está presente.
+
+### Servicio privado y recuperación
+
+Ejecuta `bash tools/platform/install-private-tls.sh` después de instalar el servicio principal. Añade un listener en la dirección IPv4 de Tailscale, puerto 8464. Para conectar un navegador o cliente externo hay que confiar en el certificado público `~/.local/share/flint-platform-tls/ca.crt` de esta instalación. Las claves de la CA y del servidor deben permanecer en la ThinkStation. El listener privado previo continúa en 8463.
+
+`FLINT_DENSE_JOB_DISK` limita el directorio temporal de un trabajo MVS en bytes. Si se omite se usa `FLINT_JOB_DISK`. El despliegue de prueba asignó 3 GiB por trabajo denso, una sola ranura GPU, CPUQuota de 200 % y 6 GiB de memoria residente para el worker. Los mapas privados de un intento interrumpido se conservan bajo `dense-resume/{job}`. En un reintento se verifica la longitud de los mapas de profundidad y normales antes de reutilizarlos. Las copias de seguridad del producto cubren originales y resultados registrados. Los mapas temporales recuperables están fuera de esas copias.
+
+Para transferir el Honda desde el Mac, copia `tools/automotive/transfer-honda.sh` y ejecútalo desde el proyecto de Auto Genial con `bash /ruta/transfer-honda.sh "$PWD" usuario@thinkstation`. El script selecciona la unidad Honda, los experimentos preparados y sus recursos de visualización. Usa rsync reanudable y genera hashes en origen para los derivados visuales. En el servidor, desde este checkout y con `FLINT_URL` y `FLINT_KEY_FILE` configurados, ejecuta `python -m tools.platform.recover_honda ~/.local/share/flint-honda-transfer PROJECT_ID`. Contrasta las fotografías, poses, escaneo y gaussianas con los digests publicados, guarda los archivos disponibles y reúne el par alineado del Mac cuando ambos están presentes.
+
+La captura web actual admite fotos, vídeo y sectores manuales. Los paquetes RGB-D registrados se procesan mediante el contrato de profundidad de la API. ARKit y ARCore exponen capacidades de profundidad en dispositivos compatibles; la prueba nativa requiere el dispositivo físico. [ARKit](https://developer.apple.com/documentation/arkit/displaying-a-point-cloud-using-scene-depth) · [ARCore Depth](https://developers.google.com/ar/develop/depth)
+
+Los resultados y las limitaciones reproducibles de esta fase están en el [informe de ensayos](../../docs/research/platform-phase-ii.md).
