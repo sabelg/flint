@@ -683,6 +683,8 @@ struct VirtualMeshStreamer(Copyable, Movable):
         default_mat_id: Int = 0,
     ) -> VirtualCutResult:
         """Evaluates the 1-px cut and streams missing clusters via `os.read_at` within `budget_bytes`."""
+        if renderer.uses_vulkan() and not self.use_gpu_page_pool:
+            _ = self.bind_gpu_page_pool(renderer)
         self.frame_counter += 1
         if not self.roots_uploaded:
             for i in range(len(self.toc.entries)):
@@ -737,6 +739,8 @@ struct VirtualMeshStreamer(Copyable, Movable):
         default_mat_id: Int = 0,
     ) -> VirtualCutResult:
         """Evaluates the 1-px cut and uploads missing clusters from an in-memory `.flvm` buffer."""
+        if renderer.uses_vulkan() and not self.use_gpu_page_pool:
+            _ = self.bind_gpu_page_pool(renderer)
         self.frame_counter += 1
         if not self.roots_uploaded:
             for i in range(len(self.toc.entries)):

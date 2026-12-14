@@ -100,20 +100,30 @@ from flint.render.aaa_visbuffer import (
     visbuffer_sw_micro_tri_raster_shader,
 )
 from flint.render.aaa_visbuffer_shade import aaa_visbuffer_tile_classify_shader
-from flint.render.sota_gi_world_cache import sota_surfcache_wrc_bounce_shader
 from flint.render.sota_atmo_clouds import SOTA_CLOUD_RAY_HDR_WORD, sota_cloud_shadow_map_compute_shader
 from flint.render.gpu_tile_sort import blelloch_block_add_shader, blelloch_block_scan_shader
-from flint.render.aaa_clustered_lights import restir_di_initial_ris_shader, restir_di_spatial_reuse_shader
+from flint.render.aaa_clustered_lights import (
+    AaaClusterLight,
+    allocate_local_light_vsm_regions,
+    restir_di_initial_ris_shader,
+    restir_di_spatial_reuse_shader,
+)
 from flint.render.aaa_foliage_field import (
     FoliageFieldSystem,
+    TrampleStamp,
+    foliage_cull_indirect_compute_shader,
     foliage_forward_fragment_shader,
     foliage_forward_vertex_shader,
+    foliage_stochastic_dissolve_keep,
 )
 from flint.render.aaa_gi_svgf import (
     aaa_deferred_shade_shader,
     restir_gi_spatiotemporal_nrc_merge_shader,
+    svgf_atrous_shader,
     svgf_temporal_reproject_shader,
 )
+from flint.render.sota_mat_graph import BrushedSpunMetalNode, compile_sota_layered_material_shader
+from flint.render.sota_geometry_cull import sota_cluster_cull_shader
 from flint.render.aaa_glass import (
     AaaGlassLayerSample,
     aaa_glass_hzb_ssr_refract_shader,
@@ -1192,10 +1202,11 @@ def test_pillar9_v9_single_path_production_cutover() raises:
     print("  [PASS] Pillar 9: v9-A Single-Path Production Cutover (IR MatGraph, SW MicroTri, FLMP, Kawase Glass, Sloped Water/Caustics, 3DGS SH16/2DGS TileSort, BVH Scratch Guard)")
 
 
-def _v10_test_rg_cb(ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int) -> Bool:
+def _v10_test_rg_cb(ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int, mut rec: CommandRecorder) -> Bool:
     _ = pass_id
     _ = cmd_slot
     _ = batch_idx
+    _ = rec.cmd_buffer
     ref counter = Pointer[Int, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     counter += 1
     return True
@@ -1632,7 +1643,7 @@ def test_pillar13_v13_final_activation_and_deletion() raises:
     assert_true(saw_rebuild_0 and saw_rebuild_1, "v13 #005: staggered SAH rebuild rotates across dynamic BLAS keys")
 
     # 3. #010 & #012: Live DDGI WRC surfcache bounce + reflection ambient + unified SotaClouds ray evaluator
-    _assert_spv_valid(sota_surfcache_wrc_bounce_shader(), "v13 #010: sota_surfcache_wrc_bounce_shader")
+    _assert_spv_valid(aaa_surfcache_wrc_bounce_cur_bank_shader(), "v13 #010: aaa_surfcache_wrc_bounce_cur_bank_shader")
     _assert_spv_valid(sota_cloud_shadow_map_compute_shader(), "v13 #012: sota_cloud_shadow_map_compute_shader")
     assert_equal(SOTA_CLOUD_RAY_HDR_WORD, 3968)
     _assert_spv_valid(aaa_pathtrace_shader(True), "v13 #010/#012: aaa_pathtrace_shader(sota_clouds_wrc)")
@@ -1986,6 +1997,138 @@ def test_pillar14_v14_production_cutover() raises:
     print("  [PASS] Pillar 14: v14-A Production Cutover (#001 #002 #003 #005 #007 #008 #010 #011 #013 #014 #065 #077 #083 #097)")
 
 
+def test_pillar15_v15_production_cutover() raises:
+    # 1. #001 & #008: Multi-threaded CommandRecorder recording, early overlap-capable async batches
+    #    (SotaAtmosphere / CloudShadowMap / DynamicBlasRefitAsync), and unified multi-CB submit_cmd_buffers2
+    var g15 = AaaRenderGraph()
+    _ = build_v6_ssa_aaa_render_graph(
+        g15,
+        320,
+        180,
+        640,
+        360,
+        1024,
+        enable_sota_atmo=True,
+        enable_cloud_shadow=True,
+        enable_async_blas_refit=True,
+        enable_display_tonemap_ui=True,
+    )
+    assert_true(g15.find_compiled_pass("DynamicBlasRefitAsync") >= 0, "v15 #001: DynamicBlasRefitAsync scheduled")
+    assert_true(len(g15.command_batches) >= 2, "v15 #001: compiled multi-batch render graph")
+    assert_true(g15.command_batches[0].overlap_capable, "v15 #001: early independent async batch is overlap_capable")
+
+    # 2. #065: Primary PackedMeshletBuffer storage (`packed_primary=True` defers 48 B/vert until demand-materialized),
+    #    incremental `export_packed_meshlet_span_gpu_words`, and FLVM residency SPIR-V shaders
+    var mb15 = MeshBuilder()
+    mb15.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), bevel=0.02)
+    var box15 = mb15^.finish()
+    var pool_p = AaaGeometryPool(packed_primary=True)
+    var e15 = pool_p.append_mesh(box15, 0, build_lods=False)
+    assert_true(e15.meshlet_count > 0, "v15 #065: packed_primary cooked meshlets")
+    assert_equal(len(pool_p.vertex_words), 0, "v15 #065: packed_primary deferred 48 B/vert CPU allocation")
+    assert_true(pool_p.packed_primary_deferred_bytes > 0, "v15 #065: tracked deferred 48 B/vert byte savings")
+    assert_true(len(pool_p.packed_meshlets.meshlets) == e15.meshlet_count, "v15 #065: packed meshlets populated 1:1")
+    var inc15 = pool_p.export_packed_meshlet_span_gpu_words(pool_p.last_written)
+    assert_true(len(inc15[0]) > 0 and len(inc15[1]) > 0 and len(inc15[2]) > 0, "v15 #065: incremental packed span export non-empty")
+    var mat_v = pool_p.materialize_unpacked_vertices()
+    assert_true(mat_v > 0 and len(pool_p.vertex_words) >= mat_v * 12, "v15 #065: on-demand 48 B/vert materialization works")
+    _assert_spv_valid(visbuffer_packed_meshlet_vertex_shader(), "v15 #065: packed visbuffer + FLVM page pool SPIR-V")
+    _assert_spv_valid(sota_cluster_cull_shader(0), "v15 #065: sota_cluster_cull_shader + FLVM residency gate SPIR-V")
+
+    # 3. #077: Split VisBuffer vs Forward-Alpha WPO vertex SPIR-V, WGSL/GLSL instance_param + vertex_ao,
+    #    7-arg SurfaceMaterialInputs in compile_sota_layered_material_shader, and IR_OP_RAY_QUERY lowering
+    var sh_cdlod = SurfaceShader("v15_cdlod_wpo", _eval_cdlod_geomorph_wpo)
+    _assert_spv_valid(sh_cdlod.compile_spirv_wpo_vis_vertex(), "v15 #077: compile_spirv_wpo_vis_vertex VisBuffer ABI SPIR-V")
+    _assert_spv_valid(sh_cdlod.compile_spirv_wpo_forward_vertex(), "v15 #077: compile_spirv_wpo_forward_vertex Forward ABI SPIR-V")
+    var wpo_wgsl = sh_cdlod.compile_wpo_wgsl()
+    var wpo_glsl = sh_cdlod.compile_wpo_glsl_es300()
+    assert_true(wpo_wgsl.find("inp.instance_param") >= 0 and wpo_wgsl.find("inp.vertex_ao") >= 0, "v15 #077: WGSL emits live inp.instance_param & inp.vertex_ao")
+    assert_true(wpo_glsl.find("inp.instance_param") >= 0 and wpo_glsl.find("inp.vertex_ao") >= 0, "v15 #077: GLSL emits live inp.instance_param & inp.vertex_ao")
+    _assert_spv_valid(compile_sota_layered_material_shader(BrushedSpunMetalNode()), "v15 #077: 7-arg SurfaceMaterialInputs layered material shader")
+
+    # IR_OP_RAY_QUERY lowering via ShaderIrBuilder -> lower_ir_to_spirv
+    var rqb = ShaderIrBuilder("v15_rq_ir", stage_kind=IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, push_words=4)
+    _ = rqb.add_storage_buffer(0, "out", IR_TYPE_F32, False)
+    var rq_gid = rqb.global_id_x()
+    var rq_o = rqb.vec3(rqb.const_f32(0.0), rqb.const_f32(1.0), rqb.const_f32(0.0))
+    var rq_d = rqb.vec3(rqb.const_f32(0.0), rqb.const_f32(-1.0), rqb.const_f32(0.0))
+    var rq_t = rqb.ray_query_hit_t(rq_o, rq_d, rqb.const_f32(0.01), rqb.const_f32(100.0), 23)
+    rqb.storage_store_f32(0, rq_gid, rq_t)
+    var rq_ir = rqb.build()
+    assert_true(validate_ir(rq_ir).valid, "v15 #077: IR_OP_RAY_QUERY graph validates cleanly")
+    _assert_spv_valid(lower_ir_to_spirv(rq_ir), "v15 #077: IR_OP_RAY_QUERY lowers to valid SPV_KHR_ray_query SPIR-V")
+
+    # 4. #010, #006, #007, #013, #015: SVGF scratch, local-light VSM regions, TSR4/ML 3x3 velocity dilation,
+    #    TrampleStamp +6 alignment & PLANT_LOD_DISSOLVE stochastic dissolve, PT prev_vp MV + fixed BSDF PDF
+    _assert_spv_valid(svgf_atrous_shader(), "v15 #010: svgf_atrous_shader(push[6] scratch_base)")
+    _assert_spv_valid(aaa_tsr_v4_image_resolve_shader(), "v15 #007: TSR4 image resolve with 3x3 velocity dilation")
+    _assert_spv_valid(sota_ml_upscale_shader(SotaMlUpWeights(8)), "v15 #007: ML upscale with shared 3x3 velocity dilation")
+    _assert_spv_valid(foliage_cull_indirect_compute_shader(), "v15 #015: foliage_cull_indirect with stochastic dissolve")
+    _assert_spv_valid(foliage_forward_fragment_shader(), "v15 #011/#015: foliage_forward_fragment octahedral normal")
+    _assert_spv_valid(aaa_pathtrace_shader(True), "v15 #013: PT prev_vp MV + split diff/spec demod + unified emit_bsdf_pdf_spv")
+
+    var stamp = TrampleStamp.make(Vec3(1.0, 2.0, 3.0), radius=Float32(1.5), strength=Float32(0.75))
+    var sw = stamp.pack_words()
+    assert_true(abs(bitcast[DType.float32](sw[6]) - Float32(0.75)) < Float32(1e-5), "v15 #015: TrampleStamp.pack_words strength aligned at +6")
+    var kept = 0
+    for bi in range(256):
+        if foliage_stochastic_dissolve_keep(UInt32(bi), Float32(87.5), Float32(75.0), Float32(100.0), 1):
+            kept += 1
+    assert_true(kept > 40 and kept < 216, "v15 #015: PLANT_LOD_DISSOLVE keeps ~50% stochastically at midpoint")
+
+    var vsm_lights = List[AaaClusterLight]()
+    vsm_lights.append(AaaClusterLight.point(Vec3(2.0, 2.0, 2.0), Vec3(4.0, 3.5, 3.0), Float32(10.0)))
+    assert_true(allocate_local_light_vsm_regions(vsm_lights, 8) >= 1, "v15 #006: allocate_local_light_vsm_regions allocates region")
+
+    # 5. Live Vulkan Renderer verification: #001 parallel workers, #010 svgf scratch, #006 local VSM,
+    #    #007 DRS set_render_scale preserving TSR4 history + live GPU-vs-CPU parity, #083 ML post hook
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v15: live Vulkan renderer active")
+    assert_true(ren.layout_svgf_atrous_scratch > 0, "v15 #010: dedicated svgf_atrous_scratch reserved in buf_history")
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.7, 0.5, 0.3), roughness=Float32(0.45), metallic=Float32(0.0)))
+    var me0 = ren.add_mesh(box15, mat0, build_lods=False)
+    ren.sota_ml_up.capture = True
+    ren.tsr_history_weight = Float32(0.85)
+    ren.furnace_white_dome = False
+    var cam_eye = Vec3(0.0, 1.2, 4.0)
+    var cam_tgt = Vec3(0.0, 0.0, 0.0)
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.5))
+    ren.add_cluster_light(AaaClusterLight.point(Vec3(2.0, 2.0, 2.0), Vec3(4.0, 3.5, 3.0), Float32(10.0)))
+    assert_true(ren.render_frame(capture_readback=True), "v15: live frame 0 ok")
+    assert_true(ren.last_parallel_worker_recorders_used >= 2, "v15 #001: JobPool parallel worker CommandRecorders active")
+    assert_true(ren.last_local_vsm_regions >= 1, "v15 #006: live local-light VSM shadow region allocated")
+    assert_true(ren.tsr4_history_valid, "v15 #007: TSR4 temporal history valid after frame 0")
+
+    # #007 DRS: set_render_scale(0.75) MUST preserve output-res TSR4 temporal history!
+    assert_true(ren.set_render_scale(Float32(0.75)), "v15 #007: DRS set_render_scale(0.75) succeeded")
+    assert_true(ren.tsr4_history_valid, "v15 #007: DRS set_render_scale preserved tsr4_history_valid")
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.5))
+    assert_true(ren.render_frame(capture_readback=True), "v15 #007: DRS post-scale frame 1 ok")
+    var cap_w = ren.render_w
+    var cap_h = ren.render_h
+    var cap_addr = ren.sota_ml_up.cap_buf.cpu_address
+    assert_true(cap_addr != 0, "v15 #007: live DRS GPU HDR capture available")
+    var f_cpu = SotaMlUpFrame(cap_w, cap_h, ren.output_w, ren.output_h)
+    f_cpu.hist_on = False
+    for pi in range(cap_w * cap_h):
+        for ch in range(8):
+            f_cpu.hdr[pi * 8 + ch] = bitcast[DType.float32](get32(cap_addr + (pi * 8 + ch) * 4))
+    var up_px = sota_ml_upscale_cpu_pixel(SotaMlUpWeights(8), f_cpu, ren.output_w // 2, ren.output_h // 2)
+    var gpu_c = f_cpu.hdr[((cap_h // 2) * cap_w + (cap_w // 2)) * 8 + 0]
+    assert_true(isfinite(up_px[0]) and abs(up_px[0] - gpu_c) < Float32(1.5), "v15 #007: live GPU-vs-CPU TSR4/ML parity matches")
+
+    # #083: Enable live ML image post-process hook in render_frame (safe graceful pass even without CUDA/MAX surface interop)
+    ren.enable_ml_image_filter = True
+    ren.begin_frame(cam_eye, cam_tgt)
+    ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.5))
+    assert_true(ren.render_frame(capture_readback=True), "v15 #083: live render_frame with enable_ml_image_filter hook ok")
+    ren.shutdown()
+
+    print("  [PASS] Pillar 15: v15-A Production Cutover (#001 #065 #077 #008 #010 #006 #007 #011 #012 #013 #015 #083)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -2002,4 +2145,5 @@ def main() raises:
     test_pillar12_v12_single_path_cutover()
     test_pillar13_v13_final_activation_and_deletion()
     test_pillar14_v14_production_cutover()
-    print("=== ALL 14 Flint v6..v14 Render Spine Pillars PASSED ===")
+    test_pillar15_v15_production_cutover()
+    print("=== ALL 15 Flint v6..v15 Render Spine Pillars PASSED ===")

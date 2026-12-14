@@ -1638,8 +1638,11 @@ struct AaaGeometryPool(Movable):
     var free_packed_mi: GeomFreeList  # in packed micro-index bytes (3 B/tri)
     var last_written: GeomMeshSpan  # ranges written by the last append (what the GPU must upload)
     var relocated_meshes: Int
+    var packed_primary: Bool  # True -> 12 B/vert + 3 B/tri `PackedMeshletBuffer` is primary; defer 48 B/vert until RT/skin/VAT demand (#065)
+    var packed_primary_deferred_bytes: Int
+    var unpacked_materialized: Bool
 
-    def __init__(out self):
+    def __init__(out self, packed_primary: Bool = False):
         self.vertex_words = List[UInt32]()
         self.index_words = List[UInt32]()
         self.meshlet_words = List[UInt32]()
@@ -1654,6 +1657,9 @@ struct AaaGeometryPool(Movable):
         self.free_packed_mi = GeomFreeList()
         self.last_written = GeomMeshSpan()
         self.relocated_meshes = 0
+        self.packed_primary = packed_primary
+        self.packed_primary_deferred_bytes = 0
+        self.unpacked_materialized = not packed_primary
 
     def is_mesh_live(self, mesh_id: Int) -> Bool:
         if mesh_id < 0 or mesh_id >= len(self.meshes):
@@ -2009,10 +2015,121 @@ struct AaaGeometryPool(Movable):
 
     def export_packed_meshlet_gpu_words(self) -> Tuple[List[UInt32], List[UInt32], List[UInt32]]:
         """Exports `self.packed_meshlets` into GPU SSBO word streams for SPIR-V vertex-pull unpacking:
-        - `meta_words` (8 words/meshlet): `[aabb_min.xyz, ext.xyz, (vtx_off<<8)|vtx_cnt, (mi_byte_off<<8)|tri_cnt]`
+        - `meta_words` (8 words/meshlet): `[aabb_min.xyz, ext.xyz, vertex_offset, (mi_byte_off<<8)|tri_cnt]`
         - `vtx_words` (3 words/vert = 12 B/vert): `[q_xy, q_z|oct_n, f16_uv]`
         - `idx_words` (`UInt8` micro-indices packed 4 bytes/word = 3 B/tri)."""
         return export_packed_meshlet_buffer_gpu_words(self.packed_meshlets)
+
+    def export_packed_meshlet_span_gpu_words(
+        self, sp: GeomMeshSpan
+    ) -> Tuple[List[UInt32], List[UInt32], List[UInt32], Int, Int, Int]:
+        """Incremental export of ONLY the `sp` (`last_written`) packed-meshlet span to GPU word streams (#065).
+        Returns `(meta_w, vtx_w, idx_w, meta_word_off, vtx_word_off, idx_word_off)` so the renderer copies
+        only newly appended/relocated slices instead of repacking the entire scene."""
+        var pm0 = max(0, sp.packed_first_meshlet)
+        var pm1 = min(len(self.packed_meshlets.meshlets), pm0 + max(0, sp.packed_meshlet_count))
+        var meta = List[UInt32](capacity=max(0, pm1 - pm0) * PACKED_MESHLET_GPU_META_WORDS)
+        for mi in range(pm0, pm1):
+            ref ml = self.packed_meshlets.meshlets[mi]
+            var ext = ml.aabb_max - ml.aabb_min
+            meta.append(bitcast[DType.uint32](ml.aabb_min.x))
+            meta.append(bitcast[DType.uint32](ml.aabb_min.y))
+            meta.append(bitcast[DType.uint32](ml.aabb_min.z))
+            meta.append(bitcast[DType.uint32](ext.x))
+            meta.append(bitcast[DType.uint32](ext.y))
+            meta.append(bitcast[DType.uint32](ext.z))
+            meta.append(UInt32(ml.vertex_offset))
+            meta.append((UInt32(ml.micro_index_offset) << UInt32(8)) | UInt32(ml.tri_count & 0xFF))
+
+        var pv0 = max(0, sp.packed_first_vert)
+        var pv_max = len(self.packed_meshlets.quantized_vertices) // PACKED_VERTEX_BYTES
+        var pv1 = min(pv_max, pv0 + max(0, sp.packed_vert_count))
+        var vtx = List[UInt32](capacity=max(0, pv1 - pv0) * PACKED_MESHLET_GPU_VERTEX_WORDS)
+        for vi in range(pv0, pv1):
+            var bo = vi * PACKED_VERTEX_BYTES
+            for k in range(3):
+                var o = bo + k * 4
+                var b0 = UInt32(self.packed_meshlets.quantized_vertices[o])
+                var b1 = UInt32(self.packed_meshlets.quantized_vertices[o + 1])
+                var b2 = UInt32(self.packed_meshlets.quantized_vertices[o + 2])
+                var b3 = UInt32(self.packed_meshlets.quantized_vertices[o + 3])
+                vtx.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+
+        var pi0 = max(0, sp.packed_first_mi)
+        var pi1 = min(len(self.packed_meshlets.micro_indices), pi0 + max(0, sp.packed_mi_count))
+        var w_start = pi0 // 4
+        var w_end = (pi1 + 3) // 4
+        var nb_i = len(self.packed_meshlets.micro_indices)
+        var idx = List[UInt32](capacity=max(0, w_end - w_start))
+        for wi in range(w_start, w_end):
+            var o = wi * 4
+            var b0 = UInt32(self.packed_meshlets.micro_indices[o]) if o < nb_i else UInt32(0)
+            var b1 = UInt32(self.packed_meshlets.micro_indices[o + 1]) if o + 1 < nb_i else UInt32(0)
+            var b2 = UInt32(self.packed_meshlets.micro_indices[o + 2]) if o + 2 < nb_i else UInt32(0)
+            var b3 = UInt32(self.packed_meshlets.micro_indices[o + 3]) if o + 3 < nb_i else UInt32(0)
+            idx.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+
+        return (meta^, vtx^, idx^, pm0 * PACKED_MESHLET_GPU_META_WORDS, pv0 * PACKED_MESHLET_GPU_VERTEX_WORDS, w_start)
+
+    def materialize_unpacked_vertices(mut self) -> Int:
+        """Demand-materializes `48 B/vert` `vertex_words` + `index_words` from primary `PackedMeshletBuffer`
+        when RT BLAS, skinning, or VAT requires uncompressed vertices (#065). Returns vertices materialized."""
+        if self.unpacked_materialized and len(self.vertex_words) > 0:
+            return self.total_vertices()
+        var nm = len(self.packed_meshlets.meshlets)
+        if nm == 0:
+            self.unpacked_materialized = True
+            return 0
+        self.vertex_words.clear()
+        self.index_words.clear()
+        for mi in range(nm):
+            ref pml = self.packed_meshlets.meshlets[mi]
+            var base_v = self.total_vertices()
+            var base_t = len(self.index_words) // 3
+            var pos_list = unpack_packed_meshlet_positions(self.packed_meshlets, mi)
+            var v_off = pml.vertex_offset * PACKED_VERTEX_BYTES
+            for li in range(len(pos_list)):
+                var p = pos_list[li]
+                var o = v_off + li * PACKED_VERTEX_BYTES
+                var ox_u = Int(self.packed_meshlets.quantized_vertices[o + 6])
+                var oy_u = Int(self.packed_meshlets.quantized_vertices[o + 7])
+                var sx = Float32(ox_u - 256 if ox_u >= 128 else ox_u) / Float32(127.0)
+                var sy = Float32(oy_u - 256 if oy_u >= 128 else oy_u) / Float32(127.0)
+                var sz = Float32(1.0) - abs(sx) - abs(sy)
+                var nx = sx
+                var ny = sy
+                if sz < Float32(0.0):
+                    nx = (Float32(1.0) - abs(sy)) * (Float32(1.0) if sx >= Float32(0.0) else Float32(-1.0))
+                    ny = (Float32(1.0) - abs(sx)) * (Float32(1.0) if sy >= Float32(0.0) else Float32(-1.0))
+                var n = Vec3(nx, ny, sz).normalized()
+                var hu = UInt16(Int(self.packed_meshlets.quantized_vertices[o + 8]) | (Int(self.packed_meshlets.quantized_vertices[o + 9]) << 8))
+                var hv = UInt16(Int(self.packed_meshlets.quantized_vertices[o + 10]) | (Int(self.packed_meshlets.quantized_vertices[o + 11]) << 8))
+                var u0 = Float32(bitcast[DType.float16](hu))
+                var v0 = Float32(bitcast[DType.float16](hv))
+                var ref_up = Vec3(0.0, 1.0, 0.0) if abs(n.y) < Float32(0.95) else Vec3(1.0, 0.0, 0.0)
+                var tang = ref_up.cross(n).normalized()
+                var meta = (UInt32(63) << UInt32(2)) | (UInt32(255) << UInt32(8)) | (UInt32(255) << UInt32(16)) | (UInt32(255) << UInt32(24))
+                self.vertex_words.append(bitcast[DType.uint32](p.x))
+                self.vertex_words.append(bitcast[DType.uint32](p.y))
+                self.vertex_words.append(bitcast[DType.uint32](p.z))
+                self.vertex_words.append(bitcast[DType.uint32](n.x))
+                self.vertex_words.append(bitcast[DType.uint32](n.y))
+                self.vertex_words.append(bitcast[DType.uint32](n.z))
+                self.vertex_words.append(bitcast[DType.uint32](tang.x))
+                self.vertex_words.append(bitcast[DType.uint32](tang.y))
+                self.vertex_words.append(bitcast[DType.uint32](tang.z))
+                self.vertex_words.append(bitcast[DType.uint32](u0))
+                self.vertex_words.append(bitcast[DType.uint32](v0))
+                self.vertex_words.append(meta)
+            var mi_off = pml.micro_index_offset
+            for c_i in range(pml.tri_count * 3):
+                var lv = Int(self.packed_meshlets.micro_indices[mi_off + c_i])
+                self.index_words.append(UInt32(base_v + lv))
+            if mi < len(self.meshlets):
+                self.meshlets[mi].first_tri = base_t
+                self.meshlet_words[mi * AAA_MESHLET_WORDS + 8] = UInt32(base_t)
+        self.unpacked_materialized = True
+        return self.total_vertices()
 
     def _append_single_lod_geometry_ex(
         mut self,
@@ -2025,45 +2142,118 @@ struct AaaGeometryPool(Movable):
         is_splat: Bool,
         splat_weights_u24: List[UInt32],
     ) -> Tuple[Int, Int, Int, Int, Int, Int, Vec3, Float32]:
-        """Appends one LOD level's vertices and canonical `clusterize_triangles` `64v/124t` meshlets
-        plus compact `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`) payloads."""
+        """Appends one LOD level's canonical `clusterize_triangles` + Forsyth `64v/124t` meshlets
+        into `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`, primary when `self.packed_primary` is True,
+        deferring `48 B/vert` `vertex_words` until RT BLAS/skin/VAT demand, #065)."""
         var base_idx = len(self.index_words)
         var base_ml = len(self.meshlets)
-        var v_info = self.append_vertices_only(mesh, is_splat, splat_weights_u24)
-        var base_v = v_info[0]
-        var v_count = v_info[1]
-        var mesh_c = v_info[2]
-        var mesh_r = v_info[3]
+        var v_count = len(mesh.positions) // 3
+        var base_v = self.total_vertices()
+        var mesh_c = Vec3(0.0, 0.0, 0.0)
+        var mesh_r = Float32(0.01)
+        var defer_48b = self.packed_primary and (not is_splat)
+        if defer_48b:
+            var bmin = Vec3(1e9, 1e9, 1e9)
+            var bmax = Vec3(-1e9, -1e9, -1e9)
+            for vi in range(v_count):
+                var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+                bmin = Vec3(min(bmin.x, vp.x), min(bmin.y, vp.y), min(bmin.z, vp.z))
+                bmax = Vec3(max(bmax.x, vp.x), max(bmax.y, vp.y), max(bmax.z, vp.z))
+            if v_count > 0:
+                mesh_c = (bmin + bmax) * Float32(0.5)
+                var max_r2 = Float32(0.0001)
+                for vi in range(v_count):
+                    var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+                    var d2 = (vp - mesh_c).length_squared()
+                    if d2 > max_r2:
+                        max_r2 = d2
+                mesh_r = sqrt(max_r2)
+            self.packed_primary_deferred_bytes += v_count * AAA_VERTEX_BYTES
+            self.unpacked_materialized = False
+        else:
+            var v_info = self.append_vertices_only(mesh, is_splat, splat_weights_u24)
+            base_v = v_info[0]
+            v_count = v_info[1]
+            mesh_c = v_info[2]
+            mesh_r = v_info[3]
 
         var clusters = _clusterize_valid_mesh_tris(mesh, mesh.indices)
-        self.append_packed_clusters(mesh, clusters)
-
+        var opt_clusters = List[List[Int]](capacity=len(clusters))
         for ci in range(len(clusters)):
             var c_opt = optimize_vertex_cache_forsyth(clusters[ci], v_count)
+            if len(c_opt) >= 3:
+                opt_clusters.append(c_opt^)
+        # Pack canonical post-Forsyth triangle order into `PackedMeshletBuffer` so `gl_PrimitiveID`
+        # matches `self.meshlets` 1:1 on first cook with ZERO CPU repack!
+        self.append_packed_clusters(mesh, opt_clusters)
+
+        var tri_total_packed = 0
+        for ci in range(len(opt_clusters)):
+            ref c_opt = opt_clusters[ci]
             var cnt = len(c_opt) // 3
             if cnt <= 0:
                 continue
-            var tl = List[Int](capacity=cnt)
-            for ti in range(cnt):
-                tl.append(ti)
-            self._emit_meshlet(
-                mesh,
-                c_opt,
-                base_v,
-                mesh_id,
-                material_id,
-                mesh.double_sided,
-                lod_level,
-                self_err,
-                parent_err,
-                tl,
-            )
+            tri_total_packed += cnt
+            if defer_48b:
+                var pm_idx = base_ml + ci
+                var c_center = mesh_c
+                var c_rad = mesh_r
+                var c_axis = Vec3(0.0, 1.0, 0.0)
+                var c_sin = Float32(2.0)
+                if pm_idx < len(self.packed_meshlets.meshlets):
+                    c_center = self.packed_meshlets.meshlets[pm_idx].center
+                    c_rad = self.packed_meshlets.meshlets[pm_idx].radius
+                    c_axis = self.packed_meshlets.meshlets[pm_idx].cone_axis
+                    c_sin = Float32(2.0) if mesh.double_sided else self.packed_meshlets.meshlets[pm_idx].cone_sin
+                var ml_c = MeshletCluster()
+                ml_c.center = c_center
+                ml_c.radius = c_rad
+                ml_c.cone_axis = c_axis
+                ml_c.cone_sin = c_sin
+                ml_c.first_tri = 0
+                ml_c.tri_count = cnt
+                ml_c.mesh_id = mesh_id
+                ml_c.material_id = material_id
+                ml_c.lod_level = lod_level
+                ml_c.self_error = self_err
+                ml_c.parent_error = parent_err
+                self.meshlets.append(ml_c^)
+                var s_u16 = UInt32(f32_to_uf16_bits(self_err)) & 0xFFFF
+                var p_u16 = UInt32(f32_to_uf16_bits(parent_err)) & 0xFFFF
+                self.meshlet_words.append(bitcast[DType.uint32](c_center.x))
+                self.meshlet_words.append(bitcast[DType.uint32](c_center.y))
+                self.meshlet_words.append(bitcast[DType.uint32](c_center.z))
+                self.meshlet_words.append(bitcast[DType.uint32](c_rad))
+                self.meshlet_words.append(bitcast[DType.uint32](c_axis.x))
+                self.meshlet_words.append(bitcast[DType.uint32](c_axis.y))
+                self.meshlet_words.append(bitcast[DType.uint32](c_axis.z))
+                self.meshlet_words.append(bitcast[DType.uint32](c_sin))
+                self.meshlet_words.append(UInt32(0))
+                self.meshlet_words.append(UInt32(cnt))
+                self.meshlet_words.append(s_u16 | (p_u16 << UInt32(16)))
+                self.meshlet_words.append(UInt32(material_id))
+            else:
+                var tl = List[Int](capacity=cnt)
+                for ti in range(cnt):
+                    tl.append(ti)
+                self._emit_meshlet(
+                    mesh,
+                    c_opt,
+                    base_v,
+                    mesh_id,
+                    material_id,
+                    mesh.double_sided,
+                    lod_level,
+                    self_err,
+                    parent_err,
+                    tl,
+                )
 
         return (
             base_v,
             v_count,
             base_idx,
-            (len(self.index_words) - base_idx) // 3,
+            tri_total_packed if defer_48b else ((len(self.index_words) - base_idx) // 3),
             base_ml,
             len(self.meshlets) - base_ml,
             mesh_c,

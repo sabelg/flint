@@ -33,6 +33,7 @@ from flint.platform.vulkan import (
     VulkanGpu,
 )
 from flint.render.spirv import AaaSpirvModule, IMAGE_FORMAT_RGBA16F, MODEL_GL_COMPUTE
+from flint.render.aaa_post_tsr import emit_tsr_dilate_velocity_3x3_spv
 from flint.render.aaa_post_tsr import (
     BIND_TSR4_CUR_TEX,
     BIND_TSR4_HDR,
@@ -262,12 +263,12 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var sig_co = s.fsqrt(s.nmax(s.float(1e-7), s.fsub(s.fmul(s.load_f(m2_co), inv_swk), s.fmul(mu_co, mu_co))))
     var sig_cg = s.fsqrt(s.nmax(s.float(1e-7), s.fsub(s.fmul(s.load_f(m2_cg), inv_swk), s.fmul(mu_cg, mu_cg))))
 
-    # Read render-res meta (`vel_x, vel_y, depth, reactive`)
-    var meta = s.sample_2d_lod(tex_meta, uv_cur, s.float(0.0))
-    var vel_u = s.extract_f(meta, 0)
-    var vel_v = s.extract_f(meta, 1)
-    var cur_z = s.extract_f(meta, 2)
-    var reactive = s.nclamp(s.extract_f(meta, 3), s.float(0.0), s.float(1.0))
+    # Shared 3x3 closest-depth velocity dilation (`emit_tsr_dilate_velocity_3x3_spv`, #007)
+    var dil_meta = emit_tsr_dilate_velocity_3x3_spv(s, tex_meta, u_cur, v_cur, inv_rw, inv_rh)
+    var vel_u = dil_meta[0]
+    var vel_v = dil_meta[1]
+    var cur_z = dil_meta[2]
+    var reactive = dil_meta[3]
 
     var hist_u = s.fsub(u, vel_u)
     var hist_v = s.fsub(v, vel_v)
@@ -687,12 +688,24 @@ def sota_ml_upscale_cpu_pixel(w: SotaMlUpWeights, fr: SotaMlUpFrame, dx: Int, dy
     var sig_co = sqrt(max(Float32(1e-7), m2[1] * inv_swk - mu_co * mu_co))
     var sig_cg = sqrt(max(Float32(1e-7), m2[2] * inv_swk - mu_cg * mu_cg))
 
-    # Read render-res meta (`vel_x, vel_y, depth, reactive`)
-    var meta = _src_meta_bilinear(fr, u_cur, v_cur)
-    var vel_u = meta[0]
-    var vel_v = meta[1]
-    var cur_z = meta[2]
-    var reactive = max(Float32(0.0), min(Float32(1.0), meta[3]))
+    # Shared 3x3 closest-depth velocity dilation matching `emit_tsr_dilate_velocity_3x3_spv` (#007)
+    var meta0 = _src_meta_bilinear(fr, u_cur, v_cur)
+    var vel_u = meta0[0]
+    var vel_v = meta0[1]
+    var cur_z = meta0[2]
+    var reactive = max(Float32(0.0), min(Float32(1.0), meta0[3]))
+    for dy_i in range(-1, 2):
+        for dx_i in range(-1, 2):
+            if dx_i == 0 and dy_i == 0:
+                continue
+            var su = max(Float32(0.0), min(Float32(1.0), u_cur + Float32(dx_i) * inv_rw))
+            var sv = max(Float32(0.0), min(Float32(1.0), v_cur + Float32(dy_i) * inv_rh))
+            var mt = _src_meta_bilinear(fr, su, sv)
+            if mt[2] < cur_z:
+                vel_u = mt[0]
+                vel_v = mt[1]
+                cur_z = mt[2]
+            reactive = max(reactive, max(Float32(0.0), min(Float32(1.0), mt[3])))
 
     var hist_u = u - vel_u
     var hist_v = v - vel_v

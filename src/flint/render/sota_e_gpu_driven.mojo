@@ -39,6 +39,7 @@ from flint.render.sota_geometry_cull import (
     SOTA_BIND_DAG,
     SOTA_BIND_HIZ,
     SOTA_BIND_STATS,
+    SOTA_BIND_FLVM_RESIDENCY,
     SOTA_BIND_DEPTH,
     SOTA_PUSH_WORDS,
     SOTA_SAMPLER_COUNT,
@@ -115,6 +116,7 @@ struct SotaEGpuDriven(Movable):
                 vk.write_descriptor(ds, SOTA_BIND_DAG, geom.buf_dag)
                 vk.write_descriptor(ds, SOTA_BIND_HIZ, geom.buf_hiz)
                 vk.write_descriptor(ds, SOTA_BIND_STATS, geom.buf_stats[f])   # bound, never written (stats off)
+                vk.write_descriptor(ds, SOTA_BIND_FLVM_RESIDENCY, geom.buf_stats[f])
                 vk.write_aaa_texture(ds, SOTA_BIND_DEPTH, 0, sampler, depth_view)
                 if r == 0:
                     self.sets_alpha.append(ds)

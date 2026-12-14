@@ -331,6 +331,7 @@ def record_svgf_denoise_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    svgf_atrous_scratch: Int = 0,
 ):
     """Records `SVGF` Temporal Reprojection + Moments Variance Edge-Stopping `À-Trous` Wavelet Denoiser."""
     var q_sv = next_q
@@ -374,6 +375,7 @@ def record_svgf_denoise_pass(
         push_scratch[3] = UInt32(st_i & 1)
         push_scratch[4] = bitcast[DType.uint32](svgf_sigma_luma)
         push_scratch[5] = UInt32(1) if (st_i + 1 == n_steps) else UInt32(0)
+        push_scratch[6] = UInt32(max(0, svgf_atrous_scratch))
         vk.dispatch_aaa(
             cur_slot,
             pipe_atrous,

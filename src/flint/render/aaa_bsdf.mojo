@@ -429,7 +429,7 @@ def emit_bsdf_pdf_spv(
     var base_pdf = s.fma(p_spec, pdf_spec, s.fmul(s.fsub(s.float(1.0), p_spec), pdf_diff))
     var cc_a = s.nmax(s.float(0.004), s.fmul(cc_rough, cc_rough))
     var cc_ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, cc_a)
-    var pdf_cc = s.fdiv(s.fmul(cc_ggx[0], ndoth), s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv)))
+    var pdf_cc = s.fdiv(s.fmul(cc_ggx[0], cc_ggx[2]), s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv)))
     var w_cc = s.fmul(s.nclamp(cc_weight, s.float(0.0), s.float(1.0)), s.float(0.25))
     return s.nmax(s.float(1e-6), s.fma(w_cc, pdf_cc, s.fmul(s.fsub(s.float(1.0), w_cc), base_pdf)))
 

@@ -1498,6 +1498,12 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
     def uses_vulkan(self) -> Bool:
         return self.tier != RENDER_TIER_0_HEADLESS_SIMD and len(self.gpu_slot) > 0 and self.gpu_slot[0].active
 
+    def ensure_flvm_page_pool(mut self, max_pages: Int, page_words: Int = 4096) -> Bool:
+        """Allocates or ensures the persistent GPU `FLVM` page-pool + residency SSBOs on Vulkan."""
+        if not self.uses_vulkan():
+            return False
+        return self.gpu_slot[0].ensure_flvm_page_pool_buffers(max_pages, page_words)
+
     def register_ui_font(mut self, font: SdfFont) -> Int:
         """Registers an `SdfFont` atlas on both Vulkan bindless storage and Tier-0 CPU parity slots."""
         if self.uses_vulkan():
@@ -1878,7 +1884,11 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         return self.register_surface_shader_material(shader, MaterialAsset())[1]
 
     def _set_surface_shader_aux_spirv(
-        mut self, shader_id: Int, wpo_spv: List[UInt32], alpha_spv: List[UInt32]
+        mut self,
+        shader_id: Int,
+        wpo_spv: List[UInt32],
+        alpha_spv: List[UInt32],
+        wpo_fwd_spv: List[UInt32] = List[UInt32](),
     ):
         if shader_id < 0:
             return
@@ -1890,8 +1900,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             self.cpu_surface_shader_wpo_spv[shader_id] = wpo_spv.copy()
         if len(alpha_spv) > 0:
             self.cpu_surface_shader_alpha_spv[shader_id] = alpha_spv.copy()
-        if self.uses_vulkan() and (len(wpo_spv) > 0 or len(alpha_spv) > 0):
-            _ = self.gpu_slot[0].register_surface_shader_aux_spirv(shader_id, wpo_spv, alpha_spv)
+        if self.uses_vulkan() and (len(wpo_spv) > 0 or len(alpha_spv) > 0 or len(wpo_fwd_spv) > 0):
+            _ = self.gpu_slot[0].register_surface_shader_aux_spirv(shader_id, wpo_spv, alpha_spv, wpo_fwd_spv)
 
     def get_surface_shader_wpo_spirv(self, shader_id: Int) -> List[UInt32]:
         """Returns cached `MODEL_VERTEX` WPO displacement SPIR-V words for `shader_id` (empty if no WPO)."""
@@ -1923,10 +1933,14 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
         var wgsl = shader.compile_wgsl()
 
         var wpo_spv = List[UInt32]()
+        var wpo_fwd_spv = List[UInt32]()
         if ir.uses_wpo:
-            var cand_wpo = shader.compile_spirv_wpo_vertex()
+            var cand_wpo = shader.compile_spirv_wpo_vis_vertex()
             if len(cand_wpo) > 0 and validate_spirv_module(cand_wpo).valid:
                 wpo_spv = cand_wpo^
+            var cand_wpo_fwd = shader.compile_spirv_wpo_forward_vertex()
+            if len(cand_wpo_fwd) > 0 and validate_spirv_module(cand_wpo_fwd).valid:
+                wpo_fwd_spv = cand_wpo_fwd^
 
         var wants_alpha = (
             ((asset.flags & (MAT_FLAG_ALPHA_BLEND | MAT_FLAG_ALPHA_MASKED)) != 0)
@@ -1942,7 +1956,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
             shader.name, spv, spv_rt, asset, shader.extract_params(), glsl, wgsl
         )
         if reg[1] >= 0:
-            self._set_surface_shader_aux_spirv(reg[1], wpo_spv, alpha_spv)
+            self._set_surface_shader_aux_spirv(reg[1], wpo_spv, alpha_spv, wpo_fwd_spv)
         return reg
 
     def set_surface_shader_web_sources(

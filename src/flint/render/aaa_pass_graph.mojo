@@ -120,6 +120,7 @@ def build_v6_ssa_aaa_render_graph(
     preserve_vis_depth_for_picking: Bool = True,
     enable_pathtrace: Bool = False,
     tsr4_parity: Int = 0,
+    enable_async_blas_refit: Bool = False,
 ) -> AaaRenderGraphIds:
     """Builds the live Flint v12 SSA-versioned DAG with explicit `ResourceVersion` edges,
     dynamic-rendering pass merging, Hi-Z Phase 2 disocclusion, async-compute VSM/Atmosphere/Cloud split,
@@ -163,6 +164,7 @@ def build_v6_ssa_aaa_render_graph(
     var r_froxel = rg.add_resource("FroxelPrefixLut", 160 * 90 * 64 * 8, transient=False, is_image=False)
     var r_rt_sun = rg.add_resource("RtSunShadowMask", max(4096, pix_r * 4), transient=False, is_image=False)
     var r_cloud_sh = rg.add_resource("CloudShadowLut", 256 * 256 * 4, transient=False, is_image=False)
+    var r_dyn_blas = rg.add_resource("DynamicBlasRefit", 4096, transient=False, is_image=False)
     var r_surfcache = rg.add_resource("SurfaceCacheAndWrc", 4096 * 16, transient=False, is_image=False)
     var r_clusters = rg.add_resource("ClusterLightsGrid", 65536, transient=False, is_image=False)
     var r_nrc_q = rg.add_resource("NrcQueryBuf", max(4096, pix_r * 16), transient=False, is_image=False)
@@ -245,6 +247,32 @@ def build_v6_ssa_aaa_render_graph(
             tsr4_lock_b=r_tsr4_lock_b,
         )
 
+    # Early independent Async-Compute wave (zero input dependencies -> `overlap_capable = True` Batch 0!):
+    # `SotaAtmosphere`, `CloudShadowMap`, and `DynamicBlasRefitAsync` overlap concurrently with Graphics VisBuffer!
+    var v_atmo = rg.ssa_current_version(r_sota_atmo)
+    if enable_sota_atmo:
+        var w_atmo = rg.ssa_write(r_sota_atmo, RG_USAGE_COMPUTE_WRITE)
+        var pa = List[RgResourceAccess]()
+        pa.append(w_atmo[0].copy())
+        _ = rg.add_pass_ssa("SotaAtmosphere", pa, RG_QUEUE_ASYNC_COMPUTE)
+        v_atmo = w_atmo[1]
+
+    var v_cloud = rg.ssa_current_version(r_cloud_sh)
+    if enable_cloud_shadow:
+        var w_cld = rg.ssa_write(r_cloud_sh, RG_USAGE_COMPUTE_WRITE)
+        var pc = List[RgResourceAccess]()
+        pc.append(w_cld[0].copy())
+        _ = rg.add_pass_ssa("CloudShadowMap", pc, RG_QUEUE_ASYNC_COMPUTE)
+        v_cloud = w_cld[1]
+
+    var v_dyn_blas = rg.ssa_current_version(r_dyn_blas)
+    if enable_async_blas_refit:
+        var w_db = rg.ssa_write(r_dyn_blas, RG_USAGE_COMPUTE_WRITE)
+        var pdb = List[RgResourceAccess]()
+        pdb.append(w_db[0].copy())
+        _ = rg.add_pass_ssa("DynamicBlasRefitAsync", pdb, RG_QUEUE_ASYNC_COMPUTE)
+        v_dyn_blas = w_db[1]
+
     var w_ind = rg.ssa_write(r_indirect, RG_USAGE_COMPUTE_WRITE)
     var w_ind2 = rg.ssa_write(r_indirect_p2, RG_USAGE_COMPUTE_WRITE)
     var w_cand = rg.ssa_write(r_candidates, RG_USAGE_COMPUTE_WRITE)
@@ -272,7 +300,7 @@ def build_v6_ssa_aaa_render_graph(
     p1b.append(w_dep2[0].copy())
     _ = rg.add_pass_ssa("VisBufferAlphaMaskAndP2", p1b, RG_QUEUE_GRAPHICS, can_merge_dynamic_rendering=True)
 
-    # Async-compute pre-lighting wave: VSM page marking + optional SotaAtmosphere / CloudShadowMap
+    # Dependent Async-Compute pre-lighting wave: VSM page marking (reads VisBuffer + Depth)
     var w_vsm = rg.ssa_write(r_vsm_req, RG_USAGE_COMPUTE_WRITE)
     var w_vsm_img = rg.ssa_write(r_vsm_img, RG_USAGE_DEPTH_ATT_WRITE)
     var p2 = List[RgResourceAccess]()
@@ -281,22 +309,6 @@ def build_v6_ssa_aaa_render_graph(
     p2.append(w_vsm[0].copy())
     p2.append(w_vsm_img[0].copy())
     _ = rg.add_pass_ssa("VsmMarkPagesAsync", p2, RG_QUEUE_ASYNC_COMPUTE)
-
-    var v_atmo = rg.ssa_current_version(r_sota_atmo)
-    if enable_sota_atmo:
-        var w_atmo = rg.ssa_write(r_sota_atmo, RG_USAGE_COMPUTE_WRITE)
-        var pa = List[RgResourceAccess]()
-        pa.append(w_atmo[0].copy())
-        _ = rg.add_pass_ssa("SotaAtmosphere", pa, RG_QUEUE_ASYNC_COMPUTE)
-        v_atmo = w_atmo[1]
-
-    var v_cloud = rg.ssa_current_version(r_cloud_sh)
-    if enable_cloud_shadow:
-        var w_cld = rg.ssa_write(r_cloud_sh, RG_USAGE_COMPUTE_WRITE)
-        var pc = List[RgResourceAccess]()
-        pc.append(w_cld[0].copy())
-        _ = rg.add_pass_ssa("CloudShadowMap", pc, RG_QUEUE_ASYNC_COMPUTE)
-        v_cloud = w_cld[1]
 
     # Pre-shade lighting preparation passes on Graphics queue
     var v_sota_sh = rg.ssa_current_version(r_sota_shadow)
@@ -327,6 +339,8 @@ def build_v6_ssa_aaa_render_graph(
         var prs = List[RgResourceAccess]()
         prs.append(rg.ssa_read(w_vis2[1], RG_USAGE_COMPUTE_READ))
         prs.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+        if enable_async_blas_refit:
+            prs.append(rg.ssa_read(v_dyn_blas, RG_USAGE_COMPUTE_READ))
         prs.append(w_rs[0].copy())
         _ = rg.add_pass_ssa("RtSunShadow", prs, RG_QUEUE_GRAPHICS)
         v_rt_sun = w_rs[1]
@@ -360,6 +374,8 @@ def build_v6_ssa_aaa_render_graph(
         p3.append(rg.ssa_read(v_frox, RG_USAGE_COMPUTE_READ))
     if enable_rt_sun_shadow:
         p3.append(rg.ssa_read(v_rt_sun, RG_USAGE_COMPUTE_READ))
+    if enable_async_blas_refit:
+        p3.append(rg.ssa_read(v_dyn_blas, RG_USAGE_COMPUTE_READ))
     p3.append(w_hdr1[0].copy())
     p3.append(w_sc1[0].copy())
     _ = rg.add_pass_ssa("DeferredMultiLobeRtShade", p3, RG_QUEUE_GRAPHICS)

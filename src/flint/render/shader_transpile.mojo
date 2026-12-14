@@ -342,6 +342,7 @@ def _input_expr(label: String, is_wgsl: Bool, glsl_web_abi: Bool = True) -> Stri
     if label == "orm_tex": return String("inp.orm_tex")
     if label == "detail_tex": return String("inp.detail_tex")
     if label == "vertex_ao": return String("inp.vertex_ao")
+    if label == "instance_param": return String("inp.instance_param")
     if label == "instance_id": return String("inp.instance_id")
     if label == "material_id": return String("inp.material_id")
     if label == "camera_pos.x": return String("inp.camera_pos.x")
@@ -679,6 +680,7 @@ def emit_surface_wgsl(ir: ShaderIrGraph) -> String:
     s += "    orm_tex: u32,\n"
     s += "    detail_tex: u32,\n"
     s += "    vertex_ao: f32,\n"
+    s += "    instance_param: f32,\n"
     s += "    instance_id: u32,\n"
     s += "    material_id: u32,\n"
     s += "    camera_pos: vec3<f32>,\n"
@@ -1161,6 +1163,7 @@ def emit_surface_glsl_es300(
         s += "    uint orm_tex;\n"
         s += "    uint detail_tex;\n"
         s += "    float vertex_ao;\n"
+        s += "    float instance_param;\n"
         s += "    uint instance_id;\n"
         s += "    uint material_id;\n"
         s += "    vec3 camera_pos;\n"
@@ -1820,6 +1823,7 @@ def emit_surface_wpo_wgsl(ir: ShaderIrGraph) -> String:
     s += "    has_orm_tex: bool,\n"
     s += "    has_detail_tex: bool,\n"
     s += "    vertex_ao: f32,\n"
+    s += "    instance_param: f32,\n"
     s += "    instance_id: u32,\n"
     s += "    material_id: u32,\n"
     s += "    camera_pos: vec3<f32>,\n"
@@ -1911,6 +1915,7 @@ def emit_surface_wpo_glsl_es300(
         s += "    bool has_orm_tex;\n"
         s += "    bool has_detail_tex;\n"
         s += "    float vertex_ao;\n"
+        s += "    float instance_param;\n"
         s += "    uint instance_id;\n"
         s += "    uint material_id;\n"
         s += "    vec3 camera_pos;\n"
@@ -1919,7 +1924,7 @@ def emit_surface_wpo_glsl_es300(
     for i in range(len(wpo_ir.insts)):
         ref ins = wpo_ir.insts[i]
         if ins.op == IR_OP_INPUT:
-            s += "    " + _glsl_type(ins.result_type) + " " + _ssa(ins.result_id) + " = " + _input_expr(ins.label, False) + ";\n"
+            s += "    " + _glsl_type(ins.result_type) + " " + _ssa(ins.result_id) + " = " + _input_expr(ins.label, False, False) + ";\n"
         elif ins.op == IR_OP_PARAM_F32:
             s += "    float " + _ssa(ins.result_id) + " = " + _param_access_glsl(Int(ins.const_u32)) + "; // " + ins.label + "\n"
         elif ins.op == IR_OP_CONST_F32:

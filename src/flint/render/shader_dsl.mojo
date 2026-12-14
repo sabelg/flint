@@ -711,6 +711,88 @@ struct _ShaderDslHost(Movable):
         self._record(ShaderIrInst.make(IR_OP_SUBGROUP_ADD_U32, result_id=id, result_type=IR_TYPE_U32, a=val))
         return id
 
+    def ray_query_hit_t(
+        mut self,
+        origin_v3: UInt32,
+        dir_v3: UInt32,
+        t_min: UInt32,
+        t_max: UInt32,
+        tlas_binding: Int = 23,
+    ) -> UInt32:
+        self.ir.graph.is_portable = False
+        self.ir.graph.non_portable_reason = String("ray_query")
+        var id: UInt32
+        if self.ir_only:
+            id = self._alloc_ir_id()
+        elif self.mod.type_ray_query_khr != 0:
+            var tlas_v = self.mod.acceleration_structure(tlas_binding)
+            var rq = self.mod.ray_query_var()
+            self.mod.ray_query_init(
+                rq, tlas_v, self.mod.uint(1), self.mod.uint(0xFF), origin_v3, t_min, dir_v3, t_max
+            )
+            self.mod.begin_loop()
+            self.mod.break_if(self.mod.logical_not(self.mod.ray_query_proceed(rq)))
+            self.mod.end_loop()
+            var hit = self.mod.ine(self.mod.ray_query_committed_type(rq), self.mod.uint(0))
+            id = self.mod.select_f(hit, self.mod.ray_query_committed_t(rq), self.mod.float(-1.0))
+        else:
+            id = self.mod.float(-1.0)
+        self._record(
+            ShaderIrInst.make(
+                IR_OP_RAY_QUERY,
+                result_id=id,
+                result_type=IR_TYPE_F32,
+                a=origin_v3,
+                b=dir_v3,
+                c=t_min,
+                d=t_max,
+                const_u32=UInt32(tlas_binding),
+                label="hit_t",
+            )
+        )
+        return id
+
+    def ray_query_occluded(
+        mut self,
+        origin_v3: UInt32,
+        dir_v3: UInt32,
+        t_min: UInt32,
+        t_max: UInt32,
+        tlas_binding: Int = 23,
+    ) -> UInt32:
+        self.ir.graph.is_portable = False
+        self.ir.graph.non_portable_reason = String("ray_query")
+        var id: UInt32
+        if self.ir_only:
+            id = self._alloc_ir_id()
+        elif self.mod.type_ray_query_khr != 0:
+            var tlas_v = self.mod.acceleration_structure(tlas_binding)
+            var rq = self.mod.ray_query_var()
+            # RAY_FLAG_OPAQUE_KHR | RAY_FLAG_TERMINATE_ON_FIRST_HIT_KHR = 1 | 4 = 5
+            self.mod.ray_query_init(
+                rq, tlas_v, self.mod.uint(5), self.mod.uint(0xFF), origin_v3, t_min, dir_v3, t_max
+            )
+            self.mod.begin_loop()
+            self.mod.break_if(self.mod.logical_not(self.mod.ray_query_proceed(rq)))
+            self.mod.end_loop()
+            id = self.mod.ine(self.mod.ray_query_committed_type(rq), self.mod.uint(0))
+        else:
+            id = self.mod.ieq(self.mod.uint(1), self.mod.uint(0))
+        self._record(
+            ShaderIrInst.make(
+                IR_OP_RAY_QUERY,
+                result_id=id,
+                result_type=IR_TYPE_BOOL,
+                a=origin_v3,
+                b=dir_v3,
+                c=t_min,
+                d=t_max,
+                const_u32=UInt32(tlas_binding),
+                label="occluded",
+            )
+        )
+        return id
+
     def spec_constant_bool(mut self, spec_id: Int, default_val: Bool) -> UInt32:
         var id = self._alloc_ir_id() if self.ir_only else self.mod.spec_constant_bool(spec_id, default_val)
         self.ir_header.append(
@@ -4215,6 +4297,36 @@ struct ShaderDsl(Movable):
         return GpuU32(self.mod_addr, _mod(self.mod_addr)[].subgroup_iadd(val.id))
 
     @always_inline
+    def ray_query_hit_t(
+        mut self,
+        origin: GpuVec3,
+        dir: GpuVec3,
+        t_min: GpuF32,
+        t_max: GpuF32,
+        tlas_binding: Int = 23,
+    ) -> GpuF32:
+        """Traces a hardware `SPV_KHR_ray_query` ray and returns committed hit distance `t` (`-1.0` on miss)."""
+        var h = _mod(self.mod_addr)
+        var orig_v3 = h[].vec3(origin.x_id, origin.y_id, origin.z_id)
+        var dir_v3 = h[].vec3(dir.x_id, dir.y_id, dir.z_id)
+        return GpuF32(self.mod_addr, h[].ray_query_hit_t(orig_v3, dir_v3, t_min.id, t_max.id, tlas_binding))
+
+    @always_inline
+    def ray_query_occluded(
+        mut self,
+        origin: GpuVec3,
+        dir: GpuVec3,
+        t_min: GpuF32,
+        t_max: GpuF32,
+        tlas_binding: Int = 23,
+    ) -> GpuBool:
+        """Traces an opaque first-hit `SPV_KHR_ray_query` visibility ray and returns `True` if occluded."""
+        var h = _mod(self.mod_addr)
+        var orig_v3 = h[].vec3(origin.x_id, origin.y_id, origin.z_id)
+        var dir_v3 = h[].vec3(dir.x_id, dir.y_id, dir.z_id)
+        return GpuBool(self.mod_addr, h[].ray_query_occluded(orig_v3, dir_v3, t_min.id, t_max.id, tlas_binding))
+
+    @always_inline
     def storage_image_2d(mut self, binding: Int, set: Int = 0, format: UInt32 = IMAGE_FORMAT_RGBA16F) -> StorageImage2D:
         var pair = _mod(self.mod_addr)[].storage_image_2d(binding, set, format)
         return StorageImage2D(self.mod_addr, pair[0], pair[1])
@@ -4518,7 +4630,12 @@ def validate_ir(ir: ShaderIrGraph) -> IrValidationResult:
             _check_ssa_use(res, defined, ins.b, i, IR_TYPE_BOOL)
         elif op == IR_OP_LOGICAL_NOT or op == IR_OP_SUBGROUP_BALLOT:
             _check_ssa_use(res, defined, ins.a, i, IR_TYPE_BOOL)
-        elif op != IR_OP_BUFFER_OP and op != IR_OP_RAY_QUERY:
+        elif op == IR_OP_RAY_QUERY:
+            _check_ssa_use(res, defined, ins.a, i, IR_TYPE_VEC3)
+            _check_ssa_use(res, defined, ins.b, i, IR_TYPE_VEC3)
+            _check_ssa_use(res, defined, ins.c, i, IR_TYPE_F32)
+            _check_ssa_use(res, defined, ins.d, i, IR_TYPE_F32)
+        elif op != IR_OP_BUFFER_OP:
             _check_ssa_use(res, defined, ins.a, i)
             _check_ssa_use(res, defined, ins.b, i)
             _check_ssa_use(res, defined, ins.c, i)
@@ -4879,6 +4996,58 @@ struct ShaderIrBuilder(Copyable, Movable):
         self.graph.insts.append(ShaderIrInst.make(IR_OP_SUBGROUP_ADD_F32, result_id=id, result_type=IR_TYPE_F32, a=val))
         return id
 
+    def ray_query_hit_t(
+        mut self,
+        origin_v3: UInt32,
+        dir_v3: UInt32,
+        t_min_f32: UInt32,
+        t_max_f32: UInt32,
+        tlas_binding: UInt32 = 23,
+    ) -> UInt32:
+        self.graph.is_portable = False
+        self.graph.non_portable_reason = String("ray_query")
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_RAY_QUERY,
+                result_id=id,
+                result_type=IR_TYPE_F32,
+                a=origin_v3,
+                b=dir_v3,
+                c=t_min_f32,
+                d=t_max_f32,
+                const_u32=tlas_binding,
+                label="hit_t",
+            )
+        )
+        return id
+
+    def ray_query_occluded(
+        mut self,
+        origin_v3: UInt32,
+        dir_v3: UInt32,
+        t_min_f32: UInt32,
+        t_max_f32: UInt32,
+        tlas_binding: UInt32 = 23,
+    ) -> UInt32:
+        self.graph.is_portable = False
+        self.graph.non_portable_reason = String("ray_query")
+        var id = self._alloc_id()
+        self.graph.insts.append(
+            ShaderIrInst.make(
+                IR_OP_RAY_QUERY,
+                result_id=id,
+                result_type=IR_TYPE_BOOL,
+                a=origin_v3,
+                b=dir_v3,
+                c=t_min_f32,
+                d=t_max_f32,
+                const_u32=tlas_binding,
+                label="occluded",
+            )
+        )
+        return id
+
     def subgroup_add_u32(mut self, val: UInt32) -> UInt32:
         var id = self._alloc_id()
         self.graph.insts.append(ShaderIrInst.make(IR_OP_SUBGROUP_ADD_U32, result_id=id, result_type=IR_TYPE_U32, a=val))
@@ -5094,6 +5263,7 @@ def lower_ir_body_into_spirv(
     lds_var_map: Dict[Int, UInt32],
     bindless_var: UInt32 = 0,
     bindless_ptr_type: UInt32 = 0,
+    tlas_var: UInt32 = 0,
 ) -> Dict[String, UInt32]:
     """Lowers an optimized `ShaderIrGraph` v2 instruction stream directly into an existing `AaaSpirvModule`."""
     var id_map = Dict[Int, UInt32]()
@@ -5101,6 +5271,9 @@ def lower_ir_body_into_spirv(
     var mat4_cols = Dict[Int, StaticTuple[UInt32, 4]]()
     var img_type_map = Dict[Int, UInt32]()
     var img_var_map = Dict[Int, UInt32]()
+    var tlas_map = Dict[Int, UInt32]()
+    if tlas_var != 0:
+        tlas_map[23] = tlas_var
     for ii in range(len(ir.images)):
         ref im = ir.images[ii]
         var pair = m.storage_image_2d(im.binding, 0, im.format_code)
@@ -5462,6 +5635,34 @@ def lower_ir_body_into_spirv(
             out_id = m.extract_u(m.subgroup_ballot(a), 0)
         elif op == IR_OP_SUBGROUP_ELECT:
             out_id = m.subgroup_elect()
+        elif op == IR_OP_RAY_QUERY:
+            if m.type_ray_query_khr != 0:
+                var tlas_b = Int(ins.const_u32)
+                var tv_opt = tlas_map.get(tlas_b)
+                var tv: UInt32
+                if tv_opt:
+                    tv = tv_opt.value()
+                elif tlas_var != 0:
+                    tv = tlas_var
+                else:
+                    tv = m.acceleration_structure(tlas_b)
+                    tlas_map[tlas_b] = tv
+                var rq = m.ray_query_var()
+                var rflags = m.uint(5) if (ins.result_type == IR_TYPE_BOOL or ins.label == "occluded") else m.uint(1)
+                m.ray_query_init(rq, tv, rflags, m.uint(0xFF), a, c, b, d)
+                m.begin_loop()
+                m.break_if(m.logical_not(m.ray_query_proceed(rq)))
+                m.end_loop()
+                var hit = m.ine(m.ray_query_committed_type(rq), m.uint(0))
+                if ins.result_type == IR_TYPE_BOOL:
+                    out_id = hit
+                else:
+                    out_id = m.select_f(hit, m.ray_query_committed_t(rq), m.float(-1.0))
+            else:
+                if ins.result_type == IR_TYPE_BOOL:
+                    out_id = m.ieq(m.uint(1), m.uint(0))
+                else:
+                    out_id = m.float(-1.0)
         elif op == IR_OP_RETURN_IF:
             m.return_if(a)
         elif op == IR_OP_IF_BEGIN:
@@ -5509,12 +5710,14 @@ def lower_ir_to_spirv(ir: ShaderIrGraph) -> List[UInt32]:
         or ir.has_op(IR_OP_SUBGROUP_BALLOT)
         or ir.has_op(IR_OP_SUBGROUP_ELECT)
     )
+    var needs_ray_query = ir.has_op(IR_OP_RAY_QUERY)
     var m = AaaSpirvModule(
         exec_model,
         group_width=max(1, ir.stage_meta.workgroup_x),
         group_height=max(1, ir.stage_meta.workgroup_y),
         push_words=max(0, ir.push_word_count),
         enable_bindless=ir.uses_texture,
+        enable_ray_query=needs_ray_query,
         enable_subgroups=needs_subgroups,
     )
 

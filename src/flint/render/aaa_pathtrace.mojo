@@ -43,6 +43,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VERTICES,
     AAA_MAX_BINDLESS,
     emit_background_color,
+    emit_mat4_mul_point,
     emit_vec3_cross,
     emit_vec3_dot,
     emit_vec3_normalize,
@@ -368,31 +369,6 @@ def _pt_mis_power2(mut s: AaaSpirvModule, pdf_a: UInt32, pdf_b: UInt32) -> UInt3
     return s.fdiv(a2, s.nmax(s.float(1.0e-12), s.fadd(a2, b2)))
 
 
-@always_inline
-def _pt_eval_bsdf_pdf(
-    mut s: AaaSpirvModule,
-    ndotl: UInt32,
-    ndotv: UInt32,
-    ndoth: UInt32,
-    rough: UInt32,
-    p_spec: UInt32,
-    cc_weight: UInt32,
-    cc_rough: UInt32,
-) -> UInt32:
-    """Exact VNDF mixture PDF matching Dupuy-Benyoub sampling for specular AND clearcoat (`D * G1(v) / (4 * NdotV)`)."""
-    var alpha = s.nmax(s.float(0.004), s.fmul(rough, rough))
-    var ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, alpha)
-    var denom = s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv))
-    var pdf_spec = s.fdiv(s.fmul(ggx[0], ggx[2]), denom)
-    var pdf_diff = s.fmul(s.nmax(s.float(0.0), ndotl), s.float(0.318309886))
-    var base_pdf = s.fma(p_spec, pdf_spec, s.fmul(s.fsub(s.float(1.0), p_spec), pdf_diff))
-    var cc_a = s.nmax(s.float(0.004), s.fmul(cc_rough, cc_rough))
-    var cc_ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, cc_a)
-    var pdf_cc = s.fdiv(s.fmul(cc_ggx[0], cc_ggx[2]), denom)  # Exact VNDF clearcoat G1(v) PDF!
-    var w_cc = s.fmul(s.nclamp(cc_weight, s.float(0.0), s.float(1.0)), s.float(0.25))
-    return s.nmax(s.float(1e-6), s.fma(w_cc, pdf_cc, s.fmul(s.fsub(s.float(1.0), w_cc), base_pdf)))
-
-
 def _pt_build_ortho_basis(
     mut s: AaaSpirvModule,
     dx: UInt32,
@@ -691,6 +667,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var rad_g = s.fvar(s.float(0.0))
     var rad_b = s.fvar(s.float(0.0))
     var prim_t = s.fvar(far_z)
+    var prim_hit = s.uvar(s.uint(0))
+    var prim_hx = s.fvar(s.float(0.0))
+    var prim_hy = s.fvar(s.float(0.0))
+    var prim_hz = s.fvar(s.float(0.0))
     var prim_nx = s.fvar(s.float(0.0))
     var prim_ny = s.fvar(s.float(1.0))
     var prim_nz = s.fvar(s.float(0.0))
@@ -851,6 +831,10 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
 
     s.begin_if(s.ieq(b_cur, s.uint(0)))
     s.store(prim_t, h_t)
+    s.store(prim_hit, s.uint(1))
+    s.store(prim_hx, hx)
+    s.store(prim_hy, hy)
+    s.store(prim_hz, hz)
     s.store(prim_nx, nx)
     s.store(prim_ny, ny)
     s.store(prim_nz, nz)
@@ -858,9 +842,18 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var is_prim_unlit = s.ine(s.load_u(g_unlit), s.uint(0))
     var is_prim_mirror = s.logical_and(s.fgt(metal, s.float(0.85)), s.flt(rough, s.float(0.12)))
     var skip_demod = s.logical_or(s.logical_or(is_prim_glass, is_prim_unlit), is_prim_mirror)
-    s.store(prim_alb_r, s.select_f(skip_demod, s.float(1.0), s.nmax(s.float(0.03), alb_r)))
-    s.store(prim_alb_g, s.select_f(skip_demod, s.float(1.0), s.nmax(s.float(0.03), alb_g)))
-    s.store(prim_alb_b, s.select_f(skip_demod, s.float(1.0), s.nmax(s.float(0.03), alb_b)))
+    # Split diffuse + specular demodulation weight (`(1 - metal) * alb + F0`, #013):
+    # prevents metallic/glossy specular radiance from blowing up when divided by near-zero diffuse albedo!
+    var p_one_m_met = s.fsub(s.float(1.0), metal)
+    var p_f0_r = s.fma(s.fsub(alb_r, s.float(0.04)), metal, s.float(0.04))
+    var p_f0_g = s.fma(s.fsub(alb_g, s.float(0.04)), metal, s.float(0.04))
+    var p_f0_b = s.fma(s.fsub(alb_b, s.float(0.04)), metal, s.float(0.04))
+    var dem_r = s.nmax(s.float(0.03), s.fma(p_one_m_met, alb_r, p_f0_r))
+    var dem_g = s.nmax(s.float(0.03), s.fma(p_one_m_met, alb_g, p_f0_g))
+    var dem_b = s.nmax(s.float(0.03), s.fma(p_one_m_met, alb_b, p_f0_b))
+    s.store(prim_alb_r, s.select_f(skip_demod, s.float(1.0), dem_r))
+    s.store(prim_alb_g, s.select_f(skip_demod, s.float(1.0), dem_g))
+    s.store(prim_alb_b, s.select_f(skip_demod, s.float(1.0), dem_b))
     # Preserve crisp primary emission & unlit surfaces outside the spatial denoiser filter
     s.store(prim_crisp_r, s.select_f(is_prim_unlit, s.fadd(em_r, alb_r), em_r))
     s.store(prim_crisp_g, s.select_f(is_prim_unlit, s.fadd(em_g, alb_g), em_g))
@@ -1036,7 +1029,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     )
     var h_sun = emit_vec3_normalize(s, s.fadd(vx, l_sun[0]), s.fadd(vy, l_sun[1]), s.fadd(vz, l_sun[2]))
     var ndoth_s = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_sun[0], h_sun[1], h_sun[2]))
-    var pdf_bsdf_sun = _pt_eval_bsdf_pdf(s, ndotl_s, ndotv, ndoth_s, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var pdf_bsdf_sun = emit_bsdf_pdf_spv(s, ndotl_s, ndotv, ndoth_s, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
     var omega_sun = s.nmax(s.float(1.0e-5), s.fmul(s.float(3.14159265), s.fmul(s_rad_cone, s_rad_cone)))
     var pdf_sun = s.fdiv(s.float(1.0), omega_sun)
     var mis_sun = s.select_f(s.fgt(s_rad_cone, s.float(0.001)), _pt_mis_power2(s, pdf_sun, pdf_bsdf_sun), s.float(1.0))
@@ -1143,7 +1136,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     )
     var h_loc = emit_vec3_normalize(s, s.fadd(vx, ldx), s.fadd(vy, ldy), s.fadd(vz, ldz))
     var ndoth_l = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_loc[0], h_loc[1], h_loc[2]))
-    var pdf_bsdf_l = _pt_eval_bsdf_pdf(s, s.nmax(s.float(0.0), ndotl_l), ndotv, ndoth_l, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var pdf_bsdf_l = emit_bsdf_pdf_spv(s, s.nmax(s.float(0.0), ndotl_l), ndotv, ndoth_l, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
     var pdf_area = s.fdiv(d2_l, s.nmax(s.float(1.0e-4), s.fmul(ris_w, s.load_f(area_l))))
     var mis_l = s.select_f(is_area_l, _pt_mis_power2(s, pdf_area, pdf_bsdf_l), s.float(1.0))
     var w_l = s.fmul(s.fmul(v_l, mis_l), ris_w)
@@ -1191,7 +1184,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     )
     var h_env = emit_vec3_normalize(s, s.fadd(vx, l_env[0]), s.fadd(vy, l_env[1]), s.fadd(vz, l_env[2]))
     var ndoth_e = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_env[0], h_env[1], h_env[2]))
-    var pdf_bsdf_e = _pt_eval_bsdf_pdf(s, ndotl_e, ndotv, ndoth_e, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
+    var pdf_bsdf_e = emit_bsdf_pdf_spv(s, ndotl_e, ndotv, ndoth_e, rough, p_spec, s.load_f(g_cc), s.load_f(g_ccr))
     var pdf_nee_e = l_env[3]
     var mis_e = _pt_mis_power2(s, pdf_nee_e, pdf_bsdf_e)
     var w_e = s.fdiv(s.fmul(v_e, mis_e), pdf_nee_e)
@@ -1243,7 +1236,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     )
     var h_b = emit_vec3_normalize(s, s.fadd(vx, lx_b), s.fadd(vy, ly_b), s.fadd(vz, lz_b))
     var ndoth_b = s.nmax(s.float(0.0), emit_vec3_dot(s, nx, ny, nz, h_b[0], h_b[1], h_b[2]))
-    var pdf_b = _pt_eval_bsdf_pdf(s, ndotl_b, ndotv, ndoth_b, rough, p_spec, cc_w, cc_r)
+    var pdf_b = emit_bsdf_pdf_spv(s, ndotl_b, ndotv, ndoth_b, rough, p_spec, cc_w, cc_r)
     var inv_pdf_b = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-5), pdf_b))
     s.store(tp_r, s.fmul(s.load_f(tp_r), s.fmul(bsdf_ind[0], inv_pdf_b)))
     s.store(tp_g, s.fmul(s.load_f(tp_g), s.fmul(bsdf_ind[1], inv_pdf_b)))
@@ -1357,6 +1350,16 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
 
     # Demodulated crisp + albedo guide record at `SOTA_ML_POST_BASE = 1024` for live `sota_ml_denoise`
     # AND persistent copy in `b_hist[guide_off + pix * 6]` so `sem_converged` frames never read clobbered post scratch!
+    # Project primary hit through `prev_view_proj` (`b_globals[16..31]`) for exact screen-space motion vectors (#013)!
+    var cur_u_mv = s.fdiv(s.fadd(s.float_from_uint(px), s.float(0.5)), fw)
+    var cur_v_mv = s.fdiv(s.fadd(s.float_from_uint(py), s.float(0.5)), fh)
+    var pclip = emit_mat4_mul_point(s, b_globals, s.uint(16), s.load_f(prim_hx), s.load_f(prim_hy), s.load_f(prim_hz))
+    var valid_mv = s.logical_and(s.ine(s.load_u(prim_hit), s.uint(0)), s.fgt(pclip[3], s.float(1.0e-4)))
+    var inv_pw = s.fdiv(s.float(1.0), s.nmax(s.float(1.0e-4), pclip[3]))
+    var prev_u_mv = s.fma(s.fmul(pclip[0], inv_pw), s.float(0.5), s.float(0.5))
+    var prev_v_mv = s.fma(s.fmul(pclip[1], inv_pw), s.float(-0.5), s.float(0.5))
+    var pt_mv_u = s.select_f(valid_mv, s.fsub(cur_u_mv, prev_u_mv), s.float(0.0))
+    var pt_mv_v = s.select_f(valid_mv, s.fsub(cur_v_mv, prev_v_mv), s.float(0.0))
     var g_post_base = s.iadd(s.uint(1024), s.imul(pix, s.uint(8)))
     s.store_float(b_post, g_post_base, p_crisp_r)
     s.store_float(b_post, s.iadd(g_post_base, s.uint(1)), p_crisp_g)
@@ -1364,8 +1367,8 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store_float(b_post, s.iadd(g_post_base, s.uint(3)), p_alb_r)
     s.store_float(b_post, s.iadd(g_post_base, s.uint(4)), p_alb_g)
     s.store_float(b_post, s.iadd(g_post_base, s.uint(5)), p_alb_b)
-    s.store_float(b_post, s.iadd(g_post_base, s.uint(6)), s.float(0.0))
-    s.store_float(b_post, s.iadd(g_post_base, s.uint(7)), s.float(0.0))
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(6)), pt_mv_u)
+    s.store_float(b_post, s.iadd(g_post_base, s.uint(7)), pt_mv_v)
     s.begin_if(s.ine(guide_off, s.uint(0)))
     var p_gb = s.iadd(guide_off, s.imul(pix, s.uint(6)))
     s.store_float(b_hist, p_gb, p_crisp_r)

@@ -165,9 +165,11 @@ def compile_sota_layered_material_shader[NodeT: SotaLayeredMaterialNode](node: N
     dsl.return_if(gx.ge(w_u) | gy.ge(h_u))
     var u = (gx.to_f32() + Float32(0.5)) / max_f(w_u.to_f32(), 1.0)
     var v = (gy.to_f32() + Float32(0.5)) / max_f(h_u.to_f32(), 1.0)
+    var wp = dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0))
     var inputs = SurfaceMaterialInputs(
         dsl.vec2(u, v),
-        dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0)),
+        wp,
+        wp,
         dsl.vec3_const(0.0, 1.0, 0.0),
         dsl.vec3_const(0.0, 0.0, 1.0),
         time_s,

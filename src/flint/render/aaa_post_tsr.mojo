@@ -2159,6 +2159,40 @@ def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
     return s.finish()
 
 
+def emit_tsr_dilate_velocity_3x3_spv(
+    mut s: AaaSpirvModule,
+    tex_meta: Tuple[UInt32, UInt32],
+    u_cur: UInt32,
+    v_cur: UInt32,
+    inv_rw: UInt32,
+    inv_rh: UInt32,
+) -> Tuple[UInt32, UInt32, UInt32, UInt32]:
+    """Shared 3x3 closest-depth velocity dilation helper across TSR4 and `SotaMlUpscaler` (#007):
+    samples `tex_meta` (`vel_x, vel_y, linear_z, reactive`) across the 3x3 neighborhood around
+    `(u_cur, v_cur)` and returns `(best_vx, best_vy, best_z, max_reactive)` from the closest
+    foreground sample (minimum linear depth) to keep moving silhouettes razor-sharp."""
+    var m_mid = s.sample_2d_lod(tex_meta, s.vec2(u_cur, v_cur), s.float(0.0))
+    var best_vx = s.fvar(s.extract_f(m_mid, 0))
+    var best_vy = s.fvar(s.extract_f(m_mid, 1))
+    var best_z = s.fvar(s.extract_f(m_mid, 2))
+    var max_react = s.fvar(s.nclamp(s.extract_f(m_mid, 3), s.float(0.0), s.float(1.0)))
+    for dy_i in range(-1, 2):
+        for dx_i in range(-1, 2):
+            if dx_i == 0 and dy_i == 0:
+                continue
+            var su = s.nclamp(s.fma(s.float(Float32(dx_i)), inv_rw, u_cur), s.float(0.0), s.float(1.0))
+            var sv = s.nclamp(s.fma(s.float(Float32(dy_i)), inv_rh, v_cur), s.float(0.0), s.float(1.0))
+            var mt = s.sample_2d_lod(tex_meta, s.vec2(su, sv), s.float(0.0))
+            var tz = s.extract_f(mt, 2)
+            var closer = s.flt(tz, s.load_f(best_z))
+            s.store(best_vx, s.select_f(closer, s.extract_f(mt, 0), s.load_f(best_vx)))
+            s.store(best_vy, s.select_f(closer, s.extract_f(mt, 1), s.load_f(best_vy)))
+            s.store(best_z, s.select_f(closer, tz, s.load_f(best_z)))
+            var tr = s.nclamp(s.extract_f(mt, 3), s.float(0.0), s.float(1.0))
+            s.store(max_react, s.nmax(s.load_f(max_react), tr))
+    return (s.load_f(best_vx), s.load_f(best_vy), s.load_f(best_z), s.load_f(max_react))
+
+
 def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     """FlintTSR v4 Image-Backed `RGBA16F` Resolve Compute Shader (`group = 8 x 8`).
 
@@ -2274,11 +2308,12 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var sig_co = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_co), inv9), s.fmul(mu_co, mu_co))))
     var sig_cg = s.fsqrt(s.nmax(s.float(0.0), s.fsub(s.fmul(s.load_f(m2_cg), inv9), s.fmul(mu_cg, mu_cg))))
 
-    var meta = s.sample_2d_lod(tex_meta, uv_cur, s.float(0.0))
-    var vx = s.extract_f(meta, 0)
-    var vy = s.extract_f(meta, 1)
-    var cur_z = s.extract_f(meta, 2)
-    var reactive = s.nclamp(s.extract_f(meta, 3), s.float(0.0), s.float(1.0))
+    # Shared 3x3 closest-depth velocity dilation (`emit_tsr_dilate_velocity_3x3_spv`, #007)
+    var dil_meta = emit_tsr_dilate_velocity_3x3_spv(s, tex_meta, u_cur, v_cur, inv_rw, inv_rh)
+    var vx = dil_meta[0]
+    var vy = dil_meta[1]
+    var cur_z = dil_meta[2]
+    var reactive = dil_meta[3]
 
     var hist_u = s.fsub(u, vx)
     var hist_v = s.fsub(v, vy)

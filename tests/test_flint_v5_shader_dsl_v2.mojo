@@ -868,6 +868,52 @@ def test_v9_single_path_ir_wgsl_bindings_and_lifo_validation() raises:
     assert_false(lifo_rep.valid, "v9: spirv_validate must reject cross-nested / un-dominated merge blocks")
 
 
+def _eval_v15_cdlod_wpo_and_rq(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
+    var morph_f = inp.instance_param_f32()
+    var dh = (inp.vertex_ao - dsl.f32(0.5)) * dsl.f32(8.0)
+    return SurfaceShaderOutputs(
+        base_color=inp.color,
+        roughness=dsl.f32(0.7),
+        metallic=dsl.f32(0.0),
+        world_pos_offset=dsl.vec3(dsl.f32(0.0), dh * morph_f, dsl.f32(0.0)),
+    )
+
+
+def test_v15_wpo_vis_vs_forward_transpile_and_ray_query() raises:
+    from flint.render.sota_mat_graph import BrushedSpunMetalNode, compile_sota_layered_material_shader
+
+    var sh = SurfaceShader("v15_cdlod_wpo_test", _eval_v15_cdlod_wpo_and_rq)
+    var vis_spv = sh.compile_spirv_wpo_vis_vertex()
+    var fwd_spv = sh.compile_spirv_wpo_forward_vertex()
+    assert_true(validate_spirv_module(vis_spv).valid, "v15: compile_spirv_wpo_vis_vertex validates")
+    assert_true(validate_spirv_module(fwd_spv).valid, "v15: compile_spirv_wpo_forward_vertex validates")
+    assert_true(len(vis_spv) != len(fwd_spv), "v15: VisBuffer WPO ABI and Forward-Alpha WPO ABI are distinct")
+
+    var wgsl = sh.compile_wpo_wgsl()
+    var glsl = sh.compile_wpo_glsl_es300()
+    assert_true(wgsl.find("inp.instance_param") >= 0 and wgsl.find("inp.vertex_ao") >= 0, "v15: WGSL WPO emits live inp.instance_param & inp.vertex_ao")
+    assert_true(glsl.find("inp.instance_param") >= 0 and glsl.find("inp.vertex_ao") >= 0, "v15: GLSL WPO emits live inp.instance_param & inp.vertex_ao")
+    assert_true(validate_wgsl_source(wgsl).valid, "v15: WGSL WPO with instance_param validates")
+    assert_true(validate_glsl_es300_source(glsl).valid, "v15: GLSL WPO with instance_param validates")
+
+    # 7-arg SurfaceMaterialInputs fix in compile_sota_layered_material_shader
+    var lay_spv = compile_sota_layered_material_shader(BrushedSpunMetalNode())
+    assert_true(validate_spirv_module(lay_spv).valid, "v15: compile_sota_layered_material_shader validates")
+
+    # IR_OP_RAY_QUERY lowering via ShaderIrBuilder -> lower_ir_to_spirv
+    var rqb = ShaderIrBuilder("v15_rq_kernel", stage_kind=IR_STAGE_COMPUTE, workgroup_x=64, workgroup_y=1, push_words=4)
+    _ = rqb.add_storage_buffer(0, "out", IR_TYPE_F32, False)
+    var gid = rqb.global_id_x()
+    var orig = rqb.vec3(rqb.const_f32(0.0), rqb.const_f32(2.0), rqb.const_f32(0.0))
+    var dir = rqb.vec3(rqb.const_f32(0.0), rqb.const_f32(-1.0), rqb.const_f32(0.0))
+    var hit_t = rqb.ray_query_hit_t(orig, dir, rqb.const_f32(0.001), rqb.const_f32(50.0), 23)
+    rqb.storage_store_f32(0, gid, hit_t)
+    var rq_ir = rqb.build()
+    assert_true(validate_ir(rq_ir).valid, "v15: IR_OP_RAY_QUERY validates")
+    var rq_spv = lower_ir_to_spirv(rq_ir)
+    assert_true(validate_spirv_module(rq_spv).valid, "v15: IR_OP_RAY_QUERY lowers to valid SPIR-V")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -886,4 +932,6 @@ def main() raises:
     print("  [PASS] (7) v7 Direct ShaderIrGraph v2 spine (mat4, storage images, stage I/O, mem2reg+CSE, CFG/type validation, WPO+alpha SPIR-V)")
     test_v9_single_path_ir_wgsl_bindings_and_lifo_validation()
     print("  [PASS] (8) v9 Single-path ShaderDsl->IR, zero WGSL binding-6 collision, WPO/alpha SPIR-V & LIFO/dominance validator")
+    test_v15_wpo_vis_vs_forward_transpile_and_ray_query()
+    print("  [PASS] (9) v15 #077 Split WPO VisBuffer/Forward SPIR-V, WGSL/GLSL instance_param+vertex_ao, 7-arg SotaMatGraph & IR_OP_RAY_QUERY")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

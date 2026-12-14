@@ -392,14 +392,15 @@ struct RgResourceAccess(Copyable, Movable):
         self.write_version = write_version
 
 
-comptime RgPassFn = def(Int, Int, Int, Int) thin -> Bool
+comptime RgPassFn = def(Int, Int, Int, Int, mut CommandRecorder) thin -> Bool
 
 
-def _rg_noop_pass(ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int) -> Bool:
+def _rg_noop_pass(ctx_addr: Int, pass_id: Int, cmd_slot: Int, batch_idx: Int, mut rec: CommandRecorder) -> Bool:
     _ = ctx_addr
     _ = pass_id
     _ = cmd_slot
     _ = batch_idx
+    _ = rec.cmd_buffer
     return False
 
 
@@ -733,20 +734,26 @@ struct AaaRenderGraph(Movable):
         var pid = self.find_pass_id(pass_name)
         return self.register_pass_callback_by_id(pid, cb)
 
-    def invoke_pass(mut self, pass_id: Int, ctx_addr: Int, cmd_slot: Int, batch_idx: Int) -> Bool:
-        """Invokes the registered `RgPassFn` callback for `pass_id` if live and registered."""
+    def invoke_pass(
+        mut self, pass_id: Int, ctx_addr: Int, cmd_slot: Int, batch_idx: Int, mut rec: CommandRecorder
+    ) -> Bool:
+        """Invokes the registered `RgPassFn` callback for `pass_id` if live and registered,
+        passing the worker/frame `CommandRecorder` directly (#001)."""
         if pass_id < 0 or pass_id >= len(self.passes):
             return False
         if self.passes[pass_id].culled or not self.passes[pass_id].has_callback:
             return False
         var fn_ptr = self.passes[pass_id].callback
-        var ran = fn_ptr(ctx_addr, pass_id, cmd_slot, batch_idx)
+        var ran = fn_ptr(ctx_addr, pass_id, cmd_slot, batch_idx, rec)
         self.last_callbacks_invoked += 1
         self.passes_executed_last_frame += 1
         return ran
 
-    def execute_compiled_batches(mut self, ctx_addr: Int, cmd_slot: Int = 0) -> Int:
-        """Iterates `self.command_batches` and `self.compiled_pass_order`, invoking registered `RgPassFn` callbacks."""
+    def execute_compiled_batches_rec(
+        mut self, ctx_addr: Int, cmd_slot: Int, mut rec: CommandRecorder
+    ) -> Int:
+        """Iterates `self.command_batches` and `self.compiled_pass_order`, invoking registered `RgPassFn`
+        callbacks with `mut rec: CommandRecorder` (#001)."""
         var executed = 0
         for bi in range(len(self.command_batches)):
             var first_p = self.command_batches[bi].first_pass
@@ -755,12 +762,17 @@ struct AaaRenderGraph(Movable):
             for r_i in range(first_p, last_p + 1):
                 if r_i >= 0 and r_i < len(self.compiled_pass_order):
                     var pid = self.compiled_pass_order[r_i]
-                    if self.invoke_pass(pid, ctx_addr, cmd_slot, bi):
+                    if self.invoke_pass(pid, ctx_addr, cmd_slot, bi, rec):
                         executed += 1
             self.last_executed_batches += 1
             if is_ov:
                 self.last_overlap_batches_submitted += 1
         return executed
+
+    def execute_compiled_batches(mut self, ctx_addr: Int, cmd_slot: Int = 0) -> Int:
+        """Convenience wrapper creating a scratch `CommandRecorder` and executing all compiled pass callbacks."""
+        var rec = CommandRecorder()
+        return self.execute_compiled_batches_rec(ctx_addr, cmd_slot, rec)
 
     def has_max_compute_handoff(self, pass_index: Int) -> Bool:
         """Returns True if `pass_index` requires a cross-API Vulkan <-> MAX GPU `SharedGpuTimeline` handoff."""
@@ -1016,15 +1028,28 @@ struct AaaRenderGraph(Movable):
                             self.ssa_edges.append(RgSsaEdge(w_p, p_idx, rid, cur_ver[rid], False))
                         last_readers[rid].append(p_idx)
 
-        # Stable Kahn's topological sort (tie-break by lowest original pass index)
+        # Stable Kahn's topological sort: prioritize independent zero-indegree `RG_QUEUE_ASYNC_COMPUTE`
+        # passes (`SotaAtmosphere`, `CloudShadowMap`, `DynamicBlasRefitAsync`) into the earliest
+        # `overlap_capable` batch before graphics passes launch (#001).
+        var initial_indegree = indegree.copy()
         var topo_order = List[Int](capacity=n_passes)
         var visited = List[Bool](length=n_passes, fill=False)
         for _ in range(n_passes):
             var chosen = -1
             for p_idx in range(n_passes):
-                if (not visited[p_idx]) and indegree[p_idx] == 0:
+                if (
+                    (not visited[p_idx])
+                    and indegree[p_idx] == 0
+                    and initial_indegree[p_idx] == 0
+                    and self.passes[p_idx].queue_kind == RG_QUEUE_ASYNC_COMPUTE
+                ):
                     chosen = p_idx
                     break
+            if chosen < 0:
+                for p_idx in range(n_passes):
+                    if (not visited[p_idx]) and indegree[p_idx] == 0:
+                        chosen = p_idx
+                        break
             if chosen < 0:
                 return False  # Cycle in render graph DAG!
             visited[chosen] = True
@@ -1540,15 +1565,21 @@ struct AaaRenderGraph(Movable):
         #    with exact `ssa_edges`-derived `wait_batch_mask` / `signal_batch_mask` for cross-queue overlap!
         if n_live > 0:
             var cur_batch_q = self.passes[self.compiled_pass_order[0]].queue_kind
+            var cur_batch_indep_async = (
+                cur_batch_q == RG_QUEUE_ASYNC_COMPUTE and initial_indegree[self.compiled_pass_order[0]] == 0
+            )
             var batch_start = 0
             for rank in range(1, n_live):
-                var pq = self.passes[self.compiled_pass_order[rank]].queue_kind
-                if pq != cur_batch_q:
+                var pid_r = self.compiled_pass_order[rank]
+                var pq = self.passes[pid_r].queue_kind
+                var is_indep_async = pq == RG_QUEUE_ASYNC_COMPUTE and initial_indegree[pid_r] == 0
+                if pq != cur_batch_q or is_indep_async != cur_batch_indep_async:
                     var b_idx = len(self.command_batches)
                     self.command_batches.append(
                         RgCommandBatch(b_idx, cur_batch_q, batch_start, rank - 1, 0, 0, 0, 0, False)
                     )
                     cur_batch_q = pq
+                    cur_batch_indep_async = is_indep_async
                     batch_start = rank
             var last_idx = len(self.command_batches)
             self.command_batches.append(
@@ -1595,8 +1626,11 @@ struct AaaRenderGraph(Movable):
                         if s_step > max_wait_step:
                             max_wait_step = s_step
                 self.command_batches[bi].wait_timeline_step = max_wait_step
-                # Overlap-capable when an immediately preceding different-queue batch has no SSA dependency into `bi`
-                if bi > 0 and self.command_batches[bi - 1].queue_kind != q_i:
+                # Overlap-capable when an early independent async-compute batch has zero waits (`wait_m == 0`),
+                # or when an immediately preceding different-queue batch has no SSA dependency into `bi`.
+                if q_i == RG_QUEUE_ASYNC_COMPUTE and wait_m == UInt64(0):
+                    self.command_batches[bi].overlap_capable = True
+                elif bi > 0 and self.command_batches[bi - 1].queue_kind != q_i:
                     var prev_bit = (wait_m >> UInt64(bi - 1)) & UInt64(1) if (bi - 1) < 64 else UInt64(0)
                     self.command_batches[bi].overlap_capable = prev_bit == 0
 

@@ -39,6 +39,7 @@ from flint.platform.vulkan import (
 )
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
+    AAA_INSTANCE_FLVM_PAGE_BIT,
     AAA_INSTANCE_WORDS,
     emit_mat4_mul_dir,
     emit_mat4_mul_point,
@@ -62,8 +63,9 @@ comptime SOTA_BIND_DAG: Int = 5
 comptime SOTA_BIND_HIZ: Int = 6
 comptime SOTA_BIND_STATS: Int = 7
 comptime SOTA_BIND_DRAW_PAIRS: Int = 8
-comptime SOTA_STORAGE_COUNT: Int = 9
-comptime SOTA_BIND_DEPTH: Int = 9          # combined image sampler (reverse-Z D32 depth)
+comptime SOTA_BIND_FLVM_RESIDENCY: Int = 9  # 4-word/slot `FLVM` residency table `(toc_idx, ml_cnt, bytes, flags|mat)` (#065)
+comptime SOTA_STORAGE_COUNT: Int = 10
+comptime SOTA_BIND_DEPTH: Int = 10          # combined image sampler (reverse-Z D32 depth)
 comptime SOTA_SAMPLER_COUNT: Int = 1
 comptime SOTA_PUSH_WORDS: Int = 16
 
@@ -114,6 +116,7 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     var b_hiz = s.buffer(SOTA_BIND_HIZ)
     var b_stats = s.buffer(SOTA_BIND_STATS)
     var b_draw_pairs = s.buffer(SOTA_BIND_DRAW_PAIRS)
+    var b_flvm_res = s.buffer(SOTA_BIND_FLVM_RESIDENCY)
 
     var inst_count = s.push_word(0)
     var max_draws = s.push_word(1)
@@ -172,6 +175,19 @@ def sota_cluster_cull_shader(route: Int = 0) -> List[UInt32]:
     else:
         s.return_if(s.ine(s.bit_and(inst_w39, s.uint(0x00020000)), s.uint(0)))   # alpha-masked: own pass
     # --- end sota:E hook ---
+    # Flint v15 #065: FLVM page-pool residency gate `(toc_idx, page_slot)` from `SOTA_BIND_FLVM_RESIDENCY`
+    var is_flvm_inst = s.ine(s.bit_and(inst_w39, s.uint(AAA_INSTANCE_FLVM_PAGE_BIT)), s.uint(0))
+    s.begin_if(is_flvm_inst)
+    var flvm_slot = s.bit_and(ml_id, s.uint(0xFFFF))
+    var flvm_res_base = s.imul(flvm_slot, s.uint(4))
+    var flvm_flags = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(3)))
+    var flvm_bytes = s.load_word(b_flvm_res, s.iadd(flvm_res_base, s.uint(2)))
+    var flvm_resident = s.logical_and(
+        s.ine(s.bit_and(flvm_flags, s.uint(1)), s.uint(0)),
+        s.ine(flvm_bytes, s.uint(0)),
+    )
+    s.return_if(s.logical_not(flvm_resident))
+    s.end_if()
 
     var ml_base = s.imul(ml_id, s.uint(12))
     var lcx = s.load_float(b_meshlets, ml_base)
@@ -701,6 +717,7 @@ struct SotaGeometryGpu(Movable):
                 vk.write_descriptor(ds, SOTA_BIND_HIZ, self.buf_hiz)
                 vk.write_descriptor(ds, SOTA_BIND_STATS, self.buf_stats[f])
                 vk.write_descriptor(ds, SOTA_BIND_DRAW_PAIRS, ring_draw_pairs[f])
+                vk.write_descriptor(ds, SOTA_BIND_FLVM_RESIDENCY, self.buf_stats[f])
                 vk.write_aaa_texture(ds, SOTA_BIND_DEPTH, 0, sampler, depth_view)
                 if ph == 0:
                     self.sets_p1.append(ds)
@@ -708,6 +725,15 @@ struct SotaGeometryGpu(Movable):
                     self.sets_p2.append(ds)
         self.active = True
         return True
+
+    def bind_flvm_residency(mut self, mut vk: VulkanGpu, flvm_residency_buf: GpuBuffer):
+        """Binds the persistent GPU `FLVM` residency table into all Phase 1/2 cull descriptor sets (#065)."""
+        if not self.active or flvm_residency_buf.vk_buffer == 0:
+            return
+        for f in range(len(self.sets_p1)):
+            vk.write_descriptor(self.sets_p1[f], SOTA_BIND_FLVM_RESIDENCY, flvm_residency_buf)
+        for f in range(len(self.sets_p2)):
+            vk.write_descriptor(self.sets_p2[f], SOTA_BIND_FLVM_RESIDENCY, flvm_residency_buf)
 
     def rebind_meshlets(mut self, mut vk: VulkanGpu, buf_meshlets: GpuBuffer, meshlet_capacity: Int) -> Bool:
         """The renderer grew its meshlet buffer: rebind it and grow the DAG records to match (contents kept)."""

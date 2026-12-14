@@ -33,12 +33,19 @@ from flint.render.aaa_visbuffer import (
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_CLUSTERS,
+    BIND_AAA_DRAW_PAIRS,
     BIND_AAA_GLOBALS,
+    BIND_AAA_INDICES,
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
+    BIND_AAA_MESHLETS,
+    BIND_AAA_VERTICES,
+    emit_mat4_mul_dir,
+    emit_mat4_mul_point,
 )
 from flint.render.aaa_visbuffer_shade import (
     AAA_SHADE_CLASS_CUSTOM,
+    emit_decode_vertex_ao_spv,
     emit_visbuffer_shade_lighting_and_output,
     emit_visbuffer_shade_preamble,
 )
@@ -50,6 +57,7 @@ from flint.render.shader_dsl import (
     BINDLESS_MAX_SLOTS,
     BINDLESS_TEX_NONE_U16,
     IR_OP_PARAM_F32,
+    IR_OP_RAY_QUERY,
     IR_STAGE_SURFACE,
     IR_TYPE_F32,
     SHADER_PARAM_MAX_FLOATS,
@@ -346,6 +354,7 @@ struct SurfaceShader(Copyable, Movable):
         (const-fold, CSE, DCE, SSA/binding validation) into a VisBuffer SPIR-V 1.5 compute module."""
         var ir = self.compile_ir(optimize=True)
         var vrep = validate_ir(ir)
+        var use_rq = enable_ray_query or ir.has_op(IR_OP_RAY_QUERY)
 
         var dsl = ShaderDsl(
             MODEL_GL_COMPUTE,
@@ -353,11 +362,11 @@ struct SurfaceShader(Copyable, Movable):
             group_height=8,
             push_words=AAA_PUSH_WORDS,
             enable_bindless=True,
-            enable_ray_query=enable_ray_query,
+            enable_ray_query=use_rq,
         )
         var pre = emit_visbuffer_shade_preamble(
             dsl.raw_module()[],
-            enable_ray_query,
+            use_rq,
             AAA_SHADE_CLASS_CUSTOM,
             use_tile_list=use_tile_list,
             custom_shader_push_check=True,
@@ -366,7 +375,7 @@ struct SurfaceShader(Copyable, Movable):
         dsl.configure_spirv_param_source(pre.b_globals, shader_slot_id, self.params)
 
         var mat_out: SurfaceMaterialOutputs
-        if ir.is_portable and vrep.valid:
+        if (ir.is_portable or ir.has_op(IR_OP_RAY_QUERY)) and vrep.valid:
             # Unified IR-first path: bind only live inputs & live params from the optimized IR!
             var live_in = Dict[String, Bool]()
             for i in range(len(ir.inputs)):
@@ -471,6 +480,7 @@ struct SurfaceShader(Copyable, Movable):
                 empty_lds_v,
                 pre.bindless_arr[0],
                 pre.bindless_arr[1],
+                pre.tlas_var,
             )
             var bc_x = out_map.get("base_color.x").or_else(mod.float(0.8))
             var bc_y = out_map.get("base_color.y").or_else(mod.float(0.8))
@@ -867,70 +877,95 @@ struct SurfaceShader(Copyable, Movable):
             emit_struct_defs=emit_struct_defs,
         )
 
-    def compile_spirv_wpo_vertex(self) -> List[UInt32]:
-        """Lowers the dead-output-sliced `slice_wpo()` graph directly into a valid `MODEL_VERTEX`
-        SPIR-V 1.5 shader reading `view_proj` from `b_globals` (`BIND_AAA_GLOBALS[0..15]`) + live
-        `ShaderParamBlock` buffers (`AAA_GLOBALS_SHADER_PARAMS_WORD`) and displacing world positions."""
+    def compile_spirv_wpo_vis_vertex(self) -> List[UInt32]:
+        """Lowers the dead-output-sliced `slice_wpo()` graph directly into a VisBuffer64 `MODEL_VERTEX`
+        SPIR-V 1.5 shader matching `visbuffer_fragment_shader`'s exact ABI (`flat uvec2 out_vis` at loc 0,
+        zero Vulkan vertex attribute inputs, pulling from 48 B `BIND_AAA_VERTICES`, decoding `vertex_ao`
+        morph deltas via `emit_decode_vertex_ao_spv`, and reading per-instance `instance_param` from
+        `BIND_AAA_INSTANCES`, #077)."""
         var wpo_ir = self.compile_ir(optimize=True).slice_wpo()
         var vrep = validate_ir(wpo_ir)
         if not vrep.valid:
             return List[UInt32]()
 
         var m = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+        var b_verts = m.buffer(BIND_AAA_VERTICES)
+        var b_indices = m.buffer(BIND_AAA_INDICES)
+        var b_meshlets = m.buffer(BIND_AAA_MESHLETS)
         var b_instances = m.buffer(BIND_AAA_INSTANCES)
         var b_globals = m.buffer(BIND_AAA_GLOBALS)
-        var in_pos_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 0)
-        var in_nrm_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 1)
-        var in_uv_io = m.add_stage_io(STORAGE_INPUT, m.type_vec2, 2)
-        var out_world_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec3, 0)
-        var out_nrm_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec3, 1)
-        var out_uv_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec2, 2)
+        var b_draw_pairs = m.buffer(BIND_AAA_DRAW_PAIRS)
+        _ = b_indices
+        var out_vis = m.add_stage_io(STORAGE_OUTPUT, m.type_uvec2, location=0, flat=True)
 
-        var pos_v = m.fresh()
-        emit(m.code, OP_LOAD, m.type_vec3, pos_v, in_pos_io[1])
-        var nrm_v = m.fresh()
-        emit(m.code, OP_LOAD, m.type_vec3, nrm_v, in_nrm_io[1])
-        var uv_v = m.fresh()
-        emit(m.code, OP_LOAD, m.type_vec2, uv_v, in_uv_io[1])
-        var time_f = m.push_float(0)
+        var real_vtx = m.vertex_index()
+        var draw_slot = m.instance_index()
+        var inst_var = m.uvar(draw_slot)
+        var ml_var = m.uvar(m.uint(0))
+        var direct_meshlet = m.push_word(3)
+        m.begin_if(m.ine(direct_meshlet, m.uint(0)))
+        m.store(ml_var, m.isub(direct_meshlet, m.uint(1)))
+        m.begin_else()
+        var dp_off = m.imul(draw_slot, m.uint(2))
+        m.store(inst_var, m.load_word(b_draw_pairs, dp_off))
+        m.store(ml_var, m.load_word(b_draw_pairs, m.iadd(dp_off, m.uint(1))))
+        m.end_if()
+        var inst_id = m.load_u(inst_var)
+        var ml_id = m.load_u(ml_var)
+
+        var ml_base = m.imul(ml_id, m.uint(12))
+        var ml_mat = m.load_word(b_meshlets, m.iadd(ml_base, m.uint(11)))
+        var inst_base = m.imul(inst_id, m.uint(UInt32(AAA_INSTANCE_WORDS)))
+        var mat_override = m.load_word(b_instances, m.iadd(inst_base, m.uint(34)))
+        var mat_ov16 = m.bit_and(mat_override, m.uint(0xFFFF))
+        var final_mat = m.select_u(m.ieq(mat_ov16, m.uint(0xFFFF)), ml_mat, mat_ov16)
+
+        var v_base = m.imul(real_vtx, m.uint(12))
+        var lpx = m.load_float(b_verts, v_base)
+        var lpy = m.load_float(b_verts, m.iadd(v_base, m.uint(1)))
+        var lpz = m.load_float(b_verts, m.iadd(v_base, m.uint(2)))
+        var lnx = m.load_float(b_verts, m.iadd(v_base, m.uint(3)))
+        var lny = m.load_float(b_verts, m.iadd(v_base, m.uint(4)))
+        var lnz = m.load_float(b_verts, m.iadd(v_base, m.uint(5)))
+        var uv_u = m.load_float(b_verts, m.iadd(v_base, m.uint(9)))
+        var uv_v = m.load_float(b_verts, m.iadd(v_base, m.uint(10)))
+        var vtx_meta = m.load_word(b_verts, m.iadd(v_base, m.uint(11)))
+        var vtx_ao = emit_decode_vertex_ao_spv(m, vtx_meta)
+
+        var wp0 = emit_mat4_mul_point(m, b_instances, inst_base, lpx, lpy, lpz)
+        var wn0 = emit_mat4_mul_dir(m, b_instances, inst_base, lnx, lny, lnz)
+        var time_f = m.load_float(b_globals, m.uint(123))
         var shader_slot_id = m.push_word(9)
-
         var cam_x = m.load_float(b_globals, m.uint(32))
         var cam_y = m.load_float(b_globals, m.uint(33))
         var cam_z = m.load_float(b_globals, m.uint(34))
 
-        var px = m.extract_f(pos_v, 0)
-        var py = m.extract_f(pos_v, 1)
-        var pz = m.extract_f(pos_v, 2)
         var input_map = Dict[String, UInt32]()
-        input_map["world_pos.x"] = px
-        input_map["world_pos.y"] = py
-        input_map["world_pos.z"] = pz
-        input_map["local_pos.x"] = px
-        input_map["local_pos.y"] = py
-        input_map["local_pos.z"] = pz
-        input_map["normal.x"] = m.extract_f(nrm_v, 0)
-        input_map["normal.y"] = m.extract_f(nrm_v, 1)
-        input_map["normal.z"] = m.extract_f(nrm_v, 2)
-        input_map["uv.x"] = m.extract_f(uv_v, 0)
-        input_map["uv.y"] = m.extract_f(uv_v, 1)
+        input_map["world_pos.x"] = wp0[0]
+        input_map["world_pos.y"] = wp0[1]
+        input_map["world_pos.z"] = wp0[2]
+        input_map["local_pos.x"] = lpx
+        input_map["local_pos.y"] = lpy
+        input_map["local_pos.z"] = lpz
+        input_map["normal.x"] = wn0[0]
+        input_map["normal.y"] = wn0[1]
+        input_map["normal.z"] = wn0[2]
+        input_map["uv.x"] = uv_u
+        input_map["uv.y"] = uv_v
+        input_map["vertex_ao"] = vtx_ao
         input_map["camera_pos.x"] = cam_x
         input_map["camera_pos.y"] = cam_y
         input_map["camera_pos.z"] = cam_z
         input_map["time"] = time_f
-        var inst_idx = m.instance_index()
-        input_map["instance_id"] = inst_idx
-        var ip_off_v = m.iadd(
-            m.imul(inst_idx, m.uint(UInt32(AAA_INSTANCE_WORDS))),
-            m.uint(UInt32(AAA_INSTANCE_PARAM_WORD)),
-        )
+        input_map["instance_id"] = inst_id
+        input_map["material_id"] = final_mat
+        var ip_off_v = m.iadd(inst_base, m.uint(UInt32(AAA_INSTANCE_PARAM_WORD)))
         input_map["instance_param"] = m.load_float(b_instances, ip_off_v)
         for ai in range(16):
             input_map["u_audio_" + String(ai)] = m.load_float(
                 b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
             )
 
-        # Read live `ShaderParamBlock` words from `b_globals` with static default fallback
         var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
         var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
         var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
@@ -953,38 +988,133 @@ struct SurfaceShader(Copyable, Movable):
         var dx = out_map.get("world_pos_offset.x").or_else(m.float(0.0))
         var dy = out_map.get("world_pos_offset.y").or_else(m.float(0.0))
         var dz = out_map.get("world_pos_offset.z").or_else(m.float(0.0))
-        var wx = m.fadd(px, dx)
-        var wy = m.fadd(py, dy)
-        var wz = m.fadd(pz, dz)
-        var displaced = m.vec3(wx, wy, wz)
-        emit(m.code, OP_STORE, out_world_io[1], displaced)
-        emit(m.code, OP_STORE, out_nrm_io[1], nrm_v)
-        emit(m.code, OP_STORE, out_uv_io[1], uv_v)
+        var wx = m.fadd(wp0[0], dx)
+        var wy = m.fadd(wp0[1], dy)
+        var wz = m.fadd(wp0[2], dz)
 
-        # Transform displaced world position by column-major `view_proj` from `b_globals[0..15]`
-        var vp_off = m.push_word(1)
-        var m0 = m.load_float(b_globals, vp_off)
-        var m1 = m.load_float(b_globals, m.iadd(vp_off, m.uint(1)))
-        var m2 = m.load_float(b_globals, m.iadd(vp_off, m.uint(2)))
-        var m3 = m.load_float(b_globals, m.iadd(vp_off, m.uint(3)))
-        var m4 = m.load_float(b_globals, m.iadd(vp_off, m.uint(4)))
-        var m5 = m.load_float(b_globals, m.iadd(vp_off, m.uint(5)))
-        var m6 = m.load_float(b_globals, m.iadd(vp_off, m.uint(6)))
-        var m7 = m.load_float(b_globals, m.iadd(vp_off, m.uint(7)))
-        var m8 = m.load_float(b_globals, m.iadd(vp_off, m.uint(8)))
-        var m9 = m.load_float(b_globals, m.iadd(vp_off, m.uint(9)))
-        var m10 = m.load_float(b_globals, m.iadd(vp_off, m.uint(10)))
-        var m11 = m.load_float(b_globals, m.iadd(vp_off, m.uint(11)))
-        var m12 = m.load_float(b_globals, m.iadd(vp_off, m.uint(12)))
-        var m13 = m.load_float(b_globals, m.iadd(vp_off, m.uint(13)))
-        var m14 = m.load_float(b_globals, m.iadd(vp_off, m.uint(14)))
-        var m15 = m.load_float(b_globals, m.iadd(vp_off, m.uint(15)))
-        var cx = m.fma(m0, wx, m.fma(m4, wy, m.fma(m8, wz, m12)))
-        var cy = m.fma(m1, wx, m.fma(m5, wy, m.fma(m9, wz, m13)))
-        var cz = m.fma(m2, wx, m.fma(m6, wy, m.fma(m10, wz, m14)))
-        var cw = m.fma(m3, wx, m.fma(m7, wy, m.fma(m11, wz, m15)))
-        m.write_clip_position(cx, cy, cz, cw)
+        var vp_off = m.push_word(0)
+        var clip = emit_mat4_mul_point(m, b_globals, vp_off, wx, wy, wz)
+        var jx = m.push_float(1)
+        var jy = m.push_float(2)
+        m.write_clip_position(m.fma(jx, clip[3], clip[0]), m.fma(jy, clip[3], clip[1]), clip[2], clip[3])
+
+        var pay0 = m.bit_or(
+            m.shl(m.bit_and(inst_id, m.uint(0x3FF)), m.uint(22)),
+            m.umin(m.iadd(ml_id, m.uint(1)), m.uint(0x3FFFFF)),
+        )
+        var pay1_base = m.bit_or(
+            m.shl(final_mat, m.uint(16)),
+            m.shl(m.bit_and(m.shr(inst_id, m.uint(10)), m.uint(0xFF)), m.uint(8)),
+        )
+        emit(m.code, OP_STORE, out_vis[1], m.uvec2(pay0, pay1_base))
         return m.finish()
+
+    def compile_spirv_wpo_forward_vertex(self) -> List[UInt32]:
+        """Lowers the dead-output-sliced `slice_wpo()` graph into a Forward-Alpha `MODEL_VERTEX`
+        SPIR-V 1.5 shader matching `compile_spirv_forward_alpha`'s exact ABI (`loc 0 = vec3 world_pos`,
+        `loc 1 = vec3 world_normal`, `loc 2 = vec2 uv`), pulling 48 B vertices + `vertex_ao` from
+        `BIND_AAA_VERTICES` and `instance_param` from `BIND_AAA_INSTANCES` (#077)."""
+        var wpo_ir = self.compile_ir(optimize=True).slice_wpo()
+        var vrep = validate_ir(wpo_ir)
+        if not vrep.valid:
+            return List[UInt32]()
+
+        var m = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+        var b_verts = m.buffer(BIND_AAA_VERTICES)
+        var b_instances = m.buffer(BIND_AAA_INSTANCES)
+        var b_globals = m.buffer(BIND_AAA_GLOBALS)
+        var out_world_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec3, 0)
+        var out_nrm_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec3, 1)
+        var out_uv_io = m.add_stage_io(STORAGE_OUTPUT, m.type_vec2, 2)
+
+        var real_vtx = m.vertex_index()
+        var inst_idx = m.instance_index()
+        var v_base = m.imul(real_vtx, m.uint(12))
+        var inst_base = m.imul(inst_idx, m.uint(UInt32(AAA_INSTANCE_WORDS)))
+
+        var lpx = m.load_float(b_verts, v_base)
+        var lpy = m.load_float(b_verts, m.iadd(v_base, m.uint(1)))
+        var lpz = m.load_float(b_verts, m.iadd(v_base, m.uint(2)))
+        var lnx = m.load_float(b_verts, m.iadd(v_base, m.uint(3)))
+        var lny = m.load_float(b_verts, m.iadd(v_base, m.uint(4)))
+        var lnz = m.load_float(b_verts, m.iadd(v_base, m.uint(5)))
+        var uv_u = m.load_float(b_verts, m.iadd(v_base, m.uint(9)))
+        var uv_v = m.load_float(b_verts, m.iadd(v_base, m.uint(10)))
+        var vtx_meta = m.load_word(b_verts, m.iadd(v_base, m.uint(11)))
+        var vtx_ao = emit_decode_vertex_ao_spv(m, vtx_meta)
+
+        var wp0 = emit_mat4_mul_point(m, b_instances, inst_base, lpx, lpy, lpz)
+        var wn0 = emit_mat4_mul_dir(m, b_instances, inst_base, lnx, lny, lnz)
+        var time_f = m.push_float(0)
+        var shader_slot_id = m.push_word(9)
+        var cam_x = m.load_float(b_globals, m.uint(32))
+        var cam_y = m.load_float(b_globals, m.uint(33))
+        var cam_z = m.load_float(b_globals, m.uint(34))
+
+        var input_map = Dict[String, UInt32]()
+        input_map["world_pos.x"] = wp0[0]
+        input_map["world_pos.y"] = wp0[1]
+        input_map["world_pos.z"] = wp0[2]
+        input_map["local_pos.x"] = lpx
+        input_map["local_pos.y"] = lpy
+        input_map["local_pos.z"] = lpz
+        input_map["normal.x"] = wn0[0]
+        input_map["normal.y"] = wn0[1]
+        input_map["normal.z"] = wn0[2]
+        input_map["uv.x"] = uv_u
+        input_map["uv.y"] = uv_v
+        input_map["vertex_ao"] = vtx_ao
+        input_map["camera_pos.x"] = cam_x
+        input_map["camera_pos.y"] = cam_y
+        input_map["camera_pos.z"] = cam_z
+        input_map["time"] = time_f
+        input_map["instance_id"] = inst_idx
+        var ip_off_v = m.iadd(inst_base, m.uint(UInt32(AAA_INSTANCE_PARAM_WORD)))
+        input_map["instance_param"] = m.load_float(b_instances, ip_off_v)
+        for ai in range(16):
+            input_map["u_audio_" + String(ai)] = m.load_float(
+                b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
+            )
+
+        var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
+        var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
+        var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
+        var param_base = m.iadd(
+            m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
+            m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+        )
+        var param_map = Dict[Int, UInt32]()
+        for pi in range(SHADER_PARAM_MAX_FLOATS):
+            var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(pi))))
+            param_map[pi] = m.select_f(live_cond, live_p, m.float(self.params.values[pi]))
+
+        var buf_map = Dict[Int, UInt32]()
+        buf_map[BIND_AAA_GLOBALS] = b_globals
+        var empty_lds_p = Dict[Int, UInt32]()
+        var empty_lds_v = Dict[Int, UInt32]()
+        var out_map = lower_ir_body_into_spirv(
+            wpo_ir, m, input_map, param_map, buf_map, empty_lds_p, empty_lds_v
+        )
+        var dx = out_map.get("world_pos_offset.x").or_else(m.float(0.0))
+        var dy = out_map.get("world_pos_offset.y").or_else(m.float(0.0))
+        var dz = out_map.get("world_pos_offset.z").or_else(m.float(0.0))
+        var wx = m.fadd(wp0[0], dx)
+        var wy = m.fadd(wp0[1], dy)
+        var wz = m.fadd(wp0[2], dz)
+        emit(m.code, OP_STORE, out_world_io[1], m.vec3(wx, wy, wz))
+        emit(m.code, OP_STORE, out_nrm_io[1], m.vec3(wn0[0], wn0[1], wn0[2]))
+        emit(m.code, OP_STORE, out_uv_io[1], m.vec2(uv_u, uv_v))
+
+        var clip = emit_mat4_mul_point(m, b_globals, m.uint(0), wx, wy, wz)
+        var jx = m.load_float(b_globals, m.uint(101))
+        var jy = m.load_float(b_globals, m.uint(102))
+        m.write_clip_position(m.fma(jx, clip[3], clip[0]), m.fma(jy, clip[3], clip[1]), clip[2], clip[3])
+        return m.finish()
+
+    def compile_spirv_wpo_vertex(self) -> List[UInt32]:
+        """Default WPO vertex SPIR-V emitter targeting the `R32G32_UINT` VisBuffer64 pipeline
+        (`compile_spirv_wpo_vis_vertex`). Use `compile_spirv_wpo_forward_vertex` for forward-alpha passes."""
+        return self.compile_spirv_wpo_vis_vertex()
 
     def compile_spirv_forward_alpha(self) -> List[UInt32]:
         """Lowers this `SurfaceShader`'s optimized `ShaderIrGraph` directly into a valid

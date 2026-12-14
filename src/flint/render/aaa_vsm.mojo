@@ -21,9 +21,9 @@ from flint.render.spirv import (
     STORAGE_OUTPUT,
     emit,
 )
+from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
 from flint.render.aaa_visbuffer import (
     AAA_CAMERA_FAR_WORD, AAA_ORTHO_HEIGHT_WORD, emit_projection_scale,
-    emit_alpha_cutoff,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
@@ -38,6 +38,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VERTICES,
     BIND_AAA_VIS_TEX,
     BIND_AAA_VSM_TABLE,
+    emit_alpha_cutoff,
     emit_mat4_mul_point,
 )
 
@@ -903,114 +904,6 @@ def vsm_page_vertex_shader() -> List[UInt32]:
     return s.finish()
 
 
-def vsm_alphamask_vertex_shader() -> List[UInt32]:
-    """Two-Bucket Alpha-Masked VSM Page Vertex Shader (`128x128` tile zoom + `uv` & `t_alb` forwarding)."""
-    var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
-    var b_verts = s.buffer(BIND_AAA_VERTICES)
-    var b_indices = s.buffer(BIND_AAA_INDICES)
-    var b_meshlets = s.buffer(BIND_AAA_MESHLETS)
-    var b_instances = s.buffer(BIND_AAA_INSTANCES)
-    var b_materials = s.buffer(BIND_AAA_MATERIALS)
-    var b_globals = s.buffer(BIND_AAA_GLOBALS)
-    var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
-
-    var out_uv = s.add_stage_io(STORAGE_OUTPUT, s.type_vec2, location=0, flat=False)
-    var out_talb = s.add_stage_io(STORAGE_OUTPUT, s.type_uint, location=1, flat=True)
-
-    var v_idx = s.vertex_index()
-    var draw_slot = s.instance_index()
-    var dp_off = s.imul(draw_slot, s.uint(2))
-    var inst_id = s.load_word(b_draw_pairs, dp_off)
-    var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
-
-    var local_prim = s.udiv(v_idx, s.uint(3))
-    var corner = s.umod(v_idx, s.uint(3))
-    var ml_base = s.imul(ml_id, s.uint(12))
-    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
-    var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
-
-    var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
-    var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
-    var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), ml_mat, mat_ov)
-    var tex_pk = s.load_word(b_materials, s.iadd(s.imul(final_mat, s.uint(24)), s.uint(23)))
-    var t_alb = s.bit_and(tex_pk, s.uint(0xFF))
-
-    var global_tri = s.iadd(first_tri, local_prim)
-    var real_vtx = s.load_word(b_indices, s.iadd(s.imul(global_tri, s.uint(3)), corner))
-    var v_base = s.imul(real_vtx, s.uint(12))
-
-    var lpx = s.load_float(b_verts, v_base)
-    var lpy = s.load_float(b_verts, s.iadd(v_base, s.uint(1)))
-    var lpz = s.load_float(b_verts, s.iadd(v_base, s.uint(2)))
-    var uv_u = s.load_float(b_verts, s.iadd(v_base, s.uint(9)))
-    var uv_v = s.load_float(b_verts, s.iadd(v_base, s.uint(10)))
-
-    var wp = emit_mat4_mul_point(s, b_instances, inst_base, lpx, lpy, lpz)
-    var raw_mat_off = s.push_word(4)
-    var mat_off = s.select_u(s.ieq(raw_mat_off, s.uint(0)), s.uint(56), raw_mat_off)
-    var lclip = emit_mat4_mul_point(s, b_globals, mat_off, wp[0], wp[1], wp[2])
-
-    var sc_x = s.push_float(0)
-    var sc_y = s.push_float(1)
-    var bi_x = s.push_float(2)
-    var bi_y = s.push_float(3)
-    var page_cx = s.fma(lclip[0], sc_x, bi_x)
-    var page_cy = s.fma(lclip[1], sc_y, bi_y)
-    var page_cz = s.nclamp(lclip[2], s.float(0.0), s.float(1.0))
-    s.write_clip_position(page_cx, page_cy, page_cz, s.float(1.0))
-    emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
-    var flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
-    emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(flags, s.uint(0xFFF80000))))
-    return s.finish()
-
-
-def vsm_alphamask_fragment_shader() -> List[UInt32]:
-    """Depth-only Alpha-Cutout VSM Fragment Shader (`early_depth = False`, `enable_bindless = True`):
-    Casts crisp serrated oak-twig, conifer-needle & wrought-iron fence shadows into `16k` VSM tiles!"""
-    var s = AaaSpirvModule(
-        MODEL_FRAGMENT,
-        push_words=AAA_PUSH_WORDS,
-        enable_bindless=True,
-        early_depth=False,
-    )
-    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
-    var in_uv = s.add_stage_io(STORAGE_INPUT, s.type_vec2, location=0, flat=False)
-    var in_talb = s.add_stage_io(STORAGE_INPUT, s.type_uint, location=1, flat=True)
-
-    var uv_val = s.fresh()
-    emit(s.code, OP_LOAD, s.type_vec2, uv_val, in_uv[1])
-    var uv_x = s.extract_f(uv_val, 0)
-    var uv_y = s.extract_f(uv_val, 1)
-
-    var ddx_u = s.dpdx(uv_x)
-    var ddx_v = s.dpdx(uv_y)
-    var ddy_u = s.dpdy(uv_x)
-    var ddy_v = s.dpdy(uv_y)
-    var gx2 = s.fma(ddx_u, ddx_u, s.fmul(ddx_v, ddx_v))
-    var gy2 = s.fma(ddy_u, ddy_u, s.fmul(ddy_v, ddy_v))
-    var px_foot = s.fmul(s.fsqrt(s.nmax(s.float(1e-8), s.nmax(gx2, gy2))), s.float(512.0))
-    var mip_est = s.nclamp(s.log2(s.nmax(s.float(1.0), px_foot)), s.float(0.0), s.float(6.0))
-
-    var packed = s.fresh()
-    emit(s.code, OP_LOAD, s.type_uint, packed, in_talb[1])
-    var t_alb = s.bit_and(packed, s.uint(0xFF))
-    var alpha_v = s.fvar(s.float(1.0))
-    s.begin_if(s.ult(t_alb, s.uint(0xFF)))
-    var rgba = s.sample_bindless_grad(
-        bindless_arr,
-        t_alb,
-        uv_val,
-        s.vec2(ddx_u, ddx_v),
-        s.vec2(ddy_u, ddy_v),
-    )
-    var raw_a = s.extract_f(rgba, 3)
-    s.store(alpha_v, s.fmul(raw_a, s.fma(mip_est, s.float(0.18), s.float(1.0))))
-    s.end_if()
-
-    s.discard_if(s.flt(s.nmin(s.float(1.0), s.load_f(alpha_v)), emit_alpha_cutoff(s, packed)))
-    return s.finish()
-
-
 def emit_sample_vsm_depth(
     mut s: AaaSpirvModule,
     b_vsm: UInt32,
@@ -1155,3 +1048,120 @@ def emit_vsm_pcss_shadow(
     s.end_if()
 
     return s.load_f(shadow_vis)
+
+
+def vsm_alphamask_vertex_shader_16bit() -> List[UInt32]:
+    """Two-Bucket Alpha-Masked VSM Page Vertex Shader using 16-bit bindless `t_alb` (`AAA_MATERIAL_WORDS = 28`, word `[24]`)."""
+    var s = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_indices = s.buffer(BIND_AAA_INDICES)
+    var b_meshlets = s.buffer(BIND_AAA_MESHLETS)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    var b_globals = s.buffer(BIND_AAA_GLOBALS)
+    var b_draw_pairs = s.buffer(BIND_AAA_DRAW_PAIRS)
+
+    var out_uv = s.add_stage_io(STORAGE_OUTPUT, s.type_vec2, location=0, flat=False)
+    var out_talb = s.add_stage_io(STORAGE_OUTPUT, s.type_uint, location=1, flat=True)
+
+    var v_idx = s.vertex_index()
+    var draw_slot = s.instance_index()
+    var dp_off = s.imul(draw_slot, s.uint(2))
+    var inst_id = s.load_word(b_draw_pairs, dp_off)
+    var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
+
+    var local_prim = s.udiv(v_idx, s.uint(3))
+    var corner = s.umod(v_idx, s.uint(3))
+    var ml_base = s.imul(ml_id, s.uint(12))
+    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
+    var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
+
+    var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var mat_ov = s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(0xFFFF))
+    var final_mat = s.select_u(s.ieq(mat_ov, s.uint(0xFFFF)), ml_mat, mat_ov)
+    var m_base = s.imul(final_mat, s.uint(UInt32(AAA_MATERIAL_WORDS)))
+    var t_alb = s.bit_and(s.load_word(b_materials, s.iadd(m_base, s.uint(24))), s.uint(0xFFFF))
+
+    var global_tri = s.iadd(first_tri, local_prim)
+    var real_vtx = s.load_word(b_indices, s.iadd(s.imul(global_tri, s.uint(3)), corner))
+    var v_base = s.imul(real_vtx, s.uint(12))
+
+    var lpx = s.load_float(b_verts, v_base)
+    var lpy = s.load_float(b_verts, s.iadd(v_base, s.uint(1)))
+    var lpz = s.load_float(b_verts, s.iadd(v_base, s.uint(2)))
+    var uv_u = s.load_float(b_verts, s.iadd(v_base, s.uint(9)))
+    var uv_v = s.load_float(b_verts, s.iadd(v_base, s.uint(10)))
+
+    var wp = emit_mat4_mul_point(s, b_instances, inst_base, lpx, lpy, lpz)
+    var raw_mat_off = s.push_word(4)
+    var mat_off = s.select_u(s.ieq(raw_mat_off, s.uint(0)), s.uint(56), raw_mat_off)
+    var lclip = emit_mat4_mul_point(s, b_globals, mat_off, wp[0], wp[1], wp[2])
+
+    var sc_x = s.push_float(0)
+    var sc_y = s.push_float(1)
+    var bi_x = s.push_float(2)
+    var bi_y = s.push_float(3)
+    var page_cx = s.fma(lclip[0], sc_x, bi_x)
+    var page_cy = s.fma(lclip[1], sc_y, bi_y)
+    var page_cz = s.nclamp(lclip[2], s.float(0.0), s.float(1.0))
+    s.write_clip_position(page_cx, page_cy, page_cz, s.float(1.0))
+    emit(s.code, OP_STORE, out_uv[1], s.vec2(uv_u, uv_v))
+    var flags = s.load_word(b_instances, s.iadd(inst_base, s.uint(39)))
+    emit(s.code, OP_STORE, out_talb[1], s.bit_or(t_alb, s.bit_and(flags, s.uint(0xFFF80000))))
+    return s.finish()
+
+
+def vsm_alphamask_fragment_shader_16bit() -> List[UInt32]:
+    """Depth-only Alpha-Cutout VSM Fragment Shader supporting full 16-bit bindless `t_alb` (`0..4095`)."""
+    var s = AaaSpirvModule(
+        MODEL_FRAGMENT,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+        early_depth=False,
+    )
+    var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
+    var in_uv = s.add_stage_io(STORAGE_INPUT, s.type_vec2, location=0, flat=False)
+    var in_talb = s.add_stage_io(STORAGE_INPUT, s.type_uint, location=1, flat=True)
+
+    var uv_val = s.fresh()
+    emit(s.code, OP_LOAD, s.type_vec2, uv_val, in_uv[1])
+    var uv_x = s.extract_f(uv_val, 0)
+    var uv_y = s.extract_f(uv_val, 1)
+
+    var ddx_u = s.dpdx(uv_x)
+    var ddx_v = s.dpdx(uv_y)
+    var ddy_u = s.dpdy(uv_x)
+    var ddy_v = s.dpdy(uv_y)
+    var gx2 = s.fma(ddx_u, ddx_u, s.fmul(ddx_v, ddx_v))
+    var gy2 = s.fma(ddy_u, ddy_u, s.fmul(ddy_v, ddy_v))
+    var px_foot = s.fmul(s.fsqrt(s.nmax(s.float(1e-8), s.nmax(gx2, gy2))), s.float(512.0))
+    var mip_est = s.nclamp(s.log2(s.nmax(s.float(1.0), px_foot)), s.float(0.0), s.float(6.0))
+
+    var packed = s.fresh()
+    emit(s.code, OP_LOAD, s.type_uint, packed, in_talb[1])
+    var t_alb = s.bit_and(packed, s.uint(0xFFFF))
+    var alpha_v = s.fvar(s.float(1.0))
+    s.begin_if(s.ult(t_alb, s.uint(UInt32(AAA_MAX_BINDLESS))))
+    var rgba = s.sample_bindless_grad(
+        bindless_arr,
+        t_alb,
+        uv_val,
+        s.vec2(ddx_u, ddx_v),
+        s.vec2(ddy_u, ddy_v),
+    )
+    var raw_a = s.extract_f(rgba, 3)
+    s.store(alpha_v, s.fmul(raw_a, s.fma(mip_est, s.float(0.18), s.float(1.0))))
+    s.end_if()
+
+    s.discard_if(s.flt(s.nmin(s.float(1.0), s.load_f(alpha_v)), emit_alpha_cutoff(s, packed)))
+    return s.finish()
+
+
+def vsm_alphamask_vertex_shader() -> List[UInt32]:
+    """Single-path 16-bit bindless VSM alpha-mask vertex shader (legacy 8-bit path deleted in v15 #006)."""
+    return vsm_alphamask_vertex_shader_16bit()
+
+
+def vsm_alphamask_fragment_shader() -> List[UInt32]:
+    """Single-path 16-bit bindless VSM alpha-mask fragment shader (legacy 8-bit path deleted in v15 #006)."""
+    return vsm_alphamask_fragment_shader_16bit()

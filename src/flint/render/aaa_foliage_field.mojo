@@ -23,6 +23,7 @@ from flint.physics.shapes_v5 import HeightfieldCollider
 from flint.procedural.noise import simplex2d
 from flint.procedural.shapes import HeightFn
 from flint.procedural.terrain_graph import TerrainField
+from flint.render.aaa_sky_atmosphere import emit_oct_encode_normal_spv
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
 from flint.render.aaa_vsm import emit_vsm_pcss_shadow
 from flint.render.material_graph import (
@@ -335,14 +336,16 @@ struct TrampleStamp(Copyable, ImplicitlyCopyable, Movable):
         )
 
     def pack_words(self) -> List[UInt32]:
+        """Canonical 8-word GPU `TrampleStamp` layout (`+4/+5 = velocity_xz`, `+6 = strength`, `+7 = decay_s`),
+        1:1 aligned with `FoliageFieldSystem.pack_tramples_words` and `emit_foliage_trample_wpo_dsl` (#015)."""
         var out = List[UInt32](capacity=FOLIAGE_TRAMPLE_WORDS)
         out.append(bitcast[DType.uint32](self.center.x))
         out.append(bitcast[DType.uint32](self.center.y))
         out.append(bitcast[DType.uint32](self.center.z))
         out.append(bitcast[DType.uint32](self.radius))
-        out.append(bitcast[DType.uint32](self.strength))
         out.append(bitcast[DType.uint32](self.velocity_xz.x))
         out.append(bitcast[DType.uint32](self.velocity_xz.y))
+        out.append(bitcast[DType.uint32](self.strength))
         out.append(bitcast[DType.uint32](self.decay_s))
         return out^
 
@@ -738,15 +741,9 @@ struct FoliageFieldSystem(Copyable, Movable):
         var out = List[UInt32](capacity=1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS)
         out.append(UInt32(n))
         for i in range(n):
-            ref st = self.trample_stamps[i]
-            out.append(bitcast[DType.uint32](st.center.x))
-            out.append(bitcast[DType.uint32](st.center.y))
-            out.append(bitcast[DType.uint32](st.center.z))
-            out.append(bitcast[DType.uint32](st.radius))
-            out.append(bitcast[DType.uint32](st.velocity_xz.x))
-            out.append(bitcast[DType.uint32](st.velocity_xz.y))
-            out.append(bitcast[DType.uint32](st.strength))
-            out.append(UInt32(0))
+            var pw = self.trample_stamps[i].pack_words()
+            for wi in range(FOLIAGE_TRAMPLE_WORDS):
+                out.append(pw[wi])
         while len(out) < 1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS:
             out.append(UInt32(0))
         return out^
@@ -999,6 +996,26 @@ def emit_foliage_trample_wpo_dsl(
     return GpuVec3(ox.get(), oy.get(), oz.get())
 
 
+def foliage_stochastic_dissolve_keep(
+    blade_id: UInt32,
+    dist_sq: Float32,
+    fade_start_sq: Float32,
+    fade_end_sq: Float32,
+    lod_state: Int = 1,
+) -> Bool:
+    """Coherent stochastic dissolve for `PLANT_LOD_DISSOLVE` (`lod_state == 1`, #015):
+    smoothly thins blades across `[fade_start_sq .. fade_end_sq]` via a deterministic hash."""
+    if dist_sq >= fade_end_sq:
+        return False
+    if lod_state == 0 or dist_sq <= fade_start_sq:
+        return True
+    var span = max(Float32(1e-4), fade_end_sq - fade_start_sq)
+    var keep_prob = _clamp_f32((fade_end_sq - dist_sq) / span, Float32(0.0), Float32(1.0))
+    var h = (UInt64(blade_id) * UInt64(0x9E3779B97F4A7C15)) ^ (UInt64(blade_id) >> UInt64(13))
+    var r01 = Float32(UInt32(h & UInt64(0xFFFFFF))) * Float32(1.0 / 16777216.0)
+    return r01 < keep_prob
+
+
 def foliage_cull_indirect_compute_shader() -> List[UInt32]:
     """Pure-Mojo `ShaderDsl` compute shader culling up to 500K grass blades into LOD 0/1 indirect draws
     with 6-plane clip-space frustum culling and distance LOD compaction on dedicated non-colliding bindings.
@@ -1045,6 +1062,15 @@ def foliage_cull_indirect_compute_shader() -> List[UInt32]:
     var dz = bz - cam_z
     var dist2 = dx * dx + dy * dy + dz * dz
     dsl.return_if(dist2.gt(fade_d2))
+
+    # Real stochastic dissolve across `PLANT_LOD_DISSOLVE` band `[0.75 * fade_d2 .. fade_d2]` (#015)
+    var diss_start = fade_d2 * Float32(0.75)
+    dsl.if_then(dist2.gt(diss_start))
+    var keep_p = clamp_f((fade_d2 - dist2) / max_f(fade_d2 - diss_start, Float32(1e-4)), Float32(0.0), Float32(1.0))
+    var h_bits = ((gid * UInt32(0x9E3779B1)) ^ (gid >> UInt32(13))) & UInt32(0xFFFF)
+    var r01 = h_bits.to_f32() * Float32(1.0 / 65536.0)
+    dsl.return_if(r01.ge(keep_p))
+    dsl.end_if()
 
     # 6-plane frustum culling via clip-space projection of blade midpoint with generous wind margin
     dsl.if_then(do_frustum)
@@ -1475,8 +1501,9 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     b_hdr.store_f32(h_off + UInt32(3), lin_z)
     b_hdr.store_f32(h_off + UInt32(4), vel_u)
     b_hdr.store_f32(h_off + UInt32(5), vel_v)
-    b_hdr.store_f32(h_off + UInt32(6), n.x())
-    b_hdr.store_f32(h_off + UInt32(7), n.y())
+    var oct_n = emit_oct_encode_normal_spv(raw[], n.x().id, n.y().id, n.z().id)
+    b_hdr.store_f32(h_off + UInt32(6), GpuF32(dsl.mod_addr, oct_n[0]))
+    b_hdr.store_f32(h_off + UInt32(7), GpuF32(dsl.mod_addr, oct_n[1]))
     return dsl.finish()
 
 
