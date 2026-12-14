@@ -527,32 +527,34 @@ def terrain(spec, inputs):
 
     if len(inputs) != 1 or inputs[0]["media"] != "image/tiff":
         raise ValueError("Select a single-band elevation GeoTIFF")
-    with rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_CACHEMAX=64 << 20):
-        with rasterio.open(inputs[0]["path"], driver="GTiff") as ds:
-            if (
-                ds.count != 1
-                or not ds.crs
-                or not ds.crs.is_projected
-                or abs(ds.crs.linear_units_factor[1] - 1) > 1e-6
-            ):
-                raise ValueError("A single-band projected metre CRS is required")
-            if max(ds.width, ds.height) > 2048 or min(ds.width, ds.height) < 2:
-                raise ValueError(
-                    "Use an elevation tile between 2 and 2048 samples per axis"
-                )
-            if ds.units[0] and ds.units[0].lower() not in (
-                "m",
-                "metre",
-                "meter",
-                "metres",
-                "meters",
-            ):
-                raise ValueError("Elevation band unit conflicts with metre input")
-            z = (
-                ds.read(1, masked=True).astype("float64").filled(np.nan) * ds.scales[0]
-                + ds.offsets[0]
+    with (
+        rasterio.Env(GDAL_DISABLE_READDIR_ON_OPEN="EMPTY_DIR", GDAL_CACHEMAX=64 << 20),
+        rasterio.open(inputs[0]["path"], driver="GTiff") as ds,
+    ):
+        if (
+            ds.count != 1
+            or not ds.crs
+            or not ds.crs.is_projected
+            or abs(ds.crs.linear_units_factor[1] - 1) > 1e-6
+        ):
+            raise ValueError("A single-band projected metre CRS is required")
+        if max(ds.width, ds.height) > 2048 or min(ds.width, ds.height) < 2:
+            raise ValueError(
+                "Use an elevation tile between 2 and 2048 samples per axis"
             )
-            transform, crs = ds.transform, ds.crs
+        if ds.units[0] and ds.units[0].lower() not in (
+            "m",
+            "metre",
+            "meter",
+            "metres",
+            "meters",
+        ):
+            raise ValueError("Elevation band unit conflicts with metre input")
+        z = (
+            ds.read(1, masked=True).astype("float64").filled(np.nan) * ds.scales[0]
+            + ds.offsets[0]
+        )
+        transform, crs = ds.transform, ds.crs
     if not np.isfinite(z).any():
         raise ValueError("Elevation tile contains no finite samples")
     proposal = {}

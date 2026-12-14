@@ -31,6 +31,7 @@ app.add_middleware(
     allowed_hosts=os.getenv("FLINT_HOSTS", "localhost,127.0.0.1,testserver").split(","),
 )
 bearer = HTTPBearer(auto_error=False)
+BearerCredential = Annotated[HTTPAuthorizationCredentials | None, Depends(bearer)]
 rates = defaultdict(deque)
 Id = Annotated[str, StringConstraints(pattern="^[0-9a-f]{32}$")]
 Label = Annotated[
@@ -207,7 +208,7 @@ async def bounds(req, call_next):
     return response
 
 
-def identity(req: Request, auth: HTTPAuthorizationCredentials | None = Depends(bearer)):
+def identity(req: Request, auth: BearerCredential):
     with store.db() as conn:
         if auth:
             row = conn.execute(
@@ -237,7 +238,10 @@ def identity(req: Request, auth: HTTPAuthorizationCredentials | None = Depends(b
     return row[0]
 
 
-def owned(project: Id, app_id=Depends(identity)):
+Application = Annotated[str, Depends(identity)]
+
+
+def owned(project: Id, app_id: Application):
     with store.db() as conn:
         row = conn.execute(
             "SELECT id FROM projects WHERE id=? AND app=?", (project, app_id)
@@ -245,6 +249,9 @@ def owned(project: Id, app_id=Depends(identity)):
     if not row:
         raise HTTPException(404, "Unknown project")
     return project
+
+
+OwnedProject = Annotated[str, Depends(owned)]
 
 
 def one(conn, table, project, key):
@@ -318,7 +325,7 @@ def capabilities():
 
 
 @app.post("/v1/projects", status_code=201)
-def create_project(body: Project, app_id=Depends(identity)):
+def create_project(body: Project, app_id: Application):
     key = store.uid()
     with store.db(True) as conn:
         conn.execute(
@@ -329,7 +336,7 @@ def create_project(body: Project, app_id=Depends(identity)):
 
 
 @app.get("/v1/projects")
-def projects(app_id=Depends(identity)):
+def projects(app_id: Application):
     with store.db() as conn:
         return [
             dict(r)
@@ -357,7 +364,7 @@ def projects(app_id=Depends(identity)):
 async def upload(
     request: Request,
     name: Annotated[str, Query(min_length=1, max_length=180)],
-    project=Depends(owned),
+    project: OwnedProject,
 ):
     ext = Path(name).suffix.lower()
     if (
@@ -400,7 +407,7 @@ async def upload(
 
 
 @app.post("/v1/projects/{project}/captures", status_code=201)
-def capture(body: Capture, project=Depends(owned)):
+def capture(body: Capture, project: OwnedProject):
     with store.db(True) as conn:
         for key in body.assets:
             one(conn, "assets", project, key)
@@ -419,7 +426,7 @@ def capture(body: Capture, project=Depends(owned)):
 
 
 @app.get("/v1/projects/{project}/captures/{key}")
-def capture_manifest(key: Id, project=Depends(owned)):
+def capture_manifest(key: Id, project: OwnedProject):
     with store.db() as conn:
         row = one(conn, "captures", project, key)
         manifest = json.loads(row["manifest"])
@@ -469,34 +476,34 @@ def enqueue(project, operation, body):
 
 
 @app.post("/v1/projects/{project}/depth-clouds", status_code=202)
-def depth_cloud(body: DepthCapture, project=Depends(owned)):
+def depth_cloud(body: DepthCapture, project: OwnedProject):
     return enqueue(project, "depth", body)
 
 
 @app.post("/v1/projects/{project}/gaussian-splats", status_code=202)
-def gaussian_study(body: GaussianStudy, project=Depends(owned)):
+def gaussian_study(body: GaussianStudy, project: OwnedProject):
     if not os.environ.get("FLINT_BRUSH"):
         raise HTTPException(503, "GPU training unavailable")
     return enqueue(project, "gaussian", body)
 
 
 @app.post("/v1/projects/{project}/models", status_code=202)
-def import_model(body: Analysis, project=Depends(owned)):
+def import_model(body: Analysis, project: OwnedProject):
     return enqueue(project, "model", body)
 
 
 @app.post("/v1/projects/{project}/articulation-control", status_code=202)
-def control_model(project=Depends(owned)):
+def control_model(project: OwnedProject):
     return enqueue(project, "articulation", Model())
 
 
 @app.post("/v1/projects/{project}/analysis", status_code=202)
-def analysis(body: Analysis, project=Depends(owned)):
+def analysis(body: Analysis, project: OwnedProject):
     return enqueue(project, "analysis", body)
 
 
 @app.post("/v1/projects/{project}/reconstructions", status_code=202)
-def reconstruct(body: Reconstruction, project=Depends(owned)):
+def reconstruct(body: Reconstruction, project: OwnedProject):
     custom = body.max_image_size is not None or body.max_features is not None
     if custom != (body.profile == "custom"):
         raise HTTPException(
@@ -508,12 +515,12 @@ def reconstruct(body: Reconstruction, project=Depends(owned)):
 
 
 @app.post("/v1/projects/{project}/aerial-surfaces", status_code=202)
-def aerial(body: Aerial, project=Depends(owned)):
+def aerial(body: Aerial, project: OwnedProject):
     return enqueue(project, "aerial", body)
 
 
 @app.post("/v1/projects/{project}/terrains", status_code=202)
-def terrain(body: Terrain, project=Depends(owned)):
+def terrain(body: Terrain, project: OwnedProject):
     if (body.platform_polygon_xy is None) != (body.platform_elevation_m is None):
         raise HTTPException(422, "Provide both proposal polygon and target elevation")
     if body.interval_m < 2 * body.vertical_rmse_m:
@@ -522,7 +529,7 @@ def terrain(body: Terrain, project=Depends(owned)):
 
 
 @app.post("/v1/projects/{project}/customizations", status_code=202)
-def customize(body: Cylinder, project=Depends(owned)):
+def customize(body: Cylinder, project: OwnedProject):
     return enqueue(project, "customization", body)
 
 
@@ -543,7 +550,7 @@ def job_view(row):
 
 
 @app.get("/v1/projects/{project}/jobs")
-def jobs(project=Depends(owned)):
+def jobs(project: OwnedProject):
     with store.db() as conn:
         return [
             job_view(row)
@@ -555,13 +562,13 @@ def jobs(project=Depends(owned)):
 
 
 @app.get("/v1/projects/{project}/jobs/{key}")
-def job(key: Id, project=Depends(owned)):
+def job(key: Id, project: OwnedProject):
     with store.db() as conn:
         return job_view(one(conn, "jobs", project, key))
 
 
 @app.put("/v1/projects/{project}/jobs/{key}/priority")
-def set_priority(body: Priority, key: Id, project=Depends(owned)):
+def set_priority(body: Priority, key: Id, project: OwnedProject):
     with store.db(True) as conn:
         if one(conn, "jobs", project, key)["state"] != "queued":
             raise HTTPException(409, "Only queued work can be reprioritized")
@@ -573,7 +580,7 @@ def set_priority(body: Priority, key: Id, project=Depends(owned)):
 
 @app.post("/v1/projects/{project}/jobs/{key}/{action}")
 def control(
-    key: Id, action: Literal["cancel", "retry", "viewer-ticket"], project=Depends(owned)
+    key: Id, action: Literal["cancel", "retry", "viewer-ticket"], project: OwnedProject
 ):
     with store.db(True) as conn:
         row = one(conn, "jobs", project, key)
@@ -606,7 +613,7 @@ def download(
     project: Id,
     key: Id,
     req: Request,
-    auth: HTTPAuthorizationCredentials | None = Depends(bearer),
+    auth: BearerCredential,
 ):
     ticket = req.headers.get("X-Flint-Viewer")
     with store.db() as conn:

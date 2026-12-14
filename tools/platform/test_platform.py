@@ -160,31 +160,31 @@ class PlatformIntegration(unittest.TestCase):
         cap = c.post(
             base + "/captures",
             headers=headers,
-            json=dict(
-                kind="object",
-                source="synthetic calibration",
-                license="test control",
-                assets=[depth, color],
-            ),
+            json={
+                "kind": "object",
+                "source": "synthetic calibration",
+                "license": "test control",
+                "assets": [depth, color],
+            },
         ).json()["id"]
         pose = np.eye(4)
         pose[0, 3] = 10
-        frame = dict(
-            depth=depth,
-            color=color,
-            fx=2,
-            fy=2,
-            cx=0,
-            cy=0,
-            camera_to_world=pose.tolist(),
-        )
-        request = dict(
-            capture=cap,
-            frames=[frame],
-            coordinate_system="metric fixture",
-            pixel_stride=1,
-            metres_per_unit=0.001,
-        )
+        frame = {
+            "depth": depth,
+            "color": color,
+            "fx": 2,
+            "fy": 2,
+            "cx": 0,
+            "cy": 0,
+            "camera_to_world": pose.tolist(),
+        }
+        request = {
+            "capture": cap,
+            "frames": [frame],
+            "coordinate_system": "metric fixture",
+            "pixel_stride": 1,
+            "metres_per_unit": 0.001,
+        }
         job = c.post(base + "/depth-clouds", headers=headers, json=request).json()["id"]
         self.worker.execute(self.worker.claim())
         row = c.get(base + "/jobs/" + job, headers=headers).json()
@@ -206,11 +206,11 @@ class PlatformIntegration(unittest.TestCase):
 
         def point(name, xyz):
             x, y, z = xyz
-            return dict(
-                name=name,
-                local_xyz=xyz,
-                east_north_height_m=[400000 - 2 * y, 4500000 + 2 * x, 300 + 2 * z],
-            )
+            return {
+                "name": name,
+                "local_xyz": xyz,
+                "east_north_height_m": [400000 - 2 * y, 4500000 + 2 * x, 300 + 2 * z],
+            }
 
         fit = [
             point(str(i), xyz)
@@ -219,13 +219,13 @@ class PlatformIntegration(unittest.TestCase):
         check = point("independent", (5, 8, 1))
         check["east_north_height_m"][0] += 3
         check["east_north_height_m"][2] -= 0.4
-        controls = dict(
-            epsg=26917,
-            vertical_reference="Synthetic metric heights",
-            source="Generated control",
-            fit=fit,
-            check=[check],
-        )
+        controls = {
+            "epsg": 26917,
+            "vertical_reference": "Synthetic metric heights",
+            "source": "Generated control",
+            "fit": fit,
+            "check": [check],
+        }
         scale, _, _, crs, metrics = ground_alignment(controls)
         self.assertAlmostEqual(scale, 2)
         self.assertEqual(crs, "EPSG:26917")

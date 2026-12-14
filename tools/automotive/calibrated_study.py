@@ -59,12 +59,12 @@ def rectify(report, archive_data, download, destination, resolution):
             name = f"view_{len(records):04}.png"
             Image.fromarray(corrected).save(normalized / name)
             records.append(
-                dict(
-                    image=name,
-                    K=K.tolist(),
-                    c2w=np.linalg.inv(rt).tolist(),
-                    asset=r["asset"],
-                )
+                {
+                    "image": name,
+                    "K": K.tolist(),
+                    "c2w": np.linalg.inv(rt).tolist(),
+                    "asset": r["asset"],
+                }
             )
     manifest = normalized / "cameras.json"
     manifest.write_text(json.dumps(records))
@@ -164,18 +164,18 @@ def prepare(source, dest, width):
         im.save(folder / filename)
         K = np.diag([im.width / w, im.height / h, 1]) @ np.array(rec["K"])
         pose = np.asarray(rec["c2w"], float)
-        frame = dict(
-            file_path=filename,
-            w=im.width,
-            h=im.height,
-            fl_x=K[0, 0],
-            fl_y=K[1, 1],
-            cx=K[0, 2],
-            cy=K[1, 2],
-            transform_matrix=(pose @ np.diag([1, -1, -1, 1])).tolist(),
-        )
+        frame = {
+            "file_path": filename,
+            "w": im.width,
+            "h": im.height,
+            "fl_x": K[0, 0],
+            "fl_y": K[1, 1],
+            "cx": K[0, 2],
+            "cy": K[1, 2],
+            "transform_matrix": (pose @ np.diag([1, -1, -1, 1])).tolist(),
+        }
         by_split[split].append(frame)
-        sources.append(dict(image=rec["image"], split=split, sha256=checksum))
+        sources.append({"image": rec["image"], "split": split, "sha256": checksum})
         if split == "train":
             views.append((np.asarray(im), K @ np.linalg.inv(pose)[:3], K, pose))
     mesh = seed_points(views)

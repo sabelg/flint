@@ -14,9 +14,9 @@ ROOT = (
     .expanduser()
     .resolve()
 )
-APP_QUOTA = int(os.environ.get("FLINT_APP_BYTES", 4 << 30))
-UPLOAD_LIMIT = int(os.environ.get("FLINT_UPLOAD_BYTES", 64 << 20))
-FREE_RESERVE = int(os.environ.get("FLINT_RESERVE_BYTES", 2 << 30))
+APP_QUOTA = int(os.environ.get("FLINT_APP_BYTES", str(4 << 30)))
+UPLOAD_LIMIT = int(os.environ.get("FLINT_UPLOAD_BYTES", str(64 << 20)))
+FREE_RESERVE = int(os.environ.get("FLINT_RESERVE_BYTES", str(2 << 30)))
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS apps(id TEXT PRIMARY KEY, key_hash TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS app_tokens(hash TEXT PRIMARY KEY,app TEXT,scope TEXT,expires REAL);

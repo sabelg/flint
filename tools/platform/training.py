@@ -74,7 +74,9 @@ def train(spec, inputs):
     ]
     print("Training Gaussian splats", flush=True)
     with Path("brush.log").open("wb") as log:
-        status = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT)
+        status = subprocess.run(
+            command, stdout=log, stderr=subprocess.STDOUT, check=False
+        )
     completed = sorted(
         checkpoint.glob("model_*.ply"), key=lambda p: int(p.stem.split("_")[-1])
     )

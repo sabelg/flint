@@ -14,9 +14,9 @@ from pathlib import Path
 from . import store
 
 HERE = Path(__file__).resolve().parent
-RAM = int(os.getenv("FLINT_JOB_RAM", 4 << 30))
-DISK = int(os.getenv("FLINT_JOB_DISK", 1 << 30))
-TIMEOUT = int(os.getenv("FLINT_JOB_SECONDS", 1800))
+RAM = int(os.getenv("FLINT_JOB_RAM", str(4 << 30)))
+DISK = int(os.getenv("FLINT_JOB_DISK", str(1 << 30)))
+TIMEOUT = int(os.getenv("FLINT_JOB_SECONDS", str(1800)))
 TYPES = {
     ".json": "application/json",
     ".zip": "application/zip",
@@ -356,7 +356,7 @@ def execute(job):
                     key,
                 ),
             )
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 - persist failures at the job boundary
         with store.db() as conn:
             conn.execute(
                 """UPDATE jobs SET state='failed',stage='failed',error=?

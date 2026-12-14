@@ -218,14 +218,14 @@ def aerial(spec, inputs):
             col, row = uv[use].astype(int).T
             color[use] = rgb[row, col]
             quality[use] = score[use]
-    ds = dict(
-        driver="GTiff",
-        height=height,
-        width=width,
-        crs=crs,
-        transform=grid,
-        compress="deflate",
-    )
+    ds = {
+        "driver": "GTiff",
+        "height": height,
+        "width": width,
+        "crs": crs,
+        "transform": grid,
+        "compress": "deflate",
+    }
     elevation = np.full(height * width, -9999, np.float32)
     elevation[valid] = z
     with rasterio.open(
