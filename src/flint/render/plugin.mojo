@@ -304,7 +304,7 @@ struct MeshRendererComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "MeshRendererComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("RMSH")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var mesh_id: Int
     var material_id: Int
@@ -312,6 +312,7 @@ struct MeshRendererComponent(SerializableComponent):
     var visible: Bool
     var mesh_ref: AssetRef
     var material_ref: AssetRef
+    var instance_param: Float32
 
     def __init__(
         out self,
@@ -321,6 +322,7 @@ struct MeshRendererComponent(SerializableComponent):
         visible: Bool = True,
         var mesh_ref: AssetRef = AssetRef(),
         var material_ref: AssetRef = AssetRef(),
+        instance_param: Float32 = Float32(0.0),
     ):
         self.mesh_id = mesh_id
         self.material_id = material_id
@@ -328,6 +330,7 @@ struct MeshRendererComponent(SerializableComponent):
         self.visible = visible
         self.mesh_ref = mesh_ref^
         self.material_ref = material_ref^
+        self.instance_param = instance_param
 
     def __init__(out self, *, copy: Self):
         self.mesh_id = copy.mesh_id
@@ -336,6 +339,7 @@ struct MeshRendererComponent(SerializableComponent):
         self.visible = copy.visible
         self.mesh_ref = copy.mesh_ref.copy()
         self.material_ref = copy.material_ref.copy()
+        self.instance_param = copy.instance_param
 
     def write_bin(self, mut out: BlobWriter):
         out.integer(self.mesh_id)
@@ -344,6 +348,7 @@ struct MeshRendererComponent(SerializableComponent):
         out.boolean(self.visible)
         self.mesh_ref.write_bin(out)
         self.material_ref.write_bin(out)
+        out.f32(self.instance_param)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -356,9 +361,10 @@ struct MeshRendererComponent(SerializableComponent):
         if version >= 2:
             mref = AssetRef.read_bin(reader, 1)
             matref = AssetRef.read_bin(reader, 1)
+        var ip = reader.f32() if version >= 3 else Float32(0.0)
         if reader.failed:
             raise Error("MeshRendererComponent: truncated blob")
-        return Self(mid, mat, cs, vis, mref^, matref^)
+        return Self(mid, mat, cs, vis, mref^, matref^, ip)
 
     def write_json(self) -> String:
         return (
@@ -368,6 +374,7 @@ struct MeshRendererComponent(SerializableComponent):
             + ", \"visible\": " + ("true" if self.visible else "false")
             + ", \"mesh_ref\": " + self.mesh_ref.write_json()
             + ", \"material_ref\": " + self.material_ref.write_json()
+            + ", \"instance_param\": " + String(self.instance_param)
             + "}"
         )
 
@@ -381,7 +388,8 @@ struct MeshRendererComponent(SerializableComponent):
         var mref = AssetRef.read_json(doc, mr_node) if mr_node >= 0 else AssetRef()
         var mat_node = doc.object_get(node, "material_ref")
         var matref = AssetRef.read_json(doc, mat_node) if mat_node >= 0 else AssetRef()
-        return Self(mid, mat, cs, vis, mref^, matref^)
+        var ip = Float32(doc.number(doc.object_get(node, "instance_param"), 0.0))
+        return Self(mid, mat, cs, vis, mref^, matref^, ip)
 
 
 struct CameraComponent(SerializableComponent, ImplicitlyCopyable):
@@ -1445,137 +1453,42 @@ def _dispatch_gpu_skinning_mode(
     var has_extra4 = len(extra4_words) >= skin_entry.vertex_count * 6
 
     var n_clr = max(n_cur, n_prev)
-    var cur_bytes = len(cur_w) * 4
-    var prev_bytes = len(prev_w) * 4
-    var mw_bytes = max_m * 4
-    var cor_bytes = len(cor_words) * 4
-    var wj_bytes = (skin_entry.vertex_count * 2 * 4) if has_wide_j else 0
-    var ex_bytes = (skin_entry.vertex_count * 6 * 4) if has_extra4 else 0
-
-    var st_p = (cur_bytes + 15) & ~15
-    var st_cw = st_p + ((prev_bytes + 15) & ~15)
-    var st_pw = st_cw + ((mw_bytes + 15) & ~15)
-    var st_cor = st_pw + ((mw_bytes + 15) & ~15)
-    var st_wj = st_cor + ((cor_bytes + 15) & ~15)
-    var st_ex = st_wj + ((wj_bytes + 15) & ~15)
-    var total_b = st_ex + ((ex_bytes + 15) & ~15)
-
-    gpu._wait_all_in_flight()
-    if total_b > 0:
-        gpu.ensure_staging_capacity(total_b)
-        if gpu.buf_staging.cpu_address == 0 or gpu.buf_staging.size < total_b:
-            return
-        if cur_bytes > 0:
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address, Int(cur_w.unsafe_ptr()), cur_bytes)
-        if prev_bytes > 0:
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_p, Int(prev_w.unsafe_ptr()), prev_bytes)
-        if mw_bytes > 0:
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_cw, Int(cw_words.unsafe_ptr()), mw_bytes)
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_pw, Int(pw_words.unsafe_ptr()), mw_bytes)
-        if cor_bytes > 0:
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_cor, Int(cor_words.unsafe_ptr()), cor_bytes)
-        if wj_bytes > 0:
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_wj, Int(wide_joints_u16.unsafe_ptr()), wj_bytes)
-        if ex_bytes > 0:
-            _ = external_call["memcpy", Int](gpu.buf_staging.cpu_address + st_ex, Int(extra4_words.unsafe_ptr()), ex_bytes)
-    _ = len(cur_w) + len(prev_w) + len(cw_words) + len(pw_words) + len(cor_words)
-
     var cor_dst_words = AAA_SKIN_COR_CENTERS_BASE + skin_entry.skin_bind_first_slot * 3
     var wj_dst_words = AAA_SKIN_WIDE_J03_BASE + skin_entry.skin_bind_first_slot * 2
     var ex_dst_words = AAA_SKIN_EXTRA4_BASE + skin_entry.skin_bind_first_slot * 6
 
-    if not gpu.vk.begin_commands(0):
-        return
-    if cur_bytes > 0:
-        gpu.vk.copy_buffer(0, gpu.buf_staging, 0, gpu.buf_skinning, cur_base * 4, cur_bytes)
-    if prev_bytes > 0:
-        gpu.vk.copy_buffer(0, gpu.buf_staging, st_p, gpu.buf_skinning, prev_base * 4, prev_bytes)
-    if mw_bytes > 0:
-        gpu.vk.copy_buffer(0, gpu.buf_staging, st_cw, gpu.buf_skinning, (AAA_SKIN_CUR_MORPH_WEIGHTS_BASE + m_first) * 4, mw_bytes)
-        gpu.vk.copy_buffer(0, gpu.buf_staging, st_pw, gpu.buf_skinning, (AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first) * 4, mw_bytes)
-    if cor_bytes > 0:
-        gpu.vk.copy_buffer(0, gpu.buf_staging, st_cor, gpu.buf_skinning, cor_dst_words * 4, cor_bytes)
-    if wj_bytes > 0:
-        gpu.vk.copy_buffer(0, gpu.buf_staging, st_wj, gpu.buf_skinning, wj_dst_words * 4, wj_bytes)
-    if ex_bytes > 0:
-        gpu.vk.copy_buffer(0, gpu.buf_staging, st_ex, gpu.buf_skinning, ex_dst_words * 4, ex_bytes)
+    # Flint v14 (#005): Zero-stall staging_ring + pending_skin_updates path (no `_wait_all_in_flight()` / `submit(0)` / `wait`!)
+    if len(cur_w) > 0:
+        gpu.pending_skin_copies.append((cur_base, cur_w^))
+    if len(prev_w) > 0:
+        gpu.pending_skin_copies.append((prev_base, prev_w^))
+    if max_m > 0:
+        gpu.pending_skin_copies.append((AAA_SKIN_CUR_MORPH_WEIGHTS_BASE + m_first, cw_words^))
+        gpu.pending_skin_copies.append((AAA_SKIN_PREV_MORPH_WEIGHTS_BASE + m_first, pw_words^))
+    if has_cor and len(cor_words) > 0:
+        gpu.pending_skin_copies.append((cor_dst_words, cor_words^))
+    if has_wide_j:
+        var wj_copy = List[UInt32](capacity=skin_entry.vertex_count * 2)
+        for wi in range(skin_entry.vertex_count * 2):
+            wj_copy.append(wide_joints_u16[wi])
+        gpu.pending_skin_copies.append((wj_dst_words, wj_copy^))
+    if has_extra4:
+        var ex_copy = List[UInt32](capacity=skin_entry.vertex_count * 6)
+        for ei in range(skin_entry.vertex_count * 6):
+            ex_copy.append(extra4_words[ei])
+        gpu.pending_skin_copies.append((ex_dst_words, ex_copy^))
     if n_clr > 0:
-        gpu.vk.fill_buffer(0, gpu.buf_skinning, (AAA_SKIN_CUR_SMEAR_BASE + pal_off) * 4, n_clr * 32, 0)
-        gpu.vk.fill_buffer(0, gpu.buf_skinning, (AAA_SKIN_PREV_SMEAR_BASE + pal_off) * 4, n_clr * 32, 0)
-    if total_b > 0 or n_clr > 0:
-        gpu.vk.memory_barrier2(
-            0, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_COMPUTE, Int(ACCESS_SHADER_READ)
-        )
+        gpu.pending_skin_copies.append((AAA_SKIN_CUR_SMEAR_BASE + pal_off, List[UInt32](length=n_clr * 8, fill=0)))
+        gpu.pending_skin_copies.append((AAA_SKIN_PREV_SMEAR_BASE + pal_off, List[UInt32](length=n_clr * 8, fill=0)))
 
-    zero_push_scratch(gpu.push_scratch)
-    gpu.push_scratch[0] = UInt32(skin_entry.vertex_count)
-    gpu.push_scratch[1] = UInt32(skin_entry.skin_bind_first_slot)
-    gpu.push_scratch[2] = UInt32(skin_entry.mesh_entry.first_vertex)
-    gpu.push_scratch[3] = UInt32(AAA_SKIN_CUR_BONES_BASE + skin_entry.bone_palette_offset)
-    gpu.push_scratch[4] = UInt32(AAA_SKIN_PREV_BONES_BASE + skin_entry.bone_palette_offset)
-    gpu.push_scratch[5] = UInt32(AAA_SKIN_CUR_SMEAR_BASE + skin_entry.bone_palette_offset)
-    gpu.push_scratch[6] = UInt32(AAA_SKIN_PREV_SMEAR_BASE + skin_entry.bone_palette_offset)
-    gpu.push_scratch[7] = UInt32(max(0, skin_entry.morph_count))
-    gpu.push_scratch[8] = UInt32(max(0, skin_entry.morph_weight_first_slot))
-    gpu.push_scratch[9] = UInt32(max(0, skin_entry.morph_delta_first_slot))
-    gpu.push_scratch[10] = skin_mode
-    gpu.push_scratch[11] = UInt32(wj_dst_words) if has_wide_j else UInt32(0)
-    gpu.push_scratch[12] = UInt32(cor_dst_words) if has_cor else UInt32(0)
-    gpu.push_scratch[13] = UInt32(ex_dst_words) if has_extra4 else UInt32(0)
-    gpu.push_scratch[14] = UInt32(gpu.skinned_mesh_morph_stride(skin_entry.mesh_entry.mesh_id))
-
-    _ = gpu._ensure_dq_skinning_pipeline()
-    var ds_skin = gpu.desc_sets[0] if len(gpu.desc_sets) > 0 else gpu.desc_set
-    gpu.vk.dispatch_aaa(
-        0,
-        gpu.pipe_dq_skinning,
-        gpu.pipe_layout,
-        ds_skin,
-        gpu.push_scratch,
-        (skin_entry.vertex_count + 63) // 64,
-        1,
+    gpu._enqueue_pending_skin_update_ex(
+        skin_entry,
+        skin_mode=Int(skin_mode),
+        wide_joints_word_off=wj_dst_words if has_wide_j else 0,
+        cor_word_off=cor_dst_words if has_cor else 0,
+        extra4_word_off=ex_dst_words if has_extra4 else 0,
+        cpu_upload_only=False,
     )
-
-    var me = skin_entry.mesh_entry.copy()
-    if gpu.vk.has_ray_query and me.mesh_id < len(gpu.mesh_blas) and gpu.mesh_blas[me.mesh_id].handle != 0:
-        gpu.vk.memory_barrier2(
-            0,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_AS_BUILD_KHR | PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
-            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
-        )
-        var v_addr = gpu.vk.buffer_device_address(gpu.buf_vertices)
-        var i_addr = gpu.vk.buffer_device_address(gpu.buf_indices) + UInt64(me.first_index * 4)
-        var max_v = max(0, me.first_vertex + me.vertex_count - 1)
-        gpu.vk.refit_blas_triangles(
-            0,
-            gpu.mesh_blas[me.mesh_id],
-            v_addr,
-            AAA_VERTEX_BYTES,
-            max_v,
-            i_addr,
-            me.triangle_count,
-            gpu.buf_as_scratch,
-        )
-        gpu.vk.memory_barrier2(
-            0,
-            PIPELINE_AS_BUILD_KHR,
-            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
-            PIPELINE_AS_BUILD_KHR | PIPELINE_COMPUTE,
-            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
-        )
-    else:
-        gpu.vk.memory_barrier2(
-            0,
-            PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_WRITE),
-            PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ),
-        )
-    var f = gpu.vk.submit(0)
-    if f != 0:
-        _ = gpu.vk.wait(f)
 
 
 def _dispatch_gpu_lbs_skinning(
@@ -1755,78 +1668,15 @@ def _skin_and_upload_vulkan_exact(
 
     _ = len(cur_palette) + len(prev_palette)
 
+    # Flint v14 (#005): Zero-stall staging_ring upload + batched frame-graph BLAS refit (zero `_wait_all_in_flight()`!)
     var vb_start = first_v * AAA_VERTEX_BYTES
-    var vb_len = vc * AAA_VERTEX_BYTES
-    var pp_len = vc * 12
-    var st_pp = (vb_len + 15) & ~15
-    var total_b = st_pp + ((pp_len + 15) & ~15)
-    gpu._wait_all_in_flight()
-    gpu.ensure_staging_capacity(total_b)
-    if gpu.buf_staging.cpu_address == 0 or gpu.buf_staging.size < total_b:
-        return
-    _ = external_call["memcpy", Int](
-        gpu.buf_staging.cpu_address,
-        Int(gpu.geom.vertex_words.unsafe_ptr()) + vb_start,
-        vb_len,
-    )
-    _ = external_call["memcpy", Int](
-        gpu.buf_staging.cpu_address + st_pp,
-        Int(prev_pos_words.unsafe_ptr()),
-        pp_len,
-    )
-    _ = len(prev_pos_words)
-
-    if not gpu.vk.begin_commands(0):
-        return
-    gpu.vk.copy_buffer(0, gpu.buf_staging, 0, gpu.buf_vertices, vb_start, vb_len)
-    gpu.vk.copy_buffer(
-        0,
-        gpu.buf_staging,
-        st_pp,
-        gpu.buf_skinning,
-        (AAA_SKIN_PREV_POS_BASE + skin_entry.skin_bind_first_slot * 3) * 4,
-        pp_len,
-    )
-    var me = skin_entry.mesh_entry.copy()
-    if gpu.vk.has_ray_query and me.mesh_id < len(gpu.mesh_blas) and gpu.mesh_blas[me.mesh_id].handle != 0:
-        gpu.vk.memory_barrier2(
-            0,
-            PIPELINE_TRANSFER,
-            Int(ACCESS_TRANSFER_WRITE),
-            PIPELINE_AS_BUILD_KHR | PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
-            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
-        )
-        var v_addr = gpu.vk.buffer_device_address(gpu.buf_vertices)
-        var i_addr = gpu.vk.buffer_device_address(gpu.buf_indices) + UInt64(me.first_index * 4)
-        var max_v = max(0, me.first_vertex + me.vertex_count - 1)
-        gpu.vk.refit_blas_triangles(
-            0,
-            gpu.mesh_blas[me.mesh_id],
-            v_addr,
-            AAA_VERTEX_BYTES,
-            max_v,
-            i_addr,
-            me.triangle_count,
-            gpu.buf_as_scratch,
-        )
-        gpu.vk.memory_barrier2(
-            0,
-            PIPELINE_AS_BUILD_KHR,
-            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR),
-            PIPELINE_AS_BUILD_KHR | PIPELINE_COMPUTE,
-            Int(ACCESS_AS_WRITE_KHR | ACCESS_AS_READ_KHR | ACCESS_SHADER_READ),
-        )
-    else:
-        gpu.vk.memory_barrier2(
-            0,
-            PIPELINE_TRANSFER,
-            Int(ACCESS_TRANSFER_WRITE),
-            PIPELINE_VERTEX_SHADER | PIPELINE_COMPUTE,
-            Int(ACCESS_SHADER_READ),
-        )
-    var f = gpu.vk.submit(0)
-    if f != 0:
-        _ = gpu.vk.wait(f)
+    var vtx_words = List[UInt32](capacity=vc * AAA_VERTEX_WORDS)
+    var v_base_w = first_v * AAA_VERTEX_WORDS
+    for wi in range(vc * AAA_VERTEX_WORDS):
+        vtx_words.append(gpu.geom.vertex_words[v_base_w + wi])
+    gpu.pending_vertex_copies.append((vb_start, vtx_words^))
+    gpu.pending_skin_copies.append((AAA_SKIN_PREV_POS_BASE + skin_entry.skin_bind_first_slot * 3, prev_pos_words^))
+    gpu._enqueue_pending_skin_update_ex(skin_entry, cpu_upload_only=True)
 
 
 def _sync_skin_parts(
@@ -2179,6 +2029,7 @@ def _extract_one_scene_mesh(
         world_mat,
         eff_mat,
         mc.cast_shadows,
+        instance_param=mc.instance_param,
     )
 
     # Sibling primitives share the entity transform, including its previous

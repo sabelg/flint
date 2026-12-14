@@ -83,8 +83,8 @@ def make_cdlod_morph_params(
 
 
 def _eval_cdlod_geomorph_wpo(mut dsl: ShaderDsl, inp: SurfaceShaderInputs) -> SurfaceShaderOutputs:
-    """ShaderIR vertex-WPO CDLOD geomorphing over static per-LOD tile meshes using per-instance `morph_factor`."""
-    var morph_f = inp.param_f32(0)
+    """ShaderIR vertex-WPO CDLOD geomorphing over static per-LOD tile meshes using per-instance `instance_param_f32()`."""
+    var morph_f = inp.instance_param_f32()
     var dh_scale = inp.param_f32(3)
     var decoded_dh = (inp.vertex_ao - dsl.f32(0.5)) * (dh_scale * dsl.f32(2.0))
     var dy = decoded_dh * morph_f

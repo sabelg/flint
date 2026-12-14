@@ -40,6 +40,7 @@ comptime BIND_AAA_VERTICES: Int = 0      # AAA_VERTEX_WORDS (12) per vertex
 comptime BIND_AAA_INDICES: Int = 1       # 3 UInt32s per triangle
 comptime BIND_AAA_MESHLETS: Int = 2      # AAA_MESHLET_WORDS (12) per meshlet
 comptime BIND_AAA_INSTANCES: Int = 3     # AAA_INSTANCE_WORDS (40) per instance (cur Mat4 + prev Mat4 + meshlet/skin range)
+comptime AAA_INSTANCE_PARAM_WORD: Int = 19  # Unused affine bottom-left entry of prev_world_mat (`16 + 3`), holds per-instance `instance_param: Float32`!
 comptime BIND_AAA_MATERIALS: Int = 4     # AAA_MATERIAL_WORDS (28) per enterprise BSDF material
 comptime AAA_VIS_MATERIAL_WORDS: Int = 28
 comptime IMAGE_FORMAT_R32F: UInt32 = 3   # SPIR-V Image Format R32f (mandatory core Vulkan storage image format)
@@ -1017,9 +1018,9 @@ def emit_unpack_packed_meshlet_vertex(
     b_packed_micro_idx: UInt32,
     meshlet_id: UInt32,
     local_corner_idx: UInt32,
-) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
+) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32, UInt32]:
     """Unpacks one quantized vertex from `PackedMeshletBuffer` GPU streams (`12 B/vert` + `3 B/tri`
-    uint8 micro-indices) returning `(pos_x, pos_y, pos_z, uv_u, uv_v)`.
+    uint8 micro-indices) returning `(pos_x, pos_y, pos_z, uv_u, uv_v, norm_x, norm_y, norm_z)`.
     - `b_packed_meta` (8 words/meshlet): `[0..2] aabb_min.xyz`, `[3..5] aabb_ext.xyz`,
       `[6] vertex_offset`, `[7] (micro_index_byte_offset << 8) | tri_count`.
     - `b_packed_verts` (3 words/vert = 12 B): `[0] (qy<<16)|qx`, `[1] (oct_ny<<24)|(oct_nx<<16)|qz`, `[2] f16_uv`."""
@@ -1053,7 +1054,24 @@ def emit_unpack_packed_meshlet_vertex(
     var py = s.fma(s.fmul(qy, inv_u16), ext_y, min_y)
     var pz = s.fma(s.fmul(qz, inv_u16), ext_z, min_z)
     var uv = s.unpack_f16x2(w2)
-    return (px, py, pz, uv[0], uv[1])
+
+    # Unpack signed-8-bit octahedral normal `(oct_nx, oct_ny)` from upper 16 bits of `w1`
+    var bx_u = s.bit_and(s.shr(w1, s.uint(16)), s.uint(0xFF))
+    var by_u = s.bit_and(s.shr(w1, s.uint(24)), s.uint(0xFF))
+    var bx_f = s.float_from_uint(bx_u)
+    var by_f = s.float_from_uint(by_u)
+    var sx_f = s.select_f(s.fge(bx_f, s.float(128.0)), s.fsub(bx_f, s.float(256.0)), bx_f)
+    var sy_f = s.select_f(s.fge(by_f, s.float(128.0)), s.fsub(by_f, s.float(256.0)), by_f)
+    var ox = s.nclamp(s.fmul(sx_f, s.float(1.0 / 127.0)), s.float(-1.0), s.float(1.0))
+    var oy = s.nclamp(s.fmul(sy_f, s.float(1.0 / 127.0)), s.float(-1.0), s.float(1.0))
+    var oz = s.fsub(s.fsub(s.float(1.0), s.fabs(ox)), s.fabs(oy))
+    var sign_x = s.select_f(s.fge(ox, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var sign_y = s.select_f(s.fge(oy, s.float(0.0)), s.float(1.0), s.float(-1.0))
+    var fold = s.flt(oz, s.float(0.0))
+    var rx = s.select_f(fold, s.fmul(s.fsub(s.float(1.0), s.fabs(oy)), sign_x), ox)
+    var ry = s.select_f(fold, s.fmul(s.fsub(s.float(1.0), s.fabs(ox)), sign_y), oy)
+    var nrm = emit_vec3_normalize(s, rx, ry, oz)
+    return (px, py, pz, uv[0], uv[1], nrm[0], nrm[1], nrm[2])
 
 
 def visbuffer_packed_meshlet_vertex_shader() -> List[UInt32]:
@@ -1135,6 +1153,7 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var jy_clip = s.push_float(5)
     var vp_off = s.push_word(6)
     var test_hw_depth = s.ine(s.push_word(7), s.uint(0))
+    var packed_mode = s.ine(s.push_word(8), s.uint(0))
 
     s.return_if(s.uge(cluster_idx, cluster_cnt))
 
@@ -1142,29 +1161,57 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
     var inst_id = s.load_word(b_draw_pairs, dp_off)
     var ml_id = s.load_word(b_draw_pairs, s.iadd(dp_off, s.uint(1)))
 
-    var ml_base = s.imul(ml_id, s.uint(12))
-    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
-    var tri_count = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(9)))
-    var ml_mat = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11)))
-    s.return_if(s.uge(tri_local, tri_count))
-
     var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
     var mat_override = s.load_word(b_instances, s.iadd(inst_base, s.uint(34)))
     var mat_ov16 = s.bit_and(mat_override, s.uint(0xFFFF))
-    var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), ml_mat, mat_ov16)
 
+    var tri_count_v = s.uvar(s.uint(0))
+    var ml_mat_v = s.uvar(s.uint(0))
+    var p0x_v = s.fvar(s.float(0.0)); var p0y_v = s.fvar(s.float(0.0)); var p0z_v = s.fvar(s.float(0.0))
+    var p1x_v = s.fvar(s.float(0.0)); var p1y_v = s.fvar(s.float(0.0)); var p1z_v = s.fvar(s.float(0.0))
+    var p2x_v = s.fvar(s.float(0.0)); var p2y_v = s.fvar(s.float(0.0)); var p2z_v = s.fvar(s.float(0.0))
+
+    s.begin_if(packed_mode)
+    var pm_base = s.imul(ml_id, s.uint(8))
+    var pm_tc = s.bit_and(s.load_word(b_meshlets, s.iadd(pm_base, s.uint(7))), s.uint(0xFF))
+    s.store(tri_count_v, pm_tc)
+    s.store(ml_mat_v, s.bit_and(s.load_word(b_instances, s.iadd(inst_base, s.uint(39))), s.uint(0xFFFF)))
+    s.begin_if(s.ult(tri_local, pm_tc))
+    var c0_idx = s.imul(tri_local, s.uint(3))
+    var u0 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, c0_idx)
+    var u1 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, s.iadd(c0_idx, s.uint(1)))
+    var u2 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, s.iadd(c0_idx, s.uint(2)))
+    s.store(p0x_v, u0[0]); s.store(p0y_v, u0[1]); s.store(p0z_v, u0[2])
+    s.store(p1x_v, u1[0]); s.store(p1y_v, u1[1]); s.store(p1z_v, u1[2])
+    s.store(p2x_v, u2[0]); s.store(p2y_v, u2[1]); s.store(p2z_v, u2[2])
+    s.end_if()
+    s.begin_else()
+    var ml_base = s.imul(ml_id, s.uint(12))
+    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
+    var std_tc = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(9)))
+    s.store(tri_count_v, std_tc)
+    s.store(ml_mat_v, s.load_word(b_meshlets, s.iadd(ml_base, s.uint(11))))
+    s.begin_if(s.ult(tri_local, std_tc))
     var tri_idx_base = s.imul(s.iadd(first_tri, tri_local), s.uint(3))
     var i0 = s.load_word(b_indices, tri_idx_base)
     var i1 = s.load_word(b_indices, s.iadd(tri_idx_base, s.uint(1)))
     var i2 = s.load_word(b_indices, s.iadd(tri_idx_base, s.uint(2)))
-
     var v0b = s.imul(i0, s.uint(12))
     var v1b = s.imul(i1, s.uint(12))
     var v2b = s.imul(i2, s.uint(12))
+    s.store(p0x_v, s.load_float(b_verts, v0b)); s.store(p0y_v, s.load_float(b_verts, s.iadd(v0b, s.uint(1)))); s.store(p0z_v, s.load_float(b_verts, s.iadd(v0b, s.uint(2))))
+    s.store(p1x_v, s.load_float(b_verts, v1b)); s.store(p1y_v, s.load_float(b_verts, s.iadd(v1b, s.uint(1)))); s.store(p1z_v, s.load_float(b_verts, s.iadd(v1b, s.uint(2))))
+    s.store(p2x_v, s.load_float(b_verts, v2b)); s.store(p2y_v, s.load_float(b_verts, s.iadd(v2b, s.uint(1)))); s.store(p2z_v, s.load_float(b_verts, s.iadd(v2b, s.uint(2))))
+    s.end_if()
+    s.end_if()
 
-    var w0 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, v0b), s.load_float(b_verts, s.iadd(v0b, s.uint(1))), s.load_float(b_verts, s.iadd(v0b, s.uint(2))))
-    var w1 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, v1b), s.load_float(b_verts, s.iadd(v1b, s.uint(1))), s.load_float(b_verts, s.iadd(v1b, s.uint(2))))
-    var w2 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, v2b), s.load_float(b_verts, s.iadd(v2b, s.uint(1))), s.load_float(b_verts, s.iadd(v2b, s.uint(2))))
+    var tri_count = s.load_u(tri_count_v)
+    s.return_if(s.uge(tri_local, tri_count))
+    var final_mat = s.select_u(s.ieq(mat_ov16, s.uint(0xFFFF)), s.load_u(ml_mat_v), mat_ov16)
+
+    var w0 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_f(p0x_v), s.load_f(p0y_v), s.load_f(p0z_v))
+    var w1 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_f(p1x_v), s.load_f(p1y_v), s.load_f(p1z_v))
+    var w2 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_f(p2x_v), s.load_f(p2y_v), s.load_f(p2z_v))
 
     var c0 = emit_mat4_mul_point(s, b_globals, vp_off, w0[0], w0[1], w0[2])
     var c1 = emit_mat4_mul_point(s, b_globals, vp_off, w1[0], w1[1], w1[2])
@@ -1278,12 +1325,22 @@ def visbuffer_sw_micro_tri_raster_shader() -> List[UInt32]:
 
 def visbuffer_sw_micro_tri_merge_fragment_shader() -> List[UInt32]:
     """Fullscreen fragment merge pass copying winning SW micro-triangle VisBuffer64 payloads
-    from `BIND_AAA_POST_SCRATCH` (`[z_u32, pay0, pay1]` per pixel) into `vis_img` (`R32G32_UINT`).
-    Pixels with `z_u32 == 0` are discarded (`OpKill`) so HW VisBuffer64 pixels are preserved untouched.
+    from `BIND_AAA_POST_SCRATCH` (`[z_u32, pay0, pay1]` per pixel) into `vis_img` (`R32G32_UINT`)
+    AND writing Reverse-Z `gl_FragDepth` (`BuiltInFragDepth`, `DepthReplacing`) into `depth_img`
+    (`depth_test=True, depth_write=True, COMPARE_GREATER_OR_EQUAL`).
+    Pixels with `z_u32 == 0` are discarded (`OpKill`) so HW VisBuffer64/depth pixels are preserved untouched.
     Push[0] = render_w, Push[1] = render_h."""
     var s = AaaSpirvModule(MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, early_depth=False)
     var b_sw_vis = s.buffer(BIND_AAA_POST_SCRATCH)
     var out_vis = s.add_stage_io(STORAGE_OUTPUT, s.type_uvec2, location=0, flat=False)
+    # Declare `BuiltIn FragDepth` (`22`) output for hardware Reverse-Z depth merge
+    var ptr_frag_depth = s.fresh()
+    var frag_depth_var = s.fresh()
+    emit(s.globals, OP_TYPE_POINTER, ptr_frag_depth, STORAGE_OUTPUT, s.type_float)
+    emit(s.globals, OP_VARIABLE, ptr_frag_depth, frag_depth_var, STORAGE_OUTPUT)
+    emit(s.decorations, OP_DECORATE, frag_depth_var, UInt32(11), UInt32(22))  # Decoration BuiltIn = 11, FragDepth = 22
+    s.interface_vars.append(frag_depth_var)
+
     var fc = s.frag_coord()
     var px = s.saturate_uint(s.ffloor(s.extract_f(fc, 0)))
     var py = s.saturate_uint(s.ffloor(s.extract_f(fc, 1)))
@@ -1296,7 +1353,30 @@ def visbuffer_sw_micro_tri_merge_fragment_shader() -> List[UInt32]:
     var pay0 = s.load_word(b_sw_vis, s.iadd(pix_base, s.uint(1)))
     var pay1 = s.load_word(b_sw_vis, s.iadd(pix_base, s.uint(2)))
     emit(s.code, OP_STORE, out_vis[1], s.uvec2(pay0, pay1))
-    return s.finish()
+    emit(s.code, OP_STORE, frag_depth_var, s.bitcast_float(z_u32))
+    var raw = s.finish()
+    # Inject `OpExecutionMode %main DepthReplacing` (opcode 16, mode 12) immediately after `OriginUpperLeft` (mode 7)
+    var out = List[UInt32](capacity=len(raw) + 3)
+    var injected = False
+    var i = 0
+    while i < len(raw):
+        if i < 5:
+            out.append(raw[i])
+            i += 1
+            continue
+        var hdr = raw[i]
+        var wc = Int(hdr >> UInt32(16))
+        var op = hdr & UInt32(0xFFFF)
+        for k in range(wc):
+            if i + k < len(raw):
+                out.append(raw[i + k])
+        if (not injected) and op == UInt32(16) and wc == 3 and i + 2 < len(raw) and raw[i + 2] == UInt32(7):
+            out.append((UInt32(3) << UInt32(16)) | UInt32(16))
+            out.append(raw[i + 1])
+            out.append(UInt32(12))  # ExecutionMode DepthReplacing = 12
+            injected = True
+        i += max(1, wc)
+    return out^
 
 
 comptime AAA_SDF_CHUNK_MAX_TRIS: Int = 255  # `visbuffer_fragment_shader` packs `gl_PrimitiveID & 0xFF` (0..254)

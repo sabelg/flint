@@ -1594,6 +1594,12 @@ struct GeomMeshSpan(Copyable, ImplicitlyCopyable, Movable):
     var index_count: Int
     var first_meshlet: Int
     var meshlet_count: Int
+    var packed_first_meshlet: Int
+    var packed_meshlet_count: Int
+    var packed_first_vert: Int
+    var packed_vert_count: Int
+    var packed_first_mi: Int
+    var packed_mi_count: Int
     var live: Bool
 
     def __init__(out self):
@@ -1603,6 +1609,12 @@ struct GeomMeshSpan(Copyable, ImplicitlyCopyable, Movable):
         self.index_count = 0
         self.first_meshlet = 0
         self.meshlet_count = 0
+        self.packed_first_meshlet = 0
+        self.packed_meshlet_count = 0
+        self.packed_first_vert = 0
+        self.packed_vert_count = 0
+        self.packed_first_mi = 0
+        self.packed_mi_count = 0
         self.live = False
 
 
@@ -1622,6 +1634,8 @@ struct AaaGeometryPool(Movable):
     var free_vertices: GeomFreeList  # in vertices
     var free_indices: GeomFreeList  # in index words (multiples of 3)
     var free_meshlets: GeomFreeList  # in meshlets
+    var free_packed_verts: GeomFreeList  # in packed quantized vertices (12 B each)
+    var free_packed_mi: GeomFreeList  # in packed micro-index bytes (3 B/tri)
     var last_written: GeomMeshSpan  # ranges written by the last append (what the GPU must upload)
     var relocated_meshes: Int
 
@@ -1636,6 +1650,8 @@ struct AaaGeometryPool(Movable):
         self.free_vertices = GeomFreeList()
         self.free_indices = GeomFreeList()
         self.free_meshlets = GeomFreeList()
+        self.free_packed_verts = GeomFreeList()
+        self.free_packed_mi = GeomFreeList()
         self.last_written = GeomMeshSpan()
         self.relocated_meshes = 0
 
@@ -1656,8 +1672,17 @@ struct AaaGeometryPool(Movable):
     def free_vertex_count(self) -> Int:
         return self.free_vertices.total()
 
-    def _record_span(mut self, mesh_id: Int, v0: Int, i0: Int, m0: Int):
-        """Records the tail ranges appended since lengths `(v0 vertices, i0 index words, m0 meshlets)`."""
+    def _record_span(
+        mut self,
+        mesh_id: Int,
+        v0: Int,
+        i0: Int,
+        m0: Int,
+        pm0: Int = 0,
+        pv0: Int = 0,
+        pi0: Int = 0,
+    ):
+        """Records the tail ranges appended since lengths `(v0, i0, m0)` + packed meshlet offsets `(pm0, pv0, pi0)`."""
         var sp = GeomMeshSpan()
         sp.first_vertex = v0
         sp.vertex_count = self.total_vertices() - v0
@@ -1665,6 +1690,12 @@ struct AaaGeometryPool(Movable):
         sp.index_count = len(self.index_words) - i0
         sp.first_meshlet = m0
         sp.meshlet_count = len(self.meshlets) - m0
+        sp.packed_first_meshlet = pm0
+        sp.packed_meshlet_count = max(0, len(self.packed_meshlets.meshlets) - pm0)
+        sp.packed_first_vert = pv0
+        sp.packed_vert_count = max(0, len(self.packed_meshlets.local_vertex_remap) - pv0)
+        sp.packed_first_mi = pi0
+        sp.packed_mi_count = max(0, len(self.packed_meshlets.micro_indices) - pi0)
         sp.live = True
         while len(self.mesh_spans) < mesh_id:
             self.mesh_spans.append(GeomMeshSpan())  # hand-filled meshes before this one
@@ -1675,7 +1706,7 @@ struct AaaGeometryPool(Movable):
         self.last_written = sp
 
     def remove_mesh(mut self, mesh_id: Int) -> Bool:
-        """Frees the mesh's vertex, index and meshlet ranges for reuse and empties its entry.
+        """Frees the mesh's vertex, index, meshlet and packed-meshlet ranges for reuse and empties its entry.
         The caller must make sure no in-flight GPU frame still reads those ranges (the renderer defers
         this call until the frames that drew the mesh retire)."""
         if mesh_id < 0 or mesh_id >= len(self.mesh_spans) or not self.mesh_spans[mesh_id].live:
@@ -1684,6 +1715,10 @@ struct AaaGeometryPool(Movable):
         self.free_vertices.free(sp.first_vertex, sp.vertex_count)
         self.free_indices.free(sp.first_index, sp.index_count)
         self.free_meshlets.free(sp.first_meshlet, sp.meshlet_count)
+        if sp.packed_vert_count > 0:
+            self.free_packed_verts.free(sp.packed_first_vert, sp.packed_vert_count)
+        if sp.packed_mi_count > 0:
+            self.free_packed_mi.free(sp.packed_first_mi, sp.packed_mi_count)
         self.mesh_spans[mesh_id].live = False
         # Free runs at the end of an array shrink the array instead.
         var v_end = self.free_vertices.trim_tail(self.total_vertices())
@@ -1697,6 +1732,15 @@ struct AaaGeometryPool(Movable):
             while len(self.meshlets) > m_end:
                 _ = self.meshlets.pop()
             self.meshlet_words.resize(m_end * AAA_MESHLET_WORDS, 0)
+            while len(self.packed_meshlets.meshlets) > m_end:
+                _ = self.packed_meshlets.meshlets.pop()
+        var pv_end = self.free_packed_verts.trim_tail(len(self.packed_meshlets.local_vertex_remap))
+        if pv_end < len(self.packed_meshlets.local_vertex_remap):
+            self.packed_meshlets.local_vertex_remap.resize(pv_end, UInt32(0))
+            self.packed_meshlets.quantized_vertices.resize(pv_end * 12, UInt8(0))
+        var pi_end = self.free_packed_mi.trim_tail(len(self.packed_meshlets.micro_indices))
+        if pi_end < len(self.packed_meshlets.micro_indices):
+            self.packed_meshlets.micro_indices.resize(pi_end, UInt8(0))
         var empty = CookedMeshEntry()
         empty.mesh_id = mesh_id
         empty.material_id = self.meshes[mesh_id].material_id
@@ -1705,7 +1749,7 @@ struct AaaGeometryPool(Movable):
         return True
 
     def append_mesh_reusing(mut self, mesh: NativeMesh, material_id: Int, build_lods: Bool = False) -> CookedMeshEntry:
-        """As `append_mesh`, then moves each of the mesh's three ranges into a freed range that fits.
+        """As `append_mesh`, then moves each of the mesh's standard & packed-meshlet ranges into a freed range that fits.
         `last_written` says where the data ended up (upload exactly those ranges)."""
         var entry = self.append_mesh(mesh, material_id, build_lods)
         if entry.vertex_count <= 0 or entry.mesh_id >= len(self.mesh_spans):
@@ -1738,11 +1782,47 @@ struct AaaGeometryPool(Movable):
             entry.first_index = entry.first_index - sp.first_index + dst_i
             sp.first_index = dst_i
             moved = True
-        # Meshlets: copy clusters and words, rebase the entry's LOD slices, shrink the tail.
+        # Packed quantized vertices (`12 B/vert`): recycle freed packed vertex spans and rebase `ml.vertex_offset`.
+        if sp.packed_vert_count > 0 and sp.packed_first_meshlet + sp.packed_meshlet_count <= len(self.packed_meshlets.meshlets):
+            var dst_pv = self.free_packed_verts.alloc(sp.packed_vert_count)
+            if dst_pv >= 0:
+                for k in range(sp.packed_vert_count):
+                    self.packed_meshlets.local_vertex_remap[dst_pv + k] = self.packed_meshlets.local_vertex_remap[sp.packed_first_vert + k]
+                var src_qb = sp.packed_first_vert * 12
+                var dst_qb = dst_pv * 12
+                for k in range(sp.packed_vert_count * 12):
+                    self.packed_meshlets.quantized_vertices[dst_qb + k] = self.packed_meshlets.quantized_vertices[src_qb + k]
+                var dpv = dst_pv - sp.packed_first_vert
+                for pm in range(sp.packed_first_meshlet, sp.packed_first_meshlet + sp.packed_meshlet_count):
+                    self.packed_meshlets.meshlets[pm].vertex_offset += dpv
+                self.packed_meshlets.local_vertex_remap.resize(sp.packed_first_vert, UInt32(0))
+                self.packed_meshlets.quantized_vertices.resize(src_qb, UInt8(0))
+                sp.packed_first_vert = dst_pv
+                moved = True
+        # Packed micro-indices (`3 B/tri`): recycle freed micro-index spans and rebase `ml.micro_index_offset`.
+        if sp.packed_mi_count > 0 and sp.packed_first_meshlet + sp.packed_meshlet_count <= len(self.packed_meshlets.meshlets):
+            var dst_pi = self.free_packed_mi.alloc(sp.packed_mi_count)
+            if dst_pi >= 0:
+                for k in range(sp.packed_mi_count):
+                    self.packed_meshlets.micro_indices[dst_pi + k] = self.packed_meshlets.micro_indices[sp.packed_first_mi + k]
+                var dpi = dst_pi - sp.packed_first_mi
+                for pm in range(sp.packed_first_meshlet, sp.packed_first_meshlet + sp.packed_meshlet_count):
+                    self.packed_meshlets.meshlets[pm].micro_index_offset += dpi
+                self.packed_meshlets.micro_indices.resize(sp.packed_first_mi, UInt8(0))
+                sp.packed_first_mi = dst_pi
+                moved = True
+        # Meshlets: copy clusters, words & aligned `packed_meshlets.meshlets`, rebase entry LOD slices, shrink tail.
         var dst_m = self.free_meshlets.alloc(sp.meshlet_count)
         if dst_m >= 0:
+            var sync_packed_ml = (
+                sp.packed_first_meshlet == sp.first_meshlet
+                and sp.packed_meshlet_count == sp.meshlet_count
+                and sp.packed_first_meshlet + sp.packed_meshlet_count <= len(self.packed_meshlets.meshlets)
+            )
             for k in range(sp.meshlet_count):
                 self.meshlets[dst_m + k] = self.meshlets[sp.first_meshlet + k].copy()
+                if sync_packed_ml:
+                    self.packed_meshlets.meshlets[dst_m + k] = self.packed_meshlets.meshlets[sp.packed_first_meshlet + k].copy()
                 for w in range(AAA_MESHLET_WORDS):
                     self.meshlet_words[(dst_m + k) * AAA_MESHLET_WORDS + w] = self.meshlet_words[
                         (sp.first_meshlet + k) * AAA_MESHLET_WORDS + w
@@ -1750,6 +1830,10 @@ struct AaaGeometryPool(Movable):
             while len(self.meshlets) > sp.first_meshlet:
                 _ = self.meshlets.pop()
             self.meshlet_words.resize(sp.first_meshlet * AAA_MESHLET_WORDS, 0)
+            if sync_packed_ml:
+                while len(self.packed_meshlets.meshlets) > sp.packed_first_meshlet:
+                    _ = self.packed_meshlets.meshlets.pop()
+                sp.packed_first_meshlet = dst_m
             var dm = dst_m - sp.first_meshlet
             entry.first_meshlet += dm
             for l in range(entry.lod_count):
@@ -2048,6 +2132,9 @@ struct AaaGeometryPool(Movable):
         var span_v0 = self.total_vertices()
         var span_i0 = len(self.index_words)
         var span_m0 = len(self.meshlets)
+        var span_pm0 = len(self.packed_meshlets.meshlets)
+        var span_pv0 = len(self.packed_meshlets.local_vertex_remap)
+        var span_pi0 = len(self.packed_meshlets.micro_indices)
 
         if not build_lods or raw_tris < 32:
             var s0 = self._append_single_lod_geometry_ex(
@@ -2067,7 +2154,7 @@ struct AaaGeometryPool(Movable):
             entry.bounds_center = s0[6]
             entry.bounds_radius = s0[7]
             self.meshes.append(entry.copy())
-            self._record_span(mesh_id, span_v0, span_i0, span_m0)
+            self._record_span(mesh_id, span_v0, span_i0, span_m0, span_pm0, span_pv0, span_pi0)
             return entry^
 
         # Build continuous QEM `LOD 0..3` chain (`100% -> 50% -> 25% -> 12.5%`) with strictly monotonic errors!
@@ -2141,7 +2228,7 @@ struct AaaGeometryPool(Movable):
         entry.meshlet_count = len(self.meshlets) - first_ml_all
         entry.lod_count = n_lods
         self.meshes.append(entry.copy())
-        self._record_span(mesh_id, span_v0, span_i0, span_m0)
+        self._record_span(mesh_id, span_v0, span_i0, span_m0, span_pm0, span_pv0, span_pi0)
         return entry^
 
     def _emit_meshlet(

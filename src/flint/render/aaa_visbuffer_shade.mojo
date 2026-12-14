@@ -34,6 +34,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_VSM_TEX,
     emit_mat4_mul_point,
     emit_ray_barycentrics,
+    emit_unpack_packed_meshlet_vertex,
     emit_camera_ray,
     emit_background_color,
     emit_vec3_cross,
@@ -522,6 +523,7 @@ def emit_visbuffer_shade_preamble(
     shade_class: Int,
     use_tile_list: Bool = True,
     custom_shader_push_check: Bool = False,
+    packed_meshlets: Bool = False,
 ) -> VisBufferShadePreamble:
     """Emits VisBuffer descriptor bindings, early-exit guards, ray differential barycentrics,
     world_pos, preserved current-frame `cur_loc_x/y/z` (before skeletal `prev_pos` overwrite),
@@ -668,21 +670,47 @@ def emit_visbuffer_shade_preamble(
     var mat_id = s.shr(vis1, s.uint(16))
     var local_prim = s.bit_and(vis1, s.uint(0xFF))
 
-    var ml_base = s.imul(ml_id, s.uint(12))
-    var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
-    var global_tri = s.iadd(first_tri, local_prim)
-    var idx_off = s.imul(global_tri, s.uint(3))
-    var vi0 = s.load_word(b_indices, idx_off)
-    var vi1 = s.load_word(b_indices, s.iadd(idx_off, s.uint(1)))
-    var vi2 = s.load_word(b_indices, s.iadd(idx_off, s.uint(2)))
-    var v0_off = s.imul(vi0, s.uint(12))
-    var v1_off = s.imul(vi1, s.uint(12))
-    var v2_off = s.imul(vi2, s.uint(12))
-
     var inst_base = s.imul(inst_id, s.uint(UInt32(AAA_INSTANCE_WORDS)))
-    var l0x = s.load_float(b_verts, v0_off); var l0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(1))); var l0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(2)))
-    var l1x = s.load_float(b_verts, v1_off); var l1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(1))); var l1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(2)))
-    var l2x = s.load_float(b_verts, v2_off); var l2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(1))); var l2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(2)))
+    var vi0 = s.uint(0); var vi1 = s.uint(0); var vi2 = s.uint(0)
+    var v0_off = s.uint(0); var v1_off = s.uint(0); var v2_off = s.uint(0)
+    var l0x: UInt32; var l0y: UInt32; var l0z: UInt32
+    var l1x: UInt32; var l1y: UInt32; var l1z: UInt32
+    var l2x: UInt32; var l2y: UInt32; var l2z: UInt32
+    var n0x: UInt32; var n0y: UInt32; var n0z: UInt32
+    var n1x: UInt32; var n1y: UInt32; var n1z: UInt32
+    var n2x: UInt32; var n2y: UInt32; var n2z: UInt32
+    var u0: UInt32; var v0_t: UInt32
+    var u1: UInt32; var v1_t: UInt32
+    var u2: UInt32; var v2_t: UInt32
+
+    if packed_meshlets:
+        var c0_idx = s.imul(local_prim, s.uint(3))
+        var pk0 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, c0_idx)
+        var pk1 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, s.iadd(c0_idx, s.uint(1)))
+        var pk2 = emit_unpack_packed_meshlet_vertex(s, b_meshlets, b_verts, b_indices, ml_id, s.iadd(c0_idx, s.uint(2)))
+        l0x = pk0[0]; l0y = pk0[1]; l0z = pk0[2]; u0 = pk0[3]; v0_t = pk0[4]; n0x = pk0[5]; n0y = pk0[6]; n0z = pk0[7]
+        l1x = pk1[0]; l1y = pk1[1]; l1z = pk1[2]; u1 = pk1[3]; v1_t = pk1[4]; n1x = pk1[5]; n1y = pk1[6]; n1z = pk1[7]
+        l2x = pk2[0]; l2y = pk2[1]; l2z = pk2[2]; u2 = pk2[3]; v2_t = pk2[4]; n2x = pk2[5]; n2y = pk2[6]; n2z = pk2[7]
+    else:
+        var ml_base = s.imul(ml_id, s.uint(12))
+        var first_tri = s.load_word(b_meshlets, s.iadd(ml_base, s.uint(8)))
+        var global_tri = s.iadd(first_tri, local_prim)
+        var idx_off = s.imul(global_tri, s.uint(3))
+        vi0 = s.load_word(b_indices, idx_off)
+        vi1 = s.load_word(b_indices, s.iadd(idx_off, s.uint(1)))
+        vi2 = s.load_word(b_indices, s.iadd(idx_off, s.uint(2)))
+        v0_off = s.imul(vi0, s.uint(12))
+        v1_off = s.imul(vi1, s.uint(12))
+        v2_off = s.imul(vi2, s.uint(12))
+        l0x = s.load_float(b_verts, v0_off); l0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(1))); l0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(2)))
+        l1x = s.load_float(b_verts, v1_off); l1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(1))); l1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(2)))
+        l2x = s.load_float(b_verts, v2_off); l2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(1))); l2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(2)))
+        n0x = s.load_float(b_verts, s.iadd(v0_off, s.uint(3))); n0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(4))); n0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(5)))
+        n1x = s.load_float(b_verts, s.iadd(v1_off, s.uint(3))); n1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(4))); n1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(5)))
+        n2x = s.load_float(b_verts, s.iadd(v2_off, s.uint(3))); n2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(4))); n2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(5)))
+        u0 = s.load_float(b_verts, s.iadd(v0_off, s.uint(9))); v0_t = s.load_float(b_verts, s.iadd(v0_off, s.uint(10)))
+        u1 = s.load_float(b_verts, s.iadd(v1_off, s.uint(9))); v1_t = s.load_float(b_verts, s.iadd(v1_off, s.uint(10)))
+        u2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(9))); v2_t = s.load_float(b_verts, s.iadd(v2_off, s.uint(10)))
 
     var p0 = emit_mat4_mul_point(s, b_instances, inst_base, l0x, l0y, l0z)
     var p1 = emit_mat4_mul_point(s, b_instances, inst_base, l1x, l1y, l1z)
@@ -713,20 +741,21 @@ def emit_visbuffer_shade_preamble(
     var loc_y = s.fvar(cur_loc_y)
     var loc_z = s.fvar(cur_loc_z)
 
-    var inst_flags_u = s.bit_and(s.shr(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(16)), s.uint(1))
-    s.begin_if(s.ieq(inst_flags_u, s.uint(1)))
-    var skin_first_slot = s.load_word(b_instances, s.iadd(inst_base, s.uint(36)))
-    var mesh_first_vtx = s.load_word(b_instances, s.iadd(inst_base, s.uint(37)))
-    var lvi0 = s.iadd(skin_first_slot, s.isub(vi0, mesh_first_vtx))
-    var lvi1 = s.iadd(skin_first_slot, s.isub(vi1, mesh_first_vtx))
-    var lvi2 = s.iadd(skin_first_slot, s.isub(vi2, mesh_first_vtx))
-    var sp0 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi0, s.uint(3)))
-    var sp1 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi1, s.uint(3)))
-    var sp2 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi2, s.uint(3)))
-    s.store(loc_x, s.fma(s.load_float(b_skinning, sp0), b0, s.fma(s.load_float(b_skinning, sp1), b1, s.fmul(s.load_float(b_skinning, sp2), b2))))
-    s.store(loc_y, s.fma(s.load_float(b_skinning, s.iadd(sp0, s.uint(1))), b0, s.fma(s.load_float(b_skinning, s.iadd(sp1, s.uint(1))), b1, s.fmul(s.load_float(b_skinning, s.iadd(sp2, s.uint(1))), b2))))
-    s.store(loc_z, s.fma(s.load_float(b_skinning, s.iadd(sp0, s.uint(2))), b0, s.fma(s.load_float(b_skinning, s.iadd(sp1, s.uint(2))), b1, s.fmul(s.load_float(b_skinning, s.iadd(sp2, s.uint(2))), b2))))
-    s.end_if()
+    if not packed_meshlets:
+        var inst_flags_u = s.bit_and(s.shr(s.load_word(b_instances, s.iadd(inst_base, s.uint(34))), s.uint(16)), s.uint(1))
+        s.begin_if(s.ieq(inst_flags_u, s.uint(1)))
+        var skin_first_slot = s.load_word(b_instances, s.iadd(inst_base, s.uint(36)))
+        var mesh_first_vtx = s.load_word(b_instances, s.iadd(inst_base, s.uint(37)))
+        var lvi0 = s.iadd(skin_first_slot, s.isub(vi0, mesh_first_vtx))
+        var lvi1 = s.iadd(skin_first_slot, s.isub(vi1, mesh_first_vtx))
+        var lvi2 = s.iadd(skin_first_slot, s.isub(vi2, mesh_first_vtx))
+        var sp0 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi0, s.uint(3)))
+        var sp1 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi1, s.uint(3)))
+        var sp2 = s.iadd(s.uint(UInt32(AAA_SKIN_PREV_POS_BASE)), s.imul(lvi2, s.uint(3)))
+        s.store(loc_x, s.fma(s.load_float(b_skinning, sp0), b0, s.fma(s.load_float(b_skinning, sp1), b1, s.fmul(s.load_float(b_skinning, sp2), b2))))
+        s.store(loc_y, s.fma(s.load_float(b_skinning, s.iadd(sp0, s.uint(1))), b0, s.fma(s.load_float(b_skinning, s.iadd(sp1, s.uint(1))), b1, s.fmul(s.load_float(b_skinning, s.iadd(sp2, s.uint(1))), b2))))
+        s.store(loc_z, s.fma(s.load_float(b_skinning, s.iadd(sp0, s.uint(2))), b0, s.fma(s.load_float(b_skinning, s.iadd(sp1, s.uint(2))), b1, s.fmul(s.load_float(b_skinning, s.iadd(sp2, s.uint(2))), b2))))
+        s.end_if()
 
     var prev_wp = emit_mat4_mul_point(s, b_instances, s.iadd(inst_base, s.uint(16)), s.load_f(loc_x), s.load_f(loc_y), s.load_f(loc_z))
     var prev_clip = emit_mat4_mul_point(s, b_globals, s.uint(16), prev_wp[0], prev_wp[1], prev_wp[2])
@@ -753,9 +782,6 @@ def emit_visbuffer_shade_preamble(
     var det_m = emit_vec3_dot(s, c0x, c0y, c0z, cof0[0], cof0[1], cof0[2])
     var det_sign = s.select_f(s.flt(det_m, s.float(0.0)), s.float(-1.0), s.float(1.0))
 
-    var n0x = s.load_float(b_verts, s.iadd(v0_off, s.uint(3))); var n0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(4))); var n0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(5)))
-    var n1x = s.load_float(b_verts, s.iadd(v1_off, s.uint(3))); var n1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(4))); var n1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(5)))
-    var n2x = s.load_float(b_verts, s.iadd(v2_off, s.uint(3))); var n2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(4))); var n2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(5)))
     var ln_x = s.fma(n0x, b0, s.fma(n1x, b1, s.fmul(n2x, b2)))
     var ln_y = s.fma(n0y, b0, s.fma(n1y, b1, s.fmul(n2y, b2)))
     var ln_z = s.fma(n0z, b0, s.fma(n1z, b1, s.fmul(n2z, b2)))
@@ -764,12 +790,25 @@ def emit_visbuffer_shade_preamble(
     var wn_cz = s.fmul(s.fma(cof0[2], ln_x, s.fma(cof1[2], ln_y, s.fmul(cof2[2], ln_z))), det_sign)
     var wn_geom = emit_vec3_normalize(s, wn_cx, wn_cy, wn_cz)
 
-    var t0x = s.load_float(b_verts, s.iadd(v0_off, s.uint(6))); var t0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(7))); var t0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(8)))
-    var t1x = s.load_float(b_verts, s.iadd(v1_off, s.uint(6))); var t1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(7))); var t1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(8)))
-    var t2x = s.load_float(b_verts, s.iadd(v2_off, s.uint(6))); var t2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(7))); var t2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(8)))
-    var lt_x = s.fma(t0x, b0, s.fma(t1x, b1, s.fmul(t2x, b2)))
-    var lt_y = s.fma(t0y, b0, s.fma(t1y, b1, s.fmul(t2y, b2)))
-    var lt_z = s.fma(t0z, b0, s.fma(t1z, b1, s.fmul(t2z, b2)))
+    var lt_x: UInt32; var lt_y: UInt32; var lt_z: UInt32
+    var meta0: UInt32; var meta1: UInt32; var meta2: UInt32
+    if packed_meshlets:
+        lt_x = s.fsub(l1x, l0x)
+        lt_y = s.fsub(l1y, l0y)
+        lt_z = s.fsub(l1z, l0z)
+        meta0 = s.uint(0xFC)  # ao = 63/63 = 1.0, tangent sign = +1
+        meta1 = s.uint(0xFC)
+        meta2 = s.uint(0xFC)
+    else:
+        var t0x = s.load_float(b_verts, s.iadd(v0_off, s.uint(6))); var t0y = s.load_float(b_verts, s.iadd(v0_off, s.uint(7))); var t0z = s.load_float(b_verts, s.iadd(v0_off, s.uint(8)))
+        var t1x = s.load_float(b_verts, s.iadd(v1_off, s.uint(6))); var t1y = s.load_float(b_verts, s.iadd(v1_off, s.uint(7))); var t1z = s.load_float(b_verts, s.iadd(v1_off, s.uint(8)))
+        var t2x = s.load_float(b_verts, s.iadd(v2_off, s.uint(6))); var t2y = s.load_float(b_verts, s.iadd(v2_off, s.uint(7))); var t2z = s.load_float(b_verts, s.iadd(v2_off, s.uint(8)))
+        lt_x = s.fma(t0x, b0, s.fma(t1x, b1, s.fmul(t2x, b2)))
+        lt_y = s.fma(t0y, b0, s.fma(t1y, b1, s.fmul(t2y, b2)))
+        lt_z = s.fma(t0z, b0, s.fma(t1z, b1, s.fmul(t2z, b2)))
+        meta0 = s.load_word(b_verts, s.iadd(v0_off, s.uint(11)))
+        meta1 = s.load_word(b_verts, s.iadd(v1_off, s.uint(11)))
+        meta2 = s.load_word(b_verts, s.iadd(v2_off, s.uint(11)))
     var wt_rx = s.fma(c0x, lt_x, s.fma(c1x, lt_y, s.fmul(c2x, lt_z)))
     var wt_ry = s.fma(c0y, lt_x, s.fma(c1y, lt_y, s.fmul(c2y, lt_z)))
     var wt_rz = s.fma(c0z, lt_x, s.fma(c1z, lt_y, s.fmul(c2z, lt_z)))
@@ -789,16 +828,10 @@ def emit_visbuffer_shade_preamble(
         s.select_f(gs_ok, gs_ty, fb_t[1]),
         s.select_f(gs_ok, gs_tz, fb_t[2]),
     )
-    var meta0 = s.load_word(b_verts, s.iadd(v0_off, s.uint(11)))
-    var meta1 = s.load_word(b_verts, s.iadd(v1_off, s.uint(11)))
-    var meta2 = s.load_word(b_verts, s.iadd(v2_off, s.uint(11)))
     var t_sign = s.fmul(s.select_f(s.ieq(s.bit_and(meta0, s.uint(1)), s.uint(0)), s.float(1.0), s.float(-1.0)), det_sign)
     var wb_raw = emit_vec3_cross(s, wn_geom[0], wn_geom[1], wn_geom[2], wt_u[0], wt_u[1], wt_u[2])
     var wb_u = (s.fmul(wb_raw[0], t_sign), s.fmul(wb_raw[1], t_sign), s.fmul(wb_raw[2], t_sign))
 
-    var u0 = s.load_float(b_verts, s.iadd(v0_off, s.uint(9))); var v0_t = s.load_float(b_verts, s.iadd(v0_off, s.uint(10)))
-    var u1 = s.load_float(b_verts, s.iadd(v1_off, s.uint(9))); var v1_t = s.load_float(b_verts, s.iadd(v1_off, s.uint(10)))
-    var u2 = s.load_float(b_verts, s.iadd(v2_off, s.uint(9))); var v2_t = s.load_float(b_verts, s.iadd(v2_off, s.uint(10)))
     var uv_u = s.fma(u0, b0, s.fma(u1, b1, s.fmul(u2, b2)))
     var uv_v = s.fma(v0_t, b0, s.fma(v1_t, b1, s.fmul(v2_t, b2)))
 

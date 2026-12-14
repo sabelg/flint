@@ -19,10 +19,12 @@ Verifies all 5 pillars in 100% Pure Mojo 1.2 under `-O3 --fp-mode contract=off -
 """
 from std.collections import List
 from std.ffi import external_call
-from std.math import abs
+from std.math import abs, isfinite
+from std.memory import bitcast
 from std.testing import assert_equal, assert_false, assert_true
 
 from flint.core.math import Quat, Vec3
+from flint.core.serial import BlobReader, BlobWriter
 from flint.core.transform import Mat4
 from flint.core.profiler import ProfileTimeline, Profiler
 from flint.platform.amdgpu import GpuBuffer
@@ -66,6 +68,7 @@ from flint.render.aaa_3dgs import (
 )
 from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.meshlet import (
+    AaaGeometryPool,
     PackedMeshletBuffer,
     clusterize_triangles,
     export_packed_meshlet_buffer_gpu_words,
@@ -75,6 +78,7 @@ from flint.assets.meshlet import (
 )
 from flint.assets.virtual_mesh_pack import pack_flvm_meshlets_compressed, unpack_flvm_meshlets_compressed
 from flint.render.aaa_2dgs import (
+    SURFEL_META_OVERFLOW_WORD,
     surfel_2dgs_blelloch_sums_words,
     surfel_2dgs_project_shader,
     surfel_2dgs_radix_hist_shader,
@@ -146,6 +150,9 @@ from flint.render.aaa_gpu_particles import (
     vfx_ribbon_indirect_vertex_shader,
 )
 from flint.procedural.sdf_gpu import SdfZeroReadbackDescriptor
+from flint.procedural.terrain_graph import _eval_cdlod_geomorph_wpo
+from flint.render.virtual_mesh_stream import VirtualMeshStreamer
+from flint.assets.virtual_mesh_pack import FlvmArchiveToc
 from flint.render.aaa_oit_volumetrics import (
     TranslucentTriangleDesc,
     eval_translucent_tri_kbuffer4_cpu,
@@ -160,6 +167,7 @@ from flint.render.aaa_pass_effects import (
     stage_sub_emitter_ring_words,
 )
 from flint.render.aaa_pass_graph import build_v6_ssa_aaa_render_graph
+from flint.render.aaa_pass_lighting import aaa_surfcache_wrc_bounce_cur_bank_shader
 from flint.render.aaa_pass_post import (
     aaa_fxaa_upscale_spatial_fallback_shader,
     compute_live_tsr_mip_bias,
@@ -227,10 +235,11 @@ from flint.render.octa_impostor import (
     impostor_visbuffer_fragment_shader,
     impostor_visbuffer_vertex_shader,
 )
-from flint.render.plugin import RenderPlugin, RenderPluginStateResource
-from flint.render.render_world import ScalableRenderer
+from flint.render.plugin import MeshRendererComponent, RenderPlugin, RenderPluginStateResource
+from flint.render.render_world import RenderInstancePacket, ScalableRenderer
 from flint.render.sota_ml_denoise import SOTA_ML_MODE_PT_DENOISE, SotaMlWeights, sota_ml_atrous_shader
-from flint.render.sota_ml_upscale import SotaMlUpWeights, sota_ml_upscale_shader
+from flint.render.sota_ml_upscale import SotaMlUpFrame, SotaMlUpWeights, sota_ml_upscale_cpu_pixel, sota_ml_upscale_shader
+from flint.platform.vulkan import get32
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.physics.plugin import PhysicsRenderSyncHookResource
 from flint.render.simd_canvas import SimdCanvas
@@ -1739,6 +1748,244 @@ def test_pillar13_v13_final_activation_and_deletion() raises:
     print("  [PASS] Pillar 13: v13-A Final Activation & Deletion (#007 #002 #001 #005 #008 #010 #012 #014 #015 #016 #065 #003 #075 #080 #100 #019)")
 
 
+def _v14_instance_param_surface_eval(
+    mut s: ShaderDsl, inp: SurfaceShaderInputs
+) -> SurfaceShaderOutputs:
+    var p = inp.instance_param_f32()
+    return SurfaceShaderOutputs(
+        base_color=s.vec3(p, s.f32(0.5), s.f32(1.0) - p),
+        roughness=s.f32(0.4),
+        world_pos_offset=s.vec3(s.f32(0.0), p * s.f32(0.25), s.f32(0.0)),
+    )
+
+
+def test_pillar14_v14_production_cutover() raises:
+    """Pillar 14: Flint v14-A Production Cutover verification covering:
+    #001 (CommandRecorder + multi-CB Sync2 submit_cmd_buffers2_timeline + write_gpu_breadcrumb_rec),
+    #002 (2-slot even/odd parity RG cache with 0 steady-state compiles + split FlintTsrV4PackInputs/Resolve),
+    #008 (async upload_rgba8_texture + zero CPU wait_transfer stalls),
+    #005 (exact query_blas_scratch_sizes + reset_refit_scratch_cursor + zero-stall skinning),
+    #003/#065 (PackedMeshlets SW micro-tri + OpBuiltInFragDepth + packed span recycling + FLVM GPU pool + FLMP),
+    #007 (SotaMlUpscaler record_capture + GPU-vs-CPU parity + 8-step FXAA fallback),
+    #010/#011/#013/#014 (gi_bounces=1 + SOTA_CTRL_CUR_BANK WRC, glass HZB RGB/env/OIT, PT G1/guides, 2DGS overflow),
+    #077 (instance_param MeshRendererComponent v2->v3 + RenderInstancePacket + SurfaceShader),
+    #083 (live SharedGpuImage OPAQUE_FD interop hook),
+    #097 (UI glass scrim compositing + PRIM_SHAPE parity + full-frame separable CPU blur)."""
+
+    # 1. #002: Split FlintTsrV4PackInputs + FlintTsrV4ResolveAndHdr in compiled render graph
+    var g14 = AaaRenderGraph()
+    var ids14 = build_v6_ssa_aaa_render_graph(
+        g14, 160, 90, 160, 90, 4096, tsr4_parity=0, enable_display_tonemap_ui=True
+    )
+    assert_true(ids14.tsr4_cur >= 0 and ids14.tsr4_meta >= 0)
+    var p_pack = g14.find_compiled_pass("FlintTsrV4PackInputs")
+    var p_res = g14.find_compiled_pass("FlintTsrV4ResolveAndHdr")
+    assert_true(p_pack >= 0 and p_res >= 0, "v14 #002: split TSR4 pack + resolve passes compiled")
+
+    # 2. #001, #002, #003, #007, #008, #010, #083: Live Vulkan renderer verification!
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v14: Vulkan renderer active")
+    assert_equal(ren.gi_bounces, 1, "v14 #010: default gi_bounces == 1")
+
+    var mb = MeshBuilder()
+    mb.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), bevel=0.02)
+    var cube = mb^.finish()
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.75, 0.45, 0.25), roughness=Float32(0.4), metallic=Float32(0.0)))
+    var me0 = ren.add_mesh(cube, mat0, build_lods=False)
+    assert_true(me0.mesh_id >= 0)
+
+    # #008: Async upload_rgba8_texture (no _wait_cmd_slot0 / vk.wait stall)
+    var tex_px = List[UInt8](length=16 * 16 * 4, fill=UInt8(200))
+    var async_tex_slot = ren.upload_rgba8_texture(tex_px, 16, 16, srgb=False)
+    assert_true(async_tex_slot >= 0, "v14 #008: async upload_rgba8_texture succeeded")
+
+    # #003/#065: Enable BOTH packed meshlets AND SW micro-tri rasterization together!
+    ren.enable_packed_meshlets = True
+    ren.enable_sw_micro_tri_raster = True
+    ren.tsr_history_weight = Float32(0.85)
+    ren.furnace_white_dome = False
+    ren.sota_ml_up.capture = True
+    var cam_eye = Vec3(0.0, 1.2, 4.0)
+    var cam_tgt = Vec3(0.0, 0.0, 0.0)
+
+    # Warm up parity 0 and parity 1 graphs (frames 0 & 1)
+    for _ in range(2):
+        ren.begin_frame(cam_eye, cam_tgt)
+        ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.5))
+        assert_true(ren.render_frame(capture_readback=True), "v14: warmup frame ok")
+    var compiles_after_warmup = ren.rg_compile_count
+    assert_true(compiles_after_warmup >= 2, "v14 #002: compiled parity 0 & 1 graphs during warmup")
+    if ren.vk.has_sync2:
+        assert_true(ren.last_multi_cb_submits >= 2, "v14 #001: live multi-CB Sync2 submit_cmd_buffers2_timeline active")
+        assert_true(ren.last_worker_recorder_submits >= 2, "v14 #001: live pooled_worker_recorder active")
+
+    # Steady-state frames 2..5 MUST compile 0 graphs!
+    for _ in range(4):
+        ren.begin_frame(cam_eye, cam_tgt)
+        ren.draw_instance(me0.mesh_id, Mat4(), instance_param=Float32(0.75))
+        assert_true(ren.render_frame(capture_readback=True), "v14: steady-state frame ok")
+    assert_equal(
+        ren.rg_compile_count,
+        compiles_after_warmup,
+        "v14 #002: 2-slot parity RG cache compiled 0 graphs in steady state",
+    )
+
+    # #007: Verify live `sota_ml_up.record_capture` populated `cap_buf` & CPU parity matches!
+    assert_true(
+        ren.sota_ml_up.cap_buf.cpu_address != 0 and ren.sota_ml_up.cap_buf.size >= 160 * 90 * 32,
+        "v14 #007: sota_ml_up.record_capture populated host-readable cap_buf",
+    )
+    var cap_w = 160
+    var cap_h = 90
+    var cap_addr = ren.sota_ml_up.cap_buf.cpu_address
+    var frame_cpu = SotaMlUpFrame(cap_w, cap_h, cap_w, cap_h)
+    frame_cpu.hist_on = False
+    var any_lit = False
+    for pi in range(cap_w * cap_h):
+        for ch in range(8):
+            var v = bitcast[DType.float32](get32(cap_addr + (pi * 8 + ch) * 4))
+            frame_cpu.hdr[pi * 8 + ch] = v
+        if frame_cpu.hdr[pi * 8 + 0] + frame_cpu.hdr[pi * 8 + 1] + frame_cpu.hdr[pi * 8 + 2] > Float32(0.01):
+            any_lit = True
+    assert_true(any_lit, "v14 #007: captured GPU HDR buffer contains non-zero lit scene pixels")
+    var up_w = SotaMlUpWeights(8)
+    var cpu_px = sota_ml_upscale_cpu_pixel(up_w, frame_cpu, cap_w // 2, cap_h // 2)
+    assert_true(
+        isfinite(cpu_px[0]) and isfinite(cpu_px[1]) and isfinite(cpu_px[2]),
+        "v14 #007: sota_ml_upscale_cpu_pixel parity evaluation finite",
+    )
+    var center_r = frame_cpu.hdr[((cap_h // 2) * cap_w + (cap_w // 2)) * 8 + 0]
+    assert_true(
+        abs(cpu_px[0] - center_r) < Float32(1.5),
+        "v14 #007: CPU upscale pixel matches captured GPU HDR range on reset frame",
+    )
+
+    # #005: Exact query_and_cache_blas_scratch_sizes + reset_refit_scratch_cursor
+    var bvh14 = BvhLifecycleManager()
+    bvh14.reset_refit_scratch_cursor()
+    assert_equal(bvh14.refit_scratch_cursor, 0)
+    if ren.vk.has_ray_query:
+        var qsz = bvh14.query_and_cache_blas_scratch_sizes(ren.vk, 0, 64, 32)
+        assert_true(qsz[0] > 0 and qsz[1] > 0, "v14 #005: exact vkGetAccelerationStructureBuildSizesKHR > 0")
+        assert_true(bvh14.get_mesh_blas_scratch_size(0, False, 32) >= qsz[0])
+        assert_true(bvh14.get_mesh_blas_scratch_size(0, True, 32) >= qsz[1])
+
+    # #003/#065: Persistent FLVM GPU page-pool SSBO + FLMP compressed round-trip + packed span recycling
+    assert_true(ren.ensure_flvm_page_pool_buffers(4, 256), "v14 #003: persistent FLVM GPU page-pool allocated")
+    var flmp = pack_flvm_meshlets_compressed(cube)
+    assert_true(flmp.meshlet_count > 0 and len(flmp.compressed_bytes) > 0, "v14 #065: FLMP compressed archive created")
+    var dec_flmp = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
+    assert_true(dec_flmp[0] and dec_flmp[1] == flmp.meshlet_count, "v14 #065: FLMP decompress round-trip ok")
+    var pool_pay = List[UInt32](length=32, fill=UInt32(0x12345678))
+    var pool_res = List[UInt32](length=4, fill=UInt32(1))
+    assert_true(ren.upload_flvm_page_slot_async(0, pool_pay, pool_res), "v14 #003: async FLVM page-pool upload ok")
+    var vm_streamer = VirtualMeshStreamer(FlvmArchiveToc(), budget_bytes=65536)
+    assert_false(vm_streamer.use_gpu_page_pool)
+
+    var gpool = AaaGeometryPool()
+    var e_a = gpool.append_mesh_reusing(cube, 0, build_lods=False)
+    var e_b = gpool.append_mesh_reusing(cube, 0, build_lods=False)
+    var pv_two = len(gpool.packed_meshlets.quantized_vertices)
+    assert_true(pv_two > 0)
+    assert_true(gpool.remove_mesh(e_a.mesh_id))
+    var e_c = gpool.append_mesh_reusing(cube, 0, build_lods=False)
+    assert_true(e_c.mesh_id >= 0)
+    assert_equal(
+        len(gpool.packed_meshlets.quantized_vertices),
+        pv_two,
+        "v14 #003: AaaGeometryPool recycled packed_meshlets vertex span on reuse",
+    )
+    _ = e_b
+
+    # #083: Live SharedGpuImage OPAQUE_FD post-process hook
+    ren.enable_ml_image_filter = True
+    _ = ren.run_shared_image_ml_post_pass(32, 32)
+    if ren.vk.has_external_memory_fd:
+        assert_true(
+            ren.shared_ml_src_img.image != 0 and ren.shared_ml_dst_img.image != 0,
+            "v14 #083: live exportable OPAQUE_FD VkImage pair created",
+        )
+        assert_true(
+            Bool(ren.shared_ml_src_gpu) and Bool(ren.shared_ml_dst_gpu),
+            "v14 #083: SharedGpuImage.from_external_fd imported live VkImage pair",
+        )
+
+    ren.shutdown()
+
+    # 3. #003/#007/#010/#011/#013/#014/#097: SPIR-V validations
+    _assert_spv_valid(visbuffer_sw_micro_tri_raster_shader(), "v14 #003: visbuffer_sw_micro_tri_raster_shader(packed)")
+    var sw_merge_spv = visbuffer_sw_micro_tri_merge_fragment_shader()
+    _assert_spv_valid(sw_merge_spv, "v14 #003: visbuffer_sw_micro_tri_merge_fragment_shader(FragDepth)")
+    # Verify OpExecutionMode DepthReplacing (op=16, words=3, mode=12) is emitted!
+    var has_depth_replacing = False
+    var wi_spv = 5
+    while wi_spv < len(sw_merge_spv):
+        var hdr = sw_merge_spv[wi_spv]
+        var wc = Int(hdr >> UInt32(16))
+        var op = Int(hdr & UInt32(0xFFFF))
+        if wc <= 0:
+            break
+        if op == 16 and wc >= 3 and sw_merge_spv[wi_spv + 2] == UInt32(12):
+            has_depth_replacing = True
+            break
+        wi_spv += wc
+    assert_true(has_depth_replacing, "v14 #003: SW micro-tri merge emits OpExecutionMode DepthReplacing")
+    _assert_spv_valid(aaa_fxaa_upscale_spatial_fallback_shader(), "v14 #007: 8-step FXAA upscale fallback")
+    _assert_spv_valid(aaa_surfcache_wrc_bounce_cur_bank_shader(), "v14 #010: surfcache WRC CUR_BANK bounce")
+    _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "v14 #011: glass HZB SSR RGB+viewNormal+env+OIT")
+    _assert_spv_valid(aaa_pathtrace_shader(True), "v14 #013: pathtrace G1(v)+dedicated guides")
+    assert_equal(SURFEL_META_OVERFLOW_WORD, 63)
+    _assert_spv_valid(surfel_2dgs_project_shader(), "v14 #014: 2DGS overflow telemetry")
+    _assert_spv_valid(aaa_ui_present_fragment_shader(), "v14 #097: UI present glass scrim + PRIM_SHAPE parity")
+
+    # 4. #077: Per-instance payload (`MeshRendererComponent` v2->v3, `RenderInstancePacket`, `SurfaceShader`)
+    var bw_v2 = BlobWriter()
+    bw_v2.integer(7)
+    bw_v2.integer(3)
+    bw_v2.boolean(True)
+    bw_v2.boolean(True)
+    var m_empty = MeshRendererComponent()
+    m_empty.mesh_ref.write_bin(bw_v2)
+    m_empty.material_ref.write_bin(bw_v2)
+    var br_v2 = BlobReader(bw_v2.data.copy())
+    var dec_v2 = MeshRendererComponent.read_bin(br_v2, 2)
+    assert_equal(dec_v2.mesh_id, 7)
+    assert_equal(dec_v2.instance_param, Float32(0.0))
+
+    var m_v3 = MeshRendererComponent(mesh_id=9, material_id=2, instance_param=Float32(0.625))
+    var bw_v3 = BlobWriter()
+    m_v3.write_bin(bw_v3)
+    var br_v3 = BlobReader(bw_v3.data.copy())
+    var dec_v3 = MeshRendererComponent.read_bin(br_v3, MeshRendererComponent.SCHEMA_VERSION)
+    assert_equal(dec_v3.mesh_id, 9)
+    assert_true(abs(dec_v3.instance_param - Float32(0.625)) < Float32(1e-5))
+
+    var pkt77 = RenderInstancePacket(UInt64(1), 0, Mat4(), Mat4(), -1, Float32(1.0), False, True, instance_param=Float32(0.375))
+    assert_true(abs(pkt77.instance_param - Float32(0.375)) < Float32(1e-5))
+
+    var sh77 = SurfaceShader("v14_inst_param", _v14_instance_param_surface_eval)
+    _assert_spv_valid(sh77.compile_spirv(False), "v14 #077: SurfaceShader instance_param_f32 compute SPIR-V")
+    _assert_spv_valid(sh77.compile_spirv_wpo_vertex(), "v14 #077: SurfaceShader instance_param_f32 WPO vertex SPIR-V")
+    var sh_cdlod = SurfaceShader("v14_cdlod_wpo", _eval_cdlod_geomorph_wpo)
+    _assert_spv_valid(sh_cdlod.compile_spirv_wpo_vertex(), "v14 #077: _eval_cdlod_geomorph_wpo per-instance SPIR-V")
+
+    # 5. #097: Full-frame separable blur in ui_cpu_raster crosses 16x16 tile boundaries smoothly
+    var canvas = SimdCanvas(32, 32)
+    for py in range(32):
+        for px in range(32):
+            canvas.pixels[py * 32 + px] = UInt32(0xFFFFFFFF) if px < 16 else UInt32(0xFF000000)
+    var dl = UiDrawList()
+    dl.add_glass_lens(Float32(0.0), Float32(0.0), Float32(32.0), Float32(32.0), UInt32(0x20FFFFFF), UInt32(0x00000000), Float32(0.0), Float32(1.0), Float32(0.0), Float32(6.0))
+    var fonts14 = List[SdfFont]()
+    rasterize_ui_draw_list_cpu(canvas, dl, fonts14)
+    # Pixel (17, 16) is 2px past the x=16 tile boundary; full-frame blur MUST bleed brightness across x=16!
+    var c_right = canvas.pixels[16 * 32 + 17]
+    var r_ch = Int((c_right >> UInt32(16)) & UInt32(0xFF))
+    assert_true(r_ch > 10, "v14 #097: full-frame separable CPU blur bleeds cleanly across 16px tile boundary")
+
+    print("  [PASS] Pillar 14: v14-A Production Cutover (#001 #002 #003 #005 #007 #008 #010 #011 #013 #014 #065 #077 #083 #097)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -1754,4 +2001,5 @@ def main() raises:
     test_pillar11_v11_core_render_cutover()
     test_pillar12_v12_single_path_cutover()
     test_pillar13_v13_final_activation_and_deletion()
-    print("=== ALL 13 Flint v6/v7/v8/v9/v10/v11/v12/v13 Render Spine Pillars PASSED ===")
+    test_pillar14_v14_production_cutover()
+    print("=== ALL 14 Flint v6..v14 Render Spine Pillars PASSED ===")

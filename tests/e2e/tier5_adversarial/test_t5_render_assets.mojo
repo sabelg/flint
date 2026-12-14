@@ -59,7 +59,7 @@ from flint.render.aaa_gi_svgf import (
 from flint.render.aaa_post_tsr import (
     AAA_DISPLAY_LINEAR_SRGB,
     aaa_display_tonemap_shader,
-    aaa_tsr_v3_resolve_shader,
+    aaa_tsr_v4_image_resolve_shader,
 )
 from flint.render.aaa_render_graph import (
     AaaRenderGraph,
@@ -403,7 +403,7 @@ def test_t5_ui_overlay_shader_and_glyph_render(mut ctx: TestContext) raises:
         "aaa_deferred_shade_class_shader validates",
     )
     ctx.assert_true(validate_spirv_module(aaa_shade_sky_shader()).valid, "aaa_shade_sky_shader validates")
-    ctx.assert_true(validate_spirv_module(aaa_tsr_v3_resolve_shader()).valid, "aaa_tsr_v3_resolve_shader validates")
+    ctx.assert_true(validate_spirv_module(aaa_tsr_v4_image_resolve_shader()).valid, "aaa_tsr_v4_image_resolve_shader validates")
     ctx.assert_true(validate_spirv_module(aaa_display_tonemap_shader()).valid, "aaa_display_tonemap_shader validates")
     ctx.assert_true(validate_spirv_module(froxel_inject_and_reproject_shader()).valid, "froxel_inject_and_reproject_shader validates")
     ctx.assert_true(validate_spirv_module(froxel_raymarch_integrate_shader()).valid, "froxel_raymarch_integrate_shader validates")

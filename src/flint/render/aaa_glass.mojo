@@ -26,6 +26,7 @@ from std.math import exp, isfinite, log, max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.render.gpu_tile_sort import KBUF_LAYER_GLASS, KBUF_LAYER_WATER, KBuffer4Pixel, KBufferNode
+from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
 from flint.render.aaa_bsdf import AaaMaterial
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
 from flint.render.aaa_visbuffer import (
@@ -44,6 +45,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
     BIND_AAA_MESHLETS,
+    BIND_AAA_OIT_NODES,
     BIND_AAA_POST_SCRATCH,
     BIND_AAA_SURFCACHE,
     BIND_AAA_TLAS,
@@ -587,9 +589,11 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var b_instances = s.buffer(BIND_AAA_INSTANCES)
     var b_globals = s.buffer(BIND_AAA_GLOBALS)
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
+    var b_oit = s.buffer(BIND_AAA_OIT_NODES)
     var b_mask = s.buffer(BIND_AAA_POST_SCRATCH)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var hiz_tex = s.sampled_image_2d(BIND_AAA_DEPTH_TEX)
+    var env_cube = s.sampled_image_2d(BIND_AAA_ENV_CUBE, is_cube=True)
 
     var px = s.invocation_axis(0)
     var py = s.invocation_axis(1)
@@ -604,7 +608,9 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var pix = s.iadd(s.imul(py, w), px)
     var ior_v = s.fvar(s.float(0.0))
     var opacity_v = s.fvar(s.float(0.0))
-    var tint_v = s.fvar(s.float(0.9))
+    var tint_r_v = s.fvar(s.float(0.9))
+    var tint_g_v = s.fvar(s.float(0.9))
+    var tint_b_v = s.fvar(s.float(0.9))
     var thick_v = s.fvar(s.float(0.25))
     s.begin_if(s.ieq(mask_off, s.uint(0xFFFFFFFF)))
     # Live VisBuffer glass pixel identification via `BIND_AAA_VIS_TEX` + `b_globals` glass table
@@ -630,10 +636,9 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var e_off = s.iadd(s.uint(UInt32(AAA_GLOBALS_GLASS_TABLE_WORD)), s.imul(gi, s.uint(UInt32(AAA_GLASS_ENTRY_WORDS))))
     s.begin_if(s.ieq(s.load_word(b_globals, e_off), mat_id))
     s.store(ior_v, s.nmax(s.float(1.01), s.load_float(b_globals, s.iadd(e_off, s.uint(1)))))
-    var g_tr = s.load_float(b_globals, s.iadd(e_off, s.uint(2)))
-    var g_tg = s.load_float(b_globals, s.iadd(e_off, s.uint(3)))
-    var g_tb = s.load_float(b_globals, s.iadd(e_off, s.uint(4)))
-    s.store(tint_v, s.nclamp(s.fmul(s.fadd(g_tr, s.fadd(g_tg, g_tb)), s.float(0.333333)), s.float(0.05), s.float(1.0)))
+    s.store(tint_r_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(2))), s.float(0.05), s.float(1.0)))
+    s.store(tint_g_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(3))), s.float(0.05), s.float(1.0)))
+    s.store(tint_b_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(4))), s.float(0.05), s.float(1.0)))
     s.store(opacity_v, s.nclamp(s.load_float(b_globals, s.iadd(e_off, s.uint(5))), s.float(0.0), s.float(1.0)))
     s.store(thick_v, s.nmax(s.float(0.05), s.load_float(b_globals, s.iadd(e_off, s.uint(6)))))
     s.end_if()
@@ -645,23 +650,42 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var mb = s.iadd(mask_off, s.imul(pix, s.uint(4)))
     s.store(ior_v, s.load_float(b_mask, mb))
     s.store(opacity_v, s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(1))), s.float(0.0), s.float(1.0)))
-    s.store(tint_v, s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(2))), s.float(0.05), s.float(1.0)))
+    var m_tint = s.nclamp(s.load_float(b_mask, s.iadd(mb, s.uint(2))), s.float(0.05), s.float(1.0))
+    s.store(tint_r_v, m_tint)
+    s.store(tint_g_v, m_tint)
+    s.store(tint_b_v, m_tint)
     s.store(thick_v, s.nmax(s.float(0.05), s.load_float(b_mask, s.iadd(mb, s.uint(3)))))
     s.end_if()
 
     var ior = s.load_f(ior_v)
     s.return_if(s.flt(ior, s.float(1.01)))
     var opacity = s.load_f(opacity_v)
-    var tint_s = s.load_f(tint_v)
+    var tint_r = s.load_f(tint_r_v)
+    var tint_g = s.load_f(tint_g_v)
+    var tint_b = s.load_f(tint_b_v)
     var thick = s.load_f(thick_v)
     var hb = s.imul(pix, s.uint(8))
     var z_glass = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
     var oct_x = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
     var oct_y = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
     var n_dec = emit_oct_decode_normal_spv(s, oct_x, oct_y)
-    var nx = n_dec[0]
-    var ny = n_dec[1]
-    var nz = s.nmax(s.float(0.05), s.fabs(n_dec[2]))
+    var wn_x = n_dec[0]
+    var wn_y = n_dec[1]
+    var wn_z = n_dec[2]
+
+    # Transform world-space normal into camera view space for accurate screen-space refraction & SSR
+    var fwd_x0 = s.load_float(b_globals, s.uint(36))
+    var fwd_y0 = s.load_float(b_globals, s.uint(37))
+    var fwd_z0 = s.load_float(b_globals, s.uint(38))
+    var rgt_x0 = s.load_float(b_globals, s.uint(40))
+    var rgt_y0 = s.load_float(b_globals, s.uint(41))
+    var rgt_z0 = s.load_float(b_globals, s.uint(42))
+    var up_x0 = s.load_float(b_globals, s.uint(44))
+    var up_y0 = s.load_float(b_globals, s.uint(45))
+    var up_z0 = s.load_float(b_globals, s.uint(46))
+    var nx = emit_vec3_dot(s, wn_x, wn_y, wn_z, rgt_x0, rgt_y0, rgt_z0)
+    var ny = s.fneg(emit_vec3_dot(s, wn_x, wn_y, wn_z, up_x0, up_y0, up_z0))
+    var nz = s.nmax(s.float(0.05), s.fabs(emit_vec3_dot(s, wn_x, wn_y, wn_z, fwd_x0, fwd_y0, fwd_z0)))
 
     var fw = s.float_from_uint(w)
     var fh = s.float_from_uint(h)
@@ -745,16 +769,22 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     s.end_if()
     _ = s.load_f(z_sample)
 
-    # Schlick Fresnel + Beer-Lambert path transmittance through glass thickness
+    # Schlick Fresnel + RGB Beer-Lambert path transmittance through glass thickness
     var f0_r = s.fdiv(s.fsub(ior, s.float(1.0)), s.fadd(ior, s.float(1.0)))
     var f0 = s.fmul(f0_r, f0_r)
     var om = s.fsub(s.float(1.0), nz)
     var om2 = s.fmul(om, om)
     var fres = s.fma(s.fsub(s.float(1.0), f0), s.fmul(s.fmul(om2, om2), om), f0)
-    var absorb = s.exp2(s.fmul(s.fneg(thick), s.fmul(s.fsub(s.float(1.0), tint_s), s.float(1.442695))))
-    var tr = s.fmul(s.fmul(s.fsub(s.float(1.0), opacity), s.fsub(s.float(1.0), fres)), absorb)
+    var neg_th = s.fneg(thick)
+    var absorb_r = s.exp2(s.fmul(neg_th, s.fmul(s.fsub(s.float(1.0), tint_r), s.float(1.442695))))
+    var absorb_g = s.exp2(s.fmul(neg_th, s.fmul(s.fsub(s.float(1.0), tint_g), s.float(1.442695))))
+    var absorb_b = s.exp2(s.fmul(neg_th, s.fmul(s.fsub(s.float(1.0), tint_b), s.float(1.442695))))
+    var tr_base = s.fmul(s.fsub(s.float(1.0), opacity), s.fsub(s.float(1.0), fres))
+    var tr_r = s.fmul(tr_base, absorb_r)
+    var tr_g = s.fmul(tr_base, absorb_g)
+    var tr_b = s.fmul(tr_base, absorb_b)
 
-    # 6-step HZB screen-space reflection (SSR) along mirror-reflected screen tangent
+    # 6-step HZB screen-space reflection (SSR) along mirror-reflected view-space tangent
     var ssr_du = s.fmul(s.fneg(nx), s.fmul(px_scale, s.fmul(inv_w, s.float(0.35))))
     var ssr_dv = s.fmul(s.fneg(ny), s.fmul(px_scale, s.fmul(inv_h, s.float(0.35))))
     var ssr_u = s.fvar(u0)
@@ -779,21 +809,44 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     var ssr_r = s.fvar(s.float(0.0))
     var ssr_g = s.fvar(s.float(0.0))
     var ssr_b = s.fvar(s.float(0.0))
+    var ssr_cov = s.fvar(s.float(0.0))
     s.begin_if(s.logical_and(use_scene_copy, s.ine(s.load_u(ssr_hit), s.uint(0))))
     var rx_p = s.umin(s.isub(w, s.uint(1)), s.uint_from_float(s.fmul(s.load_f(ssr_u), fw)))
     var ry_p = s.umin(s.isub(h, s.uint(1)), s.uint_from_float(s.fmul(s.load_f(ssr_v), fh)))
     var r_off = s.iadd(scene_copy_off, s.imul(s.iadd(s.imul(ry_p, w), rx_p), s.uint(8)))
     var edge_u = s.nmin(s.load_f(ssr_u), s.fsub(s.float(1.0), s.load_f(ssr_u)))
     var edge_v = s.nmin(s.load_f(ssr_v), s.fsub(s.float(1.0), s.load_f(ssr_v)))
-    var ssr_fade = s.fmul(fres, s.nclamp(s.fmul(s.nmin(edge_u, edge_v), s.float(10.0)), s.float(0.0), s.float(1.0)))
+    var edge_fade = s.nclamp(s.fmul(s.nmin(edge_u, edge_v), s.float(10.0)), s.float(0.0), s.float(1.0))
+    var ssr_fade = s.fmul(fres, edge_fade)
+    s.store(ssr_cov, edge_fade)
     s.store(ssr_r, s.fmul(s.load_float(b_mask, r_off), ssr_fade))
     s.store(ssr_g, s.fmul(s.load_float(b_mask, s.iadd(r_off, s.uint(1))), ssr_fade))
     s.store(ssr_b, s.fmul(s.load_float(b_mask, s.iadd(r_off, s.uint(2))), ssr_fade))
     s.end_if()
 
-    s.store_float(b_hdr, hb, s.fadd(s.fma(s.load_f(bg_r), tr, s.load_f(cur_r)), s.load_f(ssr_r)))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fadd(s.fma(s.load_f(bg_g), tr, s.load_f(cur_g)), s.load_f(ssr_g)))
-    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fadd(s.fma(s.load_f(bg_b), tr, s.load_f(cur_b)), s.load_f(ssr_b)))
+    # Env-cube reflection miss fallback when SSR misses or fades near screen borders
+    var env_miss_w = s.fmul(fres, s.fsub(s.float(1.0), s.load_f(ssr_cov)))
+    var refl_ndc_x = s.fsub(s.fmul(u0, s.float(2.0)), s.float(1.0))
+    var refl_ndc_y = s.fsub(s.float(1.0), s.fmul(v0, s.float(2.0)))
+    var refl_cam = emit_camera_ray(s, b_globals, refl_ndc_x, refl_ndc_y)
+    var rcd = refl_cam.direction
+    var two_dn = s.fmul(s.float(2.0), emit_vec3_dot(s, rcd[0], rcd[1], rcd[2], wn_x, wn_y, wn_z))
+    var rvec_x = s.fsub(rcd[0], s.fmul(two_dn, wn_x))
+    var rvec_y = s.fsub(rcd[1], s.fmul(two_dn, wn_y))
+    var rvec_z = s.fsub(rcd[2], s.fmul(two_dn, wn_z))
+    var env_s = s.sample_cube_lod(env_cube, s.vec3(rvec_x, rvec_y, rvec_z), s.float(1.0))
+    var fin_ssr_r = s.fma(s.extract_f(env_s, 0), env_miss_w, s.load_f(ssr_r))
+    var fin_ssr_g = s.fma(s.extract_f(env_s, 1), env_miss_w, s.load_f(ssr_g))
+    var fin_ssr_b = s.fma(s.extract_f(env_s, 2), env_miss_w, s.load_f(ssr_b))
+
+    s.store_float(b_hdr, hb, s.fadd(s.fma(s.load_f(bg_r), tr_r, s.load_f(cur_r)), fin_ssr_r))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fadd(s.fma(s.load_f(bg_g), tr_g, s.load_f(cur_g)), fin_ssr_g))
+    s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fadd(s.fma(s.load_f(bg_b), tr_b, s.load_f(cur_b)), fin_ssr_b))
+
+    # Write TSR reactive weight to `b_oit` reactive mask so temporal upscaler avoids refraction ghosting
+    var react_slot = s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix)
+    var react_w = s.nclamp(s.fma(s.fsub(s.float(1.0), opacity), s.float(0.45), s.fmul(fres, s.float(0.35))), s.float(0.15), s.float(0.75))
+    s.store_float(b_oit, react_slot, react_w)
 
     # Reconstruct world position from `z_glass` and write static-world TSR motion vectors into `b_hdr[hb+4..5]`
     s.begin_if(s.logical_and(s.fgt(z_glass, s.float(1e-4)), s.flt(z_glass, s.float(50000.0))))

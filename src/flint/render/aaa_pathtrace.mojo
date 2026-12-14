@@ -47,7 +47,7 @@ from flint.render.aaa_visbuffer import (
     emit_vec3_dot,
     emit_vec3_normalize,
 )
-from flint.render.aaa_bsdf import emit_bsdf_eval_spv, emit_bsdf_pdf_spv, emit_bsdf_sample_spv
+from flint.render.aaa_bsdf import emit_bsdf_eval_ggx_smith_spv, emit_bsdf_eval_spv, emit_bsdf_pdf_spv, emit_bsdf_sample_spv
 from flint.render.aaa_clustered_lights import (
     AAA_CLUSTER_LIGHTS_BASE,
     AAA_CLUSTER_LIGHT_WORDS,
@@ -379,8 +379,18 @@ def _pt_eval_bsdf_pdf(
     cc_weight: UInt32,
     cc_rough: UInt32,
 ) -> UInt32:
-    """Delegates to unified `aaa_bsdf.emit_bsdf_pdf_spv`."""
-    return emit_bsdf_pdf_spv(s, ndotl, ndotv, ndoth, rough, p_spec, cc_weight, cc_rough)
+    """Exact VNDF mixture PDF matching Dupuy-Benyoub sampling for specular AND clearcoat (`D * G1(v) / (4 * NdotV)`)."""
+    var alpha = s.nmax(s.float(0.004), s.fmul(rough, rough))
+    var ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, alpha)
+    var denom = s.nmax(s.float(1e-4), s.fmul(s.float(4.0), ndotv))
+    var pdf_spec = s.fdiv(s.fmul(ggx[0], ggx[2]), denom)
+    var pdf_diff = s.fmul(s.nmax(s.float(0.0), ndotl), s.float(0.318309886))
+    var base_pdf = s.fma(p_spec, pdf_spec, s.fmul(s.fsub(s.float(1.0), p_spec), pdf_diff))
+    var cc_a = s.nmax(s.float(0.004), s.fmul(cc_rough, cc_rough))
+    var cc_ggx = emit_bsdf_eval_ggx_smith_spv(s, ndotv, s.nmax(s.float(1e-4), ndotl), ndoth, cc_a)
+    var pdf_cc = s.fdiv(s.fmul(cc_ggx[0], cc_ggx[2]), denom)  # Exact VNDF clearcoat G1(v) PDF!
+    var w_cc = s.fmul(s.nclamp(cc_weight, s.float(0.0), s.float(1.0)), s.float(0.25))
+    return s.nmax(s.float(1e-6), s.fma(w_cc, pdf_cc, s.fmul(s.fsub(s.float(1.0), w_cc), base_pdf)))
 
 
 def _pt_build_ortho_basis(
@@ -439,6 +449,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var hist_out_off = s.push_word(5)
     var reset_accum = s.ine(s.push_word(6), s.uint(0))
     var pt_flags = s.push_word(7)
+    var guide_off = s.push_word(8)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
     # Adaptive Welford SEM early-out gate: skip ray loops when `sample_var / fin_cnt < tol^2` (for `n >= 8`)
@@ -479,16 +490,38 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     var c_res_r = s.fmul(c_sum_r, c_inv)
     var c_res_g = s.fmul(c_sum_g, c_inv)
     var c_res_b = s.fmul(c_sum_b, c_inv)
+    # Read persistent crisp + albedo guides from dedicated `b_hist[guide_off + pix * 6]` (never clobbered by Bloom/post-FX!)
+    var c_crisp_r_v = s.fvar(s.float(0.0)); var c_crisp_g_v = s.fvar(s.float(0.0)); var c_crisp_b_v = s.fvar(s.float(0.0))
+    var c_alb_r_v = s.fvar(s.float(1.0)); var c_alb_g_v = s.fvar(s.float(1.0)); var c_alb_b_v = s.fvar(s.float(1.0))
     var c_post_b = s.iadd(s.uint(1024), s.imul(pix, s.uint(8)))
-    var c_crisp_r = s.load_float(b_post, c_post_b)
-    var c_crisp_g = s.load_float(b_post, s.iadd(c_post_b, s.uint(1)))
-    var c_crisp_b = s.load_float(b_post, s.iadd(c_post_b, s.uint(2)))
-    var c_alb_r = s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(3))))
-    var c_alb_g = s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(4))))
-    var c_alb_b = s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(5))))
-    var c_out_r = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_r, c_crisp_r)), c_alb_r), c_res_r)
-    var c_out_g = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_g, c_crisp_g)), c_alb_g), c_res_g)
-    var c_out_b = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_b, c_crisp_b)), c_alb_b), c_res_b)
+    s.begin_if(s.ine(guide_off, s.uint(0)))
+    var c_gb = s.iadd(guide_off, s.imul(pix, s.uint(6)))
+    s.store(c_crisp_r_v, s.load_float(b_hist, c_gb))
+    s.store(c_crisp_g_v, s.load_float(b_hist, s.iadd(c_gb, s.uint(1))))
+    s.store(c_crisp_b_v, s.load_float(b_hist, s.iadd(c_gb, s.uint(2))))
+    s.store(c_alb_r_v, s.nmax(s.float(0.03), s.load_float(b_hist, s.iadd(c_gb, s.uint(3)))))
+    s.store(c_alb_g_v, s.nmax(s.float(0.03), s.load_float(b_hist, s.iadd(c_gb, s.uint(4)))))
+    s.store(c_alb_b_v, s.nmax(s.float(0.03), s.load_float(b_hist, s.iadd(c_gb, s.uint(5)))))
+    # Re-populate `b_post[1024 + pix * 8]` for this frame's `SotaMlDenoiser` pass
+    s.store_float(b_post, c_post_b, s.load_f(c_crisp_r_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(1)), s.load_f(c_crisp_g_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(2)), s.load_f(c_crisp_b_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(3)), s.load_f(c_alb_r_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(4)), s.load_f(c_alb_g_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(5)), s.load_f(c_alb_b_v))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(6)), s.float(0.0))
+    s.store_float(b_post, s.iadd(c_post_b, s.uint(7)), s.float(0.0))
+    s.begin_else()
+    s.store(c_crisp_r_v, s.load_float(b_post, c_post_b))
+    s.store(c_crisp_g_v, s.load_float(b_post, s.iadd(c_post_b, s.uint(1))))
+    s.store(c_crisp_b_v, s.load_float(b_post, s.iadd(c_post_b, s.uint(2))))
+    s.store(c_alb_r_v, s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(3)))))
+    s.store(c_alb_g_v, s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(4)))))
+    s.store(c_alb_b_v, s.nmax(s.float(0.03), s.load_float(b_post, s.iadd(c_post_b, s.uint(5)))))
+    s.end_if()
+    var c_out_r = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_r, s.load_f(c_crisp_r_v))), s.load_f(c_alb_r_v)), c_res_r)
+    var c_out_g = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_g, s.load_f(c_crisp_g_v))), s.load_f(c_alb_g_v)), c_res_g)
+    var c_out_b = s.select_f(demod_albedo, s.fdiv(s.nmax(s.float(0.0), s.fsub(c_res_b, s.load_f(c_crisp_b_v))), s.load_f(c_alb_b_v)), c_res_b)
     var c_hdr_b = s.imul(pix, s.uint(8))
     s.store_float(b_hdr, c_hdr_b, c_out_r)
     s.store_float(b_hdr, s.iadd(c_hdr_b, s.uint(1)), c_out_g)
@@ -1323,6 +1356,7 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(hdr_base, s.uint(7)), oct_n[1])
 
     # Demodulated crisp + albedo guide record at `SOTA_ML_POST_BASE = 1024` for live `sota_ml_denoise`
+    # AND persistent copy in `b_hist[guide_off + pix * 6]` so `sem_converged` frames never read clobbered post scratch!
     var g_post_base = s.iadd(s.uint(1024), s.imul(pix, s.uint(8)))
     s.store_float(b_post, g_post_base, p_crisp_r)
     s.store_float(b_post, s.iadd(g_post_base, s.uint(1)), p_crisp_g)
@@ -1332,6 +1366,15 @@ def aaa_pathtrace_shader(enable_ray_query: Bool = True) -> List[UInt32]:
     s.store_float(b_post, s.iadd(g_post_base, s.uint(5)), p_alb_b)
     s.store_float(b_post, s.iadd(g_post_base, s.uint(6)), s.float(0.0))
     s.store_float(b_post, s.iadd(g_post_base, s.uint(7)), s.float(0.0))
+    s.begin_if(s.ine(guide_off, s.uint(0)))
+    var p_gb = s.iadd(guide_off, s.imul(pix, s.uint(6)))
+    s.store_float(b_hist, p_gb, p_crisp_r)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(1)), p_crisp_g)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(2)), p_crisp_b)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(3)), p_alb_r)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(4)), p_alb_g)
+    s.store_float(b_hist, s.iadd(p_gb, s.uint(5)), p_alb_b)
+    s.end_if()
 
     # Mirror resolved linear HDR to `BIND_AAA_HISTORY[hist_out_off + pix * 4]` for `readback_resolved_hdr()`
     var h_out = s.iadd(hist_out_off, s.imul(pix, s.uint(4)))

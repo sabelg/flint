@@ -164,7 +164,7 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     var grad_max = s.nmax(grad_neg, grad_pos)
     var l_edge_mid = s.fmul(s.fadd(lm, s.select_f(s.fge(grad_pos, grad_neg), l_pos, l_neg)), s.float(0.5))
 
-    # 2-step bilateral edge endpoint search along the edge tangent for smooth diagonal AA
+    # 8-step bilateral edge endpoint search along the edge tangent (FXAA 3.11 High Quality)
     var step_perp_u = s.select_f(is_horiz, s.float(0.0), s.fmul(iw_src, step_sign))
     var step_perp_v = s.select_f(is_horiz, s.fmul(ih_src, step_sign), s.float(0.0))
     var tang_u = s.select_f(is_horiz, iw_src, s.float(0.0))
@@ -172,18 +172,48 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     var base_u = s.fma(step_perp_u, s.float(0.5), u)
     var base_v = s.fma(step_perp_v, s.float(0.5), v)
 
-    var sp1 = s.sample_2d_lod(tex_src, s.vec2(s.fadd(base_u, tang_u), s.fadd(base_v, tang_v)), s.float(0.0))
-    var sn1 = s.sample_2d_lod(tex_src, s.vec2(s.fsub(base_u, tang_u), s.fsub(base_v, tang_v)), s.float(0.0))
-    var lp1_r = s.fma(s.extract_f(sp1, 0), s.float(0.299), s.fma(s.extract_f(sp1, 1), s.float(0.587), s.fmul(s.extract_f(sp1, 2), s.float(0.114))))
-    var ln1_r = s.fma(s.extract_f(sn1, 0), s.float(0.299), s.fma(s.extract_f(sn1, 1), s.float(0.587), s.fmul(s.extract_f(sn1, 2), s.float(0.114))))
-    var lp1 = s.fdiv(s.nmax(s.float(0.0), lp1_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lp1_r)))
-    var ln1 = s.fdiv(s.nmax(s.float(0.0), ln1_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ln1_r)))
-
     var end_th = s.fmul(grad_max, s.float(0.25))
-    var done_p1 = s.fge(s.fabs(s.fsub(lp1, l_edge_mid)), end_th)
-    var done_n1 = s.fge(s.fabs(s.fsub(ln1, l_edge_mid)), end_th)
-    var d_pos = s.select_f(done_p1, s.float(1.0), s.float(2.5))
-    var d_neg = s.select_f(done_n1, s.float(1.0), s.float(2.5))
+    var d_pos_v = s.fvar(s.float(8.5))
+    var d_neg_v = s.fvar(s.float(8.5))
+    var done_p_v = s.uvar(s.uint(0))
+    var done_n_v = s.uvar(s.uint(0))
+    var step_idx_v = s.uvar(s.uint(1))
+    s.begin_loop()
+    var step_i = s.load_u(step_idx_v)
+    s.break_if(s.uge(step_i, s.uint(9)))
+    var both_done = s.logical_and(
+        s.ine(s.load_u(done_p_v), s.uint(0)),
+        s.ine(s.load_u(done_n_v), s.uint(0)),
+    )
+    s.break_if(both_done)
+    var step_f = s.float_from_uint(step_i)
+    s.begin_if(s.ieq(s.load_u(done_p_v), s.uint(0)))
+    var sp = s.sample_2d_lod(
+        tex_src, s.vec2(s.fma(tang_u, step_f, base_u), s.fma(tang_v, step_f, base_v)), s.float(0.0)
+    )
+    var lp_r = s.fma(s.extract_f(sp, 0), s.float(0.299), s.fma(s.extract_f(sp, 1), s.float(0.587), s.fmul(s.extract_f(sp, 2), s.float(0.114))))
+    var lp = s.fdiv(s.nmax(s.float(0.0), lp_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lp_r)))
+    s.begin_if(s.fge(s.fabs(s.fsub(lp, l_edge_mid)), end_th))
+    s.store(d_pos_v, step_f)
+    s.store(done_p_v, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.begin_if(s.ieq(s.load_u(done_n_v), s.uint(0)))
+    var sn = s.sample_2d_lod(
+        tex_src, s.vec2(s.fsub(base_u, s.fmul(tang_u, step_f)), s.fsub(base_v, s.fmul(tang_v, step_f))), s.float(0.0)
+    )
+    var ln_st_r = s.fma(s.extract_f(sn, 0), s.float(0.299), s.fma(s.extract_f(sn, 1), s.float(0.587), s.fmul(s.extract_f(sn, 2), s.float(0.114))))
+    var ln_st = s.fdiv(s.nmax(s.float(0.0), ln_st_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ln_st_r)))
+    s.begin_if(s.fge(s.fabs(s.fsub(ln_st, l_edge_mid)), end_th))
+    s.store(d_neg_v, step_f)
+    s.store(done_n_v, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.store(step_idx_v, s.iadd(step_i, s.uint(1)))
+    s.end_loop()
+
+    var d_pos = s.load_f(d_pos_v)
+    var d_neg = s.load_f(d_neg_v)
     var edge_blend = s.nmax(
         s.float(0.0),
         s.fsub(s.float(0.5), s.fdiv(s.nmin(d_pos, d_neg), s.fadd(d_pos, d_neg))),

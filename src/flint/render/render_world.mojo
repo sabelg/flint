@@ -741,6 +741,7 @@ struct RenderInstancePacket(Copyable, Movable):
     var cast_shadows: Bool
     var batch_start: Int
     var batch_count: Int
+    var instance_param: Float32
 
     def __init__(
         out self,
@@ -754,6 +755,7 @@ struct RenderInstancePacket(Copyable, Movable):
         cast_shadows: Bool = True,
         batch_start: Int = 0,
         batch_count: Int = 0,
+        instance_param: Float32 = Float32(0.0),
     ):
         self.batch_start = batch_start
         self.batch_count = batch_count
@@ -765,6 +767,7 @@ struct RenderInstancePacket(Copyable, Movable):
         self.uniform_scale = uniform_scale
         self.has_prev = has_prev
         self.cast_shadows = cast_shadows
+        self.instance_param = instance_param
 
 
 @fieldwise_init
@@ -1091,6 +1094,7 @@ struct RenderExtractor(Copyable, Movable):
         world_mat: Mat4,
         material_id: Int = -1,
         cast_shadows: Bool = True,
+        instance_param: Float32 = Float32(0.0),
     ):
         """Extracts `entity_id` with exact `prev_world_mat` lookup:
         - Existing entity: `prev_world_mat` is last frame's `world_mat`, `has_prev = True`.
@@ -1112,6 +1116,7 @@ struct RenderExtractor(Copyable, Movable):
                     u_scale,
                     True,
                     cast_shadows,
+                    instance_param=instance_param,
                 )
             )
         else:
@@ -1130,6 +1135,7 @@ struct RenderExtractor(Copyable, Movable):
                     u_scale,
                     False,
                     cast_shadows,
+                    instance_param=instance_param,
                 )
             )
 
@@ -1926,9 +1932,8 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 wpo_spv = cand_wpo^
 
         var wants_alpha = (
-            ((asset.flags & MAT_FLAG_ALPHA_BLEND) != 0)
+            ((asset.flags & (MAT_FLAG_ALPHA_BLEND | MAT_FLAG_ALPHA_MASKED)) != 0)
             or (asset.opacity < Float32(0.999))
-            or shader._uses_mat_outputs
         )
         var alpha_spv = List[UInt32]()
         if wants_alpha:
@@ -4088,6 +4093,7 @@ struct ScalableRenderer(Resource, Movable, TextureUploadTarget):
                 inst.material_id,
                 inst.uniform_scale,
                 inst.has_prev,
+                instance_param=inst.instance_param,
             )
         for v_i in range(len(world.vat_instances)):
             ref vi = world.vat_instances[v_i]

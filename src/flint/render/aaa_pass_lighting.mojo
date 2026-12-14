@@ -19,10 +19,29 @@ from flint.platform.vulkan import (
     PIPELINE_TRANSFER,
     VulkanGpu,
 )
+from flint.render.spirv import MODEL_GL_COMPUTE
+from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
+from flint.render.aaa_visbuffer import (
+    AAA_INSTANCE_WORDS,
+    AAA_PUSH_WORDS,
+    AaaSpirvModule,
+    BIND_AAA_INDICES,
+    BIND_AAA_INSTANCES,
+    BIND_AAA_MATERIALS,
+    BIND_AAA_SURFCACHE,
+    BIND_AAA_VERTICES,
+    emit_mat4_mul_dir,
+    emit_mat4_mul_point,
+    emit_vec3_normalize,
+)
 from flint.render.sota_gi_core import (
+    SOTA_CTRL_CUR_BANK,
+    SOTA_CTRL_FLAGS,
+    SOTA_FLAG_WRC_FEEDS_SURFCACHE,
     SOTA_GI_BASE,
     SOTA_GI_CTRL_WORDS,
     SOTA_GI_PROBE_WORDS,
+    emit_sota_wrc_irradiance,
     sota_gi_bank_offset,
 )
 from flint.render.sota_gi_world_cache import SotaGiSettings
@@ -72,11 +91,14 @@ def record_surface_cache_pass(
     mut next_q: Int,
     q_limit: Int,
     mut prof_pairs: List[Tuple[String, Int]],
+    wrc_active: Bool = False,
 ):
     """Records Lumen-style Direct + Multi-Bounce Mesh Surface Cache update (`BIND_AAA_SURFCACHE`).
     Dispatches small-to-medium instances (`<= AAA_SURFCACHE_SMALL_TRI_BUCKET`) in one tight grid,
     then dispatches remaining triangles of hero meshes (`> 2,048` tris, up to `65,536` tris) per
-    instance via `push[3] = tri_offset` so hero meshes never inflate workgroup counts for small props!"""
+    instance via `push[3] = tri_offset` so hero meshes never inflate workgroup counts for small props!
+    When `wrc_active=True`, runs 1 direct bounce so `record_wrc_probe_update_pass` +
+    `aaa_surfcache_wrc_bounce_cur_bank_shader` (`SOTA_CTRL_CUR_BANK`) supply multi-bounce GI without double-counting."""
     if pipe_surfcache == 0 or sc_inst_count <= 0:
         return
     var q_sc = next_q
@@ -99,7 +121,7 @@ def record_surface_cache_pass(
             has_hero_tris = True
 
     if max_base_tri > 0:
-        var n_bounces = max(1, min(2, gi_bounces))
+        var n_bounces = 1 if wrc_active else max(1, min(2, gi_bounces))
         for bounce in range(n_bounces):
             # 1. Unified base pass across all active instances covering triangles `[0 .. max_base_tri - 1]`
             zero_push_scratch(push_scratch)
@@ -832,6 +854,71 @@ def record_wrc_probe_update_pass(
     if use_prof and q_wrc + 1 < q_limit:
         vk.write_timestamp(cur_slot, q_wrc + 1, PIPELINE_BOTTOM)
     return True
+
+
+def aaa_surfcache_wrc_bounce_cur_bank_shader() -> List[UInt32]:
+    """Flint v14 live DDGI WRC -> Mesh Surface-Cache multi-bounce injector (`group = 4 x 16`).
+    Samples `SOTA_CTRL_CUR_BANK` (the freshly updated probe bank written by `record_wrc_probe_update_pass`
+    immediately before this pass), injecting `albedo * (1 - metallic) / pi * WRC(centroid, normal)` into
+    each active triangle's surface-cache radiance slot even on frame 0 without double-counting direct GI.
+    Push[0]=inst_count, Push[1]=bounce_gain_f32 (default 1.0), Push[2]=inst_offset, Push[3]=tri_offset."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=4, group_height=16, push_words=AAA_PUSH_WORDS)
+    var b_verts = s.buffer(BIND_AAA_VERTICES)
+    var b_indices = s.buffer(BIND_AAA_INDICES)
+    var b_instances = s.buffer(BIND_AAA_INSTANCES)
+    var b_materials = s.buffer(BIND_AAA_MATERIALS)
+    var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
+
+    var inst_idx = s.iadd(s.push_word(2), s.invocation_axis(0))
+    var local_tri = s.iadd(s.push_word(3), s.invocation_axis(1))
+    var inst_count = s.push_word(0)
+    var gain = s.nmax(s.float(0.0), s.push_float(1))
+    s.return_if(s.uge(inst_idx, inst_count))
+
+    var hdr_off = s.imul(inst_idx, s.uint(4))
+    var sc_base = s.load_word(b_surfcache, hdr_off)
+    var first_idx = s.load_word(b_surfcache, s.iadd(hdr_off, s.uint(1)))
+    var tri_cnt = s.load_word(b_surfcache, s.iadd(hdr_off, s.uint(2)))
+    var mat_id = s.load_word(b_surfcache, s.iadd(hdr_off, s.uint(3)))
+    s.return_if(s.uge(local_tri, tri_cnt))
+
+    var idx_off = s.iadd(first_idx, s.imul(local_tri, s.uint(3)))
+    var i0 = s.imul(s.load_word(b_indices, idx_off), s.uint(12))
+    var i1 = s.imul(s.load_word(b_indices, s.iadd(idx_off, s.uint(1))), s.uint(12))
+    var i2 = s.imul(s.load_word(b_indices, s.iadd(idx_off, s.uint(2))), s.uint(12))
+
+    var inst_base = s.imul(inst_idx, s.uint(UInt32(AAA_INSTANCE_WORDS)))
+    var p0 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, i0), s.load_float(b_verts, s.iadd(i0, s.uint(1))), s.load_float(b_verts, s.iadd(i0, s.uint(2))))
+    var p1 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, i1), s.load_float(b_verts, s.iadd(i1, s.uint(1))), s.load_float(b_verts, s.iadd(i1, s.uint(2))))
+    var p2 = emit_mat4_mul_point(s, b_instances, inst_base, s.load_float(b_verts, i2), s.load_float(b_verts, s.iadd(i2, s.uint(1))), s.load_float(b_verts, s.iadd(i2, s.uint(2))))
+
+    var third = s.float(0.33333334)
+    var cx = s.fmul(s.fadd(s.fadd(p0[0], p1[0]), p2[0]), third)
+    var cy = s.fmul(s.fadd(s.fadd(p0[1], p1[1]), p2[1]), third)
+    var cz = s.fmul(s.fadd(s.fadd(p0[2], p1[2]), p2[2]), third)
+    var n0 = emit_mat4_mul_dir(s, b_instances, inst_base, s.load_float(b_verts, s.iadd(i0, s.uint(3))), s.load_float(b_verts, s.iadd(i0, s.uint(4))), s.load_float(b_verts, s.iadd(i0, s.uint(5))))
+    var wn = emit_vec3_normalize(s, n0[0], n0[1], n0[2])
+
+    var flags = s.load_word(b_surfcache, s.uint(UInt32(SOTA_GI_BASE + SOTA_CTRL_FLAGS)))
+    var want = s.ine(s.bit_and(flags, s.uint(UInt32(SOTA_FLAG_WRC_FEEDS_SURFCACHE))), s.uint(0))
+    s.begin_if(want)
+    var cur_bank = s.load_word(b_surfcache, s.uint(UInt32(SOTA_GI_BASE + SOTA_CTRL_CUR_BANK)))
+    var wi = emit_sota_wrc_irradiance(s, b_surfcache, cur_bank, cx, cy, cz, wn[0], wn[1], wn[2])
+    var m_base = s.imul(mat_id, s.uint(UInt32(AAA_MATERIAL_WORDS)))
+    var alb_r = s.load_float(b_materials, m_base)
+    var alb_g = s.load_float(b_materials, s.iadd(m_base, s.uint(1)))
+    var alb_b = s.load_float(b_materials, s.iadd(m_base, s.uint(2)))
+    var met = s.nclamp(s.load_float(b_materials, s.iadd(m_base, s.uint(5))), s.float(0.0), s.float(1.0))
+    var diff_scale = s.fmul(s.fsub(s.float(1.0), met), s.fmul(s.float(0.318309886), gain))
+    var sc_w = s.imul(s.iadd(sc_base, local_tri), s.uint(4))
+    var cur_r = s.load_float(b_surfcache, sc_w)
+    var cur_g = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(1)))
+    var cur_b = s.load_float(b_surfcache, s.iadd(sc_w, s.uint(2)))
+    s.store_float(b_surfcache, sc_w, s.fma(s.fmul(alb_r, diff_scale), wi[0], cur_r))
+    s.store_float(b_surfcache, s.iadd(sc_w, s.uint(1)), s.fma(s.fmul(alb_g, diff_scale), wi[1], cur_g))
+    s.store_float(b_surfcache, s.iadd(sc_w, s.uint(2)), s.fma(s.fmul(alb_b, diff_scale), wi[2], cur_b))
+    s.end_if()
+    return s.finish()
 
 
 def record_surfcache_wrc_bounce_pass(

@@ -1503,6 +1503,30 @@ struct AaaRenderGraph(Movable):
                                     cur_q,
                                 )
                             )
+                    elif is_img and not self.resources[rid].transient:
+                        # Persistent image read before any write in this frame (e.g. TSR4 ping-pong history/lock):
+                        # emit an initial layout-sync record so `build_pass_barrier_batch` transitions from
+                        # its live `image_layout` (`LAYOUT_GENERAL` or `LAYOUT_UNDEFINED`) to `tgt_layout`!
+                        self.barriers.append(
+                            RgBarrierRecord(
+                                p_idx,
+                                rid,
+                                PIPELINE_COMPUTE,
+                                Int(ACCESS_SHADER_WRITE),
+                                dst_st,
+                                dst_ac,
+                                False,
+                                True,
+                                LAYOUT_UNDEFINED,
+                                tgt_layout,
+                                False,
+                                0,
+                                0,
+                                0,
+                                cur_q,
+                                cur_q,
+                            )
+                        )
                     if is_img:
                         last_layout[rid] = tgt_layout
                     if cur_q == RG_QUEUE_GRAPHICS:
@@ -1632,12 +1656,14 @@ struct AaaRenderGraph(Movable):
                 if res.vk_image != 0:
                     var old_l = LAYOUT_UNDEFINED if b.is_aliasing_barrier else res.image_layout
                     if old_l != b.new_layout or b.is_aliasing_barrier or sq != dq:
+                        var eff_src_stage = PIPELINE_TOP if old_l == LAYOUT_UNDEFINED else b.src_stage
+                        var eff_src_access = 0 if old_l == LAYOUT_UNDEFINED else b.src_access
                         batch.add_image(
                             res.vk_image,
                             old_l,
                             b.new_layout,
-                            b.src_stage,
-                            b.src_access,
+                            eff_src_stage,
+                            eff_src_access,
                             b.dst_stage,
                             b.dst_access,
                             res.image_aspect,
@@ -1648,7 +1674,7 @@ struct AaaRenderGraph(Movable):
                             sq,
                             dq,
                         )
-                    else:
+                    elif b.old_layout != LAYOUT_UNDEFINED:
                         batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)
                 else:
                     batch.add_memory(b.src_stage, b.src_access, b.dst_stage, b.dst_access)

@@ -26,8 +26,11 @@ from flint.assets.virtual_mesh_pack import (
     FLVM_PAGE_BYTES,
     FlvmArchiveToc,
     FlvmClusterTocEntry,
+    FlvmPackedMeshletArchive,
     decode_flvm_cluster_slice,
+    pack_flvm_meshlets_compressed,
     read_flvm_range,
+    unpack_flvm_meshlets_compressed,
 )
 from flint.core.jobs import JobPool, run_parallel_ctx
 from flint.core.math import Mat4, Vec3
@@ -439,6 +442,12 @@ struct VirtualMeshStreamer(Copyable, Movable):
     var total_evictions: Int
     var roots_uploaded: Bool
     var max_uploads_per_frame: Int
+    var use_gpu_page_pool: Bool
+    var gpu_page_slots: List[Int]
+    var free_gpu_page_slots: List[Int]
+    var gpu_page_pool_uploads: Int
+    var gpu_page_pool_evictions: Int
+    var flmp_compressed_bytes: Int
 
     def __init__(out self, toc: FlvmArchiveToc, budget_bytes: Int = 64 * 1024 * 1024):
         self.toc = toc.copy()
@@ -455,6 +464,27 @@ struct VirtualMeshStreamer(Copyable, Movable):
         self.total_evictions = 0
         self.roots_uploaded = False
         self.max_uploads_per_frame = 256
+        self.use_gpu_page_pool = False
+        self.gpu_page_slots = List[Int](length=len(toc.entries), fill=-1)
+        self.free_gpu_page_slots = List[Int]()
+        self.gpu_page_pool_uploads = 0
+        self.gpu_page_pool_evictions = 0
+        self.flmp_compressed_bytes = 0
+
+    def bind_gpu_page_pool(mut self, mut renderer: ScalableRenderer, page_words: Int = 4096) -> Bool:
+        """Binds this streamer to `FlintAaaVulkanRenderer`'s persistent `DEVICE_LOCAL` `FLVM` page-pool
+        SSBO + residency table (#003/#065), eliminating per-cluster CPU `register_mesh`/`remove_mesh` churn."""
+        if not renderer.uses_vulkan():
+            return False
+        ref gpu = renderer.gpu_slot[0]
+        var cap_pages = max(1, self.arena.max_pages)
+        if not gpu.ensure_flvm_page_pool_buffers(cap_pages, page_words):
+            return False
+        self.free_gpu_page_slots.clear()
+        for s in range(cap_pages - 1, -1, -1):
+            self.free_gpu_page_slots.append(s)
+        self.use_gpu_page_pool = True
+        return True
 
     def last_draw_count(self) -> Int:
         return len(self.last_draw_mesh_ids)
@@ -468,6 +498,19 @@ struct VirtualMeshStreamer(Copyable, Movable):
 
     def _evict_cluster(mut self, toc_idx: Int, mut renderer: ScalableRenderer):
         if toc_idx < 0 or toc_idx >= len(self.cluster_mesh_ids):
+            return
+        if self.use_gpu_page_pool and toc_idx < len(self.gpu_page_slots) and self.gpu_page_slots[toc_idx] >= 0:
+            var slot = self.gpu_page_slots[toc_idx]
+            if renderer.uses_vulkan():
+                var empty_pay = List[UInt32]()
+                var empty_res = List[UInt32](length=4, fill=0)
+                _ = renderer.gpu_slot[0].upload_flvm_page_slot_async(slot, empty_pay, empty_res)
+            self.gpu_page_slots[toc_idx] = -1
+            self.cluster_mesh_ids[toc_idx] = -1
+            self.free_gpu_page_slots.append(slot)
+            self.resident_gpu_bytes = max(0, self.resident_gpu_bytes - self.toc.entries[toc_idx].byte_length)
+            self.total_evictions += 1
+            self.gpu_page_pool_evictions += 1
             return
         if self.cluster_mesh_ids[toc_idx] >= 0:
             _ = renderer.remove_mesh(self.cluster_mesh_ids[toc_idx])
@@ -500,6 +543,47 @@ struct VirtualMeshStreamer(Copyable, Movable):
             if (entry.material_id >= 0 and entry.material_id < len(renderer.materials))
             else max(0, default_mat_id)
         )
+        if self.use_gpu_page_pool and renderer.uses_vulkan():
+            # Persistent GPU `FLVM` page-pool + `FLMP` delta+LZ4 compressed meshlet path (#003/#065):
+            # zero `register_mesh` / `remove_mesh` churn!
+            var evicted = List[Int]()
+            var ok = self.arena.insert_collecting_evictions(
+                toc_idx, entry.page_count, entry.byte_length, self.frame_counter, evicted, pin_forever=pin_forever
+            )
+            for ei in range(len(evicted)):
+                self._evict_cluster(evicted[ei], renderer)
+            if not ok or len(self.free_gpu_page_slots) == 0:
+                return False
+            var page_slot = self.free_gpu_page_slots.pop()
+            var flmp = pack_flvm_meshlets_compressed(built[1])
+            var comp_bytes = len(flmp.compressed_bytes)
+            var dec_flmp = unpack_flvm_meshlets_compressed(flmp.compressed_bytes)
+            var pay_src = dec_flmp[2] if dec_flmp[0] and len(dec_flmp[2]) > 0 else flmp.compressed_bytes
+            var n_pay_w = max(1, (len(pay_src) + 3) // 4)
+            var pay_words = List[UInt32](capacity=n_pay_w)
+            for wi in range(n_pay_w):
+                var bo = wi * 4
+                var b0 = UInt32(pay_src[bo]) if bo < len(pay_src) else UInt32(0)
+                var b1 = UInt32(pay_src[bo + 1]) if bo + 1 < len(pay_src) else UInt32(0)
+                var b2 = UInt32(pay_src[bo + 2]) if bo + 2 < len(pay_src) else UInt32(0)
+                var b3 = UInt32(pay_src[bo + 3]) if bo + 3 < len(pay_src) else UInt32(0)
+                pay_words.append(b0 | (b1 << UInt32(8)) | (b2 << UInt32(16)) | (b3 << UInt32(24)))
+            var res_words = List[UInt32](capacity=4)
+            res_words.append(UInt32(toc_idx))
+            res_words.append(UInt32(flmp.meshlet_count))
+            res_words.append(UInt32(len(pay_src)))
+            res_words.append(UInt32(1) | (UInt32(eff_mat & 0xFFFF) << UInt32(16)))
+            if not renderer.gpu_slot[0].upload_flvm_page_slot_async(page_slot, pay_words, res_words):
+                self.free_gpu_page_slots.append(page_slot)
+                return False
+            self.gpu_page_slots[toc_idx] = page_slot
+            self.cluster_mesh_ids[toc_idx] = page_slot
+            self.cluster_mat_ids[toc_idx] = eff_mat
+            self.resident_gpu_bytes += entry.byte_length
+            self.flmp_compressed_bytes += comp_bytes
+            self.total_loads += 1
+            self.gpu_page_pool_uploads += 1
+            return True
         var mid = renderer.register_mesh(built[1], eff_mat, build_lods=False)
         if mid < 0:
             return False
@@ -715,9 +799,14 @@ struct VirtualMeshStreamer(Copyable, Movable):
 
     def shutdown(mut self, mut renderer: ScalableRenderer):
         for i in range(len(self.cluster_mesh_ids)):
-            if self.cluster_mesh_ids[i] >= 0:
+            if self.use_gpu_page_pool and i < len(self.gpu_page_slots) and self.gpu_page_slots[i] >= 0:
+                self.gpu_page_slots[i] = -1
+                self.cluster_mesh_ids[i] = -1
+            elif self.cluster_mesh_ids[i] >= 0:
                 _ = renderer.remove_mesh(self.cluster_mesh_ids[i])
                 self.cluster_mesh_ids[i] = -1
+        self.free_gpu_page_slots.clear()
+        self.use_gpu_page_pool = False
         self.arena = VirtualMeshArena(len(self.toc.entries), max(4, self.budget_bytes // 1024))
         self.last_draw_toc_indices.clear()
         self.last_draw_mesh_ids.clear()

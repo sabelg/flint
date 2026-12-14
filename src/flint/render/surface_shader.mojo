@@ -28,10 +28,13 @@ from flint.render.aaa_bsdf import (
     emit_decode_material_tex_ids,
 )
 from flint.render.aaa_visbuffer import (
+    AAA_INSTANCE_PARAM_WORD,
+    AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_CLUSTERS,
     BIND_AAA_GLOBALS,
+    BIND_AAA_INSTANCES,
     BIND_AAA_MATERIALS,
 )
 from flint.render.aaa_visbuffer_shade import (
@@ -122,6 +125,7 @@ struct SurfaceShaderInputs(Copyable, ImplicitlyCopyable, Movable):
     var material_id: GpuU32
     var camera_pos: GpuVec3
     var _param_ids: StaticTuple[UInt32, SHADER_PARAM_MAX_FLOATS]
+    var _instance_param: GpuF32
 
     def sample_texture(self, uv: GpuVec2, lod: GpuF32) -> GpuVec3:
         """Read this material's 16-bit bindless albedo texture at explicit LOD. Unbound returns white."""
@@ -189,6 +193,12 @@ struct SurfaceShaderInputs(Copyable, ImplicitlyCopyable, Movable):
     def param_color(self, slot: Int) -> GpuVec3:
         """Reads an RGB color (3 contiguous floats) from the 16-float `ShaderParamBlock`."""
         return self.param_vec3(slot)
+
+    def instance_param_f32(self) -> GpuF32:
+        """Reads the per-instance `Float32` payload (`b_instances[inst_id * 40 + 19]`, e.g. CDLOD morph factor)."""
+        if self._instance_param.mod_addr != 0:
+            return self._instance_param
+        return self.time * Float32(0.0)
 
 
 struct SurfaceShaderOutputs(Copyable, ImplicitlyCopyable, Movable):
@@ -394,6 +404,12 @@ struct SurfaceShader(Copyable, Movable):
             input_map["vertex_ao"] = pre.vtx_ao
             input_map["instance_id"] = pre.inst_id
             input_map["material_id"] = pre.mat_id
+            if live_in.get("instance_param"):
+                var ip_off = mod.iadd(
+                    mod.imul(pre.inst_id, mod.uint(UInt32(AAA_INSTANCE_WORDS))),
+                    mod.uint(UInt32(AAA_INSTANCE_PARAM_WORD)),
+                )
+                input_map["instance_param"] = mod.load_float(pre.b_instances, ip_off)
 
             var need_mat = (
                 live_in.get("color.x") or live_in.get("color.y") or live_in.get("color.z")
@@ -518,6 +534,13 @@ struct SurfaceShader(Copyable, Movable):
                 mod.load_float(pre.b_globals, mod.uint(33)),
                 mod.load_float(pre.b_globals, mod.uint(34)),
             )
+            var inst_param_val = mod.load_float(
+                pre.b_instances,
+                mod.iadd(
+                    mod.imul(pre.inst_id, mod.uint(UInt32(AAA_INSTANCE_WORDS))),
+                    mod.uint(UInt32(AAA_INSTANCE_PARAM_WORD)),
+                ),
+            )
             var inp = SurfaceShaderInputs(
                 world_pos=GpuVec3(dsl.mod_addr, pre.wx, pre.wy, pre.wz),
                 local_pos=GpuVec3(dsl.mod_addr, pre.cur_loc_x, pre.cur_loc_y, pre.cur_loc_z),
@@ -544,6 +567,7 @@ struct SurfaceShader(Copyable, Movable):
                 material_id=GpuU32(dsl.mod_addr, pre.mat_id),
                 camera_pos=cam_pos,
                 _param_ids=param_ids,
+                _instance_param=GpuF32(dsl.mod_addr, inst_param_val),
             )
             mat_out = (
                 self._mat_eval_fn(dsl, inp)
@@ -728,6 +752,7 @@ struct SurfaceShader(Copyable, Movable):
         var det_slot = dsl.declare_ir_input_u32("detail_tex")
         var vtx_ao = dsl.declare_ir_input_f32("vertex_ao")
         var inst_id = dsl.declare_ir_input_u32("instance_id")
+        var inst_param = dsl.declare_ir_input_f32("instance_param")
         var mat_id = dsl.declare_ir_input_u32("material_id")
         var cam_x = dsl.declare_ir_input_f32("camera_pos.x")
         var cam_y = dsl.declare_ir_input_f32("camera_pos.y")
@@ -764,6 +789,7 @@ struct SurfaceShader(Copyable, Movable):
             material_id=mat_id,
             camera_pos=GpuVec3(cam_x, cam_y, cam_z),
             _param_ids=param_ids,
+            _instance_param=inst_param,
         )
 
         var raw_has_wpo: Bool
@@ -851,6 +877,7 @@ struct SurfaceShader(Copyable, Movable):
             return List[UInt32]()
 
         var m = AaaSpirvModule(MODEL_VERTEX, push_words=AAA_PUSH_WORDS)
+        var b_instances = m.buffer(BIND_AAA_INSTANCES)
         var b_globals = m.buffer(BIND_AAA_GLOBALS)
         var in_pos_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 0)
         var in_nrm_io = m.add_stage_io(STORAGE_INPUT, m.type_vec3, 1)
@@ -891,7 +918,13 @@ struct SurfaceShader(Copyable, Movable):
         input_map["camera_pos.y"] = cam_y
         input_map["camera_pos.z"] = cam_z
         input_map["time"] = time_f
-        input_map["instance_id"] = m.instance_index()
+        var inst_idx = m.instance_index()
+        input_map["instance_id"] = inst_idx
+        var ip_off_v = m.iadd(
+            m.imul(inst_idx, m.uint(UInt32(AAA_INSTANCE_WORDS))),
+            m.uint(UInt32(AAA_INSTANCE_PARAM_WORD)),
+        )
+        input_map["instance_param"] = m.load_float(b_instances, ip_off_v)
         for ai in range(16):
             input_map["u_audio_" + String(ai)] = m.load_float(
                 b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))

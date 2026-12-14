@@ -80,7 +80,8 @@ comptime SURFEL_GPU_WORDS: Int = 16  # 64 bytes per SurfelGpu
 comptime SURFEL_RADIX_BLOCK: Int = 64
 comptime SURFEL_RADIX_BUCKETS: Int = 16
 comptime SURFEL_DEFAULT_MAX_COUNT: Int = 4096
-comptime SURFEL_META_WORDS: Int = 64  # [0]=vis_count, [1..16]=global_hist, [17..32]=global_prefix
+comptime SURFEL_META_WORDS: Int = 64  # [0]=vis_count, [1..16]=global_hist, [17..32]=global_prefix, [63]=key_overflow_count
+comptime SURFEL_META_OVERFLOW_WORD: Int = 63
 comptime SURFEL_TILE_MAX_KEYS_MULT: Int = 4
 comptime SURFEL_TILE_MAX_TILES: Int = 32768  # Covers up to 4K (240x135 = 32,400) 16x16 tiles
 
@@ -514,6 +515,8 @@ def surfel_2dgs_project_shader() -> List[UInt32]:
     b_hist.store_u32(meta_off + UInt32(5), dsl.u32(1))
     b_hist.store_u32(meta_off + UInt32(6), dsl.u32(1))
     dsl.end_if()
+    dsl.else_branch()
+    _ = b_hist.atomic_add(meta_off + UInt32(SURFEL_META_OVERFLOW_WORD), dsl.u32(1))
     dsl.end_if()
     tx_v.set(tx_c + UInt32(1))
     dsl.end_loop()

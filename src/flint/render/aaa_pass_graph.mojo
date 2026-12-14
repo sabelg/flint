@@ -14,6 +14,7 @@ from flint.platform.vulkan import (
     ACCESS_SHADER_READ,
     ACCESS_SHADER_WRITE,
     ASPECT_COLOR,
+    CommandRecorder,
     FORMAT_R32_SFLOAT,
     IMAGE_VIEW_TYPE_2D,
     LAYOUT_GENERAL,
@@ -66,6 +67,26 @@ struct AaaRenderGraphIds(Copyable, ImplicitlyCopyable, Movable):
     var tsr4_hist_b: Int
     var tsr4_lock_a: Int
     var tsr4_lock_b: Int
+
+    def __init__(out self):
+        self.vis = -1
+        self.depth = -1
+        self.indirect = -1
+        self.indirect_p2 = -1
+        self.candidates = -1
+        self.vsm_req = -1
+        self.hdr = -1
+        self.oit = -1
+        self.post_img = -1
+        self.svgf = -1
+        self.tsr = -1
+        self.tsr4_cur = -1
+        self.tsr4_meta = -1
+        self.vsm_img = -1
+        self.tsr4_hist_a = -1
+        self.tsr4_hist_b = -1
+        self.tsr4_lock_a = -1
+        self.tsr4_lock_b = -1
 
 
 def build_v6_ssa_aaa_render_graph(
@@ -416,7 +437,8 @@ def build_v6_ssa_aaa_render_graph(
         pgs.append(w_gs[0].copy())
         _ = rg.add_pass_ssa("3DGS", pgs, RG_QUEUE_GRAPHICS)
 
-    # TSR v4 writes real transient `Tsr4CurTransientImg` & `Tsr4MetaTransientImg` + graph-tracked `tsr4_hist/lock` ping-pong images
+    # Split TSR v4 into explicit pack + resolve passes so the SSA render graph automatically manages all
+    # `tsr4_cur`/`tsr4_meta` (`GENERAL` -> `SHADER_READ_ONLY`) & ping-pong `tsr4_hist/lock` image transitions!
     var tsr_par = tsr4_parity & 1
     var r_tsr_h_in = r_tsr4_hist_a if tsr_par == 0 else r_tsr4_hist_b
     var r_tsr_h_out = r_tsr4_hist_b if tsr_par == 0 else r_tsr4_hist_a
@@ -424,18 +446,24 @@ def build_v6_ssa_aaa_render_graph(
     var r_tsr_l_out = r_tsr4_lock_b if tsr_par == 0 else r_tsr4_lock_a
     var w_tsr_cur = rg.ssa_write(r_tsr4_cur, RG_USAGE_COMPUTE_WRITE)
     var w_tsr_meta = rg.ssa_write(r_tsr4_meta, RG_USAGE_COMPUTE_WRITE)
+    var p6a = List[RgResourceAccess]()
+    if preserve_vis_depth_for_picking:
+        p6a.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p6a.append(rg.ssa_read(rg.ssa_current_version(r_hdr), RG_USAGE_COMPUTE_READ))
+    p6a.append(rg.ssa_read(w_oit[1], RG_USAGE_COMPUTE_READ))
+    p6a.append(w_tsr_cur[0].copy())
+    p6a.append(w_tsr_meta[0].copy())
+    _ = rg.add_pass_ssa("FlintTsrV4PackInputs", p6a, RG_QUEUE_GRAPHICS)
+
     var w_tsr_h_out = rg.ssa_write(r_tsr_h_out, RG_USAGE_COMPUTE_WRITE)
     var w_tsr_l_out = rg.ssa_write(r_tsr_l_out, RG_USAGE_COMPUTE_WRITE)
     var w_tsr = rg.ssa_write(r_tsr, RG_USAGE_COMPUTE_WRITE)
     var p6 = List[RgResourceAccess]()
-    if preserve_vis_depth_for_picking:
-        p6.append(rg.ssa_read(w_dep2[1], RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(w_tsr_cur[1], RG_USAGE_COMPUTE_READ))
+    p6.append(rg.ssa_read(w_tsr_meta[1], RG_USAGE_COMPUTE_READ))
     p6.append(rg.ssa_read(rg.ssa_current_version(r_hdr), RG_USAGE_COMPUTE_READ))
-    p6.append(rg.ssa_read(w_oit[1], RG_USAGE_COMPUTE_READ))
     p6.append(rg.ssa_read(rg.ssa_current_version(r_tsr_h_in), RG_USAGE_COMPUTE_READ))
     p6.append(rg.ssa_read(rg.ssa_current_version(r_tsr_l_in), RG_USAGE_COMPUTE_READ))
-    p6.append(w_tsr_cur[0].copy())
-    p6.append(w_tsr_meta[0].copy())
     p6.append(w_tsr_h_out[0].copy())
     p6.append(w_tsr_l_out[0].copy())
     p6.append(w_tsr[0].copy())
@@ -565,6 +593,90 @@ def bind_hiz_mip_views_to_sets(
                 vk.write_aaa_storage_image(ds, hiz_mip_binding_base + m, v, LAYOUT_GENERAL)
 
 
+def record_hiz_downsample_pass_rec(
+    mut rec: CommandRecorder,
+    pipe_hiz_downsample: Int,
+    pipe_layout: Int,
+    desc_set: Int,
+    mut hiz_img: VulkanImage,
+    hiz_mip_levels: Int,
+    render_w: Int,
+    render_h: Int,
+    mut push_scratch: List[UInt32],
+) -> Bool:
+    """Builds the multi-mip conservative Reverse-Z min-reduction Hi-Z pyramid (`hiz_img`) directly via
+    an isolated `CommandRecorder` (zero `VulkanGpu` shared-arena touches and zero `vkCmdCopyBufferToImage`)."""
+    if pipe_hiz_downsample == 0 or hiz_img.image == 0 or hiz_mip_levels <= 0:
+        return False
+    if hiz_img.layout != LAYOUT_GENERAL:
+        rec.add_image_barrier2(
+            hiz_img.image,
+            hiz_img.layout,
+            LAYOUT_GENERAL,
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_READ),
+            PIPELINE_COMPUTE,
+            Int(ACCESS_SHADER_WRITE | ACCESS_SHADER_READ),
+            ASPECT_COLOR,
+            0,
+            UInt32(hiz_img.mip_levels),
+            0,
+            UInt32(hiz_img.array_layers),
+        )
+        _ = rec.flush_barriers()
+        hiz_img.layout = LAYOUT_GENERAL
+    var mw = render_w
+    var mh = render_h
+    var prev_w = mw
+    var prev_h = mh
+    var mips = min(hiz_mip_levels, AAA_HIZ_MAX_MIPS)
+    for m in range(mips):
+        zero_push_scratch(push_scratch)
+        push_scratch[0] = UInt32(mw)
+        push_scratch[1] = UInt32(mh)
+        push_scratch[2] = UInt32(prev_w)
+        push_scratch[3] = UInt32(prev_h)
+        push_scratch[6] = UInt32(m)
+        rec.dispatch_aaa(
+            pipe_hiz_downsample,
+            pipe_layout,
+            desc_set,
+            push_scratch,
+            (mw + 7) // 8,
+            (mh + 7) // 8,
+        )
+        if m + 1 < mips:
+            rec.add_memory_barrier2(
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_WRITE),
+                PIPELINE_COMPUTE,
+                Int(ACCESS_SHADER_READ),
+            )
+            _ = rec.flush_barriers()
+        prev_w = mw
+        prev_h = mh
+        mw = max(1, mw >> 1)
+        mh = max(1, mh >> 1)
+
+    rec.add_image_barrier2(
+        hiz_img.image,
+        hiz_img.layout,
+        LAYOUT_SHADER_READ_ONLY,
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_WRITE),
+        PIPELINE_COMPUTE,
+        Int(ACCESS_SHADER_READ),
+        ASPECT_COLOR,
+        0,
+        UInt32(hiz_img.mip_levels),
+        0,
+        UInt32(hiz_img.array_layers),
+    )
+    _ = rec.flush_barriers()
+    hiz_img.layout = LAYOUT_SHADER_READ_ONLY
+    return True
+
+
 def record_hiz_downsample_pass(
     mut vk: VulkanGpu,
     cur_slot: Int,
@@ -578,62 +690,19 @@ def record_hiz_downsample_pass(
     mut push_scratch: List[UInt32],
 ) -> Bool:
     """Builds the multi-mip conservative Reverse-Z min-reduction Hi-Z pyramid (`hiz_img`) directly via
-    per-mip `R32_SFLOAT` storage-image views — zero `vkCmdCopyBufferToImage` copies and zero heap allocations!"""
-    if pipe_hiz_downsample == 0 or hiz_img.image == 0 or hiz_mip_levels <= 0:
-        return False
-    vk.transition_image(
-        cur_slot,
+    per-mip `R32_SFLOAT` storage-image views using a pooled `CommandRecorder`."""
+    var rec = vk.pooled_recorder_for_frame(cur_slot)
+    return record_hiz_downsample_pass_rec(
+        rec[],
+        pipe_hiz_downsample,
+        pipe_layout,
+        desc_set,
         hiz_img,
-        LAYOUT_GENERAL,
-        PIPELINE_COMPUTE,
-        ACCESS_SHADER_READ,
-        PIPELINE_COMPUTE,
-        ACCESS_SHADER_WRITE | ACCESS_SHADER_READ,
+        hiz_mip_levels,
+        render_w,
+        render_h,
+        push_scratch,
     )
-    var mw = render_w
-    var mh = render_h
-    var prev_w = mw
-    var prev_h = mh
-    var mips = min(hiz_mip_levels, AAA_HIZ_MAX_MIPS)
-    for m in range(mips):
-        zero_push_scratch(push_scratch)
-        push_scratch[0] = UInt32(mw)
-        push_scratch[1] = UInt32(mh)
-        push_scratch[2] = UInt32(prev_w)
-        push_scratch[3] = UInt32(prev_h)
-        push_scratch[6] = UInt32(m)
-        vk.dispatch_aaa(
-            cur_slot,
-            pipe_hiz_downsample,
-            pipe_layout,
-            desc_set,
-            push_scratch,
-            (mw + 7) // 8,
-            (mh + 7) // 8,
-        )
-        if m + 1 < mips:
-            vk.memory_barrier2(
-                cur_slot,
-                PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_WRITE),
-                PIPELINE_COMPUTE,
-                Int(ACCESS_SHADER_READ),
-            )
-        prev_w = mw
-        prev_h = mh
-        mw = max(1, mw >> 1)
-        mh = max(1, mh >> 1)
-
-    vk.transition_image(
-        cur_slot,
-        hiz_img,
-        LAYOUT_SHADER_READ_ONLY,
-        PIPELINE_COMPUTE,
-        ACCESS_SHADER_WRITE,
-        PIPELINE_COMPUTE,
-        ACCESS_SHADER_READ,
-    )
-    return True
 
 
 def material_asset_to_aaa_16bit(mat: MaterialAsset) -> AaaMaterial:

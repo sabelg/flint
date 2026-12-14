@@ -1863,6 +1863,61 @@ struct CommandRecorder(Movable):
             )
         self.recorded_commands += 1
 
+    def dispatch_indirect(
+        mut self,
+        pipeline: Int,
+        layout: Int,
+        desc_set: Int,
+        indirect_buf: GpuBuffer,
+        offset: Int = 0,
+    ):
+        """Records `vkCmdDispatchIndirect` through this recorder's isolated scratch arena."""
+        if self.batch.total_count() > 0:
+            _ = self.flush_barriers()
+        if self.cmd_buffer != 0 and indirect_buf.vk_buffer != 0:
+            if self.fn_bind_pipeline != 0 and pipeline != 0:
+                _ = call3(self.fn_bind_pipeline, self.cmd_buffer, BIND_POINT_COMPUTE, pipeline)
+            if self.fn_bind_descriptor_sets != 0 and layout != 0 and desc_set != 0:
+                self.rewind()
+                var ds_ptr = self.scratch(8)
+                put64(ds_ptr, desc_set)
+                _ = call8(self.fn_bind_descriptor_sets, self.cmd_buffer, BIND_POINT_COMPUTE, layout, 0, 1, ds_ptr, 0, 0)
+            if self.fn_dispatch_indirect != 0:
+                _ = call3(self.fn_dispatch_indirect, self.cmd_buffer, indirect_buf.vk_buffer, offset)
+        self.recorded_commands += 1
+
+    def dispatch_aaa(
+        mut self,
+        pipeline: Int,
+        layout: Int,
+        desc_set: Int,
+        push: List[UInt32],
+        groups_x: Int,
+        groups_y: Int = 1,
+        groups_z: Int = 1,
+    ):
+        """Records compute bind + push constants + `vkCmdDispatch` through this recorder's isolated scratch arena."""
+        if self.batch.total_count() > 0:
+            _ = self.flush_barriers()
+        if self.cmd_buffer != 0:
+            if self.fn_bind_pipeline != 0 and pipeline != 0:
+                _ = call3(self.fn_bind_pipeline, self.cmd_buffer, BIND_POINT_COMPUTE, pipeline)
+            if self.fn_bind_descriptor_sets != 0 and layout != 0 and desc_set != 0:
+                self.rewind()
+                var ds_ptr = self.scratch(8)
+                put64(ds_ptr, desc_set)
+                _ = call8(self.fn_bind_descriptor_sets, self.cmd_buffer, BIND_POINT_COMPUTE, layout, 0, 1, ds_ptr, 0, 0)
+            if len(push) > 0 and self.fn_push_constants != 0 and layout != 0:
+                var all_stages = Int(STAGE_VERTEX_SHADER | STAGE_FRAGMENT_SHADER | STAGE_COMPUTE_SHADER)
+                self.rewind()
+                var pbuf = self.scratch(len(push) * 4)
+                for i in range(len(push)):
+                    put32(pbuf + i * 4, push[i])
+                _ = call6(self.fn_push_constants, self.cmd_buffer, layout, all_stages, 0, len(push) * 4, pbuf)
+            if self.fn_dispatch != 0:
+                _ = call4(self.fn_dispatch, self.cmd_buffer, max(1, groups_x), max(1, groups_y), max(1, groups_z))
+        self.recorded_commands += 1
+
     def fill_buffer(
         mut self,
         dst: GpuBuffer,
@@ -2471,6 +2526,30 @@ struct VulkanGpu(Movable):
                     var hist_slot = 1 + (max(0, pass_index) & 62)
                     _ = call5(fn_fill, cmd, vk_buf, hist_slot * 4, 4, Int(marker_value))
 
+    def write_gpu_breadcrumb_rec(
+        mut self,
+        mut rec: CommandRecorder,
+        pass_index: Int,
+        pass_name: String,
+        marker_value: UInt32,
+        stage_bits: Int = 0,
+    ):
+        """Records a GPU execution pass breadcrumb into `rec` (`CommandRecorder`) + CPU history
+        via `rec.fill_buffer` into the host-visible 256-byte marker buffer for post-TDR diagnostics."""
+        self.robust.record_breadcrumb(pass_index, pass_name, marker_value, stage_bits)
+        self.gpu_breadcrumbs_recorded += 1
+        if self.device != 0:
+            if self.breadcrumb_buf.vk_buffer == 0:
+                self.breadcrumb_buf = self.create_buffer(256, local=False)
+                if self.breadcrumb_buf.cpu_address != 0:
+                    _ = external_call["memset", Int](self.breadcrumb_buf.cpu_address, Int32(0), 256)
+            if self.breadcrumb_buf.vk_buffer != 0:
+                if rec.fn_cmd_fill_buffer == 0 and self.fn_cmd_fill_buffer != 0:
+                    rec.fn_cmd_fill_buffer = self.fn_cmd_fill_buffer
+                rec.fill_buffer(self.breadcrumb_buf, 0, 4, marker_value)
+                var hist_slot = 1 + (max(0, pass_index) & 62)
+                rec.fill_buffer(self.breadcrumb_buf, hist_slot * 4, 4, marker_value)
+
     def read_last_gpu_breadcrumb(mut self) -> UInt32:
         """Reads back the latest GPU-written pass marker from the host-visible breadcrumb buffer."""
         if self.breadcrumb_buf.cpu_address != 0:
@@ -2628,6 +2707,29 @@ struct VulkanGpu(Movable):
         for i in range(len(self.recorder_pool)):
             self.recorder_pool[i].rewind()
             self.recorder_pool[i].batch.clear()
+
+    def reset_worker_command_pool_slot(mut self, slot: Int):
+        """Resets a single per-frame worker `VkCommandPool` slot safely without disturbing other in-flight frames."""
+        if slot < 0:
+            return
+        if self.device != 0 and slot < len(self.worker_cmd_pools) and self.worker_cmd_pools[slot] != 0:
+            var fn_reset_pool = (
+                self.fn_reset_command_pool if self.fn_reset_command_pool != 0 else self.device_call("vkResetCommandPool")
+            )
+            if fn_reset_pool != 0:
+                _ = call3(fn_reset_pool, self.device, self.worker_cmd_pools[slot], 0)
+        if slot < len(self.recorder_pool):
+            self.recorder_pool[slot].rewind()
+            self.recorder_pool[slot].batch.clear()
+
+    def end_commands(mut self, slot: Int) -> Bool:
+        """Ends recording on `command_buffers[slot]` so it can be batched into `submit_cmd_buffers2_timeline`."""
+        if self.device == 0 or slot < 0 or slot >= len(self.command_buffers):
+            return False
+        var cb = self.command_buffers[slot]
+        if cb == 0 or self.fn_end_commands == 0:
+            return False
+        return self.check(call1(self.fn_end_commands, cb), "vkEndCommandBuffer")
 
     def begin_worker_command_buffer(mut self, worker_slot: Int) -> Int:
         """Begins recording on `worker_cmd_buffers[worker_slot]` and returns its `VkCommandBuffer` handle (0 on error)."""
@@ -3737,18 +3839,22 @@ struct VulkanGpu(Movable):
             return self.fail("transfer queue wait timed out")
         return self.check(result, "vkWaitSemaphores(transfer)")
 
-    def _queue_submit2_impl(
+    def _queue_submit2_multi_impl(
         mut self,
         queue: Int,
-        cmd_buffer: Int,
+        cmd_buffers: List[Int],
         waits: List[VkSubmit2SemaphoreDesc],
         signals: List[VkSubmit2SemaphoreDesc],
         label: String = "vkQueueSubmit2",
     ) -> Bool:
-        """Submits `cmd_buffer` using Vulkan 1.3 `vkQueueSubmit2` (`VkSubmitInfo2` + 64-bit `VkPipelineStageFlags2`)."""
+        """Submits 1..N command buffers in a single Vulkan 1.3 `vkQueueSubmit2` (`VkSubmitInfo2`) call."""
         self.rewind()
         var n_w = len(waits)
         var n_s = len(signals)
+        var n_c = 0
+        for i in range(len(cmd_buffers)):
+            if cmd_buffers[i] != 0:
+                n_c += 1
         var wait_ptr = self.scratch(n_w * 48) if n_w > 0 else 0
         for i in range(n_w):
             ref w = waits[i]
@@ -3758,10 +3864,16 @@ struct VulkanGpu(Movable):
             put64(p + 24, Int(w.value))
             put64(p + 32, w.stage_mask)
             put32(p + 40, w.device_index)
-        var cmd_info = self.scratch(32)
-        put32(cmd_info, TYPE_COMMAND_BUFFER_SUBMIT_INFO)
-        put64(cmd_info + 16, cmd_buffer)
-        put32(cmd_info + 24, 0)
+        var cmd_ptr = self.scratch(n_c * 32) if n_c > 0 else 0
+        var ci = 0
+        for i in range(len(cmd_buffers)):
+            var cb = cmd_buffers[i]
+            if cb != 0:
+                var cp = cmd_ptr + ci * 32
+                put32(cp, TYPE_COMMAND_BUFFER_SUBMIT_INFO)
+                put64(cp + 16, cb)
+                put32(cp + 24, 0)
+                ci += 1
         var sig_ptr = self.scratch(n_s * 48) if n_s > 0 else 0
         for i in range(n_s):
             ref sg = signals[i]
@@ -3776,14 +3888,76 @@ struct VulkanGpu(Movable):
         put32(info2 + 16, 0)
         put32(info2 + 20, UInt32(n_w))
         put64(info2 + 24, wait_ptr)
-        put32(info2 + 32, 1)
-        put64(info2 + 40, cmd_info)
+        put32(info2 + 32, UInt32(n_c))
+        put64(info2 + 40, cmd_ptr)
         put32(info2 + 48, UInt32(n_s))
         put64(info2 + 56, sig_ptr)
         if not self.check(call4(self.fn_queue_submit2, queue, 1, info2, 0), label):
             return False
         self.sync2_submits_count += 1
         return True
+
+    def _queue_submit2_impl(
+        mut self,
+        queue: Int,
+        cmd_buffer: Int,
+        waits: List[VkSubmit2SemaphoreDesc],
+        signals: List[VkSubmit2SemaphoreDesc],
+        label: String = "vkQueueSubmit2",
+    ) -> Bool:
+        """Submits `cmd_buffer` using Vulkan 1.3 `vkQueueSubmit2` (`VkSubmitInfo2` + 64-bit `VkPipelineStageFlags2`)."""
+        var cbs = List[Int](capacity=1)
+        cbs.append(cmd_buffer)
+        return self._queue_submit2_multi_impl(queue, cbs, waits, signals, label)
+
+    def submit_cmd_buffers2(
+        mut self,
+        cmd_buffers: List[Int],
+        waits: List[VkSubmit2SemaphoreDesc],
+        signals: List[VkSubmit2SemaphoreDesc],
+        use_side_queue: Bool = False,
+    ) -> Bool:
+        """Submits one or more already-ended command buffers (e.g. from pooled `CommandRecorder`s) via `vkQueueSubmit2`."""
+        if self._submit_blocked():
+            return False
+        var q = self.side_queue if (use_side_queue and self.has_side_queue()) else self.queue
+        if self.has_sync2 and self.fn_queue_submit2 != 0:
+            if (not use_side_queue) and self.pending_transfer_wait_value != 0 and self.has_transfer_queue():
+                var tw = self.pending_transfer_wait_value
+                self.pending_transfer_wait_value = 0
+                var ws2 = waits.copy()
+                ws2.append(
+                    VkSubmit2SemaphoreDesc(
+                        self.transfer_timeline,
+                        tw,
+                        PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER | PIPELINE_TRANSFER,
+                        0,
+                    )
+                )
+                return self._queue_submit2_multi_impl(q, cmd_buffers, ws2, signals, "vkQueueSubmit2(multi-cmd)")
+            return self._queue_submit2_multi_impl(q, cmd_buffers, waits, signals, "vkQueueSubmit2(multi-cmd)")
+        return self.fail("vkQueueSubmit2 not available on this device")
+
+    def submit_cmd_buffers2_timeline(
+        mut self,
+        cmd_buffers: List[Int],
+        waits: List[VkSubmit2SemaphoreDesc],
+        extra_signals: List[VkSubmit2SemaphoreDesc] = List[VkSubmit2SemaphoreDesc](),
+        use_side_queue: Bool = False,
+    ) -> UInt64:
+        """Submits 1..N already-ended command buffers via `submit_cmd_buffers2` and advances the queue timeline."""
+        var is_side = use_side_queue and self.has_side_queue()
+        var value = self.side_next if is_side else self.next_signal
+        var tl_sem = self.side_timeline if is_side else self.timeline
+        var sigs = extra_signals.copy()
+        sigs.append(VkSubmit2SemaphoreDesc(tl_sem, value, PIPELINE_ALL_COMMANDS, 0))
+        if not self.submit_cmd_buffers2(cmd_buffers, waits, sigs, use_side_queue=is_side):
+            return 0
+        if is_side:
+            self.side_next += 1
+        else:
+            self.next_signal += 1
+        return value
 
     def submit_cmd_buffer2(
         mut self,
@@ -3793,12 +3967,9 @@ struct VulkanGpu(Movable):
         use_side_queue: Bool = False,
     ) -> Bool:
         """Submits an already-ended command buffer (e.g. from `CommandRecorder`) via `vkQueueSubmit2`."""
-        if self._submit_blocked():
-            return False
-        var q = self.side_queue if (use_side_queue and self.has_side_queue()) else self.queue
-        if self.has_sync2 and self.fn_queue_submit2 != 0:
-            return self._queue_submit2_impl(q, cmd_buffer, waits, signals, "vkQueueSubmit2(cmd)")
-        return self.fail("vkQueueSubmit2 not available on this device")
+        var cbs = List[Int](capacity=1)
+        cbs.append(cmd_buffer)
+        return self.submit_cmd_buffers2(cbs, waits, signals, use_side_queue=use_side_queue)
 
     def submit_side(
         mut self,
@@ -3898,12 +4069,25 @@ struct VulkanGpu(Movable):
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
         var value = self.next_signal
+        var xfer_wait_val = UInt64(0)
+        if self.pending_transfer_wait_value != 0 and self.has_transfer_queue():
+            xfer_wait_val = self.pending_transfer_wait_value
+            self.pending_transfer_wait_value = 0
         if self.has_sync2 and self.fn_queue_submit2 != 0:
             var ws = List[VkSubmit2SemaphoreDesc]()
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
             if wait_semaphore2 != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore2, wait_value2, wait_stage2, 0))
+            if xfer_wait_val != 0 and wait_semaphore != self.transfer_timeline and wait_semaphore2 != self.transfer_timeline:
+                ws.append(
+                    VkSubmit2SemaphoreDesc(
+                        self.transfer_timeline,
+                        xfer_wait_val,
+                        PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER | PIPELINE_TRANSFER,
+                        0,
+                    )
+                )
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if not self._queue_submit2_impl(self.queue, self.command_buffers[frame], ws, ss, "vkQueueSubmit2(wait)"):
@@ -4864,10 +5048,23 @@ struct VulkanGpu(Movable):
         if not self.check(call1(self.fn_end_commands, self.command_buffers[frame]), "vkEndCommandBuffer"):
             return 0
         var value = self.next_signal
+        var xfer_wait_val = UInt64(0)
+        if self.pending_transfer_wait_value != 0 and self.has_transfer_queue():
+            xfer_wait_val = self.pending_transfer_wait_value
+            self.pending_transfer_wait_value = 0
         if self.has_sync2 and self.fn_queue_submit2 != 0:
             var ws = List[VkSubmit2SemaphoreDesc]()
             if wait_semaphore != 0:
                 ws.append(VkSubmit2SemaphoreDesc(wait_semaphore, wait_value, wait_stage, 0))
+            if xfer_wait_val != 0 and wait_semaphore != self.transfer_timeline:
+                ws.append(
+                    VkSubmit2SemaphoreDesc(
+                        self.transfer_timeline,
+                        xfer_wait_val,
+                        PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER | PIPELINE_TRANSFER,
+                        0,
+                    )
+                )
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
             if signal_semaphore != 0:
@@ -5885,11 +6082,24 @@ struct VulkanGpu(Movable):
             return 0
         var value = self.next_signal
         var has_extra = extra_wait_sem != 0 and extra_wait_val > 0
+        var xfer_wait_val = UInt64(0)
+        if self.pending_transfer_wait_value != 0 and self.has_transfer_queue():
+            xfer_wait_val = self.pending_transfer_wait_value
+            self.pending_transfer_wait_value = 0
         if self.has_sync2 and self.fn_queue_submit2 != 0:
             var ws = List[VkSubmit2SemaphoreDesc]()
             ws.append(VkSubmit2SemaphoreDesc(self.acquire_semaphores[frame], UInt64(0), wait_stage, 0))
             if has_extra:
                 ws.append(VkSubmit2SemaphoreDesc(extra_wait_sem, extra_wait_val, extra_wait_stage, 0))
+            if xfer_wait_val != 0 and (not has_extra or extra_wait_sem != self.transfer_timeline):
+                ws.append(
+                    VkSubmit2SemaphoreDesc(
+                        self.transfer_timeline,
+                        xfer_wait_val,
+                        PIPELINE_COMPUTE | PIPELINE_FRAGMENT_SHADER | PIPELINE_TRANSFER,
+                        0,
+                    )
+                )
             var ss = List[VkSubmit2SemaphoreDesc]()
             ss.append(VkSubmit2SemaphoreDesc(self.timeline, value, PIPELINE_ALL_COMMANDS, 0))
             ss.append(VkSubmit2SemaphoreDesc(self.finished_semaphores[image], UInt64(0), PIPELINE_ALL_COMMANDS, 0))

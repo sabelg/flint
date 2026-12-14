@@ -211,12 +211,19 @@ struct AaaAsyncUploadQueue(Movable):
                 chosen = self.cmd_base + k
                 break
         if chosen < 0:
-            # All in flight: wait for the oldest (rare: needs more than `cmd_count` uploads per frame).
+            # All in flight: wait for the oldest main-queue upload (never wait on a transfer-queue entry!).
             self.forced_waits += 1
-            chosen = self.pending[0].cmd_index
+            var main_idx = -1
+            for pi in range(len(self.pending)):
+                if not self.pending[pi].on_transfer_queue:
+                    main_idx = pi
+                    break
+            if main_idx < 0:
+                return -1
+            chosen = self.pending[main_idx].cmd_index
             if not vk.is_device_lost():
-                _ = vk.wait(self.pending[0].fence)
-            self._retire_at(vk, 0)
+                _ = vk.wait(self.pending[main_idx].fence)
+            self._retire_at(vk, main_idx)
         if not vk.begin_commands(chosen):
             return -1
         return chosen

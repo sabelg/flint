@@ -450,17 +450,23 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
 
 
 struct SotaMlUpFrame(Movable):
-    """CPU copies of what one resolve reads: render-res HDR_OUT (8 words/px), output-res history
-    (`rgb z`, 4 words/px), jitter, sharpening and history enable. Reactive is taken as 0."""
+    """CPU copies of what one `BIND_TSR4_*` resolve reads: render-res `b_hdr` (8 words/px: rgb, depth,
+    vel_x, vel_y, oct_nx, oct_ny), optional render-res `meta` (`vel_x, vel_y, depth, reactive`, 4 words/px),
+    output-res `hist` (`rgb, conf`, 4 words/px), optional output-res `lock` (`conf, oct_nx, oct_ny, depth`,
+    4 words/px), jitter, base_alpha, norm_thresh, RCAS sharpness, and history enable."""
     var src_w: Int
     var src_h: Int
     var dst_w: Int
     var dst_h: Int
     var hdr: List[Float32]
     var hist: List[Float32]
+    var meta: List[Float32]
+    var lock: List[Float32]
     var jx: Float32
     var jy: Float32
     var sharp: Float32
+    var base_alpha: Float32
+    var norm_thresh: Float32
     var hist_on: Bool
 
     def __init__(out self, src_w: Int, src_h: Int, dst_w: Int, dst_h: Int):
@@ -470,10 +476,95 @@ struct SotaMlUpFrame(Movable):
         self.dst_h = dst_h
         self.hdr = List[Float32](length=src_w * src_h * 8, fill=0.0)
         self.hist = List[Float32](length=dst_w * dst_h * 4, fill=0.0)
+        self.meta = List[Float32]()
+        self.lock = List[Float32]()
         self.jx = 0.0
         self.jy = 0.0
         self.sharp = 0.0
+        self.base_alpha = Float32(0.08)
+        self.norm_thresh = Float32(0.05)
         self.hist_on = True
+
+
+def _src_hdr_bilinear(fr: SotaMlUpFrame, u_in: Float32, v_in: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Hardware-equivalent normalized UV bilinear fetch from render-res `fr.hdr` (`rgb, depth`)."""
+    var u = max(Float32(0.0), min(Float32(1.0), u_in))
+    var v = max(Float32(0.0), min(Float32(1.0), v_in))
+    var sw = fr.src_w
+    var sh = fr.src_h
+    var fx = max(Float32(0.0), min(u * Float32(sw) - Float32(0.5), max(Float32(0.0), Float32(sw - 1))))
+    var fy = max(Float32(0.0), min(v * Float32(sh) - Float32(0.5), max(Float32(0.0), Float32(sh - 1))))
+    var x0 = min(sw - 1, Int(floor(fx)))
+    var y0 = min(sh - 1, Int(floor(fy)))
+    var x1 = min(sw - 1, x0 + 1)
+    var y1 = min(sh - 1, y0 + 1)
+    var tx = max(Float32(0.0), min(Float32(1.0), fx - Float32(x0)))
+    var ty = max(Float32(0.0), min(Float32(1.0), fy - Float32(y0)))
+    var ws = [(Float32(1.0) - tx) * (Float32(1.0) - ty), tx * (Float32(1.0) - ty), (Float32(1.0) - tx) * ty, tx * ty]
+    var idx = [(y0 * sw + x0) * 8, (y0 * sw + x1) * 8, (y1 * sw + x0) * 8, (y1 * sw + x1) * 8]
+    var o = Array[Float32, 4](fill=0.0)
+    for c in range(4):
+        for t in range(4):
+            o[c] += fr.hdr[idx[t] + c] * ws[t]
+    return (o[0], o[1], o[2], o[3])
+
+
+def _src_meta_bilinear(fr: SotaMlUpFrame, u_in: Float32, v_in: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Hardware-equivalent normalized UV bilinear fetch of `tex_meta` (`vel_x, vel_y, depth, reactive`)."""
+    var u = max(Float32(0.0), min(Float32(1.0), u_in))
+    var v = max(Float32(0.0), min(Float32(1.0), v_in))
+    var sw = fr.src_w
+    var sh = fr.src_h
+    var fx = max(Float32(0.0), min(u * Float32(sw) - Float32(0.5), max(Float32(0.0), Float32(sw - 1))))
+    var fy = max(Float32(0.0), min(v * Float32(sh) - Float32(0.5), max(Float32(0.0), Float32(sh - 1))))
+    var x0 = min(sw - 1, Int(floor(fx)))
+    var y0 = min(sh - 1, Int(floor(fy)))
+    var x1 = min(sw - 1, x0 + 1)
+    var y1 = min(sh - 1, y0 + 1)
+    var tx = max(Float32(0.0), min(Float32(1.0), fx - Float32(x0)))
+    var ty = max(Float32(0.0), min(Float32(1.0), fy - Float32(y0)))
+    var ws = [(Float32(1.0) - tx) * (Float32(1.0) - ty), tx * (Float32(1.0) - ty), (Float32(1.0) - tx) * ty, tx * ty]
+    var o = Array[Float32, 4](fill=0.0)
+    if len(fr.meta) >= sw * sh * 4:
+        var idx = [(y0 * sw + x0) * 4, (y0 * sw + x1) * 4, (y1 * sw + x0) * 4, (y1 * sw + x1) * 4]
+        for c in range(4):
+            for t in range(4):
+                o[c] += fr.meta[idx[t] + c] * ws[t]
+    else:
+        # Derive `vel_x, vel_y, depth, reactive=0` directly from `fr.hdr` (`b_hdr[4, 5, 3]`)
+        var idx = [(y0 * sw + x0) * 8, (y0 * sw + x1) * 8, (y1 * sw + x0) * 8, (y1 * sw + x1) * 8]
+        for t in range(4):
+            o[0] += fr.hdr[idx[t] + 4] * ws[t]
+            o[1] += fr.hdr[idx[t] + 5] * ws[t]
+            o[2] += fr.hdr[idx[t] + 3] * ws[t]
+    return (o[0], o[1], o[2], o[3])
+
+
+def _dst_lock_bilinear(fr: SotaMlUpFrame, u_in: Float32, v_in: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Hardware-equivalent normalized UV bilinear fetch of `tex_lock` (`conf, oct_nx, oct_ny, prev_z`)."""
+    var u = max(Float32(0.0), min(Float32(1.0), u_in))
+    var v = max(Float32(0.0), min(Float32(1.0), v_in))
+    var dw = fr.dst_w
+    var dh = fr.dst_h
+    var fx = max(Float32(0.0), min(u * Float32(dw) - Float32(0.5), max(Float32(0.0), Float32(dw - 1))))
+    var fy = max(Float32(0.0), min(v * Float32(dh) - Float32(0.5), max(Float32(0.0), Float32(dh - 1))))
+    var x0 = min(dw - 1, Int(floor(fx)))
+    var y0 = min(dh - 1, Int(floor(fy)))
+    var x1 = min(dw - 1, x0 + 1)
+    var y1 = min(dh - 1, y0 + 1)
+    var tx = max(Float32(0.0), min(Float32(1.0), fx - Float32(x0)))
+    var ty = max(Float32(0.0), min(Float32(1.0), fy - Float32(y0)))
+    var ws = [(Float32(1.0) - tx) * (Float32(1.0) - ty), tx * (Float32(1.0) - ty), (Float32(1.0) - tx) * ty, tx * ty]
+    var o = Array[Float32, 4](fill=0.0)
+    if len(fr.lock) >= dw * dh * 4:
+        var idx = [(y0 * dw + x0) * 4, (y0 * dw + x1) * 4, (y1 * dw + x0) * 4, (y1 * dw + x1) * 4]
+        for c in range(4):
+            for t in range(4):
+                o[c] += fr.lock[idx[t] + c] * ws[t]
+        return (o[0], o[1], o[2], o[3])
+    # Fallback when `fr.lock` is omitted: derive `prev_z` from `fr.hist[3]` and match current normal
+    var h_b = _hist_bilinear(fr, u * Float32(dw), v * Float32(dh))
+    return (Float32(1.0), Float32(0.0), Float32(0.0), h_b[3])
 
 
 def _hist_bilinear(fr: SotaMlUpFrame, px_x: Float32, px_y: Float32) -> Tuple[Float32, Float32, Float32, Float32]:
@@ -505,18 +596,18 @@ def _catmull_rom_hist(fr: SotaMlUpFrame, prev_u: Float32, prev_v: Float32) -> Tu
     var fy = sy - tc1_y
     var fx2 = fx * fx
     var fy2 = fy * fy
-    var w0_x = fx * (fx * (fx * Float32(-0.5) + Float32(1.0)) + Float32(-0.5))
-    var w1_x = fx2 * (fx * Float32(1.5) + Float32(-2.5)) + Float32(1.0)
+    var w0_x = fx * (fx * (Float32(1.0) - fx * Float32(0.5)) - Float32(0.5))
+    var w1_x = fx2 * (fx * Float32(1.5) - Float32(2.5)) + Float32(1.0)
     var w2_x = fx * (fx * (fx * Float32(-1.5) + Float32(2.0)) + Float32(0.5))
-    var w3_x = fx2 * (fx * Float32(0.5) + Float32(-0.5))
-    var w0_y = fy * (fy * (fy * Float32(-0.5) + Float32(1.0)) + Float32(-0.5))
-    var w1_y = fy2 * (fy * Float32(1.5) + Float32(-2.5)) + Float32(1.0)
+    var w3_x = fx2 * (fx * Float32(0.5) - Float32(0.5))
+    var w0_y = fy * (fy * (Float32(1.0) - fy * Float32(0.5)) - Float32(0.5))
+    var w1_y = fy2 * (fy * Float32(1.5) - Float32(2.5)) + Float32(1.0)
     var w2_y = fy * (fy * (fy * Float32(-1.5) + Float32(2.0)) + Float32(0.5))
-    var w3_y = fy2 * (fy * Float32(0.5) + Float32(-0.5))
+    var w3_y = fy2 * (fy * Float32(0.5) - Float32(0.5))
     var w12_x = w1_x + w2_x
     var w12_y = w1_y + w2_y
-    var tc12_x = tc1_x + w2_x / max(Float32(1e-5), w12_x)
-    var tc12_y = tc1_y + w2_y / max(Float32(1e-5), w12_y)
+    var tc12_x = tc1_x + w2_x / max(Float32(1e-4), w12_x)
+    var tc12_y = tc1_y + w2_y / max(Float32(1e-4), w12_y)
     var t_n = _hist_bilinear(fr, tc12_x, tc1_y - Float32(1.0))
     var t_w = _hist_bilinear(fr, tc1_x - Float32(1.0), tc12_y)
     var t_c = _hist_bilinear(fr, tc12_x, tc12_y)
@@ -527,7 +618,7 @@ def _catmull_rom_hist(fr: SotaMlUpFrame, prev_u: Float32, prev_v: Float32) -> Tu
     var wc = w12_x * w12_y
     var we = w3_x * w12_y
     var wsv = w12_x * w3_y
-    var inv_tw = Float32(1.0) / max(Float32(1e-5), wn + ww + wc + we + wsv)
+    var inv_tw = Float32(1.0) / max(Float32(1e-4), wn + ww + wc + we + wsv)
     var r = max(Float32(0.0), (t_n[0] * wn + t_w[0] * ww + t_c[0] * wc + t_e[0] * we + t_s[0] * wsv) * inv_tw)
     var g = max(Float32(0.0), (t_n[1] * wn + t_w[1] * ww + t_c[1] * wc + t_e[1] * we + t_s[1] * wsv) * inv_tw)
     var b = max(Float32(0.0), (t_n[2] * wn + t_w[2] * ww + t_c[2] * wc + t_e[2] * we + t_s[2] * wsv) * inv_tw)
@@ -535,120 +626,168 @@ def _catmull_rom_hist(fr: SotaMlUpFrame, prev_u: Float32, prev_v: Float32) -> Tu
 
 
 def sota_ml_upscale_cpu_pixel(w: SotaMlUpWeights, fr: SotaMlUpFrame, dx: Int, dy: Int) -> Tuple[Float32, Float32, Float32]:
-    """CPU reference of `sota_ml_upscale_shader` for one output pixel (reactive = 0)."""
-    var sw = fr.src_w
-    var shh = fr.src_h
+    """Exact CPU twin of `sota_ml_upscale_shader` (`BIND_TSR4_*` 5-tap Blackman-Harris-like current kernel,
+    3x3 Karis YCoCg moments, `tex_meta`/`tex_lock` normal+depth lock, baked MLP `(gamma, w_cur)`,
+    Karis-tonemapped temporal blend, and 5-tap RCAS sharpening)."""
+    var sw = max(1, fr.src_w)
+    var sh = max(1, fr.src_h)
     var f_sw = Float32(sw)
-    var f_sh = Float32(shh)
-    var f_dw = Float32(fr.dst_w)
-    var f_dh = Float32(fr.dst_h)
-    var uv_u = (Float32(dx) + Float32(0.5)) / f_dw
-    var uv_v = (Float32(dy) + Float32(0.5)) / f_dh
-    var fx_raw = uv_u * f_sw + fr.jx - Float32(0.5)
-    var fy_raw = uv_v * f_sh - fr.jy - Float32(0.5)
-    var fx = max(Float32(0.0), min(fx_raw, max(Float32(0.0), f_sw - Float32(1.0))))
-    var fy = max(Float32(0.0), min(fy_raw, max(Float32(0.0), f_sh - Float32(1.0))))
-    var ix0 = min(sw - 1, Int(floor(fx)))
-    var iy0 = min(shh - 1, Int(floor(fy)))
-    var ix1 = min(sw - 1, ix0 + 1)
-    var iy1 = min(shh - 1, iy0 + 1)
-    var tx = max(Float32(0.0), min(Float32(1.0), fx - Float32(ix0)))
-    var ty = max(Float32(0.0), min(Float32(1.0), fy - Float32(iy0)))
+    var f_sh = Float32(sh)
+    var f_dw = Float32(max(1, fr.dst_w))
+    var f_dh = Float32(max(1, fr.dst_h))
+    var inv_rw = Float32(1.0) / f_sw
+    var inv_rh = Float32(1.0) / f_sh
+    var u = (Float32(dx) + Float32(0.5)) / f_dw
+    var v = (Float32(dy) + Float32(0.5)) / f_dh
+
+    var fx_raw = u * f_sw + fr.jx - Float32(0.5)
+    var fy_raw = v * f_sh - fr.jy - Float32(0.5)
     var near_x = floor(fx_raw + Float32(0.5))
     var near_y = floor(fy_raw + Float32(0.5))
     var sdx = fx_raw - near_x
     var sdy = fy_raw - near_y
     var sub_d2 = min(Float32(1.0), sdx * sdx + sdy * sdy)
-    var ps = [(iy0 * sw + ix0) * 8, (iy0 * sw + ix1) * 8, (iy1 * sw + ix0) * 8, (iy1 * sw + ix1) * 8]
-    var bw = [(Float32(1.0) - tx) * (Float32(1.0) - ty), tx * (Float32(1.0) - ty), (Float32(1.0) - tx) * ty, tx * ty]
-    var cur = Array[Float32, 3](fill=0.0)
-    for c in range(3):
-        for t in range(4):
-            cur[c] += fr.hdr[ps[t] + c] * bw[t]
-    var ix_c = min(sw - 1, Int(max(Float32(0.0), near_x)))
-    var iy_c = min(shh - 1, Int(max(Float32(0.0), near_y)))
-    var best_p = (iy_c * sw + ix_c) * 8
-    var best_z = fr.hdr[best_p + 3]
-    var swk = Float32(0.0)
+
+    var u_cur = max(Float32(0.0), min(Float32(1.0), fr.jx * inv_rw + u))
+    var v_cur = max(Float32(0.0), min(Float32(1.0), -fr.jy * inv_rh + v))
+
+    # 3x3 hardware-bilinear neighborhood around unjittered current pixel (exact match to `sota_ml_upscale_shader`)
+    var c_mid = _src_hdr_bilinear(fr, u_cur, v_cur)
+    var c_l = _src_hdr_bilinear(fr, u_cur - inv_rw, v_cur)
+    var c_r = _src_hdr_bilinear(fr, u_cur + inv_rw, v_cur)
+    var c_t = _src_hdr_bilinear(fr, u_cur, v_cur - inv_rh)
+    var c_b = _src_hdr_bilinear(fr, u_cur, v_cur + inv_rh)
+    var c_tl = _src_hdr_bilinear(fr, u_cur - inv_rw, v_cur - inv_rh)
+    var c_tr = _src_hdr_bilinear(fr, u_cur + inv_rw, v_cur - inv_rh)
+    var c_bl = _src_hdr_bilinear(fr, u_cur - inv_rw, v_cur + inv_rh)
+    var c_br = _src_hdr_bilinear(fr, u_cur + inv_rw, v_cur + inv_rh)
+
+    var cur_r = c_mid[0] * Float32(0.52) + (c_l[0] + c_r[0] + c_t[0] + c_b[0]) * Float32(0.12)
+    var cur_g = c_mid[1] * Float32(0.52) + (c_l[1] + c_r[1] + c_t[1] + c_b[1]) * Float32(0.12)
+    var cur_b = c_mid[2] * Float32(0.52) + (c_l[2] + c_r[2] + c_t[2] + c_b[2]) * Float32(0.12)
+
+    # Karis-weighted 3x3 YCoCg moments
+    var taps = [c_mid, c_l, c_r, c_t, c_b, c_tl, c_tr, c_bl, c_br]
+    var sum_wk = Float32(0.0)
     var m1 = Array[Float32, 3](fill=0.0)
     var m2 = Array[Float32, 3](fill=0.0)
-    var mn = Array[Float32, 3](fill=1e9)
-    var mx = Array[Float32, 3](fill=-1e9)
-    var lap = Array[Float32, 3](fill=0.0)
-    for ny in range(-1, 2):
-        for nx in range(-1, 2):
-            var sx_n = max(0, min(sw - 1, ix_c + nx))
-            var sy_n = max(0, min(shh - 1, iy_c + ny))
-            var np = (sy_n * sw + sx_n) * 8
-            var rgb = [fr.hdr[np], fr.hdr[np + 1], fr.hdr[np + 2]]
-            var nz = fr.hdr[np + 3]
-            if nz < best_z:
-                best_z = nz
-                best_p = np
-            for c in range(3):
-                if (nx == 0 and abs(ny) == 1) or (ny == 0 and abs(nx) == 1):
-                    lap[c] += rgb[c]
-                mn[c] = min(mn[c], rgb[c])
-                mx[c] = max(mx[c], rgb[c])
-            var yv = rgb[0] * Float32(0.25) + rgb[1] * Float32(0.5) + rgb[2] * Float32(0.25)
-            var co = (rgb[0] - rgb[2]) * Float32(0.5)
-            var cg = rgb[1] * Float32(0.5) + (rgb[0] + rgb[2]) * Float32(-0.25)
-            var wk = Float32(1.0) / (max(Float32(0.0), yv) * Float32(0.25) + Float32(1.0))
-            swk += wk
-            m1[0] += yv * wk
-            m2[0] += yv * yv * wk
-            m1[1] += co * wk
-            m2[1] += co * co * wk
-            m1[2] += cg * wk
-            m2[2] += cg * cg * wk
-    var cur_z = best_z
-    var vel_u = fr.hdr[best_p + 4]
-    var vel_v = fr.hdr[best_p + 5]
-    var sharp = Array[Float32, 3](fill=0.0)
-    var amt = max(Float32(0.0), min(Float32(1.0), fr.sharp))
-    for c in range(3):
-        var raw = (cur[c] - lap[c] * Float32(0.25)) * amt + cur[c]
-        sharp[c] = max(Float32(0.0), max(mn[c], min(raw, mx[c])))
-    var prev_u = uv_u - vel_u
-    var prev_v = uv_v - vel_v
-    if not (fr.hist_on and prev_u >= 0.0 and prev_u < 1.0 and prev_v >= 0.0 and prev_v < 1.0):
-        return (sharp[0], sharp[1], sharp[2])
-    var h = _catmull_rom_hist(fr, prev_u, prev_v)
-    var rel_dz = abs(cur_z - h[3]) / max(Float32(0.1), cur_z)
-    if not (rel_dz < Float32(0.10)):
-        return (sharp[0], sharp[1], sharp[2])
+    for ti in range(9):
+        var t_r = taps[ti][0]; var t_g = taps[ti][1]; var t_b = taps[ti][2]
+        var ty_c = t_r * Float32(0.25) + t_g * Float32(0.5) + t_b * Float32(0.25)
+        var tco_c = (t_r - t_b) * Float32(0.5)
+        var tcg_c = t_g * Float32(0.5) - (t_r + t_b) * Float32(0.25)
+        var wk = Float32(1.0) / (max(Float32(0.0), ty_c) * Float32(0.25) + Float32(1.0))
+        sum_wk += wk
+        m1[0] += ty_c * wk; m2[0] += ty_c * ty_c * wk
+        m1[1] += tco_c * wk; m2[1] += tco_c * tco_c * wk
+        m1[2] += tcg_c * wk; m2[2] += tcg_c * tcg_c * wk
+    var inv_swk = Float32(1.0) / max(Float32(1e-5), sum_wk)
+    var mu_y = m1[0] * inv_swk; var mu_co = m1[1] * inv_swk; var mu_cg = m1[2] * inv_swk
+    var sig_y = sqrt(max(Float32(1e-7), m2[0] * inv_swk - mu_y * mu_y))
+    var sig_co = sqrt(max(Float32(1e-7), m2[1] * inv_swk - mu_co * mu_co))
+    var sig_cg = sqrt(max(Float32(1e-7), m2[2] * inv_swk - mu_cg * mu_cg))
+
+    # Read render-res meta (`vel_x, vel_y, depth, reactive`)
+    var meta = _src_meta_bilinear(fr, u_cur, v_cur)
+    var vel_u = meta[0]
+    var vel_v = meta[1]
+    var cur_z = meta[2]
+    var reactive = max(Float32(0.0), min(Float32(1.0), meta[3]))
+
+    var hist_u = u - vel_u
+    var hist_v = v - vel_v
+    var in_hist = hist_u >= Float32(0.0) and hist_u < Float32(1.0) and hist_v >= Float32(0.0) and hist_v < Float32(1.0)
+    var h = _catmull_rom_hist(fr, hist_u, hist_v)
+
+    var prev_lock = _dst_lock_bilinear(fr, hist_u, hist_v)
+    var prev_nx = prev_lock[1]
+    var prev_ny = prev_lock[2]
+    var prev_z = prev_lock[3]
+    var rel_dz = abs(cur_z - prev_z) / max(Float32(0.1), cur_z)
+    var z_ok = rel_dz < Float32(0.10)
+
+    var sx_n = min(sw - 1, max(0, Int(u_cur * f_sw)))
+    var sy_n = min(sh - 1, max(0, Int(v_cur * f_sh)))
+    var src_hb = (sy_n * sw + sx_n) * 8
+    var cur_nx = fr.hdr[src_hb + 6]
+    var cur_ny = fr.hdr[src_hb + 7]
+    var n_err = abs(cur_nx - prev_nx) + abs(cur_ny - prev_ny)
+    var n_ok = (Float32(1.0) - n_err * Float32(0.5)) >= max(Float32(0.0), min(Float32(1.0), fr.norm_thresh))
+    if len(fr.lock) < fr.dst_w * fr.dst_h * 4:
+        n_ok = True
+    var valid_h = fr.hist_on and in_hist and z_ok and n_ok and reactive < Float32(0.55)
+
+    var hy_raw = h[0] * Float32(0.25) + h[1] * Float32(0.5) + h[2] * Float32(0.25)
+    var hco_raw = (h[0] - h[2]) * Float32(0.5)
+    var hcg_raw = h[1] * Float32(0.5) - (h[0] + h[2]) * Float32(0.25)
+    var d_y = hy_raw - mu_y
+    var d_co = hco_raw - mu_co
+    var d_cg = hcg_raw - mu_cg
+    var r_unit = max(
+        abs(d_y) / max(Float32(1e-4), sig_y),
+        max(abs(d_co) / max(Float32(1e-4), sig_co), abs(d_cg) / max(Float32(1e-4), sig_cg)),
+    )
     var vpx_x = vel_u * f_dw
     var vpx_y = vel_v * f_dh
     var vel_px = sqrt(vpx_x * vpx_x + vpx_y * vpx_y)
-    var inv_swk = Float32(1.0) / max(Float32(1e-5), swk)
-    var mu = Array[Float32, 3](fill=0.0)
-    var sg = Array[Float32, 3](fill=0.0)
-    for c in range(3):
-        mu[c] = m1[c] * inv_swk
-        sg[c] = sqrt(max(Float32(1e-7), m2[c] * inv_swk - mu[c] * mu[c]))
-    var hyc = [h[0] * Float32(0.25) + h[1] * Float32(0.5) + h[2] * Float32(0.25), (h[0] - h[2]) * Float32(0.5), h[1] * Float32(0.5) + (h[0] + h[2]) * Float32(-0.25)]
-    var d = Array[Float32, 3](fill=0.0)
-    var r_unit = Float32(0.0)
-    for c in range(3):
-        d[c] = hyc[c] - mu[c]
-        r_unit = max(r_unit, abs(d[c]) / max(Float32(1e-4), sg[c]))
     var f = Array[Float32, 6](fill=0.0)
     f[0] = sub_d2
     f[1] = min(vel_px * Float32(0.25), Float32(4.0))
     f[2] = min(rel_dz * Float32(10.0), Float32(4.0))
     f[3] = min(max(r_unit - Float32(1.0), Float32(0.0)), Float32(8.0)) * Float32(0.25)
-    f[4] = min(sg[0] / (max(Float32(0.0), mu[0]) + Float32(0.02)), Float32(4.0)) * Float32(0.5)
+    f[4] = min(sig_y / (max(Float32(0.0), mu_y) + Float32(0.02)), Float32(4.0)) * Float32(0.5)
     f[5] = f_sw / f_dw
     var gw = sota_ml_up_mlp_cpu(w, f)
-    var clip_s = Float32(1.0) / max(Float32(1.0), r_unit / gw[0])
-    var yc = d[0] * clip_s + mu[0]
-    var co2 = d[1] * clip_s + mu[1]
-    var cg2 = d[2] * clip_s + mu[2]
-    var tmp = yc - cg2
-    var ch = [max(Float32(0.0), tmp + co2), max(Float32(0.0), yc + cg2), max(Float32(0.0), tmp - co2)]
-    var hw = Float32(1.0) - gw[1]
-    var cw = Float32(1.0) - hw
-    return (ch[0] * hw + sharp[0] * cw, ch[1] * hw + sharp[1] * cw, ch[2] * hw + sharp[2] * cw)
+    var gamma = gw[0]
+    var w_cur = gw[1]
+
+    var clip_s = Float32(1.0) / max(Float32(1.0), r_unit / gamma)
+    var hy_c = d_y * clip_s + mu_y
+    var hco = d_co * clip_s + mu_co
+    var hcg = d_cg * clip_s + mu_cg
+    var tmp_yc = hy_c - hcg
+    var chr = max(Float32(0.0), tmp_yc + hco)
+    var chg = max(Float32(0.0), hy_c + hcg)
+    var chb = max(Float32(0.0), tmp_yc - hco)
+
+    var base_alpha = max(Float32(0.03), min(Float32(1.0), fr.base_alpha))
+    var react_atten = max(Float32(0.0), min(Float32(1.0), Float32(1.0) - reactive * Float32(1.85)))
+    var hw_ml = (Float32(1.0) - max(w_cur, base_alpha)) * react_atten
+    var blend_a = max(Float32(0.02), min(Float32(1.0), Float32(1.0) - hw_ml)) if valid_h else Float32(1.0)
+
+    # Karis-tonemapped temporal blend
+    var cur_l = cur_r * Float32(0.2126) + cur_g * Float32(0.7152) + cur_b * Float32(0.0722)
+    var hist_l = chr * Float32(0.2126) + chg * Float32(0.7152) + chb * Float32(0.0722)
+    var kc = Float32(1.0) / (Float32(1.0) + max(Float32(0.0), cur_l))
+    var kh = Float32(1.0) / (Float32(1.0) + max(Float32(0.0), hist_l))
+    var om_a = Float32(1.0) - blend_a
+    var tr_k = cur_r * kc * blend_a + chr * kh * om_a
+    var tg_k = cur_g * kc * blend_a + chg * kh * om_a
+    var tb_k = cur_b * kc * blend_a + chb * kh * om_a
+    var out_lk = tr_k * Float32(0.2126) + tg_k * Float32(0.7152) + tb_k * Float32(0.0722)
+    var inv_k = Float32(1.0) / max(Float32(0.01), Float32(1.0) - out_lk)
+    var fin_r = tr_k * inv_k
+    var fin_g = tg_k * inv_k
+    var fin_b = tb_k * inv_k
+
+    # RCAS sharpening clamped to 5-tap neighborhood
+    var rcas_sharp = max(Float32(0.0), min(Float32(1.0), fr.sharp))
+    if rcas_sharp > Float32(0.001):
+        var r_mn = min(fin_r, min(min(c_l[0], c_r[0]), min(c_t[0], c_b[0])))
+        var r_mx = max(fin_r, max(max(c_l[0], c_r[0]), max(c_t[0], c_b[0])))
+        var g_mn = min(fin_g, min(min(c_l[1], c_r[1]), min(c_t[1], c_b[1])))
+        var g_mx = max(fin_g, max(max(c_l[1], c_r[1]), max(c_t[1], c_b[1])))
+        var b_mn = min(fin_b, min(min(c_l[2], c_r[2]), min(c_t[2], c_b[2])))
+        var b_mx = max(fin_b, max(max(c_l[2], c_r[2]), max(c_t[2], c_b[2])))
+        var l_mn = r_mn * Float32(0.25) + g_mn * Float32(0.5) + b_mn * Float32(0.25)
+        var l_mx = r_mx * Float32(0.25) + g_mx * Float32(0.5) + b_mx * Float32(0.25)
+        var peak_w = max(Float32(0.0), min(Float32(0.25), l_mn / max(Float32(1e-4), l_mx * Float32(4.0)))) * rcas_sharp
+        var w_neg = -peak_w
+        var inv_w_rcas = Float32(1.0) / max(Float32(0.1), w_neg * Float32(4.0) + Float32(1.0))
+        fin_r = max(r_mn, min(r_mx, ((c_l[0] + c_r[0] + c_t[0] + c_b[0]) * w_neg + fin_r) * inv_w_rcas))
+        fin_g = max(g_mn, min(g_mx, ((c_l[1] + c_r[1] + c_t[1] + c_b[1]) * w_neg + fin_g) * inv_w_rcas))
+        fin_b = max(b_mn, min(b_mx, ((c_l[2] + c_r[2] + c_t[2] + c_b[2]) * w_neg + fin_b) * inv_w_rcas))
+    return (fin_r, fin_g, fin_b)
 
 
 # ============================================================================

@@ -270,6 +270,58 @@ def build_blas_triangles_ex(
     return out^
 
 
+def query_blas_scratch_sizes(
+    mut vk: VulkanGpu,
+    max_vertex: Int,
+    triangle_count: Int,
+    vertex_stride: Int = 48,
+    opaque: Bool = True,
+) -> Tuple[Int, Int]:
+    """Queries exact `VkAccelerationStructureBuildSizesInfoKHR` `(buildScratchSize, updateScratchSize)`
+    for an updatable triangle BLAS (256-byte aligned, minimum 4096 bytes)."""
+    if not vk.has_ray_query or vk.device == 0 or triangle_count <= 0:
+        var est = max(4096, (triangle_count * 256 + 255) & ~255)
+        return (est, max(4096, (triangle_count * 128 + 255) & ~255))
+    var geom_flags = UInt32(1) if opaque else UInt32(0)  # VK_GEOMETRY_OPAQUE_BIT_KHR
+    var as_flags = BUILD_AS_PREFER_FAST_TRACE_KHR | BUILD_AS_ALLOW_UPDATE_KHR
+    vk.rewind()
+    var geom = vk.scratch(96)
+    put32(geom, TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR)
+    put32(geom + 16, GEOMETRY_TYPE_TRIANGLES_KHR)
+    put32(geom + 24 + 0, TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR)
+    put32(geom + 24 + 16, FORMAT_R32G32B32_SFLOAT)
+    put64(geom + 24 + 24, 0)
+    put64(geom + 24 + 32, vertex_stride)
+    put32(geom + 24 + 40, UInt32(max(0, max_vertex)))
+    put32(geom + 24 + 44, INDEX_TYPE_UINT32)
+    put64(geom + 24 + 48, 0)
+    put32(geom + 88, geom_flags)
+
+    var build_info = vk.scratch(80)
+    put32(build_info, TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR)
+    put32(build_info + 16, AS_TYPE_BOTTOM_LEVEL_KHR)
+    put32(build_info + 20, as_flags)
+    put32(build_info + 24, BUILD_AS_MODE_BUILD_KHR)
+    put32(build_info + 48, 1)
+    put64(build_info + 56, geom)
+
+    var prim_cnt = vk.scratch(8)
+    put32(prim_cnt, UInt32(triangle_count))
+    var sizes = vk.scratch(40)
+    put32(sizes, TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR)
+    _ = call5(
+        vk.device_call("vkGetAccelerationStructureBuildSizesKHR"),
+        vk.device,
+        BUILD_AS_TYPE_DEVICE_KHR,
+        build_info,
+        prim_cnt,
+        sizes,
+    )
+    var update_sz = max(4096, (get64(sizes + 24) + 511) & ~255)
+    var build_sz = max(4096, (get64(sizes + 32) + 511) & ~255)
+    return (build_sz, update_sz)
+
+
 def ensure_tlas_capacity_mixed_opaque(
     mut vk: VulkanGpu,
     mut tlas: VulkanAccelStruct,
@@ -428,6 +480,8 @@ struct BvhLifecycleManager(Movable):
     var blas_consecutive_refits: List[Int]
     var blas_sah_rebuilds_total: Int
     var blas_sah_rebuilds_this_frame: Int
+    var mesh_build_scratch_bytes: List[Int]
+    var mesh_update_scratch_bytes: List[Int]
 
     def __init__(out self, query_cap: Int = 256, proxy_lod_distance_m: Float32 = 45.0, sah_rebuild_interval: Int = 32):
         self.query_pool = 0
@@ -454,6 +508,8 @@ struct BvhLifecycleManager(Movable):
         self.blas_consecutive_refits = List[Int]()
         self.blas_sah_rebuilds_total = 0
         self.blas_sah_rebuilds_this_frame = 0
+        self.mesh_build_scratch_bytes = List[Int]()
+        self.mesh_update_scratch_bytes = List[Int]()
 
     def ensure_query_pool(mut self, mut vk: VulkanGpu) -> Bool:
         if self.query_pool != 0:
@@ -598,6 +654,42 @@ struct BvhLifecycleManager(Movable):
 
     def required_refit_scratch_bytes(self) -> Int:
         return max(4096, self.refit_scratch_cursor + 256)
+
+    def set_mesh_blas_scratch_sizes(mut self, mesh_id: Int, build_bytes: Int, update_bytes: Int):
+        """Records exact `vkGetAccelerationStructureBuildSizesKHR` `(buildScratchSize, updateScratchSize)` for `mesh_id`."""
+        if mesh_id < 0:
+            return
+        while len(self.mesh_build_scratch_bytes) <= mesh_id:
+            self.mesh_build_scratch_bytes.append(0)
+        while len(self.mesh_update_scratch_bytes) <= mesh_id:
+            self.mesh_update_scratch_bytes.append(0)
+        self.mesh_build_scratch_bytes[mesh_id] = max(256, (build_bytes + 255) & ~255)
+        self.mesh_update_scratch_bytes[mesh_id] = max(256, (update_bytes + 255) & ~255)
+
+    def get_mesh_blas_scratch_size(self, mesh_id: Int, do_sah: Bool, triangle_count: Int) -> Int:
+        """Returns exact queried scratch bytes for `mesh_id` (or conservative triangle-count estimate if uncached)."""
+        if mesh_id >= 0:
+            if do_sah and mesh_id < len(self.mesh_build_scratch_bytes) and self.mesh_build_scratch_bytes[mesh_id] > 0:
+                return self.mesh_build_scratch_bytes[mesh_id]
+            if (not do_sah) and mesh_id < len(self.mesh_update_scratch_bytes) and self.mesh_update_scratch_bytes[mesh_id] > 0:
+                return self.mesh_update_scratch_bytes[mesh_id]
+        return max(65536, triangle_count * (256 if do_sah else 128))
+
+    def query_and_cache_blas_scratch_sizes(
+        mut self,
+        mut vk: VulkanGpu,
+        mesh_id: Int,
+        max_vertex: Int,
+        triangle_count: Int,
+        vertex_stride: Int = 48,
+        opaque: Bool = True,
+    ) -> Tuple[Int, Int]:
+        """Queries exact `(buildScratchSize, updateScratchSize)` via `vkGetAccelerationStructureBuildSizesKHR`
+        and caches them for `mesh_id`."""
+        var sz = query_blas_scratch_sizes(vk, max_vertex, triangle_count, vertex_stride=vertex_stride, opaque=opaque)
+        if mesh_id >= 0 and (sz[0] > 0 or sz[1] > 0):
+            self.set_mesh_blas_scratch_sizes(mesh_id, sz[0], sz[1])
+        return sz
 
     def begin_frame_sah_budget(mut self):
         """Resets the per-frame staggered SAH rebuild budget at the start of each frame."""
