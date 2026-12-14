@@ -1,14 +1,18 @@
 <!doctype html>
 <html lang="es">
-  <meta charset="utf-8" /><meta
+  <link rel="icon" href="data:," /><meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1"
   />
   <title>Flint Studio</title
   ><link rel="stylesheet" href="/ui/studio.css" />
   <header>
-    <a class="brand" href="/">Flint<span> / Studio</span></a
-    ><a href="/docs">API ↗</a>
+    <a class="brand" href="/">Flint<span> / Studio</span></a>
+    <nav aria-label="Espacio de trabajo">
+      <button id="library" aria-pressed="true">Proyectos</button
+      ><button id="inspector" aria-pressed="true">Inspector</button
+      ><a href="/docs">API ↗</a>
+    </nav>
   </header>
   <main>
     <section id="login" hidden>
@@ -26,7 +30,7 @@
     </section>
     <div id="studio" hidden>
       <section class="workspace">
-        <aside>
+        <aside class="library">
           <h2>Proyectos</h2>
           <nav id="projects"></nav>
           <form id="newproject">
@@ -38,13 +42,16 @@
             ><button>Crear proyecto</button>
           </form>
         </aside>
-        <article>
+        <section class="viewport">
           <h1 id="title">Mis proyectos</h1>
+          <div id="preview"></div>
+        </section>
+        <article aria-label="Inspector">
           <div id="active" hidden>
             <div class="tabs">
               <button data-tab="capturar">Capturas</button
               ><button data-tab="personalizar">Personalización</button
-              ><button data-tab="resultados">Resultados</button
+              ><button data-tab="resultados">Recursos</button
               ><button data-tab="laboratorio">Laboratorio</button>
             </div>
             <section id="capturar">
@@ -107,7 +114,13 @@
                 <label
                   >Procesamiento<select id="op">
                     <option value="reconstructions">
-                      Reconstruir puntos desde fotografías
+                      Estimar cámaras y puntos dispersos
+                    </option>
+                    <option value="foreground-masks">
+                      Segmentar objeto dentro de un rectángulo
+                    </option>
+                    <option value="video-frames">
+                      Extraer fotografías de un vídeo
                     </option>
                     <option value="analysis">
                       Analizar fotografías y EXIF
@@ -120,6 +133,10 @@
                     </option>
                   </select></label
                 >
+                <label id="maskLabel" hidden
+                  >Rectángulo del objeto (izquierda, arriba, derecha, abajo
+                  entre 0 y 1)<input id="maskBox" value="0.1,0.1,0.9,0.9"
+                /></label>
                 <fieldset id="geo" hidden>
                   <legend>Referencia de elevación</legend>
                   <label
@@ -148,7 +165,14 @@
             </section>
             <section id="personalizar" hidden>
               <form id="customform">
-                <h2>Diseño cilíndrico</h2>
+                <h2>Personalizar producto</h2>
+                <label
+                  >Producto<select id="shape">
+                    <option value="tumbler">Termo con tapa</option>
+                    <option value="bottle">Botella</option>
+                    <option value="cylinder">Cilindro</option>
+                  </select></label
+                >
                 <div class="row">
                   <label
                     >Diámetro (mm)<input
@@ -159,7 +183,7 @@
                       max="500"
                       step="any" /></label
                   ><label
-                    >Altura (mm)<input
+                    >Altura imprimible (mm)<input
                       id="height"
                       type="number"
                       value="165"
@@ -207,6 +231,12 @@
                 /></label>
                 <div class="row">
                   <label
+                    >Desplazamiento vertical (mm)<input
+                      id="offsetY"
+                      type="number"
+                      value="0"
+                      step="0.1" /></label
+                  ><label
                     >Tipografía<select id="font">
                       <option value="sans">Sans</option>
                       <option value="serif">Serif</option>
@@ -223,7 +253,9 @@
                 </div>
                 <label
                   >Material<select id="material">
-                    <option value="metal">Metal</option>
+                    <option value="matte">Metal negro mate</option>
+                    <option value="metal">Acero cepillado</option>
+                    <option value="polished">Metal pulido</option>
                     <option value="wood">Madera</option>
                     <option value="leather">Cuero</option>
                     <option value="plastic">Plástico</option>
@@ -241,7 +273,6 @@
             </section>
             <section id="resultados" hidden>
               <div id="jobs"></div>
-              <div id="preview"></div>
             </section>
           </div>
         </article>

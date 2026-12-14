@@ -1,6 +1,6 @@
 <!doctype html>
 <html lang="es">
-  <meta charset="utf-8" /><meta
+  <link rel="icon" href="data:," /><meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1"
   />
@@ -58,6 +58,44 @@
     label {
       margin-right: 5px;
     }
+    #viewtools {
+      position: absolute;
+      z-index: 4;
+      top: 12px;
+      right: 12px;
+      display: flex;
+      gap: 5px;
+    }
+    #viewtools select,
+    button {
+      border: 1px solid #aeb9b4;
+      border-radius: 5px;
+      background: #f3f5f0;
+      color: #142a27;
+      padding: 7px;
+    }
+    aside {
+      max-width: 48%;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    footer {
+      display: flex;
+      gap: 5px;
+      align-items: center;
+      flex-wrap: wrap;
+    }
+    @media (max-width: 670px) {
+      #viewtools {
+        top: 48px;
+        left: 10px;
+        right: auto;
+      }
+      aside {
+        max-width: 92%;
+      }
+    }
   </style>
   <script type="importmap">
     {
@@ -72,8 +110,39 @@
     <aside>
       <strong>Flint</strong> / <span id="label">Cargando modelo…</span>
     </aside>
+    <nav id="viewtools">
+      <select id="layers" hidden aria-label="Representación">
+        <option value="hybrid">Híbrida</option>
+        <option value="mesh">Malla</option>
+        <option value="splat">Gaussianas</option></select
+      ><select id="angle" aria-label="Cámara">
+        <option value="home">Cámara inicial</option>
+        <option value="front">Frente</option>
+        <option value="rear">Posterior</option>
+        <option value="side">Lateral</option>
+        <option value="top">Superior</option>
+        <option value="iso">Isométrica</option>
+      </select>
+      <select id="look" aria-label="Iluminación">
+        <option value="photo">Apariencia capturada</option>
+        <option value="showroom">Showroom</option>
+        <option value="product">Producto</option>
+        <option value="outside">Exterior</option>
+        <option value="inspect">Inspección</option></select
+      ><button id="full" title="Pantalla completa">⛶</button>
+    </nav>
     <footer>
-      <button id="frame">Encuadrar</button>
+      <button id="frame">Encuadrar</button
+      ><button
+        id="walk"
+        aria-pressed="false"
+        title="Avanzar con W/S, desplazarse con A/D"
+      >
+        Recorrer</button
+      ><select hidden id="part" aria-label="Componente"></select
+      ><button id="dragDesign" hidden aria-pressed="false">Mover diseño</button
+      ><button id="saveDesign" hidden>Guardar posición</button
+      ><button hidden id="measure">Medir</button>
       <label hidden id="anim"
         >Apertura
         <input id="progress" type="range" min="0" max="100" value="0" /></label

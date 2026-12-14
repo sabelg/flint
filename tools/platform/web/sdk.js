@@ -26,6 +26,7 @@ class FlintViewer extends HTMLElement {
     const iframe = document.createElement("iframe");
     iframe.title = "Flint 3D";
     iframe.style = "width:100%;height:100%;min-height:280px;border:0";
+    iframe.allowFullscreen = true;
     iframe.referrerPolicy = "no-referrer";
     this.send = (command, value) =>
       iframe.contentWindow?.postMessage(
@@ -35,6 +36,12 @@ class FlintViewer extends HTMLElement {
     let interval,
       count = 0;
     const receive = (e) => {
+      if (
+        e.origin === url.origin &&
+        e.source === iframe.contentWindow &&
+        e.data?.type === "flint-design"
+      )
+        this.dispatchEvent(new CustomEvent("flint-design", { detail: e.data }));
       if (
         e.origin === url.origin &&
         e.source === iframe.contentWindow &&
@@ -62,6 +69,21 @@ class FlintViewer extends HTMLElement {
   }
   frame() {
     this.send?.("frame");
+  }
+  camera(view) {
+    this.send?.("camera", view);
+  }
+  lighting(preset) {
+    this.send?.("lighting", preset);
+  }
+  orbit(degrees) {
+    this.send?.("orbit", degrees);
+  }
+  zoom(factor) {
+    this.send?.("zoom", factor);
+  }
+  component(name, fraction) {
+    this.send?.("component", { name, fraction });
   }
   setPose(fraction) {
     this.send?.("pose", fraction);

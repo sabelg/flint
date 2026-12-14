@@ -1,8 +1,41 @@
 const el = (id) => document.getElementById(id);
-let manualShots = [];
+let manualShots = [],
+  displayedJob = null;
+window.addEventListener("message", async (e) => {
+  const frame = el("preview").querySelector("iframe");
+  if (
+    e.origin !== location.origin ||
+    !frame ||
+    e.source !== frame.contentWindow ||
+    e.data?.type !== "flint-design" ||
+    e.data.job !== displayedJob?.id ||
+    displayedJob.spec.operation !== "customization"
+  )
+    return;
+  const { operation, ...spec } = displayedJob.spec;
+  try {
+    const j = await api(base() + "/customizations", {
+      ...spec,
+      angle_deg: e.data.angle_deg,
+      offset_y_mm: e.data.offset_y_mm,
+    });
+    requestedJob = j.id;
+    jobSignature = "";
+    setTab("resultados");
+    status("Nueva versión guardada");
+  } catch (err) {
+    status(err.message);
+  }
+});
 let requestedJob = new URLSearchParams(location.search).get("job");
 for (let deg = 0; deg < 360; deg += 30)
   el("sector").add(new Option(deg + "°", deg));
+for (const name of ["library", "inspector"]) {
+  el(name).onclick = () => {
+    const closed = document.body.classList.toggle("hide-" + name);
+    el(name).setAttribute("aria-pressed", String(!closed));
+  };
+}
 function showCoverage() {
   const ring = el("ring").value,
     taken = new Set(
@@ -131,6 +164,10 @@ form("newproject", async () => {
   setTab("capturar");
 });
 el("op").onchange = () => (el("geo").hidden = el("op").value !== "terrains");
+el("op").addEventListener(
+  "change",
+  () => (el("maskLabel").hidden = el("op").value !== "foreground-masks"),
+);
 async function upload(path, file) {
   return (
     await api(
@@ -167,6 +204,8 @@ form("captureform", async () => {
   });
   const op = el("op").value,
     body = { capture: cap.id };
+  if (op === "foreground-masks")
+    body.rectangle = el("maskBox").value.split(",").map(Number);
   if (op === "reconstructions") body.profile = el("profile").value;
   if (op === "terrains")
     Object.assign(body, {
@@ -184,6 +223,8 @@ form("customform", async () => {
   const path = base(),
     logo = el("logo").files[0];
   await api(path + "/customizations", {
+    shape: el("shape").value,
+    offset_y_mm: +el("offsetY").value,
     diameter_mm: +el("diameter").value,
     height_mm: +el("height").value,
     text: el("design").value,
@@ -200,9 +241,13 @@ form("customform", async () => {
 });
 const names = {
   depth: "Nube RGB-D calibrada",
-  customization: "Diseño cilíndrico",
+  customization: "Producto personalizado",
+  masks: "Máscaras de primer plano",
   analysis: "Análisis de captura",
-  reconstruction: "Fotogrametría",
+  video: "Fotogramas seleccionados",
+  reconstruction: "Cámaras y nube dispersa",
+  dense: "Superficie fotográfica densa",
+  tiles: "Terreno por regiones",
   terrain: "Modelo de elevación",
   model: "Modelo importado",
   gaussian: "Gaussian Splatting",
@@ -280,11 +325,29 @@ async function refresh() {
   el("jobs").replaceChildren();
   if (!list.length)
     el("jobs").append(make("p", "Todavía no hay trabajos en este proyecto."));
+  const visual = list.filter((j) =>
+    Object.keys(j.result?.files || {}).some((n) => /\.(glb|splat)$/.test(n)),
+  );
+  if (!requestedJob && !el("preview").firstChild) {
+    const preferred =
+      visual.find(
+        (j) => j.spec.operation === "model" && j.display?.role === "honda",
+      ) ||
+      visual.find((j) => j.spec.operation === "tiles") ||
+      visual.find((j) => j.display?.role === "reference") ||
+      visual.find((j) => j.spec.operation === "dense") ||
+      visual.find((j) => j.spec.operation !== "reconstruction") ||
+      visual[0];
+    requestedJob = preferred?.id;
+  }
   for (const j of list) {
     const card = make("div", "");
     card.className = "job";
     card.append(
-      make("strong", names[j.spec.operation] || j.spec.operation),
+      make(
+        "strong",
+        j.display?.title || names[j.spec.operation] || j.spec.operation,
+      ),
       make(
         "small",
         new Date(j.created * 1000).toLocaleString() +
@@ -306,10 +369,14 @@ async function refresh() {
               "?" + new URLSearchParams({ project, job: j.id }),
             );
             const frame = document.createElement("iframe");
+            displayedJob = j;
             frame.src = t.viewer;
             frame.title = "Visor 3D";
             el("preview").replaceChildren(frame);
-            frame.scrollIntoView({ behavior: "smooth" });
+            frame.allowFullscreen = true;
+            for (const entry of el("jobs").children)
+              entry.classList.remove("viewing");
+            card.classList.add("viewing");
           } catch (e) {
             status(e.message);
           }
@@ -329,13 +396,73 @@ async function refresh() {
           })
             .then(refresh)
             .catch((e) => status(e.message));
-        card.append(gs);
-        const b = make("button", "Calcular superficie aérea con GPS");
+        const dense = make("button", "Reconstruir superficie densa");
+        dense.onclick = () =>
+          api(path + "/dense-surfaces", {
+            reconstruction: j.id,
+            resolution: 640,
+          })
+            .then(refresh)
+            .catch((e) => status(e.message));
+        card.append(dense, gs);
+        const b = make("button", "Reconstruir DSM y ortomosaico");
         b.onclick = () =>
-          api(path + "/aerial-surfaces", { reconstruction: j.id, cell_m: 0.5 })
+          api(path + "/dense-surfaces", {
+            reconstruction: j.id,
+            georeference: true,
+            cell_m: 0.5,
+          })
             .then(refresh)
             .catch((e) => status(e.message));
         card.append(b);
+      }
+      if (files["survey.glb"]) {
+        const tiles = make("button", "Preparar navegación por regiones");
+        tiles.onclick = () =>
+          api(path + "/terrain-tiles", { survey: j.id })
+            .then(refresh)
+            .catch((e) => status(e.message));
+        card.append(tiles);
+      }
+      if (j.spec.operation === "video") {
+        const convert = make("button", "Reconstruir desde fotogramas");
+        convert.onclick = async () => {
+          try {
+            const manifest = await api(path + "/captures/" + j.spec.capture);
+            const capture = await api(path + "/captures", {
+              source: manifest.source,
+              license: manifest.license,
+              kind: manifest.kind,
+              assets: Object.entries(files)
+                .filter(([n]) => n.endsWith(".jpg"))
+                .map(([, id]) => id),
+              metadata: {
+                source_capture: j.spec.capture,
+                frame_selection: j.id,
+              },
+            });
+            await api(path + "/reconstructions", {
+              capture: capture.id,
+              profile: "standard",
+            });
+            await refresh();
+          } catch (e) {
+            status(e.message);
+          }
+        };
+        card.append(convert);
+      }
+      if (j.spec.operation === "masks") {
+        const use = make("button", "Reconstruir con estas máscaras");
+        use.onclick = () =>
+          api(path + "/reconstructions", {
+            capture: j.spec.capture,
+            mask_job: j.id,
+            profile: "standard",
+          })
+            .then(refresh)
+            .catch((e) => status(e.message));
+        card.append(use);
       }
       const links = make("div", "");
       for (const [n, id] of Object.entries(files)) {
@@ -343,10 +470,25 @@ async function refresh() {
         a.href = path + "/assets/" + id;
         links.append(a);
       }
-      card.append(links);
+      const assessment = j.assessment;
+      if (assessment)
+        card.append(
+          make(
+            "small",
+            (assessment.quality === "intermediate"
+              ? "Resultado intermedio"
+              : "Calidad pendiente de revisión") +
+              (assessment.coverage_fraction == null
+                ? ""
+                : " · cobertura " +
+                  (assessment.coverage_fraction * 100).toFixed(1) +
+                  " %"),
+          ),
+        );
       const details = make("details", "");
       details.append(
-        make("summary", "Mediciones"),
+        make("summary", "Archivos y mediciones"),
+        links,
         make("pre", JSON.stringify(j.result.metrics, null, 2)),
       );
       card.append(details);

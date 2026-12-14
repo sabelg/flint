@@ -7,7 +7,14 @@
     layout(location=0) in vec2 corner;
     layout(location=1) in uint id;
     uniform highp sampler2D properties;
+    uniform highp sampler2D harmonics;
+    uniform bool directional;
     uniform int width;
+    uniform vec2 clipping;
+    vec3 harmonic(int coefficient) {
+      int t=int(id)*4+coefficient;
+      return texelFetch(harmonics,ivec2(t%width,t/width),0).rgb;
+    }
     uniform vec3 eye, right, up, forward;
     uniform vec2 viewport;
     uniform vec2 focal, principalOffset;
@@ -20,7 +27,7 @@
     void main() {
       vec3 delta = readProperty(0).xyz - eye;
       vec3 p = vec3(dot(delta,right),dot(delta,up),dot(delta,forward));
-      if (p.z < .03) {
+      if (p.z < (clipping.x>0.?clipping.x:.03)) {
         gl_Position=vec4(2.,2.,0.,1.);
         color=vec4(0.); offset=vec2(0.); return;
       }
@@ -40,10 +47,15 @@
       vec2 major=principal*sqrt(max(.01,mid+d));
       vec2 minor=vec2(-principal.y,principal.x)*sqrt(max(.01,mid-d));
       color=readProperty(3);
+      if (directional) {
+        vec3 dir=normalize(delta);
+        color.rgb=clamp(harmonic(0)+0.488602512*(-dir.y*harmonic(1)+dir.z*harmonic(2)-dir.x*harmonic(3)),0.,1.);
+      }
       float radius=sqrt(max(0.,2.*log(max(1.,255.*color.a))));
       offset=corner*min(3.33,radius);
       vec2 pixel=principalOffset+focal*p.xy/p.z+major*offset.x+minor*offset.y;
-      gl_Position=vec4(2.*pixel/viewport,0.,1.);
+      float z=clipping.y>clipping.x?(clipping.y+clipping.x-2.*clipping.y*clipping.x/p.z)/(clipping.y-clipping.x):0.;
+      gl_Position=vec4(2.*pixel/viewport,z,1.);
     }`;
   const fragment = `#version 300 es
     precision highp float;
@@ -150,7 +162,7 @@
     };
   }
 
-  async function attach({canvas,viewer,url,center=[0,0,0],scale=1,fovDegrees=45,handedness=1,signal,onError}) {
+  async function attach({canvas,viewer,url,shData,center=[0,0,0],scale=1,fovDegrees=45,handedness=1,signal,onError}) {
     if (!canvas?.parentElement || typeof viewer?.getCameraState!=='function') throw Error('Cámara de Flint no disponible');
     const res=await fetch(url,{signal});
     if (!res.ok) throw Error('Gaussianas HTTP '+res.status);
@@ -184,6 +196,19 @@
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
       gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA32F,width,height,0,gl.RGBA,gl.FLOAT,properties);
+      if (shData) {
+        if (shData.byteLength !== count*32) throw Error('Invalid SH1 sidecar length');
+        const padded=new Uint16Array(width*height*4);
+        padded.set(new Uint16Array(shData));
+        gl.activeTexture(gl.TEXTURE1);
+        gl.bindTexture(gl.TEXTURE_2D,gl.createTexture());
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.NEAREST);
+        gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.NEAREST);
+        gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA16F,width,height,0,gl.RGBA,gl.HALF_FLOAT,padded);
+        gl.uniform1i(gl.getUniformLocation(program,'harmonics'),1);
+        gl.uniform1i(gl.getUniformLocation(program,'directional'),1);
+        gl.activeTexture(gl.TEXTURE0);
+      }
       const corners=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,corners);
       gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);
       gl.enableVertexAttribArray(0);gl.vertexAttribPointer(0,2,gl.FLOAT,false,0,0);
@@ -260,5 +285,42 @@
               backend:'WebGL 2 / Flint camera'};
     } catch(error) {dispose();throw error;}
   }
-  window.FlintSplats=Object.freeze({attach});
+  // Render after opaque meshes in the same depth buffer. Three owns the GL state.
+  function shared(T,buffer,maxTextureSize) {
+    const {properties,positions,width,height,count}=unpack(buffer,[0,0,0],1,maxTextureSize);
+    const tex=new T.DataTexture(properties,width,height,T.RGBAFormat,T.FloatType);
+    tex.needsUpdate=true;
+    const geometry=new T.InstancedBufferGeometry();
+    geometry.setAttribute('corner',new T.Float32BufferAttribute([-1,-1,1,-1,-1,1,1,1],2));
+    geometry.setIndex([0,1,2,2,1,3]);
+    const ids=new T.InstancedBufferAttribute(new Uint32Array(count),1);
+    ids.gpuType=T.IntType;
+    geometry.setAttribute('id',ids);geometry.instanceCount=count;
+    const uniforms={properties:{value:tex},harmonics:{value:tex},directional:{value:false},width:{value:width}};
+    for(const n of ['clipping','focal','principalOffset','viewport'])uniforms[n]={value:new T.Vector2()};
+    for(const n of ['eye','forward','right','up'])uniforms[n]={value:new T.Vector3()};
+    const material=new T.RawShaderMaterial({glslVersion:T.GLSL3,
+      vertexShader:vertex.replace('#version 300 es',''),fragmentShader:fragment.replace('#version 300 es',''),
+      uniforms,transparent:true,depthTest:true,depthWrite:false,side:T.DoubleSide});
+    material.forceSinglePass=true;
+    const mesh=new T.Mesh(geometry,material);mesh.frustumCulled=false;mesh.renderOrder=10;
+    const sort=depthSorter(positions);let last='',bind;
+    function update(camera,canvas) {
+      camera.updateMatrixWorld();
+      camera.getWorldDirection(uniforms.forward.value);
+      uniforms.eye.value.copy(camera.position);
+      uniforms.right.value.setFromMatrixColumn(camera.matrixWorld,0);
+      uniforms.up.value.setFromMatrixColumn(camera.matrixWorld,1);
+      uniforms.viewport.value.set(canvas.width,canvas.height);
+      const focal=canvas.height/(2*Math.tan(camera.fov*Math.PI/360))*camera.zoom;
+      uniforms.focal.value.set(focal,focal);uniforms.clipping.value.set(camera.near,camera.far);
+      const direction=uniforms.forward.value.toArray(),key=direction.join(',');
+      if(key!==last){ids.array.set(sort(direction));ids.needsUpdate=true;last=key;}
+    }
+    return {mesh,update,setComponentTransform(first,length,matrix){
+      bind ||= properties.slice();
+      poseRange(bind,properties,positions,first,length,matrix);tex.needsUpdate=true;last='';
+    },dispose(){geometry.dispose();material.dispose();tex.dispose();}};
+  }
+  window.FlintSplats=Object.freeze({attach,shared});
 })();

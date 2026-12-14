@@ -1,6 +1,6 @@
 <!doctype html>
-<html lang="es">
-  <meta charset="utf-8" /><meta
+<html lang="es" class="api-doc">
+  <link rel="icon" href="data:," /><meta charset="utf-8" /><meta
     name="viewport"
     content="width=device-width,initial-scale=1"
   /><title>Flint · API v1</title
@@ -31,6 +31,12 @@
         <code>/terrains</code> dentro del proyecto.
       </li>
       <li>
+        Para MVS, envía
+        <code>{"reconstruction":"ID_SFM","resolution":640}</code> a
+        <code>/dense-surfaces</code>. Añade
+        <code>"georeference":true</code> para una captura con GPS.
+      </li>
+      <li>
         Consulta <code>/jobs/{job}</code>. Al terminar,
         <code>result.files</code> contiene los identificadores de descarga.
       </li>
@@ -49,7 +55,10 @@
       Establece el atributo con
       <code>vista.setAttribute("src", urlDelVisor)</code>. El componente emite
       <code>flint-ready</code> y permite <code>frame()</code> y
-      <code>setPose(0.5)</code>.
+      <code>setPose(0.5)</code>, <code>camera("iso")</code>,
+      <code>lighting("photo")</code>, <code>orbit(30)</code>,
+      <code>zoom(0.8)</code> y <code>component("left",0.7)</code>. El evento
+      <code>flint-design</code> devuelve la posición solicitada por el usuario.
     </p>
     <h2>Operaciones disponibles</h2>
     <div id="routes"></div>

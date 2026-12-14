@@ -228,3 +228,329 @@ pre {
   overflow-wrap: anywhere;
   font-size: 0.88rem;
 }
+:root {
+  color-scheme: dark;
+  --panel: #1b2124;
+  --line: #374044;
+  --ink: #ebeeeb;
+  --dim: #a8b3b1;
+  --accent: #ffb675;
+  font-family: Inter, "Segoe UI", system-ui, sans-serif;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+  height: 100dvh;
+  overflow: hidden;
+  background: #101518;
+  color: var(--ink);
+}
+header {
+  height: 52px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 18px;
+  background: #151a1d;
+  border-bottom: 1px solid var(--line);
+}
+header .brand {
+  font-size: 23px;
+  letter-spacing: -1.3px;
+  font-weight: 750;
+  color: #fff;
+}
+.brand span {
+  font-weight: 400;
+  color: #aab5b3;
+}
+header nav {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+a {
+  color: #f6c395;
+}
+header a,
+header button {
+  font-size: 13px;
+}
+main {
+  padding: 0;
+  margin: 0;
+  max-width: none;
+}
+#studio {
+  height: calc(100dvh - 82px);
+}
+.workspace {
+  display: grid;
+  grid-template-columns: clamp(160px, 15vw, 225px) minmax(0, 1fr) clamp(
+      244px,
+      22vw,
+      340px
+    );
+  height: 100%;
+  gap: 1px;
+  background: var(--line);
+  max-width: none;
+  margin: 0;
+}
+.workspace > aside,
+.workspace > article,
+.viewport {
+  margin: 0;
+  border: 0;
+  border-radius: 0;
+  min-width: 0;
+  min-height: 0;
+  color: var(--ink);
+  background: var(--panel);
+}
+.workspace > aside,
+.workspace > article {
+  overflow: auto;
+  padding: 14px;
+}
+.workspace > article {
+  padding: 10px;
+}
+.viewport {
+  display: flex;
+  flex-direction: column;
+  background: #252e31;
+}
+.viewport h1 {
+  font-size: 14px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  padding: 12px 16px;
+  margin: 0;
+  background: #20272a;
+  border-bottom: 1px solid var(--line);
+}
+#preview {
+  flex: 1;
+  min-height: 0;
+  display: grid;
+  margin: 0;
+}
+#preview:empty::after {
+  content: "Selecciona un recurso 3D";
+  place-self: center;
+  color: var(--dim);
+}
+#preview iframe {
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  border: 0;
+  border-radius: 0;
+  display: block;
+}
+h2 {
+  font-size: 15px;
+  color: var(--ink);
+  margin: 2px 0 12px;
+}
+label,
+small,
+summary {
+  color: var(--dim);
+}
+.tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  margin: 0 0 12px;
+}
+button,
+select,
+input {
+  font: inherit;
+  font-size: 13px;
+  border-radius: 5px;
+  border: 1px solid #475256;
+  background: #272f32;
+  color: var(--ink);
+  padding: 7px 9px;
+}
+button:hover {
+  background: #354044;
+}
+button.sel,
+#projects .sel,
+.tabs .sel {
+  background: #38302b;
+  color: #ffcc9d;
+  border-color: #a97449;
+}
+#projects {
+  display: grid;
+  gap: 4px;
+}
+#projects button {
+  width: 100%;
+  text-align: left;
+  white-space: normal;
+  background: transparent;
+  color: var(--dim);
+  border: 1px solid transparent;
+}
+#newproject {
+  border-top: 1px solid var(--line);
+  margin-top: 18px;
+  padding-top: 15px;
+}
+form,
+.job,
+details,
+fieldset {
+  background: transparent;
+  color: var(--ink);
+  box-shadow: none;
+}
+.job {
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  margin: 0 0 8px;
+  padding: 11px;
+}
+.job.viewing {
+  border-color: #a97449;
+}
+.job strong {
+  font-size: 14px;
+}
+.job small {
+  display: block;
+  font-size: 11px;
+  margin: 4px 0;
+}
+.job button {
+  margin: 4px 3px 4px 0;
+}
+.job a {
+  display: block;
+  overflow-wrap: anywhere;
+}
+.job pre {
+  max-width: 100%;
+  color: var(--dim);
+  background: #111719;
+}
+#login {
+  max-width: 390px;
+  margin: 12vh auto;
+  padding: 24px;
+  background: var(--panel);
+  color: var(--ink);
+}
+#status {
+  position: fixed;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 30px;
+  margin: 0;
+  padding: 6px 14px;
+  border-top: 1px solid var(--line);
+  background: #161c1f;
+  color: var(--dim);
+  font-size: 12px;
+}
+.hide-library .workspace {
+  grid-template-columns: minmax(0, 1fr) clamp(244px, 22vw, 340px);
+}
+.hide-inspector .workspace {
+  grid-template-columns: clamp(160px, 15vw, 225px) minmax(0, 1fr);
+}
+.hide-library.hide-inspector .workspace {
+  grid-template-columns: 1fr;
+}
+.hide-library .library,
+.hide-inspector .workspace > article {
+  display: none;
+}
+@media (max-width: 780px) {
+  .workspace,
+  .hide-library .workspace,
+  .hide-inspector .workspace,
+  .hide-library.hide-inspector .workspace {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1.25fr) minmax(0, 1fr);
+  }
+  .workspace > .library {
+    grid-row: 2;
+    grid-column: 1;
+    z-index: 3;
+  }
+  .workspace > article {
+    grid-row: 2;
+    grid-column: 1;
+    z-index: 4;
+  }
+  .viewport {
+    grid-row: 1;
+    grid-column: 1;
+  }
+  .hide-library.hide-inspector .viewport {
+    grid-row: 1/-1;
+  }
+  header {
+    padding: 0 8px;
+  }
+  header nav {
+    gap: 3px;
+  }
+  .workspace .row {
+    grid-template-columns: 1fr 1fr;
+  }
+}
+[hidden] {
+  display: none !important;
+}
+.workspace {
+  padding-top: 0;
+}
+header nav {
+  margin: 0;
+}
+.viewport h1 {
+  font-family: inherit;
+}
+#status:empty::after {
+  content: "Flint Studio · Conexión privada";
+}
+.tabs button,
+header nav button {
+  color: var(--ink);
+}
+#status,
+#status:empty {
+  width: 100%;
+  display: block;
+  border-radius: 0;
+}
+#status:not(:empty) {
+  color: #f0d6b8;
+}
+.job div a {
+  color: #eeb989;
+}
+
+.api-doc body {
+  height: auto;
+  overflow: auto;
+}
+.api-doc main {
+  max-width: 900px;
+  margin: auto;
+  padding: 28px 24px;
+}
+.api-doc h2 {
+  margin-top: 24px;
+}

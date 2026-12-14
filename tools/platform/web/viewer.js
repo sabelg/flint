@@ -26,6 +26,7 @@ async function main() {
   ).json();
   const files = manifest.files;
   metrics = manifest.metrics;
+  const presentation = manifest.presentation || {};
   const renderer = new T.WebGLRenderer({
     canvas,
     antialias: true,
@@ -52,6 +53,7 @@ async function main() {
   room.dispose();
   pmrem.dispose();
   function draw() {
+    layer?.update?.(cam, canvas);
     renderer.render(scene, cam);
   }
   function resize() {
@@ -65,40 +67,108 @@ async function main() {
   }
   new ResizeObserver(resize).observe(canvas);
   orbit.addEventListener("change", draw);
-  function frame() {
+  function frame(view = "home") {
+    const terrain =
+      metrics.surface ||
+      metrics.mesh_units === "m" ||
+      presentation.kind === "terrain";
+    const direction = {
+      front: [0, 0, 1],
+      rear: [0, 0, -1],
+      side: [1, 0, 0],
+      top: [0, 1, 0.0001],
+      iso: [1, 0.62, 1],
+    };
+    const home = metrics.diameter_mm
+      ? [0.15, 0.16, -1]
+      : terrain
+        ? [0.48, 0.85, 0.7]
+        : presentation.kind === "automotive"
+          ? [0.75, 0.28, 1]
+          : [1, 0.4, 1];
+    const axis = new T.Vector3(...(direction[view] || home)).normalize();
+    cam.up.set(0, 1, 0);
     orbit.target.copy(center);
-    cam.position
-      .copy(center)
-      .add(
-        (metrics.diameter_mm
-          ? new T.Vector3(0.1, 0.27, -1)
-          : new T.Vector3(0.95, 0.63, 1.3)
-        )
-          .normalize()
-          .multiplyScalar(
-            size /
-              (0.88 *
-                Math.sin((cam.fov * Math.PI) / 360) *
-                Math.min(1, cam.aspect)),
-          ),
-      );
-    if (metrics.opening_view) {
+    cam.position.copy(center).add(axis);
+    cam.lookAt(center);
+    const right = new T.Vector3(1, 0, 0).applyQuaternion(cam.quaternion),
+      up = new T.Vector3(0, 1, 0).applyQuaternion(cam.quaternion);
+    const tangent = Math.tan(T.MathUtils.degToRad(cam.fov / 2));
+    let distance = size;
+    if (!bounds.isEmpty())
+      for (const x of [bounds.min.x, bounds.max.x])
+        for (const y of [bounds.min.y, bounds.max.y])
+          for (const z of [bounds.min.z, bounds.max.z]) {
+            const delta = new T.Vector3(x, y, z).sub(center);
+            distance = Math.max(
+              distance,
+              delta.dot(axis) +
+                Math.max(
+                  Math.abs(delta.dot(right)) / (tangent * cam.aspect),
+                  Math.abs(delta.dot(up)) / tangent,
+                ) *
+                  1.12,
+            );
+          }
+    cam.position.copy(center).addScaledVector(axis, distance);
+    if (view === "home" && metrics.opening_view) {
+      cam.up.fromArray(metrics.opening_view.up);
       cam.position.fromArray(metrics.opening_view.eye);
       orbit.target.fromArray(metrics.opening_view.target);
     }
-    cam.near = size / 3000;
-    cam.far = size * 60;
+    cam.near = Math.max(0.00001, size / 10000);
+    cam.far = Math.max(distance * 6, size * 120);
+    orbit.minDistance = size * 0.008;
+    orbit.maxDistance = size * 30;
+    orbit.rotateSpeed = 0.72;
+    orbit.zoomSpeed = 0.9;
     cam.updateProjectionMatrix();
     orbit.update();
     draw();
   }
-  el("frame").onclick = frame;
+  el("angle").onchange = (e) => frame(e.target.value);
+  el("full").onclick = () =>
+    document.fullscreenElement
+      ? document.exitFullscreen()
+      : document.documentElement.requestFullscreen();
+  let walking = false;
+  el("walk").onclick = () => {
+    walking = !walking;
+    el("walk").setAttribute("aria-pressed", String(walking));
+    el("pick").textContent = walking
+      ? "W/S · avanzar y retroceder, A/D · lateral"
+      : "";
+    canvas.tabIndex = 0;
+    canvas.focus();
+  };
+  canvas.addEventListener("keydown", (e) => {
+    if (
+      !walking ||
+      !["w", "a", "s", "d", "ArrowUp", "ArrowDown"].includes(e.key)
+    )
+      return;
+    e.preventDefault();
+    const d = new T.Vector3();
+    cam.getWorldDirection(d);
+    if (["a", "d"].includes(e.key)) d.cross(cam.up).normalize();
+    d.multiplyScalar(
+      size * 0.026 * (["a", "s", "ArrowDown"].includes(e.key) ? -1 : 1),
+    );
+    cam.position.add(d);
+    orbit.target.add(d);
+    orbit.update();
+    draw();
+  });
+  el("frame").onclick = () => frame();
   const light = new T.DirectionalLight(0xfff2df, 2.6);
   light.position.set(4, 7, 5);
   scene.add(light, new T.HemisphereLight(0xfff9e8, 0x9eada5, 2));
   const asset = (name) =>
     checked("/v1/projects/" + project + "/assets/" + files[name]);
-  const glb = Object.keys(files).find((n) => n.endsWith(".glb")),
+  const glb =
+      (files["overview.glb"] ? "overview.glb" : null) ||
+      (files["survey.glb"] ? "survey.glb" : null) ||
+      Object.keys(files).find((n) => n.endsWith(".glb")),
     splat = Object.keys(files).find((n) => n.endsWith(".splat"));
   if (glb) {
     const manager = new T.LoadingManager();
@@ -137,9 +207,176 @@ async function main() {
       o.material.sizeAttenuation = true;
     }
   });
+  const originals = new Map(),
+    unlit = new Map();
+  function look(value) {
+    if (!["photo", "showroom", "product", "outside", "inspect"].includes(value))
+      return;
+    el("look").value = value;
+    const captured = value === "photo";
+    renderer.toneMapping = captured ? T.NoToneMapping : T.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = value === "outside" ? 1.08 : 1;
+    renderer.setClearColor(
+      captured
+        ? 0x303638
+        : value === "inspect"
+          ? 0x293542
+          : value === "outside"
+            ? 0xc0ccd1
+            : 0xbabdbb,
+    );
+    scene.environmentIntensity =
+      value === "showroom" ? 1.8 : value === "product" ? 1.45 : 0.95;
+    model?.traverse((o) => {
+      if (!o.isMesh || Array.isArray(o.material)) return;
+      if (!originals.has(o)) originals.set(o, o.material);
+      const m = originals.get(o);
+      if (captured && m.map && !unlit.has(o))
+        unlit.set(
+          o,
+          new T.MeshBasicMaterial({
+            map: m.map,
+            color: m.color,
+            side: m.side,
+            vertexColors: m.vertexColors,
+          }),
+        );
+      o.material = captured && unlit.has(o) ? unlit.get(o) : m;
+    });
+    draw();
+  }
+  el("look").onchange = (e) => look(e.target.value);
+  look(
+    splat ||
+      presentation.appearance === "photo" ||
+      metrics.surface ||
+      metrics.mesh_units === "m"
+      ? "photo"
+      : metrics.diameter_mm
+        ? "product"
+        : "showroom",
+  );
+  if (metrics.tiles && model) {
+    const loaded = new Map(),
+      pending = new Set(),
+      failed = new Set();
+    let desired = [];
+    model.traverse((o) => {
+      if (o.isMesh) {
+        o.material.polygonOffset = true;
+        o.material.polygonOffsetFactor = 3;
+        o.material.polygonOffsetUnits = 3;
+      }
+    });
+    function disposeTile(group) {
+      model.remove(group);
+      group.traverse((o) => {
+        if (o.isMesh) {
+          o.geometry.dispose();
+          o.material.map?.dispose();
+          o.material.dispose();
+        }
+      });
+    }
+    async function fetchTile(tile) {
+      pending.add(tile.file);
+      try {
+        const data = await (await asset(tile.file)).arrayBuffer();
+        const doc = await new GLTFLoader().parseAsync(data, "");
+        const group = doc.scene;
+        group.traverse((o) => {
+          if (o.isMesh) {
+            const old = o.material;
+            o.material = new T.MeshBasicMaterial({
+              map: old.map,
+              side: T.DoubleSide,
+            });
+            old.dispose();
+          }
+        });
+        if (desired.includes(tile.file)) {
+          loaded.set(tile.file, group);
+          model.add(group);
+          draw();
+        } else disposeTile(group);
+      } catch {
+        failed.add(tile.file);
+        el("pick").textContent = "No se pudo cargar una región";
+      } finally {
+        pending.delete(tile.file);
+        schedule();
+      }
+    }
+    function schedule() {
+      for (const file of desired) {
+        if (pending.size >= 2) break;
+        if (!pending.has(file) && !loaded.has(file) && !failed.has(file))
+          fetchTile(metrics.tiles.find((t) => t.file === file));
+      }
+    }
+    function regions() {
+      const frustum = new T.Frustum().setFromProjectionMatrix(
+        new T.Matrix4().multiplyMatrices(
+          cam.projectionMatrix,
+          cam.matrixWorldInverse,
+        ),
+      );
+      const order = metrics.tiles
+        .map((t) => ({
+          file: t.file,
+          box: new T.Box3(
+            new T.Vector3(...t.bounds[0]),
+            new T.Vector3(...t.bounds[1]),
+          ),
+        }))
+        .filter((t) => frustum.intersectsBox(t.box))
+        .sort(
+          (a, b) =>
+            a.box.distanceToPoint(cam.position) -
+            b.box.distanceToPoint(cam.position),
+        );
+      desired =
+        cam.position.distanceTo(orbit.target) < size * 1.8
+          ? order.slice(0, 6).map((t) => t.file)
+          : [];
+      for (const [file, group] of loaded)
+        if (!desired.includes(file)) {
+          disposeTile(group);
+          loaded.delete(file);
+        }
+      schedule();
+    }
+    orbit.addEventListener("change", regions);
+  }
+  let measurement = null,
+    measuring = false;
+  if (metrics.diameter_mm || metrics.mesh_units === "m" || metrics.surface) {
+    el("measure").hidden = false;
+    el("measure").onclick = () => {
+      measuring = true;
+      measurement = null;
+      el("pick").textContent = "Selecciona dos puntos";
+    };
+  }
   resize();
   frame();
-  if (splat) {
+  if (splat && model) {
+    layer = FlintSplats.shared(
+      T,
+      await (await asset(splat)).arrayBuffer(),
+      renderer.capabilities.maxTextureSize,
+    );
+    scene.add(layer.mesh);
+    el("layers").hidden = false;
+    el("layers").onchange = () => {
+      const v = el("layers").value;
+      model.visible = v !== "splat";
+      layer.mesh.visible = v !== "mesh";
+      draw();
+    };
+    if (metrics.pivot) el("anim").hidden = false;
+    draw();
+  } else if (splat) {
     const url = URL.createObjectURL(await (await asset(splat)).blob());
     try {
       layer = await FlintSplats.attach({
@@ -156,16 +393,59 @@ async function main() {
             target: orbit.target.toArray(),
           }),
         },
+        shData: files["model.sh1"]
+          ? await (await asset("model.sh1")).arrayBuffer()
+          : undefined,
         fovDegrees: cam.fov,
         url,
       });
     } finally {
       URL.revokeObjectURL(url);
     }
-    if (model) model.visible = false;
+
     if (metrics.pivot) el("anim").hidden = false;
   }
+  const rig = new Map();
+  for (const [name, part] of Object.entries(presentation.rig || {})) {
+    const node = model?.getObjectByName(part.node);
+    if (!node) continue;
+    rig.set(name, {
+      node,
+      base: node.quaternion.clone(),
+      axis: new T.Vector3(...part.axis).normalize(),
+      angle: part.open,
+      value: 0,
+    });
+    el("part").add(
+      new Option(
+        {
+          left: "Puerta izquierda",
+          right: "Puerta derecha",
+          hood: "Capó",
+          trunk: "Portón",
+        }[name] || name,
+        name,
+      ),
+    );
+  }
+  if (rig.size) {
+    el("part").hidden = false;
+    el("anim").hidden = false;
+    el("part").onchange = () =>
+      (el("progress").value = 100 * rig.get(el("part").value).value);
+  }
   function pose(v) {
+    const part = rig.get(el("part").value);
+    if (part) {
+      part.value = v;
+      part.node.quaternion
+        .copy(part.base)
+        .multiply(
+          new T.Quaternion().setFromAxisAngle(part.axis, v * part.angle),
+        );
+      draw();
+    }
+
     if (mixer) {
       mixer.setTime(clip.duration * Math.min(0.999999, v));
       draw();
@@ -236,6 +516,108 @@ async function main() {
     cursor = Math.min(placements.length, cursor + 1);
     proposals();
   };
+  const design = presentation.design;
+  let parentOrigin = document.referrer
+    ? new URL(document.referrer).origin
+    : null;
+  try {
+    if (parent !== window && parent.location.origin === location.origin)
+      parentOrigin = location.origin;
+  } catch {
+    /* The SDK handshake supplies a cross-origin parent. */
+  }
+  if (design && model) {
+    let wall;
+    model.traverse((o) => {
+      if (o.isMesh && o.material.map) wall = o;
+    });
+    if (wall) {
+      let move = false,
+        start = null,
+        base = new T.Vector2(),
+        shift = new T.Vector2();
+      const button = el("dragDesign"),
+        save = el("saveDesign");
+      button.hidden = false;
+      function hit(event) {
+        const r = canvas.getBoundingClientRect(),
+          ray = new T.Raycaster();
+        ray.setFromCamera(
+          {
+            x: (2 * (event.clientX - r.left)) / r.width - 1,
+            y: 1 - (2 * (event.clientY - r.top)) / r.height,
+          },
+          cam,
+        );
+        return ray.intersectObject(wall, false)[0]?.uv;
+      }
+      button.onclick = () => {
+        move = !move;
+        orbit.enabled = !move;
+        button.setAttribute("aria-pressed", String(move));
+      };
+      canvas.addEventListener("pointerdown", (e) => {
+        if (move) {
+          start = hit(e);
+          if (start) {
+            base.copy(shift);
+            canvas.setPointerCapture(e.pointerId);
+          }
+        }
+      });
+      const theta = T.MathUtils.degToRad(design.rotation_deg || 0);
+      const limit = Math.max(
+        0,
+        0.5 -
+          (Math.abs(Math.cos(theta)) * design.design_height_mm +
+            Math.abs(Math.sin(theta)) * design.design_width_mm) /
+            (2 * metrics.height_mm),
+      );
+      canvas.addEventListener("pointermove", (e) => {
+        if (!start) return;
+        const uv = hit(e);
+        if (!uv) return;
+        let dx = uv.x - start.x;
+        dx -= Math.round(dx);
+        shift.set(
+          base.x + dx,
+          T.MathUtils.clamp(
+            base.y + uv.y - start.y + design.offset_y_mm / metrics.height_mm,
+            -limit,
+            limit,
+          ) -
+            design.offset_y_mm / metrics.height_mm,
+        );
+        wall.material.map.wrapS = T.RepeatWrapping;
+        wall.material.map.offset.set(-shift.x, -shift.y);
+        wall.material.map.needsUpdate = true;
+        save.hidden = false;
+        draw();
+      });
+      canvas.addEventListener("pointerup", () => {
+        start = null;
+      });
+      canvas.addEventListener("pointercancel", () => {
+        start = null;
+      });
+      save.onclick = () => {
+        if (!parentOrigin || parent === window) {
+          el("pick").textContent = "Abre este diseño en Studio para guardar";
+          return;
+        }
+        const angle = ((design.angle_deg + shift.x * 360 + 540) % 360) - 180;
+        parent.postMessage(
+          {
+            type: "flint-design",
+            job,
+            angle_deg: angle,
+            offset_y_mm: design.offset_y_mm + shift.y * metrics.height_mm,
+          },
+          parentOrigin,
+        );
+      };
+    }
+  }
   let pointer;
   canvas.onpointerdown = (e) => (pointer = [e.clientX, e.clientY]);
   canvas.addEventListener("pointerup", (e) => {
@@ -257,6 +639,17 @@ async function main() {
     );
     const hit = ray.intersectObject(model, true)[0];
     if (!hit) return;
+    if (measuring) {
+      if (!measurement) {
+        measurement = hit.point.clone();
+        el("pick").textContent = "Selecciona el segundo punto";
+      } else {
+        el("pick").textContent =
+          measurement.distanceTo(hit.point).toFixed(3) + " m";
+        measuring = false;
+      }
+      return;
+    }
     if (placing) {
       placements.splice(cursor, Infinity, hit.point.toArray());
       cursor++;
@@ -268,13 +661,52 @@ async function main() {
   // Only answer a parent that already holds the job-scoped ticket.
   window.addEventListener("message", (e) => {
     if (e.source !== parent || !e.data || e.data.ticket !== ticket) return;
+    parentOrigin = e.origin;
     if (e.data.command === "frame") frame();
+    if (
+      e.data.command === "camera" &&
+      ["home", "front", "rear", "side", "top", "iso"].includes(e.data.value)
+    )
+      frame(e.data.value);
+    if (e.data.command === "lighting") look(e.data.value);
+    if (e.data.command === "orbit" && Number.isFinite(e.data.value)) {
+      const delta = cam.position
+        .clone()
+        .sub(orbit.target)
+        .applyAxisAngle(cam.up, T.MathUtils.degToRad(e.data.value));
+      cam.position.copy(orbit.target).add(delta);
+      orbit.update();
+      draw();
+    }
+    if (e.data.command === "zoom" && Number.isFinite(e.data.value)) {
+      const delta = cam.position.clone().sub(orbit.target);
+      delta.setLength(
+        T.MathUtils.clamp(
+          delta.length() * e.data.value,
+          orbit.minDistance,
+          orbit.maxDistance,
+        ),
+      );
+      cam.position.copy(orbit.target).add(delta);
+      orbit.update();
+      draw();
+    }
+    if (
+      e.data.command === "component" &&
+      rig.has(e.data.value?.name) &&
+      Number.isFinite(e.data.value?.fraction)
+    ) {
+      el("part").value = e.data.value.name;
+      pose(T.MathUtils.clamp(e.data.value.fraction, 0, 1));
+      el("progress").value = 100 * rig.get(el("part").value).value;
+    }
     if (e.data.command === "pose" && Number.isFinite(e.data.value))
       pose(Math.min(1, Math.max(0, e.data.value)));
     if (e.data.command === "ping")
       e.source.postMessage({ type: "flint-ready", job }, e.origin);
   });
-  label.textContent = metrics.representation || metrics.surface || "Modelo";
+  label.textContent =
+    presentation.title || metrics.representation || metrics.surface || "Modelo";
   viewReady = true;
   document.body.dataset.ready = "true";
   window.addEventListener(
