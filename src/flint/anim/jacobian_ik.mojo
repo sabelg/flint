@@ -16,7 +16,8 @@ from std.collections import List
 from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_angle_axis
 from flint.anim.pose import SkeletonInstance
 from flint.assets.model import NativeModel
-from flint.core.detmath import PI as _PI, det_acos, det_atan2, det_cos, det_sin, det_sqrt_f64
+from flint.core.detmath import PI as _PI, det_acos, det_asin, det_atan2, det_cos, det_sin, det_sqrt_f64
+from flint.core.ik import shortest_arc_quat
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import jacobi_eig3x3
 
@@ -430,9 +431,9 @@ def solve_two_hand_grip(
 # 4. Zero-Allocation `detmath`-Pure `FullBodyIkSolver` on `SkeletonInstance`
 # ---------------------------------------------------------------------------
 
-@fieldwise_init
 struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
-    """Unified per-joint swing-twist cone AND hinge constraint on a `SkeletonInstance` bone
+    """Unified per-joint swing-twist cone AND hinge constraint (with optional out-of-plane
+    `hinge_off_axis_rad` tolerance & bone-axis twist) on a `SkeletonInstance` bone
     (unifies `jacobian_ik` and `retarget_ik` joint limits)."""
     var bone_node: Int
     var twist_axis: Vec3
@@ -447,6 +448,42 @@ struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
     var hinge_axis: Vec3
     var hinge_min_rad: Float32
     var hinge_max_rad: Float32
+    var hinge_off_axis_rad: Float32
+    var hinge_allow_twist: Bool
+
+    def __init__(
+        out self,
+        bone_node: Int,
+        twist_axis: Vec3,
+        swing_x_rad: Float32,
+        swing_z_rad: Float32,
+        twist_min_rad: Float32,
+        twist_max_rad: Float32,
+        stiffness: Float32,
+        rest_rot: Quat,
+        mass_weight: Float32,
+        is_hinge: Bool,
+        hinge_axis: Vec3,
+        hinge_min_rad: Float32,
+        hinge_max_rad: Float32,
+        hinge_off_axis_rad: Float32 = Float32(0.0),
+        hinge_allow_twist: Bool = False,
+    ):
+        self.bone_node = bone_node
+        self.twist_axis = twist_axis
+        self.swing_x_rad = swing_x_rad
+        self.swing_z_rad = swing_z_rad
+        self.twist_min_rad = twist_min_rad
+        self.twist_max_rad = twist_max_rad
+        self.stiffness = stiffness
+        self.rest_rot = rest_rot
+        self.mass_weight = mass_weight
+        self.is_hinge = is_hinge
+        self.hinge_axis = hinge_axis
+        self.hinge_min_rad = hinge_min_rad
+        self.hinge_max_rad = hinge_max_rad
+        self.hinge_off_axis_rad = max(Float32(0.0), hinge_off_axis_rad)
+        self.hinge_allow_twist = hinge_allow_twist
 
     @staticmethod
     def make(
@@ -475,6 +512,8 @@ struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
             hinge_axis=Vec3(1.0, 0.0, 0.0),
             hinge_min_rad=Float32(0.0),
             hinge_max_rad=Float32(2.6),
+            hinge_off_axis_rad=Float32(0.0),
+            hinge_allow_twist=False,
         )
 
     @staticmethod
@@ -486,16 +525,23 @@ struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
         stiffness: Float32 = 0.1,
         rest_rot: Quat = Quat.identity(),
         mass_weight: Float32 = 1.0,
+        off_axis_deg: Float32 = 0.0,
+        twist_axis: Vec3 = Vec3(0.0, 0.0, 0.0),
+        twist_min_deg: Float32 = 0.0,
+        twist_max_deg: Float32 = 0.0,
     ) -> Self:
         var d2r = _PI / Float32(180.0)
         var ax = hinge_axis.normalized()
+        var has_custom_t = twist_axis.length_squared() > Float32(1.0e-8)
+        var off_rad = max(Float32(0.0), off_axis_deg * d2r)
+        var allow_tw = has_custom_t or off_rad > Float32(0.0)
         return Self(
             bone_node=bone_node,
-            twist_axis=ax,
+            twist_axis=twist_axis.normalized() if has_custom_t else ax,
             swing_x_rad=Float32(0.02),
             swing_z_rad=Float32(0.02),
-            twist_min_rad=hinge_min_deg * d2r,
-            twist_max_rad=hinge_max_deg * d2r,
+            twist_min_rad=(twist_min_deg if allow_tw else hinge_min_deg) * d2r,
+            twist_max_rad=(twist_max_deg if allow_tw else hinge_max_deg) * d2r,
             stiffness=max(Float32(0.0), min(Float32(0.95), stiffness)),
             rest_rot=rest_rot.normalized(),
             mass_weight=max(Float32(0.0), mass_weight),
@@ -503,18 +549,22 @@ struct JointConeLimit(Copyable, ImplicitlyCopyable, Movable):
             hinge_axis=ax,
             hinge_min_rad=hinge_min_deg * d2r,
             hinge_max_rad=hinge_max_deg * d2r,
+            hinge_off_axis_rad=off_rad,
+            hinge_allow_twist=allow_tw,
         )
 
 
 def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
     """Clamps local rotation `q_local` relative to `limit.rest_rot` using exact
-    `detmath` hinge projection (when `limit.is_hinge`) or swing-twist decomposition."""
-    var rest_inv = limit.rest_rot.normalized().conjugate()
+    `detmath` hinge projection (with optional `hinge_off_axis_rad` tolerance & bone-axis twist
+    when `limit.is_hinge`) or elliptical swing-twist cone decomposition."""
+    var rest_n = limit.rest_rot.normalized()
+    var rest_inv = rest_n.conjugate()
     var q_rel = (rest_inv * q_local.normalized()).normalized()
     if q_rel.w < Float32(0.0):
         q_rel = Quat(-q_rel.x, -q_rel.y, -q_rel.z, -q_rel.w)
 
-    if limit.is_hinge:
+    if limit.is_hinge and not limit.hinge_allow_twist and limit.hinge_off_axis_rad <= Float32(0.0):
         var hax = limit.hinge_axis.normalized()
         var v = Vec3(q_rel.x, q_rel.y, q_rel.z)
         var proj = hax * v.dot(hax)
@@ -527,7 +577,7 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
             q_h = Quat.identity()
         var ang = quat_to_scaled_angle_axis(q_h).dot(hax)
         var ang_c = max(limit.hinge_min_rad, min(limit.hinge_max_rad, ang))
-        return (limit.rest_rot.normalized() * quat_from_scaled_angle_axis(hax * ang_c)).normalized()
+        return (rest_n * quat_from_scaled_angle_axis(hax * ang_c)).normalized()
 
     var axis = limit.twist_axis.normalized()
     var v = Vec3(q_rel.x, q_rel.y, q_rel.z)
@@ -550,6 +600,25 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
     var tw_clamped = max(limit.twist_min_rad, min(limit.twist_max_rad, tw_ang))
     var q_tw_c = quat_from_scaled_angle_axis(axis * tw_clamped)
 
+    if limit.is_hinge:
+        # Anatomical hinge with in-plane flexion [hinge_min_rad, hinge_max_rad] plus
+        # out-of-plane swing tolerance [-hinge_off_axis_rad, +hinge_off_axis_rad].
+        var hax = limit.hinge_axis.normalized()
+        var dir_v = q_swing.rotate(axis)
+        var vp = dir_v - hax * dir_v.dot(hax)
+        var ang = Float32(0.0)
+        if vp.length() > Float32(1.0e-6):
+            ang = det_atan2(axis.cross(vp).dot(hax), axis.dot(vp))
+        var off = det_asin(max(Float32(-1.0), min(Float32(1.0), dir_v.dot(hax))))
+        var a2 = max(limit.hinge_min_rad, min(limit.hinge_max_rad, ang))
+        var o2 = max(-limit.hinge_off_axis_rad, min(limit.hinge_off_axis_rad, off))
+        var q_sw_c = q_swing
+        if abs(a2 - ang) > Float32(1.0e-6) or abs(o2 - off) > Float32(1.0e-6):
+            var inplane = quat_from_scaled_angle_axis(hax * a2).rotate(axis)
+            var v2 = inplane * det_cos(o2) + hax * det_sin(o2)
+            q_sw_c = shortest_arc_quat(axis, v2)
+        return (rest_n * (q_sw_c * q_tw_c)).normalized()
+
     # Clamp swing angle within elliptical cone (swing_x_rad, swing_z_rad)
     var sw_aa = quat_to_scaled_angle_axis(q_swing)
     var sw_mag = sw_aa.length()
@@ -568,7 +637,7 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
             var clamped_sw = t1 * (sx * inv_e) + t2 * (sz * inv_e)
             q_sw_c = quat_from_scaled_angle_axis(clamped_sw)
 
-    return (limit.rest_rot.normalized() * (q_sw_c * q_tw_c)).normalized()
+    return (rest_n * (q_sw_c * q_tw_c)).normalized()
 
 
 struct IkEffectorTarget(Copyable, ImplicitlyCopyable, Movable):

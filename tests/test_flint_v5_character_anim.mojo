@@ -19,7 +19,7 @@ from std.math import abs, isfinite
 from std.testing import assert_equal, assert_true
 
 from flint.anim.animator import Animator
-from flint.anim.apparel_transfer import TransferConfig, transfer_skin_weights
+from flint.anim.apparel_transfer import TransferConfig, morph_distance_attenuation, transfer_skin_weights
 from flint.anim.facial import (
     ARKIT_JAW_OPEN,
     Audio2FaceResource,
@@ -27,7 +27,11 @@ from flint.anim.facial import (
     VoiceMorphStream,
 )
 from flint.anim.flrig import FrigRigDef
-from flint.anim.geodesic_rig import RigBoneSegment, bind_mesh_geodesic_voxel
+from flint.anim.geodesic_rig import (
+    RigBoneSegment,
+    bind_mesh_geodesic_voxel,
+    extract_medial_skeleton_from_mesh,
+)
 from flint.anim.graph import (
     AnimGraphDef,
     BlendNodeDef,
@@ -37,10 +41,14 @@ from flint.anim.graph import (
     LayerDef,
     MaskDef,
     OP_GE,
+    OP_GT,
     OP_LT,
     ROOT_EXTRACT,
     StateDef,
+    TRANS_BLEND_CROSSFADE,
+    TransitionDef,
 )
+from flint.anim.jacobian_ik import JointConeLimit, clamp_swing_twist_cone
 from flint.anim.mm_controller import MmController, MmControllerConfig, MmInput, mm_stick_biped_model, mm_stick_biped_skeleton
 from flint.anim.mm_database import MmDatabase, MmDatabaseBuilder
 from flint.anim.mocap_types import (
@@ -60,17 +68,20 @@ from flint.anim.plugin import (
     AnimAssetCache,
     AnimPlugin,
     AnimatorComponent,
+    FullBodyIkComponent,
+    ModularApparelComponent,
     PhysicalAnimComponent,
     PostIkDeformationComponent,
     SecondaryMotionComponent,
     SkeletonComponent,
+    TwoHandGripComponent,
     register_anim_codecs,
     register_anim_components,
 )
 from flint.anim.pose import SkeletonInstance
 from flint.anim.ragdoll import ArticulatedLimbDef
 from flint.anim.retarget import RetargetClip
-from flint.anim.retarget_ik import soma_rest_local
+from flint.anim.retarget_ik import JointLimit, limit_rotation, soma_rest_local
 from flint.anim.rig_pipe import (
     RigPipeResult,
     eval_rig_pipe_with_mesh,
@@ -78,11 +89,23 @@ from flint.anim.rig_pipe import (
     rig_pipe_spec,
     ur_skeleton_to_flrig,
 )
+from flint.anim.skinning import (
+    PALETTE_FLOATS,
+    SKIN_COR,
+    SKIN_DQS,
+    SKIN_LBS,
+    SkinDraw,
+    fill_palette,
+    skin_mesh_position_exact,
+    skin_mesh_to_buffers_exact,
+    skin_mesh_vertex_exact,
+)
 from flint.anim.soma_retarget import retarget_soma, retarget_soma_unified
 from flint.anim.spring_bones import DirectSpringChain
 from flint.anim.sync import ClipInfo
 from flint.app.engine_app import AppConfig, EngineApp, STAGE_UPDATE
 from flint.assets.glb_native import parse_native_glb
+from flint.assets.json import parse_json
 from flint.assets.manifest import (
     AssetManifest,
     ManifestCorrective,
@@ -100,7 +123,7 @@ from flint.assets.model import (
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.core.transform import Mat4
+from flint.core.transform import Mat4, trs
 from flint.ecs.world import Entity
 from flint.ml.kimodo import (
     KIMODO_FEATURES,
@@ -120,6 +143,7 @@ from flint.ml.tensor import DT_F32, DT_I64
 from flint.ml.unirig import UrSkeleton, UrVec3
 from flint.ml.unirig_rig import bake_native_model, skin_baked_model
 from flint.physics.character import CharacterController
+from flint.physics.plugin import PhysicsPlugin
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.platform.input import InputState
@@ -1463,8 +1487,638 @@ def test_v15d_apparel_8bone_manifest_autobind_rollback_and_async_a2f() raises:
     a2f_pool.stop()
 
 
+def _append_box_mesh(mut mesh: NativeMesh, lo: Vec3, hi: Vec3, segs_y: Int = 2):
+    """Appends a subdivided closed box `[lo, hi]` with outward triangle winding."""
+    var sy = max(1, segs_y)
+    var base = mesh.vertex_count()
+    # Rings along Y: 4 corners per ring
+    for r in range(sy + 1):
+        var y = lo.y + (hi.y - lo.y) * (Float32(r) / Float32(sy))
+        var pts = [
+            Vec3(lo.x, y, lo.z),
+            Vec3(hi.x, y, lo.z),
+            Vec3(hi.x, y, hi.z),
+            Vec3(lo.x, y, hi.z),
+        ]
+        for k in range(4):
+            mesh.positions.append(pts[k].x)
+            mesh.positions.append(pts[k].y)
+            mesh.positions.append(pts[k].z)
+            mesh.normals.append(Float32(0.0))
+            mesh.normals.append(Float32(1.0))
+            mesh.normals.append(Float32(0.0))
+    for r in range(sy):
+        var r0 = base + r * 4
+        var r1 = base + (r + 1) * 4
+        for k in range(4):
+            var kn = (k + 1) % 4
+            var a = r0 + k; var b = r0 + kn; var c = r1 + kn; var d = r1 + k
+            mesh.indices.append(a); mesh.indices.append(b); mesh.indices.append(c)
+            mesh.indices.append(a); mesh.indices.append(c); mesh.indices.append(d)
+    # Bottom and top caps
+    mesh.indices.append(base + 0); mesh.indices.append(base + 2); mesh.indices.append(base + 1)
+    mesh.indices.append(base + 0); mesh.indices.append(base + 3); mesh.indices.append(base + 2)
+    var top = base + sy * 4
+    mesh.indices.append(top + 0); mesh.indices.append(top + 1); mesh.indices.append(top + 2)
+    mesh.indices.append(top + 0); mesh.indices.append(top + 2); mesh.indices.append(top + 3)
+
+
+def _weld_close_verts(mut mesh: NativeMesh, eps: Float32 = Float32(0.03)):
+    """Welds vertices within `eps` so attached limb boxes share real mesh-topology edges."""
+    var vc = mesh.vertex_count()
+    var eps2 = eps * eps
+    var remap = List[Int](capacity=vc)
+    for i in range(vc):
+        remap.append(i)
+    for i in range(vc):
+        if remap[i] != i:
+            continue
+        var pi = Vec3(mesh.positions[i * 3], mesh.positions[i * 3 + 1], mesh.positions[i * 3 + 2])
+        for j in range(i + 1, vc):
+            if remap[j] != j:
+                continue
+            var pj = Vec3(mesh.positions[j * 3], mesh.positions[j * 3 + 1], mesh.positions[j * 3 + 2])
+            if (pj - pi).length_squared() <= eps2:
+                remap[j] = i
+    for k in range(len(mesh.indices)):
+        mesh.indices[k] = remap[mesh.indices[k]]
+
+
+def test_v16d_8inf_skinning_and_crossfade_ahead() raises:
+    print("  [9/12] v16-D #046/#047 8-influence exact skinning+morph_tangents & find_transition+CrossfadeStack ahead...")
+
+    # (a) #046: Unified 8-influence exact skinning + morph_tangents + skin_tangent_n (LBS / DQS / COR)
+    var skin = NativeSkin()
+    var mats = List[Mat4](capacity=8)
+    for bi in range(8):
+        skin.joints.append(bi)
+        var ibm = Mat4()
+        for c in range(16):
+            skin.inverse_bind.append(ibm.values[c])
+        var m = Mat4()
+        if bi < 4:
+            # First 4 bones stay near identity
+            m.set(0, 3, Float32(0.0))
+        else:
+            # Bones 4..7 translate +1.0m along +X and rotate 30 deg around +Y
+            var q = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.5235988))
+            m = trs(Vec3(Float32(1.0), Float32(0.0), Float32(0.0)), q, Vec3(1.0, 1.0, 1.0))
+        mats.append(m^)
+
+    var mesh8 = NativeMesh()
+    mesh8.positions = [Float32(0.0), Float32(1.0), Float32(0.0)]
+    mesh8.normals = [Float32(0.0), Float32(0.0), Float32(1.0)]
+    mesh8.tangents = [Float32(1.0), Float32(0.0), Float32(0.0), Float32(-1.0)]
+    mesh8.centers = [Float32(0.0), Float32(0.8), Float32(0.0)]
+    mesh8.joints = [UInt16(0), UInt16(1), UInt16(2), UInt16(3)]
+    mesh8.weights = [Float32(0.15), Float32(0.15), Float32(0.10), Float32(0.10)]
+    mesh8.joints_extra = [UInt16(4), UInt16(5), UInt16(6), UInt16(7)]
+    mesh8.weights_extra = [Float32(0.15), Float32(0.15), Float32(0.10), Float32(0.10)]
+    mesh8.morph_count = 1
+    mesh8.morph_positions = [Float32(0.0), Float32(0.20), Float32(0.0)]
+    mesh8.morph_normals = [Float32(0.0), Float32(0.0), Float32(0.0)]
+    mesh8.morph_tangents = [Float32(0.0), Float32(0.60), Float32(0.0)]
+
+    var mw_on: List[Float32] = [Float32(1.0)]
+    var mw_off: List[Float32] = [Float32(0.0)]
+    var methods = [SKIN_LBS, SKIN_DQS, SKIN_COR]
+    for mi in range(len(methods)):
+        var meth = methods[mi]
+        var op = List[Float32](length=3, fill=Float32(0.0))
+        var on = List[Float32](length=3, fill=Float32(0.0))
+        var ot = List[Float32](length=4, fill=Float32(0.0))
+        skin_mesh_to_buffers_exact(mesh8, skin, mats, None, meth, mw_on, op, on, ot)
+        # Bones 4..7 hold 50% weight -> X must move significantly (~0.5m), proving extra4 influences are live!
+        assert_true(op[0] > Float32(0.40), "8-influence exact skinning must include bones 4..7")
+        assert_true(abs(op[1] - Float32(1.20)) < Float32(0.05), "morph_positions must apply before skinning")
+        # morph_tangents shifts tangent along +Y, and Gram-Schmidt keeps it unit & orthogonal to normal
+        assert_true(ot[1] > Float32(0.35), "morph_tangents must shift skinned tangent along +Y")
+        assert_true(abs(ot[3] - Float32(-1.0)) < Float32(1.0e-5), "tangent handedness w must be preserved")
+        var n_v = Vec3(on[0], on[1], on[2])
+        var t_v = Vec3(ot[0], ot[1], ot[2])
+        assert_true(abs(t_v.length() - Float32(1.0)) < Float32(1.0e-3), "skin_tangent_n output must be unit length")
+        assert_true(abs(t_v.dot(n_v)) < Float32(1.0e-3), "skin_tangent_n must be Gram-Schmidt orthogonal to normal")
+
+        # Verify zero-morph tangent differs from morphed tangent
+        var op0 = List[Float32](length=3, fill=Float32(0.0))
+        var on0 = List[Float32](length=3, fill=Float32(0.0))
+        var ot0 = List[Float32](length=4, fill=Float32(0.0))
+        skin_mesh_to_buffers_exact(mesh8, skin, mats, None, meth, mw_off, op0, on0, ot0)
+        assert_true(abs(ot[1] - ot0[1]) > Float32(0.25), "morph_tangents weight=1 must change output tangent")
+
+    # Verify per-vertex `skin_mesh_vertex_exact` & `skin_mesh_position_exact` match `skin_mesh_to_buffers_exact`
+    var pal = List[Float32](length=8 * PALETTE_FLOATS, fill=Float32(0.0))
+    var drw = SkinDraw()
+    drw.palette = Int(pal.unsafe_ptr())
+    drw.joint_count = 8
+    _ = fill_palette(drw.palette, skin, mats, None)
+    drw.method = SKIN_DQS
+    var j8s = List[UInt16](length=8, fill=UInt16(0))
+    var w8s = List[Float32](length=8, fill=Float32(0.0))
+    var v_exact = skin_mesh_vertex_exact(mesh8, 0, 1, drw, mw_on, True, True, j8s, w8s)
+    var p_exact = skin_mesh_position_exact(mesh8, 0, 1, drw, mw_on, True, True, j8s, w8s)
+    assert_true((v_exact[0] - p_exact).length() < Float32(1.0e-5), "skin_mesh_position_exact must match vertex_exact")
+    _ = len(pal) + len(j8s) + len(w8s)
+
+    # (b) #047: AnimGraphDef.find_transition + multi-hop CrossfadeStack C0 continuity + ahead compositing
+    var m_cf = NativeModel()
+    var rn0 = NativeNode(); rn0.name = "Root"; rn0.children.append(1)
+    var rn1 = NativeNode(); rn1.name = "Hips"; rn1.translation = Vec3(0.0, 1.0, 0.0)
+    m_cf.nodes.append(rn0^); m_cf.nodes.append(rn1^)
+    var clip_ys = [Float32(1.0), Float32(2.0), Float32(3.0), Float32(0.2)]
+    for ci in range(4):
+        var an = NativeAnimation()
+        an.name = "c" + String(ci)
+        an.duration = Float32(1.0)
+        an.loop = True
+        var ch = NativeChannel()
+        ch.node = 1
+        ch.path = 0  # translation
+        ch.times = [Float32(0.0), Float32(1.0)]
+        var yv = clip_ys[ci]
+        ch.values = [Float32(0.0), yv, Float32(0.0), Float32(0.0), yv, Float32(0.0)]
+        an.channels.append(ch^)
+        m_cf.animations.append(an^)
+
+    var g = AnimGraphDef()
+    g.params.append("mode")
+    g.params.append("layer_on")
+    var s0 = StateDef(); s0.name = "A"; s0.clip = 0; s0.when.append(Condition(0, OP_LT, Float32(0.5)))
+    var s1 = StateDef(); s1.name = "B"; s1.clip = 1; s1.when.append(Condition(0, OP_LT, Float32(1.5)))
+    var s2 = StateDef(); s2.name = "C"; s2.clip = 2
+    g.states.append(s0^); g.states.append(s1^); g.states.append(s2^)
+    # Wildcard transition first, followed by exact crossfade transitions to verify specificity in find_transition
+    g.transitions.append(TransitionDef(-1, -1, Float32(0.08)))
+    g.transitions.append(TransitionDef(0, 1, Float32(0.10), duration=Float32(0.25), blend_mode=TRANS_BLEND_CROSSFADE))
+    g.transitions.append(TransitionDef(1, 2, Float32(0.10), duration=Float32(0.25), blend_mode=TRANS_BLEND_CROSSFADE))
+    var ly = LayerDef()
+    ly.name = "upper_add"
+    ly.clip = 3
+    ly.additive = True
+    ly.fade = Float32(0.05)
+    ly.inertialize_on_toggle = True
+    ly.when.append(Condition(1, OP_GT, Float32(0.5)))
+    g.layers.append(ly^)
+
+    assert_equal(g.find_transition(0, 1), 1, "find_transition must prefer exact (0->1) over wildcard (*->*)")
+    assert_equal(g.find_transition(1, 2), 2, "find_transition must prefer exact (1->2) over wildcard (*->*)")
+    assert_equal(g.find_transition(2, 0), 0, "find_transition must fall back to wildcard (*->*)")
+
+    var clips = List[ClipInfo]()
+    for ci in range(4):
+        clips.append(ClipInfo("c" + String(ci), Float32(1.0), True, Float32(1.0)))
+    var anim = Animator()
+    anim.configure(g, clips)
+    # Deliberately keep anim.crossfade.enabled = False so find_transition's TRANS_BLEND_CROSSFADE drives it!
+    anim.set(0, Float32(0.0))
+    anim.update(m_cf, 41, Float32(0.04))
+    assert_equal(anim.state, 0)
+    assert_true(abs(anim.pose.t[1].y - Float32(1.0)) < Float32(0.01))
+
+    # Hop 1: A -> B (crossfade)
+    anim.set(0, Float32(1.0))
+    anim.update(m_cf, 41, Float32(0.05))
+    assert_equal(anim.state, 1)
+    assert_equal(anim.crossfade.active_count(), 1, "find_transition must engage CrossfadeStack for non-directed TRANS_BLEND_CROSSFADE")
+    var y_hop1 = anim.pose.t[1].y
+    assert_true(y_hop1 > Float32(1.02) and y_hop1 < Float32(1.30), "Hop 1 must start smoothly near A=1.0")
+
+    # Rapid Hop 2: B -> C on next frame (multi-hop without popping!)
+    anim.set(0, Float32(2.0))
+    anim.update(m_cf, 41, Float32(0.05))
+    assert_equal(anim.state, 2)
+    assert_equal(anim.crossfade.active_count(), 2, "Multi-hop A->B->C must retain both outgoing slots")
+    var y_hop2 = anim.pose.t[1].y
+    assert_true(
+        abs(y_hop2 - y_hop1) < Float32(0.55) and y_hop2 < Float32(2.0),
+        "Rapid multi-hop A->B->C must crossfade smoothly without popping toward B or C",
+    )
+
+    # Trigger layer toggle (fires Inertializer + ahead evaluation) WHILE CrossfadeStack is active!
+    var nw_now = anim.crossfade.normalized_weights()
+    var nw_ah = anim.crossfade.normalized_weights_ahead(Float32(0.05))
+    assert_true(nw_ah[0] > nw_now[0], "normalized_weights_ahead must advance incoming weight monotonically")
+    anim.set(1, Float32(1.0))
+    anim.update(m_cf, 41, Float32(0.04))
+    assert_true(anim.crossfade.active_count() >= 1)
+    # `anim.ahead` must reflect the CrossfadeStack-composited trajectory (< 2.7), NOT raw state C (3.0)!
+    assert_true(
+        anim.ahead.t[1].y < Float32(2.75),
+        "CrossfadeStack ahead compositing must blend active slots into Animator.ahead",
+    )
+
+
+def test_v16d_two_hand_grip_ik_and_unified_limits() raises:
+    print("  [10/12] v16-D #049 TwoHandGripComponent->FullBodyIkComponent.solver & unified JointLimit/clamp_swing_twist_cone...")
+
+    # (a) Unified JointLimit.to_joint_cone_limit() + limit_rotation() -> clamp_swing_twist_cone()
+    var rest_q = Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.35)).normalized()
+    var cone_lim = JointLimit(
+        joint=1,
+        child=2,
+        hinge=False,
+        axis=Vec3(0.0, 1.0, 0.0),
+        hinge_axis=Vec3(0.0, 0.0, 0.0),
+        swing_min=Float32(0.0),
+        swing_max=Float32(0.50),
+        twist_max=Float32(0.40),
+        off_axis=Float32(0.0),
+    )
+    var cone_jcl = cone_lim.to_joint_cone_limit(rest_q)
+    assert_true(not cone_jcl.is_hinge)
+    assert_true(abs(cone_jcl.swing_x_rad - Float32(0.50)) < Float32(1.0e-5))
+    assert_true(abs(cone_jcl.twist_max_rad - Float32(0.40)) < Float32(1.0e-5))
+    # Over-rotated swing + twist relative to rest_q
+    var q_over = (Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(1.2)) * Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(1.1)) * rest_q).normalized()
+    var r_cone = limit_rotation(cone_lim, q_over, rest_q)
+    assert_true(r_cone[1] > Float32(0.5), "Over-limit cone rotation must report significant correction angle")
+    var clamped_direct = clamp_swing_twist_cone(q_over, cone_jcl)
+    assert_true(abs(r_cone[0].dot(clamped_direct)) > Float32(0.9999), "limit_rotation must match clamp_swing_twist_cone")
+
+    # Anatomical hinge with optional off_axis tolerance (0.15 rad)
+    var h_lim = JointLimit(
+        joint=2,
+        child=3,
+        hinge=True,
+        axis=Vec3(0.0, -1.0, 0.0),
+        hinge_axis=Vec3(1.0, 0.0, 0.0),
+        swing_min=Float32(-0.05),
+        swing_max=Float32(1.40),
+        twist_max=Float32(0.25),
+        off_axis=Float32(0.15),
+    )
+    var h_jcl = h_lim.to_joint_cone_limit(rest_q)
+    assert_true(h_jcl.is_hinge and h_jcl.hinge_allow_twist)
+    assert_true(abs(h_jcl.hinge_off_axis_rad - Float32(0.15)) < Float32(1.0e-5))
+    # Small in-tolerance off-axis swing (0.08 rad < 0.15 rad) + valid flexion (0.6 rad) must be preserved!
+    var q_in_tol = (
+        Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.08))
+        * Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(0.60))
+        * rest_q
+    ).normalized()
+    var r_in = limit_rotation(h_lim, q_in_tol, rest_q)
+    assert_true(r_in[1] < Float32(0.02), "In-tolerance hinge off_axis swing must not be crushed to zero")
+    # Excessive off-axis swing (0.75 rad > 0.15 rad) must be clamped back to <= 0.15 rad!
+    var q_bad_off = (
+        Quat.from_axis_angle(Vec3(0.0, 0.0, 1.0), Float32(0.75))
+        * Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(0.60))
+        * rest_q
+    ).normalized()
+    var r_off = limit_rotation(h_lim, q_bad_off, rest_q)
+    assert_true(r_off[1] > Float32(0.4), "Excessive hinge off_axis swing must be clamped")
+    var d_off = r_off[0].multiply(rest_q.conjugate()).normalized()
+    var v_off = d_off.rotate(h_lim.axis)
+    assert_true(abs(v_off.dot(h_lim.hinge_axis)) <= Float32(0.17), "Clamped hinge off_axis must stay within off_axis tolerance")
+
+    # (b) Live TwoHandGripComponent wired through FullBodyIkComponent.solver in AnimPlugin
+    var mdl = NativeModel()
+    var n0 = NativeNode(); n0.name = "pelvis"; n0.children.append(1)
+    var n1 = NativeNode(); n1.name = "torso"; n1.translation = Vec3(0.0, 0.4, 0.0); n1.children.append(2); n1.children.append(5)
+    var n2 = NativeNode(); n2.name = "r_shoulder"; n2.translation = Vec3(0.20, 0.2, 0.0); n2.children.append(3)
+    var n3 = NativeNode(); n3.name = "r_elbow"; n3.translation = Vec3(0.0, -0.3, 0.0); n3.children.append(4)
+    var n4 = NativeNode(); n4.name = "r_hand"; n4.translation = Vec3(0.0, 0.0, 0.3)
+    var n5 = NativeNode(); n5.name = "l_shoulder"; n5.translation = Vec3(-0.20, 0.2, 0.0); n5.children.append(6)
+    var n6 = NativeNode(); n6.name = "l_elbow"; n6.translation = Vec3(0.0, -0.3, 0.0); n6.children.append(7)
+    var n7 = NativeNode(); n7.name = "l_hand"; n7.translation = Vec3(0.0, -0.3, 0.0)
+    mdl.nodes.append(n0^); mdl.nodes.append(n1^); mdl.nodes.append(n2^); mdl.nodes.append(n3^)
+    mdl.nodes.append(n4^); mdl.nodes.append(n5^); mdl.nodes.append(n6^); mdl.nodes.append(n7^)
+
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var cache_opt = app.resources.get_ptr_mut[AnimAssetCache]()
+    assert_true(Bool(cache_opt))
+    var mid = UInt64(9049)
+    cache_opt.value()[unsafe_offset=0].register_model(mid, mdl.copy())
+
+    var e = app.world.spawn()
+    var skc = SkeletonComponent(mid)
+    skc.skeleton = SkeletonInstance(8)
+    skc.skeleton.reset_to_rest(mdl)
+    var l_hand_before = skc.skeleton.global_position(7)
+    var r_hand_pos = skc.skeleton.global_position(4)
+    var foregrip_off = Vec3(Float32(-0.15), Float32(0.05), Float32(0.18))
+    var target_pos = r_hand_pos + foregrip_off
+
+    var fbik = FullBodyIkComponent(pelvis_node=0, max_iters=24, enabled=True)
+    # Strict 20-deg cone limit on l_elbow(6) so we can prove TwoHandGripComponent uses fbik.solver!
+    fbik.solver.add_joint_limit(JointConeLimit.make(6, swing_deg=Float32(20.0), twist_min_deg=Float32(-10.0), twist_max_deg=Float32(10.0)))
+    var grip = TwoHandGripComponent(
+        dominant_hand_node=4,
+        off_shoulder_node=5,
+        off_elbow_node=6,
+        off_hand_node=7,
+        foregrip_local_offset=foregrip_off,
+        weight=Float32(1.0),
+        enabled=True,
+        dominant_chain_root=2,
+    )
+    _ = app.world.insert[SkeletonComponent](e, skc^)
+    _ = app.world.insert[FullBodyIkComponent](e, fbik^)
+    _ = app.world.insert[TwoHandGripComponent](e, grip^)
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    var sk_after = app.world.get_ptr[SkeletonComponent](e)
+    assert_true(Bool(sk_after))
+    var l_hand_after = sk_after.value()[unsafe_offset=0].skeleton.global_position(7)
+    var dist_before = (l_hand_before - target_pos).length()
+    var dist_after = (l_hand_after - target_pos).length()
+    assert_true(dist_after < dist_before, "TwoHandGripComponent must pull off-hand closer to weapon foregrip")
+    # Verify l_elbow(6) obeyed the 20 deg (~0.35 rad) cone limit on FullBodyIkComponent.solver!
+    var elbow_q = sk_after.value()[unsafe_offset=0].skeleton.pose.r[6].normalized()
+    var elbow_ang = Float32(2.0) * (Float32(1.0) - abs(elbow_q.w))
+    assert_true(
+        elbow_ang < Float32(0.25),
+        "TwoHandGripComponent must solve through live FullBodyIkComponent.solver respecting its joint limits",
+    )
+    app.shutdown()
+
+
+def test_v16d_physical_anim_single_eval_and_modular_apparel() raises:
+    print("  [11/12] v16-D #050 split PhysicalAnimator single target eval & #051 ModularApparelComponent ECS...")
+
+    # (a) #050: Split push_world_targets (pre-physics) + readback_and_blend (post-physics) -> 1 eval/frame!
+    var p_mdl = NativeModel()
+    var pn0 = NativeNode(); pn0.name = "pelvis"; pn0.translation = Vec3(0.0, 1.0, 0.0); pn0.children.append(1)
+    var pn1 = NativeNode(); pn1.name = "torso"; pn1.translation = Vec3(0.0, 0.4, 0.0)
+    p_mdl.nodes.append(pn0^); p_mdl.nodes.append(pn1^)
+
+    var app_pa = EngineApp(AppConfig(worker_threads=0))
+    PhysicsPlugin().build(app_pa)
+    AnimPlugin().build(app_pa)
+    var c_pa = app_pa.resources.get_ptr_mut[AnimAssetCache]()
+    assert_true(Bool(c_pa))
+    var p_mid = UInt64(9050)
+    c_pa.value()[unsafe_offset=0].register_model(p_mid, p_mdl.copy())
+
+    var e_pa = app_pa.world.spawn()
+    var sk_pa = SkeletonComponent(p_mid)
+    sk_pa.skeleton = SkeletonInstance(2)
+    sk_pa.skeleton.reset_to_rest(p_mdl)
+    var pac = PhysicalAnimComponent()
+    pac.enabled = True
+    pac.pelvis_syncs_transform = False
+    _ = pac.animator.rsm.ragdoll.add_limb(ArticulatedLimbDef(0, -1, Float32(0.12), Float32(0.15), Float32(12.0)))
+    _ = pac.animator.rsm.ragdoll.add_limb(ArticulatedLimbDef(1, 0, Float32(0.10), Float32(0.15), Float32(10.0)))
+    pac.animator.set_base_weight(1, Float32(0.4))
+    pac.animator.hit(1, Vec3(Float32(15.0), Float32(0.0), Float32(0.0)), Vec3(0.0, 1.4, 0.0))
+    assert_equal(pac.animator.state, PA_BLEND)
+    _ = app_pa.world.insert[LocalTransform](e_pa, LocalTransform(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    _ = app_pa.world.insert[SkeletonComponent](e_pa, sk_pa^)
+    _ = app_pa.world.insert[PhysicalAnimComponent](e_pa, pac^)
+
+    # Step 3 fixed-rate frames; each frame runs STAGE_FIXED_UPDATE (push_world_targets) -> PhysicsWorld.step -> STAGE_UPDATE (readback_and_blend)
+    var step_dt = Float32(1.0 / 60.0)
+    app_pa.step_one_frame(step_dt)
+    var pa_p1 = app_pa.world.get_ptr[PhysicalAnimComponent](e_pa)
+    assert_true(Bool(pa_p1))
+    assert_equal(pa_p1.value()[unsafe_offset=0].animator.target_evals, 1, "PhysicalAnimator must evaluate targets strictly ONCE per frame (no double eval)")
+    app_pa.step_one_frame(step_dt)
+    app_pa.step_one_frame(step_dt)
+    var pa_p3 = app_pa.world.get_ptr[PhysicalAnimComponent](e_pa)
+    assert_true(Bool(pa_p3))
+    assert_equal(pa_p3.value()[unsafe_offset=0].animator.target_evals, 3, "3 frames must produce exactly 3 target evaluations (never 6)")
+    app_pa.shutdown()
+
+    # (b) #051: ModularApparelComponent serialization + _sys_anim_modular_apparel + distance-attenuated morphs
+    assert_true(abs(morph_distance_attenuation(Float32(0.0), Float32(0.15)) - Float32(1.0)) < Float32(1.0e-5))
+    assert_true(abs(morph_distance_attenuation(Float32(0.075), Float32(0.15)) - Float32(0.5)) < Float32(1.0e-4))
+    assert_true(abs(morph_distance_attenuation(Float32(0.20), Float32(0.15))) < Float32(1.0e-5))
+
+    var reg = ComponentRegistry()
+    register_anim_codecs(reg)
+    assert_true(reg.find_by_name("ModularApparelComponent") >= 0, "ModularApparelComponent must be registered in register_anim_codecs")
+
+    var comp_s = ModularApparelComponent(
+        apparel_model_id=UInt64(8052),
+        body_model_id=UInt64(8051),
+        max_influences=8,
+        morph_falloff_distance=Float32(0.15),
+    )
+    var bw = BlobWriter()
+    comp_s.write_bin(bw)
+    var br = BlobReader(bw.data.copy())
+    var comp_b = ModularApparelComponent.read_bin(br, ModularApparelComponent.SCHEMA_VERSION)
+    assert_equal(comp_b.apparel_model_id, UInt64(8052))
+    assert_equal(comp_b.body_model_id, UInt64(8051))
+    assert_equal(comp_b.max_influences, 8)
+    assert_true(abs(comp_b.morph_falloff_distance - Float32(0.15)) < Float32(1.0e-5))
+    var js = comp_s.write_json()
+    var jbytes = List[UInt8](js.as_bytes())
+    var jdoc = parse_json(jbytes)
+    var comp_j = ModularApparelComponent.read_json(jdoc, jdoc.root)
+    assert_equal(comp_j.apparel_model_id, UInt64(8052))
+    assert_true(abs(comp_j.morph_falloff_distance - Float32(0.15)) < Float32(1.0e-5))
+
+    # Build 8-influence body model with morph delta dz = 0.10 at z = 0
+    var body_mdl = NativeModel()
+    var bn = NativeNode(); bn.name = "body_root"; bn.mesh = 0
+    body_mdl.nodes.append(bn^)
+    var bskin = NativeSkin()
+    for _ in range(8):
+        bskin.joints.append(0)
+        var ibm = Mat4()
+        for c in range(16):
+            bskin.inverse_bind.append(ibm.values[c])
+    body_mdl.skins.append(bskin^)
+    var bmesh = NativeMesh()
+    bmesh.skin = 0
+    bmesh.positions = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+    ]
+    bmesh.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    bmesh.indices = [0, 1, 2, 0, 2, 3]
+    for _ in range(4):
+        bmesh.joints.append(UInt16(0)); bmesh.joints.append(UInt16(1))
+        bmesh.joints.append(UInt16(2)); bmesh.joints.append(UInt16(3))
+        bmesh.weights.append(Float32(0.25)); bmesh.weights.append(Float32(0.20))
+        bmesh.weights.append(Float32(0.15)); bmesh.weights.append(Float32(0.12))
+        bmesh.joints_extra.append(UInt16(4)); bmesh.joints_extra.append(UInt16(5))
+        bmesh.joints_extra.append(UInt16(6)); bmesh.joints_extra.append(UInt16(7))
+        bmesh.weights_extra.append(Float32(0.10)); bmesh.weights_extra.append(Float32(0.08))
+        bmesh.weights_extra.append(Float32(0.06)); bmesh.weights_extra.append(Float32(0.04))
+    bmesh.morph_count = 1
+    bmesh.morph_names.append("chest_expand")
+    for _ in range(4):
+        bmesh.morph_positions.append(Float32(0.0))
+        bmesh.morph_positions.append(Float32(0.0))
+        bmesh.morph_positions.append(Float32(0.10))
+    body_mdl.meshes.append(bmesh^)
+    body_mdl.morph_names.append("chest_expand")
+    body_mdl.morph_weights = [Float32(0.0)]
+
+    # Apparel mesh with 3 tight vertices (z = 0.01) and 3 loose/distant vertices (z = 0.12)
+    var app_mdl = NativeModel()
+    var an = NativeNode(); an.name = "jacket"; an.mesh = 0
+    app_mdl.nodes.append(an^)
+    var amesh = NativeMesh()
+    amesh.positions = [
+        Float32(0.25), Float32(0.25), Float32(0.01),
+        Float32(0.75), Float32(0.25), Float32(0.01),
+        Float32(0.50), Float32(0.75), Float32(0.01),
+        Float32(0.25), Float32(0.25), Float32(0.12),
+        Float32(0.75), Float32(0.25), Float32(0.12),
+        Float32(0.50), Float32(0.75), Float32(0.12),
+    ]
+    amesh.indices = [0, 1, 2, 3, 4, 5]
+    app_mdl.meshes.append(amesh^)
+
+    var app_ap = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app_ap)
+    assert_true(app_ap.has_system(STAGE_UPDATE, "flint.anim.modular_apparel"), "AnimPlugin must schedule flint.anim.modular_apparel")
+    var c_ap = app_ap.resources.get_ptr_mut[AnimAssetCache]()
+    assert_true(Bool(c_ap))
+    var b_id = UInt64(8051)
+    var a_id = UInt64(8052)
+    c_ap.value()[unsafe_offset=0].register_model(b_id, body_mdl.copy())
+    c_ap.value()[unsafe_offset=0].register_model(a_id, app_mdl.copy())
+
+    var e_ap = app_ap.world.spawn()
+    _ = app_ap.world.insert[SkeletonComponent](e_ap, SkeletonComponent(b_id))
+    _ = app_ap.world.insert[ModularApparelComponent](
+        e_ap,
+        ModularApparelComponent(
+            apparel_model_id=a_id,
+            body_model_id=0,  # auto-resolve from SkeletonComponent!
+            smooth_iters=0,
+            max_influences=8,
+            transfer_morphs=True,
+            morph_falloff_distance=Float32(0.15),
+        ),
+    )
+    app_ap.step_one_frame(Float32(1.0 / 60.0))
+    var ap_p1 = app_ap.world.get_ptr[ModularApparelComponent](e_ap)
+    assert_true(Bool(ap_p1))
+    assert_equal(ap_p1.value()[unsafe_offset=0].transfers_completed, 1)
+    assert_true(not ap_p1.value()[unsafe_offset=0].dirty)
+    assert_equal(ap_p1.value()[unsafe_offset=0].last_vertices_transferred, 6)
+    assert_equal(ap_p1.value()[unsafe_offset=0].last_max_influences_used, 8)
+    assert_equal(ap_p1.value()[unsafe_offset=0].last_morph_targets_transferred, 1)
+
+    var c_ro = app_ap.resources.get_ptr[AnimAssetCache]()
+    assert_true(Bool(c_ro))
+    var a_slot = c_ro.value()[unsafe_offset=0].find_model(a_id)
+    assert_true(a_slot >= 0)
+    ref tr_mesh = c_ro.value()[unsafe_offset=0].models[a_slot].meshes[0]
+    assert_true(tr_mesh.has_extra_influences(), "ModularApparelComponent must transfer 8-bone weights")
+    var tight_dz = tr_mesh.morph_positions[0 * 3 + 2]
+    var loose_dz = tr_mesh.morph_positions[3 * 3 + 2]
+    assert_true(tight_dz > Float32(0.09), "Tight apparel vertex (dist=0.01) must retain near-full morph delta")
+    assert_true(
+        loose_dz > Float32(0.005) and loose_dz < Float32(0.03),
+        "Loose apparel vertex (dist=0.12) must receive smooth distance-attenuated morph delta",
+    )
+
+    # Frame 2: clean, no redundant re-transfer
+    app_ap.step_one_frame(Float32(1.0 / 60.0))
+    var ap_p2 = app_ap.world.get_ptr[ModularApparelComponent](e_ap)
+    assert_equal(ap_p2.value()[unsafe_offset=0].transfers_completed, 1, "Clean apparel must not re-transfer redundantly")
+
+    # Frame 3: re-registering updated apparel model bumps version and triggers automatic re-transfer!
+    var c_mut2 = app_ap.resources.get_ptr_mut[AnimAssetCache]()
+    c_mut2.value()[unsafe_offset=0].register_model(a_id, app_mdl.copy())
+    app_ap.step_one_frame(Float32(1.0 / 60.0))
+    var ap_p3 = app_ap.world.get_ptr[ModularApparelComponent](e_ap)
+    assert_equal(ap_p3.value()[unsafe_offset=0].transfers_completed, 2, "Model update must automatically re-run weight transfer")
+    app_ap.shutdown()
+
+
+def test_v16d_reeb_graph_medial_skeleton_forking() raises:
+    print("  [12/12] v16-D #052 Reeb-graph topology slab clustering & multi-limb fork detection...")
+
+    # (a) Humanoid mesh (2 legs + torso + 2 T-pose arms + head) welded into connected topology
+    var hum = NativeMesh()
+    _append_box_mesh(hum, Vec3(-0.26, 0.0, -0.09), Vec3(-0.08, 0.85, 0.09), segs_y=4)  # L leg
+    _append_box_mesh(hum, Vec3(0.08, 0.0, -0.09), Vec3(0.26, 0.85, 0.09), segs_y=4)   # R leg
+    _append_box_mesh(hum, Vec3(-0.26, 0.84, -0.10), Vec3(0.26, 1.45, 0.10), segs_y=4) # Pelvis + torso
+    _append_box_mesh(hum, Vec3(-0.85, 1.30, -0.07), Vec3(-0.25, 1.44, 0.07), segs_y=2) # L arm
+    _append_box_mesh(hum, Vec3(0.25, 1.30, -0.07), Vec3(0.85, 1.44, 0.07), segs_y=2)   # R arm
+    _append_box_mesh(hum, Vec3(-0.11, 1.44, -0.10), Vec3(0.11, 1.75, 0.10), segs_y=2)  # Head
+    _weld_close_verts(hum, Float32(0.03))
+
+    var h_bones = extract_medial_skeleton_from_mesh(hum, num_segments=8)
+    assert_true(len(h_bones) >= 8, "Humanoid Reeb skeleton must emit branching multi-limb bones")
+    assert_equal(h_bones[0].parent, -1, "Root bone must have parent == -1")
+    var h_children = List[Int](length=len(h_bones), fill=0)
+    var has_neg_x = False
+    var has_pos_x = False
+    for bi in range(len(h_bones)):
+        if bi > 0:
+            assert_true(
+                h_bones[bi].parent >= 0 and h_bones[bi].parent < bi,
+                "Reeb skeleton must form a valid topologically ordered tree (0 <= parent < idx)",
+            )
+            h_children[h_bones[bi].parent] += 1
+        if h_bones[bi].tail.x < Float32(-0.40):
+            has_neg_x = True
+        if h_bones[bi].tail.x > Float32(0.40):
+            has_pos_x = True
+    var h_forks = 0
+    var h_leaves = 0
+    for bi in range(len(h_bones)):
+        if h_children[bi] >= 2:
+            h_forks += 1
+        if h_children[bi] == 0:
+            h_leaves += 1
+    assert_true(h_forks >= 2, "Humanoid Reeb skeleton must detect >= 2 branching forks (pelvis + shoulders)")
+    assert_true(h_leaves >= 4, "Humanoid Reeb skeleton must emit >= 4 limb/head leaves (not a single spine chain)")
+    assert_true(has_neg_x and has_pos_x, "Humanoid Reeb skeleton must emit both left (-X) and right (+X) arm branches")
+
+    # (b) Quadruped mesh (horizontal torso along Z + 4 hanging legs along -Y)
+    var quad = NativeMesh()
+    _append_box_mesh(quad, Vec3(-0.24, 0.55, -0.80), Vec3(0.24, 0.85, 0.80), segs_y=2)   # Torso (long Z)
+    _append_box_mesh(quad, Vec3(-0.24, 0.0, -0.70), Vec3(-0.10, 0.56, -0.52), segs_y=3)  # Rear-L leg
+    _append_box_mesh(quad, Vec3(0.10, 0.0, -0.70), Vec3(0.24, 0.56, -0.52), segs_y=3)    # Rear-R leg
+    _append_box_mesh(quad, Vec3(-0.24, 0.0, 0.52), Vec3(-0.10, 0.56, 0.70), segs_y=3)    # Front-L leg
+    _append_box_mesh(quad, Vec3(0.10, 0.0, 0.52), Vec3(0.24, 0.56, 0.70), segs_y=3)      # Front-R leg
+    _weld_close_verts(quad, Float32(0.03))
+
+    var q_bones = extract_medial_skeleton_from_mesh(quad, num_segments=6)
+    assert_true(len(q_bones) >= 8, "Quadruped Reeb skeleton must emit spine + 4 branching legs")
+    assert_equal(q_bones[0].parent, -1)
+    var q_children = List[Int](length=len(q_bones), fill=0)
+    var low_leg_tips = 0
+    for bi in range(len(q_bones)):
+        if bi > 0:
+            assert_true(q_bones[bi].parent >= 0 and q_bones[bi].parent < bi)
+            q_children[q_bones[bi].parent] += 1
+        if q_bones[bi].tail.y < Float32(0.25):
+            low_leg_tips += 1
+    var q_forks = 0
+    var q_leaves = 0
+    for bi in range(len(q_bones)):
+        if q_children[bi] >= 2:
+            q_forks += 1
+        if q_children[bi] == 0:
+            q_leaves += 1
+    assert_true(q_forks >= 2, "Quadruped Reeb skeleton must fork at front and rear hip/shoulder hubs")
+    assert_true(q_leaves >= 4, "Quadruped Reeb skeleton must emit >= 4 limb leaves")
+    assert_true(low_leg_tips >= 4, "Quadruped Reeb skeleton must reach down into all 4 legs")
+
+    # (c) Simple single-column mesh must still emit a clean unbranched spine chain
+    var col = NativeMesh()
+    _append_box_mesh(col, Vec3(-0.15, 0.0, -0.15), Vec3(0.15, 1.8, 0.15), segs_y=6)
+    var c_bones = extract_medial_skeleton_from_mesh(col, num_segments=5)
+    assert_true(len(c_bones) >= 4)
+    var c_children = List[Int](length=len(c_bones), fill=0)
+    for bi in range(1, len(c_bones)):
+        c_children[c_bones[bi].parent] += 1
+    var c_forks = 0
+    for bi in range(len(c_bones)):
+        if c_children[bi] >= 2:
+            c_forks += 1
+    assert_equal(c_forks, 0, "Simple column mesh must emit a clean unbranched spine chain")
+
+
 def main() raises:
-    print("=== Flint v5 v14-D + v15-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D + v15-D + v16-D Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -1473,4 +2127,8 @@ def main() raises:
     test_v15d_unirig_yup_zup_roundtrip()
     test_v15d_mm_stances_simd8_animator_layers_and_sub_sm()
     test_v15d_apparel_8bone_manifest_autobind_rollback_and_async_a2f()
-    print("[PASS] test_flint_v5_character_anim (all 8 v14-D + v15-D suites verified)")
+    test_v16d_8inf_skinning_and_crossfade_ahead()
+    test_v16d_two_hand_grip_ik_and_unified_limits()
+    test_v16d_physical_anim_single_eval_and_modular_apparel()
+    test_v16d_reeb_graph_medial_skeleton_forking()
+    print("[PASS] test_flint_v5_character_anim (all 12 v14-D + v15-D + v16-D suites verified)")

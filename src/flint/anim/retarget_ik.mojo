@@ -25,9 +25,10 @@ end-effector direction error against the source.
 """
 from std.math import abs, max, min, sqrt
 from flint.core.math import Quat, Vec3
-from flint.core.detmath import det_atan2, det_acos, det_asin, det_pow, det_sin, det_cos
+from flint.core.detmath import det_atan2, det_acos, det_pow
 from flint.core.ik import shortest_arc_quat
 from flint.assets.model import NativeModel
+from flint.anim.jacobian_ik import JointConeLimit, clamp_swing_twist_cone
 from flint.anim.mocap_types import (
     MbClip,
     MbQuat,
@@ -430,6 +431,41 @@ struct JointLimit(Copyable, ImplicitlyCopyable, Movable):
     var twist_max: Float32
     var off_axis: Float32   # hinge: allowed swing out of the hinge plane
 
+    def to_joint_cone_limit(self, rest: Quat = Quat.identity()) -> JointConeLimit:
+        """Converts this parent-frame `JointLimit` into a unified `JointConeLimit` relative to
+        `rest` (`q_rel = rest^-1 * local`), preserving swing cone, twist bounds, and optional
+        hinge `off_axis` tolerance."""
+        var r = rest.normalized()
+        var r_inv = r.conjugate()
+        var t_local = (
+            r_inv.rotate(self.axis).normalized()
+            if self.axis.length_squared() > Float32(1.0e-8)
+            else Vec3(0.0, 1.0, 0.0)
+        )
+        var h_local = (
+            r_inv.rotate(self.hinge_axis).normalized()
+            if self.hinge and self.hinge_axis.length_squared() > Float32(1.0e-8)
+            else Vec3(1.0, 0.0, 0.0)
+        )
+        var sw = max(Float32(1.0e-4), self.swing_max)
+        return JointConeLimit(
+            bone_node=self.joint,
+            twist_axis=t_local,
+            swing_x_rad=sw,
+            swing_z_rad=sw,
+            twist_min_rad=-self.twist_max,
+            twist_max_rad=self.twist_max,
+            stiffness=Float32(0.15),
+            rest_rot=r,
+            mass_weight=Float32(1.0),
+            is_hinge=self.hinge,
+            hinge_axis=h_local,
+            hinge_min_rad=self.swing_min,
+            hinge_max_rad=self.swing_max,
+            hinge_off_axis_rad=max(Float32(0.0), self.off_axis) if self.hinge else Float32(0.0),
+            hinge_allow_twist=self.hinge,
+        )
+
 
 def _first_child(skel: RetargetSkeleton, j: Int) -> Int:
     for c in range(skel.count()):
@@ -492,56 +528,14 @@ def humanoid_limits(skel: RetargetSkeleton, tm: HumanoidMap) -> List[JointLimit]
     return out^
 
 
-def _twist_about(d: Quat, t: Vec3) -> Quat:
-    var proj = d.x * t.x + d.y * t.y + d.z * t.z
-    var tw = Quat(t.x * proj, t.y * proj, t.z * proj, d.w)
-    if tw.length() < 1e-8:
-        return Quat()
-    return tw.normalized()
-
-
 def limit_rotation(lim: JointLimit, local: Quat, rest: Quat) -> Tuple[Quat, Float32]:
     """`local` clamped by `lim` (rest = the joint's rest local rotation) and the correction angle
-    in radians."""
-    var d = local.multiply(rest.conjugate()).normalized()
-    if d.w < 0:
-        d = Quat(-d.x, -d.y, -d.z, -d.w)
-    var t = lim.axis
-    var tw = _twist_about(d, t)
-    var sw = d.multiply(tw.conjugate()).normalized()
-    var tproj = tw.x * t.x + tw.y * t.y + tw.z * t.z
-    var tw_ang = 2.0 * det_atan2(tproj, tw.w)
-    if tw_ang > 3.14159265:
-        tw_ang -= 6.2831853
-    var new_tw = Quat.from_axis_angle(t, max(-lim.twist_max, min(lim.twist_max, tw_ang)))
-    var v = sw.rotate(t)
-    var new_sw = sw
-    if lim.hinge:
-        # in-plane flexion about the hinge axis, plus a small out-of-plane tolerance (the rest
-        # pose's own valgus / carrying angle)
-        var h = lim.hinge_axis
-        var vp = v - h * v.dot(h)
-        var ang: Float32 = 0
-        if vp.length() > 1e-6:
-            ang = det_atan2(t.cross(vp).dot(h), t.dot(vp))
-        var off = det_asin(max(Float32(-1), min(Float32(1), v.dot(h))))
-        var a2 = max(lim.swing_min, min(lim.swing_max, ang))
-        var o2 = max(-lim.off_axis, min(lim.off_axis, off))
-        if abs(a2 - ang) > 1e-6 or abs(o2 - off) > 1e-6:
-            var inplane = Quat.from_axis_angle(h, a2).rotate(t)
-            var v2 = inplane * det_cos(o2) + h * det_sin(o2)
-            new_sw = shortest_arc_quat(t, v2)
-    else:
-        var c = max(Float32(-1), min(Float32(1), t.dot(v)))
-        var ang = det_acos(c)
-        if ang > lim.swing_max:
-            var ax = t.cross(v)
-            if ax.length() > 1e-6:
-                new_sw = Quat.from_axis_angle(ax.normalized(), lim.swing_max)
-    var nd = new_sw.multiply(new_tw).normalized()
-    var dd = abs(nd.dot(d))
-    var corr = 2.0 * det_acos(min(Float32(1), dd))
-    return (nd.multiply(rest).normalized(), corr)
+    in radians. Delegates directly to unified `flint.anim.jacobian_ik.clamp_swing_twist_cone`."""
+    var jcl = lim.to_joint_cone_limit(rest)
+    var clamped = clamp_swing_twist_cone(local, jcl)
+    var dd = abs(clamped.dot(local.normalized()))
+    var corr = Float32(2.0) * det_acos(min(Float32(1.0), dd))
+    return (clamped, corr)
 
 
 def _set_world(skel: RetargetSkeleton, mut local: List[Quat], j: Int, world: Quat, wr: List[Quat]):

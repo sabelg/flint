@@ -53,6 +53,7 @@ struct CrossfadeSlot(Copyable, Movable):
     var last_looped: Int
     var elapsed: Float32
     var duration: Float32
+    var base_weight: Float32
     var weight: Float32
     var has_node_state: Bool
     var node_times: List[Float32]
@@ -80,6 +81,7 @@ struct CrossfadeSlot(Copyable, Movable):
         self.last_looped = 0
         self.elapsed = Float32(0.0)
         self.duration = Float32(0.15)
+        self.base_weight = Float32(1.0)
         self.weight = Float32(0.0)
         self.has_node_state = False
         self.node_times = List[Float32]()
@@ -107,6 +109,7 @@ struct CrossfadeSlot(Copyable, Movable):
         self.last_looped = copy.last_looped
         self.elapsed = copy.elapsed
         self.duration = copy.duration
+        self.base_weight = copy.base_weight
         self.weight = copy.weight
         self.has_node_state = copy.has_node_state
         self.node_times = copy.node_times.copy()
@@ -158,6 +161,27 @@ struct CrossfadeStack(Copyable, Movable):
     ) -> Int:
         if state_idx < 0 or duration <= Float32(1.0e-4):
             return -1
+        # Capture the exact pre-hop composite weights so multi-hop rapid transitions
+        # preserve C0 pose continuity at t=0+ without popping!
+        var nw_before = self.normalized_weights()
+        var w_in_before = nw_before[0]
+        var sw_before = nw_before[1].copy()
+        var had_active = self.active_count() > 0
+        if had_active and w_in_before <= Float32(1.0e-4):
+            # Outgoing state had negligible weight (same-frame / instant double-hop): keep existing fade
+            return -1
+        if had_active:
+            var n = min(CROSSFADE_MAX_SLOTS, len(self.slots))
+            for i in range(n):
+                if self.slots[i].active and sw_before[i] > Float32(1.0e-4):
+                    var u = min(Float32(1.0), self.slots[i].elapsed / max(Float32(1.0e-4), self.slots[i].duration))
+                    var fade = max(Float32(1.0e-4), Float32(1.0) - u * u * (Float32(3.0) - Float32(2.0) * u))
+                    self.slots[i].base_weight = sw_before[i] / fade
+                    self.slots[i].weight = sw_before[i]
+                elif self.slots[i].active:
+                    self.slots[i].active = False
+                    self.slots[i].weight = Float32(0.0)
+
         # Find an inactive slot, or evict the slot with smallest remaining weight
         var pick = -1
         var min_w = Float32(2.0)
@@ -170,6 +194,7 @@ struct CrossfadeStack(Copyable, Movable):
                 pick = i
         if pick < 0:
             pick = 0
+        var init_w = w_in_before if had_active else Float32(1.0)
         ref sl = self.slots[pick]
         sl.active = True
         sl.state_idx = state_idx
@@ -181,7 +206,8 @@ struct CrossfadeStack(Copyable, Movable):
         sl.last_looped = 0
         sl.elapsed = Float32(0.0)
         sl.duration = max(Float32(0.02), duration)
-        sl.weight = Float32(1.0)
+        sl.base_weight = init_w
+        sl.weight = init_w
         sl.has_node_state = False
         return pick
 
@@ -208,6 +234,39 @@ struct CrossfadeStack(Copyable, Movable):
             sw[i] *= scale
         return (w_in, sw^)
 
+    def normalized_weights_ahead(
+        self, dt: Float32
+    ) -> Tuple[Float32, Array[Float32, CROSSFADE_MAX_SLOTS]]:
+        """Non-mutating look-ahead projection of `(incoming_weight, slot_weights[4])` at `elapsed + dt`
+        for smooth `CrossfadeStack` ahead compositing into Bollo inertialization."""
+        if dt <= Float32(0.0):
+            return self.normalized_weights()
+        var sw = Array[Float32, CROSSFADE_MAX_SLOTS](fill=Float32(0.0))
+        var sum_out = Float32(0.0)
+        var max_out = Float32(0.0)
+        var n = min(CROSSFADE_MAX_SLOTS, len(self.slots))
+        for i in range(n):
+            if self.slots[i].active:
+                var el = self.slots[i].elapsed + dt
+                var u = min(Float32(1.0), el / max(Float32(1.0e-4), self.slots[i].duration))
+                var fade = Float32(1.0) - u * u * (Float32(3.0) - Float32(2.0) * u)
+                var w = max(Float32(0.0), self.slots[i].base_weight * fade)
+                if w > Float32(1.0e-4):
+                    sw[i] = w
+                    sum_out += w
+                    if w > max_out:
+                        max_out = w
+        if sum_out <= Float32(1.0e-5):
+            return (Float32(1.0), sw^)
+        if sum_out <= Float32(1.0):
+            return (Float32(1.0) - sum_out, sw^)
+        var w_in = max(Float32(0.0), Float32(1.0) - max_out)
+        var out_budget = Float32(1.0) - w_in
+        var scale = out_budget / sum_out
+        for i in range(n):
+            sw[i] *= scale
+        return (w_in, sw^)
+
     def advance(mut self, dt: Float32):
         for i in range(len(self.slots)):
             if not self.slots[i].active:
@@ -217,9 +276,9 @@ struct CrossfadeStack(Copyable, Movable):
             self.slots[i].clip_time += dt
             self.slots[i].elapsed += dt
             var u = min(Float32(1.0), self.slots[i].elapsed / max(Float32(1.0e-4), self.slots[i].duration))
-            # Smoothstep fade out: 1 -> 0
+            # Smoothstep fade out: base_weight -> 0
             var fade = Float32(1.0) - u * u * (Float32(3.0) - Float32(2.0) * u)
-            self.slots[i].weight = max(Float32(0.0), fade)
+            self.slots[i].weight = max(Float32(0.0), self.slots[i].base_weight * fade)
             if u >= Float32(1.0) or self.slots[i].weight <= Float32(1.0e-4):
                 self.slots[i].active = False
                 self.slots[i].weight = Float32(0.0)
@@ -1864,6 +1923,44 @@ struct Animator(Copyable, Movable):
                             return (sum_d * (Float32(1.0) / sum_w), sum_yaw / sum_w, True)
         return (Vec3(), Float32(0.0), False)
 
+    def _composite_crossfade_into(mut self, model: NativeModel, mut out: Pose, ahead_dt: Float32):
+        """Composites all active `CrossfadeStack` outgoing `StateDef`s into `out` using exact
+        normalized weights (current when `ahead_dt <= 0`, look-ahead at `elapsed + ahead_dt` otherwise)."""
+        if self.crossfade.active_count() <= 0:
+            return
+        var nw = (
+            self.crossfade.normalized_weights_ahead(ahead_dt)
+            if ahead_dt > Float32(0.0)
+            else self.crossfade.normalized_weights()
+        )
+        var acc_w = nw[0]
+        var slot_ws = nw[1].copy()
+        var cf_pose = Pose()
+        swap(cf_pose, self._cf_pose)
+        for cfi in range(len(self.crossfade.slots)):
+            var w_cf = slot_ws[cfi]
+            if w_cf <= Float32(1.0e-4):
+                continue
+            var sl_sidx = self.crossfade.slots[cfi].state_idx
+            var sl_ct = self.crossfade.slots[cfi].clip_time
+            var sl_ph = self.crossfade.slots[cfi].phase
+            var sl_lc = self.crossfade.slots[cfi].leader_clip
+            var sl_has_ns = self.crossfade.slots[cfi].has_node_state
+            if sl_sidx >= 0 and sl_sidx < len(self.graph.states):
+                if sl_has_ns:
+                    self._swap_slot_node_clocks(cfi)
+                self._evaluate_state_def_at(
+                    model, sl_sidx, sl_ct, sl_ph, sl_lc, ahead_dt, cf_pose, 0
+                )
+                if sl_has_ns:
+                    self._swap_slot_node_clocks(cfi)
+                if acc_w <= Float32(1.0e-5):
+                    out.assign(cf_pose)
+                else:
+                    blend_into(out, cf_pose, w_cf / (acc_w + w_cf))
+                acc_w += w_cf
+        swap(cf_pose, self._cf_pose)
+
     def update(mut self, model: NativeModel, handle: Int, dt: Float32):
         """One frame: state, clocks, pose (in self.pose), events."""
         self.events.clear()
@@ -1889,8 +1986,11 @@ struct Animator(Copyable, Movable):
             var was_blend = self._is_blend_state(self.state)
             var fade_dur: Float32
             var tr_bmode = TRANS_BLEND_CROSSFADE if self.crossfade.enabled else TRANS_BLEND_INERTIALIZE
-            if self.last_transition_idx >= 0 and self.last_transition_idx < len(self.graph.transitions):
-                ref tr = self.graph.transitions[self.last_transition_idx]
+            var tr_idx = self.last_transition_idx
+            if tr_idx < 0 or tr_idx >= len(self.graph.transitions):
+                tr_idx = self.graph.find_transition(prev_state, chosen)
+            if tr_idx >= 0 and tr_idx < len(self.graph.transitions):
+                ref tr = self.graph.transitions[tr_idx]
                 self.halflife = tr.duration / Float32(3.5) if tr.duration > Float32(0.0) else tr.blend
                 fade_dur = tr.duration if tr.duration > Float32(0.0) else (tr.blend * Float32(3.5))
                 if tr.blend_mode == TRANS_BLEND_CROSSFADE or self.crossfade.enabled:
@@ -1898,7 +1998,7 @@ struct Animator(Copyable, Movable):
                 else:
                     tr_bmode = tr.blend_mode
             else:
-                self.halflife = self.graph.blend_time(self.state, chosen)
+                self.halflife = self.graph.blend_time(prev_state, chosen)
                 fade_dur = self.halflife * Float32(3.5)
             self.last_transition_blend_mode = tr_bmode
             if tr_bmode == TRANS_BLEND_CROSSFADE and prev_state >= 0 and fade_dur > Float32(1.0e-4):
@@ -1946,34 +2046,7 @@ struct Animator(Copyable, Movable):
         self.evaluate_base(model, out, 0)
         # Evaluate full outgoing StateDefs (clips, 1D/2D blend spaces, blend nodes) with normalized weights
         if self.crossfade.active_count() > 0:
-            var nw = self.crossfade.normalized_weights()
-            var acc_w = nw[0]
-            var slot_ws = nw[1].copy()
-            var cf_pose = Pose()
-            swap(cf_pose, self._cf_pose)
-            for cfi in range(len(self.crossfade.slots)):
-                var w_cf = slot_ws[cfi]
-                if w_cf <= Float32(1.0e-4):
-                    continue
-                var sl_sidx = self.crossfade.slots[cfi].state_idx
-                var sl_ct = self.crossfade.slots[cfi].clip_time
-                var sl_ph = self.crossfade.slots[cfi].phase
-                var sl_lc = self.crossfade.slots[cfi].leader_clip
-                var sl_has_ns = self.crossfade.slots[cfi].has_node_state
-                if sl_sidx >= 0 and sl_sidx < len(self.graph.states):
-                    if sl_has_ns:
-                        self._swap_slot_node_clocks(cfi)
-                    self._evaluate_state_def_at(
-                        model, sl_sidx, sl_ct, sl_ph, sl_lc, Float32(0.0), cf_pose, 0
-                    )
-                    if sl_has_ns:
-                        self._swap_slot_node_clocks(cfi)
-                    if acc_w <= Float32(1.0e-5):
-                        out.assign(cf_pose)
-                    else:
-                        blend_into(out, cf_pose, w_cf / (acc_w + w_cf))
-                    acc_w += w_cf
-            swap(cf_pose, self._cf_pose)
+            self._composite_crossfade_into(model, out, Float32(0.0))
         swap(out, self.pose)
         self.root_motion(model, restart_clock)
         self.update_layers(safe_dt)
@@ -1987,6 +2060,8 @@ struct Animator(Copyable, Movable):
             var ahead = Pose()
             swap(ahead, self.ahead)
             self.evaluate_base(model, ahead, safe_dt)
+            if self.crossfade.active_count() > 0:
+                self._composite_crossfade_into(model, ahead, safe_dt)
             self.apply_layers(model, ahead, safe_dt)
             if self.root_node >= 0 and self.root_node < ahead.count():
                 var mode = self.graph.states[self.state].root_motion
@@ -2050,6 +2125,8 @@ struct Animator(Copyable, Movable):
         var out = Pose()
         swap(out, self.pose)
         self.evaluate_base(model, out, 0)
+        if self.crossfade.active_count() > 0:
+            self._composite_crossfade_into(model, out, Float32(0.0))
         self.apply_layers(model, out)
         swap(out, self.pose)
         if self.root_node >= 0 and self.root_node < self.pose.count():

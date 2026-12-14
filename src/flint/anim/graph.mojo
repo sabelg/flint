@@ -709,11 +709,31 @@ struct AnimGraphDef(Copyable, Movable):
                 return self.setting_values[index]
         return fallback
 
-    def blend_time(self, source: Int, target: Int) -> Float32:
+    def find_transition(self, from_state: Int, to_state: Int) -> Int:
+        """Returns the index of the best-matching transition for `(from_state -> to_state)`, or -1.
+        Prefers exact `(from, to)` matches over single-wildcard `(from, *)` / `(*, to)` over `(*, *)`,
+        preserving declaration order within each specificity tier."""
+        var best = -1
+        var best_spec = -1
         for i in range(len(self.transitions)):
             ref transition = self.transitions[i]
-            if (transition.source < 0 or transition.source == source) and (transition.target < 0 or transition.target == target):
-                return transition.blend
+            var src_ok = transition.source < 0 or transition.source == from_state
+            var dst_ok = transition.target < 0 or transition.target == to_state
+            if src_ok and dst_ok:
+                var spec = (2 if transition.source == from_state else 0) + (
+                    2 if transition.target == to_state else 0
+                )
+                if spec > best_spec:
+                    best_spec = spec
+                    best = i
+                    if spec == 4:
+                        return best
+        return best
+
+    def blend_time(self, source: Int, target: Int) -> Float32:
+        var idx = self.find_transition(source, target)
+        if idx >= 0:
+            return self.transitions[idx].blend
         return self.default_blend
 
     def missing_params(self, provided: List[String]) -> List[String]:

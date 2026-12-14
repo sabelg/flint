@@ -17,6 +17,7 @@ Provides:
 from std.collections import List
 from std.math import abs, isfinite, max, min
 from flint.anim.animator import Animator
+from flint.anim.apparel_transfer import TransferConfig, transfer_skin_weights
 from flint.anim.correctives import PostIkDeformationStack, RbfPoseCenter, RbfPoseDriver
 from flint.anim.facial import (
     Audio2FaceResource,
@@ -2146,6 +2147,170 @@ struct DigitigradeLegComponent(SerializableComponent):
         return out^
 
 
+struct ModularApparelComponent(SerializableComponent, ImplicitlyCopyable):
+    """Per-entity modular apparel skin-weight & distance-attenuated morph-delta transfer component (#051).
+
+    Automatically transfers up to 8-influence skeletal weights (`joints`/`weights` +
+    `joints_extra`/`weights_extra`) and C1 smoothstep distance-attenuated morph deltas from
+    `body_model_id` onto `apparel_model_id` in `AnimAssetCache` whenever attached, marked
+    `dirty`, or when either model version increments."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.ModularApparelComponent")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    comptime SCHEMA_NAME: StaticString = "ModularApparelComponent"
+    comptime SCHEMA_FOURCC: UInt32 = fourcc("AAPP")
+    comptime SCHEMA_VERSION: Int = 1
+
+    var body_model_id: UInt64            # 0 = resolve from entity's (or Parent's) SkeletonComponent.model_id
+    var body_mesh_index: Int
+    var apparel_model_id: UInt64
+    var apparel_mesh_index: Int          # -1 = transfer all meshes in apparel_model
+    var max_distance: Float32
+    var smooth_iters: Int
+    var smooth_alpha: Float32
+    var min_normal_dot: Float32
+    var weld_uv_seams: Bool
+    var max_influences: Int
+    var transfer_morphs: Bool
+    var morph_falloff_distance: Float32
+    var enabled: Bool
+    var dirty: Bool
+    var bound_body_version: Int
+    var bound_apparel_version: Int
+    var transfers_completed: Int
+    var last_vertices_transferred: Int
+    var last_morph_targets_transferred: Int
+    var last_max_influences_used: Int
+
+    def __init__(
+        out self,
+        apparel_model_id: UInt64 = 0,
+        body_model_id: UInt64 = 0,
+        body_mesh_index: Int = 0,
+        apparel_mesh_index: Int = 0,
+        max_distance: Float32 = 1.0e6,
+        smooth_iters: Int = 2,
+        smooth_alpha: Float32 = 0.35,
+        min_normal_dot: Float32 = -1.0,
+        weld_uv_seams: Bool = True,
+        max_influences: Int = 8,
+        transfer_morphs: Bool = True,
+        morph_falloff_distance: Float32 = 0.15,
+        enabled: Bool = True,
+    ):
+        self.body_model_id = body_model_id
+        self.body_mesh_index = max(0, body_mesh_index)
+        self.apparel_model_id = apparel_model_id
+        self.apparel_mesh_index = apparel_mesh_index
+        self.max_distance = max_distance
+        self.smooth_iters = max(0, smooth_iters)
+        self.smooth_alpha = smooth_alpha
+        self.min_normal_dot = min_normal_dot
+        self.weld_uv_seams = weld_uv_seams
+        self.max_influences = 8 if max_influences > 4 else 4
+        self.transfer_morphs = transfer_morphs
+        self.morph_falloff_distance = max(Float32(0.0), morph_falloff_distance)
+        self.enabled = enabled
+        self.dirty = True
+        self.bound_body_version = 0
+        self.bound_apparel_version = 0
+        self.transfers_completed = 0
+        self.last_vertices_transferred = 0
+        self.last_morph_targets_transferred = 0
+        self.last_max_influences_used = 4
+
+    def write_bin(self, mut out: BlobWriter):
+        out.u64(self.body_model_id)
+        out.integer(self.body_mesh_index)
+        out.u64(self.apparel_model_id)
+        out.integer(self.apparel_mesh_index)
+        out.f32(self.max_distance)
+        out.integer(self.smooth_iters)
+        out.f32(self.smooth_alpha)
+        out.f32(self.min_normal_dot)
+        out.boolean(self.weld_uv_seams)
+        out.integer(self.max_influences)
+        out.boolean(self.transfer_morphs)
+        out.f32(self.morph_falloff_distance)
+        out.boolean(self.enabled)
+        out.boolean(self.dirty)
+        out.integer(self.transfers_completed)
+        out.integer(self.last_vertices_transferred)
+        out.integer(self.last_morph_targets_transferred)
+        out.integer(self.last_max_influences_used)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
+        _ = version
+        var bmid = reader.u64()
+        var bmi = reader.integer()
+        var amid = reader.u64()
+        var ami = reader.integer()
+        var md = reader.f32()
+        var si = reader.integer()
+        var sa = reader.f32()
+        var mnd = reader.f32()
+        var wuv = reader.boolean()
+        var mi = reader.integer()
+        var tm = reader.boolean()
+        var mfd = reader.f32()
+        var en = reader.boolean()
+        var drt = reader.boolean()
+        var tc = reader.integer()
+        var lvt = reader.integer()
+        var lmt = reader.integer()
+        var lmi = reader.integer()
+        if reader.failed:
+            raise Error("ModularApparelComponent: truncated blob")
+        var out = Self(amid, bmid, bmi, ami, md, si, sa, mnd, wuv, mi, tm, mfd, en)
+        out.dirty = drt
+        out.transfers_completed = tc
+        out.last_vertices_transferred = lvt
+        out.last_morph_targets_transferred = lmt
+        out.last_max_influences_used = lmi
+        return out
+
+    def write_json(self) -> String:
+        return (
+            "{\"body_model_id\": " + String(self.body_model_id)
+            + ", \"body_mesh_index\": " + String(self.body_mesh_index)
+            + ", \"apparel_model_id\": " + String(self.apparel_model_id)
+            + ", \"apparel_mesh_index\": " + String(self.apparel_mesh_index)
+            + ", \"max_distance\": " + _f32_s(self.max_distance)
+            + ", \"smooth_iters\": " + String(self.smooth_iters)
+            + ", \"smooth_alpha\": " + _f32_s(self.smooth_alpha)
+            + ", \"min_normal_dot\": " + _f32_s(self.min_normal_dot)
+            + ", \"weld_uv_seams\": " + ("true" if self.weld_uv_seams else "false")
+            + ", \"max_influences\": " + String(self.max_influences)
+            + ", \"transfer_morphs\": " + ("true" if self.transfer_morphs else "false")
+            + ", \"morph_falloff_distance\": " + _f32_s(self.morph_falloff_distance)
+            + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"dirty\": " + ("true" if self.dirty else "false")
+            + ", \"transfers_completed\": " + String(self.transfers_completed)
+            + "}"
+        )
+
+    @staticmethod
+    def read_json(doc: JsonDocument, node: Int) raises -> Self:
+        var out = Self(
+            apparel_model_id=doc.u64(doc.object_get(node, "apparel_model_id"), 0),
+            body_model_id=doc.u64(doc.object_get(node, "body_model_id"), 0),
+            body_mesh_index=doc.integer(doc.object_get(node, "body_mesh_index"), 0),
+            apparel_mesh_index=doc.integer(doc.object_get(node, "apparel_mesh_index"), 0),
+            max_distance=Float32(doc.number(doc.object_get(node, "max_distance"), 1.0e6)),
+            smooth_iters=doc.integer(doc.object_get(node, "smooth_iters"), 2),
+            smooth_alpha=Float32(doc.number(doc.object_get(node, "smooth_alpha"), 0.35)),
+            min_normal_dot=Float32(doc.number(doc.object_get(node, "min_normal_dot"), -1.0)),
+            weld_uv_seams=doc.boolean(doc.object_get(node, "weld_uv_seams"), True),
+            max_influences=doc.integer(doc.object_get(node, "max_influences"), 8),
+            transfer_morphs=doc.boolean(doc.object_get(node, "transfer_morphs"), True),
+            morph_falloff_distance=Float32(doc.number(doc.object_get(node, "morph_falloff_distance"), 0.15)),
+            enabled=doc.boolean(doc.object_get(node, "enabled"), True),
+        )
+        out.dirty = doc.boolean(doc.object_get(node, "dirty"), True)
+        out.transfers_completed = doc.integer(doc.object_get(node, "transfers_completed"), 0)
+        return out
+
+
 # ---------------------------------------------------------------------------
 # Registration
 # ---------------------------------------------------------------------------
@@ -2166,12 +2331,13 @@ def register_anim_components(mut world: World):
     _register_non_trivial_anim[FourBarLinkageComponent](world)
     _register_non_trivial_anim[DigitigradeLegComponent](world)
     _register_non_trivial_anim[SecondaryMotionComponent](world)
+    _register_non_trivial_anim[ModularApparelComponent](world)
     _ = world.register_component[VoiceMorphStream]()
     _ = world.register_component[MotionMatchingComponent]()
 
 
 def register_anim_codecs(mut reg: ComponentRegistry):
-    """Registers all 14 animation `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 15 animation `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[SkeletonComponent]()
     reg.register[AnimatorComponent]()
     reg.register[RagdollComponent]()
@@ -2191,6 +2357,7 @@ def register_anim_codecs(mut reg: ComponentRegistry):
     reg.register[FourBarLinkageComponent]()
     reg.register[DigitigradeLegComponent]()
     reg.register[SecondaryMotionComponent]()
+    reg.register[ModularApparelComponent]()
 
 
 # ---------------------------------------------------------------------------
@@ -2902,7 +3069,7 @@ def _sys_anim_ragdoll_pd_fixed(
 
     _ = world.for_each2[RagdollComponent, SkeletonComponent, _visit_rag_pd]()
 
-    # 2. PhysicalAnimComponent PD / world-target push before PhysicsWorld.step()
+    # 2. PhysicalAnimComponent pre-physics PD / world-target push (#050: single evaluation per frame!)
     def _visit_pa_pd(
         e: Entity,
         pac_ptr: Pointer[PhysicalAnimComponent, MutAnyOrigin],
@@ -2910,8 +3077,6 @@ def _sys_anim_ragdoll_pd_fixed(
     ) capturing:
         ref pac = pac_ptr[unsafe_offset=0]
         if not pac.enabled or pac.animator.limb_count() == 0:
-            return
-        if pac.animator.state == PA_IDLE and not pac.animator._blending_needed():
             return
         var m_idx = cache.find_model(sk_ptr[unsafe_offset=0].model_id)
         if m_idx < 0:
@@ -2927,71 +3092,9 @@ def _sys_anim_ragdoll_pd_fixed(
         if anim_pose.count() != len(model.nodes):
             return
         var placement = _placement_from_world(w_ro, e)
-        var n_limbs = pac.animator.rsm.ragdoll.limb_count()
-        pac.animator._ensure_limbs()
-        if pac.animator.state == PA_BLEND or (pac.animator.state == PA_IDLE and pac.animator._blending_needed()):
-            pac.animator.anim_skel.ensure_topology(model)
-            pac.animator.anim_skel.apply_pose(anim_pose, model)
-            pac.animator.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
-            pac.animator._animated_targets(placement)
-            pac.animator.rsm.ragdoll.set_world_targets(pac.animator.targets_pos, pac.animator.targets_rot, dt)
-            for li in range(n_limbs):
-                var lvl = pac.animator.hit_level[li]
-                pac.animator.rsm.ragdoll.drive_strength[li] = max(Float32(0.0), Float32(1.0) - pac.animator.strength_drop * lvl)
-                pac.animator.rsm.ragdoll.limb_motor[li] = max(Float32(0.0), Float32(1.0) - pac.animator.motor_drop * lvl)
-            var slot = pac.animator.rsm.world_ragdoll_slot
-            if slot < 0 or slot >= len(physics.ragdolls):
-                pac.animator.rsm.ragdoll.is_active = True
-                pac.animator.rsm.ragdoll.is_limp = False
-                slot = physics.add_ragdoll(pac.animator.rsm.ragdoll.copy())
-                pac.animator.rsm.world_ragdoll_slot = slot
-                pac.animator._world_sync_dirty = False
-            elif pac.animator._world_sync_dirty or not physics.ragdolls[slot].rag.is_active:
-                pac.animator.rsm.ragdoll.is_active = True
-                pac.animator.rsm.ragdoll.is_limp = False
-                physics.sync_ragdoll_from_state(slot, pac.animator.rsm.ragdoll)
-                physics.set_ragdoll_active(slot, True)
-                pac.animator._world_sync_dirty = False
-            var target_rots = List[Quat](capacity=n_limbs)
-            for li in range(n_limbs):
-                target_rots.append(pac.animator.rsm.ragdoll.states[li].target_local_rot)
-            physics.set_ragdoll_targets(
-                slot,
-                target_rots,
-                pac.animator.rsm.ragdoll.target_root_world_rot,
-                Float32(1.0),
-                False,
-                pac.animator.rsm.ragdoll.limb_motor,
-            )
-            physics.set_ragdoll_world_targets(
-                slot,
-                pac.animator.targets_pos,
-                pac.animator.targets_rot,
-                pac.animator.rsm.ragdoll.drive_strength,
-                pac.animator.rsm.ragdoll.limb_motor,
-                dt,
-                False,
-            )
-            if sync_opt and slot >= 0:
-                sync_opt.value()[unsafe_offset=0].record_ragdoll(e, slot)
-        elif pac.animator.state == PA_FALLEN and pac.animator.rsm.state == RAGDOLL_SM_ACTIVE_PD:
-            if pac.animator.rsm.world_ragdoll_slot < 0 or pac.animator.rsm._world_dirty:
-                _ = pac.animator.rsm.attach_to_world(physics)
-            var slot = pac.animator.rsm.world_ragdoll_slot
-            physics.set_ragdoll_active(slot, True)
-            pac.animator.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
-            var target_rots = List[Quat](capacity=n_limbs)
-            for li in range(n_limbs):
-                target_rots.append(pac.animator.rsm.ragdoll.states[li].target_local_rot)
-            physics.set_ragdoll_targets(
-                slot,
-                target_rots,
-                pac.animator.rsm.ragdoll.target_root_world_rot,
-                pac.animator.rsm.ragdoll.motor_scale,
-                False,
-            )
-            if sync_opt and slot >= 0:
-                sync_opt.value()[unsafe_offset=0].record_ragdoll(e, slot)
+        var slot = pac.animator.push_world_targets(physics, placement, model, anim_pose, dt)
+        if sync_opt and slot >= 0:
+            sync_opt.value()[unsafe_offset=0].record_ragdoll(e, slot)
 
     _ = world.for_each2[PhysicalAnimComponent, SkeletonComponent, _visit_pa_pd]()
 
@@ -3132,14 +3235,13 @@ def _sys_anim_physical_anim(
             anim_pose.rest(model)
 
         var placement = _placement_from_world(w_ro, e)
-        pac.animator.update_world(
+        pac.animator.readback_and_blend(
             physics,
             sk.skeleton,
             placement,
             model,
             anim_pose,
             dt,
-            step_world=False,
         )
         if sync_opt and pac.animator.rsm.world_ragdoll_slot >= 0:
             sync_opt.value()[unsafe_offset=0].record_ragdoll(
@@ -3303,7 +3405,7 @@ def _sys_anim_specialized_ik(
     var fallback_solver = FullBodyIkSolver(0)
 
     def _visit_grip(
-        _e: Entity,
+        e: Entity,
         g_ptr: Pointer[TwoHandGripComponent, MutAnyOrigin],
         sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
     ) capturing:
@@ -3317,7 +3419,29 @@ def _sys_anim_specialized_ik(
         var dom_pos = sk.skeleton.global_position(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Vec3()
         var dom_rot = sk.skeleton.global_rotation(g.dominant_hand_node) if g.dominant_hand_node >= 0 else Quat.identity()
         var has_pole = g.off_elbow_pole.length_squared() > Float32(1.0e-8)
-        if sync_opt:
+        var fbik_opt = world_ptr[unsafe_offset=0].get_ptr_mut[FullBodyIkComponent](e)
+        if fbik_opt:
+            ref fbik = fbik_opt.value()[unsafe_offset=0]
+            _ = solve_two_hand_grip_skeleton(
+                fbik.solver,
+                sk.skeleton,
+                cache.models[m_idx],
+                g.dominant_hand_node,
+                g.off_hand_node,
+                dom_pos,
+                dom_rot,
+                Vec3(),
+                g.foregrip_local_offset,
+                g.off_shoulder_node,
+                max_iters=max(20, fbik.max_iters),
+                dominant_chain_root=g.dominant_chain_root,
+                off_shoulder_node=g.off_shoulder_node,
+                foregrip_local_rot=g.foregrip_local_rot,
+                off_elbow_pole=g.off_elbow_pole,
+                has_off_pole=has_pole,
+                weight=g.weight,
+            )
+        elif sync_opt:
             _ = solve_two_hand_grip_skeleton(
                 sync_opt.value()[unsafe_offset=0].grip_solver,
                 sk.skeleton,
@@ -3895,6 +4019,102 @@ def _swap_anim_events(res_ptr: Pointer[Resources, MutAnyOrigin]):
         ev_opt.value()[unsafe_offset=0].events.swap_buffers()
 
 
+def _sys_anim_modular_apparel(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Automatically transfers up to 8-influence skeletal skin weights and distance-attenuated
+    morph-target deltas from body models onto attached modular apparel models whenever a
+    `ModularApparelComponent` attaches, is marked `dirty`, or either model version changes (#051)."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var cache_opt = resources.get_ptr_mut[AnimAssetCache]()
+    if not cache_opt:
+        return
+    ref cache = cache_opt.value()[unsafe_offset=0]
+
+    def _visit_apparel(e: Entity, ap_ptr: Pointer[ModularApparelComponent, MutAnyOrigin]) capturing:
+        ref ap = ap_ptr[unsafe_offset=0]
+        if not ap.enabled or ap.apparel_model_id == 0:
+            return
+        ref w_ro = world_ptr[unsafe_offset=0]
+        var body_mid = ap.body_model_id
+        if body_mid == 0:
+            var sk_opt = w_ro.get_ptr[SkeletonComponent](e)
+            if sk_opt and sk_opt.value()[unsafe_offset=0].model_id != 0:
+                body_mid = sk_opt.value()[unsafe_offset=0].model_id
+            else:
+                var par_opt = w_ro.get_ptr[Parent](e)
+                if par_opt and w_ro.is_alive(par_opt.value()[unsafe_offset=0].entity):
+                    var psk_opt = w_ro.get_ptr[SkeletonComponent](par_opt.value()[unsafe_offset=0].entity)
+                    if psk_opt and psk_opt.value()[unsafe_offset=0].model_id != 0:
+                        body_mid = psk_opt.value()[unsafe_offset=0].model_id
+        if body_mid == 0:
+            return
+        var b_idx = cache.find_model(body_mid)
+        var a_idx = cache.find_model(ap.apparel_model_id)
+        if b_idx < 0 or a_idx < 0:
+            return
+        var b_ver = cache.model_versions[b_idx]
+        var a_ver = cache.model_versions[a_idx]
+        if (not ap.dirty) and ap.bound_body_version == b_ver and ap.bound_apparel_version == a_ver:
+            return
+        if ap.body_mesh_index < 0 or ap.body_mesh_index >= len(cache.models[b_idx].meshes):
+            return
+        var n_app_meshes = len(cache.models[a_idx].meshes)
+        if n_app_meshes == 0:
+            return
+
+        # Copy body mesh first so same-model (`b_idx == a_idx`) multi-mesh transfers never alias
+        var body_mesh = cache.models[b_idx].meshes[ap.body_mesh_index].copy()
+        var cfg = TransferConfig(
+            max_distance=ap.max_distance,
+            smooth_iters=ap.smooth_iters,
+            smooth_alpha=ap.smooth_alpha,
+            min_normal_dot=ap.min_normal_dot,
+            weld_uv_seams=ap.weld_uv_seams,
+            max_influences=ap.max_influences,
+            transfer_morphs=ap.transfer_morphs,
+            morph_falloff_distance=ap.morph_falloff_distance,
+        )
+
+        var start_mi = 0 if ap.apparel_mesh_index < 0 else ap.apparel_mesh_index
+        var end_mi = n_app_meshes if ap.apparel_mesh_index < 0 else min(n_app_meshes, ap.apparel_mesh_index + 1)
+        var tot_verts = 0
+        var max_morphs = 0
+        var max_infs = 4
+        for mi in range(start_mi, end_mi):
+            if b_idx == a_idx and mi == ap.body_mesh_index:
+                continue
+            var rep = transfer_skin_weights(cache.models[a_idx].meshes[mi], body_mesh, cfg)
+            tot_verts += rep.vertices_transferred
+            if rep.morph_targets_transferred > max_morphs:
+                max_morphs = rep.morph_targets_transferred
+            if rep.max_influences_used > max_infs:
+                max_infs = rep.max_influences_used
+
+        # Mirror body skin & morph metadata onto separate apparel model when unpopulated
+        if b_idx != a_idx:
+            if len(cache.models[a_idx].skins) == 0 and len(cache.models[b_idx].skins) > 0:
+                cache.models[a_idx].skins = cache.models[b_idx].skins.copy()
+            if max_morphs > 0 and len(cache.models[a_idx].morph_names) == 0 and len(cache.models[b_idx].morph_names) > 0:
+                cache.models[a_idx].morph_names = cache.models[b_idx].morph_names.copy()
+                cache.models[a_idx].morph_weights = cache.models[b_idx].morph_weights.copy()
+
+        ap.dirty = False
+        ap.bound_body_version = b_ver
+        ap.bound_apparel_version = a_ver
+        ap.transfers_completed += 1
+        ap.last_vertices_transferred = tot_verts
+        ap.last_morph_targets_transferred = max_morphs
+        ap.last_max_influences_used = max_infs
+
+    _ = world.for_each1[ModularApparelComponent, _visit_apparel]()
+
+
 def _has_anim_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
     ref sys = app.schedule.stages[stage].systems
     for i in range(len(sys)):
@@ -3936,10 +4156,11 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_grip = app.world.bit_for[TwoHandGripComponent]()
         var b_fbar = app.world.bit_for[FourBarLinkageComponent]()
         var b_digi = app.world.bit_for[DigitigradeLegComponent]()
+        var b_apparel = app.world.bit_for[ModularApparelComponent]()
         var all_anim = (
             b_lt.union(b_skel).union(b_rig).union(b_anim).union(b_rag).union(b_phys_anim).union(b_sock)
             .union(b_neural).union(b_sec).union(b_post).union(b_fbik).union(b_fac)
-            .union(b_mm).union(b_grip).union(b_fbar).union(b_digi)
+            .union(b_mm).union(b_grip).union(b_fbar).union(b_digi).union(b_apparel)
         )
 
         var b_vm = app.world.bit_for[VoiceMorphStream]()
@@ -3995,6 +4216,19 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         app.add_event_swap_hook(_swap_anim_events)
         app.insert_resource[CharacterRootMotionSystem](CharacterRootMotionSystem(_sys_anim_update))
 
+        var b_par = app.world.bit_for[Parent]()
+        var app_r_writes = List[UInt64]()
+        app_r_writes.append(AnimAssetCache.RESOURCE_ID)
+        var id_apparel = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.modular_apparel",
+            _sys_anim_modular_apparel,
+            reads=b_par.union(b_skel).union(b_apparel),
+            writes=b_apparel,
+            exclusive=False,
+            res_writes=app_r_writes,
+        )
+
         var anim_r_reads = List[UInt64]()
         anim_r_reads.append(AnimAssetCache.RESOURCE_ID)
         anim_r_reads.append(FrameTime.RESOURCE_ID)
@@ -4008,6 +4242,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=all_anim,
             exclusive=False,
+            after_system_id=id_apparel,
             res_reads=anim_r_reads,
             res_writes=anim_r_writes,
         )
@@ -4115,8 +4350,8 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             STAGE_UPDATE,
             "flint.anim.specialized_ik",
             _sys_anim_specialized_ik,
-            reads=b_lt.union(b_skel).union(b_grip).union(b_fbar).union(b_digi),
-            writes=b_skel.union(b_digi),
+            reads=b_lt.union(b_skel).union(b_fbik).union(b_grip).union(b_fbar).union(b_digi),
+            writes=b_skel.union(b_fbik).union(b_digi),
             exclusive=False,
             after_system_id=id_fbik,
             res_reads=spik_r_reads,

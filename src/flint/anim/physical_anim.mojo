@@ -31,7 +31,7 @@ from flint.core.ik import angle_axis
 from flint.assets.model import NativeModel
 from flint.anim.pose import Pose, SkeletonInstance
 from flint.anim.procedural import Placement, DEG
-from flint.anim.flanim_ecs import RagdollStateMachine, RAGDOLL_SM_ANIMATED, RAGDOLL_SM_LIMP
+from flint.anim.flanim_ecs import RagdollStateMachine, RAGDOLL_SM_ACTIVE_PD, RAGDOLL_SM_ANIMATED, RAGDOLL_SM_LIMP
 from flint.physics.world import PhysicsWorld
 
 comptime PA_IDLE: Int = 0
@@ -70,6 +70,8 @@ struct PhysicalAnimator(Copyable, Movable):
     var out_pose: Pose
     var last_pelvis_error: Float32
     var _world_sync_dirty: Bool
+    var _targets_pushed: Bool
+    var target_evals: Int
 
     def __init__(out self):
         self.rsm = RagdollStateMachine()
@@ -99,6 +101,8 @@ struct PhysicalAnimator(Copyable, Movable):
         self.out_pose = Pose()
         self.last_pelvis_error = Float32(0.0)
         self._world_sync_dirty = False
+        self._targets_pushed = False
+        self.target_evals = 0
 
     # ------------------------------------------------------------------ configuration
 
@@ -218,6 +222,7 @@ struct PhysicalAnimator(Copyable, Movable):
             self.hit_level[i] = Float32(1.0)
         self.state = PA_FALLEN
         self.recovering = False
+        self._targets_pushed = False
         self.falls += 1
 
     # ------------------------------------------------------------------ per frame
@@ -331,52 +336,47 @@ struct PhysicalAnimator(Copyable, Movable):
         if not self._blending_needed():
             self.state = PA_IDLE
 
-    def update_world(
+    def push_world_targets(
         mut self,
         mut world: PhysicsWorld,
-        mut skel: SkeletonInstance,
-        mut placement: Placement,
+        placement: Placement,
         model: NativeModel,
         anim_pose: Pose,
         dt: Float32,
-        step_world: Bool = False,
-    ):
-        """Two-way `PhysicsWorld`-hosted physical animation update:
-        - When `PA_FALLEN`, delegates directly to `self.rsm.update_world(...)` so fallen
-          ragdolls collide two-way with props, walls, vehicles, and other ragdolls.
-        - When `PA_BLEND`, routes simulation EXCLUSIVELY through `PhysicsWorld` using per-limb
-          `limb_motor` + world-space PD drives (`set_ragdoll_targets` / `set_ragdoll_world_targets`),
-          never stepping a duplicate standalone `ArticulatedRagdoll`."""
+    ) -> Int:
+        """Pre-physics phase of two-way `PhysicsWorld`-hosted physical animation (#050):
+        evaluates `anim_skel` & world PD targets ONCE before `PhysicsWorld.step`, attaching or
+        syncing the hosted ragdoll slot and pushing local motor + world drive targets.
+        Returns the active `PhysicsWorld` ragdoll slot (or `-1` when idle/inactive)."""
         self._ensure_limbs()
-        skel.ensure_topology(model)
-        if self.limb_count() == 0 or anim_pose.count() != len(model.nodes):
-            skel.apply_pose(anim_pose, model)
-            return
+        var n = self.limb_count()
+        if n == 0 or anim_pose.count() != len(model.nodes):
+            self._targets_pushed = False
+            return -1
 
         if self.state == PA_FALLEN:
-            self.rsm.update_world(
-                world,
-                skel,
-                placement,
-                model,
-                anim_pose,
-                dt,
-                auto_recover=True,
-                step_world=step_world,
-                snapshot_previous=False,
-            )
-            if self.rsm.state == RAGDOLL_SM_ANIMATED:
-                if not self.recovering:
-                    self.recovering = True
-                    self.recover_timer = Float32(0.0)
-                self.recover_timer += max(Float32(0.0), dt)
-                if self.recover_timer >= self.recover_seconds:
-                    for i in range(len(self.hit_level)):
-                        self.hit_level[i] = Float32(0.0)
-                    self.state = PA_IDLE
-                    self.has_prev = False
-                    self.recovering = False
-            return
+            if self.rsm.state == RAGDOLL_SM_ACTIVE_PD:
+                if self.rsm.world_ragdoll_slot < 0 or self.rsm._world_dirty:
+                    _ = self.rsm.attach_to_world(world)
+                var slot = self.rsm.world_ragdoll_slot
+                if slot >= 0 and slot < len(world.ragdolls):
+                    world.set_ragdoll_active(slot, True)
+                    self.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
+                    var target_rots = List[Quat](capacity=n)
+                    for i in range(n):
+                        target_rots.append(self.rsm.ragdoll.states[i].target_local_rot)
+                    world.set_ragdoll_targets(
+                        slot,
+                        target_rots,
+                        self.rsm.ragdoll.target_root_world_rot,
+                        self.rsm.ragdoll.motor_scale,
+                        False,
+                    )
+                    self.target_evals += 1
+                    self._targets_pushed = True
+                    return slot
+            self._targets_pushed = True
+            return self.rsm.world_ragdoll_slot
 
         self.anim_skel.ensure_topology(model)
         if self.has_prev:
@@ -392,7 +392,8 @@ struct PhysicalAnimator(Copyable, Movable):
             self.rsm.ragdoll.set_world_targets(self.targets_pos, self.targets_rot, dt, True)
             self.prev_place = placement
             self.has_prev = True
-            skel.apply_pose(anim_pose, model)
+            self.target_evals += 1
+            self._targets_pushed = True
             if self._blending_needed():
                 self.state = PA_BLEND
                 self.rsm.ragdoll.set_active_pd(1.0)
@@ -400,10 +401,10 @@ struct PhysicalAnimator(Copyable, Movable):
             elif self.rsm.world_ragdoll_slot >= 0 and self.rsm.world_ragdoll_slot < len(world.ragdolls):
                 world.clear_ragdoll_world_targets(self.rsm.world_ragdoll_slot)
                 world.set_ragdoll_active(self.rsm.world_ragdoll_slot, False)
-            return
+            return self.rsm.world_ragdoll_slot if self.state == PA_BLEND else -1
 
-        # ---- PA_BLEND routed exclusively through PhysicsWorld!
-        var n = self.rsm.ragdoll.limb_count()
+        # ---- PA_BLEND target push into PhysicsWorld (single evaluation per frame)
+        self.state = PA_BLEND
         self.rsm.ragdoll.set_target_pose(anim_pose, placement.yaw * DEG)
         self._animated_targets(placement)
         self.rsm.ragdoll.set_world_targets(self.targets_pos, self.targets_rot, dt)
@@ -446,16 +447,86 @@ struct PhysicalAnimator(Copyable, Movable):
             dt,
             False,
         )
-        if step_world:
-            world.step(dt)
+        self.target_evals += 1
+        self._targets_pushed = True
+        return slot
+
+    def readback_and_blend(
+        mut self,
+        mut world: PhysicsWorld,
+        mut skel: SkeletonInstance,
+        mut placement: Placement,
+        model: NativeModel,
+        anim_pose: Pose,
+        dt: Float32,
+        step_world_if_fallen: Bool = False,
+    ):
+        """Post-physics phase of two-way `PhysicsWorld`-hosted physical animation (#050):
+        reads back simulated ragdoll limb states from `PhysicsWorld`, checks fall thresholds,
+        blends per-limb poses into `skel`, and decays hit levels WITHOUT re-evaluating PD targets."""
+        self._ensure_limbs()
+        skel.ensure_topology(model)
+        var n = self.limb_count()
+        var had_push = self._targets_pushed
+        self._targets_pushed = False
+        if n == 0 or anim_pose.count() != len(model.nodes):
+            skel.apply_pose(anim_pose, model)
+            return
+
+        if self.state == PA_FALLEN:
+            self.rsm.update_world(
+                world,
+                skel,
+                placement,
+                model,
+                anim_pose,
+                dt,
+                auto_recover=True,
+                step_world=step_world_if_fallen,
+                snapshot_previous=False,
+            )
+            if self.rsm.state == RAGDOLL_SM_ANIMATED:
+                if not self.recovering:
+                    self.recovering = True
+                    self.recover_timer = Float32(0.0)
+                self.recover_timer += max(Float32(0.0), dt)
+                if self.recover_timer >= self.recover_seconds:
+                    for i in range(len(self.hit_level)):
+                        self.hit_level[i] = Float32(0.0)
+                    self.state = PA_IDLE
+                    self.has_prev = False
+                    self.recovering = False
+            return
+
+        if self.state == PA_IDLE and not self._blending_needed():
+            if not had_push:
+                _ = self.push_world_targets(world, placement, model, anim_pose, dt)
+                self._targets_pushed = False
+            skel.apply_pose(anim_pose, model)
+            return
+
+        if not had_push:
+            _ = self.push_world_targets(world, placement, model, anim_pose, dt)
+            self._targets_pushed = False
+
+        var slot = self.rsm.world_ragdoll_slot
+        if slot < 0 or slot >= len(world.ragdolls):
+            skel.apply_pose(anim_pose, model)
+            return
 
         world.sync_ragdoll_states_into(slot, self.rsm.ragdoll)
         self.prev_place = placement
         self.has_prev = True
 
-        self.last_pelvis_error = (self.rsm.ragdoll.states[0].com_pos - self.targets_pos[0]).length()
+        if len(self.targets_pos) > 0:
+            self.last_pelvis_error = (self.rsm.ragdoll.states[0].com_pos - self.targets_pos[0]).length()
+        else:
+            self.last_pelvis_error = Float32(0.0)
         if self.last_pelvis_error > self.fall_distance * self.rsm.ragdoll.scale:
             self.fall()
+            var target_rots = List[Quat](capacity=n)
+            for i in range(n):
+                target_rots.append(self.rsm.ragdoll.states[i].target_local_rot)
             world.clear_ragdoll_world_targets(slot)
             world.set_ragdoll_targets(slot, target_rots, self.rsm.ragdoll.target_root_world_rot, Float32(0.0), True)
             self.rsm.ragdoll.write_to_skeleton(skel, model, placement)
@@ -484,6 +555,30 @@ struct PhysicalAnimator(Copyable, Movable):
             self.state = PA_IDLE
             world.clear_ragdoll_world_targets(slot)
             world.set_ragdoll_active(slot, False)
+
+    def update_world(
+        mut self,
+        mut world: PhysicsWorld,
+        mut skel: SkeletonInstance,
+        mut placement: Placement,
+        model: NativeModel,
+        anim_pose: Pose,
+        dt: Float32,
+        step_world: Bool = False,
+    ):
+        """Two-way `PhysicsWorld`-hosted physical animation update combining `push_world_targets`
+        and `readback_and_blend` (for standalone callers; ECS `AnimPlugin` calls the two phases
+        separately across `STAGE_FIXED_UPDATE` and `STAGE_UPDATE` to eliminate double target evaluation)."""
+        if self.state == PA_FALLEN:
+            self._targets_pushed = False
+            self.readback_and_blend(
+                world, skel, placement, model, anim_pose, dt, step_world_if_fallen=step_world
+            )
+            return
+        var slot = self.push_world_targets(world, placement, model, anim_pose, dt)
+        if step_world and slot >= 0:
+            world.step(dt)
+        self.readback_and_blend(world, skel, placement, model, anim_pose, dt)
 
     # ------------------------------------------------------------------ binary rollback codec
 

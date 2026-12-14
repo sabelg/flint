@@ -76,7 +76,7 @@ from flint.core.transform import Quat, Mat4
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.ecs import run_parallel_ctx
 from flint.assets.manifest import ManifestRbfDriver
-from flint.assets.model import NativeModel, NativeSkin
+from flint.assets.model import NativeMesh, NativeModel, NativeSkin
 from flint.anim.correctives import (
     RbfPoseDriver,
     bind_manifest_rbf_driver as _bind_manifest_rbf_driver,
@@ -492,14 +492,21 @@ def morphed(position: Vec3, normal: Vec3, vertex: Int, vertex_count: Int, morph_
     """The bind position and normal with the draw's morph weights applied."""
     var p = position
     var n = normal
+    if draw.morph_count <= 0 or draw.morph_weights == 0 or vertex_count <= 0:
+        return (p, n)
+    var needed = draw.morph_count * vertex_count * 3
+    var has_pos = len(morph_positions) >= needed
+    var has_nrm = len(morph_normals) >= needed
     var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.morph_weights)
     for morph in range(draw.morph_count):
         var weight = weights[unsafe_offset=morph]
         if weight == 0:
             continue
         var at = (morph * vertex_count + vertex) * 3
-        p = p + Vec3(morph_positions[at], morph_positions[at + 1], morph_positions[at + 2]) * weight
-        n = n + Vec3(morph_normals[at], morph_normals[at + 1], morph_normals[at + 2]) * weight
+        if has_pos:
+            p = p + Vec3(morph_positions[at], morph_positions[at + 1], morph_positions[at + 2]) * weight
+        if has_nrm:
+            n = n + Vec3(morph_normals[at], morph_normals[at + 1], morph_normals[at + 2]) * weight
     return (p, n)
 
 
@@ -518,17 +525,30 @@ def morphed_with_tangent(
     var p = position
     var n = normal
     var t = tangent
-    var has_tang = len(morph_tangents) == draw.morph_count * vertex_count * 3
+    var needed = draw.morph_count * vertex_count * 3
+    if draw.morph_count <= 0 or draw.morph_weights == 0 or vertex_count <= 0:
+        return (p, n, t)
+    var has_pos = len(morph_positions) >= needed
+    var has_nrm = len(morph_normals) >= needed
+    var has_tang = len(morph_tangents) >= needed
     var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.morph_weights)
+    var applied_nrm = False
     for morph in range(draw.morph_count):
         var weight = weights[unsafe_offset=morph]
         if weight == 0:
             continue
         var at = (morph * vertex_count + vertex) * 3
-        p = p + Vec3(morph_positions[at], morph_positions[at + 1], morph_positions[at + 2]) * weight
-        n = n + Vec3(morph_normals[at], morph_normals[at + 1], morph_normals[at + 2]) * weight
+        if has_pos:
+            p = p + Vec3(morph_positions[at], morph_positions[at + 1], morph_positions[at + 2]) * weight
+        if has_nrm:
+            n = n + Vec3(morph_normals[at], morph_normals[at + 1], morph_normals[at + 2]) * weight
+            applied_nrm = True
         if has_tang:
             t = t + Vec3(morph_tangents[at], morph_tangents[at + 1], morph_tangents[at + 2]) * weight
+    if applied_nrm:
+        var nl = n.length()
+        if nl > Float32(1.0e-6):
+            n = n * (Float32(1.0) / nl)
     return (p, n, t)
 
 
@@ -540,36 +560,241 @@ def skin_tangent_n(
     weights_address: Int,
     influences_per_vertex: Int,
 ) -> Vec3:
-    """Transforms a morphed vertex tangent by the skinned joint palette and Gram-Schmidt
-    orthonormalizes it against `skinned_normal`."""
+    """Transforms a morphed vertex tangent matching `draw.method` (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`)
+    across `1..8` influences and Gram-Schmidt orthonormalizes it against `skinned_normal`."""
     var n_inf = max(1, min(SKIN_MAX_INFLUENCES, influences_per_vertex))
-    var palette = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.palette)
-    var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_address)
-    var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_address)
-    var st = Vec3()
-    var total = Float32(0.0)
-    for i in range(n_inf):
-        var wi = weights[unsafe_offset=i]
-        if wi <= Float32(0.0):
-            continue
-        var ji = Int(joints[unsafe_offset=i])
-        if ji < 0 or ji >= draw.joint_count:
-            continue
-        var m = ji * PALETTE_FLOATS
-        var ti = Vec3(
-            palette[unsafe_offset=m] * tangent.x + palette[unsafe_offset=m + 1] * tangent.y + palette[unsafe_offset=m + 2] * tangent.z,
-            palette[unsafe_offset=m + 4] * tangent.x + palette[unsafe_offset=m + 5] * tangent.y + palette[unsafe_offset=m + 6] * tangent.z,
-            palette[unsafe_offset=m + 8] * tangent.x + palette[unsafe_offset=m + 9] * tangent.y + palette[unsafe_offset=m + 10] * tangent.z,
-        )
-        st = st + ti * wi
-        total += wi
-    var out_t = st * (Float32(1.0) / total) if total > Float32(1.0e-5) else tangent
+    var out_t: Vec3
+    if draw.method != SKIN_LBS:
+        # `effective_method` guarantees rigid orthonormal joint matrices for DQS/COR,
+        # so the cofactor transform equals the rotation R_j and `skin_vertex_n` produces
+        # the exact quaternion-averaged + agreement-faded rotated tangent direction.
+        out_t = skin_vertex_n(draw, Vec3(), tangent, Vec3(), joints_address, weights_address, n_inf)[1]
+    else:
+        var palette = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=draw.palette)
+        var joints = Pointer[UInt16, origin=MutAnyOrigin](unsafe_from_address=joints_address)
+        var weights = Pointer[Float32, origin=MutAnyOrigin](unsafe_from_address=weights_address)
+        var st = Vec3()
+        var total = Float32(0.0)
+        for i in range(n_inf):
+            var wi = weights[unsafe_offset=i]
+            if wi <= Float32(0.0):
+                continue
+            var ji = Int(joints[unsafe_offset=i])
+            if ji < 0 or ji >= draw.joint_count:
+                continue
+            var m = ji * PALETTE_FLOATS
+            var ti = Vec3(
+                palette[unsafe_offset=m] * tangent.x + palette[unsafe_offset=m + 1] * tangent.y + palette[unsafe_offset=m + 2] * tangent.z,
+                palette[unsafe_offset=m + 4] * tangent.x + palette[unsafe_offset=m + 5] * tangent.y + palette[unsafe_offset=m + 6] * tangent.z,
+                palette[unsafe_offset=m + 8] * tangent.x + palette[unsafe_offset=m + 9] * tangent.y + palette[unsafe_offset=m + 10] * tangent.z,
+            )
+            st = st + ti * wi
+            total += wi
+        out_t = st * (Float32(1.0) / total) if total > Float32(1.0e-5) else tangent
     # Gram-Schmidt orthogonalize against skinned_normal
     out_t = out_t - skinned_normal * out_t.dot(skinned_normal)
     var tl = out_t.length()
     if tl > Float32(1.0e-6):
         return out_t * (Float32(1.0) / tl)
     return tangent
+
+
+def skin_mesh_vertex_exact(
+    bind_mesh: NativeMesh,
+    vi: Int,
+    vc: Int,
+    draw: SkinDraw,
+    morph_weights: List[Float32],
+    has_extra: Bool,
+    has_centers: Bool,
+    mut j8_scratch: List[UInt16],
+    mut w8_scratch: List[Float32],
+) -> Tuple[Vec3, Vec3, Vec3]:
+    """Unified 4/8-influence exact vertex skinning (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`) with
+    `morph_positions`, `morph_normals`, and `morph_tangents` plus `skin_tangent_n`
+    Gram-Schmidt orthonormalization. Zero per-vertex allocation via `j8_scratch`/`w8_scratch`."""
+    var p = Vec3(bind_mesh.positions[vi * 3], bind_mesh.positions[vi * 3 + 1], bind_mesh.positions[vi * 3 + 2])
+    var has_nrm = len(bind_mesh.normals) >= vc * 3
+    var n = (
+        Vec3(bind_mesh.normals[vi * 3], bind_mesh.normals[vi * 3 + 1], bind_mesh.normals[vi * 3 + 2])
+        if has_nrm
+        else Vec3(0.0, 1.0, 0.0)
+    )
+    var has_tan = len(bind_mesh.tangents) >= vc * 4
+    var t: Vec3
+    if has_tan:
+        t = Vec3(bind_mesh.tangents[vi * 4], bind_mesh.tangents[vi * 4 + 1], bind_mesh.tangents[vi * 4 + 2])
+    else:
+        var ref_v = Vec3(0.0, 0.0, 1.0) if abs(n.y) > Float32(0.9) else Vec3(0.0, 1.0, 0.0)
+        t = ref_v.cross(n).normalized()
+
+    var targets = min(len(morph_weights), bind_mesh.morph_count)
+    if targets > 0 and vc > 0:
+        var stride_m = vc * 3
+        var pos_targets = min(targets, len(bind_mesh.morph_positions) // stride_m)
+        var nrm_targets = min(targets, len(bind_mesh.morph_normals) // stride_m)
+        var tan_targets = min(targets, len(bind_mesh.morph_tangents) // stride_m)
+        var applied_nrm = False
+        for mi in range(targets):
+            var mw = morph_weights[mi]
+            if mw == Float32(0.0):
+                continue
+            var off = (mi * vc + vi) * 3
+            if mi < pos_targets:
+                p = p + Vec3(
+                    bind_mesh.morph_positions[off],
+                    bind_mesh.morph_positions[off + 1],
+                    bind_mesh.morph_positions[off + 2],
+                ) * mw
+            if mi < nrm_targets:
+                n = n + Vec3(
+                    bind_mesh.morph_normals[off],
+                    bind_mesh.morph_normals[off + 1],
+                    bind_mesh.morph_normals[off + 2],
+                ) * mw
+                applied_nrm = True
+            if mi < tan_targets:
+                t = t + Vec3(
+                    bind_mesh.morph_tangents[off],
+                    bind_mesh.morph_tangents[off + 1],
+                    bind_mesh.morph_tangents[off + 2],
+                ) * mw
+        if applied_nrm:
+            var nl = n.length()
+            if nl > Float32(1.0e-6):
+                n = n * (Float32(1.0) / nl)
+
+    var rigged = len(bind_mesh.joints) >= vc * 4 and len(bind_mesh.weights) >= vc * 4 and draw.palette != 0
+    if not rigged:
+        # Still Gram-Schmidt orthogonalize morphed tangent against morphed normal
+        var ot = t - n * t.dot(n)
+        var otl = ot.length()
+        if otl > Float32(1.0e-6):
+            t = ot * (Float32(1.0) / otl)
+        return (p, n, t)
+
+    var center = (
+        Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
+        if has_centers
+        else p
+    )
+    var j_addr: Int
+    var w_addr: Int
+    var n_inf: Int
+    if has_extra:
+        for k in range(4):
+            j8_scratch[k] = bind_mesh.joints[vi * 4 + k]
+            w8_scratch[k] = bind_mesh.weights[vi * 4 + k]
+            j8_scratch[4 + k] = bind_mesh.joints_extra[vi * 4 + k]
+            w8_scratch[4 + k] = bind_mesh.weights_extra[vi * 4 + k]
+        j_addr = Int(j8_scratch.unsafe_ptr())
+        w_addr = Int(w8_scratch.unsafe_ptr())
+        n_inf = SKIN_MAX_INFLUENCES
+    else:
+        j_addr = Int(bind_mesh.joints.unsafe_ptr()) + vi * 8
+        w_addr = Int(bind_mesh.weights.unsafe_ptr()) + vi * 16
+        n_inf = 4
+    var res = skin_vertex_n(draw, p, n, center, j_addr, w_addr, n_inf)
+    var out_t = skin_tangent_n(draw, t, res[1], j_addr, w_addr, n_inf)
+    return (res[0], res[1], out_t)
+
+
+def skin_mesh_position_exact(
+    bind_mesh: NativeMesh,
+    vi: Int,
+    vc: Int,
+    draw: SkinDraw,
+    morph_weights: List[Float32],
+    has_extra: Bool,
+    has_centers: Bool,
+    mut j8_scratch: List[UInt16],
+    mut w8_scratch: List[Float32],
+) -> Vec3:
+    """Unified 4/8-influence exact vertex position skinning with `morph_positions` (for prev-frame
+    motion vectors in `_skin_and_upload_vulkan_exact`)."""
+    var p = Vec3(bind_mesh.positions[vi * 3], bind_mesh.positions[vi * 3 + 1], bind_mesh.positions[vi * 3 + 2])
+    var targets = min(
+        len(morph_weights),
+        min(bind_mesh.morph_count, len(bind_mesh.morph_positions) // max(1, vc * 3)),
+    )
+    for mi in range(targets):
+        var mw = morph_weights[mi]
+        if mw == Float32(0.0):
+            continue
+        var off = (mi * vc + vi) * 3
+        p = p + Vec3(
+            bind_mesh.morph_positions[off],
+            bind_mesh.morph_positions[off + 1],
+            bind_mesh.morph_positions[off + 2],
+        ) * mw
+    var rigged = len(bind_mesh.joints) >= vc * 4 and len(bind_mesh.weights) >= vc * 4 and draw.palette != 0
+    if not rigged:
+        return p
+    var center = (
+        Vec3(bind_mesh.centers[vi * 3], bind_mesh.centers[vi * 3 + 1], bind_mesh.centers[vi * 3 + 2])
+        if has_centers
+        else p
+    )
+    var n_dummy = Vec3(0.0, 1.0, 0.0)
+    if has_extra:
+        for k in range(4):
+            j8_scratch[k] = bind_mesh.joints[vi * 4 + k]
+            w8_scratch[k] = bind_mesh.weights[vi * 4 + k]
+            j8_scratch[4 + k] = bind_mesh.joints_extra[vi * 4 + k]
+            w8_scratch[4 + k] = bind_mesh.weights_extra[vi * 4 + k]
+        return skin_vertex_n(draw, p, n_dummy, center, Int(j8_scratch.unsafe_ptr()), Int(w8_scratch.unsafe_ptr()), SKIN_MAX_INFLUENCES)[0]
+    return skin_vertex_n(
+        draw, p, n_dummy, center, Int(bind_mesh.joints.unsafe_ptr()) + vi * 8, Int(bind_mesh.weights.unsafe_ptr()) + vi * 16, 4
+    )[0]
+
+
+def skin_mesh_to_buffers_exact(
+    bind_mesh: NativeMesh,
+    skin: NativeSkin,
+    matrices: List[Mat4],
+    mesh_inverse: Optional[Mat4],
+    method: Int,
+    morph_weights: List[Float32],
+    mut out_positions: List[Float32],
+    mut out_normals: List[Float32],
+    mut out_tangents: List[Float32],
+):
+    """Unified 4/8-influence exact skinning (`SKIN_LBS`, `SKIN_DQS`, `SKIN_COR`) into caller-owned
+    `out_positions`, `out_normals`, and optional `out_tangents` (`vc * 4`, preserving handedness `w`),
+    applying `morph_positions`, `morph_normals`, `morph_tangents`, and `skin_tangent_n`."""
+    var vc = bind_mesh.vertex_count()
+    if vc <= 0 or len(skin.joints) == 0 or len(out_positions) < vc * 3:
+        return
+    var palette = List[Float32](length=len(skin.joints) * PALETTE_FLOATS, fill=Float32(0.0))
+    var draw = SkinDraw()
+    draw.palette = Int(palette.unsafe_ptr())
+    draw.joint_count = len(skin.joints)
+    var rigid = fill_palette(draw.palette, skin, matrices, mesh_inverse)
+    var has_centers = len(bind_mesh.centers) == vc * 3
+    draw.method = effective_method(method, rigid, has_centers)
+    var has_extra = bind_mesh.has_extra_influences()
+    var has_dst_nrm = len(out_normals) >= vc * 3
+    var has_dst_tan4 = len(out_tangents) >= vc * 4
+    var has_bind_tan4 = len(bind_mesh.tangents) >= vc * 4
+    var j8_tmp = List[UInt16](length=SKIN_MAX_INFLUENCES, fill=UInt16(0))
+    var w8_tmp = List[Float32](length=SKIN_MAX_INFLUENCES, fill=Float32(0.0))
+    for vi in range(vc):
+        var res = skin_mesh_vertex_exact(
+            bind_mesh, vi, vc, draw, morph_weights, has_extra, has_centers, j8_tmp, w8_tmp
+        )
+        out_positions[vi * 3 + 0] = res[0].x
+        out_positions[vi * 3 + 1] = res[0].y
+        out_positions[vi * 3 + 2] = res[0].z
+        if has_dst_nrm:
+            out_normals[vi * 3 + 0] = res[1].x
+            out_normals[vi * 3 + 1] = res[1].y
+            out_normals[vi * 3 + 2] = res[1].z
+        if has_dst_tan4:
+            out_tangents[vi * 4 + 0] = res[2].x
+            out_tangents[vi * 4 + 1] = res[2].y
+            out_tangents[vi * 4 + 2] = res[2].z
+            out_tangents[vi * 4 + 3] = bind_mesh.tangents[vi * 4 + 3] if has_bind_tan4 else Float32(1.0)
+    _ = len(palette) + len(j8_tmp) + len(w8_tmp)
 
 
 def bind_manifest_rbf_driver(model: NativeModel, spec: ManifestRbfDriver) -> RbfPoseDriver:
@@ -926,8 +1151,13 @@ def skin_mesh_n(
     var has_centers = len(model.meshes[mesh_index].centers) == count * 3
     draw.method = effective_method(method, rigid, has_centers)
     var weights = model.morph_weights.copy()
-    var morphs = model.meshes[mesh_index].morph_count
-    if morphs > 0 and len(weights) >= morphs and len(model.meshes[mesh_index].morph_normals) == morphs * count * 3:
+    var morphs = min(model.meshes[mesh_index].morph_count, len(weights))
+    var has_any_morph = (
+        len(model.meshes[mesh_index].morph_positions) >= morphs * count * 3
+        or len(model.meshes[mesh_index].morph_normals) >= morphs * count * 3
+        or len(model.meshes[mesh_index].morph_tangents) >= morphs * count * 3
+    )
+    if morphs > 0 and has_any_morph:
         draw.morph_count = morphs
         draw.morph_weights = Int(weights.unsafe_ptr())
     ref mesh = model.meshes[mesh_index]
@@ -978,8 +1208,13 @@ def skin_mesh(mut model: NativeModel, mesh_index: Int, method: Int) -> List[Floa
     var has_centers = len(model.meshes[mesh_index].centers) == count * 3
     draw.method = effective_method(method, rigid, has_centers)
     var weights = model.morph_weights.copy()
-    var morphs = model.meshes[mesh_index].morph_count
-    if morphs > 0 and len(weights) >= morphs and len(model.meshes[mesh_index].morph_normals) == morphs * count * 3:
+    var morphs = min(model.meshes[mesh_index].morph_count, len(weights))
+    var has_any_morph = (
+        len(model.meshes[mesh_index].morph_positions) >= morphs * count * 3
+        or len(model.meshes[mesh_index].morph_normals) >= morphs * count * 3
+        or len(model.meshes[mesh_index].morph_tangents) >= morphs * count * 3
+    )
+    if morphs > 0 and has_any_morph:
         draw.morph_count = morphs
         draw.morph_weights = Int(weights.unsafe_ptr())
     ref mesh = model.meshes[mesh_index]
@@ -1036,8 +1271,13 @@ def skin_mesh_with_tangents(
     var has_centers = len(model.meshes[mesh_index].centers) == count * 3
     draw.method = effective_method(method, rigid, has_centers)
     var weights = model.morph_weights.copy()
-    var morphs = model.meshes[mesh_index].morph_count
-    if morphs > 0 and len(weights) >= morphs and len(model.meshes[mesh_index].morph_normals) == morphs * count * 3:
+    var morphs = min(model.meshes[mesh_index].morph_count, len(weights))
+    var has_any_morph = (
+        len(model.meshes[mesh_index].morph_positions) >= morphs * count * 3
+        or len(model.meshes[mesh_index].morph_normals) >= morphs * count * 3
+        or len(model.meshes[mesh_index].morph_tangents) >= morphs * count * 3
+    )
+    if morphs > 0 and has_any_morph:
         draw.morph_count = morphs
         draw.morph_weights = Int(weights.unsafe_ptr())
     ref mesh = model.meshes[mesh_index]

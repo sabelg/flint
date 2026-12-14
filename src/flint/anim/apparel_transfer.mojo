@@ -21,10 +21,11 @@ struct TransferConfig(Copyable, Movable):
     var max_distance: Float32
     var smooth_iters: Int
     var smooth_alpha: Float32
-    var min_normal_dot: Float32   # <= -1 disables normal culling; e.g. 0.0 rejects backface matches
-    var weld_uv_seams: Bool       # averages coincident UV-seam vertices after transfer/smoothing
-    var max_influences: Int       # 4 or 8 bone influences per vertex (default 8)
-    var transfer_morphs: Bool     # barycentrically transfer body morph position/normal/tangent deltas
+    var min_normal_dot: Float32       # <= -1 disables normal culling; e.g. 0.0 rejects backface matches
+    var weld_uv_seams: Bool           # averages coincident UV-seam vertices after transfer/smoothing
+    var max_influences: Int           # 4 or 8 bone influences per vertex (default 8)
+    var transfer_morphs: Bool         # barycentrically transfer body morph position/normal/tangent deltas
+    var morph_falloff_distance: Float32  # > 0 enables C1 smoothstep distance attenuation on morph deltas (meters)
 
     def __init__(
         out self,
@@ -35,6 +36,7 @@ struct TransferConfig(Copyable, Movable):
         weld_uv_seams: Bool = True,
         max_influences: Int = 8,
         transfer_morphs: Bool = True,
+        morph_falloff_distance: Float32 = 0.0,
     ):
         self.max_distance = max_distance
         self.smooth_iters = smooth_iters
@@ -43,6 +45,17 @@ struct TransferConfig(Copyable, Movable):
         self.weld_uv_seams = weld_uv_seams
         self.max_influences = 8 if max_influences > 4 else 4
         self.transfer_morphs = transfer_morphs
+        self.morph_falloff_distance = max(Float32(0.0), morph_falloff_distance)
+
+
+@always_inline
+def morph_distance_attenuation(dist: Float32, falloff_distance: Float32) -> Float32:
+    """C1 smoothstep distance attenuation factor in `[0, 1]` for transferred body morph deltas.
+    Returns `1.0` when `falloff_distance <= 0` (attenuation disabled)."""
+    if falloff_distance <= Float32(1.0e-5):
+        return Float32(1.0)
+    var u = max(Float32(0.0), min(Float32(1.0), dist / falloff_distance))
+    return Float32(1.0) - u * u * (Float32(3.0) - Float32(2.0) * u)
 
 
 struct TransferReport(Copyable, ImplicitlyCopyable, Movable):
@@ -518,33 +531,39 @@ def transfer_skin_weights(
             _accumulate_top4(cj, cw, apparel.joints, apparel.weights, v)
 
         # Transfer morph-target position/normal/tangent deltas using exact triangle barycentrics
+        # with optional C1 smoothstep distance attenuation (`cfg.morph_falloff_distance`)
         if do_morphs:
-            for m in range(mc):
-                var dst_b = (m * avc + v) * 3
-                var s0 = (m * bvc + i0) * 3
-                var s1 = (m * bvc + i1) * 3
-                var s2 = (m * bvc + i2) * 3
-                if has_mp:
-                    for ax in range(3):
-                        apparel.morph_positions[dst_b + ax] = (
-                            body.morph_positions[s0 + ax] * best_wa
-                            + body.morph_positions[s1 + ax] * best_wb
-                            + body.morph_positions[s2 + ax] * best_wc
-                        )
-                if has_mn:
-                    for ax in range(3):
-                        apparel.morph_normals[dst_b + ax] = (
-                            body.morph_normals[s0 + ax] * best_wa
-                            + body.morph_normals[s1 + ax] * best_wb
-                            + body.morph_normals[s2 + ax] * best_wc
-                        )
-                if has_mt:
-                    for ax in range(3):
-                        apparel.morph_tangents[dst_b + ax] = (
-                            body.morph_tangents[s0 + ax] * best_wa
-                            + body.morph_tangents[s1 + ax] * best_wb
-                            + body.morph_tangents[s2 + ax] * best_wc
-                        )
+            var m_atten = morph_distance_attenuation(dist, cfg.morph_falloff_distance)
+            if m_atten > Float32(1.0e-6):
+                var ma = best_wa * m_atten
+                var mb = best_wb * m_atten
+                var mc_w = best_wc * m_atten
+                for m in range(mc):
+                    var dst_b = (m * avc + v) * 3
+                    var s0 = (m * bvc + i0) * 3
+                    var s1 = (m * bvc + i1) * 3
+                    var s2 = (m * bvc + i2) * 3
+                    if has_mp:
+                        for ax in range(3):
+                            apparel.morph_positions[dst_b + ax] = (
+                                body.morph_positions[s0 + ax] * ma
+                                + body.morph_positions[s1 + ax] * mb
+                                + body.morph_positions[s2 + ax] * mc_w
+                            )
+                    if has_mn:
+                        for ax in range(3):
+                            apparel.morph_normals[dst_b + ax] = (
+                                body.morph_normals[s0 + ax] * ma
+                                + body.morph_normals[s1 + ax] * mb
+                                + body.morph_normals[s2 + ax] * mc_w
+                            )
+                    if has_mt:
+                        for ax in range(3):
+                            apparel.morph_tangents[dst_b + ax] = (
+                                body.morph_tangents[s0 + ax] * ma
+                                + body.morph_tangents[s1 + ax] * mb
+                                + body.morph_tangents[s2 + ax] * mc_w
+                            )
 
         transferred[v] = True
         rep.vertices_transferred += 1

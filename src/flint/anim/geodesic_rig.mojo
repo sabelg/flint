@@ -1170,9 +1170,131 @@ def fit_skeleton_to_mesh_interior(src: NativeMesh, mut bones: List[RigBoneSegmen
     return refined
 
 
+@always_inline
+def _reeb_axis_val(p: Vec3, axis: Int) -> Float32:
+    return p.x if axis == 0 else (p.y if axis == 1 else p.z)
+
+
+@always_inline
+def _reeb_set_axis_val(p: Vec3, axis: Int, v: Float32) -> Vec3:
+    if axis == 0:
+        return Vec3(v, p.y, p.z)
+    if axis == 1:
+        return Vec3(p.x, v, p.z)
+    return Vec3(p.x, p.y, v)
+
+
+def _reeb_uf_find(mut parent: List[Int], x0: Int) -> Int:
+    var x = x0
+    while parent[x] != x:
+        parent[x] = parent[parent[x]]
+        x = parent[x]
+    return x
+
+
+def _reeb_uf_union(mut parent: List[Int], a: Int, b: Int):
+    var ra = _reeb_uf_find(parent, a)
+    var rb = _reeb_uf_find(parent, b)
+    if ra != rb:
+        if ra < rb:
+            parent[rb] = ra
+        else:
+            parent[ra] = rb
+
+
+struct _ReebSlabNode(Copyable, Movable):
+    var slab: Int
+    var center: Vec3
+    var radius: Float32
+    var tris: List[Int]
+    var verts: List[Int]
+
+    def __init__(out self, slab: Int, center: Vec3, radius: Float32):
+        self.slab = slab
+        self.center = center
+        self.radius = radius
+        self.tris = List[Int]()
+        self.verts = List[Int]()
+
+    def __init__(out self, *, copy: Self):
+        self.slab = copy.slab
+        self.center = copy.center
+        self.radius = copy.radius
+        self.tris = copy.tris.copy()
+        self.verts = copy.verts.copy()
+
+
+def _reeb_edge_plane_sample(
+    p0: Vec3, p1: Vec3, axis: Int, target: Float32, mut pts: List[Vec3]
+):
+    var c0 = _reeb_axis_val(p0, axis) - target
+    var c1 = _reeb_axis_val(p1, axis) - target
+    if (c0 <= Float32(0.0) and c1 >= Float32(0.0)) or (c0 >= Float32(0.0) and c1 <= Float32(0.0)):
+        var denom = c1 - c0
+        if abs(denom) > Float32(1.0e-7):
+            var t = max(Float32(0.0), min(Float32(1.0), -c0 / denom))
+            pts.append(p0 + (p1 - p0) * t)
+
+
+def _reeb_add_unique_int(mut arr: List[Int], v: Int):
+    for i in range(len(arr)):
+        if arr[i] == v:
+            return
+    arr.append(v)
+
+
+def _reeb_cluster_triangles(
+    positions: List[Float32],
+    indices: List[Int],
+    vc: Int,
+    tri_list: List[Int],
+) -> List[List[Int]]:
+    """Partitions `tri_list` into mesh-topology connected components (triangles sharing >= 1 vertex)."""
+    var n_t = len(tri_list)
+    var comps = List[List[Int]]()
+    if n_t == 0:
+        return comps^
+    var uf = List[Int](capacity=n_t)
+    for i in range(n_t):
+        uf.append(i)
+    var vert_owner = List[Int](length=vc, fill=-1)
+    for k in range(n_t):
+        var t = tri_list[k]
+        var i0 = indices[t * 3]
+        var i1 = indices[t * 3 + 1]
+        var i2 = indices[t * 3 + 2]
+        if i0 >= 0 and i0 < vc:
+            if vert_owner[i0] >= 0:
+                _reeb_uf_union(uf, vert_owner[i0], k)
+            else:
+                vert_owner[i0] = k
+        if i1 >= 0 and i1 < vc:
+            if vert_owner[i1] >= 0:
+                _reeb_uf_union(uf, vert_owner[i1], k)
+            else:
+                vert_owner[i1] = k
+        if i2 >= 0 and i2 < vc:
+            if vert_owner[i2] >= 0:
+                _reeb_uf_union(uf, vert_owner[i2], k)
+            else:
+                vert_owner[i2] = k
+    var root_to_cid = List[Int](length=n_t, fill=-1)
+    for k in range(n_t):
+        var r = _reeb_uf_find(uf, k)
+        var cid = root_to_cid[r]
+        if cid < 0:
+            cid = len(comps)
+            root_to_cid[r] = cid
+            comps.append(List[Int]())
+        comps[cid].append(tri_list[k])
+    _ = len(positions)
+    return comps^
+
+
 def extract_medial_skeleton_from_mesh(src: NativeMesh, num_segments: Int = 6) -> List[RigBoneSegment]:
-    """Extracts a data-driven medial-axis bone hierarchy directly from `src` mesh slices
-    along its principal axis, with automatic limb-branch detection for wide cross-sections (#052)."""
+    """Extracts a data-driven branching medial-axis bone hierarchy directly from `src` via
+    mesh-topology connected-component slab clustering, Reeb-graph fork detection, and
+    perpendicular lateral protrusion limb extraction (#052)."""
     var bones = List[RigBoneSegment]()
     var vc = src.vertex_count()
     if vc < 3:
@@ -1184,54 +1306,466 @@ def extract_medial_skeleton_from_mesh(src: NativeMesh, num_segments: Int = 6) ->
         lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
         hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
     var ext = hi - lo
-    var n_seg = max(2, min(12, num_segments))
+    var diag = max(Float32(1.0e-3), ext.length())
+    var n_seg = max(2, min(14, num_segments))
+
     # Choose primary axis (0=X, 1=Y, 2=Z)
     var axis = 1
     if ext.x > ext.y and ext.x >= ext.z:
         axis = 0
     elif ext.z > ext.y and ext.z > ext.x:
         axis = 2
-    var ax_lo = lo.x if axis == 0 else (lo.y if axis == 1 else lo.z)
-    var ax_hi = hi.x if axis == 0 else (hi.y if axis == 1 else hi.z)
+    var ax_lo = _reeb_axis_val(lo, axis)
+    var ax_hi = _reeb_axis_val(hi, axis)
     var span = max(Float32(1.0e-3), ax_hi - ax_lo)
 
-    var centers = List[Vec3](capacity=n_seg + 1)
-    var radii = List[Float32](capacity=n_seg + 1)
-    var half_slab = span / Float32(n_seg) * Float32(0.75)
-    for si in range(n_seg + 1):
-        var target = ax_lo + span * (Float32(si) / Float32(n_seg))
-        var sum_p = Vec3(0.0, 0.0, 0.0)
-        var cnt = 0
-        for vi in range(vc):
-            var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
-            var coord = vp.x if axis == 0 else (vp.y if axis == 1 else vp.z)
-            if abs(coord - target) <= half_slab:
-                sum_p = sum_p + vp
-                cnt += 1
-        var c_pt = (lo + hi) * Float32(0.5)
-        if cnt > 0:
-            c_pt = sum_p * (Float32(1.0) / Float32(cnt))
-        if axis == 0:
-            c_pt.x = target
-        elif axis == 1:
-            c_pt.y = target
-        else:
-            c_pt.z = target
-        var r_acc = Float32(0.0)
-        if cnt > 0:
+    # Fallback for point-cloud meshes without triangle topology
+    var tc = len(src.indices) // 3
+    if tc == 0:
+        var centers = List[Vec3](capacity=n_seg + 1)
+        var radii = List[Float32](capacity=n_seg + 1)
+        var half_slab_pc = span / Float32(n_seg) * Float32(0.75)
+        for si in range(n_seg + 1):
+            var target = ax_lo + span * (Float32(si) / Float32(n_seg))
+            var sum_p = Vec3(0.0, 0.0, 0.0)
+            var cnt = 0
             for vi in range(vc):
                 var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
-                var coord = vp.x if axis == 0 else (vp.y if axis == 1 else vp.z)
-                if abs(coord - target) <= half_slab:
-                    r_acc += (vp - c_pt).length()
-            r_acc /= Float32(cnt)
-        centers.append(c_pt)
-        radii.append(max(Float32(0.02), r_acc * Float32(0.6)))
+                if abs(_reeb_axis_val(vp, axis) - target) <= half_slab_pc:
+                    sum_p = sum_p + vp
+                    cnt += 1
+            var c_pt = _reeb_set_axis_val(
+                sum_p * (Float32(1.0) / Float32(cnt)) if cnt > 0 else (lo + hi) * Float32(0.5),
+                axis,
+                target,
+            )
+            var r_acc = Float32(0.0)
+            if cnt > 0:
+                for vi in range(vc):
+                    var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+                    if abs(_reeb_axis_val(vp, axis) - target) <= half_slab_pc:
+                        r_acc += (vp - c_pt).length()
+                r_acc /= Float32(cnt)
+            centers.append(c_pt)
+            radii.append(max(Float32(0.02), r_acc * Float32(0.6)))
+        for si in range(n_seg):
+            var bname = "medial_root" if si == 0 else ("medial_" + String(si))
+            bones.append(RigBoneSegment(bname, si - 1, centers[si], centers[si + 1], radii[si]))
+        return bones^
 
-    for si in range(n_seg):
-        var bname = "medial_root" if si == 0 else ("medial_" + String(si))
-        bones.append(RigBoneSegment(bname, si - 1, centers[si], centers[si + 1], radii[si]))
+    # Precompute valid triangle axis intervals [tri_min, tri_max]
+    var tri_min = List[Float32](length=tc, fill=Float32(1.0e30))
+    var tri_max = List[Float32](length=tc, fill=Float32(-1.0e30))
+    var tri_valid = List[Bool](length=tc, fill=False)
+    for t in range(tc):
+        var i0 = src.indices[t * 3]
+        var i1 = src.indices[t * 3 + 1]
+        var i2 = src.indices[t * 3 + 2]
+        if i0 < 0 or i1 < 0 or i2 < 0 or i0 >= vc or i1 >= vc or i2 >= vc:
+            continue
+        var c0 = _reeb_axis_val(Vec3(src.positions[i0 * 3], src.positions[i0 * 3 + 1], src.positions[i0 * 3 + 2]), axis)
+        var c1 = _reeb_axis_val(Vec3(src.positions[i1 * 3], src.positions[i1 * 3 + 1], src.positions[i1 * 3 + 2]), axis)
+        var c2 = _reeb_axis_val(Vec3(src.positions[i2 * 3], src.positions[i2 * 3 + 1], src.positions[i2 * 3 + 2]), axis)
+        tri_min[t] = min(c0, min(c1, c2))
+        tri_max[t] = max(c0, max(c1, c2))
+        tri_valid[t] = True
 
+    # 1. Mesh-topology connected-component slab clustering along primary axis
+    var n_slabs = n_seg + 1
+    var slab_step = span / Float32(n_seg)
+    var half_slab = slab_step * Float32(0.55)
+    var nodes = List[_ReebSlabNode]()
+    var slab_nodes = List[List[Int]](capacity=n_slabs)
+    for _ in range(n_slabs):
+        slab_nodes.append(List[Int]())
+
+    for si in range(n_slabs):
+        var target = ax_lo + span * (Float32(si) / Float32(n_seg))
+        var band_lo = target - half_slab
+        var band_hi = target + half_slab
+        var slab_tris = List[Int]()
+        for t in range(tc):
+            if tri_valid[t] and tri_max[t] >= band_lo and tri_min[t] <= band_hi:
+                slab_tris.append(t)
+        if len(slab_tris) == 0:
+            continue
+
+        var comps = _reeb_cluster_triangles(src.positions, src.indices, vc, slab_tris)
+        # Keep significant components (always keep largest component in any non-empty slab)
+        var max_ct = 0
+        for ci in range(len(comps)):
+            if len(comps[ci]) > max_ct:
+                max_ct = len(comps[ci])
+        var min_ct = max(1, min(2, max_ct))
+
+        for ci in range(len(comps)):
+            ref ctris = comps[ci]
+            if len(ctris) < min_ct and len(ctris) < max_ct:
+                continue
+            var sample_pts = List[Vec3]()
+            var v_seen = List[Int]()
+            for ti in range(len(ctris)):
+                var t = ctris[ti]
+                var i0 = src.indices[t * 3]
+                var i1 = src.indices[t * 3 + 1]
+                var i2 = src.indices[t * 3 + 2]
+                var p0 = Vec3(src.positions[i0 * 3], src.positions[i0 * 3 + 1], src.positions[i0 * 3 + 2])
+                var p1 = Vec3(src.positions[i1 * 3], src.positions[i1 * 3 + 1], src.positions[i1 * 3 + 2])
+                var p2 = Vec3(src.positions[i2 * 3], src.positions[i2 * 3 + 1], src.positions[i2 * 3 + 2])
+                _reeb_add_unique_int(v_seen, i0)
+                _reeb_add_unique_int(v_seen, i1)
+                _reeb_add_unique_int(v_seen, i2)
+                if abs(_reeb_axis_val(p0, axis) - target) <= half_slab:
+                    sample_pts.append(p0)
+                if abs(_reeb_axis_val(p1, axis) - target) <= half_slab:
+                    sample_pts.append(p1)
+                if abs(_reeb_axis_val(p2, axis) - target) <= half_slab:
+                    sample_pts.append(p2)
+                _reeb_edge_plane_sample(p0, p1, axis, target, sample_pts)
+                _reeb_edge_plane_sample(p1, p2, axis, target, sample_pts)
+                _reeb_edge_plane_sample(p2, p0, axis, target, sample_pts)
+
+            if len(sample_pts) == 0:
+                for vi_k in range(len(v_seen)):
+                    var vi = v_seen[vi_k]
+                    sample_pts.append(Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2]))
+
+            var sum_p = Vec3(0.0, 0.0, 0.0)
+            for pi in range(len(sample_pts)):
+                sum_p = sum_p + sample_pts[pi]
+            var c_pt = _reeb_set_axis_val(
+                sum_p * (Float32(1.0) / Float32(max(1, len(sample_pts)))), axis, target
+            )
+            var r_acc = Float32(0.0)
+            for pi in range(len(sample_pts)):
+                var dp = sample_pts[pi] - c_pt
+                # Perpendicular cross-section radius
+                dp = _reeb_set_axis_val(dp, axis, Float32(0.0))
+                r_acc += dp.length()
+            var rad = max(Float32(0.02), (r_acc / Float32(max(1, len(sample_pts)))) * Float32(0.75))
+
+            var nid = len(nodes)
+            var nd = _ReebSlabNode(si, c_pt, rad)
+            nd.tris = ctris.copy()
+            nd.verts = v_seen^
+            nodes.append(nd^)
+            slab_nodes[si].append(nid)
+
+    var n_nodes = len(nodes)
+    if n_nodes < 2:
+        var mid_a = _reeb_set_axis_val((lo + hi) * Float32(0.5), axis, ax_lo)
+        var mid_b = _reeb_set_axis_val((lo + hi) * Float32(0.5), axis, ax_hi)
+        bones.append(RigBoneSegment("medial_root", -1, mid_a, mid_b, max(Float32(0.03), diag * Float32(0.08))))
+        return bones^
+
+    # 2. Build Reeb-graph adjacency between consecutive slabs via shared mesh vertices/triangles
+    var reeb_adj = List[List[Int]](capacity=n_nodes)
+    for _ in range(n_nodes):
+        reeb_adj.append(List[Int]())
+
+    var vert_in_prev = List[Int](length=vc, fill=-1)
+    for si in range(n_slabs - 1):
+        ref cur_list = slab_nodes[si]
+        ref nxt_list = slab_nodes[si + 1]
+        if len(cur_list) == 0 or len(nxt_list) == 0:
+            continue
+        # Mark every vertex touched by each node in slab `si` (use per-node pass so shared verts connect all matching pairs)
+        for ci in range(len(cur_list)):
+            var u = cur_list[ci]
+            for vk in range(len(nodes[u].verts)):
+                vert_in_prev[nodes[u].verts[vk]] = u
+            for ni in range(len(nxt_list)):
+                var v = nxt_list[ni]
+                var connected = False
+                for vk in range(len(nodes[v].verts)):
+                    if vert_in_prev[nodes[v].verts[vk]] == u:
+                        connected = True
+                        break
+                if connected:
+                    _reeb_add_unique_int(reeb_adj[u], v)
+                    _reeb_add_unique_int(reeb_adj[v], u)
+            for vk in range(len(nodes[u].verts)):
+                vert_in_prev[nodes[u].verts[vk]] = -1
+
+    # Fallback bridge for any isolated slab node lacking an adjacent-slab edge (coarse gap)
+    for si in range(n_slabs - 1):
+        ref cur_list = slab_nodes[si]
+        ref nxt_list = slab_nodes[si + 1]
+        if len(cur_list) == 0 or len(nxt_list) == 0:
+            continue
+        for ci in range(len(cur_list)):
+            var u = cur_list[ci]
+            var has_up = False
+            for k in range(len(reeb_adj[u])):
+                if nodes[reeb_adj[u][k]].slab == si + 1:
+                    has_up = True
+                    break
+            if not has_up and len(reeb_adj[u]) == 0:
+                var best_v = nxt_list[0]
+                var best_d2 = (nodes[best_v].center - nodes[u].center).length_squared()
+                for ni in range(1, len(nxt_list)):
+                    var v = nxt_list[ni]
+                    var d2 = (nodes[v].center - nodes[u].center).length_squared()
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        best_v = v
+                if best_d2 <= (slab_step * Float32(2.5)) * (slab_step * Float32(2.5)):
+                    _reeb_add_unique_int(reeb_adj[u], best_v)
+                    _reeb_add_unique_int(reeb_adj[best_v], u)
+
+    # 3. Reeb-graph fork detection & root selection
+    var mesh_mid = (lo + hi) * Float32(0.5)
+    var root_node = 0
+    var has_fork = False
+    var best_fork_score = Float32(-1.0e30)
+    for ni in range(n_nodes):
+        var deg = len(reeb_adj[ni])
+        if deg >= 3:
+            has_fork = True
+            # Prefer highest-degree fork node closest to mesh centroid (pelvis/torso hub)
+            var d_mid = (nodes[ni].center - mesh_mid).length() / diag
+            var score = Float32(deg) * Float32(2.0) - d_mid
+            if score > best_fork_score:
+                best_fork_score = score
+                root_node = ni
+
+    # 4. Deterministic BFS spanning tree emission with guaranteed `parent < child_idx`
+    var visited = List[Bool](length=n_nodes, fill=False)
+    var node_to_bone = List[Int](length=n_nodes, fill=-1)
+    var queue = List[Int](capacity=n_nodes)
+    visited[root_node] = True
+    queue.append(root_node)
+
+    # Sort root's first neighbor: prefer trunk neighbor along +axis (or largest slab span) so `medial_root` is the trunk bone
+    var q_head = 0
+    var branch_counter = 0
+    while q_head < len(queue):
+        var u = queue[q_head]
+        q_head += 1
+        var nbrs = reeb_adj[u].copy()
+        # Deterministic ordering of neighbors: trunk-aligned (+axis) first for root, then ascending slab & spatial coord
+        if u == root_node and len(nbrs) > 1:
+            var best_idx = 0
+            var best_s = Float32(-1.0e30)
+            for k in range(len(nbrs)):
+                var v = nbrs[k]
+                var s_up = _reeb_axis_val(nodes[v].center - nodes[u].center, axis)
+                var deg_v = Float32(len(reeb_adj[v]))
+                var sc = s_up + deg_v * slab_step * Float32(0.25)
+                if sc > best_s:
+                    best_s = sc
+                    best_idx = k
+            if best_idx > 0:
+                var tmp = nbrs[0]
+                nbrs[0] = nbrs[best_idx]
+                nbrs[best_idx] = tmp
+
+        for k in range(len(nbrs)):
+            var v = nbrs[k]
+            if visited[v]:
+                continue
+            visited[v] = True
+            queue.append(v)
+            var parent_bone = node_to_bone[u]
+            var b_idx = len(bones)
+            var bname: String
+            if b_idx == 0:
+                bname = "medial_root"
+                node_to_bone[u] = 0
+                parent_bone = -1
+            elif len(reeb_adj[u]) >= 3 and k > 0:
+                bname = "reeb_branch_" + String(branch_counter)
+                branch_counter += 1
+            else:
+                bname = "medial_" + String(b_idx)
+            var seg_r = max(Float32(0.02), Float32(0.5) * (nodes[u].radius + nodes[v].radius))
+            bones.append(RigBoneSegment(bname, parent_bone, nodes[u].center, nodes[v].center, seg_r))
+            node_to_bone[v] = b_idx
+
+    # Attach any disconnected mesh components to nearest visited Reeb node (preserves single rooted tree)
+    for ni in range(n_nodes):
+        if visited[ni]:
+            continue
+        var best_u = root_node
+        var best_d2 = Float32(1.0e30)
+        for uj in range(n_nodes):
+            if visited[uj]:
+                var d2 = (nodes[uj].center - nodes[ni].center).length_squared()
+                if d2 < best_d2:
+                    best_d2 = d2
+                    best_u = uj
+        visited[ni] = True
+        var p_bone = max(0, node_to_bone[best_u])
+        var b_idx = len(bones)
+        bones.append(
+            RigBoneSegment(
+                "reeb_branch_" + String(branch_counter),
+                p_bone,
+                nodes[best_u].center,
+                nodes[ni].center,
+                max(Float32(0.02), nodes[ni].radius),
+            )
+        )
+        branch_counter += 1
+        node_to_bone[ni] = b_idx
+
+    # 5. Perpendicular lateral-protrusion detection (handles T-pose horizontal arms & quadruped legs
+    #    extending perpendicular to the primary spine axis without duplicating primary Reeb branches)
+    var sorted_r = List[Float32](capacity=n_nodes)
+    for ni in range(n_nodes):
+        sorted_r.append(nodes[ni].radius)
+    # Insertion sort for deterministic median trunk radius
+    for a in range(1, len(sorted_r)):
+        var kv = sorted_r[a]
+        var b = a - 1
+        while b >= 0 and sorted_r[b] > kv:
+            sorted_r[b + 1] = sorted_r[b]
+            b -= 1
+        sorted_r[b + 1] = kv
+    var trunk_r = max(Float32(0.03), sorted_r[len(sorted_r) // 2])
+    var p_ax0 = (axis + 1) % 3
+    var p_ax1 = (axis + 2) % 3
+    var emitted_tips = List[Vec3](capacity=n_nodes + 16)
+    for ni in range(n_nodes):
+        emitted_tips.append(nodes[ni].center)
+
+    var prot_thresh = max(trunk_r * Float32(1.45), span * Float32(0.16))
+    var core_cut = max(trunk_r * Float32(0.70), span * Float32(0.06))
+    var min_limb_len = max(trunk_r * Float32(0.65), span * Float32(0.10))
+    var dedup_r = max(trunk_r * Float32(1.50), span * Float32(0.14))
+    var dedup_r2 = dedup_r * dedup_r
+
+    for ni in range(n_nodes):
+        if len(nodes[ni].tris) < 2:
+            continue
+        var c_nd = nodes[ni].center
+        var attach_bone = node_to_bone[ni]
+        if attach_bone < 0:
+            attach_bone = 0
+        for p_idx in range(2):
+            var pax = p_ax0 if p_idx == 0 else p_ax1
+            var c_p = _reeb_axis_val(c_nd, pax)
+            var min_off = Float32(0.0)
+            var max_off = Float32(0.0)
+            for vk in range(len(nodes[ni].verts)):
+                var vi = nodes[ni].verts[vk]
+                var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+                var off = _reeb_axis_val(vp, pax) - c_p
+                if off < min_off:
+                    min_off = off
+                if off > max_off:
+                    max_off = off
+            for sgn_i in range(2):
+                var sgn = Float32(1.0) if sgn_i == 0 else Float32(-1.0)
+                var ext_dir = max_off if sgn > Float32(0.0) else (-min_off)
+                if ext_dir < prot_thresh:
+                    continue
+                # Gather protrusion triangles strictly outside the trunk core along `sgn * pax`
+                var prot_tris = List[Int]()
+                for tk in range(len(nodes[ni].tris)):
+                    var t = nodes[ni].tris[tk]
+                    var i0 = src.indices[t * 3]
+                    var i1 = src.indices[t * 3 + 1]
+                    var i2 = src.indices[t * 3 + 2]
+                    var p0 = Vec3(src.positions[i0 * 3], src.positions[i0 * 3 + 1], src.positions[i0 * 3 + 2])
+                    var p1 = Vec3(src.positions[i1 * 3], src.positions[i1 * 3 + 1], src.positions[i1 * 3 + 2])
+                    var p2 = Vec3(src.positions[i2 * 3], src.positions[i2 * 3 + 1], src.positions[i2 * 3 + 2])
+                    var tc_p = (_reeb_axis_val(p0, pax) + _reeb_axis_val(p1, pax) + _reeb_axis_val(p2, pax)) * Float32(1.0 / 3.0)
+                    if (tc_p - c_p) * sgn > core_cut:
+                        prot_tris.append(t)
+                if len(prot_tris) == 0:
+                    continue
+                var p_comps = _reeb_cluster_triangles(src.positions, src.indices, vc, prot_tris)
+                for pci in range(len(p_comps)):
+                    ref pctris = p_comps[pci]
+                    if len(pctris) == 0:
+                        continue
+                    var near_o = Float32(1.0e30)
+                    var far_o = Float32(-1.0e30)
+                    var sum_near = Vec3(0.0, 0.0, 0.0)
+                    var cnt_near = 0
+                    var sum_mid = Vec3(0.0, 0.0, 0.0)
+                    var cnt_mid = 0
+                    var sum_far = Vec3(0.0, 0.0, 0.0)
+                    var cnt_far = 0
+                    var pverts = List[Int]()
+                    for tk in range(len(pctris)):
+                        var t = pctris[tk]
+                        _reeb_add_unique_int(pverts, src.indices[t * 3])
+                        _reeb_add_unique_int(pverts, src.indices[t * 3 + 1])
+                        _reeb_add_unique_int(pverts, src.indices[t * 3 + 2])
+                    for vk in range(len(pverts)):
+                        var vi = pverts[vk]
+                        var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+                        var o = (_reeb_axis_val(vp, pax) - c_p) * sgn
+                        if o < near_o:
+                            near_o = o
+                        if o > far_o:
+                            far_o = o
+                    var plen = far_o - max(core_cut * Float32(0.5), near_o)
+                    if plen < min_limb_len:
+                        continue
+                    var mid_o = near_o + (far_o - near_o) * Float32(0.5)
+                    var band_p = max(Float32(0.02), (far_o - near_o) * Float32(0.28))
+                    for vk in range(len(pverts)):
+                        var vi = pverts[vk]
+                        var vp = Vec3(src.positions[vi * 3], src.positions[vi * 3 + 1], src.positions[vi * 3 + 2])
+                        var o = (_reeb_axis_val(vp, pax) - c_p) * sgn
+                        if o <= near_o + band_p:
+                            sum_near = sum_near + vp
+                            cnt_near += 1
+                        if abs(o - mid_o) <= band_p:
+                            sum_mid = sum_mid + vp
+                            cnt_mid += 1
+                        if o >= far_o - band_p:
+                            sum_far = sum_far + vp
+                            cnt_far += 1
+                    if cnt_far == 0:
+                        continue
+                    var tip_pt = sum_far * (Float32(1.0) / Float32(cnt_far))
+                    # Deduplicate against already-emitted primary Reeb nodes / branches
+                    var already_covered = False
+                    for ek in range(len(emitted_tips)):
+                        if (emitted_tips[ek] - tip_pt).length_squared() < dedup_r2:
+                            already_covered = True
+                            break
+                    if already_covered:
+                        continue
+                    var base_pt = (
+                        sum_near * (Float32(1.0) / Float32(cnt_near))
+                        if cnt_near > 0
+                        else c_nd
+                    )
+                    var mid_pt = (
+                        sum_mid * (Float32(1.0) / Float32(cnt_mid))
+                        if cnt_mid > 0
+                        else (base_pt + tip_pt) * Float32(0.5)
+                    )
+                    var limb_r = max(Float32(0.02), min(trunk_r * Float32(0.75), plen * Float32(0.25)))
+                    var b0 = len(bones)
+                    bones.append(
+                        RigBoneSegment(
+                            "reeb_limb_" + String(branch_counter) + "_0",
+                            attach_bone,
+                            c_nd,
+                            mid_pt,
+                            limb_r,
+                        )
+                    )
+                    bones.append(
+                        RigBoneSegment(
+                            "reeb_limb_" + String(branch_counter) + "_1",
+                            b0,
+                            mid_pt,
+                            tip_pt,
+                            max(Float32(0.02), limb_r * Float32(0.85)),
+                        )
+                    )
+                    branch_counter += 1
+                    emitted_tips.append(mid_pt)
+                    emitted_tips.append(tip_pt)
+
+    _ = has_fork
     _ = fit_skeleton_to_mesh_interior(src, bones)
     return bones^
 
