@@ -27,6 +27,7 @@ from flint.core.schema import (
     CKPT_TYPE_BYTES,
     CKPT_TYPE_I64,
     CKPT_V2_MAGIC,
+    SchemaRegistry,
     SchemaTlvReader,
     SchemaTlvWriter,
     TypeTreeSchema,
@@ -42,6 +43,10 @@ trait Resource(Movable, Deinitable):
 
 comptime MAX_COMPONENTS: Int = 65536  # Soft legacy export; World imposes no fixed component limit
 comptime _INITIAL_COMP_HASH_CAP: Int = 512
+comptime WORLD_COL_MODE_RAW: UInt8 = 0
+comptime WORLD_COL_MODE_CUSTOM: UInt8 = 1
+comptime WORLD_COL_MODE_TLV: UInt8 = 3
+
 comptime STORAGE_TABLE: Int = 0
 comptime STORAGE_SPARSE: Int = 1
 
@@ -2114,6 +2119,7 @@ struct World(Movable):
     var _on_remove_keys: List[UInt64]
     var query_cache: QueryCache
     var preserved_unknown_fields: UnknownFieldBag
+    var schema_registry: SchemaRegistry
 
     def __init__(out self, chunk_rows: Int = DEFAULT_CHUNK_ROWS):
         self.entities = List[EntityRecord]()
@@ -2155,6 +2161,7 @@ struct World(Movable):
         self._on_remove_keys = List[UInt64]()
         self.query_cache = QueryCache()
         self.preserved_unknown_fields = UnknownFieldBag()
+        self.schema_registry = SchemaRegistry()
         self._index_archetype(0)
 
     def __deinit__(deinit self):
@@ -2341,6 +2348,37 @@ struct World(Movable):
             self.components[type_id].has_custom_bin = True
             self.components[type_id].bin_write_fn = write_fn
             self.components[type_id].bin_read_fn = read_fn
+
+    def register_schema[C: Component & Defaultable](
+        mut self,
+        name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ) -> Int:
+        """Registers `C` in both `World` and `self.schema_registry` so `snapshot_blob`/`restore_blob`
+        encode/decode `C` as schema-versioned `mode_tag == 3` TLV columns with default construction
+        and forward/backward schema evolution (#023)."""
+        var tid = self.register_component[C]()
+        _ = self.schema_registry.register_defaultable_with_hash[C](
+            C.COMPONENT_ID, name, schema_version, min_reader_version
+        )
+        return tid
+
+    def register_schema_pod[C: Component](
+        mut self,
+        name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ) -> Int:
+        """Registers a POD `Component` in both `World` and `self.schema_registry` (`mode_tag == 3`)."""
+        var tid = self.register_component[C]()
+        _ = self.schema_registry.register_with_hash[C](
+            C.COMPONENT_ID, name, schema_version, min_reader_version
+        )
+        return tid
+
+    def has_schema[C: Component](self) -> Bool:
+        return self.schema_registry.has_hash(C.COMPONENT_ID)
 
     def register_pod_component(
         mut self,
@@ -2561,6 +2599,35 @@ struct World(Movable):
             var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=res[1])
             for i in range(byte_size):
                 dst[unsafe_offset=i] = data[i]
+        return True
+
+    def insert_schema_tlv_raw(
+        mut self,
+        entity: Entity,
+        comp_hash: UInt64,
+        raw_tlv: List[UInt8],
+        mut preserved_unknown: UnknownFieldBag,
+        reader_version: Int = -1,
+    ) raises -> Bool:
+        """Inserts or updates a `SchemaRegistry`-registered component on `entity` from a TLV payload (#023).
+
+        Returns False if `comp_hash` is not registered in this `World` or `self.schema_registry`.
+        """
+        var tid = self.find_component_by_hash(comp_hash)
+        if tid < 0 or not self.is_alive(entity):
+            return False
+        if not self.schema_registry.has_hash(comp_hash) or not self.schema_registry.can_default_init_by_hash(comp_hash):
+            return False
+        var byte_size = self.components[tid].byte_size
+        var res = self._prepare_raw_pod_dst(entity, tid)
+        if not res[0]:
+            return False
+        if byte_size > 0:
+            if not self.schema_registry.default_init_by_hash(comp_hash, res[1]):
+                return False
+            _ = self.schema_registry.decode_raw_by_hash(
+                comp_hash, raw_tlv, res[1], preserved_unknown, reader_version
+            )
         return True
 
     def has_by_type_id(self, entity: Entity, tid: Int) -> Bool:
@@ -3227,31 +3294,27 @@ struct World(Movable):
                 total += arch.entity_count()
         return total
 
-    def query_entities(
+    def query_entities_into(
         self,
         with_mask: ComponentBitSet,
+        mut out: List[Entity],
         without_mask: ComponentBitSet = ComponentBitSet(),
-    ) -> List[Entity]:
-        """Collects all live entities matching `with_mask` and excluding `without_mask`.
-
-        Accelerates table-component queries via `comp_to_archetypes` inverted index intersection
-        (iterating matching archetype chunks directly instead of scanning all archetypes/slots).
-        """
-        var out = List[Entity]()
+    ):
+        """Zero-allocation entity collection into caller-owned `out` buffer (clears `out` first)."""
+        out.clear()
         var req_table = with_mask.intersection(self.table_comp_mask)
         var req_sparse = with_mask.intersection(self.sparse_comp_mask)
         var ex_table = without_mask.intersection(self.table_comp_mask)
         var ex_sparse = without_mask.intersection(self.sparse_comp_mask)
-        # If with_mask requests an unregistered bit, nothing can match
         var known = self.table_comp_mask.union(self.sparse_comp_mask)
         if not known.contains_all(with_mask):
-            return out^
+            return
 
         if not req_sparse.is_empty():
             var drv = self._smallest_sparse_driver(req_sparse)
             if drv[0] >= 0:
                 if drv[1] == 0:
-                    return out^
+                    return
                 var use_sparse = req_table.is_empty() or (
                     drv[1] < self._matching_archetype_entity_count(req_table, ex_table)
                 )
@@ -3270,14 +3333,14 @@ struct World(Movable):
                             if not tm.contains_all(req_table) or tm.intersects(ex_table):
                                 continue
                         out.append(e)
-                    return out^
+                    return
 
         var check_sparse = (not req_sparse.is_empty()) or (not ex_sparse.is_empty())
         var best_tid = self._smallest_table_archetype_driver(req_table)
         if best_tid >= 0:
             ref candidates = self.comp_to_archetypes[best_tid]
             if len(candidates) == 0:
-                return out^
+                return
             if not check_sparse:
                 var est = 0
                 for ci in range(len(candidates)):
@@ -3285,7 +3348,7 @@ struct World(Movable):
                     if arch.table_mask.contains_all(req_table) and not arch.table_mask.intersects(ex_table):
                         est += arch.entity_count()
                 if est == 0:
-                    return out^
+                    return
                 out.reserve(est)
             for ci in range(len(candidates)):
                 ref arch = self.archetypes[candidates[ci]]
@@ -3302,7 +3365,7 @@ struct World(Movable):
                             if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
                                 continue
                         out.append(e)
-            return out^
+            return
 
         for a in range(len(self.archetypes)):
             ref arch = self.archetypes[a]
@@ -3319,6 +3382,15 @@ struct World(Movable):
                         if not sm.contains_all(req_sparse) or sm.intersects(ex_sparse):
                             continue
                     out.append(e)
+
+    def query_entities(
+        self,
+        with_mask: ComponentBitSet,
+        without_mask: ComponentBitSet = ComponentBitSet(),
+    ) -> List[Entity]:
+        """Collects all live entities matching `with_mask` and excluding `without_mask`."""
+        var out = List[Entity]()
+        self.query_entities_into(with_mask, out, without_mask)
         return out^
 
     def query_changed_entities[C: Component](
@@ -3977,6 +4049,8 @@ struct World(Movable):
                 if src.elem_size > 0 and to == 0:
                     raise Error("could not allocate sparse gameplay reload checkpoint")
                 info.copy_at(to, src.value_ptr(row))
+        out.schema_registry = self.schema_registry.copy()
+        out.preserved_unknown_fields = self.preserved_unknown_fields.copy()
         out._rebuild_archetype_indices()
         return out^
 
@@ -4013,21 +4087,31 @@ struct World(Movable):
                 for c in range(len(arch.comp_type_ids)):
                     var tid = arch.comp_type_ids[c]
                     var info = self.components[tid]
-                    if info.byte_size > 0 and not info.has_custom_bin and not info.is_trivial_pod:
+                    if (
+                        info.byte_size > 0
+                        and not self.schema_registry.has_hash(info.component_hash)
+                        and not info.has_custom_bin
+                        and not info.is_trivial_pod
+                    ):
                         raise Error(
                             "World.snapshot_blob: non-trivial component "
                             + String(info.component_hash)
-                            + " lacks binary serialization hooks"
+                            + " lacks binary or SchemaRegistry TLV hooks"
                         )
         for s in range(len(self.sparse_sets)):
             ref sset = self.sparse_sets[s]
             if len(sset.dense_entities) > 0:
                 var info = self.components[sset.type_id]
-                if info.byte_size > 0 and not info.has_custom_bin and not info.is_trivial_pod:
+                if (
+                    info.byte_size > 0
+                    and not self.schema_registry.has_hash(info.component_hash)
+                    and not info.has_custom_bin
+                    and not info.is_trivial_pod
+                ):
                     raise Error(
                         "World.snapshot_blob: non-trivial sparse component "
                         + String(info.component_hash)
-                        + " lacks binary serialization hooks"
+                        + " lacks binary or SchemaRegistry TLV hooks"
                     )
 
         out.begin(WORLD_BLOB_TAG, WORLD_BLOB_VERSION)
@@ -4094,12 +4178,22 @@ struct World(Movable):
                         out.u64(info.component_hash)
                         if info.byte_size > 0:
                             var col_ptr = chunk.column_ptr(c)
-                            if info.has_custom_bin:
-                                out.u8(1)
+                            if self.schema_registry.has_hash(info.component_hash):
+                                out.u8(WORLD_COL_MODE_TLV)
+                                for r in range(chunk.count):
+                                    var tlv_row = self.schema_registry.encode_raw_by_hash(
+                                        info.component_hash, col_ptr + r * info.byte_size
+                                    )
+                                    out.u32(UInt32(len(tlv_row)))
+                                    if len(tlv_row) > 0:
+                                        out.write_bytes_raw(Int(tlv_row.unsafe_ptr()), len(tlv_row))
+                                    _ = len(tlv_row)
+                            elif info.has_custom_bin:
+                                out.u8(WORLD_COL_MODE_CUSTOM)
                                 for r in range(chunk.count):
                                     info.write_custom_bin(col_ptr + r * info.byte_size, out_addr)
                             else:
-                                out.u8(0)
+                                out.u8(WORLD_COL_MODE_RAW)
                                 out.write_bytes_raw(col_ptr, chunk.count * info.byte_size)
 
         out.integer(non_empty_sparse)
@@ -4116,12 +4210,22 @@ struct World(Movable):
                 scnt * size_of[Entity](),
             )
             if info.byte_size > 0:
-                if info.has_custom_bin:
-                    out.u8(1)
+                if self.schema_registry.has_hash(info.component_hash):
+                    out.u8(WORLD_COL_MODE_TLV)
+                    for r in range(scnt):
+                        var tlv_row = self.schema_registry.encode_raw_by_hash(
+                            info.component_hash, sset.value_ptr(r)
+                        )
+                        out.u32(UInt32(len(tlv_row)))
+                        if len(tlv_row) > 0:
+                            out.write_bytes_raw(Int(tlv_row.unsafe_ptr()), len(tlv_row))
+                        _ = len(tlv_row)
+                elif info.has_custom_bin:
+                    out.u8(WORLD_COL_MODE_CUSTOM)
                     for r in range(scnt):
                         info.write_custom_bin(sset.value_ptr(r), out_addr)
                 else:
-                    out.u8(0)
+                    out.u8(WORLD_COL_MODE_RAW)
                     out.write_bytes_raw(sset.data_ptr, scnt * info.byte_size)
         out.end()
 
@@ -4258,6 +4362,7 @@ struct World(Movable):
 
         # Validate & remap saved_i -> local_i BEFORE staging/mutating self!
         var saved_to_local = List[Int](length=saved_comp_count, fill=-1)
+        var saved_local_bsz = List[Int](length=len(self.components), fill=-1)
         for si in range(saved_comp_count):
             var chash = reader.u64()
             var smode = reader.integer()
@@ -4266,6 +4371,7 @@ struct World(Movable):
             if reader.failed:
                 raise Error("World.restore_blob: truncated component metadata table")
             var local_tid = self.find_component_by_hash(chash)
+            var has_schema = self.schema_registry.has_hash(chash)
             if is_used:
                 if local_tid < 0:
                     raise Error("World.restore_blob: unregistered component ID " + String(chash))
@@ -4273,13 +4379,19 @@ struct World(Movable):
                     raise Error(
                         "World.restore_blob: storage mode mismatch for component ID " + String(chash)
                     )
-                if self.components[local_tid].byte_size != bsz:
+                if self.components[local_tid].byte_size != bsz and not has_schema:
                     raise Error(
                         "World.restore_blob: byte size mismatch for component ID " + String(chash)
                     )
                 saved_to_local[si] = local_tid
-            elif local_tid >= 0 and self.components[local_tid].storage_mode == smode and self.components[local_tid].byte_size == bsz:
+                saved_local_bsz[local_tid] = bsz
+            elif (
+                local_tid >= 0
+                and self.components[local_tid].storage_mode == smode
+                and (self.components[local_tid].byte_size == bsz or has_schema)
+            ):
                 saved_to_local[si] = local_tid
+                saved_local_bsz[local_tid] = bsz
 
         var staged_entities = List[EntityRecord](capacity=max(1, ent_len))
         var alive_count = 0
@@ -4434,7 +4546,45 @@ struct World(Movable):
                                 self._abort_partial_chunk(chunk, col_ready, -1, 0)
                                 self._drop_staged_state(staged_archetypes, staged_sparse)
                                 raise Error("World.restore_blob: truncated column encoding tag")
-                            if mode_tag == 1:
+                            if mode_tag == WORLD_COL_MODE_TLV:
+                                if (
+                                    not self.schema_registry.has_hash(chash)
+                                    or not self.schema_registry.can_default_init_by_hash(chash)
+                                ):
+                                    self._abort_partial_chunk(chunk, col_ready, -1, 0)
+                                    self._drop_staged_state(staged_archetypes, staged_sparse)
+                                    raise Error(
+                                        "World.restore_blob: missing SchemaRegistry TLV codec/default-init for component ID "
+                                        + String(chash)
+                                    )
+                                for r in range(cnt):
+                                    var row_len = Int(reader.u32())
+                                    if reader.failed or row_len < 0 or not _blob_fits(reader, row_len, 1):
+                                        self._abort_partial_chunk(chunk, col_ready, col_idx, r)
+                                        self._drop_staged_state(staged_archetypes, staged_sparse)
+                                        raise Error("World.restore_blob: truncated TLV column row length")
+                                    var row_bytes = List[UInt8](length=row_len, fill=0)
+                                    if row_len > 0:
+                                        if not reader.read_bytes_raw(Int(row_bytes.unsafe_ptr()), row_len):
+                                            self._abort_partial_chunk(chunk, col_ready, col_idx, r)
+                                            self._drop_staged_state(staged_archetypes, staged_sparse)
+                                            raise Error("World.restore_blob: truncated TLV column row bytes")
+                                    var slot_addr = col_ptr + r * info.byte_size
+                                    if not self.schema_registry.default_init_by_hash(chash, slot_addr):
+                                        self._abort_partial_chunk(chunk, col_ready, col_idx, r)
+                                        self._drop_staged_state(staged_archetypes, staged_sparse)
+                                        raise Error("World.restore_blob: failed to default-init TLV column slot")
+                                    var row_unk = UnknownFieldBag()
+                                    try:
+                                        _ = self.schema_registry.decode_raw_by_hash(
+                                            chash, row_bytes, slot_addr, row_unk
+                                        )
+                                    except e:
+                                        info.drop_at(slot_addr)
+                                        self._abort_partial_chunk(chunk, col_ready, col_idx, r)
+                                        self._drop_staged_state(staged_archetypes, staged_sparse)
+                                        raise Error("World.restore_blob: TLV column decode failed: " + String(e))
+                            elif mode_tag == WORLD_COL_MODE_CUSTOM:
                                 if not info.has_custom_bin:
                                     self._abort_partial_chunk(chunk, col_ready, -1, 0)
                                     self._drop_staged_state(staged_archetypes, staged_sparse)
@@ -4444,11 +4594,18 @@ struct World(Movable):
                                         self._abort_partial_chunk(chunk, col_ready, col_idx, r)
                                         self._drop_staged_state(staged_archetypes, staged_sparse)
                                         raise Error("World.restore_blob: custom component binary read failed")
-                            elif mode_tag == 0:
+                            elif mode_tag == WORLD_COL_MODE_RAW:
                                 if not info.is_trivial_pod:
                                     self._abort_partial_chunk(chunk, col_ready, -1, 0)
                                     self._drop_staged_state(staged_archetypes, staged_sparse)
                                     raise Error("World.restore_blob: non-trivial component cannot raw-memcpy")
+                                if saved_local_bsz[tid] >= 0 and saved_local_bsz[tid] != info.byte_size:
+                                    self._abort_partial_chunk(chunk, col_ready, -1, 0)
+                                    self._drop_staged_state(staged_archetypes, staged_sparse)
+                                    raise Error(
+                                        "World.restore_blob: byte size mismatch for raw-memcpy component ID "
+                                        + String(chash)
+                                    )
                                 if not reader.read_bytes_raw(col_ptr, cnt * info.byte_size):
                                     self._abort_partial_chunk(chunk, col_ready, -1, 0)
                                     self._drop_staged_state(staged_archetypes, staged_sparse)
@@ -4520,7 +4677,48 @@ struct World(Movable):
                 if reader.failed:
                     self._drop_staged_state(staged_archetypes, staged_sparse)
                     raise Error("World.restore_blob: truncated sparse encoding tag")
-                if mode_tag == 1:
+                if mode_tag == WORLD_COL_MODE_TLV:
+                    if (
+                        not self.schema_registry.has_hash(chash)
+                        or not self.schema_registry.can_default_init_by_hash(chash)
+                    ):
+                        self._drop_staged_state(staged_archetypes, staged_sparse)
+                        raise Error(
+                            "World.restore_blob: missing sparse SchemaRegistry TLV codec/default-init for component ID "
+                            + String(chash)
+                        )
+                    for di in range(scnt):
+                        var row_len = Int(reader.u32())
+                        if reader.failed or row_len < 0 or not _blob_fits(reader, row_len, 1):
+                            for prev_di in range(di):
+                                info.drop_at(sset.data_ptr + prev_di * info.byte_size)
+                            self._drop_staged_state(staged_archetypes, staged_sparse)
+                            raise Error("World.restore_blob: truncated sparse TLV row length")
+                        var row_bytes = List[UInt8](length=row_len, fill=0)
+                        if row_len > 0:
+                            if not reader.read_bytes_raw(Int(row_bytes.unsafe_ptr()), row_len):
+                                for prev_di in range(di):
+                                    info.drop_at(sset.data_ptr + prev_di * info.byte_size)
+                                self._drop_staged_state(staged_archetypes, staged_sparse)
+                                raise Error("World.restore_blob: truncated sparse TLV row bytes")
+                        var slot_addr = sset.data_ptr + di * info.byte_size
+                        if not self.schema_registry.default_init_by_hash(chash, slot_addr):
+                            for prev_di in range(di):
+                                info.drop_at(sset.data_ptr + prev_di * info.byte_size)
+                            self._drop_staged_state(staged_archetypes, staged_sparse)
+                            raise Error("World.restore_blob: failed to default-init sparse TLV slot")
+                        var row_unk = UnknownFieldBag()
+                        try:
+                            _ = self.schema_registry.decode_raw_by_hash(
+                                chash, row_bytes, slot_addr, row_unk
+                            )
+                        except e:
+                            info.drop_at(slot_addr)
+                            for prev_di in range(di):
+                                info.drop_at(sset.data_ptr + prev_di * info.byte_size)
+                            self._drop_staged_state(staged_archetypes, staged_sparse)
+                            raise Error("World.restore_blob: sparse TLV decode failed: " + String(e))
+                elif mode_tag == WORLD_COL_MODE_CUSTOM:
                     if not info.has_custom_bin:
                         self._drop_staged_state(staged_archetypes, staged_sparse)
                         raise Error("World.restore_blob: missing sparse custom binary codec")
@@ -4530,10 +4728,16 @@ struct World(Movable):
                                 info.drop_at(sset.data_ptr + prev_di * info.byte_size)
                             self._drop_staged_state(staged_archetypes, staged_sparse)
                             raise Error("World.restore_blob: sparse custom binary read failed")
-                elif mode_tag == 0:
+                elif mode_tag == WORLD_COL_MODE_RAW:
                     if not info.is_trivial_pod:
                         self._drop_staged_state(staged_archetypes, staged_sparse)
                         raise Error("World.restore_blob: non-trivial sparse component cannot raw-memcpy")
+                    if saved_local_bsz[tid] >= 0 and saved_local_bsz[tid] != info.byte_size:
+                        self._drop_staged_state(staged_archetypes, staged_sparse)
+                        raise Error(
+                            "World.restore_blob: byte size mismatch for raw-memcpy sparse component ID "
+                            + String(chash)
+                        )
                     if not reader.read_bytes_raw(sset.data_ptr, scnt * info.byte_size):
                         self._drop_staged_state(staged_archetypes, staged_sparse)
                         raise Error("World.restore_blob: truncated ECS2 sparse bytes")

@@ -148,6 +148,8 @@ comptime PM_REMOVE: UInt32 = 0x0001
 comptime SW_SHOW: Int32 = 5
 comptime GWL_STYLE: Int32 = -16
 comptime GWLP_USERDATA: Int32 = -21
+comptime SWP_NOMOVE: UInt32 = 0x0002
+comptime SWP_NOZORDER: UInt32 = 0x0004
 comptime SWP_NOOWNERZORDER: UInt32 = 0x0200
 comptime SWP_FRAMECHANGED: UInt32 = 0x0020
 comptime CF_UNICODETEXT: UInt32 = 13
@@ -1493,6 +1495,20 @@ struct Win32Window(WindowBackend):
             _ = len(bmi)
         else:
             pass
+
+    def resize(mut self, width: Int, height: Int):
+        """Resizes the Win32 window via `SetWindowPos` preserving origin & z-order (#031)."""
+        var w = max(1, width)
+        var h = max(1, height)
+        self.width = w
+        self.height = h
+        comptime if IS_WINDOWS:
+            if self.active() and self.procs.fn_set_window_pos != 0:
+                var fn_set_pos = self.procs.fn_set_window_pos
+                comptime SetPosFn = def(UInt64, UInt64, Int32, Int32, Int32, Int32, UInt32) thin abi("C") -> Int32
+                _ = Pointer(to=fn_set_pos).unsafe_bitcast[SetPosFn]()[unsafe_offset=0](
+                    self.hwnd, 0, Int32(0), Int32(0), Int32(w), Int32(h), SWP_NOMOVE | SWP_NOZORDER
+                )
 
     def toggle_fullscreen(mut self):
         self.fullscreen = not self.fullscreen

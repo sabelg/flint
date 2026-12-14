@@ -69,6 +69,7 @@ OFFICIAL_FLINT_KITS: Dict[str, Dict[str, Any]] = {
         "exports_plugins": ["StylizedShadersKit"],
         "source": "official://flint-kits/kit-stylized-shaders@5.0.0",
         "mojo_source": '''"""Official Flint Kit: `kit-stylized-shaders` (100% Pure Mojo 1.2)."""
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.core.math import Vec3
 from flint.render.sketch_effects import (
     FlookLookdevProfile,
@@ -76,6 +77,18 @@ from flint.render.sketch_effects import (
     STYLIZED_FX_CREASE_INK,
     STYLIZED_FX_OBJECT_ANCHORED_HATCH,
 )
+
+
+struct StylizedShadersKit(EnginePlugin, Copyable, Movable):
+    """Compile-time `EnginePlugin` for `kit-stylized-shaders` (#036)."""
+    var ink_strength: Float32
+
+    def __init__(out self, ink_strength: Float32 = 0.45):
+        self.ink_strength = ink_strength
+
+    def build(self, mut app: EngineApp):
+        _ = app
+        _ = make_nordic_ink_flook(self.ink_strength)
 
 
 def make_nordic_ink_flook(ink_strength: Float32 = 0.45) -> FlookLookdevProfile:
@@ -108,6 +121,7 @@ def kit_verify_self() -> Bool:
         "source": "official://flint-kits/kit-vehicle-arcade@5.0.0",
         "mojo_source": '''"""Official Flint Kit: `kit-vehicle-arcade` (100% Pure Mojo 1.2)."""
 from std.math import max, min
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.core.math import Vec3
 
 
@@ -121,6 +135,18 @@ struct ArcadeDriftConfig(Copyable, ImplicitlyCopyable, Movable):
     @staticmethod
     def scout_buggy() -> Self:
         return Self(Float32(0.58), Float32(1.45), Float32(0.35), Float32(0.68))
+
+
+struct VehicleArcadeKit(EnginePlugin, Copyable, Movable):
+    """Compile-time `EnginePlugin` for `kit-vehicle-arcade` (#036)."""
+    var cfg: ArcadeDriftConfig
+
+    def __init__(out self):
+        self.cfg = ArcadeDriftConfig.scout_buggy()
+
+    def build(self, mut app: EngineApp):
+        _ = app
+        _ = compute_arcade_drift_yaw(Float32(0.5), Float32(8.0), False, self.cfg)
 
 
 def compute_arcade_drift_yaw(steer_input: Float32, speed_mps: Float32, handbrake: Bool, cfg: ArcadeDriftConfig) -> Float32:
@@ -148,7 +174,19 @@ def kit_verify_self() -> Bool:
         "exports_plugins": ["CharacterLocomotionKit"],
         "source": "official://flint-kits/kit-character-locomotion@5.0.0",
         "mojo_source": '''"""Official Flint Kit: `kit-character-locomotion` (100% Pure Mojo 1.2)."""
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.traversal.parkour import ParkourConfig, ParkourSolver
+
+
+struct CharacterLocomotionKit(EnginePlugin, Copyable, Movable):
+    """Compile-time `EnginePlugin` for `kit-character-locomotion` (#036)."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        _ = app
+        _ = make_agile_parkour_solver()
 
 
 def make_agile_parkour_solver() -> ParkourSolver:
@@ -178,8 +216,19 @@ def kit_verify_self() -> Bool:
         "exports_plugins": ["VoxelBlocksKit"],
         "source": "official://flint-kits/kit-voxel-blocks@5.0.0",
         "mojo_source": '''"""Official Flint Kit: `kit-voxel-blocks` (100% Pure Mojo 1.2)."""
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.core.math import Vec3
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
+
+
+struct VoxelBlocksKit(EnginePlugin, Copyable, Movable):
+    """Compile-time `EnginePlugin` for `kit-voxel-blocks` (#036)."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        _ = app
 
 
 def build_sculpted_block_mesh(size: Float32 = 1.0) -> Int:
@@ -209,9 +258,21 @@ def kit_verify_self() -> Bool:
         "exports_plugins": ["CyclesPacksKit"],
         "source": "official://flint-kits/kit-cycles-packs@5.0.0",
         "mojo_source": '''"""Official Flint Kit: `kit-cycles-packs` (100% Pure Mojo 1.2)."""
+from flint.app.engine_app import EngineApp, EnginePlugin
 from flint.audio.biome_soundscape import BiomeWeatherState
 from flint.audio.foley import FOLEY_MAT_STONE
 from flint.core.math import Vec3
+
+
+struct CyclesPacksKit(EnginePlugin, Copyable, Movable):
+    """Compile-time `EnginePlugin` for `kit-cycles-packs` (#036)."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        _ = app
+        _ = make_fjord_storm_weather()
 
 
 def make_fjord_storm_weather() -> BiomeWeatherState:
@@ -243,6 +304,7 @@ def kit_verify_self() -> Bool:
         "exports_plugins": ["McpDirectorKit"],
         "source": "official://flint-kits/kit-mcp-director@5.0.0",
         "mojo_source": '''"""Official Flint Kit: `kit-mcp-director` (100% Pure Mojo 1.2)."""
+from flint.app.engine_app import EngineApp, EnginePlugin
 
 
 @fieldwise_init
@@ -255,6 +317,17 @@ struct DirectorStagePreset(Copyable, Movable):
     @staticmethod
     def vertical_slice_gate() -> Self:
         return Self("vertical_slice_verify", "critic", 6, Float32(0.08))
+
+
+struct McpDirectorKit(EnginePlugin, Copyable, Movable):
+    """Compile-time `EnginePlugin` for `kit-mcp-director` (#036)."""
+
+    def __init__(out self):
+        pass
+
+    def build(self, mut app: EngineApp):
+        _ = app
+        _ = DirectorStagePreset.vertical_slice_gate()
 
 
 def kit_verify_self() -> Bool:
@@ -655,22 +728,129 @@ def _collect_installed_kit_plugins(project_dir: Path, locked_pkgs: Sequence[Dict
     return plugins
 
 
+def _sanitize_mojo_ident(name: str) -> str:
+    cleaned = re.sub(r"[^A-Za-z0-9_]", "_", name)
+    if not cleaned or cleaned[0].isdigit():
+        cleaned = "_" + cleaned
+    return cleaned
+
+
+def _discover_compiled_kit_plugins(
+    project_dir: Path, locked_pkgs: Sequence[Dict[str, Any]]
+) -> List[Dict[str, Any]]:
+    """Inspects installed kits under `.flint/packages/` and discovers real `EnginePlugin` structs
+    for compile-time generated `flint_kits_registry.mojo` imports (#036)."""
+    pkgs_dir = project_dir / ".flint" / "packages"
+    discovered: List[Dict[str, Any]] = []
+    seen_plugins: set = set()
+    plugin_struct_re = re.compile(r"^\s*struct\s+([A-Za-z_][A-Za-z0-9_]*)\s*\([^)]*\bEnginePlugin\b[^)]*\)\s*:", re.MULTILINE)
+
+    for p in sorted(locked_pkgs, key=lambda x: str(x.get("name", ""))):
+        pname = str(p.get("name", ""))
+        if not pname:
+            continue
+        pdir = pkgs_dir / pname
+        entry_rel = str(p.get("entry", ""))
+        exported: List[str] = []
+        mpath = pdir / MANIFEST_NAME
+        if mpath.is_file():
+            meta = parse_flint_pkg_toml(mpath)
+            if not entry_rel:
+                entry_rel = str(meta.get("package", {}).get("entry", ""))
+            raw_pl = meta.get("exports", {}).get("plugins", [])
+            if isinstance(raw_pl, list):
+                exported = [str(x).strip() for x in raw_pl if str(x).strip()]
+            elif isinstance(raw_pl, str) and raw_pl.strip():
+                exported = [raw_pl.strip()]
+        if not exported and pname in OFFICIAL_FLINT_KITS:
+            exported = [str(x) for x in OFFICIAL_FLINT_KITS[pname].get("exports_plugins", [])]
+
+        entry_file: Optional[Path] = None
+        if entry_rel and (pdir / entry_rel).is_file():
+            entry_file = pdir / entry_rel
+        elif (pdir / "__init__.mojo").is_file():
+            entry_file = pdir / "__init__.mojo"
+        elif (pdir / "src").is_dir():
+            cands = sorted((pdir / "src").glob("*.mojo"))
+            if cands:
+                entry_file = cands[0]
+
+        found_structs: List[str] = []
+        if entry_file is not None and entry_file.is_file():
+            src_txt = entry_file.read_text(encoding="utf-8", errors="replace")
+            found_structs = plugin_struct_re.findall(src_txt)
+
+        if not exported:
+            exported = list(found_structs) if found_structs else [pname]
+
+        mod_alias = ""
+        if entry_file is not None and found_structs:
+            mod_alias = f"_flint_kit_{_sanitize_mojo_ident(pname)}"
+            alias_file = pkgs_dir / f"{mod_alias}.mojo"
+            alias_file.write_text(entry_file.read_text(encoding="utf-8"), encoding="utf-8")
+
+        for pl in exported:
+            short_sym = pl.rsplit(".", 1)[-1]
+            if pl in seen_plugins:
+                continue
+            seen_plugins.add(pl)
+            is_compiled = bool(mod_alias and short_sym in found_structs)
+            discovered.append(
+                {
+                    "kit": pname,
+                    "plugin_name": pl,
+                    "struct_name": short_sym if is_compiled else "",
+                    "module_alias": mod_alias if is_compiled else "",
+                    "compiled": is_compiled,
+                }
+            )
+    return discovered
+
+
 def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict[str, Any]]) -> Path:
-    """Generates `.flint/packages/flint_kits_registry.mojo` listing installed kits and plugin hooks."""
-    reg_path = project_dir / ".flint" / "packages" / "flint_kits_registry.mojo"
-    reg_path.parent.mkdir(parents=True, exist_ok=True)
+    """Generates compile-time `.flint/packages/flint_kits_registry.mojo` that imports each kit's
+    `EnginePlugin` struct directly and installs them onto `EngineApp` via `register_kit_plugin` (#036)."""
+    pkgs_dir = project_dir / ".flint" / "packages"
+    reg_path = pkgs_dir / "flint_kits_registry.mojo"
+    pkgs_dir.mkdir(parents=True, exist_ok=True)
+    # Remove stale kit alias modules from previously removed packages.
     names = sorted(str(p["name"]) for p in locked_pkgs)
-    plugins = _collect_installed_kit_plugins(project_dir, locked_pkgs)
+    active_aliases = {f"_flint_kit_{_sanitize_mojo_ident(n)}.mojo" for n in names}
+    for old_alias in pkgs_dir.glob("_flint_kit_*.mojo"):
+        if old_alias.name not in active_aliases:
+            old_alias.unlink(missing_ok=True)
+
+    discovered = _discover_compiled_kit_plugins(project_dir, locked_pkgs)
+    plugins = [d["plugin_name"] for d in discovered]
+    compiled_entries = [d for d in discovered if d["compiled"]]
+
     lines = [
-        '"""Auto-generated by `flint pkg` — installed pure-Mojo Flint Kits manifest."""',
+        '"""Auto-generated by `flint pkg` — compile-time pure-Mojo Flint Kits `EnginePlugin` registry (#036)."""',
         "from std.collections import List",
-        "",
-        f"comptime INSTALLED_FLINT_KIT_COUNT: Int = {len(names)}",
-        f"comptime INSTALLED_FLINT_KIT_PLUGIN_COUNT: Int = {len(plugins)}",
-        "",
-        "def installed_flint_kit_names() -> List[String]:",
-        "    var out = List[String]()",
+        "from flint.app.engine_app import EngineApp",
     ]
+    if compiled_entries:
+        lines.append("from flint.app.game_runtime import InstalledKitPluginsResource, register_kit_plugin")
+    else:
+        lines.append("from flint.app.game_runtime import InstalledKitPluginsResource")
+    seen_imports: set = set()
+    for d in compiled_entries:
+        imp_key = (d["module_alias"], d["struct_name"])
+        if imp_key not in seen_imports:
+            seen_imports.add(imp_key)
+            lines.append(f"from {d['module_alias']} import {d['struct_name']}")
+
+    lines.extend(
+        [
+            "",
+            f"comptime INSTALLED_FLINT_KIT_COUNT: Int = {len(names)}",
+            f"comptime INSTALLED_FLINT_KIT_PLUGIN_COUNT: Int = {len(plugins)}",
+            f"comptime COMPILED_FLINT_KIT_PLUGIN_COUNT: Int = {len(compiled_entries)}",
+            "",
+            "def installed_flint_kit_names() -> List[String]:",
+            "    var out = List[String]()",
+        ]
+    )
     for n in names:
         lines.append(f'    out.append(String("{n}"))')
     lines.append("    return out^")
@@ -683,6 +863,30 @@ def _regenerate_kits_registry_mojo(project_dir: Path, locked_pkgs: Sequence[Dict
     lines.append("")
     lines.append("def installed_flint_kit_plugin_count() -> Int:")
     lines.append("    return INSTALLED_FLINT_KIT_PLUGIN_COUNT")
+    lines.append("")
+    lines.append("def register_installed_kit_plugins(mut app: EngineApp) -> Int:")
+    lines.append('    """Installs all compiled Flint Kit `EnginePlugin`s onto `app` at compile time (#036)."""')
+    lines.append("    var added = 0")
+    lines.append("    if not app.resources.has[InstalledKitPluginsResource]():")
+    lines.append("        app.insert_resource[InstalledKitPluginsResource](InstalledKitPluginsResource())")
+    for d in compiled_entries:
+        lines.append(
+            f'    if register_kit_plugin(app, "{d["kit"]}", "{d["plugin_name"]}", {d["struct_name"]}()):'
+        )
+        lines.append("        added += 1")
+    meta_only = [d for d in discovered if not d["compiled"]]
+    if meta_only or not compiled_entries:
+        lines.append("    var res_opt = app.resources.get_ptr_mut[InstalledKitPluginsResource]()")
+        lines.append("    if res_opt:")
+        lines.append("        ref reg = res_opt.value()[unsafe_offset=0]")
+        lines.append("        reg.registry_loaded = True")
+        lines.append("        reg.compile_time_registered = True")
+        for n in names:
+            lines.append(f'        _ = reg.add_kit("{n}")')
+        for d in meta_only:
+            lines.append(f'        if reg.add_plugin("{d["plugin_name"]}"):')
+            lines.append("            added += 1")
+    lines.append("    return added")
     lines.append("")
     lines.append("def register_installed_kit_plugins(mut registered: List[String]) -> Int:")
     lines.append('    """Appends all installed Flint Kit plugin identifiers into `registered` (deduplicated)."""')

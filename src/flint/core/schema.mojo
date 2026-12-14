@@ -911,6 +911,142 @@ struct PodComponentSchema(Copyable, Movable):
 # ---------------------------------------------------------------------------
 
 
+comptime MAX_TLV_RECURSION_DEPTH: Int = 8
+
+
+def _static_contains(haystack: StaticString, needle: StaticString) -> Bool:
+    var hb = haystack.as_bytes()
+    var nb = needle.as_bytes()
+    var hn = len(hb)
+    var nn = len(nb)
+    if nn == 0:
+        return True
+    if nn > hn:
+        return False
+    for i in range(hn - nn + 1):
+        var ok = True
+        for j in range(nn):
+            if hb[i + j] != nb[j]:
+                ok = False
+                break
+        if ok:
+            return True
+    return False
+
+
+def _is_forbidden_tlv_type_name(tname: StaticString) -> Bool:
+    return (
+        _static_contains(tname, "Pointer")
+        or _static_contains(tname, "List[")
+        or _static_contains(tname, "Dict[")
+        or _static_contains(tname, "Set[")
+        or _static_contains(tname, "Span[")
+        or _static_contains(tname, "Optional[")
+        or _static_contains(tname, "Variant[")
+        or _static_contains(tname, "StringSlice[")
+        or _static_contains(tname, "Deque[")
+        or _static_contains(tname, "__mlir_type")
+    )
+
+
+def _is_explicit_tlv_leaf[F: AnyType]() -> Bool:
+    comptime tname = reflect[F].name()
+    return (
+        tname == reflect[Int].name()
+        or tname == reflect[Int64].name()
+        or tname == reflect[Int32].name()
+        or tname == reflect[Int16].name()
+        or tname == reflect[Int8].name()
+        or tname == reflect[UInt64].name()
+        or tname == reflect[UInt32].name()
+        or tname == reflect[UInt16].name()
+        or tname == reflect[UInt8].name()
+        or tname == reflect[Float32].name()
+        or tname == reflect[Float64].name()
+        or tname == reflect[Bool].name()
+        or tname == reflect[String].name()
+        or tname == reflect[Vec2].name()
+        or tname == reflect[Vec3].name()
+        or tname == reflect[Quat].name()
+        or tname == reflect[List[UInt8]].name()
+    )
+
+
+def _static_startswith(haystack: StaticString, prefix: StaticString) -> Bool:
+    var hb = haystack.as_bytes()
+    var pb = prefix.as_bytes()
+    if len(pb) > len(hb):
+        return False
+    for i in range(len(pb)):
+        if hb[i] != pb[i]:
+            return False
+    return True
+
+
+def _is_simd_pod_leaf[F: AnyType]() -> Bool:
+    comptime tname = reflect[F].name()
+    return _static_startswith(tname, "SIMD[") or _static_startswith(tname, "std.builtin.simd.SIMD[")
+
+
+def _is_trivial_pod_tlv_type[T: AnyType, depth: Int = 0]() -> Bool:
+    """Compile-time structural POD check (True iff `T` is TLV-serializable with zero heap fields)."""
+    comptime tname = reflect[T].name()
+    comptime if tname == reflect[String].name() or tname == reflect[List[UInt8]].name():
+        return False
+    comptime if _is_explicit_tlv_leaf[T]() or _is_simd_pod_leaf[T]():
+        return True
+    comptime if _is_forbidden_tlv_type_name(tname):
+        return False
+    comptime R = reflect[T]
+    comptime if R.field_count() == 0:
+        return size_of[T]() == 0
+    comptime if depth >= MAX_TLV_RECURSION_DEPTH:
+        return False
+    else:
+        comptime types = R.field_types()
+        var all_triv = True
+        comptime for i in range(R.field_count()):
+            comptime F = types[i]
+            comptime if not _is_trivial_pod_tlv_type[F, depth + 1]():
+                all_triv = False
+        return all_triv
+
+
+def is_tlv_subrecord_field[F: AnyType]() -> Bool:
+    """Returns True when field type `F` should be encoded recursively as `CKPT_TYPE_SUBRECORD`."""
+    comptime if _is_explicit_tlv_leaf[F]() or _is_simd_pod_leaf[F]():
+        return False
+    comptime if _is_forbidden_tlv_type_name(reflect[F].name()):
+        return False
+    return reflect[F].field_count() > 0
+
+
+def is_tlv_serializable[T: AnyType, depth: Int = 0]() -> Bool:
+    """Compile-time non-POD safety predicate for `encode_struct_tlv[T]` / `decode_struct_tlv[T]`.
+
+    Rejects raw pointers, handles, and unsupported heap containers (`List[T!=UInt8]`, `Dict`, `Set`,
+    `Span`, `Optional`, `Pointer`, `UnsafePointer`, etc.) at compile time, including inside nested
+    structs up to `MAX_TLV_RECURSION_DEPTH`.
+    """
+    comptime if _is_explicit_tlv_leaf[T]() or _is_simd_pod_leaf[T]():
+        return True
+    comptime if _is_forbidden_tlv_type_name(reflect[T].name()):
+        return False
+    comptime R = reflect[T]
+    comptime if R.field_count() == 0:
+        return size_of[T]() == 0
+    comptime if depth >= MAX_TLV_RECURSION_DEPTH:
+        return False
+    else:
+        comptime types = R.field_types()
+        var all_ok = True
+        comptime for i in range(R.field_count()):
+            comptime F = types[i]
+            comptime if not is_tlv_serializable[F, depth + 1]():
+                all_ok = False
+        return all_ok
+
+
 def _tlv_type_id_for_field[F: AnyType]() -> UInt8:
     comptime tname = reflect[F].name()
     comptime if (
@@ -936,6 +1072,8 @@ def _tlv_type_id_for_field[F: AnyType]() -> UInt8:
         return CKPT_TYPE_BOOL
     elif tname == reflect[String].name():
         return CKPT_TYPE_STRING
+    elif is_tlv_subrecord_field[F]():
+        return CKPT_TYPE_SUBRECORD
     else:
         return CKPT_TYPE_BYTES
 
@@ -945,6 +1083,7 @@ def reflect_type_tree[T: AnyType](
     min_reader_version: Int = 1,
 ) -> TypeTreeSchema:
     """Builds a self-describing `TypeTreeSchema` from compile-time `std.reflection.reflect[T]`."""
+    comptime assert is_tlv_serializable[T](), "reflect_type_tree: non-POD container or pointer field is unsupported"
     comptime R = reflect[T]
     comptime names = R.field_names()
     comptime types = R.field_types()
@@ -956,7 +1095,7 @@ def reflect_type_tree[T: AnyType](
     return tt^
 
 
-def encode_struct_tlv[T: AnyType](
+def encode_struct_tlv[T: AnyType, depth: Int = 0](
     val: T,
     schema_version: Int = 1,
     min_reader_version: Int = 1,
@@ -965,10 +1104,14 @@ def encode_struct_tlv[T: AnyType](
     """Encodes a Mojo struct into a self-describing, forward-compatible `SchemaTlv` byte stream
     using compile-time field reflection (`std.reflection.reflect[T]`).
 
-    Primitive integers, floats, `Bool`, `String`, `Vec2`/`Vec3`/`Quat`, and `List[UInt8]`
-    are encoded as typed TLV fields keyed by field name; other POD fields fall back cleanly to
-    raw little-endian `CKPT_TYPE_BYTES` payloads.
+    - Primitive integers, floats, `Bool`, `String`, `Vec2`/`Vec3`/`Quat`, and `List[UInt8]`
+      are encoded as typed TLV fields keyed by field name.
+    - Nested structs are encoded recursively as `CKPT_TYPE_SUBRECORD` TLV frames (up to
+      `MAX_TLV_RECURSION_DEPTH`), preserving field-level schema evolution at every nesting level.
+    - Non-POD containers/pointers (`List[T!=UInt8]`, `Dict`, `Pointer`, `UnsafePointer`, etc.)
+      are rejected at compile time via `comptime assert is_tlv_serializable[T, depth]()`.
     """
+    comptime assert is_tlv_serializable[T, depth](), "encode_struct_tlv: non-POD container, pointer, or max depth exceeded"
     comptime R = reflect[T]
     comptime names = R.field_names()
     comptime types = R.field_types()
@@ -1042,7 +1185,17 @@ def encode_struct_tlv[T: AnyType](
         elif tname == reflect[List[UInt8]].name():
             ref v = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[List[UInt8]]()[unsafe_offset=0]
             w.write_bytes(tag, v)
+        elif is_tlv_subrecord_field[F]():
+            comptime if depth < MAX_TLV_RECURSION_DEPTH:
+                ref sub_val = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[F]()[unsafe_offset=0]
+                var sub_bytes = encode_struct_tlv[F, depth + 1](sub_val, schema_version, min_reader_version)
+                w._begin_field(tag, CKPT_TYPE_SUBRECORD, len(sub_bytes))
+                for k in range(len(sub_bytes)):
+                    w.body.append(sub_bytes[k])
         else:
+            comptime assert (
+                _is_trivial_pod_tlv_type[F]()
+            ), "encode_struct_tlv: non-trivial leaf field cannot be raw-copied"
             comptime fsz = size_of[F]()
             var raw_ptr = Pointer(to=__struct_field_ref(i, val)).unsafe_bitcast[UInt8]()
             var b = List[UInt8](capacity=fsz)
@@ -1054,7 +1207,7 @@ def encode_struct_tlv[T: AnyType](
     return w.finish()
 
 
-def decode_struct_tlv[T: AnyType](
+def decode_struct_tlv[T: AnyType, depth: Int = 0](
     raw: List[UInt8],
     mut out: T,
     mut preserved_unknown: UnknownFieldBag,
@@ -1063,10 +1216,14 @@ def decode_struct_tlv[T: AnyType](
     """Decodes a `SchemaTlv` payload into `out` via compile-time `std.reflection.reflect[T]`.
 
     - Missing fields retain their pre-populated defaults in `out`.
+    - Nested structs decode recursively from `CKPT_TYPE_SUBRECORD` payloads (up to
+      `MAX_TLV_RECURSION_DEPTH`), preserving field-level schema evolution at every nesting level.
     - Unknown/future TLV fields are preserved losslessly in `preserved_unknown`.
     - Validates any embedded `TypeTreeSchema` against `reader_version`.
+    - Non-POD containers/pointers are rejected at compile time.
     Returns the number of struct fields decoded.
     """
+    comptime assert is_tlv_serializable[T, depth](), "decode_struct_tlv: non-POD container, pointer, or max depth exceeded"
     comptime R = reflect[T]
     comptime names = R.field_names()
     comptime types = R.field_types()
@@ -1166,7 +1323,22 @@ def decode_struct_tlv[T: AnyType](
                 var p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[List[UInt8]]()
                 p[unsafe_offset=0] = b^
                 decoded += 1
+            elif is_tlv_subrecord_field[F]():
+                comptime if depth < MAX_TLV_RECURSION_DEPTH:
+                    var sub_r = r.read_subrecord(tag)
+                    var sub_unk = UnknownFieldBag()
+                    var sub_p = Pointer(to=__struct_field_ref(i, out)).unsafe_bitcast[F]()
+                    _ = decode_struct_tlv[F, depth + 1](
+                        sub_r.data,
+                        sub_p[unsafe_offset=0],
+                        sub_unk,
+                        reader_version,
+                    )
+                    decoded += 1
             else:
+                comptime assert (
+                    _is_trivial_pod_tlv_type[F]()
+                ), "decode_struct_tlv: non-trivial leaf field cannot be raw-copied"
                 comptime fsz = size_of[F]()
                 var b = r.read_bytes(tag)
                 if len(b) == fsz:
@@ -1184,6 +1356,18 @@ def decode_struct_tlv[T: AnyType](
 
 comptime _SchemaCodecEncodeFn = def(Int, Int, Int, UnknownFieldBag, mut List[UInt8]) thin -> Bool
 comptime _SchemaCodecDecodeFn = def(List[UInt8], Int, mut UnknownFieldBag, Int) thin -> Int
+comptime _SchemaCodecDefaultInitFn = def(Int) thin -> None
+
+
+def _schema_codec_noop_default_init(_dst_addr: Int):
+    pass
+
+
+def _schema_codec_default_init_trampoline[T: Defaultable & Movable](dst_addr: Int):
+    if dst_addr == 0:
+        return
+    var p = Pointer[T, MutAnyOrigin](unsafe_from_address=dst_addr)
+    __get_address_as_uninit_lvalue(p._mlir_value) = T()
 
 
 def _schema_codec_encode_trampoline[T: AnyType](
@@ -1220,41 +1404,53 @@ struct SchemaCodecEntry(Copyable, Movable):
     var name: String
     var type_hash: UInt64
     var byte_size: Int
+    var is_trivial_pod: Bool
     var schema_version: Int
     var min_reader_version: Int
     var type_tree: TypeTreeSchema
     var encode_fn: _SchemaCodecEncodeFn
     var decode_fn: _SchemaCodecDecodeFn
+    var has_default_init: Bool
+    var default_init_fn: _SchemaCodecDefaultInitFn
 
     def __init__(
         out self,
         name: String,
         type_hash: UInt64,
         byte_size: Int,
+        is_trivial_pod: Bool,
         schema_version: Int,
         min_reader_version: Int,
         var type_tree: TypeTreeSchema,
         encode_fn: _SchemaCodecEncodeFn,
         decode_fn: _SchemaCodecDecodeFn,
+        has_default_init: Bool = False,
+        default_init_fn: _SchemaCodecDefaultInitFn = _schema_codec_noop_default_init,
     ):
         self.name = name
         self.type_hash = type_hash
         self.byte_size = byte_size
+        self.is_trivial_pod = is_trivial_pod
         self.schema_version = schema_version
         self.min_reader_version = min_reader_version
         self.type_tree = type_tree^
         self.encode_fn = encode_fn
         self.decode_fn = decode_fn
+        self.has_default_init = has_default_init
+        self.default_init_fn = default_init_fn
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
         self.type_hash = copy.type_hash
         self.byte_size = copy.byte_size
+        self.is_trivial_pod = copy.is_trivial_pod
         self.schema_version = copy.schema_version
         self.min_reader_version = copy.min_reader_version
         self.type_tree = copy.type_tree.copy()
         self.encode_fn = copy.encode_fn
         self.decode_fn = copy.decode_fn
+        self.has_default_init = copy.has_default_init
+        self.default_init_fn = copy.default_init_fn
 
 
 struct SchemaRegistry(Copyable, Movable):
@@ -1284,30 +1480,18 @@ struct SchemaRegistry(Copyable, Movable):
     def has_hash(self, type_hash: UInt64) -> Bool:
         return type_hash in self._by_hash
 
-    def register[T: AnyType](
-        mut self,
-        name: String = "",
-        schema_version: Int = 1,
-        min_reader_version: Int = 1,
-    ) -> Int:
-        """Registers struct `T` with automatic `encode_struct_tlv[T]` / `decode_struct_tlv[T]` codecs."""
-        var resolved_name = name if name.byte_length() > 0 else String(reflect[T].name())
-        var th = _schema_comp_hash64_str(resolved_name)
-        var tt = reflect_type_tree[T](schema_version, min_reader_version)
-        tt.type_name = resolved_name
-        var entry = SchemaCodecEntry(
-            resolved_name,
-            th,
-            size_of[T](),
-            schema_version,
-            min_reader_version,
-            tt^,
-            _schema_codec_encode_trampoline[T],
-            _schema_codec_decode_trampoline[T],
-        )
-        var hit = self._by_name.get(resolved_name)
+    def _upsert_entry(mut self, var entry: SchemaCodecEntry) -> Int:
+        var resolved_name = entry.name
+        var th = entry.type_hash
+        var hit = self._by_hash.get(th)
         if hit:
             var idx = hit.value()
+            self.codecs[idx] = entry^
+            self._by_name[resolved_name] = idx
+            return idx
+        var name_hit = self._by_name.get(resolved_name)
+        if name_hit:
+            var idx = name_hit.value()
             self.codecs[idx] = entry^
             self._by_hash[th] = idx
             return idx
@@ -1317,11 +1501,165 @@ struct SchemaRegistry(Copyable, Movable):
         self._by_hash[th] = new_idx
         return new_idx
 
+    def register[T: AnyType](
+        mut self,
+        name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ) -> Int:
+        """Registers struct `T` with automatic `encode_struct_tlv[T]` / `decode_struct_tlv[T]` codecs."""
+        comptime assert is_tlv_serializable[T](), "SchemaRegistry.register: non-POD container or pointer field is unsupported"
+        var resolved_name = name if name.byte_length() > 0 else String(reflect[T].name())
+        var th = _schema_comp_hash64_str(resolved_name)
+        return self.register_with_hash[T](th, resolved_name, schema_version, min_reader_version)
+
+    def register_with_hash[T: AnyType](
+        mut self,
+        type_hash: UInt64,
+        name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ) -> Int:
+        """Registers struct `T` under an explicit ECS `COMPONENT_ID` hash for `mode_tag == 3` TLV columns."""
+        comptime assert is_tlv_serializable[T](), "SchemaRegistry.register_with_hash: non-POD container or pointer field is unsupported"
+        comptime is_triv = _is_trivial_pod_tlv_type[T]()
+        var resolved_name = name if name.byte_length() > 0 else String(reflect[T].name())
+        var tt = reflect_type_tree[T](schema_version, min_reader_version)
+        tt.type_name = resolved_name
+        var entry = SchemaCodecEntry(
+            resolved_name,
+            type_hash,
+            size_of[T](),
+            is_triv,
+            schema_version,
+            min_reader_version,
+            tt^,
+            _schema_codec_encode_trampoline[T],
+            _schema_codec_decode_trampoline[T],
+        )
+        return self._upsert_entry(entry^)
+
+    def register_defaultable_with_hash[T: Defaultable & Movable](
+        mut self,
+        type_hash: UInt64,
+        name: String = "",
+        schema_version: Int = 1,
+        min_reader_version: Int = 1,
+    ) -> Int:
+        """Registers a `Defaultable` struct `T` under `type_hash`, enabling safe non-trivial default
+        construction before TLV decoding during `World.restore_blob` and `.flscnb` load (#023)."""
+        comptime assert is_tlv_serializable[T](), "SchemaRegistry.register_defaultable_with_hash: non-POD container or pointer field is unsupported"
+        comptime is_triv = _is_trivial_pod_tlv_type[T]()
+        var resolved_name = name if name.byte_length() > 0 else String(reflect[T].name())
+        var tt = reflect_type_tree[T](schema_version, min_reader_version)
+        tt.type_name = resolved_name
+        var entry = SchemaCodecEntry(
+            resolved_name,
+            type_hash,
+            size_of[T](),
+            is_triv,
+            schema_version,
+            min_reader_version,
+            tt^,
+            _schema_codec_encode_trampoline[T],
+            _schema_codec_decode_trampoline[T],
+            True,
+            _schema_codec_default_init_trampoline[T],
+        )
+        return self._upsert_entry(entry^)
+
     def type_tree(self, name: String) -> Optional[TypeTreeSchema]:
         var hit = self._by_name.get(name)
         if not hit:
             return None
         return self.codecs[hit.value()].type_tree.copy()
+
+    def type_tree_by_hash(self, type_hash: UInt64) -> Optional[TypeTreeSchema]:
+        var hit = self._by_hash.get(type_hash)
+        if not hit:
+            return None
+        return self.codecs[hit.value()].type_tree.copy()
+
+    def schema_name_by_hash(self, type_hash: UInt64) -> String:
+        var hit = self._by_hash.get(type_hash)
+        if not hit:
+            return String()
+        return self.codecs[hit.value()].name
+
+    def can_default_init_by_hash(self, type_hash: UInt64) -> Bool:
+        var hit = self._by_hash.get(type_hash)
+        if not hit:
+            return False
+        ref codec = self.codecs[hit.value()]
+        return codec.has_default_init or codec.is_trivial_pod
+
+    def default_init_by_hash(self, type_hash: UInt64, dst_addr: Int) -> Bool:
+        """Initializes an uninitialized component slot at `dst_addr` to its default value before TLV decode."""
+        if dst_addr == 0:
+            return False
+        var hit = self._by_hash.get(type_hash)
+        if not hit:
+            return False
+        ref codec = self.codecs[hit.value()]
+        if codec.has_default_init:
+            var dfn = codec.default_init_fn
+            dfn(dst_addr)
+            return True
+        if codec.is_trivial_pod:
+            var p = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=dst_addr)
+            for k in range(codec.byte_size):
+                p[unsafe_offset=k] = 0
+            return True
+        return False
+
+    def encode_raw_by_hash(
+        self,
+        type_hash: UInt64,
+        val_addr: Int,
+        extra_unknown: UnknownFieldBag = UnknownFieldBag(),
+    ) raises -> List[UInt8]:
+        """Encodes a registered component at `val_addr` by its `COMPONENT_ID` hash."""
+        var hit = self._by_hash.get(type_hash)
+        if not hit:
+            raise Error("SchemaRegistry: unregistered component hash " + String(type_hash))
+        ref codec = self.codecs[hit.value()]
+        var out = List[UInt8]()
+        var enc_fn = codec.encode_fn
+        var ok = enc_fn(
+            val_addr,
+            codec.schema_version,
+            codec.min_reader_version,
+            extra_unknown,
+            out,
+        )
+        if not ok:
+            raise Error("SchemaRegistry: TLV encode failed for '" + codec.name + "'")
+        return out^
+
+    def decode_raw_by_hash(
+        self,
+        type_hash: UInt64,
+        raw: List[UInt8],
+        out_addr: Int,
+        mut preserved_unknown: UnknownFieldBag,
+        reader_version: Int = -1,
+    ) raises -> Int:
+        """Decodes a TLV payload into `out_addr` by its `COMPONENT_ID` hash."""
+        var hit = self._by_hash.get(type_hash)
+        if not hit:
+            raise Error("SchemaRegistry: unregistered component hash " + String(type_hash))
+        ref codec = self.codecs[hit.value()]
+        var rver = codec.schema_version if reader_version < 0 else reader_version
+        var dec_fn = codec.decode_fn
+        var decoded = dec_fn(
+            raw,
+            out_addr,
+            preserved_unknown,
+            rver,
+        )
+        if decoded < 0:
+            raise Error("SchemaRegistry: TLV decode failed or version incompatible for '" + codec.name + "'")
+        return decoded
 
     def encode_raw(
         self,

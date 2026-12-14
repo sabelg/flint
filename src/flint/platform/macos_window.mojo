@@ -1308,11 +1308,31 @@ struct CocoaWindow(WindowBackend):
         else:
             pass
 
+    def resize(mut self, width: Int, height: Int):
+        """Resizes the Cocoa window content area and synchronizes `CAMetalLayer` drawable size (#031)."""
+        var w = max(1, width)
+        var h = max(1, height)
+        if w == self.width and h == self.height and self.metal_sync_count > 0:
+            return
+        self.width = w
+        self.height = h
+        comptime if CompilationTarget.is_macos():
+            if self.active() and self.ns_window != 0 and self.fn_msg_send != 0:
+                var fn_p = self.fn_msg_send
+                var sel_sz = self._objc_sel("setContentSize:")
+                var sz = CocoaSize(Float64(w), Float64(h))
+                comptime SetSizeFn = def(UInt64, UInt64, CocoaSize) thin abi("C") -> None
+                Pointer(to=fn_p).unsafe_bitcast[SetSizeFn]()[unsafe_offset=0](
+                    self.ns_window, sel_sz, sz
+                )
+        _ = self.sync_metal_layer_retina()
+
     def toggle_fullscreen(mut self):
         self.fullscreen = not self.fullscreen
         comptime if CompilationTarget.is_macos():
             if self.active():
                 _ = self._msg1(self.ns_window, "toggleFullScreen:", 0)
+        _ = self.sync_metal_layer_retina()
 
     def should_close(self) -> Bool:
         return self.close_requested

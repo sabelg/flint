@@ -676,6 +676,17 @@ struct CVarRegistry(Resource, Copyable, Movable):
                     return True
         return False
 
+    def has_dirty_user_setting_since(self, since_epoch: UInt64) -> Bool:
+        """Returns True if any writable `CVAR_FLAG_USER_SETTING` CVar was mutated after `since_epoch` (#026)."""
+        if self.global_epoch <= since_epoch:
+            return False
+        for index in range(len(self.metas)):
+            var fl = self.metas[index].flags
+            if (fl & CVAR_FLAG_USER_SETTING) != 0 and (fl & CVAR_FLAG_READONLY) == 0:
+                if self.dirty_epochs[index] > since_epoch:
+                    return True
+        return False
+
     # ---- O(1) Typed Getters ----
 
     @always_inline

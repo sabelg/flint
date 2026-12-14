@@ -1265,5 +1265,111 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
                 self.assertIn("SHIM_GUEST_OK abi=11", rres.stdout)
 
 
+class TestFlintV15BZeroBuildStampQualifyMotionAndCompileTimeKits(unittest.TestCase):
+    def test_zero_build_stamp_scripts_sha256_qualify_and_retired_motion_editor(self):
+        qualify_txt = (TOOLS / "qualify_graphics.sh").read_text(encoding="utf-8")
+        self.assertNotIn("comptime BUILD_COMMIT", qualify_txt)
+        self.assertNotIn("src/flint/core/build_stamp.mojo", qualify_txt)
+        self.assertIn("_compute_flip_source_sha256", qualify_txt)
+        self.assertIn(".sha256", qualify_txt)
+
+        r1_r7_common = (ROOT / "tests" / "e2e_opaque" / "r1_r7_suite" / "common.sh").read_text(encoding="utf-8")
+        self.assertNotIn("comptime BUILD_COMMIT", r1_r7_common)
+        self.assertNotIn("src/flint/core/build_stamp.mojo", r1_r7_common)
+
+        tweak_common = (ROOT / "tests" / "e2e_opaque" / "tweak_copilot" / "common.sh").read_text(encoding="utf-8")
+        self.assertNotIn("comptime BUILD_COMMIT", tweak_common)
+        self.assertNotIn("src/flint/core/build_stamp.mojo", tweak_common)
+
+        hyg_txt = (ROOT / "tests" / "test_hygiene_and_cooker.mojo").read_text(encoding="utf-8")
+        self.assertNotIn("from flint.core.build_stamp import", hyg_txt)
+
+        flint_sh_txt = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertNotIn("examples/motion/main.mojo", flint_sh_txt)
+        self.assertIn("--panel timeline", flint_sh_txt)
+        self.assertIn("motion-editor)", flint_sh_txt)
+
+    def test_compile_time_flint_kits_registry_generates_and_compiles_engine_plugins(self):
+        import flint_pkg
+
+        mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+        with tempfile.TemporaryDirectory(prefix="flint-v15b-kits-") as td:
+            proj = Path(td) / "kit-game"
+            proj.mkdir(parents=True)
+            add_res = flint_pkg.pkg_add(proj, "kit-mcp-director")
+            self.assertTrue(add_res["ok"])
+            reg_path = proj / ".flint" / "packages" / "flint_kits_registry.mojo"
+            self.assertTrue(reg_path.is_file())
+            reg_src = reg_path.read_text(encoding="utf-8")
+            self.assertIn("from _flint_kit_kit_mcp_director import McpDirectorKit", reg_src)
+            self.assertIn("def register_installed_kit_plugins(mut app: EngineApp) -> Int:", reg_src)
+            self.assertIn("register_kit_plugin(", reg_src)
+            self.assertIn("McpDirectorKit()", reg_src)
+
+            if mojo_bin:
+                harness = proj / "check_kits.mojo"
+                out_bin = proj / "check_kits"
+                harness.write_text(
+                    "from std.testing import assert_equal, assert_true\n"
+                    "from flint.app.engine_app import AppConfig, EngineApp\n"
+                    "from flint.app.game_runtime import (\n"
+                    "    GameRuntimeConfig,\n"
+                    "    InstalledKitPluginsResource,\n"
+                    "    add_game_plugins_with_kits,\n"
+                    ")\n"
+                    "from flint_kits_registry import (\n"
+                    "    COMPILED_FLINT_KIT_PLUGIN_COUNT,\n"
+                    "    register_installed_kit_plugins,\n"
+                    ")\n\n"
+                    "def main() raises:\n"
+                    "    assert_equal(COMPILED_FLINT_KIT_PLUGIN_COUNT, 1)\n"
+                    '    var app = EngineApp(AppConfig(title="kit-compile-test", headless=True, worker_threads=0))\n'
+                    "    var added = add_game_plugins_with_kits[register_installed_kit_plugins](\n"
+                    '        app, GameRuntimeConfig(title="kit-compile-test", width=64, height=64, headless=True)\n'
+                    "    )\n"
+                    "    assert_equal(added, 1)\n"
+                    "    var kopt = app.resources.get_ptr[InstalledKitPluginsResource]()\n"
+                    "    assert_true(Bool(kopt))\n"
+                    "    assert_true(kopt.value()[unsafe_offset=0].compile_time_registered)\n"
+                    '    assert_true(kopt.value()[unsafe_offset=0].has_plugin("McpDirectorKit"))\n'
+                    "    app.shutdown()\n"
+                    '    print("COMPTIME_KITS_OK")\n',
+                    encoding="utf-8",
+                )
+                bres = subprocess.run(
+                    [
+                        mojo_bin,
+                        "build",
+                        str(harness),
+                        "-I",
+                        str(ROOT / "src"),
+                        "-I",
+                        str(proj / ".flint" / "packages"),
+                        "-O1",
+                        "--fp-mode",
+                        "contract=off",
+                        "--Werror",
+                        "-o",
+                        str(out_bin),
+                    ],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bres.returncode, 0, f"Compile-time kits build failed:\n{bres.stdout}\n{bres.stderr}")
+                rres = subprocess.run(
+                    [str(out_bin)],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(rres.returncode, 0, f"Compile-time kits run failed:\n{rres.stdout}\n{rres.stderr}")
+                self.assertIn("COMPTIME_KITS_OK", rres.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

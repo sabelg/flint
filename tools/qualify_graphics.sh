@@ -198,12 +198,6 @@ def main() raises:
             print("[QualifyFLIP] Wrote FLIP failure heatmap:", heatmap_path)
         raise Error("FLIP regression: mean_flip=" + String(mean_flip) + " hdr_flip=" + String(hdr_flip))
 MOJO
-    if [[ ! -f "$root/src/flint/core/build_stamp.mojo" ]]; then
-        local _rev _ver
-        _rev="$(git -C "$root" rev-parse --short HEAD 2>/dev/null || echo dev)"
-        _ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo 1.2.0)"
-        printf 'comptime BUILD_COMMIT: String = "%s"\ncomptime BUILD_DIRTY: Bool = False\ncomptime BUILD_MOJO: String = "%s"\n' "$_rev" "$_ver" > "$root/src/flint/core/build_stamp.mojo"
-    fi
     "$MOJO_BIN" build "$src_out" -I "$root/src" -O3 --fp-mode contract=off --Werror -o "$bin_out"
 }
 
@@ -278,12 +272,82 @@ done
 mkdir -p "$root/build/graphics-qualification"
 flip_bin="$root/build/graphics-qualification/flint-flip-check"
 
+_compute_flip_source_sha256() {
+    local mojo_ver
+    mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo unknown)"
+    python3 - "$root" "$mojo_ver" <<'PY'
+import hashlib
+import sys
+from pathlib import Path
+
+root = Path(sys.argv[1]).resolve()
+mojo_ver = sys.argv[2]
+script_path = root / "tools" / "qualify_graphics.sh"
+tools_dir = root / "tools"
+
+h = hashlib.sha256()
+h.update(f"mojo={mojo_ver}\n".encode("utf-8"))
+if script_path.is_file():
+    h.update(b"script:tools/qualify_graphics.sh\n")
+    h.update(script_path.read_bytes())
+
+deps = []
+try:
+    sys.path.insert(0, str(tools_dir))
+    import flint_import_graph as fig
+
+    resolver = fig.ImportGraphResolver([root / "src"], exclude_build_stamp=True)
+    seed_modules = [
+        "flint.assets.glb_native",
+        "flint.assets.hdr_image",
+        "flint.assets.image",
+        "flint.platform.os",
+        "flint.render.flip",
+        "flint.render.nbv_planner",
+    ]
+    seen = set()
+    for mod in seed_modules:
+        mod_path = resolver._resolve_module(mod)
+        if mod_path is not None and mod_path.is_file():
+            for p in resolver.transitive_deps(mod_path):
+                seen.add(p)
+    deps = sorted(seen)
+except Exception:
+    src_flint = root / "src" / "flint"
+    if src_flint.is_dir():
+        deps = sorted(
+            p for p in src_flint.rglob("*.mojo")
+            if p.name != "build_stamp.mojo" and "wasm" not in p.name
+        )
+
+for dep in deps:
+    try:
+        rel = dep.relative_to(root).as_posix()
+    except ValueError:
+        rel = str(dep)
+    h.update(f"dep:{rel}\n".encode("utf-8"))
+    if dep.is_file():
+        h.update(dep.read_bytes())
+
+print(h.hexdigest())
+PY
+}
+
 ensure_flip_bin() {
-    if [[ ! -x "$flip_bin" || "$root/tools/qualify_graphics.sh" -nt "$flip_bin" ]]; then
+    local hash_sidecar="${flip_bin}.sha256"
+    local cur_hash prev_hash
+    cur_hash="$(_compute_flip_source_sha256)"
+    prev_hash=""
+    if [[ -f "$hash_sidecar" ]]; then
+        prev_hash="$(cat "$hash_sidecar" 2>/dev/null || true)"
+    fi
+    if [[ ! -x "$flip_bin" || "$prev_hash" != "$cur_hash" ]]; then
         local tmp_flip
         tmp_flip="$(mktemp -d)"
         trap 'rm -rf "$tmp_flip"' RETURN
         build_flip_verifier "$tmp_flip/flip_check.mojo" "$flip_bin"
+        printf '%s\n' "$cur_hash" > "${hash_sidecar}.tmp.$$"
+        mv -f "${hash_sidecar}.tmp.$$" "$hash_sidecar"
     fi
 }
 
@@ -323,11 +387,8 @@ scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 git archive "$rev" src labs | tar -x -C "$scratch"
 version=$("$MOJO_BIN" --version | awk '{print $2}')
-printf 'comptime BUILD_COMMIT: String = "%s"\ncomptime BUILD_DIRTY: Bool = False\ncomptime BUILD_MOJO: String = "%s"\n' "$rev" "$version" > "$scratch/src/flint/core/build_stamp.mojo"
-(cd "$scratch" && "$MOJO_BIN" build -I src -I tests -O3 --fp-mode contract=off --Werror labs/lab_bench.mojo -o "$scratch/bench")
-if [[ ! -x "$flip_bin" ]]; then
-    build_flip_verifier "$scratch/flip_check.mojo" "$flip_bin"
-fi
+(cd "$scratch" && FLINT_BUILD_STAMP="${rev:0:10} mojo ${version}" "$MOJO_BIN" build -I src -I tests -O3 --fp-mode contract=off --Werror labs/lab_bench.mojo -o "$scratch/bench")
+ensure_flip_bin
 printf 'revision=%s\nmojo=%s\nflip_limit=%s\n' "$rev" "$version" "$flip_limit" >"$out/run.txt"
 if command -v nvidia-smi >/dev/null; then nvidia-smi --query-gpu=name,driver_version --format=csv >>"$out/run.txt"; fi
 asset_dir="${FLINT_SCENES_DIR:-$HOME/flint-models/_scenes}"

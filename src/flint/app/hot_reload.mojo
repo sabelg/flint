@@ -837,6 +837,41 @@ struct HotReloadTrustPolicy(Copyable, Movable):
         return (True, String())
 
 
+def _hr_env_is_true(key: String) -> Bool:
+    var v = String(env_now(key).strip()).lower()
+    return v == "1" or v == "true" or v == "yes" or v == "on"
+
+
+def is_packaged_or_release_runtime(dev_mode: Bool = False, packaged: Bool = False) -> Bool:
+    """Returns True for packaged/non-dev builds where fail-closed `HotReloadTrustPolicy.release_default`
+    must be enforced (#025)."""
+    if packaged or _hr_env_is_true("FLINT_PACKAGED") or _hr_env_is_true("FLINT_RELEASE_MODE"):
+        return True
+    if String(env_now("FLINT_BUILD_PROFILE").strip()).lower() == "release":
+        return True
+    return not dev_mode
+
+
+struct HotReloadTrustPolicyResource(Resource, Copyable, Movable):
+    """Engine `Resource` carrying the active runtime `HotReloadTrustPolicy` (`release_default` on
+    packaged/non-dev builds, enforced fail-closed by `HotReloadHost.load_or_reload`, #025)."""
+    comptime RESOURCE_ID: UInt64 = comp_hash64("flint.app.HotReloadTrustPolicyResource")
+    var policy: HotReloadTrustPolicy
+    var release_enforced: Bool
+
+    def __init__(
+        out self,
+        policy: HotReloadTrustPolicy = HotReloadTrustPolicy.release_default(""),
+        release_enforced: Bool = True,
+    ):
+        self.policy = policy.copy()
+        self.release_enforced = release_enforced
+
+    def __init__(out self, *, copy: Self):
+        self.policy = copy.policy.copy()
+        self.release_enforced = copy.release_enforced
+
+
 struct HotReloadHost(Movable):
     """Manages `<300 ms` dynamic `.so` gameplay plugin loading, stepping, and state-preserving hot-swap."""
     var api_v1_box: List[FlintPluginApiV1]
@@ -970,9 +1005,29 @@ struct HotReloadHost(Movable):
             self.last_error = "shared library not found or empty: " + so_path
             return False
 
+        # Resolve effective fail-closed trust policy (#025):
+        # 1. If `resources` carries a `HotReloadTrustPolicyResource` (e.g., `release_default` installed
+        #    by `add_game_plugins` on packaged/non-dev builds), never permit a weaker/disabled host policy.
+        # 2. If running under `FLINT_PACKAGED=1` / `FLINT_RELEASE_MODE=1` / `FLINT_BUILD_PROFILE=release`
+        #    without an explicit enforced policy, synthesize `HotReloadTrustPolicy.release_default(...)`.
+        var eff_policy = self.trust_policy.copy()
+        var res_pol_opt = resources.get_ptr[HotReloadTrustPolicyResource]()
+        if res_pol_opt:
+            ref res_pol = res_pol_opt.value()[unsafe_offset=0]
+            if res_pol.policy.is_enforced():
+                if not eff_policy.is_enforced():
+                    eff_policy = res_pol.policy.copy()
+                elif res_pol.release_enforced and res_pol.policy.requires_sig_check() and not eff_policy.requires_sig_check():
+                    eff_policy = res_pol.policy.copy()
+        if not eff_policy.is_enforced() and is_packaged_or_release_runtime(dev_mode=True, packaged=False):
+            eff_policy = HotReloadTrustPolicy.release_default(
+                env_now("FLINT_PLUGIN_TRUST_ROOT"),
+                env_now("FLINT_PLUGIN_ED25519_PUBKEY"),
+            )
+
         # Fail-closed trust policy check on canonical source path before staging (#025).
-        if self.trust_policy.is_enforced():
-            var path_chk = self.trust_policy.verify_source_path(so_path)
+        if eff_policy.is_enforced():
+            var path_chk = eff_policy.verify_source_path(so_path)
             if not path_chk[0]:
                 self.last_error = path_chk[1]
                 return False
@@ -1003,8 +1058,8 @@ struct HotReloadHost(Movable):
             staged = identified
 
         # Fail-closed Ed25519 signature verification over the STAGED `.so` SHA-256 prior to `dl_open` (#025).
-        if self.trust_policy.requires_sig_check():
-            var sig_chk = self.trust_policy.verify_staged_signature(so_path, staged)
+        if eff_policy.requires_sig_check():
+            var sig_chk = eff_policy.verify_staged_signature(so_path, staged)
             if not sig_chk[0]:
                 self.last_error = sig_chk[1]
                 _ = remove_file(staged)

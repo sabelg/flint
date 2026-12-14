@@ -13,7 +13,7 @@ from flint.platform.dynlib import dl_close, dl_open, dl_sym
 comptime _IS_WINDOWS: Bool = (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos())
 
 # Cached Win32 DLL proc slots (loaded once per process via `_WIN32_OS_PROCS_GLOBAL`, zero per-call dl_open/dl_close).
-comptime _W32_SLOT_COUNT: Int = 40
+comptime _W32_SLOT_COUNT: Int = 56
 comptime _W32_K32: Int = 0
 comptime _W32_SYNCH: Int = 1
 comptime _W32_GET_PID: Int = 2
@@ -53,6 +53,18 @@ comptime _W32_TLS_SET: Int = 35
 comptime _W32_CREATE_FILE_MAP_W: Int = 36
 comptime _W32_MAP_VIEW_OF_FILE: Int = 37
 comptime _W32_UNMAP_VIEW_OF_FILE: Int = 38
+comptime _W32_CREATE_PROCESS_W: Int = 39
+comptime _W32_CREATE_PIPE: Int = 40
+comptime _W32_SET_HANDLE_INFO: Int = 41
+comptime _W32_GET_EXIT_CODE_PROCESS: Int = 42
+comptime _W32_TERMINATE_PROCESS: Int = 43
+comptime _W32_PEEK_NAMED_PIPE: Int = 44
+comptime _W32_CREATE_JOB_OBJECT_W: Int = 45
+comptime _W32_SET_INFO_JOB_OBJECT: Int = 46
+comptime _W32_ASSIGN_PROCESS_TO_JOB: Int = 47
+comptime _W32_TERMINATE_JOB_OBJECT: Int = 48
+comptime _W32_RESUME_THREAD: Int = 49
+comptime _W32_GET_FINAL_PATH_W: Int = 50
 
 
 def _init_win32_os_procs() -> Int:
@@ -98,6 +110,18 @@ def _init_win32_os_procs() -> Int:
             p[unsafe_offset=_W32_CREATE_FILE_MAP_W] = dl_sym(k32, "CreateFileMappingW")
             p[unsafe_offset=_W32_MAP_VIEW_OF_FILE] = dl_sym(k32, "MapViewOfFile")
             p[unsafe_offset=_W32_UNMAP_VIEW_OF_FILE] = dl_sym(k32, "UnmapViewOfFile")
+            p[unsafe_offset=_W32_CREATE_PROCESS_W] = dl_sym(k32, "CreateProcessW")
+            p[unsafe_offset=_W32_CREATE_PIPE] = dl_sym(k32, "CreatePipe")
+            p[unsafe_offset=_W32_SET_HANDLE_INFO] = dl_sym(k32, "SetHandleInformation")
+            p[unsafe_offset=_W32_GET_EXIT_CODE_PROCESS] = dl_sym(k32, "GetExitCodeProcess")
+            p[unsafe_offset=_W32_TERMINATE_PROCESS] = dl_sym(k32, "TerminateProcess")
+            p[unsafe_offset=_W32_PEEK_NAMED_PIPE] = dl_sym(k32, "PeekNamedPipe")
+            p[unsafe_offset=_W32_CREATE_JOB_OBJECT_W] = dl_sym(k32, "CreateJobObjectW")
+            p[unsafe_offset=_W32_SET_INFO_JOB_OBJECT] = dl_sym(k32, "SetInformationJobObject")
+            p[unsafe_offset=_W32_ASSIGN_PROCESS_TO_JOB] = dl_sym(k32, "AssignProcessToJobObject")
+            p[unsafe_offset=_W32_TERMINATE_JOB_OBJECT] = dl_sym(k32, "TerminateJobObject")
+            p[unsafe_offset=_W32_RESUME_THREAD] = dl_sym(k32, "ResumeThread")
+            p[unsafe_offset=_W32_GET_FINAL_PATH_W] = dl_sym(k32, "GetFinalPathNameByHandleW")
         var synch = dl_open("API-MS-Win-Core-Synch-l1-2-0.dll")
         if synch == 0:
             synch = dl_open("kernelbase.dll")
@@ -1066,20 +1090,238 @@ def close_fd(fd: Int):
             _ = external_call["close", Int32](Int32(fd))
 
 
+comptime _WIN32_STARTF_USESTDHANDLES: UInt32 = 0x00000100
+comptime _WIN32_HANDLE_FLAG_INHERIT: UInt32 = 0x00000001
+comptime _WIN32_CREATE_SUSPENDED: UInt32 = 0x00000004
+comptime _WIN32_CREATE_NO_WINDOW: UInt32 = 0x08000000
+comptime _WIN32_INFINITE: UInt32 = 0xFFFFFFFF
+comptime _WIN32_WAIT_OBJECT_0: UInt32 = 0x00000000
+comptime _WIN32_STILL_ACTIVE: UInt32 = 259
+comptime _WIN32_JOB_EXTENDED_LIMIT_INFO: Int32 = 9
+comptime _WIN32_JOB_LIMIT_KILL_ON_CLOSE: UInt32 = 0x00002000
+comptime _WIN32_FILE_FLAG_BACKUP_SEMANTICS: UInt32 = 0x02000000
+comptime _WIN32_FILE_SHARE_ALL: UInt32 = 0x00000007
+
+
+def win32_quote_cmdline_arg(arg: String) -> String:
+    """Quotes one argument according to Win32 `CommandLineToArgvW` backslash & quote rules (#030)."""
+    var b = arg.as_bytes()
+    var n = len(b)
+    if n == 0:
+        return String('""')
+    var needs_quote = False
+    for i in range(n):
+        var c = b[i]
+        if c == 32 or c == 9 or c == 10 or c == 11 or c == 34:  # space, tab, nl, vt, '"'
+            needs_quote = True
+            break
+    if not needs_quote:
+        return arg
+    var out = List[UInt8](capacity=n + 8)
+    out.append(34)  # '"'
+    var backslashes = 0
+    for i in range(n):
+        var c = b[i]
+        if c == 92:  # '\\'
+            backslashes += 1
+        elif c == 34:  # '"'
+            for _ in range(backslashes * 2 + 1):
+                out.append(92)
+            out.append(34)
+            backslashes = 0
+        else:
+            for _ in range(backslashes):
+                out.append(92)
+            backslashes = 0
+            out.append(c)
+    for _ in range(backslashes * 2):
+        out.append(92)
+    out.append(34)
+    return String(unsafe_from_utf8=out)
+
+
+def win32_build_cmdline(args: List[String]) -> String:
+    """Builds a properly escaped Win32 `CreateProcessW` command line from `args` (#030)."""
+    var out = String()
+    for i in range(len(args)):
+        if i > 0:
+            out += " "
+        out += win32_quote_cmdline_arg(args[i])
+    return out^
+
+
+def _win32_make_inheritable_sa() -> List[UInt8]:
+    """Builds a 24-byte x64 `SECURITY_ATTRIBUTES` (`nLength=24`, `lpSecurityDescriptor=0`, `bInheritHandle=1`)."""
+    var sa = List[UInt8](length=24, fill=0)
+    sa[0] = 24
+    sa[16] = 1
+    return sa^
+
+
+def _win32_create_pipe_pair(parent_reads: Bool) -> Tuple[Bool, UInt64, UInt64]:
+    """Creates an anonymous Win32 pipe via `CreatePipe`, marking the parent end non-inheritable."""
+    comptime if _IS_WINDOWS:
+        var fn_pipe = _win32_proc(_W32_CREATE_PIPE)
+        var fn_set_info = _win32_proc(_W32_SET_HANDLE_INFO)
+        if fn_pipe == 0:
+            return (False, UInt64(0), UInt64(0))
+        var sa = _win32_make_inheritable_sa()
+        var h_read = UInt64(0)
+        var h_write = UInt64(0)
+        comptime CreatePipeFn = def(Int, Int, Int, UInt32) thin abi("C") -> Int32
+        var ok = Pointer(to=fn_pipe).unsafe_bitcast[CreatePipeFn]()[unsafe_offset=0](
+            Int(Pointer(to=h_read)), Int(Pointer(to=h_write)), Int(sa.unsafe_ptr()), UInt32(0)
+        )
+        _ = len(sa)
+        if ok == Int32(0):
+            return (False, UInt64(0), UInt64(0))
+        if fn_set_info != 0:
+            comptime SetInfoFn = def(UInt64, UInt32, UInt32) thin abi("C") -> Int32
+            var parent_h = h_read if parent_reads else h_write
+            _ = Pointer(to=fn_set_info).unsafe_bitcast[SetInfoFn]()[unsafe_offset=0](
+                parent_h, _WIN32_HANDLE_FLAG_INHERIT, UInt32(0)
+            )
+        return (True, h_read, h_write)
+    else:
+        _ = parent_reads
+        return (False, UInt64(0), UInt64(0))
+
+
+def _win32_open_inheritable_file(path: String, write_mode: Bool) -> UInt64:
+    comptime if _IS_WINDOWS:
+        var fn_create = _win32_proc(_W32_CREATE_FILE_W)
+        if fn_create == 0:
+            return UInt64(0)
+        var sa = _win32_make_inheritable_sa()
+        var wpath = _utf8_to_utf16le_z(path)
+        var access = _WIN32_GENERIC_WRITE if write_mode else _WIN32_GENERIC_READ
+        var disp = _WIN32_CREATE_ALWAYS if write_mode else _WIN32_OPEN_EXISTING
+        comptime CreateFileWFn = def(Int, UInt32, UInt32, Int, UInt32, UInt32, UInt64) thin abi("C") -> UInt64
+        var h = Pointer(to=fn_create).unsafe_bitcast[CreateFileWFn]()[unsafe_offset=0](
+            Int(wpath.unsafe_ptr()),
+            access,
+            _WIN32_FILE_SHARE_ALL,
+            Int(sa.unsafe_ptr()),
+            disp,
+            _WIN32_FILE_ATTRIBUTE_NORMAL,
+            UInt64(0),
+        )
+        _ = wpath^
+        _ = len(sa)
+        if h == _WIN32_INVALID_HANDLE_VALUE:
+            return UInt64(0)
+        return h
+    else:
+        _ = path
+        _ = write_mode
+        return UInt64(0)
+
+
+def _win32_spawn_process_w(
+    args: List[String],
+    cwd: String,
+    h_stdin: UInt64,
+    h_stdout: UInt64,
+    h_stderr: UInt64,
+    creation_flags: UInt32 = _WIN32_CREATE_NO_WINDOW,
+) -> Tuple[Bool, UInt64, UInt64, UInt32]:
+    """Spawns a Win32 subprocess via `CreateProcessW` with explicit std handle redirection.
+    Returns `(ok, hProcess, hThread, dwProcessId)`."""
+    comptime if _IS_WINDOWS:
+        var fn_cp = _win32_proc(_W32_CREATE_PROCESS_W)
+        if fn_cp == 0 or len(args) == 0:
+            return (False, UInt64(0), UInt64(0), UInt32(0))
+        var cmdline = win32_build_cmdline(args)
+        var wcmd = _utf8_to_utf16le_z(cmdline)
+        var wcwd = _utf8_to_utf16le_z(cwd) if cwd.byte_length() > 0 else List[UInt16]()
+        var cwd_ptr = Int(wcwd.unsafe_ptr()) if len(wcwd) > 0 else 0
+        # x64 STARTUPINFOW is 104 bytes: cb@0 (u32=104), dwFlags@60 (u32), hStdInput@80, hStdOutput@88, hStdError@96
+        var si = List[UInt8](length=104, fill=0)
+        si[0] = 104
+        var use_handles = (h_stdin != 0) or (h_stdout != 0) or (h_stderr != 0)
+        if use_handles:
+            Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(si.unsafe_ptr()) + 60)[unsafe_offset=0] = _WIN32_STARTF_USESTDHANDLES
+            Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(si.unsafe_ptr()) + 80)[unsafe_offset=0] = h_stdin
+            Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(si.unsafe_ptr()) + 88)[unsafe_offset=0] = h_stdout
+            Pointer[UInt64, MutAnyOrigin](unsafe_from_address=Int(si.unsafe_ptr()) + 96)[unsafe_offset=0] = h_stderr
+        # x64 PROCESS_INFORMATION is 24 bytes: hProcess@0 (u64), hThread@8 (u64), dwProcessId@16 (u32), dwThreadId@20 (u32)
+        var pi = List[UInt8](length=24, fill=0)
+        comptime CreateProcWFn = def(Int, Int, Int, Int, Int32, UInt32, Int, Int, Int, Int) thin abi("C") -> Int32
+        var ok = Pointer(to=fn_cp).unsafe_bitcast[CreateProcWFn]()[unsafe_offset=0](
+            0,
+            Int(wcmd.unsafe_ptr()),
+            0,
+            0,
+            Int32(1) if use_handles else Int32(0),
+            creation_flags,
+            0,
+            cwd_ptr,
+            Int(si.unsafe_ptr()),
+            Int(pi.unsafe_ptr()),
+        )
+        _ = wcmd^
+        _ = wcwd^
+        _ = len(si)
+        if ok == Int32(0):
+            _ = len(pi)
+            return (False, UInt64(0), UInt64(0), UInt32(0))
+        var h_proc = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()))[unsafe_offset=0]
+        var h_thr = Pointer[UInt64, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 8)[unsafe_offset=0]
+        var pid = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=Int(pi.unsafe_ptr()) + 16)[unsafe_offset=0]
+        _ = len(pi)
+        return (True, h_proc, h_thr, pid)
+    else:
+        _ = args
+        _ = cwd
+        _ = h_stdin
+        _ = h_stdout
+        _ = h_stderr
+        _ = creation_flags
+        return (False, UInt64(0), UInt64(0), UInt32(0))
+
+
 def run_process_redirected(
     args: List[String],
     cwd: String = "",
     log_path: String = "",
 ) -> Int32:
-    """Forks and executes `args[0]` via `execv(3)`, optionally changing to `cwd`,
-    redirecting stdin to `/dev/null` and stdout/stderr to `log_path` (fallback `/dev/null`),
-    and waiting synchronously. Returns exit code (0..255), 128+sig on signal, or -1 on error."""
+    """Executes `args[0]` via Win32 `CreateProcessW` on Windows or POSIX `fork`/`execv` on Linux/macOS,
+    optionally changing to `cwd`, redirecting stdin to `NUL`/`/dev/null` and stdout/stderr to `log_path`,
+    and waiting synchronously. Returns exit code (0..255), 128+sig on POSIX signal, or -1 on error (#030)."""
     if len(args) == 0 or args[0].byte_length() == 0:
         return Int32(-1)
-    comptime if not CompilationTarget.is_linux():
-        _ = cwd
-        _ = log_path
-        return Int32(-1)
+    comptime if _IS_WINDOWS:
+        var h_in = _win32_open_inheritable_file("NUL", write_mode=False)
+        var h_out = (
+            _win32_open_inheritable_file(log_path, write_mode=True)
+            if log_path.byte_length() > 0
+            else UInt64(0)
+        )
+        if h_out == UInt64(0):
+            h_out = _win32_open_inheritable_file("NUL", write_mode=True)
+        var sp = _win32_spawn_process_w(args, cwd, h_in, h_out, h_out)
+        _ = os_win32_close_handle(h_in)
+        _ = os_win32_close_handle(h_out)
+        if not sp[0]:
+            return Int32(-1)
+        var h_proc = sp[1]
+        var h_thr = sp[2]
+        _ = os_win32_close_handle(h_thr)
+        var fn_wait = _win32_proc(_W32_WAIT_SINGLE)
+        var fn_exit = _win32_proc(_W32_GET_EXIT_CODE_PROCESS)
+        var rc = Int32(-1)
+        if fn_wait != 0:
+            comptime WaitSingleFn = def(UInt64, UInt32) thin abi("C") -> UInt32
+            _ = Pointer(to=fn_wait).unsafe_bitcast[WaitSingleFn]()[unsafe_offset=0](h_proc, _WIN32_INFINITE)
+        if fn_exit != 0:
+            var code = UInt32(0)
+            comptime GetExitFn = def(UInt64, Int) thin abi("C") -> Int32
+            if Pointer(to=fn_exit).unsafe_bitcast[GetExitFn]()[unsafe_offset=0](
+                h_proc, Int(Pointer(to=code))
+            ) != Int32(0):
+                rc = Int32(code & UInt32(0xFF))
+        _ = os_win32_close_handle(h_proc)
+        return rc
     else:
         var arg_buf = List[UInt8]()
         var offsets = List[Int](capacity=len(args))
@@ -1140,7 +1382,8 @@ def run_process_redirected(
                 _ = external_call["dup2", Int32](out_fd, Int32(2))
                 if out_fd > Int32(2):
                     _ = external_call["close", Int32](out_fd)
-            _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
+            comptime if CompilationTarget.is_linux():
+                _ = external_call["close_range", Int32](UInt32(3), UInt32(0xFFFFFFFF), UInt32(0))
             _ = external_call["execv", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
             external_call["_exit", NoneType](Int32(127))
 
@@ -1181,6 +1424,464 @@ def run_process_redirected(
         if sig == Int32(0):
             return (st >> Int32(8)) & Int32(0xFF)
         return Int32(128) + sig
+
+
+struct OsPipeProcess(Movable):
+    """Cross-platform piped subprocess (Win32 `CreatePipe`+`CreateProcessW` / POSIX `pipe`+`fork`+`execvp`, #030)."""
+    var running: Bool
+    var pid: Int32
+    var exit_code: Int32
+    var stdin_fd: Int32
+    var stdout_fd: Int32
+    var win_proc_handle: UInt64
+    var win_stdin_handle: UInt64
+    var win_stdout_handle: UInt64
+
+    def __init__(out self):
+        self.running = False
+        self.pid = Int32(-1)
+        self.exit_code = Int32(-1)
+        self.stdin_fd = Int32(-1)
+        self.stdout_fd = Int32(-1)
+        self.win_proc_handle = UInt64(0)
+        self.win_stdin_handle = UInt64(0)
+        self.win_stdout_handle = UInt64(0)
+
+    def __deinit__(deinit self):
+        self.close()
+
+    def spawn(mut self, args: List[String], cwd: String = "") -> Bool:
+        self.close()
+        if len(args) == 0 or args[0].byte_length() == 0:
+            return False
+        comptime if _IS_WINDOWS:
+            var p_in = _win32_create_pipe_pair(parent_reads=False)
+            if not p_in[0]:
+                return False
+            var p_out = _win32_create_pipe_pair(parent_reads=True)
+            if not p_out[0]:
+                _ = os_win32_close_handle(p_in[1])
+                _ = os_win32_close_handle(p_in[2])
+                return False
+            var sp = _win32_spawn_process_w(args, cwd, p_in[1], p_out[2], p_out[2])
+            _ = os_win32_close_handle(p_in[1])
+            _ = os_win32_close_handle(p_out[2])
+            if not sp[0]:
+                _ = os_win32_close_handle(p_in[2])
+                _ = os_win32_close_handle(p_out[1])
+                return False
+            _ = os_win32_close_handle(sp[2])
+            self.win_proc_handle = sp[1]
+            self.win_stdin_handle = p_in[2]
+            self.win_stdout_handle = p_out[1]
+            self.pid = Int32(sp[3])
+            self.running = True
+            self.exit_code = Int32(-1)
+            return True
+        else:
+            var in_fds = List[Int32](length=2, fill=Int32(-1))
+            var out_fds = List[Int32](length=2, fill=Int32(-1))
+            if external_call["pipe", Int32](in_fds.unsafe_ptr()) != Int32(0):
+                return False
+            if external_call["pipe", Int32](out_fds.unsafe_ptr()) != Int32(0):
+                _ = external_call["close", Int32](in_fds[0])
+                _ = external_call["close", Int32](in_fds[1])
+                return False
+            var arg_buf = List[UInt8]()
+            var offsets = List[Int](capacity=len(args))
+            for i in range(len(args)):
+                offsets.append(len(arg_buf))
+                for b in args[i].as_bytes():
+                    arg_buf.append(b)
+                arg_buf.append(0)
+            var base_addr = Int(arg_buf.unsafe_ptr())
+            var ptrs = List[Int](capacity=len(args) + 1)
+            for i in range(len(args)):
+                ptrs.append(base_addr + offsets[i])
+            ptrs.append(0)
+            var cwd_buf = List[UInt8]()
+            if cwd.byte_length() > 0:
+                for b in cwd.as_bytes():
+                    cwd_buf.append(b)
+                cwd_buf.append(0)
+            var pid = external_call["fork", Int32]()
+            if pid == Int32(0):
+                if len(cwd_buf) > 0:
+                    if external_call["chdir", Int32](cwd_buf.unsafe_ptr()) != Int32(0):
+                        external_call["_exit", NoneType](Int32(126))
+                _ = external_call["dup2", Int32](in_fds[0], Int32(0))
+                _ = external_call["dup2", Int32](out_fds[1], Int32(1))
+                _ = external_call["dup2", Int32](out_fds[1], Int32(2))
+                _ = external_call["close", Int32](in_fds[0])
+                _ = external_call["close", Int32](in_fds[1])
+                _ = external_call["close", Int32](out_fds[0])
+                _ = external_call["close", Int32](out_fds[1])
+                _ = external_call["execvp", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
+                external_call["_exit", NoneType](Int32(127))
+            _ = len(arg_buf)
+            _ = len(offsets)
+            _ = len(ptrs)
+            _ = len(cwd_buf)
+            _ = external_call["close", Int32](in_fds[0])
+            _ = external_call["close", Int32](out_fds[1])
+            if pid < Int32(0):
+                _ = external_call["close", Int32](in_fds[1])
+                _ = external_call["close", Int32](out_fds[0])
+                return False
+            # Set stdout read end non-blocking for polling
+            comptime _F_GETFL: Int32 = 3
+            comptime _F_SETFL: Int32 = 4
+            comptime _O_NONBLOCK: Int32 = 0x0004 if CompilationTarget.is_macos() else 0x0800
+            var fl = external_call["fcntl", Int32](out_fds[0], _F_GETFL, Int32(0))
+            if fl >= Int32(0):
+                _ = external_call["fcntl", Int32](out_fds[0], _F_SETFL, fl | _O_NONBLOCK)
+            self.pid = pid
+            self.stdin_fd = in_fds[1]
+            self.stdout_fd = out_fds[0]
+            self.running = True
+            self.exit_code = Int32(-1)
+            return True
+
+    def write_stdin(mut self, data: Span[UInt8, _]) -> Int:
+        if len(data) == 0:
+            return 0
+        comptime if _IS_WINDOWS:
+            if self.win_stdin_handle == UInt64(0):
+                return -1
+            var fn_wf = _win32_proc(_W32_WRITE_FILE)
+            if fn_wf == 0:
+                return -1
+            var written = UInt32(0)
+            comptime WriteFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+            if Pointer(to=fn_wf).unsafe_bitcast[WriteFileFn]()[unsafe_offset=0](
+                self.win_stdin_handle, Int(data.unsafe_ptr()), UInt32(len(data)), Int(Pointer(to=written)), 0
+            ) == Int32(0):
+                return -1
+            return Int(written)
+        else:
+            if self.stdin_fd < Int32(0):
+                return -1
+            return Int(external_call["write", Int](self.stdin_fd, data.unsafe_ptr(), Int(len(data))))
+
+    def close_stdin(mut self):
+        comptime if _IS_WINDOWS:
+            if self.win_stdin_handle != UInt64(0):
+                _ = os_win32_close_handle(self.win_stdin_handle)
+                self.win_stdin_handle = UInt64(0)
+        else:
+            if self.stdin_fd >= Int32(0):
+                _ = external_call["close", Int32](self.stdin_fd)
+                self.stdin_fd = Int32(-1)
+
+    def read_stdout_nonblocking(mut self, max_bytes: Int = 4096) -> List[UInt8]:
+        var cap = max(1, min(max_bytes, 65536))
+        comptime if _IS_WINDOWS:
+            if self.win_stdout_handle == UInt64(0):
+                return List[UInt8]()
+            var fn_peek = _win32_proc(_W32_PEEK_NAMED_PIPE)
+            var fn_rf = _win32_proc(_W32_READ_FILE)
+            if fn_peek == 0 or fn_rf == 0:
+                return List[UInt8]()
+            var avail = UInt32(0)
+            comptime PeekFn = def(UInt64, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
+            if Pointer(to=fn_peek).unsafe_bitcast[PeekFn]()[unsafe_offset=0](
+                self.win_stdout_handle, 0, UInt32(0), 0, Int(Pointer(to=avail)), 0
+            ) == Int32(0) or avail == UInt32(0):
+                return List[UInt8]()
+            var want = min(cap, Int(avail))
+            var buf = List[UInt8](length=want, fill=0)
+            var got = UInt32(0)
+            comptime ReadFileFn = def(UInt64, Int, UInt32, Int, Int) thin abi("C") -> Int32
+            if Pointer(to=fn_rf).unsafe_bitcast[ReadFileFn]()[unsafe_offset=0](
+                self.win_stdout_handle, Int(buf.unsafe_ptr()), UInt32(want), Int(Pointer(to=got)), 0
+            ) == Int32(0):
+                return List[UInt8]()
+            buf.resize(Int(got), 0)
+            return buf^
+        else:
+            if self.stdout_fd < Int32(0):
+                return List[UInt8]()
+            var buf = List[UInt8](length=cap, fill=0)
+            var n = Int(external_call["read", Int](self.stdout_fd, buf.unsafe_ptr(), Int(cap)))
+            if n <= 0:
+                return List[UInt8]()
+            buf.resize(n, 0)
+            return buf^
+
+    def poll_exit(mut self) -> Tuple[Bool, Int32]:
+        if not self.running:
+            return (True, self.exit_code)
+        comptime if _IS_WINDOWS:
+            if self.win_proc_handle == UInt64(0):
+                self.running = False
+                return (True, self.exit_code)
+            var fn_wait = _win32_proc(_W32_WAIT_SINGLE)
+            var fn_exit = _win32_proc(_W32_GET_EXIT_CODE_PROCESS)
+            if fn_wait == 0:
+                return (False, Int32(-1))
+            comptime WaitSingleFn = def(UInt64, UInt32) thin abi("C") -> UInt32
+            var w = Pointer(to=fn_wait).unsafe_bitcast[WaitSingleFn]()[unsafe_offset=0](
+                self.win_proc_handle, UInt32(0)
+            )
+            if w != _WIN32_WAIT_OBJECT_0:
+                return (False, Int32(-1))
+            var code = UInt32(0)
+            if fn_exit != 0:
+                comptime GetExitFn = def(UInt64, Int) thin abi("C") -> Int32
+                _ = Pointer(to=fn_exit).unsafe_bitcast[GetExitFn]()[unsafe_offset=0](
+                    self.win_proc_handle, Int(Pointer(to=code))
+                )
+            self.exit_code = Int32(code & UInt32(0xFF))
+            self.running = False
+            return (True, self.exit_code)
+        else:
+            if self.pid <= Int32(0):
+                self.running = False
+                return (True, self.exit_code)
+            var status = Int32(0)
+            var w = external_call["waitpid", Int32](self.pid, Pointer(to=status), Int32(1))  # WNOHANG=1
+            if w == Int32(0):
+                return (False, Int32(-1))
+            if w == self.pid:
+                var sig = status & Int32(0x7F)
+                self.exit_code = ((status >> Int32(8)) & Int32(0xFF)) if sig == Int32(0) else (Int32(128) + sig)
+                self.running = False
+                return (True, self.exit_code)
+            self.running = False
+            return (True, self.exit_code)
+
+    def kill(mut self):
+        comptime if _IS_WINDOWS:
+            if self.running and self.win_proc_handle != UInt64(0):
+                var fn_term = _win32_proc(_W32_TERMINATE_PROCESS)
+                if fn_term != 0:
+                    comptime TermFn = def(UInt64, UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_term).unsafe_bitcast[TermFn]()[unsafe_offset=0](self.win_proc_handle, UInt32(137))
+                self.running = False
+                self.exit_code = Int32(137)
+        else:
+            if self.running and self.pid > Int32(0):
+                _ = external_call["kill", Int32](self.pid, Int32(9))
+                var status = Int32(0)
+                _ = external_call["waitpid", Int32](self.pid, Pointer(to=status), Int32(0))
+                self.running = False
+                self.exit_code = Int32(137)
+
+    def close(mut self):
+        self.kill()
+        self.close_stdin()
+        comptime if _IS_WINDOWS:
+            if self.win_stdout_handle != UInt64(0):
+                _ = os_win32_close_handle(self.win_stdout_handle)
+                self.win_stdout_handle = UInt64(0)
+            if self.win_proc_handle != UInt64(0):
+                _ = os_win32_close_handle(self.win_proc_handle)
+                self.win_proc_handle = UInt64(0)
+        else:
+            if self.stdout_fd >= Int32(0):
+                _ = external_call["close", Int32](self.stdout_fd)
+                self.stdout_fd = Int32(-1)
+        self.pid = Int32(-1)
+        self.running = False
+
+
+struct OsBackgroundJob(Movable):
+    """Cross-platform cancellable background job (Win32 Job Objects with `KILL_ON_JOB_CLOSE` /
+    POSIX process group `setpgid` + `kill(-pgid)`, #030)."""
+    var running: Bool
+    var pid: Int32
+    var exit_code: Int32
+    var win_proc_handle: UInt64
+    var win_job_handle: UInt64
+
+    def __init__(out self):
+        self.running = False
+        self.pid = Int32(-1)
+        self.exit_code = Int32(-1)
+        self.win_proc_handle = UInt64(0)
+        self.win_job_handle = UInt64(0)
+
+    def __deinit__(deinit self):
+        self.cancel()
+
+    def start(mut self, args: List[String], cwd: String = "", log_path: String = "") -> Bool:
+        self.cancel()
+        if len(args) == 0 or args[0].byte_length() == 0:
+            return False
+        comptime if _IS_WINDOWS:
+            var fn_job = _win32_proc(_W32_CREATE_JOB_OBJECT_W)
+            var fn_set_job = _win32_proc(_W32_SET_INFO_JOB_OBJECT)
+            var fn_assign = _win32_proc(_W32_ASSIGN_PROCESS_TO_JOB)
+            var fn_resume = _win32_proc(_W32_RESUME_THREAD)
+            var h_job = UInt64(0)
+            if fn_job != 0:
+                comptime CreateJobFn = def(Int, Int) thin abi("C") -> UInt64
+                h_job = Pointer(to=fn_job).unsafe_bitcast[CreateJobFn]()[unsafe_offset=0](0, 0)
+                if h_job != UInt64(0) and fn_set_job != 0:
+                    # x64 JOBOBJECT_EXTENDED_LIMIT_INFORMATION is 144 bytes; BasicLimitInformation.LimitFlags @ offset 16
+                    var info = List[UInt8](length=144, fill=0)
+                    Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(info.unsafe_ptr()) + 16)[unsafe_offset=0] = _WIN32_JOB_LIMIT_KILL_ON_CLOSE
+                    comptime SetJobFn = def(UInt64, Int32, Int, UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_set_job).unsafe_bitcast[SetJobFn]()[unsafe_offset=0](
+                        h_job, _WIN32_JOB_EXTENDED_LIMIT_INFO, Int(info.unsafe_ptr()), UInt32(144)
+                    )
+                    _ = len(info)
+            var h_in = _win32_open_inheritable_file("NUL", write_mode=False)
+            var h_out = (
+                _win32_open_inheritable_file(log_path, write_mode=True)
+                if log_path.byte_length() > 0
+                else UInt64(0)
+            )
+            if h_out == UInt64(0):
+                h_out = _win32_open_inheritable_file("NUL", write_mode=True)
+            var flags = _WIN32_CREATE_NO_WINDOW | (_WIN32_CREATE_SUSPENDED if h_job != UInt64(0) else UInt32(0))
+            var sp = _win32_spawn_process_w(args, cwd, h_in, h_out, h_out, flags)
+            _ = os_win32_close_handle(h_in)
+            _ = os_win32_close_handle(h_out)
+            if not sp[0]:
+                if h_job != UInt64(0):
+                    _ = os_win32_close_handle(h_job)
+                return False
+            if h_job != UInt64(0):
+                if fn_assign != 0:
+                    comptime AssignFn = def(UInt64, UInt64) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_assign).unsafe_bitcast[AssignFn]()[unsafe_offset=0](h_job, sp[1])
+                if fn_resume != 0:
+                    comptime ResumeFn = def(UInt64) thin abi("C") -> UInt32
+                    _ = Pointer(to=fn_resume).unsafe_bitcast[ResumeFn]()[unsafe_offset=0](sp[2])
+            _ = os_win32_close_handle(sp[2])
+            self.win_proc_handle = sp[1]
+            self.win_job_handle = h_job
+            self.pid = Int32(sp[3])
+            self.running = True
+            self.exit_code = Int32(-1)
+            return True
+        else:
+            var arg_buf = List[UInt8]()
+            var offsets = List[Int](capacity=len(args))
+            for i in range(len(args)):
+                offsets.append(len(arg_buf))
+                for b in args[i].as_bytes():
+                    arg_buf.append(b)
+                arg_buf.append(0)
+            var base_addr = Int(arg_buf.unsafe_ptr())
+            var ptrs = List[Int](capacity=len(args) + 1)
+            for i in range(len(args)):
+                ptrs.append(base_addr + offsets[i])
+            ptrs.append(0)
+            var cwd_buf = List[UInt8]()
+            if cwd.byte_length() > 0:
+                for b in cwd.as_bytes():
+                    cwd_buf.append(b)
+                cwd_buf.append(0)
+            var log_buf = List[UInt8]()
+            if log_path.byte_length() > 0:
+                for b in log_path.as_bytes():
+                    log_buf.append(b)
+                log_buf.append(0)
+            var devnull = String("/dev/null")
+            var pid = external_call["fork", Int32]()
+            if pid == Int32(0):
+                _ = external_call["setpgid", Int32](Int32(0), Int32(0))
+                if len(cwd_buf) > 0:
+                    if external_call["chdir", Int32](cwd_buf.unsafe_ptr()) != Int32(0):
+                        external_call["_exit", NoneType](Int32(126))
+                var in_fd = external_call["openat", Int32](Int32(-100), devnull.as_c_string_span(), Int32(0), Int32(0))
+                if in_fd >= Int32(0):
+                    _ = external_call["dup2", Int32](in_fd, Int32(0))
+                    if in_fd > Int32(2):
+                        _ = external_call["close", Int32](in_fd)
+                var out_fd = Int32(-1)
+                if len(log_buf) > 0:
+                    out_fd = external_call["openat", Int32](
+                        Int32(-100), log_buf.unsafe_ptr(), Int32(1 | 64 | 512), Int32(420)
+                    )
+                if out_fd < Int32(0):
+                    out_fd = external_call["openat", Int32](Int32(-100), devnull.as_c_string_span(), Int32(1), Int32(0))
+                if out_fd >= Int32(0):
+                    _ = external_call["dup2", Int32](out_fd, Int32(1))
+                    _ = external_call["dup2", Int32](out_fd, Int32(2))
+                    if out_fd > Int32(2):
+                        _ = external_call["close", Int32](out_fd)
+                _ = external_call["execvp", Int32](arg_buf.unsafe_ptr(), ptrs.unsafe_ptr())
+                external_call["_exit", NoneType](Int32(127))
+            _ = len(arg_buf)
+            _ = len(offsets)
+            _ = len(ptrs)
+            _ = len(cwd_buf)
+            _ = len(log_buf)
+            if pid < Int32(0):
+                return False
+            self.pid = pid
+            self.running = True
+            self.exit_code = Int32(-1)
+            return True
+
+    def poll_exit(mut self) -> Tuple[Bool, Int32]:
+        if not self.running:
+            return (True, self.exit_code)
+        comptime if _IS_WINDOWS:
+            if self.win_proc_handle == UInt64(0):
+                self.running = False
+                return (True, self.exit_code)
+            var fn_wait = _win32_proc(_W32_WAIT_SINGLE)
+            var fn_exit = _win32_proc(_W32_GET_EXIT_CODE_PROCESS)
+            if fn_wait == 0:
+                return (False, Int32(-1))
+            comptime WaitSingleFn = def(UInt64, UInt32) thin abi("C") -> UInt32
+            if Pointer(to=fn_wait).unsafe_bitcast[WaitSingleFn]()[unsafe_offset=0](
+                self.win_proc_handle, UInt32(0)
+            ) != _WIN32_WAIT_OBJECT_0:
+                return (False, Int32(-1))
+            var code = UInt32(0)
+            if fn_exit != 0:
+                comptime GetExitFn = def(UInt64, Int) thin abi("C") -> Int32
+                _ = Pointer(to=fn_exit).unsafe_bitcast[GetExitFn]()[unsafe_offset=0](
+                    self.win_proc_handle, Int(Pointer(to=code))
+                )
+            self.exit_code = Int32(code & UInt32(0xFF))
+            self.running = False
+            return (True, self.exit_code)
+        else:
+            if self.pid <= Int32(0):
+                self.running = False
+                return (True, self.exit_code)
+            var status = Int32(0)
+            var w = external_call["waitpid", Int32](self.pid, Pointer(to=status), Int32(1))
+            if w == Int32(0):
+                return (False, Int32(-1))
+            if w == self.pid:
+                var sig = status & Int32(0x7F)
+                self.exit_code = ((status >> Int32(8)) & Int32(0xFF)) if sig == Int32(0) else (Int32(128) + sig)
+                self.running = False
+                return (True, self.exit_code)
+            self.running = False
+            return (True, self.exit_code)
+
+    def cancel(mut self):
+        comptime if _IS_WINDOWS:
+            if self.win_job_handle != UInt64(0):
+                var fn_tjob = _win32_proc(_W32_TERMINATE_JOB_OBJECT)
+                if self.running and fn_tjob != 0:
+                    comptime TermJobFn = def(UInt64, UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_tjob).unsafe_bitcast[TermJobFn]()[unsafe_offset=0](self.win_job_handle, UInt32(137))
+                _ = os_win32_close_handle(self.win_job_handle)
+                self.win_job_handle = UInt64(0)
+            elif self.running and self.win_proc_handle != UInt64(0):
+                var fn_term = _win32_proc(_W32_TERMINATE_PROCESS)
+                if fn_term != 0:
+                    comptime TermFn = def(UInt64, UInt32) thin abi("C") -> Int32
+                    _ = Pointer(to=fn_term).unsafe_bitcast[TermFn]()[unsafe_offset=0](self.win_proc_handle, UInt32(137))
+            if self.win_proc_handle != UInt64(0):
+                _ = os_win32_close_handle(self.win_proc_handle)
+                self.win_proc_handle = UInt64(0)
+        else:
+            if self.running and self.pid > Int32(0):
+                _ = external_call["kill", Int32](-self.pid, Int32(9))
+                var status = Int32(0)
+                _ = external_call["waitpid", Int32](self.pid, Pointer(to=status), Int32(0))
+        self.running = False
+        self.pid = Int32(-1)
 
 
 def _fstat_regular_size(fd: Int) -> Int:
@@ -1345,16 +2046,53 @@ def is_directory(path: String, follow_symlinks: Bool = False) -> Bool:
         return (mode & S_IFMT) == S_IFDIR
 
 
+def _win32_strip_extended_prefix(path: String) -> String:
+    """Strips `\\\\?\\UNC\\` (converting to `\\\\`) or `\\\\?\\` extended path prefixes."""
+    if path.startswith("\\\\?\\UNC\\"):
+        return "\\\\" + String(path[byte=8:])
+    if path.startswith("\\\\?\\"):
+        return String(path[byte=4:])
+    return path
+
+
 def real_path(path: String) -> Tuple[Bool, String]:
-    """Resolves `path` via `realpath(3)` (or Win32 `GetFullPathNameW` + `GetFileAttributesW`; requires `path` to exist). Returns `(ok, resolved)`."""
+    """Resolves `path` via `realpath(3)` (or Win32 `GetFinalPathNameByHandleW` / `GetFullPathNameW`
+    resolving symlinks and NTFS junctions; requires `path` to exist). Returns `(ok, resolved)`."""
     if path.byte_length() == 0:
         return (False, String())
     comptime if _IS_WINDOWS:
+        var fn_create = _win32_proc(_W32_CREATE_FILE_W)
+        var fn_final = _win32_proc(_W32_GET_FINAL_PATH_W)
+        var wpath = _utf8_to_utf16le_z(path)
+        if fn_create != 0 and fn_final != 0:
+            comptime CreateFileWFn = def(Int, UInt32, UInt32, Int, UInt32, UInt32, UInt64) thin abi("C") -> UInt64
+            var h = Pointer(to=fn_create).unsafe_bitcast[CreateFileWFn]()[unsafe_offset=0](
+                Int(wpath.unsafe_ptr()),
+                UInt32(0),  # metadata-only access works for both files and directories
+                _WIN32_FILE_SHARE_ALL,
+                0,
+                _WIN32_OPEN_EXISTING,
+                _WIN32_FILE_FLAG_BACKUP_SEMANTICS,
+                UInt64(0),
+            )
+            if h != UInt64(0) and h != _WIN32_INVALID_HANDLE_VALUE:
+                var fbuf = List[UInt16](length=4096, fill=UInt16(0))
+                comptime GetFinalWFn = def(UInt64, Int, UInt32, UInt32) thin abi("C") -> UInt32
+                var fn_chars = Pointer(to=fn_final).unsafe_bitcast[GetFinalWFn]()[unsafe_offset=0](
+                    h, Int(fbuf.unsafe_ptr()), UInt32(4096), UInt32(0)
+                )
+                _ = os_win32_close_handle(h)
+                if fn_chars > UInt32(0) and fn_chars < UInt32(4096):
+                    var resolved = _win32_strip_extended_prefix(_utf16le_to_utf8(fbuf, 0, Int(fn_chars)))
+                    _ = wpath^
+                    _ = fbuf^
+                    return (True, resolved^)
+                _ = fbuf^
         var fn_attr = _win32_proc(_W32_GET_FILE_ATTR_W)
         var fn_full = _win32_proc(_W32_GET_FULL_PATH_W)
         if fn_attr == 0 or fn_full == 0:
+            _ = wpath^
             return (False, String())
-        var wpath = _utf8_to_utf16le_z(path)
         comptime GetAttrWFn = def(Int) thin abi("C") -> UInt32
         var attrs = Pointer(to=fn_attr).unsafe_bitcast[GetAttrWFn]()[unsafe_offset=0](Int(wpath.unsafe_ptr()))
         if attrs == UInt32(0xFFFFFFFF):
@@ -1368,7 +2106,7 @@ def real_path(path: String) -> Tuple[Bool, String]:
         _ = wpath^
         if n_chars == UInt32(0) or n_chars >= UInt32(4096):
             return (False, String())
-        var resolved_str = _utf16le_to_utf8(wbuf, 0, Int(n_chars))
+        var resolved_str = _win32_strip_extended_prefix(_utf16le_to_utf8(wbuf, 0, Int(n_chars)))
         _ = wbuf^
         return (True, resolved_str^)
     else:
@@ -1386,6 +2124,182 @@ def real_path(path: String) -> Tuple[Bool, String]:
             out.append(b)
         _ = len(resolved)
         return (True, String(unsafe_from_utf8=out))
+
+
+def win32_is_reserved_device_name(segment: String) -> Bool:
+    """Returns True if `segment` matches a reserved Win32 DOS device name (`CON`, `PRN`, `AUX`,
+    `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`, with or without extension/trailing spaces/dots) (#030)."""
+    var s = String(segment.strip())
+    var b = s.as_bytes()
+    var end = len(b)
+    while end > 0 and (b[end - 1] == 46 or b[end - 1] == 32):  # '.' or ' '
+        end -= 1
+    if end == 0:
+        return False
+    # Strip extension (e.g. "NUL.txt" is still reserved on Win32!)
+    var dot = -1
+    for i in range(end):
+        if b[i] == 46:
+            dot = i
+            break
+    var stem_end = dot if dot >= 0 else end
+    var stem_bytes = List[UInt8](capacity=stem_end)
+    for i in range(stem_end):
+        var c = b[i]
+        if c >= 97 and c <= 122:
+            c -= 32
+        stem_bytes.append(c)
+    var stem = String(unsafe_from_utf8=stem_bytes)
+    if stem == "CON" or stem == "PRN" or stem == "AUX" or stem == "NUL":
+        return True
+    if stem.byte_length() == 4:
+        var sb = stem.as_bytes()
+        var d = sb[3]
+        if d >= 49 and d <= 57:  # '1'..'9'
+            if stem.startswith("COM") or stem.startswith("LPT"):
+                return True
+    return False
+
+
+def win32_normalize_canonical_path(path: String) -> Tuple[Bool, String]:
+    """Canonicalizes a Win32 path (stripping `\\\\?\\`, normalizing `/` -> `\\`, collapsing `.` and
+    `..`, rejecting NUL bytes, NTFS Alternate Data Streams `:stream`, and reserved Win32 device names).
+    Returns `(ok, canonical_path)` (#030)."""
+    var raw = _win32_strip_extended_prefix(path)
+    var rb = raw.as_bytes()
+    if len(rb) == 0:
+        return (False, String())
+    for i in range(len(rb)):
+        if rb[i] == 0:
+            return (False, String())
+
+    # Reject UNC / device namespace paths (\\server\share or \\.\...)
+    if (
+        len(rb) >= 2
+        and (rb[0] == 92 or rb[0] == 47)
+        and (rb[1] == 92 or rb[1] == 47)
+    ):
+        return (False, String())
+
+    var prefix = String()
+    var start = 0
+    if len(rb) >= 2 and rb[1] == 58:  # drive letter e.g. C:
+        var drv = rb[0]
+        if drv >= 97 and drv <= 122:
+            drv -= 32
+        if drv < 65 or drv > 90:
+            return (False, String())
+        var db = List[UInt8](capacity=3)
+        db.append(drv)
+        db.append(58)  # ':'
+        db.append(92)  # '\'
+        prefix = String(unsafe_from_utf8=db)
+        start = 2
+        while start < len(rb) and (rb[start] == 92 or rb[start] == 47):
+            start += 1
+    elif rb[0] == 92 or rb[0] == 47:
+        prefix = "\\"
+        while start < len(rb) and (rb[start] == 92 or rb[start] == 47):
+            start += 1
+
+    var parts = List[String]()
+    var cur = List[UInt8]()
+    for i in range(start, len(rb) + 1):
+        var is_sep = (i == len(rb)) or rb[i] == 92 or rb[i] == 47
+        if not is_sep:
+            if rb[i] == 58:  # ':' outside drive prefix -> NTFS ADS or invalid drive
+                return (False, String())
+            cur.append(rb[i])
+            continue
+        if len(cur) > 0:
+            var seg = String(unsafe_from_utf8=cur)
+            cur.clear()
+            if seg == ".":
+                continue
+            if seg == "..":
+                if len(parts) == 0:
+                    return (False, String())
+                _ = parts.pop()
+                continue
+            if win32_is_reserved_device_name(seg):
+                return (False, String())
+            parts.append(seg^)
+
+    var out = prefix
+    for i in range(len(parts)):
+        if i > 0:
+            out += "\\"
+        out += parts[i]
+    return (True, out^)
+
+
+def win32_resolve_confined_path(root: String, candidate: String) -> Tuple[Bool, String]:
+    """Fail-closed Win32 confined-path canonicalization (`safe_fs` parity, #030).
+
+    Resolves `candidate` (relative to `root` or absolute) into a canonical Win32 path and verifies
+    case-insensitively that it stays strictly at or beneath `root`, rejecting `..` escapes,
+    NTFS Alternate Data Streams, reserved DOS device names, UNC paths, and drive switches.
+    """
+    var rn = win32_normalize_canonical_path(root)
+    if not rn[0] or rn[1].byte_length() == 0:
+        return (False, String())
+    var canon_root = rn[1]
+    var cb = candidate.as_bytes()
+    if len(cb) == 0:
+        return (True, canon_root^)
+    for i in range(len(cb)):
+        if cb[i] == 0:
+            return (False, String())
+    var is_abs = (
+        (len(cb) >= 2 and cb[1] == 58)
+        or (cb[0] == 92 or cb[0] == 47)
+    )
+    var joined = candidate if is_abs else (
+        (canon_root + candidate) if canon_root.endswith("\\") else (canon_root + "\\" + candidate)
+    )
+    var cn = win32_normalize_canonical_path(joined)
+    if not cn[0]:
+        return (False, String())
+    var canon_target = cn[1]
+    var r_low = canon_root.lower()
+    var t_low = canon_target.lower()
+    if t_low == r_low:
+        return (True, canon_target^)
+    var r_prefix = r_low if r_low.endswith("\\") else (r_low + "\\")
+    if not t_low.startswith(r_prefix):
+        return (False, String())
+    return (True, canon_target^)
+
+
+def os_resolve_confined_path(root: String, candidate: String) -> Tuple[Bool, String]:
+    """Cross-platform confined-path canonicalization (`win32_resolve_confined_path` on Windows,
+    `real_path`-backed confinement on POSIX, #030)."""
+    comptime if _IS_WINDOWS:
+        var rr = real_path(root)
+        var eff_root = rr[1] if rr[0] else root
+        var conf = win32_resolve_confined_path(eff_root, candidate)
+        if not conf[0]:
+            return (False, String())
+        var rt = real_path(conf[1])
+        if rt[0]:
+            return win32_resolve_confined_path(eff_root, rt[1])
+        return conf^
+    else:
+        var rr = real_path(root)
+        if not rr[0]:
+            return (False, String())
+        var canon_root = rr[1]
+        var joined = candidate if candidate.startswith("/") else (canon_root + "/" + candidate)
+        var rt = real_path(joined)
+        if not rt[0]:
+            return (False, String())
+        var canon_target = rt[1]
+        if canon_target == canon_root:
+            return (True, canon_target^)
+        var prefix = canon_root if canon_root.endswith("/") else (canon_root + "/")
+        if not canon_target.startswith(prefix):
+            return (False, String())
+        return (True, canon_target^)
 
 
 def file_stamp(path: String) -> Tuple[Int, Int]:

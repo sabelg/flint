@@ -35,11 +35,16 @@ from flint.audio import encode_qoa
 from flint.core.anchor import anchor_shutdown
 from flint.core.build_info import (
     FLINT_ENGINE_VERSION,
+    build_commit,
+    build_stamp,
     check_flint_version_pin,
     flint_version_pin,
+    pack_elf_note_flint_stamp,
+    parse_elf_note_flint_stamp,
     parse_flint_version_from_toml_bytes,
+    parse_macho_flint_stamp,
+    parse_pe_flint_stamp,
 )
-from flint.core.build_stamp import BUILD_COMMIT
 from flint.core.cvars import CVAR_COUNT, cvar_entry
 from flint.core.jobs import JobPool
 from flint.core.log import LOG_CORE, flush_log, log_info, log_path, start_log, state_directory
@@ -773,7 +778,8 @@ def test_f26b_flint_version_pin_and_toml(tmp_root: String, repo_root: String) ra
     assert_false(check_flint_version_pin("99.0.0+deadbeef")[0])
     assert_false(check_flint_version_pin("6.0.0")[0])
     assert_false(check_flint_version_pin("not-a-version")[0])
-    if String(BUILD_COMMIT) != "dev":
+    assert_true(build_stamp().byte_length() > 0)
+    if build_commit() != "dev":
         assert_false(check_flint_version_pin("5.0.0+deadbeef")[0])
 
     var sample_toml = String(
@@ -986,24 +992,116 @@ def test_t5_hot_reload_texture_role_and_zero_byte_loose_parity(
     srv_bad.close()
 
 
+def _put_u16_le_hyg(mut buf: List[UInt8], off: Int, v: UInt16):
+    buf[off] = UInt8(v & 0xFF)
+    buf[off + 1] = UInt8((v >> 8) & 0xFF)
+
+
+def _put_u32_le_hyg(mut buf: List[UInt8], off: Int, v: UInt32):
+    buf[off] = UInt8(v & 0xFF)
+    buf[off + 1] = UInt8((v >> 8) & 0xFF)
+    buf[off + 2] = UInt8((v >> 16) & 0xFF)
+    buf[off + 3] = UInt8((v >> 24) & 0xFF)
+
+
+def _put_u64_le_hyg(mut buf: List[UInt8], off: Int, v: UInt64):
+    for i in range(8):
+        buf[off + i] = UInt8((v >> UInt64(i * 8)) & 0xFF)
+
+
+def _put_ascii_hyg(mut buf: List[UInt8], off: Int, text: String):
+    var b = text.as_bytes()
+    for i in range(len(b)):
+        buf[off + i] = b[i]
+
+
+def _make_synthetic_macho_stamp(stamp: String) -> List[UInt8]:
+    var sb = stamp.as_bytes()
+    var payload_len = len(sb) + 1
+    var total = 184 + payload_len
+    var buf = List[UInt8](length=total, fill=0)
+    _put_u32_le_hyg(buf, 0, UInt32(0xFEEDFACF))  # MH_MAGIC_64
+    _put_u32_le_hyg(buf, 16, UInt32(1))          # ncmds
+    _put_u32_le_hyg(buf, 20, UInt32(152))        # sizeofcmds = 72 + 80
+    _put_u32_le_hyg(buf, 32, UInt32(0x19))       # LC_SEGMENT_64
+    _put_u32_le_hyg(buf, 36, UInt32(152))        # cmdsize
+    _put_ascii_hyg(buf, 40, "__DATA")
+    _put_u32_le_hyg(buf, 96, UInt32(1))          # nsects
+    _put_ascii_hyg(buf, 104, "__flint_stamp")
+    _put_ascii_hyg(buf, 120, "__DATA")
+    _put_u64_le_hyg(buf, 144, UInt64(payload_len))
+    _put_u32_le_hyg(buf, 152, UInt32(184))
+    _put_ascii_hyg(buf, 184, stamp)
+    return buf^
+
+
+def _make_synthetic_pe_stamp(stamp: String) -> List[UInt8]:
+    var sb = stamp.as_bytes()
+    var payload_len = len(sb) + 1
+    var total = 128 + payload_len
+    var buf = List[UInt8](length=total, fill=0)
+    buf[0] = 77  # 'M'
+    buf[1] = 90  # 'Z'
+    _put_u32_le_hyg(buf, 60, UInt32(64))         # e_lfanew -> PE header
+    buf[64] = 80  # 'P'
+    buf[65] = 69  # 'E'
+    _put_u16_le_hyg(buf, 70, UInt16(1))          # NumberOfSections
+    _put_u16_le_hyg(buf, 84, UInt16(0))          # SizeOfOptionalHeader
+    _put_ascii_hyg(buf, 88, ".flntstm")          # 8-byte COFF section name
+    _put_u32_le_hyg(buf, 104, UInt32(payload_len))  # SizeOfRawData
+    _put_u32_le_hyg(buf, 108, UInt32(128))          # PointerToRawData
+    _put_ascii_hyg(buf, 128, stamp)
+    return buf^
+
+
 def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: String) raises:
-    print("  [7] F16: build_stamp.mojo & .opt stamp freshness invalidation in tools/flint.sh...")
+    print("  [7] F16: zero-build_stamp.mojo ELF/Mach-O/PE post-link stamp & .opt freshness in tools/flint.sh...")
+
+    # 1. Direct ELF, Mach-O, and PE post-link stamp roundtrip verification (#027)
+    var sample_stamp = String("deadbeef+dirty mojo 1.2.0")
+    var elf_note = pack_elf_note_flint_stamp(sample_stamp)
+    assert_equal(parse_elf_note_flint_stamp(elf_note), sample_stamp)
+    var macho_img = _make_synthetic_macho_stamp(sample_stamp)
+    assert_equal(parse_macho_flint_stamp(macho_img), sample_stamp)
+    var pe_img = _make_synthetic_pe_stamp(sample_stamp)
+    assert_equal(parse_pe_flint_stamp(pe_img), sample_stamp)
+    assert_true(build_stamp().byte_length() > 0)
+    assert_true(build_commit().byte_length() > 0)
+
+    # 2. Live tools/flint.sh build with FLINT_NO_BUILD_STAMP_MOJO=1: zero build_stamp.mojo,
+    #    post-link ELF .note.flint.stamp read via flint.core.build_info.build_stamp()/build_commit().
     var fake_repo = tmp_root + "/f16_repo"
     assert_true(make_dirs(fake_repo + "/tools"))
     assert_true(make_dirs(fake_repo + "/src/flint/core"))
+    assert_true(make_dirs(fake_repo + "/src/flint/platform"))
     assert_true(make_dirs(fake_repo + "/examples/minimal_spark"))
     assert_true(make_dirs(fake_repo + "/tests"))
 
     var flint_sh_src = _read_text(repo_root + "/tools/flint.sh")
     assert_true(flint_sh_src.byte_length() > 0)
     assert_true(_write_text(fake_repo + "/tools/flint.sh", flint_sh_src))
+    var build_info_src = _read_text(repo_root + "/src/flint/core/build_info.mojo")
+    assert_true(build_info_src.byte_length() > 0)
+    assert_true(_write_text(fake_repo + "/src/flint/__init__.mojo", '"""flint stub"""\n'))
+    assert_true(_write_text(fake_repo + "/src/flint/core/__init__.mojo", '"""core stub"""\n'))
+    assert_true(_write_text(fake_repo + "/src/flint/core/build_info.mojo", build_info_src))
+    assert_true(_write_text(fake_repo + "/src/flint/platform/__init__.mojo", '"""platform stub"""\n'))
+    assert_true(
+        _write_text(
+            fake_repo + "/src/flint/platform/os.mojo",
+            '"""Minimal os stub for F16 post-link stamp test."""\n'
+            "def env_value(key: String) -> String:\n"
+            "    _ = key\n"
+            "    return String()\n",
+        )
+    )
     assert_true(_write_text(fake_repo + "/.gitignore", "build/\nsrc/flint/core/build_stamp.mojo\n"))
     assert_true(
         _write_text(
             fake_repo + "/examples/minimal_spark/main.mojo",
-            "from flint.core.build_stamp import BUILD_COMMIT, BUILD_DIRTY\n"
+            "from flint.core.build_info import build_commit, build_stamp\n"
             "def main():\n"
-            "    print(BUILD_COMMIT, BUILD_DIRTY)\n",
+            '    print(build_commit() + "|" + build_stamp())\n',
         )
     )
 
@@ -1025,7 +1123,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
     ) else (mojo_prefix + "/lib")
 
     var env_cmd = (
-        "env MOJO="
+        "env -u FLINT_BUILD_STAMP MOJO="
         + _sh_quote(mojo_bin)
         + " MOJO_PREFIX="
         + _sh_quote(mojo_prefix)
@@ -1033,7 +1131,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
         + _sh_quote(modular_home)
         + " LD_LIBRARY_PATH="
         + _sh_quote(ld_lib)
-        + " FLINT_FORCE_BUILD=0 "
+        + " FLINT_NO_BUILD_STAMP_MOJO=1 FLINT_AUTO_PKG_CACHE=0 FLINT_USE_MOJOPKG=0 FLINT_FORCE_BUILD=0 "
     )
     var build_cmd = env_cmd + "bash " + _sh_quote(fake_repo + "/tools/flint.sh") + " build spark"
 
@@ -1048,7 +1146,7 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
         + _sh_quote(fake_repo)
         + " config user.name test && git -C "
         + _sh_quote(fake_repo)
-        + " add .gitignore tools/flint.sh examples/minimal_spark/main.mojo && git -C "
+        + " add .gitignore tools/flint.sh src/ examples/minimal_spark/main.mojo && git -C "
         + _sh_quote(fake_repo)
         + " commit -q -m c1 && git -C "
         + _sh_quote(fake_repo)
@@ -1063,56 +1161,67 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
     var bin_path = fake_repo + "/build/flint-spark"
     var opt_path = bin_path + ".opt"
 
-    # Case 1: Initial clean build -> prints "<sha1> False", .opt includes "|stamp="
+    # Case 1: Initial clean build -> ZERO build_stamp.mojo, ELF note carries "<sha1> mojo <ver>"
     var b1_out = tmp_root + "/f16_b1.out"
     var rc_b1 = _run_sh(build_cmd, b1_out)
     if rc_b1 != 0:
         print("  [F16 Case 1] build output:\n" + _read_text(b1_out))
     assert_equal(rc_b1, 0)
-    var stamp1 = _read_text(stamp_path)
-    assert_true(stamp1.find('BUILD_COMMIT: String = "' + sha1 + '"') >= 0)
-    assert_true(stamp1.find("BUILD_DIRTY: Bool = False") >= 0)
-    assert_true(_read_text(opt_path).find("|stamp=") >= 0)
+    assert_true(file_size(stamp_path) < 0, "FLINT_NO_BUILD_STAMP_MOJO=1 must not create build_stamp.mojo")
 
     var r1_out = tmp_root + "/f16_r1.out"
-    assert_equal(_run_sh(_sh_quote(bin_path), r1_out), 0)
-    assert_equal(String(_read_text(r1_out).strip()), sha1 + " False")
+    assert_equal(_run_sh("env -u FLINT_BUILD_STAMP " + _sh_quote(bin_path), r1_out), 0)
+    var r1_txt = String(_read_text(r1_out).strip())
+    assert_true(r1_txt.startswith(sha1 + "|" + sha1 + " mojo "), "unexpected ELF stamp output: " + r1_txt)
 
-    # Case 2: Second build with no changes -> Up-to-date and preserves mtimes
-    var m1_stamp_out = tmp_root + "/f16_m1_stamp.out"
+    # Case 2: Second build with no changes -> Up-to-date and preserves binary mtime
     var m1_bin_out = tmp_root + "/f16_m1_bin.out"
-    assert_equal(_run_sh("stat -c '%y' " + _sh_quote(stamp_path), m1_stamp_out), 0)
     assert_equal(_run_sh("stat -c '%y' " + _sh_quote(bin_path), m1_bin_out), 0)
-    var m1_stamp = String(_read_text(m1_stamp_out).strip())
     var m1_bin = String(_read_text(m1_bin_out).strip())
 
     var b2_out = tmp_root + "/f16_b2.out"
     assert_equal(_run_sh(build_cmd, b2_out), 0)
     assert_true(_read_text(b2_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
 
-    var m2_stamp_out = tmp_root + "/f16_m2_stamp.out"
     var m2_bin_out = tmp_root + "/f16_m2_bin.out"
-    assert_equal(_run_sh("stat -c '%y' " + _sh_quote(stamp_path), m2_stamp_out), 0)
     assert_equal(_run_sh("stat -c '%y' " + _sh_quote(bin_path), m2_bin_out), 0)
-    assert_equal(String(_read_text(m2_stamp_out).strip()), m1_stamp)
     assert_equal(String(_read_text(m2_bin_out).strip()), m1_bin)
 
-    # Case 3a: Dirty-tree change (untracked non-ignored file, .mojo untouched) -> dev build stays Up-to-date (no cache thrash)
+    # Case 3a: Dirty-tree change (untracked file, .mojo untouched) -> dev build stays Up-to-date (no cache thrash)
     assert_true(_write_text(fake_repo + "/notes.txt", "dirty\n"))
     var b3a_out = tmp_root + "/f16_b3a.out"
     assert_equal(_run_sh(build_cmd, b3a_out), 0)
     assert_true(_read_text(b3a_out).find("[Flint] Up-to-date: build/flint-spark") >= 0)
 
-    # Case 3b: Explicit release/dirty stamp (FLINT_STAMP_DIRTY=1) -> rebuilds "<sha1> True"
+    # Case 3b: Forced release/dirty stamp (FLINT_STAMP_DIRTY=1 FLINT_FORCE_BUILD=1) -> embeds "<sha1>+dirty"
     var b3_out = tmp_root + "/f16_b3.out"
-    assert_equal(_run_sh("FLINT_STAMP_DIRTY=1 " + build_cmd, b3_out), 0)
+    var build_cmd_dirty = (
+        "env -u FLINT_BUILD_STAMP MOJO="
+        + _sh_quote(mojo_bin)
+        + " MOJO_PREFIX="
+        + _sh_quote(mojo_prefix)
+        + " MODULAR_HOME="
+        + _sh_quote(modular_home)
+        + " LD_LIBRARY_PATH="
+        + _sh_quote(ld_lib)
+        + " FLINT_NO_BUILD_STAMP_MOJO=1 FLINT_AUTO_PKG_CACHE=0 FLINT_USE_MOJOPKG=0"
+        + " FLINT_STAMP_DIRTY=1 FLINT_FORCE_BUILD=1 bash "
+        + _sh_quote(fake_repo + "/tools/flint.sh")
+        + " build spark"
+    )
+    assert_equal(_run_sh(build_cmd_dirty, b3_out), 0)
     assert_equal(_read_text(b3_out).find("Up-to-date"), -1)
+    assert_true(file_size(stamp_path) < 0)
 
     var r3_out = tmp_root + "/f16_r3.out"
-    assert_equal(_run_sh(_sh_quote(bin_path), r3_out), 0)
-    assert_equal(String(_read_text(r3_out).strip()), sha1 + " True")
+    assert_equal(_run_sh("env -u FLINT_BUILD_STAMP " + _sh_quote(bin_path), r3_out), 0)
+    var r3_txt = String(_read_text(r3_out).strip())
+    assert_true(
+        r3_txt.startswith(sha1 + "+dirty|" + sha1 + "+dirty mojo "),
+        "unexpected dirty ELF stamp output: " + r3_txt,
+    )
 
-    # Case 4: Commit change (sha1 -> sha2, clean) -> rebuilds "<sha2> False"
+    # Case 4: Commit change (sha1 -> sha2) + .opt sidecar mutation invalidates and embeds sha2
     var c2_out = tmp_root + "/f16_c2.out"
     assert_equal(
         _run_sh(
@@ -1128,91 +1237,24 @@ def test_f16_build_stamp_freshness_invalidation(tmp_root: String, repo_root: Str
         0,
     )
     var sha2 = String(_read_text(c2_out).strip())
-    assert_true(sha2.byte_length() >= 4)
-    assert_true(sha2 != sha1)
+    assert_true(sha2.byte_length() >= 4 and sha2 != sha1)
+
+    var opt_orig = String(_read_text(opt_path).strip())
+    assert_true(opt_orig.byte_length() > 0)
+    assert_true(_write_text(opt_path, opt_orig + "|mutated=1\n"))
+    var touch4_out = tmp_root + "/f16_touch4.out"
+    assert_equal(_run_sh("touch -d '+5 seconds' " + _sh_quote(bin_path), touch4_out), 0)
 
     var b4_out = tmp_root + "/f16_b4.out"
     assert_equal(_run_sh(build_cmd, b4_out), 0)
     assert_equal(_read_text(b4_out).find("Up-to-date"), -1)
+    assert_equal(String(_read_text(opt_path).strip()), opt_orig)
+    assert_true(file_size(stamp_path) < 0)
 
     var r4_out = tmp_root + "/f16_r4.out"
-    assert_equal(_run_sh(_sh_quote(bin_path), r4_out), 0)
-    assert_equal(String(_read_text(r4_out).strip()), sha2 + " False")
-
-    # Case 5: Pre-updated build_stamp.mojo (sha3 written before build spark) -> rebuilds "<sha3> False"
-    assert_true(_write_text(fake_repo + "/notes.txt", "c3\n"))
-    var c3_out = tmp_root + "/f16_c3.out"
-    assert_equal(
-        _run_sh(
-            "git -C "
-            + _sh_quote(fake_repo)
-            + " add notes.txt && git -C "
-            + _sh_quote(fake_repo)
-            + " commit -q -m c3 && git -C "
-            + _sh_quote(fake_repo)
-            + " rev-parse --short HEAD",
-            c3_out,
-        ),
-        0,
-    )
-    var sha3 = String(_read_text(c3_out).strip())
-    assert_true(sha3.byte_length() >= 4)
-    assert_true(sha3 != sha2)
-
-    var mojo_ver_out = tmp_root + "/f16_mojo_ver.out"
-    assert_equal(
-        _run_sh(
-            env_cmd + _sh_quote(mojo_bin) + " --version | awk '{print $2}'",
-            mojo_ver_out,
-        ),
-        0,
-    )
-    var mojo_ver = String(_read_text(mojo_ver_out).strip())
-    if mojo_ver.byte_length() == 0:
-        mojo_ver = "1.2.0"
-
-    assert_true(
-        _write_text(
-            stamp_path,
-            '"""Generated by tools/flint.sh — build provenance stamp."""\n'
-            + 'comptime BUILD_COMMIT: String = "'
-            + sha3
-            + '"\n'
-            + "comptime BUILD_DIRTY: Bool = False\n"
-            + 'comptime BUILD_MOJO: String = "'
-            + mojo_ver
-            + '"\n',
-        )
-    )
-    var touch5_out = tmp_root + "/f16_touch5.out"
-    assert_equal(_run_sh("touch -d '+2 seconds' " + _sh_quote(stamp_path), touch5_out), 0)
-
-    var b5_out = tmp_root + "/f16_b5.out"
-    assert_equal(_run_sh(build_cmd, b5_out), 0)
-    assert_equal(_read_text(b5_out).find("Up-to-date"), -1)
-
-    var r5_out = tmp_root + "/f16_r5.out"
-    assert_equal(_run_sh(_sh_quote(bin_path), r5_out), 0)
-    assert_equal(String(_read_text(r5_out).strip()), sha3 + " False")
-
-    # Case 6: .opt stamp mismatch (even when build/flint-spark is touched newer than build_stamp.mojo)
-    var opt_orig = String(_read_text(opt_path).strip())
-    var stamp_pos = opt_orig.find("|stamp=")
-    assert_true(stamp_pos >= 0)
-    var opt_mutated = String(opt_orig[byte=:stamp_pos]) + "|stamp=0000000000000000\n"
-    assert_true(_write_text(opt_path, opt_mutated))
-    var touch6_out = tmp_root + "/f16_touch6.out"
-    assert_equal(_run_sh("touch -d '+5 seconds' " + _sh_quote(bin_path), touch6_out), 0)
-
-    var b6_out = tmp_root + "/f16_b6.out"
-    assert_equal(_run_sh(build_cmd, b6_out), 0)
-    assert_equal(_read_text(b6_out).find("Up-to-date"), -1)
-    var opt_rebuilt = String(_read_text(opt_path).strip())
-    assert_equal(opt_rebuilt, opt_orig)
-
-    var r6_out = tmp_root + "/f16_r6.out"
-    assert_equal(_run_sh(_sh_quote(bin_path), r6_out), 0)
-    assert_equal(String(_read_text(r6_out).strip()), sha3 + " False")
+    assert_equal(_run_sh("env -u FLINT_BUILD_STAMP " + _sh_quote(bin_path), r4_out), 0)
+    var r4_txt = String(_read_text(r4_out).strip())
+    assert_true(r4_txt.startswith(sha2 + "|" + sha2 + " mojo "), "unexpected sha2 ELF stamp output: " + r4_txt)
 
 
 def test_model_recipe_cook(tmp: String) raises:

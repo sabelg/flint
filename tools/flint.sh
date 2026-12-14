@@ -1529,16 +1529,11 @@ build_and_run_studio_o3_suite() {
     run_studio_suite_bin "${ROOT}/build/studio-tests-o3/${STUDIO_O3_SUITE}"
 }
 
-# The motion editor (examples/motion) has a headless self-test: `--check` verifies wall
-# placement, reverse seek, contact drift and timing crossings on a real GLB preset.
-MOTION_FIXTURE="examples/motion/fixtures/hero_ledge.motion.json"
-
+# Standalone motion-editor (`examples/motion`) is retired (#107); motion/timeline editing
+# is integrated directly into Flint Studio's Timeline panel (`flint.sh studio --panel timeline`).
 build_and_check_motion_editor() {
-    resolve_mojo
-    echo "[Flint] Building examples/motion/main.mojo -> build/flint-motion ..."
-    compile_mojo "${ROOT}/examples/motion/main.mojo" "${ROOT}/build/flint-motion" "-O3" ""
-    echo "[Flint] Motion editor self-test (${MOTION_FIXTURE} --check)..."
-    "${ROOT}/build/flint-motion" "${ROOT}/${MOTION_FIXTURE}" --check
+    echo "[Flint] Standalone motion-editor retired (#107); timeline tests run in Studio's integrated timeline suite."
+    return 0
 }
 
 # Studio E2E suite (tests/e2e_studio). The gate runs tier 1 with its .mojo tests compiled in
@@ -1972,12 +1967,16 @@ cmd_studio() {
             (cd "$CALLER_PWD" && request_capture "$1")
             return ;;
     esac
-    if [[ "${1:-}" == "--motion" || "${1:-}" == "--combat" || "${1:-}" == "--room" ]]; then
+    if [[ "${1:-}" == "--motion" || "${1:-}" == "motion-editor" ]]; then
+        shift
+        echo "[Flint Studio] Note: standalone motion-editor is retired (#107); routing to Studio's integrated Timeline panel (--panel timeline)." >&2
+        set -- --panel timeline "$@"
+    elif [[ "${1:-}" == "--combat" || "${1:-}" == "--room" ]]; then
         local tool="${1#--}"
         shift
         resolve_mojo
         write_build_stamp "$MOJO_BIN"
-        local source="${ROOT}/examples/motion/main.mojo" binary="${ROOT}/build/flint-motion" include=""
+        local source="" binary="" include=""
         if [[ -f "${CALLER_PWD}/flint.toml" ]]; then
             local entry
             entry="$(read_flint_toml_value "${CALLER_PWD}/flint.toml" studio "${tool}_entry" || true)"
@@ -1987,7 +1986,7 @@ cmd_studio() {
                 include="${CALLER_PWD}/src"
             fi
         fi
-        if [[ "$tool" != motion && -z "$include" ]]; then
+        if [[ -z "$include" ]]; then
             echo "studio --$tool needs a project with [studio] ${tool}_entry in flint.toml" >&2
             return 1
         fi
@@ -2483,7 +2482,7 @@ cmd_gate() {
     build_studio_suites
     run_studio_suites
     build_and_run_studio_o3_suite
-    build_and_check_motion_editor
+    # Standalone motion-editor retired (#107); integrated Timeline panel covered by Studio suites.
     # Render all showcase & Studio headless shots before E2E and FLIP checks.
     mkdir -p "${ROOT}/build/shots"
     # Replay the profiler sample displayed in the Spark reference. Live timing digits
@@ -4704,6 +4703,7 @@ case "$subcmd" in
     test)    cmd_test "$@" ;;
     lab)     cmd_lab "$@" ;;
     studio)  cmd_studio "$@" ;;
+    motion-editor) cmd_studio --motion "$@" ;;
     mcp)     cmd_mcp "$@" ;;
     doctor)  cmd_doctor "$@" ;;
     play)    cmd_play "$@" ;;

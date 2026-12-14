@@ -16,13 +16,14 @@ Verifies all 6 pillars under `-I src -I tests -O3 --fp-mode contract=off --Werro
      live handle-indexed ECS mutation + hot-swap + unload wired inside `EngineApp` & `Schedule`.
 """
 from std.atomic import Atomic, Ordering
-from std.collections import List
+from std.collections import Dict, List
 from std.ffi import external_call
 from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
 from flint.app.engine_app import (
     AppConfig,
     EngineApp,
+    EnginePlugin,
     FixedTime,
     ModEventsResource,
     ModHostBridgePlugin,
@@ -30,6 +31,7 @@ from flint.app.engine_app import (
     ModSandboxRegistryResource,
     ModUiOverlayResource,
     PodSchemaRegistryResource,
+    Resource,
     Resources,
     STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
@@ -39,6 +41,7 @@ from flint.app.engine_app import (
 from flint.app import HotReloadTrustPolicy
 from flint.app.hot_reload import (
     HotReloadHost,
+    HotReloadTrustPolicyResource,
     hot_reload_library_sha256,
     sign_hot_reload_library,
 )
@@ -79,11 +82,17 @@ from flint.app.game_runtime import (
     GameRuntimeConfig,
     GameUiContextResource,
     HudAccessibilityResource,
+    InstalledKitPluginsResource,
     add_game_plugins,
+    add_game_plugins_with_kits,
+    apply_window_settings,
     attach_renderer_profile_timeline,
+    create_game_hot_reload_host,
     drain_mobile_text_commits,
     emit_mod_ui_overlay_primitives,
     flush_cvars_archive,
+    register_kit_plugin,
+    sync_input_and_ui_cvars,
     sync_ui_context_insets,
 )
 from flint.audio.server import AudioServer
@@ -145,6 +154,7 @@ from flint.assets.flpk_v3 import (
     write_flpk_v3,
 )
 from flint.core.schema import (
+    CKPT_TYPE_SUBRECORD,
     POD_FIELD_F32,
     POD_FIELD_INT,
     PodComponentSchema,
@@ -154,6 +164,7 @@ from flint.core.schema import (
     SchemaTlvWriter,
     decode_struct_tlv,
     encode_struct_tlv,
+    is_tlv_serializable,
     reflect_type_tree,
 )
 from flint.physics.bvh import Bvh8MeshCollider
@@ -304,7 +315,24 @@ from flint.ecs import (
 from flint.core.math import Quat, Vec3
 from flint.render.plugin import RenderPluginStateResource
 from flint.assets.json import JsonDocument
-from flint.platform.os import file_size, get_time, make_dirs, read_bytes, remove_file, write_file_durable
+from flint.platform.macos_window import CocoaWindow
+from flint.platform.win32_window import Win32Window
+from flint.platform.os import (
+    OsBackgroundJob,
+    OsPipeProcess,
+    file_size,
+    get_time,
+    make_dirs,
+    os_sleep_ms,
+    read_bytes,
+    remove_file,
+    win32_build_cmdline,
+    win32_is_reserved_device_name,
+    win32_normalize_canonical_path,
+    win32_quote_cmdline_arg,
+    win32_resolve_confined_path,
+    write_file_durable,
+)
 from flint.scene.scene import ComponentRegistry, Scene, SerializableComponent
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -3564,9 +3592,11 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
     var h_hc = cv.register_bool("ui.high_contrast", True, CVAR_FLAG_ARCHIVE, "high contrast HUD")
     var h_cb = cv.register_int("ui.colorblind_mode", COLORBLIND_TRITAN, 0, 3, CVAR_FLAG_ARCHIVE, "colorblind filter")
     var h_hs = cv.register_float("ui.hud_scale", Float32(1.25), Float32(0.75), Float32(1.75), CVAR_FLAG_ARCHIVE, "HUD scale")
+    var h_ts = cv.register_float("ui.text_scale", Float32(1.5), Float32(0.75), Float32(2.0), CVAR_FLAG_ARCHIVE, "text scale")
     _ = cv.set_bool(h_hc, True)
     _ = cv.set_int(h_cb, COLORBLIND_TRITAN)
     _ = cv.set_float(h_hs, Float32(1.25))
+    _ = cv.set_float(h_ts, Float32(1.5))
 
     ref pst = gapp.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0]
     pst.safe_area_insets = SafeAreaInsets(Float32(44.0), Float32(34.0), Float32(16.0), Float32(16.0))
@@ -3585,7 +3615,8 @@ def test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime() raises:
     assert_true(a11y.high_contrast)
     assert_equal(a11y.colorblind_mode, COLORBLIND_TRITAN)
     assert_true(abs(a11y.hud_scale - Float32(1.25)) < Float32(1e-3))
-    assert_true(abs(a11y.text_scale - Float32(1.5)) < Float32(1e-3))  # 27 / 18 = 1.5
+    assert_equal(a11y.caption_size, 27)
+    assert_true(abs(a11y.text_scale - Float32(1.5)) < Float32(1e-3))  # independent ui.text_scale (#099)
 
     # Verify SafeAreaInsets + VirtualKeyboardConfig forwarded into UiContext (#032)
     ref ui_ctx = gapp.resources.get_ptr_mut[GameUiContextResource]().value()[unsafe_offset=0].ui
@@ -3775,6 +3806,7 @@ def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
         + "ui.colorblind_mode = 3\n"
         + "ui.subtitles = false\n"
         + "ui.caption_size = 27\n"
+        + "ui.text_scale = 1.5\n"
         + "video.vsync = false\n"
     )
     var cfg_bytes = List[UInt8](capacity=cfg_text.byte_length())
@@ -3822,7 +3854,8 @@ def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     assert_equal(ui_res.ui.studio_theme.id, "okabe")
     assert_equal(ui_res.ui.theme.text_primary, a11y.text_primary())
     assert_equal(ui_res.ui.theme.border, a11y.panel_border())
-    # text_scale = 27/18 = 1.5, hud_scale = 1.5 => effective_text_scale = 2.25 => ui.theme.font_size = 18 * 2.25 = 40.5
+    # text_scale = 1.5 (explicit ui.text_scale), hud_scale = 1.5 => effective_text_scale = 2.25 => ui.theme.font_size = 18 * 2.25 = 40.5
+    assert_equal(ui_res.hud_accessibility.caption_size, 27)
     assert_true(abs(ui_res.ui.theme.font_size - Float32(40.5)) < Float32(0.1))
     assert_true(abs(ui_res.ui.theme.row_height - Float32(45.0)) < Float32(0.1))
 
@@ -4121,6 +4154,501 @@ def test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile() 
     print("  [PASS] (15) v14-B: Post-link ELF/Mach-O/PE stamps, hoisted ECS for_each1/2/3, lock-free Tier-1 FlintHeap, strict HotReloadTrustPolicy + despawn drain, CVar archive write-back (DevConsole + GamePresentPlugin), and iOS/Android mobile loop closure")
 
 
+# ---------------------------------------------------------------------------
+# Pillar 16: v15-B Recursive SchemaRegistry TLV (#023), CVar/A11y/Release Trust
+# (#025/#026/#099), Batched TLS FlintHeap (#020), Win32/macOS Parity (#030/#031)
+# & Compile-Time Flint Kits (#036)
+# ---------------------------------------------------------------------------
+
+struct _V15BLeafMeta(Copyable, Defaultable, Movable):
+    var code: Int
+    var tag_str: String
+
+    def __init__(out self):
+        self.code = 11
+        self.tag_str = "leaf-default"
+
+    def __init__(out self, code: Int, tag_str: String):
+        self.code = code
+        self.tag_str = tag_str
+
+
+struct _V15BInnerV1(Copyable, Defaultable, Movable):
+    var weight: Float32
+    var label: String
+    var leaf: _V15BLeafMeta
+
+    def __init__(out self):
+        self.weight = Float32(1.0)
+        self.label = "inner-default"
+        self.leaf = _V15BLeafMeta()
+
+    def __init__(out self, weight: Float32, label: String, var leaf: _V15BLeafMeta):
+        self.weight = weight
+        self.label = label
+        self.leaf = leaf^
+
+
+struct _V15BInnerV2(Copyable, Defaultable, Movable):
+    var weight: Float32
+    var label: String
+    var leaf: _V15BLeafMeta
+    var bonus_tier: Int
+
+    def __init__(out self):
+        self.weight = Float32(1.0)
+        self.label = "inner-default"
+        self.leaf = _V15BLeafMeta()
+        self.bonus_tier = 7
+
+    def __init__(out self, weight: Float32, label: String, var leaf: _V15BLeafMeta, bonus_tier: Int):
+        self.weight = weight
+        self.label = label
+        self.leaf = leaf^
+        self.bonus_tier = bonus_tier
+
+
+struct _V15BQuestCompV1(Component, Copyable, Defaultable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v15b.schema.quest_evolve")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var quest_id: Int
+    var progress: Float32
+    var title: String
+    var detail: _V15BInnerV1
+
+    def __init__(out self):
+        self.quest_id = 0
+        self.progress = Float32(0.0)
+        self.title = "untitled"
+        self.detail = _V15BInnerV1()
+
+    def __init__(out self, quest_id: Int, progress: Float32, title: String, var detail: _V15BInnerV1):
+        self.quest_id = quest_id
+        self.progress = progress
+        self.title = title
+        self.detail = detail^
+
+
+struct _V15BQuestCompV2(Component, Copyable, Defaultable, Movable):
+    """Evolved V2 schema sharing `COMPONENT_ID` with `_V15BQuestCompV1` but different `size_of`
+    (adds `reward_gold` & `detail.bonus_tier`, drops `progress`)."""
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v15b.schema.quest_evolve")
+    comptime STORAGE_MODE: Int = STORAGE_TABLE
+    var quest_id: Int
+    var title: String
+    var detail: _V15BInnerV2
+    var reward_gold: Int64
+
+    def __init__(out self):
+        self.quest_id = 0
+        self.title = "untitled"
+        self.detail = _V15BInnerV2()
+        self.reward_gold = Int64(250)
+
+    def __init__(out self, quest_id: Int, title: String, var detail: _V15BInnerV2, reward_gold: Int64):
+        self.quest_id = quest_id
+        self.title = title
+        self.detail = detail^
+        self.reward_gold = reward_gold
+
+
+struct _V15BSparseBadgeV1(Component, Copyable, Defaultable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v15b.schema.sparse_badge")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+    var rank: Int
+    var badge_name: String
+
+    def __init__(out self):
+        self.rank = 1
+        self.badge_name = "novice"
+
+    def __init__(out self, rank: Int, badge_name: String):
+        self.rank = rank
+        self.badge_name = badge_name
+
+
+struct _V15BSparseBadgeV2(Component, Copyable, Defaultable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("v15b.schema.sparse_badge")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+    var rank: Int
+    var badge_name: String
+    var gilded: Bool
+
+    def __init__(out self):
+        self.rank = 1
+        self.badge_name = "novice"
+        self.gilded = True
+
+    def __init__(out self, rank: Int, badge_name: String, gilded: Bool):
+        self.rank = rank
+        self.badge_name = badge_name
+        self.gilded = gilded
+
+
+struct _V15BUnsafeListStruct(Movable):
+    var bad_list: List[Int]
+
+    def __init__(out self):
+        self.bad_list = List[Int]()
+
+
+struct _V15BUnsafeDictStruct(Movable):
+    var bad_dict: Dict[String, Int]
+
+    def __init__(out self):
+        self.bad_dict = Dict[String, Int]()
+
+
+struct _V15BUnsafePtrStruct(Copyable, Movable):
+    var bad_ptr: Optional[Int]
+
+    def __init__(out self):
+        self.bad_ptr = None
+
+
+struct _V15BKitMarkerResource(Resource, Copyable, Movable):
+    comptime RESOURCE_ID: UInt64 = comp_hash64("v15b.test.kit_marker")
+    var installed_magic: Int
+
+    def __init__(out self, installed_magic: Int = 0):
+        self.installed_magic = installed_magic
+
+
+struct _V15BTestKitPlugin(EnginePlugin, Copyable, Movable):
+    var magic: Int
+
+    def __init__(out self, magic: Int = 777):
+        self.magic = magic
+
+    def build(self, mut app: EngineApp):
+        app.insert_resource[_V15BKitMarkerResource](_V15BKitMarkerResource(self.magic))
+
+
+def _v15b_comptime_kit_registrar(mut app: EngineApp) -> Int:
+    var added = 0
+    if register_kit_plugin(app, "kit-v15b-sample", "V15BTestKitPlugin", _V15BTestKitPlugin(909)):
+        added += 1
+    return added
+
+
+def test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#023) Compile-time non-POD safety guards + recursive CKPT_TYPE_SUBRECORD TLV
+    comptime assert is_tlv_serializable[_V15BQuestCompV1]()
+    comptime assert is_tlv_serializable[_V15BQuestCompV2]()
+    comptime assert not is_tlv_serializable[_V15BUnsafeListStruct]()
+    comptime assert not is_tlv_serializable[_V15BUnsafeDictStruct]()
+    comptime assert not is_tlv_serializable[_V15BUnsafePtrStruct]()
+    comptime assert not is_tlv_serializable[Pointer[Int, MutAnyOrigin]]()
+
+    var tt_q1 = reflect_type_tree[_V15BQuestCompV1](1, 1)
+    var saw_subrecord_field = False
+    for i in range(len(tt_q1.fields)):
+        if tt_q1.fields[i].name == "detail":
+            assert_equal(Int(tt_q1.fields[i].type_id), Int(CKPT_TYPE_SUBRECORD))
+            saw_subrecord_field = True
+    assert_true(saw_subrecord_field)
+
+    # Direct recursive encode/decode + nested forward/backward schema evolution
+    var q1_val = _V15BQuestCompV1(
+        42,
+        Float32(0.75),
+        "Alder Pass",
+        _V15BInnerV1(Float32(3.5), "lantern", _V15BLeafMeta(99, "amber")),
+    )
+    var q1_bytes = encode_struct_tlv(q1_val, schema_version=1, min_reader_version=1)
+    var q2_from_q1 = _V15BQuestCompV2()
+    var q_unk = UnknownFieldBag()
+    var q_dec = decode_struct_tlv(q1_bytes, q2_from_q1, q_unk, reader_version=2)
+    assert_equal(q_dec, 3)  # quest_id, title, detail
+    assert_equal(q2_from_q1.quest_id, 42)
+    assert_equal(q2_from_q1.title, "Alder Pass")
+    assert_true(abs(q2_from_q1.detail.weight - Float32(3.5)) < Float32(1e-5))
+    assert_equal(q2_from_q1.detail.label, "lantern")
+    assert_equal(q2_from_q1.detail.leaf.code, 99)
+    assert_equal(q2_from_q1.detail.leaf.tag_str, "amber")
+    assert_equal(q2_from_q1.detail.bonus_tier, 7)      # defaulted on V1 -> V2!
+    assert_equal(q2_from_q1.reward_gold, Int64(250))   # defaulted on V1 -> V2!
+    assert_equal(q_unk.count(), 1)                     # removed V1 `progress` preserved!
+
+    # 2. (#023) World.snapshot_blob / restore_blob with mode_tag == 3 (table + sparse) + V1 <-> V2 evolution
+    var w_v1 = World()
+    _ = w_v1.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    _ = w_v1.register_schema[_V15BSparseBadgeV1]("SparseBadge", schema_version=1, min_reader_version=1)
+    var e1 = w_v1.spawn_empty()
+    _ = w_v1.insert[_V15BQuestCompV1](
+        e1,
+        _V15BQuestCompV1(
+            101,
+            Float32(0.5),
+            "Watchtower",
+            _V15BInnerV1(Float32(2.25), "brass", _V15BLeafMeta(55, "sigil")),
+        ),
+    )
+    _ = w_v1.insert[_V15BSparseBadgeV1](e1, _V15BSparseBadgeV1(4, "scout"))
+    var snap_v1 = w_v1.snapshot_blob()
+
+    # Forward evolution: V1 snapshot -> V2 World (different component byte sizes!)
+    var w_v2 = World()
+    _ = w_v2.register_schema[_V15BQuestCompV2]("QuestComp", schema_version=2, min_reader_version=1)
+    _ = w_v2.register_schema[_V15BSparseBadgeV2]("SparseBadge", schema_version=2, min_reader_version=1)
+    w_v2.restore_blob(snap_v1)
+    assert_equal(w_v2.live_entities, 1)
+    var q2_ptr = w_v2.get_ptr[_V15BQuestCompV2](e1)
+    assert_true(Bool(q2_ptr))
+    assert_equal(q2_ptr.value()[unsafe_offset=0].quest_id, 101)
+    assert_equal(q2_ptr.value()[unsafe_offset=0].title, "Watchtower")
+    assert_equal(q2_ptr.value()[unsafe_offset=0].detail.label, "brass")
+    assert_equal(q2_ptr.value()[unsafe_offset=0].detail.leaf.code, 55)
+    assert_equal(q2_ptr.value()[unsafe_offset=0].detail.leaf.tag_str, "sigil")
+    assert_equal(q2_ptr.value()[unsafe_offset=0].detail.bonus_tier, 7)
+    assert_equal(q2_ptr.value()[unsafe_offset=0].reward_gold, Int64(250))
+    var b2_ptr = w_v2.get_ptr[_V15BSparseBadgeV2](e1)
+    assert_true(Bool(b2_ptr))
+    assert_equal(b2_ptr.value()[unsafe_offset=0].rank, 4)
+    assert_equal(b2_ptr.value()[unsafe_offset=0].badge_name, "scout")
+    assert_true(b2_ptr.value()[unsafe_offset=0].gilded)
+
+    # Backward evolution: V2 snapshot -> V1 World
+    w_v2.get_ptr_mut[_V15BQuestCompV2](e1).value()[unsafe_offset=0].title = "Watchtower-V2"
+    w_v2.get_ptr_mut[_V15BQuestCompV2](e1).value()[unsafe_offset=0].reward_gold = Int64(999)
+    var snap_v2 = w_v2.snapshot_blob()
+    var w_back_v1 = World()
+    _ = w_back_v1.register_schema[_V15BQuestCompV1]("QuestComp", schema_version=1, min_reader_version=1)
+    _ = w_back_v1.register_schema[_V15BSparseBadgeV1]("SparseBadge", schema_version=1, min_reader_version=1)
+    w_back_v1.restore_blob(snap_v2)
+    var q1_back = w_back_v1.get_ptr[_V15BQuestCompV1](e1)
+    assert_true(Bool(q1_back))
+    assert_equal(q1_back.value()[unsafe_offset=0].quest_id, 101)
+    assert_equal(q1_back.value()[unsafe_offset=0].title, "Watchtower-V2")
+    assert_equal(q1_back.value()[unsafe_offset=0].detail.leaf.tag_str, "sigil")
+    assert_true(abs(q1_back.value()[unsafe_offset=0].progress) < Float32(1e-5))  # default when absent in V2
+
+    # 3. (#023) Scene.save_flscnb_tlv_bytes / load_flscnb_bytes with SchemaRegistry TLV columns + V1->V2 evolution
+    var sc_reg = ComponentRegistry.with_builtins()
+    var sc_save = Scene("v15b-tlv-scene")
+    var packed_sc = sc_save.save_flscnb_tlv_bytes(w_v1, sc_reg)
+    var w_sc_v2 = World()
+    _ = w_sc_v2.register_schema[_V15BQuestCompV2]("QuestComp", schema_version=2, min_reader_version=1)
+    _ = w_sc_v2.register_schema[_V15BSparseBadgeV2]("SparseBadge", schema_version=2, min_reader_version=1)
+    var sc_load = Scene("empty")
+    var sc_ents = sc_load.load_flscnb_bytes(w_sc_v2, sc_reg, packed_sc, clear_existing=True)
+    assert_equal(len(sc_ents), 1)
+    assert_equal(sc_load.name, "v15b-tlv-scene")
+    var sq2 = w_sc_v2.get_ptr[_V15BQuestCompV2](sc_ents[0])
+    assert_true(Bool(sq2))
+    assert_equal(sq2.value()[unsafe_offset=0].quest_id, 101)
+    assert_equal(sq2.value()[unsafe_offset=0].title, "Watchtower")
+    assert_equal(sq2.value()[unsafe_offset=0].detail.leaf.tag_str, "sigil")
+    assert_equal(sq2.value()[unsafe_offset=0].reward_gold, Int64(250))
+    var sb2 = w_sc_v2.get_ptr[_V15BSparseBadgeV2](sc_ents[0])
+    assert_true(Bool(sb2))
+    assert_equal(sb2.value()[unsafe_offset=0].badge_name, "scout")
+    assert_true(sb2.value()[unsafe_offset=0].gilded)
+
+    # 4. (#020) Batched TLS FlintHeap slab refills & zero-alloc World.query_entities_into
+    var bheap = FlintHeap(default_tag=MEM_ASSETS)
+    var pre_refilled = bheap.refill_tls_slab(64, 16)
+    assert_true(pre_refilled >= 16)
+    assert_true(bheap.tcache_refills() >= 1)
+    var batch_ptrs = List[Int](capacity=32)
+    var got_batch = bheap.alloc_batch(64, 32, batch_ptrs, MEM_MESH)
+    assert_equal(got_batch, 32)
+    assert_equal(len(batch_ptrs), 32)
+    assert_equal(bheap.tier1_live_count(MEM_MESH), 32)
+    assert_true(bheap.tcache_hits() >= 32)
+    assert_equal(bheap.free_batch(batch_ptrs), 32)
+    assert_equal(bheap.tier1_live_count(MEM_MESH), 0)
+    assert_equal(bheap.live_bytes(), 0)
+
+    var q_scratch = List[Entity](capacity=8)
+    var q_mask = w_v1.bit_for[_V15BQuestCompV1]()
+    w_v1.query_entities_into(q_mask, q_scratch)
+    assert_equal(len(q_scratch), 1)
+    w_v1.query_entities_into(q_mask, q_scratch)
+    assert_equal(len(q_scratch), 1)
+
+    # 5. (#026 & #099) ui.caption_size does NOT overwrite ui.text_scale + CVAR_FLAG_USER_SETTING flushes settings.json
+    var cv_a11y = CVarRegistry()
+    var gs_a11y = GameSettings("flint_v15b_test_" + String(pid))
+    gs_a11y.register_and_sync_cvars(cv_a11y)
+    var h_ts = cv_a11y.register_float(
+        "ui.text_scale", Float32(1.0), Float32(0.75), Float32(2.0), CVAR_FLAG_ARCHIVE, "text scale"
+    )
+    _ = cv_a11y.set_float(h_ts, Float32(1.25))
+    _ = cv_a11y.set_int(cv_a11y.find_handle("ui.caption_size"), 36)
+    var st_a11y = GamePresentStateResource()
+    sync_input_and_ui_cvars(cv_a11y, st_a11y)
+    assert_equal(st_a11y.hud_accessibility.caption_size, 36)
+    assert_true(
+        abs(st_a11y.hud_accessibility.text_scale - Float32(1.25)) < Float32(1e-4),
+        "ui.caption_size must NOT overwrite ui.text_scale with caption_size / 18.0",
+    )
+
+    # Settings.json flush on CVAR_FLAG_USER_SETTING mutation inside live EngineApp
+    var set_dir = "/tmp/flint_v15b_settings_" + String(pid)
+    assert_true(make_dirs(set_dir))
+    var game_id = "flint_v15b_user_cvar_" + String(pid)
+    var set_app = EngineApp(AppConfig(title="v15b-cvar-set", headless=True, worker_threads=0))
+    set_app.insert_resource[GameSettings](GameSettings(game_id))
+    add_game_plugins(
+        set_app,
+        GameRuntimeConfig(title="v15b-cvar-set", width=320, height=240, headless=True, project_root=set_dir),
+    )
+    set_app.startup()
+    ref scv = set_app.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    _ = scv.set_int(scv.find_handle("ui.caption_size"), 30)
+    _ = scv.set_float(scv.find_handle("ui.text_scale"), Float32(1.4))
+    _ = scv.set_float(scv.find_handle("audio.master"), Float32(0.45))
+    set_app.step_one_frame(Float32(1.0 / 60.0))
+    ref pst = set_app.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0]
+    assert_true(pst.settings_json_saves >= 1)
+    assert_equal(pst.hud_accessibility.caption_size, 30)
+    assert_true(abs(pst.hud_accessibility.text_scale - Float32(1.4)) < Float32(1e-4))
+    var reloaded_gs = GameSettings.load(game_id)
+    assert_equal(reloaded_gs.caption_size, 30)
+    assert_true(abs(reloaded_gs.master_volume - Float32(0.45)) < Float32(1e-2))
+    _ = remove_file(reloaded_gs.path())
+    _ = remove_file(set_dir + "/cvars.cfg")
+
+    # 6. (#025) HotReloadTrustPolicy.release_default enforced on packaged/non-dev builds
+    var pol_res = set_app.resources.get_ptr[HotReloadTrustPolicyResource]()
+    assert_true(Bool(pol_res))
+    assert_true(pol_res.value()[unsafe_offset=0].release_enforced)
+    assert_true(pol_res.value()[unsafe_offset=0].policy.requires_sig_check())
+    var fake_so = set_dir + "/unsigned_guest.so"
+    var fake_so_bytes = List[UInt8](length=16, fill=UInt8(0x7F))
+    assert_true(write_file_durable(fake_so, fake_so_bytes))
+    var hr_default = HotReloadHost()  # even a default unconfigured host must inherit release policy from resources!
+    assert_false(hr_default.load_or_reload(fake_so, set_app.world, set_app.resources))
+    assert_true(hr_default.last_error.find("trust policy") >= 0 or hr_default.last_error.find("trusted_roots") >= 0)
+    var hr_game = create_game_hot_reload_host(set_app)
+    assert_true(hr_game.trust_policy.requires_sig_check())
+    _ = remove_file(fake_so)
+    set_app.shutdown()
+
+    # 7. (#031) CocoaWindow.resize() & toggle_fullscreen() + Win32Window.resize() wired into apply_window_settings
+    var win_res = WindowStateResource(width=800, height=600)
+    var cw = CocoaWindow()
+    cw.width = 800
+    cw.height = 600
+    cw.backing_scale = Float32(2.0)
+    win_res.macos_windows.append(cw^)
+    var ww = Win32Window()
+    ww.width = 800
+    ww.height = 600
+    win_res.win32_windows.append(ww^)
+    var gs_win = GameSettings()
+    gs_win.width = 1600
+    gs_win.height = 900
+    gs_win.fullscreen = False
+    gs_win.vsync = False
+    var vsync_cur = True
+    var vs_changed = apply_window_settings(gs_win, win_res, vsync_cur)
+    assert_true(vs_changed)
+    assert_false(vsync_cur)
+    assert_equal(win_res.macos_windows[0].width, 1600)
+    assert_equal(win_res.macos_windows[0].height, 900)
+    assert_equal(win_res.macos_windows[0].metal_drawable_width, 3200)
+    assert_equal(win_res.macos_windows[0].metal_drawable_height, 1800)
+    assert_true(win_res.macos_windows[0].metal_sync_count >= 1)
+    assert_equal(win_res.win32_windows[0].width, 1600)
+    assert_equal(win_res.win32_windows[0].height, 900)
+    gs_win.fullscreen = True
+    _ = apply_window_settings(gs_win, win_res, vsync_cur)
+    assert_true(win_res.macos_windows[0].fullscreen)
+    assert_true(win_res.win32_windows[0].fullscreen)
+
+    # 8. (#030) Win32 subprocess quoting, OsPipeProcess, OsBackgroundJob & confined-path canonicalization
+    assert_equal(win32_quote_cmdline_arg("plain"), "plain")
+    assert_equal(win32_quote_cmdline_arg("hello world"), '"hello world"')
+    assert_equal(win32_quote_cmdline_arg('a"b\\'), '"a\\"b\\\\"')
+    var wargs = List[String]()
+    wargs.append("C:\\Program Files\\flint.exe")
+    wargs.append("--name")
+    wargs.append("hero 1")
+    assert_equal(win32_build_cmdline(wargs), '"C:\\Program Files\\flint.exe" --name "hero 1"')
+
+    assert_true(win32_is_reserved_device_name("CON"))
+    assert_true(win32_is_reserved_device_name("nul.txt"))
+    assert_true(win32_is_reserved_device_name("COM3"))
+    assert_true(win32_is_reserved_device_name("lpt9.log"))
+    assert_false(win32_is_reserved_device_name("console.txt"))
+
+    var norm_ok = win32_normalize_canonical_path("\\\\?\\c:/proj/assets/../scenes/main.flscn")
+    assert_true(norm_ok[0])
+    assert_equal(norm_ok[1], "C:\\proj\\scenes\\main.flscn")
+    assert_false(win32_normalize_canonical_path("C:\\proj\\file.txt:secret_ads")[0])
+    assert_false(win32_normalize_canonical_path("\\\\evil-host\\share\\a.txt")[0])
+
+    var conf_ok = win32_resolve_confined_path("c:\\GameRoot", "assets/sub/../mesh.glb")
+    assert_true(conf_ok[0])
+    assert_equal(conf_ok[1], "C:\\GameRoot\\assets\\mesh.glb")
+    assert_false(win32_resolve_confined_path("C:\\GameRoot", "..\\outside.txt")[0])
+    assert_false(win32_resolve_confined_path("C:\\GameRoot", "D:\\GameRoot\\a.txt")[0])
+    assert_false(win32_resolve_confined_path("C:\\GameRoot", "assets\\NUL.txt")[0])
+    assert_false(win32_resolve_confined_path("C:\\GameRoot", "assets\\a.txt:ads")[0])
+
+    # Live POSIX OsPipeProcess & OsBackgroundJob execution
+    var pp = OsPipeProcess()
+    var cat_args = List[String]()
+    cat_args.append("/bin/cat")
+    assert_true(pp.spawn(cat_args))
+    var ping_str = String("v15b-pipe-ok")
+    assert_equal(pp.write_stdin(ping_str.as_bytes()), ping_str.byte_length())
+    pp.close_stdin()
+    var acc = List[UInt8]()
+    var exited = False
+    var exit_rc = Int32(-1)
+    for _ in range(100):
+        var chunk = pp.read_stdout_nonblocking(256)
+        for bi in range(len(chunk)):
+            acc.append(chunk[bi])
+        var pe = pp.poll_exit()
+        if pe[0]:
+            exited = True
+            exit_rc = pe[1]
+            # Drain any trailing bytes after exit
+            var tail = pp.read_stdout_nonblocking(256)
+            for bi in range(len(tail)):
+                acc.append(tail[bi])
+            break
+        os_sleep_ms(5)
+    assert_true(exited)
+    assert_equal(Int(exit_rc), 0)
+    assert_equal(String(unsafe_from_utf8=acc), "v15b-pipe-ok")
+    pp.close()
+
+    var bj = OsBackgroundJob()
+    var slp_args = List[String]()
+    slp_args.append("/bin/sleep")
+    slp_args.append("30")
+    assert_true(bj.start(slp_args))
+    assert_true(bj.running)
+    bj.cancel()
+    assert_false(bj.running)
+
+    # 9. (#036) Compile-time Flint Kits EnginePlugin registration (zero runtime .flint/packages string parsing)
+    var kapp = EngineApp(AppConfig(title="v15b-kits", headless=True, worker_threads=0))
+    var kit_added = add_game_plugins_with_kits[_v15b_comptime_kit_registrar](
+        kapp,
+        GameRuntimeConfig(title="v15b-kits", width=128, height=128, headless=True),
+    )
+    assert_equal(kit_added, 1)
+    var kmarker = kapp.resources.get_ptr[_V15BKitMarkerResource]()
+    assert_true(Bool(kmarker))
+    assert_equal(kmarker.value()[unsafe_offset=0].installed_magic, 909)
+    var kreg = kapp.resources.get_ptr[InstalledKitPluginsResource]()
+    assert_true(Bool(kreg))
+    assert_true(kreg.value()[unsafe_offset=0].compile_time_registered)
+    assert_equal(kreg.value()[unsafe_offset=0].installed_plugin_count, 1)
+    assert_true(kreg.value()[unsafe_offset=0].has_plugin("V15BTestKitPlugin"))
+    kapp.shutdown()
+
+    print("  [PASS] (16) v15-B: Recursive SchemaRegistry TLV (#023), World mode_tag==3 & Scene evolution, batched TLS FlintHeap (#020), CVar settings.json & a11y fix (#026/#099), release trust default (#025), Cocoa/Win32 resize (#031), Win32 subprocess/confined-FS (#030) & compile-time Kits (#036)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -4138,4 +4666,5 @@ def main() raises:
     test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime()
     test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile()
+    test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

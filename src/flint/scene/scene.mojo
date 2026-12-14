@@ -1382,23 +1382,41 @@ struct Prefab(Copyable, Movable):
     ) raises -> Int:
         """Live-propagates base prefab component updates to all matching `PrefabInstanceComponent`
         entities in `world`, while re-applying each entity's preserved `overrides` on top!"""
-        if world.find_component_by_hash(PrefabInstanceComponent.COMPONENT_ID) < 0:
+        var pf_tid = world.find_component_by_hash(PrefabInstanceComponent.COMPONENT_ID)
+        if pf_tid < 0:
             return 0
+        # Traverse matching archetypes directly via `comp_to_archetypes` instead of allocating a
+        # full-world `query_entities` vector, collecting only entities belonging to `self.name`.
+        var match_ents = List[Entity]()
+        var match_slots = List[Int]()
+        var match_ovs = List[List[PrefabOverride]]()
+        if pf_tid < len(world.comp_to_archetypes):
+            ref cand_archs = world.comp_to_archetypes[pf_tid]
+            for ai in range(len(cand_archs)):
+                ref arch = world.archetypes[cand_archs[ai]]
+                var col_idx = arch.col_index(pf_tid)
+                if col_idx < 0:
+                    continue
+                for ch in range(len(arch.chunks)):
+                    ref chunk = arch.chunks[ch]
+                    if chunk.count <= 0:
+                        continue
+                    var pf_col = chunk.column_typed_ptr[PrefabInstanceComponent](col_idx)
+                    for r in range(chunk.count):
+                        ref pfc = pf_col[unsafe_offset=r]
+                        if pfc.prefab_name != self.name:
+                            continue
+                        var nslot = pfc.node_slot
+                        if nslot < 0 or nslot >= len(self.nodes):
+                            continue
+                        match_ents.append(chunk.entities[r])
+                        match_slots.append(nslot)
+                        match_ovs.append(pfc.overrides.copy())
         var updated = 0
-        var pf_mask = world.bit_for[PrefabInstanceComponent]()
-        var ents = world.query_entities(pf_mask)
-        for ei in range(len(ents)):
-            var e = ents[ei]
-            var pf_opt = world.get_ptr[PrefabInstanceComponent](e)
-            if not pf_opt:
-                continue
-            ref pfc = pf_opt.value()[unsafe_offset=0]
-            if pfc.prefab_name != self.name:
-                continue
-            var nslot = pfc.node_slot
-            if nslot < 0 or nslot >= len(self.nodes):
-                continue
-            var saved_ovs = pfc.overrides.copy()
+        for mi in range(len(match_ents)):
+            var e = match_ents[mi]
+            var nslot = match_slots[mi]
+            ref saved_ovs = match_ovs[mi]
             for c in range(len(self.nodes[nslot].schema_names)):
                 _apply_json_component_str(
                     world,
@@ -2173,21 +2191,74 @@ struct Scene(Movable):
         registry: ComponentRegistry,
         extra_unknown: UnknownFieldBag = UnknownFieldBag(),
     ) -> List[UInt8]:
-        """Serializes `world` into an LZ4-packed `SchemaTlv` `.flscnb` container with embedded `TypeTreeSchema`."""
+        """Serializes `world` into an LZ4-packed `SchemaTlv` `.flscnb` container with embedded
+        `TypeTreeSchema` and direct `SchemaRegistry` TLV component columns (#023)."""
         comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
         comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
         comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
-        var inner_packed = self.save_flscnb_bytes(world, registry)
+        comptime TAG_SCHEMA_TLV_COLS = schema_tag["schema_tlv_columns"]()
+        var ents = _collect_sorted_world_entities(world)
+        var inner_packed = self.save_flscnb_entities(world, registry, ents)
         var inner_raw = lz4_unpack(inner_packed)
         var tt = TypeTreeSchema("FlintSceneBinary", schema_version=SCENE_SCHEMA_VERSION, min_reader_version=1)
         tt.add_field_comptime["scene_name"](CKPT_TYPE_STRING, 1)
         tt.add_field_comptime["entity_count"](CKPT_TYPE_I64, 1)
         tt.add_field_comptime["flscnb_blob"](CKPT_TYPE_BYTES, 1)
+        tt.add_field_comptime["schema_tlv_columns"](CKPT_TYPE_BYTES, 2)
         var tlv = SchemaTlvWriter(SCENE_SCHEMA_VERSION)
         tlv.write_type_tree(tt)
         tlv.write_string(TAG_SCENE_NAME, self.name)
-        tlv.write_int(TAG_ENTITY_CNT, world.live_entities)
+        tlv.write_int(TAG_ENTITY_CNT, len(ents))
         tlv.write_bytes(TAG_FLSCNB_BLOB, inner_raw)
+
+        # Serialize all `world.schema_registry` components as self-describing TLV columns (#023).
+        if world.schema_registry.count() > 0 and len(ents) > 0:
+            var col_writer = BlobWriter()
+            col_writer.begin(fourcc("STLV"), 1)
+            var active_hashes = List[UInt64]()
+            var active_tids = List[Int]()
+            for ci in range(len(world.schema_registry.codecs)):
+                var chash = world.schema_registry.codecs[ci].type_hash
+                var tid = world.find_component_by_hash(chash)
+                if tid < 0:
+                    continue
+                var any_ent = False
+                for slot in range(len(ents)):
+                    if world.has_by_type_id(ents[slot], tid):
+                        any_ent = True
+                        break
+                if any_ent:
+                    active_hashes.append(chash)
+                    active_tids.append(tid)
+            col_writer.u32(UInt32(len(active_hashes)))
+            for ai in range(len(active_hashes)):
+                var chash = active_hashes[ai]
+                var tid = active_tids[ai]
+                var slots = List[Int]()
+                var payloads = List[List[UInt8]]()
+                for slot in range(len(ents)):
+                    var ptr = world.get_raw_ptr(ents[slot], tid)
+                    if ptr == 0:
+                        continue
+                    try:
+                        var encoded = world.schema_registry.encode_raw_by_hash(chash, ptr)
+                        slots.append(slot)
+                        payloads.append(encoded^)
+                    except:
+                        pass
+                col_writer.u64(chash)
+                col_writer.text(world.schema_registry.schema_name_by_hash(chash))
+                col_writer.u32(UInt32(len(slots)))
+                for si in range(len(slots)):
+                    col_writer.u32(UInt32(slots[si]))
+                    var plen = len(payloads[si])
+                    col_writer.u32(UInt32(plen))
+                    if plen > 0:
+                        col_writer.write_bytes_raw(Int(payloads[si].unsafe_ptr()), plen)
+            col_writer.end()
+            if len(active_hashes) > 0:
+                tlv.write_bytes(TAG_SCHEMA_TLV_COLS, col_writer.data)
+
         if self.preserved_unknown_fields.count() > 0:
             tlv.write_unknown_bag(self.preserved_unknown_fields)
         if extra_unknown.count() > 0:
@@ -2213,6 +2284,7 @@ struct Scene(Movable):
         if len(raw) == 0:
             raise Error("corrupted or invalid LZ4 frame in .flscnb")
         var captured_unknown = UnknownFieldBag()
+        var schema_tlv_cols_raw = List[UInt8]()
         var is_tlv = (
             len(raw) >= 4
             and (
@@ -2227,6 +2299,7 @@ struct Scene(Movable):
             comptime TAG_SCENE_NAME = schema_tag["scene_name"]()
             comptime TAG_ENTITY_CNT = schema_tag["entity_count"]()
             comptime TAG_FLSCNB_BLOB = schema_tag["flscnb_blob"]()
+            comptime TAG_SCHEMA_TLV_COLS = schema_tag["schema_tlv_columns"]()
             var tlv = SchemaTlvReader(raw^)
             tlv.validate_reader_version(reader_version, "Scene.load_flscnb_bytes")
             _ = tlv.read_string(TAG_SCENE_NAME, "")
@@ -2234,6 +2307,8 @@ struct Scene(Movable):
             var inner = tlv.read_bytes(TAG_FLSCNB_BLOB)
             if len(inner) == 0:
                 raise Error("missing flscnb_blob payload in .flscnb TLV envelope")
+            if tlv.has_field(TAG_SCHEMA_TLV_COLS):
+                schema_tlv_cols_raw = tlv.read_bytes(TAG_SCHEMA_TLV_COLS)
             captured_unknown = tlv.extract_unknown_fields()
             raw = inner^
         var reader = BlobReader(raw^)
@@ -2328,6 +2403,7 @@ struct Scene(Movable):
                     raise Error("cycle or invalid parent in .flscnb")
 
         registry.ensure_registered_in_world(world)
+        var final_spawned: List[Entity]
         if clear_existing:
             if resolve_slots and not legacy_v1:
                 for ci in range(len(registry.entries)):
@@ -2337,30 +2413,68 @@ struct Scene(Movable):
                                 registry.resolve_entity_slots(ci, staging, spawned[slot], spawned)
             var snap = staging.snapshot_blob()
             world.restore_blob(snap)
-            self.name = new_name
-            self.preserved_unknown_fields = captured_unknown^
-            return spawned^
+            final_spawned = spawned^
+        else:
+            # Single-pass merge from validated staging World into live `world` (zero BlobReader re-decoding).
+            var live_spawned = world.merge_from_staged(staging, spawned)
+            for slot in range(count):
+                if world.has[Parent](live_spawned[slot]):
+                    _ = world.remove[Parent](live_spawned[slot])
+                if world.has[Children](live_spawned[slot]):
+                    _ = world.remove[Children](live_spawned[slot])
+            for slot in range(count):
+                var p = parent_slots[slot]
+                if p >= 0 and p < count:
+                    _ = set_parent(world, live_spawned[slot], live_spawned[p])
+            if resolve_slots and not legacy_v1:
+                for ci in range(len(registry.entries)):
+                    if registry.entries[ci].has_slot_hooks:
+                        for slot in range(count):
+                            if registry.has_on_entity(ci, world, live_spawned[slot]):
+                                registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
+            final_spawned = live_spawned^
 
-        # Single-pass merge from validated staging World into live `world` (zero BlobReader re-decoding).
-        var live_spawned = world.merge_from_staged(staging, spawned)
-        for slot in range(count):
-            if world.has[Parent](live_spawned[slot]):
-                _ = world.remove[Parent](live_spawned[slot])
-            if world.has[Children](live_spawned[slot]):
-                _ = world.remove[Children](live_spawned[slot])
-        for slot in range(count):
-            var p = parent_slots[slot]
-            if p >= 0 and p < count:
-                _ = set_parent(world, live_spawned[slot], live_spawned[p])
-        if resolve_slots and not legacy_v1:
-            for ci in range(len(registry.entries)):
-                if registry.entries[ci].has_slot_hooks:
-                    for slot in range(count):
-                        if registry.has_on_entity(ci, world, live_spawned[slot]):
-                            registry.resolve_entity_slots(ci, world, live_spawned[slot], live_spawned)
+        # Apply SchemaRegistry TLV component columns (`TAG_SCHEMA_TLV_COLS`, #023) onto `final_spawned`.
+        if len(schema_tlv_cols_raw) > 0:
+            var col_reader = BlobReader(schema_tlv_cols_raw^)
+            var cver = col_reader.enter(fourcc("STLV"), 1)
+            if cver != 1 or col_reader.failed:
+                raise Error("corrupted STLV schema column block in .flscnb")
+            var num_cols = Int(col_reader.u32())
+            if col_reader.failed or num_cols < 0 or num_cols > 65536:
+                raise Error("invalid STLV column count in .flscnb")
+            for _ in range(num_cols):
+                var chash = col_reader.u64()
+                var _sname = col_reader.text()
+                var n_entries = Int(col_reader.u32())
+                if col_reader.failed or n_entries < 0 or n_entries > count:
+                    raise Error("corrupted STLV column header in .flscnb")
+                for _ in range(n_entries):
+                    var slot = Int(col_reader.u32())
+                    var plen = Int(col_reader.u32())
+                    if (
+                        col_reader.failed
+                        or slot < 0
+                        or slot >= len(final_spawned)
+                        or plen < 0
+                        or plen > max(0, col_reader.limit() - col_reader.offset)
+                    ):
+                        raise Error("corrupted STLV component entry in .flscnb")
+                    var pbuf = List[UInt8](length=plen, fill=0)
+                    if plen > 0:
+                        if not col_reader.read_bytes_raw(Int(pbuf.unsafe_ptr()), plen):
+                            raise Error("truncated STLV component payload in .flscnb")
+                    var row_unk = UnknownFieldBag()
+                    _ = world.insert_schema_tlv_raw(
+                        final_spawned[slot], chash, pbuf, row_unk
+                    )
+            col_reader.leave()
+            if col_reader.failed:
+                raise Error("truncated STLV column tail in .flscnb")
+
         self.name = new_name
         self.preserved_unknown_fields = captured_unknown^
-        return live_spawned^
+        return final_spawned^
 
     def load_flscnb_file(
         mut self,

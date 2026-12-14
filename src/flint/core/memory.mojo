@@ -812,6 +812,7 @@ comptime _SLAB_STAT_LINE: Int = 17
 comptime _SLAB_STAT_TCACHE_HITS: Int = 0
 comptime _SLAB_STAT_TCACHE_FLUSHES: Int = 1
 comptime _SLAB_STAT_MED_ALLOCS: Int = 2
+comptime _SLAB_STAT_TCACHE_REFILLS: Int = 3
 
 # Lock-free per-worker TLS tcache magazine constants (stored inside _WORKER_TLS_KEY_GLOBAL page)
 comptime _TCACHE_SMALL_BATCH: Int = 8
@@ -1135,7 +1136,122 @@ struct SlabAllocatorView(Copyable, Movable):
             _ = self._stat_word(_SLAB_STAT_MED_ALLOCS)[unsafe_offset=0].fetch_add(1)
         if stash_cnt > 0 and tslot >= 0:
             _tls_tcache_prepend_chain_slot(rec, tslot, self.ctrl_addr, aid, cls, stash_head, stash_cnt)
+            _ = self._stat_word(_SLAB_STAT_TCACHE_REFILLS)[unsafe_offset=0].fetch_add(1)
         return result
+
+    def tls_refill_class(self, cls: Int, max_batch: Int = 0) -> Int:
+        """Refills the calling thread's TLS tcache magazine for `cls` in a single central lock
+        acquisition (#020). Returns the number of slots moved into TLS."""
+        if self.ctrl_addr == 0 or cls < 0 or cls >= SLAB_TOTAL_CLASS_COUNT:
+            return 0
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var rec = _get_or_create_worker_tls_record()
+        if rec == 0 or aid <= 0:
+            return 0
+        var tslot = _tls_tcache_bind_slot(rec, self.ctrl_addr, aid)
+        if tslot < 0:
+            return 0
+        var cap = _tcache_cap_for(cls)
+        var cur_cnt = _tls_tcache_count_slot(rec, tslot, cls)
+        var want = max_batch if max_batch > 0 else _tcache_batch_for(cls)
+        var room = max(0, min(want, cap - cur_cnt))
+        if room <= 0:
+            return 0
+
+        var lck = self._class_word(cls, _SLAB_CL_LOCK)
+        _spin_lock_word(lck)
+        var head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        if head == 0:
+            if not self._refill_class_locked(cls):
+                _spin_unlock_word(lck)
+                return 0
+            head = Int(self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].load[ordering=Ordering.RELAXED]())
+        var stash_head = 0
+        var stash_cnt = 0
+        var cur = head
+        while cur != 0 and stash_cnt < room:
+            var item = cur
+            cur = Int(Pointer[Int64, MutAnyOrigin](unsafe_from_address=item)[unsafe_offset=0])
+            Pointer[Int64, MutAnyOrigin](unsafe_from_address=item)[unsafe_offset=0] = Int64(stash_head)
+            stash_head = item
+            stash_cnt += 1
+        self._class_word(cls, _SLAB_CL_HEAD)[unsafe_offset=0].store[ordering=Ordering.RELAXED](Int64(cur))
+        if stash_cnt > 0:
+            _ = self._class_word(cls, _SLAB_CL_FREE)[unsafe_offset=0].fetch_sub(Int64(stash_cnt))
+        _spin_unlock_word(lck)
+
+        if stash_cnt > 0:
+            _tls_tcache_prepend_chain_slot(rec, tslot, self.ctrl_addr, aid, cls, stash_head, stash_cnt)
+            _ = self._stat_word(_SLAB_STAT_TCACHE_REFILLS)[unsafe_offset=0].fetch_add(1)
+        return stash_cnt
+
+    def alloc_batch(self, bytes: Int, count: Int, mut out: List[Int]) -> Int:
+        """Allocates up to `count` slots of `bytes` using batched TLS tcache refills and a single
+        batched atomic live/total update per call (#020). Appends pointers to `out`."""
+        if self.ctrl_addr == 0 or bytes <= 0 or count <= 0:
+            return 0
+        var cls = _slab_class_for(bytes)
+        if cls < 0:
+            var got = 0
+            for _ in range(count):
+                var p = self.alloc(bytes)
+                if p == 0:
+                    break
+                out.append(p)
+                got += 1
+            return got
+
+        var aid = self._meta_word(_SLAB_META_ALLOC_ID)[unsafe_offset=0].load[ordering=Ordering.RELAXED]()
+        var rec = _get_or_create_worker_tls_record()
+        if rec == 0 or aid <= 0:
+            var got = 0
+            for _ in range(count):
+                var p = self.alloc(bytes)
+                if p == 0:
+                    break
+                out.append(p)
+                got += 1
+            return got
+
+        var tslot = _tls_tcache_bind_slot(rec, self.ctrl_addr, aid)
+        if tslot < 0:
+            var got = 0
+            for _ in range(count):
+                var p = self.alloc(bytes)
+                if p == 0:
+                    break
+                out.append(p)
+                got += 1
+            return got
+
+        var got = 0
+        var hits = 0
+        var cap = _tcache_cap_for(cls)
+        var batch_sz = max(_tcache_batch_for(cls), min(cap, count))
+        while got < count:
+            var cur_cnt = _tls_tcache_count_slot(rec, tslot, cls)
+            if cur_cnt == 0:
+                var refilled = self.tls_refill_class(cls, min(cap, max(batch_sz, count - got)))
+                if refilled <= 0:
+                    break
+            var take = min(count - got, _tls_tcache_count_slot(rec, tslot, cls))
+            for _ in range(take):
+                var ptr = _tls_tcache_try_pop(rec, self.ctrl_addr, aid, cls)
+                if ptr == 0:
+                    break
+                var shdr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=ptr - _SLAB_SLOT_HDR_BYTES)
+                shdr[unsafe_offset=0] = _SLAB_MAGIC_LIVE | UInt64(cls)
+                out.append(ptr)
+                got += 1
+                hits += 1
+        if got > 0:
+            _ = self._class_word(cls, _SLAB_CL_LIVE)[unsafe_offset=0].fetch_add(Int64(got))
+            _ = self._class_word(cls, _SLAB_CL_TOTAL)[unsafe_offset=0].fetch_add(Int64(got))
+            if hits > 0:
+                _ = self._stat_word(_SLAB_STAT_TCACHE_HITS)[unsafe_offset=0].fetch_add(Int64(hits))
+            if cls >= SLAB_CLASS_COUNT:
+                _ = self._stat_word(_SLAB_STAT_MED_ALLOCS)[unsafe_offset=0].fetch_add(Int64(got))
+        return got
 
     def free(self, ptr: Int) -> Bool:
         """Returns `ptr` to the calling thread's lock-free TLS tcache magazine (or central/munmap)."""
@@ -1304,6 +1420,20 @@ struct SlabPageAllocator(Movable):
         if self.ctrl_addr == 0:
             return 0
         return Int(self._stat_word(_SLAB_STAT_TCACHE_HITS)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+
+    def tcache_refills(self) -> Int:
+        if self.ctrl_addr == 0:
+            return 0
+        return Int(self._stat_word(_SLAB_STAT_TCACHE_REFILLS)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+
+    def refill_tls_class(self, bytes: Int, max_batch: Int = 0) -> Int:
+        var cls = _slab_class_for(bytes)
+        if cls < 0:
+            return 0
+        return self.view().tls_refill_class(cls, max_batch)
+
+    def alloc_batch(self, bytes: Int, count: Int, mut out: List[Int]) -> Int:
+        return self.view().alloc_batch(bytes, count, out)
 
     def medium_allocations(self) -> Int:
         if self.ctrl_addr == 0:
@@ -2339,6 +2469,79 @@ struct FlintHeap(Movable):
     def alloc(self, bytes: Int, tag: Int = -1) -> Int:
         """Allocates `bytes` under `tag` and returns its 16-byte aligned base address (or 0 on OOM)."""
         return self.alloc_tagged(bytes, tag).ptr
+
+    def tcache_hits(self) -> Int:
+        return self.slab.tcache_hits()
+
+    def tcache_refills(self) -> Int:
+        return self.slab.tcache_refills()
+
+    def refill_tls_slab(self, bytes: Int, batch: Int = 0) -> Int:
+        """Pre-populates the calling thread's lock-free TLS slab magazine for `bytes`'s size class
+        in a single central lock acquisition (#020)."""
+        if bytes <= 0 or bytes > FLINT_HEAP_SLAB_MAX or self._state_addr == 0:
+            return 0
+        return self.slab.refill_tls_class(bytes, batch)
+
+    def alloc_batch(self, bytes: Int, count: Int, mut out: List[Int], tag: Int = -1) -> Int:
+        """Batched TLS slab allocation for `count` objects of `bytes` under `tag` (#020).
+
+        For Tier-1 slab allocations (`<= FLINT_HEAP_SLAB_MAX`), refills the calling thread's TLS
+        tcache magazine in batches and amortizes tag/live atomic accounting to O(1) per batch.
+        """
+        if bytes <= 0 or count <= 0 or self._state_addr == 0:
+            return 0
+        var use_tag = tag if tag >= 0 else self.default_tag
+        if bytes > FLINT_HEAP_SLAB_MAX:
+            var got = 0
+            for _ in range(count):
+                var p = self.alloc(bytes, use_tag)
+                if p == 0:
+                    break
+                out.append(p)
+                got += 1
+            return got
+
+        var start_len = len(out)
+        var got = self.slab.alloc_batch(bytes, count, out)
+        if got <= 0:
+            return 0
+        var tag_byte = (
+            UInt64(use_tag + 1) & UInt64(0xFF)
+            if (use_tag >= 0 and use_tag <= MEM_DOMAIN_GTT)
+            else UInt64(0)
+        )
+        var total_payload = 0
+        for i in range(got):
+            var ptr = out[start_len + i]
+            var shdr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=ptr - _SLAB_SLOT_HDR_BYTES)
+            var slot_payload = Int(shdr[unsafe_offset=1] & UInt64(0xFFFFFFFF))
+            shdr[unsafe_offset=1] = (tag_byte << 32) | UInt64(slot_payload)
+            total_payload += slot_payload
+        if use_tag >= 0 and use_tag <= MEM_DOMAIN_GTT and memory_install():
+            mem_add(use_tag, total_payload, got)
+        if self._lock_addr != 0:
+            if use_tag >= 0 and use_tag < MEM_TAGS:
+                var t1_off = _FH_T1_TAG_BASE + use_tag * _FH_T1_TAG_STRIDE
+                var new_t1 = Int(
+                    _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_LIVE_OFF)[unsafe_offset=0].fetch_add(
+                        Int64(total_payload)
+                    )
+                ) + total_payload
+                _raise_peak_at(self._lock_addr, t1_off + _FH_T1_PEAK_OFF, new_t1)
+                _ = _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_ALLOCS_OFF)[unsafe_offset=0].fetch_add(Int64(got))
+                _ = _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_COUNT_OFF)[unsafe_offset=0].fetch_add(Int64(got))
+            _ = _fh_atomic_word(self._lock_addr, _FH_SLAB_ALLOCS_OFF)[unsafe_offset=0].fetch_add(Int64(got))
+            self._atomic_add_live(total_payload)
+        return got
+
+    def free_batch(self, ptrs: List[Int]) -> Int:
+        """Frees a batch of `FlintHeap` pointers, returning the number of successfully freed blocks."""
+        var freed = 0
+        for i in range(len(ptrs)):
+            if self.free(ptrs[i]):
+                freed += 1
+        return freed
 
     def tier_of(self, ptr: Int) -> Int:
         """Identifies the tier of `ptr` directly from its 16-byte inline header (zero hash lookup)."""
