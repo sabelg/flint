@@ -5,15 +5,15 @@ Provides:
   `Events[PhysicsEvent]` and `Events[TriggerEvent]` swapped via `EngineApp.add_event_swap_hook`.
 - `PhysicsSyncStateResource`: entity <-> body_id / slot tracking and last-synced
   transform cache for despawn cleanup and teleport detection.
-- 7 `SerializableComponent` ECS schemas with explicit `world.set_component_binary_hooks`
+- `SerializableComponent` ECS schemas with explicit `world.set_component_binary_hooks`
   for every non-trivial struct (zero Clone Vault dependency):
   `RigidBodyComponent`, `ColliderComponent`, `JointComponent`,
   `CharacterControllerComponent`, `VehicleComponent`, `Aero6DofComponent`,
-  `ClothMeshComponent`.
+  `TearableClothComponent`, `TearableRopeComponent`, `TetSoftBodyComponent`.
 - `register_physics_components(mut world: World)` & `register_physics_codecs(mut reg: ComponentRegistry)`.
 - `PhysicsPlugin(gravity=9.81)`: inserts `PhysicsWorld` directly as a `Resource`,
   materializes/despawns & syncs transforms in `STAGE_PRE_UPDATE`, steps
-  `CharacterController`, `VehicleChassis`, `Aero6DofState`, `ParticleMesh`, and
+  `CharacterController`, `VehicleChassis`, `Aero6DofState`, tearable cloth/rope/tet soft bodies, and
   `PhysicsWorld.step(dt, pool_addr)` in `STAGE_FIXED_UPDATE`.
 """
 from std.collections import Dict, List
@@ -83,7 +83,7 @@ from flint.physics.world import (
     TriggerVolume,
     compute_shape_inertia,
 )
-from flint.physics.xpbd import ParticleChain, ParticleMesh, RigidAttachment
+from flint.physics.xpbd import RigidAttachment
 from flint.physics.xpbd_tear import (
     ClothAnchor,
     ClothBendConstraint,
@@ -325,24 +325,6 @@ struct _TrackedAeroSync(Copyable, ImplicitlyCopyable, Movable):
         self.body_id = body_id
 
 
-struct _TrackedClothSync(Copyable, ImplicitlyCopyable, Movable):
-    var entity_bits: UInt64
-    var cloth_slot: Int
-
-    def __init__(out self, entity_bits: UInt64 = 0, cloth_slot: Int = -1):
-        self.entity_bits = entity_bits
-        self.cloth_slot = cloth_slot
-
-
-struct _TrackedRopeSync(Copyable, ImplicitlyCopyable, Movable):
-    var entity_bits: UInt64
-    var chain_slot: Int
-
-    def __init__(out self, entity_bits: UInt64 = 0, chain_slot: Int = -1):
-        self.entity_bits = entity_bits
-        self.chain_slot = chain_slot
-
-
 struct _TrackedTriggerSync(Copyable, ImplicitlyCopyable, Movable):
     var entity_bits: UInt64
     var trigger_id: Int
@@ -467,9 +449,7 @@ struct PhysicsSyncStateResource(Resource, Movable):
     var trigger_to_entity: Dict[Int, UInt64]
     var tracked_vehicles: List[_TrackedVehicleSync]
     var tracked_aeros: List[_TrackedAeroSync]
-    var tracked_cloths: List[_TrackedClothSync]
-    var tracked_ropes: List[_TrackedRopeSync]
-    var tracked_tear_cloths: List[_TrackedTearSlotSync]
+    var tracked_cloths: List[_TrackedTearSlotSync]
     var tracked_tear_ropes: List[_TrackedTearSlotSync]
     var tracked_tet_meshes: List[_TrackedTearSlotSync]
     var tracked_triggers: List[_TrackedTriggerSync]
@@ -484,9 +464,7 @@ struct PhysicsSyncStateResource(Resource, Movable):
         self.trigger_to_entity = Dict[Int, UInt64]()
         self.tracked_vehicles = List[_TrackedVehicleSync]()
         self.tracked_aeros = List[_TrackedAeroSync]()
-        self.tracked_cloths = List[_TrackedClothSync]()
-        self.tracked_ropes = List[_TrackedRopeSync]()
-        self.tracked_tear_cloths = List[_TrackedTearSlotSync]()
+        self.tracked_cloths = List[_TrackedTearSlotSync]()
         self.tracked_tear_ropes = List[_TrackedTearSlotSync]()
         self.tracked_tet_meshes = List[_TrackedTearSlotSync]()
         self.tracked_triggers = List[_TrackedTriggerSync]()
@@ -495,11 +473,11 @@ struct PhysicsSyncStateResource(Resource, Movable):
 
     def record_tear_cloth(mut self, entity: Entity, slot: Int):
         var bits = entity.to_bits()
-        for i in range(len(self.tracked_tear_cloths)):
-            if self.tracked_tear_cloths[i].entity_bits == bits:
-                self.tracked_tear_cloths[i].slot = slot
+        for i in range(len(self.tracked_cloths)):
+            if self.tracked_cloths[i].entity_bits == bits:
+                self.tracked_cloths[i].slot = slot
                 return
-        self.tracked_tear_cloths.append(_TrackedTearSlotSync(bits, slot))
+        self.tracked_cloths.append(_TrackedTearSlotSync(bits, slot))
 
     def record_tear_rope(mut self, entity: Entity, slot: Int):
         var bits = entity.to_bits()
@@ -642,22 +620,6 @@ struct PhysicsSyncStateResource(Resource, Movable):
                 self.tracked_aeros[i].body_id = body_id
                 return
         self.tracked_aeros.append(_TrackedAeroSync(bits, aero_slot, body_id))
-
-    def record_cloth(mut self, entity: Entity, cloth_slot: Int):
-        var bits = entity.to_bits()
-        for i in range(len(self.tracked_cloths)):
-            if self.tracked_cloths[i].entity_bits == bits:
-                self.tracked_cloths[i].cloth_slot = cloth_slot
-                return
-        self.tracked_cloths.append(_TrackedClothSync(bits, cloth_slot))
-
-    def record_rope(mut self, entity: Entity, chain_slot: Int):
-        var bits = entity.to_bits()
-        for i in range(len(self.tracked_ropes)):
-            if self.tracked_ropes[i].entity_bits == bits:
-                self.tracked_ropes[i].chain_slot = chain_slot
-                return
-        self.tracked_ropes.append(_TrackedRopeSync(bits, chain_slot))
 
     def record_trigger(mut self, entity: Entity, trigger_id: Int):
         var bits = entity.to_bits()
@@ -1619,287 +1581,6 @@ struct Aero6DofComponent(SerializableComponent, ImplicitlyCopyable):
         return Self(st, Aero6DofConfig(), ctrl, Vec3(-1.0, -1.0, -1.0), CollisionFilter(), ccd, -1)
 
 
-struct ClothMeshComponent(SerializableComponent):
-    """XPBD `ParticleMesh` + `RigidAttachment` cloth component coupled into `PhysicsWorld`."""
-    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.ClothMeshComponent")
-    comptime STORAGE_MODE: Int = STORAGE_TABLE
-    comptime SCHEMA_NAME: StaticString = "ClothMeshComponent"
-    comptime SCHEMA_FOURCC: UInt32 = fourcc("PCLT")
-    comptime SCHEMA_VERSION: Int = 2
-
-    var mesh: ParticleMesh
-    var attachments: List[RigidAttachment]
-    var substeps: Int
-    var iterations: Int
-    var filter: CollisionFilter
-    var wind: Vec3
-    var cloth_slot: Int
-    var grid_cols: Int
-    var grid_rows: Int
-
-    def __init__(
-        out self,
-        var mesh: ParticleMesh,
-        var attachments: List[RigidAttachment] = List[RigidAttachment](),
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-        wind: Vec3 = Vec3(),
-        cloth_slot: Int = -1,
-        grid_cols: Int = 0,
-        grid_rows: Int = 0,
-    ):
-        self.mesh = mesh^
-        self.attachments = attachments^
-        self.substeps = substeps
-        self.iterations = iterations
-        self.filter = filter
-        self.wind = wind
-        self.cloth_slot = cloth_slot
-        self.grid_cols = max(0, grid_cols)
-        self.grid_rows = max(0, grid_rows)
-
-    def __init__(out self):
-        self.mesh = ParticleMesh()
-        self.attachments = List[RigidAttachment]()
-        self.substeps = 4
-        self.iterations = 2
-        self.filter = CollisionFilter()
-        self.wind = Vec3()
-        self.cloth_slot = -1
-        self.grid_cols = 0
-        self.grid_rows = 0
-
-    @staticmethod
-    def banner(
-        origin: Vec3,
-        width: Float32 = 1.4,
-        height: Float32 = 2.0,
-        cols: Int = 8,
-        rows: Int = 10,
-        mass_per_node: Float32 = 0.08,
-        compliance: Float32 = 0.0005,
-        pin_top_row: Bool = True,
-        wind: Vec3 = Vec3(0.0, 0.0, 0.0),
-    ) -> Self:
-        """Builds a regular grid XPBD cloth banner hanging down `-Y` from `origin` along `+X`."""
-        var nc = max(2, cols)
-        var nr = max(2, rows)
-        var pm = ParticleMesh()
-        pm.damping = Float32(0.45)
-        pm.wind_drag = Float32(1.85)
-        pm.gravity_scale = Float32(1.0)
-        var dx = width / Float32(nc - 1)
-        var dy = height / Float32(nr - 1)
-        for r in range(nr):
-            for c in range(nc):
-                var px = origin.x + (Float32(c) - Float32(nc - 1) * Float32(0.5)) * dx
-                var py = origin.y - Float32(r) * dy
-                var pz = origin.z
-                var m = Float32(0.0) if (pin_top_row and r == 0) else mass_per_node
-                _ = pm.add_particle(Vec3(px, py, pz), m, Float32(0.03))
-        for r in range(nr):
-            for c in range(nc):
-                var idx = r * nc + c
-                if c + 1 < nc:
-                    pm.add_link(idx, idx + 1, compliance)
-                if r + 1 < nr:
-                    pm.add_link(idx, idx + nc, compliance)
-                if c + 1 < nc and r + 1 < nr:
-                    pm.add_link(idx, idx + nc + 1, compliance * Float32(2.0))
-                    pm.add_link(idx + 1, idx + nc, compliance * Float32(2.0))
-                if c + 2 < nc:
-                    pm.add_link(idx, idx + 2, compliance * Float32(4.0))
-                if r + 2 < nr:
-                    pm.add_link(idx, idx + 2 * nc, compliance * Float32(4.0))
-        return Self(pm^, wind=wind, grid_cols=nc, grid_rows=nr)
-
-    def write_bin(self, mut out: BlobWriter):
-        self.mesh.serialize(out)
-        out.integer(len(self.attachments))
-        for i in range(len(self.attachments)):
-            self.attachments[i].serialize(out)
-        out.integer(self.substeps)
-        out.integer(self.iterations)
-        _write_filter(out, self.filter)
-        out.vec3(self.wind)
-        out.integer(self.cloth_slot)
-        out.integer(self.grid_cols)
-        out.integer(self.grid_rows)
-
-    @staticmethod
-    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        var m = ParticleMesh()
-        m.deserialize(reader)
-        var na = reader.integer()
-        if reader.failed or na < 0 or na > 1 << 16 or na > max(0, reader.limit() - reader.offset) // 52:
-            raise Error("ClothMeshComponent: invalid attachment count")
-        var atts = List[RigidAttachment](capacity=na)
-        for _ in range(na):
-            var a = RigidAttachment(0, -1, Vec3())
-            a.deserialize(reader)
-            atts.append(a)
-        var sub = reader.integer()
-        var iters = reader.integer()
-        var filt = _read_filter(reader)
-        var w = reader.vec3()
-        _ = reader.integer()
-        var gc = 0
-        var gr = 0
-        if version >= 2:
-            gc = reader.integer()
-            gr = reader.integer()
-        if reader.failed:
-            raise Error("ClothMeshComponent: truncated blob")
-        return Self(m^, atts^, sub, iters, filt, w, -1, gc, gr)
-
-    def write_json(self) -> String:
-        return (
-            "{\"substeps\": " + String(self.substeps)
-            + ", \"iterations\": " + String(self.iterations)
-            + ", \"wind\": " + _vec3_json(self.wind)
-            + ", \"particles\": " + String(self.mesh.count())
-            + ", \"grid_cols\": " + String(self.grid_cols)
-            + ", \"grid_rows\": " + String(self.grid_rows)
-            + "}"
-        )
-
-    @staticmethod
-    def read_json(doc: JsonDocument, node: Int) raises -> Self:
-        var out = Self()
-        out.substeps = doc.integer(doc.object_get(node, "substeps"), 4)
-        out.iterations = doc.integer(doc.object_get(node, "iterations"), 2)
-        out.wind = _read_vec3_json(doc, doc.object_get(node, "wind"), Vec3())
-        out.grid_cols = doc.integer(doc.object_get(node, "grid_cols"), 0)
-        out.grid_rows = doc.integer(doc.object_get(node, "grid_rows"), 0)
-        return out^
-
-
-struct RopeChainComponent(SerializableComponent):
-    """XPBD `ParticleChain` + `RigidAttachment` rope/cable component coupled into `PhysicsWorld`."""
-    comptime COMPONENT_ID: UInt64 = comp_hash64("flint.physics.RopeChainComponent")
-    comptime STORAGE_MODE: Int = STORAGE_TABLE
-    comptime SCHEMA_NAME: StaticString = "RopeChainComponent"
-    comptime SCHEMA_FOURCC: UInt32 = fourcc("PRPE")
-    comptime SCHEMA_VERSION: Int = 1
-
-    var chain: ParticleChain
-    var attachments: List[RigidAttachment]
-    var substeps: Int
-    var iterations: Int
-    var filter: CollisionFilter
-    var wind: Vec3
-    var visual_radius: Float32
-    var chain_slot: Int
-
-    def __init__(
-        out self,
-        var chain: ParticleChain,
-        var attachments: List[RigidAttachment] = List[RigidAttachment](),
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-        wind: Vec3 = Vec3(),
-        visual_radius: Float32 = 0.04,
-        chain_slot: Int = -1,
-    ):
-        self.chain = chain^
-        self.attachments = attachments^
-        self.substeps = substeps
-        self.iterations = iterations
-        self.filter = filter
-        self.wind = wind
-        self.visual_radius = max(Float32(0.005), visual_radius)
-        self.chain_slot = chain_slot
-
-    def __init__(out self):
-        self.chain = ParticleChain()
-        self.attachments = List[RigidAttachment]()
-        self.substeps = 4
-        self.iterations = 2
-        self.filter = CollisionFilter()
-        self.wind = Vec3()
-        self.visual_radius = Float32(0.04)
-        self.chain_slot = -1
-
-    @staticmethod
-    def between(
-        start: Vec3,
-        end: Vec3,
-        segments: Int = 10,
-        radius: Float32 = 0.04,
-        mass_per_node: Float32 = 0.15,
-        pin_start: Bool = True,
-        pin_end: Bool = False,
-        compliance: Float32 = 0.0,
-        wind: Vec3 = Vec3(),
-    ) -> Self:
-        var n_nodes = max(2, segments) + 1
-        var chain = ParticleChain.line(start, end, n_nodes, mass_per_node)
-        chain.compliance = compliance
-        chain.damping = Float32(0.35)
-        chain.wind_drag = Float32(1.2)
-        if pin_start:
-            chain.pin(0, start)
-        if pin_end:
-            chain.pin(n_nodes - 1, end)
-        return Self(chain^, wind=wind, visual_radius=radius)
-
-    def write_bin(self, mut out: BlobWriter):
-        self.chain.serialize(out)
-        out.integer(len(self.attachments))
-        for i in range(len(self.attachments)):
-            self.attachments[i].serialize(out)
-        out.integer(self.substeps)
-        out.integer(self.iterations)
-        _write_filter(out, self.filter)
-        out.vec3(self.wind)
-        out.f32(self.visual_radius)
-        out.integer(self.chain_slot)
-
-    @staticmethod
-    def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
-        var ch = ParticleChain()
-        ch.deserialize(reader)
-        var na = reader.integer()
-        if reader.failed or na < 0 or na > 1 << 16 or na > max(0, reader.limit() - reader.offset) // 52:
-            raise Error("RopeChainComponent: invalid attachment count")
-        var atts = List[RigidAttachment](capacity=na)
-        for _ in range(na):
-            var a = RigidAttachment(0, -1, Vec3())
-            a.deserialize(reader)
-            atts.append(a)
-        var sub = reader.integer()
-        var iters = reader.integer()
-        var filt = _read_filter(reader)
-        var w = reader.vec3()
-        var vr = reader.f32()
-        _ = reader.integer()
-        if reader.failed:
-            raise Error("RopeChainComponent: truncated blob")
-        return Self(ch^, atts^, sub, iters, filt, w, vr, -1)
-
-    def write_json(self) -> String:
-        return (
-            "{\"substeps\": " + String(self.substeps)
-            + ", \"iterations\": " + String(self.iterations)
-            + ", \"wind\": " + _vec3_json(self.wind)
-            + ", \"visual_radius\": " + _f32_s(self.visual_radius)
-            + ", \"particles\": " + String(self.chain.count())
-            + "}"
-        )
-
-    @staticmethod
-    def read_json(doc: JsonDocument, node: Int) raises -> Self:
-        var out = Self()
-        out.substeps = doc.integer(doc.object_get(node, "substeps"), 4)
-        out.iterations = doc.integer(doc.object_get(node, "iterations"), 2)
-        out.wind = _read_vec3_json(doc, doc.object_get(node, "wind"), Vec3())
-        out.visual_radius = Float32(doc.number(doc.object_get(node, "visual_radius"), 0.04))
-        return out^
-
-
 comptime SOFTBODY_CMD_CLOTH_SLICE: Int = 1
 comptime SOFTBODY_CMD_CLOTH_WIND: Int = 2
 comptime SOFTBODY_CMD_ROPE_REEL: Int = 3
@@ -2006,6 +1687,35 @@ struct TearableClothComponent(SerializableComponent):
         self.wind = Vec3()
         self.pending_cmds = List[SoftBodySlotCmd]()
         self.dirty_push = False
+
+    @staticmethod
+    def banner(
+        origin: Vec3,
+        width: Float32 = 1.4,
+        height: Float32 = 2.0,
+        cols: Int = 8,
+        rows: Int = 10,
+        mass_per_node: Float32 = 0.08,
+        compliance: Float32 = 0.0005,
+        pin_top_row: Bool = True,
+        wind: Vec3 = Vec3(0.0, 0.0, 0.0),
+        max_stretch_ratio: Float32 = 10.0,
+    ) -> Self:
+        """Builds a canonical `TearableClothComponent` banner hanging down `-Y` from `origin`."""
+        var tc = TearableCloth.create_banner(
+            origin=origin,
+            width=width,
+            height=height,
+            cols=cols,
+            rows=rows,
+            particle_mass=mass_per_node,
+            compliance=compliance,
+            max_stretch_ratio=max_stretch_ratio,
+            pin_top_row=pin_top_row,
+        )
+        var res = Self(tc^, -1)
+        res.wind = wind
+        return res^
 
     def queue_slice_segment(mut self, seg_a: Vec3, seg_b: Vec3, radius: Float32 = Float32(0.14)):
         self.pending_cmds.append(SoftBodySlotCmd(SOFTBODY_CMD_CLOTH_SLICE, self.cloth_slot, seg_a, seg_b, radius, Float32(0.0)))
@@ -2240,6 +1950,35 @@ struct TearableRopeComponent(SerializableComponent):
         self.pending_cmds = List[SoftBodySlotCmd]()
         self.dirty_push = False
 
+    @staticmethod
+    def between(
+        start: Vec3,
+        end: Vec3,
+        segments: Int = 10,
+        radius: Float32 = 0.04,
+        mass_per_node: Float32 = 0.15,
+        pin_start: Bool = True,
+        pin_end: Bool = False,
+        compliance: Float32 = 0.0002,
+        wind: Vec3 = Vec3(),
+        max_stretch_ratio: Float32 = 10.0,
+    ) -> Self:
+        """Builds a canonical `TearableRopeComponent` suspended between `start` and `end`."""
+        var tr = TearableGrappleRope.create_between(
+            start=start,
+            end=end,
+            segments=segments,
+            radius=radius,
+            particle_mass=mass_per_node,
+            compliance=compliance,
+            max_stretch_ratio=max_stretch_ratio,
+            pin_start=pin_start,
+            pin_end=pin_end,
+        )
+        var res = Self(tr^, -1)
+        res.wind = wind
+        return res^
+
     def queue_reel(mut self, delta_length: Float32, min_segment_rest: Float32 = Float32(0.08)):
         self.pending_cmds.append(SoftBodySlotCmd(SOFTBODY_CMD_ROPE_REEL, self.rope_slot, Vec3(), Vec3(), delta_length, min_segment_rest))
 
@@ -2465,8 +2204,6 @@ def register_physics_components(mut world: World):
     _register_non_trivial_phys[CharacterControllerComponent](world)
     _register_non_trivial_phys[VehicleComponent](world)
     _register_phys_bin_hooks[Aero6DofComponent](world)
-    _register_non_trivial_phys[ClothMeshComponent](world)
-    _register_non_trivial_phys[RopeChainComponent](world)
     _register_non_trivial_phys[DestructibleComponent](world)
     _register_non_trivial_phys[TearableClothComponent](world)
     _register_non_trivial_phys[TearableRopeComponent](world)
@@ -2474,15 +2211,13 @@ def register_physics_components(mut world: World):
 
 
 def register_physics_codecs(mut reg: ComponentRegistry):
-    """Registers all 12 physics `SerializableComponent` codecs on `ComponentRegistry`."""
+    """Registers all 10 physics `SerializableComponent` codecs on `ComponentRegistry`."""
     reg.register[RigidBodyComponent]()
     reg.register[ColliderComponent]()
     reg.register[JointComponent]()
     reg.register[CharacterControllerComponent]()
     reg.register[VehicleComponent]()
     reg.register[Aero6DofComponent]()
-    reg.register[ClothMeshComponent]()
-    reg.register[RopeChainComponent]()
     reg.register[DestructibleComponent]()
     reg.register[TearableClothComponent]()
     reg.register[TearableRopeComponent]()
@@ -2918,43 +2653,9 @@ def _sys_physics_pre_update(
             keep_aeros.append(ta)
     sync.tracked_aeros = keep_aeros^
 
-    var keep_cloths = List[_TrackedClothSync]()
-    for i in range(len(sync.tracked_cloths)):
-        var tc = sync.tracked_cloths[i]
-        var e = Entity.from_bits(tc.entity_bits)
-        var cc_opt = world.get_ptr[ClothMeshComponent](e)
-        var alive_c = (
-            world.is_alive(e)
-            and Bool(cc_opt)
-            and cc_opt.value()[unsafe_offset=0].cloth_slot == tc.cloth_slot
-        )
-        if not alive_c:
-            if tc.cloth_slot >= 0 and tc.cloth_slot < len(physics.xpbd_meshes):
-                physics.xpbd_meshes[tc.cloth_slot].active = False
-        else:
-            keep_cloths.append(tc)
-    sync.tracked_cloths = keep_cloths^
-
-    var keep_ropes = List[_TrackedRopeSync]()
-    for i in range(len(sync.tracked_ropes)):
-        var tr = sync.tracked_ropes[i]
-        var e = Entity.from_bits(tr.entity_bits)
-        var rc_opt = world.get_ptr[RopeChainComponent](e)
-        var alive_r = (
-            world.is_alive(e)
-            and Bool(rc_opt)
-            and rc_opt.value()[unsafe_offset=0].chain_slot == tr.chain_slot
-        )
-        if not alive_r:
-            if tr.chain_slot >= 0 and tr.chain_slot < len(physics.xpbd_chains):
-                physics.xpbd_chains[tr.chain_slot].active = False
-        else:
-            keep_ropes.append(tr)
-    sync.tracked_ropes = keep_ropes^
-
     var keep_tcloths = List[_TrackedTearSlotSync]()
-    for i in range(len(sync.tracked_tear_cloths)):
-        var ttc = sync.tracked_tear_cloths[i]
+    for i in range(len(sync.tracked_cloths)):
+        var ttc = sync.tracked_cloths[i]
         var e = Entity.from_bits(ttc.entity_bits)
         var tcc_opt = world.get_ptr[TearableClothComponent](e)
         var alive_tc = (
@@ -2967,7 +2668,7 @@ def _sys_physics_pre_update(
                 physics.tear_cloths[ttc.slot].active = False
         else:
             keep_tcloths.append(ttc)
-    sync.tracked_tear_cloths = keep_tcloths^
+    sync.tracked_cloths = keep_tcloths^
 
     var keep_tropes = List[_TrackedTearSlotSync]()
     for i in range(len(sync.tracked_tear_ropes)):
@@ -3336,49 +3037,14 @@ def _sys_physics_pre_update(
 
     _ = world.for_each1[Aero6DofComponent, _visit_aero_pre]()
 
-    # 7. Materialize ClothMeshComponents & RopeChainComponents
-    def _visit_cloth_pre(e: Entity, cc_ptr: Pointer[ClothMeshComponent, MutAnyOrigin]) capturing:
-        ref cc = cc_ptr[unsafe_offset=0]
-        if (
-            cc.cloth_slot < 0
-            or cc.cloth_slot >= len(physics.xpbd_meshes)
-            or (not physics.xpbd_meshes[cc.cloth_slot].active)
-        ):
-            cc.cloth_slot = physics.add_cloth_mesh(
-                cc.mesh.copy(),
-                cc.attachments,
-                cc.substeps,
-                cc.iterations,
-                cc.filter,
-            )
-            if cc.cloth_slot >= 0:
-                sync.record_cloth(e, cc.cloth_slot)
-
-    _ = world.for_each1[ClothMeshComponent, _visit_cloth_pre]()
-
-    def _visit_rope_pre(e: Entity, rc_ptr: Pointer[RopeChainComponent, MutAnyOrigin]) capturing:
-        ref rc = rc_ptr[unsafe_offset=0]
-        if (
-            rc.chain_slot < 0
-            or rc.chain_slot >= len(physics.xpbd_chains)
-            or (not physics.xpbd_chains[rc.chain_slot].active)
-        ):
-            rc.chain_slot = physics.add_cloth_chain(
-                rc.chain.copy(),
-                rc.attachments,
-                rc.substeps,
-                rc.iterations,
-                rc.filter,
-            )
-            if rc.chain_slot >= 0:
-                sync.record_rope(e, rc.chain_slot)
-
-    _ = world.for_each1[RopeChainComponent, _visit_rope_pre]()
-
-    # 7b. Materialize TearableClothComponent, TearableRopeComponent, and TetSoftBodyComponent
+    # 7. Materialize TearableClothComponent, TearableRopeComponent, and TetSoftBodyComponent
     def _visit_tcloth_pre(e: Entity, tc_ptr: Pointer[TearableClothComponent, MutAnyOrigin]) capturing:
         ref tc = tc_ptr[unsafe_offset=0]
-        if tc.cloth_slot < 0 or tc.cloth_slot >= len(physics.tear_cloths):
+        if (
+            tc.cloth_slot < 0
+            or tc.cloth_slot >= len(physics.tear_cloths)
+            or (not physics.tear_cloths[tc.cloth_slot].active)
+        ):
             tc.cloth_slot = physics.add_tearable_cloth(tc.cloth.copy())
         if tc.cloth_slot >= 0:
             sync.record_tear_cloth(e, tc.cloth_slot)
@@ -3387,7 +3053,11 @@ def _sys_physics_pre_update(
 
     def _visit_trope_pre(e: Entity, tr_ptr: Pointer[TearableRopeComponent, MutAnyOrigin]) capturing:
         ref tr = tr_ptr[unsafe_offset=0]
-        if tr.rope_slot < 0 or tr.rope_slot >= len(physics.tear_ropes):
+        if (
+            tr.rope_slot < 0
+            or tr.rope_slot >= len(physics.tear_ropes)
+            or (not physics.tear_ropes[tr.rope_slot].active)
+        ):
             tr.rope_slot = physics.add_tearable_rope(tr.rope.copy())
         if tr.rope_slot >= 0:
             sync.record_tear_rope(e, tr.rope_slot)
@@ -3694,26 +3364,6 @@ def _sys_physics_fixed_step(
 
     _ = world.for_each1[Aero6DofComponent, _visit_aero_ctrl](read_only=True)
 
-    def _visit_cloth_ctrl(_e: Entity, cc_ptr: Pointer[ClothMeshComponent, MutAnyOrigin]) capturing:
-        ref cc = cc_ptr[unsafe_offset=0]
-        if cc.cloth_slot >= 0:
-            var n_p = cc.mesh.count()
-            if n_p > 0:
-                var wind_list = List[Vec3](length=n_p, fill=cc.wind)
-                physics.set_xpbd_mesh_wind(cc.cloth_slot, wind_list)
-
-    _ = world.for_each1[ClothMeshComponent, _visit_cloth_ctrl](read_only=True)
-
-    def _visit_rope_ctrl(_e: Entity, rc_ptr: Pointer[RopeChainComponent, MutAnyOrigin]) capturing:
-        ref rc = rc_ptr[unsafe_offset=0]
-        if rc.chain_slot >= 0:
-            var n_p = rc.chain.count()
-            if n_p > 0:
-                var wind_list = List[Vec3](length=n_p, fill=rc.wind)
-                physics.set_xpbd_chain_wind(rc.chain_slot, wind_list)
-
-    _ = world.for_each1[RopeChainComponent, _visit_rope_ctrl](read_only=True)
-
     # 2b. Flush PhysicsSlotCommandQueue & component-side edits (`slice_segment`, `reel`, wind, dirty_push)
     def _visit_tcloth_ctrl(_e: Entity, tc_ptr: Pointer[TearableClothComponent, MutAnyOrigin]) capturing:
         ref tc = tc_ptr[unsafe_offset=0]
@@ -3840,20 +3490,6 @@ def _sys_physics_fixed_step(
             _write_world_pose_to_local(world_ptr[unsafe_offset=0], e, ac.state.pos, ac.state.rot)
 
     _ = world.for_each1[Aero6DofComponent, _visit_aero_wb]()
-
-    def _visit_cloth_wb(_e: Entity, cc_ptr: Pointer[ClothMeshComponent, MutAnyOrigin]) capturing:
-        ref cc = cc_ptr[unsafe_offset=0]
-        if cc.cloth_slot >= 0:
-            cc.mesh = physics.cloth_mesh(cc.cloth_slot)
-
-    _ = world.for_each1[ClothMeshComponent, _visit_cloth_wb]()
-
-    def _visit_rope_wb(_e: Entity, rc_ptr: Pointer[RopeChainComponent, MutAnyOrigin]) capturing:
-        ref rc = rc_ptr[unsafe_offset=0]
-        if rc.chain_slot >= 0:
-            rc.chain = physics.cloth_chain(rc.chain_slot)
-
-    _ = world.for_each1[RopeChainComponent, _visit_rope_wb]()
 
     def _visit_tcloth_wb(_e: Entity, tc_ptr: Pointer[TearableClothComponent, MutAnyOrigin]) capturing:
         ref tc = tc_ptr[unsafe_offset=0]
@@ -4218,15 +3854,13 @@ struct PhysicsPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_kcc = app.world.bit_for[CharacterControllerComponent]()
         var b_veh = app.world.bit_for[VehicleComponent]()
         var b_aero = app.world.bit_for[Aero6DofComponent]()
-        var b_cloth = app.world.bit_for[ClothMeshComponent]()
-        var b_rope = app.world.bit_for[RopeChainComponent]()
         var b_dest = app.world.bit_for[DestructibleComponent]()
         var b_tcloth = app.world.bit_for[TearableClothComponent]()
         var b_trope = app.world.bit_for[TearableRopeComponent]()
         var b_tet = app.world.bit_for[TetSoftBodyComponent]()
         var all_phys = (
             b_lt.union(b_rb).union(b_col).union(b_jnt)
-            .union(b_kcc).union(b_veh).union(b_aero).union(b_cloth).union(b_rope).union(b_dest)
+            .union(b_kcc).union(b_veh).union(b_aero).union(b_dest)
             .union(b_tcloth).union(b_trope).union(b_tet)
         )
 

@@ -1990,6 +1990,328 @@ def fit_physics_from_trajectory_featherstone(
     return res^
 
 
+def _fs_sysid_adjoint_adam_gpu_kernel(
+    params: FP,          # [ns * 4]: (mass_scale, friction, kp, kd)
+    m1: FP,              # [ns * 4]
+    m2: FP,              # [ns * 4]
+    loss_out: FP,        # [ns]
+    best_loss: FP,       # [ns]
+    best_params: FP,     # [ns * 4]
+    obs_traj: FP,        # [H * obs_stride]
+    act_traj: FP,        # [H * nd]
+    init_state: FP,      # [13 + 2 * nd]: root(pos3, quat4, vel3, angvel3), q(nd), qd(nd)
+    base_cols: FP,       # [max(1, ncols) * BATCH_COL_STRIDE]
+    cols_scratch: FP,    # [ns * max(1, ncols) * BATCH_COL_STRIDE]
+    parent_idx: FP,      # [nl]
+    link_len: FP,        # [nl]
+    base_mass: FP,       # [nl]
+    joint_axis: FP,      # [nl * 3]
+    link_offset: FP,     # [nl * 3]
+    joint_type: FP,      # [nl]
+    joint_q_off: FP,     # [nl]
+    num_starts: Int32,
+    num_links: Int32,
+    num_dofs: Int32,
+    num_cols: Int32,
+    use_free_base_i: Int32,
+    obs_stride_i: Int32,
+    horizon_i: Int32,
+    h: Float32,
+    lr: Float32,
+    inv_b1: Float32,
+    inv_b2: Float32,
+    do_step: Int32,
+):
+    """MAX GPU multi-start Featherstone SysID kernel: runs checkpointed 6-DOF ABA forward
+    rollout + reverse-mode analytic parameter-adjoint (`_fs_aba6_smooth_step_adjoint_core[True]`)
+    for `(mass_scale, friction, kp, kd)` and applies Adam updates directly on GPU."""
+    var s = Int(global_idx.x)
+    if s >= Int(num_starts):
+        return
+    var nl = max(1, min(FS_SHAC_MAX_DOFS, Int(num_links)))
+    var nd = max(1, min(FS_SHAC_MAX_DOFS, Int(num_dofs)))
+    var ncols = max(0, Int(num_cols))
+    var use_fb = Int(use_free_base_i) != 0
+    var obs_stride = max(6, Int(obs_stride_i))
+    var H = max(1, min(FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_SEG, Int(horizon_i)))
+    var K = FS_SHAC_MAX_SEG
+    var inv_h = Float32(1.0) / Float32(H)
+
+    var pb = s * 4
+    var pm = _clamp(params.unsafe_offset(pb + 0).unsafe_load(), Float32(0.2), Float32(4.0))
+    var pf = _clamp(params.unsafe_offset(pb + 1).unsafe_load(), Float32(0.05), Float32(2.0))
+    var pkp = _clamp(params.unsafe_offset(pb + 2).unsafe_load(), Float32(2.0), Float32(300.0))
+    var pkd = _clamp(params.unsafe_offset(pb + 3).unsafe_load(), Float32(0.1), Float32(40.0))
+
+    var mass_loc = stack_allocation[FS_SHAC_MAX_DOFS, Float32]().unsafe_origin_cast[MutAnyOrigin]()
+    var kp_loc = stack_allocation[FS_SHAC_MAX_DOFS, Float32]().unsafe_origin_cast[MutAnyOrigin]()
+    var kd_loc = stack_allocation[FS_SHAC_MAX_DOFS, Float32]().unsafe_origin_cast[MutAnyOrigin]()
+    for j in range(nl):
+        mass_loc.unsafe_offset(j).unsafe_store(max(Float32(0.1), base_mass.unsafe_offset(j).unsafe_load() * pm))
+    for d in range(max(nl, nd)):
+        kp_loc.unsafe_offset(d).unsafe_store(max(Float32(0.5), pkp))
+        kd_loc.unsafe_offset(d).unsafe_store(max(Float32(0.05), pkd))
+    var col_stride_s = max(1, ncols) * BATCH_COL_STRIDE
+    var cols_loc = cols_scratch.unsafe_offset(s * col_stride_s)
+    for ci in range(ncols):
+        var cb = ci * BATCH_COL_STRIDE
+        for k in range(BATCH_COL_STRIDE):
+            cols_loc.unsafe_offset(cb + k).unsafe_store(base_cols.unsafe_offset(cb + k).unsafe_load())
+        cols_loc.unsafe_offset(cb + 7).unsafe_store(pf)
+
+    var rx = init_state.unsafe_offset(0).unsafe_load()
+    var ry = init_state.unsafe_offset(1).unsafe_load()
+    var rz = init_state.unsafe_offset(2).unsafe_load()
+    var rqx = init_state.unsafe_offset(3).unsafe_load()
+    var rqy = init_state.unsafe_offset(4).unsafe_load()
+    var rqz = init_state.unsafe_offset(5).unsafe_load()
+    var rqw = init_state.unsafe_offset(6).unsafe_load()
+    var rvx = init_state.unsafe_offset(7).unsafe_load()
+    var rvy = init_state.unsafe_offset(8).unsafe_load()
+    var rvz = init_state.unsafe_offset(9).unsafe_load()
+    var rwx = init_state.unsafe_offset(10).unsafe_load()
+    var rwy = init_state.unsafe_offset(11).unsafe_load()
+    var rwz = init_state.unsafe_offset(12).unsafe_load()
+    var q_cur = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var qd_cur = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    for d in range(nd):
+        q_cur[d] = init_state.unsafe_offset(13 + d).unsafe_load()
+        qd_cur[d] = init_state.unsafe_offset(13 + nd + d).unsafe_load()
+
+    var ck_rx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_ry = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rqx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rqy = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rqz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rqw = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(1.0))
+    var ck_rvx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rvy = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rvz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rwx = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rwy = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_rwz = StaticTuple[Float32, FS_SHAC_MAX_CKPTS](fill=Float32(0.0))
+    var ck_q = stack_allocation[FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS, Float32]()
+    var ck_qd = stack_allocation[FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS, Float32]()
+
+    var _c_ia = StaticTuple[Float32, 21](fill=Float32(0.0))
+    var _c_u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
+    var _c_di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var _c_rx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ry = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_rz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ax = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ay = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_az = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ex = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ey = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_ez = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_jx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_jy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_jz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var _c_pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
+    var _c_wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
+    var _c_vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var _c_as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var _c_ar = StaticTuple[Float32, 6](fill=Float32(0.0))
+
+    # Pass 1: Forward checkpointed rollout & trajectory loss evaluation
+    var total_loss = Float32(0.0)
+    var num_segs = (H + K - 1) // K
+    for t in range(H):
+        if t % K == 0:
+            var seg = t // K
+            if seg < FS_SHAC_MAX_CKPTS:
+                ck_rx[seg] = rx; ck_ry[seg] = ry; ck_rz[seg] = rz
+                ck_rqx[seg] = rqx; ck_rqy[seg] = rqy; ck_rqz[seg] = rqz; ck_rqw[seg] = rqw
+                ck_rvx[seg] = rvx; ck_rvy[seg] = rvy; ck_rvz[seg] = rvz
+                ck_rwx[seg] = rwx; ck_rwy[seg] = rwy; ck_rwz[seg] = rwz
+                for d in range(nd):
+                    ck_q.unsafe_offset(seg * FS_SHAC_MAX_DOFS + d).unsafe_store(q_cur[d])
+                    ck_qd.unsafe_offset(seg * FS_SHAC_MAX_DOFS + d).unsafe_store(qd_cur[d])
+        var act_s = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+        for d in range(nd):
+            act_s[d] = act_traj.unsafe_offset(t * nd + d).unsafe_load()
+        var ox = rx; var oy = ry; var oz = rz
+        var oqx = rqx; var oqy = rqy; var oqz = rqz; var oqw = rqw
+        var ovx = rvx; var ovy = rvy; var ovz = rvz
+        var owx = rwx; var owy = rwy; var owz = rwz
+        var oq = q_cur; var oqd = qd_cur
+        _fs_aba6_smooth_forward_and_cache(
+            nl, nd, h, use_fb, ncols,
+            cols_loc, parent_idx, link_len, mass_loc, joint_axis, link_offset, kp_loc, kd_loc,
+            joint_type, joint_q_off,
+            rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, act_s,
+            ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz, oq, oqd,
+            _c_ia, _c_u, _c_di, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+            _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_pq, _c_wq, _c_vs, _c_as, _c_ar,
+        )
+        rx = ox; ry = oy; rz = oz
+        rqx = oqx; rqy = oqy; rqz = oqz; rqw = oqw
+        rvx = ovx; rvy = ovy; rvz = ovz
+        rwx = owx; rwy = owy; rwz = owz
+        q_cur = oq; qd_cur = oqd
+
+        var ob = t * obs_stride
+        var e_px = rx - obs_traj.unsafe_offset(ob + 0).unsafe_load()
+        var e_py = ry - obs_traj.unsafe_offset(ob + 1).unsafe_load()
+        var e_pz = rz - obs_traj.unsafe_offset(ob + 2).unsafe_load()
+        var e_vx = rvx - obs_traj.unsafe_offset(ob + 3).unsafe_load()
+        var e_vy = rvy - obs_traj.unsafe_offset(ob + 4).unsafe_load()
+        var e_vz = rvz - obs_traj.unsafe_offset(ob + 5).unsafe_load()
+        total_loss += (
+            e_px * e_px + e_py * e_py + e_pz * e_pz
+            + Float32(0.25) * (e_vx * e_vx + e_vy * e_vy + e_vz * e_vz)
+        ) * inv_h
+        if obs_stride >= 6 + nd:
+            for d in range(nd):
+                var eq = q_cur[d] - obs_traj.unsafe_offset(ob + 6 + d).unsafe_load()
+                total_loss += eq * eq * inv_h
+
+    loss_out.unsafe_offset(s).unsafe_store(total_loss)
+    if total_loss < best_loss.unsafe_offset(s).unsafe_load():
+        best_loss.unsafe_offset(s).unsafe_store(total_loss)
+        best_params.unsafe_offset(pb + 0).unsafe_store(pm)
+        best_params.unsafe_offset(pb + 1).unsafe_store(pf)
+        best_params.unsafe_offset(pb + 2).unsafe_store(pkp)
+        best_params.unsafe_offset(pb + 3).unsafe_store(pkd)
+
+    if Int(do_step) == 0:
+        return
+
+    # Pass 2: Reverse-mode checkpointed analytic parameter-adjoint accumulation
+    var g_rx = Float32(0.0); var g_ry = Float32(0.0); var g_rz = Float32(0.0)
+    var g_rqx = Float32(0.0); var g_rqy = Float32(0.0); var g_rqz = Float32(0.0); var g_rqw = Float32(0.0)
+    var g_rvx = Float32(0.0); var g_rvy = Float32(0.0); var g_rvz = Float32(0.0)
+    var g_rwx = Float32(0.0); var g_rwy = Float32(0.0); var g_rwz = Float32(0.0)
+    var g_q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_qd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var g_params = StaticTuple[Float32, 4](fill=Float32(0.0))
+
+    var seg_rx = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_ry = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rz = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rqx = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rqy = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rqz = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rqw = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(1.0))
+    var seg_rvx = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rvy = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rvz = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rwx = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rwy = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_rwz = StaticTuple[Float32, FS_SHAC_MAX_SEG + 1](fill=Float32(0.0))
+    var seg_q = StaticTuple[Float32, (FS_SHAC_MAX_SEG + 1) * FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+    var seg_qd = StaticTuple[Float32, (FS_SHAC_MAX_SEG + 1) * FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+
+    for seg_rev in range(num_segs):
+        var seg = num_segs - 1 - seg_rev
+        var t0 = seg * K
+        var t1 = min(H, t0 + K)
+        var slen = t1 - t0
+        seg_rx[0] = ck_rx[seg]; seg_ry[0] = ck_ry[seg]; seg_rz[0] = ck_rz[seg]
+        seg_rqx[0] = ck_rqx[seg]; seg_rqy[0] = ck_rqy[seg]; seg_rqz[0] = ck_rqz[seg]; seg_rqw[0] = ck_rqw[seg]
+        seg_rvx[0] = ck_rvx[seg]; seg_rvy[0] = ck_rvy[seg]; seg_rvz[0] = ck_rvz[seg]
+        seg_rwx[0] = ck_rwx[seg]; seg_rwy[0] = ck_rwy[seg]; seg_rwz[0] = ck_rwz[seg]
+        for d in range(nd):
+            seg_q[d] = ck_q.unsafe_offset(seg * FS_SHAC_MAX_DOFS + d).unsafe_load()
+            seg_qd[d] = ck_qd.unsafe_offset(seg * FS_SHAC_MAX_DOFS + d).unsafe_load()
+
+        for k in range(slen):
+            var qk = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var qdk = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var act_k = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            for d in range(nd):
+                qk[d] = seg_q[k * FS_SHAC_MAX_DOFS + d]
+                qdk[d] = seg_qd[k * FS_SHAC_MAX_DOFS + d]
+                act_k[d] = act_traj.unsafe_offset((t0 + k) * nd + d).unsafe_load()
+            var rx_n = Float32(0.0); var ry_n = Float32(0.0); var rz_n = Float32(0.0)
+            var rqx_n = Float32(0.0); var rqy_n = Float32(0.0); var rqz_n = Float32(0.0); var rqw_n = Float32(1.0)
+            var rvx_n = Float32(0.0); var rvy_n = Float32(0.0); var rvz_n = Float32(0.0)
+            var rwx_n = Float32(0.0); var rwy_n = Float32(0.0); var rwz_n = Float32(0.0)
+            var q_n = qk; var qd_n = qdk
+            _fs_aba6_smooth_forward_and_cache(
+                nl, nd, h, use_fb, ncols,
+                cols_loc, parent_idx, link_len, mass_loc, joint_axis, link_offset, kp_loc, kd_loc,
+                joint_type, joint_q_off,
+                seg_rx[k], seg_ry[k], seg_rz[k], seg_rqx[k], seg_rqy[k], seg_rqz[k], seg_rqw[k],
+                seg_rvx[k], seg_rvy[k], seg_rvz[k], seg_rwx[k], seg_rwy[k], seg_rwz[k], qk, qdk, act_k,
+                rx_n, ry_n, rz_n, rqx_n, rqy_n, rqz_n, rqw_n,
+                rvx_n, rvy_n, rvz_n, rwx_n, rwy_n, rwz_n, q_n, qd_n,
+                _c_ia, _c_u, _c_di, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+                _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_pq, _c_wq, _c_vs, _c_as, _c_ar,
+            )
+            seg_rx[k + 1] = rx_n; seg_ry[k + 1] = ry_n; seg_rz[k + 1] = rz_n
+            seg_rqx[k + 1] = rqx_n; seg_rqy[k + 1] = rqy_n; seg_rqz[k + 1] = rqz_n; seg_rqw[k + 1] = rqw_n
+            seg_rvx[k + 1] = rvx_n; seg_rvy[k + 1] = rvy_n; seg_rvz[k + 1] = rvz_n
+            seg_rwx[k + 1] = rwx_n; seg_rwy[k + 1] = rwy_n; seg_rwz[k + 1] = rwz_n
+            for d in range(nd):
+                seg_q[(k + 1) * FS_SHAC_MAX_DOFS + d] = q_n[d]
+                seg_qd[(k + 1) * FS_SHAC_MAX_DOFS + d] = qd_n[d]
+
+        for k_rev in range(slen):
+            var k = slen - 1 - k_rev
+            var t_step = t0 + k
+            var ob = t_step * obs_stride
+            g_rx += Float32(2.0) * (seg_rx[k + 1] - obs_traj.unsafe_offset(ob + 0).unsafe_load()) * inv_h
+            g_ry += Float32(2.0) * (seg_ry[k + 1] - obs_traj.unsafe_offset(ob + 1).unsafe_load()) * inv_h
+            g_rz += Float32(2.0) * (seg_rz[k + 1] - obs_traj.unsafe_offset(ob + 2).unsafe_load()) * inv_h
+            g_rvx += Float32(0.5) * (seg_rvx[k + 1] - obs_traj.unsafe_offset(ob + 3).unsafe_load()) * inv_h
+            g_rvy += Float32(0.5) * (seg_rvy[k + 1] - obs_traj.unsafe_offset(ob + 4).unsafe_load()) * inv_h
+            g_rvz += Float32(0.5) * (seg_rvz[k + 1] - obs_traj.unsafe_offset(ob + 5).unsafe_load()) * inv_h
+            if obs_stride >= 6 + nd:
+                for d in range(nd):
+                    g_q[d] += Float32(2.0) * (seg_q[(k + 1) * FS_SHAC_MAX_DOFS + d] - obs_traj.unsafe_offset(ob + 6 + d).unsafe_load()) * inv_h
+
+            var st_q = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var st_qd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var st_act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            for d in range(nd):
+                st_q[d] = seg_q[k * FS_SHAC_MAX_DOFS + d]
+                st_qd[d] = seg_qd[k * FS_SHAC_MAX_DOFS + d]
+                st_act[d] = act_traj.unsafe_offset(t_step * nd + d).unsafe_load()
+
+            var next_grx = Float32(0.0); var next_gry = Float32(0.0); var next_grz = Float32(0.0)
+            var next_grqx = Float32(0.0); var next_grqy = Float32(0.0); var next_grqz = Float32(0.0); var next_grqw = Float32(0.0)
+            var next_grvx = Float32(0.0); var next_grvy = Float32(0.0); var next_grvz = Float32(0.0)
+            var next_grwx = Float32(0.0); var next_grwy = Float32(0.0); var next_grwz = Float32(0.0)
+            var next_gq = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var next_gqd = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            var g_act_unused = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
+            _fs_aba6_smooth_step_adjoint_core[True](
+                nl, nd, h, inv_h, use_fb, ncols,
+                cols_loc, parent_idx, link_len, mass_loc, joint_axis, link_offset, kp_loc, kd_loc,
+                joint_type, joint_q_off,
+                seg_rx[k], seg_ry[k], seg_rz[k], seg_rqx[k], seg_rqy[k], seg_rqz[k], seg_rqw[k],
+                seg_rvx[k], seg_rvy[k], seg_rvz[k], seg_rwx[k], seg_rwy[k], seg_rwz[k],
+                st_q, st_qd, st_act,
+                g_rx, g_ry, g_rz, g_rqx, g_rqy, g_rqz, g_rqw,
+                g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
+                next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
+                next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz,
+                next_gq, next_gqd, g_act_unused, g_params, pm, Float32(0.0),
+            )
+            g_rx = next_grx; g_ry = next_gry; g_rz = next_grz
+            g_rqx = next_grqx; g_rqy = next_grqy; g_rqz = next_grqz; g_rqw = next_grqw
+            g_rvx = next_grvx; g_rvy = next_grvy; g_rvz = next_grvz
+            g_rwx = next_grwx; g_rwy = next_grwy; g_rwz = next_grwz
+            g_q = next_gq; g_qd = next_gqd
+
+    # Adam parameter update directly on GPU
+    var lr_scales = StaticTuple[Float32, 4](Float32(1.0), Float32(0.5), Float32(20.0), Float32(2.0))
+    var lo_arr = StaticTuple[Float32, 4](Float32(0.2), Float32(0.05), Float32(2.0), Float32(0.1))
+    var hi_arr = StaticTuple[Float32, 4](Float32(4.0), Float32(2.0), Float32(300.0), Float32(40.0))
+    var cur_p = StaticTuple[Float32, 4](pm, pf, pkp, pkd)
+    for k in range(4):
+        var gk = _clamp(g_params[k], Float32(-100.0), Float32(100.0))
+        var mv1 = Float32(0.9) * m1.unsafe_offset(pb + k).unsafe_load() + Float32(0.1) * gk
+        var mv2 = Float32(0.999) * m2.unsafe_offset(pb + k).unsafe_load() + Float32(0.001) * gk * gk
+        m1.unsafe_offset(pb + k).unsafe_store(mv1)
+        m2.unsafe_offset(pb + k).unsafe_store(mv2)
+        var upd = lr * lr_scales[k] * (mv1 * inv_b1) / (sqrt(mv2 * inv_b2) + Float32(1.0e-6))
+        params.unsafe_offset(pb + k).unsafe_store(_clamp(cur_p[k] - upd, lo_arr[k], hi_arr[k]))
+
+
 def fit_physics_from_trajectory_gpu(
     mut ctx: DeviceContext,
     mut world: GpuFeatherstoneBatchedWorld,
@@ -2000,11 +2322,201 @@ def fit_physics_from_trajectory_gpu(
     steps: Int = 40,
     lr: Float32 = 0.15,
 ) raises -> SysIdResult:
-    """`GpuFeatherstoneBatchedWorld` overload of `fit_physics_from_trajectory_gpu`: fits unknown
-    `(link_mass_scale, friction, kp, kd)` directly on the canonical 6-DOF ABA world and syncs to GPU."""
-    var res = fit_physics_from_trajectory_featherstone(world, obs_traj, act_traj, h, num_starts, steps, lr)
-    _ = ctx
+    """MAX GPU multi-start analytic parameter-adjoint SysID directly over canonical
+    `GpuFeatherstoneBatchedWorld`: fits unknown `(link_mass_scale, friction, kp, kd)` on `ctx`
+    using `_fs_sysid_adjoint_adam_gpu_kernel` (zero CPU finite-difference fallback) and syncs to GPU."""
+    var res = SysIdResult()
+    var nl = max(1, min(FS_SHAC_MAX_DOFS, world.num_links))
+    var nd = max(1, min(FS_SHAC_MAX_DOFS, world.num_dofs))
+    var obs_stride = 6 + nd if (len(obs_traj) % (6 + nd) == 0 and len(obs_traj) // (6 + nd) > 0) else 6
+    var H = min(FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_SEG, min(len(obs_traj) // obs_stride, len(act_traj) // nd))
+    if H <= 0:
+        return res^
+    var ns = max(2, num_starts)
+    var ncols = max(0, world.num_colliders)
+    var col_elems = max(1, ncols) * BATCH_COL_STRIDE
+
+    var d_params = ctx.enqueue_create_buffer[DType.float32](ns * 4)
+    var d_best_params = ctx.enqueue_create_buffer[DType.float32](ns * 4)
+    var d_m1 = ctx.enqueue_create_buffer[DType.float32](ns * 4)
+    var d_m2 = ctx.enqueue_create_buffer[DType.float32](ns * 4)
+    var d_loss = ctx.enqueue_create_buffer[DType.float32](ns)
+    var d_best_loss = ctx.enqueue_create_buffer[DType.float32](ns)
+    var d_obs = ctx.enqueue_create_buffer[DType.float32](H * obs_stride)
+    var d_act = ctx.enqueue_create_buffer[DType.float32](H * nd)
+    var d_init = ctx.enqueue_create_buffer[DType.float32](13 + 2 * nd)
+    var d_base_cols = ctx.enqueue_create_buffer[DType.float32](col_elems)
+    var d_cols_scratch = ctx.enqueue_create_buffer[DType.float32](ns * col_elems)
+    var d_par = ctx.enqueue_create_buffer[DType.float32](nl)
+    var d_len = ctx.enqueue_create_buffer[DType.float32](nl)
+    var d_mass = ctx.enqueue_create_buffer[DType.float32](nl)
+    var d_axis = ctx.enqueue_create_buffer[DType.float32](nl * 3)
+    var d_off = ctx.enqueue_create_buffer[DType.float32](nl * 3)
+    var d_jt = ctx.enqueue_create_buffer[DType.float32](nl)
+    var d_jq = ctx.enqueue_create_buffer[DType.float32](nl)
+
+    var h_params = ctx.enqueue_create_host_buffer[DType.float32](ns * 4)
+    var h_zeros = ctx.enqueue_create_host_buffer[DType.float32](ns * 4)
+    var h_loss = ctx.enqueue_create_host_buffer[DType.float32](ns)
+    var h_big = ctx.enqueue_create_host_buffer[DType.float32](ns)
+    var h_obs = ctx.enqueue_create_host_buffer[DType.float32](H * obs_stride)
+    var h_act = ctx.enqueue_create_host_buffer[DType.float32](H * nd)
+    var h_init = ctx.enqueue_create_host_buffer[DType.float32](13 + 2 * nd)
+    var h_base_cols = ctx.enqueue_create_host_buffer[DType.float32](col_elems)
+    var h_par = ctx.enqueue_create_host_buffer[DType.float32](nl)
+    var h_len = ctx.enqueue_create_host_buffer[DType.float32](nl)
+    var h_mass = ctx.enqueue_create_host_buffer[DType.float32](nl)
+    var h_axis = ctx.enqueue_create_host_buffer[DType.float32](nl * 3)
+    var h_off = ctx.enqueue_create_host_buffer[DType.float32](nl * 3)
+    var h_jt = ctx.enqueue_create_host_buffer[DType.float32](nl)
+    var h_jq = ctx.enqueue_create_host_buffer[DType.float32](nl)
+
+    var base_fric = world.colliders_packed[7] if len(world.colliders_packed) > 7 else Float32(0.85)
+    var base_kp = world.joint_kp[0] if len(world.joint_kp) > 0 else Float32(40.0)
+    var base_kd = world.joint_kd[0] if len(world.joint_kd) > 0 else Float32(4.0)
+    var rng: UInt32 = 0x5751DF51
+    for s in range(ns):
+        h_big[s] = Float32(1.0e30)
+        rng = rng * UInt32(1664525) + UInt32(1013904223)
+        var u0 = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0)
+        rng = rng * UInt32(1664525) + UInt32(1013904223)
+        var u1 = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0)
+        rng = rng * UInt32(1664525) + UInt32(1013904223)
+        var u2 = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0)
+        rng = rng * UInt32(1664525) + UInt32(1013904223)
+        var u3 = Float32((rng >> UInt32(8)) & UInt32(0xFFFF)) / Float32(65535.0)
+        if s == 0:
+            h_params[0] = Float32(1.0)
+            h_params[1] = _clamp(base_fric, Float32(0.05), Float32(2.0))
+            h_params[2] = _clamp(base_kp, Float32(2.0), Float32(300.0))
+            h_params[3] = _clamp(base_kd, Float32(0.1), Float32(40.0))
+        else:
+            h_params[s * 4 + 0] = Float32(0.4) + Float32(1.8) * u0
+            h_params[s * 4 + 1] = Float32(0.15) + Float32(1.35) * u1
+            h_params[s * 4 + 2] = Float32(15.0) + Float32(145.0) * u2
+            h_params[s * 4 + 3] = Float32(0.5) + Float32(13.5) * u3
+        for k in range(4):
+            h_zeros[s * 4 + k] = Float32(0.0)
+
+    for i in range(H * obs_stride):
+        h_obs[i] = obs_traj[i]
+    for i in range(H * nd):
+        h_act[i] = act_traj[i]
+    h_init[0] = world.root_pos[0]; h_init[1] = world.root_pos[1]; h_init[2] = world.root_pos[2]
+    h_init[3] = world.root_quat[0]; h_init[4] = world.root_quat[1]; h_init[5] = world.root_quat[2]; h_init[6] = world.root_quat[3]
+    h_init[7] = world.root_vel[0]; h_init[8] = world.root_vel[1]; h_init[9] = world.root_vel[2]
+    h_init[10] = world.root_angvel[0]; h_init[11] = world.root_angvel[1]; h_init[12] = world.root_angvel[2]
+    for d in range(nd):
+        h_init[13 + d] = world.q[d]
+        h_init[13 + nd + d] = world.qd[d]
+    for i in range(col_elems):
+        h_base_cols[i] = world.colliders_packed[i] if i < len(world.colliders_packed) else Float32(0.0)
+    for j in range(nl):
+        h_par[j] = world.parent_idx[j]
+        h_len[j] = world.link_len[j]
+        h_mass[j] = world.link_mass[j]
+        h_jt[j] = world.joint_type[j]
+        h_jq[j] = world.joint_q_off[j]
+        for c in range(3):
+            h_axis[j * 3 + c] = world.joint_axis[j * 3 + c]
+            h_off[j * 3 + c] = world.link_offset[j * 3 + c]
+
+    ctx.enqueue_copy(d_params, h_params)
+    ctx.enqueue_copy(d_best_params, h_params)
+    ctx.enqueue_copy(d_m1, h_zeros)
+    ctx.enqueue_copy(d_m2, h_zeros)
+    ctx.enqueue_copy(d_best_loss, h_big)
+    ctx.enqueue_copy(d_obs, h_obs)
+    ctx.enqueue_copy(d_act, h_act)
+    ctx.enqueue_copy(d_init, h_init)
+    ctx.enqueue_copy(d_base_cols, h_base_cols)
+    ctx.enqueue_copy(d_par, h_par)
+    ctx.enqueue_copy(d_len, h_len)
+    ctx.enqueue_copy(d_mass, h_mass)
+    ctx.enqueue_copy(d_axis, h_axis)
+    ctx.enqueue_copy(d_off, h_off)
+    ctx.enqueue_copy(d_jt, h_jt)
+    ctx.enqueue_copy(d_jq, h_jq)
+    ctx.synchronize()
+    _ = h_zeros[0]; _ = h_big[0]; _ = h_obs[0]; _ = h_act[0]; _ = h_init[0]
+    _ = h_base_cols[0]; _ = h_par[0]; _ = h_len[0]; _ = h_mass[0]
+    _ = h_axis[0]; _ = h_off[0]; _ = h_jt[0]; _ = h_jq[0]
+
+    var grid = (ns + _SYSID_BLK - 1) // _SYSID_BLK
+    var fb_i = Int32(1) if world.use_free_base else Int32(0)
+    # Initial loss evaluation on GPU
+    ctx.enqueue_function[_fs_sysid_adjoint_adam_gpu_kernel](
+        _dptr(d_params), _dptr(d_m1), _dptr(d_m2), _dptr(d_loss), _dptr(d_best_loss), _dptr(d_best_params),
+        _dptr(d_obs), _dptr(d_act), _dptr(d_init), _dptr(d_base_cols), _dptr(d_cols_scratch),
+        _dptr(d_par), _dptr(d_len), _dptr(d_mass), _dptr(d_axis), _dptr(d_off), _dptr(d_jt), _dptr(d_jq),
+        Int32(ns), Int32(nl), Int32(nd), Int32(ncols), fb_i, Int32(obs_stride), Int32(H),
+        h, Float32(0.0), Float32(1.0), Float32(1.0), Int32(0),
+        grid_dim=grid, block_dim=_SYSID_BLK,
+    )
+    ctx.enqueue_copy(h_loss, d_loss)
+    ctx.synchronize()
+    var sum_init = Float32(0.0)
+    for s in range(ns):
+        sum_init += h_loss[s]
+    res.initial_loss = sum_init / Float32(ns)
+
+    # Analytic parameter-adjoint Adam iterations on GPU
+    var b1_t = Float32(1.0)
+    var b2_t = Float32(1.0)
+    var n_steps = max(1, steps)
+    for st_i in range(n_steps):
+        b1_t *= Float32(0.9)
+        b2_t *= Float32(0.999)
+        var inv_b1 = Float32(1.0) / (Float32(1.0) - b1_t)
+        var inv_b2 = Float32(1.0) / (Float32(1.0) - b2_t)
+        var prog = Float32(st_i) / Float32(n_steps)
+        var lr_t = lr * (Float32(0.15) + Float32(0.85) * Float32(0.5) * (Float32(1.0) + cos(Float32(3.14159265) * prog)))
+        ctx.enqueue_function[_fs_sysid_adjoint_adam_gpu_kernel](
+            _dptr(d_params), _dptr(d_m1), _dptr(d_m2), _dptr(d_loss), _dptr(d_best_loss), _dptr(d_best_params),
+            _dptr(d_obs), _dptr(d_act), _dptr(d_init), _dptr(d_base_cols), _dptr(d_cols_scratch),
+            _dptr(d_par), _dptr(d_len), _dptr(d_mass), _dptr(d_axis), _dptr(d_off), _dptr(d_jt), _dptr(d_jq),
+            Int32(ns), Int32(nl), Int32(nd), Int32(ncols), fb_i, Int32(obs_stride), Int32(H),
+            h, lr_t, inv_b1, inv_b2, Int32(1),
+            grid_dim=grid, block_dim=_SYSID_BLK,
+        )
+
+    # Final loss evaluation & best-start selection
+    ctx.enqueue_function[_fs_sysid_adjoint_adam_gpu_kernel](
+        _dptr(d_params), _dptr(d_m1), _dptr(d_m2), _dptr(d_loss), _dptr(d_best_loss), _dptr(d_best_params),
+        _dptr(d_obs), _dptr(d_act), _dptr(d_init), _dptr(d_base_cols), _dptr(d_cols_scratch),
+        _dptr(d_par), _dptr(d_len), _dptr(d_mass), _dptr(d_axis), _dptr(d_off), _dptr(d_jt), _dptr(d_jq),
+        Int32(ns), Int32(nl), Int32(nd), Int32(ncols), fb_i, Int32(obs_stride), Int32(H),
+        h, Float32(0.0), Float32(1.0), Float32(1.0), Int32(0),
+        grid_dim=grid, block_dim=_SYSID_BLK,
+    )
+    ctx.enqueue_copy(h_loss, d_best_loss)
+    ctx.enqueue_copy(h_params, d_best_params)
+    ctx.synchronize()
+
+    var best_s = 0
+    var best_l = h_loss[0]
+    for s in range(1, ns):
+        if h_loss[s] < best_l:
+            best_l = h_loss[s]
+            best_s = s
+    var best_m = h_params[best_s * 4 + 0]
+    var best_f = h_params[best_s * 4 + 1]
+    var best_kp = h_params[best_s * 4 + 2]
+    var best_kd = h_params[best_s * 4 + 3]
+
+    # Write fitted parameters directly into canonical `GpuFeatherstoneBatchedWorld` and sync to GPU
+    for j in range(world.num_links):
+        world.link_mass[j] = max(Float32(0.1), world.link_mass[j] * best_m)
+        world.joint_kp[j] = best_kp
+        world.joint_kd[j] = best_kd
+    for ci in range(world.num_colliders):
+        world.colliders_packed[ci * BATCH_COL_STRIDE + 7] = best_f
+    world.gpu_ready = False
     world.ensure_gpu_resident()
+
+    res.final_loss = best_l
+    res.fitted = DiffPhysParams(best_m, best_f, best_kp, best_kd, Float32(0.0))
+    res.steps = n_steps
     return res^
 
 
@@ -4311,7 +4823,7 @@ def _fs_aba6_smooth_forward_and_cache(
 
 
 @always_inline
-def _fs_aba6_smooth_step_adjoint(
+def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
     nl: Int,
     nd: Int,
     h: Float32,
@@ -4348,11 +4860,14 @@ def _fs_aba6_smooth_step_adjoint(
     mut next_gq: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut next_gqd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut g_act: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut accum_g_params: StaticTuple[Float32, 4],
+    mass_scale_val: Float32 = Float32(1.0),
     act_reg: Float32 = Float32(0.02),
 ):
     """Exact O(N) coupled 6-DOF 6x6 Spatial Featherstone ABA adjoint with full `root_quat` /
-    `root_angvel` VJPs, `GYM_FS_JOINT_BALL_3DOF` 3-DOF spherical joints, and exact `dIA/dq`
-    spatial inertia rotation derivatives (`-bar_a^T (dI_j/dq) a_j`)."""
+    `root_angvel` VJPs, `GYM_FS_JOINT_BALL_3DOF` 3-DOF spherical joints, exact `dIA/dq`
+    spatial inertia rotation derivatives, and (when `COMPUTE_PARAMS=True`) analytic
+    parameter-adjoint accumulation `(g_mass_scale, g_fric, g_kp, g_kd)`."""
     # Re-evaluate factored ABA state at step k
     var rx_tmp = Float32(0.0); var ry_tmp = Float32(0.0); var rz_tmp = Float32(0.0)
     var rqx_tmp = st_rqx; var rqy_tmp = st_rqy; var rqz_tmp = st_rqz; var rqw_tmp = st_rqw
@@ -4600,6 +5115,8 @@ def _fs_aba6_smooth_step_adjoint(
             next_grvx -= g_rfx * sdf[4] * Float32(10.0) * sp
             next_grvy -= g_rfy * Float32(18.0) * sp
             next_grvz -= g_rfz * sdf[4] * Float32(10.0) * sp
+            comptime if COMPUTE_PARAMS:
+                accum_g_params[1] += -Float32(10.0) * sp * (g_rfx * st_rvx + g_rfz * st_rvz)
 
     # Link contact, gravity, `dIA/dq` spatial inertia rotation, and PD motor adjoints (`j = nl-1 .. 0`)
     var g_epx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -4637,6 +5154,11 @@ def _fs_aba6_smooth_step_adjoint(
         var g_army = Float32(0.0)
         var g_armz = btx * Float32(0.5) * lm * g_const
 
+        var vj_v = StaticTuple[Float32, 6](
+            v_sp.unsafe_offset(b6 + 0).unsafe_load(), v_sp.unsafe_offset(b6 + 1).unsafe_load(),
+            v_sp.unsafe_offset(b6 + 2).unsafe_load(), v_sp.unsafe_offset(b6 + 3).unsafe_load(),
+            v_sp.unsafe_offset(b6 + 4).unsafe_load(), v_sp.unsafe_offset(b6 + 5).unsafe_load(),
+        )
         for ci in range(ncols):
             var sdf = _fs_batched_col_sdf_smooth_fwd(colliders, ci, epx[j], epy[j], epz[j])
             var nx = sdf[1]; var ny = sdf[2]; var nz = sdf[3]
@@ -4653,6 +5175,16 @@ def _fs_aba6_smooth_step_adjoint(
             g_armz += bty * cfx - btx * cfy
             var g_pen = (g_cfx * nx + g_cfy * ny + g_cfz * nz) * Float32(220.0) * dsp
             g_ex -= g_pen * nx; g_ey -= g_pen * ny; g_ez -= g_pen * nz
+            comptime if COMPUTE_PARAMS:
+                var vx_ep = vj_v[3] + (vj_v[1] * arm_z - vj_v[2] * arm_y)
+                var vy_ep = vj_v[4] + (vj_v[2] * arm_x - vj_v[0] * arm_z)
+                var vz_ep = vj_v[5] + (vj_v[0] * arm_y - vj_v[1] * arm_x)
+                var vn_ep = vx_ep * nx + vy_ep * ny + vz_ep * nz
+                accum_g_params[1] += -Float32(8.0) * sp * (
+                    g_cfx * (vx_ep - nx * vn_ep)
+                    + g_cfy * (vy_ep - ny * vn_ep)
+                    + g_cfz * (vz_ep - nz * vn_ep)
+                )
 
         g_armx += g_ex; g_army += g_ey; g_armz += g_ez
         # Rotational torque sensitivity from arm `d(arm)/d(theta) = dtheta x arm` -> `arm x g_arm`
@@ -4680,11 +5212,6 @@ def _fs_aba6_smooth_step_adjoint(
             Ij, lm, arm_x * Float32(0.5), arm_y * Float32(0.5), arm_z * Float32(0.5),
             aj_v, baj_v, Float32(-1.0),
         )
-        var vj_v = StaticTuple[Float32, 6](
-            v_sp.unsafe_offset(b6 + 0).unsafe_load(), v_sp.unsafe_offset(b6 + 1).unsafe_load(),
-            v_sp.unsafe_offset(b6 + 2).unsafe_load(), v_sp.unsafe_offset(b6 + 3).unsafe_load(),
-            v_sp.unsafe_offset(b6 + 4).unsafe_load(), v_sp.unsafe_offset(b6 + 5).unsafe_load(),
-        )
         var bar_bias_v = _spatial_cross_motion_6(vj_v, baj_v)
         var g_ia_cor = _spatial_inertia_rot_grad(
             Ij, lm, arm_x * Float32(0.5), arm_y * Float32(0.5), arm_z * Float32(0.5),
@@ -4698,6 +5225,22 @@ def _fs_aba6_smooth_step_adjoint(
         var pqy_l = par_q.unsafe_offset(b4 + 1).unsafe_load()
         var pqz_l = par_q.unsafe_offset(b4 + 2).unsafe_load()
         var pqw_l = par_q.unsafe_offset(b4 + 3).unsafe_load()
+        var inv_dt = Float32(1.0) / max(Float32(1.0e-5), h)
+        var g_lm_j = Float32(0.0)
+        comptime if COMPUTE_PARAMS:
+            # Analytic link mass sensitivity: gravity wrench + rigid spatial inertia + Coriolis bias
+            var Ia_j = _sym6_mul_vec6(Ij, aj_v)
+            var Iv_j = _sym6_mul_vec6(Ij, vj_v)
+            var bias_j = _spatial_cross_force_6(vj_v, Iv_j)
+            var dyn_dot = Float32(0.0)
+            for k in range(6):
+                dyn_dot += baj_v[k] * (Ia_j[k] + bias_j[k])
+            var grav_dot = (
+                btx * Float32(0.5) * arm_z * g_const
+                - btz * Float32(0.5) * arm_x * g_const
+                - bfy * g_const
+            )
+            g_lm_j = grav_dot - dyn_dot / max(Float32(0.05), lm)
         if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
             # Rotate world `bar_tau` and world `th` into parent frame for 3-DOF ball joint
             var bt_l = _qrot_f32(
@@ -4713,6 +5256,12 @@ def _fs_aba6_smooth_step_adjoint(
                 g_act[qoff + c_k] = bt_c * kp + act_reg * st_act[qoff + c_k] * inv_h
                 next_gq[qoff + c_k] = _clamp(g_q[qoff + c_k] - bt_c * kp + th_c, Float32(-100.0), Float32(100.0))
                 next_gqd[qoff + c_k] = _clamp(g_nqd_arr[qoff + c_k] - bt_c * kd, Float32(-100.0), Float32(100.0))
+                comptime if COMPUTE_PARAMS:
+                    var qdd_c = (qd_tmp[qoff + c_k] - st_qd[qoff + c_k]) * inv_dt
+                    accum_g_params[2] += bt_c * ((st_act[qoff + c_k] - st_q[qoff + c_k]) - qdd_c * h * h)
+                    accum_g_params[3] += bt_c * (-st_qd[qoff + c_k] - qdd_c * h)
+                    if Float32(0.05) * lm * ll * ll > Float32(0.02):
+                        g_lm_j -= bt_c * qdd_c * Float32(0.05) * ll * ll
         else:
             if qoff < nd:
                 var bt = bar_tau.unsafe_offset(b3).unsafe_load()
@@ -4720,6 +5269,15 @@ def _fs_aba6_smooth_step_adjoint(
                 var g_q_kin = ax_wx[j] * thx + ax_wy[j] * thy + ax_wz[j] * thz
                 next_gq[qoff] = _clamp(g_q[qoff] - bt * kp + g_q_kin, Float32(-100.0), Float32(100.0))
                 next_gqd[qoff] = _clamp(g_nqd_arr[qoff] - bt * kd, Float32(-100.0), Float32(100.0))
+                comptime if COMPUTE_PARAMS:
+                    var qdd_j = (qd_tmp[qoff] - st_qd[qoff]) * inv_dt
+                    accum_g_params[2] += bt * ((st_act[qoff] - st_q[qoff]) - qdd_j * h * h)
+                    accum_g_params[3] += bt * (-st_qd[qoff] - qdd_j * h)
+                    if Float32(0.05) * lm * ll * ll > Float32(0.02):
+                        g_lm_j -= bt * qdd_j * Float32(0.05) * ll * ll
+        comptime if COMPUTE_PARAMS:
+            if lm > Float32(0.0501):
+                accum_g_params[0] += g_lm_j * (lm / max(Float32(1.0e-4), mass_scale_val))
 
         # Propagate link endpoint force `g_e` & rotation sensitivity `th` (plus offset lever) up to parent / root
         var offx = link_offset.unsafe_offset(j * 3 + 0).unsafe_load()
@@ -4761,6 +5319,61 @@ def _fs_aba6_smooth_step_adjoint(
     next_grwx = _clamp(next_grwx, Float32(-100.0), Float32(100.0))
     next_grwy = _clamp(next_grwy, Float32(-100.0), Float32(100.0))
     next_grwz = _clamp(next_grwz, Float32(-100.0), Float32(100.0))
+
+
+@always_inline
+def _fs_aba6_smooth_step_adjoint(
+    nl: Int,
+    nd: Int,
+    h: Float32,
+    inv_h: Float32,
+    use_free_base: Bool,
+    ncols: Int,
+    colliders: FP,
+    parent_idx: FP,
+    link_len: FP,
+    link_mass: FP,
+    joint_axis: FP,
+    link_offset: FP,
+    joint_kp: FP,
+    joint_kd: FP,
+    joint_type: FP,
+    joint_q_off: FP,
+    st_rx: Float32, st_ry: Float32, st_rz: Float32,
+    st_rqx: Float32, st_rqy: Float32, st_rqz: Float32, st_rqw: Float32,
+    st_rvx: Float32, st_rvy: Float32, st_rvz: Float32,
+    st_rwx: Float32, st_rwy: Float32, st_rwz: Float32,
+    st_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    st_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    st_act: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    g_rx: Float32, g_ry: Float32, g_rz: Float32,
+    g_rqx: Float32, g_rqy: Float32, g_rqz: Float32, g_rqw: Float32,
+    g_rvx: Float32, g_rvy: Float32, g_rvz: Float32,
+    g_rwx: Float32, g_rwy: Float32, g_rwz: Float32,
+    g_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    g_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut next_grx: Float32, mut next_gry: Float32, mut next_grz: Float32,
+    mut next_grqx: Float32, mut next_grqy: Float32, mut next_grqz: Float32, mut next_grqw: Float32,
+    mut next_grvx: Float32, mut next_grvy: Float32, mut next_grvz: Float32,
+    mut next_grwx: Float32, mut next_grwy: Float32, mut next_grwz: Float32,
+    mut next_gq: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut next_gqd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut g_act: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    act_reg: Float32 = Float32(0.02),
+):
+    var unused_gp = StaticTuple[Float32, 4](fill=Float32(0.0))
+    _fs_aba6_smooth_step_adjoint_core[False](
+        nl, nd, h, inv_h, use_free_base, ncols,
+        colliders, parent_idx, link_len, link_mass, joint_axis, link_offset, joint_kp, joint_kd,
+        joint_type, joint_q_off,
+        st_rx, st_ry, st_rz, st_rqx, st_rqy, st_rqz, st_rqw,
+        st_rvx, st_rvy, st_rvz, st_rwx, st_rwy, st_rwz, st_q, st_qd, st_act,
+        g_rx, g_ry, g_rz, g_rqx, g_rqy, g_rqz, g_rqw,
+        g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
+        next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
+        next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz,
+        next_gq, next_gqd, g_act, unused_gp, Float32(1.0), act_reg,
+    )
 
 
 def verify_fs_aba6_adjoint_fd(

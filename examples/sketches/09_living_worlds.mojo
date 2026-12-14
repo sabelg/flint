@@ -6,8 +6,7 @@ from flint.assets.model import NativeMesh
 from flint.audio.biome_soundscape import BiomeWeatherState
 from flint.audio.foley import FOLEY_MAT_STONE
 from flint.core.math import Vec3
-from flint.physics.plugin import ClothMeshComponent, RopeChainComponent
-from flint.physics.xpbd import ChainCollider
+from flint.physics.plugin import TearableClothComponent, TearableRopeComponent
 from flint.procedural.biome_scatter import BiomeExclusionZone, BiomeLayerRule, BiomeScatterGraph
 from flint.procedural.foliage import build_botanical_pine, build_flowering_bush
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
@@ -314,8 +313,8 @@ def main():
         world_out.terrain_field, fsys, cam_eye, cam_fwd, frustum_cos_limit=Float32(-0.25)
     )
 
-    # 6. Simulated & Rendered XPBD Cloth Banner & Catenary Rope on the Ruin Arch
-    var banner = ClothMeshComponent.banner(
+    # 6. Simulated & Rendered Canonical Tearable XPBD Cloth Banner & Catenary Rope on the Ruin Arch
+    var banner = TearableClothComponent.banner(
         origin=Vec3(-1.35, sanctuary_y + Float32(3.10), 0.78),
         width=Float32(0.85),
         height=Float32(1.85),
@@ -323,7 +322,7 @@ def main():
         rows=10,
         wind=Vec3(1.8, 0.1, 2.6),
     )
-    var rope = RopeChainComponent.between(
+    var rope = TearableRopeComponent.between(
         start=Vec3(-1.55, sanctuary_y + Float32(3.03), -0.45),
         end=Vec3(1.55, sanctuary_y + Float32(3.03), -0.45),
         segments=14,
@@ -332,16 +331,13 @@ def main():
         pin_end=True,
         wind=Vec3(0.4, 0.0, 0.8),
     )
-    var wind_cloth = List[Vec3](length=banner.mesh.count(), fill=banner.wind)
-    var wind_rope = List[Vec3](length=rope.chain.count(), fill=rope.wind)
-    var no_cols = List[ChainCollider]()
     for _ in range(36):
-        banner.mesh.step(Float32(1.0 / 60.0), 4, Float32(9.81), wind_cloth, no_cols, 2)
-        rope.chain.step(Float32(1.0 / 60.0), 4, Float32(9.81), wind_rope, no_cols, 2)
+        _ = banner.cloth.step(Float32(1.0 / 60.0), 4, 2, banner.wind)
+        _ = rope.rope.step(Float32(1.0 / 60.0), 4, 2, rope.wind)
     var banner_mat = mat_pbr(Vec3(0.68, 0.14, 0.12), roughness=0.82, metallic=0.0)
     var rope_mat = mat_clay(Vec3(0.52, 0.42, 0.28), roughness=0.90)
-    _ = stage.add_xpbd_cloth(banner, banner_mat, name="sanctuary_banner")
-    _ = stage.add_xpbd_rope(rope, rope_mat, name="sanctuary_rope")
+    _ = stage.add_cloth(banner, banner_mat, name="sanctuary_banner")
+    _ = stage.add_rope(rope, rope_mat, name="sanctuary_rope")
 
     # 7. RNM/Emissive Ground Rune Decal beneath the Arch
     var rune_decal = DecalNormalBlendDesc.make_normal_decal(

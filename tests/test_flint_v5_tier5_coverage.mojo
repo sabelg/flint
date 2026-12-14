@@ -288,7 +288,7 @@ from flint.physics.density_table import (
 from flint.physics.events import CachedContact, ContactCache
 from flint.physics.islands import ConstraintGraph, IslandSet
 from flint.physics.narrowphase import ConvexHull
-from flint.physics.plugin import ClothMeshComponent, ColliderComponent, RigidBodyComponent
+from flint.physics.plugin import ColliderComponent, RigidBodyComponent, TearableClothComponent
 from flint.physics.shapes_v5 import COMPOUND_BLOB_TAG, CompoundChild, CompoundShape, HeightfieldCollider, SHAPES_V5_BLOB_VERSION
 from flint.physics.tires import PacejkaTire
 from flint.physics.vehicle import VEHICLE_BLOB_TAG, VEHICLE_BLOB_VERSION, VehicleChassis
@@ -310,6 +310,7 @@ from flint.physics.world import (
     WORLD_BLOB_TAG,
 )
 from flint.physics.xpbd import ChainCollider, ParticleChain, ParticleMesh, RigidAttachment, XPBD_CHAIN_TAG, XPBD_MESH_TAG, XPBD_BLOB_VERSION
+from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
 from flint.physics.wind import (
     FALLOFF_LINEAR,
     FALLOFF_SMOOTH,
@@ -4392,23 +4393,25 @@ def test_r9_partition_ab_fixes() raises:
     assert_true(col_raised, "truncated ColliderComponent blob must raise Error")
 
     var bw_cloth = BlobWriter()
-    var cloth_ref = ClothMeshComponent()
-    cloth_ref.attachments.append(RigidAttachment(0, 1, Vec3(0.0, 1.0, 0.0)))
+    var cloth_ref = TearableClothComponent()
+    cloth_ref.cloth.rigid_attachments.append(RigidAttachment(0, 1, Vec3(0.0, 1.0, 0.0)))
     cloth_ref.write_bin(bw_cloth)
     var br_cloth_ok = BlobReader(bw_cloth.data.copy())
-    var cloth_rt = ClothMeshComponent.read_bin(br_cloth_ok, 1)
-    assert_equal(len(cloth_rt.attachments), 1)
+    var cloth_rt = TearableClothComponent.read_bin(br_cloth_ok, TearableClothComponent.SCHEMA_VERSION)
+    assert_equal(len(cloth_rt.cloth.rigid_attachments), 1)
 
     var bw_cloth_bad = BlobWriter()
-    ParticleMesh().serialize(bw_cloth_bad)
-    bw_cloth_bad.integer(1 << 16)  # truncated attachment count
+    bw_cloth_bad.f32(Float32(0.85)); bw_cloth_bad.f32(Float32(2.4)); bw_cloth_bad.f32(Float32(9.81))
+    bw_cloth_bad.f32(Float32(-1.0e6)); bw_cloth_bad.f32(Float32(0.3)); bw_cloth_bad.f32(Float32(0.02))
+    bw_cloth_bad.boolean(False); bw_cloth_bad.integer(2048); bw_cloth_bad.boolean(True)
+    bw_cloth_bad.integer(1 << 20)  # invalid vertex count
     var cloth_raised = False
     try:
         var br_cloth_bad = BlobReader(bw_cloth_bad.data.copy())
-        _ = ClothMeshComponent.read_bin(br_cloth_bad, 1)
+        _ = TearableClothComponent.read_bin(br_cloth_bad, TearableClothComponent.SCHEMA_VERSION)
     except:
         cloth_raised = True
-    assert_true(cloth_raised, "truncated ClothMeshComponent blob must raise Error")
+    assert_true(cloth_raised, "truncated TearableClothComponent blob must raise Error")
 
     var bw_skel = BlobWriter()
     var skel_ref = SkeletonComponent(42, SkeletonInstance(3), False)
@@ -6693,27 +6696,24 @@ def test_r16_partition_ab_fixes() raises:
             break
     assert_true(drew_any, "clipped draw_line_3d must still draw visible segment pixels")
 
-    # 8. (B2) PhysicsWorld XPBD & ArticulatedRagdoll substeps/iterations cap (creation + deser + step)
+    # 8. (B2) PhysicsWorld Tearable XPBD & ArticulatedRagdoll substeps/iterations cap (creation + deser + step)
     var pw_b2 = PhysicsWorld(gravity=-9.81)
-    var ch_b2 = ParticleChain.line(Vec3(0.0, 3.0, 0.0), Vec3(1.2, 3.0, 0.0), 4, Float32(0.1))
-    var cslot = pw_b2.add_xpbd_chain(ch_b2^, substeps=1_000_000_000, iterations=1_000_000_000)
-    assert_equal(pw_b2.xpbd_chains[cslot].substeps, 64)
-    assert_equal(pw_b2.xpbd_chains[cslot].iterations, 64)
-    var pm_b2 = ParticleMesh()
-    _ = pm_b2.add_particle(Vec3(0.0, 2.0, 0.0), Float32(1.0))
-    _ = pm_b2.add_particle(Vec3(0.5, 2.0, 0.0), Float32(1.0))
-    pm_b2.add_link(0, 1, Float32(0.0))
-    var mslot = pw_b2.add_xpbd_mesh(pm_b2^, substeps=1_000_000_000, iterations=1_000_000_000)
-    assert_equal(pw_b2.xpbd_meshes[mslot].substeps, 64)
-    assert_equal(pw_b2.xpbd_meshes[mslot].iterations, 64)
-    # Tamper serialized blob so xpbd chain has uncapped substeps/iterations on wire
-    pw_b2.xpbd_chains[cslot].substeps = 0x11223344
+    var tr_b2 = TearableGrappleRope.create_between(Vec3(0.0, 3.0, 0.0), Vec3(1.2, 3.0, 0.0), segments=3)
+    var cslot = pw_b2.add_tearable_rope(tr_b2^)
+    assert_equal(cslot, 0)
+    var tc_b2 = TearableCloth()
+    _ = tc_b2.add_particle(Vec3(0.0, 2.0, 0.0), Float32(1.0))
+    _ = tc_b2.add_particle(Vec3(0.5, 2.0, 0.0), Float32(1.0))
+    tc_b2.add_edge(0, 1, Float32(0.0))
+    var mslot = pw_b2.add_tearable_cloth(tc_b2^)
+    assert_equal(mslot, 0)
     var bw_b2 = BlobWriter()
     pw_b2.serialize(bw_b2)
     var pw_b2_deser = PhysicsWorld()
     var r_b2 = BlobReader(bw_b2.data.copy())
     pw_b2_deser.deserialize(r_b2)
-    assert_equal(pw_b2_deser.xpbd_chains[0].substeps, 64)
+    assert_equal(len(pw_b2_deser.tear_ropes), 1)
+    assert_equal(len(pw_b2_deser.tear_cloths), 1)
     var t_b2 = perf_counter_ns()
     pw_b2_deser.step(Float32(1.0 / 60.0))
     var rag_b2 = ArticulatedRagdoll()

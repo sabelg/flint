@@ -366,20 +366,18 @@ def _sys_traversal_fixed(
     var st_opt = resources.get_ptr_mut[TraversalStateResource]()
     var auto_probe = st_opt.value()[unsafe_offset=0].auto_probe_enabled if st_opt else False
 
-    var mask = world.bit_for[ParkourSolver]().union(world.bit_for[CharacterControllerComponent]())
-    var entities = world.query_entities(mask)
-    for i in range(len(entities)):
-        var e = entities[i]
-        var ps_opt = world.get_ptr_mut[ParkourSolver](e)
-        var kc_opt = world.get_ptr_mut[CharacterControllerComponent](e)
-        if not ps_opt or not kc_opt:
-            continue
-        ref ps = ps_opt.value()[unsafe_offset=0]
-        ref kc = kc_opt.value()[unsafe_offset=0]
+    def _visit_traversal(
+        e: Entity,
+        ps_ptr: Pointer[ParkourSolver, MutAnyOrigin],
+        kc_ptr: Pointer[CharacterControllerComponent, MutAnyOrigin],
+    ) capturing:
+        ref w_cur = world_ptr[unsafe_offset=0]
+        ref ps = ps_ptr[unsafe_offset=0]
+        ref kc = kc_ptr[unsafe_offset=0]
 
         var want_intent = False
         var preferred_action = PARKOUR_NONE
-        var intent_opt = world.get_ptr_mut[TraversalIntent](e)
+        var intent_opt = w_cur.get_ptr_mut[TraversalIntent](e)
         if intent_opt:
             ref ti = intent_opt.value()[unsafe_offset=0]
             if ti.want_parkour and ti.buffer_sec > Float32(0.0):
@@ -390,7 +388,7 @@ def _sys_traversal_fixed(
                     ti.want_parkour = False
 
         if not ps.active and (auto_probe or want_intent) and kc.active:
-            var fwd = _resolve_probe_forward(world, e, kc)
+            var fwd = _resolve_probe_forward(w_cur, e, kc)
             var probe = ps.probe_environment(physics, kc.controller, fwd)
             var matches_pref = preferred_action == PARKOUR_NONE or probe.action == preferred_action
             if probe.detected and matches_pref and ps.begin_action_on_body(probe, physics):
@@ -402,7 +400,7 @@ def _sys_traversal_fixed(
 
         if not ps.active:
             kc.parkour_override = False
-            continue
+            return
 
         # Claim KCC mutual-exclusion override so PhysicsPlugin suspends normal move_and_slide
         kc.parkour_override = True
@@ -424,18 +422,18 @@ def _sys_traversal_fixed(
             )
 
         _write_world_pose_to_local(
-            world, e, kc.controller.pos, sample.facing_dir, ps.up_vec, sample.wall_tilt_rad
+            w_cur, e, kc.controller.pos, sample.facing_dir, ps.up_vec, sample.wall_tilt_rad
         )
 
         # Pipe active-PD blend and IK weights into NeuralInbetweenComponent if present
-        var ni_opt = world.get_ptr_mut[NeuralInbetweenComponent](e)
+        var ni_opt = w_cur.get_ptr_mut[NeuralInbetweenComponent](e)
         if ni_opt:
             ps.apply_to_neural_inbetween(sample, ni_opt.value()[unsafe_offset=0])
             if st_opt:
                 st_opt.value()[unsafe_offset=0].ik_updates_applied += 1
 
         # Also suspend foot-plant locking on AnimatorComponent during active aerial/mantle maneuvers
-        var anim_opt = world.get_ptr_mut[AnimatorComponent](e)
+        var anim_opt = w_cur.get_ptr_mut[AnimatorComponent](e)
         if anim_opt:
             anim_opt.value()[unsafe_offset=0].enable_foot_plant = not ps.active
 
@@ -446,6 +444,8 @@ def _sys_traversal_fixed(
                     st_opt.value()[unsafe_offset=0].wall_runs_aborted += 1
                 else:
                     st_opt.value()[unsafe_offset=0].maneuvers_completed += 1
+
+    _ = world.for_each2[ParkourSolver, CharacterControllerComponent, _visit_traversal]()
 
 
 def _has_traversal_system(app: EngineApp, stage: Int, name: StaticString) -> Bool:
@@ -474,9 +474,10 @@ struct TraversalPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
         var b_lt = app.world.bit_for[LocalTransform]()
         var b_gt = app.world.bit_for[GlobalTransform]()
         if not _has_traversal_system(app, STAGE_FIXED_UPDATE, "flint.traversal.fixed"):
-            _ = app.add_system(
+            _ = app.add_system_before_name(
                 STAGE_FIXED_UPDATE,
                 "flint.traversal.fixed",
+                "flint.physics.fixed_step",
                 _sys_traversal_fixed,
                 reads=b_ps.union(b_kc).union(b_lt).union(b_gt),
                 writes=b_ps.union(b_kc).union(b_lt).union(b_gt),

@@ -86,6 +86,7 @@ from flint.physics.solver import (
     tangent_effective_mass_2x2,
 )
 from flint.physics.xpbd import ParticleChain, ParticleMesh, ChainCollider, RigidAttachment
+from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
 from flint.anim.ragdoll import (
     ArticulatedRagdoll,
     RagdollObbCollider,
@@ -1551,53 +1552,59 @@ def test_h_m2_two_way_physics_world_unification() raises:
         _ = step_missile_batch8(mb, tgt_p, tgt_v, tgt_a, dt)
     assert_true(mb.min_range[0] < r_init[0] * Float32(0.25))
 
-    # 3. F12: XPBD ParticleChain & ParticleMesh two-way inside PhysicsWorld + swap_remove_body + rollback
+    # 3. F12: Canonical TearableGrappleRope & TearableCloth two-way inside PhysicsWorld + swap_remove_body + rollback
     var g = Float32(9.81)
     var w_xp = PhysicsWorld(gravity=g)
     var dummy_xp = w_xp.add_sphere(Vec3(50.0, 50.0, 50.0), 0.2, mass=1.0)
     var weight_y0 = Float32(3.0)
     var weight_slot = w_xp.add_box(Vec3(0.0, weight_y0, 0.0), Vec3(0.25, 0.25, 0.25), mass=4.0)
     var weight_id = w_xp.body_id(weight_slot)
-    var chain = ParticleChain.line(Vec3(0.0, 5.0, 0.0), Vec3(0.0, weight_y0, 0.0), 6, mass=0.5)
-    chain.pin(0, Vec3(0.0, 5.0, 0.0))
-    var att = RigidAttachment(5, weight_slot, Vec3(0.0, 0.0, 0.0), compliance=0.0)
-    var c_slot = w_xp.add_xpbd_chain(chain^, att)
+    var rope = TearableGrappleRope.create_between(
+        Vec3(0.0, 5.0, 0.0), Vec3(0.0, weight_y0, 0.0), segments=5, particle_mass=Float32(0.5),
+        compliance=Float32(0.0), max_stretch_ratio=Float32(10.0), pin_start=True, pin_end=False,
+    )
+    rope.attach_rigid_body(5, weight_id, Vec3(0.0, 0.0, 0.0), compliance=Float32(0.0))
+    var c_slot = w_xp.add_tearable_rope(rope^)
     # Off-center attachment starting at exact anchor_w (zero initial snap) to verify two-way torque
     var torque_box_slot = w_xp.add_box(Vec3(5.0, weight_y0, 0.0), Vec3(0.25, 0.25, 0.25), mass=4.0)
     var torque_box_id = w_xp.body_id(torque_box_slot)
-    var chain_t = ParticleChain.line(Vec3(5.0, 5.0, 0.0), Vec3(5.15, weight_y0 + 0.20, 0.0), 6, mass=0.5)
-    chain_t.pin(0, Vec3(5.0, 5.0, 0.0))
-    var att_t = RigidAttachment(5, torque_box_slot, Vec3(0.15, 0.20, 0.0), compliance=0.0)
-    _ = w_xp.add_xpbd_chain(chain_t^, att_t)
+    var rope_t = TearableGrappleRope.create_between(
+        Vec3(5.0, 5.0, 0.0), Vec3(5.15, weight_y0 + Float32(0.20), 0.0), segments=5, particle_mass=Float32(0.5),
+        compliance=Float32(0.0), max_stretch_ratio=Float32(10.0), pin_start=True, pin_end=False,
+    )
+    rope_t.attach_rigid_body(5, torque_box_id, Vec3(0.15, 0.20, 0.0), compliance=Float32(0.0))
+    _ = w_xp.add_tearable_rope(rope_t^)
     # Swap-remove dummy body so weight_slot shifts, verifying persistent body_id resolution
     w_xp.swap_remove_body(dummy_xp)
     weight_slot = w_xp.find_slot_by_id(weight_id)
     torque_box_slot = w_xp.find_slot_by_id(torque_box_id)
     assert_true(weight_slot >= 0 and torque_box_slot >= 0)
 
-    # Add suspended cloth sheet under a falling 1.5 kg dynamic sphere (`add_cloth_mesh`)
+    # Add suspended tearable cloth sheet under a falling 1.5 kg dynamic sphere (`add_tearable_cloth`)
     var sphere_slot = w_xp.add_sphere(Vec3(10.0, 4.0, 0.0), 0.35, mass=1.5)
     var sphere_id = w_xp.body_id(sphere_slot)
-    var cloth = ParticleMesh()
+    var cloth = TearableCloth()
     var nx_c = 5
     var nz_c = 5
     for iz in range(nz_c):
         for ix in range(nx_c):
             var px = Float32(10.0) + (Float32(ix) - Float32(2.0)) * Float32(0.45)
             var pz = (Float32(iz) - Float32(2.0)) * Float32(0.45)
-            var p_m = Float32(0.0) if (ix == 0 or ix == nx_c - 1) else Float32(0.25)
-            _ = cloth.add_particle(Vec3(px, Float32(2.5), pz), p_m, Float32(0.08))
+            var p_im = Float32(0.0) if (ix == 0 or ix == nx_c - 1) else Float32(4.0)
+            var p_idx = cloth.add_particle(Vec3(px, Float32(2.5), pz), p_im)
+            if p_im == Float32(0.0):
+                cloth.add_anchor(p_idx, Vec3(px, Float32(2.5), pz))
     for iz in range(nz_c):
         for ix in range(nx_c):
             var idx = iz * nx_c + ix
             if ix + 1 < nx_c:
-                cloth.add_link(idx, idx + 1, Float32(1.0e-5))
+                cloth.add_edge(idx, idx + 1, Float32(1.0e-5), Float32(10.0), True)
             if iz + 1 < nz_c:
-                cloth.add_link(idx, idx + nx_c, Float32(1.0e-5))
+                cloth.add_edge(idx, idx + nx_c, Float32(1.0e-5), Float32(10.0), True)
             if ix + 1 < nx_c and iz + 1 < nz_c:
-                cloth.add_link(idx, idx + nx_c + 1, Float32(5.0e-5))
-                cloth.add_link(idx + 1, idx + nx_c, Float32(5.0e-5))
-    var m_slot = w_xp.add_cloth_mesh(cloth^, substeps=4, iterations=4)
+                cloth.add_edge(idx, idx + nx_c + 1, Float32(5.0e-5), Float32(10.0), False)
+                cloth.add_edge(idx + 1, idx + nx_c, Float32(5.0e-5), Float32(10.0), False)
+    var m_slot = w_xp.add_tearable_cloth(cloth^)
     w_xp.rebuild_broadphase()
 
     for _ in range(30):
@@ -1613,7 +1620,7 @@ def test_h_m2_two_way_physics_world_unification() raises:
     var xw_a = BlobWriter(); w_xp.serialize(xw_a)
     var xw_b = BlobWriter(); w_xp_restored.serialize(xw_b)
     assert_equal(fnv64(xw_a.data), fnv64(xw_b.data))
-    assert_equal(float32_bits(w_xp.xpbd_chain(c_slot).lambdas[0]), float32_bits(w_xp_restored.xpbd_chain(c_slot).lambdas[0]))
+    assert_equal(float32_bits(w_xp.tear_ropes[c_slot].edges[0].lam), float32_bits(w_xp_restored.tear_ropes[c_slot].edges[0].lam))
 
     var t_60 = Float32(60.0) * dt
     var uncoupled_y = weight_y0 - Float32(0.5) * g * t_60 * t_60
@@ -1624,12 +1631,12 @@ def test_h_m2_two_way_physics_world_unification() raises:
     assert_true(actual_y < weight_y0)
     assert_true(actual_y > uncoupled_y + Float32(1.0))
     assert_true(w_xp.bodies[torque_box_slot].angular_vel.length() > Float32(0.1))
-    assert_true(w_xp.cloth_chain(c_slot).position[5].y < Float32(4.9))
+    assert_true(w_xp.tear_ropes[c_slot].position[5].y < Float32(4.9))
 
     # Sphere falling onto cloth mesh must be decelerated/deflected well above free-fall (`4.0 - 0.5*g*1^2 = -0.905`)
     var sphere_free_y = Float32(4.0) - Float32(0.5) * g * t_60 * t_60
     assert_true(w_xp.bodies[sphere_slot].pos.y > sphere_free_y + Float32(0.6))
-    assert_true(w_xp.cloth_mesh(m_slot).position[12].y < Float32(2.45))
+    assert_true(w_xp.tear_cloths[m_slot].position[12].y < Float32(2.45))
 
     # 4. F13: ArticulatedRagdoll & RagdollStateMachine <-> PhysicsWorld (BVH8 + dynamic RigidBody + rollback)
     var w_rag = PhysicsWorld(gravity=9.81)
@@ -1855,7 +1862,7 @@ def test_h_m2_two_way_physics_world_unification() raises:
     assert_true(w_janch.bodies[dyn_6].pos.x > Float32(19.8) and w_janch.bodies[dyn_6].pos.y > Float32(4.2))
     assert_true((w_janch.bodies[dyn_k].pos - Vec3(26.0, 5.0, 0.0)).length() < Float32(0.25))
 
-    # Iter 3 Regression 2: ParticleChain (low & high drop) & high-drop ParticleMesh draping over rotated BVH8 wedge + Heightfield
+    # Iter 3 Regression 2: TearableGrappleRope (low & high drop) & high-drop TearableCloth draping over rotated BVH8 wedge + Heightfield
     var w_drape = PhysicsWorld(gravity=9.81)
     var wedge_v: List[Vec3] = [
         Vec3(-2.0, 0.0, -2.0), Vec3(2.0, 0.0, -2.0), Vec3(0.0, 1.5, -2.0),
@@ -1871,25 +1878,31 @@ def test_h_m2_two_way_physics_world_unification() raises:
         rot=Quat.from_axis_angle(Vec3(0, 1, 0), Float32(0.35)),
     )
     _ = wedge_slot
-    var ch_low = ParticleChain.line(Vec3(5.0, 1.65, -0.6), Vec3(5.0, 1.65, 0.6), 7, mass=0.2)
-    var ch_high = ParticleChain.line(Vec3(5.0, 2.20, -0.6), Vec3(5.0, 2.20, 0.6), 7, mass=0.2)
-    var cs_low = w_drape.add_cloth_chain(ch_low^, substeps=4, iterations=4)
-    var cs_high = w_drape.add_cloth_chain(ch_high^, substeps=4, iterations=4)
+    var ch_low = TearableGrappleRope.create_between(
+        Vec3(5.0, 1.65, -0.6), Vec3(5.0, 1.65, 0.6), segments=6, particle_mass=Float32(0.2),
+        compliance=Float32(1.0e-5), max_stretch_ratio=Float32(10.0), pin_start=False, pin_end=False,
+    )
+    var ch_high = TearableGrappleRope.create_between(
+        Vec3(5.0, 2.20, -0.6), Vec3(5.0, 2.20, 0.6), segments=6, particle_mass=Float32(0.2),
+        compliance=Float32(1.0e-5), max_stretch_ratio=Float32(10.0), pin_start=False, pin_end=False,
+    )
+    var cs_low = w_drape.add_tearable_rope(ch_low^)
+    var cs_high = w_drape.add_tearable_rope(ch_high^)
 
-    var pm_drop = ParticleMesh()
+    var pm_drop = TearableCloth()
     for iz in range(5):
         for ix in range(5):
             var px = Float32(5.0) + (Float32(ix) - Float32(2.0)) * Float32(0.3)
             var pz = (Float32(iz) - Float32(2.0)) * Float32(0.3)
-            _ = pm_drop.add_particle(Vec3(px, Float32(6.5), pz), Float32(0.2), Float32(0.05))
+            _ = pm_drop.add_particle(Vec3(px, Float32(6.5), pz), Float32(5.0))
     for iz in range(5):
         for ix in range(5):
             var idx = iz * 5 + ix
             if ix + 1 < 5:
-                pm_drop.add_link(idx, idx + 1, Float32(1.0e-5))
+                pm_drop.add_edge(idx, idx + 1, Float32(1.0e-5), Float32(10.0), True)
             if iz + 1 < 5:
-                pm_drop.add_link(idx, idx + 5, Float32(1.0e-5))
-    var ms_drop = w_drape.add_cloth_mesh(pm_drop^, substeps=4, iterations=4)
+                pm_drop.add_edge(idx, idx + 5, Float32(1.0e-5), Float32(10.0), True)
+    var ms_drop = w_drape.add_tearable_cloth(pm_drop^)
 
     var hf_hill_h = List[Float32](length=25, fill=0.0)
     for hz in range(5):
@@ -1898,8 +1911,11 @@ def test_h_m2_two_way_physics_world_unification() raises:
             var dz = Float32(hz) - Float32(2.0)
             hf_hill_h[hz * 5 + hx] = max(Float32(0.0), Float32(1.5) - Float32(0.35) * (dx * dx + dz * dz))
     _ = w_drape.add_heightfield(HeightfieldCollider.build(hf_hill_h, 5, 5, Vec3(13.0, 0.0, -2.0), Float32(1.0)))
-    var ch_hf = ParticleChain.line(Vec3(15.0, 5.5, -0.6), Vec3(15.0, 5.5, 0.6), 7, mass=0.2)
-    var cs_hf = w_drape.add_cloth_chain(ch_hf^, substeps=4, iterations=4)
+    var ch_hf = TearableGrappleRope.create_between(
+        Vec3(15.0, 5.5, -0.6), Vec3(15.0, 5.5, 0.6), segments=6, particle_mass=Float32(0.2),
+        compliance=Float32(1.0e-5), max_stretch_ratio=Float32(10.0), pin_start=False, pin_end=False,
+    )
+    var cs_hf = w_drape.add_tearable_rope(ch_hf^)
 
     w_drape.rebuild_broadphase()
     for _ in range(45):
@@ -1917,10 +1933,10 @@ def test_h_m2_two_way_physics_world_unification() raises:
     var drw_a = BlobWriter(); w_drape.serialize(drw_a)
     var drw_b = BlobWriter(); w_drape_b.serialize(drw_b)
     assert_equal(fnv64(drw_a.data), fnv64(drw_b.data))
-    assert_true(w_drape.cloth_chain(cs_low).position[3].y > Float32(0.3))
-    assert_true(w_drape.cloth_chain(cs_high).position[3].y > Float32(0.3))
-    assert_true(w_drape.cloth_mesh(ms_drop).position[12].y > Float32(0.3))
-    assert_true(w_drape.cloth_chain(cs_hf).position[3].y > Float32(0.3))
+    assert_true(w_drape.tear_ropes[cs_low].position[3].y > Float32(0.3))
+    assert_true(w_drape.tear_ropes[cs_high].position[3].y > Float32(0.3))
+    assert_true(w_drape.tear_cloths[ms_drop].position[12].y > Float32(0.3))
+    assert_true(w_drape.tear_ropes[cs_hf].position[3].y > Float32(0.3))
 
     # Iter 3 Regression 3: Aero6DofState fuel exhaustion thrust cutoff (main afterburner & hover nozzles)
     var w_fuel = PhysicsWorld(gravity=0.0)

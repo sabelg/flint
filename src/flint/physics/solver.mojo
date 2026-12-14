@@ -1904,14 +1904,30 @@ def _solve_impl(
     result.islands_solved = max(1, n_islands) if bodies.count > 0 else 0
 
     # Hybrid lock-free island-parallel dispatch:
-    # Partition islands into small (`<= 64` bodies) and large (`> 64` bodies).
-    # All small islands execute lock-free across `JobPool` using pooled `ws.island_contacts`
-    # EVEN when one or more mega-islands exist; mega-islands then run on the 24-colour path
-    # skipping already-solved small-island bodies, manifolds, and joints.
+    # Partition islands into small (`<= 64` bodies and no substep-hooked bodies) and
+    # large/hooked (`> 64` bodies or containing a body coupled to `STAGE_SUBSTEP_HOOK`).
+    # All unhooked small islands execute lock-free across `JobPool` using pooled
+    # `ws.island_contacts` EVEN when mega-islands or coupled deformables exist; hooked/mega
+    # islands then run on the 24-colour staged path skipping already-solved small islands.
+    var hooked_body = List[Bool](length=bodies.count, fill=False)
+    if has_substep_hook:
+        for ai in range(len(attach_bodies)):
+            var ab = attach_bodies[ai]
+            if ab >= 0 and ab < bodies.count:
+                hooked_body[ab] = True
+
     var small_islands = List[Int]()
     var large_islands = List[Int]()
     for isl_i in range(n_islands):
-        if len(partition.islands[isl_i].bodies) <= 64:
+        var isl_hooked = False
+        if has_substep_hook:
+            ref ibodies = partition.islands[isl_i].bodies
+            for bi in range(len(ibodies)):
+                var bidx = ibodies[bi]
+                if bidx >= 0 and bidx < bodies.count and hooked_body[bidx]:
+                    isl_hooked = True
+                    break
+        if (not isl_hooked) and len(partition.islands[isl_i].bodies) <= 64:
             small_islands.append(isl_i)
         else:
             large_islands.append(isl_i)
@@ -1927,7 +1943,7 @@ def _solve_impl(
 
     var n_small = len(small_islands)
     var n_large = len(large_islands)
-    if not settings.force_serial and not has_substep_hook and n_small > 0 and (n_small >= 2 or n_large > 0):
+    if not settings.force_serial and n_small > 0 and (n_small >= 2 or n_large > 0 or has_substep_hook):
         ws.ensure_island_pool(n_small)
         var ctx = _IslandParallelCtx(
             Int(Pointer(to=bodies)),
@@ -1972,7 +1988,7 @@ def _solve_impl(
         for si in range(n_small):
             result.batches += ws.island_batch_counts[si]
 
-        if n_large == 0:
+        if n_large == 0 and not has_substep_hook:
             result.stages = substeps
             result.effective_mass_refreshes = substeps if len(manifolds) > 0 else 0
             # Collect broken joints deterministically in row order

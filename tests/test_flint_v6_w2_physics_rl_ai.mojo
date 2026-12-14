@@ -46,7 +46,7 @@ from flint.ai.perception import (
     Perceiver,
     PerceptionSystem,
 )
-from flint.app.engine_app import AppConfig, EngineApp, FixedTime, Resources
+from flint.app.engine_app import AppConfig, EngineApp, FixedTime, Resources, STAGE_FIXED_UPDATE
 from flint.assets.model import NativeMesh
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
@@ -61,6 +61,7 @@ from flint.ml.diff_physics import (
     check_multibody_adjoint_vs_finite_diff,
     diff_featherstone_sdf_adjoint_checkpointed,
     fit_physics_from_trajectory_featherstone,
+    fit_physics_from_trajectory_gpu,
     verify_fs_aba6_adjoint_fd,
 )
 from flint.ml.flintgym import (
@@ -174,6 +175,7 @@ from flint.physics.xpbd import ChainCollider
 from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope, TetMesh
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.traversal.parkour import PARKOUR_NONE, PARKOUR_VAULT, PARKOUR_WALL_RUN_LEFT, ParkourProbeResult, ParkourSolver
+from flint.traversal.plugin import TraversalPlugin
 
 
 def _make_box_verts_indices(hx: Float32, hy: Float32, hz: Float32) -> Tuple[List[Vec3], List[Int32]]:
@@ -2370,6 +2372,206 @@ def test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach() raises:
     print("[PASS] v13-D Cutover: 3-DOF Featherstone Obs Delegation (#054), Truncation GAE Bootstrapping (#088) & Physics/Nav ECS for_each (#019)")
 
 
+def test_v14c_cutover_traversal_substep_artic_gpu_sysid() raises:
+    # 1. #041: TraversalPlugin schedule order (`flint.traversal.fixed` BEFORE `flint.physics.fixed_step`),
+    #    zero-alloc `for_each2` stepping, `landed_early` body_id preservation & curved wall-run local anchor refresh.
+    var app14 = EngineApp(AppConfig(worker_threads=0))
+    app14.insert_resource[FixedTime](FixedTime(Float32(60.0)))
+    PhysicsPlugin().build(app14)
+    TraversalPlugin().build(app14)
+    var pe = app14.world.spawn()
+    _ = app14.world.insert[CharacterControllerComponent](pe, CharacterControllerComponent(Vec3(0.0, 1.0, 0.0)))
+    _ = app14.world.insert[ParkourSolver](pe, ParkourSolver())
+    app14.step_one_frame(Float32(1.0 / 60.0))
+    ref fx_stage = app14.schedule.stages[STAGE_FIXED_UPDATE]
+    var idx_trav = -1
+    var idx_phys = -1
+    for ci in range(len(fx_stage.compiled_nodes)):
+        var sidx = fx_stage.compiled_nodes[ci].sys_idx
+        if sidx >= 0:
+            var sname = fx_stage.systems[sidx].name
+            if sname == "flint.traversal.fixed":
+                idx_trav = ci
+            elif sname == "flint.physics.fixed_step":
+                idx_phys = ci
+    assert_true(not fx_stage.has_cycle and idx_trav >= 0 and idx_phys >= 0)
+    # Verify DAG reachability: flint.traversal.fixed -> ... -> flint.physics.fixed_step
+    var q_dag = List[Int]()
+    q_dag.append(idx_trav)
+    var visited_dag = List[Bool](length=len(fx_stage.compiled_nodes), fill=False)
+    visited_dag[idx_trav] = True
+    var phys_after_trav = False
+    var qi = 0
+    while qi < len(q_dag):
+        var u = q_dag[qi]
+        qi += 1
+        ref deps = fx_stage.compiled_nodes[u].dependents
+        for di in range(len(deps)):
+            var v = deps[di]
+            if v == idx_phys:
+                phys_after_trav = True
+                break
+            if not visited_dag[v]:
+                visited_dag[v] = True
+                q_dag.append(v)
+    assert_true(phys_after_trav, "flint.traversal.fixed must execute BEFORE flint.physics.fixed_step in compiled DAG")
+    app14.shutdown()
+
+    # Verify landed_early preserves hit.body_id on kcc.ground_body_id
+    var pw_tr = PhysicsWorld()
+    var plat_slot = pw_tr.add_box(Vec3(0.0, 0.5, 0.0), Vec3(4.0, 0.5, 4.0), Float32(0.0))
+    var plat_id = pw_tr.body_id(plat_slot)
+    pw_tr.rebuild_broadphase()
+    var kcc_le = CharacterController(Vec3(0.0, 2.2, 0.0), CharacterControllerConfig())
+    var psol_le = ParkourSolver()
+    psol_le.active = True
+    psol_le.action = PARKOUR_VAULT
+    psol_le.duration_sec = Float32(0.4)
+    psol_le.elapsed_sec = Float32(0.1)
+    psol_le.start_pos = Vec3(0.0, 2.2, 0.0)
+    psol_le.apex_pos = Vec3(0.0, 1.5, 0.0)
+    psol_le.end_pos = Vec3(0.0, 0.2, 0.0)  # plunges directly into platform top at y=1.0 -> landed_early
+    _ = psol_le.step_with_physics(Float32(0.25), kcc_le, pw_tr)
+    assert_true(not psol_le.active and kcc_le.grounded, "Downward vault into platform must land early")
+    assert_equal(kcc_le.ground_body_id, plat_id)
+    assert_true(kcc_le.has_ground_frame)
+
+    # Verify curved wall-run steering refreshes local anchor targets so sync_anchor_frame never overwrites them
+    var pw_wr = PhysicsWorld()
+    var wall_a_slot = pw_wr.add_box(Vec3(-1.0, 2.0, 2.0), Vec3(0.25, 2.0, 4.0), Float32(0.0))
+    var wall_a_id = pw_wr.body_id(wall_a_slot)
+    # Angled continuation wall slightly turned inward along +Z
+    var wall_b_slot = pw_wr.add_box(Vec3(-0.85, 2.0, 4.0), Vec3(0.25, 2.0, 2.5), Float32(0.0))
+    pw_wr.bodies[wall_b_slot].rot = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.22))
+    pw_wr.rebuild_broadphase()
+    var psol_steer = ParkourSolver()
+    var pr_wr = ParkourProbeResult()
+    pr_wr.detected = True
+    pr_wr.action = PARKOUR_WALL_RUN_LEFT
+    pr_wr.anchor_body_id = wall_a_id
+    pr_wr.start_pos = Vec3(-0.35, 2.0, 0.5)
+    pr_wr.apex_pos = Vec3(-0.35, 2.2, 2.5)
+    pr_wr.end_pos = Vec3(-0.35, 2.0, 4.5)
+    pr_wr.surface_normal = Vec3(1.0, 0.0, 0.0)
+    pr_wr.duration_sec = Float32(1.0)
+    _ = psol_steer.begin_action_on_body(pr_wr, pw_wr)
+    var kcc_st = CharacterController(Vec3(-0.35, 2.0, 0.5), CharacterControllerConfig())
+    # Advance onto angled wall region so steering mutates end_pos/apex_pos & local_*
+    psol_steer.elapsed_sec = Float32(0.45)
+    kcc_st.pos = Vec3(-0.35, 2.1, 2.3)
+    _ = psol_steer.step_with_physics(Float32(0.05), kcc_st, pw_wr)
+    var steered_end = psol_steer.end_pos
+    psol_steer.sync_anchor_frame(pw_wr)
+    assert_true(
+        (psol_steer.end_pos - steered_end).length() < Float32(1.0e-4),
+        "sync_anchor_frame must preserve curved wall-run steered end_pos",
+    )
+
+    # 2. #037: Live substep coupling (live sub_t, live sub-stepped poses, env_slots terrain contacts)
+    #    + Lock-free island dispatch NOT globally disabled when an active cloth exists on another island!
+    var pw_sc = PhysicsWorld(gravity=Float32(9.81))
+    # Heightfield hill at x in [-2, 2], z in [-2, 2] with peak y = 1.6
+    var hf_h = List[Float32](length=25, fill=Float32(0.0))
+    for hz in range(5):
+        for hx in range(5):
+            var dx = Float32(hx) - Float32(2.0)
+            var dz = Float32(hz) - Float32(2.0)
+            hf_h[hz * 5 + hx] = max(Float32(0.0), Float32(1.6) - Float32(0.35) * (dx * dx + dz * dz))
+    _ = pw_sc.add_heightfield(HeightfieldCollider.build(hf_h, 5, 5, Vec3(-2.0, 0.0, -2.0), Float32(1.0)))
+    # Drop a TearableCloth onto the heightfield
+    var c_hf = TearableCloth.create_banner(Vec3(0.0, 2.8, 0.0), Float32(1.0), Float32(1.0), 4, 4, Float32(0.2))
+    for pi in range(len(c_hf.inv_mass)):
+        c_hf.inv_mass[pi] = Float32(5.0)  # unpin all particles so cloth falls onto heightfield
+    var c_hf_slot = pw_sc.add_tearable_cloth(c_hf^)
+    # Add 3 distant unhooked dynamic rigid-body islands far away from the cloth -> must stay lock-free!
+    _ = pw_sc.add_box(Vec3(40.0, -0.5, 0.0), Vec3(20.0, 0.5, 20.0), Float32(0.0))
+    for k in range(3):
+        _ = pw_sc.add_box(Vec3(Float32(30.0) + Float32(5.0) * Float32(k), 1.0, 0.0), Vec3(0.4, 0.4, 0.4), Float32(1.0))
+    pw_sc.rebuild_broadphase()
+    var saw_lockfree = False
+    for _ in range(45):
+        pw_sc.step(Float32(1.0 / 60.0))
+        if pw_sc.last_solve_result.lockfree_islands > 0:
+            saw_lockfree = True
+    assert_true(saw_lockfree, "Unhooked rigid-body islands must still execute lock-free alongside active TearableCloth")
+    var center_y = pw_sc.tear_cloths[c_hf_slot].position[5].y
+    assert_true(center_y > Float32(0.35), "TearableCloth must collide with env_slots HeightfieldCollider during substep coupling")
+
+    # 3. #040: FeatherstoneArticulation last_drive_torque writeback + MJCF <exclude>/<pair> self-collision filtering
+    var art_drv = FeatherstoneArticulation("drive_bot")
+    var r_idx = art_drv.add_link(ArticulationLink("base", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(5.0, 0.2)))
+    var j_link = ArticulationLink("arm", r_idx, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.25, 0.0)), SpatialInertia.from_sphere(1.5, 0.12))
+    j_link.kp = 120.0
+    j_link.kd = 8.0
+    j_link.q_target = 0.75
+    j_link.max_effort = 25.0
+    var arm_idx = art_drv.add_link(j_link^)
+    var pw_drv = PhysicsWorld(gravity=Float32(9.81))
+    var art_slot = pw_drv.add_articulation(art_drv^)
+    pw_drv.step(Float32(1.0 / 60.0))
+    var tau_arm = pw_drv.articulations[art_slot].drive_torque(arm_idx)
+    assert_true(abs(tau_arm) > 1.0 and abs(tau_arm) <= 25.0 + 1.0e-6, "Featherstone drive_torque must record realized effort bounded by max_effort")
+
+    # MJCF <exclude> & <pair> self-collision filtering
+    var mjcf_xml = String(
+        "<mujoco><contact>"
+        + "<exclude body1=\"link_a\" body2=\"link_c\"/>"
+        + "<pair geom1=\"geom_a\" geom2=\"geom_d\" friction=\"0.92\"/>"
+        + "</contact></mujoco>"
+    )
+    var art_sc = FeatherstoneArticulation("self_col_bot")
+    art_sc.enable_self_collision = True
+    var la = art_sc.add_link(ArticulationLink("link_a", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(3.0, 0.2)))
+    var lb = art_sc.add_link(ArticulationLink("link_b", la, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.3, 0.0)), SpatialInertia.from_sphere(1.0, 0.1)))
+    var lc = art_sc.add_link(ArticulationLink("link_c", lb, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.3, 0.0)), SpatialInertia.from_sphere(1.0, 0.15)))
+    var ld = art_sc.add_link(ArticulationLink("link_d", lc, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.0, 0.0)), SpatialInertia.from_sphere(1.0, 0.15)))
+    var ca = art_sc.add_link_collider(la, 0.2, Vec3d(), 0.5, 0.0, name="geom_a")
+    var cc = art_sc.add_link_collider(lc, 0.2, Vec3d(), 0.5, 0.0, name="geom_c")
+    var cd = art_sc.add_link_collider(ld, 0.2, Vec3d(), 0.5, 0.0, name="geom_d")
+    art_sc.apply_mjcf_contact_rules(mjcf_xml)
+    assert_true(not art_sc.allows_self_collision_pair(ca, cc), "MJCF <exclude> must disable self-collision between link_a and link_c")
+    assert_true(art_sc.allows_self_collision_pair(ca, cd), "MJCF <pair> must enable self-collision between geom_a and geom_d")
+    assert_true(abs(art_sc.pair_friction_override(ca, cd) - 0.92) < 1.0e-6, "MJCF <pair friction> must override default friction")
+
+    # 4. #045: MAX GPU Analytic Featherstone Parameter-Adjoint SysID (`fit_physics_from_trajectory_gpu`)
+    var g_ctx = try_create_max_context()
+    if g_ctx:
+        var sys_cols = List[BatchedColliderSpec]()
+        sys_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.45)))
+        var gt_w = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=sys_cols, dt=Float32(0.02), substeps=1, use_free_base=True)
+        # Perturb ground-truth parameters away from default (1.0, 0.85, 40.0, 4.0) with active ground contact
+        gt_w.root_pos[1] = Float32(0.22)
+        gt_w.root_vel[0] = Float32(0.9)
+        for li in range(gt_w.num_links):
+            gt_w.link_mass[li] *= Float32(1.35)
+        for ji in range(gt_w.num_dofs):
+            gt_w.joint_kp[ji] = Float32(75.0)
+            gt_w.joint_kd[ji] = Float32(6.5)
+        var obs_gpu = List[Float32]()
+        var act_gpu = List[Float32]()
+        for t in range(10):
+            var a0 = Float32(0.35) * Float32(t + 1) / Float32(10.0)
+            var a1 = Float32(-0.28) * Float32(t + 1) / Float32(10.0)
+            var a2 = Float32(0.22) * Float32(t + 1) / Float32(10.0)
+            act_gpu.append(a0); act_gpu.append(a1); act_gpu.append(a2)
+            gt_w.step_cpu([a0, a1, a2])
+            obs_gpu.append(gt_w.root_pos[0]); obs_gpu.append(gt_w.root_pos[1]); obs_gpu.append(gt_w.root_pos[2])
+            obs_gpu.append(gt_w.root_vel[0]); obs_gpu.append(gt_w.root_vel[1]); obs_gpu.append(gt_w.root_vel[2])
+            obs_gpu.append(gt_w.q[0]); obs_gpu.append(gt_w.q[1]); obs_gpu.append(gt_w.q[2])
+        var fit_cols = List[BatchedColliderSpec]()
+        fit_cols.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+        var fit_gpu_w = GpuFeatherstoneBatchedWorld(num_envs=1, num_dofs=3, colliders=fit_cols, dt=Float32(0.02), substeps=1, use_free_base=True)
+        fit_gpu_w.root_pos[1] = Float32(0.22)
+        fit_gpu_w.root_vel[0] = Float32(0.9)
+        var gpu_sys_res = fit_physics_from_trajectory_gpu(
+            g_ctx.value(), fit_gpu_w, obs_gpu, act_gpu, h=Float32(0.02), num_starts=8, steps=45, lr=Float32(0.12),
+        )
+        assert_true(isfinite(gpu_sys_res.initial_loss) and isfinite(gpu_sys_res.final_loss))
+        assert_true(gpu_sys_res.final_loss < gpu_sys_res.initial_loss * Float32(0.25), "GPU analytic parameter-adjoint SysID must converge on perturbed Featherstone trajectory")
+
+    print("[PASS] v14-C Cutover: Traversal Schedule/Anchor (#041), Live Substep+LockFree Islands (#037), Featherstone Drive/MJCF SelfCol (#040) & GPU Analytic SysID (#045)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -2388,4 +2590,5 @@ def main() raises:
     test_v11_cutover_ccd_featherstone_3dof_eqs_nav_arena()
     test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo()
     test_v13d_cutover_3dof_obs_gae_truncation_ecs_foreach()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (17/17)")
+    test_v14c_cutover_traversal_substep_artic_gpu_sysid()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (18/18)")

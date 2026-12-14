@@ -605,14 +605,12 @@ struct ParkourSolver(SerializableComponent):
             self.obstacle_back_s = Float32(0.0)
         return True
 
-    def begin_action_on_body(mut self, probe: ParkourProbeResult, physics: PhysicsWorld) -> Bool:
-        """Starts parkour action and captures body-local Bezier/IK control points in
-        `probe.anchor_body_id`'s frame so the maneuver rides moving/rotating platforms."""
-        if not self.begin_action(probe):
-            return False
+    def _capture_local_anchor_from_world(mut self, physics: PhysicsWorld):
+        """Captures current world-space Bezier & IK targets into `self.anchor_body_id`'s
+        body-local frame so `sync_anchor_frame` preserves dynamic steering updates."""
         if self.anchor_body_id >= 0:
             var slot = physics.find_slot_by_id(self.anchor_body_id)
-            if slot >= 0 and physics.bodies[slot].active:
+            if slot >= 0 and slot < len(physics.bodies) and physics.bodies[slot].active:
                 var bp = physics.bodies[slot].pos
                 var inv_q = physics.bodies[slot].rot.conjugate()
                 self.local_start = inv_q.rotate(self.start_pos - bp)
@@ -622,6 +620,15 @@ struct ParkourSolver(SerializableComponent):
                 self.local_hand_r = inv_q.rotate(self.hand_target_r - bp)
                 self.local_foot = inv_q.rotate(self.foot_target - bp)
                 self.has_local_anchor = True
+                return
+        self.has_local_anchor = False
+
+    def begin_action_on_body(mut self, probe: ParkourProbeResult, physics: PhysicsWorld) -> Bool:
+        """Starts parkour action and captures body-local Bezier/IK control points in
+        `probe.anchor_body_id`'s frame so the maneuver rides moving/rotating platforms."""
+        if not self.begin_action(probe):
+            return False
+        self._capture_local_anchor_from_world(physics)
         return True
 
     def sync_anchor_frame(mut self, physics: PhysicsWorld):
@@ -807,6 +814,7 @@ struct ParkourSolver(SerializableComponent):
         var blocked = False
         var landed_early = False
         var hit_normal = Vec3(0.0, 1.0, 0.0)
+        var hit_body_id = -1
 
         for si in range(substeps):
             var frac = Float32(si + 1) / Float32(substeps)
@@ -846,6 +854,7 @@ struct ParkourSolver(SerializableComponent):
             cur_pos = cur_pos + d_dir * safe_d
             cur_prog = cur_prog + (sub_prog - cur_prog) * _clamp01(safe_d / d_len)
             hit_normal = n_hit
+            hit_body_id = hit.body_id
 
             if (
                 is_vault_or_mantle
@@ -873,6 +882,16 @@ struct ParkourSolver(SerializableComponent):
             kcc.velocity = safe_vel
             kcc.vertical_vel = safe_vel.dot(up)
             kcc.grounded = hit_normal.dot(up) >= self.cfg.min_walkable_normal_y
+            if kcc.grounded:
+                kcc.ground_normal = hit_normal
+                var blk_bid = hit_body_id if hit_body_id >= 0 else self.anchor_body_id
+                kcc.ground_body_id = blk_bid
+                if blk_bid >= 0:
+                    var bslot = physics.find_slot_by_id(blk_bid)
+                    if bslot >= 0 and bslot < len(physics.bodies) and physics.bodies[bslot].active:
+                        kcc.ground_prev_pos = physics.bodies[bslot].pos
+                        kcc.ground_prev_rot = physics.bodies[bslot].rot
+                        kcc.has_ground_frame = True
             sample.active = False
             sample.action = PARKOUR_NONE
             sample.wall_tilt_rad = Float32(0.0)
@@ -890,9 +909,10 @@ struct ParkourSolver(SerializableComponent):
             kcc.vertical_vel = Float32(0.0)
             kcc.grounded = True
             kcc.ground_normal = hit_normal
-            kcc.ground_body_id = self.anchor_body_id
-            if self.anchor_body_id >= 0:
-                var aslot = physics.find_slot_by_id(self.anchor_body_id)
+            var land_bid = hit_body_id if hit_body_id >= 0 else self.anchor_body_id
+            kcc.ground_body_id = land_bid
+            if land_bid >= 0:
+                var aslot = physics.find_slot_by_id(land_bid)
                 if aslot >= 0 and aslot < len(physics.bodies) and physics.bodies[aslot].active:
                     kcc.ground_prev_pos = physics.bodies[aslot].pos
                     kcc.ground_prev_rot = physics.bodies[aslot].rot
@@ -945,6 +965,8 @@ struct ParkourSolver(SerializableComponent):
                 sample.wall_tilt_rad = Float32(0.0)
             else:
                 # Dynamically update curved wall_normal & wall_tangent and steer remaining arc
+                if cont_hit.body_id >= 0 and cont_hit.body_id != self.anchor_body_id:
+                    self.anchor_body_id = cont_hit.body_id
                 var new_nrm = _safe_horiz(cont_nrm, up)
                 if new_nrm.length_squared() > Float32(0.25):
                     var new_tan = up.cross(new_nrm)
@@ -971,6 +993,10 @@ struct ParkourSolver(SerializableComponent):
                 self.hand_target_l = cont_hit.point
                 self.hand_target_r = cont_hit.point
                 self.foot_target = cont_hit.point - up * Float32(0.45)
+                # Re-project updated world-space targets into anchor body's local frame so
+                # `sync_anchor_frame` on the next tick preserves curved/multi-segment steering!
+                if self.has_local_anchor or self.anchor_body_id >= 0:
+                    self._capture_local_anchor_from_world(physics)
         return sample
 
     def apply_to_neural_inbetween(

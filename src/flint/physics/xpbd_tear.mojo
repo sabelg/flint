@@ -28,7 +28,8 @@ from flint.physics.xpbd import (
 
 comptime XPBD_TEAR_CLOTH_TAG: UInt32 = fourcc("XTCL")
 comptime XPBD_TEAR_ROPE_TAG: UInt32 = fourcc("XTRP")
-comptime XPBD_TEAR_BLOB_VERSION: Int = 1
+comptime XPBD_TEAR_TET_TAG: UInt32 = fourcc("XTET")
+comptime XPBD_TEAR_BLOB_VERSION: Int = 2
 
 comptime _MAX_PARTICLE_SPEED: Float32 = 85.0
 comptime _MIN_DENOM: Float32 = 1.0e-7
@@ -762,11 +763,36 @@ struct TearableCloth(Copyable, Movable):
             w.integer(t.v0); w.integer(t.v1); w.integer(t.v2); w.boolean(t.active)
         w.integer(self.torn_edge_count)
         w.integer(self.split_vertex_count)
+        # v2: full state for bit-exact PhysicsWorld rollback
+        w.f32(self.damping)
+        w.f32(self.wind_drag)
+        w.f32(self.gravity)
+        w.f32(self.floor_y)
+        w.f32(self.friction)
+        w.f32(self.bend_compliance)
+        w.f32(self.self_collision_radius)
+        w.boolean(self.enable_self_collision)
+        w.integer(self.max_vertices)
+        w.integer(self.steps_run)
+        w.boolean(self.active)
+        w.integer(len(self.anchors))
+        for ai in range(len(self.anchors)):
+            ref a = self.anchors[ai]
+            w.integer(a.particle); w.integer(a.body_id)
+            w.vec3(a.world_pos); w.vec3(a.local_offset); w.boolean(a.active)
+        w.integer(len(self.bends))
+        for bi in range(len(self.bends)):
+            ref b = self.bends[bi]
+            w.integer(b.i0); w.integer(b.i1); w.integer(b.opp_a); w.integer(b.opp_b)
+            w.f32(b.rest_dist); w.f32(b.rest_angle); w.f32(b.compliance); w.f32(b.lam); w.boolean(b.active)
+        w.integer(len(self.rigid_attachments))
+        for ri in range(len(self.rigid_attachments)):
+            self.rigid_attachments[ri].serialize(w)
         w.end()
 
     @staticmethod
     def deserialize(mut r: BlobReader) raises -> TearableCloth:
-        _ = r.enter(XPBD_TEAR_CLOTH_TAG, XPBD_TEAR_BLOB_VERSION)
+        var ver = r.enter(XPBD_TEAR_CLOTH_TAG, XPBD_TEAR_BLOB_VERSION)
         var cloth = TearableCloth()
         var nv = r.integer()
         if r.failed or nv < 0 or nv > 65536:
@@ -796,6 +822,39 @@ struct TearableCloth(Copyable, Movable):
             cloth.triangles.append(ClothTriangle(v0, v1, v2, act))
         cloth.torn_edge_count = r.integer()
         cloth.split_vertex_count = r.integer()
+        if ver >= 2:
+            cloth.damping = r.f32()
+            cloth.wind_drag = r.f32()
+            cloth.gravity = r.f32()
+            cloth.floor_y = r.f32()
+            cloth.friction = r.f32()
+            cloth.bend_compliance = r.f32()
+            cloth.self_collision_radius = r.f32()
+            cloth.enable_self_collision = r.boolean()
+            cloth.max_vertices = max(64, r.integer())
+            cloth.steps_run = r.integer()
+            cloth.active = r.boolean()
+            var na = r.integer()
+            if r.failed or na < 0 or na > 65536:
+                raise Error("TearableCloth.deserialize: invalid anchor count")
+            for _ in range(na):
+                var pt = r.integer(); var bid = r.integer()
+                var wp = r.vec3(); var lo = r.vec3(); var act = r.boolean()
+                cloth.anchors.append(ClothAnchor(pt, bid, wp, lo, act))
+            var nb = r.integer()
+            if r.failed or nb < 0 or nb > 262144:
+                raise Error("TearableCloth.deserialize: invalid bend count")
+            for _ in range(nb):
+                var i0 = r.integer(); var i1 = r.integer(); var oa = r.integer(); var ob = r.integer()
+                var rd = r.f32(); var ra_ang = r.f32(); var bc = r.f32(); var blam = r.f32(); var act = r.boolean()
+                cloth.bends.append(ClothBendConstraint(i0, i1, oa, ob, rd, ra_ang, bc, blam, act))
+            var nra = r.integer()
+            if r.failed or nra < 0 or nra > 65536:
+                raise Error("TearableCloth.deserialize: invalid rigid attachment count")
+            for _ in range(nra):
+                var ra = RigidAttachment(0, -1, Vec3())
+                ra.deserialize(r)
+                cloth.rigid_attachments.append(ra)
         r.leave()
         return cloth^
 
@@ -955,6 +1014,7 @@ struct TearableCloth(Copyable, Movable):
         mut bodies: SolverBodies,
         iterations: Int = 3,
         per_particle_wind: List[Vec3] = List[Vec3](),
+        bodies_live: Bool = False,
     ) -> Int:
         """Single closed-loop XPBD substep coupled two-way with `SolverBodies` via
         `RigidAttachment` and `ChainCollider`, plus dihedral bending and spatial-hash self-collision."""
@@ -962,6 +1022,7 @@ struct TearableCloth(Copyable, Movable):
             return 0
         var safe_h = min(h, Float32(0.05))
         var inv_h2 = Float32(1.0) / max(_MIN_DENOM, safe_h * safe_h)
+        var extrap_t = Float32(0.0) if bodies_live else (sub_t if isfinite(sub_t) else Float32(0.0))
         var wv = _safe_vec3(wind_vel)
         var has_pp_wind = len(per_particle_wind) == len(self.position)
         var torn_now = 0
@@ -969,8 +1030,8 @@ struct TearableCloth(Copyable, Movable):
         for ai in range(len(self.anchors)):
             ref anc = self.anchors[ai]
             if anc.active and anc.particle >= 0 and anc.particle < len(self.position):
-                if anc.body_id >= 0 and anc.body_id < bodies.count:
-                    # Sync anchor position to moving rigid body pose
+                if (not bodies_live) and anc.body_id >= 0 and anc.body_id < bodies.count:
+                    # Sync anchor position to moving rigid body pose (standalone caller)
                     var b = anc.body_id
                     var q = Quat(bodies.qx[b], bodies.qy[b], bodies.qz[b], bodies.qw[b])
                     anc.world_pos = bodies.center(b) + q.rotate(anc.local_offset)
@@ -1033,7 +1094,7 @@ struct TearableCloth(Copyable, Movable):
                 self._project_bending(inv_h2)
             for ri in range(len(self.rigid_attachments)):
                 _project_rigid_attachment(
-                    self.position, self.inv_mass, self.rigid_attachments[ri], bodies, safe_h, sub_t
+                    self.position, self.inv_mass, self.rigid_attachments[ri], bodies, safe_h, extrap_t
                 )
 
         if self.enable_self_collision:
@@ -1044,7 +1105,7 @@ struct TearableCloth(Copyable, Movable):
                 continue
             for ci in range(len(colliders)):
                 var p_i = self.position[i]
-                if _collide_particle_with_collider(p_i, Float32(0.01), self.inv_mass[i], colliders[ci], bodies, safe_h, sub_t):
+                if _collide_particle_with_collider(p_i, Float32(0.01), self.inv_mass[i], colliders[ci], bodies, safe_h, extrap_t):
                     self.position[i] = p_i
             if self.position[i].y < self.floor_y:
                 self.position[i].y = self.floor_y
@@ -1388,19 +1449,21 @@ struct TearableGrappleRope(Copyable, Movable):
         mut bodies: SolverBodies,
         iterations: Int = 3,
         per_particle_wind: List[Vec3] = List[Vec3](),
+        bodies_live: Bool = False,
     ) -> Int:
         """Single closed-loop substep of `TearableGrappleRope` coupled two-way with `SolverBodies`."""
         if not self.active or not isfinite(h) or h <= Float32(1.0e-7):
             return 0
         var safe_h = min(h, Float32(0.05))
         var inv_h2 = Float32(1.0) / max(_MIN_DENOM, safe_h * safe_h)
+        var extrap_t = Float32(0.0) if bodies_live else (sub_t if isfinite(sub_t) else Float32(0.0))
         var wv = _safe_vec3(wind_vel)
         var has_pp_wind = len(per_particle_wind) == len(self.position)
         var snapped = 0
         for ai in range(len(self.anchors)):
             ref anc = self.anchors[ai]
             if anc.active and anc.particle >= 0 and anc.particle < len(self.position):
-                if anc.body_id >= 0 and anc.body_id < bodies.count:
+                if (not bodies_live) and anc.body_id >= 0 and anc.body_id < bodies.count:
                     var b = anc.body_id
                     var q = Quat(bodies.qx[b], bodies.qy[b], bodies.qz[b], bodies.qw[b])
                     anc.world_pos = bodies.center(b) + q.rotate(anc.local_offset)
@@ -1453,20 +1516,91 @@ struct TearableGrappleRope(Copyable, Movable):
                     self.position[b] = self.position[b] + n * (wb * dl)
             for ri in range(len(attachments)):
                 _project_rigid_attachment(
-                    self.position, self.inv_mass, attachments[ri], bodies, safe_h, sub_t
+                    self.position, self.inv_mass, attachments[ri], bodies, safe_h, extrap_t
                 )
         for i in range(len(self.position)):
             if self.inv_mass[i] <= Float32(0.0):
                 continue
             for ci in range(len(colliders)):
                 var p_i = self.position[i]
-                if _collide_particle_with_collider(p_i, self.radius, self.inv_mass[i], colliders[ci], bodies, safe_h, sub_t):
+                if _collide_particle_with_collider(p_i, self.radius, self.inv_mass[i], colliders[ci], bodies, safe_h, extrap_t):
                     self.position[i] = p_i
             if self.position[i].y < self.floor_y:
                 self.position[i].y = self.floor_y
             self.velocity[i] = _clamp_vel((self.position[i] - self.previous[i]) * (Float32(1.0) / safe_h))
         self.steps_run += 1
         return snapped
+
+    def serialize(self, mut w: BlobWriter):
+        w.begin(XPBD_TEAR_ROPE_TAG, XPBD_TEAR_BLOB_VERSION)
+        w.f32(self.radius)
+        w.f32(self.damping)
+        w.f32(self.wind_drag)
+        w.f32(self.gravity)
+        w.f32(self.floor_y)
+        w.integer(self.torn_segment_count)
+        w.integer(self.steps_run)
+        w.boolean(self.active)
+        w.integer(len(self.position))
+        for i in range(len(self.position)):
+            w.vec3(self.position[i])
+            w.vec3(self.velocity[i])
+            w.f32(self.inv_mass[i])
+        w.integer(len(self.edges))
+        for ei in range(len(self.edges)):
+            ref e = self.edges[ei]
+            w.integer(e.a); w.integer(e.b); w.f32(e.rest); w.f32(e.compliance)
+            w.f32(e.max_stretch_ratio); w.f32(e.lam); w.boolean(e.broken); w.boolean(e.is_structural)
+        w.integer(len(self.anchors))
+        for ai in range(len(self.anchors)):
+            ref a = self.anchors[ai]
+            w.integer(a.particle); w.integer(a.body_id)
+            w.vec3(a.world_pos); w.vec3(a.local_offset); w.boolean(a.active)
+        w.integer(len(self.rigid_attachments))
+        for ri in range(len(self.rigid_attachments)):
+            self.rigid_attachments[ri].serialize(w)
+        w.end()
+
+    @staticmethod
+    def deserialize(mut r: BlobReader) raises -> TearableGrappleRope:
+        _ = r.enter(XPBD_TEAR_ROPE_TAG, XPBD_TEAR_BLOB_VERSION)
+        var rope = TearableGrappleRope(r.f32())
+        rope.damping = r.f32()
+        rope.wind_drag = r.f32()
+        rope.gravity = r.f32()
+        rope.floor_y = r.f32()
+        rope.torn_segment_count = r.integer()
+        rope.steps_run = r.integer()
+        rope.active = r.boolean()
+        var nv = r.integer()
+        if r.failed or nv < 0 or nv > 65536:
+            raise Error("TearableGrappleRope.deserialize: invalid vertex count")
+        for _ in range(nv):
+            var p = r.vec3(); var v = r.vec3(); var im = r.f32()
+            rope.position.append(p); rope.previous.append(p); rope.velocity.append(v); rope.inv_mass.append(im)
+        var ne = r.integer()
+        if r.failed or ne < 0 or ne > 65536:
+            raise Error("TearableGrappleRope.deserialize: invalid edge count")
+        for _ in range(ne):
+            var a = r.integer(); var b = r.integer(); var rest = r.f32(); var comp = r.f32()
+            var msr = r.f32(); var lam = r.f32(); var brk = r.boolean(); var st = r.boolean()
+            rope.edges.append(TearEdge(a, b, rest, comp, msr, lam, brk, st))
+        var na = r.integer()
+        if r.failed or na < 0 or na > 65536:
+            raise Error("TearableGrappleRope.deserialize: invalid anchor count")
+        for _ in range(na):
+            var pt = r.integer(); var bid = r.integer()
+            var wp = r.vec3(); var lo = r.vec3(); var act = r.boolean()
+            rope.anchors.append(ClothAnchor(pt, bid, wp, lo, act))
+        var nra = r.integer()
+        if r.failed or nra < 0 or nra > 65536:
+            raise Error("TearableGrappleRope.deserialize: invalid rigid attachment count")
+        for _ in range(nra):
+            var ra = RigidAttachment(0, -1, Vec3())
+            ra.deserialize(r)
+            rope.rigid_attachments.append(ra)
+        r.leave()
+        return rope^
 
 
 # =========================================================================
@@ -1861,12 +1995,14 @@ struct TetMesh(Copyable, Movable):
         colliders: List[ChainCollider],
         mut bodies: SolverBodies,
         iterations: Int = 3,
+        bodies_live: Bool = False,
     ):
         """Advances one XPBD Neo-Hookean substep coupled two-way with `SolverBodies`."""
         if not self.active or not isfinite(h) or h <= Float32(1.0e-7):
             return
         var safe_h = min(h, Float32(0.05))
         var inv_h2 = Float32(1.0) / max(_MIN_DENOM, safe_h * safe_h)
+        var extrap_t = Float32(0.0) if bodies_live else (sub_t if isfinite(sub_t) else Float32(0.0))
         var damp_k = max(Float32(0.0), Float32(1.0) - self.damping * safe_h)
         for i in range(len(self.tets)):
             self.tets[i].lam_dev = Float32(0.0)
@@ -1885,14 +2021,14 @@ struct TetMesh(Copyable, Movable):
                 self._solve_tet_neohookean(ti, inv_h2)
             for ri in range(len(self.attachments)):
                 _project_rigid_attachment(
-                    self.position, self.inv_mass, self.attachments[ri], bodies, safe_h, sub_t
+                    self.position, self.inv_mass, self.attachments[ri], bodies, safe_h, extrap_t
                 )
         for i in range(len(self.position)):
             if self.inv_mass[i] <= Float32(0.0):
                 continue
             for ci in range(len(colliders)):
                 var p_i = self.position[i]
-                if _collide_particle_with_collider(p_i, Float32(0.01), self.inv_mass[i], colliders[ci], bodies, safe_h, sub_t):
+                if _collide_particle_with_collider(p_i, Float32(0.01), self.inv_mass[i], colliders[ci], bodies, safe_h, extrap_t):
                     self.position[i] = p_i
             if self.position[i].y < self.floor_y:
                 self.position[i].y = self.floor_y
@@ -2018,3 +2154,76 @@ struct TetMesh(Copyable, Movable):
             mesh.texcoords.append(p.z)
         mesh.ensure_bounds()
         return mesh^
+
+    def serialize(self, mut w: BlobWriter):
+        w.begin(XPBD_TEAR_TET_TAG, XPBD_TEAR_BLOB_VERSION)
+        w.f32(self.gravity)
+        w.f32(self.damping)
+        w.f32(self.floor_y)
+        w.f32(self.friction)
+        w.f32(self.plastic_yield)
+        w.f32(self.plastic_creep)
+        w.boolean(self.enable_vertex_split)
+        w.integer(self.torn_tets)
+        w.integer(self.split_vertices)
+        w.integer(self.steps_run)
+        w.boolean(self.active)
+        w.integer(len(self.position))
+        for i in range(len(self.position)):
+            w.vec3(self.position[i])
+            w.vec3(self.velocity[i])
+            w.f32(self.inv_mass[i])
+        w.integer(len(self.tets))
+        for ti in range(len(self.tets)):
+            ref t = self.tets[ti]
+            w.integer(t.i0); w.integer(t.i1); w.integer(t.i2); w.integer(t.i3)
+            for k in range(9):
+                w.f32(t.dm_inv[k])
+            w.f32(t.rest_volume); w.f32(t.mu); w.f32(t.lam_lame)
+            w.f32(t.tear_strain); w.f32(t.lam_dev); w.f32(t.lam_hyd); w.boolean(t.broken)
+        w.integer(len(self.attachments))
+        for ai in range(len(self.attachments)):
+            self.attachments[ai].serialize(w)
+        w.end()
+
+    @staticmethod
+    def deserialize(mut r: BlobReader) raises -> TetMesh:
+        _ = r.enter(XPBD_TEAR_TET_TAG, XPBD_TEAR_BLOB_VERSION)
+        var tm = TetMesh()
+        tm.gravity = r.f32()
+        tm.damping = r.f32()
+        tm.floor_y = r.f32()
+        tm.friction = r.f32()
+        tm.plastic_yield = r.f32()
+        tm.plastic_creep = r.f32()
+        tm.enable_vertex_split = r.boolean()
+        tm.torn_tets = r.integer()
+        tm.split_vertices = r.integer()
+        tm.steps_run = r.integer()
+        tm.active = r.boolean()
+        var nv = r.integer()
+        if r.failed or nv < 0 or nv > 65536:
+            raise Error("TetMesh.deserialize: invalid vertex count")
+        for _ in range(nv):
+            var p = r.vec3(); var v = r.vec3(); var im = r.f32()
+            tm.position.append(p); tm.previous.append(p); tm.velocity.append(v); tm.inv_mass.append(im)
+        var nt = r.integer()
+        if r.failed or nt < 0 or nt > 262144:
+            raise Error("TetMesh.deserialize: invalid tet count")
+        for _ in range(nt):
+            var i0 = r.integer(); var i1 = r.integer(); var i2 = r.integer(); var i3 = r.integer()
+            var dm = StaticTuple[Float32, 9](fill=Float32(0.0))
+            for k in range(9):
+                dm[k] = r.f32()
+            var rv = r.f32(); var mu = r.f32(); var lam_l = r.f32()
+            var ts = r.f32(); var ld = r.f32(); var lh = r.f32(); var brk = r.boolean()
+            tm.tets.append(TetElement(i0, i1, i2, i3, dm, rv, mu, lam_l, ts, ld, lh, brk))
+        var na = r.integer()
+        if r.failed or na < 0 or na > 65536:
+            raise Error("TetMesh.deserialize: invalid attachment count")
+        for _ in range(na):
+            var ra = RigidAttachment(0, -1, Vec3())
+            ra.deserialize(r)
+            tm.attachments.append(ra)
+        r.leave()
+        return tm^

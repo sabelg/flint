@@ -7,7 +7,7 @@ Verifies all 7 EngineApp plugins (`WindowPlugin`, `InputPlugin`, `PhysicsPlugin`
      (headless mode opens zero OS display/evdev FDs).
   3. `PhysicsPlugin`: real gravity & floor collision, `TriggerVolume` & `PhysicsEvent`
      frame-swap delivery, `CharacterControllerComponent`, `VehicleComponent`,
-     `Aero6DofComponent`, `ClothMeshComponent`, teleport sync, and despawn cleanup.
+     `Aero6DofComponent`, `TearableClothComponent`, teleport sync, and despawn cleanup.
   4. `AnimPlugin`: `AnimAssetCache` model + graph evaluation, `FootPlantSolver`,
      `RagdollStateMachine` (`step_world=False` two-way coupling without double-stepping
      `PhysicsWorld`), and `BoneSocketComponent` kinematic physics sync.
@@ -184,7 +184,6 @@ from flint.physics.joints import JOINT_WELD
 from flint.physics.plugin import (
     Aero6DofComponent,
     CharacterControllerComponent,
-    ClothMeshComponent,
     ColliderComponent,
     JointComponent,
     OnEnter,
@@ -193,6 +192,7 @@ from flint.physics.plugin import (
     PhysicsPlugin,
     PhysicsSyncStateResource,
     RigidBodyComponent,
+    TearableClothComponent,
     TriggerEventsResource,
     VehicleComponent,
     entity_from_body,
@@ -208,7 +208,8 @@ from flint.physics.world import (
     PhysicsWorld,
     TRIGGER_ENTER,
 )
-from flint.physics.xpbd import ParticleMesh, RigidAttachment
+from flint.physics.xpbd import RigidAttachment
+from flint.physics.xpbd_tear import TearableCloth
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import (
     CameraComponent,
@@ -448,14 +449,14 @@ def test_physics_plugin_gravity_triggers_events_kcc_vehicle_aero_cloth() raises:
     )
     _ = app.world.insert[Aero6DofComponent](aero_e, aero_comp)
 
-    # ClothMesh entity
+    # TearableCloth entity
     var cloth_e = app.world.spawn()
-    var pm = ParticleMesh()
-    var p0 = pm.add_particle(Vec3(3.0, 3.0, 3.0), mass=0.0)
-    var p1 = pm.add_particle(Vec3(3.0, 2.0, 3.0), mass=0.5)
-    pm.add_link(p0, p1)
-    pm.pin(p0, Vec3(3.0, 3.0, 3.0))
-    _ = app.world.insert[ClothMeshComponent](cloth_e, ClothMeshComponent(pm^))
+    var tc = TearableCloth()
+    var p0 = tc.add_particle(Vec3(3.0, 3.0, 3.0), Float32(0.0))
+    var p1 = tc.add_particle(Vec3(3.0, 2.0, 3.0), Float32(2.0))
+    tc.add_edge(p0, p1)
+    tc.add_anchor(p0, Vec3(3.0, 3.0, 3.0))
+    _ = app.world.insert[TearableClothComponent](cloth_e, TearableClothComponent(tc^))
 
     var pev_cursor = 0
     var tev_cursor = 0
@@ -487,7 +488,7 @@ def test_physics_plugin_gravity_triggers_events_kcc_vehicle_aero_cloth() raises:
     var aero_pos = app.world.get[LocalTransform](aero_e).translation
     assert_true(aero_pos.z > Float32(20.0))
 
-    var cloth_y = app.world.get_ptr[ClothMeshComponent](cloth_e).value()[unsafe_offset=0].mesh.position[1].y
+    var cloth_y = app.world.get_ptr[TearableClothComponent](cloth_e).value()[unsafe_offset=0].cloth.position[1].y
     assert_true(cloth_y < Float32(2.9))
 
     # Despawn dynamic box and verify body count drops on next step
@@ -776,12 +777,14 @@ def test_snapshot_blob_and_component_registry_all_schemas() raises:
     car.setup_four_wheel_car()
     _ = w.insert[VehicleComponent](e, VehicleComponent(car^, throttle=0.75))
     _ = w.insert[Aero6DofComponent](e, Aero6DofComponent(Aero6DofState(Vec3(0.0, 100.0, 0.0), Vec3(0.0, 0.0, 50.0))))
-    var pm = ParticleMesh()
-    var p0 = pm.add_particle(Vec3(0.0, 2.0, 0.0), 1.0)
-    var p1 = pm.add_particle(Vec3(1.0, 2.0, 0.0), 1.0)
-    pm.add_link(p0, p1)
-    var atts: List[RigidAttachment] = [RigidAttachment(p0, -1, Vec3(0.1, 0.2, 0.3))]
-    _ = w.insert[ClothMeshComponent](e, ClothMeshComponent(pm^, atts^, wind=Vec3(1.0, 0.0, 0.0)))
+    var tc = TearableCloth()
+    var p0 = tc.add_particle(Vec3(0.0, 2.0, 0.0), Float32(1.0))
+    var p1 = tc.add_particle(Vec3(1.0, 2.0, 0.0), Float32(1.0))
+    tc.add_edge(p0, p1)
+    tc.rigid_attachments.append(RigidAttachment(p0, -1, Vec3(0.1, 0.2, 0.3)))
+    var tc_comp = TearableClothComponent(tc^)
+    tc_comp.wind = Vec3(1.0, 0.0, 0.0)
+    _ = w.insert[TearableClothComponent](e, tc_comp^)
 
     _ = w.insert[SkeletonComponent](e, SkeletonComponent(UInt64(77), SkeletonInstance(3)))
     var ac = AnimatorComponent(UInt64(88), apply_root_motion=True, enable_foot_plant=True)
@@ -819,8 +822,8 @@ def test_snapshot_blob_and_component_registry_all_schemas() raises:
     assert_true(w2.has[RigidBodyComponent](e))
     assert_equal(len(w2.get_ptr[ColliderComponent](e).value()[unsafe_offset=0].points), 4)
     assert_true(abs(w2.get_ptr[VehicleComponent](e).value()[unsafe_offset=0].throttle - Float32(0.75)) < Float32(1.0e-5))
-    assert_equal(w2.get_ptr[ClothMeshComponent](e).value()[unsafe_offset=0].mesh.count(), 2)
-    assert_equal(len(w2.get_ptr[ClothMeshComponent](e).value()[unsafe_offset=0].attachments), 1)
+    assert_equal(w2.get_ptr[TearableClothComponent](e).value()[unsafe_offset=0].cloth.vertex_count(), 2)
+    assert_equal(len(w2.get_ptr[TearableClothComponent](e).value()[unsafe_offset=0].cloth.rigid_attachments), 1)
     assert_equal(w2.get_ptr[BoneSocketComponent](e).value()[unsafe_offset=0].attachment.name, "SwordSocket")
     assert_equal(w2.get_ptr[AudioEmitterComponent](e).value()[unsafe_offset=0].asset_path, "sfx/boom.qoa")
     assert_equal(w2.get_ptr[NetworkIdentityComponent](e).value()[unsafe_offset=0].net_id, 42)
@@ -970,11 +973,11 @@ def test_physics_non_rb_despawn_and_snapshot_restore() raises:
     _ = app.world.insert[Aero6DofComponent](aero_e, Aero6DofComponent())
 
     var cloth_e = app.world.spawn()
-    var pm = ParticleMesh()
-    var p0 = pm.add_particle(Vec3(0.0, 3.0, 0.0), 0.0)
-    var p1 = pm.add_particle(Vec3(1.0, 3.0, 0.0), 0.5)
-    pm.add_link(p0, p1)
-    _ = app.world.insert[ClothMeshComponent](cloth_e, ClothMeshComponent(pm^))
+    var tc = TearableCloth()
+    var p0 = tc.add_particle(Vec3(0.0, 3.0, 0.0), Float32(0.0))
+    var p1 = tc.add_particle(Vec3(1.0, 3.0, 0.0), Float32(2.0))
+    tc.add_edge(p0, p1)
+    _ = app.world.insert[TearableClothComponent](cloth_e, TearableClothComponent(tc^))
 
     var trig_e = app.world.spawn()
     _ = app.world.insert[LocalTransform](trig_e, LocalTransform(Vec3(0.0, 1.0, 0.0)))
@@ -1004,7 +1007,7 @@ def test_physics_non_rb_despawn_and_snapshot_restore() raises:
     ref pw = app.resources.get_ptr[PhysicsWorld]().value()[unsafe_offset=0]
     assert_true(not pw.vehicles[0].active)
     assert_true(not pw.aero_bodies[0].active)
-    assert_true(not pw.xpbd_meshes[0].active)
+    assert_true(not pw.tear_cloths[0].active)
     assert_true(not pw.triggers[0].active)
     assert_true(pw.joints[0].broken)
     assert_true(pw.six_dof_joints[0].broken)

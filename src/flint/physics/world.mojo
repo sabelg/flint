@@ -166,8 +166,6 @@ from flint.physics.aero6dof import (
     step_aero6dof_substep,
 )
 from flint.physics.xpbd import (
-    ParticleChain,
-    ParticleMesh,
     ChainCollider,
     RigidAttachment,
 )
@@ -203,7 +201,7 @@ comptime SLEEP_LIN_SPEED: Float32 = 0.05
 comptime SLEEP_ANG_SPEED: Float32 = 0.08
 
 comptime WORLD_BLOB_TAG: UInt32 = fourcc("PHYW")
-comptime WORLD_BLOB_VERSION: Int = 6
+comptime WORLD_BLOB_VERSION: Int = 7
 
 
 @always_inline
@@ -1375,60 +1373,6 @@ struct AeroBodyEntry(Copyable, ImplicitlyCopyable, Movable):
         self.active = active
 
 
-struct XpbdChainEntry(Copyable, Movable):
-    var chain: ParticleChain
-    var attachments: List[RigidAttachment]
-    var wind: List[Vec3]
-    var substeps: Int
-    var iterations: Int
-    var filter: CollisionFilter
-    var active: Bool
-
-    def __init__(
-        out self,
-        var chain: ParticleChain,
-        var attachments: List[RigidAttachment],
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-        active: Bool = True,
-    ):
-        self.chain = chain^
-        self.attachments = attachments^
-        self.wind = List[Vec3]()
-        self.substeps = max(1, min(64, substeps))
-        self.iterations = max(1, min(64, iterations))
-        self.filter = filter
-        self.active = active
-
-
-struct XpbdMeshEntry(Copyable, Movable):
-    var mesh: ParticleMesh
-    var attachments: List[RigidAttachment]
-    var wind: List[Vec3]
-    var substeps: Int
-    var iterations: Int
-    var filter: CollisionFilter
-    var active: Bool
-
-    def __init__(
-        out self,
-        var mesh: ParticleMesh,
-        var attachments: List[RigidAttachment],
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-        active: Bool = True,
-    ):
-        self.mesh = mesh^
-        self.attachments = attachments^
-        self.wind = List[Vec3]()
-        self.substeps = max(1, min(64, substeps))
-        self.iterations = max(1, min(64, iterations))
-        self.filter = filter
-        self.active = active
-
-
 struct _HostedRagdoll(Copyable, Movable):
     var rag: ArticulatedRagdoll
     var limb_body_ids: List[Int]
@@ -1552,8 +1496,6 @@ struct PhysicsWorld(Resource, Movable):
     var cpus: List[Bool]
     var vehicles: List[WorldVehicle]
     var aero_bodies: List[AeroBodyEntry]
-    var xpbd_chains: List[XpbdChainEntry]
-    var xpbd_meshes: List[XpbdMeshEntry]
     var tear_cloths: List[TearableCloth]
     var tear_ropes: List[TearableGrappleRope]
     var tet_meshes: List[TetMesh]
@@ -1639,8 +1581,6 @@ struct PhysicsWorld(Resource, Movable):
         self.cpus = ccd_cpus()
         self.vehicles = List[WorldVehicle]()
         self.aero_bodies = List[AeroBodyEntry]()
-        self.xpbd_chains = List[XpbdChainEntry]()
-        self.xpbd_meshes = List[XpbdMeshEntry]()
         self.tear_cloths = List[TearableCloth]()
         self.tear_ropes = List[TearableGrappleRope]()
         self.tet_meshes = List[TetMesh]()
@@ -2765,16 +2705,19 @@ struct PhysicsWorld(Resource, Movable):
         return idx
 
     def add_tearable_cloth(mut self, var cloth: TearableCloth) -> Int:
+        cloth.rigid_attachments = self._normalize_xpbd_attachments(cloth.rigid_attachments)
         var idx = len(self.tear_cloths)
         self.tear_cloths.append(cloth^)
         return idx
 
     def add_tearable_rope(mut self, var rope: TearableGrappleRope) -> Int:
+        rope.rigid_attachments = self._normalize_xpbd_attachments(rope.rigid_attachments)
         var idx = len(self.tear_ropes)
         self.tear_ropes.append(rope^)
         return idx
 
     def add_tet_mesh(mut self, var mesh: TetMesh) -> Int:
+        mesh.attachments = self._normalize_xpbd_attachments(mesh.attachments)
         var idx = len(self.tet_meshes)
         self.tet_meshes.append(mesh^)
         return idx
@@ -2790,7 +2733,7 @@ struct PhysicsWorld(Resource, Movable):
         self.wind_mirror.bake_from_wind_field(self.force_world.wind, origin, self.tick)
 
     # =========================================================================
-    # F12: Two-Way XPBD Cloth/Chain Integration
+    # F12: Unified Two-Way XPBD Tearable Cloth / Rope / TetMesh Integration
     # =========================================================================
 
     def _normalize_xpbd_attachments(self, attachments: List[RigidAttachment]) -> List[RigidAttachment]:
@@ -2802,136 +2745,6 @@ struct PhysicsWorld(Resource, Movable):
             out.append(att)
         return out^
 
-    def add_xpbd_chain(
-        mut self,
-        var chain: ParticleChain,
-        attachments: List[RigidAttachment] = List[RigidAttachment](),
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        var atts = self._normalize_xpbd_attachments(attachments)
-        var slot = len(self.xpbd_chains)
-        self.xpbd_chains.append(XpbdChainEntry(chain^, atts^, substeps, iterations, filter, True))
-        return slot
-
-    def add_xpbd_chain(
-        mut self,
-        var chain: ParticleChain,
-        att: RigidAttachment,
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        var list_att = List[RigidAttachment](capacity=1)
-        list_att.append(att)
-        return self.add_xpbd_chain(chain^, list_att, substeps, iterations, filter)
-
-    def add_cloth_chain(
-        mut self,
-        var chain: ParticleChain,
-        attachments: List[RigidAttachment] = List[RigidAttachment](),
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        return self.add_xpbd_chain(chain^, attachments, substeps, iterations, filter)
-
-    def add_cloth_chain(
-        mut self,
-        var chain: ParticleChain,
-        att: RigidAttachment,
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        return self.add_xpbd_chain(chain^, att, substeps, iterations, filter)
-
-    def add_xpbd_mesh(
-        mut self,
-        var mesh: ParticleMesh,
-        attachments: List[RigidAttachment] = List[RigidAttachment](),
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        var atts = self._normalize_xpbd_attachments(attachments)
-        var slot = len(self.xpbd_meshes)
-        self.xpbd_meshes.append(XpbdMeshEntry(mesh^, atts^, substeps, iterations, filter, True))
-        return slot
-
-    def add_xpbd_mesh(
-        mut self,
-        var mesh: ParticleMesh,
-        att: RigidAttachment,
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        var list_att = List[RigidAttachment](capacity=1)
-        list_att.append(att)
-        return self.add_xpbd_mesh(mesh^, list_att, substeps, iterations, filter)
-
-    def add_cloth_mesh(
-        mut self,
-        var mesh: ParticleMesh,
-        attachments: List[RigidAttachment] = List[RigidAttachment](),
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        return self.add_xpbd_mesh(mesh^, attachments, substeps, iterations, filter)
-
-    def add_cloth_mesh(
-        mut self,
-        var mesh: ParticleMesh,
-        att: RigidAttachment,
-        substeps: Int = 4,
-        iterations: Int = 2,
-        filter: CollisionFilter = CollisionFilter(),
-    ) -> Int:
-        return self.add_xpbd_mesh(mesh^, att, substeps, iterations, filter)
-
-    def xpbd_chain(self, slot: Int) -> ParticleChain:
-        if slot < 0 or slot >= len(self.xpbd_chains):
-            return ParticleChain()
-        return self.xpbd_chains[slot].chain.copy()
-
-    def cloth_chain(self, slot: Int) -> ParticleChain:
-        return self.xpbd_chain(slot)
-
-    def xpbd_mesh(self, slot: Int) -> ParticleMesh:
-        if slot < 0 or slot >= len(self.xpbd_meshes):
-            return ParticleMesh()
-        return self.xpbd_meshes[slot].mesh.copy()
-
-    def cloth_mesh(self, slot: Int) -> ParticleMesh:
-        return self.xpbd_mesh(slot)
-
-    def set_xpbd_chain_wind(mut self, slot: Int, wind: List[Vec3]):
-        if slot >= 0 and slot < len(self.xpbd_chains):
-            self.xpbd_chains[slot].wind = wind.copy()
-
-    def set_xpbd_mesh_wind(mut self, slot: Int, wind: List[Vec3]):
-        if slot >= 0 and slot < len(self.xpbd_meshes):
-            self.xpbd_meshes[slot].wind = wind.copy()
-
-    def add_xpbd_chain_attachment(mut self, slot: Int, att: RigidAttachment):
-        if slot < 0 or slot >= len(self.xpbd_chains):
-            return
-        var a = att
-        if a.body_id < 0 and a.solver_body >= 0 and a.solver_body < len(self.bodies):
-            a.body_id = self.bodies[a.solver_body].id
-        self.xpbd_chains[slot].attachments.append(a)
-
-    def add_xpbd_mesh_attachment(mut self, slot: Int, att: RigidAttachment):
-        if slot < 0 or slot >= len(self.xpbd_meshes):
-            return
-        var a = att
-        if a.body_id < 0 and a.solver_body >= 0 and a.solver_body < len(self.bodies):
-            a.body_id = self.bodies[a.solver_body].id
-        self.xpbd_meshes[slot].attachments.append(a)
-
     def _gather_xpbd_colliders(
         self,
         positions: List[Vec3],
@@ -2939,6 +2752,7 @@ struct PhysicsWorld(Resource, Movable):
         dt: Float32,
         filter: CollisionFilter,
         row_to_solver: List[Int],
+        sbodies: SolverBodies,
         mut out_colliders: List[ChainCollider],
         mut out_env_slots: List[Int],
     ):
@@ -2966,19 +2780,22 @@ struct PhysicsWorld(Resource, Movable):
             ref cb = self.bodies[cs]
             if not cb.active:
                 continue
-            var s_idx = row_to_solver[cs]
+            var s_idx = row_to_solver[cs] if cs < len(row_to_solver) else -1
+            var has_live = s_idx >= 0 and s_idx < sbodies.count
+            var live_pos = sbodies.center(s_idx) if has_live else cb.pos
+            var live_rot = sbodies.orientation(s_idx) if has_live else cb.rot
             if cb.shape == BODY_SHAPE_SPHERE:
-                out_colliders.append(ChainCollider.sphere(cb.pos, cb.radius, s_idx, cb.id))
+                out_colliders.append(ChainCollider.sphere(live_pos, cb.radius, s_idx, cb.id))
             elif cb.shape == BODY_SHAPE_CAPSULE:
-                var ends = cb.capsule_endpoints()
-                out_colliders.append(ChainCollider.capsule(ends[0], ends[1], cb.radius, s_idx, cb.id))
+                var cap_ax = live_rot.rotate(Vec3(0.0, cb.half_height, 0.0))
+                out_colliders.append(ChainCollider.capsule(live_pos - cap_ax, live_pos + cap_ax, cb.radius, s_idx, cb.id))
             elif cb.shape == BODY_SHAPE_BOX or cb.shape == BODY_SHAPE_CONVEX_HULL:
-                out_colliders.append(ChainCollider.box(cb.pos, cb.rot, cb.half_extents, s_idx, cb.id))
+                out_colliders.append(ChainCollider.box(live_pos, live_rot, cb.half_extents, s_idx, cb.id))
             elif cb.shape == BODY_SHAPE_COMPOUND and cb.shape_index >= 0 and cb.shape_index < len(self.compounds):
                 ref cmp = self.compounds[cb.shape_index]
                 for k in range(len(cmp.children)):
                     ref ch = cmp.children[k]
-                    var wp_wr = ch.world_pose(cb.pos, cb.rot)
+                    var wp_wr = ch.world_pose(live_pos, live_rot)
                     if ch.shape == COMPOUND_CHILD_SPHERE:
                         out_colliders.append(ChainCollider.sphere(wp_wr[0], ch.radius, s_idx, cb.id))
                     elif ch.shape == COMPOUND_CHILD_CAPSULE:
@@ -2989,33 +2806,45 @@ struct PhysicsWorld(Resource, Movable):
             elif cb.shape == BODY_SHAPE_MESH_BVH8 or cb.shape == BODY_SHAPE_HEIGHTFIELD:
                 out_env_slots.append(cs)
 
-    def _resolve_xpbd_env_contacts_chain(
-        mut self,
-        ci: Int,
+    def _resolve_xpbd_env_contacts_particles(
+        self,
+        mut position: List[Vec3],
+        previous: List[Vec3],
+        mut velocity: List[Vec3],
+        inv_mass: List[Float32],
+        particle_radius: Float32,
         dt: Float32,
         env_slots: List[Int],
+        row_to_solver: List[Int],
+        sbodies: SolverBodies,
     ):
+        """Resolves particle vs `BODY_SHAPE_MESH_BVH8` / `BODY_SHAPE_HEIGHTFIELD` contacts
+        for canonical tearable cloth, ropes, and tetrahedral soft bodies using live poses."""
         if len(env_slots) == 0 or dt <= Float32(1.0e-7):
             return
-        var pr = Float32(0.02)
+        var pr = max(Float32(0.01), particle_radius)
         var pr2 = pr * pr
+        var n_p = min(len(position), min(len(previous), min(len(velocity), len(inv_mass))))
         for si in range(len(env_slots)):
             var cs = env_slots[si]
-            var eb_pos = self.bodies[cs].pos
-            var eb_rot = self.bodies[cs].rot
+            if cs < 0 or cs >= len(self.bodies) or not self.bodies[cs].active:
+                continue
+            var s_idx = row_to_solver[cs] if cs < len(row_to_solver) else -1
+            var has_live = s_idx >= 0 and s_idx < sbodies.count
+            var eb_pos = sbodies.center(s_idx) if has_live else self.bodies[cs].pos
+            var eb_rot = sbodies.orientation(s_idx) if has_live else self.bodies[cs].rot
             var eb_shape = self.bodies[cs].shape
             var eb_si = self.bodies[cs].shape_index
             var inv_r = eb_rot.conjugate()
-            var n_p = len(self.xpbd_chains[ci].chain.position)
             for pi in range(n_p):
-                if self.xpbd_chains[ci].chain.inv_mass[pi] <= Float32(0.0):
+                if inv_mass[pi] <= Float32(0.0):
                     continue
-                var p0 = self.xpbd_chains[ci].chain.previous[pi]
-                var p1 = self.xpbd_chains[ci].chain.position[pi]
+                var p0 = previous[pi]
+                var p1 = position[pi]
                 var lp0 = inv_r.rotate(p0 - eb_pos)
                 var lp1 = inv_r.rotate(p1 - eb_pos)
                 var ldisp = lp1 - lp0
-                var vel = self.xpbd_chains[ci].chain.velocity[pi]
+                var vel = velocity[pi]
                 var moved = False
 
                 if ldisp.length_squared() > Float32(1.0e-10):
@@ -3095,117 +2924,8 @@ struct PhysicsWorld(Resource, Movable):
                                     vel = vel - wn_hf * vn_hf
 
                 if moved:
-                    self.xpbd_chains[ci].chain.position[pi] = eb_pos + eb_rot.rotate(lp1)
-                    self.xpbd_chains[ci].chain.velocity[pi] = vel
-
-    def _resolve_xpbd_env_contacts_mesh(
-        mut self,
-        mi: Int,
-        dt: Float32,
-        env_slots: List[Int],
-    ):
-        if len(env_slots) == 0 or dt <= Float32(1.0e-7):
-            return
-        for si in range(len(env_slots)):
-            var cs = env_slots[si]
-            var eb_pos = self.bodies[cs].pos
-            var eb_rot = self.bodies[cs].rot
-            var eb_shape = self.bodies[cs].shape
-            var eb_si = self.bodies[cs].shape_index
-            var inv_r = eb_rot.conjugate()
-            var n_p = len(self.xpbd_meshes[mi].mesh.position)
-            for pi in range(n_p):
-                if self.xpbd_meshes[mi].mesh.inv_mass[pi] <= Float32(0.0):
-                    continue
-                var pr = max(Float32(0.01), self.xpbd_meshes[mi].mesh.radius[pi])
-                var pr2 = pr * pr
-                var p0 = self.xpbd_meshes[mi].mesh.previous[pi]
-                var p1 = self.xpbd_meshes[mi].mesh.position[pi]
-                var lp0 = inv_r.rotate(p0 - eb_pos)
-                var lp1 = inv_r.rotate(p1 - eb_pos)
-                var ldisp = lp1 - lp0
-                var vel = self.xpbd_meshes[mi].mesh.velocity[pi]
-                var moved = False
-
-                if ldisp.length_squared() > Float32(1.0e-10):
-                    var sh = SweepHit()
-                    if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
-                        sh = self.meshes[eb_si].sweep_sphere(lp0, ldisp, pr, Float32(1.0))
-                    elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                        sh = self.heightfields[eb_si].sweep_sphere(lp0, ldisp, pr, Float32(1.0))
-                    if sh.hit:
-                        var n_hit = sh.normal.normalized()
-                        if (
-                            eb_shape == BODY_SHAPE_MESH_BVH8
-                            and eb_si >= 0
-                            and eb_si < len(self.meshes)
-                            and sh.triangle_index >= 0
-                            and sh.triangle_index < len(self.meshes[eb_si].triangles)
-                        ):
-                            ref tri_s = self.meshes[eb_si].triangles[sh.triangle_index]
-                            if (lp0 - tri_s.v0).dot(tri_s.normal) >= -Float32(1.0e-3) and n_hit.dot(tri_s.normal) < Float32(0.0):
-                                n_hit = -n_hit
-                        var pen_sw = (
-                            pr - (lp1 - sh.point).dot(n_hit)
-                        ) if sh.toi <= Float32(1.0e-5) else ((lp0 + ldisp * sh.toi) - lp1).dot(n_hit)
-                        if pen_sw > Float32(0.0):
-                            lp1 = lp1 + n_hit * pen_sw
-                            moved = True
-                        var wn_sw = eb_rot.rotate(n_hit).normalized()
-                        var vn_sw = vel.dot(wn_sw)
-                        if vn_sw < Float32(0.0):
-                            vel = vel - wn_sw * vn_sw
-                            moved = True
-
-                var m = ContactManifold()
-                if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
-                    m = self.meshes[eb_si].collide_sphere(lp1, pr)
-                elif eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                    m = self.heightfields[eb_si].collide_sphere(lp1, pr)
-                if m.has_collision and m.count > 0:
-                    for k in range(m.count):
-                        var cp = m.get_point(k)
-                        var ln = cp.normal.normalized()
-                        var flipped = False
-                        if eb_shape == BODY_SHAPE_MESH_BVH8 and eb_si >= 0 and eb_si < len(self.meshes):
-                            var tidx = Int(cp.id)
-                            if tidx >= 0 and tidx < len(self.meshes[eb_si].triangles):
-                                ref tri_d = self.meshes[eb_si].triangles[tidx]
-                                if (lp0 - tri_d.v0).dot(tri_d.normal) >= -Float32(1.0e-3) and ln.dot(tri_d.normal) < Float32(0.0):
-                                    ln = tri_d.normal
-                                    flipped = True
-                        var depth = Float32(0.0)
-                        if flipped:
-                            depth = pr - (lp1 - cp.point).dot(ln)
-                        elif (lp1 - cp.point).length_squared() < pr2:
-                            depth = pr - (lp1 - cp.point).dot(ln)
-                        if depth > Float32(0.0):
-                            lp1 = lp1 + ln * depth
-                            moved = True
-                            var wn = eb_rot.rotate(ln).normalized()
-                            var vn = vel.dot(wn)
-                            if vn < Float32(0.0):
-                                vel = vel - wn * vn
-
-                if eb_shape == BODY_SHAPE_HEIGHTFIELD and eb_si >= 0 and eb_si < len(self.heightfields):
-                    ref hf = self.heightfields[eb_si]
-                    var hf_b = hf.bounds()
-                    if lp1.x >= hf_b[0].x and lp1.x <= hf_b[1].x and lp1.z >= hf_b[0].z and lp1.z <= hf_b[1].z:
-                        var h0_n0 = hf.sample_height_and_normal(lp0.x, lp0.z)
-                        if lp0.y >= h0_n0[0] - pr:
-                            var h1_n1 = hf.sample_height_and_normal(lp1.x, lp1.z)
-                            var pen_hf = pr - (lp1.y - h1_n1[0]) * h1_n1[1].y
-                            if pen_hf > Float32(0.0):
-                                lp1 = lp1 + h1_n1[1] * pen_hf
-                                moved = True
-                                var wn_hf = eb_rot.rotate(h1_n1[1]).normalized()
-                                var vn_hf = vel.dot(wn_hf)
-                                if vn_hf < Float32(0.0):
-                                    vel = vel - wn_hf * vn_hf
-
-                if moved:
-                    self.xpbd_meshes[mi].mesh.position[pi] = eb_pos + eb_rot.rotate(lp1)
-                    self.xpbd_meshes[mi].mesh.velocity[pi] = vel
+                    position[pi] = eb_pos + eb_rot.rotate(lp1)
+                    velocity[pi] = vel
 
     def _step_xpbd_substep_coupled_all(
         mut self,
@@ -3214,134 +2934,59 @@ struct PhysicsWorld(Resource, Movable):
         row_to_solver: List[Int],
         mut sbodies: SolverBodies,
     ):
-        """Runs ONE coupled substep of all active XPBD chains, meshes, tearable cloth/ropes,
-        and Neo-Hookean TetMeshes directly inside `_solve_impl` against live `SolverBodies`
-        with real broadphase `ChainCollider`s and per-deformable wind sampling."""
+        """Runs ONE coupled substep of all active canonical tearable cloth, ropes, and
+        Neo-Hookean TetMeshes directly inside `_solve_impl` against live sub-stepped
+        `SolverBodies` with real broadphase `ChainCollider`s, `env_slots` terrain/mesh
+        contacts, live `sub_t`, and per-deformable wind sampling."""
         if sub_h <= Float32(1.0e-8):
             return
         var has_wind = len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0
         var colliders = List[ChainCollider]()
         var env_slots = List[Int]()
-        var world_grav = self.gravity
         var default_filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
-
-        for ci in range(len(self.xpbd_chains)):
-            if not self.xpbd_chains[ci].active:
-                continue
-            var n_atts = len(self.xpbd_chains[ci].attachments)
-            var step_atts = List[RigidAttachment](capacity=n_atts)
-            var att_src_idx = List[Int](capacity=n_atts)
-            for ai in range(n_atts):
-                var att = self.xpbd_chains[ci].attachments[ai]
-                if att.body_id >= 0:
-                    var slot = self.find_slot_by_id(att.body_id)
-                    if slot < 0 or not self.bodies[slot].active:
-                        continue
-                    var s_idx = row_to_solver[slot] if slot < len(row_to_solver) else -1
-                    if s_idx >= 0:
-                        att.solver_body = s_idx
-                    else:
-                        att.local_anchor = self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, att.local_anchor)
-                        att.solver_body = -1
-                else:
-                    att.solver_body = -1
-                step_atts.append(att)
-                att_src_idx.append(ai)
-            self._gather_xpbd_colliders(
-                self.xpbd_chains[ci].chain.position,
-                self.xpbd_chains[ci].chain.velocity,
-                sub_h,
-                self.xpbd_chains[ci].filter,
-                row_to_solver,
-                colliders,
-                env_slots,
-            )
-            var eff_wind = List[Vec3]()
-            if len(self.xpbd_chains[ci].wind) > 0:
-                eff_wind = self.xpbd_chains[ci].wind.copy()
-            elif has_wind:
-                var np = len(self.xpbd_chains[ci].chain.position)
-                eff_wind.reserve(np)
-                for pi in range(np):
-                    eff_wind.append(self.force_world.wind_at(self.xpbd_chains[ci].chain.position[pi]))
-            var iters = max(1, min(64, self.xpbd_chains[ci].iterations))
-            self.xpbd_chains[ci].chain.step_substep_coupled(
-                sub_h, Float32(0.0), world_grav, eff_wind, colliders, step_atts, sbodies, iters
-            )
-            self._resolve_xpbd_env_contacts_chain(ci, sub_h, env_slots)
-            for k in range(len(step_atts)):
-                self.xpbd_chains[ci].attachments[att_src_idx[k]].lam = step_atts[k].lam
-
-        for mi in range(len(self.xpbd_meshes)):
-            if not self.xpbd_meshes[mi].active:
-                continue
-            var n_atts = len(self.xpbd_meshes[mi].attachments)
-            var step_atts = List[RigidAttachment](capacity=n_atts)
-            var att_src_idx = List[Int](capacity=n_atts)
-            for ai in range(n_atts):
-                var att = self.xpbd_meshes[mi].attachments[ai]
-                if att.body_id >= 0:
-                    var slot = self.find_slot_by_id(att.body_id)
-                    if slot < 0 or not self.bodies[slot].active:
-                        continue
-                    var s_idx = row_to_solver[slot] if slot < len(row_to_solver) else -1
-                    if s_idx >= 0:
-                        att.solver_body = s_idx
-                    else:
-                        att.local_anchor = self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, att.local_anchor)
-                        att.solver_body = -1
-                else:
-                    att.solver_body = -1
-                step_atts.append(att)
-                att_src_idx.append(ai)
-            self._gather_xpbd_colliders(
-                self.xpbd_meshes[mi].mesh.position,
-                self.xpbd_meshes[mi].mesh.velocity,
-                sub_h,
-                self.xpbd_meshes[mi].filter,
-                row_to_solver,
-                colliders,
-                env_slots,
-            )
-            var eff_wind = List[Vec3]()
-            if len(self.xpbd_meshes[mi].wind) > 0:
-                eff_wind = self.xpbd_meshes[mi].wind.copy()
-            elif has_wind:
-                var np = len(self.xpbd_meshes[mi].mesh.position)
-                eff_wind.reserve(np)
-                for pi in range(np):
-                    eff_wind.append(self.force_world.wind_at(self.xpbd_meshes[mi].mesh.position[pi]))
-            var iters = max(1, min(64, self.xpbd_meshes[mi].iterations))
-            self.xpbd_meshes[mi].mesh.step_substep_coupled(
-                sub_h, Float32(0.0), world_grav, eff_wind, colliders, step_atts, sbodies, iters
-            )
-            self._resolve_xpbd_env_contacts_mesh(mi, sub_h, env_slots)
-            for k in range(len(step_atts)):
-                self.xpbd_meshes[mi].attachments[att_src_idx[k]].lam = step_atts[k].lam
 
         for ci in range(len(self.tear_cloths)):
             if not self.tear_cloths[ci].active:
                 continue
             var attached_sb = List[Int]()
+            # Sync body-pinned ClothAnchors against live sub-stepped poses
+            for ai in range(len(self.tear_cloths[ci].anchors)):
+                var bid = self.tear_cloths[ci].anchors[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
+                        var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                        var bp = sbodies.center(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].pos
+                        var bq = sbodies.orientation(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].rot
+                        self.tear_cloths[ci].anchors[ai].world_pos = bp + bq.rotate(self.tear_cloths[ci].anchors[ai].local_offset)
+                        if sbi >= 0:
+                            attached_sb.append(sbi)
+            # Prepare live attachments (preserving persistent local_anchor for static bodies)
+            var orig_atts = self.tear_cloths[ci].rigid_attachments.copy()
             for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
                 var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
                 if bid >= 0:
                     var slot = self.find_slot_by_id(bid)
-                    if slot >= 0 and slot < len(row_to_solver):
-                        var sbi = row_to_solver[slot]
-                        self.tear_cloths[ci].rigid_attachments[ri].solver_body = sbi
-                        if sbi >= 0:
+                    if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
+                        var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                        if sbi >= 0 and sbi < sbodies.count:
+                            self.tear_cloths[ci].rigid_attachments[ri].solver_body = sbi
                             attached_sb.append(sbi)
+                        else:
+                            self.tear_cloths[ci].rigid_attachments[ri].local_anchor = (
+                                self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, orig_atts[ri].local_anchor)
+                            )
+                            self.tear_cloths[ci].rigid_attachments[ri].solver_body = -1
             self._gather_xpbd_colliders(
                 self.tear_cloths[ci].position,
                 self.tear_cloths[ci].velocity,
                 sub_h,
                 default_filt,
                 row_to_solver,
+                sbodies,
                 colliders,
                 env_slots,
             )
-            # Filter out bodies directly attached to this cloth so anchor particles don't fight the host collider
             var cloth_cols = List[ChainCollider](capacity=len(colliders))
             for ki in range(len(colliders)):
                 var skip_col = False
@@ -3356,27 +3001,61 @@ struct PhysicsWorld(Resource, Movable):
                 pp_wind_c = List[Vec3](capacity=len(self.tear_cloths[ci].position))
                 for pi in range(len(self.tear_cloths[ci].position)):
                     pp_wind_c.append(self.force_world.wind_at(self.tear_cloths[ci].position[pi]))
-            _ = self.tear_cloths[ci].step_coupled_substep(sub_h, Float32(0.0), Vec3(), cloth_cols, sbodies, 3, pp_wind_c)
+            _ = self.tear_cloths[ci].step_coupled_substep(
+                sub_h, sub_t, Vec3(), cloth_cols, sbodies, 3, pp_wind_c, bodies_live=True
+            )
+            # Restore static-body local_anchors while keeping updated lambdas
+            for ri in range(len(orig_atts)):
+                self.tear_cloths[ci].rigid_attachments[ri].local_anchor = orig_atts[ri].local_anchor
+            self._resolve_xpbd_env_contacts_particles(
+                self.tear_cloths[ci].position,
+                self.tear_cloths[ci].previous,
+                self.tear_cloths[ci].velocity,
+                self.tear_cloths[ci].inv_mass,
+                Float32(0.02),
+                sub_h,
+                env_slots,
+                row_to_solver,
+                sbodies,
+            )
 
         for ri in range(len(self.tear_ropes)):
             if not self.tear_ropes[ri].active:
                 continue
             var attached_sb_r = List[Int]()
-            for ai in range(len(self.tear_ropes[ri].rigid_attachments)):
-                var bid = self.tear_ropes[ri].rigid_attachments[ai].body_id
+            for ai in range(len(self.tear_ropes[ri].anchors)):
+                var bid = self.tear_ropes[ri].anchors[ai].body_id
                 if bid >= 0:
                     var slot = self.find_slot_by_id(bid)
-                    if slot >= 0 and slot < len(row_to_solver):
-                        var sbi = row_to_solver[slot]
-                        self.tear_ropes[ri].rigid_attachments[ai].solver_body = sbi
+                    if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
+                        var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                        var bp = sbodies.center(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].pos
+                        var bq = sbodies.orientation(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].rot
+                        self.tear_ropes[ri].anchors[ai].world_pos = bp + bq.rotate(self.tear_ropes[ri].anchors[ai].local_offset)
                         if sbi >= 0:
                             attached_sb_r.append(sbi)
+            var rope_atts = self.tear_ropes[ri].rigid_attachments.copy()
+            for ai in range(len(rope_atts)):
+                var bid = rope_atts[ai].body_id
+                if bid >= 0:
+                    var slot = self.find_slot_by_id(bid)
+                    if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
+                        var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                        if sbi >= 0 and sbi < sbodies.count:
+                            rope_atts[ai].solver_body = sbi
+                            attached_sb_r.append(sbi)
+                        else:
+                            rope_atts[ai].local_anchor = (
+                                self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, rope_atts[ai].local_anchor)
+                            )
+                            rope_atts[ai].solver_body = -1
             self._gather_xpbd_colliders(
                 self.tear_ropes[ri].position,
                 self.tear_ropes[ri].velocity,
                 sub_h,
                 default_filt,
                 row_to_solver,
+                sbodies,
                 colliders,
                 env_slots,
             )
@@ -3394,29 +3073,50 @@ struct PhysicsWorld(Resource, Movable):
                 pp_wind_r = List[Vec3](capacity=len(self.tear_ropes[ri].position))
                 for pi in range(len(self.tear_ropes[ri].position)):
                     pp_wind_r.append(self.force_world.wind_at(self.tear_ropes[ri].position[pi]))
-            var rope_atts = self.tear_ropes[ri].rigid_attachments.copy()
-            _ = self.tear_ropes[ri].step_coupled_substep(sub_h, Float32(0.0), Vec3(), rope_cols, rope_atts, sbodies, 3, pp_wind_r)
-            self.tear_ropes[ri].rigid_attachments = rope_atts^
+            _ = self.tear_ropes[ri].step_coupled_substep(
+                sub_h, sub_t, Vec3(), rope_cols, rope_atts, sbodies, 3, pp_wind_r, bodies_live=True
+            )
+            for ai in range(len(rope_atts)):
+                self.tear_ropes[ri].rigid_attachments[ai].lam = rope_atts[ai].lam
+                self.tear_ropes[ri].rigid_attachments[ai].solver_body = rope_atts[ai].solver_body
+            self._resolve_xpbd_env_contacts_particles(
+                self.tear_ropes[ri].position,
+                self.tear_ropes[ri].previous,
+                self.tear_ropes[ri].velocity,
+                self.tear_ropes[ri].inv_mass,
+                self.tear_ropes[ri].radius,
+                sub_h,
+                env_slots,
+                row_to_solver,
+                sbodies,
+            )
 
         for ti in range(len(self.tet_meshes)):
             if not self.tet_meshes[ti].active:
                 continue
             var attached_sb = List[Int]()
+            var orig_tet_atts = self.tet_meshes[ti].attachments.copy()
             for ai in range(len(self.tet_meshes[ti].attachments)):
                 var bid = self.tet_meshes[ti].attachments[ai].body_id
                 if bid >= 0:
                     var slot = self.find_slot_by_id(bid)
-                    if slot >= 0 and slot < len(row_to_solver):
-                        var sbi = row_to_solver[slot]
-                        self.tet_meshes[ti].attachments[ai].solver_body = sbi
-                        if sbi >= 0:
+                    if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
+                        var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
+                        if sbi >= 0 and sbi < sbodies.count:
+                            self.tet_meshes[ti].attachments[ai].solver_body = sbi
                             attached_sb.append(sbi)
+                        else:
+                            self.tet_meshes[ti].attachments[ai].local_anchor = (
+                                self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, orig_tet_atts[ai].local_anchor)
+                            )
+                            self.tet_meshes[ti].attachments[ai].solver_body = -1
             self._gather_xpbd_colliders(
                 self.tet_meshes[ti].position,
                 self.tet_meshes[ti].velocity,
                 sub_h,
                 default_filt,
                 row_to_solver,
+                sbodies,
                 colliders,
                 env_slots,
             )
@@ -3429,120 +3129,20 @@ struct PhysicsWorld(Resource, Movable):
                         break
                 if not skip_col:
                     tet_cols.append(colliders[ki])
-            self.tet_meshes[ti].step_substep(sub_h, Float32(0.0), tet_cols, sbodies, 3)
-
-    def _step_xpbd_post_sbodies(mut self, dt: Float32, row_to_solver: List[Int], mut sbodies: SolverBodies):
-        if dt <= Float32(1.0e-8):
-            return
-        var has_wind = len(self.force_world.wind.sources) > 0 or len(self.force_world.wind.vorticles) > 0
-        var colliders = List[ChainCollider]()
-        var env_slots = List[Int]()
-        var world_grav = self.gravity
-
-        for ci in range(len(self.xpbd_chains)):
-            if not self.xpbd_chains[ci].active:
-                continue
-            var n_atts = len(self.xpbd_chains[ci].attachments)
-            var step_atts = List[RigidAttachment](capacity=n_atts)
-            var att_src_idx = List[Int](capacity=n_atts)
-            for ai in range(n_atts):
-                var att = self.xpbd_chains[ci].attachments[ai]
-                if att.body_id >= 0:
-                    var slot = self.find_slot_by_id(att.body_id)
-                    if slot < 0 or not self.bodies[slot].active:
-                        continue
-                    var s_idx = row_to_solver[slot]
-                    if s_idx >= 0:
-                        att.solver_body = s_idx
-                    else:
-                        att.local_anchor = self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, att.local_anchor)
-                        att.solver_body = -1
-                else:
-                    att.solver_body = -1
-                step_atts.append(att)
-                att_src_idx.append(ai)
-
-            self._gather_xpbd_colliders(
-                self.xpbd_chains[ci].chain.position,
-                self.xpbd_chains[ci].chain.velocity,
-                dt,
-                self.xpbd_chains[ci].filter,
-                row_to_solver,
-                colliders,
+            self.tet_meshes[ti].step_substep(sub_h, sub_t, tet_cols, sbodies, 3, bodies_live=True)
+            for ai in range(len(orig_tet_atts)):
+                self.tet_meshes[ti].attachments[ai].local_anchor = orig_tet_atts[ai].local_anchor
+            self._resolve_xpbd_env_contacts_particles(
+                self.tet_meshes[ti].position,
+                self.tet_meshes[ti].previous,
+                self.tet_meshes[ti].velocity,
+                self.tet_meshes[ti].inv_mass,
+                Float32(0.02),
+                sub_h,
                 env_slots,
-            )
-            var eff_wind = List[Vec3]()
-            if len(self.xpbd_chains[ci].wind) > 0:
-                eff_wind = self.xpbd_chains[ci].wind.copy()
-            elif has_wind:
-                var np = len(self.xpbd_chains[ci].chain.position)
-                eff_wind.reserve(np)
-                for pi in range(np):
-                    eff_wind.append(self.force_world.wind_at(self.xpbd_chains[ci].chain.position[pi]))
-
-            var sub_n = max(1, min(64, self.xpbd_chains[ci].substeps))
-            var iters = max(1, min(64, self.xpbd_chains[ci].iterations))
-            var h = dt / Float32(sub_n)
-            for sub in range(sub_n):
-                self.xpbd_chains[ci].chain.step_substep_coupled(
-                    h, Float32(sub) * h, world_grav, eff_wind, colliders, step_atts, sbodies, iters
-                )
-                self._resolve_xpbd_env_contacts_chain(ci, h, env_slots)
-            for k in range(len(step_atts)):
-                self.xpbd_chains[ci].attachments[att_src_idx[k]].lam = step_atts[k].lam
-
-        for mi in range(len(self.xpbd_meshes)):
-            if not self.xpbd_meshes[mi].active:
-                continue
-            var n_atts = len(self.xpbd_meshes[mi].attachments)
-            var step_atts = List[RigidAttachment](capacity=n_atts)
-            var att_src_idx = List[Int](capacity=n_atts)
-            for ai in range(n_atts):
-                var att = self.xpbd_meshes[mi].attachments[ai]
-                if att.body_id >= 0:
-                    var slot = self.find_slot_by_id(att.body_id)
-                    if slot < 0 or not self.bodies[slot].active:
-                        continue
-                    var s_idx = row_to_solver[slot]
-                    if s_idx >= 0:
-                        att.solver_body = s_idx
-                    else:
-                        att.local_anchor = self.bodies[slot].pos + rotate_vec(self.bodies[slot].rot, att.local_anchor)
-                        att.solver_body = -1
-                else:
-                    att.solver_body = -1
-                step_atts.append(att)
-                att_src_idx.append(ai)
-
-            self._gather_xpbd_colliders(
-                self.xpbd_meshes[mi].mesh.position,
-                self.xpbd_meshes[mi].mesh.velocity,
-                dt,
-                self.xpbd_meshes[mi].filter,
                 row_to_solver,
-                colliders,
-                env_slots,
+                sbodies,
             )
-            var eff_wind = List[Vec3]()
-            if len(self.xpbd_meshes[mi].wind) > 0:
-                eff_wind = self.xpbd_meshes[mi].wind.copy()
-            elif has_wind:
-                var np = len(self.xpbd_meshes[mi].mesh.position)
-                eff_wind.reserve(np)
-                for pi in range(np):
-                    eff_wind.append(self.force_world.wind_at(self.xpbd_meshes[mi].mesh.position[pi]))
-
-            var sub_n = max(1, min(64, self.xpbd_meshes[mi].substeps))
-            var iters = max(1, min(64, self.xpbd_meshes[mi].iterations))
-            var h = dt / Float32(sub_n)
-            self.xpbd_meshes[mi].mesh.steps_run += 1
-            for sub in range(sub_n):
-                self.xpbd_meshes[mi].mesh.step_substep_coupled(
-                    h, Float32(sub) * h, world_grav, eff_wind, colliders, step_atts, sbodies, iters
-                )
-                self._resolve_xpbd_env_contacts_mesh(mi, h, env_slots)
-            for k in range(len(step_atts)):
-                self.xpbd_meshes[mi].attachments[att_src_idx[k]].lam = step_atts[k].lam
 
     # =========================================================================
     # F13: Two-Way ArticulatedRagdoll Hosting
@@ -3903,54 +3503,7 @@ struct PhysicsWorld(Resource, Movable):
 
     def _prepare_xpbd_and_ragdolls_pre_solve(mut self):
         var pad = Vec3(0.5, 0.5, 0.5)
-        for ci in range(len(self.xpbd_chains)):
-            if not self.xpbd_chains[ci].active:
-                continue
-            for ai in range(len(self.xpbd_chains[ci].attachments)):
-                var bid = self.xpbd_chains[ci].attachments[ai].body_id
-                if bid >= 0:
-                    var slot = self.find_slot_by_id(bid)
-                    if slot >= 0:
-                        self.wake(slot)
-            if len(self.xpbd_chains[ci].chain.position) > 0:
-                var lo = self.xpbd_chains[ci].chain.position[0]
-                var hi = self.xpbd_chains[ci].chain.position[0]
-                for pi in range(1, len(self.xpbd_chains[ci].chain.position)):
-                    var p = self.xpbd_chains[ci].chain.position[pi]
-                    lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
-                    hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
-                var filt = self.xpbd_chains[ci].filter
-                var cands = List[Int]()
-                self._query_bvh8_aabb_candidates(lo - pad, hi + pad, filt, -1, cands)
-                for k in range(len(cands)):
-                    var cs = cands[k]
-                    if cs >= 0 and not self.bodies[cs].is_static and not self.bodies[cs].awake:
-                        self.wake(cs)
-
-        for mi in range(len(self.xpbd_meshes)):
-            if not self.xpbd_meshes[mi].active:
-                continue
-            for ai in range(len(self.xpbd_meshes[mi].attachments)):
-                var bid = self.xpbd_meshes[mi].attachments[ai].body_id
-                if bid >= 0:
-                    var slot = self.find_slot_by_id(bid)
-                    if slot >= 0:
-                        self.wake(slot)
-            if len(self.xpbd_meshes[mi].mesh.position) > 0:
-                var lo = self.xpbd_meshes[mi].mesh.position[0]
-                var hi = self.xpbd_meshes[mi].mesh.position[0]
-                for pi in range(1, len(self.xpbd_meshes[mi].mesh.position)):
-                    var p = self.xpbd_meshes[mi].mesh.position[pi]
-                    lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
-                    hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
-                var filt = self.xpbd_meshes[mi].filter
-                var cands = List[Int]()
-                self._query_bvh8_aabb_candidates(lo - pad, hi + pad, filt, -1, cands)
-                for k in range(len(cands)):
-                    var cs = cands[k]
-                    if cs >= 0 and not self.bodies[cs].is_static and not self.bodies[cs].awake:
-                        self.wake(cs)
-
+        var default_filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
         for ci in range(len(self.tear_cloths)):
             if not self.tear_cloths[ci].active:
                 continue
@@ -3960,6 +3513,19 @@ struct PhysicsWorld(Resource, Movable):
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0:
                         self.wake(slot)
+            if len(self.tear_cloths[ci].position) > 0:
+                var lo = self.tear_cloths[ci].position[0]
+                var hi = self.tear_cloths[ci].position[0]
+                for pi in range(1, len(self.tear_cloths[ci].position)):
+                    var p = self.tear_cloths[ci].position[pi]
+                    lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+                    hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+                var cands = List[Int]()
+                self._query_bvh8_aabb_candidates(lo - pad, hi + pad, default_filt, -1, cands)
+                for k in range(len(cands)):
+                    var cs = cands[k]
+                    if cs >= 0 and not self.bodies[cs].is_static and not self.bodies[cs].awake:
+                        self.wake(cs)
         for ri in range(len(self.tear_ropes)):
             if not self.tear_ropes[ri].active:
                 continue
@@ -3969,6 +3535,19 @@ struct PhysicsWorld(Resource, Movable):
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0:
                         self.wake(slot)
+            if len(self.tear_ropes[ri].position) > 0:
+                var lo = self.tear_ropes[ri].position[0]
+                var hi = self.tear_ropes[ri].position[0]
+                for pi in range(1, len(self.tear_ropes[ri].position)):
+                    var p = self.tear_ropes[ri].position[pi]
+                    lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+                    hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+                var cands = List[Int]()
+                self._query_bvh8_aabb_candidates(lo - pad, hi + pad, default_filt, -1, cands)
+                for k in range(len(cands)):
+                    var cs = cands[k]
+                    if cs >= 0 and not self.bodies[cs].is_static and not self.bodies[cs].awake:
+                        self.wake(cs)
         for ti in range(len(self.tet_meshes)):
             if not self.tet_meshes[ti].active:
                 continue
@@ -3978,6 +3557,19 @@ struct PhysicsWorld(Resource, Movable):
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0:
                         self.wake(slot)
+            if len(self.tet_meshes[ti].position) > 0:
+                var lo = self.tet_meshes[ti].position[0]
+                var hi = self.tet_meshes[ti].position[0]
+                for pi in range(1, len(self.tet_meshes[ti].position)):
+                    var p = self.tet_meshes[ti].position[pi]
+                    lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+                    hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+                var cands = List[Int]()
+                self._query_bvh8_aabb_candidates(lo - pad, hi + pad, default_filt, -1, cands)
+                for k in range(len(cands)):
+                    var cs = cands[k]
+                    if cs >= 0 and not self.bodies[cs].is_static and not self.bodies[cs].awake:
+                        self.wake(cs)
 
         for ri in range(len(self.ragdolls)):
             if not self.ragdolls[ri].rag.is_active:
@@ -6922,7 +6514,7 @@ struct PhysicsWorld(Resource, Movable):
             self._step_vehicles_pre_solve(step_dt, is_veh, veh_dv, veh_dw)
         if len(self.aero_bodies) > 0:
             self._step_aero_bodies_pre_solve(step_dt)
-        if len(self.xpbd_chains) > 0 or len(self.xpbd_meshes) > 0 or len(self.ragdolls) > 0:
+        if len(self.tear_cloths) > 0 or len(self.tear_ropes) > 0 or len(self.tet_meshes) > 0 or len(self.ragdolls) > 0:
             self._prepare_xpbd_and_ragdolls_pre_solve()
 
         # 2. Broadphase over all active bodies (with swept post-force CCD bounds so CCD shares bp_res.pairs)
@@ -7499,9 +7091,13 @@ struct PhysicsWorld(Resource, Movable):
             for ai in range(len(self.articulations)):
                 var n_links = len(self.articulations[ai].links)
                 if len(self.articulations[ai].colliders) == 0:
-                    self._artic_workspaces[ai].step_articulation_ws(
-                        self.articulations[ai], Float64(step_dt), grav_d, use_step_ext=False, substeps=n_sub
-                    )
+                    for _ in range(n_sub):
+                        var q_prev = self.articulations[ai].q.copy()
+                        var qd_prev = self.articulations[ai].qd.copy()
+                        self._artic_workspaces[ai].step_articulation_ws(
+                            self.articulations[ai], sub_h_d, grav_d, use_step_ext=False, substeps=1
+                        )
+                        self.articulations[ai].record_drive_torques(q_prev, qd_prev, sub_h_d)
                     continue
                 for _ in range(n_sub):
                     self._artic_workspaces[ai].prepare_kinematics(self.articulations[ai])
@@ -7687,9 +7283,119 @@ struct PhysicsWorld(Resource, Movable):
                             elif bs_s >= 0 and bs_s < len(self.bodies):
                                 self.wake(bs_s)
                                 self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
+
+                    # Articulation self-collision honoring MJCF `<exclude>` & `<pair>` rules (#040)
+                    if (
+                        self.articulations[ai].enable_self_collision
+                        or len(self.articulations[ai].pair_collider_a) > 0
+                    ) and n_cols >= 2:
+                        self._artic_workspaces[ai].refresh_velocities(self.articulations[ai])
+                        for ca in range(n_cols):
+                            for cb in range(ca + 1, n_cols):
+                                if not self.articulations[ai].allows_self_collision_pair(ca, cb):
+                                    continue
+                                var col_a = self.articulations[ai].colliders[ca]
+                                var col_b = self.articulations[ai].colliders[cb]
+                                var la = col_a.link_idx
+                                var lb = col_b.link_idx
+                                var pa_w = (
+                                    self._artic_workspaces[ai].fk[la].r
+                                    + self._artic_workspaces[ai].fk[la].E.mul_transpose_vec(col_a.local_offset)
+                                ).to_vec3()
+                                var pb_w = (
+                                    self._artic_workspaces[ai].fk[lb].r
+                                    + self._artic_workspaces[ai].fk[lb].E.mul_transpose_vec(col_b.local_offset)
+                                ).to_vec3()
+                                var ra_w = (self._artic_workspaces[ai].fk[la].E.transpose().to_quat() * col_a.local_rot).normalized()
+                                var rb_w = (self._artic_workspaces[ai].fk[lb].E.transpose().to_quat() * col_b.local_rot).normalized()
+                                var scm: ContactManifold
+                                if col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
+                                    scm = collide_sphere_sphere(pa_w, Float32(col_a.radius), pb_w, Float32(col_b.radius), la, lb, Float32(0.0))
+                                elif col_a.shape_kind == ARTIC_COLLIDER_BOX and col_b.shape_kind == ARTIC_COLLIDER_BOX:
+                                    scm = collide_box_box(pa_w, ra_w, col_a.half_extents.to_vec3(), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb)
+                                elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_CAPSULE:
+                                    var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
+                                    var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
+                                    scm = collide_capsule_capsule(
+                                        pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius),
+                                        pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius),
+                                        la, lb, Float32(0.0),
+                                    )
+                                elif col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_BOX:
+                                    scm = collide_sphere_box(pa_w, Float32(col_a.radius), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb, Float32(0.0))
+                                elif col_a.shape_kind == ARTIC_COLLIDER_BOX and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
+                                    scm = collide_sphere_box(pb_w, Float32(col_b.radius), pa_w, ra_w, col_a.half_extents.to_vec3(), lb, la, Float32(0.0))
+                                    if scm.has_collision:
+                                        _negate_manifold_normals(scm)
+                                elif col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_CAPSULE:
+                                    var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
+                                    scm = collide_sphere_capsule(pa_w, Float32(col_a.radius), pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius), la, lb, Float32(0.0))
+                                elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
+                                    var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
+                                    scm = collide_sphere_capsule(pb_w, Float32(col_b.radius), pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius), lb, la, Float32(0.0))
+                                    if scm.has_collision:
+                                        _negate_manifold_normals(scm)
+                                elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_BOX:
+                                    var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
+                                    scm = collide_capsule_box(pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb)
+                                else:
+                                    var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
+                                    scm = collide_capsule_box(pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius), pa_w, ra_w, col_a.half_extents.to_vec3(), lb, la)
+                                    if scm.has_collision:
+                                        _negate_manifold_normals(scm)
+                                if not scm.has_collision or scm.count == 0:
+                                    continue
+                                var fric_ov = self.articulations[ai].pair_friction_override(ca, cb)
+                                var mu_pair = fric_ov if fric_ov >= 0.0 else sqrt(max(0.0, col_a.friction * col_b.friction))
+                                var rest_pair = max(col_a.restitution, col_b.restitution)
+                                for cpi in range(scm.count):
+                                    var cp = scm.get_point(cpi)
+                                    if cp.depth <= Float32(0.0):
+                                        continue
+                                    # `n_a` pushes link `la` away from link `lb`
+                                    var n_a = Vec3d.from_vec3(-cp.normal).normalized()
+                                    var cp_w = Vec3d.from_vec3(cp.point)
+                                    var loc_a = self._artic_workspaces[ai].fk[la].E.mul_vec(cp_w - self._artic_workspaces[ai].fk[la].r)
+                                    var loc_b = self._artic_workspaces[ai].fk[lb].E.mul_vec(cp_w - self._artic_workspaces[ai].fk[lb].r)
+                                    var va = self.articulations[ai].link_point_world_velocity(
+                                        la, loc_a, self._artic_workspaces[ai].fk, self._artic_workspaces[ai].v_links
+                                    )
+                                    var vb = self.articulations[ai].link_point_world_velocity(
+                                        lb, loc_b, self._artic_workspaces[ai].fk, self._artic_workspaces[ai].v_links
+                                    )
+                                    var v_rel = va - vb
+                                    var vn = v_rel.dot(n_a)
+                                    var w_n = (
+                                        self.articulations[ai].operational_space_inv_mass(la, cp_w, n_a, self._artic_workspaces[ai].fk)
+                                        + self.articulations[ai].operational_space_inv_mass(lb, cp_w, n_a, self._artic_workspaces[ai].fk)
+                                    )
+                                    var bias = 0.25 * max(0.0, Float64(cp.depth) - 0.002) / max(1.0e-4, sub_h_d)
+                                    var rest_v = -rest_pair * vn if vn < -0.5 else 0.0
+                                    var jn = max(0.0, (-vn + max(bias, rest_v)) / max(1.0e-8, w_n))
+                                    if jn <= 1.0e-9:
+                                        continue
+                                    var j_vec = n_a * jn
+                                    if mu_pair > 1.0e-6:
+                                        var vt = v_rel - n_a * vn
+                                        var vt_len = vt.length()
+                                        if vt_len > 1.0e-6:
+                                            var t_dir = vt * (1.0 / vt_len)
+                                            var w_t = (
+                                                self.articulations[ai].operational_space_inv_mass(la, cp_w, t_dir, self._artic_workspaces[ai].fk)
+                                                + self.articulations[ai].operational_space_inv_mass(lb, cp_w, t_dir, self._artic_workspaces[ai].fk)
+                                            )
+                                            var jt = min(mu_pair * jn, vt_len / max(1.0e-8, w_t))
+                                            j_vec = j_vec - t_dir * jt
+                                    self.articulations[ai].apply_world_impulse(la, cp_w, j_vec)
+                                    self.articulations[ai].apply_world_impulse(lb, cp_w, -j_vec)
+                                    self._artic_workspaces[ai].refresh_velocities(self.articulations[ai])
+
+                    var q_prev_c = self.articulations[ai].q.copy()
+                    var qd_prev_c = self.articulations[ai].qd.copy()
                     self._artic_workspaces[ai].step_articulation_ws(
                         self.articulations[ai], sub_h_d, grav_d, use_step_ext=True, substeps=1
                     )
+                    self.articulations[ai].record_drive_torques(q_prev_c, qd_prev_c, sub_h_d)
 
         # 6. Convert narrowphase ContactManifolds into solver Manifolds (explicit A->B to B->A normal negation!)
         var solver_manifolds = List[Manifold]()
@@ -7924,47 +7630,77 @@ struct PhysicsWorld(Resource, Movable):
                 s6_sb.append(sb_idx)
 
         # 8. Solve soft contacts, joints, SixDofMotorJoints & coupled XPBD/deformables inside substeps (`h = dt / substeps`)
-        var has_xpbd_hook = (
-            len(self.xpbd_chains) > 0
-            or len(self.xpbd_meshes) > 0
-            or len(self.tear_cloths) > 0
-            or len(self.tear_ropes) > 0
-            or len(self.tet_meshes) > 0
-        )
+        var has_xpbd_hook = False
+        for ci in range(len(self.tear_cloths)):
+            if self.tear_cloths[ci].active:
+                has_xpbd_hook = True
+                break
+        if not has_xpbd_hook:
+            for ri in range(len(self.tear_ropes)):
+                if self.tear_ropes[ri].active:
+                    has_xpbd_hook = True
+                    break
+        if not has_xpbd_hook:
+            for ti in range(len(self.tet_meshes)):
+                if self.tet_meshes[ti].active:
+                    has_xpbd_hook = True
+                    break
         var xpbd_attach_bodies = List[Int]()
         if has_xpbd_hook:
-            for ci in range(len(self.xpbd_chains)):
-                if not self.xpbd_chains[ci].active:
-                    continue
-                for ai in range(len(self.xpbd_chains[ci].attachments)):
-                    var bid = self.xpbd_chains[ci].attachments[ai].body_id
-                    var sl = self.find_slot_by_id(bid)
-                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
-                        xpbd_attach_bodies.append(row_to_solver[sl])
-            for mi in range(len(self.xpbd_meshes)):
-                if not self.xpbd_meshes[mi].active:
-                    continue
-                for ai in range(len(self.xpbd_meshes[mi].attachments)):
-                    var bid = self.xpbd_meshes[mi].attachments[ai].body_id
-                    var sl = self.find_slot_by_id(bid)
-                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
-                        xpbd_attach_bodies.append(row_to_solver[sl])
+            var def_filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
+            var hook_pad = Vec3(0.75, 0.75, 0.75)
             for ci in range(len(self.tear_cloths)):
                 if not self.tear_cloths[ci].active:
                     continue
+                for ai in range(len(self.tear_cloths[ci].anchors)):
+                    var bid = self.tear_cloths[ci].anchors[ai].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
                 for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
                     var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
                     var sl = self.find_slot_by_id(bid)
                     if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
                         xpbd_attach_bodies.append(row_to_solver[sl])
+                if len(self.tear_cloths[ci].position) > 0:
+                    var lo = self.tear_cloths[ci].position[0]
+                    var hi = self.tear_cloths[ci].position[0]
+                    for pi in range(1, len(self.tear_cloths[ci].position)):
+                        var p = self.tear_cloths[ci].position[pi]
+                        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+                        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+                    var cands = List[Int]()
+                    self._query_bvh8_aabb_candidates(lo - hook_pad, hi + hook_pad, def_filt, -1, cands)
+                    for k in range(len(cands)):
+                        var cs = cands[k]
+                        if cs >= 0 and cs < len(row_to_solver) and row_to_solver[cs] >= 0 and row_to_solver[cs] < sbodies.count:
+                            xpbd_attach_bodies.append(row_to_solver[cs])
             for ri in range(len(self.tear_ropes)):
                 if not self.tear_ropes[ri].active:
                     continue
+                for ai in range(len(self.tear_ropes[ri].anchors)):
+                    var bid = self.tear_ropes[ri].anchors[ai].body_id
+                    var sl = self.find_slot_by_id(bid)
+                    if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
+                        xpbd_attach_bodies.append(row_to_solver[sl])
                 for ai in range(len(self.tear_ropes[ri].rigid_attachments)):
                     var bid = self.tear_ropes[ri].rigid_attachments[ai].body_id
                     var sl = self.find_slot_by_id(bid)
                     if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
                         xpbd_attach_bodies.append(row_to_solver[sl])
+                if len(self.tear_ropes[ri].position) > 0:
+                    var lo = self.tear_ropes[ri].position[0]
+                    var hi = self.tear_ropes[ri].position[0]
+                    for pi in range(1, len(self.tear_ropes[ri].position)):
+                        var p = self.tear_ropes[ri].position[pi]
+                        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+                        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+                    var cands = List[Int]()
+                    self._query_bvh8_aabb_candidates(lo - hook_pad, hi + hook_pad, def_filt, -1, cands)
+                    for k in range(len(cands)):
+                        var cs = cands[k]
+                        if cs >= 0 and cs < len(row_to_solver) and row_to_solver[cs] >= 0 and row_to_solver[cs] < sbodies.count:
+                            xpbd_attach_bodies.append(row_to_solver[cs])
             for ti in range(len(self.tet_meshes)):
                 if not self.tet_meshes[ti].active:
                     continue
@@ -7973,6 +7709,19 @@ struct PhysicsWorld(Resource, Movable):
                     var sl = self.find_slot_by_id(bid)
                     if sl >= 0 and sl < len(row_to_solver) and row_to_solver[sl] >= 0:
                         xpbd_attach_bodies.append(row_to_solver[sl])
+                if len(self.tet_meshes[ti].position) > 0:
+                    var lo = self.tet_meshes[ti].position[0]
+                    var hi = self.tet_meshes[ti].position[0]
+                    for pi in range(1, len(self.tet_meshes[ti].position)):
+                        var p = self.tet_meshes[ti].position[pi]
+                        lo = Vec3(min(lo.x, p.x), min(lo.y, p.y), min(lo.z, p.z))
+                        hi = Vec3(max(hi.x, p.x), max(hi.y, p.y), max(hi.z, p.z))
+                    var cands = List[Int]()
+                    self._query_bvh8_aabb_candidates(lo - hook_pad, hi + hook_pad, def_filt, -1, cands)
+                    for k in range(len(cands)):
+                        var cs = cands[k]
+                        if cs >= 0 and cs < len(row_to_solver) and row_to_solver[cs] >= 0 and row_to_solver[cs] < sbodies.count:
+                            xpbd_attach_bodies.append(row_to_solver[cs])
         var xpbd_ctx = _XpbdSubstepCtx(Int(Pointer(to=self)), Int(Pointer(to=row_to_solver)))
         var solve_res: SolveResult
         if len(s6_indices) == 0:
@@ -8451,7 +8200,7 @@ struct PhysicsWorld(Resource, Movable):
         w.integer(self.graph.used)
         self.force_world.write(w)
 
-        # 7. M2a unified tables (WORLD_BLOB_VERSION >= 2): vehicles, aero_bodies, xpbd_chains, xpbd_meshes, ragdolls
+        # 7. M2a unified tables (WORLD_BLOB_VERSION >= 2): vehicles, aero_bodies, ragdolls
         w.integer(len(self.vehicles))
         for vi in range(len(self.vehicles)):
             ref wv = self.vehicles[vi]
@@ -8470,40 +8219,6 @@ struct PhysicsWorld(Resource, Movable):
             ae.state.serialize(w)
             ae.config.serialize(w)
             ae.controls.serialize(w)
-
-        w.integer(len(self.xpbd_chains))
-        for ci in range(len(self.xpbd_chains)):
-            ref xc = self.xpbd_chains[ci]
-            xc.chain.serialize(w)
-            w.integer(len(xc.attachments))
-            for k in range(len(xc.attachments)):
-                xc.attachments[k].serialize(w)
-            w.integer(len(xc.wind))
-            for k in range(len(xc.wind)):
-                w.vec3(xc.wind[k])
-            w.integer(xc.substeps)
-            w.integer(xc.iterations)
-            w.u32(xc.filter.category)
-            w.u32(xc.filter.mask)
-            w.integer(xc.filter.group)
-            w.boolean(xc.active)
-
-        w.integer(len(self.xpbd_meshes))
-        for mi in range(len(self.xpbd_meshes)):
-            ref xm = self.xpbd_meshes[mi]
-            xm.mesh.serialize(w)
-            w.integer(len(xm.attachments))
-            for k in range(len(xm.attachments)):
-                xm.attachments[k].serialize(w)
-            w.integer(len(xm.wind))
-            for k in range(len(xm.wind)):
-                w.vec3(xm.wind[k])
-            w.integer(xm.substeps)
-            w.integer(xm.iterations)
-            w.u32(xm.filter.category)
-            w.u32(xm.filter.mask)
-            w.integer(xm.filter.group)
-            w.boolean(xm.active)
 
         w.integer(len(self.ragdolls))
         for ri in range(len(self.ragdolls)):
@@ -8542,6 +8257,17 @@ struct PhysicsWorld(Resource, Movable):
         w.integer(len(self.articulations))
         for ai in range(len(self.articulations)):
             self.articulations[ai].serialize(w)
+
+        # 10. Canonical tearable XPBD cloths, ropes, and Neo-Hookean TetMeshes (WORLD_BLOB_VERSION >= 7)
+        w.integer(len(self.tear_cloths))
+        for ci in range(len(self.tear_cloths)):
+            self.tear_cloths[ci].serialize(w)
+        w.integer(len(self.tear_ropes))
+        for ri in range(len(self.tear_ropes)):
+            self.tear_ropes[ri].serialize(w)
+        w.integer(len(self.tet_meshes))
+        for ti in range(len(self.tet_meshes)):
+            self.tet_meshes[ti].serialize(w)
 
         w.end()
 
@@ -8756,10 +8482,11 @@ struct PhysicsWorld(Resource, Movable):
 
         self.vehicles.clear()
         self.aero_bodies.clear()
-        self.xpbd_chains.clear()
-        self.xpbd_meshes.clear()
         self.ragdolls.clear()
         self.kcc_proxies.clear()
+        self.tear_cloths.clear()
+        self.tear_ropes.clear()
+        self.tet_meshes.clear()
 
         if ver >= 2:
             var n_veh = r.integer()
@@ -8791,65 +8518,11 @@ struct PhysicsWorld(Resource, Movable):
                 a_ctrl.deserialize(r)
                 self.aero_bodies.append(AeroBodyEntry(a_bid, a_st, a_cfg, a_ctrl, a_act))
 
-            var n_xc = r.integer()
-            if n_xc < 0 or n_xc > (1 << 16) or n_xc > max(0, r.limit() - r.offset) // 32:
-                raise Error("physics world blob: invalid xpbd chain count")
-            for _ in range(n_xc):
-                var ch = ParticleChain()
-                ch.deserialize(r)
-                var n_atts = r.integer()
-                if n_atts < 0 or n_atts > (1 << 16) or n_atts > max(0, r.limit() - r.offset) // 12:
-                    raise Error("physics world blob: invalid xpbd chain attachment count")
-                var atts = List[RigidAttachment](capacity=n_atts)
-                for _ in range(n_atts):
-                    var att = RigidAttachment(0, -1, Vec3())
-                    att.deserialize(r)
-                    atts.append(att)
-                var n_w = r.integer()
-                if n_w < 0 or n_w > (1 << 20) or n_w > max(0, r.limit() - r.offset) // 12:
-                    raise Error("physics world blob: invalid xpbd chain wind count")
-                var wind = List[Vec3](capacity=n_w)
-                for _ in range(n_w):
-                    wind.append(r.vec3())
-                var sub = r.integer()
-                var iters = r.integer()
-                var fc = r.u32()
-                var fm = r.u32()
-                var fg = r.integer()
-                var act = r.boolean()
-                var entry = XpbdChainEntry(ch^, atts^, sub, iters, CollisionFilter(fc, fm, fg), act)
-                entry.wind = wind^
-                self.xpbd_chains.append(entry^)
-
-            var n_xm = r.integer()
-            if n_xm < 0 or n_xm > (1 << 16) or n_xm > max(0, r.limit() - r.offset) // 32:
-                raise Error("physics world blob: invalid xpbd mesh count")
-            for _ in range(n_xm):
-                var pm = ParticleMesh()
-                pm.deserialize(r)
-                var n_atts = r.integer()
-                if n_atts < 0 or n_atts > (1 << 16) or n_atts > max(0, r.limit() - r.offset) // 12:
-                    raise Error("physics world blob: invalid xpbd mesh attachment count")
-                var atts = List[RigidAttachment](capacity=n_atts)
-                for _ in range(n_atts):
-                    var att = RigidAttachment(0, -1, Vec3())
-                    att.deserialize(r)
-                    atts.append(att)
-                var n_w = r.integer()
-                if n_w < 0 or n_w > (1 << 20) or n_w > max(0, r.limit() - r.offset) // 12:
-                    raise Error("physics world blob: invalid xpbd mesh wind count")
-                var wind = List[Vec3](capacity=n_w)
-                for _ in range(n_w):
-                    wind.append(r.vec3())
-                var sub = r.integer()
-                var iters = r.integer()
-                var fc = r.u32()
-                var fm = r.u32()
-                var fg = r.integer()
-                var act = r.boolean()
-                var entry = XpbdMeshEntry(pm^, atts^, sub, iters, CollisionFilter(fc, fm, fg), act)
-                entry.wind = wind^
-                self.xpbd_meshes.append(entry^)
+            if ver < 7:
+                var legacy_c = r.integer()
+                var legacy_m = r.integer()
+                if r.failed or legacy_c != 0 or legacy_m != 0:
+                    raise Error("physics world blob: legacy v2..v6 cloth/rope entries unsupported in v7")
 
             var n_rag = r.integer()
             if n_rag < 0 or n_rag > (1 << 16) or n_rag > max(0, r.limit() - r.offset) // 32:
@@ -8917,6 +8590,23 @@ struct PhysicsWorld(Resource, Movable):
                 raise Error("physics world blob: invalid articulation count")
             for _ in range(n_art):
                 self.articulations.append(FeatherstoneArticulation.deserialize(r))
+
+        if ver >= 7:
+            var n_tc = r.integer()
+            if r.failed or n_tc < 0 or n_tc > (1 << 14):
+                raise Error("physics world blob: invalid tearable cloth count")
+            for _ in range(n_tc):
+                self.tear_cloths.append(TearableCloth.deserialize(r))
+            var n_tr = r.integer()
+            if r.failed or n_tr < 0 or n_tr > (1 << 14):
+                raise Error("physics world blob: invalid tearable rope count")
+            for _ in range(n_tr):
+                self.tear_ropes.append(TearableGrappleRope.deserialize(r))
+            var n_tm = r.integer()
+            if r.failed or n_tm < 0 or n_tm > (1 << 14):
+                raise Error("physics world blob: invalid tet mesh count")
+            for _ in range(n_tm):
+                self.tet_meshes.append(TetMesh.deserialize(r))
 
         r.leave()
 

@@ -15,8 +15,8 @@ Verifies LIVE end-to-end wiring (zero standalone islands):
   6. Living Worlds PCG, 500K Indirect GPU Foliage, Compound/Heightfield Colliders & Live XPBD Cloth/Rope Render:
      - `biome_scatter.mojo` `_SpatialObstacleHash` large-radius blocking & parent-trunk exclusion
      - `weathering.mojo:to_splat_weights_u24()` packing & `MeshletStore.append_splat_mesh`
-     - `ColliderComponent.compound` / `.heightfield`, `ClothMeshComponent.banner`, `RopeChainComponent.between`
-     - `build_cloth_native_mesh`, `build_rope_native_mesh`, `ScalableRenderer.sync_xpbd_cloth_and_ropes`
+     - `ColliderComponent.compound` / `.heightfield`, `TearableClothComponent.banner`, `TearableRopeComponent.between`
+     - `TearableCloth.to_native_mesh`, `TearableGrappleRope.to_native_mesh`, `ScalableRenderer.sync_xpbd_cloth_and_ropes`
      - Live indirect GPU grass + `TrampleStamp` + RNM/emissive `DecalNormalBlendDesc` on `FlintAaaVulkanRenderer`
   7. Strict zero `flint.ml` imports in `src/flint/procedural/`.
 """
@@ -49,11 +49,11 @@ from flint.core.math import Mat4, Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import World
 from flint.physics.plugin import (
-    ClothMeshComponent,
     ColliderComponent,
     PhysicsPlugin,
     RigidBodyComponent,
-    RopeChainComponent,
+    TearableClothComponent,
+    TearableRopeComponent,
 )
 from flint.physics.shapes_v5 import CompoundChild, CompoundShape, HeightfieldCollider
 from flint.physics.world import BODY_MOTION_DYNAMIC, BODY_MOTION_STATIC, PhysicsWorld
@@ -78,8 +78,6 @@ from flint.render.render_world import (
     RENDER_TIER_0_HEADLESS_SIMD,
     RenderWorld,
     ScalableRenderer,
-    build_cloth_native_mesh,
-    build_rope_native_mesh,
 )
 from flint.render.shader_dsl import ShaderDsl, ShaderParamBlock
 from flint.render.sketch_effects import (
@@ -482,7 +480,7 @@ def test_pcg_fixes_compound_colliders_and_xpbd_render() raises:
     var splat_entry = geom.append_splat_mesh(cube, 0, u24, build_lods=False)
     assert_equal(splat_entry.vertex_count, cube.vertex_count())
 
-    # 4C. Compound & Heightfield ColliderComponent + RopeChainComponent + ClothMeshComponent
+    # 4C. Compound & Heightfield ColliderComponent + TearableRopeComponent + TearableClothComponent
     var cs = CompoundShape()
     cs.add_child(CompoundChild.box(Vec3(0.0, 0.0, 0.0), Quat.identity(), Vec3(1.0, 0.25, 1.0)))
     cs.add_child(CompoundChild.sphere(Vec3(0.0, 0.5, 0.0), Float32(0.35)))
@@ -516,14 +514,14 @@ def test_pcg_fixes_compound_colliders_and_xpbd_render() raises:
     _ = app.world.insert[ColliderComponent](comp_e, col_comp^)
 
     var cloth_e = app.world.spawn()
-    _ = app.world.insert[ClothMeshComponent](
+    _ = app.world.insert[TearableClothComponent](
         cloth_e,
-        ClothMeshComponent.banner(Vec3(0.0, 3.0, 0.0), width=Float32(1.2), height=Float32(1.6), cols=6, rows=8, wind=Vec3(2.0, 0.0, 1.5)),
+        TearableClothComponent.banner(Vec3(0.0, 3.0, 0.0), width=Float32(1.2), height=Float32(1.6), cols=6, rows=8, wind=Vec3(2.0, 0.0, 1.5)),
     )
     var rope_e = app.world.spawn()
-    _ = app.world.insert[RopeChainComponent](
+    _ = app.world.insert[TearableRopeComponent](
         rope_e,
-        RopeChainComponent.between(Vec3(-1.0, 3.0, 0.0), Vec3(1.0, 3.0, 0.0), segments=8, pin_start=True, pin_end=True),
+        TearableRopeComponent.between(Vec3(-1.0, 3.0, 0.0), Vec3(1.0, 3.0, 0.0), segments=8, pin_start=True, pin_end=True),
     )
 
     app.startup()
@@ -531,11 +529,11 @@ def test_pcg_fixes_compound_colliders_and_xpbd_render() raises:
         app.step_one_frame(Float32(1.0 / 60.0))
 
     # Verify XPBD cloth & rope actually moved under gravity/wind AND render cleanly via ScalableRenderer
-    var cloth_ptr = app.world.get_ptr[ClothMeshComponent](cloth_e)
-    var rope_ptr = app.world.get_ptr[RopeChainComponent](rope_e)
+    var cloth_ptr = app.world.get_ptr[TearableClothComponent](cloth_e)
+    var rope_ptr = app.world.get_ptr[TearableRopeComponent](rope_e)
     assert_true(Bool(cloth_ptr) and Bool(rope_ptr))
-    var cm = build_cloth_native_mesh(cloth_ptr.value()[unsafe_offset=0].mesh, 6, 8)
-    var rm = build_rope_native_mesh(rope_ptr.value()[unsafe_offset=0].chain, Float32(0.04), 6)
+    var cm = cloth_ptr.value()[unsafe_offset=0].cloth.to_native_mesh()
+    var rm = rope_ptr.value()[unsafe_offset=0].rope.to_native_mesh(6)
     assert_equal(cm.vertex_count(), 6 * 8 * 2)
     assert_equal(cm.triangle_count(), 5 * 7 * 4)
     assert_true(rm.vertex_count() > 30 and rm.triangle_count() > 40)

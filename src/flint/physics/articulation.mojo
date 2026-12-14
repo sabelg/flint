@@ -36,7 +36,7 @@ comptime ARTIC_COLLIDER_CAPSULE: Int = 1
 comptime ARTIC_COLLIDER_BOX: Int = 2
 
 comptime ARTIC_BLOB_TAG: UInt32 = fourcc("ARTC")
-comptime ARTIC_BLOB_VERSION: Int = 1
+comptime ARTIC_BLOB_VERSION: Int = 2
 
 
 # =========================================================================
@@ -789,7 +789,15 @@ struct FeatherstoneArticulation(Copyable, Movable):
     var qd: List[Float64]
     var qdd: List[Float64]
     var tau: List[Float64]
+    var last_drive_torque: List[Float64]
     var total_dof: Int
+    var enable_self_collision: Bool
+    var collider_names: List[String]
+    var exclude_link_a: List[Int]
+    var exclude_link_b: List[Int]
+    var pair_collider_a: List[Int]
+    var pair_collider_b: List[Int]
+    var pair_friction: List[Float64]
 
     def __init__(out self, name: String = "articulation"):
         self.name = name
@@ -802,7 +810,15 @@ struct FeatherstoneArticulation(Copyable, Movable):
         self.qd = List[Float64]()
         self.qdd = List[Float64]()
         self.tau = List[Float64]()
+        self.last_drive_torque = List[Float64]()
         self.total_dof = 0
+        self.enable_self_collision = False
+        self.collider_names = List[String]()
+        self.exclude_link_a = List[Int]()
+        self.exclude_link_b = List[Int]()
+        self.pair_collider_a = List[Int]()
+        self.pair_collider_b = List[Int]()
+        self.pair_friction = List[Float64]()
 
     def add_link(mut self, var link: ArticulationLink) -> Int:
         var idx = len(self.links)
@@ -812,6 +828,7 @@ struct FeatherstoneArticulation(Copyable, Movable):
             self.qd.append(0.0)
             self.qdd.append(0.0)
             self.tau.append(0.0)
+            self.last_drive_torque.append(0.0)
         self.total_dof += link.dof
         self.links.append(link^)
         self.ext_forces.append(SpatialVec6())
@@ -824,13 +841,185 @@ struct FeatherstoneArticulation(Copyable, Movable):
         local_offset: Vec3d = Vec3d(),
         restitution: Float64 = 0.1,
         friction: Float64 = 0.6,
+        name: String = "",
     ) -> Int:
         """Attaches a sphere contact proxy collider to `link_idx` for `PhysicsWorld` coupling."""
         var idx = len(self.colliders)
         self.colliders.append(
             ArticulationCollider(link_idx, radius, local_offset, restitution, friction)
         )
+        while len(self.collider_names) < idx:
+            self.collider_names.append("")
+        self.collider_names.append(name)
         return idx
+
+    def add_excluded_link_pair(mut self, link_a: Int, link_b: Int):
+        """Registers an MJCF `<exclude body1=... body2=.../>` link pair suppressed from self-collision."""
+        if link_a < 0 or link_b < 0 or link_a == link_b:
+            return
+        var lo = min(link_a, link_b)
+        var hi = max(link_a, link_b)
+        for i in range(len(self.exclude_link_a)):
+            if self.exclude_link_a[i] == lo and self.exclude_link_b[i] == hi:
+                return
+        self.exclude_link_a.append(lo)
+        self.exclude_link_b.append(hi)
+
+    def add_contact_pair(mut self, collider_a: Int, collider_b: Int, friction: Float64 = -1.0):
+        """Registers an MJCF `<pair geom1=... geom2=... friction=.../>` explicit self-collision pair."""
+        if collider_a < 0 or collider_b < 0 or collider_a == collider_b:
+            return
+        var lo = min(collider_a, collider_b)
+        var hi = max(collider_a, collider_b)
+        for i in range(len(self.pair_collider_a)):
+            if self.pair_collider_a[i] == lo and self.pair_collider_b[i] == hi:
+                self.pair_friction[i] = friction
+                return
+        self.pair_collider_a.append(lo)
+        self.pair_collider_b.append(hi)
+        self.pair_friction.append(friction)
+
+    def has_explicit_contact_pair(self, col_a: Int, col_b: Int) -> Bool:
+        var lo = min(col_a, col_b)
+        var hi = max(col_a, col_b)
+        for i in range(len(self.pair_collider_a)):
+            if self.pair_collider_a[i] == lo and self.pair_collider_b[i] == hi:
+                return True
+        return False
+
+    def pair_friction_override(self, col_a: Int, col_b: Int) -> Float64:
+        """Returns explicit `<pair friction=.../>` override for `(col_a, col_b)`, or `-1.0`."""
+        var lo = min(col_a, col_b)
+        var hi = max(col_a, col_b)
+        for i in range(len(self.pair_collider_a)):
+            if self.pair_collider_a[i] == lo and self.pair_collider_b[i] == hi:
+                return self.pair_friction[i]
+        return -1.0
+
+    def is_link_pair_excluded(self, link_a: Int, link_b: Int) -> Bool:
+        var lo = min(link_a, link_b)
+        var hi = max(link_a, link_b)
+        for i in range(len(self.exclude_link_a)):
+            if self.exclude_link_a[i] == lo and self.exclude_link_b[i] == hi:
+                return True
+        return False
+
+    def allows_self_collision_pair(self, col_a: Int, col_b: Int) -> Bool:
+        """Evaluates MJCF `<pair>` / `<exclude>` and parent-child self-collision filtering."""
+        if col_a == col_b or col_a < 0 or col_b < 0 or col_a >= len(self.colliders) or col_b >= len(self.colliders):
+            return False
+        var la = self.colliders[col_a].link_idx
+        var lb = self.colliders[col_b].link_idx
+        if la < 0 or lb < 0 or la >= len(self.links) or lb >= len(self.links) or la == lb:
+            return False
+        # Explicit MJCF `<pair>` forces contact even if parent-child or global self-collision is off
+        if self.has_explicit_contact_pair(col_a, col_b):
+            return True
+        if not self.enable_self_collision:
+            return False
+        # Suppress adjacent parent-child link contacts by default
+        if self.links[la].parent == lb or self.links[lb].parent == la:
+            return False
+        # Suppress explicit MJCF `<exclude>` body pairs
+        if self.is_link_pair_excluded(la, lb):
+            return False
+        return True
+
+    def find_link_index(self, name: String) -> Int:
+        for i in range(len(self.links)):
+            if self.links[i].name == name:
+                return i
+        return -1
+
+    def find_collider_index(self, name: String) -> Int:
+        for i in range(len(self.collider_names)):
+            if self.collider_names[i] == name:
+                return i
+        return -1
+
+    def apply_mjcf_contact_rules(mut self, xml: String):
+        """Parses MJCF `<contact>` `<exclude body1=... body2=.../>` and `<pair geom1=... geom2=... friction=.../>` tags."""
+        var cur = 0
+        while True:
+            var ep = _xml_find_substr(xml, "<exclude", cur)
+            if ep < 0:
+                break
+            var ee = _xml_find_substr(xml, ">", ep)
+            if ee < 0:
+                break
+            var tag = _xml_slice(xml, ep, ee + 1)
+            cur = ee + 1
+            var b1 = self.find_link_index(_xml_attr(tag, "body1", ""))
+            var b2 = self.find_link_index(_xml_attr(tag, "body2", ""))
+            if b1 >= 0 and b2 >= 0:
+                self.add_excluded_link_pair(b1, b2)
+        cur = 0
+        while True:
+            var pp = _xml_find_substr(xml, "<pair", cur)
+            if pp < 0:
+                break
+            var pe = _xml_find_substr(xml, ">", pp)
+            if pe < 0:
+                break
+            var tag = _xml_slice(xml, pp, pe + 1)
+            cur = pe + 1
+            var g1 = self.find_collider_index(_xml_attr(tag, "geom1", ""))
+            var g2 = self.find_collider_index(_xml_attr(tag, "geom2", ""))
+            if g1 >= 0 and g2 >= 0:
+                var fr_s = _xml_attr(tag, "friction", "")
+                var fr = _parse_f64_token(fr_s, -1.0) if fr_s.byte_length() > 0 else -1.0
+                self.add_contact_pair(g1, g2, fr)
+
+    def drive_torque(self, link_idx: Int) -> Float64:
+        """Returns the last realized actuator/PD drive torque on `link_idx`'s primary DOF."""
+        if link_idx < 0 or link_idx >= len(self.links):
+            return 0.0
+        var off = self.links[link_idx].q_offset
+        if off < 0 or off >= len(self.last_drive_torque):
+            return 0.0
+        return self.last_drive_torque[off]
+
+    def record_drive_torques(
+        mut self,
+        q_prev: List[Float64],
+        qd_prev: List[Float64],
+        implicit_dt: Float64,
+    ):
+        """Writes back realized implicit-PD + feedforward actuator torques into `self.last_drive_torque`."""
+        if len(self.last_drive_torque) < self.total_dof:
+            self.last_drive_torque.resize(self.total_dof, 0.0)
+        for i in range(len(self.links)):
+            ref lk = self.links[i]
+            var off = lk.q_offset
+            if lk.dof == 1 and off < self.total_dof:
+                var pd_tau = 0.0
+                if implicit_dt > 0.0 and (lk.kp > 0.0 or lk.kd > 0.0):
+                    var q_i = q_prev[off] if off < len(q_prev) else self.q[off]
+                    var qd_i = qd_prev[off] if off < len(qd_prev) else self.qd[off]
+                    var qdd_i = self.qdd[off]
+                    var qd_next = qd_i + implicit_dt * qdd_i
+                    var q_next = q_i + implicit_dt * qd_next
+                    pd_tau = lk.kp * (lk.q_target - q_next) + lk.kd * (lk.qd_target - qd_next)
+                    if lk.max_effort > 0.0:
+                        pd_tau = max(-lk.max_effort, min(lk.max_effort, pd_tau))
+                self.last_drive_torque[off] = self.tau[off] + pd_tau
+            elif lk.dof == 3 and off + 2 < self.total_dof:
+                for k in range(3):
+                    var idx = off + k
+                    var pd_tau = 0.0
+                    if implicit_dt > 0.0 and (lk.kp > 0.0 or lk.kd > 0.0):
+                        var q_i = q_prev[idx] if idx < len(q_prev) else self.q[idx]
+                        var qd_i = qd_prev[idx] if idx < len(qd_prev) else self.qd[idx]
+                        var qdd_i = self.qdd[idx]
+                        var qd_next = qd_i + implicit_dt * qdd_i
+                        var q_next = q_i + implicit_dt * qd_next
+                        pd_tau = -lk.kp * q_next - lk.kd * qd_next
+                        if lk.max_effort > 0.0:
+                            pd_tau = max(-lk.max_effort, min(lk.max_effort, pd_tau))
+                    self.last_drive_torque[idx] = self.tau[idx] + pd_tau
+            elif lk.dof == 6 and off + 5 < self.total_dof:
+                for k in range(6):
+                    self.last_drive_torque[off + k] = self.tau[off + k]
 
     def clear_ext_forces(mut self):
         if len(self.ext_forces) < len(self.links):
@@ -1469,12 +1658,16 @@ struct FeatherstoneArticulation(Copyable, Movable):
                     self.q[j] = q0[j] + (h / 6.0) * (qd0[j] + 2.0 * qd1[j] + 2.0 * qd2[j] + qd3[j])
                     self.qd[j] = qd0[j] + (h / 6.0) * (k1_v[j] + 2.0 * k2_v[j] + 2.0 * k3_v[j] + k4_v[j])
                     self.qdd[j] = k1_v[j]
+                self.record_drive_torques(q0, qd0, 0.0)
             else:
+                var q_prev = self.q.copy()
+                var qd_prev = self.qd.copy()
                 var qdd_now = self.aba_forward_dynamics(self.q, self.qd, self.tau, gravity, ext_forces, h)
                 for j in range(self.total_dof):
                     self.qdd[j] = qdd_now[j]
                     self.qd[j] += qdd_now[j] * h
                 self._integrate_q_inplace(h)
+                self.record_drive_torques(q_prev, qd_prev, h)
             # Hard joint limit clamping (zero drift)
             for i in range(len(self.links)):
                 ref lk = self.links[i]
@@ -1556,12 +1749,29 @@ struct FeatherstoneArticulation(Copyable, Movable):
             w.u64(bitcast[DType.uint64](self.qd[i]))
             w.u64(bitcast[DType.uint64](self.qdd[i]))
             w.u64(bitcast[DType.uint64](self.tau[i]))
+        # v2: realized drive torques + MJCF <exclude>/<pair> self-collision rules
+        for i in range(self.total_dof):
+            var dtq = self.last_drive_torque[i] if i < len(self.last_drive_torque) else 0.0
+            w.u64(bitcast[DType.uint64](dtq))
+        w.boolean(self.enable_self_collision)
+        w.integer(len(self.collider_names))
+        for i in range(len(self.collider_names)):
+            w.text(self.collider_names[i])
+        w.integer(len(self.exclude_link_a))
+        for i in range(len(self.exclude_link_a)):
+            w.integer(self.exclude_link_a[i])
+            w.integer(self.exclude_link_b[i])
+        w.integer(len(self.pair_collider_a))
+        for i in range(len(self.pair_collider_a)):
+            w.integer(self.pair_collider_a[i])
+            w.integer(self.pair_collider_b[i])
+            w.u64(bitcast[DType.uint64](self.pair_friction[i]))
         w.end()
 
     @staticmethod
     def deserialize(mut r: BlobReader) raises -> FeatherstoneArticulation:
         """Restores `FeatherstoneArticulation` topology, colliders, and `(q, qd, tau)` state."""
-        _ = r.enter(ARTIC_BLOB_TAG, ARTIC_BLOB_VERSION)
+        var ver = r.enter(ARTIC_BLOB_TAG, ARTIC_BLOB_VERSION)
         var art = FeatherstoneArticulation(r.text())
         var bx = bitcast[DType.float64](r.u64())
         var by = bitcast[DType.float64](r.u64())
@@ -1639,6 +1849,30 @@ struct FeatherstoneArticulation(Copyable, Movable):
             art.qd[i] = bitcast[DType.float64](r.u64())
             art.qdd[i] = bitcast[DType.float64](r.u64())
             art.tau[i] = bitcast[DType.float64](r.u64())
+        if ver >= 2:
+            for i in range(tdof):
+                art.last_drive_torque[i] = bitcast[DType.float64](r.u64())
+            art.enable_self_collision = r.boolean()
+            var n_cnames = r.integer()
+            if r.failed or n_cnames < 0 or n_cnames > 4096:
+                raise Error("articulation blob: invalid collider name count")
+            for _ in range(n_cnames):
+                art.collider_names.append(r.text())
+            var n_ex = r.integer()
+            if r.failed or n_ex < 0 or n_ex > 65536:
+                raise Error("articulation blob: invalid exclude pair count")
+            for _ in range(n_ex):
+                var la = r.integer()
+                var lb = r.integer()
+                art.add_excluded_link_pair(la, lb)
+            var n_pr = r.integer()
+            if r.failed or n_pr < 0 or n_pr > 65536:
+                raise Error("articulation blob: invalid contact pair count")
+            for _ in range(n_pr):
+                var ca = r.integer()
+                var cb = r.integer()
+                var fr = bitcast[DType.float64](r.u64())
+                art.add_contact_pair(ca, cb, fr)
         r.leave()
         return art^
 
