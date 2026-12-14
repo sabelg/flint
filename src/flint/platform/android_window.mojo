@@ -621,6 +621,8 @@ struct AndroidWindow(WindowBackend):
     var pending_touches: List[PendingTouchEvent]
     var pending_keys: List[Int]
     var pending_key_down: List[Bool]
+    var pending_text_bytes: List[UInt8]
+    var pending_delete_backwards: Int
     var last_accel_x: Float32
     var last_accel_y: Float32
     var last_accel_z: Float32
@@ -700,6 +702,8 @@ struct AndroidWindow(WindowBackend):
         self.pending_touches = List[PendingTouchEvent]()
         self.pending_keys = List[Int]()
         self.pending_key_down = List[Bool]()
+        self.pending_text_bytes = List[UInt8]()
+        self.pending_delete_backwards = 0
         self.last_accel_x = 0.0
         self.last_accel_y = 0.0
         self.last_accel_z = 9.81
@@ -777,6 +781,8 @@ struct AndroidWindow(WindowBackend):
         self.pending_touches = existing.pending_touches^
         self.pending_keys = existing.pending_keys^
         self.pending_key_down = existing.pending_key_down^
+        self.pending_text_bytes = existing.pending_text_bytes^
+        self.pending_delete_backwards = existing.pending_delete_backwards
         self.last_accel_x = existing.last_accel_x
         self.last_accel_y = existing.last_accel_y
         self.last_accel_z = existing.last_accel_z
@@ -1632,6 +1638,30 @@ struct AndroidWindow(WindowBackend):
         _ = self.dispatch_jni_soft_keyboard(visible)
         if visible:
             _ = self.query_window_insets_ime_jni()
+
+    def inject_text_commit(mut self, text: String):
+        """Queues UTF-8 text delivered by Android IME `InputConnection.commitText` for `InputState` (#032)."""
+        for b in text.as_bytes():
+            self.pending_text_bytes.append(b)
+
+    def inject_delete_backward(mut self, count: Int = 1):
+        """Queues Android IME `deleteSurroundingText` / backspace events (#032)."""
+        if count > 0:
+            self.pending_delete_backwards += count
+
+    def drain_text_input(mut self) -> String:
+        """Drains UTF-8 text committed by Android IME since the last call (#032)."""
+        if len(self.pending_text_bytes) == 0:
+            return String()
+        var out = String(unsafe_from_utf8=self.pending_text_bytes)
+        self.pending_text_bytes.clear()
+        return out^
+
+    def drain_delete_backward_count(mut self) -> Int:
+        """Drains queued Android IME delete-backward counts since the last call (#032)."""
+        var cnt = self.pending_delete_backwards
+        self.pending_delete_backwards = 0
+        return cnt
 
     def virtual_keyboard_visible(self) -> Bool:
         return self.vkb.visible

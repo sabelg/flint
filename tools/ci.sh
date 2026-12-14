@@ -364,40 +364,71 @@ pid_v5=""
 pid_core=""
 pid_studio=""
 if [[ "$pr_fast" -eq 1 && "${_full_rb:-0}" == "0" ]]; then
-    stamp "Building impacted PR-fast core, v5 & studio suites (--Werror)"
+    stamp "Building impacted PR-fast core, v5 & studio suites in parallel (--Werror, ${jobs} jobs)"
     (
         FLINT_LIB_ONLY=1 source "${ROOT}/tools/flint.sh"
         resolve_mojo
-        write_build_stamp "$MOJO_BIN"
         mkdir -p "${ROOT}/build/v5" "${ROOT}/build/studio-tests"
-        _build_one() {
-            local src="$1" out="$2" opt="${3:--O3}"
-            compile_mojo "$src" "$out" "$opt"
+        declare -A _seen_targets=()
+        _pr_targets=()
+        _enqueue_target() {
+            local src="$1" out="$2" opt="${3:--O3}" label="$4"
+            [[ -f "$src" ]] || return 0
+            [[ -n "${_seen_targets[$out]:-}" ]] && return 0
+            _seen_targets["$out"]=1
+            _pr_targets+=("${src}|${out}|${opt}|${label}")
         }
-        _build_one "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3"
+        _enqueue_target "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3" "v6_build_dx_ci"
         mapfile -t _imp_core < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_core_suites", [])))')
         for _c in "${_imp_core[@]}"; do
             [[ -n "$_c" && -f "${ROOT}/tests/${_c}.mojo" ]] || continue
             case "$_c" in
-                test_flint) _build_one "${ROOT}/tests/test_flint.mojo" "${ROOT}/build/flint-test" "-O3" ;;
-                test_e2e) _build_one "${ROOT}/tests/test_e2e.mojo" "${ROOT}/build/flint-e2e" "-O3" ;;
-                test_embedded_ide) _build_one "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/build/flint-embedded-ide-test" "-O3" ;;
-                test_hygiene_and_cooker) _build_one "${ROOT}/tests/test_hygiene_and_cooker.mojo" "${ROOT}/build/flint-hygiene-cooker-test" "-O3" ;;
-                test_cycles) _build_one "${ROOT}/tests/test_cycles.mojo" "${ROOT}/build/flint-cycles-test" "-O3" ;;
-                test_flint_v6_build_dx_ci) _build_one "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3" ;;
-                test_flint_v6_*) _build_one "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/v5/${_c}" "-O1" ;;
+                test_flint) _enqueue_target "${ROOT}/tests/test_flint.mojo" "${ROOT}/build/flint-test" "-O3" "unit_vulkan" ;;
+                test_e2e) _enqueue_target "${ROOT}/tests/test_e2e.mojo" "${ROOT}/build/flint-e2e" "-O3" "e2e" ;;
+                test_embedded_ide) _enqueue_target "${ROOT}/tests/test_embedded_ide.mojo" "${ROOT}/build/flint-embedded-ide-test" "-O3" "embedded_ide" ;;
+                test_hygiene_and_cooker) _enqueue_target "${ROOT}/tests/test_hygiene_and_cooker.mojo" "${ROOT}/build/flint-hygiene-cooker-test" "-O3" "hygiene_cooker" ;;
+                test_cycles) _enqueue_target "${ROOT}/tests/test_cycles.mojo" "${ROOT}/build/flint-cycles-test" "-O3" "cycles" ;;
+                test_flint_v6_build_dx_ci) _enqueue_target "${ROOT}/tests/test_flint_v6_build_dx_ci.mojo" "${ROOT}/build/flint-v6-build-dx-ci-test" "-O3" "v6_build_dx_ci" ;;
+                test_flint_v6_*) _enqueue_target "${ROOT}/tests/${_c}.mojo" "${ROOT}/build/v5/${_c}" "-O1" "${_c}" ;;
             esac
         done
         mapfile -t _imp_v5 < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_v5_suites", [])))')
         for _s in "${_imp_v5[@]}"; do
             [[ -n "$_s" && -f "${ROOT}/tests/${_s}.mojo" ]] || continue
-            _build_one "${ROOT}/tests/${_s}.mojo" "${ROOT}/build/v5/${_s}" "-O3"
+            _enqueue_target "${ROOT}/tests/${_s}.mojo" "${ROOT}/build/v5/${_s}" "-O3" "${_s}"
         done
         mapfile -t _imp_studio < <(python3 -c 'import json; d=json.load(open("build/ci-logs/ci_plan.json")); print("\n".join(d.get("impacted_studio_suites", [])))')
         for _st in "${_imp_studio[@]}"; do
             [[ -n "$_st" && -f "${ROOT}/tests/${_st}.mojo" ]] || continue
-            _build_one "${ROOT}/tests/${_st}.mojo" "${ROOT}/build/studio-tests/${_st}" "-O1"
+            _enqueue_target "${ROOT}/tests/${_st}.mojo" "${ROOT}/build/studio-tests/${_st}" "-O1" "${_st}"
         done
+        _pr_build_jobs="${jobs}"
+        [[ "$_pr_build_jobs" =~ ^[1-9][0-9]*$ ]] || _pr_build_jobs=1
+        _pr_pids=()
+        _pr_labels=()
+        _pr_active=0
+        for _spec in "${_pr_targets[@]}"; do
+            IFS='|' read -r _src _out _opt _lbl <<<"$_spec"
+            (
+                compile_mojo "$_src" "$_out" "$_opt"
+            ) > "$LOG_DIR/build_pr_${_lbl}.log" 2>&1 &
+            _pr_pids+=("$!")
+            _pr_labels+=("$_lbl")
+            _pr_active=$(( _pr_active + 1 ))
+            if (( _pr_active >= _pr_build_jobs )); then
+                wait -n || true
+                _pr_active=$(( _pr_active - 1 ))
+            fi
+        done
+        _pr_rc=0
+        for _i in "${!_pr_pids[@]}"; do
+            if ! wait "${_pr_pids[$_i]}"; then
+                echo "[CI] FAIL build ${_pr_labels[$_i]}:" >&2
+                tail -n 30 "$LOG_DIR/build_pr_${_pr_labels[$_i]}.log" >&2 || true
+                _pr_rc=1
+            fi
+        done
+        exit "$_pr_rc"
     ) > "$LOG_DIR/build_pr_fast.log" 2>&1 || { build_fail=1; stamp "FAIL build pr-fast (see build/ci-logs/build_pr_fast.log)"; }
 elif [[ "$studio" -ne 2 ]]; then
     stamp "Building test binaries (--Werror, ${jobs} parallel v5 jobs)"

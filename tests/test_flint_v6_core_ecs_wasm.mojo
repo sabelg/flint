@@ -81,12 +81,28 @@ from flint.app.game_runtime import (
     HudAccessibilityResource,
     add_game_plugins,
     attach_renderer_profile_timeline,
+    drain_mobile_text_commits,
     emit_mod_ui_overlay_primitives,
-    load_cvars_cfg,
+    flush_cvars_archive,
     sync_ui_context_insets,
 )
 from flint.audio.server import AudioServer
+from flint.core.build_info import (
+    build_commit,
+    build_stamp,
+    pack_elf_note_flint_stamp,
+    parse_elf_note_flint_stamp,
+    parse_macho_flint_stamp,
+    parse_pe_flint_stamp,
+)
 from flint.platform.android_window import AndroidWindow
+from flint.platform.input import InputState
+from flint.platform.ios_window import (
+    AV_AUDIO_INTERRUPTION_BEGAN,
+    AV_AUDIO_INTERRUPTION_ENDED,
+    IosWindow,
+    ios_bridge_reset,
+)
 from flint.platform.traits import SafeAreaInsets, VirtualKeyboardConfig
 from flint.ui.context import RectF
 from flint.ui.hud import COLORBLIND_TRITAN
@@ -288,7 +304,7 @@ from flint.ecs import (
 from flint.core.math import Quat, Vec3
 from flint.render.plugin import RenderPluginStateResource
 from flint.assets.json import JsonDocument
-from flint.platform.os import make_dirs, read_bytes, remove_file, write_file_durable
+from flint.platform.os import file_size, make_dirs, read_bytes, remove_file, write_file_durable
 from flint.scene.scene import ComponentRegistry, Scene, SerializableComponent
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -3795,8 +3811,8 @@ def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     gapp.step_one_frame(Float32(1.0 / 60.0))
     assert_equal(gapp.resources.get_ptr[GameUiContextResource]().value()[unsafe_offset=0].ui.catalog.locale, "es")
 
-    # Also verify standalone load_cvars_cfg helper handles nonexistent paths cleanly
-    assert_equal(load_cvars_cfg(cv, "/tmp/nonexistent_v13c_cvars_99999.cfg"), 0)
+    # Also verify CVarRegistry.load_archive handles nonexistent paths cleanly (no duplicate load_cvars_cfg)
+    assert_equal(cv.load_archive("/tmp/nonexistent_v13c_cvars_99999.cfg"), 0)
 
     # 5. (#032) Bidirectional UiContext <-> WindowStateResource / AndroidWindow virtual keyboard sync
     var aw = AndroidWindow()
@@ -3834,7 +3850,255 @@ def test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
     assert_true(abs(ui2.virtual_keyboard.inset_height_px) < Float32(1e-3))
 
     gapp.shutdown()
+    _ = remove_file(cfg_path)
     print("  [PASS] (14) v13-C: Per-tag Tier-1 FlintHeap across all 3 tiers, World.entity_topology_epoch + ModSandboxVm recycled slot sync, flint.app.HotReloadTrustPolicy.workspace_default, cvars.cfg before FLINT_CVARS + HUD a11y/locale -> UiContext & bidirectional mobile VKB")
+
+
+def _put_u16_le(mut buf: List[UInt8], off: Int, val: UInt16):
+    buf[off] = UInt8(val & 0xFF)
+    buf[off + 1] = UInt8((val >> 8) & 0xFF)
+
+
+def _put_u32_le(mut buf: List[UInt8], off: Int, val: UInt32):
+    buf[off] = UInt8(val & 0xFF)
+    buf[off + 1] = UInt8((val >> 8) & 0xFF)
+    buf[off + 2] = UInt8((val >> 16) & 0xFF)
+    buf[off + 3] = UInt8((val >> 24) & 0xFF)
+
+
+def _put_u64_le(mut buf: List[UInt8], off: Int, val: UInt64):
+    _put_u32_le(buf, off, UInt32(val & 0xFFFFFFFF))
+    _put_u32_le(buf, off + 4, UInt32((val >> 32) & 0xFFFFFFFF))
+
+
+def _put_ascii(mut buf: List[UInt8], off: Int, text: String):
+    var b = text.as_bytes()
+    for i in range(len(b)):
+        buf[off + i] = b[i]
+
+
+def test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#027) Post-link binary stamp parsers: ELF .note.flint.stamp, Mach-O __DATA,__flint_stamp & LC_NOTE, PE .flntstmp
+    var elf_note = pack_elf_note_flint_stamp("795e459 mojo 1.2.0")
+    assert_equal(parse_elf_note_flint_stamp(elf_note), "795e459 mojo 1.2.0")
+
+    # Minimal 64-bit Mach-O buffer with LC_SEGMENT_64(__DATA) -> __flint_stamp
+    var macho = List[UInt8](length=256, fill=UInt8(0))
+    _put_u32_le(macho, 0, UInt32(0xFEEDFACF))  # MH_MAGIC_64
+    _put_u32_le(macho, 16, UInt32(1))          # ncmds
+    _put_u32_le(macho, 20, UInt32(152))        # sizeofcmds = 72 + 80
+    _put_u32_le(macho, 32, UInt32(0x19))       # LC_SEGMENT_64
+    _put_u32_le(macho, 36, UInt32(152))        # cmdsize
+    _put_ascii(macho, 40, "__DATA")
+    _put_u32_le(macho, 32 + 64, UInt32(1))     # nsects
+    _put_ascii(macho, 32 + 72, "__flint_stamp")
+    _put_u64_le(macho, 32 + 72 + 40, UInt64(19))   # sec size
+    _put_u32_le(macho, 32 + 72 + 48, UInt32(200))  # sec file offset
+    _put_ascii(macho, 200, "mac1234 mojo 1.2.0")
+    assert_equal(parse_macho_flint_stamp(macho), "mac1234 mojo 1.2.0")
+
+    # Minimal 64-bit Mach-O buffer with LC_NOTE("FLINT")
+    var macho_note = List[UInt8](length=128, fill=UInt8(0))
+    _put_u32_le(macho_note, 0, UInt32(0xFEEDFACF))
+    _put_u32_le(macho_note, 16, UInt32(1))
+    _put_u32_le(macho_note, 20, UInt32(40))
+    _put_u32_le(macho_note, 32, UInt32(0x31))      # LC_NOTE
+    _put_u32_le(macho_note, 36, UInt32(40))
+    _put_ascii(macho_note, 40, "FLINT")
+    _put_u64_le(macho_note, 32 + 24, UInt64(80))   # offset
+    _put_u64_le(macho_note, 32 + 32, UInt64(20))   # size
+    _put_ascii(macho_note, 80, "note777 mojo 1.2.0")
+    assert_equal(parse_macho_flint_stamp(macho_note), "note777 mojo 1.2.0")
+
+    # Minimal PE/COFF buffer with `.flntstmp` section via COFF `/4` long-name string table
+    var pe = List[UInt8](length=256, fill=UInt8(0))
+    pe[0] = UInt8(77)  # 'M'
+    pe[1] = UInt8(90)  # 'Z'
+    _put_u32_le(pe, 60, UInt32(64))            # e_lfanew = 64
+    pe[64] = UInt8(80)  # 'P'
+    pe[65] = UInt8(69)  # 'E'
+    _put_u16_le(pe, 64 + 6, UInt16(1))         # NumberOfSections
+    _put_u32_le(pe, 64 + 12, UInt32(200))      # PointerToSymbolTable (0 symbols -> string table at 200)
+    _put_u32_le(pe, 64 + 16, UInt32(0))        # NumberOfSymbols
+    _put_u16_le(pe, 64 + 20, UInt16(0))        # SizeOfOptionalHeader
+    # Section header at 64 + 24 = 88
+    _put_ascii(pe, 88, "/4")
+    _put_u32_le(pe, 88 + 16, UInt32(20))       # SizeOfRawData
+    _put_u32_le(pe, 88 + 20, UInt32(160))      # PointerToRawData
+    _put_ascii(pe, 160, "win9999 mojo 1.2.0")
+    _put_u32_le(pe, 200, UInt32(20))           # COFF string table size
+    _put_ascii(pe, 204, ".flntstmp")
+    assert_equal(parse_pe_flint_stamp(pe), "win9999 mojo 1.2.0")
+
+    # Runtime build_stamp() and build_commit() work cleanly with zero build_stamp.mojo
+    assert_true(build_stamp().byte_length() > 0)
+    assert_true(build_commit().byte_length() > 0)
+
+    # 2. (#019) Hoisted dense inner loops in World.for_each1 / for_each2 / for_each3 (+ sparse fallback)
+    var w = World()
+    _ = w.register_component[CompA]()
+    _ = w.register_component[CompB]()
+    _ = w.register_component[CompC]()
+    _ = w.register_component[R2SparseTag]()
+    for i in range(16):
+        var e = w.spawn_empty()
+        _ = w.insert[CompA](e, CompA(Float32(i)))
+        _ = w.insert[CompB](e, CompB(Float32(1.0)))
+        _ = w.insert[CompC](e, CompC(Float32(10.0)))
+        if (i & 1) == 0:
+            _ = w.insert[R2SparseTag](e, R2SparseTag(Int32(i + 1)))
+
+    var sum1 = Float32(0.0)
+    def _fe1(_e: Entity, p: Pointer[CompA, MutAnyOrigin]) capturing:
+        sum1 += p[unsafe_offset=0].v
+    assert_equal(w.for_each1[CompA, _fe1](read_only=True), 16)
+    assert_true(abs(sum1 - Float32(120.0)) < Float32(1e-3))
+
+    def _fe2(_e: Entity, p: Pointer[CompA, MutAnyOrigin], v: Pointer[CompB, MutAnyOrigin]) capturing:
+        p[unsafe_offset=0].v += v[unsafe_offset=0].v
+    assert_equal(w.for_each2[CompA, CompB, _fe2](), 16)
+
+    var sum3 = Float32(0.0)
+    def _fe3(
+        _e: Entity,
+        p: Pointer[CompA, MutAnyOrigin],
+        v: Pointer[CompB, MutAnyOrigin],
+        m: Pointer[CompC, MutAnyOrigin],
+    ) capturing:
+        sum3 += p[unsafe_offset=0].v + v[unsafe_offset=0].v + m[unsafe_offset=0].v
+    assert_equal(w.for_each3[CompA, CompB, CompC, _fe3](read_only=True), 16)
+    # sum(i+1 for i in 0..15) = 136, plus 16*(1 + 10) = 176 -> 312
+    assert_true(abs(sum3 - Float32(312.0)) < Float32(1e-3))
+
+    # Sparse fallback path in for_each2 still works cleanly
+    var sparse_sum = 0
+    def _fe_sparse(_e: Entity, p: Pointer[CompA, MutAnyOrigin], st: Pointer[R2SparseTag, MutAnyOrigin]) capturing:
+        _ = p[unsafe_offset=0].v
+        sparse_sum += Int(st[unsafe_offset=0].flag)
+    assert_equal(w.for_each2[CompA, R2SparseTag, _fe_sparse](read_only=True), 8)
+    assert_equal(sparse_sum, 1 + 3 + 5 + 7 + 9 + 11 + 13 + 15)
+
+    # 3. (#020) Lock-free atomic Tier-1 tag & live_bytes accounting in FlintHeap
+    var heap = FlintHeap(default_tag=MEM_ASSETS)
+    var ptrs = List[Int](capacity=32)
+    for _ in range(32):
+        var a = heap.alloc_tagged(128, MEM_MESH)
+        assert_true(a.ok() and a.tier == FLINT_HEAP_TIER_SLAB)
+        ptrs.append(a.ptr)
+    assert_equal(heap.tier1_live_count(MEM_MESH), 32)
+    assert_equal(heap.tier1_allocs(MEM_MESH), 32)
+    assert_equal(heap.slab_allocs(), 32)
+    assert_true(heap.tier1_live_bytes(MEM_MESH) >= 32 * 128)
+    assert_equal(heap.live_bytes(), heap.tier1_live_bytes(MEM_MESH))
+    assert_equal(heap.peak_bytes(), heap.tier1_peak_bytes(MEM_MESH))
+    for i in range(len(ptrs)):
+        assert_true(heap.free(ptrs[i]))
+    assert_equal(heap.tier1_live_count(MEM_MESH), 0)
+    assert_equal(heap.tier1_live_bytes(MEM_MESH), 0)
+    assert_equal(heap.live_bytes(), 0)
+
+    # 4. (#025) Strict HotReloadTrustPolicy.workspace_default(".") refusal + release_default
+    var dot_strict = HotReloadTrustPolicy.workspace_default(".")
+    assert_true(dot_strict.is_enforced())
+    assert_true(dot_strict.requires_sig_check())
+    assert_equal(len(dot_strict.trusted_roots), 0)
+    assert_false(dot_strict.verify_source_path("tools/flint.sh")[0])
+
+    var dot_dev = HotReloadTrustPolicy.workspace_default(".", require_sig=False, dev_mode=True)
+    assert_equal(len(dot_dev.trusted_roots), 1)
+    assert_false(dot_dev.requires_sig_check())
+
+    var rel_pol = HotReloadTrustPolicy.release_default("/tmp")
+    assert_true(rel_pol.requires_sig_check())
+    assert_equal(len(rel_pol.trusted_roots), 1)
+
+    # 5. (#026) DevConsole `save_cvars` command + GamePresentPlugin archive write-back on change & shutdown
+    var cfg_dir = "/tmp/flint_v14b_cvar_wb_" + String(pid)
+    assert_true(make_dirs(cfg_dir))
+    var con_cfg = cfg_dir + "/console_cvars.cfg"
+    var cv_con = CVarRegistry()
+    var h_arch = cv_con.register_int("user.v14b_vol", 42, 0, 100, CVAR_FLAG_ARCHIVE, "archived volume")
+    _ = cv_con.set_int(h_arch, 77)
+    var con = DevConsole()
+    con.line = "save_cv"
+    con.complete(cv_con)
+    assert_equal(con.line, "save_cvars ")
+    con.line = "save_cvars " + con_cfg
+    con.submit(cv_con)
+    assert_true(file_size(con_cfg) > 0)
+    var cv_reload = CVarRegistry()
+    var h_arch2 = cv_reload.register_int("user.v14b_vol", 42, 0, 100, CVAR_FLAG_ARCHIVE, "archived volume")
+    assert_true(cv_reload.load_archive(con_cfg) >= 1)
+    assert_equal(cv_reload.get_int(h_arch2), 77)
+    _ = remove_file(con_cfg)
+
+    var rt_cfg = cfg_dir + "/cvars.cfg"
+    _ = remove_file(rt_cfg)
+    var gapp = EngineApp(AppConfig(title="v14b-wb", headless=True, worker_threads=0))
+    add_game_plugins(
+        gapp,
+        GameRuntimeConfig(title="v14b-wb", width=320, height=240, headless=True, project_root=cfg_dir),
+    )
+    gapp.startup()
+    ref gcv = gapp.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    _ = gcv.set_string(gcv.find_handle("ui.language"), "de")
+    gapp.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].cvars_archive_saves >= 1)
+    assert_true(file_size(rt_cfg) > 0)
+    assert_true(flush_cvars_archive(gapp.resources, force=True))
+    # Mutate again right before shutdown -> STAGE_SHUTDOWN flushes via save_archive!
+    _ = gcv.set_string(gcv.find_handle("ui.language"), "ko")
+    var saves_before_sd = gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].cvars_archive_saves
+    gapp.shutdown()
+    assert_true(gapp.resources.get_ptr[GamePresentStateResource]().value()[unsafe_offset=0].cvars_archive_saves > saves_before_sd)
+    var cv_check = CVarRegistry()
+    var gs_check = GameSettings()
+    gs_check.register_and_sync_cvars(cv_check)
+    assert_true(cv_check.load_archive(rt_cfg) >= 1)
+    assert_equal(cv_check.get_string(cv_check.find_handle("ui.language")), "ko")
+    _ = remove_file(rt_cfg)
+
+    # 6. (#032) iOS keyboard frame notification (no 0.34 stub), audio interruption & mobile text commit drain
+    ios_bridge_reset()
+    var iw = IosWindow()
+    _ = iw.initialize(1179, 2556)
+    iw.set_virtual_keyboard(True)
+    # Zero hardcoded 0.34 * height fabrication before UIKeyboardWillChangeFrameNotification arrives!
+    assert_true(abs(iw.vkb.inset_height_px) < Float32(1e-3))
+    # Deliver real UIKeyboardWillChangeFrameNotification frame (y=560pt, h=292pt on 852pt @3x screen -> 876px)
+    iw.on_keyboard_frame_change(Float32(560.0), Float32(292.0), Float32(852.0))
+    assert_true(iw.vkb.visible)
+    assert_true(iw.keyboard_inset_from_notification)
+    assert_true(abs(iw.vkb.inset_height_px - Float32(876.0)) < Float32(1.0))
+    # Deliver AVAudioSessionInterruptionNotification begin -> pause + audio_interrupted, then end -> resume
+    iw.on_audio_session_interruption(AV_AUDIO_INTERRUPTION_BEGAN)
+    assert_true(iw.audio_interrupted)
+    assert_true(iw.paused)
+    iw.on_audio_session_interruption(AV_AUDIO_INTERRUPTION_ENDED)
+    assert_false(iw.audio_interrupted)
+    assert_false(iw.paused)
+    assert_equal(iw.audio_interruption_count, 2)
+
+    # Mobile text commit draining from both IosWindow and AndroidWindow into InputState
+    iw.inject_text_commit("hi")
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.inject_text_commit("!")
+    aw.inject_delete_backward(2)
+    var st_mob = GamePresentStateResource()
+    st_mob.attach_ios_window(iw^)
+    st_mob.attach_android_window(aw^)
+    var inp = InputState()
+    var drained = drain_mobile_text_commits(st_mob, inp)
+    assert_equal(drained, 5)  # 2 ("hi") + 1 ("!") + 2 (delete_backward)
+    assert_equal(inp.text_input_utf8, "hi!")
+    assert_equal(inp.ime_commit, "hi!")
+    assert_equal(inp.ime_delete_before, 2)
+    assert_true(inp.key_down(259))
+
+    print("  [PASS] (15) v14-B: Post-link ELF/Mach-O/PE stamps, hoisted ECS for_each1/2/3, lock-free Tier-1 FlintHeap, strict HotReloadTrustPolicy + despawn drain, CVar archive write-back (DevConsole + GamePresentPlugin), and iOS/Android mobile loop closure")
 
 
 def main() raises:
@@ -3853,4 +4117,5 @@ def main() raises:
     test_pillar12_v11c_ecs_heap_schema_crash_modhost()
     test_pillar13_v12c_ecs_foreach_flintheap_schema_hotreload_runtime()
     test_pillar14_v13c_tier1_tags_entity_epoch_trust_policy_cvars_cfg_vkb_a11y()
+    test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

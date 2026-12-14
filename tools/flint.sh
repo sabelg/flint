@@ -300,6 +300,24 @@ is_binary_fresh() {
     return 0
 }
 
+_compute_flint_build_stamp() {
+    # Computes canonical "<commit>[+dirty] mojo <version>" purely from git + mojo
+    # without needing `src/flint/core/build_stamp.mojo` to exist at compile time.
+    local commit="dev"
+    if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
+        commit="$(git -C "$ROOT" rev-parse --short HEAD)"
+        if [[ "${FLINT_STAMP_DIRTY:-0}" == "1" && -n "$(git -C "$ROOT" status --porcelain 2>/dev/null || true)" ]]; then
+            commit="${commit}+dirty"
+        fi
+    fi
+    local mojo_ver="${MOJO_VER_CACHED:-}"
+    if [[ -z "$mojo_ver" && -n "${MOJO_BIN:-}" ]]; then
+        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    fi
+    [[ -z "$mojo_ver" ]] && mojo_ver="1.2.0"
+    printf '%s mojo %s' "$commit" "$mojo_ver"
+}
+
 _build_flint_elf_note_obj() {
     # Generates a tiny allocatable ELF SHT_NOTE object containing `.note.flint.stamp`
     # (owner="FLINT", type=0x464C4E54) so the linker emits a PT_NOTE segment readable
@@ -308,16 +326,8 @@ _build_flint_elf_note_obj() {
     [[ "$(uname -s 2>/dev/null || echo Linux)" == "Linux" ]] || return 1
     [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
     command -v as >/dev/null 2>&1 || return 1
-    local commit="dev"
-    if git -C "$ROOT" rev-parse --short HEAD >/dev/null 2>&1; then
-        commit="$(git -C "$ROOT" rev-parse --short HEAD)"
-    fi
-    local mojo_ver="${MOJO_VER_CACHED:-}"
-    if [[ -z "$mojo_ver" && -n "${MOJO_BIN:-}" ]]; then
-        mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
-    fi
-    [[ -z "$mojo_ver" ]] && mojo_ver="1.2.0"
-    local stamp="${commit} mojo ${mojo_ver}"
+    local stamp
+    stamp="$(_compute_flint_build_stamp)"
     local desc_len=$(( ${#stamp} + 1 ))
     local asm_file="${out_obj}.s"
     cat > "$asm_file" <<EOF
@@ -330,6 +340,26 @@ _build_flint_elf_note_obj() {
 .p2align 2
 .asciz "${stamp}"
 .p2align 2
+EOF
+    if as -o "$out_obj" "$asm_file" >/dev/null 2>&1; then
+        rm -f "$asm_file"
+        return 0
+    fi
+    rm -f "$asm_file" "$out_obj"
+    return 1
+}
+
+_build_flint_pe_stamp_obj() {
+    # Generates a COFF `.flntstmp` section object on Windows/MinGW for `read_pe_flint_stamp()`.
+    local out_obj="$1"
+    [[ "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]] || return 1
+    command -v as >/dev/null 2>&1 || return 1
+    local stamp
+    stamp="$(_compute_flint_build_stamp)"
+    local asm_file="${out_obj}.s"
+    cat > "$asm_file" <<EOF
+.section .flntstmp,"dr"
+.asciz "${stamp}"
 EOF
     if as -o "$out_obj" "$asm_file" >/dev/null 2>&1; then
         rm -f "$asm_file"
@@ -441,9 +471,21 @@ compile_mojo() {
     if [[ "${FLINT_GC_SECTIONS:-1}" == "1" ]]; then
         linker_args+=("-Xlinker" "$(_flint_gc_linker_flag)")
     fi
+    local host_uname
+    host_uname="$(uname -s 2>/dev/null || echo Linux)"
     local note_obj="${stage_dir}/flint_stamp_note.o"
-    if _build_flint_elf_note_obj "$note_obj"; then
-        linker_args+=("-Xlinker" "$note_obj")
+    if [[ "$host_uname" == "Linux" ]]; then
+        if _build_flint_elf_note_obj "$note_obj"; then
+            linker_args+=("-Xlinker" "$note_obj")
+        fi
+    elif [[ "$host_uname" == "Darwin" && "${FLINT_EMBED_ELF_NOTE:-1}" != "0" ]]; then
+        local macho_stamp_file="${stage_dir}/flint_stamp.bin"
+        printf '%s\0' "$(_compute_flint_build_stamp)" > "$macho_stamp_file"
+        linker_args+=("-Xlinker" "-sectcreate" "-Xlinker" "__DATA" "-Xlinker" "__flint_stamp" "-Xlinker" "$macho_stamp_file")
+    elif [[ "$host_uname" == MINGW* || "$host_uname" == MSYS* || "$host_uname" == CYGWIN* ]]; then
+        if _build_flint_pe_stamp_obj "$note_obj"; then
+            linker_args+=("-Xlinker" "$note_obj")
+        fi
     fi
     local lso
     for lso in "${link_sos[@]}"; do
@@ -513,9 +555,75 @@ compile_mojo() {
 # Layered `.mojoc`/`.mojopkg` precompilation cache (`bash tools/flint.sh pkg-cache`).
 # Precompiles core Flint subsystem layers into `build/pkgs/flint/<layer>.mojoc` (with `.mojopkg`
 # symlinks and `build/pkgs/flint/__init__.mojo`) so `-I build/pkgs` preserves `flint.<layer>` imports.
+_flint_pkg_cache_layer_fresh() {
+    # SHA-256 freshness check using `flint_import_graph.compute_layer_closure` (never `find -newer` mtimes,
+    # so `actions/cache` restores never falsely invalidate cached `.mojoc` layers).
+    local pkg_root="$1"
+    local layer="$2"
+    local mojo_ver="$3"
+    local art_path="$4"
+    [[ -s "$art_path" && -s "${pkg_root}/manifest.json" ]] || return 1
+    command -v python3 >/dev/null 2>&1 || return 1
+    python3 - "$ROOT" "$pkg_root" "$layer" "$mojo_ver" "$art_path" <<'PY'
+import hashlib, json, pathlib, sys
+root = pathlib.Path(sys.argv[1])
+pkg_root = pathlib.Path(sys.argv[2])
+layer = sys.argv[3]
+mojo_ver = sys.argv[4]
+art_path = pathlib.Path(sys.argv[5])
+sys.path.insert(0, str(root / "tools"))
+import flint_import_graph
+
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def sha256_layer_closure(root_dir: pathlib.Path, layer_name: str) -> str:
+    subpkgs = flint_import_graph.compute_layer_closure(root_dir, layer_name)
+    h = hashlib.sha256()
+    flint_root = root_dir / "src" / "flint"
+    for sp in sorted(subpkgs):
+        sp_dir = flint_root / sp
+        if not sp_dir.is_dir():
+            continue
+        files = sorted(
+            p for p in sp_dir.rglob("*.mojo")
+            if "wasm" not in p.name and p.name != "build_stamp.mojo"
+        )
+        for p in files:
+            rel = p.relative_to(flint_root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest()
+
+try:
+    manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(1)
+if manifest.get("mojo_version") != mojo_ver:
+    sys.exit(1)
+rec = (manifest.get("layers") or {}).get(f"flint/{layer}")
+if not isinstance(rec, dict):
+    sys.exit(1)
+exp_art = str(rec.get("sha256", "")).strip().lower()
+exp_src = str(rec.get("source_sha256", "")).strip().lower()
+if len(exp_art) != 64 or len(exp_src) != 64:
+    sys.exit(1)
+if sha256_file(art_path) != exp_art:
+    sys.exit(1)
+if sha256_layer_closure(root, layer) != exp_src:
+    sys.exit(1)
+sys.exit(0)
+PY
+}
+
 cmd_pkg_cache() {
     resolve_mojo
-    write_build_stamp "$MOJO_BIN"
     local pkg_root="${ROOT}/build/pkgs"
     local ns_root="${pkg_root}/flint"
     local stage_root="${pkg_root}/.stage"
@@ -532,7 +640,7 @@ cmd_pkg_cache() {
             -h|--help)
                 echo "Usage: bash tools/flint.sh pkg-cache [core|assets|physics|audio|render|studio ...] [--clean] [--verify] [--strict]"
                 echo "  Precompiles layered Flint subsystem packages into build/pkgs/flint/*.mojoc (+ *.mojopkg symlinks)."
-                echo "  --verify: Fail closed (exit 1) if any requested layer cache is missing, empty, or stale vs src/flint/<layer>."
+                echo "  --verify: Fail closed (exit 1) if any requested layer cache is missing, empty, or fails closure SHA-256 check."
                 echo "  --strict: Fail closed (exit 1) if any layer falls back to source mode during precompilation."
                 return 0
                 ;;
@@ -598,27 +706,20 @@ cmd_pkg_cache() {
                 failed=$((failed + 1))
                 continue
             fi
-            local newer_src
-            newer_src="$(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -newer "$found_pkg" -print -quit 2>/dev/null || true)"
-            if [[ -n "$newer_src" ]]; then
-                echo "[Flint PkgCache] [STALE] flint/${layer} (${newer_src#${ROOT}/} is newer than ${found_pkg#${ROOT}/})" >&2
-                failed=$((failed + 1))
-                continue
-            fi
             verified=$((verified + 1))
             echo "[Flint PkgCache] [OK]    flint/${layer} -> ${found_pkg#${ROOT}/} ($(stat -c%s "$found_pkg" 2>/dev/null || stat -f%z "$found_pkg" 2>/dev/null || echo 0) bytes)"
             continue
         fi
 
-        # Check recursive freshness of all non-wasm .mojo files in this layer (excluding build_stamp.mojo).
+        # Content-addressed SHA-256 freshness over `compute_layer_closure` (mtime-independent for actions/cache).
         local fresh=0
         if [[ -s "$out_pkg" && "${FLINT_FORCE_BUILD:-0}" != "1" ]]; then
-            local newer
-            newer="$(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -newer "$out_pkg" -print -quit 2>/dev/null || true)"
-            [[ -z "$newer" ]] && fresh=1
+            if _flint_pkg_cache_layer_fresh "$pkg_root" "$layer" "$mojo_ver" "$out_pkg"; then
+                fresh=1
+            fi
         fi
         if [[ "$fresh" -eq 1 ]]; then
-            echo "[Flint PkgCache] Up-to-date: ${out_pkg#${ROOT}/}"
+            echo "[Flint PkgCache] Up-to-date (SHA-256 closure): ${out_pkg#${ROOT}/}"
             skipped=$((skipped + 1))
             continue
         fi
@@ -632,7 +733,7 @@ cmd_pkg_cache() {
             rel_f="${f#${src_dir}/}"
             mkdir -p "${lstage}/$(dirname "$rel_f")"
             ln -sf "$f" "${lstage}/${rel_f}"
-        done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' -print0)
+        done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -print0)
         if [[ ! -e "${lstage}/__init__.mojo" ]]; then
             printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
         fi
@@ -663,13 +764,15 @@ cmd_pkg_cache() {
             return 1
         fi
         if command -v python3 >/dev/null 2>&1; then
-            if ! python3 - "$pkg_root" "${ROOT}/src/flint" "$mojo_ver" "$strict_mode" "${layers[@]}" <<'PY'
+            if ! python3 - "$ROOT" "$pkg_root" "$mojo_ver" "$strict_mode" "${layers[@]}" <<'PY'
 import hashlib, json, pathlib, sys
-pkg_root = pathlib.Path(sys.argv[1])
-src_root = pathlib.Path(sys.argv[2])
+root = pathlib.Path(sys.argv[1])
+pkg_root = pathlib.Path(sys.argv[2])
 mojo_ver = sys.argv[3]
 strict = sys.argv[4] == "1"
 layers = sys.argv[5:]
+sys.path.insert(0, str(root / "tools"))
+import flint_import_graph
 
 def sha256_file(p: pathlib.Path) -> str:
     h = hashlib.sha256()
@@ -678,18 +781,24 @@ def sha256_file(p: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def sha256_layer_sources(layer_dir: pathlib.Path) -> str:
+def sha256_layer_closure(root_dir: pathlib.Path, layer_name: str) -> str:
+    subpkgs = flint_import_graph.compute_layer_closure(root_dir, layer_name)
     h = hashlib.sha256()
-    files = sorted(
-        p for p in layer_dir.rglob("*.mojo")
-        if "wasm" not in p.name and p.name != "build_stamp.mojo"
-    )
-    for p in files:
-        rel = p.relative_to(layer_dir).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
+    flint_root = root_dir / "src" / "flint"
+    for sp in sorted(subpkgs):
+        sp_dir = flint_root / sp
+        if not sp_dir.is_dir():
+            continue
+        files = sorted(
+            p for p in sp_dir.rglob("*.mojo")
+            if "wasm" not in p.name and p.name != "build_stamp.mojo"
+        )
+        for p in files:
+            rel = p.relative_to(flint_root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
     return h.hexdigest()
 
 manifest_path = pkg_root / "manifest.json"
@@ -729,7 +838,7 @@ for layer in layers:
         sys.exit(1)
     expected_src_sha = str(rec.get("source_sha256", "")).strip().lower()
     if expected_src_sha:
-        actual_src_sha = sha256_layer_sources(src_root / layer)
+        actual_src_sha = sha256_layer_closure(root, layer)
         if actual_src_sha != expected_src_sha:
             sys.stderr.write(
                 f"[Flint PkgCache] ERROR: source tree SHA-256 mismatch for {key} ({actual_src_sha[:12]} != {expected_src_sha[:12]}).\n"
@@ -744,18 +853,20 @@ PY
                 return 1
             fi
         fi
-        echo "[Flint PkgCache] Verified ${verified}/${#layers[@]} precompiled layers cleanly (SHA-256 verified)."
+        echo "[Flint PkgCache] Verified ${verified}/${#layers[@]} precompiled layers cleanly (SHA-256 closure verified)."
         return 0
     fi
 
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$pkg_root" "${ROOT}/src/flint" "$mojo_ver" "${layers[@]}" <<'PY'
+        python3 - "$ROOT" "$pkg_root" "$mojo_ver" "${layers[@]}" <<'PY'
 import hashlib, json, pathlib, sys
-pkg_root = pathlib.Path(sys.argv[1])
-src_root = pathlib.Path(sys.argv[2])
+root = pathlib.Path(sys.argv[1])
+pkg_root = pathlib.Path(sys.argv[2])
 ns_root = pkg_root / "flint"
 mojo_ver = sys.argv[3]
 layers = sys.argv[4:]
+sys.path.insert(0, str(root / "tools"))
+import flint_import_graph
 
 def sha256_file(p: pathlib.Path) -> str:
     h = hashlib.sha256()
@@ -764,34 +875,50 @@ def sha256_file(p: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def sha256_layer_sources(layer_dir: pathlib.Path) -> str:
+def sha256_layer_closure(root_dir: pathlib.Path, layer_name: str):
+    subpkgs = sorted(flint_import_graph.compute_layer_closure(root_dir, layer_name))
     h = hashlib.sha256()
-    files = sorted(
-        p for p in layer_dir.rglob("*.mojo")
-        if "wasm" not in p.name and p.name != "build_stamp.mojo"
-    )
-    for p in files:
-        rel = p.relative_to(layer_dir).as_posix()
-        h.update(rel.encode("utf-8"))
-        h.update(b"\0")
-        h.update(p.read_bytes())
-        h.update(b"\0")
-    return h.hexdigest()
+    flint_root = root_dir / "src" / "flint"
+    for sp in subpkgs:
+        sp_dir = flint_root / sp
+        if not sp_dir.is_dir():
+            continue
+        files = sorted(
+            p for p in sp_dir.rglob("*.mojo")
+            if "wasm" not in p.name and p.name != "build_stamp.mojo"
+        )
+        for p in files:
+            rel = p.relative_to(flint_root).as_posix()
+            h.update(rel.encode("utf-8"))
+            h.update(b"\0")
+            h.update(p.read_bytes())
+            h.update(b"\0")
+    return h.hexdigest(), subpkgs
 
 entries = {}
+manifest_path = pkg_root / "manifest.json"
+if manifest_path.is_file():
+    try:
+        prev = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if isinstance(prev.get("layers"), dict):
+            entries.update(prev["layers"])
+    except Exception:
+        pass
 for layer in layers:
     for ext in ("mojoc", "mojopkg"):
         p = ns_root / f"{layer}.{ext}"
         if p.is_file():
+            src_sha, subpkgs = sha256_layer_closure(root, layer)
             entries[f"flint/{layer}"] = {
                 "file": f"flint/{p.name}",
                 "bytes": p.stat().st_size,
                 "sha256": sha256_file(p),
-                "source_sha256": sha256_layer_sources(src_root / layer),
+                "source_sha256": src_sha,
+                "closure_subpackages": subpkgs,
             }
             break
-(pkg_root / "manifest.json").write_text(
-    json.dumps({"manifest_version": 2, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
+manifest_path.write_text(
+    json.dumps({"manifest_version": 3, "mojo_version": mojo_ver, "namespace": "flint", "layers": entries}, indent=2) + "\n",
     encoding="utf-8",
 )
 PY
@@ -822,6 +949,16 @@ write_build_stamp() {
     fi
     local mojo_ver
     mojo_ver="$("$mojo_bin" --version 2>/dev/null | awk '{print $2}' || echo "1.2.0")"
+    if [[ "$dirty" == "True" ]]; then
+        export FLINT_BUILD_STAMP="${commit}+dirty mojo ${mojo_ver}"
+    else
+        export FLINT_BUILD_STAMP="${commit} mojo ${mojo_ver}"
+    fi
+    # Post-link binary notes (`.note.flint.stamp` / `__DATA,__flint_stamp` / `.flntstmp`)
+    # carry the build stamp directly; opt-out of legacy generated `build_stamp.mojo` via FLINT_NO_BUILD_STAMP_MOJO=1.
+    if [[ "${FLINT_NO_BUILD_STAMP_MOJO:-0}" == "1" ]]; then
+        return 0
+    fi
     local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
     mkdir -p "${ROOT}/build"
     local tmp_stamp
@@ -3203,7 +3340,7 @@ cmd_new() (
 cmd_gameplay_so() {
     local opt="-O1"
     local out_override=""
-    local link_engine="${FLINT_USE_ENGINE_SO:-auto}"
+    local link_engine="${FLINT_USE_ENGINE_SO:-1}"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --fast|--debug)
@@ -3518,7 +3655,6 @@ cmd_engine_so() {
         out_so="${CALLER_PWD}/${out_so}"
     fi
     resolve_mojo
-    write_build_stamp "$MOJO_BIN"
     mkdir -p "${ROOT}/build" "$(dirname "$out_so")"
     local entry_mojo="${ROOT}/build/.flint_engine_so_entry.mojo"
     cat > "$entry_mojo" <<'EOF'
@@ -3804,7 +3940,7 @@ cmd_sketch() {
     local headless_smoke=0
     local headless_arg=0
     local out_arg=""
-    local link_engine="${FLINT_USE_ENGINE_SO:-auto}"
+    local link_engine="${FLINT_USE_ENGINE_SO:-1}"
 
     if [[ "${1:-}" == "--new" ]]; then
         if [[ $# -ne 2 || -z "$2" ]]; then
@@ -4212,7 +4348,11 @@ cmd_sketch() {
         if [[ "$sketch_use_engine_so" -eq 1 && -f "${ROOT}/build/.flint_engine_shim/flint_engine_shim.mojo" ]]; then
             cp "${ROOT}/build/.flint_engine_shim/flint_engine_shim.mojo" "${wrap_dir}/modules/flint_engine_shim.mojo"
         fi
-        if ! compile_mojo --shared --no-fresh --diag-log "$diag_log" --pre-inc "$wrap_dir/modules" \
+        local sketch_link_args=()
+        if [[ "$sketch_use_engine_so" -eq 1 && -s "$sketch_engine_so" ]]; then
+            sketch_link_args+=(--link-so "$sketch_engine_so")
+        fi
+        if ! compile_mojo --shared --no-fresh --diag-log "$diag_log" --pre-inc "$wrap_dir/modules" "${sketch_link_args[@]}" \
             "$wrap_src" "$next_so" "$opt" "$art_dir"; then
             _flint_sketch_emit_diag "$diag_log" "$wrap_src" "$art_abs" "${wrap_dir}/modules" "$art_dir"
             rm -f "$next_so"

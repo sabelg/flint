@@ -738,19 +738,46 @@ struct HotReloadTrustPolicy(Copyable, Movable):
     @staticmethod
     def workspace_default(
         root: String,
-        require_sig: Bool = False,
+        require_sig: Bool = True,
         ed25519_public_key_hex: String = "",
+        dev_mode: Bool = False,
     ) -> Self:
-        """Creates a fail-closed workspace trust policy allowing plugins strictly inside `root` (#025)."""
+        """Creates a fail-closed workspace trust policy allowing plugins strictly inside `root` (#025).
+
+        In strict/non-dev mode (`dev_mode=False`, default), refuses to implicitly trust `"."`,
+        `"./"`, `".."`, or empty roots, and defaults `require_sig=True` (fail-closed for
+        release/production builds). Pass `dev_mode=True, require_sig=False` explicitly for local
+        unsigned workspace iteration.
+        """
         var pol = Self(
             enabled=True,
             trusted_roots=List[String](),
             require_signature=require_sig,
             ed25519_public_key_hex=ed25519_public_key_hex,
         )
-        if root.byte_length() > 0:
-            pol.add_trusted_root(root)
+        var clean = _strip_trailing_slash(String(root.strip()))
+        var is_ambiguous_rel = (
+            clean.byte_length() == 0
+            or clean == "."
+            or clean == ".."
+            or clean.startswith("../")
+        )
+        if clean.byte_length() > 0 and (dev_mode or not is_ambiguous_rel):
+            pol.add_trusted_root(clean)
         return pol^
+
+    @staticmethod
+    def release_default(
+        root: String,
+        ed25519_public_key_hex: String = "",
+    ) -> Self:
+        """Fail-closed release/production trust policy (`require_signature=True`, never trusts `"."`)."""
+        return Self.workspace_default(
+            root,
+            require_sig=True,
+            ed25519_public_key_hex=ed25519_public_key_hex,
+            dev_mode=False,
+        )
 
     def add_trusted_root(mut self, root_dir: String):
         if root_dir.byte_length() > 0:

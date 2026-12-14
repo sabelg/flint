@@ -1877,6 +1877,33 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let bloomPipeline = null;
   let clusterPipeline = null;
   let particlePipeline = null;
+  async function _createValidatedShaderModule(descriptor, fallbackLabel = "flint-wgsl") {
+    const label = (descriptor && descriptor.label) ? descriptor.label : fallbackLabel;
+    const hasScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+    if (hasScope) device.pushErrorScope("validation");
+    const mod = device.createShaderModule({ ...descriptor, label });
+    const scopeErr = hasScope ? await device.popErrorScope() : null;
+    if (mod && typeof mod.getCompilationInfo === "function") {
+      const info = await mod.getCompilationInfo();
+      const msgs = Array.isArray(info && info.messages) ? info.messages : [];
+      const errors = msgs.filter((m) => m && m.type === "error");
+      if (errors.length > 0) {
+        const formatted = errors
+          .map((m) => `line ${m.lineNum ?? "?"}:${m.linePos ?? "?"}: ${m.message}`)
+          .join("; ");
+        const err = new Error(`[Flint WebGPU] WGSL compilation error in '${label}': ${formatted}`);
+        console.error(err.message);
+        throw err;
+      }
+    }
+    if (scopeErr) {
+      const err = new Error(`[Flint WebGPU] Shader module validation error in '${label}': ${scopeErr.message || scopeErr}`);
+      console.error(err.message);
+      throw err;
+    }
+    return mod;
+  }
+
   let shadowPipeline = null;
   let skyPipeline = null;
   let waterPipeline = null;
@@ -1892,7 +1919,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let skinnedDrawBg = null;
   let clusterBindGroup = null;
   try {
-    const postMod = device.createShaderModule({ code: FLINT_WEBGPU_POST_WGSL });
+    const postMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_POST_WGSL }, "flint-post");
     postPipeline = await device.createRenderPipelineAsync({
       layout: "auto",
       vertex: { module: postMod, entryPoint: "vs_post" },
@@ -1901,7 +1928,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     });
     if (frameBindGroupLayout && typeof device.createPipelineLayout === "function") {
       const frameOnlyLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBindGroupLayout] });
-      const shadowMod = device.createShaderModule({ code: FLINT_WEBGPU_SHADOW_WGSL });
+      const shadowMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_SHADOW_WGSL }, "flint-shadow");
       shadowPipeline = await device.createRenderPipelineAsync({
         layout: frameOnlyLayout,
         vertex: {
@@ -1912,7 +1939,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
         primitive: { topology: "triangle-list", cullMode: "none" },
       });
-      const skyMod = device.createShaderModule({ code: FLINT_WEBGPU_SKY_WGSL });
+      const skyMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_SKY_WGSL }, "flint-sky");
       skyPipeline = await device.createRenderPipelineAsync({
         layout: frameOnlyLayout,
         vertex: { module: skyMod, entryPoint: "vs_sky" },
@@ -1921,7 +1948,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         primitive: { topology: "triangle-list" },
       });
     }
-    const waterMod = device.createShaderModule({ code: FLINT_WEBGPU_WATER_WGSL });
+    const waterMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_WATER_WGSL }, "flint-water");
     waterPipeline = await device.createRenderPipelineAsync({
       layout: waterPipelineLayout,
       vertex: {
@@ -1953,19 +1980,22 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       depthStencil: { format: "depth32float", depthWriteEnabled: false, depthCompare: "less-equal" },
       primitive: { topology: "triangle-list", cullMode: "none" },
     });
+    const bloomMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_BLOOM_WGSL }, "flint-bloom");
     bloomPipeline = await device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_BLOOM_WGSL }), entryPoint: "main" },
+      compute: { module: bloomMod, entryPoint: "main" },
     });
+    const clusterMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_CLUSTER_WGSL }, "flint-cluster");
     clusterPipeline = await device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_CLUSTER_WGSL }), entryPoint: "main" },
+      compute: { module: clusterMod, entryPoint: "main" },
     });
+    const particleMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_PARTICLES_WGSL }, "flint-particles");
     particlePipeline = await device.createComputePipelineAsync({
       layout: "auto",
-      compute: { module: device.createShaderModule({ code: FLINT_WEBGPU_PARTICLES_WGSL }), entryPoint: "main" },
+      compute: { module: particleMod, entryPoint: "main" },
     });
-    const splatMod = device.createShaderModule({ code: FLINT_WEBGPU_3DGS_WGSL });
+    const splatMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_3DGS_WGSL }, "flint-3dgs");
     splatPipeline = await device.createRenderPipelineAsync({
       layout: splatPipelineLayout,
       vertex: { module: splatMod, entryPoint: "vs_splat" },
@@ -1985,7 +2015,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     });
     // Live render pipelines consuming `sketch_webgpu_compute.js` output buffers
     try {
-      const foliageDrawMod = device.createShaderModule({ code: FLINT_WEBGPU_FOLIAGE_DRAW_WGSL });
+      const foliageDrawMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_FOLIAGE_DRAW_WGSL }, "flint-foliage-draw");
       foliageDrawPipeline = await device.createRenderPipelineAsync({
         layout: "auto",
         vertex: {
@@ -2009,7 +2039,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       foliageBladeIbo = device.createBuffer({ size: bladeIdx.byteLength, usage: BUF_INDEX | BUF_COPY_DST });
       device.queue.writeBuffer(foliageBladeIbo, 0, bladeIdx);
 
-      const partDrawMod = device.createShaderModule({ code: FLINT_WEBGPU_PARTICLES_DRAW_WGSL });
+      const partDrawMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_PARTICLES_DRAW_WGSL }, "flint-particles-draw");
       particlesDrawPipeline = await device.createRenderPipelineAsync({
         layout: "auto",
         vertex: { module: partDrawMod, entryPoint: "vs_particles" },
@@ -2028,7 +2058,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         primitive: { topology: "triangle-list", cullMode: "none" },
       });
 
-      const skinDrawMod = device.createShaderModule({ code: FLINT_WEBGPU_SKINNED_DRAW_WGSL });
+      const skinDrawMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_SKINNED_DRAW_WGSL }, "flint-skinned-draw");
       skinnedDrawPipeline = await device.createRenderPipelineAsync({
         layout: "auto",
         vertex: {
@@ -2046,8 +2076,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         depthStencil: { format: "depth32float", depthWriteEnabled: true, depthCompare: "less" },
         primitive: { topology: "triangle-list", cullMode: "back" },
       });
-    } catch (_) {
-      // Optional compute draw pipelines stay disabled on minimal mock devices
+    } catch (drawErr) {
+      if (drawErr && typeof drawErr.message === "string" && (drawErr.message.includes("WGSL compilation error") || drawErr.message.includes("Shader module validation error"))) {
+        throw drawErr;
+      }
+      console.warn("[Flint WebGPU] Optional compute draw pipelines unavailable:", drawErr);
     }
     if (typeof device.createBindGroup === "function" && typeof clusterPipeline.getBindGroupLayout === "function") {
       clusterBindGroup = device.createBindGroup({
@@ -2480,7 +2513,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
   async function registerCustomShader(id, wgslSnippet, name = "custom", initialParams = null) {
     const built = buildWebGPUSurfaceModule(wgslSnippet, { name });
-    const mod = device.createShaderModule({ code: built.code });
+    const mod = await _createValidatedShaderModule({ code: built.code }, `flint-custom-${name}`);
     const baseDesc = {
       layout: surfacePipelineLayout,
       vertex: {
@@ -2541,7 +2574,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   const imageEffectEntries = [];
   async function registerImageEffect(entry) {
     if (!entry || entry.enabled === false || typeof entry.wgsl !== "string" || !entry.wgsl.trim()) return null;
-    const mod = device.createShaderModule({ code: entry.wgsl });
+    const mod = await _createValidatedShaderModule({ code: entry.wgsl }, `flint-fx-${entry.name || imageEffectEntries.length}`);
     const usesAudio = /\bflint_audio\b/.test(entry.wgsl);
     const pipe = await device.createRenderPipelineAsync({
       layout: fxPipelineLayout,

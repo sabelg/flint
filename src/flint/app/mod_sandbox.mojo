@@ -1986,13 +1986,13 @@ struct ModSandboxVm(Copyable, Movable):
         return self._entity_to_handle.get(e.to_bits(), Int32(0))
 
     def _sync_entity_handles(mut self, world: World):
-        """O(1) steady-state persistent entity-handle sync keyed on `world.entity_topology_epoch` (#025).
+        """O(1) steady-state persistent entity-handle sync keyed on `world.entity_topology_epoch`
+        and deterministic `world.despawned_entities()` eviction (#025).
 
-        Only performs a full seed when binding a new `World` or after a `restore_epoch` reset;
-        append-only spawns register only the newly allocated tail; despawns and recycled
-        `World.free_indices` slots (even when `len(world.entities)` stays unchanged) are always
-        detected via `world.entity_topology_epoch` and re-synchronized immediately while preserving
-        persistent handles for surviving entities.
+        Drains `world.despawned_entities()` to evict stale handles immediately, only performs a full
+        seed when binding a new `World` or after a `restore_epoch` reset, registers append-only
+        spawns in O(delta), and re-synchronizes recycled `World.free_indices` slots on topology
+        changes while preserving persistent handles for surviving entities.
         """
         var w_addr = Int(Pointer(to=world))
         var cur_len = len(world.entities)
@@ -2001,6 +2001,13 @@ struct ModSandboxVm(Copyable, Movable):
             w_addr == self._synced_world_addr
             and world.restore_epoch == self._synced_world_restore_epoch
         ):
+            # Deterministically evict any handles reported in World's 2-frame despawn ring (#025).
+            if len(world._desp_cur) > 0 or len(world._desp_prev) > 0:
+                var despawned = world.despawned_entities()
+                for di in range(len(despawned)):
+                    var de = despawned[di]
+                    if self.lookup_entity_handle(de) > Int32(0):
+                        _ = self.unregister_entity_handle(de)
             # O(1) steady-state fast path: zero spawns, despawns, or slot recycles occurred.
             if cur_topo == self._synced_world_topology_epoch and cur_len == self._synced_world_entity_len:
                 return
@@ -2018,7 +2025,7 @@ struct ModSandboxVm(Copyable, Movable):
                 self._synced_world_topology_epoch = cur_topo
                 return
             # Despawn or free_indices slot recycle detected (even if len(world.entities) is unchanged):
-            # prune dead handles in-place (preserving surviving handles) and register recycled/new entities.
+            # prune any remaining dead handles in-place (preserving surviving handles) and register recycled/new entities.
             for slot in range(len(self._entity_handles)):
                 var e = self._entity_handles[slot]
                 if e.valid() and not world.is_alive(e):

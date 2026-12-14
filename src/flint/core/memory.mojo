@@ -2012,27 +2012,47 @@ struct _LargeHeapBlock(Copyable, ImplicitlyCopyable, Movable):
     var tag: Int
 
 
+# 4 KiB OS-mapped lock-free atomic accounting page for FlintHeap (#020):
+#   offset   0: Tier-2/Tier-3 spinlock word (never acquired on Tier-1 fast path!)
+#   offset  64: live_bytes (Atomic[Int64])
+#   offset  72: peak_bytes (Atomic[Int64])
+#   offset  80: slab_allocs (Atomic[Int64])
+#   offset  88: offset_allocs (Atomic[Int64])
+#   offset  96: large_allocs (Atomic[Int64])
+#   offset 128 + tag * 32: per-tag Tier-1 [live, peak, allocs, count] (Atomic[Int64] x 4)
+comptime _FH_ATOMICS_PAGE_BYTES: Int = 4096
+comptime _FH_LOCK_OFF: Int = 0
+comptime _FH_LIVE_BYTES_OFF: Int = 64
+comptime _FH_PEAK_BYTES_OFF: Int = 72
+comptime _FH_SLAB_ALLOCS_OFF: Int = 80
+comptime _FH_OFFSET_ALLOCS_OFF: Int = 88
+comptime _FH_LARGE_ALLOCS_OFF: Int = 96
+comptime _FH_T1_TAG_BASE: Int = 128
+comptime _FH_T1_TAG_STRIDE: Int = 32
+comptime _FH_T1_LIVE_OFF: Int = 0
+comptime _FH_T1_PEAK_OFF: Int = 8
+comptime _FH_T1_ALLOCS_OFF: Int = 16
+comptime _FH_T1_COUNT_OFF: Int = 24
+
+
+@always_inline
+def _fh_atomic_word(base: Int, offset: Int) -> Pointer[Atomic[Int64], MutAnyOrigin]:
+    return Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=base + offset)
+
+
 struct _FlintHeapState(Movable):
-    """Out-of-line lock-protected mutable state for `FlintHeap`.
+    """Out-of-line mutable state for `FlintHeap`.
 
     Stored behind a stable heap pointer rather than inline inside `FlintHeap` so
     concurrent `alloc`/`free` calls across worker threads never alias a `mut self`
-    (`noalias`) parameter in LLVM IR.
+    (`noalias`) parameter in LLVM IR. Tier-1 per-tag and `live_bytes`/`peak_bytes`
+    counters live in lock-free `Atomic[Int64]` slots inside `lock_addr` (#020).
     """
     var medium_arena_bytes: Int
     var medium_base: Int
     var medium_oa: OffsetAllocator
     var lock_addr: Int
     var large_blocks: List[_LargeHeapBlock]
-    var slab_allocs: Int
-    var offset_allocs: Int
-    var large_allocs: Int
-    var live_bytes: Int
-    var peak_bytes: Int
-    var tier1_tag_live: Array[Int, MEM_TAGS]
-    var tier1_tag_peak: Array[Int, MEM_TAGS]
-    var tier1_tag_allocs: Array[Int, MEM_TAGS]
-    var tier1_tag_count: Array[Int, MEM_TAGS]
     var tier2_tag_live: Array[Int, MEM_TAGS]
     var tier2_tag_peak: Array[Int, MEM_TAGS]
     var tier2_tag_allocs: Array[Int, MEM_TAGS]
@@ -2042,17 +2062,8 @@ struct _FlintHeapState(Movable):
         self.medium_arena_bytes = arena_sz
         self.medium_base = 0
         self.medium_oa = OffsetAllocator(UInt32(arena_sz), max_allocations=4096)
-        self.lock_addr = _mmap_anon(64)
+        self.lock_addr = _mmap_anon(_FH_ATOMICS_PAGE_BYTES)
         self.large_blocks = List[_LargeHeapBlock]()
-        self.slab_allocs = 0
-        self.offset_allocs = 0
-        self.large_allocs = 0
-        self.live_bytes = 0
-        self.peak_bytes = 0
-        self.tier1_tag_live = Array[Int, MEM_TAGS](fill=0)
-        self.tier1_tag_peak = Array[Int, MEM_TAGS](fill=0)
-        self.tier1_tag_allocs = Array[Int, MEM_TAGS](fill=0)
-        self.tier1_tag_count = Array[Int, MEM_TAGS](fill=0)
         self.tier2_tag_live = Array[Int, MEM_TAGS](fill=0)
         self.tier2_tag_peak = Array[Int, MEM_TAGS](fill=0)
         self.tier2_tag_allocs = Array[Int, MEM_TAGS](fill=0)
@@ -2060,8 +2071,12 @@ struct _FlintHeapState(Movable):
 
     def __deinit__(deinit self):
         for tag in range(MEM_TAGS):
-            if self.tier1_tag_live[tag] > 0 or self.tier1_tag_count[tag] > 0:
-                mem_add(tag, -self.tier1_tag_live[tag], -self.tier1_tag_count[tag])
+            if self.lock_addr != 0:
+                var t1_off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE
+                var t1_live = Int(_fh_atomic_word(self.lock_addr, t1_off + _FH_T1_LIVE_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+                var t1_cnt = Int(_fh_atomic_word(self.lock_addr, t1_off + _FH_T1_COUNT_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+                if t1_live > 0 or t1_cnt > 0:
+                    mem_add(tag, -max(0, t1_live), -max(0, t1_cnt))
             if self.tier2_tag_live[tag] > 0 or self.tier2_tag_count[tag] > 0:
                 mem_add(tag, -self.tier2_tag_live[tag], -self.tier2_tag_count[tag])
         for i in range(len(self.large_blocks)):
@@ -2073,18 +2088,17 @@ struct _FlintHeapState(Movable):
         if self.medium_base != 0:
             _munmap_anon(self.medium_base, self.medium_arena_bytes)
         if self.lock_addr != 0:
-            _munmap_anon(self.lock_addr, 64)
+            _munmap_anon(self.lock_addr, _FH_ATOMICS_PAGE_BYTES)
 
 
 struct FlintHeap(Movable):
     """Thread-safe, single-charged 3-tier tagged engine heap façade:
-    - `<= 256 KiB`: Pure-Mojo `SlabPageAllocator` (lock-free TLS tcache + small/medium slabs, per-tag billed).
+    - `<= 256 KiB`: Pure-Mojo `SlabPageAllocator` (lock-free TLS tcache + lock-free atomic tag/live accounting).
     - `256 KiB < bytes <= 16 MiB`: `os_virtual_alloc`-backed `OffsetAllocator` with 16-byte inline header.
     - `> 16 MiB`: Single-charged direct `_mmap_anon` / `_munmap_anon` with 16-byte inline header.
 
-    Eliminates per-allocation `Dict` tracking and double `mem_add` accounting; all mutable
-    medium/large-tier state lives in an out-of-line `_FlintHeapState` protected by an atomic
-    spinlock so concurrent threads may allocate/free safely with zero `noalias` hazard.
+    Eliminates per-allocation `Dict` tracking, double `mem_add` accounting, and global spinlock
+    contention on Tier-1 fast paths; Tier-2/3 mutable structures live in out-of-line `_FlintHeapState`.
     """
     var default_tag: Int
     var slab: SlabPageAllocator
@@ -2109,100 +2123,89 @@ struct FlintHeap(Movable):
     @always_inline
     def _lock(self):
         if self._lock_addr != 0:
-            _spin_lock_word(Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._lock_addr))
+            _spin_lock_word(_fh_atomic_word(self._lock_addr, _FH_LOCK_OFF))
 
     @always_inline
     def _unlock(self):
         if self._lock_addr != 0:
-            _spin_unlock_word(Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=self._lock_addr))
+            _spin_unlock_word(_fh_atomic_word(self._lock_addr, _FH_LOCK_OFF))
 
     @always_inline
     def _state_ptr(self) -> Pointer[_FlintHeapState, MutAnyOrigin]:
         return Pointer[_FlintHeapState, MutAnyOrigin](unsafe_from_address=self._state_addr)
 
+    @always_inline
+    def _atomic_add_live(self, delta: Int):
+        if self._lock_addr == 0 or delta == 0:
+            return
+        var w = _fh_atomic_word(self._lock_addr, _FH_LIVE_BYTES_OFF)
+        if delta > 0:
+            var new_live = Int(w[unsafe_offset=0].fetch_add(Int64(delta))) + delta
+            _raise_peak_at(self._lock_addr, _FH_PEAK_BYTES_OFF, new_live)
+        else:
+            _ = w[unsafe_offset=0].fetch_sub(Int64(-delta))
+
     def live_bytes(self) -> Int:
-        if self._state_addr == 0:
+        if self._lock_addr == 0:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].live_bytes
-        self._unlock()
-        return v
+        return max(0, Int(_fh_atomic_word(self._lock_addr, _FH_LIVE_BYTES_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
 
     def peak_bytes(self) -> Int:
-        if self._state_addr == 0:
+        if self._lock_addr == 0:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].peak_bytes
-        self._unlock()
-        return v
+        return max(0, Int(_fh_atomic_word(self._lock_addr, _FH_PEAK_BYTES_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
 
     def slab_allocs(self) -> Int:
-        if self._state_addr == 0:
+        if self._lock_addr == 0:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].slab_allocs
-        self._unlock()
-        return v
+        return Int(_fh_atomic_word(self._lock_addr, _FH_SLAB_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
 
     def offset_allocs(self) -> Int:
-        if self._state_addr == 0:
+        if self._lock_addr == 0:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].offset_allocs
-        self._unlock()
-        return v
+        return Int(_fh_atomic_word(self._lock_addr, _FH_OFFSET_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
 
     def large_allocs(self) -> Int:
-        if self._state_addr == 0:
+        if self._lock_addr == 0:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].large_allocs
-        self._unlock()
-        return v
+        return Int(_fh_atomic_word(self._lock_addr, _FH_LARGE_ALLOCS_OFF)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
 
     def tier1_live_bytes(self, tag: Int) -> Int:
-        """Live Tier-1 (`SlabPageAllocator`) bytes currently allocated under `tag` (#020)."""
-        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+        """Lock-free live Tier-1 (`SlabPageAllocator`) bytes currently allocated under `tag` (#020)."""
+        if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].tier1_tag_live[tag]
-        self._unlock()
-        return v
+        var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_LIVE_OFF
+        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
 
     def tier1_peak_bytes(self, tag: Int) -> Int:
-        """Peak Tier-1 (`SlabPageAllocator`) bytes observed under `tag` (#020)."""
-        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+        """Lock-free peak Tier-1 (`SlabPageAllocator`) bytes observed under `tag` (#020)."""
+        if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].tier1_tag_peak[tag]
-        self._unlock()
-        return v
+        var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_PEAK_OFF
+        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
 
     def tier1_allocs(self, tag: Int) -> Int:
-        """Cumulative Tier-1 (`SlabPageAllocator`) allocation count under `tag` (#020)."""
-        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+        """Lock-free cumulative Tier-1 (`SlabPageAllocator`) allocation count under `tag` (#020)."""
+        if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].tier1_tag_allocs[tag]
-        self._unlock()
-        return v
+        var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_ALLOCS_OFF
+        return Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
 
     def tier1_live_count(self, tag: Int) -> Int:
-        """Live Tier-1 (`SlabPageAllocator`) allocation count under `tag` (#020)."""
-        if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
+        """Lock-free live Tier-1 (`SlabPageAllocator`) allocation count under `tag` (#020)."""
+        if self._lock_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
-        self._lock()
-        var v = self._state_ptr()[unsafe_offset=0].tier1_tag_count[tag]
-        self._unlock()
-        return v
+        var off = _FH_T1_TAG_BASE + tag * _FH_T1_TAG_STRIDE + _FH_T1_COUNT_OFF
+        return max(0, Int(_fh_atomic_word(self._lock_addr, off)[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]()))
 
     def tag_live_bytes(self, tag: Int) -> Int:
         """Live bytes allocated under `tag` across ALL 3 tiers (Tier-1 Slab + Tier-2 Offset + Tier-3 Large) (#020)."""
         if self._state_addr == 0 or tag < 0 or tag >= MEM_TAGS:
             return 0
+        var t1 = self.tier1_live_bytes(tag)
         self._lock()
         ref st = self._state_ptr()[unsafe_offset=0]
-        var total = st.tier1_tag_live[tag] + st.tier2_tag_live[tag]
+        var total = t1 + st.tier2_tag_live[tag]
         for i in range(len(st.large_blocks)):
             if st.large_blocks[i].tag == tag:
                 total += st.large_blocks[i].page_bytes
@@ -2251,7 +2254,7 @@ struct FlintHeap(Movable):
             return FlintHeapAlloc(0, 0, tag, FLINT_HEAP_TIER_NONE, OA_NO_SPACE, OA_UNUSED)
         var use_tag = tag if tag >= 0 else self.default_tag
 
-        # Tier 1: <= 256 KiB via lock-free TLS-cached SlabPageAllocator with per-tag accounting (#020)
+        # Tier 1: <= 256 KiB via lock-free TLS-cached SlabPageAllocator + lock-free atomic tag accounting (#020)
         if bytes <= FLINT_HEAP_SLAB_MAX:
             var ptr = self.slab.alloc(bytes)
             if ptr == 0:
@@ -2266,19 +2269,19 @@ struct FlintHeap(Movable):
             shdr[unsafe_offset=1] = (tag_byte << 32) | UInt64(slot_payload)
             if use_tag >= 0 and use_tag <= MEM_DOMAIN_GTT and memory_install():
                 mem_add(use_tag, slot_payload, 1)
-            self._lock()
-            ref st = self._state_ptr()[unsafe_offset=0]
-            if use_tag >= 0 and use_tag < MEM_TAGS:
-                st.tier1_tag_live[use_tag] += slot_payload
-                if st.tier1_tag_live[use_tag] > st.tier1_tag_peak[use_tag]:
-                    st.tier1_tag_peak[use_tag] = st.tier1_tag_live[use_tag]
-                st.tier1_tag_allocs[use_tag] += 1
-                st.tier1_tag_count[use_tag] += 1
-            st.slab_allocs += 1
-            st.live_bytes += slot_payload
-            if st.live_bytes > st.peak_bytes:
-                st.peak_bytes = st.live_bytes
-            self._unlock()
+            if self._lock_addr != 0:
+                if use_tag >= 0 and use_tag < MEM_TAGS:
+                    var t1_off = _FH_T1_TAG_BASE + use_tag * _FH_T1_TAG_STRIDE
+                    var new_t1 = Int(
+                        _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_LIVE_OFF)[unsafe_offset=0].fetch_add(
+                            Int64(slot_payload)
+                        )
+                    ) + slot_payload
+                    _raise_peak_at(self._lock_addr, t1_off + _FH_T1_PEAK_OFF, new_t1)
+                    _ = _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_ALLOCS_OFF)[unsafe_offset=0].fetch_add(Int64(1))
+                    _ = _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_COUNT_OFF)[unsafe_offset=0].fetch_add(Int64(1))
+                _ = _fh_atomic_word(self._lock_addr, _FH_SLAB_ALLOCS_OFF)[unsafe_offset=0].fetch_add(Int64(1))
+                self._atomic_add_live(slot_payload)
             return FlintHeapAlloc(ptr, slot_payload, use_tag, FLINT_HEAP_TIER_SLAB, OA_NO_SPACE, OA_UNUSED)
 
         # Tier 2: 256 KiB .. 16 MiB via mmap-backed OffsetAllocator with 16-byte inline header
@@ -2304,11 +2307,10 @@ struct FlintHeap(Movable):
                             st.tier2_tag_peak[use_tag] = st.tier2_tag_live[use_tag]
                         st.tier2_tag_allocs[use_tag] += 1
                         st.tier2_tag_count[use_tag] += 1
-                    st.offset_allocs += 1
-                    st.live_bytes += total_bytes
-                    if st.live_bytes > st.peak_bytes:
-                        st.peak_bytes = st.live_bytes
                     self._unlock()
+                    if self._lock_addr != 0:
+                        _ = _fh_atomic_word(self._lock_addr, _FH_OFFSET_ALLOCS_OFF)[unsafe_offset=0].fetch_add(Int64(1))
+                        self._atomic_add_live(total_bytes)
                     return FlintHeapAlloc(
                         user_ptr, total_bytes, use_tag, FLINT_HEAP_TIER_OFFSET, oa.offset, oa.metadata
                     )
@@ -2328,11 +2330,10 @@ struct FlintHeap(Movable):
         self._lock()
         ref st = self._state_ptr()[unsafe_offset=0]
         st.large_blocks.append(_LargeHeapBlock(raw_ptr, page_sz, use_tag))
-        st.large_allocs += 1
-        st.live_bytes += page_sz
-        if st.live_bytes > st.peak_bytes:
-            st.peak_bytes = st.live_bytes
         self._unlock()
+        if self._lock_addr != 0:
+            _ = _fh_atomic_word(self._lock_addr, _FH_LARGE_ALLOCS_OFF)[unsafe_offset=0].fetch_add(Int64(1))
+            self._atomic_add_live(page_sz)
         return FlintHeapAlloc(user_ptr, page_sz, use_tag, FLINT_HEAP_TIER_LARGE, OA_NO_SPACE, OA_UNUSED)
 
     def alloc(self, bytes: Int, tag: Int = -1) -> Int:
@@ -2360,7 +2361,7 @@ struct FlintHeap(Movable):
         var hdr = Pointer[UInt64, MutAnyOrigin](unsafe_from_address=raw_ptr)
         var hdr0 = hdr[unsafe_offset=0]
 
-        # Tier 1: SlabPageAllocator slot with per-tag accounting (#020)
+        # Tier 1: SlabPageAllocator slot with lock-free atomic per-tag & live_bytes accounting (#020)
         if (hdr0 & _SLAB_MAGIC_MASK) == _SLAB_MAGIC_LIVE:
             var hdr1 = hdr[unsafe_offset=1]
             var slot_payload = Int(hdr1 & UInt64(0xFFFFFFFF))
@@ -2370,13 +2371,14 @@ struct FlintHeap(Movable):
                 return False
             if slot_tag >= 0 and slot_tag <= MEM_DOMAIN_GTT:
                 mem_add(slot_tag, -slot_payload, -1)
-            self._lock()
-            ref st = self._state_ptr()[unsafe_offset=0]
-            if slot_tag >= 0 and slot_tag < MEM_TAGS:
-                st.tier1_tag_live[slot_tag] = max(0, st.tier1_tag_live[slot_tag] - slot_payload)
-                st.tier1_tag_count[slot_tag] = max(0, st.tier1_tag_count[slot_tag] - 1)
-            st.live_bytes = max(0, st.live_bytes - slot_payload)
-            self._unlock()
+            if self._lock_addr != 0:
+                if slot_tag >= 0 and slot_tag < MEM_TAGS:
+                    var t1_off = _FH_T1_TAG_BASE + slot_tag * _FH_T1_TAG_STRIDE
+                    _ = _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_LIVE_OFF)[unsafe_offset=0].fetch_sub(
+                        Int64(slot_payload)
+                    )
+                    _ = _fh_atomic_word(self._lock_addr, t1_off + _FH_T1_COUNT_OFF)[unsafe_offset=0].fetch_sub(Int64(1))
+                self._atomic_add_live(-slot_payload)
             return True
 
         # Tier 2 / Tier 3: 16-byte inline FlintHeap header
@@ -2403,8 +2405,8 @@ struct FlintHeap(Movable):
             if tag >= 0 and tag < MEM_TAGS:
                 st.tier2_tag_live[tag] = max(0, st.tier2_tag_live[tag] - total_bytes)
                 st.tier2_tag_count[tag] = max(0, st.tier2_tag_count[tag] - 1)
-            st.live_bytes = max(0, st.live_bytes - total_bytes)
             self._unlock()
+            self._atomic_add_live(-total_bytes)
             return True
 
         if tier == FLINT_HEAP_TIER_LARGE:
@@ -2424,8 +2426,8 @@ struct FlintHeap(Movable):
                     break
             if tag >= 0 and tag <= MEM_DOMAIN_GTT:
                 mem_add(tag, -page_sz, -1)
-            st.live_bytes = max(0, st.live_bytes - page_sz)
             self._unlock()
+            self._atomic_add_live(-page_sz)
             _munmap_anon(raw_ptr, page_sz)
             return True
 

@@ -207,6 +207,21 @@ struct DevConsole(Copyable, Movable):
                 var kept = String(shared[byte=0:keep])
                 shared = kept^
             matches += 1
+        var builtin_cmds = [String("save_cvars")]
+        for bi in range(len(builtin_cmds)):
+            var name = builtin_cmds[bi]
+            if not name.startswith(prefix):
+                continue
+            if matches == 0:
+                shared = name
+            else:
+                var keep = 0
+                var limit = min(shared.byte_length(), name.byte_length())
+                while keep < limit and shared.as_bytes()[keep] == name.as_bytes()[keep]:
+                    keep += 1
+                var kept = String(shared[byte=0:keep])
+                shared = kept^
+            matches += 1
         if matches > 0:
             self._set_line(shared)
         if matches == 1:
@@ -286,6 +301,13 @@ struct DevConsole(Copyable, Movable):
                     self.say("cannot reset " + words[1])
             else:
                 self.say("usage: reset <cvar>")
+            return
+        if words[0] == "save_cvars":
+            var path = words[1] if len(words) > 1 else String("cvars.cfg")
+            if cvars.save_archive(path):
+                self.say("saved archived cvars -> " + path)
+            else:
+                self.say("failed to save archived cvars -> " + path)
             return
         if words[0] == "crash":
             if len(words) == 2 and words[1] == "segv":

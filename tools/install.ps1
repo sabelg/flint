@@ -128,25 +128,37 @@ try {
     if (-not [string]::IsNullOrWhiteSpace($ArchivePath)) {
         $zipPath = (Resolve-Path -LiteralPath $ArchivePath).Path
         $zipLeaf = Split-Path -Leaf $zipPath
+        $archiveDir = Split-Path -Parent $zipPath
         if (-not [string]::IsNullOrWhiteSpace($Sha256Path)) {
             $manifestPath = (Resolve-Path -LiteralPath $Sha256Path).Path
         } elseif (Test-Path -LiteralPath "$zipPath.sha256") {
             $manifestPath = "$zipPath.sha256"
+        } elseif (Test-Path -LiteralPath (Join-Path $archiveDir "SHA256SUMS.txt")) {
+            $manifestPath = Join-Path $archiveDir "SHA256SUMS.txt"
         }
     } else {
         $tag = Resolve-ReleaseTag -RequestedVersion $Version -GitHubRepo $Repo
-        $zipLeaf = "flint-sdk-$tag-windows-x86_64.zip"
+        # Strip leading 'v'/'V' tag prefix to match release.yml artifact naming (`flint-sdk-<ver>-windows-x86_64.zip`).
+        $ver = $tag -replace '^[vV]', ''
+        $zipLeaf = "flint-sdk-$ver-windows-x86_64.zip"
         $baseUrl = "https://github.com/$Repo/releases/download/$tag"
         $zipUrl = "$baseUrl/$zipLeaf"
+        $sumsUrl = "$baseUrl/SHA256SUMS.txt"
         $shaUrl = "$baseUrl/$zipLeaf.sha256"
         $zipPath = Join-Path $tempDir $zipLeaf
-        $manifestPath = Join-Path $tempDir "$zipLeaf.sha256"
+        $manifestPath = Join-Path $tempDir "SHA256SUMS.txt"
 
         Write-Host "[Flint Install] Downloading $zipUrl ..."
         Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath -UseBasicParsing
         if ([string]::IsNullOrWhiteSpace($ExpectedSha256)) {
-            Write-Host "[Flint Install] Downloading $shaUrl ..."
-            Invoke-WebRequest -Uri $shaUrl -OutFile $manifestPath -UseBasicParsing
+            Write-Host "[Flint Install] Downloading $sumsUrl ..."
+            try {
+                Invoke-WebRequest -Uri $sumsUrl -OutFile $manifestPath -UseBasicParsing
+            } catch {
+                Write-Host "[Flint Install] SHA256SUMS.txt unavailable, falling back to $shaUrl ..."
+                $manifestPath = Join-Path $tempDir "$zipLeaf.sha256"
+                Invoke-WebRequest -Uri $shaUrl -OutFile $manifestPath -UseBasicParsing
+            }
         }
     }
 

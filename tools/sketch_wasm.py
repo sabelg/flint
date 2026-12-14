@@ -479,30 +479,38 @@ self.onmessage = async (ev) => {
         const wEnv = worldImportsMem ? { ..._mathEnv, memory: sharedWasmMem } : _mathEnv;
         const instance = await WebAssembly.instantiate(worldMod, { env: wEnv });
         worldEx = instance.exports;
-        const wMem = worldImportsMem ? sharedWasmMem : worldEx.memory;
-        const sz = worldEx.flint_world_size();
-        const hb = Number(worldEx.__heap_base?.value ?? 65536);
-        if (worldImportsMem) {
-          _initSharedArena(worldEx, wMem, hb);
-          worldPtr = _allocFromSharedArena(wMem, sz + 4096, hb);
-        } else {
-          worldPtr = (Math.max(65536, hb) + 63) & ~63;
-          _ensureWasmMemCapacity(wMem, worldPtr + sz + 4096);
-        }
-        worldEx.flint_world_init(worldPtr, msg.gravityY ?? -9.81);
       }
       if (pcgMod) {
         const pEnv = pcgImportsMem ? { ..._mathEnv, memory: sharedWasmMem } : _mathEnv;
         const instance = await WebAssembly.instantiate(pcgMod, { env: pEnv });
         pcgEx = instance.exports;
+      }
+      const worldHb = worldEx ? Number(worldEx.__heap_base?.value ?? worldEx.__heap_base ?? 65536) : 65536;
+      const pcgHb = pcgEx ? Number(pcgEx.__heap_base?.value ?? pcgEx.__heap_base ?? 65536) : 65536;
+      const sharedHeapBase = Math.max(worldHb, pcgHb);
+      if (sharedMemoryBound && (worldEx || pcgEx)) {
+        _initSharedArena(worldEx || pcgEx, sharedWasmMem, sharedHeapBase);
+      }
+      if (worldEx) {
+        const wMem = worldImportsMem ? sharedWasmMem : worldEx.memory;
+        const sz = worldEx.flint_world_size();
+        if (worldImportsMem) {
+          if (!arenaEx) _initSharedArena(worldEx, wMem, sharedHeapBase);
+          worldPtr = _allocFromSharedArena(wMem, sz + 4096, sharedHeapBase);
+        } else {
+          worldPtr = (Math.max(65536, worldHb) + 63) & ~63;
+          _ensureWasmMemCapacity(wMem, worldPtr + sz + 4096);
+        }
+        worldEx.flint_world_init(worldPtr, msg.gravityY ?? -9.81);
+      }
+      if (pcgEx) {
         const pMem = pcgImportsMem ? sharedWasmMem : pcgEx.memory;
         const sz = pcgEx.flint_pcg_world_size();
-        const hb = Number(pcgEx.__heap_base?.value ?? 65536);
         if (pcgImportsMem) {
-          if (!arenaEx) _initSharedArena(pcgEx, pMem, hb);
-          pcgPtr = _allocFromSharedArena(pMem, sz + 4096, hb);
+          if (!arenaEx) _initSharedArena(pcgEx, pMem, sharedHeapBase);
+          pcgPtr = _allocFromSharedArena(pMem, sz + 4096, sharedHeapBase);
         } else {
-          pcgPtr = (Math.max(65536, hb) + 63) & ~63;
+          pcgPtr = (Math.max(65536, pcgHb) + 63) & ~63;
           _ensureWasmMemCapacity(pMem, pcgPtr + sz + 4096);
         }
         pcgEx.flint_pcg_init(pcgPtr, (msg.seed ?? 1337) >>> 0);

@@ -665,6 +665,17 @@ struct CVarRegistry(Resource, Copyable, Movable):
     def is_dirty_since(self, h: CVarHandle, since_epoch: UInt64) -> Bool:
         return self.dirty_epoch(h) > since_epoch
 
+    def has_dirty_archive_since(self, since_epoch: UInt64) -> Bool:
+        """Returns True if any writable `CVAR_FLAG_ARCHIVE` CVar was mutated after `since_epoch` (#026)."""
+        if self.global_epoch <= since_epoch:
+            return False
+        for index in range(len(self.metas)):
+            var fl = self.metas[index].flags
+            if (fl & CVAR_FLAG_ARCHIVE) != 0 and (fl & CVAR_FLAG_READONLY) == 0:
+                if self.dirty_epochs[index] > since_epoch:
+                    return True
+        return False
+
     # ---- O(1) Typed Getters ----
 
     @always_inline

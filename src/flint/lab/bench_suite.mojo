@@ -7,7 +7,7 @@ heatmap PNG export on failure, and `perf_history.mojo` CSV reporting.
 from std.collections import List
 from std.math import isinf, isnan
 from std.sys import argv
-from flint.core.build_stamp import BUILD_COMMIT
+from flint.core.build_info import build_commit
 from flint.core.perf_history import PerfTable, parse_table
 from flint.assets.image import write_png
 from flint.platform.os import (
@@ -456,7 +456,7 @@ struct EngineBenchSuite(Movable):
         if c_date >= 0:
             row[c_date] = date_str
         if c_commit >= 0:
-            row[c_commit] = BUILD_COMMIT
+            row[c_commit] = build_commit()
         if c_pkg >= 0:
             row[c_pkg] = package_name
         if c_res >= 0:

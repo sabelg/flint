@@ -911,7 +911,8 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
         self.assertIn("-Algorithm SHA256", ps1_src)
         self.assertIn("LOCALAPPDATA", ps1_src)
         self.assertIn("SetEnvironmentVariable", ps1_src)
-        self.assertIn("flint-sdk-$tag-windows-x86_64.zip", ps1_src)
+        self.assertIn("flint-sdk-$ver-windows-x86_64.zip", ps1_src)
+        self.assertIn("SHA256SUMS.txt", ps1_src)
         self.assertIn("Refusing unverified install", ps1_src)
 
         # 4. Recursive PE import BFS in `_bundle_windows_dlls()`
@@ -1134,6 +1135,133 @@ class TestFlintV6PublishAndTemplates(unittest.TestCase):
             self.assertIn('trust_policy.add_trusted_root(".")', main_mojo)
             self.assertIn('trust_policy.add_trusted_root("build")', main_mojo)
             self.assertIn("gameplay.set_trust_policy(trust_policy)", main_mojo)
+
+    def test_v14b_live_flint_engine_shim_mojo_guest_post_link_stamps_webgpu_and_pkg_cache(self):
+        # 1. Zero compile-time `flint.core.build_stamp` imports in build_info.mojo & bench_suite.mojo (#027)
+        bi_src = (ROOT / "src" / "flint" / "core" / "build_info.mojo").read_text(encoding="utf-8")
+        bs_src = (ROOT / "src" / "flint" / "lab" / "bench_suite.mojo").read_text(encoding="utf-8")
+        self.assertNotIn("flint.core.build_stamp", bi_src)
+        self.assertNotIn("flint.core.build_stamp", bs_src)
+        self.assertIn("FLINT_BUILD_STAMP", bi_src)
+        self.assertIn("__flint_stamp", bi_src)
+        self.assertIn(".flntstmp", bi_src)
+        self.assertIn("read_elf_note_flint_stamp", bi_src)
+        self.assertIn("read_macho_flint_stamp", bi_src)
+        self.assertIn("read_pe_flint_stamp", bi_src)
+
+        # 2. flint.sh defaults cmd_gameplay_so & cmd_sketch to link_engine=1, passes --link-so in cmd_sketch,
+        #    and switches cmd_pkg_cache freshness from `find -newer` to `compute_layer_closure` SHA-256 (#027, #107)
+        flint_sh_src = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        self.assertIn('link_engine="${FLINT_USE_ENGINE_SO:-1}"', flint_sh_src)
+        self.assertIn("sketch_link_args+=(--link-so", flint_sh_src)
+        self.assertIn("compute_layer_closure", flint_sh_src)
+        pkg_cache_start = flint_sh_src.index("cmd_pkg_cache()")
+        pkg_cache_end = flint_sh_src.index("write_build_stamp()")
+        pkg_cache_body = flint_sh_src[pkg_cache_start:pkg_cache_end]
+        self.assertNotIn("-newer", pkg_cache_body, "cmd_pkg_cache must not use mtime `find -newer` freshness checks")
+
+        # 3. tools/ci.sh --pr-fast parallelizes impacted test suite builds across available cores (#107)
+        ci_sh_src = (TOOLS / "ci.sh").read_text(encoding="utf-8")
+        self.assertIn("_pr_build_jobs", ci_sh_src)
+        self.assertIn("_pr_pids", ci_sh_src)
+
+        # 4. WebGPU shader module validation & zero empty catch (_) {} swallowing WGSL errors (#033)
+        for js_name in ("sketch_webgpu.js", "sketch_webgpu_compute.js"):
+            js_src = (TOOLS / js_name).read_text(encoding="utf-8")
+            self.assertIn('pushErrorScope("validation")', js_src)
+            self.assertIn("popErrorScope()", js_src)
+            self.assertIn("getCompilationInfo()", js_src)
+            self.assertNotIn("catch (_) {}", js_src)
+            # Only the single validated wrapper helper may call device.createShaderModule directly
+            self.assertEqual(js_src.count("device.createShaderModule("), 1, f"Unwrapped createShaderModule in {js_name}")
+
+        # 5. sketch_wasm.py generate_worker_bootstrap_js() sizes shared heap via Math.max(worldHb, pcgHb) (#034)
+        import sketch_wasm
+        worker_js = sketch_wasm.generate_worker_bootstrap_js({"world_wasm": "", "pcg_wasm": ""})
+        self.assertIn("Math.max(worldHb, pcgHb)", worker_js)
+        self.assertIn("worldEx.__heap_base", worker_js)
+        self.assertIn("pcgEx.__heap_base", worker_js)
+
+        # 6. End-to-end LIVE `FlintEngineShim` Mojo guest test: build libflint_engine.so, compile a real
+        #    Mojo guest importing FlintEngineShim and calling world_new, quat_mul, log_info & world_free, and run it! (#027)
+        try:
+            mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+            has_mojo = True
+        except FileNotFoundError:
+            mojo_bin, mojo_env = "", os.environ.copy()
+            has_mojo = False
+
+        if has_mojo:
+            with tempfile.TemporaryDirectory(prefix="flint_v14b_shim_guest_") as tmp:
+                tdir = Path(tmp)
+                so_path = tdir / "libflint_engine.so"
+                eres = subprocess.run(
+                    ["bash", str(TOOLS / "flint.sh"), "engine-so", "--fast", "--verify", "--out", str(so_path)],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(eres.returncode, 0, f"engine-so build failed:\n{eres.stdout}\n{eres.stderr}")
+                self.assertTrue(so_path.is_file())
+                shim_dir = ROOT / "build" / ".flint_engine_shim"
+                self.assertTrue((shim_dir / "flint_engine_shim.mojo").is_file())
+
+                guest_src = tdir / "live_shim_guest.mojo"
+                guest_src.write_text(
+                    'from std.math import abs\n'
+                    'from std.testing import assert_true\n'
+                    'from flint.core.math import Quat\n'
+                    'from flint_engine_shim import FlintEngineShim\n\n'
+                    'def main() raises:\n'
+                    '    var shim = FlintEngineShim()\n'
+                    f'    assert_true(shim.open("{so_path.as_posix()}"))\n'
+                    '    assert_true(shim.has_full_abi())\n'
+                    '    var abi = shim.abi_version()\n'
+                    '    assert_true(abi >= 11)\n'
+                    '    var stamp = shim.build_stamp()\n'
+                    '    assert_true(stamp.byte_length() > 0)\n'
+                    '    var w = shim.world_new()\n'
+                    '    assert_true(w != 0)\n'
+                    '    var qa = Quat(0.0, 0.70710677, 0.0, 0.70710677)\n'
+                    '    var qb = Quat(0.0, 0.70710677, 0.0, 0.70710677)\n'
+                    '    var q = shim.quat_mul(qa, qb)\n'
+                    '    assert_true(abs(q.y - Float32(1.0)) < Float32(1e-3))\n'
+                    '    assert_true(abs(q.w) < Float32(1e-3))\n'
+                    '    var logged = shim.log_info("v14b-shim-guest-ok")\n'
+                    '    assert_true(logged == 18)\n'
+                    '    assert_true(shim.world_free(w))\n'
+                    '    shim.close()\n'
+                    '    print("SHIM_GUEST_OK abi=" + String(abi) + " stamp=" + stamp)\n',
+                    encoding="utf-8",
+                )
+                guest_bin = tdir / "live_shim_guest"
+                bres = subprocess.run(
+                    [
+                        mojo_bin, "build", str(guest_src),
+                        "-I", str(ROOT / "src"),
+                        "-I", str(shim_dir),
+                        "-O1", "--fp-mode", "contract=off", "--Werror",
+                        "-o", str(guest_bin),
+                    ],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(bres.returncode, 0, f"Mojo guest compile failed:\n{bres.stdout}\n{bres.stderr}")
+                rres = subprocess.run(
+                    [str(guest_bin)],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(rres.returncode, 0, f"Mojo guest execution failed:\n{rres.stdout}\n{rres.stderr}")
+                self.assertIn("SHIM_GUEST_OK abi=11", rres.stdout)
 
 
 if __name__ == "__main__":

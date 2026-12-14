@@ -432,6 +432,33 @@ function _bufUsage() {
     : { UNIFORM: 64, STORAGE: 128, COPY_DST: 8, COPY_SRC: 4, INDIRECT: 256, VERTEX: 32, INDEX: 16 };
 }
 
+async function _createValidatedComputeShaderModule(device, descriptor, fallbackLabel = "flint-compute-wgsl") {
+  const label = (descriptor && descriptor.label) ? descriptor.label : fallbackLabel;
+  const hasScope = typeof device.pushErrorScope === "function" && typeof device.popErrorScope === "function";
+  if (hasScope) device.pushErrorScope("validation");
+  const mod = device.createShaderModule({ ...descriptor, label });
+  const scopeErr = hasScope ? await device.popErrorScope() : null;
+  if (mod && typeof mod.getCompilationInfo === "function") {
+    const info = await mod.getCompilationInfo();
+    const msgs = Array.isArray(info && info.messages) ? info.messages : [];
+    const errors = msgs.filter((m) => m && m.type === "error");
+    if (errors.length > 0) {
+      const formatted = errors
+        .map((m) => `line ${m.lineNum ?? "?"}:${m.linePos ?? "?"}: ${m.message}`)
+        .join("; ");
+      const err = new Error(`[Flint WebGPU Compute] WGSL compilation error in '${label}': ${formatted}`);
+      console.error(err.message);
+      throw err;
+    }
+  }
+  if (scopeErr) {
+    const err = new Error(`[Flint WebGPU Compute] Shader module validation error in '${label}': ${scopeErr.message || scopeErr}`);
+    console.error(err.message);
+    throw err;
+  }
+  return mod;
+}
+
 async function createFlintWebGPUComputeEngine(device, opts = {}) {
   if (!device) throw new Error("WebGPU device is required for createFlintWebGPUComputeEngine");
   const BU = _bufUsage();
@@ -440,9 +467,11 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
   const maxSkinVerts = Math.max(64, opts.maxSkinVerts ?? 8192);
   const maxBones = Math.max(4, opts.maxBones ?? 128);
 
-  const foliageMod = device.createShaderModule({ label: "flint-compute-foliage", code: FLINT_COMPUTE_FOLIAGE_WGSL });
-  const particlesMod = device.createShaderModule({ label: "flint-compute-particles-64k", code: FLINT_COMPUTE_PARTICLES_64K_WGSL });
-  const skinningMod = device.createShaderModule({ label: "flint-compute-skinning", code: FLINT_COMPUTE_SKINNING_WGSL });
+  const [foliageMod, particlesMod, skinningMod] = await Promise.all([
+    _createValidatedComputeShaderModule(device, { label: "flint-compute-foliage", code: FLINT_COMPUTE_FOLIAGE_WGSL }),
+    _createValidatedComputeShaderModule(device, { label: "flint-compute-particles-64k", code: FLINT_COMPUTE_PARTICLES_64K_WGSL }),
+    _createValidatedComputeShaderModule(device, { label: "flint-compute-skinning", code: FLINT_COMPUTE_SKINNING_WGSL }),
+  ]);
 
   const [foliagePipeline, particles64kPipeline, skinningPipeline] = await Promise.all([
     device.createComputePipelineAsync({ label: "flint-foliage-pipe", layout: "auto", compute: { module: foliageMod, entryPoint: "main" } }),
@@ -521,18 +550,31 @@ async function createFlintWebGPUComputeEngine(device, opts = {}) {
         label: "flint-3dgs-sort-pl",
         bindGroupLayouts: [splatSortBindGroupLayout],
       });
+      const splatSortMod = await _createValidatedComputeShaderModule(
+        device,
+        { label: "flint-compute-3dgs-sort", code: FLINT_COMPUTE_3DGS_SORT_WGSL }
+      );
       splatSortPipeline = await device.createComputePipelineAsync({
         layout: splatSortPipelineLayout,
-        compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
+        compute: { module: splatSortMod, entryPoint: "main" },
       });
       splatSortUsesDynamicOffset = true;
     } else {
+      const splatSortMod = await _createValidatedComputeShaderModule(
+        device,
+        { label: "flint-compute-3dgs-sort", code: FLINT_COMPUTE_3DGS_SORT_WGSL }
+      );
       splatSortPipeline = await device.createComputePipelineAsync({
         layout: "auto",
-        compute: { module: device.createShaderModule({ code: FLINT_COMPUTE_3DGS_SORT_WGSL }), entryPoint: "main" },
+        compute: { module: splatSortMod, entryPoint: "main" },
       });
     }
-  } catch (_) {}
+  } catch (sortErr) {
+    if (sortErr && typeof sortErr.message === "string" && (sortErr.message.includes("WGSL compilation error") || sortErr.message.includes("Shader module validation error"))) {
+      throw sortErr;
+    }
+    console.warn("[Flint WebGPU Compute] 3DGS sort pipeline unavailable:", sortErr);
+  }
   const splatParamAlign = Math.max(256, Number(device.limits?.minUniformBufferOffsetAlignment || 256));
   let splatSortParamsCap = splatParamAlign * 4;
   let splatSortParamsBuf = device.createBuffer({ size: splatSortParamsCap, usage: BU.UNIFORM | BU.COPY_DST });

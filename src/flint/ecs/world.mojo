@@ -3530,8 +3530,19 @@ struct World(Movable):
         for si in range(n_slices):
             ref view = qs._chunk_scratch[si]
             var n = view.len()
-            for r in range(n):
-                body(view.entity(r), view.cell_ptr[C0](0, r))
+            if n <= 0:
+                continue
+            var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            if view.col_is_sparse[0] == 0:
+                var stride0 = view.col_strides[0]
+                var base0 = view.col_ptrs[0]
+                var p0 = base0 if (base0 != 0 or stride0 != 0) else view.entities_ptr
+                for r in range(n):
+                    body(ents[unsafe_offset=r], Pointer[C0, MutAnyOrigin](unsafe_from_address=p0))
+                    p0 += stride0
+            else:
+                for r in range(n):
+                    body(ents[unsafe_offset=r], view.cell_ptr[C0](0, r))
         swap(qs, self.query_cache.entries[idx])
         return visited
 
@@ -3564,8 +3575,27 @@ struct World(Movable):
         for si in range(n_slices):
             ref view = qs._chunk_scratch[si]
             var n = view.len()
-            for r in range(n):
-                body(view.entity(r), view.cell_ptr[C0](0, r), view.cell_ptr[C1](1, r))
+            if n <= 0:
+                continue
+            var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            if view.col_is_sparse[0] == 0 and view.col_is_sparse[1] == 0:
+                var stride0 = view.col_strides[0]
+                var stride1 = view.col_strides[1]
+                var base0 = view.col_ptrs[0]
+                var base1 = view.col_ptrs[1]
+                var p0 = base0 if (base0 != 0 or stride0 != 0) else view.entities_ptr
+                var p1 = base1 if (base1 != 0 or stride1 != 0) else view.entities_ptr
+                for r in range(n):
+                    body(
+                        ents[unsafe_offset=r],
+                        Pointer[C0, MutAnyOrigin](unsafe_from_address=p0),
+                        Pointer[C1, MutAnyOrigin](unsafe_from_address=p1),
+                    )
+                    p0 += stride0
+                    p1 += stride1
+            else:
+                for r in range(n):
+                    body(ents[unsafe_offset=r], view.cell_ptr[C0](0, r), view.cell_ptr[C1](1, r))
         swap(qs, self.query_cache.entries[idx])
         return visited
 
@@ -3610,13 +3640,41 @@ struct World(Movable):
         for si in range(n_slices):
             ref view = qs._chunk_scratch[si]
             var n = view.len()
-            for r in range(n):
-                body(
-                    view.entity(r),
-                    view.cell_ptr[C0](0, r),
-                    view.cell_ptr[C1](1, r),
-                    view.cell_ptr[C2](2, r),
-                )
+            if n <= 0:
+                continue
+            var ents = Pointer[Entity, ImmutAnyOrigin](unsafe_from_address=view.entities_ptr)
+            if (
+                view.col_is_sparse[0] == 0
+                and view.col_is_sparse[1] == 0
+                and view.col_is_sparse[2] == 0
+            ):
+                var stride0 = view.col_strides[0]
+                var stride1 = view.col_strides[1]
+                var stride2 = view.col_strides[2]
+                var base0 = view.col_ptrs[0]
+                var base1 = view.col_ptrs[1]
+                var base2 = view.col_ptrs[2]
+                var p0 = base0 if (base0 != 0 or stride0 != 0) else view.entities_ptr
+                var p1 = base1 if (base1 != 0 or stride1 != 0) else view.entities_ptr
+                var p2 = base2 if (base2 != 0 or stride2 != 0) else view.entities_ptr
+                for r in range(n):
+                    body(
+                        ents[unsafe_offset=r],
+                        Pointer[C0, MutAnyOrigin](unsafe_from_address=p0),
+                        Pointer[C1, MutAnyOrigin](unsafe_from_address=p1),
+                        Pointer[C2, MutAnyOrigin](unsafe_from_address=p2),
+                    )
+                    p0 += stride0
+                    p1 += stride1
+                    p2 += stride2
+            else:
+                for r in range(n):
+                    body(
+                        ents[unsafe_offset=r],
+                        view.cell_ptr[C0](0, r),
+                        view.cell_ptr[C1](1, r),
+                        view.cell_ptr[C2](2, r),
+                    )
         swap(qs, self.query_cache.entries[idx])
         return visited
 

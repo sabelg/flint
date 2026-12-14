@@ -91,8 +91,17 @@ comptime _IB_KEY_TEXT_RD: Int = 291
 comptime _IB_KEY_DELETE_COUNT: Int = 292
 comptime _IB_VKB_VISIBLE: Int = 293
 comptime _IB_VKB_KEYBOARD_TYPE: Int = 294
+comptime _IB_DISPLAY_LINK_TICKS: Int = 295
+comptime _IB_KB_HEIGHT_PX_X1000: Int = 296
+comptime _IB_KB_FRAME_NOTIFIED: Int = 297
+comptime _IB_AUDIO_INTERRUPTED: Int = 298
+comptime _IB_AUDIO_INTERRUPT_COUNT: Int = 299
 comptime _IB_KEY_RING_BASE: Int = 300
 comptime _IB_KEY_RING_CAP: Int = 128
+
+# AVAudioSessionInterruptionType constants (`AVFAudio/AVAudioSessionTypes.h`).
+comptime AV_AUDIO_INTERRUPTION_ENDED: Int = 0
+comptime AV_AUDIO_INTERRUPTION_BEGAN: Int = 1
 
 # UIKit `UIKeyboardType` constants (`UIKit/UITextInputTraits.h`).
 comptime UI_KEYBOARD_TYPE_DEFAULT: Int = 0
@@ -395,6 +404,134 @@ def _ios_imp_app_will_terminate(self_obj: UInt64, cmd: Int, app: UInt64) abi("C"
     _ib_push_lifecycle(LIFECYCLE_TERMINATE)
 
 
+def _ios_imp_display_link_tick(self_obj: UInt64, cmd: Int, display_link: UInt64) abi("C"):
+    """`-[FlintIosAppDelegate onDisplayLink:]` invoked on every `CADisplayLink` vsync tick (#032)."""
+    _ = self_obj
+    _ = cmd
+    _ = display_link
+    _ib_store(_IB_DISPLAY_LINK_TICKS, _ib_load(_IB_DISPLAY_LINK_TICKS) + Int64(1))
+
+
+def _ios_bridge_nsstring(fn_sel: Int, fn_msg: Int, fn_get_cls: Int, text: String) -> UInt64:
+    if fn_sel == 0 or fn_msg == 0 or fn_get_cls == 0:
+        return UInt64(0)
+    var cls_name = String("NSString")
+    comptime ClsFn = def(Int) thin abi("C") -> UInt64
+    var ns_cls = Pointer(to=fn_get_cls).unsafe_bitcast[ClsFn]()[unsafe_offset=0](
+        Int(cls_name.as_c_string_span().ptr())
+    )
+    _ = cls_name.byte_length()
+    if ns_cls == 0:
+        return UInt64(0)
+    var sel = _ios_bridge_sel(fn_sel, "stringWithUTF8String:")
+    if sel == 0:
+        return UInt64(0)
+    var owned = text
+    comptime Msg1PtrFn = def(UInt64, Int, Int) thin abi("C") -> UInt64
+    var res = Pointer(to=fn_msg).unsafe_bitcast[Msg1PtrFn]()[unsafe_offset=0](
+        ns_cls, sel, Int(owned.as_c_string_span().ptr())
+    )
+    _ = owned.byte_length()
+    return res
+
+
+def ios_record_keyboard_frame_px(inset_height_px: Float32, visible: Bool):
+    """Publishes a live `UIKeyboardWillChangeFrameNotification` keyboard height into the lock-free bridge (#032)."""
+    var h = max(Float32(0.0), inset_height_px) if visible else Float32(0.0)
+    _ib_store(_IB_KB_HEIGHT_PX_X1000, Int64(Int(h * Float32(1000.0) + Float32(0.5))))
+    _ib_store(_IB_VKB_VISIBLE, Int64(1 if (visible and h > Float32(0.0)) else 0))
+    _ib_store(_IB_KB_FRAME_NOTIFIED, Int64(1))
+
+
+def _ios_imp_keyboard_will_change_frame(self_obj: UInt64, cmd: Int, notif: UInt64) abi("C"):
+    """`-[FlintIosAppDelegate onKeyboardWillChangeFrame:]` observer for `UIKeyboardWillChangeFrameNotification` (#032)."""
+    _ = self_obj
+    _ = cmd
+    if notif == 0:
+        return
+    var fn_sel = Int(_ib_load(_IB_OBJC_SEL_REG))
+    var fn_msg = Int(_ib_load(_IB_OBJC_MSG_SEND))
+    var fn_stret = Int(_ib_load(_IB_OBJC_MSG_SEND_STRET))
+    var scale_milli = Int(_ib_load(_IB_BACKING_SCALE_X1000))
+    var scale = Float32(scale_milli) / Float32(1000.0) if scale_milli >= 1000 else Float32(1.0)
+    if fn_sel == 0 or fn_msg == 0:
+        return
+    comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+    comptime Msg1U64Fn = def(UInt64, Int, UInt64) thin abi("C") -> UInt64
+    var sel_ui = _ios_bridge_sel(fn_sel, "userInfo")
+    var sel_obj = _ios_bridge_sel(fn_sel, "objectForKey:")
+    var sel_rect = _ios_bridge_sel(fn_sel, "CGRectValue")
+    if sel_ui == 0 or sel_obj == 0 or sel_rect == 0:
+        return
+    var user_info = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](notif, sel_ui)
+    if user_info == 0:
+        return
+    # Look up `UIKeyboardFrameEndUserInfoKey` (string literal value in UIKit).
+    var objc_lib = dl_open("/usr/lib/libobjc.A.dylib")
+    var fn_get_cls = dl_sym(objc_lib, "objc_getClass") if objc_lib != 0 else 0
+    var key_ns = _ios_bridge_nsstring(fn_sel, fn_msg, fn_get_cls, "UIKeyboardFrameEndUserInfoKey")
+    if objc_lib != 0:
+        _ = dl_close(objc_lib)
+    if key_ns == 0:
+        return
+    var val_obj = Pointer(to=fn_msg).unsafe_bitcast[Msg1U64Fn]()[unsafe_offset=0](user_info, sel_obj, key_ns)
+    if val_obj == 0:
+        return
+    var kb_rect = CGRect(0.0, 0.0, 0.0, 0.0)
+    comptime if CompilationTarget.is_x86():
+        if fn_stret != 0:
+            comptime StretRectFn = def(Int, UInt64, Int) thin abi("C") -> None
+            Pointer(to=fn_stret).unsafe_bitcast[StretRectFn]()[unsafe_offset=0](
+                Int(Pointer(to=kb_rect)), val_obj, sel_rect
+            )
+    else:
+        comptime RectFn = def(UInt64, Int) thin abi("C") -> CGRect
+        kb_rect = Pointer(to=fn_msg).unsafe_bitcast[RectFn]()[unsafe_offset=0](val_obj, sel_rect)
+    var h_px = max(Float32(0.0), Float32(kb_rect.height) * scale)
+    ios_record_keyboard_frame_px(h_px, h_px > Float32(0.0))
+
+
+def _ios_imp_audio_session_interruption(self_obj: UInt64, cmd: Int, notif: UInt64) abi("C"):
+    """`-[FlintIosAppDelegate onAudioSessionInterruption:]` observer for `AVAudioSessionInterruptionNotification` (#032)."""
+    _ = self_obj
+    _ = cmd
+    var interruption_type = AV_AUDIO_INTERRUPTION_BEGAN
+    if notif != 0:
+        var fn_sel = Int(_ib_load(_IB_OBJC_SEL_REG))
+        var fn_msg = Int(_ib_load(_IB_OBJC_MSG_SEND))
+        if fn_sel != 0 and fn_msg != 0:
+            comptime Msg0Fn = def(UInt64, Int) thin abi("C") -> UInt64
+            comptime Msg1U64Fn = def(UInt64, Int, UInt64) thin abi("C") -> UInt64
+            var sel_ui = _ios_bridge_sel(fn_sel, "userInfo")
+            var sel_obj = _ios_bridge_sel(fn_sel, "objectForKey:")
+            var sel_uint = _ios_bridge_sel(fn_sel, "unsignedIntegerValue")
+            if sel_ui != 0 and sel_obj != 0 and sel_uint != 0:
+                var user_info = Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](notif, sel_ui)
+                if user_info != 0:
+                    var objc_lib = dl_open("/usr/lib/libobjc.A.dylib")
+                    var fn_get_cls = dl_sym(objc_lib, "objc_getClass") if objc_lib != 0 else 0
+                    var key_ns = _ios_bridge_nsstring(fn_sel, fn_msg, fn_get_cls, "AVAudioSessionInterruptionTypeKey")
+                    if objc_lib != 0:
+                        _ = dl_close(objc_lib)
+                    if key_ns != 0:
+                        var num_obj = Pointer(to=fn_msg).unsafe_bitcast[Msg1U64Fn]()[unsafe_offset=0](
+                            user_info, sel_obj, key_ns
+                        )
+                        if num_obj != 0:
+                            interruption_type = Int(
+                                Pointer(to=fn_msg).unsafe_bitcast[Msg0Fn]()[unsafe_offset=0](num_obj, sel_uint)
+                            )
+    _ib_store(_IB_AUDIO_INTERRUPT_COUNT, _ib_load(_IB_AUDIO_INTERRUPT_COUNT) + Int64(1))
+    if interruption_type == AV_AUDIO_INTERRUPTION_BEGAN:
+        _ib_store(_IB_AUDIO_INTERRUPTED, Int64(1))
+        _ = set_audio_session_active(False)
+        _ib_push_lifecycle(LIFECYCLE_PAUSE)
+    else:
+        _ib_store(_IB_AUDIO_INTERRUPTED, Int64(0))
+        _ = set_audio_session_active(True)
+        _ib_push_lifecycle(LIFECYCLE_RESUME)
+
+
 def _ios_imp_touches_phase(self_obj: UInt64, touches_set: UInt64, ui_phase: Int):
     _ib_store(_IB_RESPONDER_TOUCH_CALLBACKS, _ib_load(_IB_RESPONDER_TOUCH_CALLBACKS) + Int64(1))
     if touches_set == 0:
@@ -514,9 +651,15 @@ struct IosWindow(WindowBackend):
     var fn_class_add_method: Int
     var fn_object_get_class: Int
     var app_delegate_cls: UInt64
+    var app_delegate_instance: UInt64
     var metal_view_cls: UInt64
     var ui_view_controller: UInt64
     var objc_responders_registered: Bool
+    var notification_observers_registered: Bool
+    var display_link_ticks: Int
+    var keyboard_inset_from_notification: Bool
+    var audio_interrupted: Bool
+    var audio_interruption_count: Int
     var contract: IosPlatformContract
     var ui_application: UInt64
     var ui_screen: UInt64
@@ -568,9 +711,15 @@ struct IosWindow(WindowBackend):
         self.fn_class_add_method = 0
         self.fn_object_get_class = 0
         self.app_delegate_cls = 0
+        self.app_delegate_instance = 0
         self.metal_view_cls = 0
         self.ui_view_controller = 0
         self.objc_responders_registered = False
+        self.notification_observers_registered = False
+        self.display_link_ticks = 0
+        self.keyboard_inset_from_notification = False
+        self.audio_interrupted = False
+        self.audio_interruption_count = 0
         self.contract = IosPlatformContract()
         self.ui_application = 0
         self.ui_screen = 0
@@ -622,9 +771,15 @@ struct IosWindow(WindowBackend):
         self.fn_class_add_method = existing.fn_class_add_method
         self.fn_object_get_class = existing.fn_object_get_class
         self.app_delegate_cls = existing.app_delegate_cls
+        self.app_delegate_instance = existing.app_delegate_instance
         self.metal_view_cls = existing.metal_view_cls
         self.ui_view_controller = existing.ui_view_controller
         self.objc_responders_registered = existing.objc_responders_registered
+        self.notification_observers_registered = existing.notification_observers_registered
+        self.display_link_ticks = existing.display_link_ticks
+        self.keyboard_inset_from_notification = existing.keyboard_inset_from_notification
+        self.audio_interrupted = existing.audio_interrupted
+        self.audio_interruption_count = existing.audio_interruption_count
         self.contract = existing.contract^
         self.ui_application = existing.ui_application
         self.ui_screen = existing.ui_screen
@@ -666,6 +821,7 @@ struct IosWindow(WindowBackend):
         existing.quartz_lib = 0
         existing.coremotion_lib = 0
         existing.ca_display_link = 0
+        existing.app_delegate_instance = 0
         existing.cm_motion_manager = 0
         existing.gpu_swapchain = 0
 
@@ -734,6 +890,51 @@ struct IosWindow(WindowBackend):
             return UInt64(0)
         comptime Msg1U64Fn = def(UInt64, Int, UInt64) thin abi("C") -> UInt64
         return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg1U64Fn]()[unsafe_offset=0](target, sel, arg0)
+
+    def _msg2_u64_int(self, target: UInt64, sel_name: String, arg0: UInt64, arg1: Int) -> UInt64:
+        if self.fn_msg_send == 0 or target == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return UInt64(0)
+        comptime Msg2Fn = def(UInt64, Int, UInt64, Int) thin abi("C") -> UInt64
+        return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg2Fn]()[unsafe_offset=0](target, sel, arg0, arg1)
+
+    def _msg2_u64_u64(self, target: UInt64, sel_name: String, arg0: UInt64, arg1: UInt64) -> UInt64:
+        if self.fn_msg_send == 0 or target == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        if sel == 0:
+            return UInt64(0)
+        comptime Msg2U64Fn = def(UInt64, Int, UInt64, UInt64) thin abi("C") -> UInt64
+        return Pointer(to=self.fn_msg_send).unsafe_bitcast[Msg2U64Fn]()[unsafe_offset=0](target, sel, arg0, arg1)
+
+    def _msg4_add_observer(
+        self,
+        center: UInt64,
+        observer: UInt64,
+        sel_cb: Int,
+        notif_name: UInt64,
+        obj: UInt64,
+    ):
+        if self.fn_msg_send == 0 or center == 0 or observer == 0 or sel_cb == 0 or notif_name == 0:
+            return
+        var sel = self._sel("addObserver:selector:name:object:")
+        if sel == 0:
+            return
+        comptime AddObsFn = def(UInt64, Int, UInt64, Int, UInt64, UInt64) thin abi("C") -> None
+        Pointer(to=self.fn_msg_send).unsafe_bitcast[AddObsFn]()[unsafe_offset=0](
+            center, sel, observer, sel_cb, notif_name, obj
+        )
+
+    def _nsstring(self, text: String) -> UInt64:
+        var ns_cls = self._cls("NSString")
+        if ns_cls == 0:
+            return UInt64(0)
+        var owned = text
+        var res = self._msg1_int(ns_cls, "stringWithUTF8String:", Int(owned.as_c_string_span().ptr()))
+        _ = owned.byte_length()
+        return res
 
     def _msg1_f64(self, target: UInt64, sel_name: String, arg0: Float64):
         if self.fn_msg_send == 0 or target == 0:
@@ -889,6 +1090,9 @@ struct IosWindow(WindowBackend):
                     _ = self._add_objc_method(cls, "applicationWillEnterForeground:", _ios_fn_addr(_ios_imp_app_will_enter_foreground), "v@:@")
                     _ = self._add_objc_method(cls, "applicationDidReceiveMemoryWarning:", _ios_fn_addr(_ios_imp_app_memory_warning), "v@:@")
                     _ = self._add_objc_method(cls, "applicationWillTerminate:", _ios_fn_addr(_ios_imp_app_will_terminate), "v@:@")
+                    _ = self._add_objc_method(cls, "onDisplayLink:", _ios_fn_addr(_ios_imp_display_link_tick), "v@:@")
+                    _ = self._add_objc_method(cls, "onKeyboardWillChangeFrame:", _ios_fn_addr(_ios_imp_keyboard_will_change_frame), "v@:@")
+                    _ = self._add_objc_method(cls, "onAudioSessionInterruption:", _ios_fn_addr(_ios_imp_audio_session_interruption), "v@:@")
                     Pointer(to=self.fn_reg_class_pair).unsafe_bitcast[RegPairFn]()[unsafe_offset=0](cls)
                     self.app_delegate_cls = cls
 
@@ -1004,6 +1208,47 @@ struct IosWindow(WindowBackend):
         if dels > 0:
             self.pending_delete_backwards += dels
             _ib_store(_IB_KEY_DELETE_COUNT, Int64(0))
+        self.display_link_ticks = Int(_ib_load(_IB_DISPLAY_LINK_TICKS))
+        if _ib_load(_IB_KB_FRAME_NOTIFIED) != Int64(0):
+            var kb_h_px = Float32(_ib_load(_IB_KB_HEIGHT_PX_X1000)) / Float32(1000.0)
+            var kb_vis = _ib_load(_IB_VKB_VISIBLE) != Int64(0) and kb_h_px > Float32(0.0)
+            self.vkb.visible = kb_vis
+            self.vkb.inset_height_px = kb_h_px if kb_vis else Float32(0.0)
+            self.keyboard_inset_from_notification = True
+        self.audio_interrupted = _ib_load(_IB_AUDIO_INTERRUPTED) != Int64(0)
+        self.audio_interruption_count = Int(_ib_load(_IB_AUDIO_INTERRUPT_COUNT))
+
+    def on_keyboard_frame_change(
+        mut self,
+        kb_y_pt: Float32,
+        kb_height_pt: Float32,
+        screen_height_pt: Float32 = Float32(0.0),
+    ):
+        """Applies a `UIKeyboardWillChangeFrameNotification` frame update (in UIKit points) to `self.vkb` (#032)."""
+        var scale = max(Float32(1.0), self.backing_scale)
+        var scr_h = screen_height_pt if screen_height_pt > Float32(0.0) else (Float32(self.height) / scale)
+        var overlap_pt = max(Float32(0.0), min(kb_height_pt, scr_h - kb_y_pt))
+        var inset_px = overlap_pt * scale
+        var vis = inset_px > Float32(0.5)
+        self.vkb.visible = vis
+        self.vkb.inset_height_px = inset_px if vis else Float32(0.0)
+        self.keyboard_inset_from_notification = True
+        ios_record_keyboard_frame_px(self.vkb.inset_height_px, vis)
+
+    def on_audio_session_interruption(mut self, interruption_type: Int):
+        """Handles an `AVAudioSessionInterruptionNotification` begin/end event deterministically (#032)."""
+        self.audio_interruption_count += 1
+        _ib_store(_IB_AUDIO_INTERRUPT_COUNT, Int64(self.audio_interruption_count))
+        if interruption_type == AV_AUDIO_INTERRUPTION_BEGAN:
+            self.audio_interrupted = True
+            _ib_store(_IB_AUDIO_INTERRUPTED, Int64(1))
+            _ = set_audio_session_active(False)
+            self.push_lifecycle_event(LIFECYCLE_PAUSE, self.width, self.height, AV_AUDIO_INTERRUPTION_BEGAN)
+        else:
+            self.audio_interrupted = False
+            _ib_store(_IB_AUDIO_INTERRUPTED, Int64(0))
+            _ = set_audio_session_active(True)
+            self.push_lifecycle_event(LIFECYCLE_RESUME, self.width, self.height, AV_AUDIO_INTERRUPTION_ENDED)
 
     def bind_uikit_surface(
         mut self,
@@ -1093,6 +1338,11 @@ struct IosWindow(WindowBackend):
             return False
         self._apply_display_link_pacing()
         return True
+
+    def inject_text_commit(mut self, text: String):
+        """Queues UTF-8 text delivered by UIKit `UIKeyInput.insertText:` for draining into `InputState` (#032)."""
+        for b in text.as_bytes():
+            self.pending_text_bytes.append(b)
 
     def drain_text_input(mut self) -> String:
         """Drains UTF-8 text delivered by UIKit `UIKeyInput.insertText:` since the last call."""
@@ -1330,6 +1580,48 @@ struct IosWindow(WindowBackend):
                         _ = self._msg0(self.cm_motion_manager, "startGyroUpdates")
             _ = configure_ios_audio_session()
             _ = set_audio_session_active(True)
+            if self.app_delegate_instance == 0 and self.app_delegate_cls != 0:
+                var del_alloc = self._msg0(self.app_delegate_cls, "alloc")
+                if del_alloc != 0:
+                    self.app_delegate_instance = self._msg0(del_alloc, "init")
+            # Instantiate CADisplayLink bound to FlintIosAppDelegate.onDisplayLink: on NSRunLoop (#032).
+            if self.ca_display_link == 0:
+                var dl_cls = self._cls("CADisplayLink")
+                var dl_target = (
+                    self.app_delegate_instance
+                    if self.app_delegate_instance != 0
+                    else self.contract.ui_view_ptr
+                )
+                var sel_tick = self._sel("onDisplayLink:")
+                if dl_cls != 0 and dl_target != 0 and sel_tick != 0:
+                    var link = self._msg2_u64_int(
+                        dl_cls, "displayLinkWithTarget:selector:", dl_target, sel_tick
+                    )
+                    if link != 0:
+                        _ = self.attach_display_link(link)
+                        var rl_cls = self._cls("NSRunLoop")
+                        var main_rl = self._msg0(rl_cls, "mainRunLoop") if rl_cls != 0 else UInt64(0)
+                        var common_mode = self._nsstring("kCFRunLoopCommonModes")
+                        if main_rl != 0 and common_mode != 0:
+                            _ = self._msg2_u64_u64(link, "addToRunLoop:forMode:", main_rl, common_mode)
+            # Register UIKeyboardWillChangeFrameNotification & AVAudioSessionInterruptionNotification observers (#032).
+            if self.app_delegate_instance != 0 and not self.notification_observers_registered:
+                var nc_cls = self._cls("NSNotificationCenter")
+                var center = self._msg0(nc_cls, "defaultCenter") if nc_cls != 0 else UInt64(0)
+                if center != 0:
+                    var kb_notif_name = self._nsstring("UIKeyboardWillChangeFrameNotification")
+                    var sel_kb = self._sel("onKeyboardWillChangeFrame:")
+                    if kb_notif_name != 0 and sel_kb != 0:
+                        self._msg4_add_observer(
+                            center, self.app_delegate_instance, sel_kb, kb_notif_name, UInt64(0)
+                        )
+                    var aud_notif_name = self._nsstring("AVAudioSessionInterruptionNotification")
+                    var sel_aud = self._sel("onAudioSessionInterruption:")
+                    if aud_notif_name != 0 and sel_aud != 0:
+                        self._msg4_add_observer(
+                            center, self.app_delegate_instance, sel_aud, aud_notif_name, UInt64(0)
+                        )
+                    self.notification_observers_registered = True
             self.refresh_thermal_and_battery()
         return True
 
@@ -1451,7 +1743,13 @@ struct IosWindow(WindowBackend):
         self.vkb.visible = visible
         self.vkb.input_type = input_type
         self.vkb.secure_entry = input_type == VKB_TYPE_PASSWORD
-        self.vkb.inset_height_px = Float32(self.height) * Float32(0.34) if visible else Float32(0.0)
+        if not visible:
+            self.vkb.inset_height_px = Float32(0.0)
+            _ib_store(_IB_KB_HEIGHT_PX_X1000, Int64(0))
+        elif _ib_load(_IB_KB_FRAME_NOTIFIED) != Int64(0):
+            # Live height delivered by UIKeyboardWillChangeFrameNotification (zero hardcoded ratio stub, #032).
+            self.vkb.inset_height_px = Float32(_ib_load(_IB_KB_HEIGHT_PX_X1000)) / Float32(1000.0)
+            self.keyboard_inset_from_notification = True
         _ib_store(_IB_VKB_VISIBLE, Int64(1 if visible else 0))
         _ib_store(_IB_VKB_KEYBOARD_TYPE, Int64(input_type))
         if self.contract.ui_view_ptr != 0 and self.fn_msg_send != 0:
@@ -1465,9 +1763,18 @@ struct IosWindow(WindowBackend):
         return self.vkb.visible
 
     def shutdown(mut self):
+        if self.notification_observers_registered and self.app_delegate_instance != 0:
+            var nc_cls = self._cls("NSNotificationCenter")
+            var center = self._msg0(nc_cls, "defaultCenter") if nc_cls != 0 else UInt64(0)
+            if center != 0:
+                _ = self._msg1_u64(center, "removeObserver:", self.app_delegate_instance)
+            self.notification_observers_registered = False
         if self.ca_display_link != 0:
             _ = self._msg0(self.ca_display_link, "invalidate")
             self.ca_display_link = 0
+        if self.app_delegate_instance != 0:
+            _ = self._msg0(self.app_delegate_instance, "release")
+            self.app_delegate_instance = 0
         if self.cm_motion_manager != 0:
             _ = self._msg0(self.cm_motion_manager, "stopAccelerometerUpdates")
             _ = self._msg0(self.cm_motion_manager, "stopGyroUpdates")

@@ -29,6 +29,7 @@ from flint.app.engine_app import (
     STAGE_LAST,
     STAGE_POST_UPDATE,
     STAGE_PRE_UPDATE,
+    STAGE_SHUTDOWN,
 )
 from flint.app.settings import GameSettings, QUALITY_HIGH
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
@@ -290,7 +291,14 @@ def add_game_plugins(mut app: EngineApp, cfg: GameRuntimeConfig):
         if (cfg.project_root.byte_length() > 0 and cfg.project_root != ".")
         else String("cvars.cfg")
     )
-    app.add_plugin(GamePresentPlugin(vsync=cfg.vsync, cvars_cfg_path=cfg_cvar_path))
+    var auto_save_cfg = (not cfg.headless) or (cfg.project_root.byte_length() > 0 and cfg.project_root != ".")
+    app.add_plugin(
+        GamePresentPlugin(
+            vsync=cfg.vsync,
+            cvars_cfg_path=cfg_cvar_path,
+            auto_save_cvars=auto_save_cfg,
+        )
+    )
     _ = register_installed_kit_plugins(app, cfg.project_root)
 
 
@@ -346,6 +354,10 @@ struct GamePresentStateResource(Resource, Movable):
     # v8/v10/v12/v13 Live unified CVarRegistry synchronization, swapchain recreate, audio & UI forwarding.
     var cvars_registered_from_settings: Bool
     var cvars_cfg_loaded_count: Int
+    var cvars_cfg_path: String
+    var cvars_auto_save: Bool
+    var cvars_last_saved_epoch: UInt64
+    var cvars_archive_saves: Int
     var audio_settings_applied: Bool
     var profile_timeline_attached: Bool
     var last_synced_quality: Int
@@ -394,6 +406,10 @@ struct GamePresentStateResource(Resource, Movable):
         self.applied_render_scale = Float32(1.0)
         self.cvars_registered_from_settings = False
         self.cvars_cfg_loaded_count = 0
+        self.cvars_cfg_path = "cvars.cfg"
+        self.cvars_auto_save = False
+        self.cvars_last_saved_epoch = UInt64(0)
+        self.cvars_archive_saves = 0
         self.audio_settings_applied = False
         self.profile_timeline_attached = False
         self.last_synced_quality = QUALITY_HIGH
@@ -555,40 +571,53 @@ def _consume_lifecycle_transition(
             renderer.surface.detach_vulkan(renderer.gpu_slot[0].vk, pause=True)
 
 
-def load_cvars_cfg(mut cvars: CVarRegistry, path: String = "cvars.cfg") -> Int:
-    """Loads `key = value` lines from `path` (default `"cvars.cfg"`) directly onto `cvars`
-    before `FLINT_CVARS` environment overrides are applied (#026). Returns count applied."""
-    if path.byte_length() == 0 or file_size(path) <= 0:
-        return 0
-    var raw = read_bytes(path)
-    if len(raw) == 0:
-        return 0
-    var src = String(unsafe_from_utf8=raw)
-    var applied = 0
-    for line_slice in src.split("\n"):
-        var line = String(line_slice.strip())
-        if (
-            line.byte_length() == 0
-            or line.startswith("#")
-            or line.startswith("//")
-            or line.startswith(";")
-        ):
-            continue
-        var eq = line.find("=")
-        if eq <= 0:
-            continue
-        var key = String(line[byte=0:eq].strip())
-        var val = String(line[byte=eq + 1:].strip())
-        if val.byte_length() >= 2 and val.startswith('"') and val.endswith('"'):
-            var unq = String(val[byte=1 : val.byte_length() - 1])
-            val = unq^
-        var idx = cvars.find(key)
-        if idx < 0:
-            continue
-        var res = cvars.set_from_text(idx, val)
-        if res[0]:
-            applied += 1
-    return applied
+def flush_cvars_archive(mut resources: Resources, force: Bool = False) -> Bool:
+    """Flushes dirty `CVAR_FLAG_ARCHIVE` CVars cleanly to disk via `CVarRegistry.save_archive` (#026)."""
+    var cv_opt = resources.get_ptr[CVarRegistry]()
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if not cv_opt or not st_opt:
+        return False
+    ref cvars = cv_opt.value()[unsafe_offset=0]
+    ref st = st_opt.value()[unsafe_offset=0]
+    if not force and not st.cvars_auto_save:
+        return False
+    if not force and not cvars.has_dirty_archive_since(st.cvars_last_saved_epoch):
+        return False
+    var path = st.cvars_cfg_path if st.cvars_cfg_path.byte_length() > 0 else String("cvars.cfg")
+    if cvars.save_archive(path):
+        st.cvars_last_saved_epoch = cvars.global_epoch
+        st.cvars_archive_saves += 1
+        return True
+    return False
+
+
+def drain_mobile_text_commits(mut st: GamePresentStateResource, mut input: InputState) -> Int:
+    """Drains queued mobile IME / `UIKeyInput` text commits & delete-backward counts from
+    attached `IosWindow` / `AndroidWindow` backends into `InputState` (#032)."""
+    var drained = 0
+    if len(st.ios_windows) > 0:
+        var txt = st.ios_windows[0].drain_text_input()
+        if txt.byte_length() > 0:
+            input.push_text_utf8(txt)
+            input.ime_commit += txt
+            drained += txt.byte_length()
+        var dels = st.ios_windows[0].drain_delete_backward_count()
+        if dels > 0:
+            input.ime_delete_before += dels
+            input.set_key(259, True)  # KEY_BACKSPACE
+            drained += dels
+    if len(st.android_windows) > 0:
+        var txt = st.android_windows[0].drain_text_input()
+        if txt.byte_length() > 0:
+            input.push_text_utf8(txt)
+            input.ime_commit += txt
+            drained += txt.byte_length()
+        var dels = st.android_windows[0].drain_delete_backward_count()
+        if dels > 0:
+            input.ime_delete_before += dels
+            input.set_key(259, True)  # KEY_BACKSPACE
+            drained += dels
+    return drained
 
 
 def sync_ui_context_accessibility_and_locale(
@@ -746,9 +775,10 @@ def _sync_mobile_telemetry_and_input(
             ui_opt.value()[unsafe_offset=0].ui,
             resources.get_ptr_mut[WindowStateResource](),
         )
-    var inp_opt = resources.get_ptr[InputStateResource]()
-    if inp_opt:
-        ref inp = inp_opt.value()[unsafe_offset=0].input
+    var inp_mut_opt = resources.get_ptr_mut[InputStateResource]()
+    if inp_mut_opt:
+        ref inp = inp_mut_opt.value()[unsafe_offset=0].input
+        _ = drain_mobile_text_commits(st, inp)
         st.active_touch_count = inp.active_touch_count()
         st.primary_touch = TouchPoint()
         for i in range(len(inp.touches)):
@@ -1134,6 +1164,9 @@ def _run_cvar_runtime_sync(mut resources: Resources):
         ui_res.applied_locale = st.applied_ui_language
         sync_ui_context_accessibility_and_locale(eff_a11y, st.applied_ui_language, ui_res.ui)
         sync_ui_context_insets(st, ui_res.ui, resources.get_ptr_mut[WindowStateResource]())
+    var inp_mut = resources.get_ptr_mut[InputStateResource]()
+    if inp_mut:
+        _ = drain_mobile_text_commits(st, inp_mut.value()[unsafe_offset=0].input)
     var rend_opt = resources.get_ptr_mut[ScalableRenderer]()
     if rend_opt:
         sync_renderer_cvars(
@@ -1142,6 +1175,11 @@ def _run_cvar_runtime_sync(mut resources: Resources):
             st,
             resources.get_ptr_mut[RenderWorld](),
         )
+    if st.cvars_auto_save and cvars.has_dirty_archive_since(st.cvars_last_saved_epoch):
+        var path = st.cvars_cfg_path if st.cvars_cfg_path.byte_length() > 0 else String("cvars.cfg")
+        if cvars.save_archive(path):
+            st.cvars_last_saved_epoch = cvars.global_epoch
+            st.cvars_archive_saves += 1
 
 
 def _sys_cvar_runtime_sync(
@@ -1152,6 +1190,16 @@ def _sys_cvar_runtime_sync(
     _ctx: Int,
 ):
     _run_cvar_runtime_sync(res_ptr[unsafe_offset=0])
+
+
+def _sys_cvar_archive_shutdown_flush(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    _ = flush_cvars_archive(res_ptr[unsafe_offset=0], force=False)
 
 
 def emit_mod_ui_overlay_primitives(mut resources: Resources) -> Int:
@@ -1462,10 +1510,17 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
     """Presents `RenderPlugin`'s frame to the game window (see module docs). Add after `RenderPlugin`."""
     var vsync: Bool
     var cvars_cfg_path: String
+    var auto_save_cvars: Bool
 
-    def __init__(out self, vsync: Bool = True, cvars_cfg_path: String = "cvars.cfg"):
+    def __init__(
+        out self,
+        vsync: Bool = True,
+        cvars_cfg_path: String = "cvars.cfg",
+        auto_save_cvars: Bool = True,
+    ):
         self.vsync = vsync
         self.cvars_cfg_path = cvars_cfg_path
+        self.auto_save_cvars = auto_save_cvars
 
     def build(self, mut app: EngineApp):
         if not app.resources.has[CVarRegistry]():
@@ -1497,14 +1552,17 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
             _ = cvars.register_int(
                 "ui.colorblind_mode", COLORBLIND_NONE, COLORBLIND_NONE, COLORBLIND_TRITAN, a11y_flags, "colorblind filter"
             )
-            # Load archived `cvars.cfg` BEFORE `FLINT_CVARS` env overrides so CLI/env wins (#026).
+            # Load archived `cvars.cfg` via CVarRegistry.load_archive BEFORE `FLINT_CVARS` env overrides (#026).
             var cfg_path = self.cvars_cfg_path if self.cvars_cfg_path.byte_length() > 0 else String("cvars.cfg")
-            var cfg_applied = load_cvars_cfg(cvars, cfg_path)
+            st.cvars_cfg_path = cfg_path
+            st.cvars_auto_save = self.auto_save_cvars
+            var cfg_applied = cvars.load_archive(cfg_path)
             if cfg_applied == 0 and cfg_path != "cvars.cfg":
-                cfg_applied = load_cvars_cfg(cvars, "cvars.cfg")
+                cfg_applied = cvars.load_archive("cvars.cfg")
             st.cvars_cfg_loaded_count = cfg_applied
             # Parse getenv("FLINT_CVARS") overrides at startup so CLI/env CVar overrides take immediate effect.
             var env_applied = cvars.apply_env("FLINT_CVARS")
+            st.cvars_last_saved_epoch = cvars.global_epoch
             if cfg_applied > 0 or env_applied > 0:
                 if set_opt:
                     _ = set_opt.value()[unsafe_offset=0].pull_from_cvars(cvars)
@@ -1559,6 +1617,13 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 _sys_emit_mod_ui_overlay,
                 exclusive=True,
                 after_system_id=mod_drain_id,
+            )
+        if _find_system_id(app, STAGE_SHUTDOWN, "flint.app.cvar_archive_shutdown_flush") < 0:
+            _ = app.add_system(
+                STAGE_SHUTDOWN,
+                "flint.app.cvar_archive_shutdown_flush",
+                _sys_cvar_archive_shutdown_flush,
+                exclusive=True,
             )
         if _find_system_id(app, STAGE_LAST, "flint.app.game_present") >= 0:
             return

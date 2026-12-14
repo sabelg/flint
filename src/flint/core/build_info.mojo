@@ -1,29 +1,49 @@
 """The build stamp: which commit, whether the tree had changes, which Mojo.
 
-`tools/build.sh` writes `core/build_stamp.mojo` before compiling anything, so
-every binary knows the source it was built from. The stamp goes into
-screenshots (a PNG text chunk), replay headers, saves, crash reports and the
-performance history, so any of those can be traced back to its build.
+Post-link binary metadata carries the build stamp without requiring a generated
+compile-time `.mojo` file (so incremental caches and `.mojoc` layers never bust):
+  - Linux: ELF `.note.flint.stamp` (`PT_NOTE`, owner `"FLINT"`, type `0x464C4E54`)
+  - macOS: Mach-O `__DATA,__flint_stamp` section or `LC_NOTE` (`"FLINT"`)
+  - Windows: PE `.flntstmp` section
+Falls back cleanly to `env_value("FLINT_BUILD_STAMP")` and `"dev mojo 1.2.0"`.
+The stamp goes into screenshots (a PNG text chunk), replay headers, saves, crash
+reports and the performance history, so any of those can be traced back to its build.
 """
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
-from flint.core.build_stamp import BUILD_COMMIT, BUILD_DIRTY, BUILD_MOJO
+from flint.platform.os import env_value
 
 comptime STAMP_MAX_BYTES: Int = 96  # what saves and replay headers reserve for it
 comptime FLINT_VERSION_MAJOR: Int = 5
 comptime FLINT_VERSION_MINOR: Int = 0
 comptime FLINT_VERSION_PATCH: Int = 0
 comptime FLINT_ENGINE_VERSION: String = "5.0.0"
+comptime FLINT_DEFAULT_BUILD_STAMP: String = "dev mojo 1.2.0"
 comptime FLINT_ELF_NOTE_SECTION: String = ".note.flint.stamp"
 comptime FLINT_ELF_NOTE_OWNER: String = "FLINT"
 comptime FLINT_ELF_NOTE_TYPE: UInt32 = 0x464C4E54  # "FLNT"
+comptime FLINT_MACHO_STAMP_SEGMENT: String = "__DATA"
+comptime FLINT_MACHO_STAMP_SECTION: String = "__flint_stamp"
+comptime FLINT_PE_STAMP_SECTION: String = ".flntstmp"
 comptime _ELF_PT_NOTE: UInt32 = 4
 comptime _ELF64_PHDR_BYTES: Int = 56
+comptime _MACHO_MAGIC_64: UInt32 = 0xFEEDFACF
+comptime _MACHO_LC_SEGMENT_64: UInt32 = 0x19
+comptime _MACHO_LC_NOTE: UInt32 = 0x31
+
+
+def _build_commit_clean() -> String:
+    """Short commit without any `+dirty` suffix."""
+    var c = build_commit()
+    var plus = c.find("+")
+    if plus > 0:
+        return String(c[byte=0:plus])
+    return c^
 
 
 def flint_version_pin() -> String:
     """Canonical engine version + commit pin (`5.0.0+<commit>`)."""
-    return String(FLINT_ENGINE_VERSION) + "+" + String(BUILD_COMMIT)
+    return String(FLINT_ENGINE_VERSION) + "+" + _build_commit_clean()
 
 
 def _trim_toml_span(bytes: Span[UInt8, _], start: Int, end: Int) -> String:
@@ -216,11 +236,12 @@ def check_flint_version_pin(pin: String) -> Tuple[Bool, String]:
 
     var cb = commit_part.as_bytes()
     var clean_commit = _trim_toml_span(cb, 0, len(cb))
+    var cur_commit = _build_commit_clean()
     if (
         clean_commit.byte_length() > 0
         and clean_commit != "dirty"
-        and String(BUILD_COMMIT) != "dev"
-        and clean_commit != String(BUILD_COMMIT)
+        and cur_commit != "dev"
+        and clean_commit != cur_commit
     ):
         return (
             False,
@@ -235,10 +256,14 @@ def check_flint_version_pin(pin: String) -> Tuple[Bool, String]:
 
 
 def build_commit() -> String:
-    """The short commit, with "+dirty" when the tree had uncommitted changes."""
-    comptime if BUILD_DIRTY:
-        return String(BUILD_COMMIT) + "+dirty"
-    return String(BUILD_COMMIT)
+    """The short commit (with `+dirty` when stamped dirty), extracted from `build_stamp()`."""
+    var stamp = build_stamp()
+    var sp = stamp.find(" ")
+    if sp > 0:
+        return String(stamp[byte=0:sp])
+    if stamp.byte_length() > 0:
+        return stamp^
+    return String("dev")
 
 
 @always_inline
@@ -415,16 +440,314 @@ def read_elf_note_flint_stamp() -> String:
         return String()
 
 
+@always_inline
+def _note_read_u16_addr(addr: Int) -> UInt16:
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    return UInt16(p[unsafe_offset=0]) | (UInt16(p[unsafe_offset=1]) << 8)
+
+
+@always_inline
+def _note_read_u64_addr(addr: Int) -> UInt64:
+    var lo = UInt64(_note_read_u32_addr(addr))
+    var hi = UInt64(_note_read_u32_addr(addr + 4))
+    return lo | (hi << 32)
+
+
+def _sanitize_stamp_mem(base_addr: Int, byte_len: Int) -> String:
+    """Reads up to `STAMP_MAX_BYTES` printable ASCII bytes (stopping at NUL/newline) from `base_addr`."""
+    if base_addr == 0 or byte_len <= 0:
+        return String()
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=base_addr)
+    var cap = min(byte_len, STAMP_MAX_BYTES)
+    var out = List[UInt8](capacity=cap)
+    for i in range(cap):
+        var b = p[unsafe_offset=i]
+        if b == 0 or b == 10 or b == 13:
+            break
+        if b >= 32 and b <= 126:
+            out.append(b)
+        else:
+            return String()
+    if len(out) == 0:
+        return String()
+    var trimmed = _trim_toml_span(out, 0, len(out))
+    return trimmed^
+
+
+def _mem_name_eq(addr: Int, max_len: Int, expected: String) -> Bool:
+    """Compares a fixed-width NUL-padded section/segment/owner name at `addr` with `expected`."""
+    var eb = expected.as_bytes()
+    var n = len(eb)
+    if n > max_len:
+        return False
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=addr)
+    for i in range(n):
+        if p[unsafe_offset=i] != eb[i]:
+            return False
+    if n < max_len and p[unsafe_offset=n] != 0:
+        return False
+    return True
+
+
+def parse_macho_flint_stamp(macho_bytes: List[UInt8]) -> String:
+    """Parses a 64-bit Mach-O binary buffer for `__DATA,__flint_stamp` or `LC_NOTE` (`FLINT`)."""
+    var total = len(macho_bytes)
+    if total < 32:
+        return String()
+    var base = Int(macho_bytes.unsafe_ptr())
+    if _note_read_u32_addr(base) != _MACHO_MAGIC_64:
+        _ = len(macho_bytes)
+        return String()
+    var ncmds = Int(_note_read_u32_addr(base + 16))
+    var sizeofcmds = Int(_note_read_u32_addr(base + 20))
+    if ncmds <= 0 or sizeofcmds <= 0 or 32 + sizeofcmds > total:
+        _ = len(macho_bytes)
+        return String()
+    var off = 32
+    var cmd_end = 32 + sizeofcmds
+    for _ in range(ncmds):
+        if off + 8 > cmd_end:
+            break
+        var cmd = _note_read_u32_addr(base + off)
+        var cmdsize = Int(_note_read_u32_addr(base + off + 4))
+        if cmdsize < 8 or off + cmdsize > cmd_end:
+            break
+        if cmd == _MACHO_LC_SEGMENT_64 and cmdsize >= 72:
+            if _mem_name_eq(base + off + 8, 16, FLINT_MACHO_STAMP_SEGMENT):
+                var nsects = Int(_note_read_u32_addr(base + off + 64))
+                var sec_off = off + 72
+                for _ in range(nsects):
+                    if sec_off + 80 > off + cmdsize:
+                        break
+                    if _mem_name_eq(base + sec_off, 16, FLINT_MACHO_STAMP_SECTION):
+                        var sec_size = Int(_note_read_u64_addr(base + sec_off + 40))
+                        var sec_file_off = Int(_note_read_u32_addr(base + sec_off + 48))
+                        if sec_size > 0 and sec_file_off >= 0 and sec_file_off + sec_size <= total:
+                            var stamp = _sanitize_stamp_mem(base + sec_file_off, sec_size)
+                            _ = len(macho_bytes)
+                            if stamp.byte_length() > 0:
+                                return stamp^
+                    sec_off += 80
+        elif cmd == _MACHO_LC_NOTE and cmdsize >= 40:
+            if (
+                _mem_name_eq(base + off + 8, 16, FLINT_ELF_NOTE_OWNER)
+                or _mem_name_eq(base + off + 8, 16, "flint.stamp")
+            ):
+                var note_off = Int(_note_read_u64_addr(base + off + 24))
+                var note_sz = Int(_note_read_u64_addr(base + off + 32))
+                if note_sz > 0 and note_off >= 0 and note_off + note_sz <= total:
+                    var stamp = _sanitize_stamp_mem(base + note_off, note_sz)
+                    _ = len(macho_bytes)
+                    if stamp.byte_length() > 0:
+                        return stamp^
+        off += cmdsize
+    _ = len(macho_bytes)
+    return String()
+
+
+def read_macho_flint_stamp() -> String:
+    """Reads a post-link Mach-O `__DATA,__flint_stamp` section or `LC_NOTE` on macOS."""
+    comptime if CompilationTarget.is_macos():
+        var mh = external_call["_dyld_get_image_header", Int](UInt32(0))
+        if mh == 0:
+            return String()
+        var seg_name = String(FLINT_MACHO_STAMP_SEGMENT)
+        var sec_name = String(FLINT_MACHO_STAMP_SECTION)
+        var sec_sz = UInt64(0)
+        var sec_ptr = external_call["getsectiondata", Int](
+            mh,
+            seg_name.as_c_string_span(),
+            sec_name.as_c_string_span(),
+            Pointer(to=sec_sz),
+        )
+        _ = seg_name.byte_length()
+        _ = sec_name.byte_length()
+        if sec_ptr != 0 and sec_sz > UInt64(0):
+            var s = _sanitize_stamp_mem(sec_ptr, Int(sec_sz))
+            if s.byte_length() > 0:
+                return s^
+        # Fallback: inspect in-memory LC_SEGMENT_64 / LC_NOTE headers directly.
+        if _note_read_u32_addr(mh) != _MACHO_MAGIC_64:
+            return String()
+        var slide = external_call["_dyld_get_image_vmaddr_slide", Int](UInt32(0))
+        var ncmds = Int(_note_read_u32_addr(mh + 16))
+        var sizeofcmds = Int(_note_read_u32_addr(mh + 20))
+        var off = 32
+        var cmd_end = 32 + sizeofcmds
+        for _ in range(ncmds):
+            if off + 8 > cmd_end:
+                break
+            var cmd = _note_read_u32_addr(mh + off)
+            var cmdsize = Int(_note_read_u32_addr(mh + off + 4))
+            if cmdsize < 8 or off + cmdsize > cmd_end:
+                break
+            if cmd == _MACHO_LC_SEGMENT_64 and cmdsize >= 72:
+                if _mem_name_eq(mh + off + 8, 16, FLINT_MACHO_STAMP_SEGMENT):
+                    var nsects = Int(_note_read_u32_addr(mh + off + 64))
+                    var sec_off = off + 72
+                    for _ in range(nsects):
+                        if sec_off + 80 > off + cmdsize:
+                            break
+                        if _mem_name_eq(mh + sec_off, 16, FLINT_MACHO_STAMP_SECTION):
+                            var vmaddr = Int(_note_read_u64_addr(mh + sec_off + 32))
+                            var sz = Int(_note_read_u64_addr(mh + sec_off + 40))
+                            if vmaddr != 0 and sz > 0:
+                                var s = _sanitize_stamp_mem(vmaddr + slide, sz)
+                                if s.byte_length() > 0:
+                                    return s^
+                        sec_off += 80
+            off += cmdsize
+        return String()
+    else:
+        return String()
+
+
+def _pe_section_matches_stamp(
+    img_base: Int,
+    sh_addr: Int,
+    strtab_addr: Int,
+    strtab_len: Int,
+) -> Bool:
+    """Matches a PE/COFF 8-byte section header name against `.flntstmp` (8-byte prefix `.flntstm`
+    or COFF `/<offset>` long-name string table reference)."""
+    if _mem_name_eq(sh_addr, 8, ".flntstm"):
+        return True
+    if strtab_addr == 0 or strtab_len <= 4:
+        return False
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=sh_addr)
+    if p[unsafe_offset=0] != 47:  # '/'
+        return False
+    var str_off = 0
+    var digits = 0
+    for i in range(1, 8):
+        var b = p[unsafe_offset=i]
+        if b == 0:
+            break
+        if b < 48 or b > 57:
+            return False
+        str_off = str_off * 10 + Int(b - 48)
+        digits += 1
+    if digits == 0 or str_off < 4 or str_off >= strtab_len:
+        return False
+    var max_rem = strtab_len - str_off
+    return _mem_name_eq(strtab_addr + str_off, max_rem, FLINT_PE_STAMP_SECTION)
+
+
+def parse_pe_flint_stamp(pe_bytes: List[UInt8]) -> String:
+    """Parses a PE/COFF binary buffer for the `.flntstmp` post-link stamp section
+    (supporting both 8-byte truncated `.flntstm` and COFF `/<offset>` long names)."""
+    var total = len(pe_bytes)
+    if total < 64:
+        return String()
+    var base = Int(pe_bytes.unsafe_ptr())
+    var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=base)
+    if p[unsafe_offset=0] != 77 or p[unsafe_offset=1] != 90:  # 'M', 'Z'
+        _ = len(pe_bytes)
+        return String()
+    var pe_off = Int(_note_read_u32_addr(base + 60))
+    if pe_off < 64 or pe_off + 24 > total:
+        _ = len(pe_bytes)
+        return String()
+    if (
+        p[unsafe_offset=pe_off] != 80
+        or p[unsafe_offset=pe_off + 1] != 69
+        or p[unsafe_offset=pe_off + 2] != 0
+        or p[unsafe_offset=pe_off + 3] != 0
+    ):
+        _ = len(pe_bytes)
+        return String()
+    var num_sections = Int(_note_read_u16_addr(base + pe_off + 6))
+    var symtab_ptr = Int(_note_read_u32_addr(base + pe_off + 12))
+    var num_syms = Int(_note_read_u32_addr(base + pe_off + 16))
+    var strtab_off = symtab_ptr + num_syms * 18 if (symtab_ptr > 0 and num_syms >= 0) else 0
+    var strtab_addr = (base + strtab_off) if (strtab_off > 0 and strtab_off + 4 <= total) else 0
+    var strtab_len = (total - strtab_off) if strtab_addr != 0 else 0
+    var opt_hdr_sz = Int(_note_read_u16_addr(base + pe_off + 20))
+    var sec_table = pe_off + 24 + opt_hdr_sz
+    for i in range(num_sections):
+        var sh = sec_table + i * 40
+        if sh + 40 > total:
+            break
+        if _pe_section_matches_stamp(base, base + sh, strtab_addr, strtab_len):
+            var raw_sz = Int(_note_read_u32_addr(base + sh + 16))
+            var raw_ptr = Int(_note_read_u32_addr(base + sh + 20))
+            if raw_sz > 0 and raw_ptr >= 0 and raw_ptr + raw_sz <= total:
+                var stamp = _sanitize_stamp_mem(base + raw_ptr, raw_sz)
+                _ = len(pe_bytes)
+                if stamp.byte_length() > 0:
+                    return stamp^
+    _ = len(pe_bytes)
+    return String()
+
+
+def read_pe_flint_stamp() -> String:
+    """Reads a post-link PE `.flntstmp` section from the loaded executable image on Windows."""
+    comptime if (not CompilationTarget.is_linux()) and (not CompilationTarget.is_macos()):
+        var img_base = external_call["GetModuleHandleA", Int](Int(0))
+        if img_base == 0:
+            return String()
+        var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=img_base)
+        if p[unsafe_offset=0] != 77 or p[unsafe_offset=1] != 90:
+            return String()
+        var pe_off = Int(_note_read_u32_addr(img_base + 60))
+        if pe_off < 64 or pe_off > 65536:
+            return String()
+        if (
+            p[unsafe_offset=pe_off] != 80
+            or p[unsafe_offset=pe_off + 1] != 69
+            or p[unsafe_offset=pe_off + 2] != 0
+            or p[unsafe_offset=pe_off + 3] != 0
+        ):
+            return String()
+        var num_sections = Int(_note_read_u16_addr(img_base + pe_off + 6))
+        var opt_hdr_sz = Int(_note_read_u16_addr(img_base + pe_off + 20))
+        var sec_table = pe_off + 24 + opt_hdr_sz
+        for i in range(num_sections):
+            var sh = sec_table + i * 40
+            if _pe_section_matches_stamp(img_base, img_base + sh, 0, 0):
+                var virt_sz = Int(_note_read_u32_addr(img_base + sh + 8))
+                var virt_rva = Int(_note_read_u32_addr(img_base + sh + 12))
+                var raw_sz = Int(_note_read_u32_addr(img_base + sh + 16))
+                var eff_sz = virt_sz if virt_sz > 0 else raw_sz
+                if virt_rva > 0 and eff_sz > 0:
+                    var stamp = _sanitize_stamp_mem(img_base + virt_rva, eff_sz)
+                    if stamp.byte_length() > 0:
+                        return stamp^
+        return String()
+    else:
+        return String()
+
+
+def read_binary_flint_stamp() -> String:
+    """Reads the post-link build stamp embedded in the running binary:
+    ELF `.note.flint.stamp` (Linux), Mach-O `__DATA,__flint_stamp`/`LC_NOTE` (macOS),
+    or PE `.flntstmp` (Windows)."""
+    comptime if CompilationTarget.is_linux():
+        return read_elf_note_flint_stamp()
+    elif CompilationTarget.is_macos():
+        return read_macho_flint_stamp()
+    else:
+        return read_pe_flint_stamp()
+
+
 def build_stamp() -> String:
-    """One line: "<commit>[+dirty] mojo <version>". Prefers a post-link `.note.flint.stamp`
-    ELF note when present via `dl_iterate_phdr`, falling back to `build_stamp.mojo`."""
-    var note = read_elf_note_flint_stamp()
-    if note.byte_length() > 0:
-        return note^
-    var text = build_commit() + " mojo " + String(BUILD_MOJO)
-    if text.byte_length() > STAMP_MAX_BYTES:
-        return String(text[byte=0:STAMP_MAX_BYTES])
-    return text^
+    """One line: "<commit>[+dirty] mojo <version>". Reads post-link binary metadata
+    (ELF `.note.flint.stamp`, Mach-O `__DATA,__flint_stamp`/`LC_NOTE`, PE `.flntstmp`),
+    falling back cleanly to `env_value("FLINT_BUILD_STAMP")` and `"dev mojo 1.2.0"`."""
+    var bin_stamp = read_binary_flint_stamp()
+    if bin_stamp.byte_length() > 0:
+        if bin_stamp.byte_length() > STAMP_MAX_BYTES:
+            return String(bin_stamp[byte=0:STAMP_MAX_BYTES])
+        return bin_stamp^
+    var env_stamp = env_value("FLINT_BUILD_STAMP")
+    if env_stamp.byte_length() > 0:
+        var eb = env_stamp.as_bytes()
+        var trimmed = _trim_toml_span(eb, 0, len(eb))
+        if trimmed.byte_length() > 0:
+            if trimmed.byte_length() > STAMP_MAX_BYTES:
+                return String(trimmed[byte=0:STAMP_MAX_BYTES])
+            return trimmed^
+    return String(FLINT_DEFAULT_BUILD_STAMP)
 
 
 def stamp_words(stamp: String) -> List[Int32]:
