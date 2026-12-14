@@ -91,6 +91,7 @@ class VisualReview(Model):
     observation: Label
     comparison: Id
     orbit: Id
+    recording: Id | None = None
     renderer: Label
     load_seconds: float = Field(ge=0, le=3600)
     orbit_fps: float | None = Field(default=None, gt=0, le=2000)
@@ -868,8 +869,9 @@ def record_visual_review(body: VisualReview, key: Id, project: OwnedProject):
         for asset, types in (
             (body.comparison, ("image/png", "image/jpeg")),
             (body.orbit, ("image/webp",)),
+            (body.recording, ("video/mp4",)),
         ):
-            if one(conn, "assets", project, asset)["media"] not in types:
+            if asset is not None and one(conn, "assets", project, asset)["media"] not in types:
                 raise HTTPException(422, "Unexpected evidence media")
         encoded = body.model_dump_json()
         found = conn.execute(

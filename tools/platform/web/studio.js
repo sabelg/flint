@@ -543,8 +543,10 @@ async function refresh() {
         card.append(make("p", r.observation));
         for (const [label, id] of [
           ["Comparativa visual", r.comparison],
-          ["Grabación de la órbita", r.orbit],
+          ["Órbita completa", r.orbit],
+          ["Vídeo de manipulación", r.recording],
         ]) {
+          if (!id) continue;
           const a = make("a", label);
           a.href = path + "/assets/" + id;
           links.prepend(a);

@@ -93,7 +93,7 @@ Las rutas de la tabla son relativas a `/v1/projects/{project}`. El esquema compl
 | `POST /metric-models` | Trabajo y GLB originales, dos puntos en su espacio y distancia medida en mm. Publica una versión con escala métrica y conserva la referencia. Una medida establece escala uniforme; la validación dimensional necesita medidas independientes. |
 | `POST /gaussian-splats` | Admite `resume_job`, `steps`, `max_splats` y `sh_degree` 0 o 1. La recuperación Brush desde PLY restaura los parámetros de gaussianas e inicializa de nuevo el optimizador. |
 | `POST /jobs/{job}/opening-views` | Guarda la posición, objetivo, vertical y campo de visión para la apertura. Las posiciones anteriores permanecen versionadas. La cámara fotográfica se puede seleccionar por separado. |
-| `POST /jobs/{job}/visual-reviews` | Registra una comparación JPEG/PNG, una órbita WebP, observaciones y mediciones del visor. Los permisos del proyecto protegen estas evidencias. |
+| `POST /jobs/{job}/visual-reviews` | Registra una comparación JPEG/PNG, una órbita WebP, una grabación MP4 opcional, observaciones y mediciones del visor. Los permisos del proyecto protegen estas evidencias. |
 
 El SDK añade `camera("side")`, `lighting("product")`, `orbit(45)`, `zoom(0.8)` y `component("left", 0.6)`. Los eventos `flint-design`, `flint-proposal` y `flint-scale` permiten al cliente guardar la edición como otra versión desde su backend. Para una escena híbrida, importa un GLB y un splat compacto con el mismo marco y `metadata.alignment="shared-coordinate-frame"`. Las mallas opacas y gaussianas comparten el búfer de profundidad de WebGL 2. Los materiales transparentes complejos requieren evaluación por recurso.
 
@@ -110,3 +110,5 @@ Para transferir el Honda desde el Mac, copia `tools/automotive/transfer-honda.sh
 La captura web actual admite fotos, vídeo y sectores manuales. Los paquetes RGB-D registrados se procesan mediante el contrato de profundidad de la API. ARKit y ARCore exponen capacidades de profundidad en dispositivos compatibles; la prueba nativa requiere el dispositivo físico. [ARKit](https://developer.apple.com/documentation/arkit/displaying-a-point-cloud-using-scene-depth) · [ARCore Depth](https://developers.google.com/ar/develop/depth)
 
 Los resultados y las limitaciones reproducibles de esta fase están en el [informe de ensayos](../../docs/research/platform-phase-ii.md).
+
+Las cámaras de referencia, la paridad de Yokohama y la batería de regresiones del visor se describen en [Restauración gráfica de Flint Studio](../../docs/research/graphics-restoration.md).
