@@ -136,6 +136,41 @@ class PlatformIntegration(unittest.TestCase):
             404,
         )
 
+    def test_ground_control_with_independent_check(self):
+        from .aerial import ground_alignment
+
+        def point(name, xyz):
+            x, y, z = xyz
+            return dict(
+                name=name,
+                local_xyz=xyz,
+                east_north_height_m=[400000 - 2 * y, 4500000 + 2 * x, 300 + 2 * z],
+            )
+
+        fit = [
+            point(str(i), xyz)
+            for i, xyz in enumerate([(0, 0, 0), (9, 0, 1), (0, 12, 0), (2, 3, 5)])
+        ]
+        check = point("independent", (5, 8, 1))
+        check["east_north_height_m"][0] += 3
+        check["east_north_height_m"][2] -= 0.4
+        controls = dict(
+            epsg=26917,
+            vertical_reference="Synthetic metric heights",
+            source="Generated control",
+            fit=fit,
+            check=[check],
+        )
+        scale, _, _, crs, metrics = ground_alignment(controls)
+        self.assertAlmostEqual(scale, 2)
+        self.assertEqual(crs, "EPSG:26917")
+        self.assertAlmostEqual(metrics["ground_horizontal_rmse_m"], 3)
+        self.assertAlmostEqual(metrics["ground_vertical_rmse_m"], 0.4)
+        with self.assertRaises(ValueError):
+            ground_alignment(controls | {"check": [fit[0]]})
+        with self.assertRaises(ValueError):
+            ground_alignment(controls | {"epsg": 4326})
+
     def test_login_code_and_origin(self):
         with self.store.db() as conn:
             code = self.store.issue_session(conn, "b", "code", 300)

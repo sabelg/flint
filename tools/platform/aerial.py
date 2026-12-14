@@ -22,10 +22,94 @@ def similarity(src, dst):
     u, s, vh = np.linalg.svd(a.T @ b)
     sign = np.sign(np.linalg.det(u @ vh))
     rot = (u * np.array([1, 1, sign])) @ vh
+    if s[0] <= 0 or s[1] < s[0] * 0.001:
+        raise ValueError("Reference geometry does not constrain a similarity transform")
     scale = float((s @ [1, 1, sign]) / (a * a).sum())
-    if s[1] < s[0] * 0.001 or scale <= 0:
-        raise ValueError("Camera centres do not constrain an aerial alignment")
     return scale, rot, dst.mean(0) - scale * src.mean(0) @ rot
+
+
+def ground_alignment(control):
+    crs = rasterio.crs.CRS.from_epsg(control["epsg"])
+    if not crs.is_projected or abs(crs.linear_units_factor[1] - 1.0) > 1e-9:
+        raise ValueError("Ground coordinates must use a projected CRS with metre units")
+    fit, check = control["fit"], control["check"]
+    for key in ("name", "local_xyz", "east_north_height_m"):
+        values = [
+            str(row[key]) if key == "name" else tuple(row[key]) for row in fit + check
+        ]
+        if len(set(values)) != len(values):
+            raise ValueError("Use distinct control and check points")
+
+    def arrays(rows):
+        return [
+            np.array([row[key] for row in rows], float)
+            for key in ("local_xyz", "east_north_height_m")
+        ]
+
+    scale, rot, offset = similarity(*arrays(fit))
+    source, target = arrays(check)
+    residual = scale * source @ rot + offset - target
+    return (
+        scale,
+        rot,
+        offset,
+        crs.to_string(),
+        {
+            "vertical_reference": control["vertical_reference"],
+            "reference": "supplied ground control",
+            "reference_source": control["source"],
+            "fit_ground_points": len(fit),
+            "ground_checkpoints": len(check),
+            "ground_horizontal_rmse_m": float(
+                np.sqrt(np.mean(np.sum(residual[:, :2] ** 2, axis=1)))
+            ),
+            "ground_vertical_rmse_m": float(np.sqrt(np.mean(residual[:, 2] ** 2))),
+            "checkpoint_residuals_m": {
+                r["name"]: d.tolist() for r, d in zip(check, residual)
+            },
+            "terrain_accuracy": "residuals at supplied checkpoints only",
+        },
+    )
+
+
+def gps_alignment(views):
+    if len(views) < 8:
+        raise ValueError(
+            "At least eight registered geotagged views with altitude required"
+        )
+    lon, lat, alt = np.array(
+        [[v[0]["longitude"], v[0]["latitude"], v[0]["altitude_exif_m"]] for v in views]
+    ).T
+    zone = min(60, int(np.floor((np.median(lon) + 180) / 6)) + 1)
+    crs = f"EPSG:{(32600 if np.median(lat) >= 0 else 32700) + zone}"
+    east, north = transform("EPSG:4326", crs, lon.tolist(), lat.tolist())
+    gps = np.column_stack((east, north, alt))
+    centres = np.array([v[3] for v in views])
+    check = np.arange(len(gps)) % 4 == 2
+    scale, rot, offset = similarity(centres[~check], gps[~check])
+    residual = scale * centres[check] @ rot + offset - gps[check]
+    xy_rmse = float(np.sqrt(np.mean(np.sum(residual[:, :2] ** 2, axis=1))))
+    z_rmse = float(np.sqrt(np.mean(residual[:, 2] ** 2)))
+    span = np.ptp(gps[:, :2], axis=0).max()
+    if xy_rmse > span * 0.15 or z_rmse > span * 0.15:
+        raise ValueError(
+            "Held-out camera GPS alignment inconsistent with flight extent"
+        )
+    return (
+        scale,
+        rot,
+        offset,
+        crs,
+        {
+            "vertical_reference": "EXIF altitude, datum unknown",
+            "check_cameras": int(check.sum()),
+            "camera_gps_horizontal_rmse_m": xy_rmse,
+            "camera_gps_vertical_rmse_m": z_rmse,
+            "ground_checkpoints": 0,
+            "terrain_accuracy": "unknown",
+            "reference": "camera GPS only",
+        },
+    )
 
 
 def aerial(spec, inputs):
@@ -47,11 +131,14 @@ def aerial(spec, inputs):
         points = np.loadtxt(
             io.BytesIO(archive.read("points3D.txt")), usecols=(1, 2, 3, 7), ndmin=2
         )
+    control = spec.get("ground_control")
     views = []
     for row in sorted(rows, key=lambda s: s.split()[-1]):
         tokens = row.split()
         fr = frames[tokens[-1]]
-        if not all(k in fr for k in ("latitude", "longitude", "altitude_exif_m")):
+        if not control and not all(
+            k in fr for k in ("latitude", "longitude", "altitude_exif_m")
+        ):
             continue
         cam = cameras[int(tokens[8])]
         if cam[0] != "SIMPLE_RADIAL":
@@ -60,28 +147,12 @@ def aerial(spec, inputs):
         rot = Rotation.from_quat([x, y, z, w]).as_matrix()
         t = np.asarray(tokens[5:8], float)
         views.append((fr, rot, t, -t @ rot, list(map(float, cam[1:]))))
-    if len(views) < 8:
-        raise ValueError(
-            "At least eight registered geotagged views with altitude required"
-        )
-    lon, lat, alt = np.array(
-        [[v[0]["longitude"], v[0]["latitude"], v[0]["altitude_exif_m"]] for v in views]
-    ).T
-    zone = int(np.floor((np.median(lon) + 180) / 6)) + 1
-    crs = f"EPSG:{(32600 if np.median(lat) >= 0 else 32700) + zone}"
-    east, north = transform("EPSG:4326", crs, lon.tolist(), lat.tolist())
-    gps = np.column_stack((east, north, alt))
-    centres = np.array([v[3] for v in views])
-    check = np.arange(len(gps)) % 4 == 2
-    scale, rot, offset = similarity(centres[~check], gps[~check])
-    residual = scale * centres[check] @ rot + offset - gps[check]
-    xy_rmse = float(np.sqrt(np.mean(np.sum(residual[:, :2] ** 2, axis=1))))
-    z_rmse = float(np.sqrt(np.mean(residual[:, 2] ** 2)))
-    span = np.ptp(gps[:, :2], axis=0).max()
-    if xy_rmse > span * 0.15 or z_rmse > span * 0.15:
-        raise ValueError(
-            "Held-out camera GPS alignment inconsistent with flight extent"
-        )
+    if not views:
+        raise ValueError("At least one registered source photograph required")
+    if control:
+        scale, rot, offset, crs, evidence = ground_alignment(control)
+    else:
+        scale, rot, offset, crs, evidence = gps_alignment(views)
     p = points[points[:, 3] <= 2, :3] * scale @ rot + offset
     if len(p) < 30:
         raise ValueError("Insufficient supported landmarks")
@@ -162,7 +233,7 @@ def aerial(spec, inputs):
     ) as dst:
         dst.write(elevation.reshape(height, width), 1)
         dst.update_tags(
-            vertical_reference="EXIF altitude; datum unknown",
+            vertical_reference=evidence["vertical_reference"],
             product="Sparse interpolated visible surface",
         )
     rgb = np.zeros((height * width, 3), np.uint8)
@@ -194,14 +265,8 @@ def aerial(spec, inputs):
         "representation": "orthoprojected sparse visible surface",
         "mesh_units": "m",
         "crs": crs,
-        "vertical_reference": "EXIF altitude, datum unknown",
+        **evidence,
         "origin_easting_northing_height": origin.tolist(),
         "grid_spacing_m": cell,
         "supported_cell_fraction": float(valid.mean()),
-        "check_cameras": int(check.sum()),
-        "camera_gps_horizontal_rmse_m": xy_rmse,
-        "camera_gps_vertical_rmse_m": z_rmse,
-        "ground_checkpoints": 0,
-        "terrain_accuracy": "unknown",
-        "reference": "camera GPS only",
     }

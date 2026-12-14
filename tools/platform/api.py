@@ -98,9 +98,24 @@ class GaussianStudy(Model):
     quality: Literal["preview", "standard", "ultra"] = "standard"
 
 
+class ControlPoint(Model):
+    name: Label
+    local_xyz: tuple[float, float, float]
+    east_north_height_m: tuple[float, float, float]
+
+
+class SurveyControl(Model):
+    epsg: int = Field(ge=1, le=999999)
+    vertical_reference: Label
+    source: Label
+    fit: list[ControlPoint] = Field(min_length=3, max_length=200)
+    check: list[ControlPoint] = Field(min_length=1, max_length=200)
+
+
 class Aerial(Model):
     reconstruction: Id
     cell_m: float = Field(ge=0.1, le=100)
+    ground_control: SurveyControl | None = None
 
 
 class Terrain(Analysis):
