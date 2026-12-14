@@ -543,6 +543,9 @@ def customization(spec, inputs):
         visual=trimesh.visual.TextureVisuals(uv=uv, material=material),
     )
     scene = trimesh.Scene()
+    side.vertex_normals = np.tile(
+        np.column_stack((np.sin(theta), np.zeros_like(theta), np.cos(theta))), (2, 1)
+    )
     scene.add_geometry(side, node_name="Printable wall")
     for level in (0, 1):
         ring = np.asarray(verts[level * n : level * n + segments])

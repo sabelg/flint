@@ -101,6 +101,8 @@
     {
       "imports": {
         "three": "/three/build/three.module.js",
+        "three/webgpu": "/three/build/three.webgpu.js",
+        "three/tsl": "/three/build/three.tsl.js",
         "three/addons/": "/three/examples/jsm/"
       }
     }
@@ -108,7 +110,8 @@
   <main>
     <canvas></canvas>
     <aside>
-      <strong>Flint</strong> / <span id="label">Cargando modelo…</span>
+      <strong id="backend" title="Backend de renderizado">Flint</strong> /
+      <span id="label">Cargando modelo…</span>
     </aside>
     <nav id="viewtools">
       <select id="layers" hidden aria-label="Representación">
@@ -132,7 +135,8 @@
       ><button id="full" title="Pantalla completa">⛶</button>
     </nav>
     <footer>
-      <button id="frame">Encuadrar</button
+      <button id="png4k" title="Exportar imagen a 3840 × 2160">PNG 4K</button
+      ><button id="frame">Encuadrar</button
       ><button
         id="walk"
         aria-pressed="false"

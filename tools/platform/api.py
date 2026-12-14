@@ -2,6 +2,7 @@
 
 import json
 import os
+import re
 import shutil
 import time
 from collections import defaultdict, deque
@@ -392,7 +393,7 @@ def capabilities():
             "articulation": "affine covariance transform on a synthetic hinge",
             "terrain": "projected metre GeoTIFF contours, slope, profiles and cut/fill",
             "customization": "dimensioned cylindrical preview",
-            "viewer": "WebGL 2 GLB and compact splats",
+            "viewer": "WebGL 2 meshes, hybrid splats and PLATEAU. WebGPU photographic meshes on compatible secure clients",
         },
         "unavailable": [
             "native phone poses",
@@ -972,6 +973,14 @@ def download(
 
 
 def visual_files(result):
+    if result.get("scene_profile") == "plateau-twilight-v1":
+        return {
+            n: k
+            for n, k in result["files"].items()
+            if n
+            in {"manifest.json", "sky_sunset.jpg", "hero_props.bin", "hero_brick.webp"}
+            or re.fullmatch(r"c_[0-9]+\.bin|tex_[0-9]+_[0-9]+\.webp", n)
+        }
     return {
         n: k
         for n, k in result["files"].items()
@@ -1019,8 +1028,14 @@ def view_manifest(project: Id, key: Id, req: Request):
         ).fetchone()
         if saved:
             presentation["opening_view"] = json.loads(saved[0])
+        if (store.ROOT / "lighting/studio-small-09.hdr").is_file():
+            presentation["studio_environment"] = "/renderer/v1/studio-small-09.hdr"
+        if meta.get("role") == "alder-natural":
+            presentation["outdoor_profile"] = "alder-natural"
         if meta.get("role") == "honda":
             presentation["appearance"] = "photo"
+        if result.get("scene_profile") == "plateau-twilight-v1":
+            presentation["scene_profile"] = result["scene_profile"]
         if spec["operation"] == "dense":
             presentation["appearance"] = "photo"
         if isinstance(meta.get("title"), str):
@@ -1096,6 +1111,30 @@ app.mount("/ui", StaticFiles(directory=HERE / "web"), name="ui")
 @app.get("/sdk/v1/flint-viewer.js", include_in_schema=False)
 def sdk():
     return FileResponse(HERE / "web/sdk.js", media_type="text/javascript")
+
+
+@app.get("/renderer/v1/studio-small-09.hdr", include_in_schema=False)
+def photographic_environment():
+    path = store.ROOT / "lighting/studio-small-09.hdr"
+    if not path.is_file():
+        raise HTTPException(404, "Studio HDRI unavailable")
+    return FileResponse(path, media_type="image/vnd.radiance")
+
+
+@app.get("/renderer/v1/alder-river.hdr", include_in_schema=False)
+def landscape_environment():
+    path = store.ROOT / "lighting/alder-river.hdr"
+    if not path.is_file():
+        raise HTTPException(404, "Landscape HDRI unavailable")
+    return FileResponse(path, media_type="image/vnd.radiance")
+
+
+@app.get("/renderer/v1/workshop.hdr", include_in_schema=False)
+def workshop_environment():
+    return FileResponse(
+        HERE.parents[1] / "examples/sketches/learn/work_light/workshop.hdr",
+        media_type="image/vnd.radiance",
+    )
 
 
 @app.get("/renderer/v1/splats.js", include_in_schema=False)

@@ -312,6 +312,7 @@ const names = {
   model: "Modelo importado",
   gaussian: "Gaussian Splatting",
   aerial: "Ortomosaico y superficie",
+  reference_scene: "Yokohama · Real PLATEAU LOD3",
   articulation: "Articulación de control",
 };
 async function loadComparison() {
@@ -387,8 +388,10 @@ async function refresh() {
   el("jobs").replaceChildren();
   if (!list.length)
     el("jobs").append(make("p", "Todavía no hay trabajos en este proyecto."));
-  const visual = list.filter((j) =>
-    Object.keys(j.result?.files || {}).some((n) => /\.(glb|splat)$/.test(n)),
+  const visual = list.filter(
+    (j) =>
+      j.result?.scene_profile ||
+      Object.keys(j.result?.files || {}).some((n) => /\.(glb|splat)$/.test(n)),
   );
   if (!requestedJob && !el("preview").firstChild) {
     const preferred =
@@ -419,7 +422,10 @@ async function refresh() {
     );
     if (j.result) {
       const files = j.result.files;
-      if (Object.keys(files).some((n) => /\.(glb|splat)$/.test(n))) {
+      if (
+        j.result.scene_profile ||
+        Object.keys(files).some((n) => /\.(glb|splat)$/.test(n))
+      ) {
         const b = make("button", "Explorar en 3D");
         b.onclick = async () => {
           try {

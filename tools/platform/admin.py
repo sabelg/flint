@@ -9,6 +9,7 @@ import time
 from pathlib import Path
 
 from . import store
+from .install_lighting import copy_environments
 
 
 def main():
@@ -39,6 +40,7 @@ def main():
         if not (args.snapshot / "COMPLETE").is_file():
             p.error("Snapshot is incomplete")
         args.destination.mkdir(mode=0o700, parents=True, exist_ok=False)
+        copy_environments(args.snapshot, args.destination)
         database = args.destination / "platform.sqlite"
         shutil.copyfile(args.snapshot / "platform.sqlite", database)
         blobs = args.destination / "blobs"
@@ -104,6 +106,7 @@ def main():
                 with out.open("rb") as f:
                     if hashlib.file_digest(f, "sha256").hexdigest() != sha:
                         raise ValueError("Backup digest mismatch")
+        copy_environments(store.ROOT, args.destination)
         (args.destination / "COMPLETE").touch()
         return
     with store.db(True) as conn:

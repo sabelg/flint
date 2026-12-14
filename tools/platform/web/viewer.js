@@ -1,9 +1,9 @@
 import * as T from "three";
 import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
-import { OrbitControls } from "three/addons/controls/OrbitControls.js";
-const el = (id) => document.getElementById(id),
-  canvas = document.querySelector("canvas");
+import { configureOrbit, installWalk } from "./navigation.js";
+const el = (id) => document.getElementById(id);
+let canvas = document.querySelector("canvas");
 const [project, job] = location.pathname.split("/").slice(-2);
 const ticket = location.hash.slice(1);
 history.replaceState(null, "", location.pathname);
@@ -27,6 +27,17 @@ async function main() {
   const files = manifest.files;
   metrics = manifest.metrics;
   const presentation = manifest.presentation || {};
+  if (presentation.scene_profile === "plateau-twilight-v1") {
+    const { openPlateau } = await import("./plateau.js");
+    return openPlateau({
+      canvas,
+      el,
+      job,
+      ticket,
+      asset: (name) =>
+        checked("/v1/projects/" + project + "/assets/" + files[name]),
+    });
+  }
   const terrainMode = Boolean(
     metrics.surface ||
       presentation.survey ||
@@ -41,12 +52,59 @@ async function main() {
     new T.Vector3(0, 1, 0),
     sceneUp,
   );
-  const renderer = new T.WebGLRenderer({
-    canvas,
-    antialias: true,
-    powerPreference: "low-power",
-  });
-  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  const photographicMesh =
+    !Object.keys(files).some((n) => n.endsWith(".splat")) &&
+    (presentation.appearance === "photo" ||
+      (terrainMode && !presentation.outdoor_profile));
+  let renderer,
+    Generator = T.PMREMGenerator;
+  let fallback = "";
+  if (photographicMesh && navigator.gpu) {
+    try {
+      const adapter = await navigator.gpu.requestAdapter({
+        powerPreference: "high-performance",
+      });
+      if (adapter && !adapter.info?.isFallbackAdapter) {
+        const gpu = await import("three/webgpu");
+        const device = await adapter.requestDevice();
+        renderer = new gpu.WebGPURenderer({
+          canvas,
+          device,
+          antialias: true,
+          alpha: false,
+        });
+        await renderer.init();
+        if (!renderer.backend.isWebGPUBackend)
+          throw Error("WebGPU backend unavailable");
+        Generator = gpu.PMREMGenerator;
+        canvas.dataset.adapter =
+          adapter.info.vendor + " " + adapter.info.architecture;
+        canvas.dataset.renderBackend = "WebGPU";
+      }
+    } catch (error) {
+      fallback = "WebGPU: " + error.message;
+      renderer?.dispose();
+      renderer = null;
+      const fresh = canvas.cloneNode(false);
+      canvas.replaceWith(fresh);
+      canvas = fresh;
+    }
+  }
+  if (!renderer) {
+    renderer = new T.WebGLRenderer({
+      canvas,
+      antialias: true,
+      powerPreference: "high-performance",
+    });
+    canvas.dataset.renderBackend = "WebGL2";
+  }
+  el("backend").textContent = canvas.dataset.renderBackend;
+  el("backend").title =
+    fallback ||
+    (photographicMesh
+      ? "Apariencia fotográfica"
+      : "Pipeline de materiales o gaussianas");
+  renderer.shadowMap.type = T.PCFShadowMap;
   renderer.setClearColor(0x293b38);
   const scene = new T.Scene(),
     cam = new T.PerspectiveCamera(
@@ -58,17 +116,28 @@ async function main() {
   cam.up.copy(sceneUp);
   if (metrics.opening_view)
     el("angle").add(new Option("Cámara fotográfica", "capture"));
-  const orbit = new OrbitControls(cam, canvas);
+  const orbit = configureOrbit(cam, canvas);
   const bounds = new T.Box3(),
     center = new T.Vector3();
   let size = 1;
-  const pmrem = new T.PMREMGenerator(renderer),
+  const pmrem = new Generator(renderer),
     room = new RoomEnvironment(),
     env = pmrem.fromScene(room, 0.04);
   scene.environment = env.texture;
   room.dispose();
   pmrem.dispose();
   function draw() {
+    // Preserve depth precision at the product scale and while inspecting a distant survey.
+    if (!bounds.isEmpty() && orbit.enabled) {
+      const near = Math.max(
+        size * 0.00008,
+        Math.min(size * 0.025, cam.position.distanceTo(orbit.target) * 0.012),
+      );
+      if (Math.abs(cam.near - near) > near * 0.02) {
+        cam.near = near;
+        cam.updateProjectionMatrix();
+      }
+    }
     layer?.update?.(cam, canvas);
     renderer.render(scene, cam);
   }
@@ -84,6 +153,7 @@ async function main() {
   new ResizeObserver(resize).observe(canvas);
   orbit.addEventListener("change", draw);
   function frame(view = "home") {
+    leaveWalk();
     const direction = {
       front: [0, 0, 1],
       rear: [0, 0, -1],
@@ -101,6 +171,13 @@ async function main() {
     const axis = new T.Vector3(...(direction[view] || home))
       .applyQuaternion(basis)
       .normalize();
+    const chosen =
+      view === "home"
+        ? homeView
+        : view === "capture"
+          ? metrics.opening_view
+          : null;
+    cam.fov = chosen?.vertical_fov_deg || homeView?.vertical_fov_deg || 44;
     cam.up.copy(sceneUp);
     orbit.target.copy(center);
     cam.position.copy(center).add(axis);
@@ -125,13 +202,6 @@ async function main() {
             );
           }
     cam.position.copy(center).addScaledVector(axis, distance);
-    const chosen =
-      view === "home"
-        ? homeView
-        : view === "capture"
-          ? metrics.opening_view
-          : null;
-    cam.fov = chosen?.vertical_fov_deg || homeView?.vertical_fov_deg || 44;
     if (chosen) {
       cam.up.fromArray(chosen.up);
       cam.position.fromArray(chosen.eye);
@@ -152,38 +222,21 @@ async function main() {
     document.fullscreenElement
       ? document.exitFullscreen()
       : document.documentElement.requestFullscreen();
-  let walking = false;
-  el("walk").onclick = () => {
-    walking = !walking;
-    el("walk").setAttribute("aria-pressed", String(walking));
-    el("pick").textContent = walking
-      ? "W/S · avanzar y retroceder, A/D · lateral"
-      : "";
-    canvas.tabIndex = 0;
-    canvas.focus();
-  };
-  canvas.addEventListener("keydown", (e) => {
-    if (
-      !walking ||
-      !["w", "a", "s", "d", "ArrowUp", "ArrowDown"].includes(e.key)
-    )
-      return;
-    e.preventDefault();
-    const d = new T.Vector3();
-    cam.getWorldDirection(d);
-    if (["a", "d"].includes(e.key)) d.cross(cam.up).normalize();
-    d.multiplyScalar(
-      size * 0.026 * (["a", "s", "ArrowDown"].includes(e.key) ? -1 : 1),
-    );
-    cam.position.add(d);
-    orbit.target.add(d);
-    orbit.update();
-    draw();
+  const leaveWalk = installWalk({
+    camera: cam,
+    orbit,
+    canvas,
+    button: el("walk"),
+    status: el("pick"),
+    size: () => size,
+    model: () => model,
+    draw,
   });
   el("frame").onclick = () => frame();
   const light = new T.DirectionalLight(0xfff2df, 2.6);
   light.position.set(4, 7, 5);
-  scene.add(light, new T.HemisphereLight(0xfff9e8, 0x9eada5, 2));
+  const ambient = new T.HemisphereLight(0xfff9e8, 0x9eada5, 2);
+  scene.add(light, ambient);
   const asset = (name) =>
     checked("/v1/projects/" + project + "/assets/" + files[name]);
   const glb =
@@ -202,8 +255,47 @@ async function main() {
       "",
     );
     model = doc.scene;
+    // Old MARK GLBs omitted normals. Preserve the UV seam and the hard edge of each cap.
+    if (metrics.diameter_mm) {
+      const { toCreasedNormals } = await import(
+        "three/addons/utils/BufferGeometryUtils.js"
+      );
+      model.traverse((o) => {
+        if (!o.isMesh || o.geometry.attributes.normal) return;
+        const g = o.geometry;
+        if (o.material.map) {
+          const p = g.attributes.position,
+            normals = [];
+          for (let i = 0; i < p.count; i++) {
+            const x = p.getX(i),
+              z = p.getZ(i),
+              r = Math.hypot(x, z) || 1;
+            normals.push(x / r, 0, z / r);
+          }
+          g.setAttribute("normal", new T.Float32BufferAttribute(normals, 3));
+        } else {
+          o.geometry = toCreasedNormals(g, Math.PI / 5);
+          if (o.geometry !== g) g.dispose();
+        }
+        o.material.flatShading = false;
+        o.material.needsUpdate = true;
+      });
+    }
+    const anisotropy = Math.min(
+      8,
+      renderer.capabilities?.getMaxAnisotropy() ?? renderer.getMaxAnisotropy(),
+    );
+    model.traverse((object) => {
+      const materials = Array.isArray(object.material)
+        ? object.material
+        : [object.material];
+      for (const mat of materials)
+        if (mat)
+          for (const tex of Object.values(mat))
+            if (tex?.isTexture) tex.anisotropy = anisotropy;
+    });
     scene.add(model);
-    bounds.setFromObject(model);
+    bounds.setFromObject(model, true);
     controlMesh = model.getObjectByName(metrics.node || "__missing");
     if (doc.animations.length) {
       clip = doc.animations[0];
@@ -228,10 +320,51 @@ async function main() {
       o.material.sizeAttenuation = true;
     }
   });
+  const editable =
+    model &&
+    !splat &&
+    !terrainMode &&
+    presentation.appearance !== "photo" &&
+    !model.getObjectByProperty("isPoints", true);
+  const stage = editable
+    ? await (
+        await import("./studio-light.js")
+      ).studioLight(
+        renderer,
+        scene,
+        model,
+        bounds,
+        center,
+        size,
+        presentation.studio_environment,
+      )
+    : null;
+  if (stage) el("look").add(new Option("Taller HDR · Flint", "workshop"));
+  let landscapeEnv;
+  if (presentation.outdoor_profile === "alder-natural") {
+    (await import("./native-landscape.js")).restoreVertexTints(model);
+    const { HDRLoader } = await import("three/addons/loaders/HDRLoader.js");
+    const panorama = await new HDRLoader().loadAsync(
+      "/renderer/v1/alder-river.hdr",
+    );
+    const filter = new Generator(renderer);
+    landscapeEnv = filter.fromEquirectangular(panorama);
+    panorama.dispose();
+    filter.dispose();
+  }
   const originals = new Map(),
     unlit = new Map();
   function look(value) {
-    if (!["photo", "showroom", "product", "outside", "inspect"].includes(value))
+    if (
+      ![
+        "photo",
+        "showroom",
+        "product",
+        "outside",
+        "inspect",
+        "workshop",
+      ].includes(value)
+    )
       return;
     el("look").value = value;
     const captured = value === "photo";
@@ -248,17 +381,41 @@ async function main() {
     );
     scene.environmentIntensity =
       value === "showroom" ? 1.8 : value === "product" ? 1.45 : 0.95;
+    if (landscapeEnv) {
+      scene.environment = landscapeEnv.texture;
+      if (value === "outside") {
+        const az = T.MathUtils.degToRad(-71),
+          alt = T.MathUtils.degToRad(28);
+        light.position.set(
+          Math.cos(alt) * Math.cos(az),
+          Math.sin(alt),
+          Math.cos(alt) * Math.sin(az),
+        );
+        light.color.setHex(0xfff0de);
+        light.intensity = 3.95;
+        ambient.intensity = 0.55;
+        scene.environmentIntensity = 0.65;
+        renderer.toneMappingExposure = 0.45;
+      }
+    }
+    stage?.apply(value);
+    light.visible = ambient.visible =
+      !stage || !["product", "showroom", "workshop"].includes(value);
     model?.traverse((o) => {
       if (!o.isMesh || Array.isArray(o.material)) return;
       if (!originals.has(o)) originals.set(o, o.material);
       const m = originals.get(o);
-      if (captured && m.map && !unlit.has(o))
+      if (captured && (m.map || m.vertexColors) && !unlit.has(o))
         unlit.set(
           o,
           new T.MeshBasicMaterial({
             map: m.map,
             color: m.color,
             side: m.side,
+            alphaTest: m.alphaTest,
+            transparent: m.transparent,
+            opacity: m.opacity,
+            depthWrite: m.depthWrite,
             vertexColors: m.vertexColors,
           }),
         );
@@ -268,11 +425,13 @@ async function main() {
   }
   el("look").onchange = (e) => look(e.target.value);
   look(
-    splat || presentation.appearance === "photo" || terrainMode
-      ? "photo"
-      : metrics.diameter_mm
-        ? "product"
-        : "showroom",
+    presentation.outdoor_profile
+      ? "outside"
+      : splat || presentation.appearance === "photo" || terrainMode
+        ? "photo"
+        : metrics.diameter_mm
+          ? "product"
+          : "showroom",
   );
   if (metrics.tiles && model) {
     const loaded = new Map(),
@@ -540,7 +699,7 @@ async function main() {
     } catch {}
     draw();
   }
-  if (terrainMode) {
+  if (terrainMode && !presentation.outdoor_profile) {
     el("proposal").hidden = false;
     try {
       const saved = JSON.parse(localStorage.getItem(historyKey));
@@ -748,6 +907,89 @@ async function main() {
     }
     el("pick").textContent = " · " + (hit.object.name || "Superficie");
   });
+  canvas.addEventListener("dblclick", (e) => {
+    if (!model || measuring || placing || !orbit.enabled) return;
+    const r = canvas.getBoundingClientRect(),
+      ray = new T.Raycaster();
+    ray.setFromCamera(
+      {
+        x: (2 * (e.clientX - r.left)) / r.width - 1,
+        y: 1 - (2 * (e.clientY - r.top)) / r.height,
+      },
+      cam,
+    );
+    const hit = ray.intersectObject(model, true)[0];
+    if (!hit) return;
+    const start = orbit.target.clone(),
+      eye = cam.position.clone(),
+      end = hit.point.clone();
+    const finish = end
+      .clone()
+      .addScaledVector(
+        eye.clone().sub(end).normalize(),
+        Math.max(size * 0.035, eye.distanceTo(end) * 0.58),
+      );
+    const t0 = performance.now();
+    let cancelled = false;
+    const stop = () => {
+      cancelled = true;
+    };
+    orbit.addEventListener("start", stop);
+    function step(now) {
+      if (cancelled) {
+        orbit.removeEventListener("start", stop);
+        return;
+      }
+      const t = Math.min(1, (now - t0) / 230),
+        f = t * t * (3 - 2 * t);
+      orbit.target.lerpVectors(start, end, f);
+      cam.position.lerpVectors(eye, finish, f);
+      orbit.update();
+      if (t < 1) requestAnimationFrame(step);
+      else orbit.removeEventListener("start", stop);
+    }
+    requestAnimationFrame(step);
+  });
+  el("png4k").onclick = async () => {
+    const button = el("png4k");
+    button.disabled = true;
+    const previous = new T.Vector2();
+    renderer.getSize(previous);
+    const ratio = renderer.getPixelRatio(),
+      aspect = cam.aspect;
+    try {
+      renderer.setPixelRatio(1);
+      renderer.setSize(3840, 2160, false);
+      const gl = renderer.getContext();
+      if (
+        (gl.drawingBufferWidth ?? canvas.width) !== 3840 ||
+        (gl.drawingBufferHeight ?? canvas.height) !== 2160
+      )
+        throw Error("El dispositivo no admite este tamaño");
+      cam.aspect = 3840 / 2160;
+      cam.updateProjectionMatrix();
+      draw();
+      const png = await new Promise((resolve) =>
+        canvas.toBlob(resolve, "image/png"),
+      );
+      if (!png) throw Error("Falló la exportación de imagen");
+      const url = URL.createObjectURL(png),
+        a = document.createElement("a");
+      a.href = url;
+      a.download = "flint-3840x2160.png";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+    } catch (error) {
+      el("pick").textContent = error.message;
+    } finally {
+      renderer.setPixelRatio(ratio);
+      renderer.setSize(previous.x, previous.y, false);
+      cam.aspect = aspect;
+      cam.updateProjectionMatrix();
+      draw();
+      button.disabled = false;
+    }
+  };
   // Only answer a parent that already holds the job-scoped ticket.
   window.addEventListener("message", (e) => {
     if (e.source !== parent || !e.data || e.data.ticket !== ticket) return;
@@ -805,6 +1047,8 @@ async function main() {
     "pagehide",
     () => {
       layer?.dispose();
+      landscapeEnv?.dispose();
+      stage?.dispose();
       env.dispose();
       renderer.dispose();
     },

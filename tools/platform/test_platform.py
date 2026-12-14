@@ -226,6 +226,29 @@ class PlatformIntegration(unittest.TestCase):
             404,
         )
 
+    def test_plateau_ticket_scope(self):
+        from .api import visual_files
+
+        resources = {
+            "manifest.json": "manifest",
+            "c_12.bin": "geometry",
+            "tex_27_0.webp": "atlas",
+            "hero_props.bin": "props",
+            "sky_sunset.jpg": "sky",
+            "hero_brick.webp": "brick",
+            "private-camera.json": "private",
+            "../c_5.bin": "outside",
+        }
+        self.assertEqual(visual_files({"files": resources}), {})
+        self.assertEqual(
+            set(
+                visual_files(
+                    {"scene_profile": "plateau-twilight-v1", "files": resources}
+                ).values()
+            ),
+            {"manifest", "geometry", "atlas", "props", "sky", "brick"},
+        )
+
     def test_brush_checkpoint_completeness(self):
         from pathlib import Path
 
