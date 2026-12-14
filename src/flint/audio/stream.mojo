@@ -346,10 +346,10 @@ def probe_stream_region(
             info.checksums_offset = checksums_offset
         return info^
 
-    # Ogg container ("OggS"): check RFC 7845 OggOpus (`OpusHead`) first, then Ogg Vorbis
+    # Ogg container ("OggS"): check RFC 7845 OggOpus (`OpusHead` family 0 & 1, 1..8 ch) first, then Ogg Vorbis
     if hdr[0] == 79 and hdr[1] == 103 and hdr[2] == 103 and hdr[3] == 83:
         var op = probe_opus_region_fd(fd, start, start + size, checksums_offset)
-        if op[0] and op[1] >= 1 and op[1] <= 2 and op[2] > 0 and op[3] > 0:
+        if op[0] and op[1] >= 1 and op[1] <= 8 and op[2] > 0 and op[3] > 0:
             info.valid = True
             info.format = STREAM_FMT_OPUS
             info.channels = op[1]

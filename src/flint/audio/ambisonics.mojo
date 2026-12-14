@@ -326,26 +326,102 @@ struct FoaDecoder(Movable):
         """Decodes FOA `(W, Y, Z, X)` to stereo using a matched virtual-cardioid stereo pair."""
         self.decode_stereo_frames(bus, out_lr, bus.frames, additive)
 
+    def decode_stereo_planar(
+        self,
+        bus: FoaBus,
+        mut out_l: List[Float32],
+        mut out_r: List[Float32],
+        frames: Int,
+        additive: Bool = False,
+    ):
+        """Zero-alloc SIMD4 planar `(out_l[N], out_r[N])` stereo decode from FOA `(W, Y, Z, X)` (`#055`)."""
+        var n = min(bus.frames, max(0, frames))
+        if len(out_l) < n:
+            out_l.resize(n, Float32(0.0))
+        if len(out_r) < n:
+            out_r.resize(n, Float32(0.0))
+        var c_w = SIMD[DType.float32, 4](0.5)
+        var c_y = SIMD[DType.float32, 4](0.4330127)
+        var c_x = SIMD[DType.float32, 4](0.25)
+        var n4 = n & ~3
+        var i = 0
+        while i < n4:
+            var b0 = i * FOA_CHANNELS
+            var b1 = (i + 1) * FOA_CHANNELS
+            var b2 = (i + 2) * FOA_CHANNELS
+            var b3 = (i + 3) * FOA_CHANNELS
+            var w = SIMD[DType.float32, 4](bus.samples[b0], bus.samples[b1], bus.samples[b2], bus.samples[b3])
+            var y = SIMD[DType.float32, 4](bus.samples[b0 + 1], bus.samples[b1 + 1], bus.samples[b2 + 1], bus.samples[b3 + 1])
+            var x = SIMD[DType.float32, 4](bus.samples[b0 + 3], bus.samples[b1 + 3], bus.samples[b2 + 3], bus.samples[b3 + 3])
+            var base_wx = c_w * w + c_x * x
+            var l4 = base_wx + c_y * y
+            var r4 = base_wx - c_y * y
+            if additive:
+                out_l[i] += l4[0]; out_l[i + 1] += l4[1]; out_l[i + 2] += l4[2]; out_l[i + 3] += l4[3]
+                out_r[i] += r4[0]; out_r[i + 1] += r4[1]; out_r[i + 2] += r4[2]; out_r[i + 3] += r4[3]
+            else:
+                out_l[i] = l4[0]; out_l[i + 1] = l4[1]; out_l[i + 2] = l4[2]; out_l[i + 3] = l4[3]
+                out_r[i] = r4[0]; out_r[i + 1] = r4[1]; out_r[i + 2] = r4[2]; out_r[i + 3] = r4[3]
+            i += 4
+        while i < n:
+            var f = bus.get_frame(i)
+            var base_wx = Float32(0.5) * f[0] + Float32(0.25) * f[3]
+            var l = base_wx + Float32(0.4330127) * f[1]
+            var r = base_wx - Float32(0.4330127) * f[1]
+            if additive:
+                out_l[i] += l
+                out_r[i] += r
+            else:
+                out_l[i] = l
+                out_r[i] = r
+            i += 1
+
     def decode_stereo_frames(self, bus: FoaBus, mut out_lr: List[Float32], frames: Int, additive: Bool = False):
-        """RT-safe zero-alloc stereo decode for `frames <= bus.frames` when `len(out_lr) >= frames * 2`."""
+        """RT-safe zero-alloc SIMD4 stereo decode for `frames <= bus.frames` when `len(out_lr) >= frames * 2`."""
         var n = min(bus.frames, max(0, frames))
         var need = n * 2
         if len(out_lr) < need:
             out_lr.resize(need, Float32(0.0))
         # Virtual stereo microphones angled at +-60 deg in horizontal plane
-        var c_w = Float32(0.5)
-        var c_y = Float32(0.4330127)  # 0.5 * sin(60 deg)
-        var c_x = Float32(0.25)       # 0.5 * cos(60 deg)
-        for i in range(n):
+        var c_w = SIMD[DType.float32, 4](0.5)
+        var c_y = SIMD[DType.float32, 4](0.4330127)  # 0.5 * sin(60 deg)
+        var c_x = SIMD[DType.float32, 4](0.25)       # 0.5 * cos(60 deg)
+        var n4 = n & ~3
+        var i = 0
+        while i < n4:
+            var b0 = i * FOA_CHANNELS
+            var b1 = (i + 1) * FOA_CHANNELS
+            var b2 = (i + 2) * FOA_CHANNELS
+            var b3 = (i + 3) * FOA_CHANNELS
+            var w = SIMD[DType.float32, 4](bus.samples[b0], bus.samples[b1], bus.samples[b2], bus.samples[b3])
+            var y = SIMD[DType.float32, 4](bus.samples[b0 + 1], bus.samples[b1 + 1], bus.samples[b2 + 1], bus.samples[b3 + 1])
+            var x = SIMD[DType.float32, 4](bus.samples[b0 + 3], bus.samples[b1 + 3], bus.samples[b2 + 3], bus.samples[b3 + 3])
+            var base_wx = c_w * w + c_x * x
+            var l4 = base_wx + c_y * y
+            var r4 = base_wx - c_y * y
+            if additive:
+                out_lr[i * 2 + 0] += l4[0]; out_lr[i * 2 + 1] += r4[0]
+                out_lr[(i + 1) * 2 + 0] += l4[1]; out_lr[(i + 1) * 2 + 1] += r4[1]
+                out_lr[(i + 2) * 2 + 0] += l4[2]; out_lr[(i + 2) * 2 + 1] += r4[2]
+                out_lr[(i + 3) * 2 + 0] += l4[3]; out_lr[(i + 3) * 2 + 1] += r4[3]
+            else:
+                out_lr[i * 2 + 0] = l4[0]; out_lr[i * 2 + 1] = r4[0]
+                out_lr[(i + 1) * 2 + 0] = l4[1]; out_lr[(i + 1) * 2 + 1] = r4[1]
+                out_lr[(i + 2) * 2 + 0] = l4[2]; out_lr[(i + 2) * 2 + 1] = r4[2]
+                out_lr[(i + 3) * 2 + 0] = l4[3]; out_lr[(i + 3) * 2 + 1] = r4[3]
+            i += 4
+        while i < n:
             var f = bus.get_frame(i)
-            var l = c_w * f[0] + c_y * f[1] + c_x * f[3]
-            var r = c_w * f[0] - c_y * f[1] + c_x * f[3]
+            var base_wx = Float32(0.5) * f[0] + Float32(0.25) * f[3]
+            var l = base_wx + Float32(0.4330127) * f[1]
+            var r = base_wx - Float32(0.4330127) * f[1]
             if additive:
                 out_lr[i * 2 + 0] += l
                 out_lr[i * 2 + 1] += r
             else:
                 out_lr[i * 2 + 0] = l
                 out_lr[i * 2 + 1] = r
+            i += 1
 
     def decode_binaural(mut self, bus: FoaBus, mut out_lr: List[Float32], additive: Bool = False):
         """Tetrahedral virtual-speaker binaural decode with contralateral ITD delay,

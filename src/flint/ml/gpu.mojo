@@ -611,6 +611,54 @@ def _gather_rows_kernel(src: FP, idx: FP, dst: FP, total: Int32, row: Int32):
     dst.unsafe_offset(e).unsafe_store(src.unsafe_offset(src_row * rw + e % rw).unsafe_load())
 
 
+def _copy_u16_kernel(
+    src: Pointer[UInt16, MutAnyOrigin],
+    dst: Pointer[UInt16, MutAnyOrigin],
+    total: Int32,
+    chunk: Int32,
+    s_stride: Int32,
+    s_off: Int32,
+    d_stride: Int32,
+    d_off: Int32,
+):
+    """Strided 16-bit element block copy for native FP16 / BF16 Split / Concat (`#082`)."""
+    var e = Int(global_idx.x)
+    if e >= Int(total):
+        return
+    var ch = Int(chunk)
+    var o = e // ch
+    var c = e % ch
+    dst[unsafe_offset=o * Int(d_stride) + Int(d_off) + c] = src[unsafe_offset=o * Int(s_stride) + Int(s_off) + c]
+
+
+def _gather_rows_u16_kernel(
+    src: Pointer[UInt16, MutAnyOrigin],
+    idx: FP,
+    dst: Pointer[UInt16, MutAnyOrigin],
+    total: Int32,
+    row: Int32,
+):
+    """Native 16-bit row gather for FP16 / BF16 embedding tables (`#082`)."""
+    var e = Int(global_idx.x)
+    if e >= Int(total):
+        return
+    var rw = Int(row)
+    var r = e // rw
+    var src_row = Int(idx.unsafe_offset(r).unsafe_load())
+    dst[unsafe_offset=e] = src[unsafe_offset=src_row * rw + e % rw]
+
+
+def _cast_half_to_half_kernel[SRC_T: DType, DST_T: DType](
+    src: Pointer[Scalar[SRC_T], MutAnyOrigin],
+    dst: Pointer[Scalar[DST_T], MutAnyOrigin],
+    n: Int32,
+):
+    var i = Int(global_idx.x)
+    if i >= Int(n):
+        return
+    dst[unsafe_offset=i] = Float32(src[unsafe_offset=i]).cast[DST_T]()
+
+
 comptime DA_THREADS: Int = 128
 comptime DA_HD: Int = 64          # OPT head dim
 comptime DA_MAXT: Int = 2048      # positions (prefix + generated) a query may see
@@ -3070,6 +3118,91 @@ struct GpuMatmul(Movable):
         self.ctx.enqueue_function[_gather_rows_kernel](src, self.ptr(slot), dst, Int32(total), Int32(row),
                                                        grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK)
         self.release(slot)
+
+    def cast_bytes_dev(mut self, src_dtype: Int, dst_dtype: Int, src_slot: Int, dst_slot: Int, n: Int) raises:
+        """Casts `n` elements between `DT_F32`/`DT_F16`/`DT_BF16` strictly across `pool_bytes` slots (`#082`)."""
+        if n <= 0:
+            return
+        if src_dtype == dst_dtype:
+            self.copy_bytes_dev(src_slot, dst_slot, n * dtype_byte_size(src_dtype))
+            return
+        var sa = Int(self.ptr_bytes(src_slot))
+        var da = Int(self.ptr_bytes(dst_slot))
+        var g = (n + EW_BLOCK - 1) // EW_BLOCK
+        if src_dtype == DT_F32 and dst_dtype == DT_F16:
+            self.ctx.enqueue_function[_cast_f32_to_typed_kernel[DType.float16]](
+                FP(unsafe_from_address=sa), Pointer[Float16, MutAnyOrigin](unsafe_from_address=da), Int32(n),
+                grid_dim=g, block_dim=EW_BLOCK,
+            )
+        elif src_dtype == DT_F32 and dst_dtype == DT_BF16:
+            self.ctx.enqueue_function[_cast_f32_to_typed_kernel[DType.bfloat16]](
+                FP(unsafe_from_address=sa), Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=da), Int32(n),
+                grid_dim=g, block_dim=EW_BLOCK,
+            )
+        elif src_dtype == DT_F16 and dst_dtype == DT_F32:
+            self.ctx.enqueue_function[_cast_typed_to_f32_kernel[DType.float16]](
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=sa), FP(unsafe_from_address=da), Int32(n),
+                grid_dim=g, block_dim=EW_BLOCK,
+            )
+        elif src_dtype == DT_BF16 and dst_dtype == DT_F32:
+            self.ctx.enqueue_function[_cast_typed_to_f32_kernel[DType.bfloat16]](
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sa), FP(unsafe_from_address=da), Int32(n),
+                grid_dim=g, block_dim=EW_BLOCK,
+            )
+        elif src_dtype == DT_F16 and dst_dtype == DT_BF16:
+            self.ctx.enqueue_function[_cast_half_to_half_kernel[DType.float16, DType.bfloat16]](
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=sa),
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=da),
+                Int32(n),
+                grid_dim=g, block_dim=EW_BLOCK,
+            )
+        elif src_dtype == DT_BF16 and dst_dtype == DT_F16:
+            self.ctx.enqueue_function[_cast_half_to_half_kernel[DType.bfloat16, DType.float16]](
+                Pointer[BFloat16, MutAnyOrigin](unsafe_from_address=sa),
+                Pointer[Float16, MutAnyOrigin](unsafe_from_address=da),
+                Int32(n),
+                grid_dim=g, block_dim=EW_BLOCK,
+            )
+
+    def copy_typed_dev(
+        mut self, dtype: Int, src_slot: Int, dst_slot: Int,
+        outer: Int, chunk: Int, s_stride: Int, s_off: Int, d_stride: Int, d_off: Int,
+    ) raises:
+        """Strided element copy on `pool_bytes` slots preserving exact `DT_F32`/`DT_F16`/`DT_BF16` width (`#082`)."""
+        var total = outer * chunk
+        if total <= 0:
+            return
+        if dtype == DT_F16 or dtype == DT_BF16:
+            var ps = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=Int(self.ptr_bytes(src_slot)))
+            var pd = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=Int(self.ptr_bytes(dst_slot)))
+            self.ctx.enqueue_function[_copy_u16_kernel](
+                ps, pd, Int32(total), Int32(chunk), Int32(s_stride), Int32(s_off), Int32(d_stride), Int32(d_off),
+                grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK,
+            )
+        else:
+            self.copy_dev(
+                self.ptr_as_fp_bytes(src_slot), self.ptr_as_fp_bytes(dst_slot),
+                outer, chunk, s_stride, s_off, d_stride, d_off,
+            )
+
+    def gather_rows_typed_dev(mut self, dtype: Int, src_slot: Int, idx: List[Float32], dst_slot: Int, row: Int) raises:
+        """Native typed row gather on `pool_bytes` slots for `DT_F32`/`DT_F16`/`DT_BF16` (`#082`)."""
+        var n = len(idx)
+        if n == 0 or row <= 0:
+            return
+        if dtype == DT_F16 or dtype == DT_BF16:
+            var islot = self.alloc(n)
+            self.upload(islot, Int(idx.unsafe_ptr()), n)
+            var total = n * row
+            var ps = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=Int(self.ptr_bytes(src_slot)))
+            var pd = Pointer[UInt16, MutAnyOrigin](unsafe_from_address=Int(self.ptr_bytes(dst_slot)))
+            self.ctx.enqueue_function[_gather_rows_u16_kernel](
+                ps, self.ptr(islot), pd, Int32(total), Int32(row),
+                grid_dim=(total + EW_BLOCK - 1) // EW_BLOCK, block_dim=EW_BLOCK,
+            )
+            self.release(islot)
+        else:
+            self.gather_rows_dev(self.ptr_as_fp_bytes(src_slot), idx, self.ptr_as_fp_bytes(dst_slot), row)
 
     def decoder_attention(mut self, q: FP, o: FP, pk: FP, pv: FP, gk: FP, gv: FP, anc: FP, rows: Int,
                           prefix_len: Int, causal: Bool, steps: Int, beams_cap: Int, hid: Int, heads: Int,

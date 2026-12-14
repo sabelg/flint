@@ -751,6 +751,8 @@ struct OnnxModel(Movable):
                 _ = self.pend_dtype.pop()
                 _ = self.pend_host.pop()
                 return Tensor()
+            if dt != DT_F32 or self._slot_dtype(ki) != DT_F32 or self._slot_dtype(vi) != DT_F32:
+                return Tensor()
             var pq = self._dev(qi)
             var pk = self._dev(ki)
             var pv = self._dev(vi)
@@ -789,7 +791,7 @@ struct OnnxModel(Movable):
                 raise Error("gather-matmul: index out of range")
             idx[e] = Float32(r)
         var widx = self.gpu.value().weight(self.fuse_w[k], w.fptr(), w.shape[0], n, False)
-        if self.resident:
+        if self.resident and self._slot_dtype(qi) == DT_F32:
             var px = self._dev(qi)
             var outd = self._dev_out([m, n])
             self.gpu.value().gather_matmul_dev(px, cin, idx, m, slots, widx, self._pend_ptr(), n)
@@ -1216,6 +1218,8 @@ struct OnnxModel(Movable):
                 var out = self._dev_out(self.values[big].shape.copy(), dt_a)
                 self.gpu.value().ew_binary_typed_dev(dt_a, code, sa, sb, self._pend_slot(), nbig, nsmall, mode, scalar, swap)
                 return out^
+            if dt_a != DT_F32 or dt_b != DT_F32:
+                return Tensor()
             var pb: FP
             if mode == 1:
                 self._ensure_host(small)
@@ -1227,13 +1231,17 @@ struct OnnxModel(Movable):
             var out = self._dev_out(self.values[big].shape.copy())
             self.gpu.value().binary_dev(code, pa, pb, self._pend_ptr(), nbig, nsmall, mode, scalar, swap)
             return out^
-        if op == OP_CAST and self.nodes[k].attr_i("to", DT_F32) == DT_BF16 and self._on_gpu(a) \
-                and self.values[a].is_float() and self.values[a].numel() > 0:
+        if op == OP_CAST and self._on_gpu(a) and self.values[a].is_float() and self.values[a].numel() > 0:
+            var to_dt = self.nodes[k].attr_i("to", DT_F32)
             var dt_a = self._slot_dtype(a)
-            var sa = self._dev_slot(a)
-            var outc = self._dev_out(self.values[a].shape.copy(), dt_a)
-            self.gpu.value().ew_unary_typed_dev(dt_a, GU_BF16, sa, self._pend_slot(), self.values[a].numel())
-            return outc^
+            if (dt_a == DT_F32 or dt_a == DT_F16 or dt_a == DT_BF16) and (
+                to_dt == DT_F32 or to_dt == DT_F16 or to_dt == DT_BF16
+            ):
+                var sa = self._dev_slot(a)
+                var outc = self._dev_out(self.values[a].shape.copy(), to_dt)
+                self.gpu.value().cast_bytes_dev(dt_a, to_dt, sa, self._pend_slot(), self.values[a].numel())
+                return outc^
+            return Tensor()
         if op >= OP_UNARY and op < OP_BINARY:
             var code = op - OP_UNARY
             if not gpu_unary_supported(code) or not self._on_gpu(a) or not self.values[a].is_float() \
@@ -1247,6 +1255,9 @@ struct OnnxModel(Movable):
         if op == OP_GATHER and self._on_gpu(a) and self.values[a].is_float() and nin == 2:
             var r = self.values[a].rank()
             if r < 1 or norm_axis(self.nodes[k].attr_i("axis", 0), r) != 0:
+                return Tensor()
+            var dt_a = self._slot_dtype(a)
+            if dt_a != DT_F32 and dt_a != DT_F16 and dt_a != DT_BF16:
                 return Tensor()
             var ii = self.nodes[k].inputs[1]
             if ii < 0 or ii >= len(self.values):
@@ -1268,13 +1279,14 @@ struct OnnxModel(Movable):
             var shape = self.values[ii].shape.copy()
             for d in range(1, r):
                 shape.append(self.values[a].shape[d])
-            var px = self._dev(a)
-            var out = self._dev_out(shape^)
-            self.gpu.value().gather_rows_dev(px, idx, self._pend_ptr(), row)
+            var sa = self._dev_slot(a)
+            var out = self._dev_out(shape^, dt_a)
+            self.gpu.value().gather_rows_typed_dev(dt_a, sa, idx, self._pend_slot(), row)
             return out^
         if op == OP_CONCAT:
             var any_dev = False
             var r = -1
+            var dt_out = -1
             for j in range(nin):
                 var v = self.nodes[k].inputs[j]
                 if v < 0 or v >= len(self.values):
@@ -1283,9 +1295,16 @@ struct OnnxModel(Movable):
                     any_dev = True
                 if not self.values[v].is_float():
                     return Tensor()
+                var dtv = self._slot_dtype(v)
+                if dtv != DT_F32 and dtv != DT_F16 and dtv != DT_BF16:
+                    return Tensor()
+                if dt_out < 0:
+                    dt_out = dtv
+                elif dtv != dt_out:
+                    return Tensor()
                 if self.values[v].numel() > 0:
                     r = self.values[v].rank()
-            if not any_dev or r < 1:
+            if not any_dev or r < 1 or dt_out < 0:
                 return Tensor()
             var axis = norm_axis(self.nodes[k].attr_i("axis", 0), r)
             if axis < 0 or axis >= r:
@@ -1311,21 +1330,26 @@ struct OnnxModel(Movable):
             var inner = 1
             for d in range(axis + 1, r):
                 inner *= shape[d]
-            var out = self._dev_out(shape^)
-            var po = self._pend_ptr()
+            var out = self._dev_out(shape^, dt_out)
+            var po_slot = self._pend_slot()
             var off = 0
             for j in range(nin):
                 var v = self.nodes[k].inputs[j]
                 if self.values[v].numel() == 0:
                     continue
                 var ca = self.values[v].shape[axis]
-                var pv = self._dev(v)
-                self.gpu.value().copy_dev(pv, po, outer, ca * inner, ca * inner, 0, total_a * inner, off * inner)
+                var sv = self._dev_slot(v)
+                self.gpu.value().copy_typed_dev(
+                    dt_out, sv, po_slot, outer, ca * inner, ca * inner, 0, total_a * inner, off * inner
+                )
                 off += ca
             return out^
         if op == OP_SPLIT and self._on_gpu(a) and self.values[a].is_float():
             var r = self.values[a].rank()
             if r < 1:
+                return Tensor()
+            var dt_a = self._slot_dtype(a)
+            if dt_a != DT_F32 and dt_a != DT_F16 and dt_a != DT_BF16:
                 return Tensor()
             var axis = norm_axis(self.nodes[k].attr_i("axis", 0), r)
             var parts = len(self.nodes[k].outputs)
@@ -1365,16 +1389,17 @@ struct OnnxModel(Movable):
             var inner = 1
             for d in range(axis + 1, r):
                 inner *= self.values[a].shape[d]
-            var px = self._dev(a)
+            var sa = self._dev_slot(a)
             var start = 0
             # several outputs: the caller takes them from `split_outs`
             self.split_outs = List[Tensor]()
             for sz in sizes:
                 var shape = self.values[a].shape.copy()
                 shape[axis] = sz
-                var t = self._dev_out(shape^)
-                self.gpu.value().copy_dev(px, self._pend_ptr(), outer, sz * inner, dim * inner, start * inner,
-                                          sz * inner, 0)
+                var t = self._dev_out(shape^, dt_a)
+                self.gpu.value().copy_typed_dev(
+                    dt_a, sa, self._pend_slot(), outer, sz * inner, dim * inner, start * inner, sz * inner, 0
+                )
                 self.split_outs.append(t^)
                 start += sz
             var marker = Tensor()
@@ -1407,6 +1432,8 @@ struct OnnxModel(Movable):
                     dt_a, sx, sg, sb, self._pend_slot(), self.values[a].numel() // n, n, eps, bi >= 0
                 )
                 return out^
+            if dt_a != DT_F32 or self._slot_dtype(gi) != DT_F32 or (bi >= 0 and self._slot_dtype(bi) != DT_F32):
+                return Tensor()
             var pg = self._dev(gi)
             var pbb = pg
             if bi >= 0:
@@ -2001,11 +2028,17 @@ struct OnnxModel(Movable):
                 out.append(g^)
                 return out^
         var in0_opt = self.nodes[k].inputs[0] if len(self.nodes[k].inputs) > 0 else -1
+        var cast_noop = (
+            op0 == OP_CAST
+            and in0_opt >= 0
+            and in0_opt < len(self.values)
+            and self.values[in0_opt].dtype == self.nodes[k].attr_i("to", DT_F32)
+            and (not self._on_gpu(in0_opt) or self._slot_dtype(in0_opt) == self.nodes[k].attr_i("to", DT_F32))
+        )
         if in0_opt >= 0 and in0_opt < len(self.values) and self.last_use[in0_opt] == k \
                 and not self.static_value[in0_opt] and self.values[in0_opt].ext == 0 \
                 and (op0 == OP_RESHAPE or op0 == OP_UNSQUEEZE or op0 == OP_SQUEEZE or op0 == OP_FLATTEN
-                     or op0 == OP_IDENTITY or (op0 == OP_CAST and self.values[in0_opt].is_float()
-                                               and self.nodes[k].attr_i("to", DT_F32) == DT_F32)):
+                     or op0 == OP_IDENTITY or cast_noop):
             if self.resident and len(self.nodes[k].inputs) > 1 and self.nodes[k].inputs[1] >= 0:
                 self._ensure_host(self.nodes[k].inputs[1])
             var shape = self._shape_only(k)
@@ -2225,7 +2258,15 @@ struct OnnxModel(Movable):
             out.append(slice(x, self.values[self._req_in(k, 1)].int_list(), self.values[self._req_in(k, 2)].int_list(),
                              axes, steps))
         elif op == OP_CAST:
-            out.append(cast(x, node.attr_i("to", DT_F32)))
+            var to_dt = node.attr_i("to", DT_F32)
+            if to_dt == DT_BF16:
+                if x.dtype == DT_BF16:
+                    out.append(x.copy())
+                else:
+                    var xf = x.to_f32() if x.is_float() else cast(x, DT_F32)
+                    out.append(Tensor.from_f32_as_bf16(xf.shape.copy(), xf.owned_floats()))
+            else:
+                out.append(cast(x, to_dt))
         elif op == OP_CONSTANT_OF_SHAPE:
             if not x.has_valid_storage():
                 raise Error("ConstantOfShape: invalid shape tensor storage")

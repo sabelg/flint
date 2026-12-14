@@ -127,7 +127,6 @@ from flint.platform.audio import (
     AudioCommand,
     K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE,
     configure_coreaudio_buffer_frame_size,
-    CoreAudioOutputRing,
 )
 from flint.platform.pulse import PulseClient
 from flint.platform.logind import LogindSession
@@ -6254,18 +6253,17 @@ def test_v11b_kms_atomic_x11_pacing_audio_mobile_speech_switch() raises:
 
     assert_equal(K_AUDIO_DEVICE_PROPERTY_BUFFER_FRAME_SIZE, UInt32(0x6673697A))
     assert_false(configure_coreaudio_buffer_frame_size(UInt32(0), UInt32(256)))
-    var ca_ring = CoreAudioOutputRing(capacity_frames=128, channels=2, buffer_frame_size=256)
-    assert_equal(ca_ring.writable_frames(), 128)
+    var ca_sink = MacOsAudioUnitSink()
+    assert_true(ca_sink.ensure_ring_allocated())
+    var cap0 = ca_sink.writable_frames()
+    assert_true(cap0 >= 256)
     var src_pcm = List[Float32](length=200, fill=Float32(0.25))
-    assert_equal(ca_ring.write_frames(src_pcm, 100), 100)
-    assert_equal(ca_ring.writable_frames(), 28)
-    assert_equal(ca_ring.write_frames(src_pcm, 100), 28)  # backpressure caps to 28 free frames
-    assert_equal(ca_ring.writable_frames(), 0)
-    assert_equal(ca_ring.write_frames(src_pcm, 10), 0)
-    assert_equal(ca_ring.backpressure_waits, 1)
+    assert_equal(ca_sink.push_ring_frames(src_pcm, 100), 100)
+    assert_equal(ca_sink.writable_frames(), cap0 - 100)
     var dst_pcm = List[Float32]()
-    assert_equal(ca_ring.read_frames(dst_pcm, 64), 64)
-    assert_equal(ca_ring.writable_frames(), 64)
+    ca_sink.pull_ring_frames(dst_pcm, 64)
+    assert_equal(ca_sink.writable_frames(), cap0 - 36)
+    assert_true(abs(dst_pcm[0] - Float32(0.25)) < Float32(1.0e-4))
 
     var safe_insets = SafeAreaInsets(44.0, 34.0, 12.0, 12.0)
     var ui_safe = UiContext()
@@ -6396,30 +6394,35 @@ def test_v12b_macos_hidraw_speech_motionkit_switch_and_safearea() raises:
     assert_false(cw.has_cached_present_symbols())
     assert_equal(cw.fn_cf_data_create, 0)
 
-    # 2. CoreAudioOutputRing writable_frames() gated render/synthesis (prevents overrun drops)
-    var ring = CoreAudioOutputRing(capacity_frames=128, channels=2, buffer_frame_size=64)
-    assert_true(ring.can_render_quantum(64))
-    var native_a = NativeAudio()
-    assert_equal(ring.render_gated_from_native(native_a, 64), 64)
-    assert_equal(ring.writable_frames(), 64)
-    assert_equal(ring.render_gated_from_native(native_a, 64), 64)
-    assert_equal(ring.writable_frames(), 0)
-    assert_false(ring.can_render_quantum(64))
-    # Ring is full -> gated render skips synthesis cleanly (zero overrun drops!)
-    assert_equal(ring.render_gated_from_native(native_a, 64), 0)
-    assert_equal(ring.overrun_skips, 1)
-    assert_equal(ring.backpressure_waits, 1)
-    assert_equal(Int(ring.frames_rendered), 128)
-    # Drain 32 frames -> still < 64 quantum, so write_quantum_gated refuses partial drop
-    var drain = List[Float32]()
-    assert_equal(ring.read_frames(drain, 32), 32)
-    assert_equal(ring.writable_frames(), 32)
+    # 2. Unified MacOsAudioUnitSink writable_frames() gated quantum push (replaces retired CoreAudioOutputRing)
+    var au_sink = MacOsAudioUnitSink()
+    assert_true(au_sink.ensure_ring_allocated())
+    var cap_au = au_sink.writable_frames()
     var q_pcm = List[Float32](length=128, fill=Float32(0.1))
-    assert_equal(ring.write_quantum_gated(q_pcm, 64), 0)
-    assert_equal(ring.overrun_skips, 2)
-    assert_equal(ring.read_frames(drain, 32), 32)
-    assert_equal(ring.writable_frames(), 64)
-    assert_equal(ring.write_quantum_gated(q_pcm, 64), 64)
+    assert_equal(au_sink.push_quantum_gated(q_pcm, 64), 64)
+    assert_equal(au_sink.writable_frames(), cap_au - 64)
+    var drain = List[Float32]()
+    au_sink.pull_ring_frames(drain, 64)
+    assert_equal(au_sink.writable_frames(), cap_au)
+    assert_true(abs(drain[0] - Float32(0.1)) < Float32(1.0e-4))
+    # Verify VOICE_ER_RING_LEN == 8192 (#056) and FoaDecoder SIMD4 planar decode (#055)
+    from flint.audio.acoustics import VOICE_ER_RING_LEN as AC_ER_LEN
+    from flint.audio.server import VOICE_ER_RING_LEN as SRV_ER_LEN
+    from flint.audio.ambisonics import FoaBus, FoaDecoder
+    assert_equal(AC_ER_LEN, 8192)
+    assert_equal(SRV_ER_LEN, 8192)
+    var foa_b = FoaBus(64)
+    var mono_in = List[Float32](length=64, fill=Float32(0.5))
+    foa_b.encode_mono(mono_in, Vec3(1.0, 0.0, 0.0), Float32(1.0))
+    var dec_foa = FoaDecoder(48000.0)
+    var pl_l = List[Float32](length=64, fill=Float32(0.0))
+    var pl_r = List[Float32](length=64, fill=Float32(0.0))
+    var il_lr = List[Float32](length=128, fill=Float32(0.0))
+    dec_foa.decode_stereo_planar(foa_b, pl_l, pl_r, 64, False)
+    dec_foa.decode_stereo_frames(foa_b, il_lr, 64, False)
+    for fi in range(64):
+        assert_true(abs(pl_l[fi] - il_lr[fi * 2]) < Float32(1.0e-5))
+        assert_true(abs(pl_r[fi] - il_lr[fi * 2 + 1]) < Float32(1.0e-5))
 
     # 3. DualSense BT 0x31 exact IEEE 802.3 CRC-32 (`0xA2` seed prefix) + HidrawHub hotplug/pair ordering
     var bt_pkt = pack_dualsense_adaptive_triggers_report(
@@ -7188,7 +7191,7 @@ def test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y() raises:
     pg2.append(0); pg2.append(0)
     for _ in range(8):
         pg2.append(0xFF)
-    pg2.append(1); pg2.append(0); pg2.append(0); pg2.append(0)
+    pg2.append(ogg_op[14]); pg2.append(ogg_op[15]); pg2.append(ogg_op[16]); pg2.append(ogg_op[17])
     pg2.append(2); pg2.append(0); pg2.append(0); pg2.append(0)
     pg2.append(0); pg2.append(0); pg2.append(0); pg2.append(0)
     pg2.append(1); pg2.append(255)
@@ -7207,7 +7210,7 @@ def test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y() raises:
     var gr3 = UInt64(960 + 312)
     for b in range(8):
         pg3.append(UInt8((gr3 >> UInt64(b * 8)) & UInt64(0xFF)))
-    pg3.append(1); pg3.append(0); pg3.append(0); pg3.append(0)
+    pg3.append(ogg_op[14]); pg3.append(ogg_op[15]); pg3.append(ogg_op[16]); pg3.append(ogg_op[17])
     pg3.append(3); pg3.append(0); pg3.append(0); pg3.append(0)
     pg3.append(0); pg3.append(0); pg3.append(0); pg3.append(0)
     pg3.append(1); pg3.append(UInt8(rem_n))

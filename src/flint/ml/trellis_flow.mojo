@@ -8,8 +8,8 @@ voxels, and ResBlocks with skip connections bring it back. Both transformers are
 """
 from std.math import cos, exp, log, sin, sqrt, tanh
 from flint.core.jobs import JobPool, default_worker_count
+from flint.ml.gen3d_gpu_runtime import DeviceActHandle, Gen3dGpuRuntime, _g3d_euler_cfg_f32_kernel
 from flint.ml.hi3d_sparse import SparseGrid
-from flint.ml.ops import layer_norm, MAX_RANGE_ELEMS
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import DT_I32, Tensor
 from flint.ml.trellis_gpu import ACT_GELU, ACT_SILU, Rows, TrellisGpu, half
@@ -29,26 +29,6 @@ trait TrellisVelocity:
 
 
 # ---------------------------------------------------------------- shared pieces
-
-
-def _norm(x: Tensor, gain: Tensor, bias: Tensor, affine: Bool, eps: Float32) raises -> Tensor:
-    """Row LayerNorm in float32, chunked to stay under the op size limit."""
-    if x.numel() <= MAX_RANGE_ELEMS:
-        if affine:
-            return layer_norm(x, gain, bias, True, eps)
-        var ones = Tensor.floats([x.shape[1]], List[Float32](length=x.shape[1], fill=1))
-        return layer_norm(x, ones, Tensor(), False, eps)
-    var out = Tensor.zeros(x.shape.copy())
-    var width = x.shape[1]
-    var batch = MAX_RANGE_ELEMS // width
-    for first in range(0, x.shape[0], batch):
-        var n = min(batch, x.shape[0] - first)
-        var view = Tensor.borrowed([n, width], x.fptr() + 4 * first * width)
-        var chunk = _norm(view, gain, bias, affine, eps)
-        for i in range(n * width):
-            out.f[first * width + i] = chunk.f[i]
-    _ = x.fptr()
-    return out^
 
 
 def _round_half(mut x: Tensor):
@@ -208,7 +188,10 @@ struct TrellisStructureFlow(Movable, TrellisVelocity):
             cross_blocks(gpu, self.weights, d, temb, self.cond, True, self.segments, self.context_segments)
         else:
             cross_blocks(gpu, self.weights, d, temb, self.neg, True, self.segments, self.context_segments)
-        h = _norm(gpu.download(d), Tensor(), Tensor(), False, 1e-5)
+        # Keep final LayerNorm GPU-resident via `Gen3dGpuRuntime`-backed `TrellisGpu.norm` (#084)
+        var d_norm = gpu.norm(d, 1e-5)
+        h = gpu.download(d_norm)
+        _ = d.count() + d_norm.count()
         var out = weighted_linear(self.weights, self.pool, h, "out_layer", 8)
         var v = Tensor.zeros([8, 16, 16, 16])
         for r in range(4096):
@@ -392,14 +375,51 @@ def trellis_time(step: Int, steps: Int) -> Float64:
     return 3 * t / (1 + 2 * t)
 
 
+def trellis_euler_cfg_step_rt(
+    mut rt: Gen3dGpuRuntime,
+    mut x_dev: DeviceActHandle,
+    v_uncond: DeviceActHandle,
+    v_cond: DeviceActHandle,
+    cfg_scale: Float32,
+    dt: Float32,
+):
+    """GPU-resident TRELLIS CFG Euler flow step routed directly through `Gen3dGpuRuntime` (`#084`):
+    `x -= dt * (v_uncond + cfg_scale * (v_cond - v_uncond))`."""
+    var n = x_dev.numel()
+    if n <= 0:
+        return
+    if x_dev.on_device and v_uncond.on_device and v_cond.on_device and rt.gpu:
+        try:
+            ref gm = rt.gpu.value()
+            gm.ctx.enqueue_function[_g3d_euler_cfg_f32_kernel](
+                gm.ptr_as_fp_bytes(x_dev.slot),
+                gm.ptr_as_fp_bytes(v_uncond.slot),
+                gm.ptr_as_fp_bytes(v_cond.slot),
+                Int32(n),
+                cfg_scale,
+                -dt,
+                grid_dim=(n + 255) // 256,
+                block_dim=256,
+            )
+            rt.gpu_ops += 1
+            return
+        except:
+            pass
+    for i in range(min(len(x_dev.host), min(len(v_uncond.host), len(v_cond.host)))):
+        var v = v_uncond.host[i] + cfg_scale * (v_cond.host[i] - v_uncond.host[i])
+        x_dev.host[i] -= dt * v
+
+
 def sample_trellis_flow[M: TrellisVelocity](
     mut model: M, mut gpu: TrellisGpu, var x: Tensor, steps: Int, verbose: Bool = False
 ) raises -> Tensor:
-    """FlowEulerGuidanceIntervalSampler: CFG 7.5 for t in [0.5, 0.95], plain Euler elsewhere."""
+    """FlowEulerGuidanceIntervalSampler: CFG 7.5 for t in [0.5, 0.95], plain Euler elsewhere,
+    dispatching CFG Euler updates onto `Gen3dGpuRuntime` (`gpu.euler_cfg_step_dev`, `#084`)."""
     if steps < 1:
         raise Error("Need at least one sampling step")
     if x.ext != 0:
         x = Tensor.floats(x.shape.copy(), x.owned_floats())
+    var n_total = x.numel()
     for i in range(steps):
         var t = trellis_time(i, steps)
         var dt = Float32(t - trellis_time(i + 1, steps))
@@ -407,8 +427,19 @@ def sample_trellis_flow[M: TrellisVelocity](
         var v = model.velocity(gpu, x, mt, True)
         if t >= 0.5 and t <= 0.95:
             var neg = model.velocity(gpu, x, mt, False)
-            for p in range(len(x.f)):
-                x.f[p] -= dt * (Float32(8.5) * v.f[p] - Float32(7.5) * neg.f[p])
+            if n_total > 0 and gpu.rt.has_gpu():
+                var dx = gpu.upload(x.reshaped([1, n_total]))
+                var dv = gpu.upload(v.reshaped([1, n_total]))
+                var dn = gpu.upload(neg.reshaped([1, n_total]))
+                # v_eff = neg + 8.5 * (v - neg) = 8.5 * v - 7.5 * neg
+                gpu.euler_cfg_step_dev(dx, dn, dv, Float32(8.5), dt)
+                var stepped = gpu.download(dx)
+                _ = dx.count() + dv.count() + dn.count()
+                for p in range(len(x.f)):
+                    x.f[p] = stepped.f[p]
+            else:
+                for p in range(len(x.f)):
+                    x.f[p] -= dt * (Float32(8.5) * v.f[p] - Float32(7.5) * neg.f[p])
         else:
             for p in range(len(x.f)):
                 x.f[p] -= dt * v.f[p]

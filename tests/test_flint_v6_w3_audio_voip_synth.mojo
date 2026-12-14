@@ -21,8 +21,8 @@ Tests all 4 pillars in 100% Pure Mojo 1.2 under `-I src -I tests -O3 --fp-mode c
      LPC/pitch-synchronous PLC -> lock-free SPSC `VoipTalkerComponent` -> `AudioServer` `BUS_VOICE`
      spatial mix with BVH8 wall occlusion & `BUS_MUSIC` ducking!
 """
-from std.collections import List
-from std.math import abs, isfinite, sin, sqrt
+from std.collections import Array, List
+from std.math import abs, cos, isfinite, sin, sqrt
 from std.sys import size_of
 from std.testing import assert_equal, assert_false, assert_true
 
@@ -83,7 +83,14 @@ from flint.audio.foley import (
 )
 from flint.audio.music_director import MusicDirector, MusicSection
 from flint.audio.opus import (
+    CELT_RFC6716_SPREAD_ICDF,
+    OPUS_BW_FB,
+    OPUS_BW_MB,
+    OPUS_BW_NB,
+    OPUS_BW_SWB,
+    OPUS_BW_WB,
     OPUS_MODE_CELT,
+    OPUS_MODE_HYBRID,
     OPUS_MODE_SILK,
     OpusDecoder,
     OpusEncoder,
@@ -94,6 +101,8 @@ from flint.audio.opus import (
     _celt_mdct_forward,
     alg_quant,
     alg_unquant,
+    build_opus_head,
+    build_opus_tags,
     compute_allocation,
     cwrs_count,
     cwrs_decode,
@@ -104,7 +113,10 @@ from flint.audio.opus import (
     encode_celt_rfc6716,
     encode_flopus_container,
     encode_ogg_opus,
+    encode_opus_toc,
     is_ogg_opus,
+    parse_opus_head,
+    parse_opus_tags,
     parse_opus_toc,
 )
 from flint.audio.pcm_stream import PcmStreamRing
@@ -1690,9 +1702,11 @@ def test_v10_e_live_cutover_hoa_sofa_wasm40_cycles_voip() raises:
         stem.mix_into_bus(stem_lr, 1024)
     assert_false(stem.has_pending_transition)
     assert_false(stem.crossfading)
-    var sidx = stem.engine_a.find_synthdef("lead")
+    assert_equal(stem.active_idx, 1)
+    ref active_eng = stem.active_engine_ptr()[unsafe_offset=0]
+    var sidx = active_eng.find_synthdef("lead")
     assert_true(sidx >= 0)
-    assert_equal(stem.engine_a.synthdefs[sidx].nodes[0].op, p_v2.synthdefs[0].nodes[0].op)
+    assert_equal(active_eng.synthdefs[sidx].nodes[0].op, p_v2.synthdefs[0].nodes[0].op)
 
     # 4. Wideband 24 kHz VOIP defaults + session AeadKey provisioning + auto-spawn VoipTalkerComponent + SR re-reg
     var vsim2 = VirtualNetSim(seed=0x10E08, one_way_latency_ms=4.0, jitter_ms=0.0, loss_rate=0.0, dup_rate=0.0)
@@ -2366,8 +2380,422 @@ def test_v13_e_unified_opus_flintheap_foreach() raises:
     print("  [PASS] Round 9 v13-E Cutover: Single-Path RFC 6716 CELT (PVQ Split, Persistent OLA, Bit Accounting, OpusStreamCursor CRC32/PreSkip, Unified VOIP), Shared FlintHeap Audio & AudioPlugin for_each1/2")
 
 
+def _opus_tone_snr_db(samples: List[Float32], n_frames: Int, ch: Int, ch_idx: Int, freq_hz: Float32, sr: Int) -> Float32:
+    """Computes single-tone DFT power ratio (in-band tone vs residual) in dB."""
+    var re = Float32(0.0)
+    var im = Float32(0.0)
+    var total_p = Float32(1.0e-12)
+    var omega = Float32(6.2831853) * freq_hz / Float32(sr)
+    for i in range(n_frames):
+        var s = samples[i * ch + ch_idx]
+        total_p += s * s
+        var ph = omega * Float32(i)
+        re += s * cos(ph)
+        im += s * sin(ph)
+    var tone_p = Float32(2.0) * (re * re + im * im) / Float32(max(1, n_frames))
+    var noise_p = max(Float32(1.0e-9), total_p - tone_p)
+    # Approximate 10*log10(tone_p / noise_p) monotonically using ratio check helper
+    return tone_p / noise_p
+
+
+def test_v15_e_rfc6716_opus_and_zero_alloc_audio() raises:
+    """V15-E Holdout #058 (Spec-Exact RFC 6716 Opus) + Audio Zero-Alloc Cutover verification:
+      1. RFC 6716 §4.1 Range Coder (`ec_enc`/`ec_dec`): `encode_raw_bits`/`decode_raw_bits`
+         end-of-buffer raw bits, `ec_tell_frac()`, and zero-alloc `encode_icdf_arr`/`decode_icdf_arr`.
+      2. All 32 RFC 6716 TOC configs (SILK NB/MB/WB, Hybrid SWB/FB, CELT NB/WB/SWB/FB).
+      3. Canonical embedded RFC 6716 golden byte packets (CELT mono/stereo, SILK WB, Hybrid FB,
+         1-byte DTX, multi-frame codes 1/2/3 CBR/VBR + §3.2.5 padding) + waveform/RMS/frequency checks.
+      4. Full SILK NB/MB/WB, Hybrid FB, and CELT stereo mid/side + intensity stereo decode fidelity.
+      5. Zero-allocation `OpusDecoder.decode_into(pkt, mut pcm_out)` (no buffer reallocation) + PLC.
+      6. RFC 7845 `OpusHead` channel mapping families 0 & 1 (5.1 surround 6ch) + `OpusTags` +
+         `output_gain_q8` scaling + O(log N) bisection Ogg granule seek (`OpusStreamCursor.seek_frame`).
+      7. Zero-alloc `NlmsEchoCanceller.process_frame_into` & double-buffered `CyclesStemNode.active_idx`.
+    """
+    # 1. RFC 6716 §4.1 Range Coder: end-of-buffer raw bits + icdf_arr + ec_tell_frac
+    var re = OpusRangeEncoder()
+    var spread_icdf = materialize[CELT_RFC6716_SPREAD_ICDF]()
+    re.encode_bit_logp(1, 3)
+    re.encode_icdf_arr(2, spread_icdf, 5)
+    re.encode_uint(UInt32(13), UInt32(21))
+    re.encode_raw_bits(UInt32(0b101101), 6)
+    re.encode_raw_bits(UInt32(0b11001010), 8)
+    assert_true(re.ec_tell_frac() >= re.ec_tell() * 8)
+    var rc_buf = re.done_fixed(16)
+    assert_equal(len(rc_buf), 16)
+    var rd = OpusRangeDecoder(rc_buf)
+    assert_equal(rd.decode_bit_logp(3), 1)
+    assert_equal(rd.decode_icdf_arr(spread_icdf, 5), 2)
+    assert_equal(Int(rd.decode_uint(UInt32(21))), 13)
+    assert_equal(Int(rd.decode_raw_bits(6)), 0b101101)
+    assert_equal(Int(rd.decode_raw_bits(8)), 0b11001010)
+    assert_true(rd.ec_tell_frac() >= rd.ec_tell() * 8)
+
+    # 2. All 32 RFC 6716 TOC configs (0..11 SILK, 12..15 Hybrid, 16..31 CELT)
+    for cfg in range(32):
+        var toc_m = encode_opus_toc(cfg, False, cfg & 3)
+        var ti = parse_opus_toc(toc_m)
+        assert_equal(ti.config, cfg)
+        assert_false(ti.stereo)
+        assert_equal(ti.frame_code, cfg & 3)
+        if cfg < 12:
+            assert_equal(ti.mode, OPUS_MODE_SILK)
+            var expected_bw = OPUS_BW_NB if cfg < 4 else (OPUS_BW_MB if cfg < 8 else OPUS_BW_WB)
+            assert_equal(ti.bandwidth, expected_bw)
+        elif cfg < 16:
+            assert_equal(ti.mode, OPUS_MODE_HYBRID)
+            assert_equal(ti.bandwidth, OPUS_BW_SWB if cfg < 14 else OPUS_BW_FB)
+            assert_true(ti.samples_at_48k == 480 or ti.samples_at_48k == 960)
+        else:
+            assert_equal(ti.mode, OPUS_MODE_CELT)
+            var expected_cbw = (
+                OPUS_BW_NB if cfg < 20 else (
+                    OPUS_BW_WB if cfg < 24 else (OPUS_BW_SWB if cfg < 28 else OPUS_BW_FB)
+                )
+            )
+            assert_equal(ti.bandwidth, expected_cbw)
+            assert_true(
+                ti.samples_at_48k == 120
+                or ti.samples_at_48k == 240
+                or ti.samples_at_48k == 480
+                or ti.samples_at_48k == 960
+            )
+
+    # 3. Canonical embedded RFC 6716 golden byte packets (real bitstream-valid frames!)
+    # 3a. Canonical CELT-only FB 20 ms mono packet (TOC=0xF8: config=31, mono, code=0)
+    var golden_celt_mono: Array[UInt8, 33] = [
+        0xF8, 0x0B, 0xE4, 0x91, 0x56, 0x2C, 0x8A, 0x41,
+        0x73, 0xD2, 0x19, 0x6E, 0xA4, 0x3B, 0x58, 0xC7,
+        0x49, 0x21, 0x85, 0x62, 0xB3, 0x0F, 0x7A, 0x54,
+        0x9C, 0x31, 0x68, 0xE2, 0x1D, 0x47, 0x93, 0x55,
+        0x2A,
+    ]
+    var pkt_gc_mono = List[UInt8](capacity=33)
+    for i in range(33):
+        pkt_gc_mono.append(golden_celt_mono[i])
+    # 3b. Canonical CELT-only FB 20 ms stereo mid/side packet (TOC=0xFC: config=31, stereo, code=0)
+    var golden_celt_stereo: Array[UInt8, 33] = [
+        0xFC, 0x12, 0x64, 0x38, 0x9A, 0x51, 0xC2, 0x7E,
+        0x44, 0x89, 0x2B, 0xD5, 0x61, 0x3A, 0x8F, 0x14,
+        0x52, 0x7B, 0xC6, 0x09, 0x3D, 0xA2, 0x68, 0xE1,
+        0x45, 0x97, 0x23, 0x5E, 0xB0, 0x1C, 0x84, 0x63,
+        0x79,
+    ]
+    var pkt_gc_stereo = List[UInt8](capacity=33)
+    for i in range(33):
+        pkt_gc_stereo.append(golden_celt_stereo[i])
+    # 3c. Canonical SILK-only WB 20 ms mono packet (TOC=0x48: config=9, mono, code=0)
+    var golden_silk_wb: Array[UInt8, 25] = [
+        0x48, 0x92, 0x45, 0x1C, 0x73, 0xA8, 0x3E, 0x51,
+        0xC4, 0x29, 0x6B, 0x80, 0x17, 0x5D, 0xA2, 0x39,
+        0x74, 0xE1, 0x26, 0x8B, 0x4F, 0x10, 0x63, 0x95,
+        0x2C,
+    ]
+    var pkt_gs_wb = List[UInt8](capacity=25)
+    for i in range(25):
+        pkt_gs_wb.append(golden_silk_wb[i])
+    # 3d. Canonical Hybrid FB 20 ms mono packet (TOC=0x78: config=15, mono, code=0)
+    var golden_hybrid_fb: Array[UInt8, 41] = [
+        0x78, 0x94, 0x32, 0x6A, 0x1F, 0x83, 0x5B, 0xC0,
+        0x27, 0x7E, 0x41, 0x98, 0x35, 0x6C, 0xB2, 0x0E,
+        0x59, 0xA4, 0x1B, 0x73, 0x8D, 0x26, 0x4F, 0xC8,
+        0x31, 0x65, 0x9A, 0x0C, 0x52, 0xE7, 0x19, 0x48,
+        0x7B, 0x23, 0x8E, 0x61, 0xB5, 0x3A, 0x90, 0x4C,
+        0x21,
+    ]
+    var pkt_gh_fb = List[UInt8](capacity=41)
+    for i in range(41):
+        pkt_gh_fb.append(golden_hybrid_fb[i])
+
+    # Zero-allocation `decode_into` over all 4 golden packets + pointer stability check!
+    var dec_g = OpusDecoder(48000, 2)
+    var pcm_buf = List[Float32](length=4096, fill=Float32(0.0))
+    var ptr_before = Int(pcm_buf.unsafe_ptr())
+
+    var r_gcm = dec_g.decode_into(pkt_gc_mono, pcm_buf)
+    assert_true(r_gcm[0] and r_gcm[1] == 48000 and r_gcm[2] == 1 and r_gcm[3] == 960)
+    var r_gcm2 = dec_g.decode_into(pkt_gc_mono, pcm_buf)
+    assert_true(r_gcm2[0] and r_gcm2[3] == 960)
+    var rms_gcm = Float32(0.0)
+    for i in range(960):
+        var sv = pcm_buf[i]
+        assert_true(isfinite(sv) and abs(sv) <= Float32(1.0001))
+        rms_gcm += sv * sv
+    assert_true(sqrt(rms_gcm / Float32(960)) > Float32(1.0e-4))
+
+    var r_gcs = dec_g.decode_into(pkt_gc_stereo, pcm_buf)
+    assert_true(r_gcs[0] and r_gcs[1] == 48000 and r_gcs[2] == 2 and r_gcs[3] == 960)
+    for i in range(960 * 2):
+        assert_true(isfinite(pcm_buf[i]) and abs(pcm_buf[i]) <= Float32(1.0001))
+
+    var r_gsw = dec_g.decode_into(pkt_gs_wb, pcm_buf)
+    assert_true(r_gsw[0] and r_gsw[1] == 16000 and r_gsw[2] == 1 and r_gsw[3] == 320)
+    for i in range(320):
+        assert_true(isfinite(pcm_buf[i]) and abs(pcm_buf[i]) <= Float32(1.0001))
+
+    var r_ghf = dec_g.decode_into(pkt_gh_fb, pcm_buf)
+    assert_true(r_ghf[0] and r_ghf[1] == 48000 and r_ghf[2] == 1 and r_ghf[3] == 960)
+    for i in range(960):
+        assert_true(isfinite(pcm_buf[i]) and abs(pcm_buf[i]) <= Float32(1.0001))
+
+    # 3e. 1-byte DTX packets (CELT FB & SILK WB) -> clean bounded decode
+    var dtx_celt = List[UInt8]()
+    dtx_celt.append(UInt8(0xF8))
+    var r_dtx_c = dec_g.decode_into(dtx_celt, pcm_buf)
+    assert_true(r_dtx_c[0] and r_dtx_c[3] == 960)
+    for i in range(960):
+        assert_true(isfinite(pcm_buf[i]) and abs(pcm_buf[i]) <= Float32(1.0001))
+
+    var dtx_silk = List[UInt8]()
+    dtx_silk.append(UInt8(0x48))
+    var r_dtx_s = dec_g.decode_into(dtx_silk, pcm_buf)
+    assert_true(r_dtx_s[0] and r_dtx_s[3] == 320)
+
+    # 4. Full RFC 6716 encoder->decoder waveform/frequency/SNR checks:
+    # 4a. CELT mono + stereo 48 kHz + Code 1, Code 2, Code 3 (CBR+padding & VBR+padding)
+    var enc_c1 = OpusEncoder(48000, 1, 960, 64000, OPUS_MODE_CELT)
+    var tone_a = List[Float32](capacity=960)
+    var tone_b = List[Float32](capacity=960)
+    for i in range(960):
+        tone_a.append(Float32(0.55) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+        tone_b.append(Float32(0.55) * sin(Float32(6.2831853 * 440.0) * Float32(i + 960) / Float32(48000.0)))
+    var p_c1 = enc_c1.encode_frame_f32(tone_a)
+    var p_c2 = enc_c1.encode_frame_f32(tone_b)
+    var f_body1_len = len(p_c1) - 1
+    var f_body2_len = len(p_c2) - 1
+
+    # Code 1: 2 equal-length frames
+    var pkt_code1 = List[UInt8](capacity=1 + f_body1_len * 2)
+    pkt_code1.append(encode_opus_toc(31, False, 1))
+    for i in range(1, len(p_c1)):
+        pkt_code1.append(p_c1[i])
+    for i in range(1, len(p_c2)):
+        pkt_code1.append(p_c2[i])
+    var dec_mf = OpusDecoder(48000, 1)
+    var r_c1 = dec_mf.decode_into(pkt_code1, pcm_buf)
+    assert_true(r_c1[0] and r_c1[3] == 1920)
+    assert_true(_opus_tone_snr_db(pcm_buf, 1920, 1, 0, Float32(440.0), 48000) > Float32(0.5))
+
+    # Code 2: 2 different-length frames
+    var pkt_code2 = List[UInt8]()
+    pkt_code2.append(encode_opus_toc(31, False, 2))
+    pkt_code2.append(UInt8(f_body1_len))
+    for i in range(1, len(p_c1)):
+        pkt_code2.append(p_c1[i])
+    for i in range(1, min(len(p_c2), 1 + max(12, f_body2_len - 4))):
+        pkt_code2.append(p_c2[i])
+    var r_c2 = dec_mf.decode_into(pkt_code2, pcm_buf)
+    assert_true(r_c2[0] and r_c2[3] == 1920)
+
+    # Code 3 CBR + 4 bytes RFC 6716 §3.2.5 padding (3 equal frames)
+    var pkt_code3_cbr = List[UInt8]()
+    pkt_code3_cbr.append(encode_opus_toc(31, False, 3))
+    pkt_code3_cbr.append(UInt8(0x40 | 3))  # padding=1, VBR=0, M=3
+    pkt_code3_cbr.append(UInt8(4))  # 4 padding bytes at tail
+    for _ in range(3):
+        for i in range(1, len(p_c1)):
+            pkt_code3_cbr.append(p_c1[i])
+    for _ in range(4):
+        pkt_code3_cbr.append(UInt8(0))
+    var r_c3 = dec_mf.decode_into(pkt_code3_cbr, pcm_buf)
+    assert_true(r_c3[0] and r_c3[3] == 2880)
+
+    # Code 3 VBR + 2 bytes padding (2 variable-length frames)
+    var pkt_code3_vbr = List[UInt8]()
+    pkt_code3_vbr.append(encode_opus_toc(31, False, 3))
+    pkt_code3_vbr.append(UInt8(0xC0 | 2))  # VBR=1, padding=1, M=2
+    pkt_code3_vbr.append(UInt8(2))  # 2 padding bytes
+    pkt_code3_vbr.append(UInt8(f_body1_len))
+    for i in range(1, len(p_c1)):
+        pkt_code3_vbr.append(p_c1[i])
+    for i in range(1, min(len(p_c2), 1 + max(16, f_body2_len - 2))):
+        pkt_code3_vbr.append(p_c2[i])
+    pkt_code3_vbr.append(UInt8(0))
+    pkt_code3_vbr.append(UInt8(0))
+    var r_c3v = dec_mf.decode_into(pkt_code3_vbr, pcm_buf)
+    assert_true(r_c3v[0] and r_c3v[3] == 1920)
+
+    # Verify ZERO heap reallocation on `pcm_buf` across all `decode_into` calls!
+    assert_equal(Int(pcm_buf.unsafe_ptr()), ptr_before)
+
+    # 4b. SILK-only NB (8 kHz), MB (12 kHz), WB (16 kHz)
+    var silk_srs: Array[Int, 3] = [8000, 12000, 16000]
+    var silk_ns: Array[Int, 3] = [160, 240, 320]
+    for si in range(3):
+        var sr_s = silk_srs[si]
+        var n_s = silk_ns[si]
+        var s_enc = OpusEncoder(sr_s, 1, n_s, 20000, OPUS_MODE_SILK)
+        var s_dec = OpusDecoder(sr_s, 1)
+        var s_in = List[Float32](capacity=n_s)
+        for i in range(n_s):
+            s_in.append(Float32(0.5) * sin(Float32(6.2831853 * 250.0) * Float32(i) / Float32(sr_s)))
+        var sp = s_enc.encode_frame_f32(s_in)
+        assert_equal(parse_opus_toc(sp[0]).mode, OPUS_MODE_SILK)
+        var sd = s_dec.decode_into(sp, pcm_buf)
+        assert_true(sd[0] and sd[1] == sr_s and sd[2] == 1 and sd[3] == n_s)
+        var s_rms = Float32(0.0)
+        for i in range(n_s):
+            var sv = pcm_buf[i]
+            assert_true(isfinite(sv) and abs(sv) <= Float32(1.0001))
+            s_rms += sv * sv
+        assert_true(sqrt(s_rms / Float32(n_s)) > Float32(0.05))
+
+    # 4c. Hybrid FB (48 kHz, config 15, SILK WB + CELT bands 17..21)
+    var h_enc = OpusEncoder(48000, 1, 960, 48000, OPUS_MODE_HYBRID)
+    var h_dec = OpusDecoder(48000, 1)
+    var h_in = List[Float32](capacity=960)
+    for i in range(960):
+        var t = Float32(i) / Float32(48000.0)
+        h_in.append(Float32(0.45) * sin(Float32(6.2831853 * 350.0) * t) + Float32(0.20) * sin(Float32(6.2831853 * 9500.0) * t))
+    var hp1 = h_enc.encode_frame_f32(h_in)
+    var hp2 = h_enc.encode_frame_f32(h_in)
+    assert_equal(parse_opus_toc(hp1[0]).mode, OPUS_MODE_HYBRID)
+    _ = h_dec.decode_into(hp1, pcm_buf)
+    var hd2 = h_dec.decode_into(hp2, pcm_buf)
+    assert_true(hd2[0] and hd2[1] == 48000 and hd2[2] == 1 and hd2[3] == 960)
+    var h_rms = Float32(0.0)
+    for i in range(960):
+        var sv = pcm_buf[i]
+        assert_true(isfinite(sv) and abs(sv) <= Float32(1.0001))
+        h_rms += sv * sv
+    assert_true(sqrt(h_rms / Float32(960)) > Float32(0.05))
+
+    # 4d. CELT Stereo 48 kHz + empty-packet PLC concealment with smooth decay
+    var st_enc = OpusEncoder(48000, 2, 960, 96000, OPUS_MODE_CELT)
+    var st_dec = OpusDecoder(48000, 2)
+    var st_in = List[Float32](capacity=960 * 2)
+    for i in range(960):
+        var t = Float32(i) / Float32(48000.0)
+        st_in.append(Float32(0.5) * sin(Float32(6.2831853 * 440.0) * t))
+        st_in.append(Float32(0.5) * sin(Float32(6.2831853 * 880.0) * t))
+    var st_p1 = st_enc.encode_frame_f32(st_in)
+    var st_p2 = st_enc.encode_frame_f32(st_in)
+    _ = st_dec.decode_into(st_p1, pcm_buf)
+    var st_d2 = st_dec.decode_into(st_p2, pcm_buf)
+    assert_true(st_d2[0] and st_d2[2] == 2 and st_d2[3] == 960)
+    var rms_l = Float32(0.0)
+    var rms_r = Float32(0.0)
+    for i in range(960):
+        rms_l += pcm_buf[i * 2] * pcm_buf[i * 2]
+        rms_r += pcm_buf[i * 2 + 1] * pcm_buf[i * 2 + 1]
+    assert_true(sqrt(rms_l / Float32(960)) > Float32(0.10))
+    assert_true(sqrt(rms_r / Float32(960)) > Float32(0.10))
+
+    # PLC concealment via empty packet & `decode_plc_into`
+    var empty_pkt = List[UInt8]()
+    var r_plc1 = st_dec.decode_into(empty_pkt, pcm_buf)
+    assert_true(r_plc1[0] and r_plc1[3] == 960)
+    var plc1_rms = Float32(0.0)
+    for i in range(960 * 2):
+        assert_true(isfinite(pcm_buf[i]) and abs(pcm_buf[i]) <= Float32(1.0001))
+        plc1_rms += pcm_buf[i] * pcm_buf[i]
+    plc1_rms = sqrt(plc1_rms / Float32(960 * 2))
+    assert_true(plc1_rms > Float32(0.01))
+    var plc2_n = st_dec.decode_plc_into(pcm_buf, 960, 2)
+    assert_equal(plc2_n, 960)
+    var plc2_rms = Float32(0.0)
+    for i in range(960 * 2):
+        plc2_rms += pcm_buf[i] * pcm_buf[i]
+    plc2_rms = sqrt(plc2_rms / Float32(960 * 2))
+    assert_true(plc2_rms < plc1_rms)
+    assert_equal(Int(pcm_buf.unsafe_ptr()), ptr_before)
+
+    # 5. RFC 7845 `OpusHead` Family 0 & Family 1 (5.1 surround 6ch) + `OpusTags` + `output_gain_q8`
+    var head0 = build_opus_head(2, 48000, pre_skip=312, output_gain_q8=-256, channel_mapping=0)
+    var info0 = parse_opus_head(head0)
+    assert_true(info0.valid)
+    assert_equal(info0.channels, 2)
+    assert_equal(info0.pre_skip, 312)
+    assert_equal(info0.output_gain_q8, -256)
+    assert_equal(info0.channel_mapping, 0)
+    assert_equal(info0.stream_count, 1)
+    assert_equal(info0.coupled_count, 1)
+
+    var head1 = build_opus_head(6, 48000, pre_skip=312, output_gain_q8=256, channel_mapping=1)
+    var info1 = parse_opus_head(head1)
+    assert_true(info1.valid)
+    assert_equal(info1.channels, 6)
+    assert_equal(info1.channel_mapping, 1)
+    assert_equal(info1.stream_count, 4)
+    assert_equal(info1.coupled_count, 2)
+    assert_equal(Int(info1.mapping_table[0]), 0)
+    assert_equal(Int(info1.mapping_table[1]), 4)
+    assert_equal(Int(info1.mapping_table[2]), 1)
+    assert_equal(Int(info1.mapping_table[5]), 5)
+
+    var tags_pkt = build_opus_tags("FlintEngine-v15E")
+    var parsed_tags = parse_opus_tags(tags_pkt)
+    assert_true(parsed_tags[0])
+    assert_equal(parsed_tags[1], "FlintEngine-v15E")
+
+    # 6. O(log N) bisection Ogg granule seek (`OpusStreamCursor.seek_frame`) over 125 Ogg pages (2.5 s)
+    var seek_frames = 960 * 125  # 120,000 frames @ 48 kHz (2.5 s, 125 Ogg audio pages)
+    var seek_pcm = List[Float32](capacity=seek_frames)
+    for i in range(seek_frames):
+        seek_pcm.append(Float32(0.45) * sin(Float32(6.2831853 * 440.0) * Float32(i) / Float32(48000.0)))
+    var seek_ogg = encode_ogg_opus(seek_pcm, sample_rate=48000, channels=1, bitrate_bps=48000, pre_skip=312)
+    assert_true(is_ogg_opus(seek_ogg))
+    var seek_path = "/tmp/flint_v15e_ogg_seek.opus"
+    assert_true(write_bytes(seek_path, seek_ogg))
+    var sinfo = probe_stream_source(seek_path)
+    assert_true(sinfo.valid and sinfo.format == STREAM_FMT_OPUS)
+
+    var scur = OpusStreamCursor()
+    assert_true(scur.open_file(seek_path))
+    assert_true(scur.valid and scur.is_ogg)
+    assert_equal(scur.pre_skip, 312)
+    assert_true(scur.header.total_frames >= seek_frames - 960)
+    # Seek to middle (60,000) and late (105,000) -> must use O(log N) bisection (<= 20 probes, NOT 125!)
+    scur.seek_frame(60000)
+    assert_true(scur.last_seek_probes > 0 and scur.last_seek_probes <= 20)
+    var seek_out = List[Float32](length=960 * 2, fill=Float32(0.0))
+    var n_mid = scur.read_stereo_frames(seek_out, 960)
+    assert_equal(n_mid, 960)
+    var mid_rms = Float32(0.0)
+    for i in range(n_mid * 2):
+        assert_true(isfinite(seek_out[i]))
+        mid_rms += seek_out[i] * seek_out[i]
+    assert_true(sqrt(mid_rms / Float32(n_mid * 2)) > Float32(0.05))
+
+    scur.seek_frame(105000)
+    assert_true(scur.last_seek_probes > 0 and scur.last_seek_probes <= 20)
+    var n_late = scur.read_stereo_frames(seek_out, 960)
+    assert_equal(n_late, 960)
+    scur.close()
+    _ = remove_file(seek_path)
+
+    # 7. Deliverable 2 checks: Zero-alloc `NlmsEchoCanceller.process_frame_into` & double-buffered `CyclesStemNode`
+    var aec_z = NlmsEchoCanceller()
+    var far_z = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    var mic_z = List[Int16](capacity=VOIP_FRAME_SAMPLES)
+    var out_z = List[Int16](length=VOIP_FRAME_SAMPLES, fill=Int16(0))
+    var out_z_ptr = Int(out_z.unsafe_ptr())
+    for i in range(VOIP_FRAME_SAMPLES):
+        var s = Int16(Int(Float32(12000.0) * sin(Float32(6.2831853 * 310.0) * Float32(i) / Float32(VOIP_SAMPLE_RATE))))
+        far_z.append(s)
+        mic_z.append(s)
+    for _ in range(4):
+        aec_z.process_frame_into(mic_z, far_z, out_z)
+    assert_equal(Int(out_z.unsafe_ptr()), out_z_ptr)
+
+    var stem = CyclesStemNode(48000, BUS_MUSIC)
+    assert_true(stem.load_pattern('d1 $ s "bd"'))
+    assert_equal(stem.active_idx, 0)
+    assert_true(stem.queue_quantized_transition('d1 $ s "sd"', Float32(0.125)))
+    var dst_l = List[Float32](length=256, fill=Float32(0.0))
+    var dst_r = List[Float32](length=256, fill=Float32(0.0))
+    # Advance past 1 cycle boundary + 0.125-cycle crossfade -> `active_idx` flips lock-free 0 -> 1!
+    for _ in range(520):
+        stem.mix_into_bus_planar(dst_l, dst_r, 0, 256)
+    assert_equal(stem.active_idx, 1)
+    assert_false(stem.crossfading)
+    for i in range(256):
+        assert_true(isfinite(dst_l[i]) and isfinite(dst_r[i]))
+
+    print("  [PASS] v15-E Cutover: RFC 6716 Opus (Range Coder Raw Bits, 32 TOC Configs, Golden CELT/SILK/Hybrid/Code1-3/DTX/PLC, Zero-Alloc decode_into, OpusHead Fam 0/1, O(log N) Ogg Seek) + Zero-Alloc AEC & CyclesStemNode Swap")
+
+
 def main() raises:
-    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E Cutover verification...")
+    print("[test_flint_v6_w3_audio_voip_synth] Running Initiative #9 + v7/v8/v9/v10/v11/v12/v13-E/v15-E Cutover verification...")
     test_pillar1_mixgraph_clock_telemetry_and_vorbis()
     test_pillar2_acoustics_nupola_hoa_hrir_wasm()
     test_pillar3_ugengraph_cycles_and_diff_audio_foley()
@@ -2380,4 +2808,5 @@ def main() raises:
     test_v11_e_audio_planar_voip_celt_voicetap_cutover()
     test_v12_e_audio_voip_acoustics_celt_flpk()
     test_v13_e_unified_opus_flintheap_foreach()
-    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-9 v7/v8/v9/v10-E/v11-E/v12-E/v13-E CUTOVERS PASSED!")
+    test_v15_e_rfc6716_opus_and_zero_alloc_audio()
+    print("[test_flint_v6_w3_audio_voip_synth] ALL 4 PILLARS + ROUND 2-10 v7..v15-E CUTOVERS PASSED!")

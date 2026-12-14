@@ -830,6 +830,23 @@ struct MacOsAudioUnitSink(Movable):
         self.ring_state_ptr = external_call["calloc", Int](Int(1), Int(_MACOS_AU_RING_TOTAL_BYTES))
         return self.ring_state_ptr != 0
 
+    def writable_frames(self) -> Int:
+        """Returns free frames available in the lock-free SPSC ring without overwriting unread PCM."""
+        if self.ring_state_ptr == 0:
+            return 0
+        var w_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.ring_state_ptr + 0)
+        var r_ptr = Pointer[Atomic[Int32], origin=MutAnyOrigin](unsafe_from_address=self.ring_state_ptr + 4)
+        var w = Int(w_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        var r = Int(r_ptr[unsafe_offset=0].load[ordering=Ordering.ACQUIRE]())
+        return max(0, MACOS_AU_RING_FRAMES - (w - r))
+
+    def push_quantum_gated(mut self, samples_lr: List[Float32], frames: Int) -> Int:
+        """Atomically pushes a full quantum only when `writable_frames() >= frames` (zero partial drop)."""
+        var req = min(max(0, frames), len(samples_lr) // 2)
+        if req <= 0 or self.writable_frames() < req:
+            return 0
+        return self.push_ring_frames(samples_lr, req)
+
     def push_ring_frames(mut self, samples_lr: List[Float32], frames: Int) -> Int:
         """Lock-free SPSC producer push into the heap-pinned ring buffer (testable on all platforms)."""
         if self.ring_state_ptr == 0:

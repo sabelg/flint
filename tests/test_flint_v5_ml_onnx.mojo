@@ -2467,6 +2467,242 @@ def test_v14e_native_fp16_cusurfobject_and_wide_attn() raises:
     print("  v14-E #083: native DT_F16/DT_BF16 _gpu_product + wide attention (D=160) + live GB10 CUsurfObject PTX filter: ok")
 
 
+def _pb_attr_int(name: String, val: Int) -> List[UInt8]:
+    var a = List[UInt8]()
+    _pb_str(a, 1, name)
+    _pb_varint(a, (3 << 3) | 0); _pb_varint(a, val)  # i = val
+    _pb_varint(a, (20 << 3) | 0); _pb_varint(a, 2)   # type = INT (2)
+    return a^
+
+
+def _make_node_pb(op_type: String, ins: List[String], outs: List[String], attrs: List[List[UInt8]]) -> List[UInt8]:
+    var nd = List[UInt8]()
+    for i in range(len(ins)):
+        _pb_str(nd, 1, ins[i])
+    for i in range(len(outs)):
+        _pb_str(nd, 2, outs[i])
+    _pb_str(nd, 4, op_type)
+    for i in range(len(attrs)):
+        _pb_bytes(nd, 5, attrs[i])
+    return nd^
+
+
+def test_v15e_mixed_dtype_onnx_gen3d_and_ai_nav() raises:
+    from flint.ml.tensor import DT_BOOL, DT_I64
+    from flint.ml.trellis_flow import trellis_euler_cfg_step_rt
+    from flint.ai.arena import EngineAppEnvAdapter, VecAgentEnv, collect_batched_ppo_rollout
+    from flint.ai.behavior_tree import BehaviorTree, Blackboard, BtAgentContext, BtExecutionState, BtTaskLibrary, BT_SUCCESS
+    from flint.ai.eqs import EnvQuery, EnvQueryManager
+    from flint.app.engine_app import AppConfig, EngineApp
+    from flint.core.math import Vec3
+    from flint.core.serial import BlobReader, BlobWriter
+    from flint.nav.navmesh import NAV_AREA_NULL, NAV_AREA_WALKABLE, NavMesh, NavPoly, OFFMESH_JUMP, OffMeshLink
+    from flint.nav.streaming_cache import NAV_AREA_BRIDGE, StreamingNavTile
+    from flint.physics.world import PhysicsWorld
+
+    var pid = external_call["getpid", Int32]()
+
+    # 1. #082 Mixed-dtype ONNX: Cast -> Split -> Concat -> Gather -> Cast (CPU & live GPU!)
+    # Graph A (float mixed dtype): X[4,4] (F32) -> Cast(F16) -> Split(axis=1 -> [4,2],[4,2]) -> Concat(axis=1 -> [4,4]) -> Cast(BF16) -> Gather(axis=0, IDX=[2,-1]) -> Cast(F32) -> Y[2,4]
+    var t_idx = List[UInt8]()
+    _pb_varint(t_idx, (1 << 3) | 0); _pb_varint(t_idx, 2)
+    _pb_varint(t_idx, (2 << 3) | 0); _pb_varint(t_idx, DT_I64)
+    _pb_str(t_idx, 8, "IDX")
+    var idx_raw = List[UInt8](length=16, fill=0)
+    # idx[0] = 2, idx[1] = -1 (int64 little-endian)
+    idx_raw[0] = UInt8(2)
+    for b in range(8, 16):
+        idx_raw[b] = UInt8(0xFF)
+    _pb_bytes(t_idx, 9, idx_raw)
+
+    var g_mixed = List[UInt8]()
+    var a_f16 = List[List[UInt8]](); a_f16.append(_pb_attr_int("to", DT_F16))
+    var a_ax1 = List[List[UInt8]](); a_ax1.append(_pb_attr_int("axis", 1))
+    var a_bf16 = List[List[UInt8]](); a_bf16.append(_pb_attr_int("to", DT_BF16))
+    var a_ax0 = List[List[UInt8]](); a_ax0.append(_pb_attr_int("axis", 0))
+    var a_f32 = List[List[UInt8]](); a_f32.append(_pb_attr_int("to", DT_F32))
+
+    _pb_bytes(g_mixed, 1, _make_node_pb("Cast", [String("X")], [String("x16")], a_f16))
+    _pb_bytes(g_mixed, 1, _make_node_pb("Split", [String("x16")], [String("s0"), String("s1")], a_ax1))
+    _pb_bytes(g_mixed, 1, _make_node_pb("Concat", [String("s1"), String("s0")], [String("cat16")], a_ax1))
+    _pb_bytes(g_mixed, 1, _make_node_pb("Cast", [String("cat16")], [String("catbf")], a_bf16))
+    _pb_bytes(g_mixed, 1, _make_node_pb("Gather", [String("catbf"), String("IDX")], [String("gbf")], a_ax0))
+    _pb_bytes(g_mixed, 1, _make_node_pb("Cast", [String("gbf")], [String("Y")], a_f32))
+    _pb_bytes(g_mixed, 5, t_idx)
+    var inp_x = List[UInt8](); _pb_str(inp_x, 1, "X")
+    var out_y = List[UInt8](); _pb_str(out_y, 1, "Y")
+    var out_gbf = List[UInt8](); _pb_str(out_gbf, 1, "gbf")
+    _pb_bytes(g_mixed, 11, inp_x)
+    _pb_bytes(g_mixed, 12, out_y)
+    _pb_bytes(g_mixed, 12, out_gbf)
+
+    var x_data = List[Float32](capacity=16)
+    for r in range(4):
+        for c in range(4):
+            x_data.append(Float32(r * 10 + c + 1))
+    var x_in = Tensor.floats([4, 4], x_data^)
+
+    var m_cpu = _load_temp_onnx("/tmp/flint_v15e_mixed_" + String(pid) + ".onnx", g_mixed)
+    m_cpu.set_input("X", x_in.copy())
+    m_cpu.run()
+    var out_cpu_y = m_cpu.output("Y")
+    var out_cpu_gbf = m_cpu.output("gbf")
+    assert_equal(out_cpu_y.dtype, DT_F32)
+    assert_equal(out_cpu_gbf.dtype, DT_BF16)
+    assert_equal(out_cpu_y.shape, [2, 4])
+    # Row 2 of X is [21, 22, 23, 24] -> split & swapped concat -> [23, 24, 21, 22]
+    assert_true(abs(out_cpu_y.fget(0) - Float32(23.0)) < Float32(0.5))
+    assert_true(abs(out_cpu_y.fget(2) - Float32(21.0)) < Float32(0.5))
+    # Row -1 (row 3) of X is [31, 32, 33, 34] -> [33, 34, 31, 32]
+    assert_true(abs(out_cpu_y.fget(4) - Float32(33.0)) < Float32(0.5))
+    assert_true(abs(out_cpu_y.fget(6) - Float32(31.0)) < Float32(0.5))
+
+    var m_gpu = _load_temp_onnx("/tmp/flint_v15e_mixed_gpu_" + String(pid) + ".onnx", g_mixed)
+    if m_gpu.use_gpu():
+        m_gpu.set_input("X", x_in.copy())
+        m_gpu.run()
+        var out_gpu_y = m_gpu.output("Y")
+        var out_gpu_gbf = m_gpu.output("gbf")
+        assert_equal(out_gpu_y.dtype, DT_F32)
+        assert_equal(out_gpu_gbf.dtype, DT_BF16)
+        for i in range(8):
+            assert_true(abs(out_gpu_y.fget(i) - out_cpu_y.fget(i)) < Float32(0.5))
+
+    # Graph B (exact Int64 & Bool dtype preservation through Cast, Split, Concat, Gather — no F32 truncation!)
+    var g_int = List[UInt8]()
+    var a_bool = List[List[UInt8]](); a_bool.append(_pb_attr_int("to", DT_BOOL))
+    var a_i64 = List[List[UInt8]](); a_i64.append(_pb_attr_int("to", DT_I64))
+    _pb_bytes(g_int, 1, _make_node_pb("Split", [String("XI")], [String("is0"), String("is1")], a_ax1))
+    _pb_bytes(g_int, 1, _make_node_pb("Concat", [String("is1"), String("is0")], [String("icat")], a_ax1))
+    _pb_bytes(g_int, 1, _make_node_pb("Gather", [String("icat"), String("IDX")], [String("ig")], a_ax0))
+    _pb_bytes(g_int, 1, _make_node_pb("Cast", [String("ig")], [String("ibool")], a_bool))
+    _pb_bytes(g_int, 1, _make_node_pb("Cast", [String("ibool")], [String("iback")], a_i64))
+    _pb_bytes(g_int, 5, t_idx)
+    var inp_xi = List[UInt8](); _pb_str(inp_xi, 1, "XI")
+    var out_ig = List[UInt8](); _pb_str(out_ig, 1, "ig")
+    var out_ib = List[UInt8](); _pb_str(out_ib, 1, "ibool")
+    var out_iback = List[UInt8](); _pb_str(out_iback, 1, "iback")
+    _pb_bytes(g_int, 11, inp_xi)
+    _pb_bytes(g_int, 12, out_ig)
+    _pb_bytes(g_int, 12, out_ib)
+    _pb_bytes(g_int, 12, out_iback)
+
+    # Large Int64 values beyond float32 24-bit mantissa precision (100_000_003 would corrupt if rounded via F32!)
+    var big_ints = List[Int]()
+    for r in range(4):
+        big_ints.append(100000001 + r * 10)
+        big_ints.append(0)
+        big_ints.append(100000003 + r * 10)
+        big_ints.append(100000007 + r * 10)
+    var xi_in = Tensor.ints(DT_I64, [4, 4], big_ints^)
+    var m_int = _load_temp_onnx("/tmp/flint_v15e_int_" + String(pid) + ".onnx", g_int)
+    _ = m_int.use_gpu()
+    m_int.set_input("XI", xi_in.copy())
+    m_int.run()
+    var o_ig = m_int.output("ig")
+    var o_ib = m_int.output("ibool")
+    var o_iback = m_int.output("iback")
+    assert_equal(o_ig.dtype, DT_I64)
+    assert_equal(o_ib.dtype, DT_BOOL)
+    assert_equal(o_iback.dtype, DT_I64)
+    # Row 2 swapped: [100000023, 100000027, 100000021, 0]
+    assert_equal(o_ig.int_at(0), 100000023)
+    assert_equal(o_ig.int_at(1), 100000027)
+    assert_equal(o_ig.int_at(2), 100000021)
+    assert_equal(o_ig.int_at(3), 0)
+    assert_equal(o_ib.int_at(0), 1)
+    assert_equal(o_ib.int_at(3), 0)
+    assert_equal(o_iback.int_at(0), 1)
+    assert_equal(o_iback.int_at(3), 0)
+
+    # 2. #084 TRELLIS Euler CFG step routed through Gen3dGpuRuntime
+    var rt = Gen3dGpuRuntime(use_gpu=True)
+    var x_h = rt.upload_f32([Float32(1.0), Float32(2.0), Float32(3.0), Float32(4.0)], 1, 4)
+    var vu_h = rt.upload_f32([Float32(0.1), Float32(0.2), Float32(0.3), Float32(0.4)], 1, 4)
+    var vc_h = rt.upload_f32([Float32(0.5), Float32(0.6), Float32(0.7), Float32(0.8)], 1, 4)
+    trellis_euler_cfg_step_rt(rt, x_h, vu_h, vc_h, Float32(2.0), Float32(0.5))
+    var x_out = rt.download_f32(x_h)
+    # v_eff = vu + 2*(vc - vu) = [0.9, 1.0, 1.1, 1.2]; x - 0.5*v_eff = [0.55, 1.5, 2.45, 3.4]
+    assert_true(abs(x_out[0] - Float32(0.55)) < Float32(1.0e-4))
+    assert_true(abs(x_out[3] - Float32(3.40)) < Float32(1.0e-4))
+    rt.release_act(x_h); rt.release_act(vu_h); rt.release_act(vc_h)
+
+    # 3. #086/#087/#088 Live BT_TASK_RUN_EQS threat_key + .flnavt base_area + stable OffMeshLink IDs + EngineAppEnvAdapter PPO
+    var nav = NavMesh()
+    var p0 = NavPoly()
+    p0.verts.append(Vec3(-10.0, 0.0, -10.0))
+    p0.verts.append(Vec3(10.0, 0.0, -10.0))
+    p0.verts.append(Vec3(10.0, 0.0, 10.0))
+    p0.verts.append(Vec3(-10.0, 0.0, 10.0))
+    p0.center = Vec3(0.0, 0.0, 0.0)
+    p0.plane_n = Vec3(0.0, 1.0, 0.0)
+    p0.area = NAV_AREA_NULL
+    p0.base_area = NAV_AREA_BRIDGE
+    nav.polys.append(p0.copy())
+
+    # .flnavt v2 base_area persistence even when carved (area == NAV_AREA_NULL)
+    var st = StreamingNavTile(0, 0, Float32(20.0))
+    st.polys.append(p0.copy())
+    var bw = BlobWriter()
+    st.write_blob(bw)
+    var br = BlobReader(bw.data.copy())
+    var st2 = StreamingNavTile.read_blob(br)
+    assert_equal(len(st2.polys), 1)
+    assert_equal(Int(st2.polys[0].area), Int(NAV_AREA_NULL))
+    assert_equal(Int(st2.polys[0].base_area), Int(NAV_AREA_BRIDGE))
+
+    # Stable ID-keyed OffMeshLink upsert / dedup / remove
+    nav.polys[0].area = NAV_AREA_WALKABLE
+    var s1 = nav.upsert_off_mesh_link(OffMeshLink(42, Vec3(-2.0, 0.0, 0.0), Vec3(2.0, 0.0, 0.0), Float32(0.8), OFFMESH_JUMP))
+    var s2 = nav.upsert_off_mesh_link(OffMeshLink(42, Vec3(-3.0, 0.0, 0.0), Vec3(3.0, 0.0, 0.0), Float32(0.8), OFFMESH_JUMP))
+    assert_equal(s1, s2)
+    assert_equal(len(nav.off_mesh_links), 1)
+    assert_equal(nav.find_off_mesh_link_by_id(42), 0)
+    assert_true(nav.remove_off_mesh_link_by_id(42))
+    assert_equal(nav.find_off_mesh_link_by_id(42), -1)
+    assert_equal(len(nav.off_mesh_links), 0)
+
+    # Live BT_TASK_RUN_EQS with threat_key blackboard tracking
+    var bt = BehaviorTree()
+    _ = bt.add_action(0)
+    var bb = Blackboard()
+    var k_out = bb.def_key("best_pos")
+    var k_threat = bb.def_key("threat_pos", Float32(0.0), 0, Vec3(8.0, 0.0, 0.0))
+    var eq = EnvQuery.grid(Vec3(0.0, 0.0, 0.0), Float32(6.0), Float32(3.0))
+    _ = eq.add_distance_test(Vec3(0.0, 0.0, 0.0), Float32(1.0), prefer_far=True)
+    var lib = BtTaskLibrary()
+    _ = lib.add_run_eqs(0, k_out, eq^, threat_key=k_threat)
+    var bstate = BtExecutionState(4)
+    lib.prime(bstate)
+    var bctx = BtAgentContext(Vec3(0.0, 0.0, 0.0))
+    var phys = PhysicsWorld()
+    var r_eq1 = lib.tick_with_physics(bt, bb, bstate, bctx, nav, phys, Float32(0.016))
+    _ = r_eq1
+    var best_a = bb.get_vec3(k_out)
+    assert_true(best_a.x < Float32(-1.0), "Prefer-far EQS with threat at +8 must pick negative X")
+    # Move threat to -8 in blackboard and re-evaluate -> must flip to positive X!
+    bb.set_vec3(k_threat, Vec3(-8.0, 0.0, 0.0))
+    bstate.set_action_status(0, BT_SUCCESS)
+    _ = lib.tick_with_physics(bt, bb, bstate, bctx, nav, phys, Float32(0.016))
+    _ = lib.tick_with_physics(bt, bb, bstate, bctx, nav, phys, Float32(0.016))
+    var best_b = bb.get_vec3(k_out)
+    assert_true(best_b.x > Float32(1.0), "Prefer-far EQS with threat moved to -8 must flip to positive X")
+
+    # EngineAppEnvAdapter + VecAgentEnv + collect_batched_ppo_rollout
+    var app = EngineApp(AppConfig(worker_threads=0))
+    var adapter = EngineAppEnvAdapter(Int(Pointer(to=app)), obs_dim=4, action_count=3, max_steps=16)
+    var venv = VecAgentEnv[EngineAppEnvAdapter](adapter, 2, base_seed=77)
+    var rollout = collect_batched_ppo_rollout(venv, horizon=8, base_seed=99)
+    _ = app._step_frame_counter
+    assert_equal(rollout.horizon, 8)
+    assert_equal(rollout.num_envs, 2)
+    assert_equal(len(rollout.advantages), 16)
+    assert_equal(len(rollout.returns), 16)
+    assert_true(app._step_frame_counter >= 16, "EngineAppEnvAdapter must advance EngineApp frames during rollout")
+
+    print("  v15-E #082/#084/#086/#087/#088: mixed-dtype ONNX (Cast/Gather/Concat/Split), Gen3dGpuRuntime TRELLIS CFG, live BT EQS threat_key, .flnavt base_area & EngineAppEnvAdapter PPO: ok")
+
+
 def main() raises:
     print("=== Flint v5 flint.ml ONNX + MAX GPU + MotionBricks Suite ===")
     test_broadcasting()
@@ -2487,4 +2723,5 @@ def main() raises:
     test_v12d_cutover_typed_residency_int4_gen3d_material()
     test_v13d_cutover_surf_filter_gen3d_resident_blelloch_2dgs()
     test_v14e_native_fp16_cusurfobject_and_wide_attn()
+    test_v15e_mixed_dtype_onnx_gen3d_and_ai_nav()
     print("=== ALL FLINT v5 ML TESTS PASSED ===")

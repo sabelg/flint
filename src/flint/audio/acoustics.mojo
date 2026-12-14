@@ -727,6 +727,8 @@ def evaluate_portal_diffraction(
 # ---------------------------------------------------------------------------
 
 comptime SPEED_OF_SOUND_MPS: Float32 = 343.0
+comptime VOICE_ER_RING_LEN: Int = 8192  # Covers full 0.16 s early-reflection trace window @ 48 kHz (7680 samples)
+comptime VOICE_ER_MAX_DELAY_SEC: Float32 = 0.16
 comptime _ACOUSTIC_PI: Float32 = 3.14159265358979323846
 comptime _ACOUSTIC_TAU: Float32 = 6.28318530717958647692
 comptime _ACOUSTIC_GOLDEN_ANGLE: Float32 = 2.39996322972865332

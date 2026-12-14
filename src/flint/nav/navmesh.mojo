@@ -1195,6 +1195,7 @@ struct NavMesh(Copyable, Movable):
     var next_region_id: Int32
     var obstacles: List[NavObstacle]
     var off_mesh_links: List[OffMeshLink]
+    var off_mesh_id_to_slot: Dict[Int, Int]
     var area_flags: SIMD[DType.uint16, 64]
     var area_volumes: List[NavConvexVolume]
     var epoch: Int  # bumped on every (re)build / carve / area mark; invalidates sliced queries & corridors
@@ -1214,6 +1215,7 @@ struct NavMesh(Copyable, Movable):
         self.next_region_id = 1
         self.obstacles = List[NavObstacle]()
         self.off_mesh_links = List[OffMeshLink]()
+        self.off_mesh_id_to_slot = Dict[Int, Int]()
         self.area_flags = SIMD[DType.uint16, 64](NAV_FLAG_WALK)
         self.area_flags[0] = 0
         self.area_volumes = List[NavConvexVolume]()
@@ -1234,7 +1236,7 @@ struct NavMesh(Copyable, Movable):
         for k in range(len(poly_ids)):
             var pid = poly_ids[k]
             if pid >= 0 and pid < len(self.polys):
-                if self.polys[pid].area != NAV_AREA_NULL:
+                if self.polys[pid].area != NAV_AREA_NULL and self.polys[pid].base_area == NAV_AREA_WALKABLE:
                     self.polys[pid].base_area = self.polys[pid].area
         var key = _pack_sparse_tile_key(tx, tz)
         var existing = self.sparse_tile_map.get(key)
@@ -3013,28 +3015,106 @@ struct NavMesh(Copyable, Movable):
                 best_pt = cp
         return (best_idx, best_pt)
 
+    def _rebuild_off_mesh_id_index(mut self):
+        self.off_mesh_id_to_slot.clear()
+        for i in range(len(self.off_mesh_links)):
+            self.off_mesh_id_to_slot[self.off_mesh_links[i].id] = i
+
     def _rebind_off_mesh_links(mut self):
         for i in range(len(self.off_mesh_links)):
             var s = self.find_nearest_poly(self.off_mesh_links[i].start_pos, max(Float32(2.0), self.off_mesh_links[i].radius * Float32(3.0)))
             var e = self.find_nearest_poly(self.off_mesh_links[i].end_pos, max(Float32(2.0), self.off_mesh_links[i].radius * Float32(3.0)))
             self.off_mesh_links[i].start_poly = s[0]
             self.off_mesh_links[i].end_poly = e[0]
+        self._rebuild_off_mesh_id_index()
+
+    def find_off_mesh_link_by_id(self, link_id: Int) -> Int:
+        """O(1) stable ID lookup returning the current slot in `off_mesh_links` or `-1` (`#087`)."""
+        var hit = self.off_mesh_id_to_slot.get(link_id)
+        if hit:
+            var slot = hit.value()
+            if slot >= 0 and slot < len(self.off_mesh_links) and self.off_mesh_links[slot].id == link_id:
+                return slot
+        for i in range(len(self.off_mesh_links)):
+            if self.off_mesh_links[i].id == link_id:
+                return i
+        return -1
+
+    def upsert_off_mesh_link(mut self, var link: OffMeshLink) -> Int:
+        """Stable ID-keyed insert-or-update so streaming tiles never duplicate `OffMeshLink`s (`#087`)."""
+        var existing = self.find_off_mesh_link_by_id(link.id)
+        var rad_search = max(Float32(2.0), link.radius * Float32(3.0))
+        link.start_poly = self.find_nearest_poly(link.start_pos, rad_search)[0]
+        link.end_poly = self.find_nearest_poly(link.end_pos, rad_search)[0]
+        if existing >= 0:
+            self.off_mesh_links[existing] = link^
+            self.off_mesh_id_to_slot[self.off_mesh_links[existing].id] = existing
+            self.epoch += 1
+            return existing
+        var idx = len(self.off_mesh_links)
+        var lid = link.id
+        self.off_mesh_links.append(link^)
+        self.off_mesh_id_to_slot[lid] = idx
+        self.epoch += 1
+        return idx
+
+    def remove_off_mesh_link_by_id(mut self, link_id: Int) -> Bool:
+        """O(1) stable ID-keyed swap-removal keeping `off_mesh_links` dense with zero dangling links (`#087`)."""
+        var slot = self.find_off_mesh_link_by_id(link_id)
+        if slot < 0:
+            return False
+        var last = len(self.off_mesh_links) - 1
+        if slot != last:
+            var moved = self.off_mesh_links[last]
+            self.off_mesh_links[slot] = moved
+            self.off_mesh_id_to_slot[moved.id] = slot
+        _ = self.off_mesh_links.pop()
+        _ = self.off_mesh_id_to_slot.pop(link_id, -1)
+        self.epoch += 1
+        return True
+
+    def update_off_mesh_link_by_id(mut self, link: OffMeshLink) -> Bool:
+        """Stable ID-keyed in-place update of an existing `OffMeshLink` (`#087`)."""
+        var slot = self.find_off_mesh_link_by_id(link.id)
+        if slot < 0:
+            return False
+        return self.update_off_mesh_link(slot, link)
+
+    def set_off_mesh_link_enabled_by_id(mut self, link_id: Int, enabled: Bool) -> Bool:
+        """Stable ID-keyed enable/disable toggle (`#087`)."""
+        var slot = self.find_off_mesh_link_by_id(link_id)
+        if slot < 0:
+            return False
+        return self.set_off_mesh_link_enabled(slot, enabled)
 
     def add_off_mesh_link(mut self, var link: OffMeshLink) -> Int:
         var s = self.find_nearest_poly(link.start_pos, max(Float32(2.0), link.radius * Float32(3.0)))
         var e = self.find_nearest_poly(link.end_pos, max(Float32(2.0), link.radius * Float32(3.0)))
         link.start_poly = s[0]
         link.end_poly = e[0]
+        var existing = self.find_off_mesh_link_by_id(link.id) if link.id != 0 else -1
+        if existing >= 0:
+            self.off_mesh_links[existing] = link^
+            self.off_mesh_id_to_slot[self.off_mesh_links[existing].id] = existing
+            self.epoch += 1
+            return existing
         var idx = len(self.off_mesh_links)
+        var lid = link.id
         self.off_mesh_links.append(link^)
+        self.off_mesh_id_to_slot[lid] = idx
         self.epoch += 1
         return idx
 
     def update_off_mesh_link(mut self, slot: Int, link: OffMeshLink) -> Bool:
-        """Updates an existing `OffMeshLink` slot in-place and rebinds endpoints if moved."""
-        if slot < 0 or slot >= len(self.off_mesh_links):
-            return False
-        ref cur = self.off_mesh_links[slot]
+        """Updates an existing `OffMeshLink` slot (resolving by stable `link.id` if shifted) and rebinds endpoints."""
+        var target_slot = slot
+        if target_slot < 0 or target_slot >= len(self.off_mesh_links) or self.off_mesh_links[target_slot].id != link.id:
+            var by_id = self.find_off_mesh_link_by_id(link.id)
+            if by_id >= 0:
+                target_slot = by_id
+            elif target_slot < 0 or target_slot >= len(self.off_mesh_links):
+                return False
+        ref cur = self.off_mesh_links[target_slot]
         var moved = (
             (cur.start_pos - link.start_pos).length_squared() > Float32(1.0e-5)
             or (cur.end_pos - link.end_pos).length_squared() > Float32(1.0e-5)
@@ -3057,7 +3137,8 @@ struct NavMesh(Copyable, Movable):
         else:
             updated.start_poly = cur.start_poly
             updated.end_poly = cur.end_poly
-        self.off_mesh_links[slot] = updated
+        self.off_mesh_links[target_slot] = updated
+        self.off_mesh_id_to_slot[updated.id] = target_slot
         self.epoch += 1
         return True
 
@@ -3879,6 +3960,7 @@ struct NavMesh(Copyable, Movable):
             ):
                 raise Error("navmesh blob: off_mesh_link poly index out of bounds")
             self.off_mesh_links.append(OffMeshLink(lid, sp, ep, lrad, lkind, lbi, lcs, lenb, lstart, lend))
+        self._rebuild_off_mesh_id_index()
 
         # 7. v2 extension (v1 blobs keep legacy rect mode + default areas)
         self.area_flags = SIMD[DType.uint16, 64](NAV_FLAG_WALK)

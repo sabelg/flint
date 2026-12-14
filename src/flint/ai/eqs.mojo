@@ -40,6 +40,7 @@ struct EqsTest(Copyable, ImplicitlyCopyable, Movable):
     var want_visible: Bool
     var eye_height: Float32
     var custom_slot: Int
+    var use_threat_ref: Bool
 
     def __init__(out self, kind: Int, ref_point: Vec3 = Vec3(), weight: Float32 = 1.0, prefer_high: Bool = False):
         self.kind = kind
@@ -51,6 +52,7 @@ struct EqsTest(Copyable, ImplicitlyCopyable, Movable):
         self.want_visible = True
         self.eye_height = 1.6
         self.custom_slot = -1
+        self.use_threat_ref = False
 
 
 @fieldwise_init
@@ -139,6 +141,24 @@ struct EnvQuery(Copyable, Movable):
         t.filter_only = filter_only
         self.tests.append(t)
         return len(self.tests) - 1
+
+    def bind_threat(mut self, threat_pos: Vec3):
+        """Updates threat-referenced EQS tests (`ref_point`) to the live `threat_pos`.
+        If any test has `use_threat_ref == True`, updates only those tests; otherwise updates
+        LOS, Distance, and Dot tests so queries bound via `threat_key` track moving threats live."""
+        var any_explicit = False
+        for i in range(len(self.tests)):
+            if self.tests[i].use_threat_ref:
+                any_explicit = True
+                break
+        for i in range(len(self.tests)):
+            if any_explicit:
+                if self.tests[i].use_threat_ref:
+                    self.tests[i].ref_point = threat_pos
+            else:
+                var k = self.tests[i].kind
+                if k == EQS_TEST_LOS or k == EQS_TEST_DISTANCE or k == EQS_TEST_DOT:
+                    self.tests[i].ref_point = threat_pos
 
     def add_path_length_test(mut self, from_point: Vec3, weight: Float32 = 1.0, prefer_short: Bool = True) -> Int:
         self.tests.append(EqsTest(EQS_TEST_PATH_LENGTH, from_point, weight, not prefer_short))
@@ -776,3 +796,14 @@ struct EnvQueryManager(Copyable, Movable):
                 _ = self.jobs.pop(i)
                 return res^
         return res^
+
+    def evaluate_now(mut self, query: EnvQuery, nav: NavMesh, world: PhysicsWorld) -> EqsResult:
+        """Evaluates `query` to completion through this `EnvQueryManager` (unified scoring/stats)."""
+        var hid = self.submit(query, nav)
+        if hid < 0:
+            return EqsResult()
+        var guard = 0
+        while self.status(hid) == EQS_STATUS_RUNNING and guard < 4096:
+            _ = self.step_budgeted(nav, world, True)
+            guard += 1
+        return self.take_result(hid)

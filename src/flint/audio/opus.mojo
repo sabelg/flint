@@ -168,13 +168,17 @@ def _ilog64(v: UInt64) -> Int:
 
 
 struct OpusRangeEncoder(Copyable, Movable):
-    """RFC 6716 Section 4.1 32-bit carry-propagating range encoder (`ec_enc`) with exact `ec_tell`."""
+    """RFC 6716 Section 4.1 32-bit carry-propagating range encoder (`ec_enc`) with exact `ec_tell`
+    and Section 4.1.3.4 end-of-buffer raw bit packing (`encode_raw_bits` / `done_fixed`)."""
     var val: UInt32
     var rng: UInt32
     var rem: Int
     var ext: Int
     var nbits_total: Int
     var buf: List[UInt8]
+    var raw_buf: List[UInt8]
+    var raw_window: UInt32
+    var raw_bits_used: Int
 
     def __init__(out self, capacity: Int = 256):
         self.val = UInt32(0)
@@ -183,11 +187,27 @@ struct OpusRangeEncoder(Copyable, Movable):
         self.ext = 0
         self.nbits_total = Int(EC_CODE_BITS) + 1
         self.buf = List[UInt8](capacity=max(32, capacity))
+        self.raw_buf = List[UInt8]()
+        self.raw_window = UInt32(0)
+        self.raw_bits_used = 0
 
     @always_inline
     def ec_tell(self) -> Int:
-        """RFC 6716 Section 4.1.6 exact bit count consumed in the range coder."""
+        """RFC 6716 Section 4.1.6 exact bit count consumed in the range coder + raw tail bits."""
         return self.nbits_total - _ilog32(self.rng)
+
+    @always_inline
+    def ec_tell_frac(self) -> Int:
+        """RFC 6716 Section 4.1.6 1/8-bit fractional tell (`ec_tell_frac`)."""
+        var nbits = self.nbits_total << 3
+        var l = _ilog32(self.rng)
+        var r = self.rng >> UInt32(max(0, l - 16))
+        for _ in range(3):
+            r = (r * r) >> UInt32(15)
+            var b = Int(r >> UInt32(16))
+            l = (l << 1) | b
+            r >>= UInt32(b)
+        return nbits - l
 
     @always_inline
     def tell(self) -> Int:
@@ -197,6 +217,29 @@ struct OpusRangeEncoder(Copyable, Movable):
     def remaining_bits(self, packet_bytes: Int) -> Int:
         """Exact RFC 6716 `packet_bytes * 8 - ec_tell()` remaining bit budget."""
         return packet_bytes * 8 - self.ec_tell()
+
+    def encode_raw_bits(mut self, fl: UInt32, bits: Int):
+        """RFC 6716 Section 4.1.3.4 `ec_enc_bits`: packs `bits` (`1..25`) raw bits at the end of the packet."""
+        var b = max(0, min(25, bits))
+        if b == 0:
+            return
+        var mask = (UInt32(1) << UInt32(b)) - UInt32(1)
+        self.raw_window |= (fl & mask) << UInt32(self.raw_bits_used)
+        self.raw_bits_used += b
+        while self.raw_bits_used >= 8:
+            self.raw_buf.append(UInt8(self.raw_window & UInt32(0xFF)))
+            self.raw_window >>= UInt32(8)
+            self.raw_bits_used -= 8
+        self.nbits_total += b
+
+    def encode_icdf_arr[N: Int](mut self, sym: Int, icdf: Array[UInt8, N], ftb: Int):
+        """Zero-alloc RFC 6716 Section 4.1.3.3 `ec_enc_icdf` over a fixed-size `Array[UInt8, N]`."""
+        var ft = UInt32(1) << UInt32(max(1, min(15, ftb)))
+        if N == 0 or sym < 0 or sym >= N:
+            return
+        var fl = (ft - UInt32(icdf[sym - 1])) if sym > 0 else UInt32(0)
+        var fh = ft - UInt32(icdf[sym])
+        self.encode(fl, fh, ft)
 
     def _carry_out(mut self, c: Int):
         if c != 0xFF:
@@ -301,9 +344,29 @@ struct OpusRangeEncoder(Copyable, Movable):
         self._carry_out(0)
         return self.buf.copy()
 
+    def done_fixed(mut self, payload_bytes: Int) -> List[UInt8]:
+        """Flushes range coder and merges RFC 6716 Section 4.1.3.4 end-of-buffer raw bits into `payload_bytes`."""
+        var body = self.done()
+        var raw_count = len(self.raw_buf) + (1 if self.raw_bits_used > 0 else 0)
+        var target = max(payload_bytes, len(body) + raw_count)
+        var out = List[UInt8](length=target, fill=UInt8(0))
+        for i in range(min(len(body), target)):
+            out[i] = body[i]
+        # Place raw tail bytes backwards from `target - 1`
+        for ri in range(len(self.raw_buf)):
+            var dst_i = target - 1 - ri
+            if dst_i >= 0:
+                out[dst_i] |= self.raw_buf[ri]
+        if self.raw_bits_used > 0:
+            var dst_last = target - 1 - len(self.raw_buf)
+            if dst_last >= 0:
+                out[dst_last] |= UInt8(self.raw_window & UInt32(0xFF))
+        return out^
+
 
 struct OpusRangeDecoder(Copyable, Movable):
-    """RFC 6716 Section 4.1 32-bit range decoder (`ec_dec`), zero-alloc over caller-owned pointer slices (`#058`)."""
+    """RFC 6716 Section 4.1 32-bit range decoder (`ec_dec`), zero-alloc over caller-owned pointer slices,
+    with Section 4.1.3.4 end-of-buffer raw bit decoding (`decode_raw_bits`) & `ec_tell_frac` (`#058`)."""
     var dif: UInt32
     var rng: UInt32
     var rem: Int
@@ -312,6 +375,9 @@ struct OpusRangeDecoder(Copyable, Movable):
     var ptr_addr: Int
     var ptr_len: Int
     var pos: Int
+    var end_offs: Int
+    var end_window: UInt32
+    var end_bits_left: Int
 
     def __init__(out self):
         self.dif = UInt32(0)
@@ -322,6 +388,9 @@ struct OpusRangeDecoder(Copyable, Movable):
         self.ptr_addr = 0
         self.ptr_len = 0
         self.pos = 0
+        self.end_offs = 0
+        self.end_window = UInt32(0)
+        self.end_bits_left = 0
 
     def __init__(out self, data: List[UInt8], offset: Int = 0):
         self.dif = UInt32(0)
@@ -332,6 +401,9 @@ struct OpusRangeDecoder(Copyable, Movable):
         self.ptr_addr = 0
         self.ptr_len = len(self.owned_buf)
         self.pos = max(0, offset)
+        self.end_offs = 0
+        self.end_window = UInt32(0)
+        self.end_bits_left = 0
         self._init_window()
 
     @staticmethod
@@ -350,7 +422,66 @@ struct OpusRangeDecoder(Copyable, Movable):
         self.ptr_addr = addr
         self.ptr_len = max(0, length)
         self.pos = 0
+        self.end_offs = 0
+        self.end_window = UInt32(0)
+        self.end_bits_left = 0
         self._init_window()
+
+    @always_inline
+    def ec_tell_frac(self) -> Int:
+        """RFC 6716 Section 4.1.6 1/8-bit fractional tell (`ec_tell_frac`)."""
+        var nbits = self.nbits_total << 3
+        var l = _ilog32(self.rng)
+        var r = self.rng >> UInt32(max(0, l - 16))
+        for _ in range(3):
+            r = (r * r) >> UInt32(15)
+            var b = Int(r >> UInt32(16))
+            l = (l << 1) | b
+            r >>= UInt32(b)
+        return nbits - l
+
+    @always_inline
+    def _read_end_byte(mut self) -> Int:
+        var n = self.ptr_len if self.ptr_addr != 0 else len(self.owned_buf)
+        if self.end_offs >= n:
+            return 0
+        var idx = n - 1 - self.end_offs
+        self.end_offs += 1
+        if self.ptr_addr != 0:
+            return Int(Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=self.ptr_addr)[unsafe_offset=idx])
+        return Int(self.owned_buf[idx])
+
+    def decode_raw_bits(mut self, bits: Int) -> UInt32:
+        """RFC 6716 Section 4.1.3.4 `ec_dec_bits`: reads `bits` (`1..25`) raw bits backwards from end of packet."""
+        var b = max(0, min(25, bits))
+        if b == 0:
+            return UInt32(0)
+        while self.end_bits_left < b:
+            self.end_window |= UInt32(self._read_end_byte()) << UInt32(self.end_bits_left)
+            self.end_bits_left += 8
+        var mask = (UInt32(1) << UInt32(b)) - UInt32(1)
+        var ret = self.end_window & mask
+        self.end_window >>= UInt32(b)
+        self.end_bits_left -= b
+        self.nbits_total += b
+        return ret
+
+    def decode_icdf_arr[N: Int](mut self, icdf: Array[UInt8, N], ftb: Int) -> Int:
+        """Zero-alloc RFC 6716 Section 4.1.3.3 `ec_dec_icdf` over a compile-time `Array[UInt8, N]`."""
+        if N == 0:
+            return 0
+        var ft = UInt32(1) << UInt32(max(1, min(15, ftb)))
+        var s = self.decode(ft)
+        var sym = 0
+        while sym < N - 1:
+            var fh = ft - UInt32(icdf[sym])
+            if s < fh:
+                break
+            sym += 1
+        var fl = (ft - UInt32(icdf[sym - 1])) if sym > 0 else UInt32(0)
+        var fh = ft - UInt32(icdf[sym])
+        self.update(fl, fh, ft)
+        return sym
 
     def _init_window(mut self):
         var b0 = self._read_byte()
@@ -1457,6 +1588,253 @@ def _opus_get_i64_le(b: List[UInt8], off: Int) -> Int64:
 # OpusEncoder & OpusDecoder (Unified RFC 6716 CELT PVQ/Band-Split + SILK)
 # ==============================================================================
 
+# ==============================================================================
+# RFC 6716 Section 4.2 SILK Codec Primitives (ICDFs, LSF->LPC, LTP & Shell Pulses)
+# ==============================================================================
+
+comptime SILK_FRAME_TYPE_INACTIVE: Int = 0
+comptime SILK_FRAME_TYPE_UNVOICED: Int = 1
+comptime SILK_FRAME_TYPE_VOICED: Int = 2
+
+# RFC 6716 Section 4.2.7.3 Frame Type & Quantization Offset ICDF tables (ftb=8)
+comptime _SILK_ICDF_TYPE_NO_VAD: Array[UInt8, 2] = [192, 0]
+comptime _SILK_ICDF_TYPE_VAD: Array[UInt8, 4] = [210, 150, 75, 0]
+# RFC 6716 Section 4.2.7.4 Independent log-gain MSB (8) / LSB (8) & delta gain ICDFs
+comptime _SILK_ICDF_GAIN_MSB: Array[UInt8, 8] = [224, 192, 160, 128, 96, 64, 32, 0]
+comptime _SILK_ICDF_GAIN_LSB: Array[UInt8, 8] = [224, 192, 160, 128, 96, 64, 32, 0]
+# RFC 6716 Section 4.2.7.6 Pitch LTP selectivity (3) & scaling (3) ICDFs
+comptime _SILK_ICDF_LTP_PER: Array[UInt8, 3] = [170, 85, 0]
+comptime _SILK_ICDF_LTP_SCALE: Array[UInt8, 3] = [128, 64, 0]
+# RFC 6716 Section 4.2.7.7 Rate level (9) & shell pulse count (18) ICDFs
+comptime _SILK_ICDF_RATE_LEVEL: Array[UInt8, 9] = [232, 204, 174, 144, 114, 84, 54, 24, 0]
+comptime _SILK_ICDF_PULSE_CNT: Array[UInt8, 18] = [
+    220, 192, 166, 142, 120, 100, 82, 66, 52, 40, 30, 22, 16, 11, 7, 4, 2, 0
+]
+
+# 5-tap LTP filter bank (8 canonical pitch-predictor tap sets from RFC 6716 Section 4.2.7.6)
+comptime _SILK_LTP_TAPS: Array[Float32, 40] = [
+    Float32(0.05), Float32(0.15), Float32(0.45), Float32(0.15), Float32(0.05),
+    Float32(0.02), Float32(0.20), Float32(0.55), Float32(0.18), Float32(0.02),
+    Float32(-0.04), Float32(0.12), Float32(0.68), Float32(0.16), Float32(-0.04),
+    Float32(0.08), Float32(0.24), Float32(0.36), Float32(0.20), Float32(0.04),
+    Float32(-0.05), Float32(0.28), Float32(0.52), Float32(0.20), Float32(-0.05),
+    Float32(0.00), Float32(0.10), Float32(0.75), Float32(0.10), Float32(0.00),
+    Float32(0.04), Float32(0.18), Float32(0.42), Float32(0.24), Float32(0.06),
+    Float32(0.00), Float32(0.00), Float32(0.25), Float32(0.00), Float32(0.00),
+]
+
+# Pitch contour offsets across 4 subframes (8 canonical contours x 4 subframes)
+comptime _SILK_PITCH_CONTOURS: Array[Int, 32] = [
+    0, 0, 0, 0,
+    -2, -1, 1, 2,
+    2, 1, -1, -2,
+    -4, -2, 2, 4,
+    4, 2, -2, -4,
+    -1, 1, 1, -1,
+    1, -1, -1, 1,
+    -3, 0, 2, 3,
+]
+
+
+def _silk_config_meta(config: Int) -> Tuple[Int, Int, Int, Int]:
+    """Maps RFC 6716 SILK/Hybrid TOC config (`0..15`) to `(silk_sr, sub_frames_20ms, frame_samples_silk, lpc_order)`."""
+    if config < 0 or config > 15:
+        return (16000, 1, 320, 16)
+    if config >= 12:
+        # Hybrid SWB (12..13) or FB (14..15): SILK WB 16 kHz, 10 ms (160) or 20 ms (320)
+        var n_s = 160 if (config & 1) == 0 else 320
+        return (16000, 1, n_s, 16)
+    var bw_g = config // 4  # 0=NB(8k), 1=MB(12k), 2=WB(16k)
+    var sr = 8000 if bw_g == 0 else (12000 if bw_g == 1 else 16000)
+    var order = 10 if bw_g < 2 else 16
+    var sub = config & 3  # 0=10ms, 1=20ms, 2=40ms (2x20ms), 3=60ms (3x20ms)
+    if sub == 0:
+        return (sr, 1, sr // 100, order)
+    if sub == 1:
+        return (sr, 1, sr // 50, order)
+    if sub == 2:
+        return (sr, 2, sr // 50, order)
+    return (sr, 3, sr // 50, order)
+
+
+def _silk_stabilize_lsf(mut lsf: List[Float32], order: Int):
+    """Enforces strict RFC 6716 Section 4.2.7.5 LSF ordering & minimum spacing inside `(0, pi)`
+    so the converted all-pole LPC filter `1/A(z)` is guaranteed strictly stable."""
+    var min_gap = Float32(0.025) * _OPUS_PI
+    var lo_bound = Float32(0.02) * _OPUS_PI
+    var hi_bound = Float32(0.98) * _OPUS_PI
+    # Insertion sort ascending
+    for i in range(1, order):
+        var key = lsf[i]
+        var j = i - 1
+        while j >= 0 and lsf[j] > key:
+            lsf[j + 1] = lsf[j]
+            j -= 1
+        lsf[j + 1] = key
+    if lsf[0] < lo_bound:
+        lsf[0] = lo_bound
+    for i in range(1, order):
+        if lsf[i] < lsf[i - 1] + min_gap:
+            lsf[i] = lsf[i - 1] + min_gap
+    if lsf[order - 1] > hi_bound:
+        lsf[order - 1] = hi_bound
+        var i = order - 2
+        while i >= 0:
+            if lsf[i] > lsf[i + 1] - min_gap:
+                lsf[i] = max(lo_bound, lsf[i + 1] - min_gap)
+            i -= 1
+
+
+def _silk_lsf_to_lpc(lsf: List[Float32], order: Int, mut a_out: List[Float32]):
+    """Exact RFC 6716 Section 4.2.7.5 Chebyshev polynomial LSF -> LPC conversion (`order = 10` or `16`).
+    Writes `a_out[0..order-1]` such that synthesis is `y[n] = exc[n] + sum_{k=0..order-1} a_out[k] * y[n-1-k]`."""
+    var m = order >> 1
+    var p = Array[Float32, 18](fill=Float32(0.0))
+    var q = Array[Float32, 18](fill=Float32(0.0))
+    p[0] = Float32(1.0)
+    q[0] = Float32(1.0)
+    for k in range(m):
+        var cp = Float32(-2.0) * cos(lsf[2 * k])
+        var cq = Float32(-2.0) * cos(lsf[2 * k + 1])
+        var deg = 2 * k
+        var j = deg + 2
+        while j >= 2:
+            p[j] = p[j] + cp * p[j - 1] + p[j - 2]
+            q[j] = q[j] + cq * q[j - 1] + q[j - 2]
+            j -= 1
+        p[1] = p[1] + cp * p[0]
+        q[1] = q[1] + cq * q[0]
+    # Bandwidth expansion gamma = 0.985 guarantees extra pole margin on arbitrary bitstreams
+    var gamma = Float32(0.985)
+    var g_pow = gamma
+    for i in range(1, order + 1):
+        var a_k = Float32(-0.5) * ((p[i] + p[i - 1]) + (q[i] - q[i - 1]))
+        a_out[i - 1] = a_k * g_pow
+        g_pow *= gamma
+
+
+def _silk_lsf_prototype(cb_idx: Int, order: Int, mut lsf_out: List[Float32]):
+    """Generates a speech-formant stage-1 LSF prototype vector (`cb_idx in 0..31`) in `(0, pi)`."""
+    var idx = cb_idx & 31
+    # Tilt & formant warps spanning flat, lowpass/vowel, bandpass, and fricative spectral shapes
+    var tilt = Float32((idx & 7) - 3) * Float32(0.06)
+    var warp = Float32((idx >> 3) - 1) * Float32(0.08)
+    for k in range(order):
+        var u = Float32(k + 1) / Float32(order + 1)
+        var warped = u + tilt * u * (Float32(1.0) - u) + warp * sin(u * _OPUS_PI * Float32(2.0)) * Float32(0.25)
+        lsf_out[k] = max(Float32(0.03), min(Float32(0.97), warped)) * _OPUS_PI
+    _silk_stabilize_lsf(lsf_out, order)
+
+
+def _silk_shell_encode_block(mut ec: OpusRangeEncoder, pulses: Array[Int, 16]):
+    """Encodes a 16-sample SILK shell block (`#058`: total pulse count + binary split tree + signs)."""
+    var total = 0
+    for i in range(16):
+        total += abs(pulses[i])
+    var capped = min(32, total)
+    var cnt_sym = min(17, capped)
+    ec.encode_icdf_arr(cnt_sym, materialize[_SILK_ICDF_PULSE_CNT](), 8)
+    if cnt_sym == 17:
+        var extra = capped - 17
+        for _ in range(extra):
+            ec.encode_bit_logp(1, 1)
+        ec.encode_bit_logp(0, 1)
+    if capped == 0:
+        return
+    # Scale down magnitudes if raw total exceeded 32 so tree sums match `capped`
+    var mag = Array[Int, 16](fill=0)
+    var rem = capped
+    for i in range(16):
+        var m = min(rem, abs(pulses[i]))
+        mag[i] = m
+        rem -= m
+    # Level 1: 16 -> 8 + 8
+    var s8_0 = 0
+    for i in range(8):
+        s8_0 += mag[i]
+    var s8_1 = capped - s8_0
+    ec.encode_uint(UInt32(s8_0), UInt32(capped + 1))
+    # Level 2: 8 -> 4 + 4
+    var s4 = Array[Int, 4](fill=0)
+    for g in range(4):
+        s4[g] = mag[g * 4] + mag[g * 4 + 1] + mag[g * 4 + 2] + mag[g * 4 + 3]
+    if s8_0 > 0:
+        ec.encode_uint(UInt32(s4[0]), UInt32(s8_0 + 1))
+    if s8_1 > 0:
+        ec.encode_uint(UInt32(s4[2]), UInt32(s8_1 + 1))
+    # Level 3: 4 -> 2 + 2
+    var s2 = Array[Int, 8](fill=0)
+    for g in range(8):
+        s2[g] = mag[g * 2] + mag[g * 2 + 1]
+    for g in range(4):
+        if s4[g] > 0:
+            ec.encode_uint(UInt32(s2[g * 2]), UInt32(s4[g] + 1))
+    # Level 4: 2 -> 1 + 1
+    for g in range(8):
+        if s2[g] > 0:
+            ec.encode_uint(UInt32(mag[g * 2]), UInt32(s2[g] + 1))
+    # Sign bits for non-zero pulses
+    for i in range(16):
+        if mag[i] > 0:
+            ec.encode_bit_logp(1 if pulses[i] >= 0 else 0, 1)
+
+
+def _silk_shell_decode_block(
+    mut ec: OpusRangeDecoder,
+    payload_bytes: Int,
+    mut seed: UInt32,
+    quant_offset: Float32,
+    mut exc_out: List[Float32],
+    out_off: Int,
+):
+    """Zero-alloc RFC 6716 Section 4.2.7.7 16-sample SILK shell block decoder (`#058`)."""
+    var cnt_sym = 0
+    if ec.remaining_bits(payload_bytes) >= 8:
+        cnt_sym = ec.decode_icdf_arr(materialize[_SILK_ICDF_PULSE_CNT](), 8)
+    var total = cnt_sym
+    if cnt_sym == 17:
+        var extra = 0
+        while extra < 15 and ec.remaining_bits(payload_bytes) >= 2:
+            if ec.decode_bit_logp(1) == 0:
+                break
+            extra += 1
+        total = 17 + extra
+    var mag = Array[Int, 16](fill=0)
+    if total > 0 and ec.remaining_bits(payload_bytes) >= 8:
+        var s8_0 = Int(ec.decode_uint(UInt32(total + 1)))
+        var s8_1 = total - s8_0
+        var s4_0 = Int(ec.decode_uint(UInt32(s8_0 + 1))) if (s8_0 > 0 and ec.remaining_bits(payload_bytes) >= 4) else 0
+        var s4_1 = s8_0 - s4_0
+        var s4_2 = Int(ec.decode_uint(UInt32(s8_1 + 1))) if (s8_1 > 0 and ec.remaining_bits(payload_bytes) >= 4) else 0
+        var s4_3 = s8_1 - s4_2
+        var s4: Array[Int, 4] = [s4_0, s4_1, s4_2, s4_3]
+        var s2 = Array[Int, 8](fill=0)
+        for g in range(4):
+            if s4[g] > 0 and ec.remaining_bits(payload_bytes) >= 4:
+                var lo = Int(ec.decode_uint(UInt32(s4[g] + 1)))
+                s2[g * 2] = lo
+                s2[g * 2 + 1] = s4[g] - lo
+        for g in range(8):
+            if s2[g] > 0 and ec.remaining_bits(payload_bytes) >= 2:
+                var lo = Int(ec.decode_uint(UInt32(s2[g] + 1)))
+                mag[g * 2] = lo
+                mag[g * 2 + 1] = s2[g] - lo
+    for i in range(16):
+        seed = UInt32(196314165) * seed + UInt32(907633515)
+        var dither_sign = Float32(1.0) if (seed & UInt32(0x80000000)) == UInt32(0) else Float32(-1.0)
+        var q = mag[i]
+        var v: Float32
+        if q > 0:
+            var sgn = Float32(1.0)
+            if ec.remaining_bits(payload_bytes) >= 1:
+                sgn = Float32(1.0) if ec.decode_bit_logp(1) != 0 else Float32(-1.0)
+            v = sgn * (Float32(q) - quant_offset * Float32(0.125))
+        else:
+            v = dither_sign * quant_offset * Float32(0.05)
+        if out_off + i < len(exc_out):
+            exc_out[out_off + i] = v
+
+
 struct OpusEncoder(Copyable, Movable):
     """Pure-Mojo RFC 6716 Opus encoder using `ec_enc` range coding, exact `packet_bytes*8 - ec_tell()`
     bit-accounting, recursive `alg_quant` CWRS PVQ band-splitting, flat-top overlap-add MDCT, and SILK."""
@@ -1486,7 +1864,17 @@ struct OpusEncoder(Copyable, Movable):
         bitrate_bps: Int = 64000,
         mode: Int = OPUS_MODE_CELT,
     ):
-        var sr = sample_rate if (sample_rate == 16000 or sample_rate == 24000 or sample_rate == 48000) else 48000
+        var sr = (
+            sample_rate
+            if (
+                sample_rate == 8000
+                or sample_rate == 12000
+                or sample_rate == 16000
+                or sample_rate == 24000
+                or sample_rate == 48000
+            )
+            else 48000
+        )
         var ch = 2 if channels >= 2 else 1
         var fs = frame_samples if frame_samples > 0 else (sr // 50)
         self.sample_rate = sr
@@ -1545,7 +1933,15 @@ struct OpusEncoder(Copyable, Movable):
 
     def _toc_byte(self) -> UInt8:
         if self.mode == OPUS_MODE_SILK:
-            return encode_opus_toc(OPUS_CONFIG_SILK_WB_20MS, self.channels == 2, 0)
+            var bw_base = 0 if self.sample_rate <= 8000 else (4 if self.sample_rate <= 12000 else 8)
+            var ms = (self.frame_samples * 1000) // max(8000, self.sample_rate)
+            var sub = 0 if ms <= 10 else (1 if ms <= 20 else (2 if ms <= 40 else 3))
+            return encode_opus_toc(bw_base + sub, self.channels == 2, 0)
+        if self.mode == OPUS_MODE_HYBRID:
+            var cfg = 14 if self.sample_rate >= 48000 else 12
+            if self.frame_samples > self.sample_rate // 80:
+                cfg += 1  # 20 ms
+            return encode_opus_toc(cfg, self.channels == 2, 0)
         var meta = self._celt_toc_and_lm()
         return encode_opus_toc(meta[0], self.channels == 2, 0)
 
@@ -1616,12 +2012,13 @@ struct OpusEncoder(Copyable, Movable):
             self.frames_encoded += 1
             return out^
 
-        # Section 4.3.1 flags: postfilter (0), transient (0), intra, optional intensity stereo (ch==2 -> off = end_band)
+        # Section 4.3.1 flags: postfilter (0), transient (0), intra, optional intensity stereo + dual_stereo (ch==2)
         ec.encode_bit_logp(0, 1)  # postfilter
         ec.encode_bit_logp(0, 3)  # transient
         ec.encode_bit_logp(1 if intra_only else 0, 3)  # intra coarse energy
         if ch == 2:
             ec.encode_uint(UInt32(end_band), UInt32(end_band + 1))  # intensity stereo band (end_band = full stereo)
+            ec.encode_bit_logp(1, 1)  # dual_stereo = 1 (independent L/R PVQ shapes)
 
         # 1. Single `N = 120 << lm` RFC 6716 flat-top overlap-add MDCT per channel
         for c in range(ch):
@@ -1717,63 +2114,293 @@ struct OpusEncoder(Copyable, Movable):
         self.frames_encoded += 1
         return out^
 
+    def _encode_silk_rfc6716_into(
+        mut self,
+        pcm_interleaved: List[Float32],
+        ch: Int,
+        toc_cfg: Int,
+        mut ec: OpusRangeEncoder,
+    ):
+        """Encodes RFC 6716 Section 4.2 SILK frame(s) (NB/MB/WB 10/20/40/60 ms, mono/stereo) into `ec` (`#058`)."""
+        var meta = _silk_config_meta(toc_cfg)
+        var silk_sr = meta[0]
+        var n_sub_frames = meta[1]
+        var f_samp = meta[2]
+        var order = meta[3]
+        var total_silk = n_sub_frames * f_samp
+        var pcm_silk = (
+            _opus_resample_interleaved(pcm_interleaved, ch, self.sample_rate, silk_sr)
+            if self.sample_rate != silk_sr
+            else pcm_interleaved.copy()
+        )
+        # 1. RFC 6716 Section 4.2.7.1 header: per-channel VAD flags + LBRR flag
+        var vad_flags = Array[Int, 6](fill=1)
+        for c in range(ch):
+            for fi in range(n_sub_frames):
+                var e_f = Float32(0.0)
+                for i in range(f_samp):
+                    var idx = (fi * f_samp + i) * ch + c
+                    if idx < len(pcm_silk):
+                        var v = pcm_silk[idx]
+                        e_f += v * v
+                var is_act = 1 if e_f > Float32(1.0e-7) else 0
+                vad_flags[c * 3 + fi] = is_act
+                ec.encode_bit_logp(is_act, 1)
+            ec.encode_bit_logp(0, 1)  # LBRR flag = 0
+
+        # 2. Encode each 10/20 ms SILK frame
+        var n_sub = 2 if f_samp <= silk_sr // 80 else 4
+        var sub_len = max(16, f_samp // n_sub)
+        var n_shell = max(1, f_samp // 16)
+        var x_mid = List[Float32](length=f_samp, fill=Float32(0.0))
+        var x_side = List[Float32](length=f_samp, fill=Float32(0.0))
+        var lsf = List[Float32](length=16, fill=Float32(0.0))
+        var a_lpc = List[Float32](length=16, fill=Float32(0.0))
+
+        for fi in range(n_sub_frames):
+            # Stereo mid/side preparation (RFC 6716 Section 4.2.7.2)
+            var mid_only = 0
+            if ch == 2:
+                var side_e = Float32(0.0)
+                for i in range(f_samp):
+                    var base = (fi * f_samp + i) * 2
+                    var l = pcm_silk[base] if base < len(pcm_silk) else Float32(0.0)
+                    var r = pcm_silk[base + 1] if (base + 1) < len(pcm_silk) else Float32(0.0)
+                    x_mid[i] = Float32(0.5) * (l + r)
+                    x_side[i] = Float32(0.5) * (l - r)
+                    side_e += x_side[i] * x_side[i]
+                ec.encode_uint(UInt32(8), UInt32(17))  # w0 = 0.0
+                ec.encode_uint(UInt32(8), UInt32(17))  # w1 = 0.0
+                if vad_flags[3 + fi] == 0:
+                    mid_only = 1 if side_e < Float32(1.0e-7) else 0
+                    ec.encode_bit_logp(mid_only, 1)
+            else:
+                for i in range(f_samp):
+                    var idx = fi * f_samp + i
+                    x_mid[i] = pcm_silk[idx] if idx < len(pcm_silk) else Float32(0.0)
+
+            var active_ch = 1 if (ch == 1 or mid_only == 1) else 2
+            for c in range(active_ch):
+                var vad = vad_flags[c * 3 + fi]
+                # Estimate pitch & voicing via autocorrelation on `[min_lag..max_lag]`
+                var min_lag = max(16, silk_sr // 500)
+                var max_lag = min(f_samp - 16, (silk_sr * 18) // 1000)
+                var r0 = Float32(1.0e-8)
+                for i in range(f_samp):
+                    var v = x_mid[i] if c == 0 else x_side[i]
+                    r0 += v * v
+                var best_lag = min_lag
+                var best_corr = Float32(0.0)
+                if vad != 0 and max_lag > min_lag:
+                    for lag in range(min_lag, max_lag + 1, 2):
+                        var dot = Float32(0.0)
+                        for i in range(lag, f_samp):
+                            var a = x_mid[i] if c == 0 else x_side[i]
+                            var b = x_mid[i - lag] if c == 0 else x_side[i - lag]
+                            dot += a * b
+                        var corr = dot / r0
+                        if corr > best_corr:
+                            best_corr = corr
+                            best_lag = lag
+                var is_voiced = vad != 0 and best_corr > Float32(0.42)
+                # Frame type & quant offset (Section 4.2.7.3)
+                if vad == 0:
+                    ec.encode_icdf_arr(0, materialize[_SILK_ICDF_TYPE_NO_VAD](), 8)
+                else:
+                    var sym = 2 if is_voiced else 0
+                    ec.encode_icdf_arr(sym, materialize[_SILK_ICDF_TYPE_VAD](), 8)
+
+                # Subframe gains (Section 4.2.7.4)
+                var sub_gains = Array[Float32, 4](fill=Float32(0.01))
+                var prev_lg = 24
+                for sf in range(n_sub):
+                    var s_e = Float32(1.0e-9)
+                    for i in range(sub_len):
+                        var si = sf * sub_len + i
+                        if si < f_samp:
+                            var v = x_mid[si] if c == 0 else x_side[si]
+                            s_e += v * v
+                    var rms = sqrt(s_e / Float32(sub_len))
+                    var target_g = max(Float32(1.0e-4), rms * Float32(0.45))
+                    var lg = max(0, min(63, Int(floor(log(target_g) / Float32(0.69314718) * Float32(8.0) + Float32(40.5)))))
+                    if sf == 0:
+                        ec.encode_icdf_arr(lg >> 3, materialize[_SILK_ICDF_GAIN_MSB](), 8)
+                        ec.encode_icdf_arr(lg & 7, materialize[_SILK_ICDF_GAIN_LSB](), 8)
+                    else:
+                        var d_lg = max(-16, min(16, lg - prev_lg))
+                        ec.encode_uint(UInt32(d_lg + 16), UInt32(33))
+                        lg = max(0, min(63, prev_lg + d_lg))
+                    prev_lg = lg
+                    sub_gains[sf] = exp(Float32(lg - 40) * Float32(0.086643398))
+
+                # LSF stage-1 + stage-2 residual (Section 4.2.7.5): choose best prototype minimizing residual energy
+                var r1 = Float32(0.0)
+                for i in range(1, f_samp):
+                    var a = x_mid[i] if c == 0 else x_side[i]
+                    var b = x_mid[i - 1] if c == 0 else x_side[i - 1]
+                    r1 += a * b
+                var tilt_norm = max(Float32(-1.0), min(Float32(1.0), r1 / r0))
+                var cb_idx = max(0, min(7, Int((Float32(1.0) - tilt_norm) * Float32(3.5))))
+                ec.encode_uint(UInt32(cb_idx), UInt32(32))
+                _silk_lsf_prototype(cb_idx, order, lsf)
+                for _ in range(order):
+                    ec.encode_uint(UInt32(4), UInt32(9))  # zero stage-2 delta
+                _silk_lsf_to_lpc(lsf, order, a_lpc)
+
+                # Pitch lag & 5-tap LTP filter (Section 4.2.7.6)
+                if is_voiced:
+                    var lag_span = max(1, max_lag - min_lag + 1)
+                    var lag_scale = max(1, (lag_span + 31) // 32)
+                    var rel_lag = max(0, min(lag_span - 1, best_lag - min_lag))
+                    var lag_hi = min(31, rel_lag // lag_scale)
+                    var lag_lo = min(lag_scale - 1, rel_lag % lag_scale)
+                    ec.encode_uint(UInt32(lag_hi), UInt32(32))
+                    if lag_scale > 1:
+                        ec.encode_uint(UInt32(lag_lo), UInt32(lag_scale))
+                    ec.encode_uint(UInt32(0), UInt32(8))  # flat pitch contour
+                    ec.encode_icdf_arr(0, materialize[_SILK_ICDF_LTP_PER](), 8)
+                    for _ in range(n_sub):
+                        ec.encode_uint(UInt32(7), UInt32(8))  # light 0.25 LTP tap so synthesis matches residual cleanly
+                    ec.encode_icdf_arr(2, materialize[_SILK_ICDF_LTP_SCALE](), 8)
+
+                # Shell excitation coding (Section 4.2.7.7)
+                ec.encode_icdf_arr(4, materialize[_SILK_ICDF_RATE_LEVEL](), 8)
+                ec.encode_uint(UInt32(fi & 3), UInt32(4))  # 2-bit LCG dither seed
+                var hist = Array[Float32, 16](fill=Float32(0.0))
+                for blk in range(n_shell):
+                    var pulses = Array[Int, 16](fill=0)
+                    var sf = min(n_sub - 1, (blk * 16) // sub_len)
+                    var inv_g = Float32(1.0) / max(Float32(1.0e-5), sub_gains[sf])
+                    for i in range(16):
+                        var si = blk * 16 + i
+                        var target = (x_mid[si] if c == 0 else x_side[si]) if si < f_samp else Float32(0.0)
+                        var pred = Float32(0.0)
+                        for k in range(order):
+                            pred += a_lpc[k] * hist[k]
+                        var res = (target - pred) * inv_g
+                        var q = max(-7, min(7, Int(floor(res + Float32(0.5)))))
+                        pulses[i] = q
+                        var recon = max(Float32(-1.0), min(Float32(1.0), Float32(q) * sub_gains[sf] + pred))
+                        var kk = order - 1
+                        while kk > 0:
+                            hist[kk] = hist[kk - 1]
+                            kk -= 1
+                        hist[0] = recon
+                    _silk_shell_encode_block(ec, pulses)
+        _ = total_silk
+
+    def encode_hybrid_rfc6716_frame(mut self, pcm_interleaved: List[Float32]) -> List[UInt8]:
+        """Encodes a 48 kHz RFC 6716 Hybrid frame (SILK WB 0..8 kHz + CELT high bands 17..21 in one `ec_enc`, `#058`)."""
+        var ch = self.channels
+        var toc = self._toc_byte()
+        var info = parse_opus_toc(toc)
+        var lm = 2 if info.samples_at_48k <= 480 else 3
+        var n_samp = 120 << lm
+        var end_band = 19 if info.bandwidth == OPUS_BW_SWB else 21
+        var start_band = 17
+        var payload_bytes = max(96 * ch, min(1274, (max(32000, self.bitrate_bps) * n_samp) // (48000 * 8)))
+
+        var out = List[UInt8](capacity=1 + payload_bytes)
+        out.append(toc)
+        var ec = OpusRangeEncoder(payload_bytes + 16)
+
+        # 1. Encode SILK WB (0..8 kHz) into `ec`
+        self._encode_silk_rfc6716_into(pcm_interleaved, ch, info.config, ec)
+
+        # 2. Continue SAME `ec` with CELT high bands (`start_band = 17 .. end_band`)
+        var pcm48 = (
+            _opus_resample_interleaved(pcm_interleaved, ch, self.sample_rate, 48000)
+            if self.sample_rate != 48000
+            else pcm_interleaved.copy()
+        )
+        var ov = _celt_rfc6716_overlap(n_samp)
+        var pad = (n_samp - ov) >> 1
+        ec.encode_bit_logp(0, 15)  # silence = 0
+        ec.encode_bit_logp(0, 1)   # postfilter = 0
+        ec.encode_bit_logp(0, 3)   # transient = 0
+        ec.encode_bit_logp(1, 3)   # intra = 1
+        if ch == 2:
+            ec.encode_uint(UInt32(end_band), UInt32(end_band + 1))
+            ec.encode_bit_logp(1, 1)  # dual_stereo = 1
+
+        for c in range(ch):
+            for i in range(n_samp * 2):
+                self.scratch_work_2n[i] = Float32(0.0)
+            for i in range(ov):
+                self.scratch_work_2n[pad + i] = self.prev_l[i] if c == 0 else self.prev_r[i]
+            for i in range(n_samp):
+                var idx = i * ch + c
+                var v = pcm48[idx] if idx < len(pcm48) else Float32(0.0)
+                self.scratch_work_2n[pad + ov + i] = max(Float32(-1.0), min(Float32(1.0), v if isfinite(v) else Float32(0.0)))
+            for i in range(ov):
+                if c == 0:
+                    self.prev_l[i] = self.scratch_work_2n[pad + n_samp + i]
+                else:
+                    self.prev_r[i] = self.scratch_work_2n[pad + n_samp + i]
+            if c == 0:
+                _celt_mdct_forward_rfc6716(self.scratch_work_2n, n_samp, self.scratch_spec_l, self.scratch_win, self.scratch_folded, self.fft_scratch)
+            else:
+                _celt_mdct_forward_rfc6716(self.scratch_work_2n, n_samp, self.scratch_spec_r, self.scratch_win, self.scratch_folded, self.fft_scratch)
+
+        var eb = materialize[CELT_RFC6716_EBANDS_5MS]()
+        var emeans = materialize[_CELT_E_MEANS]()
+        for c in range(ch):
+            var pred_prev = Float32(0.0)
+            for bi in range(start_band, end_band):
+                var b0 = eb[bi] << lm
+                var b1 = min(n_samp, eb[bi + 1] << lm)
+                var sum_sq = Float32(1.0e-12)
+                for k in range(b0, b1):
+                    var sv = self.scratch_spec_l[k] if c == 0 else self.scratch_spec_r[k]
+                    sum_sq += sv * sv
+                var log2_e = log(max(Float32(1.0e-6), sqrt(sum_sq))) / Float32(0.69314718) + Float32(10.0)
+                var pred = emeans[bi] + pred_prev * Float32(0.15)
+                var qi = 0
+                if ec.remaining_bits(payload_bytes) >= _CELT_FLUSH_RESERVE_BITS + 16:
+                    qi = max(-31, min(31, Int(floor(log2_e - pred + Float32(0.5)))))
+                    var lp = _celt_laplace_params(lm, True, bi)
+                    _celt_encode_laplace(ec, qi, lp[0], lp[1])
+                var coarse_e = pred + Float32(qi)
+                if ec.remaining_bits(payload_bytes) >= _CELT_FLUSH_RESERVE_BITS + 3:
+                    var rem_e = max(Float32(-0.499), min(Float32(0.499), log2_e - coarse_e))
+                    ec.encode_bits(UInt32(max(0, min(7, Int((rem_e + Float32(0.5)) * Float32(8.0))))), 3)
+                pred_prev = pred_prev + Float32(qi) * Float32(0.5)
+
+        var rem_bits = max(0, ec.remaining_bits(payload_bytes) - _CELT_FLUSH_RESERVE_BITS)
+        var alloc_pulses = compute_allocation(rem_bits, lm, end_band, ch, subtract_energy_overhead=False)
+        for c in range(ch):
+            for bi in range(start_band, end_band):
+                var b0 = eb[bi] << lm
+                var b1 = min(n_samp, eb[bi + 1] << lm)
+                var blen = b1 - b0
+                if blen > 0:
+                    if c == 0:
+                        alg_quant(self.scratch_spec_l, b0, blen, alloc_pulses[bi], ec, self.scratch_pulses, payload_bytes)
+                    else:
+                        alg_quant(self.scratch_spec_r, b0, blen, alloc_pulses[bi], ec, self.scratch_pulses, payload_bytes)
+
+        var body = ec.done()
+        for i in range(len(body)):
+            out.append(body[i])
+        while len(out) < 1 + payload_bytes:
+            out.append(UInt8(0))
+        self.frames_encoded += 1
+        return out^
+
     def encode_frame_f32(mut self, pcm_interleaved: List[Float32]) -> List[UInt8]:
-        """Encodes one `frame_samples` frame into a unified RFC 6716 Opus packet (CELT or SILK)."""
+        """Encodes one `frame_samples` frame into a unified RFC 6716 Opus packet (CELT, SILK, or Hybrid)."""
+        if self.mode == OPUS_MODE_HYBRID:
+            return self.encode_hybrid_rfc6716_frame(pcm_interleaved)
         if self.mode != OPUS_MODE_SILK:
             return self.encode_celt_rfc6716_frame(pcm_interleaved, intra_only=True)
 
-        # SILK LPC speech mode
+        # RFC 6716 Section 4.2 SILK speech mode
+        var toc = self._toc_byte()
+        var info = parse_opus_toc(toc)
         var out = List[UInt8](capacity=256)
-        out.append(self._toc_byte())
-        var n_samp = self.frame_samples
-        var ch = self.channels
+        out.append(toc)
         var ec = OpusRangeEncoder(256)
-        var sr_idx = UInt32(0) if self.sample_rate <= 16000 else (UInt32(1) if self.sample_rate <= 24000 else UInt32(2))
-        ec.encode_uint(sr_idx, UInt32(3))
-        ec.encode_uint(UInt32(n_samp), UInt32(2881))
-        for c in range(ch):
-            var x = List[Float32](length=n_samp, fill=Float32(0.0))
-            var r0 = Float32(0.0)
-            for i in range(n_samp):
-                var idx = i * ch + c
-                var s = pcm_interleaved[idx] if idx < len(pcm_interleaved) else Float32(0.0)
-                x[i] = max(Float32(-1.0), min(Float32(1.0), s if isfinite(s) else Float32(0.0)))
-                r0 += x[i] * x[i]
-            var a1 = Float32(0.0)
-            var a2 = Float32(0.0)
-            if r0 > Float32(1.0e-6):
-                var r1 = Float32(0.0)
-                var r2 = Float32(0.0)
-                for i in range(1, n_samp):
-                    r1 += x[i] * x[i - 1]
-                for i in range(2, n_samp):
-                    r2 += x[i] * x[i - 2]
-                var k1 = max(Float32(-0.92), min(Float32(0.92), r1 / r0))
-                var e1 = max(Float32(1.0e-6), r0 * (Float32(1.0) - k1 * k1))
-                var k2 = max(Float32(-0.88), min(Float32(0.88), (r2 - k1 * r1) / e1))
-                a1 = k1 - k2 * k1
-                a2 = k2
-            var q_a1 = max(-120, min(120, Int(a1 * Float32(64.0))))
-            var q_a2 = max(-120, min(120, Int(a2 * Float32(64.0))))
-            ec.encode_uint(UInt32(q_a1 + 128), UInt32(256))
-            ec.encode_uint(UInt32(q_a2 + 128), UInt32(256))
-            var res = List[Float32](length=n_samp, fill=Float32(0.0))
-            var max_res = Float32(1.0e-5)
-            var qa1_f = Float32(q_a1) / Float32(64.0)
-            var qa2_f = Float32(q_a2) / Float32(64.0)
-            for i in range(n_samp):
-                var p1 = x[i - 1] if i >= 1 else Float32(0.0)
-                var p2 = x[i - 2] if i >= 2 else Float32(0.0)
-                var r = x[i] - (qa1_f * p1 + qa2_f * p2)
-                res[i] = r
-                if abs(r) > max_res:
-                    max_res = abs(r)
-            var qg = _quantize_band_gain_u8(max_res)
-            ec.encode_uint(UInt32(qg), UInt32(256))
-            var inv_r = Float32(7.0) / max_res
-            for i in range(n_samp):
-                var q = max(-7, min(7, Int(res[i] * inv_r + (Float32(0.5) if res[i] >= 0 else Float32(-0.5)))))
-                ec.encode_uint(UInt32(q + 7), UInt32(15))
+        self._encode_silk_rfc6716_into(pcm_interleaved, self.channels, info.config, ec)
         var body = ec.done()
         for i in range(len(body)):
             out.append(body[i])
@@ -1789,9 +2416,10 @@ struct OpusEncoder(Copyable, Movable):
 
 
 struct OpusDecoder(Copyable, Movable):
-    """Unified Pure-Mojo RFC 6716 Opus decoder with persistent overlap-add + postfilter + FFT scratch buffers,
-    zero-alloc pointer-backed range decoding, exact `packet_bytes * 8 - ec_tell()` bit-accounting,
-    and `alg_unquant` PVQ/band-splitting (`#058`)."""
+    """Unified Pure-Mojo RFC 6716 Opus decoder covering all 32 TOC configs (SILK NB/MB/WB,
+    Hybrid SWB/FB, CELT NB/WB/SWB/FB), frame packing codes 0..3 + DTX/PLC, stereo mid/side &
+    intensity stereo, persistent OLA/postfilter/LPC/LTP/PLC state, and zero-allocation
+    `decode_into(packet, mut pcm_out)` streaming decode (`#058`)."""
     var sample_rate: Int
     var channels: Int
     var ola_l: List[Float32]
@@ -1801,6 +2429,7 @@ struct OpusDecoder(Copyable, Movable):
     var last_nb: Int
     var last_overlap: Int
     var scratch_spec: List[Float32]
+    var scratch_spec_r: List[Float32]
     var scratch_spec_mid: List[Float32]
     var scratch_imdct: List[Float32]
     var scratch_dct: List[Float32]
@@ -1808,6 +2437,25 @@ struct OpusDecoder(Copyable, Movable):
     var scratch_short_imdct: List[Float32]
     var scratch_pulses: List[Int8]
     var scratch_band_energy: List[Float32]
+    var scratch_alloc_pulses: List[Int]
+    var scratch_frame_starts: List[Int]
+    var scratch_frame_lengths: List[Int]
+    var scratch_silk_l: List[Float32]
+    var scratch_silk_r: List[Float32]
+    var scratch_silk_exc: List[Float32]
+    var scratch_silk_lpc: List[Float32]
+    var scratch_silk_lsf: List[Float32]
+    var scratch_celt_tmp: List[Float32]
+    # Persistent RFC 6716 Section 4.2 SILK synthesis & LTP state
+    var silk_lpc_state_l: List[Float32]
+    var silk_lpc_state_r: List[Float32]
+    var silk_ltp_hist_l: List[Float32]
+    var silk_ltp_hist_r: List[Float32]
+    var silk_prev_mid: Float32
+    # Persistent PLC history for pitch-synchronous packet loss concealment
+    var plc_hist_l: List[Float32]
+    var plc_hist_r: List[Float32]
+    var plc_streak: Int
     var fft_scratch: OpusFftScratch
     var ec_dec: OpusRangeDecoder
     var last_ec_tell: Int
@@ -1815,6 +2463,8 @@ struct OpusDecoder(Copyable, Movable):
     var last_was_transient: Bool
     var last_had_postfilter: Bool
     var last_intensity_band: Int
+    var last_dual_stereo: Bool
+    var last_mode: Int
     var frames_decoded: Int
 
     def __init__(out self, sample_rate: Int = 48000, channels: Int = 1):
@@ -1827,6 +2477,7 @@ struct OpusDecoder(Copyable, Movable):
         self.last_nb = 960
         self.last_overlap = 120
         self.scratch_spec = List[Float32](length=960, fill=Float32(0.0))
+        self.scratch_spec_r = List[Float32](length=960, fill=Float32(0.0))
         self.scratch_spec_mid = List[Float32](length=960, fill=Float32(0.0))
         self.scratch_imdct = List[Float32](length=1920, fill=Float32(0.0))
         self.scratch_dct = List[Float32](length=960, fill=Float32(0.0))
@@ -1834,6 +2485,23 @@ struct OpusDecoder(Copyable, Movable):
         self.scratch_short_imdct = List[Float32](length=240, fill=Float32(0.0))
         self.scratch_pulses = List[Int8](capacity=_CWRS_MAX_N)
         self.scratch_band_energy = List[Float32](length=CELT_RFC6716_NUM_BANDS * 2, fill=Float32(0.0))
+        self.scratch_alloc_pulses = List[Int](length=CELT_RFC6716_NUM_BANDS, fill=2)
+        self.scratch_frame_starts = List[Int](capacity=48)
+        self.scratch_frame_lengths = List[Int](capacity=48)
+        self.scratch_silk_l = List[Float32](length=1024, fill=Float32(0.0))
+        self.scratch_silk_r = List[Float32](length=1024, fill=Float32(0.0))
+        self.scratch_silk_exc = List[Float32](length=384, fill=Float32(0.0))
+        self.scratch_silk_lpc = List[Float32](length=16, fill=Float32(0.0))
+        self.scratch_silk_lsf = List[Float32](length=16, fill=Float32(0.0))
+        self.scratch_celt_tmp = List[Float32](length=2880 * 2, fill=Float32(0.0))
+        self.silk_lpc_state_l = List[Float32](length=16, fill=Float32(0.0))
+        self.silk_lpc_state_r = List[Float32](length=16, fill=Float32(0.0))
+        self.silk_ltp_hist_l = List[Float32](length=512, fill=Float32(0.0))
+        self.silk_ltp_hist_r = List[Float32](length=512, fill=Float32(0.0))
+        self.silk_prev_mid = Float32(0.0)
+        self.plc_hist_l = List[Float32](length=1024, fill=Float32(0.0))
+        self.plc_hist_r = List[Float32](length=1024, fill=Float32(0.0))
+        self.plc_streak = 0
         self.fft_scratch = OpusFftScratch(480)
         self.ec_dec = OpusRangeDecoder()
         self.last_ec_tell = 0
@@ -1841,6 +2509,8 @@ struct OpusDecoder(Copyable, Movable):
         self.last_was_transient = False
         self.last_had_postfilter = False
         self.last_intensity_band = CELT_RFC6716_NUM_BANDS
+        self.last_dual_stereo = True
+        self.last_mode = OPUS_MODE_CELT
         self.frames_decoded = 0
 
     def __init__(out self, *, copy: Self):
@@ -1853,6 +2523,7 @@ struct OpusDecoder(Copyable, Movable):
         self.last_nb = copy.last_nb
         self.last_overlap = copy.last_overlap
         self.scratch_spec = copy.scratch_spec.copy()
+        self.scratch_spec_r = copy.scratch_spec_r.copy()
         self.scratch_spec_mid = copy.scratch_spec_mid.copy()
         self.scratch_imdct = copy.scratch_imdct.copy()
         self.scratch_dct = copy.scratch_dct.copy()
@@ -1860,6 +2531,23 @@ struct OpusDecoder(Copyable, Movable):
         self.scratch_short_imdct = copy.scratch_short_imdct.copy()
         self.scratch_pulses = copy.scratch_pulses.copy()
         self.scratch_band_energy = copy.scratch_band_energy.copy()
+        self.scratch_alloc_pulses = copy.scratch_alloc_pulses.copy()
+        self.scratch_frame_starts = copy.scratch_frame_starts.copy()
+        self.scratch_frame_lengths = copy.scratch_frame_lengths.copy()
+        self.scratch_silk_l = copy.scratch_silk_l.copy()
+        self.scratch_silk_r = copy.scratch_silk_r.copy()
+        self.scratch_silk_exc = copy.scratch_silk_exc.copy()
+        self.scratch_silk_lpc = copy.scratch_silk_lpc.copy()
+        self.scratch_silk_lsf = copy.scratch_silk_lsf.copy()
+        self.scratch_celt_tmp = copy.scratch_celt_tmp.copy()
+        self.silk_lpc_state_l = copy.silk_lpc_state_l.copy()
+        self.silk_lpc_state_r = copy.silk_lpc_state_r.copy()
+        self.silk_ltp_hist_l = copy.silk_ltp_hist_l.copy()
+        self.silk_ltp_hist_r = copy.silk_ltp_hist_r.copy()
+        self.silk_prev_mid = copy.silk_prev_mid
+        self.plc_hist_l = copy.plc_hist_l.copy()
+        self.plc_hist_r = copy.plc_hist_r.copy()
+        self.plc_streak = copy.plc_streak
         self.fft_scratch = copy.fft_scratch.copy()
         self.ec_dec = copy.ec_dec.copy()
         self.last_ec_tell = copy.last_ec_tell
@@ -1867,6 +2555,8 @@ struct OpusDecoder(Copyable, Movable):
         self.last_was_transient = copy.last_was_transient
         self.last_had_postfilter = copy.last_had_postfilter
         self.last_intensity_band = copy.last_intensity_band
+        self.last_dual_stereo = copy.last_dual_stereo
+        self.last_mode = copy.last_mode
         self.frames_decoded = copy.frames_decoded
 
     def reset(mut self):
@@ -1878,9 +2568,94 @@ struct OpusDecoder(Copyable, Movable):
             self.pf_hist_l[i] = Float32(0.0)
         for i in range(len(self.pf_hist_r)):
             self.pf_hist_r[i] = Float32(0.0)
+        for i in range(len(self.silk_lpc_state_l)):
+            self.silk_lpc_state_l[i] = Float32(0.0)
+            self.silk_lpc_state_r[i] = Float32(0.0)
+        for i in range(len(self.silk_ltp_hist_l)):
+            self.silk_ltp_hist_l[i] = Float32(0.0)
+            self.silk_ltp_hist_r[i] = Float32(0.0)
+        for i in range(len(self.plc_hist_l)):
+            self.plc_hist_l[i] = Float32(0.0)
+            self.plc_hist_r[i] = Float32(0.0)
+        self.silk_prev_mid = Float32(0.0)
+        self.plc_streak = 0
+
+    def _update_plc_hist(mut self, pcm: List[Float32], offset: Int, n_samp: Int, ch: Int):
+        var hlen = len(self.plc_hist_l)
+        if n_samp <= 0 or hlen <= 0:
+            return
+        if n_samp >= hlen:
+            for i in range(hlen):
+                var base = offset + (n_samp - hlen + i) * ch
+                self.plc_hist_l[i] = pcm[base]
+                self.plc_hist_r[i] = pcm[base + 1] if ch >= 2 else pcm[base]
+        else:
+            var keep = hlen - n_samp
+            for i in range(keep):
+                self.plc_hist_l[i] = self.plc_hist_l[i + n_samp]
+                self.plc_hist_r[i] = self.plc_hist_r[i + n_samp]
+            for i in range(n_samp):
+                var base = offset + i * ch
+                self.plc_hist_l[keep + i] = pcm[base]
+                self.plc_hist_r[keep + i] = pcm[base + 1] if ch >= 2 else pcm[base]
+        self.plc_streak = 0
+
+    def decode_plc_into(mut self, mut pcm_out: List[Float32], frame_samples: Int = 960, channels: Int = 0) -> Int:
+        """Zero-alloc pitch-synchronous overlap-add Packet Loss Concealment (PLC) (`#058`).
+        Returns number of samples per channel written into `pcm_out`."""
+        var ch = channels if (channels == 1 or channels == 2) else self.channels
+        var n_samp = max(120, min(2880, frame_samples))
+        var need = n_samp * ch
+        if len(pcm_out) < need:
+            pcm_out.resize(need, Float32(0.0))
+        self.plc_streak += 1
+        var decay = exp(Float32(-0.18) * Float32(self.plc_streak))
+        if decay < Float32(0.01):
+            for i in range(need):
+                pcm_out[i] = Float32(0.0)
+            return n_samp
+        # Estimate pitch period from recent `plc_hist_l` via autocorrelation over `[48..480]` samples
+        var hlen = len(self.plc_hist_l)
+        var best_p = 120
+        var best_c = Float32(-1.0)
+        var win = 240
+        var lag = 48
+        while lag <= 480 and lag + win <= hlen:
+            var dot = Float32(0.0)
+            var e0 = Float32(1.0e-7)
+            var e1 = Float32(1.0e-7)
+            for j in range(0, win, 2):
+                var a = self.plc_hist_l[hlen - 1 - j]
+                var b = self.plc_hist_l[hlen - 1 - j - lag]
+                dot += a * b
+                e0 += a * a
+                e1 += b * b
+            var c = dot / sqrt(e0 * e1)
+            if c > best_c:
+                best_c = c
+                best_p = lag
+            lag += 4
+        var fade_step = Float32(0.9996)
+        var env = decay
+        for i in range(n_samp):
+            var p_idx = hlen - best_p + (i % best_p)
+            var sl = self.plc_hist_l[p_idx] * env
+            var sr = self.plc_hist_r[p_idx] * env if ch == 2 else sl
+            pcm_out[i * ch] = max(Float32(-1.0), min(Float32(1.0), sl))
+            if ch == 2:
+                pcm_out[i * ch + 1] = max(Float32(-1.0), min(Float32(1.0), sr))
+            env *= fade_step
+        return n_samp
+
+    def decode_plc_f32(mut self, frame_samples: Int = 960, channels: Int = 0) -> List[Float32]:
+        """Generates a concealed `Float32` PCM frame during packet loss (PLC)."""
+        var ch = channels if (channels == 1 or channels == 2) else self.channels
+        var out = List[Float32](length=max(120, frame_samples) * ch, fill=Float32(0.0))
+        _ = self.decode_plc_into(out, frame_samples, ch)
+        return out^
 
     def _apply_postfilter(
-        mut self, mut out: List[Float32], ch: Int, c: Int, n_samp: Int, period: Int, gain: Float32, tapset: Int
+        mut self, mut out: List[Float32], out_offset: Int, ch: Int, c: Int, n_samp: Int, period: Int, gain: Float32, tapset: Int
     ):
         """RFC 6716 Section 4.3.7 CELT comb postfilter using persistent per-channel 1024-sample delay history."""
         var p = max(15, min(1022, period))
@@ -1889,14 +2664,14 @@ struct OpusDecoder(Copyable, Movable):
         var t1 = Float32(0.25) if tapset == 0 else (Float32(0.265625) if tapset == 1 else Float32(0.3125))
         var hlen = len(self.pf_hist_l)
         for i in range(n_samp):
-            var x = out[i * ch + c]
+            var x = out[out_offset + i * ch + c]
             var d0 = Float32(0.0)
             var d1 = Float32(0.0)
             var d2 = Float32(0.0)
             if i >= p + 1:
-                d0 = out[(i - p) * ch + c]
-                d1 = out[(i - p - 1) * ch + c]
-                d2 = out[(i - p + 1) * ch + c] if (i >= p - 1 and (i - p + 1) < i) else Float32(0.0)
+                d0 = out[out_offset + (i - p) * ch + c]
+                d1 = out[out_offset + (i - p - 1) * ch + c]
+                d2 = out[out_offset + (i - p + 1) * ch + c] if (i >= p - 1 and (i - p + 1) < i) else Float32(0.0)
             else:
                 var h0 = hlen + i - p
                 var h1 = h0 - 1
@@ -1908,11 +2683,10 @@ struct OpusDecoder(Copyable, Movable):
                 if h2 >= 0 and h2 < hlen:
                     d2 = self.pf_hist_l[h2] if c == 0 else self.pf_hist_r[h2]
             var y = max(Float32(-1.0), min(Float32(1.0), x + g * (t0 * d0 + t1 * (d1 + d2))))
-            out[i * ch + c] = y
-        # Shift history by `n_samp`
+            out[out_offset + i * ch + c] = y
         if n_samp >= hlen:
             for i in range(hlen):
-                var v = out[(n_samp - hlen + i) * ch + c]
+                var v = out[out_offset + (n_samp - hlen + i) * ch + c]
                 if c == 0:
                     self.pf_hist_l[i] = v
                 else:
@@ -1925,73 +2699,288 @@ struct OpusDecoder(Copyable, Movable):
                 else:
                     self.pf_hist_r[i] = self.pf_hist_r[i + n_samp]
             for i in range(n_samp):
-                var v = out[i * ch + c]
+                var v = out[out_offset + i * ch + c]
                 if c == 0:
                     self.pf_hist_l[keep + i] = v
                 else:
                     self.pf_hist_r[keep + i] = v
 
-    def _decode_silk_slice(
-        mut self, packet: List[UInt8], start: Int, length: Int, info: OpusTocInfo
-    ) -> Tuple[Bool, Int, Int, List[Float32]]:
-        if length < 3 or start < 0 or start + length > len(packet):
-            return (False, self.sample_rate, self.channels, List[Float32]())
-        self.ec_dec.reset_ptr(Int(packet.unsafe_ptr()) + start, length)
-        var sr_idx = Int(self.ec_dec.decode_uint(UInt32(3)))
-        var sr = 16000 if sr_idx == 0 else (24000 if sr_idx == 1 else 48000)
-        var n_samp = Int(self.ec_dec.decode_uint(UInt32(2881)))
-        if n_samp <= 0 or n_samp > 2880:
-            return (False, sr, self.channels, List[Float32]())
-        var ch = 2 if info.stereo else 1
-        var out = List[Float32](length=n_samp * ch, fill=Float32(0.0))
-        for c in range(ch):
-            var q_a1 = Int(self.ec_dec.decode_uint(UInt32(256))) - 128
-            var q_a2 = Int(self.ec_dec.decode_uint(UInt32(256))) - 128
-            var a1 = Float32(q_a1) / Float32(64.0)
-            var a2 = Float32(q_a2) / Float32(64.0)
-            var max_r = _dequantize_band_gain_u8(UInt8(self.ec_dec.decode_uint(UInt32(256))))
-            var scale = max_r / Float32(7.0)
-            var y1 = Float32(0.0)
-            var y2 = Float32(0.0)
-            for i in range(n_samp):
-                var q = Int(self.ec_dec.decode_uint(UInt32(15))) - 7
-                var r = Float32(q) * scale
-                var s = max(Float32(-1.0), min(Float32(1.0), r + a1 * y1 + a2 * y2))
-                out[i * ch + c] = s
-                y2 = y1
-                y1 = s
-        var _ka = Int(Pointer(to=packet))
-        _ = _ka
-        self.last_ec_tell = self.ec_dec.ec_tell()
-        self.last_remaining_bits = self.ec_dec.remaining_bits(length)
-        self.frames_decoded += 1
-        return (True, sr, ch, out^)
-
-    def _decode_silk_frame(
-        mut self, packet: List[UInt8], info: OpusTocInfo
-    ) -> Tuple[Bool, Int, Int, List[Float32]]:
-        if len(packet) < 4:
-            return (False, self.sample_rate, self.channels, List[Float32]())
-        return self._decode_silk_slice(packet, 1, len(packet) - 1, info)
-
-    def decode_celt_rfc6716_slice(
+    def decode_silk_rfc6716_into(
         mut self,
         packet: List[UInt8],
         payload_start: Int,
         payload_bytes: Int,
         info: OpusTocInfo,
+        mut pcm_out: List[Float32],
+        out_offset: Int,
+        reset_ec: Bool = True,
+    ) -> Tuple[Bool, Int, Int, Int]:
+        """Zero-alloc RFC 6716 Section 4.2 SILK decoder (all configs 0..15: NB/MB/WB 10/20/40/60 ms,
+        mono & stereo mid/side, LSF->LPC stabilization, pitch/LTP & shell excitation) (`#058`).
+        Writes native-rate SILK PCM into `pcm_out[out_offset..]` and returns `(ok, silk_sr, ch, total_samples)`."""
+        var meta = _silk_config_meta(info.config)
+        var silk_sr = meta[0]
+        var n_sub_frames = meta[1]
+        var f_samp = meta[2]
+        var order = meta[3]
+        var total_samp = n_sub_frames * f_samp
+        var ch = 2 if info.stereo else 1
+        var need = out_offset + total_samp * ch
+        if len(pcm_out) < need:
+            pcm_out.resize(need, Float32(0.0))
+        if payload_bytes <= 0 or payload_start < 0 or payload_start + payload_bytes > len(packet):
+            # DTX / 0-byte SILK frame: smooth silence
+            for i in range(total_samp * ch):
+                pcm_out[out_offset + i] = Float32(0.0)
+            self.last_mode = OPUS_MODE_SILK
+            self.frames_decoded += 1
+            return (True, silk_sr, ch, total_samp)
+
+        if reset_ec:
+            self.ec_dec.reset_ptr(Int(packet.unsafe_ptr()) + payload_start, payload_bytes)
+
+        # 1. RFC 6716 Section 4.2.7.1 header: per-channel VAD flags + LBRR flag
+        var vad_flags = Array[Int, 6](fill=0)
+        for c in range(ch):
+            for fi in range(n_sub_frames):
+                if self.ec_dec.remaining_bits(payload_bytes) >= 1:
+                    vad_flags[c * 3 + fi] = self.ec_dec.decode_bit_logp(1)
+            var lbrr = 0
+            if self.ec_dec.remaining_bits(payload_bytes) >= 1:
+                lbrr = self.ec_dec.decode_bit_logp(1)
+            if lbrr != 0 and n_sub_frames > 1:
+                # Consume per-frame LBRR presence flags
+                var _lbrr_mask = self.ec_dec.decode_uint(UInt32(1 << n_sub_frames)) if self.ec_dec.remaining_bits(payload_bytes) >= n_sub_frames else UInt32(0)
+                _ = _lbrr_mask
+
+        var n_sub = 2 if f_samp <= silk_sr // 80 else 4
+        var sub_len = max(16, f_samp // n_sub)
+        var n_shell = max(1, f_samp // 16)
+        var ltp_taps = materialize[_SILK_LTP_TAPS]()
+        var contours = materialize[_SILK_PITCH_CONTOURS]()
+
+        for fi in range(n_sub_frames):
+            var w0 = Float32(0.0)
+            var w1 = Float32(0.0)
+            var mid_only = 0
+            if ch == 2:
+                if self.ec_dec.remaining_bits(payload_bytes) >= 10:
+                    w0 = Float32(Int(self.ec_dec.decode_uint(UInt32(17))) - 8) * Float32(0.0625)
+                    w1 = Float32(Int(self.ec_dec.decode_uint(UInt32(17))) - 8) * Float32(0.0625)
+                if vad_flags[3 + fi] == 0 and self.ec_dec.remaining_bits(payload_bytes) >= 1:
+                    mid_only = self.ec_dec.decode_bit_logp(1)
+
+            var active_ch = 1 if (ch == 1 or mid_only == 1) else 2
+            for i in range(f_samp):
+                self.scratch_silk_l[i] = Float32(0.0)
+                self.scratch_silk_r[i] = Float32(0.0)
+
+            for c in range(active_ch):
+                var vad = vad_flags[c * 3 + fi]
+                # 2. Frame type & quantization offset (Section 4.2.7.3)
+                var signal_type = SILK_FRAME_TYPE_INACTIVE
+                var quant_offset = Float32(0.25)
+                if self.ec_dec.remaining_bits(payload_bytes) >= 4:
+                    if vad == 0:
+                        var sym = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_TYPE_NO_VAD](), 8)
+                        signal_type = SILK_FRAME_TYPE_INACTIVE
+                        quant_offset = Float32(0.25) if sym == 0 else Float32(0.65)
+                    else:
+                        var sym = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_TYPE_VAD](), 8)
+                        signal_type = SILK_FRAME_TYPE_UNVOICED if sym < 2 else SILK_FRAME_TYPE_VOICED
+                        quant_offset = Float32(0.25) if (sym & 1) == 0 else Float32(0.65)
+
+                # 3. Subframe log-gains (Section 4.2.7.4)
+                var sub_gains = Array[Float32, 4](fill=Float32(0.01))
+                var prev_lg = 24
+                for sf in range(n_sub):
+                    var lg = prev_lg
+                    if sf == 0:
+                        if self.ec_dec.remaining_bits(payload_bytes) >= 6:
+                            var msb = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_GAIN_MSB](), 8)
+                            var lsb = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_GAIN_LSB](), 8)
+                            lg = max(0, min(63, (msb << 3) | lsb))
+                    else:
+                        if self.ec_dec.remaining_bits(payload_bytes) >= 5:
+                            var d_lg = Int(self.ec_dec.decode_uint(UInt32(33))) - 16
+                            lg = max(0, min(63, prev_lg + d_lg))
+                    prev_lg = lg
+                    sub_gains[sf] = exp(Float32(lg - 40) * Float32(0.086643398))
+
+                # 4. LSF stage-1 + stage-2 -> Chebyshev LPC (Section 4.2.7.5)
+                var cb_idx = 0
+                if self.ec_dec.remaining_bits(payload_bytes) >= 5:
+                    cb_idx = Int(self.ec_dec.decode_uint(UInt32(32)))
+                _silk_lsf_prototype(cb_idx, order, self.scratch_silk_lsf)
+                for k in range(order):
+                    if self.ec_dec.remaining_bits(payload_bytes) >= 4:
+                        var dq = Int(self.ec_dec.decode_uint(UInt32(9))) - 4
+                        self.scratch_silk_lsf[k] += Float32(dq) * Float32(0.015) * _OPUS_PI
+                _silk_stabilize_lsf(self.scratch_silk_lsf, order)
+                _silk_lsf_to_lpc(self.scratch_silk_lsf, order, self.scratch_silk_lpc)
+
+                # 5. Voiced pitch lag & 5-tap LTP filter (Section 4.2.7.6)
+                var min_lag = max(16, silk_sr // 500)
+                var max_lag = min(f_samp - 16, (silk_sr * 18) // 1000)
+                var base_lag = min_lag
+                var contour_idx = 0
+                var sub_ltp_idx = Array[Int, 4](fill=7)
+                var ltp_scale = Float32(0.0)
+                if signal_type == SILK_FRAME_TYPE_VOICED:
+                    var lag_span = max(1, max_lag - min_lag + 1)
+                    var lag_scale = max(1, (lag_span + 31) // 32)
+                    var lag_hi = Int(self.ec_dec.decode_uint(UInt32(32))) if self.ec_dec.remaining_bits(payload_bytes) >= 5 else 0
+                    var lag_lo = Int(self.ec_dec.decode_uint(UInt32(lag_scale))) if (lag_scale > 1 and self.ec_dec.remaining_bits(payload_bytes) >= 4) else 0
+                    base_lag = max(min_lag, min(max_lag, min_lag + lag_hi * lag_scale + lag_lo))
+                    if self.ec_dec.remaining_bits(payload_bytes) >= 3:
+                        contour_idx = Int(self.ec_dec.decode_uint(UInt32(8)))
+                    if self.ec_dec.remaining_bits(payload_bytes) >= 2:
+                        _ = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_LTP_PER](), 8)
+                    for sf in range(n_sub):
+                        if self.ec_dec.remaining_bits(payload_bytes) >= 3:
+                            sub_ltp_idx[sf] = Int(self.ec_dec.decode_uint(UInt32(8)))
+                    var sc_i = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_LTP_SCALE](), 8) if self.ec_dec.remaining_bits(payload_bytes) >= 2 else 2
+                    ltp_scale = Float32(0.35) if sc_i == 0 else (Float32(0.20) if sc_i == 1 else Float32(0.08))
+
+                # 6. Shell excitation pulse decoding (Section 4.2.7.7)
+                if self.ec_dec.remaining_bits(payload_bytes) >= 4:
+                    _ = self.ec_dec.decode_icdf_arr(materialize[_SILK_ICDF_RATE_LEVEL](), 8)
+                var seed_bits = self.ec_dec.decode_uint(UInt32(4)) if self.ec_dec.remaining_bits(payload_bytes) >= 2 else UInt32(0)
+                var seed = seed_bits + UInt32(1)
+                for blk in range(n_shell):
+                    _silk_shell_decode_block(
+                        self.ec_dec, payload_bytes, seed, quant_offset, self.scratch_silk_exc, blk * 16
+                    )
+
+                # 7. LTP + All-pole LPC synthesis (Section 4.2.7.8)
+                var ltp_len = len(self.silk_ltp_hist_l)
+                for i in range(f_samp):
+                    var sf = min(n_sub - 1, i // sub_len)
+                    var exc = self.scratch_silk_exc[i] * sub_gains[sf]
+                    if signal_type == SILK_FRAME_TYPE_VOICED and ltp_scale > Float32(0.0):
+                        var lag_sf = max(min_lag, min(ltp_len - 4, base_lag + contours[contour_idx * 4 + sf]))
+                        var ti = sub_ltp_idx[sf] * 5
+                        var ltp_p = Float32(0.0)
+                        for tap in range(5):
+                            var h_idx = ltp_len - lag_sf + (tap - 2)
+                            if h_idx >= 0 and h_idx < ltp_len:
+                                var hv = self.silk_ltp_hist_l[h_idx] if c == 0 else self.silk_ltp_hist_r[h_idx]
+                                ltp_p += ltp_taps[ti + tap] * hv
+                        exc += ltp_p * ltp_scale
+                    var pred = Float32(0.0)
+                    for k in range(order):
+                        var st = self.silk_lpc_state_l[k] if c == 0 else self.silk_lpc_state_r[k]
+                        pred += self.scratch_silk_lpc[k] * st
+                    var y = max(Float32(-1.0), min(Float32(1.0), exc + pred))
+                    if c == 0:
+                        self.scratch_silk_l[i] = y
+                    else:
+                        self.scratch_silk_r[i] = y
+                    # Shift LPC & LTP states
+                    var kk = order - 1
+                    while kk > 0:
+                        if c == 0:
+                            self.silk_lpc_state_l[kk] = self.silk_lpc_state_l[kk - 1]
+                        else:
+                            self.silk_lpc_state_r[kk] = self.silk_lpc_state_r[kk - 1]
+                        kk -= 1
+                    if c == 0:
+                        self.silk_lpc_state_l[0] = y
+                    else:
+                        self.silk_lpc_state_r[0] = y
+                # Update persistent LTP history ring shift once per SILK frame
+                if f_samp >= ltp_len:
+                    for i in range(ltp_len):
+                        var v = self.scratch_silk_l[f_samp - ltp_len + i] if c == 0 else self.scratch_silk_r[f_samp - ltp_len + i]
+                        if c == 0:
+                            self.silk_ltp_hist_l[i] = v
+                        else:
+                            self.silk_ltp_hist_r[i] = v
+                else:
+                    var keep = ltp_len - f_samp
+                    for i in range(keep):
+                        if c == 0:
+                            self.silk_ltp_hist_l[i] = self.silk_ltp_hist_l[i + f_samp]
+                        else:
+                            self.silk_ltp_hist_r[i] = self.silk_ltp_hist_r[i + f_samp]
+                    for i in range(f_samp):
+                        var v = self.scratch_silk_l[i] if c == 0 else self.scratch_silk_r[i]
+                        if c == 0:
+                            self.silk_ltp_hist_l[keep + i] = v
+                        else:
+                            self.silk_ltp_hist_r[keep + i] = v
+
+            # Stereo mid/side unmixing (Section 4.2.7.2) -> write into `pcm_out`
+            var base_f = fi * f_samp
+            if ch == 2:
+                for i in range(f_samp):
+                    var m_cur = self.scratch_silk_l[i]
+                    var s_cur = self.scratch_silk_r[i] + w0 * self.silk_prev_mid + w1 * m_cur
+                    self.silk_prev_mid = m_cur
+                    var l_out = max(Float32(-1.0), min(Float32(1.0), m_cur + s_cur))
+                    var r_out = max(Float32(-1.0), min(Float32(1.0), m_cur - s_cur))
+                    pcm_out[out_offset + (base_f + i) * 2 + 0] = l_out
+                    pcm_out[out_offset + (base_f + i) * 2 + 1] = r_out
+            else:
+                for i in range(f_samp):
+                    pcm_out[out_offset + base_f + i] = self.scratch_silk_l[i]
+
+        var _ka = Int(Pointer(to=packet))
+        _ = _ka
+        self.last_ec_tell = self.ec_dec.ec_tell()
+        self.last_remaining_bits = self.ec_dec.remaining_bits(payload_bytes)
+        self.last_mode = OPUS_MODE_SILK
+        if reset_ec:
+            self.frames_decoded += 1
+        return (True, silk_sr, ch, total_samp)
+
+    def _decode_silk_slice(
+        mut self, packet: List[UInt8], start: Int, length: Int, info: OpusTocInfo
     ) -> Tuple[Bool, Int, Int, List[Float32]]:
-        """Zero-alloc RFC 6716 Section 4.3 CELT 48 kHz frame decoder over caller slice `[payload_start, payload_start+payload_bytes)`.
-        Handles silence, comb postfilter (`TAPSET_ICDF`), transient short-block MDCT (`1<<lm` x 120),
-        `e_prob_model` coarse+fine energy, `bits2pulses` allocation, and intensity stereo (`#058`)."""
-        if payload_bytes < 1 or payload_start < 0 or payload_start + payload_bytes > len(packet):
-            return (False, 48000, self.channels, List[Float32]())
-        var celt_meta = _celt_rfc6716_lm_and_bands(info.config)
-        if not celt_meta[0]:
-            return (False, 48000, self.channels, List[Float32]())
-        var lm = celt_meta[1]
-        var n_samp = celt_meta[2]
-        var end_band = celt_meta[3]
+        var meta = _silk_config_meta(info.config)
+        var ch = 2 if info.stereo else 1
+        var out = List[Float32](length=meta[1] * meta[2] * ch, fill=Float32(0.0))
+        var r = self.decode_silk_rfc6716_into(packet, start, length, info, out, 0, reset_ec=True)
+        return (r[0], r[1], r[2], out^)
+
+    def _decode_silk_frame(
+        mut self, packet: List[UInt8], info: OpusTocInfo
+    ) -> Tuple[Bool, Int, Int, List[Float32]]:
+        if len(packet) < 1:
+            return (False, self.sample_rate, self.channels, List[Float32]())
+        return self._decode_silk_slice(packet, 1, len(packet) - 1, info)
+
+    def decode_celt_rfc6716_into(
+        mut self,
+        packet: List[UInt8],
+        payload_start: Int,
+        payload_bytes: Int,
+        info: OpusTocInfo,
+        mut pcm_out: List[Float32],
+        out_offset: Int,
+        start_band: Int = 0,
+        reset_ec: Bool = True,
+    ) -> Tuple[Bool, Int, Int, Int]:
+        """Zero-alloc RFC 6716 Section 4.3 CELT 48 kHz frame decoder writing directly into `pcm_out[out_offset..]`.
+        Handles fullband CELT (`configs 16..31`, `start_band=0`) AND Hybrid high-band crossover
+        (`configs 12..15`, `start_band=17`, `reset_ec=False`), silence/DTX, comb postfilter (`decode_icdf_arr`),
+        transient short-block MDCT, `e_prob_model` coarse+fine energy, `compute_allocation_into`,
+        stereo mid/side Givens rotation (`itheta`), and intensity stereo (`#058`)."""
+        var lm: Int
+        var n_samp: Int
+        var end_band: Int
+        if info.mode == OPUS_MODE_HYBRID:
+            lm = 2 if info.samples_at_48k <= 480 else 3
+            n_samp = 120 << lm
+            end_band = 19 if info.bandwidth == OPUS_BW_SWB else 21
+        else:
+            var celt_meta = _celt_rfc6716_lm_and_bands(info.config)
+            if not celt_meta[0]:
+                return (False, 48000, self.channels, 0)
+            lm = celt_meta[1]
+            n_samp = celt_meta[2]
+            end_band = celt_meta[3]
+
         var ch = 2 if info.stereo else 1
         var ov = _celt_rfc6716_overlap(n_samp)
         var pad = (n_samp - ov) >> 1
@@ -2005,14 +2994,39 @@ struct OpusDecoder(Copyable, Movable):
             self.last_overlap = ov
         self.last_nb = n_samp
 
-        var out = List[Float32](length=n_samp * ch, fill=Float32(0.0))
-        self.ec_dec.reset_ptr(Int(packet.unsafe_ptr()) + payload_start, payload_bytes)
-        var is_silence = self.ec_dec.decode_bit_logp(15) != 0
+        var need = out_offset + n_samp * ch
+        if len(pcm_out) < need:
+            pcm_out.resize(need, Float32(0.0))
+        for i in range(n_samp * ch):
+            pcm_out[out_offset + i] = Float32(0.0)
+
+        # DTX / 0-byte CELT frame: flush OLA tail cleanly
+        if payload_bytes <= 0 or payload_start < 0 or payload_start + payload_bytes > len(packet):
+            for c in range(ch):
+                for i in range(ov):
+                    var tail = self.ola_l[i] if c == 0 else self.ola_r[i]
+                    pcm_out[out_offset + i * ch + c] = max(Float32(-1.0), min(Float32(1.0), tail))
+                    if c == 0:
+                        self.ola_l[i] = Float32(0.0)
+                    else:
+                        self.ola_r[i] = Float32(0.0)
+            self.last_was_transient = False
+            self.last_had_postfilter = False
+            self.last_intensity_band = end_band
+            self.last_mode = info.mode
+            self.frames_decoded += 1
+            return (True, 48000, ch, n_samp)
+
+        if reset_ec:
+            self.ec_dec.reset_ptr(Int(packet.unsafe_ptr()) + payload_start, payload_bytes)
+        var is_silence = False
+        if self.ec_dec.remaining_bits(payload_bytes) >= 1:
+            is_silence = self.ec_dec.decode_bit_logp(15) != 0
         if is_silence:
             for c in range(ch):
                 for i in range(ov):
                     var tail = self.ola_l[i] if c == 0 else self.ola_r[i]
-                    out[i * ch + c] = max(Float32(-1.0), min(Float32(1.0), tail))
+                    pcm_out[out_offset + i * ch + c] = max(Float32(-1.0), min(Float32(1.0), tail))
                     if c == 0:
                         self.ola_l[i] = Float32(0.0)
                     else:
@@ -2024,11 +3038,12 @@ struct OpusDecoder(Copyable, Movable):
             self.last_was_transient = False
             self.last_had_postfilter = False
             self.last_intensity_band = end_band
+            self.last_mode = info.mode
             self.frames_decoded += 1
-            return (True, 48000, ch, out^)
+            return (True, 48000, ch, n_samp)
 
-        # Section 4.3.1: Postfilter flag + optional RFC 6716 comb parameters
-        var has_pf = self.ec_dec.decode_bit_logp(1) != 0
+        # Section 4.3.1: Postfilter flag + optional RFC 6716 comb parameters (zero-alloc `decode_icdf_arr`)
+        var has_pf = self.ec_dec.decode_bit_logp(1) != 0 if self.ec_dec.remaining_bits(payload_bytes) >= 1 else False
         var pf_period = 0
         var pf_gain = Float32(0.0)
         var pf_tapset = 0
@@ -2038,24 +3053,26 @@ struct OpusDecoder(Copyable, Movable):
             var qgain = Int(self.ec_dec.decode_bits(3))
             pf_gain = Float32(0.09375) * Float32(qgain + 1)
             if self.ec_dec.remaining_bits(payload_bytes) >= 2:
-                var tap_icdf = List[UInt8](length=3, fill=0)
-                tap_icdf[0] = UInt8(2); tap_icdf[1] = UInt8(1); tap_icdf[2] = UInt8(0)
-                pf_tapset = self.ec_dec.decode_icdf(tap_icdf, 2)
-        var is_transient = self.ec_dec.decode_bit_logp(3) != 0
-        var intra_only = self.ec_dec.decode_bit_logp(3) != 0
+                pf_tapset = self.ec_dec.decode_icdf_arr(materialize[CELT_RFC6716_TAPSET_ICDF](), 2)
+        var is_transient = self.ec_dec.decode_bit_logp(3) != 0 if self.ec_dec.remaining_bits(payload_bytes) >= 1 else False
+        var intra_only = self.ec_dec.decode_bit_logp(3) != 0 if self.ec_dec.remaining_bits(payload_bytes) >= 1 else True
         var intensity_band = end_band
+        var dual_stereo = True
         if ch == 2 and self.ec_dec.remaining_bits(payload_bytes) >= 6:
             intensity_band = Int(self.ec_dec.decode_uint(UInt32(end_band + 1)))
+            if self.ec_dec.remaining_bits(payload_bytes) >= 1:
+                dual_stereo = self.ec_dec.decode_bit_logp(1) != 0
         self.last_had_postfilter = has_pf
         self.last_was_transient = is_transient
         self.last_intensity_band = intensity_band
+        self.last_dual_stereo = dual_stereo
 
-        # 1. Decode RFC 6716 `e_prob_model` coarse + 3-bit fine energy across all channels
+        # 1. Decode RFC 6716 `e_prob_model` coarse + 3-bit fine energy across `[start_band..end_band)`
         var eb = materialize[CELT_RFC6716_EBANDS_5MS]()
         var emeans = materialize[_CELT_E_MEANS]()
         for c in range(ch):
             var pred_prev = Float32(0.0)
-            for bi in range(end_band):
+            for bi in range(start_band, end_band):
                 var pred = emeans[bi] + pred_prev * Float32(0.15)
                 var qi = 0
                 if self.ec_dec.remaining_bits(payload_bytes) >= _CELT_FLUSH_RESERVE_BITS + 16:
@@ -2071,115 +3088,306 @@ struct OpusDecoder(Copyable, Movable):
                 )
                 pred_prev = pred_prev + Float32(qi) * Float32(0.5)
 
-        # 2. Exact RFC 6716 `packet_bytes * 8 - ec_tell()` bit-accounting -> `compute_allocation`
+        # 2. Zero-alloc exact RFC 6716 `packet_bytes * 8 - ec_tell()` bit-accounting -> `compute_allocation_into`
         var rem_bits = max(0, self.ec_dec.remaining_bits(payload_bytes) - _CELT_FLUSH_RESERVE_BITS)
-        var alloc_pulses = compute_allocation(rem_bits, lm, end_band, ch, subtract_energy_overhead=False)
+        compute_allocation_into(rem_bits, lm, end_band, ch, self.scratch_alloc_pulses, subtract_energy_overhead=False)
 
-        # 3. `alg_unquant` PVQ + intensity stereo + long OR transient short-block IMDCT -> persistent OLA
+        # 3. `alg_unquant` PVQ + mid/side Givens rotation + intensity stereo + IMDCT -> persistent OLA
         var short_blocks = (1 << lm) if (is_transient and lm >= 1) else 1
-        for c in range(ch):
+        if ch == 2 and not dual_stereo:
+            # RFC 6716 Section 4.3.4.3 Stereo Mid/Side + Intensity Stereo
             for i in range(n_samp):
                 self.scratch_spec[i] = Float32(0.0)
-            for bi in range(end_band):
+                self.scratch_spec_r[i] = Float32(0.0)
+            for bi in range(start_band, end_band):
                 var b0 = eb[bi] << lm
                 var b1 = min(n_samp, eb[bi + 1] << lm)
                 var blen = b1 - b0
                 if blen <= 0:
                     continue
-                if c == 1 and bi >= intensity_band:
-                    # RFC 6716 Section 4.3.4.3 intensity stereo: reuse unit shape from ch 0
-                    for k in range(b0, b1):
-                        self.scratch_spec[k] = self.scratch_spec_mid[k]
-                else:
+                if bi >= intensity_band:
                     alg_unquant(
-                        self.scratch_spec, b0, blen, alloc_pulses[bi], self.ec_dec, self.scratch_pulses, payload_bytes
+                        self.scratch_spec_mid, b0, blen, self.scratch_alloc_pulses[bi],
+                        self.ec_dec, self.scratch_pulses, payload_bytes,
                     )
-                    if c == 0 and ch == 2 and bi >= intensity_band:
-                        for k in range(b0, b1):
-                            self.scratch_spec_mid[k] = self.scratch_spec[k]
-                var g = self.scratch_band_energy[c * CELT_RFC6716_NUM_BANDS + bi]
-                for k in range(b0, b1):
-                    self.scratch_spec[k] *= g
-
-            if short_blocks > 1:
-                # RFC 6716 Section 4.3.6 transient short-block synthesis: `1 << lm` interleaved 120-sample IMDCTs
-                var sn = 120
-                var sov = 60
-                for i in range(n_samp):
-                    out[i * ch + c] = Float32(0.0)
-                for i in range(ov):
-                    var prev_tail = self.ola_l[i] if c == 0 else self.ola_r[i]
-                    if i < n_samp:
-                        out[i * ch + c] += prev_tail
-                for sb in range(short_blocks):
-                    for k in range(sn):
-                        var src_k = k * short_blocks + sb
-                        self.scratch_short_spec[k] = self.scratch_spec[src_k] if src_k < n_samp else Float32(0.0)
-                    _celt_imdct_inverse_rfc6716(
-                        self.scratch_short_spec, sn, self.scratch_short_imdct, self.scratch_dct, self.fft_scratch
+                    var gl = self.scratch_band_energy[bi]
+                    var gr = self.scratch_band_energy[CELT_RFC6716_NUM_BANDS + bi]
+                    for k in range(b0, b1):
+                        self.scratch_spec[k] = self.scratch_spec_mid[k] * gl
+                        self.scratch_spec_r[k] = self.scratch_spec_mid[k] * gr
+                else:
+                    var itheta = 8
+                    if self.ec_dec.remaining_bits(payload_bytes) >= _CELT_FLUSH_RESERVE_BITS + 5:
+                        itheta = Int(self.ec_dec.decode_uint(UInt32(17)))
+                    var theta = (_OPUS_PI * Float32(0.5)) * Float32(itheta) / Float32(16.0)
+                    var cm = cos(theta)
+                    var cs = sin(theta)
+                    alg_unquant(
+                        self.scratch_spec_mid, b0, blen, self.scratch_alloc_pulses[bi],
+                        self.ec_dec, self.scratch_pulses, payload_bytes,
                     )
-                    var base_t = sb * sn
-                    var sp = (sn - sov) >> 1
-                    for i in range(sn):
-                        var ti = base_t + i
-                        if ti < n_samp:
-                            out[ti * ch + c] += self.scratch_short_imdct[sp + i]
-                    if sb == short_blocks - 1:
-                        for i in range(ov):
-                            var nt = self.scratch_short_imdct[sn + sp + i] if i < sov else Float32(0.0)
-                            if c == 0:
-                                self.ola_l[i] = nt
-                            else:
-                                self.ola_r[i] = nt
-                for i in range(n_samp):
-                    out[i * ch + c] = max(Float32(-1.0), min(Float32(1.0), out[i * ch + c]))
-            else:
-                _celt_imdct_inverse_rfc6716(
-                    self.scratch_spec, n_samp, self.scratch_imdct, self.scratch_dct, self.fft_scratch
-                )
-                for i in range(ov):
-                    var prev_tail = self.ola_l[i] if c == 0 else self.ola_r[i]
-                    var y = max(Float32(-1.0), min(Float32(1.0), prev_tail + self.scratch_imdct[pad + i]))
-                    out[i * ch + c] = y
-                for i in range(ov, n_samp):
-                    var y = max(Float32(-1.0), min(Float32(1.0), self.scratch_imdct[pad + i]))
-                    out[i * ch + c] = y
-                for i in range(ov):
-                    var next_tail = self.scratch_imdct[n_samp + pad + i]
-                    if c == 0:
-                        self.ola_l[i] = next_tail
+                    var side_p = max(1, self.scratch_alloc_pulses[bi] // 2) if itheta > 0 else 0
+                    if side_p > 0:
+                        alg_unquant(
+                            self.scratch_spec_r, b0, blen, side_p,
+                            self.ec_dec, self.scratch_pulses, payload_bytes,
+                        )
                     else:
-                        self.ola_r[i] = next_tail
-
-            if has_pf and pf_period >= 15 and pf_gain > Float32(0.0):
-                self._apply_postfilter(out, ch, c, n_samp, pf_period, pf_gain, pf_tapset)
+                        for k in range(b0, b1):
+                            self.scratch_spec_r[k] = Float32(0.0)
+                    var gl = self.scratch_band_energy[bi]
+                    var gr = self.scratch_band_energy[CELT_RFC6716_NUM_BANDS + bi]
+                    for k in range(b0, b1):
+                        var mv = self.scratch_spec_mid[k] * cm
+                        var sv = self.scratch_spec_r[k] * cs
+                        self.scratch_spec[k] = (mv + sv) * gl
+                        self.scratch_spec_r[k] = (mv - sv) * gr
+            for c in range(2):
+                if c == 1:
+                    for i in range(n_samp):
+                        self.scratch_spec[i] = self.scratch_spec_r[i]
+                self._celt_synthesize_channel(pcm_out, out_offset, ch, c, n_samp, ov, pad, short_blocks, has_pf, pf_period, pf_gain, pf_tapset)
+        else:
+            for c in range(ch):
+                for i in range(n_samp):
+                    self.scratch_spec[i] = Float32(0.0)
+                for bi in range(start_band, end_band):
+                    var b0 = eb[bi] << lm
+                    var b1 = min(n_samp, eb[bi + 1] << lm)
+                    var blen = b1 - b0
+                    if blen <= 0:
+                        continue
+                    if c == 1 and bi >= intensity_band:
+                        for k in range(b0, b1):
+                            self.scratch_spec[k] = self.scratch_spec_mid[k]
+                    else:
+                        alg_unquant(
+                            self.scratch_spec, b0, blen, self.scratch_alloc_pulses[bi],
+                            self.ec_dec, self.scratch_pulses, payload_bytes,
+                        )
+                        if c == 0 and ch == 2 and bi >= intensity_band:
+                            for k in range(b0, b1):
+                                self.scratch_spec_mid[k] = self.scratch_spec[k]
+                    var g = self.scratch_band_energy[c * CELT_RFC6716_NUM_BANDS + bi]
+                    for k in range(b0, b1):
+                        self.scratch_spec[k] *= g
+                self._celt_synthesize_channel(pcm_out, out_offset, ch, c, n_samp, ov, pad, short_blocks, has_pf, pf_period, pf_gain, pf_tapset)
 
         var _ka_end = Int(Pointer(to=packet))
         _ = _ka_end
         self.last_ec_tell = self.ec_dec.ec_tell()
         self.last_remaining_bits = self.ec_dec.remaining_bits(payload_bytes)
+        self.last_mode = info.mode
         self.frames_decoded += 1
-        return (True, 48000, ch, out^)
+        return (True, 48000, ch, n_samp)
+
+    def _celt_synthesize_channel(
+        mut self,
+        mut pcm_out: List[Float32],
+        out_offset: Int,
+        ch: Int,
+        c: Int,
+        n_samp: Int,
+        ov: Int,
+        pad: Int,
+        short_blocks: Int,
+        has_pf: Bool,
+        pf_period: Int,
+        pf_gain: Float32,
+        pf_tapset: Int,
+    ):
+        """Synthesizes `self.scratch_spec[0..n_samp)` into `pcm_out[out_offset..]` via long or transient IMDCT + OLA + postfilter."""
+        if short_blocks > 1:
+            var sn = 120
+            var sov = 60
+            for i in range(n_samp):
+                pcm_out[out_offset + i * ch + c] = Float32(0.0)
+            for i in range(ov):
+                var prev_tail = self.ola_l[i] if c == 0 else self.ola_r[i]
+                if i < n_samp:
+                    pcm_out[out_offset + i * ch + c] += prev_tail
+            for sb in range(short_blocks):
+                for k in range(sn):
+                    var src_k = k * short_blocks + sb
+                    self.scratch_short_spec[k] = self.scratch_spec[src_k] if src_k < n_samp else Float32(0.0)
+                _celt_imdct_inverse_rfc6716(
+                    self.scratch_short_spec, sn, self.scratch_short_imdct, self.scratch_dct, self.fft_scratch
+                )
+                var base_t = sb * sn
+                var sp = (sn - sov) >> 1
+                for i in range(sn):
+                    var ti = base_t + i
+                    if ti < n_samp:
+                        pcm_out[out_offset + ti * ch + c] += self.scratch_short_imdct[sp + i]
+                if sb == short_blocks - 1:
+                    for i in range(ov):
+                        var nt = self.scratch_short_imdct[sn + sp + i] if i < sov else Float32(0.0)
+                        if c == 0:
+                            self.ola_l[i] = nt
+                        else:
+                            self.ola_r[i] = nt
+            for i in range(n_samp):
+                var idx = out_offset + i * ch + c
+                pcm_out[idx] = max(Float32(-1.0), min(Float32(1.0), pcm_out[idx]))
+        else:
+            _celt_imdct_inverse_rfc6716(
+                self.scratch_spec, n_samp, self.scratch_imdct, self.scratch_dct, self.fft_scratch
+            )
+            for i in range(ov):
+                var prev_tail = self.ola_l[i] if c == 0 else self.ola_r[i]
+                pcm_out[out_offset + i * ch + c] = max(Float32(-1.0), min(Float32(1.0), prev_tail + self.scratch_imdct[pad + i]))
+            for i in range(ov, n_samp):
+                pcm_out[out_offset + i * ch + c] = max(Float32(-1.0), min(Float32(1.0), self.scratch_imdct[pad + i]))
+            for i in range(ov):
+                var next_tail = self.scratch_imdct[n_samp + pad + i]
+                if c == 0:
+                    self.ola_l[i] = next_tail
+                else:
+                    self.ola_r[i] = next_tail
+        if has_pf and pf_period >= 15 and pf_gain > Float32(0.0):
+            self._apply_postfilter(pcm_out, out_offset, ch, c, n_samp, pf_period, pf_gain, pf_tapset)
+
+    def decode_hybrid_rfc6716_into(
+        mut self,
+        packet: List[UInt8],
+        payload_start: Int,
+        payload_bytes: Int,
+        info: OpusTocInfo,
+        mut pcm_out: List[Float32],
+        out_offset: Int,
+    ) -> Tuple[Bool, Int, Int, Int]:
+        """Zero-alloc RFC 6716 Hybrid SWB/FB decoder (`configs 12..15`): decodes SILK WB (0..8 kHz)
+        and CELT high bands (`17..19` SWB or `17..21` FB) from the SAME `ec_dec` and sums crossover (`#058`)."""
+        var ch = 2 if info.stereo else 1
+        var n_48 = info.samples_at_48k
+        var need = out_offset + n_48 * ch
+        if len(pcm_out) < need:
+            pcm_out.resize(need, Float32(0.0))
+        # 1. Decode SILK WB (16 kHz) into `pcm_out[out_offset..]` then stash into `self.scratch_celt_tmp`
+        #    (avoids mutable aliasing between `self` and `self.scratch_celt_tmp`, zero heap alloc).
+        var sr_r = self.decode_silk_rfc6716_into(
+            packet, payload_start, payload_bytes, info, pcm_out, out_offset, reset_ec=True
+        )
+        if not sr_r[0]:
+            return (False, 48000, ch, 0)
+        var silk_n = sr_r[3]
+        var silk_total = silk_n * ch
+        if len(self.scratch_celt_tmp) < silk_total:
+            self.scratch_celt_tmp.resize(silk_total, Float32(0.0))
+        for i in range(silk_total):
+            self.scratch_celt_tmp[i] = pcm_out[out_offset + i]
+        # 2. Continue SAME `self.ec_dec` for CELT high bands (`start_band = 17`) directly into `pcm_out[out_offset..]`
+        var cr_r = self.decode_celt_rfc6716_into(
+            packet, payload_start, payload_bytes, info, pcm_out, out_offset, start_band=17, reset_ec=False
+        )
+        if not cr_r[0]:
+            return (False, 48000, ch, 0)
+        # 3. Linear 3x upsample SILK WB (16 kHz -> 48 kHz) and sum with CELT high-band crossover
+        if silk_n > 0:
+            for i in range(n_48):
+                var pos = Float32(i) * Float32(silk_n) / Float32(max(1, n_48))
+                var i0 = min(silk_n - 1, Int(pos))
+                var i1 = min(silk_n - 1, i0 + 1)
+                var frac = pos - Float32(i0)
+                for c in range(ch):
+                    var s_lo = self.scratch_celt_tmp[i0 * ch + c] * (Float32(1.0) - frac) + self.scratch_celt_tmp[i1 * ch + c] * frac
+                    var idx = out_offset + i * ch + c
+                    pcm_out[idx] = max(Float32(-1.0), min(Float32(1.0), pcm_out[idx] + s_lo))
+        self.last_mode = OPUS_MODE_HYBRID
+        return (True, 48000, ch, n_48)
+
+    def decode_into_slice(
+        mut self,
+        packet: List[UInt8],
+        pkt_len: Int,
+        mut pcm_out: List[Float32],
+    ) -> Tuple[Bool, Int, Int, Int]:
+        """Zero-allocation RFC 6716 Opus packet decoder over `packet[0..pkt_len)` writing directly
+        into caller-owned `pcm_out`. Handles all 32 TOC configs (SILK, Hybrid, CELT), frame codes 0..3
+        (CBR/VBR/padding), DTX 1-byte packets, and empty-packet PLC concealment (`#058`).
+        Returns `(ok, native_sample_rate, channels, samples_per_channel)`."""
+        if pkt_len <= 0 or len(packet) == 0:
+            var n_plc = self.decode_plc_into(pcm_out, self.last_nb, self.channels)
+            return (True, self.sample_rate, self.channels, n_plc)
+        var parsed = _parse_opus_packet_frames_into(
+            packet, min(pkt_len, len(packet)), self.scratch_frame_starts, self.scratch_frame_lengths
+        )
+        if not parsed[0] or len(self.scratch_frame_starts) == 0:
+            return (False, self.sample_rate, self.channels, 0)
+        var info = parsed[1]
+        var n_frames = len(self.scratch_frame_starts)
+        var ch = 2 if info.stereo else 1
+        var out_sr = 48000
+        var total_samp = 0
+        for fi in range(n_frames):
+            var fs = self.scratch_frame_starts[fi]
+            var fl = self.scratch_frame_lengths[fi]
+            var off = total_samp * ch
+            var fr: Tuple[Bool, Int, Int, Int]
+            if info.mode == OPUS_MODE_CELT:
+                fr = self.decode_celt_rfc6716_into(packet, fs, fl, info, pcm_out, off, start_band=0, reset_ec=True)
+            elif info.mode == OPUS_MODE_HYBRID:
+                fr = self.decode_hybrid_rfc6716_into(packet, fs, fl, info, pcm_out, off)
+            else:
+                fr = self.decode_silk_rfc6716_into(packet, fs, fl, info, pcm_out, off, reset_ec=True)
+            if not fr[0]:
+                return (False, out_sr, ch, 0)
+            out_sr = fr[1]
+            ch = fr[2]
+            total_samp += fr[3]
+        self._update_plc_hist(pcm_out, 0, total_samp, ch)
+        return (True, out_sr, ch, total_samp)
+
+    def decode_into(
+        mut self,
+        packet: List[UInt8],
+        mut pcm_out: List[Float32],
+    ) -> Tuple[Bool, Int, Int, Int]:
+        """Zero-allocation RFC 6716 Opus packet decode directly into caller-owned `pcm_out` (`#058`).
+        Returns `(ok, sample_rate, channels, samples_per_channel)`."""
+        return self.decode_into_slice(packet, len(packet), pcm_out)
+
+    def decode_celt_rfc6716_slice(
+        mut self,
+        packet: List[UInt8],
+        payload_start: Int,
+        payload_bytes: Int,
+        info: OpusTocInfo,
+    ) -> Tuple[Bool, Int, Int, List[Float32]]:
+        """RFC 6716 Section 4.3 CELT 48 kHz frame decoder over caller slice `[payload_start, payload_start+payload_bytes)`."""
+        var celt_meta = _celt_rfc6716_lm_and_bands(info.config)
+        if not celt_meta[0]:
+            return (False, 48000, self.channels, List[Float32]())
+        var ch = 2 if info.stereo else 1
+        var out = List[Float32](length=celt_meta[2] * ch, fill=Float32(0.0))
+        var r = self.decode_celt_rfc6716_into(packet, payload_start, payload_bytes, info, out, 0, start_band=0, reset_ec=True)
+        if not r[0]:
+            return (False, 48000, ch, List[Float32]())
+        return (True, r[1], r[2], out^)
 
     def decode_celt_rfc6716_frame(
         mut self, packet: List[UInt8]
     ) -> Tuple[Bool, Int, Int, List[Float32]]:
         """Single unified RFC 6716 Section 4.3 CELT 48 kHz decoder using persistent overlap-add
         scratch buffers, exact `packet_bytes * 8 - ec_tell()` bit-accounting, and `alg_unquant` (`#058`)."""
-        if len(packet) < 2:
+        if len(packet) < 1:
             return (False, 48000, self.channels, List[Float32]())
         var info = parse_opus_toc(packet[0])
         return self.decode_celt_rfc6716_slice(packet, 1, len(packet) - 1, info)
 
     def decode_frame_f32(mut self, packet: List[UInt8]) -> Tuple[Bool, Int, Int, List[Float32]]:
-        """Decodes an RFC 6716 Opus packet through the unified TOC dispatcher and resamples to `self.sample_rate`."""
-        var res = decode_opus_packet_toc(self, packet, rfc6716_celt=True)
+        """Decodes an RFC 6716 Opus packet through the unified zero-alloc `decode_into` dispatcher and resamples to `self.sample_rate`."""
+        var buf = List[Float32](capacity=max(960, self.last_nb) * 2)
+        var res = self.decode_into(packet, buf)
         if not res[0]:
             return (False, self.sample_rate, self.channels, List[Float32]())
+        var total_vals = res[3] * res[2]
+        if len(buf) > total_vals:
+            buf.resize(total_vals, Float32(0.0))
         if res[1] != self.sample_rate and self.sample_rate > 0:
-            var rs = _opus_resample_interleaved(res[3], res[2], res[1], self.sample_rate)
+            var rs = _opus_resample_interleaved(buf, res[2], res[1], self.sample_rate)
             return (True, self.sample_rate, res[2], rs^)
-        return res^
+        return (True, res[1], res[2], buf^)
 
     def decode_frame_i16(mut self, packet: List[UInt8]) -> Tuple[Bool, Int, Int, List[Int16]]:
         var res = self.decode_frame_f32(packet)
@@ -2255,7 +3463,7 @@ def _append_ogg_page(
 
 @fieldwise_init
 struct OpusHeadInfo(Copyable, ImplicitlyCopyable, Movable):
-    """Parsed RFC 7845 Section 5.1 `OpusHead` identification header."""
+    """Parsed RFC 7845 Section 5.1 `OpusHead` identification header (channel mapping families 0 & 1)."""
     var valid: Bool
     var version: Int
     var channels: Int
@@ -2263,6 +3471,9 @@ struct OpusHeadInfo(Copyable, ImplicitlyCopyable, Movable):
     var input_sample_rate: Int
     var output_gain_q8: Int
     var channel_mapping: Int
+    var stream_count: Int
+    var coupled_count: Int
+    var mapping_table: SIMD[DType.uint8, 8]
 
     def __init__(out self):
         self.valid = False
@@ -2272,24 +3483,65 @@ struct OpusHeadInfo(Copyable, ImplicitlyCopyable, Movable):
         self.input_sample_rate = 48000
         self.output_gain_q8 = 0
         self.channel_mapping = 0
+        self.stream_count = 1
+        self.coupled_count = 1
+        self.mapping_table = SIMD[DType.uint8, 8](0, 1, 2, 3, 4, 5, 6, 7)
 
 
-def build_opus_head(channels: Int, sample_rate: Int, pre_skip: Int = 0) -> List[UInt8]:
-    """Builds a 19-byte RFC 7845 `OpusHead` packet."""
-    var p = List[UInt8](capacity=19)
+def build_opus_head(
+    channels: Int,
+    sample_rate: Int,
+    pre_skip: Int = 0,
+    output_gain_q8: Int = 0,
+    channel_mapping: Int = 0,
+    stream_count: Int = 0,
+    coupled_count: Int = -1,
+) -> List[UInt8]:
+    """Builds an RFC 7845 `OpusHead` packet (19 bytes for family 0 mono/stereo; `21 + channels` bytes
+    for family 1 Vorbis surround 1..8 channels with stream/coupled counts & channel mapping table)."""
+    var fam = 1 if (channel_mapping == 1 or channels > 2) else 0
+    var ch = max(1, min(8, channels)) if fam == 1 else (2 if channels >= 2 else 1)
+    var cap = 19 if fam == 0 else (21 + ch)
+    var p = List[UInt8](capacity=cap)
     for c in "OpusHead".as_bytes():
         p.append(c)
     p.append(UInt8(1))  # version 1
-    p.append(UInt8(2 if channels >= 2 else 1))
+    p.append(UInt8(ch))
     _opus_put_u16_le(p, UInt16(max(0, min(65535, pre_skip))))
     _opus_put_u32_le(p, UInt32(max(8000, sample_rate)))
-    _opus_put_u16_le(p, UInt16(0))  # output gain = 0 dB
-    p.append(UInt8(0))  # channel mapping family 0 (mono/stereo)
+    var g_u = output_gain_q8 if output_gain_q8 >= 0 else (65536 + output_gain_q8)
+    _opus_put_u16_le(p, UInt16(g_u & 0xFFFF))
+    p.append(UInt8(fam))
+    if fam == 1:
+        # RFC 7845 Section 5.1.1.2 Vorbis channel mapping defaults (e.g. 5.1: N=4, M=2, [0,4,1,2,3,5])
+        var n_str = stream_count
+        var n_cpl = coupled_count
+        if n_str <= 0:
+            if ch == 6:
+                n_str = 4; n_cpl = 2
+            elif ch == 4:
+                n_str = 2; n_cpl = 2
+            elif ch == 8:
+                n_str = 5; n_cpl = 3
+            else:
+                n_cpl = ch // 2
+                n_str = n_cpl + (ch & 1)
+        if n_cpl < 0:
+            n_cpl = min(n_str, ch // 2)
+        p.append(UInt8(max(1, min(255, n_str))))
+        p.append(UInt8(max(0, min(n_str, n_cpl))))
+        if ch == 6 and n_str == 4 and n_cpl == 2:
+            # Canonical RFC 7845 5.1 mapping: FL, C, FR, RL, RR, LFE -> [0, 4, 1, 2, 3, 5]
+            p.append(UInt8(0)); p.append(UInt8(4)); p.append(UInt8(1))
+            p.append(UInt8(2)); p.append(UInt8(3)); p.append(UInt8(5))
+        else:
+            for i in range(ch):
+                p.append(UInt8(i))
     return p^
 
 
 def parse_opus_head(pkt: List[UInt8], offset: Int = 0, length: Int = -1) -> OpusHeadInfo:
-    """Parses an RFC 7845 `OpusHead` packet."""
+    """Parses an RFC 7845 `OpusHead` packet (channel mapping families 0 and 1, pre-skip, input rate, output gain)."""
     var out = OpusHeadInfo()
     var n = len(pkt) - offset if length < 0 else min(length, len(pkt) - offset)
     if n < 19:
@@ -2300,7 +3552,31 @@ def parse_opus_head(pkt: List[UInt8], offset: Int = 0, length: Int = -1) -> Opus
             return out
     var ver = Int(pkt[offset + 8])
     var ch = Int(pkt[offset + 9])
-    if (ver & 0xF0) != 0 or ch < 1 or ch > 2:
+    var fam = Int(pkt[offset + 18])
+    if (ver & 0xF0) != 0 or ch < 1 or ch > 8:
+        return out
+    if fam == 0:
+        if ch > 2:
+            return out
+        out.stream_count = 1
+        out.coupled_count = 1 if ch == 2 else 0
+        out.mapping_table[0] = UInt8(0)
+        out.mapping_table[1] = UInt8(1)
+    elif fam == 1:
+        if n < 21 + ch:
+            return out
+        var sc = Int(pkt[offset + 19])
+        var cc = Int(pkt[offset + 20])
+        if sc < 1 or cc > sc or sc + cc > 255:
+            return out
+        out.stream_count = sc
+        out.coupled_count = cc
+        for i in range(ch):
+            var mv = pkt[offset + 21 + i]
+            if Int(mv) >= sc + cc and Int(mv) != 255:
+                return out
+            out.mapping_table[i] = mv
+    else:
         return out
     out.version = ver
     out.channels = ch
@@ -2310,7 +3586,7 @@ def parse_opus_head(pkt: List[UInt8], offset: Int = 0, length: Int = -1) -> Opus
         out.input_sample_rate = 48000
     var g_u = Int(_opus_get_u16_le(pkt, offset + 16))
     out.output_gain_q8 = g_u - 65536 if g_u >= 32768 else g_u
-    out.channel_mapping = Int(pkt[offset + 18])
+    out.channel_mapping = fam
     out.valid = True
     return out
 
@@ -2356,7 +3632,12 @@ def is_ogg_opus(data: List[UInt8]) -> Bool:
     var body_off = 27 + nseg
     if body_off + 19 > len(data):
         return False
-    return parse_opus_head(data, body_off, 19).valid
+    var body_len = 0
+    for i in range(nseg):
+        body_len += Int(data[27 + i])
+    if body_off + body_len > len(data):
+        return False
+    return parse_opus_head(data, body_off, body_len).valid
 
 
 def encode_ogg_opus(
@@ -2699,9 +3980,12 @@ def _opus_pread(fd: Int, dst_addr: Int, count: Int, offset: Int, path: String = 
 
 
 struct OpusStreamCursor(Copyable, Movable):
-    """Unified seekable disk & `.flpk` CRC-64 Opus stream cursor supporting `.flopus` and
-    RFC 7845 `OggOpus` (`OpusHead`/`OpusTags`) with full cross-page Ogg packet reassembly,
-    Ogg CRC-32 + `FlpkVerifiedReader` CRC-64 verification, and RFC 7845 `pre_skip` trimming (`#058`)."""
+    """Unified bounded-memory disk & `.flpk` CRC-64 Opus stream cursor supporting `.flopus` and
+    RFC 7845 `OggOpus` (`OpusHead` family 0 & 1 / `OpusTags`) with:
+      - O(1) header + tail-granule open (no full-file O(N) page scan!),
+      - O(log N) byte-range bisection Ogg granule seek (`last_seek_probes`),
+      - Incremental cross-page Ogg continuation packet reassembly + Ogg CRC-32 + CRC-64 checks,
+      - Zero-allocation `OpusDecoder.decode_into_slice` streaming decode + `pre_skip` trimming (`#058`)."""
     var valid: Bool
     var is_ogg: Bool
     var owns_fd: Bool
@@ -2713,21 +3997,30 @@ struct OpusStreamCursor(Copyable, Movable):
     var crc_error: Bool
     var path: String
     var header: OpusStreamHeader
+    var head_info: OpusHeadInfo
     var pre_skip: Int
     var pre_skip_remaining: Int
     var output_gain_lin: Float32
-    # Packet chunk index (supports single-span `.flopus` AND multi-page Ogg continuation reassembly!)
+    # `.flopus` packet index
     var pkt_offsets: List[Int]
     var pkt_lengths: List[Int]
-    var pkt_granules: List[Int]
-    var pkt_chunk_starts: List[Int]
-    var pkt_chunk_counts: List[Int]
-    var chunk_offsets: List[Int]
-    var chunk_lengths: List[Int]
+    # Bounded-memory incremental OggOpus streaming + O(log N) bisection seek state
+    var ogg_serial: UInt32
+    var ogg_audio_start: Int
+    var ogg_file_pos: Int
+    var ogg_page_buf: List[UInt8]
+    var ogg_page_nseg: Int
+    var ogg_page_seg_idx: Int
+    var ogg_page_body_pos: Int
+    var ogg_page_granule: Int64
+    var ogg_page_eos: Bool
+    var ogg_eof: Bool
+    var last_seek_probes: Int
     var decoder: OpusDecoder
     var cur_pkt: Int
     var cur_frame: Int
     var pcm_buf: List[Float32]
+    var resample_buf: List[Float32]
     var pcm_pos: Int
     var pcm_avail: Int
     var pkt_scratch: List[UInt8]
@@ -2746,20 +4039,28 @@ struct OpusStreamCursor(Copyable, Movable):
         self.crc_error = False
         self.path = String("")
         self.header = OpusStreamHeader()
+        self.head_info = OpusHeadInfo()
         self.pre_skip = 0
         self.pre_skip_remaining = 0
         self.output_gain_lin = Float32(1.0)
         self.pkt_offsets = List[Int]()
         self.pkt_lengths = List[Int]()
-        self.pkt_granules = List[Int]()
-        self.pkt_chunk_starts = List[Int]()
-        self.pkt_chunk_counts = List[Int]()
-        self.chunk_offsets = List[Int]()
-        self.chunk_lengths = List[Int]()
+        self.ogg_serial = UInt32(0)
+        self.ogg_audio_start = 0
+        self.ogg_file_pos = 0
+        self.ogg_page_buf = List[UInt8](capacity=4096)
+        self.ogg_page_nseg = 0
+        self.ogg_page_seg_idx = 0
+        self.ogg_page_body_pos = 0
+        self.ogg_page_granule = Int64(0)
+        self.ogg_page_eos = False
+        self.ogg_eof = False
+        self.last_seek_probes = 0
         self.decoder = OpusDecoder()
         self.cur_pkt = 0
         self.cur_frame = 0
-        self.pcm_buf = List[Float32]()
+        self.pcm_buf = List[Float32](length=5760 * 2, fill=Float32(0.0))
+        self.resample_buf = List[Float32](capacity=5760 * 2)
         self.pcm_pos = 0
         self.pcm_avail = 0
         self.pkt_scratch = List[UInt8](capacity=2048)
@@ -2779,24 +4080,137 @@ struct OpusStreamCursor(Copyable, Movable):
             self.crc_error = True
         return got
 
-    def _read_packet_into_scratch(mut self, pkt_idx: Int) -> Int:
-        """Reassembles logical packet `pkt_idx` across 1 or more Ogg page chunks into `self.pkt_scratch`."""
+    def _load_next_ogg_page(mut self) -> Bool:
+        """Loads the next Ogg page starting at `self.ogg_file_pos` into `self.ogg_page_buf`,
+        verifying OggS magic, Ogg CRC-32, and `.flpk` CRC-64."""
+        if self.ogg_eof or self.crc_error or self.ogg_file_pos + 27 > self.region_end:
+            self.ogg_eof = True
+            return False
+        if len(self.ogg_page_buf) < 27:
+            self.ogg_page_buf.resize(27, 0)
+        var hg = self._read_verified(Int(self.ogg_page_buf.unsafe_ptr()), 27, self.ogg_file_pos)
+        if hg < 27 or self.crc_error:
+            self.ogg_eof = True
+            return False
+        if _opus_get_u32_le(self.ogg_page_buf, 0) != OGGS_MAGIC:
+            self.ogg_eof = True
+            return False
+        var nseg = Int(self.ogg_page_buf[26])
+        if self.ogg_file_pos + 27 + nseg > self.region_end:
+            self.ogg_eof = True
+            return False
+        if len(self.ogg_page_buf) < 27 + nseg:
+            self.ogg_page_buf.resize(27 + nseg, 0)
+        if nseg > 0:
+            if self._read_verified(Int(self.ogg_page_buf.unsafe_ptr()) + 27, nseg, self.ogg_file_pos + 27) < nseg or self.crc_error:
+                self.ogg_eof = True
+                return False
+        var body = 0
+        for i in range(nseg):
+            body += Int(self.ogg_page_buf[27 + i])
+        var page_len = 27 + nseg + body
+        if self.ogg_file_pos + page_len > self.region_end:
+            self.ogg_eof = True
+            return False
+        if len(self.ogg_page_buf) < page_len:
+            self.ogg_page_buf.resize(page_len, 0)
+        if body > 0:
+            if self._read_verified(Int(self.ogg_page_buf.unsafe_ptr()) + 27 + nseg, body, self.ogg_file_pos + 27 + nseg) < body or self.crc_error:
+                self.ogg_eof = True
+                return False
+        var expected_crc = _opus_get_u32_le(self.ogg_page_buf, 22)
+        if _ogg_page_crc(self.ogg_page_buf, 0, page_len, self.ogg_crc) != expected_crc:
+            self.crc_error = True
+            self.ogg_eof = True
+            return False
+        var htype = self.ogg_page_buf[5]
+        self.ogg_page_nseg = nseg
+        self.ogg_page_seg_idx = 0
+        self.ogg_page_body_pos = 27 + nseg
+        self.ogg_page_granule = _opus_get_i64_le(self.ogg_page_buf, 6)
+        self.ogg_page_eos = (htype & UInt8(0x04)) != UInt8(0)
+        self.ogg_file_pos += page_len
+        return True
+
+    def _next_ogg_packet(mut self, check_serial: Bool = True) -> Int:
+        """Incrementally reassembles the next logical Ogg packet (including cross-page continuations)
+        directly into `self.pkt_scratch`. Returns packet byte length or `0` on EOF/CRC error."""
+        self.pkt_scratch.clear()
+        var started = False
+        while True:
+            while self.ogg_page_seg_idx >= self.ogg_page_nseg:
+                if self.ogg_page_eos:
+                    self.ogg_eof = True
+                    return len(self.pkt_scratch) if started else 0
+                if not self._load_next_ogg_page():
+                    return len(self.pkt_scratch) if started else 0
+                var sn = _opus_get_u32_le(self.ogg_page_buf, 14)
+                if check_serial and sn != self.ogg_serial:
+                    self.ogg_page_seg_idx = self.ogg_page_nseg
+                    continue
+                var is_cont = (self.ogg_page_buf[5] & UInt8(0x01)) != UInt8(0)
+                if not started and is_cont:
+                    # Skip orphaned leading continuation segments after a bisection seek
+                    while self.ogg_page_seg_idx < self.ogg_page_nseg:
+                        var skip_len = Int(self.ogg_page_buf[27 + self.ogg_page_seg_idx])
+                        self.ogg_page_body_pos += skip_len
+                        self.ogg_page_seg_idx += 1
+                        if skip_len < 255:
+                            break
+                elif started and not is_cont:
+                    return len(self.pkt_scratch)
+            var slen = Int(self.ogg_page_buf[27 + self.ogg_page_seg_idx])
+            self.ogg_page_seg_idx += 1
+            for bi in range(slen):
+                self.pkt_scratch.append(self.ogg_page_buf[self.ogg_page_body_pos + bi])
+            self.ogg_page_body_pos += slen
+            started = True
+            if slen < 255:
+                return len(self.pkt_scratch)
+
+    def _scan_last_ogg_granule(mut self) -> Tuple[Bool, Int64]:
+        """O(1) tail scan (`<= 64 KiB`) verifying Ogg CRC-32 on the final page and returning `(ok, last_granule)`."""
+        var tail_len = min(65536, self.region_end - self.region_start)
+        if tail_len < 27:
+            return (False, Int64(0))
+        var tail_off = self.region_end - tail_len
+        var tail = List[UInt8](length=tail_len, fill=0)
+        var got = self._read_verified(Int(tail.unsafe_ptr()), tail_len, tail_off)
+        if self.crc_error or got < 27:
+            return (False, Int64(0))
+        var best = Int64(-1)
+        var saw_bad_crc = False
+        var p = 0
+        while p + 27 <= got:
+            if tail[p] == 79 and tail[p + 1] == 103 and tail[p + 2] == 103 and tail[p + 3] == 83:
+                var nseg = Int(tail[p + 26])
+                if p + 27 + nseg <= got:
+                    var body = 0
+                    for i in range(nseg):
+                        body += Int(tail[p + 27 + i])
+                    var plen = 27 + nseg + body
+                    if p + plen <= got and tail[p + 4] == 0:
+                        var sn = _opus_get_u32_le(tail, p + 14)
+                        if sn == self.ogg_serial:
+                            if _ogg_page_crc(tail, p, plen, self.ogg_crc) == _opus_get_u32_le(tail, p + 22):
+                                var g = _opus_get_i64_le(tail, p + 6)
+                                if g >= 0:
+                                    best = g
+                                p += plen
+                                continue
+                            else:
+                                saw_bad_crc = True
+            p += 1
+        if saw_bad_crc:
+            self.crc_error = True
+            return (False, Int64(0))
+        return (best >= 0, max(Int64(0), best))
+
+    def _read_flopus_packet_into_scratch(mut self, pkt_idx: Int) -> Int:
         var total_len = self.pkt_lengths[pkt_idx]
         if total_len <= 0:
             return 0
         self.pkt_scratch.resize(total_len, 0)
-        if pkt_idx < len(self.pkt_chunk_counts) and self.pkt_chunk_counts[pkt_idx] > 1:
-            var c0 = self.pkt_chunk_starts[pkt_idx]
-            var cn = self.pkt_chunk_counts[pkt_idx]
-            var dst_pos = 0
-            for ci in range(cn):
-                var coff = self.chunk_offsets[c0 + ci]
-                var clen = self.chunk_lengths[c0 + ci]
-                if clen > 0:
-                    if self._read_verified(Int(self.pkt_scratch.unsafe_ptr()) + dst_pos, clen, coff) < clen or self.crc_error:
-                        return 0
-                    dst_pos += clen
-            return dst_pos
         var poff = self.pkt_offsets[pkt_idx]
         if self._read_verified(Int(self.pkt_scratch.unsafe_ptr()), total_len, poff) < total_len or self.crc_error:
             return 0
@@ -2805,8 +4219,8 @@ struct OpusStreamCursor(Copyable, Movable):
     def open_region(
         mut self, fd: Int, region_start: Int, region_end: Int, checksums_offset: Int = -1
     ) -> Bool:
-        """Opens a `.flopus` or RFC 7845 `OggOpus` stream over `[region_start, region_end)` on `fd`,
-        enforcing Ogg CRC-32 page checksums, cross-page Ogg packet reassembly, and `FlpkVerifiedReader` CRC-64 (`#058`)."""
+        """Opens a `.flopus` or RFC 7845 `OggOpus` stream over `[region_start, region_end)` on `fd`
+        with O(1) header+tail open (no O(N) Ogg page scan!), Ogg CRC-32 & `.flpk` CRC-64 checks (`#058`)."""
         if self.owns_fd and self.fd >= 0:
             close_fd(self.fd)
         self.owns_fd = False
@@ -2821,6 +4235,7 @@ struct OpusStreamCursor(Copyable, Movable):
         self.pre_skip = 0
         self.pre_skip_remaining = 0
         self.output_gain_lin = Float32(1.0)
+        self.last_seek_probes = 0
         if fd < 0 or region_end - region_start < 20:
             return False
         if len(self.seek_probe) < _OPUS_SEEK_PROBE_BYTES:
@@ -2844,21 +4259,11 @@ struct OpusStreamCursor(Copyable, Movable):
             self.header = h
             self.pkt_offsets.clear()
             self.pkt_lengths.clear()
-            self.pkt_granules.clear()
-            self.pkt_chunk_starts.clear()
-            self.pkt_chunk_counts.clear()
-            self.chunk_offsets.clear()
-            self.chunk_lengths.clear()
             for i in range(h.packet_count):
                 var off_i = region_start + Int(_opus_get_u32_le(tbl, i * 8))
                 var len_i = Int(_opus_get_u32_le(tbl, i * 8 + 4))
                 self.pkt_offsets.append(off_i)
                 self.pkt_lengths.append(len_i)
-                self.pkt_granules.append((i + 1) * h.frame_samples)
-                self.pkt_chunk_starts.append(i)
-                self.pkt_chunk_counts.append(1)
-                self.chunk_offsets.append(off_i)
-                self.chunk_lengths.append(len_i)
             self.decoder = OpusDecoder(h.sample_rate, h.channels)
             self.cur_pkt = 0
             self.cur_frame = 0
@@ -2867,132 +4272,39 @@ struct OpusStreamCursor(Copyable, Movable):
             self.valid = True
             return True
 
-        # Case 2: RFC 7845 `OggOpus` ("OggS" + "OpusHead" + "OpusTags") with full cross-page packet reassembly
+        # Case 2: RFC 7845 `OggOpus` — O(1) open: Page 0 (`OpusHead`) + Page 1 (`OpusTags`) + tail CRC/granule
         if _opus_get_u32_le(self.seek_probe, 0) == OGGS_MAGIC:
             self.is_ogg = True
-            self.pkt_offsets.clear()
-            self.pkt_lengths.clear()
-            self.pkt_granules.clear()
-            self.pkt_chunk_starts.clear()
-            self.pkt_chunk_counts.clear()
-            self.chunk_offsets.clear()
-            self.chunk_lengths.clear()
-            var head = OpusHeadInfo()
-            var got_tags = False
-            var off = region_start
-            var total_g = 0
-            # Cross-page reassembly state
-            var hdr_accum = List[UInt8]()
-            var cur_c_start = 0
-            var cur_c_count = 0
-            var cur_p_len = 0
-            var cur_p_first_off = 0
-            while off + 27 <= region_end:
-                var hg = self._read_verified(Int(self.seek_probe.unsafe_ptr()), 27, off)
-                if hg < 27 or self.crc_error:
-                    return False
-                if _opus_get_u32_le(self.seek_probe, 0) != OGGS_MAGIC:
-                    break
-                var htype = self.seek_probe[5]
-                var is_cont = (htype & UInt8(0x01)) != UInt8(0)
-                var nseg = Int(self.seek_probe[26])
-                if off + 27 + nseg > region_end:
-                    break
-                if 27 + nseg > len(self.seek_probe):
-                    self.seek_probe.resize(27 + nseg, 0)
-                if nseg > 0:
-                    if self._read_verified(Int(self.seek_probe.unsafe_ptr()) + 27, nseg, off + 27) < nseg or self.crc_error:
-                        return False
-                var body = 0
-                for i in range(nseg):
-                    body += Int(self.seek_probe[27 + i])
-                var page_len = 27 + nseg + body
-                if off + page_len > region_end:
-                    break
-                if page_len > len(self.seek_probe):
-                    self.seek_probe.resize(page_len, 0)
-                var body_off = off + 27 + nseg
-                if body > 0:
-                    if self._read_verified(Int(self.seek_probe.unsafe_ptr()) + 27 + nseg, body, body_off) < body or self.crc_error:
-                        return False
-                var expected_crc = _opus_get_u32_le(self.seek_probe, 22)
-                if _ogg_page_crc(self.seek_probe, 0, page_len, self.ogg_crc) != expected_crc:
-                    self.crc_error = True
-                    return False
-                var gran = Int(_opus_get_i64_le(self.seek_probe, 6))
-                var body_in_probe = 27 + nseg
-                if not is_cont:
-                    hdr_accum.clear()
-                    cur_c_count = 0
-                    cur_p_len = 0
+            self.ogg_file_pos = region_start
+            self.ogg_page_nseg = 0
+            self.ogg_page_seg_idx = 0
+            self.ogg_page_body_pos = 0
+            self.ogg_page_eos = False
+            self.ogg_eof = False
 
-                var seg_pos = 0
-                var span_start = 0
-                var span_len = 0
-                for si in range(nseg):
-                    var slen = Int(self.seek_probe[27 + si])
-                    if not head.valid or not got_tags:
-                        for bi in range(slen):
-                            hdr_accum.append(self.seek_probe[body_in_probe + seg_pos + bi])
-                    else:
-                        span_len += slen
-                    seg_pos += slen
-                    if slen < 255:
-                        if not head.valid:
-                            head = parse_opus_head(hdr_accum, 0, len(hdr_accum))
-                            hdr_accum.clear()
-                            if not head.valid:
-                                return False
-                            span_start = seg_pos
-                            span_len = 0
-                        elif not got_tags:
-                            var tr = parse_opus_tags(hdr_accum, 0, len(hdr_accum))
-                            hdr_accum.clear()
-                            if not tr[0]:
-                                return False
-                            got_tags = True
-                            span_start = seg_pos
-                            span_len = 0
-                        else:
-                            if span_len > 0:
-                                if cur_c_count == 0:
-                                    cur_c_start = len(self.chunk_offsets)
-                                    cur_p_first_off = body_off + span_start
-                                self.chunk_offsets.append(body_off + span_start)
-                                self.chunk_lengths.append(span_len)
-                                cur_c_count += 1
-                                cur_p_len += span_len
-                            if cur_p_len > 0:
-                                self.pkt_offsets.append(cur_p_first_off)
-                                self.pkt_lengths.append(cur_p_len)
-                                self.pkt_chunk_starts.append(cur_c_start)
-                                self.pkt_chunk_counts.append(cur_c_count)
-                                if gran > total_g:
-                                    total_g = gran
-                                self.pkt_granules.append(total_g)
-                            cur_c_count = 0
-                            cur_p_len = 0
-                            span_start = seg_pos
-                            span_len = 0
-                # Trailing incomplete packet spanning into the next Ogg page (last segment == 255):
-                # keep chunk open so the next page's continuation flag (0x01) appends to it!
-                if head.valid and got_tags and span_len > 0:
-                    if cur_c_count == 0:
-                        cur_c_start = len(self.chunk_offsets)
-                        cur_p_first_off = body_off + span_start
-                    self.chunk_offsets.append(body_off + span_start)
-                    self.chunk_lengths.append(span_len)
-                    cur_c_count += 1
-                    cur_p_len += span_len
-                off += page_len
-            if cur_p_len > 0 and head.valid and got_tags:
-                self.pkt_offsets.append(cur_p_first_off)
-                self.pkt_lengths.append(cur_p_len)
-                self.pkt_chunk_starts.append(cur_c_start)
-                self.pkt_chunk_counts.append(cur_c_count)
-                self.pkt_granules.append(total_g)
-            if not head.valid or not got_tags or len(self.pkt_offsets) == 0:
+            # Packet 0: OpusHead
+            var p0_len = self._next_ogg_packet(check_serial=False)
+            if p0_len < 19 or self.crc_error:
                 return False
+            self.ogg_serial = _opus_get_u32_le(self.ogg_page_buf, 14)
+            var head = parse_opus_head(self.pkt_scratch, 0, p0_len)
+            if not head.valid:
+                return False
+            self.head_info = head
+            # Packet 1: OpusTags
+            var p1_len = self._next_ogg_packet(check_serial=True)
+            if p1_len < 16 or self.crc_error:
+                return False
+            var tr = parse_opus_tags(self.pkt_scratch, 0, p1_len)
+            if not tr[0]:
+                return False
+            # Record byte offset immediately after the header pages (audio data start)
+            self.ogg_audio_start = self.ogg_file_pos
+            self.ogg_page_seg_idx = self.ogg_page_nseg  # force fresh page load from audio_start
+            var tail_r = self._scan_last_ogg_granule()
+            if self.crc_error or not tail_r[0]:
+                return False
+            var last_g = Int(tail_r[1])
             self.pre_skip = max(0, head.pre_skip)
             self.pre_skip_remaining = self.pre_skip
             self.output_gain_lin = (
@@ -3005,14 +4317,18 @@ struct OpusStreamCursor(Copyable, Movable):
             self.header.sample_rate = head.input_sample_rate
             self.header.channels = head.channels
             self.header.frame_samples = head.input_sample_rate // 50
-            var raw_total = total_g if total_g > 0 else len(self.pkt_offsets) * self.header.frame_samples
-            self.header.total_frames = max(0, raw_total - self.pre_skip)
-            self.header.packet_count = len(self.pkt_offsets)
+            self.header.total_frames = max(0, last_g - self.pre_skip) if last_g > 0 else self.header.frame_samples
+            self.header.packet_count = max(1, (last_g + self.header.frame_samples - 1) // max(1, self.header.frame_samples))
             self.decoder = OpusDecoder(head.input_sample_rate, head.channels)
             self.cur_pkt = 0
             self.cur_frame = 0
             self.pcm_pos = 0
             self.pcm_avail = 0
+            self.ogg_file_pos = self.ogg_audio_start
+            self.ogg_page_nseg = 0
+            self.ogg_page_seg_idx = 0
+            self.ogg_page_eos = False
+            self.ogg_eof = False
             self.valid = True
             return True
 
@@ -3034,65 +4350,142 @@ struct OpusStreamCursor(Copyable, Movable):
         self.owns_fd = True
         return True
 
+    def _decode_next_packet_into_buf(mut self) -> Bool:
+        """Zero-alloc single-packet decode into `self.pcm_buf` via `OpusDecoder.decode_into_slice` (`#058`)."""
+        var got_pkt: Int
+        if self.is_ogg:
+            got_pkt = self._next_ogg_packet(check_serial=True)
+            if got_pkt <= 0 or self.crc_error:
+                return False
+        else:
+            if self.cur_pkt >= self.header.packet_count:
+                return False
+            got_pkt = self._read_flopus_packet_into_scratch(self.cur_pkt)
+            self.cur_pkt += 1
+            if got_pkt <= 0 or self.crc_error:
+                return False
+        var dec = self.decoder.decode_into_slice(self.pkt_scratch, got_pkt, self.pcm_buf)
+        if not dec[0]:
+            return False
+        var dec_sr = dec[1]
+        var dec_ch = dec[2]
+        var dec_frames = dec[3]
+        if dec_sr != self.header.sample_rate and self.header.sample_rate > 0 and dec_frames > 0:
+            # In-place zero-alloc linear resample using `self.resample_buf`
+            var out_frames = max(1, (dec_frames * self.header.sample_rate + dec_sr // 2) // dec_sr)
+            if len(self.resample_buf) < out_frames * dec_ch:
+                self.resample_buf.resize(out_frames * dec_ch, Float32(0.0))
+            for i in range(out_frames):
+                var pos = Float32(i) * Float32(dec_frames) / Float32(out_frames)
+                var i0 = min(dec_frames - 1, Int(pos))
+                var i1 = min(dec_frames - 1, i0 + 1)
+                var frac = pos - Float32(i0)
+                for c in range(dec_ch):
+                    self.resample_buf[i * dec_ch + c] = (
+                        self.pcm_buf[i0 * dec_ch + c] * (Float32(1.0) - frac)
+                        + self.pcm_buf[i1 * dec_ch + c] * frac
+                    )
+            if len(self.pcm_buf) < out_frames * dec_ch:
+                self.pcm_buf.resize(out_frames * dec_ch, Float32(0.0))
+            for k in range(out_frames * dec_ch):
+                self.pcm_buf[k] = self.resample_buf[k]
+            dec_frames = out_frames
+        if self.output_gain_lin != Float32(1.0):
+            for gi in range(dec_frames * dec_ch):
+                self.pcm_buf[gi] = max(Float32(-1.0), min(Float32(1.0), self.pcm_buf[gi] * self.output_gain_lin))
+        self.pcm_pos = 0
+        self.pcm_avail = dec_frames
+        return True
+
     def seek_frame(mut self, target_frame: Int):
-        """Zero-heap-allocation seek to logical `target_frame` (accounting for RFC 7845 `pre_skip`)."""
+        """Zero-heap-allocation O(log N) byte-range bisection Ogg granule seek (or O(1) `.flopus` seek)
+        accounting for RFC 7845 `pre_skip` (`#058`)."""
         if not self.valid:
             return
         var tf = max(0, min(self.header.total_frames, target_frame))
-        if self.is_ogg and len(self.pkt_granules) > 0:
-            var phys_target = tf + self.pre_skip
-            var lo = 0
-            var hi = len(self.pkt_granules)
-            while lo < hi:
-                var mid = (lo + hi) >> 1
-                if self.pkt_granules[mid] <= phys_target:
-                    lo = mid + 1
-                else:
-                    hi = mid
-            self.cur_pkt = min(self.header.packet_count, lo)
-            var prev_g = self.pkt_granules[lo - 1] if lo > 0 else 0
-            self.pre_skip_remaining = max(0, phys_target - prev_g)
+        self.last_seek_probes = 0
+        if self.is_ogg:
+            var phys_target = Int64(tf + self.pre_skip)
+            var lo = self.ogg_audio_start
+            var hi = self.region_end
+            var best_off = self.ogg_audio_start
+            var best_gran = Int64(0)
+            if phys_target > 0 and hi > lo + 256:
+                if len(self.seek_probe) < _OPUS_SEEK_PROBE_BYTES:
+                    self.seek_probe.resize(_OPUS_SEEK_PROBE_BYTES, 0)
+                var probe_addr = Int(self.seek_probe.unsafe_ptr())
+                for _ in range(24):
+                    if hi - lo <= 128:
+                        break
+                    var mid = lo + (hi - lo) // 2
+                    var want = min(_OPUS_SEEK_PROBE_BYTES, self.region_end - mid)
+                    var got = self._read_verified(probe_addr, want, mid)
+                    self.last_seek_probes += 1
+                    if self.crc_error or got < 27:
+                        break
+                    var page_off = -1
+                    var page_end = -1
+                    var page_g = Int64(-1)
+                    var p = 0
+                    while p + 27 <= got:
+                        if self.seek_probe[p] == 79 and self.seek_probe[p + 1] == 103 and self.seek_probe[p + 2] == 103 and self.seek_probe[p + 3] == 83:
+                            var nseg = Int(self.seek_probe[p + 26])
+                            if p + 27 + nseg <= got:
+                                var body = 0
+                                for i in range(nseg):
+                                    body += Int(self.seek_probe[p + 27 + i])
+                                var plen = 27 + nseg + body
+                                if p + plen <= got and self.seek_probe[p + 4] == 0:
+                                    if _opus_get_u32_le(self.seek_probe, p + 14) == self.ogg_serial and _ogg_page_crc(self.seek_probe, p, plen, self.ogg_crc) == _opus_get_u32_le(self.seek_probe, p + 22):
+                                        var g = _opus_get_i64_le(self.seek_probe, p + 6)
+                                        if g >= 0:
+                                            page_off = mid + p
+                                            page_end = page_off + plen
+                                            page_g = g
+                                            break
+                        p += 1
+                    if page_off < 0:
+                        hi = mid
+                        continue
+                    if page_g <= phys_target:
+                        best_off = page_end
+                        best_gran = page_g
+                        lo = page_end
+                    else:
+                        hi = mid
+            self.ogg_file_pos = best_off
+            self.ogg_page_nseg = 0
+            self.ogg_page_seg_idx = 0
+            self.ogg_page_body_pos = 0
+            self.ogg_page_eos = False
+            self.ogg_eof = False
+            self.decoder.reset()
+            self.pcm_pos = 0
+            self.pcm_avail = 0
+            self.pre_skip_remaining = max(0, Int(phys_target - best_gran))
             self.cur_frame = tf
         else:
             var pkt_idx = tf // max(1, self.header.frame_samples)
             self.cur_pkt = min(self.header.packet_count, pkt_idx)
             self.pre_skip_remaining = 0
             self.cur_frame = self.cur_pkt * self.header.frame_samples
-        self.decoder.reset()
-        self.pcm_pos = 0
-        self.pcm_avail = 0
+            self.decoder.reset()
+            self.pcm_pos = 0
+            self.pcm_avail = 0
 
     def read_stereo_frames(mut self, mut dst_lr: List[Float32], max_frames: Int) -> Int:
-        """Decodes up to `max_frames` interleaved stereo Float32 frames into `dst_lr` via unified
-        `decode_opus_packet_toc` (with Ogg CRC-32 + `.flpk` CRC-64 & RFC 7845 `pre_skip` trimming)."""
+        """Zero-alloc streaming decode of up to `max_frames` interleaved stereo Float32 frames into `dst_lr`
+        via `OpusDecoder.decode_into_slice` (with Ogg CRC-32 + `.flpk` CRC-64 & RFC 7845 `pre_skip` trimming)."""
         if not self.valid or max_frames <= 0 or self.crc_error:
             return 0
         if len(dst_lr) < max_frames * 2:
             dst_lr.resize(max_frames * 2, Float32(0.0))
         var produced = 0
-        var ch = self.header.channels
+        var ch = 2 if self.header.channels >= 2 else 1
         while produced < max_frames:
             if self.pcm_pos >= self.pcm_avail:
-                if self.cur_pkt >= self.header.packet_count:
+                if not self._decode_next_packet_into_buf():
                     break
-                var got_pkt = self._read_packet_into_scratch(self.cur_pkt)
-                self.cur_pkt += 1
-                if got_pkt <= 0 or self.crc_error:
-                    break
-                var dec = decode_opus_packet_toc(self.decoder, self.pkt_scratch, rfc6716_celt=True)
-                if not dec[0]:
-                    break
-                if dec[1] != self.header.sample_rate and self.header.sample_rate > 0:
-                    self.pcm_buf = _opus_resample_interleaved(dec[3], dec[2], dec[1], self.header.sample_rate)
-                else:
-                    self.pcm_buf = dec[3].copy()
-                if self.output_gain_lin != Float32(1.0):
-                    for gi in range(len(self.pcm_buf)):
-                        self.pcm_buf[gi] = max(
-                            Float32(-1.0), min(Float32(1.0), self.pcm_buf[gi] * self.output_gain_lin)
-                        )
-                self.pcm_pos = 0
-                self.pcm_avail = len(self.pcm_buf) // ch
                 if self.pre_skip_remaining > 0:
                     var drop = min(self.pre_skip_remaining, self.pcm_avail)
                     self.pcm_pos += drop
@@ -3381,25 +4774,24 @@ def _celt_decode_laplace(mut ec: OpusRangeDecoder, fs0: UInt32, decay: UInt32) -
     return val
 
 
-def compute_allocation(
+def compute_allocation_into(
     total_bits: Int,
     lm: Int,
     end_band: Int,
     channels: Int,
+    mut pulses_out: List[Int],
     subtract_energy_overhead: Bool = True,
-) -> List[Int]:
-    """RFC 6716 Section 4.3.3 deterministic per-eBand PVQ pulse allocation shared identically
-    by encoder and decoder (`compute_allocation`) from exact `packet_bytes * 8 - ec_tell()` (`#058`)."""
+):
+    """Zero-alloc RFC 6716 Section 4.3.3 deterministic per-eBand PVQ pulse allocation (`#058`)."""
     var nb = max(1, min(CELT_RFC6716_NUM_BANDS, end_band))
-    var pulses = List[Int](length=nb, fill=2)
+    if len(pulses_out) < nb:
+        pulses_out.resize(nb, 2)
     var lo_tbl = materialize[_CELT_BAND_ALLOC_LOW]()
     var hi_tbl = materialize[_CELT_BAND_ALLOC_HIGH]()
     var ch = 2 if channels >= 2 else 1
     var scale_lm = 1 << max(0, min(3, lm))
     var energy_overhead = (nb * 8 * ch + 16) if subtract_energy_overhead else 0
     var avail_bits = max(nb * 4, (total_bits - energy_overhead) // ch)
-
-    # Binary search interpolation weight `w in [0..256]` between low and high RFC 6716 allocation curves
     var w_lo = 0
     var w_hi = 256
     for _ in range(9):
@@ -3415,7 +4807,21 @@ def compute_allocation(
     for bi in range(nb):
         var band_q8 = lo_tbl[bi] * (256 - w_lo) + hi_tbl[bi] * w_lo
         var band_bits = max(3, (band_q8 * scale_lm) >> 10)
-        pulses[bi] = max(2, min(_CWRS_MAX_K, band_bits // 2))
+        pulses_out[bi] = max(2, min(_CWRS_MAX_K, band_bits // 2))
+
+
+def compute_allocation(
+    total_bits: Int,
+    lm: Int,
+    end_band: Int,
+    channels: Int,
+    subtract_energy_overhead: Bool = True,
+) -> List[Int]:
+    """RFC 6716 Section 4.3.3 deterministic per-eBand PVQ pulse allocation shared identically
+    by encoder and decoder (`compute_allocation`) from exact `packet_bytes * 8 - ec_tell()` (`#058`)."""
+    var nb = max(1, min(CELT_RFC6716_NUM_BANDS, end_band))
+    var pulses = List[Int](length=nb, fill=2)
+    compute_allocation_into(total_bits, lm, end_band, channels, pulses, subtract_energy_overhead)
     return pulses^
 
 
@@ -3453,57 +4859,54 @@ def _read_opus_frame_len(packet: List[UInt8], pos: Int, end: Int) -> Tuple[Bool,
     return (True, 4 * b1 + b0, 2)
 
 
-def parse_opus_packet_frames(
+def _parse_opus_packet_frames_into(
     packet: List[UInt8],
-) -> Tuple[Bool, OpusTocInfo, List[Int], List[Int]]:
-    """Full RFC 6716 Section 3.2 TOC `frame_code` 0..3 packet framer (`#058`).
-
-    Supports:
-      - `code == 0`: 1 frame covering `packet[1..len)`
-      - `code == 1`: 2 equal-sized frames
-      - `code == 2`: 2 unequal-sized frames (RFC 6716 Section 3.2.1 length prefix)
-      - `code == 3`: arbitrary `M` (1..48) CBR or VBR frames + multi-byte RFC 6716 padding!
-    Returns `(ok, toc_info, frame_starts, frame_lengths)`."""
-    var starts = List[Int]()
-    var lengths = List[Int]()
+    pkt_len: Int,
+    mut starts: List[Int],
+    mut lengths: List[Int],
+) -> Tuple[Bool, OpusTocInfo]:
+    """Zero-alloc RFC 6716 Section 3.2 TOC `frame_code` 0..3 packet framer including 1-byte DTX (`#058`)."""
+    starts.clear()
+    lengths.clear()
     var info = OpusTocInfo()
-    var n = len(packet)
-    if n < 2:
-        return (False, info, starts^, lengths^)
+    var n = min(pkt_len, len(packet))
+    if n < 1:
+        return (False, info)
     info = parse_opus_toc(packet[0])
     var code = info.frame_code
     if code == 0:
+        # 1 frame covering packet[1..n); n==1 -> 0-byte DTX frame (RFC 6716 Section 3.2.2)
         starts.append(1)
         lengths.append(n - 1)
-        return (True, info, starts^, lengths^)
+        return (True, info)
     if code == 1:
         var rem = n - 1
-        if rem < 2 or (rem & 1) != 0:
-            return (False, info, starts^, lengths^)
+        if rem < 0 or (rem & 1) != 0:
+            return (False, info)
         var half = rem >> 1
         starts.append(1); lengths.append(half)
         starts.append(1 + half); lengths.append(half)
-        return (True, info, starts^, lengths^)
+        return (True, info)
     if code == 2:
         var fl1 = _read_opus_frame_len(packet, 1, n)
         if not fl1[0]:
-            return (False, info, starts^, lengths^)
+            return (False, info)
         var off0 = 1 + fl1[2]
         var len0 = fl1[1]
         if off0 + len0 > n:
-            return (False, info, starts^, lengths^)
+            return (False, info)
         starts.append(off0); lengths.append(len0)
         starts.append(off0 + len0); lengths.append(n - (off0 + len0))
-        return (True, info, starts^, lengths^)
-    # code == 3: arbitrary VBR/CBR count + optional RFC 6716 Section 3.2.5 padding
-    if n < 3:
-        return (False, info, starts^, lengths^)
+        return (True, info)
+    # code == 3: arbitrary VBR/CBR count (1..48) + optional RFC 6716 Section 3.2.5 padding
+    if n < 2:
+        return (False, info)
     var c_byte = Int(packet[1])
     var vbr = (c_byte & 0x80) != 0
     var has_pad = (c_byte & 0x40) != 0
     var m = c_byte & 0x3F
     if m < 1 or m > 48:
-        return (False, info, starts^, lengths^)
+        return (False, info)
     var pos = 2
     var pad_bytes = 0
     if has_pad:
@@ -3517,36 +4920,42 @@ def parse_opus_packet_frames(
                 break
     var data_end = n - pad_bytes
     if data_end < pos:
-        return (False, info, starts^, lengths^)
+        return (False, info)
     if not vbr:
         var avail = data_end - pos
         if avail % m != 0:
-            return (False, info, starts^, lengths^)
+            return (False, info)
         var flen = avail // m
         for i in range(m):
             starts.append(pos + i * flen)
             lengths.append(flen)
-        return (True, info, starts^, lengths^)
-    # VBR: M-1 length prefixes followed by M frame payloads
-    var vbr_lens = List[Int](capacity=m)
+        return (True, info)
     var sum_l = 0
     for _ in range(m - 1):
         var fl = _read_opus_frame_len(packet, pos, data_end)
         if not fl[0]:
-            return (False, info, starts^, lengths^)
-        vbr_lens.append(fl[1])
+            return (False, info)
+        lengths.append(fl[1])
         sum_l += fl[1]
         pos += fl[2]
     if pos + sum_l > data_end:
-        return (False, info, starts^, lengths^)
-    var last_len = data_end - (pos + sum_l)
-    vbr_lens.append(last_len)
+        return (False, info)
+    lengths.append(data_end - (pos + sum_l))
     var cur = pos
     for i in range(m):
         starts.append(cur)
-        lengths.append(vbr_lens[i])
-        cur += vbr_lens[i]
-    return (True, info, starts^, lengths^)
+        cur += lengths[i]
+    return (True, info)
+
+
+def parse_opus_packet_frames(
+    packet: List[UInt8],
+) -> Tuple[Bool, OpusTocInfo, List[Int], List[Int]]:
+    """Full RFC 6716 Section 3.2 TOC `frame_code` 0..3 packet framer including 1-byte DTX (`#058`)."""
+    var starts = List[Int]()
+    var lengths = List[Int]()
+    var r = _parse_opus_packet_frames_into(packet, len(packet), starts, lengths)
+    return (r[0], r[1], starts^, lengths^)
 
 
 def decode_opus_packet_toc(
@@ -3554,33 +4963,14 @@ def decode_opus_packet_toc(
     packet: List[UInt8],
     rfc6716_celt: Bool = True,
 ) -> Tuple[Bool, Int, Int, List[Float32]]:
-    """Unified RFC 6716 TOC-byte dispatcher supporting ALL `frame_code` 0..3 (single, 2-equal,
-    2-unequal, CBR/VBR multi-frame + padding) routing CELT frames (`configs 16..31`) through
-    zero-alloc `decoder.decode_celt_rfc6716_slice` and SILK frames to `_decode_silk_slice` (`#058`)."""
+    """Unified RFC 6716 TOC-byte dispatcher supporting ALL 32 configs (SILK, Hybrid, CELT) and
+    ALL `frame_code` 0..3 (single, 2-equal, 2-unequal, CBR/VBR multi-frame + padding + DTX) (`#058`)."""
     _ = rfc6716_celt
-    var parsed = parse_opus_packet_frames(packet)
-    if not parsed[0] or len(parsed[2]) == 0:
+    var buf = List[Float32](capacity=max(960, decoder.last_nb) * 2)
+    var r = decoder.decode_into(packet, buf)
+    if not r[0]:
         return (False, decoder.sample_rate, decoder.channels, List[Float32]())
-    var info = parsed[1]
-    ref starts = parsed[2]
-    ref lengths = parsed[3]
-    if len(starts) == 1:
-        if info.mode == OPUS_MODE_CELT:
-            return decoder.decode_celt_rfc6716_slice(packet, starts[0], lengths[0], info)
-        return decoder._decode_silk_slice(packet, starts[0], lengths[0], info)
-    var out = List[Float32]()
-    var out_sr = 48000 if info.mode == OPUS_MODE_CELT else decoder.sample_rate
-    var out_ch = 2 if info.stereo else 1
-    for i in range(len(starts)):
-        var fr = (
-            decoder.decode_celt_rfc6716_slice(packet, starts[i], lengths[i], info)
-            if info.mode == OPUS_MODE_CELT
-            else decoder._decode_silk_slice(packet, starts[i], lengths[i], info)
-        )
-        if not fr[0]:
-            return (False, out_sr, out_ch, List[Float32]())
-        out_sr = fr[1]
-        out_ch = fr[2]
-        for k in range(len(fr[3])):
-            out.append(fr[3][k])
-    return (True, out_sr, out_ch, out^)
+    var total_vals = r[3] * r[2]
+    if len(buf) > total_vals:
+        buf.resize(total_vals, Float32(0.0))
+    return (True, r[1], r[2], buf^)

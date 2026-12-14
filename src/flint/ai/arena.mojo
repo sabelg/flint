@@ -10,9 +10,15 @@ from std.collections import List
 from std.math import abs, exp, log, max, min, sqrt
 
 from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.app.engine_app import EngineApp
 from flint.ai.agent_env import (
     AgentEnv,
+    EnvMeta,
     EnvStepResult,
+    GAME_STATE_FINISHED,
+    GAME_STATE_PAUSED,
+    GAME_STATE_PLAYING,
+    GAME_STATE_READY,
     MultiAgentEnv,
     MultiAgentStepResult,
     env_rand_f32,
@@ -746,3 +752,393 @@ struct SelfPlayLeague(Copyable, Movable):
             elif st.winner == 1:
                 sc_a = 0.0
             self.record_match(ia, ib, sc_a)
+
+
+# ---------------------------------------------------------------------------
+# 7. EngineApp -> AgentEnv Adapter & Batched PPO Rollout Collector (#088)
+# ---------------------------------------------------------------------------
+
+comptime EngineAppResetFn = def(app_addr: Int, user_ctx: Int, seed: UInt64) thin -> None
+comptime EngineAppActionFn = def(app_addr: Int, user_ctx: Int, action: Int) thin -> None
+comptime EngineAppObsFn = def(app_addr: Int, user_ctx: Int, mut obs_out: List[Float32]) thin -> None
+comptime EngineAppRewardFn = def(app_addr: Int, user_ctx: Int, step_idx: Int) thin -> Tuple[Float32, Bool, Bool, Float32]
+comptime EngineAppHeuristicFn = def(app_addr: Int, user_ctx: Int) thin -> Int
+
+
+def _default_app_reset(_app_addr: Int, _user_ctx: Int, _seed: UInt64):
+    pass
+
+
+def _default_app_action(_app_addr: Int, _user_ctx: Int, _action: Int):
+    pass
+
+
+def _default_app_obs(app_addr: Int, _user_ctx: Int, mut obs_out: List[Float32]):
+    for i in range(len(obs_out)):
+        obs_out[i] = Float32(0.0)
+    if app_addr != 0 and len(obs_out) >= 2:
+        ref app = Pointer[EngineApp, MutAnyOrigin](unsafe_from_address=app_addr)[unsafe_offset=0]
+        obs_out[0] = Float32(app.world.entity_count())
+        obs_out[1] = Float32(app._step_frame_counter)
+
+
+def _default_app_reward(
+    _app_addr: Int, _user_ctx: Int, step_idx: Int
+) -> Tuple[Float32, Bool, Bool, Float32]:
+    return (Float32(0.0), False, False, Float32(step_idx))
+
+
+def _default_app_heuristic(_app_addr: Int, _user_ctx: Int) -> Int:
+    return 0
+
+
+struct EngineAppEnvAdapter(AgentEnv, Copyable, Movable):
+    """Wraps any live `EngineApp` / ECS scene as a standard `AgentEnv` (`#088`),
+    compatible with `VecAgentEnv[EngineAppEnvAdapter]`, `TabularQPolicy`, `run_arena_benchmark`,
+    and `collect_batched_ppo_rollout`."""
+    var env_id: String
+    var title: String
+    var app_addr: Int
+    var user_ctx: Int
+    var obs_dim: Int
+    var action_count: Int
+    var fixed_dt: Float32
+    var substeps: Int
+    var max_steps: Int
+    var state: Int
+    var step_idx: Int
+    var total_score: Float32
+    var rng: UInt64
+    var reset_fn: EngineAppResetFn
+    var action_fn: EngineAppActionFn
+    var obs_fn: EngineAppObsFn
+    var reward_fn: EngineAppRewardFn
+    var heuristic_fn: EngineAppHeuristicFn
+    var last_obs: List[Float32]
+
+    def __init__(
+        out self,
+        app_addr: Int = 0,
+        obs_dim: Int = 8,
+        action_count: Int = 4,
+        fixed_dt: Float32 = Float32(1.0 / 60.0),
+        substeps: Int = 1,
+        max_steps: Int = 256,
+        env_id: String = "engine_app_env",
+        title: String = "Flint EngineApp Env",
+        user_ctx: Int = 0,
+        reset_fn: EngineAppResetFn = _default_app_reset,
+        action_fn: EngineAppActionFn = _default_app_action,
+        obs_fn: EngineAppObsFn = _default_app_obs,
+        reward_fn: EngineAppRewardFn = _default_app_reward,
+        heuristic_fn: EngineAppHeuristicFn = _default_app_heuristic,
+    ):
+        self.env_id = env_id
+        self.title = title
+        self.app_addr = app_addr
+        self.user_ctx = user_ctx
+        self.obs_dim = max(1, obs_dim)
+        self.action_count = max(1, action_count)
+        self.fixed_dt = fixed_dt if fixed_dt > Float32(0.0) else Float32(1.0 / 60.0)
+        self.substeps = max(1, substeps)
+        self.max_steps = max(1, max_steps)
+        self.state = GAME_STATE_READY
+        self.step_idx = 0
+        self.total_score = Float32(0.0)
+        self.rng = UInt64(1)
+        self.reset_fn = reset_fn
+        self.action_fn = action_fn
+        self.obs_fn = obs_fn
+        self.reward_fn = reward_fn
+        self.heuristic_fn = heuristic_fn
+        self.last_obs = List[Float32](length=self.obs_dim, fill=Float32(0.0))
+
+    def __init__(out self, *, copy: Self):
+        self.env_id = copy.env_id
+        self.title = copy.title
+        self.app_addr = copy.app_addr
+        self.user_ctx = copy.user_ctx
+        self.obs_dim = copy.obs_dim
+        self.action_count = copy.action_count
+        self.fixed_dt = copy.fixed_dt
+        self.substeps = copy.substeps
+        self.max_steps = copy.max_steps
+        self.state = copy.state
+        self.step_idx = copy.step_idx
+        self.total_score = copy.total_score
+        self.rng = copy.rng
+        self.reset_fn = copy.reset_fn
+        self.action_fn = copy.action_fn
+        self.obs_fn = copy.obs_fn
+        self.reward_fn = copy.reward_fn
+        self.heuristic_fn = copy.heuristic_fn
+        self.last_obs = copy.last_obs.copy()
+
+    def _build_mask(self) -> List[Bool]:
+        return List[Bool](length=self.action_count, fill=True)
+
+    def _sample_obs(mut self) -> List[Float32]:
+        if len(self.last_obs) != self.obs_dim:
+            self.last_obs = List[Float32](length=self.obs_dim, fill=Float32(0.0))
+        self.obs_fn(self.app_addr, self.user_ctx, self.last_obs)
+        return self.last_obs.copy()
+
+    def meta(self) -> EnvMeta:
+        return EnvMeta(
+            self.env_id,
+            self.title,
+            "engine_app",
+            "Control ECS entities inside a live EngineApp simulation",
+            "Step EngineApp via fixed-dt frames and maximize episode reward",
+            self.obs_dim,
+            self.action_count,
+        )
+
+    def lifecycle(self) -> Int:
+        return self.state
+
+    def reset(mut self, seed: UInt64) -> EnvStepResult:
+        self.rng = seed ^ UInt64(0xE11A995EED)
+        self.step_idx = 0
+        self.total_score = Float32(0.0)
+        self.state = GAME_STATE_READY
+        self.reset_fn(self.app_addr, self.user_ctx, seed)
+        var res = EnvStepResult()
+        res.observation = self._sample_obs()
+        res.action_mask = self._build_mask()
+        res.lifecycle_state = self.state
+        return res^
+
+    def start_game(mut self) -> EnvStepResult:
+        if self.state == GAME_STATE_READY:
+            self.state = GAME_STATE_PLAYING
+        var res = EnvStepResult()
+        res.observation = self._sample_obs()
+        res.action_mask = self._build_mask()
+        res.lifecycle_state = self.state
+        res.step_index = self.step_idx
+        res.score = self.total_score
+        return res^
+
+    def pause(mut self) -> Bool:
+        if self.state == GAME_STATE_PLAYING:
+            self.state = GAME_STATE_PAUSED
+            return True
+        return False
+
+    def resume(mut self) -> Bool:
+        if self.state == GAME_STATE_PAUSED:
+            self.state = GAME_STATE_PLAYING
+            return True
+        return False
+
+    def replay(mut self, seed: UInt64) -> EnvStepResult:
+        _ = self.reset(seed)
+        return self.start_game()
+
+    def step(mut self, action: Int) -> EnvStepResult:
+        var res = EnvStepResult()
+        res.action_mask = self._build_mask()
+        if self.state != GAME_STATE_PLAYING:
+            res.observation = self._sample_obs()
+            res.lifecycle_state = self.state
+            res.step_index = self.step_idx
+            res.score = self.total_score
+            res.terminated = self.state == GAME_STATE_FINISHED
+            return res^
+        var act = max(0, min(self.action_count - 1, action))
+        self.action_fn(self.app_addr, self.user_ctx, act)
+        if self.app_addr != 0:
+            ref app = Pointer[EngineApp, MutAnyOrigin](unsafe_from_address=self.app_addr)[unsafe_offset=0]
+            for _ in range(self.substeps):
+                app.step_one_frame(self.fixed_dt)
+        self.step_idx += 1
+        var eval_r = self.reward_fn(self.app_addr, self.user_ctx, self.step_idx)
+        res.reward = eval_r[0]
+        res.terminated = eval_r[1]
+        res.won = eval_r[2]
+        res.score = eval_r[3]
+        self.total_score = eval_r[3]
+        res.truncated = (not res.terminated) and (self.step_idx >= self.max_steps)
+        if res.terminated or res.truncated:
+            self.state = GAME_STATE_FINISHED
+        res.step_index = self.step_idx
+        res.lifecycle_state = self.state
+        res.observation = self._sample_obs()
+        return res^
+
+    def heuristic_action(self) -> Int:
+        return max(0, min(self.action_count - 1, self.heuristic_fn(self.app_addr, self.user_ctx)))
+
+    def state_bucket(self) -> Int:
+        var h = 0
+        for i in range(min(4, len(self.last_obs))):
+            var q = max(-4, min(4, Int(self.last_obs[i] * Float32(2.0)))) + 4
+            h = h * 9 + q
+        return h % self.num_state_buckets()
+
+    def num_state_buckets(self) -> Int:
+        return 6561
+
+
+comptime PpoPolicyStepFn = def(
+    policy_ctx: Int,
+    obs_addr: Int,
+    obs_dim: Int,
+    action_count: Int,
+    env_idx: Int,
+    mut rng: UInt64,
+) thin -> Tuple[Int, Float32, Float32]  # (action, log_prob, value_estimate)
+
+
+def _uniform_ppo_policy_step(
+    _policy_ctx: Int,
+    _obs_addr: Int,
+    _obs_dim: Int,
+    action_count: Int,
+    _env_idx: Int,
+    mut rng: UInt64,
+) -> Tuple[Int, Float32, Float32]:
+    var n = max(1, action_count)
+    var act = env_rand_int(rng, 0, n)
+    var lp = Float32(-log(Float64(n)))
+    return (act, lp, Float32(0.0))
+
+
+struct PpoRolloutBatch(Copyable, Movable):
+    """Time-major `[horizon, num_envs, ...]` batched PPO rollout buffer with GAE advantages & returns (`#088`)."""
+    var horizon: Int
+    var num_envs: Int
+    var obs_dim: Int
+    var obs: List[Float32]         # [horizon * num_envs * obs_dim]
+    var actions: List[Int]         # [horizon * num_envs]
+    var log_probs: List[Float32]   # [horizon * num_envs]
+    var rewards: List[Float32]     # [horizon * num_envs]
+    var dones: List[Bool]          # [horizon * num_envs]
+    var values: List[Float32]      # [horizon * num_envs]
+    var advantages: List[Float32]  # [horizon * num_envs]
+    var returns: List[Float32]     # [horizon * num_envs]
+    var total_episodes: Int
+    var total_wins: Int
+    var mean_reward: Float32
+
+    def __init__(out self, horizon: Int = 0, num_envs: Int = 0, obs_dim: Int = 1):
+        var h = max(0, horizon)
+        var n = max(0, num_envs)
+        var d = max(1, obs_dim)
+        var total = h * n
+        self.horizon = h
+        self.num_envs = n
+        self.obs_dim = d
+        self.obs = List[Float32](length=total * d, fill=Float32(0.0))
+        self.actions = List[Int](length=total, fill=0)
+        self.log_probs = List[Float32](length=total, fill=Float32(0.0))
+        self.rewards = List[Float32](length=total, fill=Float32(0.0))
+        self.dones = List[Bool](length=total, fill=False)
+        self.values = List[Float32](length=total, fill=Float32(0.0))
+        self.advantages = List[Float32](length=total, fill=Float32(0.0))
+        self.returns = List[Float32](length=total, fill=Float32(0.0))
+        self.total_episodes = 0
+        self.total_wins = 0
+        self.mean_reward = Float32(0.0)
+
+    def compute_gae(
+        mut self,
+        last_values: List[Float32],
+        gamma: Float32 = Float32(0.99),
+        gae_lambda: Float32 = Float32(0.95),
+        normalize_adv: Bool = True,
+    ):
+        """Computes Generalized Advantage Estimation (GAE-lambda) and discounted returns in-place."""
+        var h = self.horizon
+        var n = self.num_envs
+        if h <= 0 or n <= 0:
+            return
+        for e in range(n):
+            var gae = Float32(0.0)
+            var next_v = last_values[e] if e < len(last_values) else Float32(0.0)
+            var t = h - 1
+            while t >= 0:
+                var idx = t * n + e
+                var non_term = Float32(0.0) if self.dones[idx] else Float32(1.0)
+                var delta = self.rewards[idx] + gamma * next_v * non_term - self.values[idx]
+                gae = delta + gamma * gae_lambda * non_term * gae
+                self.advantages[idx] = gae
+                self.returns[idx] = gae + self.values[idx]
+                next_v = self.values[idx]
+                t -= 1
+        if normalize_adv and len(self.advantages) > 1:
+            var mean = Float32(0.0)
+            for i in range(len(self.advantages)):
+                mean += self.advantages[i]
+            mean /= Float32(len(self.advantages))
+            var var_acc = Float32(0.0)
+            for i in range(len(self.advantages)):
+                var diff = self.advantages[i] - mean
+                var_acc += diff * diff
+            var inv_std = Float32(1.0) / sqrt(var_acc / Float32(len(self.advantages)) + Float32(1.0e-8))
+            for i in range(len(self.advantages)):
+                self.advantages[i] = (self.advantages[i] - mean) * inv_std
+
+
+def collect_batched_ppo_rollout[E: AgentEnv](
+    mut vec_env: VecAgentEnv[E],
+    horizon: Int,
+    policy_fn: PpoPolicyStepFn = _uniform_ppo_policy_step,
+    policy_ctx: Int = 0,
+    base_seed: UInt64 = 12345,
+    gamma: Float32 = Float32(0.99),
+    gae_lambda: Float32 = Float32(0.95),
+    pool_address: Int = 0,
+    reset_envs: Bool = True,
+) -> PpoRolloutBatch:
+    """Collects a batched `[horizon, num_envs]` PPO rollout over any `VecAgentEnv[E]`
+    (including `VecAgentEnv[EngineAppEnvAdapter]`) and computes GAE advantages & returns (`#088`)."""
+    var n = vec_env.num_envs()
+    var h = max(1, horizon)
+    var d = max(1, vec_env.obs_dim)
+    var ac = max(1, vec_env.action_count)
+    var buf = PpoRolloutBatch(h, n, d)
+    if n <= 0:
+        return buf^
+    var cur = vec_env.reset_all(base_seed) if reset_envs else VecRolloutBatch(n, d)
+    var rng = base_seed ^ UInt64(0x9902026)
+    var acts = List[Int](length=n, fill=0)
+    var sum_r = Float32(0.0)
+
+    for t in range(h):
+        var obs_base_addr = Int(cur.obs.unsafe_ptr())
+        for e in range(n):
+            var idx = t * n + e
+            for k in range(d):
+                buf.obs[idx * d + k] = cur.obs[e * d + k]
+            var step_p = policy_fn(policy_ctx, obs_base_addr + e * d * 4, d, ac, e, rng)
+            var act = step_p[0]
+            if e < len(cur.masks) and not _action_is_allowed(act, cur.masks[e]):
+                act = sample_masked_action(rng, cur.masks[e], ac)
+            acts[e] = act
+            buf.actions[idx] = act
+            buf.log_probs[idx] = step_p[1]
+            buf.values[idx] = step_p[2]
+        _ = len(cur.obs)
+        var nxt = vec_env.step_batch(acts, pool_address=pool_address, auto_reset=True)
+        for e in range(n):
+            var idx = t * n + e
+            buf.rewards[idx] = nxt.rewards[e]
+            buf.dones[idx] = nxt.dones[e]
+            sum_r += nxt.rewards[e]
+            if nxt.dones[e]:
+                buf.total_episodes += 1
+                if nxt.wins[e]:
+                    buf.total_wins += 1
+        cur = nxt^
+
+    var last_vals = List[Float32](length=n, fill=Float32(0.0))
+    var last_obs_addr = Int(cur.obs.unsafe_ptr())
+    for e in range(n):
+        var pv = policy_fn(policy_ctx, last_obs_addr + e * d * 4, d, ac, e, rng)
+        last_vals[e] = pv[2]
+    _ = len(cur.obs)
+    buf.mean_reward = sum_r / Float32(max(1, h * n))
+    buf.compute_gae(last_vals, gamma, gae_lambda, normalize_adv=True)
+    return buf^

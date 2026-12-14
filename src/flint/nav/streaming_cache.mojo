@@ -57,7 +57,7 @@ from flint.traversal.parkour import (
 )
 
 comptime FLNAVT_BLOB_TAG: UInt32 = fourcc("FLNT")
-comptime FLNAVT_BLOB_VERSION: Int = 1
+comptime FLNAVT_BLOB_VERSION: Int = 2
 
 comptime TILE_PRIO_NORMAL: Int = 1
 comptime TILE_PRIO_SDF_EDIT: Int = 2
@@ -155,6 +155,7 @@ def _make_walkable_quad_poly(
     p.plane_n = Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
     p.plane_d = y
     p.area = area
+    p.base_area = area
     p.area_cost = Float32(1.0)
     p.region_id = region_id
     return p^
@@ -287,6 +288,7 @@ struct StreamingNavTile(Copyable, Movable):
             w.f32(p.area_cost)
             w.integer(Int(p.region_id))
             w.u8(p.area)
+            w.u8(p.base_area)
         w.integer(len(self.auto_links))
         for i in range(len(self.auto_links)):
             ref l = self.auto_links[i]
@@ -301,8 +303,8 @@ struct StreamingNavTile(Copyable, Movable):
 
     @staticmethod
     def read_blob(mut r: BlobReader) raises -> StreamingNavTile:
-        """Restores a cached `.flnavt` tile blob."""
-        _ = r.enter(FLNAVT_BLOB_TAG, FLNAVT_BLOB_VERSION)
+        """Restores a cached `.flnavt` tile blob (v1 and v2 with persisted `base_area`)."""
+        var ver = r.enter(FLNAVT_BLOB_TAG, FLNAVT_BLOB_VERSION)
         var tx = r.integer()
         var tz = r.integer()
         var tile = StreamingNavTile(tx, tz)
@@ -329,6 +331,7 @@ struct StreamingNavTile(Copyable, Movable):
             p.area_cost = r.f32()
             p.region_id = Int32(r.integer())
             p.area = r.u8()
+            p.base_area = r.u8() if ver >= 2 else p.area
             tile.polys.append(p^)
         var n_links = r.integer()
         if r.failed or n_links < 0 or n_links > 4096:
@@ -1225,27 +1228,18 @@ struct StreamingNavTileCache(Resource, Copyable, Movable):
             nav.tiles_x = max(1, max_tx - min_tx + 1)
             nav.tiles_z = max(1, max_tz - min_tz + 1)
 
-        # Refresh auto-generated OffMeshLinks while PRESERVING all user-authored `nav.off_mesh_links`!
-        var preserved_links = List[OffMeshLink]()
-        for oi in range(len(nav.off_mesh_links)):
-            var lid = nav.off_mesh_links[oi].id
-            var is_auto = False
-            for ai in range(len(self._auto_link_ids)):
-                if self._auto_link_ids[ai] == lid:
-                    is_auto = True
-                    break
-            if not is_auto:
-                preserved_links.append(nav.off_mesh_links[oi].copy())
-        nav.off_mesh_links.clear()
-        for pi in range(len(preserved_links)):
-            _ = nav.add_off_mesh_link(preserved_links[pi].copy())
+        # Stable ID-keyed auto OffMeshLink sync (`#087`): never clears or shifts user-authored links,
+        # removes stale auto-link IDs cleanly, and upserts active tile auto-links with zero duplication.
+        for ai in range(len(self._auto_link_ids)):
+            _ = nav.remove_off_mesh_link_by_id(self._auto_link_ids[ai])
         self._auto_link_ids.clear()
         for ti in range(n_tiles):
             ref links = self.tiles[ti].auto_links
             for li in range(len(links)):
                 var lk = links[li].copy()
                 self._auto_link_ids.append(lk.id)
-                _ = nav.add_off_mesh_link(lk^)
+                _ = nav.upsert_off_mesh_link(lk^)
+        nav._rebind_off_mesh_links()
 
         nav.area_flags[Int(NAV_AREA_BREACH)] = NAV_FLAG_WALK
         nav.area_flags[Int(NAV_AREA_BRIDGE)] = NAV_FLAG_WALK

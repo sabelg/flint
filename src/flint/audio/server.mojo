@@ -982,7 +982,7 @@ struct AudioAssetSlot(Copyable, Movable):
 
 
 comptime VOICE_ER_MAX_TAPS: Int = 4
-comptime VOICE_ER_RING_LEN: Int = 4096
+comptime VOICE_ER_RING_LEN: Int = 8192  # Covers full 0.16 s early-reflection trace window @ 48 kHz (7680 samples, #056)
 comptime VOICE_ER_RING_MASK: Int = VOICE_ER_RING_LEN - 1
 
 
@@ -1984,6 +1984,7 @@ struct CyclesStemNode(Movable):
     var gain: Float32
     var engine_a: CyclesEngine
     var engine_b: CyclesEngine
+    var active_idx: Int  # 0 = engine_a active / engine_b staging, 1 = engine_b active / engine_a staging (#055)
     var has_pending_transition: Bool
     var crossfading: Bool
     var transition_start_cycle: Int
@@ -2001,6 +2002,7 @@ struct CyclesStemNode(Movable):
         self.engine_b = CyclesEngine(sample_rate)
         self.engine_a.rt_noalloc = True
         self.engine_b.rt_noalloc = True
+        self.active_idx = 0
         self.has_pending_transition = False
         self.crossfading = False
         self.transition_start_cycle = 0
@@ -2009,6 +2011,23 @@ struct CyclesStemNode(Movable):
         self.scratch_a = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
         self.scratch_b = List[Float32](length=MAX_QUANTUM_FRAMES * 2, fill=0.0)
         self.track_mute_mask = ~UInt64(0)
+
+    @always_inline
+    def active_engine_ptr(mut self) -> Pointer[CyclesEngine, MutAnyOrigin]:
+        """Returns a mutable pointer to the currently active double-buffered `CyclesEngine` (`#055`)."""
+        return self._active_engine_ptr()
+
+    @always_inline
+    def _active_engine_ptr(mut self) -> Pointer[CyclesEngine, MutAnyOrigin]:
+        return Pointer[CyclesEngine, MutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=self.engine_a)) if self.active_idx == 0 else Int(Pointer(to=self.engine_b))
+        )
+
+    @always_inline
+    def _staging_engine_ptr(mut self) -> Pointer[CyclesEngine, MutAnyOrigin]:
+        return Pointer[CyclesEngine, MutAnyOrigin](
+            unsafe_from_address=Int(Pointer(to=self.engine_b)) if self.active_idx == 0 else Int(Pointer(to=self.engine_a))
+        )
 
     def set_track_mute_mask(mut self, mask: UInt64):
         """Updates per-track audibility bitmask instantaneously on both `engine_a` and `engine_b` (`#063`)."""
@@ -2040,6 +2059,7 @@ struct CyclesStemNode(Movable):
         if not self.engine_a.load_program(prog^):
             return False
         self._sync_bank_and_defs_a_to_b()
+        self.active_idx = 0
         self.active = True
         self.has_pending_transition = False
         self.crossfading = False
@@ -2050,31 +2070,34 @@ struct CyclesStemNode(Movable):
         mut prog: Program,
         crossfade_cycles: Float32 = 1.0,
     ) -> Bool:
-        """Installs a pre-parsed `Program` via move-swap so the previous `Program` is returned
-        in `prog` for main-thread reclamation while preserving `SampleBank` & `SynthDef`s."""
+        """Installs a pre-parsed `Program` into the inactive double-buffered `CyclesEngine` slot via
+        move-swap so the previous `Program` is returned in `prog` for main-thread reclamation (`#055`)."""
         if len(prog.errors) > 0:
             return False
+        ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
+        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
         if not self.active:
             if prog.cps_set:
-                self.engine_a.set_cps(prog.cps)
+                act_eng.set_cps(prog.cps)
             for i in range(len(prog.synthdefs)):
-                _ = self.engine_a.register_synthdef(prog.synthdefs[i].copy())
-            swap(self.engine_a.program, prog)
+                _ = act_eng.register_synthdef(prog.synthdefs[i].copy())
+            swap(act_eng.program, prog)
             self.active = True
             self.has_pending_transition = False
             self.crossfading = False
             return True
         if prog.cps_set:
-            self.engine_b.set_cps(prog.cps)
+            stg_eng.set_cps(prog.cps)
         for i in range(len(prog.synthdefs)):
-            _ = self.engine_b.register_synthdef(prog.synthdefs[i].copy())
-        swap(self.engine_b.program, prog)
-        var now_f = self.engine_a.now().to_float()
+            _ = stg_eng.register_synthdef(prog.synthdefs[i].copy())
+        swap(stg_eng.program, prog)
+        stg_eng.voices.clear()
+        var now_f = act_eng.now().to_float()
         self.transition_start_cycle = Int(floor(now_f)) + 1
-        var sec_per_cycle = Float32(1.0 / max(0.05, self.engine_a.cps))
+        var sec_per_cycle = Float32(1.0 / max(0.05, act_eng.cps))
         self.crossfade_frames_total = max(
             64,
-            Int(max(Float32(0.125), crossfade_cycles) * sec_per_cycle * Float32(self.engine_a.sample_rate)),
+            Int(max(Float32(0.125), crossfade_cycles) * sec_per_cycle * Float32(act_eng.sample_rate)),
         )
         self.crossfade_frames_done = 0
         self.has_pending_transition = True
@@ -2097,15 +2120,17 @@ struct CyclesStemNode(Movable):
         """Phase-locks `CyclesStemNode` onto an external `MusicDirector` beat/bar cycle position."""
         var c = target_cycle if isfinite(target_cycle) else Float64(0.0)
         var f_cyc = Frac(Int(c * 10000.0 + 0.5), 10000)
-        self.engine_a.base_cycle = f_cyc
-        self.engine_a.frames_since = 0
+        ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
+        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
+        act_eng.base_cycle = f_cyc
+        act_eng.frames_since = 0
         if isfinite(cps) and cps > Float32(0.01):
-            self.engine_a.set_cps(Float64(cps))
+            act_eng.set_cps(Float64(cps))
         if self.crossfading:
-            self.engine_b.base_cycle = f_cyc
-            self.engine_b.frames_since = 0
+            stg_eng.base_cycle = f_cyc
+            stg_eng.frames_since = 0
             if isfinite(cps) and cps > Float32(0.01):
-                self.engine_b.set_cps(Float64(cps))
+                stg_eng.set_cps(Float64(cps))
 
     def merge_preloaded_bank(mut self, preloaded: SampleBank):
         """Merges off-thread preloaded query-horizon `Clip`s into `engine_b.bank` & `engine_a.bank` with zero disk I/O."""
@@ -2147,27 +2172,47 @@ struct CyclesStemNode(Movable):
         dst_off: Int,
         frames: Int,
     ):
-        """Renders this `CyclesStemNode` directly into planar `CompiledMixGraph` `(dst_l, dst_r)`."""
+        """Renders this double-buffered `CyclesStemNode` directly into planar `CompiledMixGraph` `(dst_l, dst_r)`
+        with SIMD4 accumulation and zero-alloc `active_idx` pointer flip on crossfade completion (`#055`)."""
         if not self.active or frames <= 0:
             return
+        ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
+        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
         if self.has_pending_transition and not self.crossfading:
-            var cur_cyc = self.engine_a.now().to_float()
+            var cur_cyc = act_eng.now().to_float()
             if cur_cyc >= Float64(self.transition_start_cycle):
-                self.engine_b.base_cycle = self.engine_a.now()
-                self.engine_b.frames_since = 0
+                stg_eng.base_cycle = act_eng.now()
+                stg_eng.frames_since = 0
                 self.crossfading = True
                 self.has_pending_transition = False
                 self.crossfade_frames_done = 0
 
-        self.engine_a.render_into(frames, self.scratch_a)
+        act_eng.render_into(frames, self.scratch_a)
         if not self.crossfading:
+            var g4 = SIMD[DType.float32, 4](self.gain)
+            var n4 = frames & ~3
+            var f = 0
+            while f < n4:
+                var sl = SIMD[DType.float32, 4](
+                    self.scratch_a[f * 2], self.scratch_a[(f + 1) * 2],
+                    self.scratch_a[(f + 2) * 2], self.scratch_a[(f + 3) * 2],
+                ) * g4
+                var sr = SIMD[DType.float32, 4](
+                    self.scratch_a[f * 2 + 1], self.scratch_a[(f + 1) * 2 + 1],
+                    self.scratch_a[(f + 2) * 2 + 1], self.scratch_a[(f + 3) * 2 + 1],
+                ) * g4
+                var o = dst_off + f
+                dst_l[o] += sl[0]; dst_l[o + 1] += sl[1]; dst_l[o + 2] += sl[2]; dst_l[o + 3] += sl[3]
+                dst_r[o] += sr[0]; dst_r[o + 1] += sr[1]; dst_r[o + 2] += sr[2]; dst_r[o + 3] += sr[3]
+                f += 4
             var g = self.gain
-            for f in range(frames):
+            while f < frames:
                 dst_l[dst_off + f] += self.scratch_a[f * 2] * g
                 dst_r[dst_off + f] += self.scratch_a[f * 2 + 1] * g
+                f += 1
             return
 
-        self.engine_b.render_into(frames, self.scratch_b)
+        stg_eng.render_into(frames, self.scratch_b)
         var total = max(1, self.crossfade_frames_total)
         var g = self.gain
         for f in range(frames):
@@ -2181,33 +2226,25 @@ struct CyclesStemNode(Movable):
                 self.crossfade_frames_done += 1
 
         if self.crossfade_frames_done >= total:
-            swap(self.engine_a.program, self.engine_b.program)
-            swap(self.engine_a.voices, self.engine_b.voices)
-            swap(self.engine_a.orbits, self.engine_b.orbits)
-            swap(self.engine_a.ks_pool, self.engine_b.ks_pool)
-            swap(self.engine_a.ugen_delay_pool, self.engine_b.ugen_delay_pool)
-            self.engine_a.base_cycle = self.engine_b.base_cycle
-            self.engine_a.frames_since = self.engine_b.frames_since
-            self.engine_a.cps = self.engine_b.cps
-            self.engine_a.cps_frac = self.engine_b.cps_frac
-            for i in range(len(self.engine_b.synthdefs)):
-                _ = self.engine_a.register_synthdef(self.engine_b.synthdefs[i].copy())
-            self.engine_b.voices.clear()
+            # Lock-free / zero-allocation double-buffer pointer flip (no RT synthdef copy or realloc!)
+            self.active_idx = 1 - self.active_idx
             self.crossfading = False
 
     def mix_into_bus(mut self, mut bus_lr: List[Float32], frames: Int):
         if not self.active or frames <= 0:
             return
+        ref act_eng = self._active_engine_ptr()[unsafe_offset=0]
+        ref stg_eng = self._staging_engine_ptr()[unsafe_offset=0]
         if self.has_pending_transition and not self.crossfading:
-            var cur_cyc = self.engine_a.now().to_float()
+            var cur_cyc = act_eng.now().to_float()
             if cur_cyc >= Float64(self.transition_start_cycle):
-                self.engine_b.base_cycle = self.engine_a.now()
-                self.engine_b.frames_since = 0
+                stg_eng.base_cycle = act_eng.now()
+                stg_eng.frames_since = 0
                 self.crossfading = True
                 self.has_pending_transition = False
                 self.crossfade_frames_done = 0
 
-        self.engine_a.render_into(frames, self.scratch_a)
+        act_eng.render_into(frames, self.scratch_a)
         if not self.crossfading:
             var g = self.gain
             for f in range(frames):
@@ -2215,7 +2252,7 @@ struct CyclesStemNode(Movable):
                 bus_lr[f * 2 + 1] += self.scratch_a[f * 2 + 1] * g
             return
 
-        self.engine_b.render_into(frames, self.scratch_b)
+        stg_eng.render_into(frames, self.scratch_b)
         var total = max(1, self.crossfade_frames_total)
         var g = self.gain
         for f in range(frames):
@@ -2229,20 +2266,7 @@ struct CyclesStemNode(Movable):
                 self.crossfade_frames_done += 1
 
         if self.crossfade_frames_done >= total:
-            # Transfer active playback state from `engine_b` into `engine_a` WITHOUT swapping
-            # whole engines so `engine_a`'s `SampleBank` and registered `SynthDef`s stay intact.
-            swap(self.engine_a.program, self.engine_b.program)
-            swap(self.engine_a.voices, self.engine_b.voices)
-            swap(self.engine_a.orbits, self.engine_b.orbits)
-            swap(self.engine_a.ks_pool, self.engine_b.ks_pool)
-            swap(self.engine_a.ugen_delay_pool, self.engine_b.ugen_delay_pool)
-            self.engine_a.base_cycle = self.engine_b.base_cycle
-            self.engine_a.frames_since = self.engine_b.frames_since
-            self.engine_a.cps = self.engine_b.cps
-            self.engine_a.cps_frac = self.engine_b.cps_frac
-            for i in range(len(self.engine_b.synthdefs)):
-                _ = self.engine_a.register_synthdef(self.engine_b.synthdefs[i].copy())
-            self.engine_b.voices.clear()
+            self.active_idx = 1 - self.active_idx
             self.crossfading = False
 
 

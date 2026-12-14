@@ -772,6 +772,12 @@ struct NlmsEchoCanceller(Copyable, Movable):
     var err_im: List[Float32]
     var tmp_re: List[Float32]
     var tmp_im: List[Float32]
+    # Preallocated zero-alloc per-block/per-frame RT scratch buffers (`#062`)
+    var aligned_ref_scratch: List[Float32]
+    var inst_pwr_scratch: List[Float32]
+    var blk_err_scratch: List[Float32]
+    var mic_blk_scratch: List[Float32]
+    var ref_blk_scratch: List[Float32]
 
     def __init__(out self, taps: Int = AEC_DEFAULT_TAPS, mu: Float32 = 0.35, eps: Float32 = 1.0e-4):
         var b = AEC_BLOCK_SIZE
@@ -816,6 +822,11 @@ struct NlmsEchoCanceller(Copyable, Movable):
         self.err_im = List[Float32](length=n_fft, fill=Float32(0.0))
         self.tmp_re = List[Float32](length=n_fft, fill=Float32(0.0))
         self.tmp_im = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.aligned_ref_scratch = List[Float32](length=b, fill=Float32(0.0))
+        self.inst_pwr_scratch = List[Float32](length=n_fft, fill=Float32(0.0))
+        self.blk_err_scratch = List[Float32](length=b, fill=Float32(0.0))
+        self.mic_blk_scratch = List[Float32](length=b, fill=Float32(0.0))
+        self.ref_blk_scratch = List[Float32](length=b, fill=Float32(0.0))
 
     def reset(mut self):
         var total_bins = self.num_partitions * self.fft_size
@@ -918,8 +929,7 @@ struct NlmsEchoCanceller(Copyable, Movable):
         var n_fft = self.fft_size
         var p_cnt = self.num_partitions
 
-        # 1. Push into delay history ring & read delay-aligned reference block
-        var aligned_ref = List[Float32](length=b, fill=Float32(0.0))
+        # 1. Push into delay history ring & read delay-aligned reference block (zero-alloc scratch)
         var mic_e = Float32(0.0)
         var ref_e = Float32(0.0)
         for i in range(b):
@@ -929,7 +939,7 @@ struct NlmsEchoCanceller(Copyable, Movable):
             self.mic_delay_ring[self.delay_write_pos] = mv
             var r_aligned = self.delay_ring[(self.delay_write_pos - self.aligned_delay_samples) & AEC_DELAY_RING_MASK]
             self.delay_write_pos = (self.delay_write_pos + 1) & AEC_DELAY_RING_MASK
-            aligned_ref[i] = r_aligned
+            self.aligned_ref_scratch[i] = r_aligned
             mic_e += mv * mv
             ref_e += r_aligned * r_aligned
 
@@ -942,9 +952,9 @@ struct NlmsEchoCanceller(Copyable, Movable):
         for i in range(b):
             self.fft_re[i] = self.prev_ref_block[i]
             self.fft_im[i] = Float32(0.0)
-            self.fft_re[b + i] = aligned_ref[i]
+            self.fft_re[b + i] = self.aligned_ref_scratch[i]
             self.fft_im[b + i] = Float32(0.0)
-            self.prev_ref_block[i] = aligned_ref[i]
+            self.prev_ref_block[i] = self.aligned_ref_scratch[i]
         fft_radix2(self.fft_re, self.fft_im, False)
 
         # Store spectrum into current partition ring slot `part_head`
@@ -1010,7 +1020,6 @@ struct NlmsEchoCanceller(Copyable, Movable):
             # (with 2B-sample reference window vs B-sample error window -> stability bound < 2.0).
             var eff_mu = min(Float32(1.5), self.mu * Float32(2.2))
             var eps_floor = self.eps * Float32(n_fft)
-            var inst_pwr = List[Float32](length=n_fft, fill=Float32(0.0))
             for k in range(n_fft):
                 var x_pwr = Float32(0.0)
                 for p in range(p_cnt):
@@ -1018,7 +1027,7 @@ struct NlmsEchoCanceller(Copyable, Movable):
                     var xr = self.x_re[x_off]
                     var xi = self.x_im[x_off]
                     x_pwr += xr * xr + xi * xi
-                inst_pwr[k] = x_pwr
+                self.inst_pwr_scratch[k] = x_pwr
                 var sp = self.bin_power[k] * Float32(0.6) + x_pwr * Float32(0.4)
                 self.bin_power[k] = sp
 
@@ -1029,7 +1038,7 @@ struct NlmsEchoCanceller(Copyable, Movable):
                 var w_off = p * n_fft
                 var x_off = x_slot * n_fft
                 for k in range(n_fft):
-                    var denom = max(eps_floor, max(inst_pwr[k], self.bin_power[k]))
+                    var denom = max(eps_floor, max(self.inst_pwr_scratch[k], self.bin_power[k]))
                     var step = eff_mu / denom
                     var er = self.err_re[k]
                     var ei = self.err_im[k]
@@ -1120,6 +1129,186 @@ struct NlmsEchoCanceller(Copyable, Movable):
             var yhat = self.tmp_re[b + i] if isfinite(self.tmp_re[b + i]) else Float32(0.0)
             err_out[i] = max(Float32(-1.0), min(Float32(1.0), mv - yhat))
 
+    def _process_block_64_scratch(mut self):
+        """Zero-alloc 64-sample PBFDAF step reading `self.mic_blk_scratch`/`self.ref_blk_scratch`
+        and writing `self.blk_err_scratch` (`#062`)."""
+        var b = self.block_size
+        var n_fft = self.fft_size
+        var p_cnt = self.num_partitions
+        var mic_e = Float32(0.0)
+        var ref_e = Float32(0.0)
+        for i in range(b):
+            var mv = self.mic_blk_scratch[i] if isfinite(self.mic_blk_scratch[i]) else Float32(0.0)
+            var rv = self.ref_blk_scratch[i] if isfinite(self.ref_blk_scratch[i]) else Float32(0.0)
+            self.delay_ring[self.delay_write_pos] = rv
+            self.mic_delay_ring[self.delay_write_pos] = mv
+            var r_aligned = self.delay_ring[(self.delay_write_pos - self.aligned_delay_samples) & AEC_DELAY_RING_MASK]
+            self.delay_write_pos = (self.delay_write_pos + 1) & AEC_DELAY_RING_MASK
+            self.aligned_ref_scratch[i] = r_aligned
+            mic_e += mv * mv
+            ref_e += r_aligned * r_aligned
+
+        if self.auto_delay_align:
+            self.delay_probe_counter += 1
+            if self.blocks_processed >= 4 and (self.delay_probe_counter % 8 == 0):
+                self._estimate_coarse_delay()
+
+        for i in range(b):
+            self.fft_re[i] = self.prev_ref_block[i]
+            self.fft_im[i] = Float32(0.0)
+            self.fft_re[b + i] = self.aligned_ref_scratch[i]
+            self.fft_im[b + i] = Float32(0.0)
+            self.prev_ref_block[i] = self.aligned_ref_scratch[i]
+        fft_radix2(self.fft_re, self.fft_im, False)
+
+        var head_off = self.part_head * n_fft
+        for k in range(n_fft):
+            self.x_re[head_off + k] = self.fft_re[k]
+            self.x_im[head_off + k] = self.fft_im[k]
+            self.tmp_re[k] = Float32(0.0)
+            self.tmp_im[k] = Float32(0.0)
+        for p in range(p_cnt):
+            var x_slot = (self.part_head - p) % p_cnt
+            if x_slot < 0:
+                x_slot += p_cnt
+            var w_off = p * n_fft
+            var x_off = x_slot * n_fft
+            for k in range(n_fft):
+                var wr = self.w_re[w_off + k]
+                var wi = self.w_im[w_off + k]
+                var xr = self.x_re[x_off + k]
+                var xi = self.x_im[x_off + k]
+                self.tmp_re[k] += wr * xr - wi * xi
+                self.tmp_im[k] += wr * xi + wi * xr
+
+        fft_radix2(self.tmp_re, self.tmp_im, True)
+        var err_e = Float32(0.0)
+        var yhat_e = Float32(0.0)
+        for i in range(b):
+            var yhat = self.tmp_re[b + i]
+            if not isfinite(yhat):
+                yhat = Float32(0.0)
+            var mv = self.mic_blk_scratch[i] if isfinite(self.mic_blk_scratch[i]) else Float32(0.0)
+            var ev = max(Float32(-1.0), min(Float32(1.0), mv - yhat))
+            self.blk_err_scratch[i] = ev
+            err_e += ev * ev
+            yhat_e += yhat * yhat
+
+        self.ref_power_ema = self.ref_power_ema * Float32(0.85) + ref_e * Float32(0.15)
+        self.mic_power_ema = self.mic_power_ema * Float32(0.85) + mic_e * Float32(0.15)
+        var ref_peak_e = max(ref_e, self.ref_power_ema)
+        var is_dt = False
+        if self.blocks_processed >= max(4, p_cnt // 2) and ref_peak_e > Float32(1.0e-6):
+            if mic_e > ref_peak_e * Float32(1.35) and err_e > yhat_e * Float32(1.8) and err_e > mic_e * Float32(0.55):
+                is_dt = True
+        self.double_talk_active = is_dt
+        if is_dt:
+            self.double_talk_freezes += 1
+        elif ref_peak_e > Float32(1.0e-7):
+            for i in range(b):
+                self.err_re[i] = Float32(0.0)
+                self.err_im[i] = Float32(0.0)
+                self.err_re[b + i] = self.blk_err_scratch[i]
+                self.err_im[b + i] = Float32(0.0)
+            fft_radix2(self.err_re, self.err_im, False)
+            var eff_mu = min(Float32(1.5), self.mu * Float32(2.2))
+            var eps_floor = self.eps * Float32(n_fft)
+            for k in range(n_fft):
+                var x_pwr = Float32(0.0)
+                for p in range(p_cnt):
+                    var x_off = p * n_fft + k
+                    var xr = self.x_re[x_off]
+                    var xi = self.x_im[x_off]
+                    x_pwr += xr * xr + xi * xi
+                self.inst_pwr_scratch[k] = x_pwr
+                self.bin_power[k] = self.bin_power[k] * Float32(0.6) + x_pwr * Float32(0.4)
+            for p in range(p_cnt):
+                var x_slot = (self.part_head - p) % p_cnt
+                if x_slot < 0:
+                    x_slot += p_cnt
+                var w_off = p * n_fft
+                var x_off = x_slot * n_fft
+                for k in range(n_fft):
+                    var denom = max(eps_floor, max(self.inst_pwr_scratch[k], self.bin_power[k]))
+                    var step = eff_mu / denom
+                    var er = self.err_re[k]
+                    var ei = self.err_im[k]
+                    var xr = self.x_re[x_off + k]
+                    var xi = self.x_im[x_off + k]
+                    self.tmp_re[k] = (er * xr + ei * xi) * step
+                    self.tmp_im[k] = (ei * xr - er * xi) * step
+                fft_radix2(self.tmp_re, self.tmp_im, True)
+                for i in range(b):
+                    var g_t = self.tmp_re[i]
+                    self.tmp_re[i] = max(Float32(-0.5), min(Float32(0.5), g_t)) if isfinite(g_t) else Float32(0.0)
+                    self.tmp_im[i] = Float32(0.0)
+                    self.tmp_re[b + i] = Float32(0.0)
+                    self.tmp_im[b + i] = Float32(0.0)
+                fft_radix2(self.tmp_re, self.tmp_im, False)
+                for k in range(n_fft):
+                    self.w_re[w_off + k] += self.tmp_re[k]
+                    self.w_im[w_off + k] += self.tmp_im[k]
+                if p == 0:
+                    for k in range(n_fft):
+                        self.tmp_re[k] = self.w_re[w_off + k]
+                        self.tmp_im[k] = self.w_im[w_off + k]
+                    fft_radix2(self.tmp_re, self.tmp_im, True)
+                    for i in range(b):
+                        self.w_time_head[i] = max(Float32(-4.0), min(Float32(4.0), self.tmp_re[i]))
+        self.part_head = (self.part_head + 1) % p_cnt
+        self.blocks_processed += 1
+
+    def _eval_partial_tail_scratch(mut self, count: Int):
+        """Zero-alloc partial tail evaluation reading `self.mic_blk_scratch`/`self.ref_blk_scratch`
+        and writing `self.blk_err_scratch` (`#062`)."""
+        var b = self.block_size
+        var n_fft = self.fft_size
+        var p_cnt = self.num_partitions
+        var tail_n = max(0, min(b, count))
+        if tail_n == 0:
+            return
+        for i in range(b):
+            self.fft_re[i] = self.prev_ref_block[i]
+            self.fft_im[i] = Float32(0.0)
+        for i in range(tail_n):
+            var r_cur = self.ref_blk_scratch[i] if isfinite(self.ref_blk_scratch[i]) else Float32(0.0)
+            var r_al = (
+                r_cur
+                if self.aligned_delay_samples == 0
+                else self.delay_ring[(self.delay_write_pos - self.aligned_delay_samples + i) & AEC_DELAY_RING_MASK]
+            )
+            self.fft_re[b + i] = r_al
+            self.fft_im[b + i] = Float32(0.0)
+        for i in range(tail_n, b):
+            self.fft_re[b + i] = Float32(0.0)
+            self.fft_im[b + i] = Float32(0.0)
+        fft_radix2(self.fft_re, self.fft_im, False)
+        for k in range(n_fft):
+            var wr = self.w_re[k]
+            var wi = self.w_im[k]
+            var xr = self.fft_re[k]
+            var xi = self.fft_im[k]
+            self.tmp_re[k] = wr * xr - wi * xi
+            self.tmp_im[k] = wr * xi + wi * xr
+        for p in range(1, p_cnt):
+            var x_slot = (self.part_head - p) % p_cnt
+            if x_slot < 0:
+                x_slot += p_cnt
+            var w_off = p * n_fft
+            var x_off = x_slot * n_fft
+            for k in range(n_fft):
+                var wr = self.w_re[w_off + k]
+                var wi = self.w_im[w_off + k]
+                var xr = self.x_re[x_off + k]
+                var xi = self.x_im[x_off + k]
+                self.tmp_re[k] += wr * xr - wi * xi
+                self.tmp_im[k] += wr * xi + wi * xr
+        fft_radix2(self.tmp_re, self.tmp_im, True)
+        for i in range(tail_n):
+            var mv = self.mic_blk_scratch[i] if isfinite(self.mic_blk_scratch[i]) else Float32(0.0)
+            var yhat = self.tmp_re[b + i] if isfinite(self.tmp_re[b + i]) else Float32(0.0)
+            self.blk_err_scratch[i] = max(Float32(-1.0), min(Float32(1.0), mv - yhat))
+
     @always_inline
     def process_sample(mut self, mic: Float32, far_ref: Float32) -> Float32:
         var m = mic if isfinite(mic) else Float32(0.0)
@@ -1128,34 +1317,30 @@ struct NlmsEchoCanceller(Copyable, Movable):
         self.ref_accum[self.accum_pos] = r
         self.accum_pos += 1
         if self.accum_pos >= self.block_size:
-            var blk_err = List[Float32](length=self.block_size, fill=Float32(0.0))
-            var mb = self.mic_accum.copy()
-            var rb = self.ref_accum.copy()
-            self._process_block_64(mb, rb, blk_err)
+            for k in range(self.block_size):
+                self.mic_blk_scratch[k] = self.mic_accum[k]
+                self.ref_blk_scratch[k] = self.ref_accum[k]
+            self._process_block_64_scratch()
             self.accum_pos = 0
-            return blk_err[self.block_size - 1]
-        # Low-latency estimate between 64-sample block boundaries via live head taps
+            return self.blk_err_scratch[self.block_size - 1]
         var est = Float32(0.0)
-        var idx = self.delay_write_pos - 1 - self.aligned_delay_samples
         for k in range(min(self.block_size, self.accum_pos)):
             est += self.w_time_head[k] * self.ref_accum[self.accum_pos - 1 - k]
-        _ = idx
         return max(Float32(-1.0), min(Float32(1.0), m - est))
 
-    def process_frame(mut self, mic_pcm: List[Int16], far_ref_pcm: List[Int16]) -> List[Int16]:
-        """Cancels far-end speaker echo from `mic_pcm` using 1024-tap PBFDAF over `far_ref_pcm`."""
+    def process_frame_into(mut self, mic_pcm: List[Int16], far_ref_pcm: List[Int16], mut out: List[Int16]):
+        """Zero-allocation echo cancellation writing directly into caller-owned `out` (`#062`)."""
         var n = len(mic_pcm)
-        var out = List[Int16](length=n, fill=Int16(0))
+        if len(out) < n:
+            out.resize(n, Int16(0))
         if n == 0:
-            return out^
+            return
         var ref_n = len(far_ref_pcm)
         var b = self.block_size
         var mic_pwr = Float32(1.0e-9)
         var err_pwr = Float32(1.0e-9)
-        var blk_err = List[Float32](length=b, fill=Float32(0.0))
 
         var i = 0
-        # Complete any carry-over partial block from a prior non-multiple-of-64 frame (e.g. 480 samples)
         if self.accum_pos > 0:
             var need = b - self.accum_pos
             var take = min(need, n)
@@ -1168,45 +1353,40 @@ struct NlmsEchoCanceller(Copyable, Movable):
             var prev_pos = self.accum_pos
             self.accum_pos += take
             if self.accum_pos == b:
-                var mb = self.mic_accum.copy()
-                var rb = self.ref_accum.copy()
-                self._process_block_64(mb, rb, blk_err)
+                for k in range(b):
+                    self.mic_blk_scratch[k] = self.mic_accum[k]
+                    self.ref_blk_scratch[k] = self.ref_accum[k]
+                self._process_block_64_scratch()
                 for k in range(take):
-                    var ev = blk_err[prev_pos + k]
+                    var ev = self.blk_err_scratch[prev_pos + k]
                     err_pwr += ev * ev
                     out[k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
                 self.accum_pos = 0
             else:
-                var mt = List[Float32](capacity=take)
-                var rt = List[Float32](capacity=take)
                 for k in range(take):
-                    mt.append(self.mic_accum[prev_pos + k])
-                    rt.append(self.ref_accum[prev_pos + k])
-                self._eval_partial_tail(mt, rt, take, blk_err)
+                    self.mic_blk_scratch[k] = self.mic_accum[prev_pos + k]
+                    self.ref_blk_scratch[k] = self.ref_accum[prev_pos + k]
+                self._eval_partial_tail_scratch(take)
                 for k in range(take):
-                    var ev = blk_err[k]
+                    var ev = self.blk_err_scratch[k]
                     err_pwr += ev * ev
                     out[k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
             i += take
 
-        # Process full 64-sample PBFDAF blocks
-        var mic_blk = List[Float32](length=b, fill=Float32(0.0))
-        var ref_blk = List[Float32](length=b, fill=Float32(0.0))
         while i + b <= n:
             for k in range(b):
                 var m = Float32(Int(mic_pcm[i + k])) / Float32(32768.0)
                 var r = Float32(Int(far_ref_pcm[i + k])) / Float32(32768.0) if (i + k) < ref_n else Float32(0.0)
-                mic_blk[k] = m
-                ref_blk[k] = r
+                self.mic_blk_scratch[k] = m
+                self.ref_blk_scratch[k] = r
                 mic_pwr += m * m
-            self._process_block_64(mic_blk, ref_blk, blk_err)
+            self._process_block_64_scratch()
             for k in range(b):
-                var ev = blk_err[k]
+                var ev = self.blk_err_scratch[k]
                 err_pwr += ev * ev
                 out[i + k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
             i += b
 
-        # Handle trailing partial block (< 64 samples) with zero frame latency
         var rem = n - i
         if rem > 0:
             for k in range(rem):
@@ -1214,13 +1394,13 @@ struct NlmsEchoCanceller(Copyable, Movable):
                 var r = Float32(Int(far_ref_pcm[i + k])) / Float32(32768.0) if (i + k) < ref_n else Float32(0.0)
                 self.mic_accum[k] = m
                 self.ref_accum[k] = r
-                mic_blk[k] = m
-                ref_blk[k] = r
+                self.mic_blk_scratch[k] = m
+                self.ref_blk_scratch[k] = r
                 mic_pwr += m * m
             self.accum_pos = rem
-            self._eval_partial_tail(mic_blk, ref_blk, rem, blk_err)
+            self._eval_partial_tail_scratch(rem)
             for k in range(rem):
-                var ev = blk_err[k]
+                var ev = self.blk_err_scratch[k]
                 err_pwr += ev * ev
                 out[i + k] = Int16(Int(max(Float32(-1.0), min(Float32(1.0), ev)) * Float32(32767.0)))
 
@@ -1228,6 +1408,11 @@ struct NlmsEchoCanceller(Copyable, Movable):
             self.last_erle_db = Float32(10.0) * log10(mic_pwr / err_pwr)
         else:
             self.last_erle_db = Float32(0.0)
+
+    def process_frame(mut self, mic_pcm: List[Int16], far_ref_pcm: List[Int16]) -> List[Int16]:
+        """Cancels far-end speaker echo from `mic_pcm` using 1024-tap PBFDAF over `far_ref_pcm`."""
+        var out = List[Int16](length=len(mic_pcm), fill=Int16(0))
+        self.process_frame_into(mic_pcm, far_ref_pcm, out)
         return out^
 
 

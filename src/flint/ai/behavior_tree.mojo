@@ -1669,6 +1669,17 @@ struct BtTaskLibrary(Copyable, Movable):
                 _ = eqs_mgr.cancel(self.eqs_handle[i])
                 self.eqs_handle[i] = -1
 
+    def _prepare_eqs_query(
+        self, sp: BtTaskSpec, bb: Blackboard, ctx: BtAgentContext
+    ) -> EnvQuery:
+        """Copies the registered EQS template, centers it on the agent, and binds `threat_key`
+        from the live blackboard into all threat-referenced EQS tests (`#086`)."""
+        var q = self.eqs_queries[sp.value_int].copy()
+        q.center = ctx.position
+        if sp.aux_key >= 0 and sp.aux_key < len(bb.vecs):
+            q.bind_threat(bb.get_vec3(sp.aux_key))
+        return q^
+
     def _step(mut self, i: Int, mut bb: Blackboard, mut ctx: BtAgentContext, nav: NavMesh, dt: Float32) -> UInt8:
         var sp = self.specs[i]
         if sp.kind == BT_TASK_SET_BLACKBOARD:
@@ -1706,6 +1717,22 @@ struct BtTaskLibrary(Copyable, Movable):
                 return BT_SUCCESS
             ctx.yaw_deg += step if diff > Float32(0.0) else -step
             return BT_RUNNING
+        if sp.kind == BT_TASK_RUN_EQS:
+            # Nav-only live EQS evaluation via unified `EnvQueryManager` when ticked without PhysicsWorld
+            var q_idx = sp.value_int
+            if q_idx < 0 or q_idx >= len(self.eqs_queries):
+                return BT_FAILURE
+            var q = self._prepare_eqs_query(sp, bb, ctx)
+            var empty_phys = PhysicsWorld()
+            var tmp_mgr = EnvQueryManager(256)
+            var res = tmp_mgr.evaluate_now(q, nav, empty_phys)
+            self.eqs_tasks_executed += 1
+            if res.best_index >= 0 and res.best_index < len(res.items):
+                bb.set_vec3(sp.bb_key, res.items[res.best_index].pos)
+                return BT_SUCCESS
+            return BT_FAILURE
+        if sp.kind == BT_TASK_FIND_COVER:
+            return BT_FAILURE
         var tgt = bb.get_vec3(sp.bb_key)
         if (tgt - self.goal_cache[i]).length_squared() > sp.radius * sp.radius:
             self.goal_cache[i] = tgt
@@ -1741,9 +1768,9 @@ struct BtTaskLibrary(Copyable, Movable):
             var q_idx = sp.value_int
             if q_idx < 0 or q_idx >= len(self.eqs_queries):
                 return BT_FAILURE
-            var q = self.eqs_queries[q_idx].copy()
-            q.center = ctx.position
-            var res = q.run(nav, physics)
+            var q = self._prepare_eqs_query(sp, bb, ctx)
+            var tmp_mgr = EnvQueryManager(256)
+            var res = tmp_mgr.evaluate_now(q, nav, physics)
             self.eqs_tasks_executed += 1
             if res.best_index >= 0 and res.best_index < len(res.items):
                 bb.set_vec3(sp.bb_key, res.items[res.best_index].pos)
@@ -1857,8 +1884,7 @@ struct BtTaskLibrary(Copyable, Movable):
                 return BT_FAILURE
             var hid = self.eqs_handle[i]
             if hid < 0:
-                var q = self.eqs_queries[q_idx].copy()
-                q.center = ctx.position
+                var q = self._prepare_eqs_query(sp, bb, ctx)
                 if entity.to_bits() != 0:
                     hid = eqs_mgr.submit_for_entity(entity, q, nav)
                 else:

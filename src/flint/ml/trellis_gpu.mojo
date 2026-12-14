@@ -27,6 +27,12 @@ from flint.ml.gen3d_gpu import (
     _G3D_BN,
     _G3D_SEG_ROWS,
 )
+from flint.ml.gen3d_gpu_runtime import (
+    _g3d_euler_cfg_f32_kernel,
+    _g3d_gather_rows_kernel,
+    _g3d_mean_children_kernel,
+    _g3d_rms_heads_gamma_kernel,
+)
 from flint.ml.pixal3d_decoder import _sparse_product
 from flint.ml.safetensors import SafeTensorWeights
 from flint.ml.tensor import Tensor
@@ -133,46 +139,7 @@ def _norm(
         i += _LN
 
 
-def _rms_heads(x: FP, gamma: FP, rows: Int32, stride: Int32, offset: Int32, heads: Int32, dim: Int32):
-    """MultiHeadRMSNorm: normalize each head vector, times gamma * sqrt(dim)."""
-    var t = Int(global_idx.x)
-    if t >= Int(rows) * Int(heads):
-        return
-    var r = t // Int(heads)
-    var h = t % Int(heads)
-    var dd = Int(dim)
-    var start = r * Int(stride) + Int(offset) + h * dd
-    var ss: Float32 = 0
-    for j in range(dd):
-        var v = x.unsafe_load(start + j)
-        ss += v * v
-    var inv = 1 / max(sqrt(ss), Float32(1e-12))
-    var scale = sqrt(Float32(dd))
-    for j in range(dd):
-        x.unsafe_store(start + j, half(x.unsafe_load(start + j) * inv * gamma.unsafe_load(h * dd + j) * scale))
-
-
-def _gather(src: FP, idx: IP, dst: FP, rows: Int32, cols: Int32):
-    var i = Int(global_idx.x)
-    if i < Int(rows) * Int(cols):
-        var r = i // Int(cols)
-        dst.unsafe_store(i, src.unsafe_load(Int(idx.unsafe_load(r)) * Int(cols) + i % Int(cols)))
-
-
-def _mean_children(src: FP, first: IP, child: IP, dst: FP, rows: Int32, cols: Int32):
-    var i = Int(global_idx.x)
-    if i < Int(rows) * Int(cols):
-        var r = i // Int(cols)
-        var c = i % Int(cols)
-        var a = Int(first.unsafe_load(r))
-        var b = Int(first.unsafe_load(r + 1))
-        var s: Float32 = 0
-        for k in range(a, b):
-            s += src.unsafe_load(Int(child.unsafe_load(k)) * Int(cols) + c)
-        # torch.scatter_reduce(zeros, reduce="mean") keeps include_self=True, so the zero
-        # it starts from counts as one more element.
-        dst.unsafe_store(i, half(s / Float32(b - a + 1)))
-
+# `_rms_heads`, `_gather`, and `_mean_children` consolidated onto `Gen3dGpuRuntime` (`#084`).
 
 comptime _GN_CHUNKS: Int = 256
 
@@ -660,29 +627,50 @@ struct TrellisGpu(Movable):
         )
 
     def rms_heads(mut self, mut x: Rows, offset: Int, gamma: Int, heads: Int, dim: Int) raises:
+        """Delegate per-head RMSNorm onto `Gen3dGpuRuntime`'s `_g3d_rms_heads_gamma_kernel` (`#084`)."""
         var n = x.rows * heads
-        self.ctx.enqueue_function[_rms_heads](
+        self.ctx.enqueue_function[_g3d_rms_heads_gamma_kernel](
             _fp(x.address()), self._vp(gamma), Int32(x.rows), Int32(x.cols), Int32(offset), Int32(heads), Int32(dim),
+            Int32(1),
             grid_dim=(n + 127) // 128, block_dim=128,
         )
+        self.rt.gpu_ops += 1
 
     def gather(mut self, x: Rows, idx: Int, rows: Int) raises -> Rows:
+        """Delegate row gather onto `Gen3dGpuRuntime`'s `_g3d_gather_rows_kernel` (`#084`)."""
         var out = self.empty(rows, x.cols)
         var n = rows * x.cols
-        self.ctx.enqueue_function[_gather](
+        self.ctx.enqueue_function[_g3d_gather_rows_kernel](
             _fp(x.address()), self._tp(idx), _fp(out.address()), Int32(rows), Int32(x.cols),
             grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
         )
+        self.rt.gpu_ops += 1
         return out^
 
     def mean_children(mut self, x: Rows, first: Int, child: Int, rows: Int) raises -> Rows:
+        """Delegate child mean pooling onto `Gen3dGpuRuntime`'s `_g3d_mean_children_kernel` (`#084`)."""
         var out = self.empty(rows, x.cols)
         var n = rows * x.cols
-        self.ctx.enqueue_function[_mean_children](
+        self.ctx.enqueue_function[_g3d_mean_children_kernel](
             _fp(x.address()), self._tp(first), self._tp(child), _fp(out.address()), Int32(rows), Int32(x.cols),
+            Int32(1),
             grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
         )
+        self.rt.gpu_ops += 1
         return out^
+
+    def euler_cfg_step_dev(
+        mut self, mut x: Rows, v_uncond: Rows, v_cond: Rows, cfg_scale: Float32, dt: Float32
+    ) raises:
+        """In-place GPU-resident CFG Euler flow step routed through `Gen3dGpuRuntime`'s `_g3d_euler_cfg_f32_kernel` (`#084`)."""
+        var n = x.count()
+        if n <= 0:
+            return
+        self.ctx.enqueue_function[_g3d_euler_cfg_f32_kernel](
+            _fp(x.address()), _fp(v_uncond.address()), _fp(v_cond.address()), Int32(n), cfg_scale, -dt,
+            grid_dim=(n + _EW - 1) // _EW, block_dim=_EW,
+        )
+        self.rt.gpu_ops += 1
 
     def concat(mut self, a: Rows, b: Rows) raises -> Rows:
         var out = self.empty(a.rows, a.cols + b.cols)

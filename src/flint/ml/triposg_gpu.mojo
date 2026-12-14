@@ -16,7 +16,7 @@ easily in memory for the sizes TripoSG uses (2049 x 2049 DiT tokens, query chunk
 2048 VAE latents), and the GEMM is the fastest kernel Flint has.
 """
 
-from std.math import exp, erf, sqrt, sin, cos
+from std.math import exp, sqrt, sin, cos
 from max.gpu import global_idx, thread_idx, block_idx, barrier
 from max.gpu.memory import AddressSpace
 from std.memory import stack_allocation
@@ -385,11 +385,7 @@ def _tg_head_rms_kernel(x: FP, g: FP, heads: Int32, hd: Int32, ld: Int32, eps: F
         d += 128
 
 
-def _tg_gelu_kernel(x: FP, n: Int32):
-    var i = Int(global_idx.x)
-    if i < Int(n):
-        var v = x.unsafe_offset(i).unsafe_load()
-        x.unsafe_offset(i).unsafe_store(0.5 * v * (1.0 + erf(v * 0.7071067811865476)))
+# `_tg_gelu_kernel` retired: `TgGpu.gelu` delegates directly to `Gen3dGpuRuntime._g3d_unary_kernel` (#084).
 
 
 def _tg_add_scaled_kernel(dst: FP, src: FP, scale: FP, n: Int32, cols: Int32):
