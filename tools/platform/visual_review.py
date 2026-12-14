@@ -20,7 +20,19 @@ def main():
         "cases", type=Path, help="JSON mapping display names to [project,job]"
     )
     parser.add_argument("output", type=Path)
+    parser.add_argument(
+        "--hardware",
+        action="store_true",
+        help="Require a physical OpenGL adapter on the local display",
+    )
+    parser.add_argument(
+        "--webgpu",
+        action="store_true",
+        help="Enable Chromium Vulkan for testing WebGPU photographic meshes",
+    )
     args = parser.parse_args()
+    if args.webgpu and not args.hardware:
+        parser.error("--webgpu requires --hardware")
     args.output.mkdir(mode=0o700, parents=True, exist_ok=True)
     origin = os.environ["FLINT_URL"]
     client = Flint(origin, Path(os.environ["FLINT_KEY_FILE"]).read_text().strip())
@@ -29,7 +41,24 @@ def main():
     with sync_playwright() as pw:
         browser = pw.chromium.launch(
             executable_path=os.getenv("CHROME_BIN", "/usr/bin/google-chrome"),
-            args=["--use-angle=swiftshader", "--enable-unsafe-swiftshader"],
+            headless=not args.hardware,
+            args=(
+                [
+                    "--use-gl=angle",
+                    "--use-angle=gl",
+                    "--ozone-platform=x11",
+                    "--enable-gpu",
+                    "--ignore-gpu-blocklist",
+                    "--window-position=-1600,0",
+                ]
+                if args.hardware
+                else ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]
+            )
+            + (
+                ["--enable-features=Vulkan", "--enable-unsafe-webgpu"]
+                if args.webgpu
+                else []
+            ),
         )
         for name, (project, job, *_) in json.loads(args.cases.read_text()).items():
             folder = args.output / name
@@ -48,10 +77,31 @@ def main():
                 if page.locator("body").get_attribute("data-error"):
                     raise ValueError(page.locator("#label").inner_text())
                 latency = time.monotonic() - start
+                renderer = page.locator("canvas").first.evaluate(
+                    """c=>{if(c.dataset.renderBackend==='WebGPU')return 'WebGPU '+c.dataset.adapter;const g=c.getContext('webgl2'); const e=g?.getExtension('WEBGL_debug_renderer_info');return e?g.getParameter(e.UNMASKED_RENDERER_WEBGL):'unknown'}"""
+                )
+                if args.hardware and (
+                    renderer == "unknown"
+                    or any(
+                        x in renderer.lower()
+                        for x in ("swiftshader", "llvmpipe", "software")
+                    )
+                ):
+                    raise RuntimeError("Expected hardware rendering: " + renderer)
+                manifest = page.evaluate(
+                    """async ([path,ticket])=>(await fetch(path,{headers:{"X-Flint-Viewer":ticket}})).json()""",
+                    [f"/v1/view/{project}/{job}", url.split("#")[-1]],
+                )
+                profile = page.locator("#look").input_value()
                 frames = []
 
                 def shot(index, page=page, folder=folder, frames=frames):
                     page.screenshot(path=folder / f"{index}.png")
+                    if index in ("home", "orbit-3", "zoom", "reset"):
+                        page.screenshot(
+                            path=folder / f"{index}-canvas.png",
+                            style="main > :not(canvas){visibility:hidden!important}",
+                        )
                     with Image.open(folder / f"{index}.png") as img:
                         frames.append(img.convert("RGB").resize((516, 336)))
 
@@ -90,7 +140,16 @@ def main():
                             np.asarray(frames[0], float) - np.asarray(frames[3], float)
                         ).mean()
                     ),
-                    "browser": "Chromium SwiftShader",
+                    "browser": renderer,
+                    "resolution": [860, 560],
+                    "renderer_profile": manifest["presentation"].get("scene_profile")
+                    or profile,
+                    "resource_version": manifest["version"],
+                    "visual_assets": manifest["files"],
+                    "opening_camera": manifest["presentation"].get("opening_view")
+                    or manifest["metrics"].get("opening_view"),
+                    "browser_version": browser.version,
+                    "pixel_ratio": page.evaluate("devicePixelRatio"),
                 }
                 frames[0].save(
                     folder / "orbit.webp",
@@ -111,7 +170,15 @@ def main():
                 report[name] = {"error": str(exc)}
             finally:
                 page.close()
-            print(name, report[name], flush=True)
+            print(
+                name,
+                {
+                    k: v
+                    for k, v in report[name].items()
+                    if k not in {"visual_assets", "opening_camera"}
+                },
+                flush=True,
+            )
             (args.output / "results.json").write_text(json.dumps(report, indent=2))
         browser.close()
     if any("error" in item for item in report.values()):
