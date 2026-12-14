@@ -172,6 +172,7 @@ def sandbox(work, inputs, operation):
             XDG_CACHE_HOME="/work/cache",
             HOME="/work",
             RUST_LOG="brush_cli=info",
+            RUST_BACKTRACE="1",
         )
     if os.getenv("FLINT_COLMAP"):
         binary = Path(os.environ["FLINT_COLMAP"]).resolve()
@@ -495,7 +496,9 @@ def execute(job):
                     "partial" if partial else "done",
                     "last complete checkpoint" if partial else "complete",
                     json.dumps(result),
-                    "Trainer stopped before completion" if partial else None,
+                    f"Trainer exited with {result['metrics']['termination']} after the last saved checkpoint"
+                    if partial
+                    else None,
                     key,
                 ),
             )

@@ -99,6 +99,14 @@ def train(spec, inputs):
         if status.returncode < 0
         else str(status.returncode)
     )
+    with Path("brush.log").open("rb") as log:
+        log.seek(max(0, log.seek(0, 2) - 16_384))
+        tail = log.read().decode(errors="replace").splitlines()
+    (out / "trainer-diagnostics.json").write_text(
+        json.dumps(
+            {"exit": status.returncode, "termination": termination, "last_lines": tail}
+        )
+    )
     validation_frames = json.loads((study / "data/transforms_val.json").read_text())[
         "frames"
     ]
@@ -112,9 +120,6 @@ def train(spec, inputs):
         )
     ]
     if not completed:
-        with Path("brush.log").open("rb") as log:
-            log.seek(max(0, log.seek(0, 2) - 768))
-            tail = log.read().decode(errors="replace").splitlines()
         raise ValueError(
             f"Brush exited with {termination}. "
             + (tail[-1][:150] if tail else "No diagnostic")

@@ -576,7 +576,7 @@ def enqueue(project, operation, body):
             prior = json.loads(previous["spec"])
             old = json.loads(previous["result"] or "{}")
             target = (
-                spec["steps"]
+                spec.get("steps")
                 or {"preview": 500, "standard": 1500, "ultra": 4500}[spec["quality"]]
             )
             if (
