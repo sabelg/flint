@@ -203,6 +203,55 @@ def imported(spec, inputs):
     }
 
 
+def scale_model(spec, inputs):
+    imported({"capture_manifest": {}}, inputs)
+    p = OUT / "model.glb"
+    with p.open("rb") as f:
+        _, _, _, length, _ = struct.unpack("<4sIIII", f.read(20))
+        doc = json.loads(f.read(length))
+        binary = f.read()
+    a, b = np.asarray(spec["point_a"]), np.asarray(spec["point_b"])
+    distance = np.linalg.norm(a - b)
+    if distance < 1e-9:
+        raise ValueError("Reference points coincide")
+    scale = float(spec["distance_mm"] * 0.001 / distance)
+    if not 1e-9 < scale < 1e9:
+        raise ValueError("Invalid reference scale")
+    for scene in doc["scenes"]:
+        root = len(doc["nodes"])
+        doc["nodes"].append(
+            {
+                "name": "Reference scale",
+                "scale": [scale] * 3,
+                "children": scene.get("nodes", []),
+            }
+        )
+        scene["nodes"] = [root]
+    packed = json.dumps(doc, separators=(",", ":")).encode()
+    packed += b" " * ((-len(packed)) % 4)
+    with p.open("wb") as f:
+        f.write(
+            struct.pack(
+                "<4sIIII",
+                b"glTF",
+                2,
+                20 + len(packed) + len(binary),
+                len(packed),
+                0x4E4F534A,
+            )
+        )
+        f.write(packed)
+        f.write(binary)
+    return {
+        "representation": "model scaled to a supplied reference",
+        "mesh_units": "m",
+        "metres_per_source_unit": scale,
+        "reference": spec["reference"],
+        "reference_mm": spec["distance_mm"],
+        "independent_dimension_validation": False,
+    }
+
+
 def hinge(spec, inputs):
     scene = trimesh.Scene()
     blocks = [

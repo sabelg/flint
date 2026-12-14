@@ -5,6 +5,7 @@ import json
 import os
 import time
 from pathlib import Path
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -44,8 +45,19 @@ class Flint:
         )["id"]
 
     def wait(self, project, job):
+        failures = 0
         while True:
-            info = self.request(f"/v1/projects/{project}/jobs/{job}")
+            try:
+                info = self.request(f"/v1/projects/{project}/jobs/{job}")
+                failures = 0
+            except (URLError, TimeoutError) as exc:
+                if (
+                    isinstance(exc, HTTPError) and exc.code not in (502, 503, 504)
+                ) or failures >= 4:
+                    raise
+                failures += 1
+                time.sleep(min(8, 2 ** (failures - 1)))
+                continue
             if info["state"] in ("done", "partial", "failed", "cancelled"):
                 return info
             time.sleep(1)

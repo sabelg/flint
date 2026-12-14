@@ -30,6 +30,11 @@ CREATE TABLE IF NOT EXISTS jobs(id TEXT PRIMARY KEY, project TEXT NOT NULL, fing
  attempts INTEGER DEFAULT 0, UNIQUE(project,fingerprint));
 CREATE TABLE IF NOT EXISTS job_priorities(job TEXT PRIMARY KEY, priority INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS checkpoints(job TEXT PRIMARY KEY, stage INTEGER NOT NULL, asset TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS opening_views(id TEXT PRIMARY KEY, project TEXT NOT NULL, job TEXT NOT NULL, camera TEXT NOT NULL, created REAL NOT NULL, UNIQUE(project,job,camera));
+CREATE INDEX IF NOT EXISTS opening_by_job ON opening_views(project,job,created);
+CREATE TABLE IF NOT EXISTS visual_reviews(id TEXT PRIMARY KEY, project TEXT NOT NULL, job TEXT NOT NULL,
+ report TEXT NOT NULL, created REAL NOT NULL, UNIQUE(project,job,report));
+CREATE INDEX IF NOT EXISTS job_reviews ON visual_reviews(project,job,created);
 CREATE TABLE IF NOT EXISTS tickets(hash TEXT PRIMARY KEY, project TEXT, job TEXT, expires REAL);
 CREATE TABLE IF NOT EXISTS audit(time REAL, app TEXT, method TEXT, route TEXT, status INTEGER);
 CREATE INDEX IF NOT EXISTS audit_time ON audit(time);
@@ -40,7 +45,7 @@ CREATE INDEX IF NOT EXISTS queue ON jobs(state,created);
 
 def init():
     os.umask(0o077)
-    for name in ("blobs", "work", "tmp"):
+    for name in ("blobs", "work", "tmp", "dense-resume"):
         (ROOT / name).mkdir(mode=0o700, parents=True, exist_ok=True)
     with db() as conn:
         conn.execute("PRAGMA journal_mode=WAL")

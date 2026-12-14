@@ -123,6 +123,27 @@ def inspect_images(spec, inputs):
                         }
                     )
                 last = (item["id"], kp, desc)
+            xmp = src.info.get("xmp", b"")
+            if isinstance(xmp, bytes) and b"drone-dji" in xmp:
+                import re
+
+                tag = re.search(
+                    rb'GimbalPitchDegree="([+-]?[0-9]+(?:\.[0-9]+)?)"', xmp[:65536]
+                )
+                if tag:
+                    pitch = float(tag[1])
+                    record["gimbal_pitch_deg"] = pitch
+                    meta = spec.get("capture_manifest", {}).get("metadata", {})
+                    supplied = meta.get("colmap_cameras", {}).get(item["id"])
+                    if meta.get("axis") == "Z-up" and supplied:
+                        from scipy.spatial.transform import Rotation
+
+                        q = np.asarray(supplied["qwxyz"], float)
+                        forward = Rotation.from_quat(np.roll(q, -1)).as_matrix()[2]
+                        record["pitch_disagreement_deg"] = abs(
+                            float(np.degrees(np.arcsin(np.clip(forward[2], -1, 1))))
+                            - pitch
+                        )
             records.append(record)
     if not records:
         raise ValueError("Analysis requires JPEG or PNG photographs")
@@ -138,7 +159,19 @@ def inspect_images(spec, inputs):
 def analyze(s, inputs):
     report = inspect_images(s, inputs)
     write_json(OUT / "capture.json", report)
-    return {"images": len(report["images"]), "unique": report["unique"]}
+    pitch = [
+        r["pitch_disagreement_deg"]
+        for r in report["images"]
+        if "pitch_disagreement_deg" in r
+    ]
+    return {
+        "images": len(report["images"]),
+        "unique": report["unique"],
+        "compared_gimbal_poses": len(pitch),
+        "median_gimbal_pitch_disagreement_deg": float(np.median(pitch))
+        if pitch
+        else None,
+    }
 
 
 def run_colmap(*args):
@@ -976,9 +1009,9 @@ def main():
     spec = json.loads(Path("input.json").read_text())
     OUT.mkdir(exist_ok=True)
     start = time.monotonic()
-    from aerial import aerial, terrain_tiles
+    from aerial import aerial, site_plan, terrain_tiles
     from dense import dense
-    from models import depth_cloud, hinge, imported
+    from models import depth_cloud, hinge, imported, scale_model
 
     funcs = {
         "depth": depth_cloud,
@@ -986,8 +1019,10 @@ def main():
         "masks": foreground_masks,
         "aerial": aerial,
         "tiles": terrain_tiles,
+        "site_plan": site_plan,
         "dense": dense,
         "model": imported,
+        "scale": scale_model,
         "articulation": hinge,
         "analysis": analyze,
         "reconstruction": photo_reconstruction,

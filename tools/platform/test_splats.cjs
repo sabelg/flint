@@ -1,13 +1,6 @@
 // Compare bind-pose covariance against direct transformation of the principal axes.
 const assert = require("node:assert/strict");
-const fs = require("node:fs");
-const vm = require("node:vm");
-const script = fs
-  .readFileSync(require.resolve("../flint_splats.js"), "utf8")
-  .replace("Object.freeze({attach})", "Object.freeze({attach,poseRange})");
-const scope = { window: {} };
-vm.runInNewContext(script, scope);
-const { poseRange } = scope.window.FlintSplats;
+const { poseRange } = require("../flint_splats.js");
 const bind = new Float32Array(32),
   points = new Float32Array(6);
 bind.set([1, 2, 3, 0, 1, 0, 0, 4, 0, 9], 16);

@@ -39,9 +39,9 @@ class FlintViewer extends HTMLElement {
       if (
         e.origin === url.origin &&
         e.source === iframe.contentWindow &&
-        e.data?.type === "flint-design"
+        ["flint-design", "flint-proposal", "flint-scale"].includes(e.data?.type)
       )
-        this.dispatchEvent(new CustomEvent("flint-design", { detail: e.data }));
+        this.dispatchEvent(new CustomEvent(e.data.type, { detail: e.data }));
       if (
         e.origin === url.origin &&
         e.source === iframe.contentWindow &&

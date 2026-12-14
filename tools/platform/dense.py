@@ -22,7 +22,7 @@ def dense(spec, inputs):
     sparse = Path("calibrated")
     photos = Path("rgb")
     for folder in (root, sparse, photos):
-        folder.mkdir()
+        folder.mkdir(exist_ok=True)
     with zipfile.ZipFile(spec["derived"]["cameras.zip"]) as archive:
         for name in ("cameras.txt", "images.txt", "points3D.txt"):
             (sparse / name).write_bytes(archive.read(name))
@@ -49,6 +49,24 @@ def dense(spec, inputs):
             im = ImageOps.exif_transpose(image).convert("RGB")
             im = im.resize(cameras[row[8]], Image.Resampling.LANCZOS)
             im.save(photos / name, quality=94)
+    # COLMAP skips existing maps. Discard only incomplete worker-generated binary maps before a retry.
+    for subdir, channels in (("depth_maps", 1), ("normal_maps", 3)):
+        for item in (root / "stereo" / subdir).glob("*.bin"):
+            valid = False
+            if item.is_file() and not item.is_symlink():
+                with item.open("rb") as f:
+                    parts = f.read(64).split(b"&", 3)
+                if len(parts) == 4 and all(n.isdigit() for n in parts[:3]):
+                    w, h, c = map(int, parts[:3])
+                    valid = (
+                        0 < w <= spec["resolution"]
+                        and 0 < h <= spec["resolution"]
+                        and c == channels
+                        and item.stat().st_size
+                        == len(b"&".join(parts[:3])) + 1 + 4 * w * h * c
+                    )
+            if not valid:
+                item.unlink()
     width = spec["resolution"]
 
     def run(stage, *args):

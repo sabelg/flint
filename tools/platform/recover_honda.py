@@ -65,13 +65,16 @@ def main():
     photos = []
     poses = {}
     jobs = {}
+    pose_assets = []
+    photo_names = {d["rgb_sha256"]: name for name, d in capture.items()}
     for digest, p in files.items():
         role = known[digest]
         if role == "camera":
             poses[digest] = json.loads(p.read_text())
+            pose_assets.append(cl.upload(args.project, p))
             continue
         if role == "original":
-            photos.append((p.name, cl.upload(args.project, p)))
+            photos.append((photo_names[digest], cl.upload(args.project, p)))
             continue
         cap = cl.capture(
             args.project,
@@ -87,6 +90,18 @@ def main():
         )
         if role != "checkpoint":
             jobs[role] = cl.request(base + "/models", {"capture": cap})["id"]
+    if pose_assets:
+        cl.request(
+            base + "/captures",
+            {
+                "kind": "automotive",
+                "source": "3DRealCar HQ200, Du et al.; byte-verified ARKit metadata",
+                "license": "Apache-2.0",
+                "coordinate_system": "ARKit world metres",
+                "assets": pose_assets,
+                "metadata": {"role": "cameras", "capture": "2024_09_26_09_10_53"},
+            },
+        )
     if scan in files and gauss["sha256"] in files:
         cap = cl.capture(
             args.project,

@@ -4,6 +4,53 @@ let manualShots = [],
 window.addEventListener("message", async (e) => {
   const frame = el("preview").querySelector("iframe");
   if (
+    e.origin === location.origin &&
+    frame &&
+    e.source === frame.contentWindow &&
+    e.data?.type === "flint-scale" &&
+    e.data.job === displayedJob?.id
+  ) {
+    try {
+      const { job, model, point_a, point_b, distance_mm } = e.data;
+      const j = await api(base() + "/metric-models", {
+        source_job: job,
+        model,
+        point_a,
+        point_b,
+        distance_mm,
+        reference: "Medición introducida en Studio",
+      });
+      requestedJob = j.id;
+      jobSignature = "";
+      setTab("resultados");
+      status("Escala guardada como nueva versión");
+    } catch (err) {
+      status(err.message);
+    }
+    return;
+  }
+  if (
+    e.origin === location.origin &&
+    frame &&
+    e.source === frame.contentWindow &&
+    e.data?.type === "flint-proposal" &&
+    e.data.job === displayedJob?.id
+  ) {
+    try {
+      const j = await api(base() + "/terrain-proposals", {
+        survey: e.data.survey,
+        elements: e.data.elements,
+      });
+      requestedJob = j.id;
+      jobSignature = "";
+      setTab("resultados");
+      status("Propuesta guardada");
+    } catch (err) {
+      status(err.message);
+    }
+    return;
+  }
+  if (
     e.origin !== location.origin ||
     !frame ||
     e.source !== frame.contentWindow ||
@@ -32,6 +79,17 @@ for (let deg = 0; deg < 360; deg += 30)
   el("sector").add(new Option(deg + "°", deg));
 for (const name of ["library", "inspector"]) {
   el(name).onclick = () => {
+    if (
+      matchMedia("(max-width:780px)").matches &&
+      name === "library" &&
+      !document.body.classList.contains("hide-inspector")
+    ) {
+      document.body.classList.add("hide-inspector");
+      document.body.classList.remove("hide-library");
+      el("inspector").setAttribute("aria-pressed", "false");
+      el("library").setAttribute("aria-pressed", "true");
+      return;
+    }
     const closed = document.body.classList.toggle("hide-" + name);
     el(name).setAttribute("aria-pressed", String(!closed));
   };
@@ -243,11 +301,13 @@ const names = {
   depth: "Nube RGB-D calibrada",
   customization: "Producto personalizado",
   masks: "Máscaras de primer plano",
+  scale: "Modelo con referencia métrica",
   analysis: "Análisis de captura",
   video: "Fotogramas seleccionados",
   reconstruction: "Cámaras y nube dispersa",
   dense: "Superficie fotográfica densa",
   tiles: "Terreno por regiones",
+  site_plan: "Propuesta de terreno",
   terrain: "Modelo de elevación",
   model: "Modelo importado",
   gaussian: "Gaussian Splatting",
@@ -319,7 +379,9 @@ async function refresh() {
   const path = base(),
     list = await api(path + "/jobs");
   if (path !== base()) return;
-  const sig = JSON.stringify(list.map((j) => [j.id, j.state, j.stage]));
+  const sig = JSON.stringify(
+    list.map((j) => [j.id, j.state, j.stage, j.visual_review?.id]),
+  );
   if (sig === jobSignature) return;
   jobSignature = sig;
   el("jobs").replaceChildren();
@@ -470,7 +532,19 @@ async function refresh() {
         a.href = path + "/assets/" + id;
         links.append(a);
       }
-      const assessment = j.assessment;
+      if (j.visual_review) {
+        const r = j.visual_review;
+        card.append(make("p", r.observation));
+        for (const [label, id] of [
+          ["Comparativa visual", r.comparison],
+          ["Grabación de la órbita", r.orbit],
+        ]) {
+          const a = make("a", label);
+          a.href = path + "/assets/" + id;
+          links.prepend(a);
+        }
+      }
+      const assessment = j.visual_review ? null : j.assessment;
       if (assessment)
         card.append(
           make(

@@ -322,5 +322,6 @@
       poseRange(bind,properties,positions,first,length,matrix);tex.needsUpdate=true;last='';
     },dispose(){geometry.dispose();material.dispose();tex.dispose();}};
   }
-  window.FlintSplats=Object.freeze({attach,shared});
+  if (typeof module !== "undefined" && module.exports) module.exports = {poseRange};
+  else window.FlintSplats=Object.freeze({attach,shared});
 })();

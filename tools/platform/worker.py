@@ -88,6 +88,9 @@ def sandbox(work, inputs, operation):
         str(HERE / "pipelines.py"),
         "/engine/pipelines.py",
         "--ro-bind",
+        str(HERE / "web/site-elements.json"),
+        "/engine/site-elements.json",
+        "--ro-bind",
         str(HERE / "aerial.py"),
         "/engine/aerial.py",
         "--ro-bind",
@@ -192,6 +195,17 @@ def save_checkpoint(folder, job_id):
     if not row:
         return
     spec = json.loads(row["spec"])
+    if spec["operation"] == "dense":
+        directory = work / "dense"
+        saved = store.ROOT / "dense-resume" / job_id
+        if (
+            row["state"] != "done"
+            and directory.exists()
+            and stat.S_ISDIR(directory.lstat().st_mode)
+            and not saved.exists()
+        ):
+            directory.rename(saved)
+        return
     if spec["operation"] == "gaussian":
         if row["state"] in ("done", "partial"):
             return
@@ -267,6 +281,12 @@ def execute(job):
         work.mkdir(parents=True)
         inputs.mkdir()
         spec = json.loads(job["spec"])
+        disk = DISK
+        if spec["operation"] == "dense":
+            disk = int(os.getenv("FLINT_DENSE_JOB_DISK", str(DISK)))
+            saved = store.ROOT / "dense-resume" / key
+            if saved.exists() and stat.S_ISDIR(saved.lstat().st_mode):
+                saved.rename(work / "dense")
         with store.db() as conn:
             checkpoint = conn.execute(
                 "SELECT stage,digest FROM checkpoints JOIN assets ON asset=assets.id WHERE job=? AND project=?",
@@ -301,7 +321,11 @@ def execute(job):
                 keys = manifest["assets"]
                 spec["capture_manifest"] = manifest
             else:
-                keys = [spec["logo"]] if spec.get("logo") else []
+                keys = (
+                    [spec["model"]]
+                    if spec["operation"] == "scale"
+                    else ([spec["logo"]] if spec.get("logo") else [])
+                )
             spec["inputs"] = []
             for key_id in keys:
                 item = dict(
@@ -408,7 +432,7 @@ def execute(job):
                     raise ValueError("Processing time limit reached")
                 if (
                     shutil.disk_usage(folder).free < store.FREE_RESERVE
-                    or work_bytes(work) > DISK
+                    or work_bytes(work) > disk
                 ):
                     raise ValueError("Processing storage limit reached")
                 with (folder / "run.log").open("rb") as progress:

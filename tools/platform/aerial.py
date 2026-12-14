@@ -354,3 +354,50 @@ def terrain_tiles(spec, inputs):
         "source_faces": len(faces),
         **spec["survey_evidence"],
     }
+
+
+def site_plan(spec, inputs):
+    presets = json.loads(Path("/engine/site-elements.json").read_text())
+    scene = trimesh.load_scene(spec["survey_path"], file_type="glb", process=False)
+    lo, hi = scene.bounds
+    for i, placement in enumerate(spec["elements"]):
+        pos = np.asarray(placement["position"], float)
+        if np.any(pos < lo - 0.5) or np.any(pos > hi + 0.5):
+            raise ValueError("Placement outside survey bounds")
+        for index, (shape, dimensions, center, color) in enumerate(
+            presets[placement["kind"]]["parts"]
+        ):
+            if shape == "box":
+                mesh = trimesh.creation.box(dimensions)
+            elif shape == "sphere":
+                mesh = trimesh.creation.icosphere(subdivisions=2)
+                mesh.apply_scale(np.asarray(dimensions) / 2)
+            else:
+                mesh = trimesh.creation.cylinder(
+                    radius=dimensions[0] / 2, height=dimensions[1], sections=24
+                )
+                mesh.apply_transform(
+                    trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
+                )
+            mesh.visual.face_colors = list(bytes.fromhex(color[1:])) + [255]
+            mesh.apply_translation(center)
+            mesh.apply_transform(
+                trimesh.transformations.rotation_matrix(
+                    np.radians(placement["yaw"]), [0, 1, 0]
+                )
+            )
+            mesh.apply_translation(pos)
+            scene.add_geometry(mesh, node_name=f"{placement['kind']}_{i}_{index}")
+    scene.export(OUT / "proposal.glb")
+    (OUT / "operations.json").write_text(
+        json.dumps(
+            {"version": 1, "survey": spec["survey"], "elements": spec["elements"]}
+        )
+    )
+    return {
+        "representation": "conceptual site proposal",
+        "mesh_units": "m",
+        "original_survey": spec["survey"],
+        "placements": len(spec["elements"]),
+        **spec["survey_evidence"],
+    }

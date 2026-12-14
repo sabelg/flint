@@ -27,6 +27,20 @@ async function main() {
   const files = manifest.files;
   metrics = manifest.metrics;
   const presentation = manifest.presentation || {};
+  const terrainMode = Boolean(
+    metrics.surface ||
+      presentation.survey ||
+      presentation.kind === "terrain" ||
+      ["tiles", "aerial", "site_plan", "terrain"].includes(
+        presentation.operation,
+      ),
+  );
+  const homeView = presentation.opening_view || metrics.opening_view;
+  const sceneUp = new T.Vector3(...(homeView?.up || [0, 1, 0])).normalize();
+  const basis = new T.Quaternion().setFromUnitVectors(
+    new T.Vector3(0, 1, 0),
+    sceneUp,
+  );
   const renderer = new T.WebGLRenderer({
     canvas,
     antialias: true,
@@ -36,12 +50,14 @@ async function main() {
   renderer.setClearColor(0x293b38);
   const scene = new T.Scene(),
     cam = new T.PerspectiveCamera(
-      metrics.opening_view?.vertical_fov_deg || 44,
+      homeView?.vertical_fov_deg || 44,
       1,
       0.001,
       10000,
     );
-  if (metrics.opening_view) cam.up.fromArray(metrics.opening_view.up);
+  cam.up.copy(sceneUp);
+  if (metrics.opening_view)
+    el("angle").add(new Option("Cámara fotográfica", "capture"));
   const orbit = new OrbitControls(cam, canvas);
   const bounds = new T.Box3(),
     center = new T.Vector3();
@@ -68,10 +84,6 @@ async function main() {
   new ResizeObserver(resize).observe(canvas);
   orbit.addEventListener("change", draw);
   function frame(view = "home") {
-    const terrain =
-      metrics.surface ||
-      metrics.mesh_units === "m" ||
-      presentation.kind === "terrain";
     const direction = {
       front: [0, 0, 1],
       rear: [0, 0, -1],
@@ -81,13 +93,15 @@ async function main() {
     };
     const home = metrics.diameter_mm
       ? [0.15, 0.16, -1]
-      : terrain
+      : terrainMode
         ? [0.48, 0.85, 0.7]
         : presentation.kind === "automotive"
           ? [0.75, 0.28, 1]
           : [1, 0.4, 1];
-    const axis = new T.Vector3(...(direction[view] || home)).normalize();
-    cam.up.set(0, 1, 0);
+    const axis = new T.Vector3(...(direction[view] || home))
+      .applyQuaternion(basis)
+      .normalize();
+    cam.up.copy(sceneUp);
     orbit.target.copy(center);
     cam.position.copy(center).add(axis);
     cam.lookAt(center);
@@ -111,10 +125,17 @@ async function main() {
             );
           }
     cam.position.copy(center).addScaledVector(axis, distance);
-    if (view === "home" && metrics.opening_view) {
-      cam.up.fromArray(metrics.opening_view.up);
-      cam.position.fromArray(metrics.opening_view.eye);
-      orbit.target.fromArray(metrics.opening_view.target);
+    const chosen =
+      view === "home"
+        ? homeView
+        : view === "capture"
+          ? metrics.opening_view
+          : null;
+    cam.fov = chosen?.vertical_fov_deg || homeView?.vertical_fov_deg || 44;
+    if (chosen) {
+      cam.up.fromArray(chosen.up);
+      cam.position.fromArray(chosen.eye);
+      orbit.target.fromArray(chosen.target);
     }
     cam.near = Math.max(0.00001, size / 10000);
     cam.far = Math.max(distance * 6, size * 120);
@@ -247,10 +268,7 @@ async function main() {
   }
   el("look").onchange = (e) => look(e.target.value);
   look(
-    splat ||
-      presentation.appearance === "photo" ||
-      metrics.surface ||
-      metrics.mesh_units === "m"
+    splat || presentation.appearance === "photo" || terrainMode
       ? "photo"
       : metrics.diameter_mm
         ? "product"
@@ -348,6 +366,15 @@ async function main() {
     }
     orbit.addEventListener("change", regions);
   }
+  let scaling = false;
+  el("scaleRef").hidden =
+    !glb || !!splat || terrainMode || !!metrics.diameter_mm;
+  el("scaleRef").onclick = () => {
+    scaling = true;
+    measuring = true;
+    measurement = null;
+    el("pick").textContent = "Elige los extremos de una distancia conocida";
+  };
   let measurement = null,
     measuring = false;
   if (metrics.diameter_mm || metrics.mesh_units === "m" || metrics.surface) {
@@ -472,28 +499,48 @@ async function main() {
     cursor = 0;
   const buildings = new T.Group();
   scene.add(buildings);
+  const presets = terrainMode
+    ? await (await fetch("/ui/site-elements.json")).json()
+    : {};
+  for (const [kind, v] of Object.entries(presets))
+    el("element").add(new Option(v.label, kind));
+  function asElement(item) {
+    return Array.isArray(item)
+      ? { kind: "house", position: item, yaw: 0 }
+      : item;
+  }
   function proposals() {
     for (const old of [...buildings.children]) {
       old.geometry.dispose();
       old.material.dispose();
       buildings.remove(old);
     }
-    for (const pos of placements.slice(0, cursor)) {
-      const box = new T.Mesh(
-        new T.BoxGeometry(8, 4, 6),
-        new T.MeshStandardMaterial({ color: 0xdcb989 }),
-      );
-      box.position.fromArray(pos);
-      box.position.y += 2;
-      box.name = "Casa conceptual · 8 × 6 m";
-      buildings.add(box);
+    for (const entry of placements.slice(0, cursor)) {
+      const { kind, position, yaw } = asElement(entry);
+      for (const [shape, dims, offset, color] of presets[kind]?.parts || []) {
+        const geom =
+          shape === "box"
+            ? new T.BoxGeometry(...dims)
+            : shape === "sphere"
+              ? new T.SphereGeometry(1, 18, 12)
+              : new T.CylinderGeometry(dims[0] / 2, dims[0] / 2, dims[1], 24);
+        if (shape === "sphere") geom.scale(...dims.map((v) => v / 2));
+        const part = new T.Mesh(geom, new T.MeshStandardMaterial({ color }));
+        part.position
+          .fromArray(offset)
+          .applyAxisAngle(new T.Vector3(0, 1, 0), T.MathUtils.degToRad(yaw))
+          .add(new T.Vector3(...position));
+        part.rotation.y = T.MathUtils.degToRad(yaw);
+        buildings.add(part);
+      }
     }
+    el("saveProposal").hidden = !cursor || !presentation.survey;
     try {
       localStorage.setItem(historyKey, JSON.stringify({ placements, cursor }));
     } catch {}
     draw();
   }
-  if (metrics.surface || metrics.mesh_units === "m") {
+  if (terrainMode) {
     el("proposal").hidden = false;
     try {
       const saved = JSON.parse(localStorage.getItem(historyKey));
@@ -526,6 +573,19 @@ async function main() {
   } catch {
     /* The SDK handshake supplies a cross-origin parent. */
   }
+  el("saveProposal").onclick = () => {
+    if (parentOrigin && parent !== window)
+      parent.postMessage(
+        {
+          type: "flint-proposal",
+          job,
+          survey: presentation.survey,
+          elements: placements.slice(0, cursor).map(asElement),
+        },
+        parentOrigin,
+      );
+    else el("pick").textContent = "Abre la propuesta en Studio para guardar";
+  };
   if (design && model) {
     let wall;
     model.traverse((o) => {
@@ -644,14 +704,44 @@ async function main() {
         measurement = hit.point.clone();
         el("pick").textContent = "Selecciona el segundo punto";
       } else {
-        el("pick").textContent =
-          measurement.distanceTo(hit.point).toFixed(3) + " m";
+        if (scaling) {
+          scaling = false;
+          const raw = window.prompt(
+            "Longitud medida entre los dos puntos (mm)",
+          );
+          const distance = Number(raw?.replace(",", "."));
+          if (
+            Number.isFinite(distance) &&
+            distance > 0 &&
+            parentOrigin &&
+            parent !== window
+          ) {
+            parent.postMessage(
+              {
+                type: "flint-scale",
+                job,
+                model: files[glb],
+                point_a: measurement.toArray(),
+                point_b: hit.point.toArray(),
+                distance_mm: distance,
+              },
+              parentOrigin,
+            );
+            el("pick").textContent = "Referencia enviada";
+          }
+        } else
+          el("pick").textContent =
+            measurement.distanceTo(hit.point).toFixed(3) + " m";
         measuring = false;
       }
       return;
     }
     if (placing) {
-      placements.splice(cursor, Infinity, hit.point.toArray());
+      placements.splice(cursor, Infinity, {
+        kind: el("element").value,
+        position: hit.point.toArray(),
+        yaw: 0,
+      });
       cursor++;
       placing = false;
       proposals();
@@ -665,7 +755,9 @@ async function main() {
     if (e.data.command === "frame") frame();
     if (
       e.data.command === "camera" &&
-      ["home", "front", "rear", "side", "top", "iso"].includes(e.data.value)
+      ["home", "front", "rear", "side", "top", "iso", "capture"].includes(
+        e.data.value,
+      )
     )
       frame(e.data.value);
     if (e.data.command === "lighting") look(e.data.value);

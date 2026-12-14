@@ -142,12 +142,15 @@
       ><select hidden id="part" aria-label="Componente"></select
       ><button id="dragDesign" hidden aria-pressed="false">Mover diseño</button
       ><button id="saveDesign" hidden>Guardar posición</button
+      ><button hidden id="scaleRef">Calibrar escala</button
       ><button hidden id="measure">Medir</button>
       <label hidden id="anim"
         >Apertura
         <input id="progress" type="range" min="0" max="100" value="0" /></label
       ><span id="proposal" hidden
-        ><button id="place">Colocar casa conceptual</button>
+        ><select id="element" aria-label="Elemento conceptual"></select
+        ><button id="place">Colocar</button
+        ><button id="saveProposal" hidden>Guardar propuesta</button>
         <button id="undo">Deshacer</button>
         <button id="redo">Rehacer</button></span
       ><span id="pick"></span>

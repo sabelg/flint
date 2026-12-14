@@ -139,6 +139,112 @@ class PlatformIntegration(unittest.TestCase):
             404,
         )
 
+    def test_phase2_review_and_capture_isolation(self):
+        c, h, b = self.client, self.keys["a"], self.keys["b"]
+        project = c.post("/v1/projects", headers=h, json={"name": "Phase II"}).json()[
+            "id"
+        ]
+        base = f"/v1/projects/{project}"
+        json_asset = c.post(
+            base + "/assets?name=pose.json", headers=h, content=b'{"frame":1}'
+        ).json()["id"]
+        self.assertEqual(
+            c.post(
+                base + "/assets?name=broken.json", headers=h, content=b"invalid"
+            ).status_code,
+            422,
+        )
+        caps = [
+            c.post(
+                base + "/captures",
+                headers=h,
+                json={
+                    "kind": "object",
+                    "source": source,
+                    "license": "test fixture",
+                    "assets": [json_asset],
+                },
+            ).json()["id"]
+            for source in ("first", "second")
+        ]
+        merged = c.post(
+            base + "/capture-merges", headers=h, json={"captures": caps}
+        ).json()["id"]
+        self.assertEqual(
+            c.get(base + "/captures/" + merged, headers=h).json()["metadata"][
+                "parent_captures"
+            ],
+            caps,
+        )
+        self.assertEqual(
+            c.post(
+                base + "/capture-merges", headers=b, json={"captures": caps}
+            ).status_code,
+            404,
+        )
+        key = c.post(base + "/articulation-control", headers=h, json={}).json()["id"]
+        self.worker.execute(self.worker.claim())
+        path = base + "/jobs/" + key
+
+        def picture(fmt):
+            data = io.BytesIO()
+            Image.new("RGB", (12, 12), "green").save(data, format=fmt)
+            return c.post(
+                base + "/assets?name=fixture." + fmt.lower(),
+                headers=h,
+                content=data.getvalue(),
+            ).json()["id"]
+
+        evidence = {
+            "assessment": "conceptual",
+            "observation": "Controlled test",
+            "renderer": "Fixture",
+            "comparison": picture("PNG"),
+            "orbit": picture("WEBP"),
+            "load_seconds": 1,
+        }
+        self.assertEqual(
+            c.post(path + "/visual-reviews", headers=b, json=evidence).status_code, 404
+        )
+        self.assertEqual(
+            c.post(path + "/visual-reviews", headers=h, json=evidence).status_code, 201
+        )
+        self.assertEqual(
+            c.get(path, headers=h).json()["assessment"]["validation"],
+            "visually_reviewed",
+        )
+        ticket = (
+            c.post(path + "/viewer-ticket", headers=h, json={})
+            .json()["viewer"]
+            .split("#")[-1]
+        )
+        self.assertEqual(
+            c.get(
+                base + "/assets/" + evidence["orbit"],
+                headers={"X-Flint-Viewer": ticket},
+            ).status_code,
+            404,
+        )
+
+    def test_brush_checkpoint_completeness(self):
+        from pathlib import Path
+
+        from .brush_checkpoint import vertex_count
+
+        fields = ["x", "y", "z", "f_dc_0", "rot_0", "scale_0", "opacity"]
+        header = (
+            "ply\nformat binary_little_endian 1.0\nelement vertex 2\n"
+            + "".join(f"property float {name}\n" for name in fields)
+            + "end_header\n"
+        )
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "model_1000.ply"
+            data = header.encode() + bytes(len(fields) * 2 * 4)
+            path.write_bytes(data)
+            self.assertEqual(vertex_count(path), 2)
+            path.write_bytes(data[:-1])
+            self.assertEqual(vertex_count(path), 0)
+
     def test_registered_depth_metric_cloud(self):
         import numpy as np
         import trimesh

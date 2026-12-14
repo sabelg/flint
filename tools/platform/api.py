@@ -42,6 +42,7 @@ Profile = Literal[
 ]
 Kind = Literal["object", "automotive", "terrain", "architecture"]
 TYPES = {
+    ".json": "application/json",
     ".ply": "application/octet-stream",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
@@ -49,6 +50,7 @@ TYPES = {
     ".tif": "image/tiff",
     ".tiff": "image/tiff",
     ".glb": "model/gltf-binary",
+    ".webp": "image/webp",
     ".mov": "video/quicktime",
     ".mp4": "video/mp4",
     ".dng": "image/x-adobe-dng",
@@ -74,6 +76,23 @@ class Capture(Model):
     coordinate_system: Label | None = None
     vertical_reference: Label | None = None
     metadata: dict = Field(default_factory=dict)
+
+
+class OpeningView(Model):
+    eye: tuple[float, float, float]
+    target: tuple[float, float, float]
+    up: tuple[float, float, float]
+    vertical_fov_deg: float = Field(default=45, ge=12, le=100)
+
+
+class VisualReview(Model):
+    assessment: Literal["partial", "reference", "experimental", "conceptual"]
+    observation: Label
+    comparison: Id
+    orbit: Id
+    renderer: Label
+    load_seconds: float = Field(ge=0, le=3600)
+    orbit_fps: float | None = Field(default=None, gt=0, le=2000)
 
 
 class Priority(Model):
@@ -155,6 +174,26 @@ class SurveyControl(Model):
     source: Label
     fit: list[ControlPoint] = Field(min_length=3, max_length=200)
     check: list[ControlPoint] = Field(min_length=1, max_length=200)
+
+
+class SiteElement(Model):
+    kind: Literal["house", "pool", "wall", "path", "tree"]
+    position: tuple[float, float, float]
+    yaw: float = Field(default=0, ge=-180, le=180)
+
+
+class SitePlan(Model):
+    survey: Id
+    elements: list[SiteElement] = Field(min_length=1, max_length=128)
+
+
+class MetricScale(Model):
+    source_job: Id
+    model: Id
+    point_a: tuple[float, float, float]
+    point_b: tuple[float, float, float]
+    distance_mm: float = Field(gt=0, le=100000000)
+    reference: Label
 
 
 class TileStudy(Model):
@@ -423,6 +462,17 @@ async def upload(
         temp.flush()
         temp.seek(0)
         prefix = temp.read(32)
+        if ext == ".webp" and not (prefix[:4] == b"RIFF" and prefix[8:12] == b"WEBP"):
+            raise HTTPException(422, "Invalid WebP header")
+        if ext == ".json":
+            if os.fstat(temp.fileno()).st_size > 2 << 20:
+                raise HTTPException(413, "Metadata JSON exceeds two MiB")
+            temp.seek(0)
+            try:
+                if not isinstance(json.load(temp), (dict, list)):
+                    raise HTTPException(422, "Metadata must be a JSON object or array")
+            except (ValueError, UnicodeError, RecursionError) as exc:
+                raise HTTPException(422, "Invalid metadata JSON") from exc
         signatures = {
             "image/jpeg": (b"\xff\xd8\xff",),
             "image/png": (b"\x89PNG\r\n\x1a\n",),
@@ -509,6 +559,13 @@ def enqueue(project, operation, body):
                 or src["capture"] != spec["capture"]
             ):
                 raise HTTPException(422, "Mask job must match the selected capture")
+        if operation == "scale":
+            source = one(conn, "jobs", project, spec["source_job"])
+            result = json.loads(source["result"] or "{}")
+            if spec["model"] not in [
+                v for k, v in result.get("files", {}).items() if k.endswith(".glb")
+            ]:
+                raise HTTPException(422, "Choose a GLB from this source job")
         if spec.get("survey"):
             original = one(conn, "jobs", project, spec["survey"])
             result = json.loads(original["result"] or "{}")
@@ -564,6 +621,16 @@ def enqueue(project, operation, body):
 @app.post("/v1/projects/{project}/depth-clouds", status_code=202)
 def depth_cloud(body: DepthCapture, project: OwnedProject):
     return enqueue(project, "depth", body)
+
+
+@app.post("/v1/projects/{project}/metric-models", status_code=202)
+def scale_model(body: MetricScale, project: OwnedProject):
+    return enqueue(project, "scale", body)
+
+
+@app.post("/v1/projects/{project}/terrain-proposals", status_code=202)
+def terrain_proposal(body: SitePlan, project: OwnedProject):
+    return enqueue(project, "site_plan", body)
 
 
 @app.post("/v1/projects/{project}/terrain-tiles", status_code=202)
@@ -721,6 +788,8 @@ def job_view(row, conn=None):
         "reconstruction": "sparse_landmarks",
         "dense": "dense_photographic_mesh",
         "tiles": "tiled_survey",
+        "site_plan": "conceptual_survey_proposal",
+        "scale": "model_with_reference_scale",
         "video": "selected_frames",
         "gaussian": "gaussian_splats",
         "aerial": "interpolated_surface",
@@ -743,7 +812,77 @@ def job_view(row, conn=None):
         if op in ("analysis", "reconstruction")
         else "unrated",
     }
+    if conn is not None:
+        review = conn.execute(
+            "SELECT id,report FROM visual_reviews WHERE project=? AND job=? ORDER BY created DESC LIMIT 1",
+            (row["project"], row["id"]),
+        ).fetchone()
+        if review:
+            info = json.loads(review["report"])
+            data["visual_review"] = {"id": review["id"], **info}
+            data["assessment"].update(
+                quality=info["assessment"], validation="visually_reviewed"
+            )
     return data
+
+
+@app.post("/v1/projects/{project}/jobs/{key}/opening-views", status_code=201)
+def opening_view(body: OpeningView, key: Id, project: OwnedProject):
+    import math
+
+    direction = [a - b for a, b in zip(body.eye, body.target)]
+    if (
+        not 1e-9 < math.hypot(*direction) < 1e12
+        or not 0.999 < math.hypot(*body.up) < 1.001
+        or abs(sum(a * b for a, b in zip(direction, body.up)))
+        > 0.9999 * math.hypot(*direction)
+    ):
+        raise HTTPException(
+            422, "Supply a finite camera with an orthogonalizable unit up vector"
+        )
+    with store.db(True) as conn:
+        row = one(conn, "jobs", project, key)
+        result = json.loads(row["result"] or "{}")
+        if not result or not visual_files(result):
+            raise HTTPException(422, "Choose a viewable job")
+        encoded = body.model_dump_json()
+        uid = store.uid()
+        conn.execute(
+            "INSERT INTO opening_views VALUES(?,?,?,?,?) ON CONFLICT(project,job,camera) DO UPDATE SET created=excluded.created",
+            (uid, project, key, encoded, time.time()),
+        )
+        saved = conn.execute(
+            "SELECT id FROM opening_views WHERE project=? AND job=? AND camera=?",
+            (project, key, encoded),
+        ).fetchone()
+        return {"id": saved[0]}
+
+
+@app.post("/v1/projects/{project}/jobs/{key}/visual-reviews", status_code=201)
+def record_visual_review(body: VisualReview, key: Id, project: OwnedProject):
+    with store.db(True) as conn:
+        row = one(conn, "jobs", project, key)
+        if row["state"] not in ("done", "partial"):
+            raise HTTPException(409, "Review requires a published result")
+        for asset, types in (
+            (body.comparison, ("image/png", "image/jpeg")),
+            (body.orbit, ("image/webp",)),
+        ):
+            if one(conn, "assets", project, asset)["media"] not in types:
+                raise HTTPException(422, "Unexpected evidence media")
+        encoded = body.model_dump_json()
+        found = conn.execute(
+            "SELECT id FROM visual_reviews WHERE project=? AND job=? AND report=?",
+            (project, key, encoded),
+        ).fetchone()
+        if found:
+            return {"id": found[0]}
+        review_id = store.uid()
+        conn.execute(
+            "INSERT INTO visual_reviews VALUES(?,?,?,?,?)",
+            (review_id, project, key, encoded, time.time()),
+        )
+        return {"id": review_id}
 
 
 @app.get("/v1/projects/{project}/jobs")
@@ -874,6 +1013,12 @@ def view_manifest(project: Id, key: Id, req: Request):
             if meta.get("appearance") in ("photo", "studio")
             else None,
         }
+        saved = conn.execute(
+            "SELECT camera FROM opening_views WHERE project=? AND job=? ORDER BY created DESC LIMIT 1",
+            (project, key),
+        ).fetchone()
+        if saved:
+            presentation["opening_view"] = json.loads(saved[0])
         if meta.get("role") == "honda":
             presentation["appearance"] = "photo"
         if spec["operation"] == "dense":
@@ -891,6 +1036,10 @@ def view_manifest(project: Id, key: Id, req: Request):
             presentation["title"] = "Honda · exterior RGB-D parcial"
         if meta.get("role") == "concept":
             presentation["title"] = "Concepto articulado · CC BY 4.0"
+        if spec["operation"] == "tiles":
+            presentation["survey"] = spec["survey"]
+        if "survey.glb" in result["files"]:
+            presentation["survey"] = key
         if spec["operation"] == "customization":
             presentation["design"] = {
                 k: spec.get(k, 0)
