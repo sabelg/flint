@@ -1,0 +1,90 @@
+{
+  "id": "cli-synthetic",
+  "license": "Control local",
+  "default": "photo",
+  "input_digest": "473a5cde03e5bc6d",
+  "camera": {
+    "target": [
+      0.1068758911979979,
+      -0.5854271242036948,
+      0.13754193948960936
+    ],
+    "offset": [
+      3.4670739233493806,
+      1.3001527212560176,
+      3.5537507714331147
+    ]
+  },
+  "variants": {
+    "photo": {
+      "label": "Reconstrucción fotográfica",
+      "glb": "/visuals/runs/cli-synthetic-473a5cde03e5bc6d-24/photo.glb",
+      "triangles": 52112,
+      "bytes": 6860624,
+      "source": "Flint capture control",
+      "photos": 24,
+      "method": "calibrated silhouette carving and multi-view texture projection",
+      "caption": "Flint capture control · 24 fotografías calibradas.",
+      "limits": "Exterior por siluetas. Concavidades y superficies ocultas carecen de verificación."
+    }
+  },
+  "model_sha256": "ff66a5f0fa513fd7d81c681eae6b3777bc622745c2a6e522366c43b32415ee53",
+  "coverage": {
+    "views": 24,
+    "azimuth_count_30deg": [
+      1,
+      1,
+      3,
+      3,
+      3,
+      1,
+      2,
+      3,
+      3,
+      1,
+      2,
+      1
+    ],
+    "max_azimuth_gap_degrees": 25.87229232075734,
+    "median_azimuth_gap_degrees": 10.257635066927108,
+    "min_elevation_degrees": 9.634045828278552,
+    "max_elevation_degrees": 18.139463038402337,
+    "missing_sectors": []
+  },
+  "validation": {
+    "held_out": [
+      {
+        "image": "images/frame_00004.jpg",
+        "iou": 0.9206834913806162
+      },
+      {
+        "image": "images/frame_00014.jpg",
+        "iou": 0.9407930971176794
+      },
+      {
+        "image": "images/frame_00024.jpg",
+        "iou": 0.9621308799525152
+      },
+      {
+        "image": "images/frame_00034.jpg",
+        "iou": 0.9440124416796267
+      },
+      {
+        "image": "images/frame_00044.jpg",
+        "iou": 0.9475430605411601
+      },
+      {
+        "image": "images/frame_00054.jpg",
+        "iou": 0.9319032405294386
+      },
+      {
+        "image": "images/frame_00064.jpg",
+        "iou": 0.8837071669527135
+      }
+    ],
+    "mask_iou": 0.9329676254505356
+  },
+  "scale": "relative",
+  "poses": "COLMAP",
+  "system": "macOS-27.2.1-arm64-arm-64bit-Mach-O"
+}
