@@ -198,6 +198,7 @@ form("customform", async () => {
   setTab("resultados");
 });
 const names = {
+  depth: "Nube RGB-D calibrada",
   customization: "Diseño cilíndrico",
   analysis: "Análisis de captura",
   reconstruction: "Fotogrametría",

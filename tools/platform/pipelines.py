@@ -706,9 +706,10 @@ def main():
     OUT.mkdir(exist_ok=True)
     start = time.monotonic()
     from aerial import aerial
-    from models import hinge, imported
+    from models import depth_cloud, hinge, imported
 
     funcs = {
+        "depth": depth_cloud,
         "aerial": aerial,
         "model": imported,
         "articulation": hinge,

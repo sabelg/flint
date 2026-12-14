@@ -7,8 +7,74 @@ from pathlib import Path
 
 import numpy as np
 import trimesh
+from PIL import Image
 
 OUT = Path("output")
+
+
+def depth_cloud(spec, inputs):
+    paths = {item["id"]: item["path"] for item in inputs}
+    xyz, colors, valid_counts = [], [], []
+    stride = spec["pixel_stride"]
+    for frame in spec["frames"]:
+        if frame["color"] not in paths or frame["depth"] not in paths:
+            raise ValueError("RGB and depth must belong to the selected capture")
+        pose = np.array(frame["camera_to_world"], dtype=float)
+        rotation = pose[:3, :3]
+        if (
+            not np.allclose(pose[3], [0, 0, 0, 1], atol=1e-6)
+            or not np.allclose(rotation.T @ rotation, np.eye(3), atol=1e-5)
+            or not np.isclose(np.linalg.det(rotation), 1, atol=1e-5)
+        ):
+            raise ValueError("Expected a rigid camera-to-world transform in metres")
+        with (
+            Image.open(paths[frame["depth"]], formats=["PNG"]) as dep,
+            Image.open(paths[frame["color"]], formats=["PNG", "JPEG"]) as rgb,
+        ):
+            if (
+                dep.mode != "I;16"
+                or rgb.size != dep.size
+                or dep.width * dep.height > 32_000_000
+            ):
+                raise ValueError(
+                    "Supply a rectified, registered RGB image and matching 16-bit depth PNG"
+                )
+            if ((dep.width + stride - 1) // stride) * (
+                (dep.height + stride - 1) // stride
+            ) + sum(valid_counts) > 1_000_000:
+                raise ValueError(
+                    "Increase pixel_stride to stay within the point budget"
+                )
+            depth = np.asarray(dep)[::stride, ::stride]
+            rows, cols = np.nonzero(depth)
+            z = depth[rows, cols].astype(float) * spec["metres_per_unit"]
+            u, v = cols * stride, rows * stride
+            local = np.column_stack(
+                (
+                    (u - frame["cx"]) * z / frame["fx"],
+                    (v - frame["cy"]) * z / frame["fy"],
+                    z,
+                )
+            )
+            xyz.append(local @ rotation.T + pose[:3, 3])
+            colors.append(np.asarray(rgb.convert("RGB"))[v, u])
+            valid_counts.append(len(rows))
+    if not sum(valid_counts):
+        raise ValueError("No valid depth samples")
+    vertices = np.concatenate(xyz)
+    cloud = trimesh.points.PointCloud(vertices, colors=np.concatenate(colors))
+    cloud.export(OUT / "depth.ply")
+    cloud.export(OUT / "depth.glb")
+    return {
+        "representation": "measured axial depth samples",
+        "coordinate_system": spec["coordinate_system"],
+        "units": "m",
+        "points": len(vertices),
+        "frame_counts": valid_counts,
+        "bounds_m": [vertices.min(0).tolist(), vertices.max(0).tolist()],
+        "pixel_stride": stride,
+        "scale_source": "supplied depth units and calibrated poses",
+    }
 
 
 def imported(spec, inputs):

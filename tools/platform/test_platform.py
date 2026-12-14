@@ -136,6 +136,71 @@ class PlatformIntegration(unittest.TestCase):
             404,
         )
 
+    def test_registered_depth_metric_cloud(self):
+        import numpy as np
+        import trimesh
+
+        c, headers = self.client, self.keys["a"]
+        project = c.post(
+            "/v1/projects", headers=headers, json={"name": "Depth fixture"}
+        ).json()["id"]
+        base = f"/v1/projects/{project}"
+
+        def upload(array, name):
+            stream = io.BytesIO()
+            Image.fromarray(array).save(stream, format="PNG")
+            return c.post(
+                base + "/assets?name=" + name,
+                headers=headers,
+                content=stream.getvalue(),
+            ).json()["id"]
+
+        depth = upload(np.array([[1000, 0], [2000, 1000]], dtype="uint16"), "depth.png")
+        color = upload(np.full((2, 2, 3), 128, dtype="uint8"), "registered.png")
+        cap = c.post(
+            base + "/captures",
+            headers=headers,
+            json=dict(
+                kind="object",
+                source="synthetic calibration",
+                license="test control",
+                assets=[depth, color],
+            ),
+        ).json()["id"]
+        pose = np.eye(4)
+        pose[0, 3] = 10
+        frame = dict(
+            depth=depth,
+            color=color,
+            fx=2,
+            fy=2,
+            cx=0,
+            cy=0,
+            camera_to_world=pose.tolist(),
+        )
+        request = dict(
+            capture=cap,
+            frames=[frame],
+            coordinate_system="metric fixture",
+            pixel_stride=1,
+            metres_per_unit=0.001,
+        )
+        job = c.post(base + "/depth-clouds", headers=headers, json=request).json()["id"]
+        self.worker.execute(self.worker.claim())
+        row = c.get(base + "/jobs/" + job, headers=headers).json()
+        self.assertEqual(row["state"], "done", row["error"])
+        files = row["result"]["files"]
+        cloud = trimesh.load(
+            io.BytesIO(
+                c.get(base + "/assets/" + files["depth.ply"], headers=headers).content
+            ),
+            file_type="ply",
+        )
+        np.testing.assert_allclose(
+            cloud.vertices, [[10, 0, 1], [10, 1, 2], [10.5, 0.5, 1]]
+        )
+        self.assertEqual(row["result"]["metrics"]["frame_counts"], [3])
+
     def test_ground_control_with_independent_check(self):
         from .aerial import ground_alignment
 

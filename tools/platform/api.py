@@ -93,6 +93,25 @@ class Reconstruction(Analysis):
     max_features: int | None = Field(default=None, ge=800, le=10000)
 
 
+class DepthFrame(Model):
+    depth: Id
+    color: Id
+    fx: float = Field(gt=0)
+    fy: float = Field(gt=0)
+    cx: float
+    cy: float
+    camera_to_world: list[tuple[float, float, float, float]] = Field(
+        min_length=4, max_length=4
+    )
+
+
+class DepthCapture(Analysis):
+    metres_per_unit: float = Field(gt=0, le=1)
+    coordinate_system: Label
+    frames: list[DepthFrame] = Field(min_length=1, max_length=64)
+    pixel_stride: int = Field(default=4, ge=1, le=64)
+
+
 class GaussianStudy(Model):
     reconstruction: Id
     quality: Literal["preview", "standard", "ultra"] = "standard"
@@ -280,7 +299,8 @@ def capabilities():
             "photogrammetry": "COLMAP sparse CPU"
             if os.getenv("FLINT_COLMAP")
             else "unavailable",
-            "aerial": "GPS-aligned sparse mesh, surface and ortho GeoTIFF",
+            "rgbd": "registered RGB and calibrated 16-bit axial PNG depth to metric PLY/GLB",
+            "aerial": "GPS or ground-control aligned sparse mesh, surface and ortho GeoTIFF",
             "gaussian_training": "experimental Brush Vulkan"
             if os.getenv("FLINT_BRUSH")
             else "unavailable",
@@ -446,6 +466,11 @@ def enqueue(project, operation, body):
             (key, project, fingerprint, encoded, "queued", "queued", time.time()),
         )
     return {"id": key, "state": "queued"}
+
+
+@app.post("/v1/projects/{project}/depth-clouds", status_code=202)
+def depth_cloud(body: DepthCapture, project=Depends(owned)):
+    return enqueue(project, "depth", body)
 
 
 @app.post("/v1/projects/{project}/gaussian-splats", status_code=202)

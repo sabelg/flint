@@ -78,3 +78,5 @@ La prueba nativa aislada test_render_shaders_and_localized_vsm_invalidation de t
 ## Próximas prioridades
 
 Verificar el hardware y los drivers de la computadora de 128 GB, reproducir el gate completo en su plataforma, descargar sólo el control autorizado de HQ200 y cotejar el primer resultado con los baselines. El escaneo real mantiene huecos, reflejos dependientes de vista y ausencia de interior u otros estados mecánicos. La capa híbrida actual usa geometría para interacción y apariencia superpuesta. La oclusión mutua por componente, gaussianas articuladas y captura móvil guiada pertenecen a trabajo posterior. El alcance pendiente y la estrategia del servidor se encuentran en el [registro de estado](roadmap/pending/STATUS.md) y la [propuesta centralizada](roadmap/central-platform.md).
+
+El [informe del piloto en la ThinkStation](research/platform-pilot.md) registra el despliegue privado, la reconstrucción parcial del Honda y las métricas independientes del edificio.
