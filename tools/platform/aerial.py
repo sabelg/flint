@@ -112,7 +112,7 @@ def gps_alignment(views):
     )
 
 
-def aerial(spec, inputs):
+def aerial(spec, inputs, dense_points=None):
     previous = spec["derived"]
     report = json.loads(Path(previous["capture.json"]).read_text())
     frames = {r["sfm_name"]: r for r in report["images"] if r.get("sfm_name")}
@@ -153,7 +153,12 @@ def aerial(spec, inputs):
         scale, rot, offset, crs, evidence = ground_alignment(control)
     else:
         scale, rot, offset, crs, evidence = gps_alignment(views)
-    p = points[points[:, 3] <= 2, :3] * scale @ rot + offset
+    sample = (
+        points[points[:, 3] <= 2, :3]
+        if dense_points is None
+        else dense_points[:: max(1, int(np.ceil(len(dense_points) / 60000)))]
+    )
+    p = sample * scale @ rot + offset
     if len(p) < 30:
         raise ValueError("Insufficient supported landmarks")
     # Clip isolated horizontal outliers. Refuse large faces across gaps.
@@ -234,7 +239,9 @@ def aerial(spec, inputs):
         dst.write(elevation.reshape(height, width), 1)
         dst.update_tags(
             vertical_reference=evidence["vertical_reference"],
-            product="Sparse interpolated visible surface",
+            product="Sparse interpolated visible surface"
+            if dense_points is None
+            else "Photographic dense surface",
         )
     rgb = np.zeros((height * width, 3), np.uint8)
     rgb[valid] = color
@@ -262,11 +269,88 @@ def aerial(spec, inputs):
     )
     mesh.export(OUT / "survey.glb")
     return {
-        "representation": "orthoprojected sparse visible surface",
+        "representation": "orthoprojected sparse visible surface"
+        if dense_points is None
+        else "dense photographic visible surface",
         "mesh_units": "m",
         "crs": crs,
         **evidence,
         "origin_easting_northing_height": origin.tolist(),
         "grid_spacing_m": cell,
         "supported_cell_fraction": float(valid.mean()),
+    }
+
+
+def terrain_tiles(spec, inputs):
+    """Package a prior metric survey with a coarse overview and independently cropped tiles."""
+    mesh = trimesh.load(
+        spec["survey_path"], file_type="glb", force="mesh", process=False
+    )
+    vertices, faces, uv = (
+        np.asarray(mesh.vertices),
+        np.asarray(mesh.faces),
+        np.asarray(mesh.visual.uv),
+    )
+    mat = mesh.visual.material
+    atlas = getattr(mat, "baseColorTexture", None) or getattr(mat, "image", None)
+    if atlas is None:
+        raise ValueError("Survey lacks an orthophoto texture")
+    atlas = atlas.convert("RGB")
+    if not len(faces):
+        raise ValueError("Empty terrain")
+    lo = vertices.min(0)
+    span = np.maximum(vertices.max(0) - lo, 1e-8)
+    cells = np.clip(((vertices[faces].mean(1) - lo) / span * 4).astype(int), 0, 3)
+    tile_ids = cells[:, 0] + 4 * cells[:, 2]
+    tiles = []
+    for t in np.unique(tile_ids):
+        used, idx = np.unique(faces[tile_ids == t], return_inverse=True)
+        u = uv[used]
+        pixels = u * [atlas.width, atlas.height]
+        lower = np.maximum(0, np.floor(pixels.min(0) - 1)).astype(int)
+        upper = np.minimum(
+            [atlas.width, atlas.height], np.ceil(pixels.max(0) + 1)
+        ).astype(int)
+        if np.any(upper <= lower):
+            continue
+        cropped = atlas.crop(
+            (lower[0], atlas.height - upper[1], upper[0], atlas.height - lower[1])
+        )
+        tile = trimesh.Trimesh(vertices[used], idx.reshape(-1, 3), process=False)
+        tile.visual = trimesh.visual.TextureVisuals(
+            uv=(pixels - lower) / (upper - lower), image=cropped
+        )
+        file = f"tile-{int(t)}.glb"
+        tile.export(OUT / file)
+        tiles.append({"file": file, "bounds": tile.bounds.tolist()})
+    # Cluster adjacent vertices for the navigation overview. Full tiles preserve the measured surface.
+    _, idx = np.unique(
+        np.floor((vertices - lo) / span * [86, 24, 86]).astype(int),
+        axis=0,
+        return_inverse=True,
+    )
+    counts = np.bincount(idx)
+
+    def average(values):
+        return np.column_stack(
+            [np.bincount(idx, weights=col) / counts for col in values.T]
+        )
+
+    mapped = idx[faces]
+    keep = (
+        (mapped[:, 0] != mapped[:, 1])
+        & (mapped[:, 1] != mapped[:, 2])
+        & (mapped[:, 0] != mapped[:, 2])
+    )
+    overview = trimesh.Trimesh(average(vertices), mapped[keep], process=False)
+    atlas.thumbnail((512, 512))
+    overview.visual = trimesh.visual.TextureVisuals(uv=average(uv), image=atlas)
+    overview.export(OUT / "overview.glb")
+    return {
+        "representation": "multiresolution photographic survey",
+        "mesh_units": "m",
+        "tiles": tiles,
+        "overview_faces": len(overview.faces),
+        "source_faces": len(faces),
+        **spec["survey_evidence"],
     }

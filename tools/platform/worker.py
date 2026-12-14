@@ -12,6 +12,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from . import store
+from .brush_checkpoint import vertex_count
 
 HERE = Path(__file__).resolve().parent
 RAM = int(os.getenv("FLINT_JOB_RAM", str(4 << 30)))
@@ -19,6 +20,9 @@ DISK = int(os.getenv("FLINT_JOB_DISK", str(1 << 30)))
 TIMEOUT = int(os.getenv("FLINT_JOB_SECONDS", str(1800)))
 TYPES = {
     ".json": "application/json",
+    ".sh1": "application/octet-stream",
+    ".jpg": "image/jpeg",
+    ".png": "image/png",
     ".zip": "application/zip",
     ".glb": "model/gltf-binary",
     ".ply": "application/octet-stream",
@@ -46,7 +50,8 @@ def claim():
         return dict(row) | {"attempts": attempt}
 
 
-def sandbox(work, inputs, gpu=False):
+def sandbox(work, inputs, operation):
+    gpu = operation in ("gaussian", "dense")
     envroot = Path(sys.prefix)
     cmd = [
         "prlimit",
@@ -86,6 +91,9 @@ def sandbox(work, inputs, gpu=False):
         str(HERE / "aerial.py"),
         "/engine/aerial.py",
         "--ro-bind",
+        str(HERE / "dense.py"),
+        "/engine/dense.py",
+        "--ro-bind",
         str(HERE / "models.py"),
         "/engine/models.py",
         "--ro-bind",
@@ -115,15 +123,27 @@ def sandbox(work, inputs, gpu=False):
     if gpu:
         # Vulkan reserves a large address space on UMA. Bound resident memory with the service cgroup.
         cmd.remove(f"--as={RAM}")
-        for f in ("calibrated_study.py", "gaussian.py", "surface.py"):
-            cmd += ["--ro-bind", str(HERE.parent / "automotive" / f), "/engine/" + f]
+        if operation == "gaussian":
+            cmd += [
+                "--ro-bind",
+                str(HERE / "brush_checkpoint.py"),
+                "/engine/brush_checkpoint.py",
+            ]
+            for f in ("calibrated_study.py", "gaussian.py", "surface.py"):
+                cmd += [
+                    "--ro-bind",
+                    str(HERE.parent / "automotive" / f),
+                    "/engine/" + f,
+                ]
+            cmd += [
+                "--ro-bind",
+                str(HERE / "training.py"),
+                "/engine/training.py",
+                "--ro-bind",
+                os.environ["FLINT_BRUSH"],
+                "/engine/brush",
+            ]
         cmd += [
-            "--ro-bind",
-            str(HERE / "training.py"),
-            "/engine/training.py",
-            "--ro-bind",
-            os.environ["FLINT_BRUSH"],
-            "/engine/brush",
             "--ro-bind",
             "/sys",
             "/sys",
@@ -140,6 +160,7 @@ def sandbox(work, inputs, gpu=False):
             if Path(node).exists():
                 cmd += ["--dev-bind", node, node]
         env.update(
+            CUDA_VISIBLE_DEVICES="0" if operation == "dense" else "",
             VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json",
             CUBECL_AUTOTUNE_LEVEL="minimal",
             FLINT_GPU_MAX_SPLATS=os.getenv("FLINT_GPU_MAX_SPLATS", "40000"),
@@ -164,8 +185,30 @@ def save_checkpoint(folder, job_id):
     work = folder / "compute"
     if not work.exists() or not stat.S_ISDIR(work.lstat().st_mode):
         return
-    for stage in (2, 1):
-        path = work / f"checkpoint-{stage}.db"
+    with store.db() as conn:
+        row = conn.execute(
+            "SELECT spec,state FROM jobs WHERE id=?", (job_id,)
+        ).fetchone()
+    if not row:
+        return
+    spec = json.loads(row["spec"])
+    if spec["operation"] == "gaussian":
+        if row["state"] in ("done", "partial"):
+            return
+        directory = work / "checkpoints"
+        if not directory.exists() or not stat.S_ISDIR(directory.lstat().st_mode):
+            return
+        candidates = []
+        for p in directory.glob("model_*.ply"):
+            step = p.stem.removeprefix("model_")
+            if step.isdigit() and vertex_count(p):
+                candidates.append((int(step), p))
+        candidates.sort(reverse=True)
+    elif spec["operation"] == "reconstruction":
+        candidates = [(stage, work / f"checkpoint-{stage}.db") for stage in (2, 1)]
+    else:
+        return
+    for stage, path in candidates:
         if not path.exists():
             continue
         info = path.lstat()
@@ -191,7 +234,7 @@ def save_checkpoint(folder, job_id):
                     conn,
                     job[0],
                     path,
-                    f"{job_id}-sfm-stage-{stage}.db",
+                    f"{job_id}-stage-{stage}{path.suffix}",
                     "application/octet-stream",
                 )
             except ValueError:
@@ -229,7 +272,22 @@ def execute(job):
                 "SELECT stage,digest FROM checkpoints JOIN assets ON asset=assets.id WHERE job=? AND project=?",
                 (key, project),
             ).fetchone()
-            if checkpoint:
+            if checkpoint and spec["operation"] == "gaussian":
+                target = (
+                    spec.get("steps")
+                    or {"preview": 500, "standard": 1500, "ultra": 4500}[
+                        spec["quality"]
+                    ]
+                )
+                if checkpoint["stage"] < target:
+                    src = store.ROOT / "blobs" / checkpoint["digest"]
+                    os.link(src, inputs / "brush-resume.ply")
+                    spec["start_iter"] = checkpoint["stage"]
+                    with src.open("rb") as f:
+                        spec["resume_count"] = int(
+                            f.read(8192).split(b"element vertex ", 1)[1].splitlines()[0]
+                        )
+            elif checkpoint:
                 os.link(
                     store.ROOT / "blobs" / checkpoint["digest"], inputs / "resume.db"
                 )
@@ -269,14 +327,72 @@ def execute(job):
                     ).fetchone()[0]
                     os.link(store.ROOT / "blobs" / sha, inputs / name)
                     spec["derived"][name] = "/inputs/" + name
+            if spec.get("mask_job"):
+                mask = json.loads(
+                    conn.execute(
+                        "SELECT result FROM jobs WHERE project=? AND id=?",
+                        (project, spec["mask_job"]),
+                    ).fetchone()[0]
+                )["files"]
+                for item in spec["inputs"]:
+                    if item["media"] not in ("image/jpeg", "image/png"):
+                        continue
+                    name = "mask-" + item["id"] + ".png"
+                    sha = conn.execute(
+                        "SELECT digest FROM assets WHERE project=? AND id=?",
+                        (project, mask[name]),
+                    ).fetchone()[0]
+                    os.link(store.ROOT / "blobs" / sha, inputs / name)
+            if spec.get("survey"):
+                parent = json.loads(
+                    conn.execute(
+                        "SELECT result FROM jobs WHERE id=? AND project=?",
+                        (spec["survey"], project),
+                    ).fetchone()[0]
+                )
+                key_id = parent["files"]["survey.glb"]
+                sha = conn.execute(
+                    "SELECT digest FROM assets WHERE id=? AND project=?",
+                    (key_id, project),
+                ).fetchone()[0]
+                os.link(store.ROOT / "blobs" / sha, inputs / "survey.glb")
+                spec["survey_path"] = "/inputs/survey.glb"
+                geo = parent["metrics"].get("georeferencing", parent["metrics"])
+                spec["survey_evidence"] = {
+                    k: geo[k]
+                    for k in (
+                        "crs",
+                        "vertical_reference",
+                        "supported_cell_fraction",
+                        "ground_checkpoints",
+                        "camera_gps_vertical_rmse_m",
+                        "camera_gps_horizontal_rmse_m",
+                    )
+                    if k in geo
+                }
+            if spec.get("resume_job") and not spec.get("start_iter"):
+                previous = json.loads(
+                    conn.execute(
+                        "SELECT result FROM jobs WHERE project=? AND id=?",
+                        (project, spec["resume_job"]),
+                    ).fetchone()[0]
+                )
+                key_id = previous["files"]["checkpoint.ply"]
+                sha = conn.execute(
+                    "SELECT digest FROM assets WHERE project=? AND id=?",
+                    (project, key_id),
+                ).fetchone()[0]
+                os.link(store.ROOT / "blobs" / sha, inputs / "brush-resume.ply")
+                spec["start_iter"] = previous["metrics"]["steps"]
+                spec["resume_count"] = previous["metrics"]["count"]
         (work / "input.json").write_text(json.dumps(spec))
         started = time.monotonic()
         with (folder / "run.log").open("wb") as log:
-            if spec["operation"] == "gaussian":
+            if spec["operation"] in ("gaussian", "dense"):
                 gpu_lock = (store.ROOT / "gpu.lock").open("a")
                 fcntl.flock(gpu_lock, fcntl.LOCK_EX)
             running = subprocess.Popen(
-                sandbox(work, inputs, spec["operation"] == "gaussian"),
+                sandbox(work, inputs, spec["operation"]),
                 stdout=log,
                 stderr=log,
             )
@@ -303,6 +419,9 @@ def execute(job):
                     "Matching views",
                     "Triangulating",
                     "Training Gaussian splats",
+                    "Rectifying registered cameras",
+                    "Estimating multi-view depth",
+                    "Fusing depth maps",
                 ):
                     with store.db() as conn:
                         conn.execute(

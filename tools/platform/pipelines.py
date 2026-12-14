@@ -169,6 +169,13 @@ def photo_reconstruction(spec, inputs):
             rgb = ImageOps.exif_transpose(src).convert("RGB")
             rgb.thumbnail((width, width), Image.Resampling.LANCZOS)
             rgb.save(photos / name, quality=94)
+            if spec.get("mask_job"):
+                dest = Path("masks")
+                dest.mkdir(exist_ok=True)
+                with Image.open("/inputs/mask-" + row["asset"] + ".png") as mask:
+                    mask.resize(rgb.size, Image.Resampling.NEAREST).save(
+                        dest / (name + ".png")
+                    )
     # Pool intrinsics only when native EXIF identifies matching optics and raster dimensions.
     signatures = {
         (
@@ -184,6 +191,18 @@ def photo_reconstruction(spec, inputs):
     shared = len(signatures) == 1 and bool(
         unique[0]["device"] and unique[0].get("focal_mm")
     )
+    supplied = (
+        spec.get("capture_manifest", {}).get("metadata", {}).get("colmap_cameras")
+    )
+    if supplied is not None:
+        if not isinstance(supplied, dict) or any(
+            r["asset"] not in supplied for r in unique
+        ):
+            raise ValueError(
+                "Provide a calibrated pinhole pose for each original image"
+            )
+        shared = False
+        report["calibrated_axis"] = spec["capture_manifest"]["metadata"].get("axis")
     threads = os.environ.get("FLINT_THREADS", "2")
     import shutil
     import sqlite3
@@ -218,7 +237,8 @@ def photo_reconstruction(spec, inputs):
             "--ImageReader.single_camera",
             int(shared),
             "--ImageReader.camera_model",
-            "SIMPLE_RADIAL",
+            "PINHOLE" if supplied is not None else "SIMPLE_RADIAL",
+            *(["--ImageReader.mask_path", "masks"] if spec.get("mask_job") else []),
         )
         snapshot(1)
     if checkpoint < 2:
@@ -237,21 +257,89 @@ def photo_reconstruction(spec, inputs):
     sparse.mkdir(exist_ok=True)
     stage("Triangulating")
     try:
-        run_colmap(
-            "mapper",
-            "--database_path",
-            "features.db",
-            "--image_path",
-            photos,
-            "--output_path",
-            sparse,
-            "--Mapper.num_threads",
-            threads,
-            "--Mapper.min_model_size",
-            3,
-            "--Mapper.ba_use_gpu",
-            0,
-        )
+        if supplied is not None:
+            initial = Path("supplied-cameras")
+            initial.mkdir()
+            with sqlite3.connect("features.db") as db:
+                ids = {
+                    name: (image_id, camera_id)
+                    for name, image_id, camera_id in db.execute(
+                        "SELECT name,image_id,camera_id FROM images"
+                    )
+                }
+            calib = []
+            poses = []
+            for row in unique:
+                name = row["sfm_name"]
+                params = supplied[row["asset"]]
+                q = np.asarray(params["qwxyz"], float)
+                t = np.asarray(params["translation"], float)
+                k = np.asarray(params["pinhole"], float)
+                if (
+                    q.shape != (4,)
+                    or t.shape != (3,)
+                    or k.shape != (6,)
+                    or not np.isfinite(np.r_[q, t, k]).all()
+                    or not np.isclose(np.linalg.norm(q), 1, atol=1e-4)
+                    or np.any(k[:4] <= 0)
+                    or list(k[:2]) != [row["width"], row["height"]]
+                    or row["exif_orientation"] not in (None, 1)
+                ):
+                    raise ValueError(
+                        "Invalid calibrated camera, dimensions or EXIF orientation"
+                    )
+                image_id, camera_id = ids[name]
+                with Image.open(photos / name) as im:
+                    w, h = im.size
+                params = k[2:] * np.array([w / k[0], h / k[1], w / k[0], h / k[1]])
+                calib.append(
+                    f"{camera_id} PINHOLE {w} {h} " + " ".join(map(str, params))
+                )
+                poses.append(
+                    f"{image_id} "
+                    + " ".join(map(str, np.r_[q, t]))
+                    + f" {camera_id} {name}\n"
+                )
+            (initial / "cameras.txt").write_text("\n".join(calib) + "\n")
+            (initial / "images.txt").write_text("\n".join(poses) + "\n")
+            (initial / "points3D.txt").write_text("")
+            mapped = sparse / "0"
+            mapped.mkdir()
+            run_colmap(
+                "point_triangulator",
+                "--database_path",
+                "features.db",
+                "--image_path",
+                photos,
+                "--input_path",
+                initial,
+                "--output_path",
+                mapped,
+                "--Mapper.num_threads",
+                threads,
+                "--Mapper.ba_refine_focal_length",
+                0,
+                "--Mapper.ba_refine_principal_point",
+                0,
+                "--Mapper.ba_refine_extra_params",
+                0,
+            )
+        else:
+            run_colmap(
+                "mapper",
+                "--database_path",
+                "features.db",
+                "--image_path",
+                photos,
+                "--output_path",
+                sparse,
+                "--Mapper.num_threads",
+                threads,
+                "--Mapper.min_model_size",
+                3,
+                "--Mapper.ba_use_gpu",
+                0,
+            )
     except subprocess.CalledProcessError as exc:
         raise ValueError(
             "COLMAP could not build a connected model. Add intermediate overlapping views."
@@ -304,6 +392,9 @@ def photo_reconstruction(spec, inputs):
         "coordinate_system": "local SfM, scale unknown",
         "components": len(candidates),
         "shared_intrinsics": shared,
+        "camera_source": "supplied calibrated poses"
+        if supplied is not None
+        else "SfM bundle adjustment",
         "held_out_quality": "not evaluated",
     }
 
@@ -315,6 +406,8 @@ def customization(spec, inputs):
     if w > circumference or h > height:
         raise ValueError("Design exceeds usable cylindrical area")
     palette = {
+        "matte": ("#262c31", "#d9d6cb"),
+        "polished": ("#bfc6c9", "#343837"),
         "metal": ("#abb6bd", "#343e42"),
         "leather": ("#9b6043", "#502f24"),
         "wood": ("#c8a27a", "#725439"),
@@ -369,13 +462,15 @@ def customization(spec, inputs):
         alpha = np.asarray(design.convert("L")) < 180
     stencil = Image.fromarray((alpha * 255).astype("uint8"))
     cx = tw * (0.5 + spec["angle_deg"] / 360)
+    y_offset = spec.get("offset_y_mm", 0)
+    top = round((th - design.height) / 2 - y_offset * th / height)
+    if top < 0 or top + design.height > th:
+        raise ValueError("Design extends outside the printable height")
     for wrap in (-tw, 0, tw):
-        outline.paste(
-            stencil, (round(cx - design.width / 2 + wrap), (th - design.height) // 2)
-        )
+        outline.paste(stencil, (round(cx - design.width / 2 + wrap), top))
         atlas.paste(
             design,
-            (round(cx - design.width / 2 + wrap), (th - design.height) // 2),
+            (round(cx - design.width / 2 + wrap), top),
             design,
         )
     segments = 128
@@ -401,8 +496,12 @@ def customization(spec, inputs):
         name=spec["material"],
         baseColorTexture=atlas,
         baseColorFactor=[255, 255, 255, 255],
-        metallicFactor=0.65 if spec["material"] == "metal" else 0.02,
-        roughnessFactor=0.44 if spec["material"] == "metal" else 0.73,
+        metallicFactor={"metal": 0.76, "polished": 0.95, "matte": 0.42}.get(
+            spec["material"], 0.02
+        ),
+        roughnessFactor={"metal": 0.34, "polished": 0.15, "matte": 0.57}.get(
+            spec["material"], 0.73
+        ),
     )
     side = trimesh.Trimesh(
         verts,
@@ -422,6 +521,68 @@ def customization(spec, inputs):
         )
         cap.visual.face_colors = [150, 158, 156, 255]
         scene.add_geometry(cap, node_name=f"End {level}")
+    shape = spec.get("shape", "cylinder")
+    extra = 0
+    if shape != "cylinder":
+        radius = diameter / 2
+
+        def revolved(name, profile, color, metal, rough):
+            mesh = trimesh.creation.revolve(np.asarray(profile) * 0.001, sections=128)
+            mesh.apply_transform(
+                trimesh.transformations.rotation_matrix(-np.pi / 2, [1, 0, 0])
+            )
+            mat = trimesh.visual.material.PBRMaterial(
+                name=name,
+                baseColorFactor=color,
+                metallicFactor=metal,
+                roughnessFactor=rough,
+            )
+            mesh.visual = trimesh.visual.TextureVisuals(material=mat)
+            scene.add_geometry(mesh, node_name=name)
+
+        collar = min(4, height * 0.08)
+        revolved(
+            "Brushed rim",
+            [
+                (0, height),
+                (radius, height),
+                (radius * 1.012, height + collar * 0.6),
+                (radius * 0.985, height + collar),
+                (0, height + collar),
+            ],
+            [190, 197, 201, 255],
+            0.88,
+            0.29,
+        )
+        neck = 0.56 if shape == "bottle" else 0.96
+        extra = collar + radius * (0.93 if shape == "bottle" else 0.36)
+        revolved(
+            "Closure",
+            [
+                (0, height + collar),
+                (radius * 0.97, height + collar),
+                (radius * neck, height + extra * 0.68),
+                (radius * neck * 0.98, height + extra * 0.93),
+                (radius * neck * 0.90, height + extra),
+                (0, height + extra),
+            ],
+            [32, 36, 38, 255],
+            0.18,
+            0.39,
+        )
+        revolved(
+            "Foot",
+            [
+                (0, 0),
+                (radius * 0.96, 0),
+                (radius * 1.018, collar * 0.5),
+                (radius * 1.012, collar),
+                (0, collar),
+            ],
+            [93, 101, 105, 255],
+            0.8,
+            0.34,
+        )
     scene.export(OUT / "cylinder.glb")
     import base64
     import io
@@ -444,7 +605,7 @@ def customization(spec, inputs):
                 svg,
                 "image",
                 x=str(x),
-                y=str((height - actual_h) / 2),
+                y=str(top * height / th),
                 width=str(actual_w),
                 height=str(actual_h),
                 preserveAspectRatio="none",
@@ -514,6 +675,9 @@ def customization(spec, inputs):
         "representation": "parametric visual preview",
         "diameter_mm": diameter,
         "height_mm": height,
+        "overall_height_mm": height + extra,
+        "shape": shape,
+        "offset_y_mm": y_offset,
         "unwrapped_width_mm": circumference,
         "machine_validated": False,
     }
@@ -703,16 +867,126 @@ def terrain(spec, inputs):
     }
 
 
+def foreground_masks(spec, inputs):
+    photographs = [i for i in inputs if i["media"] in ("image/jpeg", "image/png")]
+    if not 1 <= len(photographs) <= 64:
+        raise ValueError("Select between one and 64 photographs")
+    results = {}
+    for item in photographs:
+        with image(item["path"]) as src:
+            im = ImageOps.exif_transpose(src).convert("RGB")
+            im.thumbnail((960, 960))
+            rgb = np.asarray(im)
+        h, w = rgb.shape[:2]
+        x, y, x1, y1 = np.rint(np.asarray(spec["rectangle"]) * [w, h, w, h]).astype(int)
+        if min(x1 - x, y1 - y) < 4:
+            raise ValueError("Foreground rectangle too small")
+        mask = np.zeros((h, w), np.uint8)
+        cv2.grabCut(
+            rgb,
+            mask,
+            (int(x), int(y), int(x1 - x), int(y1 - y)),
+            np.zeros((1, 65)),
+            np.zeros((1, 65)),
+            3,
+            cv2.GC_INIT_WITH_RECT,
+        )
+        binary = (mask % 2) * 255
+        Image.fromarray(binary).save(OUT / ("mask-" + item["id"] + ".png"))
+        results[item["id"]] = float((binary != 0).mean())
+    return {
+        "representation": "foreground mask estimate",
+        "foreground_fraction_by_asset": results,
+        "review": "inspect each mask before masked reconstruction",
+    }
+
+
+def video_frames(spec, inputs):
+    if len(inputs) != 1 or Path(inputs[0]["name"]).suffix.lower() not in (
+        ".mp4",
+        ".mov",
+    ):
+        raise ValueError("Select a single MP4 or MOV")
+    cap = cv2.VideoCapture(inputs[0]["path"])
+    try:
+        count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        fps = cap.get(cv2.CAP_PROP_FPS)
+        if (
+            not cap.isOpened()
+            or not 3 <= count <= 100000
+            or not 0 < fps <= 240
+            or cap.get(3) * cap.get(4) > 32000000
+        ):
+            raise ValueError("Unsupported video dimensions, duration or codec")
+        selected = []
+        signatures = []
+        for index, indices in enumerate(
+            np.array_split(
+                np.linspace(
+                    0, count - 1, min(count, 4 * spec["max_frames"]), dtype=int
+                ),
+                min(count, spec["max_frames"]),
+            )
+        ):
+            best = None
+            for frame in indices:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, int(frame))
+                ok, bgr = cap.read()
+                if not ok:
+                    continue
+                thumb = cv2.resize(bgr, (96, 64), interpolation=cv2.INTER_AREA)
+                gray = cv2.cvtColor(thumb, cv2.COLOR_BGR2GRAY)
+                sig = cv2.resize(thumb, (16, 12)).astype(float)
+                if any(np.abs(sig - old).mean() < 4 for old in signatures):
+                    continue
+                score = float(cv2.Laplacian(gray, cv2.CV_64F).var()) * float(
+                    ((gray > 10) & (gray < 245)).mean()
+                )
+                if score > 0 and (best is None or score > best[0]):
+                    best = (score, int(frame), sig, bgr)
+            if best:
+                score, frame, sig, bgr = best
+                name = f"frame_{frame:06}.jpg"
+                if not cv2.imwrite(
+                    str(OUT / name), bgr, [cv2.IMWRITE_JPEG_QUALITY, 94]
+                ):
+                    raise ValueError("Frame encoding failed")
+                selected.append(
+                    {
+                        "file": name,
+                        "frame": frame,
+                        "seconds": frame / fps,
+                        "sharpness_exposure_score": score,
+                    }
+                )
+                signatures.append(sig)
+        if not selected:
+            raise ValueError("No usable video frames")
+        return {
+            "representation": "selected original video frames",
+            "selected": selected,
+            "fps": fps,
+            "source_frames": count,
+        }
+    finally:
+        cap.release()
+
+
 def main():
     spec = json.loads(Path("input.json").read_text())
     OUT.mkdir(exist_ok=True)
     start = time.monotonic()
-    from aerial import aerial
+    from aerial import aerial, terrain_tiles
+    from dense import dense
     from models import depth_cloud, hinge, imported
 
     funcs = {
         "depth": depth_cloud,
+        "video": video_frames,
+        "masks": foreground_masks,
         "aerial": aerial,
+        "tiles": terrain_tiles,
+        "dense": dense,
         "model": imported,
         "articulation": hinge,
         "analysis": analyze,

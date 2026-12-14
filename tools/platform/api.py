@@ -90,8 +90,18 @@ class Analysis(Model):
 
 class Reconstruction(Analysis):
     profile: Profile = "standard"
+    mask_job: Id | None = None
     max_image_size: int | None = Field(default=None, ge=480, le=3000)
     max_features: int | None = Field(default=None, ge=800, le=10000)
+
+
+class MaskStudy(Analysis):
+    # Normalized top-left, bottom-right of an operator-supplied foreground rectangle.
+    rectangle: tuple[float, float, float, float]
+
+
+class MergeCapture(Model):
+    captures: list[Id] = Field(min_length=2, max_length=12)
 
 
 class DepthFrame(Model):
@@ -113,9 +123,24 @@ class DepthCapture(Analysis):
     pixel_stride: int = Field(default=4, ge=1, le=64)
 
 
+class DenseStudy(Model):
+    reconstruction: Id
+    resolution: Literal[480, 640, 960] = 640
+    georeference: bool = False
+    cell_m: float = Field(default=0.5, ge=0.1, le=100)
+
+
+class VideoFrames(Analysis):
+    max_frames: int = Field(default=24, ge=3, le=60)
+
+
 class GaussianStudy(Model):
     reconstruction: Id
     quality: Literal["preview", "standard", "ultra"] = "standard"
+    sh_degree: Literal[0, 1] = 0
+    steps: int | None = Field(default=None, ge=500, le=12000, multiple_of=500)
+    max_splats: int | None = Field(default=None, ge=5000, le=1000000)
+    resume_job: Id | None = None
 
 
 class ControlPoint(Model):
@@ -130,6 +155,10 @@ class SurveyControl(Model):
     source: Label
     fit: list[ControlPoint] = Field(min_length=3, max_length=200)
     check: list[ControlPoint] = Field(min_length=1, max_length=200)
+
+
+class TileStudy(Model):
+    survey: Id
 
 
 class Aerial(Model):
@@ -157,7 +186,11 @@ class Cylinder(Model):
     design_width_mm: float = Field(ge=1, le=1000)
     design_height_mm: float = Field(ge=1, le=500)
     angle_deg: float = Field(ge=-180, le=180, default=0)
-    material: Literal["metal", "wood", "leather", "plastic"] = "metal"
+    shape: Literal["cylinder", "tumbler", "bottle"] = "cylinder"
+    offset_y_mm: float = Field(default=0, ge=-500, le=500)
+    material: Literal["metal", "wood", "leather", "plastic", "matte", "polished"] = (
+        "metal"
+    )
     logo: Id | None = None
     font: Literal["sans", "serif", "mono"] = "sans"
     rotation_deg: float = Field(ge=-180, le=180, default=0)
@@ -306,6 +339,12 @@ def capabilities():
             "photogrammetry": "COLMAP sparse CPU"
             if os.getenv("FLINT_COLMAP")
             else "unavailable",
+            "dense_mvs": "COLMAP CUDA PatchMatch; requires compatible GPU"
+            if os.getenv("FLINT_COLMAP")
+            else "unavailable",
+            "video": "bounded MP4/MOV frame selection",
+            "foreground_masks": "GrabCut with operator rectangle, usable by sparse feature extraction",
+            "terrain_streaming": "georeferenced overview and independent spatial tiles",
             "rgbd": "registered RGB and calibrated 16-bit axial PNG depth to metric PLY/GLB",
             "aerial": "GPS or ground-control aligned sparse mesh, surface and ortho GeoTIFF",
             "gaussian_training": "experimental Brush Vulkan"
@@ -317,7 +356,6 @@ def capabilities():
             "viewer": "WebGL 2 GLB and compact splats",
         },
         "unavailable": [
-            "dense MVS service",
             "native phone poses",
             "certified laser output",
         ],
@@ -438,6 +476,19 @@ def capture_manifest(key: Id, project: OwnedProject):
 
 def enqueue(project, operation, body):
     spec = {"operation": operation, **body.model_dump()}
+    # Keep fingerprints of older v1 requests when all new options are at their legacy defaults.
+    legacy_defaults = {
+        "mask_job": None,
+        "resume_job": None,
+        "steps": None,
+        "max_splats": None,
+        "sh_degree": 0,
+        "shape": "cylinder",
+        "offset_y_mm": 0,
+    }
+    for name, value in legacy_defaults.items():
+        if spec.get(name) == value:
+            spec.pop(name, None)
     with store.db(True) as conn:
         if "capture" in spec:
             one(conn, "captures", project, spec["capture"])
@@ -449,6 +500,40 @@ def enqueue(project, operation, body):
                     422, "Requires a completed photographic reconstruction"
                 )
             spec["capture"] = parent["capture"]
+        if spec.get("mask_job"):
+            mask = one(conn, "jobs", project, spec["mask_job"])
+            src = json.loads(mask["spec"])
+            if (
+                mask["state"] != "done"
+                or src.get("operation") != "masks"
+                or src["capture"] != spec["capture"]
+            ):
+                raise HTTPException(422, "Mask job must match the selected capture")
+        if spec.get("survey"):
+            original = one(conn, "jobs", project, spec["survey"])
+            result = json.loads(original["result"] or "{}")
+            if "survey.glb" not in result.get("files", {}):
+                raise HTTPException(422, "Requires a completed georeferenced survey")
+        if spec.get("resume_job"):
+            previous = one(conn, "jobs", project, spec["resume_job"])
+            prior = json.loads(previous["spec"])
+            old = json.loads(previous["result"] or "{}")
+            target = (
+                spec["steps"]
+                or {"preview": 500, "standard": 1500, "ultra": 4500}[spec["quality"]]
+            )
+            if (
+                prior.get("operation") != "gaussian"
+                or prior.get("reconstruction") != spec["reconstruction"]
+                or prior.get("quality") != spec["quality"]
+                or "checkpoint.ply" not in old.get("files", {})
+                or target <= old["metrics"]["steps"]
+                or prior.get("sh_degree", 0) > spec.get("sh_degree", 0)
+            ):
+                raise HTTPException(
+                    422,
+                    "Resume requires a compatible checkpoint, same cameras and a later target",
+                )
         if spec.get("logo"):
             one(conn, "assets", project, spec["logo"])
         encoded = json.dumps(spec, sort_keys=True)
@@ -479,6 +564,74 @@ def enqueue(project, operation, body):
 @app.post("/v1/projects/{project}/depth-clouds", status_code=202)
 def depth_cloud(body: DepthCapture, project: OwnedProject):
     return enqueue(project, "depth", body)
+
+
+@app.post("/v1/projects/{project}/terrain-tiles", status_code=202)
+def tiled_survey(body: TileStudy, project: OwnedProject):
+    return enqueue(project, "tiles", body)
+
+
+@app.post("/v1/projects/{project}/capture-merges", status_code=201)
+def merge_captures(body: MergeCapture, project: OwnedProject):
+    with store.db() as conn:
+        sources = [
+            json.loads(one(conn, "captures", project, key)["manifest"])
+            for key in dict.fromkeys(body.captures)
+        ]
+    if (
+        len(sources) < 2
+        or len(
+            {
+                (
+                    s["kind"],
+                    s.get("state"),
+                    s.get("coordinate_system"),
+                    s.get("vertical_reference"),
+                )
+                for s in sources
+            }
+        )
+        != 1
+    ):
+        raise HTTPException(
+            422,
+            "Choose distinct sessions with compatible object state and coordinate references",
+        )
+    assets = list(dict.fromkeys(a for s in sources for a in s["assets"]))
+    if len(assets) > 240:
+        raise HTTPException(422, "Combined capture exceeds the 240 asset limit")
+    first = sources[0]
+    merged = Capture(
+        kind=first["kind"],
+        source="Combined original sessions",
+        license="Per-source terms preserved in parent sessions",
+        assets=assets,
+        state=first.get("state"),
+        coordinate_system=first.get("coordinate_system"),
+        vertical_reference=first.get("vertical_reference"),
+        metadata={"parent_captures": list(dict.fromkeys(body.captures))},
+    )
+    return capture(merged, project)
+
+
+@app.post("/v1/projects/{project}/foreground-masks", status_code=202)
+def foreground_masks(body: MaskStudy, project: OwnedProject):
+    x, y, x1, y1 = body.rectangle
+    if not 0 <= x < x1 <= 1 or not 0 <= y < y1 <= 1 or (x1 - x) * (y1 - y) > 0.95:
+        raise HTTPException(422, "Supply a foreground box with an exterior margin")
+    return enqueue(project, "masks", body)
+
+
+@app.post("/v1/projects/{project}/video-frames", status_code=202)
+def video_frames(body: VideoFrames, project: OwnedProject):
+    return enqueue(project, "video", body)
+
+
+@app.post("/v1/projects/{project}/dense-surfaces", status_code=202)
+def dense_surface(body: DenseStudy, project: OwnedProject):
+    if not os.getenv("FLINT_COLMAP"):
+        raise HTTPException(503, "COLMAP unavailable")
+    return enqueue(project, "dense", body)
 
 
 @app.post("/v1/projects/{project}/gaussian-splats", status_code=202)
@@ -534,8 +687,8 @@ def customize(body: Cylinder, project: OwnedProject):
     return enqueue(project, "customization", body)
 
 
-def job_view(row):
-    return {
+def job_view(row, conn=None):
+    data = {
         k: json.loads(row[k]) if k in ("result", "spec") and row[k] else row[k]
         for k in (
             "id",
@@ -549,12 +702,55 @@ def job_view(row):
         )
     }
 
+    metrics = (data["result"] or {}).get("metrics", {})
+    op = data["spec"]["operation"]
+    if conn is not None and op == "model" and data["spec"].get("capture"):
+        manifest = json.loads(
+            one(conn, "captures", row["project"], data["spec"]["capture"])["manifest"]
+        )
+        m = manifest.get("metadata", {})
+        data["display"] = {
+            "role": m.get("role"),
+            "title": m.get("title")
+            or {
+                "honda": "Honda · exterior RGB-D parcial",
+                "concept": "Concepto articulado",
+            }.get(m.get("role")),
+        }
+    category = {
+        "reconstruction": "sparse_landmarks",
+        "dense": "dense_photographic_mesh",
+        "tiles": "tiled_survey",
+        "video": "selected_frames",
+        "gaussian": "gaussian_splats",
+        "aerial": "interpolated_surface",
+        "customization": "parametric_design",
+        "articulation": "synthetic_control",
+        "terrain": "elevation_model",
+        "depth": "depth_cloud",
+        "model": "imported_resource",
+    }.get(op, "capture_analysis")
+    coverage = metrics.get(
+        "supported_cell_fraction",
+        metrics.get("georeferencing", {}).get("supported_cell_fraction"),
+    )
+    data["assessment"] = {
+        "representation": category,
+        "processing": data["state"],
+        "coverage_fraction": coverage,
+        "validation": "unreviewed",
+        "quality": "intermediate"
+        if op in ("analysis", "reconstruction")
+        else "unrated",
+    }
+    return data
+
 
 @app.get("/v1/projects/{project}/jobs")
 def jobs(project: OwnedProject):
     with store.db() as conn:
         return [
-            job_view(row)
+            job_view(row, conn)
             for row in conn.execute(
                 "SELECT * FROM jobs WHERE project=? ORDER BY created DESC LIMIT 200",
                 (project,),
@@ -565,7 +761,7 @@ def jobs(project: OwnedProject):
 @app.get("/v1/projects/{project}/jobs/{key}")
 def job(key: Id, project: OwnedProject):
     with store.db() as conn:
-        return job_view(one(conn, "jobs", project, key))
+        return job_view(one(conn, "jobs", project, key), conn)
 
 
 @app.put("/v1/projects/{project}/jobs/{key}/priority")
@@ -637,7 +833,15 @@ def download(
 
 
 def visual_files(result):
-    return {n: k for n, k in result["files"].items() if n.endswith((".glb", ".splat"))}
+    return {
+        n: k
+        for n, k in result["files"].items()
+        if (
+            n.endswith((".glb", ".splat"))
+            or n == "model.sh1"
+            and "model.splat" in result["files"]
+        )
+    }
 
 
 @app.get("/v1/view/{project}/{key}")
@@ -654,13 +858,58 @@ def view_manifest(project: Id, key: Id, req: Request):
         ).fetchone()
         if not row:
             raise HTTPException(404, "Viewer ticket unavailable")
-        result = json.loads(one(conn, "jobs", project, key)["result"])
+        row = one(conn, "jobs", project, key)
+        result = json.loads(row["result"])
+        spec = json.loads(row["spec"])
+        capture = {}
+        if spec.get("capture"):
+            capture = json.loads(
+                one(conn, "captures", project, spec["capture"])["manifest"]
+            )
+        meta = capture.get("metadata", {})
+        presentation = {
+            "kind": capture.get("kind"),
+            "operation": spec["operation"],
+            "appearance": meta.get("appearance")
+            if meta.get("appearance") in ("photo", "studio")
+            else None,
+        }
+        if meta.get("role") == "honda":
+            presentation["appearance"] = "photo"
+        if spec["operation"] == "dense":
+            presentation["appearance"] = "photo"
+        if isinstance(meta.get("title"), str):
+            presentation["title"] = meta["title"][:120]
+
+        if meta.get("role") == "concept" and "model.glb" in result["files"]:
+            presentation["rig"] = json.loads(
+                (
+                    HERE.parents[1] / "docs/research/automotive/concept-rig.json"
+                ).read_text()
+            )["articulation"]
+        if meta.get("role") == "honda":
+            presentation["title"] = "Honda · exterior RGB-D parcial"
+        if meta.get("role") == "concept":
+            presentation["title"] = "Concepto articulado · CC BY 4.0"
+        if spec["operation"] == "customization":
+            presentation["design"] = {
+                k: spec.get(k, 0)
+                for k in (
+                    "angle_deg",
+                    "offset_y_mm",
+                    "design_height_mm",
+                    "design_width_mm",
+                    "rotation_deg",
+                )
+            }
         fields = {
             "bounds",
             "count",
             "diameter_mm",
             "first",
             "mesh_units",
+            "tiles",
+            "height_mm",
             "node",
             "opening_view",
             "pivot",
@@ -669,6 +918,7 @@ def view_manifest(project: Id, key: Id, req: Request):
         }
         return {
             "version": result["version"],
+            "presentation": presentation,
             "files": visual_files(result),
             "metrics": {k: v for k, v in result["metrics"].items() if k in fields},
         }

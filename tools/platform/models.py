@@ -106,8 +106,26 @@ def opening_view(frame, positions):
 
 
 def imported(spec, inputs):
+    if (
+        len(inputs) == 2
+        and spec["capture_manifest"].get("metadata", {}).get("alignment")
+        == "shared-coordinate-frame"
+    ):
+        parts = {Path(i["name"]).suffix.lower(): i for i in inputs}
+        if set(parts) != {".glb", ".splat"}:
+            raise ValueError("Hybrid import needs one GLB and one compact splat")
+        mesh = imported(spec, [parts[".glb"]])
+        splat = imported(spec, [parts[".splat"]])
+        return {
+            **mesh,
+            **splat,
+            "representation": "aligned mesh and photographic splats",
+            "alignment": "supplied shared coordinate frame",
+        }
     if len(inputs) != 1:
-        raise ValueError("Choose one self-contained model")
+        raise ValueError(
+            "Choose one self-contained model or an explicitly aligned mesh and splat"
+        )
     source = Path(inputs[0]["path"])
     ext = Path(inputs[0]["name"]).suffix.lower()
     if ext == ".ply":

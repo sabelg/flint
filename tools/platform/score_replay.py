@@ -32,6 +32,7 @@ def main():
         type=Path,
         default=Path(__file__).resolve().parents[1] / "flint_splats.js",
     )
+    p.add_argument("--sh1", type=Path)
     args = p.parse_args()
     args.output.mkdir(parents=True, exist_ok=False)
     frames = json.loads(args.manifest.read_text())["frames"]
@@ -55,10 +56,18 @@ def main():
                 content_type="application/octet-stream", path=args.splat
             ),
         )
+        if args.sh1:
+            page.route(
+                origin + "/model.sh1",
+                lambda r: r.fulfill(
+                    content_type="application/octet-stream", path=args.sh1
+                ),
+            )
         page.goto(origin + "/")
         page.add_script_tag(path=args.shader)
         page.evaluate(
-            """async()=>{window.layer=await FlintSplats.attach({canvas:document.querySelector('canvas'),url:'/model.splat',viewer:{getCameraState:()=>null}})}"""
+            """async(sh)=>{window.layer=await FlintSplats.attach({canvas:document.querySelector('canvas'),url:'/model.splat',shData:sh?await (await fetch('/model.sh1')).arrayBuffer():null,viewer:{getCameraState:()=>null}})}""",
+            bool(args.sh1),
         )
         for f in frames:
             raw = base64.b64decode(page.evaluate(DRAW, f))

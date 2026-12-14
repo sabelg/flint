@@ -3,10 +3,12 @@
 import json
 import os
 import shutil
+import signal
 import subprocess
 from pathlib import Path
 
 import numpy as np
+from brush_checkpoint import vertex_count
 from calibrated_study import prepare, rectify
 from gaussian import export
 from models import opening_view
@@ -21,7 +23,11 @@ def train(spec, inputs):
         "ultra": (640, 4500, 40000),
     }
     resolution, steps, limit = recipes[spec["quality"]]
-    limit = min(limit, max(1, int(os.getenv("FLINT_GPU_MAX_SPLATS", "40000"))))
+    steps = spec.get("steps") or steps
+    limit = min(
+        spec.get("max_splats") or limit,
+        max(1, int(os.getenv("FLINT_GPU_MAX_SPLATS", "40000"))),
+    )
     report = json.loads(Path(spec["derived"]["capture.json"]).read_text())
     if len(inputs) > 64:
         raise ValueError("This GPU worker supports up to 64 photos per study")
@@ -73,6 +79,13 @@ def train(spec, inputs):
         "--export-name",
         "model_{iter}.ply",
     ]
+    if spec.get("start_iter"):
+        if spec["resume_count"] > limit:
+            raise ValueError("Checkpoint exceeds configured splat budget")
+        shutil.copyfile("/inputs/brush-resume.ply", study / "data/seed.ply")
+        command.extend(["--start-iter", str(spec["start_iter"])])
+    degree = spec.get("sh_degree", 0)
+    command[command.index("--sh-degree") + 1] = str(degree)
     print("Training Gaussian splats", flush=True)
     with Path("brush.log").open("wb") as log:
         status = subprocess.run(
@@ -81,20 +94,37 @@ def train(spec, inputs):
     completed = sorted(
         checkpoint.glob("model_*.ply"), key=lambda p: int(p.stem.split("_")[-1])
     )
+    termination = (
+        signal.Signals(-status.returncode).name
+        if status.returncode < 0
+        else str(status.returncode)
+    )
+    validation_frames = json.loads((study / "data/transforms_val.json").read_text())[
+        "frames"
+    ]
+    completed = [
+        p
+        for p in completed
+        if vertex_count(p)
+        and all(
+            (checkpoint / ("eval_" + p.stem.split("_")[-1]) / f["file_path"]).is_file()
+            for f in validation_frames
+        )
+    ]
     if not completed:
         with Path("brush.log").open("rb") as log:
             log.seek(max(0, log.seek(0, 2) - 768))
             tail = log.read().decode(errors="replace").splitlines()
         raise ValueError(
-            f"Brush exited with {status.returncode}. "
+            f"Brush exited with {termination}. "
             + (tail[-1][:150] if tail else "No diagnostic")
         )
     ply = completed[-1]
     completed_steps = int(ply.stem.split("_")[-1])
-    export(ply, out / "model.splat")
+    export(ply, out / "model.splat", out / "model.sh1" if degree else None)
     shutil.copyfile(ply, out / "checkpoint.ply")
     shutil.copyfile(study / "split.json", out / "split.json")
-    val = json.loads((study / "data/transforms_val.json").read_text())["frames"]
+    val = validation_frames
     scores = []
     for frame in val:
         name = frame["file_path"]
@@ -128,7 +158,10 @@ def train(spec, inputs):
             json.loads((study / "data/transforms_train.json").read_text())["frames"][0],
             pos,
         ),
-        "representation": "trained degree-zero Gaussian splats",
+        "representation": f"trained SH{degree} Gaussian splats",
+        "termination": termination,
+        "resumed_from_step": spec.get("start_iter", 0),
+        "sh_degree": degree,
         "steps": completed_steps,
         "requested_steps": steps,
         "trainer_exit": status.returncode,

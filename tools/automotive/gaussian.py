@@ -97,7 +97,7 @@ def train(dest, brush, steps, max_splats, prefix='capture'):
     (dest/'timing.json').write_text(json.dumps({'elapsed_seconds':time.monotonic()-started}))
 
 
-def export(ply, out):
+def export(ply, out, harmonics=None):
     mesh = trimesh.load(ply, process=False)
     vertices = mesh.metadata['_ply_raw']['vertex']['data']
     def channels(names):
@@ -115,6 +115,14 @@ def export(ply, out):
     data['rgba']=np.rint(np.column_stack([rgb,alpha])*255)
     data['q']=np.clip(np.rint(quat*128+128),0,255)
     out.parent.mkdir(parents=True,exist_ok=True)
+    if harmonics is not None:
+        coeffs = channels([f'f_rest_{i}' for i in range(9)]).reshape(len(pos),3,3)
+        packed = np.zeros((len(pos),4,4),dtype='<f2')
+        packed[:,0,:3] = .5 + .28209479177387814*channels([f'f_dc_{i}' for i in range(3)])
+        packed[:,1:,:3] = coeffs.transpose(0,2,1)
+        if not np.isfinite(packed).all():
+            raise ValueError('Nonfinite spherical harmonics')
+        packed.tofile(harmonics)
     data.tofile(out)
     print(f'{len(data)} gaussians, {out.stat().st_size} bytes')
 
