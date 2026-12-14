@@ -1,0 +1,160 @@
+"""Integration through HTTP, SQLite and the same isolated runner as deployment."""
+
+import io
+import os
+import tempfile
+import unittest
+
+from fastapi.testclient import TestClient
+from PIL import Image
+
+
+class PlatformIntegration(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.temp = tempfile.TemporaryDirectory()
+        os.environ["FLINT_DATA"] = cls.temp.name
+        from . import api, store, worker
+
+        cls.store = store
+        cls.worker = worker
+        cls.client = TestClient(api.app)
+        cls.keys = {}
+        with store.db(True) as conn:
+            for name in ("a", "b"):
+                key = store.token()
+                conn.execute("INSERT INTO apps VALUES(?,?)", (name, store.hashed(key)))
+                cls.keys[name] = {"Authorization": "Bearer " + key}
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.client.close()
+        cls.temp.cleanup()
+
+    def test_external_app_flow(self):
+        c = self.client
+        h = self.keys["a"]
+        b = self.keys["b"]
+        self.assertEqual(c.get("/v1/projects").status_code, 401)
+        p = c.post("/v1/projects", headers=h, json={"name": "Control"}).json()["id"]
+        base = f"/v1/projects/{p}"
+        data = io.BytesIO()
+        Image.new("RGB", (64, 64), "white").save(data, format="PNG")
+
+        def upload():
+            return c.post(
+                base + "/assets?name=one.png", headers=h, content=data.getvalue()
+            ).json()["id"]
+
+        asset = upload()
+        self.assertEqual(upload(), asset)
+        self.assertEqual(
+            c.post(
+                base + "/assets?name=bad.jpg", headers=h, content=b"wrong"
+            ).status_code,
+            422,
+        )
+        self.assertEqual(c.get(base + "/assets/" + asset, headers=b).status_code, 404)
+        body = {
+            "kind": "object",
+            "source": "authored",
+            "license": "test control",
+            "assets": [asset, asset],
+        }
+        cap = c.post(base + "/captures", json=body, headers=h).json()["id"]
+        self.assertEqual(
+            c.post(base + "/captures", json=body, headers=h).json()["id"], cap
+        )
+        self.assertEqual(c.get(base + "/captures/" + cap, headers=b).status_code, 404)
+        route = base + "/analysis"
+        args = {"capture": cap}
+        key = c.post(route, json=args, headers=h).json()["id"]
+        self.assertEqual(key, c.post(route, json=args, headers=h).json()["id"])
+        path = base + "/jobs/" + key
+        self.assertEqual(
+            c.post(path + "/cancel", headers=h, json={}).json()["state"], "cancelled"
+        )
+        self.assertEqual(
+            c.post(path + "/retry", headers=h, json={}).json()["state"], "queued"
+        )
+        self.assertEqual(
+            c.put(path + "/priority", json={"priority": 3}, headers=b).status_code, 404
+        )
+        self.assertEqual(
+            c.put(path + "/priority", json={"priority": 3}, headers=h).json()[
+                "priority"
+            ],
+            3,
+        )
+        self.worker.execute(self.worker.claim())
+        result = c.get(path, headers=h).json()
+        self.assertEqual(result["state"], "done", result["error"])
+        self.assertEqual(result["result"]["metrics"]["unique"], 1)
+        self.assertEqual(
+            c.post(path + "/viewer-ticket", headers=h, json={}).status_code, 409
+        )
+        custom = {
+            "diameter_mm": 70,
+            "height_mm": 140,
+            "design_width_mm": 45,
+            "design_height_mm": 15,
+            "text": "Flint",
+        }
+        key = c.post(base + "/customizations", json=custom, headers=h).json()["id"]
+        self.worker.execute(self.worker.claim())
+        path = base + "/jobs/" + key
+        row = c.get(path, headers=h).json()
+        self.assertEqual(row["state"], "done", row["error"])
+        files = row["result"]["files"]
+        self.assertIn("outlines.dxf", files)
+        src = c.post(path + "/viewer-ticket", headers=h, json={}).json()["viewer"]
+        ticket = {"X-Flint-Viewer": src.split("#")[-1]}
+        self.assertEqual(
+            c.get(base + "/assets/" + files["cylinder.glb"], headers=ticket).content[
+                :4
+            ],
+            b"glTF",
+        )
+        self.assertEqual(
+            c.get(base + "/assets/" + asset, headers=ticket).status_code, 404
+        )
+        self.assertEqual(
+            c.get(
+                base + "/assets/" + files["outlines.dxf"], headers=ticket
+            ).status_code,
+            404,
+        )
+        with self.store.db() as conn:
+            conn.execute("UPDATE tickets SET expires=0")
+            self.assertGreater(
+                conn.execute("SELECT count(*) FROM audit").fetchone()[0], 0
+            )
+        self.assertEqual(
+            c.get(
+                base + "/assets/" + files["cylinder.glb"], headers=ticket
+            ).status_code,
+            404,
+        )
+
+    def test_login_code_and_origin(self):
+        with self.store.db() as conn:
+            code = self.store.issue_session(conn, "b", "code", 300)
+        self.assertEqual(
+            self.client.post("/v1/session", json={"code": code}).status_code, 200
+        )
+        self.assertEqual(
+            self.client.post("/v1/session", json={"code": code}).status_code, 401
+        )
+        self.assertEqual(
+            self.client.post(
+                "/v1/projects",
+                headers={"Origin": "https://example.org"},
+                json={"name": "x"},
+            ).status_code,
+            403,
+        )
+        self.client.cookies.clear()
+
+
+if __name__ == "__main__":
+    unittest.main()

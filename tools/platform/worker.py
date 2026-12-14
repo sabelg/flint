@@ -1,0 +1,403 @@
+"""Run bounded offline jobs in fresh Linux mount, PID and network namespaces."""
+
+import fcntl
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+from . import store
+
+HERE = Path(__file__).resolve().parent
+RAM = int(os.getenv("FLINT_JOB_RAM", 4 << 30))
+DISK = int(os.getenv("FLINT_JOB_DISK", 1 << 30))
+TIMEOUT = int(os.getenv("FLINT_JOB_SECONDS", 1800))
+TYPES = {
+    ".json": "application/json",
+    ".zip": "application/zip",
+    ".glb": "model/gltf-binary",
+    ".ply": "application/octet-stream",
+    ".svg": "image/svg+xml",
+    ".geojson": "application/geo+json",
+    ".dxf": "application/dxf",
+    ".tif": "image/tiff",
+    ".splat": "application/octet-stream",
+}
+
+
+def claim():
+    with store.db(True) as conn:
+        row = conn.execute(
+            """SELECT jobs.* FROM jobs LEFT JOIN job_priorities ON job=jobs.id
+               WHERE state='queued' ORDER BY coalesce(priority,0) DESC,created LIMIT 1"""
+        ).fetchone()
+        if not row:
+            return None
+        attempt = row["attempts"] + 1
+        conn.execute(
+            "UPDATE jobs SET state='running',stage='staging',attempts=? WHERE id=?",
+            (attempt, row["id"]),
+        )
+        return dict(row) | {"attempts": attempt}
+
+
+def sandbox(work, inputs, gpu=False):
+    envroot = Path(sys.prefix)
+    cmd = [
+        "prlimit",
+        f"--as={RAM}",
+        f"--fsize={min(DISK, 512 << 20)}",
+        "--nofile=512",
+        "--",
+        "bwrap",
+        "--unshare-all",
+        "--die-with-parent",
+        "--new-session",
+        "--clearenv",
+        "--ro-bind",
+        "/usr",
+        "/usr",
+        "--symlink",
+        "usr/lib",
+        "/lib",
+        "--symlink",
+        "usr/bin",
+        "/bin",
+        "--proc",
+        "/proc",
+        "--dev",
+        "/dev",
+        "--size",
+        str((384 if gpu else 64) << 20),
+        "--tmpfs",
+        "/tmp",
+        "--ro-bind",
+        str(envroot),
+        str(envroot),
+        "--ro-bind",
+        str(HERE / "pipelines.py"),
+        "/engine/pipelines.py",
+        "--ro-bind",
+        str(HERE / "aerial.py"),
+        "/engine/aerial.py",
+        "--ro-bind",
+        str(HERE / "models.py"),
+        "/engine/models.py",
+        "--ro-bind",
+        str(inputs),
+        "/inputs",
+        "--bind",
+        str(work),
+        "/work",
+        "--chdir",
+        "/work",
+    ]
+    if Path("/lib64").exists():
+        cmd += ["--ro-bind", "/lib64", "/lib64"]
+    env = {
+        "HOME": "/tmp",
+        "PATH": "/usr/bin:/bin",
+        "LANG": "C.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "OPENBLAS_NUM_THREADS": "1",
+        "OMP_NUM_THREADS": os.getenv("FLINT_THREADS", "2"),
+        "FLINT_THREADS": os.getenv("FLINT_THREADS", "2"),
+        "GDAL_PAM_ENABLED": "NO",
+        "QT_QPA_PLATFORM": "offscreen",
+        "PROJ_NETWORK": "OFF",
+        "CUDA_VISIBLE_DEVICES": "",
+    }
+    if gpu:
+        # Vulkan reserves a large address space on UMA. Bound resident memory with the service cgroup.
+        cmd.remove(f"--as={RAM}")
+        for f in ("calibrated_study.py", "gaussian.py", "surface.py"):
+            cmd += ["--ro-bind", str(HERE.parent / "automotive" / f), "/engine/" + f]
+        cmd += [
+            "--ro-bind",
+            str(HERE / "training.py"),
+            "/engine/training.py",
+            "--ro-bind",
+            os.environ["FLINT_BRUSH"],
+            "/engine/brush",
+            "--ro-bind",
+            "/sys",
+            "/sys",
+            "--ro-bind",
+            "/etc/ld.so.cache",
+            "/etc/ld.so.cache",
+        ]
+        for node in [
+            "/dev/nvidiactl",
+            "/dev/nvidia0",
+            "/dev/nvidia-uvm",
+            "/dev/dri/renderD128",
+        ]:
+            if Path(node).exists():
+                cmd += ["--dev-bind", node, node]
+        env.update(
+            VK_DRIVER_FILES="/usr/share/vulkan/icd.d/nvidia_icd.json",
+            CUBECL_AUTOTUNE_LEVEL="minimal",
+            FLINT_GPU_MAX_SPLATS=os.getenv("FLINT_GPU_MAX_SPLATS", "40000"),
+            RAYON_NUM_THREADS="2",
+            XDG_RUNTIME_DIR="/tmp",
+            XDG_CACHE_HOME="/work/cache",
+            HOME="/work",
+            RUST_LOG="brush_cli=info",
+        )
+    if os.getenv("FLINT_COLMAP"):
+        binary = Path(os.environ["FLINT_COLMAP"]).resolve()
+        prefix = binary.parent.parent
+        cmd += ["--ro-bind", str(prefix), str(prefix)]
+        env["FLINT_COLMAP"] = str(binary)
+    for k, v in env.items():
+        cmd += ["--setenv", k, v]
+    return cmd + [str(envroot / "bin/python"), "/engine/pipelines.py"]
+
+
+def save_checkpoint(folder, job_id):
+    # Called only after namespace teardown. Reject links and unexpected input types.
+    work = folder / "compute"
+    if not work.exists() or not stat.S_ISDIR(work.lstat().st_mode):
+        return
+    for stage in (2, 1):
+        path = work / f"checkpoint-{stage}.db"
+        if not path.exists():
+            continue
+        info = path.lstat()
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or info.st_size > 128 << 20
+        ):
+            return
+        with store.db(True) as conn:
+            job = conn.execute(
+                "SELECT project FROM jobs WHERE id=?", (job_id,)
+            ).fetchone()
+            if not job:
+                return
+            existing = conn.execute(
+                "SELECT stage FROM checkpoints WHERE job=?", (job_id,)
+            ).fetchone()
+            if existing and existing[0] >= stage:
+                return
+            try:
+                asset = store.register(
+                    conn,
+                    job[0],
+                    path,
+                    f"{job_id}-sfm-stage-{stage}.db",
+                    "application/octet-stream",
+                )
+            except ValueError:
+                return
+            conn.execute(
+                "INSERT OR REPLACE INTO checkpoints VALUES(?,?,?)",
+                (job_id, stage, asset),
+            )
+        return
+
+
+def work_bytes(work):
+    total = 0
+    for path in work.rglob("*"):
+        try:
+            total += path.lstat().st_size
+        except FileNotFoundError:
+            continue
+    return total
+
+
+def execute(job):
+    key, project, attempt = job["id"], job["project"], job["attempts"]
+    folder = store.ROOT / "work" / f"{key}.{attempt}"
+    work = folder / "compute"
+    inputs = folder / "inputs"
+    running = None
+    gpu_lock = None
+    try:
+        work.mkdir(parents=True)
+        inputs.mkdir()
+        spec = json.loads(job["spec"])
+        with store.db() as conn:
+            checkpoint = conn.execute(
+                "SELECT stage,digest FROM checkpoints JOIN assets ON asset=assets.id WHERE job=? AND project=?",
+                (key, project),
+            ).fetchone()
+            if checkpoint:
+                os.link(
+                    store.ROOT / "blobs" / checkpoint["digest"], inputs / "resume.db"
+                )
+                spec["checkpoint_stage"] = checkpoint["stage"]
+            if "capture" in spec:
+                cap = conn.execute(
+                    "SELECT manifest FROM captures WHERE project=? AND id=?",
+                    (project, spec["capture"]),
+                ).fetchone()
+                manifest = json.loads(cap[0])
+                keys = manifest["assets"]
+                spec["capture_manifest"] = manifest
+            else:
+                keys = [spec["logo"]] if spec.get("logo") else []
+            spec["inputs"] = []
+            for key_id in keys:
+                item = dict(
+                    conn.execute(
+                        "SELECT * FROM assets WHERE project=? AND id=?",
+                        (project, key_id),
+                    ).fetchone()
+                )
+                if not (inputs / key_id).exists():
+                    os.link(store.ROOT / "blobs" / item["digest"], inputs / key_id)
+                spec["inputs"].append(item | {"path": "/inputs/" + key_id})
+            if "reconstruction" in spec:
+                parent = conn.execute(
+                    "SELECT result FROM jobs WHERE project=? AND id=?",
+                    (project, spec["reconstruction"]),
+                ).fetchone()
+                spec["derived"] = {}
+                for name in ("capture.json", "cameras.zip"):
+                    asset = json.loads(parent[0])["files"][name]
+                    sha = conn.execute(
+                        "SELECT digest FROM assets WHERE project=? AND id=?",
+                        (project, asset),
+                    ).fetchone()[0]
+                    os.link(store.ROOT / "blobs" / sha, inputs / name)
+                    spec["derived"][name] = "/inputs/" + name
+        (work / "input.json").write_text(json.dumps(spec))
+        started = time.monotonic()
+        with (folder / "run.log").open("wb") as log:
+            if spec["operation"] == "gaussian":
+                gpu_lock = (store.ROOT / "gpu.lock").open("a")
+                fcntl.flock(gpu_lock, fcntl.LOCK_EX)
+            running = subprocess.Popen(
+                sandbox(work, inputs, spec["operation"] == "gaussian"),
+                stdout=log,
+                stderr=log,
+            )
+            while running.poll() is None:
+                time.sleep(0.4)
+                with store.db() as conn:
+                    row = conn.execute(
+                        "SELECT state,attempts FROM jobs WHERE id=?", (key,)
+                    ).fetchone()
+                    if row["state"] != "running" or row["attempts"] != attempt:
+                        return
+                if time.monotonic() - started > TIMEOUT:
+                    raise ValueError("Processing time limit reached")
+                if (
+                    shutil.disk_usage(folder).free < store.FREE_RESERVE
+                    or work_bytes(work) > DISK
+                ):
+                    raise ValueError("Processing storage limit reached")
+                with (folder / "run.log").open("rb") as progress:
+                    progress.seek(max(0, progress.seek(0, 2) - 512))
+                    lines = progress.read().decode(errors="replace").splitlines()
+                if lines and lines[-1] in (
+                    "SIFT features",
+                    "Matching views",
+                    "Triangulating",
+                    "Training Gaussian splats",
+                ):
+                    with store.db() as conn:
+                        conn.execute(
+                            "UPDATE jobs SET stage=? WHERE id=? AND state='running' AND attempts=?",
+                            (lines[-1], key, attempt),
+                        )
+        if running.returncode:
+            with (folder / "run.log").open("rb") as log:
+                log.seek(max(0, log.seek(0, 2) - 2048))
+                lines = log.read().decode(errors="replace").splitlines()
+            raise ValueError(
+                lines[-1][:240] if lines else "Worker exited without a result"
+            )
+        output = work / "output"
+        if not stat.S_ISDIR(output.lstat().st_mode):
+            raise ValueError("Invalid output directory")
+        files = {}
+        with store.db(True) as conn:
+            row = conn.execute(
+                "SELECT state,attempts FROM jobs WHERE id=?", (key,)
+            ).fetchone()
+            if row["state"] != "running" or row["attempts"] != attempt:
+                return
+            for path in output.iterdir():
+                st = path.lstat()
+                if (
+                    not stat.S_ISREG(st.st_mode)
+                    or st.st_nlink != 1
+                    or path.suffix not in TYPES
+                ):
+                    raise ValueError("Invalid worker artifact")
+                files[path.name] = store.register(
+                    conn, project, path, path.name, TYPES[path.suffix]
+                )
+            metrics_file = output / "metrics.json"
+            if metrics_file.stat().st_size > 1 << 20:
+                raise ValueError("Oversized metrics")
+            result = {
+                "version": 1,
+                "files": files,
+                "metrics": json.loads(metrics_file.read_text()),
+            }
+            partial = result["metrics"].get("trainer_exit", 0) != 0
+            conn.execute(
+                "UPDATE jobs SET state=?,stage=?,result=?,error=? WHERE id=?",
+                (
+                    "partial" if partial else "done",
+                    "last complete checkpoint" if partial else "complete",
+                    json.dumps(result),
+                    "Trainer stopped before completion" if partial else None,
+                    key,
+                ),
+            )
+    except Exception as exc:
+        with store.db() as conn:
+            conn.execute(
+                """UPDATE jobs SET state='failed',stage='failed',error=?
+                         WHERE id=? AND state='running' AND attempts=?""",
+                (str(exc)[:300], key, attempt),
+            )
+    finally:
+        if running and running.poll() is None:
+            running.kill()
+            running.wait()
+        if gpu_lock:
+            gpu_lock.close()
+        save_checkpoint(folder, key)
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def main():
+    store.init()
+    slots = max(1, min(int(os.getenv("FLINT_WORKERS", "1")), 4))
+    with (store.ROOT / "worker.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with store.db() as conn:
+            conn.execute(
+                "UPDATE jobs SET state='queued',stage='recovered after restart' WHERE state='running'"
+            )
+        # This directory contains disposable per-attempt intermediates only.
+        for item in (store.ROOT / "work").iterdir():
+            if item.is_dir():
+                save_checkpoint(item, item.name.split(".")[0])
+                shutil.rmtree(item)
+        with ThreadPoolExecutor(max_workers=slots) as pool:
+            active = []
+            while True:
+                active = [f for f in active if not f.done()]
+                if len(active) < slots:
+                    job = claim()
+                    if job:
+                        active.append(pool.submit(execute, job))
+                        continue
+                time.sleep(0.35)
+
+
+if __name__ == "__main__":
+    main()
