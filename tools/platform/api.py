@@ -452,7 +452,8 @@ def enqueue(project, operation, body):
         if spec.get("logo"):
             one(conn, "assets", project, spec["logo"])
         encoded = json.dumps(spec, sort_keys=True)
-        fingerprint = store.digest(("pipeline-v2:" + encoded).encode())
+        generation = 3 if operation == "gaussian" else 2
+        fingerprint = store.digest(f"pipeline-v{generation}:{encoded}".encode())
         row = conn.execute(
             "SELECT id,state FROM jobs WHERE project=? AND fingerprint=?",
             (project, fingerprint),

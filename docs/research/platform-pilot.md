@@ -29,7 +29,7 @@ Se reservaron 15 fotos para entrenamiento, una para validación y dos para prueb
 
 | Ejecución | Medición |
 | --- | --- |
-| Preview por API, 384 px, 500 pasos | Completó 500/500, 914 gaussianas, 18,12 s de pipeline. En una vista de validación, 17,81 dB y SSIM 0,352, RGB completo y scikit-image. |
+| Preview por API, 384 px, 500 pasos | Completó 500/500, 914 gaussianas, 18,12 s de pipeline. En una vista de validación, 17,81 dB y SSIM 0,352, RGB completo y scikit-image. Una segunda ejecución con la cámara de apertura guardada completó 500/500 en 14,91 s, con 906 gaussianas, 17,66 dB y 0,349. |
 | Standard por API, 640 px | Brush se detuvo con SIGSEGV. El checkpoint conservado completó 1.000 de 1.500 pasos, con 2.453 gaussianas. Una vista de validación, 18,68 dB y SSIM 0,402, scikit-image. Una ejecución ultra en el sandbox falló antes del primer checkpoint. |
 | Brush independiente en el host, 640 px | A 1.500 pasos, 18,77 dB y SSIM 0,443. A 4.500 pasos, 20,11 dB y SSIM 0,491 en la misma vista de validación según Brush. 40.000 gaussianas, 39 s de entrenamiento y 1.280.000 bytes en el recurso web final SH0. |
 | Reproducción del modelo de 4.500 pasos en Flint | Dos cámaras finales, render sobre negro, RGB completo. Vista 0004, 9,18 dB y SSIM 0,311. Vista 0014, 10,06 dB y SSIM 0,407. Media por vista, 9,62 dB y 0,359. El modelo derivado se importó por API y se abrió en el visor. |

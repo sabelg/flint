@@ -1,5 +1,6 @@
 const el = (id) => document.getElementById(id);
 let manualShots = [];
+let requestedJob = new URLSearchParams(location.search).get("job");
 for (let deg = 0; deg < 360; deg += 30)
   el("sector").add(new Option(deg + "°", deg));
 function showCoverage() {
@@ -298,6 +299,12 @@ async function refresh() {
         b.onclick = async () => {
           try {
             const t = await api(path + "/jobs/" + j.id + "/viewer-ticket", {});
+            if (path !== base()) return;
+            history.replaceState(
+              null,
+              "",
+              "?" + new URLSearchParams({ project, job: j.id }),
+            );
             const frame = document.createElement("iframe");
             frame.src = t.viewer;
             frame.title = "Visor 3D";
@@ -308,6 +315,10 @@ async function refresh() {
           }
         };
         card.append(b);
+        if (requestedJob === j.id) {
+          requestedJob = null;
+          b.click();
+        }
       }
       if (j.spec.operation === "reconstruction") {
         const gs = make("button", "Entrenar gaussianas");

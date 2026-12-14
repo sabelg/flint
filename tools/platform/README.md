@@ -43,7 +43,7 @@ ticket = client.request(f"/v1/projects/{project}/jobs/{job}/viewer-ticket", {})
 viewer_url = urljoin(origin, ticket["viewer"])
 ```
 
-Cargar `/sdk/v1/flint-viewer.js` desde el origen privado. Crear `<flint-viewer id="modelo"></flint-viewer>` y asignar `modelo.src = viewer_url`. El componente emite `flint-ready` y acepta `frame()` y `setPose(fracción)`. También se puede usar la URL directamente en un iframe. El dashboard permite comparar las métricas guardadas de dos trabajos del proyecto en Laboratorio.
+Cargar `/sdk/v1/flint-viewer.js` desde el origen privado. Crear `<flint-viewer id="modelo"></flint-viewer>` y asignar `modelo.src = viewer_url`. El componente emite `flint-ready` y acepta `frame()` y `setPose(fracción)`. También se puede usar la URL directamente en un iframe. Después de abrir un modelo desde el dashboard, la dirección `/?project=…&job=…` se puede guardar para reabrirlo con una sesión autenticada. El dashboard permite comparar las métricas guardadas de dos trabajos del proyecto en Laboratorio.
 
 ## Datos y procesamiento
 
