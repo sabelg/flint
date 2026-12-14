@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 from calibrated_study import prepare, rectify
 from gaussian import export
+from models import opening_view
 from PIL import Image
 from skimage.metrics import structural_similarity
 
@@ -123,6 +124,10 @@ def train(spec, inputs):
     data = np.fromfile(out / "model.splat", dtype="u1").reshape(-1, 32)
     pos = data[:, :12].copy().view("<f4").reshape(-1, 3)
     return {
+        "opening_view": opening_view(
+            json.loads((study / "data/transforms_train.json").read_text())["frames"][0],
+            pos,
+        ),
         "representation": "trained degree-zero Gaussian splats",
         "steps": completed_steps,
         "requested_steps": steps,

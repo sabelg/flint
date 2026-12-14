@@ -34,8 +34,14 @@ async function main() {
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setClearColor(0x293b38);
   const scene = new T.Scene(),
-    cam = new T.PerspectiveCamera(44, 1, 0.001, 10000),
-    orbit = new OrbitControls(cam, canvas);
+    cam = new T.PerspectiveCamera(
+      metrics.opening_view?.vertical_fov_deg || 44,
+      1,
+      0.001,
+      10000,
+    );
+  if (metrics.opening_view) cam.up.fromArray(metrics.opening_view.up);
+  const orbit = new OrbitControls(cam, canvas);
   const bounds = new T.Box3(),
     center = new T.Vector3();
   let size = 1;
@@ -76,6 +82,10 @@ async function main() {
                 Math.min(1, cam.aspect)),
           ),
       );
+    if (metrics.opening_view) {
+      cam.position.fromArray(metrics.opening_view.eye);
+      orbit.target.fromArray(metrics.opening_view.target);
+    }
     cam.near = size / 3000;
     cam.far = size * 60;
     cam.updateProjectionMatrix();
@@ -136,6 +146,10 @@ async function main() {
         canvas,
         viewer: {
           getCameraState: () => ({
+            eye: cam.position.toArray(),
+            right: cam.matrixWorld.elements.slice(0, 3),
+            up: cam.matrixWorld.elements.slice(4, 7),
+            forward: cam.matrixWorld.elements.slice(8, 11).map((v) => -v),
             yaw: orbit.getAzimuthalAngle(),
             pitch: Math.PI / 2 - orbit.getPolarAngle(),
             distance: cam.position.distanceTo(orbit.target),

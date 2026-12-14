@@ -109,6 +109,9 @@ class PlatformIntegration(unittest.TestCase):
         self.assertIn("outlines.dxf", files)
         src = c.post(path + "/viewer-ticket", headers=h, json={}).json()["viewer"]
         ticket = {"X-Flint-Viewer": src.split("#")[-1]}
+        visible = c.get(f"/v1/view/{p}/{key}", headers=ticket).json()["metrics"]
+        self.assertIn("representation", visible)
+        self.assertNotIn("seconds", visible)
         self.assertEqual(
             c.get(base + "/assets/" + files["cylinder.glb"], headers=ticket).content[
                 :4

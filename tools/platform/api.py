@@ -654,7 +654,23 @@ def view_manifest(project: Id, key: Id, req: Request):
         if not row:
             raise HTTPException(404, "Viewer ticket unavailable")
         result = json.loads(one(conn, "jobs", project, key)["result"])
-        return {**result, "files": visual_files(result)}
+        fields = {
+            "bounds",
+            "count",
+            "diameter_mm",
+            "first",
+            "mesh_units",
+            "node",
+            "opening_view",
+            "pivot",
+            "representation",
+            "surface",
+        }
+        return {
+            "version": result["version"],
+            "files": visual_files(result),
+            "metrics": {k: v for k, v in result["metrics"].items() if k in fields},
+        }
 
 
 @app.get("/", include_in_schema=False)

@@ -77,6 +77,34 @@ def depth_cloud(spec, inputs):
     }
 
 
+def opening_view(frame, positions):
+    """Frame a photographic splat from a rectified training camera, in model space."""
+    pose = np.asarray(frame["transform_matrix"], float)
+    if (
+        pose.shape != (4, 4)
+        or not np.isfinite(pose).all()
+        or not np.allclose(pose[3], [0, 0, 0, 1])
+        or not np.allclose(pose[:3, :3].T @ pose[:3, :3], np.eye(3), atol=1e-4)
+        or not np.isclose(np.linalg.det(pose[:3, :3]), 1)
+    ):
+        raise ValueError("Invalid opening camera basis")
+    eye, up, forward = pose[:3, 3], pose[:3, 1], -pose[:3, 2]
+    heights = float(frame["h"])
+    focal = float(frame["fl_y"])
+    if not (0 < heights <= 65536 and 0 < focal <= 1e6):
+        raise ValueError("Invalid opening camera intrinsics")
+    distances = (positions - eye) @ forward
+    front = distances[distances > 0]
+    if not len(front):
+        raise ValueError("Opening camera faces away from the splat")
+    return {
+        "eye": eye.tolist(),
+        "up": up.tolist(),
+        "target": (eye + forward * np.median(front)).tolist(),
+        "vertical_fov_deg": float(np.rad2deg(2 * np.arctan(heights / (2 * focal)))),
+    }
+
+
 def imported(spec, inputs):
     if len(inputs) != 1:
         raise ValueError("Choose one self-contained model")
@@ -100,8 +128,11 @@ def imported(spec, inputs):
             or np.any((rows[:, 28:] == 128).all(axis=1))
         ):
             raise ValueError("Invalid splat record")
+        camera = spec["capture_manifest"].get("metadata", {}).get("opening_camera")
+        view = {"opening_view": opening_view(camera, floats[:, :3])} if camera else {}
         shutil.copyfile(source, OUT / "model.splat")
         return {
+            **view,
             "representation": "imported degree-zero gaussian",
             "count": len(rows),
             "bounds": [

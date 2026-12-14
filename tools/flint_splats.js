@@ -26,8 +26,12 @@
       }
       vec4 a=readProperty(1), b=readProperty(2);
       mat3 cov = mat3(a.x,a.y,a.z, a.y,a.w,b.x, a.z,b.x,b.y);
-      vec3 jx=focal.x/p.z*(right-p.x/p.z*forward);
-      vec3 jy=focal.y/p.z*(up-p.y/p.z*forward);
+      // Limit the perspective derivative outside the padded frustum. Otherwise
+      // a near-plane splat far off screen can cover the entire image.
+      vec2 slope=clamp(p.xy/p.z,(-0.65*viewport-principalOffset)/focal,
+                                (0.65*viewport-principalOffset)/focal);
+      vec3 jx=focal.x/p.z*(right-slope.x*forward);
+      vec3 jy=focal.y/p.z*(up-slope.y*forward);
       float xx=dot(jx,cov*jx)+.3, yy=dot(jy,cov*jy)+.3, xy=dot(jx,cov*jy);
       float mid=(xx+yy)*.5;
       float d=length(vec2((xx-yy)*.5,xy));
@@ -216,16 +220,16 @@
         const rect=canvas.getBoundingClientRect();
         if (!rect.width || !rect.height) return;
         const width=canvas.width,height=canvas.height;
-        const key=[width,height,rect.width,rect.height,canvas.offsetLeft,canvas.offsetTop,state.yaw,state.pitch,state.distance,state.zoom,...state.target,...(state.eye || [])].join(',');
+        const key=[width,height,rect.width,rect.height,canvas.offsetLeft,canvas.offsetTop,state.yaw,state.pitch,state.distance,state.zoom,...state.target,...(state.eye || []),...(state.up || []),...(state.right || []),...(state.forward || [])].join(',');
         if (last===key) return;
         last=key;
         overlay.style.left=canvas.offsetLeft+'px';overlay.style.top=canvas.offsetTop+'px';
         overlay.style.width=rect.width+'px';overlay.style.height=rect.height+'px';
         const sy=Math.sin(state.yaw),cy=Math.cos(state.yaw),sp=Math.sin(state.pitch),cp=Math.cos(state.pitch);
-        const forward=[-sy*cp,-sp,-cy*cp];
+        const forward=state.forward || [-sy*cp,-sp,-cy*cp];
         const eye=state.eye || state.target.map((x,k)=>x-state.distance*forward[k]);
         const f=height/(2*Math.tan(fovDegrees*Math.PI/360)*(state.zoom||1));
-        drawCalibrated({eye,forward,right:[handedness*cy,0,-handedness*sy],up:[-sy*sp,cp,-cy*sp],
+        drawCalibrated({eye,forward,right:state.right || [handedness*cy,0,-handedness*sy],up:state.up || [-sy*sp,cp,-cy*sp],
                         fx:f,fy:f,cx:width*.5,cy:height*.5,width,height});
       }
       function loop() {
