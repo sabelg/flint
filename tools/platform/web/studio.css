@@ -564,3 +564,14 @@ header nav button {
 #pastProjects summary,#archive summary {cursor:pointer;padding:8px 0}
 #unlisted button {width:100%;text-align:left}
 #releaseLabel {color:#badcd0;font-weight:600}
+
+.viewHeading, #reviewDialog form {display:flex;align-items:center;justify-content:space-between;gap:8px}
+.viewHeading {background:#20272a;border-bottom:1px solid var(--line);padding-right:10px}
+.viewHeading h1 {border:0}
+#reviewDialog {width:min(1050px,93vw);max-height:91dvh;overflow:auto;background:#20272a;color:var(--ink);border:1px solid var(--line);border-radius:8px}
+#reviewDialog::backdrop {background:rgb(7 10 12 / 80%)}
+#reviewDialog form {margin:0 0 12px}
+#reviewDialog h2 {margin:0}
+#reviewMedia {margin:12px 0 0}
+#reviewMedia img,#reviewMedia video {width:100%;max-height:65dvh;object-fit:contain;background:#161b1e}
+#reviewMedia figcaption {padding:8px 0}

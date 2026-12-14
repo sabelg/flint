@@ -890,11 +890,26 @@ void main(){
   orbit.enabled = false;
   orbit.minDistance = 2;
   orbit.maxDistance = 4500;
+  // The cinematic opening looks up from the bay towards a much higher pivot.
+  // Constrain the free camera in world space so panning and vertical orbit can
+  // keep that original view while staying above the water plane at Y=0.
+  orbit.addEventListener("change", () => {
+    if (orbitCamera.position.y < 2 || orbit.target.y < 0) {
+      orbit.target.y = Math.max(0, orbit.target.y);
+      orbitCamera.position.y = Math.max(2, orbitCamera.position.y);
+      orbitCamera.lookAt(orbit.target);
+    }
+  });
   function startOrbit() {
     if (freeOrbit) return;
     const p = evalSpline(flyTime);
     orbitCamera.position.fromArray(p.pos);
     orbit.target.fromArray(p.tgt);
+    // Distant skyline targets can be more than a kilometre away. Use a local
+    // pivot on the same sightline when taking over from a low harbour shot.
+    const sightline = orbit.target.clone().sub(orbitCamera.position);
+    const reach = Math.min(sightline.length(), 80 + 2.5 * p.pos[1]);
+    orbit.target.copy(orbitCamera.position).add(sightline.setLength(reach));
     orbitCamera.fov = p.fov;
     orbitCamera.aspect = canvas.clientWidth / canvas.clientHeight;
     orbitCamera.updateProjectionMatrix();

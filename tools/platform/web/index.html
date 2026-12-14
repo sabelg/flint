@@ -50,7 +50,21 @@
           </form>
         </aside>
         <section class="viewport">
-          <h1 id="title">Mis proyectos</h1>
+          <div class="viewHeading">
+            <h1 id="title">Mis proyectos</h1>
+            <button id="openReview" hidden>Comparativa y recorrido</button>
+          </div>
+          <dialog id="reviewDialog" aria-labelledby="reviewHeading">
+            <form method="dialog">
+              <h2 id="reviewHeading">Revisión visual</h2>
+              <button>Cerrar</button>
+            </form>
+            <div>
+              <button id="reviewStill" aria-pressed="true">Comparativa</button>
+              <button id="reviewMotion" aria-pressed="false">Recorrido</button>
+            </div>
+            <figure id="reviewMedia"></figure>
+          </dialog>
           <span id="renderInfo" aria-live="polite"></span>
           <div id="preview"></div>
         </section>

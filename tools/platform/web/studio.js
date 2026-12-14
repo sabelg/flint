@@ -18,6 +18,33 @@ fetch("/v1/build", { cache: "no-store" })
   .catch(() => {});
 let manualShots = [],
   displayedJob = null;
+function showEvidence(motion) {
+  if (!displayedJob?.visual_review) return;
+  const review = displayedJob.visual_review;
+  const id = motion ? review.recording : review.comparison;
+  if (!id) return;
+  const media = document.createElement(motion ? "video" : "img");
+  if (motion) {
+    media.controls = true;
+    media.playsInline = true;
+    media.preload = "metadata";
+  } else media.alt = "Comparación visual de " + el("title").textContent;
+  media.src = base() + "/assets/" + id;
+  el("reviewMedia").replaceChildren(
+    media,
+    make("figcaption", review.observation),
+  );
+  el("reviewStill").setAttribute("aria-pressed", String(!motion));
+  el("reviewMotion").setAttribute("aria-pressed", String(motion));
+}
+el("openReview").onclick = () => {
+  el("reviewMotion").hidden = !displayedJob?.visual_review?.recording;
+  showEvidence(false);
+  el("reviewDialog").showModal();
+};
+el("reviewDialog").onclose = () => el("reviewMedia").replaceChildren();
+el("reviewStill").onclick = () => showEvidence(false);
+el("reviewMotion").onclick = () => showEvidence(true);
 window.addEventListener("message", async (e) => {
   const frame = el("preview").querySelector("iframe");
   if (
@@ -255,6 +282,7 @@ async function loadProjects(preferred) {
       );
     }
     displayedJob = null;
+    el("openReview").hidden = true;
     el("renderInfo").textContent = revision;
     manualShots = [];
     el("files").value = "";
@@ -547,6 +575,7 @@ async function refresh() {
             );
             const frame = document.createElement("iframe");
             displayedJob = j;
+            el("openReview").hidden = !j.visual_review;
             frame.src = t.viewer;
             frame.title = "Visor 3D";
             el("preview").replaceChildren(frame);
