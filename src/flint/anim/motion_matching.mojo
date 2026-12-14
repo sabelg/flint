@@ -1449,10 +1449,19 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
     ):
         """Attaches an `MmController` (with or without `LmmNetworks`) as the unified backend."""
         ctrl.lmm_enabled = use_lmm and ctrl.has_networks()
+        if ctrl.query_stance < 0 and len(ctrl.db.frame_stances) == ctrl.db.nframes and ctrl.db.nframes > 0:
+            ctrl.query_stance = self.controller.stance_tag
         self.lmm_controllers.clear()
         self.lmm_controllers.append(ctrl^)
         self.lmm_bone_to_node = bone_to_node^
         self.backend = MM_BACKEND_LMM if use_lmm else MM_BACKEND_MM_DB
+
+    def set_stance(mut self, stance: Int):
+        """Synchronizes discrete `stance_tag` / `query_stance` across both `MotionMatchingController`
+        and attached `MmController` so unified `MmDatabase` search shares identical stance filtering."""
+        self.controller.stance_tag = stance
+        if len(self.lmm_controllers) > 0:
+            self.lmm_controllers[0].query_stance = stance
 
     def has_mm_controller(self) -> Bool:
         return len(self.lmm_controllers) > 0
@@ -1494,12 +1503,16 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         if nb > 0:
             var root_node = self.lmm_bone_to_node[0] if n_map > 0 else 0
             if root_node >= 0 and root_node < skel.pose.count():
-                var root_yaw = mm_yaw_quat(mm_quat_yaw(mc.out.rot[0]))
+                var root_ref_rot = (
+                    root_rot_world.normalized()
+                    if self.clamp_to_kcc
+                    else mm_yaw_quat(mm_quat_yaw(mc.out.rot[0]))
+                )
                 # Preserve inertialized/smoothed root residual tilt & offset relative to world root
                 skel.pose.t[root_node] = root_rot_world.normalized().conjugate().rotate(
                     mc.out.pos[0] - root_pos_world
                 )
-                skel.pose.r[root_node] = root_yaw.conjugate().multiply(mc.out.rot[0]).normalized()
+                skel.pose.r[root_node] = root_ref_rot.conjugate().multiply(mc.out.rot[0]).normalized()
         for bi in range(1, nb):
             var node_i = self.lmm_bone_to_node[bi] if bi < n_map else bi
             if node_i >= 0 and node_i < skel.pose.count():
@@ -1618,6 +1631,15 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         Returns `(ok, sim_position, sim_rotation)`."""
         if len(self.lmm_controllers) == 0:
             return (False, Vec3(), Quat.identity())
+        # Preserve `query_stance` across unified `MmDatabase` search when stance tags are present
+        if (
+            self.lmm_controllers[0].query_stance < 0
+            and self.lmm_controllers[0].db.nframes > 0
+            and len(self.lmm_controllers[0].db.frame_stances) == self.lmm_controllers[0].db.nframes
+        ):
+            self.lmm_controllers[0].query_stance = self.controller.stance_tag
+        if self.database.stance_mismatch_cost > Float32(0.0):
+            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.database.stance_mismatch_cost
         # Preserve player stick intent (`desired_vel_world`) for `_build_mm_input` / trajectory prediction!
         # Reserve `kcc.velocity` strictly for stride-warp scaling and root clamping.
         var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
@@ -1640,8 +1662,19 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
             if self.lmm_controllers[0].out.count() > 0
             else self.lmm_controllers[0].sim_rotation
         )
-        var eff_root_p = out_p if (self.clamp_to_kcc and kcc_addr != 0) else out_root_pos
-        var eff_root_r = out_r if (self.clamp_to_kcc and kcc_addr != 0) else out_root_rot
+        # Under `clamp_to_kcc`, anchor model-space root against the KCC simulation transform
+        # (`sim_position`/`sim_rotation`) rather than `out_p`/`out_r` so inertialized root offsets
+        # (`mc.out.pos[0] - sim_position`, `sim_rotation^-1 * mc.out.rot[0]`) are preserved!
+        var eff_root_p = (
+            self.lmm_controllers[0].sim_position
+            if (self.clamp_to_kcc and kcc_addr != 0)
+            else out_root_pos
+        )
+        var eff_root_r = (
+            self.lmm_controllers[0].sim_rotation
+            if (self.clamp_to_kcc and kcc_addr != 0)
+            else out_root_rot
+        )
         self._apply_mm_pose_and_contacts(
             skel, model, dt, stride_vel, eff_root_p, eff_root_r, phys_addr, ignore_body_id
         )
@@ -1657,10 +1690,18 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
         ignore_body_id: Int = -1,
     ) -> Tuple[Bool, Vec3, Quat]:
         """Standalone KCC-coupled step invoking `MmController.update_kcc(inp, kcc, physics, dt)` directly,
-        plus smoothed `mc.out.pos[0]`/`rot[0]` root application, world-space terrain-raycast foot locking,
+        preserving inertialized root offsets (`mc.out - mc.sim`), world-space terrain-raycast foot locking,
         and spatial stride warping."""
         if len(self.lmm_controllers) == 0:
             return (False, Vec3(), Quat.identity())
+        if (
+            self.lmm_controllers[0].query_stance < 0
+            and self.lmm_controllers[0].db.nframes > 0
+            and len(self.lmm_controllers[0].db.frame_stances) == self.lmm_controllers[0].db.nframes
+        ):
+            self.lmm_controllers[0].query_stance = self.controller.stance_tag
+        if self.database.stance_mismatch_cost > Float32(0.0):
+            self.lmm_controllers[0].cfg.stance_mismatch_cost = self.database.stance_mismatch_cost
         var inp = self._build_mm_input(self.lmm_controllers[0], self.desired_vel_world)
         self.lmm_controllers[0].update_kcc(inp, kcc, physics, dt)
         var out_p = (
@@ -1673,10 +1714,12 @@ struct MotionMatchingComponent(Component, Copyable, Movable):
             if self.lmm_controllers[0].out.count() > 0
             else self.lmm_controllers[0].sim_rotation
         )
+        var sim_p = self.lmm_controllers[0].sim_position
+        var sim_r = self.lmm_controllers[0].sim_rotation
         var eff_vel = Vec3(kcc.velocity.x, Float32(0.0), kcc.velocity.z)
         if eff_vel.length_squared() <= Float32(1.0e-4):
             eff_vel = self.desired_vel_world
         self._apply_mm_pose_and_contacts(
-            skel, model, dt, eff_vel, out_p, out_r, Int(Pointer(to=physics)), ignore_body_id
+            skel, model, dt, eff_vel, sim_p, sim_r, Int(Pointer(to=physics)), ignore_body_id
         )
         return (True, out_p, out_r)

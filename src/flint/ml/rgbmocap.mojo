@@ -362,6 +362,168 @@ def track_person_boxes(
     return tracks^
 
 
+def bbox_from_keypoints_2d(
+    kpts_17: List[Float32],
+    width: Int,
+    height: Int,
+    fallback: MocapBBox,
+    conf_thresh: Float32 = Float32(0.25),
+    pad_frac: Float32 = Float32(0.15),
+) -> MocapBBox:
+    """Derives a padded, image-clamped person bounding box from 17 2D `(x, y, conf)` keypoints."""
+    if len(kpts_17) < 51 or width <= 0 or height <= 0:
+        return fallback
+    var fw = Float32(width)
+    var fh = Float32(height)
+    var min_x = fw
+    var min_y = fh
+    var max_x = Float32(0.0)
+    var max_y = Float32(0.0)
+    var conf_sum = Float32(0.0)
+    var count = 0
+    for j in range(17):
+        var x = kpts_17[j * 3 + 0]
+        var y = kpts_17[j * 3 + 1]
+        var c = kpts_17[j * 3 + 2]
+        if c >= conf_thresh:
+            min_x = min(min_x, x)
+            min_y = min(min_y, y)
+            max_x = max(max_x, x)
+            max_y = max(max_y, y)
+            conf_sum += c
+            count += 1
+    if count < 3:
+        min_x = fw
+        min_y = fh
+        max_x = Float32(0.0)
+        max_y = Float32(0.0)
+        conf_sum = Float32(0.0)
+        count = 0
+        for j in range(17):
+            var x = kpts_17[j * 3 + 0]
+            var y = kpts_17[j * 3 + 1]
+            var c = kpts_17[j * 3 + 2]
+            if c > Float32(0.0):
+                min_x = min(min_x, x)
+                min_y = min(min_y, y)
+                max_x = max(max_x, x)
+                max_y = max(max_y, y)
+                conf_sum += c
+                count += 1
+    if count < 2:
+        return fallback
+    var span_x = max_x - min_x
+    var span_y = max_y - min_y
+    if span_x < Float32(2.0) and span_y < Float32(2.0):
+        return fallback
+    var pad = max(Float32(8.0), max(span_x, span_y) * max(Float32(0.0), pad_frac))
+    var x0 = max(Float32(0.0), min_x - pad)
+    var y0 = max(Float32(0.0), min_y - pad)
+    var x1 = min(fw, max_x + pad)
+    var y1 = min(fh, max_y + pad)
+    var min_dim = max(Float32(16.0), min(fw, fh) * Float32(0.05))
+    if x1 - x0 < min_dim:
+        var cx = (x0 + x1) * Float32(0.5)
+        x0 = max(Float32(0.0), cx - min_dim * Float32(0.5))
+        x1 = min(fw, x0 + min_dim)
+    if y1 - y0 < min_dim:
+        var cy = (y0 + y1) * Float32(0.5)
+        y0 = max(Float32(0.0), cy - min_dim * Float32(0.5))
+        y1 = min(fh, y0 + min_dim)
+    return MocapBBox(x0, y0, x1, y1, _clamp01(conf_sum / Float32(count)))
+
+
+def resolve_selected_track(mut tracks: List[MocapTrack], selected_track_id: Int = -1) -> Int:
+    """Marks the requested `selected_track_id` active (or preserves the primary track when `< 0`
+    or not found) and returns the resolved track ID (or 1 when `tracks` is empty)."""
+    var n = len(tracks)
+    if n == 0:
+        return selected_track_id if selected_track_id > 0 else 1
+    var chosen = -1
+    if selected_track_id > 0:
+        for i in range(n):
+            if tracks[i].track_id == selected_track_id:
+                chosen = i
+                break
+    if chosen < 0:
+        for i in range(n):
+            if tracks[i].active:
+                chosen = i
+                break
+    if chosen < 0:
+        chosen = 0
+    for i in range(n):
+        tracks[i].active = (i == chosen)
+    return tracks[chosen].track_id
+
+
+def select_track_boxes_for_frames(
+    tracks: List[MocapTrack],
+    num_frames: Int,
+    selected_track_id: Int,
+    fallback_box: MocapBBox,
+) -> Tuple[Int, List[MocapBBox]]:
+    """Extracts dense per-frame bounding boxes for `selected_track_id` (interpolating across
+    occluded gaps and clamping leading/trailing frames) and returns `(resolved_track_id, boxes)`."""
+    var nf = max(0, num_frames)
+    var out = List[MocapBBox](length=nf, fill=fallback_box)
+    if nf == 0 or len(tracks) == 0:
+        return (selected_track_id if selected_track_id > 0 else 1, out^)
+    var chosen = -1
+    if selected_track_id > 0:
+        for i in range(len(tracks)):
+            if tracks[i].track_id == selected_track_id:
+                chosen = i
+                break
+    if chosen < 0:
+        for i in range(len(tracks)):
+            if tracks[i].active:
+                chosen = i
+                break
+    if chosen < 0:
+        chosen = 0
+    ref trk = tracks[chosen]
+    var obs_n = min(len(trk.frames), len(trk.boxes))
+    if obs_n == 0:
+        return (trk.track_id, out^)
+    var has_obs = List[Bool](length=nf, fill=False)
+    for k in range(obs_n):
+        var fi = trk.frames[k]
+        if fi >= 0 and fi < nf:
+            out[fi] = trk.boxes[k]
+            has_obs[fi] = True
+    # Fill leading/trailing and linearly interpolate across occluded gaps
+    var first_f = -1
+    for f in range(nf):
+        if has_obs[f]:
+            first_f = f
+            break
+    if first_f < 0:
+        return (trk.track_id, out^)
+    for f in range(first_f):
+        out[f] = out[first_f]
+    var prev_f = first_f
+    for f in range(first_f + 1, nf):
+        if has_obs[f]:
+            if f > prev_f + 1:
+                var b0 = out[prev_f]
+                var b1 = out[f]
+                var span = Float32(f - prev_f)
+                for g in range(prev_f + 1, f):
+                    var t = Float32(g - prev_f) / span
+                    out[g] = MocapBBox(
+                        b0.x0 + (b1.x0 - b0.x0) * t,
+                        b0.y0 + (b1.y0 - b0.y0) * t,
+                        b0.x1 + (b1.x1 - b0.x1) * t,
+                        b0.y1 + (b1.y1 - b0.y1) * t,
+                        b0.confidence + (b1.confidence - b0.confidence) * t,
+                    )
+            prev_f = f
+    for f in range(prev_f + 1, nf):
+        out[f] = out[prev_f]
+    return (trk.track_id, out^)
+
+
 # ---------------------------------------------------------------- conversion helpers
 
 
@@ -436,18 +598,17 @@ def _gemx_camera_pose(m: GemxMotion, frame_idx: Int, width: Int, height: Int) ->
 # ---------------------------------------------------------------- GEM-X bridge & export
 
 
-def run_gemx_image_sequence(
+def _run_gemx_image_sequence_impl(
     frames_rgb: List[GxFrame],
     width: Int,
     height: Int,
     fps: Float32,
     model_dir: String,
-    track_box: MocapBBox = MocapBBox(),
-    use_gpu: Bool = True,
+    track_box: MocapBBox,
+    use_gpu: Bool,
+    selected_track_id: Int,
 ) raises -> MocapTake:
-    """Run real GEM-X ONNX inference over RGB frames and return a `MocapTake` on SOMA-77."""
-    if len(frames_rgb) == 0:
-        raise Error("rgbmocap: run_gemx_image_sequence received 0 frames")
+    """Internal GEM-X ONNX image-sequence runner."""
     var actual_fps = fps if fps > Float32(0.0) else Float32(30.0)
     var gemx = Gemx.load(model_dir, gpu=use_gpu)
     var init_box = track_box
@@ -471,15 +632,12 @@ def run_gemx_image_sequence(
     take.source_path = model_dir
     take.joint_names = skel.names.copy()
     take.parent_indices = skel.parents.copy()
-    take.selected_track_id = 1
+    take.selected_track_id = selected_track_id if selected_track_id > 0 else 1
 
-    # Record tracked boxes as Track #1
-    var trk = MocapTrack(1)
-    trk.active = True
     var n_frames = clip.num_frames()
     var nj = skel.num_joints()
     var static_cols = len(motion.static_conf) // n_frames if n_frames > 0 else 0
-    var track_conf_sum = Float32(0.0)
+    var dets_per_frame = List[List[MocapBBox]](capacity=n_frames)
 
     for f in range(n_frames):
         var world_xf = world_pose(skel, clip.frames[f], MbXform.identity())
@@ -495,7 +653,6 @@ def run_gemx_image_sequence(
             mf.joint_confidences.append(c)
             conf_sum += c
         mf.mean_confidence = conf_sum / Float32(nj) if nj > 0 else Float32(0.0)
-        track_conf_sum += mf.mean_confidence
         if static_cols >= 4:
             var s0 = f * static_cols
             mf.left_foot_contact = motion.static_conf[s0] > Float32(0.0) or motion.static_conf[s0 + 1] > Float32(0.0)
@@ -505,27 +662,52 @@ def run_gemx_image_sequence(
             mf.left_palm_contact = motion.static_conf[s0 + 4] > Float32(0.0)
             mf.right_palm_contact = motion.static_conf[s0 + 5] > Float32(0.0)
         mf.camera = _gemx_camera_pose(motion, f, width, height)
+        var mean_c = mf.mean_confidence
         take.frames.append(mf^)
 
+        var fd = List[MocapBBox](capacity=1)
         if 4 * f + 3 < len(xyxy):
-            trk.frames.append(f)
-            trk.boxes.append(
-                MocapBBox(
-                    xyxy[4 * f],
-                    xyxy[4 * f + 1],
-                    xyxy[4 * f + 2],
-                    xyxy[4 * f + 3],
-                    take.frames[f].mean_confidence,
-                )
-            )
+            fd.append(MocapBBox(xyxy[4 * f], xyxy[4 * f + 1], xyxy[4 * f + 2], xyxy[4 * f + 3], mean_c))
+        else:
+            fd.append(MocapBBox(init_box.x0, init_box.y0, init_box.x1, init_box.y1, mean_c))
+        dets_per_frame.append(fd^)
 
-    trk.mean_confidence = track_conf_sum / Float32(n_frames) if n_frames > 0 else Float32(0.0)
-    take.tracks.append(trk^)
+    var tracks = track_person_boxes(dets_per_frame, iou_threshold=Float32(0.15), max_missed_frames=8)
+    take.selected_track_id = resolve_selected_track(tracks, selected_track_id)
+    take.tracks = tracks^
     take.foot_slide_before_cm = _estimate_contact_foot_slide_cm(
         take.frames, SOMA77_LEFT_FOOT, SOMA77_RIGHT_FOOT
     )
     take.foot_slide_after_cm = take.foot_slide_before_cm
     return take^
+
+
+def run_gemx_image_sequence(
+    frames_rgb: List[GxFrame],
+    width: Int,
+    height: Int,
+    fps: Float32,
+    model_dir: String,
+    track_box: MocapBBox = MocapBBox(),
+    use_gpu: Bool = True,
+    selected_track_id: Int = -1,
+    allow_cpu_fallback: Bool = True,
+) raises -> MocapTake:
+    """Run real GEM-X ONNX inference over RGB frames and return a `MocapTake` on SOMA-77."""
+    if len(frames_rgb) == 0:
+        raise Error("rgbmocap: run_gemx_image_sequence received 0 frames")
+    if use_gpu and allow_cpu_fallback:
+        try:
+            return _run_gemx_image_sequence_impl(
+                frames_rgb, width, height, fps, model_dir, track_box, True, selected_track_id
+            )
+        except:
+            return _run_gemx_image_sequence_impl(
+                frames_rgb, width, height, fps, model_dir, track_box, False, selected_track_id
+            )
+    return _run_gemx_image_sequence_impl(
+        frames_rgb, width, height, fps, model_dir, track_box, use_gpu, selected_track_id
+    )
 
 
 def mocap_take_to_mb_clip(take: MocapTake) -> MbClip:
@@ -1434,23 +1616,24 @@ struct RtmPoseMotionBertRunner(Movable):
         return frames^
 
 
-def run_rtmpose_mbert_image_sequence(
+def _run_rtmpose_mbert_impl(
     frames_rgb: List[GxFrame],
     width: Int,
     height: Int,
     fps: Float32,
     model_dir: String,
-    track_box: MocapBBox = MocapBBox(),
-    use_gpu: Bool = True,
+    track_box: MocapBBox,
+    use_gpu: Bool,
+    selected_track_id: Int,
+    detections_per_frame: List[List[MocapBBox]],
 ) raises -> MocapTake:
-    """Runs Pure-Mojo `rtmpose_body.onnx` + `motionbert_dstformer.onnx` over RGB frames -> SOMA-77 `MocapTake`."""
-    if len(frames_rgb) == 0:
-        raise Error("rgbmocap: run_rtmpose_mbert_image_sequence received 0 frames")
+    """Internal RTMPose + MotionBERT ONNX runner with per-frame multi-person `track_person_boxes`
+    and keypoint-derived bounding-box propagation (#053)."""
     var actual_fps = fps if fps > Float32(0.0) else Float32(30.0)
     var runner = RtmPoseMotionBertRunner(model_dir, gpu=use_gpu)
-    var box = track_box
-    if box.width() <= Float32(1.0) or box.height() <= Float32(1.0):
-        box = MocapBBox(
+    var default_box = track_box
+    if default_box.width() <= Float32(1.0) or default_box.height() <= Float32(1.0):
+        default_box = MocapBBox(
             Float32(width) * Float32(0.15),
             Float32(height) * Float32(0.05),
             Float32(width) * Float32(0.85),
@@ -1459,8 +1642,31 @@ def run_rtmpose_mbert_image_sequence(
         )
     var nf = len(frames_rgb)
     var kpts2d = List[List[Float32]](capacity=nf)
-    for f in range(nf):
-        kpts2d.append(runner.detect_2d_frame(frames_rgb[f], box))
+    var tracks = List[MocapTrack]()
+    var resolved_tid = selected_track_id if selected_track_id > 0 else 1
+
+    if len(detections_per_frame) > 0:
+        tracks = track_person_boxes(detections_per_frame, iou_threshold=Float32(0.30), max_missed_frames=8)
+        resolved_tid = resolve_selected_track(tracks, selected_track_id)
+        var sel_res = select_track_boxes_for_frames(tracks, nf, resolved_tid, default_box)
+        resolved_tid = sel_res[0]
+        ref frame_boxes = sel_res[1]
+        for f in range(nf):
+            kpts2d.append(runner.detect_2d_frame(frames_rgb[f], frame_boxes[f]))
+    else:
+        var kp_dets = List[List[MocapBBox]](capacity=nf)
+        var cur_box = default_box
+        for f in range(nf):
+            var kp = runner.detect_2d_frame(frames_rgb[f], cur_box)
+            var next_box = bbox_from_keypoints_2d(kp, width, height, cur_box)
+            var fd = List[MocapBBox](capacity=1)
+            fd.append(next_box)
+            kp_dets.append(fd^)
+            cur_box = next_box
+            kpts2d.append(kp^)
+        tracks = track_person_boxes(kp_dets, iou_threshold=Float32(0.15), max_missed_frames=8)
+        resolved_tid = resolve_selected_track(tracks, selected_track_id)
+
     var kpts3d = runner.lift_2d_sequence_to_3d(kpts2d, width, height)
 
     var skel = soma77_skeleton()
@@ -1471,23 +1677,71 @@ def run_rtmpose_mbert_image_sequence(
     take.source_path = model_dir
     take.joint_names = skel.names.copy()
     take.parent_indices = skel.parents.copy()
-    take.selected_track_id = 1
-    var trk = MocapTrack(1)
-    trk.active = True
-    var conf_sum = Float32(0.0)
+    take.selected_track_id = resolved_tid
+    take.tracks = tracks^
     for f in range(nf):
         var confs = List[Float32](capacity=17)
         for j in range(17):
             confs.append(kpts2d[f][j * 3 + 2] if j * 3 + 2 < len(kpts2d[f]) else Float32(0.9))
         var mf = lift_coco17_3d_to_soma77_frame(kpts3d[f], confs, f, Float32(f) / actual_fps)
-        conf_sum += mf.mean_confidence
-        trk.frames.append(f)
-        trk.boxes.append(box)
         take.frames.append(mf^)
-    trk.mean_confidence = conf_sum / Float32(max(1, nf))
-    take.tracks.append(trk^)
     take.foot_slide_before_cm = _estimate_contact_foot_slide_cm(
         take.frames, SOMA77_LEFT_FOOT, SOMA77_RIGHT_FOOT
     )
     take.foot_slide_after_cm = take.foot_slide_before_cm
     return take^
+
+
+def run_rtmpose_mbert_image_sequence(
+    frames_rgb: List[GxFrame],
+    width: Int,
+    height: Int,
+    fps: Float32,
+    model_dir: String,
+    track_box: MocapBBox = MocapBBox(),
+    use_gpu: Bool = True,
+    selected_track_id: Int = -1,
+    allow_cpu_fallback: Bool = True,
+    detections_per_frame: List[List[MocapBBox]] = List[List[MocapBBox]](),
+) raises -> MocapTake:
+    """Runs Pure-Mojo `rtmpose_body.onnx` + `motionbert_dstformer.onnx` over RGB frames -> SOMA-77
+    `MocapTake`, propagating per-frame bounding boxes through `track_person_boxes` with multi-person
+    `selected_track_id` selection (`-1` auto-selects primary) and automatic GPU->CPU fallback."""
+    if len(frames_rgb) == 0:
+        raise Error("rgbmocap: run_rtmpose_mbert_image_sequence received 0 frames")
+    if use_gpu and allow_cpu_fallback:
+        try:
+            return _run_rtmpose_mbert_impl(
+                frames_rgb,
+                width,
+                height,
+                fps,
+                model_dir,
+                track_box,
+                True,
+                selected_track_id,
+                detections_per_frame,
+            )
+        except:
+            return _run_rtmpose_mbert_impl(
+                frames_rgb,
+                width,
+                height,
+                fps,
+                model_dir,
+                track_box,
+                False,
+                selected_track_id,
+                detections_per_frame,
+            )
+    return _run_rtmpose_mbert_impl(
+        frames_rgb,
+        width,
+        height,
+        fps,
+        model_dir,
+        track_box,
+        use_gpu,
+        selected_track_id,
+        detections_per_frame,
+    )

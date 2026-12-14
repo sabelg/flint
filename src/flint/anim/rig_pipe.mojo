@@ -33,12 +33,14 @@ from flint.anim.geodesic_rig import (
 )
 from flint.anim.inertialize import InertializeScalar
 from flint.anim.jacobian_ik import IkChain, IkJoint, solve_ik_fabrik, solve_ik_sdls, solve_two_bone_positions
+from flint.anim.skinning import compute_cor
 from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import encode_png
-from flint.assets.model import NativeMesh, NativeModel, NativeNode
+from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
+from flint.ml.make_it_animatable import MakeItAnimatable, mia_parents, rig_native_model
 from flint.ml.unirig import UrGenConfig, UrSkeleton
 from flint.ml.unirig_rig import UniRig, top_influences
 from flint.ml.unirig_skin import voxel_skin
@@ -147,10 +149,17 @@ def rig_pipe_spec() -> String:
         "  chain <n> <len>                  Build N-DOF serial arm (alternating Z/Y revolute joints)\n"
         "  template <humanoid|quadruped|arm> Build template skeleton with DOF limits & IK chains\n"
         "  mesh_biped                       Generate procedural biped mesh for geodesic auto-binding\n"
+        "  load_glb <path>                  Load primary NativeMesh from a binary .glb asset\n"
+        "  autorig <unirig|mia|geodesic|medial|humanoid|quadruped|arm> [dir|res] [res]\n"
+        "                                   Auto-rig active mesh via UniRig ONNX (unirig <dir>),\n"
+        "                                   Make-It-Animatable ONNX (mia <dir>), interior-fitted\n"
+        "                                   geodesic voxel binding (geodesic/humanoid/quadruped/arm),\n"
+        "                                   or medial-axis extraction (medial), compiling .flrig v2\n"
         "  bind_geodesic [res] [p] [smooth] Bind active mesh to skeleton via sparse geodesic voxels + CoR\n"
         "  constrain <dist|gear|hinge> a b v [min] [max] Add & solve closed-loop RigConstraint\n"
         "  build_flrig [name]               Compile skeleton + IBMs + DOFs + IK + constraints to .flrig v2\n"
         "  save_flrig <path>                Serialize compiled .flrig v2 rig binary to disk\n"
+        "  save_glb <path>                  Export skinned .glb with joint hierarchy, NativeSkin & IBMs\n"
         "  ik_sdls <x> <y> <z>              Solve Buss & Kim SDLS Jacobian IK + SVD null-space posture\n"
         "  ik_fabrik <x> <y> <z> [cone_deg] Solve swing-cone FABRIK preserving exact bone lengths\n"
         "  quadruped_gait <trot|gallop> <p> Build 15-link 3D quadruped rig posed at gait phase p in [0,1]\n"
@@ -544,7 +553,8 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
             var pool = JobPool()
             _ = pool.start(max(2, min(8, default_worker_count())))
             var used_unirig_ml = False
-            if kind == "unirig" and len(toks) > 2 and file_size(toks[2] + "/encoder.onnx") > 0:
+            var used_mia_ml = False
+            if kind == "unirig" and len(toks) > 2 and file_size(toks[2] + "/unirig_skel_encoder.onnx") > 0:
                 grid_res = _to_int(toks[3], 32) if len(toks) > 3 else 32
                 try:
                     var ur = UniRig.load(toks[2], gpu=False)
@@ -557,6 +567,12 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     top_influences(ur_res.weights, max(1, ur_res.skeleton.num_bones()), j4, w4)
                     bound_m.joints = j4^
                     bound_m.weights = w4^
+                    bound_m.joints_extra.clear()
+                    bound_m.weights_extra.clear()
+                    bound_m.centers = compute_cor(
+                        bound_m.positions, bound_m.indices, bound_m.joints, bound_m.weights
+                    )
+                    res.cor_computed = len(bound_m.centers) == active_mesh.vertex_count() * 3
                     res.bound_mesh = bound_m^
                     res.has_bound_mesh = True
                     res.bound_vertices = active_mesh.vertex_count()
@@ -572,8 +588,82 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     used_unirig_ml = True
                 except:
                     used_unirig_ml = False
+            elif kind == "mia" and len(toks) > 2 and file_size(toks[2] + "/mia_coarse.onnx") > 0:
+                grid_res = _to_int(toks[3], 32) if len(toks) > 3 else 32
+                try:
+                    var mia = MakeItAnimatable.load(toks[2], gpu=False)
+                    var src_mdl = NativeModel()
+                    src_mdl.meshes.append(active_mesh.copy())
+                    var src_nd = NativeNode()
+                    src_nd.name = "mia_src"
+                    src_nd.mesh = 0
+                    src_mdl.nodes.append(src_nd^)
+                    src_mdl.roots.append(0)
+                    var mia_mdl = rig_native_model(
+                        mia, src_mdl, rest=True, seed=0, centers=True, cleanup=True
+                    )
+                    if len(mia_mdl.meshes) > 0 and len(mia_mdl.skins) > 0:
+                        var bound_m = mia_mdl.meshes[0].copy()
+                        bound_m.joints_extra.clear()
+                        bound_m.weights_extra.clear()
+                        if len(bound_m.centers) != bound_m.vertex_count() * 3:
+                            bound_m.centers = compute_cor(
+                                bound_m.positions, bound_m.indices, bound_m.joints, bound_m.weights
+                            )
+                        res.bound_vertices = bound_m.vertex_count()
+                        res.cor_computed = len(bound_m.centers) == res.bound_vertices * 3
+                        res.bound_mesh = bound_m^
+                        res.has_bound_mesh = True
 
-            if not used_unirig_ml:
+                        var wxf = mia_mdl.global_transforms()
+                        var mpars = mia_parents()
+                        ref sk_joints = mia_mdl.skins[0].joints
+                        var nj_mia = len(sk_joints)
+                        bones.clear()
+                        rig = FrigRigDef("mia")
+                        res.joints.clear()
+                        res.edges_a.clear()
+                        res.edges_b.clear()
+                        var j_world = List[Vec3](capacity=nj_mia)
+                        for ji in range(nj_mia):
+                            var nid = sk_joints[ji]
+                            var wp = (
+                                Vec3(wxf[nid].values[12], wxf[nid].values[13], wxf[nid].values[14])
+                                if (nid >= 0 and nid < len(wxf))
+                                else Vec3()
+                            )
+                            j_world.append(wp)
+                        for ji in range(nj_mia):
+                            var nid = sk_joints[ji]
+                            var par = mpars[ji] if ji < len(mpars) else -1
+                            var jname = mia_mdl.nodes[nid].name if (nid >= 0 and nid < len(mia_mdl.nodes)) else ("mia_" + String(ji))
+                            var lt = mia_mdl.nodes[nid].translation if (nid >= 0 and nid < len(mia_mdl.nodes)) else Vec3()
+                            var lr = mia_mdl.nodes[nid].rotation if (nid >= 0 and nid < len(mia_mdl.nodes)) else Quat.identity()
+                            var ls = mia_mdl.nodes[nid].scale if (nid >= 0 and nid < len(mia_mdl.nodes)) else Vec3(1.0, 1.0, 1.0)
+                            var tail_p = j_world[ji] + Vec3(0.0, 0.05, 0.0)
+                            for cj in range(nj_mia):
+                                if cj < len(mpars) and mpars[cj] == ji:
+                                    tail_p = j_world[cj]
+                                    break
+                            bones.append(RigBoneSegment(jname, par, j_world[ji], tail_p, Float32(0.04)))
+                            var axis_local = (tail_p - j_world[ji]).normalized()
+                            if axis_local.length_squared() < Float32(1.0e-6):
+                                axis_local = Vec3(0.0, 1.0, 0.0)
+                            var jd = FrigJointDef(jname, par, lt, lr, ls)
+                            if par >= 0:
+                                jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
+                            rig.joints.append(jd^)
+                            res.joints.append(j_world[ji])
+                            if par >= 0 and par < nj_mia:
+                                res.edges_a.append(par)
+                                res.edges_b.append(ji)
+                        rig.compute_inverse_bind_matrices()
+                        res.autorig_mode = "mia_onnx"
+                        used_mia_ml = True
+                except:
+                    used_mia_ml = False
+
+            if not used_unirig_ml and not used_mia_ml:
                 if kind == "medial" or kind == "auto" or kind == "unirig":
                     # Pure geometry-driven medial skeleton extracted directly from the mesh (#052)
                     bones = extract_medial_skeleton_from_mesh(active_mesh, num_segments=6)
@@ -589,7 +679,8 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     res.interior_fitted_joints = len(bones) * 2
                     res.autorig_mode = "medial_geodesic"
                 else:
-                    _build_template_skeleton(kind, bones, rig, res)
+                    var tpl_kind = String("humanoid") if (kind == "mia" or kind == "geodesic") else kind
+                    _build_template_skeleton(tpl_kind, bones, rig, res)
                     # Fit template skeleton to active_mesh AABB, then refine joints to actual mesh interior via WindingBvh (#052)
                     var mvc = active_mesh.vertex_count()
                     if mvc > 0 and len(bones) > 0:
@@ -620,7 +711,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                         for bi in range(len(bones)):
                             res.joints.append(bones[bi].head)
                         rig = FrigRigDef()
-                    res.autorig_mode = "interior_geodesic"
+                    res.autorig_mode = "mia_fallback_geodesic" if kind == "mia" else "interior_geodesic"
 
                 var bound = bind_mesh_geodesic_voxel_parallel(
                     pool,
@@ -647,6 +738,12 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                             top_influences(vskin_w, len(bones), j4, w4)
                             bound.mesh.joints = j4^
                             bound.mesh.weights = w4^
+                            bound.mesh.joints_extra.clear()
+                            bound.mesh.weights_extra.clear()
+                            bound.mesh.centers = compute_cor(
+                                bound.mesh.positions, bound.mesh.indices, bound.mesh.joints, bound.mesh.weights
+                            )
+                            bound.cor_computed = len(bound.mesh.centers) == bound.mesh.vertex_count() * 3
                             res.autorig_mode = "unirig_voxel_skin"
                     except:
                         pass
@@ -758,41 +855,71 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
             var out_path = toks[1] if len(toks) > 1 else String("out.glb")
             var mdl = NativeModel()
             var mesh_to_save = res.bound_mesh.copy() if res.has_bound_mesh else active_mesh.copy()
-            if mesh_to_save.vertex_count() > 0:
-                mdl.meshes.append(mesh_to_save^)
-            var n_j = len(res.rig.joints) if len(res.rig.joints) > 0 else len(bones)
+
+            # Ensure compiled skeleton + exact inverse-bind matrices for NativeSkin emission (#052)
+            var save_rig = res.rig.copy()
+            if len(save_rig.joints) == 0 and (len(bones) > 0 or len(res.joints) >= 2):
+                _compile_flrig_from_state("", bones, save_rig, constraints, res)
+            elif len(save_rig.joints) > 0:
+                var need_ibm = False
+                for ji in range(len(save_rig.joints)):
+                    if not save_rig.joints[ji].has_inverse_bind:
+                        need_ibm = True
+                        break
+                if need_ibm:
+                    save_rig.compute_inverse_bind_matrices()
+
+            var n_j = len(save_rig.joints)
             for ji in range(n_j):
+                ref jdef = save_rig.joints[ji]
                 var nd = NativeNode()
-                if ji < len(res.rig.joints):
-                    nd.name = res.rig.joints[ji].name
-                    nd.translation = res.rig.joints[ji].translation
-                    nd.rotation = res.rig.joints[ji].rotation
-                    nd.scale = res.rig.joints[ji].scale
-                    nd.base_translation = nd.translation
-                    nd.base_rotation = nd.rotation
-                    nd.base_scale = nd.scale
-                else:
-                    nd.name = "Bone_" + String(ji)
-                    nd.translation = bones[ji].head
-                    nd.base_translation = nd.translation
-                    nd.scale = Vec3(1.0, 1.0, 1.0)
-                    nd.base_scale = nd.scale
+                nd.name = jdef.name if jdef.name.byte_length() > 0 else ("Bone_" + String(ji))
+                nd.translation = jdef.translation
+                nd.rotation = jdef.rotation
+                nd.scale = jdef.scale
+                nd.base_translation = nd.translation
+                nd.base_rotation = nd.rotation
+                nd.base_scale = nd.scale
                 mdl.nodes.append(nd^)
             for ji in range(n_j):
-                var par = res.rig.joints[ji].parent_index if ji < len(res.rig.joints) else (bones[ji].parent if ji < len(bones) else -1)
+                var par = save_rig.joints[ji].parent_index
                 if par >= 0 and par < n_j:
                     mdl.nodes[par].children.append(ji)
                 else:
                     mdl.roots.append(ji)
-            if len(mdl.meshes) > 0:
+
+            if n_j > 0:
+                var skin = NativeSkin()
+                skin.name = save_rig.name if save_rig.name.byte_length() > 0 else String("rig_pipe_skin")
+                skin.joints = List[Int](capacity=n_j)
+                skin.inverse_bind = List[Float32](capacity=n_j * 16)
+                for ji in range(n_j):
+                    skin.joints.append(ji)
+                    ref ib = save_rig.joints[ji].inverse_bind
+                    for c in range(16):
+                        skin.inverse_bind.append(ib.values[c])
+                mdl.skins.append(skin^)
+
+            if mesh_to_save.vertex_count() > 0:
+                if n_j > 0:
+                    mesh_to_save.skin = 0
+                mdl.max_influences = (
+                    8
+                    if mesh_to_save.has_extra_influences()
+                    else (4 if len(mesh_to_save.joints) > 0 else 0)
+                )
+                mdl.meshes.append(mesh_to_save^)
                 var mesh_nd = NativeNode()
                 mesh_nd.name = "RigPipeMesh"
                 mesh_nd.mesh = 0
+                if n_j > 0:
+                    mesh_nd.skin = 0
                 mesh_nd.scale = Vec3(1.0, 1.0, 1.0)
                 mesh_nd.base_scale = mesh_nd.scale
                 var m_node_idx = len(mdl.nodes)
                 mdl.nodes.append(mesh_nd^)
                 mdl.roots.append(m_node_idx)
+
             var glb_bytes = encode_native_glb(mdl)
             if len(glb_bytes) < 12 or not write_file_durable(out_path, glb_bytes):
                 res.ok = False

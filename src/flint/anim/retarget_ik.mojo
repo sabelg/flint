@@ -1876,8 +1876,15 @@ def match_finger_extra(src: RetargetSkeleton, dst: RetargetSkeleton) -> List[Int
     return extra^
 
 
-def _soma_rest_local_ik(skeleton: MbSkeleton) -> List[MbXform]:
-    """Returns true T-pose local transforms for SOMA-30 and SOMA-77 skeletons."""
+def soma_rest_local(skeleton: MbSkeleton) -> List[MbXform]:
+    """Return local transforms for the source T-pose of SOMA-30 and SOMA-77 skeletons.
+
+    SOMA-30 BVH skeletons store world-aligned T-pose offsets where identity local
+    rotations form the T-pose. SOMA-77 skeletons (`soma77_skeleton()` or
+    MotionBricks/GEM-X BVH files) store bone offsets in each parent's T-pose-
+    oriented local frame (where Spine1 points along +X rather than +Y), so the
+    true T-pose applies `orient[parent]^-1 * orient[joint]` per joint.
+    """
     var nj = skeleton.num_joints()
     var spine1 = skeleton.joint_index("Spine1")
     if (
@@ -1917,11 +1924,11 @@ def retarget_mb_clip_ik(
     preserve_contacts: Bool = True,
 ) -> RetargetResult:
     """Unified `MbClip` -> `NativeModel` IK retargeter using `retarget_ik` (SOMA rest-pose
-    orientation via `_soma_rest_local_ik`, root scaling split, `RetargetBody` ground fit +
+    orientation via `soma_rest_local`, root scaling split, `RetargetBody` ground fit +
     self-collision, `humanoid_limits`, 30-bone finger mapping, and pre-IK `MbClip` foot-contact
     flag propagation into foot locking & ground fitting)."""
     var nj = clip.skeleton.num_joints()
-    var rest_local = _soma_rest_local_ik(clip.skeleton)
+    var rest_local = soma_rest_local(clip.skeleton)
     var ssk = RetargetSkeleton()
     for j in range(nj):
         var r = rest_local[j]

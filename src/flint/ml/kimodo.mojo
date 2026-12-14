@@ -73,6 +73,13 @@ struct KimodoConditioningBatch(Movable):
         self.active_tokens = active_tokens
         self.constrained_entries = constrained_entries
 
+    def bind_into(deinit self, mut denoiser: OnnxModel) raises:
+        """Consumes the conditioning batch and binds all 4 loop-invariant tensors with zero copies."""
+        denoiser.set_input("text_embedding", self.text_embedding^)
+        denoiser.set_input("first_heading_angle", self.first_heading_angle^)
+        denoiser.set_input("constraint_mask", self.constraint_mask^)
+        denoiser.set_input("observed_motion", self.observed_motion^)
+
 
 def _split_prompt_tokens(prompt: String) -> List[String]:
     var out = List[String]()
@@ -467,6 +474,18 @@ struct Kimodo(Movable):
         if gpu:
             _ = self.denoiser.use_gpu()
 
+    def __init__(
+        out self,
+        var denoiser: OnnxModel,
+        var mean: List[Float32],
+        var scale: List[Float32],
+        var rest: List[Float32],
+    ):
+        self.denoiser = denoiser^
+        self.mean = mean^
+        self.scale = scale^
+        self.rest = rest^
+
     def sample_conditioned(
         mut self,
         conditioner: KimodoConditioner,
@@ -492,45 +511,73 @@ struct Kimodo(Movable):
         var alphas = _alphas()
         var shape: List[Int] = [3, frames, KIMODO_FEATURES]
         var has_spatial = cond.constrained_entries > 0
-        for idx in range(steps - 1, -1, -1):
-            var t = _time(idx, steps)
-            var batch = Tensor.zeros(shape.copy())
-            for branch in range(3):
-                for i in range(n):
-                    batch.f[branch * n + i] = noise[i]
-            self.denoiser.set_input("motion", batch^)
-            self.denoiser.set_input(
-                "motion_valid",
-                Tensor.ints(
-                    DT_BOOL, [3, frames], List[Int](length=3 * frames, fill=1)
-                ),
-            )
-            self.denoiser.set_input("text_embedding", cond.text_embedding.copy())
-            self.denoiser.set_input(
-                "timestep", Tensor.ints(DT_I64, [3], [t, t, t])
-            )
-            self.denoiser.set_input("first_heading_angle", cond.first_heading_angle.copy())
-            self.denoiser.set_input("constraint_mask", cond.constraint_mask.copy())
-            self.denoiser.set_input("observed_motion", cond.observed_motion.copy())
-            self.denoiser.run()
-            var pred = self.denoiser.output("predicted_clean_motion")
-            if pred.shape != shape or pred.dtype != 1:
-                raise Error("Incompatible Kimodo denoiser output")
-            var prev = alphas[_time(idx - 1, steps)] if idx > 0 else Float32(1)
-            var a = alphas[t]
-            var gain = sqrt((1 - prev) / (1 - a))
-            for i in range(n):
-                var full = pred.fget(i)
-                var spatial = pred.fget(n + i)
-                var uncond = pred.fget(2 * n + i)
-                var clean: Float32
-                if has_spatial:
-                    clean = uncond + spatial_guidance * (spatial - uncond) + text_guidance * (full - spatial)
-                else:
-                    clean = uncond + text_guidance * (full - uncond)
-                noise[i] = sqrt(prev) * clean + gain * (
-                    noise[i] - sqrt(a) * clean
+        # Hoist all 5 loop-invariant conditioning tensors above the DDIM denoising loop (#054)
+        self.denoiser.set_input(
+            "motion_valid",
+            Tensor.ints(
+                DT_BOOL, [3, frames], List[Int](length=3 * frames, fill=1)
+            ),
+        )
+        cond^.bind_into(self.denoiser)
+        # Pin hoisted inputs across all DDIM iterations so `OnnxModel.run()` does not clear
+        # their buffers or steal them in-place at `last_use[v] == k`, then restore afterwards.
+        var hoisted_names: List[String] = [
+            "motion_valid",
+            "text_embedding",
+            "first_heading_angle",
+            "constraint_mask",
+            "observed_motion",
+        ]
+        var pinned_ids = List[Int](capacity=5)
+        var saved_last_use = List[Int](capacity=5)
+        var sentinel_use = len(self.denoiser.nodes)
+        for hi in range(len(hoisted_names)):
+            var found = self.denoiser.ids.get(hoisted_names[hi])
+            if found:
+                var vid = found.value()
+                if vid >= 0 and vid < len(self.denoiser.last_use):
+                    pinned_ids.append(vid)
+                    saved_last_use.append(self.denoiser.last_use[vid])
+                    self.denoiser.last_use[vid] = sentinel_use
+        try:
+            for idx in range(steps - 1, -1, -1):
+                var t = _time(idx, steps)
+                var batch = Tensor.zeros(shape.copy())
+                for branch in range(3):
+                    for i in range(n):
+                        batch.f[branch * n + i] = noise[i]
+                self.denoiser.set_input("motion", batch^)
+                self.denoiser.set_input(
+                    "timestep", Tensor.ints(DT_I64, [3], [t, t, t])
                 )
+                self.denoiser.run()
+                var pred = self.denoiser.output("predicted_clean_motion")
+                if pred.shape != shape or pred.dtype != 1:
+                    raise Error("Incompatible Kimodo denoiser output")
+                var prev = alphas[_time(idx - 1, steps)] if idx > 0 else Float32(1)
+                var a = alphas[t]
+                var gain = sqrt((1 - prev) / (1 - a))
+                for i in range(n):
+                    var full = pred.fget(i)
+                    var spatial = pred.fget(n + i)
+                    var uncond = pred.fget(2 * n + i)
+                    var clean: Float32
+                    if has_spatial:
+                        clean = uncond + spatial_guidance * (spatial - uncond) + text_guidance * (full - spatial)
+                    else:
+                        clean = uncond + text_guidance * (full - uncond)
+                    noise[i] = sqrt(prev) * clean + gain * (
+                        noise[i] - sqrt(a) * clean
+                    )
+        finally:
+            for pi in range(len(pinned_ids)):
+                var vid = pinned_ids[pi]
+                self.denoiser.last_use[vid] = saved_last_use[pi]
+            for hi in range(len(hoisted_names)):
+                try:
+                    self.denoiser.set_input(hoisted_names[hi], Tensor())
+                except:
+                    pass
         for i in range(n):
             var k = i % KIMODO_FEATURES
             noise[i] = noise[i] * self.scale[k] + self.mean[k]

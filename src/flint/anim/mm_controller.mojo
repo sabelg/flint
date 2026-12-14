@@ -156,6 +156,7 @@ struct MmControllerConfig(Copyable, ImplicitlyCopyable, Movable):
     var clamping: Bool
     var clamp_max_distance: Float32
     var clamp_max_angle: Float32
+    var stance_mismatch_cost: Float32
 
     def __init__(out self):
         self.run_fwrd_speed = 4.0
@@ -183,6 +184,7 @@ struct MmControllerConfig(Copyable, ImplicitlyCopyable, Movable):
         self.clamping = True
         self.clamp_max_distance = 0.15
         self.clamp_max_angle = 0.5 * 3.14159265
+        self.stance_mismatch_cost = 100.0
 
     @staticmethod
     def for_100style() -> Self:
@@ -279,6 +281,7 @@ struct MmController(Copyable, Movable):
     var transitions: Int
     var last_cost: Float32
     var just_transitioned: Bool
+    var query_stance: Int
 
     def __init__(out self, var db: MmDatabase, cfg: MmControllerConfig = MmControllerConfig()):
         var nb = db.nbones
@@ -323,8 +326,13 @@ struct MmController(Copyable, Movable):
         self.transitions = 0
         self.last_cost = 0
         self.just_transitioned = False
+        self.query_stance = -1
         self.db = db^
         self.reset(Vec3(), Quat())
+
+    def set_stance(mut self, stance: Int):
+        """Sets the discrete `query_stance` tag forwarded into `MmDatabase.search_unified_scratch` (`-1` = any)."""
+        self.query_stance = stance
 
     def attach_networks(mut self, var nets: LmmNetworks) raises:
         if nets.nfeatures != self.db.nfeatures:
@@ -476,7 +484,13 @@ struct MmController(Copyable, Movable):
 
         self.just_transitioned = False
         var end_of_anim = self.db.trajectory_index_clamp(self.frame_index, 1) == self.frame_index
-        if force or self.search_timer <= 0 or end_of_anim:
+        var curr_stance_mismatch = (
+            self.query_stance >= 0
+            and self.frame_index >= 0
+            and self.frame_index < len(self.db.frame_stances)
+            and self.db.frame_stances[self.frame_index] != self.query_stance
+        )
+        if force or self.search_timer <= 0 or end_of_anim or curr_stance_mismatch:
             self.searches += 1
             self.db.normalize_query_into(self.query, self.search_scratch)
             if self.lmm_enabled and len(self.nets) > 0:
@@ -495,16 +509,16 @@ struct MmController(Copyable, Movable):
                     self.transitions += 1
                     self.just_transitioned = True
             else:
-                var curr_idx = -1 if end_of_anim else self.frame_index
+                var curr_idx = -1 if (end_of_anim or curr_stance_mismatch) else self.frame_index
                 var res = self.db.search_unified_scratch(
                     self.search_scratch,
-                    query_stance=-1,
+                    query_stance=self.query_stance,
                     cont_idx=-1,
                     continuing_bias=Float32(0.0),
                     cur_clip=-1,
                     cur_time=Float32(0.0),
                     exclude_window=Float32(0.0),
-                    stance_mismatch_cost=Float32(100.0),
+                    stance_mismatch_cost=self.cfg.stance_mismatch_cost,
                     transition_cost=self.cfg.transition_cost,
                     curr_ignore_idx=curr_idx,
                     ignore_range_end=self.cfg.ignore_range_end,

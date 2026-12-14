@@ -1138,6 +1138,8 @@ def rig_native_model_with(mut mia: MakeItAnimatable, mut src: NativeModel, mut r
         var b = base[k]
         out.meshes[k].joints = List[UInt16](length=nv * MIA_INFLUENCES, fill=0)
         out.meshes[k].weights = List[Float32](length=nv * MIA_INFLUENCES, fill=0.0)
+        out.meshes[k].joints_extra.clear()
+        out.meshes[k].weights_extra.clear()
         for e in range(nv * MIA_INFLUENCES):
             out.meshes[k].joints[e] = jt[b * MIA_INFLUENCES + e]
             out.meshes[k].weights[e] = jw[b * MIA_INFLUENCES + e]

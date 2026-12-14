@@ -7,22 +7,18 @@ Supports:
     30-bone finger chains, SOMA rest-pose orientation, and pre-IK `MbClip` contact flags).
 """
 from std.collections import Dict, List
-from std.math import abs, isfinite, max, min, sqrt
+from std.math import isfinite, min
 from flint.anim.mocap_types import (
     MbClip,
     MbQuat,
-    MbSkeleton,
     MbVec3,
     MbXform,
     quat_from_basis,
-    soma78_joint_names,
-    soma78_parents,
-    soma78_t_pose_orient,
     validate_take,
     world_pose,
 )
 from flint.anim.retarget import RetargetResult
-from flint.anim.retarget_ik import retarget_mb_clip_ik
+from flint.anim.retarget_ik import retarget_mb_clip_ik, soma_rest_local
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel
 from flint.core.ik import shortest_arc_quat
 from flint.core.math import Quat, Vec3
@@ -49,50 +45,6 @@ def _validate_soma77_take(clip: MbClip) raises:
                 t.q.x + t.q.y + t.q.z + t.q.w + t.p.x + t.p.y + t.p.z
             ):
                 raise Error("Take contains a non-finite transform")
-
-
-def _soma_rest_local(skeleton: MbSkeleton) -> List[MbXform]:
-    """Return local transforms for the source T-pose.
-
-    SOMA-30 BVH skeletons store world-aligned T-pose offsets where identity
-    local rotations form the T-pose. SOMA-77 skeletons (`soma77_skeleton()` or
-    MotionBricks/GEM-X BVH files) store bone offsets in each parent's T-pose-
-    oriented local frame (where Spine1 points along +X rather than +Y), so the
-    true T-pose applies `orient[parent]^-1 * orient[joint]` per joint.
-    """
-    var nj = skeleton.num_joints()
-    var spine1 = skeleton.joint_index("Spine1")
-    if (
-        nj == 77
-        and spine1 >= 0
-        and abs(skeleton.reference[spine1].p.x)
-        > abs(skeleton.reference[spine1].p.y)
-    ):
-        var names = soma78_joint_names()
-        var parents = soma78_parents()
-        var oq = soma78_t_pose_orient()
-        var orient = List[MbQuat](capacity=78)
-        for j in range(78):
-            orient.append(
-                MbQuat(
-                    oq[4 * j], oq[4 * j + 1], oq[4 * j + 2], oq[4 * j + 3]
-                ).normalized()
-            )
-        var rest = List[MbXform](capacity=nj)
-        for j in range(nj):
-            var x = skeleton.reference[j]
-            var s = -1
-            for k in range(1, 78):
-                if names[k] == skeleton.names[j]:
-                    s = k
-                    break
-            if s == 1:
-                x.q = orient[1]
-            elif s >= 2:
-                x.q = (orient[parents[s]].inverse() * orient[s]).normalized()
-            rest.append(x)
-        return rest^
-    return skeleton.reference.copy()
 
 
 def _vec(v: MbVec3) -> Vec3:
@@ -273,7 +225,7 @@ def retarget_soma(
             raise Error("Duplicate destination bone for " + src_names[k])
         dst.append(bone)
         map_index[dst[k]] = k
-    var rest_local = _soma_rest_local(clip.skeleton)
+    var rest_local = soma_rest_local(clip.skeleton)
     var sr = world_pose(
         clip.skeleton, rest_local, MbXform.identity()
     )

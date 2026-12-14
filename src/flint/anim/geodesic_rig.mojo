@@ -1001,6 +1001,9 @@ def bind_mesh_geodesic_voxel(
     if use_8:
         res.mesh.joints_extra = List[UInt16](length=vc * 4, fill=UInt16(0))
         res.mesh.weights_extra = List[Float32](length=vc * 4, fill=Float32(0.0))
+    else:
+        res.mesh.joints_extra.clear()
+        res.mesh.weights_extra.clear()
     var top_k = 8 if use_8 else 4
     for i in range(vc):
         var top_b = List[Int](length=8, fill=0)
@@ -1050,6 +1053,9 @@ def bind_mesh_geodesic_voxel(
                 res.mesh.positions, res.mesh.indices, res.mesh.joints, res.mesh.weights
             )
         res.cor_computed = len(res.mesh.centers) == vc * 3
+    else:
+        res.mesh.centers.clear()
+        res.cor_computed = False
 
     return res^
 

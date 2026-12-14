@@ -67,6 +67,7 @@ from flint.assets.asset_ref import AssetRef
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeModel
+from flint.audio.server import AudioServer
 from flint.core.ecs import run_parallel_ctx
 from flint.core.detmath import det_atan2
 from flint.core.ik import angle_axis
@@ -3667,6 +3668,90 @@ def _sys_anim_bone_sockets(
     _ = world.for_each1[BoneSocketComponent, _visit_bs]()
 
 
+def _sys_facial_rig_update(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """Zero-allocation `for_each1`-based facial rig, Audio2Face queue, and voice morph update."""
+    ref world = world_ptr[unsafe_offset=0]
+    ref resources = res_ptr[unsafe_offset=0]
+    var dt = Float32(1.0 / 60.0)
+    var ft_opt = resources.get_ptr[FrameTime]()
+    if ft_opt:
+        dt = ft_opt.value()[unsafe_offset=0].delta_seconds
+    var audio_opt = resources.get_ptr[AudioServer]()
+    var a2f_opt = resources.get_ptr_mut[Audio2FaceResource]()
+
+    def _visit_fac(e: Entity, fp: Pointer[FacialRigComponent, MutAnyOrigin]) capturing:
+        ref w_ro = world_ptr[unsafe_offset=0]
+        ref fac = fp[unsafe_offset=0]
+        var driven_by_voice = False
+        var vm_opt = w_ro.get_ptr_mut[VoiceMorphStream](e)
+        if vm_opt:
+            ref vm = vm_opt.value()[unsafe_offset=0]
+            if vm.has_a2f_frame:
+                fac.apply_a2f_frame(
+                    vm.a2f_arkit_frame,
+                    vm.a2f_blend,
+                    vm.a2f_tongue_frame,
+                    vm.a2f_jaw_mat,
+                    vm.a2f_eyes_deg,
+                )
+                vm.has_a2f_frame = False
+                vm.frames_consumed += 1
+                driven_by_voice = True
+            elif a2f_opt and a2f_opt.value()[unsafe_offset=0].loaded and len(vm.pcm_ring) > 0:
+                ref a2f_res = a2f_opt.value()[unsafe_offset=0]
+                var pcm_chunk = vm.pcm_ring.copy()
+                vm.pcm_ring.clear()
+                try:
+                    var clip = a2f_res.stream_push_pcm_for_entity(e.to_bits(), pcm_chunk, vm.sample_rate)
+                    if clip.frames > 0:
+                        var enq = fac.enqueue_a2f_clip(clip, a2f_res.skin_to_arkit, vm.a2f_blend)
+                        vm.frames_consumed += enq
+                    if fac.step_a2f_queue(dt):
+                        driven_by_voice = True
+                except:
+                    if len(pcm_chunk) >= 64:
+                        fac.drive_lip_sync_from_pcm(pcm_chunk, Float32(vm.sample_rate))
+                        vm.frames_consumed += 1
+                        driven_by_voice = True
+            elif fac.queued_a2f_frames() > 0:
+                if fac.step_a2f_queue(dt):
+                    driven_by_voice = True
+            elif len(vm.pcm_ring) >= 64:
+                fac.drive_lip_sync_from_pcm(vm.pcm_ring, Float32(vm.sample_rate))
+                vm.pcm_ring.clear()
+                vm.frames_consumed += 1
+                driven_by_voice = True
+        elif fac.queued_a2f_frames() > 0:
+            if fac.step_a2f_queue(dt):
+                driven_by_voice = True
+        if (not driven_by_voice) and fac.audio_bus_drive and audio_opt:
+            ref srv = audio_opt.value()[unsafe_offset=0]
+            var telem = srv.reactive_telemetry()
+            var flux = max(Float32(0.0), telem.peak_level - telem.rms_level)
+            var zcr = min(
+                Float32(0.8),
+                telem.high_band / max(Float32(0.05), telem.sub_band + telem.mid_band + telem.high_band),
+            )
+            fac.drive_lip_sync_from_spectrum(
+                telem.rms_level,
+                telem.sub_band,
+                telem.mid_band * Float32(0.55),
+                telem.mid_band * Float32(0.45),
+                telem.high_band,
+                zcr,
+                flux,
+            )
+        fac.step(dt)
+
+    _ = world.for_each1[FacialRigComponent, _visit_fac]()
+
+
 def _swap_anim_events(res_ptr: Pointer[Resources, MutAnyOrigin]):
     ref resources = res_ptr[unsafe_offset=0]
     var ev_opt = resources.get_ptr_mut[AnimEventsResource]()
@@ -3721,6 +3806,23 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             .union(b_mm).union(b_grip).union(b_fbar).union(b_digi)
         )
 
+        var b_vm = app.world.bit_for[VoiceMorphStream]()
+        if not _has_anim_system(app, STAGE_UPDATE, "flint.anim.facial"):
+            var fac_r_reads = List[UInt64]()
+            fac_r_reads.append(FrameTime.RESOURCE_ID)
+            fac_r_reads.append(AudioServer.RESOURCE_ID)
+            var fac_r_writes = List[UInt64]()
+            fac_r_writes.append(Audio2FaceResource.RESOURCE_ID)
+            _ = app.add_system(
+                STAGE_UPDATE,
+                "flint.anim.facial",
+                _sys_facial_rig_update,
+                reads=b_fac.union(b_vm),
+                writes=b_fac.union(b_vm),
+                exclusive=False,
+                res_reads=fac_r_reads,
+                res_writes=fac_r_writes,
+            )
         FacialPlugin().build(app)
 
         if not _has_anim_system(app, STAGE_PRE_UPDATE, "flint.anim.ragdoll_cleanup"):
@@ -3829,6 +3931,19 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=rag_r_reads,
             res_writes=rag_r_writes,
         )
+        var rig_r_writes = List[UInt64]()
+        rig_r_writes.append(AnimAssetCache.RESOURCE_ID)
+        rig_r_writes.append(AnimSyncStateResource.RESOURCE_ID)
+        var id_flrig = app.add_system(
+            STAGE_UPDATE,
+            "flint.anim.flrig_v2_runtime",
+            _sys_anim_flrig_runtime,
+            reads=all_anim,
+            writes=b_rig.union(b_skel).union(b_anim).union(b_fbik).union(b_sock),
+            exclusive=False,
+            after_system_id=id_phys_anim,
+            res_writes=rig_r_writes,
+        )
         var ik_r_reads = List[UInt64]()
         ik_r_reads.append(AnimAssetCache.RESOURCE_ID)
         ik_r_reads.append(PhysicsWorld.RESOURCE_ID)
@@ -3840,7 +3955,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=all_anim,
             writes=b_skel.union(b_anim),
             exclusive=False,
-            after_system_id=id_phys_anim,
+            after_system_id=id_flrig,
             res_reads=ik_r_reads,
         )
         var fbik_r_reads = List[UInt64]()
@@ -3871,19 +3986,6 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             res_reads=spik_r_reads,
             res_writes=spik_r_writes,
         )
-        var rig_r_writes = List[UInt64]()
-        rig_r_writes.append(AnimAssetCache.RESOURCE_ID)
-        rig_r_writes.append(AnimSyncStateResource.RESOURCE_ID)
-        var id_flrig = app.add_system(
-            STAGE_UPDATE,
-            "flint.anim.flrig_v2_runtime",
-            _sys_anim_flrig_runtime,
-            reads=all_anim,
-            writes=b_rig.union(b_skel).union(b_anim).union(b_fbik).union(b_sock),
-            exclusive=False,
-            after_system_id=id_spik,
-            res_writes=rig_r_writes,
-        )
         var post_r_reads = List[UInt64]()
         post_r_reads.append(AnimAssetCache.RESOURCE_ID)
         var id_post_ik = app.add_system(
@@ -3893,7 +3995,7 @@ struct AnimPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
             reads=b_skel.union(b_post).union(b_fac),
             writes=b_skel.union(b_post),
             exclusive=False,
-            after_system_id=id_flrig,
+            after_system_id=id_spik,
             res_reads=post_r_reads,
         )
         var sec_r_reads = List[UInt64]()

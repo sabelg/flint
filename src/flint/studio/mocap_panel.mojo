@@ -115,6 +115,8 @@ struct MocapStudioState(Copyable, Movable):
     """Retained state for the Flint Studio RGBMocap panel & 3D capture viewport overlay."""
     var backends: List[MocapBackendInfo]
     var selected_backend: Int
+    var selected_track_id: Int
+    var max_frames: Int
     var source_path: String
     var output_bvh_path: String
     var cleanup_cfg: ContactCleanupConfig
@@ -136,6 +138,8 @@ struct MocapStudioState(Copyable, Movable):
     def __init__(out self):
         self.backends = List[MocapBackendInfo]()
         self.selected_backend = MOCAP_BACKEND_GEMX
+        self.selected_track_id = -1
+        self.max_frames = 0
         self.source_path = String("")
         self.output_bvh_path = String("exports/mocap_take.bvh")
         self.cleanup_cfg = ContactCleanupConfig()
@@ -153,6 +157,21 @@ struct MocapStudioState(Copyable, Movable):
         self.job_running = False
         self.job_progress = Float32(0.0)
         self.scroll_y = Float32(0.0)
+
+    def effective_max_frames(self) -> Int:
+        """Returns configured capture frame limit (`0` = unlimited, no hardcoded 120-frame cap)."""
+        return max(0, self.max_frames)
+
+    def select_track(mut self, track_id: Int):
+        """Selects a tracked subject ID (`-1` = auto-select primary) and synchronizes active takes."""
+        self.selected_track_id = track_id
+        if self.has_take and track_id > 0:
+            self.raw_take.selected_track_id = track_id
+            self.clean_take.selected_track_id = track_id
+            for ti in range(len(self.raw_take.tracks)):
+                self.raw_take.tracks[ti].active = (self.raw_take.tracks[ti].track_id == track_id)
+            for ti in range(len(self.clean_take.tracks)):
+                self.clean_take.tracks[ti].active = (self.clean_take.tracks[ti].track_id == track_id)
 
     def init_default(mut self, cache_root: String = ""):
         """Probes commercial-safe model caches and loads a realistic demo take ready for inspection."""
@@ -192,6 +211,11 @@ struct MocapStudioState(Copyable, Movable):
         self.clean_take = self.raw_take.copy()
         self.clean_take.backend_id = self.selected_backend
         self.metrics = apply_mocap_cleanup_to_take(self.clean_take, self.cleanup_cfg)
+        if self.selected_track_id > 0:
+            for ti in range(len(self.raw_take.tracks)):
+                if self.raw_take.tracks[ti].track_id == self.selected_track_id:
+                    self.raw_take.selected_track_id = self.selected_track_id
+                    break
         self.clean_take.selected_track_id = self.raw_take.selected_track_id
         if self.clean_take.num_frames() > 0:
             self.current_frame = max(0, min(self.clean_take.num_frames() - 1, self.current_frame))
@@ -815,8 +839,7 @@ def draw_mocap_panel(
                 ui.hovered_id = twid
                 ui.hovered_rect = ui._clip_hovered_rect(tr)
                 if ui.mouse_pressed_l and not is_sel:
-                    state.raw_take.selected_track_id = tid
-                    state.clean_take.selected_track_id = tid
+                    state.select_track(tid)
                     state.status_message = String("Selected Person #") + String(tid)
                     res.track_changed = True
             var t_bg = theme.l3_raised if is_sel else (theme.l3_hover if hov else theme.l0_canvas)
@@ -851,6 +874,34 @@ def draw_mocap_panel(
             UI_ALIGN_LEFT, UI_FONT_REGULAR, Float32(0.0), True, False,
         )
         y += Float32(20.0)
+
+    # Configurable Capture Frame Limit (`All` = 0 unlimited | `120` | `240` | `600`, no hardcoded 120 cap)
+    var mf_h = Float32(20.0)
+    var mf_lbl_w = Float32(62.0)
+    ui.draw_text_in_rect(
+        RectF(inner_x, y, mf_lbl_w, mf_h),
+        "Max Frames", Float32(10.0), theme.text_muted,
+        UI_ALIGN_LEFT, UI_FONT_REGULAR, Float32(0.0), True, False,
+    )
+    var mf_opts: List[Int] = [0, 120, 240, 600]
+    var mf_lbls: List[String] = ["All", "120", "240", "600"]
+    var mf_gap = Float32(4.0)
+    var mf_x0 = inner_x + mf_lbl_w + Float32(4.0)
+    var mf_avail = max(Float32(80.0), inner_w - mf_lbl_w - Float32(4.0))
+    var mf_pw = max(Float32(18.0), (mf_avail - mf_gap * Float32(3.0)) * Float32(0.25))
+    for mi in range(4):
+        var mr = RectF(mf_x0 + Float32(mi) * (mf_pw + mf_gap), y, mf_pw, mf_h)
+        var is_m_sel = state.max_frames == mf_opts[mi]
+        if _draw_compact_pill_btn(
+            ui, ui.widget_id("mocap_maxf_" + String(mf_opts[mi])), mr, mf_lbls[mi], theme, is_m_sel, theme.accent_primary
+        ):
+            state.max_frames = mf_opts[mi]
+            state.status_message = (
+                String("Max frames: Unlimited")
+                if mf_opts[mi] == 0
+                else (String("Max frames: ") + String(mf_opts[mi]))
+            )
+    y += mf_h + Float32(6.0)
 
     _end_card_bg(ui, c2_bg, y)
     cur_y = y + card_gap
