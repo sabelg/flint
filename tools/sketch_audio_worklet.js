@@ -302,6 +302,19 @@ class FlintWasmAudioProcessor extends AudioWorkletProcessor {
             message: "feed-qoa buffer (" + bytes.byteLength + " B) exceeded growable staging limit",
           });
         }
+      } else if (cmd.type === "schedule-pattern") {
+        const steps = cmd.steps;
+        const delay = cmd.frame == null ? -1 : cmd.frame - currentFrame;
+        if ((cmd.frame != null && delay < 0) || !this.wasm.flint_audio_schedule_pattern ||
+            !(steps instanceof Float32Array) || steps.length > 384 || steps.length % 6) {
+          this.port.postMessage({type:"error", message:"Invalid, late or unsupported pattern revision"});
+          continue;
+        }
+        new Float32Array(this.mem.buffer, this.qoaStagingPtr, steps.length).set(steps);
+        if (this.wasm.flint_audio_schedule_pattern(this.enginePtr, this.qoaStagingPtr,
+              steps.length / 6, cmd.period, delay) < 0)
+          this.port.postMessage({type:"error", message:"Invalid pattern revision"});
+        else this.port.postMessage({type:"pattern-scheduled", frame:cmd.frame ?? null});
       } else if (cmd.type === "clear-pattern" && typeof this.wasm.flint_audio_clear_pattern === "function") {
         this.wasm.flint_audio_clear_pattern(
           this.enginePtr,
@@ -725,6 +738,17 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       sendOrQueue({ type: "feed-qoa", bytes: view, gain, looping: Boolean(looping) }, [buf]);
     }
 
+    // Rows contain cycle position, voice, pitch, velocity, pan and duration.
+    function schedulePattern(rows, {frame = null, period = 1} = {}) {
+      if (!Array.isArray(rows) || rows.length > 64 || !Number.isFinite(period) || period < 0.25 ||
+          (frame !== null && (!Number.isSafeInteger(frame) || frame < 0)) ||
+          rows.some(r => !Array.isArray(r) || r.length !== 6 || !r.every(Number.isFinite) ||
+            r[0] < 0 || r[0] >= period || !Number.isInteger(r[1]) ||
+            r[3] < 0 || r[3] > 2 || Math.abs(r[4]) > 1 || r[5] <= 0 || r[5] > 4))
+        throw Error("Invalid pattern revision");
+      sendOrQueue({type:"schedule-pattern", steps:Float32Array.from(rows.flat()), frame, period});
+    }
+
     function clearPattern(periodCycles = 1.0) {
       sendOrQueue({ type: "clear-pattern", periodCycles: Number(periodCycles) || 1.0 });
     }
@@ -862,7 +886,8 @@ registerProcessor(${JSON.stringify(WORKLET_PROCESSOR_NAME)}, FlintWasmAudioProce
       setParam,
       setBus,
       feedQoa,
-      clearPattern,
+      clearPattern, schedulePattern,
+      get currentFrame() { return ctx ? Math.floor(ctx.currentTime * ctx.sampleRate) : 0; },
       addStep,
       foleyHit,
       setListenerQuat,

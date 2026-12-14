@@ -1,6 +1,7 @@
 """Publish the native mesh take as one offline-capable HTML file."""
 import argparse
 import base64
+import hashlib
 import html
 import json
 import os
@@ -13,6 +14,7 @@ from pathlib import Path
 CORE_RUNTIME_FILES = (
     "sketch_lights.js",
     "sketch_geometry.js",
+    "sketch_terrain.js",
     "sketch_textures.js",
     "vendor/meshopt_reference.js",
     "sketch_glb.js",
@@ -28,6 +30,7 @@ CORE_RUNTIME_FILES = (
     "sketch_embed_bridge.js",
     "sketch_contacts.js",
     "sketch_audio_worklet.js",
+    "sketch_meshlets.js",
     "sketch_webgpu.js",
     "sketch_webgpu_compute.js",
 )
@@ -35,6 +38,7 @@ CORE_RUNTIME_FILES = (
 PUBLIC_RUNTIME_SYMBOLS = (
     "createFlintScene",
     "makeFlintGeometry",
+    "createFlintTerrain",
     "createFlintCamera",
     "evaluateFlintCameraSpline",
     "createFlintPicker",
@@ -289,6 +293,18 @@ def _prepare_og_image(og_image_arg: str | None, destination: Path) -> str:
     return raw
 
 
+def _wasm_asset(content: bytes, destination: Path) -> str:
+    digest = hashlib.sha256(content).hexdigest()
+    target = destination.parent / "wasm" / (digest + ".wasm")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.exists():
+        with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
+            out.write(content)
+        os.chmod(out.name, 0o644)
+        os.replace(out.name, target)
+    return "wasm/" + target.name
+
+
 def _print_downgrade_manifest(meta: dict) -> None:
     downgrades = meta.get("downgrades") or []
     tweaks = (meta.get("tweaks") or {}).get("controls") or []
@@ -319,6 +335,9 @@ def main(argv=None):
     parser.add_argument("runtime", type=Path, nargs="?")
     parser.add_argument("--ui", type=Path)
     parser.add_argument("--hosted", action="store_true")
+    parser.add_argument("--wasm-assets", action="store_true", help="Serve content-addressed Wasm modules instead of embedding them.")
+    parser.add_argument("--simd-world-wasm", type=Path, help="Optional hosted SIMD variant of --world-wasm.")
+    parser.add_argument("--simd-pcg-wasm", type=Path, help="Optional hosted SIMD variant of --pcg-wasm.")
     parser.add_argument("--og-image", default="", help="OpenGraph/Twitter preview image path or URL.")
     parser.add_argument("--og-description", default="", help="OpenGraph/Twitter card description.")
     parser.add_argument("--og-url", default="", help="Canonical OpenGraph URL.")
@@ -388,16 +407,41 @@ def main(argv=None):
                 f"[Flint Sketch Web] Warning: runtime references flint_crossfade_clip but "
                 f"sidecar {clips_path} was not found; skipping embedded clip bundle."
             )
+    if (args.simd_world_wasm or args.simd_pcg_wasm) and not args.wasm_assets:
+        parser.error("SIMD alternatives require --wasm-assets")
+    simd_features = {}
+    alternatives = {"world": args.simd_world_wasm, "pcg": args.simd_pcg_wasm}
+    if args.wasm_assets:
+        loader = Path(__file__).with_name("sketch_wasm_loader.js").read_text()
+        page = page.replace("<!-- FLINT_WASM_RUNTIME -->", f"<script>{loader}</script>\n<!-- FLINT_WASM_RUNTIME -->")
+    def wasm_tag(name, path):
+        tag = "flint-wasm" if name == "sketch" else f"flint-{name}-wasm"
+        data = path.read_bytes()
+        if not args.wasm_assets:
+            payload = base64.b64encode(data).decode("ascii")
+            return f'<script id="{tag}" type="application/octet-stream">{payload}</script>'
+        from sketch_wasm_abi import inspect
+        attributes = f'data-url="{_wasm_asset(data, destination)}"'
+        alternative = alternatives.get(name)
+        if alternative:
+            accelerated = alternative.read_bytes()
+            a, b = inspect(data)[0], inspect(accelerated)[0]
+            if ("+simd128" in a["features"] or "+simd128" not in b["features"] or
+                any(a.get(k) != b.get(k) for k in ("exports", "memories", "layout"))):
+                parser.error(f"Incompatible scalar and SIMD {name} modules")
+            simd_features[name] = b["features"]
+            attributes += f' data-simd="{_wasm_asset(accelerated, destination)}"'
+        return f'<script id="{tag}" type="application/octet-stream" {attributes}></script>'
+
     audio_wasm_path = args.audio_wasm
     if audio_wasm_path is None:
         env_audio = os.environ.get("FLINT_AUDIO_WASM", "").strip()
         if env_audio:
             audio_wasm_path = Path(env_audio)
     if audio_wasm_path and audio_wasm_path.is_file():
-        audio_b64 = base64.b64encode(audio_wasm_path.read_bytes()).decode("ascii")
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
-            f'<script id="flint-audio-wasm" type="application/octet-stream">{audio_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
+            f'{wasm_tag("audio", audio_wasm_path)}\n<!-- FLINT_WASM_RUNTIME -->',
         )
     world_wasm_path = args.world_wasm
     if world_wasm_path is None:
@@ -406,10 +450,9 @@ def main(argv=None):
             world_wasm_path = Path(env_world)
     has_world_wasm = bool(world_wasm_path and world_wasm_path.is_file())
     if has_world_wasm:
-        world_b64 = base64.b64encode(world_wasm_path.read_bytes()).decode("ascii")
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
-            f'<script id="flint-world-wasm" type="application/octet-stream">{world_b64}</script>\n<!-- FLINT_WASM_RUNTIME -->',
+            f'{wasm_tag("world", world_wasm_path)}\n<!-- FLINT_WASM_RUNTIME -->',
         )
     pcg_wasm_path = args.pcg_wasm
     if pcg_wasm_path is None:
@@ -418,16 +461,17 @@ def main(argv=None):
             pcg_wasm_path = Path(env_pcg)
     has_pcg_wasm = bool(pcg_wasm_path and pcg_wasm_path.is_file())
     if has_pcg_wasm:
-        pcg_b64 = base64.b64encode(pcg_wasm_path.read_bytes()).decode("ascii")
         # `sketch_webgpu_compute.js` is already bundled once in CORE_RUNTIME_FILES;
         # do not inject a duplicate <script> tag here.
         page = page.replace(
             "<!-- FLINT_WASM_RUNTIME -->",
-            f'<script id="flint-pcg-wasm" type="application/octet-stream">{pcg_b64}</script>\n'
+            f'{wasm_tag("pcg", pcg_wasm_path)}\n'
             f"<!-- FLINT_WASM_RUNTIME -->",
         )
+    if (args.simd_world_wasm and not has_world_wasm) or (args.simd_pcg_wasm and not has_pcg_wasm):
+        parser.error("Each SIMD alternative requires its scalar module")
     if args.worker or args.simd128 or has_pcg_wasm or has_world_wasm or args.runtime:
-        from sketch_wasm import build_worker_manifest, generate_worker_bootstrap_js
+        from sketch_wasm import linked_worker_manifest, generate_worker_bootstrap_js
 
         wasm_modules = {}
         if args.runtime:
@@ -438,11 +482,10 @@ def main(argv=None):
             wasm_modules["pcg"] = "flint-pcg-wasm"
         if audio_wasm_path and audio_wasm_path.is_file():
             wasm_modules["audio"] = "flint-audio-wasm"
-        manifest = build_worker_manifest(
-            wasm_modules,
-            simd128=bool(args.simd128),
-            worker=bool(args.worker),
-        )
+        paths = {"sketch": args.runtime, "world": world_wasm_path, "pcg": pcg_wasm_path, "audio": audio_wasm_path}
+        manifest = linked_worker_manifest(wasm_modules, {k: paths[k] for k in wasm_modules}, worker=bool(args.worker))
+        if simd_features:
+            manifest["simdFeatures"] = simd_features
         meta["wasm_worker"] = bool(args.worker)
         meta["wasm_world"] = bool(has_world_wasm)
         meta["wasm_pcg"] = bool(has_pcg_wasm)
@@ -465,10 +508,9 @@ def main(argv=None):
             include_compat=False,
         )
         if args.runtime:
-            module = base64.b64encode(wasm).decode("ascii")
             page = page.replace(
                 "<!-- FLINT_WASM_RUNTIME -->",
-                f'<script id="flint-wasm" type="application/octet-stream">{module}</script>\n'
+                f'{wasm_tag("sketch", args.runtime)}\n'
                 f"<script>{adapter}</script>",
             )
         else:

@@ -48,7 +48,7 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
         uvs: source?.uvs?.length === 2 * vertices ? source.uvs.slice() : null,
         uvs1: source?.uvs1?.length === 2 * vertices ? source.uvs1.slice() : null,
         colors: source?.colors?.length === 4 * vertices ? source.colors.slice() : null,
-        indices,
+        indices, meshlets: source?.meshlets || null,
       },
       positionRevision: 0, dirty: {},
     };
@@ -76,6 +76,7 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
 
   // Coalesce scalar and bulk edits into one GPU upload per attribute per frame.
   function changed(mesh, field, start, end) {
+    if (field === "positions" || field === "indices") mesh.source.meshlets = null;
     const range = mesh.dirty[field];
     if (range) {
       range[0] = Math.min(start, range[0]);
@@ -299,12 +300,13 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
   function flush() {
     for (const mesh of pending) {
       const dirty = mesh.dirty;
-      if (dirty.indices) mesh.topologyRevision = (mesh.topologyRevision || 0) + 1;
+      if (dirty.positions || dirty.indices) mesh.topologyRevision = (mesh.topologyRevision || 0) + 1;
       const shapeChanged = dirty.positions || dirty.indices;
       if (shapeChanged && (!dirty.posed || dirty.indices)) {
         mesh.source.normals ??= new Float32Array(mesh.vertices * 3);
         rebuildNormals(mesh.source);
       }
+      if (!gl) { mesh.dirty = {}; continue; }
       if (!mesh.buffers) {
         mesh.vao = gl.createVertexArray();
         mesh.buffers = {};
@@ -378,7 +380,8 @@ function makeFlintGeometry(gl, geometry, draws, firstHandle = draws.length) {
         },
       };
     },
-    restore() {
+    restore(context=gl) {
+      gl=context;
       for (const mesh of owned) {
         mesh.buffers = null;
         pending.add(mesh);

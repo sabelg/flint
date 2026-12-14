@@ -198,7 +198,7 @@
         const RT = window.FlintWebRuntime || globalThis;
         const {
           createFlintScene,
-          makeFlintGeometry,
+          makeFlintGeometry, createFlintTerrain,
           createFlintLights,
           createFlintCamera,
           createFlintPicker,
@@ -278,7 +278,7 @@
         if (preferredBackend !== "webgl2" && typeof createFlintWebGPURenderer === "function") {
           try {
             webgpuRenderer = await createFlintWebGPURenderer(canvas, {
-              preferredBackend,
+              preferredBackend, profile:urlParams.has("profileGpu"), meshlets:urlParams.get("meshlets") !== "off",
               customShaders: Array.isArray(flintMeta.custom_shaders) ? flintMeta.custom_shaders : [],
               imageEffects: Array.isArray(flintMeta.image_effects) ? flintMeta.image_effects : [],
               onDeviceLost: () => {
@@ -1168,6 +1168,7 @@
             0,
           );
         }
+        if (globalThis.loadFlintWasmAssets) await globalThis.loadFlintWasmAssets();
         const moduleSource = document.querySelector("#flint-wasm");
         const worldWasmSource = document.querySelector("#flint-world-wasm");
         const pcgWasmSource = document.querySelector("#flint-pcg-wasm");
@@ -1943,7 +1944,7 @@ void main() {
         const noopShadows = { enabled: false, dirty: false, strength: 0, matrix: new Float32Array(16), index: -1, imports: { flint_set_sun_shadow: () => {} }, selectSpot: () => 0, render: () => false, restore: () => {} };
         let liveGeometry = moduleSource ? (gl ? makeFlintGeometry(gl, geometry, frames[0].draws) : noopGeom) : null;
         const importedDraws = [];
-        let importedGeometry = gl ? makeFlintGeometry(gl, geometry, importedDraws, 0x40000000) : noopGeom;
+        const importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000);
         const liveLights = (moduleSource || editLights) ? createFlintLights(frames[0].lights, maxLights) : null;
         const liveCamera = createFlintCamera();
         function animatedDraw(draw,handle){
@@ -2074,8 +2075,8 @@ void main() {
         let audioWorklet = null;
         if (audioWasmSource && typeof createFlintAudioWorklet === "function") {
           const audioB64 = audioWasmSource.textContent.trim();
-          if (audioB64) {
-            audioWorklet = createFlintAudioWorklet({ wasmBase64: audioB64 });
+          if (audioB64 || audioWasmSource.flintModule) {
+            audioWorklet = createFlintAudioWorklet({ wasmBase64: audioB64, wasmBytes: audioWasmSource.flintModule });
             window.flintAudioWorklet = audioWorklet;
             window.flintAudioTelemetry = audioWorklet.getTelemetry();
             audioWorklet.onTelemetry((telem) => {
@@ -2272,6 +2273,9 @@ void main() {
             if (worldRuntime) {
               window.flintWorldRuntime = worldRuntime;
               window.flintWasmWorker = worldRuntime.workerHost;
+              if (pcgWasmSource) window.flintTerrain = createFlintTerrain(worldRuntime.workerHost,
+                () => pcgWasmSource.flintModule || Uint8Array.from(atob(pcgWasmSource.textContent.trim()), c=>c.charCodeAt(0)),
+                importedGeometry, () => { modelsChanged = true; });
             }
           } catch (workerErr) {
             console.warn("[Flint WorldWorker] Off-thread unified WASM worker failed, falling back:", workerErr);
@@ -3487,7 +3491,8 @@ void main() {
               const hit = createFlintPicker(geometry,displayed,d=>d).intersect(...ray,d=>d);
               if (!hit) return null;
               const [handle,triangle] = hit.ids, draw = displayed.find(d=>d.handle===handle);
-              return {handle,triangle,names:[...(draw.names || [])],point:hit.values.slice(0,3),distance:hit.values[3]};
+              const feature = window.flintTerrain?.feature(handle,triangle);
+              return {handle,triangle,...(feature ? {feature} : {}),names:[...(draw.names || [])],point:hit.values.slice(0,3),distance:hit.values[3]};
             },
             async query(name, rays, options) {
               const handle = typeof name === "number" ? name : scene.find(name);
@@ -4282,6 +4287,7 @@ void main() {
           }
           const aspect = w / h, halfHeight = (ortho * 0.5 * distance) / startDistance;
           const farPlane = Math.max(1000, 100 * distance);
+          window.flintTerrain?.setEye(cameraEye);
           globalThis.flintAudioCamera?.(cameraEye,forward,up);
           const audioVecs = packAudioTelemetry();
           liveCamera?.setView(cameraEye, forward, right, up, tanHalfFov, aspect, halfHeight);
@@ -4895,7 +4901,7 @@ void main() {
               rememberFrame(now);
             if (snapshot.isConnected && !isGpuLost()) snapshot.remove();
           }
-          if (!viewerReady) { viewerReady = true; publishViewer(); }
+          if (!viewerReady) { viewerReady = true; publishViewer(); if (probeFrames) performance.mark("flint-first-frame"); }
           // Expose the completed buffer before compositing clears it, only in phone tests.
           drewPrevious=true;
           if (probeFrames) {stats.probeEye=cameraEye;canvas.dispatchEvent(new Event("flint-rendered"))}
@@ -4930,7 +4936,7 @@ void main() {
             planner.restore();
             installTextures();
             liveGeometry?.restore();
-            importedGeometry.restore();
+            importedGeometry.restore(gl);
             paint?.restore();
             liveLights?.restore();
             shadows?.restore();
@@ -4965,7 +4971,6 @@ void main() {
             maxLights = gl.getParameter(gl.MAX_TEXTURE_SIZE);
             planner = createFlintDrawPlanner(gl);
             if (moduleSource) liveGeometry = makeFlintGeometry(gl, geometry, frames[0].draws);
-            importedGeometry = makeFlintGeometry(gl, geometry, importedDraws, 0x40000000);
             paint = createFlintTextures(gl, textures, capturedImages, frames[0].draws, liveGeometry);
             shadows = createFlintShadows(gl, shader);
             spotShadow = createFlintShadows(gl, shader, true);

@@ -17,23 +17,30 @@ directly in WASM linear memory from a compact 64-byte (`<256 B`) `#remix=` seed/
 from std.math import abs, cos, floor, isfinite, max, min, sin, sqrt
 from std.memory import bitcast
 from std.sys import size_of
+from std.sys.defines import is_defined
 
-comptime PCG_MAX_GRID: Int = 64
-comptime PCG_MAX_CELLS: Int = PCG_MAX_GRID * PCG_MAX_GRID  # 4096
-comptime PCG_VERT_FLOATS: Int = 12  # px, py, pz, nx, ny, nz, u, v, r, g, b, ao
-comptime PCG_MAX_VERTS: Int = 8192
-comptime PCG_MAX_INDICES: Int = 36864
-comptime PCG_SPLINE_SAMPLES: Int = 64
-comptime PCG_SPLINE_FLOATS: Int = 4  # x, y, z, width
-comptime PCG_MAX_INSTANCES: Int = 512
-comptime PCG_INST_FLOATS: Int = 12  # [kind, flags, px, py, pz, qx, qy, qz, qw, sx, sy, sz]
-comptime PCG_MAX_SDF_PROPS: Int = 40  # up to 32 rocks + 8 arches
-
-# Biome IDs
-comptime PCG_BIOME_FJORD: Int32 = 0
-comptime PCG_BIOME_CANYON: Int32 = 1
-comptime PCG_BIOME_MEADOW: Int32 = 2
-comptime PCG_BIOME_VOLCANIC: Int32 = 3
+from flint.wasm_abi.stream_geometry import decode_accessor, cluster_bounds
+from flint.wasm_abi.pcg_storage import compiled_pcg_layout_ptr
+from flint.wasm_abi.pcg_storage import (
+    PCG_MAX_GRID,
+    PCG_MAX_CELLS,
+    PCG_VERT_FLOATS,
+    PCG_MAX_VERTS,
+    PCG_MAX_INDICES,
+    PCG_SPLINE_SAMPLES,
+    PCG_SPLINE_FLOATS,
+    PCG_MAX_INSTANCES,
+    PCG_INST_FLOATS,
+    PCG_MAX_SDF_PROPS,
+    PCG_BIOME_FJORD,
+    PCG_BIOME_CANYON,
+    PCG_BIOME_MEADOW,
+    PCG_BIOME_VOLCANIC,
+    WasmPcgParams,
+    WasmPcgStorage,
+    _PcgSdfProp,
+    _pcg_clamp,
+)
 
 # Scatter / prop instance kinds (stored in instance[0])
 comptime PCG_INST_TREE: Int32 = 1
@@ -65,13 +72,6 @@ comptime _PCG_TAU: Float32 = 6.28318531
 
 
 @always_inline
-def _pcg_clamp(v: Float32, lo: Float32, hi: Float32, fallback: Float32) -> Float32:
-    if not isfinite(v):
-        return fallback
-    return max(lo, min(hi, v))
-
-
-@always_inline
 def _pcg_smoothstep(edge0: Float32, edge1: Float32, x: Float32) -> Float32:
     var span = edge1 - edge0
     if abs(span) < Float32(1e-6):
@@ -81,7 +81,7 @@ def _pcg_smoothstep(edge0: Float32, edge1: Float32, x: Float32) -> Float32:
 
 
 @always_inline
-def _pcg_hash_u32(x: UInt32) -> UInt32:
+def _pcg_hash_u32[n: Int](x: SIMD[DType.uint32, n]) -> SIMD[DType.uint32, n]:
     var v = x
     v ^= v >> 16
     v *= UInt32(0x7FEB352D)
@@ -92,24 +92,24 @@ def _pcg_hash_u32(x: UInt32) -> UInt32:
 
 
 @always_inline
-def _pcg_hash2(ix: Int, iz: Int, seed: UInt32) -> Float32:
-    var h = _pcg_hash_u32(UInt32(ix * 374761393) ^ UInt32(iz * 668265263) ^ seed)
-    return Float32(h & UInt32(0x00FFFFFF)) * Float32(1.0 / 16777216.0)
+def _pcg_hash2[n: Int](ix: SIMD[DType.int32, n], iz: SIMD[DType.int32, n], seed: UInt32) -> SIMD[DType.float32, n]:
+    var h = _pcg_hash_u32((ix.cast[DType.uint32]() * UInt32(374761393)) ^ (iz.cast[DType.uint32]() * UInt32(668265263)) ^ seed)
+    return (h & UInt32(0x00FFFFFF)).cast[DType.float32]() * Float32(1.0 / 16777216.0)
 
 
 @always_inline
 def _pcg_rng_next(mut state: UInt32) -> Float32:
     state = state * UInt32(1664525) + UInt32(1013904223)
-    var h = _pcg_hash_u32(state)
+    var h = _pcg_hash_u32[1](state)
     return Float32(h & UInt32(0x00FFFFFF)) * Float32(1.0 / 16777216.0)
 
 
 @always_inline
-def _pcg_value_noise2(x: Float32, z: Float32, seed: UInt32) -> Float32:
+def _pcg_value_noise2[n: Int](x: SIMD[DType.float32, n], z: SIMD[DType.float32, n], seed: UInt32) -> SIMD[DType.float32, n]:
     var fx = floor(x)
     var fz = floor(z)
-    var ix = Int(fx)
-    var iz = Int(fz)
+    var ix = fx.cast[DType.int32]()
+    var iz = fz.cast[DType.int32]()
     var tx = x - fx
     var tz = z - fz
     var ux = tx * tx * (Float32(3.0) - Float32(2.0) * tx)
@@ -123,28 +123,28 @@ def _pcg_value_noise2(x: Float32, z: Float32, seed: UInt32) -> Float32:
     return nx0 + (nx1 - nx0) * uz
 
 
-def _pcg_fbm2(x: Float32, z: Float32, seed: UInt32, octaves: Int) -> Float32:
-    var sum = Float32(0.0)
+def _pcg_fbm2[n: Int](x: SIMD[DType.float32, n], z: SIMD[DType.float32, n], seed: UInt32, octaves: Int) -> SIMD[DType.float32, n]:
+    var sum = SIMD[DType.float32, n](0.0)
     var amp = Float32(0.5)
     var freq = Float32(1.0)
     var norm = Float32(0.0)
     for o in range(octaves):
-        var n = _pcg_value_noise2(x * freq, z * freq, seed ^ UInt32(o * 1013 + 17))
-        sum += n * amp
+        var noise = _pcg_value_noise2(x * freq, z * freq, seed ^ UInt32(o * 1013 + 17))
+        sum += noise * amp
         norm += amp
         freq *= Float32(2.03)
         amp *= Float32(0.5)
     return sum / max(Float32(1e-5), norm)
 
 
-def _pcg_ridge_fbm2(x: Float32, z: Float32, seed: UInt32, octaves: Int) -> Float32:
-    var sum = Float32(0.0)
+def _pcg_ridge_fbm2[n: Int](x: SIMD[DType.float32, n], z: SIMD[DType.float32, n], seed: UInt32, octaves: Int) -> SIMD[DType.float32, n]:
+    var sum = SIMD[DType.float32, n](0.0)
     var amp = Float32(0.55)
     var freq = Float32(1.0)
     var norm = Float32(0.0)
     for o in range(octaves):
-        var n = _pcg_value_noise2(x * freq, z * freq, seed ^ UInt32(o * 2029 + 97))
-        var r = Float32(1.0) - abs(n * Float32(2.0) - Float32(1.0))
+        var noise = _pcg_value_noise2(x * freq, z * freq, seed ^ UInt32(o * 2029 + 97))
+        var r = Float32(1.0) - abs(noise * Float32(2.0) - Float32(1.0))
         sum += r * r * amp
         norm += amp
         freq *= Float32(2.05)
@@ -162,12 +162,6 @@ def _pcg_catmull_rom(p0: Float32, p1: Float32, p2: Float32, p3: Float32, t: Floa
         + (Float32(2.0) * p0 - Float32(5.0) * p1 + Float32(4.0) * p2 - p3) * t2
         + (-p0 + Float32(3.0) * p1 - Float32(3.0) * p2 + p3) * t3
     )
-
-
-@always_inline
-def _pcg_smin(a: Float32, b: Float32, k: Float32) -> Float32:
-    var h = max(k - abs(a - b), Float32(0.0)) / max(Float32(1e-4), k)
-    return min(a, b) - h * h * k * Float32(0.25)
 
 
 @always_inline
@@ -189,119 +183,70 @@ def _pcg_fnv1a_f32(h: UInt64, v: Float32) -> UInt64:
     return _pcg_fnv1a_u32(h, bitcast[DType.uint32](clean))
 
 
-@fieldwise_init
-struct WasmPcgParams(Copyable, ImplicitlyCopyable, Movable):
-    """Compact 64-byte (`<256 B`) `#remix=` world recipe parameter struct."""
-    var seed: UInt32
-    var grid_res: Int32
-    var world_size: Float32
-    var height_scale: Float32
-    var erosion_iters: Int32
-    var erosion_strength: Float32
-    var river_meander: Float32
-    var river_width: Float32
-    var river_depth: Float32
-    var road_width: Float32
-    var rock_count: Int32
-    var arch_count: Int32
-    var scatter_density: Float32
-    var biome_id: Int32
-    var water_level: Float32
-    var wind_strength: Float32
+def _generate_rows[o: MutOrigin](params: WasmPcgParams, first: Int, end: Int,
+                   output: Pointer[Float32, o]):
+    """The serial world and compact worker use identical lane and arithmetic order."""
+    comptime lanes = 4 if is_defined["FLINT_WASM_SIMD"]() else 1
+    comptime V = SIMD[DType.float32, lanes]
+    var res = Int(params.grid_res)
+    var ws = params.world_size
+    var half = ws * Float32(0.5)
+    var hscale = params.height_scale
+    var seed = params.seed
+    for gz in range(first, end):
+        var wz = -half + (Float32(gz) / Float32(res - 1)) * ws
+        var nz = wz / max(Float32(8.0), ws * Float32(0.35))
+        for gx in range(0, res, lanes):
+            var xs = V(0)
+            for lane in range(lanes):
+                xs[lane] = Float32(gx + lane)
+            var wx = -half + (xs / Float32(res - 1)) * ws
+            var nx = wx / max(Float32(8.0), ws * Float32(0.35))
+            var fbm = _pcg_fbm2(nx + V(3.7), V(nz - Float32(2.1)), seed, 4)
+            var ridge = _pcg_ridge_fbm2(nx * V(1.25) - V(1.3), V(nz * Float32(1.25) + Float32(4.2)), seed ^ UInt32(0x9E3779B9), 3)
+            var rn = sqrt((wx / half) * (wx / half) + (wz / half) * (wz / half))
+            var t = min(V(1), max(V(0), (rn - V(0.65)) / (V(1.18) - V(0.65))))
+            var falloff = V(1) - t * t * (V(3) - V(2) * t) * V(0.55)
+            var h: V
+            if params.biome_id == PCG_BIOME_CANYON:
+                var raw = (fbm * V(0.55) + ridge * V(0.45)) * falloff
+                var stepped = floor(raw * V(5)) / V(5)
+                h = (raw * V(0.45) + stepped * V(0.55)) * hscale
+            elif params.biome_id == PCG_BIOME_MEADOW:
+                h = (fbm * V(0.82) + ridge * V(0.18)) * falloff * hscale * V(0.65)
+            elif params.biome_id == PCG_BIOME_VOLCANIC:
+                var crater = max(V(0), V(1) - rn * V(1.25))
+                var u = min(V(1), max(V(0), rn / V(0.25)))
+                var caldera = u * u * (V(3) - V(2) * u) * V(0.55) + V(0.45)
+                h = (ridge * V(0.6) + crater * V(0.55)) * caldera * hscale
+            else:
+                h = (fbm * V(0.42) + ridge * V(0.58)) * falloff * hscale
+            for lane in range(min(lanes, res - gx)):
+                output[unsafe_offset=(gz - first) * res + gx + lane] = h[lane]
 
-    def __init__(out self, seed: UInt32 = 1337):
-        self.seed = seed
-        self.grid_res = 32
-        self.world_size = 64.0
-        self.height_scale = 14.0
-        self.erosion_iters = 256
-        self.erosion_strength = 0.45
-        self.river_meander = 0.35
-        self.river_width = 4.5
-        self.river_depth = 3.2
-        self.road_width = 2.6
-        self.rock_count = 10
-        self.arch_count = 2
-        self.scatter_density = 0.65
-        self.biome_id = PCG_BIOME_FJORD
-        self.water_level = 1.6
-        self.wind_strength = 0.40
 
-
-@fieldwise_init
-struct _PcgSdfProp(Copyable, ImplicitlyCopyable, Movable):
-    """Analytic SDF primitive record for rocks (`kind=0`) and stone arches (`kind=1`)."""
-    var active: Int32
-    var kind: Int32  # 0 = displaced rock ellipsoid, 1 = stone arch (torus + pillars)
-    var px: Float32
-    var py: Float32
-    var pz: Float32
-    var yaw: Float32
-    var rx: Float32
-    var ry: Float32
-    var rz: Float32
-    var seed: UInt32
-
-    def __init__(out self):
-        self.active = 0
-        self.kind = 0
-        self.px = 0.0
-        self.py = 0.0
-        self.pz = 0.0
-        self.yaw = 0.0
-        self.rx = 1.0
-        self.ry = 1.0
-        self.rz = 1.0
-        self.seed = 1
+# Named-field reflection uses the same compiler attribute on the pinned and experimental SDKs.
+# The stdlib wrapper changed spelling between Mojo 1.2 and the wasm32 development build.
+comptime _StorageField[name: StringLiteral] = __mlir_attr[
+    `#kgen.struct_field_type_by_name<`, WasmPcgStorage, `, `, name.value, `> : `, AnyType
+]
 
 
 struct WasmPcgWorld(Copyable, Movable):
-    """Freestanding zero-allocation WASM procedural world generator and mesh/instance arena."""
-    var params: WasmPcgParams
-    var grid_res: Int32
-    var vertex_count: Int32
-    var index_count: Int32
-    var terrain_vert_count: Int32
-    var terrain_index_count: Int32
-    var prop_vert_count: Int32
-    var prop_index_count: Int32
-    var instance_count: Int32
-    var sdf_prop_count: Int32
-    var cook_count: Int32
-    var world_hash: UInt64
-
-    var heights: Array[Float32, PCG_MAX_CELLS]
-    var wetness: Array[Float32, PCG_MAX_CELLS]
-    var road_mask: Array[Float32, PCG_MAX_CELLS]
-    var river_spline: Array[Float32, PCG_SPLINE_SAMPLES * PCG_SPLINE_FLOATS]
-    var road_spline: Array[Float32, PCG_SPLINE_SAMPLES * PCG_SPLINE_FLOATS]
-    var sdf_props: Array[_PcgSdfProp, PCG_MAX_SDF_PROPS]
-    var vertices: Array[Float32, PCG_MAX_VERTS * PCG_VERT_FLOATS]
-    var indices: Array[UInt32, PCG_MAX_INDICES]
-    var instances: Array[Float32, PCG_MAX_INSTANCES * PCG_INST_FLOATS]
+    """Terrain generator over the same linear-memory layout consumed by physics."""
+    var storage: WasmPcgStorage
 
     def __init__(out self, seed: UInt32 = 1337):
-        self.params = WasmPcgParams(seed)
-        self.grid_res = 32
-        self.vertex_count = 0
-        self.index_count = 0
-        self.terrain_vert_count = 0
-        self.terrain_index_count = 0
-        self.prop_vert_count = 0
-        self.prop_index_count = 0
-        self.instance_count = 0
-        self.sdf_prop_count = 0
-        self.cook_count = 0
-        self.world_hash = 0
-        self.heights = Array[Float32, PCG_MAX_CELLS](fill=0.0)
-        self.wetness = Array[Float32, PCG_MAX_CELLS](fill=0.0)
-        self.road_mask = Array[Float32, PCG_MAX_CELLS](fill=0.0)
-        self.river_spline = Array[Float32, PCG_SPLINE_SAMPLES * PCG_SPLINE_FLOATS](fill=0.0)
-        self.road_spline = Array[Float32, PCG_SPLINE_SAMPLES * PCG_SPLINE_FLOATS](fill=0.0)
-        self.sdf_props = Array[_PcgSdfProp, PCG_MAX_SDF_PROPS](fill=_PcgSdfProp())
-        self.vertices = Array[Float32, PCG_MAX_VERTS * PCG_VERT_FLOATS](fill=0.0)
-        self.indices = Array[UInt32, PCG_MAX_INDICES](fill=0)
-        self.instances = Array[Float32, PCG_MAX_INSTANCES * PCG_INST_FLOATS](fill=0.0)
+        self.storage = WasmPcgStorage(seed)
+
+    # Preserve native callers' field access to the procedural world's buffers.
+    def __getattr__(
+        ref self, name: StringLiteral
+    ) -> ref[origin_of(self.storage)] _StorageField[StringLiteral[name.value]()]:
+        comptime field_name = StringLiteral[name.value]()
+        comptime index = reflect[WasmPcgStorage].field_index[field_name]()
+        ref field = reflect[WasmPcgStorage].field_ref[index](self.storage)
+        return rebind[_StorageField[field_name]](field)
 
     def reset(mut self, seed: UInt32 = 1337):
         """In-place zero-allocation initializer safe on zeroed WASM linear memory."""
@@ -380,96 +325,16 @@ struct WasmPcgWorld(Copyable, Movable):
         return cz * res + cx
 
     def sample_height(self, wx: Float32, wz: Float32) -> Float32:
-        """Bilinear heightfield interpolation at world `(wx, wz)`."""
-        var res = max(2, Int(self.grid_res))
-        var half = self.params.world_size * Float32(0.5)
-        var u = _pcg_clamp((wx + half) / max(Float32(1.0), self.params.world_size), 0.0, 1.0, 0.5)
-        var v = _pcg_clamp((wz + half) / max(Float32(1.0), self.params.world_size), 0.0, 1.0, 0.5)
-        var fx = u * Float32(res - 1)
-        var fz = v * Float32(res - 1)
-        var x0 = min(res - 2, max(0, Int(floor(fx))))
-        var z0 = min(res - 2, max(0, Int(floor(fz))))
-        var tx = fx - Float32(x0)
-        var tz = fz - Float32(z0)
-        var h00 = self.heights[z0 * res + x0]
-        var h10 = self.heights[z0 * res + x0 + 1]
-        var h01 = self.heights[(z0 + 1) * res + x0]
-        var h11 = self.heights[(z0 + 1) * res + x0 + 1]
-        var hx0 = h00 + (h10 - h00) * tx
-        var hx1 = h01 + (h11 - h01) * tx
-        return hx0 + (hx1 - hx0) * tz
+        return self.storage.sample_height(wx, wz)
 
     def sample_normal(self, wx: Float32, wz: Float32) -> Tuple[Float32, Float32, Float32]:
-        var eps = max(Float32(0.25), self.params.world_size / Float32(max(8, Int(self.grid_res))))
-        var hl = self.sample_height(wx - eps, wz)
-        var hr = self.sample_height(wx + eps, wz)
-        var hd = self.sample_height(wx, wz - eps)
-        var hu = self.sample_height(wx, wz + eps)
-        var nx = hl - hr
-        var ny = Float32(2.0) * eps
-        var nz = hd - hu
-        var inv = Float32(1.0) / max(Float32(1e-5), sqrt(nx * nx + ny * ny + nz * nz))
-        return (nx * inv, ny * inv, nz * inv)
-
-    def _eval_prop_sdf(self, prop: _PcgSdfProp, wx: Float32, wy: Float32, wz: Float32) -> Float32:
-        var dx = wx - prop.px
-        var dy = wy - prop.py
-        var dz = wz - prop.pz
-        var cy = cos(-prop.yaw)
-        var sy = sin(-prop.yaw)
-        var lx = dx * cy - dz * sy
-        var lz = dx * sy + dz * cy
-        if prop.kind == 0:
-            # Displaced stratified boulder SDF
-            var ex = lx / max(Float32(0.2), prop.rx)
-            var ey = dy / max(Float32(0.2), prop.ry)
-            var ez = lz / max(Float32(0.2), prop.rz)
-            var k0 = sqrt(ex * ex + ey * ey + ez * ez)
-            var min_r = min(prop.rx, min(prop.ry, prop.rz))
-            var base_d = (k0 - Float32(1.0)) * min_r
-            var disp = (
-                sin(lx * Float32(2.7) + Float32(prop.seed & 15))
-                * cos(dy * Float32(3.1) + lz * Float32(2.3))
-                * min_r
-                * Float32(0.14)
-            )
-            return base_d + disp
-        else:
-            # Stone arch SDF: semi-torus span + two grounded pillars joined via smooth-min
-            var span_r = max(Float32(1.0), prop.rx)
-            var tube_r = max(Float32(0.25), prop.rz)
-            var arch_cy = prop.ry * Float32(0.45)
-            var ax = lx
-            var ay = max(Float32(0.0), dy - arch_cy)
-            var q_ring = sqrt(ax * ax + ay * ay) - span_r
-            var d_arch = sqrt(q_ring * q_ring + lz * lz) - tube_r
-            # Left and right pillars
-            var px_l = abs(lx) - span_r
-            var py_p = max(Float32(0.0), dy - arch_cy)
-            var d_pillar = sqrt(px_l * px_l + lz * lz + py_p * py_p) - tube_r * Float32(1.12)
-            return _pcg_smin(d_arch, d_pillar, tube_r * Float32(0.45))
+        return self.storage.sample_normal(wx, wz)
 
     def eval_sdf(self, wx: Float32, wy: Float32, wz: Float32) -> Float32:
-        """Evaluates combined terrain + SDF rock/arch signed distance field at `(wx, wy, wz)`."""
-        var d = wy - self.sample_height(wx, wz)
-        var n = Int(self.sdf_prop_count)
-        for i in range(n):
-            if self.sdf_props[i].active != 0:
-                var dp = self._eval_prop_sdf(self.sdf_props[i], wx, wy, wz)
-                d = _pcg_smin(d, dp, Float32(0.35))
-        return d
+        return self.storage.eval_sdf(wx, wy, wz)
 
     def eval_sdf_normal(self, wx: Float32, wy: Float32, wz: Float32) -> Tuple[Float32, Float32, Float32]:
-        """Computes normalized central-difference gradient normal of the combined terrain+SDF field."""
-        var eps = Float32(0.08)
-        var gx = self.eval_sdf(wx + eps, wy, wz) - self.eval_sdf(wx - eps, wy, wz)
-        var gy = self.eval_sdf(wx, wy + eps, wz) - self.eval_sdf(wx, wy - eps, wz)
-        var gz = self.eval_sdf(wx, wy, wz + eps) - self.eval_sdf(wx, wy, wz - eps)
-        var l2 = gx * gx + gy * gy + gz * gz
-        if not isfinite(l2) or l2 <= Float32(1e-10):
-            return (Float32(0.0), Float32(1.0), Float32(0.0))
-        var inv = Float32(1.0) / sqrt(l2)
-        return (gx * inv, gy * inv, gz * inv)
+        return self.storage.eval_sdf_normal(wx, wy, wz)
 
     def _push_vert(
         mut self,
@@ -575,46 +440,10 @@ struct WasmPcgWorld(Copyable, Movable):
             self.road_spline[rb + 2] = rd_z
             self.road_spline[rb + 3] = self.params.road_width
 
-    def _generate_base_heightfield(mut self, res: Int):
-        var seed = self.params.seed
-        var ws = self.params.world_size
-        var half = ws * Float32(0.5)
-        var hscale = self.params.height_scale
-        var biome = self.params.biome_id
-
-        for gz in range(res):
-            var wz = -half + (Float32(gz) / Float32(res - 1)) * ws
-            for gx in range(res):
-                var wx = -half + (Float32(gx) / Float32(res - 1)) * ws
-                var nx = wx / max(Float32(8.0), ws * Float32(0.35))
-                var nz = wz / max(Float32(8.0), ws * Float32(0.35))
-                var fbm = _pcg_fbm2(nx + Float32(3.7), nz - Float32(2.1), seed, 4)
-                var ridge = _pcg_ridge_fbm2(nx * Float32(1.25) - Float32(1.3), nz * Float32(1.25) + Float32(4.2), seed ^ UInt32(0x9E3779B9), 3)
-
-                # Island / basin radial envelope
-                var rn = sqrt((wx / half) * (wx / half) + (wz / half) * (wz / half))
-                var falloff = Float32(1.0) - _pcg_smoothstep(0.65, 1.18, rn) * Float32(0.55)
-
-                var h: Float32
-                if biome == PCG_BIOME_CANYON:
-                    # Stratified mesas
-                    var raw = (fbm * Float32(0.55) + ridge * Float32(0.45)) * falloff
-                    var stepped = floor(raw * Float32(5.0)) / Float32(5.0)
-                    h = (raw * Float32(0.45) + stepped * Float32(0.55)) * hscale
-                elif biome == PCG_BIOME_MEADOW:
-                    h = (fbm * Float32(0.82) + ridge * Float32(0.18)) * falloff * hscale * Float32(0.65)
-                elif biome == PCG_BIOME_VOLCANIC:
-                    var crater = max(Float32(0.0), Float32(1.0) - rn * Float32(1.25))
-                    var caldera = _pcg_smoothstep(0.0, 0.25, rn) * Float32(0.55) + Float32(0.45)
-                    h = (ridge * Float32(0.6) + crater * Float32(0.55)) * caldera * hscale
-                else:
-                    # Fjord: crisp ridges + coastal slope
-                    h = (fbm * Float32(0.42) + ridge * Float32(0.58)) * falloff * hscale
-
-                var idx = gz * res + gx
-                self.heights[idx] = h
-                self.wetness[idx] = Float32(1.0) if h <= self.params.water_level else Float32(0.0)
-                self.road_mask[idx] = Float32(0.0)
+    def generate_rows(mut self, first: Int, end: Int):
+        var res = Int(self.params.grid_res)
+        var recipe = self.params
+        _generate_rows(recipe, first, end, self.heights.unsafe_ptr().unsafe_offset(first * res))
 
     def _carve_river_and_road(mut self, res: Int):
         var ws = self.params.world_size
@@ -623,7 +452,26 @@ struct WasmPcgWorld(Copyable, Movable):
         var has_river = self.params.river_width > Float32(0.25) and r_depth > Float32(0.05)
         var has_road = self.params.road_width > Float32(0.25)
 
+        # Samples are evenly spaced in Z along the river and X along the road.
+        # The maximum river influence is (0.85 + 0.3) * 1.6 widths.
+        # Pad by two indices for float rounding and use a full scan for wide features.
+        var steps = PCG_SPLINE_SAMPLES - 1
+        var river_radius = Int(self.params.river_width * Float32(1.85) * Float32(steps) / ws) + 2
+        var road_radius = Int(self.params.road_width * Float32(1.5) * Float32(steps) / ws) + 2
+        var road_starts = Array[Int, PCG_MAX_GRID](fill=0)
+        var road_ends = Array[Int, PCG_MAX_GRID](fill=PCG_SPLINE_SAMPLES)
+        if has_road and road_radius < steps:
+            for gx in range(res):
+                var center = gx * steps // (res - 1)
+                road_starts[gx] = max(0, center - road_radius)
+                road_ends[gx] = min(PCG_SPLINE_SAMPLES, center + road_radius + 1)
         for gz in range(res):
+            var river_start = 0
+            var river_end = PCG_SPLINE_SAMPLES
+            if river_radius < steps:
+                var center = gz * steps // (res - 1)
+                river_start = max(0, center - river_radius)
+                river_end = min(PCG_SPLINE_SAMPLES, center + river_radius + 1)
             var wz = -half + (Float32(gz) / Float32(res - 1)) * ws
             for gx in range(res):
                 var wx = -half + (Float32(gx) / Float32(res - 1)) * ws
@@ -633,7 +481,7 @@ struct WasmPcgWorld(Copyable, Movable):
                 if has_river:
                     var best_d2 = Float32(1e12)
                     var best_w = self.params.river_width
-                    for si in range(PCG_SPLINE_SAMPLES):
+                    for si in range(river_start, river_end):
                         var sb = si * PCG_SPLINE_FLOATS
                         var dx = wx - self.river_spline[sb + 0]
                         var dz = wz - self.river_spline[sb + 2]
@@ -651,7 +499,7 @@ struct WasmPcgWorld(Copyable, Movable):
                 if has_road:
                     var best_d2 = Float32(1e12)
                     var best_w = self.params.road_width
-                    for si in range(PCG_SPLINE_SAMPLES):
+                    for si in range(road_starts[gx], road_ends[gx]):
                         var sb = si * PCG_SPLINE_FLOATS
                         var dx = wx - self.road_spline[sb + 0]
                         var dz = wz - self.road_spline[sb + 2]
@@ -1088,6 +936,11 @@ struct WasmPcgWorld(Copyable, Movable):
     def cook(mut self) -> Int32:
         """Deterministically cooks heightfield, splines, erosion, SDF props, and biome scatter in-place."""
         var res = max(8, min(PCG_MAX_GRID, Int(self.params.grid_res)))
+        self.generate_rows(0, res)
+        return self.finish_rows()
+
+    def finish_rows(mut self) -> Int32:
+        var res = Int(self.params.grid_res)
         self.grid_res = Int32(res)
         self.vertex_count = 0
         self.index_count = 0
@@ -1099,7 +952,9 @@ struct WasmPcgWorld(Copyable, Movable):
         self.sdf_prop_count = 0
 
         self._build_splines(self.params.seed)
-        self._generate_base_heightfield(res)
+        for idx in range(res * res):
+            self.wetness[idx] = Float32(1.0) if self.heights[idx] <= self.params.water_level else Float32(0.0)
+            self.road_mask[idx] = 0
         self._carve_river_and_road(res)
         self._erode_heightfield(res)
         self._build_terrain_mesh(res)
@@ -1175,7 +1030,7 @@ def flint_pcg_vertex_ptr(world_ptr: Int) abi("C") -> Int32:
 def flint_pcg_vertex_count(world_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0:
         return Int32(0)
-    ref w = Pointer[WasmPcgWorld, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.vertex_count
 
 
@@ -1191,7 +1046,7 @@ def flint_pcg_index_ptr(world_ptr: Int) abi("C") -> Int32:
 def flint_pcg_index_count(world_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0:
         return Int32(0)
-    ref w = Pointer[WasmPcgWorld, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.index_count
 
 
@@ -1207,7 +1062,7 @@ def flint_pcg_instance_ptr(world_ptr: Int) abi("C") -> Int32:
 def flint_pcg_instance_count(world_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0:
         return Int32(0)
-    ref w = Pointer[WasmPcgWorld, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.instance_count
 
 
@@ -1231,7 +1086,7 @@ def flint_pcg_road_spline_ptr(world_ptr: Int) abi("C") -> Int32:
 def flint_pcg_sample_height(world_ptr: Int, x: Float32, z: Float32) abi("C") -> Float32:
     if world_ptr == 0:
         return Float32(0.0)
-    ref w = Pointer[WasmPcgWorld, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.sample_height(x, z)
 
 
@@ -1239,7 +1094,7 @@ def flint_pcg_sample_height(world_ptr: Int, x: Float32, z: Float32) abi("C") -> 
 def flint_pcg_eval_sdf(world_ptr: Int, x: Float32, y: Float32, z: Float32) abi("C") -> Float32:
     if world_ptr == 0:
         return Float32(0.0)
-    ref w = Pointer[WasmPcgWorld, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.eval_sdf(x, y, z)
 
 
@@ -1247,5 +1102,53 @@ def flint_pcg_eval_sdf(world_ptr: Int, x: Float32, y: Float32, z: Float32) abi("
 def flint_pcg_world_hash(world_ptr: Int) abi("C") -> UInt64:
     if world_ptr == 0:
         return UInt64(0)
-    ref w = Pointer[WasmPcgWorld, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.world_hash
+
+@export("flint_pcg_rows")
+def flint_pcg_rows(ptr: Int, first: Int, end: Int) abi("C") -> Int:
+    if ptr == 0:
+        return 0
+    ref w = Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+    if first < 0 or first > end or end > Int(w.params.grid_res):
+        return 0
+    w.generate_rows(first, end)
+    return Int(w.heights.unsafe_ptr())
+
+@export("flint_pcg_grid_res")
+def flint_pcg_grid_res(ptr: Int) abi("C") -> Int:
+    ref w = Pointer[WasmPcgWorld, AnyOrigin[mut=False]](unsafe_from_address=ptr)[unsafe_offset=0]
+    return Int(w.params.grid_res)
+
+@export("flint_pcg_finish_rows")
+def flint_pcg_finish_rows(ptr: Int) abi("C") -> Int32:
+    ref w = Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+    return w.finish_rows()
+
+@export("flint_decode_accessor")
+def flint_decode_accessor(src: Int, size: Int, stride: Int, count: Int, width: Int, component: Int, normalized: Int, dest: Int) abi("C") -> Int:
+    return decode_accessor(src, size, stride, count, width, component, normalized, dest)
+
+@export("flint_meshlet_bounds")
+def flint_meshlet_bounds(pos: Int, stride: Int, vertices: Int, idx: Int, count: Int, dest: Int) abi("C") -> Int:
+    return cluster_bounds(pos, stride, vertices, idx, count, dest)
+
+
+@export("flint_pcg_rows_into")
+def flint_pcg_rows_into(recipe: Int, first: Int, end: Int, dest: Int, capacity: Int) abi("C") -> Int:
+    if recipe == 0 or dest == 0:
+        return -1
+    ref params = Pointer[WasmPcgParams, AnyOrigin[mut=False]](unsafe_from_address=recipe)[unsafe_offset=0]
+    var res = Int(params.grid_res)
+    if res < 8 or res > PCG_MAX_GRID or first < 0 or end < first or end > res:
+        return -1
+    var count = (end - first) * res
+    if count > capacity:
+        return -1
+    _generate_rows(params, first, end, Pointer[Float32, MutAnyOrigin](unsafe_from_address=dest))
+    return count
+
+
+@export("flint_pcg_layout_ptr")
+def flint_pcg_layout_ptr() abi("C") -> Int:
+    return compiled_pcg_layout_ptr()

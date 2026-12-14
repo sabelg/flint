@@ -22,6 +22,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 TOOLS = ROOT / "tools"
@@ -1357,6 +1358,70 @@ vm.runInNewContext(webgpuCode, sandbox);
         self.assertEqual(proc.returncode, 0, proc.stderr or proc.stdout)
         self.assertIn("V8_WEBGPU_SPLAT_SORT_OK", proc.stdout)
 
+    def test_incremental_unified_wasm_terrain_edit_matches_clean_export(self):
+        """Trace the real compiler and linker across exports with independent output directories."""
+        mojo, _ = flint_cli._resolve_mojo_env()
+        if not mojo:
+            self.skipTest("Mojo toolchain unavailable")
+        real_run = subprocess.run
+        with tempfile.TemporaryDirectory(prefix="flint-wasm-incremental-") as tmp:
+            root = Path(tmp)
+            wasm = root / "src/flint/wasm"
+            shutil.copytree(ROOT / "src/flint/wasm", wasm)
+            shutil.copytree(ROOT / "src/flint/wasm_abi", wasm.parent / "wasm_abi")
+            terrain = wasm / "pcg_runtime.mojo"
+            cache = root / "cache"
+
+            def build(label, expected_sources, *, incremental=True, simd128=False):
+                sources = []
+                links = {}
+
+                def trace(argv, **kwargs):
+                    if argv[1] == "build":
+                        sources.append(Path(argv[2]).stem)
+                    if "--gc-sections" in argv:
+                        links[Path(argv[-1]).stem] = [Path(p) for p in argv if str(p).endswith(".o")]
+                    return real_run(argv, **kwargs)
+
+                with mock.patch.object(sketch_wasm, "ROOT", root), mock.patch.object(subprocess, "run", trace):
+                    result = sketch_wasm.compile_unified_world_pcg(
+                        mojo, wasm / "world_runtime.mojo", terrain, root / label,
+                        cache_dir=cache, incremental=incremental, simd128=simd128,
+                    )
+                self.assertCountEqual(sources, expected_sources, label)
+                return (result["world_wasm"].read_bytes(), result["pcg_wasm"].read_bytes()), links
+
+            all_sources = ["arena_alloc", "world_runtime", "pcg_runtime"]
+            original, _ = build("first", all_sources)
+            unchanged, warm_links = build("unchanged", [])
+            self.assertEqual(unchanged, original)
+            old = "var hscale = params.height_scale"
+            source = terrain.read_text()
+            self.assertEqual(source.count(old), 1)
+            terrain.write_text(source.replace(old, old + " * Float32(1.25)"))
+
+            edited, links = build("edited", ["pcg_runtime"])
+            self.assertEqual(links["world_runtime"], warm_links["world_runtime"])
+            self.assertEqual(links["pcg_runtime"][1], warm_links["pcg_runtime"][1])
+            self.assertTrue(all(p.is_relative_to(cache) for p in links["world_runtime"]))
+            self.assertEqual(edited[0], original[0])
+            self.assertNotEqual(edited[1], original[1])
+            clean, _ = build("clean", all_sources, incremental=False)
+            self.assertEqual(edited, clean)
+
+            cached_world, cached_arena = links["world_runtime"]
+            cached_world.write_bytes(b"damaged object")
+            recovered, recovered_links = build("recovered", ["world_runtime"])
+            self.assertEqual(recovered, clean)
+            self.assertEqual(recovered_links["world_runtime"][1], cached_arena)
+
+            storage = wasm.parent / "wasm_abi/pcg_storage.mojo"
+            storage.write_text(storage.read_text() + "\n# Shared ABI input changed.\n")
+            comment_only, _ = build("shared-changed", ["world_runtime", "pcg_runtime"])
+            for previous, current in zip(edited, comment_only):
+                self.assertEqual(sketch_wasm.wasm_abi.inspect(previous), sketch_wasm.wasm_abi.inspect(current))
+            build("simd", all_sources, simd128=True)
+
     def test_v8_unified_world_pcg_cli_arena_and_worker_html_cutover(self):
         """Verifies sketch_wasm.py --unified-world-pcg links arena_alloc.mojo with --import-memory
         and sketch_web.html + sketch_runtime.js decode #flint-world-wasm / #flint-pcg-wasm into worker."""
@@ -1502,7 +1567,7 @@ hostSandbox.Worker = class MockWorker {{
       Uint8Array, Int32Array, Float32Array, Uint32Array, ArrayBuffer, TextDecoder, TextEncoder,
       WebAssembly: {{
         Memory: WebAssembly.Memory,
-        Module: {{ imports: () => [{{ kind: "memory" }}] }},
+        Module: class {{ static imports() {{ return [{{ kind: "memory" }}]; }} static customSections() {{ return []; }} }},
         compile: async (bytes) => ({{ _tag: new Uint8Array(bytes)[0] }}),
         instantiate: async (mod, {{ env }}) => {{
           if (mod._tag === 1) {{

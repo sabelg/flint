@@ -7,13 +7,71 @@ import os
 from pathlib import Path
 import re
 import select
+import socket
 import struct
 import subprocess
 import sys
 import time
 import zlib
+from urllib.error import URLError
+from urllib.request import Request, urlopen
 
 from png_inspect import decode_and_validate_png
+
+
+@contextlib.contextmanager
+def firefox_session(url):
+    """Open a real Firefox page and yield a session-relative WebDriver command."""
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+    def command(path, body=None, method=None):
+        req = Request(f"http://127.0.0.1:{port}/" + path, method=method,
+                      data=json.dumps(body).encode() if body is not None else None,
+                      headers={"Content-Type": "application/json"})
+        with urlopen(req, timeout=120) as response:
+            return json.load(response)["value"]
+    proc = subprocess.Popen(["geckodriver", "--port", str(port)], stdout=subprocess.DEVNULL)
+    session = None
+    try:
+        for _ in range(100):
+            try:
+                if command("status")["ready"]:
+                    break
+            except URLError:
+                time.sleep(.1)
+        options = {"args": ["-headless"]}
+        if os.environ.get("FLINT_FIREFOX_SOFTWARE_GL") == "1":
+            # Xvfb supplies the display. Allow Firefox to use Mesa's CPU renderer.
+            options = {"args": [], "prefs": {"webgl.force-enabled": True, "webgl.forbid-software": False}}
+        if os.environ.get("FLINT_FIREFOX"):
+            options["binary"] = os.environ["FLINT_FIREFOX"]
+        session = "session/" + command("session", {"capabilities": {"alwaysMatch": {
+            "browserName": "firefox", "moz:firefoxOptions": options}}})["sessionId"]
+        command(session + "/timeouts", {"script": 110000})
+        command(session + "/url", {"url": url})
+        yield lambda path, body=None: command(session + "/" + path, body)
+    finally:
+        try:
+            if session:
+                command(session, method="DELETE")
+        finally:
+            try:
+                proc.terminate()
+            except PermissionError:
+                # Ubuntu confines the Snap driver. Signal our child under its own profile.
+                subprocess.run(["snap", "run", "--shell", "firefox.geckodriver",
+                                "-c", 'kill -TERM "$1"', "sh", str(proc.pid)], check=True)
+            proc.wait()
+
+
+def firefox_run(url, expression):
+    with firefox_session(url) as command:
+        result = command("execute/async", {"script": "const done=arguments[0];(" + expression +
+                         ").then(done,e=>done({error:String(e)}));", "args": []})
+        if "error" in result:
+            raise RuntimeError(result["error"])
+        return result
 
 
 def check_export(page):
@@ -102,7 +160,7 @@ class DevTools:
 
 
 @contextlib.contextmanager
-def chrome(executable, *, hardware=False):
+def chrome(executable, *, hardware=False, extra_args=()):
     child_read, write_fd = os.pipe()
     read_fd, child_write = os.pipe()
     with os.fdopen(write_fd, "wb", buffering=0) as requests, os.fdopen(read_fd, "rb", buffering=0) as responses, open("chrome.log", "wb") as log:
@@ -114,7 +172,7 @@ def chrome(executable, *, hardware=False):
             "--disable-background-networking", "--no-first-run", "--remote-debugging-pipe",
             *(["--enable-gpu", "--ignore-gpu-blocklist", "--disable-software-rasterizer", "--use-angle=gl"]
               if hardware else ["--use-angle=swiftshader", "--enable-unsafe-swiftshader"]),
-            f"--user-data-dir={Path('chrome-profile').resolve()}", "about:blank",
+            *extra_args, f"--user-data-dir={Path('chrome-profile').resolve()}", "about:blank",
         ]
         try:
             proc = subprocess.Popen(command, stdout=log, stderr=log, pass_fds=(child_read, child_write))
@@ -126,8 +184,17 @@ def chrome(executable, *, hardware=False):
             target = api.call("Target.createTarget", url="about:blank")["targetId"]
             api.session = api.call("Target.attachToTarget", targetId=target, flatten=True)["sessionId"]
             yield api
+        except Exception:
+            log.flush()
+            print(Path("chrome.log").read_text(errors="replace")[-10000:], file=sys.stderr)
+            raise
         finally:
-            proc.terminate()
+            # Let Chrome flush its profile and stop its helpers before the caller
+            # removes the temporary directory (particularly on macOS).
+            if proc.poll() is None:
+                api.session = None
+                with contextlib.suppress(OSError, RuntimeError, TimeoutError):
+                    api.call("Browser.close")
             try:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
@@ -162,7 +229,10 @@ def exercise(page, browser):
         api.call("Network.emulateNetworkConditions", offline=True, latency=0, downloadThroughput=0, uploadThroughput=0)
         api.call("Emulation.setDeviceMetricsOverride", width=640, height=360, deviceScaleFactor=1, mobile=False)
         api.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-reduced-motion", "value": "no-preference"}])
-        api.call("Page.navigate", url=page.resolve().as_uri())
+        # This check samples two silhouettes and sends pointer input to the canvas.
+        # The optional tweak panel covers the right-hand silhouette at this viewport.
+        url = page.resolve().as_uri() + "?tweaks=hidden"
+        api.call("Page.navigate", url=url)
 
         def rendered(channel):
             deadline = time.monotonic() + 15
@@ -227,7 +297,7 @@ def exercise(page, browser):
         frames()
         assert api.evaluate('document.querySelector("#error").textContent.startsWith("The sketch stopped.")')
         assert api.evaluate('document.querySelector("#play").disabled')
-        assert api.resource_urls == {page.resolve().as_uri()}, api.resource_urls
+        assert api.resource_urls == {url}, api.resource_urls
 
 
 if __name__ == "__main__":

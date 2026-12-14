@@ -2,6 +2,9 @@
 import argparse
 import ctypes as C
 import ctypes.util
+from contextlib import contextmanager
+import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -11,6 +14,9 @@ import struct
 import subprocess
 import sys
 import tempfile
+import tokenize
+
+import sketch_wasm_abi as wasm_abi
 
 ROOT = Path(__file__).resolve().parents[1]
 TRIPLE = b"wasm32-unknown-unknown"
@@ -44,6 +50,7 @@ AUDIO_WORKLET_EXPORTS = (
     "flint_audio_get_telemetry",
 )
 AUDIO_WORKLET_OPTIONAL_EXPORTS = (
+    "flint_audio_schedule_pattern",
     "flint_audio_clear_pattern",
     "flint_audio_add_step",
     "flint_audio_foley_hit",
@@ -54,6 +61,9 @@ AUDIO_WORKLET_OPTIONAL_EXPORTS = (
     "flint_audio_set_room_rt60",
 )
 PCG_RUNTIME_EXPORTS = (
+    "flint_pcg_layout_ptr",
+    "flint_decode_accessor", "flint_meshlet_bounds",
+    "flint_pcg_rows_into", "flint_pcg_rows", "flint_pcg_grid_res", "flint_pcg_finish_rows",
     "flint_pcg_world_size",
     "flint_pcg_params_size",
     "flint_pcg_init",
@@ -80,6 +90,7 @@ ARENA_ALLOC_EXPORTS = (
     "flint_arena_used_bytes",
 )
 WORLD_RUNTIME_EXPORTS = (
+    "flint_world_layout_ptr",
     "flint_world_size",
     "flint_world_init",
     "flint_world_spawn_body",
@@ -318,6 +329,15 @@ def build_worker_manifest(
     }
 
 
+def linked_worker_manifest(modules, binaries, *, worker=True):
+    manifest = build_worker_manifest(modules, worker=worker)
+    records = {key: wasm_abi.inspect(Path(path).read_bytes())[0] for key,path in binaries.items()}
+    features = sorted({feature for record in records.values() for feature in record["features"]})
+    manifest.update(abi=records, features=features, simd128="+simd128" in features,
+                    atomics="+atomics" in features and any(m["shared"] for r in records.values() for m in r["memories"]))
+    return manifest
+
+
 def generate_worker_bootstrap_js(manifest: dict) -> str:
     """Emits a zero-dependency Dedicated Web Worker + SharedArrayBuffer / double-buffered transform-slab host."""
     manifest_json = json.dumps(manifest, separators=(",", ":"))
@@ -328,6 +348,7 @@ let sharedWasmMem = null;
 let sharedMemoryBound = false;
 let pcgAttached = false;
 let sharedCtrl = null, sharedSlabs = null;
+let clusterScratch = 0;
 let slabMaxFloats = 256 * 12;
 const _utf8 = typeof TextDecoder !== "undefined" ? new TextDecoder() : null;
 const _netState = { connected: false, connecting: false, rtcActive: false, peerId: 1, roomCode: "", relayUrl: "", rxQueue: [] };
@@ -347,17 +368,10 @@ function _readWasmUtf8(ptr, len) {
   return out;
 }
 
+/* FLINT_MATH_IMPORTS */
 const _mathEnv = (() => {
-  const m = Math;
-  const ops = {
-    sin: m.sin, cos: m.cos, tan: m.tan, asin: m.asin, acos: m.acos, atan: m.atan, atan2: m.atan2,
-    pow: m.pow, exp: m.exp, exp2: (x) => m.pow(2, x), expm1: m.expm1, log: m.log, log2: m.log2,
-    log10: m.log10, log1p: m.log1p, sqrt: m.sqrt, floor: m.floor, ceil: m.ceil, fabs: m.abs,
-    fmod: (a, b) => a % b, hypot: m.hypot, fmin: m.min, fmax: m.max,
-    copysign: (x, y) => (y < 0 || (y === 0 && 1 / y < 0) ? -m.abs(x) : m.abs(x)),
-    fma: (a, b, c) => a * b + c, trunc: m.trunc, round: m.round, rint: m.round,
-  };
   const env = {
+    ...flintWasmMathImports(),
     flint_net_join_room: (codePtr, codeLen, relayPtr, relayLen) => {
       const code = _readWasmUtf8(codePtr, codeLen);
       const relay = relayLen > 0 ? _readWasmUtf8(relayPtr, relayLen) : "";
@@ -391,7 +405,6 @@ const _mathEnv = (() => {
     flint_net_peer_id: () => _netState.peerId | 0,
     flint_net_state: () => (_netState.connected ? (_netState.rtcActive ? 3 : 2) : (_netState.connecting ? 1 : 0)),
   };
-  for (const [k, fn] of Object.entries(ops)) { env[k] = fn; env[k + "f"] = fn; }
   return env;
 })();
 
@@ -410,9 +423,19 @@ function _ensureWasmMemCapacity(mem, neededBytes) {
   }
 }
 
-self.onmessage = async (ev) => {
-  const msg = ev.data || {};
+/* FLINT_TERRAIN_WORKER */
+self.onmessage = ({data: msg}) => {
+  if (msg.type === "cookPcg" || msg.type === "reloadTerrain") {
+    terrainQueue = terrainQueue.then(() => handleMessage(msg));
+  } else {
+    handleMessage(msg);
+  }
+};
+async function handleMessage(msg) {
   try {
+    if (msg.type === "tileEye") { tileEye = msg.eye; return; }
+    if (msg.type === "streamTiles") { await streamTiles(msg); return; }
+    if (msg.type === "prepareTerrain") { await prepareTerrain(msg); return; }
     if (msg.type === "init") {
       if (msg.sharedBuffer) {
         sharedCtrl = new Int32Array(msg.sharedBuffer, 0, 8);
@@ -422,8 +445,10 @@ self.onmessage = async (ev) => {
           new Float32Array(msg.sharedBuffer, 32 + slabMaxFloats * 4, slabMaxFloats),
         ];
       }
-      const worldMod = msg.worldBytes ? await WebAssembly.compile(msg.worldBytes) : null;
-      const pcgMod = msg.pcgBytes ? await WebAssembly.compile(msg.pcgBytes) : null;
+      const worldMod = msg.worldBytes instanceof WebAssembly.Module ? msg.worldBytes :
+        msg.worldBytes ? await WebAssembly.compile(msg.worldBytes) : null;
+      const pcgMod = msg.pcgBytes instanceof WebAssembly.Module ? msg.pcgBytes :
+        msg.pcgBytes ? await WebAssembly.compile(msg.pcgBytes) : null;
       const worldImportsMem = worldMod ? _moduleImportsMemory(worldMod) : false;
       const pcgImportsMem = pcgMod ? _moduleImportsMemory(pcgMod) : false;
       sharedWasmMem = null;
@@ -513,6 +538,22 @@ self.onmessage = async (ev) => {
           pcgPtr = (Math.max(65536, pcgHb) + 63) & ~63;
           _ensureWasmMemCapacity(pMem, pcgPtr + sz + 4096);
         }
+        terrainModule = pcgMod;
+        terrainABI = layoutBytes(pcgMod);
+        terrainScript = msg.script;
+        const worldABI = worldMod && layoutBytes(worldMod);
+        if (worldMod && pcgImportsMem && worldImportsMem && !sameBytes(worldABI,terrainABI))
+          throw Error("Physics and terrain exports have incompatible layouts");
+        if (worldMod && pcgImportsMem && worldImportsMem && terrainABI && pcgEx.flint_pcg_layout_ptr && arenaEx) {
+          checkCompiledLayout(worldEx,sharedWasmMem,"flint_world_layout_ptr",terrainABI);
+          checkCompiledLayout(pcgEx,pMem,"flint_pcg_layout_ptr",terrainABI);
+          const [calls] = WebAssembly.Module.customSections(pcgMod,"flint.pcg.calls");
+          terrainCalls = await WebAssembly.compile(calls);
+          new WebAssembly.Instance(terrainCalls,{guest:pcgEx});
+          terrainMinPages = Math.max(1,Math.ceil(pcgHb/65536));
+          clusterScratch = arenaEx.flint_arena_alloc(arenaPtr, 8192, 64) >>> 0;
+          terrainStandby = arenaEx.flint_arena_alloc(arenaPtr, sz + 4096, 64) >>> 0;
+        }
         pcgEx.flint_pcg_init(pcgPtr, (msg.seed ?? 1337) >>> 0);
       }
       // Attach PCG directly to World over the unified shared linear memory when both import `env.memory`!
@@ -573,6 +614,11 @@ self.onmessage = async (ev) => {
       self.postMessage({ type: "terrainHeight", id: msg.id, height });
       return;
     }
+    if (msg.type === "worldStateHash" && worldEx) {
+      const hash = BigInt.asUintN(64, worldEx.flint_world_state_hash(worldPtr)).toString(16);
+      self.postMessage({type:"worldStateHash", id:msg.id, hash});
+      return;
+    }
     if (msg.type === "step" && worldEx) {
       if (msg.input && typeof worldEx.flint_world_set_input === "function") {
         const inp = msg.input;
@@ -587,7 +633,7 @@ self.onmessage = async (ev) => {
       const wMem = sharedWasmMem || worldEx.memory;
       const src = new Float32Array(wMem.buffer, ptr, nFloats);
       const hashRaw = typeof worldEx.flint_world_state_hash === "function" ? worldEx.flint_world_state_hash(worldPtr) : 0;
-      const hash = typeof hashRaw === "bigint" ? hashRaw.toString(16) : String(hashRaw >>> 0);
+      const hash = typeof hashRaw === "bigint" ? BigInt.asUintN(64,hashRaw).toString(16) : String(hashRaw >>> 0);
       const broadphaseChecks = typeof worldEx.flint_world_broadphase_checks === "function" ? worldEx.flint_world_broadphase_checks(worldPtr) : 0;
       if (sharedCtrl && sharedSlabs) {
         const nextIdx = (Atomics.load(sharedCtrl, 0) ^ 1) & 1;
@@ -619,29 +665,38 @@ self.onmessage = async (ev) => {
       if (msg.id) self.postMessage({ type: "netRecvAck", id: msg.id, queued: _netState.rxQueue.length });
       return;
     }
-    if (msg.type === "cookPcg" && pcgEx) {
-      if (msg.params && typeof msg.params === "object") {
+    if ((msg.type === "cookPcg" || msg.type === "reloadTerrain") && pcgEx) {
+      if (![1,2,4].includes(msg.workers ?? 1)) throw Error("Choose one, two or four terrain workers");
+      const staged = msg.type === "reloadTerrain" || msg.workers > 1 || !!terrainStandby || useReplacement;
+      const prepared = staged ? await stageTerrain(msg) : null;
+      const linearBytes = prepared?.linearBytes ?? (sharedWasmMem || pcgEx.memory).buffer.byteLength;
+      if (!staged && msg.params && typeof msg.params === "object") {
         for (const [pid, val] of Object.entries(msg.params)) {
           pcgEx.flint_pcg_set_param(pcgPtr, Number(pid) | 0, Number(val));
         }
       }
-      const triCount = pcgEx.flint_pcg_cook(pcgPtr);
+      const triCount = staged ? pcgEx.flint_pcg_index_count(pcgPtr) / 3 : pcgEx.flint_pcg_cook(pcgPtr);
       const vCount = pcgEx.flint_pcg_vertex_count(pcgPtr);
       const iCount = pcgEx.flint_pcg_index_count(pcgPtr);
       const instCount = pcgEx.flint_pcg_instance_count(pcgPtr);
       const pMem = sharedWasmMem || pcgEx.memory;
-      const verts = new Float32Array(pMem.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
-      const idxs = new Uint32Array(pMem.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
-      const insts = new Float32Array(pMem.buffer, pcgEx.flint_pcg_instance_ptr(pcgPtr) >>> 0, instCount * 12).slice();
+      const verts = prepared?.verts ?? new Float32Array(pMem.buffer, pcgEx.flint_pcg_vertex_ptr(pcgPtr) >>> 0, vCount * 12).slice();
+      const idxs = prepared?.idxs ?? new Uint32Array(pMem.buffer, pcgEx.flint_pcg_index_ptr(pcgPtr) >>> 0, iCount).slice();
+      let meshlets = new Float32Array(0);
+      if (clusterScratch && pcgEx.flint_meshlet_bounds && Math.ceil(iCount/192)*32 <= 8192) {
+        const n = pcgEx.flint_meshlet_bounds(pcgEx.flint_pcg_vertex_ptr(pcgPtr),12,vCount,pcgEx.flint_pcg_index_ptr(pcgPtr),iCount,clusterScratch);
+        if (n > 0) meshlets = new Float32Array(pMem.buffer,clusterScratch,n*8).slice();
+      }
+      const insts = prepared?.insts ?? new Float32Array(pMem.buffer, pcgEx.flint_pcg_instance_ptr(pcgPtr) >>> 0, instCount * 12).slice();
       const hashRaw = typeof pcgEx.flint_pcg_world_hash === "function" ? pcgEx.flint_pcg_world_hash(pcgPtr) : 0;
-      const worldHash = typeof hashRaw === "bigint" ? hashRaw.toString(16) : String(hashRaw >>> 0);
+      const worldHash = typeof hashRaw === "bigint" ? BigInt.asUintN(64,hashRaw).toString(16) : String(hashRaw >>> 0);
       if (sharedMemoryBound && worldEx && typeof worldEx.flint_world_attach_pcg === "function") {
         worldEx.flint_world_attach_pcg(worldPtr, pcgPtr);
         pcgAttached = true;
       }
       self.postMessage(
-        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, worldHash, pcgAttached, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
-        [verts.buffer, idxs.buffer, insts.buffer]
+        { type: "pcgCooked", id: msg.id, triCount, vertexCount: vCount, indexCount: iCount, instanceCount: instCount, worldHash, pcgAttached, linearBytes, copyBytes:prepared?.copyBytes, phases:prepared?.phases, meshlets, vertices: verts.buffer, indices: idxs.buffer, instances: insts.buffer },
+        [meshlets.buffer, verts.buffer, idxs.buffer, insts.buffer]
       );
       return;
     }
@@ -651,6 +706,10 @@ self.onmessage = async (ev) => {
   }
 };
 """
+    scripts = ("sketch_terrain_worker.js", "vendor/meshopt_reference.js", "sketch_glb.js", "sketch_tile_worker.js")
+    worker_body = worker_body.replace("/* FLINT_TERRAIN_WORKER */", "\n".join(
+        (Path(__file__).parent / name).read_text(encoding="utf-8") for name in scripts))
+    worker_body = worker_body.replace("/* FLINT_MATH_IMPORTS */", Path(__file__).with_name("sketch_wasm_math.js").read_text())
     worker_source_json = json.dumps(worker_body)
     return (
         "// Flint Engine v6 Dedicated WASM Worker + SharedArrayBuffer / Transferable Slab Bootstrap\n"
@@ -734,7 +793,7 @@ self.onmessage = async (ev) => {
         "      ];\n"
         "    }\n"
         "    return _send({\n"
-        "      type: 'init',\n"
+        "      type: 'init', script: blob,\n"
         "      sharedBuffer,\n"
         "      slabFloats,\n"
         "      worldBytes: initOpts.worldBytes || null,\n"
@@ -777,8 +836,8 @@ self.onmessage = async (ev) => {
         "    return _send({ type: 'step', dt, input });\n"
         "  }\n"
         "\n"
-        "  async function cookPcg(params = {}) {\n"
-        "    const res = await _send({ type: 'cookPcg', params });\n"
+        "  async function cookPcg(params = {}, {workers = 1, bytes = null} = {}) {\n"
+        "    const res = await _send({ type: bytes ? 'reloadTerrain' : 'cookPcg', params, bytes, workers });\n"
         "    return {\n"
         "      ...res,\n"
         "      vertices: res && res.vertices ? new Float32Array(res.vertices) : new Float32Array(0),\n"
@@ -819,6 +878,7 @@ self.onmessage = async (ev) => {
         "  function terminate() {\n"
         "    if (worker) { worker.terminate(); worker = null; }\n"
         "    if (workerUrl) { URL.revokeObjectURL(workerUrl); workerUrl = null; }\n"
+        "    for (const request of pending.values()) request.reject(Error('Worker terminated'));\n"
         "    pending.clear();\n"
         "  }\n"
         "\n"
@@ -839,6 +899,7 @@ self.onmessage = async (ev) => {
         "    spawnBody,\n"
         "    spawnCharacter,\n"
         "    stepCharacter,\n"
+        "    getWorldStateHash: () => _send({type: 'worldStateHash'}),\n"
         "    sampleTerrainHeight,\n"
         "    readLatestSlab,\n"
         "    terminate,\n"
@@ -851,6 +912,14 @@ self.onmessage = async (ev) => {
         "  globalThis.createFlintUnifiedWasmWorker = createFlintUnifiedWasmWorker;\n"
         "}\n"
     )
+
+
+class DirectMojoBackend:
+    """Mojo emits the relocatable Wasm object itself."""
+
+    def __init__(self, simd128, atomics):
+        self.simd128 = simd128
+        self.mattr = wasm_target_features(simd128=simd128, atomics=atomics)
 
 
 class CliWasmBackend:
@@ -998,8 +1067,10 @@ class WasmBackend:
             raise ValueError(self.take_message(message))
 
 
-def create_wasm_backend(mojo=None, *, simd128: bool = False, atomics: bool = False):
-    """Prefer pinned `.pixi/envs/default/bin/llc` (or `FLINT_WASM_LLC`), falling back to `libLLVM`."""
+def create_wasm_backend(mojo=None, *, simd128: bool = False, atomics: bool = False, target=None):
+    """Select Mojo object emission or the x32 LLVM lowering backend."""
+    if (target or os.environ.get("FLINT_MOJO_WASM_TARGET")) == "direct":
+        return DirectMojoBackend(simd128, atomics)
     llc = _resolve_pinned_tool("FLINT_WASM_LLC", ("llc",), mojo=mojo, fallback_path=False)
     if llc is not None:
         opt = _resolve_pinned_tool("FLINT_WASM_OPT", ("opt",), mojo=mojo, fallback_path=False)
@@ -1014,7 +1085,8 @@ def portable_ir(text):
     lifetime/attribute syntax, and pre-converts all single-precision float literals
     to exact IEEE-754 hex constants so LLVM 20–24 parse the module in one pass.
     """
-    if 'target triple = "x86_64-unknown-linux-gnux32"' not in text or "p:32:32" not in text:
+    triple = "x86_64-unknown-linux-gnux32"
+    if f'target triple = "{triple}"' not in text or "p:32:32" not in text:
         raise ValueError("Mojo did not emit the required 32-bit pointer layout.")
     lines = []
     original = text.splitlines()
@@ -1072,41 +1144,50 @@ def _mojo_subprocess_env(mojo) -> dict[str, str]:
     return env
 
 
-def compile_callback(mojo, source, destination, *, simd128: bool = False):
+def direct_sdk_compiler():
+    configured = os.environ.get("FLINT_WASM32_MOJO")
+    candidates = [Path(configured).expanduser()] if configured else [
+        ROOT / "build/wasm32-sdk/mojo", Path.home() / ".local/flint-wasm32/bin/mojo",
+    ]
+    return next((path for path in candidates if path.is_file() and os.access(path, os.X_OK)), None)
+
+
+def compile_callback(mojo, source, destination, *, simd128=False, target=None):
+    """Prefer the installed SDK. Forced backend selections never switch compilers."""
+    policy = target or os.environ.get("FLINT_MOJO_WASM_TARGET") or "auto"
+    if policy not in ("auto", "pinned", "direct"):
+        raise ValueError(f"Unknown callback target {policy!r}. Choose auto, direct or pinned.")
+    if policy == "auto":
+        sdk = direct_sdk_compiler()
+        if sdk is not None:
+            try:
+                _compile_callback(sdk, source, destination, simd128, "direct")
+            except (OSError, ValueError, subprocess.CalledProcessError) as error:
+                print(f"[Flint Web Runtime] Direct compilation failed ({error}). Retrying with pinned Mojo.", file=sys.stderr)
+            else:
+                print("[Flint Web Runtime] Callback backend: direct", file=sys.stderr)
+                return
+        else:
+            print("[Flint Web Runtime] Direct SDK unavailable. Using pinned Mojo.", file=sys.stderr)
+        policy = "pinned"
+    _compile_callback(mojo, source, destination, simd128, policy)
+    print(f"[Flint Web Runtime] Callback backend: {policy}", file=sys.stderr)
+
+
+def _compile_callback(mojo, source, destination, simd128, target):
     source = source.resolve(strict=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
+    backend = create_wasm_backend(mojo=mojo, simd128=simd128, target=target)
     linker_cmd = resolve_wasm_linker(mojo)
-    mojo_env = _mojo_subprocess_env(mojo)
-    with tempfile.TemporaryDirectory(prefix="flint-sketch-wasm-") as tmp:
-        work = Path(tmp)
-        ir = work / "callback.ll"
-        subprocess.run(
-            [
-                mojo,
-                "build",
-                source,
-                "-I",
-                ROOT / "src",
-                "-I",
-                source.parent,
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "--target-triple",
-                "x86_64-unknown-linux-gnux32",
-                "--target-cpu",
-                "x86-64",
-                "--emit",
-                "llvm",
-                "-o",
-                ir,
-            ],
-            env=mojo_env,
-            check=True,
-        )
-        backend.object(portable_ir(ir.read_text()), work / "callback.o", callback=True)
-        backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), work / "state.o")
+    destination = Path(destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".flint-sketch-wasm-", dir=destination.parent) as tmp:
+        work = Path(tmp).resolve()
+        callback = _runtime_object(mojo, backend, work, source, "callback", (), callback=True)
+        state = work / "state.o"
+        if isinstance(backend, DirectMojoBackend):
+            state = _runtime_object(mojo, backend, work, Path(__file__).with_name("sketch_state.mojo"), "state", ())
+        else:
+            backend.object(Path(__file__).with_name("sketch_state.ll").read_text(), state)
         allowed = SCENE_IMPORTS + MATH_IMPORTS + [name + "f" for name in MATH_IMPORTS]
         (work / "imports").write_text("\n".join(allowed) + "\n")
         subprocess.run(
@@ -1121,22 +1202,20 @@ def compile_callback(mojo, source, destination, *, simd128: bool = False):
                 "--export=__heap_base",
                 "--export-memory",
                 "--fatal-warnings",
-                "--strip-all",
+                "--strip-debug",
                 f"--allow-undefined-file={work / 'imports'}",
-                work / "callback.o",
-                work / "state.o",
+                callback,
+                state,
                 "-o",
-                destination,
+                work / "behavior.wasm",
             ],
             check=True,
         )
-
-
-def _check_audio_worklet_exports_ir(source: str):
-    """IR-level ABI check verifying required `flint_audio_*` C-ABI exports exist."""
-    for sym in AUDIO_WORKLET_EXPORTS:
-        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", source, re.MULTILINE):
-            raise ValueError(f'AudioWorklet module must export {sym} with abi("C").')
+        linked = work / "behavior.wasm"
+        abi, _, _ = wasm_abi.inspect(linked.read_bytes())
+        if abi["exports"].get("flint_frame") != [["f32", "f32"], []]:
+            raise ValueError('Export flint_frame(dt: Float32, time: Float32) with abi("C") and no return value.')
+        os.replace(linked, destination)
 
 
 def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: bool = False):
@@ -1146,38 +1225,9 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
     destination.parent.mkdir(parents=True, exist_ok=True)
     backend = create_wasm_backend(mojo=mojo, simd128=simd128)
     linker_cmd = resolve_wasm_linker(mojo)
-    mojo_env = _mojo_subprocess_env(mojo)
     with tempfile.TemporaryDirectory(prefix="flint-audio-wasm-") as tmp:
         work = Path(tmp)
-        ir = work / "audio_worklet.ll"
-        subprocess.run(
-            [
-                str(mojo),
-                "build",
-                str(source),
-                "-I",
-                str(ROOT / "src"),
-                "-I",
-                str(source.parent),
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "--target-triple",
-                "x86_64-unknown-linux-gnux32",
-                "--target-cpu",
-                "x86-64",
-                "--emit",
-                "llvm",
-                "-o",
-                str(ir),
-            ],
-            env=mojo_env,
-            check=True,
-        )
-        ir_text = portable_ir(ir.read_text(encoding="utf-8"))
-        _check_audio_worklet_exports_ir(ir_text)
-        backend.object(ir_text, work / "audio_worklet.o", callback=False)
+        obj = _runtime_object(mojo, backend, work, source, "audio_worklet", AUDIO_WORKLET_EXPORTS)
         math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
         allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
         (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
@@ -1190,217 +1240,243 @@ def compile_audio_worklet(mojo, source: Path, destination: Path, *, simd128: boo
             *[f"--export={sym}" for sym in AUDIO_WORKLET_EXPORTS],
             *[f"--export-if-defined={sym}" for sym in AUDIO_WORKLET_OPTIONAL_EXPORTS],
             "--fatal-warnings",
-            "--strip-all",
+            "--strip-debug",
             f"--allow-undefined-file={work / 'imports'}",
-            str(work / "audio_worklet.o"),
+            str(obj),
             "-o",
             str(destination),
         ]
         subprocess.run(link_args, check=True)
 
 
-def _check_world_runtime_exports_ir(source: str):
-    """IR-level ABI check verifying required `flint_world_*` C-ABI exports exist."""
-    for sym in WORLD_RUNTIME_EXPORTS:
-        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", source, re.MULTILINE):
-            raise ValueError(f'World runtime module must export {sym} with abi("C").')
-
-
-def _compile_arena_alloc_object(mojo, backend, work: Path, mojo_env: dict) -> Path:
-    """Compiles `src/flint/wasm/arena_alloc.mojo` to a `wasm32` object file exporting `flint_arena_*`."""
-    arena_src = (ROOT / "src" / "flint" / "wasm" / "arena_alloc.mojo").resolve(strict=True)
-    arena_ir = work / "arena_alloc.ll"
-    subprocess.run(
-        [
-            str(mojo),
-            "build",
-            str(arena_src),
-            "-I",
-            str(ROOT / "src"),
-            "-I",
-            str(arena_src.parent),
-            "-O3",
-            "--fp-mode",
-            "contract=off",
-            "--Werror",
-            "--target-triple",
-            "x86_64-unknown-linux-gnux32",
-            "--target-cpu",
-            "x86-64",
-            "--emit",
-            "llvm",
-            "-o",
-            str(arena_ir),
-        ],
-        env=mojo_env,
-        check=True,
-    )
-    arena_ir_text = portable_ir(arena_ir.read_text(encoding="utf-8"))
-    for sym in ARENA_ALLOC_EXPORTS:
-        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", arena_ir_text, re.MULTILINE):
-            raise ValueError(f'Arena allocator module must export {sym} with abi("C").')
-    arena_obj = work / "arena_alloc.o"
-    backend.object(arena_ir_text, arena_obj, callback=False)
-    return arena_obj
-
-
-def compile_world_runtime(
-    mojo,
-    source: Path,
-    destination: Path,
-    *,
-    simd128: bool = False,
-    import_memory: bool = False,
-    global_base: int = 32768,
-    link_arena: bool = False,
-):
-    """Compiles `src/flint/wasm/world_runtime.mojo` into a freestanding `wasm32` world runtime `.wasm`."""
+def _runtime_object(mojo, backend, work, source, name, exports, *, callback=False):
     source = Path(source).resolve(strict=True)
+    ir = work / (name + ".ll")
+    obj = work / (name + ".o")
+    direct = isinstance(backend, DirectMojoBackend)
+    subprocess.run([
+        str(mojo), "build", str(source), "-I", str(ROOT / "src"), "-I", str(source.parent),
+        "-O3", "--fp-mode", "contract=off", "--Werror",
+        "--target-triple", TRIPLE_STR if direct else "x86_64-unknown-linux-gnux32",
+        "--target-cpu", "generic" if direct else "x86-64",
+        *(["--target-features", backend.mattr] if direct else []),
+        *(["-D", "FLINT_WASM_SIMD=1"] if backend.simd128 and not callback else []),
+        "--emit", "object" if direct else "llvm", "-o", str((obj if direct else ir).resolve()),
+    ], env=_mojo_subprocess_env(mojo), check=True)
+    if direct:
+        return obj  # LLD checks all required exports and the host import allowlist.
+    ir_text = portable_ir(ir.read_text(encoding="utf-8"))
+    for sym in exports:
+        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", ir_text, re.MULTILINE):
+            raise ValueError(f'{name} must export {sym} with abi("C").')
+    backend.object(ir_text, obj, callback=callback)
+    return obj
+
+
+def _arena_source():
+    return ROOT / "src/flint/wasm/arena_alloc.mojo"
+
+
+def _link_runtime(mojo, work, destination, obj, exports, arena_object, import_memory, global_base):
+    objects = [str(obj)]
+    symbols = list(exports)
+    if arena_object is not None:
+        objects.append(str(arena_object))
+        symbols.extend(ARENA_ALLOC_EXPORTS)
+    math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
+    allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
+    imports = work / "imports"
+    imports.write_text("\n".join(allowed) + "\n", encoding="utf-8")
+    mem_flags = (["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"]
+                 if import_memory else ["--export-memory"])
+    subprocess.run([
+        *resolve_wasm_linker(mojo), "--no-entry", "--gc-sections", *mem_flags, "--export=__heap_base",
+        *[f"--export={sym}" for sym in symbols], "--fatal-warnings", "--strip-debug",
+        f"--allow-undefined-file={imports}", *objects, "-o", str(destination),
+    ], check=True)
+    if import_memory:
+        _, layout, shim = wasm_abi.inspect(Path(destination).read_bytes())
+        if not layout:
+            raise ValueError("Linked runtime is missing its compiled PCG layout")
+        with Path(destination).open("ab") as output:
+            output.write(wasm_abi.custom("flint.pcg.calls", shim))
+            output.write(wasm_abi.custom("flint.pcg.layout", layout))
+
+
+def _standalone_runtime(mojo, source, destination, name, exports, simd128, import_memory,
+                        global_base, link_arena, arena_object, cache_dir, incremental):
     destination = Path(destination)
     destination.parent.mkdir(parents=True, exist_ok=True)
     backend = create_wasm_backend(mojo=mojo, simd128=simd128)
-    linker_cmd = resolve_wasm_linker(mojo)
-    mojo_env = _mojo_subprocess_env(mojo)
-    with tempfile.TemporaryDirectory(prefix="flint-world-wasm-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="flint-runtime-wasm-") as tmp:
         work = Path(tmp)
-        ir = work / "world_runtime.ll"
-        subprocess.run(
-            [
-                str(mojo),
-                "build",
-                str(source),
-                "-I",
-                str(ROOT / "src"),
-                "-I",
-                str(source.parent),
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "--target-triple",
-                "x86_64-unknown-linux-gnux32",
-                "--target-cpu",
-                "x86-64",
-                "--emit",
-                "llvm",
-                "-o",
-                str(ir),
-            ],
-            env=mojo_env,
-            check=True,
-        )
-        ir_text = portable_ir(ir.read_text(encoding="utf-8"))
-        _check_world_runtime_exports_ir(ir_text)
-        backend.object(ir_text, work / "world_runtime.o", callback=False)
-        obj_files = [str(work / "world_runtime.o")]
-        extra_exports = []
-        if link_arena:
-            arena_obj = _compile_arena_alloc_object(mojo, backend, work, mojo_env)
-            obj_files.append(str(arena_obj))
-            extra_exports = [f"--export={sym}" for sym in ARENA_ALLOC_EXPORTS]
-        math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
-        allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
-        (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
-        mem_flags = ["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"] if import_memory else ["--export-memory"]
-        link_args = [
-            *linker_cmd,
-            "--no-entry",
-            "--gc-sections",
-            *mem_flags,
-            "--export=__heap_base",
-            *[f"--export={sym}" for sym in WORLD_RUNTIME_EXPORTS],
-            *extra_exports,
-            "--fatal-warnings",
-            "--strip-all",
-            f"--allow-undefined-file={work / 'imports'}",
-            *obj_files,
-            "-o",
-            str(destination),
-        ]
-        subprocess.run(link_args, check=True)
+        toolchain = _toolchain_key(mojo, backend) if incremental else None
+        obj = _cached_runtime_object(mojo, backend, work, source, name, exports, cache_dir, toolchain)
+        if link_arena and arena_object is None:
+            arena_object = _cached_runtime_object(
+                mojo, backend, work, _arena_source(), "arena_alloc", ARENA_ALLOC_EXPORTS, cache_dir, toolchain,
+            )
+        _link_runtime(mojo, work, destination, obj, exports, arena_object, import_memory, global_base)
 
 
-def _check_pcg_runtime_exports_ir(source: str):
-    """IR-level ABI check verifying required `flint_pcg_*` C-ABI exports exist."""
-    for sym in PCG_RUNTIME_EXPORTS:
-        if not re.search(rf"^\s*define\b[^\n]*@{re.escape(sym)}\(", source, re.MULTILINE):
-            raise ValueError(f'PCG runtime module must export {sym} with abi("C").')
+def compile_world_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False,
+                          import_memory: bool = False, global_base: int = 32768,
+                          link_arena: bool = False, arena_object: Path | None = None,
+                          cache_dir: Path | None = None, incremental: bool = True):
+    _standalone_runtime(mojo, source, destination, "world_runtime", WORLD_RUNTIME_EXPORTS,
+                        simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental)
 
 
-def compile_pcg_runtime(
-    mojo,
-    source: Path,
-    destination: Path,
-    *,
-    simd128: bool = False,
-    import_memory: bool = False,
-    global_base: int = 65536,
-    link_arena: bool = False,
-):
-    """Compiles `src/flint/wasm/pcg_runtime.mojo` into a freestanding `wasm32` procedural world `.wasm`."""
+def compile_pcg_runtime(mojo, source: Path, destination: Path, *, simd128: bool = False,
+                        import_memory: bool = False, global_base: int = 65536,
+                        link_arena: bool = False, arena_object: Path | None = None,
+                        cache_dir: Path | None = None, incremental: bool = True):
+    _standalone_runtime(mojo, source, destination, "pcg_runtime", PCG_RUNTIME_EXPORTS,
+                        simd128, import_memory, global_base, link_arena, arena_object, cache_dir, incremental)
+
+
+def _toolchain_key(mojo, backend):
+    """Identify the compiler, installed standard library, LLVM backend, flags and IR lowering."""
+    if isinstance(backend, DirectMojoBackend):
+        # A Bazel launcher's executable and stdlib live in external runfiles.
+        return None
+    env = _mojo_subprocess_env(mojo)
+    compiler = Path(shutil.which(str(mojo)) or mojo).resolve(strict=True)
+    config = Path(env.get("MODULAR_HOME", compiler.parent.parent / "share/max")) / "modular.cfg"
+    prefix = compiler.parent.parent
+    tools = [compiler]
+    if isinstance(backend, CliWasmBackend):
+        tools.extend(p for p in (backend.llc, backend.opt) if p)
+    else:
+        library = Path(backend.lib._name)
+        if not library.is_file():
+            # dlopen can resolve a soname through the system dynamic loader.
+            maps = Path("/proc/self/maps")
+            if not maps.is_file():
+                return None
+            library = next((Path(line.split(None, 5)[5]) for line in maps.read_text().splitlines()
+                            if line.endswith("/" + library.name)), None)
+            if library is None:
+                return None
+        tools.append(library)
+    config_text = config.read_text() if config.is_file() else ""
+    import_path = re.search(r"(?m)^import_path\s*=\s*(.+)$", config_text)
+    std = Path(import_path[1].strip()) if import_path else prefix / "lib/mojo"
+    if not (std / "std.mojoc").is_file():
+        return None
+    tools.extend(sorted(std.glob("*.mojoc")))
+    identities = []
+    for tool in tools:
+        path = tool.resolve(strict=True)
+        stat = path.stat()
+        identities.append((str(path), stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns))
+    settings = {k: v for k, v in env.items() if k.startswith(("MOJO_", "MODULAR_", "LD_", "DYLD_"))}
+    return [hashlib.sha256(Path(__file__).read_bytes()).hexdigest(), str(ROOT.resolve()),
+            backend.mattr, identities, config_text, settings, os.environ.get("FLINT_MOJO_WASM_TARGET")]
+
+
+def _source_key(source):
+    """Follow freestanding from-imports. Bypass reuse when resolution is ambiguous."""
     source = Path(source).resolve(strict=True)
-    destination = Path(destination)
-    destination.parent.mkdir(parents=True, exist_ok=True)
-    backend = create_wasm_backend(mojo=mojo, simd128=simd128)
-    linker_cmd = resolve_wasm_linker(mojo)
-    mojo_env = _mojo_subprocess_env(mojo)
-    with tempfile.TemporaryDirectory(prefix="flint-pcg-wasm-") as tmp:
-        work = Path(tmp)
-        ir = work / "pcg_runtime.ll"
-        subprocess.run(
-            [
-                str(mojo),
-                "build",
-                str(source),
-                "-I",
-                str(ROOT / "src"),
-                "-I",
-                str(source.parent),
-                "-O3",
-                "--fp-mode",
-                "contract=off",
-                "--Werror",
-                "--target-triple",
-                "x86_64-unknown-linux-gnux32",
-                "--target-cpu",
-                "x86-64",
-                "--emit",
-                "llvm",
-                "-o",
-                str(ir),
-            ],
-            env=mojo_env,
-            check=True,
-        )
-        ir_text = portable_ir(ir.read_text(encoding="utf-8"))
-        _check_pcg_runtime_exports_ir(ir_text)
-        backend.object(ir_text, work / "pcg_runtime.o", callback=False)
-        obj_files = [str(work / "pcg_runtime.o")]
-        extra_exports = []
-        if link_arena:
-            arena_obj = _compile_arena_alloc_object(mojo, backend, work, mojo_env)
-            obj_files.append(str(arena_obj))
-            extra_exports = [f"--export={sym}" for sym in ARENA_ALLOC_EXPORTS]
-        math_syms = MATH_IMPORTS + AUDIO_EXTRA_MATH_IMPORTS
-        allowed = math_syms + [name + "f" for name in math_syms] + list(WORLD_NET_HOST_IMPORTS)
-        (work / "imports").write_text("\n".join(allowed) + "\n", encoding="utf-8")
-        mem_flags = ["--import-memory", f"--global-base={int(global_base)}", "-z", "stack-size=32768"] if import_memory else ["--export-memory"]
-        link_args = [
-            *linker_cmd,
-            "--no-entry",
-            "--gc-sections",
-            *mem_flags,
-            "--export=__heap_base",
-            *[f"--export={sym}" for sym in PCG_RUNTIME_EXPORTS],
-            *extra_exports,
-            "--fatal-warnings",
-            "--strip-all",
-            f"--allow-undefined-file={work / 'imports'}",
-            *obj_files,
-            "-o",
-            str(destination),
-        ]
-        subprocess.run(link_args, check=True)
+    roots = [source.parent, ROOT / "src", Path.cwd()]
+    pending = [source]
+    inputs = {}
+    while pending:
+        path = pending.pop()
+        if path in inputs:
+            continue
+        data = path.read_bytes()
+        inputs[path] = hashlib.sha256(data).hexdigest()
+        # The freestanding kernels use absolute from-imports of specific source modules.
+        # Delegate other import forms to Mojo without caching their object.
+        try:
+            tokens = list(tokenize.tokenize(io.BytesIO(data).readline))
+        except (tokenize.TokenError, IndentationError):
+            return None
+        for i, token in enumerate(tokens):
+            if token.type != tokenize.NAME or token.string != "import":
+                continue
+            j = i - 1
+            while j >= 0 and (tokens[j].type == tokenize.NAME or tokens[j].string == "."):
+                if tokens[j].string == "from":
+                    break
+                j -= 1
+            if j < 0 or tokens[j].string != "from":
+                return None
+            module = "".join(t.string for t in tokens[j + 1:i])
+            if not re.fullmatch(r"\w+(?:\.\w+)*", module):
+                return None
+            parts = module.split(".")
+            roots_here = set(roots + [path.parent])
+            if parts[0] == "std":
+                if any((root / "std").exists() or (root / "std.mojoc").exists()
+                       or (root / "std.mojo").exists() for root in roots_here):
+                    return None
+                continue
+            candidates = set()
+            for root in roots_here:
+                leaf = root.joinpath(*parts)
+                if leaf.is_dir() or leaf.with_suffix(".mojoc").exists():
+                    return None
+                if leaf.with_suffix(".mojo").is_file():
+                    candidates.add(leaf.with_suffix(".mojo").resolve())
+                    for depth in range(1, len(parts)):
+                        init = root.joinpath(*parts[:depth], "__init__.mojo")
+                        if init.is_file():
+                            pending.append(init.resolve())
+            if len(candidates) != 1:
+                return None
+            pending.extend(candidates)
+    return sorted((str(p), digest) for p, digest in inputs.items())
+
+
+def _cached_runtime_object(mojo, backend, work, source, name, exports, cache_dir, toolchain):
+    inputs = _source_key(source) if toolchain is not None else None
+    if inputs is None:
+        print(f"[Flint Wasm] compile {name}", file=sys.stderr)
+        return _runtime_object(mojo, backend, work, source, name, exports)
+    key = hashlib.sha256(json.dumps([name, str(Path(source).resolve()), inputs, toolchain],
+                                    sort_keys=True).encode()).hexdigest()
+    base = Path(cache_dir) if cache_dir is not None else ROOT / "build/wasm-objects"
+    directory = base / name / key
+    directory.mkdir(parents=True, exist_ok=True)
+    for obj in directory.glob("*.o"):
+        if hashlib.sha256(obj.read_bytes()).hexdigest() == obj.stem:
+            print(f"[Flint Wasm] reuse {name}", file=sys.stderr)
+            return obj
+    print(f"[Flint Wasm] compile {name}", file=sys.stderr)
+    obj = _runtime_object(mojo, backend, work, source, name, exports)
+    if inputs == _source_key(source):
+        # Publish complete, verified objects even if multiple exports share this cache.
+        data = obj.read_bytes()
+        destination = directory / (hashlib.sha256(data).hexdigest() + ".o")
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as tmp:
+            tmp.write(data)
+        Path(tmp.name).replace(destination)
+    return obj
+
+
+@contextmanager
+def _export_lock(directory):
+    """Serialize the short final rename sequence for writers targeting the same export."""
+    if os.name == "nt":
+        import msvcrt
+        with (directory / ".flint-export.lock").open("a+b") as lock:
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                lock.seek(0)
+                msvcrt.locking(lock.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            yield
+        finally:
+            os.close(fd)
 
 
 def compile_unified_world_pcg(
@@ -1410,6 +1486,8 @@ def compile_unified_world_pcg(
     out_dir: Path,
     *,
     simd128: bool = False,
+    cache_dir: Path | None = None,
+    incremental: bool = True,
 ) -> dict:
     """Compiles both `world_runtime.wasm` and `pcg_runtime.wasm` linked with `arena_alloc.mojo`
     using `--import-memory` and disjoint static segments so they share ONE linear `WebAssembly.Memory`
@@ -1418,24 +1496,31 @@ def compile_unified_world_pcg(
     out_dir.mkdir(parents=True, exist_ok=True)
     world_wasm = out_dir / "world_runtime.wasm"
     pcg_wasm = out_dir / "pcg_runtime.wasm"
-    compile_world_runtime(
-        mojo, world_source, world_wasm, simd128=simd128, import_memory=True, global_base=32768, link_arena=True
-    )
-    compile_pcg_runtime(
-        mojo, pcg_source, pcg_wasm, simd128=simd128, import_memory=True, global_base=65536, link_arena=True
-    )
-    manifest = build_worker_manifest(
-        {"world_runtime": world_wasm.name, "pcg_runtime": pcg_wasm.name},
-        simd128=simd128,
-        worker=True,
-        atomics=False,
-    )
-    manifest["shared_linear_memory"] = True
-    manifest["arena_allocator"] = True
-    manifest_path = out_dir / "unified.manifest.json"
-    worker_js_path = out_dir / "unified.worker.js"
-    manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
-    worker_js_path.write_text(generate_worker_bootstrap_js(manifest), encoding="utf-8")
+    with tempfile.TemporaryDirectory(prefix=".flint-unified-", dir=out_dir) as tmp:
+        backend = create_wasm_backend(mojo=mojo, simd128=simd128)
+        work = Path(tmp)
+        toolchain = _toolchain_key(mojo, backend) if incremental else None
+        arena_object = _cached_runtime_object(
+            mojo, backend, work, _arena_source(), "arena_alloc", ARENA_ALLOC_EXPORTS, cache_dir, toolchain,
+        )
+        for source, destination, exports, base in (
+            (world_source, world_wasm, WORLD_RUNTIME_EXPORTS, 32768),
+            (pcg_source, pcg_wasm, PCG_RUNTIME_EXPORTS, 65536),
+        ):
+            obj = _cached_runtime_object(mojo, backend, work, source, destination.stem, exports, cache_dir, toolchain)
+            _link_runtime(mojo, work, work / destination.name, obj, exports, arena_object, True, base)
+        files = {"world_runtime": world_wasm.name, "pcg_runtime": pcg_wasm.name}
+        manifest = linked_worker_manifest(files, {k:work/name for k,name in files.items()})
+        manifest["shared_linear_memory"] = True
+        manifest["arena_allocator"] = True
+        manifest_path = out_dir / "unified.manifest.json"
+        worker_js_path = out_dir / "unified.worker.js"
+        (work / manifest_path.name).write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        (work / worker_js_path.name).write_text(generate_worker_bootstrap_js(manifest), encoding="utf-8")
+        # Stage every output before publishing, including failed or concurrent rebuilds.
+        with _export_lock(out_dir):
+            for destination in (world_wasm, pcg_wasm, manifest_path, worker_js_path):
+                (work / destination.name).replace(destination)
     return {
         "world_wasm": world_wasm,
         "pcg_wasm": pcg_wasm,
@@ -1457,6 +1542,8 @@ if __name__ == "__main__":
         action="store_true",
         help="Compile unified world_runtime.wasm + pcg_runtime.wasm linked with arena_alloc.mojo and --import-memory.",
     )
+    parser.add_argument("--cache-dir", type=Path, help="World and PCG build object cache (default: build/wasm-objects).")
+    parser.add_argument("--no-cache", action="store_true", help="Build world and PCG runtimes without reading or writing cached objects.")
     parser.add_argument(
         "--pcg-source",
         type=Path,
@@ -1486,11 +1573,21 @@ if __name__ == "__main__":
     parser.add_argument("mojo")
     parser.add_argument("source", type=Path)
     parser.add_argument("destination", type=Path)
+    targets = parser.add_mutually_exclusive_group()
+    targets.add_argument("--pinned-wasm32", action="store_true", help="Use the pinned x32 LLVM callback exporter.")
+    targets.add_argument("--direct-wasm32", action="store_true", help="Link native Mojo wasm32 objects (SDK: pixi run setup-wasm32).")
     args = parser.parse_args()
+    if args.atomics:
+        parser.error("--atomics requires a shared-memory runtime; these exports use ordinary Wasm memory")
+    if args.pinned_wasm32 and (args.mode != "sketch" or args.unified_world_pcg):
+        parser.error("--pinned-wasm32 selects the sketch callback backend")
+    if args.direct_wasm32:
+        os.environ["FLINT_MOJO_WASM_TARGET"] = "direct"
     try:
         if args.unified_world_pcg or args.mode == "unified-world-pcg":
             compile_unified_world_pcg(
-                args.mojo, args.source, args.pcg_source, args.destination, simd128=args.simd128
+                args.mojo, args.source, args.pcg_source, args.destination, simd128=args.simd128,
+                cache_dir=args.cache_dir, incremental=not args.no_cache
             )
             sys.exit(0)
         if args.mode == "audio-worklet":
@@ -1503,6 +1600,7 @@ if __name__ == "__main__":
                 simd128=args.simd128,
                 import_memory=args.import_memory,
                 link_arena=args.import_memory,
+                cache_dir=args.cache_dir, incremental=not args.no_cache,
             )
         elif args.mode == "pcg-runtime":
             compile_pcg_runtime(
@@ -1512,16 +1610,13 @@ if __name__ == "__main__":
                 simd128=args.simd128,
                 import_memory=args.import_memory,
                 link_arena=args.import_memory,
+                cache_dir=args.cache_dir, incremental=not args.no_cache,
             )
         else:
-            compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128)
+            compile_callback(args.mojo, args.source, args.destination, simd128=args.simd128,
+                             target="pinned" if args.pinned_wasm32 else None)
         if args.worker:
-            manifest = build_worker_manifest(
-                {args.mode: args.destination.name},
-                simd128=args.simd128,
-                worker=True,
-                atomics=args.atomics,
-            )
+            manifest = linked_worker_manifest({args.mode: args.destination.name}, {args.mode: args.destination})
             args.destination.with_suffix(".manifest.json").write_text(
                 json.dumps(manifest, indent=2) + "\n", encoding="utf-8"
             )

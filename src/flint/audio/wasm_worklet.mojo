@@ -1113,7 +1113,7 @@ struct WasmQoaStream(Copyable, Movable):
     def feed_ptr(mut self, data_ptr: Int, byte_len: Int, gain: Float32 = 1.0, looping: Bool = False) -> Bool:
         if data_ptr == 0 or byte_len < 16 or byte_len > WASM_QOA_BUF_BYTES:
             return False
-        var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=data_ptr)
+        var src = Pointer[UInt8, AnyOrigin[mut=False]](unsafe_from_address=data_ptr)
         for i in range(byte_len):
             self.buf[i] = src[unsafe_offset=i]
         self.buf_len = byte_len
@@ -1545,7 +1545,7 @@ struct WasmFoleyParams(Copyable, Movable):
     def from_ptr_40f(params_ptr: Int) -> Self:
         """Loads all 40 floats matching `ModalMaterialRecipe.to_wasm_worklet_params_full()`."""
         var p = Self()
-        var ptr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=params_ptr)
+        var ptr = Pointer[Float32, AnyOrigin[mut=False]](unsafe_from_address=params_ptr)
         p.active = True
         p.base_freq_hz = _w_clamp(ptr[unsafe_offset=0], 40.0, 4800.0, 280.0)
         p.hardness = _w_clamp(ptr[unsafe_offset=1], 0.05, 1.0, 0.75)
@@ -1581,6 +1581,11 @@ struct WasmAudioEngine(Copyable, Movable):
     var pattern_period_cycles: Float32
     var pattern_step_count: Int
     var pattern_steps: Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS]
+    var revision_steps: Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS]
+    var revision_count: Int
+    var revision_delay: Int64
+    var revision_period: Float32
+    var pattern_origin: Float64
     var voices: Array[WasmSynthVoice, WASM_MAX_VOICES]
     var custom_foley: Array[WasmFoleyParams, WASM_MAX_CUSTOM_FOLEY]
     var reverb: WasmFdnReverb
@@ -1638,7 +1643,12 @@ struct WasmAudioEngine(Copyable, Movable):
         self.pattern_enabled = False
         self.pattern_period_cycles = 1.0
         self.pattern_step_count = 0
+        self.revision_count = 0
+        self.revision_delay = -1
+        self.revision_period = 1
+        self.pattern_origin = 0.0
         self.pattern_steps = Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS](fill=WasmPatternStep())
+        self.revision_steps = Array[WasmPatternStep, WASM_MAX_PATTERN_STEPS](fill=WasmPatternStep())
         self.voices = Array[WasmSynthVoice, WASM_MAX_VOICES](fill=WasmSynthVoice())
         self.custom_foley = Array[WasmFoleyParams, WASM_MAX_CUSTOM_FOLEY](fill=WasmFoleyParams())
         self.reverb = WasmFdnReverb()
@@ -1706,6 +1716,10 @@ struct WasmAudioEngine(Copyable, Movable):
         self.pattern_enabled = False
         self.pattern_period_cycles = 1.0
         self.pattern_step_count = 0
+        self.revision_count = 0
+        self.revision_delay = -1
+        self.revision_period = 1
+        self.pattern_origin = 0.0
         for i in range(WASM_MAX_PATTERN_STEPS):
             self.pattern_steps[i] = WasmPatternStep()
         for i in range(WASM_MAX_VOICES):
@@ -2025,7 +2039,7 @@ struct WasmAudioEngine(Copyable, Movable):
         var dt_cycles = Float64(WASM_QUANTUM_FRAMES) * Float64(self.cps) / Float64(self.sample_rate)
         var cyc_start = self.cycle_pos
         var cyc_end = cyc_start + dt_cycles
-        self._trigger_pattern_window(cyc_start, cyc_end)
+        var cycle_per_sample = Float64(self.cps) / Float64(self.sample_rate)
         self.cycle_pos = cyc_end
 
         var sr = self.sample_rate
@@ -2051,6 +2065,18 @@ struct WasmAudioEngine(Copyable, Movable):
         var portal_scale = Float32(0.25) + Float32(0.75) * self.portal_openness
 
         for f in range(WASM_QUANTUM_FRAMES):
+            var begin = cyc_start + Float64(f) * cycle_per_sample
+            if self.revision_delay == 0:
+                self.pattern_step_count = self.revision_count
+                self.pattern_period_cycles = self.revision_period
+                self.pattern_enabled = self.revision_count > 0
+                for i in range(self.revision_count):
+                    self.pattern_steps[i] = self.revision_steps[i]
+                self.pattern_origin = begin
+                self.revision_delay = -1
+            elif self.revision_delay > 0:
+                self.revision_delay -= 1
+            self._trigger_pattern_window(begin - self.pattern_origin, (cyc_start + Float64(f + 1) * cycle_per_sample) - self.pattern_origin)
             var mix_l = Float32(0.0)
             var mix_r = Float32(0.0)
             var rev_l = Float32(0.0)
@@ -2410,7 +2436,7 @@ def flint_audio_get_telemetry(
     `[39]` ITU-R BS.1770-4 K-weighted integrated LUFS, `[40]` 3s short-term LUFS (`#063`)."""
     if engine_ptr == 0 or out_telem_ptr == 0 or max_floats <= 0:
         return Int32(-1)
-    ref eng = Pointer[WasmAudioEngine, ImmutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    ref eng = Pointer[WasmAudioEngine, AnyOrigin[mut=False]](unsafe_from_address=engine_ptr)[unsafe_offset=0]
     var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_telem_ptr)
     var count = min(WASM_TELEM_EXT_FLOATS, Int(max_floats))
     for i in range(count):
@@ -2423,7 +2449,7 @@ def flint_audio_get_rt60(engine_ptr: Int) abi("C") -> Float32:
     """Returns the current Sabine `active_rt60_sec` estimate from `WasmAudioEngine`."""
     if engine_ptr == 0:
         return Float32(0.18)
-    ref eng = Pointer[WasmAudioEngine, ImmutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
+    ref eng = Pointer[WasmAudioEngine, AnyOrigin[mut=False]](unsafe_from_address=engine_ptr)[unsafe_offset=0]
     return eng.active_rt60_sec
 
 
@@ -2687,3 +2713,33 @@ def flint_audio_set_bus(
         return Int32(-1)
     ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=engine_ptr)[unsafe_offset=0]
     return Int32(0) if eng.set_bus(Int(bus_id), gain, muted != 0) else Int32(-2)
+
+@export("flint_audio_schedule_pattern")
+def flint_audio_schedule_pattern(
+    ptr: Int, data: Int, count: Int, period: Float32, delay_frames: Float64
+) abi("C") -> Int32:
+    """Replace one pending revision. A negative delay quantizes to the next cycle."""
+    if ptr == 0 or data == 0 or count < 0 or count > WASM_MAX_PATTERN_STEPS or not isfinite(period) or period < 0.25 or not isfinite(delay_frames):
+        return -1
+    ref eng = Pointer[WasmAudioEngine, MutAnyOrigin](unsafe_from_address=ptr)[unsafe_offset=0]
+    var steps = Pointer[Float32, AnyOrigin[mut=False]](unsafe_from_address=data)
+    for i in range(count):
+        for field in range(6):
+            if not isfinite(steps[unsafe_offset=i * 6 + field]):
+                return -1
+        if steps[unsafe_offset=i * 6] < 0 or steps[unsafe_offset=i * 6] >= period:
+            return -1
+    for i in range(count):
+        var k = i * 6
+        eng.revision_steps[i] = WasmPatternStep(
+            True, steps[unsafe_offset=k], Int(steps[unsafe_offset=k + 1]),
+            steps[unsafe_offset=k + 2], steps[unsafe_offset=k + 3],
+            steps[unsafe_offset=k + 4], steps[unsafe_offset=k + 5],
+        )
+    eng.revision_count = count
+    eng.revision_period = period
+    if delay_frames < 0:
+        eng.revision_delay = Int64((floor(eng.cycle_pos) + 1 - eng.cycle_pos) * Float64(eng.sample_rate) / Float64(eng.cps) + 0.5)
+    else:
+        eng.revision_delay = Int64(delay_frames)
+    return 0

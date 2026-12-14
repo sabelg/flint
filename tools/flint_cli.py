@@ -3055,6 +3055,12 @@ def publish_project(
     ghost: str = "",
     audio_wasm: Optional[Path] = None,
     world_wasm: Optional[Path] = None,
+    pcg_wasm: Optional[Path] = None,
+    simd_world_wasm: Optional[Path] = None,
+    simd_pcg_wasm: Optional[Path] = None,
+    wasm_assets: bool = False,
+    direct_wasm32: bool = False,
+    pinned_wasm32: bool = False,
     custom_wgsl: Optional[Path] = None,
     room: str = "",
     relay: str = "",
@@ -3071,6 +3077,11 @@ def publish_project(
     """Generates validated multi-target publish artifacts & manifests."""
     if target not in PUBLISH_TARGETS:
         raise ValueError(f"Unknown publish target '{target}'. Expected one of: {', '.join(PUBLISH_TARGETS)}")
+    if direct_wasm32 and pinned_wasm32:
+        raise ValueError("Choose one callback compiler")
+    backend_flag = "--direct-wasm32" if direct_wasm32 else "--pinned-wasm32" if pinned_wasm32 else ""
+    if backend_flag and (target not in ("web", "pwa") or scene_bin is not None):
+        raise ValueError(f"{backend_flag} requires a web sketch source with a callback")
     proj = project_dir.resolve()
     toml = _parse_simple_toml(proj / "flint.toml")
     proj_sec = toml.get("project", {})
@@ -3137,6 +3148,18 @@ def publish_project(
         else:
             resolved_entry = proj / "main.mojo"
 
+        if wasm_assets and not hosted:
+            raise ValueError("--wasm-assets requires a hosted export")
+        if (simd_world_wasm or simd_pcg_wasm) and not wasm_assets:
+            raise ValueError("SIMD alternatives require --wasm-assets")
+        module_args = ["--wasm-assets"] if wasm_assets else []
+        for flag, path in (("--audio-wasm",audio_wasm),("--world-wasm",world_wasm),("--pcg-wasm",pcg_wasm),
+                           ("--simd-pcg-wasm",simd_pcg_wasm),("--simd-world-wasm",simd_world_wasm)):
+            if path is not None:
+                if not path.is_file():
+                    raise ValueError(f"{flag} requires an existing Wasm file: {path}")
+                module_args.extend([flag, str(path.resolve())])
+
         entry_html = dest / "index.html"
         effective_scene = scene_bin if (scene_bin is not None and scene_bin.is_file()) else None
         temp_scene_path: Optional[Path] = None
@@ -3160,6 +3183,9 @@ def publish_project(
                     "--out",
                     str(entry_html),
                 ]
+                if backend_flag:
+                    sketch_cmd.append(backend_flag)
+                sketch_cmd.extend(module_args)
                 beh = resolved_entry.parent / "behavior.mojo"
                 if beh.is_file():
                     sketch_cmd.extend(["--web-runtime", str(beh)])
@@ -3174,11 +3200,16 @@ def publish_project(
                             if detail
                             else f"flint sketch web build failed (exit {res.returncode}): {' '.join(sketch_cmd)}"
                         )
+                    for line in (res.stderr or "").splitlines():
+                        if line.startswith("[Flint Web Runtime]"):
+                            print(line, file=sys.stderr)
                     if not entry_html.is_file():
                         raise RuntimeError(
                             f"flint sketch web build succeeded (exit 0) but did not produce {entry_html}"
                         )
                     artifacts.append(str(entry_html))
+            elif backend_flag:
+                raise ValueError(f"{backend_flag} requires a Stage3D sketch source with a callback")
             elif not entry_html.is_file() and not dry_run:
                 # Non-Stage3D projects without a pre-baked scene.bin get a minimal WebGPU/WebGL2 Scene v7 preview bundle.
                 minimal_v7 = bytearray()
@@ -3208,10 +3239,9 @@ def publish_project(
                 ]
                 if og_url:
                     web_cmd.extend(["--og-url", og_url])
-                if audio_wasm is not None and audio_wasm.is_file():
-                    web_cmd.extend(["--audio-wasm", str(audio_wasm)])
-                if world_wasm is not None and world_wasm.is_file():
-                    web_cmd.extend(["--world-wasm", str(world_wasm)])
+                web_cmd.extend(module_args)
+                if pcg_wasm:
+                    web_cmd.append("--worker")
                 if custom_wgsl is not None and custom_wgsl.is_file():
                     web_cmd.extend(["--custom-wgsl", str(custom_wgsl)])
                 if room.strip():
@@ -3788,6 +3818,8 @@ def publish_project(
             ghost=ghost,
             audio_wasm=audio_wasm,
             world_wasm=world_wasm,
+            pcg_wasm=pcg_wasm, wasm_assets=wasm_assets,
+            simd_world_wasm=simd_world_wasm, simd_pcg_wasm=simd_pcg_wasm,
             custom_wgsl=custom_wgsl,
             room=room,
             relay=relay,
@@ -4656,6 +4688,13 @@ def _cmd_publish(argv: Sequence[str]) -> int:
     p.add_argument("--og-url", default="", help="For web: canonical OpenGraph URL.")
     p.add_argument("--ghost", default="", help="For web: optional .flrp file or #ghost= token for embed snippet.")
     p.add_argument("--audio-wasm", type=Path, default=None, help="For web: optional compiled wasm32 AudioWorklet .wasm module.")
+    backend = p.add_mutually_exclusive_group()
+    backend.add_argument("--pinned-wasm32", action="store_true", help="Force the pinned Mojo/LLVM callback compiler.")
+    backend.add_argument("--direct-wasm32", action="store_true", help="Compile the sketch callback with the direct wasm32 SDK.")
+    p.add_argument("--wasm-assets", action="store_true", help="For hosted web exports: serve immutable Wasm files.")
+    p.add_argument("--pcg-wasm", type=Path, help="For web: terrain worker module.")
+    p.add_argument("--simd-world-wasm", type=Path, help="For hosted Wasm: alternative SIMD world module.")
+    p.add_argument("--simd-pcg-wasm", type=Path, help="For hosted Wasm: alternative SIMD terrain module.")
     p.add_argument("--world-wasm", type=Path, default=None, help="For web: optional compiled wasm32 6-DOF WorldRuntime .wasm module.")
     p.add_argument("--custom-wgsl", type=Path, default=None, help="For web: optional WGSL custom surface shader snippet.")
     p.add_argument("--room", default="", help="For web: optional 6-char crossplay room code.")
@@ -4689,6 +4728,8 @@ def _cmd_publish(argv: Sequence[str]) -> int:
             ghost=args.ghost,
             audio_wasm=args.audio_wasm,
             world_wasm=args.world_wasm,
+            pcg_wasm=args.pcg_wasm, wasm_assets=args.wasm_assets, direct_wasm32=args.direct_wasm32, pinned_wasm32=args.pinned_wasm32,
+            simd_world_wasm=args.simd_world_wasm, simd_pcg_wasm=args.simd_pcg_wasm,
             custom_wgsl=args.custom_wgsl,
             room=args.room,
             relay=args.relay,

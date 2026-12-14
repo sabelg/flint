@@ -693,7 +693,7 @@ def test_v7_wasm_shared_arena_broadphase_and_webgpu_parity() raises:
     assert_true("dispatchSplatSort" in compute_js)
 
     var worklet_js = String(unsafe_from_utf8=read_bytes("tools/sketch_audio_worklet.js"))
-    assert_true("FLINT_AUDIO_TELEMETRY_FLOATS = 32" in worklet_js)
+    assert_true("FLINT_AUDIO_TELEMETRY_FLOATS = 41" in worklet_js)
     assert_true("bandEnergies" in worklet_js)
     assert_true("busPeaks" in worklet_js)
     assert_true("spectralCentroidHz" in worklet_js)

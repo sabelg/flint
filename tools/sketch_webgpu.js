@@ -1476,7 +1476,7 @@ fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
 /**
  * Probes WebGPU Tier-1 availability while respecting `?flintBackend=webgpu|webgl2`.
  */
-async function probeWebGPUBackend({ preferredBackend = "auto" } = {}) {
+async function probeWebGPUBackend({ preferredBackend = "auto", profile = false } = {}) {
   const pref = String(preferredBackend || "auto").toLowerCase();
   if (pref === "webgl2") {
     return { supported: false, reason: "forced-webgl2", adapter: null, device: null, features: [] };
@@ -1490,8 +1490,8 @@ async function probeWebGPUBackend({ preferredBackend = "auto" } = {}) {
     if (!adapter) {
       return { supported: false, reason: "no-adapter", adapter: null, device: null, features: [] };
     }
-    const wantFeatures = [];
-    for (const feat of ["texture-compression-bc", "texture-compression-etc2", "float32-filterable"]) {
+    const wantFeatures = profile && adapter.features?.has("timestamp-query") ? ["timestamp-query"] : [];
+    for (const feat of ["texture-compression-bc", "texture-compression-etc2", "float32-filterable", "indirect-first-instance"]) {
       if (adapter.features?.has(feat)) wantFeatures.push(feat);
     }
     const device = await adapter.requestDevice({ requiredFeatures: wantFeatures });
@@ -1552,7 +1552,7 @@ function unpackWasmTransformSlab(slabF32, count, outMatricesF32) {
  * visible `canvas`, or returns `null` so `sketch_web.html` falls back cleanly to WebGL2 Tier-0.
  */
 async function createFlintWebGPURenderer(canvas, options = {}) {
-  const probe = await probeWebGPUBackend({ preferredBackend: options.preferredBackend || "auto" });
+  const probe = await probeWebGPUBackend({ preferredBackend: options.preferredBackend || "auto", profile: options.profile });
   if (!probe.supported || !probe.device) {
     return null;
   }
@@ -1647,6 +1647,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     size: maxDraws * transformStride,
     usage: BUF_STORAGE | BUF_COPY_DST,
   });
+  const meshletPass = typeof createFlintMeshletPass === "function" ? createFlintMeshletPass(device,frameBuffer,transformBuffer) : null;
   const matAlign = Math.max(256, device.limits?.minUniformBufferOffsetAlignment || 256);
   const materialBuffer = device.createBuffer({
     size: maxDraws * matAlign,
@@ -1905,6 +1906,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   }
 
   let shadowPipeline = null;
+  let shadowBindGroup = null;
   let skyPipeline = null;
   let waterPipeline = null;
   let splatPipeline = null;
@@ -1929,8 +1931,15 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     if (frameBindGroupLayout && typeof device.createPipelineLayout === "function") {
       const frameOnlyLayout = device.createPipelineLayout({ bindGroupLayouts: [frameBindGroupLayout] });
       const shadowMod = await _createValidatedShaderModule({ code: FLINT_WEBGPU_SHADOW_WGSL }, "flint-shadow");
+      const shadowLayout = device.createBindGroupLayout({entries:[
+        {binding:0,visibility:STAGE_VERT,buffer:{type:"uniform"}},
+        {binding:2,visibility:STAGE_VERT,buffer:{type:"read-only-storage"}},
+      ]});
+      shadowBindGroup = device.createBindGroup({layout:shadowLayout,entries:[
+        {binding:0,resource:{buffer:frameBuffer}}, {binding:2,resource:{buffer:transformBuffer}},
+      ]});
       shadowPipeline = await device.createRenderPipelineAsync({
-        layout: frameOnlyLayout,
+        layout: device.createPipelineLayout({bindGroupLayouts:[shadowLayout]}),
         vertex: {
           module: shadowMod,
           entryPoint: "vs_shadow",
@@ -2474,7 +2483,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       indexBuffer,
       vertexCount: vcount,
       indexCount,
-      revision: mesh.topologyRevision || 0,
+      revision: mesh.topologyRevision || 0, source:mesh.source, meshlets:mesh.source.meshlets,
     };
     gpuMeshes.set(meshId, gpuMesh);
     return gpuMesh;
@@ -2821,6 +2830,14 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   }
 
   let lastFrameTime = null;
+  let meshletsEnabled = options.meshlets !== false;
+  const profileQueries = options.profile && features.includes("timestamp-query")
+    ? device.createQuerySet({type:"timestamp",count:2}) : null;
+  const profileBuffer = profileQueries && device.createBuffer({size:16,
+    usage:GPUBufferUsage.QUERY_RESOLVE|GPUBufferUsage.COPY_SRC});
+  const profileRead = profileQueries && device.createBuffer({size:16,
+    usage:GPUBufferUsage.COPY_DST|GPUBufferUsage.MAP_READ});
+  let profilePending = false;
 
   /**
    * Executes the real WebGPU Tier-1 frame graph onto the live visible canvas swapchain:
@@ -2853,6 +2870,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     if (disposed || stats.deviceLost || !ctx || typeof device.createCommandEncoder !== "function") {
       return null;
     }
+    const cpuStart = options.profile && performance.now();
     const frameDt = lastFrameTime === null ? (1.0 / 60.0) : Math.max(0.0, Math.min(0.1, time - lastFrameTime));
     lastFrameTime = time;
     const fw = Math.max(1, w | 0);
@@ -2969,7 +2987,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       const meshSrc = geometry[draw.id];
       if (!meshSrc) continue;
       let gpuMesh = gpuMeshes.get(draw.id);
-      if (!gpuMesh || gpuMesh.revision !== (meshSrc.topologyRevision || 0)) {
+      if (!gpuMesh || gpuMesh.source !== meshSrc.source || gpuMesh.revision !== (meshSrc.topologyRevision || 0)) {
         gpuMesh = uploadMesh(draw.id, meshSrc);
       }
       if (!gpuMesh) continue;
@@ -3086,6 +3104,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     device.queue.writeBuffer(postParamsBuffer, 0, postScratch, 0, 8);
 
     const encoder = device.createCommandEncoder();
+    const profileFrame = profileQueries && !profilePending;
+    if (profileFrame) encoder.beginComputePass({timestampWrites:{
+      querySet:profileQueries,beginningOfPassWriteIndex:0}}).end();
+    const clusters = meshletsEnabled && meshletPass?.prepare(encoder,opaqueDraws);
+    stats.indirectMeshlets = clusters?.count || 0;
 
     // Pass -1: Wired WebGPU Compute Engine workloads (`sketch_webgpu_compute.js`: foliage / 64K particles / skinning)
     let dispatchedFoliage = null;
@@ -3143,7 +3166,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       }
     }
 
-    function encodeSurfaceDrawList(pass, list, fbg, useTransparent = false) {
+    function encodeSurfaceDrawList(pass, list, fbg, useTransparent = false, indirect = false) {
       const pipeTable = useTransparent ? transparentPipelines : pipelines;
       const defaultPipe = pipeTable.get(-1) || pipelines.get(-1);
       let activePipe = null;
@@ -3160,6 +3183,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         const mOffA = item.slot * floatsPerMat;
         while (!useTransparent && i + batchCount < list.length) {
           const nxt = list[i + batchCount];
+          if (indirect && (item.clusterStart !== undefined || nxt.clusterStart !== undefined)) break;
           const nCustom = nxt.draw.customShaderId ?? -1;
           const nPipe = (nCustom >= 0 && pipeTable.has(nCustom))
             ? pipeTable.get(nCustom)
@@ -3205,7 +3229,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         pass.setVertexBuffer(0, item.gpuMesh.vertexBuffer);
         if (item.gpuMesh.indexBuffer && item.gpuMesh.indexCount > 0) {
           pass.setIndexBuffer(item.gpuMesh.indexBuffer, "uint32");
-          pass.drawIndexed(item.gpuMesh.indexCount, batchCount, 0, 0, item.slot);
+          if (indirect && item.clusterStart !== undefined) {
+            const n = item.gpuMesh.meshlets.length / 8;
+            for (let k=0;k<n;k++) pass.drawIndexedIndirect(clusters.commands,(item.clusterStart+k)*20);
+            calls += n-1;
+          } else pass.drawIndexed(item.gpuMesh.indexCount, batchCount, 0, 0, item.slot);
           tris += Math.floor(item.gpuMesh.indexCount / 3) * batchCount;
         } else {
           pass.draw(item.gpuMesh.vertexCount, batchCount, 0, item.slot);
@@ -3281,7 +3309,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         },
       });
       sPass.setPipeline(shadowPipeline);
-      sPass.setBindGroup(0, frameBindGroup);
+      sPass.setBindGroup(0, shadowBindGroup);
       for (let i = 0; i < opaqueDraws.length; ) {
         const first = opaqueDraws[i];
         let count = 1;
@@ -3370,7 +3398,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         mainPass.setBindGroup(0, frameBindGroup);
         mainPass.draw(3, 1, 0, 0);
       }
-      const mainRes = encodeSurfaceDrawList(mainPass, opaqueDraws, frameBindGroup, false);
+      const mainRes = encodeSurfaceDrawList(mainPass, opaqueDraws, frameBindGroup, false, Boolean(clusters));
       drawCalls += mainRes.calls;
       triangles += mainRes.tris;
       if (transparentDraws.length > 0) {
@@ -3684,7 +3712,21 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       );
     }
 
+    if (profileFrame) {
+      encoder.beginComputePass({timestampWrites:{querySet:profileQueries,endOfPassWriteIndex:1}}).end();
+      encoder.resolveQuerySet(profileQueries,0,2,profileBuffer,0);
+      encoder.copyBufferToBuffer(profileBuffer,0,profileRead,0,16);
+    }
     device.queue.submit?.([encoder.finish()]);
+    if (options.profile) stats.cpuSubmitMs = performance.now()-cpuStart;
+    if (profileFrame) {
+      profilePending = true;
+      profileRead.mapAsync(GPUMapMode.READ).then(()=>{
+        const times = new BigUint64Array(profileRead.getMappedRange());
+        stats.gpuFrameMs = Number(times[1]-times[0])/1e6;
+        profileRead.unmap();
+      }).catch(()=>{}).finally(()=>{profilePending=false;});
+    }
     stats.drawCalls = drawCalls;
     stats.triangles = triangles;
     stats.framesRendered += 1;
@@ -3801,12 +3843,16 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       width = Math.max(1, w | 0);
       height = Math.max(1, h | 0);
     },
+    getMeshletVisibility() { return meshletsEnabled && meshletPass ? meshletPass.visibility() : Promise.resolve({visible:0,total:0}); },
+    setMeshletsEnabled(value) { meshletsEnabled = Boolean(value); },
     getStats() {
       return { ...stats, width, height, post: { ...postState } };
     },
     dispose() {
       if (disposed) return;
       disposed = true;
+      meshletPass?.destroy();
+      profileQueries?.destroy(); profileBuffer?.destroy(); profileRead?.destroy();
       frameBuffer.destroy();
       frameReflBuffer.destroy();
       waterUniformBuffer.destroy();

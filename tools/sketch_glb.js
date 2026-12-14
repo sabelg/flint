@@ -1,6 +1,6 @@
 // Import a self-contained glTF 2.0 binary without fetching sidecar resources.
 // Geometry, scene graphs and animation samples stay local to this viewer.
-function parseFlintGLB(buffer) {
+function parseFlintGLB(buffer, decodeAccessor=null) {
   const view=new DataView(buffer);
   if(buffer.byteLength<28 || view.getUint32(0,true)!==0x46546c67 ||
       view.getUint32(4,true)!==2 || view.getUint32(8,true)!==buffer.byteLength)
@@ -71,7 +71,9 @@ function parseFlintGLB(buffer) {
         put(k,j,normalize?Math.max(-1,raw/f[2]):raw);
       }
     }
-    if(a.bufferView!==undefined)read(a.bufferView,a.byteOffset??0,a.count,
+    if(decodeAccessor && a.bufferView!==undefined) {
+      decodeAccessor(bytesAt(a.bufferView), a.byteOffset??0, doc.bufferViews[a.bufferView]?.byteStride??n*fmt[0], a, n, out);
+    } else if(a.bufferView!==undefined)read(a.bufferView,a.byteOffset??0,a.count,
       doc.bufferViews[a.bufferView]?.byteStride??n*fmt[0],fmt,n,(k,j,x)=>out[k*n+j]=x,a.normalized);
     if(a.sparse){
       const s=a.sparse,ix=s.indices,ifmt=formats[ix.componentType];
@@ -95,8 +97,7 @@ function flintModelMatrix(t=[0,0,0],q=[0,0,0,1],s=[1,1,1]){
     2*(x*y-z*w)*s[1],(1-2*(x*x+z*z))*s[1],2*(y*z+x*w)*s[1],0,
     2*(x*z+y*w)*s[2],2*(y*z-x*w)*s[2],(1-2*(x*x+y*y))*s[2],0,...t,1];
 }
-function flintModelProduct(a,b){
-  const out=new Float32Array(16);
+function flintModelProduct(a,b,out=new Float32Array(16)){
   for(let c=0;c<4;c++)for(let r=0;r<4;r++)out[c*4+r]=a[r]*b[c*4]+a[4+r]*b[c*4+1]+a[8+r]*b[c*4+2]+a[12+r]*b[c*4+3];
   return out;
 }

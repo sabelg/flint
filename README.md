@@ -114,6 +114,8 @@ For an artwork that responds to input offline, export Tidal Loom. Its Mojo callb
 bash tools/flint.sh sketch examples/sketches/tidal_loom/main.mojo --web-runtime examples/sketches/tidal_loom/behavior.mojo --out build/web/tidal-loom.html --release
 ```
 
+For live terrain builds, streamed building picks, WebGPU culling and sample-timed Cycles edits, see the [Mojo WebAssembly browser guide](docs/WASM_BROWSER.md).
+
 Ember Bloom animates 33 enamel petals in the browser. Hold the pointer to open the flower. Shift-drag to paint gold onto a petal and watch the mark follow its folds and shadow. [Ember Bloom source and export command](examples/sketches/ember_bloom/README.md) · [Browser art recipes](docs/FLINT_ART_RECIPES.md#paint-where-the-pointer-hits)
 
 To paint directly on a native Vulkan sketch from your browser, run the command below and open the local URL it prints. Drag across the pot to paint. Edits to the Mojo source hot-reload into the same session.

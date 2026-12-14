@@ -409,10 +409,11 @@ async function loadFlintRuntime(moduleSource, canvas, {scene, clips, geometry, l
   for (const [name, operation] of Object.entries(math)) {
     env[name] = env[name + "f"] = operation;
   }
-  const bytes = Uint8Array.from(atob(moduleSource.textContent), (c) =>
+  const bytes = moduleSource.flintModule || Uint8Array.from(atob(moduleSource.textContent), (c) =>
     c.charCodeAt(0),
   );
-  const { instance } = await WebAssembly.instantiate(bytes, { env });
+  const loaded = await WebAssembly.instantiate(bytes, { env });
+  const instance = loaded.instance || loaded;
   for (const bridge of [camera, geometry, paint, pick]) bridge.setMemory(instance.exports.memory);
   if (typeof instance.exports.flint_frame !== "function") {
     throw Error("The sketch module must export flint_frame(dt, time).");
@@ -643,9 +644,9 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
   const rawB64 = typeof worldWasmSource === "string"
     ? worldWasmSource.trim()
     : (worldWasmSource?.textContent || "").trim();
-  if (!rawB64) return null;
+  if (!rawB64 && !worldWasmSource?.flintModule) return null;
 
-  const bytes = Uint8Array.from(atob(rawB64), (c) => c.charCodeAt(0));
+  const bytes = worldWasmSource?.flintModule || Uint8Array.from(atob(rawB64), (c) => c.charCodeAt(0));
   const utf8 = new TextDecoder();
   let instance = null;
 
@@ -721,7 +722,7 @@ async function loadFlintWorldRuntime(worldWasmSource, canvas, { geometry, roomCl
   env.flint_speech_cancel = () => _flintWebSpeechCancel();
 
   const instantiated = await WebAssembly.instantiate(bytes, { env });
-  instance = instantiated.instance;
+  instance = instantiated.instance || instantiated;
   const ex = instance.exports;
   if (typeof ex.flint_world_size !== "function" || typeof ex.flint_world_init !== "function" || typeof ex.flint_world_step !== "function") {
     throw Error("World runtime WASM missing required flint_world_* exports.");
@@ -859,15 +860,15 @@ function _decodeFlintWasmBase64(source) {
  */
 async function loadFlintWorldWorkerRuntime(worldWasmSource, pcgWasmSource, canvas, { geometry, webgpu, gravityY = -9.81, seed = 1337, maxEntities = 256 } = {}) {
   if (typeof createFlintUnifiedWasmWorker !== "function") return null;
-  const worldBytes = _decodeFlintWasmBase64(worldWasmSource);
-  const pcgBytes = _decodeFlintWasmBase64(pcgWasmSource);
+  const worldBytes = worldWasmSource?.flintModule || _decodeFlintWasmBase64(worldWasmSource);
+  const pcgBytes = pcgWasmSource?.flintModule || _decodeFlintWasmBase64(pcgWasmSource);
   if (!worldBytes && !pcgBytes) return null;
 
   const workerHost = createFlintUnifiedWasmWorker({ worker: true, maxEntities });
   if (!workerHost || !workerHost.workerEnabled) return null;
   const ready = await workerHost.start({
-    worldBytes: worldBytes ? worldBytes.buffer : null,
-    pcgBytes: pcgBytes ? pcgBytes.buffer : null,
+    worldBytes: worldBytes?.buffer || worldBytes,
+    pcgBytes: pcgBytes?.buffer || pcgBytes,
     gravityY,
     seed,
   });

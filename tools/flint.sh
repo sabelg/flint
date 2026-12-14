@@ -3936,6 +3936,8 @@ cmd_sketch() {
     local fast_flag=0
     local shots_mode=0
     local frame_count="" fps="" web_preview=0 web_live=0 web_port="" web_runtime="" web_ui="" web_auto=0 web_hosted=0
+    local -a web_module_args=()
+    local wasm_backend_flag=""
     local web_audio_wasm="" web_world_wasm="" web_custom_wgsl="" web_custom_shader="" web_room="" web_relay=""
     local headless_smoke=0
     local headless_arg=0
@@ -3972,11 +3974,16 @@ cmd_sketch() {
                 echo "  --fps N              Integer frame rate for --frames (default 24)"
                 echo "  --web-live           Interact with the running native sketch in a local browser"
                 echo "  --port N             Loopback port for --web-live (default: automatically assigned)"
+                echo "  --direct-wasm32      Require the direct wasm32 SDK (normally preferred when installed)"
+                echo "  --pinned-wasm32      Force the pinned Mojo/LLVM callback compiler"
                 echo "  --web-runtime FILE   Run a Mojo frame callback in an offline interactive HTML file"
                 echo "  --web                Export a sketch and its companion behavior and controls"
                 echo "  --web-hosted         Stream full textures and dense terrain after the first view"
                 echo "  --web-ui FILE        Include browser controls (default: adjacent <sketch>.web.html)"
                 echo "  --audio-wasm FILE    Embed compiled wasm32 AudioWorklet .wasm module in web export"
+                echo "  --wasm-assets        Publish content-addressed Wasm modules alongside the HTML"
+                echo "  --pcg-wasm FILE      Include the PCG module and enable terrain workers"
+                echo "  --simd-pcg-wasm FILE, --simd-world-wasm FILE   Hosted SIMD alternatives"
                 echo "  --world-wasm FILE    Embed compiled wasm32 6-DOF WorldRuntime .wasm module in web export"
                 echo "  --custom-wgsl FILE   Embed WGSL custom surface shader snippet in web export"
                 echo "  --custom-shader FILE Embed GLSL ES 3.00 custom surface shader snippet in web export"
@@ -4011,6 +4018,11 @@ cmd_sketch() {
                     return 1
                 fi
                 ;;
+            --direct-wasm32|--pinned-wasm32)
+                if [[ -n "$wasm_backend_flag" && "$wasm_backend_flag" != "$1" ]]; then
+                    echo "[Flint Sketch] Choose one callback compiler." >&2; return 1
+                fi
+                wasm_backend_flag="$1"; shift ;;
             --web-hosted) web_hosted=1; web_auto=1; shift ;;
             --web) web_auto=1; shift ;;
             --web-ui|--web-ui=*)
@@ -4039,6 +4051,16 @@ cmd_sketch() {
                     echo "[Flint Sketch] ERROR: --audio-wasm file not found: $web_audio_wasm" >&2
                     return 1
                 fi
+                ;;
+            --wasm-assets) web_module_args+=(--wasm-assets); shift ;;
+            --pcg-wasm|--pcg-wasm=*|--simd-pcg-wasm|--simd-pcg-wasm=*|--simd-world-wasm|--simd-world-wasm=*)
+                local module_flag="${1%%=*}" module_path=""
+                if [[ "$1" == *=* ]]; then module_path="${1#*=}"; shift
+                else module_path="${2:-}"; shift; [[ $# -eq 0 ]] || shift; fi
+                [[ "$module_path" == /* ]] || module_path="$CALLER_PWD/$module_path"
+                [[ -f "$module_path" ]] || { echo "[Flint Sketch] $module_flag requires a Wasm file" >&2; return 1; }
+                web_module_args+=("$module_flag" "$module_path")
+                if [[ "$module_flag" == --pcg-wasm ]]; then web_module_args+=(--worker); fi
                 ;;
             --world-wasm|--world-wasm=*)
                 if [[ "$1" == --world-wasm ]]; then
@@ -4205,6 +4227,22 @@ cmd_sketch() {
             fi
         fi
     fi
+    local -a callback_compiler=()
+    if [[ -n "$wasm_backend_flag" && -z "$web_runtime" ]]; then
+        echo "[Flint Sketch] $wasm_backend_flag requires a web sketch with a callback." >&2
+        return 1
+    fi
+    if [[ "$wasm_backend_flag" == --pinned-wasm32 ]]; then
+        callback_compiler=(--pinned-wasm32)
+    elif [[ "$wasm_backend_flag" == --direct-wasm32 || ( -n "$web_runtime" && "${FLINT_MOJO_WASM_TARGET:-}" == direct ) ]]; then
+        local wasm_mojo
+        wasm_mojo="$(PYTHONPATH="$ROOT/tools" python3 -c 'from sketch_wasm import direct_sdk_compiler; print(direct_sdk_compiler() or "")')"
+        if [[ -z "$wasm_mojo" ]]; then
+            echo "[Flint Sketch] Direct SDK unavailable. Install it or set FLINT_WASM32_MOJO." >&2
+            return 1
+        fi
+        callback_compiler=(--direct-wasm32 "$wasm_mojo")
+    fi
     if [[ -n "$web_runtime" ]]; then
         if (( web_preview || web_live || shots_mode || headless_smoke )) || [[ -n "$frame_count$fps" ]]; then
             echo "[Flint Sketch] ERROR: --web-runtime uses a single initial scene. Choose one export mode." >&2
@@ -4282,7 +4320,8 @@ cmd_sketch() {
     local wrap_src="${wrap_dir}/${stem}_guest.mojo"
     local wasm_args=()
     if [[ -n "$web_runtime" ]]; then
-        if ! python3 "$ROOT/tools/sketch_wasm.py" "$MOJO_BIN" "$web_runtime" "$wrap_dir/behavior.wasm"; then
+        if (( ${#callback_compiler[@]} < 2 )); then callback_compiler+=("$MOJO_BIN"); fi
+        if ! python3 "$ROOT/tools/sketch_wasm.py" "${callback_compiler[@]}" "$web_runtime" "$wrap_dir/behavior.wasm"; then
             rm -rf "$wrap_dir"
             return 1
         fi
@@ -4297,6 +4336,7 @@ cmd_sketch() {
     if [[ -n "$web_world_wasm" ]]; then
         wasm_args+=(--world-wasm "$web_world_wasm")
     fi
+    wasm_args+=("${web_module_args[@]}")
     if [[ -n "$web_custom_wgsl" ]]; then
         wasm_args+=(--custom-wgsl "$web_custom_wgsl")
     fi

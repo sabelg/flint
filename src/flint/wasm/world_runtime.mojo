@@ -22,7 +22,8 @@ from std.ffi import external_call
 from std.math import abs, cos, isfinite, max, min, sin, sqrt
 from std.sys import size_of
 from std.memory import bitcast
-from flint.wasm.pcg_runtime import WasmPcgWorld
+from flint.wasm_abi.pcg_storage import compiled_pcg_layout_ptr
+from flint.wasm_abi.pcg_storage import WasmPcgStorage
 
 comptime WASM_MAX_ENTITIES: Int = 256
 comptime WASM_MAX_VEHICLES: Int = 16
@@ -844,20 +845,20 @@ struct WasmWorldRuntime(Movable):
     def sample_terrain_height(self, wx: Float32, wz: Float32) -> Float32:
         """Queries attached `WasmPcgWorld.sample_height(wx, wz)` or falls back to flat `self.ground_y`."""
         if self.pcg_ptr != 0:
-            return Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].sample_height(wx, wz)
+            return Pointer[WasmPcgStorage, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].sample_height(wx, wz)
         return self.ground_y
 
     @always_inline
     def eval_sdf(self, wx: Float32, wy: Float32, wz: Float32) -> Float32:
         """Queries attached `WasmPcgWorld.eval_sdf(wx, wy, wz)` or flat ground plane SDF."""
         if self.pcg_ptr != 0:
-            return Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].eval_sdf(wx, wy, wz)
+            return Pointer[WasmPcgStorage, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].eval_sdf(wx, wy, wz)
         return wy - self.ground_y
 
     @always_inline
     def eval_sdf_normal(self, wx: Float32, wy: Float32, wz: Float32) -> Tuple[Float32, Float32, Float32]:
         if self.pcg_ptr != 0:
-            return Pointer[WasmPcgWorld, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].eval_sdf_normal(wx, wy, wz)
+            return Pointer[WasmPcgStorage, MutAnyOrigin](unsafe_from_address=self.pcg_ptr)[unsafe_offset=0].eval_sdf_normal(wx, wy, wz)
         return (Float32(0.0), Float32(1.0), Float32(0.0))
 
     def spawn_character(
@@ -1471,7 +1472,7 @@ def flint_world_sync_transforms_ptr(world_ptr: Int) abi("C") -> Int:
 def flint_world_sync_transform_count(world_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0:
         return Int32(0)
-    ref w = Pointer[WasmWorldRuntime, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.transform_slab_count
 
 
@@ -1479,7 +1480,7 @@ def flint_world_sync_transform_count(world_ptr: Int) abi("C") -> Int32:
 def flint_world_state_hash(world_ptr: Int) abi("C") -> UInt64:
     if world_ptr == 0:
         return UInt64(0)
-    ref w = Pointer[WasmWorldRuntime, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.state_hash()
 
 
@@ -1487,7 +1488,7 @@ def flint_world_state_hash(world_ptr: Int) abi("C") -> UInt64:
 def flint_world_alive_count(world_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0:
         return Int32(0)
-    ref w = Pointer[WasmWorldRuntime, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.alive_count
 
 
@@ -1495,7 +1496,7 @@ def flint_world_alive_count(world_ptr: Int) abi("C") -> Int32:
 def flint_world_get_body_pos(world_ptr: Int, handle: Int32, out_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0 or out_ptr == 0:
         return Int32(-1)
-    ref w = Pointer[WasmWorldRuntime, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     var slot = w.resolve_handle(handle)
     if slot < 0:
         return Int32(-2)
@@ -1510,7 +1511,7 @@ def flint_world_get_body_pos(world_ptr: Int, handle: Int32, out_ptr: Int) abi("C
 def flint_world_get_body_rot(world_ptr: Int, handle: Int32, out_ptr: Int) abi("C") -> Int32:
     if world_ptr == 0 or out_ptr == 0:
         return Int32(-1)
-    ref w = Pointer[WasmWorldRuntime, ImmutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
     var slot = w.resolve_handle(handle)
     if slot < 0:
         return Int32(-2)
@@ -1563,7 +1564,7 @@ def _wnt_put_u32(dst: Pointer[UInt8, MutAnyOrigin], off: Int, v: UInt32):
     dst[unsafe_offset=off + 3] = UInt8((v >> 24) & UInt32(0xFF))
 
 
-def _wnt_get_u32(src: Pointer[UInt8, ImmutAnyOrigin], off: Int) -> UInt32:
+def _wnt_get_u32(src: Pointer[UInt8, AnyOrigin[mut=False]], off: Int) -> UInt32:
     return (
         UInt32(src[unsafe_offset=off + 0])
         | (UInt32(src[unsafe_offset=off + 1]) << 8)
@@ -1576,7 +1577,7 @@ def _wnt_put_f32(dst: Pointer[UInt8, MutAnyOrigin], off: Int, v: Float32):
     _wnt_put_u32(dst, off, bitcast[DType.uint32](v))
 
 
-def _wnt_get_f32(src: Pointer[UInt8, ImmutAnyOrigin], off: Int) -> Float32:
+def _wnt_get_f32(src: Pointer[UInt8, AnyOrigin[mut=False]], off: Int) -> Float32:
     return bitcast[DType.float32](_wnt_get_u32(src, off))
 
 
@@ -1621,7 +1622,7 @@ def apply_world_net_pose_packet(
     """Applies a received crossplay pose packet into matching `draw_id` entities and refreshes the slab."""
     if in_ptr == 0 or length < 12:
         return Int32(0)
-    var src = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=in_ptr)
+    var src = Pointer[UInt8, AnyOrigin[mut=False]](unsafe_from_address=in_ptr)
     if _wnt_get_u32(src, 0) != WASM_NET_PACKET_MAGIC:
         return Int32(0)
     var count = Int(_wnt_get_u32(src, 8))
@@ -1739,3 +1740,8 @@ def flint_world_broadphase_checks(world_ptr: Int) abi("C") -> Int32:
         return Int32(0)
     ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
     return w.broadphase_checks
+
+
+@export("flint_world_layout_ptr")
+def flint_world_layout_ptr() abi("C") -> Int:
+    return compiled_pcg_layout_ptr()

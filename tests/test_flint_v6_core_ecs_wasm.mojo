@@ -304,7 +304,7 @@ from flint.ecs import (
 from flint.core.math import Quat, Vec3
 from flint.render.plugin import RenderPluginStateResource
 from flint.assets.json import JsonDocument
-from flint.platform.os import file_size, make_dirs, read_bytes, remove_file, write_file_durable
+from flint.platform.os import file_size, get_time, make_dirs, read_bytes, remove_file, write_file_durable
 from flint.scene.scene import ComponentRegistry, Scene, SerializableComponent
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
@@ -636,6 +636,23 @@ def _slow_futex_job(ctx_addr: Int, _chunk: Int):
     ](Int64(42))
 
 
+@fieldwise_init
+struct _ParkProbe(Copyable, Movable):
+    var pool_addr: Int
+    var started_addr: Int
+    var parks_before: Int
+
+
+def _wait_for_pool_park(ctx_addr: Int, _chunk: Int):
+    ref probe = Pointer[_ParkProbe, MutAnyOrigin](unsafe_from_address=ctx_addr)[]
+    ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=probe.pool_addr)[]
+    var started = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=probe.started_addr)
+    started[].store[ordering=Ordering.RELEASE](1)
+    var deadline = get_time() + 5.0
+    while pool.wait_parks() == probe.parks_before and get_time() < deadline:
+        _ = external_call["usleep", Int32](UInt32(100))
+
+
 def test_pillar2_slab_tls_and_futex_jobpool() raises:
     _ = memory_install()
     # 1. Pure-Mojo SlabPageAllocator across all 8 size classes + oversized direct mmap
@@ -720,7 +737,6 @@ def test_pillar2_slab_tls_and_futex_jobpool() raises:
     # 5. Futex-sleeping JobPool.wait(): slow worker job causes main thread to park on SYS_FUTEX
     var futex_flags = List[Int64](length=3, fill=0)
     var f_base = Int(futex_flags.unsafe_ptr())
-    var parks_before = pool.wait_parks()
     var slow1 = pool.create(_slow_futex_job, f_base, chunks=1)
     var slow2 = pool.create(_slow_futex_job, f_base + 8, chunks=1)
     pool.depend(slow2, slow1)
@@ -729,13 +745,17 @@ def test_pillar2_slab_tls_and_futex_jobpool() raises:
     pool.wait(slow2)
     assert_equal(futex_flags[0], 42)
     assert_equal(futex_flags[1], 42)
-    # Dedicated futex wait: give worker 1ms to claim j3 before main enters wait() so main MUST park via SYS_FUTEX!
-    var j3 = pool.create(_slow_futex_job, f_base + 16, chunks=1)
+    # Wait until a worker owns the job, then hold it until the caller parks.
+    var probe = _ParkProbe(Int(Pointer(to=pool)), f_base + 16, pool.wait_parks())
+    var started = Pointer[Atomic[Int64], MutAnyOrigin](unsafe_from_address=probe.started_addr)
+    var j3 = pool.create(_wait_for_pool_park, Int(Pointer(to=probe)), chunks=1)
     pool.submit(j3)
-    _ = external_call["usleep", Int32](UInt32(1000))
+    var deadline = get_time() + 5.0
+    while started[].load[ordering=Ordering.ACQUIRE]() == 0 and get_time() < deadline:
+        _ = external_call["usleep", Int32](UInt32(100))
     pool.wait(j3)
-    assert_equal(futex_flags[2], 42)
-    assert_true(pool.wait_parks() > parks_before)
+    assert_equal(futex_flags[2], 1)
+    assert_true(pool.wait_parks() > probe.parks_before)
     pool.stop()
     print("  [PASS] (2) Pure-Mojo SlabPageAllocator, TLS ScratchArena, slab depend() & futex wait()")
 
