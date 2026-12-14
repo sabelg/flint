@@ -14,7 +14,6 @@ from std.math import isfinite, max, min
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote
 from flint.devtools.tweaks import TweakPanel
-from flint.ecs.entity import Entity
 from flint.ecs.world import World
 from flint.net.coop_oplog import (
     CoopPeerPresence,
@@ -28,7 +27,6 @@ from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport, UdpSoc
 from flint.studio.studio_scene_io import StudioArtEnvState
 from flint.studio.studio_undo import (
     StudioCoopBridge,
-    apply_coop_edlt_v2_to_world,
     establish_coop_noise_pfs_pair,
 )
 
@@ -429,10 +427,6 @@ def pump_nethub_coop_authenticated[
                     rejected += 1
                     continue
                 bridge.remote_ops_applied += 1
-                var e_bits_opt = bridge.coop_to_entity.get(op.entity_id)
-                if e_bits_opt:
-                    var eh = Entity.from_bits(e_bits_opt.value())
-                    if world.is_alive(eh):
-                        _ = apply_coop_edlt_v2_to_world(world, eh, op)
+                _ = bridge.apply_verified_remote_op(world, op)
                 applied += 1
     return (sent_batches, applied, rejected)

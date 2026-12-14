@@ -234,7 +234,7 @@ from flint.studio.studio_scene_io import (
     _studio_pod_write_u8,
     scene_display_name,
 )
-from flint.core.profiler import DisplayEvent
+from flint.core.profiler import ZONE_COUNT, DisplayEvent, zone_name
 from flint.ml.flintgym import NeuralPolicyComponent
 from flint.ml.neural_motion_bridge import MotionBricksBridgeResource
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
@@ -1455,6 +1455,108 @@ def _emit_studio_modals(mut studio: FlintStudioState):
             studio.welcome_open = False
 
 
+def sync_studio_profiler_timeline(
+    mut studio: FlintStudioState,
+    dt: Float32,
+    gpu_ms: Float64,
+):
+    """Attaches `studio.app.profiler` (`ProfileTimeline`) to the live Vulkan AAA renderer via
+    `attach_profile_timeline` (`#024`) and streams real CPU/GPU spans, pass timings, and render-graph
+    aliasing telemetry into docked `ProfilerPanelState`."""
+    var live_passes = List[AaaGpuPassTiming]()
+    var live_alias = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
+    var has_live_rg = False
+    if studio._has_live_gpu_timings:
+        live_passes = studio._live_gpu_pass_timings.copy()
+        live_alias = studio._live_rg_aliasing
+    var ren_prof_opt = studio.app.resources.get_ptr_mut[ScalableRenderer]()
+    if ren_prof_opt and ren_prof_opt.value()[unsafe_offset=0].uses_vulkan():
+        ref gpu_r = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0]
+        if not studio.app.profiler.active:
+            _ = studio.app.profiler.start("", overlay=True, async_flush=False)
+        if (
+            len(gpu_r.gpu_profiler_zone_ids) == 0
+            or gpu_r.gpu_profiler.address != studio.app.profiler.handle.address
+        ):
+            gpu_r.attach_profile_timeline(studio.app.profiler)
+        if len(live_passes) == 0:
+            live_passes = gpu_r.get_gpu_pass_timings()
+        if live_alias.transient_resource_count == 0 and live_alias.unaliased_bytes == 0:
+            live_alias = gpu_r.get_render_graph_aliasing_metrics()
+        has_live_rg = True
+    var prof_opt = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
+    if not prof_opt:
+        return
+    ref prof = prof_opt.value()[unsafe_offset=0]
+    var cpu_ms_live = studio.last_frame_cpu_ms if studio.last_frame_cpu_ms > Float32(0.0) else Float32(dt * Float32(1000.0))
+    var gpu_sum = Float32(0.0)
+    for pi in range(len(live_passes)):
+        gpu_sum += Float32(live_passes[pi].gpu_ms)
+    var gpu_ms_live = gpu_sum if gpu_sum > Float32(0.0) else Float32(gpu_ms)
+    prof.push_frame(cpu_ms_live, gpu_ms_live, live_passes, live_alias)
+    if has_live_rg and ren_prof_opt:
+        ref rg = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0].render_graph
+        prof.sync_render_graph_snapshot(rg.resources, rg.passes, rg.barriers, live_alias)
+    ref tl = studio.app.profiler
+    var held_gpu_n = tl.held_gpu_span_count()
+    if cpu_ms_live > Float32(0.0) or len(tl.display) > 0 or held_gpu_n > 0 or len(live_passes) > 0:
+        # Stream real multi-lane `ProfileTimeline` worker/system/GPU spans into `ProfilerPanelState`!
+        var znames = List[String]()
+        var zevs = List[DisplayEvent]()
+        var max_lane = 0
+        if len(tl.display) > 0 or held_gpu_n > 0:
+            for zi in range(ZONE_COUNT):
+                znames.append(zone_name(zi))
+            for ci in range(len(tl.custom_zone_names)):
+                znames.append(tl.custom_zone_names[ci])
+            for ei in range(len(tl.display)):
+                ref ev = tl.display[ei]
+                if ev.lane > max_lane:
+                    max_lane = ev.lane
+                zevs.append(ev.copy())
+        if len(tl.display) == 0:
+            var stage_labels = List[String](capacity=7)
+            stage_labels.append("Stage.First")
+            stage_labels.append("Stage.PreUpdate")
+            stage_labels.append("Stage.FixedUpdate")
+            stage_labels.append("Stage.Update")
+            stage_labels.append("Stage.PostUpdate")
+            stage_labels.append("Stage.Last")
+            stage_labels.append("Studio.UiEmit")
+            var cursor_ms = Float32(0.0)
+            var stage_ids: Array[Int, 6] = [1, 2, 3, 4, 5, 6]
+            for si in range(6):
+                var dur = max(Float32(0.0), studio.app.last_stage_ms[stage_ids[si]])
+                if dur > Float32(0.0005):
+                    var zid = len(znames)
+                    znames.append(stage_labels[si])
+                    zevs.append(DisplayEvent(zid, 0, 0, cursor_ms, cursor_ms + dur))
+                    cursor_ms += dur
+            var rem_ms = max(Float32(0.0), cpu_ms_live - cursor_ms)
+            if rem_ms > Float32(0.0005) or len(zevs) == 0:
+                var ui_zid = len(znames)
+                znames.append("Studio.UiEmit")
+                zevs.append(DisplayEvent(ui_zid, 0, 0, cursor_ms, max(cursor_ms + Float32(0.01), cpu_ms_live)))
+        var gpu_lane = max(1, max_lane + 1)
+        if held_gpu_n > 0:
+            for gi in range(held_gpu_n):
+                var gev = tl.held_gpu_span(gi)
+                var g_zid = gev.zone
+                if g_zid < 0 or g_zid >= len(znames):
+                    g_zid = len(znames)
+                    znames.append("GPU.Span" + String(gi))
+                zevs.append(DisplayEvent(g_zid, gpu_lane, gev.depth, gev.start_ms, gev.end_ms))
+        elif len(live_passes) > 0:
+            var gpu_cur = Float32(0.0)
+            for pi in range(len(live_passes)):
+                var p_dur = max(Float32(0.001), Float32(live_passes[pi].gpu_ms))
+                var g_zid = len(znames)
+                znames.append("GPU." + live_passes[pi].pass_name)
+                zevs.append(DisplayEvent(g_zid, gpu_lane, 0, gpu_cur, gpu_cur + p_dur))
+                gpu_cur += p_dur
+        prof.set_cpu_flamegraph(zevs, znames)
+
+
 def emit_studio_ui_draw_list(
     mut ui: UiDrawList,
     mut studio: FlintStudioState,
@@ -1853,90 +1955,8 @@ def emit_studio_ui_draw_list(
             studio.ui_ctx.mouse_down_l and (not overlay_blocked),
         )
 
-    # Feed REAL live Vulkan GPU pass timings, RenderGraph aliasing & CPU timing into ProfilerPanelState
-    var live_passes = List[AaaGpuPassTiming]()
-    var live_alias = RgAliasingMetrics(0, 0, 0, Float32(0.0), 0, 0)
-    var has_live_rg = False
-    if studio._has_live_gpu_timings:
-        live_passes = studio._live_gpu_pass_timings.copy()
-        live_alias = studio._live_rg_aliasing
-    var ren_prof_opt = studio.app.resources.get_ptr[ScalableRenderer]()
-    if ren_prof_opt and ren_prof_opt.value()[unsafe_offset=0].uses_vulkan():
-        ref gpu_r = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0]
-        if len(live_passes) == 0:
-            live_passes = gpu_r.get_gpu_pass_timings()
-        if live_alias.transient_resource_count == 0 and live_alias.unaliased_bytes == 0:
-            live_alias = gpu_r.get_render_graph_aliasing_metrics()
-        has_live_rg = True
-    var prof_opt = studio.app.resources.get_ptr_mut[ProfilerPanelState]()
-    if prof_opt:
-        ref prof = prof_opt.value()[unsafe_offset=0]
-        var cpu_ms_live = studio.last_frame_cpu_ms if studio.last_frame_cpu_ms > Float32(0.0) else Float32(dt * Float32(1000.0))
-        var gpu_sum = Float32(0.0)
-        for pi in range(len(live_passes)):
-            gpu_sum += Float32(live_passes[pi].gpu_ms)
-        var gpu_ms_live = gpu_sum if gpu_sum > Float32(0.0) else Float32(gpu_ms)
-        prof.push_frame(cpu_ms_live, gpu_ms_live, live_passes, live_alias)
-        if has_live_rg and ren_prof_opt:
-            ref rg = ren_prof_opt.value()[unsafe_offset=0].gpu_slot[0].render_graph
-            prof.sync_render_graph_snapshot(rg.resources, rg.passes, rg.barriers, live_alias)
-        if cpu_ms_live > Float32(0.0) or len(studio.app.profiler.display) > 0 or len(studio.app.profiler.gpu_spans) > 0:
-            # Stream real multi-lane `ProfileTimeline` worker/system/GPU spans into `ProfilerPanelState`!
-            var znames = List[String]()
-            var zevs = List[DisplayEvent]()
-            var max_lane = 0
-            ref tl = studio.app.profiler
-            if len(tl.display) > 0:
-                for zi in range(len(tl.zone_text)):
-                    znames.append(tl.zone_text[zi])
-                for ci in range(len(tl.custom_zone_names)):
-                    znames.append(tl.custom_zone_names[ci])
-                for ei in range(len(tl.display)):
-                    ref ev = tl.display[ei]
-                    if ev.lane > max_lane:
-                        max_lane = ev.lane
-                    zevs.append(ev.copy())
-            else:
-                var stage_labels = List[String](capacity=7)
-                stage_labels.append("Stage.First")
-                stage_labels.append("Stage.PreUpdate")
-                stage_labels.append("Stage.FixedUpdate")
-                stage_labels.append("Stage.Update")
-                stage_labels.append("Stage.PostUpdate")
-                stage_labels.append("Stage.Last")
-                stage_labels.append("Studio.UiEmit")
-                var cursor_ms = Float32(0.0)
-                var stage_ids: Array[Int, 6] = [1, 2, 3, 4, 5, 6]
-                for si in range(6):
-                    var dur = max(Float32(0.0), studio.app.last_stage_ms[stage_ids[si]])
-                    if dur > Float32(0.0005):
-                        var zid = len(znames)
-                        znames.append(stage_labels[si])
-                        zevs.append(DisplayEvent(zid, 0, 0, cursor_ms, cursor_ms + dur))
-                        cursor_ms += dur
-                var rem_ms = max(Float32(0.0), cpu_ms_live - cursor_ms)
-                if rem_ms > Float32(0.0005) or len(zevs) == 0:
-                    var ui_zid = len(znames)
-                    znames.append("Studio.UiEmit")
-                    zevs.append(DisplayEvent(ui_zid, 0, 0, cursor_ms, max(cursor_ms + Float32(0.01), cpu_ms_live)))
-            var gpu_lane = max(1, max_lane + 1)
-            if len(tl.gpu_spans) > 0:
-                for gi in range(len(tl.gpu_spans)):
-                    ref gev = tl.gpu_spans[gi]
-                    var g_zid = gev.zone
-                    if g_zid < 0 or g_zid >= len(znames):
-                        g_zid = len(znames)
-                        znames.append("GPU.Span" + String(gi))
-                    zevs.append(DisplayEvent(g_zid, gpu_lane, gev.depth, gev.start_ms, gev.end_ms))
-            elif len(live_passes) > 0:
-                var gpu_cur = Float32(0.0)
-                for pi in range(len(live_passes)):
-                    var p_dur = max(Float32(0.001), Float32(live_passes[pi].gpu_ms))
-                    var g_zid = len(znames)
-                    znames.append("GPU." + live_passes[pi].pass_name)
-                    zevs.append(DisplayEvent(g_zid, gpu_lane, 0, gpu_cur, gpu_cur + p_dur))
-                    gpu_cur += p_dur
-            prof.set_cpu_flamegraph(zevs, znames)
+    # Feed REAL live Vulkan GPU pass timings, ProfileTimeline spans & RenderGraph aliasing into ProfilerPanelState (#024)
+    sync_studio_profiler_timeline(studio, dt, gpu_ms)
 
     var brush_active = False
     var brush_mode_cur = 0

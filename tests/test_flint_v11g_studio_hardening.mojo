@@ -20,9 +20,12 @@ from flint.app.window_plugin import WindowStateResource
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
-from flint.net.coop_oplog import EDLT_OP_PATCH_COMPONENT, OP_CAP_ALL
+from flint.net.coop_oplog import EDLT_OP_PATCH_COMPONENT, OP_CAP_ALL, make_coop_editor_id
+from flint.net.hub import NetHub
+from flint.net.kex import NOISE_PATTERN_XX, NoiseHandshakeState
+from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
 from flint.platform.input import InputState
-from flint.platform.os import file_size, remove_file, write_bytes
+from flint.platform.os import file_size, read_bytes, remove_file, write_bytes
 from flint.platform.text_input_v3 import TI3_CONTENT_PURPOSE_NUMBER
 from flint.platform.wayland import CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT
 from flint.procedural.world_recipe import (
@@ -43,11 +46,17 @@ from flint.studio.coop_controller import (
     StudioCoopTransport,
     establish_coop_noise_pfs_transport_pair,
 )
-from flint.studio.studio_app import FlintStudioState, StudioStyleComponent
-from flint.studio.studio_mcp_handlers import McpServerV2
+from flint.studio.profiler_panel import ProfilerPanelState
+from flint.studio.studio_app import (
+    FlintStudioState,
+    StudioEditorIdComponent,
+    StudioStyleComponent,
+)
+from flint.studio.studio_mcp_handlers import McpServerV2, canonical_siglip_cache_path
 from flint.studio.studio_ui_panels import (
     apply_world_recipe_eval_to_studio,
     sync_graph_inspector_entity_shader_ir,
+    sync_studio_profiler_timeline,
 )
 from flint.studio.studio_undo import StudioCoopBridge, establish_coop_noise_pfs_pair
 from flint.studio.viewport_controller import (
@@ -591,11 +600,191 @@ def test_v14g_async_kimodo_mocap_critic_web_coop_and_trust() raises:
     assert_true(t_a.enforce_ownership_on_noise_pfs and t_b.enforce_ownership_on_noise_pfs)
 
 
+def test_v15g_live_coop_profiler_reel_siglip_and_featherstone() raises:
+    # 1. #094 & #101: Live Noise-PFS NetHub co-op (`pump_nethub_coop`), BCMP binary component sync,
+    # and `EDLT_OP_PATCH_META` rename + selective undo across two live `FlintStudioState` peers.
+    var sim = VirtualNetSim(seed=1515, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0)
+    var ep_a = sim.create_ipv4_peer(20, 9600)
+    var ep_b = sim.create_ipv4_peer(21, 9601)
+    var addr_a = ep_a.local_endpoint()
+    var addr_b = ep_b.local_endpoint()
+    var hub_a = NetHub[VirtualEndpoint](ep_a^, accept=False)
+    var hub_b = NetHub[VirtualEndpoint](ep_b^, accept=True)
+
+    var s_priv_a = List[UInt8](length=32, fill=UInt8(0x51))
+    var s_priv_b = List[UInt8](length=32, fill=UInt8(0x62))
+    var hs_a = NoiseHandshakeState(NOISE_PATTERN_XX, True, s_priv_a)
+    var hs_b = NoiseHandshakeState(NOISE_PATTERN_XX, False, s_priv_b)
+    var m1 = hs_a.write_message()
+    assert_true(hs_b.read_message(m1[1])[0])
+    var m2 = hs_b.write_message()
+    assert_true(hs_a.read_message(m2[1])[0])
+    var m3 = hs_a.write_message()
+    assert_true(hs_b.read_message(m3[1])[0])
+    var cid_a = hub_a.install_noise_pfs_session(addr_b, hs_a)
+    var cid_b = hub_b.install_noise_pfs_session(addr_a, hs_b)
+    assert_true(cid_a >= 0 and cid_b >= 0)
+    var auth_b_seen_by_a = hub_a.peer_client_id(cid_a)
+    var auth_a_seen_by_b = hub_b.peer_client_id(cid_b)
+    assert_true(auth_b_seen_by_a != UInt64(0) and auth_a_seen_by_b != UInt64(0))
+
+    var s_a = FlintStudioState(headless=True)
+    var s_b = FlintStudioState(headless=True)
+    s_a.coop_bridge = StudioCoopBridge(UInt16(1))
+    s_b.coop_bridge = StudioCoopBridge(UInt16(2))
+    s_a.coop_bridge.oplog.enable_anti_cheat(enforce_capabilities=True, enforce_ownership=True)
+    s_b.coop_bridge.oplog.enable_anti_cheat(enforce_capabilities=True, enforce_ownership=True)
+    s_a.coop_bridge.oplog.grant_peer_caps(UInt16(2), OP_CAP_ALL)
+    s_b.coop_bridge.oplog.grant_peer_caps(UInt16(1), OP_CAP_ALL)
+    s_a.coop_bridge.oplog.bind_peer_client_id(UInt16(2), auth_b_seen_by_a)
+    s_b.coop_bridge.oplog.bind_peer_client_id(UInt16(1), auth_a_seen_by_b)
+
+    var ea = s_a.spawn_entity("HeroCrate", Vec3(0.0, 0.0, 0.0))
+    var eb = s_b.spawn_entity("HeroCrate", Vec3(0.0, 0.0, 0.0))
+    var ed = make_coop_editor_id(UInt16(1), UInt64(9001))
+    var eha = s_a.resolve_entity(ea)
+    var ehb = s_b.resolve_entity(eb)
+    _ = s_a.app.world.insert[StudioEditorIdComponent](eha, StudioEditorIdComponent(ed))
+    _ = s_b.app.world.insert[StudioEditorIdComponent](ehb, StudioEditorIdComponent(ed))
+    s_a.coop_bridge.bind_entity(eha, ed)
+    s_b.coop_bridge.bind_entity(ehb, ed)
+
+    # 1a. Live BCMP binary component patch over Noise-PFS NetHub (`pump_nethub_coop`)
+    var lt0 = LocalTransform(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0))
+    var lt1 = LocalTransform(Vec3(4.5, 2.25, -1.5), Quat(), Vec3(1.0, 1.0, 1.0))
+    assert_true(s_a.record_binary_component_patch_coop[LocalTransform](ea, lt0, lt1, "Move BCMP"))
+    var r_tx = s_a.pump_nethub_coop(hub_a, enforce_ownership=True)
+    assert_true(r_tx[0] >= 1, "#094: pump_nethub_coop must transmit outbound BCMP batch")
+    hub_a.poll(sim.now_ms())
+    sim.advance_ms(5.0)
+    hub_b.poll(sim.now_ms())
+    var r_rx = s_b.pump_nethub_coop(hub_b, enforce_ownership=True)
+    assert_true(r_rx[1] >= 1, "#094: pump_nethub_coop must ingest authenticated BCMP batch")
+    var lt_b = s_b.app.world.get[LocalTransform](ehb)
+    assert_true(
+        abs(lt_b.translation.x - Float32(4.5)) < Float32(1e-3)
+        and abs(lt_b.translation.y - Float32(2.25)) < Float32(1e-3),
+        "#101: _apply_coop_post_ingest must auto-drain BCMP LocalTransform onto peer B",
+    )
+
+    # 1b. Live EDLT_OP_PATCH_META rename + selective undo over Noise-PFS NetHub
+    assert_true(s_a.broadcast_meta_rename_coop(ea, "HeroCrate", "RenamedCrate"))
+    assert_equal(s_a.entities[ea].name, "RenamedCrate")
+    _ = s_a.pump_nethub_coop(hub_a, enforce_ownership=True)
+    hub_a.poll(sim.now_ms())
+    sim.advance_ms(5.0)
+    hub_b.poll(sim.now_ms())
+    var r_ren = s_b.pump_nethub_coop(hub_b, enforce_ownership=True)
+    assert_true(r_ren[1] >= 1)
+    assert_equal(s_b.entities[eb].name, "RenamedCrate", "#101: EDLT_OP_PATCH_META rename must replicate via Noise-PFS NetHub")
+
+    # Selective undo on peer A must revert EDLT_OP_PATCH_META locally AND replicate back to peer B
+    assert_true(s_a.selective_undo_local_peer(), "#101: selective_undo_local_peer must support EDLT_OP_PATCH_META")
+    assert_equal(s_a.entities[ea].name, "HeroCrate", "#101: selective undo must restore local entity name")
+    _ = s_a.pump_nethub_coop(hub_a, enforce_ownership=True)
+    hub_a.poll(sim.now_ms())
+    sim.advance_ms(5.0)
+    hub_b.poll(sim.now_ms())
+    _ = s_b.pump_nethub_coop(hub_b, enforce_ownership=True)
+    assert_equal(s_b.entities[eb].name, "HeroCrate", "#101: selective undo of EDLT_OP_PATCH_META must replicate to peer B")
+    _ = sim.now_ms()
+
+    # 2. #024: Profiler panel wired through `ProfileTimeline` + `attach_profile_timeline`
+    var st_prof = FlintStudioState(headless=True)
+    st_prof.app.insert_resource(ProfilerPanelState())
+    _ = st_prof.app.profiler.start("", overlay=True, async_flush=False)
+    var gpu_zone = st_prof.app.profiler.register_zone("GPU.VisBuffer")
+    st_prof.app.profiler.begin_frame()
+    var f0 = st_prof.app.profiler.frame
+    var f0_start = st_prof.app.profiler.frame_started
+    st_prof.app.profiler.end_frame()
+    st_prof.app.profiler.keep_gpu_span(gpu_zone, f0, f0_start + UInt64(10000), f0_start + UInt64(2100000))
+    st_prof.app.profiler.display_frame = f0
+    var gpu_prof_test = FlintAaaVulkanRenderer()
+    gpu_prof_test.attach_profile_timeline(st_prof.app.profiler)
+    assert_true(len(gpu_prof_test.gpu_profiler_zone_ids) > 0, "#024: attach_profile_timeline must register GPU zones")
+    sync_studio_profiler_timeline(st_prof, Float32(1.0 / 60.0), 2.09)
+    var prof_ptr = st_prof.app.resources.get_ptr[ProfilerPanelState]()
+    assert_true(Bool(prof_ptr))
+    assert_true(len(prof_ptr.value()[unsafe_offset=0].cpu_events) >= 1, "#024: ProfilerPanelState must receive real timeline spans")
+    var saw_gpu_zone = False
+    for zi in range(len(prof_ptr.value()[unsafe_offset=0].cpu_zone_names)):
+        if prof_ptr.value()[unsafe_offset=0].cpu_zone_names[zi] == "GPU.VisBuffer":
+            saw_gpu_zone = True
+    assert_true(saw_gpu_zone, "#024: ProfilerPanelState must receive held ProfileTimeline GPU zone names")
+
+    # 3. #105 & #045: MCP `studio.render_product_reel(scene_path="live", mp4_out, codec/use_avc1/mp4_with_audio)`
+    # and `pie.run_playtest(mode="rl_explorer")` via `GpuFeatherstoneBatchedWorld`.
+    var st_mcp = FlintStudioState(headless=True, project_root=".")
+    _ = st_mcp.spawn_entity("ReelCrate", Vec3(0.0, 0.5, 0.0))
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=".")
+    mcp.initialized = True
+    var avc_mp4 = "build/test_v15g_live_avc1.mp4"
+    var mp4v_mp4 = "build/test_v15g_live_mp4v.mp4"
+    _ = remove_file(avc_mp4)
+    _ = remove_file(mp4v_mp4)
+    var r_reel1 = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":70,"method":"tools/call","params":{"name":"studio.render_product_reel","arguments":{"scene_path":"live","width":32,"height":24,"frames":4,"fps":12,"mp4_out":"'
+        + avc_mp4
+        + '","codec":"avc1","mp4_with_audio":false}}}',
+        st_mcp, assets, pool,
+    )
+    assert_true(r_reel1.find('\\"ok\\":true') >= 0 or r_reel1.find('"ok":true') >= 0, r_reel1)
+    assert_true(r_reel1.find("scene:live") >= 0, "#105: live scene reel must report scene:live: " + r_reel1)
+    assert_true(r_reel1.find('\\"wrote_mp4\\":true') >= 0 or r_reel1.find('"wrote_mp4":true') >= 0, r_reel1)
+    assert_true(file_size(avc_mp4) > 0, "#105: avc1 MP4 export must write non-empty file")
+    _ = remove_file(avc_mp4)
+
+    var r_reel2 = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":71,"method":"tools/call","params":{"name":"studio.render_product_reel","arguments":{"scene_path":"live","width":32,"height":24,"frames":4,"fps":12,"mp4_out":"'
+        + mp4v_mp4
+        + '","codec":"mp4v","use_avc1":false,"mp4_with_audio":false}}}',
+        st_mcp, assets, pool,
+    )
+    assert_true(r_reel2.find('\\"ok\\":true') >= 0 or r_reel2.find('"ok":true') >= 0, r_reel2)
+    assert_true(r_reel2.find('\\"codec\\":\\"mp4v\\"') >= 0 or r_reel2.find('"codec":"mp4v"') >= 0, r_reel2)
+    assert_true(file_size(mp4v_mp4) > 0, "#105: mp4v fallback export must write non-empty file")
+    _ = remove_file(mp4v_mp4)
+
+    # #045: pie.run_playtest(mode="rl_explorer") runs on GpuFeatherstoneBatchedWorld
+    var r_rl = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":72,"method":"tools/call","params":{"name":"pie.run_playtest","arguments":{"mode":"rl_explorer","rl_arenas":4,"max_ticks":8}}}',
+        st_mcp, assets, pool,
+    )
+    assert_true(r_rl.find('\\"ok\\":true') >= 0 or r_rl.find('"ok":true') >= 0, "#045: rl_explorer via GpuFeatherstoneBatchedWorld failed: " + r_rl)
+
+    # 4. #090: Canonical SigLIP cache path `.flint/gen/.siglip_*.flsg` + `.flint/web_preview.png` state-hash invalidation
+    var siglip_p = canonical_siglip_cache_path("/tmp/ws_v15g", "siglip2")
+    assert_equal(siglip_p, "/tmp/ws_v15g/.flint/gen/.siglip_siglip2.flsg")
+    var ws_hash = "build/test_v15g_web_hash_ws"
+    var png_p = ws_hash + "/.flint/web_preview.png"
+    var hash_p = ws_hash + "/.flint/web_preview.hash"
+    _ = remove_file(png_p)
+    _ = remove_file(hash_p)
+    var st_h = FlintStudioState(headless=True, project_root=ws_hash)
+    var eh_box = st_h.spawn_entity("HashBox", Vec3(0.0, 0.5, 0.0))
+    _ = st_h.run_live_critic_check(auto_rollback=False)
+    assert_true(file_size(png_p) > 0 and file_size(hash_p) > 0, "#090: web_preview.png and web_preview.hash must be written")
+    var h1_bytes = read_bytes(hash_p)
+    var h1 = String(unsafe_from_utf8=Span(h1_bytes))
+    # Mutate scene -> cached preview hash becomes stale -> next critic check invalidates and re-renders
+    _ = st_h.set_entity_transform(eh_box, Vec3(3.0, 1.0, -2.0), Quat(), Vec3(1.0, 1.0, 1.0))
+    _ = st_h.run_live_critic_check(auto_rollback=False)
+    var h2_bytes = read_bytes(hash_p)
+    var h2 = String(unsafe_from_utf8=Span(h2_bytes))
+    assert_true(h1 != h2 and h2.byte_length() > 0, "#090: mutating scene must invalidate stale .flint/web_preview.png and update state hash")
+    _ = remove_file(png_p)
+    _ = remove_file(hash_p)
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
     test_task3_and_task4_studio_integrations()
     test_v14g_async_kimodo_mocap_critic_web_coop_and_trust()
+    test_v15g_live_coop_profiler_reel_siglip_and_featherstone()
     test_v12g_per_pane_coop_acp_kimodo_ide_mcp()
     test_v13g_activation_and_deletion()
     print("PASS: test_flint_v11g_studio_hardening (5/5)")

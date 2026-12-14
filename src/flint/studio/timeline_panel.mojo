@@ -10,8 +10,9 @@ Provides `PANEL_TIMELINE` supporting:
     scrub synchronization, `.flseq` JSON serialization, and `director.scrub_and_capture` MCP wiring.
 """
 from std.collections import List
-from std.math import abs, isfinite, max, min, sqrt
-from flint.anim.choreography import MotionSequence
+from std.math import abs, isfinite, max, min, sin, sqrt
+from std.sys import argv
+from flint.anim.choreography import TRACK_FPS, MotionPlayer, MotionSequence, cue_kind
 from flint.anim.combat_timing import CombatTiming
 from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
 from flint.anim.neural_motion import (
@@ -19,12 +20,32 @@ from flint.anim.neural_motion import (
     NeuralInbetweenComponent,
     NeuralMotionClip,
 )
+from flint.anim.pose import write_pose
+from flint.anim.procedural import Placement
+from flint.anim.skinning import SKIN_DQS, skin_mesh
 from flint.app.engine_app import Resource
+from flint.assets.glb_native import load_native_glb
+from flint.assets.image import write_png
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote
+from flint.assets.model import NativeModel
 from flint.core.math import Quat, Vec3
 from flint.ml.neural_motion_bridge import MotionBricksWorker, make_default_soma_skeleton
+from flint.platform.audio import WavClip, load_wav
+from flint.platform.os import parent_directory
 from flint.render.font import SdfFont
+from flint.render.simd_canvas import Camera3D, SimdCanvas
+from flint.studio.motion_tools import (
+    CONTACT,
+    TIMING,
+    TRANSITION,
+    MotionTools,
+    draw_dust,
+    frame_joint,
+    last_frame,
+    nearest_frame,
+    shake_offset,
+)
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
 from flint.ui.flexbox_dock import RectF
@@ -55,6 +76,8 @@ comptime DOPE_DRAG_CLIP_MOVE: Int = 2
 comptime DOPE_DRAG_CLIP_TRIM_START: Int = 3
 comptime DOPE_DRAG_CLIP_TRIM_END: Int = 4
 comptime DOPE_DRAG_COMBAT_MARKER: Int = 5
+comptime DOPE_DRAG_MOTION_CUE: Int = 6
+comptime DOPE_DRAG_MOTION_OVERLAP: Int = 7
 
 
 def _tl_hash_u64(h: UInt64, v: UInt64) -> UInt64:
@@ -758,8 +781,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var combat_reach: Float32
     var combat_selected_marker: Int
     var motion_cue_frames: List[Int]
+    var motion_cue_kinds: List[Int]
     var motion_cue_labels: List[String]
     var motion_overlap: Float32
+    var motion_cue_phase: Float32
+    var motion_fps: Int
+    var motion_selected_cue: Int
     var next_track_id: Int
     var next_clip_id: Int
     var pie_snap_frames: List[Int]
@@ -804,8 +831,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.combat_reach = Float32(1.8)
         self.combat_selected_marker = 0
         self.motion_cue_frames = List[Int]()
+        self.motion_cue_kinds = List[Int]()
         self.motion_cue_labels = List[String]()
         self.motion_overlap = Float32(0.25)
+        self.motion_cue_phase = Float32(0.5)
+        self.motion_fps = Int(TRACK_FPS)
+        self.motion_selected_cue = -1
         self.next_track_id = 1
         self.next_clip_id = 1
         self.pie_snap_frames = List[Int]()
@@ -850,8 +881,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.combat_reach = copy.combat_reach
         self.combat_selected_marker = copy.combat_selected_marker
         self.motion_cue_frames = copy.motion_cue_frames.copy()
+        self.motion_cue_kinds = copy.motion_cue_kinds.copy()
         self.motion_cue_labels = copy.motion_cue_labels.copy()
         self.motion_overlap = copy.motion_overlap
+        self.motion_cue_phase = copy.motion_cue_phase
+        self.motion_fps = copy.motion_fps
+        self.motion_selected_cue = copy.motion_selected_cue
         self.next_track_id = copy.next_track_id
         self.next_clip_id = copy.next_clip_id
         self.pie_snap_frames = copy.pie_snap_frames.copy()
@@ -1144,25 +1179,160 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             return changed
         return False
 
+    @staticmethod
+    def _motion_cue_default_label(kind: Int) -> String:
+        var ck = cue_kind(kind)
+        return ck if ck.byte_length() > 0 else ("Cue#" + String(kind))
+
     def bind_motion_sequence(mut self, seq: MotionSequence, source_path: String = ""):
-        """Docks a `MotionSequence` preset's cue events & clip overlap into the Timeline's motion sub-lane with `.json` write-back path."""
+        """Docks a `MotionSequence` preset's cue events, cue phase & clip overlap into `TimelinePanelState`
+        with full add/edit/delete/scrub & `.json`/`.flseq` v3 round-trip support (`#102`)."""
         self.motion_overlap = max(Float32(0.0), min(Float32(1.0), seq.overlap))
+        self.motion_cue_phase = max(Float32(0.0), min(Float32(1.0), seq.cue))
+        self.motion_fps = Int(TRACK_FPS)
         self.motion_cue_frames.clear()
+        self.motion_cue_kinds.clear()
         self.motion_cue_labels.clear()
         for i in range(len(seq.events)):
             self.motion_cue_frames.append(seq.events[i].frame)
-            var lbl = "Cue#" + String(seq.events[i].kind)
-            self.motion_cue_labels.append(lbl)
+            self.motion_cue_kinds.append(seq.events[i].kind)
+            self.motion_cue_labels.append(Self._motion_cue_default_label(seq.events[i].kind))
+        self.motion_selected_cue = 0 if len(self.motion_cue_frames) > 0 else -1
         if source_path.byte_length() > 0:
             self.motion_source_path = source_path
         self.bound_motion_preset = True
 
+    def add_motion_cue(mut self, frame: Int, kind: Int = 0, label: String = "") -> Int:
+        """Inserts or updates a sorted motion cue at `(frame, kind)` directly in `TimelinePanelState` (`#102`)."""
+        var f = max(0, frame)
+        var k = max(0, min(3, kind))
+        var lbl = label if label.byte_length() > 0 else Self._motion_cue_default_label(k)
+        # Keep `motion_cue_kinds` & `motion_cue_labels` aligned with `motion_cue_frames`
+        while len(self.motion_cue_kinds) < len(self.motion_cue_frames):
+            self.motion_cue_kinds.append(0)
+        while len(self.motion_cue_labels) < len(self.motion_cue_frames):
+            self.motion_cue_labels.append(Self._motion_cue_default_label(0))
+        for i in range(len(self.motion_cue_frames)):
+            if self.motion_cue_frames[i] == f and self.motion_cue_kinds[i] == k:
+                self.motion_cue_labels[i] = lbl
+                self.motion_selected_cue = i
+                self.dirty_json_save = True
+                return i
+        var pos = len(self.motion_cue_frames)
+        for i in range(len(self.motion_cue_frames)):
+            if self.motion_cue_frames[i] > f or (self.motion_cue_frames[i] == f and self.motion_cue_kinds[i] > k):
+                pos = i
+                break
+        self.motion_cue_frames.append(f)
+        self.motion_cue_kinds.append(k)
+        self.motion_cue_labels.append(lbl)
+        var idx = len(self.motion_cue_frames) - 1
+        while idx > pos:
+            self.motion_cue_frames[idx] = self.motion_cue_frames[idx - 1]
+            self.motion_cue_kinds[idx] = self.motion_cue_kinds[idx - 1]
+            self.motion_cue_labels[idx] = self.motion_cue_labels[idx - 1]
+            idx -= 1
+        self.motion_cue_frames[pos] = f
+        self.motion_cue_kinds[pos] = k
+        self.motion_cue_labels[pos] = lbl
+        self.motion_selected_cue = pos
+        self.dirty_json_save = True
+        return pos
+
+    def edit_motion_cue(mut self, cue_idx: Int, frame: Int, kind: Int = -1, label: String = "") -> Int:
+        """Edits an existing motion cue's frame, kind, and/or label, preserving sorted order (`#102`)."""
+        if cue_idx < 0 or cue_idx >= len(self.motion_cue_frames):
+            return -1
+        while len(self.motion_cue_kinds) < len(self.motion_cue_frames):
+            self.motion_cue_kinds.append(0)
+        while len(self.motion_cue_labels) < len(self.motion_cue_frames):
+            self.motion_cue_labels.append(Self._motion_cue_default_label(0))
+        var k = self.motion_cue_kinds[cue_idx] if kind < 0 else max(0, min(3, kind))
+        var lbl = label if label.byte_length() > 0 else (
+            Self._motion_cue_default_label(k) if kind >= 0 else self.motion_cue_labels[cue_idx]
+        )
+        _ = self.motion_cue_frames.pop(cue_idx)
+        _ = self.motion_cue_kinds.pop(cue_idx)
+        _ = self.motion_cue_labels.pop(cue_idx)
+        return self.add_motion_cue(frame, k, lbl)
+
+    def move_motion_cue(mut self, cue_idx: Int, target_frame: Int) -> Int:
+        """Drags/moves a motion cue to `target_frame`, keeping cues sorted (`#102`)."""
+        return self.edit_motion_cue(cue_idx, max(0, target_frame))
+
+    def delete_motion_cue(mut self, cue_idx: Int) -> Bool:
+        """Deletes a motion cue by index directly from `TimelinePanelState` (`#102`)."""
+        if cue_idx < 0 or cue_idx >= len(self.motion_cue_frames):
+            return False
+        _ = self.motion_cue_frames.pop(cue_idx)
+        if cue_idx < len(self.motion_cue_kinds):
+            _ = self.motion_cue_kinds.pop(cue_idx)
+        if cue_idx < len(self.motion_cue_labels):
+            _ = self.motion_cue_labels.pop(cue_idx)
+        if self.motion_selected_cue >= len(self.motion_cue_frames):
+            self.motion_selected_cue = len(self.motion_cue_frames) - 1
+        self.dirty_json_save = True
+        return True
+
+    def set_motion_overlap(mut self, overlap: Float32) -> Bool:
+        var clamped = max(Float32(0.05), min(Float32(1.0), overlap))
+        var changed = abs(clamped - self.motion_overlap) > Float32(1.0e-5)
+        self.motion_overlap = clamped
+        if changed:
+            self.dirty_json_save = True
+        return changed
+
+    def scrub_to_motion_cue(mut self, cue_idx: Int) -> Bool:
+        """Scrubs the timeline playhead directly to motion cue `cue_idx` (`#102`)."""
+        if cue_idx < 0 or cue_idx >= len(self.motion_cue_frames):
+            return False
+        var mfps = Float32(max(1, self.motion_fps))
+        var t_sec = max(Float32(0.0), min(self.duration_sec, Float32(self.motion_cue_frames[cue_idx]) / mfps))
+        self.prev_playhead_sec = self.playhead_sec
+        self.playhead_sec = t_sec
+        self.motion_selected_cue = cue_idx
+        return True
+
+    def step_motion_cue(mut self, forward: Bool) -> Int:
+        """Jumps playhead to the next (`forward=True`) or previous (`forward=False`) motion cue."""
+        var n = len(self.motion_cue_frames)
+        if n == 0:
+            return -1
+        var mfps = Float32(max(1, self.motion_fps))
+        var cur_f = Int(self.playhead_sec * mfps + Float32(0.5))
+        if forward:
+            for i in range(n):
+                if self.motion_cue_frames[i] > cur_f:
+                    _ = self.scrub_to_motion_cue(i)
+                    return i
+        else:
+            for j in range(n):
+                var i = n - 1 - j
+                if self.motion_cue_frames[i] < cur_f:
+                    _ = self.scrub_to_motion_cue(i)
+                    return i
+        return -1
+
+    def crossed_motion_cues(self, from_sec: Float32, to_sec: Float32) -> List[Int]:
+        """Returns indices of motion cues crossed forward in `(from_sec, to_sec]`."""
+        var out = List[Int]()
+        if to_sec < from_sec:
+            return out^
+        var mfps = Float32(max(1, self.motion_fps))
+        for i in range(len(self.motion_cue_frames)):
+            var ct = Float32(self.motion_cue_frames[i]) / mfps
+            if from_sec < ct and ct <= to_sec:
+                out.append(i)
+        return out^
+
     def sync_to_motion_sequence(self, mut seq: MotionSequence):
-        """Writes edited motion overlap & cue frames back into a live `MotionSequence` struct."""
-        seq.overlap = max(Float32(0.0), min(Float32(1.0), self.motion_overlap))
-        var n_ev = min(len(seq.events), len(self.motion_cue_frames))
-        for i in range(n_ev):
-            seq.events[i].frame = self.motion_cue_frames[i]
+        """Writes edited motion overlap, cue phase, and full add/edit/delete cue events back into `seq` (`#102`)."""
+        seq.overlap = max(Float32(0.05), min(Float32(1.0), self.motion_overlap))
+        seq.cue = max(Float32(0.0), min(Float32(1.0), self.motion_cue_phase))
+        seq.events.clear()
+        for i in range(len(self.motion_cue_frames)):
+            var k = self.motion_cue_kinds[i] if i < len(self.motion_cue_kinds) else 0
+            seq.set_event(self.motion_cue_frames[i], k)
 
     def save_motion_sequence_json(self, path_override: String = "") -> Bool:
         """Two-way write-back: persists edited `MotionSequence` cues & overlap to `motion_source_path` (or `path_override`)."""
@@ -1663,6 +1833,27 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             + ',"reach":' + _tl_fmt_2dp(self.combat_reach)
             + "}"
         )
+        var mc_evs = String("[")
+        for mi in range(len(self.motion_cue_frames)):
+            if mi > 0:
+                mc_evs += ","
+            var mk = self.motion_cue_kinds[mi] if mi < len(self.motion_cue_kinds) else 0
+            var ml = self.motion_cue_labels[mi] if mi < len(self.motion_cue_labels) else Self._motion_cue_default_label(mk)
+            mc_evs += (
+                '{"frame":' + String(self.motion_cue_frames[mi])
+                + ',"kind":' + String(mk)
+                + ',"label":' + json_quote(ml)
+                + "}"
+            )
+        mc_evs += "]"
+        var motion_cues_json = (
+            '{"fps":' + String(self.motion_fps)
+            + ',"overlap":' + _tl_fmt_2dp(self.motion_overlap)
+            + ',"cue_phase":' + _tl_fmt_2dp(self.motion_cue_phase)
+            + ',"source_path":' + json_quote(self.motion_source_path)
+            + ',"events":' + mc_evs
+            + "}"
+        )
         return (
             '{"format":"flseq","version":3,"name":'
             + json_quote(self.name)
@@ -1676,6 +1867,8 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             + cts
             + ',"combat_timing":'
             + combat_json
+            + ',"motion_cues":'
+            + motion_cues_json
             + "}"
         )
 
@@ -1809,6 +2002,29 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             self.combat_close_frame = max(self.combat_impact_frame + 1, doc.integer(doc.object_get(cb_n, "close"), self.combat_close_frame))
             self.combat_chain_frame = max(self.combat_close_frame, doc.integer(doc.object_get(cb_n, "chain"), self.combat_chain_frame))
             self.combat_reach = Float32(doc.number(doc.object_get(cb_n, "reach"), Float64(self.combat_reach)))
+
+        var mc_n = doc.object_get(doc.root, "motion_cues")
+        if mc_n >= 0 and doc.nodes[mc_n].kind == 5:
+            self.motion_fps = max(1, doc.integer(doc.object_get(mc_n, "fps"), self.motion_fps))
+            self.motion_overlap = max(Float32(0.05), min(Float32(1.0), Float32(doc.number(doc.object_get(mc_n, "overlap"), Float64(self.motion_overlap)))))
+            self.motion_cue_phase = max(Float32(0.0), min(Float32(1.0), Float32(doc.number(doc.object_get(mc_n, "cue_phase"), Float64(self.motion_cue_phase)))))
+            var msrc = doc.text(doc.object_get(mc_n, "source_path"), "")
+            if msrc.byte_length() > 0:
+                self.motion_source_path = msrc
+            self.motion_cue_frames.clear()
+            self.motion_cue_kinds.clear()
+            self.motion_cue_labels.clear()
+            var me_arr = doc.object_get(mc_n, "events")
+            if me_arr >= 0 and doc.nodes[me_arr].kind == 4:
+                for mi in range(doc.array_size(me_arr)):
+                    var men = doc.at(me_arr, mi)
+                    if men < 0 or doc.nodes[men].kind != 5:
+                        continue
+                    var mf = max(0, doc.integer(doc.object_get(men, "frame"), 0))
+                    var mk = max(0, min(3, doc.integer(doc.object_get(men, "kind"), 0)))
+                    var ml = doc.text(doc.object_get(men, "label"), "")
+                    _ = self.add_motion_cue(mf, mk, ml)
+            self.motion_selected_cue = 0 if len(self.motion_cue_frames) > 0 else -1
         return True
 
 
@@ -1916,12 +2132,18 @@ def draw_timeline_panel(
         if mb_hov and pressed:
             act.synthesize_requested = True
 
-    # Delete/Backspace shortcut for selected dope-sheet keyframe
-    if (ui.key_del_pressed or ui.key_bs_pressed) and state.selected_kf_idx >= 0 and not state.curve_view:
-        state.begin_timeline_tx("Timeline Delete Key")
-        _ = state.delete_keyframe(state.selected_track, state.selected_kf_idx)
-        act.mutated = True
-        act.mutation_label = String("Timeline Delete Key")
+    # Delete/Backspace shortcut for selected dope-sheet keyframe or motion cue
+    if (ui.key_del_pressed or ui.key_bs_pressed) and not state.curve_view:
+        if state.selected_kf_idx >= 0:
+            state.begin_timeline_tx("Timeline Delete Key")
+            _ = state.delete_keyframe(state.selected_track, state.selected_kf_idx)
+            act.mutated = True
+            act.mutation_label = String("Timeline Delete Key")
+        elif state.motion_selected_cue >= 0:
+            state.begin_timeline_tx("Timeline Delete Motion Cue")
+            if state.delete_motion_cue(state.motion_selected_cue):
+                act.mutated = True
+                act.mutation_label = String("Timeline Delete Motion Cue")
 
     # 2. Track Header Column + Scrubber Ruler + Zoomable Lanes
     var header_w = min(Float32(146.0), rect.w * Float32(0.32))
@@ -2000,6 +2222,18 @@ def draw_timeline_panel(
             if state.move_combat_marker(state.combat_selected_marker, target_f):
                 act.mutated = True
                 act.mutation_label = String("Timeline Combat Marker")
+        elif state.dope_drag_mode == DOPE_DRAG_MOTION_CUE and state.motion_selected_cue >= 0:
+            var target_mf = max(0, Int(cur_t * Float32(max(1, state.motion_fps)) + Float32(0.5)))
+            var new_ci = state.move_motion_cue(state.motion_selected_cue, target_mf)
+            if new_ci >= 0:
+                state.motion_selected_cue = new_ci
+                act.mutated = True
+                act.mutation_label = String("Timeline Motion Cue")
+        elif state.dope_drag_mode == DOPE_DRAG_MOTION_OVERLAP:
+            var new_ov = cur_t / max(Float32(0.1), state.duration_sec)
+            if state.set_motion_overlap(new_ov):
+                act.mutated = True
+                act.mutation_label = String("Timeline Motion Overlap")
 
     # Track rows (Dope-sheet + interactive hit-testing)
     var row_h = Float32(24.0)
@@ -2128,7 +2362,7 @@ def draw_timeline_panel(
                 ui.draw_list.add_circle(mk_xs[mi], cy + row_h * Float32(0.5), Float32(5.0) if sel_m else Float32(3.8), mk_cols[mi])
             next_row_y += row_h
 
-        # MotionSequence Cues Sub-Lane
+        # MotionSequence Cues Sub-Lane (interactive add / drag / overlap / scrub, `#102`)
         if next_row_y + row_h <= rect.bottom():
             var my_row = next_row_y
             ui.draw_list.add_rect(rect.x, my_row, rect.w, row_h, theme.l0_canvas, Float32(0.0))
@@ -2139,13 +2373,46 @@ def draw_timeline_panel(
             var ov_x1 = ruler_r.x + ((state.motion_overlap * state.duration_sec - t_start) / visible_dur) * ruler_r.w
             var ov_w = max(Float32(12.0), ov_x1 - ov_x0)
             ui.draw_list.add_rect(max(ruler_r.x, ov_x0), my_row + Float32(7.0), min(ruler_r.w, ov_w), row_h - Float32(14.0), rgba8(34, 211, 238, 70), Float32(3.0))
+            var m_fps = Float32(max(1, state.motion_fps))
+            var hit_existing_cue = False
             for ci in range(len(state.motion_cue_frames)):
-                var c_sec = Float32(state.motion_cue_frames[ci]) / Float32(max(1, state.fps))
+                var c_sec = Float32(state.motion_cue_frames[ci]) / m_fps
                 var cx_m = ruler_r.x + ((c_sec - t_start) / visible_dur) * ruler_r.w
+                if pressed and abs(mx - cx_m) <= Float32(7.0) and my >= my_row and my <= my_row + row_h:
+                    state.begin_timeline_tx("Timeline Motion Cue")
+                    state.motion_selected_cue = ci
+                    state.selected_kf_idx = -1
+                    state.dope_drag_mode = DOPE_DRAG_MOTION_CUE
+                    _ = state.scrub_to_motion_cue(ci)
+                    act.scrubbed = True
+                    act.scrub_time_sec = state.playhead_sec
+                    hit_existing_cue = True
                 if cx_m >= ruler_r.x and cx_m <= ruler_r.right():
-                    ui.draw_list.add_circle(cx_m, my_row + row_h * Float32(0.5), Float32(3.8), rgba8(34, 211, 238, 240))
+                    var is_sel_mc = state.motion_selected_cue == ci
+                    ui.draw_list.add_circle(
+                        cx_m,
+                        my_row + row_h * Float32(0.5),
+                        Float32(5.0) if is_sel_mc else Float32(3.8),
+                        theme.accent_primary if is_sel_mc else rgba8(34, 211, 238, 240),
+                    )
                     if ci < len(state.motion_cue_labels) and cx_m + Float32(48.0) <= ruler_r.right():
-                        _tl_draw_text(ui.draw_list, font_slot, ui.font, state.motion_cue_labels[ci], cx_m + Float32(6.0), my_row + Float32(6.0), Float32(8.5), theme.text_muted)
+                        _tl_draw_text(ui.draw_list, font_slot, ui.font, state.motion_cue_labels[ci], cx_m + Float32(6.0), my_row + Float32(6.0), Float32(8.5), theme.text_primary if is_sel_mc else theme.text_muted)
+            if pressed and (not hit_existing_cue) and mx >= ruler_r.x and mx <= ruler_r.right() and my >= my_row and my <= my_row + row_h:
+                if abs(mx - ov_x1) <= Float32(6.0):
+                    state.begin_timeline_tx("Timeline Motion Overlap")
+                    state.dope_drag_mode = DOPE_DRAG_MOTION_OVERLAP
+                else:
+                    var frac_mc = max(Float32(0.0), min(Float32(1.0), (mx - ruler_r.x) / max(Float32(1.0), ruler_r.w)))
+                    var click_t = max(Float32(0.0), min(state.duration_sec, t_start + frac_mc * visible_dur))
+                    var click_f = max(0, Int(click_t * m_fps + Float32(0.5)))
+                    state.begin_timeline_tx("Timeline Add Motion Cue")
+                    var added_ci = state.add_motion_cue(click_f, 0)
+                    _ = state.scrub_to_motion_cue(added_ci)
+                    state.selected_kf_idx = -1
+                    act.mutated = True
+                    act.mutation_label = String("Timeline Add Motion Cue")
+                    act.scrubbed = True
+                    act.scrub_time_sec = state.playhead_sec
 
     # 4. Interactive Bezier Curve Editor overlay (when curve_view is active, sharing `(t_start, visible_dur)` zoom)
     if state.curve_view and len(state.curve_tracks) > 0:
@@ -2206,3 +2473,323 @@ def draw_timeline_panel(
 
     ui.draw_list.pop_clip()
     return act^
+
+
+# ============================================================================
+# Unified MotionSequence Headless Preview, Self-Check & CLI Runner (#102, #103)
+# ============================================================================
+
+comptime MOTION_VIEW_W: Int = 960
+comptime MOTION_VIEW_H: Int = 640
+comptime MOTION_TIMELINE_BAR: Int = 482
+
+
+def relative_to(preset: String, asset: String) -> String:
+    return asset if asset.startswith("/") else parent_directory(preset) + "/" + asset
+
+
+def point(canvas: SimdCanvas, cam: Camera3D, position: Vec3) -> Tuple[Int, Int, Bool]:
+    var p = cam.project(position)
+    return (
+        Int(p[0]),
+        Int(p[1]),
+        p[3] and p[0] >= 0 and p[0] < Float32(canvas.width) and p[1] >= 0 and p[1] < Float32(MOTION_TIMELINE_BAR),
+    )
+
+
+def draw_mesh(mut canvas: SimdCanvas, cam: Camera3D, mut model: NativeModel, player: MotionPlayer, actor: Placement):
+    write_pose(model, player.bones.pose)
+    for i in range(len(model.meshes)):
+        if model.meshes[i].skin < 0:
+            continue
+        var vertices = skin_mesh(model, i, SKIN_DQS)
+        ref mesh = model.meshes[i]
+        var positions = List[Vec3](capacity=len(vertices) // 8)
+        for v in range(0, len(vertices), 8):
+            positions.append(actor.to_world(Vec3(vertices[v], vertices[v + 1], vertices[v + 2])))
+        for t in range(0, len(mesh.indices) - 2, 3):
+            canvas.draw_tri_3d_lit(
+                cam,
+                positions[mesh.indices[t]],
+                positions[mesh.indices[t + 1]],
+                positions[mesh.indices[t + 2]],
+                0x9AB5CA,
+            )
+
+
+trait MotionCamera:
+    @staticmethod
+    def view(actor: Placement, seconds: Float32) -> Camera3D:
+        ...
+
+
+struct FollowCamera(MotionCamera):
+    @staticmethod
+    def view(actor: Placement, seconds: Float32) -> Camera3D:
+        var facing = Placement(actor.position, Vec3(1, 1, 1), actor.yaw)
+        return Camera3D(
+            MOTION_VIEW_W,
+            MOTION_VIEW_H,
+            facing.to_world(Vec3(0.55, 1.9, -4.3)),
+            facing.to_world(Vec3(0.4, 1.1, 0.6)),
+            55,
+        )
+
+
+def frame[C: MotionCamera](
+    mut canvas: SimdCanvas,
+    mut model: NativeModel,
+    seq: MotionSequence,
+    mut player: MotionPlayer,
+    phase: Float32,
+    mesh: Bool,
+    status: String,
+    follow: Bool,
+):
+    var tools = MotionTools()
+    render_motion[C](canvas, model, seq, player, phase, mesh, status, follow, tools, False)
+
+
+def render_motion[C: MotionCamera](
+    mut canvas: SimdCanvas,
+    mut model: NativeModel,
+    seq: MotionSequence,
+    mut player: MotionPlayer,
+    phase: Float32,
+    mesh: Bool,
+    status: String,
+    follow: Bool,
+    mut tools: MotionTools,
+    interactive: Bool,
+    dirty: Bool = False,
+):
+    var wall = Placement(seq.ledge, Vec3(1, 1, 1), seq.yaw)
+    var seconds = phase * player.duration(model, seq)
+    var dust: List[Tuple[Vec3, Float32]] = []
+    for event in seq.events:
+        var age = seconds - Float32(event.frame) / TRACK_FPS
+        if event.kind == 2 and age >= 0 and age < 0.32:
+            var origin = player.sample(model, seq, wall, Float32(event.frame) / TRACK_FPS).position
+            dust.append((origin, age))
+    var actor = player.sample(model, seq, wall, seconds)
+    var shot = seq.camera(phase, wall)
+    var cam = Camera3D(MOTION_VIEW_W, MOTION_VIEW_H, shot[0], shot[1], 50)
+    if follow:
+        cam = C.view(actor, phase * player.duration(model, seq))
+    var shake = shake_offset(seq, seconds)
+    cam.eye = cam.eye + shake
+    cam.target = cam.target + shake
+    tools.view = cam
+    canvas.clear()
+    for i in range(-5, 6):
+        var a = Float32(i)
+        canvas.draw_line_3d(cam, Vec3(a, 0, -5), Vec3(a, 0, 5), 0x394854)
+        canvas.draw_line_3d(cam, Vec3(-5, 0, a), Vec3(5, 0, a), 0x394854)
+    var lip_a = wall.to_world(Vec3(-0.8, 0, 0))
+    var lip_b = wall.to_world(Vec3(0.8, 0, 0))
+    canvas.draw_line_3d(cam, lip_a, lip_b, 0xE0A457, 3)
+    canvas.draw_line_3d(cam, lip_a, lip_a - Vec3(0, 1, 0), 0x82694D)
+    canvas.draw_line_3d(cam, lip_b, lip_b - Vec3(0, 1, 0), 0x82694D)
+    if mesh:
+        draw_mesh(canvas, cam, model, player, actor)
+    else:
+        for i in range(len(model.nodes)):
+            var parent = player.bones.parents[i]
+            if parent >= 0:
+                canvas.draw_line_3d(
+                    cam,
+                    actor.to_world(player.bones.global_position(parent)),
+                    actor.to_world(player.bones.global_position(i)),
+                    0xABC5D6,
+                    2,
+                )
+    for joint in player.markers:
+        var p = point(canvas, cam, actor.to_world(player.bones.global_position(joint)))
+        if p[2]:
+            canvas.draw_rect(p[0] - 3, p[1] - 3, 7, 7, 0xFF69E5CE)
+    if tools.tab == CONTACT and player.markers:
+        tools.shown_joint = actor.to_world(player.bones.global_position(player.markers[tools.marker]))
+        var marker = point(canvas, cam, tools.shown_joint)
+        if marker[2]:
+            canvas.draw_rect(marker[0] - 4, marker[1] - 4, 9, 9, 0xFFFFAE51)
+        if tools.pinned:
+            canvas.draw_line_3d(cam, tools.anchor, tools.shown_joint, 0xFFED8269, 2)
+            var pin = point(canvas, cam, tools.anchor)
+            if pin[2]:
+                canvas.draw_rect(pin[0] - 7, pin[1] - 1, 15, 3, 0xFFFFE18A)
+                canvas.draw_rect(pin[0] - 1, pin[1] - 7, 3, 15, 0xFFFFE18A)
+    for particle in dust:
+        draw_dust(canvas, cam, particle[0], particle[1])
+    var target = point(canvas, cam, wall.position)
+    if target[2]:
+        canvas.draw_rect(target[0] - 7, target[1], 15, 2, 0xFFFFC455)
+        canvas.draw_rect(target[0], target[1] - 7, 2, 15, 0xFFFFC455)
+    canvas.draw_rect(0, MOTION_TIMELINE_BAR - 8, MOTION_VIEW_W, MOTION_VIEW_H - MOTION_TIMELINE_BAR + 8, 0xFF15202E)
+    canvas.draw_rect(16, MOTION_TIMELINE_BAR + 8, MOTION_VIEW_W - 32, 6, 0xFF546472)
+    var span = Float32(MOTION_VIEW_W - 32)
+    var duration = player.duration(model, seq)
+    var a = model.animations[player.first].duration
+    var b = model.animations[player.second].duration
+    var begin = Int(span * (duration - b) / duration)
+    canvas.draw_rect(16 + begin, MOTION_TIMELINE_BAR + 8, max(1, Int(span * a / duration) - begin), 6, 0xFF699A9C)
+    canvas.draw_rect(16 + Int(span * seq.cue), MOTION_TIMELINE_BAR, 3, 20, 0xFFFFBC64)
+    canvas.draw_rect(16 + Int(span * phase), MOTION_TIMELINE_BAR + 3, 3, 16, 0xFFFFFFFF)
+    canvas.draw_text(
+        16,
+        MOTION_TIMELINE_BAR + 26,
+        ("* " if dirty else "")
+        + seq.first
+        + " > "
+        + seq.second
+        + "    "
+        + String(Int(1000 * phase * duration))
+        + " MS   BLEND "
+        + String(Int(seq.overlap * 100))
+        + "%",
+        0xFFFFFFFF,
+        2,
+    )
+    canvas.draw_text(16, MOTION_TIMELINE_BAR + 120, status, 0xFFFFC455, 2)
+    if interactive:
+        tools.hud(canvas, model, seq, player, nearest_frame(seconds), MOTION_TIMELINE_BAR, status)
+
+
+def next_clip(model: NativeModel, index: Int) -> Int:
+    for step in range(1, len(model.animations) + 1):
+        var i = (index + step) % len(model.animations)
+        if model.animations[i].duration > 0:
+            return i
+    return index
+
+
+def timing_click() -> WavClip:
+    var clip = WavClip()
+    clip.channels = 1
+    clip.sample_rate = 24000
+    clip.valid = True
+    for i in range(1200):
+        clip.samples.append(Int16(6000 * (1 - Float32(i) / 1200) * sin(Float32(i) * 0.22)))
+    return clip^
+
+
+def clip_index(model: NativeModel, name: String, fallback: Int) -> Int:
+    for i in range(len(model.animations)):
+        if model.animations[i].name == name and model.animations[i].duration > 0:
+            return i
+    return fallback
+
+
+def contact_self_check(model: NativeModel, seq: MotionSequence, mut player: MotionPlayer) raises -> Int:
+    """Pins the first marked joint at frame 0 and verifies the Contact Inspector's first slip frame."""
+    if not player.markers:
+        return -1
+    var inspector = MotionTools()
+    var anchor = frame_joint(player, model, seq, 0, 0)
+    inspector.pin(model, seq, player, 0, anchor)
+    if not inspector.pinned:
+        raise Error("Contact Inspector did not pin the marked joint")
+    var expected = -1
+    for i in range(last_frame(player.duration(model, seq)) + 1):
+        if frame_joint(player, model, seq, i, 0).distance_to(anchor) > 0.02:
+            expected = i
+            break
+    if inspector.first_slip != expected:
+        raise Error(
+            "Contact Inspector reported first slip F" + String(inspector.first_slip)
+            + " but the joint first drifts past 20 mm at F" + String(expected)
+        )
+    return expected
+
+
+def verify(model: NativeModel, seq: MotionSequence, mut player: MotionPlayer) raises:
+    var total = player.duration(model, seq)
+    for wall in [Placement(seq.ledge), Placement(seq.ledge + Vec3(3, 2, -1), Vec3(1, 1, 1), 80)]:
+        var end = player.sample(model, seq, wall, total)
+        if player.contact >= 0 and end.to_world(player.bones.global_position(player.contact)).distance_to(wall.position) > 0.0001:
+            raise Error("Contact missed the placed ledge")
+        if player.wrist >= 0:
+            var local = wall.to_model(end.to_world(player.bones.global_position(player.wrist)))
+            var miss = Vec3(0, local.y, local.z).length()
+            if miss > 0.02:
+                raise Error("Supporting wrist misses ledge by " + String(miss) + " metres")
+        if player.contact >= 0:
+            var near = wall.to_world(Vec3(0, 0, -0.1))
+            var toward = wall.vector_to_world(Vec3(0, -1, 1))
+            if not player.can_catch(wall, near, toward, 0.2) or player.can_catch(wall, near, -toward, 0.2) or player.can_catch(wall, near, toward, 0.01):
+                raise Error("Catch entry failed approach or reach test")
+        var entry = wall.position + Vec3(1, -2, 0)
+        if player.sample(model, seq, wall, 0, entry).position.distance_to(entry) > 0.0001:
+            raise Error("Move did not start at the actor's position")
+        var first = player.sample(model, seq, wall, total * 0.6)
+        var p = player.bones.global_position(max(0, player.contact))
+        _ = player.sample(model, seq, wall, 0)
+        var again = player.sample(model, seq, wall, total * 0.6)
+        if again.position.distance_to(first.position) > 0.0001 or p.distance_to(player.bones.global_position(max(0, player.contact))) > 0.0001:
+            raise Error("Seeking changed the sampled pose")
+    if not seq.cue_crossed(-1, seq.cue) or seq.cue_crossed(seq.cue, 1):
+        raise Error("Cue must fire once at the crossing")
+    var edited = seq.copy()
+    edited.events.clear()
+    edited.set_event(2, 0)
+    edited.set_event(0, 2)
+    edited.set_event(2, 0)
+    if len(edited.events) != 2 or not edited.events[0].crossed(-1, 0):
+        raise Error("Event order, duplicate insertion, or frame zero failed")
+    var seconds = Float32(2) / TRACK_FPS
+    var ev = edited.events[1]
+    if not ev.crossed(0, seconds) or ev.crossed(seconds, seconds + 1) or ev.crossed(seconds, 0):
+        raise Error("A timing event must fire once on its forward crossing")
+    # Also verify TimelinePanelState unified MotionCues round-trip (#102)
+    var tl = TimelinePanelState("MotionVerify", Int(TRACK_FPS), max(Float32(0.5), total))
+    tl.bind_motion_sequence(seq)
+    var rt = TimelinePanelState("MotionVerifyRT", Int(TRACK_FPS), max(Float32(0.5), total))
+    if not rt.load_flseq_json(tl.to_flseq_json()):
+        raise Error("TimelinePanelState .flseq v3 MotionCues round-trip failed")
+    _ = contact_self_check(model, seq, player)
+    print("Verified wall placements, reverse seek, contact drift, timing crossings and TimelinePanelState MotionCues.")
+
+
+def bind_motion_to_timeline(mut tl: TimelinePanelState, seq: MotionSequence, path: String = ""):
+    """Docks a `MotionSequence` preset into `TimelinePanelState`."""
+    tl.bind_motion_sequence(seq, path)
+
+
+def commit_motion_from_timeline(tl: TimelinePanelState, mut seq: MotionSequence, save_json: Bool = False) -> Bool:
+    """Writes `TimelinePanelState` motion sub-lane edits back into `seq` and optionally persists `.json`."""
+    tl.sync_to_motion_sequence(seq)
+    if save_json:
+        return tl.save_motion_sequence_json()
+    return True
+
+
+def run_motion_timeline_cli[C: MotionCamera]() raises:
+    """Unified motion preset CLI (`--check`, `--shot`, `--game-shot`) backed by `TimelinePanelState`.
+    Interactive motion editing lives inside Flint Studio's docked `PANEL_TIMELINE` (`#102`, `#103`)."""
+    var args = argv()
+    if len(args) < 2:
+        raise Error("motion PRESET.json [--check | --shot FRAME.png PHASE | --game-shot FRAME.png PHASE]")
+    var path = String(args[1])
+    var seq = MotionSequence(path)
+    var tl = TimelinePanelState("MotionTimeline", Int(TRACK_FPS), Float32(4.0))
+    tl.bind_motion_sequence(seq, path)
+    var model = load_native_glb(relative_to(path, seq.model_path))
+    var player = MotionPlayer(model, seq)
+    var canvas = SimdCanvas(MOTION_VIEW_W, MOTION_VIEW_H)
+    if len(args) == 3 and args[2] == "--check":
+        if seq.sound and not load_wav(relative_to(path, seq.sound)).valid:
+            raise Error("Could not load WAV: " + seq.sound)
+        verify(model, seq, player)
+        return
+    if len(args) == 5 and (args[2] == "--shot" or args[2] == "--game-shot"):
+        var t = Float32(Float64(String(args[4])))
+        if not (t >= 0 and t <= 1):
+            raise Error("Shot phase must be in [0, 1]")
+        frame[C](canvas, model, seq, player, t, True, "CONTACT PREVIEW", args[2] == "--game-shot")
+        if not write_png(String(args[3]), canvas.pixels, MOTION_VIEW_W, MOTION_VIEW_H):
+            raise Error("Could not write shot")
+        return
+    if len(args) == 2 or (len(args) == 3 and (args[2] == "--transition" or args[2] == "--contact" or args[2] == "--timing")):
+        verify(model, seq, player)
+        print("Bound " + path + " into TimelinePanelState (.flseq v3); open Flint Studio Timeline panel for interactive editing.")
+        return
+    raise Error("Expected --check or --shot FRAME.png PHASE")

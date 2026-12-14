@@ -1572,6 +1572,13 @@ struct StudioCoopBridge(Movable):
             var tw = decode_tweak_payload(inv_op.payload)
             if tw[0]:
                 self.synced_tweaks[tw[1]] = tw[2]
+        elif inv_op.op_kind == EDLT_OP_PATCH_META:
+            var st_m = self.oplog.get_entity(inv_op.entity_id)
+            if st_m[0]:
+                self.entity_meta_names[inv_op.entity_id] = st_m[1].meta_name
+            else:
+                var pb = inv_op.payload.copy()
+                self.entity_meta_names[inv_op.entity_id] = String(unsafe_from_utf8=pb) if len(pb) > 0 else String("")
         elif inv_op.op_kind == EDLT_OP_PATCH_COMPONENT:
             var bin_chk = is_binary_component_payload(inv_op.payload)
             if bin_chk[0]:
@@ -1639,6 +1646,115 @@ struct StudioCoopBridge(Movable):
             start += enc[1]
         return batches^
 
+    def apply_verified_remote_op(mut self, mut world: World, op: CoopOp) -> Bool:
+        """Applies an already-authenticated `EDLT` v2 op (merged into `self.oplog`) across all 9
+        op kinds — including generic binary `BCMP` components, `EDLT_OP_PATCH_META`,
+        `EDLT_OP_ENV_PATCH`, `EDLT_OP_TWEAK_SET`, spawn/despawn, reparent, transform, and material."""
+        if op.op_kind == EDLT_OP_PATCH_COMPONENT:
+            var bin_chk = is_binary_component_payload(op.payload)
+            if bin_chk[0]:
+                self.pending_binary_component_applies.append((op.entity_id, bin_chk[1], op.payload.copy()))
+                return True
+            var dec_c = decode_component_patch_payload(op.payload)
+            if dec_c[0]:
+                var pkey = String(op.entity_id) + ":" + dec_c[1]
+                var prev_hlc = self.component_patch_hlcs.get(pkey)
+                if (not prev_hlc) or (op.hlc > prev_hlc.value()):
+                    self.component_patches[pkey] = dec_c[2]
+                    self.component_patch_hlcs[pkey] = op.hlc
+                    self.pending_component_applies.append((op.entity_id, dec_c[1], dec_c[2]))
+                    return True
+            return False
+
+        if op.op_kind == EDLT_OP_ENV_PATCH:
+            var eb = self.oplog.env_patch_blob.copy()
+            self.latest_env_patch = String(unsafe_from_utf8=eb) if len(eb) > 0 else String("")
+            return True
+
+        if op.op_kind == EDLT_OP_TWEAK_SET:
+            var tw = decode_tweak_payload(op.payload)
+            if tw[0]:
+                var win_val = tw[2]
+                for ti in range(len(self.oplog.tweaks_keys)):
+                    if self.oplog.tweaks_keys[ti] == tw[1]:
+                        win_val = self.oplog.tweaks_vals[ti]
+                        break
+                self.synced_tweaks[tw[1]] = win_val
+                return True
+            return False
+
+        var st = self.oplog.get_entity(op.entity_id)
+        if not st[0]:
+            return False
+
+        if op.op_kind == EDLT_OP_SPAWN:
+            var existing = self.coop_to_entity.get(op.entity_id)
+            var e = Entity.from_bits(existing.value()) if existing else Entity()
+            if (not e.valid()) or (not world.is_alive(e)):
+                if st[1].alive:
+                    e = world.spawn()
+                    self.bind_entity(e, op.entity_id)
+            if e.valid() and world.is_alive(e):
+                _ = world.insert[LocalTransform](e, LocalTransform(st[1].pos, st[1].rot, st[1].scale))
+                return True
+            return False
+
+        var target_bits = self.coop_to_entity.get(op.entity_id)
+        if not target_bits:
+            if op.op_kind == EDLT_OP_PATCH_META:
+                self.entity_meta_names[op.entity_id] = st[1].meta_name
+                return True
+            return False
+        var e = Entity.from_bits(target_bits.value())
+
+        if op.op_kind == EDLT_OP_DESPAWN:
+            if not st[1].alive and e.valid() and world.is_alive(e):
+                _ = world.despawn(e)
+                return True
+        elif op.op_kind == EDLT_OP_REPARENT:
+            if e.valid() and world.is_alive(e):
+                if st[1].parent_id == 0:
+                    _ = clear_parent(world, e)
+                    return True
+                var pbits = self.coop_to_entity.get(st[1].parent_id)
+                if pbits:
+                    var pe = Entity.from_bits(pbits.value())
+                    if pe.valid() and world.is_alive(pe):
+                        _ = set_parent(world, e, pe)
+                        return True
+        elif op.op_kind == EDLT_OP_PATCH_META:
+            self.entity_meta_names[op.entity_id] = st[1].meta_name
+            return True
+        elif op.op_kind == EDLT_OP_PATCH_TRANSFORM:
+            var win_op = CoopOp(
+                st[1].transform_hlc,
+                EDLT_OP_PATCH_TRANSFORM,
+                op.actor_kind,
+                op.entity_id,
+                0,
+                FIELD_MASK_TRANSFORM_ALL,
+                encode_transform_payload(st[1].pos, st[1].rot, st[1].scale),
+            )
+            return apply_coop_edlt_v2_to_world(world, e, win_op)
+        elif op.op_kind == EDLT_OP_PATCH_MATERIAL:
+            var win_op = CoopOp(
+                st[1].material_hlc,
+                EDLT_OP_PATCH_MATERIAL,
+                op.actor_kind,
+                op.entity_id,
+                0,
+                FIELD_MASK_MAT_ALL,
+                encode_material_payload(
+                    st[1].base_color,
+                    st[1].roughness,
+                    st[1].metallic,
+                    st[1].emissive,
+                    st[1].opacity,
+                ),
+            )
+            return apply_coop_edlt_v2_to_world(world, e, win_op)
+        return False
+
     def ingest_remote_batch(
         mut self, mut world: World, batch_bytes: List[UInt8], physical_ms: UInt64
     ) -> Int:
@@ -1668,113 +1784,8 @@ struct StudioCoopBridge(Movable):
                     self.noise_auth_rejected += 1
                 continue
             self.remote_ops_applied += 1
-
-            if op.op_kind == EDLT_OP_PATCH_COMPONENT:
-                var bin_chk = is_binary_component_payload(op.payload)
-                if bin_chk[0]:
-                    self.pending_binary_component_applies.append((op.entity_id, bin_chk[1], op.payload.copy()))
-                    applied += 1
-                    continue
-                var dec_c = decode_component_patch_payload(op.payload)
-                if dec_c[0]:
-                    var pkey = String(op.entity_id) + ":" + dec_c[1]
-                    var prev_hlc = self.component_patch_hlcs.get(pkey)
-                    if (not prev_hlc) or (op.hlc > prev_hlc.value()):
-                        self.component_patches[pkey] = dec_c[2]
-                        self.component_patch_hlcs[pkey] = op.hlc
-                        self.pending_component_applies.append((op.entity_id, dec_c[1], dec_c[2]))
-                        applied += 1
-                continue
-
-            if op.op_kind == EDLT_OP_ENV_PATCH:
-                var eb = self.oplog.env_patch_blob.copy()
-                self.latest_env_patch = String(unsafe_from_utf8=eb) if len(eb) > 0 else String("")
+            if self.apply_verified_remote_op(world, op):
                 applied += 1
-                continue
-
-            if op.op_kind == EDLT_OP_TWEAK_SET:
-                var tw = decode_tweak_payload(op.payload)
-                if tw[0]:
-                    # Sync winning LWW value from oplog
-                    var win_val = tw[2]
-                    for ti in range(len(self.oplog.tweaks_keys)):
-                        if self.oplog.tweaks_keys[ti] == tw[1]:
-                            win_val = self.oplog.tweaks_vals[ti]
-                            break
-                    self.synced_tweaks[tw[1]] = win_val
-                    applied += 1
-                continue
-
-            var st = self.oplog.get_entity(op.entity_id)
-            if not st[0]:
-                continue
-
-            if op.op_kind == EDLT_OP_SPAWN:
-                var existing = self.coop_to_entity.get(op.entity_id)
-                var e = Entity.from_bits(existing.value()) if existing else Entity()
-                if (not e.valid()) or (not world.is_alive(e)):
-                    if st[1].alive:
-                        e = world.spawn()
-                        self.bind_entity(e, op.entity_id)
-                if e.valid() and world.is_alive(e):
-                    _ = world.insert[LocalTransform](e, LocalTransform(st[1].pos, st[1].rot, st[1].scale))
-                    applied += 1
-                continue
-
-            var target_bits = self.coop_to_entity.get(op.entity_id)
-            if not target_bits:
-                continue
-            var e = Entity.from_bits(target_bits.value())
-
-            if op.op_kind == EDLT_OP_DESPAWN:
-                if not st[1].alive and e.valid() and world.is_alive(e):
-                    _ = world.despawn(e)
-                    applied += 1
-            elif op.op_kind == EDLT_OP_REPARENT:
-                if e.valid() and world.is_alive(e):
-                    if st[1].parent_id == 0:
-                        _ = clear_parent(world, e)
-                        applied += 1
-                    else:
-                        var pbits = self.coop_to_entity.get(st[1].parent_id)
-                        if pbits:
-                            var pe = Entity.from_bits(pbits.value())
-                            if pe.valid() and world.is_alive(pe):
-                                _ = set_parent(world, e, pe)
-                                applied += 1
-            elif op.op_kind == EDLT_OP_PATCH_META:
-                self.entity_meta_names[op.entity_id] = st[1].meta_name
-                applied += 1
-            elif op.op_kind == EDLT_OP_PATCH_TRANSFORM:
-                var win_op = CoopOp(
-                    st[1].transform_hlc,
-                    EDLT_OP_PATCH_TRANSFORM,
-                    op.actor_kind,
-                    op.entity_id,
-                    0,
-                    FIELD_MASK_TRANSFORM_ALL,
-                    encode_transform_payload(st[1].pos, st[1].rot, st[1].scale),
-                )
-                if apply_coop_edlt_v2_to_world(world, e, win_op):
-                    applied += 1
-            elif op.op_kind == EDLT_OP_PATCH_MATERIAL:
-                var win_op = CoopOp(
-                    st[1].material_hlc,
-                    EDLT_OP_PATCH_MATERIAL,
-                    op.actor_kind,
-                    op.entity_id,
-                    0,
-                    FIELD_MASK_MAT_ALL,
-                    encode_material_payload(
-                        st[1].base_color,
-                        st[1].roughness,
-                        st[1].metallic,
-                        st[1].emissive,
-                        st[1].opacity,
-                    ),
-                )
-                if apply_coop_edlt_v2_to_world(world, e, win_op):
-                    applied += 1
         return applied
 
     def upsert_remote_presence(mut self, presence: CoopPeerPresence):

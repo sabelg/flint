@@ -270,14 +270,76 @@ def test_graph_inspector_and_timeline_fixes() raises:
 
 
 def test_motion_editor_migrated_off_wayland() raises:
+    # #102 / #103: motion_editor.mojo retired to a <50-line thin forwarding shim over TimelinePanelState
     var raw = read_bytes("src/flint/studio/motion_editor.mojo")
     assert_true(len(raw) > 0)
     var text = String(unsafe_from_utf8=raw)
+    var line_count = len(text.split("\n"))
+    assert_true(line_count <= 50, "motion_editor.mojo must be a <50-line thin shim, got " + String(line_count))
     assert_true(text.find("WaylandWindow") < 0, "motion_editor.mojo must not reference WaylandWindow directly")
-    assert_true(text.find("WindowStateResource") >= 0, "motion_editor.mojo must use WindowStateResource")
-    assert_true(text.find("WindowPlugin") >= 0, "motion_editor.mojo must use WindowPlugin")
-    assert_true(text.find("NativeAudio") < 0, "motion_editor.mojo must be migrated off legacy NativeAudio")
-    assert_true(text.find("AudioServer") >= 0, "motion_editor.mojo must use AudioServer")
+    assert_true(text.find("NativeAudio") < 0, "motion_editor.mojo must not reference legacy NativeAudio")
+    assert_true(text.find("EmbeddedIde") < 0, "motion_editor.mojo must not duplicate EmbeddedIde loop")
+    assert_true(text.find("flint.studio.timeline_panel") >= 0, "motion_editor.mojo must forward to timeline_panel")
+    assert_true(text.find("run_motion_timeline_cli") >= 0, "motion_editor.mojo must forward run_motion_editor")
+
+    # Unified MotionCues editing + scrub + crossed + .flseq v3 round-trip directly in TimelinePanelState
+    var tl = TimelinePanelState("UnifiedMotionCues", 30, Float32(4.0))
+    var c0 = tl.add_motion_cue(15, 1, "ImpactHit")
+    var c1 = tl.add_motion_cue(6, 0, "FootStep")
+    assert_equal(c0, 0)
+    assert_equal(c1, 0, "cues must stay sorted by frame")
+    assert_equal(len(tl.motion_cue_frames), 2)
+    assert_equal(tl.motion_cue_frames[0], 6)
+    assert_equal(tl.motion_cue_frames[1], 15)
+    var moved = tl.move_motion_cue(0, 24)
+    assert_equal(moved, 1, "moving frame 6 -> 24 must re-sort past frame 15")
+    assert_equal(tl.motion_cue_frames[0], 15)
+    assert_equal(tl.motion_cue_frames[1], 24)
+    assert_true(tl.set_motion_overlap(Float32(0.4)))
+    assert_true(tl.scrub_to_motion_cue(1))
+    assert_true(abs(tl.playhead_sec - Float32(24.0 / 30.0)) < Float32(1.0e-3))
+    var crossed = tl.crossed_motion_cues(Float32(0.0), Float32(0.6))
+    assert_equal(len(crossed), 1)
+    assert_equal(crossed[0], 0)
+    var flseq_j = tl.to_flseq_json()
+    assert_true(flseq_j.find('"motion_cues"') >= 0, ".flseq v3 must serialize motion_cues")
+    var tl_rt = TimelinePanelState()
+    assert_true(tl_rt.load_flseq_json(flseq_j))
+    assert_equal(len(tl_rt.motion_cue_frames), 2)
+    assert_equal(tl_rt.motion_cue_frames[0], 15)
+    assert_equal(tl_rt.motion_cue_frames[1], 24)
+    assert_true(abs(tl_rt.motion_overlap - Float32(0.4)) < Float32(0.02))
+    assert_true(tl_rt.delete_motion_cue(0))
+    assert_equal(len(tl_rt.motion_cue_frames), 1)
+    assert_equal(tl_rt.motion_cue_frames[0], 24)
+
+
+def test_v15g_studio_modularization_and_quick_wins() raises:
+    # 1. #100 / #101: studio_app.mojo decomposed into studio_ecs_sync, studio_pie, studio_ai_jobs
+    var app_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_app.mojo"))
+    var app_lines = len(app_txt.split("\n"))
+    assert_true(app_lines < 14000, "studio_app.mojo must be decomposed below 14k LOC, got " + String(app_lines))
+    assert_true(app_txt.find("from flint.studio.studio_ecs_sync import") >= 0)
+    assert_true(app_txt.find("from flint.studio.studio_pie import") >= 0)
+    assert_true(app_txt.find("from flint.studio.studio_ai_jobs import") >= 0)
+    assert_true(len(read_bytes("src/flint/studio/studio_ecs_sync.mojo")) > 20000)
+    assert_true(len(read_bytes("src/flint/studio/studio_pie.mojo")) > 10000)
+    assert_true(len(read_bytes("src/flint/studio/studio_ai_jobs.mojo")) > 15000)
+
+    # 2. #045: mcp_runtime.mojo migrated off BatchedRigidWorld onto GpuFeatherstoneBatchedWorld
+    var rt_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/mcp_runtime.mojo"))
+    assert_true(rt_txt.find("BatchedRigidWorld") < 0, "#045: mcp_runtime.mojo must not reference legacy BatchedRigidWorld")
+    assert_true(rt_txt.find("GpuFeatherstoneBatchedWorld") >= 0, "#045: mcp_runtime.mojo must use GpuFeatherstoneBatchedWorld")
+
+    # 3. #024: studio_ui_panels.mojo wires attach_profile_timeline
+    var ui_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_ui_panels.mojo"))
+    assert_true(ui_txt.find("attach_profile_timeline") >= 0, "#024: studio_ui_panels.mojo must wire attach_profile_timeline")
+
+    # 4. #090: canonical SigLIP cache path .flint/gen/.siglip_*.flsg across studio_mcp_handlers.mojo
+    var mcp_txt = String(unsafe_from_utf8=read_bytes("src/flint/studio/studio_mcp_handlers.mojo"))
+    assert_true(mcp_txt.find("canonical_siglip_cache_path") >= 0)
+    assert_true(mcp_txt.find('assets_dir + "/.siglip_"') < 0, "#090: assets_dir must not host stray .siglip_ cache")
+    assert_true(mcp_txt.find('runs_dir + "/.siglip_"') < 0, "#090: runs_dir must not host stray .siglip_ cache")
 
 
 def test_viewport_controller_box_pick_and_ortho() raises:
@@ -921,4 +983,5 @@ def main() raises:
     test_v8_studio_tracks_1_2_3()
     test_v9_creative_audio_code_timeline_kimodo_cutover()
     test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym()
-    print("[PASS] test_flint_v5_studio_v7_modularization (all 11 Stream F + v8 + v9 + v10 audit groups verified)")
+    test_v15g_studio_modularization_and_quick_wins()
+    print("[PASS] test_flint_v5_studio_v7_modularization (all 12 Stream F + v8..v15-G audit groups verified)")

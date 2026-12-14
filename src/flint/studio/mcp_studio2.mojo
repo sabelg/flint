@@ -728,10 +728,13 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
                 web_h = wimg.height
     elif mem_root.byte_length() > 0:
         var cached_web_path = mem_root + "/.flint/web_preview.png"
-        if not studio.load_web_preview_from_png(cached_web_path):
+        var cached_hash_path = mem_root + "/.flint/web_preview.hash"
+        var cur_web_hash = studio.compute_web_preview_state_hash(cap_w, cap_h)
+        if not studio.load_web_preview_from_png(cached_web_path, cur_web_hash, cached_hash_path):
             var web_sw = _render_studio_software_preview(studio, cap_w, cap_h)
             _ = cache_web_preview_png(cached_web_path, web_sw.pixels, web_sw.width, web_sw.height)
-            studio.set_web_preview_pixels(web_sw.pixels, web_sw.width, web_sw.height)
+            _ = FlintStudioState.write_web_preview_hash(cached_hash_path, cur_web_hash)
+            studio.set_web_preview_pixels(web_sw.pixels, web_sw.width, web_sw.height, cur_web_hash)
         if len(studio.last_web_preview_pixels) >= studio.last_web_preview_w * studio.last_web_preview_h and studio.last_web_preview_w > 0 and studio.last_web_preview_h > 0:
             web_px = studio.last_web_preview_pixels.copy()
             web_w = studio.last_web_preview_w

@@ -86,10 +86,11 @@ from flint.input.input_map import (
 )
 from flint.input.plugin import InputStateResource
 from flint.ml.flintgym import (
-    GYM_ACT_DIM,
-    GYM_DEFAULT_HIDDEN,
-    GYM_OBS_DIM,
-    BatchedRigidWorld,
+    GYM_V2_3DOF_OBS_DIM,
+    GYM_V2_ACT_DIM,
+    GYM_V2_HIDDEN,
+    BatchedColliderSpec,
+    GpuFeatherstoneBatchedWorld,
     NeuralPolicyComponent,
 )
 from flint.studio.flintgym_panel import FlintGymPanelState
@@ -629,7 +630,7 @@ def _tool_pie_run_playtest(
     var rl_policy_loaded = False
     var rl_res = _RlPlaytestRollout()
     if is_rl_mode:
-        var rl_pol = NeuralPolicyComponent(GYM_OBS_DIM, GYM_DEFAULT_HIDDEN, GYM_ACT_DIM)
+        var rl_pol = NeuralPolicyComponent(GYM_V2_3DOF_OBS_DIM, GYM_V2_HIDDEN, GYM_V2_ACT_DIM)
         if rl_policy_path.byte_length() > 0:
             try:
                 var pol_abs = _sanitize_workspace_path(workspace_root, rl_policy_path)
@@ -1333,11 +1334,29 @@ def _run_flintgym_rl_playtest_rollout(
             obs_min.append(ab[0])
             obs_max.append(ab[1])
 
-    # Drive real BatchedRigidWorld + NeuralPolicyComponent across `na` arenas
-    var gym = BatchedRigidWorld(na)
-    var step_acts = List[Float32](length=na * GYM_ACT_DIM, fill=Float32(0.0))
-    var obs_row = List[Float32](length=GYM_OBS_DIM, fill=Float32(0.0))
-    var act_row = List[Float32](length=GYM_ACT_DIM, fill=Float32(0.0))
+    # Drive canonical GpuFeatherstoneBatchedWorld + NeuralPolicyComponent across `na` arenas (#045)
+    var cols = List[BatchedColliderSpec]()
+    cols.append(BatchedColliderSpec.ground_plane(studio.ground_plane_y if studio.has_ground_plane else Float32(0.0)))
+    var max_cols = min(len(obs_min), 31)
+    for ci in range(max_cols):
+        var c = (obs_min[ci] + obs_max[ci]) * Float32(0.5)
+        var h = (obs_max[ci] - obs_min[ci]) * Float32(0.5)
+        cols.append(BatchedColliderSpec.box(c.x, c.y, c.z, h.x, h.y, h.z))
+    var act_dim = max(3, policy.act_dim)
+    var gym = GpuFeatherstoneBatchedWorld(
+        num_envs=na,
+        num_dofs=act_dim,
+        colliders=cols,
+        dt=dt,
+        substeps=2,
+        use_free_base=True,
+    )
+    var gym_dofs = gym.num_dofs
+    var pol_obs_dim = max(1, policy.obs_dim)
+    var pol_act_dim = max(3, policy.act_dim)
+    var step_acts = List[Float32](length=na * gym_dofs, fill=Float32(0.0))
+    var obs_row = List[Float32](length=pol_obs_dim, fill=Float32(0.0))
+    var act_row = List[Float32](length=pol_act_dim, fill=Float32(0.0))
 
     var ax = List[Float32](length=na, fill=start_pos.x)
     var ay = List[Float32](length=na, fill=start_pos.y)
@@ -1349,11 +1368,15 @@ def _run_flintgym_rl_playtest_rollout(
     var traj = List[Vec3](length=na * steps, fill=Vec3())
 
     var fail_arena = -1
+    var copy_obs = min(pol_obs_dim, GYM_V2_3DOF_OBS_DIM)
+    var copy_act = min(pol_act_dim, gym_dofs)
     for tk in range(steps):
         for a in range(na):
-            var base_o = a * GYM_OBS_DIM
-            for k in range(GYM_OBS_DIM):
+            var base_o = a * GYM_V2_3DOF_OBS_DIM
+            for k in range(copy_obs):
                 obs_row[k] = gym.obs[base_o + k]
+            for k in range(copy_obs, pol_obs_dim):
+                obs_row[k] = Float32(0.0)
             policy.evaluate_into(obs_row, act_row)
 
             # Deterministic per-arena exploration / adversarial heading bias fused with policy output
@@ -1365,8 +1388,8 @@ def _run_flintgym_rl_playtest_rollout(
             var vz = (dir_z / dlen) * move_speed * (Float32(1.35) if adversarial else Float32(1.0))
             var vy = Float32(1.0) if (act_row[2] > Float32(0.35) or (adversarial and (tk % 9 == 0))) else Float32(0.0)
             traj[a * steps + tk] = Vec3(vx, vy, vz)
-            for k in range(GYM_ACT_DIM):
-                step_acts[a * GYM_ACT_DIM + k] = act_row[k]
+            for k in range(copy_act):
+                step_acts[a * gym_dofs + k] = act_row[k]
 
             var nx = ax[a] + vx * dt
             var nz = az[a] + vz * dt

@@ -319,6 +319,14 @@ from flint.studio.mcp_studio2 import (
     dispatch_mcp_studio2_tool,
 )
 
+def canonical_siglip_cache_path(workspace_root: String, model_name: String) -> String:
+    """Returns the canonical workspace SigLIP AssetIndex cache path `.flint/gen/.siglip_<model>.flsg` (`#090`)."""
+    var base = workspace_root if workspace_root.byte_length() > 0 else String(".")
+    var gen_dir = base + "/.flint/gen"
+    _ = make_dirs(gen_dir)
+    return gen_dir + "/.siglip_" + model_name + ".flsg"
+
+
 def _extract_markdown_section(md: String, section_query: String) -> String:
     """Returns a section-indexed table of contents + requested section (or full doc when `section_query` is empty)."""
     var q = String(section_query.strip()).lower()
@@ -1303,14 +1311,14 @@ struct McpServerV2(Movable, McpTransportHandler):
         # Also flush any pending creative AssetIndex refresh triggered by `place_creative_result`
         # and persist to disk BEFORE clearing `creative_asset_index_dirty`.
         if studio.creative_asset_index_dirty and self.siglip:
-            var runs_dir = (
-                (studio.project_root + "/.flint/gen")
+            var root_dir = (
+                studio.project_root
                 if studio.project_root.byte_length() > 0
-                else (self.workspace_root + "/.flint/gen")
+                else self.workspace_root
             )
+            var runs_dir = root_dir + "/.flint/gen"
             try:
-                _ = make_dirs(runs_dir)
-                var cache = runs_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
+                var cache = canonical_siglip_cache_path(root_dir, self.siglip.value().name)
                 var index = AssetIndex.open(cache, self.siglip.value())
                 _ = index.update(self.siglip.value(), runs_dir)
                 if index.save(cache):
@@ -1467,7 +1475,7 @@ struct McpServerV2(Movable, McpTransportHandler):
             if raw_cache.byte_length() > 0:
                 cache = sanitize_output_path(self.workspace_root, raw_cache)
             else:
-                cache = assets_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
+                cache = canonical_siglip_cache_path(self.workspace_root, self.siglip.value().name)
             var index = AssetIndex.open(cache, self.siglip.value())
             var rep_json = String("null")
             if do_update:
@@ -1588,7 +1596,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 if self.siglip and artifact.endswith(".glb"):
                     try:
                         var runs_dir = sanitize_output_path(self.workspace_root, "creative/runs")
-                        var cache = runs_dir + "/.siglip_" + self.siglip.value().name + ".flsg"
+                        var cache = canonical_siglip_cache_path(self.workspace_root, self.siglip.value().name)
                         var index = AssetIndex.open(cache, self.siglip.value())
                         _ = index.update(self.siglip.value(), runs_dir)
                         indexed = index.save(cache)

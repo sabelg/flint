@@ -159,14 +159,67 @@ from flint.studio.exploded_view import (
     scene_or_glb_to_explainer_deck,
 )
 from flint.studio.motion_revision import revise_motion_asset
-from flint.studio.render_reel import ReelConfig, render_product_reel
+from flint.studio.render_reel import ReelConfig, render_product_reel, render_reel_frame
 from flint.studio.revision_artifacts import publish_revision_artifact, revision_digest
 from flint.studio.studio_app import FlintStudioState
-from flint.studio.video_render import VideoRenderConfig, render_programmatic_video
+from flint.studio.video_render import VideoRenderConfig, render_programmatic_video, write_mp4_video
 from flint.vfx.asset_bank import VfxAssetBank
 from flint.vfx.effect_tree import EffectTree
 from flint.vfx.executor import evaluate_vfx_checklist, execute_effect_tree
 from flint.vfx.recombine import recombine_effect_trees, vfx_preset_by_name
+
+
+def _collect_live_scene_meshes(
+    studio: FlintStudioState,
+) -> Tuple[List[NativeMesh], List[String], Int, Int]:
+    """Collects world-space transformed `NativeMesh` instances for all visible live Studio entities.
+    Returns `(meshes, names, resolved_real_mesh_count, total_triangles)`."""
+    var smeshes = List[NativeMesh]()
+    var snames = List[String]()
+    var resolved_live_meshes = 0
+    var live_triangles = 0
+    for ei in range(len(studio.entities)):
+        if not studio.entities[ei].alive or not studio.entities[ei].visible:
+            continue
+        var ent = studio.entities[ei].copy()
+        var sx = ent.scale.x if abs(ent.scale.x) >= Float32(0.05) else (Float32(-0.05) if ent.scale.x < Float32(0.0) else Float32(0.05))
+        var sy = ent.scale.y if abs(ent.scale.y) >= Float32(0.05) else (Float32(-0.05) if ent.scale.y < Float32(0.0) else Float32(0.05))
+        var sz = ent.scale.z if abs(ent.scale.z) >= Float32(0.05) else (Float32(-0.05) if ent.scale.z < Float32(0.0) else Float32(0.05))
+        var res_m = _resolve_studio_entity_mesh(studio, ent.mesh_id, ent.mesh_handle.packed)
+        var used_real = res_m[0]
+        var m: NativeMesh
+        if used_real:
+            m = res_m[1].copy()
+            resolved_live_meshes += 1
+        else:
+            m = proc_box(abs(sx), abs(sy), abs(sz), bevel=Float32(0.0), smooth=False)
+        var q = ent.rotation.normalized()
+        var nv = len(m.positions) // 3
+        var has_nrm = len(m.normals) == nv * 3
+        var inv_sx = Float32(1.0) / sx
+        var inv_sy = Float32(1.0) / sy
+        var inv_sz = Float32(1.0) / sz
+        for vi in range(nv):
+            var lx = m.positions[vi * 3 + 0] * (sx if used_real else Float32(1.0))
+            var ly = m.positions[vi * 3 + 1] * (sy if used_real else Float32(1.0))
+            var lz = m.positions[vi * 3 + 2] * (sz if used_real else Float32(1.0))
+            var wp = q.rotate(Vec3(lx, ly, lz)) + ent.translation
+            m.positions[vi * 3 + 0] = wp.x
+            m.positions[vi * 3 + 1] = wp.y
+            m.positions[vi * 3 + 2] = wp.z
+            if has_nrm:
+                var nx = m.normals[vi * 3 + 0] * (inv_sx if used_real else Float32(1.0))
+                var ny = m.normals[vi * 3 + 1] * (inv_sy if used_real else Float32(1.0))
+                var nz = m.normals[vi * 3 + 2] * (inv_sz if used_real else Float32(1.0))
+                var wn = q.rotate(Vec3(nx, ny, nz)).normalized()
+                m.normals[vi * 3 + 0] = wn.x
+                m.normals[vi * 3 + 1] = wn.y
+                m.normals[vi * 3 + 2] = wn.z
+        live_triangles += m.triangle_count()
+        m.name = ent.name
+        smeshes.append(m^)
+        snames.append(ent.name)
+    return (smeshes^, snames^, resolved_live_meshes, live_triangles)
 
 
 def _mesh_half_extents(m: NativeMesh) -> Vec3:
@@ -468,51 +521,11 @@ def dispatch_mcp_assets_tool(
             source_tag = "cad:" + cad_preset
         elif scene_raw.byte_length() > 0:
             if scene_raw == "current" or scene_raw == "live":
-                var smeshes = List[NativeMesh]()
-                var snames = List[String]()
-                for ei in range(len(studio.entities)):
-                    if not studio.entities[ei].alive or not studio.entities[ei].visible:
-                        continue
-                    var ent = studio.entities[ei].copy()
-                    var sx = ent.scale.x if abs(ent.scale.x) >= Float32(0.05) else (Float32(-0.05) if ent.scale.x < Float32(0.0) else Float32(0.05))
-                    var sy = ent.scale.y if abs(ent.scale.y) >= Float32(0.05) else (Float32(-0.05) if ent.scale.y < Float32(0.0) else Float32(0.05))
-                    var sz = ent.scale.z if abs(ent.scale.z) >= Float32(0.05) else (Float32(-0.05) if ent.scale.z < Float32(0.0) else Float32(0.05))
-                    var res_m = _resolve_studio_entity_mesh(studio, ent.mesh_id, ent.mesh_handle.packed)
-                    var used_real = res_m[0]
-                    var m: NativeMesh
-                    if used_real:
-                        m = res_m[1].copy()
-                        resolved_live_meshes += 1
-                    else:
-                        m = proc_box(abs(sx), abs(sy), abs(sz), bevel=Float32(0.0), smooth=False)
-                    var q = ent.rotation.normalized()
-                    var nv = len(m.positions) // 3
-                    var has_nrm = len(m.normals) == nv * 3
-                    var inv_sx = Float32(1.0) / sx
-                    var inv_sy = Float32(1.0) / sy
-                    var inv_sz = Float32(1.0) / sz
-                    for vi in range(nv):
-                        var lx = m.positions[vi * 3 + 0] * (sx if used_real else Float32(1.0))
-                        var ly = m.positions[vi * 3 + 1] * (sy if used_real else Float32(1.0))
-                        var lz = m.positions[vi * 3 + 2] * (sz if used_real else Float32(1.0))
-                        var wp = q.rotate(Vec3(lx, ly, lz)) + ent.translation
-                        m.positions[vi * 3 + 0] = wp.x
-                        m.positions[vi * 3 + 1] = wp.y
-                        m.positions[vi * 3 + 2] = wp.z
-                        if has_nrm:
-                            var nx = m.normals[vi * 3 + 0] * (inv_sx if used_real else Float32(1.0))
-                            var ny = m.normals[vi * 3 + 1] * (inv_sy if used_real else Float32(1.0))
-                            var nz = m.normals[vi * 3 + 2] * (inv_sz if used_real else Float32(1.0))
-                            var wn = q.rotate(Vec3(nx, ny, nz)).normalized()
-                            m.normals[vi * 3 + 0] = wn.x
-                            m.normals[vi * 3 + 1] = wn.y
-                            m.normals[vi * 3 + 2] = wn.z
-                    live_triangles += m.triangle_count()
-                    m.name = ent.name
-                    smeshes.append(m^)
-                    snames.append(ent.name)
+                var live_col = _collect_live_scene_meshes(studio)
+                resolved_live_meshes = live_col[2]
+                live_triangles = live_col[3]
                 var nm = title_override if title_override.byte_length() > 0 else studio.scene.name
-                deck = scene_or_glb_to_explainer_deck(nm, smeshes, snames)
+                deck = scene_or_glb_to_explainer_deck(nm, live_col[0], live_col[1])
                 source_tag = "scene:live"
             else:
                 try:
@@ -1399,20 +1412,26 @@ def dispatch_mcp_assets_tool(
         )
     if tool_name == "studio.render_product_reel":
         var raw_glb = doc.text(doc.object_get(args_node, "glb_path"), "")
+        var raw_scene = doc.text(doc.object_get(args_node, "scene_path"), "")
         var preset = doc.text(doc.object_get(args_node, "preset"), "torus")
         var w = max(64, min(720, doc.integer(doc.object_get(args_node, "width"), 224)))
         var h = max(64, min(720, doc.integer(doc.object_get(args_node, "height"), 168)))
         var fps = max(5, min(60, doc.integer(doc.object_get(args_node, "fps"), 24)))
-        var frames = max(8, min(180, doc.integer(doc.object_get(args_node, "frames"), 32)))
+        var frames = max(4, min(180, doc.integer(doc.object_get(args_node, "frames"), 32)))
         var raw_gif = doc.text(doc.object_get(args_node, "gif_out"), "")
         var raw_y4m = doc.text(doc.object_get(args_node, "y4m_out"), "")
         var raw_mp4 = doc.text(doc.object_get(args_node, "mp4_out"), "")
+        var codec_str = doc.text(doc.object_get(args_node, "codec"), "avc1")
+        var use_avc1 = doc.boolean(doc.object_get(args_node, "use_avc1"), codec_str != "mp4v")
+        var mp4_with_audio = doc.boolean(doc.object_get(args_node, "mp4_with_audio"), True)
         var raw_html = doc.text(doc.object_get(args_node, "html_out"), "")
         var raw_beats = doc.text(doc.object_get(args_node, "beats_out"), "")
         var raw_tl = doc.text(doc.object_get(args_node, "timeline_png_out"), "")
 
         var src_mesh: NativeMesh
         var src_label = String("preset:") + preset
+        var live_meshes = 0
+        var live_tris = 0
         if raw_glb.byte_length() > 0:
             var safe_glb: String
             try:
@@ -1424,6 +1443,42 @@ def dispatch_mcp_assets_tool(
                 return (True, True, '{"ok":false,"error":' + json_quote("failed to load glb: " + raw_glb) + "}")
             src_mesh = mdl.meshes[0].copy() if len(mdl.meshes) == 1 else proc_merge(mdl.meshes)
             src_label = "glb:" + raw_glb
+        elif raw_scene.byte_length() > 0:
+            if raw_scene == "live" or raw_scene == "current":
+                var live_col = _collect_live_scene_meshes(studio)
+                live_meshes = live_col[2]
+                live_tris = live_col[3]
+                if len(live_col[0]) == 0:
+                    src_mesh = proc_box(Float32(1.0), Float32(1.0), Float32(1.0), bevel=Float32(0.05), smooth=True)
+                elif len(live_col[0]) == 1:
+                    src_mesh = live_col[0][0].copy()
+                else:
+                    src_mesh = proc_merge(live_col[0])
+                src_label = "scene:live"
+            else:
+                var safe_sc: String
+                try:
+                    safe_sc = _sanitize_workspace_path(workspace_root, raw_scene, allow_root_dir=False)
+                except e:
+                    return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected scene_path: " + String(e)) + "}")
+                if safe_sc.endswith(".glb") or safe_sc.endswith(".gltf"):
+                    var mdl = load_native_glb(safe_sc)
+                    if len(mdl.meshes) == 0:
+                        return (True, True, '{"ok":false,"error":' + json_quote("failed to load scene glb: " + raw_scene) + "}")
+                    src_mesh = mdl.meshes[0].copy() if len(mdl.meshes) == 1 else proc_merge(mdl.meshes)
+                else:
+                    var sdeck = flscn_scene_to_explainer_deck(safe_sc)
+                    var smeshes = List[NativeMesh]()
+                    for pi in range(len(sdeck.parts)):
+                        if len(sdeck.parts[pi].mesh.positions) > 0:
+                            smeshes.append(sdeck.parts[pi].mesh.copy())
+                    if len(smeshes) == 0:
+                        src_mesh = proc_box(Float32(1.0), Float32(1.0), Float32(1.0), bevel=Float32(0.05), smooth=True)
+                    elif len(smeshes) == 1:
+                        src_mesh = smeshes[0].copy()
+                    else:
+                        src_mesh = proc_merge(smeshes)
+                src_label = "scene:" + raw_scene
         elif preset == "torus":
             src_mesh = proc_torus(Float32(1.0), Float32(0.35), 28, 14, True)
         elif preset == "torus_knot":
@@ -1459,12 +1514,38 @@ def dispatch_mcp_assets_tool(
         except e:
             return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected reel output path: " + String(e)) + "}")
 
-        var rres = render_product_reel(src_mesh, ReelConfig(src_label, w, h, fps, frames), gif_p, y4m_p, html_p, beats_p, tl_p, mp4_p)
+        var rres = render_product_reel(
+            src_mesh,
+            ReelConfig(src_label, w, h, fps, frames),
+            gif_p,
+            y4m_p,
+            html_p,
+            beats_p,
+            tl_p,
+            mp4_p if use_avc1 else String(""),
+            mp4_with_audio=mp4_with_audio,
+        )
+        if (not use_avc1) and mp4_p.byte_length() > 0:
+            var pdir = parent_directory(mp4_p)
+            if pdir.byte_length() > 0:
+                _ = make_dirs(pdir)
+            var mp4v_frames = List[List[UInt32]](capacity=frames)
+            for fi in range(frames):
+                var t = Float32(fi) / Float32(max(1, frames - 1))
+                mp4v_frames.append(render_reel_frame(src_mesh, t, w, h))
+            var mres = write_mp4_video(mp4_p, mp4v_frames, w, h, fps, 80)
+            rres.wrote_mp4 = mres[0]
+            rres.mp4_bytes = mres[1]
         return (
             True,
             False,
             '{"ok":' + ("true" if rres.ok else "false")
             + ',"source":' + json_quote(src_label)
+            + ',"codec":' + json_quote("avc1" if use_avc1 else "mp4v")
+            + ',"use_avc1":' + ("true" if use_avc1 else "false")
+            + ',"mp4_with_audio":' + ("true" if mp4_with_audio else "false")
+            + ',"live_meshes":' + String(live_meshes)
+            + ',"live_triangles":' + String(live_tris)
             + ',"frames_rendered":' + String(rres.frames_rendered)
             + ',"detected_cuts":' + String(rres.detected_cuts)
             + ',"shot_count":' + String(rres.shot_count)
