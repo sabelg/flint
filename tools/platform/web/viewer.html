@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="es">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Visor Flint</title
+  ><style>
+    * {
+      box-sizing: border-box;
+    }
+    body {
+      margin: 0;
+      color: #f7f7ee;
+      background: #182724;
+      font: 14px system-ui;
+    }
+    main {
+      position: relative;
+      width: 100vw;
+      height: 100dvh;
+    }
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      touch-action: none;
+    }
+    aside,
+    footer {
+      position: absolute;
+      z-index: 3;
+      background: #142720df;
+      border: 1px solid #80978970;
+      border-radius: 6px;
+      padding: 8px 12px;
+      left: 12px;
+    }
+    aside {
+      top: 12px;
+    }
+    footer {
+      bottom: 12px;
+      max-width: 94vw;
+    }
+    button,
+    input,
+    select {
+      font: inherit;
+    }
+    button {
+      background: #d3e2cf;
+      color: #19392d;
+      border: 0;
+      border-radius: 3px;
+      padding: 4px 9px;
+    }
+    label {
+      margin-right: 5px;
+    }
+  </style>
+  <script type="importmap">
+    {
+      "imports": {
+        "three": "/three/build/three.module.js",
+        "three/addons/": "/three/examples/jsm/"
+      }
+    }
+  </script>
+  <main>
+    <canvas></canvas>
+    <aside>
+      <strong>Flint</strong> / <span id="label">Cargando modelo…</span>
+    </aside>
+    <footer>
+      <button id="frame">Encuadrar</button>
+      <label hidden id="anim"
+        >Apertura
+        <input id="progress" type="range" min="0" max="100" value="0" /></label
+      ><span id="proposal" hidden
+        ><button id="place">Colocar casa conceptual</button>
+        <button id="undo">Deshacer</button>
+        <button id="redo">Rehacer</button></span
+      ><span id="pick"></span>
+    </footer>
+  </main>
+  <script src="/renderer/v1/splats.js"></script>
+  <script type="module" src="/ui/viewer.js"></script>
+</html>

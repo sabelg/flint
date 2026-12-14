@@ -1,0 +1,97 @@
+{
+  "reference_faces": 183568,
+  "views": [
+    {
+      "source": "frame_00024.jpg",
+      "mask": 31815,
+      "no_triangle_original": 1145,
+      "lost_original_hits": 186
+    },
+    {
+      "source": "frame_00090.jpg",
+      "mask": 37567,
+      "no_triangle_original": 507,
+      "lost_original_hits": 343
+    },
+    {
+      "source": "frame_00154.jpg",
+      "mask": 23397,
+      "no_triangle_original": 293,
+      "lost_original_hits": 181
+    },
+    {
+      "source": "frame_00214.jpg",
+      "mask": 23542,
+      "no_triangle_original": 732,
+      "lost_original_hits": 81
+    },
+    {
+      "source": "frame_00278.jpg",
+      "mask": 34966,
+      "no_triangle_original": 966,
+      "lost_original_hits": 625
+    },
+    {
+      "source": "frame_00343.jpg",
+      "mask": 21179,
+      "no_triangle_original": 1073,
+      "lost_original_hits": 316
+    },
+    {
+      "source": "frame_00407.jpg",
+      "mask": 29040,
+      "no_triangle_original": 730,
+      "lost_original_hits": 312
+    },
+    {
+      "source": "frame_00467.jpg",
+      "mask": 22687,
+      "no_triangle_original": 628,
+      "lost_original_hits": 73
+    },
+    {
+      "source": "frame_00528.jpg",
+      "mask": 36463,
+      "no_triangle_original": 682,
+      "lost_original_hits": 609
+    },
+    {
+      "source": "frame_00590.jpg",
+      "mask": 37150,
+      "no_triangle_original": 800,
+      "lost_original_hits": 166
+    },
+    {
+      "source": "frame_00650.jpg",
+      "mask": 26681,
+      "no_triangle_original": 449,
+      "lost_original_hits": 473
+    },
+    {
+      "source": "frame_00716.jpg",
+      "mask": 29688,
+      "no_triangle_original": 713,
+      "lost_original_hits": 353
+    },
+    {
+      "source": "frame_00780.jpg",
+      "mask": 19267,
+      "no_triangle_original": 1345,
+      "lost_original_hits": 57
+    },
+    {
+      "source": "frame_00842.jpg",
+      "mask": 46543,
+      "no_triangle_original": 1094,
+      "lost_original_hits": 477
+    },
+    {
+      "source": "frame_00906.jpg",
+      "mask": 34329,
+      "no_triangle_original": 1228,
+      "lost_original_hits": 143
+    }
+  ],
+  "empty_native_rays_fraction": 0.02726088124072778,
+  "removed_ray_fraction": 0.00967392596310041
+}

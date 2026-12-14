@@ -6,6 +6,10 @@ Every subsystem — from direct Wayland/X11/DRM-KMS windowing, PipeWire/PulseAud
 
 ---
 
+## Automotive capture and reconstruction
+
+The [migration handoff](docs/AUTOMOTIVE_HANDOFF.md) covers the native capture tools, browser integration, reproducible 3DRealCar experiments and outstanding platform checks.
+
 ## 60-Second Onboarding (`flint` Global CLI)
 
 Install the global `flint` command from this checkout (or a GitHub Release SDK tarball) and publish your first interactive 3D web experience in 3 commands:

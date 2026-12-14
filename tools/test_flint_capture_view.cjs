@@ -1,0 +1,24 @@
+const assert = require('node:assert/strict');
+require('./flint_capture_view.js');
+(async () => {
+  const canvas = {style:{opacity:"1"}};
+  const removed = [], detached = [];
+  const model = {handles:[1], detailReady:Promise.resolve(), remove:()=>removed.push(1)};
+  const viewer = {loadModel:async()=>model, pickAt:(u,v)=>({point:[u,v,3]})};
+  global.fetch = async()=>new Response(new Uint8Array([1]));
+  global.FlintSplats = {attach:async()=>({dispose:()=>detached.push(1)})};
+  const controller = new AbortController();
+  const layer = await FlintCaptureView.load(viewer,canvas,{glb:'mesh',splat:'color',signal:controller.signal});
+  assert.deepEqual(layer.pickAt(.4,.7),{point:[.4,.7,3]});
+  assert.equal(canvas.style.opacity,'0');
+  controller.abort();
+  layer.dispose();
+  assert.equal(canvas.style.opacity,'1');
+  assert.equal(layer.pickAt(.4,.7),null);
+  assert.deepEqual([removed.length,detached.length],[1,1]);
+  global.FlintSplats.attach = async()=>{throw Error('decode failed')};
+  await assert.rejects(FlintCaptureView.load(viewer,canvas,{glb:'mesh',splat:'invalid'}),/decode failed/);
+  assert.equal(removed.length,2);
+  await assert.rejects(FlintCaptureView.load(viewer,canvas,{}),/requires/);
+  console.log('Capture view: hybrid picking, abort, error propagation and resource release passed');
+})().catch(error=>{console.error(error);process.exitCode=1});

@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="es">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  /><title>Flint · API v1</title
+  ><link rel="stylesheet" href="/ui/studio.css" />
+  <header>
+    <a class="brand" href="/">Flint<span> / API v1</span></a
+    ><a href="/v1/openapi.json">OpenAPI JSON</a>
+  </header>
+  <main>
+    <h1>Integrar Flint</h1>
+    <p>
+      El backend de tu aplicación usa
+      <code>Authorization: Bearer &lt;clave&gt;</code>. Envía originales como
+      bytes con su nombre y conserva los identificadores devueltos.
+    </p>
+    <ol>
+      <li>
+        Crea un proyecto y sube los archivos a
+        <code>/v1/projects/{project}/assets?name=...</code>.
+      </li>
+      <li>
+        Crea una captura con los identificadores de archivos, procedencia,
+        licencia y especialidad.
+      </li>
+      <li>
+        Envía el identificador de captura a <code>/reconstructions</code>,
+        <code>/analysis</code>, <code>/models</code> o
+        <code>/terrains</code> dentro del proyecto.
+      </li>
+      <li>
+        Consulta <code>/jobs/{job}</code>. Al terminar,
+        <code>result.files</code> contiene los identificadores de descarga.
+      </li>
+      <li>
+        Solicita <code>POST /jobs/{job}/viewer-ticket</code> y entrega la URL
+        del visor al navegador con el origen del servicio.
+      </li>
+    </ol>
+    <h2>Componente web</h2>
+    <pre>
+&lt;script src="FLINT_ORIGIN/sdk/v1/flint-viewer.js"&gt;&lt;/script&gt;
+&lt;flint-viewer id="vista"&gt;&lt;/flint-viewer&gt;
+&lt;script&gt;vista.src = urlDelVisor;&lt;/script&gt;</pre
+    >
+    <p>
+      Establece el atributo con
+      <code>vista.setAttribute("src", urlDelVisor)</code>. El componente emite
+      <code>flint-ready</code> y permite <code>frame()</code> y
+      <code>setPose(0.5)</code>.
+    </p>
+    <h2>Operaciones disponibles</h2>
+    <div id="routes"></div>
+  </main>
+  <script>
+    fetch("/v1/openapi.json")
+      .then((r) => r.json())
+      .then((d) => {
+        for (const [path, methods] of Object.entries(d.paths))
+          for (const [verb, op] of Object.entries(methods)) {
+            const row = document.createElement("p");
+            row.textContent =
+              verb.toUpperCase() + "  " + path + " — " + op.summary;
+            routes.appendChild(row);
+          }
+      });
+  </script>
+</html>

@@ -535,7 +535,7 @@ fn fs_water(inp: WaterVsOut) -> @location(0) vec4<f32> {
 }
 `;
 
-const FLINT_WEBGPU_POST_WGSL = /* wgsl */ `
+function buildWebGPUPostShader(captureColor) { return /* wgsl */ `
 struct PostParams {
   exposure_bloom_lut_ink: vec4<f32>,   // (exposure, bloom_strength, lut_strength, ink_strength)
   kuwahara_hatch_size: vec4<f32>,      // (kuwahara_strength, hatch_strength, inv_w, inv_h)
@@ -641,9 +641,9 @@ fn fs_post(inp: VsOut) -> @location(0) vec4<f32> {
     ldr = mix(ldr, ldr * ink_hatch, clamp(post.kuwahara_hatch_size.y, 0.0, 1.0));
   }
 
-  return vec4<f32>(ldr, 1.0);
+  return vec4<f32>(${captureColor ? "hdr" : "ldr"}, 1.0);
 }
-`;
+`; }
 
 function parseCubeLut3D(text) {
   if (typeof text !== "string" || !text.trim()) {
@@ -1462,7 +1462,7 @@ fn fs_main(inp: VertexOut) -> @location(0) vec4<f32> {
     let fog_col = frame.sky_horizon.rgb + frame.sun_color_env.rgb * (mie * frame.sun_dir_strength.w * 0.2);
     color = mix(color, fog_col, clamp(fog_t, 0.0, 0.92));
   }
-  return vec4<f32>(max(color, vec3<f32>(0.0)), opacity);
+  return vec4<f32>(${options.captureColor ? "base_color" : "max(color, vec3<f32>(0.0))"}, opacity);
 }
 `;
 
@@ -1747,6 +1747,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     usage: TEX_RENDER | TEX_BINDING,
   });
   const shadowView = shadowTexture.createView?.() || null;
+  // A sampled depth attachment cannot be bound in the pass that writes it.
+  // The shadow shader only reads frame/transform buffers, but WebGPU validates
+  // every resource in a bind group. Use a distinct depth view for that pass.
+  const shadowPassDummy = device.createTexture({
+    size: [1, 1, 1], format: "depth32float", usage: TEX_BINDING,
+  });
 
   function createSolidTexture(r, g, b, a) {
     const tex = device.createTexture({
@@ -1847,6 +1853,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
 
   let frameBindGroup = null;
   let frameReflBindGroup = null;
+  let shadowPassBindGroup = null;
   if (typeof device.createBindGroup === "function" && frameBindGroupLayout) {
     const fgEntries = [
       { binding: 0, resource: { buffer: frameBuffer } },
@@ -1870,6 +1877,11 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       layout: frameBindGroupLayout,
       entries: reflEntries,
     });
+    shadowPassBindGroup = device.createBindGroup({
+      layout: frameBindGroupLayout,
+      entries: fgEntries.map(entry => entry.binding === 6
+        ? { binding: 6, resource: shadowPassDummy.createView() } : entry),
+    });
   }
 
   // Compile core HDR post, bloom, cluster, shadow, sky, water, and particle shaders asynchronously
@@ -1892,7 +1904,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   let skinnedDrawBg = null;
   let clusterBindGroup = null;
   try {
-    const postMod = device.createShaderModule({ code: FLINT_WEBGPU_POST_WGSL });
+    const postMod = device.createShaderModule({ code: buildWebGPUPostShader(options.captureColor) });
     postPipeline = await device.createRenderPipelineAsync({
       layout: "auto",
       vertex: { module: postMod, entryPoint: "vs_post" },
@@ -2447,6 +2459,21 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     return gpuMesh;
   }
 
+  function removeMesh(meshId) {
+    const mesh = gpuMeshes.get(meshId);
+    if (!mesh) return;
+    mesh.vertexBuffer?.destroy?.();
+    mesh.indexBuffer?.destroy?.();
+    gpuMeshes.delete(meshId);
+  }
+
+  function removeTexture(slot) {
+    const texture = gpuTextures.get(slot);
+    texture?.texture?.destroy?.();
+    gpuTextures.delete(slot);
+    materialBindGroupCache.clear();
+  }
+
   const customShaderParamsBuffers = new Map();
 
   function getMaterialBindGroup(albedoId, normalId, ormId, customShaderId = -1, detailId = 0) {
@@ -2479,7 +2506,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
   }
 
   async function registerCustomShader(id, wgslSnippet, name = "custom", initialParams = null) {
-    const built = buildWebGPUSurfaceModule(wgslSnippet, { name });
+    const built = buildWebGPUSurfaceModule(wgslSnippet, { name, captureColor: options.captureColor });
     const mod = device.createShaderModule({ code: built.code });
     const baseDesc = {
       layout: surfacePipelineLayout,
@@ -2784,7 +2811,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     const r = ((argb >>> 16) & 255) / 255;
     const g = ((argb >>> 8) & 255) / 255;
     const b = (argb & 255) / 255;
-    return [r * r, g * g, b * b];
+    return options.captureColor ? [r, g, b] : [r * r, g * g, b * b];
   }
 
   let lastFrameTime = null;
@@ -3248,7 +3275,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
         },
       });
       sPass.setPipeline(shadowPipeline);
-      sPass.setBindGroup(0, frameBindGroup);
+      sPass.setBindGroup(0, shadowPassBindGroup);
       for (let i = 0; i < opaqueDraws.length; ) {
         const first = opaqueDraws[i];
         let count = 1;
@@ -3322,7 +3349,9 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
             view: hdrView,
             loadOp: "clear",
             storeOp: "store",
-            clearValue: { r: skyBot[0], g: skyBot[1], b: skyBot[2], a: 1.0 },
+            clearValue: options.captureColor
+              ? { r: skyTop[0], g: skyTop[1], b: skyTop[2], a: 1.0 }
+              : { r: skyBot[0], g: skyBot[1], b: skyBot[2], a: 1.0 },
           },
         ],
         depthStencilAttachment: {
@@ -3332,7 +3361,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
           depthClearValue: 1.0,
         },
       });
-      if (skyPipeline && frameBindGroup) {
+      if (!options.captureColor && skyPipeline && frameBindGroup) {
         mainPass.setPipeline(skyPipeline);
         mainPass.setBindGroup(0, frameBindGroup);
         mainPass.draw(3, 1, 0, 0);
@@ -3741,10 +3770,12 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
     registerCustomShader,
     registerImageEffect,
     uploadMesh,
+    removeMesh,
     uploadTexture,
     uploadSplats,
     setSplatOrder,
     hasGpuSplatSort,
+    removeTexture,
     setAudioTelemetry,
     setCustomShaderParams,
     renderFrame,
@@ -3804,6 +3835,7 @@ async function createFlintWebGPURenderer(canvas, options = {}) {
       for (const pt of postPingTextures) pt?.destroy?.();
       for (const ut of bloomUpTextures) ut?.destroy?.();
       shadowTexture?.destroy?.();
+      shadowPassDummy?.destroy?.();
       computeEngine?.dispose?.();
       computeEngine = null;
       foliageBladeVbo?.destroy?.();

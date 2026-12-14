@@ -50,6 +50,10 @@ function createFlintScene(frames) {
       let alpha = 1;
       for (const name of draw.names || []) {
         const g = groups.get(name);
+        // Imported GLB meshes can become drawable while their textures are still
+        // loading and before registerModel commits the group. Use the default
+        // visible state during that short interval.
+        if (!g) continue;
         if (!g.visible || g.opacity === 0) return null;
         alpha *= g.opacity;
       }

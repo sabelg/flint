@@ -1,0 +1,253 @@
+<!doctype html>
+<html lang="es">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width,initial-scale=1"
+  />
+  <title>Flint Studio</title
+  ><link rel="stylesheet" href="/ui/studio.css" />
+  <header>
+    <a class="brand" href="/">Flint<span> / Studio</span></a
+    ><a href="/docs">API ↗</a>
+  </header>
+  <main>
+    <section id="login" hidden>
+      <h1>Estudio privado</h1>
+      <p>Introduce el código temporal emitido por el operador de Flint.</p>
+      <form id="loginform">
+        <label
+          >Código de acceso<input
+            id="code"
+            type="password"
+            autocomplete="one-time-code"
+            required /></label
+        ><button>Entrar</button>
+      </form>
+    </section>
+    <div id="studio" hidden>
+      <section class="workspace">
+        <aside>
+          <h2>Proyectos</h2>
+          <nav id="projects"></nav>
+          <form id="newproject">
+            <label
+              >Nuevo proyecto<input
+                id="pname"
+                maxlength="180"
+                required /></label
+            ><button>Crear proyecto</button>
+          </form>
+        </aside>
+        <article>
+          <h1 id="title">Mis proyectos</h1>
+          <div id="active" hidden>
+            <div class="tabs">
+              <button data-tab="capturar">Capturas</button
+              ><button data-tab="personalizar">Personalización</button
+              ><button data-tab="resultados">Resultados</button
+              ><button data-tab="laboratorio">Laboratorio</button>
+            </div>
+            <section id="capturar">
+              <form id="captureform">
+                <div class="row">
+                  <label
+                    >Especialidad<select id="kind">
+                      <option value="object">Objeto</option>
+                      <option value="automotive">Vehículo</option>
+                      <option value="terrain">Terreno</option>
+                      <option value="architecture">Arquitectura</option>
+                    </select></label
+                  ><label
+                    >Perfil<select id="profile">
+                      <option>standard</option>
+                      <option>fast</option>
+                      <option>mobile</option>
+                      <option>precision</option>
+                      <option>ultra</option>
+                      <option>geospatial</option>
+                    </select></label
+                  >
+                </div>
+                <label
+                  >Archivos originales<input type="file" multiple id="files"
+                /></label>
+                <details>
+                  <summary>Captura guiada con teléfono</summary>
+                  <p>
+                    Rodea el objeto manteniendo visibles detalles comunes entre
+                    tomas. Indica el sector aproximado de cada foto.
+                  </p>
+                  <label
+                    >Altura<select id="ring">
+                      <option>Media</option>
+                      <option>Alta</option>
+                      <option>Baja</option>
+                    </select></label
+                  >
+                  <label>Sector manual<select id="sector"></select></label
+                  ><label
+                    >Añadir toma<input
+                      type="file"
+                      accept="image/jpeg,image/png"
+                      capture="environment"
+                      id="phone" /></label
+                  ><output id="coverage"></output>
+                </details>
+                <label
+                  >Procedencia<input
+                    id="source"
+                    required
+                    maxlength="180" /></label
+                ><label
+                  >Licencia o autorización<input
+                    id="license"
+                    required
+                    maxlength="180"
+                /></label>
+                <label
+                  >Procesamiento<select id="op">
+                    <option value="reconstructions">
+                      Reconstruir puntos desde fotografías
+                    </option>
+                    <option value="analysis">
+                      Analizar fotografías y EXIF
+                    </option>
+                    <option value="models">
+                      Abrir modelo GLB o gaussianas
+                    </option>
+                    <option value="terrains">
+                      Calcular curvas desde un GeoTIFF de elevación
+                    </option>
+                  </select></label
+                >
+                <fieldset id="geo" hidden>
+                  <legend>Referencia de elevación</legend>
+                  <label
+                    >Producto<select id="surface">
+                      <option>DSM</option>
+                      <option>DTM</option>
+                    </select></label
+                  ><label>Datum vertical declarado<input id="datum" /></label
+                  ><label
+                    >RMSE vertical documentado (m)<input
+                      type="number"
+                      step="any"
+                      min="0.001"
+                      id="rmse" /></label
+                  ><label
+                    >Intervalo (m)<input
+                      type="number"
+                      min="0.01"
+                      step="any"
+                      value="1"
+                      id="interval" /></label
+                  ><small>El raster debe expresar la altura en metros.</small>
+                </fieldset>
+                <button>Procesar captura</button>
+              </form>
+            </section>
+            <section id="personalizar" hidden>
+              <form id="customform">
+                <h2>Diseño cilíndrico</h2>
+                <div class="row">
+                  <label
+                    >Diámetro (mm)<input
+                      id="diameter"
+                      type="number"
+                      value="72"
+                      min="5"
+                      max="500"
+                      step="any" /></label
+                  ><label
+                    >Altura (mm)<input
+                      id="height"
+                      type="number"
+                      value="165"
+                      min="5"
+                      max="1000"
+                      step="any"
+                  /></label>
+                </div>
+                <label
+                  >Texto<input
+                    id="design"
+                    value="MARK"
+                    maxlength="80"
+                    required /></label
+                ><label
+                  >Logotipo opcional<input
+                    id="logo"
+                    type="file"
+                    accept="image/png,image/jpeg"
+                /></label>
+                <div class="row">
+                  <label
+                    >Ancho del diseño (mm)<input
+                      id="dw"
+                      type="number"
+                      value="50"
+                      min="1"
+                      step="any" /></label
+                  ><label
+                    >Alto del diseño (mm)<input
+                      id="dh"
+                      type="number"
+                      value="18"
+                      min="1"
+                      step="any"
+                  /></label>
+                </div>
+                <label
+                  >Posición angular (°)<input
+                    id="angle"
+                    type="range"
+                    min="-180"
+                    max="180"
+                    value="0"
+                /></label>
+                <div class="row">
+                  <label
+                    >Tipografía<select id="font">
+                      <option value="sans">Sans</option>
+                      <option value="serif">Serif</option>
+                      <option value="mono">Mono</option>
+                    </select></label
+                  ><label
+                    >Giro del diseño (°)<input
+                      type="number"
+                      id="rotation"
+                      min="-180"
+                      max="180"
+                      value="0"
+                  /></label>
+                </div>
+                <label
+                  >Material<select id="material">
+                    <option value="metal">Metal</option>
+                    <option value="wood">Madera</option>
+                    <option value="leather">Cuero</option>
+                    <option value="plastic">Plástico</option>
+                  </select></label
+                ><button>Generar vista previa y SVG</button>
+              </form>
+            </section>
+            <section id="laboratorio" hidden>
+              <h2>Comparar resultados</h2>
+              <div class="row">
+                <label>Primera versión<select id="labA"></select></label
+                ><label>Segunda versión<select id="labB"></select></label>
+              </div>
+              <div id="comparison"></div>
+            </section>
+            <section id="resultados" hidden>
+              <div id="jobs"></div>
+              <div id="preview"></div>
+            </section>
+          </div>
+        </article>
+      </section>
+    </div>
+    <p id="status" role="status"></p>
+  </main>
+  <script src="/ui/studio.js" defer></script>
+</html>

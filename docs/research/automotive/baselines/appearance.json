@@ -1,0 +1,331 @@
+{
+  "mean": {
+    "scan": {
+      "foreground_psnr": 11.929470825195313,
+      "foreground_ssim": 0.39318648278713225
+    },
+    "photo": {
+      "foreground_psnr": 13.480555725097656,
+      "foreground_ssim": 0.4384117603302002
+    },
+    "blind": {
+      "foreground_psnr": 13.1840300877889,
+      "foreground_ssim": 0.4095057129859924
+    },
+    "gaussian": {
+      "foreground_psnr": 17.274021720886232,
+      "foreground_ssim": 0.5976082662741343
+    }
+  },
+  "frames": {
+    "scan": [
+      {
+        "image": "rgba/frame_00024.png",
+        "foreground_psnr": 9.819573402404785,
+        "foreground_ssim": 0.22328519821166992
+      },
+      {
+        "image": "rgba/frame_00090.png",
+        "foreground_psnr": 13.807425498962402,
+        "foreground_ssim": 0.5429186224937439
+      },
+      {
+        "image": "rgba/frame_00154.png",
+        "foreground_psnr": 14.102705955505371,
+        "foreground_ssim": 0.5002357959747314
+      },
+      {
+        "image": "rgba/frame_00214.png",
+        "foreground_psnr": 12.936001777648926,
+        "foreground_ssim": 0.443687379360199
+      },
+      {
+        "image": "rgba/frame_00278.png",
+        "foreground_psnr": 12.954859733581543,
+        "foreground_ssim": 0.5079326629638672
+      },
+      {
+        "image": "rgba/frame_00343.png",
+        "foreground_psnr": 8.006697654724121,
+        "foreground_ssim": 0.14726093411445618
+      },
+      {
+        "image": "rgba/frame_00407.png",
+        "foreground_psnr": 12.958125114440918,
+        "foreground_ssim": 0.4441679120063782
+      },
+      {
+        "image": "rgba/frame_00467.png",
+        "foreground_psnr": 12.681984901428223,
+        "foreground_ssim": 0.4033554792404175
+      },
+      {
+        "image": "rgba/frame_00528.png",
+        "foreground_psnr": 12.649194717407227,
+        "foreground_ssim": 0.43753740191459656
+      },
+      {
+        "image": "rgba/frame_00590.png",
+        "foreground_psnr": 11.69159984588623,
+        "foreground_ssim": 0.3810991048812866
+      },
+      {
+        "image": "rgba/frame_00650.png",
+        "foreground_psnr": 10.795875549316406,
+        "foreground_ssim": 0.39251336455345154
+      },
+      {
+        "image": "rgba/frame_00716.png",
+        "foreground_psnr": 13.446699142456055,
+        "foreground_ssim": 0.5127717852592468
+      },
+      {
+        "image": "rgba/frame_00780.png",
+        "foreground_psnr": 11.74829387664795,
+        "foreground_ssim": 0.3670315146446228
+      },
+      {
+        "image": "rgba/frame_00842.png",
+        "foreground_psnr": 11.962882995605469,
+        "foreground_ssim": 0.3906335234642029
+      },
+      {
+        "image": "rgba/frame_00906.png",
+        "foreground_psnr": 9.380142211914062,
+        "foreground_ssim": 0.20336656272411346
+      }
+    ],
+    "photo": [
+      {
+        "image": "rgba/frame_00024.png",
+        "foreground_psnr": 11.525307655334473,
+        "foreground_ssim": 0.2877742648124695
+      },
+      {
+        "image": "rgba/frame_00090.png",
+        "foreground_psnr": 15.117913246154785,
+        "foreground_ssim": 0.6117247343063354
+      },
+      {
+        "image": "rgba/frame_00154.png",
+        "foreground_psnr": 15.215505599975586,
+        "foreground_ssim": 0.49791350960731506
+      },
+      {
+        "image": "rgba/frame_00214.png",
+        "foreground_psnr": 15.024733543395996,
+        "foreground_ssim": 0.4655313491821289
+      },
+      {
+        "image": "rgba/frame_00278.png",
+        "foreground_psnr": 14.018047332763672,
+        "foreground_ssim": 0.508212149143219
+      },
+      {
+        "image": "rgba/frame_00343.png",
+        "foreground_psnr": 9.342869758605957,
+        "foreground_ssim": 0.22031369805335999
+      },
+      {
+        "image": "rgba/frame_00407.png",
+        "foreground_psnr": 14.44465160369873,
+        "foreground_ssim": 0.5537192225456238
+      },
+      {
+        "image": "rgba/frame_00467.png",
+        "foreground_psnr": 14.163784980773926,
+        "foreground_ssim": 0.42906031012535095
+      },
+      {
+        "image": "rgba/frame_00528.png",
+        "foreground_psnr": 12.153929710388184,
+        "foreground_ssim": 0.3945064842700958
+      },
+      {
+        "image": "rgba/frame_00590.png",
+        "foreground_psnr": 12.573801040649414,
+        "foreground_ssim": 0.3821936547756195
+      },
+      {
+        "image": "rgba/frame_00650.png",
+        "foreground_psnr": 13.153446197509766,
+        "foreground_ssim": 0.41915979981422424
+      },
+      {
+        "image": "rgba/frame_00716.png",
+        "foreground_psnr": 15.595197677612305,
+        "foreground_ssim": 0.6089838147163391
+      },
+      {
+        "image": "rgba/frame_00780.png",
+        "foreground_psnr": 15.043933868408203,
+        "foreground_ssim": 0.44454842805862427
+      },
+      {
+        "image": "rgba/frame_00842.png",
+        "foreground_psnr": 12.937826156616211,
+        "foreground_ssim": 0.43059131503105164
+      },
+      {
+        "image": "rgba/frame_00906.png",
+        "foreground_psnr": 11.897387504577637,
+        "foreground_ssim": 0.3219436705112457
+      }
+    ],
+    "blind": [
+      {
+        "image": "rgba/frame_00024.png",
+        "foreground_psnr": 12.252503395080566,
+        "foreground_ssim": 0.34234511852264404
+      },
+      {
+        "image": "rgba/frame_00090.png",
+        "foreground_psnr": 13.518729209899902,
+        "foreground_ssim": 0.45340022444725037
+      },
+      {
+        "image": "rgba/frame_00154.png",
+        "foreground_psnr": 14.161744117736816,
+        "foreground_ssim": 0.4103264808654785
+      },
+      {
+        "image": "rgba/frame_00214.png",
+        "foreground_psnr": 14.470691680908203,
+        "foreground_ssim": 0.3942413032054901
+      },
+      {
+        "image": "rgba/frame_00278.png",
+        "foreground_psnr": 13.270910263061523,
+        "foreground_ssim": 0.4188602566719055
+      },
+      {
+        "image": "rgba/frame_00343.png",
+        "foreground_psnr": 9.265315055847168,
+        "foreground_ssim": 0.23684534430503845
+      },
+      {
+        "image": "rgba/frame_00407.png",
+        "foreground_psnr": 13.939014434814453,
+        "foreground_ssim": 0.5165113210678101
+      },
+      {
+        "image": "rgba/frame_00467.png",
+        "foreground_psnr": 15.103555679321289,
+        "foreground_ssim": 0.5371840596199036
+      },
+      {
+        "image": "rgba/frame_00528.png",
+        "foreground_psnr": 11.267577171325684,
+        "foreground_ssim": 0.28994953632354736
+      },
+      {
+        "image": "rgba/frame_00590.png",
+        "foreground_psnr": 13.287822723388672,
+        "foreground_ssim": 0.42308536171913147
+      },
+      {
+        "image": "rgba/frame_00650.png",
+        "foreground_psnr": 11.763175964355469,
+        "foreground_ssim": 0.27991625666618347
+      },
+      {
+        "image": "rgba/frame_00716.png",
+        "foreground_psnr": 14.089075088500977,
+        "foreground_ssim": 0.5150843262672424
+      },
+      {
+        "image": "rgba/frame_00780.png",
+        "foreground_psnr": 15.720026016235352,
+        "foreground_ssim": 0.5045006275177002
+      },
+      {
+        "image": "rgba/frame_00842.png",
+        "foreground_psnr": 13.155467987060547,
+        "foreground_ssim": 0.46019384264945984
+      },
+      {
+        "image": "rgba/frame_00906.png",
+        "foreground_psnr": 12.494842529296875,
+        "foreground_ssim": 0.3601416349411011
+      }
+    ],
+    "gaussian": [
+      {
+        "image": "rgba/frame_00024.png",
+        "foreground_psnr": 15.320091247558594,
+        "foreground_ssim": 0.4702939987182617
+      },
+      {
+        "image": "rgba/frame_00090.png",
+        "foreground_psnr": 21.947490692138672,
+        "foreground_ssim": 0.7958911657333374
+      },
+      {
+        "image": "rgba/frame_00154.png",
+        "foreground_psnr": 19.16578483581543,
+        "foreground_ssim": 0.6697046756744385
+      },
+      {
+        "image": "rgba/frame_00214.png",
+        "foreground_psnr": 17.89015007019043,
+        "foreground_ssim": 0.5913808345794678
+      },
+      {
+        "image": "rgba/frame_00278.png",
+        "foreground_psnr": 17.319007873535156,
+        "foreground_ssim": 0.6602777242660522
+      },
+      {
+        "image": "rgba/frame_00343.png",
+        "foreground_psnr": 9.893806457519531,
+        "foreground_ssim": 0.31142714619636536
+      },
+      {
+        "image": "rgba/frame_00407.png",
+        "foreground_psnr": 18.8952579498291,
+        "foreground_ssim": 0.6970545053482056
+      },
+      {
+        "image": "rgba/frame_00467.png",
+        "foreground_psnr": 18.78679656982422,
+        "foreground_ssim": 0.6706220507621765
+      },
+      {
+        "image": "rgba/frame_00528.png",
+        "foreground_psnr": 14.786870956420898,
+        "foreground_ssim": 0.5039538741111755
+      },
+      {
+        "image": "rgba/frame_00590.png",
+        "foreground_psnr": 17.20268440246582,
+        "foreground_ssim": 0.5915222764015198
+      },
+      {
+        "image": "rgba/frame_00650.png",
+        "foreground_psnr": 17.510848999023438,
+        "foreground_ssim": 0.6129534840583801
+      },
+      {
+        "image": "rgba/frame_00716.png",
+        "foreground_psnr": 21.276397705078125,
+        "foreground_ssim": 0.7766153812408447
+      },
+      {
+        "image": "rgba/frame_00780.png",
+        "foreground_psnr": 18.424591064453125,
+        "foreground_ssim": 0.6320571899414062
+      },
+      {
+        "image": "rgba/frame_00842.png",
+        "foreground_psnr": 15.158028602600098,
+        "foreground_ssim": 0.518174946308136
+      },
+      {
+        "image": "rgba/frame_00906.png",
+        "foreground_psnr": 15.53251838684082,
+        "foreground_ssim": 0.4621947407722473
+      }
+    ]
+  },
+  "protocol": "15 held out, 512x384, cine cameras in ARKit space, full opacity > .95 for foreground PSNR and 7x7 erosion for SSIM, black matte, sRGB. Mesh CPU z-buffer with bilinear atlas. Gaussians WebGL2 on M4."
+}
