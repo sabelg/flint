@@ -267,6 +267,13 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
 
+      - name: Install the locked Mojo toolchain for scaffold and CLI smoke tests
+        uses: prefix-dev/setup-pixi@ba3bb36eb2066252b2363392b7739741bb777659 # v0.8.1
+        with:
+          run-install: false
+
+      - run: pixi install --locked
+
       - name: Run WebGPU, Publish, Bridge Parity & CLI Python suites
         run: |
           python3 tools/gen_sketch_bridge.py --check
