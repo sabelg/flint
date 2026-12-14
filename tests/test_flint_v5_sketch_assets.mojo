@@ -1,27 +1,34 @@
 """Scene-level GLB instances, animation isolation, file textures, and live material edits."""
 from std.ffi import external_call
 from std.testing import assert_equal, assert_false, assert_true
-from flint.core.math import Vec3
+from flint.core.math import Mat4, Vec3
 from flint.assets.image import decode_png
 from flint.app.hot_reload import HotReloadTrustPolicy
 from flint.physics.plugin import (
-    ClothMeshComponent,
-    RopeChainComponent,
     TearableClothComponent,
     TearableRopeComponent,
 )
-from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope
 from flint.platform.os import env_flag, read_bytes, remove_file
 from flint.procedural.shapes import box
 from test_flint_v5_sketch_hot_reload import _compile_guest_so, _fail_source, _guest_footer_sketch_build, _resolve_mojo_and_env, _write_text
 from flint.procedural.textures import mat_pbr
+from flint.render.aaa_foliage_field import (
+    FoliageFieldDispatch,
+    FoliageFieldSystem,
+    FoliageInstanceGpu,
+    TrampleStamp,
+)
+from flint.render.aaa_visbuffer import AAA_IMPOSTOR_MESHLET_SENTINEL
 from flint.render.plugin import MeshRendererComponent, RenderPluginStateResource
 from flint.render.render_world import ScalableRenderer
 from flint.scene.transform_hierarchy import LocalTransform
-from flint.sketch.stage import Stage3D
+from flint.sketch.stage import Stage3D, StageStateResource
 from flint.sketch.guest import Stage3D as GuestStage
 from flint.sketch.host import SketchHostContext, SketchHostBridgeResource
+from flint.platform.input import InputState
+from flint.studio.creative_panel import CREATIVE_OPT_RAW, CreativePanel
+from flint.ui.context import UiContext
 
 
 def test_assets(mut stage: Stage3D) raises:
@@ -112,7 +119,7 @@ def test_asset_reload() raises:
     for version in range(2):
         var clip = String("Idle") if version == 0 else String("Run")
         var code = String("from flint.sketch.guest import Stage3D\n")
-        code += "from flint.core.math import Vec3\nfrom flint.procedural.textures import mat_pbr\n"
+        code += "from flint.core.math import Mat4, Vec3\nfrom flint.procedural.textures import mat_pbr\n"
         code += "def sketch_build(mut stage: Stage3D):\n"
         code += '    var root = stage.load_model("examples/test_harness_game/assets/chars/hero.glb")\n'
         code += '    var mat = mat_pbr(Vec3(0.2, 0.4, 0.7))\n'
@@ -261,35 +268,85 @@ def test_v13f_tearable_cloth_rope_cutover_and_trust_policy() raises:
     _ = g_rope_comp.rope.step(Float32(0.016))
     assert_true(guest.update_rope(grh, g_rope_comp, sides=6))
 
-    # Legacy ClothMeshComponent / RopeChainComponent API compatibility routed onto canonical tearable path
-    var pm = ParticleMesh()
-    for r in range(3):
-        for c in range(3):
-            var p = Vec3(Float32(c) * Float32(0.5), Float32(2.0) - Float32(r) * Float32(0.5), Float32(0.0))
-            pm.position.append(p)
-            pm.previous.append(p)
-            pm.velocity.append(Vec3())
-            pm.inv_mass.append(Float32(1.0))
-            pm.power.append(Float32(0.0))
-            pm.accel.append(Vec3())
-    var legacy_cloth = ClothMeshComponent(pm^, grid_cols=3, grid_rows=3)
-    var lch = guest.add_xpbd_cloth(legacy_cloth, fabric_mat, name="legacy_cloth")
+    # Canonical add_xpbd_cloth / add_xpbd_rope forwarding (100% TearableClothComponent / TearableRopeComponent, #043)
+    var x_banner = TearableCloth.create_banner(Vec3(-2.0, 3.0, 0.0), Float32(1.0), Float32(1.5), 4, 4)
+    var x_cloth = TearableClothComponent(x_banner^)
+    var lch = guest.add_xpbd_cloth(x_cloth, fabric_mat, name="canonical_xpbd_cloth")
     assert_true(lch >= 0)
     assert_true(Bool(host.stage.app.world.get_ptr[TearableClothComponent](host.stage.entity_of(lch))))
-    assert_true(guest.update_xpbd_cloth(lch, legacy_cloth))
+    assert_true(guest.update_xpbd_cloth(lch, x_cloth))
 
-    var pc = ParticleChain()
-    for i in range(4):
-        var p = Vec3(Float32(-1.0), Float32(3.0) - Float32(i) * Float32(0.5), Float32(0.0))
-        pc.position.append(p)
-        pc.previous.append(p)
-        pc.velocity.append(Vec3())
-        pc.inv_mass.append(Float32(1.0))
-    var legacy_rope = RopeChainComponent(pc^, visual_radius=Float32(0.04))
-    var lrh = guest.add_xpbd_rope(legacy_rope, rope_mat, sides=6, name="legacy_rope")
+    var x_rope_raw = TearableGrappleRope.create_between(Vec3(-1.0, 3.0, 0.0), Vec3(-1.0, 1.0, 0.0), 5, Float32(0.04))
+    var x_rope = TearableRopeComponent(x_rope_raw^)
+    var lrh = guest.add_xpbd_rope(x_rope, rope_mat, sides=6, name="canonical_xpbd_rope")
     assert_true(lrh >= 0)
     assert_true(Bool(host.stage.app.world.get_ptr[TearableRopeComponent](host.stage.entity_of(lrh))))
-    assert_true(guest.update_xpbd_rope(lrh, legacy_rope, sides=6))
+    assert_true(guest.update_xpbd_rope(lrh, x_rope, sides=6))
+
+    # 1b. #015 Impostor submission always uses AAA_IMPOSTOR_MESHLET_SENTINEL even when secondary asset_idx > 0
+    var imp_xforms = List[Mat4]()
+    imp_xforms.append(Mat4())
+    var alb_px = List[UInt32](length=16, fill=UInt32(0xFF337733))
+    var nrm_px = List[UInt32](length=16, fill=UInt32(0xFF8080FF))
+    var dep_px = List[UInt32](length=16, fill=UInt32(0xFF808080))
+    var imp_h = guest.submit_impostor_visbuffer(imp_xforms, Float32(3.0), 4, alb_px, nrm_px, dep_px, 4, Vec3(), 2)
+    assert_true(imp_h >= 0)
+    ref st_imp = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    assert_true(len(st_imp.direct_impostor_draws) >= 1)
+    assert_equal(
+        st_imp.direct_impostor_draws[len(st_imp.direct_impostor_draws) - 1].meshlet_id_base,
+        Int(AAA_IMPOSTOR_MESHLET_SENTINEL),
+    )
+
+    # 1c. #104 Guest `_borrowed` foliage trample forwarding across host bridge even when `_foliage_blades` is empty
+    var fsys = FoliageFieldSystem()
+    var disp = FoliageFieldDispatch()
+    disp.lod0_instances.append(
+        FoliageInstanceGpu(
+            pos=Vec3(0.0, 0.0, 0.0),
+            yaw_rad=Float32(0.0),
+            height=Float32(0.45),
+            width=Float32(0.04),
+            bend_stiffness=Float32(0.5),
+            packed_tint_flags=FoliageInstanceGpu.pack_tint_flags(Vec3(0.3, 0.6, 0.2)),
+        )
+    )
+    disp.total_visible_blades = 1
+    assert_true(guest.set_foliage_field(disp, fsys) >= 1)
+    # Construct a fresh `_borrowed` guest wrapper (simulating next frame tick with empty `_foliage_blades`)
+    var next_frame_guest = GuestStage._borrowed(Int(bridge), Float32(0.016), Float32(0.016))
+    fsys.trample_stamps.append(TrampleStamp.make(Vec3(0.1, 0.0, 0.1), Float32(1.5), Float32(0.9)))
+    var before_trample_updates = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0].foliage_trample_updates
+    next_frame_guest.update_foliage_tramples(fsys)
+    ref st_after_tr = host.stage.app.resources.get_ptr[StageStateResource]().value()[unsafe_offset=0]
+    assert_equal(st_after_tr.foliage_trample_updates, before_trample_updates + 1)
+    assert_equal(st_after_tr.foliage_trample_count, 1)
+
+    # 1d. #104 CreativePanel.draw renders CREATIVE_OPT_RAW fields without silently dropping them
+    var cpanel = CreativePanel()
+    cpanel.options = '{"seed":42,"layers":[1,2,3]}'
+    cpanel.sync_typed_options()
+    var has_raw_field = False
+    for fi in range(len(cpanel.typed_options)):
+        if cpanel.typed_options[fi].kind == CREATIVE_OPT_RAW and cpanel.typed_options[fi].key == "layers":
+            has_raw_field = True
+    assert_true(has_raw_field, "expected CreativePanel to parse array option as CREATIVE_OPT_RAW")
+    var ui = UiContext()
+    ui.begin_frame(InputState(), Float32(640.0), Float32(480.0))
+    cpanel.draw(ui, Float32(280.0))
+    var raw_widget_count = len(ui.draw_list.prims)
+    assert_true(raw_widget_count > 0)
+    # Compare draw primitives against identical options without the CREATIVE_OPT_RAW field -> RAW must draw a widget!
+    var cpanel_no_raw = CreativePanel()
+    cpanel_no_raw.options = '{"seed":42}'
+    cpanel_no_raw.sync_typed_options()
+    var ui2 = UiContext()
+    ui2.begin_frame(InputState(), Float32(640.0), Float32(480.0))
+    cpanel_no_raw.draw(ui2, Float32(280.0))
+    assert_true(
+        raw_widget_count > len(ui2.draw_list.prims),
+        "CreativePanel.draw must render CREATIVE_OPT_RAW fields instead of dropping them",
+    )
 
     # 2. #025 Workspace-scoped HotReloadTrustPolicy installed by default on SketchHostContext
     assert_true(host.hot_reload.trust_policy.enabled, "SketchHostContext must enable HotReloadTrustPolicy by default")

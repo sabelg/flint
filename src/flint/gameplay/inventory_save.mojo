@@ -247,7 +247,12 @@ struct InventoryComponent(SerializableComponent):
                 if self.entries[i].quantity <= 0:
                     _ = self.entries.pop(i)
             i -= 1
-        return quantity - remaining
+        var removed = quantity - remaining
+        if removed > 0 and self.count_item(item_id) <= 0:
+            for slot in range(EQUIP_SLOT_COUNT):
+                if self.equipped[slot] == item_id:
+                    self.equipped[slot] = -1
+        return removed
 
     def equip_item(mut self, catalog: ItemCatalog, item_id: Int) -> Bool:
         var cidx = catalog.find(item_id)

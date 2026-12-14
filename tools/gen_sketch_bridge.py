@@ -362,6 +362,22 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
     ) thin abi("C") -> Int32
     var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var set_foliage_field: def(
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_foliage_tramples: def(
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> None
     var clear_foliage_field: def(Int) thin abi("C") -> None
     var add_splat_mesh: def(
         Int,
@@ -423,52 +439,6 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
         Pointer[UInt8, ImmutAnyOrigin],
         Int,
-        Int,
-    ) thin abi("C") -> Int32
-    var add_xpbd_cloth: def(
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Pointer[Int, ImmutAnyOrigin],
-        Pointer[Int, ImmutAnyOrigin],
-        Int,
-        Int,
-        Int,
-        Pointer[GuestMaterialDesc, MutAnyOrigin],
-        Int,
-        Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
-        Int,
-    ) thin abi("C") -> Int
-    var update_xpbd_cloth: def(
-        Int,
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Pointer[Int, ImmutAnyOrigin],
-        Pointer[Int, ImmutAnyOrigin],
-        Int,
-        Int,
-        Int,
-    ) thin abi("C") -> Int32
-    var add_xpbd_rope: def(
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Float32,
-        Pointer[GuestMaterialDesc, MutAnyOrigin],
-        Int,
-        Int,
-        Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
-        Int,
-    ) thin abi("C") -> Int
-    var update_xpbd_rope: def(
-        Int,
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Float32,
         Int,
     ) thin abi("C") -> Int32
     var submit_impostor_visbuffer: def(
@@ -765,6 +735,39 @@ def render_guest_block() -> str:
         var total = len(disp.lod0_instances) + len(disp.lod1_instances)
         if total == 0:
             return 0
+        var host_uploaded = 0
+        if self._valid():
+            var lod0_words = List[UInt32](capacity=len(disp.lod0_instances) * 8)
+            for i in range(len(disp.lod0_instances)):
+                var w = disp.lod0_instances[i].pack_words()
+                for k in range(len(w)):
+                    lod0_words.append(w[k])
+            var lod1_words = List[UInt32](capacity=len(disp.lod1_instances) * 8)
+            for i in range(len(disp.lod1_instances)):
+                var w = disp.lod1_instances[i].pack_words()
+                for k in range(len(w)):
+                    lod1_words.append(w[k])
+            var wind_words = sys.wind.pack_words()
+            var trample_words = sys.pack_tramples_words()
+            var p0 = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
+            )
+            var p1 = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
+            )
+            var pw = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+            )
+            var pt = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            )
+            host_uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
+                self._host_ctx, p0, len(disp.lod0_instances), p1, len(disp.lod1_instances), pw, pt, len(trample_words)
+            )
+            keep(lod0_words)
+            keep(lod1_words)
+            keep(wind_words)
+            keep(trample_words)
         self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
         for i in range(len(disp.lod0_instances)):
             self._foliage_blades.append(disp.lod0_instances[i])
@@ -788,9 +791,26 @@ def render_guest_block() -> str:
         self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
         for hi in range(len(self._foliage_handles)):
             self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
+        if host_uploaded > 0:
+            return host_uploaded
         return uploaded if uploaded > 0 else disp.total_visible_blades
 
     def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
+        # Always forward tramples across the host bridge even on `_borrowed` wrappers where `_foliage_blades` is host-owned (#104)
+        if self._valid():
+            var wind_words = sys.wind.pack_words()
+            var trample_words = sys.pack_tramples_words()
+            var pw = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+            )
+            var pt = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            )
+            self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
+                self._host_ctx, pw, pt, len(trample_words)
+            )
+            keep(wind_words)
+            keep(trample_words)
         if len(self._foliage_blades) == 0:
             return
         var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
@@ -1277,7 +1297,7 @@ def render_guest_block() -> str:
                         asset.impostor_depth_rgba,
                         asset.impostor_dim,
                         asset.impostor_center,
-                        batch.asset_idx,
+                        0,
                     )
                     if ih >= 0:
                         spawned_eco.append(ih)
@@ -1453,78 +1473,8 @@ def render_guest_block() -> str:
     ) -> Int:
         return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
 
-    def add_xpbd_cloth(
-        mut self,
-        cloth: ClothMeshComponent,
-        mat: StageMaterial,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_cloth",
-    ) -> Int:
-        if not self._valid() or len(cloth.mesh.position) < 3:
-            return -1
-        var mdesc = GuestMaterialDesc()
-        _fill_mat_desc(mat, mdesc)
-        var sp = _str_span(name)
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(cloth.mesh.position.unsafe_ptr()))
-        var n_links = min(len(cloth.mesh.link_a), len(cloth.mesh.link_b))
-        var la_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_a.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var lb_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_b.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var h = self._bridge()[unsafe_offset=0].v6_ext.add_xpbd_cloth(
-            self._host_ctx,
-            pos_ptr,
-            len(cloth.mesh.position),
-            la_ptr,
-            lb_ptr,
-            n_links,
-            cloth.grid_cols,
-            cloth.grid_rows,
-            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
-            parent,
-            Int32(1) if cast_shadows else Int32(0),
-            sp[0],
-            sp[1],
-        )
-        keep(mdesc)
-        keep(cloth)
-        keep(mat)
-        keep(name)
-        return h
-
     def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
         return self.update_cloth(handle, cloth)
-
-    def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
-        if not self._valid() or len(cloth.mesh.position) < 3:
-            return False
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(cloth.mesh.position.unsafe_ptr()))
-        var n_links = min(len(cloth.mesh.link_a), len(cloth.mesh.link_b))
-        var la_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_a.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var lb_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_b.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var ok = (
-            self._bridge()[unsafe_offset=0].v6_ext.update_xpbd_cloth(
-                self._host_ctx,
-                handle,
-                pos_ptr,
-                len(cloth.mesh.position),
-                la_ptr,
-                lb_ptr,
-                n_links,
-                cloth.grid_cols,
-                cloth.grid_rows,
-            )
-            != 0
-        )
-        keep(cloth)
-        return ok
 
     def add_xpbd_rope(
         mut self,
@@ -1537,59 +1487,8 @@ def render_guest_block() -> str:
     ) -> Int:
         return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
 
-    def add_xpbd_rope(
-        mut self,
-        rope: RopeChainComponent,
-        mat: StageMaterial,
-        sides: Int = 6,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_rope",
-    ) -> Int:
-        if not self._valid() or len(rope.chain.position) < 2:
-            return -1
-        var mdesc = GuestMaterialDesc()
-        _fill_mat_desc(mat, mdesc)
-        var sp = _str_span(name)
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(rope.chain.position.unsafe_ptr()))
-        var h = self._bridge()[unsafe_offset=0].v6_ext.add_xpbd_rope(
-            self._host_ctx,
-            pos_ptr,
-            len(rope.chain.position),
-            rope.visual_radius,
-            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
-            sides,
-            parent,
-            Int32(1) if cast_shadows else Int32(0),
-            sp[0],
-            sp[1],
-        )
-        keep(mdesc)
-        keep(rope)
-        keep(mat)
-        keep(name)
-        return h
-
     def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
         return self.update_rope(handle, rope, sides=sides)
-
-    def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
-        if not self._valid() or len(rope.chain.position) < 2:
-            return False
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(rope.chain.position.unsafe_ptr()))
-        var ok = (
-            self._bridge()[unsafe_offset=0].v6_ext.update_xpbd_rope(
-                self._host_ctx,
-                handle,
-                pos_ptr,
-                len(rope.chain.position),
-                rope.visual_radius,
-                sides,
-            )
-            != 0
-        )
-        keep(rope)
-        return ok
 
     def submit_impostor_visbuffer(
         mut self,
@@ -1861,6 +1760,85 @@ def _c_v6_set_surface_shader_params_by_id(
     ) else Int32(0)
 
 
+def _unpack_foliage_wind_and_tramples(
+    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_word_len: Int,
+) -> FoliageFieldSystem:
+    var sys = FoliageFieldSystem()
+    if Int(wind_ptr) != 0:
+        sys.wind = WindFieldState(
+            direction_xz=Vec2(
+                bitcast[DType.float32](wind_ptr[unsafe_offset=0]),
+                bitcast[DType.float32](wind_ptr[unsafe_offset=1]),
+            ),
+            speed_mps=bitcast[DType.float32](wind_ptr[unsafe_offset=2]),
+            gust_strength=bitcast[DType.float32](wind_ptr[unsafe_offset=3]),
+            gust_frequency_hz=bitcast[DType.float32](wind_ptr[unsafe_offset=4]),
+            gust_wavelength_m=bitcast[DType.float32](wind_ptr[unsafe_offset=5]),
+            turbulence=bitcast[DType.float32](wind_ptr[unsafe_offset=6]),
+            time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=7]),
+            prev_time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=8]),
+        )
+    if Int(trample_ptr) != 0 and trample_word_len >= 1:
+        var n_stamps = Int(trample_ptr[unsafe_offset=0])
+        var max_fit = (trample_word_len - 1) // FOLIAGE_TRAMPLE_WORDS
+        var count = min(max(0, n_stamps), max_fit)
+        for i in range(count):
+            var off = 1 + i * FOLIAGE_TRAMPLE_WORDS
+            var cx = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 0])
+            var cy = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 1])
+            var cz = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 2])
+            var rad = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 3])
+            var vx = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 4])
+            var vz = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 5])
+            var strength = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 6])
+            sys.trample_stamps.append(TrampleStamp.make(Vec3(cx, cy, cz), rad, strength, Vec2(vx, vz)))
+    return sys^
+
+
+def _c_v6_set_foliage_field(
+    host_ctx: Int,
+    lod0_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod0_count: Int,
+    lod1_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod1_count: Int,
+    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_word_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0:
+        return 0
+    var disp = FoliageFieldDispatch()
+    if Int(lod0_ptr) != 0 and lod0_count > 0:
+        var w0 = List[UInt32](capacity=lod0_count * FOLIAGE_INSTANCE_WORDS)
+        for i in range(lod0_count * FOLIAGE_INSTANCE_WORDS):
+            w0.append(lod0_ptr[unsafe_offset=i])
+        for i in range(lod0_count):
+            disp.lod0_instances.append(FoliageInstanceGpu.unpack_words(w0, i * FOLIAGE_INSTANCE_WORDS))
+    if Int(lod1_ptr) != 0 and lod1_count > 0:
+        var w1 = List[UInt32](capacity=lod1_count * FOLIAGE_INSTANCE_WORDS)
+        for i in range(lod1_count * FOLIAGE_INSTANCE_WORDS):
+            w1.append(lod1_ptr[unsafe_offset=i])
+        for i in range(lod1_count):
+            disp.lod1_instances.append(FoliageInstanceGpu.unpack_words(w1, i * FOLIAGE_INSTANCE_WORDS))
+    disp.total_visible_blades = len(disp.lod0_instances) + len(disp.lod1_instances)
+    var sys = _unpack_foliage_wind_and_tramples(wind_ptr, trample_ptr, trample_word_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_foliage_field(disp, sys)
+
+
+def _c_v6_update_foliage_tramples(
+    host_ctx: Int,
+    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_word_len: Int,
+) abi("C") -> None:
+    if host_ctx == 0:
+        return
+    var sys = _unpack_foliage_wind_and_tramples(wind_ptr, trample_ptr, trample_word_len)
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_foliage_tramples(sys)
+
+
 def _c_v6_clear_foliage_field(host_ctx: Int) abi("C") -> None:
     _ctx_ptr(host_ctx)[unsafe_offset=0].stage.clear_foliage_field()
 
@@ -1983,33 +1961,6 @@ def _c_v6_capture_turntable_gif(
     ) else Int32(0)
 
 
-def _reconstruct_particle_mesh(
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_len: Int,
-) -> ParticleMesh:
-    var pm = ParticleMesh()
-    if Int(pos_ptr) != 0 and pos_len > 0:
-        for i in range(pos_len):
-            var p = pos_ptr[unsafe_offset=i]
-            pm.position.append(p)
-            pm.previous.append(p)
-            pm.velocity.append(Vec3(0.0, 0.0, 0.0))
-            pm.inv_mass.append(Float32(1.0))
-            pm.radius.append(Float32(0.0))
-            pm.floor.append(Float32(-1.0e9))
-            pm.target.append(p)
-            pm.power.append(Float32(0.0))
-            pm.accel.append(Vec3(0.0, 0.0, 0.0))
-    if Int(link_a_ptr) != 0 and Int(link_b_ptr) != 0 and link_len > 0:
-        for i in range(link_len):
-            pm.link_a.append(link_a_ptr[unsafe_offset=i])
-            pm.link_b.append(link_b_ptr[unsafe_offset=i])
-    return pm^
-
-
 def _c_v6_add_tearable_cloth(
     host_ctx: Int,
     blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
@@ -2104,100 +2055,6 @@ def _c_v6_update_tearable_rope(
         return Int32(0)
 
 
-def _c_v6_add_xpbd_cloth(
-    host_ctx: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_len: Int,
-    grid_cols: Int,
-    grid_rows: Int,
-    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
-    parent: Int,
-    cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
-    name_len: Int,
-) abi("C") -> Int:
-    if host_ctx == 0 or pos_len < 3:
-        return -1
-    var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
-    var mat = _mat_from_desc(mat_desc_ptr)
-    var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_cloth(
-        comp, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
-    )
-
-
-def _c_v6_update_xpbd_cloth(
-    host_ctx: Int,
-    handle: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_len: Int,
-    grid_cols: Int,
-    grid_rows: Int,
-) abi("C") -> Int32:
-    if host_ctx == 0 or pos_len < 3:
-        return Int32(0)
-    var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_cloth(handle, comp) else Int32(0)
-
-
-def _reconstruct_particle_chain(pos_ptr: Pointer[Vec3, ImmutAnyOrigin], pos_len: Int) -> ParticleChain:
-    var pc = ParticleChain()
-    if Int(pos_ptr) != 0 and pos_len > 0:
-        for i in range(pos_len):
-            var p = pos_ptr[unsafe_offset=i]
-            pc.position.append(p)
-            pc.previous.append(p)
-            pc.velocity.append(Vec3(0.0, 0.0, 0.0))
-            pc.inv_mass.append(Float32(1.0))
-    return pc^
-
-
-def _c_v6_add_xpbd_rope(
-    host_ctx: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    visual_radius: Float32,
-    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
-    sides: Int,
-    parent: Int,
-    cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
-    name_len: Int,
-) abi("C") -> Int:
-    if host_ctx == 0 or pos_len < 2:
-        return -1
-    var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
-    var mat = _mat_from_desc(mat_desc_ptr)
-    var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_rope(
-        comp, mat, sides=sides, parent=parent, cast_shadows=(cast_shadows != 0), name=name
-    )
-
-
-def _c_v6_update_xpbd_rope(
-    host_ctx: Int,
-    handle: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    visual_radius: Float32,
-    sides: Int,
-) abi("C") -> Int32:
-    if host_ctx == 0 or pos_len < 2:
-        return Int32(0)
-    var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_rope(handle, comp, sides=sides) else Int32(0)
-
-
 def _c_v6_submit_impostor_visbuffer(
     host_ctx: Int,
     transforms_ptr: Pointer[Mat4, ImmutAnyOrigin],
@@ -2258,6 +2115,8 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         set_room_convolution=_c_v6_set_room_convolution,
         hotswap_surface_shader_spirv=_c_v6_hotswap_surface_shader_spirv,
         set_surface_shader_params_by_id=_c_v6_set_surface_shader_params_by_id,
+        set_foliage_field=_c_v6_set_foliage_field,
+        update_foliage_tramples=_c_v6_update_foliage_tramples,
         clear_foliage_field=_c_v6_clear_foliage_field,
         add_splat_mesh=_c_v6_add_splat_mesh,
         set_stylized_lookdev=_c_v6_set_stylized_lookdev,
@@ -2266,10 +2125,6 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         update_tearable_cloth=_c_v6_update_tearable_cloth,
         add_tearable_rope=_c_v6_add_tearable_rope,
         update_tearable_rope=_c_v6_update_tearable_rope,
-        add_xpbd_cloth=_c_v6_add_xpbd_cloth,
-        update_xpbd_cloth=_c_v6_update_xpbd_cloth,
-        add_xpbd_rope=_c_v6_add_xpbd_rope,
-        update_xpbd_rope=_c_v6_update_xpbd_rope,
         submit_impostor_visbuffer=_c_v6_submit_impostor_visbuffer,
     )
 {END_MARKER}"""

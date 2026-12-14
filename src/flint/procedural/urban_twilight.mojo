@@ -21,7 +21,8 @@ from flint.assets.mesh_builder import MeshBuilder
 from flint.assets.model import NativeMesh, NativeTexture
 from flint.core.math import Vec2, Vec3
 from flint.procedural.arch_kit import (
-    CGA_FACADE_WINDOWBOX_OFFSET_M,
+    CGA_FACADE_SHELL_Z_BIAS_M,
+    CGA_FACADE_WALL_Z_M,
     bake_cyber_billboard_512,
     bake_interior_windowbox_atlas_512,
     bake_windowbox_emissive_rgb_512,
@@ -32,6 +33,7 @@ from flint.procedural.arch_kit import (
     build_transit_shelter,
     pack_windowbox_normal_argb_512,
 )
+from flint.procedural.floorplan import PortalSpec
 from flint.procedural.grammar_wfc import (
     BuildingStyle,
     CgaBuildingWithInterior,
@@ -555,49 +557,154 @@ def _append_textured_quad_local(
     mb.add_quad(i0, i1, i2, i3)
 
 
-def _build_parcel_windowbox_quads(p: UrbanParcel, story_h: Float32) -> NativeMesh:
-    """Builds UV-mapped interior-windowbox facade panels mounted behind the 4 facade faces of parcel `p`."""
-    var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.22, metallic=0.10)
-    var hw = max(Float32(2.0), p.width_m * Float32(0.46))
-    var hd = max(Float32(2.0), p.depth_m * Float32(0.46))
-    var start_story = 1 if p.stories > 1 else 0
-    var y0 = Float32(start_story) * story_h + Float32(0.35)
-    var y1 = Float32(p.stories) * story_h - Float32(0.25)
-    if y1 <= y0 + Float32(0.5):
-        y0 = Float32(0.35)
-        y1 = Float32(p.stories) * story_h - Float32(0.25)
-    var u_rep_x = max(Float32(1.0), p.width_m / Float32(6.0))
-    var u_rep_z = max(Float32(1.0), p.depth_m / Float32(6.0))
-    var v_rep = max(Float32(1.0), Float32(max(1, p.stories - start_story)) * Float32(0.5))
-    # Clear the exterior cladding wall (`half_ext + 0.02 + wall_z(0.05) + wall_half_d(0.06) = half_ext + 0.13m`)
-    # cleanly outward to `half_ext + 0.16m`, while remaining recessed inside the 3D curtain-wall mullions (`0.32..0.46m`) & spandrels (`0.38m`).
-    var off_z = p.depth_m * Float32(0.5) + CGA_FACADE_WINDOWBOX_OFFSET_M
-    var off_x = p.width_m * Float32(0.5) + CGA_FACADE_WINDOWBOX_OFFSET_M
+@always_inline
+def _face_local_to_parcel(
+    face_idx: Int, u: Float32, y: Float32, z: Float32, hw: Float32, hd: Float32
+) -> Vec3:
+    var z_off = CGA_FACADE_SHELL_Z_BIAS_M + z
+    if face_idx == 0:
+        return Vec3(u, y, hd + z_off)
+    if face_idx == 1:
+        return Vec3(hw + z_off, y, -u)
+    if face_idx == 2:
+        return Vec3(-u, y, -hd - z_off)
+    return Vec3(-hw - z_off, y, u)
 
-    # +Z front face
+
+@always_inline
+def _face_normal_parcel(face_idx: Int) -> Vec3:
+    if face_idx == 0:
+        return Vec3(0.0, 0.0, 1.0)
+    if face_idx == 1:
+        return Vec3(1.0, 0.0, 0.0)
+    if face_idx == 2:
+        return Vec3(0.0, 0.0, -1.0)
+    return Vec3(-1.0, 0.0, 0.0)
+
+
+def _emit_windowbox_aperture_strip(
+    mut mb: MeshBuilder,
+    face_idx: Int,
+    x0: Float32,
+    x1: Float32,
+    ry0: Float32,
+    ry1: Float32,
+    wb_z: Float32,
+    hw: Float32,
+    hd: Float32,
+    tile_col: Int,
+    tile_row: Int,
+):
+    """Emits one recessed per-bay windowbox quad inside the glazed window aperture, strictly behind
+    solid cladding/mullions and outside any portal opening (`#078`)."""
+    var seg_w = x1 - x0
+    var bh = ry1 - ry0
+    if seg_w <= Float32(0.08) or bh <= Float32(0.08):
+        return
+    var sill_h = max(Float32(0.18), min(Float32(0.95), bh * Float32(0.28)))
+    var head_h = max(Float32(0.14), min(Float32(0.45), bh * Float32(0.12)))
+    if sill_h + head_h >= bh - Float32(0.22):
+        return
+    var cheek_w = min(Float32(0.12), seg_w * Float32(0.10))
+    var qx0 = x0 + cheek_w
+    var qx1 = x1 - cheek_w
+    var qy0 = ry0 + sill_h
+    var qy1 = ry1 - head_h
+    if qx1 <= qx0 + Float32(0.05) or qy1 <= qy0 + Float32(0.05):
+        return
+    var nrm = _face_normal_parcel(face_idx)
+    var p0 = _face_local_to_parcel(face_idx, qx0, qy0, wb_z, hw, hd)
+    var p1 = _face_local_to_parcel(face_idx, qx1, qy0, wb_z, hw, hd)
+    var p2 = _face_local_to_parcel(face_idx, qx1, qy1, wb_z, hw, hd)
+    var p3 = _face_local_to_parcel(face_idx, qx0, qy1, wb_z, hw, hd)
+    var tx = tile_col & 3
+    var ty = tile_row & 3
+    var u0 = Float32(tx) * Float32(0.25)
+    var v0 = Float32(ty) * Float32(0.25)
     _append_textured_quad_local(
-        mb,
-        Vec3(-hw, y0, off_z), Vec3(hw, y0, off_z), Vec3(hw, y1, off_z), Vec3(-hw, y1, off_z),
-        Vec3(0.0, 0.0, 1.0), Float32(0.0), Float32(0.0), u_rep_x, v_rep,
+        mb, p0, p1, p2, p3, nrm, u0, v0, u0 + Float32(0.25), v0 + Float32(0.25)
     )
-    # -Z back face
-    _append_textured_quad_local(
-        mb,
-        Vec3(hw, y0, -off_z), Vec3(-hw, y0, -off_z), Vec3(-hw, y1, -off_z), Vec3(hw, y1, -off_z),
-        Vec3(0.0, 0.0, -1.0), Float32(0.0), Float32(0.0), u_rep_x, v_rep,
-    )
-    # +X right face
-    _append_textured_quad_local(
-        mb,
-        Vec3(off_x, y0, hd), Vec3(off_x, y0, -hd), Vec3(off_x, y1, -hd), Vec3(off_x, y1, hd),
-        Vec3(1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), u_rep_z, v_rep,
-    )
-    # -X left face
-    _append_textured_quad_local(
-        mb,
-        Vec3(-off_x, y0, -hd), Vec3(-off_x, y0, hd), Vec3(-off_x, y1, hd), Vec3(-off_x, y1, -hd),
-        Vec3(-1.0, 0.0, 0.0), Float32(0.0), Float32(0.0), u_rep_z, v_rep,
-    )
+
+
+def _build_parcel_windowbox_quads(
+    p: UrbanParcel,
+    story_h: Float32,
+    portals: List[PortalSpec] = List[PortalSpec](),
+) -> NativeMesh:
+    """Builds per-bay recessed interior-windowbox aperture quads at `wall_z - 0.015 m` behind
+    exterior cladding & mullions, strictly clipped against `portals` on all 4 facades (`#078`)."""
+    var mb = MeshBuilder(base_color=0xFFFFFFFF, roughness=0.22, metallic=0.10)
+    var w = max(Float32(6.0), p.width_m)
+    var d = max(Float32(6.0), p.depth_m)
+    var st = max(1, min(10, p.stories))
+    var sh = max(Float32(2.8), story_h)
+    var h = Float32(st) * sh
+    var hw = w * Float32(0.5)
+    var hd = d * Float32(0.5)
+    var p_rad = Float32(0.24)
+    var fac_h = max(Float32(1.2), h - Float32(0.04))
+    var fac_w_x = max(Float32(2.0), w - p_rad * Float32(0.8))
+    var fac_w_z = max(Float32(2.0), d - p_rad * Float32(0.8))
+    var bw = Float32(2.4)
+    var cols_x = max(2, min(12, Int(w / bw)))
+    var cols_z = max(2, min(12, Int(d / bw)))
+    # Recessed strictly behind exterior cladding (`wall_z + wall_half_d = 0.11 m`) & mullions (`0.15..0.22 m`)
+    var wb_z = CGA_FACADE_WALL_Z_M - Float32(0.015)
+
+    var eff_portals = portals.copy()
+    if len(eff_portals) == 0:
+        var ew = max(Float32(1.0), min(w * Float32(0.4), Float32(1.8)))
+        var eh = min(Float32(2.6), h / Float32(st) * Float32(0.82))
+        eff_portals.append(PortalSpec(0, Float32(0.0), Float32(0.0), ew, eh, 0, True))
+
+    var seed_base = abs(p.seed)
+    for face_idx in range(4):
+        var fw = fac_w_x if (face_idx == 0 or face_idx == 2) else fac_w_z
+        var n_cols = cols_x if (face_idx == 0 or face_idx == 2) else cols_z
+        var fhw = max(Float32(2.0), fw * Float32(0.5))
+
+        var face_portals = List[PortalSpec]()
+        for pi in range(len(eff_portals)):
+            if eff_portals[pi].face == face_idx:
+                face_portals.append(eff_portals[pi])
+        for i in range(1, len(face_portals)):
+            var key = face_portals[i]
+            var key_u = key.center_u - key.width_m * Float32(0.5)
+            var j = i - 1
+            while j >= 0 and (face_portals[j].center_u - face_portals[j].width_m * Float32(0.5)) > key_u:
+                face_portals[j + 1] = face_portals[j]
+                j -= 1
+            face_portals[j + 1] = key
+
+        for r in range(st):
+            var ry0 = (Float32(r) / Float32(st)) * fac_h
+            var ry1 = (Float32(r + 1) / Float32(st)) * fac_h
+            for c in range(n_cols):
+                var cx0 = -fhw + (Float32(c) / Float32(n_cols)) * (fhw * Float32(2.0))
+                var cx1 = -fhw + (Float32(c + 1) / Float32(n_cols)) * (fhw * Float32(2.0))
+                var cur_x = cx0
+                for pi in range(len(face_portals)):
+                    var pr = face_portals[pi]
+                    var py0 = max(ry0, pr.y_bottom)
+                    var py1 = min(ry1, pr.y_bottom + pr.height_m)
+                    if py1 <= py0 + Float32(0.04):
+                        continue
+                    var pu0 = max(cur_x, pr.center_u - pr.width_m * Float32(0.5))
+                    var pu1 = min(cx1, pr.center_u + pr.width_m * Float32(0.5))
+                    if pu1 <= pu0 + Float32(0.04):
+                        continue
+                    if pu0 > cur_x + Float32(0.08):
+                        _emit_windowbox_aperture_strip(
+                            mb, face_idx, cur_x, pu0, ry0, ry1, wb_z, hw, hd,
+                            seed_base + c + face_idx, (seed_base >> 2) + r,
+                        )
+                    cur_x = max(cur_x, pu1)
+                if cx1 > cur_x + Float32(0.08):
+                    _emit_windowbox_aperture_strip(
+                        mb, face_idx, cur_x, cx1, ry0, ry1, wb_z, hw, hd,
+                        seed_base + c + face_idx, (seed_base >> 2) + r,
+                    )
+
     var m = mb^.finish()
     _transform_urban_mesh(m, p.origin, p.yaw_rad)
     return m^
@@ -872,7 +979,7 @@ def _build_cga_urban_block_impl(
         var bb_parts = List[NativeMesh](capacity=len(out.parcels))
         for pi in range(len(out.parcels)):
             var p = out.parcels[pi]
-            wb_parts.append(_build_parcel_windowbox_quads(p, Float32(3.4)))
+            wb_parts.append(_build_parcel_windowbox_quads(p, Float32(3.4), out.buildings[pi].portals))
             bb_parts.append(_build_parcel_billboard_panel(p, Float32(3.4)))
         if len(wb_parts) > 0:
             out.windowbox_facade_mesh = merge(wb_parts)

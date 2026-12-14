@@ -1788,17 +1788,147 @@ def _merge_wfc_building_rects(
     return out^
 
 
+@always_inline
+def _is_wfc_building_role(role: Int) -> Bool:
+    return role == WFC_ROLE_HOUSE or role == WFC_ROLE_ARCADE or role == WFC_ROLE_TOWER
+
+
+def _group_wfc_building_stacks(
+    placements: List[WfcPlacement],
+    rects: List[Tuple[Int, Int, Int]],
+) -> List[Tuple[Int, Int, Int, Int]]:
+    """Groups vertically stacked `WFC_ROLE_HOUSE`/`WFC_ROLE_ARCADE`/`WFC_ROLE_TOWER` building rects
+    into multi-story `(base_rect_idx, span_x, span_z, stories)` stacks for portal-carved CGA +
+    `FloorplanSpec` interior synthesis (`#078`)."""
+    var n = len(rects)
+    var bldg_order = List[Int]()
+    for ri in range(n):
+        var p_idx = rects[ri][0]
+        if _is_wfc_building_role(placements[p_idx].role):
+            bldg_order.append(ri)
+
+    # Insertion-sort building rects by ascending (grid_y, grid_z, grid_x)
+    for i in range(1, len(bldg_order)):
+        var key_ri = bldg_order[i]
+        ref kp = placements[rects[key_ri][0]]
+        var j = i - 1
+        while j >= 0:
+            ref jp = placements[rects[bldg_order[j]][0]]
+            var gt = (
+                jp.grid_y > kp.grid_y
+                or (jp.grid_y == kp.grid_y and jp.grid_z > kp.grid_z)
+                or (jp.grid_y == kp.grid_y and jp.grid_z == kp.grid_z and jp.grid_x > kp.grid_x)
+            )
+            if not gt:
+                break
+            bldg_order[j + 1] = bldg_order[j]
+            j -= 1
+        bldg_order[j + 1] = key_ri
+
+    var consumed = List[Bool](length=n, fill=False)
+    var stacks = List[Tuple[Int, Int, Int, Int]]()
+    for oi in range(len(bldg_order)):
+        var ri = bldg_order[oi]
+        if consumed[ri]:
+            continue
+        consumed[ri] = True
+        ref p = placements[rects[ri][0]]
+        var sx = rects[ri][1]
+        var sz = rects[ri][2]
+        var max_gy = p.grid_y
+        while True:
+            var next_gy = max_gy + 1
+            var found_upper = False
+            for oj in range(oi + 1, len(bldg_order)):
+                var rj = bldg_order[oj]
+                if consumed[rj]:
+                    continue
+                ref q = placements[rects[rj][0]]
+                if q.grid_y != next_gy:
+                    continue
+                var qsx = rects[rj][1]
+                var qsz = rects[rj][2]
+                var overlap_x = q.grid_x < (p.grid_x + sx) and (q.grid_x + qsx) > p.grid_x
+                var overlap_z = q.grid_z < (p.grid_z + sz) and (q.grid_z + qsz) > p.grid_z
+                if overlap_x and overlap_z:
+                    consumed[rj] = True
+                    found_upper = True
+            if found_upper:
+                max_gy = next_gy
+            else:
+                break
+        var stories = max(1, max_gy - p.grid_y + 1)
+        stacks.append((ri, sx, sz, stories))
+    return stacks^
+
+
 def build_wfc_settlement_mesh(
     grid: WfcGrid3D,
     res: WfcSolveResult,
     origin: Vec3 = Vec3(),
     cell_size: Float32 = 6.0,
     story_height: Float32 = 4.0,
+    include_interiors: Bool = False,
 ) -> NativeMesh:
-    """Converts a solved `WfcGrid3D` settlement with multi-cell `footprint_xz` merging into a clean `NativeMesh`."""
+    """Converts a solved `WfcGrid3D` settlement with multi-cell `footprint_xz` merging into a clean `NativeMesh`.
+    When `include_interiors=True`, groups stacked building footprints into multi-story `ScopeBox`es and
+    dispatches them to `eval_cga_building_facades` + `FloorplanSpec` portal-carved interiors (`#078`)."""
     var placements = grid.to_placements(res, origin, cell_size, story_height)
     var rects = _merge_wfc_building_rects(placements, grid)
     var parts = List[NativeMesh]()
+    if include_interiors:
+        for ri in range(len(rects)):
+            var i = rects[ri][0]
+            ref p = placements[i]
+            if p.role == WFC_ROLE_STREET or p.role == WFC_ROLE_PLAZA:
+                var slab = box(p.cell_size, Float32(0.24), p.cell_size)
+                _transform_mesh(slab, Vec3(p.position.x, p.position.y - Float32(0.12), p.position.z), p.yaw_rad)
+                parts.append(slab^)
+            elif p.role == WFC_ROLE_ROOF:
+                var roof = _make_pitched_roof_mesh(p.cell_size * Float32(0.9), Float32(1.8), p.cell_size * Float32(0.9))
+                _transform_mesh(roof, p.position, p.yaw_rad)
+                parts.append(roof^)
+        var stacks = _group_wfc_building_stacks(placements, rects)
+        for si in range(len(stacks)):
+            var ri = stacks[si][0]
+            var sx = stacks[si][1]
+            var sz = stacks[si][2]
+            var n_stories = stacks[si][3]
+            var i = rects[ri][0]
+            ref p = placements[i]
+            var center = Vec3(
+                p.position.x + Float32(sx - 1) * p.cell_size * Float32(0.5),
+                p.position.y,
+                p.position.z + Float32(sz - 1) * p.cell_size * Float32(0.5),
+            )
+            var eff_sh = max(Float32(2.8), story_height)
+            var bw = max(Float32(6.0), p.cell_size * (Float32(sx) - Float32(0.16)))
+            var bd = max(Float32(6.0), p.cell_size * (Float32(sz) - Float32(0.16)))
+            if p.role == WFC_ROLE_TOWER and sx == 1 and sz == 1:
+                bw = max(Float32(6.0), p.cell_size * Float32(0.84))
+                bd = max(Float32(6.0), p.cell_size * Float32(0.84))
+            var st = BuildingStyle()
+            st.stories = n_stories
+            st.story_height = eff_sh
+            st.plinth_depth = Float32(0.8) if p.grid_y == 0 else Float32(0.0)
+            st.roof_pitch_height = Float32(0.0)
+            st.use_arcade_ground = (p.role == WFC_ROLE_ARCADE)
+            st.use_mullion_facade = True
+            var yaw = p.yaw_rad if (sx == 1 and sz == 1) else Float32(0.0)
+            var cga_seed = p.grid_x * 97 + p.grid_z * 31 + p.grid_y * 7 + si + 1
+            var b = eval_cga_building_facades(
+                ScopeBox(center, Vec3(bw, Float32(n_stories) * eff_sh, bd), yaw),
+                st,
+                include_interior=True,
+                room_count=4,
+                seed=cga_seed,
+                entity_id=si + 1,
+            )
+            parts.append(b.combined_mesh.copy())
+        if len(parts) == 0:
+            return NativeMesh()
+        return merge(parts)
+
     for ri in range(len(rects)):
         var i = rects[ri][0]
         var sx = rects[ri][1]
@@ -1859,11 +1989,91 @@ def build_wfc_settlement_mesh_on_terrain(
     cell_size: Float32 = 6.0,
     story_height: Float32 = 4.0,
     max_slope: Float32 = 0.72,
+    include_interiors: Bool = False,
 ) -> NativeMesh:
-    """Converts a solved `WfcGrid3D` with multi-cell `footprint_xz` merging into a terrain-conforming `NativeMesh`."""
+    """Converts a solved `WfcGrid3D` with multi-cell `footprint_xz` merging into a terrain-conforming `NativeMesh`.
+    When `include_interiors=True`, groups stacked building footprints into multi-story `ScopeBox`es and
+    dispatches them to `eval_cga_building_facades` + `FloorplanSpec` portal-carved interiors (`#078`)."""
     var placements = grid.to_placements_on_terrain(res, terrain, origin, cell_size, story_height, max_slope)
     var rects = _merge_wfc_building_rects(placements, grid)
     var parts = List[NativeMesh]()
+    if include_interiors:
+        for ri in range(len(rects)):
+            var i = rects[ri][0]
+            var sx = rects[ri][1]
+            var sz = rects[ri][2]
+            ref p = placements[i]
+            if p.role == WFC_ROLE_STREET or p.role == WFC_ROLE_PLAZA:
+                var center = Vec3(
+                    p.position.x + Float32(sx - 1) * p.cell_size * Float32(0.5),
+                    p.position.y,
+                    p.position.z + Float32(sz - 1) * p.cell_size * Float32(0.5),
+                )
+                var half_x = p.cell_size * Float32(sx) * Float32(0.45)
+                var half_z = p.cell_size * Float32(sz) * Float32(0.45)
+                var h00 = terrain.sample_height(center.x - half_x, center.z - half_z)
+                var h10 = terrain.sample_height(center.x + half_x, center.z - half_z)
+                var h01 = terrain.sample_height(center.x - half_x, center.z + half_z)
+                var h11 = terrain.sample_height(center.x + half_x, center.z + half_z)
+                var min_corner = min(min(h00, h10), min(h01, h11))
+                var plinth_d = max(Float32(0.8), (center.y - min_corner) + Float32(0.55))
+                var slab_h = max(Float32(0.28), plinth_d * Float32(0.65))
+                var slab = box(p.cell_size, slab_h, p.cell_size)
+                _transform_mesh(slab, Vec3(p.position.x, p.position.y - slab_h * Float32(0.45), p.position.z), p.yaw_rad)
+                parts.append(slab^)
+            elif p.role == WFC_ROLE_ROOF:
+                var roof = _make_pitched_roof_mesh(p.cell_size * Float32(0.9), Float32(1.8), p.cell_size * Float32(0.9))
+                _transform_mesh(roof, p.position, p.yaw_rad)
+                parts.append(roof^)
+        var stacks = _group_wfc_building_stacks(placements, rects)
+        for si in range(len(stacks)):
+            var ri = stacks[si][0]
+            var sx = stacks[si][1]
+            var sz = stacks[si][2]
+            var n_stories = stacks[si][3]
+            var i = rects[ri][0]
+            ref p = placements[i]
+            var center = Vec3(
+                p.position.x + Float32(sx - 1) * p.cell_size * Float32(0.5),
+                p.position.y,
+                p.position.z + Float32(sz - 1) * p.cell_size * Float32(0.5),
+            )
+            var half_x = p.cell_size * Float32(sx) * Float32(0.45)
+            var half_z = p.cell_size * Float32(sz) * Float32(0.45)
+            var h00 = terrain.sample_height(center.x - half_x, center.z - half_z)
+            var h10 = terrain.sample_height(center.x + half_x, center.z - half_z)
+            var h01 = terrain.sample_height(center.x - half_x, center.z + half_z)
+            var h11 = terrain.sample_height(center.x + half_x, center.z + half_z)
+            var min_corner = min(min(h00, h10), min(h01, h11))
+            var plinth_d = max(Float32(0.8), (center.y - min_corner) + Float32(0.55))
+            var eff_sh = max(Float32(2.8), story_height)
+            var bw = max(Float32(6.0), p.cell_size * (Float32(sx) - Float32(0.16)))
+            var bd = max(Float32(6.0), p.cell_size * (Float32(sz) - Float32(0.16)))
+            if p.role == WFC_ROLE_TOWER and sx == 1 and sz == 1:
+                bw = max(Float32(6.0), p.cell_size * Float32(0.84))
+                bd = max(Float32(6.0), p.cell_size * Float32(0.84))
+            var st = BuildingStyle()
+            st.stories = n_stories
+            st.story_height = eff_sh
+            st.plinth_depth = plinth_d if p.grid_y == 0 else Float32(0.0)
+            st.roof_pitch_height = Float32(0.0)
+            st.use_arcade_ground = (p.role == WFC_ROLE_ARCADE)
+            st.use_mullion_facade = True
+            var yaw = p.yaw_rad if (sx == 1 and sz == 1) else Float32(0.0)
+            var cga_seed = p.grid_x * 97 + p.grid_z * 31 + p.grid_y * 7 + si + 1
+            var b = eval_cga_building_facades(
+                ScopeBox(center, Vec3(bw, Float32(n_stories) * eff_sh, bd), yaw),
+                st,
+                include_interior=True,
+                room_count=4,
+                seed=cga_seed,
+                entity_id=si + 1,
+            )
+            parts.append(b.combined_mesh.copy())
+        if len(parts) == 0:
+            return NativeMesh()
+        return merge(parts)
+
     for ri in range(len(rects)):
         var i = rects[ri][0]
         var sx = rects[ri][1]

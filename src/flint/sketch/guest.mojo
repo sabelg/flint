@@ -50,8 +50,6 @@ from flint.render.sketch_effects import (
     compile_image_effect_ir,
 )
 from flint.physics.plugin import (
-    ClothMeshComponent,
-    RopeChainComponent,
     TearableClothComponent,
     TearableRopeComponent,
 )
@@ -1995,6 +1993,39 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var total = len(disp.lod0_instances) + len(disp.lod1_instances)
         if total == 0:
             return 0
+        var host_uploaded = 0
+        if self._valid():
+            var lod0_words = List[UInt32](capacity=len(disp.lod0_instances) * 8)
+            for i in range(len(disp.lod0_instances)):
+                var w = disp.lod0_instances[i].pack_words()
+                for k in range(len(w)):
+                    lod0_words.append(w[k])
+            var lod1_words = List[UInt32](capacity=len(disp.lod1_instances) * 8)
+            for i in range(len(disp.lod1_instances)):
+                var w = disp.lod1_instances[i].pack_words()
+                for k in range(len(w)):
+                    lod1_words.append(w[k])
+            var wind_words = sys.wind.pack_words()
+            var trample_words = sys.pack_tramples_words()
+            var p0 = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(lod0_words.unsafe_ptr()) if len(lod0_words) > 0 else 0
+            )
+            var p1 = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(lod1_words.unsafe_ptr()) if len(lod1_words) > 0 else 0
+            )
+            var pw = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+            )
+            var pt = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            )
+            host_uploaded = self._bridge()[unsafe_offset=0].v6_ext.set_foliage_field(
+                self._host_ctx, p0, len(disp.lod0_instances), p1, len(disp.lod1_instances), pw, pt, len(trample_words)
+            )
+            keep(lod0_words)
+            keep(lod1_words)
+            keep(wind_words)
+            keep(trample_words)
         self._foliage_blades = List[FoliageInstanceGpu](capacity=total)
         for i in range(len(disp.lod0_instances)):
             self._foliage_blades.append(disp.lod0_instances[i])
@@ -2018,9 +2049,26 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         self.state_set_i64("__flint_guest_foliage_n", Int64(len(self._foliage_handles)))
         for hi in range(len(self._foliage_handles)):
             self.state_set_i64("__flint_guest_foliage_h_" + String(hi), Int64(self._foliage_handles[hi]))
+        if host_uploaded > 0:
+            return host_uploaded
         return uploaded if uploaded > 0 else disp.total_visible_blades
 
     def update_foliage_tramples(mut self, sys: FoliageFieldSystem):
+        # Always forward tramples across the host bridge even on `_borrowed` wrappers where `_foliage_blades` is host-owned (#104)
+        if self._valid():
+            var wind_words = sys.wind.pack_words()
+            var trample_words = sys.pack_tramples_words()
+            var pw = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(wind_words.unsafe_ptr()) if len(wind_words) > 0 else 0
+            )
+            var pt = Pointer[UInt32, ImmutAnyOrigin](
+                unsafe_from_address=Int(trample_words.unsafe_ptr()) if len(trample_words) > 0 else 0
+            )
+            self._bridge()[unsafe_offset=0].v6_ext.update_foliage_tramples(
+                self._host_ctx, pw, pt, len(trample_words)
+            )
+            keep(wind_words)
+            keep(trample_words)
         if len(self._foliage_blades) == 0:
             return
         var bridged_n = Int(self.state_get_i64("__flint_guest_foliage_n", Int64(0)))
@@ -2507,7 +2555,7 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                         asset.impostor_depth_rgba,
                         asset.impostor_dim,
                         asset.impostor_center,
-                        batch.asset_idx,
+                        0,
                     )
                     if ih >= 0:
                         spawned_eco.append(ih)
@@ -2683,78 +2731,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ) -> Int:
         return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
 
-    def add_xpbd_cloth(
-        mut self,
-        cloth: ClothMeshComponent,
-        mat: StageMaterial,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_cloth",
-    ) -> Int:
-        if not self._valid() or len(cloth.mesh.position) < 3:
-            return -1
-        var mdesc = GuestMaterialDesc()
-        _fill_mat_desc(mat, mdesc)
-        var sp = _str_span(name)
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(cloth.mesh.position.unsafe_ptr()))
-        var n_links = min(len(cloth.mesh.link_a), len(cloth.mesh.link_b))
-        var la_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_a.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var lb_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_b.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var h = self._bridge()[unsafe_offset=0].v6_ext.add_xpbd_cloth(
-            self._host_ctx,
-            pos_ptr,
-            len(cloth.mesh.position),
-            la_ptr,
-            lb_ptr,
-            n_links,
-            cloth.grid_cols,
-            cloth.grid_rows,
-            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
-            parent,
-            Int32(1) if cast_shadows else Int32(0),
-            sp[0],
-            sp[1],
-        )
-        keep(mdesc)
-        keep(cloth)
-        keep(mat)
-        keep(name)
-        return h
-
     def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
         return self.update_cloth(handle, cloth)
-
-    def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
-        if not self._valid() or len(cloth.mesh.position) < 3:
-            return False
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(cloth.mesh.position.unsafe_ptr()))
-        var n_links = min(len(cloth.mesh.link_a), len(cloth.mesh.link_b))
-        var la_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_a.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var lb_ptr = Pointer[Int, ImmutAnyOrigin](
-            unsafe_from_address=Int(cloth.mesh.link_b.unsafe_ptr()) if n_links > 0 else 0
-        )
-        var ok = (
-            self._bridge()[unsafe_offset=0].v6_ext.update_xpbd_cloth(
-                self._host_ctx,
-                handle,
-                pos_ptr,
-                len(cloth.mesh.position),
-                la_ptr,
-                lb_ptr,
-                n_links,
-                cloth.grid_cols,
-                cloth.grid_rows,
-            )
-            != 0
-        )
-        keep(cloth)
-        return ok
 
     def add_xpbd_rope(
         mut self,
@@ -2767,59 +2745,8 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
     ) -> Int:
         return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
 
-    def add_xpbd_rope(
-        mut self,
-        rope: RopeChainComponent,
-        mat: StageMaterial,
-        sides: Int = 6,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_rope",
-    ) -> Int:
-        if not self._valid() or len(rope.chain.position) < 2:
-            return -1
-        var mdesc = GuestMaterialDesc()
-        _fill_mat_desc(mat, mdesc)
-        var sp = _str_span(name)
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(rope.chain.position.unsafe_ptr()))
-        var h = self._bridge()[unsafe_offset=0].v6_ext.add_xpbd_rope(
-            self._host_ctx,
-            pos_ptr,
-            len(rope.chain.position),
-            rope.visual_radius,
-            Pointer(to=mdesc).unsafe_origin_cast[MutAnyOrigin](),
-            sides,
-            parent,
-            Int32(1) if cast_shadows else Int32(0),
-            sp[0],
-            sp[1],
-        )
-        keep(mdesc)
-        keep(rope)
-        keep(mat)
-        keep(name)
-        return h
-
     def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
         return self.update_rope(handle, rope, sides=sides)
-
-    def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
-        if not self._valid() or len(rope.chain.position) < 2:
-            return False
-        var pos_ptr = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=Int(rope.chain.position.unsafe_ptr()))
-        var ok = (
-            self._bridge()[unsafe_offset=0].v6_ext.update_xpbd_rope(
-                self._host_ctx,
-                handle,
-                pos_ptr,
-                len(rope.chain.position),
-                rope.visual_radius,
-                sides,
-            )
-            != 0
-        )
-        keep(rope)
-        return ok
 
     def submit_impostor_visbuffer(
         mut self,

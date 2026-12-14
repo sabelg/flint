@@ -640,6 +640,11 @@ struct CreativePanel(Movable):
                 if ui.text_input(wid_k, sv, width, fk):
                     self.typed_options[fi].str_val = sv
                     opts_changed = True
+            elif fkind == CREATIVE_OPT_RAW:
+                var rv = self.typed_options[fi].raw_json
+                if ui.text_input(wid_k, rv, width, fk):
+                    self.typed_options[fi].raw_json = rv
+                    opts_changed = True
         if opts_changed:
             self.flush_typed_options_to_json()
         if self.active_id:

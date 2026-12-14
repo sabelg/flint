@@ -51,6 +51,7 @@ from flint.app.engine_app import (
     STAGE_POST_UPDATE,
     STAGE_SHUTDOWN,
     SystemFn,
+    _StageGraph,
 )
 from flint.assets.json import JsonDocument
 from flint.core.detsort import mix64
@@ -1044,6 +1045,7 @@ struct RollbackDriverResource(Resource, Movable):
     var resim_systems: List[SystemFn]
     var resim_ctxs: List[Int]
     var resim_names: List[String]
+    var fixed_stage_graph_addr: Int
     var step_physics_on_resim: Bool
     var is_resimulating: Bool
     var active_resim_tick: Int
@@ -1070,6 +1072,7 @@ struct RollbackDriverResource(Resource, Movable):
         self.resim_systems = List[SystemFn]()
         self.resim_ctxs = List[Int]()
         self.resim_names = List[String]()
+        self.fixed_stage_graph_addr = 0
         self.step_physics_on_resim = True
         self.is_resimulating = False
         self.active_resim_tick = -1
@@ -1090,8 +1093,24 @@ struct RollbackDriverResource(Resource, Movable):
         self.resim_ctxs.append(user_ctx)
 
     def sync_fixed_systems_from(mut self, app: EngineApp):
-        """Snapshots all `STAGE_FIXED_UPDATE` systems (except rollback driver & lag-comp recorder) for replay."""
+        """Snapshots all `STAGE_FIXED_UPDATE` systems (except rollback driver & lag-comp recorder)
+        and binds `fixed_stage_graph_addr` so late-mounted systems are auto-resolved during replay (`#092`)."""
+        self.fixed_stage_graph_addr = Int(Pointer(to=app.schedule.stages[STAGE_FIXED_UPDATE]))
         ref sys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
+        for i in range(len(sys)):
+            var nm = sys[i].name
+            if nm == "flint.net.rollback_driver" or nm == "flint.net.fixed_step":
+                continue
+            self.register_resim_system(nm, sys[i].fn_ptr, sys[i].user_ctx)
+
+    def sync_late_mounted_systems(mut self):
+        """Auto-discovers any `STAGE_FIXED_UPDATE` systems added after `NetPlugin.build()` (`#092`)."""
+        if self.fixed_stage_graph_addr == 0:
+            return
+        ref graph = Pointer[_StageGraph, ImmutAnyOrigin](
+            unsafe_from_address=self.fixed_stage_graph_addr
+        )[unsafe_offset=0]
+        ref sys = graph.systems
         for i in range(len(sys)):
             var nm = sys[i].name
             if nm == "flint.net.rollback_driver" or nm == "flint.net.fixed_step":
@@ -1120,8 +1139,8 @@ struct RollbackDriverResource(Resource, Movable):
         mut world: World,
         pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
     ) -> Bool:
-        """Captures `World` POD columns, entity slots, chunk rows, `has_custom_bin` columns, and `PhysicsWorld` at `tick`."""
-        var h = self.ecs_arena.capture_world_columns(tick, world)
+        """Captures `World` flat snapshot (POD columns, topology, `has_custom_bin`, `sparse_sets`) and `PhysicsWorld` at `tick`."""
+        var h = self.ecs_arena.save_flat_snapshot(tick, world)
         self.last_ecs_hash = h
         self.last_captured_tick = tick
         self.current_tick = tick
@@ -1137,8 +1156,8 @@ struct RollbackDriverResource(Resource, Movable):
         mut world: World,
         pw_opt: Optional[Pointer[PhysicsWorld, MutAnyOrigin]] = None,
     ) -> Bool:
-        """Immediately restores `World` POD columns, entity slots, chunk rows, `has_custom_bin`, and `PhysicsWorld` from `tick`."""
-        var ok_ecs = self.ecs_arena.restore_world_columns(tick, world)
+        """Immediately restores `World` flat snapshot (POD columns, topology, `has_custom_bin`, `sparse_sets`) and `PhysicsWorld` from `tick`."""
+        var ok_ecs = self.ecs_arena.load_flat_snapshot(tick, world)
         if ok_ecs:
             self.ecs_restores += 1
         var ok_phys = True
@@ -2971,14 +2990,15 @@ def _sys_net_rollback_driver(
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
     var rb_opt = resources.get_ptr_mut[RollbackDriverResource]()
-    var fix_opt = resources.get_ptr[FixedTime]()
+    var fix_opt = resources.get_ptr_mut[FixedTime]()
     if not rb_opt or not fix_opt:
         return
     ref rb = rb_opt.value()[unsafe_offset=0]
+    ref fix = fix_opt.value()[unsafe_offset=0]
     if not rb.enabled or rb.is_resimulating:
         return
-    var tick = Int(fix_opt.value()[].tick_count)
-    var step_dt = fix_opt.value()[].dt if fix_opt.value()[].dt > Float32(1.0e-6) else Float32(1.0 / 60.0)
+    var tick = Int(fix.tick_count)
+    var step_dt = fix.dt if fix.dt > Float32(1.0e-6) else Float32(1.0 / 60.0)
     var pw_opt = resources.get_ptr_mut[PhysicsWorld]()
     if rb.pending_restore_tick >= 0:
         var target = rb.pending_restore_tick
@@ -2989,10 +3009,15 @@ def _sys_net_rollback_driver(
         )
         rb.pending_restore_tick = -1
         rb.pending_resim_end_tick = -1
+        # Discard any uncommitted deferred commands from the mispredicted tick before restoring
+        _cmds_ptr[unsafe_offset=0].clear()
         if rb.restore_now(target, world, pw_opt):
             rb.last_resim_start_tick = target
             rb.last_resim_end_tick = replay_end
+            fix.tick_count = UInt64(target)
             if replay_end > target:
+                # Resolve any STAGE_FIXED_UPDATE systems mounted after NetPlugin.build()
+                rb.sync_late_mounted_systems()
                 var sys_fns = rb.resim_systems.copy()
                 var sys_ctxs = rb.resim_ctxs.copy()
                 var sys_names = rb.resim_names.copy()
@@ -3000,12 +3025,14 @@ def _sys_net_rollback_driver(
                 for sim_t in range(target, replay_end):
                     rb.active_resim_tick = sim_t
                     rb.current_tick = sim_t
+                    fix.tick_count = UInt64(sim_t)
                     var ran_phys = False
                     for si in range(len(sys_fns)):
                         var sfn = sys_fns[si]
                         sfn(world_ptr, res_ptr, _pool_ptr, _cmds_ptr, sys_ctxs[si])
                         if sys_names[si] == "flint.physics.fixed_step":
                             ran_phys = True
+                    world.flush_commands(_cmds_ptr[unsafe_offset=0])
                     if pw_opt and rb.step_physics_on_resim and not ran_phys:
                         pw_opt.value()[unsafe_offset=0].step(step_dt)
                     rb.resim_ticks_executed += 1
@@ -3013,6 +3040,8 @@ def _sys_net_rollback_driver(
                 rb.is_resimulating = False
                 rb.active_resim_tick = -1
                 rb.resimulations_performed += 1
+                fix.tick_count = UInt64(replay_end)
+            tick = Int(fix.tick_count)
     if rb.auto_capture:
         _ = rb.capture_tick(tick, world, pw_opt)
 

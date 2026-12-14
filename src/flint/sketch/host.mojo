@@ -16,9 +16,18 @@ from flint.app.hot_reload import HotReloadHost, HotReloadTrustPolicy
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.model import NativeMesh
 from flint.camera.spline_sequencer import DroneKeyframe, DroneSplinePath
-from flint.core.math import Mat4, Quat, Vec3
+from flint.core.math import Mat4, Quat, Vec2, Vec3
 from flint.core.serial import BlobReader
 from flint.render.aaa_3dgs import GS3D_GPU_WORDS, GaussianSplat3D, ShRest45
+from flint.render.aaa_foliage_field import (
+    FOLIAGE_INSTANCE_WORDS,
+    FOLIAGE_TRAMPLE_WORDS,
+    FoliageFieldDispatch,
+    FoliageFieldSystem,
+    FoliageInstanceGpu,
+    TrampleStamp,
+    WindFieldState,
+)
 from flint.devtools.tweaks import TWEAK_CHOICE, TweakPanel
 from flint.ecs.world import Entity, NULL_ENTITY, World
 from flint.platform.os import close_fd, env_value, get_time, last_errno, read_bytes
@@ -34,12 +43,9 @@ from flint.render.render_world import (
     ScalableRenderer,
 )
 from flint.physics.plugin import (
-    ClothMeshComponent,
-    RopeChainComponent,
     TearableClothComponent,
     TearableRopeComponent,
 )
-from flint.physics.xpbd import ParticleChain, ParticleMesh
 from flint.render.shader_dsl import ShaderParamBlock
 from flint.render.sketch_effects import StylizedLookdevConfig
 from flint.render.stage_material import StageMaterial
@@ -1686,6 +1692,85 @@ def _c_v6_set_surface_shader_params_by_id(
     ) else Int32(0)
 
 
+def _unpack_foliage_wind_and_tramples(
+    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_word_len: Int,
+) -> FoliageFieldSystem:
+    var sys = FoliageFieldSystem()
+    if Int(wind_ptr) != 0:
+        sys.wind = WindFieldState(
+            direction_xz=Vec2(
+                bitcast[DType.float32](wind_ptr[unsafe_offset=0]),
+                bitcast[DType.float32](wind_ptr[unsafe_offset=1]),
+            ),
+            speed_mps=bitcast[DType.float32](wind_ptr[unsafe_offset=2]),
+            gust_strength=bitcast[DType.float32](wind_ptr[unsafe_offset=3]),
+            gust_frequency_hz=bitcast[DType.float32](wind_ptr[unsafe_offset=4]),
+            gust_wavelength_m=bitcast[DType.float32](wind_ptr[unsafe_offset=5]),
+            turbulence=bitcast[DType.float32](wind_ptr[unsafe_offset=6]),
+            time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=7]),
+            prev_time_s=bitcast[DType.float32](wind_ptr[unsafe_offset=8]),
+        )
+    if Int(trample_ptr) != 0 and trample_word_len >= 1:
+        var n_stamps = Int(trample_ptr[unsafe_offset=0])
+        var max_fit = (trample_word_len - 1) // FOLIAGE_TRAMPLE_WORDS
+        var count = min(max(0, n_stamps), max_fit)
+        for i in range(count):
+            var off = 1 + i * FOLIAGE_TRAMPLE_WORDS
+            var cx = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 0])
+            var cy = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 1])
+            var cz = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 2])
+            var rad = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 3])
+            var vx = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 4])
+            var vz = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 5])
+            var strength = bitcast[DType.float32](trample_ptr[unsafe_offset=off + 6])
+            sys.trample_stamps.append(TrampleStamp.make(Vec3(cx, cy, cz), rad, strength, Vec2(vx, vz)))
+    return sys^
+
+
+def _c_v6_set_foliage_field(
+    host_ctx: Int,
+    lod0_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod0_count: Int,
+    lod1_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    lod1_count: Int,
+    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_word_len: Int,
+) abi("C") -> Int:
+    if host_ctx == 0:
+        return 0
+    var disp = FoliageFieldDispatch()
+    if Int(lod0_ptr) != 0 and lod0_count > 0:
+        var w0 = List[UInt32](capacity=lod0_count * FOLIAGE_INSTANCE_WORDS)
+        for i in range(lod0_count * FOLIAGE_INSTANCE_WORDS):
+            w0.append(lod0_ptr[unsafe_offset=i])
+        for i in range(lod0_count):
+            disp.lod0_instances.append(FoliageInstanceGpu.unpack_words(w0, i * FOLIAGE_INSTANCE_WORDS))
+    if Int(lod1_ptr) != 0 and lod1_count > 0:
+        var w1 = List[UInt32](capacity=lod1_count * FOLIAGE_INSTANCE_WORDS)
+        for i in range(lod1_count * FOLIAGE_INSTANCE_WORDS):
+            w1.append(lod1_ptr[unsafe_offset=i])
+        for i in range(lod1_count):
+            disp.lod1_instances.append(FoliageInstanceGpu.unpack_words(w1, i * FOLIAGE_INSTANCE_WORDS))
+    disp.total_visible_blades = len(disp.lod0_instances) + len(disp.lod1_instances)
+    var sys = _unpack_foliage_wind_and_tramples(wind_ptr, trample_ptr, trample_word_len)
+    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.set_foliage_field(disp, sys)
+
+
+def _c_v6_update_foliage_tramples(
+    host_ctx: Int,
+    wind_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_ptr: Pointer[UInt32, ImmutAnyOrigin],
+    trample_word_len: Int,
+) abi("C") -> None:
+    if host_ctx == 0:
+        return
+    var sys = _unpack_foliage_wind_and_tramples(wind_ptr, trample_ptr, trample_word_len)
+    _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_foliage_tramples(sys)
+
+
 def _c_v6_clear_foliage_field(host_ctx: Int) abi("C") -> None:
     _ctx_ptr(host_ctx)[unsafe_offset=0].stage.clear_foliage_field()
 
@@ -1808,33 +1893,6 @@ def _c_v6_capture_turntable_gif(
     ) else Int32(0)
 
 
-def _reconstruct_particle_mesh(
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_len: Int,
-) -> ParticleMesh:
-    var pm = ParticleMesh()
-    if Int(pos_ptr) != 0 and pos_len > 0:
-        for i in range(pos_len):
-            var p = pos_ptr[unsafe_offset=i]
-            pm.position.append(p)
-            pm.previous.append(p)
-            pm.velocity.append(Vec3(0.0, 0.0, 0.0))
-            pm.inv_mass.append(Float32(1.0))
-            pm.radius.append(Float32(0.0))
-            pm.floor.append(Float32(-1.0e9))
-            pm.target.append(p)
-            pm.power.append(Float32(0.0))
-            pm.accel.append(Vec3(0.0, 0.0, 0.0))
-    if Int(link_a_ptr) != 0 and Int(link_b_ptr) != 0 and link_len > 0:
-        for i in range(link_len):
-            pm.link_a.append(link_a_ptr[unsafe_offset=i])
-            pm.link_b.append(link_b_ptr[unsafe_offset=i])
-    return pm^
-
-
 def _c_v6_add_tearable_cloth(
     host_ctx: Int,
     blob_ptr: Pointer[UInt8, ImmutAnyOrigin],
@@ -1929,100 +1987,6 @@ def _c_v6_update_tearable_rope(
         return Int32(0)
 
 
-def _c_v6_add_xpbd_cloth(
-    host_ctx: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_len: Int,
-    grid_cols: Int,
-    grid_rows: Int,
-    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
-    parent: Int,
-    cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
-    name_len: Int,
-) abi("C") -> Int:
-    if host_ctx == 0 or pos_len < 3:
-        return -1
-    var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
-    var mat = _mat_from_desc(mat_desc_ptr)
-    var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_cloth(
-        comp, mat, parent=parent, cast_shadows=(cast_shadows != 0), name=name
-    )
-
-
-def _c_v6_update_xpbd_cloth(
-    host_ctx: Int,
-    handle: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    link_a_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_b_ptr: Pointer[Int, ImmutAnyOrigin],
-    link_len: Int,
-    grid_cols: Int,
-    grid_rows: Int,
-) abi("C") -> Int32:
-    if host_ctx == 0 or pos_len < 3:
-        return Int32(0)
-    var pm = _reconstruct_particle_mesh(pos_ptr, pos_len, link_a_ptr, link_b_ptr, link_len)
-    var comp = ClothMeshComponent(pm^, grid_cols=grid_cols, grid_rows=grid_rows)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_cloth(handle, comp) else Int32(0)
-
-
-def _reconstruct_particle_chain(pos_ptr: Pointer[Vec3, ImmutAnyOrigin], pos_len: Int) -> ParticleChain:
-    var pc = ParticleChain()
-    if Int(pos_ptr) != 0 and pos_len > 0:
-        for i in range(pos_len):
-            var p = pos_ptr[unsafe_offset=i]
-            pc.position.append(p)
-            pc.previous.append(p)
-            pc.velocity.append(Vec3(0.0, 0.0, 0.0))
-            pc.inv_mass.append(Float32(1.0))
-    return pc^
-
-
-def _c_v6_add_xpbd_rope(
-    host_ctx: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    visual_radius: Float32,
-    mat_desc_ptr: Pointer[GuestMaterialDesc, MutAnyOrigin],
-    sides: Int,
-    parent: Int,
-    cast_shadows: Int32,
-    name_ptr: Pointer[UInt8, ImmutAnyOrigin],
-    name_len: Int,
-) abi("C") -> Int:
-    if host_ctx == 0 or pos_len < 2:
-        return -1
-    var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
-    var mat = _mat_from_desc(mat_desc_ptr)
-    var name = _read_c_str(name_ptr, name_len)
-    return _ctx_ptr(host_ctx)[unsafe_offset=0].stage.add_xpbd_rope(
-        comp, mat, sides=sides, parent=parent, cast_shadows=(cast_shadows != 0), name=name
-    )
-
-
-def _c_v6_update_xpbd_rope(
-    host_ctx: Int,
-    handle: Int,
-    pos_ptr: Pointer[Vec3, ImmutAnyOrigin],
-    pos_len: Int,
-    visual_radius: Float32,
-    sides: Int,
-) abi("C") -> Int32:
-    if host_ctx == 0 or pos_len < 2:
-        return Int32(0)
-    var pc = _reconstruct_particle_chain(pos_ptr, pos_len)
-    var comp = RopeChainComponent(pc^, visual_radius=visual_radius)
-    return Int32(1) if _ctx_ptr(host_ctx)[unsafe_offset=0].stage.update_xpbd_rope(handle, comp, sides=sides) else Int32(0)
-
-
 def _c_v6_submit_impostor_visbuffer(
     host_ctx: Int,
     transforms_ptr: Pointer[Mat4, ImmutAnyOrigin],
@@ -2083,6 +2047,8 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         set_room_convolution=_c_v6_set_room_convolution,
         hotswap_surface_shader_spirv=_c_v6_hotswap_surface_shader_spirv,
         set_surface_shader_params_by_id=_c_v6_set_surface_shader_params_by_id,
+        set_foliage_field=_c_v6_set_foliage_field,
+        update_foliage_tramples=_c_v6_update_foliage_tramples,
         clear_foliage_field=_c_v6_clear_foliage_field,
         add_splat_mesh=_c_v6_add_splat_mesh,
         set_stylized_lookdev=_c_v6_set_stylized_lookdev,
@@ -2091,10 +2057,6 @@ def _build_v6_ext() -> SketchHostBridgeV6Ext:
         update_tearable_cloth=_c_v6_update_tearable_cloth,
         add_tearable_rope=_c_v6_add_tearable_rope,
         update_tearable_rope=_c_v6_update_tearable_rope,
-        add_xpbd_cloth=_c_v6_add_xpbd_cloth,
-        update_xpbd_cloth=_c_v6_update_xpbd_cloth,
-        add_xpbd_rope=_c_v6_add_xpbd_rope,
-        update_xpbd_rope=_c_v6_update_xpbd_rope,
         submit_impostor_visbuffer=_c_v6_submit_impostor_visbuffer,
     )
 # END GENERATED SKETCH BRIDGE V6

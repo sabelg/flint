@@ -3,8 +3,27 @@ from std.collections import List
 from std.math import abs
 from std.pathlib import Path
 from std.testing import assert_equal, assert_false, assert_true
+from flint.app.engine_app import (
+    AppConfig,
+    EngineApp,
+    FixedTime,
+    Resource,
+    Resources,
+    STAGE_FIXED_UPDATE,
+)
+from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
+from flint.ecs.world import (
+    Component,
+    ParallelCommands,
+    STORAGE_SPARSE,
+    World,
+    comp_hash64,
+)
+from flint.gameplay.inventory_save import InventoryComponent, ItemCatalog, ItemDef
+from flint.net.plugin import NetPlugin, RollbackDriverResource
+from flint.net.rollback import EcsRollbackArena
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.world import PhysicsWorld
 from flint.procedural.foliage import ECO_AGE_BIN_MATURE, SpeciesAssetCache
@@ -20,6 +39,8 @@ from flint.procedural.grammar_wfc import (
     WfcTileDef,
     WfcTileSet,
     _merge_wfc_building_rects,
+    build_wfc_settlement_mesh,
+    build_wfc_settlement_mesh_on_terrain,
 )
 from flint.procedural.brush_level import (
     BrushLevel,
@@ -50,9 +71,10 @@ from flint.procedural.pbr_weather import apply_pbr_weathering, pbr_weather_prese
 from flint.procedural.terrain_graph import (
     PagedTerrainAtlas,
     PagedTerrainStreamer,
+    TerrainField,
     build_cdlod_geomorph_surface_shader,
 )
-from flint.procedural.world_recipe import WorldRecipeGraph
+from flint.procedural.world_recipe import RECIPE_OP_WFC_SETTLEMENT, WorldRecipeGraph
 from flint.render.stage_material import TextureUploadTarget
 
 
@@ -506,10 +528,189 @@ def test_v13f_road_river_splats_halos_wfc_anchors_and_8x8_impostors() raises:
     assert_equal(len(scache.assets[aidx].impostor_rgba), 512 * 512)
 
 
+def test_v14f_wfc_cga_interiors_and_inventory_equip_fix() raises:
+    # 1. #078 CGA-Interior WFC Settlements (`include_interiors=True` in grammar_wfc & world_recipe)
+    var ts = WfcTileSet.settlement_preset()
+    var grid = WfcGrid3D(4, 2, 4, ts)
+    var res = grid.solve(seed=42, max_backtracks=256)
+    assert_true(res.solved)
+    var m_solid = build_wfc_settlement_mesh(grid, res, Vec3(), Float32(6.0), Float32(3.6), include_interiors=False)
+    var m_int = build_wfc_settlement_mesh(grid, res, Vec3(), Float32(6.0), Float32(3.6), include_interiors=True)
+    assert_true(m_solid.triangle_count() > 0)
+    assert_true(m_int.triangle_count() > 0)
+    assert_true(
+        m_int.triangle_count() != m_solid.triangle_count(),
+        "include_interiors=True must dispatch stacked WFC buildings to CGA facades + FloorplanSpec interiors",
+    )
+
+    # Terrain-conforming WFC settlement with include_interiors=True
+    var tf = TerrainField(16, 16, Float32(4.0), Vec3(-32.0, 0.0, -32.0))
+    var m_terr_int = build_wfc_settlement_mesh_on_terrain(
+        grid, res, tf, Vec3(0.0, 0.0, 0.0), Float32(6.0), Float32(3.6), Float32(0.85), include_interiors=True
+    )
+    assert_true(m_terr_int.triangle_count() > 0)
+
+    # WorldRecipeGraph RECIPE_OP_WFC_SETTLEMENT forwards `include_interiors` parameter
+    var wr_solid = WorldRecipeGraph()
+    var wn0 = wr_solid.add_node("village_solid", RECIPE_OP_WFC_SETTLEMENT, 42)
+    _ = wr_solid.set_param(wn0, "grid_x", Float32(4.0))
+    _ = wr_solid.set_param(wn0, "grid_y", Float32(2.0))
+    _ = wr_solid.set_param(wn0, "grid_z", Float32(4.0))
+    _ = wr_solid.set_param(wn0, "include_interiors", Float32(0.0))
+    var out_solid = wr_solid.evaluate()
+
+    var wr_int = WorldRecipeGraph()
+    var wn1 = wr_int.add_node("village_interiors", RECIPE_OP_WFC_SETTLEMENT, 42)
+    _ = wr_int.set_param(wn1, "grid_x", Float32(4.0))
+    _ = wr_int.set_param(wn1, "grid_y", Float32(2.0))
+    _ = wr_int.set_param(wn1, "grid_z", Float32(4.0))
+    _ = wr_int.set_param(wn1, "include_interiors", Float32(1.0))
+    var out_int = wr_int.evaluate()
+    assert_true(out_solid.settlement_mesh.triangle_count() > 0)
+    assert_true(out_int.settlement_mesh.triangle_count() > 0)
+    assert_true(
+        out_int.settlement_mesh.triangle_count() != out_solid.settlement_mesh.triangle_count(),
+        "RECIPE_OP_WFC_SETTLEMENT must route include_interiors=1.0 to CGA interior settlement builder",
+    )
+
+    # 2. #095 InventoryComponent.remove_item clears stale equipped[slot] when stack drops to 0
+    var cat = ItemCatalog()
+    cat.register(ItemDef(101, "IronSword", 4, 1, 1, Float32(1.5), 0))
+    cat.register(ItemDef(202, "OakShield", 1, 1, 1, Float32(2.0), 1))
+    var inv = InventoryComponent(8, 8)
+    assert_equal(inv.add_item(cat, 101, 2), 2)
+    assert_equal(inv.add_item(cat, 202, 1), 1)
+    assert_true(inv.equip_item(cat, 101))
+    assert_true(inv.equip_item(cat, 202))
+    assert_equal(inv.equipped[0], 101)
+    assert_equal(inv.equipped[1], 202)
+    # Removing 1 of 2 swords keeps slot 0 equipped
+    assert_equal(inv.remove_item(101, 1), 1)
+    assert_equal(inv.count_item(101), 1)
+    assert_equal(inv.equipped[0], 101)
+    # Removing the final sword drops count to 0 -> must clear stale equipped[0] to -1!
+    assert_equal(inv.remove_item(101, 1), 1)
+    assert_equal(inv.count_item(101), 0)
+    assert_equal(inv.equipped[0], -1)
+    assert_equal(inv.equipped[1], 202)
+    # Removing the shield clears slot 1 to -1
+    assert_equal(inv.remove_item(202, 1), 1)
+    assert_equal(inv.equipped[1], -1)
+
+
+@fieldwise_init
+struct _V14fSparseBuff(Component, Copyable, ImplicitlyCopyable, Movable):
+    comptime COMPONENT_ID: UInt64 = comp_hash64("test.v14f._V14fSparseBuff")
+    comptime STORAGE_MODE: Int = STORAGE_SPARSE
+    var stacks: Int32
+    var power: Float32
+
+
+struct _V14fResimProbe(Resource, Movable):
+    comptime RESOURCE_ID: UInt64 = comp_hash64("test.v14f._V14fResimProbe")
+    var observed_resim_ticks: List[Int]
+    var spawned_via_cmd: Bool
+
+    def __init__(out self):
+        self.observed_resim_ticks = List[Int]()
+        self.spawned_via_cmd = False
+
+
+def _v14f_late_mounted_resim_sys(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref resources = res_ptr[unsafe_offset=0]
+    var rb_opt = resources.get_ptr[RollbackDriverResource]()
+    var fix_opt = resources.get_ptr[FixedTime]()
+    var probe_opt = resources.get_ptr_mut[_V14fResimProbe]()
+    if not rb_opt or not fix_opt or not probe_opt:
+        return
+    if rb_opt.value()[unsafe_offset=0].is_resimulating:
+        var t = Int(fix_opt.value()[unsafe_offset=0].tick_count)
+        probe_opt.value()[unsafe_offset=0].observed_resim_ticks.append(t)
+        if t == 2 and not probe_opt.value()[unsafe_offset=0].spawned_via_cmd:
+            var pe = cmds_ptr[unsafe_offset=0].spawn_empty(0)
+            cmds_ptr[unsafe_offset=0].insert(0, pe, _V14fSparseBuff(Int32(77), Float32(9.5)))
+            probe_opt.value()[unsafe_offset=0].spawned_via_cmd = True
+
+
+def test_v14f_flat_rollback_arena_sparse_sets_and_driver() raises:
+    # 1. #092 EcsRollbackArena save_flat_snapshot / load_flat_snapshot:
+    #    zero steady-state heap allocs + World.sparse_sets capture & restore!
+    var world = World()
+    var e0 = world.spawn()
+    var e1 = world.spawn()
+    var e2 = world.spawn()
+    _ = world.insert(e0, _V14fSparseBuff(Int32(3), Float32(1.5)))
+    _ = world.insert(e2, _V14fSparseBuff(Int32(8), Float32(4.0)))
+
+    var arena = EcsRollbackArena(ring_capacity=4, max_entities=32, raw_slot_capacity=4096)
+    # Warm up all 4 ring slots so per-slot topology buffers are pre-allocated
+    for wt in range(4):
+        _ = arena.save_flat_snapshot(wt, world)
+    # Steady-state capture reusing pre-allocated slot topology buffers must report 0 heap allocs!
+    var h_t4 = arena.save_flat_snapshot(4, world)
+    assert_true(h_t4 != UInt64(0))
+    assert_equal(arena.heap_allocs_per_tick, 0, "steady-state save_flat_snapshot must perform 0 heap allocs")
+
+    # Mutate sparse sets after tick 4: overwrite e0, add e1, remove e2
+    world.get_ptr_mut[_V14fSparseBuff](e0).value()[unsafe_offset=0] = _V14fSparseBuff(Int32(99), Float32(42.0))
+    _ = world.insert(e1, _V14fSparseBuff(Int32(5), Float32(2.0)))
+    _ = world.remove[_V14fSparseBuff](e2)
+    assert_equal(world.get_ptr[_V14fSparseBuff](e0).value()[unsafe_offset=0].stacks, Int32(99))
+    assert_true(Bool(world.get_ptr[_V14fSparseBuff](e1)))
+    assert_false(Bool(world.get_ptr[_V14fSparseBuff](e2)))
+
+    # Restore tick 4 -> e0/e1/e2 sparse components must match tick 4 bit-exactly!
+    assert_true(arena.load_flat_snapshot(4, world))
+    assert_true(Bool(world.get_ptr[_V14fSparseBuff](e0)))
+    assert_equal(world.get_ptr[_V14fSparseBuff](e0).value()[unsafe_offset=0].stacks, Int32(3))
+    assert_true(abs(world.get_ptr[_V14fSparseBuff](e0).value()[unsafe_offset=0].power - Float32(1.5)) < Float32(1.0e-5))
+    assert_false(Bool(world.get_ptr[_V14fSparseBuff](e1)), "sparse component inserted after tick 4 must be removed on restore")
+    assert_true(Bool(world.get_ptr[_V14fSparseBuff](e2)), "sparse component removed after tick 4 must be restored")
+    assert_equal(world.get_ptr[_V14fSparseBuff](e2).value()[unsafe_offset=0].stacks, Int32(8))
+
+    # 2. #092 _sys_net_rollback_driver: FixedTime.tick_count restoration, ParallelCommands flush,
+    #    and automatic resolution of late-mounted STAGE_FIXED_UPDATE systems!
+    var app = EngineApp(AppConfig(title="V14FRollback", headless=True, worker_threads=0))
+    app.add_plugin(NetPlugin())
+    app.insert_resource[_V14fResimProbe](_V14fResimProbe())
+    # Late-mount system AFTER NetPlugin() WITHOUT calling register_resim_system or sync_fixed_systems_from!
+    _ = app.add_system(STAGE_FIXED_UPDATE, "test.v14f.late_resim", _v14f_late_mounted_resim_sys, exclusive=True)
+
+    for _ in range(4):
+        app.step_one_frame(Float32(1.0 / 60.0))
+
+    ref rb = app.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0]
+    rb.request_restore(1, resim_through_tick=4)
+    app.step_one_frame(Float32(1.0 / 60.0))
+
+    ref probe = app.resources.get_ptr[_V14fResimProbe]().value()[unsafe_offset=0]
+    assert_equal(len(probe.observed_resim_ticks), 3, "late-mounted resim system must run for ticks 1, 2, 3")
+    assert_equal(probe.observed_resim_ticks[0], 1)
+    assert_equal(probe.observed_resim_ticks[1], 2)
+    assert_equal(probe.observed_resim_ticks[2], 3)
+    assert_true(probe.spawned_via_cmd)
+    # Verify ParallelCommands flushed the entity spawned during resimulation into world!
+    var b_sb = app.world.bit_for[_V14fSparseBuff]()
+    var spawned_ents = app.world.query_entities(b_sb)
+    assert_equal(len(spawned_ents), 1, "ParallelCommands spawned during resimulation must be flushed into World")
+    assert_equal(app.world.get_ptr[_V14fSparseBuff](spawned_ents[0]).value()[unsafe_offset=0].stacks, Int32(77))
+    # Verify FixedTime.tick_count was cleanly restored to replay_end (4) before EngineApp's post-stage +1 (-> 5)
+    assert_equal(Int(app.resources.get_ptr[FixedTime]().value()[unsafe_offset=0].tick_count), 5)
+    app.shutdown()
+
+
 def main() raises:
     test_sealed_vs_leaking_room()
     test_symmetric_arena_flanks_sightlines_and_map()
     test_cdlod_gpu_geomorph_pbr_slots_and_world_recipe_v4()
     test_v12f_parallel_pbr_export_bvh8_layout_and_brush_materials()
     test_v13f_road_river_splats_halos_wfc_anchors_and_8x8_impostors()
+    test_v14f_wfc_cga_interiors_and_inventory_equip_fix()
+    test_v14f_flat_rollback_arena_sparse_sets_and_driver()
     print("[PASS] test_flint_v5_brush_level")

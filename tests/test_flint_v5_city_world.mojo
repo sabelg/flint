@@ -1,7 +1,7 @@
 """Flint v5 Regression Suite: GIS/PLATEAU City Importer, Twilight Facades, Drone Spline & Sunset Clouds."""
 from std.ffi import external_call
-from std.math import abs
-from std.testing import assert_equal, assert_true
+from std.math import abs, cos, max, sin
+from std.testing import assert_equal, assert_false, assert_true
 
 from flint.assets.city_gis import (
     SUBTREE_SCHEME_QUADTREE,
@@ -33,13 +33,20 @@ from flint.net.ws_transport import (
     tls13_unwrap_record,
     tls13_wrap_record,
 )
+from flint.physics.world import PhysicsWorld
 from flint.platform.os import close_fd
-from flint.procedural.arch_kit import CGA_FACADE_WALL_OUTER_OFFSET_M, CGA_FACADE_WINDOWBOX_OFFSET_M
+from flint.procedural.arch_kit import (
+    CGA_FACADE_SHELL_Z_BIAS_M,
+    CGA_FACADE_WALL_OUTER_OFFSET_M,
+    CGA_FACADE_WALL_Z_M,
+    CGA_FACADE_WINDOWBOX_OFFSET_M,
+)
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterResult
 from flint.procedural.foliage import EcologyBatchRenderer
 from flint.procedural.shapes import box
 from flint.procedural.urban_twilight import (
     TwilightFacadeConfig,
+    _build_parcel_windowbox_quads,
     bake_twilight_facade_atlas,
     build_cga_urban_block,
     build_ferris_wheel_mesh,
@@ -66,6 +73,7 @@ from flint.sketch.stage import (
     _tcp_recv_tls_record,
     _tcp_send_all,
     _update_ecology_stream,
+    _update_paged_terrain_stream,
 )
 from flint.render.sunset_clouds import (
     SunsetSkyConfig,
@@ -606,6 +614,106 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
     assert_equal(cache_tls.range_206_hits, 1)
 
 
+def test_v14f_terrain_eviction_morph_and_clipped_windowboxes() raises:
+    # 1. #077 Paged terrain tile eviction reclaims GPU meshes (`renderer.remove_mesh`) and
+    #    updates per-tile `morph_factor` without clobbering the shared shader UBO!
+    var stage = Stage3D(width=96, height=64, headless=True, tier=0)
+    var g = WorldRecipeGraph()
+    var pt_id = g.add_paged_terrain_node("evict_cdlod_terrain", 88)
+    _ = g.set_param(pt_id, "tiles_x", Float32(4.0))
+    _ = g.set_param(pt_id, "tiles_z", Float32(4.0))
+    _ = g.set_param(pt_id, "tile_core", Float32(8.0))
+    _ = g.set_param(pt_id, "cell_size", Float32(4.0))
+    var def_m = StageMaterial.pbr(Vec3(0.42, 0.48, 0.36))
+    _ = stage.add_world_recipe(g, def_m, def_m, def_m, def_m, def_m, def_m)
+
+    ref st = stage.app.resources.get_ptr_mut[StageStateResource]().value()[unsafe_offset=0]
+    ref ren = stage.app.resources.get_ptr_mut[ScalableRenderer]().value()[unsafe_offset=0]
+    ref phys = stage.app.resources.get_ptr_mut[PhysicsWorld]().value()[unsafe_offset=0]
+    assert_equal(len(st.paged_terrains), 1)
+    # Use tight LOD base range so moving camera far away collapses fine tiles & triggers eviction
+    st.paged_terrains[0].streamer.lod_range_base = Float32(18.0)
+    _update_paged_terrain_stream(st.paged_terrains[0], Vec3(0.0, 4.0, 0.0), stage.app.world, ren, phys)
+    var initial_mids = List[Int]()
+    for ti in range(len(st.paged_terrains[0].active_tiles)):
+        var mid = st.paged_terrains[0].active_tiles[ti].mesh_id
+        initial_mids.append(mid)
+        assert_true(mid >= 0 and mid < len(ren.cpu_mesh_live) and ren.cpu_mesh_live[mid])
+    assert_true(len(initial_mids) > 0)
+
+    # Move camera across the paged terrain atlas to evict old tiles
+    _update_paged_terrain_stream(st.paged_terrains[0], Vec3(220.0, 4.0, 220.0), stage.app.world, ren, phys)
+    var evicted_and_reclaimed = 0
+    for ii in range(len(initial_mids)):
+        var old_mid = initial_mids[ii]
+        var still_active = False
+        for ti in range(len(st.paged_terrains[0].active_tiles)):
+            if st.paged_terrains[0].active_tiles[ti].mesh_id == old_mid:
+                still_active = True
+                break
+        if not still_active:
+            assert_false(
+                ren.cpu_mesh_live[old_mid],
+                "evicted paged terrain tile mesh_id must be reclaimed via renderer.remove_mesh",
+            )
+            evicted_and_reclaimed += 1
+    assert_true(evicted_and_reclaimed > 0, "expected at least one paged terrain tile to be evicted and reclaimed")
+    stage.app.shutdown()
+
+    # 2. #078 Clipped aperture windowboxes recessed at `wall_z - 0.015 m` behind mullions/cladding
+    #    and strictly clipped against `bldg.portals` (zero cladding or portal occlusion!)
+    var blk = build_cga_urban_block(Vec3(0.0, 0.0, 0.0), Float32(40.0), Float32(32.0), True, 2026, Float32(0.0), True)
+    assert_true(len(blk.parcels) > 0 and len(blk.buildings) == len(blk.parcels))
+    var wb = blk.windowbox_facade_mesh.copy()
+    # Per-bay recessed apertures produce strictly more than 4 quads (= 8 tris) per parcel!
+    assert_true(
+        wb.triangle_count() > len(blk.parcels) * 8,
+        "windowboxes must be per-bay recessed apertures, not 4 full-facade sheets",
+    )
+    var expected_recess = CGA_FACADE_SHELL_Z_BIAS_M + (CGA_FACADE_WALL_Z_M - Float32(0.015))
+    var outer_cladding = CGA_FACADE_WALL_OUTER_OFFSET_M
+    assert_true(expected_recess < outer_cladding - Float32(0.05))
+    # Verify every quad of parcel 0's recessed windowbox mesh sits strictly behind cladding & outside portals
+    ref p0 = blk.parcels[0]
+    ref b0 = blk.buildings[0]
+    var p0_w = max(Float32(6.0), p0.width_m)
+    var p0_d = max(Float32(6.0), p0.depth_m)
+    var p0_hw = p0_w * Float32(0.5)
+    var p0_hd = p0_d * Float32(0.5)
+    var p0_cy = cos(p0.yaw_rad)
+    var p0_sy = sin(p0.yaw_rad)
+    var p0_wb = _build_parcel_windowbox_quads(p0, Float32(3.4), b0.portals)
+    assert_true(p0_wb.triangle_count() > 8)
+    for vi in range(p0_wb.vertex_count()):
+        var dx = p0_wb.positions[vi * 3 + 0] - p0.origin.x
+        var dz = p0_wb.positions[vi * 3 + 2] - p0.origin.z
+        # Inverse of `_transform_urban_mesh`: lx = dx*cy - dz*sy, lz = dx*sy + dz*cy
+        var lx = dx * p0_cy - dz * p0_sy
+        var lz = dx * p0_sy + dz * p0_cy
+        var max_plane = max(abs(lx) - p0_hw, abs(lz) - p0_hd)
+        assert_true(
+            max_plane < outer_cladding - Float32(0.02),
+            "recessed windowbox vertex must lie strictly behind exterior cladding outer plane",
+        )
+    # Verify zero quad centroids fall inside any portal on parcel-local face 0 (+Z)
+    for tri in range(0, p0_wb.triangle_count(), 2):
+        var i0 = Int(p0_wb.indices[tri * 3 + 0])
+        var i1 = Int(p0_wb.indices[tri * 3 + 1])
+        var i2 = Int(p0_wb.indices[tri * 3 + 2])
+        var dx = (p0_wb.positions[i0 * 3] + p0_wb.positions[i1 * 3] + p0_wb.positions[i2 * 3]) / Float32(3.0) - p0.origin.x
+        var cy = (p0_wb.positions[i0 * 3 + 1] + p0_wb.positions[i1 * 3 + 1] + p0_wb.positions[i2 * 3 + 1]) / Float32(3.0) - p0.origin.y
+        var dz = (p0_wb.positions[i0 * 3 + 2] + p0_wb.positions[i1 * 3 + 2] + p0_wb.positions[i2 * 3 + 2]) / Float32(3.0) - p0.origin.z
+        var cx = dx * p0_cy - dz * p0_sy
+        var cz = dx * p0_sy + dz * p0_cy
+        if cz > p0_hd:
+            for pi in range(len(b0.portals)):
+                ref pr = b0.portals[pi]
+                if pr.face == 0:
+                    var inside_u = abs(cx - pr.center_u) < pr.width_m * Float32(0.48)
+                    var inside_y = cy > pr.y_bottom + Float32(0.05) and cy < pr.y_bottom + pr.height_m - Float32(0.05)
+                    assert_false(inside_u and inside_y, "windowbox quad must be clipped out of +Z portal openings")
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
@@ -613,4 +721,5 @@ def main() raises:
     test_urban_block_clean_atlases_and_3dtiles_web_picking()
     test_v12f_batchid_web_pick_unoccluded_emissive_cdlod_and_impostors()
     test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206()
-    print("[PASS] test_flint_v5_city_world (6/6 tests)")
+    test_v14f_terrain_eviction_morph_and_clipped_windowboxes()
+    print("[PASS] test_flint_v5_city_world (7/7 tests)")

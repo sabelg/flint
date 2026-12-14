@@ -439,6 +439,22 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
     ) thin abi("C") -> Int32
     var set_surface_shader_params_by_id: def(Int, Int, Pointer[Float32, ImmutAnyOrigin]) thin abi("C") -> Int32
+    var set_foliage_field: def(
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> Int
+    var update_foliage_tramples: def(
+        Int,
+        Pointer[UInt32, ImmutAnyOrigin],
+        Pointer[UInt32, ImmutAnyOrigin],
+        Int,
+    ) thin abi("C") -> None
     var clear_foliage_field: def(Int) thin abi("C") -> None
     var add_splat_mesh: def(
         Int,
@@ -500,52 +516,6 @@ struct SketchHostBridgeV6Ext(Copyable, ImplicitlyCopyable, Movable):
         Int,
         Pointer[UInt8, ImmutAnyOrigin],
         Int,
-        Int,
-    ) thin abi("C") -> Int32
-    var add_xpbd_cloth: def(
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Pointer[Int, ImmutAnyOrigin],
-        Pointer[Int, ImmutAnyOrigin],
-        Int,
-        Int,
-        Int,
-        Pointer[GuestMaterialDesc, MutAnyOrigin],
-        Int,
-        Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
-        Int,
-    ) thin abi("C") -> Int
-    var update_xpbd_cloth: def(
-        Int,
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Pointer[Int, ImmutAnyOrigin],
-        Pointer[Int, ImmutAnyOrigin],
-        Int,
-        Int,
-        Int,
-    ) thin abi("C") -> Int32
-    var add_xpbd_rope: def(
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Float32,
-        Pointer[GuestMaterialDesc, MutAnyOrigin],
-        Int,
-        Int,
-        Int32,
-        Pointer[UInt8, ImmutAnyOrigin],
-        Int,
-    ) thin abi("C") -> Int
-    var update_xpbd_rope: def(
-        Int,
-        Int,
-        Pointer[Vec3, ImmutAnyOrigin],
-        Int,
-        Float32,
         Int,
     ) thin abi("C") -> Int32
     var submit_impostor_visbuffer: def(

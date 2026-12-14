@@ -1021,6 +1021,7 @@ struct WorldRecipeGraph(Copyable, Movable):
             var ox = nd.get_param("origin_x", 0.0)
             var oz = nd.get_param("origin_z", 0.0)
             var max_slope = nd.get_param("max_slope", 0.85)
+            var include_interiors = nd.get_param("include_interiors", 0.0) >= Float32(0.5)
             var wfc = WfcGrid3D(gx, gy, gz, self.wfc_tileset)
             var wres = wfc.solve(nd.seed, 256)
             # Sample upstream carved/eroded/paged terrain elevation & slope globally when available!
@@ -1028,11 +1029,13 @@ struct WorldRecipeGraph(Copyable, Movable):
             if terrain_src >= 0 and self.cache.entries[terrain_src].terrain.nx >= 4:
                 ref tf = self.cache.entries[terrain_src].terrain
                 var settle_orig = Vec3(ox, tf.origin.y, oz)
-                art.mesh = build_wfc_settlement_mesh_on_terrain(wfc, wres, tf, settle_orig, cs, sh, max_slope)
+                art.mesh = build_wfc_settlement_mesh_on_terrain(
+                    wfc, wres, tf, settle_orig, cs, sh, max_slope, include_interiors
+                )
                 art.exclusion_zones = wfc.to_exclusion_zones_on_terrain(wres, tf, settle_orig, cs, sh, max_slope)
             else:
                 var base_y = self._sample_surface_height(terrain_src, ox, oz, Float32(0.0))
-                art.mesh = build_wfc_settlement_mesh(wfc, wres, Vec3(ox, base_y, oz), cs, sh)
+                art.mesh = build_wfc_settlement_mesh(wfc, wres, Vec3(ox, base_y, oz), cs, sh, include_interiors)
                 art.exclusion_zones = wfc.to_exclusion_zones(wres, Vec3(ox, base_y, oz), cs, sh)
             if art.mesh.vertex_count() > 0:
                 var sw = analyze_mesh_weathering(art.mesh, WeatheringConfig.default(0.0))

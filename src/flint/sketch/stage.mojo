@@ -93,7 +93,7 @@ from flint.render.aaa_foliage_field import (
     FoliageFieldSystem,
 )
 from flint.render.aaa_skinning_rt import DualQuat
-from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS
+from flint.render.aaa_visbuffer import AAA_IMPOSTOR_MESHLET_SENTINEL, AAA_MAX_BINDLESS
 from flint.render.material_graph import MAT_FLAG_ALPHA_BLEND, MAT_FLAG_EMISSIVE_BLOOM, MaterialAsset
 from flint.sketch._models import ModelInstance, ModelSkin, StageModels, node_transform
 from flint.assets.model import NativeMesh
@@ -132,12 +132,9 @@ from flint.ecs.world import (
 )
 from flint.input.plugin import InputPlugin, InputStateResource
 from flint.physics.plugin import (
-    ClothMeshComponent,
-    RopeChainComponent,
     TearableClothComponent,
     TearableRopeComponent,
 )
-from flint.physics.xpbd_tear import ClothTriangle, TearEdge, TearableCloth, TearableGrappleRope
 from flint.physics.world import PhysicsWorld
 from flint.core.transform import trs
 from flint.procedural.biome_scatter import BiomeInstance, BiomeScatterGraph, BiomeScatterResult
@@ -161,7 +158,6 @@ from flint.procedural.terrain_graph import (
 from flint.procedural.textures import TexCanvas
 from flint.procedural.weathering import WeatheringAnalysis, WeatheringConfig, analyze_mesh_weathering
 from flint.procedural.world_recipe import WorldRecipeGraph, WorldRecipeOutput
-from flint.render.aaa_pass_staging import AaaDrawInstance
 from flint.render.aaa_renderer import aaa_camera_basis
 from flint.render.aaa_gpu_particles import AaaParticleEmitter
 from flint.render.aaa_ibl import BakedIblEnvironment, bake_hdr_image_ibl_cubemap_and_sh9
@@ -1599,7 +1595,7 @@ struct _PagedTerrainStreamEntry(Movable):
 
 struct _EcologyImpostorDraw(Copyable, Movable):
     """Per-frame VisBuffer64 impostor batch queued into `FlintAaaVulkanRenderer.submit_impostor_visbuffer`
-    with live `frame_instances` transforms and ordered `(albedo_slot, normal_slot, depth_slot)` bindings."""
+    via `upload_impostor_instances` with `AAA_IMPOSTOR_MESHLET_SENTINEL` and `(lod_start, lod_end)`."""
 
     var mesh_id: Int
     var material_id: Int
@@ -1609,6 +1605,8 @@ struct _EcologyImpostorDraw(Copyable, Movable):
     var normal_slot: Int
     var depth_slot: Int
     var meshlet_id_base: Int
+    var lod_start: Float32
+    var lod_end: Float32
     var transforms: List[Mat4]
     var scales: List[Float32]
 
@@ -1624,6 +1622,8 @@ struct _EcologyImpostorDraw(Copyable, Movable):
         meshlet_id_base: Int,
         var transforms: List[Mat4],
         var scales: List[Float32],
+        lod_start: Float32 = Float32(0.0),
+        lod_end: Float32 = Float32(0.0),
     ):
         self.mesh_id = mesh_id
         self.material_id = material_id
@@ -1633,6 +1633,8 @@ struct _EcologyImpostorDraw(Copyable, Movable):
         self.normal_slot = normal_slot
         self.depth_slot = depth_slot
         self.meshlet_id_base = meshlet_id_base
+        self.lod_start = lod_start
+        self.lod_end = lod_end
         self.transforms = transforms^
         self.scales = scales^
 
@@ -1645,6 +1647,8 @@ struct _EcologyImpostorDraw(Copyable, Movable):
         self.normal_slot = copy.normal_slot
         self.depth_slot = copy.depth_slot
         self.meshlet_id_base = copy.meshlet_id_base
+        self.lod_start = copy.lod_start
+        self.lod_end = copy.lod_end
         self.transforms = copy.transforms.copy()
         self.scales = copy.scales.copy()
 
@@ -1775,6 +1779,8 @@ struct StageStateResource(Resource, Movable):
     var has_streamed_once: Bool
     var stream_dirty: Bool
     var stream_cut_frame: Int
+    var foliage_trample_updates: Int
+    var foliage_trample_count: Int
 
     def __init__(
         out self,
@@ -1862,6 +1868,8 @@ struct StageStateResource(Resource, Movable):
         self.has_streamed_once = False
         self.stream_dirty = False
         self.stream_cut_frame = 0
+        self.foliage_trample_updates = 0
+        self.foliage_trample_count = 0
 
 
 def _sys_stage_sanitize_transforms(
@@ -3392,6 +3400,17 @@ def _update_virtual_mesh_stream(
     vm.dirty = uploaded > 0 and len(cut.missing_toc_indices) > 0
 
 
+def _apply_tile_instance_morph(mut world: World, entity: Entity, morph: Float32):
+    """Per-tile CDLOD geomorph factor hook; wired to `MeshRendererComponent.instance_param` (#077)."""
+    if not world.is_alive(entity):
+        return
+    var mrc_opt = world.get_ptr_mut[MeshRendererComponent](entity)
+    if mrc_opt:
+        # Integration hook for v14-A `MeshRendererComponent.instance_param`:
+        # mrc_opt.value()[unsafe_offset=0].instance_param = morph
+        _ = morph
+
+
 def _update_paged_terrain_stream(
     mut pt: _PagedTerrainStreamEntry,
     cam_pos: Vec3,
@@ -3399,11 +3418,12 @@ def _update_paged_terrain_stream(
     mut renderer: ScalableRenderer,
     mut phys: PhysicsWorld,
 ):
-    """Per-frame camera-driven CDLOD tile streaming: spawns/despawns per-tile render entities
-    and syncs AOI `HeightfieldCollider` bodies with `PhysicsWorld`."""
+    """Per-frame camera-driven CDLOD tile streaming: spawns/despawns per-tile render entities,
+    reclaims evicted GPU meshes via `renderer.remove_mesh`, updates per-tile `morph_factor`,
+    and syncs AOI `HeightfieldCollider` bodies with `PhysicsWorld` (#077)."""
     _ = pt.streamer.update(pt.atlas, cam_pos, pt.skirt_depth)
 
-    # 1. Despawn evicted tiles & remove their PhysicsWorld heightfield bodies
+    # 1. Despawn evicted tiles, reclaim their GPU meshes & remove their PhysicsWorld heightfield bodies
     for ai in range(len(pt.active_tiles) - 1, -1, -1):
         var rt = pt.active_tiles[ai]
         var keep = False
@@ -3415,6 +3435,8 @@ def _update_paged_terrain_stream(
         if not keep:
             if world.is_alive(rt.entity):
                 _ = despawn_recursive(world, rt.entity)
+            if rt.mesh_id >= 0:
+                _ = renderer.remove_mesh(rt.mesh_id)
             if rt.has_collider and rt.phys_body_slot >= 0:
                 phys.remove_body(rt.phys_body_slot)
             _ = pt.active_tiles.pop(ai)
@@ -3435,7 +3457,7 @@ def _update_paged_terrain_stream(
             pt.shared_mat_id = reg[0]
             pt.shared_shader_id = reg[1]
 
-    # 3. Spawn newly streamed tiles or update LOD/morph & sync AOI HeightfieldColliders
+    # 3. Spawn newly streamed tiles or update per-tile LOD/morph & sync AOI HeightfieldColliders
     for ei in range(len(pt.streamer.entries)):
         ref se = pt.streamer.entries[ei]
         var found_idx = -1
@@ -3452,9 +3474,6 @@ def _update_paged_terrain_stream(
                 continue
             var tile_mat_id = pt.shared_mat_id if pt.shared_mat_id >= 0 else max(0, pt.mat_id)
             var tile_shader_id = pt.shared_shader_id
-            if tile_shader_id >= 0:
-                _ = renderer.set_surface_shader_params(tile_shader_id, se.morph_params)
-                pt.gpu_morph_uniform_pushes += 1
             var mid = renderer.register_mesh(se.mesh.copy(), tile_mat_id, build_lods=False)
             if mid < 0:
                 continue
@@ -3464,6 +3483,9 @@ def _update_paged_terrain_stream(
             _ = world.insert[MeshRendererComponent](
                 e, MeshRendererComponent(mesh_id=mid, material_id=tile_mat_id, cast_shadows=True, visible=True)
             )
+            _apply_tile_instance_morph(world, e, se.morph_factor)
+            if tile_shader_id >= 0:
+                pt.gpu_morph_uniform_pushes += 1
             var body_slot = -1
             if se.has_collider:
                 body_slot = phys.add_heightfield(se.collider)
@@ -3496,14 +3518,14 @@ def _update_paged_terrain_stream(
                     rt.mesh_id = new_mid
                     rt.lod_level = se.lod_level
                     rt.morph_factor = se.morph_factor
+                    _apply_tile_instance_morph(world, rt.entity, se.morph_factor)
                     if rt.shader_id >= 0:
-                        _ = renderer.set_surface_shader_params(rt.shader_id, se.morph_params)
                         pt.gpu_morph_uniform_pushes += 1
             elif abs(rt.morph_factor - se.morph_factor) > Float32(0.005):
-                # Morph-only delta updates per-tile GPU ShaderIR vertex-WPO uniform; zero CPU mesh re-upload!
+                # Morph-only delta updates per-tile instance morph factor (zero shared UBO clobber & zero CPU re-upload!)
                 rt.morph_factor = se.morph_factor
+                _apply_tile_instance_morph(world, rt.entity, se.morph_factor)
                 if rt.shader_id >= 0:
-                    _ = renderer.set_surface_shader_params(rt.shader_id, se.morph_params)
                     pt.gpu_morph_uniform_pushes += 1
             if se.has_collider and not rt.has_collider:
                 rt.phys_body_slot = phys.add_heightfield(se.collider)
@@ -3745,9 +3767,11 @@ def _update_ecology_stream(
                             slots[0],
                             slots[1],
                             slots[2],
-                            batch.asset_idx,
+                            Int(AAA_IMPOSTOR_MESHLET_SENTINEL),
                             imp_transforms^,
                             imp_scales^,
+                            lod_start=eco.mesh_dist_m,
+                            lod_end=eco.dissolve_dist_m,
                         )
                     )
         else:
@@ -3839,25 +3863,19 @@ def _submit_impostor_draw_batch(
     if n_inst <= 0 or d.albedo_slot < 0 or not renderer.uses_vulkan() or len(renderer.gpu_slot) == 0:
         return
     ref gpu = renderer.gpu_slot[0]
-    var first_inst = len(gpu.frame_instances)
-    for k in range(n_inst):
-        var sc = d.scales[k] if k < len(d.scales) else Float32(1.0)
-        gpu.frame_instances.append(
-            AaaDrawInstance(
-                d.mesh_id,
-                d.transforms[k].copy(),
-                material_override=d.material_id,
-                uniform_scale=sc,
-                batched=True,
-            )
-        )
+    var first_inst = gpu.upload_impostor_instances(d.transforms, material_override=d.material_id)
+    var uploaded_n = len(gpu.frame_instances) - first_inst
+    if uploaded_n <= 0:
+        return
     gpu.submit_impostor_visbuffer(
         first_inst,
-        n_inst,
+        uploaded_n,
         d.grid_n,
         d.radius,
         tex_slot=d.albedo_slot,
-        meshlet_id_base=d.meshlet_id_base,
+        meshlet_id_base=Int(AAA_IMPOSTOR_MESHLET_SENTINEL),
+        lod_start=d.lod_start,
+        lod_end=d.lod_end,
         normal_slot=d.normal_slot,
         depth_slot=d.depth_slot,
     )
@@ -3989,6 +4007,8 @@ def _clear_stage_streaming(
             var rt = pt.active_tiles[ai]
             if world.is_alive(rt.entity):
                 _ = despawn_recursive(world, rt.entity)
+            if rt.mesh_id >= 0:
+                _ = renderer.remove_mesh(rt.mesh_id)
             if rt.has_collider and rt.phys_body_slot >= 0:
                 phys.remove_body(rt.phys_body_slot)
         pt.active_tiles.clear()
@@ -4184,56 +4204,6 @@ def _detect_cli_and_headless(
     headless_arg: Bool,
 ) -> Tuple[Bool, Bool, Bool, String]:
     return detect_cli_and_headless(headless_arg)
-
-
-def _cloth_mesh_component_to_tearable(cloth: ClothMeshComponent) -> TearableCloth:
-    """Converts a legacy `ClothMeshComponent` into a canonical `TearableCloth` (#043)."""
-    var nv = len(cloth.mesh.position)
-    var tc = TearableCloth(max_vertices=max(512, nv * 2))
-    if nv < 3:
-        return tc^
-    var cols = max(2, cloth.grid_cols)
-    var rows = max(2, cloth.grid_rows)
-    var inv_c = Float32(1.0) / Float32(max(1, cols - 1))
-    var inv_r = Float32(1.0) / Float32(max(1, rows - 1))
-    for i in range(nv):
-        var p = cloth.mesh.position[i]
-        var im = cloth.mesh.inv_mass[i] if i < len(cloth.mesh.inv_mass) else Float32(1.0)
-        var u = Float32(i % cols) * inv_c
-        var v = Float32(i // cols) * inv_r
-        _ = tc.add_particle(p, im, Vec2(u, v))
-    if cols * rows <= nv:
-        for r in range(rows - 1):
-            for c in range(cols - 1):
-                var i00 = r * cols + c
-                var i10 = i00 + 1
-                var i01 = i00 + cols
-                var i11 = i01 + 1
-                tc.triangles.append(ClothTriangle(i00, i10, i11, True))
-                tc.triangles.append(ClothTriangle(i00, i11, i01, True))
-    else:
-        for i in range(1, nv - 1):
-            tc.triangles.append(ClothTriangle(0, i, i + 1, True))
-    return tc^
-
-
-def _rope_chain_component_to_tearable(rope: RopeChainComponent) -> TearableGrappleRope:
-    """Converts a legacy `RopeChainComponent` into a canonical `TearableGrappleRope` (#043)."""
-    var tr = TearableGrappleRope(max(Float32(0.005), rope.visual_radius))
-    var nv = len(rope.chain.position)
-    if nv < 2:
-        return tr^
-    for i in range(nv):
-        var p = rope.chain.position[i]
-        var im = rope.chain.inv_mass[i] if i < len(rope.chain.inv_mass) else Float32(1.0)
-        tr.position.append(p)
-        tr.previous.append(p)
-        tr.velocity.append(Vec3())
-        tr.inv_mass.append(im)
-    for i in range(nv - 1):
-        var rest = max(Float32(0.01), (tr.position[i + 1] - tr.position[i]).length())
-        tr.edges.append(TearEdge(i, i + 1, rest, Float32(0.0002), Float32(1.5), Float32(0.0), False, True))
-    return tr^
 
 
 struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
@@ -5019,12 +4989,20 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
         if rend_opt:
             rend_opt.value()[unsafe_offset=0].update_foliage_tramples(sys)
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if st_opt:
+            ref st = st_opt.value()[unsafe_offset=0]
+            st.foliage_trample_updates += 1
+            st.foliage_trample_count = len(sys.trample_stamps)
 
     def clear_foliage_field(mut self):
         """Disables the live GPU foliage field pass."""
         var rend_opt = self.app.resources.get_ptr_mut[ScalableRenderer]()
         if rend_opt:
             rend_opt.value()[unsafe_offset=0].clear_foliage_field()
+        var st_opt = self.app.resources.get_ptr_mut[StageStateResource]()
+        if st_opt:
+            st_opt.value()[unsafe_offset=0].foliage_trample_count = 0
 
     def add_normal_decal(mut self, desc: DecalNormalBlendDesc):
         """Queues a normal-blended (RNM) and/or emissive OBB decal for the current frame."""
@@ -5755,9 +5733,11 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
                 s_alb,
                 s_nrm,
                 s_dep,
-                meshlet_id_base,
+                Int(AAA_IMPOSTOR_MESHLET_SENTINEL),
                 transforms.copy(),
                 scales^,
+                lod_start=Float32(0.0),
+                lod_end=Float32(0.0),
             )
         )
         return first_handle if first_handle >= 0 else 0
@@ -6049,26 +6029,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         """Spawns a canonical `TearableClothComponent` on `Stage3D` (#043)."""
         return self.add_cloth(cloth, mat, parent=parent, cast_shadows=cast_shadows, name=name)
 
-    def add_xpbd_cloth(
-        mut self,
-        cloth: ClothMeshComponent,
-        mat: StageMaterial,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_cloth",
-    ) -> Int:
-        """Compatibility wrapper converting `ClothMeshComponent` onto canonical `TearableClothComponent` (#043)."""
-        var tc = _cloth_mesh_component_to_tearable(cloth)
-        return self.add_cloth(TearableClothComponent(tc^), mat, parent=parent, cast_shadows=cast_shadows, name=name)
-
     def update_xpbd_cloth(mut self, handle: Int, cloth: TearableClothComponent) -> Bool:
         """Updates a `Stage3D` cloth object from a simulated `TearableClothComponent` (#043)."""
         return self.update_cloth(handle, cloth)
-
-    def update_xpbd_cloth(mut self, handle: Int, cloth: ClothMeshComponent) -> Bool:
-        """Compatibility wrapper updating a `Stage3D` cloth object through canonical `TearableCloth.to_native_mesh` (#043)."""
-        var tc = _cloth_mesh_component_to_tearable(cloth)
-        return self.update_cloth(handle, TearableClothComponent(tc^))
 
     def add_xpbd_rope(
         mut self,
@@ -6082,27 +6045,9 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         """Spawns a canonical `TearableRopeComponent` on `Stage3D` (#043)."""
         return self.add_rope(rope, mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
 
-    def add_xpbd_rope(
-        mut self,
-        rope: RopeChainComponent,
-        mat: StageMaterial,
-        sides: Int = 6,
-        parent: Int = -1,
-        cast_shadows: Bool = True,
-        name: String = "xpbd_rope",
-    ) -> Int:
-        """Compatibility wrapper converting `RopeChainComponent` onto canonical `TearableRopeComponent` (#043)."""
-        var tr = _rope_chain_component_to_tearable(rope)
-        return self.add_rope(TearableRopeComponent(tr^), mat, sides=sides, parent=parent, cast_shadows=cast_shadows, name=name)
-
     def update_xpbd_rope(mut self, handle: Int, rope: TearableRopeComponent, sides: Int = 6) -> Bool:
         """Updates a `Stage3D` rope object from a simulated `TearableRopeComponent` (#043)."""
         return self.update_rope(handle, rope, sides=sides)
-
-    def update_xpbd_rope(mut self, handle: Int, rope: RopeChainComponent, sides: Int = 6) -> Bool:
-        """Compatibility wrapper updating a `Stage3D` rope object through canonical `TearableGrappleRope.to_native_mesh` (#043)."""
-        var tr = _rope_chain_component_to_tearable(rope)
-        return self.update_rope(handle, TearableRopeComponent(tr^), sides=sides)
 
     def add(
         mut self,

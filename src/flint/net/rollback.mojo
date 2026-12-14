@@ -32,7 +32,7 @@ from flint.core.detsort import mix64
 from flint.core.lz4 import address_of, hash_list, lz4_pack, lz4_unpack
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
-from flint.ecs.world import Entity, EntityRecord, World
+from flint.ecs.world import Entity, EntityRecord, SPARSE_PAGE_BITS, SPARSE_PAGE_MASK, World
 from flint.net.bitpack import BitReader, BitWriter
 from flint.net.channel import seq_gt
 from flint.net.crypto import (
@@ -3089,14 +3089,54 @@ struct _CustomBinColSnapshot(Copyable, Movable):
         self.payload = copy.payload.copy()
 
 
+struct _SparseSetSnapshot(Copyable, Movable):
+    """Reusable per-slot snapshot of one `World.sparse_sets` entry (`#092`)."""
+    var sparse_idx: Int
+    var comp_type_id: Int
+    var elem_size: Int
+    var dense_count: Int
+    var dense_entities: List[Entity]
+    var changed_ticks: List[UInt32]
+    var raw_data_offset: Int
+    var raw_data_len: Int
+    var custom_bin_payload: List[UInt8]
+
+    def __init__(out self):
+        self.sparse_idx = 0
+        self.comp_type_id = -1
+        self.elem_size = 0
+        self.dense_count = 0
+        self.dense_entities = List[Entity]()
+        self.changed_ticks = List[UInt32]()
+        self.raw_data_offset = 0
+        self.raw_data_len = 0
+        self.custom_bin_payload = List[UInt8]()
+
+    def __init__(out self, *, copy: Self):
+        self.sparse_idx = copy.sparse_idx
+        self.comp_type_id = copy.comp_type_id
+        self.elem_size = copy.elem_size
+        self.dense_count = copy.dense_count
+        self.dense_entities = copy.dense_entities.copy()
+        self.changed_ticks = copy.changed_ticks.copy()
+        self.raw_data_offset = copy.raw_data_offset
+        self.raw_data_len = copy.raw_data_len
+        self.custom_bin_payload = copy.custom_bin_payload.copy()
+
+
 struct _WorldSlotTopology(Copyable, Movable):
-    """Per-ring-slot snapshot of `World` entity slots, free list, chunk row counts & `has_custom_bin` columns (`#092`)."""
+    """Reusable pre-allocated per-ring-slot snapshot of `World` entity slots, free list,
+    chunk row counts, `has_custom_bin` columns, and `World.sparse_sets` (`#092`)."""
     var valid: Bool
     var entities: List[EntityRecord]
     var free_indices: List[UInt32]
     var live_entities: Int
     var chunks: List[_ChunkSnapshotMeta]
+    var chunk_count: Int
     var custom_bins: List[_CustomBinColSnapshot]
+    var custom_bin_count: Int
+    var sparse_sets: List[_SparseSetSnapshot]
+    var sparse_set_count: Int
 
     def __init__(out self):
         self.valid = False
@@ -3104,7 +3144,11 @@ struct _WorldSlotTopology(Copyable, Movable):
         self.free_indices = List[UInt32]()
         self.live_entities = 0
         self.chunks = List[_ChunkSnapshotMeta]()
+        self.chunk_count = 0
         self.custom_bins = List[_CustomBinColSnapshot]()
+        self.custom_bin_count = 0
+        self.sparse_sets = List[_SparseSetSnapshot]()
+        self.sparse_set_count = 0
 
     def __init__(out self, *, copy: Self):
         self.valid = copy.valid
@@ -3112,14 +3156,18 @@ struct _WorldSlotTopology(Copyable, Movable):
         self.free_indices = copy.free_indices.copy()
         self.live_entities = copy.live_entities
         self.chunks = copy.chunks.copy()
+        self.chunk_count = copy.chunk_count
         self.custom_bins = copy.custom_bins.copy()
+        self.custom_bin_count = copy.custom_bin_count
+        self.sparse_sets = copy.sparse_sets.copy()
+        self.sparse_set_count = copy.sparse_set_count
 
 
 struct EcsRollbackArena(Movable):
     """Pre-allocated zero-heap-allocation-per-tick ring of flat ECS transform/physics/combat snapshots
-    and direct `ecs.World` archetype `SimdColumn` spans (plus entity slots, chunk row counts &
-    `has_custom_bin` component snapshots) with automatic checksum verification and authoritative
-    `ResyncSnapshot` recovery."""
+    and direct `ecs.World` archetype `SimdColumn` spans (plus entity slots, chunk row counts,
+    `has_custom_bin` columns & `World.sparse_sets`) with automatic checksum verification and
+    authoritative `ResyncSnapshot` recovery."""
     var ring_capacity: Int
     var max_entities: Int
     var raw_slot_capacity: Int
@@ -3132,6 +3180,8 @@ struct EcsRollbackArena(Movable):
     var column_bindings: List[EcsColumnSpanBinding]
     var slot_bindings: List[List[EcsColumnSpanBinding]]
     var slot_topologies: List[_WorldSlotTopology]
+    var _scratch_prev_counts: List[Int]
+    var _scratch_blob: BlobWriter
     var bound_column_bytes: Int
     var bound_archetype_count: Int
     var bound_total_chunks: Int
@@ -3172,6 +3222,8 @@ struct EcsRollbackArena(Movable):
         for _ in range(self.ring_capacity):
             self.slot_bindings.append(List[EcsColumnSpanBinding]())
             self.slot_topologies.append(_WorldSlotTopology())
+        self._scratch_prev_counts = List[Int](capacity=64)
+        self._scratch_blob = BlobWriter()
         self.bound_column_bytes = 0
         self.bound_archetype_count = -1
         self.bound_total_chunks = -1
@@ -3228,9 +3280,11 @@ struct EcsRollbackArena(Movable):
             self.ensure_raw_capacity(offset)
         return offset
 
-    def capture_world_columns(mut self, tick: Int, world: World) -> UInt64:
-        """Copies all bound `ecs.World` archetype `SimdColumn` spans, entity slots, chunk row counts,
-        and `has_custom_bin` component snapshots into `tick`'s ring slot and returns its 64-bit hash (`#092`)."""
+    def save_flat_snapshot(mut self, tick: Int, world: World) -> UInt64:
+        """Zero-copy steady-state flat snapshot of `ecs.World` archetype `SimdColumn` spans,
+        entity slots, chunk row counts, `has_custom_bin` columns, and `World.sparse_sets`,
+        reusing pre-allocated per-slot topology buffers (`#092`)."""
+        var allocs_this_tick = 0
         var layout = Self._world_layout_counts(world)
         if (
             len(self.column_bindings) == 0
@@ -3238,14 +3292,49 @@ struct EcsRollbackArena(Movable):
             or layout[1] != self.bound_total_chunks
             or layout[2] != self.bound_total_rows
         ):
+            var prev_cap = self.raw_slot_capacity
             _ = self.bind_world_columns(world)
+            if self.raw_slot_capacity != prev_cap:
+                allocs_this_tick += 1
+
+        # Pre-compute POD sparse-set byte footprint so `raw_flat` grows at most once on warmup
+        var sparse_pod_bytes = 0
+        for si in range(len(world.sparse_sets)):
+            ref ss = world.sparse_sets[si]
+            var n_dense = len(ss.dense_entities)
+            if (
+                n_dense > 0
+                and ss.elem_size > 0
+                and ss.data_ptr != 0
+                and ss.type_id >= 0
+                and ss.type_id < len(world.components)
+            ):
+                ref sinfo = world.components[ss.type_id]
+                if sinfo.is_trivial_pod and not sinfo.has_custom_bin:
+                    sparse_pod_bytes += n_dense * ss.elem_size
+        var required_raw = self.bound_column_bytes + sparse_pod_bytes
+        if required_raw > self.raw_slot_capacity:
+            self.ensure_raw_capacity(required_raw)
+            allocs_this_tick += 1
+
         var slot = self._slot_index(tick)
         var raw_base = slot * self.raw_slot_capacity
-        var h = mix64(UInt64(tick) ^ UInt64(len(self.column_bindings)) ^ (UInt64(world.live_entities) << UInt64(16)))
+        var h = mix64(
+            UInt64(tick)
+            ^ UInt64(len(self.column_bindings))
+            ^ (UInt64(world.live_entities) << UInt64(16))
+            ^ (UInt64(len(world.sparse_sets)) << UInt64(32))
+        )
         var total = 0
-        self.slot_bindings[slot] = self.column_bindings.copy()
+
+        # Reuse `slot_bindings[slot]` capacity in place
+        ref sb = self.slot_bindings[slot]
+        if sb.capacity() < len(self.column_bindings):
+            allocs_this_tick += 1
+        sb.clear()
         for bi in range(len(self.column_bindings)):
             var bd = self.column_bindings[bi]
+            sb.append(bd)
             if bd.arch_idx < 0 or bd.arch_idx >= len(world.archetypes):
                 continue
             ref arch = world.archetypes[bd.arch_idx]
@@ -3271,17 +3360,42 @@ struct EcsRollbackArena(Movable):
                 )
             total = max(total, bd.byte_offset_in_slot + copy_len)
 
-        # Capture entity slots, free list, chunk row counts & `has_custom_bin` columns
-        var topo = _WorldSlotTopology()
+        # Reuse per-slot `_WorldSlotTopology` buffers in place (zero steady-state heap allocs!)
+        ref topo = self.slot_topologies[slot]
         topo.valid = True
-        topo.entities = world.entities.copy()
-        topo.free_indices = world.free_indices.copy()
         topo.live_entities = world.live_entities
+
+        if topo.entities.capacity() < len(world.entities):
+            allocs_this_tick += 1
+        topo.entities.clear()
+        for ei in range(len(world.entities)):
+            topo.entities.append(world.entities[ei].copy())
+
+        if topo.free_indices.capacity() < len(world.free_indices):
+            allocs_this_tick += 1
+        topo.free_indices.clear()
+        for fi in range(len(world.free_indices)):
+            topo.free_indices.append(world.free_indices[fi])
+
+        var chunk_idx_out = 0
+        var cbin_idx_out = 0
         for ai in range(len(world.archetypes)):
             ref arch = world.archetypes[ai]
             for chi in range(len(arch.chunks)):
                 ref chunk = arch.chunks[chi]
-                topo.chunks.append(_ChunkSnapshotMeta(ai, chi, chunk.count, chunk.entities.copy()))
+                if chunk_idx_out >= len(topo.chunks):
+                    topo.chunks.append(_ChunkSnapshotMeta(ai, chi, chunk.count))
+                    allocs_this_tick += 1
+                ref cm = topo.chunks[chunk_idx_out]
+                cm.arch_idx = ai
+                cm.chunk_idx = chi
+                cm.row_count = chunk.count
+                if cm.entities.capacity() < len(chunk.entities):
+                    allocs_this_tick += 1
+                cm.entities.clear()
+                for cei in range(len(chunk.entities)):
+                    cm.entities.append(chunk.entities[cei])
+                chunk_idx_out += 1
                 h = mix64(h ^ UInt64(ai * 997 + chi * 31 + chunk.count))
                 if chunk.count <= 0 or chunk.slab_ptr == 0:
                     continue
@@ -3293,29 +3407,117 @@ struct EcsRollbackArena(Movable):
                     var col_ptr = chunk.column_ptr(ci)
                     if col_ptr == 0:
                         continue
-                    var bw = BlobWriter()
-                    var w_addr = Int(Pointer(to=bw))
+                    self._scratch_blob.data.clear()
+                    var w_addr = Int(Pointer(to=self._scratch_blob))
                     for row in range(chunk.count):
                         info.write_custom_bin(col_ptr + row * info.byte_size, w_addr)
-                    var payload = bw.data.copy()
-                    var _keep_bw = len(bw.data)
-                    _ = _keep_bw
-                    for pb in range(len(payload)):
-                        h = mix64(h ^ (UInt64(payload[pb]) + UInt64(pb)))
-                    topo.custom_bins.append(_CustomBinColSnapshot(ai, chi, ci, tid, chunk.count, payload^))
-        self.slot_topologies[slot] = topo^
+                    if cbin_idx_out >= len(topo.custom_bins):
+                        topo.custom_bins.append(_CustomBinColSnapshot(ai, chi, ci, tid, chunk.count))
+                        allocs_this_tick += 1
+                    ref cb = topo.custom_bins[cbin_idx_out]
+                    cb.arch_idx = ai
+                    cb.chunk_idx = chi
+                    cb.col_idx = ci
+                    cb.comp_type_id = tid
+                    cb.row_count = chunk.count
+                    var n_pay = len(self._scratch_blob.data)
+                    if cb.payload.capacity() < n_pay:
+                        allocs_this_tick += 1
+                    cb.payload.clear()
+                    for pb in range(n_pay):
+                        var b = self._scratch_blob.data[pb]
+                        cb.payload.append(b)
+                        h = mix64(h ^ (UInt64(b) + UInt64(pb)))
+                    cbin_idx_out += 1
+        topo.chunk_count = chunk_idx_out
+        topo.custom_bin_count = cbin_idx_out
+
+        # Capture `World.sparse_sets` into reusable per-slot `_SparseSetSnapshot` buffers + flat POD tail
+        var raw_cursor = total
+        var sparse_out = 0
+        for si in range(len(world.sparse_sets)):
+            ref ss = world.sparse_sets[si]
+            var tid = ss.type_id
+            var n_dense = len(ss.dense_entities)
+            if sparse_out >= len(topo.sparse_sets):
+                topo.sparse_sets.append(_SparseSetSnapshot())
+                allocs_this_tick += 1
+            ref ssnap = topo.sparse_sets[sparse_out]
+            ssnap.sparse_idx = si
+            ssnap.comp_type_id = tid
+            ssnap.elem_size = ss.elem_size
+            ssnap.dense_count = n_dense
+            ssnap.raw_data_offset = 0
+            ssnap.raw_data_len = 0
+            if ssnap.dense_entities.capacity() < n_dense:
+                allocs_this_tick += 1
+            ssnap.dense_entities.clear()
+            if ssnap.changed_ticks.capacity() < n_dense:
+                allocs_this_tick += 1
+            ssnap.changed_ticks.clear()
+            ssnap.custom_bin_payload.clear()
+            h = mix64(h ^ UInt64(si * 131 + tid * 17 + n_dense))
+            for di in range(n_dense):
+                var ent = ss.dense_entities[di]
+                var ct = ss.changed_ticks[di] if di < len(ss.changed_ticks) else UInt32(0)
+                ssnap.dense_entities.append(ent)
+                ssnap.changed_ticks.append(ct)
+                h = mix64(h ^ UInt64(ent.index) ^ (UInt64(ent.generation) << UInt64(32)))
+            if (
+                n_dense > 0
+                and ss.elem_size > 0
+                and ss.data_ptr != 0
+                and tid >= 0
+                and tid < len(world.components)
+            ):
+                ref sinfo = world.components[tid]
+                if sinfo.is_trivial_pod and not sinfo.has_custom_bin:
+                    var blen = n_dense * ss.elem_size
+                    if raw_cursor + blen <= self.raw_slot_capacity:
+                        _ = external_call["memcpy", Int](
+                            Int(self.raw_flat.unsafe_ptr()) + raw_base + raw_cursor,
+                            ss.data_ptr,
+                            blen,
+                        )
+                        for k in range(blen):
+                            h = mix64(
+                                h
+                                ^ (
+                                    UInt64(self.raw_flat[raw_base + raw_cursor + k])
+                                    + UInt64(raw_cursor + k)
+                                )
+                            )
+                        ssnap.raw_data_offset = raw_cursor
+                        ssnap.raw_data_len = blen
+                        raw_cursor += blen
+                elif sinfo.has_custom_bin:
+                    self._scratch_blob.data.clear()
+                    var w_addr = Int(Pointer(to=self._scratch_blob))
+                    for row in range(n_dense):
+                        sinfo.write_custom_bin(ss.data_ptr + row * ss.elem_size, w_addr)
+                    var n_pay = len(self._scratch_blob.data)
+                    if ssnap.custom_bin_payload.capacity() < n_pay:
+                        allocs_this_tick += 1
+                    for pb in range(n_pay):
+                        var b = self._scratch_blob.data[pb]
+                        ssnap.custom_bin_payload.append(b)
+                        h = mix64(h ^ (UInt64(b) + UInt64(pb)))
+            sparse_out += 1
+        topo.sparse_set_count = sparse_out
+        total = max(total, raw_cursor)
 
         self.slot_raw_lengths[slot] = total
         if h == 0:
             h = 1
         self.slot_ticks[slot] = tick
         self.slot_hashes[slot] = h
+        self.heap_allocs_per_tick = allocs_this_tick
         self.captures_performed += 1
         return h
 
-    def restore_world_columns(mut self, tick: Int, mut world: World) -> Bool:
+    def load_flat_snapshot(mut self, tick: Int, mut world: World) -> Bool:
         """Restores `ecs.World` entity slots, chunk row counts, POD `SimdColumn` spans,
-        and `has_custom_bin` components in-place from `tick` (`#092`)."""
+        `has_custom_bin` columns, and `World.sparse_sets` in-place from `tick` (`#092`)."""
         var slot = self._slot_index(tick)
         if self.slot_ticks[slot] != tick:
             return False
@@ -3326,23 +3528,21 @@ struct EcsRollbackArena(Movable):
         var raw_base = slot * self.raw_slot_capacity
         var change_tick = world.current_tick
 
-        # Record previous chunk row counts before mutating topology so we drop non-trivial rows safely
-        var prev_chunk_counts = List[List[Int]](capacity=len(world.archetypes))
+        # Record previous chunk row counts into reusable flat scratch buffer before mutating topology
+        self._scratch_prev_counts.clear()
         for ai in range(len(world.archetypes)):
-            var c_list = List[Int](capacity=len(world.archetypes[ai].chunks))
-            for chi in range(len(world.archetypes[ai].chunks)):
-                c_list.append(world.archetypes[ai].chunks[chi].count)
-            prev_chunk_counts.append(c_list^)
+            ref arch = world.archetypes[ai]
+            for chi in range(len(arch.chunks)):
+                self._scratch_prev_counts.append(arch.chunks[chi].count)
 
-        # 1. Restore chunk row counts, entity lists & World entity allocator slots
+        # 1. Restore chunk row counts, entity lists & World entity allocator slots in place
         if topo.valid:
-            # First zero/shrink any chunk not present in `topo` or that grew since `tick`
             for ai in range(len(world.archetypes)):
                 ref arch = world.archetypes[ai]
                 for chi in range(len(arch.chunks)):
                     var saved_rows = 0
                     var saved_idx = -1
-                    for si in range(len(topo.chunks)):
+                    for si in range(topo.chunk_count):
                         if topo.chunks[si].arch_idx == ai and topo.chunks[si].chunk_idx == chi:
                             saved_rows = topo.chunks[si].row_count
                             saved_idx = si
@@ -3359,12 +3559,19 @@ struct EcsRollbackArena(Movable):
                                         info.drop_at(col_ptr + row * info.byte_size)
                     if saved_idx >= 0 and saved_rows <= chunk.capacity:
                         chunk.count = saved_rows
-                        chunk.entities = topo.chunks[saved_idx].entities.copy()
+                        chunk.entities.clear()
+                        ref saved_ents = topo.chunks[saved_idx].entities
+                        for cei in range(len(saved_ents)):
+                            chunk.entities.append(saved_ents[cei])
                     elif saved_idx < 0:
                         chunk.count = 0
                         chunk.entities.clear()
-            world.entities = topo.entities.copy()
-            world.free_indices = topo.free_indices.copy()
+            world.entities.clear()
+            for ei in range(len(topo.entities)):
+                world.entities.append(topo.entities[ei].copy())
+            world.free_indices.clear()
+            for fi in range(len(topo.free_indices)):
+                world.free_indices.append(topo.free_indices[fi])
             world.live_entities = topo.live_entities
 
         # 2. Restore POD `SimdColumn` spans using the exact per-slot `slot_bindings[slot]`
@@ -3389,7 +3596,7 @@ struct EcsRollbackArena(Movable):
 
         # 3. Restore `has_custom_bin` component columns via registered binary deserializers
         if topo.valid:
-            for cbi in range(len(topo.custom_bins)):
+            for cbi in range(topo.custom_bin_count):
                 ref cb = topo.custom_bins[cbi]
                 if cb.arch_idx < 0 or cb.arch_idx >= len(world.archetypes):
                     continue
@@ -3403,7 +3610,15 @@ struct EcsRollbackArena(Movable):
                 var col_ptr = chunk.column_ptr(cb.col_idx)
                 if col_ptr == 0 or info.byte_size <= 0 or not info.has_custom_bin:
                     continue
-                var old_rows = prev_chunk_counts[cb.arch_idx][cb.chunk_idx]
+                var flat_chunk_i = 0
+                for pai in range(cb.arch_idx):
+                    flat_chunk_i += len(world.archetypes[pai].chunks)
+                flat_chunk_i += cb.chunk_idx
+                var old_rows = (
+                    self._scratch_prev_counts[flat_chunk_i]
+                    if flat_chunk_i < len(self._scratch_prev_counts)
+                    else 0
+                )
                 var drop_n = min(old_rows, cb.row_count)
                 if not info.is_trivial_pod:
                     for row in range(drop_n):
@@ -3417,9 +3632,125 @@ struct EcsRollbackArena(Movable):
                 _ = _keep_reader
                 chunk.mark_all_groups_changed(cb.col_idx, change_tick)
 
+            # 4. Restore `World.sparse_sets` (tags, POD sparse components, & custom_bin sparse components)
+            for si in range(len(world.sparse_sets)):
+                ref ss = world.sparse_sets[si]
+                var tid = ss.type_id
+                var is_opaque_non_pod = (
+                    ss.elem_size > 0
+                    and tid >= 0
+                    and tid < len(world.components)
+                    and not world.components[tid].is_trivial_pod
+                    and not world.components[tid].has_custom_bin
+                )
+                if is_opaque_non_pod:
+                    # Non-POD sparse component without custom binary codec: drop/remove only entries
+                    # that did not exist at `tick` so live retained elements are never double-freed.
+                    var snap_i = -1
+                    for ssi in range(topo.sparse_set_count):
+                        if topo.sparse_sets[ssi].sparse_idx == si:
+                            snap_i = ssi
+                            break
+                    ref info = world.components[tid]
+                    var di = len(ss.dense_entities) - 1
+                    while di >= 0:
+                        var cur_e = ss.dense_entities[di]
+                        var keep_e = False
+                        if snap_i >= 0:
+                            ref ssnap = topo.sparse_sets[snap_i]
+                            for ki in range(ssnap.dense_count):
+                                if ssnap.dense_entities[ki] == cur_e:
+                                    keep_e = True
+                                    break
+                        if not keep_e:
+                            _ = ss.remove(cur_e.index, info)
+                        di -= 1
+                    continue
+                if (
+                    tid >= 0
+                    and tid < len(world.components)
+                    and not world.components[tid].is_trivial_pod
+                    and ss.elem_size > 0
+                    and ss.data_ptr != 0
+                ):
+                    for row in range(len(ss.dense_entities)):
+                        world.components[tid].drop_at(ss.data_ptr + row * ss.elem_size)
+                for di in range(len(ss.dense_entities)):
+                    var eidx = Int(ss.dense_entities[di].index)
+                    var page = eidx >> SPARSE_PAGE_BITS
+                    if page >= 0 and page < len(ss.pages) and len(ss.pages[page]) > 0:
+                        ss.pages[page][eidx & SPARSE_PAGE_MASK] = Int32(-1)
+                ss.dense_entities.clear()
+                ss.changed_ticks.clear()
+
+            for ssi in range(topo.sparse_set_count):
+                ref ssnap = topo.sparse_sets[ssi]
+                if ssnap.sparse_idx < 0 or ssnap.sparse_idx >= len(world.sparse_sets):
+                    continue
+                ref ss = world.sparse_sets[ssnap.sparse_idx]
+                var tid = ssnap.comp_type_id
+                var is_opaque_non_pod = (
+                    ss.elem_size > 0
+                    and tid >= 0
+                    and tid < len(world.components)
+                    and not world.components[tid].is_trivial_pod
+                    and not world.components[tid].has_custom_bin
+                )
+                if is_opaque_non_pod:
+                    continue
+                var n_dense = ssnap.dense_count
+                if n_dense <= 0:
+                    continue
+                if tid >= 0 and tid < len(world.components):
+                    _ = ss._ensure_data_capacity(n_dense, world.components[tid])
+                for di in range(n_dense):
+                    var ent = ssnap.dense_entities[di]
+                    var eidx = Int(ent.index)
+                    var page = eidx >> SPARSE_PAGE_BITS
+                    ss._ensure_page(page)
+                    ss.pages[page][eidx & SPARSE_PAGE_MASK] = Int32(di)
+                    ss.dense_entities.append(ent)
+                    ss.changed_ticks.append(
+                        ssnap.changed_ticks[di] if di < len(ssnap.changed_ticks) else change_tick
+                    )
+                if (
+                    ssnap.raw_data_len > 0
+                    and ss.data_ptr != 0
+                    and ssnap.raw_data_offset + ssnap.raw_data_len <= self.raw_slot_capacity
+                ):
+                    _ = external_call["memcpy", Int](
+                        ss.data_ptr,
+                        Int(self.raw_flat.unsafe_ptr()) + raw_base + ssnap.raw_data_offset,
+                        ssnap.raw_data_len,
+                    )
+                elif (
+                    len(ssnap.custom_bin_payload) > 0
+                    and tid >= 0
+                    and tid < len(world.components)
+                    and world.components[tid].has_custom_bin
+                    and ss.data_ptr != 0
+                ):
+                    var reader = BlobReader(ssnap.custom_bin_payload.copy())
+                    var r_addr = Int(Pointer(to=reader))
+                    for row in range(n_dense):
+                        _ = world.components[tid].read_custom_bin(ss.data_ptr + row * ss.elem_size, r_addr)
+                    var _keep_sr = reader.offset
+                    _ = _keep_sr
+
         world.restore_epoch += UInt64(1)
+        world.entity_topology_epoch += UInt64(1)
         self.restores_performed += 1
         return True
+
+    def capture_world_columns(mut self, tick: Int, world: World) -> UInt64:
+        """Captures `ecs.World` archetype `SimdColumn` spans, topology, `has_custom_bin` columns &
+        `World.sparse_sets` via `save_flat_snapshot` (`#092`)."""
+        return self.save_flat_snapshot(tick, world)
+
+    def restore_world_columns(mut self, tick: Int, mut world: World) -> Bool:
+        """Restores `ecs.World` archetype `SimdColumn` spans, topology, `has_custom_bin` columns &
+        `World.sparse_sets` via `load_flat_snapshot` (`#092`)."""
+        return self.load_flat_snapshot(tick, world)
 
     @always_inline
     def _slot_index(self, tick: Int) -> Int:
