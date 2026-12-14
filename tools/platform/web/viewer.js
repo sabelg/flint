@@ -7,7 +7,8 @@ let canvas = document.querySelector("canvas");
 const [project, job] = location.pathname.split("/").slice(-2);
 const ticket = location.hash.slice(1);
 history.replaceState(null, "", location.pathname);
-let layer,
+let mapControls,
+  layer,
   model,
   clip,
   mixer,
@@ -24,6 +25,27 @@ async function main() {
   const manifest = await (
     await checked("/v1/view/" + project + "/" + job)
   ).json();
+  let reportOrigin = location.origin;
+  const report = (backend, profile, reason, origin = reportOrigin) => {
+    reportOrigin = origin;
+    parent.postMessage(
+      {
+        type: "flint-render",
+        job,
+        build: manifest.build,
+        backend,
+        profile,
+        secure: window.isSecureContext,
+        transport: location.protocol.replace(":", "").toUpperCase(),
+        reason,
+      },
+      origin,
+    );
+  };
+  if (manifest.presentation?.scene_profile === "flint-stage-v1") {
+    const { openStage } = await import("./stage.js");
+    return openStage({ manifest, checked, project, job, ticket, report });
+  }
   const files = manifest.files;
   metrics = manifest.metrics;
   const presentation = manifest.presentation || {};
@@ -34,6 +56,7 @@ async function main() {
       el,
       job,
       ticket,
+      report,
       asset: (name) =>
         checked("/v1/projects/" + project + "/assets/" + files[name]),
     });
@@ -59,7 +82,11 @@ async function main() {
   let renderer,
     Generator = T.PMREMGenerator;
   let fallback = "";
-  if (photographicMesh && navigator.gpu) {
+  const compatibleGPU =
+    photographicMesh ||
+    (presentation.architectural_light &&
+      !Object.keys(files).some((n) => n.endsWith(".splat")));
+  if (compatibleGPU && navigator.gpu) {
     try {
       const adapter = await navigator.gpu.requestAdapter({
         powerPreference: "high-performance",
@@ -101,8 +128,12 @@ async function main() {
   el("backend").textContent = canvas.dataset.renderBackend;
   el("backend").title =
     fallback ||
-    (photographicMesh
-      ? "Apariencia fotográfica"
+    (compatibleGPU
+      ? !isSecureContext
+        ? "WebGPU requiere HTTPS de confianza"
+        : canvas.dataset.renderBackend === "WebGPU"
+          ? "Adaptador WebGPU activo"
+          : "El navegador no proporcionó un adaptador WebGPU compatible"
       : "Pipeline de materiales o gaussianas");
   renderer.shadowMap.type = T.PCFShadowMap;
   renderer.setClearColor(0x293b38);
@@ -113,6 +144,8 @@ async function main() {
       0.001,
       10000,
     );
+  for (const name of Object.keys(presentation.camera_views || {}))
+    el("angle").add(new Option(name, "authored/" + name));
   cam.up.copy(sceneUp);
   if (metrics.opening_view)
     el("angle").add(new Option("Cámara fotográfica", "capture"));
@@ -182,7 +215,7 @@ async function main() {
         ? homeView
         : view === "capture"
           ? metrics.opening_view
-          : null;
+          : presentation.camera_views?.[view.replace(/^authored\//, "")];
     referenceAspect = chosen?.reference_aspect || null;
     cam.fov = chosen?.vertical_fov_deg || homeView?.vertical_fov_deg || 44;
     cam.up.copy(sceneUp);
@@ -224,6 +257,26 @@ async function main() {
     orbit.update();
     draw();
   }
+  function protectDolly() {
+    if (!orbit.enabled || !model || terrainMode) return;
+    const ray = new T.Raycaster(),
+      delta = orbit.target.clone().sub(cam.position),
+      distance = delta.length();
+    ray.set(cam.position, delta.normalize());
+    ray.far = distance;
+    const hit = ray.intersectObject(model, true)[0];
+    orbit.minDistance = hit
+      ? Math.min(
+          distance,
+          Math.max(size * 0.008, distance - hit.distance + size * 0.008),
+        )
+      : size * 0.008;
+  }
+  canvas.addEventListener("wheel", protectDolly, {
+    capture: true,
+    passive: true,
+  });
+  canvas.addEventListener("pointerdown", protectDolly, true);
   el("angle").onchange = (e) => frame(e.target.value);
   el("full").onclick = () =>
     document.fullscreenElement
@@ -292,14 +345,25 @@ async function main() {
       8,
       renderer.capabilities?.getMaxAnisotropy() ?? renderer.getMaxAnisotropy(),
     );
+    const seenPaint = new Set();
     model.traverse((object) => {
       const materials = Array.isArray(object.material)
         ? object.material
         : [object.material];
-      for (const mat of materials)
+      for (const mat of materials) {
+        if (
+          presentation.rig &&
+          mat?.normalMap &&
+          /^Paint /.test(mat.name) &&
+          !seenPaint.has(mat)
+        ) {
+          mat.normalScale.clampScalar(-0.07, 0.07);
+          seenPaint.add(mat);
+        }
         if (mat)
           for (const tex of Object.values(mat))
             if (tex?.isTexture) tex.anisotropy = anisotropy;
+      }
     });
     scene.add(model);
     bounds.setFromObject(model, true);
@@ -343,10 +407,14 @@ async function main() {
         bounds,
         center,
         size,
-        presentation.studio_environment,
+        presentation.daylight_environment || presentation.studio_environment,
+        presentation.architectural_light,
+        Generator,
       )
     : null;
   if (stage) el("look").add(new Option("Taller HDR · Flint", "workshop"));
+  if (presentation.architectural_light)
+    el("look").add(new Option("Luz arquitectónica", "daylight"));
   let landscapeEnv;
   if (presentation.outdoor_profile === "alder-natural") {
     (await import("./native-landscape.js")).restoreVertexTints(model);
@@ -370,10 +438,18 @@ async function main() {
         "outside",
         "inspect",
         "workshop",
+        "daylight",
       ].includes(value)
     )
       return;
     el("look").value = value;
+    report(
+      canvas.dataset.renderBackend,
+      (el("look").selectedOptions[0]?.text || value) +
+        " · " +
+        el("renderQuality").selectedOptions[0].text,
+      el("backend").title,
+    );
     const captured = value === "photo";
     renderer.toneMapping = captured ? T.NoToneMapping : T.ACESFilmicToneMapping;
     renderer.toneMappingExposure = value === "outside" ? 1.08 : 1;
@@ -407,7 +483,8 @@ async function main() {
     }
     stage?.apply(value);
     light.visible = ambient.visible =
-      !stage || !["product", "showroom", "workshop"].includes(value);
+      !stage ||
+      !["product", "showroom", "workshop", "daylight"].includes(value);
     model?.traverse((o) => {
       if (!o.isMesh || Array.isArray(o.material)) return;
       if (!originals.has(o)) originals.set(o, o.material);
@@ -432,13 +509,15 @@ async function main() {
   }
   el("look").onchange = (e) => look(e.target.value);
   look(
-    presentation.outdoor_profile
-      ? "outside"
-      : splat || presentation.appearance === "photo" || terrainMode
-        ? "photo"
-        : metrics.diameter_mm
-          ? "product"
-          : "showroom",
+    presentation.architectural_light
+      ? "daylight"
+      : presentation.outdoor_profile
+        ? "outside"
+        : splat || presentation.appearance === "photo" || terrainMode
+          ? "photo"
+          : metrics.diameter_mm
+            ? "product"
+            : "showroom",
   );
   if (metrics.tiles && model) {
     const loaded = new Map(),
@@ -551,8 +630,42 @@ async function main() {
       el("pick").textContent = "Selecciona dos puntos";
     };
   }
-  resize();
+  function applyQuality() {
+    const q = el("renderQuality").value;
+    const maxRatio = q === "ultra" ? 2.5 : q === "high" ? 2 : 1;
+    const ratio = Math.min(
+      q === "ultra" ? Math.max(1.5, devicePixelRatio) : devicePixelRatio,
+      maxRatio,
+      4096 / Math.max(1, canvas.clientWidth, canvas.clientHeight),
+    );
+    renderer.setPixelRatio(ratio);
+    stage?.quality(q);
+    resize();
+    report(
+      canvas.dataset.renderBackend,
+      el("look").selectedOptions[0].text +
+        " · " +
+        el("renderQuality").selectedOptions[0].text,
+      el("backend").title,
+    );
+  }
+  el("renderQuality").onchange = applyQuality;
+  applyQuality();
   frame();
+  if (metrics.cartography?.origin) {
+    mapControls = await (
+      await import("./cartography.js")
+    ).installCartography({
+      meta: metrics.cartography,
+      asset,
+      model,
+      scene,
+      camera: cam,
+      orbit,
+      canvas,
+      draw,
+    });
+  }
   if (splat && model) {
     layer = FlintSplats.shared(
       T,
@@ -738,6 +851,51 @@ async function main() {
       parentOrigin = location.origin;
   } catch {
     /* The SDK handshake supplies a cross-origin parent. */
+  }
+  const garden =
+    model?.getObjectByProperty("name", "Garden_proposal") ||
+    model?.getObjectByProperty("name", "Garden proposal");
+  if (garden?.userData.flint_layer === "design") {
+    el("garden").hidden = false;
+    el("garden").onclick = () => {
+      garden.visible = !garden.visible;
+      el("garden").setAttribute("aria-pressed", String(garden.visible));
+      draw();
+    };
+  }
+  if (
+    presentation.native_still &&
+    glb &&
+    sceneUp.y > 0.999 &&
+    !splat &&
+    !photographicMesh
+  ) {
+    el("nativeStill").hidden = false;
+    el("nativeStill").onclick = () => {
+      if (parent === window || !parentOrigin) return;
+      const outdoor = presentation.outdoor_profile === "alder-natural";
+      parent.postMessage(
+        {
+          type: "flint-native",
+          job,
+          model: files[glb],
+          camera: {
+            eye: cam.position.toArray(),
+            target: orbit.target.toArray(),
+            up: [0, 1, 0],
+            vertical_fov_deg: cam.getEffectiveFOV(),
+          },
+          environment: outdoor
+            ? "alder-river.hdr"
+            : presentation.daylight_environment
+              ? "daylight.hdr"
+              : "studio-small-09.hdr",
+          exposure: outdoor ? 1.84 : 1,
+          sun: outdoor ? [-71, 28, 3.95] : [35, 48, 2.2],
+        },
+        parentOrigin,
+      );
+    };
   }
   el("saveProposal").onclick = () => {
     if (parentOrigin && parent !== window)
@@ -999,6 +1157,16 @@ async function main() {
   window.addEventListener("message", (e) => {
     if (e.source !== parent || !e.data || e.data.ticket !== ticket) return;
     parentOrigin = e.origin;
+    if (e.data.command === "terrainLayer") mapControls?.setMode(e.data.value);
+    if (e.data.command === "contourInterval")
+      mapControls?.setInterval(e.data.value);
+    if (
+      e.data.command === "quality" &&
+      ["interactive", "high", "ultra"].includes(e.data.value)
+    ) {
+      el("renderQuality").value = e.data.value;
+      applyQuality();
+    }
     if (e.data.command === "frame") frame();
     if (
       e.data.command === "camera" &&
@@ -1018,6 +1186,7 @@ async function main() {
       draw();
     }
     if (e.data.command === "zoom" && Number.isFinite(e.data.value)) {
+      protectDolly();
       const delta = cam.position.clone().sub(orbit.target);
       delta.setLength(
         T.MathUtils.clamp(
@@ -1041,8 +1210,15 @@ async function main() {
     }
     if (e.data.command === "pose" && Number.isFinite(e.data.value))
       pose(Math.min(1, Math.max(0, e.data.value)));
-    if (e.data.command === "ping")
+    if (e.data.command === "ping") {
+      report(
+        canvas.dataset.renderBackend,
+        el("look").selectedOptions[0]?.text,
+        el("backend").title,
+        e.origin,
+      );
       e.source.postMessage({ type: "flint-ready", job }, e.origin);
+    }
   });
   label.textContent =
     presentation.title || metrics.representation || metrics.surface || "Modelo";

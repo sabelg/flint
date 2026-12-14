@@ -112,3 +112,29 @@ La captura web actual admite fotos, vídeo y sectores manuales. Los paquetes RGB
 Los resultados y las limitaciones reproducibles de esta fase están en el [informe de ensayos](../../docs/research/platform-phase-ii.md).
 
 Las cámaras de referencia, la paridad de Yokohama y la batería de regresiones del visor se describen en [Restauración gráfica de Flint Studio](../../docs/research/graphics-restoration.md).
+
+### Presentación y revisión de escenas
+
+Una aplicación autenticada puede proponer un trabajo visual terminado con `POST /v1/projects/{project}/presentation` y el cuerpo `{"job":"<job>","status":"candidate"}`. La consulta GET devuelve los identificadores de la candidata y la aprobada. Studio abre la aprobada y, hasta la primera aprobación, identifica la candidata como pendiente. La aprobación requiere una sesión del operador y revisión visual. La selección y las versiones del proyecto se conservan en SQLite. La URL estable de cada proyecto termina en `/?project=<project>`.
+
+Studio y el componente externo informan de la compilación, el transporte y el backend realmente inicializado en el evento `flint-render`. `/v1/build` informa de la revisión del proceso. Configure `FLINT_STUDIO_HTTPS` con la URL privada del servicio. WebGPU necesita un origen seguro y un adaptador compatible del cliente. Las galerías históricas de Stage3D y PLATEAU conservan sus shaders WebGL2.
+
+Para recuperar un estudio histórico de Stage3D, ejecute `python -m tools.platform.native_stage PROJECT hilux-2005 GALLERY_DIRECTORY` en el almacenamiento privado del servicio. El instalador comprueba la huella del exportador y de sus recursos progresivos. El contenido ejecutable está limitado a las compilaciones revisadas.
+
+El trabajo `POST /v1/projects/{project}/terrains` acepta el identificador opcional `orthophoto` de una ortofoto RGB GeoTIFF incluida en la captura. El visor muestra la fuente georreferenciada, pendiente, elevación, relieve y curvas sobre el área con datos. El SDK expone `terrainLayer("topo")` y `contourInterval(5)`. Los intervalos disponibles dependen de la resolución de las curvas generadas. La exactitud territorial local requiere puntos independientes de comprobación.
+
+### Producción nativa
+
+Instale el ejecutable compilado localmente con `bash tools/platform/install-native-render.sh /path/to/flint-render-sequence`. Configure `FLINT_NATIVE_DIR` en el worker y el servicio API e instale los HDRI identificados mediante `python -m tools.platform.install_lighting`. El worker usa el mismo bloqueo de GPU que la reconstrucción. Elija **PNG 4K** en un modelo GLB editable o envíe una solicitud autenticada a `POST /v1/projects/{project}/production-renders`.
+
+```json
+{"source_job":"JOB_ID","model":"GLB_ASSET_ID","camera":{"eye":[0,25,17.6],"target":[-1.5,8.7,-72],"up":[0,1,0],"vertical_fov_deg":50},"environment":"alder-river.hdr","sun":[-71,28,3.95],"exposure":1.84,"resolution":"production"}
+```
+
+El resultado se consulta en la ruta habitual del trabajo. Las imágenes usan resoluciones de 960 × 540, 1920 × 1080 y 3840 × 2160. Para un MP4 de hasta 72 fotogramas a 24 fps, envíe también `end_camera`, `frames` y resolución `preview` o `high`. La producción utiliza la cámara y el GLB del trabajo seleccionado. El sombreado del renderizador nativo y el del navegador requieren revisión independiente.
+
+### Recursos de referencia
+
+La Hilux HL3 2005 es el estudio digital de ingeniería de Flint. La Tacoma, Civic, Corolla Cross, Land Cruiser Prado, Ranger, CR-V, Fortuner, BT-50, Corolla, Frontier y Elantra siguen pendientes de disponer de un modelo identificado, con licencia y calidad verificadas. Las capturas de Honda se conservan en el laboratorio.
+
+La villa y el dúplex son diseños de Innerscene (CC0). El jardín opcional combina vegetación y suelo CC0 con la villa original mediante `garden_reference.mjs` y glTF-Transform. El interior *The White Room*, de Jay-Artist, utiliza CC BY 3.0 y la conversión de Benedikt Bitterli. Las escenas licenciadas se guardan con su procedencia en el almacenamiento privado. [Innerscene](https://www.innerscene.com/tools/library/3d-parts/modern-four-bedroom-villa-with-pool-3d-model-ec51544e) · [Poly Haven](https://polyhaven.com/license) · [The White Room](https://benedikt-bitterli.me/resources/)

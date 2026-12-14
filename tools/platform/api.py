@@ -4,6 +4,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections import defaultdict, deque
 from pathlib import Path
@@ -19,6 +20,20 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from . import store
 
 HERE = Path(__file__).resolve().parent
+
+
+def build_revision():
+    try:
+        return subprocess.check_output(
+            ["git", "-C", str(HERE), "rev-parse", "--short=12", "HEAD"],
+            text=True,
+            stderr=subprocess.DEVNULL,
+        ).strip()
+    except (OSError, subprocess.SubprocessError):
+        return "unversioned"
+
+
+BUILD = build_revision()
 store.init()
 app = FastAPI(
     title="Flint",
@@ -96,6 +111,21 @@ class VisualReview(Model):
     renderer: Label
     load_seconds: float = Field(ge=0, le=3600)
     orbit_fps: float | None = Field(default=None, gt=0, le=2000)
+
+
+class ProductionRender(Model):
+    source_job: Id
+    model: Id
+    camera: OpeningView
+    end_camera: OpeningView | None = None
+    resolution: Literal["preview", "high", "production"] = "high"
+    frames: int = Field(default=1, ge=1, le=72)
+    environment: Literal["studio-small-09.hdr", "alder-river.hdr", "daylight.hdr"] = (
+        "studio-small-09.hdr"
+    )
+    mood: Literal["overcast_studio", "golden_hour"] = "overcast_studio"
+    exposure: float = Field(default=1, ge=0.05, le=8)
+    sun: tuple[float, float, float] = (35, 48, 2.2)
 
 
 class Priority(Model):
@@ -210,6 +240,7 @@ class Aerial(Model):
 
 
 class Terrain(Analysis):
+    orthophoto: Id | None = None
     interval_m: float = Field(gt=0, le=1000)
     vertical_reference: Label
     vertical_rmse_m: float = Field(gt=0)
@@ -378,6 +409,11 @@ def capabilities():
             "persistent jobs",
         ],
         "experimental": {
+            "native_render": "Flint Stage3D stills up to 3840 × 2160 and bounded HD tours"
+            if (
+                Path(os.getenv("FLINT_NATIVE_DIR", "/__unconfigured__")) / "render"
+            ).is_file()
+            else "unavailable",
             "photogrammetry": "COLMAP sparse CPU"
             if os.getenv("FLINT_COLMAP")
             else "unavailable",
@@ -404,6 +440,60 @@ def capabilities():
     }
 
 
+@app.get("/v1/build")
+def build():
+    return {"revision": BUILD, "https_url": os.getenv("FLINT_STUDIO_HTTPS", "")}
+
+
+class PresentationSelection(Model):
+    job: Id
+    status: Literal["candidate", "approved"]
+
+
+def presentation_state(conn, project):
+    state = {"candidate": None, "approved": None}
+    for status in state:
+        row = conn.execute(
+            "SELECT job FROM presentation_versions WHERE project=? AND status=? ORDER BY seq DESC LIMIT 1",
+            (project, status),
+        ).fetchone()
+        if row:
+            state[status] = row[0]
+    return state
+
+
+@app.get("/v1/projects/{project}/presentation")
+def selected_presentation(project: OwnedProject):
+    with store.db() as conn:
+        return presentation_state(conn, project)
+
+
+@app.post("/v1/projects/{project}/presentation")
+def select_presentation(
+    body: PresentationSelection, project: OwnedProject, req: Request
+):
+    with store.db(True) as conn:
+        job = one(conn, "jobs", project, body.job)
+        if job["state"] != "done" or not visual_files(
+            json.loads(job["result"] or '{"files":{}}')
+        ):
+            raise HTTPException(422, "Select a completed visual resource")
+        state = presentation_state(conn, project)
+        if body.status == "approved":
+            if req.headers.get("authorization") or not req.cookies.get("flint_session"):
+                raise HTTPException(
+                    403, "Visual approval requires a signed-in Studio operator"
+                )
+            if state["candidate"] != body.job:
+                raise HTTPException(409, "Review the current candidate before approval")
+        if state[body.status] != body.job:
+            conn.execute(
+                "INSERT INTO presentation_versions(project,job,status,created) VALUES(?,?,?,?)",
+                (project, body.job, body.status, time.time()),
+            )
+        return presentation_state(conn, project)
+
+
 @app.post("/v1/projects", status_code=201)
 def create_project(body: Project, app_id: Application):
     key = store.uid()
@@ -421,7 +511,7 @@ def projects(app_id: Application):
         return [
             dict(r)
             for r in conn.execute(
-                "SELECT id,name,created FROM projects WHERE app=? ORDER BY created DESC",
+                "SELECT id,name,created, EXISTS(SELECT 1 FROM presentation_versions WHERE project=projects.id) AS curated FROM projects WHERE app=? ORDER BY curated DESC,created DESC",
                 (app_id,),
             )
         ]
@@ -532,6 +622,7 @@ def enqueue(project, operation, body):
     # Keep fingerprints of older v1 requests when all new options are at their legacy defaults.
     legacy_defaults = {
         "mask_job": None,
+        "orthophoto": None,
         "resume_job": None,
         "steps": None,
         "max_splats": None,
@@ -562,7 +653,7 @@ def enqueue(project, operation, body):
                 or src["capture"] != spec["capture"]
             ):
                 raise HTTPException(422, "Mask job must match the selected capture")
-        if operation == "scale":
+        if operation in ("scale", "production"):
             source = one(conn, "jobs", project, spec["source_job"])
             result = json.loads(source["result"] or "{}")
             if spec["model"] not in [
@@ -752,6 +843,24 @@ def terrain(body: Terrain, project: OwnedProject):
     return enqueue(project, "terrain", body)
 
 
+@app.post("/v1/projects/{project}/production-renders", status_code=202)
+def native_render(body: ProductionRender, project: OwnedProject):
+    if not (
+        Path(os.getenv("FLINT_NATIVE_DIR", "/__unconfigured__")) / "render"
+    ).is_file():
+        raise HTTPException(503, "Native renderer unavailable")
+    if (body.end_camera is None) != (body.frames == 1) or (
+        body.frames > 1 and body.resolution == "production"
+    ):
+        raise HTTPException(
+            422, "Supply one camera for a still or two for a bounded HD tour"
+        )
+    az, el, power = body.sun
+    if not (-360 <= az <= 360 and -90 <= el <= 90 and 0 <= power <= 15):
+        raise HTTPException(422, "Invalid sun parameters")
+    return enqueue(project, "production", body)
+
+
 @app.post("/v1/projects/{project}/customizations", status_code=202)
 def customize(body: Cylinder, project: OwnedProject):
     return enqueue(project, "customization", body)
@@ -872,7 +981,10 @@ def record_visual_review(body: VisualReview, key: Id, project: OwnedProject):
             (body.orbit, ("image/webp",)),
             (body.recording, ("video/mp4",)),
         ):
-            if asset is not None and one(conn, "assets", project, asset)["media"] not in types:
+            if (
+                asset is not None
+                and one(conn, "assets", project, asset)["media"] not in types
+            ):
                 raise HTTPException(422, "Unexpected evidence media")
         encoded = body.model_dump_json()
         found = conn.execute(
@@ -976,6 +1088,8 @@ def download(
 
 
 def visual_files(result):
+    if result.get("scene_profile") == "flint-stage-v1":
+        return {"stage.bundle": result["files"]["stage.bundle"]}
     if result.get("scene_profile") == "plateau-twilight-v1":
         return {
             n: k
@@ -989,6 +1103,8 @@ def visual_files(result):
         for n, k in result["files"].items()
         if (
             n.endswith((".glb", ".splat"))
+            or n in {"contours.isolines", "contours.geojson"}
+            and result["metrics"].get("cartography")
             or n == "model.sh1"
             and "model.splat" in result["files"]
         )
@@ -1031,13 +1147,33 @@ def view_manifest(project: Id, key: Id, req: Request):
         ).fetchone()
         if saved:
             presentation["opening_view"] = json.loads(saved[0])
+        presentation["native_still"] = (
+            Path(os.getenv("FLINT_NATIVE_DIR", "/__unconfigured__")) / "render"
+        ).is_file()
         if (store.ROOT / "lighting/studio-small-09.hdr").is_file():
             presentation["studio_environment"] = "/renderer/v1/studio-small-09.hdr"
+        if meta.get("role") in ("residence", "interior"):
+            presentation["architectural_light"] = meta["role"]
+            if (store.ROOT / "lighting/daylight.hdr").is_file():
+                presentation["daylight_environment"] = "/renderer/v1/daylight.hdr"
+            views = meta.get("camera_views", {})
+            if isinstance(views, dict):
+                presentation["camera_views"] = {}
+                for name, view in list(views.items())[:12]:
+                    if isinstance(name, str) and 0 < len(name) <= 60:
+                        try:
+                            presentation["camera_views"][name] = (
+                                OpeningView.model_validate(view).model_dump(
+                                    exclude_none=True
+                                )
+                            )
+                        except ValueError:
+                            continue
         if meta.get("role") == "alder-natural":
             presentation["outdoor_profile"] = "alder-natural"
         if meta.get("role") == "honda":
             presentation["appearance"] = "photo"
-        if result.get("scene_profile") == "plateau-twilight-v1":
+        if result.get("scene_profile") in ("plateau-twilight-v1", "flint-stage-v1"):
             presentation["scene_profile"] = result["scene_profile"]
         if spec["operation"] == "dense":
             presentation["appearance"] = "photo"
@@ -1076,6 +1212,7 @@ def view_manifest(project: Id, key: Id, req: Request):
             "first",
             "mesh_units",
             "tiles",
+            "cartography",
             "height_mm",
             "node",
             "opening_view",
@@ -1084,6 +1221,7 @@ def view_manifest(project: Id, key: Id, req: Request):
             "surface",
         }
         return {
+            "build": BUILD,
             "version": result["version"],
             "presentation": presentation,
             "files": visual_files(result),
@@ -1121,6 +1259,14 @@ def photographic_environment():
     path = store.ROOT / "lighting/studio-small-09.hdr"
     if not path.is_file():
         raise HTTPException(404, "Studio HDRI unavailable")
+    return FileResponse(path, media_type="image/vnd.radiance")
+
+
+@app.get("/renderer/v1/daylight.hdr", include_in_schema=False)
+def architectural_daylight():
+    path = store.ROOT / "lighting/daylight.hdr"
+    if not path.is_file():
+        raise HTTPException(404, "Architectural sky unavailable")
     return FileResponse(path, media_type="image/vnd.radiance")
 
 

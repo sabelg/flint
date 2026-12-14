@@ -39,7 +39,13 @@ class FlintViewer extends HTMLElement {
       if (
         e.origin === url.origin &&
         e.source === iframe.contentWindow &&
-        ["flint-design", "flint-proposal", "flint-scale"].includes(e.data?.type)
+        [
+          "flint-design",
+          "flint-proposal",
+          "flint-scale",
+          "flint-render",
+          "flint-native",
+        ].includes(e.data?.type)
       )
         this.dispatchEvent(new CustomEvent(e.data.type, { detail: e.data }));
       if (
@@ -66,6 +72,15 @@ class FlintViewer extends HTMLElement {
     };
     iframe.src = url.href;
     this.append(iframe);
+  }
+  terrainLayer(value) {
+    this.send?.("terrainLayer", value);
+  }
+  contourInterval(metres) {
+    this.send?.("contourInterval", metres);
+  }
+  quality(value) {
+    this.send?.("quality", value);
   }
   frame() {
     this.send?.("frame");

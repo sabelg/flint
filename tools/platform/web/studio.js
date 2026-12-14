@@ -1,8 +1,69 @@
 const el = (id) => document.getElementById(id);
+let revision = "";
+if (innerWidth > 780) {
+  document.body.classList.add("hide-inspector");
+  el("inspector").setAttribute("aria-pressed", "false");
+}
+fetch("/v1/build", { cache: "no-store" })
+  .then((r) => r.json())
+  .then((info) => {
+    revision = info.revision;
+    if (!window.isSecureContext && info.https_url) {
+      const target = new URL(info.https_url);
+      target.search = location.search;
+      el("secure").href = target.href;
+      el("secure").hidden = false;
+    }
+  })
+  .catch(() => {});
 let manualShots = [],
   displayedJob = null;
 window.addEventListener("message", async (e) => {
   const frame = el("preview").querySelector("iframe");
+  if (
+    frame &&
+    e.origin === location.origin &&
+    e.source === frame.contentWindow &&
+    e.data?.type === "flint-render" &&
+    e.data.job === displayedJob?.id
+  ) {
+    el("renderInfo").textContent = [
+      e.data.backend,
+      e.data.profile,
+      e.data.transport,
+      e.data.build,
+    ].join(" · ");
+    el("renderInfo").title = e.data.reason || "";
+    return;
+  }
+  if (
+    frame &&
+    e.origin === location.origin &&
+    e.source === frame.contentWindow &&
+    e.data?.type === "flint-native" &&
+    e.data.job === displayedJob?.id
+  ) {
+    try {
+      const { job, model, camera, environment, exposure, sun } = e.data;
+      await api(base() + "/production-renders", {
+        source_job: job,
+        model,
+        camera,
+        environment,
+        exposure,
+        sun,
+        resolution: "production",
+      });
+      document.body.classList.remove("hide-inspector");
+      el("inspector").setAttribute("aria-pressed", "true");
+      status("Generando PNG 4K con Flint en el servidor");
+      jobSignature = "";
+      setTab("resultados");
+    } catch (error) {
+      status(error.message);
+    }
+    return;
+  }
   if (
     e.origin === location.origin &&
     frame &&
@@ -180,7 +241,18 @@ async function loadProjects(preferred) {
   el("login").hidden = true;
   el("studio").hidden = false;
   el("projects").replaceChildren();
-  function select(p) {
+  el("unlisted").replaceChildren();
+  function select(p, initial = false) {
+    if (!initial) {
+      requestedJob = null;
+      history.replaceState(
+        null,
+        "",
+        "?" + new URLSearchParams({ project: p.id }),
+      );
+    }
+    displayedJob = null;
+    el("renderInfo").textContent = revision;
     manualShots = [];
     el("files").value = "";
     el("logo").value = "";
@@ -190,7 +262,9 @@ async function loadProjects(preferred) {
     el("active").hidden = false;
     el("preview").replaceChildren();
     el("jobs").replaceChildren();
-    for (const b of el("projects").children)
+    for (const b of document.querySelectorAll(
+      "#projects button, #unlisted button",
+    ))
       b.classList.toggle("sel", b.dataset.id === p.id);
     jobSignature = "";
     setTab("resultados");
@@ -199,7 +273,7 @@ async function loadProjects(preferred) {
     const b = make("button", p.name);
     b.dataset.id = p.id;
     b.onclick = () => select(p);
-    el("projects").append(b);
+    el(p.curated ? "projects" : "unlisted").append(b);
   }
   const chosen =
     list.find(
@@ -207,7 +281,7 @@ async function loadProjects(preferred) {
         p.id ===
         (preferred || new URLSearchParams(location.search).get("project")),
     ) || list[0];
-  if (chosen) select(chosen);
+  if (chosen) select(chosen, true);
 }
 form("loginform", async () => {
   await api("/v1/session", { code: el("code").value.trim() });
@@ -378,14 +452,37 @@ async function loadComparison() {
 async function refresh() {
   if (!project || tab !== "resultados") return;
   const path = base(),
-    list = await api(path + "/jobs");
+    [list, selection] = await Promise.all([
+      api(path + "/jobs"),
+      api(path + "/presentation"),
+    ]);
   if (path !== base()) return;
-  const sig = JSON.stringify(
+  for (const key of new Set(
+    [requestedJob, selection.approved, selection.candidate].filter(Boolean),
+  )) {
+    if (!list.some((job) => job.id === key)) {
+      try {
+        list.push(await api(path + "/jobs/" + key));
+      } catch (error) {
+        status(error.message);
+      }
+    }
+  }
+  if (path !== base()) return;
+  const sig = JSON.stringify([
+    selection,
     list.map((j) => [j.id, j.state, j.stage, j.visual_review?.id]),
-  );
+  ]);
   if (sig === jobSignature) return;
   jobSignature = sig;
   el("jobs").replaceChildren();
+  el("pastJobs").replaceChildren();
+  const primary = selection.approved || selection.candidate;
+  el("releaseLabel").textContent = selection.approved
+    ? "Versión aprobada para presentación"
+    : selection.candidate
+      ? "Candidata · pendiente de tu aprobación visual"
+      : "Proyecto de laboratorio";
   if (!list.length)
     el("jobs").append(make("p", "Todavía no hay trabajos en este proyecto."));
   const visual = list.filter(
@@ -394,16 +491,7 @@ async function refresh() {
       Object.keys(j.result?.files || {}).some((n) => /\.(glb|splat)$/.test(n)),
   );
   if (!requestedJob && !el("preview").firstChild) {
-    const preferred =
-      visual.find(
-        (j) => j.spec.operation === "model" && j.display?.role === "honda",
-      ) ||
-      visual.find((j) => j.spec.operation === "tiles") ||
-      visual.find((j) => j.display?.role === "reference") ||
-      visual.find((j) => j.spec.operation === "dense") ||
-      visual.find((j) => j.spec.operation !== "reconstruction") ||
-      visual[0];
-    requestedJob = preferred?.id;
+    requestedJob = primary;
   }
   for (const j of list) {
     const card = make("div", "");
@@ -422,6 +510,22 @@ async function refresh() {
     );
     if (j.result) {
       const files = j.result.files;
+      if (j.spec.operation === "production") {
+        for (const [name, id] of Object.entries(files).filter(([key]) =>
+          /\.(png|mp4)$/.test(key),
+        )) {
+          const a = make(
+            "a",
+            name.endsWith(".png")
+              ? "Abrir renderizado PNG"
+              : "Abrir recorrido MP4",
+          );
+          a.target = "_blank";
+          a.rel = "noopener";
+          a.href = path + "/assets/" + id;
+          card.append(a);
+        }
+      }
       if (
         j.result.scene_profile ||
         Object.keys(files).some((n) => /\.(glb|splat)$/.test(n))
@@ -585,7 +689,46 @@ async function refresh() {
           .catch((e) => status(e.message));
       card.append(b);
     }
-    el("jobs").append(card);
+    if (visual.includes(j) && j.state === "done") {
+      const approve =
+        selection.candidate === j.id && selection.approved !== j.id;
+      if (approve || selection.candidate !== j.id) {
+        const btn = make(
+          "button",
+          approve ? "Aprobar para presentación" : "Proponer para revisión",
+        );
+        btn.onclick = async () => {
+          if (approve && (!displayedJob || displayedJob.id !== j.id)) {
+            status("Abre la candidata para revisarla primero.");
+            return;
+          }
+          if (
+            approve &&
+            !confirm("¿Apruebas esta versión para presentación comercial?")
+          )
+            return;
+          try {
+            await api(path + "/presentation", {
+              job: j.id,
+              status: approve ? "approved" : "candidate",
+            });
+            await loadProjects(project);
+          } catch (error) {
+            status(error.message);
+          }
+        };
+        card.append(btn);
+      }
+    }
+    el(
+      [selection.approved, selection.candidate].includes(j.id) ||
+        (j.spec.operation === "production" &&
+          [selection.approved, selection.candidate, displayedJob?.id].includes(
+            j.spec.source_job,
+          ))
+        ? "jobs"
+        : "pastJobs",
+    ).append(card);
   }
 }
 loadProjects().catch(() => {

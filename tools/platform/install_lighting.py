@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile
 from . import store
 
 ENVIRONMENTS = {
+    "daylight.hdr": "fd94c84997b8a3c353b62c2125a9b44e19509956986a126e472684432a02d798",
     "studio-small-09.hdr": "e7cfda5f4e98e623db12b8bfd0184e048488e4855d9c83e2751fb44a32e80c45",
     "alder-river.hdr": "4e1d7448c00415a04c333e83c2309999347fe3ef637d133ea2b54026b02f31a5",
 }

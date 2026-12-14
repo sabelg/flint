@@ -22,6 +22,8 @@ CREATE TABLE IF NOT EXISTS apps(id TEXT PRIMARY KEY, key_hash TEXT UNIQUE);
 CREATE TABLE IF NOT EXISTS app_tokens(hash TEXT PRIMARY KEY,app TEXT,scope TEXT,expires REAL);
 CREATE TABLE IF NOT EXISTS sessions(hash TEXT PRIMARY KEY, app TEXT, kind TEXT, expires REAL);
 CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, app TEXT NOT NULL, name TEXT NOT NULL, created REAL);
+CREATE TABLE IF NOT EXISTS presentation_versions(seq INTEGER PRIMARY KEY, project TEXT NOT NULL, job TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL);
+CREATE INDEX IF NOT EXISTS presentation_history ON presentation_versions(project,status,seq);
 CREATE TABLE IF NOT EXISTS assets(id TEXT PRIMARY KEY, project TEXT NOT NULL, name TEXT NOT NULL,
  digest TEXT NOT NULL, size INTEGER NOT NULL, media TEXT NOT NULL, UNIQUE(project,name,digest));
 CREATE TABLE IF NOT EXISTS captures(id TEXT PRIMARY KEY, project TEXT NOT NULL, manifest TEXT NOT NULL, created REAL);

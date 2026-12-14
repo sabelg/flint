@@ -20,6 +20,8 @@ DISK = int(os.getenv("FLINT_JOB_DISK", str(1 << 30)))
 TIMEOUT = int(os.getenv("FLINT_JOB_SECONDS", str(1800)))
 TYPES = {
     ".json": "application/json",
+    ".isolines": "application/octet-stream",
+    ".mp4": "video/mp4",
     ".sh1": "application/octet-stream",
     ".jpg": "image/jpeg",
     ".png": "image/png",
@@ -51,7 +53,7 @@ def claim():
 
 
 def sandbox(work, inputs, operation):
-    gpu = operation in ("gaussian", "dense")
+    gpu = operation in ("gaussian", "dense", "production")
     envroot = Path(sys.prefix)
     cmd = [
         "prlimit",
@@ -123,6 +125,31 @@ def sandbox(work, inputs, operation):
         "PROJ_NETWORK": "OFF",
         "CUDA_VISIBLE_DEVICES": "",
     }
+    if operation == "production":
+        package = Path(os.environ["FLINT_NATIVE_DIR"])
+        cmd += [
+            "--ro-bind",
+            str(package / "render"),
+            "/engine/render",
+            "--ro-bind",
+            str(package / "lib"),
+            "/native-lib",
+            "--ro-bind",
+            str(HERE / "production.py"),
+            "/engine/production.py",
+        ]
+        settings = json.loads((work / "input.json").read_text())
+        environment = settings["environment"]
+        from .install_lighting import ENVIRONMENTS
+
+        if environment not in ENVIRONMENTS:
+            raise ValueError("Unknown native environment")
+        cmd += [
+            "--ro-bind",
+            str(store.ROOT / "lighting" / environment),
+            "/engine/render.hdr",
+        ]
+        env["LD_LIBRARY_PATH"] = "/native-lib"
     if gpu:
         # Vulkan reserves a large address space on UMA. Bound resident memory with the service cgroup.
         cmd.remove(f"--as={RAM}")
@@ -324,7 +351,7 @@ def execute(job):
             else:
                 keys = (
                     [spec["model"]]
-                    if spec["operation"] == "scale"
+                    if spec["operation"] in ("scale", "production")
                     else ([spec["logo"]] if spec.get("logo") else [])
                 )
             spec["inputs"] = []
@@ -413,7 +440,7 @@ def execute(job):
         (work / "input.json").write_text(json.dumps(spec))
         started = time.monotonic()
         with (folder / "run.log").open("wb") as log:
-            if spec["operation"] in ("gaussian", "dense"):
+            if spec["operation"] in ("gaussian", "dense", "production"):
                 gpu_lock = (store.ROOT / "gpu.lock").open("a")
                 fcntl.flock(gpu_lock, fcntl.LOCK_EX)
             running = subprocess.Popen(

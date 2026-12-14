@@ -554,3 +554,10 @@ header nav button {
 .api-doc h2 {
   margin-top: 24px;
 }
+
+#renderInfo {display:block;padding:3px 16px;color:#cfdfde;background:#20272a;font:12px system-ui}
+#renderInfo:empty {display:none}
+#pastProjects,#archive {margin:12px 0}
+#pastProjects summary,#archive summary {cursor:pointer;padding:8px 0}
+#unlisted button {width:100%;text-align:left}
+#releaseLabel {color:#badcd0;font-weight:600}

@@ -132,8 +132,58 @@
         <option value="product">Producto</option>
         <option value="outside">Exterior</option>
         <option value="inspect">Inspección</option></select
-      ><button id="full" title="Pantalla completa">⛶</button>
+      ><select id="renderQuality" aria-label="Calidad de rasterizado">
+        <option value="interactive">Interactivo</option>
+        <option value="high" selected>Alta</option>
+        <option value="ultra">Ultra</option>
+      </select>
+      <button id="garden" hidden aria-pressed="true">Jardín</button>
+      <button
+        id="nativeStill"
+        hidden
+        title="Crear imagen nativa de esta cámara a 3840 × 2160"
+      >
+        4K · Servidor
+      </button>
+      <button id="full" title="Pantalla completa">⛶</button>
     </nav>
+    <aside
+      id="mapTools"
+      hidden
+      style="
+        position: absolute;
+        left: 10px;
+        top: 54px;
+        max-width: 82%;
+        background: #172724ed;
+        color: #f5f3e8;
+        border-radius: 6px;
+        padding: 9px;
+        font: 12px system-ui;
+      "
+    >
+      <select id="mapMode" aria-label="Capa territorial">
+        <option value="atlas">Ortofoto con curvas</option>
+        <option value="ortho">Ortofotografía</option>
+        <option value="topo">Topografía y curvas</option>
+        <option value="height">Elevaciones</option>
+        <option value="slope">Pendientes</option>
+        <option value="relief">Relieve sombreado</option>
+        <option value="points">Muestras del terreno</option>
+      </select>
+      <select id="mapInterval" aria-label="Intervalo de curvas"></select
+      ><span id="north" style="display: inline-block">↑ N</span>
+      <output style="display: block"></output><span id="mapDatum"></span
+      ><br /><span id="mapCoord"></span
+      ><span
+        id="mapScale"
+        style="
+          display: block;
+          border-bottom: 2px solid white;
+          text-align: center;
+        "
+      ></span>
+    </aside>
     <footer>
       <button id="png4k" title="Exportar imagen a 3840 × 2160">PNG 4K</button
       ><button id="frame">Encuadrar</button

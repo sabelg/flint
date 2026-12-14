@@ -8,6 +8,7 @@
   ><link rel="stylesheet" href="/ui/studio.css" />
   <header>
     <a class="brand" href="/">Flint<span> / Studio</span></a>
+    <a id="secure" hidden>Usar HTTPS privado ↗</a>
     <nav aria-label="Espacio de trabajo">
       <button id="library" aria-pressed="true">Proyectos</button
       ><button id="inspector" aria-pressed="true">Inspector</button
@@ -33,6 +34,10 @@
         <aside class="library">
           <h2>Proyectos</h2>
           <nav id="projects"></nav>
+          <details id="pastProjects">
+            <summary>Proyectos de laboratorio</summary>
+            <nav id="unlisted"></nav>
+          </details>
           <form id="newproject">
             <label
               >Nuevo proyecto<input
@@ -44,6 +49,7 @@
         </aside>
         <section class="viewport">
           <h1 id="title">Mis proyectos</h1>
+          <span id="renderInfo" aria-live="polite"></span>
           <div id="preview"></div>
         </section>
         <article aria-label="Inspector">
@@ -89,6 +95,10 @@
                       <option>Media</option>
                       <option>Alta</option>
                       <option>Baja</option>
+                      <option>Interior</option>
+                      <option>Puertas abiertas</option>
+                      <option>Capó abierto</option>
+                      <option>Maletero abierto</option>
                     </select></label
                   >
                   <label>Sector manual<select id="sector"></select></label
@@ -272,7 +282,12 @@
               <div id="comparison"></div>
             </section>
             <section id="resultados" hidden>
+              <p id="releaseLabel"></p>
               <div id="jobs"></div>
+              <details id="archive">
+                <summary>Historial y resultados de laboratorio</summary>
+                <div id="pastJobs"></div>
+              </details>
             </section>
           </div>
         </article>

@@ -725,6 +725,19 @@ def terrain(spec, inputs):
     from rasterio.warp import transform as reproject
     from skimage.measure import find_contours
 
+    photo = None
+    if spec.get("orthophoto"):
+        matches = [
+            a
+            for a in inputs
+            if a["id"] == spec["orthophoto"] and a["media"] == "image/tiff"
+        ]
+        if len(matches) != 1 or len(inputs) != 2:
+            raise ValueError(
+                "Select a registered orthophoto and elevation raster from this capture"
+            )
+        photo = matches[0]
+        inputs = [a for a in inputs if a["id"] != photo["id"]]
     if len(inputs) != 1 or inputs[0]["media"] != "image/tiff":
         raise ValueError("Select a single-band elevation GeoTIFF")
     with (
@@ -835,11 +848,23 @@ def terrain(spec, inputs):
     if stop - start > 256:
         raise ValueError("Choose a coarser contour interval")
     features = []
+    local_lines = []
+    raster_center = transform * (z.shape[1] / 2, z.shape[0] / 2)
     for n in range(start, stop + 1):
         for line in find_contours(z, n * interval, mask=np.isfinite(z)):
             if len(line) < 2:
                 continue
             x, y = transform * (line[:, 1] + 0.5, line[:, 0] + 0.5)
+            if photo:
+                xy = np.column_stack(
+                    (x - raster_center[0], raster_center[1] - y)
+                ).astype("<f4")
+                local_lines.extend(
+                    (
+                        np.array([n * interval, len(xy)], dtype="<f4").tobytes(),
+                        xy.tobytes(),
+                    )
+                )
             lon, lat = reproject(crs, "EPSG:4326", x, y)
             features.append(
                 {
@@ -854,7 +879,7 @@ def terrain(spec, inputs):
     write_json(
         OUT / "contours.geojson", {"type": "FeatureCollection", "features": features}
     )
-    step = max(1, math.ceil(max(z.shape) / 256))
+    step = 1 if photo and z.size <= 1_000_000 else max(1, math.ceil(max(z.shape) / 256))
     zi = z[::step, ::step]
     rr, cc = np.indices(zi.shape)
     x, y = transform * (cc * step + 0.5, rr * step + 0.5)
@@ -886,6 +911,52 @@ def terrain(spec, inputs):
     mesh.visual.vertex_colors = np.column_stack(
         (65 + 145 * t, 105 + 99 * t, 93 + 61 * t, 255 * np.ones_like(t))
     ).astype("uint8")
+    cartography = {}
+    if photo:
+        with rasterio.open(photo["path"], driver="GTiff") as src:
+            if (
+                src.count != 3
+                or src.dtypes != ("uint8",) * 3
+                or src.crs != crs
+                or max(src.width, src.height) > 4096
+                or transform.b
+                or transform.d
+                or src.transform.b
+                or src.transform.d
+                or min(src.transform.a, transform.a) <= 0
+                or max(src.transform.e, transform.e) >= 0
+                or not np.allclose(
+                    src.bounds,
+                    rasterio.transform.array_bounds(*z.shape, transform),
+                    atol=0.01,
+                    rtol=0,
+                )
+            ):
+                raise ValueError(
+                    "Supply an aligned north-up RGB orthophoto with matching CRS and bounds"
+                )
+            rows, cols = (~transform) * (
+                mesh.vertices[:, 0] + origin[0],
+                origin[1] - mesh.vertices[:, 2],
+            )
+            uv = np.column_stack((rows / z.shape[1], 1 - cols / z.shape[0]))
+            mat = trimesh.visual.material.PBRMaterial(
+                baseColorTexture=Image.fromarray(src.read().transpose(1, 2, 0)),
+                roughnessFactor=1,
+                metallicFactor=0,
+            )
+            mesh.visual = trimesh.visual.TextureVisuals(uv=uv, material=mat)
+        (OUT / "contours.isolines").write_bytes(b"".join(local_lines))
+        cartography = {
+            "origin": origin,
+            "line_offset": [raster_center[0] - origin[0], origin[1] - raster_center[1]],
+            "range": [lo, hi],
+            "interval": interval,
+            "crs": str(crs),
+            "vertical": spec["vertical_reference"],
+            "resolution": [transform.a, -transform.e],
+            "surface": spec["surface"],
+        }
     mesh.export(OUT / "terrain.glb")
     return {
         **proposal,
@@ -893,6 +964,7 @@ def terrain(spec, inputs):
         "crs": str(crs),
         "vertical_reference": spec["vertical_reference"],
         "source_vertical_rmse_m": spec["vertical_rmse_m"],
+        "cartography": cartography,
         "interval_m": interval,
         "contours": len(features),
         "min_m": lo,
@@ -1032,6 +1104,10 @@ def main():
         "customization": customization,
         "terrain": terrain,
     }
+    if spec["operation"] == "production":
+        from production import render
+
+        funcs["production"] = render
     if spec["operation"] == "gaussian":
         from training import train
 

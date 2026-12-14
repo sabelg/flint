@@ -106,6 +106,26 @@ class PlatformIntegration(unittest.TestCase):
         row = c.get(path, headers=h).json()
         self.assertEqual(row["state"], "done", row["error"])
         files = row["result"]["files"]
+        release = base + "/presentation"
+        self.assertEqual(
+            c.get(release, headers=h).json(), {"candidate": None, "approved": None}
+        )
+        self.assertEqual(
+            c.post(
+                release, headers=b, json={"job": key, "status": "candidate"}
+            ).status_code,
+            404,
+        )
+        self.assertEqual(
+            c.post(release, headers=h, json={"job": key, "status": "candidate"}).json(),
+            {"candidate": key, "approved": None},
+        )
+        self.assertEqual(
+            c.post(
+                release, headers=h, json={"job": key, "status": "approved"}
+            ).status_code,
+            403,
+        )
         self.assertIn("outlines.dxf", files)
         src = c.post(path + "/viewer-ticket", headers=h, json={}).json()["viewer"]
         ticket = {"X-Flint-Viewer": src.split("#")[-1]}

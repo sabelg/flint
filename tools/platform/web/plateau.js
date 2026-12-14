@@ -1,7 +1,7 @@
 // Shaders, FBO pipeline, PLATEAU loader and cinematic cameras from Flint gallery 54601db.
 import * as T from "three";
 import { configureOrbit } from "./navigation.js";
-export async function openPlateau({ canvas, asset, el, ticket, job }) {
+export async function openPlateau({ canvas, asset, el, ticket, job, report }) {
   const gl = canvas.getContext("webgl2", {
     antialias: true,
     alpha: false,
@@ -935,6 +935,11 @@ void main(){
     new Option("Crepúsculo", "dusk"),
   );
   el("look").onchange = (e) => {
+    report(
+      "WebGL2",
+      "PLATEAU · " + el("look").selectedOptions[0]?.text,
+      "Shaders originales de la ciudad",
+    );
     mood = e.target.value === "dusk" ? 1 : 0;
   };
   function drawScene(cam, aspect, t, isRefl) {
@@ -1345,12 +1350,25 @@ void main(){
   requestAnimationFrame(frame);
   await assetsReady;
   canvas.dataset.renderBackend = "webgl2-flint-plateau-lod3";
+  el("renderQuality").hidden = true;
   document.body.dataset.ready = "true";
+  report(
+    "WebGL2",
+    "PLATEAU · " + el("look").selectedOptions[0]?.text,
+    "Shaders originales de la ciudad",
+  );
   window.addEventListener("message", (e) => {
     if (e.source !== parent || e.data?.ticket !== ticket) return;
     const { command, value } = e.data;
-    if (command === "ping")
+    if (command === "ping") {
+      report(
+        "WebGL2",
+        "PLATEAU · " + el("look").selectedOptions[0]?.text,
+        "Shaders originales de la ciudad",
+        e.origin,
+      );
       e.source.postMessage({ type: "flint-ready", job }, e.origin);
+    }
     if (command === "frame") shot(times[0]);
     if (command === "camera")
       shot(times[["home", "front", "side", "rear"].indexOf(value)] ?? times[0]);
