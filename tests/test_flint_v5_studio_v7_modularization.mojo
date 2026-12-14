@@ -894,6 +894,17 @@ def test_v10_pooled_acp_gpu_panes_coop_sdf_mcp_gym() raises:
     wr_chk = st.app.resources.get_ptr[WindowStateResource]()
     assert_true(Bool(wr_chk) and wr_chk.value()[unsafe_offset=0].cursor_shape == CURSOR_SHAPE_TEXT)
     assert_equal(wr_chk.value()[unsafe_offset=0].text_input_surrounding_text, "spawn")
+    # 6. #089 MCP de-monolithing parity: mcp_runtime (tweaks.list) & mcp_studio2 (memory.read + async kimodo)
+    var tw_resp = mcp_rw.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"tweaks.list","arguments":{}}}',
+        peer_a, assets, pool,
+    )
+    assert_true(tw_resp.find('\\"ok\\":true') >= 0 or tw_resp.find('"ok":true') >= 0, "mcp_runtime tweaks.list parity: " + tw_resp)
+    var mem_resp = mcp_rw.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"memory.read","arguments":{}}}',
+        peer_a, assets, pool,
+    )
+    assert_true(mem_resp.find('\\"ok\\":true') >= 0 or mem_resp.find('"ok":true') >= 0, "mcp_studio2 memory.read parity: " + mem_resp)
     _ = target_eid
     _ = EDLT_OP_PATCH_COMPONENT
 

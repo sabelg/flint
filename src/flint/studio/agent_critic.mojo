@@ -15,7 +15,7 @@ from flint.app.engine_app import Resource
 from flint.assets.image import decode_png, write_png
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
-from flint.platform.os import make_dirs, read_bytes, write_bytes
+from flint.platform.os import make_dirs, parent_directory, read_bytes, write_bytes
 from flint.render.flip import flip_error_map, flip_heat_image, flip_mean
 from flint.sketch.stage_capture import compose_ab_split_pixels, write_ab_comparison_png
 
@@ -33,6 +33,18 @@ def gate_status_label(status: Int) -> String:
     if status == GATE_STATUS_AMBER:
         return "amber"
     return "red"
+
+
+def cache_web_preview_png(png_path: String, pixels: List[UInt32], w: Int, h: Int) -> Bool:
+    """Writes a rendered web/software preview PNG (`ARGB8888`) to `png_path` (`#090`) so
+    `AgentCritic` web-parity evaluation exercises `web_status` in normal Studio sessions."""
+    if png_path.byte_length() == 0 or w <= 0 or h <= 0 or len(pixels) < w * h:
+        return False
+    var pdir = parent_directory(png_path)
+    if pdir.byte_length() > 0 and pdir != ".":
+        _ = make_dirs(pdir)
+    var px_mut = pixels.copy()
+    return write_png(png_path, px_mut, w, h)
 
 
 def _critic_fmt_f64(v: Float64) -> String:

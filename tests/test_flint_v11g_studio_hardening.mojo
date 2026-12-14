@@ -22,7 +22,7 @@ from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.net.coop_oplog import EDLT_OP_PATCH_COMPONENT, OP_CAP_ALL
 from flint.platform.input import InputState
-from flint.platform.os import remove_file, write_bytes
+from flint.platform.os import file_size, remove_file, write_bytes
 from flint.platform.text_input_v3 import TI3_CONTENT_PURPOSE_NUMBER
 from flint.platform.wayland import CURSOR_SHAPE_POINTER, CURSOR_SHAPE_TEXT
 from flint.procedural.world_recipe import (
@@ -39,6 +39,10 @@ from flint.studio.code_drawer import CodeDrawer
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
 from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
 from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
+from flint.studio.coop_controller import (
+    StudioCoopTransport,
+    establish_coop_noise_pfs_transport_pair,
+)
 from flint.studio.studio_app import FlintStudioState, StudioStyleComponent
 from flint.studio.studio_mcp_handlers import McpServerV2
 from flint.studio.studio_ui_panels import (
@@ -514,10 +518,84 @@ def test_v13g_activation_and_deletion() raises:
     assert_true(r_eco.find('\\"ecology_tint_vertices\\":0') < 0 and r_eco.find('"ecology_tint_vertices":0') < 0, r_eco)
 
 
+def test_v14g_async_kimodo_mocap_critic_web_coop_and_trust() raises:
+    # 1. #025: Trust Hardening — default trusted_roots must NEVER contain bare "."
+    var st_trust = FlintStudioState(project_root=".")
+    var found_dot = False
+    for ti in range(len(st_trust.hot_reload_host.trust_policy.trusted_roots)):
+        if st_trust.hot_reload_host.trust_policy.trusted_roots[ti] == ".":
+            found_dot = True
+    assert_false(found_dot, "#025: Studio default HotReloadTrustPolicy must NEVER trust bare '.'")
+    assert_false(
+        st_trust.hot_reload_host.trust_policy.verify_source_path("./untrusted_cwd_v14g.so")[0],
+        "#025: CWD root plugin must be rejected when only build/plugins subdirectories are trusted",
+    )
+
+    # 2. #053: Configurable RGBMocap capture frame limit > 120 + unlimited support
+    assert_true(st_trust.mocap_max_frames > 120, "#053: default mocap_max_frames must exceed hardcoded 120")
+    assert_equal(st_trust.resolve_mocap_frame_limit(), st_trust.mocap_max_frames)
+    assert_equal(st_trust.resolve_mocap_frame_limit(300), 300)
+    assert_equal(st_trust.resolve_mocap_frame_limit(0), -1)
+
+    # 3. #054: Non-blocking async Kimodo submit_async + poll_kimodo_generation + MCP async=true/job_id
+    var st_k = FlintStudioState(headless=True)
+    var keid = st_k.spawn_entity("AsyncKimodoHero", Vec3(0.0, 0.0, 0.0))
+    var sub = st_k.submit_kimodo_generation_async("sprint heroically", frames=24, seed=UInt32(19), target_entity_id=keid)
+    assert_true(sub[0] and sub[1] > 0 and sub[4] == "queued")
+    var done_n = st_k.poll_kimodo_generation()
+    assert_equal(done_n, 1, "#054: poll_kimodo_generation must commit ready async Kimodo job")
+    var st_job = st_k.get_kimodo_job_status(sub[1])
+    assert_true(st_job[0] and st_job[1] and st_job[2] >= 24)
+
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=".")
+    mcp.initialized = True
+    var r_async = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":50,"method":"tools/call","params":{"name":"studio.generate_kimodo_motion","arguments":{"prompt":"jump kick","frames":20,"async":true}}}',
+        st_k, assets, pool,
+    )
+    assert_true(r_async.find("job_id") >= 0 and (r_async.find('\\"async\\":true') >= 0 or r_async.find('"async":true') >= 0), r_async)
+    var r_poll = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":51,"method":"tools/call","params":{"name":"studio.generate_kimodo_motion","arguments":{"job_id":2}}}',
+        st_k, assets, pool,
+    )
+    assert_true(r_poll.find('\\"done\\":true') >= 0 or r_poll.find('"done":true') >= 0, r_poll)
+
+    # 4. #090: Critic web preview auto-renders & caches .flint/web_preview.png when absent in workspace session
+    var ws_web = "build/test_v14g_web_preview_ws"
+    var web_png = ws_web + "/.flint/web_preview.png"
+    _ = remove_file(web_png)
+    var st_web = FlintStudioState(headless=True, project_root=ws_web)
+    _ = st_web.spawn_entity("PreviewBox", Vec3(0.0, 0.5, 0.0))
+    _ = st_web.run_live_critic_check(auto_rollback=False)
+    assert_true(file_size(web_png) > 0, "#090: run_live_critic_check must auto-render and cache .flint/web_preview.png")
+    var ac_web = st_web.app.resources.get_ptr[AgentCritic]()
+    assert_true(Bool(ac_web))
+    assert_true(
+        ac_web.value()[unsafe_offset=0].last_verdict.web_status != GATE_STATUS_UNRENDERED,
+        "#090: AgentCritic must exercise web_status instead of staying GATE_STATUS_UNRENDERED",
+    )
+    _ = remove_file(web_png)
+
+    # 5. #094: Noise-PFS co-op defaults enforce_ownership = True on transport pair
+    var b_a = StudioCoopBridge(UInt16(1))
+    var b_b = StudioCoopBridge(UInt16(2))
+    var t_a = StudioCoopTransport()
+    var t_b = StudioCoopTransport()
+    var priv_a = List[UInt8](length=32, fill=UInt8(0x31))
+    var priv_b = List[UInt8](length=32, fill=UInt8(0x42))
+    assert_true(establish_coop_noise_pfs_transport_pair(b_a, t_a, b_b, t_b, priv_a, priv_b))
+    assert_true(b_a.oplog.enforce_ownership and b_b.oplog.enforce_ownership, "#094: Noise-PFS co-op must default enforce_ownership=True")
+    assert_true(t_a.noise_pfs_required and t_b.noise_pfs_required)
+    assert_true(t_a.enforce_ownership_on_noise_pfs and t_b.enforce_ownership_on_noise_pfs)
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
     test_task3_and_task4_studio_integrations()
+    test_v14g_async_kimodo_mocap_critic_web_coop_and_trust()
     test_v12g_per_pane_coop_acp_kimodo_ide_mcp()
     test_v13g_activation_and_deletion()
     print("PASS: test_flint_v11g_studio_hardening (5/5)")

@@ -430,6 +430,7 @@ from flint.studio.agent_critic import (
     AgentCritic,
     CriticMetrics,
     GATE_STATUS_RED,
+    cache_web_preview_png,
     compute_hero_thirds_offset,
     compute_image_exposure_ratios,
     resample_argb_bilinear,
@@ -601,6 +602,7 @@ from flint.ml.gemx import load_frames, png_frame_paths
 from flint.ml.rgbmocap import (
     MOCAP_BACKEND_RTMPOSE_MBERT,
     MocapBBox,
+    MocapTake,
     export_mocap_take_bvh,
     export_mocap_take_glb,
     find_gemx_model_dir,
@@ -2374,6 +2376,24 @@ struct StudioToast(Copyable, ImplicitlyCopyable, Movable):
     var ttl_sec: Float32
 
 
+@fieldwise_init
+struct _PendingKimodoJob(Copyable, Movable):
+    """Tracks an in-flight non-blocking `KimodoWorker.submit_async` job (`#054`)."""
+    var job_id: Int
+    var slot: Int
+    var prompt: String
+    var target_entity_id: Int
+    var fps: Float32
+    var seed: UInt32
+    var used_onnx: Bool
+    var used_text_enc: Bool
+    var completed: Bool
+    var ok: Bool
+    var out_frames: Int
+    var out_channels: Int
+    var status: String
+
+
 struct FlintStudioState(Movable):
     """Unified Engine v5 Studio State backed by `EngineApp`, `World`, `Scene`, and `PhysicsWorld`."""
     var app: EngineApp
@@ -2653,6 +2673,12 @@ struct FlintStudioState(Movable):
     var _kimodo_loaded_text_path: String
     var _kimodo_loaded_tok_path: String
     var _kimodo_worker_loads: Int
+    var _kimodo_jobs: List[_PendingKimodoJob]
+    var _next_kimodo_job_id: Int
+    # Configurable RGBMocap capture limit & CPU fallback tracking (`#053`)
+    var mocap_max_frames: Int
+    var _last_mocap_used_cpu_fallback: Bool
+    var _last_mocap_frame_limit: Int
 
     def __init__(
         out self,
@@ -2913,6 +2939,11 @@ struct FlintStudioState(Movable):
         self._kimodo_loaded_text_path = String("")
         self._kimodo_loaded_tok_path = String("")
         self._kimodo_worker_loads = 0
+        self._kimodo_jobs = List[_PendingKimodoJob]()
+        self._next_kimodo_job_id = 1
+        self.mocap_max_frames = 600
+        self._last_mocap_used_cpu_fallback = False
+        self._last_mocap_frame_limit = 600
         self.viewport_ctrl.ensure_logical_pane_targets_bound()
         self.app.insert_resource(
             MotionBricksBridgeResource(MotionBricksWorker.auto_load(make_default_soma_skeleton()))
@@ -4927,8 +4958,32 @@ struct FlintStudioState(Movable):
             _ensure_dock_panel_tab(self.dock, PANEL_RIG, PANEL_INSPECTOR)
         return WorkspacePresetManager.ensure_panel_visible(self.dock, canon)
 
-    def _trigger_mocap_capture(mut self):
+    def resolve_mocap_frame_limit(self, override_max_frames: Int = -1) -> Int:
+        """Resolves configurable RGBMocap capture frame limit (`#053`):
+        explicit `override_max_frames` > `FLINT_MOCAP_MAX_FRAMES` env > `self.mocap_max_frames`
+        (default `600`, `0` maps to `-1` unlimited)."""
+        if override_max_frames == 0:
+            return -1
+        if override_max_frames > 0:
+            return override_max_frames
+        var env_lim = String(env_value("FLINT_MOCAP_MAX_FRAMES").strip())
+        if env_lim.byte_length() > 0:
+            try:
+                var parsed = Int(env_lim)
+                if parsed <= 0:
+                    return -1
+                return parsed
+            except:
+                pass
+        if self.mocap_max_frames <= 0:
+            return -1
+        return self.mocap_max_frames
+
+    def _trigger_mocap_capture(mut self, max_frames: Int = -1, prefer_gpu: Bool = True):
         self.ensure_mocap_initialized()
+        self._last_mocap_used_cpu_fallback = False
+        var eff_limit = self.resolve_mocap_frame_limit(max_frames)
+        self._last_mocap_frame_limit = eff_limit
         var b_idx = max(0, min(len(self.mocap.backends) - 1, self.mocap.selected_backend))
         var has_backend = len(self.mocap.backends) > 0
         var runner_ok = has_backend and self.mocap.backends[b_idx].runner_available
@@ -5004,26 +5059,57 @@ struct FlintStudioState(Movable):
             return
         self.job_tracker.update_job(jid, Float32(0.25), "Running " + b_name + " on PNG frames...")
         try:
-            var frames = load_frames(src, limit=120)
+            var frames = load_frames(src, limit=eff_limit)
             var fw = frames[0].width
             var fh = frames[0].height
-            var take = (
-                run_rtmpose_mbert_image_sequence(
-                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox()
+            var take: MocapTake
+            var used_cpu_fb = False
+            if prefer_gpu:
+                try:
+                    take = (
+                        run_rtmpose_mbert_image_sequence(
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=True
+                        )
+                        if use_rtmpose
+                        else run_gemx_image_sequence(
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=True
+                        )
+                    )
+                except:
+                    used_cpu_fb = True
+                    self.job_tracker.update_job(
+                        jid, Float32(0.55), b_name + " GPU unavailable — retrying on CPU..."
+                    )
+                    take = (
+                        run_rtmpose_mbert_image_sequence(
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                        )
+                        if use_rtmpose
+                        else run_gemx_image_sequence(
+                            frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                        )
+                    )
+            else:
+                used_cpu_fb = True
+                take = (
+                    run_rtmpose_mbert_image_sequence(
+                        frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                    )
+                    if use_rtmpose
+                    else run_gemx_image_sequence(
+                        frames, fw, fh, Float32(30.0), model_dir, MocapBBox(), use_gpu=False
+                    )
                 )
-                if use_rtmpose
-                else run_gemx_image_sequence(
-                    frames, fw, fh, Float32(30.0), model_dir, MocapBBox()
-                )
-            )
+            self._last_mocap_used_cpu_fallback = used_cpu_fb
             take.source_path = src
             self.mocap.raw_take = take^
             self.mocap.has_take = self.mocap.raw_take.num_frames() > 0
             self.mocap.recompute_cleanup()
             var nf = self.mocap.clean_take.num_frames()
-            self.mocap.status_message = "Captured " + String(nf) + "f via " + b_name + " (" + src + ")"
+            var fb_tag = String(" [CPU fallback]") if used_cpu_fb else String("")
+            self.mocap.status_message = "Captured " + String(nf) + "f via " + b_name + fb_tag + " (" + src + ")"
             _ = self.job_tracker.complete_job(jid, True, self.mocap.status_message)
-            self.push_toast(b_name + " captured " + String(nf) + " frames from " + src, 0, 3.5)
+            self.push_toast(b_name + " captured " + String(nf) + " frames" + fb_tag + " from " + src, 0, 3.5)
         except err:
             self.mocap.status_message = b_name + " capture failed: " + String(err)
             _ = self.job_tracker.complete_job(jid, False, self.mocap.status_message)
@@ -5452,17 +5538,11 @@ struct FlintStudioState(Movable):
             var trusted = self.agent_runtime.agent_configured()
             var g = DirectorGraph.brief_to_playable(goal, workspace_trusted=trusted)
             self.app.insert_resource(g^)
-            if not self.dispatch_director_stage(0):
+            if self.dispatch_director_ready_stages() == 0:
                 _ = self.toast_mgr.push(TOAST_INFO, "Director DAG planned", "Enable workspace trust or connect an ACP agent to run")
 
         elif act.kind == PANEL_ACT_DIRECTOR_NEXT:
-            var next_sid = -1
-            var d_opt = self.app.resources.get_ptr[DirectorGraph]()
-            if d_opt:
-                next_sid = d_opt.value()[unsafe_offset=0].next_ready_stage()
-            if next_sid >= 0:
-                _ = self.dispatch_director_stage(next_sid)
-            else:
+            if self.dispatch_director_ready_stages() == 0:
                 _ = self.toast_mgr.push(TOAST_INFO, "Director DAG", "No pending ready stage")
 
         elif act.kind == PANEL_ACT_DIRECTOR_ROLLBACK:
@@ -5478,6 +5558,11 @@ struct FlintStudioState(Movable):
                     var cp = dg.stage_checkpoint(sid)
                     rb_tx = cp[0]
                     rb_step = cp[1]
+                var cancelled_aids = self.agent_runtime.cancel_and_purge_sibling_slots(
+                    dg, True, -1, UInt32(0)
+                )
+                for ci in range(len(cancelled_aids)):
+                    self.agent_bus.end_turn(cancelled_aids[ci], "cancelled_rollback", Float64(self.ui_time_sec))
             var rolled = self.rollback_to_checkpoint(rb_tx, rb_step)
             _ = self.toast_mgr.push(
                 TOAST_SUCCESS if rolled > 0 else TOAST_INFO,
@@ -6047,6 +6132,32 @@ struct FlintStudioState(Movable):
             return True
         return False
 
+    def dispatch_director_ready_stages(mut self) -> Int:
+        """Launches ALL ready, domain-compatible `DirectorGraph` stages concurrently across `acp_pool` slots (`#089`).
+
+        Uses `DirectorGraph.ready_stages()` and re-checks `can_start_stage(sid)` before each launch
+        so disjoint-domain stages fan out in parallel while conflicting domains wait cleanly.
+        Returns the number of stages dispatched.
+        """
+        if not self.app.resources.has[DirectorGraph]():
+            return 0
+        var ready = List[Int]()
+        var d_peek = self.app.resources.get_ptr[DirectorGraph]()
+        if d_peek:
+            ready = d_peek.value()[unsafe_offset=0].ready_stages()
+        var launched = 0
+        for ri in range(len(ready)):
+            var sid = ready[ri]
+            var can_go = False
+            var d_chk = self.app.resources.get_ptr[DirectorGraph]()
+            if d_chk:
+                can_go = d_chk.value()[unsafe_offset=0].can_start_stage(sid)[0]
+            if not can_go:
+                continue
+            if self.dispatch_director_stage(sid):
+                launched += 1
+        return launched
+
     def match_pool_slot_for_peer_pid(self, peer_pid: Int) -> Int:
         """Matches a `SO_PEERCRED` socket peer PID strictly against live `acp_pool[idx]` process trees."""
         if peer_pid <= 0:
@@ -6524,7 +6635,9 @@ struct FlintStudioState(Movable):
         return True
 
     def _auto_populate_web_preview_if_rendered(mut self) -> Bool:
-        """Auto-populates `last_web_preview_pixels` from rendered web preview artifacts when present."""
+        """Auto-populates `last_web_preview_pixels` from rendered web preview artifacts when present,
+        or renders and caches `.flint/web_preview.png` via software preview when absent in a
+        workspace session (`#090`) so `AgentCritic` exercises `web_status` in normal Studio sessions."""
         if len(self.last_web_preview_pixels) >= self.last_web_preview_w * self.last_web_preview_h and self.last_web_preview_w > 0 and self.last_web_preview_h > 0:
             return True
         var root = self.project_root if self.project_root.byte_length() > 0 else self.agent_runtime.workspace_root
@@ -6536,7 +6649,17 @@ struct FlintStudioState(Movable):
                 return True
             if self.load_web_preview_from_png(run_dir + "/preview_web.png"):
                 return True
-        if self.load_web_preview_from_png(root + "/.flint/web_preview.png"):
+        var cached_path = root + "/.flint/web_preview.png"
+        if self.load_web_preview_from_png(cached_path):
+            return True
+        # Render & cache software preview PNG when `.flint/web_preview.png` is absent (`#090`)
+        var prev_lazy = self.allow_lazy_headless_vulkan
+        self.allow_lazy_headless_vulkan = False
+        var cap = self.render_viewport_capture(160, 90, suppress_stdio=True)
+        self.allow_lazy_headless_vulkan = prev_lazy
+        if cap[0] > 0 and cap[1] > 0 and len(cap[2]) >= cap[0] * cap[1]:
+            _ = cache_web_preview_png(cached_path, cap[2], cap[0], cap[1])
+            self.set_web_preview_pixels(cap[2], cap[0], cap[1])
             return True
         return False
 
@@ -6691,11 +6814,27 @@ struct FlintStudioState(Movable):
                 c_upd.value()[unsafe_offset=0].baseline_step_id = cp[1]
                 if mem_dir.byte_length() > 0:
                     _ = c_upd.value()[unsafe_offset=0].save_baselines(mem_dir)
-            if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
-                _ = self.dispatch_director_stage(next_stage)
+            if has_dir and self.agent_runtime.agent_configured():
+                _ = self.dispatch_director_ready_stages()
             return True
 
+        # End telemetry turns for any sibling ACP slots cancelled during critic rollback (`#089`)
+        for ci in range(len(self.agent_runtime.last_rollback_cancelled_agents)):
+            self.agent_bus.end_turn(
+                self.agent_runtime.last_rollback_cancelled_agents[ci],
+                "cancelled_rollback",
+                Float64(self.ui_time_sec),
+            )
+
         if auto_rollback and verdict.should_rollback:
+            # Ensure all sibling running acp_pool slots & queued critic targets are purged before rollback
+            if len(self.agent_runtime.pending_critic_agent_ids) > 0:
+                var dummy_dir = DirectorGraph()
+                var extra_c = self.agent_runtime.cancel_and_purge_sibling_slots(
+                    dummy_dir, False, -1, UInt32(0)
+                )
+                for ei in range(len(extra_c)):
+                    self.agent_bus.end_turn(extra_c[ei], "cancelled_rollback", Float64(self.ui_time_sec))
             var rolled = self.rollback_to_checkpoint(rb_tx, rb_step)
             if rolled > 0:
                 var c_upd = self.app.resources.get_ptr_mut[AgentCritic]()
@@ -6718,7 +6857,7 @@ struct FlintStudioState(Movable):
                     1400, stage_query + " " + rem
                 )
         if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
-            _ = self.dispatch_director_stage(next_stage)
+            _ = self.dispatch_director_ready_stages()
         return False
 
     def is_brush_active(self) -> Bool:
@@ -6997,11 +7136,12 @@ struct FlintStudioState(Movable):
             var mem_opt = self.app.resources.get_ptr[AgentMemoryStore]()
             if mem_opt:
                 self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].render_digest_preserving_query()
-        # Handle in-process Kimodo menu requests without shelling out to `--kimodo`
+        # Handle in-process Kimodo menu requests asynchronously without blocking the UI thread (`#054`)
         var kim_req = self.menu.take_kimodo_request()
         if kim_req[0]:
             var km_dir = self.menu.kimodo_model_dir
-            _ = self.run_kimodo_generation(kim_req[1], 60, UInt32(1337), km_dir)
+            _ = self.run_kimodo_generation(kim_req[1], 60, UInt32(1337), km_dir, async_mode=True)
+        _ = self.poll_kimodo_generation()
         self.agent_runtime.poll_runtime(
             self.agent_bus,
             self.code_drawer,
@@ -13337,7 +13477,67 @@ struct FlintStudioState(Movable):
         """Compatibility wrapper delegating to dedicated pre-UI `render_viewport_panes_pre_ui`."""
         return self.render_viewport_panes_pre_ui(Int(self._last_screen_w), Int(self._last_screen_h))
 
-    def run_kimodo_generation(
+    def _commit_kimodo_clip(
+        mut self,
+        var gen_clip: NeuralMotionClip,
+        eff_prompt: String,
+        eff_eid: Int,
+        eff_fps: Float32,
+        seed: UInt32,
+        used_onnx: Bool,
+        used_text_enc: Bool,
+    ) -> Tuple[Int, Int, String]:
+        """Commits a completed Kimodo `NeuralMotionClip` onto the target ECS entity and Timeline (`#054`)."""
+        var out_frames = max(1, gen_clip.num_frames())
+        var out_channels = len(gen_clip.poses[0]) if (len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0) else 22
+
+        if self.is_alive_id(eff_eid):
+            var e_handle = self.resolve_entity(eff_eid)
+            var nic = NeuralInbetweenComponent()
+            nic.front_clip = gen_clip.copy()
+            nic.playback_time = Float32(0.0)
+            _ = self.app.world.insert(e_handle, nic^)
+            if len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0:
+                var p0 = gen_clip.poses[0][0].p
+                var q0 = gen_clip.poses[0][0].q
+                var cur_scl = self.entities[eff_eid].scale
+                _ = self.set_entity_transform(
+                    eff_eid,
+                    Vec3(p0.x, p0.y, p0.z),
+                    Quat(q0.x, q0.y, q0.z, q0.w),
+                    cur_scl,
+                    coalesce_key=UInt64(0x4B494D4F444F5030),
+                )
+
+        if not self.app.resources.has[TimelinePanelState]():
+            self.app.insert_resource(TimelinePanelState())
+        var tl_opt = self.app.resources.get_ptr_mut[TimelinePanelState]()
+        if tl_opt:
+            ref tl = tl_opt.value()[unsafe_offset=0]
+            var tid = tl.add_track(2, "Kimodo: " + eff_prompt, eff_eid)
+            var cid = tl.add_motionbricks_clip(
+                tid,
+                eff_eid,
+                Float32(0.0),
+                Float32(out_frames) / eff_fps,
+                "kimodo_pose",
+                eff_prompt,
+                True,
+                UInt64(seed),
+            )
+            _ = tl.bind_neural_clip(tid, cid, gen_clip^)
+
+        var mode_s = (
+            "kimodo_onnx_text_enc" if (used_onnx and used_text_enc)
+            else ("kimodo_onnx" if used_onnx else "kimodo_worker_bound")
+        )
+        var status_msg = "Kimodo (" + mode_s + "): " + String(out_frames) + "f bound to #" + String(eff_eid) + " '" + eff_prompt + "'"
+        self._last_kimodo_status = status_msg
+        self.menu.message = status_msg
+        self.push_toast(status_msg, 0, 2.5)
+        return (out_frames, out_channels, mode_s)
+
+    def submit_kimodo_generation_async(
         mut self,
         prompt: String,
         frames: Int = 60,
@@ -13346,9 +13546,11 @@ struct FlintStudioState(Movable):
         fps: Float32 = Float32(30.0),
         target_entity_id: Int = -1,
     ) -> Tuple[Bool, Int, Int, Bool, String]:
-        """In-process Pure-Mojo Kimodo text-to-motion invocation using `KimodoTextEncoder` + async
-        `KimodoWorker` and binding the resulting generated `MbClip` poses directly onto the target
-        entity (`NeuralInbetweenComponent` + root pose) and docked Timeline clip."""
+        """Non-blocking Kimodo submission via `KimodoWorker.submit_async(...)` (`#054`).
+
+        Returns `(ok, job_id, worker_slot, used_onnx, status)`. Call `poll_kimodo_generation()`
+        from Studio's frame loop to commit completed clips without blocking the UI thread.
+        """
         var eff_prompt = prompt if prompt.byte_length() > 0 else String("a person walks forward confidently")
         var n_frames = max(8, min(300, frames))
         var eff_fps = max(Float32(10.0), min(Float32(120.0), fps))
@@ -13388,57 +13590,135 @@ struct FlintStudioState(Movable):
             self._kimodo_loaded_dir = eff_dir
             self._kimodo_worker_loads += 1
         var used_onnx = self._kimodo_worker.value().has_model
-        var gen_clip = self._kimodo_worker.value().sample_sync(cond, frames=n_frames, steps=8, seed=seed)
-        var out_frames = max(1, gen_clip.num_frames())
-        var out_channels = len(gen_clip.poses[0]) if (len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0) else 22
-
-        # 3. Bind real generated `MbClip` poses onto the target ECS entity (`NeuralInbetweenComponent`)
-        if self.is_alive_id(eff_eid):
-            var e_handle = self.resolve_entity(eff_eid)
-            var nic = NeuralInbetweenComponent()
-            nic.front_clip = gen_clip.copy()
-            nic.playback_time = Float32(0.0)
-            _ = self.app.world.insert(e_handle, nic^)
-            if len(gen_clip.poses) > 0 and len(gen_clip.poses[0]) > 0:
-                var p0 = gen_clip.poses[0][0].p
-                var q0 = gen_clip.poses[0][0].q
-                var cur_scl = self.entities[eff_eid].scale
-                _ = self.set_entity_transform(
-                    eff_eid,
-                    Vec3(p0.x, p0.y, p0.z),
-                    Quat(q0.x, q0.y, q0.z, q0.w),
-                    cur_scl,
-                    coalesce_key=UInt64(0x4B494D4F444F5030),
-                )
-
-        # 4. Bind the real generated `NeuralMotionClip` poses onto the Timeline clip (never a dummy "idle" clip!)
-        if not self.app.resources.has[TimelinePanelState]():
-            self.app.insert_resource(TimelinePanelState())
-        var tl_opt = self.app.resources.get_ptr_mut[TimelinePanelState]()
-        if tl_opt:
-            ref tl = tl_opt.value()[unsafe_offset=0]
-            var tid = tl.add_track(2, "Kimodo: " + eff_prompt, eff_eid)
-            var cid = tl.add_motionbricks_clip(
-                tid,
-                eff_eid,
-                Float32(0.0),
-                Float32(out_frames) / eff_fps,
-                "kimodo_pose",
-                eff_prompt,
-                True,
-                UInt64(seed),
-            )
-            _ = tl.bind_neural_clip(tid, cid, gen_clip^)
-
-        var mode_s = (
-            "kimodo_onnx_text_enc" if (used_onnx and used_text_enc)
-            else ("kimodo_onnx" if used_onnx else "kimodo_worker_bound")
+        var e_bits = self.resolve_entity(eff_eid).to_bits() if self.is_alive_id(eff_eid) else UInt64(0)
+        var slot = self._kimodo_worker.value().submit_async(
+            self.app.pool, e_bits, cond, frames=n_frames, steps=8, seed=seed
         )
-        var status_msg = "Kimodo (" + mode_s + "): " + String(out_frames) + "f bound to #" + String(eff_eid) + " '" + eff_prompt + "'"
-        self._last_kimodo_status = status_msg
-        self.menu.message = status_msg
-        self.push_toast(status_msg, 0, 2.5)
-        return (True, out_frames, out_channels, used_onnx, mode_s)
+        if slot < 0:
+            self._last_kimodo_status = "Kimodo worker busy (no free async slot)"
+            return (False, -1, -1, used_onnx, "busy")
+
+        var jid = self._next_kimodo_job_id
+        self._next_kimodo_job_id += 1
+        self._kimodo_jobs.append(
+            _PendingKimodoJob(
+                jid,
+                slot,
+                eff_prompt,
+                eff_eid,
+                eff_fps,
+                seed,
+                used_onnx,
+                used_text_enc,
+                False,
+                False,
+                0,
+                0,
+                "queued",
+            )
+        )
+        self._last_kimodo_status = "Kimodo queued job #" + String(jid) + " ('" + eff_prompt + "')"
+        return (True, jid, slot, used_onnx, "queued")
+
+    def poll_kimodo_generation(mut self) -> Int:
+        """Non-blocking frame-loop poller for in-flight `KimodoWorker.submit_async` jobs (`#054`).
+
+        Polls `KimodoWorker.poll_slot(self.app.pool, slot)` and commits finished clips onto their
+        target entities and Timeline tracks. Returns the number of jobs completed during this poll.
+        """
+        if not self._kimodo_worker or len(self._kimodo_jobs) == 0:
+            return 0
+        var completed_now = 0
+        for i in range(len(self._kimodo_jobs)):
+            if self._kimodo_jobs[i].completed:
+                continue
+            var slot = self._kimodo_jobs[i].slot
+            var polled = self._kimodo_worker.value().poll_slot(self.app.pool, slot)
+            if not polled:
+                continue
+            var clip = polled.take()
+            var pr = self._kimodo_jobs[i].prompt
+            var eid = self._kimodo_jobs[i].target_entity_id
+            var fps = self._kimodo_jobs[i].fps
+            var sd = self._kimodo_jobs[i].seed
+            var u_onnx = self._kimodo_jobs[i].used_onnx
+            var u_txt = self._kimodo_jobs[i].used_text_enc
+            var committed = self._commit_kimodo_clip(clip^, pr, eid, fps, sd, u_onnx, u_txt)
+            self._kimodo_jobs[i].completed = True
+            self._kimodo_jobs[i].ok = True
+            self._kimodo_jobs[i].out_frames = committed[0]
+            self._kimodo_jobs[i].out_channels = committed[1]
+            self._kimodo_jobs[i].status = committed[2]
+            completed_now += 1
+        return completed_now
+
+    def get_kimodo_job_status(
+        mut self, job_id: Int
+    ) -> Tuple[Bool, Bool, Int, Int, Bool, Int, String]:
+        """Non-blockingly polls pending Kimodo jobs and returns
+        `(found, completed, out_frames, out_channels, used_onnx, target_entity_id, status)` for `job_id`."""
+        _ = self.poll_kimodo_generation()
+        for i in range(len(self._kimodo_jobs)):
+            if self._kimodo_jobs[i].job_id == job_id:
+                ref j = self._kimodo_jobs[i]
+                return (
+                    True,
+                    j.completed,
+                    j.out_frames,
+                    j.out_channels,
+                    j.used_onnx,
+                    j.target_entity_id,
+                    j.status,
+                )
+        return (False, False, 0, 0, False, -1, "unknown job_id")
+
+    def run_kimodo_generation(
+        mut self,
+        prompt: String,
+        frames: Int = 60,
+        seed: UInt32 = 1337,
+        model_dir: String = "",
+        fps: Float32 = Float32(30.0),
+        target_entity_id: Int = -1,
+        async_mode: Bool = False,
+    ) -> Tuple[Bool, Int, Int, Bool, String]:
+        """In-process Pure-Mojo Kimodo text-to-motion invocation backed by `KimodoWorker.submit_async` (`#054`).
+
+        When `async_mode=True` (used by Studio's UI menu/frame loop), submits non-blockingly and
+        returns `(ok, job_id, slot, used_onnx, "queued")` so the main UI thread never stalls;
+        `poll_kimodo_generation()` commits finished clips on subsequent frames.
+        When `async_mode=False` (synchronous compat callers), submits via `submit_async`, waits
+        on the worker slot, commits immediately, and returns `(ok, out_frames, out_channels, used_onnx, mode)`.
+        """
+        var sub = self.submit_kimodo_generation_async(
+            prompt, frames, seed, model_dir, fps, target_entity_id
+        )
+        if not sub[0] or async_mode:
+            return sub
+        var jid = sub[1]
+        var slot = sub[2]
+        if self._kimodo_worker:
+            var waited = self._kimodo_worker.value().wait_slot(self.app.pool, slot)
+            if waited:
+                var clip = waited.take()
+                for i in range(len(self._kimodo_jobs)):
+                    if self._kimodo_jobs[i].job_id == jid:
+                        var pr = self._kimodo_jobs[i].prompt
+                        var eid = self._kimodo_jobs[i].target_entity_id
+                        var jfps = self._kimodo_jobs[i].fps
+                        var jsd = self._kimodo_jobs[i].seed
+                        var u_onnx = self._kimodo_jobs[i].used_onnx
+                        var u_txt = self._kimodo_jobs[i].used_text_enc
+                        var committed = self._commit_kimodo_clip(
+                            clip^, pr, eid, jfps, jsd, u_onnx, u_txt
+                        )
+                        self._kimodo_jobs[i].completed = True
+                        self._kimodo_jobs[i].ok = True
+                        self._kimodo_jobs[i].out_frames = committed[0]
+                        self._kimodo_jobs[i].out_channels = committed[1]
+                        self._kimodo_jobs[i].status = committed[2]
+                        return (True, committed[0], committed[1], u_onnx, committed[2])
+        return (False, 0, 0, sub[3], "failed")
 
     def box_pick_entities_visbuffer(
         mut self,
@@ -15944,17 +16224,27 @@ struct FlintStudioState(Movable):
         require_signature: Bool = False,
         ed25519_public_key_hex: String = "",
     ):
-        """Installs a workspace-scoped fail-closed `HotReloadTrustPolicy` on `self.hot_reload_host` (`#025`)."""
-        var root = workspace_root if workspace_root.byte_length() > 0 else (
-            self.project_root if self.project_root.byte_length() > 0 else String(".")
-        )
+        """Installs a workspace-scoped fail-closed `HotReloadTrustPolicy` on `self.hot_reload_host` (`#025`).
+
+        Never adds bare `.` (arbitrary CWD) to `trusted_roots`: when `workspace_root` / `project_root`
+        is empty or `.`, trusts only explicit workspace/plugin subdirectories (`build`, `plugins`).
+        """
+        var root = workspace_root if workspace_root.byte_length() > 0 else self.project_root
         var policy = HotReloadTrustPolicy(
             enabled=True,
             require_signature=require_signature,
             ed25519_public_key_hex=ed25519_public_key_hex,
         )
-        policy.add_trusted_root(root)
-        if self.project_root.byte_length() > 0 and self.project_root != root:
+        if root.byte_length() > 0 and root != ".":
+            policy.add_trusted_root(root)
+        else:
+            policy.add_trusted_root("build")
+            policy.add_trusted_root("plugins")
+        if (
+            self.project_root.byte_length() > 0
+            and self.project_root != "."
+            and self.project_root != root
+        ):
             policy.add_trusted_root(self.project_root)
         self.hot_reload_host.set_trust_policy(policy)
         self._hot_reload_policy_root = root

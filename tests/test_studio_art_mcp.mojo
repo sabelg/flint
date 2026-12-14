@@ -5,7 +5,7 @@ from std.ffi import external_call
 from std.math import abs, asin, atan2, isfinite
 from std.testing import assert_equal, assert_false, assert_true
 
-from flint.assets.image import decode_png
+from flint.assets.image import decode_png, write_png
 from flint.assets.json import parse_json
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, SkeletonComponent
 from flint.anim.pose import SkeletonInstance
@@ -1397,6 +1397,88 @@ def test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input() raises:
     assert_equal(hit_right, 0, "clicking far right of RTL text must hit logical start")
 
 
+def test_v14g_unrender_auto_seed_and_mp4_schemas() raises:
+    var ws = _make_tmp_dir("v14g_art_mcp")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=160,
+        height=120,
+        worker_threads=0,
+        project_root=ws,
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    mcp.initialized = True
+    mcp.set_gate_mode(MCP_GATE_AUTO)
+
+    # 1. #017: render.unrender_fit uses decode_image_auto + auto_seed_camera=True + seed_closed_loop_params_from_image
+    var img_w = 48
+    var img_h = 48
+    var px = List[UInt32](length=img_w * img_h, fill=UInt32(0xFF1A2230))
+    for y in range(8, 40):
+        for x in range(8, 40):
+            if ((x // 4) + (y // 4)) % 2 == 0:
+                px[y * img_w + x] = UInt32(0xFFD07040)
+            else:
+                px[y * img_w + x] = UInt32(0xFF5080B0)
+    var png_path = ws + "/unrender_ref.png"
+    assert_true(write_png(png_path, px, img_w, img_h))
+    var ur = _mcp_call(
+        mcp, studio, assets, pool, 401, "render.unrender_fit",
+        '{"image_path":"unrender_ref.png","mesh_preset":"box","iters":4,"auto_seed_camera":true}',
+    )
+    assert_true(
+        ur.find('"isError":false') >= 0 and (ur.find('\\"ok\\":true') >= 0 or ur.find('"ok":true') >= 0),
+        "#017: render.unrender_fit must succeed on workspace PNG via decode_image_auto: " + ur,
+    )
+    assert_true(
+        ur.find("auto_seed_camera") >= 0
+        and ur.find("camera_seeded") >= 0
+        and ur.find("detected_lines") >= 0
+        and ur.find("used_image") >= 0,
+        ur,
+    )
+
+    # 2. #105: studio.render_product_reel and studio.render_programmatic_video expose mp4_out, codec, use_avc1, mp4_with_audio, scene_path
+    var list_resp = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":402,"method":"tools/list","params":{}}',
+        studio, assets, pool,
+    )
+    var rb = List[UInt8](list_resp.as_bytes())
+    var ldoc = parse_json(rb)
+    assert_true(ldoc.valid and ldoc.root >= 0)
+    var tools_n = ldoc.object_get(ldoc.object_get(ldoc.root, "result"), "tools")
+    var n_tools = ldoc.array_size(tools_n)
+    var media_tools: List[String] = [
+        "studio.render_programmatic_video",
+        "studio.render_product_reel",
+    ]
+    var want_props: List[String] = [
+        "mp4_out",
+        "codec",
+        "use_avc1",
+        "mp4_with_audio",
+        "scene_path",
+    ]
+    for mi in range(len(media_tools)):
+        var mname = media_tools[mi]
+        var found_tool = False
+        for ti in range(n_tools):
+            var tn = ldoc.at(tools_n, ti)
+            if ldoc.text(ldoc.object_get(tn, "name"), "") == mname:
+                found_tool = True
+                var props_n = ldoc.object_get(ldoc.object_get(tn, "inputSchema"), "properties")
+                for pi in range(len(want_props)):
+                    assert_true(
+                        props_n >= 0 and ldoc.object_get(props_n, want_props[pi]) >= 0,
+                        "#105: " + mname + " schema missing " + want_props[pi],
+                    )
+                break
+        assert_true(found_tool, "#105: tools/list missing " + mname)
+
+
 def main() raises:
     test_art_mcp_tools_registered_and_mutating()
     print("[PASS] test_art_mcp_tools_registered_and_mutating")
@@ -1424,4 +1506,6 @@ def main() raises:
     print("[PASS] test_rgbmocap_studio_workflow_honest")
     test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input()
     print("[PASS] test_ui_scroll_view_flexbox_and_bidi_grapheme_text_input")
-    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E Regression Suite (13/13)")
+    test_v14g_unrender_auto_seed_and_mp4_schemas()
+    print("[PASS] test_v14g_unrender_auto_seed_and_mp4_schemas")
+    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G Regression Suite (14/14)")

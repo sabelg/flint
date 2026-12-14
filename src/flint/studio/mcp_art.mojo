@@ -13,6 +13,7 @@ from flint.assets.flpk_v3 import ASSET_KIND_MESH
 from flint.assets.glb_native import load_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import decode_png, encode_png, write_png
+from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.assets.mesh_builder import MeshBuilder
@@ -53,6 +54,7 @@ from flint.render.unrender_fit import (
     ClosedLoopSceneParams,
     optimize_unrender_closed_loop,
     render_closed_loop_hdr,
+    seed_closed_loop_params_from_image,
 )
 from flint.studio.flook_drawer import FlookDrawerState
 from flint.studio.picking import VISBUF_MESHLET_MASK, decode_visbuffer_pick, encode_visbuffer_words
@@ -1778,6 +1780,7 @@ def dispatch_mcp_art_tool(
         var h = max(16, min(128, doc.integer(doc.object_get(args_node, "height"), 32) if args_node >= 0 else 32))
         var iters = max(2, min(64, doc.integer(doc.object_get(args_node, "iters"), 12) if args_node >= 0 else 12))
         var use_6dof = doc.boolean(doc.object_get(args_node, "perspective_6dof"), True) if args_node >= 0 else True
+        var auto_seed = doc.boolean(doc.object_get(args_node, "auto_seed_camera"), True) if args_node >= 0 else True
         var fit_mesh = NativeMesh()
         if raw_glb.byte_length() > 0:
             try:
@@ -1794,18 +1797,43 @@ def dispatch_mcp_art_tool(
         else:
             fit_mesh = proc_sphere(Float32(0.6), 16, True)
 
+        var init_p = ClosedLoopSceneParams()
+        init_p.use_perspective_6dof = use_6dof
+        init_p.center_x = Float32(w) * Float32(0.5)
+        init_p.center_y = Float32(h) * Float32(0.5)
+        init_p.radius_px = Float32(min(w, h)) * Float32(0.32)
+
         var ref_hdr = List[Float32]()
         var ref_mask = List[UInt8]()
         var used_image = False
+        var camera_seeded = False
+        var detected_lines = 0
         if raw_img.byte_length() > 0:
             try:
                 var safe_i = _sanitize_workspace_path(workspace_root, raw_img, allow_root_dir=False)
                 var raw_b = read_bytes(safe_i)
-                var img = decode_png(raw_b, 128)
-                if not img.valid or img.width <= 0 or img.height <= 0:
-                    return (True, True, '{"ok":false,"error":"invalid PNG image_path"}')
+                var img = decode_image_auto(raw_b, maximum_size=256)
+                if not img.valid or img.width <= 0 or img.height <= 0 or len(img.pixels) < img.width * img.height:
+                    return (True, True, '{"ok":false,"error":"invalid image_path (expected PNG/JPEG)"}')
+                if auto_seed:
+                    var full_rgba = List[UInt8](capacity=img.width * img.height * 4)
+                    for pi in range(img.width * img.height):
+                        var px = img.pixels[pi]
+                        full_rgba.append(UInt8((px >> 16) & 255))
+                        full_rgba.append(UInt8((px >> 8) & 255))
+                        full_rgba.append(UInt8(px & 255))
+                        full_rgba.append(UInt8((px >> 24) & 255))
+                    var seeded = seed_closed_loop_params_from_image(full_rgba, img.width, img.height, init_p)
+                    camera_seeded = seeded[0]
+                    detected_lines = seeded[3]
+                    if seeded[0]:
+                        init_p = seeded[1]
+                        init_p.use_perspective_6dof = use_6dof
                 w = max(16, min(128, img.width))
                 h = max(16, min(128, img.height))
+                init_p.center_x = Float32(w) * Float32(0.5)
+                init_p.center_y = Float32(h) * Float32(0.5)
+                init_p.radius_px = Float32(min(w, h)) * Float32(0.32)
                 ref_hdr = List[Float32](capacity=w * h * 3)
                 ref_mask = List[UInt8](capacity=w * h)
                 var inv255 = Float32(1.0 / 255.0)
@@ -1826,11 +1854,6 @@ def dispatch_mcp_art_tool(
             except e:
                 return (True, True, '{"ok":false,"error":' + json_quote(String(e)) + "}")
 
-        var init_p = ClosedLoopSceneParams()
-        init_p.use_perspective_6dof = use_6dof
-        init_p.center_x = Float32(w) * Float32(0.5)
-        init_p.center_y = Float32(h) * Float32(0.5)
-        init_p.radius_px = Float32(min(w, h)) * Float32(0.32)
         if not used_image:
             # Synthesize deterministic shifted ground-truth target so closed-loop fit measurably reduces loss
             var gt_p = init_p
@@ -1844,7 +1867,16 @@ def dispatch_mcp_art_tool(
             ref_hdr = synth[0].copy()
             ref_mask = synth[1].copy()
 
-        var fit = optimize_unrender_closed_loop(ref_hdr, ref_mask, w, h, init_p, iters=iters, mesh=fit_mesh)
+        var fit = optimize_unrender_closed_loop(
+            ref_hdr,
+            ref_mask,
+            w,
+            h,
+            init_p,
+            iters=iters,
+            mesh=fit_mesh,
+            auto_seed_camera=auto_seed and not camera_seeded,
+        )
         var applied_eid = -1
         if args_node >= 0:
             var target_eid = _resolve_entity_ref(studio, doc, args_node)
@@ -1860,6 +1892,9 @@ def dispatch_mcp_art_tool(
             + ',"height":' + String(h)
             + ',"iterations":' + String(fit.iterations)
             + ',"perspective_6dof":' + ("true" if use_6dof else "false")
+            + ',"auto_seed_camera":' + ("true" if auto_seed else "false")
+            + ',"camera_seeded":' + ("true" if camera_seeded else "false")
+            + ',"detected_lines":' + String(detected_lines)
             + ',"used_image":' + ("true" if used_image else "false")
             + ',"initial_loss":' + _fmt_json_f64(Float64(fit.initial_loss))
             + ',"final_loss":' + _fmt_json_f64(Float64(fit.final_loss))

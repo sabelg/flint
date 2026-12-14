@@ -14,14 +14,23 @@ from std.math import isfinite, max, min
 from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote
 from flint.devtools.tweaks import TweakPanel
+from flint.ecs.entity import Entity
 from flint.ecs.world import World
 from flint.net.coop_oplog import (
     CoopPeerPresence,
     EDLT_V2_MTU_BYTES,
+    OP_CAP_ALL,
+    decode_edlt_v2_batch,
 )
-from flint.net.socket_udp import DatagramView, NetEndpoint, UdpSocket
+from flint.net.crypto import AeadKey
+from flint.net.hub import NetHub
+from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport, UdpSocket
 from flint.studio.studio_scene_io import StudioArtEnvState
-from flint.studio.studio_undo import StudioCoopBridge
+from flint.studio.studio_undo import (
+    StudioCoopBridge,
+    apply_coop_edlt_v2_to_world,
+    establish_coop_noise_pfs_pair,
+)
 
 comptime COOP_PRESENCE_INTERVAL_SEC: Float32 = 0.05  # 20 Hz viewport presence heartbeat
 comptime _FLCP_B0: UInt8 = 0x46  # 'F'
@@ -173,6 +182,10 @@ struct StudioCoopTransport(Movable):
     var presence_sent: Int
     var presence_received: Int
     var last_applied_env_patch: String
+    var noise_pfs_required: Bool
+    var enforce_ownership_on_noise_pfs: Bool
+    var authenticated_ops_applied: Int
+    var unauthenticated_packets_dropped: Int
 
     def __init__(out self):
         self.socket = UdpSocket()
@@ -185,6 +198,30 @@ struct StudioCoopTransport(Movable):
         self.presence_sent = 0
         self.presence_received = 0
         self.last_applied_env_patch = String("")
+        self.noise_pfs_required = False
+        self.enforce_ownership_on_noise_pfs = True
+        self.authenticated_ops_applied = 0
+        self.unauthenticated_packets_dropped = 0
+
+    def install_noise_pfs_session(
+        mut self,
+        mut bridge: StudioCoopBridge,
+        tx_key: AeadKey,
+        rx_key: AeadKey,
+        remote_peer_id: UInt16,
+        remote_auth_client_id: UInt64,
+        caps: UInt32 = OP_CAP_ALL,
+        enforce_ownership: Bool = True,
+    ):
+        """Installs a fail-closed Noise-PFS AEAD session on `bridge` and this transport (`#094`),
+        defaulting `enforce_ownership = True` and `enforce_capabilities = True`."""
+        bridge.install_noise_pfs_session(
+            tx_key, rx_key, remote_peer_id, remote_auth_client_id, caps
+        )
+        bridge.oplog.enforce_capabilities = True
+        bridge.oplog.enforce_ownership = enforce_ownership
+        self.noise_pfs_required = True
+        self.enforce_ownership_on_noise_pfs = enforce_ownership
 
     def bind_local(mut self, port: Int = 0, loopback_only: Bool = True) -> Bool:
         """Binds the non-blocking UDP co-op socket on `port` (`0` = OS-assigned ephemeral port)."""
@@ -267,8 +304,135 @@ struct StudioCoopTransport(Movable):
                 self.presence_received += 1
                 pres_rx += 1
             else:
-                remote_ops += bridge.ingest_remote_batch(world, pkt, now_ms)
+                if self.noise_pfs_required and not bridge.noise_pfs_enabled:
+                    self.unauthenticated_packets_dropped += 1
+                    continue
+                if bridge.noise_pfs_enabled:
+                    bridge.oplog.enforce_capabilities = True
+                    if self.enforce_ownership_on_noise_pfs:
+                        bridge.oplog.enforce_ownership = True
+                var n_app = bridge.ingest_remote_batch(world, pkt, now_ms)
+                remote_ops += n_app
+                if bridge.noise_pfs_enabled:
+                    self.authenticated_ops_applied += n_app
         return (sent_batches, remote_ops, pres_rx)
 
     def __deinit__(deinit self):
         self.close()
+
+
+def establish_coop_noise_pfs_transport_pair(
+    mut bridge_a: StudioCoopBridge,
+    mut transport_a: StudioCoopTransport,
+    mut bridge_b: StudioCoopBridge,
+    mut transport_b: StudioCoopTransport,
+    static_priv_a: List[UInt8],
+    static_priv_b: List[UInt8],
+    ed_seed_a: List[UInt8] = List[UInt8](),
+    ed_seed_b: List[UInt8] = List[UInt8](),
+    caps_for_a: UInt32 = OP_CAP_ALL,
+    caps_for_b: UInt32 = OP_CAP_ALL,
+    enforce_ownership: Bool = True,
+) -> Bool:
+    """Runs a mutual Noise-PFS handshake across `(bridge_a, transport_a)` and `(bridge_b, transport_b)`
+    and enforces `enforce_ownership = True` + fail-closed `apply_remote_authenticated` by default (`#094`)."""
+    if not establish_coop_noise_pfs_pair(
+        bridge_a,
+        bridge_b,
+        static_priv_a,
+        static_priv_b,
+        ed_seed_a,
+        ed_seed_b,
+        caps_for_a,
+        caps_for_b,
+    ):
+        return False
+    bridge_a.oplog.enforce_capabilities = True
+    bridge_b.oplog.enforce_capabilities = True
+    bridge_a.oplog.enforce_ownership = enforce_ownership
+    bridge_b.oplog.enforce_ownership = enforce_ownership
+    transport_a.noise_pfs_required = True
+    transport_b.noise_pfs_required = True
+    transport_a.enforce_ownership_on_noise_pfs = enforce_ownership
+    transport_b.enforce_ownership_on_noise_pfs = enforce_ownership
+    return True
+
+
+def pump_nethub_coop_authenticated[
+    T: NetTransport & Deinitable
+](
+    mut hub: NetHub[T],
+    mut bridge: StudioCoopBridge,
+    mut world: World,
+    now_ms: UInt64,
+    enforce_ownership: Bool = True,
+    mtu_bytes: Int = EDLT_V2_MTU_BYTES,
+) -> Tuple[Int, Int, Int]:
+    """Pumps `StudioCoopBridge` over a Noise-PFS authenticated `NetHub[T]` (`#094`),
+    routing every inbound `EDLT` v2 op strictly through `CoopOpLog.apply_remote_authenticated`
+    using the transport-verified `hub.peer_client_id(cid)` with `enforce_ownership = True` by default.
+
+    Returns `(batches_sent, authenticated_ops_applied, rejected_ops)`.
+    """
+    hub.poll(Float64(now_ms))
+    bridge.oplog.enforce_capabilities = True
+    bridge.oplog.enforce_ownership = enforce_ownership
+
+    var sent_batches = 0
+    var batches = bridge.drain_outbound_batches(mtu_bytes)
+    for bi in range(len(batches)):
+        var sent_any = False
+        for cid in range(len(hub.chans)):
+            if not hub.is_open(cid):
+                continue
+            if hub.peer_client_id(cid) == UInt64(0):
+                continue
+            if hub.send_reliable(cid, batches[bi]):
+                sent_any = True
+        if sent_any:
+            sent_batches += 1
+    if sent_batches > 0:
+        hub.poll(Float64(now_ms))
+
+    var applied = 0
+    var rejected = 0
+    for cid in range(len(hub.chans)):
+        if not hub.is_open(cid):
+            continue
+        var auth_cid = hub.peer_client_id(cid)
+        while True:
+            var msg = hub.pop_reliable(cid)
+            if not msg[0]:
+                break
+            if auth_cid == UInt64(0):
+                bridge.noise_auth_rejected += 1
+                rejected += 1
+                continue
+            ref pkt = msg[1]
+            var dec_pres = decode_coop_presence_packet(pkt)
+            if dec_pres[0]:
+                bridge.upsert_remote_presence(dec_pres[1])
+                continue
+            # If the bridge itself sealed an FNCP envelope, ingest via Noise-PFS path
+            if bridge.noise_pfs_enabled and len(pkt) >= 4 and pkt[0] == UInt8(0x46) and pkt[1] == UInt8(0x4E):
+                var n_app = bridge.ingest_remote_batch(world, pkt, now_ms)
+                applied += n_app
+                if n_app == 0:
+                    rejected += 1
+                continue
+            # Otherwise verify each EDLT v2 op strictly against NetHub's authenticated client_id
+            var ops = decode_edlt_v2_batch(pkt)
+            for oi in range(len(ops)):
+                ref op = ops[oi]
+                if not bridge.oplog.apply_remote_authenticated(op, auth_cid, now_ms):
+                    bridge.noise_auth_rejected += 1
+                    rejected += 1
+                    continue
+                bridge.remote_ops_applied += 1
+                var e_bits_opt = bridge.coop_to_entity.get(op.entity_id)
+                if e_bits_opt:
+                    var eh = Entity.from_bits(e_bits_opt.value())
+                    if world.is_alive(eh):
+                        _ = apply_coop_edlt_v2_to_world(world, eh, op)
+                applied += 1
+    return (sent_batches, applied, rejected)

@@ -1157,6 +1157,27 @@ struct DirectorGraph(Copyable, Movable, Resource):
                 return False
         return True
 
+    def cancel_running_siblings(mut self, exclude_stage_id: Int = -1) -> List[Int]:
+        """Cancels all sibling `NODE_RUNNING` stages (releasing their domain locks and invalidating
+        their bound sessions) when a critic gate rolls back to a previous world checkpoint (`#089`).
+
+        Cancelled sibling stages return to `NODE_PENDING` so they can be cleanly re-dispatched after
+        the rollback/retry completes without mutating the reverted checkpoint.
+        """
+        var cancelled = List[Int]()
+        for i in range(len(self.nodes)):
+            if self.nodes[i].status == NODE_RUNNING and self.nodes[i].stage_id != exclude_stage_id:
+                var sid = self.nodes[i].stage_id
+                self.nodes[i].status = NODE_PENDING
+                self.nodes[i].session_id = String("")
+                self.nodes[i].last_error = String("cancelled due to sibling stage critic rollback")
+                cancelled.append(sid)
+                for si in range(len(self.sessions)):
+                    if self.sessions[si].stage_id == sid:
+                        self.sessions[si].peer_pid = -1
+                        self.sessions[si].secret_fd = -1
+        return cancelled^
+
     def complete_stage(
         mut self,
         stage_id: Int,
@@ -1186,7 +1207,9 @@ struct DirectorGraph(Copyable, Movable, Resource):
             self.active_stage = nxt
             return (True, nxt, "stage " + self.nodes[ni].name + " passed critic gate")
 
-        # Critic rejected: rollback to stage boundary and route retry if budget allows
+        # Critic rejected: rollback to stage boundary, cancel any concurrently running sibling stages
+        # so they cannot mutate the reverted checkpoint (#089), and route retry if budget allows
+        _ = self.cancel_running_siblings(stage_id)
         self.nodes[ni].status = NODE_ROLLED_BACK
         self.nodes[ni].retries_used += 1
         self.nodes[ni].last_remediations = verdict.remediation.copy()

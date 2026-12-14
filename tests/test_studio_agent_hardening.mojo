@@ -1194,6 +1194,79 @@ def test_v13g_fifo_director_critic_queue() raises:
     assert_equal(empty_pop[1], UInt32(0))
 
 
+def test_v14g_concurrent_director_dispatch_and_sibling_rollback_cancel() raises:
+    print("  [13/13] v14-G (#089): Concurrent dispatch_director_ready_stages() & sibling acp_pool cancellation on critic rollback...")
+    var studio = FlintStudioState(headless=True)
+    _ = studio.spawn_entity("CourtyardFloor", Vec3(0.0, 0.0, 0.0))
+    studio.agent_runtime.configure_acp("/bin/true", ".")
+
+    # Plan concurrent_studio_pipeline: stage 0 (Layout) -> parallel [LookDev (1), Audio (4), Gameplay (2)] disjoint domains!
+    var dag = DirectorGraph.concurrent_studio_pipeline("v14g concurrent test", workspace_trusted=True)
+    # Mark stage 0 passed so LookDev, Audio & Gameplay are ALL ready concurrently
+    dag.nodes[0].status = 2  # NODE_PASSED
+    var ready = dag.ready_stages()
+    assert_equal(len(ready), 3, "LookDev, Audio & Gameplay stages must all be ready concurrently")
+    studio.app.insert_resource(dag^)
+
+    var launched = studio.dispatch_director_ready_stages()
+    assert_equal(launched, 3, "dispatch_director_ready_stages must launch ALL 3 disjoint ready stages concurrently")
+    var d_ptr = studio.app.resources.get_ptr[DirectorGraph]()
+    assert_true(Bool(d_ptr))
+    assert_equal(len(d_ptr.value()[unsafe_offset=0].running_stages()), 3, "3 stages must be NODE_RUNNING concurrently")
+    assert_true(studio.agent_runtime.pool_size() >= 3, "acp_pool must allocate distinct slots for concurrent stages")
+
+    # Identify agent IDs for stage 1 and sibling stage 2 in acp_pool
+    var aid_s1 = UInt32(0)
+    var aid_s2 = UInt32(0)
+    for i in range(len(studio.agent_runtime.acp_pool)):
+        if studio.agent_runtime.acp_pool[i].stage_id == 1:
+            aid_s1 = studio.agent_runtime.acp_pool[i].agent_id
+        elif studio.agent_runtime.acp_pool[i].stage_id == 2:
+            aid_s2 = studio.agent_runtime.acp_pool[i].agent_id
+            studio.agent_runtime.acp_pool[i].pending_prompt = "stale sibling mutation"
+    assert_true(aid_s1 != UInt32(0) and aid_s2 != UInt32(0) and aid_s1 != aid_s2)
+
+    # Enqueue BOTH stage 1 and sibling stage 2 on pending_critic_agent_ids, then fail stage 1's critic gate!
+    studio.agent_runtime.enqueue_critic_target(aid_s1, "end_turn")
+    studio.agent_runtime.enqueue_critic_target(aid_s2, "end_turn")
+    assert_equal(len(studio.agent_runtime.pending_critic_agent_ids), 2)
+
+    var critic = AgentCritic()
+    var toasts = ToastManager()
+    var bad_metrics = CriticMetrics()
+    bad_metrics.playtest_violations = 3
+    bad_metrics.state_hash = studio.state_hash()
+    var px = List[UInt32](length=8 * 8, fill=UInt32(0xFF4488CC))
+    var d_mut = studio.app.resources.get_ptr_mut[DirectorGraph]()
+    assert_true(Bool(d_mut))
+    var ev_res = studio.agent_runtime.evaluate_post_turn_critic(
+        critic, bad_metrics, px, 8, 8, d_mut.value()[unsafe_offset=0], True, toasts
+    )
+    assert_false(ev_res[0].passed, "critic gate must fail when playtest_violations > 0")
+    assert_equal(
+        len(studio.agent_runtime.pending_critic_agent_ids),
+        0,
+        "sibling rollback must purge ALL queued pending_critic_agent_ids",
+    )
+    assert_false(studio.agent_runtime.has_pending_critic())
+    assert_true(
+        studio.agent_runtime.last_rollback_cancelled_slots >= 2,
+        "all sibling running acp_pool slots must be cancelled on critic rollback",
+    )
+    assert_equal(
+        len(d_mut.value()[unsafe_offset=0].running_stages()),
+        0,
+        "sibling NODE_RUNNING stages must be cancelled back to NODE_PENDING on rollback",
+    )
+    for i in range(len(studio.agent_runtime.acp_pool)):
+        if studio.agent_runtime.acp_pool[i].agent_id == aid_s2:
+            assert_equal(studio.agent_runtime.acp_pool[i].stage_id, -1, "cancelled sibling slot must unbind stage_id")
+            assert_equal(studio.agent_runtime.acp_pool[i].pending_prompt, "", "cancelled sibling slot must clear pending_prompt")
+            assert_false(studio.agent_runtime.acp_pool[i].client.active(), "cancelled sibling slot process must be stopped")
+    studio.close_director_secret_fds()
+    studio.agent_runtime.stop_all_pooled_slots()
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -1210,4 +1283,5 @@ def main() raises:
     test_v8_agent_memory_director_critic_and_mcp_tracks()
     test_v9_explainer_mcp_cad_and_live_scene()
     test_v13g_fifo_director_critic_queue()
-    print("[PASS] All 12 agent hardening + v8 + v9 + v13-G suites PASSED!")
+    test_v14g_concurrent_director_dispatch_and_sibling_rollback_cancel()
+    print("[PASS] All 13 agent hardening + v8 + v9 + v13-G + v14-G suites PASSED!")

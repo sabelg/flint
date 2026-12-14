@@ -108,6 +108,7 @@ from flint.studio.agent_director import (
     ARTIFACT_SCENE_DIGEST,
     DirectorArtifact,
     DirectorGraph,
+    close_hmac_secret_fd,
 )
 from flint.studio.agent_launch import (
     AGENT_SOURCE_NONE,
@@ -545,6 +546,8 @@ struct StudioAgentRuntime(Movable):
     var last_auth_stage_id: Int
     var last_auth_secret: String
     var has_pending_mcp_auth_binding: Bool
+    var last_rollback_cancelled_agents: List[UInt32]
+    var last_rollback_cancelled_slots: Int
 
     def __init__(out self):
         self.agent_label = String()
@@ -578,6 +581,8 @@ struct StudioAgentRuntime(Movable):
         self.last_auth_stage_id = -1
         self.last_auth_secret = String("")
         self.has_pending_mcp_auth_binding = False
+        self.last_rollback_cancelled_agents = List[UInt32]()
+        self.last_rollback_cancelled_slots = 0
         self.acp_agent_id = 0
         self.acp_command = String()
         self.acp_source = AGENT_SOURCE_NONE
@@ -984,6 +989,63 @@ struct StudioAgentRuntime(Movable):
                 return self.acp_pool[i].stage_id
         return -1
 
+    def cancel_and_purge_sibling_slots(
+        mut self,
+        mut director: DirectorGraph,
+        has_director: Bool,
+        triggered_stage_id: Int = -1,
+        triggered_agent_id: UInt32 = UInt32(0),
+    ) -> List[UInt32]:
+        """Cancels and purges all sibling running `acp_pool` slots and queued `pending_critic_agent_ids`
+        when a critic gate triggers a stage rollback to a previous world checkpoint (`#089`), ensuring
+        no sibling agent mutates the reverted checkpoint."""
+        var cancelled_agents = List[UInt32]()
+        var cancelled_slots = 0
+        if has_director:
+            _ = director.cancel_running_siblings(triggered_stage_id)
+        for i in range(len(self.acp_pool)):
+            var slot_sid = self.acp_pool[i].stage_id
+            var slot_aid = self.acp_pool[i].agent_id
+            var is_sibling = (slot_sid >= 0 and slot_sid != triggered_stage_id) or (
+                triggered_agent_id != UInt32(0)
+                and slot_aid != UInt32(0)
+                and slot_aid != triggered_agent_id
+                and (self.acp_pool[i].client.active() or self.acp_pool[i].pending_prompt.byte_length() > 0)
+            )
+            if not is_sibling:
+                continue
+            if self.acp_pool[i].client.active():
+                self.acp_pool[i].client.stop()
+            if self.acp_pool[i].secret_fd >= 0:
+                close_hmac_secret_fd(self.acp_pool[i].secret_fd)
+                self.acp_pool[i].secret_fd = -1
+            self.acp_pool[i].pending_prompt = String()
+            self.acp_pool[i].swallow_done = 0
+            self.acp_pool[i].swallowed_prompt_id = -1
+            self.acp_pool[i].stage_id = -1
+            self.acp_pool[i].session_id = String()
+            if slot_aid != UInt32(0):
+                self._clear_followups_for_agent(slot_aid)
+                cancelled_agents.append(slot_aid)
+            cancelled_slots += 1
+        # Purge all queued sibling critic turns so no stale completion runs against the reverted checkpoint
+        for qi in range(len(self.pending_critic_agent_ids)):
+            var qaid = self.pending_critic_agent_ids[qi]
+            if qaid != UInt32(0) and qaid != triggered_agent_id:
+                var dup = False
+                for ci in range(len(cancelled_agents)):
+                    if cancelled_agents[ci] == qaid:
+                        dup = True
+                        break
+                if not dup:
+                    cancelled_agents.append(qaid)
+        self.pending_critic_agent_ids.clear()
+        self.pending_critic_reasons.clear()
+        self.auto_critic_pending = False
+        self.last_rollback_cancelled_agents = cancelled_agents.copy()
+        self.last_rollback_cancelled_slots = cancelled_slots
+        return cancelled_agents^
+
     def evaluate_post_turn_critic(
         mut self,
         mut critic: AgentCritic,
@@ -997,22 +1059,28 @@ struct StudioAgentRuntime(Movable):
     ) -> Tuple[CriticVerdict, Int, UInt64, Int]:
         """Runs post-turn `AgentCritic.evaluate()` for the next FIFO completed agent turn (`#089`),
         mapping `acp_pool[i].agent_id -> stage_id` so concurrent Director stage completions are
-        never misattributed.
+        never misattributed. On critic rollback, cancels and purges all sibling running `acp_pool`
+        slots and queued `pending_critic_agent_ids`.
 
         Returns `(verdict, next_stage_id, rollback_tx_id, rollback_step_id)`.
         """
+        self.last_rollback_cancelled_agents.clear()
+        self.last_rollback_cancelled_slots = 0
         var popped = self.pop_next_critic_target()
         var target_aid = popped[1] if popped[0] else UInt32(0)
         var verdict = critic.evaluate(metrics, current_pixels, w, h)
         var next_stage = -1
         var rb_tx = critic.baseline_tx_id
         var rb_step = critic.baseline_step_id
+        var triggered_rollback = (not verdict.passed) and verdict.should_rollback
+        var resolved_sid = -1
         if has_director:
             var sid = self.stage_id_for_agent_id(target_aid)
             if sid < 0:
                 sid = director.active_running_stage()
             if sid < 0:
                 sid = self.active_director_stage
+            resolved_sid = sid
             if sid >= 0:
                 var cp = director.stage_checkpoint(sid)
                 if cp[0] != UInt64(0):
@@ -1033,7 +1101,10 @@ struct StudioAgentRuntime(Movable):
                 if comp[0]:
                     _ = toasts.push(TOAST_SUCCESS, "Director Stage Passed", comp[2])
                 else:
+                    triggered_rollback = True
                     _ = toasts.push(TOAST_WARN, "Director Stage Rolled Back", comp[2])
+        if triggered_rollback:
+            _ = self.cancel_and_purge_sibling_slots(director, has_director, resolved_sid, target_aid)
         return (verdict^, next_stage, rb_tx, rb_step)
 
     def submit_prompt(
