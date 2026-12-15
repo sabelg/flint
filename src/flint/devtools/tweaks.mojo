@@ -44,7 +44,7 @@ from flint.core.cvars import (
 from flint.core.math import Vec3
 from flint.ecs.world import comp_hash64
 from flint.platform.input import InputState
-from flint.platform.os import read_bytes, write_bytes
+from flint.platform.os import read_bytes, write_file_durable
 from flint.render.font import SdfFont, bitmap_glyph
 from flint.render.simd_canvas import SimdCanvas
 from flint.ui.draw_list import UiDrawList
@@ -718,7 +718,7 @@ struct TweakPanel(Resource, Movable):
     def save(mut self) -> Bool:
         var body = self.text()
         var bytes = List[UInt8](body.as_bytes())
-        var ok = write_bytes(self.path, bytes)
+        var ok = write_file_durable(self.path, bytes)
         if ok:
             self._say("Saved to " + self.path, _COL_OK)
         else:

@@ -117,10 +117,25 @@ from flint.core.build_info import (
     parse_pe_flint_stamp,
 )
 from flint.devtools.overlays import console_caret_x
+from flint.devtools.tweaks import TweakPanel
+from flint.input.input_map import (
+    ACTION_AXIS1D,
+    ACTION_AXIS2D,
+    ACTION_BOOL,
+    BIND_MOUSE_BUTTON,
+    BIND_PAD_AXIS_1D,
+    BIND_PAD_BUTTON,
+    BIND_PAD_STICK_2D,
+    INPUT_DEV_KBM,
+    INPUT_DEV_SWITCH,
+    InputContext,
+    InputMap,
+)
 from flint.platform.android_window import (
     ANDROID_AUDIOFOCUS_GAIN,
     ANDROID_AUDIOFOCUS_LOSS,
     AndroidWindow,
+    _android_cb_on_native_window_resized,
     android_bridge_reset,
     android_keycode_to_unicode_fallback,
     encode_unicode_codepoint_utf8,
@@ -128,7 +143,12 @@ from flint.platform.android_window import (
     flint_android_on_ime_delete_backward,
     flint_android_on_ime_text_commit,
 )
-from flint.platform.input import InputState
+from flint.platform.input import (
+    InputState,
+    PAD_AXIS_LT,
+    PAD_LEFT_STICK,
+    PAD_RIGHT_STICK,
+)
 from flint.platform.ios_window import (
     AV_AUDIO_INTERRUPTION_BEGAN,
     AV_AUDIO_INTERRUPTION_ENDED,
@@ -136,17 +156,40 @@ from flint.platform.ios_window import (
     _ios_imp_delete_backward,
     ios_bridge_reset,
 )
+from flint.platform.macos_window import CocoaWindow
 from flint.platform.speech import SpeechQueueResource
 from flint.platform.traits import (
     AUDIO_INTERRUPTION_BEGAN,
     AUDIO_INTERRUPTION_ENDED,
     LIFECYCLE_AUDIO_INTERRUPTION,
+    LIFECYCLE_SURFACE_RESTORED,
     SafeAreaInsets,
     VirtualKeyboardConfig,
 )
 from flint.render.render_world import ScalableRenderer
+from flint.ui.button_glyphs import (
+    BUTTON_LEFT_STICK_PRESS,
+    BUTTON_LT,
+    BUTTON_RIGHT_STICK,
+    BUTTON_RIGHT_STICK_PRESS,
+    PAD_LAYOUT_SWITCH,
+    resolve_button_glyph_from_input_map,
+)
 from flint.ui.context import RectF
-from flint.ui.hud import COLORBLIND_TRITAN
+from flint.ui.hud import COLORBLIND_DEUTAN, COLORBLIND_TRITAN
+from flint.wasm.world_runtime import (
+    WasmWorldRuntime,
+    flint_speech_clear,
+    flint_speech_enqueue,
+    flint_speech_interrupt_flag,
+    flint_speech_poll,
+    flint_speech_rate,
+    flint_speech_seq,
+    flint_world_clear_haptic_rumble,
+    flint_world_consume_haptic_rumble,
+    flint_world_get_haptic_rumble,
+    flint_world_set_haptic_rumble,
+)
 from flint.app.settings import GameSettings, QUALITY_LOW, QUALITY_ULTRA
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.checkpoint import (
@@ -4111,6 +4154,7 @@ def test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile() 
     assert_true(make_dirs(cfg_dir))
     var con_cfg = cfg_dir + "/console_cvars.cfg"
     var cv_con = CVarRegistry()
+    cv_con.register_archive_commands(con_cfg)
     var h_arch = cv_con.register_int("user.v14b_vol", 42, 0, 100, CVAR_FLAG_ARCHIVE, "archived volume")
     _ = cv_con.set_int(h_arch, 77)
     var con = DevConsole()
@@ -4940,6 +4984,262 @@ def test_pillar17_v16b_mobile_interruption_ime_unknown_bag_flight_recorder_cvars
     print("  [PASS] (17) v16-B: Mobile Audio Interruption & IME Parity (#032), Lossless UnknownFieldBag (#023), 8 KiB T_FLIGHT_RECORDER (#024), CVar Hygiene & Caret (#026), flint.toml pubkey (#025) & ui.screen_reader (#099)")
 
 
+def test_pillar18_v17b_console_a11y_settings_retina_mobile_wasm_glyphs() raises:
+    var pid = Int(external_call["getpid", Int32]())
+
+    # 1. (#026) DevConsole `save_cvars` routes through path-bound `_cmd_save_cvars` (no hardcoded branch / duplicate completion)
+    var dir18 = "/tmp/flint_v17b_" + String(pid)
+    assert_true(make_dirs(dir18))
+    var bound_cfg = dir18 + "/path_bound_cvars.cfg"
+    _ = remove_file(bound_cfg)
+    var cv18 = CVarRegistry()
+    cv18.register_archive_commands(bound_cfg)
+    var h_dev_tag = cv18.register_int("dev.v17b_ticks", 10, 1, 500, CVAR_FLAG_ARCHIVE, "v17b dev ticks")
+    _ = cv18.set_int(h_dev_tag, 240)
+    var con18 = DevConsole()
+    con18.line = "save_cv"
+    con18.complete(cv18)
+    assert_equal(con18.line, "save_cvars ")
+    # Submit bare `save_cvars` (NO explicit path arg) -> must write to `bound_cfg`, NOT hardcoded `"cvars.cfg"`!
+    con18.line = "save_cvars"
+    con18.submit(cv18)
+    assert_true(file_size(bound_cfg) > 0)
+    var cv18_reload = CVarRegistry()
+    var h_dev_tag2 = cv18_reload.register_int("dev.v17b_ticks", 10, 1, 500, CVAR_FLAG_ARCHIVE, "v17b dev ticks")
+    assert_true(cv18_reload.load_archive(bound_cfg) >= 1)
+    assert_equal(cv18_reload.get_int(h_dev_tag2), 240)
+    _ = remove_file(bound_cfg)
+
+    # 2. (#026) GameSettings drops CVAR_FLAG_ARCHIVE, persists all 5 ui.* a11y settings + TweakPanel durable save
+    var gs = GameSettings("v17b_a11y_" + String(pid))
+    gs.text_scale = Float32(1.5)
+    gs.hud_scale = Float32(1.25)
+    gs.high_contrast = True
+    gs.colorblind_mode = COLORBLIND_DEUTAN
+    gs.screen_reader = True
+    gs.language = "ja"
+    var gs_json = gs.to_json()
+    var gs_parsed = GameSettings("v17b_a11y_parsed")
+    assert_true(gs_parsed.apply_json(gs_json))
+    assert_true(abs(gs_parsed.text_scale - Float32(1.5)) < Float32(1e-3))
+    assert_true(abs(gs_parsed.hud_scale - Float32(1.25)) < Float32(1e-3))
+    assert_true(gs_parsed.high_contrast)
+    assert_equal(gs_parsed.colorblind_mode, COLORBLIND_DEUTAN)
+    assert_true(gs_parsed.screen_reader)
+    assert_equal(gs_parsed.language, "ja")
+
+    var cv_set = CVarRegistry()
+    gs.register_and_sync_cvars(cv_set)
+    # Every GameSettings CVar must carry CVAR_FLAG_USER_SETTING and NEVER CVAR_FLAG_ARCHIVE
+    for cname in [
+        String("video.width"),
+        String("audio.master"),
+        String("ui.language"),
+        String("ui.locale"),
+        String("ui.text_scale"),
+        String("ui.hud_scale"),
+        String("ui.high_contrast"),
+        String("ui.colorblind_mode"),
+        String("ui.screen_reader"),
+    ]:
+        var h = cv_set.find_handle(cname)
+        assert_true(h.valid())
+        assert_equal(cv_set.metas[h.index].flags & CVAR_FLAG_ARCHIVE, 0)
+        assert_true((cv_set.metas[h.index].flags & CVAR_FLAG_USER_SETTING) != 0)
+
+    # Mutating all 5 ui.* accessibility CVars pulls cleanly into GameSettings
+    _ = cv_set.set_float(cv_set.find_handle("ui.text_scale"), Float32(1.75))
+    _ = cv_set.set_float(cv_set.find_handle("ui.hud_scale"), Float32(1.5))
+    _ = cv_set.set_bool(cv_set.find_handle("ui.high_contrast"), False)
+    _ = cv_set.set_int(cv_set.find_handle("ui.colorblind_mode"), COLORBLIND_TRITAN)
+    _ = cv_set.set_bool(cv_set.find_handle("ui.screen_reader"), False)
+    _ = cv_set.set_string(cv_set.find_handle("ui.locale"), "de")
+    assert_true(gs.pull_from_cvars(cv_set))
+    assert_true(abs(gs.text_scale - Float32(1.75)) < Float32(1e-3))
+    assert_true(abs(gs.hud_scale - Float32(1.5)) < Float32(1e-3))
+    assert_false(gs.high_contrast)
+    assert_equal(gs.colorblind_mode, COLORBLIND_TRITAN)
+    assert_false(gs.screen_reader)
+    assert_equal(gs.language, "de")
+
+    # TweakPanel.save durable write
+    var tw_path = dir18 + "/tweaks_durable.cfg"
+    _ = remove_file(tw_path)
+    var tw = TweakPanel(path=tw_path)
+    _ = tw.number("camera.fov", Float32(75.0), Float32(45.0), Float32(110.0))
+    assert_true(tw.save())
+    assert_true(file_size(tw_path) > 0)
+    var tw2 = TweakPanel(path=tw_path)
+    _ = tw2.number("camera.fov", Float32(60.0), Float32(45.0), Float32(110.0))
+    assert_equal(tw2.load(), 1)
+    assert_true(abs(tw2.get("camera.fov") - Float32(75.0)) < Float32(1e-2))
+    _ = remove_file(tw_path)
+
+    # 3. (#031) macOS Retina logical-vs-physical resize thrashing fix in GameSettings.apply_window
+    var win_res = WindowStateResource(headless=False, width=2560, height=1440, title="retina-test")
+    var cocoa = CocoaWindow()
+    cocoa.width = 1280
+    cocoa.height = 720
+    cocoa.backing_scale = Float32(2.0)
+    win_res.macos_windows.append(cocoa^)
+    var ret_settings = GameSettings("retina")
+    ret_settings.width = 1280
+    ret_settings.height = 720
+    var vsync_flag = True
+    _ = ret_settings.apply_window(win_res, vsync_flag)
+    assert_equal(win_res.width, 2560)
+    assert_equal(win_res.height, 1440)
+    assert_false(win_res.resized)
+    assert_true(abs(win_res.content_scale - Float32(2.0)) < Float32(1e-3))
+    # Resize to 1600x900 logical -> 3200x1800 physical once, then steady on frame 2
+    ret_settings.width = 1600
+    ret_settings.height = 900
+    _ = ret_settings.apply_window(win_res, vsync_flag)
+    assert_equal(win_res.width, 3200)
+    assert_equal(win_res.height, 1800)
+    assert_true(win_res.resized)
+    win_res.resized = False
+    _ = ret_settings.apply_window(win_res, vsync_flag)
+    assert_equal(win_res.width, 3200)
+    assert_equal(win_res.height, 1800)
+    assert_false(win_res.resized)
+
+    # 4. (#032) Android/iOS clipboard bridges + ANativeWindow resize swapchain recreation signaling
+    android_bridge_reset()
+    var aw = AndroidWindow()
+    aw.set_clipboard("flint-android-clip")
+    assert_equal(aw.get_clipboard(), "flint-android-clip")
+    aw.on_native_window_created(UInt64(0x1000), 1080, 2400)
+    _ = aw.poll_lifecycle_event()
+    assert_false(aw.swapchain_needs_recreate)
+    aw.on_native_window_resized(UInt64(0x1000), 2400, 1080)
+    assert_true(aw.swapchain_needs_recreate)
+    assert_equal(aw.resize_event_count, 1)
+    assert_equal(aw.width, 2400)
+    assert_equal(aw.height, 1080)
+    var r_lc = aw.poll_lifecycle_event()
+    assert_equal(r_lc.kind, LIFECYCLE_SURFACE_RESTORED)
+    assert_equal(r_lc.reason_code, 1)
+    assert_true(aw.consume_swapchain_recreate())
+    assert_false(aw.consume_swapchain_recreate())
+    # Also verify ANativeActivity callback bit 4 dispatches on_native_window_resized
+    _android_cb_on_native_window_resized(UInt64(0x2000), UInt64(0x1000))
+    aw.sync_native_activity_bridge()
+    assert_true(aw.swapchain_needs_recreate)
+    assert_equal(aw.resize_event_count, 2)
+    android_bridge_reset()
+
+    ios_bridge_reset()
+    var iw = IosWindow()
+    iw.set_clipboard("flint-ios-pasteboard")
+    assert_equal(iw.get_clipboard(), "flint-ios-pasteboard")
+    ios_bridge_reset()
+
+    # 5. (#099, #108) WASM WorldRuntime flint_speech_* & flint_world_*_haptic_rumble exports
+    var wr = WasmWorldRuntime()
+    var wr_ptr = Int(Pointer(to=wr))
+    var msg_bytes = String("Focus: Start Game").as_bytes()
+    var msg_list = List[UInt8](msg_bytes)
+    var qlen = flint_speech_enqueue(
+        wr_ptr, Int(msg_list.unsafe_ptr()), Int32(len(msg_list)), Int32(1), Float32(1.25)
+    )
+    assert_equal(Int(qlen), len(msg_list))
+    assert_equal(Int(flint_speech_seq(wr_ptr)), 1)
+    assert_equal(Int(flint_speech_interrupt_flag(wr_ptr)), 1)
+    assert_true(abs(flint_speech_rate(wr_ptr) - Float32(1.25)) < Float32(1e-3))
+    var out_sp = List[UInt8](length=64, fill=UInt8(0))
+    var polled = Int(flint_speech_poll(wr_ptr, Int(out_sp.unsafe_ptr()), Int32(64)))
+    assert_equal(polled, len(msg_list))
+    out_sp.resize(polled, UInt8(0))
+    assert_equal(String(unsafe_from_utf8=out_sp), "Focus: Start Game")
+    assert_equal(Int(flint_speech_poll(wr_ptr, Int(out_sp.unsafe_ptr()), Int32(64))), 0)
+    assert_equal(Int(flint_speech_clear(wr_ptr)), 1)
+
+    assert_equal(Int(flint_world_set_haptic_rumble(wr_ptr, Float32(0.8), Float32(0.4), Float32(150.0))), 1)
+    var rbuf = List[Float32](length=3, fill=Float32(0.0))
+    assert_equal(Int(flint_world_get_haptic_rumble(wr_ptr, Int(rbuf.unsafe_ptr()))), 1)
+    assert_true(abs(rbuf[0] - Float32(0.8)) < Float32(1e-3))
+    assert_true(abs(rbuf[1] - Float32(0.4)) < Float32(1e-3))
+    assert_true(abs(rbuf[2] - Float32(150.0)) < Float32(1e-2))
+    _ = wr.step(Float32(0.05))  # 50 ms step -> ~100 ms remaining
+    assert_equal(Int(flint_world_consume_haptic_rumble(wr_ptr, Int(rbuf.unsafe_ptr()))), 1)
+    assert_true(rbuf[2] > Float32(80.0) and rbuf[2] < Float32(115.0))
+    assert_equal(Int(flint_world_get_haptic_rumble(wr_ptr, Int(rbuf.unsafe_ptr()))), 0)
+    assert_equal(Int(flint_world_clear_haptic_rumble(wr_ptr)), 0)
+
+    # 6. (#099, #108) Unified Input Glyphs (Switch LS/RS, MB4/MB5, source_kind) & ui.locale runtime sync
+    var im18 = InputMap()
+    _ = im18.register_action("sprint", ACTION_BOOL)
+    _ = im18.register_action("lock_on", ACTION_BOOL)
+    _ = im18.register_action("side_back", ACTION_BOOL)
+    _ = im18.register_action("side_fwd", ACTION_BOOL)
+    _ = im18.register_action("aim", ACTION_AXIS1D)
+    _ = im18.register_action("look", ACTION_AXIS2D)
+    var ctx18 = InputContext("game", priority=10)
+    ctx18.bind_pad_button("sprint", PAD_LEFT_STICK)
+    ctx18.bind_pad_button("lock_on", PAD_RIGHT_STICK)
+    ctx18.bind_mouse_button("side_back", 3)
+    ctx18.bind_mouse_button("side_fwd", 4)
+    ctx18.bind_pad_axis_1d("aim", PAD_AXIS_LT)
+    ctx18.bind_pad_stick_2d("look", 1)
+    im18.add_context(ctx18^)
+    im18.push_context("game")
+
+    im18.active_device = INPUT_DEV_KBM
+    var pg_mb4 = im18.prompt_glyph_for("side_back")
+    var pg_mb5 = im18.prompt_glyph_for("side_fwd")
+    assert_equal(pg_mb4.label, "MB4")
+    assert_equal(pg_mb4.source_kind, BIND_MOUSE_BUTTON)
+    assert_equal(pg_mb5.label, "MB5")
+    assert_equal(pg_mb5.source_kind, BIND_MOUSE_BUTTON)
+    assert_equal(resolve_button_glyph_from_input_map(im18, "side_back").label, "MB4")
+    assert_equal(resolve_button_glyph_from_input_map(im18, "side_fwd").label, "MB5")
+
+    im18.active_device = INPUT_DEV_SWITCH
+    var pg_ls = im18.prompt_glyph_for("sprint")
+    var pg_rs = im18.prompt_glyph_for("lock_on")
+    var pg_aim = im18.prompt_glyph_for("aim")
+    var pg_look = im18.prompt_glyph_for("look")
+    assert_equal(pg_ls.label, "LS")
+    assert_equal(pg_ls.source_kind, BIND_PAD_BUTTON)
+    assert_equal(pg_rs.label, "RS")
+    assert_equal(pg_rs.source_kind, BIND_PAD_BUTTON)
+    assert_equal(pg_aim.label, "ZL")
+    assert_equal(pg_aim.source_kind, BIND_PAD_AXIS_1D)
+    assert_equal(pg_look.source_kind, BIND_PAD_STICK_2D)
+    var rg_ls = resolve_button_glyph_from_input_map(im18, "sprint", PAD_LAYOUT_SWITCH)
+    var rg_rs = resolve_button_glyph_from_input_map(im18, "lock_on", PAD_LAYOUT_SWITCH)
+    var rg_aim = resolve_button_glyph_from_input_map(im18, "aim", PAD_LAYOUT_SWITCH)
+    var rg_look = resolve_button_glyph_from_input_map(im18, "look", PAD_LAYOUT_SWITCH)
+    assert_equal(rg_ls.button_id, BUTTON_LEFT_STICK_PRESS)
+    assert_equal(rg_ls.label, "LS")
+    assert_equal(rg_rs.button_id, BUTTON_RIGHT_STICK_PRESS)
+    assert_equal(rg_rs.label, "RS")
+    assert_equal(rg_aim.button_id, BUTTON_LT)
+    assert_equal(rg_aim.label, "ZL")
+    assert_equal(rg_look.button_id, BUTTON_RIGHT_STICK)
+
+    # Live ui.locale sync in EngineApp + GamePresentPlugin
+    var loc_app = EngineApp(AppConfig(title="v17b-locale", headless=True, worker_threads=0))
+    loc_app.insert_resource[GameUiContextResource](GameUiContextResource())
+    add_game_plugins(
+        loc_app,
+        GameRuntimeConfig(title="v17b-locale", width=320, height=240, headless=True),
+    )
+    loc_app.startup()
+    ref loc_cv = loc_app.resources.get_ptr_mut[CVarRegistry]().value()[unsafe_offset=0]
+    assert_true(loc_cv.find_handle("ui.locale").valid())
+    _ = loc_cv.set_string(loc_cv.find_handle("ui.locale"), "fr")
+    loc_app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(loc_cv.get_string(loc_cv.find_handle("ui.language")), "fr")
+    var loc_ui = loc_app.resources.get_ptr[GameUiContextResource]()
+    assert_true(Bool(loc_ui))
+    assert_equal(loc_ui.value()[unsafe_offset=0].applied_locale, "fr")
+    loc_app.shutdown()
+
+    print("  [PASS] (18) v17-B: Console save_cvars & 5 A11y Settings (#026), Retina Resize (#031), Mobile Clipboard & ANativeWindow Resize (#032), WASM Speech/Haptics & Unified Glyphs/Locale (#099, #108)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -4959,4 +5259,5 @@ def main() raises:
     test_pillar15_v14b_stamps_hoisted_ecs_lockfree_heap_cvar_writeback_mobile()
     test_pillar16_v15b_recursive_tlv_world_scene_cvar_trust_win32_macos_kits()
     test_pillar17_v16b_mobile_interruption_ime_unknown_bag_flight_recorder_cvars_trust_a11y()
+    test_pillar18_v17b_console_a11y_settings_retina_mobile_wasm_glyphs()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

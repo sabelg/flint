@@ -211,9 +211,11 @@ _flint_gc_linker_flag() {
 
 compute_opt_tag() {
     local opt="${1:--O3}"
+    local emit_shared="${2:-0}"
     local eff_pkg
     eff_pkg="$(_flint_effective_use_mojopkg)"
     local opt_tag="${opt}|relinc_v2|werror=${FLINT_WERROR:-1}|fp=${FLINT_DETERMINISTIC_FP:-1}|strip=${FLINT_STRIP_SOURCE_PATHS:-0}|mojopkg=${eff_pkg}|gc=${FLINT_GC_SECTIONS:-1}"
+    [[ "$emit_shared" != "1" ]] || opt_tag+="|shared=1"
     [[ "${FLINT_PACKAGE_LINE_TABLES:-0}" != 1 ]] || opt_tag+="|lines=1"
     # Exclude build_stamp.mojo by default so regenerating build provenance does not bust every cached binary.
     if [[ "${FLINT_STAMP_IN_OPT_TAG:-0}" == "1" ]]; then
@@ -233,11 +235,16 @@ is_binary_fresh() {
     local out="$2"
     local extra_inc="${3-__DEFAULT_TESTS__}"
     local opt="${4:--O3}"
+    local emit_shared="${5:-0}"
     [[ "${FLINT_FORCE_BUILD:-0}" == "1" ]] && return 1
-    [[ -x "$out" ]] || return 1
+    if [[ "$emit_shared" -eq 1 ]]; then
+        [[ -s "$out" ]] || return 1
+    else
+        [[ -x "$out" ]] || return 1
+    fi
     [[ -f "${out}.opt" ]] || return 1
     local opt_tag
-    opt_tag="$(compute_opt_tag "$opt")"
+    opt_tag="$(compute_opt_tag "$opt" "$emit_shared")"
     local prev_opt
     prev_opt="$(cat "${out}.opt" 2>/dev/null || true)"
     [[ "$prev_opt" == "$opt_tag" ]] || return 1
@@ -258,6 +265,10 @@ is_binary_fresh() {
         elif [[ -n "$extra_inc" && -d "$extra_inc" ]]; then
             ig_args+=("-I" "$extra_inc")
         fi
+        local extra_d
+        for extra_d in ${FLINT_FRESH_EXTRA_INCS:-}; do
+            [[ -n "$extra_d" && -d "$extra_d" ]] && ig_args+=("-I" "$extra_d")
+        done
         local pkg_dir
         for pkg_dir in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
             [[ -d "$pkg_dir" ]] && ig_args+=("-I" "$pkg_dir")
@@ -392,8 +403,13 @@ compile_mojo() {
     local out="$2"
     local opt="${3:--O3}"
     local extra_inc="${4-__DEFAULT_TESTS__}"
-    if [[ "$skip_fresh" -eq 0 && "$emit_shared" -eq 0 ]]; then
-        if is_binary_fresh "$src" "$out" "$extra_inc" "$opt"; then
+    if [[ "$skip_fresh" -eq 0 ]]; then
+        local fresh_extra=""
+        local fi_inc
+        for fi_inc in "${pre_incs[@]}" "${post_incs[@]}"; do
+            [[ -n "$fi_inc" && -d "$fi_inc" ]] && fresh_extra="${fresh_extra:+${fresh_extra} }${fi_inc}"
+        done
+        if FLINT_FRESH_EXTRA_INCS="$fresh_extra" is_binary_fresh "$src" "$out" "$extra_inc" "$opt" "$emit_shared"; then
             echo "[Flint] Up-to-date: ${out#${ROOT}/}"
             return 0
         fi
@@ -518,14 +534,12 @@ compile_mojo() {
     fi
     if [[ "$emit_shared" -eq 1 ]]; then
         chmod 0755 "$tmp"
-        mv -f "$tmp" "$out"
-        rm -rf "$stage_dir"
-        return 0
+    else
+        chmod +x "$tmp"
     fi
-    chmod +x "$tmp"
     local opt_tmp="${stage_dir}/$(basename "$out").opt"
     local opt_tag
-    opt_tag="$(compute_opt_tag "$opt")"
+    opt_tag="$(compute_opt_tag "$opt" "$emit_shared")"
     printf '%s\n' "$opt_tag" > "$opt_tmp"
     mv -f "$tmp" "$out"
     mv -f "$opt_tmp" "${out}.opt"
@@ -544,6 +558,10 @@ compile_mojo() {
         elif [[ -n "$extra_inc" && -d "$extra_inc" ]]; then
             wm_args+=("-I" "$extra_inc")
         fi
+        local wm_extra
+        for wm_extra in "${pre_incs[@]}" "${post_incs[@]}"; do
+            [[ -n "$wm_extra" && -d "$wm_extra" ]] && wm_args+=("-I" "$wm_extra")
+        done
         local wm_pkg
         for wm_pkg in "${CALLER_PWD}/.flint/packages" "${ROOT}/.flint/packages"; do
             [[ -d "$wm_pkg" ]] && wm_args+=("-I" "$wm_pkg")
@@ -556,8 +574,7 @@ compile_mojo() {
 # Precompiles core Flint subsystem layers into `build/pkgs/flint/<layer>.mojoc` (with `.mojopkg`
 # symlinks and `build/pkgs/flint/__init__.mojo`) so `-I build/pkgs` preserves `flint.<layer>` imports.
 _flint_pkg_cache_layer_fresh() {
-    # SHA-256 freshness check using `flint_import_graph.compute_layer_closure` (never `find -newer` mtimes,
-    # so `actions/cache` restores never falsely invalidate cached `.mojoc` layers).
+    # SHA-256 freshness check using `flint_import_graph.compute_layer_closures_batch`.
     local pkg_root="$1"
     local layer="$2"
     local mojo_ver="$3"
@@ -581,26 +598,6 @@ def sha256_file(p: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def sha256_layer_closure(root_dir: pathlib.Path, layer_name: str) -> str:
-    subpkgs = flint_import_graph.compute_layer_closure(root_dir, layer_name)
-    h = hashlib.sha256()
-    flint_root = root_dir / "src" / "flint"
-    for sp in sorted(subpkgs):
-        sp_dir = flint_root / sp
-        if not sp_dir.is_dir():
-            continue
-        files = sorted(
-            p for p in sp_dir.rglob("*.mojo")
-            if "wasm" not in p.name and p.name != "build_stamp.mojo"
-        )
-        for p in files:
-            rel = p.relative_to(flint_root).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
-            h.update(b"\0")
-    return h.hexdigest()
-
 try:
     manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
 except Exception:
@@ -616,7 +613,8 @@ if len(exp_art) != 64 or len(exp_src) != 64:
     sys.exit(1)
 if sha256_file(art_path) != exp_art:
     sys.exit(1)
-if sha256_layer_closure(root, layer) != exp_src:
+batch = flint_import_graph.compute_layer_closures_batch(root, [layer], exclude_build_stamp=True)
+if str((batch.get(layer) or {}).get("source_sha256", "")) != exp_src:
     sys.exit(1)
 sys.exit(0)
 PY
@@ -679,22 +677,33 @@ cmd_pkg_cache() {
 
     local mojo_ver
     mojo_ver="$("$MOJO_BIN" --version 2>/dev/null | head -n 1 || echo "unknown")"
+
+    # Single shared ImportGraphResolver pass computing all requested layer closures & SHA-256 digests (#027, #107).
+    local batch_json=""
+    local batch_tmp=""
+    if command -v python3 >/dev/null 2>&1 && [[ -f "${ROOT}/tools/flint_import_graph.py" ]]; then
+        mkdir -p "${ROOT}/build"
+        batch_tmp="$(mktemp "${ROOT}/build/.flint-layer-batch-XXXXXX.json")"
+        python3 "${ROOT}/tools/flint_import_graph.py" layer-closures-sha256 \
+            --root "$ROOT" --layers "${layers[@]}" --json > "$batch_tmp" 2>/dev/null || rm -f "$batch_tmp"
+        if [[ -s "$batch_tmp" ]]; then
+            batch_json="$batch_tmp"
+        fi
+    fi
+
     local built=0 skipped=0 failed=0 verified=0
     local layer
-    for layer in "${layers[@]}"; do
-        local src_dir="${ROOT}/src/flint/${layer}"
-        if [[ ! -d "$src_dir" ]]; then
-            if [[ "$verify_only" -eq 1 || "$strict_mode" -eq 1 ]]; then
+
+    if [[ "$verify_only" -eq 1 ]]; then
+        for layer in "${layers[@]}"; do
+            local src_dir="${ROOT}/src/flint/${layer}"
+            if [[ ! -d "$src_dir" ]]; then
                 echo "[Flint PkgCache] ERROR: unknown layer '${layer}' (${src_dir} missing)." >&2
                 failed=$((failed + 1))
-            else
-                echo "[Flint PkgCache] WARN: unknown layer '${layer}' (${src_dir} missing); skipping." >&2
+                continue
             fi
-            continue
-        fi
-        local out_pkg="${ns_root}/${layer}.${ext}"
-        local out_alias="${ns_root}/${layer}.mojopkg"
-        if [[ "$verify_only" -eq 1 ]]; then
+            local out_pkg="${ns_root}/${layer}.${ext}"
+            local out_alias="${ns_root}/${layer}.mojopkg"
             local found_pkg=""
             if [[ -s "$out_pkg" ]]; then
                 found_pkg="$out_pkg"
@@ -708,69 +717,26 @@ cmd_pkg_cache() {
             fi
             verified=$((verified + 1))
             echo "[Flint PkgCache] [OK]    flint/${layer} -> ${found_pkg#${ROOT}/} ($(stat -c%s "$found_pkg" 2>/dev/null || stat -f%z "$found_pkg" 2>/dev/null || echo 0) bytes)"
-            continue
-        fi
-
-        # Content-addressed SHA-256 freshness over `compute_layer_closure` (mtime-independent for actions/cache).
-        local fresh=0
-        if [[ -s "$out_pkg" && "${FLINT_FORCE_BUILD:-0}" != "1" ]]; then
-            if _flint_pkg_cache_layer_fresh "$pkg_root" "$layer" "$mojo_ver" "$out_pkg"; then
-                fresh=1
-            fi
-        fi
-        if [[ "$fresh" -eq 1 ]]; then
-            echo "[Flint PkgCache] Up-to-date (SHA-256 closure): ${out_pkg#${ROOT}/}"
-            skipped=$((skipped + 1))
-            continue
-        fi
-
-        local lstage="${stage_root}/flint/${layer}"
-        rm -rf "$lstage"
-        mkdir -p "$lstage"
-        # Recursively mirror all non-wasm .mojo files while preserving nested subpackage structure.
-        local f rel_f
-        while IFS= read -r -d '' f; do
-            rel_f="${f#${src_dir}/}"
-            mkdir -p "${lstage}/$(dirname "$rel_f")"
-            ln -sf "$f" "${lstage}/${rel_f}"
-        done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -print0)
-        if [[ ! -e "${lstage}/__init__.mojo" ]]; then
-            printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
-        fi
-        local tmp_pkg="${ns_root}/.${layer}.tmp.${ext}"
-        rm -f "$tmp_pkg"
-        echo "[Flint PkgCache] Precompiling layer 'flint/${layer}' -> build/pkgs/flint/${layer}.${ext} ..."
-        if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >/dev/null 2>&1; then
-            mv -f "$tmp_pkg" "$out_pkg"
-            if [[ "$ext" != "mojopkg" ]]; then
-                ln -sf "${layer}.${ext}" "$out_alias"
-            fi
-            built=$((built + 1))
-            echo "[Flint PkgCache] Cached ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || echo 0) bytes)"
-        else
-            rm -f "$tmp_pkg"
-            echo "[Flint PkgCache] Note: layer 'flint/${layer}' requires source-mode elaboration (skipped .${ext} cache)."
-            failed=$((failed + 1))
-        fi
-    done
-
-    if [[ "$verify_only" -eq 1 ]]; then
+        done
         if [[ "$failed" -ne 0 || "$verified" -eq 0 ]]; then
+            rm -f "$batch_tmp"
             echo "[Flint PkgCache] ERROR: --verify failed closed (verified=${verified}, failed=${failed}; refusing silent source-mode fallback)." >&2
             return 1
         fi
         if [[ ! -s "${pkg_root}/manifest.json" ]]; then
+            rm -f "$batch_tmp"
             echo "[Flint PkgCache] ERROR: --verify failed closed (${pkg_root#${ROOT}/}/manifest.json missing)." >&2
             return 1
         fi
         if command -v python3 >/dev/null 2>&1; then
-            if ! python3 - "$ROOT" "$pkg_root" "$mojo_ver" "$strict_mode" "${layers[@]}" <<'PY'
+            if ! python3 - "$ROOT" "$pkg_root" "$mojo_ver" "$strict_mode" "${batch_json:-}" "${layers[@]}" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 pkg_root = pathlib.Path(sys.argv[2])
 mojo_ver = sys.argv[3]
 strict = sys.argv[4] == "1"
-layers = sys.argv[5:]
+batch_path = sys.argv[5]
+layers = sys.argv[6:]
 sys.path.insert(0, str(root / "tools"))
 import flint_import_graph
 
@@ -781,25 +747,10 @@ def sha256_file(p: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def sha256_layer_closure(root_dir: pathlib.Path, layer_name: str) -> str:
-    subpkgs = flint_import_graph.compute_layer_closure(root_dir, layer_name)
-    h = hashlib.sha256()
-    flint_root = root_dir / "src" / "flint"
-    for sp in sorted(subpkgs):
-        sp_dir = flint_root / sp
-        if not sp_dir.is_dir():
-            continue
-        files = sorted(
-            p for p in sp_dir.rglob("*.mojo")
-            if "wasm" not in p.name and p.name != "build_stamp.mojo"
-        )
-        for p in files:
-            rel = p.relative_to(flint_root).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
-            h.update(b"\0")
-    return h.hexdigest()
+if batch_path and pathlib.Path(batch_path).is_file():
+    batch_layers = (json.loads(pathlib.Path(batch_path).read_text(encoding="utf-8")).get("layers") or {})
+else:
+    batch_layers = flint_import_graph.compute_layer_closures_batch(root, layers, exclude_build_stamp=True)
 
 manifest_path = pkg_root / "manifest.json"
 try:
@@ -838,7 +789,7 @@ for layer in layers:
         sys.exit(1)
     expected_src_sha = str(rec.get("source_sha256", "")).strip().lower()
     if expected_src_sha:
-        actual_src_sha = sha256_layer_closure(root, layer)
+        actual_src_sha = str((batch_layers.get(layer) or {}).get("source_sha256", ""))
         if actual_src_sha != expected_src_sha:
             sys.stderr.write(
                 f"[Flint PkgCache] ERROR: source tree SHA-256 mismatch for {key} ({actual_src_sha[:12]} != {expected_src_sha[:12]}).\n"
@@ -850,21 +801,150 @@ for layer in layers:
     print(f"[Flint PkgCache] [SHA256 OK] {key} art={actual_sha[:12]} src={expected_src_sha[:12]}")
 PY
             then
+                rm -f "$batch_tmp"
                 return 1
             fi
         fi
+        rm -f "$batch_tmp"
         echo "[Flint PkgCache] Verified ${verified}/${#layers[@]} precompiled layers cleanly (SHA-256 closure verified)."
         return 0
     fi
 
+    # Determine stale vs up-to-date layers in ONE pass using the precomputed batch closure digests.
+    local stale_layers=()
+    local fresh_set=""
+    if [[ "${FLINT_FORCE_BUILD:-0}" != "1" && -s "${pkg_root}/manifest.json" && -n "$batch_json" ]] && command -v python3 >/dev/null 2>&1; then
+        fresh_set="$(python3 - "$pkg_root" "$mojo_ver" "$ext" "$batch_json" "${layers[@]}" <<'PY'
+import hashlib, json, pathlib, sys
+pkg_root = pathlib.Path(sys.argv[1])
+mojo_ver = sys.argv[2]
+ext = sys.argv[3]
+batch_layers = (json.loads(pathlib.Path(sys.argv[4]).read_text(encoding="utf-8")).get("layers") or {})
+layers = sys.argv[5:]
+try:
+    manifest = json.loads((pkg_root / "manifest.json").read_text(encoding="utf-8"))
+except Exception:
+    sys.exit(0)
+if manifest.get("mojo_version") != mojo_ver:
+    sys.exit(0)
+entry_map = manifest.get("layers") or {}
+def sha256_file(p: pathlib.Path) -> str:
+    h = hashlib.sha256()
+    with p.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+fresh = []
+for layer in layers:
+    art = pkg_root / "flint" / f"{layer}.{ext}"
+    rec = entry_map.get(f"flint/{layer}")
+    if not isinstance(rec, dict) or not art.is_file() or art.stat().st_size <= 0:
+        continue
+    exp_art = str(rec.get("sha256", "")).strip().lower()
+    exp_src = str(rec.get("source_sha256", "")).strip().lower()
+    cur_src = str((batch_layers.get(layer) or {}).get("source_sha256", ""))
+    if len(exp_art) == 64 and len(exp_src) == 64 and cur_src == exp_src and sha256_file(art) == exp_art:
+        fresh.append(layer)
+print(" ".join(fresh))
+PY
+)"
+    fi
+
+    for layer in "${layers[@]}"; do
+        local src_dir="${ROOT}/src/flint/${layer}"
+        if [[ ! -d "$src_dir" ]]; then
+            if [[ "$strict_mode" -eq 1 ]]; then
+                echo "[Flint PkgCache] ERROR: unknown layer '${layer}' (${src_dir} missing)." >&2
+                failed=$((failed + 1))
+            else
+                echo "[Flint PkgCache] WARN: unknown layer '${layer}' (${src_dir} missing); skipping." >&2
+            fi
+            continue
+        fi
+        local out_pkg="${ns_root}/${layer}.${ext}"
+        if [[ " ${fresh_set} " == *" ${layer} "* ]]; then
+            echo "[Flint PkgCache] Up-to-date (SHA-256 closure): ${out_pkg#${ROOT}/}"
+            skipped=$((skipped + 1))
+        else
+            stale_layers+=("$layer")
+        fi
+    done
+
+    # Parallelize `mojo precompile` across `FLINT_CI_JOBS` (#107).
+    if [[ "${#stale_layers[@]}" -gt 0 ]]; then
+        local pkg_jobs="${FLINT_CI_JOBS:-}"
+        if [[ -z "$pkg_jobs" ]]; then
+            pkg_jobs="$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+        fi
+        [[ "$pkg_jobs" =~ ^[0-9]+$ && "$pkg_jobs" -ge 1 ]] || pkg_jobs=1
+        local status_dir
+        status_dir="$(mktemp -d "${stage_root}/.jobs-XXXXXX")"
+        local pids=()
+        local running=0
+        for layer in "${stale_layers[@]}"; do
+            (
+                local src_dir="${ROOT}/src/flint/${layer}"
+                local out_pkg="${ns_root}/${layer}.${ext}"
+                local out_alias="${ns_root}/${layer}.mojopkg"
+                local lstage="${stage_root}/flint/${layer}"
+                rm -rf "$lstage"
+                mkdir -p "$lstage"
+                local f rel_f
+                while IFS= read -r -d '' f; do
+                    rel_f="${f#${src_dir}/}"
+                    mkdir -p "${lstage}/$(dirname "$rel_f")"
+                    ln -sf "$f" "${lstage}/${rel_f}"
+                done < <(find "$src_dir" -type f -name '*.mojo' ! -name '*wasm*' ! -name 'build_stamp.mojo' -print0)
+                if [[ ! -e "${lstage}/__init__.mojo" ]]; then
+                    printf '"""Flint precompiled %s layer package."""\n' "$layer" > "${lstage}/__init__.mojo"
+                fi
+                local tmp_pkg="${ns_root}/.${layer}.tmp.${ext}"
+                rm -f "$tmp_pkg"
+                echo "[Flint PkgCache] Precompiling layer 'flint/${layer}' -> build/pkgs/flint/${layer}.${ext} ..."
+                if "$MOJO_BIN" "$mojo_sub" "$lstage" -I "${ROOT}/src" -o "$tmp_pkg" >/dev/null 2>&1; then
+                    mv -f "$tmp_pkg" "$out_pkg"
+                    if [[ "$ext" != "mojopkg" ]]; then
+                        ln -sf "${layer}.${ext}" "$out_alias"
+                    fi
+                    echo "ok" > "${status_dir}/${layer}.status"
+                    echo "[Flint PkgCache] Cached ${out_pkg#${ROOT}/} ($(stat -c%s "$out_pkg" 2>/dev/null || stat -f%z "$out_pkg" 2>/dev/null || echo 0) bytes)"
+                else
+                    rm -f "$tmp_pkg"
+                    echo "fail" > "${status_dir}/${layer}.status"
+                    echo "[Flint PkgCache] Note: layer 'flint/${layer}' requires source-mode elaboration (skipped .${ext} cache)."
+                fi
+            ) &
+            pids+=("$!")
+            running=$((running + 1))
+            if (( running >= pkg_jobs )); then
+                wait "${pids[0]}" || true
+                pids=("${pids[@]:1}")
+                running=$((running - 1))
+            fi
+        done
+        local pid
+        for pid in "${pids[@]}"; do
+            wait "$pid" || true
+        done
+        for layer in "${stale_layers[@]}"; do
+            if [[ "$(cat "${status_dir}/${layer}.status" 2>/dev/null || echo fail)" == "ok" ]]; then
+                built=$((built + 1))
+            else
+                failed=$((failed + 1))
+            fi
+        done
+        rm -rf "$status_dir"
+    fi
+
     if command -v python3 >/dev/null 2>&1; then
-        python3 - "$ROOT" "$pkg_root" "$mojo_ver" "${layers[@]}" <<'PY'
+        python3 - "$ROOT" "$pkg_root" "$mojo_ver" "${batch_json:-}" "${layers[@]}" <<'PY'
 import hashlib, json, pathlib, sys
 root = pathlib.Path(sys.argv[1])
 pkg_root = pathlib.Path(sys.argv[2])
 ns_root = pkg_root / "flint"
 mojo_ver = sys.argv[3]
-layers = sys.argv[4:]
+batch_path = sys.argv[4]
+layers = sys.argv[5:]
 sys.path.insert(0, str(root / "tools"))
 import flint_import_graph
 
@@ -875,25 +955,10 @@ def sha256_file(p: pathlib.Path) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def sha256_layer_closure(root_dir: pathlib.Path, layer_name: str):
-    subpkgs = sorted(flint_import_graph.compute_layer_closure(root_dir, layer_name))
-    h = hashlib.sha256()
-    flint_root = root_dir / "src" / "flint"
-    for sp in subpkgs:
-        sp_dir = flint_root / sp
-        if not sp_dir.is_dir():
-            continue
-        files = sorted(
-            p for p in sp_dir.rglob("*.mojo")
-            if "wasm" not in p.name and p.name != "build_stamp.mojo"
-        )
-        for p in files:
-            rel = p.relative_to(flint_root).as_posix()
-            h.update(rel.encode("utf-8"))
-            h.update(b"\0")
-            h.update(p.read_bytes())
-            h.update(b"\0")
-    return h.hexdigest(), subpkgs
+if batch_path and pathlib.Path(batch_path).is_file():
+    batch_layers = (json.loads(pathlib.Path(batch_path).read_text(encoding="utf-8")).get("layers") or {})
+else:
+    batch_layers = flint_import_graph.compute_layer_closures_batch(root, layers, exclude_build_stamp=True)
 
 entries = {}
 manifest_path = pkg_root / "manifest.json"
@@ -908,13 +973,13 @@ for layer in layers:
     for ext in ("mojoc", "mojopkg"):
         p = ns_root / f"{layer}.{ext}"
         if p.is_file():
-            src_sha, subpkgs = sha256_layer_closure(root, layer)
+            rec = batch_layers.get(layer) or {}
             entries[f"flint/{layer}"] = {
                 "file": f"flint/{p.name}",
                 "bytes": p.stat().st_size,
                 "sha256": sha256_file(p),
-                "source_sha256": src_sha,
-                "closure_subpackages": subpkgs,
+                "source_sha256": str(rec.get("source_sha256", "")),
+                "closure_subpackages": list(rec.get("subpackages", [])),
             }
             break
 manifest_path.write_text(
@@ -923,6 +988,7 @@ manifest_path.write_text(
 )
 PY
     fi
+    rm -f "$batch_tmp"
     echo "[Flint PkgCache] Done (built=${built}, up_to_date=${skipped}, source_fallback=${failed})."
     if [[ "$strict_mode" -eq 1 && "$failed" -ne 0 ]]; then
         echo "[Flint PkgCache] ERROR: --strict mode forbids silent source-mode fallback (${failed} layer(s) failed)." >&2
@@ -955,26 +1021,9 @@ write_build_stamp() {
         export FLINT_BUILD_STAMP="${commit} mojo ${mojo_ver}"
     fi
     # Post-link binary notes (`.note.flint.stamp` / `__DATA,__flint_stamp` / `.flntstmp`)
-    # carry the build stamp directly; opt-out of legacy generated `build_stamp.mojo` via FLINT_NO_BUILD_STAMP_MOJO=1.
-    if [[ "${FLINT_NO_BUILD_STAMP_MOJO:-0}" == "1" ]]; then
-        return 0
-    fi
-    local stamp_file="${ROOT}/src/flint/core/build_stamp.mojo"
-    mkdir -p "${ROOT}/build"
-    local tmp_stamp
-    tmp_stamp="$(mktemp "${ROOT}/build/.flint-stamp-XXXXXX")"
-    cat > "$tmp_stamp" <<EOF
-"""Generated by tools/flint.sh — build provenance stamp."""
-comptime BUILD_COMMIT: String = "${commit}"
-comptime BUILD_DIRTY: Bool = ${dirty}
-comptime BUILD_MOJO: String = "${mojo_ver}"
-EOF
-    if [[ -f "$stamp_file" ]] && cmp -s "$tmp_stamp" "$stamp_file"; then
-        rm -f "$tmp_stamp"
-        return
-    fi
-    chmod 0644 "$tmp_stamp"
-    mv -f "$tmp_stamp" "$stamp_file"
+    # carry the build stamp directly; legacy generated `build_stamp.mojo` emission is retired (#027).
+    export FLINT_NO_BUILD_STAMP_MOJO=1
+    return 0
 }
 
 cmd_sync() {
@@ -2355,6 +2404,73 @@ cmd_relay() {
     exec "${ROOT}/build/flint-relay" "$@"
 }
 
+verify_physics_detmath_trig() {
+    # Enforces zero `std.math` transcendental trig imports (`sin`/`cos`/`tan`/`asin`/`acos`/`atan`/`atan2`)
+    # inside `src/flint/physics/` so lockstep physics stays 100% on `flint.core.detmath` (#021, #027).
+    local physics_dir="${1:-${ROOT}/src/flint/physics}"
+    if [[ ! -d "$physics_dir" ]]; then
+        echo "[Flint Gate] ERROR: physics directory not found: ${physics_dir}" >&2
+        return 1
+    fi
+    if ! command -v python3 >/dev/null 2>&1; then
+        echo "[Flint Gate] WARN: python3 unavailable; skipping std.math trig audit." >&2
+        return 0
+    fi
+    python3 - "$physics_dir" <<'PY'
+import pathlib, re, sys
+
+phys_dir = pathlib.Path(sys.argv[1]).resolve()
+TRIG_SYMS = frozenset({"sin", "cos", "tan", "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh"})
+STRIP_RE = re.compile(
+    r'"""[\s\S]*?"""|\'\'\'[\s\S]*?\'\'\'|"(?:\\.|[^"\\\n])*"|\'(?:\\.|[^\'\\\n])*\'|#[^\n]*'
+)
+FROM_MATH_RE = re.compile(r"^[ \t]*from[ \t]+std\.math[ \t]+import[ \t]+(.+)$")
+
+violations = []
+for mojo_f in sorted(phys_dir.rglob("*.mojo")):
+    text = mojo_f.read_text(encoding="utf-8", errors="replace")
+    cleaned = STRIP_RE.sub(lambda m: "\n" * m.group(0).count("\n") if "\n" in m.group(0) else "", text)
+    lines = cleaned.splitlines()
+    i = 0
+    n = len(lines)
+    while i < n:
+        line = lines[i]
+        stripped = line.strip()
+        if not stripped.startswith("from std.math import"):
+            i += 1
+            continue
+        start_ln = i + 1
+        stmt = line
+        open_parens = stmt.count("(") - stmt.count(")")
+        while (open_parens > 0 or stmt.rstrip().endswith("\\")) and i + 1 < n:
+            if stmt.rstrip().endswith("\\"):
+                stmt = stmt.rstrip()[:-1] + " "
+            i += 1
+            stmt += " " + lines[i].strip()
+            open_parens = stmt.count("(") - stmt.count(")")
+        m = FROM_MATH_RE.match(stmt)
+        if m:
+            rhs = m.group(1).strip().strip("()")
+            found = []
+            for part in rhs.split(","):
+                tok = part.strip()
+                if " as " in tok:
+                    tok = tok.split(" as ", 1)[0].strip()
+                if tok in TRIG_SYMS:
+                    found.append(tok)
+            if found:
+                rel = mojo_f.relative_to(phys_dir).as_posix()
+                violations.append(f"{rel}:{start_ln}: disallowed std.math trig import ({', '.join(sorted(found))}) — use flint.core.detmath")
+        i += 1
+
+if violations:
+    for v in violations:
+        sys.stderr.write(f"[Flint Gate] ERROR: {v}\n")
+    sys.exit(1)
+print(f"[Flint Gate] Physics detmath trig audit OK ({phys_dir})")
+PY
+}
+
 cmd_gate() {
     export FLINT_GATE_ACTIVE=1
     _flint_auto_prune_mojo_cache
@@ -2363,6 +2479,7 @@ cmd_gate() {
     echo "============================================================"
     cmd_sync --verify
     verify_no_orphan_tests
+    verify_physics_detmath_trig "${ROOT}/src/flint/physics"
     if [[ -f "${ROOT}/tools/gen_sketch_bridge.py" ]] && command -v python3 >/dev/null 2>&1; then
         echo "[Flint Gate] Verifying Stage3D <-> guest bridge & signature parity (tools/gen_sketch_bridge.py --check)..."
         python3 "${ROOT}/tools/gen_sketch_bridge.py" --check
@@ -2692,14 +2809,35 @@ cmd_package() {
     local loose_assets=0 profile="" platform=linux opt=-O3 symbols_dir="" line_tables=0
     local strip_release=1 max_binary_mb="${FLINT_MAX_BINARY_MB:-128}" strict_budget="${FLINT_STRICT_BINARY_BUDGET:-0}"
     local profile_section=""
+    local mobile_dry_run=0 mobile_pkg_id="" mobile_bundle_id="" mobile_abi="arm64-v8a" mobile_json=0
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
             -h|--help)
-                echo "Usage: bash tools/flint.sh package [out_dir] [--profile NAME | --list-profiles] [--out <dir>] [--target <spark|world|studio|cycles|kms|kms3d|path.mojo>] [--assets <dir>] [--name <name>] [--loose-assets] [--symbols <private-dir>] [--no-strip] [--max-binary-mb <N>]"
-                echo "  Builds a self-contained stripped release bundle (bin/, lib/, assets.flpk, flint.toml, MANIFEST.txt, run.sh)."
+                echo "Usage: bash tools/flint.sh package [out_dir] [--profile NAME | --list-profiles] [--out <dir>] [--target <spark|world|studio|cycles|kms|kms3d|android-apk|ios-ipa|path.mojo>] [--assets <dir>] [--name <name>] [--loose-assets] [--symbols <private-dir>] [--no-strip] [--max-binary-mb <N>] [--dry-run] [--package-id <id>] [--bundle-id <id>] [--abi <abi>] [--json]"
+                echo "  Builds a self-contained stripped release bundle (bin/, lib/, assets.flpk, flint.toml, MANIFEST.txt, run.sh),"
+                echo "  or stages/bundles mobile targets (--target android-apk | --target ios-ipa)."
                 return 0
                 ;;
+            --dry-run)
+                mobile_dry_run=1; shift ;;
+            --json)
+                mobile_json=1; shift ;;
+            --package-id)
+                [[ $# -ge 2 ]] || { echo "[Flint Package] ERROR: --package-id requires an argument." >&2; return 1; }
+                mobile_pkg_id="$2"; shift 2 ;;
+            --package-id=*)
+                mobile_pkg_id="${1#--package-id=}"; shift ;;
+            --bundle-id)
+                [[ $# -ge 2 ]] || { echo "[Flint Package] ERROR: --bundle-id requires an argument." >&2; return 1; }
+                mobile_bundle_id="$2"; shift 2 ;;
+            --bundle-id=*)
+                mobile_bundle_id="${1#--bundle-id=}"; shift ;;
+            --abi)
+                [[ $# -ge 2 ]] || { echo "[Flint Package] ERROR: --abi requires an argument." >&2; return 1; }
+                mobile_abi="$2"; shift 2 ;;
+            --abi=*)
+                mobile_abi="${1#--abi=}"; shift ;;
             --no-strip)
                 strip_release=0; shift ;;
             --max-binary-mb)
@@ -2739,7 +2877,10 @@ cmd_package() {
                 return 1
                 ;;
             *)
-                if [[ -z "$out_dir" ]]; then
+                if [[ -z "$target" && ( "$1" == "android-apk" || "$1" == "ios-ipa" ) ]]; then
+                    target="$1"
+                    shift
+                elif [[ -z "$out_dir" ]]; then
                     out_dir="$1"
                     shift
                 else
@@ -2760,11 +2901,37 @@ cmd_package() {
         [[ "$opt" =~ ^-O[0-3]$ && "$loose" =~ ^(true|false)$ ]] || { echo "Invalid optimization or loose_assets in $profile" >&2; return 1; }
         [[ "$loose" == false ]] || loose_assets=1
         case "$platform" in
-            linux|windows-wsl2|windows|macos) ;;
+            linux|windows-wsl2|windows|macos|android-apk|ios-ipa) ;;
             *) echo "Unsupported build platform: $platform" >&2; return 1 ;;
         esac
         [[ -z "$target" ]] || { echo "Project profiles use the project entry" >&2; return 1; }
         [[ -n "$out_dir" ]] || out_dir="$CALLER_PWD/build/packages/$profile"
+        if [[ "$platform" == "android-apk" || "$platform" == "ios-ipa" ]]; then
+            target="$platform"
+        fi
+    fi
+
+    if [[ "$target" == "android-apk" || "$target" == "ios-ipa" ]]; then
+        local m_args=("${ROOT}/tools/flint_pkg.py" "$target" "--project" "$CALLER_PWD")
+        if [[ -n "$out_dir" ]]; then
+            [[ "$out_dir" == /* ]] || out_dir="${CALLER_PWD}/${out_dir}"
+            m_args+=("--out" "$out_dir")
+        fi
+        [[ -n "$proj_name" ]] && m_args+=("--name" "$proj_name")
+        if [[ -n "$assets_dir" ]]; then
+            [[ "$assets_dir" == /* ]] || assets_dir="${CALLER_PWD}/${assets_dir}"
+            m_args+=("--assets" "$assets_dir")
+        fi
+        if [[ "$target" == "android-apk" ]]; then
+            [[ -n "$mobile_pkg_id" ]] && m_args+=("--package-id" "$mobile_pkg_id")
+            [[ -n "$mobile_abi" ]] && m_args+=("--abi" "$mobile_abi")
+        else
+            [[ -n "$mobile_bundle_id" ]] && m_args+=("--bundle-id" "$mobile_bundle_id")
+        fi
+        [[ "$mobile_dry_run" -eq 1 ]] && m_args+=("--dry-run")
+        [[ "$mobile_json" -eq 1 ]] && m_args+=("--json")
+        python3 "${m_args[@]}"
+        return $?
     fi
 
     if [[ -n "$assets_dir" && "$assets_dir" != /* ]]; then
@@ -4699,6 +4866,9 @@ case "$subcmd" in
         ;;
     pack)    cmd_pack "$@" ;;
     package) cmd_package "$@" ;;
+    android-apk) cmd_package --target android-apk "$@" ;;
+    ios-ipa)     cmd_package --target ios-ipa "$@" ;;
+    check-physics-trig) verify_physics_detmath_trig "$@" ;;
     relay)   cmd_relay "$@" ;;
     test)    cmd_test "$@" ;;
     lab)     cmd_lab "$@" ;;

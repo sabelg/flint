@@ -924,9 +924,17 @@ def _pump_android_mobile_present(
     var thermal = st.android_windows[0].thermal_power_state()
     var vkb = st.android_windows[0].vkb
     var fb = st.android_windows[0].framebuffer_size()
+    var swapchain_recreate = st.android_windows[0].consume_swapchain_recreate()
     var audio_opt = resources.get_ptr_mut[AudioServer]()
     for i in range(len(events)):
         _consume_lifecycle_transition(events[i], st, renderer, audio_opt)
+    if swapchain_recreate:
+        st.attached = False
+        st.attach_failed = False
+        if renderer.uses_vulkan() and st.android_windows[0].presents_on_gpu():
+            _ = st.android_windows[0].detach_vulkan(renderer.gpu_slot[0].vk)
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != renderer.width or fb[1] != renderer.height):
+            _ = renderer.resize(fb[0], fb[1])
     _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal, vkb)
     if st.app_paused or st.surface_paused:
         return True
@@ -1241,13 +1249,44 @@ def sync_input_and_ui_cvars(
     var h_sr = cvars.find_handle("ui.screen_reader")
     if h_sr.valid():
         st.hud_accessibility.screen_reader = cvars.get_bool(h_sr)
+    var h_loc = cvars.find_handle("ui.locale")
     var h_lng = cvars.find_handle("ui.language")
-    if h_lng.valid():
-        var lang = cvars.get_string(h_lng)
-        if lang.byte_length() > 0:
-            st.applied_ui_language = lang
+    var chosen_lang = String()
+    if h_loc.valid() and h_lng.valid():
+        var loc_v = cvars.get_string(h_loc)
+        var lng_v = cvars.get_string(h_lng)
+        var loc_ep = cvars.dirty_epochs[h_loc.index]
+        var lng_ep = cvars.dirty_epochs[h_lng.index]
+        if loc_ep > lng_ep and loc_v.byte_length() > 0:
+            chosen_lang = loc_v
+        elif lng_ep > loc_ep and lng_v.byte_length() > 0:
+            chosen_lang = lng_v
+        elif loc_v.byte_length() > 0 and loc_v != st.applied_ui_language:
+            chosen_lang = loc_v
+        elif lng_v.byte_length() > 0:
+            chosen_lang = lng_v
+        elif loc_v.byte_length() > 0:
+            chosen_lang = loc_v
+    elif h_loc.valid():
+        chosen_lang = cvars.get_string(h_loc)
+    elif h_lng.valid():
+        chosen_lang = cvars.get_string(h_lng)
+    if chosen_lang.byte_length() > 0:
+        st.applied_ui_language = chosen_lang
     if a11y_res_opt:
         a11y_res_opt.value()[unsafe_offset=0].config = st.hud_accessibility
+
+
+def _mirror_ui_locale_cvars(mut cvars: CVarRegistry, applied_lang: String):
+    """Keeps `ui.locale` and `ui.language` synchronized in `CVarRegistry` (#099)."""
+    if applied_lang.byte_length() == 0:
+        return
+    var h_loc = cvars.find_handle("ui.locale")
+    if h_loc.valid() and cvars.get_string(h_loc) != applied_lang:
+        _ = cvars.set_string(h_loc, applied_lang)
+    var h_lng = cvars.find_handle("ui.language")
+    if h_lng.valid() and cvars.get_string(h_lng) != applied_lang:
+        _ = cvars.set_string(h_lng, applied_lang)
 
 
 def _run_cvar_runtime_sync(mut resources: Resources):
@@ -1311,6 +1350,7 @@ def _run_cvar_runtime_sync(mut resources: Resources):
         resources.get_ptr_mut[InputMap](),
         a11y_opt,
     )
+    _mirror_ui_locale_cvars(cvars, st.applied_ui_language)
     var ui_opt = resources.get_ptr_mut[GameUiContextResource]()
     if ui_opt:
         ref ui_res = ui_opt.value()[unsafe_offset=0]
@@ -1766,6 +1806,7 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 app.resources.get_ptr_mut[InputMap](),
                 a11y_opt,
             )
+            _mirror_ui_locale_cvars(cvars, st.applied_ui_language)
             var ui_opt = app.resources.get_ptr_mut[GameUiContextResource]()
             if ui_opt:
                 ref ui_res = ui_opt.value()[unsafe_offset=0]

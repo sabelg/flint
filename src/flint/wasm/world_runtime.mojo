@@ -29,6 +29,7 @@ comptime WASM_MAX_ENTITIES: Int = 256
 comptime WASM_MAX_VEHICLES: Int = 16
 comptime WASM_MAX_JOINTS: Int = 64
 comptime WASM_MAX_TOUCHES: Int = 4
+comptime WASM_SPEECH_MAX_BYTES: Int = 256
 comptime WASM_SLAB_FLOATS_PER_ENTITY: Int = 12
 comptime WASM_BROADPHASE_BUCKETS: Int = 256
 comptime WASM_BROADPHASE_MAX_NODES: Int = 1024
@@ -326,6 +327,14 @@ struct WasmWorldRuntime(Movable):
     var transform_slab: Array[Float32, WASM_MAX_ENTITIES * WASM_SLAB_FLOATS_PER_ENTITY]
     var transform_slab_count: Int32
 
+    # Freestanding zero-allocation Web Speech accessibility buffer (`flint_speech_*`, #099)
+    var speech_buf: Array[UInt8, WASM_SPEECH_MAX_BYTES]
+    var speech_len: Int32
+    var speech_interrupt: UInt8
+    var speech_rate: Float32
+    var speech_seq: UInt32
+    var speech_cancel_seq: UInt32
+
     def __init__(out self, gravity_y: Float32 = Float32(-9.81)):
         self.generations = Array[UInt32, WASM_MAX_ENTITIES](fill=1)
         self.alive = Array[UInt8, WASM_MAX_ENTITIES](fill=0)
@@ -390,6 +399,12 @@ struct WasmWorldRuntime(Movable):
 
         self.transform_slab = Array[Float32, WASM_MAX_ENTITIES * WASM_SLAB_FLOATS_PER_ENTITY](fill=0.0)
         self.transform_slab_count = 0
+        self.speech_buf = Array[UInt8, WASM_SPEECH_MAX_BYTES](fill=UInt8(0))
+        self.speech_len = 0
+        self.speech_interrupt = UInt8(0)
+        self.speech_rate = Float32(1.0)
+        self.speech_seq = UInt32(0)
+        self.speech_cancel_seq = UInt32(0)
 
     def reset(mut self, gravity_y: Float32 = Float32(-9.81)):
         for i in range(WASM_MAX_ENTITIES):
@@ -430,6 +445,13 @@ struct WasmWorldRuntime(Movable):
         self.sim_time = 0.0
         self.contact_count = 0
         self.transform_slab_count = 0
+        for s in range(WASM_SPEECH_MAX_BYTES):
+            self.speech_buf[s] = UInt8(0)
+        self.speech_len = 0
+        self.speech_interrupt = UInt8(0)
+        self.speech_rate = Float32(1.0)
+        self.speech_seq = UInt32(0)
+        self.speech_cancel_seq = UInt32(0)
 
     @always_inline
     def _encode_handle(self, slot: Int) -> Int32:
@@ -1262,10 +1284,86 @@ struct WasmWorldRuntime(Movable):
             else:
                 self.sleep_timer[i] = 0.0
 
+        if self.input.rumble_ms > Float32(0.0):
+            self.input.rumble_ms = max(Float32(0.0), self.input.rumble_ms - dt * Float32(1000.0))
+            if self.input.rumble_ms <= Float32(0.0):
+                self.input.rumble_low = Float32(0.0)
+                self.input.rumble_high = Float32(0.0)
+
         self.tick_count += 1
         self.sim_time += dt
         self._pack_transform_slab()
         return self.transform_slab_count
+
+    def set_haptic_rumble(mut self, low: Float32, high: Float32, duration_ms: Float32) -> Bool:
+        """Queues dual-motor gamepad rumble / mobile haptic pulse inside `WasmInputState` (#099, #108)."""
+        var l = _wf_clamp(low, Float32(0.0), Float32(1.0), Float32(0.0))
+        var h = _wf_clamp(high, Float32(0.0), Float32(1.0), Float32(0.0))
+        var ms = _wf_clamp(duration_ms, Float32(0.0), Float32(2000.0), Float32(0.0))
+        if ms <= Float32(0.0) or (l <= Float32(0.0) and h <= Float32(0.0)):
+            self.clear_haptic_rumble()
+            return False
+        self.input.rumble_low = l
+        self.input.rumble_high = h
+        self.input.rumble_ms = ms
+        _ = wasm_haptic_rumble(Int32(0), l, h, ms)
+        return True
+
+    def clear_haptic_rumble(mut self):
+        self.input.rumble_low = Float32(0.0)
+        self.input.rumble_high = Float32(0.0)
+        self.input.rumble_ms = Float32(0.0)
+
+    def get_haptic_rumble(self) -> Tuple[Float32, Float32, Float32]:
+        return (self.input.rumble_low, self.input.rumble_high, self.input.rumble_ms)
+
+    def consume_haptic_rumble(mut self, out_ptr: Int) -> Int32:
+        if out_ptr == 0:
+            return Int32(-1)
+        if self.input.rumble_ms <= Float32(0.0):
+            return Int32(0)
+        var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_ptr)
+        dst[unsafe_offset=0] = self.input.rumble_low
+        dst[unsafe_offset=1] = self.input.rumble_high
+        dst[unsafe_offset=2] = self.input.rumble_ms
+        self.clear_haptic_rumble()
+        return Int32(1)
+
+    def queue_speech(
+        mut self, text_ptr: Int, text_len: Int32, interrupt: Int32 = 0, rate: Float32 = Float32(1.0)
+    ) -> Int32:
+        """Queues a UTF-8 screen-reader utterance in linear memory and forwards to browser Web Speech (#099)."""
+        if text_ptr == 0 or text_len <= Int32(0):
+            return Int32(0)
+        var n = min(WASM_SPEECH_MAX_BYTES, Int(text_len))
+        var src = Pointer[UInt8, AnyOrigin[mut=False]](unsafe_from_address=text_ptr)
+        for i in range(n):
+            self.speech_buf[i] = src[unsafe_offset=i]
+        self.speech_len = Int32(n)
+        self.speech_interrupt = UInt8(1) if interrupt != Int32(0) else UInt8(0)
+        self.speech_rate = _wf_clamp(rate, Float32(0.5), Float32(2.0), Float32(1.0))
+        self.speech_seq += UInt32(1)
+        _ = wasm_speech_speak(Int(Pointer(to=self.speech_buf[0])), self.speech_len, Int32(self.speech_interrupt), self.speech_rate)
+        return self.speech_len
+
+    def cancel_speech(mut self) -> Int32:
+        self.speech_len = Int32(0)
+        self.speech_interrupt = UInt8(0)
+        self.speech_cancel_seq += UInt32(1)
+        _ = wasm_speech_cancel()
+        return Int32(self.speech_cancel_seq)
+
+    def consume_speech(mut self, out_ptr: Int, max_bytes: Int32) -> Int32:
+        if out_ptr == 0 or max_bytes <= Int32(0):
+            return Int32(-1)
+        if self.speech_len <= Int32(0):
+            return Int32(0)
+        var n = min(Int(self.speech_len), Int(max_bytes))
+        var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=out_ptr)
+        for i in range(n):
+            dst[unsafe_offset=i] = self.speech_buf[i]
+        self.speech_len = Int32(0)
+        return Int32(n)
 
     def state_hash(self) -> UInt64:
         """Deterministic FNV-1a 64-bit checksum of all active 6-DOF bodies."""
@@ -1745,3 +1843,142 @@ def flint_world_broadphase_checks(world_ptr: Int) abi("C") -> Int32:
 @export("flint_world_layout_ptr")
 def flint_world_layout_ptr() abi("C") -> Int:
     return compiled_pcg_layout_ptr()
+
+
+# ============================================================================
+# Browser Web Speech (`flint_speech_*`) & Haptic Rumble (`flint_world_*_haptic_rumble`)
+# ============================================================================
+
+def wasm_speech_speak(
+    text_ptr: Int, text_len: Int32, interrupt: Int32 = 0, rate: Float32 = Float32(1.0)
+) -> Int32:
+    """Browser WASM host import hook for `env.flint_speech_speak` (`tools/sketch_runtime.js`, #099)."""
+    comptime if size_of[Int]() == 4:
+        return external_call["flint_speech_speak", Int32](text_ptr, text_len, interrupt, rate)
+    else:
+        _ = text_ptr
+        _ = interrupt
+        _ = rate
+        return text_len if text_len > Int32(0) else Int32(0)
+
+
+def wasm_speech_cancel() -> Int32:
+    """Browser WASM host import hook for `env.flint_speech_cancel` (`tools/sketch_runtime.js`, #099)."""
+    comptime if size_of[Int]() == 4:
+        return external_call["flint_speech_cancel", Int32]()
+    else:
+        return Int32(1)
+
+
+def wasm_haptic_rumble(pad_idx: Int32, low: Float32, high: Float32, duration_ms: Float32) -> Int32:
+    """Browser WASM host import hook for `env.flint_gamepad_rumble` (`tools/sketch_runtime.js`, #108)."""
+    comptime if size_of[Int]() == 4:
+        return external_call["flint_gamepad_rumble", Int32](pad_idx, low, high, duration_ms)
+    else:
+        _ = pad_idx
+        _ = low
+        _ = high
+        return Int32(1) if duration_ms > Float32(0.0) else Int32(0)
+
+
+def wasm_haptic_pulse(duration_ms: Int32) -> Int32:
+    """Browser WASM host import hook for `env.flint_haptic_pulse` (`tools/sketch_runtime.js`, #108)."""
+    comptime if size_of[Int]() == 4:
+        return external_call["flint_haptic_pulse", Int32](duration_ms)
+    else:
+        return Int32(1) if duration_ms > Int32(0) else Int32(0)
+
+
+@export("flint_world_set_haptic_rumble")
+def flint_world_set_haptic_rumble(
+    world_ptr: Int, low: Float32, high: Float32, duration_ms: Float32
+) abi("C") -> Int32:
+    """Queues dual-motor gamepad rumble / haptic pulse into the WASM world runtime (#108)."""
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return Int32(1) if w.set_haptic_rumble(low, high, duration_ms) else Int32(0)
+
+
+@export("flint_world_get_haptic_rumble")
+def flint_world_get_haptic_rumble(world_ptr: Int, out_ptr: Int) abi("C") -> Int32:
+    """Reads active `[low, high, duration_ms]` haptic rumble without clearing it (#108)."""
+    if world_ptr == 0 or out_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=out_ptr)
+    dst[unsafe_offset=0] = w.input.rumble_low
+    dst[unsafe_offset=1] = w.input.rumble_high
+    dst[unsafe_offset=2] = w.input.rumble_ms
+    return Int32(1) if w.input.rumble_ms > Float32(0.0) else Int32(0)
+
+
+@export("flint_world_consume_haptic_rumble")
+def flint_world_consume_haptic_rumble(world_ptr: Int, out_ptr: Int) abi("C") -> Int32:
+    """Reads and clears pending `[low, high, duration_ms]` haptic rumble (#108)."""
+    if world_ptr == 0 or out_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.consume_haptic_rumble(out_ptr)
+
+
+@export("flint_world_clear_haptic_rumble")
+def flint_world_clear_haptic_rumble(world_ptr: Int) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    w.clear_haptic_rumble()
+    return Int32(0)
+
+
+@export("flint_speech_enqueue")
+def flint_speech_enqueue(
+    world_ptr: Int, text_ptr: Int, text_len: Int32, interrupt: Int32, rate: Float32
+) abi("C") -> Int32:
+    """Enqueues UTF-8 accessibility narration into the WASM world runtime & browser Web Speech (#099)."""
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.queue_speech(text_ptr, text_len, interrupt, rate)
+
+
+@export("flint_speech_poll")
+def flint_speech_poll(world_ptr: Int, out_ptr: Int, max_bytes: Int32) abi("C") -> Int32:
+    """Drains the queued UTF-8 narration utterance into `out_ptr` (returns byte count, #099)."""
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.consume_speech(out_ptr, max_bytes)
+
+
+@export("flint_speech_clear")
+def flint_speech_clear(world_ptr: Int) abi("C") -> Int32:
+    """Cancels active & queued Web Speech narration in the WASM world runtime (#099)."""
+    if world_ptr == 0:
+        return Int32(-1)
+    ref w = Pointer[WasmWorldRuntime, MutAnyOrigin](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.cancel_speech()
+
+
+@export("flint_speech_seq")
+def flint_speech_seq(world_ptr: Int) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(0)
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return Int32(w.speech_seq)
+
+
+@export("flint_speech_rate")
+def flint_speech_rate(world_ptr: Int) abi("C") -> Float32:
+    if world_ptr == 0:
+        return Float32(1.0)
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return w.speech_rate
+
+
+@export("flint_speech_interrupt_flag")
+def flint_speech_interrupt_flag(world_ptr: Int) abi("C") -> Int32:
+    if world_ptr == 0:
+        return Int32(0)
+    ref w = Pointer[WasmWorldRuntime, AnyOrigin[mut=False]](unsafe_from_address=world_ptr)[unsafe_offset=0]
+    return Int32(w.speech_interrupt)

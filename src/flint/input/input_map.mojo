@@ -344,13 +344,27 @@ struct ActionState(Copyable, Movable):
         self.double_tap_triggered = False
 
 
-@fieldwise_init
 struct InputPromptGlyph(Copyable, ImplicitlyCopyable, Movable):
-    """Device-adaptive UI prompt glyph descriptor."""
+    """Device-adaptive UI prompt glyph descriptor carrying `BIND_*` source kind (#108)."""
     var device_kind: Int
     var label: String
     var symbol_id: Int
     var color_rgba8: UInt32
+    var source_kind: Int
+
+    def __init__(
+        out self,
+        device_kind: Int = INPUT_DEV_KBM,
+        label: String = "?",
+        symbol_id: Int = -1,
+        color_rgba8: UInt32 = UInt32(0xFF8892A0),
+        source_kind: Int = -1,
+    ):
+        self.device_kind = device_kind
+        self.label = label
+        self.symbol_id = symbol_id
+        self.color_rgba8 = color_rgba8
+        self.source_kind = source_kind
 
 
 def _keycode_display_name(key: Int) -> String:
@@ -402,9 +416,9 @@ def _pad_control_display_for_device(ctrl: Int, device_kind: Int) -> Tuple[String
         if ctrl == PAD_BACK:
             return ("-", UInt32(0xFFD0D6E0))
         if ctrl == PAD_LEFT_STICK:
-            return ("L3", UInt32(0xFFD0D6E0))
+            return ("LS", UInt32(0xFFD0D6E0))
         if ctrl == PAD_RIGHT_STICK:
-            return ("R3", UInt32(0xFFD0D6E0))
+            return ("RS", UInt32(0xFFD0D6E0))
         if ctrl == PAD_UP:
             return ("D-Up", UInt32(0xFFD0D6E0))
         if ctrl == PAD_DOWN:
@@ -969,14 +983,14 @@ struct InputMap(Resource, Copyable, Movable):
         if want_pad:
             if b.source_kind == BIND_PAD_BUTTON:
                 var pd = _pad_control_display_for_device(b.code, self.active_device)
-                return (True, InputPromptGlyph(self.active_device, pd[0], b.code, pd[1]))
+                return (True, InputPromptGlyph(self.active_device, pd[0], b.code, pd[1], BIND_PAD_BUTTON))
             if b.source_kind == BIND_PAD_AXIS_1D:
                 var ad = _pad_axis_display_for_device(b.code, self.active_device)
-                return (True, InputPromptGlyph(self.active_device, ad[0], b.code, ad[1]))
+                return (True, InputPromptGlyph(self.active_device, ad[0], b.code, ad[1], BIND_PAD_AXIS_1D))
             if b.source_kind == BIND_PAD_STICK_2D:
                 var sd = _pad_stick_display(b.code)
-                return (True, InputPromptGlyph(self.active_device, sd[0], b.code, sd[1]))
-            return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0)))
+                return (True, InputPromptGlyph(self.active_device, sd[0], b.code, sd[1], BIND_PAD_STICK_2D))
+            return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0), -1))
         if b.source_kind == BIND_KEY:
             var prefix = String()
             if (b.modifiers & MOD_CTRL) != 0:
@@ -985,15 +999,30 @@ struct InputMap(Resource, Copyable, Movable):
                 prefix += "Shift+"
             if (b.modifiers & MOD_ALT) != 0:
                 prefix += "Alt+"
-            return (True, InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0)))
+            return (
+                True,
+                InputPromptGlyph(INPUT_DEV_KBM, prefix + _keycode_display_name(b.code), b.code, UInt32(0xFFE6EAF0), BIND_KEY),
+            )
         if b.source_kind == BIND_MOUSE_BUTTON:
-            var mb_label = String("LMB") if b.code == 0 else (String("RMB") if b.code == 1 else (String("MMB") if b.code == 2 else ("M" + String(b.code))))
-            return (True, InputPromptGlyph(INPUT_DEV_KBM, mb_label, b.code, UInt32(0xFFE6EAF0)))
+            var mb_label: String
+            if b.code == 0:
+                mb_label = "LMB"
+            elif b.code == 1:
+                mb_label = "RMB"
+            elif b.code == 2:
+                mb_label = "MMB"
+            elif b.code == 3:
+                mb_label = "MB4"
+            elif b.code == 4:
+                mb_label = "MB5"
+            else:
+                mb_label = "M" + String(b.code + 1)
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, mb_label, b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_BUTTON))
         if b.source_kind == BIND_MOUSE_DELTA_2D:
-            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Mouse", b.code, UInt32(0xFFE6EAF0)))
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Mouse", b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_DELTA_2D))
         if b.source_kind == BIND_MOUSE_WHEEL_1D:
-            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Scroll", b.code, UInt32(0xFFE6EAF0)))
-        return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0)))
+            return (True, InputPromptGlyph(INPUT_DEV_KBM, "Scroll", b.code, UInt32(0xFFE6EAF0), BIND_MOUSE_WHEEL_1D))
+        return (False, InputPromptGlyph(self.active_device, "?", -1, UInt32(0xFF8892A0), -1))
 
     def prompt_glyph_for(self, action_name: String) -> InputPromptGlyph:
         var want_pad = self.active_device != INPUT_DEV_KBM

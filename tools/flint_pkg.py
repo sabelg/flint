@@ -20,12 +20,15 @@ import argparse
 import hashlib
 import json
 import os
+import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 import time
+import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
@@ -1476,6 +1479,566 @@ def package_vsix(
 
 
 # ---------------------------------------------------------------------------
+# Mobile Packaging Targets: `android-apk` & `ios-ipa` (#032)
+# ---------------------------------------------------------------------------
+
+def _sanitize_mobile_id(raw: str) -> str:
+    cleaned = re.sub(r"[^a-zA-Z0-9]+", "_", raw.strip().lower()).strip("_")
+    if not cleaned:
+        return "flint_app"
+    if cleaned[0].isdigit():
+        cleaned = "app_" + cleaned
+    return cleaned
+
+
+def _bundle_mobile_flpk(
+    dest_flpk: Path,
+    *,
+    project_dir: Path,
+    assets_dir: Optional[Path] = None,
+    flpk_override: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Bundles an existing `.flpk` archive or packs loose assets into a deterministic `FLPK` v3 container."""
+    dest_flpk.parent.mkdir(parents=True, exist_ok=True)
+    source_flpk: Optional[Path] = None
+    if flpk_override is not None and flpk_override.is_file():
+        source_flpk = flpk_override.resolve()
+    else:
+        for cand in (
+            project_dir / "build" / "assets.flpk",
+            project_dir / "assets.flpk",
+        ):
+            if cand.is_file():
+                source_flpk = cand.resolve()
+                break
+
+    if source_flpk is not None:
+        shutil.copy2(source_flpk, dest_flpk)
+        raw = dest_flpk.read_bytes()
+        return {
+            "mode": "copied",
+            "source": str(source_flpk),
+            "path": str(dest_flpk),
+            "size_bytes": len(raw),
+            "sha256": hashlib.sha256(raw).hexdigest(),
+            "asset_count": -1,
+            "magic_ok": raw[:4] == b"FLPK",
+        }
+
+    src_assets = assets_dir.resolve() if assets_dir is not None else (project_dir / "assets").resolve()
+    files: List[Tuple[str, bytes]] = []
+    if src_assets.is_dir():
+        for p in sorted(src_assets.rglob("*")):
+            if p.is_file():
+                rel = p.relative_to(src_assets).as_posix()
+                files.append((rel, p.read_bytes()))
+
+    # Deterministic FLPK v3-magic header (64 bytes) + length-prefixed asset entries.
+    # Header: magic(4)="FLPK", version(4)=3, flags(4)=0, entry_count(4), reserved(48)
+    buf = bytearray()
+    buf.extend(struct.pack("<4sIII", b"FLPK", 3, 0, len(files)))
+    buf.extend(b"\x00" * (64 - len(buf)))
+    for rel, data in files:
+        rel_b = rel.encode("utf-8")
+        buf.extend(struct.pack("<II", len(rel_b), len(data)))
+        buf.extend(rel_b)
+        buf.extend(data)
+    dest_flpk.write_bytes(bytes(buf))
+    return {
+        "mode": "packed",
+        "source": str(src_assets) if src_assets.is_dir() else "",
+        "path": str(dest_flpk),
+        "size_bytes": len(buf),
+        "sha256": hashlib.sha256(buf).hexdigest(),
+        "asset_count": len(files),
+        "magic_ok": buf[:4] == b"FLPK",
+    }
+
+
+def detect_android_sdk() -> Dict[str, Any]:
+    """Probes Android NDK/SDK environment variables and packaging tools (`aapt2`, `zipalign`, `apksigner`)."""
+    ndk_home = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT") or ""
+    sdk_home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
+    ndk_path = Path(ndk_home) if ndk_home else None
+    sdk_path = Path(sdk_home) if sdk_home else None
+    ndk_valid = bool(ndk_path and ndk_path.is_dir())
+    sdk_valid = bool(sdk_path and sdk_path.is_dir())
+    aapt2 = shutil.which("aapt2") or ""
+    zipalign = shutil.which("zipalign") or ""
+    apksigner = shutil.which("apksigner") or ""
+    ndk_clang = ""
+    if ndk_valid and ndk_path is not None:
+        for cand in sorted(ndk_path.glob("toolchains/llvm/prebuilt/*/bin/aarch64-linux-android*-clang")):
+            if cand.is_file():
+                ndk_clang = str(cand)
+                break
+    return {
+        "ndk_home": ndk_home,
+        "sdk_home": sdk_home,
+        "ndk_available": ndk_valid,
+        "sdk_available": sdk_valid,
+        "ndk_clang": ndk_clang,
+        "aapt2": aapt2,
+        "zipalign": zipalign,
+        "apksigner": apksigner,
+        "ready": ndk_valid and bool(ndk_clang),
+    }
+
+
+def detect_ios_sdk() -> Dict[str, Any]:
+    """Probes macOS Xcode & `iphoneos` SDK availability via `xcrun`."""
+    is_darwin = sys.platform == "darwin"
+    xcrun = shutil.which("xcrun") or ""
+    codesign = shutil.which("codesign") or ""
+    lipo = shutil.which("lipo") or ""
+    sdk_path = ""
+    if is_darwin and xcrun:
+        proc = subprocess.run(
+            [xcrun, "--sdk", "iphoneos", "--show-sdk-path"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc.returncode == 0:
+            sdk_path = proc.stdout.strip()
+    return {
+        "is_darwin": is_darwin,
+        "xcrun": xcrun,
+        "codesign": codesign,
+        "lipo": lipo,
+        "iphoneos_sdk": sdk_path,
+        "ready": is_darwin and bool(sdk_path),
+    }
+
+
+def _load_project_mobile_meta(project_dir: Path) -> Dict[str, str]:
+    toml_path = project_dir / "flint.toml"
+    out = {"name": project_dir.resolve().name, "version": "1.0.0", "entry": "src/main.mojo", "bundle_id": ""}
+    if toml_path.is_file():
+        parsed = parse_flint_pkg_toml(toml_path)
+        proj = parsed.get("project", {})
+        mob = parsed.get("mobile", {})
+        if isinstance(proj, dict):
+            if proj.get("name"):
+                out["name"] = str(proj["name"])
+            if proj.get("version"):
+                out["version"] = str(proj["version"])
+            if proj.get("entry"):
+                out["entry"] = str(proj["entry"])
+        if isinstance(mob, dict):
+            if mob.get("bundle_id"):
+                out["bundle_id"] = str(mob["bundle_id"])
+            elif mob.get("package_id"):
+                out["bundle_id"] = str(mob["package_id"])
+    return out
+
+
+def render_android_manifest_xml(
+    *,
+    package_id: str,
+    app_label: str,
+    lib_name: str,
+    version_name: str = "1.0.0",
+    version_code: int = 1,
+    min_sdk: int = 26,
+    target_sdk: int = 34,
+) -> str:
+    """Renders a valid Android `NativeActivity` + Vulkan 1.1 `AndroidManifest.xml` (#032)."""
+    return (
+        '<?xml version="1.0" encoding="utf-8"?>\n'
+        '<manifest xmlns:android="http://schemas.android.com/apk/res/android"\n'
+        f'    package="{xml_escape(package_id)}"\n'
+        f'    android:versionCode="{int(version_code)}"\n'
+        f'    android:versionName="{xml_escape(version_name)}">\n'
+        f'  <uses-sdk android:minSdkVersion="{int(min_sdk)}" android:targetSdkVersion="{int(target_sdk)}" />\n'
+        '  <uses-feature android:name="android.hardware.vulkan.level" android:version="1" android:required="true" />\n'
+        '  <uses-feature android:name="android.hardware.vulkan.version" android:version="0x401000" android:required="true" />\n'
+        '  <uses-feature android:name="android.hardware.touchscreen" android:required="false" />\n'
+        f'  <application android:label="{xml_escape(app_label)}" android:hasCode="false" android:extractNativeLibs="true">\n'
+        '    <activity android:name="android.app.NativeActivity"\n'
+        f'        android:label="{xml_escape(app_label)}"\n'
+        '        android:exported="true"\n'
+        '        android:screenOrientation="sensorLandscape"\n'
+        '        android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|smallestScreenSize">\n'
+        f'      <meta-data android:name="android.app.lib_name" android:value="{xml_escape(lib_name)}" />\n'
+        '      <intent-filter>\n'
+        '        <action android:name="android.intent.action.MAIN" />\n'
+        '        <category android:name="android.intent.category.LAUNCHER" />\n'
+        '      </intent-filter>\n'
+        '    </activity>\n'
+        '  </application>\n'
+        '</manifest>\n'
+    )
+
+
+def render_ios_info_plist(
+    *,
+    bundle_id: str,
+    app_name: str,
+    executable_name: str,
+    version: str = "1.0.0",
+    build_number: str = "1",
+    min_ios: str = "15.0",
+) -> bytes:
+    """Renders a valid Apple XML `Info.plist` for iOS Metal/MoltenVK + 120Hz ProMotion apps (#032)."""
+    plist_obj = {
+        "CFBundleDevelopmentRegion": "en",
+        "CFBundleDisplayName": app_name,
+        "CFBundleExecutable": executable_name,
+        "CFBundleIdentifier": bundle_id,
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": app_name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": str(build_number),
+        "LSRequiresIPhoneOS": True,
+        "MinimumOSVersion": min_ios,
+        "UIRequiresFullScreen": True,
+        "UIStatusBarHidden": True,
+        "CADisableMinimumFrameDurationOnPhone": True,
+        "UIRequiredDeviceCapabilities": ["arm64", "metal"],
+        "UISupportedInterfaceOrientations": [
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ],
+    }
+    return plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
+
+
+def package_android_apk(
+    project_dir: Path,
+    out_dir: Path,
+    *,
+    app_name: str = "",
+    package_id: str = "",
+    version: str = "",
+    version_code: int = 1,
+    min_sdk: int = 26,
+    target_sdk: int = 34,
+    abi: str = "arm64-v8a",
+    entry: str = "",
+    assets_dir: Optional[Path] = None,
+    flpk_path: Optional[Path] = None,
+    dry_run: bool = False,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    """Stages, validates, and bundles an Android `.apk` package (`AndroidManifest.xml`, `assets/assets.flpk`,
+    and `lib/<abi>/lib<name>.so` cross-compile plan / SDK-aware build, #032)."""
+    proj = project_dir.resolve()
+    meta = _load_project_mobile_meta(proj)
+    eff_name = app_name.strip() or meta["name"]
+    eff_ver = version.strip() or meta["version"]
+    eff_entry = entry.strip() or meta["entry"]
+    lib_name = _sanitize_mobile_id(eff_name)
+    eff_pkg_id = package_id.strip() or meta["bundle_id"] or f"com.flint.{lib_name}"
+
+    out_root = out_dir.resolve()
+    staging_dir = out_root / "android-staging"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    (staging_dir / "assets").mkdir(parents=True, exist_ok=True)
+    (staging_dir / "lib" / abi).mkdir(parents=True, exist_ok=True)
+    (staging_dir / "META-INF").mkdir(parents=True, exist_ok=True)
+
+    manifest_xml = render_android_manifest_xml(
+        package_id=eff_pkg_id,
+        app_label=eff_name,
+        lib_name=lib_name,
+        version_name=eff_ver,
+        version_code=version_code,
+        min_sdk=min_sdk,
+        target_sdk=target_sdk,
+    )
+    # Validate well-formed XML via stdlib ElementTree
+    ET.fromstring(manifest_xml)
+    manifest_path = staging_dir / "AndroidManifest.xml"
+    manifest_path.write_text(manifest_xml, encoding="utf-8")
+
+    flpk_info = _bundle_mobile_flpk(
+        staging_dir / "assets" / "assets.flpk",
+        project_dir=proj,
+        assets_dir=assets_dir,
+        flpk_override=flpk_path,
+    )
+
+    sdk_info = detect_android_sdk()
+    triple = "aarch64-unknown-linux-android" if abi == "arm64-v8a" else "x86_64-unknown-linux-android"
+    so_path = staging_dir / "lib" / abi / f"lib{lib_name}.so"
+    entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
+    cross_cmd = [
+        "mojo",
+        "build",
+        str(entry_path),
+        "--emit",
+        "shared-lib",
+        "--target",
+        triple,
+        "-I",
+        str(root / "src"),
+        "-I",
+        str(proj / "src"),
+        "-O3",
+        "--fp-mode",
+        "contract=off",
+        "--Werror",
+        "-o",
+        str(so_path),
+    ]
+
+    compiled_native = False
+    compile_error = ""
+    if not dry_run:
+        if not sdk_info["ready"]:
+            compile_error = (
+                "Android NDK toolchain not found (set ANDROID_NDK_HOME or pass --dry-run to validate staging)."
+            )
+        else:
+            mojo_bin, mojo_env = _resolve_mojo_for_pkg(root)
+            if not mojo_bin:
+                compile_error = "Mojo 1.2 compiler not found for Android cross-compilation."
+            elif not entry_path.is_file():
+                compile_error = f"Entry source file not found: {entry_path}"
+            else:
+                real_cmd = [mojo_bin] + cross_cmd[1:]
+                proc = subprocess.run(real_cmd, env=mojo_env, capture_output=True, text=True, check=False)
+                if proc.returncode == 0 and so_path.is_file():
+                    compiled_native = True
+                else:
+                    compile_error = f"Android cross-compile failed: {(proc.stderr or proc.stdout).strip()[:400]}"
+
+    meta_mf = (
+        "Manifest-Version: 1.0\n"
+        "Created-By: Flint Engine v5 Mobile Packager\n"
+        f"Flint-Target: android-apk ({abi})\n"
+        f"Flint-Package-Id: {eff_pkg_id}\n"
+        f"Flint-Dry-Run: {'true' if dry_run else 'false'}\n"
+    )
+    (staging_dir / "META-INF" / "MANIFEST.MF").write_text(meta_mf, encoding="utf-8")
+
+    plan = {
+        "target": "android-apk",
+        "dry_run": dry_run,
+        "app_name": eff_name,
+        "package_id": eff_pkg_id,
+        "lib_name": lib_name,
+        "version": eff_ver,
+        "version_code": version_code,
+        "min_sdk": min_sdk,
+        "target_sdk": target_sdk,
+        "abi": abi,
+        "triple": triple,
+        "entry": str(entry_path),
+        "cross_compile_cmd": cross_cmd,
+        "compiled_native": compiled_native,
+        "sdk": sdk_info,
+        "flpk": flpk_info,
+    }
+    plan_path = staging_dir / "build-plan.json"
+    plan_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    apk_path = out_root / f"{lib_name}.apk"
+    packaged_entries: List[str] = []
+    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(manifest_path, arcname="AndroidManifest.xml")
+        packaged_entries.append("AndroidManifest.xml")
+        zf.write(staging_dir / "assets" / "assets.flpk", arcname="assets/assets.flpk", compress_type=zipfile.ZIP_STORED)
+        packaged_entries.append("assets/assets.flpk")
+        zf.write(staging_dir / "META-INF" / "MANIFEST.MF", arcname="META-INF/MANIFEST.MF")
+        packaged_entries.append("META-INF/MANIFEST.MF")
+        if so_path.is_file():
+            arc_so = f"lib/{abi}/lib{lib_name}.so"
+            zf.write(so_path, arcname=arc_so)
+            packaged_entries.append(arc_so)
+        else:
+            zf.writestr("META-INF/flint-build-plan.json", plan_path.read_text(encoding="utf-8"))
+            packaged_entries.append("META-INF/flint-build-plan.json")
+
+    apk_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
+    ok = (dry_run or compiled_native) and flpk_info["magic_ok"]
+    res: Dict[str, Any] = {
+        "ok": ok,
+        "target": "android-apk",
+        "dry_run": dry_run,
+        "compiled_native": compiled_native,
+        "sdk_available": sdk_info["ready"],
+        "app_name": eff_name,
+        "package_id": eff_pkg_id,
+        "abi": abi,
+        "staging_dir": str(staging_dir),
+        "manifest_path": str(manifest_path),
+        "flpk_path": flpk_info["path"],
+        "flpk_sha256": flpk_info["sha256"],
+        "apk_path": str(apk_path),
+        "apk_sha256": apk_sha,
+        "apk_entries": packaged_entries,
+        "build_plan": str(plan_path),
+    }
+    if compile_error:
+        res["error"] = compile_error
+    return res
+
+
+def package_ios_ipa(
+    project_dir: Path,
+    out_dir: Path,
+    *,
+    app_name: str = "",
+    bundle_id: str = "",
+    version: str = "",
+    build_number: str = "1",
+    min_ios: str = "15.0",
+    entry: str = "",
+    assets_dir: Optional[Path] = None,
+    flpk_path: Optional[Path] = None,
+    dry_run: bool = False,
+    root: Path = ROOT,
+) -> Dict[str, Any]:
+    """Stages, validates, and bundles an iOS `.ipa` package (`Payload/<App>.app/Info.plist`,
+    `assets/assets.flpk`, and `arm64-apple-ios` cross-compile plan / SDK-aware build, #032)."""
+    proj = project_dir.resolve()
+    meta = _load_project_mobile_meta(proj)
+    eff_name = app_name.strip() or meta["name"]
+    eff_ver = version.strip() or meta["version"]
+    eff_entry = entry.strip() or meta["entry"]
+    exec_name = _sanitize_mobile_id(eff_name)
+    eff_bundle_id = bundle_id.strip() or meta["bundle_id"] or f"com.flint.{exec_name}"
+
+    out_root = out_dir.resolve()
+    staging_dir = out_root / "ios-staging"
+    if staging_dir.exists():
+        shutil.rmtree(staging_dir)
+    app_bundle_dir = staging_dir / "Payload" / f"{exec_name}.app"
+    (app_bundle_dir / "assets").mkdir(parents=True, exist_ok=True)
+    (app_bundle_dir / "Frameworks").mkdir(parents=True, exist_ok=True)
+
+    plist_bytes = render_ios_info_plist(
+        bundle_id=eff_bundle_id,
+        app_name=eff_name,
+        executable_name=exec_name,
+        version=eff_ver,
+        build_number=build_number,
+        min_ios=min_ios,
+    )
+    # Validate XML plist round-trip via stdlib plistlib
+    parsed_plist = plistlib.loads(plist_bytes)
+    assert parsed_plist["CFBundleIdentifier"] == eff_bundle_id
+    plist_path = app_bundle_dir / "Info.plist"
+    plist_path.write_bytes(plist_bytes)
+
+    flpk_info = _bundle_mobile_flpk(
+        app_bundle_dir / "assets" / "assets.flpk",
+        project_dir=proj,
+        assets_dir=assets_dir,
+        flpk_override=flpk_path,
+    )
+
+    sdk_info = detect_ios_sdk()
+    triple = "arm64-apple-ios"
+    bin_path = app_bundle_dir / exec_name
+    entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
+    cross_cmd = [
+        "mojo",
+        "build",
+        str(entry_path),
+        "--target",
+        triple,
+        "-I",
+        str(root / "src"),
+        "-I",
+        str(proj / "src"),
+        "-O3",
+        "--fp-mode",
+        "contract=off",
+        "--Werror",
+        "-o",
+        str(bin_path),
+    ]
+
+    compiled_native = False
+    compile_error = ""
+    if not dry_run:
+        if not sdk_info["ready"]:
+            compile_error = (
+                "macOS Xcode iOS SDK (iphoneos) not found (run on macOS with Xcode or pass --dry-run to validate staging)."
+            )
+        else:
+            mojo_bin, mojo_env = _resolve_mojo_for_pkg(root)
+            if not mojo_bin:
+                compile_error = "Mojo 1.2 compiler not found for iOS cross-compilation."
+            elif not entry_path.is_file():
+                compile_error = f"Entry source file not found: {entry_path}"
+            else:
+                real_cmd = [mojo_bin] + cross_cmd[1:]
+                proc = subprocess.run(real_cmd, env=mojo_env, capture_output=True, text=True, check=False)
+                if proc.returncode == 0 and bin_path.is_file():
+                    compiled_native = True
+                else:
+                    compile_error = f"iOS cross-compile failed: {(proc.stderr or proc.stdout).strip()[:400]}"
+
+    plan = {
+        "target": "ios-ipa",
+        "dry_run": dry_run,
+        "app_name": eff_name,
+        "bundle_id": eff_bundle_id,
+        "executable": exec_name,
+        "version": eff_ver,
+        "build_number": build_number,
+        "min_ios": min_ios,
+        "triple": triple,
+        "frameworks": ["UIKit", "QuartzCore", "Metal", "CoreMotion", "AVFAudio", "MoltenVK"],
+        "entry": str(entry_path),
+        "cross_compile_cmd": cross_cmd,
+        "compiled_native": compiled_native,
+        "sdk": sdk_info,
+        "flpk": flpk_info,
+    }
+    plan_path = staging_dir / "build-plan.json"
+    plan_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    ipa_path = out_root / f"{exec_name}.ipa"
+    app_prefix = f"Payload/{exec_name}.app"
+    packaged_entries: List[str] = []
+    with zipfile.ZipFile(ipa_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(plist_path, arcname=f"{app_prefix}/Info.plist")
+        packaged_entries.append(f"{app_prefix}/Info.plist")
+        zf.write(
+            app_bundle_dir / "assets" / "assets.flpk",
+            arcname=f"{app_prefix}/assets/assets.flpk",
+            compress_type=zipfile.ZIP_STORED,
+        )
+        packaged_entries.append(f"{app_prefix}/assets/assets.flpk")
+        if bin_path.is_file():
+            zf.write(bin_path, arcname=f"{app_prefix}/{exec_name}")
+            packaged_entries.append(f"{app_prefix}/{exec_name}")
+        else:
+            zf.writestr(f"{app_prefix}/flint-build-plan.json", plan_path.read_text(encoding="utf-8"))
+            packaged_entries.append(f"{app_prefix}/flint-build-plan.json")
+
+    ipa_sha = hashlib.sha256(ipa_path.read_bytes()).hexdigest()
+    ok = (dry_run or compiled_native) and flpk_info["magic_ok"]
+    res: Dict[str, Any] = {
+        "ok": ok,
+        "target": "ios-ipa",
+        "dry_run": dry_run,
+        "compiled_native": compiled_native,
+        "sdk_available": sdk_info["ready"],
+        "app_name": eff_name,
+        "bundle_id": eff_bundle_id,
+        "staging_dir": str(staging_dir),
+        "plist_path": str(plist_path),
+        "flpk_path": flpk_info["path"],
+        "flpk_sha256": flpk_info["sha256"],
+        "ipa_path": str(ipa_path),
+        "ipa_sha256": ipa_sha,
+        "ipa_entries": packaged_entries,
+        "build_plan": str(plan_path),
+    }
+    if compile_error:
+        res["error"] = compile_error
+    return res
+
+
+# ---------------------------------------------------------------------------
 # CLI Entrypoint (`flint pkg <add|remove|update|search|verify>`)
 # ---------------------------------------------------------------------------
 
@@ -1513,6 +2076,36 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ver.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
     p_ver.add_argument("--skip-compile", action="store_true", help="Skip mojo build --Werror compile check.")
     p_ver.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_apk = sub.add_parser("android-apk", help="Stage/build an Android APK bundle with AndroidManifest.xml & .flpk assets.")
+    p_apk.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
+    p_apk.add_argument("--out", "-o", type=Path, default=None, help="Output directory (default: <project>/build/android-apk).")
+    p_apk.add_argument("--name", default="", help="Override application display name.")
+    p_apk.add_argument("--package-id", default="", help="Android package ID (e.g. com.example.game).")
+    p_apk.add_argument("--version", default="", help="Version name (e.g. 1.0.0).")
+    p_apk.add_argument("--version-code", type=int, default=1, help="Android integer versionCode.")
+    p_apk.add_argument("--min-sdk", type=int, default=26, help="Android minSdkVersion (default 26).")
+    p_apk.add_argument("--target-sdk", type=int, default=34, help="Android targetSdkVersion (default 34).")
+    p_apk.add_argument("--abi", default="arm64-v8a", help="Android native ABI (default arm64-v8a).")
+    p_apk.add_argument("--entry", default="", help="Entry .mojo file override.")
+    p_apk.add_argument("--assets", type=Path, default=None, help="Loose assets directory.")
+    p_apk.add_argument("--flpk", type=Path, default=None, help="Prebuilt .flpk asset pack path.")
+    p_apk.add_argument("--dry-run", action="store_true", help="Stage & validate AndroidManifest.xml/.flpk/.apk without NDK.")
+    p_apk.add_argument("--json", action="store_true", help="Emit JSON output.")
+
+    p_ipa = sub.add_parser("ios-ipa", help="Stage/build an iOS IPA bundle with Info.plist & .flpk assets.")
+    p_ipa.add_argument("--project", "-p", type=Path, default=Path("."), help="Target project directory.")
+    p_ipa.add_argument("--out", "-o", type=Path, default=None, help="Output directory (default: <project>/build/ios-ipa).")
+    p_ipa.add_argument("--name", default="", help="Override application display name.")
+    p_ipa.add_argument("--bundle-id", default="", help="iOS CFBundleIdentifier (e.g. com.example.game).")
+    p_ipa.add_argument("--version", default="", help="CFBundleShortVersionString (e.g. 1.0.0).")
+    p_ipa.add_argument("--build-number", default="1", help="CFBundleVersion build number.")
+    p_ipa.add_argument("--min-ios", default="15.0", help="MinimumOSVersion (default 15.0).")
+    p_ipa.add_argument("--entry", default="", help="Entry .mojo file override.")
+    p_ipa.add_argument("--assets", type=Path, default=None, help="Loose assets directory.")
+    p_ipa.add_argument("--flpk", type=Path, default=None, help="Prebuilt .flpk asset pack path.")
+    p_ipa.add_argument("--dry-run", action="store_true", help="Stage & validate Info.plist/.flpk/.ipa without Xcode SDK.")
+    p_ipa.add_argument("--json", action="store_true", help="Emit JSON output.")
 
     args = p.parse_args(argv)
     try:
@@ -1560,6 +2153,56 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                     print(f"  [{tag}] {r['name']}@{r['version']} sha256={r['sha256_ok']} zero_c={r['zero_c_deps_ok']} werror={r['werror_compile_ok']}")
                     for e in r.get("errors", []):
                         print(f"        ! {e}")
+            return 0 if rep["ok"] else 1
+
+        if args.command == "android-apk":
+            out_dir = args.out if args.out is not None else (args.project / "build" / "android-apk")
+            rep = package_android_apk(
+                args.project,
+                out_dir,
+                app_name=args.name,
+                package_id=args.package_id,
+                version=args.version,
+                version_code=args.version_code,
+                min_sdk=args.min_sdk,
+                target_sdk=args.target_sdk,
+                abi=args.abi,
+                entry=args.entry,
+                assets_dir=args.assets,
+                flpk_path=args.flpk,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                tag = "DRY-RUN OK" if rep["dry_run"] and rep["ok"] else ("OK" if rep["ok"] else "FAILED")
+                print(f"[flint pkg android-apk] {tag}: {rep['apk_path']} (pkg={rep['package_id']}, sha256={rep['apk_sha256'][:16]}...)")
+                if rep.get("error"):
+                    sys.stderr.write(f"[flint pkg android-apk] {rep['error']}\n")
+            return 0 if rep["ok"] else 1
+
+        if args.command == "ios-ipa":
+            out_dir = args.out if args.out is not None else (args.project / "build" / "ios-ipa")
+            rep = package_ios_ipa(
+                args.project,
+                out_dir,
+                app_name=args.name,
+                bundle_id=args.bundle_id,
+                version=args.version,
+                build_number=args.build_number,
+                min_ios=args.min_ios,
+                entry=args.entry,
+                assets_dir=args.assets,
+                flpk_path=args.flpk,
+                dry_run=args.dry_run,
+            )
+            if args.json:
+                print(json.dumps(rep, indent=2))
+            else:
+                tag = "DRY-RUN OK" if rep["dry_run"] and rep["ok"] else ("OK" if rep["ok"] else "FAILED")
+                print(f"[flint pkg ios-ipa] {tag}: {rep['ipa_path']} (bundle={rep['bundle_id']}, sha256={rep['ipa_sha256'][:16]}...)")
+                if rep.get("error"):
+                    sys.stderr.write(f"[flint pkg ios-ipa] {rep['error']}\n")
             return 0 if rep["ok"] else 1
     except Exception as exc:
         sys.stderr.write(f"[flint pkg] ERROR: {exc}\n")

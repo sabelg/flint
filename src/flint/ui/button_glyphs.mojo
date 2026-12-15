@@ -15,6 +15,7 @@ from flint.input.input_map import (
     BIND_PAD_STICK_2D,
     INPUT_DEV_KBM,
     INPUT_DEV_SONY,
+    INPUT_DEV_SWITCH,
     InputMap,
 )
 from flint.platform.input import (
@@ -43,9 +44,6 @@ from flint.platform.input import (
     PAD_X,
     PAD_Y,
 )
-
-# Nintendo Switch active-device constant (compatible with `InputMap.active_device`)
-comptime INPUT_DEV_SWITCH: Int = 3
 
 # Controller USB vendor IDs (Xbox / Sony DualSense / Nintendo Switch Pro & Joy-Con)
 comptime VENDOR_ID_SONY: UInt16 = 0x054C
@@ -459,7 +457,17 @@ def resolve_button_glyph_from_input_map(
     `BIND_MOUSE_WHEEL_1D`, `BIND_MOUSE_DELTA_2D`, `BIND_PAD_AXIS_1D`, and `BIND_PAD_STICK_2D`."""
     var pg = input_map.prompt_glyph_for(action_name)
     if pg.device_kind == INPUT_DEV_KBM:
-        var lbl = String("") if (pg.symbol_id < 0 and pg.label == "?") else pg.label
+        var lbl: String
+        if pg.source_kind == BIND_MOUSE_BUTTON:
+            lbl = mouse_button_label(pg.symbol_id)
+        elif pg.source_kind == BIND_MOUSE_WHEEL_1D:
+            lbl = "Scroll"
+        elif pg.source_kind == BIND_MOUSE_DELTA_2D:
+            lbl = "Mouse"
+        elif pg.source_kind == BIND_KEY or pg.symbol_id >= 0:
+            lbl = pg.label
+        else:
+            lbl = String("") if (pg.symbol_id < 0 and pg.label == "?") else pg.label
         if lbl.byte_length() == 0:
             lbl = _find_kbm_mouse_binding_label(input_map, action_name)
         return ResolvedButtonGlyph(
@@ -471,13 +479,21 @@ def resolve_button_glyph_from_input_map(
         vendor_id=vendor_id,
         device_kind=pg.device_kind,
     )
-    var btn = _find_pad_binding_button(input_map, action_name)
+    var btn = BUTTON_NONE
+    if pg.source_kind == BIND_PAD_BUTTON:
+        btn = button_from_pad_code(pg.symbol_id)
+    elif pg.source_kind == BIND_PAD_AXIS_1D:
+        btn = button_from_pad_axis(pg.symbol_id)
+    elif pg.source_kind == BIND_PAD_STICK_2D:
+        btn = button_from_pad_stick(pg.symbol_id)
     if btn == BUTTON_NONE:
+        btn = _find_pad_binding_button(input_map, action_name)
+    if btn == BUTTON_NONE and pg.source_kind < 0:
         btn = button_from_pad_code(pg.symbol_id)
     if btn == BUTTON_NONE and pg.symbol_id < 0:
-        if pg.label == "RS" or pg.label == "R":
+        if pg.label == "RS" or pg.label == "R" or pg.label == "R Stick":
             btn = BUTTON_RIGHT_STICK
-        elif pg.label == "LS" or pg.label == "L":
+        elif pg.label == "LS" or pg.label == "L" or pg.label == "L Stick":
             btn = BUTTON_LEFT_STICK
         elif pg.label == "LT" or pg.label == "L2" or pg.label == "ZL":
             btn = BUTTON_LT

@@ -116,11 +116,14 @@ comptime JNI_ENV_GET_METHOD_ID: Int = 33
 comptime JNI_ENV_CALL_OBJECT_METHOD_A: Int = 36
 comptime JNI_ENV_CALL_BOOLEAN_METHOD_A: Int = 39
 comptime JNI_ENV_CALL_INT_METHOD_A: Int = 51
+comptime JNI_ENV_CALL_VOID_METHOD_A: Int = 63
 comptime JNI_ENV_GET_FIELD_ID: Int = 94
 comptime JNI_ENV_GET_INT_FIELD: Int = 100
 comptime JNI_ENV_GET_STATIC_METHOD_ID: Int = 113
 comptime JNI_ENV_CALL_STATIC_OBJECT_METHOD_A: Int = 115
 comptime JNI_ENV_NEW_STRING_UTF: Int = 167
+comptime JNI_ENV_GET_STRING_UTF_CHARS: Int = 169
+comptime JNI_ENV_RELEASE_STRING_UTF_CHARS: Int = 170
 comptime JNI_ENV_EXCEPTION_CHECK: Int = 228
 comptime ANDROID_WINDOW_INSETS_TYPE_IME: Int32 = 8  # `WindowInsets.Type.ime()` (API 30+)
 comptime ANATIVEACTIVITY_SHOW_SOFT_INPUT_IMPLICIT: Int32 = 1
@@ -649,6 +652,35 @@ def _jni_call_int_a(env: UInt64, env_vtbl: UInt64, obj: UInt64, mid: UInt64, arg
     return Pointer(to=fn_call).unsafe_bitcast[CallIntAFn]()[unsafe_offset=0](env, obj, mid, args_ptr)
 
 
+def _jni_call_void_a(env: UInt64, env_vtbl: UInt64, obj: UInt64, mid: UInt64, args_ptr: Int) -> Bool:
+    if obj == 0 or mid == 0:
+        return False
+    var fn_call = _jni_fn_at(env_vtbl, JNI_ENV_CALL_VOID_METHOD_A)
+    if fn_call == 0:
+        return False
+    comptime CallVoidAFn = def(UInt64, UInt64, UInt64, Int) thin abi("C") -> None
+    Pointer(to=fn_call).unsafe_bitcast[CallVoidAFn]()[unsafe_offset=0](env, obj, mid, args_ptr)
+    return True
+
+
+def _jni_read_jstring_utf8(env: UInt64, env_vtbl: UInt64, jstr: UInt64, max_len: Int = 65536) -> Tuple[Bool, String]:
+    if jstr == 0:
+        return (False, String())
+    var fn_get = _jni_fn_at(env_vtbl, JNI_ENV_GET_STRING_UTF_CHARS)
+    var fn_rel = _jni_fn_at(env_vtbl, JNI_ENV_RELEASE_STRING_UTF_CHARS)
+    if fn_get == 0:
+        return (False, String())
+    comptime GetUtfFn = def(UInt64, UInt64, Int) thin abi("C") -> Int
+    comptime RelUtfFn = def(UInt64, UInt64, Int) thin abi("C") -> None
+    var cstr_addr = Pointer(to=fn_get).unsafe_bitcast[GetUtfFn]()[unsafe_offset=0](env, jstr, 0)
+    if cstr_addr == 0:
+        return (False, String())
+    var text = _read_c_string_from_addr(cstr_addr, max_len)
+    if fn_rel != 0:
+        Pointer(to=fn_rel).unsafe_bitcast[RelUtfFn]()[unsafe_offset=0](env, jstr, cstr_addr)
+    return (True, text^)
+
+
 def encode_unicode_codepoint_utf8(cp: Int, mut dst: List[UInt8]) -> Bool:
     """Encodes a printable Unicode scalar value (`0x20..0x10FFFF`, excluding UTF-16 surrogates) as UTF-8."""
     if cp < 0x20 or cp > 0x10FFFF or (cp >= 0xD800 and cp <= 0xDFFF):
@@ -843,6 +875,10 @@ struct AndroidWindow(WindowBackend):
     var ime_inset_from_window_insets: Bool
     var audio_interrupted: Bool
     var audio_interruption_count: Int
+    var swapchain_needs_recreate: Bool
+    var resize_event_count: Int
+    var jni_clipboard_get_count: Int
+    var jni_clipboard_set_count: Int
 
     def __init__(out self):
         self.lib_android = 0
@@ -926,6 +962,10 @@ struct AndroidWindow(WindowBackend):
         self.ime_inset_from_window_insets = False
         self.audio_interrupted = False
         self.audio_interruption_count = 0
+        self.swapchain_needs_recreate = False
+        self.resize_event_count = 0
+        self.jni_clipboard_get_count = 0
+        self.jni_clipboard_set_count = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.lib_android = existing.lib_android
@@ -1009,6 +1049,10 @@ struct AndroidWindow(WindowBackend):
         self.ime_inset_from_window_insets = existing.ime_inset_from_window_insets
         self.audio_interrupted = existing.audio_interrupted
         self.audio_interruption_count = existing.audio_interruption_count
+        self.swapchain_needs_recreate = existing.swapchain_needs_recreate
+        self.resize_event_count = existing.resize_event_count
+        self.jni_clipboard_get_count = existing.jni_clipboard_get_count
+        self.jni_clipboard_set_count = existing.jni_clipboard_set_count
         existing.lib_android = 0
         existing.sensor_queue_ptr = 0
         existing.input_queue_ptr = 0
@@ -1099,6 +1143,36 @@ struct AndroidWindow(WindowBackend):
         if h > 0:
             self.height = h
         self.push_lifecycle_event(LIFECYCLE_SURFACE_RESTORED, self.width, self.height)
+
+    def on_native_window_resized(mut self, native_window_ptr: UInt64 = 0, width: Int = 0, height: Int = 0):
+        """Handles `ANativeActivityCallbacks.onNativeWindowResized`: refreshes `ANativeWindow`
+        dimensions, flags `swapchain_needs_recreate = True`, and enqueues `LIFECYCLE_SURFACE_RESTORED`
+        with `reason_code = 1` so `GameRuntime` cleanly recreates the Vulkan swapchain (#032)."""
+        if native_window_ptr != 0:
+            self.contract.native_window_ptr = native_window_ptr
+        var nw_ptr = self.contract.native_window_ptr
+        var w = width
+        var h = height
+        if nw_ptr != 0 and self.fn_nw_get_width != 0 and self.fn_nw_get_height != 0:
+            comptime GetDimFn = def(UInt64) thin abi("C") -> Int32
+            var nw = Int(Pointer(to=self.fn_nw_get_width).unsafe_bitcast[GetDimFn]()[unsafe_offset=0](nw_ptr))
+            var nh = Int(Pointer(to=self.fn_nw_get_height).unsafe_bitcast[GetDimFn]()[unsafe_offset=0](nw_ptr))
+            if nw > 0 and nh > 0:
+                w = nw
+                h = nh
+        if w > 0:
+            self.width = w
+        if h > 0:
+            self.height = h
+        self.swapchain_needs_recreate = True
+        self.resize_event_count += 1
+        self.push_lifecycle_event(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, 1)
+
+    def consume_swapchain_recreate(mut self) -> Bool:
+        """Returns True once when an `ANativeWindow` resize/rotation requires Vulkan swapchain recreation."""
+        var needed = self.swapchain_needs_recreate
+        self.swapchain_needs_recreate = False
+        return needed
 
     def on_native_window_destroyed(mut self):
         """Handles `ANativeActivityCallbacks.onNativeWindowDestroyed` and enqueues `LIFECYCLE_SURFACE_LOST`."""
@@ -1285,8 +1359,10 @@ struct AndroidWindow(WindowBackend):
             var nw_ptr = UInt64(_ab_load(_AB_WINDOW_PTR))
             if (win_dirty & Int64(2)) != 0 and nw_ptr == 0:
                 self.on_native_window_destroyed()
-            elif (win_dirty & Int64(1)) != 0 or (win_dirty & Int64(4)) != 0:
+            elif (win_dirty & Int64(1)) != 0:
                 self.on_native_window_created(nw_ptr)
+            elif (win_dirty & Int64(4)) != 0:
+                self.on_native_window_resized(nw_ptr)
 
         var iq_dirty = _ab_load(_AB_INPUT_DIRTY)
         if iq_dirty != 0:
@@ -1661,6 +1737,7 @@ struct AndroidWindow(WindowBackend):
         self.gpu_swapchain = UInt64(vk.swapchain)
         self.width = vk.swapchain_width
         self.height = vk.swapchain_height
+        self.swapchain_needs_recreate = False
         return SwapchainHandle(
             vk.surface,
             vk.swapchain,
@@ -1734,10 +1811,147 @@ struct AndroidWindow(WindowBackend):
         return self.density_scale
 
     def clipboard_get(mut self) -> String:
+        """Reads UTF-8 text from Android `ClipboardManager.getPrimaryClip()` via JNI (falling back
+        to the cached in-process `clipboard_text` when running without a live `JavaVM`, #032)."""
+        if self.contract.java_vm_ptr != 0 and self.activity_clazz_ptr != 0:
+            var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+            var env = att[0]
+            var did_attach = att[1]
+            self.jni_last_attached = did_attach
+            if env != 0:
+                var env_vtbl = _jni_vtbl_ptr(env)
+                if env_vtbl != 0:
+                    var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
+                    var mid_get_svc = _jni_get_method_id(
+                        env, env_vtbl, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"
+                    )
+                    var svc_name = _jni_new_string_utf(env, env_vtbl, "clipboard")
+                    var svc_args = List[Int64](length=1, fill=Int64(svc_name))
+                    var cm = _jni_call_obj_a(
+                        env, env_vtbl, self.activity_clazz_ptr, mid_get_svc, Int(svc_args.unsafe_ptr())
+                    )
+                    _ = len(svc_args)
+                    if cm != 0:
+                        var cm_cls = _jni_get_object_class(env, env_vtbl, cm)
+                        var mid_has = _jni_get_method_id(env, env_vtbl, cm_cls, "hasPrimaryClip", "()Z")
+                        var has_clip = True if mid_has == 0 else _jni_call_bool_a(env, env_vtbl, cm, mid_has, 0)
+                        if has_clip:
+                            var mid_get = _jni_get_method_id(
+                                env, env_vtbl, cm_cls, "getPrimaryClip", "()Landroid/content/ClipData;"
+                            )
+                            var clip = _jni_call_obj_a(env, env_vtbl, cm, mid_get, 0)
+                            if clip != 0:
+                                var clip_cls = _jni_get_object_class(env, env_vtbl, clip)
+                                var mid_cnt = _jni_get_method_id(env, env_vtbl, clip_cls, "getItemCount", "()I")
+                                var cnt = Int(_jni_call_int_a(env, env_vtbl, clip, mid_cnt, 0)) if mid_cnt != 0 else 1
+                                if cnt > 0:
+                                    var mid_item = _jni_get_method_id(
+                                        env, env_vtbl, clip_cls, "getItemAt", "(I)Landroid/content/ClipData$Item;"
+                                    )
+                                    var idx_args = List[Int64](length=1, fill=Int64(0))
+                                    var item = _jni_call_obj_a(
+                                        env, env_vtbl, clip, mid_item, Int(idx_args.unsafe_ptr())
+                                    )
+                                    _ = len(idx_args)
+                                    if item != 0:
+                                        var item_cls = _jni_get_object_class(env, env_vtbl, item)
+                                        var mid_txt = _jni_get_method_id(
+                                            env, env_vtbl, item_cls, "getText", "()Ljava/lang/CharSequence;"
+                                        )
+                                        var cs = _jni_call_obj_a(env, env_vtbl, item, mid_txt, 0)
+                                        if cs != 0:
+                                            var cs_cls = _jni_get_object_class(env, env_vtbl, cs)
+                                            var mid_str = _jni_get_method_id(
+                                                env, env_vtbl, cs_cls, "toString", "()Ljava/lang/String;"
+                                            )
+                                            var jstr = _jni_call_obj_a(env, env_vtbl, cs, mid_str, 0)
+                                            if jstr != 0:
+                                                var got = _jni_read_jstring_utf8(env, env_vtbl, jstr)
+                                                if got[0]:
+                                                    self.clipboard_text = got[1]
+                                                    self.jni_clipboard_get_count += 1
+                                                _jni_del_local(env, env_vtbl, jstr)
+                                            _jni_del_local(env, env_vtbl, cs_cls)
+                                            _jni_del_local(env, env_vtbl, cs)
+                                        _jni_del_local(env, env_vtbl, item_cls)
+                                        _jni_del_local(env, env_vtbl, item)
+                                _jni_del_local(env, env_vtbl, clip_cls)
+                                _jni_del_local(env, env_vtbl, clip)
+                        _jni_del_local(env, env_vtbl, cm_cls)
+                        _jni_del_local(env, env_vtbl, cm)
+                    _jni_clear_exception(env, env_vtbl)
+                    _jni_del_local(env, env_vtbl, svc_name)
+                    _jni_del_local(env, env_vtbl, act_cls)
+                _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
         return self.clipboard_text
 
     def clipboard_set(mut self, text: String):
+        """Writes UTF-8 text to Android `ClipboardManager.setPrimaryClip(ClipData.newPlainText(...))`
+        via JNI and updates the local fallback cache (#032)."""
         self.clipboard_text = text
+        if self.contract.java_vm_ptr != 0 and self.activity_clazz_ptr != 0:
+            var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+            var env = att[0]
+            var did_attach = att[1]
+            self.jni_last_attached = did_attach
+            if env != 0:
+                var env_vtbl = _jni_vtbl_ptr(env)
+                if env_vtbl != 0:
+                    var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
+                    var mid_get_svc = _jni_get_method_id(
+                        env, env_vtbl, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"
+                    )
+                    var svc_name = _jni_new_string_utf(env, env_vtbl, "clipboard")
+                    var svc_args = List[Int64](length=1, fill=Int64(svc_name))
+                    var cm = _jni_call_obj_a(
+                        env, env_vtbl, self.activity_clazz_ptr, mid_get_svc, Int(svc_args.unsafe_ptr())
+                    )
+                    _ = len(svc_args)
+                    if cm != 0:
+                        var clip_cls = _jni_find_class(env, env_vtbl, "android/content/ClipData")
+                        var mid_plain = _jni_get_static_method_id(
+                            env,
+                            env_vtbl,
+                            clip_cls,
+                            "newPlainText",
+                            "(Ljava/lang/CharSequence;Ljava/lang/CharSequence;)Landroid/content/ClipData;",
+                        )
+                        var jlabel = _jni_new_string_utf(env, env_vtbl, "flint")
+                        var jtext = _jni_new_string_utf(env, env_vtbl, text)
+                        var plain_args = List[Int64](length=2, fill=Int64(0))
+                        plain_args[0] = Int64(jlabel)
+                        plain_args[1] = Int64(jtext)
+                        var clip = _jni_call_static_obj_a(
+                            env, env_vtbl, clip_cls, mid_plain, Int(plain_args.unsafe_ptr())
+                        )
+                        _ = len(plain_args)
+                        if clip != 0:
+                            var cm_cls = _jni_get_object_class(env, env_vtbl, cm)
+                            var mid_set = _jni_get_method_id(
+                                env, env_vtbl, cm_cls, "setPrimaryClip", "(Landroid/content/ClipData;)V"
+                            )
+                            var set_args = List[Int64](length=1, fill=Int64(clip))
+                            if _jni_call_void_a(env, env_vtbl, cm, mid_set, Int(set_args.unsafe_ptr())):
+                                self.jni_clipboard_set_count += 1
+                            _ = len(set_args)
+                            _jni_del_local(env, env_vtbl, cm_cls)
+                            _jni_del_local(env, env_vtbl, clip)
+                        _jni_del_local(env, env_vtbl, jtext)
+                        _jni_del_local(env, env_vtbl, jlabel)
+                        _jni_del_local(env, env_vtbl, clip_cls)
+                        _jni_del_local(env, env_vtbl, cm)
+                    _jni_clear_exception(env, env_vtbl)
+                    _jni_del_local(env, env_vtbl, svc_name)
+                    _jni_del_local(env, env_vtbl, act_cls)
+                _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
+
+    def get_clipboard(mut self) -> String:
+        """Convenience alias for `clipboard_get()` (`ClipboardManager` JNI bridge, #032)."""
+        return self.clipboard_get()
+
+    def set_clipboard(mut self, text: String):
+        """Convenience alias for `clipboard_set()` (`ClipboardManager` JNI bridge, #032)."""
+        self.clipboard_set(text)
 
     def poll_lifecycle_event(mut self) -> LifecycleEvent:
         if len(self.lifecycle_queue) == 0:

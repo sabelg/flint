@@ -19,7 +19,6 @@ from flint.assets.json import parse_json
 from flint.assets.json_write import json_quote
 from flint.audio.server import AudioServer, BUS_AMBIENCE, BUS_MASTER, BUS_MUSIC, BUS_SFX, BUS_UI, BUS_VOICE
 from flint.core.cvars import (
-    CVAR_FLAG_ARCHIVE,
     CVAR_FLAG_RENDERER,
     CVAR_FLAG_USER_SETTING,
     CVarRegistry,
@@ -91,6 +90,11 @@ struct GameSettings(Resource, Copyable, Movable):
     var subtitles: Bool
     var caption_size: Int
     var language: String
+    var text_scale: Float32
+    var hud_scale: Float32
+    var high_contrast: Bool
+    var colorblind_mode: Int
+    var screen_reader: Bool
 
     def __init__(out self, game_id: String = ""):
         self.game_id = game_id
@@ -111,6 +115,11 @@ struct GameSettings(Resource, Copyable, Movable):
         self.subtitles = True
         self.caption_size = 22
         self.language = String("en")
+        self.text_scale = Float32(1.0)
+        self.hud_scale = Float32(1.0)
+        self.high_contrast = False
+        self.colorblind_mode = 0
+        self.screen_reader = False
 
     def folder(self) -> String:
         return player_save_directory_for(self.game_id)
@@ -141,6 +150,11 @@ struct GameSettings(Resource, Copyable, Movable):
             + ',"subtitles":' + ("true" if self.subtitles else "false")
             + ',"caption_size":' + String(self.caption_size)
             + ',"language":' + json_quote(self.language)
+            + ',"text_scale":' + String(self.text_scale)
+            + ',"hud_scale":' + String(self.hud_scale)
+            + ',"high_contrast":' + ("true" if self.high_contrast else "false")
+            + ',"colorblind_mode":' + String(self.colorblind_mode)
+            + ',"screen_reader":' + ("true" if self.screen_reader else "false")
             + "}"
         )
 
@@ -178,6 +192,15 @@ struct GameSettings(Resource, Copyable, Movable):
         var lang = doc.text(doc.object_get(r, "language"), self.language)
         if lang.byte_length() > 0 and lang.byte_length() <= 16:
             self.language = lang
+        var ts = doc.number(doc.object_get(r, "text_scale"), Float64(self.text_scale))
+        if isfinite(ts):
+            self.text_scale = Float32(max(0.75, min(2.0, ts)))
+        var hs = doc.number(doc.object_get(r, "hud_scale"), Float64(self.hud_scale))
+        if isfinite(hs):
+            self.hud_scale = Float32(max(0.75, min(1.75, hs)))
+        self.high_contrast = doc.boolean(doc.object_get(r, "high_contrast"), self.high_contrast)
+        self.colorblind_mode = max(0, min(3, doc.integer(doc.object_get(r, "colorblind_mode"), self.colorblind_mode)))
+        self.screen_reader = doc.boolean(doc.object_get(r, "screen_reader"), self.screen_reader)
         return True
 
     @staticmethod
@@ -226,24 +249,34 @@ struct GameSettings(Resource, Copyable, Movable):
 
     def apply_window(self, mut win_res: WindowStateResource, mut vsync_out: Bool) -> Bool:
         """Applies `width`, `height`, `fullscreen`, and `vsync` onto `WindowStateResource` and `vsync_out`.
-        Returns True when `vsync_out` changed so the caller can update swapchain present mode."""
-        if self.width >= 320 and self.height >= 200:
-            if win_res.width != self.width or win_res.height != self.height:
-                win_res.width = self.width
-                win_res.height = self.height
-                win_res.resized = True
+        Returns True when `vsync_out` changed so the caller can update swapchain present mode.
+        On macOS Retina (`backing_scale > 1`), `CocoaWindow.width`/`height` are logical points while
+        `WindowStateResource.width`/`height` track physical framebuffer pixels (`framebuffer_size()`),
+        preventing logical-vs-physical resize thrashing every frame (#031)."""
         if len(win_res.windows) > 0:
             if win_res.windows[0].fullscreen != self.fullscreen:
                 win_res.windows[0].toggle_fullscreen()
             if not self.fullscreen and self.width >= 320 and self.height >= 200:
                 win_res.windows[0].width = self.width
                 win_res.windows[0].height = self.height
-        if len(win_res.macos_windows) > 0 and self.width >= 320 and self.height >= 200:
-            win_res.macos_windows[0].width = self.width
-            win_res.macos_windows[0].height = self.height
-        if len(win_res.win32_windows) > 0 and self.width >= 320 and self.height >= 200:
-            win_res.win32_windows[0].width = self.width
-            win_res.win32_windows[0].height = self.height
+        if len(win_res.macos_windows) > 0:
+            if not self.fullscreen and self.width >= 320 and self.height >= 200:
+                win_res.macos_windows[0].width = self.width
+                win_res.macos_windows[0].height = self.height
+            var fb = win_res.macos_windows[0].framebuffer_size()
+            win_res.content_scale = win_res.macos_windows[0].content_scale()
+            if fb[0] > 0 and fb[1] > 0 and (win_res.width != fb[0] or win_res.height != fb[1]):
+                win_res.width = fb[0]
+                win_res.height = fb[1]
+                win_res.resized = True
+        elif self.width >= 320 and self.height >= 200:
+            if len(win_res.win32_windows) > 0 and not self.fullscreen:
+                win_res.win32_windows[0].width = self.width
+                win_res.win32_windows[0].height = self.height
+            if win_res.width != self.width or win_res.height != self.height:
+                win_res.width = self.width
+                win_res.height = self.height
+                win_res.resized = True
         var vsync_changed = vsync_out != self.vsync
         vsync_out = self.vsync
         return vsync_changed
@@ -267,9 +300,10 @@ struct GameSettings(Resource, Copyable, Movable):
 
     def register_and_sync_cvars(self, mut cvars: CVarRegistry):
         """Registers and pushes all `GameSettings` fields (`width`, `height`, `vsync`, `QUALITY_*`,
-        audio, input, UI) into the unified `CVarRegistry`."""
-        var user_arch = CVAR_FLAG_USER_SETTING | CVAR_FLAG_ARCHIVE
-        var vid_flags = user_arch | CVAR_FLAG_RENDERER
+        audio, input, UI & accessibility) into `CVarRegistry` under `CVAR_FLAG_USER_SETTING` only
+        (never `CVAR_FLAG_ARCHIVE`, so player settings persist strictly in `settings.json`, #026)."""
+        var user_flags = CVAR_FLAG_USER_SETTING
+        var vid_flags = user_flags | CVAR_FLAG_RENDERER
         var h_w = cvars.register_int("video.width", self.width, 320, 16384, vid_flags, "window width in pixels")
         var h_h = cvars.register_int("video.height", self.height, 200, 16384, vid_flags, "window height in pixels")
         var h_fs = cvars.register_bool("video.fullscreen", self.fullscreen, vid_flags, "fullscreen window mode")
@@ -286,18 +320,24 @@ struct GameSettings(Resource, Copyable, Movable):
         # Project QUALITY_* scalability tier parameters into live renderer CVars
         self.sync_quality_preset_cvars(cvars)
 
-        # Audio / Input / UI user settings
-        var h_am = cvars.register_float("audio.master", self.master_volume, Float32(0.0), Float32(1.0), user_arch, "master bus volume")
-        var h_amu = cvars.register_float("audio.music", self.music_volume, Float32(0.0), Float32(1.0), user_arch, "music bus volume")
-        var h_as = cvars.register_float("audio.sfx", self.sfx_volume, Float32(0.0), Float32(1.0), user_arch, "sfx bus volume")
-        var h_av = cvars.register_float("audio.voice", self.voice_volume, Float32(0.0), Float32(1.0), user_arch, "voice bus volume")
-        var h_aa = cvars.register_float("audio.ambience", self.ambience_volume, Float32(0.0), Float32(1.0), user_arch, "ambience bus volume")
-        var h_au = cvars.register_float("audio.ui", self.ui_volume, Float32(0.0), Float32(1.0), user_arch, "ui bus volume")
-        var h_ms = cvars.register_float("input.mouse_sensitivity", self.mouse_sensitivity, Float32(0.05), Float32(10.0), user_arch, "mouse look sensitivity")
-        var h_iy = cvars.register_bool("input.invert_y", self.invert_y, user_arch, "invert vertical look axis")
-        var h_sub = cvars.register_bool("ui.subtitles", self.subtitles, user_arch, "show subtitles")
-        var h_cap = cvars.register_int("ui.caption_size", self.caption_size, 12, 64, user_arch, "subtitle font size")
-        var h_lng = cvars.register_string("ui.language", self.language, user_arch, "UI language code")
+        # Audio / Input / UI / Accessibility user settings
+        var h_am = cvars.register_float("audio.master", self.master_volume, Float32(0.0), Float32(1.0), user_flags, "master bus volume")
+        var h_amu = cvars.register_float("audio.music", self.music_volume, Float32(0.0), Float32(1.0), user_flags, "music bus volume")
+        var h_as = cvars.register_float("audio.sfx", self.sfx_volume, Float32(0.0), Float32(1.0), user_flags, "sfx bus volume")
+        var h_av = cvars.register_float("audio.voice", self.voice_volume, Float32(0.0), Float32(1.0), user_flags, "voice bus volume")
+        var h_aa = cvars.register_float("audio.ambience", self.ambience_volume, Float32(0.0), Float32(1.0), user_flags, "ambience bus volume")
+        var h_au = cvars.register_float("audio.ui", self.ui_volume, Float32(0.0), Float32(1.0), user_flags, "ui bus volume")
+        var h_ms = cvars.register_float("input.mouse_sensitivity", self.mouse_sensitivity, Float32(0.05), Float32(10.0), user_flags, "mouse look sensitivity")
+        var h_iy = cvars.register_bool("input.invert_y", self.invert_y, user_flags, "invert vertical look axis")
+        var h_sub = cvars.register_bool("ui.subtitles", self.subtitles, user_flags, "show subtitles")
+        var h_cap = cvars.register_int("ui.caption_size", self.caption_size, 12, 64, user_flags, "subtitle font size")
+        var h_lng = cvars.register_string("ui.language", self.language, user_flags, "UI language code")
+        var h_loc = cvars.register_string("ui.locale", self.language, user_flags, "UI locale code")
+        var h_ts = cvars.register_float("ui.text_scale", self.text_scale, Float32(0.75), Float32(2.0), user_flags, "UI text scale multiplier")
+        var h_hs = cvars.register_float("ui.hud_scale", self.hud_scale, Float32(0.75), Float32(1.75), user_flags, "HUD scale multiplier")
+        var h_hc = cvars.register_bool("ui.high_contrast", self.high_contrast, user_flags, "high contrast HUD")
+        var h_cb = cvars.register_int("ui.colorblind_mode", self.colorblind_mode, 0, 3, user_flags, "colorblind filter")
+        var h_sr = cvars.register_bool("ui.screen_reader", self.screen_reader, user_flags, "narrate focused UI controls via screen reader")
         _ = cvars.set_float(h_am, self.master_volume)
         _ = cvars.set_float(h_amu, self.music_volume)
         _ = cvars.set_float(h_as, self.sfx_volume)
@@ -309,6 +349,12 @@ struct GameSettings(Resource, Copyable, Movable):
         _ = cvars.set_bool(h_sub, self.subtitles)
         _ = cvars.set_int(h_cap, self.caption_size)
         _ = cvars.set_string(h_lng, self.language)
+        _ = cvars.set_string(h_loc, self.language)
+        _ = cvars.set_float(h_ts, self.text_scale)
+        _ = cvars.set_float(h_hs, self.hud_scale)
+        _ = cvars.set_bool(h_hc, self.high_contrast)
+        _ = cvars.set_int(h_cb, self.colorblind_mode)
+        _ = cvars.set_bool(h_sr, self.screen_reader)
 
     def pull_from_cvars(mut self, cvars: CVarRegistry) -> Bool:
         """Pulls any modified `video.*`/`audio.*`/`input.*`/`ui.*` CVar values back into `GameSettings`."""
@@ -412,10 +458,61 @@ struct GameSettings(Resource, Copyable, Movable):
                 self.caption_size = v
                 changed = True
         var hlng = cvars.find_handle("ui.language")
-        if hlng.valid():
-            var v = cvars.get_string(hlng)
-            if v.byte_length() > 0 and v.byte_length() <= 16 and v != self.language:
-                self.language = v
+        var hloc = cvars.find_handle("ui.locale")
+        var picked_lang = String()
+        if hloc.valid() and hlng.valid():
+            var loc_v = cvars.get_string(hloc)
+            var lng_v = cvars.get_string(hlng)
+            var loc_ep = cvars.dirty_epochs[hloc.index]
+            var lng_ep = cvars.dirty_epochs[hlng.index]
+            if loc_ep > lng_ep and loc_v.byte_length() > 0:
+                picked_lang = loc_v
+            elif lng_ep > loc_ep and lng_v.byte_length() > 0:
+                picked_lang = lng_v
+            elif loc_v.byte_length() > 0 and loc_v != self.language:
+                picked_lang = loc_v
+            elif lng_v.byte_length() > 0:
+                picked_lang = lng_v
+        elif hloc.valid():
+            picked_lang = cvars.get_string(hloc)
+        elif hlng.valid():
+            picked_lang = cvars.get_string(hlng)
+        if picked_lang.byte_length() > 0 and picked_lang.byte_length() <= 16 and picked_lang != self.language:
+            self.language = picked_lang
+            changed = True
+        var hts = cvars.find_handle("ui.text_scale")
+        if hts.valid():
+            var raw_ts = cvars.get_float(hts)
+            if isfinite(raw_ts):
+                var v = Float32(max(0.75, min(2.0, Float64(raw_ts))))
+                if v != self.text_scale:
+                    self.text_scale = v
+                    changed = True
+        var hhs = cvars.find_handle("ui.hud_scale")
+        if hhs.valid():
+            var raw_hs = cvars.get_float(hhs)
+            if isfinite(raw_hs):
+                var v = Float32(max(0.75, min(1.75, Float64(raw_hs))))
+                if v != self.hud_scale:
+                    self.hud_scale = v
+                    changed = True
+        var hhc = cvars.find_handle("ui.high_contrast")
+        if hhc.valid():
+            var v = cvars.get_bool(hhc)
+            if v != self.high_contrast:
+                self.high_contrast = v
+                changed = True
+        var hcb = cvars.find_handle("ui.colorblind_mode")
+        if hcb.valid():
+            var v = max(0, min(3, cvars.get_int(hcb)))
+            if v != self.colorblind_mode:
+                self.colorblind_mode = v
+                changed = True
+        var hsr = cvars.find_handle("ui.screen_reader")
+        if hsr.valid():
+            var v = cvars.get_bool(hsr)
+            if v != self.screen_reader:
+                self.screen_reader = v
                 changed = True
         return changed
 

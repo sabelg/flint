@@ -1423,5 +1423,228 @@ class TestFlintV15BZeroBuildStampQualifyMotionAndCompileTimeKits(unittest.TestCa
                 self.assertTrue((Path(all_res["out_dir"]) / sub).is_dir())
 
 
+class TestFlintV17BMobilePkgOsMainSharedGraphAndGate(unittest.TestCase):
+    def test_v17b_android_apk_and_ios_ipa_mobile_packaging_targets(self):
+        """v17-B (#032): Verifies android-apk & ios-ipa dry-run staging, XML/plist validity,
+        .flpk bundling, ZIP archive contents, CLI dispatch via flint.sh, and clean SDK-absent reporting."""
+        import plistlib
+        import xml.etree.ElementTree as ET
+        import zipfile
+        import flint_pkg
+
+        with tempfile.TemporaryDirectory(prefix="flint-v17b-mobile-") as td:
+            proj = Path(td) / "mobile_game"
+            (proj / "src").mkdir(parents=True)
+            (proj / "assets").mkdir(parents=True)
+            (proj / "flint.toml").write_text(
+                '[project]\nname = "sky_glider"\nversion = "1.2.3"\nentry = "src/main.mojo"\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.mojo").write_text("def main():\n    pass\n", encoding="utf-8")
+            (proj / "assets" / "level.txt").write_text("hello-mobile-flpk", encoding="utf-8")
+
+            # 1. Android APK dry-run via tools/flint.sh package --target android-apk --dry-run --json
+            apk_out = Path(td) / "out_apk"
+            ares = subprocess.run(
+                [
+                    "bash",
+                    str(TOOLS / "flint.sh"),
+                    "package",
+                    "--target",
+                    "android-apk",
+                    "--out",
+                    str(apk_out),
+                    "--package-id",
+                    "com.flint.skyglider",
+                    "--dry-run",
+                    "--json",
+                ],
+                cwd=str(proj),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ares.returncode, 0, f"android-apk dry-run failed:\n{ares.stdout}\n{ares.stderr}")
+            apk_rep = json.loads(ares.stdout)
+            self.assertTrue(apk_rep["ok"])
+            self.assertTrue(apk_rep["dry_run"])
+            self.assertEqual(apk_rep["package_id"], "com.flint.skyglider")
+            manifest_path = Path(apk_rep["manifest_path"])
+            self.assertTrue(manifest_path.is_file())
+            root_xml = ET.fromstring(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(root_xml.attrib.get("package"), "com.flint.skyglider")
+            self.assertIn("android.app.NativeActivity", manifest_path.read_text(encoding="utf-8"))
+            self.assertIn("android.hardware.vulkan.level", manifest_path.read_text(encoding="utf-8"))
+            flpk_bytes = Path(apk_rep["flpk_path"]).read_bytes()
+            self.assertEqual(flpk_bytes[:4], b"FLPK")
+            with zipfile.ZipFile(apk_rep["apk_path"], "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("AndroidManifest.xml", names)
+                self.assertIn("assets/assets.flpk", names)
+                self.assertIn("META-INF/MANIFEST.MF", names)
+
+            # 2. iOS IPA dry-run via tools/flint.sh ios-ipa --dry-run --json
+            ipa_out = Path(td) / "out_ipa"
+            ires = subprocess.run(
+                [
+                    "bash",
+                    str(TOOLS / "flint.sh"),
+                    "ios-ipa",
+                    "--out",
+                    str(ipa_out),
+                    "--bundle-id",
+                    "com.flint.skyglider.ios",
+                    "--dry-run",
+                    "--json",
+                ],
+                cwd=str(proj),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(ires.returncode, 0, f"ios-ipa dry-run failed:\n{ires.stdout}\n{ires.stderr}")
+            ipa_rep = json.loads(ires.stdout)
+            self.assertTrue(ipa_rep["ok"])
+            self.assertTrue(ipa_rep["dry_run"])
+            self.assertEqual(ipa_rep["bundle_id"], "com.flint.skyglider.ios")
+            plist_path = Path(ipa_rep["plist_path"])
+            self.assertTrue(plist_path.is_file())
+            plist_data = plistlib.loads(plist_path.read_bytes())
+            self.assertEqual(plist_data["CFBundleIdentifier"], "com.flint.skyglider.ios")
+            self.assertEqual(plist_data["CFBundleShortVersionString"], "1.2.3")
+            self.assertTrue(plist_data["CADisableMinimumFrameDurationOnPhone"])
+            self.assertIn("metal", plist_data["UIRequiredDeviceCapabilities"])
+            self.assertEqual(Path(ipa_rep["flpk_path"]).read_bytes()[:4], b"FLPK")
+            with zipfile.ZipFile(ipa_rep["ipa_path"], "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("Payload/sky_glider.app/Info.plist", names)
+                self.assertIn("Payload/sky_glider.app/assets/assets.flpk", names)
+
+            # 3. SDK-absent non-dry-run reports actionable error cleanly
+            if not flint_pkg.detect_android_sdk()["ready"]:
+                no_sdk = flint_pkg.package_android_apk(proj, Path(td) / "no_sdk_apk", dry_run=False)
+                self.assertFalse(no_sdk["ok"])
+                self.assertIn("ANDROID_NDK_HOME", no_sdk.get("error", ""))
+            if not flint_pkg.detect_ios_sdk()["ready"]:
+                no_ios = flint_pkg.package_ios_ipa(proj, Path(td) / "no_sdk_ipa", dry_run=False)
+                self.assertFalse(no_ios["ok"])
+                self.assertIn("Xcode", no_ios.get("error", ""))
+
+    def test_v17b_os_aware_studio_main_zero_build_stamp_shared_graph_and_physics_trig_gate(self):
+        """v17-B (#027, #035, #107): Verifies OS-aware _STUDIO_GAME_MAIN_MOJO, retired
+        _ensure_build_stamp & build_stamp.mojo emitters, single-pass shared layer closure batching,
+        --shared .deps.sha256 freshness, and verify_physics_detmath_trig gate helper."""
+        import flint_import_graph
+
+        # 1. OS-aware _STUDIO_GAME_MAIN_MOJO & zero _ensure_build_stamp in flint_cli.py
+        cli_src = (TOOLS / "flint_cli.py").read_text(encoding="utf-8")
+        self.assertNotIn("def _ensure_build_stamp(", cli_src)
+        self.assertNotIn("_ensure_build_stamp(", cli_src)
+        with tempfile.TemporaryDirectory(prefix="flint-v17b-main-") as td:
+            proj = Path(td) / "os_game"
+            flint_cli.scaffold_project(proj, template="studio-game", sdk_root=ROOT)
+            main_src = (proj / "src" / "main.mojo").read_text(encoding="utf-8")
+            self.assertIn("from std.sys.info import CompilationTarget", main_src)
+            self.assertIn("CompilationTarget.is_linux()", main_src)
+            self.assertIn("CompilationTarget.is_macos()", main_src)
+            self.assertIn("bin/gameplay.dll", main_src)
+            self.assertIn("Contents/Frameworks/gameplay.dylib", main_src)
+            self.assertIn("build/gameplay.so", main_src)
+
+        # 2. flint.sh retires legacy build_stamp.mojo emitter, parallelizes pkg-cache via FLINT_CI_JOBS,
+        #    and enables .deps.sha256 freshness on --shared builds
+        flint_sh_src = (TOOLS / "flint.sh").read_text(encoding="utf-8")
+        ws_start = flint_sh_src.index("write_build_stamp()")
+        ws_end = flint_sh_src.index("cmd_sync()", ws_start)
+        ws_body = flint_sh_src[ws_start:ws_end]
+        self.assertIn("export FLINT_NO_BUILD_STAMP_MOJO=1", ws_body)
+        self.assertNotIn("comptime BUILD_COMMIT", ws_body)
+        self.assertIn("layer-closures-sha256", flint_sh_src)
+        self.assertIn("FLINT_CI_JOBS", flint_sh_src)
+        self.assertIn("verify_physics_detmath_trig", flint_sh_src)
+
+        # 3. Single shared ImportGraphResolver batch pass produces identical closures & 64-char SHA-256 digests
+        all_layers = ["core", "assets", "physics", "audio", "render", "studio"]
+        batch = flint_import_graph.compute_layer_closures_batch(ROOT, all_layers, exclude_build_stamp=True)
+        self.assertEqual(sorted(batch.keys()), sorted(all_layers))
+        for layer in all_layers:
+            rec = batch[layer]
+            self.assertEqual(len(str(rec["source_sha256"])), 64)
+            self.assertEqual(rec["subpackages"], flint_import_graph.compute_layer_closure(ROOT, layer))
+
+        # 4. verify_physics_detmath_trig passes on clean detmath dir and rejects std.math trig imports
+        with tempfile.TemporaryDirectory(prefix="flint-v17b-trig-") as td:
+            clean_dir = Path(td) / "clean_phys"
+            dirty_dir = Path(td) / "dirty_phys"
+            clean_dir.mkdir()
+            dirty_dir.mkdir()
+            (clean_dir / "body.mojo").write_text(
+                "from std.math import abs, max, min, sqrt\nfrom flint.core.detmath import det_sin, det_cos\n",
+                encoding="utf-8",
+            )
+            (dirty_dir / "bad.mojo").write_text(
+                "from std.math import (\n    abs,\n    cos,\n    sin,\n)\n",
+                encoding="utf-8",
+            )
+            r_ok = subprocess.run(
+                ["bash", str(TOOLS / "flint.sh"), "check-physics-trig", str(clean_dir)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_ok.returncode, 0, f"clean dir failed:\n{r_ok.stdout}\n{r_ok.stderr}")
+            r_bad = subprocess.run(
+                ["bash", str(TOOLS / "flint.sh"), "check-physics-trig", str(dirty_dir)],
+                cwd=str(ROOT),
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_bad.returncode, 0, "dirty dir with std.math sin/cos must fail")
+            self.assertIn("bad.mojo", r_bad.stderr)
+
+        # 5. Live compile_mojo --shared writes .opt (shared=1) + .deps.sha256 and skips rebuild on 2nd run
+        try:
+            _mojo_bin, mojo_env = flint_cli._resolve_mojo_env(ROOT)
+            has_mojo = True
+        except FileNotFoundError:
+            mojo_env = os.environ.copy()
+            has_mojo = False
+
+        if has_mojo:
+            with tempfile.TemporaryDirectory(prefix="flint-v17b-shared-fresh-") as td:
+                tdir = Path(td)
+                src_f = tdir / "tiny_shared.mojo"
+                out_so = tdir / "libtiny_shared.so"
+                src_f.write_text(
+                    '@export("tiny_v17b_add")\ndef tiny_v17b_add(a: Int32, b: Int32) abi("C") -> Int32:\n    return a + b\n',
+                    encoding="utf-8",
+                )
+                r1 = subprocess.run(
+                    ["bash", str(TOOLS / "flint.sh"), "compile-one", "--shared", str(src_f), str(out_so), "-O1", ""],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r1.returncode, 0, f"1st --shared compile failed:\n{r1.stdout}\n{r1.stderr}")
+                self.assertTrue(out_so.is_file())
+                self.assertTrue(Path(str(out_so) + ".opt").is_file())
+                self.assertIn("shared=1", Path(str(out_so) + ".opt").read_text(encoding="utf-8"))
+                self.assertTrue(Path(str(out_so) + ".deps.sha256").is_file())
+                r2 = subprocess.run(
+                    ["bash", str(TOOLS / "flint.sh"), "compile-one", "--shared", str(src_f), str(out_so), "-O1", ""],
+                    cwd=str(ROOT),
+                    env=mojo_env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(r2.returncode, 0, f"2nd --shared compile failed:\n{r2.stdout}\n{r2.stderr}")
+                self.assertIn("Up-to-date:", r2.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

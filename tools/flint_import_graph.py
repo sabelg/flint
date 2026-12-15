@@ -613,13 +613,21 @@ def compute_ci_plan(
     }
 
 
-def compute_layer_closure(root: Path, layer: str) -> List[str]:
+def compute_layer_closure(
+    root: Path,
+    layer: str,
+    *,
+    resolver: Optional[ImportGraphResolver] = None,
+    exclude_build_stamp: bool = True,
+) -> List[str]:
     """Computes all `src/flint/<subpkg>` directories required transitively by `layer`."""
     flint_root = (root / "src" / "flint").resolve()
     layer_dir = flint_root / layer
     if not layer_dir.is_dir():
         return []
-    resolver = ImportGraphResolver([root / "src"], exclude_build_stamp=False)
+    res = resolver if resolver is not None else ImportGraphResolver(
+        [root / "src"], exclude_build_stamp=exclude_build_stamp
+    )
     visited_subpkgs: Set[str] = {layer}
     queue_subpkgs: List[str] = [layer]
     while queue_subpkgs:
@@ -628,7 +636,9 @@ def compute_layer_closure(root: Path, layer: str) -> List[str]:
         if not pkg_dir.is_dir():
             continue
         for mojo_f in sorted(pkg_dir.rglob("*.mojo")):
-            for dep in resolver.resolve_direct_deps(mojo_f):
+            if "wasm" in mojo_f.name or (exclude_build_stamp and mojo_f.name == "build_stamp.mojo"):
+                continue
+            for dep in res.resolve_direct_deps(mojo_f):
                 try:
                     rel = dep.relative_to(flint_root)
                 except ValueError:
@@ -639,6 +649,68 @@ def compute_layer_closure(root: Path, layer: str) -> List[str]:
                         visited_subpkgs.add(sub)
                         queue_subpkgs.append(sub)
     return sorted(visited_subpkgs)
+
+
+def compute_layer_closures_batch(
+    root: Path,
+    layers: Sequence[str],
+    *,
+    exclude_build_stamp: bool = True,
+) -> Dict[str, Dict[str, object]]:
+    """Computes closure subpackages and content SHA-256 digests for all `layers` in ONE shared
+    `ImportGraphResolver` pass and ONE shared file-byte cache (#027, #107)."""
+    resolved_root = root.resolve()
+    flint_root = (resolved_root / "src" / "flint").resolve()
+    shared_resolver = ImportGraphResolver(
+        [resolved_root / "src"], exclude_build_stamp=exclude_build_stamp
+    )
+    subpkg_files_cache: Dict[str, List[Tuple[str, bytes]]] = {}
+
+    def _subpkg_file_records(sp: str) -> List[Tuple[str, bytes]]:
+        cached = subpkg_files_cache.get(sp)
+        if cached is not None:
+            return cached
+        sp_dir = flint_root / sp
+        recs: List[Tuple[str, bytes]] = []
+        if sp_dir.is_dir():
+            files = sorted(
+                p for p in sp_dir.rglob("*.mojo")
+                if "wasm" not in p.name and (not exclude_build_stamp or p.name != "build_stamp.mojo")
+            )
+            for p in files:
+                rel = p.relative_to(flint_root).as_posix()
+                try:
+                    data = p.read_bytes()
+                except OSError:
+                    continue
+                recs.append((rel, data))
+        subpkg_files_cache[sp] = recs
+        return recs
+
+    out: Dict[str, Dict[str, object]] = {}
+    for layer in layers:
+        subpkgs = compute_layer_closure(
+            resolved_root,
+            layer,
+            resolver=shared_resolver,
+            exclude_build_stamp=exclude_build_stamp,
+        )
+        h = hashlib.sha256()
+        file_count = 0
+        for sp in sorted(subpkgs):
+            for rel, data in _subpkg_file_records(sp):
+                h.update(rel.encode("utf-8"))
+                h.update(b"\x00")
+                h.update(data)
+                h.update(b"\x00")
+                file_count += 1
+        out[layer] = {
+            "layer": layer,
+            "subpackages": subpkgs,
+            "source_sha256": h.hexdigest(),
+            "file_count": file_count,
+        }
+    return out
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -675,6 +747,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_layer.add_argument("--layer", required=True)
     p_layer.add_argument("--root", type=Path, default=ROOT)
     p_layer.add_argument("--json", action="store_true")
+
+    p_batch = sub.add_parser(
+        "layer-closures-sha256",
+        help="Compute closure subpackages & SHA-256 digests for multiple layers in one shared ImportGraphResolver pass.",
+    )
+    p_batch.add_argument("--layers", nargs="+", default=["core", "assets", "physics", "audio", "render", "studio"])
+    p_batch.add_argument("--root", type=Path, default=ROOT)
+    p_batch.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
     try:
@@ -739,6 +819,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(json.dumps({"layer": args.layer, "subpackages": closure}, indent=2))
             else:
                 print(" ".join(closure))
+            return 0
+
+        if args.cmd == "layer-closures-sha256":
+            batch = compute_layer_closures_batch(args.root, args.layers, exclude_build_stamp=True)
+            if args.json:
+                print(json.dumps({"ok": True, "layers": batch}, indent=2, sort_keys=True))
+            else:
+                for lname in args.layers:
+                    rec = batch.get(lname, {})
+                    print(f"{lname} {rec.get('source_sha256', '')} {' '.join(rec.get('subpackages', []))}")
             return 0
     except Exception as exc:
         sys.stderr.write(f"[flint_import_graph] ERROR: {exc}\n")

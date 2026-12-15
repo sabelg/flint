@@ -701,6 +701,8 @@ struct IosWindow(WindowBackend):
     var imu_dirty: Bool
     var imu_timestamp_ns: Int64
     var frames_presented: Int
+    var pasteboard_get_count: Int
+    var pasteboard_set_count: Int
 
     def __init__(out self):
         self.objc_lib = 0
@@ -761,6 +763,8 @@ struct IosWindow(WindowBackend):
         self.imu_dirty = False
         self.imu_timestamp_ns = 0
         self.frames_presented = 0
+        self.pasteboard_get_count = 0
+        self.pasteboard_set_count = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.objc_lib = existing.objc_lib
@@ -821,6 +825,8 @@ struct IosWindow(WindowBackend):
         self.imu_dirty = existing.imu_dirty
         self.imu_timestamp_ns = existing.imu_timestamp_ns
         self.frames_presented = existing.frames_presented
+        self.pasteboard_get_count = existing.pasteboard_get_count
+        self.pasteboard_set_count = existing.pasteboard_set_count
         existing.objc_lib = 0
         existing.uikit_lib = 0
         existing.quartz_lib = 0
@@ -1743,10 +1749,49 @@ struct IosWindow(WindowBackend):
         return self.backing_scale
 
     def clipboard_get(mut self) -> String:
+        """Reads UTF-8 text from UIKit `UIPasteboard.generalPasteboard.string` via ObjC `objc_msgSend`,
+        falling back to cached `self.clipboard_text` when running off-iOS (#032)."""
+        if self.fn_msg_send != 0 and self.fn_get_class != 0:
+            var pb_cls = self._cls("UIPasteboard")
+            if pb_cls != 0:
+                var pb = self._msg0(pb_cls, "generalPasteboard")
+                if pb != 0:
+                    var ns_str = self._msg0(pb, "string")
+                    if ns_str != 0:
+                        var cstr_addr = Int(self._msg0(ns_str, "UTF8String"))
+                        if cstr_addr != 0:
+                            var out = List[UInt8]()
+                            var p = Pointer[UInt8, origin=ImmutAnyOrigin](unsafe_from_address=cstr_addr)
+                            for i in range(65536):
+                                var b = p[unsafe_offset=i]
+                                if b == UInt8(0):
+                                    break
+                                out.append(b)
+                            self.clipboard_text = String(unsafe_from_utf8=out)
+                            self.pasteboard_get_count += 1
         return self.clipboard_text
 
     def clipboard_set(mut self, text: String):
+        """Writes UTF-8 text to UIKit `UIPasteboard.generalPasteboard.setString:` via ObjC `objc_msgSend`
+        and updates the local fallback cache (#032)."""
         self.clipboard_text = text
+        if self.fn_msg_send != 0 and self.fn_get_class != 0:
+            var pb_cls = self._cls("UIPasteboard")
+            if pb_cls != 0:
+                var pb = self._msg0(pb_cls, "generalPasteboard")
+                if pb != 0:
+                    var ns_txt = self._nsstring(text)
+                    if ns_txt != 0:
+                        _ = self._msg1_u64(pb, "setString:", ns_txt)
+                        self.pasteboard_set_count += 1
+
+    def get_clipboard(mut self) -> String:
+        """Convenience alias for `clipboard_get()` (`UIPasteboard` bridge, #032)."""
+        return self.clipboard_get()
+
+    def set_clipboard(mut self, text: String):
+        """Convenience alias for `clipboard_set()` (`UIPasteboard` bridge, #032)."""
+        self.clipboard_set(text)
 
     def poll_lifecycle_event(mut self) -> LifecycleEvent:
         if len(self.lifecycle_queue) == 0:
