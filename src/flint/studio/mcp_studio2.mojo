@@ -106,14 +106,12 @@ from flint.render.surface_shader import (
     SURFACE_SHADING_PBR_STANDARD,
     SurfaceShader,
 )
+from flint.ml.kimodo import KimodoConditioner
+from flint.ml.motionbricks import MbQuat, MbVec3
 from flint.studio.agent_critic import (
     AgentCritic,
-    CriticMetrics,
     CriticVerdict,
-    compute_hero_thirds_offset,
-    compute_image_exposure_ratios,
     resample_argb_bilinear,
-    cache_web_preview_png,
 )
 from flint.studio.agent_director import (
     ARTIFACT_SCENE_DIGEST,
@@ -132,9 +130,12 @@ from flint.studio.brush_tool import (
 from flint.studio.profiler_panel import ProfilerPanelState
 from flint.studio.timeline_panel import TimelinePanelState
 from flint.studio.studio_app import (
-    compute_studio_semantic_health,
     EditorTransaction,
     FlintStudioState,
+    StudioCriticRunner,
+    load_memory_scene_state,
+    save_critic_verdict_state,
+    save_memory_scene_state,
 )
 from flint.procedural.foliage import PLANT_LOD_IMPOSTOR
 from flint.studio.mcp_art import (
@@ -144,10 +145,21 @@ from flint.studio.mcp_art import (
 from flint.studio.mcp_ecs import _resolve_entity_ref
 
 def _ensure_memory_store(workspace_root: String, mut studio: FlintStudioState):
+    var eff_root = workspace_root if workspace_root.byte_length() > 0 else studio.project_root
     if not studio.app.resources.has[AgentMemoryStore]():
-        var store = AgentMemoryStore(workspace_root)
-        _ = store.load_from_disk(workspace_root)
+        var store = AgentMemoryStore(eff_root)
+        _ = store.load_from_disk(eff_root)
+        var mdir = store.memory_dir(eff_root)
+        if mdir.byte_length() > 0:
+            _ = load_memory_scene_state(store, mdir)
         studio.app.insert_resource(store^)
+    else:
+        var mopt = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if mopt and not mopt.value()[unsafe_offset=0].has_baseline_snap and eff_root.byte_length() > 0:
+            var mdir = mopt.value()[unsafe_offset=0].memory_dir(eff_root)
+            if mdir.byte_length() > 0:
+                _ = load_memory_scene_state(mopt.value()[unsafe_offset=0], mdir)
+
 
 @no_inline
 def dispatch_mcp_studio2_tool(
@@ -160,64 +172,93 @@ def dispatch_mcp_studio2_tool(
     has_renderer: Bool,
     ren_ptr: Int,
     mut needs_sync_auth: Bool,
-) -> Tuple[Bool, String]:
+) -> Tuple[Bool, Bool, String]:
+    var r: Tuple[Bool, String]
     if tool_name == "memory.read":
-        return _tool_memory_read(workspace_root, doc, args_node, studio)
+        r = _tool_memory_read(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "memory.write":
-        return _tool_memory_write(workspace_root, client_name, doc, args_node, studio)
+        r = _tool_memory_write(workspace_root, client_name, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "scene.diff_since":
-        return _tool_scene_diff_since(workspace_root, doc, args_node, studio)
+        r = _tool_scene_diff_since(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "director.plan":
-        return _tool_director_plan(doc, args_node, studio)
+        r = _tool_director_plan(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "director.step":
-        return _tool_director_step(needs_sync_auth, doc, args_node, studio)
+        r = _tool_director_step(needs_sync_auth, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "director.render_sequence":
-        return _tool_director_render_sequence(workspace_root, doc, args_node)
+        r = _tool_director_render_sequence(workspace_root, doc, args_node)
+        return (True, r[0], r[1])
     if tool_name == "director.scrub_and_capture":
-        return _tool_director_scrub_and_capture(workspace_root, doc, args_node, studio, has_renderer, ren_ptr)
+        r = _tool_director_scrub_and_capture(workspace_root, doc, args_node, studio, has_renderer, ren_ptr)
+        return (True, r[0], r[1])
     if tool_name == "studio.gate_define":
-        return _tool_studio_gate_define(doc, args_node, studio)
+        r = _tool_studio_gate_define(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "studio.ratchet_verify":
-        return _tool_studio_ratchet_verify(workspace_root, doc, args_node, studio, has_renderer, ren_ptr)
+        r = _tool_studio_ratchet_verify(workspace_root, doc, args_node, studio, has_renderer, ren_ptr)
+        return (True, r[0], r[1])
     if tool_name == "profiler.capture_frame_breakdown":
-        return _tool_profiler_capture_frame_breakdown(studio, has_renderer, ren_ptr)
+        r = _tool_profiler_capture_frame_breakdown(studio, has_renderer, ren_ptr)
+        return (True, r[0], r[1])
     if tool_name == "brush.configure_and_stroke":
-        return _tool_brush_configure_and_stroke(doc, args_node, studio)
+        r = _tool_brush_configure_and_stroke(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "brush.get_ai_region":
-        return _tool_brush_get_ai_region(studio)
+        r = _tool_brush_get_ai_region(studio)
+        return (True, r[0], r[1])
     if tool_name == "brush.csg_import_map":
-        return _tool_brush_csg_import_map(workspace_root, doc, args_node, studio)
+        r = _tool_brush_csg_import_map(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "brush.csg_audit":
-        return _tool_brush_csg_audit(doc, args_node, studio)
+        r = _tool_brush_csg_audit(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "brush.csg_export_recipe":
-        return _tool_brush_csg_export_recipe(workspace_root, doc, args_node, studio)
+        r = _tool_brush_csg_export_recipe(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "studio.generate_kimodo_motion":
-        return _tool_studio_generate_kimodo_motion(workspace_root, doc, args_node, studio)
+        r = _tool_studio_generate_kimodo_motion(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "ide.open":
-        return _tool_ide_open(workspace_root, doc, args_node, studio)
+        r = _tool_ide_open(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "world.build_recipe":
-        return _tool_world_build_recipe(doc, args_node, studio)
+        r = _tool_world_build_recipe(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "world.erode_terrain":
-        return _tool_world_erode_terrain(doc, args_node, studio)
+        r = _tool_world_erode_terrain(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "world.generate_wfc":
-        return _tool_world_generate_wfc(doc, args_node, studio)
+        r = _tool_world_generate_wfc(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "gameplay.configure_entity":
-        return _tool_gameplay_configure_entity(doc, args_node, studio)
+        r = _tool_gameplay_configure_entity(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "physics.make_destructible":
-        return _tool_physics_make_destructible(doc, args_node, studio)
+        r = _tool_physics_make_destructible(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "audio.configure_spatial":
-        return _tool_audio_configure_spatial(doc, args_node, studio)
+        r = _tool_audio_configure_spatial(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "audio.eval_cycles_pattern":
-        return _tool_audio_eval_cycles_pattern(doc, args_node, studio)
+        r = _tool_audio_eval_cycles_pattern(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "audio.inspect_spectrum_lufs":
-        return _tool_audio_inspect_spectrum_lufs(doc, args_node, studio)
+        r = _tool_audio_inspect_spectrum_lufs(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "studio.inspect_graph":
-        return _tool_studio_inspect_graph(doc, args_node, studio)
+        r = _tool_studio_inspect_graph(doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "flook.set_wipe":
-        return _tool_flook_set_wipe(workspace_root, doc, args_node, studio)
+        r = _tool_flook_set_wipe(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
     if tool_name == "gym.control":
-        return _tool_gym_control(workspace_root, doc, args_node, studio)
-    return (True, '{"ok":false,"error":' + json_quote("unknown studio2 tool: " + tool_name) + "}")
+        r = _tool_gym_control(workspace_root, doc, args_node, studio)
+        return (True, r[0], r[1])
+    return (False, False, "")
 
 @no_inline
 def _tool_memory_read(workspace_root: String, doc: JsonDocument,
@@ -271,6 +312,10 @@ def _tool_scene_diff_since(workspace_root: String, doc: JsonDocument,
     if set_baseline or not store.has_baseline_snap:
         store.set_baseline_snapshot(snap.copy())
     var diff = store.compute_and_store_diff(snap)
+    var eff_root = workspace_root if workspace_root.byte_length() > 0 else studio.project_root
+    if eff_root.byte_length() > 0:
+        var mdir = store.memory_dir(eff_root)
+        _ = save_memory_scene_state(store, mdir)
     return (False, '{"ok":true,"diff":' + diff.to_json() + "}")
 
 @no_inline
@@ -614,14 +659,9 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
     has_renderer: Bool,
     ren_ptr: Int,
 ) -> Tuple[Bool, String]:
-    if not studio.app.resources.has[AgentCritic]():
-        studio.app.insert_resource(AgentCritic())
+    """Consolidated MCP ratchet verification routed through `StudioCriticRunner` (`#089`/`#090`)."""
     var mem_root = studio.project_root if studio.project_root.byte_length() > 0 else workspace_root
     var mem_dir = (mem_root + "/.flint/memory") if mem_root.byte_length() > 0 else String("")
-    if mem_dir.byte_length() > 0:
-        var c_init = studio.app.resources.get_ptr_mut[AgentCritic]()
-        if c_init and not c_init.value()[unsafe_offset=0].has_baseline:
-            _ = c_init.value()[unsafe_offset=0].load_baselines(mem_dir)
     var auto_rb = doc.boolean(doc.object_get(args_node, "auto_rollback"), True) if args_node >= 0 else True
     var ref_rel = doc.text(doc.object_get(args_node, "reference_path"), "") if args_node >= 0 else String("")
     var web_rel = doc.text(doc.object_get(args_node, "web_capture_path"), "") if args_node >= 0 else String("")
@@ -662,56 +702,44 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
                 ref_w = cap_w
                 ref_h = cap_h
 
-    # Always compute LIVE semantic health directly from Studio scene (NEVER trust caller JSON zeros!)
-    var live_health = compute_studio_semantic_health(studio)
-    var exp = compute_image_exposure_ratios(pixels)
-    var metrics = CriticMetrics()
-    metrics.clipped_white_ratio = exp[0]
-    metrics.crushed_black_ratio = exp[1]
-    metrics.hero_thirds_offset = compute_hero_thirds_offset(pixels, cap_w, cap_h)
-    metrics.state_hash = studio.state_hash()
-    metrics.floating_count = live_health.floating_count
-    metrics.penetration_count = live_health.penetration_count
-    metrics.nav_walkable_ratio = live_health.nav_walkable_ratio
-    metrics.playtest_violations = studio.last_playtest_violations
-    for oi in range(min(len(live_health.offending_editor_ids), len(live_health.offending_reasons))):
-        metrics.add_offender(live_health.offending_editor_ids[oi], live_health.offending_reasons[oi])
-    # Caller-supplied numbers may only raise severity for strict synthetic probes, NEVER lower live defects!
+    # Parse optional caller severity floors (may only raise severity, never lower live defects)
+    var min_fl = 0
+    var min_pen = 0
+    var min_pv = 0
+    var min_ht = Float32(0.0)
+    var caller_eh = UInt64(0)
+    var caller_has_wp = False
+    var caller_wp = Float64(0.0)
     if args_node >= 0:
         var fl_n = doc.object_get(args_node, "floating_count")
         if fl_n >= 0:
-            metrics.floating_count = max(metrics.floating_count, max(0, doc.integer(fl_n, 0)))
+            min_fl = max(0, doc.integer(fl_n, 0))
         var pen_n = doc.object_get(args_node, "penetration_count")
         if pen_n >= 0:
-            metrics.penetration_count = max(metrics.penetration_count, max(0, doc.integer(pen_n, 0)))
+            min_pen = max(0, doc.integer(pen_n, 0))
         var pv_n = doc.object_get(args_node, "playtest_violations")
         if pv_n >= 0:
-            metrics.playtest_violations = max(metrics.playtest_violations, max(0, doc.integer(pv_n, 0)))
+            min_pv = max(0, doc.integer(pv_n, 0))
         var ht_n = doc.object_get(args_node, "hero_thirds_offset")
         if ht_n >= 0:
-            metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, Float32(max(0.0, doc.number(ht_n, 0.0))))
+            min_ht = Float32(max(0.0, doc.number(ht_n, 0.0)))
         var eh_n = doc.object_get(args_node, "expected_hash")
         if eh_n >= 0:
             if doc.nodes[eh_n].kind == 3:
-                var ehs = doc.text(eh_n, "0")
-                var ehb = ehs.as_bytes()
-                var ehv: UInt64 = 0
-                for hi in range(len(ehb)):
-                    if ehb[hi] >= 48 and ehb[hi] <= 57:
-                        ehv = ehv * UInt64(10) + UInt64(ehb[hi] - 48)
-                metrics.expected_hash = ehv
+                caller_eh = FlintStudioState._parse_u64_hash_str(doc.text(eh_n, "0"))
             else:
                 var ehi = doc.integer(eh_n, 0)
                 if ehi > 0:
-                    metrics.expected_hash = UInt64(ehi)
+                    caller_eh = UInt64(ehi)
         var wpf_n = doc.object_get(args_node, "web_parity_flip")
         if wpf_n >= 0:
-            metrics.has_web_parity = True
-            metrics.web_parity_flip = max(0.0, doc.number(wpf_n, 0.0))
+            caller_has_wp = True
+            caller_wp = max(0.0, doc.number(wpf_n, 0.0))
 
     var web_px = List[UInt32]()
     var web_w = 0
     var web_h = 0
+    var web_src_hint = String("")
     if web_rel.byte_length() > 0:
         var wsafe = String("")
         var wok: Bool
@@ -727,64 +755,50 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
                 else (wsafe + ".meta")
             )
             var wsrc = FlintStudioState.read_web_preview_source(wmeta)
-            # Reject explicit software_fallback captures; accept tagged `webgpu` or explicit caller PNGs without fallback tag
-            if wsrc != "software_fallback":
+            if wsrc == "software_fallback":
+                web_src_hint = String("software_fallback")
+            else:
                 var wimg = decode_png(read_bytes(wsafe))
                 if wimg.valid and wimg.width > 0 and wimg.height > 0:
                     web_px = wimg.pixels.copy()
                     web_w = wimg.width
                     web_h = wimg.height
-    elif mem_root.byte_length() > 0:
-        var cached_web_path = mem_root + "/.flint/web_preview.png"
-        var cached_hash_path = mem_root + "/.flint/web_preview.hash"
-        var cached_meta_path = mem_root + "/.flint/web_preview.meta"
-        var cur_web_hash = studio.compute_web_preview_state_hash(cap_w, cap_h)
-        var has_real_webgpu = studio.load_web_preview_from_png(
-            cached_web_path,
-            cur_web_hash,
-            cached_hash_path,
-            cached_meta_path,
-            require_webgpu_tag=True,
-        )
-        if not has_real_webgpu:
-            # Write tagged `software_fallback` cache for inspection, but NEVER feed software pixels
-            # into `AgentCritic` as WebGPU parity (`#089` — `web_status` stays UNRENDERED until real WebGPU capture).
-            var web_sw = _render_studio_software_preview(studio, cap_w, cap_h)
-            _ = cache_web_preview_png(cached_web_path, web_sw.pixels, web_sw.width, web_sw.height)
-            _ = FlintStudioState.write_web_preview_hash(cached_hash_path, cur_web_hash)
-            _ = FlintStudioState.write_web_preview_meta(
-                cached_meta_path, "software_fallback", cur_web_hash, web_sw.width, web_sw.height
-            )
-            studio.last_web_preview_is_webgpu = False
-        if (
-            studio.last_web_preview_is_webgpu
-            and len(studio.last_web_preview_pixels) >= studio.last_web_preview_w * studio.last_web_preview_h
-            and studio.last_web_preview_w > 0
-            and studio.last_web_preview_h > 0
-        ):
-            web_px = studio.last_web_preview_pixels.copy()
-            web_w = studio.last_web_preview_w
-            web_h = studio.last_web_preview_h
+                    web_src_hint = wsrc if wsrc.byte_length() > 0 else String("webgpu")
 
+    var run_res = StudioCriticRunner.evaluate(
+        studio,
+        workspace_root=mem_root,
+        pixels_in=pixels,
+        w_in=cap_w,
+        h_in=cap_h,
+        ref_pixels=ref_px,
+        ref_w=ref_w,
+        ref_h=ref_h,
+        web_pixels_in=web_px,
+        web_w_in=web_w,
+        web_h_in=web_h,
+        web_source_in=web_src_hint,
+        min_floating=min_fl,
+        min_penetration=min_pen,
+        min_playtest_violations=min_pv,
+        min_hero_thirds=min_ht,
+        caller_expected_hash=caller_eh,
+        caller_has_web_parity=caller_has_wp,
+        caller_web_parity_flip=caller_wp,
+        default_w=cap_w,
+        default_h=cap_h,
+        persist_verdict=False,
+    )
+    var verdict = run_res.verdict.copy()
     var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
     if not c_opt:
         return (True, '{"ok":false,"error":"critic unavailable"}')
     ref critic = c_opt.value()[unsafe_offset=0]
-    var prev_ht = metrics.hero_thirds_offset
-    var prev_eh = metrics.expected_hash
-    var prev_has_wp = metrics.has_web_parity
-    var prev_wp = metrics.web_parity_flip
-    critic.populate_derived_metrics(metrics, pixels, cap_w, cap_h, web_px, web_w, web_h, prev_eh)
-    metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, prev_ht)
-    if prev_has_wp:
-        metrics.has_web_parity = True
-        metrics.web_parity_flip = max(metrics.web_parity_flip, prev_wp)
-    var prev_px = critic.baseline_pixels.copy()
-    var prev_w = critic.baseline_w
-    var prev_h = critic.baseline_h
-    var base_tx = critic.baseline_tx_id
-    var base_step = critic.baseline_step_id
-    var verdict = critic.evaluate(metrics, pixels, cap_w, cap_h, ref_px, ref_w, ref_h)
+    var prev_px = run_res.prev_baseline_pixels.copy()
+    var prev_w = run_res.prev_baseline_w
+    var prev_h = run_res.prev_baseline_h
+    var base_tx = run_res.prev_baseline_tx_id
+    var base_step = run_res.prev_baseline_step_id
 
     if ab_rel.byte_length() > 0 and len(prev_px) > 0 and prev_w > 0 and prev_h > 0:
         var ab_prev = (
@@ -805,6 +819,7 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
                 _ = make_dirs(ab_dir)
             if critic.write_ab_proof(ab_prev, pixels, cap_w, cap_h, ab_safe):
                 verdict.ab_split_png_path = ab_safe
+                critic.last_verdict.ab_split_png_path = ab_safe
 
     var ratchet_step = critic.ratchet_step
     var rolled_steps = 0
@@ -824,14 +839,33 @@ def _tool_studio_ratchet_verify(workspace_root: String, doc: JsonDocument,
             if c_upd:
                 c_upd.value()[unsafe_offset=0].last_verdict.rolled_back = True
 
+    if mem_dir.byte_length() > 0:
+        var c_save = studio.app.resources.get_ptr[AgentCritic]()
+        if c_save:
+            _ = save_critic_verdict_state(
+                c_save.value()[unsafe_offset=0],
+                run_res.web_preview_source,
+                run_res.web_parity_flip,
+                mem_dir,
+            )
+        var m_save = studio.app.resources.get_ptr_mut[AgentMemoryStore]()
+        if m_save:
+            var snap_now = _capture_studio_scene_snap(studio, "ratchet_verify")
+            _ = m_save.value()[unsafe_offset=0].compute_and_store_diff(snap_now, flip_delta=verdict.flip_mean)
+            _ = save_memory_scene_state(m_save.value()[unsafe_offset=0], mem_dir)
+
     return (
         False,
         '{"ok":true,"ratchet_step":'
         + String(ratchet_step)
         + ',"live_floating":'
-        + String(live_health.floating_count)
+        + String(run_res.health.floating_count)
         + ',"live_penetrations":'
-        + String(live_health.penetration_count)
+        + String(run_res.health.penetration_count)
+        + ',"web_preview_source":'
+        + json_quote(run_res.web_preview_source)
+        + ',"web_parity_flip":'
+        + _fmt_json_f64(run_res.web_parity_flip)
         + ',"reference_resampled":'
         + ("true" if ref_resampled else "false")
         + ',"rolled_back_steps":'
@@ -1129,8 +1163,66 @@ def _tool_studio_generate_kimodo_motion(workspace_root: String, doc: JsonDocumen
     var raw_model_dir = doc.text(doc.object_get(args_node, "model_dir"), "") if args_node >= 0 else String("")
     var frames = max(8, min(600, doc.integer(doc.object_get(args_node, "frames"), 60))) if args_node >= 0 else 60
     var fps = Float32(max(10.0, min(120.0, doc.number(doc.object_get(args_node, "fps"), 30.0)))) if args_node >= 0 else Float32(30.0)
+    var steps = max(2, min(100, doc.integer(doc.object_get(args_node, "steps"), 20))) if args_node >= 0 else 20
+    var text_guidance = Float32(max(0.0, min(15.0, doc.number(doc.object_get(args_node, "text_guidance"), 2.0)))) if args_node >= 0 else Float32(2.0)
+    var spatial_guidance = Float32(max(0.0, min(15.0, doc.number(doc.object_get(args_node, "spatial_guidance"), 2.0)))) if args_node >= 0 else Float32(2.0)
+    var seed_i = max(0, doc.integer(doc.object_get(args_node, "seed"), 1337)) if args_node >= 0 else 1337
+    var seed = UInt32(seed_i)
+    var heading_rad = Float32(doc.number(doc.object_get(args_node, "heading_rad"), 0.0)) if args_node >= 0 else Float32(0.0)
     var is_async = doc.boolean(doc.object_get(args_node, "async"), False) if args_node >= 0 else False
     var target_eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id") if args_node >= 0 else -1
+
+    var cond = KimodoConditioner()
+    cond.set_heading(heading_rad)
+    if args_node >= 0:
+        var wp_arr = doc.object_get(args_node, "root_waypoints")
+        if wp_arr >= 0 and doc.nodes[wp_arr].kind == 4:
+            for wi in range(doc.array_size(wp_arr)):
+                var wn = doc.at(wp_arr, wi)
+                if wn < 0 or doc.nodes[wn].kind != 5:
+                    continue
+                var wf = max(0, min(frames - 1, doc.integer(doc.object_get(wn, "frame"), 0)))
+                var p_n = doc.object_get(wn, "pos")
+                if p_n < 0:
+                    p_n = doc.object_get(wn, "position")
+                var wx = Float32(doc.number(doc.at(p_n, 0), 0.0)) if (p_n >= 0 and doc.nodes[p_n].kind == 4) else Float32(0.0)
+                var wy = Float32(doc.number(doc.at(p_n, 1), 0.0)) if (p_n >= 0 and doc.nodes[p_n].kind == 4) else Float32(0.0)
+                var wz = Float32(doc.number(doc.at(p_n, 2), 0.0)) if (p_n >= 0 and doc.nodes[p_n].kind == 4) else Float32(0.0)
+                var h_n = doc.object_get(wn, "heading_rad")
+                var has_h = h_n >= 0
+                var wh = Float32(doc.number(h_n, 0.0)) if has_h else Float32(0.0)
+                cond.add_root_waypoint(wf, MbVec3(wx, wy, wz), wh, constrain_heading=has_h)
+        var jk_arr = doc.object_get(args_node, "joint_keyframes")
+        if jk_arr >= 0 and doc.nodes[jk_arr].kind == 4:
+            for ji in range(doc.array_size(jk_arr)):
+                var jn = doc.at(jk_arr, ji)
+                if jn < 0 or doc.nodes[jn].kind != 5:
+                    continue
+                var jf = max(0, min(frames - 1, doc.integer(doc.object_get(jn, "frame"), 0)))
+                var jidx = doc.integer(doc.object_get(jn, "joint_index"), -1)
+                if jidx < 0:
+                    continue
+                var p_n = doc.object_get(jn, "pos")
+                if p_n < 0:
+                    p_n = doc.object_get(jn, "position")
+                var jx = Float32(doc.number(doc.at(p_n, 0), 0.0)) if (p_n >= 0 and doc.nodes[p_n].kind == 4) else Float32(0.0)
+                var jy = Float32(doc.number(doc.at(p_n, 1), 0.0)) if (p_n >= 0 and doc.nodes[p_n].kind == 4) else Float32(0.0)
+                var jz = Float32(doc.number(doc.at(p_n, 2), 0.0)) if (p_n >= 0 and doc.nodes[p_n].kind == 4) else Float32(0.0)
+                var r_n = doc.object_get(jn, "rot")
+                if r_n < 0:
+                    r_n = doc.object_get(jn, "rotation")
+                var has_r = r_n >= 0 and doc.nodes[r_n].kind == 4 and doc.array_size(r_n) >= 4
+                var jrot = MbQuat.identity()
+                if has_r:
+                    jrot = MbQuat(
+                        Float32(doc.number(doc.at(r_n, 0), 0.0)),
+                        Float32(doc.number(doc.at(r_n, 1), 0.0)),
+                        Float32(doc.number(doc.at(r_n, 2), 0.0)),
+                        Float32(doc.number(doc.at(r_n, 3), 1.0)),
+                    )
+                cond.add_joint_keyframe(jf, jidx, MbVec3(jx, jy, jz), jrot, constrain_rot=has_r)
+    var n_spatial = len(cond.spatial_constraints)
+
     var safe_model_dir = String("")
     if raw_model_dir.byte_length() > 0:
         try:
@@ -1138,7 +1230,18 @@ def _tool_studio_generate_kimodo_motion(workspace_root: String, doc: JsonDocumen
         except e:
             return (True, '{"ok":false,"error":' + json_quote("sandbox rejected model_dir: " + String(e)) + "}")
     if is_async:
-        var sub = studio.submit_kimodo_generation_async(prompt, frames, UInt32(1337), safe_model_dir, fps, target_eid)
+        var sub = studio.submit_kimodo_generation_async(
+            prompt,
+            frames,
+            seed,
+            safe_model_dir,
+            fps,
+            target_eid,
+            steps=steps,
+            text_guidance=text_guidance,
+            spatial_guidance=spatial_guidance,
+            conditioner=cond,
+        )
         return (
             not sub[0],
             '{"ok":' + ("true" if sub[0] else "false")
@@ -1148,17 +1251,39 @@ def _tool_studio_generate_kimodo_motion(workspace_root: String, doc: JsonDocumen
             + ',"job_id":' + String(sub[1])
             + ',"slot":' + String(sub[2])
             + ',"prompt":' + json_quote(prompt)
+            + ',"steps":' + String(steps)
+            + ',"text_guidance":' + _fmt_json_f64(Float64(text_guidance))
+            + ',"spatial_guidance":' + _fmt_json_f64(Float64(spatial_guidance))
+            + ',"seed":' + String(seed)
+            + ',"spatial_constraints":' + String(n_spatial)
             + ',"used_onnx":' + ("true" if sub[3] else "false")
             + ',"entity_id":' + String(target_eid if target_eid >= 0 else studio.selected_entity_id)
             + ',"status":' + json_quote(sub[4]) + "}",
         )
-    var res = studio.run_kimodo_generation(prompt, frames, UInt32(1337), safe_model_dir, fps, target_eid, async_mode=False)
+    var res = studio.run_kimodo_generation(
+        prompt,
+        frames,
+        seed,
+        safe_model_dir,
+        fps,
+        target_eid,
+        async_mode=False,
+        steps=steps,
+        text_guidance=text_guidance,
+        spatial_guidance=spatial_guidance,
+        conditioner=cond,
+    )
     return (
         False,
         '{"ok":' + ("true" if res[0] else "false")
         + ',"prompt":' + json_quote(prompt)
         + ',"frames":' + String(res[1])
         + ',"channels":' + String(res[2])
+        + ',"steps":' + String(steps)
+        + ',"text_guidance":' + _fmt_json_f64(Float64(text_guidance))
+        + ',"spatial_guidance":' + _fmt_json_f64(Float64(spatial_guidance))
+        + ',"seed":' + String(seed)
+        + ',"spatial_constraints":' + String(n_spatial)
         + ',"used_onnx":' + ("true" if res[3] else "false")
         + ',"entity_id":' + String(target_eid if target_eid >= 0 else studio.selected_entity_id)
         + ',"status":' + json_quote(res[4]) + "}",
@@ -2421,7 +2546,7 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"brush.csg_import_map","description":"Imports a Quake / TrenchBroom Valve 220 .map text or workspace file into Studio CSG whitebox brushes and materializes per-material submeshes + static BVH colliders.","inputSchema":{"type":"object","properties":{"map_text":{"type":"string"},"map_path":{"type":"string"},"name":{"type":"string"},"materialize":{"type":"boolean"}}}}'
     extra += ',{"name":"brush.csg_audit","description":"Runs CSG sightline LOS, hard-cover ratio, and standing capsule clearance audit on Studio CSG whitebox brushes.","inputSchema":{"type":"object","properties":{"observer":{"type":"array"},"target":{"type":"array"},"capsule_radius":{"type":"number"},"capsule_height":{"type":"number"}}}}'
     extra += ',{"name":"brush.csg_export_recipe","description":"Exports Studio CSG whitebox brushes as a deterministic Pure-Mojo BrushLevel recipe and Valve 220 .map text.","inputSchema":{"type":"object","properties":{"out_path":{"type":"string"},"map_out_path":{"type":"string"}}}}'
-    extra += ',{"name":"studio.generate_kimodo_motion","description":"Generates a Pure-Mojo Kimodo text-to-motion clip in-process (ONNX when model_dir is provided, procedural SOMA fallback otherwise) and binds it to the target or selected entity. Pass async=true to submit non-blockingly and poll via job_id.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"model_dir":{"type":"string"},"frames":{"type":"integer"},"fps":{"type":"number"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"async":{"type":"boolean"},"job_id":{"type":"integer"}}}}'
+    extra += ',{"name":"studio.generate_kimodo_motion","description":"Generates a Pure-Mojo Kimodo text-to-motion clip in-process (ONNX when model_dir is provided, procedural SOMA fallback otherwise) and binds it to the target or selected entity. Supports steps (2..100, default 20), text_guidance, spatial_guidance, seed, heading_rad, root_waypoints, joint_keyframes, and async=true/job_id polling.","inputSchema":{"type":"object","properties":{"prompt":{"type":"string"},"model_dir":{"type":"string"},"frames":{"type":"integer"},"fps":{"type":"number"},"steps":{"type":"integer"},"text_guidance":{"type":"number"},"spatial_guidance":{"type":"number"},"seed":{"type":"integer"},"heading_rad":{"type":"number"},"root_waypoints":{"type":"array"},"joint_keyframes":{"type":"array"},"entity_id":{"type":"integer"},"editor_id":{"type":"integer"},"async":{"type":"boolean"},"job_id":{"type":"integer"}}}}'
     extra += ',{"name":"ide.open","description":"Opens a workspace-confined Mojo source location (path, line, col) in Studio CodeDrawer and forwards an authenticated HTTP POST to sketch_live.py /api/ide/open when connected.","inputSchema":{"type":"object","required":["path"],"properties":{"path":{"type":"string"},"line":{"type":"integer"},"col":{"type":"integer"},"open_external":{"type":"boolean"},"bridge_url":{"type":"string"},"bridge_token":{"type":"string"}}}}'
     extra += ',{"name":"world.build_recipe","description":"Builds and evaluates a deterministic WorldRecipeGraph DAG (terrain, erosion, forest succession ecology, WFC settlement) into live Studio entities.","inputSchema":{"type":"object","properties":{"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"wfc_nx":{"type":"integer"},"wfc_nz":{"type":"integer"},"ecology":{"type":"boolean"},"biome":{"type":"string"},"ecology_generations":{"type":"integer"},"ecology_max_plants":{"type":"integer"},"seed":{"type":"integer"},"spawn":{"type":"boolean"}}}}'
     extra += ',{"name":"world.erode_terrain","description":"Generates a TerrainField and runs hydraulic + thermal erosion, spawning the resulting live NativeMesh in Studio.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"grid_size":{"type":"integer"},"cell_size_m":{"type":"number"},"amplitude_m":{"type":"number"},"droplets":{"type":"integer"},"thermal_iters":{"type":"integer"},"seed":{"type":"integer"}}}}'

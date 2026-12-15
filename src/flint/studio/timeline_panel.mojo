@@ -20,7 +20,7 @@ from flint.anim.neural_motion import (
     NeuralInbetweenComponent,
     NeuralMotionClip,
 )
-from flint.anim.pose import write_pose
+from flint.anim.pose import SkeletonInstance, write_pose
 from flint.anim.procedural import Placement
 from flint.anim.skinning import SKIN_DQS, skin_mesh
 from flint.app.engine_app import Resource
@@ -141,7 +141,7 @@ def _smoothstep(t: Float32) -> Float32:
 
 
 struct TimelineKeyframe(Copyable, Movable):
-    """Keyframe storing camera eye/target/FOV, entity pos/scale/Euler rot, or scalar + Hermite tangents."""
+    """Keyframe storing camera eye/target/FOV/cut-blend metadata, entity pos/scale/Euler rot, or scalar."""
     var time_sec: Float32
     var v0: Float32
     var v1: Float32
@@ -155,6 +155,10 @@ struct TimelineKeyframe(Copyable, Movable):
     var rot_x: Float32
     var rot_y: Float32
     var rot_z: Float32
+    var blend_sec: Float32
+    var blend_curve: Int
+    var priority: Int
+    var target_vcam_id: Int
 
     def __init__(
         out self,
@@ -171,6 +175,10 @@ struct TimelineKeyframe(Copyable, Movable):
         rot_x: Float32 = 0.0,
         rot_y: Float32 = 0.0,
         rot_z: Float32 = 0.0,
+        blend_sec: Float32 = 0.0,
+        blend_curve: Int = 1,
+        priority: Int = 1000,
+        target_vcam_id: Int = -1,
     ):
         self.time_sec = max(Float32(0.0), time_sec)
         self.v0 = v0
@@ -185,6 +193,95 @@ struct TimelineKeyframe(Copyable, Movable):
         self.rot_x = rot_x
         self.rot_y = rot_y
         self.rot_z = rot_z
+        self.blend_sec = max(Float32(0.0), blend_sec) if isfinite(blend_sec) else Float32(0.0)
+        self.blend_curve = max(0, min(4, blend_curve))
+        self.priority = priority
+        self.target_vcam_id = target_vcam_id
+
+
+struct MotionContactGizmoSnapshot(Copyable, Movable):
+    """Viewport contact-pin / slip / ledge gizmo telemetry evaluated from cached `MotionPlayer` & `MotionTools` (`#102`)."""
+    var active: Bool
+    var frame: Int
+    var actor_pos: Vec3
+    var ledge_world: Vec3
+    var has_contact: Bool
+    var contact_world: Vec3
+    var has_support: Bool
+    var support_world: Vec3
+    var pin_active: Bool
+    var pin_anchor: Vec3
+    var pin_frame: Int
+    var drift_mm: Float32
+    var first_slip_frame: Int
+    var marker_names: List[String]
+    var marker_world_positions: List[Vec3]
+
+    def __init__(out self):
+        self.active = False
+        self.frame = 0
+        self.actor_pos = Vec3()
+        self.ledge_world = Vec3()
+        self.has_contact = False
+        self.contact_world = Vec3()
+        self.has_support = False
+        self.support_world = Vec3()
+        self.pin_active = False
+        self.pin_anchor = Vec3()
+        self.pin_frame = 0
+        self.drift_mm = Float32(0.0)
+        self.first_slip_frame = -1
+        self.marker_names = List[String]()
+        self.marker_world_positions = List[Vec3]()
+
+    def __init__(out self, *, copy: Self):
+        self.active = copy.active
+        self.frame = copy.frame
+        self.actor_pos = copy.actor_pos
+        self.ledge_world = copy.ledge_world
+        self.has_contact = copy.has_contact
+        self.contact_world = copy.contact_world
+        self.has_support = copy.has_support
+        self.support_world = copy.support_world
+        self.pin_active = copy.pin_active
+        self.pin_anchor = copy.pin_anchor
+        self.pin_frame = copy.pin_frame
+        self.drift_mm = copy.drift_mm
+        self.first_slip_frame = copy.first_slip_frame
+        self.marker_names = copy.marker_names.copy()
+        self.marker_world_positions = copy.marker_world_positions.copy()
+
+
+def _copy_motion_tools_state(src: MotionTools) -> MotionTools:
+    var out = MotionTools()
+    out.tab = src.tab
+    out.quarter = src.quarter
+    out.loop_join = src.loop_join
+    out.original = src.original
+    out.marker = src.marker
+    out.pinned = src.pinned
+    out.anchor = src.anchor
+    out.pin_frame = src.pin_frame
+    out.first_slip = src.first_slip
+    out.kind = src.kind
+    out.shown_joint = src.shown_joint
+    out.drag_blend = src.drag_blend
+    return out^
+
+
+def _parse_tl_blend_curve(doc_kind: Int, int_val: Int, str_val: String) -> Int:
+    if doc_kind == 3:
+        var low = String(str_val.strip()).lower()
+        if low == "cut":
+            return 0
+        if low == "linear":
+            return 2
+        if low == "ease_in" or low == "easein":
+            return 3
+        if low == "ease_out" or low == "easeout":
+            return 4
+        return 1
+    return max(0, min(4, int_val))
 
 
 struct BezierKeyframe(Copyable, ImplicitlyCopyable, Movable):
@@ -805,6 +902,13 @@ struct TimelinePanelState(Copyable, Movable, Resource):
     var motion_cue_trigger_count: Int
     var motion_player_eval_count: Int
     var motion_player_last_pos: Vec3
+    var cached_motion_sequence: Optional[MotionSequence]
+    var cached_motion_player: Optional[MotionPlayer]
+    var cached_motion_player_model_id: UInt64
+    var cached_motion_player_key: String
+    var cached_motion_player_builds: Int
+    var cached_motion_tools: MotionTools
+    var motion_contact_gizmo: MotionContactGizmoSnapshot
 
     def __init__(out self, name: String = "DirectorCut", fps: Int = 60, duration_sec: Float32 = 8.0):
         self.name = name
@@ -861,6 +965,13 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.motion_cue_trigger_count = 0
         self.motion_player_eval_count = 0
         self.motion_player_last_pos = Vec3()
+        self.cached_motion_sequence = None
+        self.cached_motion_player = None
+        self.cached_motion_player_model_id = UInt64(0)
+        self.cached_motion_player_key = String("")
+        self.cached_motion_player_builds = 0
+        self.cached_motion_tools = MotionTools()
+        self.motion_contact_gizmo = MotionContactGizmoSnapshot()
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -917,6 +1028,17 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.motion_cue_trigger_count = copy.motion_cue_trigger_count
         self.motion_player_eval_count = copy.motion_player_eval_count
         self.motion_player_last_pos = copy.motion_player_last_pos
+        self.cached_motion_sequence = (
+            copy.cached_motion_sequence.value().copy()
+            if copy.cached_motion_sequence
+            else None
+        )
+        self.cached_motion_player = None
+        self.cached_motion_player_model_id = UInt64(0)
+        self.cached_motion_player_key = String("")
+        self.cached_motion_player_builds = copy.cached_motion_player_builds
+        self.cached_motion_tools = _copy_motion_tools_state(copy.cached_motion_tools)
+        self.motion_contact_gizmo = copy.motion_contact_gizmo.copy()
 
     def is_dragging(self) -> Bool:
         """True while any dope-sheet keyframe/clip/combat-marker or curve-handle drag is active."""
@@ -1203,8 +1325,8 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         return ck if ck.byte_length() > 0 else ("Cue#" + String(kind))
 
     def bind_motion_sequence(mut self, seq: MotionSequence, source_path: String = ""):
-        """Docks a `MotionSequence` preset's cue events, cue phase & clip overlap into `TimelinePanelState`
-        with full add/edit/delete/scrub & `.json`/`.flseq` v3 round-trip support (`#102`)."""
+        """Docks and caches a `MotionSequence` preset's cue events, cue phase & clip overlap into
+        `TimelinePanelState` with cached `MotionPlayer`/`MotionTools` reuse (`#102`)."""
         self.motion_overlap = max(Float32(0.0), min(Float32(1.0), seq.overlap))
         self.motion_cue_phase = max(Float32(0.0), min(Float32(1.0), seq.cue))
         self.motion_fps = Int(TRACK_FPS)
@@ -1218,6 +1340,12 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         self.motion_selected_cue = 0 if len(self.motion_cue_frames) > 0 else -1
         if source_path.byte_length() > 0:
             self.motion_source_path = source_path
+        self.cached_motion_sequence = seq.copy()
+        self.cached_motion_player = None
+        self.cached_motion_player_model_id = UInt64(0)
+        self.cached_motion_player_key = String("")
+        self.cached_motion_tools = MotionTools()
+        self.motion_contact_gizmo = MotionContactGizmoSnapshot()
         self.bound_motion_preset = True
 
     def add_motion_cue(mut self, frame: Int, kind: Int = 0, label: String = "") -> Int:
@@ -1374,6 +1502,161 @@ struct TimelinePanelState(Copyable, Movable, Resource):
             self.motion_cue_trigger_count += 1
         return crossed^
 
+    @staticmethod
+    def _motion_player_cache_key(seq: MotionSequence, node_count: Int) -> String:
+        var mk = String("")
+        for i in range(len(seq.markers)):
+            if i > 0:
+                mk += ","
+            mk += seq.markers[i]
+        return (
+            seq.first + "|" + seq.second + "|" + seq.contact + "|" + seq.support
+            + "|" + mk + "|" + String(node_count)
+        )
+
+    def _ensure_cached_motion_player(
+        mut self, model: NativeModel, model_id: UInt64, seq: MotionSequence
+    ) raises -> Bool:
+        var key = Self._motion_player_cache_key(seq, len(model.nodes))
+        if (
+            self.cached_motion_player
+            and self.cached_motion_player_model_id == model_id
+            and self.cached_motion_player_key == key
+        ):
+            return True
+        self.cached_motion_player = MotionPlayer(model, seq)
+        self.cached_motion_player_model_id = model_id
+        self.cached_motion_player_key = key
+        self.cached_motion_player_builds += 1
+        return True
+
+    def _update_motion_contact_gizmo(
+        mut self,
+        model: NativeModel,
+        seq: MotionSequence,
+        wall: Placement,
+        placed: Placement,
+        cur_sec: Float32,
+    ):
+        var gz = MotionContactGizmoSnapshot()
+        gz.active = True
+        var mfps = Float32(max(1, self.motion_fps))
+        gz.frame = max(0, Int(max(Float32(0.0), cur_sec) * mfps + Float32(0.5)))
+        gz.actor_pos = placed.position
+        gz.ledge_world = wall.position
+        if self.cached_motion_player:
+            ref pl = self.cached_motion_player.value()
+            if pl.contact >= 0:
+                gz.has_contact = True
+                gz.contact_world = placed.to_world(pl.bones.global_position(pl.contact))
+            if pl.wrist >= 0:
+                gz.has_support = True
+                gz.support_world = placed.to_world(pl.bones.global_position(pl.wrist))
+            for mi in range(len(pl.markers)):
+                var mname = seq.markers[mi] if mi < len(seq.markers) else ("marker_" + String(mi))
+                var mpos = placed.to_world(pl.bones.global_position(pl.markers[mi]))
+                gz.marker_names.append(mname)
+                gz.marker_world_positions.append(mpos)
+            var active_m = self.cached_motion_tools.marker
+            if active_m >= 0 and active_m < len(gz.marker_world_positions):
+                self.cached_motion_tools.shown_joint = gz.marker_world_positions[active_m]
+            elif gz.has_contact:
+                self.cached_motion_tools.shown_joint = gz.contact_world
+            else:
+                self.cached_motion_tools.shown_joint = placed.position
+            gz.pin_active = self.cached_motion_tools.pinned
+            gz.pin_anchor = self.cached_motion_tools.anchor
+            gz.pin_frame = self.cached_motion_tools.pin_frame
+            gz.first_slip_frame = self.cached_motion_tools.first_slip
+            if gz.pin_active:
+                gz.drift_mm = gz.pin_anchor.distance_to(self.cached_motion_tools.shown_joint) * Float32(1000.0)
+        self.motion_contact_gizmo = gz^
+
+    def pin_motion_contact_at_current_frame(
+        mut self,
+        model: NativeModel,
+        model_id: UInt64,
+        wall: Placement,
+        marker_idx: Int = 0,
+    ) -> Bool:
+        """Pins a `MotionTools` contact marker at the current playhead frame and computes `first_slip` (`#102`)."""
+        if not self.cached_motion_sequence:
+            if self.motion_source_path.byte_length() == 0:
+                return False
+            try:
+                var sp = self.motion_source_path
+                var loaded = MotionSequence(sp)
+                self.bind_motion_sequence(loaded, source_path=sp)
+            except:
+                return False
+        if not self.cached_motion_sequence:
+            return False
+        var seq = self.cached_motion_sequence.value().copy()
+        self.sync_to_motion_sequence(seq)
+        try:
+            _ = self._ensure_cached_motion_player(model, model_id, seq)
+            if not self.cached_motion_player:
+                return False
+            var cur_sec = max(Float32(0.0), self.playhead_sec)
+            _ = self.cached_motion_player.value().sample(model, seq, wall, cur_sec)
+            var m_count = len(self.cached_motion_player.value().markers)
+            if m_count == 0:
+                return False
+            var eff_m = max(0, min(m_count - 1, marker_idx))
+            self.cached_motion_tools.marker = eff_m
+            var cur_f = max(0, Int(cur_sec * Float32(max(1, self.motion_fps)) + Float32(0.5)))
+            var anchor = frame_joint(self.cached_motion_player.value(), model, seq, cur_f, eff_m)
+            self.cached_motion_tools.pin(model, seq, self.cached_motion_player.value(), cur_f, anchor)
+            # Re-sample at cur_sec so cached player.bones.pose stays at playhead after slip scan
+            var placed = self.cached_motion_player.value().sample(model, seq, wall, cur_sec)
+            self._update_motion_contact_gizmo(model, seq, wall, placed, cur_sec)
+            return True
+        except:
+            return False
+
+    def evaluate_cached_motion_player(
+        mut self,
+        model: NativeModel,
+        model_id: UInt64,
+        wall: Placement,
+        prev_sec: Float32,
+        cur_sec: Float32,
+        mut out_skeleton: SkeletonInstance,
+        write_skeleton: Bool = True,
+        trigger_cues: Bool = True,
+    ) -> Tuple[Bool, Placement, List[Int]]:
+        """Evaluates the cached `MotionSequence` + `MotionPlayer` + `MotionTools` at `cur_sec`,
+        writing `player.bones.pose` directly into `out_skeleton` and refreshing viewport contact-pin/slip/ledge gizmos (`#102`)."""
+        var crossed = self.trigger_crossed_motion_cues(prev_sec, cur_sec) if trigger_cues else List[Int]()
+        if not self.cached_motion_sequence:
+            if self.motion_source_path.byte_length() == 0:
+                return (False, wall, crossed^)
+            try:
+                var sp = self.motion_source_path
+                var loaded = MotionSequence(sp)
+                self.bind_motion_sequence(loaded, source_path=sp)
+            except:
+                return (False, wall, crossed^)
+        if not self.cached_motion_sequence:
+            return (False, wall, crossed^)
+        var seq = self.cached_motion_sequence.value().copy()
+        self.sync_to_motion_sequence(seq)
+        self.cached_motion_sequence = seq.copy()
+        try:
+            _ = self._ensure_cached_motion_player(model, model_id, seq)
+            if not self.cached_motion_player:
+                return (False, wall, crossed^)
+            var eff_t = max(Float32(0.0), cur_sec)
+            var placed = self.cached_motion_player.value().sample(model, seq, wall, eff_t)
+            if write_skeleton:
+                out_skeleton.apply_pose(self.cached_motion_player.value().bones.pose, model)
+            self._update_motion_contact_gizmo(model, seq, wall, placed, eff_t)
+            self.motion_player_eval_count += 1
+            self.motion_player_last_pos = placed.position
+            return (True, placed, crossed^)
+        except:
+            return (False, wall, crossed^)
+
     def evaluate_motion_player_at(
         mut self,
         model: NativeModel,
@@ -1382,12 +1665,18 @@ struct TimelinePanelState(Copyable, Movable, Resource):
         prev_sec: Float32,
         cur_sec: Float32,
         trigger_cues: Bool = True,
+        model_id: UInt64 = UInt64(1),
     ) -> Tuple[Bool, Placement, List[Int]]:
-        """Steps `MotionPlayer` for `sequence` at `cur_sec` and optionally triggers crossed cues (`#102`)."""
+        """Steps cached `MotionPlayer` for `sequence` at `cur_sec` and optionally triggers crossed cues (`#102`)."""
         var crossed = self.trigger_crossed_motion_cues(prev_sec, cur_sec) if trigger_cues else List[Int]()
         try:
-            var player = MotionPlayer(model, sequence)
-            var placed = player.sample(model, sequence, wall, max(Float32(0.0), cur_sec))
+            self.cached_motion_sequence = sequence.copy()
+            _ = self._ensure_cached_motion_player(model, model_id, sequence)
+            if not self.cached_motion_player:
+                return (False, wall, crossed^)
+            var eff_t = max(Float32(0.0), cur_sec)
+            var placed = self.cached_motion_player.value().sample(model, sequence, wall, eff_t)
+            self._update_motion_contact_gizmo(model, sequence, wall, placed, eff_t)
             self.motion_player_eval_count += 1
             self.motion_player_last_pos = placed.position
             return (True, placed, crossed^)
@@ -1780,6 +2069,18 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                 if ki > 0:
                     ks += ","
                 ref kf = tr.keyframes[ki]
+                var cam_cut_extra = String("")
+                if tr.kind == TRACK_CAMERA_CUT:
+                    cam_cut_extra = (
+                        ',"blend_sec":'
+                        + _tl_fmt_2dp(kf.blend_sec)
+                        + ',"blend_curve":'
+                        + String(kf.blend_curve)
+                        + ',"priority":'
+                        + String(kf.priority)
+                        + ',"target_vcam_id":'
+                        + String(kf.target_vcam_id)
+                    )
                 ks += (
                     '{"t":'
                     + _tl_fmt_2dp(kf.time_sec)
@@ -1807,6 +2108,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                     + String(kf.interp)
                     + ',"label":'
                     + json_quote(kf.label)
+                    + cam_cut_extra
                     + "}"
                 )
             ks += "]"
@@ -1987,6 +2289,17 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                         var rx = Float32(doc.number(doc.at(r_arr, 0), 0.0)) if r_arr >= 0 else Float32(0.0)
                         var ry = Float32(doc.number(doc.at(r_arr, 1), 0.0)) if r_arr >= 0 else Float32(0.0)
                         var rz = Float32(doc.number(doc.at(r_arr, 2), 0.0)) if r_arr >= 0 else Float32(0.0)
+                        var b_sec = Float32(doc.number(doc.object_get(kn, "blend_sec"), 0.0))
+                        var bc_node = doc.object_get(kn, "blend_curve")
+                        var b_curve = 1
+                        if bc_node >= 0:
+                            b_curve = _parse_tl_blend_curve(
+                                doc.nodes[bc_node].kind,
+                                doc.integer(bc_node, 1),
+                                doc.text(bc_node, ""),
+                            )
+                        var prio = doc.integer(doc.object_get(kn, "priority"), 1000)
+                        var tvcam = doc.integer(doc.object_get(kn, "target_vcam_id"), -1)
                         tr.add_keyframe_sorted(
                             TimelineKeyframe(
                                 Float32(doc.number(doc.object_get(kn, "t"), 0.0)),
@@ -1995,6 +2308,7 @@ struct TimelinePanelState(Copyable, Movable, Resource):
                                 doc.integer(doc.object_get(kn, "interp"), INTERP_BEZIER),
                                 doc.text(doc.object_get(kn, "label"), ""),
                                 rx, ry, rz,
+                                b_sec, b_curve, prio, tvcam,
                             )
                         )
                 var c_arr = doc.object_get(tn, "clips")
@@ -2438,6 +2752,27 @@ def draw_timeline_panel(
             ui.draw_list.add_line(rect.x, my_row + row_h, rect.right(), my_row + row_h, Float32(0.8), theme.border_subtle)
             ui.draw_list.add_circle(rect.x + Float32(10.0), my_row + row_h * Float32(0.5), Float32(3.5), rgba8(34, 211, 238, 230))
             _tl_draw_text(ui.draw_list, font_slot, ui.font, "MotionCues", rect.x + Float32(19.0), my_row + Float32(6.0), Float32(10.0), theme.text_secondary)
+            if state.motion_contact_gizmo.active:
+                ref gz = state.motion_contact_gizmo
+                var gz_txt = String("Ledge")
+                var gz_col = rgba8(34, 211, 238, 220)
+                if gz.pin_active:
+                    gz_txt = (
+                        "Pin " + String(Int(gz.drift_mm)) + "mm"
+                        + (" Slip F" + String(gz.first_slip_frame) if gz.first_slip_frame >= 0 else " OK")
+                    )
+                    gz_col = rgba8(245, 158, 11, 240) if gz.first_slip_frame >= 0 else rgba8(52, 211, 153, 240)
+                if ruler_r.w > Float32(140.0):
+                    _tl_draw_text(
+                        ui.draw_list,
+                        font_slot,
+                        ui.font,
+                        gz_txt,
+                        ruler_r.right() - Float32(118.0),
+                        my_row + Float32(6.0),
+                        Float32(8.5),
+                        gz_col,
+                    )
             var ov_x0 = ruler_r.x + ((Float32(0.0) - t_start) / visible_dur) * ruler_r.w
             var ov_x1 = ruler_r.x + ((state.motion_overlap * state.duration_sec - t_start) / visible_dur) * ruler_r.w
             var ov_w = max(Float32(12.0), ov_x1 - ov_x0)

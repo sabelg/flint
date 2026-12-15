@@ -11,7 +11,7 @@ Extracted out of `studio_app.mojo` (`#100`, `#101`, `#054`, `#053`, `#090`) to i
 """
 from std.atomic import Atomic, Ordering
 from std.collections import List, Optional
-from std.math import max, min
+from std.math import isfinite, max, min
 from std.memory import Pointer
 from flint.core.jobs import JOB_PRIO_LOW, NO_JOB, JobPool
 from flint.anim.flanim_ecs import load_flanim_bytes
@@ -88,7 +88,7 @@ from flint.studio.timeline_panel import TimelinePanelState
 
 @fieldwise_init
 struct _PendingKimodoJob(Copyable, Movable):
-    """Tracks an in-flight non-blocking `KimodoWorker.submit_prompt_async` job (`#054`)."""
+    """Tracks an in-flight non-blocking `KimodoWorker.submit_async` job (`#054`)."""
     var job_id: Int
     var slot: Int
     var prompt: String
@@ -103,6 +103,10 @@ struct _PendingKimodoJob(Copyable, Movable):
     var out_channels: Int
     var status: String
     var encoded_off_thread: Bool
+    var steps: Int
+    var text_guidance: Float32
+    var spatial_guidance: Float32
+    var spatial_constraint_count: Int
 
 
 comptime MOCAP_JOB_IDLE: Int64 = 0
@@ -981,12 +985,20 @@ def ai_submit_kimodo_generation_async(
     fps: Float32,
     eff_eid: Int,
     e_bits: UInt64,
+    steps: Int = 20,
+    text_guidance: Float32 = Float32(2.0),
+    spatial_guidance: Float32 = Float32(2.0),
+    conditioner: KimodoConditioner = KimodoConditioner(),
 ) -> Tuple[Bool, Int, Int, Bool, String]:
-    """Non-blocking Kimodo submission via `KimodoWorker.load_text_encoder` + `KimodoWorker.submit_prompt_async`
-    (`#054`): zero UI-thread Llama-3 text encoding!"""
+    """Non-blocking Kimodo submission via `KimodoWorker.load_text_encoder` + `KimodoWorker.submit_async`
+    with full `steps` (`2..100`, default `20`), `text_guidance`, `spatial_guidance`, `seed`, and
+    `KimodoConditioner` root waypoints / joint keyframes (`#054`): zero UI-thread Llama-3 encoding!"""
     var eff_prompt = prompt if prompt.byte_length() > 0 else String("a person walks forward confidently")
-    var n_frames = max(8, min(300, frames))
+    var n_frames = max(8, min(600, frames))
     var eff_fps = max(Float32(10.0), min(Float32(120.0), fps))
+    var eff_steps = max(2, min(100, steps))
+    var eff_text_g = max(Float32(0.0), min(Float32(15.0), text_guidance)) if isfinite(text_guidance) else Float32(2.0)
+    var eff_spatial_g = max(Float32(0.0), min(Float32(15.0), spatial_guidance)) if isfinite(spatial_guidance) else Float32(2.0)
     var eff_dir = model_dir if model_dir.byte_length() > 0 else env_value("FLINT_KIMODO_DIR")
 
     if not kimodo_worker or loaded_dir != eff_dir:
@@ -1015,39 +1027,27 @@ def ai_submit_kimodo_generation_async(
             loaded_text_path = text_path
             loaded_tok_path = tok_path
 
-    # Dispatch strictly off-thread via `KimodoWorker.submit_prompt_async` so neither BPE nor
-    # 32-layer Llama-3 encoding ever blocks Studio's UI thread (`#054`). Passing unloaded local
-    # handles lets `KimodoWorker.submit_async` automatically bind its heap-pinned `encoder_box`
-    # and `tokenizer_box` populated by `load_text_encoder(...)` above.
+    # Dispatch strictly off-thread via `KimodoWorker.submit_async` carrying the full `KimodoConditioner`
+    # (heading, root waypoints, joint keyframes, prefix frames) + `pending_prompt` so `KimodoWorker`
+    # automatically binds its heap-pinned `encoder_box`/`tokenizer_box` off-thread (`#054`).
     _ = kimodo_tok
     _ = kimodo_enc
     var used_onnx = kimodo_worker.value().has_model
     var used_text_enc = kimodo_worker.value().has_text_encoder()
-    var slot: Int
-    try:
-        var dummy_tok = KimodoTokenizer()
-        var dummy_enc = KimodoTextEncoder()
-        slot = kimodo_worker.value().submit_prompt_async(
-            app.pool,
-            e_bits,
-            eff_prompt,
-            dummy_tok,
-            dummy_enc,
-            frames=n_frames,
-            steps=8,
-            seed=seed,
-        )
-    except:
-        var cond = KimodoConditioner()
-        slot = kimodo_worker.value().submit_async(
-            app.pool,
-            e_bits,
-            cond,
-            frames=n_frames,
-            steps=8,
-            seed=seed,
-            pending_prompt=eff_prompt,
-        )
+    var cond = conditioner.copy()
+    cond.set_pending_prompt(eff_prompt)
+    var n_spatial = len(cond.spatial_constraints)
+    var slot = kimodo_worker.value().submit_async(
+        app.pool,
+        e_bits,
+        cond,
+        frames=n_frames,
+        steps=eff_steps,
+        seed=seed,
+        text_guidance=eff_text_g,
+        spatial_guidance=eff_spatial_g,
+        pending_prompt=eff_prompt,
+    )
     if slot < 0:
         last_status = "Kimodo worker busy (no free async slot)"
         return (False, -1, -1, used_onnx, "busy")
@@ -1058,6 +1058,7 @@ def ai_submit_kimodo_generation_async(
         _PendingKimodoJob(
             jid, slot, eff_prompt, eff_eid, eff_fps, seed, used_onnx, used_text_enc,
             False, False, 0, 0, "queued", True,
+            eff_steps, eff_text_g, eff_spatial_g, n_spatial,
         )
     )
     last_status = "Kimodo queued job #" + String(jid) + " ('" + eff_prompt + "')"

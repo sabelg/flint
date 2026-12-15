@@ -32,12 +32,6 @@ from flint.anim.neural_motion import (
     NEURAL_SAMPLE_RATE,
     NeuralInbetweenComponent,
 )
-from flint.assets.asset_ref import AssetRef
-from flint.assets.cooker_v2 import (
-    DEFAULT_COOK_CACHE_DIR,
-    cook_workspace,
-)
-from flint.assets.flpk_v3 import ASSET_KIND_RAW
 from flint.assets.geometry_kit import (
     KitOptions,
     process_model,
@@ -96,8 +90,6 @@ from flint.core.math import (
     Vec3,
 )
 from flint.devtools.job_runner import (
-    JOB_KIND_COOK,
-    JOB_KIND_TASK,
     JOB_SUCCEEDED,
     JobRunner,
 )
@@ -122,7 +114,6 @@ from flint.devtools.mcp_transport import (
     MCP_GATE_AUTO,
     MCP_GATE_MUTATING,
     MCP_MAX_FINISHED_BUILDS,
-    MCP_MAX_IMPORT_BYTES,
     MCP_MAX_PENDING_BUILDS,
     MCP_ONCE_GRANT_TTL_SEC,
     MCP_PENDING_COOK,
@@ -133,43 +124,31 @@ from flint.devtools.mcp_transport import (
     McpToolEvent,
     McpTransportHandler,
     _EINTR,
-    _S_IFDIR,
-    _S_IFMT,
-    _abs_path_has_hidden_segment,
     _canonical_args_json,
     _capture_writes_outside_scratch,
     _compact_rx,
     _const_time_str_eq,
-    _cook_report_json,
     _extract_affected_entities,
     _extract_cook_report_fields,
     _first_str_arg,
     _fmt_json_f64,
     _fmt_vec3_json,
     _has_forbidden_path_bytes,
-    _is_forbidden_abs_src,
-    _is_supported_asset_ext,
     _json_raw_id,
     _jsonrpc_err,
     _jsonrpc_ok,
-    _lstat_mode_uid,
     _mcp_prompts_list_json,
     _mcp_resources_list_json,
     _mcp_tool_result,
     _mcp_tool_result_with_images,
     _mcp_tools_list_json,
-    _normalize_abs_lexical,
     _parse_finite_f32_arg,
-    _parse_quat_arg,
     _parse_strict_json_int,
     _parse_vec3_arg,
     _realpath_existing,
-    _resolve_packaged_flpk_name,
     _resolve_workspace_root,
     _sanitize_workspace_path,
     _sanitize_workspace_rel_and_abs,
-    _split_and_reject_dotdot,
-    _strip_trailing_slashes,
     base64_encode_list,
     encode_mcp_frame,
     mcp_consume_once_grant,
@@ -190,16 +169,6 @@ from flint.devtools.problems import (
     Diagnostic,
     ProblemStore,
     severity_label,
-)
-from flint.devtools.safe_fs import (
-    SAFE_FS_MISSING,
-    SAFE_FS_NOT_REGULAR,
-    SAFE_FS_OK,
-    SAFE_FS_TOO_LARGE,
-    ConfinedPath,
-    read_agent_file,
-    resolve_confined_path,
-    write_confined_durable_bytes,
 )
 from flint.devtools.tweaks import TweakPanel
 from flint.ecs.world import Entity
@@ -271,27 +240,14 @@ from flint.render.plugin import (
 )
 from flint.render.render_world import ScalableRenderer
 from flint.render.simd_canvas import pack_argb
-from flint.scene.scene import (
-    Prefab,
-    PrefabInstanceComponent,
-    load_flprefab_bytes,
-)
-from flint.scene.transform_hierarchy import (
-    GlobalTransform,
-    LocalTransform,
-    PrevGlobalTransform,
-)
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.studio_app import (
     PIE_STOPPED,
     TX_BATCH_EDIT,
-    TX_SPAWN_ENTITY,
     EditorTransaction,
     FlintStudioState,
     StudioArtEnvState,
-    StudioEntityMetaComponent,
-    StudioStyleComponent,
     _copy_proc_mat_dict,
     _resolve_flint_launcher_path,
 )
@@ -310,7 +266,11 @@ from flint.studio.mcp_art import (
     mcp_tool_studio_fit_material_from_image,
     mcp_tool_studio_preview_neural_transition,
 )
-from flint.studio.mcp_assets import dispatch_mcp_assets_tool
+from flint.studio.mcp_assets import (
+    dispatch_mcp_assets_io_tool,
+    dispatch_mcp_assets_tool,
+    mcp_package_result_json,
+)
 from flint.studio.mcp_ecs import (
     _resolve_entity_ref,
     dispatch_mcp_ecs_tool,
@@ -731,21 +691,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         )
 
     def _package_result_json(self, studio: FlintStudioState, abs_out: String, rel_out: String, extra: String) -> String:
-        var manifest_path = abs_out + "/MANIFEST.txt"
-        var run_sh_path = abs_out + "/run.sh"
-        var pack_name = _resolve_packaged_flpk_name(manifest_path)
-        var flpk_path = (abs_out + "/" + pack_name) if pack_name.byte_length() > 0 else String("")
-        var has_flpk = flpk_path.byte_length() > 0 and file_size(flpk_path) > 0
-        return (
-            '{"ok":true,"output_dir":' + json_quote(rel_out)
-            + ',"abs_output_dir":' + json_quote(abs_out)
-            + ',"run_sh":' + json_quote(run_sh_path)
-            + ',"has_assets_flpk":' + ("true" if has_flpk else "false")
-            + ',"assets_flpk":' + json_quote(flpk_path if has_flpk else String(""))
-            + ',"manifest":' + json_quote(manifest_path if file_size(manifest_path) > 0 else String(""))
-            + extra
-            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}"
-        )
+        return mcp_package_result_json(studio, abs_out, rel_out, extra)
 
     def tick_builds(mut self):
         """Called once per editor frame: drains build pipes (a chatty compiler can never stall on a
@@ -1636,137 +1582,34 @@ struct McpServerV2(Movable, McpTransportHandler):
                 return (False,'{"runs":['+String(",").join(rows)+']}')
             except e:
                 return (True,'{"error":'+json_quote(String(e))+'}')
-        if (
-            tool_name == "ecs.query_entities"
-            or tool_name == "ecs.inspect_components"
-            or tool_name == "ecs.spawn_entity"
-            or tool_name == "ecs.patch_components"
-            or tool_name == "ecs.despawn_entity"
-            or tool_name == "scene.save"
-            or tool_name == "scene.load"
-            or tool_name == "scene.set_entity_enabled"
-            or tool_name == "entity.set_transform"
-            or tool_name == "scene.batch_apply"
-            or tool_name == "scene.inspect_semantic"
-            or tool_name == "scene.solve_layout"
-        ):
-            return self._dispatch_ecs_scene_tool(
-                tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
-            )
-        if (
-            tool_name == "render.capture_viewport"
-            or tool_name == "render.capture_multiview"
-            or tool_name == "render.capture_turntable_gif"
-            or tool_name == "render.inspect_gpu_frame"
-            or tool_name == "render.configure_npr_cel"
-            or tool_name == "render.trigger_post_fx"
-            or tool_name == "render.set_atmosphere"
-            or tool_name == "render.set_stylized_post"
-            or tool_name == "render.unrender_fit"
-            or tool_name == "render.certify_asset"
-            or tool_name == "shader.compile_and_hotswap"
-            or tool_name == "scene.set_mood"
-            or tool_name == "material.assign"
-            or tool_name == "material.create_procedural"
-            or tool_name == "light.spawn"
-            or tool_name == "camera.set_view"
-            or tool_name == "procedural.generate_asset"
-            or tool_name == "procedural.create_mesh"
-            or tool_name == "procedural.eval_sdf"
-            or tool_name == "procedural.biome_scatter"
-            or tool_name == "studio.fit_material_from_image"
-            or tool_name == "studio.publish_web"
-            or tool_name == "studio.preview_neural_transition"
-        ):
-            return self._dispatch_art_procedural_tool(
-                tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
-            )
-        if (
-            tool_name == "assets.list_and_cook"
-            or tool_name == "asset.revise_motion"
-            or tool_name == "character.refine_and_qa"
-            or tool_name == "vfx.compile_and_eval"
-            or tool_name == "procedural.study_bake_and_qa"
-            or tool_name == "studio.build_explainer_and_qa"
-            or tool_name == "cad.build_and_export_step"
-            or tool_name == "cad.import_step"
-            or tool_name == "cad.assembly_step"
-            or tool_name == "cad.cad_to_dxf_ortho"
-            or tool_name == "anim.rig_pipe_eval"
-            or tool_name == "ai.verify_and_arena_env"
-            or tool_name == "mesh.analyze_and_repair"
-            or tool_name == "studio.expert_prompt"
-            or tool_name == "pbr.synth_weather_blend"
-            or tool_name == "pbr.atlas_search"
-            or tool_name == "mesh.benchmark_compare"
-            or tool_name == "cad.dxf_diff_and_html"
-            or tool_name == "cad.dxf_to_brep"
-            or tool_name == "studio.render_programmatic_video"
-            or tool_name == "studio.render_product_reel"
-            or tool_name == "scene.import_sfm_poses"
-            or tool_name == "assets.build_virtual_mesh"
-            or tool_name == "asset.import"
-            or tool_name == "asset.list"
-            or tool_name == "prefab.spawn"
-            or tool_name == "project.package"
-        ):
-            return self._dispatch_assets_cook_tool(
-                tool_name, doc, args_node, studio, assets, pool, record_undo
-            )
-        if (
-            tool_name == "physics.step_deterministic"
-            or tool_name == "physics.raycast_query"
-            or tool_name == "physics.trigger_events"
-            or tool_name == "nav.bake"
-            or tool_name == "nav.query_path"
-            or tool_name == "anim.set_state"
-            or tool_name == "audio.play"
-            or tool_name == "tweaks.list"
-            or tool_name == "tweaks.set"
-            or tool_name == "studio.pie_control"
-            or tool_name == "pie.inject_input"
-            or tool_name == "pie.run_playtest"
-            or tool_name == "studio.undo_redo"
-            or tool_name == "code.build_hot_reload"
-            or tool_name == "code.build_status"
-            or tool_name == "code.diagnostics"
-        ):
-            return self._dispatch_code_pie_runtime_tool(
-                tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
-            )
-        if (
-            tool_name == "memory.read"
-            or tool_name == "memory.write"
-            or tool_name == "scene.diff_since"
-            or tool_name == "director.plan"
-            or tool_name == "director.step"
-            or tool_name == "director.render_sequence"
-            or tool_name == "director.scrub_and_capture"
-            or tool_name == "studio.gate_define"
-            or tool_name == "studio.ratchet_verify"
-            or tool_name == "profiler.capture_frame_breakdown"
-            or tool_name == "brush.configure_and_stroke"
-            or tool_name == "brush.get_ai_region"
-            or tool_name == "brush.csg_import_map"
-            or tool_name == "brush.csg_audit"
-            or tool_name == "brush.csg_export_recipe"
-            or tool_name == "studio.generate_kimodo_motion"
-            or tool_name == "ide.open"
-            or tool_name == "world.build_recipe"
-            or tool_name == "world.erode_terrain"
-            or tool_name == "world.generate_wfc"
-            or tool_name == "gameplay.configure_entity"
-            or tool_name == "physics.make_destructible"
-            or tool_name == "audio.configure_spatial"
-            or tool_name == "audio.eval_cycles_pattern"
-            or tool_name == "audio.inspect_spectrum_lufs"
-            or tool_name == "studio.inspect_graph"
-            or tool_name == "flook.set_wipe"
-            or tool_name == "gym.control"
-        ):
-            return self._dispatch_studio2_tool(
-                tool_name, doc, args_node, studio, has_renderer, ren_ptr
-            )
+        # Ordered domain fallthrough (`#089`): never rely on brittle duplicated string allow-lists,
+        # so domain tools like `cad.plan_and_validate`, `render.bake_octa_impostor`, and
+        # `scene.build_city_world` ALWAYS route cleanly to their owning module.
+        var ecs_r = self._dispatch_ecs_scene_tool(
+            tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
+        )
+        if ecs_r[0]:
+            return (ecs_r[1], ecs_r[2])
+        var art_r = self._dispatch_art_procedural_tool(
+            tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
+        )
+        if art_r[0]:
+            return (art_r[1], art_r[2])
+        var asset_r = self._dispatch_assets_cook_tool(
+            tool_name, doc, args_node, studio, assets, pool, record_undo
+        )
+        if asset_r[0]:
+            return (asset_r[1], asset_r[2])
+        var rt_r = self._dispatch_code_pie_runtime_tool(
+            tool_name, doc, args_node, studio, assets, pool, has_renderer, ren_ptr, record_undo
+        )
+        if rt_r[0]:
+            return (rt_r[1], rt_r[2])
+        var s2_r = self._dispatch_studio2_tool(
+            tool_name, doc, args_node, studio, has_renderer, ren_ptr
+        )
+        if s2_r[0]:
+            return (s2_r[1], s2_r[2])
         return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
 
     def _dispatch_ecs_scene_tool(
@@ -1780,30 +1623,30 @@ struct McpServerV2(Movable, McpTransportHandler):
         has_renderer: Bool,
         ren_ptr: Int,
         record_undo: Bool = True,
-    ) -> Tuple[Bool, String]:
+    ) -> Tuple[Bool, Bool, String]:
         var ecs_r = dispatch_mcp_ecs_tool(
             tool_name, doc, args_node, self.workspace_root, self.active_client_key, self.client_name, studio, record_undo
         )
         if ecs_r[0]:
-            return (ecs_r[1], ecs_r[2])
+            return ecs_r^
 
         # 37. scene.batch_apply (single EditorTransaction, atomic rollback on failure, single approval gate)
         if tool_name == "scene.batch_apply":
             if studio.pie.mode != PIE_STOPPED:
-                return (True, '{"ok":false,"error":"scene.batch_apply requires PIE to be stopped (PIE is active)"}')
+                return (True, True, '{"ok":false,"error":"scene.batch_apply requires PIE to be stopped (PIE is active)"}')
             var ops_node = Self._first_arg_node(doc, args_node, "ops", "operations", "actions", "commands", "steps")
             if ops_node < 0 or doc.nodes[ops_node].kind != 4:
-                return (True, '{"ok":false,"error":"ops (or operations) array is required"}')
+                return (True, True, '{"ok":false,"error":"ops (or operations) array is required"}')
             var n_ops = doc.array_size(ops_node)
             if n_ops <= 0 or n_ops > 512:
-                return (True, '{"ok":false,"error":"ops array must contain 1..512 operations"}')
+                return (True, True, '{"ok":false,"error":"ops array must contain 1..512 operations"}')
             var batch_label = Self._first_str_arg5(doc, args_node, "label")
             if batch_label.byte_length() == 0:
                 batch_label = "Batch Apply (" + String(n_ops) + " ops)"
 
             var before_blob = studio._capture_world_blob()
             if len(before_blob) == 0:
-                return (True, '{"ok":false,"error":"failed to snapshot world state for batch transaction"}')
+                return (True, True, '{"ok":false,"error":"failed to snapshot world state for batch transaction"}')
             var prev_ids = studio.selected_entity_ids.copy()
             var prev_primary = studio.selected_entity_id
             var prev_anchor = studio.selection_anchor_id
@@ -1897,6 +1740,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 studio._suppress_undo_record = False
                 return (
                     True,
+                    True,
                     '{"ok":false,"error":' + json_quote(failed_err)
                     + ',"failed_index":' + String(failed_idx)
                     + ',"failed_tool":' + json_quote(failed_tool)
@@ -1930,6 +1774,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 eids_json += String(created_eids[ei])
             eids_json += "]"
             return (
+                True,
                 False,
                 '{"ok":true,"applied":' + String(n_ops)
                 + ',"entity_ids":' + eids_json
@@ -1937,8 +1782,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
             )
 
-
-        return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
+        return (False, False, "")
 
     def _dispatch_art_procedural_tool(
         mut self,
@@ -1951,7 +1795,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         has_renderer: Bool,
         ren_ptr: Int,
         record_undo: Bool = True,
-    ) -> Tuple[Bool, String]:
+    ) -> Tuple[Bool, Bool, String]:
         var art_png = List[UInt8]()
         var art_r = dispatch_mcp_art_tool(
             tool_name,
@@ -1972,7 +1816,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         if len(art_png) > 0:
             _ = self._attach_inline_png(art_png)
         if art_r[0]:
-            return (art_r[1], art_r[2])
+            return art_r^
         if tool_name == "studio.publish_web":
             var pub_target = String(doc.text(doc.object_get(args_node, "target") if args_node >= 0 else -1, "web").strip()).lower()
             var pub_exec = doc.boolean(doc.object_get(args_node, "execute") if args_node >= 0 else -1, False)
@@ -1987,30 +1831,26 @@ struct McpServerV2(Movable, McpTransportHandler):
             if pub_target == "web" and (pub_exec or pub_req_wg) and not wg_valid:
                 return (
                     True,
-                    '{"ok":false,"webgpu_preview_validated":false,"webgpu_preview_source":'
+                    True,
+                    '{"ok":false,"webgpu_preview_validated":false,"web_preview_source":'
                     + json_quote(wg_source if wg_source.byte_length() > 0 else String("missing"))
                     + ',"error":"WebGPU preview validation failed: real tagged .flint/web_preview.png with .flint/web_preview.meta (source=webgpu) is required before publishing web builds"}',
                 )
             var pr = mcp_tool_studio_publish_web(doc, args_node, self.workspace_root, self.build_jobs, studio)
-            if not pr[0] and pr[1].endswith("}"):
-                var trimmed = String(pr[1][byte = 0 : pr[1].byte_length() - 1])
-                return (
-                    False,
-                    trimmed
-                    + ',"webgpu_preview_validated":' + ("true" if wg_valid else "false")
-                    + ',"webgpu_preview_source":' + json_quote(wg_source if wg_source.byte_length() > 0 else String("missing"))
-                    + "}",
-                )
-            return pr
+            return (True, pr[0], pr[1])
         if tool_name == "procedural.eval_sdf":
-            return self._tool_procedural_eval_sdf(doc, args_node, studio, record_undo)
+            var r = self._tool_procedural_eval_sdf(doc, args_node, studio, record_undo)
+            return (True, r[0], r[1])
         if tool_name == "procedural.biome_scatter":
-            return self._tool_procedural_biome_scatter(doc, args_node, studio, record_undo)
+            var r = self._tool_procedural_biome_scatter(doc, args_node, studio, record_undo)
+            return (True, r[0], r[1])
         if tool_name == "studio.fit_material_from_image":
-            return self._tool_studio_fit_material_from_image(doc, args_node, studio, record_undo)
+            var r = self._tool_studio_fit_material_from_image(doc, args_node, studio, record_undo)
+            return (True, r[0], r[1])
         if tool_name == "studio.preview_neural_transition":
-            return self._tool_studio_preview_neural_transition(doc, args_node, studio)
-        return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
+            var r = self._tool_studio_preview_neural_transition(doc, args_node, studio)
+            return (True, r[0], r[1])
+        return (False, False, "")
 
     def _dispatch_assets_cook_tool(
         mut self,
@@ -2021,513 +1861,38 @@ struct McpServerV2(Movable, McpTransportHandler):
         mut assets: AssetServer,
         mut pool: JobPool,
         record_undo: Bool = True,
-    ) -> Tuple[Bool, String]:
+    ) -> Tuple[Bool, Bool, String]:
+        _ = record_undo
         var asset_r = dispatch_mcp_assets_tool(tool_name, doc, args_node, self.workspace_root, studio)
         if asset_r[0]:
-            return (asset_r[1], asset_r[2])
-        # 7. assets.list_and_cook (strictly sandboxed inside `workspace_root`)
-        if tool_name == "assets.list_and_cook":
-            var raw_src_dir = doc.text(doc.object_get(args_node, "source_dir"), "")
-            var raw_out_flpk = doc.text(doc.object_get(args_node, "output_flpk"), "")
-            var raw_c_dir = doc.text(doc.object_get(args_node, "cache_dir"), DEFAULT_COOK_CACHE_DIR)
-            var force_c = doc.boolean(doc.object_get(args_node, "force_recook"), False)
-
-            var cook_json = String("null")
-            if raw_out_flpk.byte_length() > 0 or raw_src_dir.byte_length() > 0:
-                if raw_src_dir.byte_length() == 0 or raw_out_flpk.byte_length() == 0:
-                    return (True, '{"ok":false,"error":"both source_dir and output_flpk are required when cooking"}')
-                var src_dir: String
-                var out_flpk: String
-                var c_dir: String
-                try:
-                    src_dir = _sanitize_workspace_path(self.workspace_root, raw_src_dir, allow_root_dir=True)
-                    out_flpk = sanitize_output_path(self.workspace_root, raw_out_flpk)
-                    c_dir = _sanitize_workspace_path(self.workspace_root, raw_c_dir, allow_root_dir=False)
-                except e:
-                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected cook path: " + String(e)) + "}")
-
-                if self.active_client_key != 0:
-                    # Socket clients cook in a child process so the editor's frame loop never stalls for a
-                    # whole cook; `code.build_status` mounts the archive when it is done. Studio's own
-                    # executable (`cook_helper_exe`, always present and built from the same cooker) is
-                    # preferred; `<engine>/build/flint-pack --cook` is the fallback (it has no force flag).
-                    var cargv = List[String]()
-                    if self.cook_helper_exe.byte_length() > 0 and file_size(self.cook_helper_exe) > 0:
-                        cargv.append(self.cook_helper_exe)
-                        cargv.append(String(MCP_COOK_WORKER_FLAG))
-                        cargv.append(src_dir)
-                        cargv.append(out_flpk)
-                        cargv.append(c_dir)
-                        cargv.append("1" if force_c else "0")
-                    elif not force_c:
-                        var launcher_c = _resolve_flint_launcher_path()
-                        var pack_bin = String("")
-                        if launcher_c.byte_length() > 0:
-                            pack_bin = parent_directory(parent_directory(launcher_c)) + "/build/flint-pack"
-                        if pack_bin.byte_length() > 0 and file_size(pack_bin) > 0:
-                            cargv.append(pack_bin)
-                            cargv.append("--cook")
-                            cargv.append(src_dir)
-                            cargv.append(out_flpk)
-                            cargv.append("--cache-dir")
-                            cargv.append(c_dir)
-                    if len(cargv) > 0:
-                        var ws_cwd = self.workspace_root
-                        return self._start_async_job(
-                            MCP_PENDING_COOK, JOB_KIND_COOK, "assets.cook", cargv, ws_cwd,
-                            raw_out_flpk, out_flpk, String(""),
-                        )
-                # In-process / stdio callers (no frame loop to protect) cook inline and get the report now.
-                var rep = cook_workspace(src_dir, out_flpk, pool, cache_dir=c_dir, force_recook=force_c)
-                if rep.ok:
-                    _ = assets.mount_flpk(out_flpk)
-                cook_json = _cook_report_json(rep)
-
-            return (
-                False,
-                '{"ok":true,"mounted_archives":' + String(len(assets.mounts))
-                + ',"live_meshes":' + String(assets.meshes.live_count)
-                + ',"live_textures":' + String(assets.textures.live_count)
-                + ',"resident_bytes":' + String(assets.total_resident_bytes())
-                + ',"hot_reloads":' + String(assets.hot_reloads_applied)
-                + ',"cook_report":' + cook_json + "}",
-            )
-
-
-        # 19. asset.import
-        if tool_name == "asset.import":
-            var raw_src = _first_str_arg(doc, args_node, "source_path", "src_path", "path")
-            var raw_dst = _first_str_arg(doc, args_node, "dest_path", "rel_path", "target_path")
-            if raw_src.byte_length() == 0:
-                return (True, '{"ok":false,"error":"source_path or path is required"}')
-            if _has_forbidden_path_bytes(raw_src):
-                return (True, '{"ok":false,"error":"forbidden byte in source path"}')
-            try:
-                _ = _split_and_reject_dotdot(raw_src)
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected source_path: " + String(e)) + "}")
-
-            if raw_dst.byte_length() == 0:
-                if raw_src.startswith("/"):
-                    return (True, '{"ok":false,"error":"dest_path is required when importing from absolute source_path"}')
-                raw_dst = raw_src
-
-            var abs_dst: String
-            var rel_dst: String
-            try:
-                var san_dst = _sanitize_workspace_rel_and_abs(self.workspace_root, raw_dst, allow_root_dir=False)
-                abs_dst = san_dst[0]
-                rel_dst = san_dst[1]
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected dest_path: " + String(e)) + "}")
-
-            var lower_dst = FlintStudioState._ascii_lower(rel_dst)
-            if not _is_supported_asset_ext(lower_dst):
-                return (True, '{"ok":false,"error":' + json_quote("invalid destination asset extension: " + rel_dst) + "}")
-
-            # The source must live in the workspace or in a directory the user allowed for imports
-            # (`allow_import_dir` / `FLINT_MCP_IMPORT_DIRS`); it is opened one component at a time
-            # with O_NOFOLLOW, so no symlink (anywhere on the path) can redirect the read.
-            var abs_src: String
-            var src_root = self.workspace_root
-            if raw_src.startswith("/"):
-                if _is_forbidden_abs_src(raw_src):
-                    return (True, '{"ok":false,"error":"forbidden system source path rejected"}')
-                abs_src = _normalize_abs_lexical(raw_src)
-                if _is_forbidden_abs_src(abs_src) or _abs_path_has_hidden_segment(abs_src):
-                    return (True, '{"ok":false,"error":"forbidden system source path rejected"}')
-                var lower_src = FlintStudioState._ascii_lower(abs_src)
-                if not _is_supported_asset_ext(lower_src):
-                    return (True, '{"ok":false,"error":"invalid source asset extension"}')
-                var ws_abs = self.workspace_root
-                try:
-                    ws_abs = _resolve_workspace_root(self.workspace_root)[0]
-                except:
-                    pass
-                var found_root = abs_src.startswith(_strip_trailing_slashes(ws_abs) + "/")
-                if found_root:
-                    src_root = ws_abs
-                else:
-                    for di in range(len(self.import_allow_dirs)):
-                        ref ad = self.import_allow_dirs[di]
-                        if abs_src.startswith(ad + "/") or ad == "/":
-                            src_root = ad
-                            found_root = True
-                            break
-                if not found_root:
-                    return (
-                        True,
-                        '{"ok":false,"error":"source_path is outside the workspace and the import allow-list (FLINT_MCP_IMPORT_DIRS)"}',
-                    )
-            else:
-                try:
-                    var san_src = _sanitize_workspace_rel_and_abs(self.workspace_root, raw_src, allow_root_dir=False)
-                    abs_src = san_src[0]
-                except e:
-                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected source_path: " + String(e)) + "}")
-
-            var src_read = read_agent_file(src_root, abs_src if raw_src.startswith("/") else raw_src, MCP_MAX_IMPORT_BYTES)
-            if src_read[0] == SAFE_FS_MISSING:
-                return (True, '{"ok":false,"error":"source asset file not found"}')
-            if src_read[0] == SAFE_FS_NOT_REGULAR:
-                return (True, '{"ok":false,"error":"source path must be a regular non-symlink file"}')
-            if src_read[0] == SAFE_FS_TOO_LARGE:
-                return (True, '{"ok":false,"error":"source asset is too large to import"}')
-            if src_read[0] != SAFE_FS_OK:
-                return (True, '{"ok":false,"error":' + json_quote("source_path rejected: " + src_read[2]) + "}")
-            var raw_data = src_read[1].copy()
-            var vres = FlintStudioState._validate_asset_payload(lower_dst, raw_data)
-            if not vres[0]:
-                return (True, '{"ok":false,"error":' + json_quote("asset validation failed: " + vres[1]) + "}")
-
-            if abs_src != abs_dst:
-                # Durable, confined replace: parents are created below the workspace without following
-                # symlinks, then `.tmp` + fsync + rename + dir fsync, so a crash never leaves a torn asset.
-                var dst_cp: ConfinedPath
-                try:
-                    dst_cp = resolve_confined_path(self.workspace_root, rel_dst)
-                except e:
-                    return (True, '{"ok":false,"error":' + json_quote("sandbox rejected dest_path: " + String(e)) + "}")
-                var wr = write_confined_durable_bytes(dst_cp, raw_data)
-                if not wr[0]:
-                    return (True, '{"ok":false,"error":' + json_quote("failed to write imported asset: " + wr[1]) + "}")
-
-            if assets.loose_root.byte_length() == 0:
-                assets.loose_root = self.workspace_root
-            assets.index_loose_directory()
-            _ = assets._hot_reload_path(rel_dst)
-            var app_srv = studio.app.resources.get_ptr_mut[AssetServer]()
-            if app_srv:
-                if app_srv.value()[].loose_root.byte_length() == 0:
-                    app_srv.value()[].loose_root = self.workspace_root
-                app_srv.value()[].index_loose_directory()
-                _ = app_srv.value()[]._hot_reload_path(rel_dst)
-            studio.asset_browser_scanned = False
-
-            var kind = FlintStudioState._asset_kind_for_ext(lower_dst)
-            var aref = AssetRef.from_path(rel_dst, kind)
-            return (
-                False,
-                '{"ok":true,"rel_path":' + json_quote(rel_dst)
-                + ',"path":' + json_quote(rel_dst)
-                + ',"bytes":' + String(len(raw_data))
-                + ',"asset_ref":' + aref.write_json() + "}",
-            )
-
-
-        # 20. asset.list
-        if tool_name == "asset.list":
-            var raw_dir = doc.text(doc.object_get(args_node, "dir"), "assets")
-            if raw_dir.byte_length() == 0:
-                raw_dir = "assets"
-            var abs_dir: String
-            var rel_dir: String
-            try:
-                var san_dir = _sanitize_workspace_rel_and_abs(self.workspace_root, raw_dir, allow_root_dir=True)
-                abs_dir = san_dir[0]
-                rel_dir = san_dir[1]
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected dir: " + String(e)) + "}")
-
-            if not is_directory(abs_dir, follow_symlinks=False):
-                return (False, '{"ok":true,"count":0,"assets":[]}')
-
-            var found_rels = List[String]()
-            var dir_stack = List[String]()
-            var rel_stack = List[String]()
-            var depth_stack = List[Int]()
-            dir_stack.append(abs_dir)
-            rel_stack.append(rel_dir)
-            depth_stack.append(0)
-            while len(dir_stack) > 0:
-                var cur_d = dir_stack.pop()
-                var cur_r = rel_stack.pop()
-                var cur_depth = depth_stack.pop()
-                var names = list_directory(cur_d)
-                for nm in names:
-                    if (
-                        nm == "."
-                        or nm == ".."
-                        or nm == ".git"
-                        or nm == "build"
-                        or nm == ".pixi"
-                        or nm == "__pycache__"
-                        or nm == ".agents"
-                        or nm == "scenes"
-                        or nm == "flint.toml"
-                        or nm.endswith(".flmeta")
-                    ):
-                        continue
-                    var full = cur_d + "/" + nm
-                    if is_symlink(full):
-                        continue
-                    var rpath = (cur_r + "/" + nm) if cur_r.byte_length() > 0 else nm
-                    if is_directory(full, follow_symlinks=False):
-                        if cur_depth < 16:
-                            dir_stack.append(full)
-                            rel_stack.append(rpath)
-                            depth_stack.append(cur_depth + 1)
-                    else:
-                        var low_nm = FlintStudioState._ascii_lower(nm)
-                        if (
-                            _is_supported_asset_ext(low_nm)
-                            and not low_nm.endswith(".flscn")
-                            and not low_nm.endswith(".flscnb")
-                            and not low_nm.endswith(".flscene")
-                        ):
-                            found_rels.append(rpath)
-
-            for i in range(1, len(found_rels)):
-                var k = found_rels[i]
-                var j = i - 1
-                while j >= 0 and found_rels[j] > k:
-                    found_rels[j + 1] = found_rels[j]
-                    j -= 1
-                found_rels[j + 1] = k
-
-            var arr_json = String("[")
-            for i in range(len(found_rels)):
-                if i > 0:
-                    arr_json += ","
-                var rp = found_rels[i]
-                var sz = file_size(self.workspace_root + "/" + rp)
-                arr_json += (
-                    '{"rel_path":' + json_quote(rp)
-                    + ',"path":' + json_quote(rp)
-                    + ',"bytes":' + String(max(0, sz)) + "}"
+            return asset_r^
+        var io_r = dispatch_mcp_assets_io_tool(
+            tool_name,
+            doc,
+            args_node,
+            self.workspace_root,
+            self.active_client_key,
+            self.cook_helper_exe,
+            self.import_allow_dirs,
+            studio,
+            assets,
+            pool,
+        )
+        if io_r[0]:
+            if io_r[3].needed:
+                var ar = self._start_async_job(
+                    io_r[3].pending_kind,
+                    io_r[3].job_kind,
+                    io_r[3].title,
+                    io_r[3].argv,
+                    io_r[3].cwd,
+                    io_r[3].rel_out,
+                    io_r[3].abs_out,
+                    io_r[3].extra_json,
                 )
-            arr_json += "]"
-            return (
-                False,
-                '{"ok":true,"count":' + String(len(found_rels))
-                + ',"assets":' + arr_json + "}",
-            )
-
-
-        # 22. prefab.spawn
-        if tool_name == "prefab.spawn":
-            if studio.pie.mode != PIE_STOPPED:
-                return (True, '{"ok":false,"error":"prefab.spawn requires PIE to be stopped (PIE is active)"}')
-            var raw_pf = _first_str_arg(doc, args_node, "prefab_path", "path", "asset_path")
-            if raw_pf.byte_length() == 0:
-                return (True, '{"ok":false,"error":"prefab_path string is required"}')
-            var p_node = doc.object_get(args_node, "position")
-            var r_node = doc.object_get(args_node, "rotation")
-            var s_node = doc.object_get(args_node, "scale")
-            var p_res = _parse_vec3_arg(doc, p_node, Vec3(0.0, 0.0, 0.0))
-            var r_res = _parse_quat_arg(doc, r_node, Quat(0.0, 0.0, 0.0, 1.0))
-            var s_res = _parse_vec3_arg(doc, s_node, Vec3(1.0, 1.0, 1.0))
-            if not (p_res[0] and r_res[0] and s_res[0]):
-                return (True, '{"ok":false,"error":"invalid transform argument in prefab.spawn"}')
-
-            var abs_pf: String
-            var rel_pf: String
-            try:
-                var san_pf = _sanitize_workspace_rel_and_abs(self.workspace_root, raw_pf, allow_root_dir=False)
-                abs_pf = san_pf[0]
-                rel_pf = san_pf[1]
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected prefab_path: " + String(e)) + "}")
-
-            var ls = _lstat_mode_uid(abs_pf)
-            if not ls[0] or (ls[1] & _S_IFMT) != UInt32(0o100000):
-                return (True, '{"ok":false,"error":"prefab file not found"}')
-            var raw_bytes = read_bytes(abs_pf)
-            if len(raw_bytes) == 0:
-                return (True, '{"ok":false,"error":"empty prefab file"}')
-            var pf: Prefab
-            try:
-                pf = load_flprefab_bytes(raw_bytes)
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("invalid .flprefab payload: " + String(e)) + "}")
-            if len(pf.nodes) == 0:
-                return (True, '{"ok":false,"error":"prefab contains zero nodes"}')
-
-            var before_blob = studio._capture_world_blob()
-            var prev_ids = studio.selected_entity_ids.copy()
-            var prev_primary = studio.selected_entity_id
-            var prev_anchor = studio.selection_anchor_id
-            var spawned: List[Entity]
-            try:
-                spawned = pf.instantiate(studio.app.world, studio.registry)
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("prefab instantiate failed: " + String(e)) + "}")
-            if len(spawned) == 0:
-                return (True, '{"ok":false,"error":"prefab instantiated zero entities"}')
-
-            var pf_ref = AssetRef.from_path(rel_pf, ASSET_KIND_RAW)
-            var aff = List[Int]()
-            var eids_json = String("[")
-            for si in range(len(spawned)):
-                var se = spawned[si]
-                var seid = Int(se.index)
-                aff.append(seid)
-                if si > 0:
-                    eids_json += ","
-                eids_json += String(seid)
-                var nname = pf.nodes[si].name if si < len(pf.nodes) else (pf.name + "_" + String(si))
-                if not studio.app.world.has[StudioEntityMetaComponent](se):
-                    _ = studio.app.world.insert[StudioEntityMetaComponent](se, StudioEntityMetaComponent(name=nname))
-                if not studio.app.world.has[StudioStyleComponent](se):
-                    _ = studio.app.world.insert[StudioStyleComponent](se, StudioStyleComponent())
-                if si < len(pf.nodes) and pf.nodes[si].parent_slot < 0:
-                    var lt_opt = studio.app.world.get_ptr_mut[LocalTransform](se)
-                    if lt_opt:
-                        if p_node >= 0:
-                            lt_opt.value()[unsafe_offset=0].translation = p_res[1]
-                        if r_node >= 0:
-                            lt_opt.value()[unsafe_offset=0].rotation = r_res[1]
-                        if s_node >= 0:
-                            lt_opt.value()[unsafe_offset=0].scale = s_res[1]
-                    else:
-                        _ = studio.app.world.insert[LocalTransform](se, LocalTransform(p_res[1], r_res[1], s_res[1]))
-                var lt_cur = studio.app.world.get[LocalTransform](se) if studio.app.world.has[LocalTransform](se) else LocalTransform()
-                var gt_cur = GlobalTransform.from_local(lt_cur)
-                if not studio.app.world.has[GlobalTransform](se):
-                    _ = studio.app.world.insert[GlobalTransform](se, gt_cur.copy())
-                if not studio.app.world.has[PrevGlobalTransform](se):
-                    _ = studio.app.world.insert[PrevGlobalTransform](se, PrevGlobalTransform(gt_cur^))
-                if si == 0:
-                    var pf_cur = studio.app.world.get_ptr_mut[PrefabInstanceComponent](se)
-                    if pf_cur:
-                        pf_cur.value()[unsafe_offset=0].prefab_ref = pf_ref.copy()
-                    else:
-                        _ = studio.app.world.insert[PrefabInstanceComponent](se, PrefabInstanceComponent(pf.name, pf_ref.copy(), 0))
-            eids_json += "]"
-
-            var root_eid = Int(spawned[0].index)
-            studio._sync_ecs_and_physics()
-            studio._record_world_tx(
-                TX_SPAWN_ENTITY, root_eid, aff^, before_blob^, prev_ids, prev_primary, prev_anchor, "MCP Spawn Prefab " + pf.name
-            )
-            return (
-                False,
-                '{"ok":true,"entity_id":' + String(root_eid)
-                + ',"entity_ids":' + eids_json
-                + ',"name":' + json_quote(pf.name)
-                + ',"prefab_path":' + json_quote(rel_pf)
-                + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
-            )
-
-
-        # 27. project.package
-        if tool_name == "project.package":
-            if studio.pie.mode != PIE_STOPPED:
-                return (True, '{"ok":false,"error":"project.package requires PIE to be stopped (PIE is active)"}')
-            if args_node >= 0 and doc.nodes[args_node].kind != 5:
-                return (True, '{"ok":false,"error":"arguments must be a JSON object"}')
-
-            var raw_out = String("dist/package")
-            var out_node = doc.object_get(args_node, "output_dir") if args_node >= 0 else -1
-            if out_node < 0 and args_node >= 0:
-                out_node = doc.object_get(args_node, "out_dir")
-            if out_node >= 0:
-                if doc.nodes[out_node].kind != 3:
-                    return (True, '{"ok":false,"error":"output_dir must be a string"}')
-                raw_out = doc.text(out_node, "")
-                if raw_out.byte_length() == 0:
-                    return (True, '{"ok":false,"error":"output_dir must be non-empty"}')
-
-            var abs_out: String
-            var rel_out: String
-            try:
-                var san = _sanitize_workspace_rel_and_abs(self.workspace_root, raw_out, allow_root_dir=False)
-                abs_out = san[0]
-                rel_out = san[1]
-            except e:
-                return (True, '{"ok":false,"error":' + json_quote("sandbox rejected output_dir: " + String(e)) + "}")
-
-            var ls = _lstat_mode_uid(abs_out)
-            if ls[0] and (ls[1] & _S_IFMT) != _S_IFDIR:
-                return (True, '{"ok":false,"error":"output_dir exists and is not a directory"}')
-
-            var profile = String("")
-            var prof_node = doc.object_get(args_node, "profile") if args_node >= 0 else -1
-            if prof_node >= 0:
-                if doc.nodes[prof_node].kind != 3:
-                    return (True, '{"ok":false,"error":"profile must be a string"}')
-                profile = doc.text(prof_node, "")
-                if profile.byte_length() > 0 and not FlintStudioState._is_valid_profile_name(profile):
-                    return (True, '{"ok":false,"error":"invalid profile name"}')
-
-            var loose_assets = False
-            var loose_node = doc.object_get(args_node, "loose_assets") if args_node >= 0 else -1
-            if loose_node >= 0:
-                if doc.nodes[loose_node].kind != 1:
-                    return (True, '{"ok":false,"error":"loose_assets must be a boolean"}')
-                loose_assets = doc.boolean(loose_node, False)
-
-            var target = String("")
-            var tgt_node = doc.object_get(args_node, "target") if args_node >= 0 else -1
-            if tgt_node >= 0:
-                if doc.nodes[tgt_node].kind != 3:
-                    return (True, '{"ok":false,"error":"target must be a string"}')
-                target = doc.text(tgt_node, "")
-                if target.byte_length() > 0:
-                    if profile.byte_length() > 0:
-                        return (True, '{"ok":false,"error":"cannot specify both profile and target"}')
-                    if _has_forbidden_path_bytes(target) or target.startswith("-") or target.startswith("/") or target.find("..") >= 0:
-                        return (True, '{"ok":false,"error":"invalid target"}')
-                    var is_shorthand = (
-                        target == "spark"
-                        or target == "world"
-                        or target == "studio"
-                        or target == "cycles"
-                        or target == "kms"
-                        or target == "kms3d"
-                    )
-                    if not is_shorthand:
-                        try:
-                            _ = _sanitize_workspace_rel_and_abs(self.workspace_root, target, allow_root_dir=False)
-                        except e:
-                            return (True, '{"ok":false,"error":' + json_quote("invalid target: " + String(e)) + "}")
-
-            var extra = (
-                ',"profile":' + json_quote(profile)
-                + ',"loose_assets":' + ("true" if loose_assets else "false")
-            )
-            if self.active_client_key != 0:
-                # Socket clients: same `tools/flint.sh package` run, in the background.
-                var proj = studio.project_root if studio.project_root.byte_length() > 0 else env_value("FLINT_STUDIO_PROJECT")
-                while proj.byte_length() > 1 and proj.endswith("/"):
-                    var proj_trim = String(proj[byte = 0 : proj.byte_length() - 1])
-                    proj = proj_trim^
-                if proj.byte_length() == 0 or not is_directory(proj):
-                    return (True, '{"ok":false,"error":"no valid project_root is open"}')
-                if target.byte_length() == 0 and file_size(proj + "/flint.toml") < 0:
-                    return (True, '{"ok":false,"error":' + json_quote("project flint.toml not found in " + proj) + "}")
-                var launcher = _resolve_flint_launcher_path()
-                if launcher.byte_length() == 0:
-                    return (True, '{"ok":false,"error":"could not locate tools/flint.sh launcher"}')
-                var pargv = List[String]()
-                pargv.append("/bin/bash")
-                pargv.append(launcher)
-                pargv.append("package")
-                pargv.append("--out")
-                pargv.append(abs_out)
-                if profile.byte_length() > 0:
-                    pargv.append("--profile")
-                    pargv.append(profile)
-                if loose_assets:
-                    pargv.append("--loose-assets")
-                if target.byte_length() > 0:
-                    pargv.append("--target")
-                    pargv.append(target)
-                return self._start_async_job(
-                    MCP_PENDING_PACKAGE, JOB_KIND_TASK, "project.package", pargv, proj, rel_out, abs_out, extra
-                )
-
-            var res = studio.package_project(
-                output_dir=abs_out,
-                profile=profile,
-                loose_assets=loose_assets,
-                target=target,
-            )
-            if not res[0]:
-                return (True, '{"ok":false,"error":' + json_quote(res[1]) + "}")
-            return (False, self._package_result_json(studio, abs_out, rel_out, extra))
-
-        return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
+                return (True, ar[0], ar[1])
+            return (True, io_r[1], io_r[2])
+        return (False, False, "")
 
 
     def _dispatch_code_pie_runtime_tool(
@@ -2541,18 +1906,18 @@ struct McpServerV2(Movable, McpTransportHandler):
         has_renderer: Bool = False,
         ren_ptr: Int = 0,
         record_undo: Bool = True,
-    ) -> Tuple[Bool, String]:
+    ) -> Tuple[Bool, Bool, String]:
         # 28. code.build_hot_reload
         if tool_name == "code.build_hot_reload":
             if args_node >= 0 and doc.nodes[args_node].kind != 5:
-                return (True, '{"ok":false,"error":"arguments must be a JSON object"}')
+                return (True, True, '{"ok":false,"error":"arguments must be a JSON object"}')
 
             var reload_only = False
             if args_node >= 0:
                 var ro_node = doc.object_get(args_node, "reload_only")
                 if ro_node >= 0:
                     if doc.nodes[ro_node].kind != 1:
-                        return (True, '{"ok":false,"error":"reload_only must be a boolean"}')
+                        return (True, True, '{"ok":false,"error":"reload_only must be a boolean"}')
                     reload_only = doc.boolean(ro_node, False)
 
             var raw_entry = _first_str_arg(doc, args_node, "entry_path", "entry", "source_path")
@@ -2577,21 +1942,19 @@ struct McpServerV2(Movable, McpTransportHandler):
             except e:
                 return (
                     True,
+                    True,
                     '{"ok":false,"error":' + json_quote("sandbox rejected path: " + String(e)) + "}",
                 )
-            # Only build products are written or loaded: a `.so` under `build/`, compiled from a `.mojo`
-            # source. Anything else would let a tool call overwrite workspace files (or the toolchain)
-            # with compiler output, or `dlopen` an arbitrary library.
             if not rel_so.startswith("build/") or not rel_so.endswith(".so"):
-                return (True, '{"ok":false,"error":"output_so must be a .so file under build/"}')
+                return (True, True, '{"ok":false,"error":"output_so must be a .so file under build/"}')
             if not reload_only and not raw_entry.endswith(".mojo"):
-                return (True, '{"ok":false,"error":"entry_path must be a .mojo source file"}')
+                return (True, True, '{"ok":false,"error":"entry_path must be a .mojo source file"}')
 
             var opt_level = _first_str_arg(doc, args_node, "opt_level")
             if opt_level.byte_length() == 0:
                 opt_level = String("-O1")
             if opt_level != "-O0" and opt_level != "-O1" and opt_level != "-O2" and opt_level != "-O3":
-                return (True, '{"ok":false,"error":"opt_level must be one of -O0, -O1, -O2, -O3"}')
+                return (True, True, '{"ok":false,"error":"opt_level must be one of -O0, -O1, -O2, -O3"}')
 
             var compiled = False
             var build_ok = True
@@ -2602,6 +1965,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                 if file_size(abs_entry) <= 0:
                     return (
                         True,
+                        True,
                         '{"ok":false,"compiled":false,"reloaded":false,"error":'
                         + json_quote("entry file not found: " + raw_entry)
                         + "}",
@@ -2609,19 +1973,14 @@ struct McpServerV2(Movable, McpTransportHandler):
                 var so_parent = parent_directory(abs_so)
                 if so_parent.byte_length() > 0 and so_parent != ".":
                     _ = make_dirs(so_parent)
-                # The compiler job starts in the downstream project. Resolve the
-                # engine checkout in the Studio process before handing paths to it.
                 var launcher = _resolve_flint_launcher_path()
                 var engine_root = parent_directory(parent_directory(launcher)) if launcher else String(".")
                 var engine_src = _realpath_existing(engine_root + "/src")
                 if not engine_src[0] or not is_directory(engine_src[1] + "/flint"):
                     engine_src = _realpath_existing("src")
-                # The agent may only *name* the toolchain: any other `compiler` value would let a tool call
-                # exec an arbitrary binary (`make`, `/usr/bin/env`, ...). The real binary comes from the
-                # user's environment (`FLINT_MOJO_BIN`) or the workspace / engine pixi env.
                 var req_compiler = _first_str_arg(doc, args_node, "compiler")
                 if req_compiler.byte_length() > 0 and req_compiler != "mojo":
-                    return (True, '{"ok":false,"error":"compiler must be \\"mojo\\" (other executables are not allowed)"}')
+                    return (True, True, '{"ok":false,"error":"compiler must be \\"mojo\\" (other executables are not allowed)"}')
                 var compiler = env_now("FLINT_MOJO_BIN")
                 if compiler.byte_length() == 0:
                     var ws_mojo = self.workspace_root + "/.pixi/envs/default/bin/mojo"
@@ -2636,7 +1995,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                     else:
                         compiler = String("mojo")
                 if _has_forbidden_path_bytes(compiler):
-                    return (True, '{"ok":false,"error":"invalid compiler path"}')
+                    return (True, True, '{"ok":false,"error":"invalid compiler path"}')
 
                 var inc = List[String]()
                 var proj_root = self.workspace_root
@@ -2648,25 +2007,21 @@ struct McpServerV2(Movable, McpTransportHandler):
                 if engine_src[0] and is_directory(engine_src[1] + "/flint") and proj_root + "/src" != engine_src[1]:
                     inc.append(engine_src[1])
 
-                # Socket clients default to an async build: the UI thread must not stall for a whole
-                # compile. The call returns a `build_id`; `code.build_status` finishes the reload.
-                # A socket client can never ask for a blocking build: `async:false` would freeze the
-                # editor for the whole compile. Only the in-process / stdio client may build inline.
                 var want_async = self.active_client_key != 0
                 if args_node >= 0 and self.active_client_key == 0:
                     var as_node = doc.object_get(args_node, "async")
                     if as_node >= 0:
                         if doc.nodes[as_node].kind != 1:
-                            return (True, '{"ok":false,"error":"async must be a boolean"}')
+                            return (True, True, '{"ok":false,"error":"async must be a boolean"}')
                         want_async = doc.boolean(as_node, want_async)
                 if want_async:
                     if len(self.pending_build_ids) >= MCP_MAX_PENDING_BUILDS:
-                        return (True, '{"ok":false,"compiled":false,"reloaded":false,"error":"too many builds in flight; poll code.build_status first"}')
+                        return (True, True, '{"ok":false,"compiled":false,"reloaded":false,"error":"too many builds in flight; poll code.build_status first"}')
                     var ajid = self.build_jobs.start_gameplay_so_build(
                         proj_root, abs_entry, abs_so, inc, compiler=compiler, opt_flag=opt_level, werror=True
                     )
                     if ajid < 0:
-                        return (True, '{"ok":false,"compiled":false,"reloaded":false,"error":"failed to start mojo build"}')
+                        return (True, True, '{"ok":false,"compiled":false,"reloaded":false,"error":"failed to start mojo build"}')
                     self.pending_build_ids.append(ajid)
                     self.pending_build_rel_so.append(rel_so)
                     self.pending_build_abs_so.append(abs_so)
@@ -2675,6 +2030,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                     self.pending_build_kind.append(MCP_PENDING_GAMEPLAY_BUILD)
                     self.pending_build_extra.append(String(""))
                     return (
+                        True,
                         False,
                         '{"ok":true,"pending":true,"build_id":' + String(ajid)
                         + ',"so_path":' + json_quote(rel_so) + ',"poll":"code.build_status"}',
@@ -2684,7 +2040,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                     proj_root, abs_entry, abs_so, inc, compiler=compiler, opt_flag=opt_level, werror=True
                 )
                 if jid < 0:
-                    return (True, '{"ok":false,"compiled":false,"reloaded":false,"error":"failed to start mojo build"}')
+                    return (True, True, '{"ok":false,"compiled":false,"reloaded":false,"error":"failed to start mojo build"}')
                 var deadline = get_time() + 60.0
                 var finished = False
                 while get_time() < deadline:
@@ -2695,7 +2051,7 @@ struct McpServerV2(Movable, McpTransportHandler):
                     _ = external_call["usleep", Int32](UInt32(10000))
                 if not finished:
                     _ = runner.cancel(jid)
-                    return (True, '{"ok":false,"compiled":false,"reloaded":false,"error":"gameplay.so build timed out after 60s"}')
+                    return (True, True, '{"ok":false,"compiled":false,"reloaded":false,"error":"gameplay.so build timed out after 60s"}')
                 var jidx = runner.find_index(jid)
                 if jidx >= 0:
                     build_ok = runner.jobs[jidx].state == JOB_SUCCEEDED
@@ -2704,30 +2060,31 @@ struct McpServerV2(Movable, McpTransportHandler):
                 compiled = build_ok
                 self.diagnostics_store.replace_source(DIAG_SRC_BUILD, build_diags)
 
-            return self._finish_gameplay_build(studio, compiled, build_ok, build_output, build_diags, rel_so, abs_so)
+            var fin_r = self._finish_gameplay_build(studio, compiled, build_ok, build_output, build_diags, rel_so, abs_so)
+            return (True, fin_r[0], fin_r[1])
 
 
         # 28b. code.build_status (async `code.build_hot_reload`)
         if tool_name == "code.build_status":
             var bid_parsed = _parse_strict_json_int(doc, doc.object_get(args_node, "build_id") if args_node >= 0 else -1)
             if not bid_parsed[0]:
-                return (True, '{"ok":false,"error":"build_id must be an integer"}')
+                return (True, True, '{"ok":false,"error":"build_id must be an integer"}')
             var bid = bid_parsed[1]
-            # A build belongs to the client that started it: others see it as unknown.
             var done_res = self.finished_build_results.get(bid, String(""))
             if done_res.byte_length() > 0 and self.finished_build_owner.get(bid, -1) == self.active_client_key:
-                return (self.finished_build_failed.get(bid, False), done_res)
+                return (True, self.finished_build_failed.get(bid, False), done_res)
             var pi = -1
             for k in range(len(self.pending_build_ids)):
                 if self.pending_build_ids[k] == bid and self.pending_build_owner[k] == self.active_client_key:
                     pi = k
             if pi < 0:
-                return (True, '{"ok":false,"error":"unknown build_id","build_id":' + String(bid) + "}")
+                return (True, True, '{"ok":false,"error":"unknown build_id","build_id":' + String(bid) + "}")
             _ = self.build_jobs.poll_all()
             var bj = self.build_jobs.find_index(bid)
             var running = bj >= 0 and self.build_jobs.jobs[bj].is_running()
             if running and get_time() < self.pending_build_deadline[pi]:
                 return (
+                    True,
                     False,
                     '{"ok":true,"pending":true,"build_id":' + String(bid)
                     + ',"elapsed_s":' + _fmt_json_f64(self.build_jobs.jobs[bj].elapsed_sec()) + "}",
@@ -2739,7 +2096,6 @@ struct McpServerV2(Movable, McpTransportHandler):
             self._pop_pending(pi)
             var res: Tuple[Bool, String]
             if running:
-                # Cancel is non-blocking; `tick_builds` keeps reaping the group until it is gone.
                 _ = self.build_jobs.cancel(bid)
                 res = (True, '{"ok":false,"compiled":false,"reloaded":false,"error":"job timed out"}')
             elif bj < 0:
@@ -2774,12 +2130,9 @@ struct McpServerV2(Movable, McpTransportHandler):
                 self.diagnostics_store.replace_source(DIAG_SRC_BUILD, b_diags)
                 res = self._finish_gameplay_build(studio, b_ok, b_ok, b_out, b_diags, rel_so_b, abs_so_b)
             self._remember_build_result(bid, res[0], res[1])
-            # The result is remembered above; the finished job (and its output buffer) goes now.
             if not running:
                 _ = self.build_jobs.remove(bid)
-            return res
-
-
+            return (True, res[0], res[1])
 
         var rt_png = List[UInt8]()
         var rt_r = dispatch_mcp_runtime_tool(
@@ -2803,8 +2156,8 @@ struct McpServerV2(Movable, McpTransportHandler):
         if len(rt_png) > 0:
             _ = self._attach_inline_png(rt_png)
         if rt_r[0]:
-            return (rt_r[1], rt_r[2])
-        return (True, '{"ok":false,"error":' + json_quote("unknown tool: " + tool_name) + "}")
+            return rt_r^
+        return (False, False, "")
 
     @no_inline
     def _tool_model_source(
@@ -2872,7 +2225,7 @@ struct McpServerV2(Movable, McpTransportHandler):
         mut studio: FlintStudioState,
         has_renderer: Bool,
         ren_ptr: Int,
-    ) -> Tuple[Bool, String]:
+    ) -> Tuple[Bool, Bool, String]:
         var needs_sync_auth = False
         var res = dispatch_mcp_studio2_tool(
             tool_name,
@@ -2885,10 +2238,10 @@ struct McpServerV2(Movable, McpTransportHandler):
             ren_ptr,
             needs_sync_auth,
         )
-        if needs_sync_auth:
+        if res[0] and needs_sync_auth:
             var synced_auth = self.sync_director_auth_sessions(studio)
-            return (res[0], res[1].replace("__FLINT_SYNC_AUTH__", String(synced_auth)))
-        return res
+            return (True, res[1], res[2].replace("__FLINT_SYNC_AUTH__", String(synced_auth)))
+        return res^
 
     def _handle_request_bytes(
         mut self,

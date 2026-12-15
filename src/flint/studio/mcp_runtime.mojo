@@ -1141,6 +1141,13 @@ def mcp_tool_studio_publish_web(
     for ei in range(len(studio.entities)):
         if studio.entities[ei].alive:
             alive_n += 1
+    var wg_root = workspace_root if workspace_root.byte_length() > 0 else studio.project_root
+    var wg_meta_path = (wg_root + "/.flint/web_preview.meta") if wg_root.byte_length() > 0 else String("")
+    var wg_source = FlintStudioState.read_web_preview_source(wg_meta_path) if wg_meta_path.byte_length() > 0 else String("")
+    if wg_source.byte_length() == 0:
+        wg_source = studio.last_web_preview_source if studio.last_web_preview_source.byte_length() > 0 else String("missing")
+    var wg_valid = FlintStudioState.has_real_webgpu_preview(wg_root)
+    var web_flip = studio.last_web_parity_flip if isfinite(studio.last_web_parity_flip) else Float64(0.0)
     var manifest_json = (
         '{"target":' + json_quote(target)
         + ',"title":' + json_quote(title)
@@ -1148,7 +1155,11 @@ def mcp_tool_studio_publish_web(
         + ',"embed_html":' + json_quote(embed)
         + ',"remix_hash":' + json_quote(remix_hash)
         + ',"cli_command":' + json_quote(cli_cmd)
-        + ',"entity_count":' + String(alive_n) + "}\n"
+        + ',"entity_count":' + String(alive_n)
+        + ',"webgpu_preview_validated":' + ("true" if wg_valid else "false")
+        + ',"web_preview_source":' + json_quote(wg_source)
+        + ',"web_parity_flip":' + _fmt_json_f64(web_flip)
+        + "}\n"
     )
     var mbytes = List[UInt8](capacity=manifest_json.byte_length())
     for b in manifest_json.as_bytes():
@@ -1179,7 +1190,11 @@ def mcp_tool_studio_publish_web(
         + ',"executed":' + ("true" if executed else "false")
         + ',"cli_command":' + json_quote(cli_cmd)
         + ',"remix_hash":' + json_quote(remix_hash)
-        + ',"embed_html":' + json_quote(embed) + "}",
+        + ',"embed_html":' + json_quote(embed)
+        + ',"webgpu_preview_validated":' + ("true" if wg_valid else "false")
+        + ',"web_preview_source":' + json_quote(wg_source)
+        + ',"web_parity_flip":' + _fmt_json_f64(web_flip)
+        + "}",
     )
 
 

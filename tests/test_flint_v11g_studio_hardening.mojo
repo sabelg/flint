@@ -16,13 +16,23 @@ Covers live `FlintStudioState` integration across Tasks 1–4:
 from std.collections import List
 from std.math import abs
 from std.testing import assert_equal, assert_false, assert_true
+from flint.anim.choreography import MotionSequence
+from flint.anim.pose import SkeletonInstance
+from flint.anim.procedural import Placement
 from flint.app.window_plugin import WindowStateResource
 from flint.assets.image import decode_png
+from flint.assets.model import NativeAnimation, NativeChannel, NativeModel, NativeNode
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.ml.siglip.search import AssetIndex
-from flint.net.coop_oplog import EDLT_OP_PATCH_COMPONENT, OP_CAP_ALL, make_coop_editor_id
+from flint.net.coop_oplog import (
+    EDLT_OP_PATCH_COMPONENT,
+    OP_CAP_ADMIN_ANY_ENTITY,
+    OP_CAP_ALL,
+    coop_editor_id_peer,
+    make_coop_editor_id,
+)
 from flint.net.hub import NetHub
 from flint.net.kex import NOISE_PATTERN_XX, NoiseHandshakeState, ed25519_public_key
 from flint.net.virtual_sim import VirtualEndpoint, VirtualNetSim
@@ -38,7 +48,8 @@ from flint.procedural.world_recipe import (
 from flint.render.plugin import PointLightComponent
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.scene.transform_hierarchy import LocalTransform
-from flint.studio.agent_critic import AgentCritic, GATE_STATUS_GREEN, GATE_STATUS_UNRENDERED
+from flint.studio.agent_critic import AgentCritic, GATE_STATUS_AMBER, GATE_STATUS_GREEN, GATE_STATUS_UNRENDERED
+from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.asset_index import (
     canonical_studio_siglip_roots,
     prune_missing_entries_for_roots,
@@ -46,7 +57,7 @@ from flint.studio.asset_index import (
     workspace_relative_asset_path,
 )
 from flint.studio.audio_deck_panel import AudioDeckPanelState, AudioDeckStepGridCache
-from flint.studio.code_drawer import CodeDrawer
+from flint.studio.code_drawer import CodeDrawer, lsp_frame_jsonrpc
 from flint.studio.graph_inspector_panel import GRAPH_MODE_SHADER_IR, GraphInspectorState
 from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
 from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
@@ -56,6 +67,7 @@ from flint.studio.coop_controller import (
     establish_coop_noise_pfs_transport_pair,
 )
 from flint.studio.profiler_panel import ProfilerPanelState
+from flint.studio.render_reel import export_reel_preview_html
 from flint.studio.studio_app import (
     FlintStudioState,
     StudioEditorIdComponent,
@@ -68,6 +80,12 @@ from flint.studio.studio_ui_panels import (
     sync_studio_profiler_timeline,
 )
 from flint.studio.studio_undo import StudioCoopBridge, establish_coop_noise_pfs_pair
+from flint.studio.timeline_panel import (
+    TRACK_CAMERA_CUT,
+    TimelineKeyframe,
+    TimelinePanelState,
+    TimelineTrack,
+)
 from flint.studio.viewport_controller import (
     MAX_VIEWPORT_PANES,
     PaneRenderTarget,
@@ -602,8 +620,8 @@ def test_v14g_async_kimodo_mocap_critic_web_coop_and_trust() raises:
     assert_true(Bool(ac_web))
     assert_equal(
         ac_web.value()[unsafe_offset=0].last_verdict.web_status,
-        GATE_STATUS_UNRENDERED,
-        "#089: software fallback must NOT promote AgentCritic web_status out of GATE_STATUS_UNRENDERED",
+        GATE_STATUS_AMBER,
+        "#089: software fallback must map to GATE_STATUS_AMBER (never GATE_STATUS_GREEN)",
     )
     # Now record a real tagged WebGPU capture matching the current rendered viewport pixels
     var dec_web = decode_png(read_bytes(web_png))
@@ -956,6 +974,475 @@ def test_v16g_last_mile_studio_9_of_10() raises:
     assert_true(abs(st_u.entities[ue].translation.x - Float32(5.0)) < Float32(0.01))
 
 
+def _v17g_str_bytes(s: String) -> List[UInt8]:
+    var sb = s.as_bytes()
+    var out = List[UInt8](capacity=len(sb))
+    for i in range(len(sb)):
+        out.append(sb[i])
+    return out^
+
+
+def _v17g_bytes_str(b: List[UInt8]) -> String:
+    var out = String("")
+    for i in range(len(b)):
+        out += chr(Int(b[i]))
+    return out
+
+
+def _v17g_make_motion_model(dur_a: Float32, dur_b: Float32) -> NativeModel:
+    var m = NativeModel()
+    var root = NativeNode()
+    root.name = "hips"
+    root.translation = Vec3(0.0, 1.0, 0.0)
+    var hand = NativeNode()
+    hand.name = "hand_r"
+    hand.translation = Vec3(0.2, 0.5, 0.3)
+    root.children.append(1)
+    m.nodes.append(root^)
+    m.nodes.append(hand^)
+
+    var anim_a = NativeAnimation()
+    anim_a.name = "jump"
+    anim_a.duration = dur_a
+    var ch_a = NativeChannel()
+    ch_a.node = 0
+    ch_a.path = 0
+    ch_a.times = [Float32(0.0), dur_a]
+    ch_a.values = [Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0), Float32(1.6), Float32(0.0)]
+    anim_a.channels.append(ch_a^)
+    m.animations.append(anim_a^)
+
+    var anim_b = NativeAnimation()
+    anim_b.name = "grab"
+    anim_b.duration = dur_b
+    var ch_b = NativeChannel()
+    ch_b.node = 0
+    ch_b.path = 0
+    ch_b.times = [Float32(0.0), dur_b]
+    ch_b.values = [Float32(0.0), Float32(1.6), Float32(0.0), Float32(0.0), Float32(2.2), Float32(0.0)]
+    anim_b.channels.append(ch_b^)
+    m.animations.append(anim_b^)
+    return m^
+
+
+def test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel() raises:
+    # 1. #089: Ordered MCP domain dispatch + extracted asset-IO + WebGPU publish_manifest.json + StudioCriticRunner
+    var ws_d = "/tmp/flint_v17g_dispatch"
+    _ = make_dirs(ws_d)
+    _ = remove_file(ws_d + "/.flint/memory/scene_baseline.json")
+    _ = remove_file(ws_d + "/.flint/memory/last_diff.json")
+    _ = remove_file(ws_d + "/.flint/memory/last_verdict.json")
+    _ = remove_file(ws_d + "/dist_v17g/publish_manifest.json")
+    var st_d = FlintStudioState(headless=True, project_root=ws_d)
+    var srv_d = McpServerV2(workspace_root=ws_d)
+    srv_d.initialized = True
+    var assets_d = AssetServer()
+    var pool_d = JobPool()
+
+    var r_cad = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":101,"method":"tools/call","params":{"name":"cad.plan_and_validate","arguments":{"preset":"workshop_floor"}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(
+        r_cad.find('"isError":false') >= 0 and r_cad.find("unknown tool") < 0,
+        "#089: cad.plan_and_validate must route cleanly: " + r_cad,
+    )
+    var r_oct = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":102,"method":"tools/call","params":{"name":"render.bake_octa_impostor","arguments":{"preset":"tree","grid_n":2,"cell_res":8}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(
+        r_oct.find('"isError":false') >= 0 and r_oct.find("unknown tool") < 0,
+        "#089: render.bake_octa_impostor must route cleanly: " + r_oct,
+    )
+    var r_city = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":103,"method":"tools/call","params":{"name":"scene.build_city_world","arguments":{"buildings":12}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(
+        r_city.find('"isError":false') >= 0 and r_city.find("unknown tool") < 0,
+        "#089: scene.build_city_world must route cleanly: " + r_city,
+    )
+    var r_alist = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":104,"method":"tools/call","params":{"name":"asset.list","arguments":{}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(
+        r_alist.find('"isError":false') >= 0 and r_alist.find("unknown tool") < 0,
+        "#089: extracted asset.list must route cleanly via mcp_assets: " + r_alist,
+    )
+
+    # Real tagged WebGPU preview -> studio.publish_web writes manifest fields directly into publish_manifest.json
+    var wg_px = List[UInt32](length=32 * 24, fill=UInt32(0xFF4477AA))
+    assert_true(st_d.record_webgpu_preview_capture(wg_px, 32, 24, ws_d))
+    var r_pub = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":105,"method":"tools/call","params":{"name":"studio.publish_web","arguments":{"target":"web","title":"V17GPub","output_dir":"dist_v17g","execute":false,"require_webgpu_preview":true}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(r_pub.find('"isError":false') >= 0, "#089: studio.publish_web must succeed: " + r_pub)
+    var manifest_path = ws_d + "/dist_v17g/publish_manifest.json"
+    assert_true(file_size(manifest_path) > 0, "#089: publish_manifest.json must be written")
+    var manifest_txt = _v17g_bytes_str(read_bytes(manifest_path))
+    assert_true(
+        manifest_txt.find('"webgpu_preview_validated":true') >= 0
+        and manifest_txt.find('"web_preview_source":"webgpu"') >= 0
+        and manifest_txt.find('"web_parity_flip":') >= 0,
+        "#089: publish_manifest.json must record webgpu_preview_validated, web_preview_source, and web_parity_flip: " + manifest_txt,
+    )
+
+    # 2. #090: Persistent Memory & Critic Verdict state across Studio restarts
+    var r_snap = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":106,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":true,"label":"v17g_base"}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(r_snap.find('"isError":false') >= 0, "#090: scene.diff_since snapshot failed: " + r_snap)
+    _ = st_d.spawn_entity("V17GBeacon", Vec3(2.0, 1.0, -1.0))
+    var r_diff = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":107,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":false,"label":"v17g_after"}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(r_diff.find('"isError":false') >= 0, "#090: scene.diff_since diff failed: " + r_diff)
+    # First ratchet_verify sees stale WebGPU hash (after V17GBeacon spawn) -> software_fallback -> GATE_STATUS_AMBER
+    var r_ratch_sw = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":108,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"auto_rollback":false}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(r_ratch_sw.find('"isError":false') >= 0, "#089/#090: studio.ratchet_verify (stale -> software_fallback) failed: " + r_ratch_sw)
+    assert_equal(st_d.last_web_preview_source, "software_fallback")
+    var crit_sw = st_d.app.resources.get_ptr[AgentCritic]()
+    assert_true(Bool(crit_sw) and crit_sw.value()[unsafe_offset=0].last_verdict.web_status == GATE_STATUS_AMBER)
+
+    # Refresh tagged WebGPU capture for current scene hash -> ratchet_verify records webgpu + persists across restart
+    assert_true(st_d.record_webgpu_preview_capture(wg_px, 32, 24, ws_d))
+    var r_ratch = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":118,"method":"tools/call","params":{"name":"studio.ratchet_verify","arguments":{"auto_rollback":false}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(r_ratch.find('"isError":false') >= 0, "#089/#090: studio.ratchet_verify via StudioCriticRunner failed: " + r_ratch)
+    assert_true(file_size(ws_d + "/.flint/memory/scene_baseline.json") > 0)
+    assert_true(file_size(ws_d + "/.flint/memory/last_diff.json") > 0)
+    assert_true(file_size(ws_d + "/.flint/memory/last_verdict.json") > 0)
+
+    # Fresh Studio instance pointing at ws_d restores baseline_snap, last_diff, and last_verdict
+    var st_d2 = FlintStudioState(headless=True)
+    st_d2.project_root = ws_d
+    st_d2.ensure_memory_loaded(ws_d)
+    var mem2_opt = st_d2.app.resources.get_ptr[AgentMemoryStore]()
+    assert_true(Bool(mem2_opt), "#090: AgentMemoryStore must be loaded on restart")
+    assert_true(mem2_opt.value()[unsafe_offset=0].has_baseline_snap, "#090: baseline_snap must persist across restart")
+    assert_true(len(mem2_opt.value()[unsafe_offset=0].last_diff.added_names) >= 1, "#090: last_diff must persist across restart")
+    var crit2_opt = st_d2.app.resources.get_ptr[AgentCritic]()
+    assert_true(Bool(crit2_opt), "#090: AgentCritic must be loaded on restart")
+    assert_true(
+        crit2_opt.value()[unsafe_offset=0].last_verdict.web_status == GATE_STATUS_GREEN
+        or crit2_opt.value()[unsafe_offset=0].last_verdict.health_score > Float64(0.0),
+        "#090: AgentCritic.last_verdict must persist across restart",
+    )
+    assert_equal(st_d2.last_web_preview_source, "webgpu", "#090: web_preview_source must persist across restart")
+
+    # 3. #094 & #101: Non-Admin Default Noise-PFS + Admin Token Elevation + Plaintext FLAD Recovery + commit_node_edit
+    var pa = FlintStudioState(headless=True)
+    var pb = FlintStudioState(headless=True)
+    pa.coop_bridge = StudioCoopBridge(UInt16(1))
+    pb.coop_bridge = StudioCoopBridge(UInt16(2))
+    var kp_a = List[UInt8](length=32, fill=UInt8(0x71))
+    var kp_b = List[UInt8](length=32, fill=UInt8(0x82))
+    assert_true(establish_coop_noise_pfs_pair(pa.coop_bridge, pb.coop_bridge, kp_a, kp_b))
+    assert_true(pa.coop_bridge.oplog.enforce_ownership and pb.coop_bridge.oplog.enforce_ownership)
+    var pa_caps_b = pa.coop_bridge.oplog.peer_capabilities.get(2, UInt32(0))
+    assert_equal(
+        pa_caps_b & OP_CAP_ADMIN_ANY_ENTITY,
+        UInt32(0),
+        "#094: Noise-PFS must default to non-admin capabilities without OP_CAP_ADMIN_ANY_ENTITY",
+    )
+    var ent_a = pa.spawn_entity("OwnedByA", Vec3(0.0, 0.0, 0.0))
+    var ent_b = pb.spawn_entity("OwnedByA", Vec3(0.0, 0.0, 0.0))
+    var ed_owned_a = pa.editor_id_of(ent_a)
+    assert_equal(
+        coop_editor_id_peer(ed_owned_a),
+        UInt16(1),
+        "#094: Noise-PFS spawned entities must carry creator peer_id in editor_id",
+    )
+    var eh_a = pa.resolve_entity(ent_a)
+    var eh_b = pb.resolve_entity(ent_b)
+    pa.coop_bridge.bind_entity(eh_a, ed_owned_a)
+    pb.coop_bridge.bind_entity(eh_b, ed_owned_a)
+    _ = pa.coop_bridge.drain_outbound_batches()
+    _ = pb.coop_bridge.drain_outbound_batches()
+
+    # Peer 2 (non-admin) tries to patch Peer 1's entity -> MUST be rejected!
+    assert_true(
+        pb.coop_bridge.record_binary_component_patch[LocalTransform](
+            eh_b,
+            LocalTransform(Vec3(0.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)),
+            LocalTransform(Vec3(8.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)),
+            UInt64(3000),
+            pb.undo_stack,
+        )
+    )
+    var unauth_batches = pb.coop_bridge.drain_outbound_batches()
+    assert_equal(len(unauth_batches), 1)
+    assert_equal(
+        pa.coop_bridge.ingest_remote_batch(pa.app.world, unauth_batches[0], UInt64(3001)),
+        0,
+        "#094: non-admin peer 2 must be blocked from mutating peer 1's entity",
+    )
+    assert_true(pa.coop_bridge.oplog.capability_rejected >= 1)
+
+    # Wrong admin token fails; correct admin token elevates and allows subsequent patch
+    assert_false(pa.coop_bridge.elevate_peer_admin_with_token(UInt16(2), "wrong-token", "v17g-admin-secret"))
+    assert_true(pa.coop_bridge.elevate_peer_admin_with_token(UInt16(2), "v17g-admin-secret", "v17g-admin-secret"))
+    assert_true(
+        pb.coop_bridge.record_binary_component_patch[LocalTransform](
+            eh_b,
+            LocalTransform(Vec3(8.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)),
+            LocalTransform(Vec3(9.0, 1.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)),
+            UInt64(3010),
+            pb.undo_stack,
+        )
+    )
+    var admin_batches = pb.coop_bridge.drain_outbound_batches()
+    assert_equal(len(admin_batches), 1)
+    assert_true(
+        pa.coop_bridge.ingest_remote_batch(pa.app.world, admin_batches[0], UInt64(3011)) >= 1,
+        "#094: explicitly token-elevated peer 2 must be allowed to edit peer 1's entity",
+    )
+
+    # Plaintext FLAD crash recovery under Noise-PFS + fail-closed network ingest
+    var ws_rec = "/tmp/flint_v17g_flad_rec"
+    _ = make_dirs(ws_rec)
+    var st_rec = FlintStudioState(headless=True)
+    st_rec.project_root = ws_rec
+    st_rec.scene_file_path = "rec_v17g.flscn"
+    st_rec.discard_autosave()
+    var rec_e = st_rec.spawn_entity("CrashBox", Vec3(1.0, 0.0, 0.0))
+    assert_true(st_rec.write_autosave(), "#101: base autosave snapshot must succeed")
+    var dummy_peer = StudioCoopBridge(UInt16(2))
+    assert_true(establish_coop_noise_pfs_pair(st_rec.coop_bridge, dummy_peer, kp_a, kp_b))
+    assert_true(st_rec.set_entity_transform(rec_e, Vec3(9.5, 2.0, -3.0), Quat(), Vec3(1.0, 1.0, 1.0)))
+    assert_true(st_rec.write_autosave(), "#101: incremental FLAD delta journal write must succeed")
+
+    var st_rec2 = FlintStudioState(headless=True)
+    st_rec2.project_root = ws_rec
+    st_rec2.scene_file_path = "rec_v17g.flscn"
+    var dummy_peer2 = StudioCoopBridge(UInt16(2))
+    assert_true(establish_coop_noise_pfs_pair(st_rec2.coop_bridge, dummy_peer2, kp_a, kp_b))
+    assert_true(st_rec2.recover_autosave(), "#094/#101: recover_autosave must replay FLAD delta frames under Noise-PFS")
+    var found_crash_x = Float32(0.0)
+    for ei in range(len(st_rec2.entities)):
+        if st_rec2.entities[ei].alive and st_rec2.entities[ei].name == "CrashBox":
+            found_crash_x = st_rec2.entities[ei].translation.x
+    assert_true(
+        abs(found_crash_x - Float32(9.5)) < Float32(0.05),
+        "#094/#101: recovered CrashBox must have FLAD delta translation x=9.5, got " + String(found_crash_x),
+    )
+    # Network ingest_coop_batch must STILL reject raw plaintext EDLT packets!
+    var plain_st = FlintStudioState(headless=True)
+    var pe_plain = plain_st.spawn_entity("PlainNet", Vec3(0.0, 0.0, 0.0))
+    assert_true(plain_st.set_entity_transform(pe_plain, Vec3(4.0, 0.0, 0.0), Quat(), Vec3(1.0, 1.0, 1.0)))
+    var plain_wire = plain_st.drain_coop_outbound_batches()
+    assert_true(len(plain_wire) >= 1)
+    var rej_net_before = st_rec2.coop_bridge.noise_auth_rejected
+    assert_equal(
+        st_rec2.ingest_coop_batch(plain_wire[0]),
+        0,
+        "#094: network ingest_coop_batch must still reject plaintext EDLT when Noise-PFS is enabled",
+    )
+    assert_true(st_rec2.coop_bridge.noise_auth_rejected > rej_net_before)
+
+    # commit_node_edit: simultaneous rename + material + transform emits all channels, no double-stamping on coalesce
+    var st_edit = FlintStudioState(headless=True)
+    var e_multi = st_edit.spawn_entity("OrigName", Vec3(0.0, 0.0, 0.0))
+    _ = st_edit.drain_coop_outbound_batches()
+    var v_multi = st_edit.entities[e_multi].copy()
+    v_multi.name = "MultiEdited"
+    v_multi.base_color = Vec3(0.9, 0.2, 0.1)
+    v_multi.roughness = Float32(0.15)
+    v_multi.translation = Vec3(4.0, 1.0, -2.0)
+    assert_true(st_edit.commit_node_edit(e_multi, v_multi^, "Simultaneous Edit"))
+    assert_equal(st_edit.entities[e_multi].name, "MultiEdited")
+    assert_true(abs(st_edit.entities[e_multi].translation.x - Float32(4.0)) < Float32(0.01))
+    assert_true(abs(st_edit.entities[e_multi].roughness - Float32(0.15)) < Float32(0.01))
+    assert_true(
+        len(st_edit.coop_bridge.outbound_ops) >= 3,
+        "#101: simultaneous rename+material+transform must emit all 3 co-op channels (got "
+        + String(len(st_edit.coop_bridge.outbound_ops))
+        + ")",
+    )
+    _ = st_edit.drain_coop_outbound_batches()
+    var ckey = UInt64(0x17C0A1E5)
+    var vc1 = st_edit.entities[e_multi].copy()
+    vc1.translation = Vec3(5.0, 1.0, -2.0)
+    assert_true(st_edit.commit_node_edit(e_multi, vc1^, "Drag 1", coalesce_key=ckey))
+    var ops_after_c1 = len(st_edit.coop_bridge.outbound_ops)
+    var vc2 = st_edit.entities[e_multi].copy()
+    vc2.translation = Vec3(6.0, 1.0, -2.0)
+    assert_true(st_edit.commit_node_edit(e_multi, vc2^, "Drag 2", coalesce_key=ckey))
+    var ops_after_c2 = len(st_edit.coop_bridge.outbound_ops)
+    assert_equal(ops_after_c1, 1, "#101: commit_node_edit must not double-stamp transform co-op op on edit 1")
+    assert_equal(ops_after_c2, 2, "#101: coalesced commit_node_edit must emit exactly 1 co-op op per edit")
+
+    # 4. #054: Kimodo parameters & spatial constraints plumbing via studio.generate_kimodo_motion
+    var r_kim = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":109,"method":"tools/call","params":{"name":"studio.generate_kimodo_motion","arguments":{"prompt":"vault over hurdle","frames":20,"steps":12,"text_guidance":3.5,"spatial_guidance":4.25,"seed":777,"heading_rad":0.75,"root_waypoints":[{"frame":0,"pos":[0.0,0.0,0.0]},{"frame":15,"pos":[1.0,0.0,2.0]}],"joint_keyframes":[{"frame":5,"joint_index":15,"pos":[0.2,1.6,0.3]}],"async":true}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(
+        r_kim.find('"isError":false') >= 0
+        and (r_kim.find('\\"steps\\":12') >= 0 or r_kim.find('"steps":12') >= 0)
+        and (r_kim.find('\\"spatial_constraints\\":3') >= 0 or r_kim.find('"spatial_constraints":3') >= 0),
+        "#054: studio.generate_kimodo_motion must plumb steps/guidance/spatial constraints: " + r_kim,
+    )
+    assert_true(len(st_d._kimodo_jobs) >= 1)
+    assert_equal(st_d._kimodo_jobs[len(st_d._kimodo_jobs) - 1].steps, 12)
+    assert_equal(st_d._kimodo_jobs[len(st_d._kimodo_jobs) - 1].spatial_constraint_count, 3)
+
+    # 5. #096 & #102: Rich Camera-Cut .flseq round-trip + cached MotionPlayer/MotionTools + SkeletonInstance write
+    var tl = TimelinePanelState()
+    tl.tracks.clear()
+    var cam_tr = TimelineTrack(10, TRACK_CAMERA_CUT, "DirectorCuts")
+    var ckf = TimelineKeyframe(Float32(1.25))
+    ckf.label = "HeroClose"
+    ckf.blend_sec = Float32(0.45)
+    ckf.blend_curve = 2
+    ckf.priority = 5
+    ckf.target_vcam_id = 7
+    cam_tr.keyframes.append(ckf^)
+    tl.tracks.append(cam_tr^)
+    var flseq_s = tl.to_flseq_json()
+    var tl2 = TimelinePanelState()
+    assert_true(tl2.load_flseq_json(flseq_s), "#096: TimelinePanelState.load_flseq_json must parse camera-cut metadata")
+    var found_cam_kf = False
+    for ti in range(len(tl2.tracks)):
+        if tl2.tracks[ti].kind == TRACK_CAMERA_CUT and len(tl2.tracks[ti].keyframes) >= 1:
+            ref rkf = tl2.tracks[ti].keyframes[0]
+            assert_true(abs(rkf.blend_sec - Float32(0.45)) < Float32(0.02))
+            assert_equal(rkf.blend_curve, 2)
+            assert_equal(rkf.priority, 5)
+            assert_equal(rkf.target_vcam_id, 7)
+            found_cam_kf = True
+    assert_true(found_cam_kf, "#096: camera-cut track keyframe fields must round-trip in .flseq JSON")
+
+    var m_path = ws_d + "/v17g_ledge.motion.json"
+    var m_json_bytes = _v17g_str_bytes(
+        '{"version":1,"model":"hero.glb","first":"jump","second":"grab","contact":"hand_r",'
+        + '"markers":["hand_r"],"support":"","overlap":0.25,"scale":1.0,"start":[0,0,-1],"ledge":[0,2,0],'
+        + '"yaw":0,"cameraStart":[2,2,-3],"cameraEnd":[2,2.5,-1],"cameraAim":[0,1.5,0],"cue":0.5,"sound":""}\n'
+    )
+    assert_true(write_bytes(m_path, m_json_bytes))
+    var m_seq = MotionSequence(m_path)
+    var m_model = _v17g_make_motion_model(Float32(1.0), Float32(0.8))
+    var out_skel = SkeletonInstance(2)
+    var wall = Placement(Vec3(0.0, 0.0, 0.0))
+    tl2.bind_motion_sequence(m_seq, source_path=m_path)
+    var ev1 = tl2.evaluate_cached_motion_player(m_model, UInt64(42), wall, Float32(0.0), Float32(0.1), out_skel, True, True)
+    assert_true(ev1[0], "#102: first cached MotionPlayer scrub must succeed")
+    var y1 = out_skel.pose.t[0].y
+    var ev2 = tl2.evaluate_cached_motion_player(m_model, UInt64(42), wall, Float32(0.1), Float32(0.5), out_skel, True, True)
+    assert_true(ev2[0])
+    var ev3 = tl2.evaluate_cached_motion_player(m_model, UInt64(42), wall, Float32(0.5), Float32(1.1), out_skel, True, True)
+    assert_true(ev3[0])
+    var y3 = out_skel.pose.t[0].y
+    assert_equal(tl2.cached_motion_player_builds, 1, "#102: MotionPlayer must be built once and cached across scrubs")
+    assert_true(abs(y3 - y1) > Float32(0.05), "#102: SkeletonInstance pose must be updated directly on scrub")
+    assert_true(tl2.pin_motion_contact_at_current_frame(m_model, UInt64(42), wall, 0))
+    assert_true(tl2.motion_contact_gizmo.pin_active, "#102: contact pin gizmo state must reflect pinned marker")
+
+    # 6. #103: CodeDrawer LSP Go-To-Definition (Location + LocationLink)
+    var f_caller = ws_d + "/lsp_caller.mojo"
+    var f_target = ws_d + "/lsp_target.mojo"
+    var b_caller = _v17g_str_bytes("def main():\n    foo_helper()\n")
+    var b_target = _v17g_str_bytes("# header\n\ndef foo_helper():\n    pass\n")
+    assert_true(write_bytes(f_caller, b_caller))
+    assert_true(write_bytes(f_target, b_target))
+    var cd = CodeDrawer()
+    assert_true(cd.open_file(f_caller, 2) >= 0)
+    assert_true(cd.set_cursor(1, 5))
+    var def_rid = cd.lsp_request_definition()
+    assert_true(def_rid > 0 and len(cd.lsp.outbound_queue) >= 1, "#103: lsp_request_definition must enqueue request")
+    var loc_reply = lsp_frame_jsonrpc(
+        '{"jsonrpc":"2.0","id":'
+        + String(def_rid)
+        + ',"result":{"uri":"file://'
+        + f_target
+        + '","range":{"start":{"line":2,"character":4},"end":{"line":2,"character":14}}}}'
+    )
+    assert_true(cd.lsp_feed_bytes(_v17g_str_bytes(loc_reply)) >= 1)
+    assert_equal(cd.tabs[cd.active_tab].path, f_target, "#103: Location reply must jump to target file")
+    assert_equal(cd.tabs[cd.active_tab].cursor_line, 2)
+    assert_equal(cd.tabs[cd.active_tab].cursor_col, 4)
+
+    var def_rid2 = cd.lsp_request_definition()
+    var link_reply = lsp_frame_jsonrpc(
+        '{"jsonrpc":"2.0","id":'
+        + String(def_rid2)
+        + ',"result":[{"targetUri":"file://'
+        + f_caller
+        + '","targetSelectionRange":{"start":{"line":1,"character":2},"end":{"line":1,"character":12}}}]}'
+    )
+    assert_true(cd.lsp_feed_bytes(_v17g_str_bytes(link_reply)) >= 1)
+    assert_equal(cd.tabs[cd.active_tab].path, f_caller, "#103: LocationLink reply must jump back to caller file")
+    assert_equal(cd.tabs[cd.active_tab].cursor_line, 1)
+    assert_equal(cd.tabs[cd.active_tab].cursor_col, 2)
+
+    # 7. #105: Safe HTML escaping/script-safe JSON + single-pass mp4v render_product_reel
+    var xss_html = export_reel_preview_html(
+        'Hero"><script>alert(1)</script>',
+        '{"note":"a</script><script>x"}',
+    )
+    assert_true(xss_html.find("<script>alert(1)</script>") < 0, "#105: HTML title/h2 must escape XSS tags")
+    assert_true(xss_html.find("&lt;script&gt;alert(1)&lt;/script&gt;") >= 0)
+    assert_true(xss_html.find("</script><script>x") < 0, "#105: beats_json must escape </script> breakouts")
+    assert_true(xss_html.find("\\u003c/script\\u003e") >= 0)
+
+    var mp4v_rel = "v17g_single_pass_mp4v.mp4"
+    var mp4v_out = ws_d + "/" + mp4v_rel
+    _ = remove_file(mp4v_out)
+    var r_mp4v = srv_d.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":110,"method":"tools/call","params":{"name":"studio.render_product_reel","arguments":{"scene_path":"live","width":32,"height":24,"frames":4,"fps":12,"codec":"mp4v","mp4_with_audio":false,"mp4_out":"'
+        + mp4v_rel
+        + '"}}}',
+        st_d,
+        assets_d,
+        pool_d,
+    )
+    assert_true(r_mp4v.find('"isError":false') >= 0, "#105: single-pass mp4v studio.render_product_reel failed: " + r_mp4v)
+    assert_true(file_size(mp4v_out) > 100, "#105: single-pass mp4v output MP4 must be non-empty")
+    var mp4v_hdr = read_bytes(mp4v_out)
+    assert_true(
+        len(mp4v_hdr) > 8
+        and mp4v_hdr[4] == UInt8(ord("f"))
+        and mp4v_hdr[5] == UInt8(ord("t"))
+        and mp4v_hdr[6] == UInt8(ord("y"))
+        and mp4v_hdr[7] == UInt8(ord("p")),
+        "#105: single-pass mp4v output must start with valid MP4 ftyp box",
+    )
+    _ = remove_file(mp4v_out)
+    _ = remove_file(m_path)
+    _ = remove_file(f_caller)
+    _ = remove_file(f_target)
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
@@ -965,4 +1452,5 @@ def main() raises:
     test_v12g_per_pane_coop_acp_kimodo_ide_mcp()
     test_v13g_activation_and_deletion()
     test_v16g_last_mile_studio_9_of_10()
-    print("PASS: test_flint_v11g_studio_hardening (8/8)")
+    test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel()
+    print("PASS: test_flint_v11g_studio_hardening (9/9)")

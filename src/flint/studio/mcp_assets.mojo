@@ -10,7 +10,9 @@ from std.collections import List
 from std.math import abs, max, min
 from std.memory import bitcast
 from flint.ai.arena import ArenaReport, run_arena_benchmark
-from flint.assets.flpk_v3 import Handle
+from flint.assets.asset_ref import AssetRef
+from flint.assets.cooker_v2 import DEFAULT_COOK_CACHE_DIR, cook_workspace
+from flint.assets.flpk_v3 import ASSET_KIND_RAW, Handle
 from flint.assets.server import AssetServer, CookedMeshAsset
 from flint.ai.game_verify import GameVerifyReport, verify_agent_env
 from flint.ai.learning_envs import BigOWarehouseEnv, HarmonyChordBandEnv, PidRocketLanderEnv
@@ -39,8 +41,38 @@ from flint.assets.image import write_png
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote
 from flint.assets.model import NativeMesh, NativeModel
-from flint.core.math import Quat
-from flint.devtools.mcp_transport import _fmt_vec3_json, sanitize_output_path
+from flint.core.jobs import JobPool
+from flint.core.math import Quat, Vec3
+from flint.devtools.job_runner import JOB_KIND_COOK, JOB_KIND_TASK
+from flint.devtools.mcp_transport import (
+    MCP_COOK_WORKER_FLAG,
+    MCP_MAX_IMPORT_BYTES,
+    MCP_PENDING_COOK,
+    MCP_PENDING_PACKAGE,
+    _S_IFDIR,
+    _S_IFMT,
+    _abs_path_has_hidden_segment,
+    _cook_report_json,
+    _first_str_arg,
+    _fmt_vec3_json,
+    _has_forbidden_path_bytes,
+    _is_forbidden_abs_src,
+    _is_supported_asset_ext,
+    _lstat_mode_uid,
+    _normalize_abs_lexical,
+    _parse_quat_arg,
+    _parse_vec3_arg,
+    _resolve_packaged_flpk_name,
+    _resolve_workspace_root,
+    _sanitize_workspace_path,
+    _sanitize_workspace_rel_and_abs,
+    _split_and_reject_dotdot,
+    _strip_trailing_slashes,
+    sanitize_output_path,
+)
+from flint.ecs.world import Entity
+from flint.scene.scene import Prefab, PrefabInstanceComponent, load_flprefab_bytes
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, PrevGlobalTransform
 from flint.procedural.shapes import (
     box as proc_box,
     cone as proc_cone,
@@ -69,16 +101,27 @@ from flint.assets.sfm_io import (
 from flint.assets.virtual_mesh_dag import build_virtual_mesh_dag, validate_virtual_mesh_dag
 from flint.assets.virtual_mesh_pack import pack_flvm
 from flint.camera.spline_sequencer import build_waterfront_flyover_path
-from flint.core.math import Vec3
-from flint.devtools.mcp_transport import (
-    _sanitize_workspace_path,
-)
 from flint.platform.os import (
+    env_value,
+    file_size,
+    is_directory,
+    is_symlink,
+    list_directory,
     make_dirs,
     parent_directory,
     read_bytes,
     write_bytes,
     write_file_durable,
+)
+from flint.devtools.safe_fs import (
+    SAFE_FS_MISSING,
+    SAFE_FS_NOT_REGULAR,
+    SAFE_FS_OK,
+    SAFE_FS_TOO_LARGE,
+    ConfinedPath,
+    read_agent_file,
+    resolve_confined_path,
+    write_confined_durable_bytes,
 )
 from flint.procedural.brep import BRepSolid, brep_to_mesh, cad_preset_by_name
 from flint.procedural.brep_assembly import BRepAssembly
@@ -159,10 +202,17 @@ from flint.studio.exploded_view import (
     scene_or_glb_to_explainer_deck,
 )
 from flint.studio.motion_revision import revise_motion_asset
-from flint.studio.render_reel import ReelConfig, render_product_reel, render_reel_frame
+from flint.studio.render_reel import ReelConfig, render_product_reel
 from flint.studio.revision_artifacts import publish_revision_artifact, revision_digest
-from flint.studio.studio_app import FlintStudioState
-from flint.studio.video_render import VideoRenderConfig, render_programmatic_video, write_mp4_video
+from flint.studio.studio_app import (
+    PIE_STOPPED,
+    TX_SPAWN_ENTITY,
+    FlintStudioState,
+    StudioEntityMetaComponent,
+    StudioStyleComponent,
+    _resolve_flint_launcher_path,
+)
+from flint.studio.video_render import VideoRenderConfig, render_programmatic_video
 from flint.vfx.asset_bank import VfxAssetBank
 from flint.vfx.effect_tree import EffectTree
 from flint.vfx.executor import evaluate_vfx_checklist, execute_effect_tree
@@ -1376,20 +1426,10 @@ def dispatch_mcp_assets_tool(
                 html_p,
                 String(""),
                 String(""),
-                mp4_p if use_avc1 else String(""),
+                mp4_p,
                 mp4_with_audio=mp4_with_audio,
+                use_avc1=use_avc1,
             )
-            if (not use_avc1) and mp4_p.byte_length() > 0:
-                var pdir = parent_directory(mp4_p)
-                if pdir.byte_length() > 0:
-                    _ = make_dirs(pdir)
-                var mp4v_frames = List[List[UInt32]](capacity=frames)
-                for fi in range(frames):
-                    var t = Float32(fi) / Float32(max(1, frames - 1))
-                    mp4v_frames.append(render_reel_frame(src_mesh, t, w, h))
-                var mres = write_mp4_video(mp4_p, mp4v_frames, w, h, fps, 80)
-                rres.wrote_mp4 = mres[0]
-                rres.mp4_bytes = mres[1]
             return (
                 True,
                 False,
@@ -1608,20 +1648,10 @@ def dispatch_mcp_assets_tool(
             html_p,
             beats_p,
             tl_p,
-            mp4_p if use_avc1 else String(""),
+            mp4_p,
             mp4_with_audio=mp4_with_audio,
+            use_avc1=use_avc1,
         )
-        if (not use_avc1) and mp4_p.byte_length() > 0:
-            var pdir = parent_directory(mp4_p)
-            if pdir.byte_length() > 0:
-                _ = make_dirs(pdir)
-            var mp4v_frames = List[List[UInt32]](capacity=frames)
-            for fi in range(frames):
-                var t = Float32(fi) / Float32(max(1, frames - 1))
-                mp4v_frames.append(render_reel_frame(src_mesh, t, w, h))
-            var mres = write_mp4_video(mp4_p, mp4v_frames, w, h, fps, 80)
-            rres.wrote_mp4 = mres[0]
-            rres.mp4_bytes = mres[1]
         return (
             True,
             False,
@@ -1999,3 +2029,588 @@ def dispatch_mcp_assets_tool(
             + ',"wrote_png":' + ("true" if w_png else "false") + "}",
         )
     return (False, False, "")
+
+
+struct McpAssetsAsyncJobSpec(Copyable, Movable):
+    """Deferred async child-process job request returned by `dispatch_mcp_assets_io_tool`
+    so `McpServerV2` can start socket-safe background cook/package jobs without coupling (`#089`)."""
+    var needed: Bool
+    var pending_kind: Int
+    var job_kind: Int
+    var title: String
+    var argv: List[String]
+    var cwd: String
+    var rel_out: String
+    var abs_out: String
+    var extra_json: String
+
+    def __init__(out self):
+        self.needed = False
+        self.pending_kind = 0
+        self.job_kind = 0
+        self.title = String("")
+        self.argv = List[String]()
+        self.cwd = String("")
+        self.rel_out = String("")
+        self.abs_out = String("")
+        self.extra_json = String("")
+
+    def __init__(out self, *, copy: Self):
+        self.needed = copy.needed
+        self.pending_kind = copy.pending_kind
+        self.job_kind = copy.job_kind
+        self.title = copy.title
+        self.argv = copy.argv.copy()
+        self.cwd = copy.cwd
+        self.rel_out = copy.rel_out
+        self.abs_out = copy.abs_out
+        self.extra_json = copy.extra_json
+
+
+def mcp_package_result_json(studio: FlintStudioState, abs_out: String, rel_out: String, extra: String) -> String:
+    var manifest_path = abs_out + "/MANIFEST.txt"
+    var run_sh_path = abs_out + "/run.sh"
+    var pack_name = _resolve_packaged_flpk_name(manifest_path)
+    var flpk_path = (abs_out + "/" + pack_name) if pack_name.byte_length() > 0 else String("")
+    var has_flpk = flpk_path.byte_length() > 0 and file_size(flpk_path) > 0
+    return (
+        '{"ok":true,"output_dir":' + json_quote(rel_out)
+        + ',"abs_output_dir":' + json_quote(abs_out)
+        + ',"run_sh":' + json_quote(run_sh_path)
+        + ',"has_assets_flpk":' + ("true" if has_flpk else "false")
+        + ',"assets_flpk":' + json_quote(flpk_path if has_flpk else String(""))
+        + ',"manifest":' + json_quote(manifest_path if file_size(manifest_path) > 0 else String(""))
+        + extra
+        + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}"
+    )
+
+
+@no_inline
+def dispatch_mcp_assets_io_tool(
+    tool_name: String,
+    doc: JsonDocument,
+    args_node: Int,
+    workspace_root: String,
+    active_client_key: Int,
+    cook_helper_exe: String,
+    import_allow_dirs: List[String],
+    mut studio: FlintStudioState,
+    mut assets: AssetServer,
+    mut pool: JobPool,
+) -> Tuple[Bool, Bool, String, McpAssetsAsyncJobSpec]:
+    """Extracted asset-IO domain handlers (`assets.list_and_cook`, `asset.import`, `asset.list`,
+    `prefab.spawn`, `project.package`) moved out of `studio_mcp_handlers.mojo` (`#089`)."""
+    var no_async = McpAssetsAsyncJobSpec()
+
+    # 1. assets.list_and_cook (strictly sandboxed inside `workspace_root`)
+    if tool_name == "assets.list_and_cook":
+        var raw_src_dir = doc.text(doc.object_get(args_node, "source_dir"), "")
+        var raw_out_flpk = doc.text(doc.object_get(args_node, "output_flpk"), "")
+        var raw_c_dir = doc.text(doc.object_get(args_node, "cache_dir"), DEFAULT_COOK_CACHE_DIR)
+        var force_c = doc.boolean(doc.object_get(args_node, "force_recook"), False)
+
+        var cook_json = String("null")
+        if raw_out_flpk.byte_length() > 0 or raw_src_dir.byte_length() > 0:
+            if raw_src_dir.byte_length() == 0 or raw_out_flpk.byte_length() == 0:
+                return (True, True, '{"ok":false,"error":"both source_dir and output_flpk are required when cooking"}', no_async^)
+            var src_dir: String
+            var out_flpk: String
+            var c_dir: String
+            try:
+                src_dir = _sanitize_workspace_path(workspace_root, raw_src_dir, allow_root_dir=True)
+                out_flpk = sanitize_output_path(workspace_root, raw_out_flpk)
+                c_dir = _sanitize_workspace_path(workspace_root, raw_c_dir, allow_root_dir=False)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected cook path: " + String(e)) + "}", no_async^)
+
+            if active_client_key != 0:
+                var cargv = List[String]()
+                if cook_helper_exe.byte_length() > 0 and file_size(cook_helper_exe) > 0:
+                    cargv.append(cook_helper_exe)
+                    cargv.append(String(MCP_COOK_WORKER_FLAG))
+                    cargv.append(src_dir)
+                    cargv.append(out_flpk)
+                    cargv.append(c_dir)
+                    cargv.append("1" if force_c else "0")
+                elif not force_c:
+                    var launcher_c = _resolve_flint_launcher_path()
+                    var pack_bin = String("")
+                    if launcher_c.byte_length() > 0:
+                        pack_bin = parent_directory(parent_directory(launcher_c)) + "/build/flint-pack"
+                    if pack_bin.byte_length() > 0 and file_size(pack_bin) > 0:
+                        cargv.append(pack_bin)
+                        cargv.append("--cook")
+                        cargv.append(src_dir)
+                        cargv.append(out_flpk)
+                        cargv.append("--cache-dir")
+                        cargv.append(c_dir)
+                if len(cargv) > 0:
+                    var req = McpAssetsAsyncJobSpec()
+                    req.needed = True
+                    req.pending_kind = MCP_PENDING_COOK
+                    req.job_kind = JOB_KIND_COOK
+                    req.title = String("assets.cook")
+                    req.argv = cargv^
+                    req.cwd = workspace_root
+                    req.rel_out = raw_out_flpk
+                    req.abs_out = out_flpk
+                    req.extra_json = String("")
+                    return (True, False, String(""), req^)
+            var rep = cook_workspace(src_dir, out_flpk, pool, cache_dir=c_dir, force_recook=force_c)
+            if rep.ok:
+                _ = assets.mount_flpk(out_flpk)
+            cook_json = _cook_report_json(rep)
+
+        return (
+            True,
+            False,
+            '{"ok":true,"mounted_archives":' + String(len(assets.mounts))
+            + ',"live_meshes":' + String(assets.meshes.live_count)
+            + ',"live_textures":' + String(assets.textures.live_count)
+            + ',"resident_bytes":' + String(assets.total_resident_bytes())
+            + ',"hot_reloads":' + String(assets.hot_reloads_applied)
+            + ',"cook_report":' + cook_json + "}",
+            no_async^,
+        )
+
+    # 2. asset.import
+    if tool_name == "asset.import":
+        var raw_src = _first_str_arg(doc, args_node, "source_path", "src_path", "path")
+        var raw_dst = _first_str_arg(doc, args_node, "dest_path", "rel_path", "target_path")
+        if raw_src.byte_length() == 0:
+            return (True, True, '{"ok":false,"error":"source_path or path is required"}', no_async^)
+        if _has_forbidden_path_bytes(raw_src):
+            return (True, True, '{"ok":false,"error":"forbidden byte in source path"}', no_async^)
+        try:
+            _ = _split_and_reject_dotdot(raw_src)
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected source_path: " + String(e)) + "}", no_async^)
+
+        if raw_dst.byte_length() == 0:
+            if raw_src.startswith("/"):
+                return (True, True, '{"ok":false,"error":"dest_path is required when importing from absolute source_path"}', no_async^)
+            raw_dst = raw_src
+
+        var abs_dst: String
+        var rel_dst: String
+        try:
+            var san_dst = _sanitize_workspace_rel_and_abs(workspace_root, raw_dst, allow_root_dir=False)
+            abs_dst = san_dst[0]
+            rel_dst = san_dst[1]
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected dest_path: " + String(e)) + "}", no_async^)
+
+        var lower_dst = FlintStudioState._ascii_lower(rel_dst)
+        if not _is_supported_asset_ext(lower_dst):
+            return (True, True, '{"ok":false,"error":' + json_quote("invalid destination asset extension: " + rel_dst) + "}", no_async^)
+
+        var abs_src: String
+        var src_root = workspace_root
+        if raw_src.startswith("/"):
+            if _is_forbidden_abs_src(raw_src):
+                return (True, True, '{"ok":false,"error":"forbidden system source path rejected"}', no_async^)
+            abs_src = _normalize_abs_lexical(raw_src)
+            if _is_forbidden_abs_src(abs_src) or _abs_path_has_hidden_segment(abs_src):
+                return (True, True, '{"ok":false,"error":"forbidden system source path rejected"}', no_async^)
+            var lower_src = FlintStudioState._ascii_lower(abs_src)
+            if not _is_supported_asset_ext(lower_src):
+                return (True, True, '{"ok":false,"error":"invalid source asset extension"}', no_async^)
+            var ws_abs = workspace_root
+            try:
+                ws_abs = _resolve_workspace_root(workspace_root)[0]
+            except:
+                pass
+            var found_root = abs_src.startswith(_strip_trailing_slashes(ws_abs) + "/")
+            if found_root:
+                src_root = ws_abs
+            else:
+                for di in range(len(import_allow_dirs)):
+                    ref ad = import_allow_dirs[di]
+                    if abs_src.startswith(ad + "/") or ad == "/":
+                        src_root = ad
+                        found_root = True
+                        break
+            if not found_root:
+                return (
+                    True,
+                    True,
+                    '{"ok":false,"error":"source_path is outside the workspace and the import allow-list (FLINT_MCP_IMPORT_DIRS)"}',
+                    no_async^,
+                )
+        else:
+            try:
+                var san_src = _sanitize_workspace_rel_and_abs(workspace_root, raw_src, allow_root_dir=False)
+                abs_src = san_src[0]
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected source_path: " + String(e)) + "}", no_async^)
+
+        var src_read = read_agent_file(src_root, abs_src if raw_src.startswith("/") else raw_src, MCP_MAX_IMPORT_BYTES)
+        if src_read[0] == SAFE_FS_MISSING:
+            return (True, True, '{"ok":false,"error":"source asset file not found"}', no_async^)
+        if src_read[0] == SAFE_FS_NOT_REGULAR:
+            return (True, True, '{"ok":false,"error":"source path must be a regular non-symlink file"}', no_async^)
+        if src_read[0] == SAFE_FS_TOO_LARGE:
+            return (True, True, '{"ok":false,"error":"source asset is too large to import"}', no_async^)
+        if src_read[0] != SAFE_FS_OK:
+            return (True, True, '{"ok":false,"error":' + json_quote("source_path rejected: " + src_read[2]) + "}", no_async^)
+        var raw_data = src_read[1].copy()
+        var vres = FlintStudioState._validate_asset_payload(lower_dst, raw_data)
+        if not vres[0]:
+            return (True, True, '{"ok":false,"error":' + json_quote("asset validation failed: " + vres[1]) + "}", no_async^)
+
+        if abs_src != abs_dst:
+            var dst_cp: ConfinedPath
+            try:
+                dst_cp = resolve_confined_path(workspace_root, rel_dst)
+            except e:
+                return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected dest_path: " + String(e)) + "}", no_async^)
+            var wr = write_confined_durable_bytes(dst_cp, raw_data)
+            if not wr[0]:
+                return (True, True, '{"ok":false,"error":' + json_quote("failed to write imported asset: " + wr[1]) + "}", no_async^)
+
+        if assets.loose_root.byte_length() == 0:
+            assets.loose_root = workspace_root
+        assets.index_loose_directory()
+        _ = assets._hot_reload_path(rel_dst)
+        var app_srv = studio.app.resources.get_ptr_mut[AssetServer]()
+        if app_srv:
+            if app_srv.value()[].loose_root.byte_length() == 0:
+                app_srv.value()[].loose_root = workspace_root
+            app_srv.value()[].index_loose_directory()
+            _ = app_srv.value()[]._hot_reload_path(rel_dst)
+        studio.asset_browser_scanned = False
+
+        var kind = FlintStudioState._asset_kind_for_ext(lower_dst)
+        var aref = AssetRef.from_path(rel_dst, kind)
+        return (
+            True,
+            False,
+            '{"ok":true,"rel_path":' + json_quote(rel_dst)
+            + ',"path":' + json_quote(rel_dst)
+            + ',"bytes":' + String(len(raw_data))
+            + ',"asset_ref":' + aref.write_json() + "}",
+            no_async^,
+        )
+
+    # 3. asset.list
+    if tool_name == "asset.list":
+        var raw_dir = doc.text(doc.object_get(args_node, "dir"), "assets")
+        if raw_dir.byte_length() == 0:
+            raw_dir = "assets"
+        var abs_dir: String
+        var rel_dir: String
+        try:
+            var san_dir = _sanitize_workspace_rel_and_abs(workspace_root, raw_dir, allow_root_dir=True)
+            abs_dir = san_dir[0]
+            rel_dir = san_dir[1]
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected dir: " + String(e)) + "}", no_async^)
+
+        if not is_directory(abs_dir, follow_symlinks=False):
+            return (True, False, '{"ok":true,"count":0,"assets":[]}', no_async^)
+
+        var found_rels = List[String]()
+        var dir_stack = List[String]()
+        var rel_stack = List[String]()
+        var depth_stack = List[Int]()
+        dir_stack.append(abs_dir)
+        rel_stack.append(rel_dir)
+        depth_stack.append(0)
+        while len(dir_stack) > 0:
+            var cur_d = dir_stack.pop()
+            var cur_r = rel_stack.pop()
+            var cur_depth = depth_stack.pop()
+            var names = list_directory(cur_d)
+            for nm in names:
+                if (
+                    nm == "."
+                    or nm == ".."
+                    or nm == ".git"
+                    or nm == "build"
+                    or nm == ".pixi"
+                    or nm == "__pycache__"
+                    or nm == ".agents"
+                    or nm == "scenes"
+                    or nm == "flint.toml"
+                    or nm.endswith(".flmeta")
+                ):
+                    continue
+                var full = cur_d + "/" + nm
+                if is_symlink(full):
+                    continue
+                var rpath = (cur_r + "/" + nm) if cur_r.byte_length() > 0 else nm
+                if is_directory(full, follow_symlinks=False):
+                    if cur_depth < 16:
+                        dir_stack.append(full)
+                        rel_stack.append(rpath)
+                        depth_stack.append(cur_depth + 1)
+                else:
+                    var low_nm = FlintStudioState._ascii_lower(nm)
+                    if (
+                        _is_supported_asset_ext(low_nm)
+                        and not low_nm.endswith(".flscn")
+                        and not low_nm.endswith(".flscnb")
+                        and not low_nm.endswith(".flscene")
+                    ):
+                        found_rels.append(rpath)
+
+        for i in range(1, len(found_rels)):
+            var k = found_rels[i]
+            var j = i - 1
+            while j >= 0 and found_rels[j] > k:
+                found_rels[j + 1] = found_rels[j]
+                j -= 1
+            found_rels[j + 1] = k
+
+        var arr_json = String("[")
+        for i in range(len(found_rels)):
+            if i > 0:
+                arr_json += ","
+            var rp = found_rels[i]
+            var sz = file_size(workspace_root + "/" + rp)
+            arr_json += (
+                '{"rel_path":' + json_quote(rp)
+                + ',"path":' + json_quote(rp)
+                + ',"bytes":' + String(max(0, sz)) + "}"
+            )
+        arr_json += "]"
+        return (
+            True,
+            False,
+            '{"ok":true,"count":' + String(len(found_rels))
+            + ',"assets":' + arr_json + "}",
+            no_async^,
+        )
+
+    # 4. prefab.spawn
+    if tool_name == "prefab.spawn":
+        if studio.pie.mode != PIE_STOPPED:
+            return (True, True, '{"ok":false,"error":"prefab.spawn requires PIE to be stopped (PIE is active)"}', no_async^)
+        var raw_pf = _first_str_arg(doc, args_node, "prefab_path", "path", "asset_path")
+        if raw_pf.byte_length() == 0:
+            return (True, True, '{"ok":false,"error":"prefab_path string is required"}', no_async^)
+        var p_node = doc.object_get(args_node, "position")
+        var r_node = doc.object_get(args_node, "rotation")
+        var s_node = doc.object_get(args_node, "scale")
+        var p_res = _parse_vec3_arg(doc, p_node, Vec3(0.0, 0.0, 0.0))
+        var r_res = _parse_quat_arg(doc, r_node, Quat(0.0, 0.0, 0.0, 1.0))
+        var s_res = _parse_vec3_arg(doc, s_node, Vec3(1.0, 1.0, 1.0))
+        if not (p_res[0] and r_res[0] and s_res[0]):
+            return (True, True, '{"ok":false,"error":"invalid transform argument in prefab.spawn"}', no_async^)
+
+        var abs_pf: String
+        var rel_pf: String
+        try:
+            var san_pf = _sanitize_workspace_rel_and_abs(workspace_root, raw_pf, allow_root_dir=False)
+            abs_pf = san_pf[0]
+            rel_pf = san_pf[1]
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected prefab_path: " + String(e)) + "}", no_async^)
+
+        var ls = _lstat_mode_uid(abs_pf)
+        if not ls[0] or (ls[1] & _S_IFMT) != UInt32(0o100000):
+            return (True, True, '{"ok":false,"error":"prefab file not found"}', no_async^)
+        var raw_bytes = read_bytes(abs_pf)
+        if len(raw_bytes) == 0:
+            return (True, True, '{"ok":false,"error":"empty prefab file"}', no_async^)
+        var pf: Prefab
+        try:
+            pf = load_flprefab_bytes(raw_bytes)
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("invalid .flprefab payload: " + String(e)) + "}", no_async^)
+        if len(pf.nodes) == 0:
+            return (True, True, '{"ok":false,"error":"prefab contains zero nodes"}', no_async^)
+
+        var before_blob = studio._capture_world_blob()
+        var prev_ids = studio.selected_entity_ids.copy()
+        var prev_primary = studio.selected_entity_id
+        var prev_anchor = studio.selection_anchor_id
+        var spawned: List[Entity]
+        try:
+            spawned = pf.instantiate(studio.app.world, studio.registry)
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("prefab instantiate failed: " + String(e)) + "}", no_async^)
+        if len(spawned) == 0:
+            return (True, True, '{"ok":false,"error":"prefab instantiated zero entities"}', no_async^)
+
+        var pf_ref = AssetRef.from_path(rel_pf, ASSET_KIND_RAW)
+        var aff = List[Int]()
+        var eids_json = String("[")
+        for si in range(len(spawned)):
+            var se = spawned[si]
+            var seid = Int(se.index)
+            aff.append(seid)
+            if si > 0:
+                eids_json += ","
+            eids_json += String(seid)
+            var nname = pf.nodes[si].name if si < len(pf.nodes) else (pf.name + "_" + String(si))
+            if not studio.app.world.has[StudioEntityMetaComponent](se):
+                _ = studio.app.world.insert[StudioEntityMetaComponent](se, StudioEntityMetaComponent(name=nname))
+            if not studio.app.world.has[StudioStyleComponent](se):
+                _ = studio.app.world.insert[StudioStyleComponent](se, StudioStyleComponent())
+            if si < len(pf.nodes) and pf.nodes[si].parent_slot < 0:
+                var lt_opt = studio.app.world.get_ptr_mut[LocalTransform](se)
+                if lt_opt:
+                    if p_node >= 0:
+                        lt_opt.value()[unsafe_offset=0].translation = p_res[1]
+                    if r_node >= 0:
+                        lt_opt.value()[unsafe_offset=0].rotation = r_res[1]
+                    if s_node >= 0:
+                        lt_opt.value()[unsafe_offset=0].scale = s_res[1]
+                else:
+                    _ = studio.app.world.insert[LocalTransform](se, LocalTransform(p_res[1], r_res[1], s_res[1]))
+            var lt_cur = studio.app.world.get[LocalTransform](se) if studio.app.world.has[LocalTransform](se) else LocalTransform()
+            var gt_cur = GlobalTransform.from_local(lt_cur)
+            if not studio.app.world.has[GlobalTransform](se):
+                _ = studio.app.world.insert[GlobalTransform](se, gt_cur.copy())
+            if not studio.app.world.has[PrevGlobalTransform](se):
+                _ = studio.app.world.insert[PrevGlobalTransform](se, PrevGlobalTransform(gt_cur^))
+            if si == 0:
+                var pf_cur = studio.app.world.get_ptr_mut[PrefabInstanceComponent](se)
+                if pf_cur:
+                    pf_cur.value()[unsafe_offset=0].prefab_ref = pf_ref.copy()
+                else:
+                    _ = studio.app.world.insert[PrefabInstanceComponent](se, PrefabInstanceComponent(pf.name, pf_ref.copy(), 0))
+        eids_json += "]"
+
+        var root_eid = Int(spawned[0].index)
+        studio._sync_ecs_and_physics()
+        studio._record_world_tx(
+            TX_SPAWN_ENTITY, root_eid, aff^, before_blob^, prev_ids, prev_primary, prev_anchor, "MCP Spawn Prefab " + pf.name
+        )
+        return (
+            True,
+            False,
+            '{"ok":true,"entity_id":' + String(root_eid)
+            + ',"entity_ids":' + eids_json
+            + ',"name":' + json_quote(pf.name)
+            + ',"prefab_path":' + json_quote(rel_pf)
+            + ',"state_hash":' + json_quote(String(studio.state_hash())) + "}",
+            no_async^,
+        )
+
+    # 5. project.package
+    if tool_name == "project.package":
+        if studio.pie.mode != PIE_STOPPED:
+            return (True, True, '{"ok":false,"error":"project.package requires PIE to be stopped (PIE is active)"}', no_async^)
+        if args_node >= 0 and doc.nodes[args_node].kind != 5:
+            return (True, True, '{"ok":false,"error":"arguments must be a JSON object"}', no_async^)
+
+        var raw_out = String("dist/package")
+        var out_node = doc.object_get(args_node, "output_dir") if args_node >= 0 else -1
+        if out_node < 0 and args_node >= 0:
+            out_node = doc.object_get(args_node, "out_dir")
+        if out_node >= 0:
+            if doc.nodes[out_node].kind != 3:
+                return (True, True, '{"ok":false,"error":"output_dir must be a string"}', no_async^)
+            raw_out = doc.text(out_node, "")
+            if raw_out.byte_length() == 0:
+                return (True, True, '{"ok":false,"error":"output_dir must be non-empty"}', no_async^)
+
+        var abs_out: String
+        var rel_out: String
+        try:
+            var san = _sanitize_workspace_rel_and_abs(workspace_root, raw_out, allow_root_dir=False)
+            abs_out = san[0]
+            rel_out = san[1]
+        except e:
+            return (True, True, '{"ok":false,"error":' + json_quote("sandbox rejected output_dir: " + String(e)) + "}", no_async^)
+
+        var ls = _lstat_mode_uid(abs_out)
+        if ls[0] and (ls[1] & _S_IFMT) != _S_IFDIR:
+            return (True, True, '{"ok":false,"error":"output_dir exists and is not a directory"}', no_async^)
+
+        var profile = String("")
+        var prof_node = doc.object_get(args_node, "profile") if args_node >= 0 else -1
+        if prof_node >= 0:
+            if doc.nodes[prof_node].kind != 3:
+                return (True, True, '{"ok":false,"error":"profile must be a string"}', no_async^)
+            profile = doc.text(prof_node, "")
+            if profile.byte_length() > 0 and not FlintStudioState._is_valid_profile_name(profile):
+                return (True, True, '{"ok":false,"error":"invalid profile name"}', no_async^)
+
+        var loose_assets = False
+        var loose_node = doc.object_get(args_node, "loose_assets") if args_node >= 0 else -1
+        if loose_node >= 0:
+            if doc.nodes[loose_node].kind != 1:
+                return (True, True, '{"ok":false,"error":"loose_assets must be a boolean"}', no_async^)
+            loose_assets = doc.boolean(loose_node, False)
+
+        var target = String("")
+        var tgt_node = doc.object_get(args_node, "target") if args_node >= 0 else -1
+        if tgt_node >= 0:
+            if doc.nodes[tgt_node].kind != 3:
+                return (True, True, '{"ok":false,"error":"target must be a string"}', no_async^)
+            target = doc.text(tgt_node, "")
+            if target.byte_length() > 0:
+                if profile.byte_length() > 0:
+                    return (True, True, '{"ok":false,"error":"cannot specify both profile and target"}', no_async^)
+                if _has_forbidden_path_bytes(target) or target.startswith("-") or target.startswith("/") or target.find("..") >= 0:
+                    return (True, True, '{"ok":false,"error":"invalid target"}', no_async^)
+                var is_shorthand = (
+                    target == "spark"
+                    or target == "world"
+                    or target == "studio"
+                    or target == "cycles"
+                    or target == "kms"
+                    or target == "kms3d"
+                )
+                if not is_shorthand:
+                    try:
+                        _ = _sanitize_workspace_rel_and_abs(workspace_root, target, allow_root_dir=False)
+                    except e:
+                        return (True, True, '{"ok":false,"error":' + json_quote("invalid target: " + String(e)) + "}", no_async^)
+
+        var extra = (
+            ',"profile":' + json_quote(profile)
+            + ',"loose_assets":' + ("true" if loose_assets else "false")
+        )
+        if active_client_key != 0:
+            var proj = studio.project_root if studio.project_root.byte_length() > 0 else env_value("FLINT_STUDIO_PROJECT")
+            while proj.byte_length() > 1 and proj.endswith("/"):
+                var proj_trim = String(proj[byte = 0 : proj.byte_length() - 1])
+                proj = proj_trim^
+            if proj.byte_length() == 0 or not is_directory(proj):
+                return (True, True, '{"ok":false,"error":"no valid project_root is open"}', no_async^)
+            if target.byte_length() == 0 and file_size(proj + "/flint.toml") < 0:
+                return (True, True, '{"ok":false,"error":' + json_quote("project flint.toml not found in " + proj) + "}", no_async^)
+            var launcher = _resolve_flint_launcher_path()
+            if launcher.byte_length() == 0:
+                return (True, True, '{"ok":false,"error":"could not locate tools/flint.sh launcher"}', no_async^)
+            var pargv = List[String]()
+            pargv.append("/bin/bash")
+            pargv.append(launcher)
+            pargv.append("package")
+            pargv.append("--out")
+            pargv.append(abs_out)
+            if profile.byte_length() > 0:
+                pargv.append("--profile")
+                pargv.append(profile)
+            if loose_assets:
+                pargv.append("--loose-assets")
+            if target.byte_length() > 0:
+                pargv.append("--target")
+                pargv.append(target)
+            var req = McpAssetsAsyncJobSpec()
+            req.needed = True
+            req.pending_kind = MCP_PENDING_PACKAGE
+            req.job_kind = JOB_KIND_TASK
+            req.title = String("project.package")
+            req.argv = pargv^
+            req.cwd = proj
+            req.rel_out = rel_out
+            req.abs_out = abs_out
+            req.extra_json = extra
+            return (True, False, String(""), req^)
+
+        var res = studio.package_project(
+            output_dir=abs_out,
+            profile=profile,
+            loose_assets=loose_assets,
+            target=target,
+        )
+        if not res[0]:
+            return (True, True, '{"ok":false,"error":' + json_quote(res[1]) + "}", no_async^)
+        return (True, False, mcp_package_result_json(studio, abs_out, rel_out, extra), no_async^)
+
+    return (False, False, "", no_async^)

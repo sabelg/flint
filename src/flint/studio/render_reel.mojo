@@ -21,7 +21,12 @@ from flint.assets.model import NativeMesh
 from flint.core.math import Vec3
 from flint.platform.os import make_dirs, parent_directory, write_file_durable
 from flint.sketch.stage_capture import write_animated_gif
-from flint.studio.mp4_muxer import Mp4StreamWriter
+from flint.studio.mp4_muxer import (
+    Jpeg420EncoderContext,
+    Mp4StreamWriter,
+    mux_mp4_mjpeg_frames,
+    write_mp4_bytes_durable,
+)
 from flint.studio.video_render import synthesize_beat_pcm_slice_i16, write_y4m_video
 
 
@@ -686,18 +691,77 @@ struct ReelRenderResult(Copyable, Movable):
         self.beats_json = "{}"
 
 
+def _html_escape(s: String) -> String:
+    """Escapes HTML special characters so untrusted reel names cannot inject markup or scripts (`#105`)."""
+    var b = s.as_bytes()
+    var out = List[UInt8](capacity=len(b) + 16)
+    for i in range(len(b)):
+        var c = b[i]
+        if c == UInt8(38):  # '&'
+            for ch in String("&amp;").as_bytes():
+                out.append(ch)
+        elif c == UInt8(60):  # '<'
+            for ch in String("&lt;").as_bytes():
+                out.append(ch)
+        elif c == UInt8(62):  # '>'
+            for ch in String("&gt;").as_bytes():
+                out.append(ch)
+        elif c == UInt8(34):  # '"'
+            for ch in String("&quot;").as_bytes():
+                out.append(ch)
+        elif c == UInt8(39):  # '\''
+            for ch in String("&#39;").as_bytes():
+                out.append(ch)
+        else:
+            out.append(c)
+    return String(unsafe_from_utf8=out)
+
+
+def _script_safe_json(s: String) -> String:
+    """Makes embedded JSON safe inside an inline `<script>` tag (`</script>`, `<!--`, U+2028/U+2029, `#105`)."""
+    var b = s.as_bytes()
+    var n = len(b)
+    var out = List[UInt8](capacity=n + 16)
+    var i = 0
+    while i < n:
+        var c = b[i]
+        if c == UInt8(60):  # '<' -> \u003c
+            for ch in String("\\u003c").as_bytes():
+                out.append(ch)
+            i += 1
+        elif c == UInt8(62):  # '>' -> \u003e
+            for ch in String("\\u003e").as_bytes():
+                out.append(ch)
+            i += 1
+        elif c == UInt8(38):  # '&' -> \u0026
+            for ch in String("\\u0026").as_bytes():
+                out.append(ch)
+            i += 1
+        elif c == UInt8(0xE2) and i + 2 < n and b[i + 1] == UInt8(0x80) and (b[i + 2] == UInt8(0xA8) or b[i + 2] == UInt8(0xA9)):
+            var rep = String("\\u2028") if b[i + 2] == UInt8(0xA8) else String("\\u2029")
+            for ch in rep.as_bytes():
+                out.append(ch)
+            i += 3
+        else:
+            out.append(c)
+            i += 1
+    return String(unsafe_from_utf8=out)
+
+
 def export_reel_preview_html(name: String, beats_json: String) -> String:
+    var safe_name = _html_escape(name)
+    var safe_beats = _script_safe_json(beats_json)
     return (
         "<!DOCTYPE html><html lang='en'><head><meta charset='utf-8'/>"
-        + "<title>Flint 3D Render Reel — " + name + "</title>"
+        + "<title>Flint 3D Render Reel — " + safe_name + "</title>"
         + "<style>body{margin:0;background:#121318;color:#eef1f6;font-family:system-ui,sans-serif;padding:24px}"
         + ".bar{display:flex;gap:10px;margin:14px 0}.pill{padding:6px 12px;border-radius:999px;background:#232632;border:1px solid #353a4d;font-size:13px}"
         + "pre{background:#181a22;padding:14px;border-radius:10px;overflow:auto;font-size:12px}</style></head><body>"
-        + "<h2>Flint 3D Render Reel: " + name + "</h2>"
+        + "<h2>Flint 3D Render Reel: " + safe_name + "</h2>"
         + "<div class='bar'><span class='pill'>Pass 0: Coral Light-Box</span><span class='pill'>Pass 1: Mono Mirror</span>"
-        + "<span class='pill'>Pass 2: Scan-Line Finish Swap</span><span class='pill'>Pass 3: Wireframe -> Dust -> Solid</span></div>"
+        + "<span class='pill'>Pass 2: Scan-Line Finish Swap</span><span class='pill'>Pass 3: Wireframe -&gt; Dust -&gt; Solid</span></div>"
         + "<h3>Beat-Sheet Telemetry</h3><pre id='beats'></pre>"
-        + "<script>const B=" + beats_json + ";document.getElementById('beats').textContent=JSON.stringify(B,null,2);</script>"
+        + "<script>const B=" + safe_beats + ";document.getElementById('beats').textContent=JSON.stringify(B,null,2);</script>"
         + "</body></html>"
     )
 
@@ -816,13 +880,17 @@ def render_product_reel(
     mp4_out: String = "",
     mp4_with_audio: Bool = True,
     mp4_qp: Int = 26,
+    use_avc1: Bool = True,
 ) -> ReelRenderResult:
-    """Renders all 4 product-reel passes, streams H.264/AVC MP4 via `Mp4StreamWriter` in O(1) frame RAM,
-    analyzes beats/cuts incrementally, and writes requested outputs."""
+    """Renders all 4 product-reel passes in a single pass, streaming either H.264/AVC MP4
+    (`use_avc1=True`, `Mp4StreamWriter`) or MJPEG-in-MP4 (`use_avc1=False`, `Jpeg420EncoderContext`),
+    analyzing beats/cuts incrementally, and writing requested outputs (`#105`)."""
     var res = ReelRenderResult()
     var need_all_frames = gif_out.byte_length() > 0 or y4m_out.byte_length() > 0
     var effective_mp4_out = mp4_out if mp4_out.byte_length() > 0 else cfg.mp4_out
     var want_mp4 = effective_mp4_out.byte_length() > 0
+    var want_avc1 = want_mp4 and use_avc1
+    var want_mp4v = want_mp4 and (not use_avc1)
     var n_frames = max(0, cfg.frames)
 
     var mp4_writer = Mp4StreamWriter(
@@ -838,11 +906,16 @@ def render_product_reel(
     )
     var mp4_open_ok = False
     var mp4_stream_ok = True
-    if want_mp4 and n_frames > 0:
+    if want_avc1 and n_frames > 0:
         mp4_open_ok = mp4_writer.open()
         if not mp4_open_ok:
             mp4_stream_ok = False
-    var total_audio = max(1024, Int(max(Float32(0.1), Float32(max(1, n_frames)) / Float32(max(1, cfg.fps))) * Float32(22050))) if mp4_with_audio else 0
+    var mp4v_w = cfg.width & (~1)
+    var mp4v_h = cfg.height & (~1)
+    var mp4v_ctx = Jpeg420EncoderContext(80)
+    var mp4v_samples = List[List[UInt8]](capacity=n_frames if want_mp4v else 0)
+    var mp4v_ok = want_mp4v and mp4v_w >= 2 and mp4v_h >= 2 and n_frames > 0
+    var total_audio = max(1024, Int(max(Float32(0.1), Float32(max(1, n_frames)) / Float32(max(1, cfg.fps))) * Float32(22050))) if (want_avc1 and mp4_with_audio) else 0
     var audio_cursor = 0
 
     var frames = List[List[UInt32]](capacity=n_frames if need_all_frames else 0)
@@ -853,7 +926,7 @@ def render_product_reel(
         var t = Float32(fi) / Float32(max(1, n_frames - 1))
         var cur = render_reel_frame(mesh, t, cfg.width, cfg.height)
         _analyze_reel_frame_step(sheet, fi, cur, prev_frame, cfg.width, cfg.height, cfg.cut_threshold)
-        if want_mp4 and mp4_open_ok:
+        if want_avc1 and mp4_open_ok:
             if mp4_with_audio:
                 var target_a = ((fi + 1) * total_audio) // max(1, n_frames)
                 if target_a > audio_cursor:
@@ -865,6 +938,12 @@ def render_product_reel(
                     audio_cursor = target_a
             if not mp4_writer.push_video_frame(cur):
                 mp4_stream_ok = False
+        elif mp4v_ok:
+            var sample = mp4v_ctx.encode_frame(cur, mp4v_w, mp4v_h, cfg.width)
+            if len(sample) == 0:
+                mp4v_ok = False
+            else:
+                mp4v_samples.append(sample^)
         if need_all_frames:
             prev_frame = cur.copy()
             frames.append(cur^)
@@ -888,7 +967,7 @@ def render_product_reel(
         if pdir.byte_length() > 0:
             _ = make_dirs(pdir)
         res.wrote_y4m = write_y4m_video(y4m_out, frames, cfg.width, cfg.height, cfg.fps)
-    if want_mp4:
+    if want_avc1:
         if mp4_open_ok and mp4_stream_ok:
             var mres = mp4_writer.finish()
             res.wrote_mp4 = mres[0]
@@ -896,6 +975,15 @@ def render_product_reel(
         else:
             if mp4_open_ok:
                 _ = mp4_writer.finish()
+            res.wrote_mp4 = False
+            res.mp4_bytes = 0
+    elif want_mp4v:
+        if mp4v_ok and len(mp4v_samples) == n_frames:
+            var mp4_bytes = mux_mp4_mjpeg_frames(mp4v_samples, mp4v_w, mp4v_h, max(1, cfg.fps))
+            var mres = write_mp4_bytes_durable(effective_mp4_out, mp4_bytes)
+            res.wrote_mp4 = mres[0]
+            res.mp4_bytes = mres[1]
+        else:
             res.wrote_mp4 = False
             res.mp4_bytes = 0
     if html_out.byte_length() > 0:

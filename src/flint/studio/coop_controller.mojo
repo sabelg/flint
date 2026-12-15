@@ -19,7 +19,6 @@ from flint.ecs.world import World
 from flint.net.coop_oplog import (
     CoopPeerPresence,
     EDLT_V2_MTU_BYTES,
-    OP_CAP_ALL,
     decode_edlt_v2_batch,
 )
 from flint.net.crypto import AeadKey, zeroize_bytes
@@ -36,6 +35,7 @@ from flint.net.kex import (
 from flint.net.socket_udp import DatagramView, NetEndpoint, NetTransport, UdpSocket
 from flint.studio.studio_scene_io import StudioArtEnvState
 from flint.studio.studio_undo import (
+    OP_CAP_DEFAULT_NON_ADMIN,
     StudioCoopBridge,
     establish_coop_noise_pfs_pair,
 )
@@ -323,13 +323,14 @@ struct StudioCoopTransport(Movable):
         rx_key: AeadKey,
         remote_peer_id: UInt16,
         remote_auth_client_id: UInt64,
-        caps: UInt32 = OP_CAP_ALL,
+        caps: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
         enforce_ownership: Bool = True,
     ):
         """Installs a fail-closed Noise-PFS AEAD session on `bridge` and this transport (`#094`),
-        defaulting `enforce_ownership = True` and `enforce_capabilities = True`."""
+        defaulting to non-admin capabilities (`OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY`) and
+        `enforce_ownership = True`."""
         bridge.install_noise_pfs_session(
-            tx_key, rx_key, remote_peer_id, remote_auth_client_id, caps
+            tx_key, rx_key, remote_peer_id, remote_auth_client_id, caps, enforce_ownership
         )
         bridge.oplog.enforce_capabilities = True
         bridge.oplog.enforce_ownership = enforce_ownership
@@ -412,10 +413,15 @@ struct StudioCoopTransport(Movable):
 
     @staticmethod
     def _ensure_authenticated_peer_binding(
-        mut bridge: StudioCoopBridge, peer_id: UInt16, auth_cid: UInt64
+        mut bridge: StudioCoopBridge,
+        peer_id: UInt16,
+        auth_cid: UInt64,
+        caps: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
+        enforce_ownership: Bool = True,
     ):
         """Binds `peer_id` -> `auth_cid` on first message from a verified Noise-PFS session
-        (never overwriting an existing binding to prevent peer_id spoofing across sessions)."""
+        with non-admin default capabilities (`OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY`) and
+        `enforce_ownership = True` (never overwriting an existing binding, `#094`)."""
         if auth_cid == UInt64(0) or peer_id == UInt16(0):
             return
         if Int(peer_id) in bridge.oplog.peer_client_bindings:
@@ -424,7 +430,10 @@ struct StudioCoopTransport(Movable):
         for item in bridge.oplog.peer_client_bindings.items():
             if item.value == auth_cid and item.key != Int(peer_id):
                 return
-        bridge.oplog.bind_peer_client_id(peer_id, auth_cid, OP_CAP_ALL)
+        bridge.oplog.enforce_capabilities = True
+        if enforce_ownership:
+            bridge.oplog.enforce_ownership = True
+        bridge.oplog.bind_peer_client_id(peer_id, auth_cid, caps)
 
     def pump_frame(
         mut self,
@@ -545,12 +554,13 @@ def establish_coop_noise_pfs_transport_pair(
     static_priv_b: List[UInt8],
     ed_seed_a: List[UInt8] = List[UInt8](),
     ed_seed_b: List[UInt8] = List[UInt8](),
-    caps_for_a: UInt32 = OP_CAP_ALL,
-    caps_for_b: UInt32 = OP_CAP_ALL,
+    caps_for_a: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
+    caps_for_b: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
     enforce_ownership: Bool = True,
 ) -> Bool:
     """Runs a mutual Noise-PFS handshake across `(bridge_a, transport_a)` and `(bridge_b, transport_b)`
-    and enforces `enforce_ownership = True` + fail-closed `apply_remote_authenticated` by default (`#094`)."""
+    with non-admin default capabilities (`OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY`) and
+    `enforce_ownership = True` + fail-closed `apply_remote_authenticated` (`#094`)."""
     if not establish_coop_noise_pfs_pair(
         bridge_a,
         bridge_b,
@@ -560,6 +570,7 @@ def establish_coop_noise_pfs_transport_pair(
         ed_seed_b,
         caps_for_a,
         caps_for_b,
+        enforce_ownership,
     ):
         return False
     bridge_a.oplog.enforce_capabilities = True

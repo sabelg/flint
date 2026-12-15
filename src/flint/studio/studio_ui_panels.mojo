@@ -3953,37 +3953,43 @@ def emit_studio_ui_draw_list(
                         elif ck == 2:
                             studio.preview_impact_blend = max(studio.preview_impact_blend, Float32(0.2))
                         tl_toast = "MotionCue triggered: " + cue_kind(ck)
-                if tstate.motion_source_path.byte_length() > 0 and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
+                if (tstate.cached_motion_sequence or tstate.motion_source_path.byte_length() > 0) and studio.selected_entity_id >= 0 and studio.is_alive_id(studio.selected_entity_id):
                     var mp_ent = studio.resolve_entity(studio.selected_entity_id)
-                    var mp_sk = studio.app.world.get_ptr[SkeletonComponent](mp_ent)
+                    var mp_sk = studio.app.world.get_ptr_mut[SkeletonComponent](mp_ent)
                     var mp_ac = studio.app.resources.get_ptr[AnimAssetCache]()
                     if mp_sk and mp_ac:
-                        var mp_midx = mp_ac.value()[unsafe_offset=0].find_model(mp_sk.value()[unsafe_offset=0].model_id)
+                        var mp_model_id = mp_sk.value()[unsafe_offset=0].model_id
+                        var mp_midx = mp_ac.value()[unsafe_offset=0].find_model(mp_model_id)
                         if mp_midx >= 0:
-                            try:
-                                var mseq_live = MotionSequence(tstate.motion_source_path)
-                                tstate.sync_to_motion_sequence(mseq_live)
-                                var mp_wall = Placement(studio.entities[studio.selected_entity_id].translation)
-                                var mp_res = tstate.evaluate_motion_player_at(
-                                    mp_ac.value()[unsafe_offset=0].models[mp_midx],
-                                    mseq_live,
-                                    mp_wall,
-                                    prev_tl_t,
-                                    tstate.playhead_sec,
-                                    trigger_cues=False,
+                            var mp_wall = Placement(studio.entities[studio.selected_entity_id].translation)
+                            var mp_res = tstate.evaluate_cached_motion_player(
+                                mp_ac.value()[unsafe_offset=0].models[mp_midx],
+                                mp_model_id,
+                                mp_wall,
+                                prev_tl_t,
+                                tstate.playhead_sec,
+                                mp_sk.value()[unsafe_offset=0].skeleton,
+                                write_skeleton=True,
+                                trigger_cues=False,
+                            )
+                            if mp_res[0]:
+                                var cur_rot = studio.entities[studio.selected_entity_id].rotation
+                                var cur_scale = studio.entities[studio.selected_entity_id].scale
+                                _ = studio.set_entity_transform(
+                                    studio.selected_entity_id,
+                                    mp_res[1].position,
+                                    cur_rot,
+                                    cur_scale,
+                                    coalesce_key=UInt64(0x544C4D4F504C4159),
                                 )
-                                if mp_res[0]:
-                                    var cur_rot = studio.entities[studio.selected_entity_id].rotation
-                                    var cur_scale = studio.entities[studio.selected_entity_id].scale
-                                    _ = studio.set_entity_transform(
-                                        studio.selected_entity_id,
-                                        mp_res[1].position,
-                                        cur_rot,
-                                        cur_scale,
-                                        coalesce_key=UInt64(0x544C4D4F504C4159),
+                                if tstate.motion_contact_gizmo.pin_active and tstate.motion_contact_gizmo.first_slip_frame >= 0 and tl_toast.byte_length() == 0:
+                                    tl_toast = (
+                                        "Contact pin drift "
+                                        + String(Int(tstate.motion_contact_gizmo.drift_mm))
+                                        + "mm (first slip F"
+                                        + String(tstate.motion_contact_gizmo.first_slip_frame)
+                                        + ")"
                                     )
-                            except:
-                                pass
                 if ev.has_camera:
                     studio.cam_pos = ev.cam_eye
                     studio.cam_target = ev.cam_target

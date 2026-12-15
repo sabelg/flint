@@ -325,12 +325,35 @@ struct LspHoverResult(Copyable, Movable):
         self.col = 0
 
 
+struct LspLocation(Copyable, Movable):
+    """Target file location returned by `textDocument/definition` (`Location` or `LocationLink`, `#103`)."""
+    var path: String
+    var line_0based: Int
+    var col_0based: Int
+    var end_line_0based: Int
+    var end_col_0based: Int
+
+    def __init__(
+        out self,
+        path: String = "",
+        line_0based: Int = 0,
+        col_0based: Int = 0,
+        end_line_0based: Int = 0,
+        end_col_0based: Int = 0,
+    ):
+        self.path = path
+        self.line_0based = max(0, line_0based)
+        self.col_0based = max(0, col_0based)
+        self.end_line_0based = max(0, end_line_0based)
+        self.end_col_0based = max(0, end_col_0based)
+
+
 struct LspClient(Movable):
     """Pure-Mojo JSON-RPC 2.0 LSP client for `mojo-lsp-server` wired directly into `CodeDrawer`.
 
     Supports `initialize`, `textDocument/didOpen`, `textDocument/didChange`,
-    `textDocument/completion`, `textDocument/hover`, and `textDocument/publishDiagnostics`
-    parsing into `ProblemStore` (`DIAG_SRC_LSP`) without modal CPU IDE windows.
+    `textDocument/completion`, `textDocument/hover`, `textDocument/definition`, and
+    `textDocument/publishDiagnostics` parsing into `ProblemStore` (`DIAG_SRC_LSP`).
     """
     var server_command: String
     var root_uri: String
@@ -342,6 +365,8 @@ struct LspClient(Movable):
     var pending_methods: Dict[Int, String]
     var last_completions: List[LspCompletionItem]
     var last_hover: LspHoverResult
+    var last_definitions: List[LspLocation]
+    var pending_definition_jump: Bool
     var diagnostics_received: Int
     var messages_parsed: Int
 
@@ -356,6 +381,8 @@ struct LspClient(Movable):
         self.pending_methods = Dict[Int, String]()
         self.last_completions = List[LspCompletionItem]()
         self.last_hover = LspHoverResult()
+        self.last_definitions = List[LspLocation]()
+        self.pending_definition_jump = False
         self.diagnostics_received = 0
         self.messages_parsed = 0
 
@@ -376,7 +403,8 @@ struct LspClient(Movable):
             + json_quote(self.root_uri)
             + ',"capabilities":{"textDocument":{"publishDiagnostics":{"relatedInformation":true},'
             + '"completion":{"completionItem":{"snippetSupport":false}},'
-            + '"hover":{"contentFormat":["markdown","plaintext"]}}}}}'
+            + '"hover":{"contentFormat":["markdown","plaintext"]},'
+            + '"definition":{"linkSupport":true}}}}}'
         )
         self.outbound_queue.append(lsp_frame_jsonrpc(body))
         return rid
@@ -475,6 +503,60 @@ struct LspClient(Movable):
         )
         self.outbound_queue.append(lsp_frame_jsonrpc(body))
         return rid
+
+    def send_definition(mut self, path: String, line_0based: Int, col_0based: Int) -> Int:
+        """Queues `textDocument/definition` request at 0-based `(line, character)` (`#103`)."""
+        var rid = self._alloc_id("textDocument/definition")
+        var uri = _path_to_file_uri(path)
+        var body = (
+            '{"jsonrpc":"2.0","id":'
+            + String(rid)
+            + ',"method":"textDocument/definition","params":{"textDocument":{"uri":'
+            + json_quote(uri)
+            + '},"position":{"line":'
+            + String(max(0, line_0based))
+            + ',"character":'
+            + String(max(0, col_0based))
+            + "}}}"
+        )
+        self.outbound_queue.append(lsp_frame_jsonrpc(body))
+        return rid
+
+    @staticmethod
+    def _parse_location_node(doc: JsonDocument, node: Int) -> Tuple[Bool, LspLocation]:
+        """Parses an LSP `Location` (`uri`+`range`) or `LocationLink` (`targetUri`+`targetSelectionRange`/`targetRange`)."""
+        if node < 0 or doc.nodes[node].kind != 5:
+            return (False, LspLocation())
+        var uri_n = doc.object_get(node, "targetUri")
+        var is_link = uri_n >= 0
+        if not is_link:
+            uri_n = doc.object_get(node, "uri")
+        if uri_n < 0:
+            return (False, LspLocation())
+        var raw_uri = doc.text(uri_n, "")
+        var path = _file_uri_to_path(raw_uri)
+        if path.byte_length() == 0:
+            return (False, LspLocation())
+        var rng_n = doc.object_get(node, "targetSelectionRange") if is_link else doc.object_get(node, "range")
+        if rng_n < 0 and is_link:
+            rng_n = doc.object_get(node, "targetRange")
+        var ln = 0
+        var col = 0
+        var end_ln = 0
+        var end_col = 0
+        if rng_n >= 0:
+            var st = doc.object_get(rng_n, "start")
+            if st >= 0:
+                ln = max(0, doc.integer(doc.object_get(st, "line"), 0))
+                col = max(0, doc.integer(doc.object_get(st, "character"), 0))
+            var en = doc.object_get(rng_n, "end")
+            if en >= 0:
+                end_ln = max(0, doc.integer(doc.object_get(en, "line"), ln))
+                end_col = max(0, doc.integer(doc.object_get(en, "character"), col))
+            else:
+                end_ln = ln
+                end_col = col
+        return (True, LspLocation(path, ln, col, end_ln, end_col))
 
     def drain_outbound(mut self) -> List[String]:
         var out = List[String](capacity=len(self.outbound_queue))
@@ -576,6 +658,20 @@ struct LspClient(Movable):
                 var val_n = doc.object_get(cont_n, "value")
                 txt = doc.text(val_n, "") if val_n >= 0 else doc.text(cont_n, "")
             self.last_hover = LspHoverResult(txt.byte_length() > 0, txt, 0, 0)
+            return True
+        if pending_m == "textDocument/definition" and res_n >= 0:
+            self.last_definitions.clear()
+            if doc.nodes[res_n].kind == 4:
+                var cnt = doc.array_size(res_n)
+                for i in range(cnt):
+                    var loc_r = Self._parse_location_node(doc, doc.at(res_n, i))
+                    if loc_r[0]:
+                        self.last_definitions.append(loc_r[1].copy())
+            elif doc.nodes[res_n].kind == 5:
+                var loc_r = Self._parse_location_node(doc, res_n)
+                if loc_r[0]:
+                    self.last_definitions.append(loc_r[1].copy())
+            self.pending_definition_jump = len(self.last_definitions) > 0
             return True
         return True
 
@@ -1210,8 +1306,12 @@ struct CodeDrawer(Movable):
         return rid
 
     def lsp_feed_bytes(mut self, data: List[UInt8]) -> Int:
-        """Feeds raw LSP stdout bytes directly into `self.lsp` and `self.problems` (`DIAG_SRC_LSP`)."""
-        return self.lsp.feed_bytes(data, self.problems)
+        """Feeds raw LSP stdout bytes directly into `self.lsp` and `self.problems` (`DIAG_SRC_LSP`),
+        automatically jumping to the resolved target when a `textDocument/definition` reply arrives (`#103`)."""
+        var handled = self.lsp.feed_bytes(data, self.problems)
+        if self.lsp.pending_definition_jump:
+            _ = self.apply_pending_definition_jump()
+        return handled
 
     def lsp_request_completion(mut self) -> Int:
         if not self._valid(self.active_tab):
@@ -1226,6 +1326,29 @@ struct CodeDrawer(Movable):
         _ = self.flush_pending_did_change(force=True)
         ref tab = self.tabs[self.active_tab]
         return self.lsp.send_hover(tab.path, tab.cursor_line, tab.cursor_col)
+
+    def lsp_request_definition(mut self) -> Int:
+        """Requests LSP Go-To-Definition (`textDocument/definition`) for the active tab's cursor (`#103`)."""
+        if not self._valid(self.active_tab):
+            return -1
+        _ = self.flush_pending_did_change(force=True)
+        ref tab = self.tabs[self.active_tab]
+        return self.lsp.send_definition(tab.path, tab.cursor_line, tab.cursor_col)
+
+    def apply_pending_definition_jump(mut self) -> Bool:
+        """Consumes a received `textDocument/definition` `Location`/`LocationLink` and navigates via
+        `open_file(path, line_1based)` + `set_cursor(line_0based, col_0based)` (`#103`)."""
+        if not self.lsp.pending_definition_jump or len(self.lsp.last_definitions) == 0:
+            self.lsp.pending_definition_jump = False
+            return False
+        self.lsp.pending_definition_jump = False
+        var loc = self.lsp.last_definitions[0].copy()
+        if loc.path.byte_length() == 0:
+            return False
+        var opened = self.open_file(loc.path, focus_line_1based=loc.line_0based + 1)
+        if opened < 0:
+            return False
+        return self.set_cursor(loc.line_0based, loc.col_0based)
 
     def ensure_lsp_started(mut self, root_path: String, server_cmd: String = "mojo-lsp-server") -> Bool:
         """Auto-starts `mojo-lsp-server` once per project when not already running."""
@@ -2488,6 +2611,10 @@ struct CodeDrawer(Movable):
                 elif ctrl and inp.key_pressed(75):  # Ctrl+K -> LSP hover
                     _ = self.lsp_request_hover()
                     self.hover_popup_open = True
+                elif inp.key_pressed(301):  # F12 -> LSP Go-To-Definition (`#103`)
+                    _ = self.lsp_request_definition()
+                    if self.lsp.pending_definition_jump:
+                        _ = self.apply_pending_definition_jump()
                 elif inp.key_pressed_or_repeat(263):  # Left
                     self.move_cursor_left(shift)
                 elif inp.key_pressed_or_repeat(262):  # Right
@@ -2557,9 +2684,11 @@ struct CodeDrawer(Movable):
                             self._ensure_cursor_visible()
 
             if self.view_mode == CODE_MODE_SOURCE:
+                var ctrl_click_mod = inp.key_down(341) or inp.key_down(345)
                 self._draw_source_canvas(
                     dl, code_slot, mono_font if use_mono else font, theme,
                     x, body_y, w, body_h, line_h, mono_px, visible_rows, mx, my, click,
+                    ctrl_down=ctrl_click_mod,
                 )
             else:
                 var diff_act = self._draw_diff_canvas(
@@ -2823,7 +2952,13 @@ struct CodeDrawer(Movable):
         mx: Float32,
         my: Float32,
         click: Bool,
+        ctrl_down: Bool = False,
+        f12_pressed: Bool = False,
     ):
+        if f12_pressed and self._valid(self.active_tab):
+            _ = self.lsp_request_definition()
+            if self.lsp.pending_definition_jump:
+                _ = self.apply_pending_definition_jump()
         var ai = self.active_tab
         var gutter_w = Float32(46.0)
         var marks = self.tabs[ai].diff_doc.gutter_marks()
@@ -2869,6 +3004,11 @@ struct CodeDrawer(Movable):
                 self.clear_selection()
                 has_sel = False
                 self.completion_popup_open = False
+                if ctrl_down:
+                    _ = self.lsp_request_definition()
+                    if self.lsp.pending_definition_jump:
+                        _ = self.apply_pending_definition_jump()
+                        break
 
             var is_cur = ln == self.tabs[ai].cursor_line
             if is_cur:

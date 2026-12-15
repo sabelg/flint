@@ -36,6 +36,7 @@ from flint.net.coop_oplog import (
     FIELD_MASK_MAT_ALL,
     FIELD_MASK_TRANSFORM_ALL,
     HybridLogicalClock,
+    OP_CAP_ADMIN_ANY_ENTITY,
     OP_CAP_ALL,
     decode_component_payload,
     decode_edlt_v2,
@@ -896,6 +897,20 @@ def apply_coop_edlt_v2_to_world(mut world: World, e: Entity, op: CoopOp) -> Bool
     return False
 
 
+comptime OP_CAP_DEFAULT_NON_ADMIN: UInt32 = OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY
+
+
+def _const_time_token_eq(a: String, b: String) -> Bool:
+    var ab = a.as_bytes()
+    var bb = b.as_bytes()
+    if len(ab) == 0 or len(ab) != len(bb):
+        return False
+    var diff: UInt8 = 0
+    for i in range(len(ab)):
+        diff |= ab[i] ^ bb[i]
+    return diff == 0
+
+
 struct StudioCoopBridge(Movable):
     """Live causal `EDLT` v2 co-editing controller bridging all 9 `EDLT` v2 ops (including
     `EDLT_OP_PATCH_COMPONENT`) across `CoopOpLog`, per-peer selective undo, MTU-batched UDP
@@ -961,10 +976,11 @@ struct StudioCoopBridge(Movable):
         rx_key: AeadKey,
         remote_peer_id: UInt16,
         remote_auth_client_id: UInt64,
-        caps: UInt32 = OP_CAP_ALL,
+        caps: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
+        enforce_ownership: Bool = True,
     ):
-        """Enables fail-closed Noise-PFS AEAD framing and binds `remote_peer_id` -> `remote_auth_client_id`
-        for `CoopOpLog.apply_remote_authenticated`."""
+        """Enables fail-closed Noise-PFS AEAD framing with non-admin default capabilities
+        (`OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY`) and `enforce_ownership = True` (`#094`)."""
         self.noise_tx_key = tx_key
         self.noise_rx_key = rx_key
         self.noise_tx_nonce = UInt64(1)
@@ -973,8 +989,22 @@ struct StudioCoopBridge(Movable):
         self.noise_remote_auth_id = remote_auth_client_id
         self.noise_pfs_enabled = True
         self.oplog.enforce_capabilities = True
-        self.oplog.enforce_ownership = False
+        self.oplog.enforce_ownership = enforce_ownership
         self.oplog.bind_peer_client_id(remote_peer_id, remote_auth_client_id, caps)
+
+    def elevate_peer_admin_with_token(
+        mut self,
+        peer_id: UInt16,
+        supplied_token: String,
+        expected_admin_token: String,
+    ) -> Bool:
+        """Explicitly elevates a bound co-op peer with `OP_CAP_ADMIN_ANY_ENTITY` only when
+        `supplied_token` matches `expected_admin_token` in constant time (`#094`)."""
+        if not _const_time_token_eq(supplied_token, expected_admin_token):
+            return False
+        var cur = self.oplog.peer_capabilities.get(Int(peer_id), OP_CAP_DEFAULT_NON_ADMIN)
+        self.oplog.grant_peer_caps(peer_id, cur | OP_CAP_ADMIN_ANY_ENTITY)
+        return True
 
     @staticmethod
     def _bytes_equal(a: List[UInt8], b: List[UInt8]) -> Bool:
@@ -1964,6 +1994,29 @@ struct StudioCoopBridge(Movable):
                 applied += 1
         return applied
 
+    def ingest_local_recovery_batch(
+        mut self, mut world: World, batch_bytes: List[UInt8], physical_ms: UInt64
+    ) -> Int:
+        """Replays a local CRC32-verified plaintext `FLAD` crash-recovery `EDLT` v2 delta batch
+        even while network Noise-PFS AEAD enforcement is active (`#094`/`#101`)."""
+        var dec = decode_edlt_v2_batch(batch_bytes)
+        if len(dec) == 0:
+            return 0
+        var prev_cap = self.oplog.enforce_capabilities
+        var prev_own = self.oplog.enforce_ownership
+        self.oplog.enforce_capabilities = False
+        self.oplog.enforce_ownership = False
+        var applied = 0
+        for i in range(len(dec)):
+            ref op = dec[i]
+            if not self.oplog.apply_op(op, physical_ms):
+                continue
+            if self.apply_verified_remote_op(world, op):
+                applied += 1
+        self.oplog.enforce_capabilities = prev_cap
+        self.oplog.enforce_ownership = prev_own
+        return applied
+
     def upsert_remote_presence(mut self, presence: CoopPeerPresence):
         """Updates or inserts a remote peer's 20 Hz camera frustum & 3D cursor presence."""
         if presence.peer_id == self.oplog.peer_id:
@@ -1991,12 +2044,14 @@ def establish_coop_noise_pfs_pair(
     static_priv_b: List[UInt8],
     ed_seed_a: List[UInt8] = List[UInt8](),
     ed_seed_b: List[UInt8] = List[UInt8](),
-    caps_for_a: UInt32 = OP_CAP_ALL,
-    caps_for_b: UInt32 = OP_CAP_ALL,
+    caps_for_a: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
+    caps_for_b: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
+    enforce_ownership: Bool = True,
 ) -> Bool:
     """Runs a mutual 3-message `Noise_XX` ephemeral-over-static X25519 (+ optional Ed25519)
     Perfect Forward Secrecy handshake between `bridge_a` and `bridge_b`, installs directional
-    ChaCha20-Poly1305 transport keys, and binds each peer's authenticated client ID in `CoopOpLog`."""
+    ChaCha20-Poly1305 transport keys, and binds each peer's authenticated client ID in `CoopOpLog`
+    with non-admin default capabilities and `enforce_ownership = True` (`#094`)."""
     var require_ed = len(ed_seed_a) > 0 and len(ed_seed_b) > 0
     var init_hs = NoiseHandshakeState(
         NOISE_PATTERN_XX, True, static_priv_a, List[UInt8](), ed_seed_a, List[UInt8](), require_ed
@@ -2028,6 +2083,10 @@ def establish_coop_noise_pfs_pair(
         return False
     var keys_a = init_hs.split_transport_keys()
     var keys_b = resp_hs.split_transport_keys()
-    bridge_a.install_noise_pfs_session(keys_a[0], keys_a[1], bridge_b.oplog.peer_id, auth_b, caps_for_b)
-    bridge_b.install_noise_pfs_session(keys_b[0], keys_b[1], bridge_a.oplog.peer_id, auth_a, caps_for_a)
+    bridge_a.install_noise_pfs_session(
+        keys_a[0], keys_a[1], bridge_b.oplog.peer_id, auth_b, caps_for_b, enforce_ownership
+    )
+    bridge_b.install_noise_pfs_session(
+        keys_b[0], keys_b[1], bridge_a.oplog.peer_id, auth_a, caps_for_a, enforce_ownership
+    )
     return True

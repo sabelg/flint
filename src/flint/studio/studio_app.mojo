@@ -489,7 +489,12 @@ from flint.studio.studio_ai_jobs import (
     ai_validate_asset_payload,
 )
 from flint.studio.studio_ui_panels import emit_studio_ui_draw_list
-from flint.net.coop_oplog import ACTOR_HUMAN, OP_CAP_ALL, CoopPeerPresence
+from flint.net.coop_oplog import (
+    ACTOR_HUMAN,
+    CoopPeerPresence,
+    coop_editor_id_seq,
+    make_coop_editor_id,
+)
 from flint.net.crypto import AeadKey
 from flint.net.hub import NetHub
 from flint.net.socket_udp import NetTransport
@@ -507,6 +512,7 @@ from flint.studio.viewport_controller import (
 from flint.studio.studio_undo import (
     MAX_UNDO_BLOB_BYTES,
     MAX_UNDO_STACK,
+    OP_CAP_DEFAULT_NON_ADMIN,
     TX_BATCH_EDIT,
     TX_DESPAWN_ENTITY,
     TX_FILE_EDIT,
@@ -551,6 +557,8 @@ from flint.studio.agent_bus import (
 from flint.studio.agent_critic import (
     AgentCritic,
     CriticMetrics,
+    CriticVerdict,
+    GATE_STATUS_AMBER,
     GATE_STATUS_RED,
     cache_web_preview_png,
     compute_hero_thirds_offset,
@@ -568,6 +576,7 @@ from flint.studio.agent_memory import (
     AgentMemoryStore,
     SceneEntitySnap,
     SceneSnapshotDigest,
+    SemanticSceneDiff,
 )
 from flint.studio.agent_panel import (
     AgentMissionControlPanel,
@@ -1575,6 +1584,9 @@ struct FlintStudioState(Movable):
     var last_web_preview_h: Int
     var last_web_preview_state_hash: UInt64
     var last_web_preview_is_webgpu: Bool
+    var last_web_preview_source: String
+    var last_web_parity_flip: Float64
+    var last_web_preview_has_parity: Bool
     var _pre_ui_panes_frame_epoch: UInt64
     # Persistent lazy-loaded Kimodo text encoder + GPU motion worker (`#054`)
     var _kimodo_tok: Optional[KimodoTokenizer]
@@ -1846,6 +1858,9 @@ struct FlintStudioState(Movable):
         self.last_web_preview_h = 0
         self.last_web_preview_state_hash = UInt64(0)
         self.last_web_preview_is_webgpu = False
+        self.last_web_preview_source = String("missing")
+        self.last_web_parity_flip = Float64(0.0)
+        self.last_web_preview_has_parity = False
         self._pre_ui_panes_frame_epoch = UInt64(0)
         self._kimodo_tok = None
         self._kimodo_enc = None
@@ -2096,9 +2111,11 @@ struct FlintStudioState(Movable):
 
     def _ensure_editor_ids(mut self):
         """Gives every live entity a unique `editor_id` and rebuilds the id -> slot map. Entities from
-        older scenes get fresh ids; a duplicated id (copied components) is reassigned on the later slot."""
+        older scenes get fresh ids; a duplicated id (copied components) is reassigned on the later slot.
+        In Noise-PFS co-op sessions (`#094`), fresh ids encode `coop_bridge.peer_id` in the upper 16 bits
+        via `make_coop_editor_id` so non-admin ownership checks match the creating peer automatically."""
         var seen = Dict[UInt64, Int]()
-        var max_id = UInt64(0)
+        var max_seq = UInt64(0)
         var missing = List[Int]()
         for i in range(len(self.app.world.entities)):
             if not self.app.world.entities[i].alive:
@@ -2113,17 +2130,24 @@ struct FlintStudioState(Movable):
                 missing.append(i)
                 continue
             seen[eid_v] = i
-            if eid_v > max_id:
-                max_id = eid_v
-        if self.next_editor_id <= max_id:
-            self.next_editor_id = max_id + 1
+            var seq_v = coop_editor_id_seq(eid_v)
+            if seq_v > max_seq:
+                max_seq = seq_v
+        var cur_seq = coop_editor_id_seq(self.next_editor_id)
+        if cur_seq <= max_seq:
+            cur_seq = max_seq + 1
         for mi in range(len(missing)):
             var slot = missing[mi]
             var e = Entity(UInt32(slot), self.app.world.entities[slot].generation)
-            var nid = self.next_editor_id
-            self.next_editor_id += 1
+            var nid = (
+                make_coop_editor_id(self.coop_bridge.oplog.peer_id, cur_seq)
+                if self.coop_bridge.noise_pfs_enabled
+                else cur_seq
+            )
+            cur_seq += 1
             _ = self.app.world.insert[StudioEditorIdComponent](e, StudioEditorIdComponent(nid))
             seen[nid] = slot
+        self.next_editor_id = cur_seq
         self.editor_id_slots = seen^
 
     def editor_id_of(self, entity_id: Int) -> UInt64:
@@ -4362,7 +4386,8 @@ struct FlintStudioState(Movable):
         self._sync_from_camera_rig()
 
     def ensure_memory_loaded(mut self, root_override: String = ""):
-        """Ensures `AgentMemoryStore` and `AgentCritic` ratchet baselines are loaded from `.flint/memory/`."""
+        """Ensures `AgentMemoryStore` (including persisted `baseline_snap` & `last_diff`) and `AgentCritic`
+        ratchet baselines + last verdict are loaded from `.flint/memory/` (`#090`)."""
         var eff_root = root_override if root_override.byte_length() > 0 else self.project_root
         if eff_root.byte_length() == 0:
             eff_root = self.agent_runtime.workspace_root
@@ -4371,6 +4396,8 @@ struct FlintStudioState(Movable):
             var store = AgentMemoryStore(eff_root)
             _ = store.load_from_disk(eff_root)
             mem_dir = store.memory_dir(eff_root)
+            if mem_dir.byte_length() > 0:
+                _ = load_memory_scene_state(store, mem_dir)
             if self.agent_runtime.memory_digest.byte_length() == 0:
                 self.agent_runtime.memory_digest = store.render_digest_preserving_query()
             self.app.insert_resource(store^)
@@ -4381,17 +4408,28 @@ struct FlintStudioState(Movable):
                 if not st.loaded:
                     _ = st.load_from_disk(eff_root)
                 mem_dir = st.memory_dir(eff_root)
+                if mem_dir.byte_length() > 0 and not st.has_baseline_snap:
+                    _ = load_memory_scene_state(st, mem_dir)
                 if self.agent_runtime.memory_digest.byte_length() == 0:
                     self.agent_runtime.memory_digest = st.render_digest_preserving_query()
         if not self.app.resources.has[AgentCritic]():
             var critic = AgentCritic()
             if mem_dir.byte_length() > 0:
                 _ = critic.load_baselines(mem_dir)
+                _ = load_critic_verdict_state(
+                    critic, self.last_web_preview_source, self.last_web_parity_flip, mem_dir
+                )
             self.app.insert_resource(critic^)
         elif mem_dir.byte_length() > 0:
             var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
             if c_opt and not c_opt.value()[unsafe_offset=0].has_baseline:
                 _ = c_opt.value()[unsafe_offset=0].load_baselines(mem_dir)
+                _ = load_critic_verdict_state(
+                    c_opt.value()[unsafe_offset=0],
+                    self.last_web_preview_source,
+                    self.last_web_parity_flip,
+                    mem_dir,
+                )
 
     def _capture_director_checkpoint(mut self, label: String) -> Tuple[UInt64, Int]:
         """Snapshots the live world into `agent_checkpoints` for multi-step Director/Critic rollback."""
@@ -4957,6 +4995,16 @@ struct FlintStudioState(Movable):
             self._apply_coop_post_ingest()
         return applied
 
+    def ingest_recovery_delta_batch(mut self, batch_bytes: List[UInt8]) -> Int:
+        """Replays a local CRC32-verified plaintext `FLAD` crash-recovery delta batch into Studio's
+        live ECS world even while Noise-PFS AEAD is active on network co-op (`#094`/`#101`)."""
+        self._sync_coop_entity_bindings()
+        var now_ms = UInt64(max(0, Int(self.ui_time_sec * Float32(1000.0))))
+        var applied = self.coop_bridge.ingest_local_recovery_batch(self.app.world, batch_bytes, now_ms)
+        if applied > 0:
+            self._apply_coop_post_ingest()
+        return applied
+
     def drain_coop_outbound_batches(mut self, mtu_bytes: Int = 1180) -> List[List[UInt8]]:
         """Drains pending local `EDLT` v2 co-op edit batches ready for UDP peer replication."""
         return self.coop_bridge.drain_outbound_batches(mtu_bytes)
@@ -4967,10 +5015,11 @@ struct FlintStudioState(Movable):
         rx_key: AeadKey,
         remote_peer_id: UInt16,
         remote_auth_client_id: UInt64,
-        caps: UInt32 = OP_CAP_ALL,
+        caps: UInt32 = OP_CAP_DEFAULT_NON_ADMIN,
         enforce_ownership: Bool = True,
     ):
-        """Installs a fail-closed Noise-PFS AEAD session on Studio's live co-op bridge & transport (`#094`)."""
+        """Installs a fail-closed Noise-PFS AEAD session on Studio's live co-op bridge & transport
+        with non-admin default capabilities (`OP_CAP_ALL & ~OP_CAP_ADMIN_ANY_ENTITY`, `#094`)."""
         self.coop_transport.install_noise_pfs_session(
             self.coop_bridge,
             tx_key,
@@ -5252,12 +5301,16 @@ struct FlintStudioState(Movable):
                 state_hash if state_hash != UInt64(0) else self.compute_web_preview_state_hash(w, h)
             )
             self.last_web_preview_is_webgpu = is_webgpu
+            self.last_web_preview_source = String("webgpu") if is_webgpu else String("software_fallback")
         else:
             self.last_web_preview_pixels.clear()
             self.last_web_preview_w = 0
             self.last_web_preview_h = 0
             self.last_web_preview_state_hash = UInt64(0)
             self.last_web_preview_is_webgpu = False
+            self.last_web_preview_source = String("missing")
+            self.last_web_parity_flip = Float64(0.0)
+            self.last_web_preview_has_parity = False
 
     def load_web_preview_from_png(
         mut self,
@@ -5327,11 +5380,15 @@ struct FlintStudioState(Movable):
         self.allow_lazy_headless_vulkan = False
         var cap = self.render_viewport_capture(w, h, suppress_stdio=True)
         self.allow_lazy_headless_vulkan = prev_lazy
+        var wrote_sw = False
         if cap[0] > 0 and cap[1] > 0 and len(cap[2]) >= cap[0] * cap[1]:
-            _ = cache_web_preview_png(cached_path, cap[2], cap[0], cap[1])
+            wrote_sw = cache_web_preview_png(cached_path, cap[2], cap[0], cap[1])
             _ = Self.write_web_preview_hash(hash_path, cur_hash)
             _ = Self.write_web_preview_meta(meta_path, "software_fallback", cur_hash, cap[0], cap[1])
         self.last_web_preview_is_webgpu = False
+        self.last_web_preview_source = String("software_fallback") if wrote_sw else String("missing")
+        self.last_web_parity_flip = Float64(0.0)
+        self.last_web_preview_has_parity = False
         return False
 
     def run_live_critic_check(
@@ -5341,47 +5398,12 @@ struct FlintStudioState(Movable):
         web_w: Int = 0,
         web_h: Int = 0,
     ) -> Bool:
-        """Runs live `AgentCritic.evaluate()` from real scene semantic health, exposure, linear
-        `hdr_flip_error` against baseline pixels, and `AgentCritic.baseline_state_hash` determinism;
-        persists ratchet baselines to `.flint/memory/ratchet.json` on pass and rolls back on fail."""
+        """Runs live `AgentCritic.evaluate()` via the unified `StudioCriticRunner` (HDR-FLIP + strict
+        WebGPU `source == "webgpu"` validation with `GATE_STATUS_AMBER` on `software_fallback`),
+        persisting ratchet baselines, `last_diff`, `baseline_snap`, and `last_verdict` to `.flint/memory/` (`#089`/`#090`)."""
         self.ensure_memory_loaded()
-        if not self.app.resources.has[AgentCritic]():
-            self.app.insert_resource(AgentCritic())
         var mem_root = self.project_root if self.project_root.byte_length() > 0 else self.agent_runtime.workspace_root
         var mem_dir = (mem_root + "/.flint/memory") if mem_root.byte_length() > 0 else String("")
-        var health = compute_studio_semantic_health(self)
-        var metrics = CriticMetrics()
-        metrics.floating_count = health.floating_count
-        metrics.penetration_count = health.penetration_count
-        metrics.nav_walkable_ratio = health.nav_walkable_ratio
-        metrics.playtest_violations = self.last_playtest_violations
-        metrics.state_hash = self.state_hash()
-        for oi in range(min(len(health.offending_editor_ids), len(health.offending_reasons))):
-            metrics.add_offender(health.offending_editor_ids[oi], health.offending_reasons[oi])
-
-        var cap_px: List[UInt32]
-        var cap_w: Int
-        var cap_h: Int
-        if len(self._capture_cache_px) > 0 and self._capture_cache_w > 0 and self._capture_cache_h > 0:
-            cap_px = self._capture_cache_px.copy()
-            cap_w = self._capture_cache_w
-            cap_h = self._capture_cache_h
-        else:
-            # Software/viewport fallback capture so visual exposure & HDR-FLIP diffing always run
-            var prev_lazy = self.allow_lazy_headless_vulkan
-            self.allow_lazy_headless_vulkan = False
-            var cap = self.render_viewport_capture(160, 90, suppress_stdio=True)
-            self.allow_lazy_headless_vulkan = prev_lazy
-            cap_w = cap[0]
-            cap_h = cap[1]
-            cap_px = cap[2].copy()
-        if len(cap_px) > 0 and cap_w > 0 and cap_h > 0:
-            var exp = compute_image_exposure_ratios(cap_px)
-            metrics.clipped_white_ratio = exp[0]
-            metrics.crushed_black_ratio = exp[1]
-
-        # Resolve expected_hash from pinned MemoryRegressionEntry or AgentCritic.baseline_state_hash
-        var exp_hash = UInt64(0)
         var stage_query = String("")
         var has_dir = self.app.resources.has[DirectorGraph]()
         var tmp_dir = DirectorGraph()
@@ -5392,64 +5414,25 @@ struct FlintStudioState(Movable):
                 var act_sid = tmp_dir.active_running_stage()
                 if act_sid >= 0 and act_sid < len(tmp_dir.nodes):
                     stage_query = tmp_dir.nodes[act_sid].name + " " + tmp_dir.nodes[act_sid].prompt_template
-        var m_peek = self.app.resources.get_ptr[AgentMemoryStore]()
-        if m_peek:
-            ref regs = m_peek.value()[unsafe_offset=0].regressions
-            for ri in range(len(regs)):
-                if regs[ri].expected_hash.byte_length() > 0:
-                    var parsed_h = Self._parse_u64_hash_str(regs[ri].expected_hash)
-                    if parsed_h != UInt64(0):
-                        exp_hash = parsed_h
-                        break
 
+        var web_src_hint = String("webgpu") if (len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0) else String("")
+        var prep = StudioCriticRunner.prepare(
+            self,
+            workspace_root=mem_root,
+            web_pixels_in=web_pixels,
+            web_w_in=web_w,
+            web_h_in=web_h,
+            web_source_in=web_src_hint,
+        )
         var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
         if not c_opt:
             return False
-        ref critic = c_opt.value()[unsafe_offset=0]
-        if exp_hash == UInt64(0) and critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0):
-            exp_hash = critic.baseline_state_hash
-        if (
-            critic.has_baseline
-            and len(cap_px) >= cap_w * cap_h
-            and cap_w > 0
-            and cap_h > 0
-            and len(critic.baseline_pixels) >= critic.baseline_w * critic.baseline_h
-            and critic.baseline_w > 0
-            and critic.baseline_h > 0
-        ):
-            var ref_matched = (
-                critic.baseline_pixels.copy()
-                if (critic.baseline_w == cap_w and critic.baseline_h == cap_h and len(critic.baseline_pixels) == cap_w * cap_h)
-                else resample_argb_bilinear(critic.baseline_pixels, critic.baseline_w, critic.baseline_h, cap_w, cap_h)
-            )
-            if len(ref_matched) == cap_w * cap_h:
-                var ref_hdr = Self._argb_to_linear_hdr_rgb(ref_matched)
-                var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
-                metrics.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
-                metrics.has_flip = True
-        if len(web_pixels) >= web_w * web_h and web_w > 0 and web_h > 0:
-            self.set_web_preview_pixels(web_pixels, web_w, web_h, is_webgpu=True)
-        else:
-            _ = self._auto_populate_web_preview_if_rendered()
-        var eff_web_px = self.last_web_preview_pixels.copy() if self.last_web_preview_is_webgpu else List[UInt32]()
-        var eff_web_w = self.last_web_preview_w if self.last_web_preview_is_webgpu else 0
-        var eff_web_h = self.last_web_preview_h if self.last_web_preview_is_webgpu else 0
-        critic.populate_derived_metrics(
-            metrics,
-            cap_px,
-            cap_w,
-            cap_h,
-            web_pixels=eff_web_px,
-            web_w=eff_web_w,
-            web_h=eff_web_h,
-            expected_hash=exp_hash,
-        )
         var res = self.agent_runtime.evaluate_post_turn_critic(
             c_opt.value()[unsafe_offset=0],
-            metrics,
-            cap_px,
-            cap_w,
-            cap_h,
+            prep.metrics,
+            prep.cap_pixels,
+            prep.cap_w,
+            prep.cap_h,
             tmp_dir,
             has_dir,
             self.toast_mgr,
@@ -5463,9 +5446,21 @@ struct FlintStudioState(Movable):
         var rb_tx = res[2]
         var rb_step = res[3]
 
-        # Compute & store deterministic SemanticSceneDiff and advance TTL memory
+        var c_fin = self.app.resources.get_ptr_mut[AgentCritic]()
+        if c_fin:
+            StudioCriticRunner.finalize_web_status(
+                verdict,
+                c_fin.value()[unsafe_offset=0],
+                prep.metrics,
+                prep.web_preview_source,
+            )
+            self.last_web_preview_source = prep.web_preview_source
+            self.last_web_parity_flip = prep.metrics.web_parity_flip
+            self.last_web_preview_has_parity = prep.metrics.has_web_parity
+
+        # Compute & persist deterministic SemanticSceneDiff + baseline_snap and advance TTL memory (`#090`)
         var live_snap = self.capture_scene_snapshot_digest(
-            "critic_turn", health.floating_count, health.penetration_count
+            "critic_turn", prep.health.floating_count, prep.health.penetration_count
         )
         var mem_diff_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
         if mem_diff_opt:
@@ -5476,6 +5471,8 @@ struct FlintStudioState(Movable):
             self.agent_runtime.memory_digest = mem_diff_opt.value()[unsafe_offset=0].build_preamble_digest(
                 1400, stage_query
             )
+            if mem_dir.byte_length() > 0:
+                _ = save_memory_scene_state(mem_diff_opt.value()[unsafe_offset=0], mem_dir)
 
         if verdict.passed:
             var cp = self._capture_director_checkpoint("Critic ratchet pass")
@@ -5485,6 +5482,12 @@ struct FlintStudioState(Movable):
                 c_upd.value()[unsafe_offset=0].baseline_step_id = cp[1]
                 if mem_dir.byte_length() > 0:
                     _ = c_upd.value()[unsafe_offset=0].save_baselines(mem_dir)
+                    _ = save_critic_verdict_state(
+                        c_upd.value()[unsafe_offset=0],
+                        self.last_web_preview_source,
+                        self.last_web_parity_flip,
+                        mem_dir,
+                    )
             if has_dir and self.agent_runtime.agent_configured():
                 _ = self.dispatch_director_ready_stages()
             return True
@@ -5524,8 +5527,19 @@ struct FlintStudioState(Movable):
                 _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(False, "critic.ratchet", rem)
                 if mem_opt.value()[unsafe_offset=0].workspace_root.byte_length() > 0:
                     _ = mem_opt.value()[unsafe_offset=0].save_to_disk()
+                if mem_dir.byte_length() > 0:
+                    _ = save_memory_scene_state(mem_opt.value()[unsafe_offset=0], mem_dir)
                 self.agent_runtime.memory_digest = mem_opt.value()[unsafe_offset=0].build_preamble_digest(
                     1400, stage_query + " " + rem
+                )
+        if mem_dir.byte_length() > 0:
+            var c_save = self.app.resources.get_ptr[AgentCritic]()
+            if c_save:
+                _ = save_critic_verdict_state(
+                    c_save.value()[unsafe_offset=0],
+                    self.last_web_preview_source,
+                    self.last_web_parity_flip,
+                    mem_dir,
                 )
         if has_dir and next_stage >= 0 and self.agent_runtime.agent_configured():
             _ = self.dispatch_director_ready_stages()
@@ -7701,7 +7715,8 @@ struct FlintStudioState(Movable):
 
     def recover_autosave(mut self) -> Bool:
         """Brings back the autosave as one undoable step. The scene keeps its own file path and stays
-        dirty, so the recovered work is saved to the real scene file (and quitting still prompts)."""
+        dirty, so the recovered work is saved to the real scene file (and quitting still prompts).
+        Replays local CRC32-verified plaintext `FLAD` crash-recovery journals even when Noise-PFS is enabled (`#094`/`#101`)."""
         if self.pie.mode != PIE_STOPPED:
             return False
         var p = self.autosave_path()
@@ -7712,7 +7727,7 @@ struct FlintStudioState(Movable):
                 var dj = read_delta_journal(self.project_root, src)
                 if dj[0]:
                     for bi in range(len(dj[1])):
-                        _ = self.ingest_coop_batch(dj[1][bi])
+                        _ = self.ingest_recovery_delta_batch(dj[1][bi])
             return ok
         # Nothing for this scene: offer the newest recoverable scene of the project (a crash while
         # editing another level). The work comes back under that scene's own path, still dirty.
@@ -7729,7 +7744,7 @@ struct FlintStudioState(Movable):
             var dj = read_delta_journal(self.project_root, original)
             if dj[0]:
                 for bi in range(len(dj[1])):
-                    _ = self.ingest_coop_batch(dj[1][bi])
+                    _ = self.ingest_recovery_delta_batch(dj[1][bi])
         return ok
 
     def _untitled_save_suggestion(self) -> String:
@@ -8719,89 +8734,29 @@ struct FlintStudioState(Movable):
         if placed < 0:
             raise Error("Could not use result on the current selection")
 
-        # 2. Gate placement through AgentCritic semantic health + live viewport HDR-FLIP & exposure evaluation
-        var post_health = compute_studio_semantic_health(self)
+        # 2. Gate placement through unified `StudioCriticRunner` (HDR-FLIP + strict WebGPU validation, `#089`/`#090`)
+        var mem_root = self.project_root if self.project_root.byte_length() > 0 else self.agent_runtime.workspace_root
+        var mem_dir = (mem_root + "/.flint/memory") if mem_root.byte_length() > 0 else String("")
+        var run_res = StudioCriticRunner.evaluate(self, workspace_root=mem_root)
+        var post_health = run_res.health.copy()
         var new_floating = post_health.floating_count - pre_health.floating_count
         var new_pen = post_health.penetration_count - pre_health.penetration_count
-        if not self.app.resources.has[AgentCritic]():
-            self.app.insert_resource(AgentCritic())
-        var cm = CriticMetrics()
-        cm.floating_count = post_health.floating_count
-        cm.penetration_count = post_health.penetration_count
-        cm.nav_walkable_ratio = post_health.nav_walkable_ratio
-        cm.state_hash = self.state_hash()
-        for oi in range(min(len(post_health.offending_editor_ids), len(post_health.offending_reasons))):
-            cm.add_offender(post_health.offending_editor_ids[oi], post_health.offending_reasons[oi])
-        var cap_px: List[UInt32]
-        var cap_w: Int
-        var cap_h: Int
-        if len(self._capture_cache_px) > 0 and self._capture_cache_w > 0 and self._capture_cache_h > 0:
-            cap_px = self._capture_cache_px.copy()
-            cap_w = self._capture_cache_w
-            cap_h = self._capture_cache_h
-        else:
-            var prev_lazy = self.allow_lazy_headless_vulkan
-            self.allow_lazy_headless_vulkan = False
-            var cap = self.render_viewport_capture(160, 90, suppress_stdio=True)
-            self.allow_lazy_headless_vulkan = prev_lazy
-            cap_w = cap[0]
-            cap_h = cap[1]
-            cap_px = cap[2].copy()
-        if len(cap_px) > 0 and cap_w > 0 and cap_h > 0:
-            var exp = compute_image_exposure_ratios(cap_px)
-            cm.clipped_white_ratio = exp[0]
-            cm.crushed_black_ratio = exp[1]
         var critic_ok = True
         var critic_reason = String("")
-        var c_opt = self.app.resources.get_ptr_mut[AgentCritic]()
-        if c_opt:
-            ref critic = c_opt.value()[unsafe_offset=0]
-            if (
-                critic.has_baseline
-                and len(cap_px) >= cap_w * cap_h
-                and cap_w > 0
-                and cap_h > 0
-                and len(critic.baseline_pixels) >= critic.baseline_w * critic.baseline_h
-                and critic.baseline_w > 0
-                and critic.baseline_h > 0
-            ):
-                var ref_matched = (
-                    critic.baseline_pixels.copy()
-                    if (critic.baseline_w == cap_w and critic.baseline_h == cap_h and len(critic.baseline_pixels) == cap_w * cap_h)
-                    else resample_argb_bilinear(critic.baseline_pixels, critic.baseline_w, critic.baseline_h, cap_w, cap_h)
-                )
-                if len(ref_matched) == cap_w * cap_h:
-                    var ref_hdr = Self._argb_to_linear_hdr_rgb(ref_matched)
-                    var cur_hdr = Self._argb_to_linear_hdr_rgb(cap_px)
-                    cm.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, cap_w, cap_h, num_exposures=3))
-                    cm.has_flip = True
-            var has_wg = self._auto_populate_web_preview_if_rendered()
-            var exp_h = critic.baseline_state_hash if (critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0)) else UInt64(0)
-            var empty_web_px = List[UInt32]()
-            critic.populate_derived_metrics(
-                cm,
-                cap_px,
-                cap_w,
-                cap_h,
-                web_pixels=self.last_web_preview_pixels if (has_wg and self.last_web_preview_is_webgpu) else empty_web_px,
-                web_w=self.last_web_preview_w if (has_wg and self.last_web_preview_is_webgpu) else 0,
-                web_h=self.last_web_preview_h if (has_wg and self.last_web_preview_is_webgpu) else 0,
-                expected_hash=exp_h,
-            )
-            var verdict = critic.evaluate(cm, cap_px, cap_w, cap_h)
-            if not verdict.passed and (
-                new_floating > 0
-                or new_pen > 0
-                or verdict.visual_status == GATE_STATUS_RED
-                or verdict.gameplay_status == GATE_STATUS_RED
-            ):
-                critic_ok = False
-                for ri in range(len(verdict.remediation)):
-                    if ri > 0:
-                        critic_reason += "; "
-                    critic_reason += verdict.remediation[ri]
-                if critic_reason.byte_length() == 0:
-                    critic_reason = "visual or spatial critic regression"
+        ref verdict = run_res.verdict
+        if not verdict.passed and (
+            new_floating > 0
+            or new_pen > 0
+            or verdict.visual_status == GATE_STATUS_RED
+            or verdict.gameplay_status == GATE_STATUS_RED
+        ):
+            critic_ok = False
+            for ri in range(len(verdict.remediation)):
+                if ri > 0:
+                    critic_reason += "; "
+                critic_reason += verdict.remediation[ri]
+            if critic_reason.byte_length() == 0:
+                critic_reason = "visual or spatial critic regression"
         if enforce_critic and not critic_ok:
             _ = self.undo()
             var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
@@ -8809,17 +8764,19 @@ struct FlintStudioState(Movable):
                 _ = mem_opt.value()[unsafe_offset=0].record_approval_decision(
                     False, "creative.place:" + asset, critic_reason
                 )
+                if mem_dir.byte_length() > 0:
+                    _ = save_memory_scene_state(mem_opt.value()[unsafe_offset=0], mem_dir)
             self.creative.status = "Blocked by AgentCritic: " + critic_reason
             raise Error("Creative placement rejected by AgentCritic: " + critic_reason)
 
-        # Record semantic diff, update AssetIndex (unified `/.flint/gen` path) & register approved asset
+        # Record & persist semantic diff + baseline_snap, update AssetIndex & register approved asset
         var post_snap = self.capture_scene_snapshot_digest(
             "post_creative", post_health.floating_count, post_health.penetration_count
         )
         var mem_opt = self.app.resources.get_ptr_mut[AgentMemoryStore]()
         if mem_opt:
             mem_opt.value()[unsafe_offset=0].set_baseline_snapshot(pre_snap^)
-            _ = mem_opt.value()[unsafe_offset=0].compute_and_store_diff(post_snap)
+            _ = mem_opt.value()[unsafe_offset=0].compute_and_store_diff(post_snap, flip_delta=verdict.flip_mean)
             if asset.endswith(".flmat"):
                 mem_opt.value()[unsafe_offset=0].save_material_recipe(
                     asset, '{"path":' + '"' + path + '"}', "", "creative,material"
@@ -8834,6 +8791,8 @@ struct FlintStudioState(Movable):
                     pinned=False,
                     tags="creative,asset," + asset,
                 )
+            if mem_dir.byte_length() > 0:
+                _ = save_memory_scene_state(mem_opt.value()[unsafe_offset=0], mem_dir)
         self.creative_approved_assets.append(path)
         self.creative_asset_index_dirty = True
         if ai_index_creative_asset_siglip(self.project_root, asset):
@@ -9456,6 +9415,7 @@ struct FlintStudioState(Movable):
         prev_anchor: Int,
         label: String,
         coalesce_key: UInt64 = 0,
+        stamp_coop_transform: Bool = True,
     ):
         self.invalidate_capture_cache()
         if self._suppress_undo_record:
@@ -9492,7 +9452,8 @@ struct FlintStudioState(Movable):
                 self.undo_stack[top_i].next_anchor_id = self.selection_anchor_id
                 self.undo_stack[top_i].external_mat_reload_epochs = ext_snap^
                 # Preserve initial `before_edlt_v2_op` while advancing `after_edlt_v2_op` & co-op log (`#101`)
-                if not self._applying_remote_coop and op == TX_PATCH_ENTITY and entity_id >= 0 and self.is_alive_id(entity_id):
+                # Skip when caller (`commit_node_edit`) stamps changed channels directly to avoid double-stamping!
+                if stamp_coop_transform and not self._applying_remote_coop and (op == TX_PATCH_ENTITY or op == TX_BATCH_EDIT) and entity_id >= 0 and self.is_alive_id(entity_id):
                     var eh_c = self.resolve_entity(entity_id)
                     var ed_c = self.editor_id_of(entity_id)
                     if eh_c.valid() and ed_c != UInt64(0):
@@ -10513,6 +10474,19 @@ struct FlintStudioState(Movable):
                 or updated_view.emissive.z != before_emiss.z
                 or updated_view.opacity != before_opac
             )
+            var transform_changed = (
+                updated_view.translation.x != before_pos.x
+                or updated_view.translation.y != before_pos.y
+                or updated_view.translation.z != before_pos.z
+                or updated_view.rotation.x != before_rot.x
+                or updated_view.rotation.y != before_rot.y
+                or updated_view.rotation.z != before_rot.z
+                or updated_view.rotation.w != before_rot.w
+                or updated_view.scale.x != before_scale.x
+                or updated_view.scale.y != before_scale.y
+                or updated_view.scale.z != before_scale.z
+            )
+            var name_changed = after_name != before_name
             var before_delta = List[UInt8]() if can_coalesce_delta else self._capture_entity_delta_blob(entity_id)
             if not self._apply_view_to_world(entity_id, updated_view, skip_collider_rb=True):
                 return False
@@ -10526,19 +10500,27 @@ struct FlintStudioState(Movable):
                 prev_anchor,
                 label,
                 coalesce_key=coalesce_key,
+                stamp_coop_transform=False,
             )
             var eh = self.resolve_entity(entity_id)
-            if eh.valid() and len(self.undo_stack) > 0:
+            if (
+                not self._applying_remote_coop
+                and not self._suppress_undo_record
+                and self.pie.mode == PIE_STOPPED
+                and eh.valid()
+                and len(self.undo_stack) > 0
+            ):
                 var ed_id = self.editor_id_of(entity_id)
                 if ed_id != UInt64(0):
                     self.coop_bridge.bind_entity(eh, ed_id)
                 var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
                 var last_i = len(self.undo_stack) - 1
-                if after_name != before_name:
+                # Stamp ALL changed channels independently (never `if/elif/else` dropping simultaneous edits, `#101`)!
+                if name_changed:
                     _ = self.coop_bridge.stamp_existing_tx_meta_edit(
                         eh, before_name, after_name, now_ms, self.undo_stack[last_i]
                     )
-                elif mat_changed:
+                if mat_changed:
                     _ = self.coop_bridge.stamp_existing_tx_material_edit(
                         self.app.world,
                         eh,
@@ -10550,7 +10532,7 @@ struct FlintStudioState(Movable):
                         now_ms,
                         self.undo_stack[last_i],
                     )
-                else:
+                if transform_changed or (not name_changed and not mat_changed):
                     _ = self.coop_bridge.stamp_existing_tx_transform_edit(
                         self.app.world, eh, before_pos, before_rot, before_scale, now_ms, self.undo_stack[last_i]
                     )
@@ -11605,6 +11587,10 @@ struct FlintStudioState(Movable):
         model_dir: String = "",
         fps: Float32 = Float32(30.0),
         target_entity_id: Int = -1,
+        steps: Int = 20,
+        text_guidance: Float32 = Float32(2.0),
+        spatial_guidance: Float32 = Float32(2.0),
+        conditioner: KimodoConditioner = KimodoConditioner(),
     ) -> Tuple[Bool, Int, Int, Bool, String]:
         var eff_eid = target_entity_id if target_entity_id >= 0 else max(0, self.selected_entity_id)
         var e_bits = self.resolve_entity(eff_eid).to_bits() if self.is_alive_id(eff_eid) else UInt64(0)
@@ -11627,6 +11613,10 @@ struct FlintStudioState(Movable):
             fps,
             eff_eid,
             e_bits,
+            steps=steps,
+            text_guidance=text_guidance,
+            spatial_guidance=spatial_guidance,
+            conditioner=conditioner,
         )
 
     def poll_kimodo_generation(mut self) -> Int:
@@ -11678,8 +11668,23 @@ struct FlintStudioState(Movable):
         fps: Float32 = Float32(30.0),
         target_entity_id: Int = -1,
         async_mode: Bool = False,
+        steps: Int = 20,
+        text_guidance: Float32 = Float32(2.0),
+        spatial_guidance: Float32 = Float32(2.0),
+        conditioner: KimodoConditioner = KimodoConditioner(),
     ) -> Tuple[Bool, Int, Int, Bool, String]:
-        var sub = self.submit_kimodo_generation_async(prompt, frames, seed, model_dir, fps, target_entity_id)
+        var sub = self.submit_kimodo_generation_async(
+            prompt,
+            frames,
+            seed,
+            model_dir,
+            fps,
+            target_entity_id,
+            steps=steps,
+            text_guidance=text_guidance,
+            spatial_guidance=spatial_guidance,
+            conditioner=conditioner,
+        )
         if not sub[0] or async_mode:
             return sub
         var jid = sub[1]
@@ -13476,3 +13481,586 @@ def compute_studio_semantic_health(studio: FlintStudioState) -> StudioSemanticHe
         studio.has_ground_plane,
         studio.ground_plane_y,
     )
+
+
+def _mem_str_bytes(s: String) -> List[UInt8]:
+    var b = s.as_bytes()
+    var out = List[UInt8](capacity=len(b))
+    for i in range(len(b)):
+        out.append(b[i])
+    return out^
+
+
+def _mem_parse_u64_node(doc: JsonDocument, node: Int) -> UInt64:
+    if node < 0:
+        return UInt64(0)
+    if doc.nodes[node].kind == 3:
+        return FlintStudioState._parse_u64_hash_str(doc.text(node, "0"))
+    var iv = doc.integer(node, 0)
+    return UInt64(iv) if iv > 0 else UInt64(0)
+
+
+def _mem_fmt_vec3(v: Vec3) -> String:
+    return "[" + String(Float64(v.x)) + "," + String(Float64(v.y)) + "," + String(Float64(v.z)) + "]"
+
+
+def _mem_parse_vec3(doc: JsonDocument, node: Int, default_v: Vec3 = Vec3()) -> Vec3:
+    if node < 0 or doc.nodes[node].kind != 4 or doc.array_size(node) < 3:
+        return default_v
+    return Vec3(
+        Float32(doc.number(doc.at(node, 0), Float64(default_v.x))),
+        Float32(doc.number(doc.at(node, 1), Float64(default_v.y))),
+        Float32(doc.number(doc.at(node, 2), Float64(default_v.z))),
+    )
+
+
+def save_memory_scene_state(store: AgentMemoryStore, mem_dir: String) -> Bool:
+    """Persists `AgentMemoryStore.baseline_snap` and `AgentMemoryStore.last_diff` under `.flint/memory/`
+    so scene baselines and semantic diffs survive Studio restarts (`#090`)."""
+    if mem_dir.byte_length() == 0:
+        return False
+    _ = make_dirs(mem_dir)
+    var ok_all = True
+    if store.has_baseline_snap:
+        ref bs = store.baseline_snap
+        var ents_s = String("[")
+        for i in range(len(bs.entities)):
+            if i > 0:
+                ents_s += ","
+            ref e = bs.entities[i]
+            ents_s += (
+                '{"editor_id":' + json_quote(String(e.editor_id))
+                + ',"name":' + json_quote(e.name)
+                + ',"position":' + _mem_fmt_vec3(e.position)
+                + ',"scale":' + _mem_fmt_vec3(e.scale)
+                + ',"material_id":' + String(e.material_id)
+                + ',"visible":' + ("true" if e.visible else "false")
+                + ',"enabled":' + ("true" if e.enabled else "false")
+                + "}"
+            )
+        ents_s += "]"
+        var snap_json = (
+            '{"version":1,"has_baseline":true'
+            + ',"label":' + json_quote(bs.label)
+            + ',"mood_name":' + json_quote(bs.mood_name)
+            + ',"exposure":' + String(Float64(bs.exposure))
+            + ',"fog_density":' + String(Float64(bs.fog_density))
+            + ',"floating_count":' + String(bs.floating_count)
+            + ',"penetration_count":' + String(bs.penetration_count)
+            + ',"state_hash":' + json_quote(String(bs.state_hash))
+            + ',"entities":' + ents_s + "}\n"
+        )
+        var snap_bytes = _mem_str_bytes(snap_json)
+        ok_all = write_bytes(mem_dir + "/scene_baseline.json", snap_bytes) and ok_all
+    var diff_json = store.last_diff.to_json() + "\n"
+    var diff_bytes = _mem_str_bytes(diff_json)
+    ok_all = write_bytes(mem_dir + "/last_diff.json", diff_bytes) and ok_all
+    return ok_all
+
+
+def load_memory_scene_state(mut store: AgentMemoryStore, mem_dir: String) -> Bool:
+    """Restores persisted `baseline_snap` and `last_diff` from `.flint/memory/` (`#090`)."""
+    if mem_dir.byte_length() == 0:
+        return False
+    var loaded_any = False
+    var base_path = mem_dir + "/scene_baseline.json"
+    if file_size(base_path) > 0:
+        var bdoc = parse_json(read_bytes(base_path))
+        if bdoc.valid and bdoc.root >= 0 and bdoc.nodes[bdoc.root].kind == 5:
+            var snap = SceneSnapshotDigest(bdoc.text(bdoc.object_get(bdoc.root, "label"), "baseline"))
+            snap.mood_name = bdoc.text(bdoc.object_get(bdoc.root, "mood_name"), "default")
+            snap.exposure = Float32(bdoc.number(bdoc.object_get(bdoc.root, "exposure"), 1.0))
+            snap.fog_density = Float32(bdoc.number(bdoc.object_get(bdoc.root, "fog_density"), 0.0))
+            snap.floating_count = bdoc.integer(bdoc.object_get(bdoc.root, "floating_count"), 0)
+            snap.penetration_count = bdoc.integer(bdoc.object_get(bdoc.root, "penetration_count"), 0)
+            snap.state_hash = _mem_parse_u64_node(bdoc, bdoc.object_get(bdoc.root, "state_hash"))
+            var earr = bdoc.object_get(bdoc.root, "entities")
+            if earr >= 0 and bdoc.nodes[earr].kind == 4:
+                for i in range(bdoc.array_size(earr)):
+                    var en = bdoc.at(earr, i)
+                    if en < 0 or bdoc.nodes[en].kind != 5:
+                        continue
+                    snap.entities.append(
+                        SceneEntitySnap(
+                            editor_id=_mem_parse_u64_node(bdoc, bdoc.object_get(en, "editor_id")),
+                            name=bdoc.text(bdoc.object_get(en, "name"), ""),
+                            position=_mem_parse_vec3(bdoc, bdoc.object_get(en, "position"), Vec3()),
+                            scale=_mem_parse_vec3(bdoc, bdoc.object_get(en, "scale"), Vec3(1.0, 1.0, 1.0)),
+                            material_id=bdoc.integer(bdoc.object_get(en, "material_id"), 0),
+                            visible=bdoc.boolean(bdoc.object_get(en, "visible"), True),
+                            enabled=bdoc.boolean(bdoc.object_get(en, "enabled"), True),
+                        )
+                    )
+            store.set_baseline_snapshot(snap^)
+            loaded_any = True
+
+    var diff_path = mem_dir + "/last_diff.json"
+    if file_size(diff_path) > 0:
+        var ddoc = parse_json(read_bytes(diff_path))
+        if ddoc.valid and ddoc.root >= 0 and ddoc.nodes[ddoc.root].kind == 5:
+            var diff = SemanticSceneDiff(
+                ddoc.text(ddoc.object_get(ddoc.root, "from"), "before"),
+                ddoc.text(ddoc.object_get(ddoc.root, "to"), "after"),
+            )
+            var a_arr = ddoc.object_get(ddoc.root, "added")
+            if a_arr >= 0 and ddoc.nodes[a_arr].kind == 4:
+                for i in range(ddoc.array_size(a_arr)):
+                    var it = ddoc.at(a_arr, i)
+                    if it >= 0 and ddoc.nodes[it].kind == 5:
+                        diff.added_ids.append(_mem_parse_u64_node(ddoc, ddoc.object_get(it, "editor_id")))
+                        diff.added_names.append(ddoc.text(ddoc.object_get(it, "name"), ""))
+            var r_arr = ddoc.object_get(ddoc.root, "removed")
+            if r_arr >= 0 and ddoc.nodes[r_arr].kind == 4:
+                for i in range(ddoc.array_size(r_arr)):
+                    var it = ddoc.at(r_arr, i)
+                    if it >= 0 and ddoc.nodes[it].kind == 5:
+                        diff.removed_ids.append(_mem_parse_u64_node(ddoc, ddoc.object_get(it, "editor_id")))
+                        diff.removed_names.append(ddoc.text(ddoc.object_get(it, "name"), ""))
+            var m_arr = ddoc.object_get(ddoc.root, "moved")
+            if m_arr >= 0 and ddoc.nodes[m_arr].kind == 4:
+                for i in range(ddoc.array_size(m_arr)):
+                    var it = ddoc.at(m_arr, i)
+                    if it >= 0 and ddoc.nodes[it].kind == 5:
+                        diff.moved_ids.append(_mem_parse_u64_node(ddoc, ddoc.object_get(it, "editor_id")))
+                        diff.moved_names.append(ddoc.text(ddoc.object_get(it, "name"), ""))
+                        diff.moved_deltas.append(_mem_parse_vec3(ddoc, ddoc.object_get(it, "delta"), Vec3()))
+            var mc_arr = ddoc.object_get(ddoc.root, "material_changed_ids")
+            if mc_arr >= 0 and ddoc.nodes[mc_arr].kind == 4:
+                for i in range(ddoc.array_size(mc_arr)):
+                    diff.material_changed_ids.append(_mem_parse_u64_node(ddoc, ddoc.at(mc_arr, i)))
+            diff.mood_changed = ddoc.boolean(ddoc.object_get(ddoc.root, "mood_changed"), False)
+            diff.prev_mood = ddoc.text(ddoc.object_get(ddoc.root, "prev_mood"), "")
+            diff.next_mood = ddoc.text(ddoc.object_get(ddoc.root, "next_mood"), "")
+            diff.exposure_delta = Float32(ddoc.number(ddoc.object_get(ddoc.root, "exposure_delta"), 0.0))
+            diff.fog_delta = Float32(ddoc.number(ddoc.object_get(ddoc.root, "fog_delta"), 0.0))
+            diff.delta_floating = ddoc.integer(ddoc.object_get(ddoc.root, "delta_floating"), 0)
+            diff.delta_penetrations = ddoc.integer(ddoc.object_get(ddoc.root, "delta_penetrations"), 0)
+            diff.flip_delta = ddoc.number(ddoc.object_get(ddoc.root, "flip_delta"), 0.0)
+            store.last_diff = diff^
+            loaded_any = True
+    return loaded_any
+
+
+def save_critic_verdict_state(
+    critic: AgentCritic,
+    web_preview_source: String,
+    web_parity_flip: Float64,
+    mem_dir: String,
+) -> Bool:
+    """Persists `AgentCritic.last_verdict` + WebGPU parity metadata to `.flint/memory/last_verdict.json` (`#090`)."""
+    if mem_dir.byte_length() == 0:
+        return False
+    _ = make_dirs(mem_dir)
+    ref v = critic.last_verdict
+    var rem_s = String("[")
+    for i in range(len(v.remediation)):
+        if i > 0:
+            rem_s += ","
+        rem_s += json_quote(v.remediation[i])
+    rem_s += "]"
+    var body = (
+        '{"version":1'
+        + ',"passed":' + ("true" if v.passed else "false")
+        + ',"ratchet_advanced":' + ("true" if v.ratchet_advanced else "false")
+        + ',"should_rollback":' + ("true" if v.should_rollback else "false")
+        + ',"rolled_back":' + ("true" if v.rolled_back else "false")
+        + ',"spatial_status":' + String(v.spatial_status)
+        + ',"visual_status":' + String(v.visual_status)
+        + ',"gameplay_status":' + String(v.gameplay_status)
+        + ',"web_status":' + String(v.web_status)
+        + ',"flip_mean":' + String(v.flip_mean)
+        + ',"flip_delta":' + String(v.flip_delta)
+        + ',"health_score":' + String(v.health_score)
+        + ',"ab_split_png_path":' + json_quote(v.ab_split_png_path)
+        + ',"remediation":' + rem_s
+        + ',"web_preview_source":' + json_quote(web_preview_source)
+        + ',"web_parity_flip":' + String(web_parity_flip)
+        + "}\n"
+    )
+    var verdict_bytes = _mem_str_bytes(body)
+    return write_bytes(mem_dir + "/last_verdict.json", verdict_bytes)
+
+
+def load_critic_verdict_state(
+    mut critic: AgentCritic,
+    mut web_preview_source: String,
+    mut web_parity_flip: Float64,
+    mem_dir: String,
+) -> Bool:
+    """Restores persisted `AgentCritic.last_verdict` + WebGPU parity metadata from `.flint/memory/last_verdict.json` (`#090`)."""
+    if mem_dir.byte_length() == 0:
+        return False
+    var path = mem_dir + "/last_verdict.json"
+    if file_size(path) <= 0:
+        return False
+    var doc = parse_json(read_bytes(path))
+    if not doc.valid or doc.root < 0 or doc.nodes[doc.root].kind != 5:
+        return False
+    var v = CriticVerdict()
+    v.passed = doc.boolean(doc.object_get(doc.root, "passed"), True)
+    v.ratchet_advanced = doc.boolean(doc.object_get(doc.root, "ratchet_advanced"), False)
+    v.should_rollback = doc.boolean(doc.object_get(doc.root, "should_rollback"), False)
+    v.rolled_back = doc.boolean(doc.object_get(doc.root, "rolled_back"), False)
+    v.spatial_status = doc.integer(doc.object_get(doc.root, "spatial_status"), v.spatial_status)
+    v.visual_status = doc.integer(doc.object_get(doc.root, "visual_status"), v.visual_status)
+    v.gameplay_status = doc.integer(doc.object_get(doc.root, "gameplay_status"), v.gameplay_status)
+    v.web_status = doc.integer(doc.object_get(doc.root, "web_status"), v.web_status)
+    v.flip_mean = doc.number(doc.object_get(doc.root, "flip_mean"), 0.0)
+    v.flip_delta = doc.number(doc.object_get(doc.root, "flip_delta"), 0.0)
+    v.health_score = doc.number(doc.object_get(doc.root, "health_score"), 1.0)
+    v.ab_split_png_path = doc.text(doc.object_get(doc.root, "ab_split_png_path"), "")
+    var r_arr = doc.object_get(doc.root, "remediation")
+    if r_arr >= 0 and doc.nodes[r_arr].kind == 4:
+        for i in range(doc.array_size(r_arr)):
+            var rs = doc.text(doc.at(r_arr, i), "")
+            if rs.byte_length() > 0:
+                v.remediation.append(rs)
+    critic.last_verdict = v^
+    var ws = doc.text(doc.object_get(doc.root, "web_preview_source"), "")
+    if ws.byte_length() > 0:
+        web_preview_source = ws
+    web_parity_flip = max(0.0, doc.number(doc.object_get(doc.root, "web_parity_flip"), web_parity_flip))
+    return True
+
+
+struct StudioCriticRunResult(Copyable, Movable):
+    """Unified output produced by `StudioCriticRunner` across live checks, creative placement, and MCP ratchet verify."""
+    var verdict: CriticVerdict
+    var metrics: CriticMetrics
+    var health: StudioSemanticHealth
+    var web_preview_source: String
+    var webgpu_preview_validated: Bool
+    var web_parity_flip: Float64
+    var cap_pixels: List[UInt32]
+    var cap_w: Int
+    var cap_h: Int
+    var prev_baseline_pixels: List[UInt32]
+    var prev_baseline_w: Int
+    var prev_baseline_h: Int
+    var prev_baseline_tx_id: UInt64
+    var prev_baseline_step_id: Int
+    var used_hdr_flip: Bool
+
+    def __init__(out self):
+        self.verdict = CriticVerdict()
+        self.metrics = CriticMetrics()
+        self.health = StudioSemanticHealth()
+        self.web_preview_source = String("missing")
+        self.webgpu_preview_validated = False
+        self.web_parity_flip = Float64(0.0)
+        self.cap_pixels = List[UInt32]()
+        self.cap_w = 0
+        self.cap_h = 0
+        self.prev_baseline_pixels = List[UInt32]()
+        self.prev_baseline_w = 0
+        self.prev_baseline_h = 0
+        self.prev_baseline_tx_id = UInt64(0)
+        self.prev_baseline_step_id = -1
+        self.used_hdr_flip = False
+
+    def __init__(out self, *, copy: Self):
+        self.verdict = copy.verdict.copy()
+        self.metrics = copy.metrics.copy()
+        self.health = copy.health.copy()
+        self.web_preview_source = copy.web_preview_source
+        self.webgpu_preview_validated = copy.webgpu_preview_validated
+        self.web_parity_flip = copy.web_parity_flip
+        self.cap_pixels = copy.cap_pixels.copy()
+        self.cap_w = copy.cap_w
+        self.cap_h = copy.cap_h
+        self.prev_baseline_pixels = copy.prev_baseline_pixels.copy()
+        self.prev_baseline_w = copy.prev_baseline_w
+        self.prev_baseline_h = copy.prev_baseline_h
+        self.prev_baseline_tx_id = copy.prev_baseline_tx_id
+        self.prev_baseline_step_id = copy.prev_baseline_step_id
+        self.used_hdr_flip = copy.used_hdr_flip
+
+
+struct StudioCriticRunner:
+    """Single shared critic evaluation pipeline consolidating `run_live_critic_check`,
+    `place_creative_result`, and `_tool_studio_ratchet_verify` (`#089`/`#090`):
+      - Linear HDR-FLIP (`hdr_flip_error`) against reference or baseline pixels
+      - Strict `source == "webgpu"` validation with `GATE_STATUS_AMBER` on `software_fallback`
+      - Deterministic live semantic health, exposure, hero-thirds, and state-hash verification
+      - Persistence of `last_verdict.json` under `.flint/memory/`."""
+
+    @staticmethod
+    def prepare(
+        mut studio: FlintStudioState,
+        workspace_root: String = "",
+        pixels_in: List[UInt32] = List[UInt32](),
+        w_in: Int = 0,
+        h_in: Int = 0,
+        ref_pixels: List[UInt32] = List[UInt32](),
+        ref_w: Int = 0,
+        ref_h: Int = 0,
+        web_pixels_in: List[UInt32] = List[UInt32](),
+        web_w_in: Int = 0,
+        web_h_in: Int = 0,
+        web_source_in: String = "",
+        min_floating: Int = 0,
+        min_penetration: Int = 0,
+        min_playtest_violations: Int = 0,
+        min_hero_thirds: Float32 = Float32(0.0),
+        caller_expected_hash: UInt64 = UInt64(0),
+        caller_has_web_parity: Bool = False,
+        caller_web_parity_flip: Float64 = Float64(0.0),
+        default_w: Int = 160,
+        default_h: Int = 90,
+    ) -> StudioCriticRunResult:
+        var out = StudioCriticRunResult()
+        var eff_root = (
+            workspace_root
+            if workspace_root.byte_length() > 0
+            else (studio.project_root if studio.project_root.byte_length() > 0 else studio.agent_runtime.workspace_root)
+        )
+        studio.ensure_memory_loaded(eff_root)
+        if not studio.app.resources.has[AgentCritic]():
+            studio.app.insert_resource(AgentCritic())
+
+        # 1. Resolve viewport pixels
+        if len(pixels_in) >= w_in * h_in and w_in > 0 and h_in > 0:
+            out.cap_pixels = pixels_in.copy()
+            out.cap_w = w_in
+            out.cap_h = h_in
+        elif len(studio._capture_cache_px) > 0 and studio._capture_cache_w > 0 and studio._capture_cache_h > 0:
+            out.cap_pixels = studio._capture_cache_px.copy()
+            out.cap_w = studio._capture_cache_w
+            out.cap_h = studio._capture_cache_h
+        else:
+            var prev_lazy = studio.allow_lazy_headless_vulkan
+            studio.allow_lazy_headless_vulkan = False
+            var cap = studio.render_viewport_capture(default_w, default_h, suppress_stdio=True)
+            studio.allow_lazy_headless_vulkan = prev_lazy
+            out.cap_w = cap[0]
+            out.cap_h = cap[1]
+            out.cap_pixels = cap[2].copy()
+
+        # 2. Live semantic health + visual exposure + hero thirds (never lowered by caller!)
+        out.health = compute_studio_semantic_health(studio)
+        var metrics = CriticMetrics()
+        metrics.floating_count = max(out.health.floating_count, max(0, min_floating))
+        metrics.penetration_count = max(out.health.penetration_count, max(0, min_penetration))
+        metrics.nav_walkable_ratio = out.health.nav_walkable_ratio
+        metrics.playtest_violations = max(studio.last_playtest_violations, max(0, min_playtest_violations))
+        metrics.state_hash = studio.state_hash()
+        for oi in range(min(len(out.health.offending_editor_ids), len(out.health.offending_reasons))):
+            metrics.add_offender(out.health.offending_editor_ids[oi], out.health.offending_reasons[oi])
+        if len(out.cap_pixels) >= out.cap_w * out.cap_h and out.cap_w > 0 and out.cap_h > 0:
+            var exp = compute_image_exposure_ratios(out.cap_pixels)
+            metrics.clipped_white_ratio = exp[0]
+            metrics.crushed_black_ratio = exp[1]
+            metrics.hero_thirds_offset = max(
+                compute_hero_thirds_offset(out.cap_pixels, out.cap_w, out.cap_h),
+                max(Float32(0.0), min_hero_thirds),
+            )
+        else:
+            metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, max(Float32(0.0), min_hero_thirds))
+
+        # 3. Resolve expected_hash (caller -> pinned regression -> critic baseline_state_hash)
+        var exp_hash = caller_expected_hash
+        if exp_hash == UInt64(0):
+            var m_peek = studio.app.resources.get_ptr[AgentMemoryStore]()
+            if m_peek:
+                ref regs = m_peek.value()[unsafe_offset=0].regressions
+                for ri in range(len(regs)):
+                    if regs[ri].expected_hash.byte_length() > 0:
+                        var parsed_h = FlintStudioState._parse_u64_hash_str(regs[ri].expected_hash)
+                        if parsed_h != UInt64(0):
+                            exp_hash = parsed_h
+                            break
+
+        # 4. Strict WebGPU preview resolution (`source == "webgpu"` vs `"software_fallback"` vs `"missing"`)
+        var eff_web_px = List[UInt32]()
+        var eff_web_w = 0
+        var eff_web_h = 0
+        var resolved_src = String(web_source_in.strip()).lower()
+        if len(web_pixels_in) >= web_w_in * web_h_in and web_w_in > 0 and web_h_in > 0:
+            if resolved_src == "software_fallback":
+                studio.last_web_preview_is_webgpu = False
+                studio.last_web_preview_source = String("software_fallback")
+            else:
+                if resolved_src.byte_length() == 0:
+                    resolved_src = String("webgpu")
+                studio.set_web_preview_pixels(web_pixels_in, web_w_in, web_h_in, is_webgpu=(resolved_src == "webgpu"))
+                if resolved_src == "webgpu":
+                    eff_web_px = web_pixels_in.copy()
+                    eff_web_w = web_w_in
+                    eff_web_h = web_h_in
+        elif resolved_src == "software_fallback":
+            studio.last_web_preview_is_webgpu = False
+            studio.last_web_preview_source = String("software_fallback")
+        else:
+            var prev_root = studio.project_root
+            if prev_root.byte_length() == 0 and eff_root.byte_length() > 0:
+                studio.project_root = eff_root
+            var has_wg = studio._auto_populate_web_preview_if_rendered(
+                max(1, out.cap_w) if out.cap_w > 0 else default_w,
+                max(1, out.cap_h) if out.cap_h > 0 else default_h,
+            )
+            studio.project_root = prev_root
+            if has_wg and studio.last_web_preview_is_webgpu:
+                resolved_src = String("webgpu")
+                eff_web_px = studio.last_web_preview_pixels.copy()
+                eff_web_w = studio.last_web_preview_w
+                eff_web_h = studio.last_web_preview_h
+            elif studio.last_web_preview_source == "software_fallback":
+                resolved_src = String("software_fallback")
+            else:
+                resolved_src = String("missing")
+        if resolved_src.byte_length() == 0:
+            resolved_src = String("missing")
+
+        # 5. Linear HDR-FLIP against explicit ref_pixels OR critic.baseline_pixels + derived metrics
+        var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
+        if c_opt:
+            ref critic = c_opt.value()[unsafe_offset=0]
+            out.prev_baseline_pixels = critic.baseline_pixels.copy()
+            out.prev_baseline_w = critic.baseline_w
+            out.prev_baseline_h = critic.baseline_h
+            out.prev_baseline_tx_id = critic.baseline_tx_id
+            out.prev_baseline_step_id = critic.baseline_step_id
+            if exp_hash == UInt64(0) and critic.contract.require_deterministic_hash and critic.baseline_state_hash != UInt64(0):
+                exp_hash = critic.baseline_state_hash
+
+            if len(out.cap_pixels) >= out.cap_w * out.cap_h and out.cap_w > 0 and out.cap_h > 0:
+                var cmp_ref = List[UInt32]()
+                if len(ref_pixels) >= ref_w * ref_h and ref_w > 0 and ref_h > 0:
+                    cmp_ref = (
+                        ref_pixels.copy()
+                        if (ref_w == out.cap_w and ref_h == out.cap_h and len(ref_pixels) == out.cap_w * out.cap_h)
+                        else resample_argb_bilinear(ref_pixels, ref_w, ref_h, out.cap_w, out.cap_h)
+                    )
+                elif (
+                    critic.has_baseline
+                    and len(critic.baseline_pixels) >= critic.baseline_w * critic.baseline_h
+                    and critic.baseline_w > 0
+                    and critic.baseline_h > 0
+                ):
+                    cmp_ref = (
+                        critic.baseline_pixels.copy()
+                        if (critic.baseline_w == out.cap_w and critic.baseline_h == out.cap_h and len(critic.baseline_pixels) == out.cap_w * out.cap_h)
+                        else resample_argb_bilinear(critic.baseline_pixels, critic.baseline_w, critic.baseline_h, out.cap_w, out.cap_h)
+                    )
+                if len(cmp_ref) == out.cap_w * out.cap_h:
+                    var ref_hdr = FlintStudioState._argb_to_linear_hdr_rgb(cmp_ref)
+                    var cur_hdr = FlintStudioState._argb_to_linear_hdr_rgb(out.cap_pixels)
+                    metrics.flip_mean = Float64(hdr_flip_error(ref_hdr, cur_hdr, out.cap_w, out.cap_h, num_exposures=3))
+                    metrics.has_flip = True
+                    out.used_hdr_flip = True
+
+            var prev_ht = metrics.hero_thirds_offset
+            critic.populate_derived_metrics(
+                metrics,
+                out.cap_pixels,
+                out.cap_w,
+                out.cap_h,
+                web_pixels=eff_web_px,
+                web_w=eff_web_w,
+                web_h=eff_web_h,
+                expected_hash=exp_hash,
+            )
+            metrics.hero_thirds_offset = max(metrics.hero_thirds_offset, prev_ht)
+            if caller_has_web_parity:
+                metrics.has_web_parity = True
+                metrics.web_parity_flip = max(metrics.web_parity_flip, max(0.0, caller_web_parity_flip))
+                if resolved_src != "software_fallback":
+                    resolved_src = String("webgpu")
+
+        out.web_preview_source = resolved_src
+        out.webgpu_preview_validated = (resolved_src == "webgpu" and metrics.has_web_parity)
+        out.web_parity_flip = metrics.web_parity_flip
+        out.metrics = metrics^
+        return out^
+
+    @staticmethod
+    def finalize_web_status(
+        mut verdict: CriticVerdict,
+        mut critic: AgentCritic,
+        metrics: CriticMetrics,
+        web_preview_source: String,
+    ):
+        """Enforces strict `source == "webgpu"` policy: `software_fallback` reports `GATE_STATUS_AMBER`
+        (distinct from missing `GATE_STATUS_UNRENDERED` and never promoted to `GATE_STATUS_GREEN`, `#089`)."""
+        if not metrics.has_web_parity and web_preview_source == "software_fallback":
+            verdict.web_status = GATE_STATUS_AMBER
+            verdict.remediation.append(
+                "Web parity: software_fallback preview is not a verified WebGPU capture (source=webgpu required)"
+            )
+            critic.last_verdict = verdict.copy()
+
+    @staticmethod
+    def evaluate(
+        mut studio: FlintStudioState,
+        workspace_root: String = "",
+        pixels_in: List[UInt32] = List[UInt32](),
+        w_in: Int = 0,
+        h_in: Int = 0,
+        ref_pixels: List[UInt32] = List[UInt32](),
+        ref_w: Int = 0,
+        ref_h: Int = 0,
+        web_pixels_in: List[UInt32] = List[UInt32](),
+        web_w_in: Int = 0,
+        web_h_in: Int = 0,
+        web_source_in: String = "",
+        min_floating: Int = 0,
+        min_penetration: Int = 0,
+        min_playtest_violations: Int = 0,
+        min_hero_thirds: Float32 = Float32(0.0),
+        caller_expected_hash: UInt64 = UInt64(0),
+        caller_has_web_parity: Bool = False,
+        caller_web_parity_flip: Float64 = Float64(0.0),
+        default_w: Int = 160,
+        default_h: Int = 90,
+        persist_verdict: Bool = True,
+    ) -> StudioCriticRunResult:
+        var res = Self.prepare(
+            studio,
+            workspace_root=workspace_root,
+            pixels_in=pixels_in,
+            w_in=w_in,
+            h_in=h_in,
+            ref_pixels=ref_pixels,
+            ref_w=ref_w,
+            ref_h=ref_h,
+            web_pixels_in=web_pixels_in,
+            web_w_in=web_w_in,
+            web_h_in=web_h_in,
+            web_source_in=web_source_in,
+            min_floating=min_floating,
+            min_penetration=min_penetration,
+            min_playtest_violations=min_playtest_violations,
+            min_hero_thirds=min_hero_thirds,
+            caller_expected_hash=caller_expected_hash,
+            caller_has_web_parity=caller_has_web_parity,
+            caller_web_parity_flip=caller_web_parity_flip,
+            default_w=default_w,
+            default_h=default_h,
+        )
+        var c_opt = studio.app.resources.get_ptr_mut[AgentCritic]()
+        if c_opt:
+            ref critic = c_opt.value()[unsafe_offset=0]
+            var v = critic.evaluate(
+                res.metrics,
+                res.cap_pixels,
+                res.cap_w,
+                res.cap_h,
+                ref_pixels,
+                ref_w,
+                ref_h,
+            )
+            Self.finalize_web_status(v, critic, res.metrics, res.web_preview_source)
+            res.verdict = v^
+            studio.last_web_preview_source = res.web_preview_source
+            studio.last_web_parity_flip = res.metrics.web_parity_flip
+            studio.last_web_preview_has_parity = res.metrics.has_web_parity
+            var eff_root = (
+                workspace_root
+                if workspace_root.byte_length() > 0
+                else (studio.project_root if studio.project_root.byte_length() > 0 else studio.agent_runtime.workspace_root)
+            )
+            if persist_verdict and eff_root.byte_length() > 0:
+                _ = save_critic_verdict_state(
+                    critic, res.web_preview_source, res.metrics.web_parity_flip, eff_root + "/.flint/memory"
+                )
+        return res^
