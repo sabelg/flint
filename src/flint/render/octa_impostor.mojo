@@ -45,6 +45,7 @@ from flint.render.aaa_visbuffer import (
     AAA_IMPOSTOR_MESHLET_SENTINEL,
     AAA_INSTANCE_WORDS,
     AAA_MAX_BINDLESS,
+    AAA_ORTHO_HEIGHT_WORD,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
     BIND_AAA_CLUSTERS,
@@ -915,6 +916,55 @@ def impostor_visbuffer_vertex_shader() -> List[UInt32]:
     return dsl.finish()
 
 
+def _emit_impostor_frag_cell_mip_lod(
+    mut s: AaaSpirvModule,
+    lu_id: UInt32,
+    lv_id: UInt32,
+    cell_res_est: Float32 = 64.0,
+    max_cell_mip: Float32 = 4.0,
+) -> UInt32:
+    """Computes fragment screen-space derivative cell-mip LOD via `OpDPdx`/`OpDPdy` in uniform
+    control flow, clamped to `[0, max_cell_mip]` so distant impostors filter cleanly with zero
+    cross-cell atlas bleeding (#015)."""
+    var dlu_dx = s.dpdx(lu_id)
+    var dlu_dy = s.dpdy(lu_id)
+    var dlv_dx = s.dpdx(lv_id)
+    var dlv_dy = s.dpdy(lv_id)
+    var rho2_x = s.fma(dlu_dx, dlu_dx, s.fmul(dlv_dx, dlv_dx))
+    var rho2_y = s.fma(dlu_dy, dlu_dy, s.fmul(dlv_dy, dlv_dy))
+    var rho2 = s.nmax(rho2_x, rho2_y)
+    var tex_rho2 = s.fmul(rho2, s.float(cell_res_est * cell_res_est))
+    var raw_lod = s.fmul(s.float(0.5), s.log2(s.nmax(s.float(1.0), tex_rho2)))
+    return s.nclamp(raw_lod, s.float(0.0), s.float(max_cell_mip))
+
+
+def _emit_impostor_compute_cell_mip_lod(
+    mut s: AaaSpirvModule,
+    b_globals: UInt32,
+    z_plane: UInt32,
+    radius: UInt32,
+    fw: UInt32,
+    fh: UInt32,
+    cell_res_est: Float32 = 64.0,
+    max_cell_mip: Float32 = 4.0,
+) -> UInt32:
+    """Analytical screen-footprint cell-mip LOD for compute resolve (`impostor_resolve_normal_ao_shader`),
+    handling both perspective (`b_globals[39,43] = tan_half_x/y`) and orthographic projection, clamped to
+    `[0, max_cell_mip]` to prevent cross-cell atlas bleeding (#015)."""
+    var ortho = s.fgt(s.load_float(b_globals, s.uint(UInt32(AAA_ORTHO_HEIGHT_WORD))), s.float(0.0))
+    var half_x = s.fabs(s.load_float(b_globals, s.uint(39)))
+    var half_y = s.fabs(s.load_float(b_globals, s.uint(43)))
+    var z_safe = s.nmax(s.float(0.05), z_plane)
+    var span_x = s.fmul(s.float(2.0), s.select_f(ortho, half_x, s.fmul(z_safe, half_x)))
+    var span_y = s.fmul(s.float(2.0), s.select_f(ortho, half_y, s.fmul(z_safe, half_y)))
+    var px_w_x = s.fdiv(span_x, s.nmax(s.float(1.0), fw))
+    var px_w_y = s.fdiv(span_y, s.nmax(s.float(1.0), fh))
+    var px_world = s.nmax(px_w_x, px_w_y)
+    var rho = s.fdiv(s.fmul(px_world, s.float(cell_res_est * Float32(0.5))), s.nmax(s.float(0.01), radius))
+    var raw_lod = s.log2(s.nmax(s.float(1.0), rho))
+    return s.nclamp(raw_lod, s.float(0.0), s.float(max_cell_mip))
+
+
 def impostor_visbuffer_fragment_shader() -> List[UInt32]:
     """Pure-Mojo `ShaderDsl` VisBuffer64 fragment shader for 3-frame parallax hemi-octahedral impostors.
 
@@ -960,6 +1010,8 @@ def impostor_visbuffer_fragment_shader() -> List[UInt32]:
     var dist = GpuF32(dsl.mod_addr, raw[].extract_f(uvd_id, 2))
     var grid_n_f = max_f(GpuF32(dsl.mod_addr, raw[].extract_f(uvd_id, 3)), Float32(2.0))
     var inv_gn = Float32(1.0) / grid_n_f
+    # Compute derivative-based cell-mip LOD in uniform control flow before any discard/branch (#015)
+    var cell_mip_lod = _emit_impostor_frag_cell_mip_lod(raw[], lu.id, lv.id)
 
     # 1. Coherent stochastic LOD dissolve (`stochastic_lod_select`)
     var lod_start = dsl.push_f32(5)
@@ -1011,18 +1063,18 @@ def impostor_visbuffer_fragment_shader() -> List[UInt32]:
     var uv0_base = raw[].vec2(((x0 + lu) * inv_gn).id, ((y0 + lv) * inv_gn).id)
     var uv1_base = raw[].vec2(((x1 + lu) * inv_gn).id, ((y1 + lv) * inv_gn).id)
     var uv2_base = raw[].vec2(((x2 + lu) * inv_gn).id, ((y2 + lv) * inv_gn).id)
-    var d0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv0_base, raw[].float(0.0)), 0))
-    var d1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv1_base, raw[].float(0.0)), 0))
-    var d2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv2_base, raw[].float(0.0)), 0))
+    var d0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv0_base, cell_mip_lod), 0))
+    var d1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv1_base, cell_mip_lod), 0))
+    var d2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_dslot.id, uv2_base, cell_mip_lod), 0))
     var s0 = clamp_f(d0 - Float32(0.5), Float32(-0.5), Float32(0.5)) * p_scale
     var s1 = clamp_f(d1 - Float32(0.5), Float32(-0.5), Float32(0.5)) * p_scale
     var s2 = clamp_f(d2 - Float32(0.5), Float32(-0.5), Float32(0.5)) * p_scale
     var uv0_p = raw[].vec2(((x0 + clamp_f(lu + tan_u * s0, Float32(0.0), Float32(1.0))) * inv_gn).id, ((y0 + clamp_f(lv + tan_v * s0, Float32(0.0), Float32(1.0))) * inv_gn).id)
     var uv1_p = raw[].vec2(((x1 + clamp_f(lu + tan_u * s1, Float32(0.0), Float32(1.0))) * inv_gn).id, ((y1 + clamp_f(lv + tan_v * s1, Float32(0.0), Float32(1.0))) * inv_gn).id)
     var uv2_p = raw[].vec2(((x2 + clamp_f(lu + tan_u * s2, Float32(0.0), Float32(1.0))) * inv_gn).id, ((y2 + clamp_f(lv + tan_v * s2, Float32(0.0), Float32(1.0))) * inv_gn).id)
-    var a0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv0_p, raw[].float(0.0)), 3))
-    var a1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv1_p, raw[].float(0.0)), 3))
-    var a2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv2_p, raw[].float(0.0)), 3))
+    var a0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv0_p, cell_mip_lod), 3))
+    var a1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv1_p, cell_mip_lod), 3))
+    var a2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, eff_slot.id, uv2_p, cell_mip_lod), 3))
     var cov = w0 * a0 + w1 * a1 + w2 * a2
     raw[].discard_if(cov.lt(Float32(0.5)).id)
     dsl.end_if()
@@ -1132,6 +1184,8 @@ def impostor_vsm_shadow_fragment_shader() -> List[UInt32]:
     var lu = GpuF32(dsl.mod_addr, raw[].extract_f(ug_id, 0))
     var lv = GpuF32(dsl.mod_addr, raw[].extract_f(ug_id, 1))
     var inv_gn = Float32(1.0) / max_f(GpuF32(dsl.mod_addr, raw[].extract_f(ug_id, 2)), Float32(2.0))
+    # Compute derivative-based cell-mip LOD in uniform control flow before branch (#015)
+    var cell_mip_lod = _emit_impostor_frag_cell_mip_lod(raw[], lu.id, lv.id)
     var x0 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 0)).to_f32()
     var y0 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 1)).to_f32()
     var x1 = GpuU32(dsl.mod_addr, raw[].extract_u(ca_id, 2)).to_f32()
@@ -1147,9 +1201,9 @@ def impostor_vsm_shadow_fragment_shader() -> List[UInt32]:
     var uv0 = raw[].vec2(((x0 + lu) * inv_gn).id, ((y0 + lv) * inv_gn).id)
     var uv1 = raw[].vec2(((x1 + lu) * inv_gn).id, ((y1 + lv) * inv_gn).id)
     var uv2 = raw[].vec2(((x2 + lu) * inv_gn).id, ((y2 + lv) * inv_gn).id)
-    var a0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv0, raw[].float(0.0)), 3))
-    var a1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv1, raw[].float(0.0)), 3))
-    var a2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv2, raw[].float(0.0)), 3))
+    var a0 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv0, cell_mip_lod), 3))
+    var a1 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv1, cell_mip_lod), 3))
+    var a2 = GpuF32(dsl.mod_addr, raw[].extract_f(raw[].sample_bindless_lod(bindless_arr, cov_slot.id, uv2, cell_mip_lod), 3))
     var cov = w0 * a0 + w1 * a1 + w2 * a2
     raw[].discard_if(cov.lt(Float32(0.5)).id)
     dsl.end_if()
@@ -1344,15 +1398,19 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var uv1_b = s.vec2(s.fmul(s.fadd(s.fadd(fx, s.float(1.0)), lu), inv_gn), s.fmul(s.fadd(s.fadd(fy, s.float(1.0)), lv), inv_gn))
     var uv2_b = s.vec2(s.fmul(s.fadd(c2x, lu), inv_gn), s.fmul(s.fadd(c2y, lv), inv_gn))
 
+    # Analytical screen-footprint cell-mip LOD clamped to cell mip count (zero shimmer & zero cross-cell bleed, #015)
+    var z_plane = s.fmul(t_plane, s.nmax(s.float(0.02), denom))
+    var cell_mip_lod = _emit_impostor_compute_cell_mip_lod(s, b_globals, z_plane, radius, fw, fh)
+
     var eff_dslot = s.select_u(s.ult(depth_slot_in, s.uint(UInt32(AAA_MAX_BINDLESS))), depth_slot_in, alb_slot)
     var s0_v = s.fvar(s.float(0.0))
     var s1_v = s.fvar(s.float(0.0))
     var s2_v = s.fvar(s.float(0.0))
     var shell_d_v = s.fvar(s.float(0.5))
     s.begin_if(s.ult(eff_dslot, s.uint(UInt32(AAA_MAX_BINDLESS))))
-    var d0 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv0_b, s.float(0.0)), 0)
-    var d1 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv1_b, s.float(0.0)), 0)
-    var d2 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv2_b, s.float(0.0)), 0)
+    var d0 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv0_b, cell_mip_lod), 0)
+    var d1 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv1_b, cell_mip_lod), 0)
+    var d2 = s.extract_f(s.sample_bindless_lod(bindless_arr, eff_dslot, uv2_b, cell_mip_lod), 0)
     s.store(s0_v, s.fmul(s.nclamp(s.fsub(d0, s.float(0.5)), s.float(-0.5), s.float(0.5)), p_scale))
     s.store(s1_v, s.fmul(s.nclamp(s.fsub(d1, s.float(0.5)), s.float(-0.5), s.float(0.5)), p_scale))
     s.store(s2_v, s.fmul(s.nclamp(s.fsub(d2, s.float(0.5)), s.float(-0.5), s.float(0.5)), p_scale))
@@ -1383,9 +1441,9 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var wn_y = s.fvar(s.float(1.0))
     var wn_z = s.fvar(s.float(0.0))
     s.begin_if(s.ult(nrm_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
-    var n0 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv0, s.float(0.0))
-    var n1 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv1, s.float(0.0))
-    var n2 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv2, s.float(0.0))
+    var n0 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv0, cell_mip_lod)
+    var n1 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv1, cell_mip_lod)
+    var n2 = s.sample_bindless_lod(bindless_arr, nrm_slot, uv2, cell_mip_lod)
     var bx = s.fma(w0, s.extract_f(n0, 0), s.fma(w1, s.extract_f(n1, 0), s.fmul(w2, s.extract_f(n2, 0))))
     var by = s.fma(w0, s.extract_f(n0, 1), s.fma(w1, s.extract_f(n1, 1), s.fmul(w2, s.extract_f(n2, 1))))
     var bz = s.fma(w0, s.extract_f(n0, 2), s.fma(w1, s.extract_f(n1, 2), s.fmul(w2, s.extract_f(n2, 2))))
@@ -1419,9 +1477,9 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var z_lin = s.fmul(t_shell, s.nmax(s.float(0.02), denom))
 
     s.begin_if(s.ult(alb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
-    var a0_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0))
-    var a1_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv1, s.float(0.0))
-    var a2_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv2, s.float(0.0))
+    var a0_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv0, cell_mip_lod)
+    var a1_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv1, cell_mip_lod)
+    var a2_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv2, cell_mip_lod)
     var ar_raw = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 0), s.fma(w1, s.extract_f(a1_s, 0), s.fmul(w2, s.extract_f(a2_s, 0)))))
     var ag_raw = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 1), s.fma(w1, s.extract_f(a1_s, 1), s.fmul(w2, s.extract_f(a2_s, 1)))))
     var ab_raw = s.nmax(s.float(0.0), s.fma(w0, s.extract_f(a0_s, 2), s.fma(w1, s.extract_f(a1_s, 2), s.fmul(w2, s.extract_f(a2_s, 2)))))

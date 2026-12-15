@@ -22,6 +22,7 @@ from flint.render.spirv import (
     AaaSpirvModule,
     emit,
 )
+from flint.render.spirv_validate import validate_spirv_module
 from flint.render.aaa_bsdf import (
     AAA_MATERIAL_WORDS,
     AAA_MAT_MAX_TEX_ID,
@@ -287,6 +288,111 @@ def _fallback_ir_eval_fn(mut b: ShaderIrBuilder):
     b.surface_output("base_color.z", c)
 
 
+def _gate_validated_spirv(var spv: List[UInt32]) -> List[UInt32]:
+    """Internal SPIR-V 1.5 structural/type/SSA-dominance gate for all `SurfaceShader.compile_spirv*`
+    entry points (#004): refuses to return unvalidated words."""
+    if len(spv) == 0 or not validate_spirv_module(spv).valid:
+        return List[UInt32]()
+    return spv^
+
+
+def _compile_visbuffer_sanitize_ir() -> ShaderIrGraph:
+    """Pure `ShaderDsl(ir_only=True)` VisBuffer surface output sanitization stage (#004):
+    clamps base_color/roughness/metallic/clearcoat/emissive/WPO and safely normalizes `normal_ts`
+    with `(0, 0, 1)` zero-length fallback, replacing legacy `ir_only=False` + `raw_module()` escapes."""
+    var dsl = ShaderDsl(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=0,
+        enable_bindless=False,
+        ir_only=True,
+    )
+    var bc_r = clamp_f(dsl.declare_ir_input_f32("raw_bc.x"), Float32(0.0), Float32(1.0))
+    var bc_g = clamp_f(dsl.declare_ir_input_f32("raw_bc.y"), Float32(0.0), Float32(1.0))
+    var bc_b = clamp_f(dsl.declare_ir_input_f32("raw_bc.z"), Float32(0.0), Float32(1.0))
+    var rgh_c = clamp_f(dsl.declare_ir_input_f32("raw_rgh"), Float32(0.04), Float32(1.0))
+    var met_c = clamp_f(dsl.declare_ir_input_f32("raw_met"), Float32(0.0), Float32(1.0))
+    var cc_c = clamp_f(dsl.declare_ir_input_f32("raw_cc"), Float32(0.0), Float32(1.0))
+    var cc_r_c = clamp_f(dsl.declare_ir_input_f32("raw_ccr"), Float32(0.04), Float32(1.0))
+    var em_r = max_f(dsl.declare_ir_input_f32("raw_em.x"), Float32(0.0))
+    var em_g = max_f(dsl.declare_ir_input_f32("raw_em.y"), Float32(0.0))
+    var em_b = max_f(dsl.declare_ir_input_f32("raw_em.z"), Float32(0.0))
+
+    var raw_nts = dsl.vec3(
+        dsl.declare_ir_input_f32("raw_nts.x"),
+        dsl.declare_ir_input_f32("raw_nts.y"),
+        dsl.declare_ir_input_f32("raw_nts.z"),
+    )
+    var n_len2 = dot(raw_nts, raw_nts)
+    var n_is_zero = n_len2.lt(Float32(1e-6))
+    var inv_n = Float32(1.0) / sqrt_f(max_f(n_len2, Float32(1e-6)))
+    var safe_nts = select_vec3(
+        n_is_zero,
+        dsl.vec3_const(0.0, 0.0, 1.0),
+        raw_nts * inv_n,
+    )
+
+    var wpo_x = clamp_f(dsl.declare_ir_input_f32("raw_wpo.x"), Float32(-1000.0), Float32(1000.0))
+    var wpo_y = clamp_f(dsl.declare_ir_input_f32("raw_wpo.y"), Float32(-1000.0), Float32(1000.0))
+    var wpo_z = clamp_f(dsl.declare_ir_input_f32("raw_wpo.z"), Float32(-1000.0), Float32(1000.0))
+
+    var outs = List[ShaderIrOutput]()
+    outs.append(ShaderIrOutput("bc.x", bc_r.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("bc.y", bc_g.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("bc.z", bc_b.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("rgh", rgh_c.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("met", met_c.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("cc", cc_c.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("ccr", cc_r_c.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("em.x", em_r.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("em.y", em_g.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("em.z", em_b.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("nts.x", safe_nts.x().id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("nts.y", safe_nts.y().id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("nts.z", safe_nts.z().id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("wpo.x", wpo_x.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("wpo.y", wpo_y.id, IR_TYPE_F32))
+    outs.append(ShaderIrOutput("wpo.z", wpo_z.id, IR_TYPE_F32))
+    var ir = dsl.build_ir("visbuffer_surface_sanitize", outs)
+    _ = ir.optimize_ir()
+    return ir^
+
+
+def _bind_live_surface_params_spirv(
+    mut m: AaaSpirvModule,
+    b_globals: UInt32,
+    shader_slot_id: UInt32,
+    params: ShaderParamBlock,
+    ir: ShaderIrGraph,
+) -> Dict[Int, UInt32]:
+    """Binds live `ShaderParamBlock` slots from `BIND_AAA_GLOBALS` (with static default fallback)
+    strictly for `IR_OP_PARAM_F32` slots referenced in `ir` (#004)."""
+    var param_map = Dict[Int, UInt32]()
+    var needed = List[Int]()
+    var seen = Dict[Int, Bool]()
+    for i in range(len(ir.insts)):
+        if ir.insts[i].op == IR_OP_PARAM_F32:
+            var slot = max(0, min(SHADER_PARAM_MAX_FLOATS - 1, Int(ir.insts[i].const_u32)))
+            if not seen.get(slot):
+                seen[slot] = True
+                needed.append(slot)
+    if len(needed) == 0:
+        return param_map^
+    var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
+    var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
+    var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
+    var param_base = m.iadd(
+        m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
+        m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+    )
+    for k in range(len(needed)):
+        var slot = needed[k]
+        var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(slot))))
+        param_map[slot] = m.select_f(live_cond, live_p, m.float(params.values[slot]))
+    return param_map^
+
+
 struct SurfaceShader(Copyable, Movable):
     """Pure-Mojo custom surface shader compiled to SPIR-V 1.5, SSA IR, WGSL, and GLSL ES 3.00."""
     var name: String
@@ -350,48 +456,46 @@ struct SurfaceShader(Copyable, Movable):
         enable_ray_query: Bool = False,
         use_tile_list: Bool = True,
     ) -> List[UInt32]:
-        """Compiles this `SurfaceShader` strictly through the unified `ShaderIrGraph` v2 optimizer & validator
-        (const-fold, CSE, DCE, SSA/binding validation, including `IR_OP_RAY_QUERY`) into a VisBuffer
-        SPIR-V 1.5 compute module (#004/#016 — zero non-IR fallback)."""
+        """Compiles this `SurfaceShader` strictly through the unified `ShaderDsl(ir_only=True)` +
+        `ShaderIrGraph` v2 optimizer & validator (const-fold, CSE, DCE, SSA/binding validation,
+        IR-native output sanitization, zero `ir_only=False` / `raw_module()` escapes) into a
+        `validate_spirv_module`-gated VisBuffer SPIR-V 1.5 compute module (#004/#016)."""
         var ir = self.compile_ir(optimize=True)
         var vrep = validate_ir(ir)
         var use_rq = enable_ray_query or ir.has_op(IR_OP_RAY_QUERY)
         if not vrep.valid:
             return List[UInt32]()
 
-        var dsl = ShaderDsl(
+        var sanitize_ir = _compile_visbuffer_sanitize_ir()
+        if not validate_ir(sanitize_ir).valid:
+            return List[UInt32]()
+
+        var mod = AaaSpirvModule(
             MODEL_GL_COMPUTE,
             group_width=8,
             group_height=8,
             push_words=AAA_PUSH_WORDS,
             enable_bindless=True,
             enable_ray_query=use_rq,
-            ir_only=False,
         )
         var pre = emit_visbuffer_shade_preamble(
-            dsl.raw_module()[],
+            mod,
             use_rq,
             AAA_SHADE_CLASS_CUSTOM,
             use_tile_list=use_tile_list,
             custom_shader_push_check=True,
         )
-        var shader_slot_id = dsl.raw_module()[].push_word(9)
-        dsl.configure_spirv_param_source(pre.b_globals, shader_slot_id, self.params)
+        var shader_slot_id = mod.push_word(9)
 
         # Sole IR-first lowering path: bind only live inputs & live params from the optimized IR!
         var live_in = Dict[String, Bool]()
         for i in range(len(ir.inputs)):
             live_in[ir.inputs[i].name] = True
 
-        var param_map = Dict[Int, UInt32]()
-        for i in range(len(ir.insts)):
-            if ir.insts[i].op == IR_OP_PARAM_F32:
-                var slot = Int(ir.insts[i].const_u32)
-                if not param_map.get(slot):
-                    var pv = dsl._emit_param_slot_f32(slot, self.params.values[slot], "param_" + String(slot))
-                    param_map[slot] = pv.id
+        var param_map = _bind_live_surface_params_spirv(
+            mod, pre.b_globals, shader_slot_id, self.params, ir
+        )
 
-        ref mod = dsl.raw_module()[]
         var input_map = Dict[String, UInt32]()
         input_map["world_pos.x"] = pre.wx
         input_map["world_pos.y"] = pre.wy
@@ -484,101 +588,94 @@ struct SurfaceShader(Copyable, Movable):
             pre.bindless_arr[1],
             pre.tlas_var,
         )
-        var bc_x = out_map.get("base_color.x").or_else(mod.float(0.8))
-        var bc_y = out_map.get("base_color.y").or_else(mod.float(0.8))
-        var bc_z = out_map.get("base_color.z").or_else(mod.float(0.8))
-        var nt_x = out_map.get("normal_ts.x").or_else(mod.float(0.0))
-        var nt_y = out_map.get("normal_ts.y").or_else(mod.float(0.0))
-        var nt_z = out_map.get("normal_ts.z").or_else(mod.float(1.0))
-        var rgh_id = out_map.get("roughness").or_else(mod.float(0.5))
-        var met_id = out_map.get("metallic").or_else(mod.float(0.0))
-        var em_x = out_map.get("emissive.x").or_else(mod.float(0.0))
-        var em_y = out_map.get("emissive.y").or_else(mod.float(0.0))
-        var em_z = out_map.get("emissive.z").or_else(mod.float(0.0))
-        var op_id = out_map.get("opacity").or_else(mod.float(1.0))
-        var cc_id = out_map.get("clearcoat").or_else(mod.float(0.0))
-        var ccr_id = out_map.get("clearcoat_roughness").or_else(mod.float(0.1))
-        var wpo_x_id = out_map.get("world_pos_offset.x").or_else(mod.float(0.0))
-        var wpo_y_id = out_map.get("world_pos_offset.y").or_else(mod.float(0.0))
-        var wpo_z_id = out_map.get("world_pos_offset.z").or_else(mod.float(0.0))
-        var mat_out = SurfaceMaterialOutputs(
-            GpuVec3(dsl.mod_addr, bc_x, bc_y, bc_z),
-            GpuVec3(dsl.mod_addr, nt_x, nt_y, nt_z),
-            GpuF32(dsl.mod_addr, rgh_id),
-            GpuF32(dsl.mod_addr, met_id),
-            GpuVec3(dsl.mod_addr, em_x, em_y, em_z),
-            GpuF32(dsl.mod_addr, op_id),
-            GpuF32(dsl.mod_addr, cc_id),
-            GpuF32(dsl.mod_addr, ccr_id),
-            GpuVec3(dsl.mod_addr, wpo_x_id, wpo_y_id, wpo_z_id),
+
+        # Lower IR-native `ShaderDsl(ir_only=True)` sanitization & normal normalization stage (#004)
+        var san_in = Dict[String, UInt32]()
+        san_in["raw_bc.x"] = out_map.get("base_color.x").or_else(mod.float(0.8))
+        san_in["raw_bc.y"] = out_map.get("base_color.y").or_else(mod.float(0.8))
+        san_in["raw_bc.z"] = out_map.get("base_color.z").or_else(mod.float(0.8))
+        san_in["raw_nts.x"] = out_map.get("normal_ts.x").or_else(mod.float(0.0))
+        san_in["raw_nts.y"] = out_map.get("normal_ts.y").or_else(mod.float(0.0))
+        san_in["raw_nts.z"] = out_map.get("normal_ts.z").or_else(mod.float(1.0))
+        san_in["raw_rgh"] = out_map.get("roughness").or_else(mod.float(0.5))
+        san_in["raw_met"] = out_map.get("metallic").or_else(mod.float(0.0))
+        san_in["raw_em.x"] = out_map.get("emissive.x").or_else(mod.float(0.0))
+        san_in["raw_em.y"] = out_map.get("emissive.y").or_else(mod.float(0.0))
+        san_in["raw_em.z"] = out_map.get("emissive.z").or_else(mod.float(0.0))
+        san_in["raw_cc"] = out_map.get("clearcoat").or_else(mod.float(0.0))
+        san_in["raw_ccr"] = out_map.get("clearcoat_roughness").or_else(mod.float(0.1))
+        san_in["raw_wpo.x"] = out_map.get("world_pos_offset.x").or_else(mod.float(0.0))
+        san_in["raw_wpo.y"] = out_map.get("world_pos_offset.y").or_else(mod.float(0.0))
+        san_in["raw_wpo.z"] = out_map.get("world_pos_offset.z").or_else(mod.float(0.0))
+        var empty_params = Dict[Int, UInt32]()
+        var san_out = lower_ir_body_into_spirv(
+            sanitize_ir,
+            mod,
+            san_in,
+            empty_params,
+            empty_bufs,
+            empty_lds_p,
+            empty_lds_v,
         )
 
-        var bc_r = clamp_f(mat_out.base_color.x(), Float32(0.0), Float32(1.0))
-        var bc_g = clamp_f(mat_out.base_color.y(), Float32(0.0), Float32(1.0))
-        var bc_b = clamp_f(mat_out.base_color.z(), Float32(0.0), Float32(1.0))
-        var rgh_c = clamp_f(mat_out.roughness, Float32(0.04), Float32(1.0))
-        var met_c = clamp_f(mat_out.metallic, Float32(0.0), Float32(1.0))
-        var cc_c = clamp_f(mat_out.clearcoat, Float32(0.0), Float32(1.0))
-        var cc_r_c = clamp_f(mat_out.clearcoat_roughness, Float32(0.04), Float32(1.0))
-        var em_r = max_f(mat_out.emissive.x(), Float32(0.0))
-        var em_g = max_f(mat_out.emissive.y(), Float32(0.0))
-        var em_b = max_f(mat_out.emissive.z(), Float32(0.0))
+        var bc_r_id = san_out.get("bc.x").or_else(mod.float(0.8))
+        var bc_g_id = san_out.get("bc.y").or_else(mod.float(0.8))
+        var bc_b_id = san_out.get("bc.z").or_else(mod.float(0.8))
+        var rgh_id = san_out.get("rgh").or_else(mod.float(0.5))
+        var met_id = san_out.get("met").or_else(mod.float(0.0))
+        var cc_id = san_out.get("cc").or_else(mod.float(0.0))
+        var ccr_id = san_out.get("ccr").or_else(mod.float(0.1))
+        var em_r_id = san_out.get("em.x").or_else(mod.float(0.0))
+        var em_g_id = san_out.get("em.y").or_else(mod.float(0.0))
+        var em_b_id = san_out.get("em.z").or_else(mod.float(0.0))
+        var nts_x_id = san_out.get("nts.x").or_else(mod.float(0.0))
+        var nts_y_id = san_out.get("nts.y").or_else(mod.float(0.0))
+        var nts_z_id = san_out.get("nts.z").or_else(mod.float(1.0))
+        var wpo_x_id = san_out.get("wpo.x").or_else(mod.float(0.0))
+        var wpo_y_id = san_out.get("wpo.y").or_else(mod.float(0.0))
+        var wpo_z_id = san_out.get("wpo.z").or_else(mod.float(0.0))
 
-        var n_len2 = dot(mat_out.normal_ts, mat_out.normal_ts)
-        var n_is_zero = n_len2.lt(Float32(1e-6))
-        var inv_n = Float32(1.0) / sqrt_f(max_f(n_len2, Float32(1e-6)))
-        var safe_nts = select_vec3(
-            n_is_zero,
-            dsl.vec3_const(0.0, 0.0, 1.0),
-            mat_out.normal_ts * inv_n,
-        )
-
-        var wpo_x = clamp_f(mat_out.world_pos_offset.x(), Float32(-1000.0), Float32(1000.0))
-        var wpo_y = clamp_f(mat_out.world_pos_offset.y(), Float32(-1000.0), Float32(1000.0))
-        var wpo_z = clamp_f(mat_out.world_pos_offset.z(), Float32(-1000.0), Float32(1000.0))
-
-        var m = dsl.raw_module()
-        var eff_wx = m[].fadd(pre.wx, wpo_x.id)
-        var eff_wy = m[].fadd(pre.wy, wpo_y.id)
-        var eff_wz = m[].fadd(pre.wz, wpo_z.id)
+        var eff_wx = mod.fadd(pre.wx, wpo_x_id)
+        var eff_wy = mod.fadd(pre.wy, wpo_y_id)
+        var eff_wz = mod.fadd(pre.wz, wpo_z_id)
 
         if self.shading_model == SURFACE_SHADING_UNLIT:
-            var out_r = m[].fadd(bc_r.id, em_r.id)
-            var out_g = m[].fadd(bc_g.id, em_g.id)
-            var out_b = m[].fadd(bc_b.id, em_b.id)
-            m[].store_float(pre.b_hdr, pre.out_pix_base, out_r)
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(1)), out_g)
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(2)), out_b)
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(3)), pre.z_lin)
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(4)), pre.vel_u)
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(5)), pre.vel_v)
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(6)), pre.wn_geom[0])
-            m[].store_float(pre.b_hdr, m[].iadd(pre.out_pix_base, m[].uint(7)), pre.wn_geom[1])
-            return dsl.finish()
+            var out_r = mod.fadd(bc_r_id, em_r_id)
+            var out_g = mod.fadd(bc_g_id, em_g_id)
+            var out_b = mod.fadd(bc_b_id, em_b_id)
+            mod.store_float(pre.b_hdr, pre.out_pix_base, out_r)
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(1)), out_g)
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(2)), out_b)
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(3)), pre.z_lin)
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(4)), pre.vel_u)
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(5)), pre.vel_v)
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(6)), pre.wn_geom[0])
+            mod.store_float(pre.b_hdr, mod.iadd(pre.out_pix_base, mod.uint(7)), pre.wn_geom[1])
+            return _gate_validated_spirv(mod.finish())
 
-        var alb_r_v = m[].fvar(bc_r.id)
-        var alb_g_v = m[].fvar(bc_g.id)
-        var alb_b_v = m[].fvar(bc_b.id)
-        var spec_fac_v = m[].fvar(m[].float(1.0))
-        var rough_v = m[].fvar(rgh_c.id)
-        var metal_v = m[].fvar(met_c.id)
-        var ccoat_r_v = m[].fvar(cc_r_c.id)
-        var em_r_v = m[].fvar(em_r.id)
-        var em_g_v = m[].fvar(em_g.id)
-        var em_b_v = m[].fvar(em_b.id)
-        var tn_x_v = m[].fvar(safe_nts.x().id)
-        var tn_y_v = m[].fvar(safe_nts.y().id)
-        var tn_z_v = m[].fvar(safe_nts.z().id)
-        var mat_ao_v = m[].fvar(pre.vtx_ao)
-        var road_paint_orm_v = m[].fvar(m[].float(-1.0))
+        var alb_r_v = mod.fvar(bc_r_id)
+        var alb_g_v = mod.fvar(bc_g_id)
+        var alb_b_v = mod.fvar(bc_b_id)
+        var spec_fac_v = mod.fvar(mod.float(1.0))
+        var rough_v = mod.fvar(rgh_id)
+        var metal_v = mod.fvar(met_id)
+        var ccoat_r_v = mod.fvar(ccr_id)
+        var em_r_v = mod.fvar(em_r_id)
+        var em_g_v = mod.fvar(em_g_id)
+        var em_b_v = mod.fvar(em_b_id)
+        var tn_x_v = mod.fvar(nts_x_id)
+        var tn_y_v = mod.fvar(nts_y_id)
+        var tn_z_v = mod.fvar(nts_z_id)
+        var mat_ao_v = mod.fvar(pre.vtx_ao)
+        var road_paint_orm_v = mod.fvar(mod.float(-1.0))
 
-        var zero_f = m[].float(0.0)
-        var one_f = m[].float(1.0)
-        var false_b = m[].ieq(m[].uint(1), m[].uint(0))
+        var zero_f = mod.float(0.0)
+        var one_f = mod.float(1.0)
+        var false_b = mod.ieq(mod.uint(1), mod.uint(0))
         var multilobe = self.shading_model == SURFACE_SHADING_PBR_MULTILOBE
 
         emit_visbuffer_shade_lighting_and_output(
-            m[],
+            mod,
             pre,
             eff_wx,
             eff_wy,
@@ -589,7 +686,7 @@ struct SurfaceShader(Copyable, Movable):
             spec_fac_v,
             rough_v,
             metal_v,
-            cc_c.id,
+            cc_id,
             ccoat_r_v,
             em_r_v,
             em_g_v,
@@ -597,12 +694,12 @@ struct SurfaceShader(Copyable, Movable):
             one_f,
             zero_f,
             zero_f,
-            m[].float(380.0),
-            m[].float(1.65),
+            mod.float(380.0),
+            mod.float(1.65),
             zero_f,
             zero_f,
             zero_f,
-            m[].float(0.5),
+            mod.float(0.5),
             zero_f,
             zero_f,
             zero_f,
@@ -613,7 +710,7 @@ struct SurfaceShader(Copyable, Movable):
             false_b,
             road_paint_orm_v,
             false_b,
-            m[].uint(0x3F),
+            mod.uint(0x3F),
             enable_ray_query=use_rq,
             is_all=False,
             emit_clearcoat=True,
@@ -623,7 +720,7 @@ struct SurfaceShader(Copyable, Movable):
             emit_wetness=False,
             emit_parallax=False,
         )
-        return dsl.finish()
+        return _gate_validated_spirv(mod.finish())
 
     def compile_ir(self, optimize: Bool = True) -> ShaderIrGraph:
         """Captures this `SurfaceShader` into clean, optimized `ShaderIrGraph` v2 without dead input/param bloat.
@@ -894,17 +991,9 @@ struct SurfaceShader(Copyable, Movable):
                 b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
             )
 
-        var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
-        var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
-        var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
-        var param_base = m.iadd(
-            m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
-            m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+        var param_map = _bind_live_surface_params_spirv(
+            m, b_globals, shader_slot_id, self.params, wpo_ir
         )
-        var param_map = Dict[Int, UInt32]()
-        for pi in range(SHADER_PARAM_MAX_FLOATS):
-            var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(pi))))
-            param_map[pi] = m.select_f(live_cond, live_p, m.float(self.params.values[pi]))
 
         var buf_map = Dict[Int, UInt32]()
         buf_map[BIND_AAA_GLOBALS] = b_globals
@@ -935,7 +1024,7 @@ struct SurfaceShader(Copyable, Movable):
             m.shl(m.bit_and(m.shr(inst_id, m.uint(10)), m.uint(0xFF)), m.uint(8)),
         )
         emit(m.code, OP_STORE, out_vis[1], m.uvec2(pay0, pay1_base))
-        return m.finish()
+        return _gate_validated_spirv(m.finish())
 
     def compile_spirv_wpo_forward_vertex(self) -> List[UInt32]:
         """Lowers the dead-output-sliced `slice_wpo()` graph into a Forward-Alpha `MODEL_VERTEX`
@@ -1004,17 +1093,9 @@ struct SurfaceShader(Copyable, Movable):
                 b_globals, m.uint(UInt32(AAA_GLOBALS_AUDIO_TELEMETRY_WORD + ai))
             )
 
-        var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
-        var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
-        var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
-        var param_base = m.iadd(
-            m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
-            m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+        var param_map = _bind_live_surface_params_spirv(
+            m, b_globals, shader_slot_id, self.params, wpo_ir
         )
-        var param_map = Dict[Int, UInt32]()
-        for pi in range(SHADER_PARAM_MAX_FLOATS):
-            var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(pi))))
-            param_map[pi] = m.select_f(live_cond, live_p, m.float(self.params.values[pi]))
 
         var buf_map = Dict[Int, UInt32]()
         buf_map[BIND_AAA_GLOBALS] = b_globals
@@ -1037,7 +1118,7 @@ struct SurfaceShader(Copyable, Movable):
         var jx = m.load_float(b_globals, m.uint(101))
         var jy = m.load_float(b_globals, m.uint(102))
         m.write_clip_position(m.fma(jx, clip[3], clip[0]), m.fma(jy, clip[3], clip[1]), clip[2], clip[3])
-        return m.finish()
+        return _gate_validated_spirv(m.finish())
 
     def compile_spirv_wpo_vertex(self) -> List[UInt32]:
         """Default WPO vertex SPIR-V emitter targeting the `R32G32_UINT` VisBuffer64 pipeline
@@ -1137,17 +1218,9 @@ struct SurfaceShader(Copyable, Movable):
             )
 
         # Live `ShaderParamBlock` reads from `b_globals` with static default fallback
-        var slot_masked = m.bit_and(shader_slot_id, m.uint(UInt32(SHADER_PARAM_MAX_SLOTS - 1)))
-        var mask_word = m.load_word(b_globals, m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_MASK_WORD)))
-        var live_cond = m.ine(m.bit_and(mask_word, m.shl(m.uint(1), slot_masked)), m.uint(0))
-        var param_base = m.iadd(
-            m.uint(UInt32(AAA_GLOBALS_SHADER_PARAMS_WORD)),
-            m.imul(slot_masked, m.uint(UInt32(SHADER_PARAM_MAX_FLOATS))),
+        var param_map = _bind_live_surface_params_spirv(
+            m, b_globals, shader_slot_id, self.params, ir
         )
-        var param_map = Dict[Int, UInt32]()
-        for pi in range(SHADER_PARAM_MAX_FLOATS):
-            var live_p = m.load_float(b_globals, m.iadd(param_base, m.uint(UInt32(pi))))
-            param_map[pi] = m.select_f(live_cond, live_p, m.float(self.params.values[pi]))
 
         var bindless_var = UInt32(0)
         var bindless_ptr_type = UInt32(0)
@@ -1244,4 +1317,4 @@ struct SurfaceShader(Copyable, Movable):
 
         var frag_rgba = m.vec4(m.load_f(acc_r), m.load_f(acc_g), m.load_f(acc_b), op_a)
         emit(m.code, OP_STORE, out_rgba_io[1], frag_rgba)
-        return m.finish()
+        return _gate_validated_spirv(m.finish())

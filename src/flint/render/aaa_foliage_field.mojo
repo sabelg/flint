@@ -38,6 +38,7 @@ from flint.render.aaa_npr_cel import (
     AAA_CEL_ENTRY_WORDS,
     AAA_GLOBALS_CEL_COUNT_WORD,
     AAA_GLOBALS_CEL_TABLE_WORD,
+    AAA_MAX_CEL_MATERIALS,
 )
 from flint.render.aaa_sky_atmosphere import emit_oct_encode_normal_spv
 from flint.render.aaa_visbuffer import AAA_PUSH_WORDS
@@ -1473,6 +1474,7 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var render_w = dsl.push_u32(8)
     var render_h = dsl.push_u32(9)
     var dissolve_factor = clamp_f(dsl.push_f32(11), Float32(0.0), Float32(1.0))
+    var foliage_mat_id = dsl.push_u32(12)  # FoliageFieldConfig.material_id cel scan key (0 = unset fallback, #015)
     var fc = raw[].frag_coord()
     var px = GpuU32(dsl.mod_addr, raw[].saturate_uint(raw[].extract_f(fc, 0)))
     var py = GpuU32(dsl.mod_addr, raw[].saturate_uint(raw[].extract_f(fc, 1)))
@@ -1575,9 +1577,9 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var direct = sun_rgb * ((wrap_ndl_pbr * Float32(0.318309886) + sss) * vsm_vis)
     var lit_pbr = albedo * (direct + sky_amb * Float32(0.85)) * root_ao
 
-    # Read companion `AaaCelParams` table from `b_globals` (`AAA_GLOBALS_CEL_COUNT_WORD` / `AAA_GLOBALS_CEL_TABLE_WORD`)
-    # using non-colliding slot base `FOLIAGE_CEL_SLOT_BASE = 3` so stylized cel botanical blades (`species >= 3`)
-    # never collide with character skin/hair/cloth cel slots `0..2` (#015).
+    # Read companion `AaaCelParams` table from `b_globals` (`AAA_GLOBALS_CEL_COUNT_WORD` / `AAA_GLOBALS_CEL_TABLE_WORD`):
+    # when `push[12]` (`FoliageFieldConfig.material_id`) != 0, scan the cel table by exact `material_id`;
+    # only fall back to `FOLIAGE_CEL_SLOT_BASE = 3` when `material_id == 0` (unset) and `species >= 3` (#015).
     var cel_thresh = dsl.var_f32_const(0.48)
     var cel_feather = dsl.var_f32_const(0.015)
     var cel_amb = dsl.var_f32_const(0.32)
@@ -1592,25 +1594,51 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var lit_r = dsl.var_f32(lit_pbr.x())
     var lit_g = dsl.var_f32(lit_pbr.y())
     var lit_b = dsl.var_f32(lit_pbr.z())
-    dsl.if_then(is_cel)
-    var n_cel = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_CEL_COUNT_WORD)))
-    var has_foliage_cel = n_cel.ge(UInt32(FOLIAGE_CEL_SLOT_BASE + 1))
+
+    var cel_e_v = dsl.var_u32(dsl.u32(0xFFFFFFFF))
+    var n_cel_raw = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_CEL_COUNT_WORD)))
+    var n_cel = GpuU32(dsl.mod_addr, raw[].umin(n_cel_raw.id, raw[].uint(UInt32(AAA_MAX_CEL_MATERIALS))))
+    var has_mat_id = foliage_mat_id.ne(UInt32(0))
+    dsl.if_then(has_mat_id)
+    var target_mat16 = foliage_mat_id & UInt32(0xFFFF)
+    var ci_v = dsl.var_u32(dsl.u32(0))
+    dsl.begin_loop()
+    var ci = ci_v.get()
+    dsl.break_if(ci.ge(n_cel))
+    var scan_off = dsl.u32(UInt32(AAA_GLOBALS_CEL_TABLE_WORD)) + ci * UInt32(AAA_CEL_ENTRY_WORDS)
+    var w0_e = b_globals.load_u32(scan_off)
+    dsl.if_then((w0_e & UInt32(0xFFFF)).eq(target_mat16))
+    cel_e_v.set(scan_off)
+    dsl.break_if(dsl.u32(1).eq(UInt32(1)))
+    dsl.end_if()
+    ci_v.set(ci + UInt32(1))
+    dsl.end_loop()
+    dsl.else_branch()
+    var has_foliage_cel = is_cel & n_cel.ge(UInt32(FOLIAGE_CEL_SLOT_BASE + 1))
     dsl.if_then(has_foliage_cel)
     var sp_slot = dsl.u32(UInt32(FOLIAGE_CEL_SLOT_BASE)) + (species - UInt32(3))
     var max_idx = n_cel - UInt32(1)
     var cel_idx = GpuU32(dsl.mod_addr, raw[].umin(sp_slot.id, max_idx.id))
-    var e_off = dsl.u32(UInt32(AAA_GLOBALS_CEL_TABLE_WORD)) + cel_idx * UInt32(AAA_CEL_ENTRY_WORDS)
-    cel_sh_r.set(b_globals.load_f32(e_off + UInt32(2)))
-    cel_sh_g.set(b_globals.load_f32(e_off + UInt32(3)))
-    cel_sh_b.set(b_globals.load_f32(e_off + UInt32(4)))
-    cel_thresh.set(b_globals.load_f32(e_off + UInt32(5)))
-    cel_feather.set(max_f(b_globals.load_f32(e_off + UInt32(6)), Float32(0.001)))
-    cel_rim_r.set(b_globals.load_f32(e_off + UInt32(7)))
-    cel_rim_g.set(b_globals.load_f32(e_off + UInt32(8)))
-    cel_rim_b.set(b_globals.load_f32(e_off + UInt32(9)))
-    cel_rim_pow.set(max_f(b_globals.load_f32(e_off + UInt32(10)), Float32(0.5)))
-    cel_rim_th.set(clamp_f(b_globals.load_f32(e_off + UInt32(11)), Float32(0.05), Float32(0.98)))
-    cel_amb.set(max_f(b_globals.load_f32(e_off + UInt32(23)), Float32(0.02)))
+    cel_e_v.set(dsl.u32(UInt32(AAA_GLOBALS_CEL_TABLE_WORD)) + cel_idx * UInt32(AAA_CEL_ENTRY_WORDS))
+    dsl.end_if()
+    dsl.end_if()
+
+    var cel_e = cel_e_v.get()
+    var found_cel = cel_e.ne(UInt32(0xFFFFFFFF))
+    var apply_cel = found_cel | is_cel
+    dsl.if_then(apply_cel)
+    dsl.if_then(found_cel)
+    cel_sh_r.set(b_globals.load_f32(cel_e + UInt32(2)))
+    cel_sh_g.set(b_globals.load_f32(cel_e + UInt32(3)))
+    cel_sh_b.set(b_globals.load_f32(cel_e + UInt32(4)))
+    cel_thresh.set(b_globals.load_f32(cel_e + UInt32(5)))
+    cel_feather.set(max_f(b_globals.load_f32(cel_e + UInt32(6)), Float32(0.001)))
+    cel_rim_r.set(b_globals.load_f32(cel_e + UInt32(7)))
+    cel_rim_g.set(b_globals.load_f32(cel_e + UInt32(8)))
+    cel_rim_b.set(b_globals.load_f32(cel_e + UInt32(9)))
+    cel_rim_pow.set(max_f(b_globals.load_f32(cel_e + UInt32(10)), Float32(0.5)))
+    cel_rim_th.set(clamp_f(b_globals.load_f32(cel_e + UInt32(11)), Float32(0.05), Float32(0.98)))
+    cel_amb.set(max_f(b_globals.load_f32(cel_e + UInt32(23)), Float32(0.02)))
     dsl.end_if()
     var cel_sig = wrap_ndl_pbr * vsm_vis
     var c_th = cel_thresh.get()
@@ -1734,7 +1762,7 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var l_ct = raw[].nclamp(raw[].fmul(raw[].fsub(l_wrap, cl_th_lo), cl_inv_2fe), raw[].float(0.0), raw[].float(1.0))
     var l_cstep = raw[].fmul(raw[].fmul(l_ct, l_ct), raw[].fma(l_ct, raw[].float(-2.0), raw[].float(3.0)))
     var l_cel_k = raw[].fmul(l_cstep, raw[].float(0.318309886))
-    var l_eff = raw[].fmul(raw[].select_f(is_cel.id, l_cel_k, l_pbr_k), raw[].load_f(atten_v))
+    var l_eff = raw[].fmul(raw[].select_f(apply_cel.id, l_cel_k, l_pbr_k), raw[].load_f(atten_v))
     raw[].store(cl_add_r, raw[].fma(lrr, l_eff, raw[].load_f(cl_add_r)))
     raw[].store(cl_add_g, raw[].fma(lrg, l_eff, raw[].load_f(cl_add_g)))
     raw[].store(cl_add_b, raw[].fma(lrb, l_eff, raw[].load_f(cl_add_b)))

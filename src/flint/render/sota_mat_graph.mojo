@@ -32,24 +32,18 @@ from flint.platform.vulkan import (
     PIPELINE_HOST,
     PIPELINE_TRANSFER,
 )
-from flint.render.spirv import MODEL_GL_COMPUTE
-from flint.render.spirv_validate import validate_spirv_module
 from flint.render.shader_dsl import (
     BindlessTex2D,
     BufferRef,
     GpuF32,
     ShaderDsl,
     ShaderIrGraph,
-    ShaderIrOutput,
     abs_f,
     atan2_f,
     clamp_f,
-    lower_ir_to_spirv,
     max_f,
     select_f,
-    validate_ir,
 )
-from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, AAA_PUSH_WORDS, BIND_AAA_BINDLESS_TEX, BIND_AAA_MATERIALS, BIND_AAA_POST_SCRATCH
 from flint.render.aaa_post_tsr import AAA_POST_BLOOM_BASE
 from flint.render.material_graph import (
     MAT_DOMAIN_CLEARCOAT,
@@ -60,6 +54,12 @@ from flint.render.material_graph import (
     SurfaceMaterialInputs,
     SurfaceMaterialNode,
     SurfaceMaterialOutputs,
+    begin_material_bake_ir_harness,
+    create_material_bake_dsl,
+    finish_material_bake_ir,
+    lower_validated_material_ir,
+    material_bake_texel_word_offset,
+    store_material_bake_base_texel,
 )
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.sota_mat_core import SotaMatLayers
@@ -158,93 +158,62 @@ struct BrushedSpunMetalNode(SotaLayeredMaterialNode):
 def compile_sota_layered_material_ir[
     NodeT: SotaLayeredMaterialNode
 ](node: NodeT, optimize: Bool = True) -> ShaderIrGraph:
-    """Compiles a `SotaLayeredMaterialNode` directly into an IR-only `ShaderIrGraph` (`ir_only=True`,
-    zero `raw_module()` escapes, native `OpSpecConstant` nodes) with optional `optimize_ir()` (#004)."""
-    var dsl = ShaderDsl(
-        MODEL_GL_COMPUTE,
-        group_width=8,
-        group_height=8,
-        push_words=AAA_PUSH_WORDS,
-        enable_bindless=True,
-        ir_only=True,
+    """Compiles a `SotaLayeredMaterialNode` directly into an IR-only `ShaderIrGraph` via the shared
+    `ShaderDsl(ir_only=True)` material-bake harness (`material_graph.mojo`), zero `raw_module()` escapes,
+    and native `OpSpecConstant` nodes (#004)."""
+    var dsl = create_material_bake_dsl()
+    var h = begin_material_bake_ir_harness(
+        dsl,
+        spec_cc_id=Int(SOTA_MAT_GRAPH_SPEC_CLEARCOAT),
+        spec_dom_id=Int(SOTA_MAT_GRAPH_SPEC_DOMAIN),
+        centered_local_pos=False,
     )
-    var spec_cc = dsl.spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_CLEARCOAT), True)
-    var spec_dom = dsl.spec_constant_u32(Int(SOTA_MAT_GRAPH_SPEC_DOMAIN), 0)
     var spec_lay = dsl.spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_LAYERS), True)
 
-    var b_mats = dsl.buffer[MATERIAL_ASSET_WORDS](BIND_AAA_MATERIALS)
-    var b_out = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
-    var bindless = dsl.bindless_tex2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
-    var gx = dsl.global_id_x()
-    var gy = dsl.global_id_y()
-    var w_u = dsl.push_u32(0)
-    var h_u = dsl.push_u32(1)
-    var mat_id = dsl.push_u32(2)
-    var time_s = dsl.push_f32(3)
-    var out_base = dsl.push_u32(4)
-    var wy_scale = max_f(dsl.push_f32(5), 1.0)
-    dsl.return_if(gx.ge(w_u) | gy.ge(h_u))
-    var u = (gx.to_f32() + Float32(0.5)) / max_f(w_u.to_f32(), 1.0)
-    var v = (gy.to_f32() + Float32(0.5)) / max_f(h_u.to_f32(), 1.0)
-    var wp = dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0))
-    var inputs = SurfaceMaterialInputs(
-        dsl.vec2(u, v),
-        wp,
-        wp,
-        dsl.vec3_const(0.0, 1.0, 0.0),
-        dsl.vec3_const(0.0, 0.0, 1.0),
-        time_s,
-        mat_id,
-    )
-    var res = node.evaluate_surface(dsl, inputs, b_mats, bindless)
+    var res = node.evaluate_surface(dsl, h.inputs, h.b_mats, h.bindless)
     var an = dsl.var_f32(dsl.f32(0.0))
     var rot = dsl.var_f32(dsl.f32(0.0))
     var tr = dsl.var_f32(dsl.f32(0.0))
-    var unlit = spec_dom.eq(MAT_DOMAIN_UNLIT_UI)
+    var unlit = h.spec_dom.eq(MAT_DOMAIN_UNLIT_UI)
     dsl.if_then(spec_lay & unlit.not_())
-    var lay = node.evaluate_layers(dsl, inputs, res, b_mats, bindless)
+    var lay = node.evaluate_layers(dsl, h.inputs, res, h.b_mats, h.bindless)
     an.set(clamp_f(lay.anisotropy, 0.0, 1.0))
     rot.set(clamp_f(lay.anisotropy_rotation * Float32(1.0 / _PI), 0.0, 1.0))
     tr.set(clamp_f(lay.transmission, 0.0, 1.0))
     dsl.end_if()
-    tr.set(select_f(spec_dom.eq(MAT_DOMAIN_TWO_SIDED_FOLIAGE), max_f(tr.get(), 0.35), tr.get()))
+    tr.set(select_f(h.spec_dom.eq(MAT_DOMAIN_TWO_SIDED_FOLIAGE), max_f(tr.get(), 0.35), tr.get()))
     var cc = dsl.var_f32(dsl.f32(0.0))
-    dsl.if_then(spec_cc)
-    cc.set(select_f(spec_dom.eq(MAT_DOMAIN_CLEARCOAT), max_f(res.clearcoat, 1.0), res.clearcoat))
+    dsl.if_then(h.spec_cc)
+    cc.set(select_f(h.spec_dom.eq(MAT_DOMAIN_CLEARCOAT), max_f(res.clearcoat, 1.0), res.clearcoat))
     dsl.end_if()
     var rough = select_f(unlit, dsl.f32(1.0), res.roughness)
     var metal = select_f(unlit, dsl.f32(0.0), res.metallic)
     var cc_o = select_f(unlit, dsl.f32(0.0), cc.get())
 
-    var o = out_base + (gy * w_u + gx) * UInt32(SOTA_MAT_GRAPH_TEXEL_WORDS)
-    b_out.store_vec3(o, res.base_color + res.emissive)
-    b_out.store_f32(o + UInt32(3), rough)
-    b_out.store_f32(o + UInt32(4), metal)
-    b_out.store_f32(o + UInt32(5), cc_o)
-    b_out.store_f32(o + UInt32(6), res.opacity)
-    b_out.store_f32(o + UInt32(7), abs_f(res.normal_ts.z()))
-    b_out.store_f32(o + UInt32(8), an.get())
-    b_out.store_f32(o + UInt32(9), rot.get())
-    b_out.store_f32(o + UInt32(10), tr.get())
-    b_out.store_f32(o + UInt32(11), dsl.f32(1.0))
-    var empty_outs = List[ShaderIrOutput]()
-    var ir = dsl.build_ir("sota_layered_material", empty_outs)
-    if optimize:
-        _ = ir.optimize_ir()
-    return ir^
+    var o = material_bake_texel_word_offset(h, SOTA_MAT_GRAPH_TEXEL_WORDS)
+    store_material_bake_base_texel(
+        h.b_out,
+        o,
+        res.base_color + res.emissive,
+        rough,
+        metal,
+        cc_o,
+        res.opacity,
+        res.normal_ts.z(),
+    )
+    h.b_out.store_f32(o + UInt32(8), an.get())
+    h.b_out.store_f32(o + UInt32(9), rot.get())
+    h.b_out.store_f32(o + UInt32(10), tr.get())
+    h.b_out.store_f32(o + UInt32(11), dsl.f32(1.0))
+    return finish_material_bake_ir(dsl, "sota_layered_material", optimize=optimize)
 
 
 def compile_sota_layered_material_shader[NodeT: SotaLayeredMaterialNode](node: NodeT) -> List[UInt32]:
     """Surface + layer outputs, 12 words per texel: 0..2 colour + emissive, 3 roughness, 4 metallic, 5 coat,
     6 opacity, 7 |n_ts.z|, 8 anisotropy, 9 rotation / pi, 10 transmission, 11 coat multiplier (1).
-    Compiles through `ShaderDsl(ir_only=True)` + `optimize_ir()` and gates output via `validate_spirv_module`."""
-    var ir = compile_sota_layered_material_ir(node, optimize=True)
-    if not validate_ir(ir).valid:
-        return List[UInt32]()
-    var spv = lower_ir_to_spirv(ir)
-    if not validate_spirv_module(spv).valid:
-        return List[UInt32]()
-    return spv^
+    Compiles through the shared `ShaderDsl(ir_only=True)` harness + `optimize_ir()` and gates output via
+    `validate_spirv_module` (#004)."""
+    return lower_validated_material_ir(compile_sota_layered_material_ir(node, optimize=True))
 
 
 struct SotaMatGraphBake(Copyable, Movable):

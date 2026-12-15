@@ -35,6 +35,7 @@ from flint.render.spirv_validate import validate_spirv_module
 from flint.render.shader_dsl import (
     BindlessTex2D,
     BufferRef,
+    GpuBool,
     GpuF32,
     GpuU32,
     GpuVec2,
@@ -850,10 +851,25 @@ struct TriplanarWeatherMaterialNode(SurfaceMaterialNode):
         )
 
 
-def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimize: Bool = True) -> ShaderIrGraph:
-    """Lowers any `SurfaceMaterialNode` graph directly into a validated `ShaderIrGraph` via `ShaderIrBuilder`
-    with `OpSpecConstant` (`SpecId 0 = enable_clearcoat`, `SpecId 1 = domain_override`)."""
-    var dsl = ShaderDsl(
+@fieldwise_init
+struct MaterialBakeIrHarness(Copyable, ImplicitlyCopyable, Movable):
+    """Shared `ShaderDsl(ir_only=True)` material-bake compute harness bindings & inputs (#004)."""
+    var b_mats: BufferRef[MATERIAL_ASSET_WORDS]
+    var b_out: BufferRef[1]
+    var bindless: BindlessTex2D
+    var gx: GpuU32
+    var gy: GpuU32
+    var w_u: GpuU32
+    var h_u: GpuU32
+    var out_base: GpuU32
+    var inputs: SurfaceMaterialInputs
+    var spec_cc: GpuBool
+    var spec_dom: GpuU32
+
+
+def create_material_bake_dsl() -> ShaderDsl:
+    """Creates the shared IR-only `8x8` material-bake compute `ShaderDsl` (`ir_only=True`, #004)."""
+    return ShaderDsl(
         MODEL_GL_COMPUTE,
         group_width=8,
         group_height=8,
@@ -861,8 +877,18 @@ def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimiz
         enable_bindless=True,
         ir_only=True,
     )
-    var spec_cc = dsl.spec_constant_bool(0, True)
-    var spec_mode = dsl.spec_constant_u32(1, 0)
+
+
+def begin_material_bake_ir_harness(
+    mut dsl: ShaderDsl,
+    spec_cc_id: Int = 0,
+    spec_dom_id: Int = 1,
+    centered_local_pos: Bool = True,
+) -> MaterialBakeIrHarness:
+    """Shared `ShaderDsl(ir_only=True)` material-bake preamble used by both `compile_surface_material_ir`
+    and `compile_sota_layered_material_ir` (`sota_mat_graph.mojo`), eliminating duplicated bake setup (#004)."""
+    var spec_cc = dsl.spec_constant_bool(spec_cc_id, True)
+    var spec_dom = dsl.spec_constant_u32(spec_dom_id, 0)
 
     var b_mats = dsl.buffer[MATERIAL_ASSET_WORDS](BIND_AAA_MATERIALS)
     var b_out = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -880,55 +906,123 @@ def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimiz
 
     var u = (gx.to_f32() + Float32(0.5)) / max_f(w_u.to_f32(), 1.0)
     var v = (gy.to_f32() + Float32(0.5)) / max_f(h_u.to_f32(), 1.0)
+    var wp = dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0))
+    var lp = (
+        dsl.vec3(u - Float32(0.5), Float32(0.5) - v, dsl.f32(0.0))
+        if centered_local_pos
+        else wp
+    )
     var inputs = SurfaceMaterialInputs(
         dsl.vec2(u, v),
-        dsl.vec3(u * wy_scale, (dsl.f32(1.0) - v) * wy_scale, dsl.f32(0.0)),
-        dsl.vec3(u - Float32(0.5), Float32(0.5) - v, dsl.f32(0.0)),
+        wp,
+        lp,
         dsl.vec3_const(0.0, 1.0, 0.0),
         dsl.vec3_const(0.0, 0.0, 1.0),
         time_s,
         mat_id,
     )
-    var res = node.evaluate_surface(dsl, inputs, b_mats, bindless)
+    return MaterialBakeIrHarness(
+        b_mats,
+        b_out,
+        bindless,
+        gx,
+        gy,
+        w_u,
+        h_u,
+        out_base,
+        inputs,
+        spec_cc,
+        spec_dom,
+    )
+
+
+def material_bake_texel_word_offset(h: MaterialBakeIrHarness, texel_words: Int) -> GpuU32:
+    """Computes `out_base + (gy * w_u + gx) * texel_words` for a baked material texel (#004)."""
+    return h.out_base + (h.gy * h.w_u + h.gx) * UInt32(texel_words)
+
+
+def store_material_bake_base_texel(
+    b_out: BufferRef[1],
+    out_idx: GpuU32,
+    color_rgb: GpuVec3,
+    rough: GpuF32,
+    metal: GpuF32,
+    clearcoat: GpuF32,
+    opacity: GpuF32,
+    normal_ts_z: GpuF32,
+):
+    """Writes canonical 8-word base material bake outputs `[rgb, rough, metal, coat, opacity, |n_ts.z|]` (#004)."""
+    b_out.store_vec3(out_idx, color_rgb)
+    b_out.store_f32(out_idx + UInt32(3), rough)
+    b_out.store_f32(out_idx + UInt32(4), metal)
+    b_out.store_f32(out_idx + UInt32(5), clearcoat)
+    b_out.store_f32(out_idx + UInt32(6), opacity)
+    b_out.store_f32(out_idx + UInt32(7), abs_f(normal_ts_z))
+
+
+def finish_material_bake_ir(mut dsl: ShaderDsl, name: String, optimize: Bool = True) -> ShaderIrGraph:
+    """Finalizes and optionally optimizes a material-bake `ShaderIrGraph` (`ir_only=True`, #004)."""
+    var empty_outs = List[ShaderIrOutput]()
+    var ir = dsl.build_ir(name, empty_outs)
+    if optimize:
+        _ = ir.optimize_ir()
+    return ir^
+
+
+def lower_validated_material_ir(ir: ShaderIrGraph) -> List[UInt32]:
+    """Validates `ShaderIrGraph`, lowers to SPIR-V 1.5, and gates output via `validate_spirv_module` (#004)."""
+    if not validate_ir(ir).valid:
+        return List[UInt32]()
+    var spv = lower_ir_to_spirv(ir)
+    if not validate_spirv_module(spv).valid:
+        return List[UInt32]()
+    return spv^
+
+
+def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimize: Bool = True) -> ShaderIrGraph:
+    """Lowers any `SurfaceMaterialNode` graph directly into a validated `ShaderIrGraph` via the shared
+    `ShaderDsl(ir_only=True)` material-bake harness with `OpSpecConstant` (`SpecId 0`, `SpecId 1`, #004)."""
+    var dsl = create_material_bake_dsl()
+    var h = begin_material_bake_ir_harness(dsl, spec_cc_id=0, spec_dom_id=1, centered_local_pos=True)
+    var res = node.evaluate_surface(dsl, h.inputs, h.b_mats, h.bindless)
     var cc_out = dsl.var_f32(dsl.f32(0.0))
     var rough_out = dsl.var_f32(res.roughness)
     var metal_out = dsl.var_f32(res.metallic)
     var em_gain = dsl.var_f32(dsl.f32(1.0))
 
-    dsl.if_then(spec_cc)
+    dsl.if_then(h.spec_cc)
     cc_out.set(res.clearcoat)
     dsl.end_if()
 
     # SpecId 1 (`domain_override`): `MAT_DOMAIN_STANDARD_PBR=0`, `MAT_DOMAIN_SUBSURFACE_SKIN=1`,
     # `MAT_DOMAIN_CLEARCOAT=3`, `MAT_DOMAIN_UNLIT_UI=6`
-    dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_CLEARCOAT))))
+    dsl.if_then(h.spec_dom.eq(dsl.u32(UInt32(MAT_DOMAIN_CLEARCOAT))))
     cc_out.set(max_f(cc_out.get(), dsl.f32(0.5)))
     rough_out.set(clamp_f(rough_out.get() * dsl.f32(0.85), dsl.f32(0.04), dsl.f32(1.0)))
     dsl.end_if()
 
-    dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_SUBSURFACE_SKIN))))
+    dsl.if_then(h.spec_dom.eq(dsl.u32(UInt32(MAT_DOMAIN_SUBSURFACE_SKIN))))
     metal_out.set(dsl.f32(0.0))
     rough_out.set(max_f(rough_out.get(), dsl.f32(0.35)))
     dsl.end_if()
 
-    dsl.if_then(spec_mode.eq(dsl.u32(UInt32(MAT_DOMAIN_UNLIT_UI))))
+    dsl.if_then(h.spec_dom.eq(dsl.u32(UInt32(MAT_DOMAIN_UNLIT_UI))))
     metal_out.set(dsl.f32(0.0))
     em_gain.set(dsl.f32(2.0))
     dsl.end_if()
 
-    var out_idx = out_base + (gy * w_u + gx) * UInt32(8)
-    b_out.store_vec3(out_idx, res.base_color + res.emissive * em_gain.get())
-    b_out.store_f32(out_idx + UInt32(3), rough_out.get())
-    b_out.store_f32(out_idx + UInt32(4), metal_out.get())
-    b_out.store_f32(out_idx + UInt32(5), cc_out.get())
-    b_out.store_f32(out_idx + UInt32(6), res.opacity)
-    b_out.store_f32(out_idx + UInt32(7), abs_f(res.normal_ts.z()))
-
-    var empty_outs = List[ShaderIrOutput]()
-    var ir = dsl.build_ir("surface_material_node", empty_outs)
-    if optimize:
-        _ = ir.optimize_ir()
-    return ir^
+    var out_idx = material_bake_texel_word_offset(h, 8)
+    store_material_bake_base_texel(
+        h.b_out,
+        out_idx,
+        res.base_color + res.emissive * em_gain.get(),
+        rough_out.get(),
+        metal_out.get(),
+        cc_out.get(),
+        res.opacity,
+        res.normal_ts.z(),
+    )
+    return finish_material_bake_ir(dsl, "surface_material_node", optimize=optimize)
 
 
 def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> List[UInt32]:
@@ -936,15 +1030,7 @@ def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> 
     validated SPIR-V 1.5 compute evaluation kernel with `OpSpecConstant` specialization.
     Gates lowered SPIR-V words through `validate_spirv_module` (#004) so no unvalidated shader
     can reach Vulkan pipeline creation."""
-    var ir = compile_surface_material_ir(node, optimize=True)
-    var vrep = validate_ir(ir)
-    if not vrep.valid:
-        return List[UInt32]()
-    var spv = lower_ir_to_spirv(ir)
-    var svrep = validate_spirv_module(spv)
-    if not svrep.valid:
-        return List[UInt32]()
-    return spv^
+    return lower_validated_material_ir(compile_surface_material_ir(node, optimize=True))
 
 
 def surface_material_spec_constants(

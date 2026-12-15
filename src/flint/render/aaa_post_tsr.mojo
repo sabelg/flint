@@ -2138,12 +2138,20 @@ comptime BIND_TSR4_META_TEX: Int = 5
 comptime BIND_TSR4_LOCK_TEX: Int = 6
 comptime BIND_TSR4_OUT_IMG: Int = 7
 comptime BIND_TSR4_LOCK_IMG: Int = 8
+# Immutable render-res `(oct_nx, oct_ny)` staging inside `BIND_TSR4_POST` (`b_post[1024 + pix * 8 + 4..5]`),
+# written by `aaa_tsr_v4_pack_inputs_shader` and read by TSR4 / ML-Upscale / FXAA resolves so NO resolve pass
+# ever reads `b_hdr` while concurrently writing `b_hdr[out_hb + 0..7]` (#007)!
+comptime TSR4_POST_NORMAL_BASE_WORD: Int = AAA_POST_BLOOM_BASE
+comptime TSR4_POST_NORMAL_STRIDE_WORDS: Int = 8
+comptime TSR4_POST_NORMAL_NX_OFFSET: Int = 4
+comptime TSR4_POST_NORMAL_NY_OFFSET: Int = 5
 
 
 def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
     """Packs render-res `b_hdr` + `b_post` velocity + `b_oit` true reactive mask into hardware-bilinear
-    `RGBA16F` `VkImage`s (`img_out` = `cur_color_img`, `img_lock` = `cur_meta_img`) on the unified
-    `BIND_TSR4_*` layout (`TSR4_STORAGE_COUNT = 3`, #007).
+    `RGBA16F` `VkImage`s (`img_out` = `cur_color_img`, `img_lock` = `cur_meta_img`) and stages immutable
+    render-res `(oct_nx, oct_ny)` into `b_post[pb + 4..5]` on the unified `BIND_TSR4_*` layout
+    (`TSR4_STORAGE_COUNT = 3`, #007).
     Push[0]=render_w, Push[1]=render_h, Push[2]=vel_base_word_off (default 1024)."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
@@ -2156,7 +2164,12 @@ def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
     var py = s.invocation_axis(1)
     var rw = s.push_word(0)
     var rh = s.push_word(1)
-    var vel_base = s.push_word(2)
+    var vel_base_in = s.push_word(2)
+    var vel_base = s.select_u(
+        s.ine(vel_base_in, s.uint(0)),
+        vel_base_in,
+        s.uint(UInt32(TSR4_POST_NORMAL_BASE_WORD)),
+    )
     s.return_if(s.logical_or(s.uge(px, rw), s.uge(py, rh)))
 
     var pix = s.iadd(s.imul(py, rw), px)
@@ -2168,10 +2181,15 @@ def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
     var oit_react = s.load_float(b_oit, s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix))
     var reactive = s.nclamp(s.nmax(s.float(0.0), oit_react), s.float(0.0), s.float(1.0))
     var oct_nx = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
+    var oct_ny = s.load_float(b_hdr, s.iadd(hb, s.uint(7)))
 
-    var pb = s.iadd(vel_base, s.imul(pix, s.uint(8)))
+    var pb = s.iadd(vel_base, s.imul(pix, s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))))
     var vx = s.load_float(b_post, s.iadd(pb, s.uint(6)))
     var vy = s.load_float(b_post, s.iadd(pb, s.uint(7)))
+
+    # Stage immutable render-res octahedral normals into `b_post[pb + 4..5]` before resolve overwrites `b_hdr` (#007)
+    s.store_float(b_post, s.iadd(pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))), oct_nx)
+    s.store_float(b_post, s.iadd(pb, s.uint(UInt32(TSR4_POST_NORMAL_NY_OFFSET))), oct_ny)
 
     var coord = s.uvec2(px, py)
     s.image_write(img_cur, coord, s.vec4(cr, cg, cb, oct_nx))
@@ -2368,7 +2386,7 @@ def emit_tsr4_catmull_rom_hist_spv(
 
 def emit_tsr4_normal_lock_spv(
     mut s: AaaSpirvModule,
-    b_hdr: UInt32,
+    b_post: UInt32,
     tex_lock: Tuple[UInt32, UInt32],
     hist_u: UInt32,
     hist_v: UInt32,
@@ -2384,15 +2402,19 @@ def emit_tsr4_normal_lock_spv(
     out_h: UInt32,
 ) -> Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]:
     """Shared `BIND_TSR4_*` 2x2 nearest/min-depth-normal validation of `tex_lock` (#007).
-    Fetches all 4 discrete output texels surrounding `(hist_u, hist_v)` via `texel_fetch_f2d`
-    (preventing bilinear normal/depth bleeding across silhouettes) and selects the texel
+    Reads immutable render-res `(cur_nx, cur_ny)` staged in `b_post` by `aaa_tsr_v4_pack_inputs_shader`
+    (eliminating the concurrent `b_hdr[6..7]` read/write data race during upscaling!), fetches all 4
+    discrete output texels surrounding `(hist_u, hist_v)` via `texel_fetch_f2d`, and selects the texel
     minimizing `|cur_z - z_i| + 0.25 * (|cur_nx - nx_i| + |cur_ny - ny_i|)`.
     Returns `(prev_conf, prev_z, cur_nx, cur_ny, n_ok)`."""
     var sx_n = s.umin(s.isub(ren_w, s.uint(1)), s.uint_from_float(s.fmul(u_cur, fow)))
     var sy_n = s.umin(s.isub(ren_h, s.uint(1)), s.uint_from_float(s.fmul(v_cur, foh)))
-    var src_hb = s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(8))
-    var cur_nx = s.load_float(b_hdr, s.iadd(src_hb, s.uint(6)))
-    var cur_ny = s.load_float(b_hdr, s.iadd(src_hb, s.uint(7)))
+    var src_pb = s.iadd(
+        s.uint(UInt32(TSR4_POST_NORMAL_BASE_WORD)),
+        s.imul(s.iadd(s.imul(sy_n, ren_w), sx_n), s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))),
+    )
+    var cur_nx = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))))
+    var cur_ny = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NY_OFFSET))))
 
     var max_ox = s.isub(out_w, s.uint(1))
     var max_oy = s.isub(out_h, s.uint(1))
@@ -2583,7 +2605,6 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
     var b_post = s.buffer(BIND_TSR4_POST)
-    _ = b_post
     var tex_cur = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
     var tex_hist = s.sampled_image_2d(BIND_TSR4_HIST_TEX)
     var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
@@ -2697,9 +2718,9 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
     var chg_raw = s.nmax(s.float(0.0), s.fadd(cy_c, ccg_c))
     var chb_raw = s.nmax(s.float(0.0), s.fsub(s.fsub(cy_c, cco_c), ccg_c))
 
-    # 2x2 nearest/min-depth-normal validation of `tex_lock` (zero bilinear silhouette bleeding)
+    # 2x2 nearest/min-depth-normal validation of `tex_lock` (zero bilinear silhouette bleeding & zero b_hdr race)
     var nl = emit_tsr4_normal_lock_spv(
-        s, b_hdr, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh, cur_z, out_w, out_h
+        s, b_post, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh, cur_z, out_w, out_h
     )
     var prev_conf = nl[0]
     var prev_z = nl[1]
@@ -2745,13 +2766,15 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     running cleanly even when `tsr_scale < 1.0` (`render_w < output_w`).
     Samples all 9 taps (M, N, S, E, W, NW, NE, SW, SE), computes full 3x3 Sobel orientation + gradient side
     selection + 8-step edge endpoint span blend + FXAA 3.11 cubic smoothstep subpixel anti-aliasing.
-    Shares `BIND_TSR4_*` layout (`b_hdr` at 0, `tex_cur` at 3, `tex_meta` at 5, `img_out` at 7) and writes
-    all 8 words of `b_hdr[0..7]`: RGB, true linear depth `tex_meta.z`, velocity `tex_meta.xy`, and
-    nearest-sampled octahedral normal `(tex_cur.w, b_hdr[7])` (#007).
+    Shares `BIND_TSR4_*` layout (`b_hdr` at 0, `b_post` at 1, `tex_cur` at 3, `tex_meta` at 5, `img_out` at 7)
+    and writes all 8 words of `b_hdr[0..7]`: RGB, true linear depth `tex_meta.z`, velocity `tex_meta.xy`, and
+    immutable render-res octahedral normal `(oct_nx, oct_ny)` staged in `b_post` by `aaa_tsr_v4_pack_inputs_shader`
+    (zero concurrent `b_hdr` read/write race during upscaling, #007).
     Push[0]=output_w, Push[1]=output_h, Push[2]=edge_threshold_bits, Push[3]=subpix_blend_bits,
     Push[4]=render_w (0 -> output_w), Push[5]=render_h (0 -> output_h)."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var b_post = s.buffer(BIND_TSR4_POST)
     var tex_src = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
     var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
     var img_dst = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
@@ -2808,10 +2831,12 @@ def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
     var lin_z = s.extract_f(meta_c, 2)
     var sx_n = s.umin(s.isub(rw, s.uint(1)), s.uint_from_float(s.fmul(u, fow)))
     var sy_n = s.umin(s.isub(rh, s.uint(1)), s.uint_from_float(s.fmul(v, foh)))
-    var cur_nearest = s.texel_fetch_f2d(tex_src, s.uvec2(sx_n, sy_n), s.uint(0))
-    var oct_nx = s.extract_f(cur_nearest, 3)
-    var src_hb = s.imul(s.iadd(s.imul(sy_n, rw), sx_n), s.uint(8))
-    var oct_ny = s.load_float(b_hdr, s.iadd(src_hb, s.uint(7)))
+    var src_pb = s.iadd(
+        s.uint(UInt32(TSR4_POST_NORMAL_BASE_WORD)),
+        s.imul(s.iadd(s.imul(sy_n, rw), sx_n), s.uint(UInt32(TSR4_POST_NORMAL_STRIDE_WORDS))),
+    )
+    var oct_nx = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NX_OFFSET))))
+    var oct_ny = s.load_float(b_post, s.iadd(src_pb, s.uint(UInt32(TSR4_POST_NORMAL_NY_OFFSET))))
 
     # Perceptual tone-compressed luma `l / (1 + l)` so HDR highlights don't overwhelm edge contrast
     var lm_r = s.fma(s.extract_f(cm, 0), s.float(0.299), s.fma(s.extract_f(cm, 1), s.float(0.587), s.fmul(s.extract_f(cm, 2), s.float(0.114))))

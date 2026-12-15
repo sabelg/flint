@@ -406,7 +406,6 @@ from flint.render.aaa_clustered_lights import (
     RESTIR_RESERVOIR_WORDS,
     AaaClusterLight,
     aaa_cluster_cull_shader,
-    allocate_local_light_vsm_regions,
     bake_ltc_lut_rg16f,
     restir_di_initial_ris_shader,
     restir_di_spatial_reuse_shader,
@@ -2233,6 +2232,7 @@ struct FlintAaaVulkanRenderer(Movable):
     var foliage_prev_time_s: Float32
     var foliage_trample_words: List[UInt32]
     var foliage_tramples_dirty: Bool
+    var foliage_material_id: UInt32
     var decal_cluster_table: DecalClusterTable
     var camera_feeds: List[CameraFeed]
     var pipe_camera_feed: Int
@@ -3173,6 +3173,7 @@ struct FlintAaaVulkanRenderer(Movable):
             length=1 + FOLIAGE_MAX_TRAMPLE_STAMPS * FOLIAGE_TRAMPLE_WORDS, fill=UInt32(0)
         )
         self.foliage_tramples_dirty = False
+        self.foliage_material_id = UInt32(0)
         self.decal_cluster_table = DecalClusterTable()
         self.camera_feeds = List[CameraFeed]()
         self.pipe_camera_feed = 0
@@ -14804,6 +14805,7 @@ struct FlintAaaVulkanRenderer(Movable):
         var fade_d = max(lod0_d, sys.config.fade_end_m)
         self.foliage_lod0_dist_sq = lod0_d * lod0_d
         self.foliage_fade_end_sq = fade_d * fade_d
+        self.foliage_material_id = sys.config.material_id
         self.foliage_wind = sys.wind.copy()
         self.update_foliage_tramples(sys)
         return self.foliage_blade_count
@@ -14816,6 +14818,10 @@ struct FlintAaaVulkanRenderer(Movable):
 
     def clear_foliage_field(mut self):
         self.foliage_blade_count = 0
+
+    def set_foliage_material_id(mut self, material_id: UInt32):
+        """Sets the live `FoliageFieldConfig.material_id` forwarded via `push[12]` for cel lookup (#015)."""
+        self.foliage_material_id = material_id
 
     def set_foliage_dissolve_factor(mut self, factor: Float32):
         """Sets the live `[0, 1]` foliage dissolve factor wired into foliage cull & fragment push constants (#015)."""
@@ -14950,6 +14956,7 @@ struct FlintAaaVulkanRenderer(Movable):
         self.push_scratch[9] = UInt32(self.render_h)
         self.push_scratch[10] = UInt32(0)  # LOD0 visible offset
         self.push_scratch[11] = bitcast[DType.uint32](max(Float32(0.0), min(Float32(1.0), self.foliage_dissolve_factor)))
+        self.push_scratch[12] = self.foliage_material_id  # FoliageFieldConfig.material_id cel scan key (#015)
         self.vk.bind_graphics_pipeline(
             cur_slot, self.pipe_foliage_fwd_gfx, self.foliage_pipe_layout, f_ds, self.push_scratch
         )
@@ -16309,14 +16316,10 @@ struct FlintAaaVulkanRenderer(Movable):
         self.raster_fallbacks.plan_local_shadows(
             self.frame_cluster_lights, self.cam_pos, self.vk.has_ray_query, not self.furnace_white_dome and n_inst > 0
         )
+        # #006: Never stamp unbacked `vsm_region_id = 0..7` when `plan_local_shadows` skips raster local
+        # shadows (e.g. RT ray-query active or disabled): lights retain `vsm_region_id = -1` so
+        # `emit_local_shadow_visibility` never indexes an empty local-shadow region table.
         self.last_local_vsm_regions = len(self.raster_fallbacks.shadow_regions)
-        if (
-            self.last_local_vsm_regions == 0
-            and len(self.frame_cluster_lights) > 0
-            and not self.furnace_white_dome
-            and n_inst > 0
-        ):
-            self.last_local_vsm_regions = allocate_local_light_vsm_regions(self.frame_cluster_lights, 8)
         var n_cl_lights = len(self.frame_cluster_lights)
         var cl_hash = UInt64(0)
         var sl_clust = StagingSlice()

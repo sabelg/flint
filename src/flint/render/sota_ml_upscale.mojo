@@ -171,7 +171,6 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
     var b_post = s.buffer(BIND_TSR4_POST)
-    _ = b_post
     var tex_cur = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
     var tex_hist = s.sampled_image_2d(BIND_TSR4_HIST_TEX)
     var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
@@ -268,7 +267,7 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
     var hb = hist_rgb[2]
 
     var nl = emit_tsr4_normal_lock_spv(
-        s, b_hdr, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh, cur_z, out_w, out_h
+        s, b_post, tex_lock, hist_u, hist_v, u_cur, v_cur, fow, foh, ren_w, ren_h, norm_thresh, cur_z, out_w, out_h
     )
     var prev_conf = nl[0]
     var prev_z = nl[1]
@@ -346,6 +345,7 @@ def sota_ml_upscale_shader(w: SotaMlUpWeights) -> List[UInt32]:
         s, b_hdr, img_out, img_lock, dx, dy, out_w,
         cur_r, cur_g, cur_b, chr, chg, chb, blend_a, rcas_sharp,
         taps[1], taps[2], taps[3], taps[4], eff_conf, cur_nx, cur_ny, cur_z,
+        vel_u, vel_v,
     )
     return s.finish()
 

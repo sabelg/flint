@@ -27,7 +27,6 @@ from flint.render.aaa_post_tsr import (
     AAA_POST_BLOOM_BASE,
     AAA_POST_BLOOM_MIPS,
     LUT3D_FLAG_CDL_ENABLE,
-    aaa_fxaa_upscale_spatial_fallback_shader,
     bloom_mip_word_offset,
     camera_optics_coc_scale_px,
     dof_scratch_word_offset,

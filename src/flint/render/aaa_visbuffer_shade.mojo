@@ -1470,8 +1470,29 @@ def emit_visbuffer_shade_lighting_and_output(
     var base_f0_r = s.fma(diel_f0, one_m_met, s.fmul(cur_alb_r, cur_metal))
     var base_f0_g = s.fma(diel_f0, one_m_met, s.fmul(cur_alb_g, cur_metal))
     var base_f0_b = s.fma(diel_f0, one_m_met, s.fmul(cur_alb_b, cur_metal))
+    var eff_irid_nm = irid_nm
+    if emit_iridescence:
+        # Flint v22 #080: Spatially varying thin-film iridescence thickness from `height_slot` (`mat_w26[0..15]`)
+        var irid_nm_v = s.fvar(irid_nm)
+        var height_slot_irid = s.bit_and(pre.mat_w26, s.uint(0xFFFF))
+        s.begin_if(
+            s.logical_and(
+                s.logical_not(is_furnace),
+                s.logical_and(
+                    s.fgt(irid_w, s.float(0.001)),
+                    s.ult(height_slot_irid, s.uint(UInt32(AAA_MAX_BINDLESS))),
+                ),
+            )
+        )
+        var irid_h_s = s.sample_bindless_grad(bindless_arr, height_slot_irid, ex_uv, ex_ddx, ex_ddy)
+        var irid_h01 = s.nclamp(s.extract_f(irid_h_s, 0), s.float(0.0), s.float(1.0))
+        var base_nm = s.fma(irid_h01, s.float(870.0), s.float(140.0))
+        var nm_scale = s.nclamp(s.fmul(irid_nm, s.float(1.0 / 550.0)), s.float(0.2), s.float(3.0))
+        s.store(irid_nm_v, s.nclamp(s.fmul(base_nm, nm_scale), s.float(100.0), s.float(1400.0)))
+        s.end_if()
+        eff_irid_nm = s.load_f(irid_nm_v)
     var f0 = (
-        emit_iridescence_f0(s, base_f0_r, base_f0_g, base_f0_b, ndotv, irid_w, irid_nm, irid_ior)
+        emit_iridescence_f0(s, base_f0_r, base_f0_g, base_f0_b, ndotv, irid_w, eff_irid_nm, irid_ior)
         if emit_iridescence
         else (base_f0_r, base_f0_g, base_f0_b)
     )
