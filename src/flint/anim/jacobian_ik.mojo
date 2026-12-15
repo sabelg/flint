@@ -669,6 +669,65 @@ def _world_hinge_axis(skel: SkeletonInstance, jn: Int, limit: JointConeLimit) ->
     return base_w.rotate(limit.hinge_axis).normalized()
 
 
+def _project_hinge_vec(
+    want_dir: Vec3, par_w: Quat, u_local: Vec3, limit: JointConeLimit
+) -> Tuple[Vec3, Float32, Quat]:
+    """Projects a desired world bone direction `want_dir` strictly onto joint's hinge plane
+    orthogonal to world hinge axis `hw = (par_w * rest_rot).rotate(hinge_axis)`, clamping the
+    signed in-plane flexion angle to `[hinge_min_rad, hinge_max_rad]` (with optional off-axis
+    play `hinge_off_axis_rad`). Returns `(projected_world_dir, clamped_angle_rad, clamped_local_rot)`."""
+    var rest_n = limit.rest_rot.normalized()
+    var base_w = (par_w * rest_n).normalized()
+    var h_loc = limit.hinge_axis.normalized()
+    if h_loc.length_squared() < Float32(1.0e-8):
+        h_loc = Vec3(1.0, 0.0, 0.0)
+    var hw = base_w.rotate(h_loc).normalized()
+    var rest_dir = base_w.rotate(u_local).normalized()
+    var rest_par = rest_dir.dot(hw)
+    var rest_perp = rest_dir - hw * rest_par
+    var rest_perp_len = rest_perp.length()
+    var h_min = min(limit.hinge_min_rad, limit.hinge_max_rad)
+    var h_max = max(limit.hinge_min_rad, limit.hinge_max_rad)
+    if rest_perp_len < Float32(1.0e-6):
+        var ang0 = max(h_min, min(h_max, Float32(0.0)))
+        var q0 = (rest_n * quat_from_scaled_angle_axis(h_loc * ang0)).normalized()
+        return (rest_dir, ang0, q0)
+
+    var e0 = rest_perp * (Float32(1.0) / rest_perp_len)
+    var e1 = hw.cross(e0).normalized()
+    var w_perp = want_dir - hw * want_dir.dot(hw)
+    var ang: Float32
+    if w_perp.length_squared() > Float32(1.0e-8):
+        ang = det_atan2(w_perp.dot(e1), w_perp.dot(e0))
+    else:
+        ang = max(h_min, min(h_max, Float32(0.0)))
+
+    # Circle-shortest clamp into `[h_min, h_max]` (avoids +-pi wrap-around snapping)
+    var ang_c = ang
+    if ang < h_min or ang > h_max:
+        var d_min = abs(det_atan2(det_sin(ang - h_min), det_cos(ang - h_min)))
+        var d_max = abs(det_atan2(det_sin(ang - h_max), det_cos(ang - h_max)))
+        ang_c = h_min if d_min <= d_max else h_max
+
+    var inplane_u = e0 * det_cos(ang_c) + e1 * det_sin(ang_c)
+    if limit.hinge_off_axis_rad <= Float32(0.0) and not limit.hinge_allow_twist:
+        var proj_dir = (inplane_u * rest_perp_len + hw * rest_par).normalized()
+        var q_loc = (rest_n * quat_from_scaled_angle_axis(h_loc * ang_c)).normalized()
+        return (proj_dir, ang_c, q_loc)
+
+    var off_ang = det_asin(max(Float32(-1.0), min(Float32(1.0), want_dir.dot(hw))))
+    var rest_off = det_asin(max(Float32(-1.0), min(Float32(1.0), rest_par)))
+    var clamped_off = rest_off + max(-limit.hinge_off_axis_rad, min(limit.hinge_off_axis_rad, off_ang - rest_off))
+    var proj_dir = (inplane_u * det_cos(clamped_off) + hw * det_sin(clamped_off)).normalized()
+    var q_hinge_w = (quat_from_scaled_angle_axis(hw * ang_c) * base_w).normalized()
+    var cur_h_dir = q_hinge_w.rotate(u_local).normalized()
+    var dq_off = shortest_arc_quat(cur_h_dir, proj_dir)
+    var cand_w = (dq_off * q_hinge_w).normalized()
+    var q_loc = clamp_swing_twist_cone((par_w.conjugate() * cand_w).normalized(), limit)
+    var actual_dir = (par_w * q_loc).normalized().rotate(u_local).normalized()
+    return (actual_dir, ang_c, q_loc)
+
+
 def _joint_was_clamped_at_bound(q_unclamped: Quat, q_clamped: Quat, limit: JointConeLimit) -> Bool:
     """Returns True when `q_unclamped` hit or sits at an active `JointConeLimit` boundary
     (swing/twist cone or hinge flexion/twist limit), excluding benign off-axis projection
@@ -1053,6 +1112,9 @@ struct FullBodyIkSolver(Copyable, Movable):
     var _chain_cone_limits: List[Float32]
     var _chain_out_rots: List[Quat]
     var _chain_len_scratch: List[Float32]
+    var _chain_u_local: List[Vec3]
+    var _chain_world_rots: List[Quat]
+    var _chain_local_rots: List[Quat]
     var _chain_single_eff: List[IkEffectorTarget]
     var _prepared_nodes: Int
 
@@ -1096,6 +1158,9 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._chain_cone_limits = List[Float32]()
         self._chain_out_rots = List[Quat]()
         self._chain_len_scratch = List[Float32]()
+        self._chain_u_local = List[Vec3]()
+        self._chain_world_rots = List[Quat]()
+        self._chain_local_rots = List[Quat]()
         self._chain_single_eff = List[IkEffectorTarget]()
         self._prepared_nodes = 0
 
@@ -1136,6 +1201,9 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._chain_cone_limits = List[Float32](capacity=chain_cap)
         self._chain_out_rots = List[Quat](capacity=chain_cap)
         self._chain_len_scratch = List[Float32](capacity=chain_cap)
+        self._chain_u_local = List[Vec3](capacity=chain_cap)
+        self._chain_world_rots = List[Quat](capacity=chain_cap)
+        self._chain_local_rots = List[Quat](capacity=chain_cap)
         self._chain_single_eff = List[IkEffectorTarget](capacity=1)
         self._chain_single_eff.append(IkEffectorTarget())
         for i in range(len(self.joint_limits)):
@@ -1383,78 +1451,183 @@ struct FullBodyIkSolver(Copyable, Movable):
             var segs = k - 1
             self._chain_cone_limits.clear()
             self._chain_len_scratch.clear()
-            for i in range(segs):
-                var cone_val = _PI
-                if i > 0:
-                    var lim_idx = self.node_to_limit[self._chain_nodes[i]]
-                    if lim_idx >= 0 and lim_idx < len(self.joint_limits):
-                        ref lim = self.joint_limits[lim_idx]
-                        if lim.is_hinge:
-                            # Use full asymmetric hinge range `hinge_max_rad - hinge_min_rad`
-                            # (never the 0.02 rad placeholder swing_x_rad!) so FABRIK can sweep
-                            # across `[hinge_min_rad, hinge_max_rad]` before exact hinge clamping.
-                            var h_min = min(lim.hinge_min_rad, lim.hinge_max_rad)
-                            var h_max = max(lim.hinge_min_rad, lim.hinge_max_rad)
-                            var h_range = max(Float32(0.0), h_max - h_min)
-                            var h_reach = max(h_range, max(abs(h_min), abs(h_max))) + lim.hinge_off_axis_rad
-                            cone_val = min(_PI, h_reach) if h_range <= Float32(1.0e-4) else max(Float32(0.05), min(_PI, h_reach))
-                        else:
-                            cone_val = max(Float32(0.05), min(_PI, max(lim.swing_x_rad, lim.swing_z_rad)))
-                self._chain_cone_limits.append(cone_val)
-                self._chain_len_scratch.append(Float32(0.0))
-            _ = fabrik_constrained(
-                self._chain_pts,
-                self._chain_rest_pts,
-                target_pos,
-                self._chain_cone_limits,
-                self._chain_out_rots,
-                self._chain_len_scratch,
-                iterations=max(1, max_iters),
-                tolerance=tol,
-            )
-            # Reconstruct minimal-twist local rotations along the solved chain with exact
-            # in-plane hinge projection and `[hinge_min_rad, hinge_max_rad]` / swing-twist clamping.
+            self._chain_u_local.clear()
+            self._chain_world_rots.clear()
+            self._chain_local_rots.clear()
+
+            var has_any_hinge = False
+            var total_len = Float32(0.0)
             for i in range(segs):
                 var jn = self._chain_nodes[i]
-                var child = self._chain_nodes[i + 1]
-                var p_j = skel.global_position(jn)
-                var cur_dir = (skel.global_position(child) - p_j).normalized()
-                var want_dir = (self._chain_pts[i + 1] - p_j).normalized()
-                if cur_dir.length_squared() > Float32(1.0e-8) and want_dir.length_squared() > Float32(1.0e-8):
-                    var lim_idx = self.node_to_limit[jn]
-                    var dq_w: Quat
-                    if (
-                        lim_idx >= 0
-                        and lim_idx < len(self.joint_limits)
-                        and _is_strict_hinge(self.joint_limits[lim_idx])
-                    ):
-                        var hw = _world_hinge_axis(skel, jn, self.joint_limits[lim_idx])
-                        var c_p = cur_dir - hw * cur_dir.dot(hw)
-                        var w_p = want_dir - hw * want_dir.dot(hw)
-                        if c_p.length_squared() > Float32(1.0e-8) and w_p.length_squared() > Float32(1.0e-8):
-                            var cu = c_p.normalized()
-                            var wu = w_p.normalized()
-                            var d_ang = det_atan2(cu.cross(wu).dot(hw), cu.dot(wu))
-                            dq_w = quat_from_scaled_angle_axis(hw * d_ang)
+                var gr = skel.global_rotation(jn).normalized()
+                var seg_v = self._chain_pts[i + 1] - self._chain_pts[i]
+                var seg_l = max(Float32(1.0e-5), seg_v.length())
+                total_len += seg_l
+                var u_loc = gr.conjugate().rotate(seg_v * (Float32(1.0) / seg_l)).normalized()
+                self._chain_len_scratch.append(seg_l)
+                self._chain_u_local.append(u_loc)
+                self._chain_world_rots.append(gr)
+                self._chain_local_rots.append(skel.pose.r[jn].normalized())
+
+                var cone_val = _PI
+                var lim_idx = self.node_to_limit[jn]
+                if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                    ref lim = self.joint_limits[lim_idx]
+                    if lim.is_hinge:
+                        has_any_hinge = True
+                        var h_min = min(lim.hinge_min_rad, lim.hinge_max_rad)
+                        var h_max = max(lim.hinge_min_rad, lim.hinge_max_rad)
+                        var h_range = max(Float32(0.0), h_max - h_min)
+                        var h_reach = max(h_range, max(abs(h_min), abs(h_max))) + lim.hinge_off_axis_rad
+                        cone_val = min(_PI, h_reach) if h_range <= Float32(1.0e-4) else max(Float32(0.05), min(_PI, h_reach))
+                    elif i > 0:
+                        cone_val = max(Float32(0.05), min(_PI, max(lim.swing_x_rad, lim.swing_z_rad)))
+                self._chain_cone_limits.append(cone_val)
+
+            var iters_cap = max(1, max_iters)
+            var iters_used = iters_cap
+
+            if has_any_hinge:
+                # Planar hinge-enforced FABRIK: projects onto every hinge plane & clamps
+                # `[hinge_min_rad, hinge_max_rad]` on BOTH backward AND forward passes across ALL iterations.
+                var root_pos = self._chain_pts[0]
+                var root_par = skel.parents[ch_root]
+                var root_par_rot = (
+                    skel.global_rotation(root_par).normalized()
+                    if (root_par >= 0 and root_par < n)
+                    else Quat.identity()
+                )
+
+                # Break exact collinear singularity (straight chain with closer target) strictly in-plane
+                var t_vec = target_pos - root_pos
+                var t_dist = t_vec.length()
+                if segs >= 2 and t_dist < total_len - tol:
+                    var is_collinear = True
+                    var base_d = (self._chain_pts[1] - root_pos).normalized()
+                    for i in range(1, segs):
+                        var sd = (self._chain_pts[i + 1] - self._chain_pts[i]).normalized()
+                        if base_d.cross(sd).length_squared() > Float32(1.0e-4):
+                            is_collinear = False
+                            break
+                    if is_collinear and (t_dist <= Float32(1.0e-4) or base_d.cross(t_vec * (Float32(1.0) / t_dist)).length_squared() <= Float32(1.0e-4)):
+                        for i in range(1, segs):
+                            var lim_idx = self.node_to_limit[self._chain_nodes[i]]
+                            if lim_idx >= 0 and lim_idx < len(self.joint_limits) and self.joint_limits[lim_idx].is_hinge:
+                                ref lim = self.joint_limits[lim_idx]
+                                var h_min = min(lim.hinge_min_rad, lim.hinge_max_rad)
+                                var h_max = max(lim.hinge_min_rad, lim.hinge_max_rad)
+                                var mid_a = (h_min + h_max) * Float32(0.5)
+                                if abs(mid_a) < Float32(1.0e-3):
+                                    mid_a = max(h_min, min(h_max, Float32(0.08)))
+                                var nudge_a = max(h_min, min(h_max, mid_a if abs(mid_a) <= Float32(0.15) else (Float32(0.15) if mid_a > Float32(0.0) else Float32(-0.15))))
+                                var h_loc = lim.hinge_axis.normalized()
+                                if h_loc.length_squared() < Float32(1.0e-8):
+                                    h_loc = Vec3(1.0, 0.0, 0.0)
+                                var q_loc = (lim.rest_rot.normalized() * quat_from_scaled_angle_axis(h_loc * nudge_a)).normalized()
+                                self._chain_local_rots[i] = q_loc
+                                for fj in range(i, segs):
+                                    var pw = root_par_rot if fj == 0 else self._chain_world_rots[fj - 1]
+                                    self._chain_world_rots[fj] = (pw * self._chain_local_rots[fj]).normalized()
+                                    self._chain_pts[fj + 1] = self._chain_pts[fj] + self._chain_world_rots[fj].rotate(self._chain_u_local[fj]).normalized() * self._chain_len_scratch[fj]
+                                break
+
+                iters_used = 0
+                for it in range(iters_cap):
+                    iters_used = it + 1
+
+                    # 1. Backward reaching pass (end-effector -> root) with per-hinge planar projection & clamping
+                    self._chain_pts[k - 1] = target_pos
+                    var bi = segs - 1
+                    while bi >= 0:
+                        var cur_seg = self._chain_pts[bi + 1] - self._chain_pts[bi]
+                        var cur_l = cur_seg.length()
+                        var cand_fwd = (
+                            cur_seg * (Float32(1.0) / cur_l)
+                            if cur_l > Float32(1.0e-6)
+                            else self._chain_world_rots[bi].rotate(self._chain_u_local[bi]).normalized()
+                        )
+                        var lim_idx = self.node_to_limit[self._chain_nodes[bi]]
+                        if lim_idx >= 0 and lim_idx < len(self.joint_limits) and self.joint_limits[lim_idx].is_hinge:
+                            var par_w = root_par_rot if bi == 0 else self._chain_world_rots[bi - 1]
+                            var proj = _project_hinge_vec(cand_fwd, par_w, self._chain_u_local[bi], self.joint_limits[lim_idx])
+                            cand_fwd = proj[0]
+                        self._chain_pts[bi] = self._chain_pts[bi + 1] - cand_fwd * self._chain_len_scratch[bi]
+                        bi -= 1
+
+                    # 2. Forward reaching pass (root -> end-effector) with exact planar hinge projection & joint clamping
+                    self._chain_pts[0] = root_pos
+                    for fi in range(segs):
+                        var par_w = root_par_rot if fi == 0 else self._chain_world_rots[fi - 1]
+                        var cur_w = self._chain_world_rots[fi]
+                        var cur_dir = cur_w.rotate(self._chain_u_local[fi]).normalized()
+                        var seg_want = self._chain_pts[fi + 1] - self._chain_pts[fi]
+                        var want_l = seg_want.length()
+                        var want_dir = (
+                            seg_want * (Float32(1.0) / want_l)
+                            if want_l > Float32(1.0e-6)
+                            else cur_dir
+                        )
+                        var lim_idx = self.node_to_limit[self._chain_nodes[fi]]
+                        var new_local: Quat
+                        var new_w: Quat
+                        if lim_idx >= 0 and lim_idx < len(self.joint_limits) and self.joint_limits[lim_idx].is_hinge:
+                            var proj = _project_hinge_vec(want_dir, par_w, self._chain_u_local[fi], self.joint_limits[lim_idx])
+                            new_local = proj[2]
+                            new_w = (par_w * new_local).normalized()
                         else:
-                            dq_w = Quat.identity()
-                    else:
-                        dq_w = shortest_arc_quat(cur_dir, want_dir)
-                    var new_w = (dq_w * skel.global_rotation(jn)).normalized()
-                    var par = skel.parents[jn]
-                    var new_local = (
-                        (skel.global_rotation(par).conjugate() * new_w).normalized()
-                        if par >= 0 and par < n
-                        else new_w
-                    )
-                    if lim_idx >= 0 and lim_idx < len(self.joint_limits):
-                        new_local = clamp_swing_twist_cone(new_local, self.joint_limits[lim_idx])
-                    skel.pose.r[jn] = new_local
-                    skel.update_matrices(model)
+                            var dq_w = shortest_arc_quat(cur_dir, want_dir)
+                            new_w = (dq_w * cur_w).normalized()
+                            new_local = (par_w.conjugate() * new_w).normalized()
+                            if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                                new_local = clamp_swing_twist_cone(new_local, self.joint_limits[lim_idx])
+                                new_w = (par_w * new_local).normalized()
+                        self._chain_local_rots[fi] = new_local
+                        self._chain_world_rots[fi] = new_w
+                        var actual_dir = new_w.rotate(self._chain_u_local[fi]).normalized()
+                        self._chain_pts[fi + 1] = self._chain_pts[fi] + actual_dir * self._chain_len_scratch[fi]
+
+                    if (self._chain_pts[k - 1] - target_pos).length() <= tol:
+                        break
+
+                for i in range(segs):
+                    skel.pose.r[self._chain_nodes[i]] = self._chain_local_rots[i]
+                skel.update_matrices(model)
+            else:
+                _ = fabrik_constrained(
+                    self._chain_pts,
+                    self._chain_rest_pts,
+                    target_pos,
+                    self._chain_cone_limits,
+                    self._chain_out_rots,
+                    self._chain_len_scratch,
+                    iterations=iters_cap,
+                    tolerance=tol,
+                )
+                # Reconstruct minimal-twist local rotations along the solved chain with swing-twist clamping.
+                for i in range(segs):
+                    var jn = self._chain_nodes[i]
+                    var child = self._chain_nodes[i + 1]
+                    var p_j = skel.global_position(jn)
+                    var cur_dir = (skel.global_position(child) - p_j).normalized()
+                    var want_dir = (self._chain_pts[i + 1] - p_j).normalized()
+                    if cur_dir.length_squared() > Float32(1.0e-8) and want_dir.length_squared() > Float32(1.0e-8):
+                        var lim_idx = self.node_to_limit[jn]
+                        var dq_w = shortest_arc_quat(cur_dir, want_dir)
+                        var new_w = (dq_w * skel.global_rotation(jn)).normalized()
+                        var par = skel.parents[jn]
+                        var new_local = (
+                            (skel.global_rotation(par).conjugate() * new_w).normalized()
+                            if par >= 0 and par < n
+                            else new_w
+                        )
+                        if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                            new_local = clamp_swing_twist_cone(new_local, self.joint_limits[lim_idx])
+                        skel.pose.r[jn] = new_local
+                        skel.update_matrices(model)
             var end_err = (target_pos - skel.global_position(ch_end)).length()
             return FullBodyIkResult(
                 converged=end_err <= tol * Float32(5.0),
-                iterations=max(1, max_iters),
+                iterations=iters_used,
                 max_pos_err_m=end_err,
                 max_rot_err_rad=Float32(0.0),
                 com_pos=self.compute_com(skel),

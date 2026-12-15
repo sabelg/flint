@@ -10,6 +10,7 @@ from flint.platform.os import read_bytes, write_bytes
 
 comptime FRIG_FOURCC: UInt32 = fourcc("FRIG")
 comptime FRIG_IK_ROLES_FOURCC: UInt32 = fourcc("IKRL")
+comptime FRIG_HINGE_JOINTS_FOURCC: UInt32 = fourcc("HJNT")
 comptime FRIG_VERSION: Int = 2
 
 comptime FRIG_IK_TWO_BONE: Int = 0
@@ -39,6 +40,13 @@ struct FrigJointDef(Copyable, Movable):
     var swing_z_rad: Float32
     var twist_min_rad: Float32
     var twist_max_rad: Float32
+    # .flrig v2 optional `HJNT` sub-blob: per-joint 1-DOF/anatomical hinge limits
+    var is_hinge: Bool
+    var hinge_axis: Vec3
+    var hinge_min_rad: Float32
+    var hinge_max_rad: Float32
+    var hinge_off_axis_rad: Float32
+    var hinge_allow_twist: Bool
 
     def __init__(
         out self,
@@ -61,6 +69,12 @@ struct FrigJointDef(Copyable, Movable):
         self.swing_z_rad = Float32(1.134464)
         self.twist_min_rad = Float32(-0.785398)
         self.twist_max_rad = Float32(0.785398)
+        self.is_hinge = False
+        self.hinge_axis = Vec3(1.0, 0.0, 0.0)
+        self.hinge_min_rad = Float32(-2.6)
+        self.hinge_max_rad = Float32(2.6)
+        self.hinge_off_axis_rad = Float32(0.0)
+        self.hinge_allow_twist = False
 
     def __init__(out self, *, copy: Self):
         self.name = copy.name
@@ -76,6 +90,12 @@ struct FrigJointDef(Copyable, Movable):
         self.swing_z_rad = copy.swing_z_rad
         self.twist_min_rad = copy.twist_min_rad
         self.twist_max_rad = copy.twist_max_rad
+        self.is_hinge = copy.is_hinge
+        self.hinge_axis = copy.hinge_axis
+        self.hinge_min_rad = copy.hinge_min_rad
+        self.hinge_max_rad = copy.hinge_max_rad
+        self.hinge_off_axis_rad = copy.hinge_off_axis_rad
+        self.hinge_allow_twist = copy.hinge_allow_twist
 
     def set_dof_limits(
         mut self,
@@ -91,6 +111,38 @@ struct FrigJointDef(Copyable, Movable):
         self.twist_min_rad = twist_min_rad
         self.twist_max_rad = twist_max_rad
         self.twist_axis = twist_axis.normalized()
+
+    def set_hinge_limits(
+        mut self,
+        hinge_axis: Vec3,
+        hinge_min_rad: Float32,
+        hinge_max_rad: Float32,
+        hinge_off_axis_rad: Float32 = Float32(0.0),
+        hinge_allow_twist: Bool = False,
+        twist_axis: Vec3 = Vec3(0.0, 1.0, 0.0),
+        twist_min_rad: Float32 = Float32(0.0),
+        twist_max_rad: Float32 = Float32(0.0),
+    ):
+        """Marks this joint as a planar/anatomical hinge persisted in `.flrig` v2 `HJNT`."""
+        self.has_dof_limits = True
+        self.is_hinge = True
+        var ax = hinge_axis.normalized()
+        if ax.length_squared() < Float32(1.0e-8):
+            ax = Vec3(1.0, 0.0, 0.0)
+        self.hinge_axis = ax
+        self.hinge_min_rad = min(hinge_min_rad, hinge_max_rad)
+        self.hinge_max_rad = max(hinge_min_rad, hinge_max_rad)
+        self.hinge_off_axis_rad = max(Float32(0.0), hinge_off_axis_rad)
+        self.hinge_allow_twist = hinge_allow_twist
+        if hinge_allow_twist or self.hinge_off_axis_rad > Float32(0.0):
+            var ta = twist_axis.normalized()
+            self.twist_axis = ta if ta.length_squared() > Float32(1.0e-8) else Vec3(0.0, 1.0, 0.0)
+            self.twist_min_rad = min(twist_min_rad, twist_max_rad)
+            self.twist_max_rad = max(twist_min_rad, twist_max_rad)
+        else:
+            self.twist_axis = ax
+            self.twist_min_rad = self.hinge_min_rad
+            self.twist_max_rad = self.hinge_max_rad
 
 
 struct FrigIkChainDef(Copyable, Movable):
@@ -223,11 +275,17 @@ struct FrigRigDef(Copyable, Movable):
         self.constraints = copy.constraints.copy()
         self.source_version = copy.source_version
 
+    def has_hinge_joints(self) -> Bool:
+        for i in range(len(self.joints)):
+            if self.joints[i].is_hinge:
+                return True
+        return False
+
     def has_v2_extensions(self) -> Bool:
         if len(self.ik_chains) > 0 or len(self.constraints) > 0:
             return True
         for i in range(len(self.joints)):
-            if self.joints[i].has_inverse_bind or self.joints[i].has_dof_limits:
+            if self.joints[i].has_inverse_bind or self.joints[i].has_dof_limits or self.joints[i].is_hinge:
                 return True
         return False
 
@@ -375,6 +433,20 @@ def save_flrig_bytes(rig: FrigRigDef) -> List[UInt8]:
                 w.integer(rig.ik_chains[ci].role)
             w.end()
 
+        # Backward-compatible optional `.flrig` v2 per-joint hinge sub-blob (`HJNT`)
+        if rig.has_hinge_joints():
+            w.begin(FRIG_HINGE_JOINTS_FOURCC, 1)
+            w.u32(UInt32(len(rig.joints)))
+            for ji in range(len(rig.joints)):
+                ref j = rig.joints[ji]
+                w.boolean(j.is_hinge)
+                w.vec3(j.hinge_axis)
+                w.f32(j.hinge_min_rad)
+                w.f32(j.hinge_max_rad)
+                w.f32(j.hinge_off_axis_rad)
+                w.boolean(j.hinge_allow_twist)
+            w.end()
+
     w.end()
     return w.data.copy()
 
@@ -481,19 +553,49 @@ def load_flrig_bytes(data: List[UInt8]) raises -> FrigRigDef:
                 raise Error("truncated .flrig v2 constraint entry")
             out.constraints.append(FrigConstraintDef(k, a, b, tv, mn, mx, st))
 
-        # Optional backward-compatible IK chain roles sub-blob (`IKRL`)
-        if r.offset + 12 <= r.limit() and r.peek_tag() == FRIG_IK_ROLES_FOURCC:
-            _ = r.enter(FRIG_IK_ROLES_FOURCC, 1)
-            var n_roles = Int(r.u32())
-            if r.failed or n_roles < 0 or n_roles > 4096:
-                raise Error("corrupted .flrig v2 ik_role count")
-            for ci in range(n_roles):
-                var rv = r.integer()
-                if r.failed:
-                    raise Error("truncated .flrig v2 ik_role entry")
-                if ci < len(out.ik_chains):
-                    out.ik_chains[ci].role = rv
-            r.leave()
+        # Optional backward-compatible `.flrig` v2 sub-blobs (`IKRL`, `HJNT`)
+        while r.offset + 12 <= r.limit():
+            var sub_tag = r.peek_tag()
+            if sub_tag == FRIG_IK_ROLES_FOURCC:
+                _ = r.enter(FRIG_IK_ROLES_FOURCC, 1)
+                var n_roles = Int(r.u32())
+                if r.failed or n_roles < 0 or n_roles > 4096:
+                    raise Error("corrupted .flrig v2 ik_role count")
+                for ci in range(n_roles):
+                    var rv = r.integer()
+                    if r.failed:
+                        raise Error("truncated .flrig v2 ik_role entry")
+                    if ci < len(out.ik_chains):
+                        out.ik_chains[ci].role = rv
+                r.leave()
+            elif sub_tag == FRIG_HINGE_JOINTS_FOURCC:
+                _ = r.enter(FRIG_HINGE_JOINTS_FOURCC, 1)
+                var n_hj = Int(r.u32())
+                if r.failed or n_hj < 0 or n_hj > 65536:
+                    raise Error("corrupted .flrig v2 hinge joint count")
+                for ji in range(n_hj):
+                    var is_h = r.boolean()
+                    var h_ax = r.vec3()
+                    var h_min = r.f32()
+                    var h_max = r.f32()
+                    var h_off = r.f32()
+                    var h_tw = r.boolean()
+                    if r.failed:
+                        raise Error("truncated .flrig v2 hinge joint entry")
+                    if ji < len(out.joints):
+                        out.joints[ji].is_hinge = is_h
+                        out.joints[ji].hinge_axis = (
+                            h_ax.normalized()
+                            if h_ax.length_squared() > Float32(1.0e-8)
+                            else Vec3(1.0, 0.0, 0.0)
+                        )
+                        out.joints[ji].hinge_min_rad = h_min
+                        out.joints[ji].hinge_max_rad = h_max
+                        out.joints[ji].hinge_off_axis_rad = max(Float32(0.0), h_off)
+                        out.joints[ji].hinge_allow_twist = h_tw
+                r.leave()
+            else:
+                break
 
     r.leave()
     if r.failed:
@@ -537,10 +639,16 @@ def apply_flrig_v2_to_model_and_ik(
                         for m in range(16):
                             sk.inverse_bind[k * 16 + m] = j.inverse_bind.values[m]
                         ibms_applied += 1
-        if j.has_dof_limits:
+        if j.has_dof_limits or j.is_hinge:
+            var h_ax = j.hinge_axis.normalized()
+            if h_ax.length_squared() < Float32(1.0e-8):
+                h_ax = Vec3(1.0, 0.0, 0.0)
+            var t_ax = j.twist_axis.normalized()
+            if t_ax.length_squared() < Float32(1.0e-8):
+                t_ax = h_ax if j.is_hinge else Vec3(0.0, 1.0, 0.0)
             var lim = JointConeLimit(
                 bone_node=node_idx,
-                twist_axis=j.twist_axis.normalized(),
+                twist_axis=t_ax,
                 swing_x_rad=j.swing_x_rad,
                 swing_z_rad=j.swing_z_rad,
                 twist_min_rad=j.twist_min_rad,
@@ -548,10 +656,12 @@ def apply_flrig_v2_to_model_and_ik(
                 stiffness=Float32(0.15),
                 rest_rot=j.rotation.normalized(),
                 mass_weight=Float32(1.0),
-                is_hinge=False,
-                hinge_axis=Vec3(1.0, 0.0, 0.0),
-                hinge_min_rad=Float32(-2.6),
-                hinge_max_rad=Float32(2.6),
+                is_hinge=j.is_hinge,
+                hinge_axis=h_ax,
+                hinge_min_rad=j.hinge_min_rad,
+                hinge_max_rad=j.hinge_max_rad,
+                hinge_off_axis_rad=j.hinge_off_axis_rad,
+                hinge_allow_twist=j.hinge_allow_twist,
             )
             fbik.add_joint_limit(lim)
             dofs_applied += 1

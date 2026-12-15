@@ -29,6 +29,7 @@ from flint.anim.facial import (
 )
 from flint.anim.flrig import (
     FRIG_FOURCC,
+    FRIG_HINGE_JOINTS_FOURCC,
     FRIG_IK_FABRIK,
     FRIG_IK_FULL_BODY,
     FRIG_IK_ROLE_ARM,
@@ -166,6 +167,7 @@ from flint.ml.kimodo import (
     KimodoConditioner,
 )
 from flint.ml.kimodo_text import KimodoTextEncoder, KimodoTokenizer
+from flint.ml.make_it_animatable import MIA_JOINTS, add_skeleton as mia_add_skeleton
 from flint.ml.neural_motion_bridge import KimodoWorker
 from flint.ml.onnx import OnnxModel
 from flint.ml.rgbmocap import (
@@ -3717,8 +3719,620 @@ def test_v19d_kimodo_zero_alloc_scratch_and_lru_cache() raises:
     pool.stop()
 
 
+# ---------------------------------------------------------------------------
+# 21. v20-D #046 Multi-Primitive `extra_morph_nodes` & `PostIkDeformationComponent` v3
+# ---------------------------------------------------------------------------
+
+
+def test_v20d_multi_primitive_extra_morph_nodes_and_v3_codec() raises:
+    print("  [21/23] v20-D #046 multi-primitive extra_morph_nodes bind_manifest, simultaneous writes & v3 codec...")
+    # Build a multi-primitive character model:
+    # node 0: root_bone (no mesh)
+    # node 1: torso_mesh (mesh 0, 5 morphs sharing shoulder/elbow correctives)
+    # node 2: sleeves_mesh (mesh 1, 6 morphs sharing shoulder/elbow correctives + extra channel 5)
+    # node 3: jacket_mesh (mesh 2, 5 morphs sharing shoulder/elbow correctives)
+    # node 4: eyelid_mesh (mesh 3, 2 unrelated morphs ["blink_l", "blink_r"] -> must NOT bind)
+    # node 5: l_shoulder (bone)
+    # node 6: l_elbow (bone)
+    var mdl = NativeModel()
+    var shared_names: List[String] = [
+        String("l_sh_up"),
+        String("l_sh_fwd"),
+        String("l_elb_bend"),
+        String("l_elb_twist"),
+        String("torso_smile_keep"),
+    ]
+    var sleeves_names = shared_names.copy()
+    sleeves_names.append(String("sleeves_extra_ch5"))
+
+    var m0 = NativeMesh(); m0.name = "torso"; m0.morph_count = 5; m0.morph_names = shared_names.copy()
+    var m1 = NativeMesh(); m1.name = "sleeves"; m1.morph_count = 6; m1.morph_names = sleeves_names.copy()
+    var m2 = NativeMesh(); m2.name = "jacket"; m2.morph_count = 5; m2.morph_names = shared_names.copy()
+    var m3 = NativeMesh(); m3.name = "eyelids"; m3.morph_count = 2
+    m3.morph_names = [String("blink_l"), String("blink_r")]
+    mdl.meshes.append(m0^)
+    mdl.meshes.append(m1^)
+    mdl.meshes.append(m2^)
+    mdl.meshes.append(m3^)
+    mdl.morph_names = shared_names.copy()
+    mdl.morph_weights = List[Float32](length=5, fill=Float32(0.0))
+
+    var n_names: List[String] = [
+        "root_bone", "torso_mesh", "sleeves_mesh", "jacket_mesh", "eyelid_mesh", "l_shoulder", "l_elbow"
+    ]
+    var n_pars: List[Int] = [-1, 0, 0, 0, 0, 0, 5]
+    for i in range(len(n_names)):
+        var nd = NativeNode()
+        nd.name = n_names[i]
+        nd.base_rotation = Quat.identity()
+        nd.rotation = Quat.identity()
+        if i == 1:
+            nd.mesh = 0
+            nd.base_morph_weights = List[Float32](length=5, fill=Float32(0.0))
+        elif i == 2:
+            nd.mesh = 1
+            nd.base_morph_weights = List[Float32](length=6, fill=Float32(0.0))
+        elif i == 3:
+            nd.mesh = 2
+            nd.base_morph_weights = List[Float32](length=5, fill=Float32(0.0))
+        elif i == 4:
+            nd.mesh = 3
+            nd.base_morph_weights = List[Float32](length=2, fill=Float32(0.0))
+        mdl.nodes.append(nd^)
+    for i in range(len(n_pars)):
+        if n_pars[i] >= 0:
+            mdl.nodes[n_pars[i]].children.append(i)
+        else:
+            mdl.roots.append(i)
+
+    # Author AssetManifest with RBF driver on l_shoulder -> [l_sh_up, l_sh_fwd] + corrective on l_elbow -> l_elb_bend
+    var mf = AssetManifest()
+    var rbf_spec = ManifestRbfDriver()
+    rbf_spec.bone = "l_shoulder"
+    rbf_spec.driver_bones.append("l_shoulder")
+    rbf_spec.morphs.append("l_sh_up")
+    rbf_spec.morphs.append("l_sh_fwd")
+    var c0 = ManifestRbfCenter(); c0.swing_x = Float32(1.0); c0.target_weights = [Float32(1.0), Float32(0.0)]
+    var c1 = ManifestRbfCenter(); c1.swing_z = Float32(1.0); c1.target_weights = [Float32(0.0), Float32(1.0)]
+    rbf_spec.centers.append(c0^)
+    rbf_spec.centers.append(c1^)
+    mf.rbf_drivers.append(rbf_spec^)
+
+    var corr_spec = ManifestCorrective("l_elb_bend", "l_elbow", Float32(1.0), Float32(0.0))
+    mf.correctives.append(corr_spec^)
+
+    var stack = PostIkDeformationStack()
+    var bound_n = stack.bind_manifest(mdl, 20046, mf)
+    assert_equal(bound_n, 2, "#046: bind_manifest must bind 1 RBF driver + 1 swing corrective")
+    assert_equal(stack.morph_node, 1, "#046: primary morph_node must resolve to first matching mesh node (1)")
+    assert_equal(
+        len(stack.extra_morph_nodes),
+        2,
+        "#046: bind_manifest must populate extra_morph_nodes for sibling morph primitives [2, 3] (excluding unrelated eyelids 4)",
+    )
+    assert_equal(stack.extra_morph_nodes[0], 2)
+    assert_equal(stack.extra_morph_nodes[1], 3)
+    assert_equal(
+        stack._required_morph_count(mdl),
+        6,
+        "#046: _required_morph_count must incorporate extra_morph_nodes (node 2 has 6 morphs > primary node 1's 5)",
+    )
+
+    # Verify PostIkDeformationComponent v3 binary & JSON roundtrip + v1/v2 backwards compat
+    assert_equal(PostIkDeformationComponent.SCHEMA_VERSION, 3, "#046: PostIkDeformationComponent must be schema v3")
+    var dc = PostIkDeformationComponent(stack^, True)
+    var bw_v3 = BlobWriter()
+    dc.write_bin(bw_v3)
+    var br_v3 = BlobReader(bw_v3.data.copy())
+    var dc_rt = PostIkDeformationComponent.read_bin(br_v3, PostIkDeformationComponent.SCHEMA_VERSION)
+    assert_equal(dc_rt.stack.morph_node, 1)
+    assert_equal(len(dc_rt.stack.extra_morph_nodes), 2, "#046: v3 bin roundtrip must preserve extra_morph_nodes")
+    assert_equal(dc_rt.stack.extra_morph_nodes[0], 2)
+    assert_equal(dc_rt.stack.extra_morph_nodes[1], 3)
+
+    var j_str = dc.write_json()
+    var j_doc = parse_json(List[UInt8](j_str.as_bytes()))
+    var dc_jrt = PostIkDeformationComponent.read_json(j_doc, j_doc.root)
+    assert_equal(dc_jrt.stack.morph_node, 1)
+    assert_equal(len(dc_jrt.stack.extra_morph_nodes), 2, "#046: v3 JSON roundtrip must preserve extra_morph_nodes")
+    assert_equal(dc_jrt.stack.extra_morph_nodes[0], 2)
+    assert_equal(dc_jrt.stack.extra_morph_nodes[1], 3)
+
+    # Backwards-compatible v2 binary blob (no extra_morph_nodes tail)
+    var bw_v2 = BlobWriter()
+    bw_v2.boolean(True); bw_v2.integer(1)
+    bw_v2.u32(UInt32(0)); bw_v2.u32(UInt32(0)); bw_v2.u32(UInt32(1))
+    bw_v2.integer(6); bw_v2.integer(2); bw_v2.f32(Float32(1.0)); bw_v2.f32(Float32(0.0)); bw_v2.f32(Float32(0.5))
+    var br_v2 = BlobReader(bw_v2.data.copy())
+    var dc_v2 = PostIkDeformationComponent.read_bin(br_v2, 2)
+    assert_equal(dc_v2.stack.morph_node, 1)
+    assert_equal(len(dc_v2.stack.extra_morph_nodes), 0, "#046: v2 blob must decode cleanly with empty extra_morph_nodes")
+    assert_true(abs(dc_v2.stack.correctives.rows[0].twist - Float32(0.5)) < Float32(1.0e-5))
+
+    # Backwards-compatible v1 binary blob (no twist, no extra_morph_nodes)
+    var bw_v1 = BlobWriter()
+    bw_v1.boolean(True); bw_v1.integer(1)
+    bw_v1.u32(UInt32(0)); bw_v1.u32(UInt32(0)); bw_v1.u32(UInt32(1))
+    bw_v1.integer(6); bw_v1.integer(2); bw_v1.f32(Float32(1.0)); bw_v1.f32(Float32(0.0))
+    var br_v1 = BlobReader(bw_v1.data.copy())
+    var dc_v1 = PostIkDeformationComponent.read_bin(br_v1, 1)
+    assert_equal(len(dc_v1.stack.extra_morph_nodes), 0)
+    assert_true(abs(dc_v1.stack.correctives.rows[0].twist) < Float32(1.0e-6))
+
+    # Simultaneous corrective writes across primary morph_node (1) AND extra_morph_nodes (2, 3),
+    # while preserving independent non-driven channels on each primitive!
+    var sk = SkeletonInstance()
+    sk.reset_to_rest(mdl)
+    sk.pose.r[5] = quat_from_scaled_angle_axis(Vec3(1.0, 0.0, 0.0))   # l_shoulder swing_x ~ 1.0 -> ch 0
+    sk.pose.r[6] = quat_from_scaled_angle_axis(Vec3(0.8, 0.0, 0.0))   # l_elbow swing_x ~ 0.8 -> ch 2
+    var seed1 = List[Float32](length=6, fill=Float32(0.0)); seed1[4] = Float32(0.65)
+    var seed2 = List[Float32](length=6, fill=Float32(0.0)); seed2[4] = Float32(0.25); seed2[5] = Float32(0.42)
+    sk.pose.morphs[1] = seed1^
+    sk.pose.morphs[2] = seed2^
+    dc_rt.stack.apply_to_skeleton(sk, mdl)
+
+    assert_true(1 in sk.pose.morphs and 2 in sk.pose.morphs and 3 in sk.pose.morphs)
+    assert_equal(len(sk.pose.morphs[4]), 2, "#046: unrelated eyelid node 4 must keep its 2-channel rest weights untouched")
+    assert_true(
+        abs(sk.pose.morphs[4][0]) < Float32(1.0e-6) and abs(sk.pose.morphs[4][1]) < Float32(1.0e-6),
+        "#046: unrelated eyelid node 4 must receive zero corrective writeback",
+    )
+    ref m_n1 = sk.pose.morphs[1]
+    ref m_n2 = sk.pose.morphs[2]
+    ref m_n3 = sk.pose.morphs[3]
+    assert_true(m_n1[0] > Float32(0.85) and m_n1[2] > Float32(0.70), "#046: primary primitive must receive correctives")
+    assert_true(m_n2[0] > Float32(0.85) and m_n2[2] > Float32(0.70), "#046: extra primitive 2 must receive correctives")
+    assert_true(m_n3[0] > Float32(0.85) and m_n3[2] > Float32(0.70), "#046: extra primitive 3 must receive correctives")
+    assert_true(abs(m_n1[4] - Float32(0.65)) < Float32(1.0e-5), "#046: node 1 undriven ch 4 must be preserved")
+    assert_true(abs(m_n2[4] - Float32(0.25)) < Float32(1.0e-5), "#046: node 2 undriven ch 4 must be preserved independently")
+    assert_true(abs(m_n2[5] - Float32(0.42)) < Float32(1.0e-5), "#046: node 2 undriven ch 5 must be preserved independently")
+    assert_true(abs(m_n3[4]) < Float32(1.0e-5), "#046: node 3 must not inherit node 1's undriven ch 4")
+
+    # Direct `apply_to_model` multi-primitive sync
+    var mdl_d = mdl.copy()
+    mdl_d.nodes[5].rotation = quat_from_scaled_angle_axis(Vec3(1.0, 0.0, 0.0))
+    mdl_d.nodes[6].rotation = quat_from_scaled_angle_axis(Vec3(0.8, 0.0, 0.0))
+    dc_jrt.stack.apply_to_model(mdl_d)
+    assert_true(mdl_d.morph_weights[0] > Float32(0.85) and mdl_d.morph_weights[2] > Float32(0.70))
+    assert_true(mdl_d.nodes[1].morph_weights[0] > Float32(0.85) and mdl_d.nodes[2].morph_weights[0] > Float32(0.85))
+    assert_true(mdl_d.nodes[3].morph_weights[2] > Float32(0.70))
+
+
+# ---------------------------------------------------------------------------
+# 22. v20-D #049 `.flrig` v2 `HJNT` Hinge Persistence & Full Planar FABRIK
+# ---------------------------------------------------------------------------
+
+
+def test_v20d_flrig_hjnt_hinge_persistence_and_planar_fabrik() raises:
+    print("  [22/23] v20-D #049 .flrig v2 HJNT hinge persistence -> apply_flrig_v2 & full planar FABRIK...")
+    var d2r = _PI / Float32(180.0)
+
+    # 1. Author a 3-segment planar arm in `.flrig` v2 with explicit hinge parameters (`HJNT`)
+    #    shoulder(0) -> upper(1) -> elbow(2) -> wrist(3) along +X, all hinges around +Z (XY plane)
+    var rig = FrigRigDef("planar_arm_hjnt")
+    var j0 = FrigJointDef("shoulder", -1, Vec3(0.0, 1.0, 0.0))
+    j0.set_hinge_limits(Vec3(0.0, 0.0, 1.0), Float32(-60.0) * d2r, Float32(120.0) * d2r, Float32(0.0), False)
+    var j1 = FrigJointDef("elbow", 0, Vec3(0.5, 0.0, 0.0))
+    j1.set_hinge_limits(Vec3(0.0, 0.0, 1.0), Float32(10.0) * d2r, Float32(135.0) * d2r, Float32(0.0), False)
+    var j2 = FrigJointDef("forearm_twist", 1, Vec3(0.5, 0.0, 0.0))
+    j2.set_hinge_limits(
+        Vec3(0.0, 0.0, 1.0),
+        Float32(-15.0) * d2r,
+        Float32(90.0) * d2r,
+        Float32(0.08),
+        True,
+        Vec3(1.0, 0.0, 0.0),
+        Float32(-0.5),
+        Float32(0.5),
+    )
+    var j3 = FrigJointDef("wrist", 2, Vec3(0.4, 0.0, 0.0))
+    rig.joints.append(j0^)
+    rig.joints.append(j1^)
+    rig.joints.append(j2^)
+    rig.joints.append(j3^)
+    rig.ik_chains.append(
+        FrigIkChainDef("arm_fabrik", "shoulder", "elbow", "wrist", Vec3(0.0, 1.0, 0.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_ARM)
+    )
+    rig.compute_inverse_bind_matrices()
+
+    # Roundtrip `.flrig` v2 with `HJNT` sub-blob
+    var blob = save_flrig_bytes(rig)
+    # Confirm `HJNT` FourCC tag is present in the serialized buffer
+    var hj_b0 = UInt8(FRIG_HINGE_JOINTS_FOURCC & UInt32(0xFF))
+    var hj_b1 = UInt8((FRIG_HINGE_JOINTS_FOURCC >> UInt32(8)) & UInt32(0xFF))
+    var hj_b2 = UInt8((FRIG_HINGE_JOINTS_FOURCC >> UInt32(16)) & UInt32(0xFF))
+    var hj_b3 = UInt8((FRIG_HINGE_JOINTS_FOURCC >> UInt32(24)) & UInt32(0xFF))
+    var found_hjnt = False
+    for bi in range(len(blob) - 3):
+        if blob[bi] == hj_b0 and blob[bi + 1] == hj_b1 and blob[bi + 2] == hj_b2 and blob[bi + 3] == hj_b3:
+            found_hjnt = True
+            break
+    assert_true(found_hjnt, "#049: save_flrig_bytes must emit optional HJNT sub-blob when hinge joints exist")
+
+    var rig_rt = load_flrig_bytes(blob)
+    assert_equal(len(rig_rt.joints), 4)
+    assert_true(rig_rt.joints[0].is_hinge and rig_rt.joints[1].is_hinge and rig_rt.joints[2].is_hinge)
+    assert_true(not rig_rt.joints[3].is_hinge)
+    assert_true((rig_rt.joints[1].hinge_axis - Vec3(0.0, 0.0, 1.0)).length() < Float32(1.0e-5))
+    assert_true(abs(rig_rt.joints[1].hinge_min_rad - Float32(10.0) * d2r) < Float32(1.0e-5))
+    assert_true(abs(rig_rt.joints[1].hinge_max_rad - Float32(135.0) * d2r) < Float32(1.0e-5))
+    assert_true(abs(rig_rt.joints[1].hinge_off_axis_rad) < Float32(1.0e-6))
+    assert_true(not rig_rt.joints[1].hinge_allow_twist)
+    assert_true(abs(rig_rt.joints[2].hinge_off_axis_rad - Float32(0.08)) < Float32(1.0e-5))
+    assert_true(rig_rt.joints[2].hinge_allow_twist)
+    assert_equal(rig_rt.ik_chains[0].role, FRIG_IK_ROLE_ARM)
+
+    # Backwards compatibility: `.flrig` v2 without any hinge joints omits `HJNT` and loads cleanly
+    var rig_no_h = FrigRigDef("no_hinge_v2")
+    var nh0 = FrigJointDef("root", -1, Vec3(0.0, 0.0, 0.0))
+    var nh1 = FrigJointDef("child", 0, Vec3(0.0, 0.5, 0.0))
+    nh1.set_dof_limits(Float32(1.0), Float32(1.0), Float32(-0.5), Float32(0.5))
+    rig_no_h.joints.append(nh0^)
+    rig_no_h.joints.append(nh1^)
+    var blob_no_h = save_flrig_bytes(rig_no_h)
+    var found_hjnt_no = False
+    for bi in range(len(blob_no_h) - 3):
+        if blob_no_h[bi] == 72 and blob_no_h[bi + 1] == 74 and blob_no_h[bi + 2] == 78 and blob_no_h[bi + 3] == 84:
+            found_hjnt_no = True
+            break
+    assert_true(not found_hjnt_no, "#049: non-hinge v2 rigs must omit HJNT for compact backward-compatible blobs")
+    var rig_no_h_rt = load_flrig_bytes(blob_no_h)
+    assert_true(not rig_no_h_rt.joints[0].is_hinge and not rig_no_h_rt.joints[1].is_hinge)
+
+    # 2. Wire persisted `HJNT` rig into NativeModel + FullBodyIkSolver via `apply_flrig_v2_to_model_and_ik`
+    #    Use a pure 3-hinge strict planar arm (j0, j1, j2 all strict Z hinges) for planar FABRIK verification
+    var planar_rig = rig_rt.copy()
+    planar_rig.joints[2].set_hinge_limits(Vec3(0.0, 0.0, 1.0), Float32(5.0) * d2r, Float32(120.0) * d2r, Float32(0.0), False)
+    var planar_rt = load_flrig_bytes(save_flrig_bytes(planar_rig))
+
+    var mdl = NativeModel()
+    for ji in range(len(planar_rt.joints)):
+        var nd = NativeNode()
+        nd.name = planar_rt.joints[ji].name
+        nd.translation = planar_rt.joints[ji].translation
+        nd.base_translation = nd.translation
+        mdl.nodes.append(nd^)
+    for ji in range(len(planar_rt.joints)):
+        var p = planar_rt.joints[ji].parent_index
+        if p >= 0:
+            mdl.nodes[p].children.append(ji)
+        else:
+            mdl.roots.append(ji)
+
+    var fbik = FullBodyIkSolver(pelvis_node=0)
+    var fp = FootPlantSolver()
+    var applied = apply_flrig_v2_to_model_and_ik(planar_rt, mdl, fbik, fp)
+    assert_equal(applied[1], 3, "#049: apply_flrig_v2_to_model_and_ik must wire all 3 hinge DOF limits")
+    assert_equal(applied[2], 1, "#049: apply_flrig_v2_to_model_and_ik must wire the FABRIK arm chain")
+    assert_equal(len(fbik.joint_limits), 3)
+    assert_true(
+        fbik.joint_limits[0].is_hinge and fbik.joint_limits[1].is_hinge and fbik.joint_limits[2].is_hinge,
+        "#049: apply_flrig_v2_to_model_and_ik must preserve is_hinge=True from HJNT (never force False!)",
+    )
+    assert_true(abs(fbik.joint_limits[1].hinge_min_rad - Float32(10.0) * d2r) < Float32(1.0e-5))
+    assert_true(abs(fbik.joint_limits[1].hinge_max_rad - Float32(135.0) * d2r) < Float32(1.0e-5))
+
+    # 3. Planar FABRIK convergence across ALL iterations (backward + forward planar projection):
+    var sk = SkeletonInstance()
+    sk.reset_to_rest(mdl)
+    sk.update_matrices(mdl)
+    fbik.prepare(sk.node_count)
+    var p_uloc = Int(fbik._chain_u_local.unsafe_ptr())
+    var p_wrot = Int(fbik._chain_world_rots.unsafe_ptr())
+    var p_lrot = Int(fbik._chain_local_rots.unsafe_ptr())
+    var c_idx = fbik.find_chain("arm_fabrik")
+    assert_true(c_idx >= 0)
+
+    # (a) Reachable in-plane target (XY plane, Z = 0): must converge tightly and stay strictly in-plane
+    var tgt_inplane = Vec3(0.65, 1.75, 0.0)
+    var r_in = fbik.solve_chain(sk, mdl, c_idx, tgt_inplane, max_iters=32, tol=Float32(1.0e-3))
+    assert_true(r_in.max_pos_err_m < Float32(0.01), "#049: planar FABRIK must converge tightly to in-plane target")
+    for ji in range(4):
+        assert_true(
+            abs(sk.global_position(ji).z) < Float32(1.0e-4),
+            "#049: all planar hinge FABRIK joints must remain strictly in Z=0 plane",
+        )
+    for ji in range(3):
+        var aa = quat_to_scaled_angle_axis(sk.pose.r[ji])
+        assert_true(abs(aa.x) < Float32(1.0e-4) and abs(aa.y) < Float32(1.0e-4), "#049: hinge rotation must have zero out-of-plane X/Y components")
+        assert_true(
+            aa.z >= fbik.joint_limits[ji].hinge_min_rad - Float32(1.0e-3)
+            and aa.z <= fbik.joint_limits[ji].hinge_max_rad + Float32(1.0e-3),
+            "#049: hinge angle must stay strictly within [hinge_min_rad, hinge_max_rad]",
+        )
+
+    # (b) Out-of-plane 3D target (pushed +0.45m in Z): must converge to exact XY projection with ZERO Z drift!
+    sk.reset_to_rest(mdl)
+    sk.update_matrices(mdl)
+    var tgt_offplane = Vec3(0.65, 1.75, 0.45)
+    _ = fbik.solve_chain(sk, mdl, c_idx, tgt_offplane, max_iters=32, tol=Float32(1.0e-3))
+    var end_off = sk.global_position(3)
+    var inplane_err = (Vec3(end_off.x, end_off.y, Float32(0.0)) - Vec3(tgt_offplane.x, tgt_offplane.y, Float32(0.0))).length()
+    assert_true(inplane_err < Float32(0.015), "#049: off-plane target must converge to exact in-plane projection")
+    for ji in range(4):
+        assert_true(abs(sk.global_position(ji).z) < Float32(1.0e-4), "#049: off-plane target must induce zero Z drift")
+    for ji in range(3):
+        var aa = quat_to_scaled_angle_axis(sk.pose.r[ji])
+        assert_true(abs(aa.x) < Float32(1.0e-4) and abs(aa.y) < Float32(1.0e-4))
+        assert_true(
+            aa.z >= fbik.joint_limits[ji].hinge_min_rad - Float32(1.0e-3)
+            and aa.z <= fbik.joint_limits[ji].hinge_max_rad + Float32(1.0e-3),
+        )
+
+    # (c) Zero-allocation scratch invariance for new planar FABRIK scratch buffers
+    assert_equal(Int(fbik._chain_u_local.unsafe_ptr()), p_uloc)
+    assert_equal(Int(fbik._chain_world_rots.unsafe_ptr()), p_wrot)
+    assert_equal(Int(fbik._chain_local_rots.unsafe_ptr()), p_lrot)
+
+
+# ---------------------------------------------------------------------------
+# 23. v20-D #052 Multi-Skin Joint Remapping & Unified MIA Extraction
+# ---------------------------------------------------------------------------
+
+
+def test_v20d_multi_skin_joint_remapping_and_mia_preservation() raises:
+    print("  [23/23] v20-D #052 multi-skin (len(skins)==2) GLB remapping & MIA IBM/Reeb IK preservation...")
+    # 1. Build a 2-skin NativeModel with overlapping + disjoint joints and custom IBMs
+    # Nodes: 0=pelvis, 1=spine(par 0), 2=arm(par 1), 3=cape_0(par 1), 4=cape_1(par 3), 5=body_nd, 6=cape_nd
+    var mdl = NativeModel()
+    var j_names: List[String] = ["pelvis", "spine", "arm", "cape_0", "cape_1"]
+    var j_pos: List[Vec3] = [
+        Vec3(0.0, 0.9, 0.0),
+        Vec3(0.0, 0.4, 0.0),
+        Vec3(0.35, 0.0, 0.0),
+        Vec3(0.0, 0.0, -0.2),
+        Vec3(0.0, -0.4, -0.1),
+    ]
+    var j_pars: List[Int] = [-1, 0, 1, 1, 3]
+    for i in range(5):
+        var nd = NativeNode()
+        nd.name = j_names[i]
+        nd.translation = j_pos[i]
+        nd.base_translation = j_pos[i]
+        mdl.nodes.append(nd^)
+    for i in range(5):
+        if j_pars[i] >= 0:
+            mdl.nodes[j_pars[i]].children.append(i)
+        else:
+            mdl.roots.append(i)
+
+    # Skin 0 ("body_skin"): joints [0, 1, 2] with distinctive custom IBMs
+    var sk0 = NativeSkin()
+    sk0.name = "body_skin"
+    sk0.joints = [0, 1, 2]
+    for k in range(3):
+        var ib = Mat4()
+        ib.values[12] = Float32(-10.0 - Float32(k))
+        ib.values[13] = Float32(-20.0 - Float32(k))
+        ib.values[14] = Float32(-30.0 - Float32(k))
+        for c in range(16):
+            sk0.inverse_bind.append(ib.values[c])
+    mdl.skins.append(sk0^)
+
+    # Skin 1 ("cape_skin"): joints [1, 3, 4] (shares node 1, adds unique nodes 3 & 4!) with distinctive IBMs
+    var sk1 = NativeSkin()
+    sk1.name = "cape_skin"
+    sk1.joints = [1, 3, 4]
+    for k in range(3):
+        var ib = Mat4()
+        ib.values[12] = Float32(-50.0 - Float32(k))
+        ib.values[13] = Float32(-60.0 - Float32(k))
+        ib.values[14] = Float32(-70.0 - Float32(k))
+        for c in range(16):
+            sk1.inverse_bind.append(ib.values[c])
+    mdl.skins.append(sk1^)
+    assert_equal(len(mdl.skins), 2)
+
+    # Mesh 0 (body, skin 0): 3 verts weighted to skin0 local joints [0, 1, 2] -> unified [0, 1, 2]
+    var m_body = NativeMesh()
+    m_body.name = "body_prim"
+    m_body.skin = 0
+    m_body.positions = [
+        Float32(0.0), Float32(0.9), Float32(0.0),
+        Float32(0.1), Float32(1.3), Float32(0.0),
+        Float32(0.35), Float32(1.3), Float32(0.0),
+    ]
+    m_body.indices = [0, 1, 2]
+    m_body.joints = [
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+        UInt16(1), UInt16(2), UInt16(0), UInt16(0),
+        UInt16(2), UInt16(1), UInt16(0), UInt16(0),
+    ]
+    m_body.weights = [
+        Float32(0.8), Float32(0.2), Float32(0.0), Float32(0.0),
+        Float32(0.7), Float32(0.3), Float32(0.0), Float32(0.0),
+        Float32(0.9), Float32(0.1), Float32(0.0), Float32(0.0),
+    ]
+    mdl.meshes.append(m_body^)
+
+    # Mesh 1 (cape, skin 1): 3 verts weighted to skin1 local joints [0, 1, 2] (nodes [1, 3, 4]!) -> MUST remap to unified [1, 3, 4]!
+    var m_cape = NativeMesh()
+    m_cape.name = "cape_prim"
+    m_cape.skin = 1
+    m_cape.positions = [
+        Float32(0.0), Float32(1.2), Float32(-0.2),
+        Float32(0.1), Float32(0.9), Float32(-0.25),
+        Float32(-0.1), Float32(0.7), Float32(-0.3),
+    ]
+    m_cape.indices = [0, 1, 2]
+    m_cape.joints = [
+        UInt16(0), UInt16(1), UInt16(0), UInt16(0),
+        UInt16(1), UInt16(2), UInt16(0), UInt16(0),
+        UInt16(2), UInt16(1), UInt16(0), UInt16(0),
+    ]
+    m_cape.weights = [
+        Float32(0.6), Float32(0.4), Float32(0.0), Float32(0.0),
+        Float32(0.5), Float32(0.5), Float32(0.0), Float32(0.0),
+        Float32(0.7), Float32(0.3), Float32(0.0), Float32(0.0),
+    ]
+    m_cape.joints_extra = [
+        UInt16(2), UInt16(0), UInt16(0), UInt16(0),
+        UInt16(0), UInt16(0), UInt16(0), UInt16(0),
+        UInt16(0), UInt16(0), UInt16(0), UInt16(0),
+    ]
+    m_cape.weights_extra = [
+        Float32(0.05), Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.0), Float32(0.0),
+    ]
+    mdl.meshes.append(m_cape^)
+
+    var nd_body = NativeNode(); nd_body.name = "body_nd"; nd_body.mesh = 0; nd_body.skin = 0
+    var nd_cape = NativeNode(); nd_cape.name = "cape_nd"; nd_cape.mesh = 1; nd_cape.skin = 1
+    mdl.nodes.append(nd_body^); mdl.roots.append(5)
+    mdl.nodes.append(nd_cape^); mdl.roots.append(6)
+
+    # (a) Direct extraction via `extract_rig_pipe_from_native_model`
+    var bones = List[RigBoneSegment]()
+    var rig = FrigRigDef()
+    var rp = RigPipeResult()
+    assert_true(extract_rig_pipe_from_native_model(mdl, "multi_hero", bones, rig, rp))
+    assert_equal(len(rig.joints), 5, "#052: 2 skins [0,1,2] + [1,3,4] must merge to 5 unique unified joints")
+    assert_equal(rig.joints[0].name, "pelvis")
+    assert_equal(rig.joints[1].name, "spine")
+    assert_equal(rig.joints[2].name, "arm")
+    assert_equal(rig.joints[3].name, "cape_0")
+    assert_equal(rig.joints[4].name, "cape_1")
+    assert_equal(rig.joints[3].parent_index, 1, "#052: cape_0 parent must resolve to unified spine index 1")
+    assert_equal(rig.joints[4].parent_index, 3, "#052: cape_1 parent must resolve to unified cape_0 index 3")
+
+    # Verify ALL 5 custom IBMs preserved across BOTH skins (skins[0] for 0..2, skins[1] for 3..4)
+    assert_true(abs(rig.joints[0].inverse_bind.values[12] - Float32(-10.0)) < Float32(1.0e-4))
+    assert_true(abs(rig.joints[1].inverse_bind.values[12] - Float32(-11.0)) < Float32(1.0e-4))
+    assert_true(abs(rig.joints[2].inverse_bind.values[12] - Float32(-12.0)) < Float32(1.0e-4))
+    assert_true(abs(rig.joints[3].inverse_bind.values[12] - Float32(-51.0)) < Float32(1.0e-4), "#052: skin[1] cape_0 IBM must be preserved")
+    assert_true(abs(rig.joints[4].inverse_bind.values[12] - Float32(-52.0)) < Float32(1.0e-4), "#052: skin[1] cape_1 IBM must be preserved")
+
+    # Verify vertex joint indices: body verts [0..2] stay [0,1,2]; cape verts [3..5] remap [0,1,2] -> [1,3,4]!
+    assert_equal(rp.bound_mesh.vertex_count(), 6)
+    assert_equal(Int(rp.bound_mesh.joints[0 * 4 + 0]), 0)
+    assert_equal(Int(rp.bound_mesh.joints[2 * 4 + 0]), 2)
+    assert_equal(Int(rp.bound_mesh.joints[3 * 4 + 0]), 1, "#052: cape vert 0 local joint 0 (spine) must remap to unified 1")
+    assert_equal(Int(rp.bound_mesh.joints[3 * 4 + 1]), 3, "#052: cape vert 0 local joint 1 (cape_0) must remap to unified 3")
+    assert_equal(Int(rp.bound_mesh.joints[4 * 4 + 0]), 3, "#052: cape vert 1 local joint 1 (cape_0) must remap to unified 3")
+    assert_equal(Int(rp.bound_mesh.joints[4 * 4 + 1]), 4, "#052: cape vert 1 local joint 2 (cape_1) must remap to unified 4")
+    assert_equal(Int(rp.bound_mesh.joints[5 * 4 + 0]), 4, "#052: cape vert 2 local joint 2 (cape_1) must remap to unified 4")
+    assert_equal(
+        Int(rp.bound_mesh.joints_extra[3 * 4 + 0]),
+        4,
+        "#052: cape extra-influence local joint 2 (cape_1) must remap to unified 4",
+    )
+    assert_true(rp.cor_computed, "#052: unified multi-skin mesh must compute CoR pivots")
+
+    # (b) Full GLB roundtrip: encode 2-skin GLB -> `load_glb | save_glb` -> parse_native_glb
+    var in_glb = "/tmp/flint_v20d_multiskin_in.glb"
+    var out_glb = "/tmp/flint_v20d_multiskin_out.glb"
+    var glb_in_bytes = encode_native_glb(mdl)
+    assert_true(write_bytes(in_glb, glb_in_bytes))
+    var rp_glb = eval_rig_pipe("load_glb " + in_glb + " | save_glb " + out_glb)
+    assert_true(rp_glb.ok, "#052: load_glb | save_glb on 2-skin GLB must succeed")
+    assert_equal(len(rp_glb.rig.joints), 5)
+    var out_bytes = read_bytes(out_glb)
+    assert_true(len(out_bytes) > 64)
+    var out_mdl = parse_native_glb(out_bytes)
+    assert_equal(len(out_mdl.skins), 1)
+    assert_equal(len(out_mdl.skins[0].joints), 5, "#052: exported unified GLB must preserve all 5 joints")
+    assert_true(abs(out_mdl.skins[0].inverse_bind[3 * 16 + 12] - Float32(-51.0)) < Float32(1.0e-3))
+    assert_true(abs(out_mdl.skins[0].inverse_bind[4 * 16 + 12] - Float32(-52.0)) < Float32(1.0e-3))
+    assert_equal(Int(out_mdl.meshes[0].joints[3 * 4 + 0]), 1)
+    assert_equal(Int(out_mdl.meshes[0].joints[3 * 4 + 1]), 3)
+    assert_equal(Int(out_mdl.meshes[0].joints[5 * 4 + 0]), 4)
+    _ = remove_file(in_glb)
+    _ = remove_file(out_glb)
+
+    # 2. MIA `inverse_bind` & Reeb-graph IK chain preservation via deduplicated `extract_rig_pipe_from_native_model`
+    var mia_mdl = NativeModel()
+    var mia_mesh = NativeMesh()
+    mia_mesh.name = "mia_body"
+    mia_mesh.skin = 0
+    mia_mesh.positions = [
+        Float32(0.0), Float32(0.9), Float32(0.0),
+        Float32(0.1), Float32(1.4), Float32(0.0),
+        Float32(-0.1), Float32(0.1), Float32(0.0),
+    ]
+    mia_mesh.indices = [0, 1, 2]
+    mia_mesh.joints = [UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0)]
+    mia_mesh.weights = [Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0), Float32(1.0), Float32(0.0), Float32(0.0), Float32(0.0)]
+    mia_mdl.meshes.append(mia_mesh^)
+    var m_nd = NativeNode(); m_nd.name = "mia_mesh_nd"; m_nd.mesh = 0; m_nd.skin = 0
+    mia_mdl.nodes.append(m_nd^); mia_mdl.roots.append(0)
+
+    # Populate canonical 52-joint MIA skeleton (exact mia_joint_names() order) via `mia_add_skeleton`
+    var jpos_mia = List[Vec3](length=MIA_JOINTS, fill=Vec3(0.0, 1.0, 0.0))
+    jpos_mia[0] = Vec3(0.0, 0.95, 0.0)     # Hips
+    jpos_mia[1] = Vec3(0.0, 1.10, 0.0)     # Spine
+    jpos_mia[2] = Vec3(0.0, 1.25, 0.0)     # Spine1
+    jpos_mia[3] = Vec3(0.0, 1.40, 0.0)     # Spine2 (Chest)
+    jpos_mia[4] = Vec3(0.0, 1.55, 0.0)     # Neck
+    jpos_mia[5] = Vec3(0.0, 1.68, 0.0)     # Head
+    jpos_mia[6] = Vec3(-0.08, 1.42, 0.0)   # LeftShoulder
+    jpos_mia[7] = Vec3(-0.20, 1.42, 0.0)   # LeftArm
+    jpos_mia[8] = Vec3(-0.48, 1.42, -0.02) # LeftForeArm
+    jpos_mia[9] = Vec3(-0.74, 1.42, 0.0)   # LeftHand
+    jpos_mia[25] = Vec3(0.08, 1.42, 0.0)   # RightShoulder
+    jpos_mia[26] = Vec3(0.20, 1.42, 0.0)   # RightArm
+    jpos_mia[27] = Vec3(0.48, 1.42, -0.02) # RightForeArm
+    jpos_mia[28] = Vec3(0.74, 1.42, 0.0)   # RightHand
+    jpos_mia[44] = Vec3(-0.10, 0.92, 0.0)  # LeftUpLeg
+    jpos_mia[45] = Vec3(-0.10, 0.50, 0.02) # LeftLeg
+    jpos_mia[46] = Vec3(-0.10, 0.08, 0.0)  # LeftFoot
+    jpos_mia[47] = Vec3(-0.10, 0.02, 0.12) # LeftToeBase
+    jpos_mia[48] = Vec3(0.10, 0.92, 0.0)   # RightUpLeg
+    jpos_mia[49] = Vec3(0.10, 0.50, 0.02)  # RightLeg
+    jpos_mia[50] = Vec3(0.10, 0.08, 0.0)   # RightFoot
+    jpos_mia[51] = Vec3(0.10, 0.02, 0.12)  # RightToeBase
+    mia_add_skeleton(mia_mdl, jpos_mia)
+
+    # Stamp a distinctive custom authored IBM on Hips (joint 0) to prove MIA extraction preserves IBMs
+    mia_mdl.skins[0].inverse_bind[0 * 16 + 12] = Float32(-0.1234)
+    mia_mdl.skins[0].inverse_bind[0 * 16 + 13] = Float32(-0.9876)
+    mia_mdl.skins[0].inverse_bind[0 * 16 + 14] = Float32(-0.4321)
+
+    # Also attach a 3-bone Reeb tail branch to Hips (node 1) in a second skin to verify hybrid MIA + Reeb IK preservation
+    var base_t = len(mia_mdl.nodes)
+    var t0 = NativeNode(); t0.name = "reeb_branch_tail_0"; t0.translation = Vec3(0.0, 0.0, -0.15); t0.base_translation = t0.translation
+    var t1 = NativeNode(); t1.name = "reeb_branch_tail_1"; t1.translation = Vec3(0.0, 0.02, -0.28); t1.base_translation = t1.translation
+    var t2 = NativeNode(); t2.name = "reeb_branch_tail_2"; t2.translation = Vec3(0.0, 0.02, -0.28); t2.base_translation = t2.translation
+    mia_mdl.nodes.append(t0^)
+    mia_mdl.nodes.append(t1^)
+    mia_mdl.nodes.append(t2^)
+    mia_mdl.nodes[1].children.append(base_t)       # parent under mixamorig:Hips (node 1)
+    mia_mdl.nodes[base_t].children.append(base_t + 1)
+    mia_mdl.nodes[base_t + 1].children.append(base_t + 2)
+    var sk_tail = NativeSkin()
+    sk_tail.name = "mia_reeb_tail"
+    sk_tail.joints = [1, base_t, base_t + 1, base_t + 2]
+    for k in range(4):
+        var ib = Mat4()
+        ib.values[14] = Float32(0.15 * Float32(k + 1))
+        for c in range(16):
+            sk_tail.inverse_bind.append(ib.values[c])
+    mia_mdl.skins.append(sk_tail^)
+
+    var mia_bones = List[RigBoneSegment]()
+    var mia_rig = FrigRigDef()
+    var mia_rp = RigPipeResult()
+    assert_true(extract_rig_pipe_from_native_model(mia_mdl, "mia", mia_bones, mia_rig, mia_rp))
+    assert_equal(len(mia_rig.joints), MIA_JOINTS + 3, "#052: MIA + Reeb tail must merge to 55 unique joints")
+    assert_true(
+        abs(mia_rig.joints[0].inverse_bind.values[12] - Float32(-0.1234)) < Float32(1.0e-4)
+        and abs(mia_rig.joints[0].inverse_bind.values[13] - Float32(-0.9876)) < Float32(1.0e-4),
+        "#052: deduplicated MIA extraction must preserve authored inverse_bind matrices",
+    )
+    var has_reeb_tail_ik = False
+    var has_hum_leg_ik = False
+    for ci in range(len(mia_rig.ik_chains)):
+        ref ch = mia_rig.ik_chains[ci]
+        if ch.name == "reeb_branch_tail_0_ik" and ch.role == FRIG_IK_ROLE_TAIL:
+            has_reeb_tail_ik = True
+        if ch.role == FRIG_IK_ROLE_LEG:
+            has_hum_leg_ik = True
+    assert_true(has_reeb_tail_ik, "#052: MIA extraction must preserve Reeb-graph IK chains")
+    assert_true(has_hum_leg_ik, "#052: MIA extraction must also emit humanoid leg IK chains")
+
+
 def main() raises:
-    print("=== Flint v5 v14-D + v15-D + v16-D + v17-D + v18-D + v19-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D..v20-D Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -3739,4 +4353,7 @@ def main() raises:
     test_v19d_live_chain_ik_v4_codec_asymmetric_hinge_and_scratch()
     test_v19d_multichannel_post_ik_correctives()
     test_v19d_kimodo_zero_alloc_scratch_and_lru_cache()
-    print("[PASS] test_flint_v5_character_anim (all 20 v14-D..v19-D suites verified)")
+    test_v20d_multi_primitive_extra_morph_nodes_and_v3_codec()
+    test_v20d_flrig_hjnt_hinge_persistence_and_planar_fabrik()
+    test_v20d_multi_skin_joint_remapping_and_mia_preservation()
+    print("[PASS] test_flint_v5_character_anim (all 23 v14-D..v20-D suites verified)")

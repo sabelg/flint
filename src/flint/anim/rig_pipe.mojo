@@ -66,7 +66,7 @@ from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin, 
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
 from flint.core.transform import Mat4
-from flint.ml.make_it_animatable import MakeItAnimatable, mia_parents, rig_native_model
+from flint.ml.make_it_animatable import MakeItAnimatable, rig_native_model
 from flint.ml.unirig import UrGenConfig, UrSkeleton
 from flint.ml.unirig_rig import UniRig, rig_native_model as unirig_rig_native_model, top_influences
 from flint.ml.unirig_skin import voxel_skin
@@ -434,11 +434,94 @@ def _compute_mesh_cor(mesh: NativeMesh) -> List[Float32]:
     return compute_cor(mesh.positions, mesh.indices, mesh.joints, mesh.weights)
 
 
+struct _UnifiedSkinMap(Copyable, Movable):
+    """Canonical unified joint table merged across ALL `NativeModel.skins[0..N-1]`,
+    preserving per-joint inverse-bind matrices and per-skin local->unified remap tables."""
+    var unified_joints: List[Int]
+    var unified_ibms: List[Mat4]
+    var unified_has_ibm: List[Bool]
+    var skin_joint_remap: List[List[Int]]
+    var primary_name: String
+
+    def __init__(out self):
+        self.unified_joints = List[Int]()
+        self.unified_ibms = List[Mat4]()
+        self.unified_has_ibm = List[Bool]()
+        self.skin_joint_remap = List[List[Int]]()
+        self.primary_name = String()
+
+
+def _build_unified_skin(mdl: NativeModel) -> _UnifiedSkinMap:
+    """Merges unique skeleton nodes across all `mdl.skins[0..N-1]` into a single canonical
+    joint list, mapping each skin's local joint indices into `[0 .. len(unified_joints) - 1]`
+    and preserving each joint's authored finite `inverse_bind` matrix."""
+    var out = _UnifiedSkinMap()
+    var n_skins = len(mdl.skins)
+    if n_skins == 0:
+        return out^
+    var n_nodes = len(mdl.nodes)
+    var node_to_unified = List[Int](length=n_nodes, fill=-1)
+    for si in range(n_skins):
+        ref sk = mdl.skins[si]
+        if out.primary_name.byte_length() == 0 and sk.name.byte_length() > 0:
+            out.primary_name = sk.name
+        var nj_s = len(sk.joints)
+        var remap = List[Int](capacity=nj_s)
+        var has_ib_buf = len(sk.inverse_bind) >= nj_s * 16
+        for lj in range(nj_s):
+            var nid = sk.joints[lj]
+            var uj = -1
+            if nid >= 0 and nid < n_nodes:
+                uj = node_to_unified[nid]
+            else:
+                for k in range(len(out.unified_joints)):
+                    if out.unified_joints[k] == nid:
+                        uj = k
+                        break
+            if uj < 0:
+                uj = len(out.unified_joints)
+                out.unified_joints.append(nid)
+                out.unified_ibms.append(Mat4())
+                out.unified_has_ibm.append(False)
+                if nid >= 0 and nid < n_nodes:
+                    node_to_unified[nid] = uj
+            remap.append(uj)
+            if has_ib_buf and not out.unified_has_ibm[uj]:
+                var ok_ib = True
+                var norm_sq = Float32(0.0)
+                for c in range(16):
+                    var v = sk.inverse_bind[lj * 16 + c]
+                    if not isfinite(v):
+                        ok_ib = False
+                        break
+                    norm_sq += v * v
+                if ok_ib and norm_sq > Float32(1.0e-6):
+                    for c in range(16):
+                        out.unified_ibms[uj].values[c] = sk.inverse_bind[lj * 16 + c]
+                    out.unified_has_ibm[uj] = True
+        out.skin_joint_remap.append(remap^)
+    return out^
+
+
+@always_inline
+def _remap_skin_joint(skin_map: _UnifiedSkinMap, skin_idx: Int, local_j: UInt16, weight: Float32) -> UInt16:
+    if skin_idx >= 0 and skin_idx < len(skin_map.skin_joint_remap):
+        ref remap = skin_map.skin_joint_remap[skin_idx]
+        var li = Int(local_j)
+        if li >= 0 and li < len(remap):
+            return UInt16(remap[li])
+    if weight == Float32(0.0) and len(skin_map.unified_joints) > 0:
+        return UInt16(0)
+    return local_j
+
+
 def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
     """Bakes and merges ALL mesh instances of `mdl` into world space, preserving normals, UVs,
-    8-influence skinning (`joints`/`weights` + `joints_extra`/`weights_extra`), and CoR pivots."""
+    8-influence skinning (`joints`/`weights` + `joints_extra`/`weights_extra`) with unified
+    multi-skin joint remapping across `mdl.skins[0..N-1]`, and CoR pivots."""
     var inst_mesh = List[Int]()
     var inst_xf = List[Mat4]()
+    var inst_skin = List[Int]()
     if len(mdl.nodes) > 0:
         var wxf = mdl.global_transforms()
         for n in range(len(mdl.nodes)):
@@ -449,13 +532,19 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
                 if mi >= 0 and mi < len(mdl.meshes):
                     inst_mesh.append(mi)
                     inst_xf.append(wxf[n].copy())
+                    var eff_s = mdl.nodes[n].skin if mdl.nodes[n].skin >= 0 else mdl.meshes[mi].skin
+                    inst_skin.append(eff_s)
     if len(inst_mesh) == 0:
         for mi in range(len(mdl.meshes)):
             inst_mesh.append(mi)
             inst_xf.append(Mat4())
+            inst_skin.append(mdl.meshes[mi].skin)
     var k_count = len(inst_mesh)
     if k_count == 0:
         return NativeMesh()
+
+    var skin_map = _build_unified_skin(mdl)
+    var has_unified_skin = len(skin_map.unified_joints) > 0
 
     var baked = List[NativeMesh](capacity=k_count)
     var any_normals = False
@@ -487,6 +576,18 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
 
     if k_count == 1:
         var single = baked[0].copy()
+        var s0 = inst_skin[0]
+        if has_unified_skin and s0 >= 0:
+            var nv0 = single.vertex_count()
+            if len(single.joints) >= nv0 * 4 and len(single.weights) >= nv0 * 4:
+                for i in range(nv0 * 4):
+                    single.joints[i] = _remap_skin_joint(skin_map, s0, single.joints[i], single.weights[i])
+            if single.has_extra_influences():
+                for i in range(nv0 * 4):
+                    single.joints_extra[i] = _remap_skin_joint(
+                        skin_map, s0, single.joints_extra[i], single.weights_extra[i]
+                    )
+            single.skin = 0
         if all_centers and len(single.centers) == single.vertex_count() * 3:
             ref xf0 = inst_xf[0]
             for vi in range(single.vertex_count()):
@@ -499,7 +600,7 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
         return single^
 
     var out = NativeMesh()
-    out.skin = baked[0].skin
+    out.skin = 0 if (any_skin and has_unified_skin) else baked[0].skin
     out.positions = List[Float32](capacity=total_v * 3)
     out.indices = List[Int](capacity=total_idx)
     if any_normals:
@@ -520,10 +621,11 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
     for k in range(k_count):
         ref bm = baked[k]
         ref xfk = inst_xf[k]
+        var eff_s = inst_skin[k]
         var vbase = len(out.positions) // 3
         var nv = bm.vertex_count()
         if out.skin < 0 and bm.skin >= 0:
-            out.skin = bm.skin
+            out.skin = 0 if has_unified_skin else bm.skin
         for i in range(nv * 3):
             out.positions.append(bm.positions[i])
         for idx in bm.indices:
@@ -554,8 +656,10 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
         if any_skin:
             if len(bm.joints) >= nv * 4 and len(bm.weights) >= nv * 4:
                 for i in range(nv * 4):
-                    out.joints.append(bm.joints[i])
-                    out.weights.append(bm.weights[i])
+                    var w = bm.weights[i]
+                    var mj = _remap_skin_joint(skin_map, eff_s, bm.joints[i], w) if has_unified_skin else bm.joints[i]
+                    out.joints.append(mj)
+                    out.weights.append(w)
             else:
                 for _ in range(nv):
                     out.joints.append(UInt16(0))
@@ -569,8 +673,14 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
         if any_extra:
             if bm.has_extra_influences():
                 for i in range(nv * 4):
-                    out.joints_extra.append(bm.joints_extra[i])
-                    out.weights_extra.append(bm.weights_extra[i])
+                    var w = bm.weights_extra[i]
+                    var mj = (
+                        _remap_skin_joint(skin_map, eff_s, bm.joints_extra[i], w)
+                        if has_unified_skin
+                        else bm.joints_extra[i]
+                    )
+                    out.joints_extra.append(mj)
+                    out.weights_extra.append(w)
             else:
                 for _ in range(nv * 4):
                     out.joints_extra.append(UInt16(0))
@@ -1009,6 +1119,14 @@ def ur_skeleton_to_flrig(
     return rig^
 
 
+def _non_reeb_joint_count(rig: FrigRigDef) -> Int:
+    var cnt = 0
+    for i in range(len(rig.joints)):
+        if not (_is_reeb_limb_name(rig.joints[i].name) or _starts_with(rig.joints[i].name, "reeb_")):
+            cnt += 1
+    return cnt
+
+
 def extract_rig_pipe_from_native_model(
     mut mdl: NativeModel,
     name: String,
@@ -1016,11 +1134,14 @@ def extract_rig_pipe_from_native_model(
     mut rig: FrigRigDef,
     mut res: RigPipeResult,
 ) -> Bool:
-    """Extracts Y-up skeleton bones, `.flrig` v2 `FrigRigDef`, and bound mesh with CoR pivots
-    from a skinned `NativeModel` (e.g. produced by `unirig_rig.rig_native_model`)."""
+    """Extracts unified Y-up skeleton bones across ALL `mdl.skins[0..N-1]`, `.flrig` v2
+    `FrigRigDef` (preserving per-joint authored `inverse_bind` matrices & emitting Reeb/humanoid
+    IK chains), and remapped bound mesh with CoR pivots from any skinned `NativeModel`
+    (glTF, UniRig, or Make-It-Animatable)."""
     if len(mdl.meshes) == 0 or len(mdl.skins) == 0:
         return False
-    var nj = len(mdl.skins[0].joints)
+    var skin_map = _build_unified_skin(mdl)
+    var nj = len(skin_map.unified_joints)
     if nj == 0:
         return False
 
@@ -1033,7 +1154,7 @@ def extract_rig_pipe_from_native_model(
     res.has_bound_mesh = True
 
     var wxf = mdl.global_transforms()
-    ref sk_joints = mdl.skins[0].joints
+    ref sk_joints = skin_map.unified_joints
 
     var n_nodes = len(mdl.nodes)
     var node_parent = List[Int](length=n_nodes, fill=-1)
@@ -1050,6 +1171,7 @@ def extract_rig_pipe_from_native_model(
 
     var j_world = List[Vec3](capacity=nj)
     var j_par = List[Int](capacity=nj)
+    var j_direct_par = List[Bool](capacity=nj)
     for ji in range(nj):
         var nid = sk_joints[ji]
         var wp = (
@@ -1058,11 +1180,23 @@ def extract_rig_pipe_from_native_model(
             else Vec3()
         )
         j_world.append(wp)
-        var pn = node_parent[nid] if (nid >= 0 and nid < n_nodes) else -1
-        j_par.append(node_to_joint[pn] if (pn >= 0 and pn < n_nodes) else -1)
+        var imm_p = node_parent[nid] if (nid >= 0 and nid < n_nodes) else -1
+        var pn = imm_p
+        var guard = 0
+        while pn >= 0 and pn < n_nodes and node_to_joint[pn] < 0 and guard < n_nodes:
+            pn = node_parent[pn]
+            guard += 1
+        var pj = node_to_joint[pn] if (pn >= 0 and pn < n_nodes) else -1
+        j_par.append(pj)
+        j_direct_par.append(pj >= 0 and pn == imm_p)
 
     bones.clear()
-    rig = FrigRigDef(name if name.byte_length() > 0 else "unirig")
+    var rig_name = (
+        name
+        if name.byte_length() > 0
+        else (skin_map.primary_name if skin_map.primary_name.byte_length() > 0 else String("unirig"))
+    )
+    rig = FrigRigDef(rig_name)
     res.joints.clear()
     res.edges_a.clear()
     res.edges_b.clear()
@@ -1077,6 +1211,8 @@ def extract_rig_pipe_from_native_model(
         var lt = mdl.nodes[nid].translation if (nid >= 0 and nid < n_nodes) else Vec3()
         var lr = mdl.nodes[nid].rotation if (nid >= 0 and nid < n_nodes) else Quat.identity()
         var ls = mdl.nodes[nid].scale if (nid >= 0 and nid < n_nodes) else Vec3(1.0, 1.0, 1.0)
+        if par >= 0 and not j_direct_par[ji]:
+            lt = j_world[ji] - j_world[par]
         var tail_p = j_world[ji] + Vec3(0.0, 0.05, 0.0)
         for cj in range(nj):
             if j_par[cj] == ji:
@@ -1096,25 +1232,14 @@ def extract_rig_pipe_from_native_model(
             res.edges_a.append(par)
             res.edges_b.append(ji)
     _auto_generate_reeb_ik_chains(rig)
-    if not _has_reeb_joints(rig):
+    if (not _has_reeb_joints(rig)) or _non_reeb_joint_count(rig) >= 5:
         _ = auto_generate_humanoid_ik_chains(rig)
     rig.compute_inverse_bind_matrices()
-    # Preserve authored GLB inverse-bind matrices when present & finite on `mdl.skins[0]`
-    if len(mdl.skins[0].inverse_bind) >= nj * 16:
-        ref sk_ib = mdl.skins[0].inverse_bind
-        for ji in range(nj):
-            var ok_ib = True
-            var norm_sq = Float32(0.0)
-            for c in range(16):
-                var v = sk_ib[ji * 16 + c]
-                if not isfinite(v):
-                    ok_ib = False
-                    break
-                norm_sq += v * v
-            if ok_ib and norm_sq > Float32(1.0e-6):
-                for c in range(16):
-                    rig.joints[ji].inverse_bind.values[c] = sk_ib[ji * 16 + c]
-                rig.joints[ji].has_inverse_bind = True
+    # Preserve authored GLB/MIA/UniRig inverse-bind matrices across ALL skins `0..N-1`
+    for ji in range(nj):
+        if skin_map.unified_has_ibm[ji]:
+            rig.joints[ji].inverse_bind = skin_map.unified_ibms[ji].copy()
+            rig.joints[ji].has_inverse_bind = True
     return True
 
 
@@ -1200,12 +1325,14 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     res.errors.append("load_glb_no_meshes:" + glb_path)
                 else:
                     var preserved_skin = False
-                    if len(mdl.skins) > 0 and len(mdl.skins[0].joints) > 0:
-                        var sk_name = (
-                            mdl.skins[0].name
-                            if mdl.skins[0].name.byte_length() > 0
-                            else String("glb_skin")
-                        )
+                    var has_any_skin = False
+                    var sk_name = String("glb_skin")
+                    for sk_i in range(len(mdl.skins)):
+                        if len(mdl.skins[sk_i].joints) > 0:
+                            has_any_skin = True
+                            if sk_name == "glb_skin" and mdl.skins[sk_i].name.byte_length() > 0:
+                                sk_name = mdl.skins[sk_i].name
+                    if has_any_skin:
                         if extract_rig_pipe_from_native_model(mdl, sk_name, bones, rig, res):
                             active_mesh = res.bound_mesh.copy()
                             res.rig = rig.copy()
@@ -1275,59 +1402,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     var mia_mdl = rig_native_model(
                         mia, src_mdl, rest=True, seed=0, centers=True, cleanup=True
                     )
-                    if len(mia_mdl.meshes) > 0 and len(mia_mdl.skins) > 0:
-                        var bound_m = _merge_world_baked_meshes(mia_mdl)
-                        if len(bound_m.centers) != bound_m.vertex_count() * 3 and bound_m.vertex_count() > 0:
-                            bound_m.centers = _compute_mesh_cor(bound_m)
-                        res.bound_vertices = bound_m.vertex_count()
-                        res.cor_computed = len(bound_m.centers) == res.bound_vertices * 3
-                        res.bound_mesh = bound_m^
-                        res.has_bound_mesh = True
-
-                        var wxf = mia_mdl.global_transforms()
-                        var mpars = mia_parents()
-                        ref sk_joints = mia_mdl.skins[0].joints
-                        var nj_mia = len(sk_joints)
-                        bones.clear()
-                        rig = FrigRigDef("mia")
-                        res.joints.clear()
-                        res.edges_a.clear()
-                        res.edges_b.clear()
-                        var j_world = List[Vec3](capacity=nj_mia)
-                        for ji in range(nj_mia):
-                            var nid = sk_joints[ji]
-                            var wp = (
-                                Vec3(wxf[nid].values[12], wxf[nid].values[13], wxf[nid].values[14])
-                                if (nid >= 0 and nid < len(wxf))
-                                else Vec3()
-                            )
-                            j_world.append(wp)
-                        for ji in range(nj_mia):
-                            var nid = sk_joints[ji]
-                            var par = mpars[ji] if ji < len(mpars) else -1
-                            var jname = mia_mdl.nodes[nid].name if (nid >= 0 and nid < len(mia_mdl.nodes)) else ("mia_" + String(ji))
-                            var lt = mia_mdl.nodes[nid].translation if (nid >= 0 and nid < len(mia_mdl.nodes)) else Vec3()
-                            var lr = mia_mdl.nodes[nid].rotation if (nid >= 0 and nid < len(mia_mdl.nodes)) else Quat.identity()
-                            var ls = mia_mdl.nodes[nid].scale if (nid >= 0 and nid < len(mia_mdl.nodes)) else Vec3(1.0, 1.0, 1.0)
-                            var tail_p = j_world[ji] + Vec3(0.0, 0.05, 0.0)
-                            for cj in range(nj_mia):
-                                if cj < len(mpars) and mpars[cj] == ji:
-                                    tail_p = j_world[cj]
-                                    break
-                            bones.append(RigBoneSegment(jname, par, j_world[ji], tail_p, Float32(0.04)))
-                            var axis_local = (tail_p - j_world[ji]).normalized()
-                            if axis_local.length_squared() < Float32(1.0e-6):
-                                axis_local = Vec3(0.0, 1.0, 0.0)
-                            var jd = FrigJointDef(jname, par, lt, lr, ls)
-                            if par >= 0:
-                                jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
-                            rig.joints.append(jd^)
-                            res.joints.append(j_world[ji])
-                            if par >= 0 and par < nj_mia:
-                                res.edges_a.append(par)
-                                res.edges_b.append(ji)
-                        _ = auto_generate_humanoid_ik_chains(rig)
-                        rig.compute_inverse_bind_matrices()
+                    if extract_rig_pipe_from_native_model(mia_mdl, "mia", bones, rig, res):
                         res.autorig_mode = "mia_onnx"
                         used_mia_ml = True
                 except:

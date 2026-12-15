@@ -1340,12 +1340,13 @@ struct SecondaryMotionComponent(SerializableComponent):
 
 struct PostIkDeformationComponent(SerializableComponent):
     """Per-entity multi-channel post-IK deformation stage (`HelperJoints -> RbfPoseDriver -> Correctives`)
-    evaluated automatically in `STAGE_UPDATE` after foot-planting and synced to `SkeletonInstance`."""
+    evaluated automatically in `STAGE_UPDATE` after foot-planting and synced to `SkeletonInstance`
+    across `morph_node` and all multi-primitive `extra_morph_nodes` (v3 binary/JSON codec with v1/v2 compat)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.PostIkDeformationComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "PostIkDeformationComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("APIK")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var stack: PostIkDeformationStack
     var enabled: Bool
@@ -1415,6 +1416,10 @@ struct PostIkDeformationComponent(SerializableComponent):
             out.f32(c.x)
             out.f32(c.z)
             out.f32(c.twist)
+        # v3 payload: multi-primitive extra_morph_nodes
+        out.u32(UInt32(len(self.stack.extra_morph_nodes)))
+        for i in range(len(self.stack.extra_morph_nodes)):
+            out.integer(self.stack.extra_morph_nodes[i])
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -1447,6 +1452,12 @@ struct PostIkDeformationComponent(SerializableComponent):
             var cz = reader.f32()
             var ctw = reader.f32() if version >= 2 else Float32(0.0)
             st.correctives.add_row(cn, cm, cx, cz, ctw)
+        if version >= 3:
+            var nex = Int(reader.u32())
+            if reader.failed or nex < 0 or nex > 4096:
+                raise Error("PostIkDeformationComponent: invalid extra_morph_nodes count")
+            for _ in range(nex):
+                st.add_extra_morph_node(reader.integer())
         if reader.failed:
             raise Error("PostIkDeformationComponent: truncated blob")
         return Self(st^, en)
@@ -1533,9 +1544,16 @@ struct PostIkDeformationComponent(SerializableComponent):
                 + "}"
             )
         rs += "]"
+        var exs = String("[")
+        for i in range(len(self.stack.extra_morph_nodes)):
+            if i > 0:
+                exs += ", "
+            exs += String(self.stack.extra_morph_nodes[i])
+        exs += "]"
         return (
             "{\"enabled\": " + ("true" if self.enabled else "false")
             + ", \"morph_node\": " + String(self.stack.morph_node)
+            + ", \"extra_morph_nodes\": " + exs
             + ", \"helpers\": " + hs
             + ", \"correctives\": " + cs
             + ", \"rbf_drivers\": " + rs
@@ -1548,6 +1566,10 @@ struct PostIkDeformationComponent(SerializableComponent):
         var en = doc.boolean(doc.object_get(node, "enabled"), True)
         var mnode = doc.integer(doc.object_get(node, "morph_node"), 0)
         var st = PostIkDeformationStack(mnode)
+        var ex_node = doc.object_get(node, "extra_morph_nodes")
+        if ex_node >= 0:
+            for i in range(min(4096, doc.array_size(ex_node))):
+                st.add_extra_morph_node(doc.integer(doc.at(ex_node, i), -1))
         var hnode = doc.object_get(node, "helpers")
         if hnode >= 0:
             for i in range(min(4096, doc.array_size(hnode))):
@@ -1608,7 +1630,7 @@ struct PostIkDeformationComponent(SerializableComponent):
                         c.channels = chs^
                         drv.centers.append(c^)
                 if len(drv.centers) > 0:
-                    drv.finalize()
+                    drv.finalize(drv.sigma)
                 st.rbf_drivers.append(drv^)
         return Self(st^, en)
 

@@ -650,12 +650,62 @@ def bind_manifest_rbf_drivers(model: NativeModel, specs: List[ManifestRbfDriver]
     return out^
 
 
+def _node_morph_count(model: NativeModel, node_idx: Int) -> Int:
+    """Returns the maximum morph target count across a node's `base_morph_weights`,
+    primary `mesh`, and all multi-primitive `mesh_indices`."""
+    if node_idx < 0 or node_idx >= len(model.nodes):
+        return 0
+    ref nd = model.nodes[node_idx]
+    var mc = len(nd.base_morph_weights)
+    if nd.mesh >= 0 and nd.mesh < len(model.meshes):
+        mc = max(mc, model.meshes[nd.mesh].morph_count)
+    for k in range(len(nd.mesh_indices)):
+        var mi = nd.mesh_indices[k]
+        if mi >= 0 and mi < len(model.meshes):
+            mc = max(mc, model.meshes[mi].morph_count)
+    return mc
+
+
+def _node_matches_driven_morphs(
+    model: NativeModel, node_idx: Int, driven_names: List[String]
+) -> Bool:
+    """Returns True when `node_idx` carries morph targets sharing any driven channel name
+    (or when mesh-level `morph_names` are unset and the node carries morph targets)."""
+    if _node_morph_count(model, node_idx) <= 0:
+        return False
+    if len(driven_names) == 0:
+        return True
+    ref nd = model.nodes[node_idx]
+    var any_mesh_named = False
+    if nd.mesh >= 0 and nd.mesh < len(model.meshes):
+        ref m = model.meshes[nd.mesh]
+        if len(m.morph_names) > 0:
+            any_mesh_named = True
+            for mn in m.morph_names:
+                for dn in driven_names:
+                    if mn == dn:
+                        return True
+    for k in range(len(nd.mesh_indices)):
+        var mi = nd.mesh_indices[k]
+        if mi >= 0 and mi < len(model.meshes):
+            ref m = model.meshes[mi]
+            if len(m.morph_names) > 0:
+                any_mesh_named = True
+                for mn in m.morph_names:
+                    for dn in driven_names:
+                        if mn == dn:
+                            return True
+    # Procedural/shared-channel models often populate `model.morph_names` with empty per-mesh `morph_names`
+    return not any_mesh_named
+
+
 struct PostIkDeformationStack(Copyable, Movable):
     """Unified multi-channel post-IK deformation stage executing:
     `HelperJoints.apply_to_pose` -> multi-bone zero-alloc `RbfPoseDriver`s -> swing/twist `Correctives`,
     emitting per-channel corrective arrays (`morph_channel_indices`, `morph_channel_weights`,
     `morph_weight_by_channel`) plus backwards-compatible scalar `morph_weight`, and writing ALL
-    active corrective morph channels into `skel.pose.morphs[morph_node]`."""
+    active corrective morph channels into `skel.pose.morphs[morph_node]` and every node in
+    `extra_morph_nodes`."""
     var helpers: HelperJoints
     var rbf_drivers: List[RbfPoseDriver]
     var correctives: Correctives
@@ -682,6 +732,15 @@ struct PostIkDeformationStack(Copyable, Movable):
         self._driver_buffer = List[Float32]()
         self._driven_mask = List[Bool]()
         self.evaluations = 0
+
+    def add_extra_morph_node(mut self, node_idx: Int):
+        """Registers an additional morph-bearing primitive node (deduplicated against `morph_node`)."""
+        if node_idx < 0 or node_idx == self.morph_node:
+            return
+        for i in range(len(self.extra_morph_nodes)):
+            if self.extra_morph_nodes[i] == node_idx:
+                return
+        self.extra_morph_nodes.append(node_idx)
 
     def add_rbf_driver(mut self, var driver: RbfPoseDriver):
         """Registers a finalized (or auto-finalized) Gaussian RBF corrective driver."""
@@ -712,11 +771,9 @@ struct PostIkDeformationStack(Copyable, Movable):
 
     def _required_morph_count(self, model: NativeModel) -> Int:
         var n_morphs = len(model.morph_names)
-        if self.morph_node >= 0 and self.morph_node < len(model.nodes):
-            n_morphs = max(n_morphs, len(model.nodes[self.morph_node].base_morph_weights))
-            var mi = model.nodes[self.morph_node].mesh
-            if mi >= 0 and mi < len(model.meshes):
-                n_morphs = max(n_morphs, model.meshes[mi].morph_count)
+        n_morphs = max(n_morphs, _node_morph_count(model, self.morph_node))
+        for ei in range(len(self.extra_morph_nodes)):
+            n_morphs = max(n_morphs, _node_morph_count(model, self.extra_morph_nodes[ei]))
         for di in range(len(self.rbf_drivers)):
             ref drv = self.rbf_drivers[di]
             for m in range(len(drv.morph_targets)):
@@ -768,26 +825,82 @@ struct PostIkDeformationStack(Copyable, Movable):
 
     def bind_manifest(mut self, model: NativeModel, handle: Int, manifest: AssetManifest) -> Int:
         """Auto-binds `manifest.skeleton` helper joints, `manifest.rbf_drivers`, and
-        `manifest.correctives` onto `model`. Returns total bound deformation items."""
+        `manifest.correctives` onto `model`, resolving `morph_node` and populating
+        `extra_morph_nodes` for every additional mesh primitive node sharing morph target
+        channels. Returns total bound deformation items."""
         if len(manifest.skeleton) > 0:
             self.helpers.bind(model, handle, manifest.skeleton)
         if len(manifest.rbf_drivers) > 0:
             self.rbf_drivers = bind_manifest_rbf_drivers(model, manifest.rbf_drivers)
         if len(manifest.correctives) > 0:
             self.correctives.bind(model, handle, manifest.correctives)
-        # Auto-resolve morph_node to the first mesh node carrying morph targets when unset/default
-        if self.morph_node <= 0 and len(model.nodes) > 0:
-            for ni in range(len(model.nodes)):
-                var mi = model.nodes[ni].mesh
-                if mi >= 0 and mi < len(model.meshes) and model.meshes[mi].morph_count > 0:
-                    self.morph_node = ni
-                    break
+
+        # Collect driven morph target names to match all primitive nodes sharing corrective channels
+        var driven_names = List[String]()
+        for di in range(len(self.rbf_drivers)):
+            ref drv = self.rbf_drivers[di]
+            for mi in range(len(drv.morph_targets)):
+                var ch = drv.morph_targets[mi]
+                if ch >= 0 and ch < len(model.morph_names):
+                    driven_names.append(model.morph_names[ch])
+        for ri in range(len(self.correctives.rows)):
+            var ch = self.correctives.rows[ri].morph
+            if ch >= 0 and ch < len(model.morph_names):
+                driven_names.append(model.morph_names[ch])
+
+        var morph_candidates = List[Int]()
+        for ni in range(len(model.nodes)):
+            if _node_matches_driven_morphs(model, ni, driven_names):
+                morph_candidates.append(ni)
+
+        # Auto-resolve primary morph_node when unset/default or when current morph_node has no morphs
+        if len(morph_candidates) > 0:
+            if self.morph_node <= 0 or _node_morph_count(model, self.morph_node) == 0:
+                self.morph_node = morph_candidates[0]
+            self.extra_morph_nodes.clear()
+            for ci in range(len(morph_candidates)):
+                var cand = morph_candidates[ci]
+                if cand != self.morph_node:
+                    self.add_extra_morph_node(cand)
+        else:
+            self.extra_morph_nodes.clear()
         return self.helpers.count() + len(self.rbf_drivers) + self.correctives.count()
+
+    def _write_node_morphs_preserving_undriven(
+        self, mut skel: SkeletonInstance, model: NativeModel, node_idx: Int, n_morphs: Int
+    ):
+        if node_idx < 0 or node_idx >= skel.node_count:
+            return
+        var out_w = List[Float32](length=n_morphs, fill=Float32(0.0))
+        if node_idx in skel.pose.morphs:
+            try:
+                ref cur = skel.pose.morphs[node_idx]
+                var total_len = max(n_morphs, len(cur))
+                if total_len > n_morphs:
+                    out_w.resize(total_len, Float32(0.0))
+                for i in range(len(cur)):
+                    out_w[i] = cur[i]
+            except:
+                pass
+        elif node_idx < len(model.nodes) and len(model.nodes[node_idx].base_morph_weights) > 0:
+            ref bm = model.nodes[node_idx].base_morph_weights
+            var total_len = max(n_morphs, len(bm))
+            if total_len > n_morphs:
+                out_w.resize(total_len, Float32(0.0))
+            for i in range(len(bm)):
+                out_w[i] = bm[i]
+        for ch in range(n_morphs):
+            var w = self._driver_buffer[ch]
+            if self._driven_mask[ch]:
+                out_w[ch] = w
+            elif w > out_w[ch]:
+                out_w[ch] = w
+        skel.pose.morphs[node_idx] = out_w^
 
     def apply_to_skeleton(mut self, mut skel: SkeletonInstance, model: NativeModel):
         """Runs HelperJoints -> multi-driver RbfPoseDrivers -> swing/twist Correctives into `skel`,
         emitting per-channel `morph_channel_indices`/`morph_channel_weights` and writing ALL active
-        morph channels into `skel.pose.morphs[morph_node]`."""
+        morph channels into `skel.pose.morphs[morph_node]` and every node in `extra_morph_nodes`."""
         skel.ensure_topology(model)
         if self.helpers.count() > 0:
             self.helpers.apply_to_pose(skel.pose, model)
@@ -823,12 +936,23 @@ struct PostIkDeformationStack(Copyable, Movable):
             for ei in range(len(self.extra_morph_nodes)):
                 var en = self.extra_morph_nodes[ei]
                 if en >= 0 and en < skel.node_count and en != self.morph_node:
-                    skel.pose.morphs[en] = self.morph_buffer.copy()
+                    self._write_node_morphs_preserving_undriven(skel, model, en, n_morphs)
         self.evaluations += 1
+
+    def _sync_model_node_morphs(self, mut model: NativeModel, node_idx: Int, n_morphs: Int):
+        if node_idx < 0 or node_idx >= len(model.nodes):
+            return
+        ref nd = model.nodes[node_idx]
+        if len(nd.morph_weights) < n_morphs:
+            nd.morph_weights.resize(n_morphs, Float32(0.0))
+        for ch in range(n_morphs):
+            if self._driven_mask[ch]:
+                nd.morph_weights[ch] = self._driver_buffer[ch]
 
     def apply_to_model(mut self, mut model: NativeModel):
         """Evaluates all helper joints, RBF drivers, and swing/twist correctives directly onto
-        `model`, writing every driven morph channel via `model.set_morph_weight`."""
+        `model`, writing every driven morph channel via `model.set_morph_weight` and syncing
+        `morph_node` plus all `extra_morph_nodes`."""
         if self.helpers.count() > 0:
             self.helpers.apply(model)
         var n_morphs = self._required_morph_count(model)
@@ -852,4 +976,9 @@ struct PostIkDeformationStack(Copyable, Movable):
             for ch in range(n_morphs):
                 if self._driven_mask[ch]:
                     model.set_morph_weight(ch, self.morph_buffer[ch])
+            self._sync_model_node_morphs(model, self.morph_node, n_morphs)
+            for ei in range(len(self.extra_morph_nodes)):
+                var en = self.extra_morph_nodes[ei]
+                if en != self.morph_node:
+                    self._sync_model_node_morphs(model, en, n_morphs)
         self.evaluations += 1

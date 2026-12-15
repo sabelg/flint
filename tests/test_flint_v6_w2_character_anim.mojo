@@ -84,7 +84,12 @@ from flint.anim.graph import (
     parse_anim_graph,
 )
 from flint.anim.helper_joints import HELPER_HALF, HelperJoints
-from flint.anim.inertialize import InertializeScalar, halflife_to_bollo_duration, quat_from_scaled_angle_axis
+from flint.anim.inertialize import (
+    InertializeScalar,
+    halflife_to_bollo_duration,
+    quat_from_scaled_angle_axis,
+    quat_to_scaled_angle_axis,
+)
 from flint.anim.sync import ClipEventInfo, ClipInfo
 from flint.anim.jacobian_ik import (
     FullBodyIkChain,
@@ -177,7 +182,7 @@ from flint.scene.sequencer import (
 )
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.anim.pose import Inertializer, Pose, SkeletonInstance
-from flint.anim.rig_pipe import eval_rig_pipe_with_mesh
+from flint.anim.rig_pipe import RigPipeResult, eval_rig_pipe_with_mesh, extract_rig_pipe_from_native_model
 from flint.anim.skinning import (
     SKIN_COR,
     SKIN_LBS,
@@ -190,7 +195,14 @@ from flint.anim.skinning import (
     skin_mesh_with_rbf,
     skin_mesh_with_tangents,
 )
-from flint.assets.manifest import ManifestBone, ManifestRbfCenter, ManifestRbfDriver, ManifestVolume
+from flint.assets.manifest import (
+    AssetManifest,
+    ManifestBone,
+    ManifestCorrective,
+    ManifestRbfCenter,
+    ManifestRbfDriver,
+    ManifestVolume,
+)
 from flint.anim.soma_retarget import retarget_soma_unified
 from flint.assets.model import (
     NativeAnimation,
@@ -2378,6 +2390,150 @@ def test_v19d_cutover_chain_ik_correctives_and_kimodo_lru() raises:
     assert_equal(kw.prompt_cache_size(), 2)
 
 
+def test_v20d_cutover_multiprim_hjnt_planar_fabrik_and_multiskin() raises:
+    print("  [13/13] v20-D Cutover: Multi-Prim Correctives/v3 (#046), .flrig HJNT/Planar FABRIK (#049) & Multi-Skin (#052)...")
+
+    # 1. #046: Live ECS AnimPlugin auto-binding multi-primitive extra_morph_nodes + v3 bin/json codec
+    var mdl_mp = NativeModel()
+    var m_names: List[String] = [String("sh_up"), String("elb_bend"), String("keep_ch")]
+    var mp0 = NativeMesh(); mp0.morph_count = 3; mp0.morph_names = m_names.copy()
+    var mp1 = NativeMesh(); mp1.morph_count = 3; mp1.morph_names = m_names.copy()
+    mdl_mp.meshes.append(mp0^)
+    mdl_mp.meshes.append(mp1^)
+    mdl_mp.morph_names = m_names.copy()
+    mdl_mp.morph_weights = List[Float32](length=3, fill=Float32(0.0))
+
+    var nd0 = NativeNode(); nd0.name = "body_prim"; nd0.mesh = 0; nd0.base_morph_weights = List[Float32](length=3, fill=Float32(0.0))
+    var nd1 = NativeNode(); nd1.name = "shirt_prim"; nd1.mesh = 1; nd1.base_morph_weights = List[Float32](length=3, fill=Float32(0.0))
+    var nd2 = NativeNode(); nd2.name = "l_shoulder"
+    var nd3 = NativeNode(); nd3.name = "l_elbow"
+    nd0.children.append(2); nd2.children.append(3)
+    mdl_mp.nodes.append(nd0^); mdl_mp.nodes.append(nd1^); mdl_mp.nodes.append(nd2^); mdl_mp.nodes.append(nd3^)
+    mdl_mp.roots.append(0); mdl_mp.roots.append(1)
+
+    var mf = AssetManifest()
+    var corr = ManifestCorrective("elb_bend", "l_elbow", Float32(1.0), Float32(0.0))
+    mf.correctives.append(corr^)
+
+    var app = EngineApp(AppConfig(worker_threads=0))
+    AnimPlugin().build(app)
+    var mid = UInt64(20046)
+    app.resources.get_ptr_mut[AnimAssetCache]().value()[].register_model_with_manifest(mid, mdl_mp.copy(), mf.copy())
+    var ent = app.world.spawn()
+    _ = app.world.insert[LocalTransform](ent, LocalTransform(Vec3()))
+    var skc = SkeletonComponent(mid)
+    skc.skeleton.reset_to_rest(mdl_mp)
+    skc.skeleton.pose.r[3] = quat_from_scaled_angle_axis(Vec3(0.85, 0.0, 0.0))
+    _ = app.world.insert[SkeletonComponent](ent, skc^)
+
+    # Frame 1 auto-attaches PostIkDeformationComponent with extra_morph_nodes=[1]; Frame 2 evaluates both primitives
+    app.step_one_frame(Float32(1.0 / 60.0))
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var dc_live = app.world.get_ptr[PostIkDeformationComponent](ent).value()
+    var sk_live = app.world.get_ptr[SkeletonComponent](ent).value()
+    assert_equal(dc_live[].stack.morph_node, 0)
+    assert_equal(len(dc_live[].stack.extra_morph_nodes), 1)
+    assert_equal(dc_live[].stack.extra_morph_nodes[0], 1)
+    assert_true(0 in sk_live[].skeleton.pose.morphs and 1 in sk_live[].skeleton.pose.morphs)
+    assert_true(sk_live[].skeleton.pose.morphs[0][1] > Float32(0.75))
+    assert_true(sk_live[].skeleton.pose.morphs[1][1] > Float32(0.75))
+
+    # v3 bin & JSON roundtrip of auto-bound component
+    assert_equal(PostIkDeformationComponent.SCHEMA_VERSION, 3)
+    var bw_dc = BlobWriter()
+    dc_live[].write_bin(bw_dc)
+    var br_dc = BlobReader(bw_dc.data.copy())
+    var dc_rt = PostIkDeformationComponent.read_bin(br_dc, PostIkDeformationComponent.SCHEMA_VERSION)
+    assert_equal(len(dc_rt.stack.extra_morph_nodes), 1)
+    assert_equal(dc_rt.stack.extra_morph_nodes[0], 1)
+    var j_dc = parse_json(List[UInt8](dc_live[].write_json().as_bytes()))
+    var dc_jrt = PostIkDeformationComponent.read_json(j_dc, j_dc.root)
+    assert_equal(len(dc_jrt.stack.extra_morph_nodes), 1)
+    assert_equal(dc_jrt.stack.extra_morph_nodes[0], 1)
+    app.shutdown()
+
+    # 2. #049: `.flrig` v2 `HJNT` hinge persistence -> `apply_flrig_v2_to_model_and_ik` -> planar FABRIK
+    var hrig = FrigRigDef("v20_hinge_arm")
+    var hj0 = FrigJointDef("sh", -1, Vec3(0.0, 0.0, 0.0))
+    hj0.set_hinge_limits(Vec3(0.0, 0.0, 1.0), Float32(-1.0), Float32(2.0), Float32(0.0), False)
+    var hj1 = FrigJointDef("el", 0, Vec3(0.5, 0.0, 0.0))
+    hj1.set_hinge_limits(Vec3(0.0, 0.0, 1.0), Float32(0.15), Float32(2.3), Float32(0.0), False)
+    var hj2 = FrigJointDef("wr", 1, Vec3(0.5, 0.0, 0.0))
+    hrig.joints.append(hj0^); hrig.joints.append(hj1^); hrig.joints.append(hj2^)
+    hrig.ik_chains.append(FrigIkChainDef("arm", "sh", "el", "wr", Vec3(0.0, 1.0, 0.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_ARM))
+    var hrig_rt = load_flrig_bytes(save_flrig_bytes(hrig))
+    assert_true(hrig_rt.joints[0].is_hinge and hrig_rt.joints[1].is_hinge)
+
+    var hmdl = NativeModel()
+    for ji in range(3):
+        var nd = NativeNode(); nd.name = hrig_rt.joints[ji].name
+        nd.translation = hrig_rt.joints[ji].translation; nd.base_translation = nd.translation
+        hmdl.nodes.append(nd^)
+    hmdl.nodes[0].children.append(1); hmdl.nodes[1].children.append(2); hmdl.roots.append(0)
+
+    var fbik = FullBodyIkSolver(pelvis_node=0)
+    var fp = FootPlantSolver()
+    var app_res = apply_flrig_v2_to_model_and_ik(hrig_rt, hmdl, fbik, fp)
+    assert_equal(app_res[1], 2)
+    assert_true(fbik.joint_limits[0].is_hinge and fbik.joint_limits[1].is_hinge)
+    var sk_h = SkeletonInstance()
+    sk_h.reset_to_rest(hmdl); sk_h.update_matrices(hmdl)
+    var r_pl = fbik.solve_chain(sk_h, hmdl, 0, Vec3(0.5, 0.5, 0.35), max_iters=28, tol=Float32(1.0e-3))
+    assert_true(r_pl.iterations >= 1)
+    assert_true(abs(sk_h.global_position(2).z) < Float32(1.0e-4), "#049: planar FABRIK must stay strictly in Z=0 plane")
+    var end_xy_err = (Vec3(sk_h.global_position(2).x, sk_h.global_position(2).y, Float32(0.0)) - Vec3(0.5, 0.5, 0.0)).length()
+    assert_true(end_xy_err < Float32(0.015))
+    var aa_el = quat_to_scaled_angle_axis(sk_h.pose.r[1])
+    assert_true(abs(aa_el.x) < Float32(1.0e-4) and abs(aa_el.y) < Float32(1.0e-4))
+    assert_true(aa_el.z >= Float32(0.15) - Float32(1.0e-3) and aa_el.z <= Float32(2.3) + Float32(1.0e-3))
+
+    # 3. #052: Multi-skin (`len(skins) == 2`) joint remapping + IBM preservation
+    var ms_mdl = NativeModel()
+    var ms_names: List[String] = ["root", "chest", "wing_0", "wing_1"]
+    var ms_pos: List[Vec3] = [Vec3(0, 0.9, 0), Vec3(0, 0.4, 0), Vec3(0.2, 0.0, -0.1), Vec3(0.4, 0.0, -0.2)]
+    for i in range(4):
+        var nd = NativeNode(); nd.name = ms_names[i]; nd.translation = ms_pos[i]; nd.base_translation = ms_pos[i]
+        ms_mdl.nodes.append(nd^)
+    ms_mdl.nodes[0].children.append(1); ms_mdl.nodes[1].children.append(2); ms_mdl.nodes[2].children.append(3)
+    ms_mdl.roots.append(0)
+    var s0 = NativeSkin(); s0.name = "s0"; s0.joints = [0, 1]
+    var s1 = NativeSkin(); s1.name = "s1"; s1.joints = [1, 2, 3]
+    for k in range(2):
+        var m = Mat4(); m.values[12] = Float32(-1.0 - Float32(k))
+        for c in range(16): s0.inverse_bind.append(m.values[c])
+    for k in range(3):
+        var m = Mat4(); m.values[12] = Float32(-20.0 - Float32(k))
+        for c in range(16): s1.inverse_bind.append(m.values[c])
+    ms_mdl.skins.append(s0^); ms_mdl.skins.append(s1^)
+
+    var pm0 = NativeMesh(); pm0.skin = 0
+    pm0.positions = [Float32(0), Float32(0.9), Float32(0), Float32(0.1), Float32(1.2), Float32(0), Float32(-0.1), Float32(1.2), Float32(0)]
+    pm0.indices = [0, 1, 2]
+    pm0.joints = [UInt16(0), UInt16(1), UInt16(0), UInt16(0), UInt16(1), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0), UInt16(0)]
+    pm0.weights = [Float32(0.5), Float32(0.5), Float32(0), Float32(0), Float32(1), Float32(0), Float32(0), Float32(0), Float32(1), Float32(0), Float32(0), Float32(0)]
+    var pm1 = NativeMesh(); pm1.skin = 1
+    pm1.positions = [Float32(0.2), Float32(1.3), Float32(-0.1), Float32(0.5), Float32(1.3), Float32(-0.2), Float32(0.6), Float32(1.2), Float32(-0.3)]
+    pm1.indices = [0, 1, 2]
+    pm1.joints = [UInt16(0), UInt16(1), UInt16(0), UInt16(0), UInt16(1), UInt16(2), UInt16(0), UInt16(0), UInt16(2), UInt16(0), UInt16(0), UInt16(0)]
+    pm1.weights = [Float32(0.5), Float32(0.5), Float32(0), Float32(0), Float32(0.5), Float32(0.5), Float32(0), Float32(0), Float32(1), Float32(0), Float32(0), Float32(0)]
+    ms_mdl.meshes.append(pm0^); ms_mdl.meshes.append(pm1^)
+    var mn0 = NativeNode(); mn0.mesh = 0; mn0.skin = 0
+    var mn1 = NativeNode(); mn1.mesh = 1; mn1.skin = 1
+    ms_mdl.nodes.append(mn0^); ms_mdl.roots.append(4)
+    ms_mdl.nodes.append(mn1^); ms_mdl.roots.append(5)
+
+    var rbones = List[RigBoneSegment]()
+    var rrig = FrigRigDef()
+    var rres = RigPipeResult()
+    assert_true(extract_rig_pipe_from_native_model(ms_mdl, "wing_hero", rbones, rrig, rres))
+    assert_equal(len(rrig.joints), 4)
+    assert_true(abs(rrig.joints[2].inverse_bind.values[12] - Float32(-21.0)) < Float32(1.0e-4))
+    assert_true(abs(rrig.joints[3].inverse_bind.values[12] - Float32(-22.0)) < Float32(1.0e-4))
+    assert_equal(Int(rres.bound_mesh.joints[3 * 4 + 0]), 1)
+    assert_equal(Int(rres.bound_mesh.joints[3 * 4 + 1]), 2)
+    assert_equal(Int(rres.bound_mesh.joints[5 * 4 + 0]), 3)
+
+
 def main() raises:
     print("Running Flint v6 Wave 2 — Initiative #8 Character Stack Verification Suite...")
     test_pillar1_hsm_blend_nodes_and_bollo_morphs()
@@ -2392,4 +2548,5 @@ def main() raises:
     test_v12d_cutover_anim_mm_ik_facial_rigpipe_mocap()
     test_v13d_cutover_parallel_geodesic_autorig_ecs_foreach()
     test_v19d_cutover_chain_ik_correctives_and_kimodo_lru()
-    print("[PASS] test_flint_v6_w2_character_anim (all 12 suites verified)")
+    test_v20d_cutover_multiprim_hjnt_planar_fabrik_and_multiskin()
+    print("[PASS] test_flint_v6_w2_character_anim (all 13 suites verified)")
