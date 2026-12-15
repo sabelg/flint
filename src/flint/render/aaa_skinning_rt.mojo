@@ -28,6 +28,7 @@ from flint.render.shader_dsl import (
     rsqrt_f,
     select_f,
     select_u,
+    select_vec3,
 )
 
 comptime AAA_MAX_SKIN_BONES: Int = 2048
@@ -772,6 +773,18 @@ def skin_vertex_cor_8_cpu(
     return (c_moved + rot_rel, out_nrm)
 
 
+def _gram_schmidt_tangent_dsl(out_nrm: GpuVec3, raw_tan: GpuVec3) -> GpuVec3:
+    """Gram-Schmidt tangent orthonormalization `normalize(raw_tan - out_nrm * dot(raw_tan, out_nrm))` (#046).
+    Preserves tangent handedness `w` stored in vertex `meta` word 11."""
+    var t_proj = raw_tan - out_nrm * dot(raw_tan, out_nrm)
+    var t_len2 = dot(t_proj, t_proj)
+    return select_vec3(
+        t_len2.gt(1e-10),
+        t_proj * rsqrt_f(max_f(t_len2, 1e-12)),
+        raw_tan.normalized(),
+    )
+
+
 def _emit_cor_blend_and_transform_dsl(
     mut dsl: ShaderDsl,
     b_skin_buf_id: UInt32,
@@ -902,7 +915,7 @@ def _emit_cor_blend_and_transform_dsl(
     var lin_tan = acc_lin_tan.normalized()
     var out_pos = cor_pos + (acc_lin_pos - cor_pos) * fade
     var out_nrm = (cor_nrm + (lin_nrm - cor_nrm) * fade).normalized()
-    var out_tan = (cor_tan + (lin_tan - cor_tan) * fade).normalized()
+    var out_tan = _gram_schmidt_tangent_dsl(out_nrm, cor_tan + (lin_tan - cor_tan) * fade)
     return (out_pos, out_nrm, out_tan)
 
 
@@ -1029,7 +1042,7 @@ def _emit_dq_blend_and_transform_dsl(
     var scaled_pos = sm_pos * s_blend
     var out_pos = scaled_pos + cross(rv, cross(rv, scaled_pos) + scaled_pos * rw) * Float32(2.0) + trans
     var out_nrm = (sm_nrm + cross(rv, cross(rv, sm_nrm) + sm_nrm * rw) * Float32(2.0)).normalized()
-    var out_tan = (sm_tan + cross(rv, cross(rv, sm_tan) + sm_tan * rw) * Float32(2.0)).normalized()
+    var out_tan = _gram_schmidt_tangent_dsl(out_nrm, sm_tan + cross(rv, cross(rv, sm_tan) + sm_tan * rw) * Float32(2.0))
     return (out_pos, out_nrm, out_tan)
 
 
@@ -1124,7 +1137,8 @@ def _emit_lbs_blend_and_transform_dsl(
         acc_nrm = acc_nrm + nk * wk
         acc_tan = acc_tan + tk * wk
 
-    return (acc_pos, acc_nrm.normalized(), acc_tan.normalized())
+    var out_nrm = acc_nrm.normalized()
+    return (acc_pos, out_nrm, _gram_schmidt_tangent_dsl(out_nrm, acc_tan))
 
 
 def aaa_dq_skinning_shader(bind_vertices: Int, bind_skinning: Int) -> List[UInt32]:

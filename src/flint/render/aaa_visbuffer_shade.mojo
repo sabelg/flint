@@ -91,6 +91,11 @@ from flint.render.aaa_sky_atmosphere import (
     emit_oct_encode_normal_spv,
     emit_sample_cloud_shadow_spv,
 )
+from flint.render.sota_gi_core import (
+    SOTA_CTRL_MODE,
+    SOTA_GI_BASE,
+    SOTA_GI_MODE_PATH,
+)
 
 # Render feature flags in `BIND_AAA_GLOBALS[99]`
 comptime AAA_FLAG_VSM: UInt32 = 1
@@ -1681,8 +1686,13 @@ def emit_visbuffer_shade_lighting_and_output(
 
     if enable_ray_query:
         var use_neural_gi = s.ine(s.bit_and(r_flags, s.uint(_AAA_FLAG_RESTIR_GI_BIT | _AAA_FLAG_NEURAL_NRC_BIT)), s.uint(0))
+        # Flint v20 #010: Read active SOTA GI mode from `b_surfcache[SOTA_GI_BASE + SOTA_CTRL_MODE]` so
+        # `SOTA_GI_MODE_PATH` skips both redundant full-res RT GI and the redundant 2-ray RT AO fallback loop
+        # (`sota_gi_path_lowres_resolve_shader` already computes multi-bounce path-traced GI + contact AO!).
+        var sota_gi_mode = s.load_word(b_surfcache, s.uint(UInt32(SOTA_GI_BASE + SOTA_CTRL_MODE)))
+        var is_sota_path_mode = s.ieq(sota_gi_mode, s.uint(UInt32(SOTA_GI_MODE_PATH)))
         var has_rt_gi = s.logical_and(
-            s.logical_not(use_neural_gi),
+            s.logical_not(s.logical_or(use_neural_gi, is_sota_path_mode)),
             s.logical_and(
                 s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_RT_SURFACE_GI)), s.uint(0)),
                 s.ult(s.uint(0), gi_rays_u),
@@ -1757,7 +1767,7 @@ def emit_visbuffer_shade_lighting_and_output(
 
         s.begin_else()
         var rt_any = s.ine(s.bit_and(r_flags, s.uint(AAA_FLAG_RT_SHADOWS | AAA_FLAG_RT_REFLECTIONS)), s.uint(0))
-        s.begin_if(s.logical_and(s.logical_not(is_furnace), rt_any))
+        s.begin_if(s.logical_and(s.logical_not(s.logical_or(is_furnace, is_sota_path_mode)), rt_any))
         var ro2_x = s.fma(nx, s.float(0.008), wx)
         var ro2_y = s.fma(ny, s.float(0.008), wy)
         var ro2_z = s.fma(nz, s.float(0.008), wz)

@@ -3207,6 +3207,201 @@ def test_pillar19_v19a_render_9_of_10_recovery() raises:
     print("  [PASS] Pillar 19: v19-A Render 9/10 Recovery & Cutover (#004 #007 #010 #015 #075 #079)")
 
 
+def test_pillar20_v20a_render_9_of_10_and_max_shared_image() raises:
+    """Pillar 20: Flint v20-A Render 9/10 Wave + MAX Shared-Image 2-Submit Pass:
+    #004 (validate_spirv_module gate on compile_surface_material_shader + evaluate_material_graph_to_bindless),
+    #007 (per-frame vk.fill_buffer TSR4 reactive mask clear before water/glass/froxel/OIT/particles),
+    #010 (gate off redundant 2-ray RT AO in SOTA_GI_MODE_PATH),
+    #015 (clustered punctual lights + AaaCelParams cel shading in impostor resolve),
+    #046 (Gram-Schmidt tangent orthonormalization in GPU skinning),
+    #065 (repaired cook_cluster_dag_into_pool with _record_span, packed_primary, real errors & LOD slices),
+    #083 (real RG_QUEUE_MAX_COMPUTE 2-submit SharedGpuTimeline ML post pass before display tonemap)."""
+    from flint.render.aaa_npr_cel import AaaCelParams
+    from flint.render.aaa_skinning_rt import aaa_dq_skinning_shader
+    from flint.render.aaa_visbuffer import BIND_AAA_SKINNING, BIND_AAA_VERTICES
+    from flint.render.material_graph import (
+        StandardPbrMaterialNode,
+        compile_surface_material_shader,
+    )
+    from flint.render.octa_impostor import (
+        bake_octa_impostor_atlas,
+        impostor_resolve_normal_ao_shader,
+    )
+    from flint.render.sota_geometry_cluster_dag import (
+        SOTA_DAG_RECORD_WORDS,
+        build_cluster_dag,
+        cook_cluster_dag_into_pool,
+    )
+
+    # 1. #004, #015, #046: SPIR-V validations
+    _assert_spv_valid(
+        compile_surface_material_shader(StandardPbrMaterialNode()),
+        "v20 #004: compile_surface_material_shader validated",
+    )
+    _assert_spv_valid(
+        impostor_resolve_normal_ao_shader(),
+        "v20 #015: impostor_resolve_normal_ao_shader with clustered lights + AaaCelParams",
+    )
+    _assert_spv_valid(
+        aaa_dq_skinning_shader(BIND_AAA_VERTICES, BIND_AAA_SKINNING),
+        "v20 #046: aaa_dq_skinning_shader with Gram-Schmidt orthonormalization",
+    )
+
+    # 2. #065: Live cook_cluster_dag_into_pool (packed_primary=True & False)
+    var mb = MeshBuilder()
+    mb.add_ellipsoid(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), rings=14, segments=20)
+    var sphere = mb^.finish()
+    var dag = build_cluster_dag(sphere)
+    assert_true(len(dag.clusters) > 0, "v20 #065: built cluster DAG")
+    var pool_pk = AaaGeometryPool(packed_primary=True)
+    var res_pk = cook_cluster_dag_into_pool(pool_pk, sphere, 0, dag)
+    assert_equal(res_pk[0].meshlet_count, len(dag.clusters), "v20 #065: packed_primary cooked all clusters")
+    assert_equal(res_pk[0].vertex_count, 0, "v20 #065: packed_primary deferred unpacked vertices")
+    assert_equal(len(pool_pk.mesh_spans), 1, "v20 #065: _record_span populated pool.mesh_spans")
+    assert_equal(len(res_pk[1]), res_pk[0].meshlet_count * SOTA_DAG_RECORD_WORDS)
+    var pool_up = AaaGeometryPool(packed_primary=False)
+    var res_up = cook_cluster_dag_into_pool(pool_up, sphere, 0, dag)
+    assert_equal(res_up[0].vertex_count, len(sphere.positions) // 3, "v20 #065: unpacked vertices populated")
+    assert_equal(len(pool_up.mesh_spans), 1, "v20 #065: unpacked _record_span populated")
+
+    # 3. Live Vulkan Renderer verification (#004, #007, #010, #015, #046, #065, #083)
+    var ren = FlintAaaVulkanRenderer(width=128, height=72, tsr_scale=1.0)
+    assert_true(ren.active, "v20: live Vulkan renderer active")
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.75, 0.55, 0.35), roughness=Float32(0.42), metallic=Float32(0.0)))
+    var me0 = ren.add_mesh(sphere, mat0, build_lods=False)
+    assert_true(me0.mesh_id >= 0)
+
+    # 3a. #004: Live evaluate_material_graph_to_bindless gated through validate_spirv_module
+    var mg_slots = ren.evaluate_material_graph_to_bindless(StandardPbrMaterialNode(), mat0, dim=16)
+    assert_true(mg_slots[0] >= 0 and mg_slots[1] >= 0, "v20 #004: evaluate_material_graph_to_bindless baked validated material graph")
+
+    # 3b. #007: Per-frame TSR4 reactive mask clear executes even with len(frame_plumes) == 0 & no water/rain!
+    ren.enable_water_plane = False
+    ren.enable_gpu_rain = False
+    ren.shared_ml_post_enabled = False
+    ren.enable_ml_image_filter = False
+    var clears_0 = ren.tsr_reactive_clears_recorded
+    ren.begin_frame(Vec3(0.0, 0.8, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v20 #007: frame 0 with 0 plumes/water/rain ok")
+    assert_equal(ren.tsr_reactive_clears_recorded, clears_0 + 1, "v20 #007: per-frame TSR4 reactive clear recorded on frame 0")
+    assert_equal(ren.shared_ml_post_passes_executed, 0, "v20 #083: ML post pass stays inactive when disabled")
+    assert_true(ren.render_graph.find_compiled_pass("MAX_SharedImageMlPost") < 0, "v20 #083: no MAX ML post pass in graph when disabled")
+
+    # 3c. #015: Live impostor resolve with clustered point/spot lights + AaaCelParams cel shading
+    var cel_p = AaaCelParams()
+    cel_p.shadow_threshold = Float32(0.45)
+    cel_p.shadow_feather = Float32(0.02)
+    cel_p.sss_shadow_tint = Vec3(0.45, 0.35, 0.55)
+    cel_p.rim_color = Vec3(0.9, 0.85, 0.7)
+    var cel_mat = ren.add_cel_material(
+        AaaMaterial(base_color=Vec3(0.35, 0.68, 0.32), roughness=Float32(0.65), metallic=Float32(0.0)),
+        cel_p,
+    )
+    assert_true(cel_mat >= 0, "v20 #015: registered cel material")
+    var imp_atlas = bake_octa_impostor_atlas(sphere, grid_n=2, cell_res=8, name="v20_imp")
+    var imp_alb_u8 = List[UInt8](capacity=len(imp_atlas.albedo_ao) * 4)
+    var imp_nrm_u8 = List[UInt8](capacity=len(imp_atlas.normal_spread) * 4)
+    var imp_dep_u8 = List[UInt8](capacity=len(imp_atlas.depth_cov) * 4)
+    for pi in range(len(imp_atlas.albedo_ao)):
+        var ca = imp_atlas.albedo_ao[pi]
+        imp_alb_u8.append(UInt8(ca & UInt32(0xFF)))
+        imp_alb_u8.append(UInt8((ca >> UInt32(8)) & UInt32(0xFF)))
+        imp_alb_u8.append(UInt8((ca >> UInt32(16)) & UInt32(0xFF)))
+        imp_alb_u8.append(UInt8((ca >> UInt32(24)) & UInt32(0xFF)))
+        var cn = imp_atlas.normal_spread[pi]
+        imp_nrm_u8.append(UInt8(cn & UInt32(0xFF)))
+        imp_nrm_u8.append(UInt8((cn >> UInt32(8)) & UInt32(0xFF)))
+        imp_nrm_u8.append(UInt8((cn >> UInt32(16)) & UInt32(0xFF)))
+        imp_nrm_u8.append(UInt8((cn >> UInt32(24)) & UInt32(0xFF)))
+        var cd = imp_atlas.depth_cov[pi]
+        imp_dep_u8.append(UInt8(cd & UInt32(0xFF)))
+        imp_dep_u8.append(UInt8((cd >> UInt32(8)) & UInt32(0xFF)))
+        imp_dep_u8.append(UInt8((cd >> UInt32(16)) & UInt32(0xFF)))
+        imp_dep_u8.append(UInt8((cd >> UInt32(24)) & UInt32(0xFF)))
+    var imp_alb = ren.upload_rgba8_texture(imp_alb_u8, imp_atlas.atlas_dim, imp_atlas.atlas_dim, srgb=True)
+    var imp_nrm = ren.upload_rgba8_texture(imp_nrm_u8, imp_atlas.atlas_dim, imp_atlas.atlas_dim, srgb=False)
+    var imp_dep = ren.upload_rgba8_texture(imp_dep_u8, imp_atlas.atlas_dim, imp_atlas.atlas_dim, srgb=False)
+    assert_true(imp_alb >= 0 and imp_nrm >= 0 and imp_dep >= 0, "v20 #015: uploaded impostor atlas slots")
+    ren.begin_frame(Vec3(0.0, 0.8, 4.5), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4(), material_override=cel_mat)
+    ren.submit_impostor_visbuffer(
+        first_instance_id=0,
+        instance_count=1,
+        grid_n=2,
+        radius=Float32(1.0),
+        tex_slot=imp_alb,
+        normal_slot=imp_nrm,
+        depth_slot=imp_dep,
+        cel_material_id=cel_mat,
+    )
+    ren.add_cluster_light(AaaClusterLight.point(Vec3(1.5, 1.5, 2.0), Vec3(10.0, 8.0, 5.0), Float32(10.0)))
+    assert_true(ren.render_frame(capture_readback=True), "v20 #015: live impostor resolve with clustered lights + cel shading ok")
+    assert_equal(ren.tsr_reactive_clears_recorded, clears_0 + 2, "v20 #007: per-frame TSR4 reactive clear increments each frame")
+
+    # 3d. #010: Live SOTA_GI_MODE_PATH frame exercising gated-off 2-ray RT AO shader
+    ren.sota_gi.mode = SOTA_GI_MODE_PATH
+    ren.sota_gi.resolve_scale = 2
+    ren.enable_rt_shadows = True
+    ren.enable_rt_gi = True
+    ren.begin_frame(Vec3(0.0, 0.8, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v20 #010: live SOTA_GI_MODE_PATH frame with 2-ray RT AO gated off ok")
+    ren.sota_gi.mode = 0
+
+    # 3e. #046: Live Vulkan compute pipeline creation for Gram-Schmidt GPU skinning shader
+    var skin_pipe = ren.vk.create_aaa_compute_pipeline(
+        ren.pipe_layout, aaa_dq_skinning_shader(BIND_AAA_VERTICES, BIND_AAA_SKINNING)
+    )
+    assert_true(skin_pipe != 0, "v20 #046: Gram-Schmidt GPU skinning compute pipeline created on live Vulkan")
+    ren.vk.destroy_pipeline(skin_pipe)
+
+    # 3f. #083: Real RG_QUEUE_MAX_COMPUTE 2-Submit SharedGpuTimeline ML Post-Pass before display tonemap!
+    ren.shared_ml_post_enabled = True
+    ren.begin_frame(Vec3(0.0, 0.8, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v20 #083: live frame 1 with RG_QUEUE_MAX_COMPUTE SharedGpuTimeline ML post pass ok")
+    if (
+        ren.vk.has_external_memory_fd
+        and ren.vk.has_external_semaphore_fd
+        and Bool(ren.shared_ml_timeline)
+        and ren.shared_ml_timeline.value().is_gpu_native()
+    ):
+        assert_true(
+            ren.render_graph.find_compiled_pass("SharedImageMlUpload") >= 0
+            and ren.render_graph.find_compiled_pass("MAX_SharedImageMlPost") >= 0
+            and ren.render_graph.find_compiled_pass("SharedImageMlComposite") >= 0,
+            "v20 #083: 3-stage SharedImageMlUpload -> MAX_SharedImageMlPost -> SharedImageMlComposite compiled in RenderGraph",
+        )
+        assert_true(
+            ren.render_graph.max_compute_pass_count >= 1,
+            "v20 #083: RenderGraph compiled RG_QUEUE_MAX_COMPUTE pass",
+        )
+        assert_true(
+            ren.last_submit_split_count >= 2,
+            "v20 #083: executed real 2-submit Vulkan split around RG_QUEUE_MAX_COMPUTE",
+        )
+        assert_equal(ren.shared_ml_post_passes_executed, 1, "v20 #083: telemetry shared_ml_post_passes_executed == 1")
+        assert_equal(ren.shared_ml_timeline_syncs, 1, "v20 #083: telemetry shared_ml_timeline_syncs == 1")
+        # Second consecutive frame verifies multi-frame SharedGpuTimeline progression without deadlock!
+        ren.begin_frame(Vec3(0.0, 0.8, 3.6), Vec3(0.0, 0.0, 0.0))
+        ren.draw_instance(me0.mesh_id, Mat4())
+        assert_true(ren.render_frame(capture_readback=True), "v20 #083: live frame 2 with SharedGpuTimeline ML post pass ok")
+        assert_equal(ren.shared_ml_post_passes_executed, 2, "v20 #083: telemetry shared_ml_post_passes_executed == 2")
+        assert_equal(ren.shared_ml_timeline_syncs, 2, "v20 #083: telemetry shared_ml_timeline_syncs == 2")
+        # Disable and verify clean fallback with zero extra passes
+        ren.shared_ml_post_enabled = False
+        ren.enable_ml_image_filter = False
+        ren.begin_frame(Vec3(0.0, 0.8, 3.6), Vec3(0.0, 0.0, 0.0))
+        ren.draw_instance(me0.mesh_id, Mat4())
+        assert_true(ren.render_frame(capture_readback=True), "v20 #083: fallback frame after disabling ML post pass ok")
+        assert_equal(ren.shared_ml_post_passes_executed, 2, "v20 #083: disabled ML post pass did not run")
+        assert_true(ren.render_graph.find_compiled_pass("MAX_SharedImageMlPost") < 0, "v20 #083: MAX pass removed from graph when disabled")
+
+    ren.shutdown()
+    print("  [PASS] Pillar 20: v20-A Render 9/10 Wave + MAX Shared-Image 2-Submit Pass (#004 #007 #010 #015 #046 #065 #083)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -3228,4 +3423,5 @@ def main() raises:
     test_pillar17_v17_a_tier_9_of_10()
     test_pillar18_v18a_deep_render_9_of_10()
     test_pillar19_v19a_render_9_of_10_recovery()
-    print("=== ALL 19 Flint v6..v19 Render Spine Pillars PASSED ===")
+    test_pillar20_v20a_render_9_of_10_and_max_shared_image()
+    print("=== ALL 20 Flint v6..v20 Render Spine Pillars PASSED ===")

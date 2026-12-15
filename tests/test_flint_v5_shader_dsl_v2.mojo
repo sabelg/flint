@@ -1074,6 +1074,106 @@ def test_v19_sota_mat_graph_ir_only_and_v19a_shaders() raises:
     assert_true(validate_spirv_module(sota_gi_path_lowres_resolve_shader(True)).valid, "v19 #010: generalized GI resolve(True) validates")
 
 
+def test_v20a_render_9_of_10_shaders_skinning_and_cluster_dag() raises:
+    from flint.assets.meshlet import AaaGeometryPool
+    from flint.assets.mesh_builder import MeshBuilder
+    from flint.core.math import Vec3
+    from flint.render.aaa_gi_svgf import (
+        AAA_SHADE_CLASS_STANDARD_PBR,
+        aaa_deferred_shade_class_shader,
+    )
+    from flint.render.aaa_skinning_rt import aaa_dq_skinning_shader
+    from flint.render.aaa_visbuffer import BIND_AAA_CLUSTERS, BIND_AAA_SKINNING, BIND_AAA_VERTICES
+    from flint.render.material_graph import (
+        StandardPbrMaterialNode,
+        TriplanarWeatherMaterialNode,
+        compile_surface_material_shader,
+    )
+    from flint.render.octa_impostor import (
+        impostor_resolve_normal_ao_shader,
+        impostor_visbuffer_resolve_shader,
+    )
+    from flint.render.sota_geometry_cluster_dag import (
+        SOTA_DAG_RECORD_WORDS,
+        build_cluster_dag,
+        cook_cluster_dag_into_pool,
+    )
+
+    # 1. #004: compile_surface_material_shader gated through validate_spirv_module
+    var spv_std = compile_surface_material_shader(StandardPbrMaterialNode())
+    var spv_tri = compile_surface_material_shader(TriplanarWeatherMaterialNode())
+    assert_true(len(spv_std) > 64 and validate_spirv_module(spv_std).valid, "v20 #004: StandardPbrMaterialNode SPIR-V validates")
+    assert_true(len(spv_tri) > 64 and validate_spirv_module(spv_tri).valid, "v20 #004: TriplanarWeatherMaterialNode SPIR-V validates")
+
+    # 2. #010: VisBuffer shade shader gates off redundant 2-ray RT AO in SOTA_GI_MODE_PATH
+    var spv_shade_rq = aaa_deferred_shade_class_shader(True, AAA_SHADE_CLASS_STANDARD_PBR, False)
+    var rep_shade = validate_spirv_module(spv_shade_rq)
+    assert_true(rep_shade.valid and rep_shade.has_ray_query, "v20 #010: VisBuffer shade RQ shader validates with SOTA_GI_MODE_PATH AO gate")
+
+    # 3. #015: Impostor resolve shader binds BIND_AAA_CLUSTERS and AaaCelParams cel shading
+    var spv_imp = impostor_resolve_normal_ao_shader()
+    var spv_imp_alias = impostor_visbuffer_resolve_shader()
+    assert_true(validate_spirv_module(spv_imp).valid, "v20 #015: impostor_resolve_normal_ao_shader validates")
+    assert_equal(len(spv_imp), len(spv_imp_alias), "v20 #015: impostor_visbuffer_resolve_shader matches resolve shader")
+    # Verify OpDecorate <id> Binding BIND_AAA_CLUSTERS (op=71, wc>=4, dec=33, val=12) is emitted!
+    var has_clusters_bind = False
+    var wi = 5
+    while wi < len(spv_imp):
+        var hdr = spv_imp[wi]
+        var wc = Int(hdr >> UInt32(16))
+        var op = Int(hdr & UInt32(0xFFFF))
+        if wc <= 0:
+            break
+        if op == 71 and wc >= 4 and spv_imp[wi + 2] == UInt32(33) and spv_imp[wi + 3] == UInt32(BIND_AAA_CLUSTERS):
+            has_clusters_bind = True
+            break
+        wi += wc
+    assert_true(has_clusters_bind, "v20 #015: impostor resolve binds BIND_AAA_CLUSTERS for clustered punctual lights")
+
+    # 4. #046: GPU skinning shader with Gram-Schmidt tangent orthonormalization validates
+    var spv_skin = aaa_dq_skinning_shader(BIND_AAA_VERTICES, BIND_AAA_SKINNING)
+    assert_true(len(spv_skin) > 100 and validate_spirv_module(spv_skin).valid, "v20 #046: GPU skinning shader with Gram-Schmidt validates")
+
+    # 5. #065: Repaired cook_cluster_dag_into_pool (_record_span, packed_primary, real self/parent error, LOD slices)
+    var mb = MeshBuilder()
+    mb.add_ellipsoid(Vec3(0.0, 0.0, 0.0), Vec3(1.0, 1.0, 1.0), rings=14, segments=20)
+    var sphere = mb^.finish()
+    var dag = build_cluster_dag(sphere)
+    assert_true(len(dag.clusters) > 0, "v20 #065: build_cluster_dag built clusters")
+
+    # 5a. packed_primary=True mode
+    var pool_p = AaaGeometryPool(packed_primary=True)
+    var res_p = cook_cluster_dag_into_pool(pool_p, sphere, 3, dag)
+    ref ep = res_p[0]
+    ref rec_p = res_p[1]
+    assert_equal(ep.meshlet_count, len(dag.clusters), "v20 #065: packed_primary cooked all DAG clusters")
+    assert_equal(ep.vertex_count, 0, "v20 #065: packed_primary deferred 48 B/vert vertices")
+    assert_equal(len(pool_p.vertex_words), 0, "v20 #065: packed_primary left vertex_words empty")
+    assert_true(pool_p.packed_primary_deferred_bytes > 0, "v20 #065: tracked deferred bytes")
+    assert_equal(len(pool_p.packed_meshlets.meshlets), ep.meshlet_count, "v20 #065: packed_meshlets 1:1 with DAG clusters")
+    assert_equal(len(pool_p.mesh_spans), 1, "v20 #065: _record_span recorded span")
+    assert_true(pool_p.mesh_spans[0].live and pool_p.mesh_spans[0].packed_meshlet_count == ep.meshlet_count, "v20 #065: span packed count exact")
+    assert_equal(len(rec_p), ep.meshlet_count * SOTA_DAG_RECORD_WORDS, "v20 #065: DAG records match cluster count")
+    assert_true(ep.lod_count >= 1, "v20 #065: real LOD slices populated")
+    if dag.levels >= 2:
+        assert_true(ep.lod_count >= 2, "v20 #065: multi-level DAG populated >=2 LOD slices")
+    for mi in range(len(pool_p.meshlets)):
+        assert_true(
+            pool_p.meshlets[mi].self_error <= pool_p.meshlets[mi].parent_error,
+            "v20 #065: monotonic self_error <= parent_error packed in meshlet header",
+        )
+
+    # 5b. packed_primary=False (unpacked) mode
+    var pool_u = AaaGeometryPool(packed_primary=False)
+    var res_u = cook_cluster_dag_into_pool(pool_u, sphere, 3, dag)
+    ref eu = res_u[0]
+    assert_equal(eu.meshlet_count, len(dag.clusters), "v20 #065: unpacked cooked all DAG clusters")
+    assert_equal(eu.vertex_count, len(sphere.positions) // 3, "v20 #065: unpacked populated vertex_count")
+    assert_true(len(pool_u.vertex_words) >= eu.vertex_count * 12, "v20 #065: unpacked populated vertex_words")
+    assert_equal(len(pool_u.mesh_spans), 1, "v20 #065: unpacked _record_span recorded span")
+    assert_equal(pool_u.mesh_spans[0].vertex_count, eu.vertex_count, "v20 #065: unpacked span vertex_count exact")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -1102,4 +1202,6 @@ def main() raises:
     print("  [PASS] (12) v18 #010 IR_OP_PACK_F16X2/UNPACK_F16X2 lowering & ir_only=True svgf_temporal_reproject_shader")
     test_v19_sota_mat_graph_ir_only_and_v19a_shaders()
     print("  [PASS] (13) v19-A #004/#007/#010/#015 SotaMatGraph ir_only, TSR4 OIT reactive, foliage clusters/cel & generalized GI resolve")
+    test_v20a_render_9_of_10_shaders_skinning_and_cluster_dag()
+    print("  [PASS] (14) v20-A #004/#010/#015/#046/#065 material SPIR-V gate, PATH AO gate, impostor clusters+cel, Gram-Schmidt skinning & cluster DAG pool")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

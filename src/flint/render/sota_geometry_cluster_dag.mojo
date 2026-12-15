@@ -28,11 +28,14 @@ from std.memory import bitcast
 from flint.core.math import Vec3
 from flint.core.detsort import stable_order
 from flint.render.sota_perf_sort import sota_stable_order  # --- sota:perf hook --- radix sort, same order as stable_order
+from flint.assets.bc_compress import f32_to_uf16_bits
 from flint.assets.model import NativeMesh
 from flint.assets.meshlet import (
+    AAA_VERTEX_BYTES,
     AaaGeometryPool,
     CookedMeshEntry,
     MeshLodSlice,
+    MeshletCluster,
     clusterize_triangles,
     weld_positions,
 )
@@ -978,7 +981,9 @@ def cook_cluster_dag_into_pool(
     mut pool: AaaGeometryPool, mesh: NativeMesh, material_id: Int, dag: ClusterDag
 ) -> Tuple[CookedMeshEntry, List[UInt32]]:
     """Appends `mesh`'s vertices + every DAG cluster as a meshlet (LOD0 first) plus canonical
-    `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`) payloads. Returns the entry and the GPU DAG
+    `PackedMeshletBuffer` (`12 B/vert + 3 B/tri`) payloads, honoring `pool.packed_primary`,
+    recording the full pool span via `pool._record_span`, and packing real per-cluster
+    `self_error`/`parent_error` and LOD slices (#065). Returns the entry and the GPU DAG
     records for meshlets `[entry.first_meshlet, entry.first_meshlet + entry.meshlet_count)`."""
     var entry = CookedMeshEntry()
     var records = List[UInt32]()
@@ -988,7 +993,40 @@ def cook_cluster_dag_into_pool(
     var slot_v = pool.total_vertices()
     var slot_i = len(pool.index_words)
     var slot_m = len(pool.meshlets)
-    var v_info = pool.append_vertices_only(mesh)
+    var slot_pm = len(pool.packed_meshlets.meshlets)
+    var slot_pv = len(pool.packed_meshlets.local_vertex_remap)
+    var slot_pi = len(pool.packed_meshlets.micro_indices)
+
+    var v_count = len(mesh.positions) // 3
+    var base_v = slot_v
+    var mesh_c = Vec3(0.0, 0.0, 0.0)
+    var mesh_r = Float32(0.01)
+    var defer_48b = pool.packed_primary
+    if defer_48b:
+        var bmin = Vec3(1e9, 1e9, 1e9)
+        var bmax = Vec3(-1e9, -1e9, -1e9)
+        for vi in range(v_count):
+            var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+            bmin = Vec3(min(bmin.x, vp.x), min(bmin.y, vp.y), min(bmin.z, vp.z))
+            bmax = Vec3(max(bmax.x, vp.x), max(bmax.y, vp.y), max(bmax.z, vp.z))
+        if v_count > 0:
+            mesh_c = (bmin + bmax) * Float32(0.5)
+            var max_r2 = Float32(0.0001)
+            for vi in range(v_count):
+                var vp = Vec3(mesh.positions[vi * 3], mesh.positions[vi * 3 + 1], mesh.positions[vi * 3 + 2])
+                var d2 = (vp - mesh_c).length_squared()
+                if d2 > max_r2:
+                    max_r2 = d2
+            mesh_r = sqrt(max_r2)
+        pool.packed_primary_deferred_bytes += v_count * AAA_VERTEX_BYTES
+        pool.unpacked_materialized = False
+    else:
+        var v_info = pool.append_vertices_only(mesh)
+        base_v = v_info[0]
+        v_count = v_info[1]
+        mesh_c = v_info[2]
+        mesh_r = v_info[3]
+
     var order = dag_emit_order(dag)
     var all_tris = List[Int]()
     var ranges = List[Int]()
@@ -1000,30 +1038,90 @@ def cook_cluster_dag_into_pool(
             all_tris.append(v)
     ranges.append(len(all_tris) // 3)
     pool.append_packed_clusters(mesh, ordered_clusters)
+
+    var lod_first = List[Int](length=4, fill=-1)
+    var lod_cnt = List[Int](length=4, fill=0)
+    var lod_tris = List[Int](length=4, fill=0)
+    var lod_err = List[Float32](length=4, fill=Float32(0.0))
     var lod0_tris = 0
     for oi in range(len(order)):
         ref c = dag.clusters[order[oi]]
-        var tl = List[Int]()
-        for t in range(ranges[oi], ranges[oi + 1]):
-            tl.append(t)
-        var se = Float32(0.0) if c.level == 0 else Float32(65504.0)
-        pool._emit_meshlet(mesh, all_tris, v_info[0], mesh_id, material_id, mesh.double_sided, min(c.level, 3), se, Float32(65504.0), tl)
+        var lv = min(max(0, c.level), 3)
+        var se = min(Float32(65504.0), max(Float32(0.0), c.self_error))
+        var pe = Float32(65504.0) if c.parent_error >= Float32(65504.0) else max(se, c.parent_error)
+        var cnt = ranges[oi + 1] - ranges[oi]
+        if lod_first[lv] < 0:
+            lod_first[lv] = slot_m + oi
+        lod_cnt[lv] += 1
+        lod_tris[lv] += c.tri_count()
+        if se > lod_err[lv]:
+            lod_err[lv] = se
+        if defer_48b:
+            var pm_idx = slot_pm + oi
+            var c_center = c.self_center if c.self_radius > Float32(0.0) else mesh_c
+            var c_rad = c.self_radius if c.self_radius > Float32(0.0) else mesh_r
+            var c_axis = Vec3(0.0, 1.0, 0.0)
+            var c_sin = Float32(2.0)
+            if pm_idx < len(pool.packed_meshlets.meshlets):
+                c_center = pool.packed_meshlets.meshlets[pm_idx].center
+                c_rad = pool.packed_meshlets.meshlets[pm_idx].radius
+                c_axis = pool.packed_meshlets.meshlets[pm_idx].cone_axis
+                c_sin = Float32(2.0) if mesh.double_sided else pool.packed_meshlets.meshlets[pm_idx].cone_sin
+            var ml_c = MeshletCluster()
+            ml_c.center = c_center
+            ml_c.radius = c_rad
+            ml_c.cone_axis = c_axis
+            ml_c.cone_sin = c_sin
+            ml_c.first_tri = 0
+            ml_c.tri_count = cnt
+            ml_c.mesh_id = mesh_id
+            ml_c.material_id = material_id
+            ml_c.lod_level = lv
+            ml_c.self_error = se
+            ml_c.parent_error = pe
+            pool.meshlets.append(ml_c^)
+            var s_u16 = UInt32(f32_to_uf16_bits(se)) & 0xFFFF
+            var p_u16 = UInt32(f32_to_uf16_bits(pe)) & 0xFFFF
+            pool.meshlet_words.append(bitcast[DType.uint32](c_center.x))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_center.y))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_center.z))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_rad))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_axis.x))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_axis.y))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_axis.z))
+            pool.meshlet_words.append(bitcast[DType.uint32](c_sin))
+            pool.meshlet_words.append(UInt32(0))
+            pool.meshlet_words.append(UInt32(cnt))
+            pool.meshlet_words.append(s_u16 | (p_u16 << UInt32(16)))
+            pool.meshlet_words.append(UInt32(material_id))
+        else:
+            var tl = List[Int]()
+            for t in range(ranges[oi], ranges[oi + 1]):
+                tl.append(t)
+            pool._emit_meshlet(mesh, all_tris, base_v, mesh_id, material_id, mesh.double_sided, lv, se, pe, tl)
         if c.level == 0:
             lod0_tris += c.tri_count()
     entry.mesh_id = mesh_id
     entry.material_id = material_id
-    entry.first_vertex = v_info[0]
-    entry.vertex_count = v_info[1]
+    entry.first_vertex = base_v
+    entry.vertex_count = 0 if defer_48b else v_count
     entry.first_index = slot_i
     entry.triangle_count = lod0_tris
     entry.first_meshlet = slot_m
     entry.meshlet_count = len(pool.meshlets) - slot_m
     entry.lod0_meshlet_count = dag.lod0_clusters
-    entry.lod_count = 1
-    entry.lods[0] = MeshLodSlice(slot_m, dag.lod0_clusters, lod0_tris, Float32(0.0))
-    entry.bounds_center = v_info[2]
-    entry.bounds_radius = v_info[3]
+    var lod_out = 0
+    for lv in range(4):
+        if lod_cnt[lv] > 0:
+            entry.lods[lod_out] = MeshLodSlice(lod_first[lv], lod_cnt[lv], lod_tris[lv], lod_err[lv])
+            lod_out += 1
+    if lod_out == 0:
+        entry.lods[0] = MeshLodSlice(slot_m, dag.lod0_clusters, lod0_tris, Float32(0.0))
+        lod_out = 1
+    entry.lod_count = lod_out
+    entry.bounds_center = mesh_c
+    entry.bounds_radius = mesh_r
     pool.meshes.append(entry.copy())
-    pool._record_slot(slot_v, slot_i, slot_m)
+    pool._record_span(mesh_id, slot_v, slot_i, slot_m, slot_pm, slot_pv, slot_pi)
     records = dag_pack_records(dag, order)
     return (entry^, records^)

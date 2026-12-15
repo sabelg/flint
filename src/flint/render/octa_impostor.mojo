@@ -47,6 +47,7 @@ from flint.render.aaa_visbuffer import (
     AAA_MAX_BINDLESS,
     AAA_PUSH_WORDS,
     BIND_AAA_BINDLESS_TEX,
+    BIND_AAA_CLUSTERS,
     BIND_AAA_GLOBALS,
     BIND_AAA_HDR_OUT,
     BIND_AAA_INSTANCES,
@@ -60,6 +61,23 @@ from flint.render.aaa_visbuffer import (
     emit_mat4_mul_point,
     emit_vec3_dot,
     emit_vec3_normalize,
+)
+from flint.render.aaa_clustered_lights import (
+    AAA_CLUSTER_COUNTS_BASE,
+    AAA_CLUSTER_INDICES_BASE,
+    AAA_CLUSTER_LIGHTS_BASE,
+    AAA_CLUSTER_LIGHT_WORDS,
+    AAA_CLUSTER_X,
+    AAA_CLUSTER_Y,
+    AAA_CLUSTER_Z,
+    AAA_LIGHT_SPOT,
+    AAA_MAX_LIGHTS_PER_CLUSTER,
+)
+from flint.render.aaa_npr_cel import (
+    AAA_CEL_ENTRY_WORDS,
+    AAA_GLOBALS_CEL_COUNT_WORD,
+    AAA_GLOBALS_CEL_TABLE_WORD,
+    AAA_MAX_CEL_MATERIALS,
 )
 from flint.render.aaa_vsm import emit_vsm_pcss_shadow
 from flint.render.aaa_bsdf import AAA_MATERIAL_WORDS
@@ -1154,7 +1172,9 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     Push[9]=instance_count (0 -> match any instance with `impostor_ml_id`),
     Push[10]=depth_slot (>= AAA_MAX_BINDLESS -> fallback to albedo_ao_slot),
     Push[11]=parallax_scale_bits (<= 0 -> 0.18), Push[12]=lod_start_bits, Push[13]=lod_end_bits,
-    Push[14]=demod_gi_flag (1 if SVGF demodulation active).
+    Push[14]=demod_gi_flag (1 if SVGF demodulation active),
+    Push[15]=optional `cel_material_id + 1` override (`0` -> auto-match instance `material_override`
+    against `AaaCelParams` table in `BIND_AAA_GLOBALS`, #015).
     """
     var s = AaaSpirvModule(
         MODEL_GL_COMPUTE,
@@ -1168,6 +1188,7 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var b_hdr = s.buffer(BIND_AAA_HDR_OUT)
     var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
     var b_post = s.buffer(BIND_AAA_POST_SCRATCH)
+    var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var vsm_samp = s.sampled_image_2d(BIND_AAA_VSM_TEX)
     var bindless_arr = s.bindless_sampled_array_2d(BIND_AAA_BINDLESS_TEX, AAA_MAX_BINDLESS)
@@ -1191,6 +1212,7 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var lod_start = s.push_float(12)
     var lod_end = s.push_float(13)
     var demod_gi = s.ine(s.push_word(14), s.uint(0))
+    var push_cel_w = s.push_word(15)
     s.return_if(s.logical_or(s.uge(px, w_u), s.uge(py, h_u)))
 
     # Clean VisBuffer64 decode: empty sky pixels (`vis0 == 0`) or non-matching sentinel/instance early-out
@@ -1394,6 +1416,8 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var vel_u = s.fsub(u_scr, prev_u)
     var vel_v = s.fsub(v_scr, prev_v)
 
+    var z_lin = s.fmul(t_shell, s.nmax(s.float(0.02), denom))
+
     s.begin_if(s.ult(alb_slot, s.uint(UInt32(AAA_MAX_BINDLESS))))
     var a0_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv0, s.float(0.0))
     var a1_s = s.sample_bindless_lod(bindless_arr, alb_slot, uv1, s.float(0.0))
@@ -1422,20 +1446,192 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     var sun_g = s.load_float(b_globals, s.uint(53))
     var sun_b = s.load_float(b_globals, s.uint(54))
     var ibl_i = s.nmax(s.float(0.15), s.load_float(b_globals, s.uint(55)))
-    var ndotl_sh = s.fmul(
-        s.nmax(s.float(0.0), emit_vec3_dot(s, s.load_f(wn_x), s.load_f(wn_y), s.load_f(wn_z), sun_x, sun_y, sun_z)),
-        s.fmul(sun_vis, s.float(0.3183099)),
-    )
-    var hemi = s.fmul(s.fma(s.load_f(wn_y), s.float(0.25), s.float(0.35)), ibl_i)
+    var wn_xv = s.load_f(wn_x)
+    var wn_yv = s.load_f(wn_y)
+    var wn_zv = s.load_f(wn_z)
+    var ndotl_raw = s.nmax(s.float(0.0), emit_vec3_dot(s, wn_xv, wn_yv, wn_zv, sun_x, sun_y, sun_z))
+    var ndotl_sh = s.fmul(ndotl_raw, s.fmul(sun_vis, s.float(0.3183099)))
+    var hemi = s.fmul(s.fma(wn_yv, s.float(0.25), s.float(0.35)), ibl_i)
     var dir_r = s.fmul(ar, s.fmul(sun_r, ndotl_sh))
     var dir_g = s.fmul(ag, s.fmul(sun_g, ndotl_sh))
     var dir_b = s.fmul(ab, s.fmul(sun_b, ndotl_sh))
     var amb_r = s.fmul(ar, s.fmul(hemi, ao_mul))
     var amb_g = s.fmul(ag, s.fmul(hemi, ao_mul))
     var amb_b = s.fmul(ab, s.fmul(hemi, ao_mul))
-    var lit_r = s.fadd(dir_r, amb_r)
-    var lit_g = s.fadd(dir_g, amb_g)
-    var lit_b = s.fadd(dir_b, amb_b)
+
+    var lit_r_v = s.fvar(s.fadd(dir_r, amb_r))
+    var lit_g_v = s.fvar(s.fadd(dir_g, amb_g))
+    var lit_b_v = s.fvar(s.fadd(dir_b, amb_b))
+
+    # Flint v20 #015: Look up matching `AaaCelParams` entry in `b_globals` so NPR cel impostors
+    # receive stepped cel shading + shadow tint + rim highlights matching forward foliage & opaque meshes!
+    var inst_mat_ov = s.bit_and(s.load_word(b_inst, s.iadd(ib, s.uint(34))), s.uint(0xFFFF))
+    var target_cel_mat = s.select_u(s.ine(push_cel_w, s.uint(0)), s.isub(push_cel_w, s.uint(1)), inst_mat_ov)
+    var cel_e_v = s.uvar(s.uint(0xFFFFFFFF))
+    var cel_thresh_v = s.fvar(s.float(0.48))
+    var cel_feather_v = s.fvar(s.float(0.015))
+    s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ine(target_cel_mat, s.uint(0xFFFF))))
+    var n_cel = s.umin(
+        s.load_word(b_globals, s.uint(UInt32(AAA_GLOBALS_CEL_COUNT_WORD))),
+        s.uint(UInt32(AAA_MAX_CEL_MATERIALS)),
+    )
+    var ci_v = s.uvar(s.uint(0))
+    s.begin_loop()
+    var ci = s.load_u(ci_v)
+    s.break_if(s.uge(ci, n_cel))
+    var e_off = s.iadd(
+        s.uint(UInt32(AAA_GLOBALS_CEL_TABLE_WORD)),
+        s.imul(ci, s.uint(UInt32(AAA_CEL_ENTRY_WORDS))),
+    )
+    var w0_e = s.load_word(b_globals, e_off)
+    s.begin_if(s.ieq(s.bit_and(w0_e, s.uint(0xFFFF)), target_cel_mat))
+    s.store(cel_e_v, e_off)
+    s.break_if(s.ieq(s.uint(1), s.uint(1)))
+    s.end_if()
+    s.store(ci_v, s.iadd(ci, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+
+    var cel_e = s.load_u(cel_e_v)
+    var is_cel = s.ine(cel_e, s.uint(0xFFFFFFFF))
+    s.begin_if(is_cel)
+    var cel_sh_r = s.load_float(b_globals, s.iadd(cel_e, s.uint(2)))
+    var cel_sh_g = s.load_float(b_globals, s.iadd(cel_e, s.uint(3)))
+    var cel_sh_b = s.load_float(b_globals, s.iadd(cel_e, s.uint(4)))
+    var c_th = s.load_float(b_globals, s.iadd(cel_e, s.uint(5)))
+    var c_fe = s.nmax(s.load_float(b_globals, s.iadd(cel_e, s.uint(6))), s.float(0.001))
+    var cel_rim_r = s.load_float(b_globals, s.iadd(cel_e, s.uint(7)))
+    var cel_rim_g = s.load_float(b_globals, s.iadd(cel_e, s.uint(8)))
+    var cel_rim_b = s.load_float(b_globals, s.iadd(cel_e, s.uint(9)))
+    var cel_rim_pow = s.nmax(s.load_float(b_globals, s.iadd(cel_e, s.uint(10))), s.float(0.5))
+    var cel_rim_th = s.nclamp(s.load_float(b_globals, s.iadd(cel_e, s.uint(11))), s.float(0.05), s.float(0.98))
+    var cel_amb = s.nmax(s.load_float(b_globals, s.iadd(cel_e, s.uint(23))), s.float(0.02))
+    s.store(cel_thresh_v, c_th)
+    s.store(cel_feather_v, c_fe)
+    var cel_sig = s.fmul(ndotl_raw, sun_vis)
+    var c_t = s.nclamp(
+        s.fdiv(s.fsub(cel_sig, s.fsub(c_th, c_fe)), s.fmul(c_fe, s.float(2.0))),
+        s.float(0.0),
+        s.float(1.0),
+    )
+    var c_step = s.fmul(s.fmul(c_t, c_t), s.fma(c_t, s.float(-2.0), s.float(3.0)))
+    var sh_r = s.fmul(cel_sh_r, cel_amb)
+    var sh_g = s.fmul(cel_sh_g, cel_amb)
+    var sh_b = s.fmul(cel_sh_b, cel_amb)
+    var cb_r = s.fma(s.fsub(s.float(1.0), sh_r), c_step, sh_r)
+    var cb_g = s.fma(s.fsub(s.float(1.0), sh_g), c_step, sh_g)
+    var cb_b = s.fma(s.fsub(s.float(1.0), sh_b), c_step, sh_b)
+    var ndv = s.nclamp(s.fneg(emit_vec3_dot(s, wn_xv, wn_yv, wn_zv, rd[0], rd[1], rd[2])), s.float(0.0), s.float(1.0))
+    var rim_f = s.fpow(s.nmax(s.fsub(s.float(1.0), ndv), s.float(1e-5)), cel_rim_pow)
+    var rim_m = s.fmul(s.select_f(s.fgt(rim_f, cel_rim_th), s.float(1.0), s.float(0.0)), c_step)
+    var key_r = s.fma(sun_r, s.float(0.3183099), hemi)
+    var key_g = s.fma(sun_g, s.float(0.3183099), hemi)
+    var key_b = s.fma(sun_b, s.float(0.3183099), hemi)
+    s.store(lit_r_v, s.fma(cel_rim_r, rim_m, s.fmul(s.fmul(ar, cb_r), s.fmul(key_r, ao_mul))))
+    s.store(lit_g_v, s.fma(cel_rim_g, rim_m, s.fmul(s.fmul(ag, cb_g), s.fmul(key_g, ao_mul))))
+    s.store(lit_b_v, s.fma(cel_rim_b, rim_m, s.fmul(s.fmul(ab, cb_b), s.fmul(key_b, ao_mul))))
+    s.end_if()
+
+    # Flint v20 #015: Clustered punctual lights (`BIND_AAA_CLUSTERS`) at parallaxed shell position
+    # `(hx_p, hy_p, hz_p)` with point & spotlight attenuation + cel-stepped ramp when NPR cel is active!
+    var cl_total = s.load_word(b_clusters, s.uint(0))
+    var cl_add_r = s.fvar(s.float(0.0))
+    var cl_add_g = s.fvar(s.float(0.0))
+    var cl_add_b = s.fvar(s.float(0.0))
+    s.begin_if(s.logical_and(s.logical_not(is_furnace), s.ine(cl_total, s.uint(0))))
+    var cl_near = s.nmax(s.float(0.01), s.load_float(b_clusters, s.uint(1)))
+    var cl_log_ratio = s.nmax(s.float(1e-4), s.load_float(b_clusters, s.uint(3)))
+    var cl_x = s.umin(
+        s.uint(UInt32(AAA_CLUSTER_X - 1)),
+        s.udiv(s.imul(px, s.uint(UInt32(AAA_CLUSTER_X))), s.umax(w_u, s.uint(1))),
+    )
+    var cl_y = s.umin(
+        s.uint(UInt32(AAA_CLUSTER_Y - 1)),
+        s.udiv(s.imul(py, s.uint(UInt32(AAA_CLUSTER_Y))), s.umax(h_u, s.uint(1))),
+    )
+    var cl_znorm = s.nclamp(
+        s.fdiv(s.log2(s.nmax(s.float(1.0), s.fdiv(z_lin, cl_near))), cl_log_ratio),
+        s.float(0.0),
+        s.float(0.9999),
+    )
+    var cl_z = s.umin(
+        s.uint(UInt32(AAA_CLUSTER_Z - 1)),
+        s.saturate_uint(s.fmul(cl_znorm, s.float(Float32(AAA_CLUSTER_Z)))),
+    )
+    var cl_id = s.iadd(
+        s.imul(cl_z, s.uint(UInt32(AAA_CLUSTER_X * AAA_CLUSTER_Y))),
+        s.iadd(s.imul(cl_y, s.uint(UInt32(AAA_CLUSTER_X))), cl_x),
+    )
+    var cl_cnt = s.umin(
+        s.uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER)),
+        s.load_word(b_clusters, s.iadd(s.uint(UInt32(AAA_CLUSTER_COUNTS_BASE)), cl_id)),
+    )
+    var cl_list = s.iadd(
+        s.uint(UInt32(AAA_CLUSTER_INDICES_BASE)),
+        s.imul(cl_id, s.uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER))),
+    )
+    var cl_cth = s.load_f(cel_thresh_v)
+    var cl_cfe = s.load_f(cel_feather_v)
+    var cl_inv_2fe = s.fdiv(s.float(1.0), s.nmax(s.float(0.002), s.fmul(cl_cfe, s.float(2.0))))
+    var cl_th_lo = s.fsub(cl_cth, cl_cfe)
+    var cl_k = s.uvar(s.uint(0))
+    s.begin_loop()
+    var ki = s.load_u(cl_k)
+    s.break_if(s.uge(ki, cl_cnt))
+    var li = s.load_word(b_clusters, s.iadd(cl_list, ki))
+    var l_off = s.iadd(
+        s.uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)),
+        s.imul(li, s.uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))),
+    )
+    var lpx = s.load_float(b_clusters, l_off)
+    var lpy = s.load_float(b_clusters, s.iadd(l_off, s.uint(1)))
+    var lpz = s.load_float(b_clusters, s.iadd(l_off, s.uint(2)))
+    var lrad = s.nmax(s.float(0.1), s.load_float(b_clusters, s.iadd(l_off, s.uint(3))))
+    var lrr = s.load_float(b_clusters, s.iadd(l_off, s.uint(4)))
+    var lrg = s.load_float(b_clusters, s.iadd(l_off, s.uint(5)))
+    var lrb = s.load_float(b_clusters, s.iadd(l_off, s.uint(6)))
+    var lkind = s.bit_and(s.load_word(b_clusters, s.iadd(l_off, s.uint(7))), s.uint(0xFF))
+    var laux_x = s.load_float(b_clusters, s.iadd(l_off, s.uint(8)))
+    var laux_y = s.load_float(b_clusters, s.iadd(l_off, s.uint(9)))
+    var laux_z = s.load_float(b_clusters, s.iadd(l_off, s.uint(10)))
+    var lp0 = s.load_float(b_clusters, s.iadd(l_off, s.uint(11)))
+    var lp1 = s.load_float(b_clusters, s.iadd(l_off, s.uint(15)))
+
+    var rlx = s.fsub(lpx, hx_p)
+    var rly = s.fsub(lpy, hy_p)
+    var rlz = s.fsub(lpz, hz_p)
+    var ld2 = s.fma(rlx, rlx, s.fma(rly, rly, s.fmul(rlz, rlz)))
+    var r2 = s.fmul(lrad, lrad)
+    s.begin_if(s.flt(ld2, r2))
+    var inv_d = s.inverse_sqrt(s.nmax(s.float(1e-6), ld2))
+    var ldx = s.fmul(rlx, inv_d)
+    var ldy = s.fmul(rly, inv_d)
+    var ldz = s.fmul(rlz, inv_d)
+    var q = s.fdiv(ld2, r2)
+    var q2 = s.nclamp(s.fsub(s.float(1.0), s.fmul(q, q)), s.float(0.0), s.float(1.0))
+    var atten_v = s.fvar(s.fdiv(s.fmul(q2, q2), s.fadd(ld2, s.float(0.25))))
+    s.begin_if(s.ieq(lkind, s.uint(AAA_LIGHT_SPOT)))
+    var cos_c = s.fneg(s.fma(ldx, laux_x, s.fma(ldy, laux_y, s.fmul(ldz, laux_z))))
+    var sw = s.nclamp(s.fmul(s.fsub(cos_c, lp0), lp1), s.float(0.0), s.float(1.0))
+    s.store(atten_v, s.fmul(s.load_f(atten_v), s.fmul(sw, sw)))
+    s.end_if()
+    var l_nd = s.nmax(s.float(0.0), emit_vec3_dot(s, wn_xv, wn_yv, wn_zv, ldx, ldy, ldz))
+    var l_pbr_k = s.fmul(l_nd, s.float(0.3183099))
+    var l_ct = s.nclamp(s.fmul(s.fsub(l_nd, cl_th_lo), cl_inv_2fe), s.float(0.0), s.float(1.0))
+    var l_cstep = s.fmul(s.fmul(l_ct, l_ct), s.fma(l_ct, s.float(-2.0), s.float(3.0)))
+    var l_cel_k = s.fmul(l_cstep, s.float(0.3183099))
+    var l_eff = s.fmul(s.select_f(is_cel, l_cel_k, l_pbr_k), s.load_f(atten_v))
+    s.store(cl_add_r, s.fma(lrr, l_eff, s.load_f(cl_add_r)))
+    s.store(cl_add_g, s.fma(lrg, l_eff, s.load_f(cl_add_g)))
+    s.store(cl_add_b, s.fma(lrb, l_eff, s.load_f(cl_add_b)))
+    s.end_if()
+    s.store(cl_k, s.iadd(ki, s.uint(1)))
+    s.end_loop()
+    s.end_if()
+
+    var lit_r = s.fma(s.fmul(ar, ao_mul), s.load_f(cl_add_r), s.load_f(lit_r_v))
+    var lit_g = s.fma(s.fmul(ag, ao_mul), s.load_f(cl_add_g), s.load_f(lit_g_v))
+    var lit_b = s.fma(s.fmul(ab, ao_mul), s.load_f(cl_add_b), s.load_f(lit_b_v))
     s.begin_if(demod_gi)
     s.store_float(b_post, post_hb, lit_r)
     s.store_float(b_post, s.iadd(post_hb, s.uint(1)), lit_g)
@@ -1452,7 +1648,6 @@ def impostor_resolve_normal_ao_shader() -> List[UInt32]:
     s.end_if()
 
     # Write parallaxed linear depth & reprojected billboard motion vectors for TSR v4 stability
-    var z_lin = s.fmul(t_shell, s.nmax(s.float(0.02), denom))
     s.store_float(b_hdr, s.iadd(hb, s.uint(3)), z_lin)
     s.store_float(b_hdr, s.iadd(hb, s.uint(4)), vel_u)
     s.store_float(b_hdr, s.iadd(hb, s.uint(5)), vel_v)

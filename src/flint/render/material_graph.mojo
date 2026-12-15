@@ -31,6 +31,7 @@ from flint.render.aaa_bsdf import (
 )
 from flint.platform.vulkan import VkSpecConstant
 from flint.render.spirv import AaaSpirvModule, MODEL_GL_COMPUTE
+from flint.render.spirv_validate import validate_spirv_module
 from flint.render.shader_dsl import (
     BindlessTex2D,
     BufferRef,
@@ -932,12 +933,18 @@ def compile_surface_material_ir[NodeT: SurfaceMaterialNode](node: NodeT, optimiz
 
 def compile_surface_material_shader[NodeT: SurfaceMaterialNode](node: NodeT) -> List[UInt32]:
     """Compiles any `SurfaceMaterialNode` graph through `ShaderIrGraph` (`ShaderIrBuilder`) into a
-    validated SPIR-V 1.5 compute evaluation kernel with `OpSpecConstant` specialization."""
+    validated SPIR-V 1.5 compute evaluation kernel with `OpSpecConstant` specialization.
+    Gates lowered SPIR-V words through `validate_spirv_module` (#004) so no unvalidated shader
+    can reach Vulkan pipeline creation."""
     var ir = compile_surface_material_ir(node, optimize=True)
     var vrep = validate_ir(ir)
     if not vrep.valid:
         return List[UInt32]()
-    return lower_ir_to_spirv(ir)
+    var spv = lower_ir_to_spirv(ir)
+    var svrep = validate_spirv_module(spv)
+    if not svrep.valid:
+        return List[UInt32]()
+    return spv^
 
 
 def surface_material_spec_constants(
