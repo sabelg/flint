@@ -67,7 +67,7 @@ from flint.physics.narrowphase import (
 from flint.assets.model import NativeMesh
 from flint.physics.poly_inertia import compute_mesh_inertia, jacobi_eig3x3
 from flint.physics.bvh import Bvh8MeshCollider, MeshTriangle, SweepHit, EDGE_ACTIVE_ALL
-from flint.physics.featherstone import FeatherstoneWorkspace, _orthonormal_basis_d
+from flint.physics.featherstone import ArticPairWorkspace, FeatherstoneWorkspace, _orthonormal_basis_d
 from flint.physics.ccd import (
     CcdHit,
     gjk_closest_points,
@@ -76,6 +76,7 @@ from flint.physics.ccd import (
 )
 from flint.physics.rca_ccd import RcaHit, swept_hull_rca, swept_support_rca
 from flint.physics.articulation import (
+    ArticulationCollider,
     FeatherstoneArticulation,
     SpatialVec6,
     Vec3d,
@@ -1608,6 +1609,7 @@ struct PhysicsWorld(Resource, Movable):
     var tet_meshes: List[TetMesh]
     var articulations: List[FeatherstoneArticulation]
     var _artic_workspaces: List[FeatherstoneWorkspace]
+    var _artic_pair_ws: ArticPairWorkspace
     var shallow_water: ShallowWaterGrid
     var shallow_water_enabled: Bool
     var wind_mirror: WindMirrorBuffer
@@ -1701,6 +1703,7 @@ struct PhysicsWorld(Resource, Movable):
         self.tet_meshes = List[TetMesh]()
         self.articulations = List[FeatherstoneArticulation]()
         self._artic_workspaces = List[FeatherstoneWorkspace]()
+        self._artic_pair_ws = ArticPairWorkspace()
         self.shallow_water = ShallowWaterGrid(16, 16, 1.0, -8.0, -8.0, 0.0, 3.0)
         self.shallow_water_enabled = False
         self.wind_mirror = WindMirrorBuffer()
@@ -3068,6 +3071,55 @@ struct PhysicsWorld(Resource, Movable):
                     position[pi] = eb_pos + eb_rot.rotate(lp1)
                     velocity[pi] = vel
 
+    @staticmethod
+    def _collide_artic_colliders(
+        col_a: ArticulationCollider,
+        pa_w: Vec3,
+        ra_w: Quat,
+        la: Int,
+        col_b: ArticulationCollider,
+        pb_w: Vec3,
+        rb_w: Quat,
+        lb: Int,
+    ) -> ContactManifold:
+        """Exact 9-way `SPHERE`/`CAPSULE`/`BOX` narrowphase between two `ArticulationCollider`s."""
+        var scm: ContactManifold
+        if col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
+            scm = collide_sphere_sphere(pa_w, Float32(col_a.radius), pb_w, Float32(col_b.radius), la, lb, Float32(0.0))
+        elif col_a.shape_kind == ARTIC_COLLIDER_BOX and col_b.shape_kind == ARTIC_COLLIDER_BOX:
+            scm = collide_box_box(pa_w, ra_w, col_a.half_extents.to_vec3(), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb)
+        elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_CAPSULE:
+            var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
+            var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
+            scm = collide_capsule_capsule(
+                pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius),
+                pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius),
+                la, lb, Float32(0.0),
+            )
+        elif col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_BOX:
+            scm = collide_sphere_box(pa_w, Float32(col_a.radius), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb, Float32(0.0))
+        elif col_a.shape_kind == ARTIC_COLLIDER_BOX and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
+            scm = collide_sphere_box(pb_w, Float32(col_b.radius), pa_w, ra_w, col_a.half_extents.to_vec3(), lb, la, Float32(0.0))
+            if scm.has_collision:
+                _negate_manifold_normals(scm)
+        elif col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_CAPSULE:
+            var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
+            scm = collide_sphere_capsule(pa_w, Float32(col_a.radius), pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius), la, lb, Float32(0.0))
+        elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
+            var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
+            scm = collide_sphere_capsule(pb_w, Float32(col_b.radius), pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius), lb, la, Float32(0.0))
+            if scm.has_collision:
+                _negate_manifold_normals(scm)
+        elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_BOX:
+            var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
+            scm = collide_capsule_box(pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb)
+        else:
+            var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
+            scm = collide_capsule_box(pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius), pa_w, ra_w, col_a.half_extents.to_vec3(), lb, la)
+            if scm.has_collision:
+                _negate_manifold_normals(scm)
+        return scm
+
     def _step_articulations_substep_coupled(
         mut self,
         sub_h: Float32,
@@ -3076,13 +3128,15 @@ struct PhysicsWorld(Resource, Movable):
     ):
         """Runs ONE substep of all active `FeatherstoneArticulation`s directly inside
         `STAGE_SUBSTEP_HOOK` (`_solve_impl`) against live sub-stepped `SolverBodies` poses,
-        orientations, velocities, and inertias (#040)."""
-        if len(self.articulations) == 0 or sub_h <= Float32(1.0e-8):
+        orientations, velocities, and inertias, including pairwise articulation-vs-articulation
+        bilateral Delassus (`G = J_A M_A^{-1} J_A^T + J_B M_B^{-1} J_B^T`) (#040)."""
+        var n_art = len(self.articulations)
+        if n_art == 0 or sub_h <= Float32(1.0e-8):
             return
         self._artic_substep_invocations += 1
         var grav_d = Vec3d(0.0, -Float64(self.gravity), 0.0)
         var sub_h_d = Float64(sub_h)
-        while len(self._artic_workspaces) < len(self.articulations):
+        while len(self._artic_workspaces) < n_art:
             self._artic_workspaces.append(FeatherstoneWorkspace())
         var default_filt = CollisionFilter(CAT_ALL, CAT_ALL, 0)
         var cand_slots = List[Int]()
@@ -3090,16 +3144,10 @@ struct PhysicsWorld(Resource, Movable):
         var scratch = _WorldNarrowphaseScratch()
         swap(scratch, self._np_scratch)
 
-        for ai in range(len(self.articulations)):
+        # Phase 1: Per-articulation kinematics + world-body & self-collision Delassus
+        for ai in range(n_art):
             var n_links = len(self.articulations[ai].links)
             if len(self.articulations[ai].colliders) == 0:
-                self._artic_workspaces[ai].save_prev_state(self.articulations[ai])
-                self._artic_workspaces[ai].step_articulation_ws(
-                    self.articulations[ai], sub_h_d, grav_d, use_step_ext=False, substeps=1
-                )
-                self.articulations[ai].record_drive_torques(
-                    self._artic_workspaces[ai].q_prev, self._artic_workspaces[ai].qd_prev, sub_h_d
-                )
                 continue
 
             self._artic_workspaces[ai].prepare_kinematics(self.articulations[ai])
@@ -3327,41 +3375,7 @@ struct PhysicsWorld(Resource, Movable):
                         ).to_vec3()
                         var ra_w = (self._artic_workspaces[ai].fk[la].E.transpose().to_quat() * col_a.local_rot).normalized()
                         var rb_w = (self._artic_workspaces[ai].fk[lb].E.transpose().to_quat() * col_b.local_rot).normalized()
-                        var scm: ContactManifold
-                        if col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
-                            scm = collide_sphere_sphere(pa_w, Float32(col_a.radius), pb_w, Float32(col_b.radius), la, lb, Float32(0.0))
-                        elif col_a.shape_kind == ARTIC_COLLIDER_BOX and col_b.shape_kind == ARTIC_COLLIDER_BOX:
-                            scm = collide_box_box(pa_w, ra_w, col_a.half_extents.to_vec3(), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb)
-                        elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_CAPSULE:
-                            var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
-                            var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
-                            scm = collide_capsule_capsule(
-                                pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius),
-                                pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius),
-                                la, lb, Float32(0.0),
-                            )
-                        elif col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_BOX:
-                            scm = collide_sphere_box(pa_w, Float32(col_a.radius), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb, Float32(0.0))
-                        elif col_a.shape_kind == ARTIC_COLLIDER_BOX and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
-                            scm = collide_sphere_box(pb_w, Float32(col_b.radius), pa_w, ra_w, col_a.half_extents.to_vec3(), lb, la, Float32(0.0))
-                            if scm.has_collision:
-                                _negate_manifold_normals(scm)
-                        elif col_a.shape_kind == ARTIC_COLLIDER_SPHERE and col_b.shape_kind == ARTIC_COLLIDER_CAPSULE:
-                            var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
-                            scm = collide_sphere_capsule(pa_w, Float32(col_a.radius), pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius), la, lb, Float32(0.0))
-                        elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_SPHERE:
-                            var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
-                            scm = collide_sphere_capsule(pb_w, Float32(col_b.radius), pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius), lb, la, Float32(0.0))
-                            if scm.has_collision:
-                                _negate_manifold_normals(scm)
-                        elif col_a.shape_kind == ARTIC_COLLIDER_CAPSULE and col_b.shape_kind == ARTIC_COLLIDER_BOX:
-                            var ax_a = ra_w.rotate(Vec3(0.0, Float32(col_a.half_extents.y), 0.0))
-                            scm = collide_capsule_box(pa_w - ax_a, pa_w + ax_a, Float32(col_a.radius), pb_w, rb_w, col_b.half_extents.to_vec3(), la, lb)
-                        else:
-                            var ax_b = rb_w.rotate(Vec3(0.0, Float32(col_b.half_extents.y), 0.0))
-                            scm = collide_capsule_box(pb_w - ax_b, pb_w + ax_b, Float32(col_b.radius), pa_w, ra_w, col_a.half_extents.to_vec3(), lb, la)
-                            if scm.has_collision:
-                                _negate_manifold_normals(scm)
+                        var scm = Self._collide_artic_colliders(col_a, pa_w, ra_w, la, col_b, pb_w, rb_w, lb)
                         if not scm.has_collision or scm.count == 0:
                             continue
                         var fric_ov = self.articulations[ai].pair_friction_override(ca, cb)
@@ -3400,9 +3414,87 @@ struct PhysicsWorld(Resource, Movable):
                         self.wake(bs_s)
                         self.apply_impulse_at(bs_s, j_body, c_sol.point_w.to_vec3())
 
+        # Phase 2: Pairwise Articulation-vs-Articulation Bilateral Delassus
+        # `G = J_A M_A^{-1} J_A^T + J_B M_B^{-1} J_B^T` (#040)
+        if n_art >= 2:
+            var pair_ws = ArticPairWorkspace()
+            swap(pair_ws, self._artic_pair_ws)
+            for ai in range(n_art):
+                var n_cols_a = len(self.articulations[ai].colliders)
+                var n_links_a = len(self.articulations[ai].links)
+                if n_cols_a == 0 or n_links_a == 0:
+                    continue
+                for bi in range(ai + 1, n_art):
+                    var n_cols_b = len(self.articulations[bi].colliders)
+                    var n_links_b = len(self.articulations[bi].links)
+                    if n_cols_b == 0 or n_links_b == 0:
+                        continue
+                    if self.articulations[ai].total_dof == 0 and self.articulations[bi].total_dof == 0:
+                        continue
+                    pair_ws.clear_contacts()
+                    for ca in range(n_cols_a):
+                        var col_a = self.articulations[ai].colliders[ca]
+                        var la = col_a.link_idx
+                        if la < 0 or la >= n_links_a:
+                            continue
+                        var pa_w = (
+                            self._artic_workspaces[ai].fk[la].r
+                            + self._artic_workspaces[ai].fk[la].E.mul_transpose_vec(col_a.local_offset)
+                        ).to_vec3()
+                        var ra_w = (self._artic_workspaces[ai].fk[la].E.transpose().to_quat() * col_a.local_rot).normalized()
+                        var rad_a = Float32(col_a.radius) + (
+                            Float32(col_a.half_extents.y) if col_a.shape_kind == ARTIC_COLLIDER_CAPSULE else Float32(0.0)
+                        )
+                        for cb in range(n_cols_b):
+                            var col_b = self.articulations[bi].colliders[cb]
+                            var lb = col_b.link_idx
+                            if lb < 0 or lb >= n_links_b:
+                                continue
+                            var pb_w = (
+                                self._artic_workspaces[bi].fk[lb].r
+                                + self._artic_workspaces[bi].fk[lb].E.mul_transpose_vec(col_b.local_offset)
+                            ).to_vec3()
+                            var rad_b = Float32(col_b.radius) + (
+                                Float32(col_b.half_extents.y) if col_b.shape_kind == ARTIC_COLLIDER_CAPSULE else Float32(0.0)
+                            )
+                            var r_sum = rad_a + rad_b
+                            if (pa_w - pb_w).length_squared() > r_sum * r_sum + Float32(1.0e-4):
+                                continue
+                            var rb_w = (self._artic_workspaces[bi].fk[lb].E.transpose().to_quat() * col_b.local_rot).normalized()
+                            var pcm = Self._collide_artic_colliders(col_a, pa_w, ra_w, la, col_b, pb_w, rb_w, lb)
+                            if not pcm.has_collision or pcm.count == 0:
+                                continue
+                            var mu_ab = sqrt(max(0.0, col_a.friction * col_b.friction))
+                            var rest_ab = max(col_a.restitution, col_b.restitution)
+                            var inv_pts_ab = 1.0 / Float64(pcm.count)
+                            for cpi in range(pcm.count):
+                                var cp = pcm.get_point(cpi)
+                                if cp.depth <= Float32(0.0):
+                                    continue
+                                var n_a = Vec3d.from_vec3(-cp.normal).normalized()
+                                var cp_w = Vec3d.from_vec3(cp.point)
+                                pair_ws.add_pair_contact(
+                                    la, lb, cp_w, n_a, Float64(cp.depth), mu_ab, rest_ab,
+                                    self._artic_workspaces[ai].fk, self._artic_workspaces[bi].fk, inv_pts_ab,
+                                )
+                    if len(pair_ws.contacts) > 0:
+                        var art_a = FeatherstoneArticulation("")
+                        var ws_a = FeatherstoneWorkspace()
+                        swap(art_a, self.articulations[ai])
+                        swap(ws_a, self._artic_workspaces[ai])
+                        _ = pair_ws.solve_pair_delassus(
+                            art_a, ws_a, self.articulations[bi], self._artic_workspaces[bi], sub_h_d, 8
+                        )
+                        swap(art_a, self.articulations[ai])
+                        swap(ws_a, self._artic_workspaces[ai])
+            swap(pair_ws, self._artic_pair_ws)
+
+        # Phase 3: Integrate all articulations via zero-alloc workspace ABA & record realized drive torques
+        for ai in range(n_art):
+            var has_cols = len(self.articulations[ai].colliders) > 0
             self._artic_workspaces[ai].save_prev_state(self.articulations[ai])
             self._artic_workspaces[ai].step_articulation_ws(
-                self.articulations[ai], sub_h_d, grav_d, use_step_ext=True, substeps=1
+                self.articulations[ai], sub_h_d, grav_d, use_step_ext=has_cols, substeps=1
             )
             self.articulations[ai].record_drive_torques(
                 self._artic_workspaces[ai].q_prev, self._artic_workspaces[ai].qd_prev, sub_h_d

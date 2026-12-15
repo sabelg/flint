@@ -16,29 +16,21 @@ MuJoCo's own frame (z up, quaternions stored xyzw here):
 local velocity; hinge: one value). `forward_kinematics(qpos)` and `body_velocities` give world body
 poses / velocities without any simulator.
 
-`MjcfArticulation.build(world, model, ...)` turns the tree into Flint `PhysicsWorld` bodies
-(y up: MuJoCo (x, y, z) -> Flint (x, z, -y)) joined by `JOINT_REVOLUTE` joints with the joint
-limits, MJCF armature as a geared rotor, frictionloss, and a joint-space PD drive per actuator
-(`set_command(targets, kp, kd)`, explicit like MuJoCo's position actuator, torque-capped by
-forcerange or `set_efforts`). Drive stiff chains with small steps and stiff joint rows: the G1
-under Metatron matches MuJoCo best at 1 kHz, 8 substeps, `joint_hertz` 2000, contact_hertz 250;
-without armature the explicit kd on light links (wrists, ankles) is unstable at 1 kHz. Jointless bodies are
-welded into their parent (composite mass, COM and inertia, re-diagonalised). Each Flint body sits
-at its link's centre of mass in the principal inertia frame. Collision geoms (contype or
-conaffinity non-zero) become compound children; cylinders become capsules. Self-collision is
-off (MuJoCo's parent/child exclusion has no Flint equivalent; enable with `self_collide`).
-Not modelled: tendons (e.g. the G1 ankle-coupling limits), slide / ball joints in the
-articulation, solref / solimp, condim, margins.
+`MjcfArticulation.build_featherstone(world, model, ...)` compiles the tree directly into a
+reduced-coordinate `FeatherstoneArticulation` hosted in `world.articulations` (y up: MuJoCo
+(x, y, z) -> Flint (x, z, -y)) with exact joint limits, MJCF armature, damping, Coulomb
+frictionloss, `<exclude>`/`<pair>` filters, and joint-space implicit PD drives per actuator
+(`set_command(targets, kp, kd)`, torque-capped by forcerange or `set_efforts`). Jointless child
+bodies become zero-DOF `ARTIC_JOINT_FIXED` links whose spatial inertias propagate cleanly into
+their parents in Featherstone ABA with zero maximal-coordinate joint drift.
 """
 
-from std.math import sqrt, sin, cos, atan2
+from std.math import sqrt
 from std.utils import StaticTuple
+from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3, Quat
 from flint.platform.os import read_bytes
 from flint.physics.world import PhysicsWorld
-from flint.physics.shapes_v5 import CompoundShape, CompoundChild
-from flint.physics.filter import CollisionFilter, CAT_DEBRIS, CAT_ALL
-from flint.physics.joints import JointDef, JOINT_REVOLUTE, twist_angle, world_axis_a
 from flint.physics.articulation import (
     ARTIC_COLLIDER_BOX,
     ARTIC_COLLIDER_CAPSULE,
@@ -260,8 +252,8 @@ def mj_quat_from_two(a: Vec3, b: Vec3) -> Quat:
 
 def mj_axis_angle(axis: Vec3, angle: Float64) -> Quat:
     var a = axis.normalized()
-    var s = Float32(sin(angle * 0.5))
-    return Quat(a.x * s, a.y * s, a.z * s, Float32(cos(angle * 0.5)))
+    var s = Float32(det_sin(angle * 0.5))
+    return Quat(a.x * s, a.y * s, a.z * s, Float32(det_cos(angle * 0.5)))
 
 
 struct Mat3(Copyable, ImplicitlyCopyable, Movable):
@@ -1300,235 +1292,43 @@ struct MjcfArticulation(Movable):
             art.ground_slot = world.add_box(Vec3(0, -0.5, 0), Vec3(50, 0.5, 50), 0.0, Quat(), friction, 0.0)
         return art^
 
-    @staticmethod
-    def build(mut world: PhysicsWorld, model: MjcfModel, friction: Float32 = 0.8, joint_hertz: Float32 = 0.0,
-              armature: Bool = True, frictionloss: Bool = True, self_collide: Bool = False,
-              ground: Bool = True, armature_scale: Float32 = 1.0) raises -> MjcfArticulation:
-        """Add the robot (at qpos0) and, with `ground`, a static ground box whose top is z = 0.
-        `joint_hertz` > 0 sets the softness of the joints' rigid rows (0: the world default)."""
-        var art = MjcfArticulation()
-        var q0 = model.qpos0()
-        var fk = model.forward_kinematics(q0)
-        var bpos = fk[0].copy()
-        var brot = fk[1].copy()
-        var nb = len(model.bodies)
-        # 1. links: every body with a joint (or a child of the world) starts one
-        art.body_link = List[Int](length=nb, fill=-1)
-        art.body_offset_pos = List[Vec3](length=nb, fill=Vec3())
-        art.body_offset_rot = List[Quat](length=nb, fill=Quat())
-        for b in range(1, nb):
-            ref body = model.bodies[b]
-            var starts = len(body.joints) > 0 or body.parent == 0
-            if len(body.joints) > 1:
-                raise Error("MJCF articulation: body " + body.name + " has several joints")
-            if starts:
-                var l = MjLink()
-                l.body = b
-                l.parent_link = art.body_link[body.parent] if body.parent > 0 else -1
-                if len(body.joints) == 1:
-                    var jk = model.joints[body.joints[0]].kind
-                    if jk == MJ_JNT_FREE:
-                        art.free_joint = body.joints[0]
-                        l.parent_link = -1
-                    elif jk == MJ_JNT_HINGE:
-                        l.mj_joint = body.joints[0]
-                    else:
-                        raise Error("MJCF articulation: only hinge and free joints are supported (" + body.name + ")")
-                art.body_link[b] = len(art.links)
-                art.links.append(l^)
-            else:
-                art.body_link[b] = art.body_link[body.parent]
-            var lb = art.links[art.body_link[b]].body
-            var inv = brot[lb].conjugate()
-            art.body_offset_pos[b] = mj_rotate(inv, bpos[b] - bpos[lb])
-            art.body_offset_rot[b] = inv.multiply(brot[b]).normalized()
-        # 2. composite inertia per link (link body frame)
-        for li in range(len(art.links)):
-            var mass = 0.0
-            var msum = Vec3()
-            for b in range(1, nb):
-                if art.body_link[b] != li or not model.bodies[b].has_inertial:
-                    continue
-                ref body = model.bodies[b]
-                var c = art.body_offset_pos[b] + mj_rotate(art.body_offset_rot[b], body.ipos)
-                mass += body.mass
-                msum = msum + c * Float32(body.mass)
-            var com = msum * Float32(1.0 / mass) if mass > 0 else Vec3()
-            var tensor = Mat3()
-            for b in range(1, nb):
-                if art.body_link[b] != li or not model.bodies[b].has_inertial:
-                    continue
-                ref body = model.bodies[b]
-                var c = art.body_offset_pos[b] + mj_rotate(art.body_offset_rot[b], body.ipos)
-                var r = Mat3.rotation(art.body_offset_rot[b].multiply(body.iquat))
-                var local = r.mul(Mat3.diag(Float64(body.inertia.x), Float64(body.inertia.y), Float64(body.inertia.z))).mul(r.transposed())
-                var dd = c - com
-                var dx = Float64(dd.x); var dy = Float64(dd.y); var dz = Float64(dd.z)
-                var pa = Mat3()
-                pa.m[0] = body.mass * (dy * dy + dz * dz); pa.m[4] = body.mass * (dx * dx + dz * dz); pa.m[8] = body.mass * (dx * dx + dy * dy)
-                pa.m[1] = -body.mass * dx * dy; pa.m[3] = pa.m[1]
-                pa.m[2] = -body.mass * dx * dz; pa.m[6] = pa.m[2]
-                pa.m[5] = -body.mass * dy * dz; pa.m[7] = pa.m[5]
-                tensor = tensor.add(local).add(pa)
-            var e = symmetric_eigen(tensor)
-            art.links[li].mass = mass
-            art.links[li].com = com
-            art.links[li].frame = e[1]
-            art.links[li].moments = Vec3(max(e[0].x, Float32(1.0e-6)), max(e[0].y, Float32(1.0e-6)), max(e[0].z, Float32(1.0e-6)))
-        # 3. Flint bodies
-        var filt = CollisionFilter(CAT_DEBRIS, CAT_ALL, 0 if self_collide else -1)
-        for li in range(len(art.links)):
-            ref l = art.links[li]
-            var lb = l.body
-            var cw = bpos[lb] + mj_rotate(brot[lb], l.com)
-            var fw = brot[lb].multiply(l.frame).normalized()
-            var inv = l.frame.conjugate()
-            var shape = CompoundShape()
-            var nchild = 0
-            for b in range(1, nb):
-                if art.body_link[b] != li:
-                    continue
-                for gi in model.bodies[b].geoms:
-                    ref g = model.geoms[gi]
-                    if not g.collides():
-                        continue
-                    # geom pose in the link's principal (Flint body) frame, MuJoCo axes
-                    var gp = art.body_offset_pos[b] + mj_rotate(art.body_offset_rot[b], g.pos)
-                    var gq = art.body_offset_rot[b].multiply(g.quat)
-                    var lp = mj_rotate(inv, gp - l.com)
-                    var lq = inv.multiply(gq).normalized()
-                    if g.kind == MJ_GEOM_SPHERE:
-                        shape.add_child(CompoundChild.sphere(lp, g.size.x))
-                        nchild += 1
-                    elif g.kind == MJ_GEOM_CAPSULE or g.kind == MJ_GEOM_CYLINDER:
-                        # Flint capsules lie along local +y; MuJoCo's along the geom's z
-                        var cq = lq.multiply(Quat(_S2, 0, 0, _S2)).normalized()
-                        shape.add_child(CompoundChild.capsule(lp, cq, g.size.x, g.size.y))
-                        nchild += 1
-                    elif g.kind == MJ_GEOM_BOX:
-                        shape.add_child(CompoundChild.box(lp, lq, g.size))
-                        nchild += 1
-            var slot: Int
-            var wpos = mj_to_flint(cw)
-            var wrot = mj_to_flint_quat(fw)
-            if nchild > 0:
-                slot = world.add_compound(wpos, shape, Float32(max(l.mass, 1.0e-3)), wrot, friction, 0.0, filt)
-            else:
-                slot = world.add_sphere(wpos, 0.01, Float32(max(l.mass, 1.0e-3)), wrot, friction, 0.0,
-                                        CollisionFilter(CAT_DEBRIS, 0, -1))
-            world.bodies[slot].mass = Float32(max(l.mass, 1.0e-3))
-            world.bodies[slot].inv_mass = 1.0 / world.bodies[slot].mass
-            # principal moments: MuJoCo frame axes -> Flint body axes are the same body axes
-            world.bodies[slot].local_inertia = l.moments
-            world.bodies[slot].linear_damping = 0.0
-            world.bodies[slot].angular_damping = 0.0
-            world.bodies[slot].can_sleep = False
-            world.bodies[slot].restitution = 0.0
-            art.links[li].slot = slot
-        # 4. joints
-        for li in range(len(art.links)):
-            var mj = art.links[li].mj_joint
-            if mj < 0:
-                if art.links[li].parent_link < 0 and art.free_joint < 0:
-                    var anchor = mj_to_flint(bpos[art.links[li].body])
-                    var jd = JointDef(JOINT_REVOLUTE, -1, art.links[li].slot, anchor, Vec3(0, 1, 0))
-                    jd.limits(0.0, 0.0)
-                    art.links[li].joint = world.add_joint(jd)
-                if art.root_link < 0:
-                    art.root_link = li
-                continue
-            ref j = model.joints[mj]
-            var lb = art.links[li].body
-            var anchor = bpos[lb] + mj_rotate(brot[lb], j.pos)
-            var axis = mj_rotate(brot[lb], j.axis)
-            var pslot = art.links[art.links[li].parent_link].slot if art.links[li].parent_link >= 0 else -1
-            var jd = JointDef(JOINT_REVOLUTE, pslot, art.links[li].slot, mj_to_flint(anchor), mj_to_flint(axis).normalized())
-            if j.limited:
-                jd.limits(Float32(j.lower), Float32(j.upper))
-            if joint_hertz > 0:
-                jd.hertz = joint_hertz
-            var ji = world.add_joint(jd)
-            if armature:
-                world.joints[ji].armature = Float32(j.armature) * armature_scale
-            if frictionloss:
-                world.joints[ji].coulomb_friction = Float32(j.frictionloss)
-            art.links[li].joint = ji
-        # 5. actuators
-        for a in model.actuators:
-            var li = art.body_link[model.joints[a.joint].body]
-            if art.links[li].mj_joint != a.joint:
-                raise Error("MJCF articulation: actuator " + a.name + " drives an unsupported joint")
-            art.act_link.append(li)
-            art.act_effort.append(Float32(a.force_upper) if a.force_limited else Float32(0))
-            var ji = art.links[li].joint
-            if a.kind == MJ_ACT_POSITION:
-                world.joints[ji].enable_motor = True
-                world.joints[ji].motor_stiffness = Float32(a.kp)
-                world.joints[ji].motor_damping = Float32(a.kv)
-                world.joints[ji].max_motor = art.act_effort[len(art.act_effort) - 1]
-        if ground:
-            art.ground_slot = world.add_box(Vec3(0, -0.5, 0), Vec3(50, 0.5, 50), 0.0, Quat(), friction, 0.0)
-        world.enable_sleeping = False
-        return art^
-
     # ------------------------------------------------------------------------------- state
 
     def set_state(self, mut world: PhysicsWorld, model: MjcfModel, qpos: List[Float64], qvel: List[Float64]):
-        """Place every link at the MuJoCo state (qpos, qvel) and sync the rotors / Featherstone state."""
-        if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
-            ref fs = world.articulations[self.featherstone_slot]
-            for li in range(len(self.links)):
-                var mj = self.links[li].mj_joint
-                if mj >= 0 and li < len(fs.links) and fs.links[li].dof == 1:
-                    var q_off = fs.links[li].q_offset
-                    if q_off >= 0 and q_off < len(fs.q):
-                        fs.q[q_off] = qpos[model.joints[mj].qpos_adr]
-                        fs.qd[q_off] = qvel[model.joints[mj].dof_adr]
-            if self.free_joint >= 0 and self.root_link >= 0 and self.root_link < len(fs.links):
-                ref rlk = fs.links[self.root_link]
-                if rlk.joint_type == ARTIC_JOINT_FREE:
-                    var qa = model.joints[self.free_joint].qpos_adr
-                    var da = model.joints[self.free_joint].dof_adr
-                    var off = rlk.q_offset
-                    if off + 5 < len(fs.q):
-                        var q_mj = Quat(
-                            Float32(qpos[qa + 4]), Float32(qpos[qa + 5]), Float32(qpos[qa + 6]), Float32(qpos[qa + 3])
-                        ).normalized()
-                        var rm = Mat3.rotation(q_mj)
-                        var E_j = Mat3d(StaticTuple[Float64, 9](
-                            rm.m[0], rm.m[3], rm.m[6],
-                            rm.m[1], rm.m[4], rm.m[7],
-                            rm.m[2], rm.m[5], rm.m[8],
-                        ))
-                        var rv = E_j.to_axis_angle_passive()
-                        fs.q[off] = rv.x; fs.q[off + 1] = rv.y; fs.q[off + 2] = rv.z
-                        fs.q[off + 3] = qpos[qa]; fs.q[off + 4] = qpos[qa + 1]; fs.q[off + 5] = qpos[qa + 2]
-                        var v_world_mj = Vec3d(qvel[da], qvel[da + 1], qvel[da + 2])
-                        var v_link = E_j.mul_vec(v_world_mj)
-                        fs.qd[off] = qvel[da + 3]; fs.qd[off + 1] = qvel[da + 4]; fs.qd[off + 2] = qvel[da + 5]
-                        fs.qd[off + 3] = v_link.x; fs.qd[off + 4] = v_link.y; fs.qd[off + 5] = v_link.z
+        """Place every link at the MuJoCo state (qpos, qvel) and sync Featherstone generalized coordinates."""
+        if self.featherstone_slot < 0 or self.featherstone_slot >= len(world.articulations):
             return
-        var fk = model.forward_kinematics(qpos)
-        var vel = model.body_velocities(qpos, qvel)
-        var fpos = fk[0].copy()
-        var frot = fk[1].copy()
-        var bv = vel[0].copy()
-        var bw = vel[1].copy()
+        ref fs = world.articulations[self.featherstone_slot]
         for li in range(len(self.links)):
-            ref l = self.links[li]
-            var b = l.body
-            var c = fpos[b] + mj_rotate(frot[b], l.com)
-            var r = frot[b].multiply(l.frame).normalized()
-            var w = bw[b]
-            var v = bv[b] + w.cross(c - fpos[b])
-            world.reset_body(l.slot, mj_to_flint(c), mj_to_flint_quat(r), mj_to_flint(v), mj_to_flint(w), True)
-            if l.mj_joint >= 0 and l.joint >= 0:
-                world.joints[l.joint].rotor_speed = Float32(qvel[model.joints[l.mj_joint].dof_adr])
-                world.joints[l.joint].axial_impulse = 0
-                world.joints[l.joint].lower_impulse = 0
-                world.joints[l.joint].upper_impulse = 0
-                world.joints[l.joint].linear_impulse = Vec3()
-                world.joints[l.joint].angular_impulse = Vec3()
+            var mj = self.links[li].mj_joint
+            if mj >= 0 and li < len(fs.links) and fs.links[li].dof == 1:
+                var q_off = fs.links[li].q_offset
+                if q_off >= 0 and q_off < len(fs.q):
+                    fs.q[q_off] = qpos[model.joints[mj].qpos_adr]
+                    fs.qd[q_off] = qvel[model.joints[mj].dof_adr]
+        if self.free_joint >= 0 and self.root_link >= 0 and self.root_link < len(fs.links):
+            ref rlk = fs.links[self.root_link]
+            if rlk.joint_type == ARTIC_JOINT_FREE:
+                var qa = model.joints[self.free_joint].qpos_adr
+                var da = model.joints[self.free_joint].dof_adr
+                var off = rlk.q_offset
+                if off + 5 < len(fs.q):
+                    var q_mj = Quat(
+                        Float32(qpos[qa + 4]), Float32(qpos[qa + 5]), Float32(qpos[qa + 6]), Float32(qpos[qa + 3])
+                    ).normalized()
+                    var rm = Mat3.rotation(q_mj)
+                    var E_j = Mat3d(StaticTuple[Float64, 9](
+                        rm.m[0], rm.m[3], rm.m[6],
+                        rm.m[1], rm.m[4], rm.m[7],
+                        rm.m[2], rm.m[5], rm.m[8],
+                    ))
+                    var rv = E_j.to_axis_angle_passive()
+                    fs.q[off] = rv.x; fs.q[off + 1] = rv.y; fs.q[off + 2] = rv.z
+                    fs.q[off + 3] = qpos[qa]; fs.q[off + 4] = qpos[qa + 1]; fs.q[off + 5] = qpos[qa + 2]
+                    var v_world_mj = Vec3d(qvel[da], qvel[da + 1], qvel[da + 2])
+                    var v_link = E_j.mul_vec(v_world_mj)
+                    fs.qd[off] = qvel[da + 3]; fs.qd[off + 1] = qvel[da + 4]; fs.qd[off + 2] = qvel[da + 5]
+                    fs.qd[off + 3] = v_link.x; fs.qd[off + 4] = v_link.y; fs.qd[off + 5] = v_link.z
 
     def link_pose(self, world: PhysicsWorld, li: Int) -> Tuple[Vec3, Quat]:
         """The link body's origin pose in MuJoCo axes."""
@@ -1539,11 +1339,7 @@ struct MjcfArticulation(Movable):
                 var r_mj = flint_to_mj_quat(fk[li].E.transpose().to_quat())
                 var p_mj = flint_to_mj(fk[li].r.to_vec3())
                 return (p_mj, r_mj)
-            return (Vec3(), Quat())
-        ref l = self.links[li]
-        var r = flint_to_mj_quat(world.bodies[l.slot].rot).multiply(l.frame.conjugate()).normalized()
-        var c = flint_to_mj(world.bodies[l.slot].pos)
-        return (c - mj_rotate(r, l.com), r)
+        return (Vec3(), Quat())
 
     def body_poses(self, world: PhysicsWorld, model: MjcfModel) -> Tuple[List[Vec3], List[Quat]]:
         """World pose of every MJCF body origin (MuJoCo axes, xyzw), body 0 = world."""
@@ -1560,116 +1356,69 @@ struct MjcfArticulation(Movable):
                     var p_mj = flint_to_mj(fk[lidx].r.to_vec3())
                     pos[b] = p_mj + mj_rotate(r_mj, self.body_offset_pos[b])
                     rot[b] = r_mj.multiply(self.body_offset_rot[b]).normalized()
-            return (pos^, rot^)
-        var lp = List[Tuple[Vec3, Quat]]()
-        for li in range(len(self.links)):
-            lp.append(self.link_pose(world, li))
-        for b in range(1, nb):
-            var t = lp[self.body_link[b]]
-            pos[b] = t[0] + mj_rotate(t[1], self.body_offset_pos[b])
-            rot[b] = t[1].multiply(self.body_offset_rot[b]).normalized()
         return (pos^, rot^)
 
     def qpos(self, world: PhysicsWorld, model: MjcfModel) -> List[Float64]:
         var q = List[Float64](length=model.nq, fill=0.0)
-        if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
-            ref fs = world.articulations[self.featherstone_slot]
-            if self.free_joint >= 0 and self.root_link >= 0 and self.root_link < len(fs.links):
-                ref rlk = fs.links[self.root_link]
-                if rlk.joint_type == ARTIC_JOINT_FREE:
-                    var a = model.joints[self.free_joint].qpos_adr
-                    var off = rlk.q_offset
-                    q[a] = fs.q[off + 3]; q[a + 1] = fs.q[off + 4]; q[a + 2] = fs.q[off + 5]
-                    var rv = Vec3d(fs.q[off], fs.q[off + 1], fs.q[off + 2])
-                    var ang = rv.length()
-                    var E_j = Mat3d.identity() if ang < 1.0e-12 else Mat3d.from_axis_angle(rv * (1.0 / ang), ang)
-                    var q_mj = E_j.transpose().to_quat()
-                    q[a + 3] = Float64(q_mj.w)
-                    q[a + 4] = Float64(q_mj.x)
-                    q[a + 5] = Float64(q_mj.y)
-                    q[a + 6] = Float64(q_mj.z)
-            for li in range(len(self.links)):
-                var mj = self.links[li].mj_joint
-                if mj >= 0 and li < len(fs.links) and fs.links[li].dof == 1:
-                    q[model.joints[mj].qpos_adr] = fs.q[fs.links[li].q_offset]
+        if self.featherstone_slot < 0 or self.featherstone_slot >= len(world.articulations):
             return q^
-        if self.free_joint >= 0:
-            var t = self.link_pose(world, self.body_link[model.joints[self.free_joint].body])
-            var a = model.joints[self.free_joint].qpos_adr
-            q[a] = Float64(t[0].x); q[a + 1] = Float64(t[0].y); q[a + 2] = Float64(t[0].z)
-            q[a + 3] = Float64(t[1].w); q[a + 4] = Float64(t[1].x); q[a + 5] = Float64(t[1].y); q[a + 6] = Float64(t[1].z)
-        for l in self.links:
-            if l.mj_joint < 0:
-                continue
-            ref jt = world.joints[l.joint]
-            var ta = world.bodies[self.links[l.parent_link].slot].rot if l.parent_link >= 0 else Quat()
-            q[model.joints[l.mj_joint].qpos_adr] = Float64(twist_angle(jt, ta, world.bodies[l.slot].rot))
+        ref fs = world.articulations[self.featherstone_slot]
+        if self.free_joint >= 0 and self.root_link >= 0 and self.root_link < len(fs.links):
+            ref rlk = fs.links[self.root_link]
+            if rlk.joint_type == ARTIC_JOINT_FREE:
+                var a = model.joints[self.free_joint].qpos_adr
+                var off = rlk.q_offset
+                q[a] = fs.q[off + 3]; q[a + 1] = fs.q[off + 4]; q[a + 2] = fs.q[off + 5]
+                var rv = Vec3d(fs.q[off], fs.q[off + 1], fs.q[off + 2])
+                var ang = rv.length()
+                var E_j = Mat3d.identity() if ang < 1.0e-12 else Mat3d.from_axis_angle(rv * (1.0 / ang), ang)
+                var q_mj = E_j.transpose().to_quat()
+                q[a + 3] = Float64(q_mj.w)
+                q[a + 4] = Float64(q_mj.x)
+                q[a + 5] = Float64(q_mj.y)
+                q[a + 6] = Float64(q_mj.z)
+        for li in range(len(self.links)):
+            var mj = self.links[li].mj_joint
+            if mj >= 0 and li < len(fs.links) and fs.links[li].dof == 1:
+                q[model.joints[mj].qpos_adr] = fs.q[fs.links[li].q_offset]
         return q^
 
     def qvel(self, world: PhysicsWorld, model: MjcfModel) -> List[Float64]:
         var v = List[Float64](length=model.nv, fill=0.0)
-        if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
-            ref fs = world.articulations[self.featherstone_slot]
-            if self.free_joint >= 0 and self.root_link >= 0 and self.root_link < len(fs.links):
-                ref rlk = fs.links[self.root_link]
-                if rlk.joint_type == ARTIC_JOINT_FREE:
-                    var a = model.joints[self.free_joint].dof_adr
-                    var off = rlk.q_offset
-                    var rv = Vec3d(fs.q[off], fs.q[off + 1], fs.q[off + 2])
-                    var ang = rv.length()
-                    var E_j = Mat3d.identity() if ang < 1.0e-12 else Mat3d.from_axis_angle(rv * (1.0 / ang), ang)
-                    var v_link = Vec3d(fs.qd[off + 3], fs.qd[off + 4], fs.qd[off + 5])
-                    var v_world_mj = E_j.mul_transpose_vec(v_link)
-                    v[a] = v_world_mj.x; v[a + 1] = v_world_mj.y; v[a + 2] = v_world_mj.z
-                    v[a + 3] = fs.qd[off]; v[a + 4] = fs.qd[off + 1]; v[a + 5] = fs.qd[off + 2]
-            for li in range(len(self.links)):
-                var mj = self.links[li].mj_joint
-                if mj >= 0 and li < len(fs.links) and fs.links[li].dof == 1:
-                    v[model.joints[mj].dof_adr] = fs.qd[fs.links[li].q_offset]
+        if self.featherstone_slot < 0 or self.featherstone_slot >= len(world.articulations):
             return v^
-        if self.free_joint >= 0:
-            var li = self.body_link[model.joints[self.free_joint].body]
-            ref l = self.links[li]
-            var t = self.link_pose(world, li)
-            var w = flint_to_mj(world.bodies[l.slot].angular_vel)
-            var vc = flint_to_mj(world.bodies[l.slot].linear_vel)
-            var c = flint_to_mj(world.bodies[l.slot].pos)
-            var vo = vc + w.cross(t[0] - c)
-            var wl = mj_rotate(t[1].conjugate(), w)
-            var a = model.joints[self.free_joint].dof_adr
-            v[a] = Float64(vo.x); v[a + 1] = Float64(vo.y); v[a + 2] = Float64(vo.z)
-            v[a + 3] = Float64(wl.x); v[a + 4] = Float64(wl.y); v[a + 5] = Float64(wl.z)
-        for l in self.links:
-            if l.mj_joint < 0:
-                continue
-            ref jt = world.joints[l.joint]
-            var ta = world.bodies[self.links[l.parent_link].slot].rot if l.parent_link >= 0 else Quat()
-            var wa = world.bodies[self.links[l.parent_link].slot].angular_vel if l.parent_link >= 0 else Vec3()
-            var axis = world_axis_a(jt, ta)
-            v[model.joints[l.mj_joint].dof_adr] = Float64(axis.dot(world.bodies[l.slot].angular_vel - wa))
+        ref fs = world.articulations[self.featherstone_slot]
+        if self.free_joint >= 0 and self.root_link >= 0 and self.root_link < len(fs.links):
+            ref rlk = fs.links[self.root_link]
+            if rlk.joint_type == ARTIC_JOINT_FREE:
+                var a = model.joints[self.free_joint].dof_adr
+                var off = rlk.q_offset
+                var rv = Vec3d(fs.q[off], fs.q[off + 1], fs.q[off + 2])
+                var ang = rv.length()
+                var E_j = Mat3d.identity() if ang < 1.0e-12 else Mat3d.from_axis_angle(rv * (1.0 / ang), ang)
+                var v_link = Vec3d(fs.qd[off + 3], fs.qd[off + 4], fs.qd[off + 5])
+                var v_world_mj = E_j.mul_transpose_vec(v_link)
+                v[a] = v_world_mj.x; v[a + 1] = v_world_mj.y; v[a + 2] = v_world_mj.z
+                v[a + 3] = fs.qd[off]; v[a + 4] = fs.qd[off + 1]; v[a + 5] = fs.qd[off + 2]
+        for li in range(len(self.links)):
+            var mj = self.links[li].mj_joint
+            if mj >= 0 and li < len(fs.links) and fs.links[li].dof == 1:
+                v[model.joints[mj].dof_adr] = fs.qd[fs.links[li].q_offset]
         return v^
 
     def set_command(self, mut world: PhysicsWorld, targets: List[Float32], kp: List[Float32], kd: List[Float32]):
         """Per actuator (model order): PD target (rad), stiffness (N m / rad), damping (N m s / rad)."""
-        if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
-            ref fs = world.articulations[self.featherstone_slot]
-            for a in range(len(self.act_fs_link)):
-                var lidx = self.act_fs_link[a]
-                if lidx >= 0 and lidx < len(fs.links):
-                    fs.links[lidx].q_target = Float64(targets[a])
-                    fs.links[lidx].qd_target = 0.0
-                    fs.links[lidx].kp = Float64(kp[a])
-                    fs.links[lidx].kd = Float64(kd[a])
-                    fs.links[lidx].max_effort = Float64(self.act_effort[a])
+        if self.featherstone_slot < 0 or self.featherstone_slot >= len(world.articulations):
             return
-        for a in range(len(self.act_link)):
-            var ji = self.links[self.act_link[a]].joint
-            world.joints[ji].enable_motor = True
-            world.joints[ji].motor_target = targets[a]
-            world.joints[ji].motor_speed = 0
-            world.joints[ji].motor_stiffness = kp[a]
-            world.joints[ji].motor_damping = kd[a]
-            world.joints[ji].max_motor = self.act_effort[a]
+        ref fs = world.articulations[self.featherstone_slot]
+        for a in range(len(self.act_fs_link)):
+            var lidx = self.act_fs_link[a]
+            if lidx >= 0 and lidx < len(fs.links):
+                fs.links[lidx].q_target = Float64(targets[a])
+                fs.links[lidx].qd_target = 0.0
+                fs.links[lidx].kp = Float64(kp[a])
+                fs.links[lidx].kd = Float64(kd[a])
+                fs.links[lidx].max_effort = Float64(self.act_effort[a])
 
     def set_efforts(mut self, effort: List[Float32]):
         """Per-actuator torque caps (N m), for files whose actuators carry no forcerange."""
@@ -1678,6 +1427,7 @@ struct MjcfArticulation(Movable):
 
     def sync_drive_torques(mut self, world: PhysicsWorld, h: Float32 = Float32(1.0 / 60.0)):
         """Copies realized per-link PD + feedforward drive torques from `world` into `self.last_drive_torque`."""
+        _ = h
         var n_links = len(self.links)
         if len(self.last_drive_torque) < n_links:
             self.last_drive_torque.resize(n_links, 0.0)
@@ -1685,14 +1435,6 @@ struct MjcfArticulation(Movable):
             ref fs = world.articulations[self.featherstone_slot]
             for li in range(n_links):
                 self.last_drive_torque[li] = fs.drive_torque(li)
-            return
-        var inv_h = Float64(1.0) / Float64(max(Float32(1.0e-6), h))
-        for li in range(n_links):
-            var ji = self.links[li].joint
-            if ji >= 0 and ji < len(world.joints):
-                self.last_drive_torque[li] = Float64(world.joints[ji].motor_impulse) * inv_h
-            else:
-                self.last_drive_torque[li] = 0.0
 
     def drive_torque(self, link_idx: Int) -> Float64:
         """Returns the last synced realized PD + feedforward drive torque on `link_idx`."""
@@ -1704,14 +1446,11 @@ struct MjcfArticulation(Movable):
         """Returns the realized PD + feedforward drive torque on `link_idx` directly from `world`."""
         if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
             return world.articulations[self.featherstone_slot].drive_torque(link_idx)
-        if link_idx >= 0 and link_idx < len(self.links):
-            var ji = self.links[link_idx].joint
-            if ji >= 0 and ji < len(world.joints):
-                return Float64(world.joints[ji].motor_impulse)
         return 0.0
 
     def drive_torque(self, world: PhysicsWorld, a: Int, h: Float32) -> Float32:
         """Actuator `a`'s realized PD + feedforward torque over the last substep of length `h`."""
+        _ = h
         if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
             ref fs = world.articulations[self.featherstone_slot]
             if a < 0 or a >= len(self.act_fs_link):
@@ -1719,5 +1458,4 @@ struct MjcfArticulation(Movable):
             var lidx = self.act_fs_link[a]
             if lidx >= 0 and lidx < len(fs.links):
                 return Float32(fs.drive_torque(lidx))
-            return Float32(0.0)
-        return world.joints[self.links[self.act_link[a]].joint].motor_impulse / h
+        return Float32(0.0)

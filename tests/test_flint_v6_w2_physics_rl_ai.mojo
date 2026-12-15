@@ -115,7 +115,8 @@ from flint.physics.articulation import (
     Vec3d,
     compile_urdf_xml,
 )
-from flint.physics.mjcf import MjcfModel, MjcfArticulation, compile_mjcf_xml
+from flint.physics.mjcf import MjcfModel, MjcfArticulation, compile_mjcf_xml, mj_axis_angle
+from flint.physics.poly_inertia import jacobi_eig3x3
 from flint.physics.broadphase import SplitBroadphaseBvh8
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.physics.character import (
@@ -140,6 +141,7 @@ from flint.procedural.sdf import SdfGraph
 from flint.procedural.sdf_gpu import (
     GpuSdfVolume,
     SDF_BRUSH_ADD,
+    SDF_GPU_CHUNK_MAX_TRIS,
     SDF_GPU_VERT_FLOATS,
 )
 from flint.assets.json import parse_json
@@ -465,10 +467,11 @@ def test_pillar2_featherstone_aba_rnea_and_xml() raises:
     var g = Vec3d(0.0, -9.81, 0.0)
 
     var tau = art.rnea_inverse_dynamics(q, qd, qdd, g)
-    var qdd_back = art.aba_forward_dynamics(q, qd, tau, g)
+    var ws_chain = FeatherstoneWorkspace()
+    ws_chain.aba_forward_dynamics_ws(art, q, qd, tau, g)
     var max_duality_err = Float64(0.0)
     for i in range(3):
-        max_duality_err = max(max_duality_err, abs(qdd_back[i] - qdd[i]))
+        max_duality_err = max(max_duality_err, abs(ws_chain.aba_qdd[i] - qdd[i]))
     assert_true(max_duality_err < Float64(1.0e-8))
 
     # 2. Zero-drift double pendulum RK4 energy conservation
@@ -1118,9 +1121,10 @@ def test_round2_cutover_physics_nav_ai_rl() raises:
     fart.q[4] = 0.6  # initial y = 0.6 m
     var qdd_des: List[Float64] = [0.2, -0.3, 0.1, 0.4, -1.2, 0.5]
     var tau_rnea = fart.rnea_inverse_dynamics(fart.q, fart.qd, qdd_des, Vec3d(0.0, -9.81, 0.0))
-    var qdd_aba = fart.aba_forward_dynamics(fart.q, fart.qd, tau_rnea, Vec3d(0.0, -9.81, 0.0))
+    var ws_fart = FeatherstoneWorkspace()
+    ws_fart.aba_forward_dynamics_ws(fart, fart.q, fart.qd, tau_rnea, Vec3d(0.0, -9.81, 0.0))
     for k in range(6):
-        assert_true(abs(qdd_aba[k] - qdd_des[k]) < 1.0e-8, "ARTIC_JOINT_FREE ABA<->RNEA duality must match < 1e-8")
+        assert_true(abs(ws_fart.aba_qdd[k] - qdd_des[k]) < 1.0e-8, "ARTIC_JOINT_FREE ABA<->RNEA duality must match < 1e-8")
     _ = fart.add_link_collider(l0, 0.25, Vec3d(), 0.05, 0.6)
     var wf = PhysicsWorld()
     _ = wf.add_box(Vec3(0.0, -0.5, 0.0), Vec3(10.0, 0.5, 10.0), Float32(0.0))
@@ -1520,8 +1524,10 @@ def test_v9_cutover_physics_artic_kcc_vehicle_rl() raises:
     assert_true(abs(z_up.x) < 1.0e-6 and abs(z_up.y - 1.0) < 1.0e-6 and abs(z_up.z) < 1.0e-6)
     var g_mj = fs.base_rot.mul_vec(Vec3d(0.0, -9.81, 0.0))
     assert_true(abs(g_mj.x) < 1.0e-6 and abs(g_mj.y) < 1.0e-6 and abs(g_mj.z + 9.81) < 1.0e-6)
-    var fk = fs.forward_kinematics()
-    var op_inv_m = fs.operational_space_inv_mass(0, fk[0].r, Vec3d(0.0, 1.0, 0.0), fk)
+    var ws_op = FeatherstoneWorkspace()
+    ws_op.prepare_kinematics(fs)
+    var p_op = ws_op.fk[0].r
+    var op_inv_m = ws_op.operational_space_inv_mass_ws(fs, 0, p_op, Vec3d(0.0, 1.0, 0.0))
     assert_true(op_inv_m > 0.0 and isfinite(op_inv_m))
 
     var pw_art = PhysicsWorld()
@@ -2150,12 +2156,12 @@ def test_v12d_cutover_ccd_featherstone_tear_shac_ai_nav_ppo() raises:
     art.qd[6] = -0.5
     var tau_test = List[Float64](length=art.total_dof, fill=0.0)
     tau_test[6] = 2.5
-    var qdd_ref = art.aba_forward_dynamics(art.q, art.qd, tau_test, Vec3d(0.0, -9.81, 0.0))
     var fs_ws = FeatherstoneWorkspace()
     fs_ws.aba_forward_dynamics_ws(art, art.q, art.qd, tau_test, Vec3d(0.0, -9.81, 0.0))
-    assert_equal(len(fs_ws.aba_qdd), len(qdd_ref))
-    for d in range(len(qdd_ref)):
-        assert_true(abs(fs_ws.aba_qdd[d] - qdd_ref[d]) < 1.0e-10, "aba_forward_dynamics_ws must match aba_forward_dynamics to <1e-10")
+    assert_equal(len(fs_ws.aba_qdd), art.total_dof)
+    var tau_check = art.rnea_inverse_dynamics(art.q, art.qd, fs_ws.aba_qdd, Vec3d(0.0, -9.81, 0.0))
+    for d in range(art.total_dof):
+        assert_true(abs(tau_check[d] - tau_test[d]) < 1.0e-9, "aba_forward_dynamics_ws must satisfy RNEA duality to <1e-9")
     assert_equal(fs_ws.aba_ws_calls, 1)
 
     # Verify articulation hitting off-center corner of dynamic box imparts BOTH linear & angular recoil!
@@ -3115,6 +3121,139 @@ def test_v16c_cutover_offcom_gjk_ccd_featherstone_kcc_sdf() raises:
     print("[PASS] v16-C Cutover: Off-COM XPBD (#037), Direct Scratch NP+GJK Rollback (#038), Angular CCD (#039), Featherstone J_a-J_b/WarmStart (#040), Parkour/KCC (#041) & D2D Async SDF (#075)")
 
 
+def test_v17c_cutover() raises:
+    # 1. #040: Zero-alloc workspace-backed RK4 & Euler `FeatherstoneArticulation.step`
+    var g = Vec3d(0.0, -9.81, 0.0)
+    var rod = SpatialInertia.from_box(Float64(1.2), Vec3d(0.05, 0.4, 0.05), Vec3d(0.0, -0.4, 0.0))
+    var x0 = SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.0, 0.0))
+    var x1 = SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.8, 0.0))
+    var pend_art = FeatherstoneArticulation("v17c_rk4_art")
+    _ = pend_art.add_link(ArticulationLink("p0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x0, rod))
+    _ = pend_art.add_link(ArticulationLink("p1", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), x1, rod))
+    pend_art.q[0] = Float64(0.85)
+    pend_art.q[1] = Float64(-0.45)
+
+    var pend_ws = pend_art.copy()
+    var ws_rk4 = FeatherstoneWorkspace()
+    var e0 = pend_art.total_energy(g)
+    for _ in range(120):
+        pend_art.step(Float64(0.005), g, substeps=1, use_rk4=True)
+        ws_rk4.step_articulation_ws(pend_ws, Float64(0.005), g, use_step_ext=False, substeps=1, use_rk4=True)
+    var e1 = pend_art.total_energy(g)
+    assert_true(abs(e1 - e0) / max(Float64(1.0), abs(e0)) < Float64(1.0e-3), "#040: workspace-backed RK4 must conserve energy")
+    assert_equal(pend_art.step_aba_calls(), 480, "#040: 120 RK4 steps must invoke _run_aba_forward_dynamics_core 480 times")
+    assert_equal(pend_art.step_buffer_allocs(), 1, "#040: RK4 scratch buffers must allocate only once across 120 steps")
+    assert_equal(ws_rk4.aba_ws_calls, 480)
+    for d in range(2):
+        assert_true(abs(pend_art.q[d] - pend_ws.q[d]) < Float64(1.0e-12), "#040: FeatherstoneArticulation.step RK4 must match FeatherstoneWorkspace RK4 bit-for-bit")
+        assert_true(abs(pend_art.qd[d] - pend_ws.qd[d]) < Float64(1.0e-12))
+
+    # 2. #040: Pairwise Articulation-vs-Articulation Bilateral Delassus (`G = J_A M_A^-1 J_A^T + J_B M_B^-1 J_B^T`)
+    var pw_pair = PhysicsWorld(gravity=Float32(0.0))
+    var bot_a = FeatherstoneArticulation("bot_a")
+    var la0 = bot_a.add_link(
+        ArticulationLink("base_a", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(4.0, 0.25))
+    )
+    _ = bot_a.add_link_collider(la0, 0.25, Vec3d(), 0.5, 0.2)
+    bot_a.q[3] = -0.22  # x = -0.22 m (overlap depth 0.06 m against bot_b at +0.22 m, sum radii 0.50 m)
+    bot_a.qd[3] = 3.0   # moving +X toward bot_b
+
+    var bot_b = FeatherstoneArticulation("bot_b")
+    var lb0 = bot_b.add_link(
+        ArticulationLink("base_b", -1, ARTIC_JOINT_FREE, Vec3d(0.0, 1.0, 0.0), SpatialTransform(), SpatialInertia.from_sphere(2.0, 0.25))
+    )
+    _ = bot_b.add_link_collider(lb0, 0.25, Vec3d(), 0.5, 0.2)
+    bot_b.q[3] = 0.22   # x = +0.22 m
+    bot_b.qd[3] = -1.0  # moving -X toward bot_a
+
+    var p_init_x = 4.0 * 3.0 + 2.0 * (-1.0)  # total X momentum = +10.0 kg*m/s
+    var idx_a = pw_pair.add_articulation(bot_a^)
+    var idx_b = pw_pair.add_articulation(bot_b^)
+    for _ in range(10):
+        pw_pair.step(Float32(1.0 / 60.0))
+    assert_true(pw_pair._artic_pair_ws.pair_solve_count > 0, "#040: pairwise articulation-vs-articulation Delassus must fire")
+    assert_true(pw_pair._artic_pair_ws.pair_contacts_solved > 0)
+    var va_x = pw_pair.articulations[idx_a].qd[3]
+    var vb_x = pw_pair.articulations[idx_b].qd[3]
+    assert_true(va_x < 2.5, "#040: heavier bot_a must slow down upon colliding with bot_b")
+    assert_true(vb_x > 1.5, "#040: lighter bot_b must rebound in +X from bilateral Delassus impulse")
+    var p_final_x = 4.0 * va_x + 2.0 * vb_x
+    assert_true(abs(p_final_x - p_init_x) < Float64(1.0e-3), "#040: bilateral Delassus must conserve linear momentum (Newton's 3rd law)")
+    var sep_x = pw_pair.articulations[idx_b].q[3] - pw_pair.articulations[idx_a].q[3]
+    assert_true(sep_x > 0.45, "#040: colliding articulations must separate cleanly without tunneling")
+
+    # 3. #075: Direct <=255-Tri Chunked VkDrawIndexedIndirectCommand + Pinned Staging + Shorter-Diagonal Quad Splits
+    var gpu_ctx17 = try_create_max_context()
+    if gpu_ctx17:
+        var sg17 = SdfGraph()
+        var r17 = sg17.sphere(Float32(0.55))
+        var vol17 = GpuSdfVolume(
+            gpu_ctx17.value(), sg17, r17, Vec3(-0.8, -0.8, -0.8), Vec3(0.8, 0.8, 0.8), Float32(0.08)
+        )
+        var d17 = vol17.extract_surface_zero_readback(None, None, None, True)
+        assert_true(d17.zero_readback_ready)
+        assert_true(d17.triangle_count > SDF_GPU_CHUNK_MAX_TRIS, "#075: test sphere must exceed 255 tris to exercise multi-chunk indirect commands")
+        var expected_chunks = (d17.triangle_count + SDF_GPU_CHUNK_MAX_TRIS - 1) // SDF_GPU_CHUNK_MAX_TRIS
+        assert_true(expected_chunks >= 2)
+        assert_equal(d17.chunk_max_tris, SDF_GPU_CHUNK_MAX_TRIS)
+        assert_equal(d17.active_indirect_chunks, expected_chunks)
+        assert_true(d17.chunk_indirect_device_ptr != 0 and d17.chunk_count_device_ptr != 0)
+        var chunk_cmds = vol17.read_chunk_indirect_commands()
+        assert_equal(len(chunk_cmds), expected_chunks)
+        var total_chunk_indices: UInt32 = 0
+        for ci in range(len(chunk_cmds)):
+            var cmd = chunk_cmds[ci]
+            assert_true(cmd[0] > UInt32(0) and cmd[0] <= UInt32(SDF_GPU_CHUNK_MAX_TRIS * 3), "#075: every indirect chunk must emit <=255 tris")
+            assert_equal(cmd[1], UInt32(1))
+            assert_equal(cmd[2], UInt32(ci * SDF_GPU_CHUNK_MAX_TRIS * 3))
+            assert_equal(cmd[3], UInt32(0))
+            assert_equal(cmd[4], UInt32(ci))
+            total_chunk_indices += cmd[0]
+        assert_equal(total_chunk_indices, UInt32(d17.triangle_count * 3))
+        # Pinned HostBuffer staging (`h_dirty_staging` / `h_dc_ids_staging`) stays zero-sync & zero-realloc across strokes
+        var syncs17 = vol17.host_sync_count
+        var allocs17 = vol17.dirty_buf_allocs
+        for k in range(5):
+            _ = vol17.apply_brush_stroke(Vec3(Float32(0.04) * Float32(k), 0.15, 0.0), Float32(0.18), Float32(0.35), SDF_BRUSH_ADD)
+            var dk17 = vol17.extract_surface_zero_readback(None, None, None, False)
+            assert_true(dk17.zero_readback_ready and dk17.host_readbacks_performed == 0)
+        assert_equal(vol17.host_sync_count, syncs17, "#075: pinned staging strokes must perform zero host syncs")
+        assert_equal(vol17.dirty_buf_allocs, allocs17, "#075: pinned staging strokes must perform zero buffer reallocs")
+        # Shorter-diagonal quad splits produce clean, finite, non-degenerate Dual Contouring triangles
+        var nm17 = vol17.to_native_mesh()
+        assert_true(len(nm17.indices) >= 3 * SDF_GPU_CHUNK_MAX_TRIS)
+        var n_tris17 = len(nm17.indices) // 3
+        var valid_tris17 = 0
+        for ti in range(n_tris17):
+            var i0 = nm17.indices[ti * 3 + 0] * 3
+            var i1 = nm17.indices[ti * 3 + 1] * 3
+            var i2 = nm17.indices[ti * 3 + 2] * 3
+            var p0 = Vec3(nm17.positions[i0], nm17.positions[i0 + 1], nm17.positions[i0 + 2])
+            var p1 = Vec3(nm17.positions[i1], nm17.positions[i1 + 1], nm17.positions[i1 + 2])
+            var p2 = Vec3(nm17.positions[i2], nm17.positions[i2 + 1], nm17.positions[i2 + 2])
+            var area2 = (p1 - p0).cross(p2 - p0).length()
+            if isfinite(area2) and area2 > Float32(1.0e-7):
+                valid_tris17 += 1
+        assert_true(valid_tris17 > (n_tris17 * 95) // 100, "#075: shorter-diagonal DC splits must yield >95% non-degenerate triangles")
+
+    # 4. #021: Deterministic `detmath` trig across physics (zero `std.math` trig in `src/flint/physics/`)
+    var rot_m = Mat3d.from_axis_angle(Vec3d(0.3, 0.7, -0.5).normalized(), Float64(1.234567))
+    var rv_back = rot_m.to_axis_angle_passive()
+    assert_true(abs(rv_back.length() - Float64(1.234567)) < Float64(1.0e-10), "#021: detmath Mat3d axis-angle roundtrip must be exact")
+    var q_mj = mj_axis_angle(Vec3(0.0, 1.0, 0.0), Float64(1.0))
+    assert_true(abs(Float64(q_mj.length()) - 1.0) < Float64(1.0e-6))
+    var eig = jacobi_eig3x3(4.0, 2.0, 3.0, 0.5, -0.25, 0.35)
+    assert_true(eig[0].x <= eig[0].y and eig[0].y <= eig[0].z and eig[0].x > Float32(1.0))
+    var c_det = TearableCloth.create_banner(Vec3(0.0, 2.0, 0.0), Float32(0.8), Float32(0.8), 3, 3)
+    c_det.build_bending_constraints(Float32(0.02))
+    assert_true(len(c_det.bends) > 0 and isfinite(c_det.bends[0].rest_angle))
+    var r_det = TearableGrappleRope.create_between(Vec3(0.0, 2.0, 0.0), Vec3(0.0, 0.5, 0.0), 4)
+    var r_nm = r_det.to_native_mesh(6)
+    assert_true(len(r_nm.positions) > 0 and isfinite(r_nm.positions[0]))
+
+    print("[PASS] v17-C Cutover: Workspace RK4 Featherstone & Pairwise Artic-vs-Artic Delassus (#040), Direct <=255-Tri Chunked Indirect & Shorter-Diag SDF (#075) & Zero std.math Trig in Physics (#021)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -3136,4 +3275,5 @@ def main() raises:
     test_v14c_cutover_traversal_substep_artic_gpu_sysid()
     test_v15c_cutover_traversal_mjcf_zeroalloc_ccd_sysid_sdf()
     test_v16c_cutover_offcom_gjk_ccd_featherstone_kcc_sdf()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (20/20)")
+    test_v17c_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (21/21)")

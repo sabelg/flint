@@ -19,8 +19,9 @@ Implements Roy Featherstone's *Rigid Body Dynamics Algorithms* (2008) in exact `
 from std.collections import List
 from std.memory import bitcast
 from std.utils import StaticTuple
-from std.math import abs, acos, cos, max, min, sin, sqrt
+from std.math import abs, max, min, sqrt
 
+from flint.core.detmath import det_acos, det_cos, det_sin
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobWriter, BlobReader, fourcc
 from flint.physics.poly_inertia import PolyInertiaResult
@@ -140,8 +141,8 @@ struct Mat3d(Copyable, ImplicitlyCopyable, Movable):
         about `axis` (Featherstone convention: `E = rot(axis, angle)^T`, i.e., passive frame rotation
         so `E * v_parent = v_child`)."""
         var u = axis_in.normalized()
-        var c = cos(angle)
-        var s = sin(angle)
+        var c = det_cos(angle)
+        var s = det_sin(angle)
         var omc = 1.0 - c
         # Active rotation R_act rotates child -> parent; passive E = R_act^T rotates parent -> child.
         # For passive rotation about u by +angle: E = c*I + (1-c)*u*u^T - s*[u]_x
@@ -219,7 +220,7 @@ struct Mat3d(Copyable, ImplicitlyCopyable, Movable):
         returns rotation vector `rv = axis * angle` in radians."""
         var tr = self.m[0] + self.m[4] + self.m[8]
         var c = max(-1.0, min(1.0, 0.5 * (tr - 1.0)))
-        var ang = acos(c)
+        var ang = det_acos(c)
         if ang < 1.0e-10:
             # Small angle: E ~= I - [rv]_x => rv_x = (E21-E12)/2, rv_y = (E02-E20)/2, rv_z = (E10-E01)/2
             # Wait: E = I - s*[u]_x -> E[5]=-s*ux, E[7]=s*ux -> ux = (E[7]-E[5])/(2s) = (E21-E12)/2?
@@ -229,7 +230,7 @@ struct Mat3d(Copyable, ImplicitlyCopyable, Movable):
                 0.5 * (self.m[6] - self.m[2]),
                 0.5 * (self.m[1] - self.m[3]),
             )
-        var s = sin(ang)
+        var s = det_sin(ang)
         if abs(s) < 1.0e-7:
             var q = self.to_quat_active()
             var v = Vec3d(Float64(q.x), Float64(q.y), Float64(q.z))
@@ -774,6 +775,393 @@ struct ArticulationCollider(Copyable, ImplicitlyCopyable, Movable):
         self.local_rot = local_rot
 
 
+struct FeatherstoneAbaScratch(Copyable, Movable):
+    """Reusable preallocated 17-buffer scratch workspace for zero-allocation O(N) Featherstone ABA."""
+    var aba_x_up: List[SpatialTransform]
+    var aba_x_w: List[SpatialTransform]
+    var aba_v: List[SpatialVec6]
+    var aba_c_bias: List[SpatialVec6]
+    var aba_i_a: List[SpatialMat6]
+    var aba_p_a: List[SpatialVec6]
+    var aba_u1: List[SpatialVec6]
+    var aba_d1: List[Float64]
+    var aba_u1_s: List[Float64]
+    var aba_u3_0: List[SpatialVec6]
+    var aba_u3_1: List[SpatialVec6]
+    var aba_u3_2: List[SpatialVec6]
+    var aba_d3_inv: List[Mat3d]
+    var aba_u3_v: List[Vec3d]
+    var aba_d6: List[SpatialMat6]
+    var aba_u6: List[SpatialVec6]
+    var aba_a: List[SpatialVec6]
+    var aba_calls: Int
+    var buffer_allocs: Int
+
+    def __init__(out self):
+        self.aba_x_up = List[SpatialTransform]()
+        self.aba_x_w = List[SpatialTransform]()
+        self.aba_v = List[SpatialVec6]()
+        self.aba_c_bias = List[SpatialVec6]()
+        self.aba_i_a = List[SpatialMat6]()
+        self.aba_p_a = List[SpatialVec6]()
+        self.aba_u1 = List[SpatialVec6]()
+        self.aba_d1 = List[Float64]()
+        self.aba_u1_s = List[Float64]()
+        self.aba_u3_0 = List[SpatialVec6]()
+        self.aba_u3_1 = List[SpatialVec6]()
+        self.aba_u3_2 = List[SpatialVec6]()
+        self.aba_d3_inv = List[Mat3d]()
+        self.aba_u3_v = List[Vec3d]()
+        self.aba_d6 = List[SpatialMat6]()
+        self.aba_u6 = List[SpatialVec6]()
+        self.aba_a = List[SpatialVec6]()
+        self.aba_calls = 0
+        self.buffer_allocs = 0
+
+    def ensure_links(mut self, n_links: Int):
+        """Sizes all 17 per-link ABA scratch buffers in-place without shrinking capacity."""
+        if len(self.aba_x_up) < n_links:
+            self.aba_x_up.resize(n_links, SpatialTransform())
+            self.aba_x_w.resize(n_links, SpatialTransform())
+            self.aba_v.resize(n_links, SpatialVec6())
+            self.aba_c_bias.resize(n_links, SpatialVec6())
+            self.aba_i_a.resize(n_links, SpatialMat6())
+            self.aba_p_a.resize(n_links, SpatialVec6())
+            self.aba_u1.resize(n_links, SpatialVec6())
+            self.aba_d1.resize(n_links, 1.0)
+            self.aba_u1_s.resize(n_links, 0.0)
+            self.aba_u3_0.resize(n_links, SpatialVec6())
+            self.aba_u3_1.resize(n_links, SpatialVec6())
+            self.aba_u3_2.resize(n_links, SpatialVec6())
+            self.aba_d3_inv.resize(n_links, Mat3d.identity())
+            self.aba_u3_v.resize(n_links, Vec3d())
+            self.aba_d6.resize(n_links, SpatialMat6())
+            self.aba_u6.resize(n_links, SpatialVec6())
+            self.aba_a.resize(n_links, SpatialVec6())
+            self.buffer_allocs += 1
+        else:
+            self.aba_x_up.shrink(n_links)
+            self.aba_x_w.shrink(n_links)
+            self.aba_v.shrink(n_links)
+            self.aba_c_bias.shrink(n_links)
+            self.aba_i_a.shrink(n_links)
+            self.aba_p_a.shrink(n_links)
+            self.aba_u1.shrink(n_links)
+            self.aba_d1.shrink(n_links)
+            self.aba_u1_s.shrink(n_links)
+            self.aba_u3_0.shrink(n_links)
+            self.aba_u3_1.shrink(n_links)
+            self.aba_u3_2.shrink(n_links)
+            self.aba_d3_inv.shrink(n_links)
+            self.aba_u3_v.shrink(n_links)
+            self.aba_d6.shrink(n_links)
+            self.aba_u6.shrink(n_links)
+            self.aba_a.shrink(n_links)
+
+
+struct FeatherstoneStepScratch(Copyable, Movable):
+    """Reusable generalized-coordinate RK4 / Euler step scratch vectors (zero per-step allocations)."""
+    var rk_q0: List[Float64]
+    var rk_qd0: List[Float64]
+    var rk_q1: List[Float64]
+    var rk_qd1: List[Float64]
+    var rk_q2: List[Float64]
+    var rk_qd2: List[Float64]
+    var rk_q3: List[Float64]
+    var rk_qd3: List[Float64]
+    var rk_k1: List[Float64]
+    var rk_k2: List[Float64]
+    var rk_k3: List[Float64]
+    var rk_k4: List[Float64]
+
+    def __init__(out self):
+        self.rk_q0 = List[Float64]()
+        self.rk_qd0 = List[Float64]()
+        self.rk_q1 = List[Float64]()
+        self.rk_qd1 = List[Float64]()
+        self.rk_q2 = List[Float64]()
+        self.rk_qd2 = List[Float64]()
+        self.rk_q3 = List[Float64]()
+        self.rk_qd3 = List[Float64]()
+        self.rk_k1 = List[Float64]()
+        self.rk_k2 = List[Float64]()
+        self.rk_k3 = List[Float64]()
+        self.rk_k4 = List[Float64]()
+
+    def ensure_dofs(mut self, total_dof: Int):
+        """Sizes reusable RK4 / Euler scratch vectors in-place without shrinking capacity."""
+        if len(self.rk_q0) < total_dof:
+            self.rk_q0.resize(total_dof, 0.0)
+            self.rk_qd0.resize(total_dof, 0.0)
+            self.rk_q1.resize(total_dof, 0.0)
+            self.rk_qd1.resize(total_dof, 0.0)
+            self.rk_q2.resize(total_dof, 0.0)
+            self.rk_qd2.resize(total_dof, 0.0)
+            self.rk_q3.resize(total_dof, 0.0)
+            self.rk_qd3.resize(total_dof, 0.0)
+            self.rk_k1.resize(total_dof, 0.0)
+            self.rk_k2.resize(total_dof, 0.0)
+            self.rk_k3.resize(total_dof, 0.0)
+            self.rk_k4.resize(total_dof, 0.0)
+        else:
+            self.rk_q0.shrink(total_dof)
+            self.rk_qd0.shrink(total_dof)
+            self.rk_q1.shrink(total_dof)
+            self.rk_qd1.shrink(total_dof)
+            self.rk_q2.shrink(total_dof)
+            self.rk_qd2.shrink(total_dof)
+            self.rk_q3.shrink(total_dof)
+            self.rk_qd3.shrink(total_dof)
+            self.rk_k1.shrink(total_dof)
+            self.rk_k2.shrink(total_dof)
+            self.rk_k3.shrink(total_dof)
+            self.rk_k4.shrink(total_dof)
+
+
+def _run_aba_forward_dynamics_core(
+    art: FeatherstoneArticulation,
+    q_vec: List[Float64],
+    qd_is_zero: Bool,
+    qd_vec: List[Float64],
+    tau_is_zero: Bool,
+    tau_vec: List[Float64],
+    gravity: Vec3d,
+    ext_forces: List[SpatialVec6],
+    implicit_dt: Float64,
+    mut scratch: FeatherstoneAbaScratch,
+    mut out_qdd: List[Float64],
+):
+    """Canonical zero-allocation 3-pass O(N) Featherstone ABA forward dynamics writing
+    generalized accelerations into `out_qdd` using `scratch`'s 17 preallocated buffers."""
+    var n = len(art.links)
+    var dof = art.total_dof
+    if len(out_qdd) < dof:
+        out_qdd.resize(dof, 0.0)
+    else:
+        out_qdd.shrink(dof)
+    for d in range(dof):
+        out_qdd[d] = 0.0
+    scratch.ensure_links(n)
+    if n == 0:
+        return
+    scratch.aba_calls += 1
+
+    var X_base = SpatialTransform(art.base_rot, art.base_pos)
+    var a_base = SpatialVec6(Vec3d(), -gravity)
+
+    # Pass 1: Kinematics, velocity product bias c_i, initial articulated inertia I_A & bias p_A
+    for i in range(n):
+        ref lk = art.links[i]
+        var X_j = art._joint_transform(i, q_vec)
+        var x_i = lk.parent_to_joint.compose(X_j)
+        scratch.aba_x_up[i] = x_i
+        var x_wi = X_base.compose(x_i) if lk.parent < 0 else scratch.aba_x_w[lk.parent].compose(x_i)
+        scratch.aba_x_w[i] = x_wi
+
+        var v_j = SpatialVec6()
+        if not qd_is_zero:
+            if lk.dof == 1:
+                v_j = art._joint_motion_subspace_1dof(i) * qd_vec[lk.q_offset]
+            elif lk.dof == 3:
+                var off = lk.q_offset
+                v_j = SpatialVec6(Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]), Vec3d())
+            elif lk.dof == 6:
+                var off = lk.q_offset
+                v_j = SpatialVec6(
+                    Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]),
+                    Vec3d(qd_vec[off + 3], qd_vec[off + 4], qd_vec[off + 5]),
+                )
+
+        if lk.parent < 0:
+            scratch.aba_v[i] = v_j
+            scratch.aba_c_bias[i] = SpatialVec6()
+        else:
+            var vi = x_i.apply_motion(scratch.aba_v[lk.parent]) + v_j
+            scratch.aba_v[i] = vi
+            scratch.aba_c_bias[i] = vi.cross_motion(v_j)
+
+        var I_mat = lk.inertia.to_mat6()
+        scratch.aba_i_a[i] = I_mat
+        var p_i = scratch.aba_v[i].cross_force(I_mat.mul_vec(scratch.aba_v[i]))
+        if i < len(ext_forces):
+            p_i = p_i - x_wi.apply_force(ext_forces[i])
+        scratch.aba_p_a[i] = p_i
+
+    # Pass 2: Backward articulated-body inertia & bias force accumulation
+    for i in range(n - 1, -1, -1):
+        ref lk = art.links[i]
+        var I_a = scratch.aba_i_a[i]
+        var p_a = scratch.aba_p_a[i]
+        if lk.dof == 0:
+            if lk.parent >= 0:
+                var p_idx = lk.parent
+                var I_parent_add = scratch.aba_x_up[i].transform_inertia_to_parent(I_a)
+                var p_parent_add = scratch.aba_x_up[i].apply_inv_force(p_a + I_a.mul_vec(scratch.aba_c_bias[i]))
+                scratch.aba_i_a[p_idx] = scratch.aba_i_a[p_idx].add(I_parent_add)
+                scratch.aba_p_a[p_idx] = scratch.aba_p_a[p_idx] + p_parent_add
+        elif lk.dof == 1:
+            var off = lk.q_offset
+            var S = art._joint_motion_subspace_1dof(i)
+            var U = I_a.mul_vec(S)
+            var d_extra = lk.armature
+            var qd_i = 0.0 if qd_is_zero else qd_vec[off]
+            var tau_i = 0.0 if tau_is_zero else tau_vec[off]
+            var tau_eff = tau_i - lk.damping * qd_i
+            if implicit_dt > 0.0:
+                var pd_tau = lk.kp * (lk.q_target - q_vec[off] - implicit_dt * qd_i) + lk.kd * (lk.qd_target - qd_i)
+                if lk.max_effort > 0.0:
+                    pd_tau = max(-lk.max_effort, min(lk.max_effort, pd_tau))
+                tau_eff += pd_tau
+                d_extra += implicit_dt * (lk.damping + lk.kd) + implicit_dt * implicit_dt * lk.kp
+            if lk.coulomb_friction > 0.0 and abs(qd_i) > 1.0e-5:
+                tau_eff -= lk.coulomb_friction * (1.0 if qd_i > 0.0 else -1.0)
+            var D = S.dot(U) + d_extra
+            if abs(D) < 1.0e-12:
+                D = 1.0e-12
+            var u_val = tau_eff - S.dot(p_a)
+            scratch.aba_u1[i] = U
+            scratch.aba_d1[i] = D
+            scratch.aba_u1_s[i] = u_val
+            if lk.parent >= 0:
+                var inv_D = 1.0 / D
+                var I_red = I_a.sub(SpatialMat6.outer_product(U, U, inv_D))
+                var p_red = p_a + I_red.mul_vec(scratch.aba_c_bias[i]) + U * (u_val * inv_D)
+                var p_idx = lk.parent
+                scratch.aba_i_a[p_idx] = scratch.aba_i_a[p_idx].add(scratch.aba_x_up[i].transform_inertia_to_parent(I_red))
+                scratch.aba_p_a[p_idx] = scratch.aba_p_a[p_idx] + scratch.aba_x_up[i].apply_inv_force(p_red)
+        elif lk.dof == 3:
+            var off = lk.q_offset
+            var s0 = SpatialVec6(Vec3d(1.0, 0.0, 0.0), Vec3d())
+            var s1 = SpatialVec6(Vec3d(0.0, 1.0, 0.0), Vec3d())
+            var s2 = SpatialVec6(Vec3d(0.0, 0.0, 1.0), Vec3d())
+            var u0 = I_a.mul_vec(s0)
+            var u1 = I_a.mul_vec(s1)
+            var u2 = I_a.mul_vec(s2)
+            var d_diag = lk.armature
+            if implicit_dt > 0.0:
+                d_diag += implicit_dt * (lk.damping + lk.kd) + implicit_dt * implicit_dt * lk.kp
+            var D3 = Mat3d.zero()
+            D3.set(0, 0, u0.w.x + d_diag); D3.set(0, 1, u1.w.x); D3.set(0, 2, u2.w.x)
+            D3.set(1, 0, u0.w.y); D3.set(1, 1, u1.w.y + d_diag); D3.set(1, 2, u2.w.y)
+            D3.set(2, 0, u0.w.z); D3.set(2, 1, u1.w.z); D3.set(2, 2, u2.w.z + d_diag)
+            var D3i = D3.inverse()
+            var qd0 = 0.0 if qd_is_zero else qd_vec[off]
+            var qd1 = 0.0 if qd_is_zero else qd_vec[off + 1]
+            var qd2 = 0.0 if qd_is_zero else qd_vec[off + 2]
+            var t0 = 0.0 if tau_is_zero else tau_vec[off]
+            var t1 = 0.0 if tau_is_zero else tau_vec[off + 1]
+            var t2 = 0.0 if tau_is_zero else tau_vec[off + 2]
+            var tau3 = Vec3d(
+                t0 - lk.damping * qd0,
+                t1 - lk.damping * qd1,
+                t2 - lk.damping * qd2,
+            )
+            if implicit_dt > 0.0 and (lk.kp > 0.0 or lk.kd > 0.0):
+                tau3 = tau3 + Vec3d(
+                    -lk.kp * (q_vec[off] + implicit_dt * qd0) - lk.kd * qd0,
+                    -lk.kp * (q_vec[off + 1] + implicit_dt * qd1) - lk.kd * qd1,
+                    -lk.kp * (q_vec[off + 2] + implicit_dt * qd2) - lk.kd * qd2,
+                )
+            var u3 = tau3 - p_a.w
+            scratch.aba_u3_0[i] = u0
+            scratch.aba_u3_1[i] = u1
+            scratch.aba_u3_2[i] = u2
+            scratch.aba_d3_inv[i] = D3i
+            scratch.aba_u3_v[i] = u3
+            if lk.parent >= 0:
+                var I_red = I_a
+                var cols: Array[SpatialVec6, 3] = [u0, u1, u2]
+                for r in range(6):
+                    for c in range(6):
+                        var sub_v = 0.0
+                        for a_k in range(3):
+                            var ua = cols[a_k].at(r)
+                            for b_k in range(3):
+                                sub_v += ua * D3i.get(a_k, b_k) * cols[b_k].at(c)
+                        I_red.set(r, c, I_a.get(r, c) - sub_v)
+                var du = D3i.mul_vec(u3)
+                var U_du = u0 * du.x + u1 * du.y + u2 * du.z
+                var p_red = p_a + I_red.mul_vec(scratch.aba_c_bias[i]) + U_du
+                var p_idx = lk.parent
+                scratch.aba_i_a[p_idx] = scratch.aba_i_a[p_idx].add(scratch.aba_x_up[i].transform_inertia_to_parent(I_red))
+                scratch.aba_p_a[p_idx] = scratch.aba_p_a[p_idx] + scratch.aba_x_up[i].apply_inv_force(p_red)
+        elif lk.dof == 6:
+            var off = lk.q_offset
+            var d_diag = lk.armature
+            if implicit_dt > 0.0:
+                d_diag += implicit_dt * lk.damping
+            var D6 = I_a
+            if d_diag > 0.0:
+                for k in range(6):
+                    D6.set(k, k, D6.get(k, k) + d_diag)
+            var tau6 = SpatialVec6()
+            if not tau_is_zero or not qd_is_zero:
+                var q0 = 0.0 if qd_is_zero else qd_vec[off]
+                var q1 = 0.0 if qd_is_zero else qd_vec[off + 1]
+                var q2 = 0.0 if qd_is_zero else qd_vec[off + 2]
+                var q3 = 0.0 if qd_is_zero else qd_vec[off + 3]
+                var q4 = 0.0 if qd_is_zero else qd_vec[off + 4]
+                var q5 = 0.0 if qd_is_zero else qd_vec[off + 5]
+                var t0 = 0.0 if tau_is_zero else tau_vec[off]
+                var t1 = 0.0 if tau_is_zero else tau_vec[off + 1]
+                var t2 = 0.0 if tau_is_zero else tau_vec[off + 2]
+                var t3 = 0.0 if tau_is_zero else tau_vec[off + 3]
+                var t4 = 0.0 if tau_is_zero else tau_vec[off + 4]
+                var t5 = 0.0 if tau_is_zero else tau_vec[off + 5]
+                tau6 = SpatialVec6(
+                    Vec3d(t0 - lk.damping * q0, t1 - lk.damping * q1, t2 - lk.damping * q2),
+                    Vec3d(t3 - lk.damping * q3, t4 - lk.damping * q4, t5 - lk.damping * q5),
+                )
+            var u6 = tau6 - p_a
+            scratch.aba_d6[i] = D6
+            scratch.aba_u6[i] = u6
+            if lk.parent >= 0:
+                var D6_inv = D6.inverse()
+                var I_red = I_a.sub(I_a.mul_mat(D6_inv.mul_mat(I_a)))
+                var p_red = p_a + I_red.mul_vec(scratch.aba_c_bias[i]) + I_a.mul_vec(D6_inv.mul_vec(u6))
+                var p_idx = lk.parent
+                scratch.aba_i_a[p_idx] = scratch.aba_i_a[p_idx].add(scratch.aba_x_up[i].transform_inertia_to_parent(I_red))
+                scratch.aba_p_a[p_idx] = scratch.aba_p_a[p_idx] + scratch.aba_x_up[i].apply_inv_force(p_red)
+
+    # Pass 3: Forward spatial accelerations & generalized qdd
+    for i in range(n):
+        ref lk = art.links[i]
+        var a_prime = (
+            scratch.aba_x_w[i].apply_motion(a_base) + scratch.aba_c_bias[i]
+            if lk.parent < 0
+            else scratch.aba_x_up[i].apply_motion(scratch.aba_a[lk.parent]) + scratch.aba_c_bias[i]
+        )
+        if lk.dof == 0:
+            scratch.aba_a[i] = a_prime
+        elif lk.dof == 1:
+            var off = lk.q_offset
+            var qdd_i = (scratch.aba_u1_s[i] - scratch.aba_u1[i].dot(a_prime)) / scratch.aba_d1[i]
+            out_qdd[off] = qdd_i
+            scratch.aba_a[i] = a_prime + art._joint_motion_subspace_1dof(i) * qdd_i
+        elif lk.dof == 3:
+            var off = lk.q_offset
+            var ua_p = Vec3d(
+                scratch.aba_u3_0[i].dot(a_prime),
+                scratch.aba_u3_1[i].dot(a_prime),
+                scratch.aba_u3_2[i].dot(a_prime),
+            )
+            var qdd3 = scratch.aba_d3_inv[i].mul_vec(scratch.aba_u3_v[i] - ua_p)
+            out_qdd[off] = qdd3.x
+            out_qdd[off + 1] = qdd3.y
+            out_qdd[off + 2] = qdd3.z
+            scratch.aba_a[i] = a_prime + SpatialVec6(qdd3, Vec3d())
+        elif lk.dof == 6:
+            var off = lk.q_offset
+            var qdd6 = scratch.aba_d6[i].solve(scratch.aba_u6[i] - scratch.aba_i_a[i].mul_vec(a_prime))
+            out_qdd[off] = qdd6.w.x
+            out_qdd[off + 1] = qdd6.w.y
+            out_qdd[off + 2] = qdd6.w.z
+            out_qdd[off + 3] = qdd6.v.x
+            out_qdd[off + 4] = qdd6.v.y
+            out_qdd[off + 5] = qdd6.v.z
+            scratch.aba_a[i] = a_prime + qdd6
+
+
 struct FeatherstoneArticulation(Copyable, Movable):
     """Reduced-coordinate multi-body tree solver implementing exact O(N) Featherstone
     Articulated Body Algorithm (ABA) forward dynamics & Recursive Newton-Euler (RNEA)
@@ -798,6 +1186,8 @@ struct FeatherstoneArticulation(Copyable, Movable):
     var pair_collider_a: List[Int]
     var pair_collider_b: List[Int]
     var pair_friction: List[Float64]
+    var _aba_scratch: FeatherstoneAbaScratch
+    var _step_scratch: FeatherstoneStepScratch
 
     def __init__(out self, name: String = "articulation"):
         self.name = name
@@ -819,6 +1209,16 @@ struct FeatherstoneArticulation(Copyable, Movable):
         self.pair_collider_a = List[Int]()
         self.pair_collider_b = List[Int]()
         self.pair_friction = List[Float64]()
+        self._aba_scratch = FeatherstoneAbaScratch()
+        self._step_scratch = FeatherstoneStepScratch()
+
+    def step_aba_calls(self) -> Int:
+        """Number of workspace-backed `_run_aba_forward_dynamics_core` invocations executed by `step()`."""
+        return self._aba_scratch.aba_calls
+
+    def step_buffer_allocs(self) -> Int:
+        """Number of scratch buffer allocations inside `self._aba_scratch` (1 on warmup, 0 on steady steps)."""
+        return self._aba_scratch.buffer_allocs
 
     def add_link(mut self, var link: ArticulationLink) -> Int:
         var idx = len(self.links)
@@ -1036,70 +1436,6 @@ struct FeatherstoneArticulation(Copyable, Movable):
         # Featherstone world-origin spatial force: [p x f; f]
         var wrench = SpatialVec6(world_point.cross(world_force), world_force)
         self.ext_forces[link_idx] = self.ext_forces[link_idx] + wrench
-
-    def apply_world_impulse(
-        mut self, link_idx: Int, world_point: Vec3d, world_impulse: Vec3d
-    ):
-        """Applies an instantaneous world-frame linear impulse at `world_point` on `link_idx`
-        via exact O(N) ABA operational-space inverse inertia (`delta_qd = M(q)^{-1} J^T j`)."""
-        if link_idx < 0 or link_idx >= len(self.links) or self.total_dof == 0:
-            return
-        var n = len(self.links)
-        var qd_zero = List[Float64](length=self.total_dof, fill=0.0)
-        var tau_zero = List[Float64](length=self.total_dof, fill=0.0)
-        var imp_forces = List[SpatialVec6](length=n, fill=SpatialVec6())
-        imp_forces[link_idx] = SpatialVec6(world_point.cross(world_impulse), world_impulse)
-        var delta_qd = self.aba_forward_dynamics(
-            self.q, qd_zero, tau_zero, Vec3d(), imp_forces, 0.0
-        )
-        for j in range(self.total_dof):
-            self.qd[j] += delta_qd[j]
-
-    def operational_space_inv_mass(
-        self,
-        link_idx: Int,
-        world_point: Vec3d,
-        unit_dir: Vec3d,
-        fk: List[SpatialTransform],
-    ) -> Float64:
-        """Exact projected operational-space inverse effective mass `n^T (J M(q)^{-1} J^T) n`
-        at `world_point` on `link_idx` along `unit_dir` via a single O(N) ABA unit test-impulse."""
-        if link_idx < 0 or link_idx >= len(self.links) or self.total_dof == 0:
-            return 0.0
-        var n = len(self.links)
-        var qd_zero = List[Float64](length=self.total_dof, fill=0.0)
-        var tau_zero = List[Float64](length=self.total_dof, fill=0.0)
-        var unit_forces = List[SpatialVec6](length=n, fill=SpatialVec6())
-        unit_forces[link_idx] = SpatialVec6(world_point.cross(unit_dir), unit_dir)
-        var dqd = self.aba_forward_dynamics(self.q, qd_zero, tau_zero, Vec3d(), unit_forces, 0.0)
-        # Propagate resulting spatial velocities dv from generalized dqd
-        var dv = List[SpatialVec6](length=n, fill=SpatialVec6())
-        for i in range(link_idx + 1):
-            ref lk = self.links[i]
-            var X_j = self._joint_transform(i, self.q)
-            var X_up = lk.parent_to_joint.compose(X_j)
-            var v_j = SpatialVec6()
-            if lk.dof == 1:
-                v_j = self._joint_motion_subspace_1dof(i) * dqd[lk.q_offset]
-            elif lk.dof == 3:
-                var off = lk.q_offset
-                v_j = SpatialVec6(Vec3d(dqd[off], dqd[off + 1], dqd[off + 2]), Vec3d())
-            elif lk.dof == 6:
-                var off = lk.q_offset
-                v_j = SpatialVec6(
-                    Vec3d(dqd[off], dqd[off + 1], dqd[off + 2]),
-                    Vec3d(dqd[off + 3], dqd[off + 4], dqd[off + 5]),
-                )
-            if lk.parent < 0:
-                dv[i] = v_j
-            else:
-                dv[i] = X_up.apply_motion(dv[lk.parent]) + v_j
-        var local_off = fk[link_idx].E.mul_vec(world_point - fk[link_idx].r)
-        var dv_pt_w = self.link_point_world_velocity(link_idx, local_off, fk, dv)
-        var inv_m = dv_pt_w.dot(unit_dir)
-        if inv_m < 1.0e-8:
-            return 1.0 / max(0.25, self.links[link_idx].inertia.mass)
-        return inv_m
 
     def link_world_velocities(self) -> List[SpatialVec6]:
         """Computes per-link spatial velocities expressed in link frames (w_link, v_link)."""
@@ -1345,242 +1681,6 @@ struct FeatherstoneArticulation(Copyable, Movable):
 
         return out_tau^
 
-    def aba_forward_dynamics(
-        self,
-        q_vec: List[Float64],
-        qd_vec: List[Float64],
-        tau_vec: List[Float64],
-        gravity: Vec3d = Vec3d(0.0, -9.81, 0.0),
-        ext_forces: List[SpatialVec6] = List[SpatialVec6](),
-        implicit_dt: Float64 = 0.0,
-    ) -> List[Float64]:
-        """Exact 3-pass O(N) Featherstone Articulated Body Algorithm (ABA) forward dynamics.
-        Supports rotor/armature inertia, viscous damping, and optional implicit PD drive
-        regularization when `implicit_dt > 0`."""
-        var n = len(self.links)
-        var out_qdd = List[Float64](length=self.total_dof, fill=0.0)
-        if n == 0:
-            return out_qdd^
-
-        var X_up = List[SpatialTransform](capacity=n)
-        var X_w = List[SpatialTransform](capacity=n)
-        var v = List[SpatialVec6](length=n, fill=SpatialVec6())
-        var c_bias = List[SpatialVec6](length=n, fill=SpatialVec6())
-        var I_A = List[SpatialMat6](capacity=n)
-        var p_A = List[SpatialVec6](length=n, fill=SpatialVec6())
-
-        # Per-link ABA scratch for Pass 2 -> Pass 3
-        var U_1 = List[SpatialVec6](length=n, fill=SpatialVec6())
-        var D_1 = List[Float64](length=n, fill=1.0)
-        var u_1 = List[Float64](length=n, fill=0.0)
-        # 3-DOF spherical scratch: U_3 columns (3 SpatialVec6), D_3_inv (Mat3d), u_3 (Vec3d)
-        var U3_0 = List[SpatialVec6](length=n, fill=SpatialVec6())
-        var U3_1 = List[SpatialVec6](length=n, fill=SpatialVec6())
-        var U3_2 = List[SpatialVec6](length=n, fill=SpatialVec6())
-        var D3_inv = List[Mat3d](length=n, fill=Mat3d.identity())
-        var u_3 = List[Vec3d](length=n, fill=Vec3d())
-        # 6-DOF free-base scratch: D_6 (6x6), u_6 (SpatialVec6)
-        var D_6 = List[SpatialMat6](length=n, fill=SpatialMat6())
-        var u_6 = List[SpatialVec6](length=n, fill=SpatialVec6())
-
-        var X_base = SpatialTransform(self.base_rot, self.base_pos)
-        var a_base = SpatialVec6(Vec3d(), -gravity)
-
-        # Pass 1: Kinematics, velocity product bias c_i, initial articulated inertia I_A & bias p_A
-        for i in range(n):
-            ref lk = self.links[i]
-            var X_j = self._joint_transform(i, q_vec)
-            var x_i = lk.parent_to_joint.compose(X_j)
-            X_up.append(x_i)
-            var x_wi = X_base.compose(x_i) if lk.parent < 0 else X_w[lk.parent].compose(x_i)
-            X_w.append(x_wi)
-
-            var v_j = SpatialVec6()
-            if lk.dof == 1:
-                v_j = self._joint_motion_subspace_1dof(i) * qd_vec[lk.q_offset]
-            elif lk.dof == 3:
-                var off = lk.q_offset
-                v_j = SpatialVec6(Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]), Vec3d())
-            elif lk.dof == 6:
-                var off = lk.q_offset
-                v_j = SpatialVec6(
-                    Vec3d(qd_vec[off], qd_vec[off + 1], qd_vec[off + 2]),
-                    Vec3d(qd_vec[off + 3], qd_vec[off + 4], qd_vec[off + 5]),
-                )
-
-            if lk.parent < 0:
-                v[i] = v_j
-                c_bias[i] = SpatialVec6()
-            else:
-                v[i] = x_i.apply_motion(v[lk.parent]) + v_j
-                c_bias[i] = v[i].cross_motion(v_j)
-
-            var I_mat = lk.inertia.to_mat6()
-            I_A.append(I_mat)
-            var p_i = v[i].cross_force(I_mat.mul_vec(v[i]))
-            if i < len(ext_forces):
-                p_i = p_i - x_wi.apply_force(ext_forces[i])
-            p_A[i] = p_i
-
-        # Pass 2: Backward articulated-body inertia & bias force accumulation
-        for i in range(n - 1, -1, -1):
-            ref lk = self.links[i]
-            var I_a = I_A[i]
-            var p_a = p_A[i]
-            if lk.dof == 0:
-                if lk.parent >= 0:
-                    var p_idx = lk.parent
-                    var I_parent_add = X_up[i].transform_inertia_to_parent(I_a)
-                    var p_parent_add = X_up[i].apply_inv_force(p_a + I_a.mul_vec(c_bias[i]))
-                    I_A[p_idx] = I_A[p_idx].add(I_parent_add)
-                    p_A[p_idx] = p_A[p_idx] + p_parent_add
-            elif lk.dof == 1:
-                var off = lk.q_offset
-                var S = self._joint_motion_subspace_1dof(i)
-                var U = I_a.mul_vec(S)
-                var d_extra = lk.armature
-                var tau_eff = tau_vec[off] - lk.damping * qd_vec[off]
-                if implicit_dt > 0.0:
-                    # Implicit PD servo & damping: D_eff = D + I_arm + h*(damping + kd) + h^2*kp
-                    var pd_tau = lk.kp * (lk.q_target - q_vec[off] - implicit_dt * qd_vec[off]) + lk.kd * (lk.qd_target - qd_vec[off])
-                    if lk.max_effort > 0.0:
-                        pd_tau = max(-lk.max_effort, min(lk.max_effort, pd_tau))
-                    tau_eff += pd_tau
-                    d_extra += implicit_dt * (lk.damping + lk.kd) + implicit_dt * implicit_dt * lk.kp
-                if lk.coulomb_friction > 0.0 and abs(qd_vec[off]) > 1.0e-5:
-                    tau_eff -= lk.coulomb_friction * (1.0 if qd_vec[off] > 0.0 else -1.0)
-                var D = S.dot(U) + d_extra
-                if abs(D) < 1.0e-12:
-                    D = 1.0e-12
-                var u_val = tau_eff - S.dot(p_a)
-                U_1[i] = U
-                D_1[i] = D
-                u_1[i] = u_val
-                if lk.parent >= 0:
-                    var inv_D = 1.0 / D
-                    var I_red = I_a.sub(SpatialMat6.outer_product(U, U, inv_D))
-                    var p_red = p_a + I_red.mul_vec(c_bias[i]) + U * (u_val * inv_D)
-                    var p_idx = lk.parent
-                    I_A[p_idx] = I_A[p_idx].add(X_up[i].transform_inertia_to_parent(I_red))
-                    p_A[p_idx] = p_A[p_idx] + X_up[i].apply_inv_force(p_red)
-            elif lk.dof == 3:
-                var off = lk.q_offset
-                var s0 = SpatialVec6(Vec3d(1.0, 0.0, 0.0), Vec3d())
-                var s1 = SpatialVec6(Vec3d(0.0, 1.0, 0.0), Vec3d())
-                var s2 = SpatialVec6(Vec3d(0.0, 0.0, 1.0), Vec3d())
-                var u0 = I_a.mul_vec(s0)
-                var u1 = I_a.mul_vec(s1)
-                var u2 = I_a.mul_vec(s2)
-                var d_diag = lk.armature
-                if implicit_dt > 0.0:
-                    d_diag += implicit_dt * (lk.damping + lk.kd) + implicit_dt * implicit_dt * lk.kp
-                var D3 = Mat3d.zero()
-                D3.set(0, 0, u0.w.x + d_diag); D3.set(0, 1, u1.w.x); D3.set(0, 2, u2.w.x)
-                D3.set(1, 0, u0.w.y); D3.set(1, 1, u1.w.y + d_diag); D3.set(1, 2, u2.w.y)
-                D3.set(2, 0, u0.w.z); D3.set(2, 1, u1.w.z); D3.set(2, 2, u2.w.z + d_diag)
-                var D3i = D3.inverse()
-                var tau3 = Vec3d(
-                    tau_vec[off] - lk.damping * qd_vec[off],
-                    tau_vec[off + 1] - lk.damping * qd_vec[off + 1],
-                    tau_vec[off + 2] - lk.damping * qd_vec[off + 2],
-                )
-                if implicit_dt > 0.0 and (lk.kp > 0.0 or lk.kd > 0.0):
-                    tau3 = tau3 + Vec3d(
-                        -lk.kp * (q_vec[off] + implicit_dt * qd_vec[off]) - lk.kd * qd_vec[off],
-                        -lk.kp * (q_vec[off + 1] + implicit_dt * qd_vec[off + 1]) - lk.kd * qd_vec[off + 1],
-                        -lk.kp * (q_vec[off + 2] + implicit_dt * qd_vec[off + 2]) - lk.kd * qd_vec[off + 2],
-                    )
-                var u3 = tau3 - p_a.w
-                U3_0[i] = u0; U3_1[i] = u1; U3_2[i] = u2
-                D3_inv[i] = D3i
-                u_3[i] = u3
-                if lk.parent >= 0:
-                    # I_red = I_a - U * D3^{-1} * U^T
-                    var I_red = I_a
-                    var cols: Array[SpatialVec6, 3] = [u0, u1, u2]
-                    for r in range(6):
-                        for c in range(6):
-                            var sub_v = 0.0
-                            for a_k in range(3):
-                                var ua = cols[a_k].at(r)
-                                for b_k in range(3):
-                                    sub_v += ua * D3i.get(a_k, b_k) * cols[b_k].at(c)
-                            I_red.set(r, c, I_a.get(r, c) - sub_v)
-                    var du = D3i.mul_vec(u3)
-                    var U_du = u0 * du.x + u1 * du.y + u2 * du.z
-                    var p_red = p_a + I_red.mul_vec(c_bias[i]) + U_du
-                    var p_idx = lk.parent
-                    I_A[p_idx] = I_A[p_idx].add(X_up[i].transform_inertia_to_parent(I_red))
-                    p_A[p_idx] = p_A[p_idx] + X_up[i].apply_inv_force(p_red)
-            elif lk.dof == 6:
-                var off = lk.q_offset
-                var d_diag = lk.armature
-                if implicit_dt > 0.0:
-                    d_diag += implicit_dt * lk.damping
-                var D6 = I_a
-                if d_diag > 0.0:
-                    for k in range(6):
-                        D6.set(k, k, D6.get(k, k) + d_diag)
-                var tau6 = SpatialVec6(
-                    Vec3d(
-                        tau_vec[off] - lk.damping * qd_vec[off],
-                        tau_vec[off + 1] - lk.damping * qd_vec[off + 1],
-                        tau_vec[off + 2] - lk.damping * qd_vec[off + 2],
-                    ),
-                    Vec3d(
-                        tau_vec[off + 3] - lk.damping * qd_vec[off + 3],
-                        tau_vec[off + 4] - lk.damping * qd_vec[off + 4],
-                        tau_vec[off + 5] - lk.damping * qd_vec[off + 5],
-                    ),
-                )
-                var u6 = tau6 - p_a
-                D_6[i] = D6
-                u_6[i] = u6
-                if lk.parent >= 0:
-                    var D6_inv = D6.inverse()
-                    var I_red = I_a.sub(I_a.mul_mat(D6_inv.mul_mat(I_a)))
-                    var p_red = p_a + I_red.mul_vec(c_bias[i]) + I_a.mul_vec(D6_inv.mul_vec(u6))
-                    var p_idx = lk.parent
-                    I_A[p_idx] = I_A[p_idx].add(X_up[i].transform_inertia_to_parent(I_red))
-                    p_A[p_idx] = p_A[p_idx] + X_up[i].apply_inv_force(p_red)
-
-        # Pass 3: Forward spatial accelerations & generalized qdd
-        var a = List[SpatialVec6](length=n, fill=SpatialVec6())
-        for i in range(n):
-            ref lk = self.links[i]
-            var a_prime = (
-                X_w[i].apply_motion(a_base) + c_bias[i]
-                if lk.parent < 0
-                else X_up[i].apply_motion(a[lk.parent]) + c_bias[i]
-            )
-            if lk.dof == 0:
-                a[i] = a_prime
-            elif lk.dof == 1:
-                var off = lk.q_offset
-                var qdd_i = (u_1[i] - U_1[i].dot(a_prime)) / D_1[i]
-                out_qdd[off] = qdd_i
-                a[i] = a_prime + self._joint_motion_subspace_1dof(i) * qdd_i
-            elif lk.dof == 3:
-                var off = lk.q_offset
-                var ua_p = Vec3d(U3_0[i].dot(a_prime), U3_1[i].dot(a_prime), U3_2[i].dot(a_prime))
-                var qdd3 = D3_inv[i].mul_vec(u_3[i] - ua_p)
-                out_qdd[off] = qdd3.x
-                out_qdd[off + 1] = qdd3.y
-                out_qdd[off + 2] = qdd3.z
-                a[i] = a_prime + SpatialVec6(qdd3, Vec3d())
-            elif lk.dof == 6:
-                var off = lk.q_offset
-                var qdd6 = D_6[i].solve(u_6[i] - I_A[i].mul_vec(a_prime))
-                out_qdd[off] = qdd6.w.x
-                out_qdd[off + 1] = qdd6.w.y
-                out_qdd[off + 2] = qdd6.w.z
-                out_qdd[off + 3] = qdd6.v.x
-                out_qdd[off + 4] = qdd6.v.y
-                out_qdd[off + 5] = qdd6.v.z
-                a[i] = a_prime + qdd6
-
-        return out_qdd^
-
     def _integrate_q_inplace(mut self, h: Float64):
         """Advances generalized coordinates `self.q` by `self.qd * h`, using exact SE(3)
         kinematics (`dr = E^T * v_link * h`, `E_next = exp(-[w_link*h]_x) * E`) for `ARTIC_JOINT_FREE`."""
@@ -1625,49 +1725,63 @@ struct FeatherstoneArticulation(Copyable, Movable):
         substeps: Int = 4,
         use_rk4: Bool = False,
     ):
-        """Advances the articulation by `dt` using `substeps` of implicit-PD semi-implicit Euler
-        (or exact 4th-order Runge-Kutta when `use_rk4=True` for symplectic/energy benchmarks)."""
+        """Zero-allocation workspace-backed articulation step using `substeps` of implicit-PD
+        semi-implicit Euler or exact 4th-order Runge-Kutta (`use_rk4=True`) routed directly
+        through `_run_aba_forward_dynamics_core`."""
         if self.total_dof == 0 or dt <= 0.0:
             return
+        var dof = self.total_dof
         var n_sub = max(1, substeps)
         var h = dt / Float64(n_sub)
+        var ws = FeatherstoneAbaScratch()
+        swap(ws, self._aba_scratch)
+        var rk = FeatherstoneStepScratch()
+        swap(rk, self._step_scratch)
+        rk.ensure_dofs(dof)
         for _ in range(n_sub):
+            for j in range(dof):
+                rk.rk_q0[j] = self.q[j]
+                rk.rk_qd0[j] = self.qd[j]
             if use_rk4:
-                var q0 = self.q.copy()
-                var qd0 = self.qd.copy()
-                var k1_v = self.aba_forward_dynamics(q0, qd0, self.tau, gravity, ext_forces, 0.0)
-                var q1 = List[Float64](capacity=self.total_dof)
-                var qd1 = List[Float64](capacity=self.total_dof)
-                for j in range(self.total_dof):
-                    q1.append(q0[j] + 0.5 * h * qd0[j])
-                    qd1.append(qd0[j] + 0.5 * h * k1_v[j])
-                var k2_v = self.aba_forward_dynamics(q1, qd1, self.tau, gravity, ext_forces, 0.0)
-                var q2 = List[Float64](capacity=self.total_dof)
-                var qd2 = List[Float64](capacity=self.total_dof)
-                for j in range(self.total_dof):
-                    q2.append(q0[j] + 0.5 * h * qd1[j])
-                    qd2.append(qd0[j] + 0.5 * h * k2_v[j])
-                var k3_v = self.aba_forward_dynamics(q2, qd2, self.tau, gravity, ext_forces, 0.0)
-                var q3 = List[Float64](capacity=self.total_dof)
-                var qd3 = List[Float64](capacity=self.total_dof)
-                for j in range(self.total_dof):
-                    q3.append(q0[j] + h * qd2[j])
-                    qd3.append(qd0[j] + h * k3_v[j])
-                var k4_v = self.aba_forward_dynamics(q3, qd3, self.tau, gravity, ext_forces, 0.0)
-                for j in range(self.total_dof):
-                    self.q[j] = q0[j] + (h / 6.0) * (qd0[j] + 2.0 * qd1[j] + 2.0 * qd2[j] + qd3[j])
-                    self.qd[j] = qd0[j] + (h / 6.0) * (k1_v[j] + 2.0 * k2_v[j] + 2.0 * k3_v[j] + k4_v[j])
-                    self.qdd[j] = k1_v[j]
-                self.record_drive_torques(q0, qd0, 0.0)
+                _run_aba_forward_dynamics_core(
+                    self, rk.rk_q0, False, rk.rk_qd0, False, self.tau, gravity, ext_forces, 0.0, ws, rk.rk_k1
+                )
+                for j in range(dof):
+                    rk.rk_q1[j] = rk.rk_q0[j] + 0.5 * h * rk.rk_qd0[j]
+                    rk.rk_qd1[j] = rk.rk_qd0[j] + 0.5 * h * rk.rk_k1[j]
+                _run_aba_forward_dynamics_core(
+                    self, rk.rk_q1, False, rk.rk_qd1, False, self.tau, gravity, ext_forces, 0.0, ws, rk.rk_k2
+                )
+                for j in range(dof):
+                    rk.rk_q2[j] = rk.rk_q0[j] + 0.5 * h * rk.rk_qd1[j]
+                    rk.rk_qd2[j] = rk.rk_qd0[j] + 0.5 * h * rk.rk_k2[j]
+                _run_aba_forward_dynamics_core(
+                    self, rk.rk_q2, False, rk.rk_qd2, False, self.tau, gravity, ext_forces, 0.0, ws, rk.rk_k3
+                )
+                for j in range(dof):
+                    rk.rk_q3[j] = rk.rk_q0[j] + h * rk.rk_qd2[j]
+                    rk.rk_qd3[j] = rk.rk_qd0[j] + h * rk.rk_k3[j]
+                _run_aba_forward_dynamics_core(
+                    self, rk.rk_q3, False, rk.rk_qd3, False, self.tau, gravity, ext_forces, 0.0, ws, rk.rk_k4
+                )
+                for j in range(dof):
+                    self.q[j] = rk.rk_q0[j] + (h / 6.0) * (
+                        rk.rk_qd0[j] + 2.0 * rk.rk_qd1[j] + 2.0 * rk.rk_qd2[j] + rk.rk_qd3[j]
+                    )
+                    self.qd[j] = rk.rk_qd0[j] + (h / 6.0) * (
+                        rk.rk_k1[j] + 2.0 * rk.rk_k2[j] + 2.0 * rk.rk_k3[j] + rk.rk_k4[j]
+                    )
+                    self.qdd[j] = rk.rk_k1[j]
+                self.record_drive_torques(rk.rk_q0, rk.rk_qd0, 0.0)
             else:
-                var q_prev = self.q.copy()
-                var qd_prev = self.qd.copy()
-                var qdd_now = self.aba_forward_dynamics(self.q, self.qd, self.tau, gravity, ext_forces, h)
-                for j in range(self.total_dof):
-                    self.qdd[j] = qdd_now[j]
-                    self.qd[j] += qdd_now[j] * h
+                _run_aba_forward_dynamics_core(
+                    self, self.q, False, self.qd, False, self.tau, gravity, ext_forces, h, ws, rk.rk_k1
+                )
+                for j in range(dof):
+                    self.qdd[j] = rk.rk_k1[j]
+                    self.qd[j] += rk.rk_k1[j] * h
                 self._integrate_q_inplace(h)
-                self.record_drive_torques(q_prev, qd_prev, h)
+                self.record_drive_torques(rk.rk_q0, rk.rk_qd0, h)
             # Hard joint limit clamping (zero drift)
             for i in range(len(self.links)):
                 ref lk = self.links[i]
@@ -1681,6 +1795,8 @@ struct FeatherstoneArticulation(Copyable, Movable):
                         self.q[off] = lk.q_max
                         if self.qd[off] > 0.0:
                             self.qd[off] = 0.0
+        swap(rk, self._step_scratch)
+        swap(ws, self._aba_scratch)
 
 
 # =========================================================================

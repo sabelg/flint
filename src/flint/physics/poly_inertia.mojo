@@ -8,9 +8,10 @@ or `BRepSolid` geometry:
   - Exact 3x3 symmetric Jacobi eigendecomposition diagonalizing `I` into
     `(principal_moments, principal_axes_quat)` with guaranteed right-handed `det(R) = +1`.
 """
-from std.math import abs, atan2, cos, sin, sqrt
+from std.math import abs, sqrt
 
 from flint.assets.model import NativeMesh
+from flint.core.detmath import det_atan2, det_cos, det_sin
 from flint.core.math import Quat, Vec3
 from flint.procedural.brep import BRepSolid, brep_to_mesh
 
@@ -130,9 +131,9 @@ def jacobi_eig3x3(
         var app = a[p * 3 + p]
         var aqq = a[q * 3 + q]
         var apq = a[p * 3 + q]
-        var phi = 0.5 * atan2(2.0 * apq, aqq - app)
-        var c = cos(phi)
-        var s = sin(phi)
+        var phi = 0.5 * det_atan2(2.0 * apq, aqq - app)
+        var c = det_cos(phi)
+        var s = det_sin(phi)
 
         # Rotate A = G^T A G
         var r = 3 - p - q

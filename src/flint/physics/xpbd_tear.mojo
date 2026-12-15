@@ -14,8 +14,9 @@ Deterministic pure-Mojo 1.2 XPBD cloth and grapple-rope solvers supporting:
 """
 from std.collections import Dict, List
 from std.utils import StaticTuple
-from std.math import abs, acos, cos, floor, isfinite, max, min, pi, sin, sqrt
+from std.math import abs, floor, isfinite, max, min, sqrt
 from flint.assets.model import NativeMesh
+from flint.core.detmath import PI, det_acos, det_cos, det_sin
 from flint.core.math import Quat, Vec2, Vec3
 from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.physics.solver_bodies import SolverBodies
@@ -920,7 +921,7 @@ struct TearableCloth(Copyable, Movable):
                         var rest_ang = Float32(0.0)
                         if l1 > Float32(1.0e-6) and l2 > Float32(1.0e-6):
                             var d_cos = max(Float32(-1.0), min(Float32(1.0), (n1 * (Float32(1.0) / l1)).dot(n2 * (Float32(1.0) / l2))))
-                            rest_ang = acos(d_cos)
+                            rest_ang = det_acos(d_cos)
                         var rdist = (p3 - p2).length()
                         self.bends.append(
                             ClothBendConstraint(shared_a, shared_b, opp_a, opp_b, rdist, rest_ang, comp, Float32(0.0), True)
@@ -1396,7 +1397,7 @@ struct TearableGrappleRope(Copyable, Movable):
         var nm = NativeMesh()
         var segs = max(4, min(16, sides))
         var r = self.radius
-        var step_ang = Float32(2.0) * Float32(pi) / Float32(segs)
+        var step_ang = Float32(2.0) * PI / Float32(segs)
         var inv_s = Float32(1.0) / Float32(segs)
 
         for ei in range(len(self.edges)):
@@ -1418,7 +1419,7 @@ struct TearableGrappleRope(Copyable, Movable):
                 var v_coord = Float32(ei + end_i) / Float32(max(1, len(self.edges)))
                 for s in range(segs):
                     var a = Float32(s) * step_ang
-                    var rn = (n0 * cos(a) + b0 * sin(a)).normalized()
+                    var rn = (n0 * det_cos(a) + b0 * det_sin(a)).normalized()
                     var vp = center + rn * r
                     nm.positions.append(vp.x)
                     nm.positions.append(vp.y)

@@ -235,12 +235,21 @@ def test_articulation() raises:
     var m = MjcfModel.parse(ROBOT)
     var w = PhysicsWorld(0.0)
     w.settings.substeps = 8
-    var art = MjcfArticulation.build(w, m, 0.8, 2000.0, True, True, False, False)
-    assert_equal(len(art.links), 3)             # the toe is welded into the shin
-    var shin = art.links[art.body_link[m.body_index("shin")]].copy()
-    assert_equal(art.body_link[m.body_index("toe")], art.body_link[m.body_index("shin")])
-    assert_true(near(shin.mass, 0.6, 1e-9))
-    assert_true(vnear(shin.com, Vec3(0, 0, Float32(-(0.5 * 0.2 + 0.1 * 0.4) / 0.6)), 1e-6))
+    var art = MjcfArticulation.build_featherstone(w, m, friction=0.8, armature_scale=1.0, ground=False)
+    assert_true(art.featherstone_slot >= 0)
+    assert_equal(len(art.links), 4)             # base(free), thigh(hinge), shin(hinge), toe(fixed welded child)
+    var shin_idx = art.body_link[m.body_index("shin")]
+    var toe_idx = art.body_link[m.body_index("toe")]
+    ref fs = w.articulations[art.featherstone_slot]
+    assert_equal(fs.links[toe_idx].dof, 0)      # toe is a 0-DOF fixed child rigidly welded to shin
+    assert_equal(fs.links[toe_idx].parent, shin_idx)
+    var total_shin_toe_mass = fs.links[shin_idx].inertia.mass + fs.links[toe_idx].inertia.mass
+    assert_true(near(total_shin_toe_mass, 0.6, 1e-9))
+    var comp_com_z = (
+        fs.links[shin_idx].inertia.mass * fs.links[shin_idx].inertia.com.z
+        + fs.links[toe_idx].inertia.mass * (fs.links[toe_idx].parent_to_joint.r.z + fs.links[toe_idx].inertia.com.z)
+    ) / total_shin_toe_mass
+    assert_true(near(comp_com_z, -(0.5 * 0.2 + 0.1 * 0.4) / 0.6, 1e-6))
     # state round trip
     var q = m.qpos0()
     q[0] = 0.5; q[1] = -0.2; q[2] = 1.3
@@ -279,7 +288,7 @@ def test_articulation() raises:
     assert_true(qt[7] < Float64(MT_PI) / 2 + 0.03 and qt[7] > 1.3)
     # the torque cap: 20 N m at most
     assert_true(abs(Float64(art.drive_torque(w, 0, Float32(0.001) / 8))) <= 20.0 + 1e-3)
-    print("  [PASS] MjcfArticulation: welded links, state round trip, PD drive, limits, torque cap")
+    print("  [PASS] MjcfArticulation (Featherstone): welded fixed link, state round trip, PD drive, limits, torque cap")
 
 
 # ----------------------------------------------------------------------------------------- 5
