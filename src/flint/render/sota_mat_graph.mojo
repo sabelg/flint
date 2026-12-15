@@ -22,19 +22,32 @@ from std.ffi import external_call
 from std.math import max, min, sqrt
 from std.memory import bitcast
 from flint.core.math import Vec3
-from flint.platform.vulkan import ACCESS_HOST_READ, ACCESS_SHADER_WRITE, PIPELINE_COMPUTE, PIPELINE_HOST
+from flint.platform.amdgpu import GpuBuffer
+from flint.platform.vulkan import (
+    ACCESS_HOST_READ,
+    ACCESS_SHADER_WRITE,
+    ACCESS_TRANSFER_READ,
+    ACCESS_TRANSFER_WRITE,
+    PIPELINE_COMPUTE,
+    PIPELINE_HOST,
+    PIPELINE_TRANSFER,
+)
 from flint.render.spirv import MODEL_GL_COMPUTE
+from flint.render.spirv_validate import validate_spirv_module
 from flint.render.shader_dsl import (
     BindlessTex2D,
     BufferRef,
-    GpuBool,
     GpuF32,
-    GpuU32,
     ShaderDsl,
+    ShaderIrGraph,
+    ShaderIrOutput,
     abs_f,
+    atan2_f,
     clamp_f,
+    lower_ir_to_spirv,
     max_f,
     select_f,
+    validate_ir,
 )
 from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, AAA_PUSH_WORDS, BIND_AAA_BINDLESS_TEX, BIND_AAA_MATERIALS, BIND_AAA_POST_SCRATCH
 from flint.render.aaa_post_tsr import AAA_POST_BLOOM_BASE
@@ -131,8 +144,7 @@ struct BrushedSpunMetalNode(SotaLayeredMaterialNode):
         var dv = inputs.uv.y() - Float32(0.5)
         var r = dsl.vec3(du, dv, dsl.f32(0.0)).length()
         # Tangential direction around the centre: angle(du, dv) + pi/2, folded into 0..pi
-        var m = dsl.raw_module()
-        var ang = GpuF32(dsl.mod_addr, m[].fatan2(dv.id, du.id))
+        var ang = atan2_f(dv, du)
         var rot_t = ang + Float32(0.5 * _PI)
         rot_t = select_f(rot_t.lt(0.0), rot_t + _PI, rot_t)
         rot_t = select_f(rot_t.ge(_PI), rot_t - _PI, rot_t)
@@ -143,13 +155,22 @@ struct BrushedSpunMetalNode(SotaLayeredMaterialNode):
         return SotaMatLayerOutputs(an, rot, tr)
 
 
-def compile_sota_layered_material_shader[NodeT: SotaLayeredMaterialNode](node: NodeT) -> List[UInt32]:
-    """Surface + layer outputs, 12 words per texel: 0..2 colour + emissive, 3 roughness, 4 metallic, 5 coat,
-    6 opacity, 7 |n_ts.z|, 8 anisotropy, 9 rotation / pi, 10 transmission, 11 coat multiplier (1)."""
-    var dsl = ShaderDsl(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=AAA_PUSH_WORDS, enable_bindless=True, ir_only=False)
-    var spec_cc = GpuBool(dsl.mod_addr, dsl.raw_module()[].spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_CLEARCOAT), True))
-    var spec_dom = GpuU32(dsl.mod_addr, dsl.raw_module()[].spec_constant_u32(Int(SOTA_MAT_GRAPH_SPEC_DOMAIN), 0))
-    var spec_lay = GpuBool(dsl.mod_addr, dsl.raw_module()[].spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_LAYERS), True))
+def compile_sota_layered_material_ir[
+    NodeT: SotaLayeredMaterialNode
+](node: NodeT, optimize: Bool = True) -> ShaderIrGraph:
+    """Compiles a `SotaLayeredMaterialNode` directly into an IR-only `ShaderIrGraph` (`ir_only=True`,
+    zero `raw_module()` escapes, native `OpSpecConstant` nodes) with optional `optimize_ir()` (#004)."""
+    var dsl = ShaderDsl(
+        MODEL_GL_COMPUTE,
+        group_width=8,
+        group_height=8,
+        push_words=AAA_PUSH_WORDS,
+        enable_bindless=True,
+        ir_only=True,
+    )
+    var spec_cc = dsl.spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_CLEARCOAT), True)
+    var spec_dom = dsl.spec_constant_u32(Int(SOTA_MAT_GRAPH_SPEC_DOMAIN), 0)
+    var spec_lay = dsl.spec_constant_bool(Int(SOTA_MAT_GRAPH_SPEC_LAYERS), True)
 
     var b_mats = dsl.buffer[MATERIAL_ASSET_WORDS](BIND_AAA_MATERIALS)
     var b_out = dsl.buffer[1](BIND_AAA_POST_SCRATCH)
@@ -206,7 +227,24 @@ def compile_sota_layered_material_shader[NodeT: SotaLayeredMaterialNode](node: N
     b_out.store_f32(o + UInt32(9), rot.get())
     b_out.store_f32(o + UInt32(10), tr.get())
     b_out.store_f32(o + UInt32(11), dsl.f32(1.0))
-    return dsl.finish()
+    var empty_outs = List[ShaderIrOutput]()
+    var ir = dsl.build_ir("sota_layered_material", empty_outs)
+    if optimize:
+        _ = ir.optimize_ir()
+    return ir^
+
+
+def compile_sota_layered_material_shader[NodeT: SotaLayeredMaterialNode](node: NodeT) -> List[UInt32]:
+    """Surface + layer outputs, 12 words per texel: 0..2 colour + emissive, 3 roughness, 4 metallic, 5 coat,
+    6 opacity, 7 |n_ts.z|, 8 anisotropy, 9 rotation / pi, 10 transmission, 11 coat multiplier (1).
+    Compiles through `ShaderDsl(ir_only=True)` + `optimize_ir()` and gates output via `validate_spirv_module`."""
+    var ir = compile_sota_layered_material_ir(node, optimize=True)
+    if not validate_ir(ir).valid:
+        return List[UInt32]()
+    var spv = lower_ir_to_spirv(ir)
+    if not validate_spirv_module(spv).valid:
+        return List[UInt32]()
+    return spv^
 
 
 struct SotaMatGraphBake(Copyable, Movable):
@@ -248,7 +286,12 @@ def sota_mat_graph_eval[NodeT: SotaLayeredMaterialNode](
         return out^
     var off = AAA_POST_BLOOM_BASE
     var words = tex_dim * tex_dim * SOTA_MAT_GRAPH_TEXEL_WORDS
-    if (off + words) * 4 > r.buf_post_scratch.size or not r.vk.begin_commands(0):
+    var bytes = words * 4
+    var need_staging = r.buf_post_scratch.cpu_address == 0
+    var rb = r.vk.create_buffer(bytes, local=False, cpu_reads=True) if need_staging else GpuBuffer()
+    if (off + words) * 4 > r.buf_post_scratch.size or (need_staging and rb.cpu_address == 0) or not r.vk.begin_commands(0):
+        if rb.vk_buffer != 0:
+            r.vk.destroy_buffer(rb)
         r.vk.destroy_pipeline(pipe)
         return out^
     var push = List[UInt32](length=16, fill=0)
@@ -259,15 +302,25 @@ def sota_mat_graph_eval[NodeT: SotaLayeredMaterialNode](
     push[4] = UInt32(off)
     push[5] = bitcast[DType.uint32](world_y_scale)
     r.vk.dispatch_aaa(0, pipe, r.pipe_layout, r.desc_sets[0], push, (tex_dim + 7) // 8, (tex_dim + 7) // 8)
-    r.vk.memory_barrier2(0, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
+    if need_staging:
+        r.vk.memory_barrier2(0, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_READ))
+        r.vk.copy_buffer(0, r.buf_post_scratch, off * 4, rb, 0, bytes)
+        r.vk.memory_barrier2(0, PIPELINE_TRANSFER, Int(ACCESS_TRANSFER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
+    else:
+        r.vk.memory_barrier2(0, PIPELINE_COMPUTE, Int(ACCESS_SHADER_WRITE), PIPELINE_HOST, Int(ACCESS_HOST_READ))
     var f = r.vk.submit(0)
     if f != 0:
         _ = r.vk.wait(f)
     r.vk.destroy_pipeline(pipe)
     if f == 0:
+        if rb.vk_buffer != 0:
+            r.vk.destroy_buffer(rb)
         return out^
     out.texels = List[Float32](length=words, fill=0.0)
-    _ = external_call["memcpy", Int](Int(out.texels.unsafe_ptr()), r.buf_post_scratch.cpu_address + off * 4, words * 4)
+    var src_addr = rb.cpu_address if need_staging else (r.buf_post_scratch.cpu_address + off * 4)
+    _ = external_call["memcpy", Int](Int(out.texels.unsafe_ptr()), src_addr, bytes)
+    if rb.vk_buffer != 0:
+        r.vk.destroy_buffer(rb)
     out.dim = tex_dim
     for p in range(tex_dim * tex_dim):
         out.max_aniso = max(out.max_aniso, out.texels[p * SOTA_MAT_GRAPH_TEXEL_WORDS + 8])

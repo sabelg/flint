@@ -2960,6 +2960,253 @@ def test_pillar18_v18a_deep_render_9_of_10() raises:
     print("  [PASS] Pillar 18: v18-A Deep 9/10 Wave (#003 #007 #010 #016 #017 #075 #079)")
 
 
+def test_pillar19_v19a_render_9_of_10_recovery() raises:
+    from flint.assets.model import NativeMesh
+    from flint.render.sota_mat_graph import (
+        BrushedSpunMetalNode,
+        SotaMatGraphSpec,
+        compile_sota_layered_material_shader,
+        sota_mat_graph_eval,
+    )
+    from flint.render.aaa_post_tsr import (
+        BIND_TSR4_OIT,
+        TSR4_STORAGE_COUNT,
+        aaa_tsr_v4_pack_inputs_shader,
+    )
+    from flint.render.aaa_foliage_field import (
+        BIND_FOLIAGE_CLUSTERS,
+        BIND_FOLIAGE_VSM_ATLAS,
+        FOLIAGE_STORAGE_COUNT,
+        FoliageFieldConfig,
+        FoliageFieldSystem,
+        foliage_cel_table_slot,
+        foliage_forward_fragment_shader,
+    )
+    from flint.render.aaa_clustered_lights import AaaClusterLight
+    from flint.render.aaa_renderer import aaa_sdf_chunk_offset_patch_shader
+    from flint.render.octa_impostor import bake_octa_impostor_atlas
+    from flint.render.sota_gi_core import SOTA_GI_MODE_PATH, SOTA_GI_MODE_WRC
+
+    # 1. #079: Alpha-cutout sprig atlas + tangent-space normal atlas sampling in `bake_octa_impostor_atlas`
+    var quad = NativeMesh()
+    quad.name = "sprig_card"
+    quad.positions = [
+        Float32(-1.0), Float32(-1.0), Float32(0.0),
+        Float32(1.0), Float32(-1.0), Float32(0.0),
+        Float32(1.0), Float32(1.0), Float32(0.0),
+        Float32(-1.0), Float32(1.0), Float32(0.0),
+    ]
+    quad.normals = [
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    quad.texcoords = [
+        Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0),
+        Float32(1.0), Float32(1.0),
+        Float32(0.0), Float32(1.0),
+    ]
+    quad.indices = [0, 1, 2, 0, 2, 3]
+    var aw = 16
+    var ah = 16
+    var sprig_alb = List[UInt8](length=aw * ah * 4, fill=UInt8(0))
+    var sprig_nrm = List[UInt8](length=aw * ah * 4, fill=UInt8(0))
+    for y in range(ah):
+        for x in range(aw):
+            var off = (y * aw + x) * 4
+            var inside = x >= 4 and x < 12 and y >= 4 and y < 12
+            if inside:
+                sprig_alb[off + 0] = UInt8(36)
+                sprig_alb[off + 1] = UInt8(215)
+                sprig_alb[off + 2] = UInt8(54)
+                sprig_alb[off + 3] = UInt8(255)
+            # Tilted tangent-space normal (+X/+Z tilt)
+            sprig_nrm[off + 0] = UInt8(230)
+            sprig_nrm[off + 1] = UInt8(128)
+            sprig_nrm[off + 2] = UInt8(210)
+            sprig_nrm[off + 3] = UInt8(255)
+    var atlas_solid = bake_octa_impostor_atlas(quad, grid_n=4, cell_res=24, name="solid_quad", base_color=Vec3(1.0, 1.0, 1.0))
+    var atlas_cutout = bake_octa_impostor_atlas(
+        quad,
+        grid_n=4,
+        cell_res=24,
+        name="sprig_cutout",
+        base_color=Vec3(1.0, 1.0, 1.0),
+        albedo_atlas_rgba=sprig_alb,
+        atlas_w=aw,
+        atlas_h=ah,
+        alpha_cutoff=Float32(0.35),
+    )
+    var atlas_cutout_nrm = bake_octa_impostor_atlas(
+        quad,
+        grid_n=4,
+        cell_res=24,
+        name="sprig_cutout_nrm",
+        base_color=Vec3(1.0, 1.0, 1.0),
+        albedo_atlas_rgba=sprig_alb,
+        atlas_w=aw,
+        atlas_h=ah,
+        alpha_cutoff=Float32(0.35),
+        normal_atlas_rgba=sprig_nrm,
+    )
+    assert_true(
+        atlas_cutout.covered_texels > 0 and atlas_cutout.covered_texels < atlas_solid.covered_texels,
+        "v19 #079: alpha-cutout sprig atlas discarded transparent card border texels",
+    )
+    var found_green = False
+    var found_nrm_shift = False
+    for ti in range(len(atlas_cutout.albedo_ao)):
+        var cov_a = (atlas_cutout.depth_cov[ti] >> UInt32(24)) & UInt32(0xFF)
+        if cov_a > UInt32(128):
+            var ar = (atlas_cutout.albedo_ao[ti] >> UInt32(16)) & UInt32(0xFF)
+            var ag = (atlas_cutout.albedo_ao[ti] >> UInt32(8)) & UInt32(0xFF)
+            var ab = atlas_cutout.albedo_ao[ti] & UInt32(0xFF)
+            if ag > ar + UInt32(60) and ag > ab + UInt32(60):
+                found_green = True
+            if atlas_cutout_nrm.normal_spread[ti] != atlas_cutout.normal_spread[ti]:
+                found_nrm_shift = True
+    assert_true(found_green, "v19 #079: sprig atlas shaded green albedo into covered impostor texels")
+    assert_true(found_nrm_shift, "v19 #079: tangent-space normal_atlas_rgba perturbed baked impostor normals")
+
+    # 2. Static invariants for #004, #007, #015, #075
+    assert_equal(TSR4_STORAGE_COUNT, 3, "v19 #007: TSR4_STORAGE_COUNT == 3")
+    assert_equal(BIND_TSR4_OIT, 2, "v19 #007: BIND_TSR4_OIT == 2")
+    assert_true(abs(tsr_v4_mip_bias(Float32(1.0), extra_bias=Float32(-0.42))) < Float32(1e-5), "v19 #007: native 1.0x mip bias == 0.0")
+    assert_true(validate_spirv_module(aaa_tsr_v4_pack_inputs_shader()).valid, "v19 #007: TSR4 pack shader valid")
+    assert_equal(FOLIAGE_STORAGE_COUNT, 8, "v19 #015: FOLIAGE_STORAGE_COUNT == 8")
+    assert_equal(BIND_FOLIAGE_CLUSTERS, 7, "v19 #015: BIND_FOLIAGE_CLUSTERS == 7")
+    assert_equal(BIND_FOLIAGE_VSM_ATLAS, 8, "v19 #015: BIND_FOLIAGE_VSM_ATLAS == 8")
+    assert_equal(foliage_cel_table_slot(3, 2), -1, "v19 #015: foliage never aliases character cel slots 0..2")
+    assert_equal(foliage_cel_table_slot(3, 4), 3, "v19 #015: foliage species 3 maps to slot 3")
+    assert_true(validate_spirv_module(foliage_forward_fragment_shader()).valid, "v19 #015: foliage fragment shader valid")
+    assert_true(validate_spirv_module(aaa_sdf_chunk_offset_patch_shader()).valid, "v19 #075: SDF chunk offset patch shader valid")
+    var spun_node = BrushedSpunMetalNode()
+    assert_true(validate_spirv_module(compile_sota_layered_material_shader(spun_node)).valid, "v19 #004: SotaMatGraph SPIR-V valid")
+
+    # 3. Live Vulkan end-to-end verification of #004, #007, #010, #015, #075
+    var ren = FlintAaaVulkanRenderer(width=160, height=90, tsr_scale=1.0)
+    assert_true(ren.active, "v19: live Vulkan renderer active")
+    var mb = MeshBuilder()
+    mb.add_beveled_box(Vec3(0.0, 0.0, 0.0), Vec3(1.4, 1.4, 1.4), bevel=0.04)
+    var box19 = mb^.finish()
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.75, 0.75, 0.75), roughness=Float32(0.4), metallic=Float32(0.0)))
+    var me0 = ren.add_mesh(box19, mat0, build_lods=False)
+
+    # 3a. #004: Live GPU SotaMatGraph ir_only=True evaluation + OpSpecConstant specialization
+    var bake_on = sota_mat_graph_eval(ren, spun_node, mat0, dim=16, spec=SotaMatGraphSpec(True, 0, True))
+    var bake_off = sota_mat_graph_eval(ren, spun_node, mat0, dim=16, spec=SotaMatGraphSpec(True, 0, False))
+    assert_true(bake_on.dim == 16 and bake_on.max_aniso > Float32(0.5), "v19 #004: live GPU SotaMatGraph layers ON produced anisotropy > 0.5")
+    assert_true(bake_off.dim == 16 and bake_off.max_aniso < Float32(1e-4), "v19 #004: SpecId 2 = False cleanly zeroed layer anisotropy")
+
+    # 3b. #010: Full-res SOTA_GI_MODE_PATH (scale==1, skips upsample!), SOTA_FLAG_ACCUMULATE & SOTA_GI_MODE_WRC
+    ren.sota_gi.mode = SOTA_GI_MODE_PATH
+    ren.sota_gi.resolve_scale = 1
+    ren.sota_gi.accumulate = False
+    var low_before = ren.sota_gi_lowres_frames_executed
+    var full_before = ren.sota_gi_fullres_frames_executed
+    ren.begin_frame(Vec3(0.0, 0.4, 3.5), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v19 #010: SOTA_GI_MODE_PATH scale==1 frame ok")
+    assert_equal(ren.sota_gi_lowres_frames_executed, low_before, "v19 #010: scale==1 skipped bilateral upsample")
+    assert_equal(ren.sota_gi_fullres_frames_executed, full_before + 1, "v19 #010: scale==1 executed direct full-res resolve")
+
+    # Progressive accumulation (`SOTA_FLAG_ACCUMULATE`)
+    ren.sota_gi.accumulate = True
+    ren.sota_gi.reset_accumulation()
+    for _ in range(2):
+        ren.begin_frame(Vec3(0.0, 0.4, 3.5), Vec3(0.0, 0.0, 0.0))
+        ren.draw_instance(me0.mesh_id, Mat4())
+        assert_true(ren.render_frame(capture_readback=True), "v19 #010: SOTA_FLAG_ACCUMULATE progressive frame ok")
+    assert_true(ren.sota_gi.accum_frames >= 2, "v19 #010: SOTA_FLAG_ACCUMULATE incremented accum_frames >= 2")
+    assert_equal(ren.sota_gi_lowres_frames_executed, low_before, "v19 #010: accumulate mode stayed at scale==1 without upsample")
+
+    # Primary WRC mode (`SOTA_GI_MODE_WRC`)
+    ren.sota_gi.accumulate = False
+    ren.sota_gi.mode = SOTA_GI_MODE_WRC
+    ren.sota_gi.contact_rays = 0
+    var full_pre_wrc = ren.sota_gi_fullres_frames_executed
+    ren.begin_frame(Vec3(0.0, 0.4, 3.5), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v19 #010: SOTA_GI_MODE_WRC primary frame ok")
+    assert_equal(ren.sota_gi_fullres_frames_executed, full_pre_wrc + 1, "v19 #010: SOTA_GI_MODE_WRC executed primary lookup resolve")
+
+    # 3c. #015: Live Vulkan Foliage with clustered punctual light + cel species + live dissolve factor
+    ren.sota_gi.mode = 0
+    var fcfg = FoliageFieldConfig.default_meadow(256)
+    fcfg.field_radius_m = Float32(8.0)
+    fcfg.blades_per_cell = 8
+    var fsys = FoliageFieldSystem(fcfg)
+    fsys.set_species_weights([Float32(0.4), Float32(0.2), Float32(0.1), Float32(0.3)])
+    var fdisp = fsys.generate_and_cull(Vec3(0.0, 0.0, 0.0), Vec3(0.0, 0.0, -1.0))
+    var n_up = ren.upload_foliage_dispatch(fdisp, fsys)
+    assert_true(n_up > 0, "v19 #015: uploaded multi-species + cel grass foliage field")
+    ren.set_foliage_dissolve_factor(Float32(0.35))
+    assert_true(abs(ren.foliage_dissolve_factor - Float32(0.35)) < Float32(1e-4), "v19 #015: live foliage_dissolve_factor updated")
+    ren.begin_frame(Vec3(0.0, 1.0, 4.0), Vec3(0.0, 0.2, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    ren.add_cluster_light(AaaClusterLight.point(Vec3(0.0, 1.5, 1.0), Vec3(12.0, 9.6, 4.8), Float32(8.0)))
+    assert_true(ren.render_frame(capture_readback=True), "v19 #015: live foliage + clustered punctual light + dissolve frame ok")
+    ren.clear_foliage_field()
+
+    # 3d. #075: Live Vulkan GPU SDF Indirect Count Buffer (`chunk_count_vk_buffer` / `chunk_count_buf`)
+    var sdf_vb = ren.vk.create_buffer(48 * 6, local=False)
+    var sdf_ib = ren.vk.create_buffer(4 * 3 * 300, local=False)
+    var sdf_cind = ren.vk.create_buffer(2 * 20, local=False)
+    var sdf_ccnt = ren.vk.create_buffer(16, local=False)
+    assert_true(
+        sdf_vb.vk_buffer != 0 and sdf_ib.vk_buffer != 0 and sdf_cind.vk_buffer != 0 and sdf_ccnt.vk_buffer != 0,
+        "v19 #075: created SDF chunk indirect & count buffers",
+    )
+    for w_i in range(10):
+        put32(sdf_cind.cpu_address + w_i * 4, UInt32(0))
+    put32(sdf_cind.cpu_address + 1 * 4, UInt32(1))
+    put32(sdf_cind.cpu_address + 6 * 4, UInt32(1))
+    put32(sdf_ccnt.cpu_address, UInt32(2))
+    var zdesc = SdfZeroReadbackDescriptor()
+    zdesc.zero_readback_ready = True
+    zdesc.vertex_stride_bytes = 48
+    zdesc.max_vertex_slots = 6
+    zdesc.chunk_max_tris = 255
+    zdesc.max_indirect_chunks = 2
+    zdesc.active_indirect_chunks = 2
+    zdesc.chunk_indirect_bytes = 40
+    zdesc.indirect_cmd_bytes = 20
+    var zslot = ren.register_sdf_zero_readback_slot(
+        zdesc,
+        index_buf=sdf_ib,
+        material_id=mat0,
+        vertex_buf=sdf_vb,
+        chunk_indirect_buf=sdf_cind,
+        chunk_indirect_count=2,
+        chunk_count_buf=sdf_ccnt,
+    )
+    assert_equal(zslot, 0, "v19 #075: registered SDF slot with chunk_count_buf")
+    assert_equal(
+        ren.sdf_zero_readback_slots[zslot].chunk_count_vk_buffer,
+        sdf_ccnt.vk_buffer,
+        "v19 #075: slot stored chunk_count_vk_buffer",
+    )
+    ren.begin_frame(Vec3(0.0, 0.5, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v19 #075: live frame with SDF chunk_count_buf ok")
+    if ren.vk.has_draw_indirect_count and ren.vk.fn_draw_indexed_indirect_count != 0:
+        assert_true(
+            ren.sdf_zero_readback_slots[zslot].vis_use_indirect_count and ren.last_sdf_indirect_count_draws >= 1,
+            "v19 #075: issued single hardware draw_indexed_indirect_count via chunk_count_vk_buffer",
+        )
+    ren.clear_sdf_zero_readback_slots()
+    ren.vk.wait_idle()
+    ren.vk.destroy_buffer(sdf_vb)
+    ren.vk.destroy_buffer(sdf_ib)
+    ren.vk.destroy_buffer(sdf_cind)
+    ren.vk.destroy_buffer(sdf_ccnt)
+    ren.shutdown()
+
+    print("  [PASS] Pillar 19: v19-A Render 9/10 Recovery & Cutover (#004 #007 #010 #015 #075 #079)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -2980,4 +3227,5 @@ def main() raises:
     test_pillar16_v16_last_mile_cutover()
     test_pillar17_v17_a_tier_9_of_10()
     test_pillar18_v18a_deep_render_9_of_10()
-    print("=== ALL 18 Flint v6..v18 Render Spine Pillars PASSED ===")
+    test_pillar19_v19a_render_9_of_10_recovery()
+    print("=== ALL 19 Flint v6..v19 Render Spine Pillars PASSED ===")

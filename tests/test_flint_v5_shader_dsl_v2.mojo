@@ -1000,6 +1000,80 @@ def test_v18_pack_f16x2_ir_and_svgf_temporal_ir_only() raises:
     )
 
 
+def test_v19_sota_mat_graph_ir_only_and_v19a_shaders() raises:
+    from flint.render.shader_dsl import (
+        IR_OP_ATAN2,
+        IR_OP_SPEC_CONST_BOOL,
+        IR_OP_SPEC_CONST_U32,
+        validate_ir,
+    )
+    from flint.render.sota_mat_graph import (
+        BrushedSpunMetalNode,
+        compile_sota_layered_material_ir,
+        compile_sota_layered_material_shader,
+    )
+    from flint.render.aaa_post_tsr import (
+        BIND_TSR4_CUR_TEX,
+        BIND_TSR4_LOCK_IMG,
+        BIND_TSR4_OIT,
+        TSR4_STORAGE_COUNT,
+        aaa_tsr_v4_pack_inputs_shader,
+        tsr_v4_mip_bias,
+    )
+    from flint.render.aaa_foliage_field import (
+        BIND_FOLIAGE_CLUSTERS,
+        BIND_FOLIAGE_VSM_ATLAS,
+        FOLIAGE_CEL_SLOT_BASE,
+        FOLIAGE_STORAGE_COUNT,
+        foliage_cel_table_slot,
+        foliage_cull_indirect_compute_shader,
+        foliage_forward_fragment_shader,
+    )
+    from flint.render.aaa_gi_svgf import sota_gi_path_lowres_resolve_shader
+
+    # #004: SotaMatGraph ir_only=True + atan2_f + OpSpecConstant + optimize_ir + validate_spirv_module
+    var spun = BrushedSpunMetalNode(strength=Float32(0.85), band=Float32(0.42), window_r=Float32(0.15))
+    var ir_mat = compile_sota_layered_material_ir(spun, optimize=True)
+    assert_equal(ir_mat.non_portable_reason, "", "v19 #004: zero raw_module() escape in SotaMatGraph")
+    assert_true(ir_mat.has_op(IR_OP_ATAN2), "v19 #004: BrushedSpunMetalNode emits IR_OP_ATAN2 via atan2_f")
+    assert_true(ir_mat.has_op(IR_OP_SPEC_CONST_BOOL), "v19 #004: SotaMatGraph emits IR_OP_SPEC_CONST_BOOL")
+    assert_true(ir_mat.has_op(IR_OP_SPEC_CONST_U32), "v19 #004: SotaMatGraph emits IR_OP_SPEC_CONST_U32")
+    assert_true(validate_ir(ir_mat).valid, "v19 #004: SotaMatGraph IR passes SSA/CFG validation")
+    var spv_mat = compile_sota_layered_material_shader(spun)
+    assert_true(len(spv_mat) > 100 and validate_spirv_module(spv_mat).valid, "v19 #004: SotaMatGraph SPIR-V validates")
+
+    # #007: TSR4 OIT reactive binding + native 1.0x mip bias == 0.0
+    assert_equal(TSR4_STORAGE_COUNT, 3, "v19 #007: TSR4_STORAGE_COUNT == 3 (HDR, POST, OIT)")
+    assert_equal(BIND_TSR4_OIT, 2, "v19 #007: BIND_TSR4_OIT == 2")
+    assert_equal(BIND_TSR4_CUR_TEX, 3, "v19 #007: BIND_TSR4_CUR_TEX shifted cleanly to 3")
+    assert_equal(BIND_TSR4_LOCK_IMG, 8, "v19 #007: BIND_TSR4_LOCK_IMG shifted cleanly to 8")
+    assert_true(validate_spirv_module(aaa_tsr_v4_pack_inputs_shader()).valid, "v19 #007: TSR4 pack shader validates")
+    assert_true(
+        abs(tsr_v4_mip_bias(Float32(1.0), extra_bias=Float32(-0.42))) < Float32(1e-5),
+        "v19 #007: native 1.0x mip bias must be 0.0 even when extra_bias is passed",
+    )
+    assert_true(
+        abs(tsr_v4_mip_bias(Float32(0.5), extra_bias=Float32(-0.42)) - Float32(-1.42)) < Float32(1e-4),
+        "v19 #007: sub-native 0.5x mip bias applies log2(0.5) + extra_bias",
+    )
+
+    # #015: Stylized foliage clustered lights + non-colliding cel slot base
+    assert_equal(FOLIAGE_STORAGE_COUNT, 8, "v19 #015: FOLIAGE_STORAGE_COUNT == 8")
+    assert_equal(BIND_FOLIAGE_CLUSTERS, 7, "v19 #015: BIND_FOLIAGE_CLUSTERS == 7")
+    assert_equal(BIND_FOLIAGE_VSM_ATLAS, 8, "v19 #015: BIND_FOLIAGE_VSM_ATLAS == 8")
+    assert_equal(FOLIAGE_CEL_SLOT_BASE, 3, "v19 #015: FOLIAGE_CEL_SLOT_BASE == 3")
+    assert_equal(foliage_cel_table_slot(0, 6), -1, "v19 #015: PBR grass species 0 uses no cel slot")
+    assert_equal(foliage_cel_table_slot(3, 3), -1, "v19 #015: cel grass never collides with character slots 0..2")
+    assert_equal(foliage_cel_table_slot(3, 5), 3, "v19 #015: species 3 maps to dedicated slot 3")
+    assert_equal(foliage_cel_table_slot(4, 5), 4, "v19 #015: species 4 maps to dedicated slot 4")
+    assert_true(validate_spirv_module(foliage_cull_indirect_compute_shader()).valid, "v19 #015: foliage cull validates")
+    assert_true(validate_spirv_module(foliage_forward_fragment_shader()).valid, "v19 #015: foliage fragment validates")
+
+    # #010: Generalized PATH (scale==1 / accumulate) + WRC resolve shaders validate
+    assert_true(validate_spirv_module(sota_gi_path_lowres_resolve_shader(False)).valid, "v19 #010: generalized GI resolve(False) validates")
+    assert_true(validate_spirv_module(sota_gi_path_lowres_resolve_shader(True)).valid, "v19 #010: generalized GI resolve(True) validates")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -1026,4 +1100,6 @@ def main() raises:
     print("  [PASS] (11) v17 #004/#010 use_rq fix, ir_only=True svgf_atrous z_slope & reduced-res SOTA_GI_MODE_PATH resolve/upsample")
     test_v18_pack_f16x2_ir_and_svgf_temporal_ir_only()
     print("  [PASS] (12) v18 #010 IR_OP_PACK_F16X2/UNPACK_F16X2 lowering & ir_only=True svgf_temporal_reproject_shader")
+    test_v19_sota_mat_graph_ir_only_and_v19a_shaders()
+    print("  [PASS] (13) v19-A #004/#007/#010/#015 SotaMatGraph ir_only, TSR4 OIT reactive, foliage clusters/cel & generalized GI resolve")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

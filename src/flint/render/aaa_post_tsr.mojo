@@ -53,6 +53,7 @@ from flint.render.aaa_visbuffer import (
     BIND_AAA_POST_SCRATCH,
     BIND_AAA_SWAPCHAIN_IMG,
 )
+from flint.render.aaa_oit_volumetrics import AAA_OIT_REACTIVE_BASE_WORDS
 
 comptime AAA_DISPLAY_AGX_REC709: UInt32 = 0
 comptime AAA_DISPLAY_HDR10_PQ: UInt32 = 1
@@ -2116,33 +2117,38 @@ def aaa_lut3d_grade_shader() -> List[UInt32]:
 @always_inline
 def tsr_v4_mip_bias(tsr_scale: Float32, extra_bias: Float32 = Float32(0.0)) -> Float32:
     """Computes physically exact texture LOD mip bias `log2(tsr_scale) + extra_bias`
-    so sub-native TSR upscaling (e.g. `0.5 -> -1.0`, `0.67 -> -0.578`, `1.0 -> 0.0`) preserves
-    native output texel sharpness instead of a hardcoded `-0.42`."""
+    so sub-native TSR upscaling (e.g. `0.5 -> -1.0`, `0.67 -> -0.578`) preserves native
+    output texel sharpness while gating `extra_bias` strictly to `tsr_scale < 1.0` so
+    native 1.0x rendering always uses `0.0` mip bias (#007)."""
     var s = max(Float32(0.25), min(Float32(1.0), tsr_scale))
-    return log2(s) + extra_bias
+    var eff_extra = extra_bias if s < Float32(0.999) else Float32(0.0)
+    return log2(s) + eff_extra
 
 
-comptime TSR4_STORAGE_COUNT: Int = 2
+comptime TSR4_STORAGE_COUNT: Int = 3
 comptime TSR4_SAMPLER_COUNT: Int = 4
 comptime TSR4_STORAGE_IMG_COUNT: Int = 2
 comptime TSR4_PUSH_WORDS: Int = 16
 comptime BIND_TSR4_HDR: Int = 0
 comptime BIND_TSR4_POST: Int = 1
-comptime BIND_TSR4_CUR_TEX: Int = 2
-comptime BIND_TSR4_HIST_TEX: Int = 3
-comptime BIND_TSR4_META_TEX: Int = 4
-comptime BIND_TSR4_LOCK_TEX: Int = 5
-comptime BIND_TSR4_OUT_IMG: Int = 6
-comptime BIND_TSR4_LOCK_IMG: Int = 7
+comptime BIND_TSR4_OIT: Int = 2
+comptime BIND_TSR4_CUR_TEX: Int = 3
+comptime BIND_TSR4_HIST_TEX: Int = 4
+comptime BIND_TSR4_META_TEX: Int = 5
+comptime BIND_TSR4_LOCK_TEX: Int = 6
+comptime BIND_TSR4_OUT_IMG: Int = 7
+comptime BIND_TSR4_LOCK_IMG: Int = 8
 
 
 def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
-    """Packs render-res `b_hdr` + `b_post` velocity/reactive into hardware-bilinear `RGBA16F` `VkImage`s
-    (`img_out` = `cur_color_img`, `img_lock` = `cur_meta_img`) on the unified `BIND_TSR4_*` layout.
+    """Packs render-res `b_hdr` + `b_post` velocity + `b_oit` true reactive mask into hardware-bilinear
+    `RGBA16F` `VkImage`s (`img_out` = `cur_color_img`, `img_lock` = `cur_meta_img`) on the unified
+    `BIND_TSR4_*` layout (`TSR4_STORAGE_COUNT = 3`, #007).
     Push[0]=render_w, Push[1]=render_h, Push[2]=vel_base_word_off (default 1024)."""
     var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
     var b_hdr = s.buffer(BIND_TSR4_HDR)
     var b_post = s.buffer(BIND_TSR4_POST)
+    var b_oit = s.buffer(BIND_TSR4_OIT)
     var img_cur = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
     var img_meta = s.storage_image_2d(BIND_TSR4_LOCK_IMG, format=IMAGE_FORMAT_RGBA16F)
 
@@ -2159,7 +2165,8 @@ def aaa_tsr_v4_pack_inputs_shader() -> List[UInt32]:
     var cg = s.load_float(b_hdr, s.iadd(hb, s.uint(1)))
     var cb = s.load_float(b_hdr, s.iadd(hb, s.uint(2)))
     var cz = s.load_float(b_hdr, s.iadd(hb, s.uint(3)))
-    var reactive = s.nclamp(s.load_float(b_hdr, s.iadd(hb, s.uint(4))), s.float(0.0), s.float(1.0))
+    var oit_react = s.load_float(b_oit, s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix))
+    var reactive = s.nclamp(s.nmax(s.float(0.0), oit_react), s.float(0.0), s.float(1.0))
     var oct_nx = s.load_float(b_hdr, s.iadd(hb, s.uint(6)))
 
     var pb = s.iadd(vel_base, s.imul(pix, s.uint(8)))

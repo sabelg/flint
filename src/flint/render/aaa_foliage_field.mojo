@@ -23,6 +23,17 @@ from flint.physics.shapes_v5 import HeightfieldCollider
 from flint.procedural.noise import simplex2d
 from flint.procedural.shapes import HeightFn
 from flint.procedural.terrain_graph import TerrainField
+from flint.render.aaa_clustered_lights import (
+    AAA_CLUSTER_COUNTS_BASE,
+    AAA_CLUSTER_INDICES_BASE,
+    AAA_CLUSTER_LIGHTS_BASE,
+    AAA_CLUSTER_LIGHT_WORDS,
+    AAA_CLUSTER_X,
+    AAA_CLUSTER_Y,
+    AAA_CLUSTER_Z,
+    AAA_LIGHT_SPOT,
+    AAA_MAX_LIGHTS_PER_CLUSTER,
+)
 from flint.render.aaa_npr_cel import (
     AAA_CEL_ENTRY_WORDS,
     AAA_GLOBALS_CEL_COUNT_WORD,
@@ -85,7 +96,9 @@ comptime FOLIAGE_TRAMPLE_WORDS: Int = 8        # 32 B per dynamic entity trample
 comptime FOLIAGE_INDIRECT_CMD_WORDS: Int = 5   # 20 B = VkDrawIndexedIndirectCommand
 
 # Dedicated foliage descriptor set bindings (zero collision with main scene Set 0 buffers!)
-comptime FOLIAGE_STORAGE_COUNT: Int = 7
+# Matches `vk.create_aaa_layouts(FOLIAGE_STORAGE_COUNT=8, FOLIAGE_SAMPLER_COUNT=1, ...)` (#015):
+#   0..7 = Storage Buffers, 8 = Combined Image Sampler (`vsm_img`).
+comptime FOLIAGE_STORAGE_COUNT: Int = 8
 comptime FOLIAGE_SAMPLER_COUNT: Int = 1
 comptime BIND_FOLIAGE_BLADES: Int = 0          # Candidate `FoliageInstanceGpu` SSBO (8 words/blade)
 comptime BIND_FOLIAGE_INDIRECT: Int = 1        # [0..4] LOD0 indirect cmd, [5..9] LOD1 indirect cmd
@@ -93,8 +106,24 @@ comptime BIND_FOLIAGE_VISIBLE: Int = 2         # Compacted 32-bit visible blade 
 comptime BIND_FOLIAGE_TRAMPLES: Int = 3        # [0] stamp count, [1..] 8-word `TrampleStamp` structs
 comptime BIND_FOLIAGE_GLOBALS: Int = 4         # Bound to `ring_globals[cur_slot]` (camera/sun/wind/SH9)
 comptime BIND_FOLIAGE_HDR_OUT: Int = 5         # Bound to `buf_hdr_out` (forward-deferred HDR+Z+Vel+N)
-comptime BIND_FOLIAGE_VSM_TABLE: Int = 6       # Bound to `ring_vsm_table[cur_slot]` (128x128 VSM page table)
-comptime BIND_FOLIAGE_VSM_ATLAS: Int = 7       # Bound to `vsm_img` physical 2048x2048 shadow atlas sampler
+comptime BIND_FOLIAGE_VSM_TABLE: Int = 6       # Bound to `sota_shadow_gpu.buf` (128x128 VSM page table)
+comptime BIND_FOLIAGE_CLUSTERS: Int = 7        # Bound to `ring_clusters[cur_slot]` (clustered punctual lights, #015)
+comptime BIND_FOLIAGE_VSM_ATLAS: Int = 8       # Bound to `vsm_img` physical 2048x2048 shadow atlas sampler
+
+# Dedicated non-colliding `AaaCelParams` table slot base for stylized foliage (`species >= 3`):
+# character skin/hair/cloth occupy slots `0..2`; foliage cel entries start at slot `3` (#015).
+comptime FOLIAGE_CEL_SLOT_BASE: Int = 3
+
+
+@always_inline
+def foliage_cel_table_slot(species_id: Int, cel_count: Int) -> Int:
+    """Maps foliage `species_id >= 3` to non-colliding `AaaCelParams` table slots `>= FOLIAGE_CEL_SLOT_BASE`
+    so stylized foliage never aliases character skin/hair/cloth cel slots `0..2` (#015).
+    Returns `-1` when `species_id < 3` or no foliage cel slot (`cel_count <= FOLIAGE_CEL_SLOT_BASE`) is authored."""
+    if species_id < 3 or cel_count <= FOLIAGE_CEL_SLOT_BASE:
+        return -1
+    var slot = FOLIAGE_CEL_SLOT_BASE + (species_id - 3)
+    return min(slot, cel_count - 1)
 
 comptime FOLIAGE_LOD0_VERTS: Int = 7           # 3 tapered left/right pairs + pointed tip
 comptime FOLIAGE_LOD0_INDICES: Int = 15        # 5 triangles
@@ -1090,6 +1119,8 @@ def foliage_cull_indirect_compute_shader() -> List[UInt32]:
     var fade_d2 = dsl.push_f32(2)
     var lod1_base = dsl.push_u32(3)
     var do_frustum = dsl.push_u32(4).ne(UInt32(0))
+    var global_dissolve = clamp_f(dsl.push_f32(5), Float32(0.0), Float32(1.0))
+    dsl.return_if(global_dissolve.ge(Float32(0.9999)))
 
     var cam_x = b_globals.load_f32(dsl.u32(32))
     var cam_y = b_globals.load_f32(dsl.u32(33))
@@ -1421,13 +1452,14 @@ def foliage_forward_vertex_shader() -> List[UInt32]:
 
 
 def foliage_forward_fragment_shader() -> List[UInt32]:
-    """Forward-deferred grass fragment shader writing VSM-shadowed, species-branched two-sided SSS RGB,
-    linear Z, analytic wind+trample velocity, and normal XY directly into `buf_hdr_out` (`BIND_FOLIAGE_HDR_OUT`).
-    Runs with hardware Reverse-Z early-depth against opaque VisBuffer depth (zero payload collision!)."""
+    """Forward-deferred grass fragment shader writing VSM-shadowed, clustered-light-shaded, species-branched
+    two-sided SSS RGB, linear Z, analytic wind+trample velocity, and normal XY directly into `buf_hdr_out`
+    (`BIND_FOLIAGE_HDR_OUT`). Runs with hardware Reverse-Z early-depth against opaque VisBuffer depth (#015)."""
     var dsl = ShaderDsl(exec_model=MODEL_FRAGMENT, push_words=AAA_PUSH_WORDS, ir_only=False)
     var b_globals = dsl.buffer[1](BIND_FOLIAGE_GLOBALS)
     var b_hdr = dsl.buffer[8](BIND_FOLIAGE_HDR_OUT)
     var b_vsm = dsl.buffer[1](BIND_FOLIAGE_VSM_TABLE)
+    var b_clusters = dsl.buffer[1](BIND_FOLIAGE_CLUSTERS)
 
     var raw = dsl.raw_module()
     var vsm_samp = raw[].sampled_image_2d(BIND_FOLIAGE_VSM_ATLAS)
@@ -1544,14 +1576,8 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var lit_pbr = albedo * (direct + sky_amb * Float32(0.85)) * root_ao
 
     # Read companion `AaaCelParams` table from `b_globals` (`AAA_GLOBALS_CEL_COUNT_WORD` / `AAA_GLOBALS_CEL_TABLE_WORD`)
-    # so stylized cel botanical blades (`species >= 3`) share authored shadow threshold, feather, SSS shadow tint,
-    # ambient floor, and stepped Fresnel rim light with hero cel characters (#015).
-    var lit_r = dsl.var_f32(lit_pbr.x())
-    var lit_g = dsl.var_f32(lit_pbr.y())
-    var lit_b = dsl.var_f32(lit_pbr.z())
-    dsl.if_then(is_cel)
-    var n_cel = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_CEL_COUNT_WORD)))
-    var has_cel = n_cel.ne(UInt32(0))
+    # using non-colliding slot base `FOLIAGE_CEL_SLOT_BASE = 3` so stylized cel botanical blades (`species >= 3`)
+    # never collide with character skin/hair/cloth cel slots `0..2` (#015).
     var cel_thresh = dsl.var_f32_const(0.48)
     var cel_feather = dsl.var_f32_const(0.015)
     var cel_amb = dsl.var_f32_const(0.32)
@@ -1563,10 +1589,16 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     var cel_rim_b = dsl.var_f32_const(0.0)
     var cel_rim_pow = dsl.var_f32_const(3.5)
     var cel_rim_th = dsl.var_f32_const(0.65)
-    dsl.if_then(has_cel)
-    var sp_off = species - UInt32(3)
+    var lit_r = dsl.var_f32(lit_pbr.x())
+    var lit_g = dsl.var_f32(lit_pbr.y())
+    var lit_b = dsl.var_f32(lit_pbr.z())
+    dsl.if_then(is_cel)
+    var n_cel = b_globals.load_u32(dsl.u32(UInt32(AAA_GLOBALS_CEL_COUNT_WORD)))
+    var has_foliage_cel = n_cel.ge(UInt32(FOLIAGE_CEL_SLOT_BASE + 1))
+    dsl.if_then(has_foliage_cel)
+    var sp_slot = dsl.u32(UInt32(FOLIAGE_CEL_SLOT_BASE)) + (species - UInt32(3))
     var max_idx = n_cel - UInt32(1)
-    var cel_idx = GpuU32(dsl.mod_addr, raw[].umin(sp_off.id, max_idx.id))
+    var cel_idx = GpuU32(dsl.mod_addr, raw[].umin(sp_slot.id, max_idx.id))
     var e_off = dsl.u32(UInt32(AAA_GLOBALS_CEL_TABLE_WORD)) + cel_idx * UInt32(AAA_CEL_ENTRY_WORDS)
     cel_sh_r.set(b_globals.load_f32(e_off + UInt32(2)))
     cel_sh_g.set(b_globals.load_f32(e_off + UInt32(3)))
@@ -1601,7 +1633,124 @@ def foliage_forward_fragment_shader() -> List[UInt32]:
     lit_g.set(lit_cel.y())
     lit_b.set(lit_cel.z())
     dsl.end_if()
-    var lit = GpuVec3(lit_r.get(), lit_g.get(), lit_b.get())
+
+    # Clustered punctual lights (`BIND_FOLIAGE_CLUSTERS` -> `ring_clusters[cur_slot]`, #015):
+    # evaluates two-sided wrapped Lambertian + backlit SSS for PBR grass and cel-stepped Lambertian
+    # using `(cel_thresh, cel_feather)` for `species >= 3` cel grass.
+    var cl_buf = b_clusters.buf_id
+    var cl_total = raw[].load_word(cl_buf, raw[].uint(0))
+    var cl_add_r = raw[].fvar(raw[].float(0.0))
+    var cl_add_g = raw[].fvar(raw[].float(0.0))
+    var cl_add_b = raw[].fvar(raw[].float(0.0))
+    raw[].begin_if(raw[].ine(cl_total, raw[].uint(0)))
+    var cl_near = raw[].nmax(raw[].float(0.01), raw[].load_float(cl_buf, raw[].uint(1)))
+    var cl_log_ratio = raw[].nmax(raw[].float(1e-4), raw[].load_float(cl_buf, raw[].uint(3)))
+    var cl_x = raw[].umin(
+        raw[].uint(UInt32(AAA_CLUSTER_X - 1)),
+        raw[].udiv(raw[].imul(px.id, raw[].uint(UInt32(AAA_CLUSTER_X))), raw[].umax(render_w.id, raw[].uint(1))),
+    )
+    var cl_y = raw[].umin(
+        raw[].uint(UInt32(AAA_CLUSTER_Y - 1)),
+        raw[].udiv(raw[].imul(py.id, raw[].uint(UInt32(AAA_CLUSTER_Y))), raw[].umax(render_h.id, raw[].uint(1))),
+    )
+    var cl_znorm = raw[].nclamp(
+        raw[].fdiv(raw[].log2(raw[].nmax(raw[].float(1.0), raw[].fdiv(lin_z.id, cl_near))), cl_log_ratio),
+        raw[].float(0.0),
+        raw[].float(0.9999),
+    )
+    var cl_z = raw[].umin(
+        raw[].uint(UInt32(AAA_CLUSTER_Z - 1)),
+        raw[].saturate_uint(raw[].fmul(cl_znorm, raw[].float(Float32(AAA_CLUSTER_Z)))),
+    )
+    var cl_id = raw[].iadd(
+        raw[].imul(cl_z, raw[].uint(UInt32(AAA_CLUSTER_X * AAA_CLUSTER_Y))),
+        raw[].iadd(raw[].imul(cl_y, raw[].uint(UInt32(AAA_CLUSTER_X))), cl_x),
+    )
+    var cl_cnt = raw[].umin(
+        raw[].uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER)),
+        raw[].load_word(cl_buf, raw[].iadd(raw[].uint(UInt32(AAA_CLUSTER_COUNTS_BASE)), cl_id)),
+    )
+    var cl_list = raw[].iadd(
+        raw[].uint(UInt32(AAA_CLUSTER_INDICES_BASE)),
+        raw[].imul(cl_id, raw[].uint(UInt32(AAA_MAX_LIGHTS_PER_CLUSTER))),
+    )
+    var cl_cth = cel_thresh.get().id
+    var cl_cfe = cel_feather.get().id
+    var cl_inv_2fe = raw[].fdiv(raw[].float(1.0), raw[].nmax(raw[].float(0.002), raw[].fmul(cl_cfe, raw[].float(2.0))))
+    var cl_th_lo = raw[].fsub(cl_cth, cl_cfe)
+    var cl_k = raw[].uvar(raw[].uint(0))
+    raw[].begin_loop()
+    var ki = raw[].load_u(cl_k)
+    raw[].break_if(raw[].uge(ki, cl_cnt))
+    var li = raw[].load_word(cl_buf, raw[].iadd(cl_list, ki))
+    var l_off = raw[].iadd(
+        raw[].uint(UInt32(AAA_CLUSTER_LIGHTS_BASE)),
+        raw[].imul(li, raw[].uint(UInt32(AAA_CLUSTER_LIGHT_WORDS))),
+    )
+    var lpx = raw[].load_float(cl_buf, l_off)
+    var lpy = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(1)))
+    var lpz = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(2)))
+    var lrad = raw[].nmax(raw[].float(0.1), raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(3))))
+    var lrr = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(4)))
+    var lrg = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(5)))
+    var lrb = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(6)))
+    var lkind = raw[].bit_and(raw[].load_word(cl_buf, raw[].iadd(l_off, raw[].uint(7))), raw[].uint(0xFF))
+    var laux_x = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(8)))
+    var laux_y = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(9)))
+    var laux_z = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(10)))
+    var lp0 = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(11)))
+    var lp1 = raw[].load_float(cl_buf, raw[].iadd(l_off, raw[].uint(15)))
+
+    var rlx = raw[].fsub(lpx, wpos.x().id)
+    var rly = raw[].fsub(lpy, wpos.y().id)
+    var rlz = raw[].fsub(lpz, wpos.z().id)
+    var d2 = raw[].fma(rlx, rlx, raw[].fma(rly, rly, raw[].fmul(rlz, rlz)))
+    var r2 = raw[].fmul(lrad, lrad)
+    raw[].begin_if(raw[].flt(d2, r2))
+    var inv_d = raw[].inverse_sqrt(raw[].nmax(raw[].float(1e-6), d2))
+    var ldx = raw[].fmul(rlx, inv_d)
+    var ldy = raw[].fmul(rly, inv_d)
+    var ldz = raw[].fmul(rlz, inv_d)
+    var q = raw[].fdiv(d2, r2)
+    var q2 = raw[].nclamp(raw[].fsub(raw[].float(1.0), raw[].fmul(q, q)), raw[].float(0.0), raw[].float(1.0))
+    var atten_v = raw[].fvar(raw[].fdiv(raw[].fmul(q2, q2), raw[].fadd(d2, raw[].float(0.25))))
+    raw[].begin_if(raw[].ieq(lkind, raw[].uint(AAA_LIGHT_SPOT)))
+    var cos_c = raw[].fneg(raw[].fma(ldx, laux_x, raw[].fma(ldy, laux_y, raw[].fmul(ldz, laux_z))))
+    var sw = raw[].nclamp(raw[].fmul(raw[].fsub(cos_c, lp0), lp1), raw[].float(0.0), raw[].float(1.0))
+    raw[].store(atten_v, raw[].fmul(raw[].load_f(atten_v), raw[].fmul(sw, sw)))
+    raw[].end_if()
+    var l_nd = raw[].fabs(raw[].fma(n.x().id, ldx, raw[].fma(n.y().id, ldy, raw[].fmul(n.z().id, ldz))))
+    var l_wrap = raw[].nclamp(raw[].fmul(raw[].fadd(l_nd, wrap_bias.id), raw[].float(0.74)), raw[].float(0.0), raw[].float(1.0))
+    var l_back = raw[].nclamp(
+        raw[].fneg(raw[].fma(v_dir.x().id, ldx, raw[].fma(v_dir.y().id, ldy, raw[].fmul(v_dir.z().id, ldz)))),
+        raw[].float(0.0),
+        raw[].float(1.0),
+    )
+    var l_sss = raw[].fmul(
+        raw[].fmul(raw[].fmul(l_back, l_back), l_back),
+        raw[].fmul(raw[].fma(h_frac.id, raw[].float(0.75), raw[].float(0.25)), raw[].fmul(sss_gain.id, raw[].float(0.6))),
+    )
+    var l_pbr_k = raw[].fma(l_wrap, raw[].float(0.318309886), l_sss)
+    var l_ct = raw[].nclamp(raw[].fmul(raw[].fsub(l_wrap, cl_th_lo), cl_inv_2fe), raw[].float(0.0), raw[].float(1.0))
+    var l_cstep = raw[].fmul(raw[].fmul(l_ct, l_ct), raw[].fma(l_ct, raw[].float(-2.0), raw[].float(3.0)))
+    var l_cel_k = raw[].fmul(l_cstep, raw[].float(0.318309886))
+    var l_eff = raw[].fmul(raw[].select_f(is_cel.id, l_cel_k, l_pbr_k), raw[].load_f(atten_v))
+    raw[].store(cl_add_r, raw[].fma(lrr, l_eff, raw[].load_f(cl_add_r)))
+    raw[].store(cl_add_g, raw[].fma(lrg, l_eff, raw[].load_f(cl_add_g)))
+    raw[].store(cl_add_b, raw[].fma(lrb, l_eff, raw[].load_f(cl_add_b)))
+    raw[].end_if()
+    raw[].store(cl_k, raw[].iadd(ki, raw[].uint(1)))
+    raw[].end_loop()
+    raw[].end_if()
+
+    var cl_irrad = GpuVec3(
+        dsl.mod_addr,
+        raw[].load_f(cl_add_r),
+        raw[].load_f(cl_add_g),
+        raw[].load_f(cl_add_b),
+    )
+    var cl_lit = albedo * cl_irrad * root_ao
+    var lit = GpuVec3(lit_r.get() + cl_lit.x(), lit_g.get() + cl_lit.y(), lit_b.get() + cl_lit.z())
 
     var pix = py * render_w + px
     var h_off = b_hdr.base_word(pix)

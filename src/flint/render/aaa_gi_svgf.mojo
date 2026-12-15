@@ -54,12 +54,19 @@ from flint.render.aaa_raytracing import (
     emit_window_suite_prng_spv,
 )
 from flint.render.sota_gi_core import (
+    SOTA_CTRL_ACCUM_N,
     SOTA_CTRL_CLAMP,
+    SOTA_CTRL_CONTACT_RADIUS,
+    SOTA_CTRL_CONTACT_RAYS,
     SOTA_CTRL_CUR_BANK,
     SOTA_CTRL_FLAGS,
+    SOTA_CTRL_MODE,
+    SOTA_CTRL_PIXEL_RAYS,
     SOTA_CTRL_PT_BOUNCES,
+    SOTA_FLAG_ACCUMULATE,
     SOTA_FLAG_PT_WRC_TERMINATE,
     SOTA_FLAG_WRC_VALID,
+    SOTA_GI_MODE_WRC,
     _ctrl,
     _ctrl_f,
     emit_sota_gi_mode,
@@ -1590,11 +1597,12 @@ def svgf_atrous_shader() -> List[UInt32]:
 
 
 def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[UInt32]:
-    """True multi-bounce reduced-res `SOTA_GI_MODE_PATH` diffuse path-tracing resolve shader (#016).
-    Traces `SOTA_CTRL_PT_BOUNCES` cosine-weighted hemisphere bounces at `1/scale` Bayer-jittered
-    representative pixels with NEE sun shadows + clustered local lighting (`emit_sota_direct_at`),
-    `emit_sota_wrc_irradiance` path termination on the final bounce, environment sky miss sampling,
-    and firefly luma clamping (`SOTA_CTRL_CLAMP`), writing 8-word cells into `BIND_AAA_HISTORY[lowres_base..]`."""
+    """Generalized `SOTA_GI_MODE_PATH` & `SOTA_GI_MODE_WRC` diffuse GI resolve shader (#010/#016).
+    Supports BOTH reduced-res (`scale > 1`, writing 8-word cells into `BIND_AAA_HISTORY[lowres_base..]`
+    for `sota_gi_path_bilateral_upsample_shader`) AND full-res (`scale == 1`, writing directly into
+    `BIND_AAA_HDR_OUT[c_base + 0..2]` and skipping bilateral upsample!), honoring `SOTA_FLAG_ACCUMULATE`
+    progressive Monte Carlo averaging (`push[11]` = `accum_base` in `BIND_AAA_HISTORY`) and primary
+    `SOTA_GI_MODE_WRC` probe irradiance lookup (`push[12]` = optional mode override)."""
     var s = AaaSpirvModule(
         MODEL_GL_COMPUTE,
         group_width=8,
@@ -1630,11 +1638,16 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
     var lowres_base = s.push_word(7)
     var frame_idx = s.push_word(8)
     var max_ray_dist = s.nmax(s.float(1.0), s.push_float(9))
+    var direct_blend_raw = s.push_float(10)
+    var accum_base = s.push_word(11)
+    var mode_override = s.push_word(12)
     s.return_if(s.logical_or(s.uge(bx, low_w), s.uge(by, low_h)))
 
+    var is_fullres = s.ieq(scale_u, s.uint(1))
     var sx = s.umin(s.isub(full_w, s.uint(1)), s.iadd(s.imul(bx, scale_u), jx))
     var sy = s.umin(s.isub(full_h, s.uint(1)), s.iadd(s.imul(by, scale_u), jy))
-    var c_base = s.imul(s.iadd(s.imul(sy, full_w), sx), s.uint(8))
+    var pix_full = s.iadd(s.imul(sy, full_w), sx)
+    var c_base = s.imul(pix_full, s.uint(8))
     var c_r = s.load_float(b_hdr, c_base)
     var c_g = s.load_float(b_hdr, s.iadd(c_base, s.uint(1)))
     var c_b = s.load_float(b_hdr, s.iadd(c_base, s.uint(2)))
@@ -1644,6 +1657,7 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
     var out_base = s.iadd(lowres_base, s.imul(s.iadd(s.imul(by, low_w), bx), s.uint(8)))
 
     s.begin_if(s.fgt(cz, s.float(1e5)))
+    s.begin_if(s.logical_not(is_fullres))
     s.store_float(b_hist, out_base, c_r)
     s.store_float(b_hist, s.iadd(out_base, s.uint(1)), c_g)
     s.store_float(b_hist, s.iadd(out_base, s.uint(2)), c_b)
@@ -1652,6 +1666,7 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
     s.store_float(b_hist, s.iadd(out_base, s.uint(5)), cny)
     s.store_float(b_hist, s.iadd(out_base, s.uint(6)), s.float(0.0))
     s.store_float(b_hist, s.iadd(out_base, s.uint(7)), s.float(0.0))
+    s.end_if()
     s.begin_else()
 
     var nrm = emit_oct_decode_normal_spv(s, cnx, cny)
@@ -1693,9 +1708,20 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
     var hit_py = s.fma(vy_u, cz, cam_y)
     var hit_pz = s.fma(vz_u, cz, cam_z)
 
-    # Control block words (`SOTA_CTRL_PT_BOUNCES`, `SOTA_CTRL_FLAGS`, `SOTA_CTRL_CUR_BANK`, `SOTA_CTRL_CLAMP`)
+    # Control block words (`SOTA_CTRL_MODE`, `SOTA_CTRL_FLAGS`, `SOTA_CTRL_PT_BOUNCES`, `SOTA_CTRL_ACCUM_N`, ...)
+    var ctrl_mode = _ctrl(s, b_sc, SOTA_CTRL_MODE)
+    var eff_mode = s.select_u(s.ine(mode_override, s.uint(0)), mode_override, ctrl_mode)
+    var is_wrc_mode = s.ieq(eff_mode, s.uint(UInt32(SOTA_GI_MODE_WRC)))
     var ctrl_flags = _ctrl(s, b_sc, SOTA_CTRL_FLAGS)
     var wrc_valid = s.ine(s.bit_and(ctrl_flags, s.uint(SOTA_FLAG_WRC_VALID)), s.uint(0))
+    var is_accum = s.logical_and(
+        is_fullres,
+        s.logical_and(
+            s.ine(s.bit_and(ctrl_flags, s.uint(SOTA_FLAG_ACCUMULATE)), s.uint(0)),
+            s.ine(accum_base, s.uint(0)),
+        ),
+    )
+    var accum_n = _ctrl(s, b_sc, SOTA_CTRL_ACCUM_N)
     var wrc_term = s.logical_and(
         wrc_valid,
         s.ine(s.bit_and(ctrl_flags, s.uint(SOTA_FLAG_PT_WRC_TERMINATE)), s.uint(0)),
@@ -1703,16 +1729,79 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
     var cur_bank = _ctrl(s, b_sc, SOTA_CTRL_CUR_BANK)
     var raw_bounces = _ctrl(s, b_sc, SOTA_CTRL_PT_BOUNCES)
     var max_bounces = s.select_u(s.ine(raw_bounces, s.uint(0)), s.umin(raw_bounces, s.uint(8)), s.uint(2))
+    var raw_prays = _ctrl(s, b_sc, SOTA_CTRL_PIXEL_RAYS)
+    var pixel_rays = s.select_u(s.ine(raw_prays, s.uint(0)), s.umin(raw_prays, s.uint(4)), s.uint(1))
     var raw_clamp = _ctrl_f(s, b_sc, SOTA_CTRL_CLAMP)
     var firefly_clamp = s.select_f(s.fgt(raw_clamp, s.float(0.1)), raw_clamp, s.float(12.0))
     var ibl_int = s.load_float(b_glob, s.uint(55))
+    var sky_r = s.load_float(b_glob, s.uint(72))
+    var sky_g = s.load_float(b_glob, s.uint(73))
+    var sky_b = s.load_float(b_glob, s.uint(74))
+    var hemi_k = s.fmul(ibl_int, s.fmul(s.float(0.28), s.nmax(s.fma(ny, s.float(0.5), s.float(0.5)), s.float(0.15))))
 
     var rad_r = s.fvar(s.float(0.0))
     var rad_g = s.fvar(s.float(0.0))
     var rad_b = s.fvar(s.float(0.0))
     var vis_v = s.fvar(s.float(1.0))
 
+    s.begin_if(is_wrc_mode)
+    # Primary `SOTA_GI_MODE_WRC` World Radiance Cache irradiance lookup (zero per-pixel bounce rays!)
+    var wrc_hit = s.uvar(s.uint(0))
+    s.begin_if(wrc_valid)
+    var wi_p = emit_sota_wrc_irradiance(s, b_sc, cur_bank, hit_px, hit_py, hit_pz, nx, ny, nz)
+    s.begin_if(s.fgt(wi_p[3], s.float(1e-4)))
+    s.store(rad_r, wi_p[0])
+    s.store(rad_g, wi_p[1])
+    s.store(rad_b, wi_p[2])
+    s.store(wrc_hit, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.begin_if(s.ieq(s.load_u(wrc_hit), s.uint(0)))
+    s.store(rad_r, s.fmul(sky_r, hemi_k))
+    s.store(rad_g, s.fmul(sky_g, hemi_k))
+    s.store(rad_b, s.fmul(sky_b, hemi_k))
+    s.end_if()
     if enable_ray_query:
+        var c_rays = _ctrl(s, b_sc, SOTA_CTRL_CONTACT_RAYS)
+        s.begin_if(s.ine(c_rays, s.uint(0)))
+        var c_rad = s.nmax(s.float(0.15), _ctrl_f(s, b_sc, SOTA_CTRL_CONTACT_RADIUS))
+        var c_seed = s.bit_xor(
+            s.bit_xor(s.imul(sx, s.uint(1973)), s.imul(sy, s.uint(9277))),
+            s.bit_xor(s.imul(frame_idx, s.uint(26699)), s.uint(0x85EBCA6B)),
+        )
+        var ch1 = emit_pcg_hash_f01(s, c_seed)
+        var ch2 = emit_pcg_hash_f01(s, ch1[0])
+        var cdir = emit_cosine_hemisphere_dir(s, nx, ny, nz, ch1[1], ch2[1])
+        var cro_x = s.fma(nx, s.float(0.015), hit_px)
+        var cro_y = s.fma(ny, s.float(0.015), hit_py)
+        var cro_z = s.fma(nz, s.float(0.015), hit_pz)
+        var c_hit = emit_sota_trace_surface(
+            s, tlas_var, b_verts, b_indices, b_instances, b_materials, bindless_arr,
+            cro_x, cro_y, cro_z, cdir[0], cdir[1], cdir[2], c_rad,
+        )
+        s.begin_if(c_hit.hit)
+        var ao_k = s.nclamp(s.fdiv(c_hit.t, c_rad), s.float(0.18), s.float(1.0))
+        s.store(rad_r, s.fmul(s.load_f(rad_r), ao_k))
+        s.store(rad_g, s.fmul(s.load_f(rad_g), ao_k))
+        s.store(rad_b, s.fmul(s.load_f(rad_b), ao_k))
+        s.store(vis_v, ao_k)
+        s.end_if()
+        s.end_if()
+    s.begin_else()
+    if enable_ray_query:
+        var seed_init = s.bit_xor(
+            s.bit_xor(s.imul(sx, s.uint(1973)), s.imul(sy, s.uint(9277))),
+            s.bit_xor(s.imul(frame_idx, s.uint(26699)), s.uint(0x9E3779B9)),
+        )
+        var rng_v = s.uvar(seed_init)
+        var sum_r = s.fvar(s.float(0.0))
+        var sum_g = s.fvar(s.float(0.0))
+        var sum_b = s.fvar(s.float(0.0))
+        var ray_v = s.uvar(s.uint(0))
+        s.begin_loop()
+        var r_cur = s.load_u(ray_v)
+        s.break_if(s.uge(r_cur, pixel_rays))
+
         var thr_r = s.fvar(s.float(1.0))
         var thr_g = s.fvar(s.float(1.0))
         var thr_b = s.fvar(s.float(1.0))
@@ -1722,11 +1811,6 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
         var cur_nx_v = s.fvar(nx)
         var cur_ny_v = s.fvar(ny)
         var cur_nz_v = s.fvar(nz)
-        var seed_init = s.bit_xor(
-            s.bit_xor(s.imul(bx, s.uint(1973)), s.imul(by, s.uint(9277))),
-            s.bit_xor(s.imul(frame_idx, s.uint(26699)), s.uint(0x9E3779B9)),
-        )
-        var rng_v = s.uvar(seed_init)
         var bounce_v = s.uvar(s.uint(0))
 
         s.begin_loop()
@@ -1757,9 +1841,9 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
         s.begin_if(s.logical_not(hit.hit))
         # Sky miss: evaluate environment cubemap along bounce ray
         var env = s.sample_cube_lod(env_cube, s.vec3(bdir[0], bdir[1], bdir[2]), s.float(1.0))
-        s.store(rad_r, s.fma(tr, s.fmul(s.extract_f(env, 0), ibl_int), s.load_f(rad_r)))
-        s.store(rad_g, s.fma(tg, s.fmul(s.extract_f(env, 1), ibl_int), s.load_f(rad_g)))
-        s.store(rad_b, s.fma(tb, s.fmul(s.extract_f(env, 2), ibl_int), s.load_f(rad_b)))
+        s.store(sum_r, s.fma(tr, s.fmul(s.extract_f(env, 0), ibl_int), s.load_f(sum_r)))
+        s.store(sum_g, s.fma(tg, s.fmul(s.extract_f(env, 1), ibl_int), s.load_f(sum_g)))
+        s.store(sum_b, s.fma(tb, s.fmul(s.extract_f(env, 2), ibl_int), s.load_f(sum_b)))
         s.store(done_v, s.uint(1))
         s.begin_else()
         s.begin_if(hit.backface)
@@ -1779,9 +1863,9 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
             s, tlas_var, b_verts, b_indices, b_instances, b_materials, b_glob, b_clusters, bindless_arr,
             hox, hoy, hoz, hit.nx, hit.ny, hit.nz,
         )
-        s.store(rad_r, s.fma(tr, s.fma(hit.kd_r, dl[0], hit.em_r), s.load_f(rad_r)))
-        s.store(rad_g, s.fma(tg, s.fma(hit.kd_g, dl[1], hit.em_g), s.load_f(rad_g)))
-        s.store(rad_b, s.fma(tb, s.fma(hit.kd_b, dl[2], hit.em_b), s.load_f(rad_b)))
+        s.store(sum_r, s.fma(tr, s.fma(hit.kd_r, dl[0], hit.em_r), s.load_f(sum_r)))
+        s.store(sum_g, s.fma(tg, s.fma(hit.kd_g, dl[1], hit.em_g), s.load_f(sum_g)))
+        s.store(sum_b, s.fma(tb, s.fma(hit.kd_b, dl[2], hit.em_b), s.load_f(sum_b)))
 
         var next_b = s.iadd(b_cur, s.uint(1))
         var is_last = s.uge(next_b, max_bounces)
@@ -1790,9 +1874,9 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
         s.begin_if(wrc_term)
         var wi = emit_sota_wrc_irradiance(s, b_sc, cur_bank, hit.px, hit.py, hit.pz, hit.nx, hit.ny, hit.nz)
         s.begin_if(s.fgt(wi[3], s.float(1e-4)))
-        s.store(rad_r, s.fma(s.fmul(tr, hit.kd_r), wi[0], s.load_f(rad_r)))
-        s.store(rad_g, s.fma(s.fmul(tg, hit.kd_g), wi[1], s.load_f(rad_g)))
-        s.store(rad_b, s.fma(s.fmul(tb, hit.kd_b), wi[2], s.load_f(rad_b)))
+        s.store(sum_r, s.fma(s.fmul(tr, hit.kd_r), wi[0], s.load_f(sum_r)))
+        s.store(sum_g, s.fma(s.fmul(tg, hit.kd_g), wi[1], s.load_f(sum_g)))
+        s.store(sum_b, s.fma(s.fmul(tb, hit.kd_b), wi[2], s.load_f(sum_b)))
         s.end_if()
         s.end_if()
         s.store(done_v, s.uint(1))
@@ -1820,6 +1904,14 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
         s.break_if(s.ine(s.load_u(done_v), s.uint(0)))
         s.store(bounce_v, s.iadd(b_cur, s.uint(1)))
         s.end_loop()
+
+        s.store(ray_v, s.iadd(r_cur, s.uint(1)))
+        s.end_loop()
+
+        var inv_pr = s.fdiv(s.float(1.0), s.float_from_uint(pixel_rays))
+        s.store(rad_r, s.fmul(s.load_f(sum_r), inv_pr))
+        s.store(rad_g, s.fmul(s.load_f(sum_g), inv_pr))
+        s.store(rad_b, s.fmul(s.load_f(sum_b), inv_pr))
     else:
         # Non-RT fallback: WRC probe lookup when available, else depth-aware neighborhood + sky SH0
         var used_wrc = s.uvar(s.uint(0))
@@ -1833,14 +1925,11 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
         s.end_if()
         s.end_if()
         s.begin_if(s.ieq(s.load_u(used_wrc), s.uint(0)))
-        var sky_r = s.load_float(b_glob, s.uint(72))
-        var sky_g = s.load_float(b_glob, s.uint(73))
-        var sky_b = s.load_float(b_glob, s.uint(74))
-        var hemi_k = s.fmul(ibl_int, s.fmul(s.float(0.28), s.nmax(s.fma(ny, s.float(0.5), s.float(0.5)), s.float(0.15))))
         s.store(rad_r, s.fma(c_r, s.float(0.75), s.fmul(s.fmul(sky_r, hemi_k), s.float(0.25))))
         s.store(rad_g, s.fma(c_g, s.float(0.75), s.fmul(s.fmul(sky_g, hemi_k), s.float(0.25))))
         s.store(rad_b, s.fma(c_b, s.float(0.75), s.fmul(s.fmul(sky_b, hemi_k), s.float(0.25))))
         s.end_if()
+    s.end_if()
 
     # Firefly luma clamp (`SOTA_CTRL_CLAMP`, default 12.0)
     var rr = s.nmax(s.float(0.0), s.load_f(rad_r))
@@ -1852,14 +1941,62 @@ def sota_gi_path_lowres_resolve_shader(enable_ray_query: Bool = False) -> List[U
         s.fdiv(firefly_clamp, s.nmax(r_luma, s.float(1e-4))),
         s.float(1.0),
     )
-    s.store_float(b_hist, out_base, s.fmul(rr, clamp_s))
-    s.store_float(b_hist, s.iadd(out_base, s.uint(1)), s.fmul(rg, clamp_s))
-    s.store_float(b_hist, s.iadd(out_base, s.uint(2)), s.fmul(rb, clamp_s))
+    var cl_r = s.fmul(rr, clamp_s)
+    var cl_g = s.fmul(rg, clamp_s)
+    var cl_b = s.fmul(rb, clamp_s)
+
+    s.begin_if(is_fullres)
+    # Full-res (`scale == 1`): write directly into `b_hdr` (skipping bilateral upsample!)
+    # and apply progressive Monte Carlo accumulation when `SOTA_FLAG_ACCUMULATE` is active.
+    var fin_r = s.fvar(cl_r)
+    var fin_g = s.fvar(cl_g)
+    var fin_b = s.fvar(cl_b)
+    s.begin_if(is_accum)
+    var a_off = s.iadd(accum_base, s.imul(pix_full, s.uint(4)))
+    s.begin_if(s.ieq(accum_n, s.uint(0)))
+    s.store_float(b_hist, a_off, cl_r)
+    s.store_float(b_hist, s.iadd(a_off, s.uint(1)), cl_g)
+    s.store_float(b_hist, s.iadd(a_off, s.uint(2)), cl_b)
+    s.store_float(b_hist, s.iadd(a_off, s.uint(3)), s.float(1.0))
+    s.begin_else()
+    var pr = s.load_float(b_hist, a_off)
+    var pg = s.load_float(b_hist, s.iadd(a_off, s.uint(1)))
+    var pb = s.load_float(b_hist, s.iadd(a_off, s.uint(2)))
+    var pn = s.nmax(s.float(0.0), s.load_float(b_hist, s.iadd(a_off, s.uint(3))))
+    var nr = s.fadd(pr, cl_r)
+    var ng = s.fadd(pg, cl_g)
+    var nb = s.fadd(pb, cl_b)
+    var nn = s.fadd(pn, s.float(1.0))
+    s.store_float(b_hist, a_off, nr)
+    s.store_float(b_hist, s.iadd(a_off, s.uint(1)), ng)
+    s.store_float(b_hist, s.iadd(a_off, s.uint(2)), nb)
+    s.store_float(b_hist, s.iadd(a_off, s.uint(3)), nn)
+    var inv_n = s.fdiv(s.float(1.0), s.nmax(s.float(1.0), nn))
+    s.store(fin_r, s.fmul(nr, inv_n))
+    s.store(fin_g, s.fmul(ng, inv_n))
+    s.store(fin_b, s.fmul(nb, inv_n))
+    s.end_if()
+    s.end_if()
+
+    var eff_bw = s.select_f(
+        is_accum,
+        s.float(1.0),
+        s.select_f(s.fgt(direct_blend_raw, s.float(1e-4)), s.nclamp(direct_blend_raw, s.float(0.0), s.float(1.0)), s.float(1.0)),
+    )
+    var one_m_bw = s.fsub(s.float(1.0), eff_bw)
+    s.store_float(b_hdr, c_base, s.fma(s.load_f(fin_r), eff_bw, s.fmul(c_r, one_m_bw)))
+    s.store_float(b_hdr, s.iadd(c_base, s.uint(1)), s.fma(s.load_f(fin_g), eff_bw, s.fmul(c_g, one_m_bw)))
+    s.store_float(b_hdr, s.iadd(c_base, s.uint(2)), s.fma(s.load_f(fin_b), eff_bw, s.fmul(c_b, one_m_bw)))
+    s.begin_else()
+    s.store_float(b_hist, out_base, cl_r)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(1)), cl_g)
+    s.store_float(b_hist, s.iadd(out_base, s.uint(2)), cl_b)
     s.store_float(b_hist, s.iadd(out_base, s.uint(3)), cz)
     s.store_float(b_hist, s.iadd(out_base, s.uint(4)), cnx)
     s.store_float(b_hist, s.iadd(out_base, s.uint(5)), cny)
     s.store_float(b_hist, s.iadd(out_base, s.uint(6)), s.float(1.0))
     s.store_float(b_hist, s.iadd(out_base, s.uint(7)), s.load_f(vis_v))
+    s.end_if()
     s.end_if()
 
     return s.finish()

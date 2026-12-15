@@ -213,14 +213,123 @@ struct OctaImpostorAtlas(Copyable, Movable):
         self.covered_texels = 0
 
 
+@always_inline
+def _wrap_uv_texel(u: Float32, v: Float32, w: Int, h: Int) -> Tuple[Int, Int, Int, Int, Float32, Float32]:
+    var wu = u - floor(u)
+    var wv = v - floor(v)
+    var fx = wu * Float32(w) - Float32(0.5)
+    var fy = wv * Float32(h) - Float32(0.5)
+    var x0 = Int(floor(fx))
+    var y0 = Int(floor(fy))
+    var tx = fx - Float32(x0)
+    var ty = fy - Float32(y0)
+    var ix0 = ((x0 % w) + w) % w
+    var iy0 = ((y0 % h) + h) % h
+    var ix1 = (ix0 + 1) % w
+    var iy1 = (iy0 + 1) % h
+    return (ix0, iy0, ix1, iy1, tx, ty)
+
+
+def _sample_rgba8_bilinear_srgb(
+    rgba: List[UInt8], w: Int, h: Int, u: Float32, v: Float32
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Bilinear RGBA8 lookup returning linear RGB (`_srgb8_to_lin`) and linear alpha in `[0, 1]` (#079)."""
+    var c = _wrap_uv_texel(u, v, w, h)
+    var i00 = (c[1] * w + c[0]) * 4
+    var i10 = (c[1] * w + c[2]) * 4
+    var i01 = (c[3] * w + c[0]) * 4
+    var i11 = (c[3] * w + c[2]) * 4
+    var tx = c[4]
+    var ty = c[5]
+    var w00 = (Float32(1.0) - tx) * (Float32(1.0) - ty)
+    var w10 = tx * (Float32(1.0) - ty)
+    var w01 = (Float32(1.0) - tx) * ty
+    var w11 = tx * ty
+    var r = (
+        _srgb8_to_lin(rgba[i00]) * w00
+        + _srgb8_to_lin(rgba[i10]) * w10
+        + _srgb8_to_lin(rgba[i01]) * w01
+        + _srgb8_to_lin(rgba[i11]) * w11
+    )
+    var g = (
+        _srgb8_to_lin(rgba[i00 + 1]) * w00
+        + _srgb8_to_lin(rgba[i10 + 1]) * w10
+        + _srgb8_to_lin(rgba[i01 + 1]) * w01
+        + _srgb8_to_lin(rgba[i11 + 1]) * w11
+    )
+    var b = (
+        _srgb8_to_lin(rgba[i00 + 2]) * w00
+        + _srgb8_to_lin(rgba[i10 + 2]) * w10
+        + _srgb8_to_lin(rgba[i01 + 2]) * w01
+        + _srgb8_to_lin(rgba[i11 + 2]) * w11
+    )
+    var a = (
+        Float32(Int(rgba[i00 + 3])) * w00
+        + Float32(Int(rgba[i10 + 3])) * w10
+        + Float32(Int(rgba[i01 + 3])) * w01
+        + Float32(Int(rgba[i11 + 3])) * w11
+    ) * Float32(1.0 / 255.0)
+    return (r, g, b, _clamp01(a))
+
+
+def _sample_rgba8_bilinear_linear(
+    rgba: List[UInt8], w: Int, h: Int, u: Float32, v: Float32
+) -> Tuple[Float32, Float32, Float32, Float32]:
+    """Bilinear RGBA8 lookup returning linear `[0, 1]` channels (for tangent-space normal maps, #079)."""
+    var c = _wrap_uv_texel(u, v, w, h)
+    var i00 = (c[1] * w + c[0]) * 4
+    var i10 = (c[1] * w + c[2]) * 4
+    var i01 = (c[3] * w + c[0]) * 4
+    var i11 = (c[3] * w + c[2]) * 4
+    var tx = c[4]
+    var ty = c[5]
+    var w00 = (Float32(1.0) - tx) * (Float32(1.0) - ty)
+    var w10 = tx * (Float32(1.0) - ty)
+    var w01 = (Float32(1.0) - tx) * ty
+    var w11 = tx * ty
+    var inv255 = Float32(1.0 / 255.0)
+    var r = (
+        Float32(Int(rgba[i00])) * w00
+        + Float32(Int(rgba[i10])) * w10
+        + Float32(Int(rgba[i01])) * w01
+        + Float32(Int(rgba[i11])) * w11
+    ) * inv255
+    var g = (
+        Float32(Int(rgba[i00 + 1])) * w00
+        + Float32(Int(rgba[i10 + 1])) * w10
+        + Float32(Int(rgba[i01 + 1])) * w01
+        + Float32(Int(rgba[i11 + 1])) * w11
+    ) * inv255
+    var b = (
+        Float32(Int(rgba[i00 + 2])) * w00
+        + Float32(Int(rgba[i10 + 2])) * w10
+        + Float32(Int(rgba[i01 + 2])) * w01
+        + Float32(Int(rgba[i11 + 2])) * w11
+    ) * inv255
+    var a = (
+        Float32(Int(rgba[i00 + 3])) * w00
+        + Float32(Int(rgba[i10 + 3])) * w10
+        + Float32(Int(rgba[i01 + 3])) * w01
+        + Float32(Int(rgba[i11 + 3])) * w11
+    ) * inv255
+    return (r, g, b, a)
+
+
 def bake_octa_impostor_atlas(
     mesh: NativeMesh,
     grid_n: Int = 4,
     cell_res: Int = 32,
     name: String = "impostor",
     base_color: Vec3 = Vec3(0.36, 0.54, 0.28),
+    albedo_atlas_rgba: List[UInt8] = List[UInt8](),
+    atlas_w: Int = 0,
+    atlas_h: Int = 0,
+    alpha_cutoff: Float32 = Float32(0.35),
+    normal_atlas_rgba: List[UInt8] = List[UInt8](),
 ) -> OctaImpostorAtlas:
-    """Bakes a full hemi-octahedral impostor atlas (albedo+AO, normal+spread, depth+coverage)."""
+    """Bakes a full hemi-octahedral impostor atlas (albedo+AO, normal+spread, depth+coverage),
+    optionally sampling an alpha-cutout RGBA8 sprig albedo atlas (`albedo_atlas_rgba`) and
+    tangent-space normal atlas (`normal_atlas_rgba`) via mesh UVs (`#079`)."""
     var atlas = OctaImpostorAtlas(name, grid_n, cell_res)
     var nv = len(mesh.positions) // 3
     var nt = len(mesh.indices) // 3
@@ -249,6 +358,11 @@ def bake_octa_impostor_atlas(
     # Linear vertex-color table (ported from legacy `sota_geometry_impostor` into unified `octa_impostor`):
     # multiplies `base_color` by mesh linear vertex colours when present (RGBA8 sRGB->linear).
     var has_vcol = len(mesh.colors) >= nv * 4
+    var has_uv = len(mesh.texcoords) >= nv * 2
+    var has_tang = len(mesh.tangents) >= nv * 4
+    var has_albedo_atlas = has_uv and atlas_w > 0 and atlas_h > 0 and len(albedo_atlas_rgba) >= atlas_w * atlas_h * 4
+    var has_normal_atlas = has_uv and atlas_w > 0 and atlas_h > 0 and len(normal_atlas_rgba) >= atlas_w * atlas_h * 4
+    var eff_cutoff = _clamp01(alpha_cutoff)
     var vcol = List[Vec3](capacity=nv)
     for i in range(nv):
         if has_vcol:
@@ -299,6 +413,28 @@ def bake_octa_impostor_atlas(
                 if _dot(fnorm, fwd) < Float32(0.0):
                     fnorm = Vec3(-fnorm.x, -fnorm.y, -fnorm.z)
 
+                # Precompute per-triangle UV-space tangent basis when sampling a tangent-space normal atlas
+                var tri_t = Vec3(1.0, 0.0, 0.0)
+                var tri_b = Vec3(0.0, 1.0, 0.0)
+                if has_normal_atlas:
+                    var u0 = mesh.texcoords[i0 * 2]
+                    var v0 = mesh.texcoords[i0 * 2 + 1]
+                    var du1 = mesh.texcoords[i1 * 2] - u0
+                    var dv1 = mesh.texcoords[i1 * 2 + 1] - v0
+                    var du2 = mesh.texcoords[i2 * 2] - u0
+                    var dv2 = mesh.texcoords[i2 * 2 + 1] - v0
+                    var det = du1 * dv2 - du2 * dv1
+                    if abs(det) > Float32(1e-7):
+                        var inv_det = Float32(1.0) / det
+                        var e1 = p1 - p0
+                        var e2 = p2 - p0
+                        tri_t = _safe_norm((e1 * dv2 - e2 * dv1) * inv_det)
+                        tri_b = _safe_norm((e2 * du1 - e1 * du2) * inv_det)
+                    else:
+                        var tb_fb = _ortho_basis(fnorm)
+                        tri_t = tb_fb[0]
+                        tri_b = tb_fb[1]
+
                 var ax = px[i0]; var ay = py[i0]; var az = pz[i0]
                 var bx = px[i1]; var by = py[i1]; var bz = pz[i1]
                 var cx = px[i2]; var cy = py[i2]; var cz = pz[i2]
@@ -320,6 +456,17 @@ def bake_octa_impostor_atlas(
                         var w2 = Float32(1.0) - w0 - w1
                         if w0 < Float32(0.0) or w1 < Float32(0.0) or w2 < Float32(0.0):
                             continue
+                        var tu = Float32(0.0)
+                        var tv = Float32(0.0)
+                        var tex_rgb = Vec3(1.0, 1.0, 1.0)
+                        if has_albedo_atlas or has_normal_atlas:
+                            tu = mesh.texcoords[i0 * 2] * w0 + mesh.texcoords[i1 * 2] * w1 + mesh.texcoords[i2 * 2] * w2
+                            tv = mesh.texcoords[i0 * 2 + 1] * w0 + mesh.texcoords[i1 * 2 + 1] * w1 + mesh.texcoords[i2 * 2 + 1] * w2
+                        if has_albedo_atlas:
+                            var sa = _sample_rgba8_bilinear_srgb(albedo_atlas_rgba, atlas_w, atlas_h, tu, tv)
+                            if sa[3] < eff_cutoff:
+                                continue
+                            tex_rgb = Vec3(sa[0], sa[1], sa[2])
                         var z = w0 * az + w1 * bz + w2 * cz
                         var li = y * cr + x
                         var snorm = fnorm
@@ -333,12 +480,41 @@ def bake_octa_impostor_atlas(
                             )
                             if _dot(snorm, fwd) < Float32(0.0):
                                 snorm = Vec3(-snorm.x, -snorm.y, -snorm.z)
+                        if has_normal_atlas:
+                            var sn = _sample_rgba8_bilinear_linear(normal_atlas_rgba, atlas_w, atlas_h, tu, tv)
+                            var ts_x = sn[0] * Float32(2.0) - Float32(1.0)
+                            var ts_y = sn[1] * Float32(2.0) - Float32(1.0)
+                            var ts_z = max(Float32(0.05), sn[2] * Float32(2.0) - Float32(1.0))
+                            var t_use: Vec3
+                            var b_use: Vec3
+                            if has_tang:
+                                var t_raw = Vec3(
+                                    mesh.tangents[i0 * 4] * w0 + mesh.tangents[i1 * 4] * w1 + mesh.tangents[i2 * 4] * w2,
+                                    mesh.tangents[i0 * 4 + 1] * w0 + mesh.tangents[i1 * 4 + 1] * w1 + mesh.tangents[i2 * 4 + 1] * w2,
+                                    mesh.tangents[i0 * 4 + 2] * w0 + mesh.tangents[i1 * 4 + 2] * w1 + mesh.tangents[i2 * 4 + 2] * w2,
+                                )
+                                var t_sign = Float32(-1.0) if (
+                                    mesh.tangents[i0 * 4 + 3] * w0 + mesh.tangents[i1 * 4 + 3] * w1 + mesh.tangents[i2 * 4 + 3] * w2
+                                ) < Float32(0.0) else Float32(1.0)
+                                t_use = _safe_norm(t_raw - snorm * _dot(t_raw, snorm))
+                                b_use = _safe_norm(_cross(snorm, t_use)) * t_sign
+                            else:
+                                t_use = _safe_norm(tri_t - snorm * _dot(tri_t, snorm))
+                                var b_orth = tri_b - snorm * _dot(tri_b, snorm) - t_use * _dot(tri_b, t_use)
+                                b_use = _safe_norm(b_orth) if _dot(b_orth, b_orth) > Float32(1e-6) else _safe_norm(_cross(snorm, t_use))
+                            snorm = _safe_norm(t_use * ts_x + b_use * ts_y + snorm * ts_z)
+                            if _dot(snorm, fwd) < Float32(0.0):
+                                snorm = Vec3(-snorm.x, -snorm.y, -snorm.z)
                         n_acc[li] = n_acc[li] + snorm
                         n_cnt[li] += 1
                         if z < zbuf[li]:
                             zbuf[li] = z
                             n_first[li] = snorm
-                            colb[li] = vcol[i0] * w0 + vcol[i1] * w1 + vcol[i2] * w2
+                            var vc = vcol[i0] * w0 + vcol[i1] * w1 + vcol[i2] * w2
+                            if has_albedo_atlas:
+                                colb[li] = Vec3(vc.x * tex_rgb.x, vc.y * tex_rgb.y, vc.z * tex_rgb.z)
+                            else:
+                                colb[li] = vc
 
             # 3-ring edge dilation of colour & normal into empty border texels so bilinear filtering never bleeds black!
             var cov = List[Bool](length=cr * cr, fill=False)
@@ -376,6 +552,7 @@ def bake_octa_impostor_atlas(
 
             var ox = gx * cr
             var oy = gy * cr
+            var encode_srgb = has_vcol or has_albedo_atlas
             for y in range(cr):
                 for x in range(cr):
                     var li = y * cr + x
@@ -383,9 +560,9 @@ def bake_octa_impostor_atlas(
                         continue
                     var dst = (oy + y) * ad + (ox + x)
                     var c_lin = colb[li]
-                    var r8 = _lin_to_srgb8(c_lin.x) if has_vcol else Int(_clamp01(c_lin.x) * Float32(255.0) + Float32(0.5))
-                    var g8 = _lin_to_srgb8(c_lin.y) if has_vcol else Int(_clamp01(c_lin.y) * Float32(255.0) + Float32(0.5))
-                    var b8 = _lin_to_srgb8(c_lin.z) if has_vcol else Int(_clamp01(c_lin.z) * Float32(255.0) + Float32(0.5))
+                    var r8 = _lin_to_srgb8(c_lin.x) if encode_srgb else Int(_clamp01(c_lin.x) * Float32(255.0) + Float32(0.5))
+                    var g8 = _lin_to_srgb8(c_lin.y) if encode_srgb else Int(_clamp01(c_lin.y) * Float32(255.0) + Float32(0.5))
+                    var b8 = _lin_to_srgb8(c_lin.z) if encode_srgb else Int(_clamp01(c_lin.z) * Float32(255.0) + Float32(0.5))
                     var nrm = n_first[li]
                     if cov[li]:
                         atlas.covered_texels += 1
