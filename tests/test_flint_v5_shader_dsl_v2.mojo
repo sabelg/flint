@@ -1174,6 +1174,216 @@ def test_v20a_render_9_of_10_shaders_skinning_and_cluster_dag() raises:
     assert_equal(pool_u.mesh_spans[0].vertex_count, eu.vertex_count, "v20 #065: unpacked span vertex_count exact")
 
 
+def _spv_binding_var_id(words: List[UInt32], binding: UInt32) -> UInt32:
+    """Returns the SPIR-V variable result-id decorated with `Binding == binding`, or 0 if absent."""
+    var i = 5
+    while i < len(words):
+        var w = words[i]
+        var op = w & UInt32(0xFFFF)
+        var wc = Int(w >> UInt32(16))
+        if wc <= 0 or i + wc > len(words):
+            break
+        # OpDecorate(71) <target> Binding(33) <binding>
+        if op == UInt32(71) and wc >= 4 and words[i + 2] == UInt32(33) and words[i + 3] == binding:
+            return words[i + 1]
+        i += wc
+    return UInt32(0)
+
+
+def _spv_count_buffer_stores(words: List[UInt32], buf_var_id: UInt32) -> Int:
+    """Counts `OpStore` instructions targeting `OpAccessChain` pointers derived from `buf_var_id`."""
+    var ptrs = List[UInt32]()
+    var stores = 0
+    var i = 5
+    while i < len(words):
+        var w = words[i]
+        var op = w & UInt32(0xFFFF)
+        var wc = Int(w >> UInt32(16))
+        if wc <= 0 or i + wc > len(words):
+            break
+        # OpAccessChain(65) <type> <res> <base> ...
+        if op == UInt32(65) and wc >= 4 and words[i + 3] == buf_var_id:
+            ptrs.append(words[i + 2])
+        # OpStore(62) <ptr> <obj>
+        elif op == UInt32(62) and wc >= 3:
+            var dst = words[i + 1]
+            for pi in range(len(ptrs)):
+                if ptrs[pi] == dst:
+                    stores += 1
+                    break
+        i += wc
+    return stores
+
+
+def _spv_has_buffer_nmax_merge(words: List[UInt32], buf_var_id: UInt32) -> Bool:
+    """Verifies a SPIR-V module performs `store(buf, bitcast(NMax(bitcast(load(buf)), val)))`."""
+    var buf_ptrs = List[UInt32]()
+    var loaded_vals = List[UInt32]()
+    var nmax_vals = List[UInt32]()
+    var i = 5
+    while i < len(words):
+        var w = words[i]
+        var op = w & UInt32(0xFFFF)
+        var wc = Int(w >> UInt32(16))
+        if wc <= 0 or i + wc > len(words):
+            break
+        if op == UInt32(65) and wc >= 4 and words[i + 3] == buf_var_id:
+            buf_ptrs.append(words[i + 2])
+        elif op == UInt32(61) and wc >= 4:  # OpLoad <ty> <res> <ptr>
+            var src = words[i + 3]
+            for pi in range(len(buf_ptrs)):
+                if buf_ptrs[pi] == src:
+                    loaded_vals.append(words[i + 2])
+                    break
+        elif op == UInt32(124) and wc >= 4:  # OpBitcast <ty> <res> <operand>
+            var src = words[i + 3]
+            for li in range(len(loaded_vals)):
+                if loaded_vals[li] == src:
+                    loaded_vals.append(words[i + 2])
+                    break
+            for ni in range(len(nmax_vals)):
+                if nmax_vals[ni] == src:
+                    nmax_vals.append(words[i + 2])
+                    break
+        elif op == UInt32(12) and wc >= 7 and words[i + 4] == UInt32(80):  # OpExtInst GLSL.std.450 NMax(80)
+            var op_a = words[i + 5]
+            var op_b = words[i + 6]
+            var uses_load = False
+            for li in range(len(loaded_vals)):
+                if loaded_vals[li] == op_a or loaded_vals[li] == op_b:
+                    uses_load = True
+                    break
+            if uses_load:
+                nmax_vals.append(words[i + 2])
+        elif op == UInt32(62) and wc >= 3:  # OpStore <ptr> <obj>
+            var dst = words[i + 1]
+            var val = words[i + 2]
+            var dst_is_buf = False
+            for pi in range(len(buf_ptrs)):
+                if buf_ptrs[pi] == dst:
+                    dst_is_buf = True
+                    break
+            if dst_is_buf:
+                for ni in range(len(nmax_vals)):
+                    if nmax_vals[ni] == val:
+                        return True
+        i += wc
+    return False
+
+
+def test_v21a_fxaa_tsr4_reactive_max_and_parallel_materials() raises:
+    """Verifies v21-A deliverables:
+      - #007: FXAA binds `BIND_TSR4_META_TEX` for true linear depth (`tex_meta.z`) & both FXAA and TSR4
+              Karis/RCAS store write full upscaled `b_hdr[0..7]` (RGB, depth, velocity, oct normal).
+      - #013: Water, RT glass, and HZB SSR glass perform monotonic `max` reactive mask merge on `b_oit`.
+      - #080: `PbrMaps.to_periodic_pbr_set` parallel bake & row-parallel `synthesize_micro_material`
+              match serial output bit-for-bit across all 8 microstructure materials.
+    """
+    from flint.render.aaa_post_tsr import (
+        BIND_TSR4_CUR_TEX,
+        BIND_TSR4_HDR,
+        BIND_TSR4_META_TEX,
+        BIND_TSR4_OUT_IMG,
+        aaa_fxaa_upscale_spatial_fallback_shader,
+        aaa_tsr_v4_image_resolve_shader,
+    )
+    from flint.render.aaa_visbuffer import BIND_AAA_OIT_NODES
+    from flint.render.aaa_water import aaa_water_refract_shader
+    from flint.render.aaa_glass import aaa_glass_hzb_ssr_refract_shader, aaa_glass_refract_shader
+    from flint.ml.diffusion.materials import PbrMaps
+    from flint.procedural.micro_materials import micro_material_ids, synthesize_micro_material
+
+    # 1. #007: FXAA spatial fallback binds `BIND_TSR4_META_TEX` & writes full 8-word `b_hdr[0..7]`
+    var fxaa_spv = aaa_fxaa_upscale_spatial_fallback_shader()
+    assert_true(validate_spirv_module(fxaa_spv).valid, "v21-A #007: FXAA fallback SPIR-V must validate")
+    var fxaa_hdr = _spv_binding_var_id(fxaa_spv, UInt32(BIND_TSR4_HDR))
+    var fxaa_cur = _spv_binding_var_id(fxaa_spv, UInt32(BIND_TSR4_CUR_TEX))
+    var fxaa_meta = _spv_binding_var_id(fxaa_spv, UInt32(BIND_TSR4_META_TEX))
+    var fxaa_out = _spv_binding_var_id(fxaa_spv, UInt32(BIND_TSR4_OUT_IMG))
+    assert_true(fxaa_hdr != 0 and fxaa_cur != 0 and fxaa_out != 0, "v21-A #007: FXAA binds HDR/CUR/OUT")
+    assert_true(fxaa_meta != 0, "v21-A #007: FXAA binds BIND_TSR4_META_TEX for true linear depth + velocity")
+    var fxaa_hdr_stores = _spv_count_buffer_stores(fxaa_spv, fxaa_hdr)
+    assert_equal(fxaa_hdr_stores, 8, "v21-A #007: FXAA writes all 8 words b_hdr[0..7] (RGB+depth+vel+octN)")
+
+    # 1b. #007: TSR4 image resolve (`emit_tsr4_karis_rcas_store_spv`) writes full 8-word `b_hdr[0..7]`
+    var tsr4_spv = aaa_tsr_v4_image_resolve_shader()
+    assert_true(validate_spirv_module(tsr4_spv).valid, "v21-A #007: TSR4 image resolve SPIR-V must validate")
+    var tsr4_hdr = _spv_binding_var_id(tsr4_spv, UInt32(BIND_TSR4_HDR))
+    assert_true(tsr4_hdr != 0, "v21-A #007: TSR4 binds BIND_TSR4_HDR")
+    var tsr4_hdr_stores = _spv_count_buffer_stores(tsr4_spv, tsr4_hdr)
+    assert_equal(tsr4_hdr_stores, 8, "v21-A #007: TSR4 Karis/RCAS store writes all 8 words b_hdr[0..7]")
+
+    # 2. #013: Monotonic `max` reactive mask merge in water + RT glass + HZB SSR glass
+    var w_no_rt = aaa_water_refract_shader(False)
+    var w_rt = aaa_water_refract_shader(True)
+    var g_rt = aaa_glass_refract_shader()
+    var g_hzb = aaa_glass_hzb_ssr_refract_shader()
+    assert_true(validate_spirv_module(w_no_rt).valid, "v21-A #013: water(no_rt) SPIR-V valid")
+    assert_true(validate_spirv_module(w_rt).valid, "v21-A #013: water(rt) SPIR-V valid")
+    assert_true(validate_spirv_module(g_rt).valid, "v21-A #013: RT glass SPIR-V valid")
+    assert_true(validate_spirv_module(g_hzb).valid, "v21-A #013: HZB SSR glass SPIR-V valid")
+    var w_no_rt_oit = _spv_binding_var_id(w_no_rt, UInt32(BIND_AAA_OIT_NODES))
+    var w_rt_oit = _spv_binding_var_id(w_rt, UInt32(BIND_AAA_OIT_NODES))
+    var g_rt_oit = _spv_binding_var_id(g_rt, UInt32(BIND_AAA_OIT_NODES))
+    var g_hzb_oit = _spv_binding_var_id(g_hzb, UInt32(BIND_AAA_OIT_NODES))
+    assert_true(_spv_has_buffer_nmax_merge(w_no_rt, w_no_rt_oit), "v21-A #013: water(no_rt) uses monotonic NMax reactive merge")
+    assert_true(_spv_has_buffer_nmax_merge(w_rt, w_rt_oit), "v21-A #013: water(rt) uses monotonic NMax reactive merge")
+    assert_true(_spv_has_buffer_nmax_merge(g_rt, g_rt_oit), "v21-A #013: RT glass uses monotonic NMax reactive merge")
+    assert_true(_spv_has_buffer_nmax_merge(g_hzb, g_hzb_oit), "v21-A #013: HZB SSR glass uses monotonic NMax reactive merge")
+
+    # 3a. #080: `PbrMaps.to_periodic_pbr_set` parallel vs serial bit-identical parity
+    var pm = PbrMaps()
+    var p_sz = 32
+    var p_n = p_sz * p_sz
+    pm.size = p_sz
+    pm.basecolor = List[Float32](length=p_n * 3, fill=Float32(0.0))
+    pm.normal = List[Float32](length=p_n * 3, fill=Float32(0.5))
+    pm.height = List[Float32](length=p_n, fill=Float32(0.5))
+    pm.roughness = List[Float32](length=p_n, fill=Float32(0.4))
+    pm.metallic = List[Float32](length=p_n, fill=Float32(0.1))
+    for y in range(p_sz):
+        for x in range(p_sz):
+            var idx = y * p_sz + x
+            var u = Float32(x) / Float32(p_sz)
+            var v = Float32(y) / Float32(p_sz)
+            pm.basecolor[idx * 3] = Float32(0.2) + Float32(0.6) * u
+            pm.basecolor[idx * 3 + 1] = Float32(0.3) + Float32(0.5) * v
+            pm.basecolor[idx * 3 + 2] = Float32(0.4)
+            pm.normal[idx * 3] = Float32(0.5)
+            pm.normal[idx * 3 + 1] = Float32(0.5)
+            pm.normal[idx * 3 + 2] = Float32(1.0)
+            pm.height[idx] = Float32(0.25) + Float32(0.5) * (Float32((x ^ y) & 7) / Float32(7.0))
+            pm.roughness[idx] = Float32(0.2) + Float32(0.6) * v
+            pm.metallic[idx] = Float32(0.8) if ((x + y) & 1) == 0 else Float32(0.0)
+    var pbr_par = pm.to_periodic_pbr_set("v21a_diff_test", parallel=True)
+    var pbr_ser = pm.to_periodic_pbr_set("v21a_diff_test", parallel=False)
+    assert_equal(len(pbr_par.albedo.pixels), p_n, "v21-A #080: PbrMaps parallel size matches")
+    for i in range(p_n):
+        assert_equal(pbr_par.albedo.pixels[i], pbr_ser.albedo.pixels[i], "v21-A #080: PbrMaps albedo bit-identical")
+        assert_equal(pbr_par.normal.pixels[i], pbr_ser.normal.pixels[i], "v21-A #080: PbrMaps normal bit-identical")
+        assert_equal(pbr_par.orm.pixels[i], pbr_ser.orm.pixels[i], "v21-A #080: PbrMaps ORM bit-identical")
+        assert_equal(pbr_par.bent_normal.pixels[i], pbr_ser.bent_normal.pixels[i], "v21-A #080: PbrMaps bent_normal bit-identical")
+        assert_equal(pbr_par.aux.pixels[i], pbr_ser.aux.pixels[i], "v21-A #080: PbrMaps aux bit-identical")
+        assert_equal(pbr_par.heights[i], pbr_ser.heights[i], "v21-A #080: PbrMaps heights bit-identical")
+
+    # 3b. #080: `synthesize_micro_material` row-parallel vs serial bit-identical parity across all 8 materials
+    var mids = micro_material_ids()
+    assert_equal(len(mids), 8, "v21-A #080: 8 specialized microstructure materials")
+    var m_res = 48
+    var m_n = m_res * m_res
+    for mi in range(len(mids)):
+        var mid = mids[mi]
+        var mp_par = synthesize_micro_material(mid, resolution=m_res, seed=UInt32(101 + mi), parallel=True)
+        var mp_ser = synthesize_micro_material(mid, resolution=m_res, seed=UInt32(101 + mi), parallel=False)
+        for i in range(m_n):
+            assert_equal(mp_par.albedo.pixels[i], mp_ser.albedo.pixels[i], "v21-A #080: micro albedo bit-identical")
+            assert_equal(mp_par.normal.pixels[i], mp_ser.normal.pixels[i], "v21-A #080: micro normal bit-identical")
+            assert_equal(mp_par.orm.pixels[i], mp_ser.orm.pixels[i], "v21-A #080: micro ORM bit-identical")
+            assert_equal(mp_par.bent_normal.pixels[i], mp_ser.bent_normal.pixels[i], "v21-A #080: micro bent_normal bit-identical")
+            assert_equal(mp_par.aux.pixels[i], mp_ser.aux.pixels[i], "v21-A #080: micro aux bit-identical")
+            assert_equal(mp_par.heights[i], mp_ser.heights[i], "v21-A #080: micro heights bit-identical")
+
+
 def main() raises:
     print("[Flint v5] ShaderDsl v2 Multi-Target & Stylized Lookdev Suite")
     test_bindless_16bit_and_sample_grad_spirv()
@@ -1204,4 +1414,6 @@ def main() raises:
     print("  [PASS] (13) v19-A #004/#007/#010/#015 SotaMatGraph ir_only, TSR4 OIT reactive, foliage clusters/cel & generalized GI resolve")
     test_v20a_render_9_of_10_shaders_skinning_and_cluster_dag()
     print("  [PASS] (14) v20-A #004/#010/#015/#046/#065 material SPIR-V gate, PATH AO gate, impostor clusters+cel, Gram-Schmidt skinning & cluster DAG pool")
+    test_v21a_fxaa_tsr4_reactive_max_and_parallel_materials()
+    print("  [PASS] (15) v21-A #007/#013/#080 FXAA/TSR4 b_hdr[0..7] depth+vel+octN, water/glass monotonic NMax reactive merge & parallel PBR/micro-materials")
     print("[Flint v5] ALL ShaderDsl v2 tests PASSED!")

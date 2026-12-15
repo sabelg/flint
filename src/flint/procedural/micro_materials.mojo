@@ -16,6 +16,8 @@ HBAO, curvature/cavity aux, and Kaplanyan/Toksvig Specular AA):
 from std.collections import List
 from std.math import abs, atan2, cos, floor, max, min, sin, sqrt
 
+from flint.core.ecs import run_parallel_ctx
+from flint.core.jobs import JobPool
 from flint.core.math import Vec3
 from flint.procedural.pbr_catalog import (
     GEN_HAMMERED_METAL,
@@ -25,6 +27,7 @@ from flint.procedural.pbr_catalog import (
     GEN_WOVEN_FABRIC,
     PbrMaterialSpec,
     PeriodicPbrSet,
+    bake_periodic_pbr_maps,
     bake_periodic_pbr_maps_parallel,
     get_pbr_catalog,
     periodic_fbm2d,
@@ -234,14 +237,209 @@ def _hex_periodic_dist(u: Float32, v: Float32, cols: Int, rows: Int) -> Tuple[Fl
     return (max(Float32(0.0), best_d2 - best_d1), best_d1)
 
 
+comptime _MICRO_THINFILM_SOAP: Int = 0
+comptime _MICRO_DAMASCUS_STEEL: Int = 1
+comptime _MICRO_BROCADE_SILK: Int = 2
+comptime _MICRO_ENDGRAIN_OAK: Int = 3
+comptime _MICRO_PEBBLED_LEATHER: Int = 4
+comptime _MICRO_HEX_HONEYCOMB: Int = 5
+comptime _MICRO_DENDRITIC_FROST: Int = 6
+comptime _MICRO_PRECIOUS_OPAL: Int = 7
+
+
+@fieldwise_init
+struct _MicroMatCtx(Copyable, ImplicitlyCopyable, Movable):
+    """Row-parallel synthesis context for `synthesize_micro_material` (#080)."""
+
+    var kind: Int
+    var res: Int
+    var inv_res: Float32
+    var seed: UInt32
+    var heights_ptr: Int
+    var roughs_ptr: Int
+    var metals_ptr: Int
+    var albedo_px_ptr: Int
+    var albedo_h_ptr: Int
+
+
+def _micro_material_row_worker(ctx_addr: Int, y: Int):
+    """Synthesizes scanline `y` of a microstructure material deterministically (bit-identical to serial)."""
+    ref ctx = Pointer[_MicroMatCtx, MutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var kind = ctx.kind
+    var res = ctx.res
+    var inv_res = ctx.inv_res
+    var seed = ctx.seed
+    var heights = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.heights_ptr)
+    var roughs = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.roughs_ptr)
+    var metals = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.metals_ptr)
+    var albedo_px = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=ctx.albedo_px_ptr)
+    var albedo_h = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.albedo_h_ptr)
+
+    var v = (Float32(y) + Float32(0.5)) * inv_res
+    for x in range(res):
+        var u = (Float32(x) + Float32(0.5)) * inv_res
+        var idx = y * res + x
+        var h_val: Float32
+        var rough: Float32
+        var met: Float32
+        var col: Vec3
+
+        if kind == _MICRO_THINFILM_SOAP:
+            var swirl_u = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(7))
+            var swirl_v = periodic_fbm2d(u + Float32(0.37), v + Float32(0.61), 4, 4, 4, Float32(0.55), seed + UInt32(19))
+            var thickness_field = periodic_fbm2d(
+                u + (swirl_u - Float32(0.5)) * Float32(0.28),
+                v + (swirl_v - Float32(0.5)) * Float32(0.28),
+                3, 3, 4, Float32(0.5), seed + UInt32(37),
+            )
+            var ripples = sin((v * Float32(6.0) + swirl_u * Float32(1.4)) * _TAU) * Float32(0.5) + Float32(0.5)
+            # View-dependent thin-film workflow: store normalized film thickness in `heights` (mapped by
+            # `thinfilm_params_for_material` -> [140nm, 1010nm], IOR 1.333) and keep static albedo
+            # view-angle-neutral instead of baking a fixed `cos_theta_t=0.86` rainbow into albedo.
+            var thick_norm = _clamp01((thickness_field * Float32(760.0) + ripples * Float32(110.0)) / Float32(870.0))
+            var film_density = Float32(0.84) + thick_norm * Float32(0.10)
+            col = Vec3(film_density * Float32(0.96), film_density * Float32(0.99), min(Float32(0.98), film_density * Float32(1.03)))
+            h_val = thick_norm
+            rough = _clamp01(Float32(0.05) + (Float32(1.0) - thickness_field) * Float32(0.08))
+            met = Float32(0.04)
+
+        elif kind == _MICRO_DAMASCUS_STEEL:
+            var warp_a = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(11))
+            var warp_b = periodic_fbm2d(u + warp_a * Float32(0.22), v + warp_a * Float32(0.16), 6, 6, 4, Float32(0.52), seed + UInt32(29))
+            var folds = sin((u * Float32(10.0) + warp_a * Float32(4.2) + warp_b * Float32(2.8)) * _TAU)
+            var band = _smoothstep(Float32(-0.35), Float32(0.35), folds)
+            var micro = periodic_fbm2d(u, v, 24, 6, 3, Float32(0.5), seed + UInt32(53))
+            h_val = _clamp01(Float32(0.38) + band * Float32(0.36) + (micro - Float32(0.5)) * Float32(0.12))
+            var bright_steel = Vec3(0.78, 0.80, 0.83)
+            var etched_carbon = Vec3(0.22, 0.24, 0.27)
+            col = etched_carbon * (Float32(1.0) - band) + bright_steel * band
+            col = col * (Float32(0.92) + micro * Float32(0.16))
+            rough = _clamp01(Float32(0.18) + (Float32(1.0) - band) * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.08))
+            met = _clamp01(Float32(0.90) + band * Float32(0.08))
+
+        elif kind == _MICRO_BROCADE_SILK:
+            var threads = 20
+            var tx = sin(u * Float32(threads) * _TAU) * Float32(0.5) + Float32(0.5)
+            var ty = sin(v * Float32(threads) * _TAU) * Float32(0.5) + Float32(0.5)
+            # Periodic jacquard medallion motif (4x4 symmetric harmonic lattice)
+            var motif = (
+                cos(u * Float32(4.0) * _TAU) * cos(v * Float32(4.0) * _TAU)
+                + Float32(0.45) * cos((u + v) * Float32(4.0) * _TAU) * cos((u - v) * Float32(4.0) * _TAU)
+            )
+            var is_gold = _smoothstep(Float32(0.18), Float32(0.42), motif)
+            var twill = sin((u * Float32(threads) + v * Float32(threads)) * _TAU * Float32(0.5))
+            var strand = tx if twill >= Float32(0.0) else ty
+            var fuzz = periodic_fbm2d(u, v, 16, 16, 3, Float32(0.5), seed + UInt32(41))
+            h_val = _clamp01(Float32(0.25) + strand * Float32(0.48) + is_gold * Float32(0.16) + (fuzz - Float32(0.5)) * Float32(0.08))
+            var crimson = Vec3(0.56, 0.10, 0.16) * (Float32(0.70) + strand * Float32(0.40))
+            var gold = Vec3(0.90, 0.72, 0.28) * (Float32(0.75) + ty * Float32(0.35))
+            col = crimson * (Float32(1.0) - is_gold) + gold * is_gold
+            rough = _clamp01(Float32(0.56) - is_gold * Float32(0.28) - strand * Float32(0.08))
+            met = is_gold * Float32(0.72)
+
+        elif kind == _MICRO_ENDGRAIN_OAK:
+            # Periodic concentric heartwood rings centered at (0.5, 0.5) blended cleanly at border via toroidal distance
+            var dx = u - Float32(0.5)
+            var dy = v - Float32(0.5)
+            var r = sqrt(dx * dx + dy * dy)
+            var ang = atan2(dy, dx)
+            var wobble = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.5), seed + UInt32(17))
+            # Periodic radial boundary blending so tile edge wraps seamlessly
+            var border_fade = _smoothstep(Float32(0.36), Float32(0.50), max(abs(dx), abs(dy)))
+            var ring_arg = (r * Float32(14.0) + wobble * Float32(1.35)) * _TAU
+            var rings_core = sin(ring_arg) * Float32(0.5) + Float32(0.5)
+            var rings_edge = sin((periodic_fbm2d(u, v, 6, 6, 3, Float32(0.5), seed + UInt32(61)) * Float32(6.0)) * _TAU) * Float32(0.5) + Float32(0.5)
+            var rings = rings_core * (Float32(1.0) - border_fade) + rings_edge * border_fade
+            # Medullary rays radiating from pith
+            var rays = _smoothstep(Float32(0.82), Float32(0.98), abs(sin(ang * Float32(18.0) + wobble * Float32(0.5)))) * (Float32(1.0) - border_fade)
+            var pores = periodic_worley2d(u, v, 18, 18, Float32(0.7), seed + UInt32(83))[0]
+            h_val = _clamp01(Float32(0.32) + rings * Float32(0.38) + rays * Float32(0.14) - (Float32(1.0) - pores) * Float32(0.10))
+            var earlywood = Vec3(0.66, 0.48, 0.30)
+            var latewood = Vec3(0.32, 0.21, 0.11)
+            col = latewood * (Float32(1.0) - rings) + earlywood * rings + Vec3(0.08, 0.06, 0.03) * rays
+            rough = _clamp01(Float32(0.62) + (Float32(1.0) - rings) * Float32(0.18))
+            met = Float32(0.0)
+
+        elif kind == _MICRO_PEBBLED_LEATHER:
+            var wv = periodic_worley2d(u, v, 14, 14, Float32(0.82), seed + UInt32(23))
+            var crease = _smoothstep(Float32(0.02), Float32(0.16), wv[1])
+            var dome = _clamp01(Float32(1.0) - wv[0] * Float32(0.95))
+            var micro = periodic_fbm2d(u, v, 12, 12, 3, Float32(0.5), seed + UInt32(97))
+            h_val = _clamp01(Float32(0.16) + crease * (Float32(0.36) + dome * Float32(0.38)) + (micro - Float32(0.5)) * Float32(0.08))
+            var hide_hi = Vec3(0.38, 0.23, 0.13)
+            var hide_lo = Vec3(0.24, 0.14, 0.08)
+            var crease_col = Vec3(0.11, 0.06, 0.04)
+            var cell_col = hide_lo * (Float32(1.0) - wv[2]) + hide_hi * wv[2]
+            col = crease_col * (Float32(1.0) - crease) + cell_col * crease
+            col = col * (Float32(0.90) + dome * Float32(0.18))
+            rough = _clamp01(Float32(0.40) + (Float32(1.0) - crease) * Float32(0.38) - dome * Float32(0.12))
+            met = Float32(0.0)
+
+        elif kind == _MICRO_HEX_HONEYCOMB:
+            var hx = _hex_periodic_dist(u, v, 8, 8)
+            var wall_d = hx[0]
+            var wall = Float32(1.0) - _smoothstep(Float32(0.04), Float32(0.12), wall_d)
+            var cup = _clamp01(Float32(1.0) - hx[1] * Float32(1.5))
+            var wax_var = periodic_fbm2d(u, v, 8, 8, 3, Float32(0.5), seed + UInt32(31))
+            h_val = _clamp01(Float32(0.18) + wall * Float32(0.72) + (Float32(1.0) - wall) * cup * Float32(0.15) + (wax_var - Float32(0.5)) * Float32(0.06))
+            var wax_col = Vec3(0.98, 0.87, 0.54)
+            var honey_col = Vec3(0.88, 0.56, 0.10) * (Float32(0.65) + cup * Float32(0.45))
+            col = honey_col * (Float32(1.0) - wall) + wax_col * wall
+            rough = _clamp01(Float32(0.22) + wall * Float32(0.36) + (wax_var - Float32(0.5)) * Float32(0.08))
+            met = Float32(0.0)
+
+        elif kind == _MICRO_DENDRITIC_FROST:
+            # 6-fold crystal interference directions (periodic integer lattice wavevectors)
+            var w = periodic_fbm2d(u, v, 6, 6, 4, Float32(0.5), seed + UInt32(47)) * Float32(0.14)
+            var r1 = periodic_ridged2d(u + w, v, 6, 6, 4, seed + UInt32(13))
+            var r2 = periodic_ridged2d(u * Float32(0.5) + v * Float32(0.5) + w, v - u * Float32(0.5), 8, 8, 4, seed + UInt32(29))
+            var r3 = periodic_ridged2d(u - v * Float32(0.5) + w, v * Float32(0.5) + u * Float32(0.5), 8, 8, 4, seed + UInt32(59))
+            var crystal = max(r1, max(r2, r3))
+            var needle = _smoothstep(Float32(0.52), Float32(0.88), crystal)
+            var sparkle = periodic_worley2d(u, v, 24, 24, Float32(0.9), seed + UInt32(73))[2]
+            h_val = _clamp01(Float32(0.20) + needle * Float32(0.72) + (sparkle - Float32(0.5)) * Float32(0.08))
+            var deep_ice = Vec3(0.32, 0.52, 0.72)
+            var frost_hi = Vec3(0.90, 0.96, 1.0)
+            col = deep_ice * (Float32(1.0) - needle) + frost_hi * needle
+            rough = _clamp01(Float32(0.12) + needle * Float32(0.30) - _smoothstep(Float32(0.85), Float32(0.98), sparkle) * Float32(0.10))
+            met = Float32(0.0)
+
+        else:
+            # _MICRO_PRECIOUS_OPAL
+            var cells = periodic_worley2d(u, v, 10, 10, Float32(0.85), seed + UInt32(67))
+            var fine = periodic_worley2d(u, v, 20, 20, Float32(0.85), seed + UInt32(89))
+            var vein = periodic_ridged2d(u, v, 4, 4, 4, seed + UInt32(19))
+            var flash_mask = _smoothstep(Float32(0.52), Float32(0.84), cells[2]) * _smoothstep(Float32(0.05), Float32(0.22), cells[1])
+            var thick_nm = Float32(220.0) + cells[2] * Float32(480.0) + fine[2] * Float32(220.0)
+            var flash_rgb = thinfilm_interference_rgb(thick_nm, Float32(1.45), Float32(0.90))
+            var matrix = Vec3(0.10, 0.12, 0.16) * (Float32(0.75) + vein * Float32(0.50))
+            col = matrix * (Float32(1.0) - flash_mask) + flash_rgb * flash_mask
+            h_val = _clamp01(Float32(0.45) + vein * Float32(0.22) + flash_mask * Float32(0.14))
+            rough = _clamp01(Float32(0.10) + (Float32(1.0) - flash_mask) * Float32(0.22))
+            met = flash_mask * Float32(0.15)
+
+        heights[unsafe_offset=idx] = h_val
+        roughs[unsafe_offset=idx] = rough
+        metals[unsafe_offset=idx] = met
+        albedo_px[unsafe_offset=idx] = _pack_argb(
+            255,
+            Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
+            Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
+            Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
+        )
+        albedo_h[unsafe_offset=idx] = h_val
+
+
 def synthesize_micro_material(
     material_id: String,
     resolution: Int = 128,
     seed: UInt32 = 101,
+    parallel: Bool = True,
 ) -> PeriodicPbrSet:
     """Synthesizes an exact-periodic (`0.00` seam) microstructure PBR map set.
 
-    Supports all 8 specialized microstructure IDs and delegates any of the 18 base catalog
+    Supports all 8 specialized microstructure IDs (row-parallelized via `run_parallel_ctx` when
+    `parallel=True`, bit-identical to serial, #080) and delegates any of the 18 base catalog
     IDs seamlessly to `synthesize_catalog_material`.
     """
     if not is_micro_material_id(material_id):
@@ -255,179 +453,58 @@ def synthesize_micro_material(
     var metals = List[Float32](length=n, fill=Float32(0.0))
     var inv_res = Float32(1.0) / Float32(res)
 
-    var real_size = Float32(0.35)
-    var bump_scale = Float32(0.008)
-    if material_id == "damascus_folded_steel":
-        real_size = Float32(0.30); bump_scale = Float32(0.005)
+    var kind: Int
+    var real_size: Float32
+    var bump_scale: Float32
+    if material_id == "thinfilm_soap_iridescent":
+        kind = _MICRO_THINFILM_SOAP; real_size = Float32(0.35); bump_scale = Float32(0.008)
+    elif material_id == "damascus_folded_steel":
+        kind = _MICRO_DAMASCUS_STEEL; real_size = Float32(0.30); bump_scale = Float32(0.005)
     elif material_id == "woven_brocade_silk":
-        real_size = Float32(0.40); bump_scale = Float32(0.006)
+        kind = _MICRO_BROCADE_SILK; real_size = Float32(0.40); bump_scale = Float32(0.006)
     elif material_id == "endgrain_oak_rings":
-        real_size = Float32(0.50); bump_scale = Float32(0.012)
+        kind = _MICRO_ENDGRAIN_OAK; real_size = Float32(0.50); bump_scale = Float32(0.012)
     elif material_id == "pebbled_leather_grain":
-        real_size = Float32(0.35); bump_scale = Float32(0.008)
+        kind = _MICRO_PEBBLED_LEATHER; real_size = Float32(0.35); bump_scale = Float32(0.008)
     elif material_id == "hexagonal_honeycomb":
-        real_size = Float32(0.25); bump_scale = Float32(0.014)
+        kind = _MICRO_HEX_HONEYCOMB; real_size = Float32(0.25); bump_scale = Float32(0.014)
     elif material_id == "dendritic_frost_crystal":
-        real_size = Float32(0.45); bump_scale = Float32(0.009)
-    elif material_id == "precious_opal_matrix":
-        real_size = Float32(0.20); bump_scale = Float32(0.006)
+        kind = _MICRO_DENDRITIC_FROST; real_size = Float32(0.45); bump_scale = Float32(0.009)
+    else:
+        kind = _MICRO_PRECIOUS_OPAL; real_size = Float32(0.20); bump_scale = Float32(0.006)
 
-    for y in range(res):
-        var v = (Float32(y) + Float32(0.5)) * inv_res
-        for x in range(res):
-            var u = (Float32(x) + Float32(0.5)) * inv_res
-            var idx = y * res + x
-            var h_val: Float32
-            var rough: Float32
-            var met: Float32
-            var col: Vec3
+    var ctx = _MicroMatCtx(
+        kind=kind,
+        res=res,
+        inv_res=inv_res,
+        seed=seed,
+        heights_ptr=Int(heights.unsafe_ptr()),
+        roughs_ptr=Int(roughs.unsafe_ptr()),
+        metals_ptr=Int(metals.unsafe_ptr()),
+        albedo_px_ptr=Int(albedo.pixels.unsafe_ptr()),
+        albedo_h_ptr=Int(albedo.heights.unsafe_ptr()),
+    )
+    if parallel:
+        var pool = JobPool()
+        run_parallel_ctx(pool, res, ctx, _micro_material_row_worker)
+    else:
+        var ctx_addr = Int(Pointer(to=ctx))
+        for y in range(res):
+            _micro_material_row_worker(ctx_addr, y)
+    _ = ctx
 
-            if material_id == "thinfilm_soap_iridescent":
-                var swirl_u = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(7))
-                var swirl_v = periodic_fbm2d(u + Float32(0.37), v + Float32(0.61), 4, 4, 4, Float32(0.55), seed + UInt32(19))
-                var thickness_field = periodic_fbm2d(
-                    u + (swirl_u - Float32(0.5)) * Float32(0.28),
-                    v + (swirl_v - Float32(0.5)) * Float32(0.28),
-                    3, 3, 4, Float32(0.5), seed + UInt32(37),
-                )
-                var ripples = sin((v * Float32(6.0) + swirl_u * Float32(1.4)) * _TAU) * Float32(0.5) + Float32(0.5)
-                # View-dependent thin-film workflow: store normalized film thickness in `heights` (mapped by
-                # `thinfilm_params_for_material` -> [140nm, 1010nm], IOR 1.333) and keep static albedo
-                # view-angle-neutral instead of baking a fixed `cos_theta_t=0.86` rainbow into albedo.
-                var thick_norm = _clamp01((thickness_field * Float32(760.0) + ripples * Float32(110.0)) / Float32(870.0))
-                var film_density = Float32(0.84) + thick_norm * Float32(0.10)
-                col = Vec3(film_density * Float32(0.96), film_density * Float32(0.99), min(Float32(0.98), film_density * Float32(1.03)))
-                h_val = thick_norm
-                rough = _clamp01(Float32(0.05) + (Float32(1.0) - thickness_field) * Float32(0.08))
-                met = Float32(0.04)
-
-            elif material_id == "damascus_folded_steel":
-                var warp_a = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.55), seed + UInt32(11))
-                var warp_b = periodic_fbm2d(u + warp_a * Float32(0.22), v + warp_a * Float32(0.16), 6, 6, 4, Float32(0.52), seed + UInt32(29))
-                var folds = sin((u * Float32(10.0) + warp_a * Float32(4.2) + warp_b * Float32(2.8)) * _TAU)
-                var band = _smoothstep(Float32(-0.35), Float32(0.35), folds)
-                var micro = periodic_fbm2d(u, v, 24, 6, 3, Float32(0.5), seed + UInt32(53))
-                h_val = _clamp01(Float32(0.38) + band * Float32(0.36) + (micro - Float32(0.5)) * Float32(0.12))
-                var bright_steel = Vec3(0.78, 0.80, 0.83)
-                var etched_carbon = Vec3(0.22, 0.24, 0.27)
-                col = etched_carbon * (Float32(1.0) - band) + bright_steel * band
-                col = col * (Float32(0.92) + micro * Float32(0.16))
-                rough = _clamp01(Float32(0.18) + (Float32(1.0) - band) * Float32(0.24) + (micro - Float32(0.5)) * Float32(0.08))
-                met = _clamp01(Float32(0.90) + band * Float32(0.08))
-
-            elif material_id == "woven_brocade_silk":
-                var threads = 20
-                var tx = sin(u * Float32(threads) * _TAU) * Float32(0.5) + Float32(0.5)
-                var ty = sin(v * Float32(threads) * _TAU) * Float32(0.5) + Float32(0.5)
-                # Periodic jacquard medallion motif (4x4 symmetric harmonic lattice)
-                var motif = (
-                    cos(u * Float32(4.0) * _TAU) * cos(v * Float32(4.0) * _TAU)
-                    + Float32(0.45) * cos((u + v) * Float32(4.0) * _TAU) * cos((u - v) * Float32(4.0) * _TAU)
-                )
-                var is_gold = _smoothstep(Float32(0.18), Float32(0.42), motif)
-                var twill = sin((u * Float32(threads) + v * Float32(threads)) * _TAU * Float32(0.5))
-                var strand = tx if twill >= Float32(0.0) else ty
-                var fuzz = periodic_fbm2d(u, v, 16, 16, 3, Float32(0.5), seed + UInt32(41))
-                h_val = _clamp01(Float32(0.25) + strand * Float32(0.48) + is_gold * Float32(0.16) + (fuzz - Float32(0.5)) * Float32(0.08))
-                var crimson = Vec3(0.56, 0.10, 0.16) * (Float32(0.70) + strand * Float32(0.40))
-                var gold = Vec3(0.90, 0.72, 0.28) * (Float32(0.75) + ty * Float32(0.35))
-                col = crimson * (Float32(1.0) - is_gold) + gold * is_gold
-                rough = _clamp01(Float32(0.56) - is_gold * Float32(0.28) - strand * Float32(0.08))
-                met = is_gold * Float32(0.72)
-
-            elif material_id == "endgrain_oak_rings":
-                # Periodic concentric heartwood rings centered at (0.5, 0.5) blended cleanly at border via toroidal distance
-                var dx = u - Float32(0.5)
-                var dy = v - Float32(0.5)
-                var r = sqrt(dx * dx + dy * dy)
-                var ang = atan2(dy, dx)
-                var wobble = periodic_fbm2d(u, v, 4, 4, 4, Float32(0.5), seed + UInt32(17))
-                # Periodic radial boundary blending so tile edge wraps seamlessly
-                var border_fade = _smoothstep(Float32(0.36), Float32(0.50), max(abs(dx), abs(dy)))
-                var ring_arg = (r * Float32(14.0) + wobble * Float32(1.35)) * _TAU
-                var rings_core = sin(ring_arg) * Float32(0.5) + Float32(0.5)
-                var rings_edge = sin((periodic_fbm2d(u, v, 6, 6, 3, Float32(0.5), seed + UInt32(61)) * Float32(6.0)) * _TAU) * Float32(0.5) + Float32(0.5)
-                var rings = rings_core * (Float32(1.0) - border_fade) + rings_edge * border_fade
-                # Medullary rays radiating from pith
-                var rays = _smoothstep(Float32(0.82), Float32(0.98), abs(sin(ang * Float32(18.0) + wobble * Float32(0.5)))) * (Float32(1.0) - border_fade)
-                var pores = periodic_worley2d(u, v, 18, 18, Float32(0.7), seed + UInt32(83))[0]
-                h_val = _clamp01(Float32(0.32) + rings * Float32(0.38) + rays * Float32(0.14) - (Float32(1.0) - pores) * Float32(0.10))
-                var earlywood = Vec3(0.66, 0.48, 0.30)
-                var latewood = Vec3(0.32, 0.21, 0.11)
-                col = latewood * (Float32(1.0) - rings) + earlywood * rings + Vec3(0.08, 0.06, 0.03) * rays
-                rough = _clamp01(Float32(0.62) + (Float32(1.0) - rings) * Float32(0.18))
-                met = Float32(0.0)
-
-            elif material_id == "pebbled_leather_grain":
-                var wv = periodic_worley2d(u, v, 14, 14, Float32(0.82), seed + UInt32(23))
-                var crease = _smoothstep(Float32(0.02), Float32(0.16), wv[1])
-                var dome = _clamp01(Float32(1.0) - wv[0] * Float32(0.95))
-                var micro = periodic_fbm2d(u, v, 12, 12, 3, Float32(0.5), seed + UInt32(97))
-                h_val = _clamp01(Float32(0.16) + crease * (Float32(0.36) + dome * Float32(0.38)) + (micro - Float32(0.5)) * Float32(0.08))
-                var hide_hi = Vec3(0.38, 0.23, 0.13)
-                var hide_lo = Vec3(0.24, 0.14, 0.08)
-                var crease_col = Vec3(0.11, 0.06, 0.04)
-                var cell_col = hide_lo * (Float32(1.0) - wv[2]) + hide_hi * wv[2]
-                col = crease_col * (Float32(1.0) - crease) + cell_col * crease
-                col = col * (Float32(0.90) + dome * Float32(0.18))
-                rough = _clamp01(Float32(0.40) + (Float32(1.0) - crease) * Float32(0.38) - dome * Float32(0.12))
-                met = Float32(0.0)
-
-            elif material_id == "hexagonal_honeycomb":
-                var hx = _hex_periodic_dist(u, v, 8, 8)
-                var wall_d = hx[0]
-                var wall = Float32(1.0) - _smoothstep(Float32(0.04), Float32(0.12), wall_d)
-                var cup = _clamp01(Float32(1.0) - hx[1] * Float32(1.5))
-                var wax_var = periodic_fbm2d(u, v, 8, 8, 3, Float32(0.5), seed + UInt32(31))
-                h_val = _clamp01(Float32(0.18) + wall * Float32(0.72) + (Float32(1.0) - wall) * cup * Float32(0.15) + (wax_var - Float32(0.5)) * Float32(0.06))
-                var wax_col = Vec3(0.98, 0.87, 0.54)
-                var honey_col = Vec3(0.88, 0.56, 0.10) * (Float32(0.65) + cup * Float32(0.45))
-                col = honey_col * (Float32(1.0) - wall) + wax_col * wall
-                rough = _clamp01(Float32(0.22) + wall * Float32(0.36) + (wax_var - Float32(0.5)) * Float32(0.08))
-                met = Float32(0.0)
-
-            elif material_id == "dendritic_frost_crystal":
-                # 6-fold crystal interference directions (periodic integer lattice wavevectors)
-                var w = periodic_fbm2d(u, v, 6, 6, 4, Float32(0.5), seed + UInt32(47)) * Float32(0.14)
-                var r1 = periodic_ridged2d(u + w, v, 6, 6, 4, seed + UInt32(13))
-                var r2 = periodic_ridged2d(u * Float32(0.5) + v * Float32(0.5) + w, v - u * Float32(0.5), 8, 8, 4, seed + UInt32(29))
-                var r3 = periodic_ridged2d(u - v * Float32(0.5) + w, v * Float32(0.5) + u * Float32(0.5), 8, 8, 4, seed + UInt32(59))
-                var crystal = max(r1, max(r2, r3))
-                var needle = _smoothstep(Float32(0.52), Float32(0.88), crystal)
-                var sparkle = periodic_worley2d(u, v, 24, 24, Float32(0.9), seed + UInt32(73))[2]
-                h_val = _clamp01(Float32(0.20) + needle * Float32(0.72) + (sparkle - Float32(0.5)) * Float32(0.08))
-                var deep_ice = Vec3(0.32, 0.52, 0.72)
-                var frost_hi = Vec3(0.90, 0.96, 1.0)
-                col = deep_ice * (Float32(1.0) - needle) + frost_hi * needle
-                rough = _clamp01(Float32(0.12) + needle * Float32(0.30) - _smoothstep(Float32(0.85), Float32(0.98), sparkle) * Float32(0.10))
-                met = Float32(0.0)
-
-            else:
-                # precious_opal_matrix
-                var cells = periodic_worley2d(u, v, 10, 10, Float32(0.85), seed + UInt32(67))
-                var fine = periodic_worley2d(u, v, 20, 20, Float32(0.85), seed + UInt32(89))
-                var vein = periodic_ridged2d(u, v, 4, 4, 4, seed + UInt32(19))
-                var flash_mask = _smoothstep(Float32(0.52), Float32(0.84), cells[2]) * _smoothstep(Float32(0.05), Float32(0.22), cells[1])
-                var thick_nm = Float32(220.0) + cells[2] * Float32(480.0) + fine[2] * Float32(220.0)
-                var flash_rgb = thinfilm_interference_rgb(thick_nm, Float32(1.45), Float32(0.90))
-                var matrix = Vec3(0.10, 0.12, 0.16) * (Float32(0.75) + vein * Float32(0.50))
-                col = matrix * (Float32(1.0) - flash_mask) + flash_rgb * flash_mask
-                h_val = _clamp01(Float32(0.45) + vein * Float32(0.22) + flash_mask * Float32(0.14))
-                rough = _clamp01(Float32(0.10) + (Float32(1.0) - flash_mask) * Float32(0.22))
-                met = flash_mask * Float32(0.15)
-
-            heights[idx] = h_val
-            roughs[idx] = rough
-            metals[idx] = met
-            albedo.pixels[idx] = _pack_argb(
-                255,
-                Int(_clamp01(col.x) * Float32(255.0) + Float32(0.5)),
-                Int(_clamp01(col.y) * Float32(255.0) + Float32(0.5)),
-                Int(_clamp01(col.z) * Float32(255.0) + Float32(0.5)),
-            )
-            albedo.heights[idx] = h_val
-
-    return bake_periodic_pbr_maps_parallel(
+    if parallel:
+        return bake_periodic_pbr_maps_parallel(
+            albedo,
+            heights,
+            roughs,
+            metals,
+            real_size,
+            bump_scale,
+            max(3, res // 24),
+            material_id,
+        )
+    return bake_periodic_pbr_maps(
         albedo,
         heights,
         roughs,

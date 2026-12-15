@@ -937,9 +937,10 @@ def aaa_water_refract_shader(enable_ray_query: Bool) -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(out_base, s.uint(6)), oct_nw[0])
     s.store_float(b_hdr, s.iadd(out_base, s.uint(7)), oct_nw[1])
 
-    # Mark dynamic wave surface reactive mask for `FlintTSR v3`
+    # Non-destructive monotonic `max` reactive mask merge for `FlintTSR v4` (#013)
     var react_slot = s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix_idx)
-    s.store_float(b_oit, react_slot, s.float(0.28))
+    var prev_react = s.load_float(b_oit, react_slot)
+    s.store_float(b_oit, react_slot, s.nmax(prev_react, s.float(0.28)))
     return s.finish()
 
 

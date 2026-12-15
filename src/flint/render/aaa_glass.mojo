@@ -225,6 +225,7 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     var b_hist = s.buffer(BIND_AAA_HISTORY)
     var b_vsm = s.buffer(BIND_AAA_VSM_TABLE)
     var b_surfcache = s.buffer(BIND_AAA_SURFCACHE)
+    var b_oit = s.buffer(BIND_AAA_OIT_NODES)
     var b_clusters = s.buffer(BIND_AAA_CLUSTERS)
     var vis_samp = s.sampled_image_2d(BIND_AAA_VIS_TEX, is_uint=True)
     var vsm_samp = s.sampled_image_2d(BIND_AAA_VSM_TEX)
@@ -515,6 +516,12 @@ def aaa_glass_refract_shader() -> List[UInt32]:
     s.store_float(b_hdr, o, s.fma(s.fmul(s.load_f(bg_r), tr_r), k_t, s.load_f(hdr_r)))
     s.store_float(b_hdr, s.iadd(o, s.uint(1)), s.fma(s.fmul(s.load_f(bg_g), tr_g), k_t, s.load_f(hdr_g)))
     s.store_float(b_hdr, s.iadd(o, s.uint(2)), s.fma(s.fmul(s.load_f(bg_b), tr_b), k_t, s.load_f(hdr_b)))
+
+    # Non-destructive monotonic `max` reactive mask merge for `FlintTSR v4` (#013)
+    var rt_react_slot = s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix)
+    var rt_react_w = s.nclamp(s.fma(s.fsub(s.float(1.0), opacity), s.float(0.45), s.fmul(fres, s.float(0.35))), s.float(0.15), s.float(0.75))
+    var rt_prev_react = s.load_float(b_oit, rt_react_slot)
+    s.store_float(b_oit, rt_react_slot, s.nmax(rt_prev_react, rt_react_w))
 
     # 5. Static-world motion vector: TSR reprojects the refracted background, not the (spinning) surface
     var jit_x = s.load_float(b_globals, s.uint(101))
@@ -843,10 +850,11 @@ def aaa_glass_hzb_ssr_refract_shader() -> List[UInt32]:
     s.store_float(b_hdr, s.iadd(hb, s.uint(1)), s.fadd(s.fma(s.load_f(bg_g), tr_g, s.load_f(cur_g)), fin_ssr_g))
     s.store_float(b_hdr, s.iadd(hb, s.uint(2)), s.fadd(s.fma(s.load_f(bg_b), tr_b, s.load_f(cur_b)), fin_ssr_b))
 
-    # Write TSR reactive weight to `b_oit` reactive mask so temporal upscaler avoids refraction ghosting
+    # Non-destructive monotonic `max` reactive mask merge for `FlintTSR v4` (#013)
     var react_slot = s.iadd(s.uint(UInt32(AAA_OIT_REACTIVE_BASE_WORDS)), pix)
     var react_w = s.nclamp(s.fma(s.fsub(s.float(1.0), opacity), s.float(0.45), s.fmul(fres, s.float(0.35))), s.float(0.15), s.float(0.75))
-    s.store_float(b_oit, react_slot, react_w)
+    var prev_react = s.load_float(b_oit, react_slot)
+    s.store_float(b_oit, react_slot, s.nmax(prev_react, react_w))
 
     # Reconstruct world position from `z_glass` and write static-world TSR motion vectors into `b_hdr[hb+4..5]`
     s.begin_if(s.logical_and(s.fgt(z_glass, s.float(1e-4)), s.flt(z_glass, s.float(50000.0))))

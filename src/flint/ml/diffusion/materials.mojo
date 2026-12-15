@@ -28,7 +28,7 @@ from flint.platform.os import read_bytes, write_bytes, make_dirs
 from flint.assets.image import write_png
 from flint.assets.model import NativeModel, NativeMesh, NativeTexture
 from flint.assets.glb_writer import write_native_glb
-from flint.procedural.pbr_catalog import PeriodicPbrSet, bake_periodic_pbr_maps
+from flint.procedural.pbr_catalog import PeriodicPbrSet, bake_periodic_pbr_maps, bake_periodic_pbr_maps_parallel
 from flint.procedural.textures import TEX_KIND_ALBEDO, TexCanvas
 from flint.ml.tensor import Tensor, fptr_at
 from flint.ml.safetensors import SafeTensors
@@ -178,9 +178,11 @@ struct PbrMaps(Copyable, Movable):
         material_id: String = "diffusion_material",
         real_world_size_m: Float32 = Float32(1.0),
         bump_scale_m: Float32 = Float32(0.03),
+        parallel: Bool = True,
     ) -> PeriodicPbrSet:
         """Converts diffusion-generated `PbrMaps` into a full `PeriodicPbrSet` with HBAO, bent normals,
-        curvature/cavity aux, Toksvig specular AA, and seam audit (preserving the decoded tangent normal)."""
+        curvature/cavity aux, Toksvig specular AA, and seam audit (preserving the decoded tangent normal).
+        Uses `bake_periodic_pbr_maps_parallel` by default (`parallel=True`, #080)."""
         var sz = max(1, self.size)
         var n = sz * sz
         var albedo = TexCanvas(sz, sz, 0xFF808080)
@@ -205,15 +207,28 @@ struct PbrMaps(Copyable, Movable):
             roughs[i] = _clamp01(self.roughness[i]) if has_r else Float32(0.5)
             metals[i] = _clamp01(self.metallic[i]) if has_m else Float32(0.0)
 
-        var pbr = bake_periodic_pbr_maps(
-            albedo,
-            heights,
-            roughs,
-            metals,
-            real_world_size_m,
-            bump_scale_m,
-            max(3, sz // 24),
-            material_id,
+        var pbr = (
+            bake_periodic_pbr_maps_parallel(
+                albedo,
+                heights,
+                roughs,
+                metals,
+                real_world_size_m,
+                bump_scale_m,
+                max(3, sz // 24),
+                material_id,
+            )
+            if parallel
+            else bake_periodic_pbr_maps(
+                albedo,
+                heights,
+                roughs,
+                metals,
+                real_world_size_m,
+                bump_scale_m,
+                max(3, sz // 24),
+                material_id,
+            )
         )
         if len(self.normal) >= n * 3:
             for i in range(n):

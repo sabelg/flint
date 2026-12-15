@@ -2490,8 +2490,11 @@ def emit_tsr4_karis_rcas_store_spv(
     cur_nx: UInt32,
     cur_ny: UInt32,
     cur_z: UInt32,
+    cur_vx: UInt32 = 0,
+    cur_vy: UInt32 = 0,
 ):
-    """Shared `BIND_TSR4_*` Karis-tonemapped temporal blend, 5-tap RCAS sharpening, and `img_out`/`img_lock`/`b_hdr` writeback (#007)."""
+    """Shared `BIND_TSR4_*` Karis-tonemapped temporal blend, 5-tap RCAS sharpening, and full 8-word
+    `img_out`/`img_lock`/`b_hdr[0..7]` (RGB, linear depth, velocity, oct normal) writeback (#007)."""
     var cur_l = s.fma(cur_r, s.float(0.2126), s.fma(cur_g, s.float(0.7152), s.fmul(cur_b, s.float(0.0722))))
     var hist_l = s.fma(chr, s.float(0.2126), s.fma(chg, s.float(0.7152), s.fmul(chb, s.float(0.0722))))
     var kc = s.fdiv(s.float(1.0), s.fadd(s.float(1.0), s.nmax(s.float(0.0), cur_l)))
@@ -2540,11 +2543,17 @@ def emit_tsr4_karis_rcas_store_spv(
     var coord = s.uvec2(dx, dy)
     s.image_write(img_out, coord, s.vec4(fin_r, fin_g, fin_b, eff_conf))
     s.image_write(img_lock, coord, s.vec4(eff_conf, cur_nx, cur_ny, cur_z))
+    var out_vx = cur_vx if cur_vx != 0 else s.float(0.0)
+    var out_vy = cur_vy if cur_vy != 0 else s.float(0.0)
     var out_hb = s.imul(s.iadd(s.imul(dy, out_w), dx), s.uint(8))
     s.store_float(b_hdr, out_hb, fin_r)
     s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), fin_g)
     s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), fin_b)
     s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), cur_z)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(4)), out_vx)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(5)), out_vy)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), cur_nx)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), cur_ny)
 
 
 def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
@@ -2726,7 +2735,221 @@ def aaa_tsr_v4_image_resolve_shader() -> List[UInt32]:
         s, b_hdr, img_out, img_lock, dx, dy, out_w,
         cur_r, cur_g, cur_b, chr, chg, chb, blend_a, rcas_sharp,
         taps[1], taps[2], taps[3], taps[4], eff_conf, cur_nx, cur_ny, cur_z,
+        vx, vy,
     )
+    return s.finish()
+
+
+def aaa_fxaa_upscale_spatial_fallback_shader() -> List[UInt32]:
+    """Full 3x3 FXAA 3.11 luma edge-detect spatial AA + bilinear upscale fallback when TSR history is disabled,
+    running cleanly even when `tsr_scale < 1.0` (`render_w < output_w`).
+    Samples all 9 taps (M, N, S, E, W, NW, NE, SW, SE), computes full 3x3 Sobel orientation + gradient side
+    selection + 8-step edge endpoint span blend + FXAA 3.11 cubic smoothstep subpixel anti-aliasing.
+    Shares `BIND_TSR4_*` layout (`b_hdr` at 0, `tex_cur` at 3, `tex_meta` at 5, `img_out` at 7) and writes
+    all 8 words of `b_hdr[0..7]`: RGB, true linear depth `tex_meta.z`, velocity `tex_meta.xy`, and
+    nearest-sampled octahedral normal `(tex_cur.w, b_hdr[7])` (#007).
+    Push[0]=output_w, Push[1]=output_h, Push[2]=edge_threshold_bits, Push[3]=subpix_blend_bits,
+    Push[4]=render_w (0 -> output_w), Push[5]=render_h (0 -> output_h)."""
+    var s = AaaSpirvModule(MODEL_GL_COMPUTE, group_width=8, group_height=8, push_words=TSR4_PUSH_WORDS)
+    var b_hdr = s.buffer(BIND_TSR4_HDR)
+    var tex_src = s.sampled_image_2d(BIND_TSR4_CUR_TEX)
+    var tex_meta = s.sampled_image_2d(BIND_TSR4_META_TEX)
+    var img_dst = s.storage_image_2d(BIND_TSR4_OUT_IMG, format=IMAGE_FORMAT_RGBA16F)
+
+    var dx = s.invocation_axis(0)
+    var dy = s.invocation_axis(1)
+    var w = s.push_word(0)
+    var h = s.push_word(1)
+    var edge_th = s.nmax(s.float(0.02), s.push_float(2))
+    var subpix = s.nclamp(s.push_float(3), s.float(0.0), s.float(1.0))
+    var rw_in = s.push_word(4)
+    var rh_in = s.push_word(5)
+    var rw = s.select_u(s.ine(rw_in, s.uint(0)), rw_in, w)
+    var rh = s.select_u(s.ine(rh_in, s.uint(0)), rh_in, h)
+    s.return_if(s.logical_or(s.uge(dx, w), s.uge(dy, h)))
+
+    var fow = s.float_from_uint(w)
+    var foh = s.float_from_uint(h)
+    var frw = s.float_from_uint(rw)
+    var frh = s.float_from_uint(rh)
+    var iw_out = s.fdiv(s.float(1.0), fow)
+    var ih_out = s.fdiv(s.float(1.0), foh)
+    var u_out = s.fmul(s.fadd(s.float_from_uint(dx), s.float(0.5)), iw_out)
+    var v_out = s.fmul(s.fadd(s.float_from_uint(dy), s.float(0.5)), ih_out)
+    # Map into active `[0..rw, 0..rh]` subrect of full-capacity `output_w x output_h` `tsr4_cur_img`/`tsr4_meta_img` (#007)
+    var u_lo = s.fmul(s.float(0.5), iw_out)
+    var v_lo = s.fmul(s.float(0.5), ih_out)
+    var u_hi = s.nmax(u_lo, s.fmul(s.fsub(frw, s.float(0.5)), iw_out))
+    var v_hi = s.nmax(v_lo, s.fmul(s.fsub(frh, s.float(0.5)), ih_out))
+    var u = s.nclamp(s.fmul(u_out, s.fmul(frw, iw_out)), u_lo, u_hi)
+    var v = s.nclamp(s.fmul(v_out, s.fmul(frh, ih_out)), v_lo, v_hi)
+    var iw_src = iw_out
+    var ih_src = ih_out
+    var u_w = s.nclamp(s.fsub(u, iw_src), u_lo, u_hi)
+    var u_e = s.nclamp(s.fadd(u, iw_src), u_lo, u_hi)
+    var v_n = s.nclamp(s.fsub(v, ih_src), v_lo, v_hi)
+    var v_s = s.nclamp(s.fadd(v, ih_src), v_lo, v_hi)
+
+    # Full 3x3 neighborhood fetch (M, N, S, E, W, NW, NE, SW, SE)
+    var cm = s.sample_2d_lod(tex_src, s.vec2(u, v), s.float(0.0))
+    var cn = s.sample_2d_lod(tex_src, s.vec2(u, v_n), s.float(0.0))
+    var cs = s.sample_2d_lod(tex_src, s.vec2(u, v_s), s.float(0.0))
+    var ce = s.sample_2d_lod(tex_src, s.vec2(u_e, v), s.float(0.0))
+    var cw = s.sample_2d_lod(tex_src, s.vec2(u_w, v), s.float(0.0))
+    var cnw = s.sample_2d_lod(tex_src, s.vec2(u_w, v_n), s.float(0.0))
+    var cne = s.sample_2d_lod(tex_src, s.vec2(u_e, v_n), s.float(0.0))
+    var csw = s.sample_2d_lod(tex_src, s.vec2(u_w, v_s), s.float(0.0))
+    var cse = s.sample_2d_lod(tex_src, s.vec2(u_e, v_s), s.float(0.0))
+
+    # Nearest-sampled metadata (`vel_u`, `vel_v`, true `linear_z`) + discrete octahedral normal `(oct_nx, oct_ny)` (#007)
+    var meta_c = s.sample_2d_lod(tex_meta, s.vec2(u, v), s.float(0.0))
+    var vel_u = s.extract_f(meta_c, 0)
+    var vel_v = s.extract_f(meta_c, 1)
+    var lin_z = s.extract_f(meta_c, 2)
+    var sx_n = s.umin(s.isub(rw, s.uint(1)), s.uint_from_float(s.fmul(u, fow)))
+    var sy_n = s.umin(s.isub(rh, s.uint(1)), s.uint_from_float(s.fmul(v, foh)))
+    var cur_nearest = s.texel_fetch_f2d(tex_src, s.uvec2(sx_n, sy_n), s.uint(0))
+    var oct_nx = s.extract_f(cur_nearest, 3)
+    var src_hb = s.imul(s.iadd(s.imul(sy_n, rw), sx_n), s.uint(8))
+    var oct_ny = s.load_float(b_hdr, s.iadd(src_hb, s.uint(7)))
+
+    # Perceptual tone-compressed luma `l / (1 + l)` so HDR highlights don't overwhelm edge contrast
+    var lm_r = s.fma(s.extract_f(cm, 0), s.float(0.299), s.fma(s.extract_f(cm, 1), s.float(0.587), s.fmul(s.extract_f(cm, 2), s.float(0.114))))
+    var ln_r = s.fma(s.extract_f(cn, 0), s.float(0.299), s.fma(s.extract_f(cn, 1), s.float(0.587), s.fmul(s.extract_f(cn, 2), s.float(0.114))))
+    var ls_r = s.fma(s.extract_f(cs, 0), s.float(0.299), s.fma(s.extract_f(cs, 1), s.float(0.587), s.fmul(s.extract_f(cs, 2), s.float(0.114))))
+    var le_r = s.fma(s.extract_f(ce, 0), s.float(0.299), s.fma(s.extract_f(ce, 1), s.float(0.587), s.fmul(s.extract_f(ce, 2), s.float(0.114))))
+    var lw_r = s.fma(s.extract_f(cw, 0), s.float(0.299), s.fma(s.extract_f(cw, 1), s.float(0.587), s.fmul(s.extract_f(cw, 2), s.float(0.114))))
+    var lnw_r = s.fma(s.extract_f(cnw, 0), s.float(0.299), s.fma(s.extract_f(cnw, 1), s.float(0.587), s.fmul(s.extract_f(cnw, 2), s.float(0.114))))
+    var lne_r = s.fma(s.extract_f(cne, 0), s.float(0.299), s.fma(s.extract_f(cne, 1), s.float(0.587), s.fmul(s.extract_f(cne, 2), s.float(0.114))))
+    var lsw_r = s.fma(s.extract_f(csw, 0), s.float(0.299), s.fma(s.extract_f(csw, 1), s.float(0.587), s.fmul(s.extract_f(csw, 2), s.float(0.114))))
+    var lse_r = s.fma(s.extract_f(cse, 0), s.float(0.299), s.fma(s.extract_f(cse, 1), s.float(0.587), s.fmul(s.extract_f(cse, 2), s.float(0.114))))
+
+    var lm = s.fdiv(s.nmax(s.float(0.0), lm_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lm_r)))
+    var ln = s.fdiv(s.nmax(s.float(0.0), ln_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ln_r)))
+    var ls = s.fdiv(s.nmax(s.float(0.0), ls_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ls_r)))
+    var le = s.fdiv(s.nmax(s.float(0.0), le_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), le_r)))
+    var lw = s.fdiv(s.nmax(s.float(0.0), lw_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lw_r)))
+    var lnw = s.fdiv(s.nmax(s.float(0.0), lnw_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lnw_r)))
+    var lne = s.fdiv(s.nmax(s.float(0.0), lne_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lne_r)))
+    var lsw = s.fdiv(s.nmax(s.float(0.0), lsw_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lsw_r)))
+    var lse = s.fdiv(s.nmax(s.float(0.0), lse_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lse_r)))
+
+    var lmin = s.nmin(lm, s.nmin(s.nmin(ln, ls), s.nmin(le, lw)))
+    var lmax = s.nmax(lm, s.nmax(s.nmax(ln, ls), s.nmax(le, lw)))
+    var lrange = s.fsub(lmax, lmin)
+    var is_edge = s.fge(lrange, s.nmax(edge_th, s.fmul(lmax, s.float(0.125))))
+
+    # FXAA 3.11 3x3 subpixel low-pass aliasing factor: `(3 - 2*t) * t^2 * subpix`
+    var l_ns = s.fadd(ln, ls)
+    var l_ew = s.fadd(le, lw)
+    var l_corners = s.fadd(s.fadd(lnw, lne), s.fadd(lsw, lse))
+    var l_avg3x3 = s.fmul(s.fma(s.fadd(l_ns, l_ew), s.float(2.0), l_corners), s.float(1.0 / 12.0))
+    var sp_raw = s.nclamp(s.fdiv(s.fabs(s.fsub(l_avg3x3, lm)), s.nmax(s.float(1e-4), lrange)), s.float(0.0), s.float(1.0))
+    var sp_smooth = s.fmul(s.fmul(sp_raw, sp_raw), s.fma(sp_raw, s.float(-2.0), s.float(3.0)))
+    var subpix_blend = s.fmul(s.fmul(sp_smooth, sp_smooth), subpix)
+
+    # Full 3x3 Sobel horizontal vs vertical edge orientation
+    var two_lm = s.fmul(lm, s.float(2.0))
+    var edge_h = s.fma(
+        s.fabs(s.fsub(l_ns, two_lm)),
+        s.float(2.0),
+        s.fadd(
+            s.fabs(s.fsub(s.fadd(lnw, lsw), s.fmul(lw, s.float(2.0)))),
+            s.fabs(s.fsub(s.fadd(lne, lse), s.fmul(le, s.float(2.0)))),
+        ),
+    )
+    var edge_v = s.fma(
+        s.fabs(s.fsub(l_ew, two_lm)),
+        s.float(2.0),
+        s.fadd(
+            s.fabs(s.fsub(s.fadd(lnw, lne), s.fmul(ln, s.float(2.0)))),
+            s.fabs(s.fsub(s.fadd(lsw, lse), s.fmul(ls, s.float(2.0)))),
+        ),
+    )
+    var is_horiz = s.fge(edge_h, edge_v)
+
+    # Select perpendicular normal side with stronger local contrast (`grad_pos >= grad_neg`)
+    var l_neg = s.select_f(is_horiz, ln, lw)
+    var l_pos = s.select_f(is_horiz, ls, le)
+    var grad_neg = s.fabs(s.fsub(l_neg, lm))
+    var grad_pos = s.fabs(s.fsub(l_pos, lm))
+    var step_sign = s.select_f(s.fge(grad_pos, grad_neg), s.float(1.0), s.float(-1.0))
+    var grad_max = s.nmax(grad_neg, grad_pos)
+    var l_edge_mid = s.fmul(s.fadd(lm, s.select_f(s.fge(grad_pos, grad_neg), l_pos, l_neg)), s.float(0.5))
+
+    # 8-step bilateral edge endpoint search along the edge tangent (FXAA 3.11 High Quality)
+    var step_perp_u = s.select_f(is_horiz, s.float(0.0), s.fmul(iw_src, step_sign))
+    var step_perp_v = s.select_f(is_horiz, s.fmul(ih_src, step_sign), s.float(0.0))
+    var tang_u = s.select_f(is_horiz, iw_src, s.float(0.0))
+    var tang_v = s.select_f(is_horiz, s.float(0.0), ih_src)
+    var base_u = s.fma(step_perp_u, s.float(0.5), u)
+    var base_v = s.fma(step_perp_v, s.float(0.5), v)
+
+    var end_th = s.fmul(grad_max, s.float(0.25))
+    var d_pos_v = s.fvar(s.float(8.5))
+    var d_neg_v = s.fvar(s.float(8.5))
+    var done_p_v = s.uvar(s.uint(0))
+    var done_n_v = s.uvar(s.uint(0))
+    var step_idx_v = s.uvar(s.uint(1))
+    s.begin_loop()
+    var step_i = s.load_u(step_idx_v)
+    s.break_if(s.uge(step_i, s.uint(9)))
+    var both_done = s.logical_and(
+        s.ine(s.load_u(done_p_v), s.uint(0)),
+        s.ine(s.load_u(done_n_v), s.uint(0)),
+    )
+    s.break_if(both_done)
+    var step_f = s.float_from_uint(step_i)
+    s.begin_if(s.ieq(s.load_u(done_p_v), s.uint(0)))
+    var sp = s.sample_2d_lod(
+        tex_src, s.vec2(s.fma(tang_u, step_f, base_u), s.fma(tang_v, step_f, base_v)), s.float(0.0)
+    )
+    var lp_r = s.fma(s.extract_f(sp, 0), s.float(0.299), s.fma(s.extract_f(sp, 1), s.float(0.587), s.fmul(s.extract_f(sp, 2), s.float(0.114))))
+    var lp = s.fdiv(s.nmax(s.float(0.0), lp_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), lp_r)))
+    s.begin_if(s.fge(s.fabs(s.fsub(lp, l_edge_mid)), end_th))
+    s.store(d_pos_v, step_f)
+    s.store(done_p_v, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.begin_if(s.ieq(s.load_u(done_n_v), s.uint(0)))
+    var sn = s.sample_2d_lod(
+        tex_src, s.vec2(s.fsub(base_u, s.fmul(tang_u, step_f)), s.fsub(base_v, s.fmul(tang_v, step_f))), s.float(0.0)
+    )
+    var ln_st_r = s.fma(s.extract_f(sn, 0), s.float(0.299), s.fma(s.extract_f(sn, 1), s.float(0.587), s.fmul(s.extract_f(sn, 2), s.float(0.114))))
+    var ln_st = s.fdiv(s.nmax(s.float(0.0), ln_st_r), s.fadd(s.float(1.0), s.nmax(s.float(0.0), ln_st_r)))
+    s.begin_if(s.fge(s.fabs(s.fsub(ln_st, l_edge_mid)), end_th))
+    s.store(d_neg_v, step_f)
+    s.store(done_n_v, s.uint(1))
+    s.end_if()
+    s.end_if()
+    s.store(step_idx_v, s.iadd(step_i, s.uint(1)))
+    s.end_loop()
+
+    var d_pos = s.load_f(d_pos_v)
+    var d_neg = s.load_f(d_neg_v)
+    var edge_blend = s.nmax(
+        s.float(0.0),
+        s.fsub(s.float(0.5), s.fdiv(s.nmin(d_pos, d_neg), s.fadd(d_pos, d_neg))),
+    )
+    var final_blend = s.select_f(is_edge, s.nmax(subpix_blend, edge_blend), s.float(0.0))
+    var out_c = s.sample_2d_lod(
+        tex_src,
+        s.vec2(s.fma(step_perp_u, final_blend, u), s.fma(step_perp_v, final_blend, v)),
+        s.float(0.0),
+    )
+    var out_r = s.extract_f(out_c, 0)
+    var out_g = s.extract_f(out_c, 1)
+    var out_b = s.extract_f(out_c, 2)
+    s.image_write(img_dst, s.uvec2(dx, dy), s.vec4(out_r, out_g, out_b, s.float(1.0)))
+    var out_hb = s.imul(s.iadd(s.imul(dy, w), dx), s.uint(8))
+    s.store_float(b_hdr, out_hb, out_r)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(1)), out_g)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(2)), out_b)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(3)), lin_z)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(4)), vel_u)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(5)), vel_v)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(6)), oct_nx)
+    s.store_float(b_hdr, s.iadd(out_hb, s.uint(7)), oct_ny)
     return s.finish()
 
 

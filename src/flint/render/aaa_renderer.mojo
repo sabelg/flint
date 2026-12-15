@@ -615,6 +615,7 @@ from flint.render.aaa_post_tsr import (
     TSR4_SAMPLER_COUNT,
     TSR4_STORAGE_COUNT,
     TSR4_STORAGE_IMG_COUNT,
+    aaa_fxaa_upscale_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
     bloom_mip_word_offset,
@@ -869,7 +870,6 @@ from flint.render.aaa_pass_effects import (
     record_water_refract_pass,
 )
 from flint.render.aaa_pass_post import (
-    aaa_fxaa_upscale_spatial_fallback_shader,
     record_auto_exposure_pass,
     record_bloom_pass,
     record_bokeh_dof_pass,
@@ -13062,6 +13062,7 @@ struct FlintAaaVulkanRenderer(Movable):
             self.vk.write_descriptor(ds_t, BIND_TSR4_POST, self.buf_post_scratch)
             self.vk.write_descriptor(ds_t, BIND_TSR4_OIT, self.buf_oit_nodes)
             self.vk.write_aaa_texture(ds_t, BIND_TSR4_CUR_TEX, 0, self.samp_linear_clamp, self.tsr4_cur_img.view)
+            # #007: `tsr4_meta_img` (`vel_u, vel_v, linear_z, reactive`) is shared by TSR4 resolve & FXAA spatial fallback
             self.vk.write_aaa_texture(ds_t, BIND_TSR4_META_TEX, 0, self.samp_nearest, self.tsr4_meta_img.view)
         # Pack writes `cur_img` (OUT_IMG) and `meta_img` (LOCK_IMG)
         self.vk.write_aaa_texture(ds_pack, BIND_TSR4_HIST_TEX, 0, self.samp_linear_clamp, self.tsr4_hist_a.view)

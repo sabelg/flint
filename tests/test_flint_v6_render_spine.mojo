@@ -188,17 +188,19 @@ from flint.render.aaa_pass_effects import (
 from flint.render.aaa_pass_graph import build_v6_ssa_aaa_render_graph
 from flint.render.aaa_pass_lighting import aaa_surfcache_wrc_bounce_cur_bank_shader
 from flint.render.aaa_pass_post import (
-    aaa_fxaa_upscale_spatial_fallback_shader,
     compute_live_tsr_mip_bias,
 )
 from flint.render.aaa_pass_staging import AsyncStagingRingTracker
 from flint.render.aaa_post_tsr import (
     AAA_DISPLAY_EXTENDED_SCRGB_FP16,
     AAA_DISPLAY_HDR10_PQ,
+    BIND_TSR4_HDR,
+    BIND_TSR4_META_TEX,
     HdrDisplayConfig,
     aaa_display_present_fragment_shader,
     aaa_display_tonemap_direct_shader,
     aaa_display_tonemap_shader,
+    aaa_fxaa_upscale_spatial_fallback_shader,
     aaa_tsr_v4_image_resolve_shader,
     aaa_tsr_v4_pack_inputs_shader,
     camera_optics_coc_scale_px,
@@ -3402,6 +3404,125 @@ def test_pillar20_v20a_render_9_of_10_and_max_shared_image() raises:
     print("  [PASS] Pillar 20: v20-A Render 9/10 Wave + MAX Shared-Image 2-Submit Pass (#004 #007 #010 #015 #046 #065 #083)")
 
 
+def _v21a_spv_binding_var(words: List[UInt32], binding: UInt32) -> UInt32:
+    var i = 5
+    while i < len(words):
+        var w = words[i]
+        var op = w & UInt32(0xFFFF)
+        var wc = Int(w >> UInt32(16))
+        if wc <= 0 or i + wc > len(words):
+            break
+        if op == UInt32(71) and wc >= 4 and words[i + 2] == UInt32(33) and words[i + 3] == binding:
+            return words[i + 1]
+        i += wc
+    return UInt32(0)
+
+
+def _v21a_spv_buf_stores(words: List[UInt32], var_id: UInt32) -> Int:
+    var ptrs = List[UInt32]()
+    var cnt = 0
+    var i = 5
+    while i < len(words):
+        var w = words[i]
+        var op = w & UInt32(0xFFFF)
+        var wc = Int(w >> UInt32(16))
+        if wc <= 0 or i + wc > len(words):
+            break
+        if op == UInt32(65) and wc >= 4 and words[i + 3] == var_id:
+            ptrs.append(words[i + 2])
+        elif op == UInt32(62) and wc >= 3:
+            for pi in range(len(ptrs)):
+                if ptrs[pi] == words[i + 1]:
+                    cnt += 1
+                    break
+        i += wc
+    return cnt
+
+
+def test_pillar21_v21a_fxaa_tsr4_depth_vel_reactive_max_and_parallel_materials() raises:
+    """Pillar 21: v21-A live Vulkan + procedural verification (#007, #013, #080):
+      - #007: FXAA binds `BIND_TSR4_META_TEX` (linear depth `tex_meta.z`) & both FXAA and TSR4 write
+              full upscaled `b_hdr[0..7]` (RGB, depth, velocity, oct normal) on live DRS frames.
+      - #013: Water + glass non-destructive monotonic `max` reactive mask merge on live Vulkan.
+      - #080: Parallel `PbrMaps.to_periodic_pbr_set` & `synthesize_micro_material` bit-identical parity.
+    """
+    from flint.ml.diffusion.materials import PbrMaps
+    from flint.procedural.micro_materials import synthesize_micro_material
+
+    # 1. SPIR-V structural gates (#007 + #013)
+    var fxaa_spv = aaa_fxaa_upscale_spatial_fallback_shader()
+    var tsr4_spv = aaa_tsr_v4_image_resolve_shader()
+    _assert_spv_valid(fxaa_spv, "v21-A #007: FXAA fallback with BIND_TSR4_META_TEX + b_hdr[0..7]")
+    _assert_spv_valid(tsr4_spv, "v21-A #007: TSR4 resolve with full b_hdr[0..7]")
+    assert_true(_v21a_spv_binding_var(fxaa_spv, UInt32(BIND_TSR4_META_TEX)) != 0, "v21-A #007: FXAA binds META_TEX")
+    assert_equal(_v21a_spv_buf_stores(fxaa_spv, _v21a_spv_binding_var(fxaa_spv, UInt32(BIND_TSR4_HDR))), 8, "v21-A #007: FXAA stores b_hdr[0..7]")
+    assert_equal(_v21a_spv_buf_stores(tsr4_spv, _v21a_spv_binding_var(tsr4_spv, UInt32(BIND_TSR4_HDR))), 8, "v21-A #007: TSR4 stores b_hdr[0..7]")
+    _assert_spv_valid(aaa_water_refract_shader(False), "v21-A #013: water(no_rt) monotonic max reactive")
+    _assert_spv_valid(aaa_water_refract_shader(True), "v21-A #013: water(rt) monotonic max reactive")
+    _assert_spv_valid(aaa_glass_refract_shader(), "v21-A #013: RT glass monotonic max reactive")
+    _assert_spv_valid(aaa_glass_hzb_ssr_refract_shader(), "v21-A #013: HZB SSR glass monotonic max reactive")
+
+    # 2. #080: Parallel `PbrMaps.to_periodic_pbr_set` & `synthesize_micro_material` bit-identical check
+    var mp_par = synthesize_micro_material("damascus_folded_steel", resolution=32, seed=UInt32(202), parallel=True)
+    var mp_ser = synthesize_micro_material("damascus_folded_steel", resolution=32, seed=UInt32(202), parallel=False)
+    for i in range(32 * 32):
+        assert_equal(mp_par.albedo.pixels[i], mp_ser.albedo.pixels[i], "v21-A #080: damascus albedo bit-identical")
+        assert_equal(mp_par.orm.pixels[i], mp_ser.orm.pixels[i], "v21-A #080: damascus ORM bit-identical")
+        assert_equal(mp_par.heights[i], mp_ser.heights[i], "v21-A #080: damascus heights bit-identical")
+
+    var pm = PbrMaps()
+    pm.size = 16
+    pm.basecolor = List[Float32](length=16 * 16 * 3, fill=Float32(0.55))
+    pm.normal = List[Float32](length=16 * 16 * 3, fill=Float32(0.5))
+    pm.height = List[Float32](length=16 * 16, fill=Float32(0.5))
+    pm.roughness = List[Float32](length=16 * 16, fill=Float32(0.35))
+    pm.metallic = List[Float32](length=16 * 16, fill=Float32(0.2))
+    for i in range(16 * 16):
+        pm.normal[i * 3 + 2] = Float32(1.0)
+        pm.height[i] = Float32(0.2) + Float32(0.6) * Float32(i & 15) / Float32(15.0)
+    var diff_par = pm.to_periodic_pbr_set("v21a_spine_diff", parallel=True)
+    var diff_ser = pm.to_periodic_pbr_set("v21a_spine_diff", parallel=False)
+    for i in range(16 * 16):
+        assert_equal(diff_par.orm.pixels[i], diff_ser.orm.pixels[i], "v21-A #080: diffusion PBR parallel == serial")
+        assert_equal(diff_par.aux.pixels[i], diff_ser.aux.pixels[i], "v21-A #080: diffusion aux parallel == serial")
+
+    # 3. Live Vulkan DRS FXAA fallback (`tsr_history_weight=0.0`, `tsr_scale=0.67`) + TSR4 + Water/Glass reactive merge!
+    var ren = FlintAaaVulkanRenderer(width=160, height=96, tsr_scale=Float32(0.67))
+    if not ren.active:
+        print("  [SKIP-GPU] Pillar 21: Vulkan unavailable — SPIR-V & parallel PBR checks passed")
+        return
+    var mb = MeshBuilder()
+    mb.add_ellipsoid(Vec3(0.0, 0.0, 0.0), Vec3(0.9, 0.9, 0.9), rings=12, segments=16)
+    var sphere = mb^.finish()
+    var mat0 = ren.add_material(AaaMaterial(base_color=Vec3(0.75, 0.55, 0.35), roughness=Float32(0.42), metallic=Float32(0.0)))
+    var me0 = ren.add_mesh(sphere, mat0, build_lods=False)
+    assert_true(me0.mesh_id >= 0, "v21-A: uploaded sphere mesh")
+
+    # 3a. Live FXAA spatial fallback upscale frame (`tsr_scale < 1.0`, `tsr_history_weight = 0.0`)
+    ren.tsr_history_weight = Float32(0.0)
+    ren.enable_water_plane = True
+    ren.begin_frame(Vec3(0.0, 0.8, 3.6), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v21-A #007/#013: live DRS FXAA fallback + water frame ok")
+    assert_true(ren.pipe_fxaa_fallback != 0, "v21-A #007: FXAA fallback pipeline compiled with META_TEX binding")
+    assert_true(ren.tsr4_meta_img.image != 0, "v21-A #007: tsr4_meta_img live & bound for FXAA depth/velocity")
+
+    # 3b. Live TSR4 resolve upscale frame (`tsr_scale < 1.0`, `tsr_history_weight = 0.88`)
+    ren.tsr_history_weight = Float32(0.88)
+    ren.begin_frame(Vec3(0.05, 0.8, 3.55), Vec3(0.0, 0.0, 0.0))
+    ren.draw_instance(me0.mesh_id, Mat4())
+    assert_true(ren.render_frame(capture_readback=True), "v21-A #007: live DRS TSR4 resolve frame ok")
+    assert_true(ren.pipe_tsr4_resolve != 0, "v21-A #007: TSR4 resolve pipeline compiled with full b_hdr[0..7]")
+
+    # 3c. Verify live Vulkan compute pipeline creation for updated HZB SSR glass + water reactive merge shaders
+    var g_hzb_pipe = ren.vk.create_aaa_compute_pipeline(ren.pipe_layout, aaa_glass_hzb_ssr_refract_shader())
+    assert_true(g_hzb_pipe != 0, "v21-A #013: HZB SSR glass monotonic max reactive pipeline created on live Vulkan")
+    ren.vk.destroy_pipeline(g_hzb_pipe)
+
+    ren.shutdown()
+    print("  [PASS] Pillar 21: v21-A FXAA/TSR4 b_hdr[3..7] Upscale, Water/Glass Reactive Max & Parallel PBR/Micro-Materials (#007 #013 #080)")
+
+
 def main() raises:
     print("=== Flint v6 Render Spine (Initiative #2) Verification Suite ===")
     test_pillar1_sync2_recorder_and_device_fault()
@@ -3424,4 +3545,5 @@ def main() raises:
     test_pillar18_v18a_deep_render_9_of_10()
     test_pillar19_v19a_render_9_of_10_recovery()
     test_pillar20_v20a_render_9_of_10_and_max_shared_image()
-    print("=== ALL 20 Flint v6..v20 Render Spine Pillars PASSED ===")
+    test_pillar21_v21a_fxaa_tsr4_depth_vel_reactive_max_and_parallel_materials()
+    print("=== ALL 21 Flint v6..v21 Render Spine Pillars PASSED ===")
