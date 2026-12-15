@@ -241,6 +241,7 @@ from flint.ml.neural_motion_bridge import MotionBricksBridgeResource
 from flint.render.aaa_render_graph import AaaGpuPassTiming, RgAliasingMetrics
 from flint.render.render_world import ScalableRenderer
 from flint.studio.model_inspector import THUMB_H, THUMB_W
+from flint.ml.motionbricks import MbVec3
 from flint.studio.agent_critic import AgentCritic
 from flint.studio.agent_director import DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
@@ -252,6 +253,7 @@ from flint.studio.audio_deck_panel import (
     AUDIO_ACT_MIXER_CHANGED,
     AUDIO_ACT_RECALL_SNAPSHOT,
     AUDIO_ACT_SAVE_FLMIX,
+    AUDIO_ACT_SCAN_FLMIX,
     AudioDeckPanelState,
     draw_audio_deck_panel,
 )
@@ -1457,6 +1459,95 @@ def _emit_studio_modals(mut studio: FlintStudioState):
                 studio.dismiss_welcome()
             studio.help_open = False
             studio.welcome_open = False
+
+
+def draw_kimodo_conditioner_section(
+    mut studio: FlintStudioState,
+    insp_w: Float32,
+    target_eid: Int = -1,
+) -> Bool:
+    """Renders docked Kimodo Motion Gen & `KimodoConditioner` controls (`steps`, `guidance`,
+    `spatial_guidance`, `max_frames`, heading & root waypoint constraints) in Inspector (`#054`).
+    Returns True if generation was triggered."""
+    var triggered = False
+    if studio.ui_ctx.tree_node("insp_kimodo_cond", "Kimodo Motion Gen", default_open=False):
+        var prompt_buf = studio.menu.kimodo_prompt
+        if studio.ui_ctx.text_input("insp_kimodo_prompt", prompt_buf, insp_w, "motion prompt..."):
+            studio.menu.kimodo_prompt = prompt_buf
+
+        var steps_f = Float32(studio.kimodo_steps)
+        if studio.ui_ctx.slider_float("insp_kimodo_steps", "DDIM Steps", steps_f, Float32(2.0), Float32(100.0), w=insp_w):
+            studio.kimodo_steps = max(2, min(100, Int(steps_f + Float32(0.5))))
+            studio.kimodo_conditioner.steps = studio.kimodo_steps
+
+        var guid_f = studio.kimodo_guidance
+        if studio.ui_ctx.slider_float("insp_kimodo_guidance", "Text Guidance", guid_f, Float32(0.0), Float32(10.0), w=insp_w):
+            studio.kimodo_guidance = max(Float32(0.0), min(Float32(10.0), guid_f))
+            studio.kimodo_conditioner.text_guidance = studio.kimodo_guidance
+
+        var sguid_f = studio.kimodo_spatial_guidance
+        if studio.ui_ctx.slider_float("insp_kimodo_sguidance", "Spatial Guidance", sguid_f, Float32(0.0), Float32(10.0), w=insp_w):
+            studio.kimodo_spatial_guidance = max(Float32(0.0), min(Float32(10.0), sguid_f))
+            studio.kimodo_conditioner.spatial_guidance = studio.kimodo_spatial_guidance
+
+        var maxf_f = Float32(studio.kimodo_max_frames)
+        if studio.ui_ctx.slider_float("insp_kimodo_maxf", "Max Frames", maxf_f, Float32(15.0), Float32(300.0), w=insp_w):
+            studio.kimodo_max_frames = max(15, min(300, Int(maxf_f + Float32(0.5))))
+
+        var head_f = studio.kimodo_conditioner.first_heading_angle
+        if studio.ui_ctx.slider_float("insp_kimodo_head", "Heading (rad)", head_f, Float32(-3.14159), Float32(3.14159), w=insp_w):
+            studio.kimodo_conditioner.set_heading(head_f)
+
+        var n_wp = len(studio.kimodo_conditioner.spatial_constraints)
+        studio.ui_ctx.label(
+            "Waypoints/Constraints: " + String(n_wp) + " | Steps: " + String(studio.kimodo_steps),
+            studio.ui_ctx.theme.text_muted,
+        )
+        var half_w = max(Float32(60.0), (insp_w - Float32(6.0)) * Float32(0.5))
+        if studio.ui_ctx.button("insp_kimodo_add_wp", "+ Root Waypoint", half_w, 20.0):
+            var wp_frame = min(max(0, studio.menu.kimodo_frames - 1), n_wp * 15)
+            var wp_pos = MbVec3(Float32(0.0), Float32(0.0), Float32(n_wp) * Float32(1.2))
+            if target_eid >= 0 and studio.is_alive_id(target_eid):
+                var t = studio.entities[target_eid].translation
+                wp_pos = MbVec3(t.x, t.y, t.z + Float32(n_wp) * Float32(1.0))
+            studio.kimodo_conditioner.add_root_waypoint(
+                wp_frame, wp_pos, studio.kimodo_conditioner.first_heading_angle, True
+            )
+        if n_wp > 0 and studio.ui_ctx.button("insp_kimodo_clr_wp", "Clear Constraints", half_w, 20.0):
+            studio.kimodo_conditioner.spatial_constraints.clear()
+
+        if studio.ui_ctx.button("insp_kimodo_run", "Generate Kimodo Motion", insp_w, 22.0):
+            var eff_frames = max(8, min(studio.kimodo_max_frames, studio.menu.kimodo_frames))
+            var km_prompt = studio.menu.kimodo_prompt
+            var km_dir = studio.menu.kimodo_model_dir
+            var km_seed = studio.menu.kimodo_seed
+            var km_steps = studio.kimodo_steps
+            var km_tg = studio.kimodo_guidance
+            var km_sg = studio.kimodo_spatial_guidance
+            var km_cond = studio.kimodo_conditioner.copy()
+            km_cond.set_sampling_params(km_steps, km_tg, km_sg, Int(km_seed))
+            var res = studio.run_kimodo_generation(
+                km_prompt,
+                eff_frames,
+                km_seed,
+                km_dir,
+                target_entity_id=target_eid,
+                async_mode=True,
+                steps=km_steps,
+                text_guidance=km_tg,
+                spatial_guidance=km_sg,
+                conditioner=km_cond,
+            )
+            triggered = res[0]
+            studio.push_toast(
+                "Kimodo queued (" + String(eff_frames) + "f, " + String(studio.kimodo_steps) + " steps)"
+                if res[0]
+                else ("Kimodo error: " + res[4]),
+                0 if res[0] else 2,
+                2.2,
+            )
+        studio.ui_ctx.tree_pop()
+    return triggered
 
 
 def sync_studio_profiler_timeline(
@@ -2884,6 +2975,8 @@ def emit_studio_ui_draw_list(
                                 _ = studio.commit_ecs_edit(eid, "Add Animator", before_blob^)
                         studio.ui_ctx.tree_pop()
 
+                _ = draw_kimodo_conditioner_section(studio, insp_w, eid)
+
                 if cur.has_rig or cur.has_skeleton or cur.has_bone_socket:
                     if studio.ui_ctx.tree_node("insp_rig_skel", "Rig & sockets", default_open=True):
                         if cur.has_rig or cur.has_skeleton:
@@ -4087,6 +4180,8 @@ def emit_studio_ui_draw_list(
         var ad_foley_mat = -1
         if ad_ptr:
             ref ad_state = ad_ptr.value()[unsafe_offset=0]
+            if not ad_state.presets_scanned:
+                _ = ad_state.scan_flmix_presets(studio.project_root)
             var ad_act = draw_audio_deck_panel(
                 studio.ui_ctx,
                 ad_state,
@@ -4107,12 +4202,16 @@ def emit_studio_ui_draw_list(
                 ad_toast = "Auditioned Modal Foley: " + ad_state.last_foley_material
             elif ad_act.kind == AUDIO_ACT_MIXER_CHANGED:
                 ad_state.dirty_audio_sync = True
+            elif ad_act.kind == AUDIO_ACT_SCAN_FLMIX:
+                var n_found = ad_state.scan_flmix_presets(studio.project_root)
+                ad_toast = "Scanned " + String(n_found) + " .flmix preset(s)"
             elif ad_act.kind == AUDIO_ACT_SAVE_FLMIX:
                 var save_p = ad_act.file_path if ad_act.file_path.byte_length() > 0 else ad_state.flmix_path
                 if studio.project_root.byte_length() > 0 and not save_p.startswith("/"):
                     save_p = studio.project_root + "/" + save_p
                     _ = make_dirs(studio.project_root + "/build")
-                _ = ad_state.save_flmix(save_p)
+                if ad_state.save_flmix(save_p):
+                    _ = ad_state.scan_flmix_presets(studio.project_root)
                 ad_toast = ad_state.last_io_message
             elif ad_act.kind == AUDIO_ACT_LOAD_FLMIX:
                 var load_p = ad_act.file_path if ad_act.file_path.byte_length() > 0 else ad_state.flmix_path
@@ -4125,11 +4224,11 @@ def emit_studio_ui_draw_list(
                 ad_toast = ad_state.last_io_message
             var srv_opt = studio.app.resources.get_ptr_mut[AudioServer]()
             if srv_opt:
+                ad_state.sync_to_audio_server(srv_opt.value()[unsafe_offset=0])
                 if ad_act.kind == AUDIO_ACT_LOAD_FLMIX or ad_act.kind == AUDIO_ACT_RECALL_SNAPSHOT:
                     _ = srv_opt.value()[unsafe_offset=0].apply_mix_preset(
                         ad_state.to_mix_preset(), ad_state.active_stem_id
                     )
-                ad_state.sync_to_audio_server(srv_opt.value()[unsafe_offset=0])
                 if ad_foley_mat >= 0:
                     _ = srv_opt.value()[unsafe_offset=0].trigger_foley_impact(ad_foley_mat, Float32(1.0), Float32(3.5))
         if ad_toast.byte_length() > 0:

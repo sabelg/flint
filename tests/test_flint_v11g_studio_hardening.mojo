@@ -59,11 +59,15 @@ from flint.studio.asset_index import (
     scan_multi_root_assets,
     workspace_relative_asset_path,
 )
-from flint.audio.server import BUS_MUSIC, BUS_SFX
+from flint.audio.server import AudioMixPreset, AudioServer, BUS_MUSIC, BUS_SFX
+from flint.cycles.synth import CyclesEngine
+from flint.devtools.mcp_transport import MCP_GATE_MUTATING
+from flint.ml.motionbricks import MbVec3
 from flint.studio.audio_deck_panel import (
     AUDIO_ACT_LOAD_FLMIX,
     AUDIO_ACT_RECALL_SNAPSHOT,
     AUDIO_ACT_SAVE_FLMIX,
+    AUDIO_ACT_SCAN_FLMIX,
     AUDIO_TAB_MIXER,
     AudioDeckPanelState,
     AudioDeckStepGridCache,
@@ -101,6 +105,7 @@ from flint.studio.studio_app import (
 from flint.studio.studio_mcp_handlers import McpServerV2, canonical_siglip_cache_path
 from flint.studio.studio_ui_panels import (
     apply_world_recipe_eval_to_studio,
+    draw_kimodo_conditioner_section,
     sync_graph_inspector_entity_shader_ir,
     sync_studio_profiler_timeline,
 )
@@ -2081,6 +2086,196 @@ def test_v20g_audio_flmix_ab_textarea_memory_flush_and_kimodo_menu() raises:
     assert_equal(kj.seed, UInt32(4242), "#054: interactive Kimodo menu must forward configurable kimodo_seed")
 
 
+def test_v21g_flmix_browser_mcp_tool_spec_ratchet_schema_and_kimodo_cond() raises:
+    """Flint v21-G integration regressions:
+      1. #063: Audio Deck `.flmix` named path bar, multi-slot browser (`assets/` + `build/`),
+         and live `cycles_code` + `track_step_mute_mask` transition on preset/A-B switch.
+      2. #089: Single-source `McpToolSpec` lets read-only Studio 2 inspection tools through
+         `MCP_GATE_MUTATING` while gating mutating tools.
+      3. #090: `studio.ratchet_verify` `inputSchema` exposes `web_capture_path`,
+         `hero_thirds_offset`, `expected_hash`, and `web_parity_flip`.
+      4. #054: Configurable `FlintStudioState` `kimodo_steps`, `kimodo_guidance`,
+         `kimodo_max_frames`, and `kimodo_conditioner` forwarded into `run_kimodo_generation`.
+    """
+    # 1. #063: Multi-preset .flmix discovery across assets/ and build/ + Cycles/step-mute transition
+    var ws_flmix = "/tmp/flint_v21g_flmix_ws"
+    _ = make_dirs(ws_flmix + "/assets/audio")
+    _ = make_dirs(ws_flmix + "/build")
+    var p_cave = AudioMixPreset("ambient_cave")
+    p_cave.cycles_code = String('d1 $ s "pad*2" # gain 0.60')
+    p_cave.bpm = Float32(92.0)
+    p_cave.step_grid_steps = 8
+    p_cave.track_step_mute_mask = [UInt64(0b1010)]
+    var cave_path = ws_flmix + "/assets/audio/ambient_cave.flmix"
+    assert_true(p_cave.save_to_file(cave_path))
+
+    var p_boss = AudioMixPreset("boss_fight")
+    p_boss.cycles_code = String('d1 $ s "bd*4 sn*2 hh*8" # gain 0.90')
+    p_boss.bpm = Float32(148.0)
+    p_boss.step_grid_steps = 8
+    p_boss.track_step_mute_mask = [UInt64(0b0101)]
+    var boss_path = ws_flmix + "/build/boss_fight.flmix"
+    assert_true(p_boss.save_to_file(boss_path))
+
+    var ad = AudioDeckPanelState()
+    var n_found = ad.scan_flmix_presets(ws_flmix)
+    assert_true(n_found >= 2, "#063: scan_flmix_presets must discover *.flmix in assets/ and build/")
+    var saw_assets = False
+    var saw_build = False
+    var cave_idx = -1
+    var boss_idx = -1
+    for i in range(len(ad.preset_paths)):
+        if ad.preset_paths[i] == cave_path:
+            saw_assets = True
+            cave_idx = i
+        elif ad.preset_paths[i] == boss_path:
+            saw_build = True
+            boss_idx = i
+    assert_true(saw_assets and saw_build, "#063: preset_paths must include both assets/ and build/ .flmix files")
+
+    # Preset name input derives non-hardcoded target path
+    ad.set_preset_name("custom_mix_v21")
+    assert_equal(ad.flmix_path, "build/custom_mix_v21.flmix", "#063: set_preset_name must derive custom .flmix path")
+
+    # Live AudioServer + CyclesEngine transition across multi-slot presets
+    var srv = AudioServer(sample_rate=48000, quantum_frames=256)
+    ad.sync_to_audio_server(srv)
+    assert_true(ad.active_stem_id >= 0)
+    var prev_transitions = ad.stem_transition_count
+
+    # Even if previous parse failed, loading a valid .flmix restores last_parse_ok and transitions Cycles stem
+    ad.last_parse_ok = False
+    assert_true(ad.select_preset_slot(cave_idx), "#063: select_preset_slot(cave) must load preset")
+    assert_true(ad.last_parse_ok, "#063: valid preset cycles_code must clear prior parse error")
+    assert_equal(ad.cycles_code, 'd1 $ s "pad*2" # gain 0.60')
+    assert_equal(ad.step_grid.track_step_mute_mask[0], UInt64(0b1010))
+    ad.sync_to_audio_server(srv)
+    assert_equal(ad.stem_transition_count, prev_transitions + 1, "#063: loading .flmix must transition live Cycles stem")
+    assert_equal(ad.last_server_cycles_code, 'd1 $ s "pad*2" # gain 0.60')
+
+    var eng = CyclesEngine(48000)
+    assert_true(ad.apply_to_cycles_engine(eng), "#063: apply_to_cycles_engine must load preset program & step mute masks")
+    assert_equal(eng.track_step_mute_mask[0], UInt64(0b1010))
+
+    # Switch to second scanned slot -> transitions cycles_code and replaces step_mute_mask
+    assert_true(ad.select_preset_slot(boss_idx), "#063: select_preset_slot(boss) must switch preset")
+    assert_equal(ad.cycles_code, 'd1 $ s "bd*4 sn*2 hh*8" # gain 0.90')
+    assert_equal(ad.step_grid.track_step_mute_mask[0], UInt64(0b0101))
+    ad.sync_to_audio_server(srv)
+    assert_equal(ad.stem_transition_count, prev_transitions + 2, "#063: switching .flmix slot must fire second Cycles transition")
+    assert_true(ad.apply_to_cycles_engine(eng))
+    assert_equal(eng.track_step_mute_mask[0], UInt64(0b0101))
+
+    # Verify Tab 1 UI emits AUDIO_ACT_SCAN_FLMIX and slot button click emits AUDIO_ACT_LOAD_FLMIX
+    ad.active_tab = AUDIO_TAB_MIXER
+    var ui = UiContext()
+    var theme = StudioTheme()
+    var inp = InputState()
+    var deck_rect = RectF(0.0, 0.0, 420.0, 340.0)
+    # Click Scan button (x=291..333, y=40..60)
+    inp.begin_frame()
+    inp.move_mouse(310.0, 48.0)
+    inp.set_mouse(0, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    var act_scan = draw_audio_deck_panel(ui, ad, deck_rect, theme)
+    ui.end_frame()
+    assert_equal(act_scan.kind, AUDIO_ACT_SCAN_FLMIX, "#063: Scan button must emit AUDIO_ACT_SCAN_FLMIX")
+
+    # Click first scanned preset slot button in Row 3 (y = 40 + 24 + inp_row_h + 4 ~= 92..110)
+    var inp_row_h = max(Float32(22.0), ui.theme.row_height + Float32(4.0))
+    var slot_click_y = Float32(40.0 + 24.0) + inp_row_h + Float32(4.0 + 9.0)
+    inp.begin_frame()
+    inp.set_mouse(0, False)
+    inp.begin_frame()
+    inp.move_mouse(28.0, slot_click_y)
+    inp.set_mouse(0, True)
+    ui.begin_frame(inp, 800.0, 600.0, 0.016)
+    var act_slot = draw_audio_deck_panel(ui, ad, deck_rect, theme)
+    ui.end_frame()
+    assert_equal(act_slot.kind, AUDIO_ACT_LOAD_FLMIX, "#063: clicking preset slot button must emit AUDIO_ACT_LOAD_FLMIX")
+    assert_equal(act_slot.file_path, ad.preset_paths[0], "#063: slot click must carry scanned preset file_path")
+
+    _ = remove_file(cave_path)
+    _ = remove_file(boss_path)
+
+    # 2. #089 & #090: Live McpServerV2 read-only gate check + studio.ratchet_verify schema parity
+    var st_mcp = FlintStudioState(headless=True)
+    var mcp = McpServerV2()
+    mcp.gate_mode = MCP_GATE_MUTATING
+    var assets_m = AssetServer()
+    var pool_m = JobPool()
+    _ = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"v21g_test"}}}',
+        st_mcp, assets_m, pool_m,
+    )
+    var r_list = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}',
+        st_mcp, assets_m, pool_m,
+    )
+    assert_true(r_list.find("web_capture_path") >= 0, "#090: studio.ratchet_verify schema must expose web_capture_path")
+    assert_true(r_list.find("hero_thirds_offset") >= 0, "#090: studio.ratchet_verify schema must expose hero_thirds_offset")
+    assert_true(r_list.find("expected_hash") >= 0, "#090: studio.ratchet_verify schema must expose expected_hash")
+    assert_true(r_list.find("web_parity_flip") >= 0, "#090: studio.ratchet_verify schema must expose web_parity_flip")
+
+    # Read-only Studio 2 inspection tools must pass MCP_GATE_MUTATING without approval_required
+    var ro_calls = [
+        String('{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"memory.read","arguments":{"scope":"decisions"}}}'),
+        String('{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"profiler.capture_frame_breakdown","arguments":{}}}'),
+        String('{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"brush.get_ai_region","arguments":{}}}'),
+        String('{"jsonrpc":"2.0","id":13,"method":"tools/call","params":{"name":"audio.inspect_spectrum_lufs","arguments":{"duration_sec":0.1}}}'),
+        String('{"jsonrpc":"2.0","id":14,"method":"tools/call","params":{"name":"studio.inspect_graph","arguments":{"mode":"shader_ir"}}}'),
+        String('{"jsonrpc":"2.0","id":15,"method":"tools/call","params":{"name":"render.certify_asset","arguments":{"preset":"box","nbv_budget":4}}}'),
+    ]
+    for ci in range(len(ro_calls)):
+        var ro_r = mcp.handle_jsonrpc(ro_calls[ci], st_mcp, assets_m, pool_m)
+        assert_true(
+            ro_r.find("approval_required") < 0 and ro_r.find('"isError":false') >= 0,
+            "#089: read-only Studio 2 tool must bypass MCP_GATE_MUTATING, got: " + ro_r,
+        )
+
+    # Mutating Studio 2 tool must still require approval under MCP_GATE_MUTATING
+    var r_mut = mcp.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"audio.eval_cycles_pattern","arguments":{"code":"d1 $ s \\"bd sn\\""}}}',
+        st_mcp, assets_m, pool_m,
+    )
+    assert_true(r_mut.find("approval_required") >= 0, "#089: mutating Studio 2 tool must trigger approval gate")
+
+    # 3. #054: Configurable KimodoConditioner + steps/guidance/max_frames forwarding
+    var st_k = FlintStudioState(headless=True)
+    assert_equal(st_k.kimodo_steps, 50, "#054: default kimodo_steps must be 50")
+    assert_true(abs(st_k.kimodo_guidance - Float32(3.5)) < Float32(1.0e-4), "#054: default kimodo_guidance must be 3.5")
+    st_k.kimodo_steps = 32
+    st_k.kimodo_guidance = Float32(5.25)
+    st_k.kimodo_spatial_guidance = Float32(3.75)
+    st_k.kimodo_max_frames = 28
+    st_k.kimodo_conditioner.set_heading(Float32(0.5))
+    st_k.kimodo_conditioner.add_root_waypoint(0, MbVec3(Float32(0.0), Float32(0.0), Float32(0.0)), Float32(0.5), True)
+    st_k.kimodo_conditioner.add_root_waypoint(20, MbVec3(Float32(1.5), Float32(0.0), Float32(2.0)), Float32(0.5), True)
+
+    # Render docked Kimodo conditioner section cleanly
+    inp.begin_frame()
+    inp.set_mouse(0, False)
+    st_k.ui_ctx.begin_frame(inp, 800.0, 600.0, 0.016)
+    _ = draw_kimodo_conditioner_section(st_k, Float32(260.0), 0)
+    st_k.ui_ctx.end_frame()
+
+    # Calling run_kimodo_generation with default args forwards studio's configured steps, guidance, max_frames & conditioner
+    var kres = st_k.run_kimodo_generation(
+        "parkour roll forward",
+        frames=60,
+        seed=UInt32(9001),
+        model_dir="/tmp/nonexistent_kimodo_v21g",
+    )
+    assert_true(kres[0], "#054: run_kimodo_generation must succeed with studio KimodoConditioner")
+    assert_true(len(st_k._kimodo_jobs) >= 1)
+    ref kjob = st_k._kimodo_jobs[len(st_k._kimodo_jobs) - 1]
+    assert_equal(kjob.steps, 32, "#054: studio.kimodo_steps must forward into Kimodo job")
+    assert_true(abs(kjob.text_guidance - Float32(5.25)) < Float32(1.0e-3), "#054: studio.kimodo_guidance must forward")
+    assert_true(abs(kjob.spatial_guidance - Float32(3.75)) < Float32(1.0e-3), "#054: studio.kimodo_spatial_guidance must forward")
+    assert_equal(kjob.spatial_constraint_count, 2, "#054: studio.kimodo_conditioner waypoints must forward")
+    assert_equal(kjob.out_frames, 28, "#054: studio.kimodo_max_frames must bound generated frame count")
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
@@ -2094,4 +2289,5 @@ def main() raises:
     test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload()
     test_v19g_multipeer_coop_catchup_provenance_trust_and_loc()
     test_v20g_audio_flmix_ab_textarea_memory_flush_and_kimodo_menu()
-    print("PASS: test_flint_v11g_studio_hardening (12/12)")
+    test_v21g_flmix_browser_mcp_tool_spec_ratchet_schema_and_kimodo_cond()
+    print("PASS: test_flint_v11g_studio_hardening (13/13)")

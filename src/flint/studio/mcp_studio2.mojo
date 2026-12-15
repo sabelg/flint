@@ -117,6 +117,12 @@ from flint.studio.agent_director import (
     ARTIFACT_SCENE_DIGEST,
     DirectorArtifact,
     DirectorGraph,
+    McpToolSpec,
+    lookup_studio2_tool_spec,
+    studio2_tool_is_mutating,
+    studio2_tool_is_shared_readonly,
+    studio2_tool_specs,
+    studio_mcp_tool_is_mutating,
 )
 from flint.studio.agent_memory import (
     AgentMemoryStore,
@@ -2500,26 +2506,8 @@ def _post_loopback_ide_open(
 
 @no_inline
 def _studio2_tool_is_mutating(tool_name: String) -> Bool:
-    return (
-        tool_name == "memory.write"
-        or tool_name == "director.plan"
-        or tool_name == "director.step"
-        or tool_name == "director.render_sequence"
-        or tool_name == "studio.gate_define"
-        or tool_name == "studio.ratchet_verify"
-        or tool_name == "brush.configure_and_stroke"
-        or tool_name == "brush.csg_import_map"
-        or tool_name == "studio.generate_kimodo_motion"
-        or tool_name == "world.build_recipe"
-        or tool_name == "world.erode_terrain"
-        or tool_name == "world.generate_wfc"
-        or tool_name == "gameplay.configure_entity"
-        or tool_name == "physics.make_destructible"
-        or tool_name == "audio.configure_spatial"
-        or tool_name == "audio.eval_cycles_pattern"
-        or tool_name == "flook.set_wipe"
-        or tool_name == "gym.control"
-    )
+    """Delegates Studio 2 mutating classification to single-source `McpToolSpec` (`#089`)."""
+    return studio2_tool_is_mutating(tool_name)
 
 
 @no_inline
@@ -2558,7 +2546,7 @@ def _studio2_augment_tools_list_json(base: String, structured: Bool) -> String:
     extra += ',{"name":"director.render_sequence","description":"Render a saved GLB and Director camera sequence job in a separate native renderer. Supply frame for one review PNG, or omit it for a numbered sequence and MP4. Waits for completion.","inputSchema":{"type":"object","properties":{"job":{"type":"string"},"output":{"type":"string"},"frame":{"type":"integer","minimum":0}},"required":["job","output"]}}'
     extra += ',{"name":"director.scrub_and_capture","description":"Deterministically scrubs the docked Director Timeline to time_sec, evaluates camera/TRS/curve/MotionBricks tracks, updates Studio, and captures the viewport frame.","inputSchema":{"type":"object","properties":{"time_sec":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"},"output_path":{"type":"string"}}}}'
     extra += ',{"name":"studio.gate_define","description":"Configures deterministic QualityGateContract thresholds for AgentCritic (spatial floating/penetration, exposure, FLIP mean, PIE violations).","inputSchema":{"type":"object","properties":{"max_floating":{"type":"integer"},"max_penetrations":{"type":"integer"},"max_flip_mean":{"type":"number"},"max_playtest_violations":{"type":"integer"}}}}'
-    extra += ',{"name":"studio.ratchet_verify","description":"Runs deterministic AgentCritic evaluation (FLIP diff + exposure + semantic + PIE invariants), ratcheting baseline forward with optional A/B split PNG or rolling back regressions.","inputSchema":{"type":"object","properties":{"reference_path":{"type":"string"},"ab_output_path":{"type":"string"},"auto_rollback":{"type":"boolean"},"floating_count":{"type":"integer"},"penetration_count":{"type":"integer"},"playtest_violations":{"type":"integer"},"width":{"type":"integer"},"height":{"type":"integer"}}}}'
+    extra += ',{"name":"studio.ratchet_verify","description":"Runs deterministic AgentCritic evaluation (FLIP diff + exposure + semantic + PIE invariants + WebGPU parity), ratcheting baseline forward with optional A/B split PNG or rolling back regressions.","inputSchema":{"type":"object","properties":{"reference_path":{"type":"string"},"web_capture_path":{"type":"string"},"ab_output_path":{"type":"string"},"auto_rollback":{"type":"boolean"},"floating_count":{"type":"integer"},"penetration_count":{"type":"integer"},"playtest_violations":{"type":"integer"},"hero_thirds_offset":{"type":"number"},"expected_hash":{"type":["string","integer"]},"web_parity_flip":{"type":"number"},"width":{"type":"integer"},"height":{"type":"integer"}}}}'
     extra += ',{"name":"profiler.capture_frame_breakdown","description":"Returns live CPU/GPU frame timings, AaaRenderGraph VkQueryPool pass timings (AaaGpuPassTiming), OffsetAllocator VRAM aliasing savings (RgAliasingMetrics), and bottleneck summary.","inputSchema":{"type":"object","properties":{}}}'
     extra += ',{"name":"brush.configure_and_stroke","description":"Configures the Viewport Brush Suite (foliage, decal, sdf, ai_lasso, csg) and applies deterministic world-space strokes.","inputSchema":{"type":"object","properties":{"mode":{"type":"string"},"radius_m":{"type":"number"},"strength":{"type":"number"},"subtractive":{"type":"boolean"},"prompt_hint":{"type":"string"},"points":{"type":"array"}}}}'
     extra += ',{"name":"brush.get_ai_region","description":"Returns the active painted 3D AI-region lasso bounding volume, polygon, and contained editor_ids for targeted agent scene dressing.","inputSchema":{"type":"object","properties":{}}}'

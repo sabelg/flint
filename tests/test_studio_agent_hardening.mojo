@@ -23,6 +23,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.testing import assert_equal, assert_false, assert_true
 
+from flint.assets.json import parse_json
 from flint.assets.server import AssetServer
 from flint.assets.sfm_io import (
     SfmBinaryImage,
@@ -49,10 +50,11 @@ from flint.devtools.mcp_v2 import (
     MCP_ERR_NOT_INITIALIZED,
     MCP_ERR_UNAUTHORIZED,
     MCP_GATE_ALL,
+    MCP_GATE_AUTO,
+    MCP_GATE_MUTATING,
     MCP_PROTOCOL_LATEST,
     MCP_PROTOCOL_VERSION,
     MAX_MCP_MESSAGE_BYTES,
-    MCP_GATE_AUTO,
     FlintMcpUnixListener,
     McpServerV2,
     mcp_version_has_structured_content,
@@ -95,6 +97,9 @@ from flint.studio.agent_director import (
     format_mcp_servers_with_secret_fd,
     provision_hmac_secret_fd,
     role_allows_mcp_tool,
+    studio2_tool_is_mutating,
+    studio2_tool_specs,
+    studio_mcp_tool_is_mutating,
 )
 from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.mp4_muxer import inspect_mp4_bytes
@@ -1334,6 +1339,170 @@ def test_v19g_inband_critic_provenance_and_director_artifact() raises:
     )
 
 
+def test_v21g_mcp_tool_spec_readonly_gate_and_ratchet_schema() raises:
+    """Flint v21-G regressions (`#089`, `#090`):
+      1. Single-source `McpToolSpec` (`studio2_tool_specs`) classifies every read-only Studio 2
+         inspection tool as `mutating=False` and every mutating Studio 2 tool as `mutating=True`,
+         preventing `MCP_GATE_MUTATING` false positives and keeping QA Playtester allowlists in sync.
+      2. `studio.ratchet_verify` `inputSchema` JSON exposes all 12 implemented handler parameters,
+         including `web_capture_path`, `hero_thirds_offset`, `expected_hash`, and `web_parity_flip`.
+    """
+    # 1. #089: Audit every entry of the single-source Studio 2 McpToolSpec table
+    var specs = studio2_tool_specs()
+    assert_true(len(specs) >= 35, "#089: studio2_tool_specs must cover all Studio 2 tools")
+
+    var expected_readonly = [
+        String("memory.read"),
+        String("scene.diff_since"),
+        String("director.scrub_and_capture"),
+        String("profiler.capture_frame_breakdown"),
+        String("brush.get_ai_region"),
+        String("brush.csg_audit"),
+        String("brush.csg_export_recipe"),
+        String("ide.open"),
+        String("audio.inspect_spectrum_lufs"),
+        String("studio.inspect_graph"),
+        String("assets.semantic_search"),
+        String("render.certify_asset"),
+    ]
+    for i in range(len(expected_readonly)):
+        var nm = expected_readonly[i]
+        assert_false(studio2_tool_is_mutating(nm), "#089: read-only Studio 2 tool must not be mutating: " + nm)
+        assert_false(studio_mcp_tool_is_mutating(nm), "#089: unified classifier must mark read-only Studio 2 tool non-mutating: " + nm)
+        assert_true(role_allows_mcp_tool(ROLE_QA_PLAYTESTER, nm), "#089: QA Playtester must be allowed read-only tool: " + nm)
+
+    var expected_mutating = [
+        String("memory.write"),
+        String("director.plan"),
+        String("director.step"),
+        String("director.render_sequence"),
+        String("studio.gate_define"),
+        String("studio.ratchet_verify"),
+        String("brush.configure_and_stroke"),
+        String("brush.csg_import_map"),
+        String("studio.generate_kimodo_motion"),
+        String("world.build_recipe"),
+        String("world.erode_terrain"),
+        String("world.generate_wfc"),
+        String("gameplay.configure_entity"),
+        String("physics.make_destructible"),
+        String("audio.configure_spatial"),
+        String("audio.eval_cycles_pattern"),
+        String("flook.set_wipe"),
+        String("gym.control"),
+        String("assets.process_mesh"),
+        String("render.unrender_fit"),
+        String("cad.import_step"),
+        String("cad.assembly_step"),
+        String("cad.cad_to_dxf_ortho"),
+    ]
+    for i in range(len(expected_mutating)):
+        var nm = expected_mutating[i]
+        assert_true(studio2_tool_is_mutating(nm), "#089: mutating Studio 2 tool must be mutating=True: " + nm)
+        assert_true(studio_mcp_tool_is_mutating(nm), "#089: unified classifier must mark mutating Studio 2 tool mutating=True: " + nm)
+
+    # Base read-only tools still remain read-only through unified classifier
+    assert_false(studio_mcp_tool_is_mutating("scene.inspect_semantic"))
+    assert_false(studio_mcp_tool_is_mutating("ecs.query_entities"))
+    assert_true(studio_mcp_tool_is_mutating("ecs.spawn_entity"))
+
+    # Live McpServerV2 in MCP_GATE_MUTATING mode: read-only Studio 2 inspection tools pass; mutating & arg-escalated calls gate
+    var ws = _tmp_dir("v21g_gate_schema")
+    var st = FlintStudioState(headless=True, project_root=ws)
+    var srv = McpServerV2()
+    srv.workspace_root = ws
+    srv.gate_mode = MCP_GATE_MUTATING
+    var assets = AssetServer()
+    var pool = JobPool()
+    _ = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","clientInfo":{"name":"v21g_agent"}}}',
+        st, assets, pool,
+    )
+
+    var ro_diff = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":false}}}',
+        st, assets, pool,
+    )
+    assert_true(ro_diff.find("approval_required") < 0 and ro_diff.find('"isError":false') >= 0, "#089: read-only scene.diff_since must bypass gate: " + ro_diff)
+
+    var mut_diff = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"scene.diff_since","arguments":{"set_baseline":true}}}',
+        st, assets, pool,
+    )
+    assert_true(mut_diff.find("approval_required") >= 0, "#089: scene.diff_since with set_baseline=true must trip gate: " + mut_diff)
+
+    var ro_graph = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"studio.inspect_graph","arguments":{"mode":"shader_ir"}}}',
+        st, assets, pool,
+    )
+    assert_true(ro_graph.find("approval_required") < 0 and ro_graph.find('"isError":false') >= 0, "#089: read-only studio.inspect_graph must bypass gate: " + ro_graph)
+
+    var mut_graph = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"studio.inspect_graph","arguments":{"mode":"shader_ir","param_name":"roughness","param_value":0.4}}}',
+        st, assets, pool,
+    )
+    assert_true(mut_graph.find("approval_required") >= 0, "#089: studio.inspect_graph with param_name must trip gate: " + mut_graph)
+
+    var ro_audit = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"brush.csg_audit","arguments":{"observer":[0,0,-4],"target":[0,0,4]}}}',
+        st, assets, pool,
+    )
+    assert_true(ro_audit.find("approval_required") < 0 and ro_audit.find('"isError":false') >= 0, "#089: brush.csg_audit must bypass gate: " + ro_audit)
+
+    var ro_export = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"brush.csg_export_recipe","arguments":{}}}',
+        st, assets, pool,
+    )
+    assert_true(ro_export.find("approval_required") < 0 and ro_export.find('"isError":false') >= 0, "#089: brush.csg_export_recipe without file output must bypass gate: " + ro_export)
+
+    var mut_export = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"brush.csg_export_recipe","arguments":{"out_path":"build/out.mojo"}}}',
+        st, assets, pool,
+    )
+    assert_true(mut_export.find("approval_required") >= 0, "#089: brush.csg_export_recipe with out_path must trip gate: " + mut_export)
+
+    # 2. #090: Parse tools/list JSON and assert studio.ratchet_verify inputSchema exposes all 12 handler properties
+    var tl_resp = srv.handle_jsonrpc(
+        '{"jsonrpc":"2.0","id":9,"method":"tools/list","params":{}}',
+        st, assets, pool,
+    )
+    var tl_doc = parse_json(_bytes(tl_resp))
+    assert_true(tl_doc.valid, "#090: tools/list response must be valid JSON")
+    var res_n = tl_doc.object_get(tl_doc.root, "result")
+    var tools_n = tl_doc.object_get(res_n, "tools")
+    assert_true(tools_n >= 0, "#090: tools/list must contain result.tools array")
+    var ratchet_n = -1
+    var n_tools = tl_doc.array_size(tools_n)
+    for ti in range(n_tools):
+        var tnode = tl_doc.at(tools_n, ti)
+        if tl_doc.text(tl_doc.object_get(tnode, "name"), "") == "studio.ratchet_verify":
+            ratchet_n = tnode
+            break
+    assert_true(ratchet_n >= 0, "#090: studio.ratchet_verify must be listed in tools/list")
+    var schema_n = tl_doc.object_get(ratchet_n, "inputSchema")
+    var props_n = tl_doc.object_get(schema_n, "properties")
+    assert_true(props_n >= 0, "#090: studio.ratchet_verify must expose inputSchema.properties")
+    var required_props = [
+        String("reference_path"),
+        String("web_capture_path"),
+        String("ab_output_path"),
+        String("auto_rollback"),
+        String("floating_count"),
+        String("penetration_count"),
+        String("playtest_violations"),
+        String("hero_thirds_offset"),
+        String("expected_hash"),
+        String("web_parity_flip"),
+        String("width"),
+        String("height"),
+    ]
+    for pi in range(len(required_props)):
+        assert_true(
+            tl_doc.object_get(props_n, required_props[pi]) >= 0,
+            "#090: studio.ratchet_verify inputSchema missing property: " + required_props[pi],
+        )
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -1352,4 +1521,5 @@ def main() raises:
     test_v13g_fifo_director_critic_queue()
     test_v14g_concurrent_director_dispatch_and_sibling_rollback_cancel()
     test_v19g_inband_critic_provenance_and_director_artifact()
-    print("[PASS] All 14 agent hardening + v8 + v9 + v13-G + v14-G + v19-G suites PASSED!")
+    test_v21g_mcp_tool_spec_readonly_gate_and_ratchet_schema()
+    print("[PASS] All 15 agent hardening + v8 + v9 + v13-G + v14-G + v19-G + v21-G suites PASSED!")

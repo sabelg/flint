@@ -42,6 +42,7 @@ from flint.audio.server import (
 from flint.cycles.pattern import CyclesEventTrigger, Frac, extract_cycle_triggers
 from flint.cycles.script import Program, run_program
 from flint.cycles.synth import CyclesEngine
+from flint.platform.os import is_directory, list_directory, make_dirs
 from flint.render.font import SdfFont
 from flint.ui.context import UiContext
 from flint.ui.draw_list import UI_FLAG_BORDER, UI_FLAG_TOP_BEVEL, UiDrawList
@@ -60,6 +61,7 @@ comptime AUDIO_ACT_INSPECT_SPECTRUM: Int = 4
 comptime AUDIO_ACT_SAVE_FLMIX: Int = 5
 comptime AUDIO_ACT_LOAD_FLMIX: Int = 6
 comptime AUDIO_ACT_RECALL_SNAPSHOT: Int = 7
+comptime AUDIO_ACT_SCAN_FLMIX: Int = 8
 
 comptime AUDIO_SPECTRUM_BANDS: Int = 8
 comptime _TWO_PI_F32: Float32 = 6.28318530718
@@ -551,6 +553,97 @@ struct AudioDeckStepGridCache(Copyable, Movable, Resource):
         return True
 
 
+def _ad_ascii_lower(s: String) -> String:
+    var out = String("")
+    var bs = s.as_bytes()
+    for i in range(len(bs)):
+        var c = bs[i]
+        if c >= 65 and c <= 90:
+            out += chr(Int(c) + 32)
+        else:
+            out += chr(Int(c))
+    return out^
+
+
+def _ad_parent_dir(path: String) -> String:
+    var bs = path.as_bytes()
+    var slash = -1
+    for i in range(len(bs) - 1, -1, -1):
+        if bs[i] == 47 or bs[i] == 92:
+            slash = i
+            break
+    if slash <= 0:
+        return String("")
+    return String(path[byte = 0:slash])
+
+
+def _ad_preset_label(path: String) -> String:
+    """Extracts compact preset stem label from a `.flmix` file path."""
+    var bs = path.as_bytes()
+    var start = 0
+    for i in range(len(bs) - 1, -1, -1):
+        if bs[i] == 47 or bs[i] == 92:
+            start = i + 1
+            break
+    var base = String(path[byte = start : path.byte_length()])
+    if _ad_ascii_lower(base).endswith(".flmix") and base.byte_length() > 6:
+        return String(base[byte = 0 : base.byte_length() - 6])
+    return base^
+
+
+def _ad_resolve_flmix_path(name_or_path: String) -> String:
+    """Resolves a user-entered preset name or `.flmix` path into a workspace `.flmix` path (`#063`)."""
+    var trimmed = String(name_or_path.strip())
+    if trimmed.byte_length() == 0:
+        return String("build/studio_mix.flmix")
+    var has_sep = trimmed.find("/") >= 0 or trimmed.find("\\") >= 0
+    var low = _ad_ascii_lower(trimmed)
+    if has_sep:
+        return trimmed if low.endswith(".flmix") else (trimmed + ".flmix")
+    var clean = String("")
+    var bs = trimmed.as_bytes()
+    for i in range(len(bs)):
+        var c = bs[i]
+        if (
+            (c >= 97 and c <= 122)
+            or (c >= 65 and c <= 90)
+            or (c >= 48 and c <= 57)
+            or c == 95
+            or c == 45
+            or c == 46
+        ):
+            clean += chr(Int(c))
+        elif c == 32:
+            clean += "_"
+    if clean.byte_length() == 0:
+        clean = String("studio_mix")
+    if _ad_ascii_lower(clean).endswith(".flmix"):
+        return "build/" + clean
+    return "build/" + clean + ".flmix"
+
+
+def _ad_scan_flmix_dir(dir_path: String, max_depth: Int, mut out: List[String]):
+    """Deterministically scans `dir_path` (up to `max_depth`) for `*.flmix` preset files."""
+    if dir_path.byte_length() == 0 or max_depth < 0:
+        return
+    var entries = list_directory(dir_path)
+    for i in range(len(entries)):
+        var name = entries[i]
+        if name.byte_length() == 0 or name.startswith("."):
+            continue
+        var full = (dir_path + name) if dir_path.endswith("/") else (dir_path + "/" + name)
+        if _ad_ascii_lower(name).endswith(".flmix"):
+            var dup = False
+            for oi in range(len(out)):
+                if out[oi] == full:
+                    dup = True
+                    break
+            if not dup:
+                out.append(full)
+        elif max_depth > 0 and is_directory(full):
+            _ad_scan_flmix_dir(full, max_depth - 1, out)
+
+
 struct AudioDeckPanelState(Copyable, Movable, Resource):
     """Live ECS resource backing `PANEL_AUDIO_DECK` and Audio Copilot MCP v2 tools."""
     comptime RESOURCE_ID: UInt64 = UInt64(0x464C545F41554444)
@@ -599,6 +692,10 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
     var step_grid: AudioDeckStepGridCache
     var preset_name: String
     var flmix_path: String
+    var preset_paths: List[String]
+    var selected_preset_idx: Int
+    var presets_scanned: Bool
+    var _last_synced_step_mask_count: Int
     var snapshot_a: AudioMixPreset
     var snapshot_b: AudioMixPreset
     var has_snapshot_a: Bool
@@ -652,12 +749,71 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         _ = self.step_grid.sync_from_cycles_code(self.cycles_code)
         self.preset_name = String("studio_mix")
         self.flmix_path = String("build/studio_mix.flmix")
+        self.preset_paths = List[String]()
+        self.selected_preset_idx = -1
+        self.presets_scanned = False
+        self._last_synced_step_mask_count = 1
         self.snapshot_a = AudioMixPreset("Snapshot A")
         self.snapshot_b = AudioMixPreset("Snapshot B")
         self.has_snapshot_a = False
         self.has_snapshot_b = False
         self.active_snapshot = 0
         self.last_io_message = String("")
+
+    def set_preset_name(mut self, name: String):
+        """Updates `preset_name` and derives the target `.flmix` path without hardcoding `studio_mix.flmix` (`#063`)."""
+        self.preset_name = name
+        self.flmix_path = _ad_resolve_flmix_path(name)
+        self.selected_preset_idx = -1
+        for i in range(len(self.preset_paths)):
+            if self.preset_paths[i] == self.flmix_path or self.preset_paths[i].endswith("/" + self.flmix_path):
+                self.selected_preset_idx = i
+                break
+
+    def scan_flmix_presets(mut self, workspace_root: String = "") -> Int:
+        """Discovers `*.flmix` preset files in `assets/` and `build/` under `workspace_root` (`#063`)."""
+        self.preset_paths.clear()
+        self.presets_scanned = True
+        var root = String(workspace_root.strip())
+        if root.byte_length() > 1 and (root.endswith("/") or root.endswith("\\")):
+            var root_trim = String(root[byte = 0 : root.byte_length() - 1])
+            root = root_trim^
+        var assets_dir = (root + "/assets") if root.byte_length() > 0 else String("assets")
+        var build_dir = (root + "/build") if root.byte_length() > 0 else String("build")
+        _ad_scan_flmix_dir(assets_dir, 3, self.preset_paths)
+        _ad_scan_flmix_dir(build_dir, 2, self.preset_paths)
+        self.selected_preset_idx = -1
+        for i in range(len(self.preset_paths)):
+            if self.preset_paths[i] == self.flmix_path or (
+                self.flmix_path.byte_length() > 0 and self.preset_paths[i].endswith("/" + self.flmix_path)
+            ):
+                self.selected_preset_idx = i
+                break
+        return len(self.preset_paths)
+
+    def select_preset_slot(mut self, idx: Int) -> Bool:
+        """Selects and loads scanned `.flmix` preset slot `idx` into live Audio Deck state (`#063`)."""
+        if idx < 0 or idx >= len(self.preset_paths):
+            return False
+        var path = self.preset_paths[idx]
+        var ok = self.load_flmix(path)
+        if ok:
+            self.selected_preset_idx = idx
+        return ok
+
+    def apply_to_cycles_engine(self, mut eng: CyclesEngine) -> Bool:
+        """Applies current `cycles_code`, BPM, gain/cutoff modulation, and `track_step_mute_mask`
+        cleanly to a live `CyclesEngine` instance (`#063`)."""
+        if self.cycles_code.byte_length() == 0:
+            return False
+        var prog = self.compile_masked_program(self.cycles_code)
+        if len(prog.errors) > 0:
+            return False
+        eng.set_cps(Float64(self.bpm) / 240.0)
+        eng.set_live_modulation(self.bus_gains[BUS_MUSIC], self.cutoff_scale)
+        eng.set_all_track_step_mute_masks(self.step_grid.track_step_mute_mask, self.step_grid.num_steps)
+        _ = eng.load_program(prog^)
+        return True
 
     def toggle_step(mut self, lane_idx: Int, step_idx: Int) -> Bool:
         """Non-destructively click-toggles step `(lane_idx, step_idx)` on `step_grid.track_step_mute_mask`
@@ -692,14 +848,24 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
         return p^
 
     def apply_mix_preset(mut self, preset: AudioMixPreset):
-        """Restores Audio Deck state from an `AudioMixPreset` (`.flmix` or A/B snapshot) (`#063`)."""
+        """Restores Audio Deck state from an `AudioMixPreset` (`.flmix` or A/B snapshot),
+        validating `cycles_code` and restoring `track_step_mute_mask` for live `CyclesEngine` /
+        `AudioServer` transition (`#063`)."""
         if preset.name.byte_length() > 0:
             self.preset_name = preset.name
         if preset.cycles_code.byte_length() > 0:
             self.cycles_code = preset.cycles_code
-            self.last_synced_cycles_code = preset.cycles_code
-            self.cycles_code_dirty = False
             self.code_cursor = preset.cycles_code.byte_length()
+            var prog = run_program(preset.cycles_code)
+            if len(prog.errors) == 0:
+                self.last_synced_cycles_code = preset.cycles_code
+                self.cycles_code_dirty = False
+                self.last_parse_ok = True
+                self.last_error = String("")
+            else:
+                self.cycles_code_dirty = True
+                self.last_parse_ok = False
+                self.last_error = prog.errors[0]
         self.bpm = max(Float32(30.0), min(Float32(300.0), preset.bpm))
         self.swing = max(Float32(0.0), min(Float32(0.5), preset.swing))
         self.cutoff_scale = max(Float32(0.1), min(Float32(2.0), preset.cutoff_scale))
@@ -730,10 +896,10 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                 self.track_muted[ti] = preset.track_muted[ti]
             if ti < len(preset.track_solo):
                 self.track_solo[ti] = preset.track_solo[ti]
-        self.step_grid.track_step_mute_mask = List[UInt64](length=len(self.track_names), fill=UInt64(0))
-        for ti in range(len(self.track_names)):
-            if ti < len(preset.track_step_mute_mask):
-                self.step_grid.track_step_mute_mask[ti] = preset.track_step_mute_mask[ti]
+        var n_masks = max(len(self.track_names), len(preset.track_step_mute_mask))
+        self.step_grid.track_step_mute_mask = List[UInt64](length=n_masks, fill=UInt64(0))
+        for ti in range(len(preset.track_step_mute_mask)):
+            self.step_grid.track_step_mute_mask[ti] = preset.track_step_mute_mask[ti]
         self.dirty_audio_sync = True
 
     def capture_snapshot_a(mut self):
@@ -785,11 +951,23 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
 
     def save_flmix(mut self, path: String = "") -> Bool:
         """Serializes and saves current Audio Deck mix state to a `.flmix` JSON file (`#063`)."""
-        var target = path if path.byte_length() > 0 else self.flmix_path
+        var target = (
+            path
+            if path.byte_length() > 0
+            else (
+                _ad_resolve_flmix_path(self.preset_name)
+                if self.preset_name.byte_length() > 0
+                else self.flmix_path
+            )
+        )
         if target.byte_length() == 0:
             self.last_io_message = String("Invalid .flmix path")
             return False
-        var preset = self.to_mix_preset(self.preset_name)
+        var pdir = _ad_parent_dir(target)
+        if pdir.byte_length() > 0:
+            _ = make_dirs(pdir)
+        var label = self.preset_name if self.preset_name.byte_length() > 0 else _ad_preset_label(target)
+        var preset = self.to_mix_preset(label)
         var ok = preset.save_to_file(target)
         if ok:
             self.flmix_path = target
@@ -800,7 +978,15 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
 
     def load_flmix(mut self, path: String = "") -> Bool:
         """Loads and applies a `.flmix` JSON preset file from disk into Audio Deck state (`#063`)."""
-        var target = path if path.byte_length() > 0 else self.flmix_path
+        var target = (
+            path
+            if path.byte_length() > 0
+            else (
+                self.flmix_path
+                if self.flmix_path.byte_length() > 0
+                else _ad_resolve_flmix_path(self.preset_name)
+            )
+        )
         if target.byte_length() == 0:
             self.last_io_message = String("Invalid .flmix path")
             return False
@@ -809,7 +995,14 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
             self.last_io_message = "Failed to load .flmix: " + target
             return False
         self.apply_mix_preset(res[1])
+        if res[1].name.byte_length() == 0:
+            self.preset_name = _ad_preset_label(target)
         self.flmix_path = target
+        self.selected_preset_idx = -1
+        for i in range(len(self.preset_paths)):
+            if self.preset_paths[i] == target or self.preset_paths[i].endswith("/" + target):
+                self.selected_preset_idx = i
+                break
         self.active_snapshot = 0
         self.last_io_message = "Loaded .flmix <- " + target
         return True
@@ -1090,13 +1283,21 @@ struct AudioDeckPanelState(Copyable, Movable, Resource):
                     self.stem_transition_count += 1
                 # Lock-free instantaneous per-track & per-step mute/solo bitmasks (zero re-parse, zero crossfade `#063`)
                 _ = srv.set_cycles_track_mute_mask(self.active_stem_id, cur_mask)
-                for ti in range(len(self.step_grid.track_step_mute_mask)):
+                var n_step_masks = len(self.step_grid.track_step_mute_mask)
+                var sync_lim = max(n_step_masks, self._last_synced_step_mask_count)
+                for ti in range(sync_lim):
+                    var m_val = (
+                        self.step_grid.track_step_mute_mask[ti]
+                        if ti < n_step_masks
+                        else UInt64(0)
+                    )
                     _ = srv.set_cycles_step_mute_mask(
                         self.active_stem_id,
                         ti,
-                        self.step_grid.track_step_mute_mask[ti],
+                        m_val,
                         self.step_grid.num_steps,
                     )
+                self._last_synced_step_mask_count = n_step_masks
                 var eff_stem_gain = (
                     self.bus_gains[BUS_MUSIC]
                     if (self.is_playing and cur_mask != UInt64(0))
@@ -1421,8 +1622,8 @@ def draw_audio_deck_panel(
             y += lane_h + Float32(3.0)
         y += Float32(3.0)
 
-    ref dl = ui.draw_list
     if state.active_tab == AUDIO_TAB_CYCLES:
+        ref dl = ui.draw_list
 
         # Preset chips + Eval + Analyze buttons
         var presets = [
@@ -1569,31 +1770,31 @@ def draw_audio_deck_panel(
         _ad_draw_text(dl, font_slot, ui.font, diag_txt, x0, y, Float32(9.5), theme.text_secondary)
 
     elif state.active_tab == AUDIO_TAB_MIXER:
-        # Mix Snapshot A/B Recall + `.flmix` Save/Load Toolbar (`#063`)
+        # Row 1: Mix Snapshot A/B Recall + `.flmix` Save/Load/Scan Toolbar (`#063`)
         var tb_h = Float32(20.0)
         var tbx = x0
         var cap_a_w = Float32(42.0)
         var cap_a_hov = _ad_hit(mx, my, tbx, y, cap_a_w, tb_h)
-        dl.add_rect_styled(
+        ui.draw_list.add_rect_styled(
             tbx, y, cap_a_w, tb_h,
             theme.l3_hover if cap_a_hov else theme.l2_card,
             theme.border_strong if cap_a_hov else theme.border_subtle,
             Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
-        _ad_draw_text(dl, font_slot, ui.font, "Set A", tbx + Float32(6.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        _ad_draw_text(ui.draw_list, font_slot, ui.font, "Set A", tbx + Float32(6.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
         if click and cap_a_hov:
             state.capture_snapshot_a()
         tbx += cap_a_w + Float32(3.0)
 
         var cap_b_w = Float32(42.0)
         var cap_b_hov = _ad_hit(mx, my, tbx, y, cap_b_w, tb_h)
-        dl.add_rect_styled(
+        ui.draw_list.add_rect_styled(
             tbx, y, cap_b_w, tb_h,
             theme.l3_hover if cap_b_hov else theme.l2_card,
             theme.border_strong if cap_b_hov else theme.border_subtle,
             Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
-        _ad_draw_text(dl, font_slot, ui.font, "Set B", tbx + Float32(6.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        _ad_draw_text(ui.draw_list, font_slot, ui.font, "Set B", tbx + Float32(6.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
         if click and cap_b_hov:
             state.capture_snapshot_b()
         tbx += cap_b_w + Float32(4.0)
@@ -1602,13 +1803,13 @@ def draw_audio_deck_panel(
         var ab_lbl = "A/B:A" if state.active_snapshot == 1 else ("A/B:B" if state.active_snapshot == 2 else "A/B")
         var ab_hov = _ad_hit(mx, my, tbx, y, ab_w, tb_h)
         var ab_on = state.active_snapshot == 1 or state.active_snapshot == 2
-        dl.add_rect_styled(
+        ui.draw_list.add_rect_styled(
             tbx, y, ab_w, tb_h,
             theme.accent_soft if ab_on else (theme.l3_hover if ab_hov else theme.l2_card),
             theme.accent_primary if ab_on else theme.border_subtle,
             Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
-        _ad_draw_text(dl, font_slot, ui.font, ab_lbl, tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.accent_primary if ab_on else theme.text_primary)
+        _ad_draw_text(ui.draw_list, font_slot, ui.font, ab_lbl, tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.accent_primary if ab_on else theme.text_primary)
         if click and ab_hov:
             if state.toggle_ab_snapshot():
                 act.kind = AUDIO_ACT_RECALL_SNAPSHOT
@@ -1616,31 +1817,118 @@ def draw_audio_deck_panel(
 
         var sv_w = Float32(68.0)
         var sv_hov = _ad_hit(mx, my, tbx, y, sv_w, tb_h)
-        dl.add_rect_styled(
+        ui.draw_list.add_rect_styled(
             tbx, y, sv_w, tb_h,
             theme.l3_hover if sv_hov else theme.l2_card,
             theme.border_strong if sv_hov else theme.border_subtle,
             Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
-        _ad_draw_text(dl, font_slot, ui.font, "Save .flmix", tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        _ad_draw_text(ui.draw_list, font_slot, ui.font, "Save .flmix", tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
         if click and sv_hov:
+            var target_p = _ad_resolve_flmix_path(state.preset_name) if state.preset_name.byte_length() > 0 else state.flmix_path
+            state.flmix_path = target_p
             act.kind = AUDIO_ACT_SAVE_FLMIX
-            act.file_path = state.flmix_path
+            act.file_path = target_p
         tbx += sv_w + Float32(4.0)
 
         var ld_w = Float32(68.0)
         var ld_hov = _ad_hit(mx, my, tbx, y, ld_w, tb_h)
-        dl.add_rect_styled(
+        ui.draw_list.add_rect_styled(
             tbx, y, ld_w, tb_h,
             theme.l3_hover if ld_hov else theme.l2_card,
             theme.border_strong if ld_hov else theme.border_subtle,
             Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
         )
-        _ad_draw_text(dl, font_slot, ui.font, "Load .flmix", tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+        _ad_draw_text(ui.draw_list, font_slot, ui.font, "Load .flmix", tbx + Float32(5.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
         if click and ld_hov:
+            var load_p = state.flmix_path if state.flmix_path.byte_length() > 0 else _ad_resolve_flmix_path(state.preset_name)
             act.kind = AUDIO_ACT_LOAD_FLMIX
-            act.file_path = state.flmix_path
-        y += tb_h + Float32(5.0)
+            act.file_path = load_p
+        tbx += ld_w + Float32(4.0)
+
+        var sc_w = Float32(42.0)
+        if tbx + sc_w <= x0 + w:
+            var sc_hov = _ad_hit(mx, my, tbx, y, sc_w, tb_h)
+            ui.draw_list.add_rect_styled(
+                tbx, y, sc_w, tb_h,
+                theme.l3_hover if sc_hov else theme.l2_card,
+                theme.border_strong if sc_hov else theme.border_subtle,
+                Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+            )
+            _ad_draw_text(ui.draw_list, font_slot, ui.font, "Scan", tbx + Float32(8.0), y + Float32(4.0), Float32(9.0), theme.text_primary)
+            if click and sc_hov:
+                act.kind = AUDIO_ACT_SCAN_FLMIX
+        y += tb_h + Float32(4.0)
+
+        # Row 2: Named `.flmix` Preset Name / Path `ui.text_input` Bar (replaces hardcoded path `#063`)
+        var inp_row_h = max(Float32(22.0), ui.theme.row_height + Float32(4.0))
+        var badge_w = Float32(62.0)
+        var name_w = max(Float32(96.0), w - badge_w - Float32(6.0))
+        if len(ui.box_stack) > 0:
+            var top_i = len(ui.box_stack) - 1
+            var saved_cx = ui.box_stack[top_i].cursor_x
+            var saved_cy = ui.box_stack[top_i].cursor_y
+            ui.box_stack[top_i].cursor_x = x0
+            ui.box_stack[top_i].cursor_y = y
+            var name_buf = state.preset_name
+            var name_edited = ui.text_input(
+                "audio_flmix_preset_name",
+                name_buf,
+                name_w,
+                "preset name or path.flmix",
+            )
+            ui.box_stack[top_i].cursor_x = saved_cx
+            ui.box_stack[top_i].cursor_y = saved_cy
+            if name_edited:
+                state.set_preset_name(name_buf)
+        else:
+            ui.draw_list.add_rect(x0, y, name_w, inp_row_h, theme.l0_canvas, Float32(3.0), Float32(1.0), theme.border_subtle)
+            _ad_draw_text(ui.draw_list, font_slot, ui.font, state.preset_name, x0 + Float32(5.0), y + Float32(4.0), Float32(9.5), theme.text_primary)
+        var badge_x = x0 + name_w + Float32(6.0)
+        ui.draw_list.add_rect(badge_x, y, badge_w, inp_row_h, theme.l2_card, Float32(3.0), Float32(1.0), theme.border_subtle)
+        _ad_draw_text(
+            ui.draw_list, font_slot, ui.font,
+            String(len(state.preset_paths)) + " .flmix",
+            badge_x + Float32(6.0), y + Float32(5.0), Float32(8.5), theme.text_secondary,
+        )
+        y += inp_row_h + Float32(4.0)
+
+        ref dl = ui.draw_list
+
+        # Row 3: Scanned Multi-Slot `.flmix` Preset Browser Selector Buttons (`#063`)
+        if len(state.preset_paths) > 0:
+            var slot_h = Float32(18.0)
+            var sx = x0
+            var max_slots = min(len(state.preset_paths), 8)
+            for pi in range(max_slots):
+                var plbl = _ad_preset_label(state.preset_paths[pi])
+                if plbl.byte_length() > 14:
+                    var plbl_short = String(plbl[byte = 0:14])
+                    plbl = plbl_short^
+                var sw = max(Float32(44.0), min(Float32(108.0), Float32(plbl.byte_length()) * Float32(6.2) + Float32(14.0)))
+                if sx + sw > x0 + w and sx > x0:
+                    break
+                var is_sel = pi == state.selected_preset_idx
+                var shov = _ad_hit(mx, my, sx, y, sw, slot_h)
+                dl.add_rect_styled(
+                    sx, y, sw, slot_h,
+                    theme.accent_soft if is_sel else (theme.l3_hover if shov else theme.l2_card),
+                    theme.accent_primary if is_sel else (theme.border_strong if shov else theme.border_subtle),
+                    Float32(3.0), Float32(1.0), Float32(1.0), UI_FLAG_BORDER,
+                )
+                _ad_draw_text(
+                    dl, font_slot, ui.font, plbl,
+                    sx + Float32(6.0), y + Float32(3.0), Float32(8.5),
+                    theme.accent_primary if is_sel else theme.text_primary,
+                )
+                if click and shov:
+                    state.selected_preset_idx = pi
+                    state.flmix_path = state.preset_paths[pi]
+                    state.preset_name = _ad_preset_label(state.preset_paths[pi])
+                    act.kind = AUDIO_ACT_LOAD_FLMIX
+                    act.file_path = state.preset_paths[pi]
+                sx += sw + Float32(4.0)
+            y += slot_h + Float32(4.0)
 
         # 6-Bus Mixer Strips (logarithmic -60..+6 dB faders + per-bus live peak meter + dB readout)
         var strip_h = Float32(20.0)
@@ -1766,6 +2054,7 @@ def draw_audio_deck_panel(
             act.kind = AUDIO_ACT_MIXER_CHANGED
 
     else:
+        ref dl = ui.draw_list
         # Tab 2: Modal Foley Audition Pads + Acoustic Portal Status
         var mats = [
             FOLEY_MAT_WOOD,

@@ -131,7 +131,6 @@ from flint.devtools.mcp_transport import (
     mcp_extract_auth_token,
     mcp_grant_token,
     mcp_tool_allowed_in_batch,
-    mcp_tool_is_mutating,
     mcp_version_has_structured_content,
     negotiate_mcp_protocol_version,
     parse_mcp_frame_at,
@@ -211,8 +210,8 @@ from flint.studio.mcp_studio2 import (
     _ensure_memory_store,
     _studio2_augment_resources_list_json,
     _studio2_augment_tools_list_json,
-    _studio2_tool_is_mutating,
     dispatch_mcp_studio2_tool,
+    studio_mcp_tool_is_mutating,
 )
 
 def canonical_siglip_cache_path(workspace_root: String, model_name: String) -> String:
@@ -2590,17 +2589,37 @@ struct McpServerV2(Movable, McpTransportHandler):
         ren_ptr: Int,
     ) -> String:
         var mutating = (
-            mcp_tool_is_mutating(tname)
-            or _studio2_tool_is_mutating(tname)
+            studio_mcp_tool_is_mutating(tname)
             or (
                 (
                     tname == "render.capture_viewport"
                     or tname == "render.capture_multiview"
                     or tname == "render.capture_turntable_gif"
+                    or tname == "director.scrub_and_capture"
                 )
                 and _capture_writes_outside_scratch(self.workspace_root, doc, args_node)
             )
         )
+        if tname == "scene.diff_since" and args_node >= 0 and doc.boolean(doc.object_get(args_node, "set_baseline"), False):
+            mutating = True
+        if tname == "brush.csg_export_recipe" and args_node >= 0:
+            if (
+                doc.text(doc.object_get(args_node, "out_path"), "").byte_length() > 0
+                or doc.text(doc.object_get(args_node, "map_out_path"), "").byte_length() > 0
+            ):
+                mutating = True
+        if tname == "studio.inspect_graph" and args_node >= 0:
+            if doc.text(doc.object_get(args_node, "param_name"), "").byte_length() > 0:
+                mutating = True
+        if tname == "gym.control" and args_node >= 0:
+            if String(doc.text(doc.object_get(args_node, "action"), "").strip()).lower() == "status":
+                mutating = False
+        if tname == "assets.process_mesh" and args_node >= 0:
+            if (
+                String(doc.text(doc.object_get(args_node, "op"), "").strip()).lower() == "stats"
+                and doc.text(doc.object_get(args_node, "output_glb_path"), "").byte_length() == 0
+            ):
+                mutating = False
         if tname == "procedural.eval_sdf" and args_node >= 0:
             var mode = doc.text(doc.object_get(args_node, "mode"))
             if mode == "inspect" or mode == "source" or mode == "read" or mode == "preview_patch":

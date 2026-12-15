@@ -17,7 +17,7 @@ from std.ffi import external_call
 from std.math import max, min
 from flint.app.engine_app import Resource
 from flint.assets.json_write import json_quote
-from flint.devtools.mcp_transport import pid_is_descendant_of
+from flint.devtools.mcp_transport import mcp_tool_is_mutating, pid_is_descendant_of
 from flint.devtools.mcp_auth import (
     McpSessionAuth,
     hmac_sha256_hex,
@@ -261,16 +261,106 @@ def director_artifact_kind_label(kind: Int) -> String:
     return "scene_digest"
 
 
+@fieldwise_init
+struct McpToolSpec(Copyable, Movable):
+    """Single-source Studio 2 MCP tool classification entry (`#089`):
+    - `name`: canonical MCP tool name.
+    - `mutating`: whether a default invocation mutates scene/project/disk state (gates `MCP_GATE_MUTATING`).
+    - `shared_readonly`: whether all 4 Director roles may invoke the tool as a shared inspection/verification tool."""
+    var name: String
+    var mutating: Bool
+    var shared_readonly: Bool
+
+
+def studio2_tool_specs() -> List[McpToolSpec]:
+    """Single-source-of-truth specification table for every Studio 2 MCP tool (`#089`)."""
+    var specs = List[McpToolSpec](capacity=36)
+    # Read-only inspection / audit / analysis tools (`mutating=False`)
+    specs.append(McpToolSpec("memory.read", False, True))
+    specs.append(McpToolSpec("scene.diff_since", False, True))
+    specs.append(McpToolSpec("director.scrub_and_capture", False, True))
+    specs.append(McpToolSpec("profiler.capture_frame_breakdown", False, True))
+    specs.append(McpToolSpec("brush.get_ai_region", False, True))
+    specs.append(McpToolSpec("brush.csg_audit", False, True))
+    specs.append(McpToolSpec("brush.csg_export_recipe", False, True))
+    specs.append(McpToolSpec("ide.open", False, True))
+    specs.append(McpToolSpec("audio.inspect_spectrum_lufs", False, True))
+    specs.append(McpToolSpec("studio.inspect_graph", False, True))
+    specs.append(McpToolSpec("assets.semantic_search", False, True))
+    specs.append(McpToolSpec("render.certify_asset", False, True))
+    # Mutating Studio 2 tools (`mutating=True`)
+    specs.append(McpToolSpec("memory.write", True, False))
+    specs.append(McpToolSpec("director.plan", True, False))
+    specs.append(McpToolSpec("director.step", True, False))
+    specs.append(McpToolSpec("director.render_sequence", True, True))
+    specs.append(McpToolSpec("studio.gate_define", True, False))
+    specs.append(McpToolSpec("studio.ratchet_verify", True, True))
+    specs.append(McpToolSpec("brush.configure_and_stroke", True, False))
+    specs.append(McpToolSpec("brush.csg_import_map", True, False))
+    specs.append(McpToolSpec("studio.generate_kimodo_motion", True, False))
+    specs.append(McpToolSpec("world.build_recipe", True, False))
+    specs.append(McpToolSpec("world.erode_terrain", True, False))
+    specs.append(McpToolSpec("world.generate_wfc", True, False))
+    specs.append(McpToolSpec("gameplay.configure_entity", True, False))
+    specs.append(McpToolSpec("physics.make_destructible", True, False))
+    specs.append(McpToolSpec("audio.configure_spatial", True, False))
+    specs.append(McpToolSpec("audio.eval_cycles_pattern", True, False))
+    specs.append(McpToolSpec("flook.set_wipe", True, False))
+    specs.append(McpToolSpec("gym.control", True, False))
+    specs.append(McpToolSpec("assets.process_mesh", True, False))
+    specs.append(McpToolSpec("render.unrender_fit", True, False))
+    specs.append(McpToolSpec("cad.import_step", True, False))
+    specs.append(McpToolSpec("cad.assembly_step", True, False))
+    specs.append(McpToolSpec("cad.cad_to_dxf_ortho", True, False))
+    return specs^
+
+
+def lookup_studio2_tool_spec(tool_name: String) -> Tuple[Bool, McpToolSpec]:
+    """Looks up `tool_name` in the single-source `studio2_tool_specs()` table (`#089`)."""
+    var specs = studio2_tool_specs()
+    for i in range(len(specs)):
+        if specs[i].name == tool_name:
+            return (True, specs[i].copy())
+    return (False, McpToolSpec("", True, False))
+
+
+def studio2_tool_is_mutating(tool_name: String) -> Bool:
+    """Returns whether a Studio 2 tool is mutating from the single-source `McpToolSpec` table (`#089`).
+    Returns False for known read-only Studio 2 inspection tools and True for mutating Studio 2 tools."""
+    var found = lookup_studio2_tool_spec(tool_name)
+    if found[0]:
+        return found[1].mutating
+    return False
+
+
+def studio2_tool_is_shared_readonly(tool_name: String) -> Bool:
+    """Returns True if `tool_name` is a Studio 2 tool allowed across all Director roles (`#089`)."""
+    var found = lookup_studio2_tool_spec(tool_name)
+    if found[0]:
+        return found[1].shared_readonly
+    return False
+
+
+def studio_mcp_tool_is_mutating(tool_name: String) -> Bool:
+    """Unified single-source mutation classifier for Studio MCP v2 (`#089`):
+    checks the Studio 2 `McpToolSpec` table first so read-only Studio 2 inspection tools NEVER
+    fall through to fail-closed `mcp_tool_is_mutating(tool_name)`."""
+    var found = lookup_studio2_tool_spec(tool_name)
+    if found[0]:
+        return found[1].mutating
+    return mcp_tool_is_mutating(tool_name)
+
+
 def _is_shared_readonly_tool(tool_name: String) -> Bool:
+    if studio2_tool_is_shared_readonly(tool_name):
+        return True
     return (
         tool_name == "ecs.query_entities"
         or tool_name == "ecs.inspect_components"
         or tool_name == "scene.inspect_semantic"
-        or tool_name == "scene.diff_since"
         or tool_name == "render.capture_viewport"
         or tool_name == "render.capture_multiview"
         or tool_name == "render.inspect_gpu_frame"
-        or tool_name == "profiler.capture_frame_breakdown"
         or tool_name == "tweaks.list"
         or tool_name == "asset.list"
         or tool_name == "code.diagnostics"
@@ -278,18 +368,10 @@ def _is_shared_readonly_tool(tool_name: String) -> Bool:
         or tool_name == "physics.raycast_query"
         or tool_name == "physics.trigger_events"
         or tool_name == "nav.query_path"
-        or tool_name == "memory.read"
-        or tool_name == "brush.get_ai_region"
-        or tool_name == "brush.csg_audit"
-        or tool_name == "brush.csg_export_recipe"
         or tool_name == "mesh.analyze_and_repair"
         or tool_name == "mesh.benchmark_compare"
-        or tool_name == "director.scrub_and_capture"
-        or tool_name == "director.render_sequence"
         or tool_name == "studio.render_programmatic_video"
         or tool_name == "studio.render_product_reel"
-        or tool_name == "studio.ratchet_verify"
-        or tool_name == "ide.open"
         or tool_name == "anim.inspect_rig"
         or tool_name == "anim.list_sockets"
         or tool_name == "anim.job_status"

@@ -1341,6 +1341,11 @@ struct FlintStudioState(Movable):
     var _kimodo_worker_loads: Int
     var _kimodo_jobs: List[_PendingKimodoJob]
     var _next_kimodo_job_id: Int
+    var kimodo_steps: Int
+    var kimodo_guidance: Float32
+    var kimodo_spatial_guidance: Float32
+    var kimodo_max_frames: Int
+    var kimodo_conditioner: KimodoConditioner
     # Configurable RGBMocap capture limit, async worker slot & CPU fallback tracking (`#053`)
     var mocap_max_frames: Int
     var _last_mocap_used_cpu_fallback: Bool
@@ -1614,6 +1619,11 @@ struct FlintStudioState(Movable):
         self._kimodo_worker_loads = 0
         self._kimodo_jobs = List[_PendingKimodoJob]()
         self._next_kimodo_job_id = 1
+        self.kimodo_steps = 50
+        self.kimodo_guidance = Float32(3.5)
+        self.kimodo_spatial_guidance = Float32(2.0)
+        self.kimodo_max_frames = 300
+        self.kimodo_conditioner = KimodoConditioner(steps=50, text_guidance=Float32(3.5), spatial_guidance=Float32(2.0))
         self.mocap_max_frames = 600
         self._last_mocap_used_cpu_fallback = False
         self._last_mocap_frame_limit = 600
@@ -11480,43 +11490,30 @@ struct FlintStudioState(Movable):
         return (res[0], res[1], res[2])
 
     def submit_kimodo_generation_async(
-        mut self,
-        prompt: String,
-        frames: Int = 60,
-        seed: UInt32 = 1337,
-        model_dir: String = "",
-        fps: Float32 = Float32(30.0),
-        target_entity_id: Int = -1,
-        steps: Int = 20,
-        text_guidance: Float32 = Float32(2.0),
-        spatial_guidance: Float32 = Float32(2.0),
-        conditioner: KimodoConditioner = KimodoConditioner(),
+        mut self, prompt: String, frames: Int = 60, seed: UInt32 = 1337,
+        model_dir: String = "", fps: Float32 = Float32(30.0), target_entity_id: Int = -1,
+        steps: Int = -1, text_guidance: Float32 = Float32(-1.0),
+        spatial_guidance: Float32 = Float32(-1.0), conditioner: KimodoConditioner = KimodoConditioner(),
     ) -> Tuple[Bool, Int, Int, Bool, String]:
         var eff_eid = target_entity_id if target_entity_id >= 0 else max(0, self.selected_entity_id)
         var e_bits = self.resolve_entity(eff_eid).to_bits() if self.is_alive_id(eff_eid) else UInt64(0)
+        var eff_steps = max(2, min(100, steps if steps > 0 else self.kimodo_steps))
+        var eff_tg = text_guidance if text_guidance >= Float32(0.0) else self.kimodo_guidance
+        var eff_sg = spatial_guidance if spatial_guidance >= Float32(0.0) else self.kimodo_spatial_guidance
+        var eff_frames = max(8, min(max(8, self.kimodo_max_frames), frames))
+        var use_studio_cond = (
+            len(conditioner.spatial_constraints) == 0 and len(conditioner.token_embeddings) == 0
+            and conditioner.first_heading_angle == Float32(0.0)
+            and (len(self.kimodo_conditioner.spatial_constraints) > 0 or self.kimodo_conditioner.first_heading_angle != Float32(0.0))
+        )
+        var eff_cond = self.kimodo_conditioner.copy() if use_studio_cond else conditioner.copy()
+        eff_cond.set_sampling_params(eff_steps, eff_tg, eff_sg, Int(seed))
         return ai_submit_kimodo_generation_async(
-            self.app,
-            self._kimodo_tok,
-            self._kimodo_enc,
-            self._kimodo_worker,
-            self._kimodo_loaded_dir,
-            self._kimodo_loaded_text_path,
-            self._kimodo_loaded_tok_path,
-            self._kimodo_worker_loads,
-            self._kimodo_jobs,
-            self._next_kimodo_job_id,
-            self._last_kimodo_status,
-            prompt,
-            frames,
-            seed,
-            model_dir,
-            fps,
-            eff_eid,
-            e_bits,
-            steps=steps,
-            text_guidance=text_guidance,
-            spatial_guidance=spatial_guidance,
-            conditioner=conditioner,
+            self.app, self._kimodo_tok, self._kimodo_enc, self._kimodo_worker,
+            self._kimodo_loaded_dir, self._kimodo_loaded_text_path, self._kimodo_loaded_tok_path,
+            self._kimodo_worker_loads, self._kimodo_jobs, self._next_kimodo_job_id,
+            self._last_kimodo_status, prompt, eff_frames, seed, model_dir, fps, eff_eid, e_bits,
+            steps=eff_steps, text_guidance=eff_tg, spatial_guidance=eff_sg, conditioner=eff_cond,
         )
 
     def poll_kimodo_generation(mut self) -> Int:
@@ -11560,30 +11557,14 @@ struct FlintStudioState(Movable):
         return (False, False, 0, 0, False, -1, "unknown job_id")
 
     def run_kimodo_generation(
-        mut self,
-        prompt: String,
-        frames: Int = 60,
-        seed: UInt32 = 1337,
-        model_dir: String = "",
-        fps: Float32 = Float32(30.0),
-        target_entity_id: Int = -1,
-        async_mode: Bool = False,
-        steps: Int = 20,
-        text_guidance: Float32 = Float32(2.0),
-        spatial_guidance: Float32 = Float32(2.0),
-        conditioner: KimodoConditioner = KimodoConditioner(),
+        mut self, prompt: String, frames: Int = 60, seed: UInt32 = 1337,
+        model_dir: String = "", fps: Float32 = Float32(30.0), target_entity_id: Int = -1,
+        async_mode: Bool = False, steps: Int = -1, text_guidance: Float32 = Float32(-1.0),
+        spatial_guidance: Float32 = Float32(-1.0), conditioner: KimodoConditioner = KimodoConditioner(),
     ) -> Tuple[Bool, Int, Int, Bool, String]:
         var sub = self.submit_kimodo_generation_async(
-            prompt,
-            frames,
-            seed,
-            model_dir,
-            fps,
-            target_entity_id,
-            steps=steps,
-            text_guidance=text_guidance,
-            spatial_guidance=spatial_guidance,
-            conditioner=conditioner,
+            prompt, frames, seed, model_dir, fps, target_entity_id,
+            steps=steps, text_guidance=text_guidance, spatial_guidance=spatial_guidance, conditioner=conditioner,
         )
         if not sub[0] or async_mode:
             return sub
