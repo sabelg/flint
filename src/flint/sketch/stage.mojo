@@ -3644,19 +3644,25 @@ def _bake_ecology_impostor_for_species(
     cell_res: Int = 64,
     name: String = "ecology_impostor",
 ) -> OctaImpostorAtlas:
-    """Bakes a species-matched octahedral impostor atlas with prepared sprig atlas extraction (`#079`).
-    Note: `v19-int` wires `albedo_atlas_rgba=sprig[0], atlas_w=sprig[1], atlas_h=sprig[2]` into
-    `bake_octa_impostor_atlas` once `v19-A` lands."""
+    """Bakes a species-matched octahedral impostor atlas sampling the alpha-cutout sprig atlas (`#079`)."""
     var sprig = _ecology_impostor_sprig_atlas(prof)
-    _ = len(sprig[0])
-    _ = sprig[1]
-    _ = sprig[2]
+    var n_px = len(sprig[0])
+    var rgba = List[UInt8](capacity=n_px * 4)
+    for i in range(n_px):
+        var px = sprig[0][i]
+        rgba.append(UInt8((px >> UInt32(16)) & UInt32(0xFF)))
+        rgba.append(UInt8((px >> UInt32(8)) & UInt32(0xFF)))
+        rgba.append(UInt8(px & UInt32(0xFF)))
+        rgba.append(UInt8((px >> UInt32(24)) & UInt32(0xFF)))
     return bake_octa_impostor_atlas(
         combined_tree,
         grid_n=grid_n,
         cell_res=cell_res,
         name=name,
         base_color=prof.leaf_outer_color,
+        albedo_atlas_rgba=rgba,
+        atlas_w=sprig[1],
+        atlas_h=sprig[2],
     )
 
 

@@ -5688,6 +5688,7 @@ struct FlintStudioState(Movable):
             brush.gpu_sdf_verts.vk_buffer,
             chunk_indirect_buf=brush.gpu_sdf_chunk_indirect.vk_buffer,
             chunk_indirect_count=chunk_cnt if has_chunk_ind else 0,
+            chunk_count_buf=brush.gpu_sdf_chunk_count.vk_buffer,
         )
         return len(gpu.sdf_zero_readback_slots) if slot >= 0 else 0
 
