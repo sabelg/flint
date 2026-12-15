@@ -6,6 +6,7 @@ Budgeted Tactical AI (`tests/test_flint_v6_w2_physics_rl_ai.mojo`).
 
 from std.collections import List
 from std.math import abs, isfinite
+from std.memory import bitcast
 from std.testing import assert_equal, assert_true
 
 from flint.ai.agent_env import (
@@ -108,9 +109,11 @@ from flint.physics.articulated_asset import (
     compile_to_featherstone,
 )
 from flint.physics.articulation import (
+    ARTIC_COLLIDER_SPHERE,
     ARTIC_JOINT_FREE,
     ARTIC_JOINT_REVOLUTE,
     ARTIC_JOINT_SPHERICAL,
+    ArticulationCollider,
     ArticulationLink,
     FeatherstoneArticulation,
     Mat3d,
@@ -3446,6 +3449,7 @@ def test_v18c_cutover() raises:
             brush_vk.gpu_sdf_indices.destroy_vulkan(vk18)
             brush_vk.gpu_sdf_indirect_cmd.destroy_vulkan(vk18)
             brush_vk.gpu_sdf_chunk_indirect.destroy_vulkan(vk18)
+            brush_vk.gpu_sdf_chunk_count.destroy_vulkan(vk18)
             vk18.close()
 
         # 4. #045: Raise `FS_SHAC_MAX_DOFS = 48` via Global Device Checkpoint Scratch + 24-DOF & 42-DOF Live GB10 Adjoint FD Parity
@@ -3540,6 +3544,302 @@ def test_v18c_cutover() raises:
     print("[PASS] v18-C Cutover: Pinned Neighbor Upload & BrushToolState.gpu_sdf_chunk_indirect (#075), Delassus Joint Limits & Warm-Started ArticPairWorkspace (#040) & 48-DOF Global Checkpoint GPU SHAC/SysID (#045)")
 
 
+def _build_v19c_multi_island_world(mut pw: PhysicsWorld) raises:
+    pw.settings.substeps = 4
+    # Shared static floor (read-only: must NOT merge disjoint hook islands!)
+    _ = pw.add_box(Vec3(20.0, -0.5, 0.0), Vec3(60.0, 0.5, 20.0), Float32(0.0))
+
+    # Island 0 (x = 0): articulated pendulum + colliding dynamic sphere
+    var a0 = FeatherstoneArticulation("isl0_arm")
+    a0.base_pos = Vec3d(0.0, 1.5, 0.0)
+    var l0 = ArticulationLink(
+        "link0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(), SpatialInertia(2.0, Vec3d(0.0, -0.5, 0.0), Mat3d.diag(0.2, 0.2, 0.2)),
+    )
+    l0.damping = 0.2
+    _ = a0.add_link(l0^)
+    a0.colliders.append(ArticulationCollider(0, 0.30, Vec3d(0.0, -0.5, 0.0), 0.2, 0.5, ARTIC_COLLIDER_SPHERE))
+    _ = pw.add_articulation(a0^)
+    var s0 = pw.add_sphere(Vec3(0.45, 1.0, 0.0), Float32(0.22), Float32(1.0))
+    pw.bodies[s0].linear_vel = Vec3(Float32(-5.0), Float32(0.0), Float32(0.0))
+
+    # Island 1 (x = 20): independent articulated pendulum + colliding dynamic sphere
+    var a1 = FeatherstoneArticulation("isl1_arm")
+    a1.base_pos = Vec3d(20.0, 1.5, 0.0)
+    var l1 = ArticulationLink(
+        "link1", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(), SpatialInertia(2.0, Vec3d(0.0, -0.5, 0.0), Mat3d.diag(0.2, 0.2, 0.2)),
+    )
+    l1.damping = 0.2
+    _ = a1.add_link(l1^)
+    a1.colliders.append(ArticulationCollider(0, 0.30, Vec3d(0.0, -0.5, 0.0), 0.2, 0.5, ARTIC_COLLIDER_SPHERE))
+    _ = pw.add_articulation(a1^)
+    var s1 = pw.add_sphere(Vec3(19.55, 1.0, 0.0), Float32(0.22), Float32(1.0))
+    pw.bodies[s1].linear_vel = Vec3(Float32(5.0), Float32(0.0), Float32(0.0))
+
+    # Island 2 (x = 40): TearableCloth + falling dynamic sphere
+    var cloth2 = TearableCloth.create_banner(Vec3(40.0, 2.2, 0.0), Float32(1.0), Float32(1.0), 4, 4, Float32(0.25))
+    _ = pw.add_tearable_cloth(cloth2^)
+    var s2 = pw.add_sphere(Vec3(40.5, 2.5, 0.0), Float32(0.22), Float32(1.0))
+    pw.bodies[s2].linear_vel = Vec3(Float32(0.0), Float32(-3.0), Float32(0.0))
+
+    pw.rebuild_broadphase()
+
+
+def test_v19c_cutover() raises:
+    # =========================================================================
+    # 1. #037: Tick-Swept AABB `xpbd_attach_bodies` & Parallel Disjoint `STAGE_SUBSTEP_HOOK`
+    # =========================================================================
+    # 1a. Fast dynamic sphere starting 2.4 m away (outside static 0.75 m pad) at v = -180 m/s
+    #     must be caught by tick-swept AABB coupling instead of racing ahead to `t + dt`!
+    var pw_sweep = PhysicsWorld(gravity=Float32(0.0))
+    pw_sweep.settings.substeps = 8
+    var art_t = FeatherstoneArticulation("target_pend")
+    art_t.base_pos = Vec3d(0.0, 1.5, 0.0)
+    var lt = ArticulationLink(
+        "bob", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(), SpatialInertia(2.0, Vec3d(0.0, -0.5, 0.0), Mat3d.diag(0.25, 0.25, 0.25)),
+    )
+    _ = art_t.add_link(lt^)
+    art_t.colliders.append(ArticulationCollider(0, 0.35, Vec3d(0.0, -0.5, 0.0), 0.25, 0.3, ARTIC_COLLIDER_SPHERE))
+    var a_t_idx = pw_sweep.add_articulation(art_t^)
+    var fast_b = pw_sweep.add_sphere(Vec3(2.4, 1.0, 0.0), Float32(0.25), Float32(1.0))
+    pw_sweep.bodies[fast_b].linear_vel = Vec3(Float32(-180.0), Float32(0.0), Float32(0.0))
+    # Distant unrelated body so small_islands hybrid path is active
+    _ = pw_sweep.add_sphere(Vec3(60.0, 1.0, 0.0), Float32(0.25), Float32(1.0))
+    pw_sweep.rebuild_broadphase()
+    var sweep_pool = JobPool()
+    _ = sweep_pool.start(2)
+    pw_sweep.step(Float32(1.0 / 60.0), Int(Pointer(to=sweep_pool)))
+    sweep_pool.stop()
+    assert_true(pw_sweep.last_xpbd_attach_count >= 1, "#037: tick-swept AABB must attach fast dynamic body")
+    assert_true(
+        abs(pw_sweep.articulations[a_t_idx].qd[0]) > 0.1,
+        "#037: fast dynamic sphere must couple with articulation during substeps (not tunnel via small_islands)",
+    )
+    assert_true(
+        pw_sweep.bodies[fast_b].linear_vel.x > Float32(-175.0),
+        "#037: fast dynamic sphere must receive live recoil impulse from articulation",
+    )
+
+    # 1b. Parallel disjoint `STAGE_SUBSTEP_HOOK` island dispatch + bit-identical determinism
+    var pw_ser = PhysicsWorld(gravity=Float32(9.81))
+    var pw_par = PhysicsWorld(gravity=Float32(9.81))
+    _build_v19c_multi_island_world(pw_ser)
+    _build_v19c_multi_island_world(pw_par)
+    var par_pool = JobPool()
+    _ = par_pool.start(4)
+    for _ in range(6):
+        pw_ser.step(Float32(1.0 / 60.0), 0)
+        pw_par.step(Float32(1.0 / 60.0), Int(Pointer(to=par_pool)))
+    assert_equal(pw_par.last_substep_hook_islands, 3, "#037: 3 spatially disjoint hook items over shared static floor must form 3 parallel islands")
+    assert_equal(pw_par._substep_hook_parallel_dispatches, 24, "#037: JobPool parallel dispatch must fire on all 6*4 substeps")
+    assert_equal(pw_ser._substep_hook_parallel_dispatches, 0)
+    # Verify bit-identical determinism across articulations, cloth particles, and dynamic bodies
+    for ai in range(len(pw_ser.articulations)):
+        assert_equal(len(pw_ser.articulations[ai].q), len(pw_par.articulations[ai].q))
+        for d in range(len(pw_ser.articulations[ai].q)):
+            assert_equal(
+                bitcast[DType.uint64](pw_ser.articulations[ai].q[d]),
+                bitcast[DType.uint64](pw_par.articulations[ai].q[d]),
+                "#037: parallel STAGE_SUBSTEP_HOOK must preserve bit-identical articulation q",
+            )
+            assert_equal(
+                bitcast[DType.uint64](pw_ser.articulations[ai].qd[d]),
+                bitcast[DType.uint64](pw_par.articulations[ai].qd[d]),
+                "#037: parallel STAGE_SUBSTEP_HOOK must preserve bit-identical articulation qd",
+            )
+    for pi in range(len(pw_ser.tear_cloths[0].position)):
+        var ps = pw_ser.tear_cloths[0].position[pi]
+        var pp = pw_par.tear_cloths[0].position[pi]
+        assert_equal(bitcast[DType.uint32](ps.x), bitcast[DType.uint32](pp.x))
+        assert_equal(bitcast[DType.uint32](ps.y), bitcast[DType.uint32](pp.y))
+        assert_equal(bitcast[DType.uint32](ps.z), bitcast[DType.uint32](pp.z))
+    for bi in range(len(pw_ser.bodies)):
+        assert_equal(bitcast[DType.uint32](pw_ser.bodies[bi].pos.x), bitcast[DType.uint32](pw_par.bodies[bi].pos.x))
+        assert_equal(bitcast[DType.uint32](pw_ser.bodies[bi].pos.y), bitcast[DType.uint32](pw_par.bodies[bi].pos.y))
+        assert_equal(bitcast[DType.uint32](pw_ser.bodies[bi].linear_vel.x), bitcast[DType.uint32](pw_par.bodies[bi].linear_vel.x))
+
+    # 1c. Overlapping articulations must merge into 1 coupled hook island
+    var pw_merge = PhysicsWorld(gravity=Float32(0.0))
+    var am0 = FeatherstoneArticulation("m0")
+    am0.base_pos = Vec3d(0.0, 1.0, 0.0)
+    _ = am0.add_link(ArticulationLink("l0", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(), SpatialInertia(1.0, Vec3d(), Mat3d.diag(0.1, 0.1, 0.1))))
+    am0.colliders.append(ArticulationCollider(0, 0.25, Vec3d(), 0.0, 0.5, ARTIC_COLLIDER_SPHERE))
+    var am1 = FeatherstoneArticulation("m1")
+    am1.base_pos = Vec3d(0.3, 1.0, 0.0)
+    _ = am1.add_link(ArticulationLink("l1", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0), SpatialTransform(), SpatialInertia(1.0, Vec3d(), Mat3d.diag(0.1, 0.1, 0.1))))
+    am1.colliders.append(ArticulationCollider(0, 0.25, Vec3d(), 0.0, 0.5, ARTIC_COLLIDER_SPHERE))
+    _ = pw_merge.add_articulation(am0^)
+    _ = pw_merge.add_articulation(am1^)
+    pw_merge.rebuild_broadphase()
+    pw_merge.step(Float32(1.0 / 60.0), Int(Pointer(to=par_pool)))
+    par_pool.stop()
+    assert_equal(pw_merge.last_substep_hook_islands, 1, "#037: overlapping articulations must merge into 1 coupled hook island")
+
+    # =========================================================================
+    # 2. #040: Multi-Joint MJCF Bodies, Stiffness/Springref, Gear/Ctrlrange & Tendons
+    # =========================================================================
+    # 2a. Multi-joint MJCF body (`joints[0..2]` 3-DOF Euler gimbal preserved as 3 DOFs!)
+    var gimbal_xml = """<mujoco model="v19c_gimbal3">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="gimbal" pos="0 0 2">
+      <joint name="jx" type="hinge" axis="1 0 0" stiffness="25" springref="0.2" damping="0"/>
+      <joint name="jy" type="hinge" axis="0 1 0" stiffness="0" damping="0.05"/>
+      <joint name="jz" type="hinge" axis="0 0 1" stiffness="0" damping="0.05"/>
+      <inertial pos="0 0 -0.5" mass="2.0" diaginertia="0.2 0.2 0.1"/>
+      <geom name="bob" type="sphere" pos="0 0 -0.5" size="0.15"/>
+    </body>
+  </worldbody>
+  <actuator>
+    <motor name="mx" joint="jx" gear="12.0" ctrlrange="-1.5 1.5"/>
+    <position name="py" joint="jy" gear="2.0" kp="20.0" kv="1.0" ctrlrange="-0.5 0.5"/>
+  </actuator>
+</mujoco>"""
+    var gm_model = MjcfModel.parse(gimbal_xml)
+    var gm_pair = gm_model.to_featherstone_with_workspace()
+    var gm_art = gm_pair[0].copy()
+    var gm_ws = gm_pair[1].copy()
+    assert_equal(len(gm_art.links), 3, "#040: 3-joint MJCF body must emit 2 virtual links + 1 real body link")
+    assert_equal(gm_art.total_dof, 3, "#040: all 3 joints[0..2] on a single MJCF body must survive as 3 DOFs")
+    assert_true(gm_art.links[0].inertia.mass < 1.0e-3 and gm_art.links[1].inertia.mass < 1.0e-3)
+    assert_true(abs(gm_art.links[2].inertia.mass - 2.0) < 1.0e-5)
+    assert_equal(len(gm_art.colliders), 1)
+    assert_equal(gm_art.colliders[0].link_idx, 2)
+    assert_equal(len(gm_ws.passive_springs), 1)
+    assert_true(abs(gm_ws.passive_springs[0].stiffness - 25.0) < 1.0e-9)
+    assert_true(abs(gm_ws.passive_springs[0].springref - 0.2) < 1.0e-9)
+    assert_equal(len(gm_ws.actuators), 2)
+
+    # 2b. Passive `stiffness` + `springref` spring oscillation around `q = 0.2` (gravity = 0)
+    gm_art.q[0] = 0.7
+    gm_art.qd[0] = 0.0
+    var crossed_below_ref = False
+    var rebounded_after_cross = False
+    var min_q0 = gm_art.q[0]
+    for _ in range(120):
+        gm_ws.step_articulation_ws(gm_art, 1.0 / 120.0, Vec3d(), use_step_ext=False, substeps=2)
+        if gm_art.q[0] < min_q0:
+            min_q0 = gm_art.q[0]
+        if gm_art.q[0] < 0.15:
+            crossed_below_ref = True
+        if crossed_below_ref and gm_art.q[0] > min_q0 + 0.05:
+            rebounded_after_cross = True
+    assert_true(crossed_below_ref, "#040: passive joint stiffness spring must accelerate past springref=0.2")
+    assert_true(rebounded_after_cross, "#040: passive joint stiffness spring must oscillate around springref=0.2")
+
+    # 2c. `MjActuator.gear` & `ctrlrange` scaling & clamping on both motor and position actuators
+    var gm_art2 = gm_pair[0].copy()
+    var gm_ws2 = gm_pair[1].copy()
+    gm_ws2.passive_springs.clear()
+    gm_art2.q[0] = 0.0; gm_art2.qd[0] = 0.0
+    gm_art2.q[1] = 0.0; gm_art2.qd[1] = 0.0
+    gm_ws2.set_actuator_ctrl(0, 10.0)   # clamps to 1.5 -> 12.0 * 1.5 = 18.0 Nm
+    gm_ws2.set_actuator_ctrl(1, 5.0)    # clamps to 0.5 -> 2.0 * (20.0 * 0.5) = 20.0 Nm
+    gm_ws2.step_articulation_ws(gm_art2, 0.005, Vec3d(), use_step_ext=False, substeps=1)
+    assert_true(abs(gm_ws2.last_actuator_torques[0] - 18.0) < 1.0e-6, "#040: motor torque must clamp to ctrlrange and scale by gear")
+    assert_true(abs(gm_ws2.last_actuator_torques[1] - 20.0) < 1.0e-6, "#040: position actuator must clamp ctrl to ctrlrange and scale by gear")
+    assert_true(gm_art2.qd[0] > 0.0 and gm_art2.qd[1] > 0.0)
+    gm_ws2.set_actuator_ctrl(0, -10.0)  # clamps to -1.5 -> -18.0 Nm
+    gm_ws2.step_articulation_ws(gm_art2, 0.005, Vec3d(), use_step_ext=False, substeps=1)
+    assert_true(abs(gm_ws2.last_actuator_torques[0] - (-18.0)) < 1.0e-6, "#040: negative motor torque must clamp to lower ctrlrange")
+
+    # 2d. `MjTendon` fixed linear joint coupling (`stiffness`, `damping`, `coef`) in PhysicsWorld
+    var tendon_xml = """<mujoco model="v19c_tendon">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="link_a" pos="0 0 1">
+      <joint name="ja" type="hinge" axis="0 0 1" damping="0.1"/>
+      <inertial pos="0.3 0 0" mass="1.0" diaginertia="0.1 0.1 0.1"/>
+      <body name="link_b" pos="0.6 0 0">
+        <joint name="jb" type="hinge" axis="0 0 1" damping="0.1"/>
+        <inertial pos="0.3 0 0" mass="1.0" diaginertia="0.1 0.1 0.1"/>
+      </body>
+    </body>
+  </worldbody>
+  <tendon>
+    <fixed name="sync_ab" stiffness="50" damping="1.5">
+      <joint joint="ja" coef="1.0"/>
+      <joint joint="jb" coef="-1.0"/>
+    </fixed>
+  </tendon>
+</mujoco>"""
+    var td_model = MjcfModel.parse(tendon_xml)
+    assert_equal(len(td_model.tendons), 1)
+    assert_true(abs(td_model.tendons[0].stiffness - 50.0) < 1.0e-9)
+    assert_true(abs(td_model.tendons[0].damping - 1.5) < 1.0e-9)
+    var pw_td = PhysicsWorld(gravity=Float32(0.0))
+    pw_td.settings.substeps = 4
+    var td_art = MjcfArticulation.build_featherstone(pw_td, td_model, ground=False)
+    var td_slot = td_art.featherstone_slot
+    assert_equal(len(pw_td._artic_workspaces[td_slot].tendons), 1)
+    var q0_td = List[Float64](length=td_model.nq, fill=0.0)
+    var v0_td = List[Float64](length=td_model.nv, fill=0.0)
+    q0_td[0] = 0.8
+    q0_td[1] = 0.0
+    td_art.set_state(pw_td, td_model, q0_td, v0_td)
+    var init_diff = abs(pw_td.articulations[td_slot].q[0] - pw_td.articulations[td_slot].q[1])
+    for _ in range(15):
+        pw_td.step(Float32(1.0 / 60.0))
+    var q_after_a = pw_td.articulations[td_slot].q[0]
+    var q_after_b = pw_td.articulations[td_slot].q[1]
+    assert_true(q_after_b > 0.15, "#040: MjTendon spring-damper must pull coupled joint jb positively toward ja")
+    assert_true(q_after_a < 0.72, "#040: MjTendon spring-damper must pull coupled joint ja down toward jb")
+    assert_true(abs(q_after_a - q_after_b) < init_diff * 0.65, "#040: MjTendon must substantially reduce tendon stretch |ja - jb|")
+
+    # =========================================================================
+    # 3. #075: GPU SDF Exact Chunk Count `SharedGpuBuffer` (`gpu_sdf_chunk_count`)
+    # =========================================================================
+    var gpu_ctx19 = try_create_max_context()
+    if gpu_ctx19:
+        ref ctx19 = gpu_ctx19.value()
+        var sg19 = SdfGraph()
+        var r19 = sg19.sphere(Float32(0.55))
+        sg19.set_root(r19)
+        var vk19 = VulkanGpu()
+        if vk19.initialize(validate=False, need_discrete=False):
+            var brush19 = BrushToolState()
+            brush19.mode = BRUSH_MODE_SDF
+            brush19.sdf_graph = sg19.copy()
+            _ = brush19.apply_stamp(Vec3(0.22, 0.14, 0.0), Vec3(0.0, 1.0, 0.0))
+            var vk_ptr19 = Pointer[VulkanGpu, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=vk19)))
+            var desc19 = brush19.apply_persistent_gpu_sdf_strokes(
+                ctx19, 0, Vec3(-0.8, -0.8, -0.8), Vec3(0.8, 0.8, 0.8), vk_ptr19
+            )
+            assert_true(desc19.zero_readback_ready, "#075: zero_readback_ready must be True with shared chunk count buffer")
+            assert_equal(desc19.host_readbacks_performed, 0, "#075: GPU chunk count write must perform ZERO CPU readbacks")
+            assert_true(brush19.gpu_sdf_chunk_count.has_gpu_device_memory(), "#075: BrushToolState.gpu_sdf_chunk_count must hold live GPU memory")
+            assert_true(brush19.gpu_sdf_chunk_count.vk_buffer.vk_buffer != 0, "#075: BrushToolState.gpu_sdf_chunk_count must expose valid vk_buffer")
+            assert_equal(brush19.gpu_sdf_chunk_count.byte_size, 4, "#075: gpu_sdf_chunk_count must be 1 UInt32 (4 bytes)")
+            assert_true(desc19.chunk_count_used_shared_buffer, "#075: SdfZeroReadbackDescriptor must record chunk_count_used_shared_buffer=True")
+            assert_equal(
+                desc19.chunk_count_device_ptr,
+                Int(brush19.gpu_sdf_chunk_count.max_device_ptr()),
+                "#075: SdfZeroReadbackDescriptor.chunk_count_device_ptr must point to gpu_sdf_chunk_count",
+            )
+            ctx19.synchronize()
+            var n_tris19 = brush19.gpu_sdf_volume.value().read_triangle_count()
+            var expected_chunks = (n_tris19 + SDF_GPU_CHUNK_MAX_TRIS - 1) // SDF_GPU_CHUNK_MAX_TRIS
+            var raw_cnt = brush19.gpu_sdf_chunk_count.read_host()
+            var gpu_chunk_cnt = Int(bitcast[DType.uint32](raw_cnt[0]))
+            assert_true(gpu_chunk_cnt >= 2, "#075: GPU-written exact chunk count must be >= 2 for sphere + stamp")
+            assert_equal(gpu_chunk_cnt, expected_chunks, "#075: gpu_sdf_chunk_count must equal exact ceil(n_tris / 255)")
+            var p_sbci19 = Pointer[SharedGpuBuffer, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=brush19.gpu_sdf_chunk_indirect)))
+            var p_sbcc19 = Pointer[SharedGpuBuffer, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=brush19.gpu_sdf_chunk_count)))
+            assert_equal(brush19.gpu_sdf_volume.value().read_active_chunk_count(p_sbcc19), expected_chunks)
+            var cmds19 = brush19.gpu_sdf_volume.value().read_chunk_indirect_commands(p_sbci19, p_sbcc19)
+            assert_equal(len(cmds19), expected_chunks)
+            brush19.gpu_sdf_verts.destroy_vulkan(vk19)
+            brush19.gpu_sdf_indices.destroy_vulkan(vk19)
+            brush19.gpu_sdf_indirect_cmd.destroy_vulkan(vk19)
+            brush19.gpu_sdf_chunk_indirect.destroy_vulkan(vk19)
+            brush19.gpu_sdf_chunk_count.destroy_vulkan(vk19)
+            vk19.close()
+
+    print("[PASS] v19-C Cutover: Swept-AABB Coupling & Parallel Disjoint STAGE_SUBSTEP_HOOK (#037), Full Multi-Joint/Stiffness/Actuator/Tendon MJCF (#040) & GPU SDF Chunk Count SharedGpuBuffer (#075)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -3563,4 +3863,5 @@ def main() raises:
     test_v16c_cutover_offcom_gjk_ccd_featherstone_kcc_sdf()
     test_v17c_cutover()
     test_v18c_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (22/22)")
+    test_v19c_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (23/23)")

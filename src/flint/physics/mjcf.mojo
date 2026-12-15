@@ -31,6 +31,16 @@ from flint.core.detmath import det_cos, det_sin
 from flint.core.math import Vec3, Quat
 from flint.platform.os import read_bytes
 from flint.physics.world import PhysicsWorld
+from flint.physics.featherstone import (
+    ARTIC_ACT_GENERAL,
+    ARTIC_ACT_MOTOR,
+    ARTIC_ACT_POSITION,
+    ARTIC_ACT_VELOCITY,
+    ArticActuator,
+    ArticPassiveSpring,
+    ArticTendon,
+    FeatherstoneWorkspace,
+)
 from flint.physics.articulation import (
     ARTIC_COLLIDER_BOX,
     ARTIC_COLLIDER_CAPSULE,
@@ -417,6 +427,7 @@ struct MjJoint(Copyable, Movable):
     var damping: Float64
     var frictionloss: Float64
     var stiffness: Float64
+    var springref: Float64
     var qpos_adr: Int
     var dof_adr: Int
 
@@ -433,6 +444,7 @@ struct MjJoint(Copyable, Movable):
         self.damping = 0
         self.frictionloss = 0
         self.stiffness = 0
+        self.springref = 0
         self.qpos_adr = 0
         self.dof_adr = 0
 
@@ -493,16 +505,24 @@ struct MjActuator(Copyable, Movable):
 
 
 struct MjTendon(Copyable, Movable):
-    """A fixed tendon L = sum coef_i q_i (recorded, not simulated by the articulation)."""
+    """A fixed linear tendon `L = sum coef_i q_i` with spring-damper and range limits (#040)."""
+    var name: String
     var joints: List[Int]
     var coefs: List[Float64]
+    var stiffness: Float64
+    var damping: Float64
+    var springlength: Float64
     var limited: Bool
     var lower: Float64
     var upper: Float64
 
     def __init__(out self):
+        self.name = String()
         self.joints = List[Int]()
         self.coefs = List[Float64]()
+        self.stiffness = 0
+        self.damping = 0
+        self.springlength = 0
         self.limited = False
         self.lower = 0
         self.upper = 0
@@ -604,14 +624,20 @@ struct MjcfModel(Movable):
         for t in d.children(0, "tendon"):
             for f in d.children(t, "fixed"):
                 var td = MjTendon()
+                td.name = d.attr(f, "name", "tendon" + String(len(m.tendons)))
+                td.stiffness = atof(m._get(d, f, "main", "stiffness", "0"))
+                td.damping = atof(m._get(d, f, "main", "damping", "0"))
+                td.springlength = atof(m._get(d, f, "main", "springlength", "0"))
                 for jn in d.children(f, "joint"):
                     td.joints.append(m.joint_index(d.attr(jn, "joint")))
                     td.coefs.append(atof(d.attr(jn, "coef", "1")))
-                if d.has(f, "range"):
-                    var r = _floats(d.attr(f, "range"))
+                var tr = m._get(d, f, "main", "range", "")
+                if tr.byte_length() > 0:
+                    var r = _floats(tr)
                     td.lower = r[0]
                     td.upper = r[1]
-                    td.limited = d.attr(f, "limited", "true") == "true"
+                    var lim = m._get(d, f, "main", "limited", "auto")
+                    td.limited = lim == "true" or (lim == "auto" and td.upper > td.lower)
                 m.tendons.append(td^)
         return m^
 
@@ -814,6 +840,8 @@ struct MjcfModel(Movable):
         j.damping = atof(self._get(d, node, cls, "damping", "0"))
         j.frictionloss = atof(self._get(d, node, cls, "frictionloss", "0"))
         j.stiffness = atof(self._get(d, node, cls, "stiffness", "0"))
+        var sr_raw = atof(self._get(d, node, cls, "springref", "0"))
+        j.springref = self._angle(sr_raw) if (j.kind != MJ_JNT_SLIDE and j.kind != MJ_JNT_FREE) else sr_raw
         j.qpos_adr = self.nq
         j.dof_adr = self.nv
         if j.kind == MJ_JNT_FREE:
@@ -965,14 +993,14 @@ struct MjcfModel(Movable):
         return (v^, w^)
 
 
-    def to_featherstone(
+    def _build_featherstone_with_maps(
         self,
         friction: Float64 = 0.8,
         armature_scale: Float64 = 1.0,
-    ) -> FeatherstoneArticulation:
-        """Compiles this parsed `MjcfModel` (including `<default>`, `quat`/`euler`/`axisangle`,
-        `<inertial>`, `<joint>`, `<actuator>`, and `<geom>` colliders) into a reduced-coordinate
-        `FeatherstoneArticulation` with exact MuJoCo Z-up -> Flint Y-up base transform."""
+    ) -> Tuple[FeatherstoneArticulation, List[Int], List[Int]]:
+        """Compiles this parsed `MjcfModel` into a `FeatherstoneArticulation` plus
+        `(body_to_link, joint_to_link)` index maps, preserving multi-joint bodies (`body.joints[1..]`)
+        as chained epsilon-inertia virtual intermediate links (#040)."""
         var art = FeatherstoneArticulation(self.name if self.name.byte_length() > 0 else "mjcf_model")
         # Passive rotation Flint world (Y-up) -> MuJoCo world (Z-up): (x, y, z)_flint -> (x, -z, y)_mj
         # So active link->Flint transform is R_flint_from_mj * R_mj_link = mj_to_flint_quat(q_mj),
@@ -984,103 +1012,125 @@ struct MjcfModel(Movable):
         ))
         var nb = len(self.bodies)
         var body_to_link = List[Int](length=nb, fill=-1)
+        var body_last_jpos = List[Vec3](length=nb, fill=Vec3())
         var joint_to_link = List[Int](length=len(self.joints), fill=-1)
         var geom_to_collider = List[Int](length=len(self.geoms), fill=-1)
+        var eps_inert = SpatialInertia(1.0e-5, Vec3d(), Mat3d.diag(1.0e-6, 1.0e-6, 1.0e-6))
 
         for b in range(1, nb):
             ref body = self.bodies[b]
             var p_idx = body_to_link[body.parent] if body.parent > 0 else -1
-            var jtype = ARTIC_JOINT_FIXED
-            var jaxis = Vec3d(0.0, 0.0, 1.0)
-            var jpos = Vec3()
-            var jarm = 0.0
-            var jdamp = 0.0
-            var jfric = 0.0
-            var has_lim = False
-            var qmin = -3.141592653589793
-            var qmax = 3.141592653589793
-            var j_idx = -1
-            if len(body.joints) > 0:
-                j_idx = body.joints[0]
-                ref j = self.joints[j_idx]
-                jpos = j.pos
-                jaxis = Vec3d(Float64(j.axis.x), Float64(j.axis.y), Float64(j.axis.z)).normalized()
-                jarm = j.armature * armature_scale
-                jdamp = j.damping
-                jfric = j.frictionloss
-                has_lim = j.limited
-                qmin = j.lower
-                qmax = j.upper
-                if j.kind == MJ_JNT_FREE:
-                    jtype = ARTIC_JOINT_FREE
-                    p_idx = -1
-                elif j.kind == MJ_JNT_SLIDE:
-                    jtype = ARTIC_JOINT_PRISMATIC
-                elif j.kind == MJ_JNT_BALL:
-                    jtype = ARTIC_JOINT_SPHERICAL
-                else:
-                    jtype = ARTIC_JOINT_REVOLUTE
-
-            # Build passive parent-to-joint rotation from body.quat (free joint lives directly in MuJoCo world)
-            var ptj = SpatialTransform()
-            if jtype != ARTIC_JOINT_FREE:
-                var qm = Mat3.rotation(body.quat)
-                var ptj_R = Mat3d(StaticTuple[Float64, 9](
-                    qm.m[0], qm.m[3], qm.m[6],
-                    qm.m[1], qm.m[4], qm.m[7],
-                    qm.m[2], qm.m[5], qm.m[8],
-                ))
-                var b_off = body.pos + mj_rotate(body.quat, jpos)
-                ptj = SpatialTransform(ptj_R, Vec3d(Float64(b_off.x), Float64(b_off.y), Float64(b_off.z)))
-
-            var inert = SpatialInertia()
+            var p_last_jpos = body_last_jpos[body.parent] if body.parent > 0 else Vec3()
+            var bname = body.name if body.name.byte_length() > 0 else ("body_" + String(b))
+            var qm = Mat3.rotation(body.quat)
+            var ptj_R = Mat3d(StaticTuple[Float64, 9](
+                qm.m[0], qm.m[3], qm.m[6],
+                qm.m[1], qm.m[4], qm.m[7],
+                qm.m[2], qm.m[5], qm.m[8],
+            ))
+            var icom = Mat3d.diag(1.0, 1.0, 1.0)
             if body.has_inertial and body.mass > 0.0:
                 var iq = Mat3.rotation(body.iquat)
                 var idg = Mat3.diag(Float64(body.inertia.x), Float64(body.inertia.y), Float64(body.inertia.z))
                 var ib = iq.mul(idg).mul(iq.transposed())
-                var icom = Mat3d(StaticTuple[Float64, 9](
+                icom = Mat3d(StaticTuple[Float64, 9](
                     ib.m[0], ib.m[1], ib.m[2],
                     ib.m[3], ib.m[4], ib.m[5],
                     ib.m[6], ib.m[7], ib.m[8],
                 ))
-                var com_rel = body.ipos - jpos
-                inert = SpatialInertia(
-                    max(1.0e-6, body.mass),
-                    Vec3d(Float64(com_rel.x), Float64(com_rel.y), Float64(com_rel.z)),
-                    icom,
-                )
 
-            var lk = ArticulationLink(
-                body.name if body.name.byte_length() > 0 else ("body_" + String(b)),
-                p_idx,
-                jtype,
-                jaxis,
-                ptj,
-                inert,
-            )
-            lk.armature = jarm
-            lk.damping = jdamp
-            lk.coulomb_friction = jfric
-            lk.has_limits = has_lim
-            lk.q_min = qmin
-            lk.q_max = qmax
-            var lidx = art.add_link(lk^)
-            body_to_link[b] = lidx
-            if j_idx >= 0:
-                joint_to_link[j_idx] = lidx
+            var n_j = len(body.joints)
+            var final_lidx = -1
+            var final_jpos = Vec3()
 
-            # Attach collision <geom>s as ArticulationColliders
+            if n_j == 0:
+                var b_off = body.pos - p_last_jpos
+                var ptj = SpatialTransform(ptj_R, Vec3d(Float64(b_off.x), Float64(b_off.y), Float64(b_off.z)))
+                var inert = SpatialInertia()
+                if body.has_inertial and body.mass > 0.0:
+                    inert = SpatialInertia(
+                        max(1.0e-6, body.mass),
+                        Vec3d(Float64(body.ipos.x), Float64(body.ipos.y), Float64(body.ipos.z)),
+                        icom,
+                    )
+                var lk = ArticulationLink(bname, p_idx, ARTIC_JOINT_FIXED, Vec3d(0.0, 0.0, 1.0), ptj, inert)
+                final_lidx = art.add_link(lk^)
+                final_jpos = Vec3()
+            else:
+                var cur_parent = p_idx
+                var prev_jpos = Vec3()
+                for jm in range(n_j):
+                    var j_idx = body.joints[jm]
+                    ref j = self.joints[j_idx]
+                    var is_last = jm == n_j - 1
+                    var jaxis = Vec3d(Float64(j.axis.x), Float64(j.axis.y), Float64(j.axis.z)).normalized()
+                    var jtype = ARTIC_JOINT_REVOLUTE
+                    if j.kind == MJ_JNT_FREE:
+                        jtype = ARTIC_JOINT_FREE
+                        cur_parent = -1
+                    elif j.kind == MJ_JNT_SLIDE:
+                        jtype = ARTIC_JOINT_PRISMATIC
+                    elif j.kind == MJ_JNT_BALL:
+                        jtype = ARTIC_JOINT_SPHERICAL
+
+                    var ptj = SpatialTransform()
+                    if jtype != ARTIC_JOINT_FREE:
+                        if jm == 0:
+                            var b_off = (body.pos - p_last_jpos) + mj_rotate(body.quat, j.pos)
+                            ptj = SpatialTransform(ptj_R, Vec3d(Float64(b_off.x), Float64(b_off.y), Float64(b_off.z)))
+                        else:
+                            var d_off = j.pos - prev_jpos
+                            ptj = SpatialTransform(
+                                Mat3d.identity(),
+                                Vec3d(Float64(d_off.x), Float64(d_off.y), Float64(d_off.z)),
+                            )
+
+                    var lk_inert = eps_inert
+                    var lk_name = bname
+                    if is_last:
+                        if body.has_inertial and body.mass > 0.0:
+                            var com_rel = body.ipos - (Vec3() if jtype == ARTIC_JOINT_FREE else j.pos)
+                            lk_inert = SpatialInertia(
+                                max(1.0e-6, body.mass),
+                                Vec3d(Float64(com_rel.x), Float64(com_rel.y), Float64(com_rel.z)),
+                                icom,
+                            )
+                        else:
+                            lk_inert = SpatialInertia()
+                    else:
+                        var jtag = j.name if j.name.byte_length() > 0 else ("j" + String(jm))
+                        lk_name = bname + "__" + jtag
+
+                    var lk = ArticulationLink(lk_name, cur_parent, jtype, jaxis, ptj, lk_inert)
+                    lk.armature = j.armature * armature_scale
+                    lk.damping = j.damping
+                    lk.coulomb_friction = j.frictionloss
+                    lk.has_limits = j.limited
+                    lk.q_min = j.lower
+                    lk.q_max = j.upper
+                    var lidx = art.add_link(lk^)
+                    joint_to_link[j_idx] = lidx
+                    cur_parent = lidx
+                    prev_jpos = j.pos
+                    if is_last:
+                        final_lidx = lidx
+                        final_jpos = Vec3() if jtype == ARTIC_JOINT_FREE else j.pos
+
+            body_to_link[b] = final_lidx
+            body_last_jpos[b] = final_jpos
+
+            # Attach collision <geom>s as ArticulationColliders on the real body link
             for gi in body.geoms:
                 ref g = self.geoms[gi]
                 if not g.collides():
                     continue
-                var gp = g.pos - jpos
+                var gp = g.pos - final_jpos
                 var loff = Vec3d(Float64(gp.x), Float64(gp.y), Float64(gp.z))
                 var gfric = g.friction if g.friction > 0.0 else friction
                 if g.kind == MJ_GEOM_SPHERE:
                     geom_to_collider[gi] = len(art.colliders)
                     art.colliders.append(ArticulationCollider(
-                        lidx, max(1.0e-3, Float64(g.size.x)), loff, 0.0, gfric,
+                        final_lidx, max(1.0e-3, Float64(g.size.x)), loff, 0.0, gfric,
                         ARTIC_COLLIDER_SPHERE,
                         Vec3d(Float64(g.size.x), Float64(g.size.x), Float64(g.size.x)),
                         g.quat,
@@ -1093,7 +1143,7 @@ struct MjcfModel(Movable):
                     var cap_rot = g.quat.multiply(Quat(_S2, Float32(0.0), Float32(0.0), _S2)).normalized()
                     geom_to_collider[gi] = len(art.colliders)
                     art.colliders.append(ArticulationCollider(
-                        lidx, rad, loff, 0.0, gfric,
+                        final_lidx, rad, loff, 0.0, gfric,
                         ARTIC_COLLIDER_CAPSULE,
                         Vec3d(rad, hh, rad),
                         cap_rot,
@@ -1106,7 +1156,7 @@ struct MjcfModel(Movable):
                     var br = sqrt(hx * hx + hy * hy + hz * hz)
                     geom_to_collider[gi] = len(art.colliders)
                     art.colliders.append(ArticulationCollider(
-                        lidx, br, loff, 0.0, gfric,
+                        final_lidx, br, loff, 0.0, gfric,
                         ARTIC_COLLIDER_BOX,
                         Vec3d(hx, hy, hz),
                         g.quat,
@@ -1145,9 +1195,130 @@ struct MjcfModel(Movable):
                     elif a.kind == MJ_ACT_VELOCITY:
                         art.links[lidx].kd = a.kv
                     if a.force_limited:
-                        art.links[lidx].max_effort = max(abs(a.force_lower), abs(a.force_upper))
+                        art.links[lidx].max_effort = max(abs(a.force_lower), abs(a.force_upper)) * abs(a.gear)
 
-        return art^
+        return (art^, body_to_link^, joint_to_link^)
+
+    def populate_featherstone_workspace(
+        self,
+        mut ws: FeatherstoneWorkspace,
+        art: FeatherstoneArticulation,
+        joint_to_link: List[Int],
+    ):
+        """Populates `ws` with MJCF passive joint springs (`stiffness`/`springref`),
+        `ArticActuator`s (`gear`/`ctrlrange`/`forcerange`), and fixed `ArticTendon`s (#040)."""
+        ws.passive_springs.clear()
+        ws.actuators.clear()
+        ws.last_actuator_torques.clear()
+        ws.tendons.clear()
+
+        # 1. Passive joint springs (`MjJoint.stiffness` + `MjJoint.springref`)
+        for ji in range(len(self.joints)):
+            ref j = self.joints[ji]
+            if j.stiffness > 0.0 and ji < len(joint_to_link):
+                var lidx = joint_to_link[ji]
+                if lidx >= 0 and lidx < len(art.links) and art.links[lidx].dof == 1:
+                    ws.add_passive_spring(lidx, art.links[lidx].q_offset, j.stiffness, j.springref)
+
+        # 2. Generalized actuators (`MjActuator.gear`, `ctrlrange`, `forcerange`)
+        for ai in range(len(self.actuators)):
+            ref a = self.actuators[ai]
+            var lidx = joint_to_link[a.joint] if (a.joint >= 0 and a.joint < len(joint_to_link)) else -1
+            var dof_idx = (
+                art.links[lidx].q_offset
+                if (lidx >= 0 and lidx < len(art.links) and art.links[lidx].dof == 1)
+                else -1
+            )
+            var akind = ARTIC_ACT_MOTOR
+            if a.kind == MJ_ACT_POSITION:
+                akind = ARTIC_ACT_POSITION
+            elif a.kind == MJ_ACT_VELOCITY:
+                akind = ARTIC_ACT_VELOCITY
+            elif a.kind == MJ_ACT_GENERAL:
+                akind = ARTIC_ACT_GENERAL
+            ws.add_actuator(ArticActuator(
+                name=a.name,
+                link_idx=lidx,
+                dof_idx=dof_idx,
+                kind=akind,
+                gear=a.gear,
+                kp=a.kp,
+                kv=a.kv,
+                ctrl=0.0,
+                ctrl_lower=a.ctrl_lower,
+                ctrl_upper=a.ctrl_upper,
+                ctrl_limited=a.ctrl_limited,
+                force_lower=a.force_lower,
+                force_upper=a.force_upper,
+                force_limited=a.force_limited,
+                ctrl_active=False,
+            ))
+
+        # 3. Fixed linear joint-coupling tendons (`MjTendon` with `stiffness`/`damping`/`coef`/`range`)
+        for ti in range(len(self.tendons)):
+            ref td = self.tendons[ti]
+            var at = ArticTendon(
+                name=td.name,
+                stiffness=td.stiffness,
+                damping=td.damping,
+                springlength=td.springlength,
+                limited=td.limited,
+                lower=td.lower,
+                upper=td.upper,
+            )
+            var n_terms = min(len(td.joints), len(td.coefs))
+            for k in range(n_terms):
+                var ji = td.joints[k]
+                if ji >= 0 and ji < len(joint_to_link):
+                    var lidx = joint_to_link[ji]
+                    if lidx >= 0 and lidx < len(art.links) and art.links[lidx].dof == 1:
+                        at.add_term(lidx, art.links[lidx].q_offset, td.coefs[k])
+            if len(at.dof_indices) > 0:
+                ws.add_tendon(at^)
+
+    def populate_featherstone_workspace(
+        self,
+        mut ws: FeatherstoneWorkspace,
+        art: FeatherstoneArticulation,
+    ):
+        """Convenience overload reconstructing `joint_to_link` directly from `self.bodies`."""
+        var joint_to_link = List[Int](length=len(self.joints), fill=-1)
+        var next_lidx = 0
+        for b in range(1, len(self.bodies)):
+            ref body = self.bodies[b]
+            if len(body.joints) == 0:
+                next_lidx += 1
+            else:
+                for jm in range(len(body.joints)):
+                    joint_to_link[body.joints[jm]] = next_lidx
+                    next_lidx += 1
+        self.populate_featherstone_workspace(ws, art, joint_to_link)
+
+    def to_featherstone_with_workspace(
+        self,
+        friction: Float64 = 0.8,
+        armature_scale: Float64 = 1.0,
+    ) -> Tuple[FeatherstoneArticulation, FeatherstoneWorkspace]:
+        """Compiles this `MjcfModel` into BOTH a `FeatherstoneArticulation` (preserving multi-joint
+        bodies as chained virtual links) AND a populated `FeatherstoneWorkspace` carrying passive
+        joint springs (`stiffness`/`springref`), `ArticActuator`s (`gear`/`ctrlrange`), and fixed
+        `ArticTendon`s (#040)."""
+        var built = self._build_featherstone_with_maps(friction, armature_scale)
+        var art = built[0].copy()
+        var ws = FeatherstoneWorkspace()
+        self.populate_featherstone_workspace(ws, art, built[2])
+        return (art^, ws^)
+
+    def to_featherstone(
+        self,
+        friction: Float64 = 0.8,
+        armature_scale: Float64 = 1.0,
+    ) -> FeatherstoneArticulation:
+        """Compiles this parsed `MjcfModel` (including `<default>`, `quat`/`euler`/`axisangle`,
+        multi-joint bodies, `<inertial>`, `<joint>`, `<actuator>`, and `<geom>` colliders) into a
+        reduced-coordinate `FeatherstoneArticulation` with exact MuJoCo Z-up -> Flint Y-up base transform."""
+        var built = self._build_featherstone_with_maps(friction, armature_scale)
+        return built[0].copy()
 
 
 def compile_mjcf_xml(xml: String) raises -> FeatherstoneArticulation:
@@ -1253,41 +1424,65 @@ struct MjcfArticulation(Movable):
         ground: Bool = True,
     ) raises -> MjcfArticulation:
         """Builds this MJCF robot directly as a reduced-coordinate `FeatherstoneArticulation`
-        hosted inside `world.articulations` (zero maximal-coordinate joint drift)."""
+        hosted inside `world.articulations` (zero maximal-coordinate joint drift), preserving
+        multi-joint bodies, passive springs, `gear`/`ctrlrange` actuators, and fixed tendons (#040)."""
         var art = MjcfArticulation()
-        var fs = model.to_featherstone(Float64(friction), Float64(armature_scale))
+        var built = model._build_featherstone_with_maps(Float64(friction), Float64(armature_scale))
+        var fs = built[0].copy()
+        var body_to_link = built[1].copy()
+        var joint_to_link = built[2].copy()
+        var ws = FeatherstoneWorkspace()
+        model.populate_featherstone_workspace(ws, fs, joint_to_link)
+
         var nb = len(model.bodies)
-        art.body_link = List[Int](length=nb, fill=-1)
+        art.body_link = body_to_link.copy()
         art.body_offset_pos = List[Vec3](length=nb, fill=Vec3())
         art.body_offset_rot = List[Quat](length=nb, fill=Quat())
         for b in range(1, nb):
-            var lidx = b - 1
-            art.body_link[b] = lidx
-            var lk = MjLink()
-            lk.body = b
-            lk.parent_link = model.bodies[b].parent - 1 if model.bodies[b].parent > 0 else -1
-            if len(model.bodies[b].joints) > 0:
-                var j_idx = model.bodies[b].joints[0]
-                if model.joints[j_idx].kind == MJ_JNT_FREE:
-                    art.free_joint = j_idx
-                    art.root_link = lidx
-                else:
-                    lk.mj_joint = j_idx
-                    art.body_offset_pos[b] = -model.joints[j_idx].pos
-            lk.mass = model.bodies[b].mass
-            lk.com = model.bodies[b].ipos
-            lk.frame = model.bodies[b].iquat
-            lk.moments = model.bodies[b].inertia
-            art.links.append(lk^)
+            ref body = model.bodies[b]
+            var n_j = len(body.joints)
+            if n_j == 0:
+                var lk = MjLink()
+                lk.body = b
+                lk.parent_link = body_to_link[body.parent] if body.parent > 0 else -1
+                lk.mass = body.mass
+                lk.com = body.ipos
+                lk.frame = body.iquat
+                lk.moments = body.inertia
+                art.links.append(lk^)
+            else:
+                var cur_parent = body_to_link[body.parent] if body.parent > 0 else -1
+                for jm in range(n_j):
+                    var j_idx = body.joints[jm]
+                    var is_last = jm == n_j - 1
+                    var lidx = len(art.links)
+                    var lk = MjLink()
+                    lk.body = b
+                    lk.parent_link = -1 if model.joints[j_idx].kind == MJ_JNT_FREE else cur_parent
+                    if model.joints[j_idx].kind == MJ_JNT_FREE:
+                        art.free_joint = j_idx
+                        art.root_link = lidx
+                    else:
+                        lk.mj_joint = j_idx
+                        if is_last:
+                            art.body_offset_pos[b] = -model.joints[j_idx].pos
+                    if is_last:
+                        lk.mass = body.mass
+                        lk.com = body.ipos
+                        lk.frame = body.iquat
+                        lk.moments = body.inertia
+                    else:
+                        lk.mass = 1.0e-5
+                    art.links.append(lk^)
+                    cur_parent = lidx
         if art.root_link < 0 and len(art.links) > 0:
             art.root_link = 0
         for a in model.actuators:
-            var b_idx = model.joints[a.joint].body
-            var lidx = art.body_link[b_idx]
+            var lidx = joint_to_link[a.joint] if (a.joint >= 0 and a.joint < len(joint_to_link)) else -1
             art.act_link.append(lidx)
             art.act_fs_link.append(lidx)
-            art.act_effort.append(Float32(a.force_upper) if a.force_limited else Float32(0.0))
-        art.featherstone_slot = world.add_articulation(fs^)
+            art.act_effort.append(Float32(a.force_upper * abs(a.gear)) if a.force_limited else Float32(0.0))
+        art.featherstone_slot = world.add_articulation_with_workspace(fs^, ws^)
         if ground:
             art.ground_slot = world.add_box(Vec3(0, -0.5, 0), Vec3(50, 0.5, 50), 0.0, Quat(), friction, 0.0)
         return art^
@@ -1411,6 +1606,7 @@ struct MjcfArticulation(Movable):
         if self.featherstone_slot < 0 or self.featherstone_slot >= len(world.articulations):
             return
         ref fs = world.articulations[self.featherstone_slot]
+        var has_ws = self.featherstone_slot < len(world._artic_workspaces)
         for a in range(len(self.act_fs_link)):
             var lidx = self.act_fs_link[a]
             if lidx >= 0 and lidx < len(fs.links):
@@ -1419,6 +1615,17 @@ struct MjcfArticulation(Movable):
                 fs.links[lidx].kp = Float64(kp[a])
                 fs.links[lidx].kd = Float64(kd[a])
                 fs.links[lidx].max_effort = Float64(self.act_effort[a])
+            if has_ws:
+                world._artic_workspaces[self.featherstone_slot].clear_actuator_ctrl(a)
+
+    def set_ctrl(self, mut world: PhysicsWorld, act_idx: Int, ctrl: Float64):
+        """Sets actuator `act_idx`'s raw control input `u` (subject to `ctrlrange`, `forcerange`, and `gear`) (#040)."""
+        world.set_articulation_ctrl(self.featherstone_slot, act_idx, ctrl)
+
+    def set_ctrl(self, mut world: PhysicsWorld, ctrls: List[Float64]):
+        """Sets all actuators' raw control inputs `u` (subject to `ctrlrange`, `forcerange`, and `gear`) (#040)."""
+        for a in range(len(ctrls)):
+            world.set_articulation_ctrl(self.featherstone_slot, a, ctrls[a])
 
     def set_efforts(mut self, effort: List[Float32]):
         """Per-actuator torque caps (N m), for files whose actuators carry no forcerange."""
@@ -1452,6 +1659,10 @@ struct MjcfArticulation(Movable):
         """Actuator `a`'s realized PD + feedforward torque over the last substep of length `h`."""
         _ = h
         if self.featherstone_slot >= 0 and self.featherstone_slot < len(world.articulations):
+            if self.featherstone_slot < len(world._artic_workspaces):
+                ref ws = world._artic_workspaces[self.featherstone_slot]
+                if a >= 0 and a < len(ws.actuators) and ws.actuators[a].ctrl_active and a < len(ws.last_actuator_torques):
+                    return Float32(ws.last_actuator_torques[a])
             ref fs = world.articulations[self.featherstone_slot]
             if a < 0 or a >= len(self.act_fs_link):
                 return Float32(0.0)

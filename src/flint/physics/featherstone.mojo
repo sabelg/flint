@@ -24,6 +24,270 @@ from flint.physics.articulation import (
 )
 
 
+comptime ARTIC_ACT_MOTOR: Int = 0
+comptime ARTIC_ACT_POSITION: Int = 1
+comptime ARTIC_ACT_VELOCITY: Int = 2
+comptime ARTIC_ACT_GENERAL: Int = 3
+
+
+@fieldwise_init
+struct ArticPassiveSpring(Copyable, ImplicitlyCopyable, Movable):
+    """Passive joint spring (`tau = -stiffness * (q - springref)`) imported from MJCF `<joint stiffness springref>` (#040)."""
+    var link_idx: Int
+    var dof_idx: Int
+    var stiffness: Float64
+    var springref: Float64
+
+
+struct ArticActuator(Copyable, Movable):
+    """Generalized joint actuator with `gear`, `ctrlrange`, and `forcerange` clamping
+    (`tau = gear * clamp(force(clamp(ctrl, ctrlrange)), forcerange)`) (#040)."""
+    var name: String
+    var link_idx: Int
+    var dof_idx: Int
+    var kind: Int
+    var gear: Float64
+    var kp: Float64
+    var kv: Float64
+    var ctrl: Float64
+    var ctrl_lower: Float64
+    var ctrl_upper: Float64
+    var ctrl_limited: Bool
+    var force_lower: Float64
+    var force_upper: Float64
+    var force_limited: Bool
+    var ctrl_active: Bool
+
+    def __init__(
+        out self,
+        name: String = "",
+        link_idx: Int = -1,
+        dof_idx: Int = -1,
+        kind: Int = ARTIC_ACT_MOTOR,
+        gear: Float64 = 1.0,
+        kp: Float64 = 0.0,
+        kv: Float64 = 0.0,
+        ctrl: Float64 = 0.0,
+        ctrl_lower: Float64 = 0.0,
+        ctrl_upper: Float64 = 0.0,
+        ctrl_limited: Bool = False,
+        force_lower: Float64 = 0.0,
+        force_upper: Float64 = 0.0,
+        force_limited: Bool = False,
+        ctrl_active: Bool = False,
+    ):
+        self.name = name
+        self.link_idx = link_idx
+        self.dof_idx = dof_idx
+        self.kind = kind
+        self.gear = gear
+        self.kp = kp
+        self.kv = kv
+        self.ctrl = ctrl
+        self.ctrl_lower = ctrl_lower
+        self.ctrl_upper = ctrl_upper
+        self.ctrl_limited = ctrl_limited
+        self.force_lower = force_lower
+        self.force_upper = force_upper
+        self.force_limited = force_limited
+        self.ctrl_active = ctrl_active
+
+    def clamped_ctrl(self) -> Float64:
+        if self.ctrl_limited:
+            return max(self.ctrl_lower, min(self.ctrl_upper, self.ctrl))
+        return self.ctrl
+
+    def compute_torque(self, q: Float64, qd: Float64) -> Float64:
+        var u = self.clamped_ctrl()
+        var f: Float64
+        if self.kind == ARTIC_ACT_POSITION:
+            f = self.kp * (u - q) - self.kv * qd
+        elif self.kind == ARTIC_ACT_VELOCITY:
+            f = self.kv * (u - qd)
+        elif self.kind == ARTIC_ACT_GENERAL:
+            if self.kp != 0.0 or self.kv != 0.0:
+                f = self.kp * (u - q) - self.kv * qd
+            else:
+                f = u
+        else:
+            f = u
+        if self.force_limited:
+            f = max(self.force_lower, min(self.force_upper, f))
+        return self.gear * f
+
+
+struct ArticTendon(Copyable, Movable):
+    """Fixed linear joint-coupling tendon `L = sum_i coef_i * q[dof_i]`, `Ld = sum_i coef_i * qd[dof_i]`
+    applying spring-damper and range-limit forces `tau[dof_i] += coef_i * f_tendon` during
+    Featherstone stepping (#040)."""
+    var name: String
+    var link_indices: List[Int]
+    var dof_indices: List[Int]
+    var coefs: List[Float64]
+    var stiffness: Float64
+    var damping: Float64
+    var springlength: Float64
+    var limited: Bool
+    var lower: Float64
+    var upper: Float64
+
+    def __init__(
+        out self,
+        name: String = "",
+        stiffness: Float64 = 0.0,
+        damping: Float64 = 0.0,
+        springlength: Float64 = 0.0,
+        limited: Bool = False,
+        lower: Float64 = 0.0,
+        upper: Float64 = 0.0,
+    ):
+        self.name = name
+        self.link_indices = List[Int]()
+        self.dof_indices = List[Int]()
+        self.coefs = List[Float64]()
+        self.stiffness = stiffness
+        self.damping = damping
+        self.springlength = springlength
+        self.limited = limited
+        self.lower = lower
+        self.upper = upper
+
+    def add_term(mut self, link_idx: Int, dof_idx: Int, coef: Float64):
+        self.link_indices.append(link_idx)
+        self.dof_indices.append(dof_idx)
+        self.coefs.append(coef)
+
+    def length(self, q: List[Float64]) -> Float64:
+        var s = 0.0
+        var n = min(len(self.dof_indices), len(self.coefs))
+        var nq = len(q)
+        for i in range(n):
+            var d = self.dof_indices[i]
+            if d >= 0 and d < nq:
+                s += self.coefs[i] * q[d]
+        return s
+
+    def velocity(self, qd: List[Float64]) -> Float64:
+        var s = 0.0
+        var n = min(len(self.dof_indices), len(self.coefs))
+        var nqd = len(qd)
+        for i in range(n):
+            var d = self.dof_indices[i]
+            if d >= 0 and d < nqd:
+                s += self.coefs[i] * qd[d]
+        return s
+
+    def compute_force(self, q: List[Float64], qd: List[Float64]) -> Float64:
+        var L = self.length(q)
+        var Ld = self.velocity(qd)
+        var f = -self.stiffness * (L - self.springlength) - self.damping * Ld
+        if self.limited:
+            var k_lim = max(200.0, self.stiffness * 4.0)
+            var c_lim = max(10.0, self.damping * 2.0)
+            if L < self.lower:
+                f += k_lim * (self.lower - L) - c_lim * min(0.0, Ld)
+            elif L > self.upper:
+                f += -k_lim * (L - self.upper) - c_lim * max(0.0, Ld)
+        return f
+
+
+def _assemble_effective_tau_into(
+    art: FeatherstoneArticulation,
+    q_vec: List[Float64],
+    qd_vec: List[Float64],
+    passive_springs: List[ArticPassiveSpring],
+    actuators: List[ArticActuator],
+    tendons: List[ArticTendon],
+    mut eff_tau: List[Float64],
+    mut last_actuator_torques: List[Float64],
+):
+    """Populates `eff_tau` in-place with `art.tau` + passive springs (`stiffness`/`springref`)
+    + active actuators (`gear`/`ctrlrange`/`forcerange`) + fixed linear joint-coupling tendons (#040)."""
+    var dof = art.total_dof
+    if len(eff_tau) < dof:
+        eff_tau.resize(dof, 0.0)
+    else:
+        eff_tau.shrink(dof)
+    var n_tau = len(art.tau)
+    for d in range(dof):
+        eff_tau[d] = art.tau[d] if d < n_tau else 0.0
+
+    # 1. Passive joint springs (`tau += -stiffness * (q - springref)`)
+    for si in range(len(passive_springs)):
+        var sp = passive_springs[si]
+        if sp.stiffness > 0.0 and sp.dof_idx >= 0 and sp.dof_idx < dof:
+            eff_tau[sp.dof_idx] += -sp.stiffness * (q_vec[sp.dof_idx] - sp.springref)
+
+    # 2. Active actuators (`gear`, `ctrlrange`, `forcerange`)
+    var n_act = len(actuators)
+    if len(last_actuator_torques) < n_act:
+        last_actuator_torques.resize(n_act, 0.0)
+    else:
+        last_actuator_torques.shrink(n_act)
+    for ai in range(n_act):
+        if not actuators[ai].ctrl_active:
+            last_actuator_torques[ai] = 0.0
+            continue
+        var d = actuators[ai].dof_idx
+        if d >= 0 and d < dof:
+            var tau_a = actuators[ai].compute_torque(q_vec[d], qd_vec[d])
+            eff_tau[d] += tau_a
+            last_actuator_torques[ai] = tau_a
+        else:
+            last_actuator_torques[ai] = 0.0
+
+    # 3. Fixed linear joint-coupling tendons (`tau[dof_k] += coef_k * f_tendon`)
+    for ti in range(len(tendons)):
+        var f_t = tendons[ti].compute_force(q_vec, qd_vec)
+        if f_t != 0.0:
+            var n_terms = min(len(tendons[ti].dof_indices), len(tendons[ti].coefs))
+            for k in range(n_terms):
+                var d = tendons[ti].dof_indices[k]
+                if d >= 0 and d < dof:
+                    eff_tau[d] += tendons[ti].coefs[k] * f_t
+
+
+def _run_aba_stage_ext(
+    art: FeatherstoneArticulation,
+    q_vec: List[Float64],
+    qd_vec: List[Float64],
+    has_ext: Bool,
+    passive_springs: List[ArticPassiveSpring],
+    actuators: List[ArticActuator],
+    tendons: List[ArticTendon],
+    mut eff_tau: List[Float64],
+    mut last_actuator_torques: List[Float64],
+    gravity: Vec3d,
+    use_step_ext: Bool,
+    step_ext: List[SpatialVec6],
+    implicit_dt: Float64,
+    mut aba_scratch: FeatherstoneAbaScratch,
+    mut out_qdd: List[Float64],
+):
+    if has_ext:
+        _assemble_effective_tau_into(
+            art, q_vec, qd_vec, passive_springs, actuators, tendons,
+            eff_tau, last_actuator_torques,
+        )
+        if use_step_ext:
+            _run_aba_forward_dynamics_core(
+                art, q_vec, False, qd_vec, False, eff_tau, gravity, step_ext, implicit_dt, aba_scratch, out_qdd
+            )
+        else:
+            _run_aba_forward_dynamics_core(
+                art, q_vec, False, qd_vec, False, eff_tau, gravity, art.ext_forces, implicit_dt, aba_scratch, out_qdd
+            )
+    else:
+        if use_step_ext:
+            _run_aba_forward_dynamics_core(
+                art, q_vec, False, qd_vec, False, art.tau, gravity, step_ext, implicit_dt, aba_scratch, out_qdd
+            )
+        else:
+            _run_aba_forward_dynamics_core(
+                art, q_vec, False, qd_vec, False, art.tau, gravity, art.ext_forces, implicit_dt, aba_scratch, out_qdd
+            )
+
+
 @fieldwise_init
 struct ArticulatedContact(Copyable, ImplicitlyCopyable, Movable):
     """Single contact constraint between an articulation link and either a `PhysicsWorld` body
@@ -136,6 +400,14 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     var aba_qdd: List[Float64]
     var aba_scratch: FeatherstoneAbaScratch
     var step_scratch: FeatherstoneStepScratch
+    # Extended MJCF dynamics: passive springs (`stiffness`/`springref`), actuators (`gear`/`ctrlrange`), & fixed tendons (#040)
+    var passive_springs: List[ArticPassiveSpring]
+    var actuators: List[ArticActuator]
+    var tendons: List[ArticTendon]
+    var eff_tau: List[Float64]
+    var last_actuator_torques: List[Float64]
+    var _saved_link_kp: List[Float64]
+    var _saved_link_kd: List[Float64]
 
     def __init__(out self):
         self.fk = List[SpatialTransform]()
@@ -181,6 +453,60 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         self.aba_qdd = List[Float64]()
         self.aba_scratch = FeatherstoneAbaScratch()
         self.step_scratch = FeatherstoneStepScratch()
+        self.passive_springs = List[ArticPassiveSpring]()
+        self.actuators = List[ArticActuator]()
+        self.tendons = List[ArticTendon]()
+        self.eff_tau = List[Float64]()
+        self.last_actuator_torques = List[Float64]()
+        self._saved_link_kp = List[Float64]()
+        self._saved_link_kd = List[Float64]()
+
+    def add_passive_spring(
+        mut self, link_idx: Int, dof_idx: Int, stiffness: Float64, springref: Float64 = 0.0
+    ):
+        if stiffness > 0.0 and dof_idx >= 0:
+            self.passive_springs.append(ArticPassiveSpring(link_idx, dof_idx, stiffness, springref))
+
+    def add_actuator(mut self, var act: ArticActuator):
+        self.actuators.append(act^)
+        self.last_actuator_torques.append(0.0)
+
+    def set_actuator_ctrl(mut self, act_idx: Int, ctrl: Float64):
+        if act_idx >= 0 and act_idx < len(self.actuators):
+            self.actuators[act_idx].ctrl = ctrl
+            self.actuators[act_idx].ctrl_active = True
+
+    def set_actuator_ctrls(mut self, ctrls: List[Float64]):
+        var n = min(len(ctrls), len(self.actuators))
+        for i in range(n):
+            self.actuators[i].ctrl = ctrls[i]
+            self.actuators[i].ctrl_active = True
+
+    def clear_actuator_ctrl(mut self, act_idx: Int):
+        if act_idx >= 0 and act_idx < len(self.actuators):
+            self.actuators[act_idx].ctrl_active = False
+
+    def add_tendon(mut self, var td: ArticTendon):
+        self.tendons.append(td^)
+
+    def has_extended_dynamics(self) -> Bool:
+        if len(self.passive_springs) > 0 or len(self.tendons) > 0:
+            return True
+        for i in range(len(self.actuators)):
+            if self.actuators[i].ctrl_active:
+                return True
+        return False
+
+    def _assemble_effective_tau(
+        mut self,
+        art: FeatherstoneArticulation,
+        q_vec: List[Float64],
+        qd_vec: List[Float64],
+    ):
+        _assemble_effective_tau_into(
+            art, q_vec, qd_vec, self.passive_springs, self.actuators, self.tendons,
+            self.eff_tau, self.last_actuator_torques,
+        )
 
     def ensure_aba_buffers(mut self, n_links: Int, total_dof: Int):
         """Sizes all ABA scratch buffers in-place without shrinking capacity."""
@@ -417,13 +743,37 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         use_rk4: Bool = False,
     ):
         """Zero-allocation articulation step (semi-implicit Euler or RK4) using `FeatherstoneWorkspace`'s
-        reusable ABA & RK4 scratch buffers."""
+        reusable ABA & RK4 scratch buffers, including passive joint springs (`stiffness`/`springref`),
+        `ArticActuator` (`gear`/`ctrlrange`/`forcerange`), and `ArticTendon` linear joint couplings (#040)."""
         if art.total_dof == 0 or dt <= 0.0:
             return
         var dof = art.total_dof
         var n_sub = max(1, substeps)
         var h = dt / Float64(n_sub)
-        var ext_src = 2 if use_step_ext else 0
+        var has_ext = self.has_extended_dynamics()
+        var n_links = len(art.links)
+        var suppressed_pd = False
+        if has_ext:
+            for ai in range(len(self.actuators)):
+                if self.actuators[ai].ctrl_active and self.actuators[ai].kind != ARTIC_ACT_MOTOR:
+                    suppressed_pd = True
+                    break
+            if suppressed_pd:
+                if len(self._saved_link_kp) < n_links:
+                    self._saved_link_kp.resize(n_links, 0.0)
+                    self._saved_link_kd.resize(n_links, 0.0)
+                else:
+                    self._saved_link_kp.shrink(n_links)
+                    self._saved_link_kd.shrink(n_links)
+                for li in range(n_links):
+                    self._saved_link_kp[li] = art.links[li].kp
+                    self._saved_link_kd[li] = art.links[li].kd
+                for ai in range(len(self.actuators)):
+                    if self.actuators[ai].ctrl_active and self.actuators[ai].kind != ARTIC_ACT_MOTOR:
+                        var lidx = self.actuators[ai].link_idx
+                        if lidx >= 0 and lidx < n_links:
+                            art.links[lidx].kp = 0.0
+                            art.links[lidx].kd = 0.0
         if use_rk4:
             self.step_scratch.ensure_dofs(dof)
         for _ in range(n_sub):
@@ -431,66 +781,47 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 for j in range(dof):
                     self.step_scratch.rk_q0[j] = art.q[j]
                     self.step_scratch.rk_qd0[j] = art.qd[j]
-                if use_step_ext:
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q0, False, self.step_scratch.rk_qd0, False,
-                        art.tau, gravity, self.step_ext, 0.0, self.aba_scratch, self.step_scratch.rk_k1,
-                    )
-                    for j in range(dof):
-                        self.step_scratch.rk_q1[j] = self.step_scratch.rk_q0[j] + 0.5 * h * self.step_scratch.rk_qd0[j]
-                        self.step_scratch.rk_qd1[j] = self.step_scratch.rk_qd0[j] + 0.5 * h * self.step_scratch.rk_k1[j]
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q1, False, self.step_scratch.rk_qd1, False,
-                        art.tau, gravity, self.step_ext, 0.0, self.aba_scratch, self.step_scratch.rk_k2,
-                    )
-                    for j in range(dof):
-                        self.step_scratch.rk_q2[j] = self.step_scratch.rk_q0[j] + 0.5 * h * self.step_scratch.rk_qd1[j]
-                        self.step_scratch.rk_qd2[j] = self.step_scratch.rk_qd0[j] + 0.5 * h * self.step_scratch.rk_k2[j]
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q2, False, self.step_scratch.rk_qd2, False,
-                        art.tau, gravity, self.step_ext, 0.0, self.aba_scratch, self.step_scratch.rk_k3,
-                    )
-                    for j in range(dof):
-                        self.step_scratch.rk_q3[j] = self.step_scratch.rk_q0[j] + h * self.step_scratch.rk_qd2[j]
-                        self.step_scratch.rk_qd3[j] = self.step_scratch.rk_qd0[j] + h * self.step_scratch.rk_k3[j]
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q3, False, self.step_scratch.rk_qd3, False,
-                        art.tau, gravity, self.step_ext, 0.0, self.aba_scratch, self.step_scratch.rk_k4,
-                    )
-                else:
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q0, False, self.step_scratch.rk_qd0, False,
-                        art.tau, gravity, art.ext_forces, 0.0, self.aba_scratch, self.step_scratch.rk_k1,
-                    )
-                    for j in range(dof):
-                        self.step_scratch.rk_q1[j] = self.step_scratch.rk_q0[j] + 0.5 * h * self.step_scratch.rk_qd0[j]
-                        self.step_scratch.rk_qd1[j] = self.step_scratch.rk_qd0[j] + 0.5 * h * self.step_scratch.rk_k1[j]
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q1, False, self.step_scratch.rk_qd1, False,
-                        art.tau, gravity, art.ext_forces, 0.0, self.aba_scratch, self.step_scratch.rk_k2,
-                    )
-                    for j in range(dof):
-                        self.step_scratch.rk_q2[j] = self.step_scratch.rk_q0[j] + 0.5 * h * self.step_scratch.rk_qd1[j]
-                        self.step_scratch.rk_qd2[j] = self.step_scratch.rk_qd0[j] + 0.5 * h * self.step_scratch.rk_k2[j]
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q2, False, self.step_scratch.rk_qd2, False,
-                        art.tau, gravity, art.ext_forces, 0.0, self.aba_scratch, self.step_scratch.rk_k3,
-                    )
-                    for j in range(dof):
-                        self.step_scratch.rk_q3[j] = self.step_scratch.rk_q0[j] + h * self.step_scratch.rk_qd2[j]
-                        self.step_scratch.rk_qd3[j] = self.step_scratch.rk_qd0[j] + h * self.step_scratch.rk_k3[j]
-                    self.aba_ws_calls += 1
-                    _run_aba_forward_dynamics_core(
-                        art, self.step_scratch.rk_q3, False, self.step_scratch.rk_qd3, False,
-                        art.tau, gravity, art.ext_forces, 0.0, self.aba_scratch, self.step_scratch.rk_k4,
-                    )
+                self.aba_ws_calls += 1
+                _run_aba_stage_ext(
+                    art, self.step_scratch.rk_q0, self.step_scratch.rk_qd0,
+                    has_ext, self.passive_springs, self.actuators, self.tendons,
+                    self.eff_tau, self.last_actuator_torques,
+                    gravity, use_step_ext, self.step_ext, 0.0,
+                    self.aba_scratch, self.step_scratch.rk_k1,
+                )
+                for j in range(dof):
+                    self.step_scratch.rk_q1[j] = self.step_scratch.rk_q0[j] + 0.5 * h * self.step_scratch.rk_qd0[j]
+                    self.step_scratch.rk_qd1[j] = self.step_scratch.rk_qd0[j] + 0.5 * h * self.step_scratch.rk_k1[j]
+                self.aba_ws_calls += 1
+                _run_aba_stage_ext(
+                    art, self.step_scratch.rk_q1, self.step_scratch.rk_qd1,
+                    has_ext, self.passive_springs, self.actuators, self.tendons,
+                    self.eff_tau, self.last_actuator_torques,
+                    gravity, use_step_ext, self.step_ext, 0.0,
+                    self.aba_scratch, self.step_scratch.rk_k2,
+                )
+                for j in range(dof):
+                    self.step_scratch.rk_q2[j] = self.step_scratch.rk_q0[j] + 0.5 * h * self.step_scratch.rk_qd1[j]
+                    self.step_scratch.rk_qd2[j] = self.step_scratch.rk_qd0[j] + 0.5 * h * self.step_scratch.rk_k2[j]
+                self.aba_ws_calls += 1
+                _run_aba_stage_ext(
+                    art, self.step_scratch.rk_q2, self.step_scratch.rk_qd2,
+                    has_ext, self.passive_springs, self.actuators, self.tendons,
+                    self.eff_tau, self.last_actuator_torques,
+                    gravity, use_step_ext, self.step_ext, 0.0,
+                    self.aba_scratch, self.step_scratch.rk_k3,
+                )
+                for j in range(dof):
+                    self.step_scratch.rk_q3[j] = self.step_scratch.rk_q0[j] + h * self.step_scratch.rk_qd2[j]
+                    self.step_scratch.rk_qd3[j] = self.step_scratch.rk_qd0[j] + h * self.step_scratch.rk_k3[j]
+                self.aba_ws_calls += 1
+                _run_aba_stage_ext(
+                    art, self.step_scratch.rk_q3, self.step_scratch.rk_qd3,
+                    has_ext, self.passive_springs, self.actuators, self.tendons,
+                    self.eff_tau, self.last_actuator_torques,
+                    gravity, use_step_ext, self.step_ext, 0.0,
+                    self.aba_scratch, self.step_scratch.rk_k4,
+                )
                 for j in range(dof):
                     art.q[j] = self.step_scratch.rk_q0[j] + (h / 6.0) * (
                         self.step_scratch.rk_qd0[j]
@@ -507,8 +838,13 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                     art.qdd[j] = self.step_scratch.rk_k1[j]
                 _ = self.solve_joint_limits_delassus(art, h, 8)
             else:
-                self._aba_forward_dynamics_core(
-                    art, art.q, False, art.qd, False, art.tau, gravity, ext_src, art.ext_forces, h
+                self.aba_ws_calls += 1
+                _run_aba_stage_ext(
+                    art, art.q, art.qd,
+                    has_ext, self.passive_springs, self.actuators, self.tendons,
+                    self.eff_tau, self.last_actuator_torques,
+                    gravity, use_step_ext, self.step_ext, h,
+                    self.aba_scratch, self.aba_qdd,
                 )
                 for j in range(dof):
                     var qdd_j = self.aba_qdd[j]
@@ -518,7 +854,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                 # BEFORE integrating q (eliminating post-hoc velocity-clamping energy drift, #040)
                 _ = self.solve_joint_limits_delassus(art, h, 8)
                 art._integrate_q_inplace(h)
-            for i in range(len(art.links)):
+            for i in range(n_links):
                 ref lk = art.links[i]
                 if lk.has_limits and lk.dof == 1:
                     var off = lk.q_offset
@@ -526,6 +862,10 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                         art.q[off] = lk.q_min
                     elif art.q[off] > lk.q_max:
                         art.q[off] = lk.q_max
+        if suppressed_pd:
+            for li in range(n_links):
+                art.links[li].kp = self._saved_link_kp[li]
+                art.links[li].kd = self._saved_link_kd[li]
 
     def prepare_kinematics(mut self, art: FeatherstoneArticulation):
         """Computes `x_up`, `fk`, and `v_links` in-place with zero heap allocations."""

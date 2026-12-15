@@ -1548,7 +1548,8 @@ def _sdf_prefix_sum_bricks_gpu_kernel(
     total_tris_out: Pointer[Int32, MutAnyOrigin],
     indirect_cmd_out: Pointer[UInt32, MutAnyOrigin],         # Summary VkDrawIndexedIndirectCommand[5]
     chunk_indirect_cmds_out: Pointer[UInt32, MutAnyOrigin],  # Direct <=255-tri chunked VkDrawIndexedIndirectCommand[max_chunks * 5]
-    chunk_count_out: Pointer[UInt32, MutAnyOrigin],          # Active <=255-tri chunk count [1]
+    chunk_count_out: Pointer[UInt32, MutAnyOrigin],          # Target active <=255-tri chunk count [1] (SharedGpuBuffer or internal)
+    internal_chunk_count_out: Pointer[UInt32, MutAnyOrigin], # Internal volume d_chunk_count [1] kept in sync
     max_tris: Int32,
     max_chunks: Int32,
     num_bricks: Int32,
@@ -1589,6 +1590,7 @@ def _sdf_prefix_sum_bricks_gpu_kernel(
     if tid == 0:
         total_tris_out.unsafe_offset(0).unsafe_store(clamped)
         chunk_count_out.unsafe_offset(0).unsafe_store(UInt32(active_chunks))
+        internal_chunk_count_out.unsafe_offset(0).unsafe_store(UInt32(active_chunks))
         indirect_cmd_out.unsafe_offset(0).unsafe_store(UInt32(clamped * Int32(3)))
         indirect_cmd_out.unsafe_offset(1).unsafe_store(UInt32(1) if clamped > Int32(0) else UInt32(0))
         indirect_cmd_out.unsafe_offset(2).unsafe_store(UInt32(0))
@@ -1811,6 +1813,7 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
     var triangle_count: Int
     var used_shared_gpu_buffer: Bool
     var chunk_indirect_used_shared_buffer: Bool
+    var chunk_count_used_shared_buffer: Bool
     var zero_readback_ready: Bool
     var host_readbacks_performed: Int
 
@@ -1840,6 +1843,7 @@ struct SdfZeroReadbackDescriptor(Copyable, ImplicitlyCopyable, Movable):
         self.triangle_count = 0
         self.used_shared_gpu_buffer = False
         self.chunk_indirect_used_shared_buffer = False
+        self.chunk_count_used_shared_buffer = False
         self.zero_readback_ready = False
         self.host_readbacks_performed = 0
 
@@ -2270,12 +2274,13 @@ struct GpuSdfVolume(Movable):
         readback_triangle_count: Bool = False,
         shared_chunk_indirect_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
         shared_chunk_indirect_ptr: Int = 0,
+        shared_chunk_count_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+        shared_chunk_count_ptr: Int = 0,
     ) raises -> SdfZeroReadbackDescriptor:
         """Run dirty-filtered (dirty + 1-ring `+1` neighbors) 128-thread GPU Jacobi QEF Dual Contouring
         + seam-free edge crossing with shorter-diagonal quad splits + GPU prefix-sum triangle compaction
-        + direct `<=255`-triangle chunked `VkDrawIndexedIndirectCommand` population into VRAM or
-        Vulkan-bound `SharedGpuBuffer` with ZERO CPU readback and 48B `AAA_VERTEX_BYTES` growable
-        staging descriptors (#075)."""
+        + direct `<=255`-triangle chunked `VkDrawIndexedIndirectCommand` & exact active `UInt32` chunk
+        count population into VRAM or Vulkan-bound `SharedGpuBuffer` with ZERO CPU readback (#075)."""
         var desc = SdfZeroReadbackDescriptor()
         var p_active = _dptr(self.d_active)
         var p_nbrs = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_neighbors.unsafe_ptr()))
@@ -2285,7 +2290,8 @@ struct GpuSdfVolume(Movable):
         var p_tot = Pointer[Int32, MutAnyOrigin](unsafe_from_address=Int(self.d_total_tris.unsafe_ptr()))
         var p_ind = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_indirect_cmd.unsafe_ptr()))
         var p_chunk_ind = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_chunk_indirect_cmds.unsafe_ptr()))
-        var p_chunk_cnt = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_chunk_count.unsafe_ptr()))
+        var p_chunk_cnt_int = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_chunk_count.unsafe_ptr()))
+        var p_chunk_cnt = p_chunk_cnt_int
 
         var v_ptr = _dptr(self.d_verts)
         var i_ptr = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(self.d_tri_indices.unsafe_ptr()))
@@ -2295,6 +2301,7 @@ struct GpuSdfVolume(Movable):
         var req_i_words = self.brick_count * SDF_BRICK_CELLS * 18
         var used_sb = False
         var chunk_used_sb = False
+        var chunk_cnt_used_sb = False
         var needs_grow = False
 
         if shared_verts_out:
@@ -2333,6 +2340,18 @@ struct GpuSdfVolume(Movable):
             p_chunk_ind = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=shared_chunk_indirect_ptr)
             used_sb = True
             chunk_used_sb = True
+        if shared_chunk_count_out:
+            ref sbcc = shared_chunk_count_out.value()[unsafe_offset=0]
+            if sbcc.has_gpu_device_memory() and sbcc.num_floats >= 1:
+                p_chunk_cnt = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=Int(sbcc.max_device_ptr()))
+                used_sb = True
+                chunk_cnt_used_sb = True
+            else:
+                needs_grow = True
+        elif shared_chunk_count_ptr != 0:
+            p_chunk_cnt = Pointer[UInt32, MutAnyOrigin](unsafe_from_address=shared_chunk_count_ptr)
+            used_sb = True
+            chunk_cnt_used_sb = True
 
         # Build dirty + 1-ring `+1` neighbor dispatch set (or full volume on initial extract / buffer swap)
         var full_rebuild = (not self.has_initial_dc) or (Int(v_ptr) != self._last_vert_ptr)
@@ -2421,6 +2440,7 @@ struct GpuSdfVolume(Movable):
             p_ind,
             p_chunk_ind,
             p_chunk_cnt,
+            p_chunk_cnt_int,
             Int32(max_tris),
             Int32(eff_max_chunks),
             Int32(self.brick_count),
@@ -2466,17 +2486,21 @@ struct GpuSdfVolume(Movable):
         desc.max_vertex_slots = req_v_slots
         desc.used_shared_gpu_buffer = used_sb
         desc.chunk_indirect_used_shared_buffer = chunk_used_sb
+        desc.chunk_count_used_shared_buffer = chunk_cnt_used_sb
         desc.zero_readback_ready = (
             desc.vertex_device_ptr != 0
             and desc.index_device_ptr != 0
             and desc.indirect_cmd_device_ptr != 0
             and desc.chunk_indirect_device_ptr != 0
+            and desc.chunk_count_device_ptr != 0
         )
         if readback_triangle_count:
             self.ctx.synchronize()
             self.host_sync_count += 1
             desc.triangle_count = self.read_triangle_count()
-            desc.active_indirect_chunks = self.read_active_chunk_count()
+            desc.active_indirect_chunks = self.read_active_chunk_count(
+                shared_chunk_count_out if chunk_cnt_used_sb else None
+            )
             desc.host_readbacks_performed = 1
         else:
             desc.host_readbacks_performed = 0
@@ -2494,9 +2518,20 @@ struct GpuSdfVolume(Movable):
         with self.d_total_tris.map_to_host() as ht:
             return Int(ht[0])
 
-    def read_active_chunk_count(self) raises -> Int:
-        """Diagnostic helper reading back the GPU-populated active `<=255`-triangle chunk count."""
+    def read_active_chunk_count(
+        self,
+        shared_chunk_count_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+    ) raises -> Int:
+        """Diagnostic helper reading back the GPU-populated active `<=255`-triangle chunk count
+        (either from `shared_chunk_count_out` or internal `d_chunk_count`)."""
         self.ctx.synchronize()
+        if (
+            shared_chunk_count_out
+            and shared_chunk_count_out.value()[].has_gpu_device_memory()
+            and shared_chunk_count_out.value()[].num_floats >= 1
+        ):
+            var raw = shared_chunk_count_out.value()[].read_host()
+            return Int(bitcast[DType.uint32](raw[0]))
         with self.d_chunk_count.map_to_host() as hc:
             return Int(hc[0])
 
@@ -2509,11 +2544,12 @@ struct GpuSdfVolume(Movable):
     def read_chunk_indirect_commands(
         self,
         shared_chunk_indirect_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
+        shared_chunk_count_out: Optional[Pointer[SharedGpuBuffer, MutAnyOrigin]] = None,
     ) raises -> List[Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]]:
         """Diagnostic helper reading back all active `<=255`-triangle chunked
         `VkDrawIndexedIndirectCommand` records populated directly on GPU (either from
         `shared_chunk_indirect_out` or internal `d_chunk_indirect_cmds`)."""
-        var n_chunks = self.read_active_chunk_count()
+        var n_chunks = self.read_active_chunk_count(shared_chunk_count_out)
         var out = List[Tuple[UInt32, UInt32, UInt32, UInt32, UInt32]](capacity=max(1, n_chunks))
         if n_chunks <= 0:
             return out^
