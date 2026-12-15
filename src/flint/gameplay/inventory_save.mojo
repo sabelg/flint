@@ -45,7 +45,6 @@ comptime EQUIP_SLOT_ACCESSORY: Int = 3
 comptime EQUIP_SLOT_COUNT: Int = 4
 
 
-@fieldwise_init
 struct ItemDef(Copyable, Movable):
     var item_id: Int
     var name: String
@@ -54,6 +53,45 @@ struct ItemDef(Copyable, Movable):
     var grid_h: Int
     var weight: Float32
     var equip_slot: Int
+    var weapon_damage_bonus: Float32
+    var armor_mitigation: Float32
+    var heal_hp: Float32
+    var restore_stamina: Float32
+    var damage_buff_mult: Float32
+    var damage_buff_sec: Float32
+    var consumable: Bool
+
+    def __init__(
+        out self,
+        item_id: Int,
+        var name: String,
+        max_stack: Int = 1,
+        grid_w: Int = 1,
+        grid_h: Int = 1,
+        weight: Float32 = 1.0,
+        equip_slot: Int = EQUIP_SLOT_NONE,
+        weapon_damage_bonus: Float32 = 0.0,
+        armor_mitigation: Float32 = 0.0,
+        heal_hp: Float32 = 0.0,
+        restore_stamina: Float32 = 0.0,
+        damage_buff_mult: Float32 = 1.0,
+        damage_buff_sec: Float32 = 0.0,
+        consumable: Bool = False,
+    ):
+        self.item_id = item_id
+        self.name = name^
+        self.max_stack = max_stack
+        self.grid_w = grid_w
+        self.grid_h = grid_h
+        self.weight = weight
+        self.equip_slot = equip_slot
+        self.weapon_damage_bonus = weapon_damage_bonus
+        self.armor_mitigation = armor_mitigation
+        self.heal_hp = heal_hp
+        self.restore_stamina = restore_stamina
+        self.damage_buff_mult = damage_buff_mult
+        self.damage_buff_sec = damage_buff_sec
+        self.consumable = consumable
 
     @staticmethod
     def make(
@@ -64,7 +102,21 @@ struct ItemDef(Copyable, Movable):
         grid_h: Int = 1,
         weight: Float32 = 1.0,
         equip_slot: Int = EQUIP_SLOT_NONE,
+        weapon_damage_bonus: Float32 = 0.0,
+        armor_mitigation: Float32 = 0.0,
+        heal_hp: Float32 = 0.0,
+        restore_stamina: Float32 = 0.0,
+        damage_buff_mult: Float32 = 1.0,
+        damage_buff_sec: Float32 = 0.0,
+        consumable: Bool = False,
     ) -> Self:
+        var safe_wb = max(Float32(0.0), weapon_damage_bonus if isfinite(weapon_damage_bonus) else Float32(0.0))
+        var safe_am = max(Float32(0.0), min(Float32(0.85), armor_mitigation if isfinite(armor_mitigation) else Float32(0.0)))
+        var safe_heal = max(Float32(0.0), heal_hp if isfinite(heal_hp) else Float32(0.0))
+        var safe_stam = max(Float32(0.0), restore_stamina if isfinite(restore_stamina) else Float32(0.0))
+        var safe_bmult = max(Float32(0.0), damage_buff_mult if isfinite(damage_buff_mult) else Float32(1.0))
+        var safe_bsec = max(Float32(0.0), damage_buff_sec if isfinite(damage_buff_sec) else Float32(0.0))
+        var is_cons = consumable or safe_heal > Float32(0.0) or safe_stam > Float32(0.0) or safe_bsec > Float32(0.0)
         return Self(
             item_id=item_id,
             name=name,
@@ -73,6 +125,13 @@ struct ItemDef(Copyable, Movable):
             grid_h=max(1, min(8, grid_h)),
             weight=max(Float32(0.0), weight if isfinite(weight) else Float32(1.0)),
             equip_slot=equip_slot,
+            weapon_damage_bonus=safe_wb,
+            armor_mitigation=safe_am,
+            heal_hp=safe_heal,
+            restore_stamina=safe_stam,
+            damage_buff_mult=safe_bmult,
+            damage_buff_sec=safe_bsec,
+            consumable=is_cons,
         )
 
 
@@ -266,6 +325,58 @@ struct InventoryComponent(SerializableComponent):
         var prev = self.equipped[slot]
         self.equipped[slot] = -1
         return prev
+
+    def equip_weapon_bonus(self, catalog: ItemCatalog) -> Float32:
+        """Returns the total equipped weapon/offhand/accessory attack damage bonus (`#095`)."""
+        var total = Float32(0.0)
+        for slot in range(EQUIP_SLOT_COUNT):
+            var iid = self.equipped[slot]
+            if iid < 0 or self.count_item(iid) <= 0:
+                continue
+            var cidx = catalog.find(iid)
+            if cidx >= 0:
+                total += max(Float32(0.0), catalog.items[cidx].weapon_damage_bonus)
+        return total
+
+    def equip_armor_mitigation(self, catalog: ItemCatalog) -> Float32:
+        """Returns the total equipped armor/offhand/accessory damage mitigation clamped to `[0.0, 0.85]` (`#095`)."""
+        var total = Float32(0.0)
+        for slot in range(EQUIP_SLOT_COUNT):
+            var iid = self.equipped[slot]
+            if iid < 0 or self.count_item(iid) <= 0:
+                continue
+            var cidx = catalog.find(iid)
+            if cidx >= 0:
+                total += max(Float32(0.0), catalog.items[cidx].armor_mitigation)
+        return max(Float32(0.0), min(Float32(0.85), total))
+
+    def sync_equipment_to_combat(self, catalog: ItemCatalog, mut combat: CombatStateComponent):
+        """Propagates equipped weapon damage bonus and armor mitigation onto `CombatStateComponent` (`#095`)."""
+        combat.weapon_damage_bonus = self.equip_weapon_bonus(catalog)
+        combat.armor_mitigation = self.equip_armor_mitigation(catalog)
+
+    def use_consumable_item(
+        mut self, catalog: ItemCatalog, item_id: Int, mut combat: CombatStateComponent
+    ) -> Bool:
+        """Consumes 1 unit of `item_id` and applies heal, stamina restore, and/or damage buff to `combat` (`#095`)."""
+        if combat.is_dead or self.count_item(item_id) <= 0:
+            return False
+        var cidx = catalog.find(item_id)
+        if cidx < 0:
+            return False
+        ref idef = catalog.items[cidx]
+        if not idef.consumable:
+            return False
+        if self.remove_item(item_id, 1) <= 0:
+            return False
+        if idef.heal_hp > Float32(0.0):
+            combat.hp = min(combat.max_hp, combat.hp + idef.heal_hp)
+        if idef.restore_stamina > Float32(0.0):
+            combat.stamina = min(combat.max_stamina, combat.stamina + idef.restore_stamina)
+        if idef.damage_buff_sec > Float32(0.0) and idef.damage_buff_mult > Float32(0.0):
+            combat.damage_buff_mult = idef.damage_buff_mult
+            combat.damage_buff_sec = max(combat.damage_buff_sec, idef.damage_buff_sec)
+        return True
 
     def move_item(mut self, entry_idx: Int, new_x: Int, new_y: Int) -> Bool:
         """Moves `entries[entry_idx]` to `(new_x, new_y)` if bounds & non-overlap checks pass (`#095`)."""
@@ -603,11 +714,129 @@ struct GameplayCatalogResource(Resource, Movable):
         return -1
 
 
+def _hitbox_write_bin_slots(
+    world_addr: Int, entity: Entity, ent_to_slot_addr: Int, writer_addr: Int
+) -> Bool:
+    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
+    var ptr_opt = world.get_ptr[HitboxComponent](entity)
+    if not ptr_opt:
+        return False
+    var tmp = ptr_opt.value()[unsafe_offset=0].copy()
+    tmp.owner_slot = -1
+    if tmp.owner_entity != UInt64(0):
+        var oe = Entity.from_bits(tmp.owner_entity)
+        if world.is_alive(oe) and Int(oe.index) < len(ent_to_slot):
+            tmp.owner_slot = ent_to_slot[Int(oe.index)]
+            tmp.owner_entity = UInt64(0)
+    out.begin(HitboxComponent.SCHEMA_FOURCC, HitboxComponent.SCHEMA_VERSION)
+    tmp.write_bin(out)
+    out.end()
+    return True
+
+
+def _hitbox_write_json_slots(
+    world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
+) -> Bool:
+    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
+    var ptr_opt = world.get_ptr[HitboxComponent](entity)
+    if not ptr_opt:
+        return False
+    ref hb = ptr_opt.value()[unsafe_offset=0]
+    var o_slot = -1
+    if hb.owner_entity != UInt64(0):
+        var oe = Entity.from_bits(hb.owner_entity)
+        if world.is_alive(oe) and Int(oe.index) < len(ent_to_slot):
+            o_slot = ent_to_slot[Int(oe.index)]
+    s_out = hb.write_json_with_slot(o_slot)
+    return True
+
+
+def _hitbox_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
+    ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    var hb_opt = world.get_ptr_mut[HitboxComponent](entity)
+    if not hb_opt:
+        return
+    ref hb = hb_opt.value()[unsafe_offset=0]
+    if hb.owner_slot >= 0 and hb.owner_slot < len(spawned):
+        hb.owner_entity = spawned[hb.owner_slot].to_bits()
+        hb.owner_slot = -1
+
+
+def _hurtbox_write_bin_slots(
+    world_addr: Int, entity: Entity, ent_to_slot_addr: Int, writer_addr: Int
+) -> Bool:
+    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref out = Pointer[BlobWriter, MutAnyOrigin](unsafe_from_address=writer_addr)[unsafe_offset=0]
+    var ptr_opt = world.get_ptr[HurtboxComponent](entity)
+    if not ptr_opt:
+        return False
+    var tmp = ptr_opt.value()[unsafe_offset=0].copy()
+    tmp.owner_slot = -1
+    if tmp.owner_entity != UInt64(0):
+        var oe = Entity.from_bits(tmp.owner_entity)
+        if world.is_alive(oe) and Int(oe.index) < len(ent_to_slot):
+            tmp.owner_slot = ent_to_slot[Int(oe.index)]
+            tmp.owner_entity = UInt64(0)
+    out.begin(HurtboxComponent.SCHEMA_FOURCC, HurtboxComponent.SCHEMA_VERSION)
+    tmp.write_bin(out)
+    out.end()
+    return True
+
+
+def _hurtbox_write_json_slots(
+    world_addr: Int, entity: Entity, ent_to_slot_addr: Int, str_out_addr: Int
+) -> Bool:
+    ref world = Pointer[World, ImmutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref ent_to_slot = Pointer[List[Int], ImmutAnyOrigin](unsafe_from_address=ent_to_slot_addr)[unsafe_offset=0]
+    ref s_out = Pointer[String, MutAnyOrigin](unsafe_from_address=str_out_addr)[unsafe_offset=0]
+    var ptr_opt = world.get_ptr[HurtboxComponent](entity)
+    if not ptr_opt:
+        return False
+    ref hrt = ptr_opt.value()[unsafe_offset=0]
+    var o_slot = -1
+    if hrt.owner_entity != UInt64(0):
+        var oe = Entity.from_bits(hrt.owner_entity)
+        if world.is_alive(oe) and Int(oe.index) < len(ent_to_slot):
+            o_slot = ent_to_slot[Int(oe.index)]
+    s_out = hrt.write_json_with_slot(o_slot)
+    return True
+
+
+def _hurtbox_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: Int):
+    ref world = Pointer[World, MutAnyOrigin](unsafe_from_address=world_addr)[unsafe_offset=0]
+    ref spawned = Pointer[List[Entity], ImmutAnyOrigin](unsafe_from_address=spawned_addr)[unsafe_offset=0]
+    var hrt_opt = world.get_ptr_mut[HurtboxComponent](entity)
+    if not hrt_opt:
+        return
+    ref hrt = hrt_opt.value()[unsafe_offset=0]
+    if hrt.owner_slot >= 0 and hrt.owner_slot < len(spawned):
+        hrt.owner_entity = spawned[hrt.owner_slot].to_bits()
+        hrt.owner_slot = -1
+
+
 def register_gameplay_codecs(mut reg: ComponentRegistry):
-    """Registers all `flint.gameplay` `SerializableComponent` codecs into Flint's `ComponentRegistry`."""
+    """Registers all `flint.gameplay` `SerializableComponent` codecs into Flint's `ComponentRegistry`,
+    including save/load entity-slot remapping hooks for `HitboxComponent.owner_entity` &
+    `HurtboxComponent.owner_entity` (`#095`)."""
     reg.register[CombatStateComponent]()
     reg.register[HitboxComponent]()
+    reg.set_slot_hooks[HitboxComponent](
+        _hitbox_write_bin_slots,
+        _hitbox_write_json_slots,
+        _hitbox_resolve_slots,
+    )
     reg.register[HurtboxComponent]()
+    reg.set_slot_hooks[HurtboxComponent](
+        _hurtbox_write_bin_slots,
+        _hurtbox_write_json_slots,
+        _hurtbox_resolve_slots,
+    )
     reg.register[QuestLogComponent]()
     reg.register[InventoryComponent]()
     reg.register[DialogueRunnerComponent]()

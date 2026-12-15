@@ -27,6 +27,7 @@ from flint.app import (
     STAGE_UPDATE,
 )
 from flint.app.game_runtime import GamePresentPlugin, GamePresentStateResource
+from flint.app.hot_reload import HotReloadTrustPolicy, HotReloadTrustPolicyResource
 from flint.app.window_plugin import WindowPlugin, WindowStateResource
 from flint.anim.pose import decompose_trs
 from flint.assets.city_gis import (
@@ -149,9 +150,19 @@ from flint.procedural.botany import (
     SPECIES_FOLIAGE_PALM,
     species_profile_for_biome_role,
 )
-from flint.procedural.foliage import EcologyBatchRenderer
+from flint.procedural.foliage import (
+    EcologyBatchRenderer,
+    bake_conifer_needle_sprig_512,
+    bake_fissured_bark_256,
+    bake_oak_leaf_sprig_512,
+    bake_palm_frond_512,
+)
 from flint.procedural.forest_succession import PLANT_LOD_DISSOLVE, PLANT_LOD_IMPOSTOR
-from flint.render.octa_impostor import dir_to_hemi_oct
+from flint.render.octa_impostor import (
+    OctaImpostorAtlas,
+    bake_octa_impostor_atlas,
+    dir_to_hemi_oct,
+)
 from flint.procedural.grammar_wfc import (
     WfcGrid3D,
     WfcSolveResult,
@@ -3606,6 +3617,61 @@ def _clear_ecology_stream_entities(
     eco.impostor_draws.clear()
 
 
+def _ecology_impostor_sprig_atlas(
+    prof: BotanySpeciesProfile,
+) -> Tuple[List[UInt32], Int, Int]:
+    """Extracts the species-matched `(rgba, w, h)` sprig alpha-mask atlas for octahedral impostor baking (`#079`)."""
+    if prof.foliage_style == SPECIES_FOLIAGE_CONIFER:
+        var c = bake_conifer_needle_sprig_512()
+        return (c[0].copy(), 512, 512)
+    if prof.foliage_style == SPECIES_FOLIAGE_PALM:
+        var p = bake_palm_frond_512()
+        return (p[0].copy(), 512, 512)
+    var o = bake_oak_leaf_sprig_512()
+    return (o[0].copy(), 512, 512)
+
+
+def _ecology_impostor_bark_atlas() -> Tuple[List[UInt32], Int, Int]:
+    """Extracts the `(rgba, w, h)` bark albedo atlas for octahedral impostor trunk baking (`#079`)."""
+    var b = bake_fissured_bark_256()
+    return (b[0].copy(), 256, 256)
+
+
+def _bake_ecology_impostor_for_species(
+    combined_tree: NativeMesh,
+    prof: BotanySpeciesProfile,
+    grid_n: Int = 8,
+    cell_res: Int = 64,
+    name: String = "ecology_impostor",
+) -> OctaImpostorAtlas:
+    """Bakes a species-matched octahedral impostor atlas with prepared sprig atlas extraction (`#079`).
+    Note: `v19-int` wires `albedo_atlas_rgba=sprig[0], atlas_w=sprig[1], atlas_h=sprig[2]` into
+    `bake_octa_impostor_atlas` once `v19-A` lands."""
+    var sprig = _ecology_impostor_sprig_atlas(prof)
+    _ = len(sprig[0])
+    _ = sprig[1]
+    _ = sprig[2]
+    return bake_octa_impostor_atlas(
+        combined_tree,
+        grid_n=grid_n,
+        cell_res=cell_res,
+        name=name,
+        base_color=prof.leaf_outer_color,
+    )
+
+
+def _stage3d_sketch_host_trust_policy(
+    workspace_root: String = ".", stage_dir: String = ""
+) -> HotReloadTrustPolicy:
+    """Builds a fail-closed `HotReloadTrustPolicy` scoped via `add_standard_plugin_roots` (`#025`)
+    so `Stage3D` / `Stage3DSketchHost` never widen plugin trust to raw workspace root `"."`."""
+    var pol = HotReloadTrustPolicy(enabled=True)
+    pol.add_standard_plugin_roots(workspace_root)
+    if stage_dir.byte_length() > 0:
+        pol.add_trusted_root(stage_dir)
+    return pol^
+
+
 def _ensure_ecology_materials(
     mut eco: _EcologyStreamEntry,
     mut renderer: ScalableRenderer,
@@ -4354,6 +4420,14 @@ struct Stage3D(Movable, TextureUploadTarget, StagePropStore):
         var gp_opt = self.app.resources.get_ptr_mut[GamePresentStateResource]()
         if gp_opt:
             gp_opt.value()[unsafe_offset=0].primitives_registered = True
+
+        if not self.app.resources.has[HotReloadTrustPolicyResource]():
+            self.app.insert_resource[HotReloadTrustPolicyResource](
+                HotReloadTrustPolicyResource(
+                    policy=_stage3d_sketch_host_trust_policy(),
+                    release_enforced=False,
+                )
+            )
 
         var pack_path = env_value("FLINT_ASSET_PACK")
         if not pack_path:

@@ -15,7 +15,7 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.assets.json import parse_json
 from flint.assets.model import NativeMesh
 from flint.devtools.tweaks import TweakPanel
-from flint.ecs.world import World
+from flint.ecs.world import Entity, World
 from flint.scene.scene import ComponentRegistry
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.physics.bvh import Bvh8MeshCollider
@@ -70,6 +70,7 @@ from flint.gameplay import (
     DialogueNode,
     DialogueRunner,
     DialogueRunnerComponent,
+    EQUIP_SLOT_ARMOR,
     EQUIP_SLOT_WEAPON,
     GameplayCatalogResource,
     GameplayCondition,
@@ -92,6 +93,7 @@ from flint.gameplay import (
     register_gameplay_codecs,
     step_combat_tick,
 )
+from flint.gameplay.plugin import use_consumable_item
 from flint.app.engine_app import AppConfig, EngineApp
 from flint.narrative.kit import (
     compile_dialogue_json_to_catalog,
@@ -1021,6 +1023,250 @@ def test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions() r
     print("[PASS] test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions")
 
 
+def test_v19f_swept_combat_guard_parry_equipment_and_save_remap() raises:
+    # 1. #095 Swept-capsule anti-tunneling & blade-segment combat hit evaluation
+    var att_cs = CombatStateComponent(max_hp=100.0, max_poise=50.0, team=1)
+    var def_cs = CombatStateComponent(max_hp=100.0, max_poise=60.0, team=2)
+    var hb = HitboxComponent()
+    hb.active = True
+    hb.attack_id = UInt64(901)
+    hb.team = 1
+    hb.radius = Float32(0.25)
+    hb.base_damage = Float32(20.0)
+    hb.poise_damage = Float32(20.0)
+    var hurt = HurtboxComponent(enabled=True, local_offset=Vec3(0.0, 0.0, 0.0), radius=Float32(0.25))
+
+    # Fast blade swings from z=-2.0 to z=+2.0 past defender at z=0.0: static check tunnels (misses), swept hits!
+    var miss_static = evaluate_combat_hit(
+        hb, Vec3(0.0, 1.0, 2.0), att_cs, hurt, Vec3(0.0, 1.0, 0.0), def_cs, 1, 2
+    )
+    assert_false(miss_static[0], "static point check must miss fast tunneling hitbox")
+    var hit_swept = evaluate_combat_hit(
+        hb,
+        Vec3(0.0, 1.0, 2.0),
+        att_cs,
+        hurt,
+        Vec3(0.0, 1.0, 0.0),
+        def_cs,
+        1,
+        2,
+        prev_hitbox_world_pos=Vec3(0.0, 1.0, -2.0),
+        use_swept_hitbox=True,
+    )
+    assert_true(hit_swept[0], "swept-capsule anti-tunneling must catch fast swing across hurtbox")
+    assert_true(abs(hit_swept[1].final_damage - Float32(20.0)) < Float32(0.01))
+
+    # Blade-segment check: hilt at z=0.0, tip at z=2.2 hits target at z=1.9
+    hb.attack_id = UInt64(902)
+    def_cs.iframe_ticks = 0
+    var hit_blade = evaluate_combat_hit(
+        hb,
+        Vec3(0.0, 1.0, 0.0),
+        att_cs,
+        hurt,
+        Vec3(0.0, 1.0, 1.9),
+        def_cs,
+        1,
+        2,
+        hitbox_world_tip=Vec3(0.0, 1.0, 2.2),
+        use_blade_segment=True,
+    )
+    assert_true(hit_blade[0], "blade-segment check must hit target along hilt->tip capsule")
+    assert_true(abs(def_cs.hp - Float32(60.0)) < Float32(0.01))
+
+    # 2. #095 Guard partial block mitigation & perfect parry stun/zero-damage
+    def_cs.iframe_ticks = 0
+    def_cs.start_guard(parry_window_sec=Float32(0.18))
+    hb.attack_id = UInt64(903)
+    var parry_res = evaluate_combat_hit(
+        hb, Vec3(0.0, 1.0, 0.0), att_cs, hurt, Vec3(0.0, 1.0, 0.1), def_cs, 1, 2
+    )
+    assert_true(parry_res[0], "parry must emit a DamageEvent")
+    assert_true(parry_res[1].was_parried, "hit during parry window must set was_parried=True")
+    assert_true(parry_res[1].was_blocked, "perfect parry counts as a blocked hit")
+    assert_true(abs(parry_res[1].final_damage) < Float32(1.0e-5), "perfect parry must deal zero damage")
+    assert_true(abs(def_cs.hp - Float32(60.0)) < Float32(0.01), "defender HP must be untouched on parry")
+    assert_true(att_cs.is_staggered and att_cs.stagger_ticks > 0, "perfect parry must stagger attacker")
+
+    # Expire parry window while continuing to guard -> partial block mitigation (default 0.65 -> 35% dmg = 7.0)
+    for _ in range(15):
+        step_combat_tick(def_cs, Float32(1.0 / 60.0))
+        step_combat_tick(att_cs, Float32(1.0 / 60.0))
+    assert_true(def_cs.guarding and def_cs.parry_window_sec <= Float32(0.0))
+    att_cs.is_staggered = False
+    att_cs.stagger_ticks = 0
+    def_cs.iframe_ticks = 0
+    hb.attack_id = UInt64(904)
+    var block_res = evaluate_combat_hit(
+        hb, Vec3(0.0, 1.0, 0.0), att_cs, hurt, Vec3(0.0, 1.0, 0.1), def_cs, 1, 2
+    )
+    assert_true(block_res[0])
+    assert_true(block_res[1].was_blocked and not block_res[1].was_parried)
+    assert_true(
+        abs(block_res[1].final_damage - Float32(7.0)) < Float32(0.05),
+        "guarding with 65% mitigation must reduce 20 dmg to 7 dmg",
+    )
+
+    # 3. #095 Live GameplayPlugin equipment linkage (weapon bonus + armor mitigation) & use_consumable_item
+    var app = EngineApp(AppConfig(headless=True))
+    var gp = GameplayPlugin()
+    gp.build(app)
+
+    var cat = ItemCatalog()
+    cat.register(
+        ItemDef.make(
+            10,
+            "Greatsword",
+            max_stack=1,
+            grid_w=2,
+            grid_h=1,
+            weight=5.0,
+            equip_slot=EQUIP_SLOT_WEAPON,
+            weapon_damage_bonus=Float32(15.0),
+        )
+    )
+    cat.register(
+        ItemDef.make(
+            11,
+            "PlateMail",
+            max_stack=1,
+            grid_w=2,
+            grid_h=2,
+            weight=12.0,
+            equip_slot=EQUIP_SLOT_ARMOR,
+            armor_mitigation=Float32(0.25),
+        )
+    )
+    cat.register(
+        ItemDef.make(
+            12,
+            "BattleElixir",
+            max_stack=5,
+            grid_w=1,
+            grid_h=1,
+            weight=0.5,
+            heal_hp=Float32(25.0),
+            restore_stamina=Float32(30.0),
+            damage_buff_mult=Float32(1.5),
+            damage_buff_sec=Float32(1.0),
+            consumable=True,
+        )
+    )
+    app.resources.get_ptr_mut[GameplayCatalogResource]().value()[unsafe_offset=0].items = cat.copy()
+
+    var attacker = app.world.spawn()
+    var a_cs = CombatStateComponent(max_hp=100.0, max_poise=50.0, team=1)
+    a_cs.hp = Float32(60.0)
+    a_cs.stamina = Float32(40.0)
+    a_cs.is_attacking = True
+    a_cs.attack_tick = 5
+    var a_inv = InventoryComponent(8, 6, 100.0)
+    assert_equal(a_inv.add_item(cat, 10, 1), 1)
+    assert_true(a_inv.equip_item(cat, 10))
+    assert_equal(a_inv.add_item(cat, 12, 1), 1)
+    assert_true(abs(a_inv.equip_weapon_bonus(cat) - Float32(15.0)) < Float32(0.01))
+    _ = app.world.insert[CombatStateComponent](attacker, a_cs^)
+    _ = app.world.insert[InventoryComponent](attacker, a_inv^)
+    _ = app.world.insert[GlobalTransform](attacker, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 0.0, 0.0))))
+
+    var blade_e = app.world.spawn()
+    var blade_hb = HitboxComponent()
+    blade_hb.active = True
+    blade_hb.owner_entity = attacker.to_bits()
+    blade_hb.attack_id = UInt64(950)
+    blade_hb.team = 1
+    blade_hb.local_offset = Vec3(0.0, 0.0, 0.0)
+    blade_hb.tip_offset = Vec3(0.0, 0.0, 1.8)
+    blade_hb.radius = Float32(0.25)
+    blade_hb.base_damage = Float32(20.0)
+    blade_hb.poise_damage = Float32(15.0)
+    blade_hb.active_start_tick = 0
+    blade_hb.active_end_tick = 20
+    _ = app.world.insert[HitboxComponent](blade_e, blade_hb^)
+    _ = app.world.insert[GlobalTransform](blade_e, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 1.0, 0.0))))
+
+    var defender = app.world.spawn()
+    var d_cs = CombatStateComponent(max_hp=100.0, max_poise=80.0, team=2)
+    var d_inv = InventoryComponent(8, 6, 100.0)
+    assert_equal(d_inv.add_item(cat, 11, 1), 1)
+    assert_true(d_inv.equip_item(cat, 11))
+    assert_true(abs(d_inv.equip_armor_mitigation(cat) - Float32(0.25)) < Float32(0.01))
+    _ = app.world.insert[CombatStateComponent](defender, d_cs^)
+    _ = app.world.insert[InventoryComponent](defender, d_inv^)
+    _ = app.world.insert[GlobalTransform](defender, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 0.0, 1.5))))
+
+    var hurt_e = app.world.spawn()
+    _ = app.world.insert[HurtboxComponent](
+        hurt_e,
+        HurtboxComponent(
+            enabled=True,
+            local_offset=Vec3(0.0, 0.0, 0.0),
+            radius=Float32(0.3),
+            damage_multiplier=Float32(1.0),
+            poise_multiplier=Float32(1.0),
+            owner_entity=defender.to_bits(),
+        ),
+    )
+    _ = app.world.insert[GlobalTransform](hurt_e, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 1.0, 1.5))))
+
+    # Consume BattleElixir via GameplayPlugin helper
+    assert_true(use_consumable_item(app.world, attacker, cat, 12))
+    assert_equal(app.world.get_ptr[InventoryComponent](attacker).value()[unsafe_offset=0].count_item(12), 0)
+    assert_true(abs(app.world.get_ptr[CombatStateComponent](attacker).value()[unsafe_offset=0].hp - Float32(85.0)) < Float32(0.01))
+    assert_true(abs(app.world.get_ptr[CombatStateComponent](attacker).value()[unsafe_offset=0].stamina - Float32(70.0)) < Float32(0.01))
+    assert_true(abs(app.world.get_ptr[CombatStateComponent](attacker).value()[unsafe_offset=0].damage_buff_mult - Float32(1.5)) < Float32(0.01))
+
+    # Step 1 frame: (base 20 + weapon 15) * buff 1.5 * (1 - armor 0.25) = 39.375 damage!
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var def_hp_after = app.world.get_ptr[CombatStateComponent](defender).value()[unsafe_offset=0].hp
+    assert_true(
+        abs(def_hp_after - (Float32(100.0) - Float32(39.375))) < Float32(0.05),
+        "live combat must combine equip_weapon_bonus + damage_buff_mult + equip_armor_mitigation",
+    )
+
+    # 4. #095 HitboxComponent.owner_entity & HurtboxComponent.owner_entity remapped across SaveSlotManager save/load!
+    var reg = ComponentRegistry()
+    register_gameplay_codecs(reg)
+    var sm = SaveSlotManager()
+    assert_true(sm.save_world_slot("slot_v19f", app.world, reg, label="v19f_remap", tick=100))
+
+    # Load into a fresh world with 3 pre-spawned dummy entities so EVERY loaded Entity gets shifted bits!
+    var w2 = World()
+    _ = w2.spawn()
+    _ = w2.spawn()
+    _ = w2.spawn()
+    var old_att_bits = attacker.to_bits()
+    var old_def_bits = defender.to_bits()
+    var loaded = sm.load_world_slot("slot_v19f", w2, reg, clear_existing=False)
+    ref loaded_ents = loaded[1]
+
+    var hb_checked = 0
+    var hurt_checked = 0
+    for i in range(len(loaded_ents)):
+        var e = loaded_ents[i]
+        var hb_p = w2.get_ptr[HitboxComponent](e)
+        if hb_p:
+            var remapped_owner = hb_p.value()[unsafe_offset=0].owner_entity
+            assert_true(remapped_owner != UInt64(0), "remapped HitboxComponent.owner_entity must be non-zero")
+            assert_true(remapped_owner != old_att_bits, "remapped HitboxComponent.owner_entity must NOT keep stale pre-save bits")
+            var oe = Entity.from_bits(remapped_owner)
+            assert_true(w2.is_alive(oe) and w2.has[CombatStateComponent](oe), "remapped Hitbox owner must point to live CombatStateComponent")
+            assert_equal(w2.get_ptr[CombatStateComponent](oe).value()[unsafe_offset=0].team, 1)
+            hb_checked += 1
+        var hu_p = w2.get_ptr[HurtboxComponent](e)
+        if hu_p:
+            var remapped_def = hu_p.value()[unsafe_offset=0].owner_entity
+            assert_true(remapped_def != UInt64(0), "remapped HurtboxComponent.owner_entity must be non-zero")
+            assert_true(remapped_def != old_def_bits, "remapped HurtboxComponent.owner_entity must NOT keep stale pre-save bits")
+            var de = Entity.from_bits(remapped_def)
+            assert_true(w2.is_alive(de) and w2.has[CombatStateComponent](de), "remapped Hurtbox owner must point to live CombatStateComponent")
+            assert_equal(w2.get_ptr[CombatStateComponent](de).value()[unsafe_offset=0].team, 2)
+            hurt_checked += 1
+    assert_equal(hb_checked, 1)
+    assert_equal(hurt_checked, 1)
+    print("[PASS] test_v19f_swept_combat_guard_parry_equipment_and_save_remap")
+
+
 def main() raises:
     test_terrain_erosion_and_spline_carving()
     test_wfc_backtracking_and_split_grammar()
@@ -1032,4 +1278,5 @@ def main() raises:
     test_portal_diffraction_and_partitioned_convolution()
     test_biome_and_vehicle_soundscapes()
     test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions()
+    test_v19f_swept_combat_guard_parry_equipment_and_save_remap()
     print("ALL BET H WORLDS, GAMEPLAY, PARKOUR, DESTRUCTION & SPATIAL AUDIO TESTS PASSED!")

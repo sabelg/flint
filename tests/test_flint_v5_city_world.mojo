@@ -34,7 +34,7 @@ from flint.net.ws_transport import (
     tls13_wrap_record,
 )
 from flint.physics.world import PhysicsWorld
-from flint.platform.os import close_fd
+from flint.platform.os import close_fd, make_dirs, remove_file, write_bytes
 from flint.procedural.arch_kit import (
     CGA_FACADE_SHELL_Z_BIAS_M,
     CGA_FACADE_WALL_OUTER_OFFSET_M,
@@ -42,6 +42,12 @@ from flint.procedural.arch_kit import (
     CGA_FACADE_WINDOWBOX_OFFSET_M,
 )
 from flint.procedural.biome_scatter import BiomeInstance, BiomeLayerRule, BiomeScatterGraph, BiomeScatterResult
+from flint.app.hot_reload import HotReloadTrustPolicyResource
+from flint.procedural.botany import (
+    SPECIES_FOLIAGE_CONIFER,
+    SPECIES_FOLIAGE_PALM,
+    species_profile_for_biome_role,
+)
 from flint.procedural.foliage import (
     EcologyBatchRenderer,
     eval_foliage_lod_dither_fade,
@@ -77,7 +83,11 @@ from flint.sketch.stage import (
     StageStateResource,
     _EcologyStreamEntry,
     _TileHttpCache,
+    _bake_ecology_impostor_for_species,
+    _ecology_impostor_bark_atlas,
+    _ecology_impostor_sprig_atlas,
     _fetch_3dtiles_http_range,
+    _stage3d_sketch_host_trust_policy,
     _tcp_recv_tls_record,
     _tcp_send_all,
     _update_ecology_stream,
@@ -991,6 +1001,90 @@ def test_v17f_block_lod_diagonal_shade_tint_zero_clone_and_scatter_biome() raise
     stage.app.shutdown()
 
 
+def test_v19f_ecology_impostor_sprig_atlas_and_stage_trust_roots() raises:
+    # 1. #079 Ecology impostor sprig/bark atlas extraction & species impostor bake helper
+    var oak_prof = species_profile_for_biome_role("temperate", 0)
+    var oak_atlas = _ecology_impostor_sprig_atlas(oak_prof)
+    assert_equal(oak_atlas[1], 512)
+    assert_equal(oak_atlas[2], 512)
+    assert_equal(len(oak_atlas[0]), 512 * 512)
+    var oak_opaque = 0
+    var oak_trans = 0
+    for i in range(len(oak_atlas[0])):
+        var alpha = (oak_atlas[0][i] >> UInt32(24)) & UInt32(0xFF)
+        if alpha >= UInt32(128):
+            oak_opaque += 1
+        else:
+            oak_trans += 1
+    assert_true(oak_opaque > 1000 and oak_trans > 1000, "oak sprig atlas must have alpha cutout silhouette")
+
+    var con_prof = oak_prof.copy()
+    con_prof.foliage_style = SPECIES_FOLIAGE_CONIFER
+    var con_atlas = _ecology_impostor_sprig_atlas(con_prof)
+    assert_equal(con_atlas[1], 512)
+    assert_equal(con_atlas[2], 512)
+    assert_equal(len(con_atlas[0]), 512 * 512)
+
+    var palm_prof = oak_prof.copy()
+    palm_prof.foliage_style = SPECIES_FOLIAGE_PALM
+    var palm_atlas = _ecology_impostor_sprig_atlas(palm_prof)
+    assert_equal(palm_atlas[1], 512)
+    assert_equal(palm_atlas[2], 512)
+    assert_equal(len(palm_atlas[0]), 512 * 512)
+
+    var bark_atlas = _ecology_impostor_bark_atlas()
+    assert_equal(bark_atlas[1], 256)
+    assert_equal(bark_atlas[2], 256)
+    assert_equal(len(bark_atlas[0]), 256 * 256)
+
+    var tree_mesh = box(Float32(2.0), Float32(4.0), Float32(2.0))
+    var imp = _bake_ecology_impostor_for_species(tree_mesh, oak_prof, grid_n=4, cell_res=16)
+    assert_equal(imp.grid_n, 4)
+    assert_equal(imp.cell_res, 16)
+    assert_equal(len(imp.albedo_ao), 64 * 64)
+    assert_true(imp.covered_texels > 0, "baked species impostor atlas must have non-empty covered texels")
+
+    # 2. #025 Stage3DSketchHost standard plugin roots trust policy (`add_standard_plugin_roots`)
+    var ws_root = "/tmp/flint_v19f_trust_" + String(external_call["getpid", Int32]())
+    _ = make_dirs(ws_root + "/build")
+    _ = make_dirs(ws_root + "/plugins")
+    var dummy_so = List[UInt8](length=4, fill=UInt8(0x7F))
+    var ok_build_so = ws_root + "/build/sketch_guest.so"
+    var ok_plug_so = ws_root + "/plugins/demo.so"
+    var bad_root_so = ws_root + "/untrusted.so"
+    assert_true(write_bytes(ok_build_so, dummy_so))
+    assert_true(write_bytes(ok_plug_so, dummy_so))
+    assert_true(write_bytes(bad_root_so, dummy_so))
+
+    var pol = _stage3d_sketch_host_trust_policy(ws_root)
+    assert_true(pol.is_enforced(), "Stage3D sketch host trust policy must enforce standard plugin roots")
+    assert_true(pol.verify_source_path(ok_build_so)[0], "build/ plugin root must be allowed")
+    assert_true(pol.verify_source_path(ok_plug_so)[0], "plugins/ root must be allowed")
+    assert_false(pol.verify_source_path(bad_root_so)[0], "unscoped workspace root plugin must be rejected")
+    assert_false(pol.verify_source_path("/tmp/untrusted.so")[0], "/tmp plugin outside standard roots must be rejected")
+    _ = remove_file(ok_build_so)
+    _ = remove_file(ok_plug_so)
+    _ = remove_file(bad_root_so)
+
+    var stage = Stage3D(width=64, height=64, headless=True, tier=0)
+    var tp_opt = stage.app.resources.get_ptr[HotReloadTrustPolicyResource]()
+    assert_true(Bool(tp_opt), "Stage3D must install scoped HotReloadTrustPolicyResource")
+    ref stage_pol = tp_opt.value()[unsafe_offset=0].policy
+    assert_true(stage_pol.is_enforced())
+    assert_true(len(stage_pol.trusted_roots) >= 5, "Stage3D must register standard plugin roots")
+    var has_build_root = False
+    var has_plugins_root = False
+    for ri in range(len(stage_pol.trusted_roots)):
+        assert_true(stage_pol.trusted_roots[ri] != ".", "Stage3D must NEVER widen trust to raw '.'")
+        if stage_pol.trusted_roots[ri] == "build":
+            has_build_root = True
+        elif stage_pol.trusted_roots[ri] == "plugins":
+            has_plugins_root = True
+    assert_true(has_build_root and has_plugins_root)
+    assert_false(stage_pol.verify_source_path("/tmp/untrusted.so")[0])
+    stage.app.shutdown()
+
+
 def main() raises:
     test_wgs84_enu_and_gis_parsers()
     test_2559_building_scale_and_twilight_facades()
@@ -1001,4 +1095,5 @@ def main() raises:
     test_v14f_terrain_eviction_morph_and_clipped_windowboxes()
     test_v16f_terrain_diagonal_zero_ecology_leak_and_guest_bridge()
     test_v17f_block_lod_diagonal_shade_tint_zero_clone_and_scatter_biome()
-    print("[PASS] test_flint_v5_city_world (9/9 tests)")
+    test_v19f_ecology_impostor_sprig_atlas_and_stage_trust_roots()
+    print("[PASS] test_flint_v5_city_world (10/10 tests)")

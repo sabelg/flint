@@ -14,6 +14,7 @@ from flint.assets.draco import (
     decode_draco_mesh,
     decode_draco_raw,
     encode_draco_mesh,
+    encode_draco_mesh_with_remap,
 )
 from flint.assets.flpk_v3 import AssetMeta, AssetUuid
 from flint.assets.glb_native import parse_native_glb, parse_native_glb_with_pool
@@ -35,6 +36,7 @@ from flint.assets.ktx2 import (
 from flint.assets.model import NativeCamera, NativeLight, NativeMesh, NativeModel, NativeNode, NativeTexture
 from flint.assets.retopo_bake import RetopoConfig, retopo_mesh
 from flint.assets.server import AssetServer, CookedTextureAsset
+from flint.assets.watcher import AssetWatcher
 from flint.assets.uv_unwrap import uv_report
 from flint.app.hot_reload import HotReloadTrustPolicy
 from flint.physics.plugin import (
@@ -855,9 +857,10 @@ def test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases() raises:
     assert_true(len(skin_glb) > 64)
     var rt_skin = parse_native_glb(skin_glb)
     assert_equal(len(rt_skin.meshes), 1)
-    assert_equal(rt_skin.meshes[0].vertex_count(), bvc)
-    assert_equal(len(rt_skin.meshes[0].joints), bvc * 4)
-    assert_equal(len(rt_skin.meshes[0].weights), bvc * 4)
+    var rt_vc = rt_skin.meshes[0].vertex_count()
+    assert_true(rt_vc >= bvc and rt_vc == len(rt_skin.meshes[0].indices))
+    assert_equal(len(rt_skin.meshes[0].joints), rt_vc * 4)
+    assert_equal(len(rt_skin.meshes[0].weights), rt_vc * 4)
 
     # 2. #068 AssetDepGraph internal `assets/` prefix alias normalization across multi-hop transitive chains
     var dg = AssetDepGraph()
@@ -960,6 +963,219 @@ def test_v18f_live_ktx2_bc7_parallel_cooker_and_glb() raises:
     pool.stop()
 
 
+def test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph() raises:
+    # 1. #065 Seam-aware Edgebreaker (`n_ad = 1`) + Parallelogram prediction + Canonicalized Octahedron normals
+    var cube = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var cube_seq = encode_draco_mesh(cube, pos_bits=14, norm_bits=10, uv_bits=12, use_edgebreaker=False)
+    var cube_eb = encode_draco_mesh(cube, pos_bits=14, norm_bits=10, uv_bits=12, use_edgebreaker=True)
+    assert_true(len(cube_eb) > 20 and len(cube_eb) < len(cube_seq), "seam-aware Edgebreaker + parallelogram + octa normals must beat sequential size")
+
+    var raw_cube = decode_draco_raw(cube_eb)
+    assert_true(raw_cube[0], "seam-aware Edgebreaker cube bitstream must decode")
+    assert_equal(raw_cube[1].encoder_method, DRACO_MESH_EDGEBREAKER)
+    assert_equal(raw_cube[1].attributes[0].num_entries, 8, "hard-edge cube must weld 24 split corners into 8 unique positions")
+    assert_equal(len(raw_cube[1].attributes[1].corner_to_value), 36, "normal attribute must use n_ad=1 seam corner table")
+    assert_equal(raw_cube[1].attributes[1].num_entries, 24, "normal seam table must preserve 24 split face corners")
+
+    var dec_cube = decode_draco_mesh(cube_eb)
+    assert_true(dec_cube[0])
+    ref dc = dec_cube[1]
+    assert_equal(len(dc.indices), 36)
+    # Every decoded corner must match an original cube corner in position, canonicalized octahedron normal, and UV
+    for ci in range(36):
+        var dv = dc.indices[ci]
+        var dp = Vec3(dc.positions[dv * 3], dc.positions[dv * 3 + 1], dc.positions[dv * 3 + 2])
+        var dn = Vec3(dc.normals[dv * 3], dc.normals[dv * 3 + 1], dc.normals[dv * 3 + 2])
+        var du = dc.texcoords[dv * 2]
+        var dv_uv = dc.texcoords[dv * 2 + 1]
+        var found = False
+        for ov in range(cube.vertex_count()):
+            var op = Vec3(cube.positions[ov * 3], cube.positions[ov * 3 + 1], cube.positions[ov * 3 + 2])
+            var on = Vec3(cube.normals[ov * 3], cube.normals[ov * 3 + 1], cube.normals[ov * 3 + 2])
+            var ou = cube.texcoords[ov * 2]
+            var ov_uv = cube.texcoords[ov * 2 + 1]
+            if (
+                (dp - op).length() < Float32(0.002)
+                and dp.length() > Float32(0.1)
+                and (dn.x * on.x + dn.y * on.y + dn.z * on.z) > Float32(0.995)
+                and abs(du - ou) < Float32(0.002)
+                and abs(dv_uv - ov_uv) < Float32(0.002)
+            ):
+                found = True
+                break
+        assert_true(found, "every seam-aware Edgebreaker + octa-normal corner must match original cube vertex")
+
+    # UV-seamed smooth sphere with Edgebreaker + parallelogram + octahedron normals
+    var sp = sphere(Float32(1.0), 8, True)
+    var sp_eb = encode_draco_mesh(sp, pos_bits=14, norm_bits=10, uv_bits=12, use_edgebreaker=True)
+    var sp_raw = decode_draco_raw(sp_eb)
+    assert_true(sp_raw[0] and sp_raw[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+    assert_true(sp_raw[1].attributes[0].num_entries < sp.vertex_count(), "UV-seamed sphere must weld duplicate seam positions")
+    var sp_dec = decode_draco_mesh(sp_eb)
+    assert_true(sp_dec[0] and len(sp_dec[1].indices) == len(sp.indices))
+
+    # Seam-aware Edgebreaker WITH Draco-embedded morph targets on hard-edge cube
+    var cube_m = box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var cm_vc = cube_m.vertex_count()
+    cube_m.morph_count = 1
+    cube_m.morph_positions = List[Float32](capacity=cm_vc * 3)
+    for vi in range(cm_vc):
+        cube_m.morph_positions.append(cube_m.positions[vi * 3] * Float32(0.2))
+        cube_m.morph_positions.append(cube_m.positions[vi * 3 + 1] * Float32(0.3))
+        cube_m.morph_positions.append(cube_m.positions[vi * 3 + 2] * Float32(-0.1))
+    var cm_eb = encode_draco_mesh(cube_m, use_edgebreaker=True)
+    var cm_dec = decode_draco_mesh(cm_eb)
+    assert_true(cm_dec[0] and cm_dec[1].morph_count == 1)
+    assert_equal(len(cm_dec[1].morph_positions), cm_dec[1].vertex_count() * 3)
+    for vi in range(cm_dec[1].vertex_count()):
+        var px = cm_dec[1].positions[vi * 3]
+        var py = cm_dec[1].positions[vi * 3 + 1]
+        var pz = cm_dec[1].positions[vi * 3 + 2]
+        assert_true(abs(cm_dec[1].morph_positions[vi * 3] - px * Float32(0.2)) < Float32(0.004))
+        assert_true(abs(cm_dec[1].morph_positions[vi * 3 + 1] - py * Float32(0.3)) < Float32(0.004))
+        assert_true(abs(cm_dec[1].morph_positions[vi * 3 + 2] - pz * Float32(-0.1)) < Float32(0.004))
+
+    # 2. #065 glb_writer Edgebreaker WITH glTF morph targets (morph_count > 0 no longer forces sequential!)
+    var tet = NativeMesh()
+    tet.positions = [
+        Float32(0.0), Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    tet.normals = [
+        Float32(-0.57735), Float32(-0.57735), Float32(-0.57735),
+        Float32(1.0), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(1.0),
+    ]
+    tet.texcoords = [
+        Float32(0.0), Float32(0.0),
+        Float32(1.0), Float32(0.0),
+        Float32(0.0), Float32(1.0),
+        Float32(1.0), Float32(1.0),
+    ]
+    tet.indices = [0, 2, 1, 0, 1, 3, 1, 2, 3, 2, 0, 3]
+    tet.morph_count = 1
+    tet.morph_positions = [
+        Float32(0.1), Float32(0.0), Float32(0.0),
+        Float32(0.0), Float32(0.2), Float32(0.0),
+        Float32(0.0), Float32(0.0), Float32(0.3),
+        Float32(-0.2), Float32(0.1), Float32(-0.1),
+    ]
+    tet.morph_normals = [
+        Float32(0.01), Float32(0.02), Float32(0.03),
+        Float32(0.04), Float32(0.05), Float32(0.06),
+        Float32(0.07), Float32(0.08), Float32(0.09),
+        Float32(0.10), Float32(0.11), Float32(0.12),
+    ]
+    var tet_enc_res = encode_draco_mesh_with_remap(tet, use_edgebreaker=True, allow_seams=False)
+    assert_equal(len(tet_enc_res[1]), 4)
+    var tet_raw = decode_draco_raw(tet_enc_res[0])
+    assert_true(tet_raw[0] and tet_raw[1].encoder_method == DRACO_MESH_EDGEBREAKER)
+
+    var morph_mdl = NativeModel()
+    morph_mdl.meshes.append(tet.copy())
+    var morph_glb = encode_native_glb_draco(morph_mdl, edgebreaker=True)
+    assert_true(len(morph_glb) > 64)
+    var rt_morph = parse_native_glb(morph_glb)
+    assert_equal(len(rt_morph.meshes), 1)
+    ref rm = rt_morph.meshes[0]
+    assert_equal(rm.vertex_count(), 4)
+    assert_equal(rm.morph_count, 1)
+    assert_equal(len(rm.morph_positions), 12)
+    assert_equal(len(rm.morph_normals), 12)
+    for dv in range(4):
+        var dp = Vec3(rm.positions[dv * 3], rm.positions[dv * 3 + 1], rm.positions[dv * 3 + 2])
+        var matched = -1
+        for ov in range(4):
+            var op = Vec3(tet.positions[ov * 3], tet.positions[ov * 3 + 1], tet.positions[ov * 3 + 2])
+            if (dp - op).length() < Float32(0.002):
+                matched = ov
+                break
+        assert_true(matched >= 0)
+        for c3 in range(3):
+            assert_true(
+                abs(rm.morph_positions[dv * 3 + c3] - tet.morph_positions[matched * 3 + c3]) < Float32(0.002),
+                "glb_writer must remap glTF morph_positions through Draco Edgebreaker vertex order",
+            )
+            assert_true(
+                abs(rm.morph_normals[dv * 3 + c3] - tet.morph_normals[matched * 3 + c3]) < Float32(0.002),
+                "glb_writer must remap glTF morph_normals through Draco Edgebreaker vertex order",
+            )
+
+    # 3. #068 Throttled `AssetWatcher.poll_throttled(now_sec)` (0.25s) & auto-persistent `dep_graph.save_bin`
+    var wroot = "/tmp/flint_v19f_watch_" + String(external_call["getpid", Int32]())
+    _ = make_dirs(wroot + "/sub")
+    var wpath = wroot + "/sub/rock.glb"
+    var m_a = NativeModel()
+    m_a.meshes.append(box(Float32(1.0), Float32(1.0), Float32(1.0)))
+    var glb_a = encode_native_glb(m_a)
+    assert_true(write_bytes(wpath, glb_a))
+
+    var w = AssetWatcher()
+    if w.fd >= 0:
+        close_fd(Int(w.fd))
+        w.fd = -1
+    w.enabled = True
+    w.extensions.append(".glb")
+    _ = w.watch_recursive(wroot)
+    var p0 = w.poll_throttled(10.0)
+    assert_equal(len(p0[0]), 0)
+    assert_equal(len(p0[1]), 0)
+    assert_equal(w.snapshot_scans, 1)
+
+    var m_b = NativeModel()
+    m_b.meshes.append(sphere(Float32(1.0), 8, True))
+    var glb_b = encode_native_glb(m_b)
+    assert_true(len(glb_b) != len(glb_a))
+    assert_true(write_bytes(wpath, glb_b))
+
+    # Within 0.25s window -> throttled (no scan, no events yet)
+    var p1 = w.poll_throttled(10.10)
+    assert_equal(len(p1[0]), 0)
+    assert_equal(len(p1[1]), 0)
+    assert_equal(w.snapshot_scans, 1, "poll_throttled must skip disk scan inside 0.25s window")
+    # Past 0.25s window -> scans and detects modified file!
+    var ev_mod = w.poll_throttled(10.30)
+    assert_equal(w.snapshot_scans, 2)
+    assert_equal(len(ev_mod[0]), 1)
+    assert_equal(ev_mod[0][0], "sub/rock.glb")
+    # Delete file -> detected after next 0.25s interval!
+    _ = remove_file(wpath)
+    var ev_del = w.poll_throttled(10.60)
+    assert_equal(w.snapshot_scans, 3)
+    assert_equal(len(ev_del[1]), 1)
+    assert_equal(ev_del[1][0], "sub/rock.glb")
+
+    # AssetServer live reload auto-persists `dep_graph.save_bin`
+    var cook_dir = wroot + "/cook_cache"
+    var dg_path = cook_dir + "/dep_graph.bin"
+    _ = make_dirs(cook_dir)
+    _ = remove_file(dg_path)
+    assert_true(write_bytes(wpath, glb_a))
+    var srv = AssetServer(enable_watcher=True)
+    if srv.watcher.fd >= 0:
+        close_fd(Int(srv.watcher.fd))
+        srv.watcher.fd = -1
+    srv.watcher.enabled = True
+    srv.set_cook_cache_dir(cook_dir)
+    _ = srv.watch_loose_directory(wroot)
+    var h_rock = srv.load_mesh("sub/rock.glb")
+    assert_true(srv.meshes.is_loaded(h_rock))
+    srv.dep_graph.add_edge("scenes/cave.flscn", "sub/rock.glb")
+    assert_true(write_bytes(wpath, glb_b))
+    var n_rel = srv.tick()
+    assert_true(n_rel >= 1, "AssetServer live reload must trigger through AssetWatcher.poll_throttled")
+    assert_true(srv.dep_graph_saves >= 1, "AssetServer must auto-persist dep_graph.save_bin on live reload")
+    var reloaded_dg = AssetDepGraph.load_bin(dg_path)
+    assert_equal(len(reloaded_dg.dependencies_of("scenes/cave.flscn")), 1)
+    assert_equal(reloaded_dg.dependencies_of("scenes/cave.flscn")[0], "sub/rock.glb")
+    _ = remove_file(wpath)
+    _ = remove_file(wpath + ".flmeta")
+    _ = remove_file(dg_path)
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -995,4 +1211,5 @@ def main() raises:
     test_v16f_draco_encode_glb_extras_and_watcher_poll()
     test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases()
     test_v18f_live_ktx2_bc7_parallel_cooker_and_glb()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph Draco, AssetDepGraph aliases, live KTX2/BC7 parallel cooker+GLB & shared material edits")
+    test_v19f_draco_parallelogram_octa_seams_morph_glb_and_watcher_dep_graph()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph/Parallelogram/Octa/Seams Draco, AssetWatcher.poll_throttled + dep_graph.save_bin, live KTX2/BC7 parallel cooker+GLB & shared material edits")

@@ -77,7 +77,7 @@ from flint.audio.qoa import decode_qoa
 from flint.audio.stream import StreamSourceInfo, probe_stream_region, probe_stream_source
 from flint.physics.bvh import Bvh8MeshCollider
 from flint.platform.audio import decode_wav
-from flint.platform.os import file_size, file_stamp, is_symlink, list_directory, open_read, os_opendir, read_bytes
+from flint.platform.os import file_size, is_symlink, list_directory, open_read, os_opendir, read_bytes
 from flint.platform.vulkan import (
     FORMAT_BC5_UNORM,
     FORMAT_BC6H_UFLOAT,
@@ -1154,9 +1154,8 @@ struct AssetServer(Resource, Movable):
     var dep_graph: AssetDepGraph
     var ddc_hits: Int
     var ddc_misses: Int
-    var _poll_stamps: Dict[String, Tuple[Int, Int]]
-    var _poll_seeded: Bool
     var poll_fallback_scans: Int
+    var dep_graph_saves: Int
 
     def __init__(
         out self,
@@ -1197,9 +1196,8 @@ struct AssetServer(Resource, Movable):
         )
         self.ddc_hits = 0
         self.ddc_misses = 0
-        self._poll_stamps = Dict[String, Tuple[Int, Int]]()
-        self._poll_seeded = False
         self.poll_fallback_scans = 0
+        self.dep_graph_saves = 0
 
     def __init__(out self, *, deinit move: Self):
         self.mounts = move.mounts^
@@ -1228,9 +1226,8 @@ struct AssetServer(Resource, Movable):
         self.dep_graph = move.dep_graph^
         self.ddc_hits = move.ddc_hits
         self.ddc_misses = move.ddc_misses
-        self._poll_stamps = move._poll_stamps^
-        self._poll_seeded = move._poll_seeded
         self.poll_fallback_scans = move.poll_fallback_scans
+        self.dep_graph_saves = move.dep_graph_saves
         if self.textures.evict_cb:
             self.textures.evict_ctx = Int(Pointer(to=self))
 
@@ -1467,70 +1464,29 @@ struct AssetServer(Resource, Movable):
             var lr = self.loose_root
             self._scan_loose_flmetas(lr, "")
 
-    def _scan_loose_file_stamps(
-        self,
-        cur_dir: String,
-        rel_prefix: String,
-        mut out: Dict[String, Tuple[Int, Int]],
-        depth: Int = 0,
-    ):
-        """Recursively snapshots `(mtime, size)` via `file_stamp` for non-inotify polling fallback (#068)."""
-        if depth >= 64 or cur_dir.byte_length() == 0:
-            return
-        var names = list_directory(cur_dir)
-        for name in names:
-            var full = (cur_dir + "/" + name) if cur_dir != "/" else ("/" + name)
-            if is_symlink(full):
-                continue
-            var rel = (rel_prefix + "/" + name) if rel_prefix.byte_length() > 0 else name
-            if _server_is_dir(full):
-                self._scan_loose_file_stamps(full, rel, out, depth + 1)
-            elif self.watcher._matches_ext(name):
-                var st = file_stamp(full)
-                if st[0] != 0 or st[1] != 0:
-                    out[rel] = st
-
-    def _poll_loose_fallback(mut self) -> Tuple[List[String], List[String]]:
-        """Pure-Mojo recursive `file_stamp` mtime/size-polling fallback when `AssetWatcher.fd < 0` (#068)."""
-        var changed = List[String]()
-        var deleted = List[String]()
-        if not self.watcher.enabled or self.watcher.fd >= 0 or self.loose_root.byte_length() == 0:
-            return (changed^, deleted^)
-        var cur = Dict[String, Tuple[Int, Int]]()
-        self._scan_loose_file_stamps(self.loose_root, "", cur)
-        self.poll_fallback_scans += 1
-        if not self._poll_seeded:
-            self._poll_stamps = cur^
-            self._poll_seeded = True
-            return (changed^, deleted^)
-        for item in cur.items():
-            var prev = self._poll_stamps.get(item.key)
-            if not prev or prev.value()[0] != item.value[0] or prev.value()[1] != item.value[1]:
-                changed.append(item.key)
-        for old_item in self._poll_stamps.items():
-            if not cur.get(old_item.key):
-                deleted.append(old_item.key)
-        self._poll_stamps = cur^
-        return (changed^, deleted^)
+    def persist_dep_graph(mut self) -> Bool:
+        """Persists `self.dep_graph` to `<cook_cache_dir>/dep_graph.bin` (`#068`)."""
+        if self.cook_cache_dir.byte_length() == 0:
+            return False
+        var ok = self.dep_graph.save_bin(self.cook_cache_dir + "/" + DEFAULT_DEP_GRAPH_FILE)
+        if ok:
+            self.dep_graph_saves += 1
+        return ok
 
     def watch_loose_directory(mut self, root_dir: String) -> Int:
-        """Registers `root_dir` for loose-asset fallback and recursive `inotify` (or `file_stamp` polling) live hot-reload."""
+        """Registers `root_dir` for loose-asset fallback and recursive `inotify` (or `AssetWatcher`
+        throttled `0.25s` `file_stamp` polling) live hot-reload (`#068`)."""
         var clean = root_dir
         while clean.byte_length() > 1 and clean.as_bytes()[clean.byte_length() - 1] == 47:
             var trimmed = String(clean[byte=0 : clean.byte_length() - 1])
             clean = trimmed^
         self.loose_root = clean
         self.index_loose_directory()
-        self._poll_stamps.clear()
-        self._poll_seeded = False
-        var watched = self.watcher.watch_recursive(clean)
-        if self.watcher.enabled and self.watcher.fd < 0 and clean.byte_length() > 0:
-            var seeded = Dict[String, Tuple[Int, Int]]()
-            self._scan_loose_file_stamps(clean, "", seeded)
-            self._poll_stamps = seeded^
-            self._poll_seeded = True
-            return max(1, len(self._poll_stamps))
-        return watched
+        self.watcher.fallback_roots.clear()
+        self.watcher.snapshot_stamps.clear()
+        self.watcher.snapshot_seeded = False
+        self.watcher.last_snapshot_poll_at = -1.0
+        return self.watcher.watch_recursive(clean)
 
     def _find_in_mounts_by_uuid(self, uuid: AssetUuid, sub_id: UInt16 = 0) -> Tuple[Int, Int]:
         var m_idx = len(self.mounts) - 1
@@ -3187,16 +3143,14 @@ struct AssetServer(Resource, Movable):
                             self.streamer.resident_min_mip[u.target_id] = u.sub_level
                         work_done += 1
 
-        # 2. Poll recursive `inotify` AssetWatcher (or `file_stamp` mtime/size fallback when `fd < 0`)
-        #    for live hot-reload + transitive dep invalidation + deletions.
+        # 2. Poll recursive `inotify` AssetWatcher (or throttled `0.25s` `file_stamp` snapshot diffing inside
+        #    `AssetWatcher.poll_throttled`) for live hot-reload + transitive dep invalidation + deletions (#068).
         # When a `JobPool` is attached, offload hot-reload I/O & DDC cooking onto worker threads!
-        var changed = self.watcher.poll_ready(now)
-        var fb_deleted = List[String]()
-        if self.watcher.enabled and self.watcher.fd < 0 and self.loose_root.byte_length() > 0:
-            var fb = self._poll_loose_fallback()
-            for fbi in range(len(fb[0])):
-                changed.append(fb[0][fbi])
-            fb_deleted = fb[1].copy()
+        var polled = self.watcher.poll_throttled(now)
+        self.poll_fallback_scans = self.watcher.snapshot_scans
+        var changed = polled[0].copy()
+        var deleted = polled[1].copy()
+        var dep_graph_dirty = False
         var reloaded_set = Dict[String, Bool]()
         for rel_p_raw in changed:
             var norm_p = normalize_asset_rel_path(rel_p_raw)
@@ -3208,6 +3162,7 @@ struct AssetServer(Resource, Movable):
                 self.dep_graph.clear_asset(rel_p)
                 if full_changed.byte_length() > 0:
                     self.dep_graph.scan_asset_dependencies(full_changed, rel_p)
+                dep_graph_dirty = True
             if not reloaded_set.get(rel_p, False):
                 reloaded_set[rel_p] = True
                 if alt_p.byte_length() > 0:
@@ -3234,9 +3189,6 @@ struct AssetServer(Resource, Movable):
                 unsafe_from_address=self.async_pool_addr
             )[unsafe_offset=0]
             work_done += self.poll_async_loads(attached_pool2)
-        var deleted = self.watcher.poll_deleted(now)
-        for fbdi in range(len(fb_deleted)):
-            deleted.append(fb_deleted[fbdi])
         for del_p_raw in deleted:
             var norm_d = normalize_asset_rel_path(del_p_raw)
             var del_p = norm_d[1] if (norm_d[0] and norm_d[1].byte_length() > 0) else del_p_raw
@@ -3244,12 +3196,15 @@ struct AssetServer(Resource, Movable):
             self.dep_graph.clear_asset(del_p)
             if del_alt.byte_length() > 0:
                 self.dep_graph.clear_asset(del_alt)
+            dep_graph_dirty = True
             var del_keys = List[String]()
             for item in self.loose_uuid_to_rel.items():
                 if item.value == del_p or (del_alt.byte_length() > 0 and item.value == del_alt):
                     del_keys.append(item.key)
             for dk in del_keys:
                 _ = self.loose_uuid_to_rel.pop(dk, String())
+        if dep_graph_dirty:
+            _ = self.persist_dep_graph()
         _ = self.watcher.consume_overflow_resync()
 
         # 3. Enforce global cross-pool LRU memory ceiling across all 6 pools

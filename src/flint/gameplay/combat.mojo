@@ -37,6 +37,49 @@ def _f32_str(v: Float32) -> String:
     return String(Float64(v)) if isfinite(v) else String("0.0")
 
 
+def _closest_points_segments(
+    a0: Vec3, a1: Vec3, b0: Vec3, b1: Vec3
+) -> Tuple[Float32, Vec3, Vec3]:
+    """Exact closest points between 3D segments `[a0, a1]` and `[b0, b1]` for swept-capsule /
+    blade-segment anti-tunneling (`#095`). Returns `(dist_sq, closest_on_a, closest_on_b)`."""
+    comptime EPS: Float32 = Float32(1.0e-7)
+    var d1 = a1 - a0
+    var d2 = b1 - b0
+    var r = a0 - b0
+    var a = d1.dot(d1)
+    var e = d2.dot(d2)
+    var f = d2.dot(r)
+    var s = Float32(0.0)
+    var t = Float32(0.0)
+    if a <= EPS and e <= EPS:
+        var diff0 = a0 - b0
+        return (diff0.dot(diff0), a0, b0)
+    if a <= EPS:
+        t = max(Float32(0.0), min(Float32(1.0), f / e))
+    else:
+        var c = d1.dot(r)
+        if e <= EPS:
+            s = max(Float32(0.0), min(Float32(1.0), -c / a))
+        else:
+            var b = d1.dot(d2)
+            var denom = a * e - b * b
+            if denom > EPS:
+                s = max(Float32(0.0), min(Float32(1.0), (b * f - c * e) / denom))
+            else:
+                s = Float32(0.0)
+            t = (b * s + f) / e
+            if t < Float32(0.0):
+                t = Float32(0.0)
+                s = max(Float32(0.0), min(Float32(1.0), -c / a))
+            elif t > Float32(1.0):
+                t = Float32(1.0)
+                s = max(Float32(0.0), min(Float32(1.0), (b - c) / a))
+    var pa = a0 + d1 * s
+    var pb = b0 + d2 * t
+    var diff = pa - pb
+    return (diff.dot(diff), pa, pb)
+
+
 @fieldwise_init
 struct DamageTable(Copyable, ImplicitlyCopyable, Movable):
     """Per-damage-type resistance multipliers and critical-hit scaling."""
@@ -85,7 +128,7 @@ struct CombatStateComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "CombatStateComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GCBT")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var hp: Float32
     var max_hp: Float32
@@ -107,6 +150,16 @@ struct CombatStateComponent(SerializableComponent):
     var recent_hit_attack_ids: SIMD[DType.uint64, 8]
     var recent_hit_cursor: Int
     var damage_table: DamageTable
+    var stamina: Float32
+    var max_stamina: Float32
+    var guarding: Bool
+    var guard_damage_mitigation: Float32
+    var guard_poise_mitigation: Float32
+    var parry_window_sec: Float32
+    var damage_buff_mult: Float32
+    var damage_buff_sec: Float32
+    var armor_mitigation: Float32
+    var weapon_damage_bonus: Float32
 
     def __init__(
         out self,
@@ -136,6 +189,25 @@ struct CombatStateComponent(SerializableComponent):
         self.recent_hit_attack_ids = SIMD[DType.uint64, 8](0)
         self.recent_hit_cursor = 0
         self.damage_table = DamageTable()
+        self.stamina = Float32(100.0)
+        self.max_stamina = Float32(100.0)
+        self.guarding = False
+        self.guard_damage_mitigation = Float32(0.65)
+        self.guard_poise_mitigation = Float32(0.50)
+        self.parry_window_sec = Float32(0.0)
+        self.damage_buff_mult = Float32(1.0)
+        self.damage_buff_sec = Float32(0.0)
+        self.armor_mitigation = Float32(0.0)
+        self.weapon_damage_bonus = Float32(0.0)
+
+    def start_guard(mut self, parry_window_sec: Float32 = Float32(0.20)):
+        """Enters guard stance and opens a `parry_window_sec` perfect-parry window (`#095`)."""
+        self.guarding = True
+        self.parry_window_sec = max(Float32(0.0), _fin_f32(parry_window_sec, 0.0))
+
+    def stop_guard(mut self):
+        self.guarding = False
+        self.parry_window_sec = Float32(0.0)
 
     def has_recent_hit(self, attacker_id: Int, attack_id: UInt64) -> Bool:
         """Returns True if `(attacker_id, attack_id)` is present in the 8-slot dedup ring."""
@@ -185,6 +257,16 @@ struct CombatStateComponent(SerializableComponent):
         for i in range(COMBAT_HIT_DEDUP_SLOTS):
             out.integer(Int(self.recent_hit_attackers[i]))
             out.u64(self.recent_hit_attack_ids[i])
+        out.f32(self.stamina)
+        out.f32(self.max_stamina)
+        out.boolean(self.guarding)
+        out.f32(self.guard_damage_mitigation)
+        out.f32(self.guard_poise_mitigation)
+        out.f32(self.parry_window_sec)
+        out.f32(self.damage_buff_mult)
+        out.f32(self.damage_buff_sec)
+        out.f32(self.armor_mitigation)
+        out.f32(self.weapon_damage_bonus)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -211,6 +293,17 @@ struct CombatStateComponent(SerializableComponent):
             for i in range(COMBAT_HIT_DEDUP_SLOTS):
                 c.recent_hit_attackers[i] = Int32(reader.integer())
                 c.recent_hit_attack_ids[i] = reader.u64()
+        if version >= 3:
+            c.stamina = max(Float32(0.0), _fin_f32(reader.f32(), 100.0))
+            c.max_stamina = max(Float32(1.0), _fin_f32(reader.f32(), 100.0))
+            c.guarding = reader.boolean()
+            c.guard_damage_mitigation = max(Float32(0.0), min(Float32(0.95), _fin_f32(reader.f32(), 0.65)))
+            c.guard_poise_mitigation = max(Float32(0.0), min(Float32(0.95), _fin_f32(reader.f32(), 0.50)))
+            c.parry_window_sec = max(Float32(0.0), _fin_f32(reader.f32(), 0.0))
+            c.damage_buff_mult = max(Float32(0.0), _fin_f32(reader.f32(), 1.0))
+            c.damage_buff_sec = max(Float32(0.0), _fin_f32(reader.f32(), 0.0))
+            c.armor_mitigation = max(Float32(0.0), min(Float32(0.85), _fin_f32(reader.f32(), 0.0)))
+            c.weapon_damage_bonus = max(Float32(0.0), _fin_f32(reader.f32(), 0.0))
         return c^
 
     def write_json(self) -> String:
@@ -249,7 +342,17 @@ struct CombatStateComponent(SerializableComponent):
             s += _f32_str(self.damage_table.multipliers[i])
         s += '],"crit_multiplier":' + _f32_str(self.damage_table.crit_multiplier)
         s += ',"poise_resistance":' + _f32_str(self.damage_table.poise_resistance)
-        s += "}}"
+        s += '},"stamina":' + _f32_str(self.stamina)
+        s += ',"max_stamina":' + _f32_str(self.max_stamina)
+        s += ',"guarding":' + ("true" if self.guarding else "false")
+        s += ',"guard_damage_mitigation":' + _f32_str(self.guard_damage_mitigation)
+        s += ',"guard_poise_mitigation":' + _f32_str(self.guard_poise_mitigation)
+        s += ',"parry_window_sec":' + _f32_str(self.parry_window_sec)
+        s += ',"damage_buff_mult":' + _f32_str(self.damage_buff_mult)
+        s += ',"damage_buff_sec":' + _f32_str(self.damage_buff_sec)
+        s += ',"armor_mitigation":' + _f32_str(self.armor_mitigation)
+        s += ',"weapon_damage_bonus":' + _f32_str(self.weapon_damage_bonus)
+        s += "}"
         return s
 
     @staticmethod
@@ -295,6 +398,22 @@ struct CombatStateComponent(SerializableComponent):
             c.damage_table.poise_resistance = max(
                 Float32(0.05), Float32(doc.number(doc.object_get(dt_node, "poise_resistance"), 1.0))
             )
+        c.stamina = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "stamina"), 100.0)))
+        c.max_stamina = max(Float32(1.0), Float32(doc.number(doc.object_get(node, "max_stamina"), 100.0)))
+        c.guarding = doc.boolean(doc.object_get(node, "guarding"), False)
+        c.guard_damage_mitigation = max(
+            Float32(0.0), min(Float32(0.95), Float32(doc.number(doc.object_get(node, "guard_damage_mitigation"), 0.65)))
+        )
+        c.guard_poise_mitigation = max(
+            Float32(0.0), min(Float32(0.95), Float32(doc.number(doc.object_get(node, "guard_poise_mitigation"), 0.50)))
+        )
+        c.parry_window_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "parry_window_sec"), 0.0)))
+        c.damage_buff_mult = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "damage_buff_mult"), 1.0)))
+        c.damage_buff_sec = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "damage_buff_sec"), 0.0)))
+        c.armor_mitigation = max(
+            Float32(0.0), min(Float32(0.85), Float32(doc.number(doc.object_get(node, "armor_mitigation"), 0.0)))
+        )
+        c.weapon_damage_bonus = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "weapon_damage_bonus"), 0.0)))
         return c^
 
 
@@ -306,13 +425,18 @@ struct HitboxComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "HitboxComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GHIT")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var active: Bool
     var owner_entity: UInt64
+    var owner_slot: Int
     var attack_id: UInt64
     var team: Int
     var local_offset: Vec3
+    var tip_offset: Vec3
+    var prev_world_pos: Vec3
+    var prev_attack_id: UInt64
+    var has_prev_world_pos: Bool
     var radius: Float32
     var base_damage: Float32
     var poise_damage: Float32
@@ -327,9 +451,14 @@ struct HitboxComponent(SerializableComponent):
     def __init__(out self):
         self.active = False
         self.owner_entity = UInt64(0)
+        self.owner_slot = -1
         self.attack_id = UInt64(1)
         self.team = 0
         self.local_offset = Vec3(0.0, 1.0, 0.8)
+        self.tip_offset = Vec3(0.0, 0.0, 0.0)
+        self.prev_world_pos = Vec3(0.0, 0.0, 0.0)
+        self.prev_attack_id = UInt64(0)
+        self.has_prev_world_pos = False
         self.radius = 0.65
         self.base_damage = 25.0
         self.poise_damage = 30.0
@@ -367,6 +496,8 @@ struct HitboxComponent(SerializableComponent):
         out.integer(self.active_start_tick)
         out.integer(self.active_end_tick)
         out.integer(self.chain_tick)
+        out.integer(self.owner_slot)
+        out.vec3(self.tip_offset)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -390,15 +521,20 @@ struct HitboxComponent(SerializableComponent):
         h.active_start_tick = max(0, reader.integer())
         h.active_end_tick = max(0, reader.integer())
         h.chain_tick = max(0, reader.integer())
+        if version >= 3:
+            h.owner_slot = reader.integer()
+            h.tip_offset = reader.vec3()
         return h^
 
-    def write_json(self) -> String:
+    def write_json_with_slot(self, owner_slot: Int) -> String:
         var s = String("{")
         s += '"active":' + ("true" if self.active else "false")
-        s += ',"owner_entity":' + String(self.owner_entity)
+        s += ',"owner_entity":' + String(UInt64(0) if owner_slot >= 0 else self.owner_entity)
+        s += ',"owner_slot":' + String(owner_slot)
         s += ',"attack_id":' + String(self.attack_id)
         s += ',"team":' + String(self.team)
         s += ',"local_offset":[' + _f32_str(self.local_offset.x) + "," + _f32_str(self.local_offset.y) + "," + _f32_str(self.local_offset.z) + "]"
+        s += ',"tip_offset":[' + _f32_str(self.tip_offset.x) + "," + _f32_str(self.tip_offset.y) + "," + _f32_str(self.tip_offset.z) + "]"
         s += ',"radius":' + _f32_str(self.radius)
         s += ',"base_damage":' + _f32_str(self.base_damage)
         s += ',"poise_damage":' + _f32_str(self.poise_damage)
@@ -412,6 +548,9 @@ struct HitboxComponent(SerializableComponent):
         s += "}"
         return s
 
+    def write_json(self) -> String:
+        return self.write_json_with_slot(self.owner_slot)
+
     @staticmethod
     def read_json(doc: JsonDocument, node: Int) raises -> Self:
         var h = Self()
@@ -420,6 +559,7 @@ struct HitboxComponent(SerializableComponent):
         if oe_node >= 0:
             var signed_oe = doc.integer(oe_node, 0)
             h.owner_entity = UInt64(0) if signed_oe < 0 else doc.u64(oe_node, UInt64(0))
+        h.owner_slot = doc.integer(doc.object_get(node, "owner_slot"), -1)
         h.attack_id = doc.u64(doc.object_get(node, "attack_id"), UInt64(1))
         h.team = doc.integer(doc.object_get(node, "team"), 0)
         var lo_arr = doc.object_get(node, "local_offset")
@@ -428,6 +568,13 @@ struct HitboxComponent(SerializableComponent):
                 Float32(doc.number(doc.at(lo_arr, 0), 0.0)),
                 Float32(doc.number(doc.at(lo_arr, 1), 1.0)),
                 Float32(doc.number(doc.at(lo_arr, 2), 0.8)),
+            )
+        var to_arr = doc.object_get(node, "tip_offset")
+        if to_arr >= 0 and doc.array_size(to_arr) >= 3:
+            h.tip_offset = Vec3(
+                Float32(doc.number(doc.at(to_arr, 0), 0.0)),
+                Float32(doc.number(doc.at(to_arr, 1), 0.0)),
+                Float32(doc.number(doc.at(to_arr, 2), 0.0)),
             )
         h.radius = max(Float32(0.05), Float32(doc.number(doc.object_get(node, "radius"), 0.65)))
         h.base_damage = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "base_damage"), 25.0)))
@@ -443,13 +590,13 @@ struct HitboxComponent(SerializableComponent):
 
 
 struct HurtboxComponent(SerializableComponent):
-    """Vulnerable hurt volume with per-zone damage/poise multipliers and optional
-    `owner_entity: UInt64` binding for multi-zone head/limb bone-socket hurtboxes (`#095`)."""
+    """Vulnerable hurt volume (sphere or vertical capsule via `half_height`) with per-zone damage/poise
+    multipliers and optional `owner_entity: UInt64` binding for multi-zone bone-socket hurtboxes (`#095`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.HurtboxComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "HurtboxComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GHRT")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var enabled: Bool
     var local_offset: Vec3
@@ -457,6 +604,8 @@ struct HurtboxComponent(SerializableComponent):
     var damage_multiplier: Float32
     var poise_multiplier: Float32
     var owner_entity: UInt64
+    var owner_slot: Int
+    var half_height: Float32
 
     def __init__(
         out self,
@@ -466,6 +615,8 @@ struct HurtboxComponent(SerializableComponent):
         damage_multiplier: Float32 = 1.0,
         poise_multiplier: Float32 = 1.0,
         owner_entity: UInt64 = UInt64(0),
+        half_height: Float32 = 0.0,
+        owner_slot: Int = -1,
     ):
         self.enabled = enabled
         self.local_offset = local_offset
@@ -473,6 +624,8 @@ struct HurtboxComponent(SerializableComponent):
         self.damage_multiplier = damage_multiplier
         self.poise_multiplier = poise_multiplier
         self.owner_entity = owner_entity
+        self.owner_slot = owner_slot
+        self.half_height = max(Float32(0.0), _fin_f32(half_height, 0.0))
 
     def __init__(out self, *, copy: Self):
         self.enabled = copy.enabled
@@ -481,6 +634,8 @@ struct HurtboxComponent(SerializableComponent):
         self.damage_multiplier = copy.damage_multiplier
         self.poise_multiplier = copy.poise_multiplier
         self.owner_entity = copy.owner_entity
+        self.owner_slot = copy.owner_slot
+        self.half_height = copy.half_height
 
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.enabled)
@@ -489,6 +644,8 @@ struct HurtboxComponent(SerializableComponent):
         out.f32(self.damage_multiplier)
         out.f32(self.poise_multiplier)
         out.u64(self.owner_entity)
+        out.integer(self.owner_slot)
+        out.f32(self.half_height)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -500,18 +657,26 @@ struct HurtboxComponent(SerializableComponent):
         h.poise_multiplier = max(Float32(0.0), _fin_f32(reader.f32(), 1.0))
         if version >= 2:
             h.owner_entity = reader.u64()
+        if version >= 3:
+            h.owner_slot = reader.integer()
+            h.half_height = max(Float32(0.0), _fin_f32(reader.f32(), 0.0))
         return h^
 
-    def write_json(self) -> String:
+    def write_json_with_slot(self, owner_slot: Int) -> String:
         var s = String("{")
         s += '"enabled":' + ("true" if self.enabled else "false")
         s += ',"local_offset":[' + _f32_str(self.local_offset.x) + "," + _f32_str(self.local_offset.y) + "," + _f32_str(self.local_offset.z) + "]"
         s += ',"radius":' + _f32_str(self.radius)
         s += ',"damage_multiplier":' + _f32_str(self.damage_multiplier)
         s += ',"poise_multiplier":' + _f32_str(self.poise_multiplier)
-        s += ',"owner_entity":' + String(self.owner_entity)
+        s += ',"owner_entity":' + String(UInt64(0) if owner_slot >= 0 else self.owner_entity)
+        s += ',"owner_slot":' + String(owner_slot)
+        s += ',"half_height":' + _f32_str(self.half_height)
         s += "}"
         return s
+
+    def write_json(self) -> String:
+        return self.write_json_with_slot(self.owner_slot)
 
     @staticmethod
     def read_json(doc: JsonDocument, node: Int) raises -> Self:
@@ -531,12 +696,14 @@ struct HurtboxComponent(SerializableComponent):
         if oe_node >= 0:
             var signed_oe = doc.integer(oe_node, 0)
             h.owner_entity = UInt64(0) if signed_oe < 0 else doc.u64(oe_node, UInt64(0))
+        h.owner_slot = doc.integer(doc.object_get(node, "owner_slot"), -1)
+        h.half_height = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "half_height"), 0.0)))
         return h^
 
 
 @fieldwise_init
 struct DamageEvent(Copyable, ImplicitlyCopyable, Movable):
-    """Emitted when a hitbox connects with a non-immune hurtbox."""
+    """Emitted when a hitbox connects with a non-immune hurtbox (including block & parry outcomes)."""
     var attacker_id: Int
     var defender_id: Int
     var attack_id: UInt64
@@ -548,6 +715,8 @@ struct DamageEvent(Copyable, ImplicitlyCopyable, Movable):
     var knockback_vel: Vec3
     var hitstop_ticks: Int
     var damage_type: Int
+    var was_blocked: Bool
+    var was_parried: Bool
 
     def __init__(out self):
         self.attacker_id = -1
@@ -561,15 +730,25 @@ struct DamageEvent(Copyable, ImplicitlyCopyable, Movable):
         self.knockback_vel = Vec3()
         self.hitstop_ticks = 0
         self.damage_type = DMG_PHYSICAL
+        self.was_blocked = False
+        self.was_parried = False
 
 
 def step_combat_tick(mut state: CombatStateComponent, dt_sec: Float32):
-    """Advances one fixed simulation tick with hit-stop freeze, i-frames, stagger, and poise regen."""
+    """Advances one fixed simulation tick with hit-stop freeze, i-frames, stagger, guard/parry window,
+    consumable damage buff decay, and poise regen (`#095`)."""
     if state.is_dead:
         return
     if state.hitstop_ticks > 0:
         state.hitstop_ticks -= 1
         return
+    var safe_dt = max(Float32(0.0), min(Float32(0.25), _fin_f32(dt_sec, 0.0)))
+    if state.parry_window_sec > Float32(0.0):
+        state.parry_window_sec = max(Float32(0.0), state.parry_window_sec - safe_dt)
+    if state.damage_buff_sec > Float32(0.0):
+        state.damage_buff_sec = max(Float32(0.0), state.damage_buff_sec - safe_dt)
+        if state.damage_buff_sec <= Float32(0.0):
+            state.damage_buff_mult = Float32(1.0)
     if state.iframe_ticks > 0:
         state.iframe_ticks -= 1
     if state.stagger_ticks > 0:
@@ -581,7 +760,6 @@ def step_combat_tick(mut state: CombatStateComponent, dt_sec: Float32):
     if state.poise_regen_delay_ticks > 0:
         state.poise_regen_delay_ticks -= 1
     elif not state.is_staggered and state.poise < state.max_poise:
-        var safe_dt = max(Float32(0.0), min(Float32(0.25), _fin_f32(dt_sec, 0.0)))
         state.poise = min(state.max_poise, state.poise + state.poise_regen_per_sec * safe_dt)
 
 
@@ -596,9 +774,15 @@ def evaluate_combat_hit(
     defender_id: Int,
     is_crit: Bool = False,
     stagger_duration_ticks: Int = 24,
+    prev_hitbox_world_pos: Vec3 = Vec3(0.0, 0.0, 0.0),
+    use_swept_hitbox: Bool = False,
+    hitbox_world_tip: Vec3 = Vec3(0.0, 0.0, 0.0),
+    use_blade_segment: Bool = False,
+    parry_stun_ticks: Int = 36,
 ) -> Tuple[Bool, DamageEvent]:
-    """Deterministically resolves one hitbox vs hurtbox overlap, applying `DamageTable`,
-    poise/stagger break, i-frame immunity, duplicate-swing protection, and hit-stop."""
+    """Deterministically resolves one hitbox vs hurtbox overlap with swept-capsule / blade-segment
+    anti-tunneling, equipment/buff scaling, guard partial mitigation, perfect-parry stun, `DamageTable`,
+    poise/stagger break, i-frame immunity, duplicate-swing protection, and hit-stop (`#095`)."""
     var ev = DamageEvent()
     if not hitbox.active or not hurtbox.enabled or defender_state.is_dead:
         return (False, ev)
@@ -609,19 +793,92 @@ def evaluate_combat_hit(
     if defender_state.has_recent_hit(attacker_id, hitbox.attack_id):
         return (False, ev)
 
-    var delta = hurtbox_world_pos - hitbox_world_pos
+    # Target hurtbox vertical capsule segment (collapses cleanly to sphere when half_height == 0)
+    var hh = max(Float32(0.0), _fin_f32(hurtbox.half_height, 0.0))
+    var hurt_a = hurtbox_world_pos - Vec3(0.0, hh, 0.0)
+    var hurt_b = hurtbox_world_pos + Vec3(0.0, hh, 0.0)
+
+    # Primary hitbox segment: swept motion (prev -> curr) and/or blade segment (origin -> tip)
+    var swept_origin = (
+        prev_hitbox_world_pos
+        if use_swept_hitbox
+        else (hitbox.prev_world_pos if hitbox.has_prev_world_pos else hitbox_world_pos)
+    )
+    var best = _closest_points_segments(swept_origin, hitbox_world_pos, hurt_a, hurt_b)
+    if use_blade_segment:
+        var blade_res = _closest_points_segments(hitbox_world_pos, hitbox_world_tip, hurt_a, hurt_b)
+        if blade_res[0] < best[0]:
+            best = blade_res
+        if use_swept_hitbox or hitbox.has_prev_world_pos:
+            var sweep_delta = hitbox_world_pos - swept_origin
+            var prev_tip = hitbox_world_tip - sweep_delta
+            var swept_tip_res = _closest_points_segments(prev_tip, hitbox_world_tip, hurt_a, hurt_b)
+            if swept_tip_res[0] < best[0]:
+                best = swept_tip_res
+
     var r_sum = hitbox.radius + hurtbox.radius
-    var dist_sq = delta.length_squared()
+    var dist_sq = best[0]
     if dist_sq > r_sum * r_sum:
         return (False, ev)
 
-    var raw_dmg = hitbox.base_damage * hurtbox.damage_multiplier
+    var hit_pt = (best[1] + best[2]) * Float32(0.5)
+    var delta = best[2] - best[1]
+    var dir = delta.normalized() if delta.length_squared() > Float32(1.0e-8) else Vec3(0.0, 0.0, 1.0)
+
+    # Perfect parry: active guard within `parry_window_sec` negates all damage and stuns attacker
+    if (
+        defender_state.guarding
+        and not defender_state.is_staggered
+        and defender_state.parry_window_sec > Float32(0.0)
+    ):
+        defender_state.parry_window_sec = Float32(0.0)
+        defender_state.record_recent_hit(attacker_id, hitbox.attack_id)
+        defender_state.hitstop_ticks = max(defender_state.hitstop_ticks, hitbox.hitstop_ticks)
+        attacker_state.is_staggered = True
+        attacker_state.is_attacking = False
+        attacker_state.stagger_ticks = max(attacker_state.stagger_ticks, max(1, parry_stun_ticks))
+        attacker_state.hitstop_ticks = max(attacker_state.hitstop_ticks, hitbox.hitstop_ticks + 2)
+        ev = DamageEvent(
+            attacker_id=attacker_id,
+            defender_id=defender_id,
+            attack_id=hitbox.attack_id,
+            final_damage=Float32(0.0),
+            poise_damage=Float32(0.0),
+            caused_stagger=True,
+            caused_kill=False,
+            hit_point=hit_pt,
+            knockback_vel=Vec3(0.0, 0.0, 0.0),
+            hitstop_ticks=hitbox.hitstop_ticks,
+            damage_type=hitbox.damage_type,
+            was_blocked=True,
+            was_parried=True,
+        )
+        return (True, ev)
+
+    var bonus_base = max(
+        Float32(0.0),
+        hitbox.base_damage + max(Float32(0.0), _fin_f32(attacker_state.weapon_damage_bonus, 0.0)),
+    )
+    var buff_mult = max(Float32(0.0), _fin_f32(attacker_state.damage_buff_mult, 1.0))
+    var raw_dmg = bonus_base * buff_mult * hurtbox.damage_multiplier
     var final_dmg = defender_state.damage_table.compute_damage(raw_dmg, hitbox.damage_type, is_crit)
+    if hitbox.damage_type != DMG_TRUE:
+        var arm_mit = max(Float32(0.0), min(Float32(0.85), _fin_f32(defender_state.armor_mitigation, 0.0)))
+        final_dmg *= (Float32(1.0) - arm_mit)
     var p_dmg = (
         hitbox.poise_damage
         * hurtbox.poise_multiplier
         / max(Float32(0.05), defender_state.damage_table.poise_resistance)
     )
+    var kb_scale = Float32(1.0)
+    var was_blocked = False
+    if defender_state.guarding and not defender_state.is_staggered:
+        was_blocked = True
+        var g_dmg_mit = max(Float32(0.0), min(Float32(0.95), _fin_f32(defender_state.guard_damage_mitigation, 0.65)))
+        var g_poise_mit = max(Float32(0.0), min(Float32(0.95), _fin_f32(defender_state.guard_poise_mitigation, 0.50)))
+        final_dmg *= (Float32(1.0) - g_dmg_mit)
+        p_dmg *= (Float32(1.0) - g_poise_mit)
+        kb_scale = Float32(0.4)
 
     defender_state.hp = max(Float32(0.0), defender_state.hp - final_dmg)
     defender_state.poise = max(Float32(0.0), defender_state.poise - p_dmg)
@@ -636,6 +893,8 @@ def evaluate_combat_hit(
         caused_stagger = True
         defender_state.is_staggered = True
         defender_state.is_attacking = False
+        defender_state.guarding = False
+        defender_state.parry_window_sec = Float32(0.0)
         defender_state.stagger_ticks = max(1, stagger_duration_ticks)
         defender_state.poise = defender_state.max_poise
 
@@ -644,8 +903,8 @@ def evaluate_combat_hit(
         caused_kill = True
         defender_state.is_dead = True
         defender_state.is_attacking = False
+        defender_state.guarding = False
 
-    var dir = delta.normalized() if dist_sq > Float32(1.0e-8) else Vec3(0.0, 0.0, 1.0)
     ev = DamageEvent(
         attacker_id=attacker_id,
         defender_id=defender_id,
@@ -654,10 +913,12 @@ def evaluate_combat_hit(
         poise_damage=p_dmg,
         caused_stagger=caused_stagger,
         caused_kill=caused_kill,
-        hit_point=(hitbox_world_pos + hurtbox_world_pos) * Float32(0.5),
-        knockback_vel=dir * hitbox.knockback_impulse,
+        hit_point=hit_pt,
+        knockback_vel=dir * (hitbox.knockback_impulse * kb_scale),
         hitstop_ticks=hitbox.hitstop_ticks,
         damage_type=hitbox.damage_type,
+        was_blocked=was_blocked,
+        was_parried=False,
     )
     return (True, ev)
 

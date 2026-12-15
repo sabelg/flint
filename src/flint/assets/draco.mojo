@@ -2832,6 +2832,13 @@ def decode_draco_mesh(
             has_seams = True
         if len(raw.attributes[wgt_idx].corner_to_value) == len(raw.indices) and len(raw.indices) > 0:
             has_seams = True
+    for mk in range(len(morph_pos_idxs)):
+        var mp = morph_pos_idxs[mk]
+        var mn = morph_nrm_idxs[mk]
+        if mp >= 0 and len(raw.attributes[mp].corner_to_value) == len(raw.indices) and len(raw.indices) > 0:
+            has_seams = True
+        if mn >= 0 and len(raw.attributes[mn].corner_to_value) == len(raw.indices) and len(raw.indices) > 0:
+            has_seams = True
 
     if not has_seams:
         var vc = pos_attr.num_entries
@@ -2970,6 +2977,46 @@ def decode_draco_mesh(
                     mesh.joints.append(_read_attr_u16(raw.attributes[jnt_idx], jv_i, c4))
                     mesh.weights.append(_read_attr_float(raw.attributes[wgt_idx], wv_i, c4))
             mesh.indices.append(c)
+
+        if len(morph_pos_idxs) > 0:
+            mesh.morph_count = len(morph_pos_idxs)
+            var any_mp = False
+            var any_mn = False
+            for mk in range(mesh.morph_count):
+                if morph_pos_idxs[mk] >= 0:
+                    any_mp = True
+                if morph_nrm_idxs[mk] >= 0:
+                    any_mn = True
+            if any_mp:
+                mesh.morph_positions.reserve(mesh.morph_count * nc * 3)
+                for mk in range(mesh.morph_count):
+                    var ai = morph_pos_idxs[mk]
+                    for c in range(nc):
+                        if ai >= 0:
+                            var base_v = raw.indices[c]
+                            var mv_i = raw.attributes[ai].corner_to_value[c] if len(raw.attributes[ai].corner_to_value) == nc else base_v
+                            mesh.morph_positions.append(_read_attr_float(raw.attributes[ai], mv_i, 0))
+                            mesh.morph_positions.append(_read_attr_float(raw.attributes[ai], mv_i, 1))
+                            mesh.morph_positions.append(_read_attr_float(raw.attributes[ai], mv_i, 2))
+                        else:
+                            mesh.morph_positions.append(Float32(0.0))
+                            mesh.morph_positions.append(Float32(0.0))
+                            mesh.morph_positions.append(Float32(0.0))
+            if any_mn:
+                mesh.morph_normals.reserve(mesh.morph_count * nc * 3)
+                for mk in range(mesh.morph_count):
+                    var ai = morph_nrm_idxs[mk]
+                    for c in range(nc):
+                        if ai >= 0:
+                            var base_v = raw.indices[c]
+                            var mv_i = raw.attributes[ai].corner_to_value[c] if len(raw.attributes[ai].corner_to_value) == nc else base_v
+                            mesh.morph_normals.append(_read_attr_float(raw.attributes[ai], mv_i, 0))
+                            mesh.morph_normals.append(_read_attr_float(raw.attributes[ai], mv_i, 1))
+                            mesh.morph_normals.append(_read_attr_float(raw.attributes[ai], mv_i, 2))
+                        else:
+                            mesh.morph_normals.append(Float32(0.0))
+                            mesh.morph_normals.append(Float32(0.0))
+                            mesh.morph_normals.append(Float32(0.0))
 
     if nrm_idx < 0 and len(mesh.indices) >= 3:
         _compute_flat_normals_draco(mesh)
@@ -3245,61 +3292,102 @@ def _draco_rans_encode_bits(mut out: List[UInt8], ref bits: List[Int]):
         out.append(buf[bi])
 
 
-def _encode_edgebreaker_connectivity(
-    mesh: NativeMesh,
-    vc: Int,
-    num_faces: Int,
-    has_idx: Bool,
-    mut out_conn: List[UInt8],
-    mut out_trav_orig_verts: List[Int],
-) -> Bool:
-    """Encodes a manifold triangle mesh into Draco Standard Edgebreaker connectivity (`DRACO_MESH_EDGEBREAKER`)
-    and returns `(ok, out_conn, out_trav_orig_verts)` where `out_trav_orig_verts[ti]` is the original
-    vertex index for traversal step `ti` (self-verified against the exact Edgebreaker CornerTable decoder, `#065`)."""
-    out_conn.clear()
-    out_trav_orig_verts.clear()
-    if vc <= 0 or num_faces <= 0:
-        return False
+struct _EbEncodeResult(Copyable, Movable):
+    var ok: Bool
+    var conn_bytes: List[UInt8]
+    var dec_ct: _CornerTable
+    var has_seams: Bool
+    var pos_num_entries: Int
+    var pos_trav_orig_verts: List[Int]
+    var pos_v_to_trav: List[Int]
+    var pos_first_corners: List[Int]
+    var pos_c2v: List[Int]
+    var seam_mask: List[UInt8]
+    var attr_num_entries: Int
+    var attr_trav_orig_verts: List[Int]
+    var attr_v_to_trav: List[Int]
+    var attr_first_corners: List[Int]
+    var attr_c2v: List[Int]
+    var dec_to_orig_verts: List[Int]
 
+    def __init__(out self):
+        self.ok = False
+        self.conn_bytes = List[UInt8]()
+        self.dec_ct = _CornerTable(0)
+        self.has_seams = False
+        self.pos_num_entries = 0
+        self.pos_trav_orig_verts = List[Int]()
+        self.pos_v_to_trav = List[Int]()
+        self.pos_first_corners = List[Int]()
+        self.pos_c2v = List[Int]()
+        self.seam_mask = List[UInt8]()
+        self.attr_num_entries = 0
+        self.attr_trav_orig_verts = List[Int]()
+        self.attr_v_to_trav = List[Int]()
+        self.attr_first_corners = List[Int]()
+        self.attr_c2v = List[Int]()
+        self.dec_to_orig_verts = List[Int]()
+
+
+@always_inline
+def _draco_pos_weld_key(x: Float32, y: Float32, z: Float32) -> String:
+    var cx = Float32(0.0) if (not isfinite(x) or x == Float32(0.0)) else x
+    var cy = Float32(0.0) if (not isfinite(y) or y == Float32(0.0)) else y
+    var cz = Float32(0.0) if (not isfinite(z) or z == Float32(0.0)) else z
+    return (
+        String(bitcast[DType.uint32](cx))
+        + ":"
+        + String(bitcast[DType.uint32](cy))
+        + ":"
+        + String(bitcast[DType.uint32](cz))
+    )
+
+
+def _encode_eb_core(
+    ref orig_c2v: List[Int],
+    ref conn_c2v: List[Int],
+    conn_vc: Int,
+    num_faces: Int,
+    want_seams: Bool,
+) -> _EbEncodeResult:
+    """Encodes a manifold CornerTable into Standard Edgebreaker connectivity, optionally emitting
+    an `n_ad = 1` attribute-seam corner table when `want_seams=True` (`#065`)."""
+    var res = _EbEncodeResult()
     var nc = num_faces * 3
-    var orig_c2v = List[Int](capacity=nc)
-    for i in range(nc):
-        var vi = mesh.indices[i] if has_idx else i
-        if vi < 0 or vi >= vc:
-            return False
-        orig_c2v.append(vi)
+    if conn_vc <= 0 or num_faces <= 0 or len(orig_c2v) != nc or len(conn_c2v) != nc:
+        return res^
 
     # 1. Build input manifold CornerTable from half-edges
     var in_ct = _CornerTable(num_faces)
     var edge_map = Dict[UInt64, Int]()
     for c in range(nc):
-        var u = orig_c2v[_c_next(c)]
-        var v = orig_c2v[_c_prev(c)]
-        if u == v:
-            return False
+        var u = conn_c2v[_c_next(c)]
+        var v = conn_c2v[_c_prev(c)]
+        if u == v or u < 0 or u >= conn_vc or v < 0 or v >= conn_vc:
+            return res^
         var key = (UInt64(u) << UInt64(32)) | UInt64(v)
         if edge_map.get(key):
-            return False  # non-manifold duplicate directed half-edge
+            return res^  # non-manifold duplicate directed half-edge
         edge_map[key] = c
         var rev_key = (UInt64(v) << UInt64(32)) | UInt64(u)
         var rev_hit = edge_map.get(rev_key)
         if rev_hit:
             var op = rev_hit.value()
             if not in_ct.set_opp(c, op):
-                return False
+                return res^
 
-    if not in_ct.assign_vertices() or in_ct.num_vertices != vc:
-        return False
+    if not in_ct.assign_vertices() or in_ct.num_vertices != conn_vc:
+        return res^
 
-    var is_boundary_vert = List[UInt8](length=vc, fill=UInt8(0))
+    var is_boundary_vert = List[UInt8](length=conn_vc, fill=UInt8(0))
     for c in range(nc):
         if in_ct.opp[c] < 0:
-            is_boundary_vert[orig_c2v[_c_next(c)]] = UInt8(1)
-            is_boundary_vert[orig_c2v[_c_prev(c)]] = UInt8(1)
+            is_boundary_vert[conn_c2v[_c_next(c)]] = UInt8(1)
+            is_boundary_vert[conn_c2v[_c_prev(c)]] = UInt8(1)
 
     # 2. Traverse every connected component in Standard Edgebreaker encoder order
     var visited_face = List[UInt8](length=num_faces, fill=UInt8(0))
-    var visited_vert = List[UInt8](length=vc, fill=UInt8(0))
+    var visited_vert = List[UInt8](length=conn_vc, fill=UInt8(0))
     var enc_syms = List[Int](capacity=num_faces)
     var enc_corners = List[Int](capacity=num_faces)
     var sym_of_face = List[Int](length=num_faces, fill=-1)
@@ -3309,12 +3397,10 @@ def _encode_edgebreaker_connectivity(
     var sf_bits_enc = List[Int]()
     var sf_start_corners_enc = List[Int]()
 
-    # Flood-fill connected components, preferring boundary start corners for open components
     var comp_seen = List[UInt8](length=num_faces, fill=UInt8(0))
     for seed_f in range(num_faces):
         if visited_face[seed_f] != 0:
             continue
-        # Discover faces in this component to check whether it has a boundary corner
         var comp_q = List[Int]()
         comp_q.append(seed_f)
         comp_seen[seed_f] = UInt8(1)
@@ -3339,15 +3425,15 @@ def _encode_edgebreaker_connectivity(
         if boundary_c >= 0:
             sf_bits_enc.append(0)
             sf_start_corners_enc.append(-1)
-            visited_vert[orig_c2v[_c_next(boundary_c)]] = UInt8(1)
-            visited_vert[orig_c2v[_c_prev(boundary_c)]] = UInt8(1)
+            visited_vert[conn_c2v[_c_next(boundary_c)]] = UInt8(1)
+            visited_vert[conn_c2v[_c_prev(boundary_c)]] = UInt8(1)
             cur_c = boundary_c
         else:
             var c_start = 3 * seed_f
             visited_face[seed_f] = UInt8(1)
-            visited_vert[orig_c2v[c_start]] = UInt8(1)
-            visited_vert[orig_c2v[c_start + 1]] = UInt8(1)
-            visited_vert[orig_c2v[c_start + 2]] = UInt8(1)
+            visited_vert[conn_c2v[c_start]] = UInt8(1)
+            visited_vert[conn_c2v[c_start + 1]] = UInt8(1)
+            visited_vert[conn_c2v[c_start + 2]] = UInt8(1)
             sf_bits_enc.append(1)
             sf_start_corners_enc.append(c_start)
             cur_c = in_ct.opp[c_start]
@@ -3359,10 +3445,10 @@ def _encode_edgebreaker_connectivity(
             var f = cur_c // 3
             if visited_face[f] != 0:
                 if cur_split_k < 0:
-                    return False
+                    return res^
                 var src_k = sym_of_face[f]
                 if src_k < 0:
-                    return False
+                    return res^
                 var c_hit = enc_corners[src_k]
                 var eb: Int
                 if cur_c == _c_prev(c_hit):
@@ -3370,7 +3456,7 @@ def _encode_edgebreaker_connectivity(
                 elif cur_c == _c_next(c_hit):
                     eb = 1
                 else:
-                    return False
+                    return res^
                 split_src_enc.append(src_k)
                 split_sp_enc.append(cur_split_k)
                 split_edge_enc.append(eb)
@@ -3382,7 +3468,7 @@ def _encode_edgebreaker_connectivity(
                 continue
 
             visited_face[f] = UInt8(1)
-            var tip_v = orig_c2v[cur_c]
+            var tip_v = conn_c2v[cur_c]
             var left_c = in_ct.opp[_c_next(cur_c)]
             var right_c = in_ct.opp[_c_prev(cur_c)]
             var left_unv = left_c >= 0 and visited_face[left_c // 3] == 0
@@ -3425,7 +3511,7 @@ def _encode_edgebreaker_connectivity(
 
     var n_sym = len(enc_syms)
     if n_sym <= 0 or n_sym > num_faces or num_faces > 2 * n_sym:
-        return False
+        return res^
 
     # 3. Sort topology split events by ascending `split_src_enc` and check uniqueness
     var n_top = len(split_src_enc)
@@ -3437,11 +3523,11 @@ def _encode_edgebreaker_connectivity(
                 var te = split_edge_enc[i]; split_edge_enc[i] = split_edge_enc[j]; split_edge_enc[j] = te
     for i in range(n_top):
         if split_src_enc[i] < split_sp_enc[i]:
-            return False
+            return res^
         if i > 0 and split_src_enc[i] == split_src_enc[i - 1]:
-            return False
+            return res^
 
-    # Reverse symbols & start-face bits into exact decoder order
+    # Reverse symbols into exact decoder order
     var dec_syms = List[Int](capacity=n_sym)
     var dec_orig_corners = List[Int](capacity=n_sym)
     var n_split = 0
@@ -3454,17 +3540,15 @@ def _encode_edgebreaker_connectivity(
         dec_orig_corners.append(enc_corners[idx_r])
         idx_r -= 1
 
-    # Notice: each component pushes 1 gate onto active_stack in decoder order (reverse of encoder component order),
-    # and closing pops active_stack LIFO -> so closing pops components in FORWARD encoder component order!
     var sf_bits_dec = sf_bits_enc.copy()
     var sf_corners_dec = sf_start_corners_enc.copy()
 
-    # 4. Self-verify by executing the exact decoder CornerTable reconstruction + vertex bijection
+    # 4. Self-verify by executing the exact decoder CornerTable reconstruction
     var split_src_dec_at = List[Int](length=n_sym, fill=-1)
     for k in range(n_top):
         var dec_src = n_sym - 1 - split_src_enc[k]
         if dec_src < 0 or dec_src >= n_sym:
-            return False
+            return res^
         split_src_dec_at[dec_src] = k
 
     var dec_ct = _CornerTable(num_faces)
@@ -3475,7 +3559,7 @@ def _encode_edgebreaker_connectivity(
 
     for i in range(n_sym):
         if next_face >= num_faces:
-            return False
+            return res^
         var sym = dec_syms[i]
         var f = next_face
         next_face += 1
@@ -3491,48 +3575,48 @@ def _encode_edgebreaker_connectivity(
             active_stack.append(c0)
         elif sym == _EB_TOPOLOGY_R:
             if len(active_stack) == 0:
-                return False
+                return res^
             var ca = active_stack.pop()
             if not dec_ct.set_opp(ca, c2):
-                return False
+                return res^
             active_stack.append(c0)
         elif sym == _EB_TOPOLOGY_L:
             if len(active_stack) == 0:
-                return False
+                return res^
             var ca = active_stack.pop()
             if not dec_ct.set_opp(ca, c1):
-                return False
+                return res^
             active_stack.append(c0)
         elif sym == _EB_TOPOLOGY_C:
             if len(active_stack) == 0:
-                return False
+                return res^
             var ca = active_stack.pop()
             var cb = dec_ct.b_right(ca)
             if cb < 0 or not dec_ct.set_opp(ca, c1) or not dec_ct.set_opp(cb, c2):
-                return False
+                return res^
             active_stack.append(c0)
         elif sym == _EB_TOPOLOGY_S:
             if len(active_stack) == 0:
-                return False
+                return res^
             var ca = active_stack.pop()
             var cb = split_corner_for_step[i]
             if cb < 0:
                 if len(active_stack) == 0:
-                    return False
+                    return res^
                 cb = active_stack.pop()
             if not dec_ct.set_opp(ca, c1) or not dec_ct.set_opp(cb, c2):
-                return False
+                return res^
             active_stack.append(c0)
 
         var sk = split_src_dec_at[i]
         if sk >= 0:
             var dec_sp = n_sym - 1 - split_sp_enc[sk]
             if dec_sp < 0 or dec_sp >= n_sym:
-                return False
+                return res^
             split_corner_for_step[dec_sp] = _c_prev(c0) if split_edge_enc[sk] == 0 else _c_next(c0)
 
     if len(active_stack) != len(sf_bits_dec):
-        return False
+        return res^
     var sf_cursor = 0
     while len(active_stack) > 0:
         var ca = active_stack.pop()
@@ -3541,7 +3625,7 @@ def _encode_edgebreaker_connectivity(
         sf_cursor += 1
         if is_int == 1:
             if next_face >= num_faces or oc_sf < 0:
-                return False
+                return res^
             var cl = dec_ct.b_left(ca)
             var cr = dec_ct.b_right(ca)
             var f = next_face
@@ -3553,35 +3637,80 @@ def _encode_edgebreaker_connectivity(
             dec_corner_to_orig_c[c1] = _c_next(oc_sf)
             dec_corner_to_orig_c[c2] = _c_prev(oc_sf)
             if cl < 0 or cr < 0 or not dec_ct.set_opp(ca, c0) or not dec_ct.set_opp(cl, c2) or not dec_ct.set_opp(cr, c1):
-                return False
+                return res^
 
     if next_face != num_faces:
-        return False
-    if not dec_ct.assign_vertices() or dec_ct.num_vertices != vc:
-        return False
+        return res^
+    if not dec_ct.assign_vertices() or dec_ct.num_vertices != conn_vc:
+        return res^
 
-    # Verify exact 1-to-1 decoded vertex -> original vertex mapping across all corners
-    var dec_v_to_orig_v = List[Int](length=vc, fill=-1)
+    # Verify exact 1-to-1 decoded vertex -> connectivity vertex mapping and pick representative original vertex
+    var dec_v_to_conn_v = List[Int](length=conn_vc, fill=-1)
+    var dec_v_to_rep_orig = List[Int](length=conn_vc, fill=-1)
     for dc in range(nc):
         var dv = dec_ct.corner_to_v[dc]
         var oc = dec_corner_to_orig_c[dc]
-        if dv < 0 or dv >= vc or oc < 0 or oc >= nc:
-            return False
-        var ov = orig_c2v[oc]
-        if dec_v_to_orig_v[dv] < 0:
-            dec_v_to_orig_v[dv] = ov
-        elif dec_v_to_orig_v[dv] != ov:
-            return False
-    for dv in range(vc):
-        if dec_v_to_orig_v[dv] < 0:
-            return False
+        if dv < 0 or dv >= conn_vc or oc < 0 or oc >= nc:
+            return res^
+        var cv = conn_c2v[oc]
+        if dec_v_to_conn_v[dv] < 0:
+            dec_v_to_conn_v[dv] = cv
+            dec_v_to_rep_orig[dv] = orig_c2v[oc]
+        elif dec_v_to_conn_v[dv] != cv:
+            return res^
+    for dv in range(conn_vc):
+        if dec_v_to_conn_v[dv] < 0 or dec_v_to_rep_orig[dv] < 0:
+            return res^
 
-    # Compute exact DEPTH_FIRST traversal order on dec_ct so attributes scatter identically on decode
+    # Optional attribute seam mask (`n_ad = 1`) for welded position meshes with UV/normal seams
+    var seam_bits = List[Int]()
+    var seam_mask = List[UInt8]()
+    var any_seam = False
+    var attr_c2v = List[Int]()
+    var attr_num_entries = conn_vc
+    var attr_v_to_orig = List[Int]()
+    if want_seams:
+        seam_mask = List[UInt8](length=nc, fill=UInt8(0))
+        for dc in range(nc):
+            var op = dec_ct.opp[dc]
+            if op > dc:
+                var is_s = (
+                    orig_c2v[dec_corner_to_orig_c[_c_next(dc)]]
+                    != orig_c2v[dec_corner_to_orig_c[_c_prev(op)]]
+                    or orig_c2v[dec_corner_to_orig_c[_c_prev(dc)]]
+                    != orig_c2v[dec_corner_to_orig_c[_c_next(op)]]
+                )
+                if is_s:
+                    seam_bits.append(1)
+                    seam_mask[dc] = UInt8(1)
+                    seam_mask[op] = UInt8(1)
+                    any_seam = True
+                else:
+                    seam_bits.append(0)
+        if any_seam:
+            attr_num_entries = _build_attr_corner_map(dec_ct, seam_mask, attr_c2v)
+            if attr_num_entries <= 0:
+                return res^
+            attr_v_to_orig = List[Int](length=attr_num_entries, fill=-1)
+            for dc in range(nc):
+                var av = attr_c2v[dc]
+                var ov = orig_c2v[dec_corner_to_orig_c[dc]]
+                if av < 0 or av >= attr_num_entries:
+                    return res^
+                if attr_v_to_orig[av] < 0:
+                    attr_v_to_orig[av] = ov
+                elif attr_v_to_orig[av] != ov:
+                    return res^
+            for av in range(attr_num_entries):
+                if attr_v_to_orig[av] < 0:
+                    return res^
+
+    # Compute exact DEPTH_FIRST traversal on main position CornerTable
     var empty_seams = List[List[UInt8]]()
-    var trav_order = List[Int]()
-    var v_to_trav = List[Int]()
-    var first_corners = List[Int]()
-    var face_order = List[Int]()
+    var pos_trav_order = List[Int]()
+    var pos_v_to_trav = List[Int]()
+    var pos_first_corners = List[Int]()
+    var pos_face_order = List[Int]()
     var dec_c2v_copy = dec_ct.corner_to_v.copy()
     _traverse_depth_first(
         dec_ct,
@@ -3589,23 +3718,66 @@ def _encode_edgebreaker_connectivity(
         empty_seams,
         0,
         False,
-        vc,
-        trav_order,
-        v_to_trav,
-        first_corners,
-        face_order,
+        conn_vc,
+        pos_trav_order,
+        pos_v_to_trav,
+        pos_first_corners,
+        pos_face_order,
     )
-    if len(trav_order) != vc:
-        return False
-    out_trav_orig_verts.reserve(vc)
-    for ti in range(vc):
-        out_trav_orig_verts.append(dec_v_to_orig_v[trav_order[ti]])
+    if len(pos_trav_order) != conn_vc:
+        return res^
+    var pos_trav_orig = List[Int](capacity=conn_vc)
+    for ti in range(conn_vc):
+        pos_trav_orig.append(dec_v_to_rep_orig[pos_trav_order[ti]])
+
+    # Compute exact DEPTH_FIRST traversal on seam attribute CornerTable (when `any_seam`)
+    var attr_trav_orig = List[Int]()
+    var attr_v_to_trav = List[Int]()
+    var attr_first_corners = List[Int]()
+    if any_seam:
+        var s_list = List[List[UInt8]](capacity=1)
+        s_list.append(seam_mask.copy())
+        var a_trav_order = List[Int]()
+        var a_face_order = List[Int]()
+        _traverse_depth_first(
+            dec_ct,
+            attr_c2v,
+            s_list,
+            0,
+            True,
+            attr_num_entries,
+            a_trav_order,
+            attr_v_to_trav,
+            attr_first_corners,
+            a_face_order,
+        )
+        if len(a_trav_order) != attr_num_entries:
+            return res^
+        attr_trav_orig.reserve(attr_num_entries)
+        for ti in range(attr_num_entries):
+            attr_trav_orig.append(attr_v_to_orig[a_trav_order[ti]])
+    else:
+        attr_num_entries = conn_vc
+        attr_trav_orig = pos_trav_orig.copy()
+        attr_v_to_trav = pos_v_to_trav.copy()
+        attr_first_corners = pos_first_corners.copy()
+        attr_c2v = dec_c2v_copy.copy()
+
+    # Compute exact decoded output vertex -> original NativeMesh vertex mapping for GLB morph remapping
+    var dec_to_orig = List[Int]()
+    if any_seam:
+        dec_to_orig.reserve(nc)
+        for dc in range(nc):
+            dec_to_orig.append(orig_c2v[dec_corner_to_orig_c[dc]])
+    else:
+        dec_to_orig = dec_v_to_rep_orig.copy()
 
     # 5. Serialize Draco Standard Edgebreaker connectivity payload
+    var out_conn = List[UInt8]()
     out_conn.append(UInt8(0))  # eb_trav_type = Standard (0)
-    _draco_write_uleb128_u32(out_conn, vc)
+    _draco_write_uleb128_u32(out_conn, conn_vc)
     _draco_write_uleb128_u32(out_conn, num_faces)
-    out_conn.append(UInt8(0))  # n_ad = 0 (all attributes share main CornerTable connectivity)
+    out_conn.append(UInt8(1 if any_seam else 0))  # n_ad
     _draco_write_uleb128_u32(out_conn, n_sym)
     _draco_write_uleb128_u32(out_conn, n_split)
 
@@ -3650,33 +3822,127 @@ def _encode_edgebreaker_connectivity(
 
     # Start-face rANS bit stream
     _draco_rans_encode_bits(out_conn, sf_bits_dec)
-    return True
+
+    # Attribute seam rANS bit stream (`n_ad = 1`)
+    if any_seam:
+        _draco_rans_encode_bits(out_conn, seam_bits)
+
+    res.ok = True
+    res.conn_bytes = out_conn^
+    res.dec_ct = dec_ct^
+    res.has_seams = any_seam
+    res.pos_num_entries = conn_vc
+    res.pos_trav_orig_verts = pos_trav_orig^
+    res.pos_v_to_trav = pos_v_to_trav^
+    res.pos_first_corners = pos_first_corners^
+    res.pos_c2v = dec_c2v_copy^
+    res.seam_mask = seam_mask^
+    res.attr_num_entries = attr_num_entries
+    res.attr_trav_orig_verts = attr_trav_orig^
+    res.attr_v_to_trav = attr_v_to_trav^
+    res.attr_first_corners = attr_first_corners^
+    res.attr_c2v = attr_c2v^
+    res.dec_to_orig_verts = dec_to_orig^
+    return res^
+
+
+def _encode_edgebreaker_connectivity_ex(
+    mesh: NativeMesh,
+    vc: Int,
+    num_faces: Int,
+    has_idx: Bool,
+    allow_seams: Bool,
+) -> _EbEncodeResult:
+    """Encodes manifold connectivity with Standard Edgebreaker, welding identical 3D positions
+    into an `n_ad = 1` seam-aware attribute corner table when UV/normal seams exist (`#065`)."""
+    var empty = _EbEncodeResult()
+    if vc <= 0 or num_faces <= 0:
+        return empty^
+    var nc = num_faces * 3
+    var orig_c2v = List[Int](capacity=nc)
+    for i in range(nc):
+        var vi = mesh.indices[i] if has_idx else i
+        if vi < 0 or vi >= vc:
+            return empty^
+        orig_c2v.append(vi)
+
+    if allow_seams and len(mesh.positions) >= vc * 3:
+        var pos_map = Dict[String, Int]()
+        var orig_to_pos = List[Int](length=vc, fill=-1)
+        var pos_vc = 0
+        var ref_orig_seen = List[UInt8](length=vc, fill=UInt8(0))
+        var ref_vc = 0
+        for c in range(nc):
+            var v = orig_c2v[c]
+            if ref_orig_seen[v] == 0:
+                ref_orig_seen[v] = UInt8(1)
+                ref_vc += 1
+            if orig_to_pos[v] >= 0:
+                continue
+            var key = _draco_pos_weld_key(
+                mesh.positions[v * 3], mesh.positions[v * 3 + 1], mesh.positions[v * 3 + 2]
+            )
+            var hit = pos_map.get(key)
+            if hit:
+                orig_to_pos[v] = hit.value()
+            else:
+                pos_map[key] = pos_vc
+                orig_to_pos[v] = pos_vc
+                pos_vc += 1
+        if pos_vc > 0 and pos_vc < ref_vc:
+            var welded_c2v = List[Int](capacity=nc)
+            for c in range(nc):
+                welded_c2v.append(orig_to_pos[orig_c2v[c]])
+            var seam_res = _encode_eb_core(orig_c2v, welded_c2v, pos_vc, num_faces, want_seams=True)
+            if seam_res.ok:
+                return seam_res^
+
+    # Compact to referenced original vertices so unused vertices never block Edgebreaker
+    var orig_to_ref = List[Int](length=vc, fill=-1)
+    var ref_cnt = 0
+    var compact_c2v = List[Int](capacity=nc)
+    for c in range(nc):
+        var v = orig_c2v[c]
+        if orig_to_ref[v] < 0:
+            orig_to_ref[v] = ref_cnt
+            ref_cnt += 1
+        compact_c2v.append(orig_to_ref[v])
+    return _encode_eb_core(orig_c2v, compact_c2v, ref_cnt, num_faces, want_seams=False)
 
 
 def _encode_quantized_float_attr_phase1(
     mut out: List[UInt8],
     ref values: List[Float32],
-    vc: Int,
+    num_entries: Int,
     comp: Int,
     quant_bits: Int,
     mut out_mins: List[Float32],
     mut out_range: Float32,
     ref vert_order: List[Int],
     value_offset: Int = 0,
+    use_parallelogram: Bool = False,
+    ct: _CornerTable = _CornerTable(0),
+    attr_c2v: List[Int] = List[Int](),
+    seam_mask: List[UInt8] = List[UInt8](),
+    use_seam: Bool = False,
+    v_to_trav: List[Int] = List[Int](),
+    trav_first_corner: List[Int] = List[Int](),
 ):
-    """Quantizes float attribute into `[0, (1 << quant_bits) - 1]` in `vert_order`, delta-predicts, and emits Phase 1 bytes."""
+    """Quantizes float attribute into `[0, (1 << quant_bits) - 1]` in `vert_order`, applies
+    `_PRED_PARALLELOGRAM` (`1`, bit-exact with decoder) when `use_parallelogram=True` or
+    `_PRED_DIFFERENCE` (`0`) otherwise, and emits Phase 1 bytes (`#065`)."""
     var bits = max(1, min(24, quant_bits))
     var max_q = (1 << bits) - 1
     out_mins = List[Float32](length=comp, fill=Float32(0.0))
     var maxs = List[Float32](length=comp, fill=Float32(0.0))
-    var use_ord = len(vert_order) == vc
+    var use_ord = len(vert_order) == num_entries
     var v0_idx = vert_order[0] if use_ord else 0
     for k in range(comp):
         var idx0 = value_offset + v0_idx * comp + k
         var v0 = values[idx0] if idx0 < len(values) and isfinite(values[idx0]) else Float32(0.0)
         out_mins[k] = v0
         maxs[k] = v0
-    for ti in range(vc):
+    for ti in range(num_entries):
         var vi = vert_order[ti] if use_ord else ti
         var base = value_offset + vi * comp
         for k in range(comp):
@@ -3695,9 +3961,8 @@ def _encode_quantized_float_attr_phase1(
     out_range = span
     var inv_delta = Float64(max_q) / Float64(span)
 
-    var prev = List[Int32](length=comp, fill=Int32(0))
-    var syms = List[UInt32](capacity=vc * comp)
-    for ti in range(vc):
+    var q_trav = List[Int64](capacity=num_entries * comp)
+    for ti in range(num_entries):
         var vi = vert_order[ti] if use_ord else ti
         var base = value_offset + vi * comp
         for k in range(comp):
@@ -3708,38 +3973,178 @@ def _encode_quantized_float_attr_phase1(
                 qi = 0
             elif qi > max_q:
                 qi = max_q
-            var q32 = Int32(qi)
-            var diff = q32 - prev[k]
-            prev[k] = q32
-            syms.append(_zigzag_encode_i32(diff))
+            q_trav.append(Int64(qi))
 
-    out.append(UInt8(0))  # pred_scheme = _PRED_DIFFERENCE (0)
-    out.append(UInt8(0))  # pred_trans  = _TRANS_NONE (0)
-    out.append(UInt8(1))  # compressed  = 1
-    _encode_symbols_tagged(out, syms, vc, comp)
+    var can_para = (
+        use_parallelogram
+        and ct.num_corners > 0
+        and len(attr_c2v) == ct.num_corners
+        and len(trav_first_corner) == num_entries
+        and len(v_to_trav) == num_entries
+        and (not use_seam or len(seam_mask) == ct.num_corners)
+    )
+    var n_attr_c = len(attr_c2v)
+    var syms = List[UInt32](capacity=num_entries * comp)
+    var pred_vals = List[Int64](length=comp, fill=Int64(0))
+    for ti in range(num_entries):
+        for k in range(comp):
+            pred_vals[k] = Int64(0)
+        var predicted = False
+        if can_para:
+            var cc = trav_first_corner[ti]
+            if cc >= 0 and cc < ct.num_corners:
+                var oc = ct.opp[cc]
+                if oc >= 0 and oc < n_attr_c and (not use_seam or seam_mask[cc] == 0):
+                    var vn = v_to_trav[attr_c2v[_c_next(cc)]]
+                    var vp = v_to_trav[attr_c2v[_c_prev(cc)]]
+                    var vo = v_to_trav[attr_c2v[oc]]
+                    if vn >= 0 and vp >= 0 and vo >= 0 and vn < ti and vp < ti and vo < ti:
+                        for k in range(comp):
+                            pred_vals[k] = (
+                                q_trav[vn * comp + k]
+                                + q_trav[vp * comp + k]
+                                - q_trav[vo * comp + k]
+                            )
+                        predicted = True
+        if not predicted and ti > 0:
+            for k in range(comp):
+                pred_vals[k] = q_trav[(ti - 1) * comp + k]
+        for k in range(comp):
+            var corr = Int32(q_trav[ti * comp + k] - pred_vals[k])
+            syms.append(_zigzag_encode_i32(corr))
+
+    out.append(UInt8(_PRED_PARALLELOGRAM if can_para else _PRED_DIFFERENCE))
+    out.append(UInt8(_TRANS_NONE))
+    out.append(UInt8(1))  # compressed = 1
+    _encode_symbols_tagged(out, syms, num_entries, comp)
 
 
-def encode_draco_mesh(
+def _canon_oct_encode_step(
+    pu: Int, pv: Int, target_os: Int, target_ot: Int, max_v: Int, center_v: Int
+) -> Tuple[Int, Int, Int, Int]:
+    """Forward transform inverse of `_canon_oct_decode_step` (`#065`).
+    Returns `(raw_s, raw_t, dec_os, dec_ot)` with `raw_s, raw_t in [0, max_v - 1]`."""
+    var ouv = _oct_to_canon_uv(target_os, target_ot, center_v)
+    var ou = ouv[0]
+    var ov = ouv[1]
+    var inv = (abs(pu) + abs(pv)) >= center_v
+    var pu_i = pu
+    var pv_i = pv
+    var ou_i = ou
+    var ov_i = ov
+    if inv:
+        var ip = _invert_diamond(pu, pv, center_v)
+        pu_i = ip[0]
+        pv_i = ip[1]
+        var io = _invert_diamond(ou, ov, center_v)
+        ou_i = io[0]
+        ov_i = io[1]
+    var rc = _get_oct_rot_count(pu_i, pv_i)
+    var rpt = _rot_ccw(pu_i, pv_i, rc)
+    var rpu = rpt[0]
+    var rpv = rpt[1]
+    var rot_o = _rot_ccw(ou_i, ov_i, rc)
+    var rou = rot_o[0]
+    var rov = rot_o[1]
+    var cs: Int
+    var ct_s: Int
+    if rpu == 0 and rpv == 0:
+        cs = _mod_max_signed(rou - rpu, max_v, center_v)
+        ct_s = _mod_max_signed(rov - rpv, max_v, center_v)
+    else:
+        cs = _mod_max_signed(rpu - rou, max_v, center_v)
+        ct_s = _mod_max_signed(rpv - rov, max_v, center_v)
+    var dec = _canon_oct_decode_step(pu, pv, cs, ct_s, max_v, center_v)
+    var raw_s = cs if cs >= 0 else cs + max_v
+    var raw_t = ct_s if ct_s >= 0 else ct_s + max_v
+    return (raw_s, raw_t, dec[0], dec[1])
+
+
+def _encode_octa_normals_phase1(
+    mut out: List[UInt8],
+    ref normals: List[Float32],
+    num_entries: Int,
+    quant_bits: Int,
+    ref vert_order: List[Int],
+):
+    """Encodes unit normals using `_SEQ_ENC_NORMALS` + `_PRED_DIFFERENCE` +
+    `_TRANS_OCTAHEDRON_CANONICALIZED` (`3`) matching `_decode_predicted_portable` bit-for-bit (`#065`)."""
+    var bits = max(2, min(20, quant_bits))
+    var center_v = (1 << (bits - 1)) - 1
+    var max_v = (1 << bits) - 1
+    var use_ord = len(vert_order) == num_entries
+    var syms = List[UInt32](capacity=num_entries * 2)
+    var prev_os = 0
+    var prev_ot = 0
+
+    for ti in range(num_entries):
+        var vi = vert_order[ti] if use_ord else ti
+        var base = vi * 3
+        var nx = Float64(normals[base]) if base + 2 < len(normals) and isfinite(normals[base]) else 0.0
+        var ny = Float64(normals[base + 1]) if base + 2 < len(normals) and isfinite(normals[base + 1]) else 1.0
+        var nz = Float64(normals[base + 2]) if base + 2 < len(normals) and isfinite(normals[base + 2]) else 0.0
+        var oct_pt = _float_vec_to_oct_coords(nx, ny, nz, center_v)
+        if ti == 0:
+            var uv0 = _oct_to_canon_uv(oct_pt[0], oct_pt[1], center_v)
+            var cs0 = _mod_max_signed(uv0[0], max_v, center_v)
+            var ct0 = _mod_max_signed(uv0[1], max_v, center_v)
+            var raw_s = cs0 if cs0 >= 0 else cs0 + max_v
+            var raw_t = ct0 if ct0 >= 0 else ct0 + max_v
+            syms.append(UInt32(raw_s))
+            syms.append(UInt32(raw_t))
+            var dec0 = _canon_uv_to_oct(
+                _mod_max_signed(raw_s, max_v, center_v),
+                _mod_max_signed(raw_t, max_v, center_v),
+                center_v,
+            )
+            prev_os = dec0[0]
+            prev_ot = dec0[1]
+        else:
+            var puv = _oct_to_canon_uv(prev_os, prev_ot, center_v)
+            var enc = _canon_oct_encode_step(
+                puv[0], puv[1], oct_pt[0], oct_pt[1], max_v, center_v
+            )
+            syms.append(UInt32(enc[0]))
+            syms.append(UInt32(enc[1]))
+            prev_os = enc[2]
+            prev_ot = enc[3]
+
+    out.append(UInt8(_PRED_DIFFERENCE))
+    out.append(UInt8(_TRANS_OCTAHEDRON_CANONICALIZED))
+    out.append(UInt8(1))  # compressed = 1
+    _encode_symbols_tagged(out, syms, num_entries, 2)
+    _draco_write_u32_le(out, UInt32(max_v))
+    _draco_write_u32_le(out, UInt32(center_v))
+
+
+def encode_draco_mesh_with_remap(
     mesh: NativeMesh,
     pos_bits: Int = 14,
     norm_bits: Int = 10,
     uv_bits: Int = 12,
     use_edgebreaker: Bool = False,
     weight_bits: Int = 12,
-) -> List[UInt8]:
-    """Pure-Mojo Draco v2.2 encoder emitting a spec-compliant DRC bitstream (`DRACO` magic +
-    Sequential OR Standard Edgebreaker connectivity + quantized/integer delta/rANS coding for
-    `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`, `JOINTS_0`/`WEIGHTS_0`, and morph targets)
-    that round-trips cleanly through `decode_draco_raw` & `decode_draco_mesh` (#065)."""
+    allow_seams: Bool = True,
+) -> Tuple[List[UInt8], List[Int]]:
+    """Pure-Mojo Draco v2.2 encoder emitting a spec-compliant DRC bitstream with:
+    - Sequential OR seam-aware (`n_ad = 0/1`) Standard Edgebreaker connectivity
+    - `_PRED_PARALLELOGRAM` (`1`) position & float attribute prediction under Edgebreaker
+    - `_SEQ_ENC_NORMALS` + `_TRANS_OCTAHEDRON_CANONICALIZED` (`3`) normal quantization
+    - `POSITION`, `NORMAL`, `TEXCOORD_0`, `COLOR_0`, `JOINTS_0`/`WEIGHTS_0`, and morph targets.
+
+    Returns `(drc_bytes, dec_to_orig_verts)` where `dec_to_orig_verts[dv]` is the original
+    `NativeMesh` vertex index corresponding to decoded vertex `dv` (used by `glb_writer.mojo`
+    to remap glTF morph targets across Edgebreaker reordering, `#065`)."""
     var out = List[UInt8]()
+    var remap = List[Int]()
     var vc = mesh.vertex_count()
     if vc <= 0 or vc > _DRACO_MAX_VERTS:
-        return out^
+        return (out^, remap^)
 
     var has_idx = len(mesh.indices) >= 3
     var num_faces = (len(mesh.indices) // 3) if has_idx else (vc // 3)
     if num_faces <= 0 or num_faces > _DRACO_MAX_FACES:
-        return out^
+        return (out^, remap^)
 
     var p_bits = max(2, min(24, pos_bits))
     var n_bits = max(2, min(20, norm_bits))
@@ -3761,13 +4166,29 @@ def encode_draco_mesh(
     if not has_morph_pos and not has_morph_nrm:
         morph_cnt = 0
 
-    var eb_conn = List[UInt8]()
-    var vert_order = List[Int]()
-    var did_eb = False
+    var n_other_attrs = (
+        (1 if has_normals else 0)
+        + (1 if has_uvs else 0)
+        + (1 if has_colors else 0)
+        + (2 if has_skin else 0)
+        + (morph_cnt if has_morph_pos else 0)
+        + (morph_cnt if has_morph_nrm else 0)
+    )
+
+    var eb = _EbEncodeResult()
     if use_edgebreaker:
-        did_eb = _encode_edgebreaker_connectivity(mesh, vc, num_faces, has_idx, eb_conn, vert_order)
-    if not did_eb:
-        vert_order.clear()
+        eb = _encode_edgebreaker_connectivity_ex(
+            mesh, vc, num_faces, has_idx, allow_seams=(allow_seams and n_other_attrs > 0)
+        )
+    var did_eb = eb.ok
+    var use_split_dec = did_eb and eb.has_seams and n_other_attrs > 0
+
+    if did_eb:
+        remap = eb.dec_to_orig_verts.copy()
+    else:
+        remap.reserve(vc)
+        for vi in range(vc):
+            remap.append(vi)
 
     out.reserve(max(64, vc * 8 + num_faces * 4))
 
@@ -3779,14 +4200,14 @@ def encode_draco_mesh(
     out.append(UInt8(0x4F))  # 'O'
     out.append(UInt8(2))     # version_major = 2
     out.append(UInt8(2))     # version_minor = 2
-    out.append(UInt8(DRACO_ENC_TRIANGULAR_MESH))  # encoder_type = 1
+    out.append(UInt8(DRACO_ENC_TRIANGULAR_MESH))
     out.append(UInt8(DRACO_MESH_EDGEBREAKER if did_eb else DRACO_MESH_SEQUENTIAL))
-    _draco_write_u16_le(out, 0)                   # flags = 0 (no metadata)
+    _draco_write_u16_le(out, 0)  # flags = 0
 
-    # 2. Connectivity (Standard Edgebreaker or Sequential Compressed Indices)
+    # 2. Connectivity (Standard Edgebreaker [n_ad = 0/1] or Sequential Compressed Indices)
     if did_eb:
-        for bi in range(len(eb_conn)):
-            out.append(eb_conn[bi])
+        for bi in range(len(eb.conn_bytes)):
+            out.append(eb.conn_bytes[bi])
     else:
         _draco_write_uleb128_u32(out, num_faces)
         _draco_write_uleb128_u32(out, vc)
@@ -3805,30 +4226,36 @@ def encode_draco_mesh(
             idx_syms.append(_zigzag_encode_i32(delta))
         _encode_symbols_tagged(out, idx_syms, total_idx, 1)
 
-    # 3. Attribute Decoder Header (1 decoder)
-    out.append(UInt8(1))  # n_dec = 1
+    # 3. Attribute Decoder Headers (1 decoder when unsplit; 2 decoders when `n_ad == 1` seams exist)
+    var n_dec = 2 if use_split_dec else 1
+    out.append(UInt8(n_dec))
     if did_eb:
-        out.append(UInt8(255))  # data_id = 255 (main CornerTable)
-        out.append(UInt8(0))    # dec_type = 0 (MESH_VERTEX_ATTRIBUTE)
-        out.append(UInt8(0))    # trav_method = 0 (DEPTH_FIRST)
+        out.append(UInt8(255))  # Decoder 0: main CornerTable
+        out.append(UInt8(0))    # MESH_VERTEX_ATTRIBUTE
+        out.append(UInt8(0))    # DEPTH_FIRST
+        if use_split_dec:
+            out.append(UInt8(0))  # Decoder 1: seam mask data_id = 0
+            out.append(UInt8(1))  # MESH_CORNER_ATTRIBUTE
+            out.append(UInt8(0))  # DEPTH_FIRST
 
-    var n_attrs = (
-        1
-        + (1 if has_normals else 0)
-        + (1 if has_uvs else 0)
-        + (1 if has_colors else 0)
-        + (2 if has_skin else 0)
-        + (morph_cnt if has_morph_pos else 0)
-        + (morph_cnt if has_morph_nrm else 0)
-    )
-    out.append(UInt8(n_attrs))
-
-    # Attribute descriptors: (type, data_type, components, normalized, unique_id)
-    out.append(UInt8(DRACO_ATTR_POSITION))
-    out.append(UInt8(DRACO_DT_FLOAT32))
-    out.append(UInt8(3))
-    out.append(UInt8(0))
-    _draco_write_uleb128_u32(out, DRACO_UID_POSITION)
+    if use_split_dec:
+        # Decoder 0 descriptors: POSITION only
+        out.append(UInt8(1))
+        out.append(UInt8(DRACO_ATTR_POSITION))
+        out.append(UInt8(DRACO_DT_FLOAT32))
+        out.append(UInt8(3))
+        out.append(UInt8(0))
+        _draco_write_uleb128_u32(out, DRACO_UID_POSITION)
+        out.append(UInt8(_SEQ_ENC_QUANTIZATION))
+        # Decoder 1 descriptors: all non-position seam attributes
+        out.append(UInt8(n_other_attrs))
+    else:
+        out.append(UInt8(1 + n_other_attrs))
+        out.append(UInt8(DRACO_ATTR_POSITION))
+        out.append(UInt8(DRACO_DT_FLOAT32))
+        out.append(UInt8(3))
+        out.append(UInt8(0))
+        _draco_write_uleb128_u32(out, DRACO_UID_POSITION)
 
     if has_normals:
         out.append(UInt8(DRACO_ATTR_NORMAL))
@@ -3878,10 +4305,11 @@ def encode_draco_mesh(
             out.append(UInt8(0))
             _draco_write_uleb128_u32(out, DRACO_UID_MORPH_NORM_BASE + mk * 2)
 
-    # Sequential attribute encoder types
-    out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # POSITION
+    # Sequential attribute encoder types for current decoder (Decoder 0 if unsplit, Decoder 1 if split)
+    if not use_split_dec:
+        out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # POSITION
     if has_normals:
-        out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # NORMAL
+        out.append(UInt8(_SEQ_ENC_NORMALS))       # NORMAL (canonicalized octahedral)
     if has_uvs:
         out.append(UInt8(_SEQ_ENC_QUANTIZATION))  # TEXCOORD_0
     if has_colors:
@@ -3895,58 +4323,116 @@ def encode_draco_mesh(
         if has_morph_nrm:
             out.append(UInt8(_SEQ_ENC_QUANTIZATION))
 
-    # 4. Phase 1: Portable Predicted Attributes (delta + rANS tagged symbols in traversal order)
+    # 4. Encode Decoder 0 (POSITION Phase 1, and if split, POSITION Phase 2 immediately)
+    var pos_n = eb.pos_num_entries if did_eb else vc
+    var pos_ord = eb.pos_trav_orig_verts.copy() if did_eb else List[Int]()
     var pos_mins = List[Float32]()
     var pos_range = Float32(1.0)
-    _encode_quantized_float_attr_phase1(out, mesh.positions, vc, 3, p_bits, pos_mins, pos_range, vert_order)
+    _encode_quantized_float_attr_phase1(
+        out,
+        mesh.positions,
+        pos_n,
+        3,
+        p_bits,
+        pos_mins,
+        pos_range,
+        pos_ord,
+        use_parallelogram=did_eb,
+        ct=eb.dec_ct,
+        attr_c2v=eb.pos_c2v,
+        seam_mask=List[UInt8](),
+        use_seam=False,
+        v_to_trav=eb.pos_v_to_trav,
+        trav_first_corner=eb.pos_first_corners,
+    )
+    if use_split_dec:
+        for k in range(3):
+            _draco_write_f32_le(out, pos_mins[k])
+        _draco_write_f32_le(out, pos_range)
+        out.append(UInt8(p_bits))
 
-    var norm_mins = List[Float32]()
-    var norm_range = Float32(1.0)
+    # 5. Encode non-position attributes Phase 1 (in Decoder 1 if split, else continuing Decoder 0)
+    var attr_n = eb.attr_num_entries if did_eb else vc
+    var attr_ord = eb.attr_trav_orig_verts.copy() if did_eb else List[Int]()
+    var use_attr_seam = use_split_dec
+
     if has_normals:
-        _encode_quantized_float_attr_phase1(out, mesh.normals, vc, 3, n_bits, norm_mins, norm_range, vert_order)
+        _encode_octa_normals_phase1(out, mesh.normals, attr_n, n_bits, attr_ord)
 
     var uv_mins = List[Float32]()
     var uv_range = Float32(1.0)
     if has_uvs:
-        _encode_quantized_float_attr_phase1(out, mesh.texcoords, vc, 2, u_bits, uv_mins, uv_range, vert_order)
+        _encode_quantized_float_attr_phase1(
+            out,
+            mesh.texcoords,
+            attr_n,
+            2,
+            u_bits,
+            uv_mins,
+            uv_range,
+            attr_ord,
+            use_parallelogram=did_eb,
+            ct=eb.dec_ct,
+            attr_c2v=eb.attr_c2v,
+            seam_mask=eb.seam_mask,
+            use_seam=use_attr_seam,
+            v_to_trav=eb.attr_v_to_trav,
+            trav_first_corner=eb.attr_first_corners,
+        )
 
     if has_colors:
         var c_prev = List[Int32](length=4, fill=Int32(0))
-        var c_syms = List[UInt32](capacity=vc * 4)
-        var use_ord = len(vert_order) == vc
-        for ti in range(vc):
-            var vi = vert_order[ti] if use_ord else ti
+        var c_syms = List[UInt32](capacity=attr_n * 4)
+        var use_ord = len(attr_ord) == attr_n
+        for ti in range(attr_n):
+            var vi = attr_ord[ti] if use_ord else ti
             var base = vi * 4
             for k in range(4):
                 var cv = Int32(mesh.colors[base + k])
                 var diff = cv - c_prev[k]
                 c_prev[k] = cv
                 c_syms.append(_zigzag_encode_i32(diff))
-        out.append(UInt8(0))  # _PRED_DIFFERENCE
-        out.append(UInt8(0))  # _TRANS_NONE
-        out.append(UInt8(1))  # compressed
-        _encode_symbols_tagged(out, c_syms, vc, 4)
+        out.append(UInt8(_PRED_DIFFERENCE))
+        out.append(UInt8(_TRANS_NONE))
+        out.append(UInt8(1))
+        _encode_symbols_tagged(out, c_syms, attr_n, 4)
 
     var wgt_mins = List[Float32]()
     var wgt_range = Float32(1.0)
     if has_skin:
         var j_prev = List[Int32](length=4, fill=Int32(0))
-        var j_syms = List[UInt32](capacity=vc * 4)
-        var use_ord = len(vert_order) == vc
-        for ti in range(vc):
-            var vi = vert_order[ti] if use_ord else ti
+        var j_syms = List[UInt32](capacity=attr_n * 4)
+        var use_ord = len(attr_ord) == attr_n
+        for ti in range(attr_n):
+            var vi = attr_ord[ti] if use_ord else ti
             var base = vi * 4
             for k in range(4):
                 var jv = Int32(Int(mesh.joints[base + k]))
                 var diff = jv - j_prev[k]
                 j_prev[k] = jv
                 j_syms.append(_zigzag_encode_i32(diff))
-        out.append(UInt8(0))  # _PRED_DIFFERENCE
-        out.append(UInt8(0))  # _TRANS_NONE
-        out.append(UInt8(1))  # compressed
-        _encode_symbols_tagged(out, j_syms, vc, 4)
+        out.append(UInt8(_PRED_DIFFERENCE))
+        out.append(UInt8(_TRANS_NONE))
+        out.append(UInt8(1))
+        _encode_symbols_tagged(out, j_syms, attr_n, 4)
 
-        _encode_quantized_float_attr_phase1(out, mesh.weights, vc, 4, w_bits, wgt_mins, wgt_range, vert_order)
+        _encode_quantized_float_attr_phase1(
+            out,
+            mesh.weights,
+            attr_n,
+            4,
+            w_bits,
+            wgt_mins,
+            wgt_range,
+            attr_ord,
+            use_parallelogram=did_eb,
+            ct=eb.dec_ct,
+            attr_c2v=eb.attr_c2v,
+            seam_mask=eb.seam_mask,
+            use_seam=use_attr_seam,
+            v_to_trav=eb.attr_v_to_trav,
+            trav_first_corner=eb.attr_first_corners,
+        )
 
     var mp_mins_all = List[List[Float32]]()
     var mp_ranges_all = List[Float32]()
@@ -3957,7 +4443,22 @@ def encode_draco_mesh(
             var m_mins = List[Float32]()
             var m_rng = Float32(1.0)
             _encode_quantized_float_attr_phase1(
-                out, mesh.morph_positions, vc, 3, p_bits, m_mins, m_rng, vert_order, value_offset=mk * vc * 3
+                out,
+                mesh.morph_positions,
+                attr_n,
+                3,
+                p_bits,
+                m_mins,
+                m_rng,
+                attr_ord,
+                value_offset=mk * vc * 3,
+                use_parallelogram=did_eb,
+                ct=eb.dec_ct,
+                attr_c2v=eb.attr_c2v,
+                seam_mask=eb.seam_mask,
+                use_seam=use_attr_seam,
+                v_to_trav=eb.attr_v_to_trav,
+                trav_first_corner=eb.attr_first_corners,
             )
             mp_mins_all.append(m_mins^)
             mp_ranges_all.append(m_rng)
@@ -3965,21 +4466,34 @@ def encode_draco_mesh(
             var mn_mins = List[Float32]()
             var mn_rng = Float32(1.0)
             _encode_quantized_float_attr_phase1(
-                out, mesh.morph_normals, vc, 3, n_bits, mn_mins, mn_rng, vert_order, value_offset=mk * vc * 3
+                out,
+                mesh.morph_normals,
+                attr_n,
+                3,
+                n_bits,
+                mn_mins,
+                mn_rng,
+                attr_ord,
+                value_offset=mk * vc * 3,
+                use_parallelogram=did_eb,
+                ct=eb.dec_ct,
+                attr_c2v=eb.attr_c2v,
+                seam_mask=eb.seam_mask,
+                use_seam=use_attr_seam,
+                v_to_trav=eb.attr_v_to_trav,
+                trav_first_corner=eb.attr_first_corners,
             )
             mn_mins_all.append(mn_mins^)
             mn_ranges_all.append(mn_rng)
 
-    # 5. Phase 2: Attribute Transform Metadata (quantization mins/range/bits)
-    for k in range(3):
-        _draco_write_f32_le(out, pos_mins[k])
-    _draco_write_f32_le(out, pos_range)
-    out.append(UInt8(p_bits))
+    # 6. Phase 2: Attribute Transform Metadata for current decoder
+    if not use_split_dec:
+        for k in range(3):
+            _draco_write_f32_le(out, pos_mins[k])
+        _draco_write_f32_le(out, pos_range)
+        out.append(UInt8(p_bits))
 
     if has_normals:
-        for k in range(3):
-            _draco_write_f32_le(out, norm_mins[k])
-        _draco_write_f32_le(out, norm_range)
         out.append(UInt8(n_bits))
 
     if has_uvs:
@@ -4006,4 +4520,29 @@ def encode_draco_mesh(
             _draco_write_f32_le(out, mn_ranges_all[mk])
             out.append(UInt8(n_bits))
 
-    return out^
+    return (out^, remap^)
+
+
+def encode_draco_mesh(
+    mesh: NativeMesh,
+    pos_bits: Int = 14,
+    norm_bits: Int = 10,
+    uv_bits: Int = 12,
+    use_edgebreaker: Bool = False,
+    weight_bits: Int = 12,
+) -> List[UInt8]:
+    """Pure-Mojo Draco v2.2 encoder emitting a spec-compliant DRC bitstream (`DRACO` magic +
+    Sequential OR seam-aware Standard Edgebreaker connectivity + `_PRED_PARALLELOGRAM` +
+    `_TRANS_OCTAHEDRON_CANONICALIZED` normals + rANS coding for `POSITION`, `NORMAL`,
+    `TEXCOORD_0`, `COLOR_0`, `JOINTS_0`/`WEIGHTS_0`, and morph targets) that round-trips cleanly
+    through `decode_draco_raw` & `decode_draco_mesh` (#065)."""
+    var res = encode_draco_mesh_with_remap(
+        mesh,
+        pos_bits=pos_bits,
+        norm_bits=norm_bits,
+        uv_bits=uv_bits,
+        use_edgebreaker=use_edgebreaker,
+        weight_bits=weight_bits,
+        allow_seams=True,
+    )
+    return res[0].copy()

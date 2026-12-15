@@ -4,9 +4,10 @@ Watches any game-registered directories and file extensions (e.g., `.png`, `.glb
 `.json`, `.ttf`), coalesces multi-file editor writes over a short quiet window,
 and automatically disables itself during deterministic replays and CI runs.
 """
+from std.collections import Dict
 from std.ffi import external_call
 from std.sys.info import CompilationTarget
-from flint.platform.os import close_fd, get_time, is_symlink, list_directory, os_opendir
+from flint.platform.os import close_fd, file_stamp, get_time, is_symlink, list_directory, os_opendir
 
 comptime IN_CLOSE_WRITE: UInt32 = 0x00000008
 comptime IN_MOVED_FROM: UInt32 = 0x00000040
@@ -24,6 +25,7 @@ comptime EVENT_HEADER_BYTES: Int = 16
 comptime MAX_WATCH_DEPTH: Int = 64
 comptime QUIET_SECONDS: Float64 = 0.15
 comptime MAX_COALESCE_SECONDS: Float64 = 0.60
+comptime POLL_FALLBACK_INTERVAL_SECONDS: Float64 = 0.25
 
 
 def _is_symlink(path: String) -> Bool:
@@ -72,6 +74,12 @@ struct AssetWatcher(Movable):
     var overflow_count: Int
     var needs_full_resync: Bool
     var enabled: Bool
+    var fallback_roots: List[String]
+    var snapshot_stamps: Dict[String, Tuple[Int, Int]]
+    var snapshot_seeded: Bool
+    var poll_interval_sec: Float64
+    var last_snapshot_poll_at: Float64
+    var snapshot_scans: Int
 
     def __init__(out self, enabled: Bool = True):
         self.enabled = enabled
@@ -86,6 +94,12 @@ struct AssetWatcher(Movable):
         self.last_event_at = 0.0
         self.overflow_count = 0
         self.needs_full_resync = False
+        self.fallback_roots = List[String]()
+        self.snapshot_stamps = Dict[String, Tuple[Int, Int]]()
+        self.snapshot_seeded = False
+        self.poll_interval_sec = POLL_FALLBACK_INTERVAL_SECONDS
+        self.last_snapshot_poll_at = -1.0
+        self.snapshot_scans = 0
 
     def __init__(out self, root_dir: String, enabled: Bool = True):
         self.enabled = enabled
@@ -100,6 +114,12 @@ struct AssetWatcher(Movable):
         self.last_event_at = 0.0
         self.overflow_count = 0
         self.needs_full_resync = False
+        self.fallback_roots = List[String]()
+        self.snapshot_stamps = Dict[String, Tuple[Int, Int]]()
+        self.snapshot_seeded = False
+        self.poll_interval_sec = POLL_FALLBACK_INTERVAL_SECONDS
+        self.last_snapshot_poll_at = -1.0
+        self.snapshot_scans = 0
         if enabled and root_dir.byte_length() > 0:
             _ = self.watch_recursive(root_dir)
 
@@ -116,6 +136,12 @@ struct AssetWatcher(Movable):
         self.overflow_count = move.overflow_count
         self.needs_full_resync = move.needs_full_resync
         self.enabled = move.enabled
+        self.fallback_roots = move.fallback_roots^
+        self.snapshot_stamps = move.snapshot_stamps^
+        self.snapshot_seeded = move.snapshot_seeded
+        self.poll_interval_sec = move.poll_interval_sec
+        self.last_snapshot_poll_at = move.last_snapshot_poll_at
+        self.snapshot_scans = move.snapshot_scans
 
     def __deinit__(deinit self):
         if self.fd >= 0:
@@ -176,13 +202,59 @@ struct AssetWatcher(Movable):
                 count += self._watch_recursive_under(child, root_dir, depth + 1)
         return count
 
+    def _register_fallback_root(mut self, clean_root: String):
+        for i in range(len(self.fallback_roots)):
+            if self.fallback_roots[i] == clean_root:
+                return
+        self.fallback_roots.append(clean_root)
+
+    def _scan_dir_stamps(
+        self,
+        cur_dir: String,
+        rel_prefix: String,
+        mut out: Dict[String, Tuple[Int, Int]],
+        depth: Int = 0,
+    ):
+        """Recursively snapshots `(mtime, size)` via `file_stamp` for non-inotify fallback diffing (`#068`)."""
+        if depth >= MAX_WATCH_DEPTH or cur_dir.byte_length() == 0:
+            return
+        var entries = list_directory(cur_dir)
+        for name in entries:
+            var child = (cur_dir + "/" + name) if cur_dir != "/" else ("/" + name)
+            if _is_symlink(child):
+                continue
+            var rel = (rel_prefix + "/" + name) if rel_prefix.byte_length() > 0 else name
+            if _is_directory_path(child):
+                self._scan_dir_stamps(child, rel, out, depth + 1)
+            elif self._matches_ext(name):
+                var st = file_stamp(child)
+                if st[0] != 0 or st[1] != 0:
+                    out[rel] = st
+
+    def seed_snapshot(mut self) -> Int:
+        """Captures an initial `(mtime, size)` baseline across all watched fallback roots without firing changes."""
+        var next_stamps = Dict[String, Tuple[Int, Int]]()
+        for ri in range(len(self.fallback_roots)):
+            self._scan_dir_stamps(self.fallback_roots[ri], "", next_stamps)
+        self.snapshot_stamps = next_stamps^
+        self.snapshot_seeded = True
+        self.last_snapshot_poll_at = -1.0
+        return len(self.snapshot_stamps)
+
     def watch_recursive(mut self, root_dir: String) -> Int:
-        """Recursively registers `root_dir` and all existing subdirectories with `inotify`,
-        returning relative paths from `poll_ready` and auto-watching newly created subdirectories."""
+        """Recursively registers `root_dir` and all existing subdirectories with `inotify`
+        (and seeds `file_stamp` fallback snapshot when `fd < 0`), returning relative paths from
+        `poll_ready` / `poll_throttled` and auto-watching newly created subdirectories."""
         var clean_root = _strip_trailing_slash(root_dir)
         if clean_root.byte_length() == 0:
             return 0
-        return self._watch_recursive_under(clean_root, clean_root)
+        if self.enabled:
+            self._register_fallback_root(clean_root)
+        var watched = self._watch_recursive_under(clean_root, clean_root)
+        if self.enabled and self.fd < 0:
+            var seeded = self.seed_snapshot()
+            return max(1, seeded)
+        return watched
 
     def _matches_ext(self, name: String) -> Bool:
         if len(self.extensions) == 0:
@@ -423,6 +495,46 @@ struct AssetWatcher(Movable):
                     deleted.append(p)
                 self.pending_deletes.clear()
         return deleted^
+
+    def poll_throttled(mut self, now_sec: Float64 = -1.0) -> Tuple[List[String], List[String]]:
+        """Returns `(changed, deleted)` paths. Uses `inotify` when `fd >= 0`, or throttled `0.25s`
+        recursive `file_stamp` snapshot diffing directly inside `AssetWatcher` when `fd < 0` (`#068`)."""
+        var changed = List[String]()
+        var deleted = List[String]()
+        if not self.enabled:
+            return (changed^, deleted^)
+        var t = get_time() if now_sec < 0.0 else now_sec
+        if self.fd >= 0:
+            changed = self.poll_ready(t)
+            deleted = self.poll_deleted(t)
+            return (changed^, deleted^)
+        if len(self.fallback_roots) == 0:
+            return (changed^, deleted^)
+        if (
+            self.snapshot_seeded
+            and self.last_snapshot_poll_at >= 0.0
+            and t >= self.last_snapshot_poll_at
+            and (t - self.last_snapshot_poll_at) < self.poll_interval_sec
+        ):
+            return (changed^, deleted^)
+        var cur = Dict[String, Tuple[Int, Int]]()
+        for ri in range(len(self.fallback_roots)):
+            self._scan_dir_stamps(self.fallback_roots[ri], "", cur)
+        self.snapshot_scans += 1
+        self.last_snapshot_poll_at = t
+        if not self.snapshot_seeded:
+            self.snapshot_stamps = cur^
+            self.snapshot_seeded = True
+            return (changed^, deleted^)
+        for item in cur.items():
+            var prev = self.snapshot_stamps.get(item.key)
+            if not prev or prev.value()[0] != item.value[0] or prev.value()[1] != item.value[1]:
+                changed.append(item.key)
+        for old_item in self.snapshot_stamps.items():
+            if not cur.get(old_item.key):
+                deleted.append(old_item.key)
+        self.snapshot_stamps = cur^
+        return (changed^, deleted^)
 
     def consume_overflow_resync(mut self) -> Bool:
         """Returns `True` once if an `IN_Q_OVERFLOW` triggered a full-tree resync since last check."""

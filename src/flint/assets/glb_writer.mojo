@@ -2,7 +2,7 @@
 from std.math import isfinite
 from flint.platform.os import write_bytes
 from flint.core.math import Mat4, Vec3
-from flint.assets.draco import encode_draco_mesh
+from flint.assets.draco import encode_draco_mesh_with_remap
 from flint.assets.glb_native import (
     GltfCamera,
     GltfMaterialExtension,
@@ -411,6 +411,7 @@ def encode_native_glb(
         var idx_acc = -1
         var draco_ext_json = String("")
         var draco_encoded_skin = False
+        var draco_remap = List[Int]()
 
         var has_valid_skin = (
             len(mesh.joints) == vcount * 4
@@ -423,16 +424,21 @@ def encode_native_glb(
             and len(mesh.joints_extra) == 0
         )
         if use_draco:
-            # Preserve exact vertex order when glTF morph targets are attached; otherwise honor `draco_edgebreaker`
-            var eff_eb = draco_edgebreaker and mesh.morph_count == 0
-            var drc_bytes = encode_draco_mesh(
+            # #065: Edgebreaker works with morph targets too via vertex-order remapping of glTF target accessors.
+            # Keep `allow_seams=(mesh.morph_count == 0)` so glTF morph target primitives stay single-decoder for glb_native.
+            var eff_eb = draco_edgebreaker
+            var drc_res = encode_draco_mesh_with_remap(
                 mesh,
                 draco_pos_bits,
                 draco_norm_bits,
                 draco_uv_bits,
                 use_edgebreaker=eff_eb,
+                allow_seams=(mesh.morph_count == 0),
             )
+            var drc_bytes = drc_res[0].copy()
+            draco_remap = drc_res[1].copy()
             if len(drc_bytes) > 0:
+                var draco_vcount = len(draco_remap) if len(draco_remap) > 0 else vcount
                 pad4(bin_data, 0)
                 var drc_off = len(bin_data)
                 for b in drc_bytes:
@@ -465,18 +471,18 @@ def encode_native_glb(
 
                 pos_acc = len(accessors)
                 accessors.append(
-                    '{"componentType": 5126, "count": ' + String(vcount)
+                    '{"componentType": 5126, "count": ' + String(draco_vcount)
                     + ', "type": "VEC3", "min": [' + fmt_f32(min_x) + ", " + fmt_f32(min_y) + ", " + fmt_f32(min_z)
                     + '], "max": [' + fmt_f32(max_x) + ", " + fmt_f32(max_y) + ", " + fmt_f32(max_z) + "]}"
                 )
                 var drc_attrs = String('"POSITION": 0')
                 if len(mesh.normals) >= vcount * 3:
                     norm_acc = len(accessors)
-                    accessors.append('{"componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC3"}')
+                    accessors.append('{"componentType": 5126, "count": ' + String(draco_vcount) + ', "type": "VEC3"}')
                     drc_attrs += ', "NORMAL": 1'
                 if len(mesh.texcoords) >= vcount * 2:
                     uv_acc = len(accessors)
-                    accessors.append('{"componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC2"}')
+                    accessors.append('{"componentType": 5126, "count": ' + String(draco_vcount) + ', "type": "VEC2"}')
                     drc_attrs += ', "TEXCOORD_0": 2'
                 if len(mesh.colors) >= vcount * 4:
                     var d_nonwhite = False
@@ -487,14 +493,14 @@ def encode_native_glb(
                     if d_nonwhite:
                         col_acc = len(accessors)
                         accessors.append(
-                            '{"componentType": 5121, "normalized": true, "count": ' + String(vcount) + ', "type": "VEC4"}'
+                            '{"componentType": 5121, "normalized": true, "count": ' + String(draco_vcount) + ', "type": "VEC4"}'
                         )
                         drc_attrs += ', "COLOR_0": 3'
                 if has_valid_skin:
                     jnt0_acc = len(accessors)
-                    accessors.append('{"componentType": 5123, "count": ' + String(vcount) + ', "type": "VEC4"}')
+                    accessors.append('{"componentType": 5123, "count": ' + String(draco_vcount) + ', "type": "VEC4"}')
                     wgt0_acc = len(accessors)
-                    accessors.append('{"componentType": 5126, "count": ' + String(vcount) + ', "type": "VEC4"}')
+                    accessors.append('{"componentType": 5126, "count": ' + String(draco_vcount) + ', "type": "VEC4"}')
                     drc_attrs += ', "JOINTS_0": 4, "WEIGHTS_0": 5'
                     draco_encoded_skin = True
                 var d_icount = (len(mesh.indices) // 3) * 3 if len(mesh.indices) >= 3 else (vcount // 3) * 3
@@ -999,34 +1005,65 @@ def encode_native_glb(
                     or (mesh.morph_tangents and len(mesh.morph_tangents) != size)):
                 print("[Flint GLB] Incomplete morph deltas on primitive", m_idx)
                 return List[UInt8]()
+            var remap_morphs = use_draco and len(draco_remap) > 0
+            var target_vcount = len(draco_remap) if remap_morphs else vcount
+            var target_stride = target_vcount * 3
             var targets = List[String]()
             for j in range(mesh.morph_count):
                 var start = j * stride
                 var attributes = List[String]()
                 if mesh.morph_positions:
-                    var positions = List[Float32](mesh.morph_positions[start:start + stride])
+                    var positions = List[Float32](capacity=target_stride)
+                    if remap_morphs:
+                        for dv in range(target_vcount):
+                            var ov = draco_remap[dv]
+                            positions.append(mesh.morph_positions[start + ov * 3])
+                            positions.append(mesh.morph_positions[start + ov * 3 + 1])
+                            positions.append(mesh.morph_positions[start + ov * 3 + 2])
+                    else:
+                        positions = List[Float32](mesh.morph_positions[start:start + stride])
                     var low = List[String]()
                     var high = List[String]()
                     for axis in range(3):
                         var lo = positions[axis]
                         var hi = lo
-                        for k in range(axis, stride, 3):
+                        for k in range(axis, target_stride, 3):
                             lo = min(lo, positions[k])
                             hi = max(hi, positions[k])
                         low.append(fmt_f32(lo))
                         high.append(fmt_f32(hi))
                     var bounds = ',"min":[' + ",".join(low) + '],"max":[' + ",".join(high) + "]"
-                    var index = _append_accessor(bin_data, buffer_views, accessors, 0, 0, positions, vcount, "VEC3", bounds, 34962)
+                    var index = _append_accessor(
+                        bin_data, buffer_views, accessors, 0, 0, positions, target_vcount, "VEC3", bounds, 34962
+                    )
                     attributes.append('"POSITION":' + String(index))
                 if mesh.morph_normals:
-                    var normals = List[Float32](mesh.morph_normals[start:start + stride])
-                    var normal_index = _append_accessor(bin_data, buffer_views, accessors, 0, 0,
-                                                        normals, vcount, "VEC3", target=34962)
+                    var normals = List[Float32](capacity=target_stride)
+                    if remap_morphs:
+                        for dv in range(target_vcount):
+                            var ov = draco_remap[dv]
+                            normals.append(mesh.morph_normals[start + ov * 3])
+                            normals.append(mesh.morph_normals[start + ov * 3 + 1])
+                            normals.append(mesh.morph_normals[start + ov * 3 + 2])
+                    else:
+                        normals = List[Float32](mesh.morph_normals[start:start + stride])
+                    var normal_index = _append_accessor(
+                        bin_data, buffer_views, accessors, 0, 0, normals, target_vcount, "VEC3", target=34962
+                    )
                     attributes.append('"NORMAL":' + String(normal_index))
                 if mesh.morph_tangents:
-                    var tangents = List[Float32](mesh.morph_tangents[start:start + stride])
-                    var tangent_index = _append_accessor(bin_data, buffer_views, accessors, 0, 0,
-                                                         tangents, vcount, "VEC3", target=34962)
+                    var tangents = List[Float32](capacity=target_stride)
+                    if remap_morphs:
+                        for dv in range(target_vcount):
+                            var ov = draco_remap[dv]
+                            tangents.append(mesh.morph_tangents[start + ov * 3])
+                            tangents.append(mesh.morph_tangents[start + ov * 3 + 1])
+                            tangents.append(mesh.morph_tangents[start + ov * 3 + 2])
+                    else:
+                        tangents = List[Float32](mesh.morph_tangents[start:start + stride])
+                    var tangent_index = _append_accessor(
+                        bin_data, buffer_views, accessors, 0, 0, tangents, target_vcount, "VEC3", target=34962
+                    )
                     attributes.append('"TANGENT":' + String(tangent_index))
                 targets.append("{" + ",".join(attributes) + "}")
             prim += ',"targets":[' + ",".join(targets) + "]"

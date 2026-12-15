@@ -257,6 +257,10 @@ struct _ActiveHitboxEntry(Copyable, Movable):
     var owner_entity: Entity
     var hb: HitboxComponent
     var wpos: Vec3
+    var prev_wpos: Vec3
+    var use_swept: Bool
+    var wtip: Vec3
+    var use_blade: Bool
     var attacker_id: Int
 
     def __init__(
@@ -265,12 +269,20 @@ struct _ActiveHitboxEntry(Copyable, Movable):
         owner_entity: Entity,
         var hb: HitboxComponent,
         wpos: Vec3,
+        prev_wpos: Vec3,
+        use_swept: Bool,
+        wtip: Vec3,
+        use_blade: Bool,
         attacker_id: Int,
     ):
         self.entity = entity
         self.owner_entity = owner_entity
         self.hb = hb^
         self.wpos = wpos
+        self.prev_wpos = prev_wpos
+        self.use_swept = use_swept
+        self.wtip = wtip
+        self.use_blade = use_blade
         self.attacker_id = attacker_id
 
     def __init__(out self, *, copy: Self):
@@ -278,7 +290,24 @@ struct _ActiveHitboxEntry(Copyable, Movable):
         self.owner_entity = copy.owner_entity
         self.hb = copy.hb.copy()
         self.wpos = copy.wpos
+        self.prev_wpos = copy.prev_wpos
+        self.use_swept = copy.use_swept
+        self.wtip = copy.wtip
+        self.use_blade = copy.use_blade
         self.attacker_id = copy.attacker_id
+
+
+def use_consumable_item(
+    mut world: World, entity: Entity, catalog: ItemCatalog, item_id: Int
+) -> Bool:
+    """Applies a consumable item from `entity`'s `InventoryComponent` onto its `CombatStateComponent` (`#095`)."""
+    var inv_opt = world.get_ptr_mut[InventoryComponent](entity)
+    var cs_opt = world.get_ptr_mut[CombatStateComponent](entity)
+    if not inv_opt or not cs_opt:
+        return False
+    return inv_opt.value()[unsafe_offset=0].use_consumable_item(
+        catalog, item_id, cs_opt.value()[unsafe_offset=0]
+    )
 
 
 def _sys_gameplay_fixed(
@@ -310,8 +339,26 @@ def _sys_gameplay_fixed(
 
     _ = world.for_each1[CombatStateComponent, _step_combat]()
 
-    # 2. Collect active HitboxComponents (including bone-socketed weapon hitboxes with `owner_entity` / `Parent`),
-    #    then resolve against ALL HurtboxComponents via `for_each1[HurtboxComponent]` (#095)
+    # 1b. Sync equipped weapon/armor bonuses from InventoryComponent into sibling CombatStateComponent (`#095`)
+    var cat_equip_opt = resources.get_ptr[GameplayCatalogResource]()
+    if cat_equip_opt:
+        var cat_equip_ptr = cat_equip_opt.value()
+
+        def _sync_equip_cb(
+            ee: Entity,
+            inv_ptr: Pointer[InventoryComponent, MutAnyOrigin],
+            cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin],
+        ) capturing:
+            _ = ee
+            inv_ptr[unsafe_offset=0].sync_equipment_to_combat(
+                cat_equip_ptr[unsafe_offset=0].items, cs_ptr[unsafe_offset=0]
+            )
+
+        _ = world.for_each2[InventoryComponent, CombatStateComponent, _sync_equip_cb]()
+
+    # 2. Collect active HitboxComponents (including bone-socketed weapon hitboxes with `owner_entity` / `Parent`,
+    #    swept anti-tunneling previous origin, and optional blade tip segment), then resolve against ALL
+    #    HurtboxComponents via `for_each1[HurtboxComponent]` (#095)
     var active_hitboxes = List[_ActiveHitboxEntry]()
 
     def _collect_hitboxes(ae: Entity, hb_ptr: Pointer[HitboxComponent, MutAnyOrigin]) capturing:
@@ -325,11 +372,25 @@ def _sys_gameplay_fixed(
             else:
                 hb.active = False
         if not hb.active:
+            hb.has_prev_world_pos = False
             return
+        var hb_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb.local_offset)
+        var use_swept = hb.has_prev_world_pos and hb.prev_attack_id == hb.attack_id
+        var prev_wpos = hb.prev_world_pos if use_swept else hb_wpos
+        hb.prev_world_pos = hb_wpos
+        hb.prev_attack_id = hb.attack_id
+        hb.has_prev_world_pos = True
+        var use_blade = hb.tip_offset.length_squared() > Float32(1.0e-6)
+        var hb_wtip = (
+            _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb.local_offset + hb.tip_offset)
+            if use_blade
+            else hb_wpos
+        )
         var hb_copy = hb.copy()
-        var hb_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb_copy.local_offset)
         var attacker_id = Int(owner_e.to_bits() & UInt64(0x7FFFFFFF))
-        active_hitboxes.append(_ActiveHitboxEntry(ae, owner_e, hb_copy^, hb_wpos, attacker_id))
+        active_hitboxes.append(
+            _ActiveHitboxEntry(ae, owner_e, hb_copy^, hb_wpos, prev_wpos, use_swept, hb_wtip, use_blade, attacker_id)
+        )
 
     _ = world.for_each1[HitboxComponent, _collect_hitboxes]()
 
@@ -368,6 +429,10 @@ def _sys_gameplay_fixed(
                         d_cs_ptr[unsafe_offset=0],
                         active_hitboxes[hi].attacker_id,
                         defender_id,
+                        prev_hitbox_world_pos=active_hitboxes[hi].prev_wpos,
+                        use_swept_hitbox=active_hitboxes[hi].use_swept,
+                        hitbox_world_tip=active_hitboxes[hi].wtip,
+                        use_blade_segment=active_hitboxes[hi].use_blade,
                     )
                     if has_att_state
                     else evaluate_combat_hit(
@@ -379,10 +444,18 @@ def _sys_gameplay_fixed(
                         d_cs_ptr[unsafe_offset=0],
                         active_hitboxes[hi].attacker_id,
                         defender_id,
+                        prev_hitbox_world_pos=active_hitboxes[hi].prev_wpos,
+                        use_swept_hitbox=active_hitboxes[hi].use_swept,
+                        hitbox_world_tip=active_hitboxes[hi].wtip,
+                        use_blade_segment=active_hitboxes[hi].use_blade,
                     )
                 )
                 if res[0]:
                     var ev = res[1]
+                    if ev.was_parried:
+                        var a_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](ae)
+                        if a_hb_opt:
+                            a_hb_opt.value()[unsafe_offset=0].active = False
                     if not d_cs_ptr[unsafe_offset=0].is_attacking:
                         var d_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](def_owner_e)
                         if d_hb_opt:

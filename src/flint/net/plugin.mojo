@@ -104,11 +104,13 @@ from flint.net.replicator import (
     SnapshotReplicator,
 )
 from flint.net.rollback import (
+    ROLLBACK_SNAPSHOT_MASK,
     ClockPacer,
     EcsRollbackArena,
     PhysicsRollbackAdapter,
     RollbackInput,
     RollbackSession,
+    RollbackWorld,
     VisualSmoother,
 )
 from flint.net.room import (
@@ -699,6 +701,8 @@ struct NetTransportResource(Resource, Movable):
     var ws_virtual_bridges: List[WebBridgeGateway[VirtualEndpoint]]
     var directory_relays: List[RoomDirectoryRelay[UdpSocket]]
     var virtual_relays: List[RoomDirectoryRelay[VirtualEndpoint]]
+    var rollback_udp: List[UdpSocket]
+    var rollback_virtual: List[VirtualEndpoint]
     var peer_cids: List[Int]
     var matchmaking: MatchmakingQueue
     var shard_metrics: List[ShardLoadMetric]
@@ -721,6 +725,8 @@ struct NetTransportResource(Resource, Movable):
         self.ws_virtual_bridges = List[WebBridgeGateway[VirtualEndpoint]]()
         self.directory_relays = List[RoomDirectoryRelay[UdpSocket]]()
         self.virtual_relays = List[RoomDirectoryRelay[VirtualEndpoint]]()
+        self.rollback_udp = List[UdpSocket]()
+        self.rollback_virtual = List[VirtualEndpoint]()
         self.peer_cids = List[Int]()
         self.matchmaking = MatchmakingQueue()
         self.shard_metrics = List[ShardLoadMetric]()
@@ -866,6 +872,16 @@ struct NetTransportResource(Resource, Movable):
     def attach_virtual_relay(mut self, var relay: RoomDirectoryRelay[VirtualEndpoint]):
         self.virtual_relays.clear()
         self.virtual_relays.append(relay^)
+
+    def attach_rollback_udp(mut self, var sock: UdpSocket):
+        """Attaches a dedicated `UdpSocket` transport for `NetRollbackPlugin[InputT]` (`#092`)."""
+        self.rollback_udp.clear()
+        self.rollback_udp.append(sock^)
+
+    def attach_rollback_virtual(mut self, var ep: VirtualEndpoint):
+        """Attaches a dedicated `VirtualEndpoint` transport for `NetRollbackPlugin[InputT]` (`#092`)."""
+        self.rollback_virtual.clear()
+        self.rollback_virtual.append(ep^)
 
     def bind_udp(
         mut self,
@@ -1033,6 +1049,8 @@ struct NetTransportResource(Resource, Movable):
         self.ws_virtual_bridges.clear()
         self.directory_relays.clear()
         self.virtual_relays.clear()
+        self.rollback_udp.clear()
+        self.rollback_virtual.clear()
         self.peer_cids.clear()
         zeroize_bytes(self.udp_token_key)
         self.udp_token_key.clear()
@@ -1060,6 +1078,97 @@ struct RollbackSessionResource[InputT: RollbackInput](Resource, Movable):
 
     def __init__(out self, var session: RollbackSession[Self.InputT]):
         self.session = session^
+
+
+struct RollbackStepInputBuffer[InputT: RollbackInput](Resource, Movable):
+    """Canonical per-tick input slice bound BEFORE every normal or rollback resimulation step (`#092`).
+
+    Deterministic `STAGE_FIXED_UPDATE` systems read `buf.peer_inputs[peer_id]` and
+    `buf.current_tick` / `buf.is_resimulating` directly from this resource so forward execution
+    and multi-tick rollback resimulation consume bit-identical inputs.
+    """
+    comptime RESOURCE_ID: UInt64 = comp_hash64(reflect[Self].name())
+    var current_tick: Int
+    var is_resimulating: Bool
+    var peer_count: Int
+    var peer_inputs: List[Self.InputT]
+    var pending_local_input: Self.InputT
+    var has_pending_local_input: Bool
+    var bound_ticks_count: Int
+    var resim_ticks_bound: Int
+
+    def __init__(out self, peer_count: Int = 2):
+        var pc = max(1, min(8, peer_count))
+        self.current_tick = 0
+        self.is_resimulating = False
+        self.peer_count = pc
+        self.peer_inputs = List[Self.InputT](length=pc, fill=Self.InputT())
+        self.pending_local_input = Self.InputT()
+        self.has_pending_local_input = False
+        self.bound_ticks_count = 0
+        self.resim_ticks_bound = 0
+
+    def set_local_input(mut self, inp: Self.InputT):
+        """Stages the local player's input frame for `NetRollbackPlugin[InputT]` transmission & simulation."""
+        self.pending_local_input = inp
+        self.has_pending_local_input = True
+
+    def bind_tick_inputs(
+        mut self,
+        tick: Int,
+        is_resimulating: Bool,
+        inputs: List[Self.InputT],
+    ):
+        """Binds the canonical per-peer `InputT` slice for `tick` prior to executing fixed-step systems."""
+        self.current_tick = tick
+        self.is_resimulating = is_resimulating
+        self.peer_count = len(inputs)
+        self.peer_inputs = inputs.copy()
+        self.bound_ticks_count += 1
+        if is_resimulating:
+            self.resim_ticks_bound += 1
+
+    @staticmethod
+    def encode_tick_inputs(inputs: List[Self.InputT]) -> List[UInt8]:
+        """Bit-packs a per-peer `InputT` slice into canonical bytes for `RollbackDriverResource.input_history`."""
+        var w = BitWriter(32)
+        var n = min(255, len(inputs))
+        w.write_u8(UInt8(n))
+        for i in range(n):
+            inputs[i].encode_bits(w)
+        return w.finish()
+
+    def bind_from_encoded(
+        mut self, tick: Int, is_resimulating: Bool, payload: List[UInt8]
+    ) -> Bool:
+        """Decodes a canonical `encode_tick_inputs` byte slice and binds it onto this buffer."""
+        if len(payload) == 0:
+            return False
+        var r = BitReader(payload)
+        var n = Int(r.read_u8())
+        if r.overflowed or n <= 0 or n > 8:
+            return False
+        var decoded = List[Self.InputT](capacity=n)
+        for _ in range(n):
+            var inp = Self.InputT()
+            inp.decode_bits(r)
+            if r.overflowed:
+                return False
+            decoded.append(inp)
+        self.bind_tick_inputs(tick, is_resimulating, decoded)
+        return True
+
+    def get_peer_input(self, peer_id: Int) -> Self.InputT:
+        if peer_id >= 0 and peer_id < len(self.peer_inputs):
+            return self.peer_inputs[peer_id]
+        return Self.InputT()
+
+
+comptime RollbackBindInputFn = def(
+    Pointer[Resources, MutAnyOrigin], Int, Bool
+) thin -> Bool
+"""Typed callback registered by `NetRollbackPlugin[InputT]` to bind canonical per-peer inputs
+for `(sim_t, is_resimulating)` into `RollbackStepInputBuffer[InputT]` before each resim step."""
 
 
 struct ReplicationGraphResource(Resource, Movable):
@@ -1172,6 +1281,8 @@ struct RollbackDriverResource(Resource, Movable):
     var resim_ticks_executed: Int
     var last_resim_start_tick: Int
     var last_resim_end_tick: Int
+    var bind_tick_input_fn: Optional[RollbackBindInputFn]
+    var resim_inputs_bound: Int
 
     def __init__(out self, capacity: Int = 64, slot_bytes: Int = 65536):
         self.enabled = True
@@ -1197,6 +1308,12 @@ struct RollbackDriverResource(Resource, Movable):
         self.resim_ticks_executed = 0
         self.last_resim_start_tick = -1
         self.last_resim_end_tick = -1
+        self.bind_tick_input_fn = None
+        self.resim_inputs_bound = 0
+
+    def set_input_binder(mut self, fn_ptr: RollbackBindInputFn):
+        """Registers the typed `RollbackStepInputBuffer[InputT]` pre-step binder called before every resim tick."""
+        self.bind_tick_input_fn = Optional[RollbackBindInputFn](fn_ptr)
 
     def register_resim_step(
         mut self, name: String, fn_ptr: SystemFn, user_ctx: Int = 0, order: Int = 0
@@ -1242,7 +1359,11 @@ struct RollbackDriverResource(Resource, Movable):
         ref sys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
         for i in range(len(sys)):
             var nm = sys[i].name
-            if nm == "flint.net.rollback_driver" or nm == "flint.net.fixed_step":
+            if (
+                nm == "flint.net.rollback_driver"
+                or nm == "flint.net.fixed_step"
+                or nm == "flint.net.rollback_bind_forward"
+            ):
                 continue
             _ = self.register_resim_step(nm, sys[i].fn_ptr, sys[i].user_ctx, i)
 
@@ -3201,6 +3322,9 @@ def _sys_net_rollback_driver(
                     rb.active_resim_tick = sim_t
                     rb.current_tick = sim_t
                     fix.tick_count = UInt64(sim_t)
+                    if rb.bind_tick_input_fn:
+                        if rb.bind_tick_input_fn.value()(res_ptr, sim_t, True):
+                            rb.resim_inputs_bound += 1
                     var ran_phys = False
                     for si in range(len(steps)):
                         var sfn = steps[si].fn_ptr
@@ -3216,6 +3340,8 @@ def _sys_net_rollback_driver(
                 rb.active_resim_tick = -1
                 rb.resimulations_performed += 1
                 fix.tick_count = UInt64(replay_end)
+                if rb.bind_tick_input_fn:
+                    _ = rb.bind_tick_input_fn.value()(res_ptr, replay_end, False)
             tick = Int(fix.tick_count)
     if rb.auto_capture:
         _ = rb.capture_tick(tick, world, pw_opt)
@@ -3346,4 +3472,288 @@ struct NetPlugin(EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
                 "flint.net.shutdown",
                 _sys_net_shutdown,
                 exclusive=True,
+            )
+
+
+# ---------------------------------------------------------------------------
+# Live `NetRollbackPlugin[InputT]` (`#092`)
+# ---------------------------------------------------------------------------
+
+struct _DriverBridgeRollbackWorld[InputT: RollbackInput](RollbackWorld, Movable):
+    """Lightweight `RollbackWorld` bridge used by `NetRollbackPlugin[InputT]` in `STAGE_FIRST`
+    to harvest misprediction restore ticks and canonical per-tick `InputT` slices from
+    `RollbackSession[InputT].poll_network` without double-stepping the ECS `World` (`#092`)."""
+    var rb_addr: Int
+    var restore_tick: Int
+    var last_step_tick: Int
+
+    def __init__(out self, rb_addr: Int):
+        self.rb_addr = rb_addr
+        self.restore_tick = -1
+        self.last_step_tick = -1
+
+    def save_snapshot(self, mut writer: BlobWriter):
+        _ = writer
+
+    def load_snapshot(mut self, addr: Int, length: Int):
+        _ = addr
+        _ = length
+
+    def save_flat_snapshot(mut self, tick: Int) -> Tuple[Bool, UInt64]:
+        if self.rb_addr != 0:
+            ref rb = Pointer[RollbackDriverResource, MutAnyOrigin](
+                unsafe_from_address=self.rb_addr
+            )[unsafe_offset=0]
+            return (True, rb.last_ecs_hash if rb.last_ecs_hash != UInt64(0) else UInt64(tick + 1))
+        return (True, UInt64(tick + 1))
+
+    def load_flat_snapshot(mut self, tick: Int) -> Bool:
+        if self.restore_tick < 0 or tick < self.restore_tick:
+            self.restore_tick = tick
+        return True
+
+    def step_rollback_tick(mut self, inputs_ptr: Int, num_peers: Int, tick: Int):
+        self.last_step_tick = tick
+        if self.rb_addr == 0 or inputs_ptr == 0 or num_peers <= 0:
+            return
+        ref rb = Pointer[RollbackDriverResource, MutAnyOrigin](
+            unsafe_from_address=self.rb_addr
+        )[unsafe_offset=0]
+        var p_in = Pointer[Self.InputT, ImmutAnyOrigin](unsafe_from_address=inputs_ptr)
+        var slice = List[Self.InputT](capacity=num_peers)
+        for p in range(num_peers):
+            slice.append(p_in[unsafe_offset=p])
+        rb.record_tick_input(
+            tick, RollbackStepInputBuffer[Self.InputT].encode_tick_inputs(slice)
+        )
+
+
+def _bind_rollback_step_inputs[InputT: RollbackInput](
+    res_ptr: Pointer[Resources, MutAnyOrigin], sim_t: Int, is_resimulating: Bool
+) -> Bool:
+    """Binds tick `sim_t`'s canonical per-peer `InputT` slice into `RollbackStepInputBuffer[InputT]`
+    prior to executing `RollbackDriverResource.resim_steps` (`#092`)."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var buf_opt = resources.get_ptr_mut[RollbackStepInputBuffer[InputT]]()
+    if not buf_opt:
+        return False
+    ref buf = buf_opt.value()[unsafe_offset=0]
+    buf.current_tick = sim_t
+    buf.is_resimulating = is_resimulating
+    var rb_opt = resources.get_ptr[RollbackDriverResource]()
+    if rb_opt:
+        var hist = rb_opt.value()[unsafe_offset=0].get_tick_input(sim_t)
+        if hist[0] and len(hist[1]) > 0:
+            if buf.bind_from_encoded(sim_t, is_resimulating, hist[1]):
+                return True
+    var sess_opt = resources.get_ptr_mut[RollbackSessionResource[InputT]]()
+    if sess_opt:
+        ref sess = sess_opt.value()[unsafe_offset=0].session
+        var slice = List[InputT](capacity=sess.num_peers)
+        for p in range(sess.num_peers):
+            slice.append(sess._predict_or_auth_input(p, sim_t))
+        buf.bind_tick_inputs(sim_t, is_resimulating, slice)
+        var rb_mut_opt = resources.get_ptr_mut[RollbackDriverResource]()
+        if rb_mut_opt:
+            rb_mut_opt.value()[unsafe_offset=0].record_tick_input(
+                sim_t, RollbackStepInputBuffer[InputT].encode_tick_inputs(slice)
+            )
+        return True
+    return False
+
+
+def _poll_rollback_session_transport[
+    InputT: RollbackInput, TransT: NetTransport
+](
+    mut sess: RollbackSession[InputT],
+    mut rb: RollbackDriverResource,
+    mut buf: RollbackStepInputBuffer[InputT],
+    mut transport: TransT,
+    now_ms: Float64,
+):
+    if sess.current_tick == 0 and sess.snapshots[0].tick != 0:
+        sess.snapshots[0].tick = 0
+        sess.snapshots[0].is_flat = True
+    var bridge = _DriverBridgeRollbackWorld[InputT](Int(Pointer(to=rb)))
+    sess.poll_network(bridge, transport, now_ms)
+
+    # Forward misprediction restore tick & canonical per-tick input slices into RollbackDriverResource
+    if bridge.restore_tick >= 0 and bridge.restore_tick < sess.current_tick:
+        for sim_t in range(bridge.restore_tick, sess.current_tick):
+            var slice = List[InputT](capacity=sess.num_peers)
+            for p in range(sess.num_peers):
+                slice.append(sess._predict_or_auth_input(p, sim_t))
+            rb.record_tick_input(
+                sim_t, RollbackStepInputBuffer[InputT].encode_tick_inputs(slice)
+            )
+        rb.request_restore(bridge.restore_tick, sess.current_tick)
+
+    # Schedule & transmit local input frames for the upcoming tick
+    var sched_t = sess.current_tick + sess.input_delay_ticks
+    if buf.has_pending_local_input or sess.local_scheduled_tick < sched_t:
+        var local_in = buf.pending_local_input if buf.has_pending_local_input else InputT()
+        var canon_in = sess._canonicalize_input(local_in)
+        sess._store_auth_input(sess.local_peer_id, sched_t, canon_in)
+        if sched_t > sess.peer_confirmed_tick[sess.local_peer_id]:
+            sess.peer_confirmed_tick[sess.local_peer_id] = sched_t
+        sess.local_scheduled_tick = sched_t
+        buf.has_pending_local_input = False
+        sess._broadcast_packet(transport, now_ms)
+    elif sess.local_scheduled_tick >= 0:
+        sess._broadcast_packet(transport, now_ms)
+
+
+def _sys_net_rollback_poll[InputT: RollbackInput](
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """`STAGE_FIRST` GGPO rollback transport poll: exchanges local/remote `InputT` frames against
+    `NetTransportResource` and forwards mispredictions + canonical input history to `RollbackDriverResource` (`#092`)."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var sess_opt = resources.get_ptr_mut[RollbackSessionResource[InputT]]()
+    var rb_opt = resources.get_ptr_mut[RollbackDriverResource]()
+    var buf_opt = resources.get_ptr_mut[RollbackStepInputBuffer[InputT]]()
+    var tr_opt = resources.get_ptr_mut[NetTransportResource]()
+    if not sess_opt or not rb_opt or not buf_opt or not tr_opt:
+        return
+    ref sess = sess_opt.value()[unsafe_offset=0].session
+    ref rb = rb_opt.value()[unsafe_offset=0]
+    ref buf = buf_opt.value()[unsafe_offset=0]
+    ref tr = tr_opt.value()[unsafe_offset=0]
+    var now_ms = 0.0
+    var cfg_opt = resources.get_ptr[NetConfigResource]()
+    if cfg_opt:
+        now_ms = cfg_opt.value()[unsafe_offset=0].now_ms
+
+    if len(tr.rollback_virtual) > 0:
+        _poll_rollback_session_transport(sess, rb, buf, tr.rollback_virtual[0], now_ms)
+    elif len(tr.rollback_udp) > 0:
+        _poll_rollback_session_transport(sess, rb, buf, tr.rollback_udp[0], now_ms)
+    elif len(tr.virtual_hubs) > 0:
+        _poll_rollback_session_transport(sess, rb, buf, tr.virtual_hubs[0].transport, now_ms)
+    elif len(tr.udp_hubs) > 0:
+        _poll_rollback_session_transport(sess, rb, buf, tr.udp_hubs[0].transport, now_ms)
+    elif len(tr.relayed_hubs) > 0:
+        _poll_rollback_session_transport(sess, rb, buf, tr.relayed_hubs[0].transport, now_ms)
+
+
+def _sys_net_rollback_bind_forward[InputT: RollbackInput](
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    """`STAGE_FIXED_UPDATE` forward-tick input binder: runs right after `_sys_net_rollback_driver`,
+    binds canonical per-peer `InputT` for the live tick into `RollbackStepInputBuffer[InputT]`,
+    records `RollbackDriverResource.input_history[tick]`, and advances `RollbackSession` state (`#092`)."""
+    ref resources = res_ptr[unsafe_offset=0]
+    var rb_opt = resources.get_ptr_mut[RollbackDriverResource]()
+    var buf_opt = resources.get_ptr_mut[RollbackStepInputBuffer[InputT]]()
+    var fix_opt = resources.get_ptr[FixedTime]()
+    if not rb_opt or not buf_opt or not fix_opt:
+        return
+    ref rb = rb_opt.value()[unsafe_offset=0]
+    if rb.is_resimulating:
+        return
+    ref buf = buf_opt.value()[unsafe_offset=0]
+    var tick = Int(fix_opt.value()[unsafe_offset=0].tick_count)
+    var sess_opt = resources.get_ptr_mut[RollbackSessionResource[InputT]]()
+    if sess_opt:
+        ref sess = sess_opt.value()[unsafe_offset=0].session
+        var sched_t = tick + sess.input_delay_ticks
+        if not sess._has_auth_input(sess.local_peer_id, sched_t):
+            var local_in = buf.pending_local_input if buf.has_pending_local_input else InputT()
+            var canon_in = sess._canonicalize_input(local_in)
+            sess._store_auth_input(sess.local_peer_id, sched_t, canon_in)
+            if sched_t > sess.peer_confirmed_tick[sess.local_peer_id]:
+                sess.peer_confirmed_tick[sess.local_peer_id] = sched_t
+            if sched_t > sess.local_scheduled_tick:
+                sess.local_scheduled_tick = sched_t
+            buf.has_pending_local_input = False
+
+        var slice = List[InputT](capacity=sess.num_peers)
+        for p in range(sess.num_peers):
+            var inp = sess._predict_or_auth_input(p, tick)
+            slice.append(inp)
+            var u_idx = sess._in_idx(p, tick)
+            sess.used_inputs[u_idx] = inp
+            sess.used_input_tick[u_idx] = tick
+        buf.bind_tick_inputs(tick, False, slice)
+        rb.record_tick_input(
+            tick, RollbackStepInputBuffer[InputT].encode_tick_inputs(slice)
+        )
+        # Keep RollbackSession flat snapshot markers synchronized with RollbackDriverResource
+        var slot_t = tick & ROLLBACK_SNAPSHOT_MASK
+        sess.snapshots[slot_t].tick = tick
+        sess.snapshots[slot_t].is_flat = True
+        sess.current_tick = tick + 1
+        var slot_next = (tick + 1) & ROLLBACK_SNAPSHOT_MASK
+        sess.snapshots[slot_next].tick = tick + 1
+        sess.snapshots[slot_next].is_flat = True
+        sess._advance_confirmed_ticks()
+    else:
+        _ = _bind_rollback_step_inputs[InputT](res_ptr, tick, False)
+
+
+struct NetRollbackPlugin[InputT: RollbackInput](EnginePlugin, Copyable, ImplicitlyCopyable, Movable):
+    """Live GGPO rollback plugin wiring `RollbackSessionResource[InputT]`, `NetTransportResource`,
+    `RollbackDriverResource`, and `RollbackStepInputBuffer[InputT]` across `STAGE_FIRST` and
+    `STAGE_FIXED_UPDATE` (`#092`)."""
+    var peer_count: Int
+    var auto_sync_fixed_systems: Bool
+
+    def __init__(out self, peer_count: Int = 2, auto_sync_fixed_systems: Bool = True):
+        self.peer_count = max(1, min(8, peer_count))
+        self.auto_sync_fixed_systems = auto_sync_fixed_systems
+
+    def build(self, mut app: EngineApp):
+        register_net_components(app.world)
+        if not app.resources.has[NetConfigResource]():
+            app.insert_resource[NetConfigResource](NetConfigResource())
+        if not app.resources.has[NetTransportResource]():
+            app.insert_resource[NetTransportResource](NetTransportResource())
+        if not app.resources.has[RollbackDriverResource]():
+            app.insert_resource[RollbackDriverResource](RollbackDriverResource())
+        if not app.resources.has[RollbackStepInputBuffer[Self.InputT]]():
+            app.insert_resource[RollbackStepInputBuffer[Self.InputT]](
+                RollbackStepInputBuffer[Self.InputT](self.peer_count)
+            )
+        var rb_opt = app.resources.get_ptr_mut[RollbackDriverResource]()
+        if rb_opt:
+            rb_opt.value()[unsafe_offset=0].set_input_binder(_bind_rollback_step_inputs[Self.InputT])
+            if self.auto_sync_fixed_systems:
+                rb_opt.value()[unsafe_offset=0].sync_fixed_systems_from(app)
+
+        if not _has_net_system(app, STAGE_FIRST, "flint.net.rollback_poll"):
+            _ = app.add_system(
+                STAGE_FIRST,
+                "flint.net.rollback_poll",
+                _sys_net_rollback_poll[Self.InputT],
+                exclusive=True,
+            )
+        var drv_id = -1
+        if not _has_net_system(app, STAGE_FIXED_UPDATE, "flint.net.rollback_driver"):
+            drv_id = app.add_system(
+                STAGE_FIXED_UPDATE,
+                "flint.net.rollback_driver",
+                _sys_net_rollback_driver,
+                exclusive=True,
+            )
+        else:
+            ref fsys = app.schedule.stages[STAGE_FIXED_UPDATE].systems
+            for i in range(len(fsys)):
+                if fsys[i].name == "flint.net.rollback_driver":
+                    drv_id = fsys[i].id
+                    break
+        if not _has_net_system(app, STAGE_FIXED_UPDATE, "flint.net.rollback_bind_forward"):
+            _ = app.add_system(
+                STAGE_FIXED_UPDATE,
+                "flint.net.rollback_bind_forward",
+                _sys_net_rollback_bind_forward[Self.InputT],
+                exclusive=True,
+                after_system_id=drv_id,
             )

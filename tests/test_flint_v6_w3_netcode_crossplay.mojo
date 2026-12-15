@@ -149,7 +149,7 @@ from flint.net.coop_oplog import (
     encode_transform_payload,
     make_coop_editor_id,
 )
-from flint.net.crypto import AeadKey, constant_time_eq, sha512, zeroize_bytes
+from flint.net.crypto import AeadKey, ReplayWindow64, constant_time_eq, sha512, zeroize_bytes
 from flint.net.hub import NetHub
 from flint.net.plugin import (
     NET_MODE_SERVER,
@@ -158,12 +158,15 @@ from flint.net.plugin import (
     NetPlugin,
     NetPodComponent,
     NetReplicationResource,
+    NetRollbackPlugin,
     NetTransportResource,
     NetworkIdentityComponent,
     PredictionResource,
     ReplicationComponent,
     ReplicationGraphResource,
     RollbackDriverResource,
+    RollbackSessionResource,
+    RollbackStepInputBuffer,
     register_net_pod_component,
 )
 from flint.net.lag_comp import StaticOcclusionWorld
@@ -220,7 +223,16 @@ from flint.net.rollback import (
     RollbackSession,
     VisualSmoother,
 )
-from flint.net.room import RoomCode, RoomDirectoryRelay, RoomSession, VirtualNetPieHarness
+from flint.net.room import (
+    ROOM_CTRL_AUTH_TRAILER_BYTES,
+    ROOM_MSG_CREATE,
+    ROOM_MSG_JOIN,
+    RoomCode,
+    RoomDirectoryRelay,
+    RoomSession,
+    VirtualNetPieHarness,
+    room_ctrl_verify_envelope,
+)
 from flint.net.socket_udp import DatagramView, NetEndpoint
 from flint.net.spectator_fanout import (
     CinemaEntityDelta,
@@ -4034,6 +4046,256 @@ def test_v18_f_room_session_noise_xx_pfs_and_fail_closed_net_transport() raises:
     tr.close()
 
 
+def _sys_v19f_rb_move_sim(
+    world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    ref world = world_ptr[unsafe_offset=0]
+    ref res = res_ptr[unsafe_offset=0]
+    var buf_opt = res.get_ptr[RollbackStepInputBuffer[PhysicsRollbackInput]]()
+    if not buf_opt:
+        return
+    ref buf = buf_opt.value()[unsafe_offset=0]
+    var in0 = buf.get_peer_input(0)
+    var in1 = buf.get_peer_input(1)
+
+    def _move_ent(
+        _e: Entity,
+        nid_ptr: Pointer[NetworkIdentityComponent, MutAnyOrigin],
+        lt_ptr: Pointer[LocalTransform, MutAnyOrigin],
+    ) capturing:
+        var nid = nid_ptr[unsafe_offset=0].net_id
+        ref lt = lt_ptr[unsafe_offset=0]
+        if nid == 100:
+            lt.translation.x += in0.impulse_x * Float32(0.1)
+            lt.translation.z += in0.impulse_z * Float32(0.1)
+        elif nid == 101:
+            lt.translation.x += in1.impulse_x * Float32(0.1)
+            lt.translation.z += in1.impulse_z * Float32(0.1)
+
+    _ = world.for_each2[NetworkIdentityComponent, LocalTransform, _move_ent]()
+
+
+def test_v19_f_live_net_rollback_plugin_and_hmac_room_control_plane() raises:
+    # 1. #092 Live NetRollbackPlugin[PhysicsRollbackInput] + canonical per-tick RollbackStepInputBuffer binding
+    #    Two live EngineApps communicating over VirtualNetSim with 34 ms (~2 ticks) one-way latency
+    var sim = VirtualNetSim(seed=19092, one_way_latency_ms=34.0, jitter_ms=0.0, loss_rate=0.0)
+    var ep0 = sim.create_ipv4_peer(1, 19100)
+    var ep1 = sim.create_ipv4_peer(2, 19101)
+    var addr0 = ep0.local_endpoint()
+    var addr1 = ep1.local_endpoint()
+
+    var app0 = EngineApp(AppConfig(headless=True))
+    var app1 = EngineApp(AppConfig(headless=True))
+    var rbp0 = NetRollbackPlugin[PhysicsRollbackInput](peer_count=2, auto_sync_fixed_systems=False)
+    var rbp1 = NetRollbackPlugin[PhysicsRollbackInput](peer_count=2, auto_sync_fixed_systems=False)
+    rbp0.build(app0)
+    rbp1.build(app1)
+
+    # Wire live RollbackSessionResource + VirtualEndpoint into each EngineApp
+    var peer_eps = List[NetEndpoint]()
+    peer_eps.append(addr0)
+    peer_eps.append(addr1)
+    var sess0 = RollbackSession[PhysicsRollbackInput](0, peer_eps, input_delay_ticks=0)
+    app0.insert_resource[RollbackSessionResource[PhysicsRollbackInput]](
+        RollbackSessionResource[PhysicsRollbackInput](sess0^)
+    )
+    app0.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_rollback_virtual(ep0^)
+
+    var sess1 = RollbackSession[PhysicsRollbackInput](1, peer_eps, input_delay_ticks=0)
+    app1.insert_resource[RollbackSessionResource[PhysicsRollbackInput]](
+        RollbackSessionResource[PhysicsRollbackInput](sess1^)
+    )
+    app1.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].attach_rollback_virtual(ep1^)
+
+    # Register deterministic simulation system after rollback_bind_forward and sync RollbackDriverResource!
+    var bf0_id = -1
+    for i in range(len(app0.schedule.stages[STAGE_FIXED_UPDATE].systems)):
+        if app0.schedule.stages[STAGE_FIXED_UPDATE].systems[i].name == "flint.net.rollback_bind_forward":
+            bf0_id = app0.schedule.stages[STAGE_FIXED_UPDATE].systems[i].id
+            break
+    assert_true(bf0_id >= 0)
+    _ = app0.add_system(
+        STAGE_FIXED_UPDATE,
+        "game.v19f.rb_sim",
+        _sys_v19f_rb_move_sim,
+        exclusive=True,
+        after_system_id=bf0_id,
+    )
+    app0.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0].sync_fixed_systems_from(app0)
+
+    var bf1_id = -1
+    for i in range(len(app1.schedule.stages[STAGE_FIXED_UPDATE].systems)):
+        if app1.schedule.stages[STAGE_FIXED_UPDATE].systems[i].name == "flint.net.rollback_bind_forward":
+            bf1_id = app1.schedule.stages[STAGE_FIXED_UPDATE].systems[i].id
+            break
+    assert_true(bf1_id >= 0)
+    _ = app1.add_system(
+        STAGE_FIXED_UPDATE,
+        "game.v19f.rb_sim",
+        _sys_v19f_rb_move_sim,
+        exclusive=True,
+        after_system_id=bf1_id,
+    )
+    app1.resources.get_ptr_mut[RollbackDriverResource]().value()[unsafe_offset=0].sync_fixed_systems_from(app1)
+
+    # Spawn identical starting entities on both peers
+    var e0_p0 = app0.world.spawn()
+    var e0_p1 = app0.world.spawn()
+    _ = app0.world.insert[NetworkIdentityComponent](e0_p0, NetworkIdentityComponent(net_id=100, owner_peer_id=0))
+    _ = app0.world.insert[LocalTransform](e0_p0, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = app0.world.insert[NetworkIdentityComponent](e0_p1, NetworkIdentityComponent(net_id=101, owner_peer_id=1))
+    _ = app0.world.insert[LocalTransform](e0_p1, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+
+    var e1_p0 = app1.world.spawn()
+    var e1_p1 = app1.world.spawn()
+    _ = app1.world.insert[NetworkIdentityComponent](e1_p0, NetworkIdentityComponent(net_id=100, owner_peer_id=0))
+    _ = app1.world.insert[LocalTransform](e1_p0, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    _ = app1.world.insert[NetworkIdentityComponent](e1_p1, NetworkIdentityComponent(net_id=101, owner_peer_id=1))
+    _ = app1.world.insert[LocalTransform](e1_p1, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+
+    # Step 24 ticks (16.667 ms each). Peer 0 changes direction at tick 4; Peer 1 changes direction at tick 6
+    # -> latency causes mispredictions on both peers, triggering automatic ECS rollback + canonical input binding!
+    var dt = Float32(1.0 / 60.0)
+    var dt_ms = 1000.0 / 60.0
+    for t in range(24):
+        var in0 = PhysicsRollbackInput(Float32(1.0) if t < 4 else Float32(-1.0), Float32(0.0), Float32(0.0), Float32(0.0), 0)
+        var in1 = PhysicsRollbackInput(Float32(0.0), Float32(0.0), Float32(1.0) if t < 6 else Float32(-0.5), Float32(0.0), 0)
+        app0.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app1.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app0.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(in0)
+        app1.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(in1)
+        app0.step_one_frame(dt)
+        app1.step_one_frame(dt)
+        sim.advance_ms(dt_ms)
+
+    # Flush final in-flight input packets with neutral tail ticks so both peers confirm all changed inputs
+    for t in range(24, 30):
+        var z_in = PhysicsRollbackInput()
+        app0.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app1.resources.get_ptr_mut[NetConfigResource]().value()[unsafe_offset=0].now_ms = Float64(t) * dt_ms
+        app0.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(z_in)
+        app1.resources.get_ptr_mut[RollbackStepInputBuffer[PhysicsRollbackInput]]().value()[unsafe_offset=0].set_local_input(z_in)
+        app0.step_one_frame(dt)
+        app1.step_one_frame(dt)
+        sim.advance_ms(dt_ms)
+
+    ref drv0 = app0.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0]
+    ref drv1 = app1.resources.get_ptr[RollbackDriverResource]().value()[unsafe_offset=0]
+    assert_true(drv0.resimulations_performed >= 1, "peer 0 must execute live rollback resimulation on misprediction")
+    assert_true(drv1.resimulations_performed >= 1, "peer 1 must execute live rollback resimulation on misprediction")
+    assert_true(drv0.resim_inputs_bound >= 1, "peer 0 must bind canonical per-tick inputs before resim_steps")
+    assert_true(drv1.resim_inputs_bound >= 1, "peer 1 must bind canonical per-tick inputs before resim_steps")
+
+    var p0_on_0 = app0.world.get_ptr[LocalTransform](e0_p0).value()[unsafe_offset=0].translation
+    var p1_on_0 = app0.world.get_ptr[LocalTransform](e0_p1).value()[unsafe_offset=0].translation
+    var p0_on_1 = app1.world.get_ptr[LocalTransform](e1_p0).value()[unsafe_offset=0].translation
+    var p1_on_1 = app1.world.get_ptr[LocalTransform](e1_p1).value()[unsafe_offset=0].translation
+    assert_true(
+        abs(p0_on_0.x - p0_on_1.x) < Float32(1.0e-5) and abs(p0_on_0.z - p0_on_1.z) < Float32(1.0e-5),
+        "peer 0 entity must converge identically on both peers after live rollback resimulation",
+    )
+    assert_true(
+        abs(p1_on_0.x - p1_on_1.x) < Float32(1.0e-5) and abs(p1_on_0.z - p1_on_1.z) < Float32(1.0e-5),
+        "peer 1 entity must converge identically on both peers after live rollback resimulation",
+    )
+    app0.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].close()
+    app1.resources.get_ptr_mut[NetTransportResource]().value()[unsafe_offset=0].close()
+    _ = sim.now_ms()
+
+    # 2. #094 Authenticated RoomDirectoryRelay / RoomSession control-plane envelopes (HMAC-SHA256 + anti-replay)
+    var rsim = VirtualNetSim(seed=19094, one_way_latency_ms=1.0, jitter_ms=0.0, loss_rate=0.0)
+    var capture_ep = rsim.create_ipv4_peer(10, 19200)
+    var relay_ep = rsim.create_ipv4_peer(11, 19201)
+    var host_ep = rsim.create_ipv4_peer(12, 19202)
+    var attacker_ep = rsim.create_ipv4_peer(13, 19203)
+    var cap_addr = capture_ep.local_endpoint()
+    var rly_addr = relay_ep.local_endpoint()
+
+    var rc = RoomCode.from_seed(UInt64(0x19F094))
+    var wrong_rc = RoomCode.from_seed(UInt64(0x999999))
+    var auth_key = rc.ctrl_auth_key()
+    var wrong_key = wrong_rc.ctrl_auth_key()
+
+    # Capture a real ROOM_MSG_CREATE wire packet from RoomSession.host -> capture_ep
+    var host_sess = RoomSession[VirtualEndpoint].host(host_ep^, cap_addr, UInt64(0x19F094))
+    assert_equal(host_sess.room_code.raw_value, rc.raw_value)
+    rsim.advance_ms(5.0)
+    var cap_views = List[DatagramView]()
+    assert_equal(capture_ep.recv_batch(cap_views), 1)
+    assert_equal(
+        cap_views[0].length,
+        20 + ROOM_CTRL_AUTH_TRAILER_BYTES,
+        "authenticated ROOM_MSG_CREATE must be 20-byte header + 40-byte [nonce|HMAC-SHA256] trailer",
+    )
+    var wire_pkt = List[UInt8](capacity=cap_views[0].length)
+    var wp_ptr = Pointer[UInt8, ImmutAnyOrigin](unsafe_from_address=cap_views[0].data_ptr)
+    for bi in range(cap_views[0].length):
+        wire_pkt.append(wp_ptr[unsafe_offset=bi])
+    assert_equal(wire_pkt[12], ROOM_MSG_CREATE)
+    # Raw 25-bit RoomCode MUST NOT appear in plaintext in u32_arg bytes [16..20]!
+    var wire_u32_arg = (
+        UInt32(wire_pkt[16])
+        | (UInt32(wire_pkt[17]) << UInt32(8))
+        | (UInt32(wire_pkt[18]) << UInt32(16))
+        | (UInt32(wire_pkt[19]) << UInt32(24))
+    )
+    assert_equal(wire_u32_arg, UInt32(0), "raw 25-bit RoomCode must NEVER be leaked in plaintext on wire")
+    var rw_ok = ReplayWindow64()
+    var ver_ok = room_ctrl_verify_envelope(auth_key, Int(wire_pkt.unsafe_ptr()), len(wire_pkt), rw_ok)
+    assert_true(ver_ok[0] and not ver_ok[1], "valid HMAC-SHA256 control envelope must verify")
+    var ver_rep = room_ctrl_verify_envelope(auth_key, Int(wire_pkt.unsafe_ptr()), len(wire_pkt), rw_ok)
+    assert_true(not ver_rep[0] and ver_rep[1], "replaying same nonce must trigger replay detection")
+    var rw_bad = ReplayWindow64()
+    var ver_bad = room_ctrl_verify_envelope(wrong_key, Int(wire_pkt.unsafe_ptr()), len(wire_pkt), rw_bad)
+    assert_false(ver_bad[0], "wrong room code auth key must fail verification")
+
+    # Test RoomDirectoryRelay forgery rejection + replay nonce rejection
+    var relay = RoomDirectoryRelay[VirtualEndpoint](relay_ep^)
+    assert_true(relay.provision_room(rc, 4, 0.0) >= 0)
+
+    # Forged MAC (1-bit flip) -> rejected!
+    var forged = wire_pkt.copy()
+    forged[len(forged) - 1] ^= UInt8(0x01)
+    _ = attacker_ep.send_to(rly_addr, forged)
+    rsim.advance_ms(5.0)
+    _ = relay.poll(10.0)
+    assert_equal(relay.auth_rejected_packets, 1, "forged HMAC-SHA256 room control envelope must be rejected")
+
+    # Valid envelope accepted once, then replaying exact same captured envelope (duplicate nonce) -> rejected!
+    _ = attacker_ep.send_to(rly_addr, wire_pkt)
+    rsim.advance_ms(5.0)
+    _ = relay.poll(20.0)
+    assert_equal(relay.auth_rejected_packets, 1)
+    assert_equal(relay.ctrl_hmac_verified, 1)
+    assert_equal(relay.ctrl_replay_drops, 0)
+
+    _ = attacker_ep.send_to(rly_addr, wire_pkt)
+    rsim.advance_ms(5.0)
+    _ = relay.poll(30.0)
+    assert_equal(relay.ctrl_replay_drops, 1, "replayed room control envelope with duplicate nonce must be rejected")
+    _ = host_sess.room_code.raw_value
+    _ = capture_ep.local_endpoint()
+    _ = attacker_ep.local_endpoint()
+    _ = relay.local_endpoint()
+    _ = rsim.now_ms()
+
+    # End-to-end VirtualNetPieHarness (provisioned room + Noise_XX PFS + authenticated control plane) has zero auth/replay rejects
+    var clean_pie = VirtualNetPieHarness(peer_count=3, seed=UInt64(0x19F0942), host_timeout_ms=600.0)
+    for _ in range(10):
+        clean_pie.step_ms(20.0)
+    assert_equal(clean_pie.relay.auth_rejected_packets, 0)
+    assert_equal(clean_pie.relay.ctrl_replay_drops, 0)
+    assert_true(clean_pie.relay.ctrl_hmac_verified >= 3)
+    assert_equal(clean_pie.peers[1].ctrl_hmac_failures, 0)
+    assert_true(clean_pie.peers[1].ctrl_hmac_verified >= 1)
+    assert_true(clean_pie.peers[1].pfs_established and clean_pie.peers[2].pfs_established)
+    _ = ROOM_MSG_JOIN
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -4069,4 +4331,6 @@ def main() raises:
     print("[PASS] Round 12 v17-F Cutover: Spectator Fork Queue -> Relay Provision, OP_CAP_NON_ADMIN Default & Per-Endpoint Noise Handshake Map + Retransmit/TTL")
     test_v18_f_room_session_noise_xx_pfs_and_fail_closed_net_transport()
     print("[PASS] Round 13 v18-F Cutover: RoomSession X25519 Noise_XX PFS + Fail-Closed Default on NetTransportResource.bind_udp & attach_room_*")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v19_f_live_net_rollback_plugin_and_hmac_room_control_plane()
+    print("[PASS] Round 14 v19-F Cutover: Live NetRollbackPlugin[InputT] + Canonical Per-Tick Resim Input Binding + HMAC-SHA256 Room Control Plane")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F/v19-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
