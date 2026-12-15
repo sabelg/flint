@@ -27,6 +27,7 @@ from flint.anim.facial import (
     FacialRigComponent,
     VoiceMorphStream,
 )
+from flint.anim.flanim_ecs import load_flanim_bytes, save_flanim_bytes
 from flint.anim.flrig import (
     FRIG_FOURCC,
     FRIG_HINGE_JOINTS_FOURCC,
@@ -71,6 +72,7 @@ from flint.anim.graph import (
     StateDef,
     TRANS_BLEND_CROSSFADE,
     TransitionDef,
+    parse_anim_graph,
 )
 from flint.anim.jacobian_ik import (
     FullBodyIkChain,
@@ -140,7 +142,7 @@ from flint.anim.skinning import (
     skin_mesh_vertex_exact,
 )
 from flint.anim.soma_retarget import retarget_soma, retarget_soma_unified
-from flint.anim.spring_bones import DirectSpringChain
+from flint.anim.spring_bones import DirectSpringChain, SpringBones
 from flint.anim.sync import ClipInfo
 from flint.app.engine_app import AppConfig, EngineApp, STAGE_UPDATE
 from flint.assets.glb_native import parse_native_glb
@@ -152,6 +154,7 @@ from flint.assets.manifest import (
     ManifestCorrective,
     ManifestRbfCenter,
     ManifestRbfDriver,
+    ManifestVolume,
 )
 from flint.assets.model import (
     NativeAnimation,
@@ -4746,8 +4749,506 @@ def test_v21d_parallel_skinning_sub_sm_rotated_pole_and_winding_bvh() raises:
     pool.stop()
 
 
+# ---------------------------------------------------------------------------
+# 25. v22-C #047 Named Sub-SM/BlendNode JSON, #050 SpringBones Tree Auto-Bind
+#     & Fresh Parent Matrices, #052 HJNT Calibration & Spatial-Grid Geodesic
+# ---------------------------------------------------------------------------
+
+
+def _make_v22c_humanoid_ur_skeleton() -> UrSkeleton:
+    # Full 15-bone humanoid in Y-up converted to UniRig Z-up via (x, -z, y)
+    var names: List[String] = [
+        "hips", "spine", "chest", "neck", "head",
+        "left_upper_leg", "left_lower_leg", "left_foot",
+        "right_upper_leg", "right_lower_leg", "right_foot",
+        "left_upper_arm", "left_lower_arm", "left_hand",
+        "right_upper_arm", "right_lower_arm", "right_hand",
+    ]
+    var pars: List[Int] = [
+        -1, 0, 1, 2, 3,
+        0, 5, 6,
+        0, 8, 9,
+        2, 11, 12,
+        2, 14, 15,
+    ]
+    var heads_y: List[Vec3] = [
+        Vec3(0.0, 0.95, 0.0), Vec3(0.0, 1.12, 0.0), Vec3(0.0, 1.32, 0.0),
+        Vec3(0.0, 1.50, 0.0), Vec3(0.0, 1.62, 0.0),
+        Vec3(0.11, 0.90, 0.0), Vec3(0.11, 0.48, 0.0), Vec3(0.11, 0.05, 0.0),
+        Vec3(-0.11, 0.90, 0.0), Vec3(-0.11, 0.48, 0.0), Vec3(-0.11, 0.05, 0.0),
+        Vec3(0.18, 1.40, 0.0), Vec3(0.46, 1.40, 0.0), Vec3(0.74, 1.40, 0.0),
+        Vec3(-0.18, 1.40, 0.0), Vec3(-0.46, 1.40, 0.0), Vec3(-0.74, 1.40, 0.0),
+    ]
+    var tails_y: List[Vec3] = [
+        Vec3(0.0, 1.12, 0.0), Vec3(0.0, 1.32, 0.0), Vec3(0.0, 1.50, 0.0),
+        Vec3(0.0, 1.62, 0.0), Vec3(0.0, 1.78, 0.0),
+        Vec3(0.11, 0.48, 0.0), Vec3(0.11, 0.05, 0.0), Vec3(0.11, 0.02, 0.14),
+        Vec3(-0.11, 0.48, 0.0), Vec3(-0.11, 0.05, 0.0), Vec3(-0.11, 0.02, 0.14),
+        Vec3(0.46, 1.40, 0.0), Vec3(0.74, 1.40, 0.0), Vec3(0.86, 1.40, 0.0),
+        Vec3(-0.46, 1.40, 0.0), Vec3(-0.74, 1.40, 0.0), Vec3(-0.86, 1.40, 0.0),
+    ]
+    var sk = UrSkeleton()
+    for i in range(len(names)):
+        sk.names.append(names[i])
+        sk.parents.append(pars[i])
+        # Y-up (x, y, z) -> UniRig Z-up (x, -z, y)
+        sk.joints.append(UrVec3(heads_y[i].x, -heads_y[i].z, heads_y[i].y))
+        sk.tails.append(UrVec3(tails_y[i].x, -tails_y[i].z, tails_y[i].y))
+    return sk^
+
+
+def _make_dense_grid_prism_mesh(nx: Int, ny: Int, nz: Int) -> NativeMesh:
+    """Subdivided closed box (`vc >= 2*(nx*ny + nx*nz + ny*nz)`) to exercise spatial grid & parallel Laplacian."""
+    var m = NativeMesh()
+    var x0 = Float32(-0.25); var x1 = Float32(0.25)
+    var y0 = Float32(0.0); var y1 = Float32(1.20)
+    var z0 = Float32(-0.15); var z1 = Float32(0.15)
+    # Build 6 subdivided faces and weld shared grid vertices via a 3D index lattice
+    var idx_map = List[Int](length=(nx + 1) * (ny + 1) * (nz + 1), fill=-1)
+    for iz in range(nz + 1):
+        var fz = Float32(iz) / Float32(nz)
+        var pz = z0 + (z1 - z0) * fz
+        for iy in range(ny + 1):
+            var fy = Float32(iy) / Float32(ny)
+            var py = y0 + (y1 - y0) * fy
+            for ix in range(nx + 1):
+                if ix != 0 and ix != nx and iy != 0 and iy != ny and iz != 0 and iz != nz:
+                    continue
+                var fx = Float32(ix) / Float32(nx)
+                var px = x0 + (x1 - x0) * fx
+                var vid = len(m.positions) // 3
+                idx_map[(iz * (ny + 1) + iy) * (nx + 1) + ix] = vid
+                m.positions.append(px)
+                m.positions.append(py)
+                m.positions.append(pz)
+
+    def _gid(idx_map_ref: List[Int], ix: Int, iy: Int, iz: Int) capturing -> Int:
+        return idx_map_ref[(iz * (ny + 1) + iy) * (nx + 1) + ix]
+
+    # +Z and -Z faces
+    for iy in range(ny):
+        for ix in range(nx):
+            var a = _gid(idx_map, ix, iy, nz); var b = _gid(idx_map, ix + 1, iy, nz)
+            var c = _gid(idx_map, ix + 1, iy + 1, nz); var d = _gid(idx_map, ix, iy + 1, nz)
+            m.indices.append(a); m.indices.append(b); m.indices.append(c)
+            m.indices.append(a); m.indices.append(c); m.indices.append(d)
+            var e = _gid(idx_map, ix, iy, 0); var f = _gid(idx_map, ix + 1, iy, 0)
+            var g = _gid(idx_map, ix + 1, iy + 1, 0); var h = _gid(idx_map, ix, iy + 1, 0)
+            m.indices.append(e); m.indices.append(g); m.indices.append(f)
+            m.indices.append(e); m.indices.append(h); m.indices.append(g)
+    # +X and -X faces
+    for iz in range(nz):
+        for iy in range(ny):
+            var a = _gid(idx_map, nx, iy, iz); var b = _gid(idx_map, nx, iy + 1, iz)
+            var c = _gid(idx_map, nx, iy + 1, iz + 1); var d = _gid(idx_map, nx, iy, iz + 1)
+            m.indices.append(a); m.indices.append(b); m.indices.append(c)
+            m.indices.append(a); m.indices.append(c); m.indices.append(d)
+            var e = _gid(idx_map, 0, iy, iz); var f = _gid(idx_map, 0, iy + 1, iz)
+            var g = _gid(idx_map, 0, iy + 1, iz + 1); var h = _gid(idx_map, 0, iy, iz + 1)
+            m.indices.append(e); m.indices.append(g); m.indices.append(f)
+            m.indices.append(e); m.indices.append(h); m.indices.append(g)
+    # +Y and -Y faces
+    for iz in range(nz):
+        for ix in range(nx):
+            var a = _gid(idx_map, ix, ny, iz); var b = _gid(idx_map, ix, ny, iz + 1)
+            var c = _gid(idx_map, ix + 1, ny, iz + 1); var d = _gid(idx_map, ix + 1, ny, iz)
+            m.indices.append(a); m.indices.append(b); m.indices.append(c)
+            m.indices.append(a); m.indices.append(c); m.indices.append(d)
+            var e = _gid(idx_map, ix, 0, iz); var f = _gid(idx_map, ix, 0, iz + 1)
+            var g = _gid(idx_map, ix + 1, 0, iz + 1); var h = _gid(idx_map, ix + 1, 0, iz)
+            m.indices.append(e); m.indices.append(g); m.indices.append(f)
+            m.indices.append(e); m.indices.append(h); m.indices.append(g)
+    return m^
+
+
+def _str_to_bytes_v22c(s: String) -> List[UInt8]:
+    var raw = s.as_bytes()
+    var out = List[UInt8](capacity=len(raw))
+    for i in range(len(raw)):
+        out.append(raw[i])
+    return out^
+
+
+def test_v22c_named_sub_sm_spring_tree_hjnt_and_spatial_grid() raises:
+    print("  [25/25] v22-C #047 named sub-SM/BlendNode JSON, #050 SpringBones tree auto-bind & fresh mats, #052 HJNT + spatial-grid...")
+
+    # =========================================================================
+    # 1. #047: JSON parse_anim_graph named sub_states / sub_state_start + named
+    #    child_a / child_b (including forward ref) + integer fallback + .flanim v3 roundtrip
+    # =========================================================================
+    var clips_47: List[String] = ["idle", "walk", "run", "slash"]
+    var graph_json = String(
+        '{'
+        '"name": "v22c_named_graph",'
+        '"params": ["speed", "combat_blend", "attack"],'
+        '"blend_nodes": ['
+        '  {"name": "root_lerp", "kind": "lerp", "child_a": "loco_sm", "child_b": "combat_sm", "weight_param": "combat_blend"},'
+        '  {"name": "loco_sm", "kind": "state_machine", "sub_states": ["SubWalk", "SubRun"]},'
+        '  {"name": "combat_sm", "kind": "state_machine", "sub_state_start": "CombatIdle", "sub_state_count": 2},'
+        '  {"name": "legacy_int_sm", "kind": "state_machine", "sub_state_start": 1, "sub_state_count": 2},'
+        '  {"name": "legacy_int_lerp", "kind": "lerp", "child_a": 1, "child_b": 2, "weight": 0.5}'
+        '],'
+        '"states": ['
+        '  {"name": "Main", "blend_node": "root_lerp"},'
+        '  {"name": "SubWalk", "clip": "walk"},'
+        '  {"name": "SubRun", "clip": "run"},'
+        '  {"name": "CombatIdle", "clip": "idle"},'
+        '  {"name": "CombatSlash", "clip": "slash"}'
+        '],'
+        '"transitions": ['
+        '  {"from": "SubWalk", "to": "SubRun", "when": [["speed", ">", 0.5]], "blend": 0.08, "directed": true},'
+        '  {"from": "CombatIdle", "to": "CombatSlash", "when": [["attack", ">", 0.5]], "blend": 0.05, "directed": true}'
+        ']'
+        '}'
+    )
+    var g47 = parse_anim_graph(parse_json(_str_to_bytes_v22c(graph_json)), clips_47)
+    assert_equal(len(g47.blend_nodes), 5)
+    # Forward-referenced named child_a / child_b on root_lerp
+    assert_equal(g47.blend_nodes[0].child_a, 1, "#047: named child_a 'loco_sm' must resolve to index 1")
+    assert_equal(g47.blend_nodes[0].child_b, 2, "#047: named child_b 'combat_sm' must resolve to index 2")
+    # Named sub_states array on loco_sm -> [1, 2)
+    assert_equal(g47.blend_nodes[1].sub_state_start, 1, "#047: sub_states ['SubWalk','SubRun'] start == 1")
+    assert_equal(g47.blend_nodes[1].sub_state_count, 2, "#047: sub_states ['SubWalk','SubRun'] count == 2")
+    # Named sub_state_start on combat_sm -> [3, 2)
+    assert_equal(g47.blend_nodes[2].sub_state_start, 3, "#047: named sub_state_start 'CombatIdle' == 3")
+    assert_equal(g47.blend_nodes[2].sub_state_count, 2, "#047: combat_sm sub_state_count == 2")
+    # Integer backward compatibility preserved
+    assert_equal(g47.blend_nodes[3].sub_state_start, 1)
+    assert_equal(g47.blend_nodes[3].sub_state_count, 2)
+    assert_equal(g47.blend_nodes[4].child_a, 1)
+    assert_equal(g47.blend_nodes[4].child_b, 2)
+
+    # .flanim v3 lossless binary roundtrip & live Animator evaluation
+    var flanim_bytes = save_flanim_bytes(g47)
+    var g47_rt = load_flanim_bytes(flanim_bytes)
+    assert_equal(len(g47_rt.blend_nodes), 5)
+    assert_equal(g47_rt.blend_nodes[0].child_a, 1)
+    assert_equal(g47_rt.blend_nodes[0].child_b, 2)
+    assert_equal(g47_rt.blend_nodes[1].sub_state_start, 1)
+    assert_equal(g47_rt.blend_nodes[1].sub_state_count, 2)
+    assert_equal(g47_rt.blend_nodes[2].sub_state_start, 3)
+    assert_equal(g47_rt.blend_nodes[2].sub_state_count, 2)
+
+    var mdl47 = NativeModel()
+    var n47 = NativeNode(); n47.name = "root"; mdl47.nodes.append(n47^); mdl47.roots.append(0)
+    for ci in range(4):
+        var clip = NativeAnimation(); clip.name = clips_47[ci]; clip.duration = Float32(1.0)
+        var ch = NativeChannel(); ch.node = 0; ch.path = 0
+        ch.times.append(Float32(0.0)); ch.times.append(Float32(1.0))
+        ch.values.append(Float32(ci)); ch.values.append(Float32(0.0)); ch.values.append(Float32(0.0))
+        ch.values.append(Float32(ci)); ch.values.append(Float32(0.0)); ch.values.append(Float32(0.0))
+        clip.channels.append(ch^)
+        mdl47.animations.append(clip^)
+    var cinfo47 = List[ClipInfo]()
+    for ci in range(4):
+        cinfo47.append(ClipInfo(clips_47[ci], Float32(1.0), True, Float32(1.0)))
+    var anim47 = Animator()
+    anim47.configure(g47_rt, cinfo47)
+    anim47.set(0, Float32(0.8))  # speed > 0.5 -> SubRun
+    anim47.set(1, Float32(0.5))  # combat_blend = 0.5
+    anim47.set(2, Float32(1.0))  # attack > 0.5 -> CombatSlash
+    anim47.update(mdl47, 1, Float32(0.05))
+    anim47.update(mdl47, 1, Float32(0.05))
+    assert_equal(anim47.resolve_post_state_name("loco_sm"), "SubRun", "#047: JSON sub_states SM must transition to SubRun")
+    assert_equal(anim47.resolve_post_state_name("combat_sm"), "CombatSlash", "#047: JSON sub_state_start SM must transition to CombatSlash")
+
+    # Error checks: non-contiguous sub_states and unknown child_a must raise cleanly
+    var bad_noncontig = String(
+        '{"blend_nodes":[{"name":"bad_sm","kind":"state_machine","sub_states":["A","C"]}],'
+        '"states":[{"name":"A","clip":"idle"},{"name":"B","clip":"walk"},{"name":"C","clip":"run"}]}'
+    )
+    var caught_noncontig = False
+    try:
+        _ = parse_anim_graph(parse_json(_str_to_bytes_v22c(bad_noncontig)), clips_47)
+    except:
+        caught_noncontig = True
+    assert_true(caught_noncontig, "#047: non-contiguous sub_states must raise")
+
+    var bad_child = String(
+        '{"blend_nodes":[{"name":"bad_l","kind":"lerp","child_a":"missing_node","child_b":0}],'
+        '"states":[{"name":"A","clip":"idle"}]}'
+    )
+    var caught_bad_child = False
+    try:
+        _ = parse_anim_graph(parse_json(_str_to_bytes_v22c(bad_child)), clips_47)
+    except:
+        caught_bad_child = True
+    assert_true(caught_bad_child, "#047: unknown named child_a must raise")
+
+    # =========================================================================
+    # 2. #050: SecondaryMotionComponent branching SpringBones tree + Manifest
+    #    auto-bind + fresh parent world_matrices after animated root rotation
+    # =========================================================================
+    # Model: 0=root -> 1=cape_root -> 2=cape_left, 3=cape_right (branching tree!)
+    var sm_mdl = NativeModel()
+    var sm_names: List[String] = ["root", "cape_root", "cape_left", "cape_right"]
+    var sm_pos: List[Vec3] = [
+        Vec3(0.0, 1.4, 0.0),
+        Vec3(0.0, 0.0, -0.15),
+        Vec3(-0.12, -0.25, 0.0),
+        Vec3(0.12, -0.25, 0.0),
+    ]
+    for i in range(4):
+        var nd = NativeNode()
+        nd.name = sm_names[i]
+        nd.translation = sm_pos[i]
+        nd.base_translation = sm_pos[i]
+        sm_mdl.nodes.append(nd^)
+    sm_mdl.nodes[0].children.append(1)
+    sm_mdl.nodes[1].children.append(2)
+    sm_mdl.nodes[1].children.append(3)
+    sm_mdl.roots.append(0)
+
+    # Manifest declaring branching spring tree + torso capsule collider
+    var sm_mf = AssetManifest()
+    var mb_root = ManifestBone("cape_root", "root", Vec3(0.0, 1.4, -0.15))
+    mb_root.spring = True
+    mb_root.tail = Vec3(0.0, 1.15, -0.15)
+    mb_root.stiffness = Float32(10.0); mb_root.drag = Float32(0.10); mb_root.gravity = Float32(9.81); mb_root.wind = Float32(1.0); mb_root.radius = Float32(0.03)
+    var mb_l = ManifestBone("cape_left", "cape_root", Vec3(-0.12, 1.15, -0.15))
+    mb_l.spring = True
+    mb_l.tail = Vec3(-0.12, 0.85, -0.15)
+    mb_l.stiffness = Float32(8.0); mb_l.drag = Float32(0.10); mb_l.gravity = Float32(9.81); mb_l.wind = Float32(1.0); mb_l.radius = Float32(0.03)
+    var mb_r = ManifestBone("cape_right", "cape_root", Vec3(0.12, 1.15, -0.15))
+    mb_r.spring = True
+    mb_r.tail = Vec3(0.12, 0.85, -0.15)
+    mb_r.stiffness = Float32(8.0); mb_r.drag = Float32(0.10); mb_r.gravity = Float32(9.81); mb_r.wind = Float32(1.0); mb_r.radius = Float32(0.03)
+    sm_mf.skeleton.append(mb_root^)
+    sm_mf.skeleton.append(mb_l^)
+    sm_mf.skeleton.append(mb_r^)
+    var col_mat = List[Float32](length=16, fill=Float32(0.0))
+    col_mat[0] = Float32(1.0); col_mat[5] = Float32(1.0); col_mat[10] = Float32(1.0); col_mat[15] = Float32(1.0)
+    col_mat[13] = Float32(-0.35)
+    sm_mf.volumes.append(ManifestVolume("hurt", "root", "capsule", Vec3(0.24, 0.60, 0.24), col_mat^))
+
+    var app50 = EngineApp(AppConfig(headless=True))
+    AnimPlugin().build(app50)
+    var cache50_ptr = app50.resources.get_ptr_mut[AnimAssetCache]()
+    assert_true(Bool(cache50_ptr))
+    cache50_ptr.value()[].register_model(UInt64(5001), sm_mdl.copy())
+    cache50_ptr.value()[].register_manifest(UInt64(5001), sm_mf^)
+
+    # Spawn entity with ONLY SkeletonComponent + LocalTransform -> manifest auto-bind must attach SecondaryMotionComponent!
+    var e_tree = app50.world.spawn()
+    _ = app50.world.insert[LocalTransform](e_tree, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    var sk_tree = SkeletonInstance()
+    sk_tree.reset_to_rest(sm_mdl)
+    _ = app50.world.insert[SkeletonComponent](e_tree, SkeletonComponent(UInt64(5001), sk_tree^))
+    app50.step_one_frame(Float32(1.0 / 60.0))
+
+    var sm_auto_p = app50.world.get_ptr_mut[SecondaryMotionComponent](e_tree)
+    assert_true(Bool(sm_auto_p), "#050: _sys_anim_secondary_motion must auto-bind ManifestBone.spring onto SkeletonComponent entities")
+    assert_equal(sm_auto_p.value()[].spring_tree.count(), 3, "#050: branching tree must bind all 3 spring bones (root + left + right)")
+    assert_equal(len(sm_auto_p.value()[].spring_tree.colliders), 1, "#050: ManifestVolume capsule collider must bind automatically")
+    assert_equal(sm_auto_p.value()[].spring_tree.bones[1].parent_spring, 0, "#050: left branch must parent to spring bone 0")
+    assert_equal(sm_auto_p.value()[].spring_tree.bones[2].parent_spring, 0, "#050: right branch must parent to spring bone 0")
+
+    # Apply wind & rotate animated root bone by 90 deg yaw WITHOUT manual update_matrices -> must update fresh matrices!
+    sm_auto_p.value()[].wind = Vec3(18.0, 0.0, 0.0)
+    var sk_mut50 = app50.world.get_ptr_mut[SkeletonComponent](e_tree)
+    sk_mut50.value()[].skeleton.pose.r[0] = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), _PI * Float32(0.5))
+    # Intentionally DO NOT call update_matrices here — _sys_anim_secondary_motion must refresh world_matrices!
+    for _ in range(25):
+        app50.step_one_frame(Float32(1.0 / 60.0))
+    var sk_after50 = app50.world.get_ptr[SkeletonComponent](e_tree)
+    # After 90 deg +Y yaw on root, cape_root local (0, 0, -0.15) rotates to (-0.15, 0, 0) in model space!
+    var cape_root_pos = sk_after50.value()[].skeleton.global_position(1)
+    assert_true(cape_root_pos.x < Float32(-0.10), "#050: SpringBones.update_skeleton must refresh stale world_matrices after animated root rotation")
+    var sm_final50 = app50.world.get_ptr[SecondaryMotionComponent](e_tree)
+    assert_true(sm_final50.value()[].spring_tree.tails[1].x > Float32(-0.10), "#050: left branch must deflect under +X wind")
+    assert_true(sm_final50.value()[].spring_tree.tails[2].x > Float32(-0.10), "#050: right branch must deflect under +X wind")
+
+    # Verify v2 SecondaryMotionComponent binary roundtrip preserves branching SpringBones tree
+    var bw50 = BlobWriter()
+    sm_final50.value()[].write_bin(bw50)
+    var br50 = BlobReader(bw50.data.copy())
+    var sm_rt50 = SecondaryMotionComponent.read_bin(br50, SecondaryMotionComponent.SCHEMA_VERSION)
+    assert_equal(sm_rt50.spring_tree.count(), 3)
+    assert_equal(len(sm_rt50.spring_tree.colliders), 1)
+    assert_true(abs(sm_rt50.spring_tree.tails[1].x - sm_final50.value()[].spring_tree.tails[1].x) < Float32(1.0e-5))
+
+    # Also test DirectSpringChain parent-before-child writeback with REVERSED target_bone_nodes [child, parent]
+    # and animated root rotation without manual update_matrices!
+    var e_chain = app50.world.spawn()
+    _ = app50.world.insert[LocalTransform](e_chain, LocalTransform(Vec3(0.0, 0.0, 0.0)))
+    var sk_ch = SkeletonInstance()
+    sk_ch.reset_to_rest(sm_mdl)
+    sk_ch.pose.r[0] = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), _PI * Float32(0.5))
+    _ = app50.world.insert[SkeletonComponent](e_chain, SkeletonComponent(UInt64(5001), sk_ch^))
+    var ch_offs: List[Vec3] = [Vec3(0.0, -0.25, 0.0), Vec3(0.0, -0.25, 0.0)]
+    var dchain = DirectSpringChain(ch_offs, stiffness=Float32(6.0), drag=Float32(0.10), gravity=Float32(-9.81))
+    var rev_nodes: List[Int] = [2, 1]  # intentionally child (2) before parent (1)!
+    var sm_ch = SecondaryMotionComponent(dchain^, rev_nodes^, Vec3(0.0, 1.4, 0.0), Vec3(22.0, 0.0, 0.0), True, SpringBones(), False)
+    _ = app50.world.insert[SecondaryMotionComponent](e_chain, sm_ch^)
+    for _ in range(15):
+        app50.step_one_frame(Float32(1.0 / 60.0))
+    var sk_ch_fin = app50.world.get_ptr[SkeletonComponent](e_chain)
+    var sm_ch_fin = app50.world.get_ptr[SecondaryMotionComponent](e_chain)
+    # Verify final global_rotation of child bone 2 matches DirectSpringChain.world_link_rot(0) (exact parent-before-child propagation!)
+    var got_q2 = sk_ch_fin.value()[].skeleton.global_rotation(2)
+    var exp_q2 = sm_ch_fin.value()[].chain.world_link_rot(0)
+    var dot_q2 = abs(got_q2.x * exp_q2.x + got_q2.y * exp_q2.y + got_q2.z * exp_q2.z + got_q2.w * exp_q2.w)
+    assert_true(dot_q2 > Float32(0.999), "#050: reversed target_bone_nodes must write parent before child with fresh world_matrices")
+
+    # =========================================================================
+    # 3. #052: Auto-Rig Anatomical HJNT Hinge Calibration + Tighter Spine/Neck
+    #    Cones across _compile_flrig_from_state, ur_skeleton_to_flrig, and
+    #    extract_rig_pipe_from_native_model + Spatial-Grid & Parallel Laplacian
+    # =========================================================================
+    # (a) ur_skeleton_to_flrig on full humanoid UrSkeleton
+    var ur_sk = _make_v22c_humanoid_ur_skeleton()
+    var ur_rig = ur_skeleton_to_flrig(ur_sk, "v22c_ur_hero")
+    var l_knee_i = -1; var r_knee_i = -1; var l_elbow_i = -1; var r_elbow_i = -1
+    var spine_i = -1; var chest_i = -1; var neck_i = -1
+    for ji in range(len(ur_rig.joints)):
+        var jn = ur_rig.joints[ji].name
+        if jn == "left_lower_leg": l_knee_i = ji
+        elif jn == "right_lower_leg": r_knee_i = ji
+        elif jn == "left_lower_arm": l_elbow_i = ji
+        elif jn == "right_lower_arm": r_elbow_i = ji
+        elif jn == "spine": spine_i = ji
+        elif jn == "chest": chest_i = ji
+        elif jn == "neck": neck_i = ji
+    assert_true(l_knee_i >= 0 and r_knee_i >= 0 and l_elbow_i >= 0 and r_elbow_i >= 0)
+    assert_true(ur_rig.joints[l_knee_i].is_hinge and ur_rig.joints[r_knee_i].is_hinge, "#052: ur_skeleton_to_flrig must emit HJNT hinge on knees")
+    assert_true(ur_rig.joints[l_elbow_i].is_hinge and ur_rig.joints[r_elbow_i].is_hinge, "#052: ur_skeleton_to_flrig must emit HJNT hinge on elbows")
+    assert_true(not ur_rig.joints[l_knee_i].hinge_allow_twist and ur_rig.joints[l_knee_i].hinge_min_rad >= Float32(-0.01))
+    assert_true(ur_rig.joints[l_knee_i].hinge_max_rad > Float32(2.3))
+    # Knee bend axis for leg down -Y with +Z pole must be +X so +theta flexes shin backward (-Z)
+    assert_true(ur_rig.joints[l_knee_i].hinge_axis.x > Float32(0.95), "#052: straight leg +Z pole hinge axis must be +X")
+    # Spine/chest/neck must have tighter anatomical cones than generic 1.35 rad
+    assert_true(ur_rig.joints[spine_i].has_dof_limits and not ur_rig.joints[spine_i].is_hinge and ur_rig.joints[spine_i].swing_x_rad < Float32(0.60))
+    assert_true(ur_rig.joints[chest_i].has_dof_limits and not ur_rig.joints[chest_i].is_hinge and ur_rig.joints[chest_i].swing_x_rad < Float32(0.50))
+    assert_true(ur_rig.joints[neck_i].has_dof_limits and not ur_rig.joints[neck_i].is_hinge and ur_rig.joints[neck_i].swing_x_rad < Float32(0.65))
+
+    # .flrig v2 roundtrip preserves HJNT and FullBodyIkSolver prevents knee hyperextension & twist!
+    var ur_flrig_bytes = save_flrig_bytes(ur_rig)
+    var ur_rig_rt = load_flrig_bytes(ur_flrig_bytes)
+    assert_true(ur_rig_rt.joints[l_knee_i].is_hinge and ur_rig_rt.joints[l_elbow_i].is_hinge)
+    var fb_mdl = NativeModel()
+    for ji in range(len(ur_rig_rt.joints)):
+        var nd = NativeNode()
+        nd.name = ur_rig_rt.joints[ji].name
+        nd.translation = ur_rig_rt.joints[ji].translation
+        nd.base_translation = ur_rig_rt.joints[ji].translation
+        fb_mdl.nodes.append(nd^)
+    for ji in range(len(ur_rig_rt.joints)):
+        var p = ur_rig_rt.joints[ji].parent_index
+        if p >= 0: fb_mdl.nodes[p].children.append(ji)
+        else: fb_mdl.roots.append(ji)
+    var fb_ik = FullBodyIkSolver(pelvis_node=0)
+    var fp_ik = FootPlantSolver()
+    var applied = apply_flrig_v2_to_model_and_ik(ur_rig_rt, fb_mdl, fb_ik, fp_ik)
+    assert_true(applied[1] >= 10)
+    var knee_lim_idx = -1
+    for li in range(len(fb_ik.joint_limits)):
+        if fb_ik.joint_limits[li].bone_node == l_knee_i:
+            knee_lim_idx = li
+            break
+    assert_true(knee_lim_idx >= 0 and fb_ik.joint_limits[knee_lim_idx].is_hinge)
+    # Attempt illegal hyperextension (-45 deg about +X) + illegal twist (+30 deg about +Y): must clamp to 0 rad, 0 twist!
+    var bad_knee_q = (
+        Quat.from_axis_angle(Vec3(1.0, 0.0, 0.0), Float32(-0.78))
+        * Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), Float32(0.52))
+    ).normalized()
+    var clamped_knee = clamp_swing_twist_cone(bad_knee_q, fb_ik.joint_limits[knee_lim_idx])
+    var aa_clamped = quat_to_scaled_angle_axis(clamped_knee)
+    assert_true(aa_clamped.x >= Float32(-1.0e-3), "#052: HJNT knee limit must block negative hyperextension")
+    assert_true(abs(aa_clamped.y) < Float32(1.0e-3) and abs(aa_clamped.z) < Float32(1.0e-3), "#052: HJNT knee limit must eliminate twist/off-axis roll")
+
+    # (b) _compile_flrig_from_state (via eval_rig_pipe_with_mesh "autorig humanoid 16")
+    var biped_m = _make_biped_mesh()
+    var rp_h = eval_rig_pipe_with_mesh("autorig humanoid 16", biped_m)
+    assert_true(rp_h.ok and rp_h.has_flrig)
+    var h_rt = load_flrig_bytes(rp_h.flrig_bytes)
+    var found_hinge_h = 0
+    var found_tight_spine_h = False
+    for ji in range(len(h_rt.joints)):
+        if h_rt.joints[ji].is_hinge:
+            found_hinge_h += 1
+        if h_rt.joints[ji].name == "spine" and h_rt.joints[ji].swing_x_rad < Float32(0.60):
+            found_tight_spine_h = True
+    assert_true(found_hinge_h >= 2, "#052: _compile_flrig_from_state humanoid must calibrate >= 2 knee HJNT hinges")
+    assert_true(found_tight_spine_h, "#052: _compile_flrig_from_state humanoid must tighten spine cone limit")
+
+    # (c) extract_rig_pipe_from_native_model on skinned humanoid NativeModel (with non-identity rest rotation on knee!)
+    var ext_mdl = fb_mdl.copy()
+    ext_mdl.nodes[l_knee_i].rotation = Quat.from_axis_angle(Vec3(0.0, 1.0, 0.0), _PI * Float32(0.5))
+    ext_mdl.nodes[l_knee_i].base_rotation = ext_mdl.nodes[l_knee_i].rotation
+    var ext_skin = NativeSkin()
+    for ji in range(len(ext_mdl.nodes)):
+        ext_skin.joints.append(ji)
+        var ib = Mat4()
+        for c in range(16): ext_skin.inverse_bind.append(ib.values[c])
+    ext_mdl.skins.append(ext_skin^)
+    var ext_mesh = _make_biped_mesh()
+    ext_mesh.skin = 0
+    var evc = ext_mesh.vertex_count()
+    ext_mesh.joints = List[UInt16](length=evc * 4, fill=UInt16(0))
+    ext_mesh.weights = List[Float32](length=evc * 4, fill=Float32(0.0))
+    for vi in range(evc): ext_mesh.weights[vi * 4] = Float32(1.0)
+    ext_mdl.meshes.append(ext_mesh^)
+    var ext_mnd = NativeNode(); ext_mnd.name = "hero_mesh"; ext_mnd.mesh = 0; ext_mnd.skin = 0
+    ext_mdl.nodes.append(ext_mnd^); ext_mdl.roots.append(len(ext_mdl.nodes) - 1)
+    var ext_bones = List[RigBoneSegment]()
+    var ext_rig = FrigRigDef()
+    var ext_res = RigPipeResult()
+    assert_true(extract_rig_pipe_from_native_model(ext_mdl, "ext_hero", ext_bones, ext_rig, ext_res))
+    assert_true(ext_rig.joints[l_knee_i].is_hinge and ext_rig.joints[l_elbow_i].is_hinge, "#052: extract_rig_pipe_from_native_model must calibrate HJNT hinges")
+    # Because l_knee_i has +90 deg Y rest rotation, model +X hinge axis maps into local +Z!
+    assert_true(abs(ext_rig.joints[l_knee_i].hinge_axis.z) > Float32(0.95), "#052: HJNT hinge axis must transform into non-identity joint rest frame")
+    assert_true(ext_rig.joints[spine_i].swing_x_rad < Float32(0.60) and ext_rig.joints[neck_i].swing_x_rad < Float32(0.65))
+
+    # (d) Spatial-grid _fit_interior_point (interior + far exterior endpoints) & parallel _laplacian_smooth_weights (>= 256 verts)
+    var dense_mesh = _make_dense_grid_prism_mesh(8, 12, 6)  # ~434 vertices >= 256 threshold
+    assert_true(dense_mesh.vertex_count() >= 300)
+    var pool52 = JobPool()
+    _ = pool52.start(4)
+    var pool52_ptr = Optional[Pointer[JobPool, MutAnyOrigin]](
+        Pointer[JobPool, MutAnyOrigin](unsafe_from_address=Int(Pointer(to=pool52)))
+    )
+
+    var fit_s52 = List[RigBoneSegment]()
+    # Include both near-interior point AND far-exterior point (exercises grid shell expansion!)
+    fit_s52.append(RigBoneSegment("b0", -1, Vec3(1.50, 0.25, 0.80), Vec3(0.05, 0.60, 0.02), Float32(0.08)))
+    fit_s52.append(RigBoneSegment("b1", 0, Vec3(0.05, 0.60, 0.02), Vec3(-0.90, 1.05, -0.60), Float32(0.08)))
+    var fit_p52 = fit_s52.copy()
+    var ns52 = fit_skeleton_to_mesh_interior(dense_mesh, fit_s52)
+    var np52 = fit_skeleton_to_mesh_interior(dense_mesh, fit_p52, pool_opt=pool52_ptr)
+    assert_equal(np52, ns52)
+    assert_true(ns52 >= 2)
+    # Far exterior head (1.50, 0.25, 0.80) must snap cleanly inside prism X in [-0.25, 0.25], Z in [-0.15, 0.15]
+    assert_true(abs(fit_s52[0].head.x) <= Float32(0.251) and abs(fit_s52[0].head.z) <= Float32(0.151), "#052: spatial-grid interior fit must snap far-exterior point inside mesh")
+    for bi in range(len(fit_s52)):
+        assert_true(
+            fit_p52[bi].head.x == fit_s52[bi].head.x
+            and fit_p52[bi].head.y == fit_s52[bi].head.y
+            and fit_p52[bi].head.z == fit_s52[bi].head.z
+            and fit_p52[bi].tail.x == fit_s52[bi].tail.x
+            and fit_p52[bi].tail.y == fit_s52[bi].tail.y
+            and fit_p52[bi].tail.z == fit_s52[bi].tail.z,
+            "#052: spatial-grid fit_skeleton_to_mesh_interior parallel must be bit-identical vs serial",
+        )
+
+    var geo_bones52 = List[RigBoneSegment]()
+    geo_bones52.append(RigBoneSegment("g0", -1, Vec3(0.0, 0.10, 0.0), Vec3(0.0, 0.55, 0.0), Float32(0.10)))
+    geo_bones52.append(RigBoneSegment("g1", 0, Vec3(0.0, 0.55, 0.0), Vec3(0.0, 1.10, 0.0), Float32(0.10)))
+    var lap_ser = bind_mesh_geodesic_voxel(dense_mesh, geo_bones52, grid_resolution=16, smooth_iterations=3, smooth_lambda=Float32(0.4))
+    var lap_par = bind_mesh_geodesic_voxel_parallel(pool52, dense_mesh, geo_bones52, grid_resolution=16, smooth_iterations=3, smooth_lambda=Float32(0.4))
+    assert_true(not lap_ser.used_parallel_laplacian)
+    assert_true(lap_par.used_parallel_laplacian, "#052: _laplacian_smooth_weights must dispatch parallel workers for vc >= 256")
+    assert_equal(len(lap_par.mesh.weights), len(lap_ser.mesh.weights))
+    for wi in range(len(lap_ser.mesh.weights)):
+        assert_true(
+            lap_par.mesh.weights[wi] == lap_ser.mesh.weights[wi],
+            "#052: parallel _laplacian_smooth_weights must be 100% bit-identical vs serial",
+        )
+        assert_equal(Int(lap_par.mesh.joints[wi]), Int(lap_ser.mesh.joints[wi]))
+    pool52.stop()
+
+
 def main() raises:
-    print("=== Flint v5 v14-D..v21-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D..v22-C Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -4772,4 +5273,5 @@ def main() raises:
     test_v20d_flrig_hjnt_hinge_persistence_and_planar_fabrik()
     test_v20d_multi_skin_joint_remapping_and_mia_preservation()
     test_v21d_parallel_skinning_sub_sm_rotated_pole_and_winding_bvh()
-    print("[PASS] test_flint_v5_character_anim (all 24 v14-D..v21-D suites verified)")
+    test_v22c_named_sub_sm_spring_tree_hjnt_and_spatial_grid()
+    print("[PASS] test_flint_v5_character_anim (all 25 v14-D..v22-C suites verified)")

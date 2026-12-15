@@ -71,6 +71,7 @@ struct GeodesicBindResult(Copyable, Movable):
     var winding_fallback_rows: Int
     var used_parallel_dijkstra: Bool
     var used_parallel_winding: Bool
+    var used_parallel_laplacian: Bool
     var vert_dists: List[Float32]
 
     def __init__(out self):
@@ -85,6 +86,7 @@ struct GeodesicBindResult(Copyable, Movable):
         self.winding_fallback_rows = 0
         self.used_parallel_dijkstra = False
         self.used_parallel_winding = False
+        self.used_parallel_laplacian = False
         self.vert_dists = List[Float32]()
 
 
@@ -321,6 +323,54 @@ def _ray_tri_x_hit(
     return (True, hx, sign)
 
 
+@fieldwise_init
+struct _LaplacianSmoothCtx(Copyable, Movable):
+    var vc: Int
+    var nb: Int
+    var chunk_size: Int
+    var alpha: Float32
+    var off_addr: Int
+    var adj_addr: Int
+    var adj_w_addr: Int
+    var src_addr: Int
+    var dst_addr: Int
+
+
+def _laplacian_smooth_chunk_worker(ctx_addr: Int, chunk_idx: Int):
+    """Bit-deterministic per-vertex-chunk stencil worker for `_laplacian_smooth_weights` (#052)."""
+    ref ctx = Pointer[_LaplacianSmoothCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
+    var off = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.off_addr)
+    var adj = Pointer[Int, ImmutAnyOrigin](unsafe_from_address=ctx.adj_addr)
+    var adj_w = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.adj_w_addr)
+    var src = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.src_addr)
+    var dst = Pointer[Float32, MutAnyOrigin](unsafe_from_address=ctx.dst_addr)
+    var nb = ctx.nb
+    var alpha = ctx.alpha
+    var v_start = chunk_idx * ctx.chunk_size
+    var v_end = min(ctx.vc, v_start + ctx.chunk_size)
+    for v in range(v_start, v_end):
+        var s = off[unsafe_offset=v]
+        var e = off[unsafe_offset=v + 1]
+        var base_v = v * nb
+        var w_tot = Float32(0.0)
+        for ei in range(s, e):
+            w_tot += adj_w[unsafe_offset=ei]
+        if w_tot <= Float32(1.0e-5):
+            for bi in range(nb):
+                dst[unsafe_offset=base_v + bi] = src[unsafe_offset=base_v + bi]
+            continue
+        var eff_alpha = alpha * min(Float32(1.0), w_tot)
+        var inv_wt = Float32(1.0) / w_tot
+        for bi in range(nb):
+            var avg = Float32(0.0)
+            for ei in range(s, e):
+                avg += src[unsafe_offset=adj[unsafe_offset=ei] * nb + bi] * adj_w[unsafe_offset=ei]
+            avg *= inv_wt
+            dst[unsafe_offset=base_v + bi] = (
+                src[unsafe_offset=base_v + bi] * (Float32(1.0) - eff_alpha) + avg * eff_alpha
+            )
+
+
 def _laplacian_smooth_weights(
     vc: Int,
     nb: Int,
@@ -330,15 +380,17 @@ def _laplacian_smooth_weights(
     iterations: Int,
     lam: Float32,
     voxel_size: Float32,
-):
+    pool_address: Int = 0,
+) -> Bool:
     """Distance-weighted mesh-graph Laplacian weight smoothing across adjacent vertices.
 
     Weights each graph edge `(v, u)` by `exp(-|p_u - p_v|^2 / (2 * sigma^2))` with
     `sigma = 3 * voxel_size` so fine joint creases smooth cleanly while coarse long edges
-    cannot teleport weights across whole limbs.
+    cannot teleport weights across whole limbs. Dispatches via `JobPool` + `run_parallel_ctx`
+    when `pool_address != 0` and `vc >= 256` with 100% bit-deterministic output (#052).
     """
     if iterations <= 0 or lam <= Float32(0.0) or vc == 0 or nb == 0:
-        return
+        return False
     var alpha = max(Float32(0.0), min(Float32(0.95), lam))
     var sigma = max(Float32(1.0e-3), voxel_size * Float32(3.0))
     var inv_2sig2 = Float32(0.5) / (sigma * sigma)
@@ -379,6 +431,42 @@ def _laplacian_smooth_weights(
         adj[cur[i2]] = i1; adj_w[cur[i2]] = w12; cur[i2] += 1
 
     var scratch = List[Float32](length=vc * nb, fill=Float32(0.0))
+    var run_par = False
+    var n_chunks = 1
+    var chunk_size = vc
+    if pool_address != 0 and vc >= 256:
+        ref lpool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+        if lpool.ready():
+            run_par = True
+            var target_chunks = max(2, min(lpool.workers * 4, (vc + 63) // 64))
+            chunk_size = (vc + target_chunks - 1) // target_chunks
+            n_chunks = (vc + chunk_size - 1) // chunk_size
+
+    if run_par:
+        ref lpool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_address)[unsafe_offset=0]
+        var addr_a = Int(full_weights.unsafe_ptr())
+        var addr_b = Int(scratch.unsafe_ptr())
+        for it in range(iterations):
+            var src_a = addr_a if (it & 1) == 0 else addr_b
+            var dst_a = addr_b if (it & 1) == 0 else addr_a
+            var lctx = _LaplacianSmoothCtx(
+                vc,
+                nb,
+                chunk_size,
+                alpha,
+                Int(off.unsafe_ptr()),
+                Int(adj.unsafe_ptr()),
+                Int(adj_w.unsafe_ptr()),
+                src_a,
+                dst_a,
+            )
+            run_parallel_ctx(lpool, n_chunks, lctx, _laplacian_smooth_chunk_worker)
+        if (iterations & 1) == 1:
+            for k in range(vc * nb):
+                full_weights[k] = scratch[k]
+        _ = len(off) + len(adj) + len(adj_w) + len(full_weights) + len(scratch)
+        return True
+
     for _ in range(iterations):
         for v in range(vc):
             var s = off[v]
@@ -401,6 +489,7 @@ def _laplacian_smooth_weights(
                 scratch[base_v + bi] = full_weights[base_v + bi] * (Float32(1.0) - eff_alpha) + avg * eff_alpha
         for k in range(vc * nb):
             full_weights[k] = scratch[k]
+    return False
 
 
 @always_inline
@@ -1078,8 +1167,16 @@ def bind_mesh_geodesic_voxel(
             full_w[i * nb + best_b] = Float32(1.0)
 
     if smooth_iterations > 0 and smooth_lambda > Float32(0.0):
-        _laplacian_smooth_weights(
-            vc, nb, res.mesh.positions, res.mesh.indices, full_w, smooth_iterations, smooth_lambda, vs
+        res.used_parallel_laplacian = _laplacian_smooth_weights(
+            vc,
+            nb,
+            res.mesh.positions,
+            res.mesh.indices,
+            full_w,
+            smooth_iterations,
+            smooth_lambda,
+            vs,
+            pool_address=eff_pool_addr,
         )
 
     # 7. Extract top-8 (top-4 primary + optional top-4 extra) normalized skin weights per vertex
@@ -1177,6 +1274,85 @@ def bind_mesh_geodesic_voxel_parallel(
     return out^
 
 
+struct _InteriorPointGrid(Copyable, Movable):
+    """Uniform spatial hash grid over mesh vertices for O(k) radius & exact nearest-vertex queries
+    in `_fit_interior_point` (replacing the O(vc) per-endpoint linear scan, #052)."""
+
+    var lo: Vec3
+    var cell: Float32
+    var inv_cell: Float32
+    var dx: Int
+    var dy: Int
+    var dz: Int
+    var start: List[Int]
+    var items: List[Int]
+
+    def __init__(out self):
+        self.lo = Vec3()
+        self.cell = Float32(1.0)
+        self.inv_cell = Float32(1.0)
+        self.dx = 1
+        self.dy = 1
+        self.dz = 1
+        self.start = List[Int]()
+        self.items = List[Int]()
+
+    @staticmethod
+    def build(positions: List[Float32], vc: Int, lo: Vec3, hi: Vec3) -> Self:
+        var g = Self()
+        g.lo = lo
+        if vc <= 0:
+            return g^
+        var ext = max(max(hi.x - lo.x, hi.y - lo.y), hi.z - lo.z)
+        if ext <= Float32(1.0e-5):
+            ext = Float32(1.0)
+        var cells_per_axis = max(1, min(64, Int((Float64(vc) / Float64(8.0)) ** (1.0 / 3.0)) + 1))
+        g.cell = (ext / Float32(cells_per_axis)) * Float32(1.0001)
+        g.inv_cell = Float32(1.0) / max(Float32(1.0e-6), g.cell)
+        g.dx = max(1, min(64, Int((hi.x - lo.x) * g.inv_cell) + 1))
+        g.dy = max(1, min(64, Int((hi.y - lo.y) * g.inv_cell) + 1))
+        g.dz = max(1, min(64, Int((hi.z - lo.z) * g.inv_cell) + 1))
+        var total = g.dx * g.dy * g.dz
+        var count = List[Int](length=total + 1, fill=0)
+        var cid = List[Int](length=vc, fill=0)
+        for i in range(vc):
+            var px = positions[i * 3]
+            var py = positions[i * 3 + 1]
+            var pz = positions[i * 3 + 2]
+            var ix = max(0, min(g.dx - 1, Int((px - lo.x) * g.inv_cell)))
+            var iy = max(0, min(g.dy - 1, Int((py - lo.y) * g.inv_cell)))
+            var iz = max(0, min(g.dz - 1, Int((pz - lo.z) * g.inv_cell)))
+            var k = (iz * g.dy + iy) * g.dx + ix
+            cid[i] = k
+            count[k + 1] += 1
+        for k in range(total):
+            count[k + 1] += count[k]
+        g.start = count.copy()
+        g.items = List[Int](length=vc, fill=0)
+        var fillp = count^
+        for i in range(vc):
+            var k = cid[i]
+            g.items[fillp[k]] = i
+            fillp[k] += 1
+        return g^
+
+    @always_inline
+    def axis_x(self, x: Float32) -> Int:
+        return max(0, min(self.dx - 1, Int((x - self.lo.x) * self.inv_cell)))
+
+    @always_inline
+    def axis_y(self, y: Float32) -> Int:
+        return max(0, min(self.dy - 1, Int((y - self.lo.y) * self.inv_cell)))
+
+    @always_inline
+    def axis_z(self, z: Float32) -> Int:
+        return max(0, min(self.dz - 1, Int((z - self.lo.z) * self.inv_cell)))
+
+    @always_inline
+    def bucket(self, ix: Int, iy: Int, iz: Int) -> Int:
+        return (iz * self.dy + iy) * self.dx + ix
+
+
 def _fit_interior_point(
     pt: Vec3,
     search_r: Float32,
@@ -1185,24 +1361,38 @@ def _fit_interior_point(
     lo: Vec3,
     hi: Vec3,
     wbvh: WindingBvh,
+    grid: _InteriorPointGrid,
 ) -> Tuple[Vec3, Bool]:
     var wn = abs(wbvh.eval_winding(pt))
-    # Gather local mesh vertices within search radius to find true local medial centroid
+    # Query only spatial-grid buckets intersecting `[pt - search_r, pt + search_r]`
     var r2 = search_r * search_r
     var sum_p = Vec3(0.0, 0.0, 0.0)
     var w_sum = Float32(0.0)
     var nearest = pt
     var best_d2 = Float32(1.0e30)
-    for vi in range(vc):
-        var vp = Vec3(positions[vi * 3], positions[vi * 3 + 1], positions[vi * 3 + 2])
-        var d2 = (vp - pt).length_squared()
-        if d2 < best_d2:
-            best_d2 = d2
-            nearest = vp
-        if d2 <= r2:
-            var w = Float32(1.0) / (sqrt(d2) + search_r * Float32(0.25))
-            sum_p = sum_p + vp * w
-            w_sum += w
+    var ix0 = grid.axis_x(pt.x - search_r)
+    var ix1 = grid.axis_x(pt.x + search_r)
+    var iy0 = grid.axis_y(pt.y - search_r)
+    var iy1 = grid.axis_y(pt.y + search_r)
+    var iz0 = grid.axis_z(pt.z - search_r)
+    var iz1 = grid.axis_z(pt.z + search_r)
+    for iz in range(iz0, iz1 + 1):
+        for iy in range(iy0, iy1 + 1):
+            for ix in range(ix0, ix1 + 1):
+                var b = grid.bucket(ix, iy, iz)
+                var s = grid.start[b]
+                var e = grid.start[b + 1]
+                for k in range(s, e):
+                    var vi = grid.items[k]
+                    var vp = Vec3(positions[vi * 3], positions[vi * 3 + 1], positions[vi * 3 + 2])
+                    var d2 = (vp - pt).length_squared()
+                    if d2 < best_d2:
+                        best_d2 = d2
+                        nearest = vp
+                    if d2 <= r2:
+                        var w = Float32(1.0) / (sqrt(d2) + search_r * Float32(0.25))
+                        sum_p = sum_p + vp * w
+                        w_sum += w
     if w_sum > Float32(1.0e-6):
         var cand = sum_p * (Float32(1.0) / w_sum)
         var wn_c = abs(wbvh.eval_winding(cand))
@@ -1214,6 +1404,59 @@ def _fit_interior_point(
                 return (fitted, True)
             return (cand, True)
     if wn < Float32(0.35):
+        # If no vertex fell within the initial radius AABB (far exterior point), expand
+        # shell-by-shell in the uniform grid until exact nearest-vertex convergence.
+        if best_d2 > Float32(1.0e28) and len(grid.items) > 0:
+            var cx = grid.axis_x(pt.x)
+            var cy = grid.axis_y(pt.y)
+            var cz = grid.axis_z(pt.z)
+            var max_ring = max(grid.dx, max(grid.dy, grid.dz))
+            for ring in range(0, max_ring):
+                if best_d2 < Float32(1.0e28):
+                    var min_outer = Float32(1.0e30)
+                    if cx - ring >= 0:
+                        var d = max(Float32(0.0), pt.x - (grid.lo.x + Float32(cx - ring + 1) * grid.cell))
+                        min_outer = min(min_outer, d * d)
+                    if cx + ring < grid.dx:
+                        var d = max(Float32(0.0), (grid.lo.x + Float32(cx + ring) * grid.cell) - pt.x)
+                        min_outer = min(min_outer, d * d)
+                    if cy - ring >= 0:
+                        var d = max(Float32(0.0), pt.y - (grid.lo.y + Float32(cy - ring + 1) * grid.cell))
+                        min_outer = min(min_outer, d * d)
+                    if cy + ring < grid.dy:
+                        var d = max(Float32(0.0), (grid.lo.y + Float32(cy + ring) * grid.cell) - pt.y)
+                        min_outer = min(min_outer, d * d)
+                    if cz - ring >= 0:
+                        var d = max(Float32(0.0), pt.z - (grid.lo.z + Float32(cz - ring + 1) * grid.cell))
+                        min_outer = min(min_outer, d * d)
+                    if cz + ring < grid.dz:
+                        var d = max(Float32(0.0), (grid.lo.z + Float32(cz + ring) * grid.cell) - pt.z)
+                        min_outer = min(min_outer, d * d)
+                    if min_outer >= best_d2:
+                        break
+                var rx0 = max(0, cx - ring)
+                var rx1 = min(grid.dx - 1, cx + ring)
+                var ry0 = max(0, cy - ring)
+                var ry1 = min(grid.dy - 1, cy + ring)
+                var rz0 = max(0, cz - ring)
+                var rz1 = min(grid.dz - 1, cz + ring)
+                for iz in range(rz0, rz1 + 1):
+                    var on_z = (iz == cz - ring) or (iz == cz + ring)
+                    for iy in range(ry0, ry1 + 1):
+                        var on_yz = on_z or (iy == cy - ring) or (iy == cy + ring)
+                        for ix in range(rx0, rx1 + 1):
+                            if ring > 0 and not on_yz and ix != cx - ring and ix != cx + ring:
+                                continue
+                            var b = grid.bucket(ix, iy, iz)
+                            var s = grid.start[b]
+                            var e = grid.start[b + 1]
+                            for k in range(s, e):
+                                var vi = grid.items[k]
+                                var vp = Vec3(positions[vi * 3], positions[vi * 3 + 1], positions[vi * 3 + 2])
+                                var d2 = (vp - pt).length_squared()
+                                if d2 < best_d2:
+                                    best_d2 = d2
+                                    nearest = vp
         # Pull exterior joint inward along line toward mesh centroid / nearest surface
         var mesh_mid = (lo + hi) * Float32(0.5)
         var base = nearest * Float32(0.75) + mesh_mid * Float32(0.25)
@@ -1230,6 +1473,7 @@ def _fit_interior_point(
 struct _FitInteriorCtx(Copyable, Movable):
     var positions_addr: Int
     var wbvh_addr: Int
+    var grid_addr: Int
     var in_pts_addr: Int
     var in_sr_addr: Int
     var out_pts_addr: Int
@@ -1244,6 +1488,7 @@ def _fit_interior_endpoint_worker(ctx_addr: Int, ep_idx: Int):
     ref ctx = Pointer[_FitInteriorCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
     ref positions = Pointer[List[Float32], ImmutAnyOrigin](unsafe_from_address=ctx.positions_addr)[unsafe_offset=0]
     ref wbvh = Pointer[WindingBvh, ImmutAnyOrigin](unsafe_from_address=ctx.wbvh_addr)[unsafe_offset=0]
+    ref grid = Pointer[_InteriorPointGrid, ImmutAnyOrigin](unsafe_from_address=ctx.grid_addr)[unsafe_offset=0]
     var in_pts = Pointer[Vec3, ImmutAnyOrigin](unsafe_from_address=ctx.in_pts_addr)
     var in_sr = Pointer[Float32, ImmutAnyOrigin](unsafe_from_address=ctx.in_sr_addr)
     var out_pts = Pointer[Vec3, MutAnyOrigin](unsafe_from_address=ctx.out_pts_addr)
@@ -1256,6 +1501,7 @@ def _fit_interior_endpoint_worker(ctx_addr: Int, ep_idx: Int):
         ctx.lo,
         ctx.hi,
         wbvh,
+        grid,
     )
     out_pts[unsafe_offset=ep_idx] = res[0]
     out_changed[unsafe_offset=ep_idx] = UInt8(1) if res[1] else UInt8(0)
@@ -1266,8 +1512,9 @@ def fit_skeleton_to_mesh_interior(
     mut bones: List[RigBoneSegment],
     pool_opt: Optional[Pointer[JobPool, MutAnyOrigin]] = None,
 ) -> Int:
-    """Fits skeleton bone heads/tails to the mesh's actual interior geometry using `WindingBvh`
-    and local cross-sectional vertex centroids rather than uniform AABB scaling (#052).
+    """Fits skeleton bone heads/tails to the mesh's actual interior geometry using `WindingBvh`,
+    a uniform spatial hash grid (`_InteriorPointGrid`), and local cross-sectional vertex centroids
+    rather than uniform AABB scaling (#052).
     Parallelizes endpoint queries across `pool_opt` via `run_parallel_ctx` (bit-identical vs serial).
     Returns the number of bone endpoints snapped/refined to the mesh interior."""
     var vc = src.vertex_count()
@@ -1284,6 +1531,7 @@ def fit_skeleton_to_mesh_interior(
     var ext = hi - lo
     var diag = max(Float32(1.0e-3), ext.length())
     var wbvh = WindingBvh.build(src.positions, src.indices)
+    var grid = _InteriorPointGrid.build(src.positions, vc, lo, hi)
 
     var n_ep = nb * 2
     var in_pts = List[Vec3](capacity=n_ep)
@@ -1305,6 +1553,7 @@ def fit_skeleton_to_mesh_interior(
         var fctx = _FitInteriorCtx(
             Int(Pointer(to=src.positions)),
             Int(Pointer(to=wbvh)),
+            Int(Pointer(to=grid)),
             Int(in_pts.unsafe_ptr()),
             Int(in_sr.unsafe_ptr()),
             Int(out_pts.unsafe_ptr()),
@@ -1314,10 +1563,10 @@ def fit_skeleton_to_mesh_interior(
             vc,
         )
         run_parallel_ctx(pool_opt.value()[], n_ep, fctx, _fit_interior_endpoint_worker)
-        _ = len(wbvh.nodes) + len(in_pts) + len(in_sr) + len(out_pts) + len(out_changed) + len(src.positions)
+        _ = len(wbvh.nodes) + len(grid.items) + len(grid.start) + len(in_pts) + len(in_sr) + len(out_pts) + len(out_changed) + len(src.positions)
     else:
         for ep in range(n_ep):
-            var r = _fit_interior_point(in_pts[ep], in_sr[ep], vc, src.positions, lo, hi, wbvh)
+            var r = _fit_interior_point(in_pts[ep], in_sr[ep], vc, src.positions, lo, hi, wbvh, grid)
             out_pts[ep] = r[0]
             out_changed[ep] = UInt8(1) if r[1] else UInt8(0)
 

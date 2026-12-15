@@ -290,14 +290,20 @@ struct SpringBones(Copyable, Movable):
                     at -= 1
                 bones.insert(at, bone)
 
-        # Resolve `parent_spring` index (`< i` since `bones` is sorted by ascending `depth`)
+        # Resolve nearest ancestor `parent_spring` index (`< i` since `bones` is sorted by ascending `depth`),
+        # supporting both direct parent-child chains and branching trees with intermediate non-spring joints.
         for i in range(len(bones)):
-            var p_node = bones[i].parent
+            var cur_p = bones[i].parent
             var found_ps = -1
-            for j in range(i):
-                if bones[j].node == p_node:
-                    found_ps = j
-                    break
+            var guard = 0
+            while cur_p >= 0 and cur_p < len(parents) and guard < 128 and found_ps < 0:
+                for j in range(i):
+                    if bones[j].node == cur_p:
+                        found_ps = j
+                        break
+                if found_ps < 0:
+                    cur_p = parents[cur_p]
+                guard += 1
             bones[i].parent_spring = found_ps
 
         var colliders = List[SpringCollider]()
@@ -509,6 +515,100 @@ struct SpringBones(Copyable, Movable):
             self.previous[index] = tail
             self.tails[index] = next
         self.steps += 1
+
+    def write_bin(self, mut out: BlobWriter):
+        """Lossless binary snapshot codec for branching `SpringBones` tree save/rollback (#050)."""
+        out.integer(self.handle)
+        var nb = len(self.bones)
+        out.u32(UInt32(nb))
+        for i in range(nb):
+            ref b = self.bones[i]
+            out.integer(b.node)
+            out.integer(b.parent)
+            out.integer(b.parent_spring)
+            out.integer(b.depth)
+            out.vec3(b.tail_local)
+            out.f32(b.length)
+            out.f32(b.stiffness)
+            out.f32(b.drag)
+            out.f32(b.gravity)
+            out.f32(b.radius)
+            out.f32(b.wind)
+            out.f32(b.max_cone_angle_rad)
+        var nc = len(self.colliders)
+        out.u32(UInt32(nc))
+        for i in range(nc):
+            ref c = self.colliders[i]
+            out.integer(c.node)
+            out.vec3(c.center)
+            out.vec3(c.axis)
+            out.f32(c.half)
+            out.f32(c.radius)
+        out.u32(UInt32(len(self.tails)))
+        for i in range(len(self.tails)):
+            out.vec3(self.tails[i])
+        out.u32(UInt32(len(self.previous)))
+        for i in range(len(self.previous)):
+            out.vec3(self.previous[i])
+        out.f32(self.accumulator)
+        out.f32(self.max_root_step)
+        out.vec3(self.last_root_world)
+        out.boolean(self.ready)
+        out.integer(self.steps)
+        out.integer(self.resets)
+
+    @staticmethod
+    def read_bin(mut reader: BlobReader) raises -> Self:
+        var sb = Self()
+        sb.handle = reader.integer()
+        var nb = Int(reader.u32())
+        if reader.failed or nb < 0 or nb > 4096:
+            raise Error("SpringBones: invalid bone count")
+        for _ in range(nb):
+            var b = SpringBone()
+            b.node = reader.integer()
+            b.parent = reader.integer()
+            b.parent_spring = reader.integer()
+            b.depth = reader.integer()
+            b.tail_local = reader.vec3()
+            b.length = reader.f32()
+            b.stiffness = reader.f32()
+            b.drag = reader.f32()
+            b.gravity = reader.f32()
+            b.radius = reader.f32()
+            b.wind = reader.f32()
+            b.max_cone_angle_rad = reader.f32()
+            sb.bones.append(b)
+        var nc = Int(reader.u32())
+        if reader.failed or nc < 0 or nc > 2048:
+            raise Error("SpringBones: invalid collider count")
+        for _ in range(nc):
+            var c = SpringCollider()
+            c.node = reader.integer()
+            c.center = reader.vec3()
+            c.axis = reader.vec3()
+            c.half = reader.f32()
+            c.radius = reader.f32()
+            sb.colliders.append(c)
+        var nt = Int(reader.u32())
+        if reader.failed or nt < 0 or nt > 4096:
+            raise Error("SpringBones: invalid tails count")
+        for _ in range(nt):
+            sb.tails.append(reader.vec3())
+        var np = Int(reader.u32())
+        if reader.failed or np < 0 or np > 4096:
+            raise Error("SpringBones: invalid previous count")
+        for _ in range(np):
+            sb.previous.append(reader.vec3())
+        sb.accumulator = reader.f32()
+        sb.max_root_step = reader.f32()
+        sb.last_root_world = reader.vec3()
+        sb.ready = reader.boolean()
+        sb.steps = reader.integer()
+        sb.resets = reader.integer()
+        if reader.failed:
+            raise Error("SpringBones: truncated binary payload")
+        return sb^
 
 
 @fieldwise_init

@@ -35,6 +35,7 @@ from flint.anim.retarget import (
     R_L_LOWER_LEG,
     R_L_UPPER_ARM,
     R_L_UPPER_LEG,
+    R_NECK,
     R_R_FOOT,
     R_R_HAND,
     R_R_LOWER_ARM,
@@ -63,6 +64,7 @@ from flint.assets.glb_native import parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
 from flint.assets.image import encode_png
 from flint.assets.model import NativeMesh, NativeModel, NativeNode, NativeSkin, bake_mesh_instance
+from flint.core.detmath import det_atan2
 from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Quat, Vec3
 from flint.core.transform import Mat4
@@ -1001,6 +1003,224 @@ def auto_generate_humanoid_ik_chains(mut rig: FrigRigDef) -> Int:
     return added
 
 
+def _find_rig_joint_idx(rig: FrigRigDef, name: String) -> Int:
+    for i in range(len(rig.joints)):
+        if rig.joints[i].name == name:
+            return i
+    return -1
+
+
+def _local_bone_axis_for_joint(
+    rig: FrigRigDef,
+    ji: Int,
+    orig_to_rsk: List[Int],
+    world_p: List[Vec3],
+    world_r: List[Quat],
+) -> Vec3:
+    var nj = len(rig.joints)
+    var r_ji = orig_to_rsk[ji] if (ji >= 0 and ji < nj) else -1
+    if r_ji >= 0:
+        for cj in range(nj):
+            if rig.joints[cj].parent_index == ji and orig_to_rsk[cj] >= 0:
+                var diff = world_p[orig_to_rsk[cj]] - world_p[r_ji]
+                if diff.length_squared() > Float32(1.0e-8):
+                    return world_r[r_ji].normalized().conjugate().rotate(diff.normalized()).normalized()
+    if ji >= 0 and ji < nj and rig.joints[ji].twist_axis.length_squared() > Float32(1.0e-8):
+        return rig.joints[ji].twist_axis.normalized()
+    return Vec3(Float32(0.0), Float32(1.0), Float32(0.0))
+
+
+def calibrate_anatomical_dof_limits(mut rig: FrigRigDef) -> Int:
+    """Post-IK-detection anatomical DOF calibration pass (#052):
+    1. For every `FRIG_IK_ROLE_LEG` and `FRIG_IK_ROLE_ARM` chain in `rig.ik_chains`, computes
+       the anatomical bend axis from `(root, mid, end)` + `pole_local` in the hinge joint's
+       rest local frame and emits strict 1-DOF `FrigJointDef.set_hinge_limits` (`HJNT`) on knees
+       and elbows so `FullBodyIkSolver` prevents hyperextension and off-axis twist.
+    2. Runs `detect_humanoid_roles` to apply tighter anatomical swing/twist cone limits on
+       spine, chest, neck, and intermediate thoracic/lumbar spine joints.
+    Returns the total number of joints calibrated."""
+    var nj = len(rig.joints)
+    if nj < 3:
+        return 0
+
+    # Topological order for RetargetSkeleton (parents precede children)
+    var done = List[Bool](length=nj, fill=False)
+    var order = List[Int](capacity=nj)
+    var orig_to_rsk = List[Int](length=nj, fill=-1)
+    for _ in range(nj):
+        var progressed = False
+        for i in range(nj):
+            if done[i]:
+                continue
+            var p = rig.joints[i].parent_index
+            if p < 0 or p >= nj or done[p]:
+                orig_to_rsk[i] = len(order)
+                order.append(i)
+                done[i] = True
+                progressed = True
+        if not progressed:
+            break
+    if len(order) < 3:
+        return 0
+
+    var rsk = RetargetSkeleton()
+    for k in range(len(order)):
+        var oi = order[k]
+        ref jd = rig.joints[oi]
+        var rp = orig_to_rsk[jd.parent_index] if (jd.parent_index >= 0 and jd.parent_index < nj) else -1
+        _ = rsk.add(jd.name, rp, jd.translation, jd.rotation)
+
+    var world_p = List[Vec3]()
+    var world_r = List[Quat]()
+    rsk.rest_world(world_p, world_r)
+
+    var hmap = detect_humanoid_roles(rsk)
+    var l_ul_o = order[hmap.joint[R_L_UPPER_LEG]] if hmap.joint[R_L_UPPER_LEG] >= 0 else -1
+    var r_ul_o = order[hmap.joint[R_R_UPPER_LEG]] if hmap.joint[R_R_UPPER_LEG] >= 0 else -1
+    var l_ll_o = order[hmap.joint[R_L_LOWER_LEG]] if hmap.joint[R_L_LOWER_LEG] >= 0 else -1
+    var r_ll_o = order[hmap.joint[R_R_LOWER_LEG]] if hmap.joint[R_R_LOWER_LEG] >= 0 else -1
+
+    var calibrated = 0
+
+    # 1. Calibrate anatomical 1-DOF `HJNT` hinge limits on knees & elbows from `rig.ik_chains`
+    for ci in range(len(rig.ik_chains)):
+        var role = rig.ik_chains[ci].role
+        if role != FRIG_IK_ROLE_LEG and role != FRIG_IK_ROLE_ARM:
+            continue
+        var r_idx = _find_rig_joint_idx(rig, rig.ik_chains[ci].root_joint)
+        var m_idx = _find_rig_joint_idx(rig, rig.ik_chains[ci].mid_joint)
+        var e_idx = _find_rig_joint_idx(rig, rig.ik_chains[ci].end_joint)
+        if r_idx < 0 or m_idx < 0 or e_idx < 0:
+            continue
+        var rr = orig_to_rsk[r_idx]
+        var rm = orig_to_rsk[m_idx]
+        var re = orig_to_rsk[e_idx]
+        if rr < 0 or rm < 0 or re < 0:
+            continue
+
+        var hinge_j = m_idx
+        var v_up = world_p[rm] - world_p[rr]
+        var v_lo = world_p[re] - world_p[rm]
+
+        # Simplified footless humanoid leg (`pelvis -> upper_leg -> lower_leg`): place the knee
+        # hinge on `lower_leg` (`e_idx`) instead of locking the hip ball-socket (`m_idx`).
+        if (
+            role == FRIG_IK_ROLE_LEG
+            and (m_idx == l_ul_o or m_idx == r_ul_o)
+            and (e_idx == l_ll_o or e_idx == r_ll_o)
+        ):
+            hinge_j = e_idx
+            v_up = world_p[re] - world_p[rm]
+            var q_e_w = world_r[re].normalized()
+            var tw_e = rig.joints[e_idx].twist_axis
+            if tw_e.length_squared() > Float32(1.0e-8):
+                v_lo = q_e_w.rotate(tw_e.normalized())
+            else:
+                v_lo = v_up
+
+        if v_up.length_squared() < Float32(1.0e-8) or v_lo.length_squared() < Float32(1.0e-8):
+            continue
+        var u_up = v_up.normalized()
+        var u_lo = v_lo.normalized()
+
+        var pole = rig.ik_chains[ci].pole_local
+        if pole.length_squared() < Float32(1.0e-8):
+            pole = Vec3(Float32(0.0), Float32(0.0), Float32(1.0)) if role == FRIG_IK_ROLE_LEG else Vec3(Float32(0.0), Float32(0.0), Float32(-1.0))
+        else:
+            pole = pole.normalized()
+
+        # By BAC-CAB: `(pole_perp x u_lo) x u_lo = -pole_perp`, so positive flexion (+theta)
+        # around `axis_model` bends the mid joint toward `+pole` and swings `u_lo` toward `-pole`.
+        var pole_perp = pole - u_lo * pole.dot(u_lo)
+        var axis_model: Vec3
+        if pole_perp.length_squared() > Float32(1.0e-6):
+            axis_model = pole_perp.cross(u_lo).normalized()
+        else:
+            var nat = u_up.cross(u_lo)
+            if nat.length_squared() > Float32(1.0e-6):
+                axis_model = nat.normalized()
+                if axis_model.cross(u_lo).dot(pole) > Float32(0.0):
+                    axis_model = axis_model * Float32(-1.0)
+            else:
+                var alt = Vec3(Float32(1.0), Float32(0.0), Float32(0.0)) if abs(u_lo.x) < Float32(0.9) else Vec3(Float32(0.0), Float32(0.0), Float32(1.0))
+                axis_model = alt.cross(u_lo).normalized()
+
+        var rh = orig_to_rsk[hinge_j]
+        var q_h_world = world_r[rh].normalized()
+        var q_h_inv = q_h_world.conjugate()
+        var hax_local = q_h_inv.rotate(axis_model).normalized()
+        var bone_ax_local = q_h_inv.rotate(u_lo).normalized()
+
+        # Account for slight rest-pose pre-bend while strictly prohibiting hyperextension past straight.
+        var sin_pre = u_up.cross(u_lo).dot(axis_model)
+        var cos_pre = max(Float32(-1.0), min(Float32(1.0), u_up.dot(u_lo)))
+        var pre_bend = det_atan2(sin_pre, cos_pre)
+        var h_min = -max(Float32(0.0), min(Float32(0.18), pre_bend))
+        var h_max = Float32(2.443461) if role == FRIG_IK_ROLE_LEG else Float32(2.530727)
+
+        rig.joints[hinge_j].set_hinge_limits(
+            hax_local,
+            h_min,
+            h_max,
+            hinge_off_axis_rad=Float32(0.0),
+            hinge_allow_twist=False,
+            twist_axis=bone_ax_local,
+            twist_min_rad=Float32(0.0),
+            twist_max_rad=Float32(0.0),
+        )
+        calibrated += 1
+
+    # 2. Apply tighter anatomical swing-twist cones to spine, chest, and neck joints
+    var hips_o_pre = order[hmap.joint[R_HIPS]] if hmap.joint[R_HIPS] >= 0 else -1
+    var hips_branches = 0
+    if hips_o_pre >= 0:
+        for ji in range(nj):
+            if rig.joints[ji].parent_index == hips_o_pre:
+                hips_branches += 1
+    if hmap.mapped() >= 3 or (hmap.mapped() >= 2 and hips_branches >= 2):
+        var hips_o = hips_o_pre
+        var spine_o = order[hmap.joint[R_SPINE]] if hmap.joint[R_SPINE] >= 0 else -1
+        var chest_o = order[hmap.joint[R_CHEST]] if hmap.joint[R_CHEST] >= 0 else -1
+        var neck_o = order[hmap.joint[R_NECK]] if hmap.joint[R_NECK] >= 0 else -1
+        var head_o = order[hmap.joint[R_HEAD]] if hmap.joint[R_HEAD] >= 0 else -1
+
+        if spine_o >= 0 and rig.joints[spine_o].parent_index >= 0 and not rig.joints[spine_o].is_hinge:
+            var tw = _local_bone_axis_for_joint(rig, spine_o, orig_to_rsk, world_p, world_r)
+            rig.joints[spine_o].set_dof_limits(
+                Float32(0.523599), Float32(0.436332), Float32(-0.436332), Float32(0.436332), tw
+            )
+            calibrated += 1
+        if chest_o >= 0 and chest_o != spine_o and rig.joints[chest_o].parent_index >= 0 and not rig.joints[chest_o].is_hinge:
+            var tw = _local_bone_axis_for_joint(rig, chest_o, orig_to_rsk, world_p, world_r)
+            rig.joints[chest_o].set_dof_limits(
+                Float32(0.436332), Float32(0.383972), Float32(-0.436332), Float32(0.436332), tw
+            )
+            calibrated += 1
+        if neck_o >= 0 and neck_o != chest_o and neck_o != spine_o and rig.joints[neck_o].parent_index >= 0 and not rig.joints[neck_o].is_hinge:
+            var tw = _local_bone_axis_for_joint(rig, neck_o, orig_to_rsk, world_p, world_r)
+            rig.joints[neck_o].set_dof_limits(
+                Float32(0.610865), Float32(0.523599), Float32(-0.698132), Float32(0.698132), tw
+            )
+            calibrated += 1
+
+        # Also tighten any intermediate spine vertebrae between `head`/`neck`/`chest` and `hips`
+        var walk_start = head_o if head_o >= 0 else (neck_o if neck_o >= 0 else chest_o)
+        if walk_start >= 0 and hips_o >= 0:
+            var cur = rig.joints[walk_start].parent_index
+            var guard = 0
+            while cur >= 0 and cur < nj and cur != hips_o and guard < nj:
+                if cur != spine_o and cur != chest_o and cur != neck_o and not rig.joints[cur].is_hinge and rig.joints[cur].parent_index >= 0:
+                    var tw = _local_bone_axis_for_joint(rig, cur, orig_to_rsk, world_p, world_r)
+                    rig.joints[cur].set_dof_limits(
+                        Float32(0.471239), Float32(0.401426), Float32(-0.436332), Float32(0.436332), tw
+                    )
+                    calibrated += 1
+                cur = rig.joints[cur].parent_index
+                guard += 1
+
+    return calibrated
+
+
 def _has_reeb_joints(rig: FrigRigDef) -> Bool:
     for i in range(len(rig.joints)):
         if _is_reeb_limb_name(rig.joints[i].name) or _starts_with(rig.joints[i].name, "reeb_"):
@@ -1042,6 +1262,7 @@ def _compile_flrig_from_state(
     _auto_generate_reeb_ik_chains(rig)
     if not _has_reeb_joints(rig):
         _ = auto_generate_humanoid_ik_chains(rig)
+    _ = calibrate_anatomical_dof_limits(rig)
     rig.compute_inverse_bind_matrices()
 
 
@@ -1118,6 +1339,7 @@ def ur_skeleton_to_flrig(
             jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
         rig.joints.append(jd^)
     _ = auto_generate_humanoid_ik_chains(rig)
+    _ = calibrate_anatomical_dof_limits(rig)
     rig.compute_inverse_bind_matrices()
     return rig^
 
@@ -1239,6 +1461,7 @@ def extract_rig_pipe_from_native_model(
     _auto_generate_reeb_ik_chains(rig)
     if (not _has_reeb_joints(rig)) or _non_reeb_joint_count(rig) >= 5:
         _ = auto_generate_humanoid_ik_chains(rig)
+    _ = calibrate_anatomical_dof_limits(rig)
     rig.compute_inverse_bind_matrices()
     # Preserve authored GLB/MIA/UniRig inverse-bind matrices across ALL skins `0..N-1`
     for ji in range(nj):

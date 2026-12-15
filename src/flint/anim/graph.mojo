@@ -1060,6 +1060,105 @@ def parse_anim_graph(document: JsonDocument, clips: List[String]) raises -> Anim
         graph.states[index].reset_time = document.boolean(document.object_get(body, "restart"), True)
     if len(graph.states) == 0:
         raise Error("animation graph: no states")
+    # Post-pass resolution for blend_nodes after all blend_nodes & states exist (#047):
+    # - `child_a` / `child_b` resolve by blend-node name (falling back to integer indices).
+    # - `BLEND_NODE_STATE_MACHINE` resolves named `sub_states` arrays and/or named `sub_state_start`
+    #   (while preserving integer `sub_state_start`/`sub_state_count` backward compatibility).
+    if bnodes >= 0:
+        for index in range(len(graph.blend_nodes)):
+            var body = document.at(bnodes, index)
+            var bn_label = (
+                graph.blend_nodes[index].name
+                if graph.blend_nodes[index].name.byte_length() > 0
+                else String(index)
+            )
+            var where_bn = "blend_node " + bn_label
+            var ca_node = document.object_get(body, "child_a")
+            if ca_node >= 0 and ca_node < len(document.nodes) and document.nodes[ca_node].kind == 3:
+                var ca_name = document.text(ca_node)
+                var ca_idx = graph.blend_node(ca_name)
+                if ca_idx < 0:
+                    raise Error(where_bn + ": unknown child_a " + ca_name)
+                graph.blend_nodes[index].child_a = ca_idx
+            var cb_node = document.object_get(body, "child_b")
+            if cb_node >= 0 and cb_node < len(document.nodes) and document.nodes[cb_node].kind == 3:
+                var cb_name = document.text(cb_node)
+                var cb_idx = graph.blend_node(cb_name)
+                if cb_idx < 0:
+                    raise Error(where_bn + ": unknown child_b " + cb_name)
+                graph.blend_nodes[index].child_b = cb_idx
+            if graph.blend_nodes[index].kind == BLEND_NODE_STATE_MACHINE:
+                var sub_states_node = document.object_get(body, "sub_states")
+                var sub_start_node = document.object_get(body, "sub_state_start")
+                var sub_count_node = document.object_get(body, "sub_state_count")
+                if (
+                    sub_states_node >= 0
+                    and sub_states_node < len(document.nodes)
+                    and document.nodes[sub_states_node].kind == 4
+                ):
+                    var n_sub = document.array_size(sub_states_node)
+                    if n_sub > 0:
+                        var resolved_subs = List[Int](capacity=n_sub)
+                        var min_idx = len(graph.states)
+                        var max_idx = -1
+                        for si in range(n_sub):
+                            var elem = document.at(sub_states_node, si)
+                            var s_idx: Int
+                            if elem >= 0 and elem < len(document.nodes) and document.nodes[elem].kind == 3:
+                                var s_name = document.text(elem)
+                                s_idx = graph.state(s_name)
+                                if s_idx < 0:
+                                    raise Error(where_bn + ": unknown sub_state " + s_name)
+                            elif elem >= 0 and elem < len(document.nodes) and document.nodes[elem].kind == 2:
+                                s_idx = document.integer(elem, -1)
+                                if s_idx < 0 or s_idx >= len(graph.states):
+                                    raise Error(where_bn + ": sub_state index out of bounds")
+                            else:
+                                raise Error(where_bn + ": sub_states entries must be state names or indices")
+                            for prev_i in range(len(resolved_subs)):
+                                if resolved_subs[prev_i] == s_idx:
+                                    raise Error(where_bn + ": duplicate state in sub_states")
+                            resolved_subs.append(s_idx)
+                            if s_idx < min_idx:
+                                min_idx = s_idx
+                            if s_idx > max_idx:
+                                max_idx = s_idx
+                        if max_idx - min_idx + 1 != n_sub:
+                            raise Error(where_bn + ": sub_states must reference a contiguous range of states")
+                        graph.blend_nodes[index].sub_state_start = min_idx
+                        graph.blend_nodes[index].sub_state_count = n_sub
+                        if sub_start_node >= 0 and sub_start_node < len(document.nodes):
+                            if document.nodes[sub_start_node].kind == 3:
+                                var exp_name = document.text(sub_start_node)
+                                var exp_idx = graph.state(exp_name)
+                                if exp_idx < 0:
+                                    raise Error(where_bn + ": unknown sub_state_start " + exp_name)
+                                if exp_idx != min_idx:
+                                    raise Error(where_bn + ": sub_state_start disagrees with sub_states range")
+                            elif document.nodes[sub_start_node].kind == 2:
+                                var exp_i = document.integer(sub_start_node, -1)
+                                if exp_i >= 0 and exp_i != min_idx:
+                                    raise Error(where_bn + ": sub_state_start disagrees with sub_states range")
+                    else:
+                        graph.blend_nodes[index].sub_state_start = -1
+                        graph.blend_nodes[index].sub_state_count = 0
+                elif (
+                    sub_start_node >= 0
+                    and sub_start_node < len(document.nodes)
+                    and document.nodes[sub_start_node].kind == 3
+                ):
+                    var s_name = document.text(sub_start_node)
+                    var s_idx = graph.state(s_name)
+                    if s_idx < 0:
+                        raise Error(where_bn + ": unknown sub_state_start " + s_name)
+                    graph.blend_nodes[index].sub_state_start = s_idx
+                    if sub_count_node < 0 and graph.blend_nodes[index].sub_state_count == 0:
+                        graph.blend_nodes[index].sub_state_count = 1
+                if graph.blend_nodes[index].sub_state_count > 0:
+                    var st0 = graph.blend_nodes[index].sub_state_start
+                    var st1 = st0 + graph.blend_nodes[index].sub_state_count
+                    if st0 < 0 or st1 > len(graph.states):
+                        raise Error(where_bn + ": sub_state range out of bounds")
     var layers = document.object_get(root, "layers")
     for index in range(document.array_size(layers)):
         var body = document.at(layers, index)

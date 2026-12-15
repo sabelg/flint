@@ -58,7 +58,7 @@ from flint.anim.neural_motion import NeuralInbetweenComponent
 from flint.anim.physical_anim import PA_BLEND, PA_FALLEN, PA_IDLE, PhysicalAnimator
 from flint.anim.pose import Pose, SkeletonInstance, blend_into, sample_pose
 from flint.anim.procedural import DEG, FootPlantSolver, Placement
-from flint.anim.spring_bones import DirectSpringChain
+from flint.anim.spring_bones import DirectSpringChain, SpringBones
 from flint.anim.sync import ClipEventInfo, ClipInfo, FiredEvent
 from flint.app.engine_app import (
     EngineApp,
@@ -1215,18 +1215,22 @@ def _bone_socket_resolve_slots(world_addr: Int, entity: Entity, spawned_addr: In
 
 
 struct SecondaryMotionComponent(SerializableComponent):
-    """Per-entity spring-bone secondary motion chain (hair, cape, tail, props) with
-    lossless binary save/rollback serialization.
+    """Per-entity spring-bone secondary motion solver (linear `DirectSpringChain` and/or
+    branching `SpringBones` tree auto-bound from `AnimAssetCache.manifests`) with lossless
+    v2 binary save/rollback serialization (#050).
 
-    Steps automatically in `STAGE_UPDATE` after foot-planting. When
+    Steps automatically in `STAGE_UPDATE` after post-IK deformation. When
     `target_bone_nodes` is populated, simulated link orientations are written
-    back onto matching local pose nodes in the entity's `SkeletonComponent`.
+    back onto matching local pose nodes in parent-before-child order with fresh
+    `SkeletonInstance.world_matrices`. When `spring_tree` has bound bones (or
+    `auto_bind_manifest=True` with `ManifestBone.spring` entries), `SpringBones.update_skeleton`
+    solves branching trees and capsule/sphere `ManifestVolume` colliders directly on `SkeletonInstance`.
     """
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.anim.SecondaryMotionComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "SecondaryMotionComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("ASMC")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var chain: DirectSpringChain
     var target_bone_nodes: List[Int]
@@ -1234,6 +1238,10 @@ struct SecondaryMotionComponent(SerializableComponent):
     var wind: Vec3
     var enabled: Bool
     var steps_executed: Int
+    var spring_tree: SpringBones
+    var auto_bind_manifest: Bool
+    var bound_manifest_model_id: UInt64
+    var bound_manifest_version: Int
 
     def __init__(
         out self,
@@ -1242,6 +1250,8 @@ struct SecondaryMotionComponent(SerializableComponent):
         root_local_offset: Vec3 = Vec3(),
         wind: Vec3 = Vec3(),
         enabled: Bool = True,
+        var spring_tree: SpringBones = SpringBones(),
+        auto_bind_manifest: Bool = True,
     ):
         self.chain = chain^
         self.target_bone_nodes = target_bone_nodes^
@@ -1249,6 +1259,10 @@ struct SecondaryMotionComponent(SerializableComponent):
         self.wind = wind
         self.enabled = enabled
         self.steps_executed = 0
+        self.spring_tree = spring_tree^
+        self.auto_bind_manifest = auto_bind_manifest
+        self.bound_manifest_model_id = UInt64(0)
+        self.bound_manifest_version = -1
 
     def __init__(out self, *, copy: Self):
         self.chain = copy.chain.copy()
@@ -1257,6 +1271,13 @@ struct SecondaryMotionComponent(SerializableComponent):
         self.wind = copy.wind
         self.enabled = copy.enabled
         self.steps_executed = copy.steps_executed
+        self.spring_tree = copy.spring_tree.copy()
+        self.auto_bind_manifest = copy.auto_bind_manifest
+        self.bound_manifest_model_id = copy.bound_manifest_model_id
+        self.bound_manifest_version = copy.bound_manifest_version
+
+    def has_spring_tree(self) -> Bool:
+        return self.spring_tree.count() > 0
 
     def write_bin(self, mut out: BlobWriter):
         self.chain.write_bin(out)
@@ -1267,10 +1288,14 @@ struct SecondaryMotionComponent(SerializableComponent):
         out.vec3(self.wind)
         out.boolean(self.enabled)
         out.integer(self.steps_executed)
+        # v2: branching SpringBones tree & manifest auto-bind state (#050)
+        self.spring_tree.write_bin(out)
+        out.boolean(self.auto_bind_manifest)
+        out.u64(self.bound_manifest_model_id)
+        out.integer(self.bound_manifest_version)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
-        _ = version
         var ch = DirectSpringChain.read_bin(reader)
         var nt = Int(reader.u32())
         if reader.failed or nt < 0 or nt > 4096:
@@ -1284,8 +1309,21 @@ struct SecondaryMotionComponent(SerializableComponent):
         var steps = reader.integer()
         if reader.failed:
             raise Error("SecondaryMotionComponent: truncated binary blob")
-        var comp = Self(ch^, nodes^, r_off, wnd, en)
+        var st = SpringBones()
+        var auto_bm = True
+        var bm_id = UInt64(0)
+        var bm_ver = -1
+        if version >= 2:
+            st = SpringBones.read_bin(reader)
+            auto_bm = reader.boolean()
+            bm_id = reader.u64()
+            bm_ver = reader.integer()
+            if reader.failed:
+                raise Error("SecondaryMotionComponent: truncated v2 binary blob")
+        var comp = Self(ch^, nodes^, r_off, wnd, en, st^, auto_bm)
         comp.steps_executed = steps
+        comp.bound_manifest_model_id = bm_id
+        comp.bound_manifest_version = bm_ver
         return comp^
 
     def write_json(self) -> String:
@@ -1310,6 +1348,8 @@ struct SecondaryMotionComponent(SerializableComponent):
             + ", \"drag\": " + _f32_s(self.chain.drag)
             + ", \"gravity\": " + _f32_s(self.chain.gravity)
             + ", \"enabled\": " + ("true" if self.enabled else "false")
+            + ", \"auto_bind_manifest\": " + ("true" if self.auto_bind_manifest else "false")
+            + ", \"spring_bone_count\": " + String(self.spring_tree.count())
             + ", \"steps_executed\": " + String(self.steps_executed)
             + "}"
         )
@@ -1333,7 +1373,8 @@ struct SecondaryMotionComponent(SerializableComponent):
         var r_off = _read_vec3_json(doc, doc.object_get(node, "root_local_offset"), Vec3())
         var wnd = _read_vec3_json(doc, doc.object_get(node, "wind"), Vec3())
         var en = doc.boolean(doc.object_get(node, "enabled"), True)
-        var comp = Self(ch^, nodes^, r_off, wnd, en)
+        var auto_bm = doc.boolean(doc.object_get(node, "auto_bind_manifest"), True)
+        var comp = Self(ch^, nodes^, r_off, wnd, en, SpringBones(), auto_bm)
         comp.steps_executed = doc.integer(doc.object_get(node, "steps_executed"), 0)
         return comp^
 
@@ -3912,15 +3953,34 @@ def _sys_anim_post_ik_deformation(
     _ = world.for_each2[FacialRigComponent, SkeletonComponent, _visit_fac]()
 
 
+def _manifest_has_spring_bones(mf: AssetManifest) -> Bool:
+    for i in range(len(mf.skeleton)):
+        if mf.skeleton[i].spring:
+            return True
+    return False
+
+
+def _bone_ancestor_depth(parents: List[Int], node_idx: Int) -> Int:
+    var d = 0
+    var cur = parents[node_idx] if (node_idx >= 0 and node_idx < len(parents)) else -1
+    var guard = 0
+    while cur >= 0 and cur < len(parents) and guard < 128:
+        d += 1
+        cur = parents[cur]
+        guard += 1
+    return d
+
+
 def _sys_anim_secondary_motion(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
     _pool_ptr: Pointer[JobPool, MutAnyOrigin],
-    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
+    ref cmds = cmds_ptr[unsafe_offset=0]
     var dt = Float32(1.0 / 60.0)
     var ft_opt = resources.get_ptr[FrameTime]()
     if ft_opt:
@@ -3930,9 +3990,40 @@ def _sys_anim_secondary_motion(
 
     def _visit_sm(e: Entity, sm_ptr: Pointer[SecondaryMotionComponent, MutAnyOrigin]) capturing:
         ref sm = sm_ptr[unsafe_offset=0]
-        if not sm.enabled or sm.chain.link_count() == 0:
+        if not sm.enabled:
             return
         ref w_ro = world_ptr[unsafe_offset=0]
+        var sk_opt = w_ro.get_ptr_mut[SkeletonComponent](e)
+        var m_idx = -1
+        if sk_opt and cache_opt:
+            ref sk = sk_opt.value()[unsafe_offset=0]
+            ref cache = cache_opt.value()[unsafe_offset=0]
+            m_idx = cache.find_model(sk.model_id)
+            if m_idx >= 0:
+                if sk.skeleton.node_count == 0:
+                    sk.skeleton.reset_to_rest(cache.models[m_idx])
+                sk.skeleton.ensure_topology(cache.models[m_idx])
+                if sm.auto_bind_manifest:
+                    var mf_idx = cache.find_manifest(sk.model_id)
+                    if mf_idx >= 0:
+                        var mf_ver = cache.manifest_versions[mf_idx]
+                        if sm.bound_manifest_model_id != sk.model_id or sm.bound_manifest_version != mf_ver:
+                            ref mf = cache.manifests[mf_idx]
+                            if _manifest_has_spring_bones(mf):
+                                sm.spring_tree.bind(
+                                    cache.models[m_idx],
+                                    m_idx + mf_ver * 65536 + 1,
+                                    mf.skeleton,
+                                    mf.volumes,
+                                )
+                            sm.bound_manifest_model_id = sk.model_id
+                            sm.bound_manifest_version = mf_ver
+
+        var has_chain = sm.chain.link_count() > 0
+        var has_tree = sm.spring_tree.count() > 0 and Bool(sk_opt) and cache_opt and m_idx >= 0
+        if not has_chain and not has_tree:
+            return
+
         var root_pos = sm.root_local_offset
         var root_rot = Quat.identity()
         var lt_opt = w_ro.get_ptr[LocalTransform](e)
@@ -3946,21 +4037,30 @@ def _sys_anim_secondary_motion(
                 ref gt = gt_opt.value()[unsafe_offset=0]
                 root_rot = gt.rotation.normalized()
                 root_pos = gt.translation + root_rot.rotate(sm.root_local_offset)
-        sm.chain.step(dt, root_pos, root_rot, sm.wind)
-        sm.steps_executed += 1
 
-        var n_targets = min(len(sm.target_bone_nodes), sm.chain.link_count())
-        if n_targets > 0:
-            var sk_opt = w_ro.get_ptr_mut[SkeletonComponent](e)
-            if sk_opt:
+        if has_chain:
+            sm.chain.step(dt, root_pos, root_rot, sm.wind)
+            var n_targets = min(len(sm.target_bone_nodes), sm.chain.link_count())
+            if n_targets > 0 and sk_opt:
                 ref sk = sk_opt.value()[unsafe_offset=0]
-                var m_idx = -1
-                if cache_opt:
-                    m_idx = cache_opt.value()[unsafe_offset=0].find_model(sk.model_id)
-                    if m_idx >= 0:
-                        sk.skeleton.ensure_topology(cache_opt.value()[unsafe_offset=0].models[m_idx])
-                var wrote_any = False
+                # Refresh world_matrices BEFORE reading parent rotations so animated root/parent
+                # poses from earlier stages are never stale (#050).
+                if cache_opt and m_idx >= 0:
+                    sk.skeleton.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx])
+                # Sort target links in strict parent-before-child depth order so parent writes
+                # propagate into child global_rotation/world_matrices before children are evaluated.
+                var order = List[Int](capacity=n_targets)
+                var depths = List[Int](capacity=n_targets)
                 for link_i in range(n_targets):
+                    var ni = sm.target_bone_nodes[link_i]
+                    var d = _bone_ancestor_depth(sk.skeleton.parents, ni)
+                    var pos = len(order)
+                    while pos > 0 and depths[pos - 1] > d:
+                        pos -= 1
+                    order.insert(pos, link_i)
+                    depths.insert(pos, d)
+                for oi in range(n_targets):
+                    var link_i = order[oi]
                     var node_idx = sm.target_bone_nodes[link_i]
                     if node_idx >= 0 and node_idx < sk.skeleton.pose.count():
                         var p_idx = (
@@ -3975,11 +4075,61 @@ def _sys_anim_secondary_motion(
                         )
                         var link_world = sm.chain.world_link_rot(link_i)
                         sk.skeleton.pose.r[node_idx] = (parent_world.conjugate() * link_world).normalized()
-                        wrote_any = True
-                if wrote_any and cache_opt and m_idx >= 0:
-                    sk.skeleton.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx])
+                        if cache_opt and m_idx >= 0:
+                            sk.skeleton.update_matrices(cache_opt.value()[unsafe_offset=0].models[m_idx])
+
+        if has_tree:
+            ref sk = sk_opt.value()[unsafe_offset=0]
+            ref cache = cache_opt.value()[unsafe_offset=0]
+            var place = _placement_from_world(w_ro, e)
+            sm.spring_tree.update_skeleton(sk.skeleton, cache.models[m_idx], place, sm.wind, dt)
+
+        sm.steps_executed += 1
 
     _ = world.for_each1[SecondaryMotionComponent, _visit_sm]()
+
+    # Auto-bind & attach `SecondaryMotionComponent` (branching `SpringBones` tree + `ManifestVolume`
+    # colliders) for `SkeletonComponent` entities whose registered `AssetManifest` declares
+    # `ManifestBone.spring` entries (#050).
+    if cache_opt:
+        ref cache = cache_opt.value()[unsafe_offset=0]
+        if len(cache.manifests) > 0:
+            def _visit_skel_spring_manifest(
+                e: Entity,
+                sk_ptr: Pointer[SkeletonComponent, MutAnyOrigin],
+            ) capturing:
+                ref w_ro = world_ptr[unsafe_offset=0]
+                if w_ro.has[SecondaryMotionComponent](e):
+                    return
+                ref sk = sk_ptr[unsafe_offset=0]
+                var mf_idx = cache.find_manifest(sk.model_id)
+                if mf_idx < 0:
+                    return
+                ref mf = cache.manifests[mf_idx]
+                if not _manifest_has_spring_bones(mf):
+                    return
+                var m_idx = cache.find_model(sk.model_id)
+                if m_idx < 0:
+                    return
+                if sk.skeleton.node_count == 0:
+                    sk.skeleton.reset_to_rest(cache.models[m_idx])
+                var mf_ver = cache.manifest_versions[mf_idx]
+                var sm = SecondaryMotionComponent()
+                sm.spring_tree.bind(
+                    cache.models[m_idx],
+                    m_idx + mf_ver * 65536 + 1,
+                    mf.skeleton,
+                    mf.volumes,
+                )
+                if sm.spring_tree.count() > 0:
+                    sm.bound_manifest_model_id = sk.model_id
+                    sm.bound_manifest_version = mf_ver
+                    var place = _placement_from_world(w_ro, e)
+                    sm.spring_tree.update_skeleton(sk.skeleton, cache.models[m_idx], place, sm.wind, dt)
+                    sm.steps_executed = 1
+                    cmds.insert[SecondaryMotionComponent](0, e, sm^)
+
+            _ = world.for_each1[SkeletonComponent, _visit_skel_spring_manifest]()
 
 
 @always_inline
