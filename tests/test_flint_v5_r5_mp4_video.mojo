@@ -48,6 +48,7 @@ from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 from flint.studio.video_render import (
     VideoRenderConfig,
     build_video_frame,
+    export_video_preview_html,
     is_valid_video_preset,
     render_programmatic_video,
     write_mp4_video,
@@ -1346,6 +1347,92 @@ def test_v17f_jobpool_multi_slice_h264_idr_and_p_frames() raises:
     pool.stop()
 
 
+def test_v18f_multi_slice_mp4_stream_writer_and_html_escape() raises:
+    # 1. #070 Multi-slice JobPool H.264 wired live into Mp4StreamWriter & render_programmatic_video
+    var out_path = String("/tmp/flint_v18f_multislice_stream.mp4")
+    var w = 96
+    var h = 96
+    var f0 = List[UInt32](length=w * h, fill=UInt32(0xFF203040))
+    var f1 = List[UInt32](length=w * h, fill=UInt32(0xFF203040))
+    for y in range(h):
+        for x in range(w):
+            f0[y * w + x] = (
+                UInt32(0xFF000000)
+                | (UInt32(((x * 3 + y) & 0xFF)) << UInt32(16))
+                | (UInt32(((y * 2 + 40) & 0xFF)) << UInt32(8))
+                | UInt32(((x + y * 3) & 0xFF))
+            )
+            f1[y * w + x] = (
+                UInt32(0xFF000000)
+                | (UInt32(((x * 3 + y + 12) & 0xFF)) << UInt32(16))
+                | (UInt32(((y * 2 + 44) & 0xFF)) << UInt32(8))
+                | UInt32(((x + y * 3 + 6) & 0xFF))
+            )
+
+    var writer = Mp4StreamWriter(
+        out_path,
+        w,
+        h,
+        fps=24,
+        keyframe_interval=10,
+        audio_sample_rate=0,
+        chunk_frames=2,
+        qp=26,
+        faststart=True,
+        num_slices=4,
+    )
+    assert_equal(writer.num_slices, 4)
+    assert_true(writer.open(), "Mp4StreamWriter must open and start multi-slice JobPool")
+    assert_true(writer.push_video_frame(f0))
+    assert_true(writer.push_video_frame(f1))
+    var fin = writer.finish()
+    assert_true(fin[0] and fin[1] > 200)
+    assert_false(writer.slice_pool_active, "finish() must stop multi-slice JobPool cleanly")
+
+    var mp4_bytes = read_bytes(out_path)
+    var info = inspect_mp4_bytes(mp4_bytes)
+    assert_true(info.valid and info.sample_count == 2)
+    var s0 = extract_mp4_sample(mp4_bytes, info, 0)
+    var s1 = extract_mp4_sample(mp4_bytes, info, 1)
+    assert_equal(_count_avcc_nalus_by_type(s0, 5), 4, "Mp4StreamWriter IDR frame must emit 4 multi-slice NALUs")
+    assert_equal(_count_avcc_nalus_by_type(s1, 1), 4, "Mp4StreamWriter P-frame must emit 4 multi-slice NALUs")
+    _ = remove_file(out_path)
+
+    # render_programmatic_video with explicit mp4_num_slices=3
+    var rp_mp4 = String("/tmp/flint_v18f_rp_multislice.mp4")
+    var rp_html = String("/tmp/flint_v18f_rp_preview.html")
+    var cfg = VideoRenderConfig("beat_kinetic_card", 96, 96, 12, 3, Float32(120.0))
+    var rres = render_programmatic_video(
+        cfg,
+        preview_html_out=rp_html,
+        mp4_out=rp_mp4,
+        use_avc1=True,
+        mp4_with_audio=True,
+        mp4_qp=28,
+        mp4_num_slices=3,
+    )
+    assert_true(rres.ok and rres.wrote_mp4 and rres.mp4_bytes > 200 and rres.wrote_preview_html)
+    var rp_bytes = read_bytes(rp_mp4)
+    var rp_info = inspect_mp4_bytes(rp_bytes)
+    assert_true(rp_info.valid and rp_info.sample_count == 3)
+    var rp_s0 = extract_mp4_sample(rp_bytes, rp_info, 0)
+    assert_equal(_count_avcc_nalus_by_type(rp_s0, 5), 3, "render_programmatic_video must wire mp4_num_slices into Mp4StreamWriter")
+    _ = remove_file(rp_mp4)
+    _ = remove_file(rp_html)
+
+    # 2. #070 HTML-escaping in export_video_preview_html (title & embedded script tags)
+    var evil_preset = String("<script>alert(\"xss\")&'1'</script>")
+    var svgs = List[String]()
+    svgs.append("<svg><text></script>ok</text></svg>")
+    var html = export_video_preview_html(evil_preset, svgs, 64, 64, 12, Float32(120.0))
+    assert_true(
+        html.find("<title>&lt;script&gt;alert(&quot;xss&quot;)&amp;&#39;1&#39;&lt;/script&gt;") >= 0,
+        "export_video_preview_html must HTML-escape preset title string",
+    )
+    assert_equal(html.find("<title><script>"), -1, "raw unescaped <script> must never appear in <title>")
+    assert_equal(html.find("</script>ok"), -1, "literal </script> inside SVG JSON must be escaped as <\\/script>")
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -1371,4 +1458,6 @@ def main() raises:
     print("[PASS] test_v16f_simd_h264_and_vbv_abr_rate_control")
     test_v17f_jobpool_multi_slice_h264_idr_and_p_frames()
     print("[PASS] test_v17f_jobpool_multi_slice_h264_idr_and_p_frames")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (12/12)")
+    test_v18f_multi_slice_mp4_stream_writer_and_html_escape()
+    print("[PASS] test_v18f_multi_slice_mp4_stream_writer_and_html_escape")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (13/13)")

@@ -26,6 +26,7 @@ from flint.gameplay.dialogue_quest import (
     QUEST_FAILED as GP_QUEST_FAILED,
     QUEST_LOCKED as GP_QUEST_LOCKED,
     QuestDef as GameplayQuestDef,
+    parse_quest_state_name,
 )
 from flint.gameplay.inventory_save import (
     EQUIP_SLOT_ACCESSORY,
@@ -58,6 +59,14 @@ struct DialogueChoice(Copyable, Movable):
     var require_item_count: Int
     var set_quest_id: String
     var set_quest_state: Int
+    var give_item: String
+    var give_item_count: Int
+    var take_item: String
+    var take_item_count: Int
+    var add_counter: String
+    var add_counter_delta: Int
+    var require_quest: String
+    var require_quest_state: Int
 
     def __init__(
         out self,
@@ -70,6 +79,14 @@ struct DialogueChoice(Copyable, Movable):
         require_item_count: Int = 1,
         set_quest_id: String = "",
         set_quest_state: Int = -1,
+        give_item: String = "",
+        give_item_count: Int = 1,
+        take_item: String = "",
+        take_item_count: Int = 1,
+        add_counter: String = "",
+        add_counter_delta: Int = 1,
+        require_quest: String = "",
+        require_quest_state: Int = GP_QUEST_COMPLETED,
     ):
         self.text = text
         self.next_node = next_node
@@ -80,6 +97,14 @@ struct DialogueChoice(Copyable, Movable):
         self.require_item_count = max(1, require_item_count)
         self.set_quest_id = set_quest_id
         self.set_quest_state = set_quest_state
+        self.give_item = give_item
+        self.give_item_count = max(1, give_item_count)
+        self.take_item = take_item
+        self.take_item_count = max(1, take_item_count)
+        self.add_counter = add_counter
+        self.add_counter_delta = add_counter_delta
+        self.require_quest = require_quest
+        self.require_quest_state = require_quest_state
 
     def __init__(out self, *, copy: Self):
         self.text = copy.text
@@ -91,6 +116,14 @@ struct DialogueChoice(Copyable, Movable):
         self.require_item_count = copy.require_item_count
         self.set_quest_id = copy.set_quest_id
         self.set_quest_state = copy.set_quest_state
+        self.give_item = copy.give_item
+        self.give_item_count = copy.give_item_count
+        self.take_item = copy.take_item
+        self.take_item_count = copy.take_item_count
+        self.add_counter = copy.add_counter
+        self.add_counter_delta = copy.add_counter_delta
+        self.require_quest = copy.require_quest
+        self.require_quest_state = copy.require_quest_state
 
 
 struct DialogueNode(Copyable, Movable):
@@ -190,6 +223,69 @@ struct DialogueGraph(Copyable, Movable):
                         var cn = doc.at(carr, ci)
                         if cn < 0 or doc.nodes[cn].kind != 5:
                             continue
+                        var gi_node = doc.object_get(cn, "give_item")
+                        var give_item = String("")
+                        var give_item_count = doc.integer(doc.object_get(cn, "give_item_count"), 1)
+                        if gi_node >= 0:
+                            if doc.nodes[gi_node].kind == 5:
+                                give_item = doc.text(doc.object_get(gi_node, "id"), "")
+                                give_item_count = doc.integer(
+                                    doc.object_get(gi_node, "count"),
+                                    doc.integer(doc.object_get(gi_node, "qty"), 1),
+                                )
+                            else:
+                                give_item = doc.text(gi_node, "")
+                        var ti_node = doc.object_get(cn, "take_item")
+                        var take_item = String("")
+                        var take_item_count = doc.integer(doc.object_get(cn, "take_item_count"), 1)
+                        if ti_node >= 0:
+                            if doc.nodes[ti_node].kind == 5:
+                                take_item = doc.text(doc.object_get(ti_node, "id"), "")
+                                take_item_count = doc.integer(
+                                    doc.object_get(ti_node, "count"),
+                                    doc.integer(doc.object_get(ti_node, "qty"), 1),
+                                )
+                            else:
+                                take_item = doc.text(ti_node, "")
+                        var ac_node = doc.object_get(cn, "add_counter")
+                        var add_counter = String("")
+                        var add_counter_delta = doc.integer(doc.object_get(cn, "add_counter_delta"), 1)
+                        if ac_node >= 0:
+                            if doc.nodes[ac_node].kind == 5:
+                                add_counter = doc.text(
+                                    doc.object_get(ac_node, "key"),
+                                    doc.text(doc.object_get(ac_node, "id"), ""),
+                                )
+                                add_counter_delta = doc.integer(
+                                    doc.object_get(ac_node, "delta"),
+                                    doc.integer(doc.object_get(ac_node, "value"), 1),
+                                )
+                            else:
+                                add_counter = doc.text(ac_node, "")
+                        var rq_node = doc.object_get(cn, "require_quest")
+                        var require_quest = String("")
+                        var rqs_node = doc.object_get(cn, "require_quest_state")
+                        var require_quest_state = GP_QUEST_COMPLETED
+                        if rqs_node >= 0:
+                            if doc.nodes[rqs_node].kind == 3:
+                                require_quest_state = parse_quest_state_name(
+                                    doc.text(rqs_node, ""), GP_QUEST_COMPLETED
+                                )
+                            else:
+                                require_quest_state = doc.integer(rqs_node, GP_QUEST_COMPLETED)
+                        if rq_node >= 0:
+                            if doc.nodes[rq_node].kind == 5:
+                                require_quest = doc.text(doc.object_get(rq_node, "id"), "")
+                                var st_n = doc.object_get(rq_node, "state")
+                                if st_n >= 0:
+                                    if doc.nodes[st_n].kind == 3:
+                                        require_quest_state = parse_quest_state_name(
+                                            doc.text(st_n, ""), GP_QUEST_COMPLETED
+                                        )
+                                    else:
+                                        require_quest_state = doc.integer(st_n, GP_QUEST_COMPLETED)
+                            else:
+                                require_quest = doc.text(rq_node, "")
                         dn.choices.append(
                             DialogueChoice(
                                 doc.text(doc.object_get(cn, "text"), ""),
@@ -201,6 +297,14 @@ struct DialogueGraph(Copyable, Movable):
                                 doc.integer(doc.object_get(cn, "require_item_count"), 1),
                                 doc.text(doc.object_get(cn, "set_quest_id"), ""),
                                 doc.integer(doc.object_get(cn, "set_quest_state"), -1),
+                                give_item,
+                                give_item_count,
+                                take_item,
+                                take_item_count,
+                                add_counter,
+                                add_counter_delta,
+                                require_quest,
+                                require_quest_state,
                             )
                         )
                 g.nodes.append(dn^)
@@ -590,12 +694,30 @@ def compile_dialogue_to_gameplay(
                         _narrative_item_id_hash(sc.require_item), max(1, sc.require_item_count)
                     )
                 )
+            if sc.require_quest.byte_length() > 0:
+                gc.add_condition(
+                    GameplayCondition.quest_state(sc.require_quest, sc.require_quest_state)
+                )
             if sc.set_flag.byte_length() > 0:
                 gc.add_effect(GameplayEffect.set_flag(sc.set_flag))
             if sc.start_quest.byte_length() > 0:
                 gc.add_effect(GameplayEffect.set_quest_state(sc.start_quest, GP_QUEST_ACTIVE))
             if sc.set_quest_id.byte_length() > 0 and sc.set_quest_state >= 0:
                 gc.add_effect(GameplayEffect.set_quest_state(sc.set_quest_id, sc.set_quest_state))
+            if sc.give_item.byte_length() > 0:
+                gc.add_effect(
+                    GameplayEffect.give_item(
+                        _narrative_item_id_hash(sc.give_item), max(1, sc.give_item_count)
+                    )
+                )
+            if sc.take_item.byte_length() > 0:
+                gc.add_effect(
+                    GameplayEffect.take_item(
+                        _narrative_item_id_hash(sc.take_item), max(1, sc.take_item_count)
+                    )
+                )
+            if sc.add_counter.byte_length() > 0:
+                gc.add_effect(GameplayEffect.add_counter(sc.add_counter, sc.add_counter_delta))
             gn.add_choice(gc^)
         _ = out.add_node(gn^)
     return (out^, entry_id)

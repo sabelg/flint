@@ -37,6 +37,19 @@ comptime QUEST_COMPLETED: Int = 2
 comptime QUEST_FAILED: Int = 3
 
 
+def parse_quest_state_name(name: String, default_state: Int = QUEST_COMPLETED) -> Int:
+    """Parses a human-readable `.fldlg`/`.flquest` quest state name into `QUEST_*` constants (`#095`)."""
+    if name == "locked" or name == "inactive" or name == "LOCKED" or name == "INACTIVE":
+        return QUEST_LOCKED
+    if name == "active" or name == "ACTIVE" or name == "started":
+        return QUEST_ACTIVE
+    if name == "completed" or name == "complete" or name == "COMPLETED" or name == "done":
+        return QUEST_COMPLETED
+    if name == "failed" or name == "FAILED":
+        return QUEST_FAILED
+    return default_state
+
+
 def _escape_json(s: String) -> String:
     var out = String('"')
     for b in s.as_bytes():

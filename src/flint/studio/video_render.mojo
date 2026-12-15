@@ -389,6 +389,43 @@ def write_beat_wav(
 # ---------------------------------------------------------------------------
 
 
+def _html_escape(text: String) -> String:
+    """Escapes HTML special characters (`&`, `<`, `>`, `"`, `'`) to prevent markup/script injection (#070)."""
+    var out = String("")
+    var bs = text.as_bytes()
+    for i in range(len(bs)):
+        var b = bs[i]
+        if b == UInt8(38):  # '&'
+            out += "&amp;"
+        elif b == UInt8(60):  # '<'
+            out += "&lt;"
+        elif b == UInt8(62):  # '>'
+            out += "&gt;"
+        elif b == UInt8(34):  # '"'
+            out += "&quot;"
+        elif b == UInt8(39):  # "'"
+            out += "&#39;"
+        else:
+            out += chr(Int(b))
+    return out
+
+
+def _escape_script_close(s: String) -> String:
+    """Prevents literal `</` sequences inside inline `<script>` JSON literals from terminating the tag."""
+    var out = String("")
+    var bs = s.as_bytes()
+    var n = len(bs)
+    var i = 0
+    while i < n:
+        if bs[i] == UInt8(60) and i + 1 < n and bs[i + 1] == UInt8(47):  # '</'
+            out += "<\\/"
+            i += 2
+        else:
+            out += chr(Int(bs[i]))
+            i += 1
+    return out
+
+
 def export_video_preview_html(
     preset: String,
     frames_svg: List[String],
@@ -402,11 +439,12 @@ def export_video_preview_html(
     for i in range(len(frames_svg)):
         if i > 0:
             arr += ","
-        arr += json_quote(frames_svg[i])
+        arr += _escape_script_close(json_quote(frames_svg[i]))
     arr += "]"
 
+    var safe_title = _html_escape(preset)
     var html = String("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
-    html += "<title>" + preset + " — Flint Video Studio Preview</title>\n"
+    html += "<title>" + safe_title + " — Flint Video Studio Preview</title>\n"
     html += "<style>*{box-sizing:border-box;margin:0;padding:0}body{background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:18px}"
     html += "#stage{border:1px solid #334155;border-radius:10px;overflow:hidden;box-shadow:0 16px 40px rgba(0,0,0,.45)}"
     html += "#bar{display:flex;align-items:center;gap:10px;width:min(92vw,720px);background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px}"
@@ -512,6 +550,7 @@ def render_programmatic_video(
     use_avc1: Bool = True,
     mp4_with_audio: Bool = True,
     mp4_qp: Int = 26,
+    mp4_num_slices: Int = 0,
 ) -> VideoRenderResult:
     """Renders all frames deterministically and writes any requested `.mp4`, `.gif`, `.y4m`, `.wav`, `.svg`, or `.html`.
     Defaults to `use_avc1=True`, streaming Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V MP4 directly via
@@ -566,6 +605,7 @@ def render_programmatic_video(
         chunk_frames=max(1, min(15, n_frames)),
         qp=mp4_qp,
         faststart=True,
+        num_slices=mp4_num_slices,
     )
     var avc_open_ok = False
     if stream_avc1:
@@ -718,6 +758,7 @@ def write_mp4_avc1_av_video(
     include_audio: Bool = True,
     use_co64: Bool = False,
     qp: Int = 26,
+    num_slices: Int = 0,
 ) -> Tuple[Bool, Int]:
     """Stream a `VideoRenderConfig` preset directly to Pure-Mojo H.264/AVC (`avc1`) BT.709 A/V `.mp4` via `Mp4StreamWriter`."""
     _ = use_co64
@@ -735,6 +776,7 @@ def write_mp4_avc1_av_video(
         chunk_frames=max(1, min(15, n_frames)),
         qp=qp,
         faststart=True,
+        num_slices=num_slices,
     )
     if not writer.open():
         return (False, 0)

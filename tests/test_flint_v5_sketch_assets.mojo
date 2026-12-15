@@ -2,17 +2,36 @@
 from std.ffi import external_call
 from std.math import abs, sqrt
 from std.testing import assert_equal, assert_false, assert_true
+from flint.core.jobs import JobPool
 from flint.core.math import Mat4, Vec3
-from flint.assets.cooker_v2 import AssetDepGraph
+from flint.assets.cooker_v2 import (
+    AssetDepGraph,
+    cook_png_texture_bundle,
+    cook_png_texture_bundle_with_pool,
+)
 from flint.assets.draco import (
     DRACO_MESH_EDGEBREAKER,
     decode_draco_mesh,
     decode_draco_raw,
     encode_draco_mesh,
 )
-from flint.assets.glb_native import parse_native_glb
+from flint.assets.flpk_v3 import AssetMeta, AssetUuid
+from flint.assets.glb_native import parse_native_glb, parse_native_glb_with_pool
 from flint.assets.glb_writer import encode_native_glb, encode_native_glb_draco
-from flint.assets.image import decode_png
+from flint.assets.image import decode_png, encode_png
+from flint.assets.ktx2 import (
+    DFD_MODEL_UASTC,
+    DFD_TRANSFER_SRGB,
+    KTX2_TARGET_ASTC_4X4,
+    KTX2_TARGET_BC7,
+    KTX2_TARGET_ETC2,
+    KTX2_TARGET_RGBA8,
+    VK_FORMAT_ASTC_4x4_SRGB_BLOCK,
+    VK_FORMAT_BC7_SRGB,
+    default_ktx2_gpu_target,
+    encode_ktx2_gpu,
+    select_ktx2_gpu_target,
+)
 from flint.assets.model import NativeCamera, NativeLight, NativeMesh, NativeModel, NativeNode, NativeTexture
 from flint.assets.retopo_bake import RetopoConfig, retopo_mesh
 from flint.assets.server import AssetServer, CookedTextureAsset
@@ -862,6 +881,85 @@ def test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases() raises:
     assert_equal(len(dg.dependents_of("assets/textures/albedo.png")), 0, "clear_asset must normalize assets/ prefix")
 
 
+def _v18f_make_uastc_solid_block(r: Int, g: Int, b: Int, a: Int) -> List[UInt8]:
+    var lo: UInt64 = (
+        UInt64(0x17)
+        | (UInt64(r & 0xFF) << 5)
+        | (UInt64(g & 0xFF) << 13)
+        | (UInt64(b & 0xFF) << 21)
+        | (UInt64(a & 0xFF) << 29)
+    )
+    var blk = List[UInt8](length=16, fill=UInt8(0))
+    for i in range(8):
+        blk[i] = UInt8((lo >> UInt64(i * 8)) & UInt64(0xFF))
+    return blk^
+
+
+def test_v18f_live_ktx2_bc7_parallel_cooker_and_glb() raises:
+    # 1. #066 Platform- and capability-aware KTX2_TARGET_* selector
+    assert_equal(default_ktx2_gpu_target(), KTX2_TARGET_BC7)
+    assert_equal(select_ktx2_gpu_target(supports_bc=True, supports_astc=True), KTX2_TARGET_BC7)
+    assert_equal(select_ktx2_gpu_target(supports_bc=False, supports_astc=True), KTX2_TARGET_ASTC_4X4)
+    assert_equal(select_ktx2_gpu_target(supports_bc=False, supports_astc=False, supports_etc2=True), KTX2_TARGET_ETC2)
+    assert_equal(select_ktx2_gpu_target(supports_bc=False, supports_astc=False, supports_etc2=False), KTX2_TARGET_RGBA8)
+    assert_equal(select_ktx2_gpu_target(supports_bc=True, supports_astc=True, target_hint="mobile"), KTX2_TARGET_ASTC_4X4)
+    assert_equal(select_ktx2_gpu_target(supports_bc=True, target_hint="etc2"), KTX2_TARGET_ETC2)
+
+    # 2. #066 Live parallel KTX2 UASTC -> BC7 cooking via cooker_v2 (auto-pool + explicit JobPool)
+    var uastc_mip = List[UInt8]()
+    var blk = _v18f_make_uastc_solid_block(200, 120, 40, 255)
+    for _ in range(16):  # 16x16 = 4x4 blocks
+        for b in blk:
+            uastc_mip.append(b)
+    var mips = List[List[UInt8]]()
+    mips.append(uastc_mip^)
+    var ktx2_bytes = encode_ktx2_gpu(
+        0, 16, 16, mips, dfd_color_model=DFD_MODEL_UASTC, dfd_transfer=DFD_TRANSFER_SRGB
+    )
+    var meta = AssetMeta()
+    meta.uuid = AssetUuid(UInt64(0x18F06601), UInt64(1))
+    var b_auto = cook_png_texture_bundle(ktx2_bytes, meta, "textures/uastc_albedo.ktx2", allow_auto_pool=True)
+    assert_true(b_auto.valid and len(b_auto.chunks) >= 1, "auto-pool KTX2 cook must succeed")
+
+    var pool = JobPool()
+    assert_true(pool.allocate() and pool.start(2))
+    var b_pool = cook_png_texture_bundle_with_pool(ktx2_bytes, meta, "textures/uastc_albedo.ktx2", pool)
+    assert_true(b_pool.valid and len(b_pool.chunks) >= 1, "explicit JobPool KTX2 cook must succeed")
+    assert_equal(len(b_auto.chunks[0].raw_payload), len(b_pool.chunks[0].raw_payload))
+
+    # Also exercise PNG -> encode_bc7_rgba_simd + JobPool live path in cooker_v2
+    var px16 = List[UInt32](length=16 * 16, fill=UInt32(0xFFC88C50))
+    var png_bytes = encode_png(px16, 16, 16)
+    var png_meta = AssetMeta()
+    png_meta.uuid = AssetUuid(UInt64(0x18F06602), UInt64(2))
+    var b_png = cook_png_texture_bundle_with_pool(png_bytes, png_meta, "textures/brick.png", pool)
+    assert_true(b_png.valid and len(b_png.chunks) >= 1, "PNG -> encode_bc7_rgba_simd + JobPool cook must succeed")
+
+    # 3. #066 Live GLB KTX2 parallel decode via parse_native_glb & parse_native_glb_with_pool (BC7 + ASTC)
+    var mdl = NativeModel()
+    mdl.meshes.append(box(Float32(1.0), Float32(1.0), Float32(1.0)))
+    var ktex = NativeTexture()
+    ktex.encoded = ktx2_bytes.copy()
+    ktex.mime = "image/ktx2"
+    mdl.textures.append(ktex^)
+    var glb_bytes = encode_native_glb(mdl)
+    assert_true(len(glb_bytes) > 64)
+
+    var rt_auto = parse_native_glb(glb_bytes)
+    assert_equal(len(rt_auto.textures), 1)
+    assert_equal(rt_auto.textures[0].width, 16)
+    assert_equal(rt_auto.textures[0].height, 16)
+    assert_equal(rt_auto.textures[0].gpu_vk_format, VK_FORMAT_BC7_SRGB)
+    assert_equal(len(rt_auto.textures[0].gpu_mips), 1)
+    assert_equal(len(rt_auto.textures[0].gpu_mips[0]), 16 * 16)
+
+    var rt_astc = parse_native_glb_with_pool(glb_bytes, pool, ktx2_target=KTX2_TARGET_ASTC_4X4)
+    assert_equal(len(rt_astc.textures), 1)
+    assert_equal(rt_astc.textures[0].gpu_vk_format, VK_FORMAT_ASTC_4x4_SRGB_BLOCK)
+    assert_equal(len(rt_astc.textures[0].gpu_mips), 1)
+    pool.stop()
+
+
 def main() raises:
     var stage = Stage3D(width=192, height=128, headless=True)
     if env_flag("FLINT_REQUIRE_GPU"):
@@ -896,4 +994,5 @@ def main() raises:
     test_v15f_assets_retopo_uv_glb_server_pbr()
     test_v16f_draco_encode_glb_extras_and_watcher_poll()
     test_v17f_edgebreaker_skin_morph_draco_and_dep_graph_aliases()
-    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph Draco, AssetDepGraph aliases & shared material edits")
+    test_v18f_live_ktx2_bc7_parallel_cooker_and_glb()
+    print("[PASS] Stage GLB instances, skinning, playback, file maps, tearable cloth/rope, trust policy, MikkT/UV/GLB/AssetServer/PBR, Draco/GLB-extras/watcher-poll, Edgebreaker/Skin/Morph Draco, AssetDepGraph aliases, live KTX2/BC7 parallel cooker+GLB & shared material edits")

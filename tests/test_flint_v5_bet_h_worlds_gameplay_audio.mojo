@@ -69,9 +69,13 @@ from flint.gameplay import (
     DialogueGraph,
     DialogueNode,
     DialogueRunner,
+    DialogueRunnerComponent,
     EQUIP_SLOT_WEAPON,
+    GameplayCatalogResource,
     GameplayCondition,
     GameplayEffect,
+    GameplayEventBus,
+    GameplayPlugin,
     HitboxComponent,
     HurtboxComponent,
     InventoryComponent,
@@ -88,6 +92,13 @@ from flint.gameplay import (
     register_gameplay_codecs,
     step_combat_tick,
 )
+from flint.app.engine_app import AppConfig, EngineApp
+from flint.narrative.kit import (
+    compile_dialogue_json_to_catalog,
+    compile_items_json_to_catalog,
+    narrative_item_id_hash,
+)
+from flint.scene.transform_hierarchy import GlobalTransform, LocalTransform, Parent
 from flint.traversal import (
     PARKOUR_LEDGE_MANTLE,
     PARKOUR_VAULT,
@@ -831,6 +842,185 @@ def test_biome_and_vehicle_soundscapes() raises:
     print("[PASS] test_biome_and_vehicle_soundscapes")
 
 
+def test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions() raises:
+    # 1. #095 Bone-socketed HitboxComponent (`owner_entity`), multi-zone HurtboxComponent
+    #    (`owner_entity` + `Parent` fallback), and multi-substep DamageEventRing persistence
+    var app = EngineApp(AppConfig(headless=True, worker_threads=0))
+    app.add_plugin(GameplayPlugin())
+
+    var attacker = app.world.spawn()
+    var att_cs = CombatStateComponent(max_hp=100.0, max_poise=50.0, team=1)
+    att_cs.is_attacking = True
+    att_cs.attack_tick = 4
+    _ = app.world.insert[CombatStateComponent](attacker, att_cs^)
+    _ = app.world.insert[GlobalTransform](attacker, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 0.0, 0.0))))
+
+    # Separate bone-socketed weapon entity holding HitboxComponent bound via `owner_entity`
+    var sword = app.world.spawn()
+    var hb = HitboxComponent()
+    hb.owner_entity = attacker.to_bits()
+    hb.team = 1
+    hb.attack_id = UInt64(101)
+    hb.local_offset = Vec3(0.0, 0.0, 0.0)
+    hb.radius = 0.35
+    hb.base_damage = 20.0
+    hb.poise_damage = 10.0
+    hb.hitstop_ticks = 3
+    hb.iframe_grant_ticks = 0
+    hb.active_start_tick = 4
+    hb.active_end_tick = 12
+    _ = app.world.insert[HitboxComponent](sword, hb^)
+    _ = app.world.insert[GlobalTransform](sword, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 1.65, 1.0))))
+
+    # Self hurtbox owned by attacker overlapping sword -> must NEVER self-hit!
+    var self_hurt = app.world.spawn()
+    _ = app.world.insert[HurtboxComponent](
+        self_hurt,
+        HurtboxComponent(
+            enabled=True,
+            local_offset=Vec3(0.0, 0.0, 0.0),
+            radius=0.4,
+            damage_multiplier=1.0,
+            poise_multiplier=1.0,
+            owner_entity=attacker.to_bits(),
+        ),
+    )
+    _ = app.world.insert[GlobalTransform](self_hurt, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 1.65, 1.0))))
+
+    # Defender with two separate bone-socketed hurtboxes: head (explicit owner_entity, 2.0x) and limb (Parent fallback, 0.5x)
+    var defender = app.world.spawn()
+    _ = app.world.insert[CombatStateComponent](defender, CombatStateComponent(max_hp=100.0, max_poise=80.0, team=2))
+    _ = app.world.insert[GlobalTransform](defender, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 0.0, 1.0))))
+
+    var head_e = app.world.spawn()
+    _ = app.world.insert[HurtboxComponent](
+        head_e,
+        HurtboxComponent(
+            enabled=True,
+            local_offset=Vec3(0.0, 0.0, 0.0),
+            radius=0.35,
+            damage_multiplier=2.0,
+            poise_multiplier=1.5,
+            owner_entity=defender.to_bits(),
+        ),
+    )
+    _ = app.world.insert[GlobalTransform](head_e, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 1.65, 1.0))))
+
+    var limb_e = app.world.spawn()
+    _ = app.world.insert[Parent](limb_e, Parent(defender))
+    _ = app.world.insert[HurtboxComponent](
+        limb_e,
+        HurtboxComponent(
+            enabled=True,
+            local_offset=Vec3(0.0, 0.0, 0.0),
+            radius=0.35,
+            damage_multiplier=0.5,
+            poise_multiplier=0.5,
+            owner_entity=UInt64(0),
+        ),
+    )
+    _ = app.world.insert[GlobalTransform](limb_e, GlobalTransform.from_local(LocalTransform(Vec3(0.0, 0.5, 1.0))))
+
+    # Tick 1: sword hits head_e (20 * 2.0 = 40 dmg), attacker gets hitstop, self_hurt ignored!
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(abs(app.world.get_ptr[CombatStateComponent](defender).value()[unsafe_offset=0].hp - Float32(60.0)) < Float32(0.01))
+    assert_true(abs(app.world.get_ptr[CombatStateComponent](attacker).value()[unsafe_offset=0].hp - Float32(100.0)) < Float32(0.01))
+    assert_true(app.world.get_ptr[CombatStateComponent](attacker).value()[unsafe_offset=0].hitstop_ticks > 0)
+
+    # Tick 2 (WITHOUT draining GameplayEventBus!): move sword to limb_e with new attack_id -> tests Parent fallback + DamageEventRing accumulation!
+    app.world.get_ptr_mut[CombatStateComponent](attacker).value()[unsafe_offset=0].hitstop_ticks = 0
+    app.world.get_ptr_mut[CombatStateComponent](defender).value()[unsafe_offset=0].hitstop_ticks = 0
+    app.world.get_ptr_mut[HitboxComponent](sword).value()[unsafe_offset=0].attack_id = UInt64(102)
+    app.world.get_ptr_mut[GlobalTransform](sword).value()[unsafe_offset=0] = GlobalTransform.from_local(
+        LocalTransform(Vec3(0.0, 0.5, 1.0))
+    )
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_true(abs(app.world.get_ptr[CombatStateComponent](defender).value()[unsafe_offset=0].hp - Float32(50.0)) < Float32(0.01))
+
+    ref bus = app.resources.get_ptr_mut[GameplayEventBus]().value()[unsafe_offset=0]
+    assert_equal(len(bus.damage_events), 2, "DamageEventRing must preserve all hits across multiple substeps until drained")
+    assert_equal(bus.damage_ring.total_recorded, 2)
+    assert_true(abs(bus.damage_events[0].final_damage - Float32(40.0)) < Float32(0.01))
+    assert_true(abs(bus.damage_events[1].final_damage - Float32(10.0)) < Float32(0.01))
+    var drained = bus.drain_damage_events()
+    assert_equal(len(drained), 2)
+    assert_equal(len(bus.damage_events), 0)
+
+    # 2. #095 InventoryComponent full ops: move_item, rotate_item, split_stack, transfer_item
+    var cat = ItemCatalog()
+    cat.register(ItemDef.make(1, "Longsword", max_stack=1, grid_w=2, grid_h=1, weight=4.0, equip_slot=EQUIP_SLOT_WEAPON))
+    cat.register(ItemDef.make(2, "Potion", max_stack=10, grid_w=1, grid_h=1, weight=1.0))
+    var inv_a = InventoryComponent(grid_cols=4, grid_rows=4, max_weight=50.0)
+    assert_equal(inv_a.add_item(cat, 1, 1), 1)
+    assert_equal(inv_a.add_item(cat, 2, 10), 10)
+    # Move sword (entry 0) to (2, 1), then rotate 2x1 -> 1x2
+    assert_true(inv_a.move_item(0, 2, 1))
+    assert_equal(inv_a.entries[0].grid_x, 2)
+    assert_equal(inv_a.entries[0].grid_y, 1)
+    assert_false(inv_a.move_item(0, 3, 1), "out-of-bounds move must fail")
+    assert_true(inv_a.rotate_item(0))
+    assert_equal(inv_a.entries[0].grid_w, 1)
+    assert_equal(inv_a.entries[0].grid_h, 2)
+    assert_true(inv_a.entries[0].rotated)
+    # Split potion stack (entry 1: qty 10 -> 6 + 4)
+    var split_idx = inv_a.split_stack(1, 4, dst_x=0, dst_y=3)
+    assert_equal(split_idx, 2)
+    assert_equal(inv_a.entries[1].quantity, 6)
+    assert_equal(inv_a.entries[2].quantity, 4)
+    assert_equal(inv_a.count_item(2), 10)
+    assert_equal(inv_a.split_stack(1, 0), -1, "zero split must fail")
+    assert_equal(inv_a.split_stack(1, 6), -1, "full-stack split must fail")
+    # Atomic transfer_item respecting destination weight cap (max_weight=3.0 -> transfers 3 of 5)
+    var inv_b = InventoryComponent(grid_cols=4, grid_rows=4, max_weight=3.0)
+    var xfer = inv_a.transfer_item(inv_b, cat, 2, 5)
+    assert_equal(xfer, 3)
+    assert_equal(inv_a.count_item(2), 7)
+    assert_equal(inv_b.count_item(2), 3)
+
+    # 3. #095 .fldlg choice actions: give_item, take_item, add_counter, require_quest
+    var items_json = '{"items":[{"id":"gold_coin","name":"Gold Coin","max_stack":99,"weight":0.1},{"id":"relic","name":"Ancient Relic","max_stack":5,"weight":1.0}]}'
+    var dlg_json = (
+        '{"id":"merchant","entry":"greet","nodes":['
+        + '{"id":"greet","speaker":"Merchant","text":"Welcome!","choices":['
+        + '{"text":"Trade relic","next":"done","require_quest":{"id":"q_intro","state":"completed"},'
+        + '"take_item":{"id":"relic","count":1},"give_item":{"id":"gold_coin","count":25},'
+        + '"add_counter":{"key":"reputation","delta":5}}'
+        + ']},{"id":"done","speaker":"Merchant","text":"Pleasure doing business!","choices":[]}]}'
+    )
+    ref gcat = app.resources.get_ptr_mut[GameplayCatalogResource]().value()[unsafe_offset=0]
+    assert_equal(compile_items_json_to_catalog(items_json, gcat), 2)
+    var entry_nid = compile_dialogue_json_to_catalog(dlg_json, gcat)
+    assert_equal(entry_nid, 0)
+
+    var player = app.world.spawn()
+    var ql = QuestLogComponent()
+    var pinv = InventoryComponent(8, 6, 100.0)
+    var relic_id = narrative_item_id_hash("relic")
+    var gold_id = narrative_item_id_hash("gold_coin")
+    assert_equal(pinv.add_item(gcat.items, relic_id, 2), 2)
+    var dr = DialogueRunnerComponent("merchant", entry_nid)
+    _ = app.world.insert[QuestLogComponent](player, ql^)
+    _ = app.world.insert[InventoryComponent](player, pinv^)
+    _ = app.world.insert[DialogueRunnerComponent](player, dr^)
+
+    # Step to enter dialogue, then try choice 0 while q_intro is still LOCKED -> must be rejected!
+    app.step_one_frame(Float32(1.0 / 60.0))
+    app.world.get_ptr_mut[DialogueRunnerComponent](player).value()[unsafe_offset=0].queue_choice(0)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(app.world.get_ptr[DialogueRunnerComponent](player).value()[unsafe_offset=0].choices_executed, 0)
+    assert_equal(app.world.get_ptr[QuestLogComponent](player).value()[unsafe_offset=0].get_counter("reputation"), 0)
+
+    # Complete q_intro -> choice 0 succeeds, takes 1 relic, gives 25 gold_coin, adds +5 reputation!
+    app.world.get_ptr_mut[QuestLogComponent](player).value()[unsafe_offset=0].set_quest_state("q_intro", QUEST_COMPLETED)
+    app.world.get_ptr_mut[DialogueRunnerComponent](player).value()[unsafe_offset=0].queue_choice(0)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(app.world.get_ptr[DialogueRunnerComponent](player).value()[unsafe_offset=0].choices_executed, 1)
+    assert_equal(app.world.get_ptr[QuestLogComponent](player).value()[unsafe_offset=0].get_counter("reputation"), 5)
+    assert_equal(app.world.get_ptr[InventoryComponent](player).value()[unsafe_offset=0].count_item(relic_id), 1)
+    assert_equal(app.world.get_ptr[InventoryComponent](player).value()[unsafe_offset=0].count_item(gold_id), 25)
+    print("[PASS] test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions")
+
+
 def main() raises:
     test_terrain_erosion_and_spline_carving()
     test_wfc_backtracking_and_split_grammar()
@@ -841,4 +1031,5 @@ def main() raises:
     test_foa_ambisonics_energy_and_decoding()
     test_portal_diffraction_and_partitioned_convolution()
     test_biome_and_vehicle_soundscapes()
+    test_v18f_bone_socket_combat_damage_ring_inventory_ops_and_fldlg_actions()
     print("ALL BET H WORLDS, GAMEPLAY, PARKOUR, DESTRUCTION & SPATIAL AUDIO TESTS PASSED!")

@@ -31,10 +31,9 @@ from flint.gameplay.combat import (
     MAX_DAMAGE_EVENTS,
     CombatStateComponent,
     DamageEvent,
+    DamageEventRing,
     HitboxComponent,
     HurtboxComponent,
-    append_capped_damage_event,
-    drain_damage_events,
     evaluate_combat_hit,
     step_combat_tick,
 )
@@ -68,6 +67,7 @@ from flint.render.render_world import ScalableRenderer
 from flint.scene.transform_hierarchy import (
     GlobalTransform,
     LocalTransform,
+    Parent,
     SerializableComponent,
 )
 
@@ -112,9 +112,11 @@ def register_gameplay_components(mut world: World):
 
 
 struct GameplayEventBus(Resource, Movable):
-    """Stores recent `DamageEvent`s and gameplay telemetry counters across frames."""
+    """Stores bounded `DamageEvent`s in a `DamageEventRing` across multi-substep frames until consumed
+    (`#095`), plus gameplay telemetry counters."""
     comptime RESOURCE_ID: UInt64 = comp_hash64("flint.gameplay.GameplayEventBus")
 
+    var damage_ring: DamageEventRing
     var damage_events: List[DamageEvent]
     var total_hits_resolved: Int
     var total_kills: Int
@@ -124,7 +126,8 @@ struct GameplayEventBus(Resource, Movable):
     var total_dialogue_steps: Int
     var fixed_ticks_stepped: Int
 
-    def __init__(out self):
+    def __init__(out self, max_damage_events: Int = MAX_DAMAGE_EVENTS):
+        self.damage_ring = DamageEventRing(max_damage_events)
         self.damage_events = List[DamageEvent]()
         self.total_hits_resolved = 0
         self.total_kills = 0
@@ -134,9 +137,41 @@ struct GameplayEventBus(Resource, Movable):
         self.total_dialogue_steps = 0
         self.fixed_ticks_stepped = 0
 
+    def record_damage_event(mut self, ev: DamageEvent):
+        """Appends `ev` to the bounded `DamageEventRing` and keeps `damage_events` synchronized."""
+        self.damage_ring.push(ev)
+        self.damage_events = self.damage_ring.events.copy()
+
     def drain_damage_events(mut self) -> List[DamageEvent]:
-        """Drains and returns all buffered `DamageEvent`s since the previous tick (`#095`)."""
-        return drain_damage_events(self.damage_events)
+        """Drains and returns all accumulated bounded `DamageEvent`s across multi-substep frames (`#095`)."""
+        var out = self.damage_ring.drain()
+        self.damage_events.clear()
+        return out^
+
+
+def _resolve_combat_owner_entity(
+    world: World, e: Entity, explicit_owner_bits: UInt64
+) -> Entity:
+    """Resolves the owning combat actor for a bone-socketed `HitboxComponent` or multi-zone `HurtboxComponent`:
+    explicit `owner_entity` bits first, then self if carrying `CombatStateComponent`, then `Parent` chain fallback (`#095`)."""
+    if explicit_owner_bits != UInt64(0):
+        var oe = Entity.from_bits(explicit_owner_bits)
+        if world.is_alive(oe):
+            return oe
+    if world.has[CombatStateComponent](e):
+        return e
+    var cur = e
+    for _ in range(16):
+        var par_opt = world.get_ptr[Parent](cur)
+        if not par_opt:
+            break
+        var pe = par_opt.value()[unsafe_offset=0].entity
+        if pe.is_null() or not world.is_alive(pe):
+            break
+        if world.has[CombatStateComponent](pe):
+            return pe
+        cur = pe
+    return e
 
 
 def _world_point_for_entity(world: World, e: Entity, local_offset: Vec3) -> Vec3:
@@ -219,18 +254,28 @@ def select_dialogue_choice_with_inventory(
 
 struct _ActiveHitboxEntry(Copyable, Movable):
     var entity: Entity
+    var owner_entity: Entity
     var hb: HitboxComponent
     var wpos: Vec3
     var attacker_id: Int
 
-    def __init__(out self, entity: Entity, var hb: HitboxComponent, wpos: Vec3, attacker_id: Int):
+    def __init__(
+        out self,
+        entity: Entity,
+        owner_entity: Entity,
+        var hb: HitboxComponent,
+        wpos: Vec3,
+        attacker_id: Int,
+    ):
         self.entity = entity
+        self.owner_entity = owner_entity
         self.hb = hb^
         self.wpos = wpos
         self.attacker_id = attacker_id
 
     def __init__(out self, *, copy: Self):
         self.entity = copy.entity
+        self.owner_entity = copy.owner_entity
         self.hb = copy.hb.copy()
         self.wpos = copy.wpos
         self.attacker_id = copy.attacker_id
@@ -243,8 +288,9 @@ def _sys_gameplay_fixed(
     _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
     _ctx: Int,
 ):
-    """Fixed-tick combat step, hitbox vs hurtbox resolution, knockback, audio foley, and quest/inventory sync.
-    Uses zero-alloc ECS `world.for_each1/2` iteration across all hot passes (`#019`)."""
+    """Fixed-tick combat step, bone-socketed hitbox vs multi-zone hurtbox resolution, knockback,
+    audio foley, and quest/inventory sync. Uses zero-alloc ECS `world.for_each1/2` iteration across
+    all hot passes (`#019`/`#095`)."""
     ref world = world_ptr[unsafe_offset=0]
     ref resources = res_ptr[unsafe_offset=0]
 
@@ -254,8 +300,6 @@ def _sys_gameplay_fixed(
         dt = fix_opt.value()[unsafe_offset=0].dt
 
     var bus_opt = resources.get_ptr_mut[GameplayEventBus]()
-    if bus_opt:
-        _ = drain_damage_events(bus_opt.value()[unsafe_offset=0].damage_events)
     var audio_opt = resources.get_ptr[AudioServer]()
     var phys_opt = resources.get_ptr_mut[PhysicsWorld]()
 
@@ -266,12 +310,14 @@ def _sys_gameplay_fixed(
 
     _ = world.for_each1[CombatStateComponent, _step_combat]()
 
-    # 2. Collect active HitboxComponents (for_each1), then resolve against HurtboxComponents (for_each2)
+    # 2. Collect active HitboxComponents (including bone-socketed weapon hitboxes with `owner_entity` / `Parent`),
+    #    then resolve against ALL HurtboxComponents via `for_each1[HurtboxComponent]` (#095)
     var active_hitboxes = List[_ActiveHitboxEntry]()
 
     def _collect_hitboxes(ae: Entity, hb_ptr: Pointer[HitboxComponent, MutAnyOrigin]) capturing:
         ref hb = hb_ptr[unsafe_offset=0]
-        var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr[CombatStateComponent](ae)
+        var owner_e = _resolve_combat_owner_entity(world_ptr[unsafe_offset=0], ae, hb.owner_entity)
+        var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr[CombatStateComponent](owner_e)
         if a_cs_opt:
             ref acs = a_cs_opt.value()[unsafe_offset=0]
             if acs.is_attacking and not acs.is_staggered and not acs.is_dead:
@@ -282,8 +328,8 @@ def _sys_gameplay_fixed(
             return
         var hb_copy = hb.copy()
         var hb_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], ae, hb_copy.local_offset)
-        var attacker_id = Int(ae.to_bits() & UInt64(0x7FFFFFFF))
-        active_hitboxes.append(_ActiveHitboxEntry(ae, hb_copy^, hb_wpos, attacker_id))
+        var attacker_id = Int(owner_e.to_bits() & UInt64(0x7FFFFFFF))
+        active_hitboxes.append(_ActiveHitboxEntry(ae, owner_e, hb_copy^, hb_wpos, attacker_id))
 
     _ = world.for_each1[HitboxComponent, _collect_hitboxes]()
 
@@ -291,16 +337,25 @@ def _sys_gameplay_fixed(
         def _resolve_hurtbox(
             de: Entity,
             hurt_ptr: Pointer[HurtboxComponent, MutAnyOrigin],
-            d_cs_ptr: Pointer[CombatStateComponent, MutAnyOrigin],
         ) capturing:
             var hurt_copy = hurt_ptr[unsafe_offset=0].copy()
+            if not hurt_copy.enabled:
+                return
+            var def_owner_e = _resolve_combat_owner_entity(
+                world_ptr[unsafe_offset=0], de, hurt_copy.owner_entity
+            )
+            var d_cs_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CombatStateComponent](def_owner_e)
+            if not d_cs_opt:
+                return
+            var d_cs_ptr = d_cs_opt.value()
             var hurt_wpos = _world_point_for_entity(world_ptr[unsafe_offset=0], de, hurt_copy.local_offset)
-            var defender_id = Int(de.to_bits() & UInt64(0x7FFFFFFF))
+            var defender_id = Int(def_owner_e.to_bits() & UInt64(0x7FFFFFFF))
             for hi in range(len(active_hitboxes)):
                 var ae = active_hitboxes[hi].entity
-                if de == ae:
+                var att_owner_e = active_hitboxes[hi].owner_entity
+                if def_owner_e == att_owner_e or de == ae:
                     continue
-                var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CombatStateComponent](ae)
+                var a_cs_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CombatStateComponent](att_owner_e)
                 var dummy_attacker = CombatStateComponent()
                 var has_att_state = Bool(a_cs_opt)
                 var res = (
@@ -329,17 +384,17 @@ def _sys_gameplay_fixed(
                 if res[0]:
                     var ev = res[1]
                     if not d_cs_ptr[unsafe_offset=0].is_attacking:
-                        var d_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](de)
+                        var d_hb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[HitboxComponent](def_owner_e)
                         if d_hb_opt:
                             d_hb_opt.value()[unsafe_offset=0].active = False
-                    # Apply knockback velocity to defender's CharacterController or RigidBody
-                    var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](de)
+                    # Apply knockback velocity to owning defender's CharacterController or RigidBody
+                    var kcc_opt = world_ptr[unsafe_offset=0].get_ptr_mut[CharacterControllerComponent](def_owner_e)
                     if kcc_opt:
                         kcc_opt.value()[unsafe_offset=0].controller.velocity = (
                             kcc_opt.value()[unsafe_offset=0].controller.velocity + ev.knockback_vel
                         )
                     else:
-                        var rb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[RigidBodyComponent](de)
+                        var rb_opt = world_ptr[unsafe_offset=0].get_ptr_mut[RigidBodyComponent](def_owner_e)
                         if rb_opt and phys_opt:
                             var bslot = phys_opt.value()[unsafe_offset=0].find_slot_by_id_any(
                                 rb_opt.value()[unsafe_offset=0].body_id
@@ -360,14 +415,14 @@ def _sys_gameplay_fixed(
                         )
                     if bus_opt:
                         ref bus = bus_opt.value()[unsafe_offset=0]
-                        _ = append_capped_damage_event(bus.damage_events, ev, MAX_DAMAGE_EVENTS)
+                        bus.record_damage_event(ev)
                         bus.total_hits_resolved += 1
                         if ev.caused_stagger:
                             bus.total_staggers += 1
                         if ev.caused_kill:
                             bus.total_kills += 1
 
-        _ = world.for_each2[HurtboxComponent, CombatStateComponent, _resolve_hurtbox]()
+        _ = world.for_each1[HurtboxComponent, _resolve_hurtbox]()
 
     # 3. Tick live DialogueRunnerComponents, advance QuestLogComponents & drain item deltas
     var cat_opt = resources.get_ptr[GameplayCatalogResource]()

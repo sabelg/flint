@@ -220,7 +220,7 @@ from flint.net.rollback import (
     RollbackSession,
     VisualSmoother,
 )
-from flint.net.room import RoomCode, RoomDirectoryRelay, RoomSession
+from flint.net.room import RoomCode, RoomDirectoryRelay, RoomSession, VirtualNetPieHarness
 from flint.net.socket_udp import DatagramView, NetEndpoint
 from flint.net.spectator_fanout import (
     CinemaEntityDelta,
@@ -3950,6 +3950,90 @@ def test_v17_f_spectator_fork_provision_op_cap_non_admin_and_noise_hs_map() rais
     _ = n_sim.now_ms()
 
 
+def test_v18_f_room_session_noise_xx_pfs_and_fail_closed_net_transport() raises:
+    # 1. #094 RoomSession ephemeral X25519 / Noise_XX PFS handshake (keyed with room_code.room_aead_key() as PSK)
+    var pie = VirtualNetPieHarness(peer_count=3, seed=UInt64(0x18F94094), host_timeout_ms=600.0)
+    # Before rendezvous/Noise_XX completes, joiners MUST fail closed (cannot send or decrypt!)
+    assert_true(pie.peers[0].is_host and pie.peers[0].pfs_established)
+    assert_true(
+        pie.peers[0].uses_pfs_key_distinct_from_room_code(),
+        "host room_key must NEVER equal the 25-bit RoomCode room_aead_key()",
+    )
+    assert_false(pie.peers[1].pfs_established, "joiner must fail closed before Noise_XX PFS handshake")
+    var early_msg = List[UInt8]()
+    early_msg.append(UInt8(42))
+    assert_false(pie.peers[1].broadcast_data(early_msg), "joiner broadcast must fail closed before Noise_XX PFS")
+
+    # Step rendezvous + 3-way ephemeral X25519 Noise_XX handshake
+    for _ in range(12):
+        pie.step_ms(20.0)
+    for pi in range(3):
+        assert_true(pie.peers[pi].connected)
+        assert_true(pie.peers[pi].pfs_established, "every peer must establish Noise_XX PFS session key")
+        assert_true(
+            pie.peers[pi].uses_pfs_key_distinct_from_room_code(),
+            "negotiated room_key must be cryptographically distinct from 25-bit RoomCode key",
+        )
+    assert_true(pie.peers[0].pfs_handshakes_completed >= 2, "host must complete Noise_XX Msg3 for both joiners")
+    assert_true(pie.peers[1].pfs_handshakes_completed >= 1)
+    assert_true(pie.peers[2].pfs_handshakes_completed >= 1)
+
+    # Encrypted broadcast succeeds over ephemeral PFS room_key
+    var secret = List[UInt8]()
+    for b in String("NOISE_XX_PFS_ROOM_SECRET").as_bytes():
+        secret.append(b)
+    assert_true(pie.peers[0].broadcast_data(secret))
+    for _ in range(6):
+        pie.step_ms(20.0)
+    var m1 = pie.peers[1].drain_messages()
+    var m2 = pie.peers[2].drain_messages()
+    assert_equal(len(m1), 1)
+    assert_equal(len(m2), 1)
+    assert_equal(String(unsafe_from_utf8=m1[0].payload), "NOISE_XX_PFS_ROOM_SECRET")
+    assert_equal(String(unsafe_from_utf8=m2[0].payload), "NOISE_XX_PFS_ROOM_SECRET")
+
+    # Verify a second room with the EXACT same RoomCode seed negotiates a distinct CSPRNG PFS room_key!
+    var pie2 = VirtualNetPieHarness(peer_count=2, seed=UInt64(0x18F94094), host_timeout_ms=600.0)
+    assert_equal(pie.peers[0].room_code.raw_value, pie2.peers[0].room_code.raw_value)
+    assert_true(
+        pie.peers[0].room_key.w0 != pie2.peers[0].room_key.w0
+        or pie.peers[0].room_key.w1 != pie2.peers[0].room_key.w1,
+        "independent sessions with same 25-bit RoomCode must derive distinct ephemeral PFS room_keys",
+    )
+
+    # 2. #094 Fail-closed defaults on NetTransportResource.bind_udp & attach_room_host/join
+    var tr = NetTransportResource()
+    assert_true(tr.bind_udp(NetEndpoint.ipv4(127, 0, 0, 1, 0)))
+    assert_equal(len(tr.udp_hubs), 1)
+    assert_true(tr.udp_secure_default_enabled)
+    assert_true(tr.udp_hubs[0].noise_enabled, "bind_udp must enable Noise-PFS by default")
+    assert_true(tr.udp_hubs[0].require_cookie, "bind_udp must enable stateless cookie gating by default")
+    assert_true(tr.udp_hubs[0].require_token, "bind_udp must enable connect-token gating by default")
+    assert_equal(len(tr.udp_noise_public), 32)
+    var tok = tr.issue_udp_connect_token(UInt64(77), UInt64(999999999))
+    assert_true(len(tok) > 32, "issue_udp_connect_token must mint a valid server-bound connect token")
+
+    # Explicit opt-out flag for legacy raw-framing tests
+    assert_true(tr.bind_udp(NetEndpoint.ipv4(127, 0, 0, 1, 0), require_secure_transport=False))
+    assert_false(tr.udp_secure_default_enabled)
+    assert_false(tr.udp_hubs[0].noise_enabled)
+    assert_false(tr.udp_hubs[0].require_cookie)
+    assert_false(tr.udp_hubs[0].require_token)
+
+    # attach_room_host / attach_room_join enable Noise-PFS + cookie/token gating by default
+    var hosted = tr.attach_room_host(NetEndpoint.ipv4(127, 0, 0, 1, 17999), UInt64(0x9494))
+    assert_true(hosted[0])
+    assert_true(tr.room_secure_default_enabled)
+    assert_true(tr.room_sessions[0].require_noise_pfs)
+    assert_true(tr.room_sessions[0].require_cookie_and_token)
+    assert_true(tr.room_sessions[0].uses_pfs_key_distinct_from_room_code())
+    assert_true(tr.attach_room_join(NetEndpoint.ipv4(127, 0, 0, 1, 17999), hosted[1]))
+    assert_true(tr.room_sessions[0].require_noise_pfs)
+    assert_true(tr.room_sessions[0].require_cookie_and_token)
+    assert_false(tr.room_sessions[0].pfs_established, "attached joiner must fail closed until Noise_XX completes")
+    tr.close()
+
+
 def main() raises:
     test_pillar1_ecs_rollback_arena_desync_and_clock_pacer()
     print("[PASS] Pillar 1a: EcsRollbackArena zero-alloc + ResyncSnapshot + ClockPacer")
@@ -3983,4 +4067,6 @@ def main() raises:
     print("[PASS] Round 11 v16-F Cutover: Flat RollbackWorld Bypass + Zero-Copy SnapshotReader + 32-Bit DVR/Yaw/RoomToken + Hitbox Cancel")
     test_v17_f_spectator_fork_provision_op_cap_non_admin_and_noise_hs_map()
     print("[PASS] Round 12 v17-F Cutover: Spectator Fork Queue -> Relay Provision, OP_CAP_NON_ADMIN Default & Per-Endpoint Noise Handshake Map + Retransmit/TTL")
-    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")
+    test_v18_f_room_session_noise_xx_pfs_and_fail_closed_net_transport()
+    print("[PASS] Round 13 v18-F Cutover: RoomSession X25519 Noise_XX PFS + Fail-Closed Default on NetTransportResource.bind_udp & attach_room_*")
+    print("=== ALL FLINT v6 WAVE 3 + v7/v8/v9/v10-E/v11-E/v12-E/v13-E/v15-F/v16-F/v17-F/v18-F NETCODE/CROSSPLAY/SECURITY/UI TESTS PASSED ===")

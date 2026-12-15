@@ -556,22 +556,50 @@ def test_v13f_shared_cdlod_shader_ecology_8x8_tint_and_http_tls_206() raises:
     assert_equal(eco.batches.cache.assets[0].impostor_dim, 512)
     var saw_warm_leaf = False
     var saw_cool_imp = False
+    var orig_leaf_color_count = len(eco.batches.cache.assets[0].leaf_mesh.colors)
+    var orig_leaf_r = Int(eco.batches.cache.assets[0].leaf_mesh.colors[0]) if orig_leaf_color_count >= 4 else -1
     assert_equal(len(eco.active_instance_tints), len(eco.active_entities))
     for ei in range(len(eco.active_entities)):
         var mrc_opt = stage.app.world.get_ptr[MeshRendererComponent](eco.active_entities[ei])
         if mrc_opt:
-            var mesh_id = mrc_opt.value()[unsafe_offset=0].mesh_id
+            ref mrc = mrc_opt.value()[unsafe_offset=0]
+            var mesh_id = mrc.mesh_id
             var itint = eco.active_instance_tints[ei]
-            if mesh_id >= 0 and mesh_id < len(ren_mut.cpu_meshes) and len(ren_mut.cpu_meshes[mesh_id].colors) >= 4:
-                var vr = Float32(Int(ren_mut.cpu_meshes[mesh_id].colors[0]))
-                var vg = Float32(Int(ren_mut.cpu_meshes[mesh_id].colors[1]))
-                var vb = Float32(Int(ren_mut.cpu_meshes[mesh_id].colors[2]))
-                if vr > vg * Float32(1.15) and vr > vb * Float32(2.0) and itint.x > Float32(1.2):
-                    saw_warm_leaf = True
-                if vb > vr * Float32(2.0) and itint.z > Float32(1.2):
-                    saw_cool_imp = True
-    assert_true(saw_warm_leaf, "near ecology MESH foliage must propagate EcologyInstanceTransform.tint via vertex/instance data")
-    assert_true(saw_cool_imp, "far ecology IMPOSTOR mesh must propagate EcologyInstanceTransform.tint via vertex/instance data")
+            var ct = mrc.instance_tint_rgb
+            # Sole tint source is live `MeshRendererComponent.instance_tint_rgb` (zero double-darkening, #079)
+            assert_true(
+                abs(ct.x - itint.x) < Float32(1.0e-4)
+                and abs(ct.y - itint.y) < Float32(1.0e-4)
+                and abs(ct.z - itint.z) < Float32(1.0e-4),
+                "MeshRendererComponent.instance_tint_rgb must match EcologyInstanceTransform.tint",
+            )
+            if ct.x > Float32(1.2) and ct.y < Float32(0.8) and ct.z < Float32(0.4):
+                saw_warm_leaf = True
+                if mesh_id >= 0 and mesh_id < len(ren_mut.cpu_meshes):
+                    if orig_leaf_r >= 0 and len(ren_mut.cpu_meshes[mesh_id].colors) >= 4:
+                        assert_equal(
+                            Int(ren_mut.cpu_meshes[mesh_id].colors[0]),
+                            orig_leaf_r,
+                            "leaf mesh vertex colors must not be pre-multiplied by tint (zero double-darkening #079)",
+                        )
+            if ct.z > Float32(1.2) and ct.x < Float32(0.5):
+                saw_cool_imp = True
+                if mesh_id >= 0 and mesh_id < len(ren_mut.cpu_meshes) and len(ren_mut.cpu_meshes[mesh_id].colors) >= 4:
+                    assert_equal(
+                        Int(ren_mut.cpu_meshes[mesh_id].colors[0]),
+                        230,
+                        "impostor card vertex colors must stay untouched base (230,235,225) with zero double-darkening (#079)",
+                    )
+    assert_true(saw_warm_leaf, "near ecology MESH foliage must propagate EcologyInstanceTransform.tint via instance_tint_rgb")
+    assert_true(saw_cool_imp, "far ecology IMPOSTOR mesh must propagate EcologyInstanceTransform.tint via instance_tint_rgb")
+
+    # Verify static trunk_mid / leaf_mid are cached across camera moves with zero re-uploads (#079)
+    assert_true(len(eco.cached_leaf_mids) >= 1 and eco.cached_leaf_mids[0] >= 0)
+    var cached_trunk_before = eco.cached_trunk_mids[0]
+    var cached_leaf_before = eco.cached_leaf_mids[0]
+    _update_ecology_stream(eco, Vec3(4.0, 2.0, 0.0), stage.app.world, ren_mut)
+    assert_equal(eco.cached_trunk_mids[0], cached_trunk_before, "trunk_mid must be cached across camera moves")
+    assert_equal(eco.cached_leaf_mids[0], cached_leaf_before, "leaf_mid must be cached across camera moves")
 
     # 3. #067 Pure-Mojo HTTP/1.1 + Tls13Session `206 Partial Content` 3D Tiles Fetcher
     var cube_model = NativeModel()

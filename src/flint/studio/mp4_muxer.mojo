@@ -16,7 +16,7 @@ from std.collections import List
 from std.ffi import external_call
 from std.math import abs, cos, floor, log2, max, min, pow, sin, sqrt
 
-from flint.core.jobs import JobPool, run_parallel_ctx
+from flint.core.jobs import JobPool, default_worker_count, run_parallel_ctx
 from flint.platform.os import close_fd, fsync_path, make_dirs, open_read, open_write, parent_directory, remove_file, write_file_durable
 from flint.studio.video_canvas import FrameCanvas, rasterize_frame_argb
 
@@ -6752,9 +6752,12 @@ def encode_mp4_avc1_bytes(
     interleave_chunk_frames: Int = 0,
     audio_codec: String = "alac",
     target_bitrate_bps: Int = 0,
+    num_slices: Int = 0,
+    pool_addr: Int = 0,
 ) -> List[UInt8]:
     """Encode ARGB frames into a compressed Constrained-Baseline H.264/AVC (`avc1`/`avcC`, CAVLC 4x4 DCT)
-    BT.709 A/V `.mp4` with optional VBV/ABR per-frame QP control (`target_bitrate_bps > 0`, #070)."""
+    BT.709 A/V `.mp4` with optional VBV/ABR per-frame QP control (`target_bitrate_bps > 0`) and
+    multi-slice `JobPool` row-group parallel H.264 workers (`#070`)."""
     var n = len(frames)
     if n == 0 or width < 2 or height < 2:
         return List[UInt8]()
@@ -6768,13 +6771,24 @@ def encode_mp4_avc1_bytes(
     var gop = max(1, min(255, keyframe_interval))
     var idr_cnt = 0
     var rc = H264VbvRateController(target_bitrate_bps=target_bitrate_bps, fps=fps, base_qp=qp)
+    var eff_slices = _resolve_h264_slice_count(height, num_slices)
+    var local_pool = JobPool()
+    var local_pool_active = False
+    var eff_pool_addr = pool_addr
+    if eff_pool_addr == 0 and eff_slices > 1:
+        var nw = min(eff_slices, min(8, max(2, default_worker_count())))
+        if local_pool.allocate() and local_pool.start(nw):
+            local_pool_active = True
+            eff_pool_addr = Int(Pointer(to=local_pool))
 
     for fi in range(n):
         var yuv = _argb_to_bt709_yuv420(frames[fi], width, height)
         var is_idr = (fi == 0) or ((fi % gop) == 0)
         var frame_qp = rc.select_frame_qp(is_idr)
         if is_idr:
-            var enc = _encode_h264_idr_frame_recon(yuv[0], yuv[1], yuv[2], width, height, idr_cnt, frame_qp)
+            var enc = _encode_h264_idr_frame_recon(
+                yuv[0], yuv[1], yuv[2], width, height, idr_cnt, frame_qp, eff_pool_addr, eff_slices
+            )
             rc.update_after_frame(len(enc[0]))
             samples.append(enc[0].copy())
             prev_y = enc[1].copy()
@@ -6784,13 +6798,28 @@ def encode_mp4_avc1_bytes(
             idr_cnt += 1
         else:
             var enc = _encode_h264_p_frame_recon(
-                yuv[0], yuv[1], yuv[2], prev_y, prev_cb, prev_cr, width, height, fi % gop, 96, frame_qp
+                yuv[0],
+                yuv[1],
+                yuv[2],
+                prev_y,
+                prev_cb,
+                prev_cr,
+                width,
+                height,
+                fi % gop,
+                96,
+                frame_qp,
+                eff_pool_addr,
+                eff_slices,
             )
             rc.update_after_frame(len(enc[0]))
             samples.append(enc[0].copy())
             prev_y = enc[1].copy()
             prev_cb = enc[2].copy()
             prev_cr = enc[3].copy()
+
+    if local_pool_active:
+        local_pool.stop()
 
     return mux_mp4_avc1_frames(
         samples,
@@ -6964,6 +6993,23 @@ def _build_fmp4_fragment(
     return out^
 
 
+def _resolve_h264_slice_count(height: Int, requested_slices: Int) -> Int:
+    """Computes effective H.264 row-group slice count (`requested_slices <= 0` auto-selects multi-slice
+    for frames with >= 2 macroblock rows on multi-core hosts, `#070`)."""
+    var h = max(2, height & (~1))
+    var mb_h = (h + 15) // 16
+    if mb_h <= 1:
+        return 1
+    if requested_slices > 0:
+        return max(1, min(mb_h, requested_slices))
+    var workers = default_worker_count()
+    if workers < 2:
+        return 1
+    if mb_h >= 4:
+        return min(mb_h, min(8, workers))
+    return min(mb_h, min(2, workers))
+
+
 struct Mp4StreamWriter(Movable):
     """Constant-RAM streaming H.264/AVC (`avc1`) + predictive ALAC (`soun`) ISO BMFF `.mp4` writer.
 
@@ -6983,6 +7029,10 @@ struct Mp4StreamWriter(Movable):
     var fps: Int
     var gop: Int
     var qp: Int
+    var num_slices: Int
+    var external_pool_addr: Int
+    var slice_pool: JobPool
+    var slice_pool_active: Bool
     var rate_ctrl: H264VbvRateController
     var audio_sample_rate: Int
     var audio_codec: String
@@ -7041,6 +7091,8 @@ struct Mp4StreamWriter(Movable):
         fragmented: Bool = False,
         audio_codec: String = "alac",
         target_bitrate_bps: Int = 0,
+        num_slices: Int = 0,
+        pool_addr: Int = 0,
     ):
         self.path = path
         self.staging_path = path + ".mdat.tmp"
@@ -7050,6 +7102,10 @@ struct Mp4StreamWriter(Movable):
         self.fps = max(1, min(1000000, fps))
         self.gop = max(1, min(255, keyframe_interval))
         self.qp = qp
+        self.num_slices = _resolve_h264_slice_count(self.height, num_slices)
+        self.external_pool_addr = pool_addr
+        self.slice_pool = JobPool()
+        self.slice_pool_active = False
         self.rate_ctrl = H264VbvRateController(
             target_bitrate_bps=target_bitrate_bps, fps=self.fps, base_qp=qp
         )
@@ -7089,6 +7145,18 @@ struct Mp4StreamWriter(Movable):
         self.audio_packet_sizes = List[Int]()
         self.audio_chunk_counts = List[Int]()
         self.audio_chunk_offsets = List[Int]()
+
+    def _ensure_slice_pool(mut self):
+        if self.external_pool_addr != 0 or self.num_slices <= 1 or self.slice_pool_active:
+            return
+        var nw = min(self.num_slices, min(8, max(2, default_worker_count())))
+        if self.slice_pool.allocate() and self.slice_pool.start(nw):
+            self.slice_pool_active = True
+
+    def _stop_slice_pool(mut self):
+        if self.slice_pool_active:
+            self.slice_pool.stop()
+            self.slice_pool_active = False
 
     def open(mut self) -> Bool:
         """Opens the output `.mp4` and writes `ftyp` + initial `mdat` (or init `moov` for fMP4)."""
@@ -7132,6 +7200,7 @@ struct Mp4StreamWriter(Movable):
                 self.fd = -1
                 return False
             self.file_cursor = len(hdr)
+            self._ensure_slice_pool()
             return True
 
         if self.faststart:
@@ -7142,6 +7211,7 @@ struct Mp4StreamWriter(Movable):
             self.mdat_header_offset = len(self.ftyp_bytes)
             # Track relative offsets from start of `mdat` payload (0-based in staging file)
             self.file_cursor = 0
+            self._ensure_slice_pool()
             return True
 
         self.fd = open_write(self.path)
@@ -7159,6 +7229,7 @@ struct Mp4StreamWriter(Movable):
             self.fd = -1
             return False
         self.file_cursor = len(hdr)
+        self._ensure_slice_pool()
         return True
 
     def push_audio_pcm(mut self, pcm_i16: List[Int16]) -> Bool:
@@ -7216,10 +7287,23 @@ struct Mp4StreamWriter(Movable):
         var yuv = _argb_to_bt709_yuv420(argb, self.width, self.height)
         var is_idr = (fi == 0) or ((fi % self.gop) == 0)
         var frame_qp = self.rate_ctrl.select_frame_qp(is_idr)
+        var active_pool = (
+            self.external_pool_addr
+            if self.external_pool_addr != 0
+            else (Int(Pointer(to=self.slice_pool)) if self.slice_pool_active else 0)
+        )
         var sample: List[UInt8]
         if is_idr:
             var enc = _encode_h264_idr_frame_recon(
-                yuv[0], yuv[1], yuv[2], self.width, self.height, self.idr_count, frame_qp
+                yuv[0],
+                yuv[1],
+                yuv[2],
+                self.width,
+                self.height,
+                self.idr_count,
+                frame_qp,
+                active_pool,
+                self.num_slices,
             )
             sample = enc[0].copy()
             self.prev_y = enc[1].copy()
@@ -7228,9 +7312,19 @@ struct Mp4StreamWriter(Movable):
             self.idr_count += 1
         else:
             var enc = _encode_h264_p_frame_recon(
-                yuv[0], yuv[1], yuv[2],
-                self.prev_y, self.prev_cb, self.prev_cr,
-                self.width, self.height, fi % self.gop, 96, frame_qp,
+                yuv[0],
+                yuv[1],
+                yuv[2],
+                self.prev_y,
+                self.prev_cb,
+                self.prev_cr,
+                self.width,
+                self.height,
+                fi % self.gop,
+                96,
+                frame_qp,
+                active_pool,
+                self.num_slices,
             )
             sample = enc[0].copy()
             self.prev_y = enc[1].copy()
@@ -7323,6 +7417,7 @@ struct Mp4StreamWriter(Movable):
         return True
 
     def abort(mut self):
+        self._stop_slice_pool()
         if self.fd >= 0:
             close_fd(self.fd)
             self.fd = -1
@@ -7331,6 +7426,7 @@ struct Mp4StreamWriter(Movable):
 
     def finish(mut self) -> Tuple[Bool, Int]:
         """Flushes remaining data, writes final `moov` (faststart `moov`-before-`mdat`, tail `moov`, or fMP4), and fsyncs."""
+        self._stop_slice_pool()
         if self.fd < 0:
             return (False, 0)
         if not self.flush_chunk(True):

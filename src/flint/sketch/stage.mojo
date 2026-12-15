@@ -420,27 +420,6 @@ def upload_extended_pbr_maps(
     return (s_bn, s_aux, s_h, s_wm)
 
 
-def _apply_tint_to_mesh_colors(mut mesh: NativeMesh, tint: Vec3):
-    """Applies per-batch/per-instance RGB shade tint into vertex `colors` (zero material cloning, #079)."""
-    var vc = mesh.vertex_count()
-    if vc <= 0:
-        return
-    var tr = max(Float32(0.05), min(Float32(2.0), tint.x if isfinite(tint.x) else Float32(1.0)))
-    var tg = max(Float32(0.05), min(Float32(2.0), tint.y if isfinite(tint.y) else Float32(1.0)))
-    var tb = max(Float32(0.05), min(Float32(2.0), tint.z if isfinite(tint.z) else Float32(1.0)))
-    var need = vc * 4
-    while len(mesh.colors) < need:
-        mesh.colors.append(UInt8(255))
-    for vi in range(vc):
-        var base = vi * 4
-        var r = min(255, max(0, Int(Float32(Int(mesh.colors[base + 0])) * tr + Float32(0.5))))
-        var g = min(255, max(0, Int(Float32(Int(mesh.colors[base + 1])) * tg + Float32(0.5))))
-        var b = min(255, max(0, Int(Float32(Int(mesh.colors[base + 2])) * tb + Float32(0.5))))
-        mesh.colors[base + 0] = UInt8(r)
-        mesh.colors[base + 1] = UInt8(g)
-        mesh.colors[base + 2] = UInt8(b)
-
-
 def _build_octa_impostor_card_mesh(
     radius: Float32,
     center: Vec3,
@@ -1708,6 +1687,9 @@ struct _EcologyStreamEntry(Movable):
     var active_entities: List[Entity]
     var active_instance_tints: List[Vec3]
     var active_mesh_ids: List[Int]
+    var cached_trunk_mids: List[Int]
+    var cached_leaf_mids: List[Int]
+    var cached_custom_mid: Int
     var impostor_draws: List[_EcologyImpostorDraw]
     var impostor_atlas_slots: List[Tuple[Int, Int, Int]]  # (albedo_ao, normal_spread, depth_cov)
     var impostor_mat_ids: List[Int]
@@ -1747,6 +1729,9 @@ struct _EcologyStreamEntry(Movable):
         self.active_entities = List[Entity]()
         self.active_instance_tints = List[Vec3]()
         self.active_mesh_ids = List[Int]()
+        self.cached_trunk_mids = List[Int]()
+        self.cached_leaf_mids = List[Int]()
+        self.cached_custom_mid = -1
         self.impostor_draws = List[_EcologyImpostorDraw]()
         self.impostor_atlas_slots = List[Tuple[Int, Int, Int]]()
         self.impostor_mat_ids = List[Int]()
@@ -3595,6 +3580,7 @@ def _clear_ecology_stream_entities(
     mut eco: _EcologyStreamEntry,
     mut world: World,
     mut renderer: ScalableRenderer,
+    clear_cached_meshes: Bool = False,
 ):
     for i in range(len(eco.active_entities)):
         if world.is_alive(eco.active_entities[i]):
@@ -3605,6 +3591,18 @@ def _clear_ecology_stream_entities(
         if eco.active_mesh_ids[i] >= 0:
             _ = renderer.remove_mesh(eco.active_mesh_ids[i])
     eco.active_mesh_ids.clear()
+    if clear_cached_meshes:
+        for i in range(len(eco.cached_trunk_mids)):
+            if eco.cached_trunk_mids[i] >= 0:
+                _ = renderer.remove_mesh(eco.cached_trunk_mids[i])
+        eco.cached_trunk_mids.clear()
+        for i in range(len(eco.cached_leaf_mids)):
+            if eco.cached_leaf_mids[i] >= 0:
+                _ = renderer.remove_mesh(eco.cached_leaf_mids[i])
+        eco.cached_leaf_mids.clear()
+        if eco.cached_custom_mid >= 0:
+            _ = renderer.remove_mesh(eco.cached_custom_mid)
+            eco.cached_custom_mid = -1
     eco.impostor_draws.clear()
 
 
@@ -3693,6 +3691,10 @@ def _update_ecology_stream(
         eco.impostor_atlas_slots.append((-1, -1, -1))
     while len(eco.impostor_mat_ids) < len(eco.batches.cache.assets):
         eco.impostor_mat_ids.append(-1)
+    while len(eco.cached_trunk_mids) < len(eco.batches.cache.assets):
+        eco.cached_trunk_mids.append(-1)
+    while len(eco.cached_leaf_mids) < len(eco.batches.cache.assets):
+        eco.cached_leaf_mids.append(-1)
 
     var use_vk = renderer.uses_vulkan() and len(renderer.gpu_slot) > 0
     var imp_inst_cursor = 0
@@ -3744,25 +3746,19 @@ def _update_ecology_stream(
                 slots = (s_alb, s_nrm, s_dep)
                 eco.impostor_atlas_slots[batch.asset_idx] = slots
 
-            # Compute average camera-to-batch view direction & tint
+            # Compute average camera-to-batch view direction
             var avg_pos = Vec3(0.0, 0.0, 0.0)
-            var avg_tint = Vec3(0.0, 0.0, 0.0)
             for ii in range(len(batch.instances)):
                 var tr = batch.instances[ii]
                 avg_pos = Vec3(avg_pos.x + tr.x, avg_pos.y + tr.y, avg_pos.z + tr.z)
-                avg_tint = Vec3(
-                    avg_tint.x + max(Float32(0.05), min(Float32(2.0), tr.tint.x)),
-                    avg_tint.y + max(Float32(0.05), min(Float32(2.0), tr.tint.y)),
-                    avg_tint.z + max(Float32(0.05), min(Float32(2.0), tr.tint.z)),
-                )
             var inv_n = Float32(1.0) / Float32(len(batch.instances))
-            avg_tint = Vec3(avg_tint.x * inv_n, avg_tint.y * inv_n, avg_tint.z * inv_n)
             var view_d = cam_pos - Vec3(avg_pos.x * inv_n, avg_pos.y * inv_n, avg_pos.z * inv_n)
             if view_d.length_squared() < Float32(1e-6):
                 view_d = Vec3(0.0, 0.35, 1.0)
 
             # Register a single shared impostor material per asset_idx once (zero per-move material leaks #079);
-            # per-instance dissolve is driven through `MeshRendererComponent.instance_param`.
+            # per-instance dissolve is driven through `MeshRendererComponent.instance_param` and
+            # per-instance tint solely through `MeshRendererComponent.instance_tint_rgb` (zero double-darkening!).
             var imp_base_mat_id = eco.impostor_mat_ids[batch.asset_idx]
             if imp_base_mat_id < 0:
                 var imp_mat = StageMaterial.pbr(
@@ -3782,13 +3778,10 @@ def _update_ecology_stream(
                 imp_asset.flags |= MAT_FLAG_ALPHA_MASKED
                 imp_base_mat_id = max(0, renderer.register_material(imp_asset))
                 eco.impostor_mat_ids[batch.asset_idx] = imp_base_mat_id
-            # Single shared impostor material per asset_idx (ZERO tint material cloning #079);
-            # shade tint is driven via vertex color + per-instance tint data (`imp_tints` / `active_instance_tints`).
             var imp_mat_id = imp_base_mat_id
 
             var eff_grid_n = max(2, asset.impostor_grid_n)
             var imp_mesh = _build_octa_impostor_card_mesh(asset.impostor_radius, asset.impostor_center, view_d, eff_grid_n)
-            _apply_tint_to_mesh_colors(imp_mesh, avg_tint)
             var imp_mid = renderer.register_mesh(imp_mesh, imp_mat_id, build_lods=False)
             if imp_mid >= 0:
                 eco.active_mesh_ids.append(imp_mid)
@@ -3858,22 +3851,6 @@ def _update_ecology_stream(
                         )
                     )
         if not is_impostor_only:
-            # Compute batch average shade tint for vertex-color tinting (ZERO material cloning #079)
-            var leaf_avg_tint = Vec3(0.0, 0.0, 0.0)
-            for ii in range(len(batch.instances)):
-                var tr = batch.instances[ii]
-                leaf_avg_tint = Vec3(
-                    leaf_avg_tint.x + max(Float32(0.05), min(Float32(2.0), tr.tint.x)),
-                    leaf_avg_tint.y + max(Float32(0.05), min(Float32(2.0), tr.tint.y)),
-                    leaf_avg_tint.z + max(Float32(0.05), min(Float32(2.0), tr.tint.z)),
-                )
-            var inv_bn = Float32(1.0) / Float32(len(batch.instances))
-            leaf_avg_tint = Vec3(
-                leaf_avg_tint.x * inv_bn,
-                leaf_avg_tint.y * inv_bn,
-                leaf_avg_tint.z * inv_bn,
-            )
-
             var has_custom = (
                 eco.custom_mat_id >= 0
                 and eco.custom_mesh.vertex_count() >= 3
@@ -3885,28 +3862,34 @@ def _update_ecology_stream(
                     leaf_mat_id = eco.conifer_mat_id
                 elif asset.foliage_style == SPECIES_FOLIAGE_PALM:
                     leaf_mat_id = eco.palm_mat_id
-            # Reuse the single shared bark & leaf materials across camera moves (ZERO material cloning #079);
-            # per-instance dissolve is driven via `instance_param` and shade tint via vertex color + `active_instance_tints`.
+            # Cache static trunk & leaf meshes once per `asset_idx` across camera moves (zero per-move
+            # mesh re-uploads, zero vertex-color double-darkening; per-instance tint is driven solely
+            # via `MeshRendererComponent.instance_tint_rgb` -> `AAA_INSTANCE_TINT_WORD`, #079).
             var eff_bark_mat_id = eco.bark_mat_id
             var eff_leaf_base_mat_id = leaf_mat_id
-            var trunk_mid = (
-                renderer.register_mesh(asset.trunk_mesh.copy(), eff_bark_mat_id, build_lods=False)
-                if (not has_custom and asset.trunk_mesh.triangle_count() > 0)
-                else -1
-            )
+            var trunk_mid = -1
+            if not has_custom and asset.trunk_mesh.triangle_count() > 0:
+                trunk_mid = eco.cached_trunk_mids[batch.asset_idx]
+                if trunk_mid < 0:
+                    trunk_mid = renderer.register_mesh(
+                        asset.trunk_mesh.copy(), eff_bark_mat_id, build_lods=False
+                    )
+                    eco.cached_trunk_mids[batch.asset_idx] = trunk_mid
             var leaf_mid = -1
             if has_custom:
-                var custom_tinted = eco.custom_mesh.copy()
-                _apply_tint_to_mesh_colors(custom_tinted, leaf_avg_tint)
-                leaf_mid = renderer.register_mesh(custom_tinted, eff_leaf_base_mat_id, build_lods=False)
+                leaf_mid = eco.cached_custom_mid
+                if leaf_mid < 0:
+                    leaf_mid = renderer.register_mesh(
+                        eco.custom_mesh.copy(), eff_leaf_base_mat_id, build_lods=False
+                    )
+                    eco.cached_custom_mid = leaf_mid
             elif asset.leaf_mesh.triangle_count() > 0:
-                var leaf_tinted = asset.leaf_mesh.copy()
-                _apply_tint_to_mesh_colors(leaf_tinted, leaf_avg_tint)
-                leaf_mid = renderer.register_mesh(leaf_tinted, eff_leaf_base_mat_id, build_lods=False)
-            if trunk_mid >= 0:
-                eco.active_mesh_ids.append(trunk_mid)
-            if leaf_mid >= 0:
-                eco.active_mesh_ids.append(leaf_mid)
+                leaf_mid = eco.cached_leaf_mids[batch.asset_idx]
+                if leaf_mid < 0:
+                    leaf_mid = renderer.register_mesh(
+                        asset.leaf_mesh.copy(), eff_leaf_base_mat_id, build_lods=False
+                    )
+                    eco.cached_leaf_mids[batch.asset_idx] = leaf_mid
             var want_shadows = eco.cast_shadows and not is_dissolve
             for ii in range(len(batch.instances)):
                 var tr = batch.instances[ii]
@@ -4125,7 +4108,9 @@ def _clear_stage_streaming(
         pt.active_tiles.clear()
     state.paged_terrains.clear()
     for ei in range(len(state.ecology_streams)):
-        _clear_ecology_stream_entities(state.ecology_streams[ei], world, renderer)
+        _clear_ecology_stream_entities(
+            state.ecology_streams[ei], world, renderer, clear_cached_meshes=True
+        )
     state.ecology_streams.clear()
     state.direct_impostor_draws.clear()
     state.has_streamed_once = False

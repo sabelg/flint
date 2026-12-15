@@ -23,13 +23,15 @@ from flint.core.serial import BlobReader, BlobWriter, fourcc
 from flint.assets.json import JsonDocument, parse_json
 from flint.assets.json_write import json_quote
 from flint.assets.ktx2 import (
-    KTX2_TARGET_BC7,
+    KTX2_TARGET_NATIVE,
     VK_FORMAT_BC5_UNORM,
     VK_FORMAT_BC6H_UFLOAT_BLOCK,
     VK_FORMAT_BC7_SRGB,
     VK_FORMAT_BC7_UNORM,
     decode_ktx2_gpu,
+    decode_ktx2_gpu_with_pool,
     is_ktx2_magic,
+    select_ktx2_gpu_target,
 )
 from flint.assets.bc_compress import (
     downsample_argb_2x,
@@ -37,6 +39,7 @@ from flint.assets.bc_compress import (
     encode_bc5_normals,
     encode_bc6h_hdr,
     encode_bc7_rgba,
+    encode_bc7_rgba_simd,
 )
 from flint.anim.flrig import FrigJointDef, FrigRigDef, load_flrig_bytes, save_flrig_bytes
 from flint.assets.asset_ref import AssetRef
@@ -848,38 +851,6 @@ def _downsample_argb_2x_srgb(pixels: List[UInt32], w: Int, h: Int) -> Tuple[List
 
 
 @fieldwise_init
-struct _Bc7StripEncodeCtx(Copyable, ImplicitlyCopyable, Movable):
-    var pixels_ptr: Int
-    var out_ptr: Int
-    var width: Int
-    var height: Int
-    var strip_block_rows: Int
-    var bw: Int
-    var bh: Int
-
-
-def _bc7_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
-    ref c = Pointer[_Bc7StripEncodeCtx, ImmutAnyOrigin](unsafe_from_address=ctx_addr)[unsafe_offset=0]
-    var by0 = strip_idx * c.strip_block_rows
-    var by1 = min(c.bh, by0 + c.strip_block_rows)
-    if by0 >= by1:
-        return
-    var y0 = by0 * 4
-    var y1 = min(c.height, by1 * 4)
-    var sh = y1 - y0
-    var src = Pointer[UInt32, ImmutAnyOrigin](unsafe_from_address=c.pixels_ptr)
-    var strip_px = List[UInt32](capacity=c.width * sh)
-    var base_px = y0 * c.width
-    for i in range(c.width * sh):
-        strip_px.append(src[unsafe_offset=base_px + i])
-    var enc = encode_bc7_rgba(strip_px, c.width, sh, multi_mode=True)
-    var dst = Pointer[UInt8, MutAnyOrigin](unsafe_from_address=c.out_ptr)
-    var out_off = by0 * c.bw * 16
-    for i in range(len(enc)):
-        dst[unsafe_offset=out_off + i] = enc[i]
-
-
-@fieldwise_init
 struct _Bc5StripEncodeCtx(Copyable, ImplicitlyCopyable, Movable):
     var norms_ptr: Int
     var out_ptr: Int
@@ -912,24 +883,12 @@ def _bc5_strip_encode_worker(ctx_addr: Int, strip_idx: Int):
 
 
 def _encode_bc7_parallel(pixels: List[UInt32], w: Int, h: Int, pool_addr: Int) -> List[UInt8]:
-    var bw = max(1, (w + 3) // 4)
-    var bh = max(1, (h + 3) // 4)
-    if pool_addr == 0 or bh < 4 or bw * bh < 16:
-        return encode_bc7_rgba(pixels, w, h, multi_mode=True)
-    ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
-    if not pool.allocated() or pool.workers <= 0:
-        return encode_bc7_rgba(pixels, w, h, multi_mode=True)
-    var n_strips = min(bh, max(2, pool.workers * 2))
-    var strip_bh = (bh + n_strips - 1) // n_strips
-    var actual_strips = (bh + strip_bh - 1) // strip_bh
-    var out = List[UInt8](length=bw * bh * 16, fill=UInt8(0))
-    var ctx = _Bc7StripEncodeCtx(
-        Int(pixels.unsafe_ptr()), Int(out.unsafe_ptr()), w, h, strip_bh, bw, bh
-    )
-    run_parallel_ctx(pool, actual_strips, ctx, _bc7_strip_encode_worker)
-    var _ka = len(pixels) + Int(out.unsafe_ptr())
-    _ = _ka
-    return out^
+    """Routes live BC7 texture cooking directly through `encode_bc7_rgba_simd` + `JobPool` (#066)."""
+    if pool_addr != 0:
+        ref pool = Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0]
+        if pool.allocated() and pool.workers > 0:
+            return encode_bc7_rgba_simd(pixels, w, h, pool, multi_mode=True)
+    return encode_bc7_rgba(pixels, w, h, multi_mode=True)
 
 
 def _encode_bc5_parallel(norms: List[Vec3], w: Int, h: Int, pool_addr: Int) -> List[UInt8]:
@@ -959,9 +918,12 @@ def cook_png_texture_bundle_with_pool(
     rel_path: String,
     mut pool: JobPool,
     force_normal: Bool = False,
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
 ) -> CookedAssetBundle:
-    """Parallel `JobPool`-backed PNG/JPEG/KTX2 -> BC7/BC5 mip-chain cooker (#068)."""
-    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)))
+    """Parallel `JobPool`-backed PNG/JPEG/KTX2 -> BC7/BC5 mip-chain cooker (#066/#068)."""
+    return _cook_png_texture_bundle_impl(
+        png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)), ktx2_target
+    )
 
 
 def cook_png_texture_bundle(
@@ -970,20 +932,21 @@ def cook_png_texture_bundle(
     rel_path: String,
     force_normal: Bool = False,
     allow_auto_pool: Bool = True,
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
 ) -> CookedAssetBundle:
     """Cooks a `.png` / `.jpg` / `.jpeg` / `.ktx2` into streamable `BC7` / `BC5` / `BC6H` mip
-    sub-chunks (`sub_id = 0` tail + `1..15` high-res mips), parallelizing BC7/BC5 block strips
-    over `JobPool` when appropriate (#068)."""
-    if allow_auto_pool and not is_ktx2_magic(png_bytes) and len(png_bytes) >= 512:
+    sub-chunks (`sub_id = 0` tail + `1..15` high-res mips), parallelizing KTX2 GPU transcoding
+    (`decode_ktx2_gpu_with_pool`) and BC7 (`encode_bc7_rgba_simd`)/BC5 block encoding over `JobPool` (#066/#068)."""
+    if allow_auto_pool and (is_ktx2_magic(png_bytes) or len(png_bytes) >= 512):
         var pool = JobPool()
         var n_w = min(8, max(2, default_worker_count()))
         if pool.allocate() and pool.start(n_w):
             var res = _cook_png_texture_bundle_impl(
-                png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool))
+                png_bytes, meta, rel_path, force_normal, Int(Pointer(to=pool)), ktx2_target
             )
             pool.stop()
             return res^
-    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, 0)
+    return _cook_png_texture_bundle_impl(png_bytes, meta, rel_path, force_normal, 0, ktx2_target)
 
 
 def _cook_png_texture_bundle_impl(
@@ -992,6 +955,7 @@ def _cook_png_texture_bundle_impl(
     rel_path: String,
     force_normal: Bool,
     pool_addr: Int,
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
 ) -> CookedAssetBundle:
     var bundle = CookedAssetBundle()
     bundle.uuid = meta.uuid
@@ -999,9 +963,22 @@ def _cook_png_texture_bundle_impl(
     bundle.asset_kind = ASSET_KIND_TEXTURE
     var comp_mode = CHUNK_COMP_LZ4 if meta.compress_lz4 else CHUNK_COMP_NONE
 
-    # Fast zero-round-trip KTX2 GPU mip-chain cook path (`decode_ktx2_gpu`).
+    # Fast zero-round-trip parallel KTX2 GPU mip-chain cook path (`decode_ktx2_gpu_with_pool`, #066).
     if is_ktx2_magic(png_bytes):
-        var gpu = decode_ktx2_gpu(png_bytes, KTX2_TARGET_BC7)
+        var eff_target = (
+            select_ktx2_gpu_target(supports_bc=True)
+            if ktx2_target == KTX2_TARGET_NATIVE
+            else ktx2_target
+        )
+        var gpu = (
+            decode_ktx2_gpu_with_pool(
+                png_bytes,
+                eff_target,
+                Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0],
+            )
+            if pool_addr != 0
+            else decode_ktx2_gpu(png_bytes, eff_target)
+        )
         if gpu.valid and len(gpu.mips) > 0:
             var cooked_fmt = UInt8(0)
             var direct_gpu = False

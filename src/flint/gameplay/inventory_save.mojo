@@ -130,21 +130,29 @@ struct InventoryComponent(SerializableComponent):
         self.entries = List[InventoryItemEntry]()
         self.equipped = Array[Int, EQUIP_SLOT_COUNT](fill=-1)
 
-    def _cell_occupied(self, cx: Int, cy: Int) -> Bool:
+    def _cell_occupied_except(self, cx: Int, cy: Int, ignore_idx: Int) -> Bool:
         for i in range(len(self.entries)):
+            if i == ignore_idx:
+                continue
             ref e = self.entries[i]
             if cx >= e.grid_x and cx < e.grid_x + e.grid_w and cy >= e.grid_y and cy < e.grid_y + e.grid_h:
                 return True
         return False
 
-    def has_space_at(self, gx: Int, gy: Int, gw: Int, gh: Int) -> Bool:
-        if gx < 0 or gy < 0 or gx + gw > self.grid_cols or gy + gh > self.grid_rows:
+    def _cell_occupied(self, cx: Int, cy: Int) -> Bool:
+        return self._cell_occupied_except(cx, cy, -1)
+
+    def has_space_at_except(self, gx: Int, gy: Int, gw: Int, gh: Int, ignore_idx: Int) -> Bool:
+        if gx < 0 or gy < 0 or gw <= 0 or gh <= 0 or gx + gw > self.grid_cols or gy + gh > self.grid_rows:
             return False
         for y in range(gy, gy + gh):
             for x in range(gx, gx + gw):
-                if self._cell_occupied(x, y):
+                if self._cell_occupied_except(x, y, ignore_idx):
                     return False
         return True
+
+    def has_space_at(self, gx: Int, gy: Int, gw: Int, gh: Int) -> Bool:
+        return self.has_space_at_except(gx, gy, gw, gh, -1)
 
     def total_weight(self, catalog: ItemCatalog) -> Float32:
         var w = Float32(0.0)
@@ -258,6 +266,94 @@ struct InventoryComponent(SerializableComponent):
         var prev = self.equipped[slot]
         self.equipped[slot] = -1
         return prev
+
+    def move_item(mut self, entry_idx: Int, new_x: Int, new_y: Int) -> Bool:
+        """Moves `entries[entry_idx]` to `(new_x, new_y)` if bounds & non-overlap checks pass (`#095`)."""
+        if entry_idx < 0 or entry_idx >= len(self.entries):
+            return False
+        var gw = self.entries[entry_idx].grid_w
+        var gh = self.entries[entry_idx].grid_h
+        if not self.has_space_at_except(new_x, new_y, gw, gh, entry_idx):
+            return False
+        self.entries[entry_idx].grid_x = new_x
+        self.entries[entry_idx].grid_y = new_y
+        return True
+
+    def rotate_item(mut self, entry_idx: Int) -> Bool:
+        """Rotates `entries[entry_idx]` by 90 degrees in-place (`grid_w <-> grid_h`) if space fits (`#095`)."""
+        if entry_idx < 0 or entry_idx >= len(self.entries):
+            return False
+        var gx = self.entries[entry_idx].grid_x
+        var gy = self.entries[entry_idx].grid_y
+        var new_w = self.entries[entry_idx].grid_h
+        var new_h = self.entries[entry_idx].grid_w
+        if not self.has_space_at_except(gx, gy, new_w, new_h, entry_idx):
+            return False
+        self.entries[entry_idx].grid_w = new_w
+        self.entries[entry_idx].grid_h = new_h
+        self.entries[entry_idx].rotated = not self.entries[entry_idx].rotated
+        return True
+
+    def split_stack(
+        mut self,
+        entry_idx: Int,
+        split_qty: Int,
+        dst_x: Int = -1,
+        dst_y: Int = -1,
+    ) -> Int:
+        """Splits `split_qty` units out of `entries[entry_idx]` into a new grid entry (`#095`).
+        Places at `(dst_x, dst_y)` if non-negative, otherwise searches the first free grid slot.
+        Returns the new entry index on success, or `-1` on failure without mutating source."""
+        if entry_idx < 0 or entry_idx >= len(self.entries):
+            return -1
+        var src_qty = self.entries[entry_idx].quantity
+        if split_qty <= 0 or split_qty >= src_qty:
+            return -1
+        var iid = self.entries[entry_idx].item_id
+        var gw = self.entries[entry_idx].grid_w
+        var gh = self.entries[entry_idx].grid_h
+        var rot = self.entries[entry_idx].rotated
+        if dst_x >= 0 and dst_y >= 0:
+            if not self.has_space_at(dst_x, dst_y, gw, gh):
+                return -1
+            self.entries[entry_idx].quantity -= split_qty
+            var new_idx = len(self.entries)
+            self.entries.append(InventoryItemEntry(iid, split_qty, dst_x, dst_y, gw, gh, rot))
+            return new_idx
+        for rot_try in range(2):
+            var tw = gw if rot_try == 0 else gh
+            var th = gh if rot_try == 0 else gw
+            var trot = rot if rot_try == 0 else (not rot)
+            if rot_try == 1 and tw == gw and th == gh:
+                break
+            for gy in range(self.grid_rows - th + 1):
+                for gx in range(self.grid_cols - tw + 1):
+                    if self.has_space_at(gx, gy, tw, th):
+                        self.entries[entry_idx].quantity -= split_qty
+                        var new_idx = len(self.entries)
+                        self.entries.append(InventoryItemEntry(iid, split_qty, gx, gy, tw, th, trot))
+                        return new_idx
+        return -1
+
+    def transfer_item(
+        mut self,
+        mut dst: InventoryComponent,
+        catalog: ItemCatalog,
+        item_id: Int,
+        quantity: Int,
+    ) -> Int:
+        """Atomically transfers up to `quantity` units of `item_id` from `self` into `dst`,
+        respecting `dst`'s stack, weight, and 2D grid constraints (`#095`). Returns transferred count."""
+        if quantity <= 0:
+            return 0
+        var avail = min(quantity, self.count_item(item_id))
+        if avail <= 0:
+            return 0
+        var added = dst.add_item(catalog, item_id, avail)
+        if added <= 0:
+            return 0
+        _ = self.remove_item(item_id, added)
+        return added
 
     def apply_quest_item_deltas(mut self, catalog: ItemCatalog, mut quest_log: QuestLogComponent):
         """Synchronizes pending give/take item rewards emitted by `QuestLogComponent`."""

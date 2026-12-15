@@ -1,6 +1,7 @@
 """Pure-Mojo KTX2 container parser, RFC 8878 Zstandard, BasisLZ/ETC1S, UASTC & BCn texture decoder (`ktx2.mojo`)."""
 from std.math import isfinite, isnan, max, min, sqrt
 from std.memory import bitcast
+from std.sys.info import CompilationTarget
 from flint.assets.bc_compress import (
     _bc7_anchor2,
     _bc7_part2_mask,
@@ -71,6 +72,52 @@ comptime KTX2_TARGET_BC7: Int = 1
 comptime KTX2_TARGET_RGBA8: Int = 2
 comptime KTX2_TARGET_ASTC_4X4: Int = 3
 comptime KTX2_TARGET_ETC2: Int = 4
+
+
+def default_ktx2_gpu_target() -> Int:
+    """Platform-aware default `KTX2_TARGET_*` transcode format (#066).
+
+    Selects `KTX2_TARGET_BC7` on desktop x86/Linux/macOS Vulkan targets and
+    `KTX2_TARGET_ASTC_4X4` on mobile/non-desktop ARM targets.
+    """
+    comptime if CompilationTarget.is_x86() or CompilationTarget.is_linux() or CompilationTarget.is_macos():
+        return KTX2_TARGET_BC7
+    else:
+        return KTX2_TARGET_ASTC_4X4
+
+
+def select_ktx2_gpu_target(
+    supports_bc: Bool = True,
+    supports_astc: Bool = False,
+    supports_etc2: Bool = False,
+    target_hint: String = "",
+) -> Int:
+    """Capability- and platform-aware `KTX2_TARGET_*` selector (#066).
+
+    Honors explicit `target_hint` (`"bc7"`, `"astc"`, `"etc2"`, `"rgba8"`, `"mobile"`, `"desktop"`)
+    and falls back to GPU feature flags (`BC7 -> ASTC 4x4 -> ETC2 -> RGBA8`).
+    """
+    if target_hint == "bc7" or target_hint == "BC7" or target_hint == "desktop":
+        return KTX2_TARGET_BC7
+    if target_hint == "astc" or target_hint == "astc_4x4" or target_hint == "ASTC":
+        return KTX2_TARGET_ASTC_4X4
+    if target_hint == "etc2" or target_hint == "ETC2":
+        return KTX2_TARGET_ETC2
+    if target_hint == "rgba8" or target_hint == "RGBA8":
+        return KTX2_TARGET_RGBA8
+    if target_hint == "mobile" or target_hint == "android" or target_hint == "ios":
+        if supports_astc:
+            return KTX2_TARGET_ASTC_4X4
+        if supports_etc2:
+            return KTX2_TARGET_ETC2
+        return KTX2_TARGET_ASTC_4X4
+    if supports_bc:
+        return KTX2_TARGET_BC7
+    if supports_astc:
+        return KTX2_TARGET_ASTC_4X4
+    if supports_etc2:
+        return KTX2_TARGET_ETC2
+    return KTX2_TARGET_RGBA8
 
 
 @always_inline
@@ -3135,13 +3182,14 @@ def decode_ktx2_gpu_with_pool(
         tex.is_hdr = _is_hdr_vk_format(vk_format)
     else:
         tex.transcoded_from_dfd = DFD_MODEL_UASTC if is_universal_uastc else DFD_MODEL_ETC1S
-        if target == KTX2_TARGET_BC7 or target == KTX2_TARGET_NATIVE:
+        var resolved_target = default_ktx2_gpu_target() if target == KTX2_TARGET_NATIVE else target
+        if resolved_target == KTX2_TARGET_BC7:
             tex.vk_format = VK_FORMAT_BC7_SRGB if is_srgb_dfd else VK_FORMAT_BC7_UNORM
             tex.is_compressed = True
-        elif target == KTX2_TARGET_ASTC_4X4:
+        elif resolved_target == KTX2_TARGET_ASTC_4X4:
             tex.vk_format = VK_FORMAT_ASTC_4x4_SRGB_BLOCK if is_srgb_dfd else VK_FORMAT_ASTC_4x4_UNORM_BLOCK
             tex.is_compressed = True
-        elif target == KTX2_TARGET_ETC2:
+        elif resolved_target == KTX2_TARGET_ETC2:
             tex.vk_format = VK_FORMAT_ETC2_R8G8B8A8_SRGB_BLOCK if is_srgb_dfd else VK_FORMAT_ETC2_R8G8B8A8_UNORM_BLOCK
             tex.is_compressed = True
         else:

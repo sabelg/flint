@@ -66,9 +66,16 @@ from flint.ecs.world import (
 )
 from flint.ecs.world import Component
 from flint.net.bitpack import BitReader, BitWriter
-from flint.net.crypto import AeadKey
+from flint.net.crypto import AeadKey, zeroize_bytes
 from flint.net.hub import NetHub
-from flint.net.kex import fill_secure_random
+from flint.net.kex import (
+    NOISE_PATTERN_XX,
+    X25519_KEY_BYTES,
+    fill_secure_random,
+    is_all_zero,
+    issue_connect_token,
+    x25519_public_key,
+)
 from flint.net.lag_comp import HitboxPose, LagCompHistory
 from flint.net.matchmaking import (
     MatchmakingQueue,
@@ -698,6 +705,11 @@ struct NetTransportResource(Resource, Movable):
     var provisioned_rooms: List[ProvisionedMatchRoom]
     var provisioned_room_shards: List[UInt32]
     var matchmaking_polls: Int
+    var udp_noise_public: List[UInt8]
+    var udp_token_key: List[UInt8]
+    var udp_protocol_id: UInt32
+    var udp_secure_default_enabled: Bool
+    var room_secure_default_enabled: Bool
 
     def __init__(out self):
         self.udp_hubs = List[NetHub[UdpSocket]]()
@@ -715,6 +727,11 @@ struct NetTransportResource(Resource, Movable):
         self.provisioned_rooms = List[ProvisionedMatchRoom]()
         self.provisioned_room_shards = List[UInt32]()
         self.matchmaking_polls = 0
+        self.udp_noise_public = List[UInt8]()
+        self.udp_token_key = List[UInt8]()
+        self.udp_protocol_id = UInt32(0x464C4E54)
+        self.udp_secure_default_enabled = False
+        self.room_secure_default_enabled = False
 
     def register_shard_metric(
         mut self,
@@ -855,13 +872,74 @@ struct NetTransportResource(Resource, Movable):
         endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
         accept: Bool = True,
         max_channels: Int = 64,
+        require_secure_transport: Bool = True,
+        require_connect_token: Bool = True,
+        token_protocol_id: UInt32 = UInt32(0x464C4E54),
+        noise_static_priv: List[UInt8] = List[UInt8](),
+        connect_token_key: List[UInt8] = List[UInt8](),
     ) -> Bool:
+        """Binds a UDP `NetHub` with fail-closed Noise-XX PFS + stateless HMAC-SHA256 cookie +
+        connect-token gating enabled by default (`#094`). Pass `require_secure_transport=False`
+        only in legacy raw-framing tests."""
         var sock = UdpSocket()
         if not sock.bind(endpoint):
             return False
+        var hub = NetHub[UdpSocket](sock^, accept=accept, max_channels=max_channels)
+        zeroize_bytes(self.udp_token_key)
+        self.udp_token_key.clear()
+        self.udp_noise_public.clear()
+        self.udp_protocol_id = token_protocol_id
+        self.udp_secure_default_enabled = False
+        if require_secure_transport:
+            var priv = noise_static_priv.copy()
+            if len(priv) == 0:
+                if not fill_secure_random(priv, X25519_KEY_BYTES):
+                    return False
+            if len(priv) != X25519_KEY_BYTES or is_all_zero(priv):
+                zeroize_bytes(priv)
+                return False
+            var pfs_ok = hub.enable_noise_pfs_handshake(
+                priv, pattern=NOISE_PATTERN_XX, require_cookie=True
+            )
+            var pub = x25519_public_key(priv) if pfs_ok else List[UInt8]()
+            zeroize_bytes(priv)
+            if not pfs_ok or len(pub) != X25519_KEY_BYTES:
+                return False
+            self.udp_noise_public = pub^
+            if require_connect_token:
+                var tkey = connect_token_key.copy()
+                if len(tkey) == 0:
+                    if not fill_secure_random(tkey, 32):
+                        return False
+                if len(tkey) < 32 or is_all_zero(tkey):
+                    zeroize_bytes(tkey)
+                    return False
+                hub.require_connect_tokens(tkey, token_protocol_id, bind_server_pub=True)
+                self.udp_token_key = tkey^
+            self.udp_secure_default_enabled = True
         self.udp_hubs.clear()
-        self.udp_hubs.append(NetHub[UdpSocket](sock^, accept=accept, max_channels=max_channels))
+        self.udp_hubs.append(hub^)
         return True
+
+    def issue_udp_connect_token(
+        self,
+        client_id: UInt64,
+        expire_ms: UInt64,
+        user_data: UInt64 = 0,
+        nonce: UInt64 = 0,
+    ) -> List[UInt8]:
+        """Mints a server-pubkey-bound HMAC-SHA256 connect token for the active fail-closed `udp_hubs[0]`."""
+        if len(self.udp_token_key) < 32 or len(self.udp_noise_public) != X25519_KEY_BYTES:
+            return List[UInt8]()
+        return issue_connect_token(
+            self.udp_token_key,
+            self.udp_protocol_id,
+            client_id,
+            expire_ms,
+            user_data=user_data,
+            nonce=nonce,
+            server_public=self.udp_noise_public,
+        )
 
     def attach_virtual_hub(mut self, var hub: NetHub[VirtualEndpoint]):
         self.virtual_hubs.clear()
@@ -880,14 +958,25 @@ struct NetTransportResource(Resource, Movable):
         relay_endpoint: NetEndpoint,
         seed: UInt64,
         bind_endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
+        require_secure_transport: Bool = True,
     ) -> Tuple[Bool, RoomCode]:
+        """Hosts a `RoomSession[UdpSocket]` with fail-closed Noise-XX PFS + cookie/token gating by default (`#094`)."""
         var sock = UdpSocket()
         if not sock.bind(bind_endpoint):
             return (False, RoomCode())
-        var sess = RoomSession[UdpSocket].host(sock^, relay_endpoint, seed)
+        var sess = RoomSession[UdpSocket].host(
+            sock^,
+            relay_endpoint,
+            seed,
+            require_noise_pfs=require_secure_transport,
+            require_cookie_and_token=require_secure_transport,
+        )
+        if require_secure_transport and not sess.pfs_established:
+            return (False, RoomCode())
         var code = sess.room_code
         self.room_sessions.clear()
         self.room_sessions.append(sess^)
+        self.room_secure_default_enabled = require_secure_transport
         return (True, code)
 
     def attach_room_join(
@@ -895,13 +984,22 @@ struct NetTransportResource(Resource, Movable):
         relay_endpoint: NetEndpoint,
         code: RoomCode,
         bind_endpoint: NetEndpoint = NetEndpoint.any_dual_stack(0),
+        require_secure_transport: Bool = True,
     ) -> Bool:
+        """Joins a `RoomSession[UdpSocket]` with fail-closed Noise-XX PFS + cookie/token gating by default (`#094`)."""
         var sock = UdpSocket()
         if not sock.bind(bind_endpoint):
             return False
-        var sess = RoomSession[UdpSocket].join(sock^, relay_endpoint, code)
+        var sess = RoomSession[UdpSocket].join(
+            sock^,
+            relay_endpoint,
+            code,
+            require_noise_pfs=require_secure_transport,
+            require_cookie_and_token=require_secure_transport,
+        )
         self.room_sessions.clear()
         self.room_sessions.append(sess^)
+        self.room_secure_default_enabled = require_secure_transport
         return True
 
     def attach_ws_bridge(
@@ -936,6 +1034,11 @@ struct NetTransportResource(Resource, Movable):
         self.directory_relays.clear()
         self.virtual_relays.clear()
         self.peer_cids.clear()
+        zeroize_bytes(self.udp_token_key)
+        self.udp_token_key.clear()
+        self.udp_noise_public.clear()
+        self.udp_secure_default_enabled = False
+        self.room_secure_default_enabled = False
 
     def __deinit__(deinit self):
         self.close()

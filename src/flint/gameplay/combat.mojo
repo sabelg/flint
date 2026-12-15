@@ -300,15 +300,16 @@ struct CombatStateComponent(SerializableComponent):
 
 @fieldwise_init
 struct HitboxComponent(SerializableComponent):
-    """Attack hitbox volume with `CombatTiming`-aligned active/chain frame windows."""
+    """Attack hitbox volume with `CombatTiming`-aligned active/chain frame windows and optional
+    `owner_entity: UInt64` entity-bits binding for bone-socketed weapon hitboxes (`#095`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.HitboxComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "HitboxComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GHIT")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var active: Bool
-    var owner_entity: Int
+    var owner_entity: UInt64
     var attack_id: UInt64
     var team: Int
     var local_offset: Vec3
@@ -325,7 +326,7 @@ struct HitboxComponent(SerializableComponent):
 
     def __init__(out self):
         self.active = False
-        self.owner_entity = -1
+        self.owner_entity = UInt64(0)
         self.attack_id = UInt64(1)
         self.team = 0
         self.local_offset = Vec3(0.0, 1.0, 0.8)
@@ -352,7 +353,7 @@ struct HitboxComponent(SerializableComponent):
 
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.active)
-        out.integer(self.owner_entity)
+        out.u64(self.owner_entity)
         out.u64(self.attack_id)
         out.integer(self.team)
         out.vec3(self.local_offset)
@@ -371,7 +372,11 @@ struct HitboxComponent(SerializableComponent):
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
         var h = Self()
         h.active = reader.boolean()
-        h.owner_entity = reader.integer()
+        if version >= 2:
+            h.owner_entity = reader.u64()
+        else:
+            var legacy_owner = reader.integer()
+            h.owner_entity = UInt64(legacy_owner) if legacy_owner > 0 else UInt64(0)
         h.attack_id = reader.u64()
         h.team = reader.integer()
         h.local_offset = reader.vec3()
@@ -411,7 +416,10 @@ struct HitboxComponent(SerializableComponent):
     def read_json(doc: JsonDocument, node: Int) raises -> Self:
         var h = Self()
         h.active = doc.boolean(doc.object_get(node, "active"), False)
-        h.owner_entity = doc.integer(doc.object_get(node, "owner_entity"), -1)
+        var oe_node = doc.object_get(node, "owner_entity")
+        if oe_node >= 0:
+            var signed_oe = doc.integer(oe_node, 0)
+            h.owner_entity = UInt64(0) if signed_oe < 0 else doc.u64(oe_node, UInt64(0))
         h.attack_id = doc.u64(doc.object_get(node, "attack_id"), UInt64(1))
         h.team = doc.integer(doc.object_get(node, "team"), 0)
         var lo_arr = doc.object_get(node, "local_offset")
@@ -434,27 +442,45 @@ struct HitboxComponent(SerializableComponent):
         return h^
 
 
-@fieldwise_init
 struct HurtboxComponent(SerializableComponent):
-    """Vulnerable hurt volume with per-zone damage and poise multipliers."""
+    """Vulnerable hurt volume with per-zone damage/poise multipliers and optional
+    `owner_entity: UInt64` binding for multi-zone head/limb bone-socket hurtboxes (`#095`)."""
     comptime COMPONENT_ID: UInt64 = comp_hash64("flint.gameplay.HurtboxComponent")
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "HurtboxComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("GHRT")
-    comptime SCHEMA_VERSION: Int = 1
+    comptime SCHEMA_VERSION: Int = 2
 
     var enabled: Bool
     var local_offset: Vec3
     var radius: Float32
     var damage_multiplier: Float32
     var poise_multiplier: Float32
+    var owner_entity: UInt64
 
-    def __init__(out self):
-        self.enabled = True
-        self.local_offset = Vec3(0.0, 0.9, 0.0)
-        self.radius = 0.5
-        self.damage_multiplier = 1.0
-        self.poise_multiplier = 1.0
+    def __init__(
+        out self,
+        enabled: Bool = True,
+        local_offset: Vec3 = Vec3(0.0, 0.9, 0.0),
+        radius: Float32 = 0.5,
+        damage_multiplier: Float32 = 1.0,
+        poise_multiplier: Float32 = 1.0,
+        owner_entity: UInt64 = UInt64(0),
+    ):
+        self.enabled = enabled
+        self.local_offset = local_offset
+        self.radius = radius
+        self.damage_multiplier = damage_multiplier
+        self.poise_multiplier = poise_multiplier
+        self.owner_entity = owner_entity
+
+    def __init__(out self, *, copy: Self):
+        self.enabled = copy.enabled
+        self.local_offset = copy.local_offset
+        self.radius = copy.radius
+        self.damage_multiplier = copy.damage_multiplier
+        self.poise_multiplier = copy.poise_multiplier
+        self.owner_entity = copy.owner_entity
 
     def write_bin(self, mut out: BlobWriter):
         out.boolean(self.enabled)
@@ -462,6 +488,7 @@ struct HurtboxComponent(SerializableComponent):
         out.f32(self.radius)
         out.f32(self.damage_multiplier)
         out.f32(self.poise_multiplier)
+        out.u64(self.owner_entity)
 
     @staticmethod
     def read_bin(mut reader: BlobReader, version: Int) raises -> Self:
@@ -471,6 +498,8 @@ struct HurtboxComponent(SerializableComponent):
         h.radius = max(Float32(0.05), _fin_f32(reader.f32(), 0.5))
         h.damage_multiplier = max(Float32(0.0), _fin_f32(reader.f32(), 1.0))
         h.poise_multiplier = max(Float32(0.0), _fin_f32(reader.f32(), 1.0))
+        if version >= 2:
+            h.owner_entity = reader.u64()
         return h^
 
     def write_json(self) -> String:
@@ -480,6 +509,7 @@ struct HurtboxComponent(SerializableComponent):
         s += ',"radius":' + _f32_str(self.radius)
         s += ',"damage_multiplier":' + _f32_str(self.damage_multiplier)
         s += ',"poise_multiplier":' + _f32_str(self.poise_multiplier)
+        s += ',"owner_entity":' + String(self.owner_entity)
         s += "}"
         return s
 
@@ -497,6 +527,10 @@ struct HurtboxComponent(SerializableComponent):
         h.radius = max(Float32(0.05), Float32(doc.number(doc.object_get(node, "radius"), 0.5)))
         h.damage_multiplier = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "damage_multiplier"), 1.0)))
         h.poise_multiplier = max(Float32(0.0), Float32(doc.number(doc.object_get(node, "poise_multiplier"), 1.0)))
+        var oe_node = doc.object_get(node, "owner_entity")
+        if oe_node >= 0:
+            var signed_oe = doc.integer(oe_node, 0)
+            h.owner_entity = UInt64(0) if signed_oe < 0 else doc.u64(oe_node, UInt64(0))
         return h^
 
 

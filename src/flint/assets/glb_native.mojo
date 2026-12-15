@@ -3,6 +3,7 @@ from std.ffi import external_call
 from std.math import isfinite, isnan, sqrt
 from std.memory import bitcast
 from flint.platform.os import read_bytes
+from flint.core.jobs import JobPool, default_worker_count
 from flint.core.math import Vec3
 from flint.core.transform import Quat, Mat4
 from flint.assets.json import JsonDocument, parse_json
@@ -17,10 +18,12 @@ from flint.assets.draco import (
 )
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.ktx2 import (
-    KTX2_TARGET_BC7,
+    KTX2_TARGET_NATIVE,
     VK_FORMAT_R8G8B8A8_SRGB,
     VK_FORMAT_R8G8B8A8_UNORM,
     decode_ktx2_gpu,
+    decode_ktx2_gpu_with_pool,
+    default_ktx2_gpu_target,
     is_ktx2_magic,
 )
 from flint.assets.image import linear_to_srgb_u8
@@ -835,6 +838,8 @@ def _decode_glb_image_node(
     views: Int,
     binary: List[UInt8],
     img_idx: Int,
+    pool_addr: Int = 0,
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
 ) -> NativeTexture:
     var texture = NativeTexture()
     if img_idx < 0:
@@ -859,7 +864,18 @@ def _decode_glb_image_node(
                 mime = _data_uri_mime(uri)
     if len(bytes) > 0:
         if is_ktx2_magic(bytes):
-            var gpu = decode_ktx2_gpu(bytes, KTX2_TARGET_BC7)
+            var eff_target = (
+                default_ktx2_gpu_target() if ktx2_target == KTX2_TARGET_NATIVE else ktx2_target
+            )
+            var gpu = (
+                decode_ktx2_gpu_with_pool(
+                    bytes,
+                    eff_target,
+                    Pointer[JobPool, MutAnyOrigin](unsafe_from_address=pool_addr)[unsafe_offset=0],
+                )
+                if pool_addr != 0
+                else decode_ktx2_gpu(bytes, eff_target)
+            )
             if gpu.valid and len(gpu.mips) > 0:
                 texture.width = gpu.width
                 texture.height = gpu.height
@@ -900,13 +916,36 @@ def _decode_glb_image_node(
     return texture^
 
 
-def parse_native_glb(file: List[UInt8], source_path: String = "") -> NativeModel:
+def parse_native_glb(
+    file: List[UInt8],
+    source_path: String = "",
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
+) -> NativeModel:
     var has_rtc = False
     var rtc_x = 0.0
     var rtc_y = 0.0
     var rtc_z = 0.0
     var extras = GltfSceneExtras()
-    return _parse_native_glb_impl(file, source_path, has_rtc, rtc_x, rtc_y, rtc_z, extras)
+    return _parse_native_glb_impl(
+        file, source_path, has_rtc, rtc_x, rtc_y, rtc_z, extras, 0, ktx2_target
+    )
+
+
+def parse_native_glb_with_pool(
+    file: List[UInt8],
+    mut pool: JobPool,
+    source_path: String = "",
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
+) -> NativeModel:
+    """Parses a GLB 2.0 buffer using caller-provided `JobPool` for parallel KTX2/BC7 transcoding (#066)."""
+    var has_rtc = False
+    var rtc_x = 0.0
+    var rtc_y = 0.0
+    var rtc_z = 0.0
+    var extras = GltfSceneExtras()
+    return _parse_native_glb_impl(
+        file, source_path, has_rtc, rtc_x, rtc_y, rtc_z, extras, Int(Pointer(to=pool)), ktx2_target
+    )
 
 
 def parse_native_glb_with_rtc(
@@ -930,6 +969,8 @@ def _parse_native_glb_impl(
     mut out_rtc_y: Float64,
     mut out_rtc_z: Float64,
     mut out_extras: GltfSceneExtras,
+    pool_addr: Int = 0,
+    ktx2_target: Int = KTX2_TARGET_NATIVE,
 ) -> NativeModel:
     out_has_rtc = False
     out_rtc_x = 0.0
@@ -1013,6 +1054,28 @@ def _parse_native_glb_impl(
     var images = document.object_get(document.root, "images")
     var textures = document.object_get(document.root, "textures")
     var samplers = document.object_get(document.root, "samplers")
+    var auto_ktx2_pool = JobPool()
+    var auto_ktx2_pool_started = False
+    var eff_pool_addr = pool_addr
+    if eff_pool_addr == 0 and document.array_size(textures) > 0:
+        var has_ktx2_tex = False
+        for ti in range(document.array_size(textures)):
+            var tn = document.at(textures, ti)
+            var te = document.object_get(tn, "extensions")
+            if te != -1 and document.object_get(te, "KHR_texture_basisu") != -1:
+                has_ktx2_tex = True
+                break
+        if not has_ktx2_tex:
+            for ii in range(document.array_size(images)):
+                var ino = document.at(images, ii)
+                if document.text(document.object_get(ino, "mimeType")) == "image/ktx2":
+                    has_ktx2_tex = True
+                    break
+        if has_ktx2_tex:
+            var nw = min(8, max(2, default_worker_count()))
+            if auto_ktx2_pool.allocate() and auto_ktx2_pool.start(nw):
+                auto_ktx2_pool_started = True
+                eff_pool_addr = Int(Pointer(to=auto_ktx2_pool))
     for texture_index in range(document.array_size(textures)):
         var texture_node = document.at(textures, texture_index)
         var std_source = document.integer(document.object_get(texture_node, "source"), -1)
@@ -1028,11 +1091,17 @@ def _parse_native_glb_impl(
                 webp_source = document.integer(document.object_get(webp_ext, "source"), -1)
         var texture = NativeTexture()
         if basisu_source >= 0:
-            texture = _decode_glb_image_node(document, images, views, binary, basisu_source)
+            texture = _decode_glb_image_node(
+                document, images, views, binary, basisu_source, eff_pool_addr, ktx2_target
+            )
         if texture.width <= 0 and len(texture.encoded) == 0 and webp_source >= 0 and webp_source != basisu_source:
-            texture = _decode_glb_image_node(document, images, views, binary, webp_source)
+            texture = _decode_glb_image_node(
+                document, images, views, binary, webp_source, eff_pool_addr, ktx2_target
+            )
         if texture.width <= 0 and len(texture.encoded) == 0 and std_source >= 0 and std_source != basisu_source and std_source != webp_source:
-            texture = _decode_glb_image_node(document, images, views, binary, std_source)
+            texture = _decode_glb_image_node(
+                document, images, views, binary, std_source, eff_pool_addr, ktx2_target
+            )
         var samp_idx = document.integer(document.object_get(texture_node, "sampler"), -1)
         var samp_node = document.at(samplers, samp_idx) if samp_idx >= 0 else -1
         if samp_node >= 0:
@@ -1041,9 +1110,13 @@ def _parse_native_glb_impl(
             texture.wrap_s = document.integer(document.object_get(samp_node, "wrapS"), -1)
             texture.wrap_t = document.integer(document.object_get(samp_node, "wrapT"), -1)
         if texture.width <= 0 and len(texture.encoded) == 0 and source_path.endswith(".gltf"):
+            if auto_ktx2_pool_started:
+                auto_ktx2_pool.stop()
             print("[Flint glTF]", source_path, "Could not decode image for texture", texture_index)
             return NativeModel()
         model.textures.append(texture^)
+    if auto_ktx2_pool_started:
+        auto_ktx2_pool.stop()
 
     var materials = document.object_get(document.root, "materials")
     var meshes = document.object_get(document.root, "meshes")
