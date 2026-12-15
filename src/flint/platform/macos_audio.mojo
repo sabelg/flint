@@ -11,6 +11,7 @@ from std.ffi import external_call
 from std.math import isfinite, sin
 from std.memory import bitcast
 from std.sys.info import CompilationTarget
+from flint.platform.audio import configure_coreaudio_buffer_frame_size
 from flint.platform.dsp import soft_clip_tanh
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
 from flint.platform.traits import AudioBackend
@@ -777,6 +778,7 @@ struct MacOsAudioUnitSink(Movable):
     var device_id: String
     var selected_hal_device_id: UInt32
     var uses_hal_output: Bool
+    var buffer_frame_size_configured: Bool
 
     def __init__(out self):
         self.sample_rate = MACOS_AUDIO_SAMPLE_RATE
@@ -793,6 +795,7 @@ struct MacOsAudioUnitSink(Movable):
         self.device_id = "coreaudio:default"
         self.selected_hal_device_id = UInt32(0)
         self.uses_hal_output = False
+        self.buffer_frame_size_configured = False
 
     def __moveinit__(out self, deinit existing: Self):
         self.sample_rate = existing.sample_rate
@@ -809,6 +812,7 @@ struct MacOsAudioUnitSink(Movable):
         self.device_id = existing.device_id^
         self.selected_hal_device_id = existing.selected_hal_device_id
         self.uses_hal_output = existing.uses_hal_output
+        self.buffer_frame_size_configured = existing.buffer_frame_size_configured
         existing.active_flag = False
         existing.toolbox_lib = 0
         existing.coreaudio_lib = 0
@@ -817,6 +821,7 @@ struct MacOsAudioUnitSink(Movable):
         existing.hotplug_listener_registered = False
         existing.selected_hal_device_id = UInt32(0)
         existing.uses_hal_output = False
+        existing.buffer_frame_size_configured = False
 
     def __deinit__(deinit self):
         self.close()
@@ -913,6 +918,7 @@ struct MacOsAudioUnitSink(Movable):
         self.device_id = device_id if device_id.byte_length() > 0 else String("coreaudio:default")
         self.selected_hal_device_id = macos_parse_coreaudio_device_id(self.device_id)
         self.uses_hal_output = False
+        self.buffer_frame_size_configured = False
         comptime if CompilationTarget.is_macos():
             self.toolbox_lib = dl_open("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox")
             self.coreaudio_lib = dl_open("/System/Library/Frameworks/CoreAudio.framework/CoreAudio")
@@ -963,6 +969,26 @@ struct MacOsAudioUnitSink(Movable):
             self.uses_hal_output = using_hal
 
             comptime SetPropFn = def(Int, UInt32, UInt32, UInt32, Int, UInt32) thin abi("C") -> Int32
+            var target_dev = self.selected_hal_device_id
+            if target_dev == UInt32(0) and self.coreaudio_lib != 0:
+                var fn_ca_data = dl_sym(self.coreaudio_lib, "AudioObjectGetPropertyData")
+                if fn_ca_data != 0:
+                    comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
+                    var addr_def = macos_pack_audio_object_property_address(
+                        K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
+                        K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
+                        0,
+                    )
+                    var def_sz: UInt32 = 4
+                    _ = Pointer(to=fn_ca_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
+                        K_AUDIO_OBJECT_SYSTEM_OBJECT,
+                        Int(addr_def.unsafe_ptr()),
+                        0,
+                        0,
+                        Int(Pointer(to=def_sz)),
+                        Int(Pointer(to=target_dev)),
+                    )
+                    _ = len(addr_def)
             if using_hal:
                 var enable_out: UInt32 = 1
                 var disable_in: UInt32 = 0
@@ -982,26 +1008,6 @@ struct MacOsAudioUnitSink(Movable):
                     Int(Pointer(to=disable_in)),
                     UInt32(4),
                 )
-                var target_dev = self.selected_hal_device_id
-                if target_dev == UInt32(0) and self.coreaudio_lib != 0:
-                    var fn_ca_data = dl_sym(self.coreaudio_lib, "AudioObjectGetPropertyData")
-                    if fn_ca_data != 0:
-                        comptime PropDataFn = def(UInt32, Int, UInt32, Int, Int, Int) thin abi("C") -> Int32
-                        var addr_def = macos_pack_audio_object_property_address(
-                            K_AUDIO_HARDWARE_PROPERTY_DEFAULT_OUTPUT_DEVICE,
-                            K_AUDIO_OBJECT_PROPERTY_SCOPE_GLOBAL,
-                            0,
-                        )
-                        var def_sz: UInt32 = 4
-                        _ = Pointer(to=fn_ca_data).unsafe_bitcast[PropDataFn]()[unsafe_offset=0](
-                            K_AUDIO_OBJECT_SYSTEM_OBJECT,
-                            Int(addr_def.unsafe_ptr()),
-                            0,
-                            0,
-                            Int(Pointer(to=def_sz)),
-                            Int(Pointer(to=target_dev)),
-                        )
-                        _ = len(addr_def)
                 if target_dev != UInt32(0):
                     if Pointer(to=fn_set_prop).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
                         self.audio_unit,
@@ -1014,6 +1020,11 @@ struct MacOsAudioUnitSink(Movable):
                         self.close()
                         return False
                     self.selected_hal_device_id = target_dev
+            if target_dev != UInt32(0):
+                # Align CoreAudio HAL callback quantum with the engine's mix block (#031).
+                self.buffer_frame_size_configured = configure_coreaudio_buffer_frame_size(
+                    target_dev, UInt32(self.quantum_frames)
+                )
 
             var asbd = macos_pack_asbd(Float64(self.sample_rate), UInt32(self.channels), 32, True)
             if Pointer(to=fn_set_prop).unsafe_bitcast[SetPropFn]()[unsafe_offset=0](
@@ -1131,3 +1142,4 @@ struct MacOsAudioUnitSink(Movable):
         self.toolbox_lib = 0
         self.coreaudio_lib = 0
         self.audio_unit = 0
+        self.buffer_frame_size_configured = False

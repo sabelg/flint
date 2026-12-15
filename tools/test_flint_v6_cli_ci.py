@@ -1782,5 +1782,223 @@ class TestFlintV18BWasmSpeechHapticsFontsHotReloadCiMojopkg(unittest.TestCase):
             self.assertIn("build/pkgs/.deps.sha256", block, f"Missing build/pkgs/.deps.sha256 cache in job {job_name}")
 
 
+class TestFlintV19BMobileApkIpaPackagingAndCi(unittest.TestCase):
+    def test_v19b_android_apk_aapt2_zipalign_apksigner_fail_closed_and_ios_moltenvk_codesign(self):
+        """v19-B (#032): Verifies real Android aapt2/zipalign/apksigner + binary AXML + staging of
+        multi-file assets/.flint/packages/lib/<abi>, fail-closed require_signed=True, iOS MoltenVK
+        bundling + codesign, and the android-apk-verify CI job."""
+        import zipfile
+        import flint_pkg
+
+        with tempfile.TemporaryDirectory(prefix="flint-v19b-mobile-") as td:
+            base = Path(td)
+            proj = base / "v19b_mobile_app"
+            (proj / "src").mkdir(parents=True)
+            (proj / "assets" / "textures").mkdir(parents=True)
+            (proj / ".flint" / "packages" / "demo_kit" / "src").mkdir(parents=True)
+            (proj / "lib" / "arm64-v8a").mkdir(parents=True)
+            (proj / "flint.toml").write_text(
+                '[project]\nname = "V19BMobile"\nversion = "2.1.0"\nentry = "src/main.mojo"\n',
+                encoding="utf-8",
+            )
+            (proj / "src" / "main.mojo").write_text("def main():\n    pass\n", encoding="utf-8")
+            (proj / "assets" / "level.txt").write_text("level-1", encoding="utf-8")
+            (proj / "assets" / "textures" / "sky.png").write_bytes(b"\x89PNG\r\n\x1a\nDEMO")
+            (proj / ".flint" / "packages" / "demo_kit" / "src" / "kit.mojo").write_text("comptime K: Int = 1\n", encoding="utf-8")
+            (proj / "lib" / "arm64-v8a" / "libhelper.so").write_bytes(b"\x7fELF" + b"\x00" * 60)
+
+            # 1. Pure-Python AXML fallback + multi-file assets/.flint/packages/lib staging & fail-closed require_signed
+            old_env = os.environ.copy()
+            try:
+                empty_bin = base / "empty_bin"
+                empty_bin.mkdir()
+                os.environ["PATH"] = str(empty_bin)
+                os.environ.pop("ANDROID_HOME", None)
+                os.environ.pop("ANDROID_SDK_ROOT", None)
+                os.environ.pop("ANDROID_NDK_HOME", None)
+                os.environ.pop("MOLTENVK_FRAMEWORK", None)
+                os.environ.pop("VULKAN_SDK", None)
+
+                # Staging unsigned succeeds on dry_run=True and writes valid binary AXML via python_axml
+                stg_rep = flint_pkg.package_android_apk(
+                    proj, base / "apk_staging", package_id="com.flint.v19b", dry_run=True, require_signed=False
+                )
+                self.assertTrue(stg_rep["ok"], stg_rep)
+                self.assertTrue(stg_rep["binary_axml"])
+                self.assertEqual(stg_rep["axml_encoder"], "python_axml")
+                self.assertFalse(stg_rep["zipaligned"])
+                self.assertFalse(stg_rep["signed"])
+                self.assertEqual(stg_rep["packaging_mode"], "staging_unsigned")
+                self.assertIn("level.txt", stg_rep["staged_assets"])
+                self.assertIn("textures/sky.png", stg_rep["staged_assets"])
+                self.assertIn("demo_kit/src/kit.mojo", stg_rep["staged_packages"])
+                self.assertIn("libhelper.so", stg_rep["staged_libs"])
+                with zipfile.ZipFile(stg_rep["apk_path"], "r") as zf:
+                    axml = zf.read("AndroidManifest.xml")
+                    self.assertEqual(axml[:4], b"\x03\x00\x08\x00")
+                    names = set(zf.namelist())
+                    self.assertIn("assets/assets.flpk", names)
+                    self.assertIn("assets/level.txt", names)
+                    self.assertIn("assets/textures/sky.png", names)
+                    self.assertIn("assets/flint_packages/demo_kit/src/kit.mojo", names)
+                    self.assertIn("lib/arm64-v8a/libhelper.so", names)
+
+                # Fail-closed: require_signed=True without build-tools MUST return ok=False!
+                fail_apk = flint_pkg.package_android_apk(
+                    proj, base / "apk_fail_signed", package_id="com.flint.v19b", dry_run=True, require_signed=True
+                )
+                self.assertFalse(fail_apk["ok"], "require_signed=True without build-tools must fail closed")
+                self.assertEqual(fail_apk["packaging_mode"], "staging_unsigned")
+                self.assertTrue(bool(fail_apk.get("error")), "Expected actionable error message")
+
+                # Fail-closed iOS IPA: require_signed=True without MoltenVK/codesign MUST return ok=False!
+                fail_ipa = flint_pkg.package_ios_ipa(
+                    proj, base / "ipa_fail_signed", bundle_id="com.flint.v19b.ios", dry_run=True, require_signed=True
+                )
+                self.assertFalse(fail_ipa["ok"], "iOS require_signed=True without MoltenVK/codesign must fail closed")
+                self.assertFalse(fail_ipa["moltenvk_bundled"])
+                self.assertFalse(fail_ipa["signed"])
+                self.assertEqual(fail_ipa["packaging_mode"], "staging_unsigned")
+                self.assertIn("MoltenVK", fail_ipa.get("error", ""))
+
+                # 2. Mock Android build-tools (aapt2, zipalign, apksigner, keytool) + mock codesign on PATH
+                mock_bin = base / "mock_bin"
+                mock_bin.mkdir()
+                invocations_log = base / "tool_invocations.log"
+
+                def _write_mock_tool(name: str, body: str) -> None:
+                    p = mock_bin / name
+                    p.write_text(f"#!{sys.executable}\nimport os, shutil, sys, zipfile\n{body}\n", encoding="utf-8")
+                    p.chmod(0o755)
+
+                _write_mock_tool(
+                    "aapt2",
+                    f"""
+open({str(invocations_log)!r}, "a").write("aapt2 " + " ".join(sys.argv[1:]) + "\\n")
+out_idx = sys.argv.index("-o") + 1
+out_apk = sys.argv[out_idx]
+with zipfile.ZipFile(out_apk, "w") as zf:
+    zf.writestr("AndroidManifest.xml", b"\\x03\\x00\\x08\\x00\\x20\\x00\\x00\\x00MOCK_AAPT2_AXML________")
+    zf.writestr("resources.arsc", b"\\x02\\x00\\x0c\\x00MOCKARSC")
+""",
+                )
+                _write_mock_tool(
+                    "zipalign",
+                    f"""
+open({str(invocations_log)!r}, "a").write("zipalign " + " ".join(sys.argv[1:]) + "\\n")
+shutil.copy2(sys.argv[-2], sys.argv[-1])
+""",
+                )
+                _write_mock_tool(
+                    "keytool",
+                    f"""
+open({str(invocations_log)!r}, "a").write("keytool " + " ".join(sys.argv[1:]) + "\\n")
+ks_idx = sys.argv.index("-keystore") + 1
+open(sys.argv[ks_idx], "wb").write(b"MOCK_KEYSTORE")
+""",
+                )
+                _write_mock_tool(
+                    "apksigner",
+                    f"""
+open({str(invocations_log)!r}, "a").write("apksigner " + " ".join(sys.argv[1:]) + "\\n")
+out_idx = sys.argv.index("--out") + 1
+shutil.copy2(sys.argv[-1], sys.argv[out_idx])
+with zipfile.ZipFile(sys.argv[out_idx], "a") as zf:
+    zf.writestr("META-INF/CERT.SF", b"Signature-Version: 1.0\\n")
+""",
+                )
+                _write_mock_tool(
+                    "codesign",
+                    f"""
+open({str(invocations_log)!r}, "a").write("codesign " + " ".join(sys.argv[1:]) + "\\n")
+target = sys.argv[-1]
+if target.endswith(".app"):
+    os.makedirs(os.path.join(target, "_CodeSignature"), exist_ok=True)
+    open(os.path.join(target, "_CodeSignature", "CodeResources"), "w").write("<plist/>")
+""",
+                )
+
+                os.environ["PATH"] = str(mock_bin)
+
+                # 2a. Android debug_signed via auto-generated debug.keystore
+                dbg_apk = flint_pkg.package_android_apk(
+                    proj, base / "apk_debug_signed", package_id="com.flint.v19b", dry_run=True, require_signed=True
+                )
+                self.assertTrue(dbg_apk["ok"], dbg_apk)
+                self.assertTrue(dbg_apk["binary_axml"])
+                self.assertEqual(dbg_apk["axml_encoder"], "aapt2")
+                self.assertTrue(dbg_apk["zipaligned"])
+                self.assertTrue(dbg_apk["signed"])
+                self.assertEqual(dbg_apk["packaging_mode"], "debug_signed")
+                self.assertIn("META-INF/CERT.SF", dbg_apk["apk_entries"])
+                self.assertIn("resources.arsc", dbg_apk["apk_entries"])
+
+                # 2b. Android release_signed via explicit --keystore / --ks-pass / --ks-key-alias
+                rel_ks = base / "release.jks"
+                rel_ks.write_bytes(b"RELEASE_KEYSTORE")
+                rel_apk = flint_pkg.package_android_apk(
+                    proj,
+                    base / "apk_release_signed",
+                    package_id="com.flint.v19b",
+                    keystore=rel_ks,
+                    ks_pass="s3cr3t",
+                    ks_key_alias="flint_rel",
+                    dry_run=True,
+                    require_signed=True,
+                )
+                self.assertTrue(rel_apk["ok"], rel_apk)
+                self.assertEqual(rel_apk["packaging_mode"], "release_signed")
+
+                # 3. iOS MoltenVK.framework bundling + codesign (debug_signed & release_signed)
+                mvk_fw = base / "MoltenVK.framework"
+                mvk_fw.mkdir()
+                (mvk_fw / "MoltenVK").write_bytes(b"\xcf\xfa\xed\xfeMOLTENVK")
+                (mvk_fw / "Info.plist").write_text("<plist/>", encoding="utf-8")
+
+                os.environ["MOLTENVK_FRAMEWORK"] = str(mvk_fw)
+                dbg_ipa = flint_pkg.package_ios_ipa(
+                    proj, base / "ipa_debug_signed", bundle_id="com.flint.v19b.ios", dry_run=True, require_signed=True
+                )
+                self.assertTrue(dbg_ipa["ok"], dbg_ipa)
+                self.assertTrue(dbg_ipa["moltenvk_bundled"])
+                self.assertTrue(dbg_ipa["signed"])
+                self.assertEqual(dbg_ipa["packaging_mode"], "debug_signed")
+                self.assertIn("Payload/v19bmobile.app/Frameworks/MoltenVK.framework/MoltenVK", dbg_ipa["ipa_entries"])
+                self.assertIn("Payload/v19bmobile.app/_CodeSignature/CodeResources", dbg_ipa["ipa_entries"])
+
+                rel_ipa = flint_pkg.package_ios_ipa(
+                    proj,
+                    base / "ipa_release_signed",
+                    bundle_id="com.flint.v19b.ios",
+                    moltenvk_framework=mvk_fw,
+                    sign_identity="Apple Distribution: Flint Studio",
+                    dry_run=True,
+                    require_signed=True,
+                )
+                self.assertTrue(rel_ipa["ok"], rel_ipa)
+                self.assertEqual(rel_ipa["packaging_mode"], "release_signed")
+
+                log_text = invocations_log.read_text(encoding="utf-8")
+                self.assertIn("aapt2 link", log_text)
+                self.assertIn("zipalign -f -p 4", log_text)
+                self.assertIn("keytool -genkeypair", log_text)
+                self.assertIn("apksigner sign", log_text)
+                self.assertIn("--ks-key-alias flint_rel", log_text)
+                self.assertIn("codesign --force --sign -", log_text)
+                self.assertIn("Apple Distribution: Flint Studio", log_text)
+            finally:
+                os.environ.clear()
+                os.environ.update(old_env)
+
+        # 4. Verify `.github/workflows/ci.yml` includes `android-apk-verify` job with aapt2/zipalign/apksigner verify
+        ci_yml = (ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
+        self.assertIn("android-apk-verify:", ci_yml)
+        self.assertIn("android-actions/setup-android", ci_yml)
+        self.assertIn("--require-signed", ci_yml)
+        self.assertIn("apksigner verify", ci_yml)
+        self.assertIn("zipalign -c -v 4", ci_yml)
+        self.assertIn("detect_android_sdk", ci_yml)
+
+
 if __name__ == "__main__":
     unittest.main()

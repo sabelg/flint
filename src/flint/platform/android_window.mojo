@@ -12,11 +12,37 @@ via `dl_open` / `dl_sym` and Vulkan `VK_KHR_android_surface` (`vkCreateAndroidSu
 """
 from std.ffi import external_call, _Global
 from std.atomic import Atomic, Ordering
-from std.math import max, min
+from std.math import isfinite, max, min
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
 from flint.platform.input import (
     InputState,
+    MAX_PADS,
+    PAD_A,
+    PAD_AXIS_DPAD_X,
+    PAD_AXIS_DPAD_Y,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
+    PAD_AXIS_LT,
+    PAD_AXIS_RIGHT_X,
+    PAD_AXIS_RIGHT_Y,
+    PAD_AXIS_RT,
+    PAD_B,
+    PAD_BACK,
+    PAD_DOWN,
+    PAD_GUIDE,
+    PAD_LB,
+    PAD_LEFT,
+    PAD_LEFT_STICK,
+    PAD_LT,
+    PAD_RB,
+    PAD_RIGHT,
+    PAD_RIGHT_STICK,
+    PAD_RT,
+    PAD_START,
+    PAD_UP,
+    PAD_X,
+    PAD_Y,
     TOUCH_PHASE_BEGAN,
     TOUCH_PHASE_CANCELLED,
     TOUCH_PHASE_ENDED,
@@ -82,6 +108,40 @@ comptime AMOTION_EVENT_ACTION_POINTER_DOWN: Int32 = 5
 comptime AMOTION_EVENT_ACTION_POINTER_UP: Int32 = 6
 comptime AKEY_EVENT_ACTION_DOWN: Int32 = 0
 comptime AKEY_EVENT_ACTION_UP: Int32 = 1
+
+# Android NDK Gamepad / Joystick input sources, motion axes & keycodes (`android/input.h`, `android/keycodes.h`, #035).
+comptime AINPUT_SOURCE_DPAD: Int32 = 0x00000201
+comptime AINPUT_SOURCE_GAMEPAD: Int32 = 0x00000401
+comptime AINPUT_SOURCE_JOYSTICK: Int32 = 0x01000010
+
+comptime AMOTION_EVENT_AXIS_X: Int32 = 0
+comptime AMOTION_EVENT_AXIS_Y: Int32 = 1
+comptime AMOTION_EVENT_AXIS_Z: Int32 = 11
+comptime AMOTION_EVENT_AXIS_RZ: Int32 = 14
+comptime AMOTION_EVENT_AXIS_HAT_X: Int32 = 15
+comptime AMOTION_EVENT_AXIS_HAT_Y: Int32 = 16
+comptime AMOTION_EVENT_AXIS_LTRIGGER: Int32 = 17
+comptime AMOTION_EVENT_AXIS_RTRIGGER: Int32 = 18
+comptime AMOTION_EVENT_AXIS_GAS: Int32 = 22
+comptime AMOTION_EVENT_AXIS_BRAKE: Int32 = 23
+
+comptime AKEYCODE_DPAD_UP: Int = 19
+comptime AKEYCODE_DPAD_DOWN: Int = 20
+comptime AKEYCODE_DPAD_LEFT: Int = 21
+comptime AKEYCODE_DPAD_RIGHT: Int = 22
+comptime AKEYCODE_BUTTON_A: Int = 96
+comptime AKEYCODE_BUTTON_B: Int = 97
+comptime AKEYCODE_BUTTON_X: Int = 99
+comptime AKEYCODE_BUTTON_Y: Int = 100
+comptime AKEYCODE_BUTTON_L1: Int = 102
+comptime AKEYCODE_BUTTON_R1: Int = 103
+comptime AKEYCODE_BUTTON_L2: Int = 104
+comptime AKEYCODE_BUTTON_R2: Int = 105
+comptime AKEYCODE_BUTTON_THUMBL: Int = 106
+comptime AKEYCODE_BUTTON_THUMBR: Int = 107
+comptime AKEYCODE_BUTTON_START: Int = 108
+comptime AKEYCODE_BUTTON_SELECT: Int = 109
+comptime AKEYCODE_BUTTON_MODE: Int = 110
 comptime ALOOPER_PREPARE_ALLOW_NON_CALLBACKS: Int32 = 1
 comptime ALOOPER_IDENT_INPUT: Int32 = 1
 comptime ALOOPER_IDENT_SENSOR: Int32 = 2
@@ -760,6 +820,122 @@ def android_keycode_to_flint_key(keycode: Int) -> Int:
     return -1
 
 
+@fieldwise_init
+struct AndroidGamepadEvent(Copyable, ImplicitlyCopyable, Movable):
+    """Queued Android `AInputEvent` gamepad axis or button sample (#035)."""
+    var slot: Int
+    var is_axis: Bool
+    var code: Int32
+    var value: Float32
+    var down: Bool
+
+
+def android_keycode_to_pad_control(keycode: Int, include_dpad: Bool = False) -> Int:
+    """Maps Android `AKEYCODE_BUTTON_*` (and optionally `AKEYCODE_DPAD_*`) to Flint `PAD_*` (#035)."""
+    if keycode == AKEYCODE_BUTTON_A:
+        return PAD_A
+    if keycode == AKEYCODE_BUTTON_B:
+        return PAD_B
+    if keycode == AKEYCODE_BUTTON_X:
+        return PAD_X
+    if keycode == AKEYCODE_BUTTON_Y:
+        return PAD_Y
+    if keycode == AKEYCODE_BUTTON_L1:
+        return PAD_LB
+    if keycode == AKEYCODE_BUTTON_R1:
+        return PAD_RB
+    if keycode == AKEYCODE_BUTTON_L2:
+        return PAD_LT
+    if keycode == AKEYCODE_BUTTON_R2:
+        return PAD_RT
+    if keycode == AKEYCODE_BUTTON_THUMBL:
+        return PAD_LEFT_STICK
+    if keycode == AKEYCODE_BUTTON_THUMBR:
+        return PAD_RIGHT_STICK
+    if keycode == AKEYCODE_BUTTON_START:
+        return PAD_START
+    if keycode == AKEYCODE_BUTTON_SELECT:
+        return PAD_BACK
+    if keycode == AKEYCODE_BUTTON_MODE:
+        return PAD_GUIDE
+    if include_dpad:
+        if keycode == AKEYCODE_DPAD_UP:
+            return PAD_UP
+        if keycode == AKEYCODE_DPAD_DOWN:
+            return PAD_DOWN
+        if keycode == AKEYCODE_DPAD_LEFT:
+            return PAD_LEFT
+        if keycode == AKEYCODE_DPAD_RIGHT:
+            return PAD_RIGHT
+    return -1
+
+
+def android_motion_axis_to_pad_axis(android_axis: Int32) -> Int:
+    """Maps Android `AMOTION_EVENT_AXIS_*` constants to Flint `PAD_AXIS_*` indices (#035)."""
+    if android_axis == AMOTION_EVENT_AXIS_X:
+        return PAD_AXIS_LEFT_X
+    if android_axis == AMOTION_EVENT_AXIS_Y:
+        return PAD_AXIS_LEFT_Y
+    if android_axis == AMOTION_EVENT_AXIS_Z:
+        return PAD_AXIS_RIGHT_X
+    if android_axis == AMOTION_EVENT_AXIS_RZ:
+        return PAD_AXIS_RIGHT_Y
+    if android_axis == AMOTION_EVENT_AXIS_LTRIGGER or android_axis == AMOTION_EVENT_AXIS_BRAKE:
+        return PAD_AXIS_LT
+    if android_axis == AMOTION_EVENT_AXIS_RTRIGGER or android_axis == AMOTION_EVENT_AXIS_GAS:
+        return PAD_AXIS_RT
+    if android_axis == AMOTION_EVENT_AXIS_HAT_X:
+        return PAD_AXIS_DPAD_X
+    if android_axis == AMOTION_EVENT_AXIS_HAT_Y:
+        return PAD_AXIS_DPAD_Y
+    return -1
+
+
+def apply_android_gamepad_axis(
+    mut input: InputState,
+    slot: Int,
+    android_axis: Int32,
+    value: Float32,
+) -> Bool:
+    """Applies one Android `AMotionEvent_getAxisValue` sample to `InputState.pads[slot]` (#035)."""
+    if slot < 0 or slot >= MAX_PADS or slot >= len(input.pads):
+        return False
+    var pad_axis = android_motion_axis_to_pad_axis(android_axis)
+    if pad_axis < 0:
+        return False
+    var safe_v = value if isfinite(value) else Float32(0.0)
+    var raw: Int
+    if pad_axis == PAD_AXIS_LT or pad_axis == PAD_AXIS_RT:
+        raw = Int(max(Float32(0.0), min(Float32(1.0), safe_v)) * Float32(32767.0))
+    else:
+        raw = Int(max(Float32(-1.0), min(Float32(1.0), safe_v)) * Float32(32767.0))
+    var dz_l = input.deadzone_left
+    var dz_r = input.deadzone_right
+    ref pad = input.pads[slot]
+    pad.connected = True
+    pad.apply_event_with(2, pad_axis, raw, input.pad_map, input.toggle_pads, dz_l, dz_r)
+    return True
+
+
+def apply_android_gamepad_button(
+    mut input: InputState,
+    slot: Int,
+    keycode: Int,
+    down: Bool,
+    include_dpad: Bool = False,
+) -> Bool:
+    """Applies one Android `AKeyEvent` gamepad button to `InputState.pads[slot]` (#035)."""
+    if slot < 0 or slot >= MAX_PADS or slot >= len(input.pads):
+        return False
+    var ctrl = android_keycode_to_pad_control(keycode, include_dpad=include_dpad)
+    if ctrl < 0:
+        return False
+    ref pad = input.pads[slot]
+    pad.connected = True
+    pad.set_mapped(ctrl, down, input.pad_map, input.toggle_pads)
+    return True
+
+
 def _parse_int_from_ascii(data: List[UInt8]) -> Int:
     var sign = 1
     var val = 0
@@ -820,6 +996,7 @@ struct AndroidWindow(WindowBackend):
     var pending_key_down: List[Bool]
     var pending_text_bytes: List[UInt8]
     var pending_delete_backwards: Int
+    var pending_gamepad_events: List[AndroidGamepadEvent]
     var last_accel_x: Float32
     var last_accel_y: Float32
     var last_accel_z: Float32
@@ -845,6 +1022,7 @@ struct AndroidWindow(WindowBackend):
     var fn_iq_pre_dispatch: Int
     var fn_iq_finish_event: Int
     var fn_ie_get_type: Int
+    var fn_ie_get_source: Int
     var fn_me_get_action: Int
     var fn_me_get_ptr_count: Int
     var fn_me_get_ptr_id: Int
@@ -852,6 +1030,7 @@ struct AndroidWindow(WindowBackend):
     var fn_me_get_y: Int
     var fn_me_get_pressure: Int
     var fn_me_get_size: Int
+    var fn_me_get_axis_value: Int
     var fn_ke_get_action: Int
     var fn_ke_get_keycode: Int
     var fn_ke_get_meta_state: Int
@@ -879,6 +1058,10 @@ struct AndroidWindow(WindowBackend):
     var resize_event_count: Int
     var jni_clipboard_get_count: Int
     var jni_clipboard_set_count: Int
+    var jni_vibrator_dispatch_count: Int
+    var last_rumble_low: Float32
+    var last_rumble_high: Float32
+    var last_rumble_duration_ms: Int
 
     def __init__(out self):
         self.lib_android = 0
@@ -909,6 +1092,7 @@ struct AndroidWindow(WindowBackend):
         self.pending_key_down = List[Bool]()
         self.pending_text_bytes = List[UInt8]()
         self.pending_delete_backwards = 0
+        self.pending_gamepad_events = List[AndroidGamepadEvent]()
         self.last_accel_x = 0.0
         self.last_accel_y = 0.0
         self.last_accel_z = 9.81
@@ -932,6 +1116,7 @@ struct AndroidWindow(WindowBackend):
         self.fn_iq_pre_dispatch = 0
         self.fn_iq_finish_event = 0
         self.fn_ie_get_type = 0
+        self.fn_ie_get_source = 0
         self.fn_me_get_action = 0
         self.fn_me_get_ptr_count = 0
         self.fn_me_get_ptr_id = 0
@@ -939,6 +1124,7 @@ struct AndroidWindow(WindowBackend):
         self.fn_me_get_y = 0
         self.fn_me_get_pressure = 0
         self.fn_me_get_size = 0
+        self.fn_me_get_axis_value = 0
         self.fn_ke_get_action = 0
         self.fn_ke_get_keycode = 0
         self.fn_ke_get_meta_state = 0
@@ -966,6 +1152,10 @@ struct AndroidWindow(WindowBackend):
         self.resize_event_count = 0
         self.jni_clipboard_get_count = 0
         self.jni_clipboard_set_count = 0
+        self.jni_vibrator_dispatch_count = 0
+        self.last_rumble_low = Float32(0.0)
+        self.last_rumble_high = Float32(0.0)
+        self.last_rumble_duration_ms = 0
 
     def __moveinit__(out self, deinit existing: Self):
         self.lib_android = existing.lib_android
@@ -996,6 +1186,7 @@ struct AndroidWindow(WindowBackend):
         self.pending_key_down = existing.pending_key_down^
         self.pending_text_bytes = existing.pending_text_bytes^
         self.pending_delete_backwards = existing.pending_delete_backwards
+        self.pending_gamepad_events = existing.pending_gamepad_events^
         self.last_accel_x = existing.last_accel_x
         self.last_accel_y = existing.last_accel_y
         self.last_accel_z = existing.last_accel_z
@@ -1019,6 +1210,7 @@ struct AndroidWindow(WindowBackend):
         self.fn_iq_pre_dispatch = existing.fn_iq_pre_dispatch
         self.fn_iq_finish_event = existing.fn_iq_finish_event
         self.fn_ie_get_type = existing.fn_ie_get_type
+        self.fn_ie_get_source = existing.fn_ie_get_source
         self.fn_me_get_action = existing.fn_me_get_action
         self.fn_me_get_ptr_count = existing.fn_me_get_ptr_count
         self.fn_me_get_ptr_id = existing.fn_me_get_ptr_id
@@ -1026,6 +1218,7 @@ struct AndroidWindow(WindowBackend):
         self.fn_me_get_y = existing.fn_me_get_y
         self.fn_me_get_pressure = existing.fn_me_get_pressure
         self.fn_me_get_size = existing.fn_me_get_size
+        self.fn_me_get_axis_value = existing.fn_me_get_axis_value
         self.fn_ke_get_action = existing.fn_ke_get_action
         self.fn_ke_get_keycode = existing.fn_ke_get_keycode
         self.fn_ke_get_meta_state = existing.fn_ke_get_meta_state
@@ -1053,6 +1246,10 @@ struct AndroidWindow(WindowBackend):
         self.resize_event_count = existing.resize_event_count
         self.jni_clipboard_get_count = existing.jni_clipboard_get_count
         self.jni_clipboard_set_count = existing.jni_clipboard_set_count
+        self.jni_vibrator_dispatch_count = existing.jni_vibrator_dispatch_count
+        self.last_rumble_low = existing.last_rumble_low
+        self.last_rumble_high = existing.last_rumble_high
+        self.last_rumble_duration_ms = existing.last_rumble_duration_ms
         existing.lib_android = 0
         existing.sensor_queue_ptr = 0
         existing.input_queue_ptr = 0
@@ -1081,6 +1278,7 @@ struct AndroidWindow(WindowBackend):
         self.fn_iq_pre_dispatch = dl_sym(self.lib_android, "AInputQueue_preDispatchEvent")
         self.fn_iq_finish_event = dl_sym(self.lib_android, "AInputQueue_finishEvent")
         self.fn_ie_get_type = dl_sym(self.lib_android, "AInputEvent_getType")
+        self.fn_ie_get_source = dl_sym(self.lib_android, "AInputEvent_getSource")
         self.fn_me_get_action = dl_sym(self.lib_android, "AMotionEvent_getAction")
         self.fn_me_get_ptr_count = dl_sym(self.lib_android, "AMotionEvent_getPointerCount")
         self.fn_me_get_ptr_id = dl_sym(self.lib_android, "AMotionEvent_getPointerId")
@@ -1088,6 +1286,7 @@ struct AndroidWindow(WindowBackend):
         self.fn_me_get_y = dl_sym(self.lib_android, "AMotionEvent_getY")
         self.fn_me_get_pressure = dl_sym(self.lib_android, "AMotionEvent_getPressure")
         self.fn_me_get_size = dl_sym(self.lib_android, "AMotionEvent_getSize")
+        self.fn_me_get_axis_value = dl_sym(self.lib_android, "AMotionEvent_getAxisValue")
         self.fn_ke_get_action = dl_sym(self.lib_android, "AKeyEvent_getAction")
         self.fn_ke_get_keycode = dl_sym(self.lib_android, "AKeyEvent_getKeyCode")
         self.fn_ke_get_meta_state = dl_sym(self.lib_android, "AKeyEvent_getMetaState")
@@ -1529,7 +1728,31 @@ struct AndroidWindow(WindowBackend):
                     continue
             var handled = Int32(0)
             var ev_type = Pointer(to=self.fn_ie_get_type).unsafe_bitcast[GetTypeFn]()[unsafe_offset=0](ev_ptr)
-            if ev_type == AINPUT_EVENT_TYPE_MOTION and self.fn_me_get_action != 0 and self.fn_me_get_ptr_count != 0:
+            var ev_source = (
+                Pointer(to=self.fn_ie_get_source).unsafe_bitcast[GetTypeFn]()[unsafe_offset=0](ev_ptr)
+                if self.fn_ie_get_source != 0
+                else Int32(0)
+            )
+            var is_joystick_motion = (ev_source & AINPUT_SOURCE_JOYSTICK) == AINPUT_SOURCE_JOYSTICK
+            if ev_type == AINPUT_EVENT_TYPE_MOTION and is_joystick_motion and self.fn_me_get_axis_value != 0:
+                comptime MotionAxisFn = def(UInt64, Int32, Int) thin abi("C") -> Float32
+                var axes_to_poll = Array[Int32, 8](fill=Int32(0))
+                axes_to_poll[0] = AMOTION_EVENT_AXIS_X
+                axes_to_poll[1] = AMOTION_EVENT_AXIS_Y
+                axes_to_poll[2] = AMOTION_EVENT_AXIS_Z
+                axes_to_poll[3] = AMOTION_EVENT_AXIS_RZ
+                axes_to_poll[4] = AMOTION_EVENT_AXIS_LTRIGGER
+                axes_to_poll[5] = AMOTION_EVENT_AXIS_RTRIGGER
+                axes_to_poll[6] = AMOTION_EVENT_AXIS_HAT_X
+                axes_to_poll[7] = AMOTION_EVENT_AXIS_HAT_Y
+                for ai in range(8):
+                    var ax_code = axes_to_poll[ai]
+                    var ax_val = Pointer(to=self.fn_me_get_axis_value).unsafe_bitcast[MotionAxisFn]()[unsafe_offset=0](
+                        ev_ptr, ax_code, 0
+                    )
+                    self.pending_gamepad_events.append(AndroidGamepadEvent(0, True, ax_code, ax_val, False))
+                handled = Int32(1)
+            elif ev_type == AINPUT_EVENT_TYPE_MOTION and self.fn_me_get_action != 0 and self.fn_me_get_ptr_count != 0:
                 var raw_act = Pointer(to=self.fn_me_get_action).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr)
                 var act = raw_act & AMOTION_EVENT_ACTION_MASK
                 var act_idx = Int((raw_act >> AMOTION_EVENT_ACTION_POINTER_INDEX_SHIFT) & 0xFF)
@@ -1562,6 +1785,15 @@ struct AndroidWindow(WindowBackend):
             elif ev_type == AINPUT_EVENT_TYPE_KEY and self.fn_ke_get_action != 0 and self.fn_ke_get_keycode != 0:
                 var kact = Pointer(to=self.fn_ke_get_action).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr)
                 var kcode = Int(Pointer(to=self.fn_ke_get_keycode).unsafe_bitcast[MotionI32Fn]()[unsafe_offset=0](ev_ptr))
+                var from_gamepad = (
+                    (ev_source & AINPUT_SOURCE_GAMEPAD) == AINPUT_SOURCE_GAMEPAD
+                    or (ev_source & AINPUT_SOURCE_DPAD) == AINPUT_SOURCE_DPAD
+                )
+                if android_keycode_to_pad_control(kcode, include_dpad=from_gamepad) >= 0:
+                    self.pending_gamepad_events.append(
+                        AndroidGamepadEvent(0, False, Int32(kcode), Float32(0.0), kact == AKEY_EVENT_ACTION_DOWN)
+                    )
+                    handled = Int32(1)
                 var flint_k = android_keycode_to_flint_key(kcode)
                 if flint_k >= 0:
                     self.pending_keys.append(flint_k)
@@ -1664,6 +1896,14 @@ struct AndroidWindow(WindowBackend):
             input.set_key(self.pending_keys[i], self.pending_key_down[i])
         self.pending_keys.clear()
         self.pending_key_down.clear()
+
+        for i in range(len(self.pending_gamepad_events)):
+            var ge = self.pending_gamepad_events[i]
+            if ge.is_axis:
+                _ = apply_android_gamepad_axis(input, ge.slot, ge.code, ge.value)
+            else:
+                _ = apply_android_gamepad_button(input, ge.slot, Int(ge.code), ge.down, include_dpad=True)
+        self.pending_gamepad_events.clear()
 
         if len(self.pending_text_bytes) > 0:
             var txt = String(unsafe_from_utf8=self.pending_text_bytes)
@@ -2150,6 +2390,102 @@ struct AndroidWindow(WindowBackend):
         """Queues Android IME `deleteSurroundingText` / backspace events (#032)."""
         if count > 0:
             self.pending_delete_backwards += count
+
+    def inject_gamepad_axis(mut self, android_axis: Int32, value: Float32, slot: Int = 0):
+        """Queues an Android `AMotionEvent` gamepad axis sample for delivery on next `poll_events` (#035)."""
+        self.pending_gamepad_events.append(AndroidGamepadEvent(slot, True, android_axis, value, False))
+
+    def inject_gamepad_button(mut self, keycode: Int, down: Bool, slot: Int = 0):
+        """Queues an Android `AKeyEvent` gamepad button transition for delivery on next `poll_events` (#035)."""
+        self.pending_gamepad_events.append(AndroidGamepadEvent(slot, False, Int32(keycode), Float32(0.0), down))
+
+    def set_gamepad_rumble(mut self, low: Float32, high: Float32, duration_ms: Int = 150) -> Bool:
+        """Triggers Android haptic feedback via JNI `Context.getSystemService("vibrator")` ->
+        `VibrationEffect.createOneShot(duration_ms, amplitude)` (API 26+) with `Vibrator.vibrate(long)`
+        fallback and `Vibrator.cancel()` when intensity/duration is 0 (#035)."""
+        var c_low = max(Float32(0.0), min(Float32(1.0), low)) if isfinite(low) else Float32(0.0)
+        var c_high = max(Float32(0.0), min(Float32(1.0), high)) if isfinite(high) else Float32(0.0)
+        var c_dur = max(0, min(5000, duration_ms))
+        self.last_rumble_low = c_low
+        self.last_rumble_high = c_high
+        self.last_rumble_duration_ms = c_dur
+        var strength = max(c_low, c_high)
+        if self.contract.java_vm_ptr == 0 or self.activity_clazz_ptr == 0:
+            return False
+        var att = _jni_attach_current_thread(self.contract.java_vm_ptr)
+        var env = att[0]
+        var did_attach = att[1]
+        self.jni_last_attached = did_attach
+        var dispatched = False
+        if env != 0:
+            var env_vtbl = _jni_vtbl_ptr(env)
+            if env_vtbl != 0:
+                var act_cls = _jni_get_object_class(env, env_vtbl, self.activity_clazz_ptr)
+                var mid_get_svc = _jni_get_method_id(
+                    env, env_vtbl, act_cls, "getSystemService", "(Ljava/lang/String;)Ljava/lang/Object;"
+                )
+                var svc_name = _jni_new_string_utf(env, env_vtbl, "vibrator")
+                var svc_args = List[Int64](length=1, fill=Int64(svc_name))
+                var vib = _jni_call_obj_a(
+                    env, env_vtbl, self.activity_clazz_ptr, mid_get_svc, Int(svc_args.unsafe_ptr())
+                )
+                _ = len(svc_args)
+                if vib != 0:
+                    var vib_cls = _jni_get_object_class(env, env_vtbl, vib)
+                    if c_dur <= 0 or strength <= Float32(1.0e-4):
+                        var mid_cancel = _jni_get_method_id(env, env_vtbl, vib_cls, "cancel", "()V")
+                        if _jni_call_void_a(env, env_vtbl, vib, mid_cancel, 0):
+                            dispatched = True
+                    else:
+                        var amp = max(1, min(255, Int(strength * Float32(255.0) + Float32(0.5))))
+                        var used_effect = False
+                        if self.contract.api_level >= 26:
+                            var ve_cls = _jni_find_class(env, env_vtbl, "android/os/VibrationEffect")
+                            if ve_cls != 0:
+                                var mid_one = _jni_get_static_method_id(
+                                    env,
+                                    env_vtbl,
+                                    ve_cls,
+                                    "createOneShot",
+                                    "(JI)Landroid/os/VibrationEffect;",
+                                )
+                                var one_args = List[Int64](length=2, fill=Int64(0))
+                                one_args[0] = Int64(c_dur)
+                                one_args[1] = Int64(amp)
+                                var effect = _jni_call_static_obj_a(
+                                    env, env_vtbl, ve_cls, mid_one, Int(one_args.unsafe_ptr())
+                                )
+                                _ = len(one_args)
+                                if effect != 0:
+                                    var mid_vib_eff = _jni_get_method_id(
+                                        env,
+                                        env_vtbl,
+                                        vib_cls,
+                                        "vibrate",
+                                        "(Landroid/os/VibrationEffect;)V",
+                                    )
+                                    var eff_args = List[Int64](length=1, fill=Int64(effect))
+                                    if _jni_call_void_a(env, env_vtbl, vib, mid_vib_eff, Int(eff_args.unsafe_ptr())):
+                                        dispatched = True
+                                        used_effect = True
+                                    _ = len(eff_args)
+                                    _jni_del_local(env, env_vtbl, effect)
+                                _jni_del_local(env, env_vtbl, ve_cls)
+                        if not used_effect:
+                            var mid_vib_ms = _jni_get_method_id(env, env_vtbl, vib_cls, "vibrate", "(J)V")
+                            var ms_args = List[Int64](length=1, fill=Int64(c_dur))
+                            if _jni_call_void_a(env, env_vtbl, vib, mid_vib_ms, Int(ms_args.unsafe_ptr())):
+                                dispatched = True
+                            _ = len(ms_args)
+                    _jni_del_local(env, env_vtbl, vib_cls)
+                    _jni_del_local(env, env_vtbl, vib)
+                _jni_clear_exception(env, env_vtbl)
+                _jni_del_local(env, env_vtbl, svc_name)
+                _jni_del_local(env, env_vtbl, act_cls)
+            _jni_detach_if_attached(self.contract.java_vm_ptr, did_attach)
+        if dispatched:
+            self.jni_vibrator_dispatch_count += 1
+        return dispatched
 
     def drain_text_input(mut self) -> String:
         """Drains UTF-8 text committed by Android IME since the last call (#032)."""

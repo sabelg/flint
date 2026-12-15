@@ -61,8 +61,30 @@ from flint.platform.os import (
     OS_TLS_INVALID_KEY,
 )
 from flint.platform.android_window import (
+    AKEYCODE_BUTTON_A,
+    AKEYCODE_BUTTON_B,
+    AKEYCODE_BUTTON_L1,
+    AKEYCODE_BUTTON_R1,
+    AKEYCODE_BUTTON_SELECT,
+    AKEYCODE_BUTTON_START,
+    AKEYCODE_BUTTON_THUMBL,
+    AKEYCODE_BUTTON_THUMBR,
+    AKEYCODE_BUTTON_X,
+    AKEYCODE_BUTTON_Y,
+    AMOTION_EVENT_AXIS_HAT_X,
+    AMOTION_EVENT_AXIS_HAT_Y,
+    AMOTION_EVENT_AXIS_LTRIGGER,
+    AMOTION_EVENT_AXIS_RTRIGGER,
+    AMOTION_EVENT_AXIS_RZ,
+    AMOTION_EVENT_AXIS_X,
+    AMOTION_EVENT_AXIS_Y,
+    AMOTION_EVENT_AXIS_Z,
     AndroidWindow,
     android_keycode_to_flint_key,
+    android_keycode_to_pad_control,
+    android_motion_axis_to_pad_axis,
+    apply_android_gamepad_axis,
+    apply_android_gamepad_button,
     ANativeActivity_onCreate,
     android_bridge_reset,
     flint_android_on_window_insets_ime,
@@ -379,6 +401,15 @@ from flint.platform.input import (
     PAD_AXIS_RT,
     PAD_AXIS_LEFT_X,
     PAD_AXIS_LEFT_Y,
+    PAD_AXIS_RIGHT_X,
+    PAD_AXIS_RIGHT_Y,
+    PAD_AXIS_DPAD_X,
+    PAD_AXIS_DPAD_Y,
+    PAD_RB,
+    PAD_LEFT_STICK,
+    PAD_RIGHT_STICK,
+    PAD_LEFT,
+    PAD_RIGHT,
     identity_map,
 )
 from flint.physics.bvh import Bvh8MeshCollider
@@ -541,7 +572,12 @@ from flint.platform.logind import (
     LogindDeviceEvent,
 )
 from flint.platform.macos_audio import MacOsAudio, MacOsAudioUnitSink, macos_parse_coreaudio_device_id
-from flint.platform.macos_window import CocoaWindow
+from flint.platform.macos_window import (
+    AppleGameControllerHub,
+    AppleGamepadSnapshot,
+    CocoaWindow,
+    apply_apple_gamepad_snapshot,
+)
 from flint.platform.traits import (
     AudioBackend,
     LIFECYCLE_PAUSE,
@@ -7376,6 +7412,163 @@ def test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y() raises:
             assert_equal(a[si], b[si])
 
 
+def test_v19b_apple_android_gamepad_haptics_and_coreaudio_fsiz() raises:
+    """Verifies v19-B (#031, #032, #035): Apple GameController/CoreHaptics snapshot & rumble
+    helpers on macOS/iOS, Android AInputEvent gamepad axis/button decoding & Vibrator JNI helper,
+    iOS orientation/scale consume_swapchain_recreate, and CoreAudio buffer frame size wiring."""
+    # 1. (#035) Apple GameController snapshot mapping (Y-axis inversion, sticks, triggers, dpad, buttons)
+    var inp = InputState()
+    inp.begin_frame()
+    var snap = AppleGamepadSnapshot()
+    snap.connected = True
+    snap.left_x = Float32(0.85)
+    snap.left_y = Float32(0.90)   # Apple Y+ = up -> Flint PAD_AXIS_LEFT_Y < 0 (PAD_STICK_UP)
+    snap.right_x = Float32(-0.75)
+    snap.right_y = Float32(-0.80) # Apple Y- = down -> Flint PAD_AXIS_RIGHT_Y > 0
+    snap.left_trigger = Float32(0.65)
+    snap.right_trigger = Float32(0.95)
+    snap.dpad_x = Float32(-1.0)
+    snap.dpad_y = Float32(1.0)    # Apple dpad Y+ = up -> Flint PAD_UP
+    snap.button_a = True
+    snap.button_x = True
+    snap.left_shoulder = True
+    snap.right_shoulder = True
+    snap.button_menu = True
+    snap.button_options = True
+    snap.left_thumbstick_btn = True
+    snap.right_thumbstick_btn = True
+    apply_apple_gamepad_snapshot(snap, inp, 0)
+    assert_true(inp.pads[0].connected)
+    assert_true(inp.pads[0].axes[PAD_AXIS_LEFT_X] > Float32(0.5))
+    assert_true(inp.pads[0].axes[PAD_AXIS_LEFT_Y] < Float32(-0.5))
+    assert_true(inp.pads[0].axes[PAD_AXIS_RIGHT_X] < Float32(-0.4))
+    assert_true(inp.pads[0].axes[PAD_AXIS_RIGHT_Y] > Float32(0.4))
+    assert_true(inp.pads[0].axes[PAD_AXIS_LT] > Float32(0.6))
+    assert_true(inp.pads[0].axes[PAD_AXIS_RT] > Float32(0.9))
+    assert_true(inp.pads[0].down[PAD_STICK_UP])
+    assert_true(inp.pads[0].down[PAD_STICK_RIGHT])
+    assert_true(inp.pads[0].down[PAD_UP])
+    assert_true(inp.pads[0].down[PAD_LEFT])
+    assert_true(inp.pads[0].down[PAD_A])
+    assert_true(inp.pads[0].down[PAD_X])
+    assert_true(inp.pads[0].down[PAD_LB])
+    assert_true(inp.pads[0].down[PAD_RB])
+    assert_true(inp.pads[0].down[PAD_LT])
+    assert_true(inp.pads[0].down[PAD_RT])
+    assert_true(inp.pads[0].down[PAD_START])
+    assert_true(inp.pads[0].down[PAD_BACK])
+    assert_true(inp.pads[0].down[PAD_LEFT_STICK])
+    assert_true(inp.pads[0].down[PAD_RIGHT_STICK])
+
+    # Disconnecting clears pad cleanly
+    apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), inp, 0)
+    assert_false(inp.pads[0].connected)
+    assert_false(inp.pads[0].down[PAD_A])
+
+    # 2. (#035) AppleGameControllerHub + CocoaWindow + IosWindow dual-motor rumble state & clamping
+    var hub = AppleGameControllerHub()
+    assert_true(hub.set_rumble(Float32(0.75), Float32(0.35), 180, slot=0))
+    assert_true(abs(hub.rumble_low[0] - Float32(0.75)) < Float32(1e-4))
+    assert_true(abs(hub.rumble_high[0] - Float32(0.35)) < Float32(1e-4))
+    assert_equal(hub.rumble_duration_ms[0], 180)
+    assert_equal(hub.rumble_dispatch_count, 1)
+    assert_false(hub.set_rumble(Float32(0.5), Float32(0.5), 100, slot=99))
+    hub.shutdown()
+
+    var cw = CocoaWindow()
+    assert_true(cw.set_gamepad_rumble(Float32(1.5), Float32(-0.2), 250, slot=0))
+    assert_true(abs(cw.game_controllers.rumble_low[0] - Float32(1.0)) < Float32(1e-4))
+    assert_true(abs(cw.game_controllers.rumble_high[0]) < Float32(1e-4))
+    cw.shutdown()
+
+    var iw = IosWindow()
+    _ = iw.initialize(1179, 2556)
+    assert_true(iw.set_gamepad_rumble(Float32(0.4), Float32(0.8), 120, slot=0))
+    assert_equal(iw.game_controllers.rumble_dispatch_count, 1)
+
+    # 3. (#032) IosWindow orientation / scale change triggers consume_swapchain_recreate once
+    assert_false(iw.consume_swapchain_recreate())
+    assert_true(iw.on_bounds_or_scale_changed(852.0, 393.0, Float32(3.0)))
+    assert_equal(iw.width, 2556)
+    assert_equal(iw.height, 1179)
+    assert_true(abs(iw.scale_factor - Float32(3.0)) < Float32(1e-4))
+    assert_true(iw.consume_swapchain_recreate())
+    assert_false(iw.consume_swapchain_recreate())
+    assert_true(iw.on_bounds_or_scale_changed(852.0, 393.0, Float32(2.0)))
+    assert_equal(iw.width, 1704)
+    assert_equal(iw.height, 786)
+    assert_true(abs(iw.scale_factor - Float32(2.0)) < Float32(1e-4))
+    assert_true(iw.consume_swapchain_recreate())
+    iw.shutdown()
+
+    # 4. (#035) Android AInputEvent gamepad axis/button decoding & Vibrator JNI helper
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_A), PAD_A)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_B), PAD_B)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_X), PAD_X)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_Y), PAD_Y)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_L1), PAD_LB)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_R1), PAD_RB)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_START), PAD_START)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_SELECT), PAD_BACK)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_THUMBL), PAD_LEFT_STICK)
+    assert_equal(android_keycode_to_pad_control(AKEYCODE_BUTTON_THUMBR), PAD_RIGHT_STICK)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_X), PAD_AXIS_LEFT_X)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_Y), PAD_AXIS_LEFT_Y)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_Z), PAD_AXIS_RIGHT_X)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_RZ), PAD_AXIS_RIGHT_Y)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_LTRIGGER), PAD_AXIS_LT)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_RTRIGGER), PAD_AXIS_RT)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_HAT_X), PAD_AXIS_DPAD_X)
+    assert_equal(android_motion_axis_to_pad_axis(AMOTION_EVENT_AXIS_HAT_Y), PAD_AXIS_DPAD_Y)
+
+    var aw = AndroidWindow()
+    _ = aw.initialize(1080, 2400)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_X, Float32(-0.9), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_Y, Float32(0.85), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_Z, Float32(0.7), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_RZ, Float32(-0.6), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_LTRIGGER, Float32(0.8), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_RTRIGGER, Float32(0.9), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_HAT_X, Float32(1.0), slot=1)
+    aw.inject_gamepad_axis(AMOTION_EVENT_AXIS_HAT_Y, Float32(-1.0), slot=1)
+    aw.inject_gamepad_button(AKEYCODE_BUTTON_B, True, slot=1)
+    aw.inject_gamepad_button(AKEYCODE_BUTTON_R1, True, slot=1)
+    aw.inject_gamepad_button(AKEYCODE_BUTTON_START, True, slot=1)
+    var and_inp = InputState()
+    and_inp.begin_frame()
+    aw.poll_events(and_inp)
+    assert_true(and_inp.pads[1].connected)
+    assert_true(and_inp.pads[1].axes[PAD_AXIS_LEFT_X] < Float32(-0.5))
+    assert_true(and_inp.pads[1].axes[PAD_AXIS_LEFT_Y] > Float32(0.5))
+    assert_true(and_inp.pads[1].down[PAD_STICK_LEFT])
+    assert_true(and_inp.pads[1].down[PAD_STICK_DOWN])
+    assert_true(and_inp.pads[1].down[PAD_RIGHT])
+    assert_true(and_inp.pads[1].down[PAD_UP])
+    assert_true(and_inp.pads[1].down[PAD_LT])
+    assert_true(and_inp.pads[1].down[PAD_RT])
+    assert_true(and_inp.pads[1].down[PAD_B])
+    assert_true(and_inp.pads[1].down[PAD_RB])
+    assert_true(and_inp.pads[1].down[PAD_START])
+    assert_true(apply_android_gamepad_axis(and_inp, 2, AMOTION_EVENT_AXIS_X, Float32(0.8)))
+    assert_true(apply_android_gamepad_button(and_inp, 2, AKEYCODE_BUTTON_A, True))
+    assert_true(and_inp.pads[2].down[PAD_A])
+
+    # Vibrator JNI helper safely records clamped rumble & returns False when no JavaVM is attached
+    assert_false(aw.set_gamepad_rumble(Float32(0.8), Float32(0.4), 200))
+    assert_true(abs(aw.last_rumble_low - Float32(0.8)) < Float32(1e-4))
+    assert_true(abs(aw.last_rumble_high - Float32(0.4)) < Float32(1e-4))
+    assert_equal(aw.last_rumble_duration_ms, 200)
+    aw.shutdown()
+
+    # 5. (#031) MacOsAudioUnitSink wires configure_coreaudio_buffer_frame_size in open()
+    var ca_sink = MacOsAudioUnitSink()
+    assert_false(ca_sink.buffer_frame_size_configured)
+    _ = ca_sink.open(sample_rate=48000, quantum_frames=256)
+    assert_equal(ca_sink.quantum_frames, 256)
+    ca_sink.close()
+    assert_false(ca_sink.buffer_frame_size_configured)
+
+
 def main() raises:
     test_audio_clip_memory_lifetime()
     var t_start = get_time()
@@ -7431,6 +7624,8 @@ def main() raises:
     print("[PASS] (w) v13-B CVar Archive (cvars.cfg), Shift-Aware DevConsole, HUD A11y/Locale, Android JNI IME + WindowInsets, iOS UIKeyInput + ProMotion CADisplayLink & Unrender Fit Improvements")
     test_v14e_opus_wasm_audiodeck_voip_mixgraph_and_a11y()
     print("[PASS] (x) v14-E RFC 6716 Opus TOC/Scratch/Cross-Page/FlpkVerifiedReader, Real WASM LUFS/RMS/Voice, Lock-Free AudioDeck Mask, allow_atspi2, CompiledMixGraph/Pinna Bypass & VOIP Ordered Decode")
+    test_v19b_apple_android_gamepad_haptics_and_coreaudio_fsiz()
+    print("[PASS] (y) v19-B Apple GameController/CoreHaptics, Android AInputEvent Gamepad/Vibrator JNI, iOS Swapchain Recreate & CoreAudio Buffer Frame Size")
     var elapsed = get_time() - t_start
     print("ALL FLINT V5 TRACK 4 TESTS PASSED in", elapsed, "s")
     assert_true(elapsed < 10.0)

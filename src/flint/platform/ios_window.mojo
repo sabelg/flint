@@ -13,10 +13,16 @@ and invokes Objective-C selectors directly through `objc_msgSend`:
 """
 from std.ffi import _Global
 from std.atomic import Atomic, Ordering
-from std.math import max, min
+from std.math import abs, max, min
 from std.sys.info import CompilationTarget
 from flint.platform.audio import configure_ios_audio_session, set_audio_session_active
 from flint.platform.dynlib import dl_close, dl_open, dl_sym
+from flint.platform.macos_window import (
+    AppleGameControllerHub,
+    AppleGamepadSnapshot,
+    CocoaSize,
+    apply_apple_gamepad_snapshot,
+)
 from flint.platform.input import (
     InputState,
     TOUCH_PHASE_BEGAN,
@@ -680,6 +686,10 @@ struct IosWindow(WindowBackend):
     var width: Int
     var height: Int
     var backing_scale: Float32
+    var scale_factor: Float32
+    var swapchain_recreate_needed: Bool
+    var resize_event_count: Int
+    var game_controllers: AppleGameControllerHub
     var close_requested: Bool
     var paused: Bool
     var focused: Bool
@@ -742,6 +752,10 @@ struct IosWindow(WindowBackend):
         self.width = 1179
         self.height = 2556
         self.backing_scale = Float32(3.0)
+        self.scale_factor = Float32(3.0)
+        self.swapchain_recreate_needed = False
+        self.resize_event_count = 0
+        self.game_controllers = AppleGameControllerHub()
         self.close_requested = False
         self.paused = False
         self.focused = True
@@ -804,6 +818,10 @@ struct IosWindow(WindowBackend):
         self.width = existing.width
         self.height = existing.height
         self.backing_scale = existing.backing_scale
+        self.scale_factor = existing.scale_factor
+        self.swapchain_recreate_needed = existing.swapchain_recreate_needed
+        self.resize_event_count = existing.resize_event_count
+        self.game_controllers = existing.game_controllers^
         self.close_requested = existing.close_requested
         self.paused = existing.paused
         self.focused = existing.focused
@@ -1276,17 +1294,119 @@ struct IosWindow(WindowBackend):
         backing_scale: Float32 = 3.0,
     ):
         """Binds an existing UIKit `UIWindow`/`UIView`/`CAMetalLayer` host (e.g. from `UIApplicationDelegate`)."""
+        var prev_w = self.width
+        var prev_h = self.height
+        var prev_s = self.backing_scale
         self.contract.ui_window_ptr = ui_window_ptr
         self.contract.ui_view_ptr = ui_view_ptr
         self.contract.ca_metal_layer_ptr = ca_metal_layer_ptr
-        self.backing_scale = max(Float32(1.0), backing_scale)
+        self.backing_scale = max(Float32(1.0), min(Float32(4.0), backing_scale))
+        self.scale_factor = self.backing_scale
         self.contract.backing_scale = self.backing_scale
         if width > 0:
             self.width = width
         if height > 0:
             self.height = height
+        if self.initialized and (
+            self.width != prev_w
+            or self.height != prev_h
+            or abs(self.backing_scale - prev_s) > Float32(1.0e-3)
+        ):
+            self.swapchain_recreate_needed = True
+            self.resize_event_count += 1
         if ca_metal_layer_ptr != 0:
             self.push_lifecycle_event(LIFECYCLE_SURFACE_RESTORED, self.width, self.height)
+
+    def on_bounds_or_scale_changed(
+        mut self,
+        width_pt: Float64,
+        height_pt: Float64,
+        new_scale: Float32 = 0.0,
+    ) -> Bool:
+        """Applies a `UIWindow`/`UIView`/`CAMetalLayer` orientation/resize or `contentScaleFactor`
+        change, updating `width`/`height`/`scale_factor` and flagging `swapchain_recreate_needed` (#032)."""
+        if width_pt <= Float64(0.0) or height_pt <= Float64(0.0):
+            return False
+        var eff_scale = (
+            max(Float32(1.0), min(Float32(4.0), new_scale))
+            if new_scale >= Float32(1.0)
+            else max(Float32(1.0), min(Float32(4.0), self.backing_scale))
+        )
+        var new_w = max(16, Int(width_pt * Float64(eff_scale) + Float64(0.5)))
+        var new_h = max(16, Int(height_pt * Float64(eff_scale) + Float64(0.5)))
+        if (
+            new_w == self.width
+            and new_h == self.height
+            and abs(eff_scale - self.backing_scale) <= Float32(1.0e-3)
+        ):
+            return False
+        self.width = new_w
+        self.height = new_h
+        self.backing_scale = eff_scale
+        self.scale_factor = eff_scale
+        self.contract.backing_scale = eff_scale
+        if self.contract.ca_metal_layer_ptr != 0 and self.fn_msg_send != 0:
+            self._msg1_f64(self.contract.ca_metal_layer_ptr, "setContentsScale:", Float64(eff_scale))
+            var sel_ds = self._sel("setDrawableSize:")
+            if sel_ds != 0:
+                comptime SetSizeFn = def(UInt64, Int, CocoaSize) thin abi("C") -> None
+                Pointer(to=self.fn_msg_send).unsafe_bitcast[SetSizeFn]()[unsafe_offset=0](
+                    self.contract.ca_metal_layer_ptr,
+                    sel_ds,
+                    CocoaSize(Float64(new_w), Float64(new_h)),
+                )
+        self.swapchain_recreate_needed = True
+        self.resize_event_count += 1
+        self.push_lifecycle_event(LIFECYCLE_SURFACE_RESTORED, self.width, self.height, 1)
+        return True
+
+    def sync_drawable_bounds(mut self) -> Bool:
+        """Checks live `UIWindow`/`UIView`/`CAMetalLayer` bounds & `contentScaleFactor` changes (#032)."""
+        if self.fn_msg_send == 0 or self.uikit_lib == 0:
+            return self.swapchain_recreate_needed
+        var scale = Float32(self.backing_scale)
+        var target = (
+            self.contract.ui_view_ptr
+            if self.contract.ui_view_ptr != 0
+            else self.contract.ui_window_ptr
+        )
+        if target != 0:
+            var csf = self._msg0_f64(target, "contentScaleFactor")
+            if csf >= Float64(1.0) and csf <= Float64(4.0):
+                scale = Float32(csf)
+        elif self.contract.ca_metal_layer_ptr != 0:
+            var cs = self._msg0_f64(self.contract.ca_metal_layer_ptr, "contentsScale")
+            if cs >= Float64(1.0) and cs <= Float64(4.0):
+                scale = Float32(cs)
+        var bounds_target = (
+            self.contract.ca_metal_layer_ptr
+            if self.contract.ca_metal_layer_ptr != 0
+            else target
+        )
+        if bounds_target != 0:
+            var rect = self._msg0_cgrect(bounds_target, "bounds")
+            if rect.width >= Float64(16.0) and rect.height >= Float64(16.0):
+                _ = self.on_bounds_or_scale_changed(rect.width, rect.height, scale)
+        return self.swapchain_recreate_needed
+
+    def consume_swapchain_recreate(mut self) -> Bool:
+        """Checks `UIWindow`/`CAMetalLayer` bounds & `contentScaleFactor` changes, updates
+        `width`/`height`/`scale_factor`, and returns True once when MoltenVK swapchain recreation
+        is required (#032)."""
+        _ = self.sync_drawable_bounds()
+        var needed = self.swapchain_recreate_needed
+        self.swapchain_recreate_needed = False
+        return needed
+
+    def set_gamepad_rumble(
+        mut self,
+        low: Float32,
+        high: Float32,
+        duration_ms: Int = 150,
+        slot: Int = 0,
+    ) -> Bool:
+        """Dispatches dual-motor rumble to an iOS `GCController` via `CoreHaptics` (#035)."""
+        return self.game_controllers.set_rumble(low, high, duration_ms, slot)
 
     def set_preferred_fps(mut self, fps: Int):
         """Updates `CADisplayLink.preferredFramesPerSecond` and `preferredFrameRateRange`."""
@@ -1539,6 +1659,7 @@ struct IosWindow(WindowBackend):
                     var scale = self._msg0_f64(self.ui_screen, "nativeScale")
                     if scale >= Float64(1.0) and scale <= Float64(4.0):
                         self.backing_scale = Float32(scale)
+                        self.scale_factor = self.backing_scale
                         self.contract.backing_scale = self.backing_scale
                         ios_bridge_bind_objc_runtime(
                             self.fn_sel_reg,
@@ -1646,18 +1767,21 @@ struct IosWindow(WindowBackend):
                         )
                     self.notification_observers_registered = True
             self.refresh_thermal_and_battery()
+            _ = self.game_controllers.initialize()
         return True
 
     def poll_events(mut self, mut input: InputState):
         if self.uikit_lib != 0:
             if not self.objc_responders_registered:
                 _ = self.register_objc_responders()
+            _ = self.sync_drawable_bounds()
             _ = self.refresh_safe_area_insets()
             _ = self.poll_coremotion()
             self.refresh_thermal_and_battery()
             # Apply thermal FPS cap to CADisplayLink (ProMotion range-aware) if attached.
             if self.thermal_state.should_throttle():
                 _ = self.configure_promotion_pacing(self.promotion_enabled)
+        _ = self.game_controllers.poll(input)
         self.sync_objc_responder_bridge()
 
         if len(self.pending_text_bytes) > 0:
@@ -1721,6 +1845,7 @@ struct IosWindow(WindowBackend):
         if sc.vk_swapchain != 0:
             self.width = sc.width
             self.height = sc.height
+            self.swapchain_recreate_needed = False
         else:
             self.last_error = vk.error
         return sc^
@@ -1833,6 +1958,7 @@ struct IosWindow(WindowBackend):
         return self.vkb.visible
 
     def shutdown(mut self):
+        self.game_controllers.shutdown()
         if self.notification_observers_registered and self.app_delegate_instance != 0:
             var nc_cls = self._cls("NSNotificationCenter")
             var center = self._msg0(nc_cls, "defaultCenter") if nc_cls != 0 else UInt64(0)

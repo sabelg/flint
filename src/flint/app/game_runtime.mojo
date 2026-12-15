@@ -49,7 +49,14 @@ from flint.core.console import register_builtin_console_commands
 from flint.core.cvars import CVAR_FLAG_USER_SETTING, CVarRegistry
 from flint.core.jobs import JobPool
 from flint.core.math import Vec3
-from flint.devtools.overlays import FlintDevOverlays
+from flint.devtools.overlays import (
+    FlintDevOverlays,
+    KEY_LEFT_CTRL,
+    KEY_LEFT_SUPER,
+    KEY_RIGHT_CTRL,
+    KEY_RIGHT_SUPER,
+    KEY_V,
+)
 from flint.devtools.tweaks import TweakPanel
 from flint.ecs.world import ParallelCommands, World, comp_hash64
 from flint.gameplay.inventory_save import register_gameplay_codecs
@@ -105,6 +112,7 @@ from flint.platform.traits import (
 from flint.platform.vulkan import SwapchainHandle
 from flint.platform.x11 import X11Window
 from flint.render.aaa_visbuffer import AAA_MAX_BINDLESS, BIND_AAA_BINDLESS_TEX
+from flint.render.font import SdfFont
 from flint.render.material_graph import MaterialAsset
 from flint.render.plugin import RenderPlugin, RenderPluginStateResource, register_render_codecs
 from flint.render.render_world import RENDER_TIER_2_AAA_VISBUFFER_RT, RenderWorld, ScalableRenderer
@@ -445,6 +453,9 @@ struct GamePresentStateResource(Resource, Movable):
     var applied_anisotropy: Int
     var anisotropy_descriptor_rewrites: Int
     var mod_ui_primitives_emitted: Int
+    var dev_overlays_pumped_frames: Int
+    var dev_overlay_primitives_emitted: Int
+    var dev_overlays_consumed_input: Bool
     var vsync_recreations: Int
     var hud_accessibility: HudAccessibilityConfig
     var applied_mouse_sensitivity: Float32
@@ -499,6 +510,9 @@ struct GamePresentStateResource(Resource, Movable):
         self.applied_anisotropy = 8
         self.anisotropy_descriptor_rewrites = 0
         self.mod_ui_primitives_emitted = 0
+        self.dev_overlays_pumped_frames = 0
+        self.dev_overlay_primitives_emitted = 0
+        self.dev_overlays_consumed_input = False
         self.vsync_recreations = 0
         self.hud_accessibility = HudAccessibilityConfig()
         self.applied_mouse_sensitivity = Float32(1.0)
@@ -977,10 +991,18 @@ def _pump_ios_mobile_present(
     var safe_area = st.ios_windows[0].safe_area_insets()
     var thermal = st.ios_windows[0].thermal_power_state()
     var vkb = st.ios_windows[0].vkb
+    var swapchain_recreate = st.ios_windows[0].consume_swapchain_recreate()
     var fb = st.ios_windows[0].framebuffer_size()
     var audio_opt = resources.get_ptr_mut[AudioServer]()
     for i in range(len(events)):
         _consume_lifecycle_transition(events[i], st, renderer, audio_opt)
+    if swapchain_recreate:
+        st.attached = False
+        st.attach_failed = False
+        if renderer.uses_vulkan() and st.ios_windows[0].presents_on_gpu():
+            _ = st.ios_windows[0].detach_vulkan(renderer.gpu_slot[0].vk)
+        if fb[0] > 0 and fb[1] > 0 and (fb[0] != renderer.width or fb[1] != renderer.height):
+            _ = renderer.resize(fb[0], fb[1])
     _sync_mobile_telemetry_and_input(st, renderer, resources, safe_area, thermal, vkb)
     if st.app_paused or st.surface_paused:
         return True
@@ -1449,6 +1471,177 @@ def _sys_emit_mod_ui_overlay(
     _ = emit_mod_ui_overlay_primitives(res_ptr[unsafe_offset=0])
 
 
+def _read_os_clipboard(mut resources: Resources) -> String:
+    """Reads UTF-8 text from the active mobile or desktop OS clipboard (#026)."""
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if st_opt:
+        ref st = st_opt.value()[unsafe_offset=0]
+        if len(st.ios_windows) > 0:
+            return st.ios_windows[0].clipboard_get()
+        if len(st.android_windows) > 0:
+            return st.android_windows[0].clipboard_get()
+    var win_opt = resources.get_ptr_mut[WindowStateResource]()
+    if win_opt:
+        return win_opt.value()[unsafe_offset=0].clipboard_get()
+    return String()
+
+
+def _write_os_clipboard(mut resources: Resources, text: String):
+    """Writes UTF-8 text to the active mobile or desktop OS clipboard (#026)."""
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if st_opt:
+        ref st = st_opt.value()[unsafe_offset=0]
+        if len(st.ios_windows) > 0:
+            st.ios_windows[0].clipboard_set(text)
+            return
+        if len(st.android_windows) > 0:
+            st.android_windows[0].clipboard_set(text)
+            return
+    var win_opt = resources.get_ptr_mut[WindowStateResource]()
+    if win_opt:
+        win_opt.value()[unsafe_offset=0].clipboard_set(text)
+
+
+def pump_dev_overlays_input(mut resources: Resources) -> Bool:
+    """Auto-pumps bound `FlintDevOverlays` and `TweakPanel` keyboard/UTF-8/mouse input and OS
+    clipboard (`Ctrl+C`/`Ctrl+V`), synchronizing dirty tweaks back into `CVarRegistry` (#026/#099)."""
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    if not ov_opt and not tw_opt:
+        return False
+    var cv_opt = resources.get_ptr_mut[CVarRegistry]()
+    if ov_opt:
+        if cv_opt:
+            ov_opt.value()[unsafe_offset=0].bind_cvars(cv_opt.value()[unsafe_offset=0])
+        if tw_opt:
+            ov_opt.value()[unsafe_offset=0].bind_tweaks(tw_opt.value()[unsafe_offset=0])
+    var inp_opt = resources.get_ptr_mut[InputStateResource]()
+    var consumed = False
+    if inp_opt:
+        ref inp = inp_opt.value()[unsafe_offset=0].input
+        if ov_opt:
+            ref ov = ov_opt.value()[unsafe_offset=0]
+            var clip_in = String()
+            if ov.console.open:
+                var ctrl = (
+                    inp.key_down(KEY_LEFT_CTRL)
+                    or inp.key_down(KEY_RIGHT_CTRL)
+                    or inp.key_down(KEY_LEFT_SUPER)
+                    or inp.key_down(KEY_RIGHT_SUPER)
+                )
+                if ctrl and inp.key_pressed(KEY_V):
+                    clip_in = _read_os_clipboard(resources)
+            if cv_opt:
+                consumed = ov.handle_input(inp, cv_opt.value()[unsafe_offset=0], clip_in)
+            else:
+                consumed = ov.handle_input(inp, clip_in)
+            var copied = ov.consume_clipboard_copy()
+            if copied[0]:
+                _write_os_clipboard(resources, copied[1])
+        if tw_opt and not consumed:
+            ref tw = tw_opt.value()[unsafe_offset=0]
+            var win_opt = resources.get_ptr[WindowStateResource]()
+            var rend_opt = resources.get_ptr[ScalableRenderer]()
+            var ptr_scale = Float32(1.0)
+            if win_opt:
+                if win_opt.value()[unsafe_offset=0].width > 0:
+                    tw.canvas_w = win_opt.value()[unsafe_offset=0].width
+                if win_opt.value()[unsafe_offset=0].height > 0:
+                    tw.canvas_h = win_opt.value()[unsafe_offset=0].height
+                ptr_scale = max(Float32(1.0), win_opt.value()[unsafe_offset=0].content_scale)
+            elif rend_opt:
+                if rend_opt.value()[unsafe_offset=0].width > 0:
+                    tw.canvas_w = rend_opt.value()[unsafe_offset=0].width
+                if rend_opt.value()[unsafe_offset=0].height > 0:
+                    tw.canvas_h = rend_opt.value()[unsafe_offset=0].height
+            var tw_used = tw.handle_input(inp, pointer_scale=ptr_scale)
+            if tw_used:
+                consumed = True
+            if ov_opt:
+                ov_opt.value()[unsafe_offset=0].show_cvars = tw.visible
+            if cv_opt:
+                _ = tw.sync_cvars(cv_opt.value()[unsafe_offset=0])
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if st_opt:
+        st_opt.value()[unsafe_offset=0].dev_overlays_pumped_frames += 1
+        st_opt.value()[unsafe_offset=0].dev_overlays_consumed_input = consumed
+    return consumed
+
+
+def emit_dev_overlays_ui_primitives(mut resources: Resources) -> Int:
+    """Projects visible `FlintDevOverlays` and `TweakPanel` overlays into
+    `RenderPluginStateResource.ui_draw_list` (zero work when all overlays are closed, #026/#099)."""
+    var ov_opt = resources.get_ptr_mut[FlintDevOverlays]()
+    var tw_opt = resources.get_ptr_mut[TweakPanel]()
+    if not ov_opt and not tw_opt:
+        return 0
+    var any_visible = False
+    if ov_opt and ov_opt.value()[unsafe_offset=0].has_visible_overlay():
+        any_visible = True
+    if tw_opt and tw_opt.value()[unsafe_offset=0].visible:
+        any_visible = True
+    if not any_visible:
+        return 0
+    var rp_opt = resources.get_ptr_mut[RenderPluginStateResource]()
+    if not rp_opt:
+        return 0
+    ref ui = rp_opt.value()[unsafe_offset=0].ui_draw_list
+    var rend_opt = resources.get_ptr[ScalableRenderer]()
+    var win_opt = resources.get_ptr[WindowStateResource]()
+    var w = 1280
+    var h = 720
+    if rend_opt and rend_opt.value()[unsafe_offset=0].width > 0 and rend_opt.value()[unsafe_offset=0].height > 0:
+        w = rend_opt.value()[unsafe_offset=0].width
+        h = rend_opt.value()[unsafe_offset=0].height
+    elif win_opt and win_opt.value()[unsafe_offset=0].width > 0 and win_opt.value()[unsafe_offset=0].height > 0:
+        w = win_opt.value()[unsafe_offset=0].width
+        h = win_opt.value()[unsafe_offset=0].height
+    var font_slot = -1
+    var font = SdfFont()
+    if rend_opt:
+        ref rend = rend_opt.value()[unsafe_offset=0]
+        for fi in range(len(rend.cpu_ui_fonts)):
+            if len(rend.cpu_ui_fonts[fi].glyphs) > 0 and rend.cpu_ui_fonts[fi].valid:
+                font_slot = fi
+                font = rend.cpu_ui_fonts[fi].copy()
+                break
+    var before = ui.count()
+    if ov_opt:
+        ref ov = ov_opt.value()[unsafe_offset=0]
+        if tw_opt:
+            ov.bind_tweaks(tw_opt.value()[unsafe_offset=0])
+        if ov.show_gpu_inspector and rend_opt and rend_opt.value()[unsafe_offset=0].uses_vulkan():
+            ov.sync_aaa_renderer(rend_opt.value()[unsafe_offset=0].gpu_slot[0])
+        _ = ov.render_ui(ui, w, h, font_slot, font)
+    elif tw_opt and tw_opt.value()[unsafe_offset=0].visible:
+        tw_opt.value()[unsafe_offset=0].render(ui, w, h, font_slot, font)
+    var emitted = max(0, ui.count() - before)
+    var st_opt = resources.get_ptr_mut[GamePresentStateResource]()
+    if st_opt:
+        st_opt.value()[unsafe_offset=0].dev_overlay_primitives_emitted += emitted
+    return emitted
+
+
+def _sys_pump_dev_overlays_input(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    _ = pump_dev_overlays_input(res_ptr[unsafe_offset=0])
+
+
+def _sys_emit_dev_overlays_ui(
+    _world_ptr: Pointer[World, MutAnyOrigin],
+    res_ptr: Pointer[Resources, MutAnyOrigin],
+    _pool_ptr: Pointer[JobPool, MutAnyOrigin],
+    _cmds_ptr: Pointer[ParallelCommands, MutAnyOrigin],
+    _ctx: Int,
+):
+    _ = emit_dev_overlays_ui_primitives(res_ptr[unsafe_offset=0])
+
+
 def _sys_game_present(
     world_ptr: Pointer[World, MutAnyOrigin],
     res_ptr: Pointer[Resources, MutAnyOrigin],
@@ -1812,6 +2005,15 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 _sys_cvar_runtime_sync,
                 exclusive=True,
             )
+        if _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.dev_overlays_input") < 0:
+            var cvar_sync_id = _find_system_id(app, STAGE_PRE_UPDATE, "flint.app.cvar_runtime_sync")
+            _ = app.add_system(
+                STAGE_PRE_UPDATE,
+                "flint.app.dev_overlays_input",
+                _sys_pump_dev_overlays_input,
+                exclusive=True,
+                after_system_id=cvar_sync_id,
+            )
         if _find_system_id(app, STAGE_POST_UPDATE, "flint.app.mod_ui_overlay_emit") < 0:
             var mod_drain_id = _find_system_id(app, STAGE_POST_UPDATE, "mod.host_bridge.drain")
             _ = app.add_system(
@@ -1820,6 +2022,15 @@ struct GamePresentPlugin(EnginePlugin, Copyable, Movable):
                 _sys_emit_mod_ui_overlay,
                 exclusive=True,
                 after_system_id=mod_drain_id,
+            )
+        if _find_system_id(app, STAGE_POST_UPDATE, "flint.app.dev_overlays_emit") < 0:
+            var mod_emit_id = _find_system_id(app, STAGE_POST_UPDATE, "flint.app.mod_ui_overlay_emit")
+            _ = app.add_system(
+                STAGE_POST_UPDATE,
+                "flint.app.dev_overlays_emit",
+                _sys_emit_dev_overlays_ui,
+                exclusive=True,
+                after_system_id=mod_emit_id,
             )
         if _find_system_id(app, STAGE_SHUTDOWN, "flint.app.cvar_archive_shutdown_flush") < 0:
             _ = app.add_system(

@@ -91,8 +91,10 @@ from flint.app.game_runtime import (
     attach_renderer_profile_timeline,
     create_game_hot_reload_host,
     drain_mobile_text_commits,
+    emit_dev_overlays_ui_primitives,
     emit_mod_ui_overlay_primitives,
     flush_cvars_archive,
+    pump_dev_overlays_input,
     register_kit_plugin,
     resolve_hot_reload_trust_policy,
     sync_input_and_ui_cvars,
@@ -116,8 +118,8 @@ from flint.core.build_info import (
     parse_macho_flint_stamp,
     parse_pe_flint_stamp,
 )
-from flint.devtools.overlays import KEY_F5, KEY_GRAVE, KEY_LEFT_CTRL, KEY_V, console_caret_x
-from flint.devtools.tweaks import TweakPanel
+from flint.devtools.overlays import KEY_C, KEY_F5, KEY_GRAVE, KEY_LEFT_CTRL, KEY_V, console_caret_x
+from flint.devtools.tweaks import TWEAK_KEY_TOGGLE, TweakPanel
 from flint.input.input_map import (
     ACTION_AXIS1D,
     ACTION_AXIS2D,
@@ -168,7 +170,8 @@ from flint.platform.traits import (
     SafeAreaInsets,
     VirtualKeyboardConfig,
 )
-from flint.render.render_world import ScalableRenderer
+from flint.input.plugin import InputStateResource
+from flint.render.render_world import RENDER_TIER_0_HEADLESS_SIMD, ScalableRenderer
 from flint.render.simd_canvas import SimdCanvas
 from flint.ui.button_glyphs import (
     BUTTON_LEFT_STICK_PRESS,
@@ -257,13 +260,16 @@ from flint.core.console import (
     KEY_DOWN,
     KEY_END,
     KEY_ENTER,
+    KEY_ESCAPE,
     KEY_HOME,
     KEY_LEFT,
     KEY_RIGHT,
     KEY_TAB,
     KEY_UP,
+    LOG_LINES,
     console_visible_log_window,
     register_builtin_console_commands,
+    utf8_scalar_count_prefix,
 )
 from flint.core.cvars import (
     CVAR_DEBUG_DRAW,
@@ -5459,6 +5465,145 @@ def test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload() ra
     print("  [PASS] (19) v18-B: DevConsole ConCommands/UTF-8/Clip/Tail-Scrollback/F5->TweakPanel & FLINT_CVARS Quality (#026), InputMap invert_x/y (#108), HudA11y isfinite (#099), macOS Drag-Resize (#031) & HotReload Roots (#025)")
 
 
+def test_pillar20_v19b_devoverlays_autopump_utf8_caret_ios_recreate() raises:
+    """Verifies v19-B (#026, #032, #099): LOG_LINES=512 tail scrollback, UTF-8 scalar column
+    console_caret_x alignment, GamePresentPlugin auto-pump of FlintDevOverlays & TweakPanel with
+    OS clipboard copy/paste and zero-overhead UiDrawList projection, and iOS swapchain recreate."""
+    # 1. (#026/#099) LOG_LINES enlarged to 512 with tail scrollback preservation
+    assert_equal(LOG_LINES, 512)
+    var con = DevConsole()
+    for i in range(300):
+        con.say("entry_" + String(i))
+    assert_equal(len(con.log), 300)
+    assert_equal(con.log[0], "entry_0")
+    assert_equal(con.log[299], "entry_299")
+    for i in range(300, 600):
+        con.say("entry_" + String(i))
+    assert_equal(len(con.log), 512)
+    assert_equal(con.log[0], "entry_88")
+    assert_equal(con.log[511], "entry_599")
+    var w_tail = console_visible_log_window(len(con.log), CONSOLE_PANEL_HEIGHT, 0)
+    assert_equal(w_tail[1], 512)
+
+    # 2. (#026/#099) UTF-8 scalar column console_caret_x (NOT raw UTF-8 byte offset!)
+    var s_latin = String("café")  # 5 bytes, 4 scalars
+    assert_equal(s_latin.byte_length(), 5)
+    assert_equal(utf8_scalar_count_prefix(s_latin, 5), 4)
+    assert_equal(console_caret_x(18, s_latin, 5, 2), 18 + (2 + 4) * 12)
+    var s_cjk = String("日本語")  # 9 bytes, 3 scalars
+    assert_equal(s_cjk.byte_length(), 9)
+    assert_equal(utf8_scalar_count_prefix(s_cjk, 6), 2)
+    assert_equal(console_caret_x(18, s_cjk, 6, 2), 18 + (2 + 2) * 12)
+    var s_emoji = String("🔥a")  # 5 bytes, 2 scalars
+    assert_equal(s_emoji.byte_length(), 5)
+    assert_equal(utf8_scalar_count_prefix(s_emoji, 4), 1)
+    assert_equal(console_caret_x(18, s_emoji, 4, 2), 18 + (2 + 1) * 12)
+
+    con.insert_text(s_cjk)
+    assert_equal(con.cursor, 9)
+    assert_equal(con.cursor_column(), 3)
+
+    # 3. (#026/#099) GamePresentPlugin auto-pumps FlintDevOverlays & TweakPanel + OS clipboard + UiDrawList
+    var app = EngineApp(AppConfig(title="v19b-autopump", headless=True, worker_threads=0))
+    add_game_plugins(
+        app,
+        GameRuntimeConfig(
+            title="v19b-autopump",
+            width=640,
+            height=360,
+            headless=True,
+            render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        ),
+    )
+    app.insert_resource[FlintDevOverlays](FlintDevOverlays())
+    app.insert_resource[TweakPanel](TweakPanel())
+    app.startup()
+    # Attach an IosWindow so OS clipboard & mobile orientation recreate are exercised live on EngineApp.step_one_frame
+    var iw = IosWindow()
+    _ = iw.initialize(640, 360)
+    iw.bind_uikit_surface(UInt64(0x1111), UInt64(0x2222), UInt64(0x3333), 640, 360, Float32(2.0))
+    _ = iw.consume_swapchain_recreate()
+    app.resources.get_ptr_mut[GamePresentStateResource]().value()[unsafe_offset=0].attach_ios_window(iw^)
+
+    # Frame 1 (all overlays closed): pumped once, ZERO UiDrawList primitives emitted
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var st_p = app.resources.get_ptr[GamePresentStateResource]().value()
+    assert_true(st_p[unsafe_offset=0].dev_overlays_pumped_frames >= 1)
+    assert_equal(st_p[unsafe_offset=0].dev_overlay_primitives_emitted, 0)
+
+    # Frame 2: press `~` (KEY_GRAVE) -> opens console once (never double-toggled!), emits UiDrawList primitives!
+    var inp_p = app.resources.get_ptr_mut[InputStateResource]().value()
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_GRAVE, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var ov_p = app.resources.get_ptr_mut[FlintDevOverlays]().value()
+    assert_true(ov_p[unsafe_offset=0].console.open)
+    assert_true(st_p[unsafe_offset=0].dev_overlay_primitives_emitted > 0)
+
+    # Frame 3: type UTF-8 command + Ctrl+C copies to OS clipboard (`IosWindow.clipboard_text`)
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_GRAVE, False)
+    inp_p[unsafe_offset=0].input.push_text_utf8("debug.range 42")
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(ov_p[unsafe_offset=0].console.line, "debug.range 42")
+
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_LEFT_CTRL, True)
+    inp_p[unsafe_offset=0].input.set_key(KEY_C, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var st_mut = app.resources.get_ptr_mut[GamePresentStateResource]().value()
+    assert_equal(st_mut[unsafe_offset=0].ios_windows[0].clipboard_get(), "debug.range 42")
+
+    # Frame 4: clear console line, press Ctrl+V -> reads OS clipboard & pastes cleanly, then submit Enter
+    ov_p[unsafe_offset=0].console.line = String()
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_C, False)
+    inp_p[unsafe_offset=0].input.set_key(KEY_LEFT_CTRL, True)
+    inp_p[unsafe_offset=0].input.set_key(KEY_V, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_equal(ov_p[unsafe_offset=0].console.line, "debug.range 42")
+
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_LEFT_CTRL, False)
+    inp_p[unsafe_offset=0].input.set_key(KEY_V, False)
+    inp_p[unsafe_offset=0].input.set_key(KEY_ENTER, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var cv_p = app.resources.get_ptr[CVarRegistry]().value()
+    assert_true(abs(cv_p[unsafe_offset=0].get(CVAR_DEBUG_RANGE) - Float32(42.0)) < Float32(1e-3))
+
+    # Frame 5: close console (Escape), open F6 TweakPanel -> auto-pumped & emits UiDrawList primitives
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_ENTER, False)
+    inp_p[unsafe_offset=0].input.set_key(KEY_ESCAPE, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_false(ov_p[unsafe_offset=0].console.open)
+
+    var prims_before_tw = st_p[unsafe_offset=0].dev_overlay_primitives_emitted
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(KEY_ESCAPE, False)
+    inp_p[unsafe_offset=0].input.set_key(TWEAK_KEY_TOGGLE, True)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    var tw_p = app.resources.get_ptr[TweakPanel]().value()
+    assert_true(tw_p[unsafe_offset=0].visible)
+    assert_true(st_p[unsafe_offset=0].dev_overlay_primitives_emitted > prims_before_tw)
+    assert_true(emit_dev_overlays_ui_primitives(app.resources) > 0)
+    inp_p[unsafe_offset=0].input.begin_frame()
+    inp_p[unsafe_offset=0].input.set_key(TWEAK_KEY_TOGGLE, False)
+    assert_false(pump_dev_overlays_input(app.resources))
+
+    # 4. (#032) iOS orientation/resize triggers consume_swapchain_recreate inside _pump_ios_mobile_present
+    assert_true(st_mut[unsafe_offset=0].ios_windows[0].on_bounds_or_scale_changed(400.0, 200.0, Float32(2.0)))
+    assert_true(st_mut[unsafe_offset=0].ios_windows[0].swapchain_recreate_needed)
+    app.step_one_frame(Float32(1.0 / 60.0))
+    assert_false(st_mut[unsafe_offset=0].ios_windows[0].swapchain_recreate_needed)
+    var rend_p = app.resources.get_ptr[ScalableRenderer]().value()
+    assert_equal(rend_p[unsafe_offset=0].width, 800)
+    assert_equal(rend_p[unsafe_offset=0].height, 400)
+
+    app.shutdown()
+    print("  [PASS] (20) v19-B: LOG_LINES=512, UTF-8 Scalar Caret, GamePresentPlugin DevOverlays/TweakPanel Auto-Pump + Clipboard + UiDrawList (#026/#099) & iOS Orientation Swapchain Recreate (#032)")
+
+
 def main() raises:
     print("[Flint v6] Core Runtime, Cached Chunk-Slice ECS, TLS/Slab/Futex, Detmath, VFS & Wasm32 Suite")
     test_pillar1_cached_ecs_and_schedule_replace()
@@ -5480,4 +5625,5 @@ def main() raises:
     test_pillar17_v16b_mobile_interruption_ime_unknown_bag_flight_recorder_cvars_trust_a11y()
     test_pillar18_v17b_console_a11y_settings_retina_mobile_wasm_glyphs()
     test_pillar19_v18b_console_concommands_utf8_settings_inputmap_hotreload()
+    test_pillar20_v19b_devoverlays_autopump_utf8_caret_ios_recreate()
     print("=== ALL FLINT V6 CORE/ECS/WASM PILLARS PASSED ===")

@@ -1555,7 +1555,91 @@ def _bundle_mobile_flpk(
     }
 
 
-def detect_android_sdk() -> Dict[str, Any]:
+def _find_android_build_tool(name: str, sdk_path: Optional[Path]) -> str:
+    """Finds an Android SDK build-tool (`aapt2`, `zipalign`, `apksigner`) on `PATH` or under `ANDROID_HOME/build-tools/*/`."""
+    found = shutil.which(name)
+    if found:
+        return found
+    if sdk_path is not None and (sdk_path / "build-tools").is_dir():
+        for ver_dir in sorted((sdk_path / "build-tools").iterdir(), reverse=True):
+            cand = ver_dir / name
+            if cand.is_file():
+                return str(cand)
+            cand_exe = ver_dir / f"{name}.exe"
+            if cand_exe.is_file():
+                return str(cand_exe)
+    return ""
+
+
+def _find_android_platform_jar(sdk_path: Optional[Path], target_sdk: int = 34) -> str:
+    """Finds `android.jar` under `ANDROID_HOME/platforms/android-*/` (preferring `target_sdk`)."""
+    if sdk_path is None or not (sdk_path / "platforms").is_dir():
+        return ""
+    exact = sdk_path / "platforms" / f"android-{int(target_sdk)}" / "android.jar"
+    if exact.is_file():
+        return str(exact)
+    best_api = -1
+    best_path = ""
+    for plat in sorted((sdk_path / "platforms").iterdir()):
+        jar = plat / "android.jar"
+        if not jar.is_file():
+            continue
+        m = re.match(r"android-(\d+)", plat.name)
+        api = int(m.group(1)) if m else 0
+        if api > best_api:
+            best_api = api
+            best_path = str(jar)
+    return best_path
+
+
+def _find_keytool() -> str:
+    found = shutil.which("keytool")
+    if found:
+        return found
+    java_home = os.environ.get("JAVA_HOME", "")
+    if java_home:
+        for nm in ("keytool", "keytool.exe"):
+            cand = Path(java_home) / "bin" / nm
+            if cand.is_file():
+                return str(cand)
+    return ""
+
+
+def _find_moltenvk_framework(explicit: Optional[Path] = None) -> str:
+    """Discovers `MoltenVK.framework` (or `ios-arm64/MoltenVK.framework` inside `.xcframework`) (#032)."""
+    candidates: List[Path] = []
+    if explicit is not None:
+        candidates.append(explicit)
+    env_mvk = os.environ.get("MOLTENVK_FRAMEWORK", "").strip()
+    if env_mvk:
+        candidates.append(Path(env_mvk))
+    vk_sdk = os.environ.get("VULKAN_SDK", "").strip()
+    if vk_sdk:
+        vk_p = Path(vk_sdk)
+        candidates.extend([
+            vk_p / ".." / "MoltenVK" / "MoltenVK.xcframework" / "ios-arm64" / "MoltenVK.framework",
+            vk_p / "MoltenVK" / "MoltenVK.xcframework" / "ios-arm64" / "MoltenVK.framework",
+            vk_p / "lib" / "MoltenVK.framework",
+            vk_p / "Frameworks" / "MoltenVK.framework",
+        ])
+    candidates.extend([
+        Path("/opt/homebrew/opt/molten-vk/Frameworks/MoltenVK.framework"),
+        Path("/usr/local/opt/molten-vk/Frameworks/MoltenVK.framework"),
+        Path("/Library/Frameworks/MoltenVK.framework"),
+    ])
+    for cand in candidates:
+        p = cand.expanduser()
+        if p.name.endswith(".xcframework") and p.is_dir():
+            for slice_name in ("ios-arm64", "ios-arm64_x86_64-simulator", "macos-arm64_x86_64"):
+                inner = p / slice_name / "MoltenVK.framework"
+                if inner.exists():
+                    return str(inner.resolve())
+        if p.exists():
+            return str(p.resolve())
+    return ""
+
+
+def detect_android_sdk(target_sdk: int = 34) -> Dict[str, Any]:
     """Probes Android NDK/SDK environment variables and packaging tools (`aapt2`, `zipalign`, `apksigner`)."""
     ndk_home = os.environ.get("ANDROID_NDK_HOME") or os.environ.get("ANDROID_NDK_ROOT") or ""
     sdk_home = os.environ.get("ANDROID_HOME") or os.environ.get("ANDROID_SDK_ROOT") or ""
@@ -1563,9 +1647,18 @@ def detect_android_sdk() -> Dict[str, Any]:
     sdk_path = Path(sdk_home) if sdk_home else None
     ndk_valid = bool(ndk_path and ndk_path.is_dir())
     sdk_valid = bool(sdk_path and sdk_path.is_dir())
-    aapt2 = shutil.which("aapt2") or ""
-    zipalign = shutil.which("zipalign") or ""
-    apksigner = shutil.which("apksigner") or ""
+    if not ndk_valid and sdk_valid and sdk_path is not None and (sdk_path / "ndk").is_dir():
+        for cand_ndk in sorted((sdk_path / "ndk").iterdir(), reverse=True):
+            if cand_ndk.is_dir():
+                ndk_path = cand_ndk
+                ndk_home = str(cand_ndk)
+                ndk_valid = True
+                break
+    aapt2 = _find_android_build_tool("aapt2", sdk_path)
+    zipalign = _find_android_build_tool("zipalign", sdk_path)
+    apksigner = _find_android_build_tool("apksigner", sdk_path)
+    android_jar = _find_android_platform_jar(sdk_path, target_sdk=target_sdk)
+    keytool = _find_keytool()
     ndk_clang = ""
     if ndk_valid and ndk_path is not None:
         for cand in sorted(ndk_path.glob("toolchains/llvm/prebuilt/*/bin/aarch64-linux-android*-clang")):
@@ -1581,16 +1674,20 @@ def detect_android_sdk() -> Dict[str, Any]:
         "aapt2": aapt2,
         "zipalign": zipalign,
         "apksigner": apksigner,
+        "android_jar": android_jar,
+        "keytool": keytool,
+        "build_tools_available": bool(aapt2 and zipalign and apksigner),
         "ready": ndk_valid and bool(ndk_clang),
     }
 
 
 def detect_ios_sdk() -> Dict[str, Any]:
-    """Probes macOS Xcode & `iphoneos` SDK availability via `xcrun`."""
+    """Probes macOS Xcode, `iphoneos` SDK, `codesign`, and `MoltenVK.framework` availability."""
     is_darwin = sys.platform == "darwin"
     xcrun = shutil.which("xcrun") or ""
     codesign = shutil.which("codesign") or ""
     lipo = shutil.which("lipo") or ""
+    moltenvk = _find_moltenvk_framework()
     sdk_path = ""
     if is_darwin and xcrun:
         proc = subprocess.run(
@@ -1607,6 +1704,7 @@ def detect_ios_sdk() -> Dict[str, Any]:
         "codesign": codesign,
         "lipo": lipo,
         "iphoneos_sdk": sdk_path,
+        "moltenvk_framework": moltenvk,
         "ready": is_darwin and bool(sdk_path),
     }
 
@@ -1705,6 +1803,297 @@ def render_ios_info_plist(
     return plistlib.dumps(plist_obj, fmt=plistlib.FMT_XML, sort_keys=True)
 
 
+_ANDROID_NS = "http://schemas.android.com/apk/res/android"
+_ANDROID_ATTR_RES_IDS: Dict[str, int] = {
+    "label": 0x01010001,
+    "name": 0x01010003,
+    "hasCode": 0x0101000C,
+    "exported": 0x01010010,
+    "screenOrientation": 0x0101001E,
+    "configChanges": 0x0101001F,
+    "value": 0x01010024,
+    "minSdkVersion": 0x0101020C,
+    "versionCode": 0x0101021B,
+    "versionName": 0x0101021C,
+    "targetSdkVersion": 0x01010270,
+    "required": 0x0101028E,
+    "extractNativeLibs": 0x010104EA,
+    "version": 0x01010519,
+}
+_ANDROID_SCREEN_ORIENTATION_ENUM: Dict[str, int] = {
+    "unspecified": -1,
+    "landscape": 0,
+    "portrait": 1,
+    "sensorLandscape": 6,
+    "sensorPortrait": 7,
+    "fullSensor": 10,
+}
+_ANDROID_CONFIG_CHANGES_FLAGS: Dict[str, int] = {
+    "keyboard": 0x0010,
+    "keyboardHidden": 0x0020,
+    "orientation": 0x0080,
+    "screenLayout": 0x0100,
+    "screenSize": 0x0400,
+    "smallestScreenSize": 0x0800,
+}
+
+
+def _encode_android_manifest_axml(manifest_xml: str) -> bytes:
+    """Pure-Python Android Binary XML (AXML / `RES_XML_TYPE = 0x0003`) encoder fallback (#032).
+
+    Produces a standards-compliant binary `AndroidManifest.xml` with UTF-16LE string pool,
+    `RES_XML_RESOURCE_MAP_TYPE` (`0x0180`) attribute IDs, namespace start/end chunks, and
+    typed attribute values (`TYPE_STRING`, `TYPE_INT_DEC`, `TYPE_INT_HEX`, `TYPE_INT_BOOLEAN`).
+    """
+    root = ET.fromstring(manifest_xml)
+
+    # Place android:* resource-ID attributes first so indices 0..N-1 match RES_XML_RESOURCE_MAP_TYPE.
+    strings: List[str] = []
+    str_idx: Dict[str, int] = {}
+    res_ids: List[int] = []
+
+    def _add_res_attr(local_name: str) -> int:
+        if local_name in str_idx:
+            return str_idx[local_name]
+        idx = len(strings)
+        strings.append(local_name)
+        str_idx[local_name] = idx
+        res_ids.append(_ANDROID_ATTR_RES_IDS[local_name])
+        return idx
+
+    def _add_str(val: str) -> int:
+        if val in str_idx:
+            return str_idx[val]
+        idx = len(strings)
+        strings.append(val)
+        str_idx[val] = idx
+        return idx
+
+    def _split_qname(qname: str) -> Tuple[str, str]:
+        if qname.startswith("{") and "}" in qname:
+            end = qname.index("}")
+            return (qname[1:end], qname[end + 1 :])
+        return ("", qname)
+
+    # Pass 1: collect all android:* attribute names with known resource IDs first
+    def _collect_res_attrs(elem: ET.Element) -> None:
+        for k in elem.attrib.keys():
+            ns, loc = _split_qname(k)
+            if ns == _ANDROID_NS and loc in _ANDROID_ATTR_RES_IDS:
+                _add_res_attr(loc)
+        for child in elem:
+            _collect_res_attrs(child)
+
+    _collect_res_attrs(root)
+
+    # Pass 2: collect namespace strings, element tags, attribute names, and string values
+    ns_prefix_idx = _add_str("android")
+    ns_uri_idx = _add_str(_ANDROID_NS)
+
+    def _collect_rest(elem: ET.Element) -> None:
+        ns, tag = _split_qname(elem.tag)
+        if ns:
+            _add_str(ns)
+        _add_str(tag)
+        for k, v in elem.attrib.items():
+            ans, aloc = _split_qname(k)
+            if ans:
+                _add_str(ans)
+            _add_str(aloc)
+            _add_str(v)
+        for child in elem:
+            _collect_rest(child)
+
+    _collect_rest(root)
+
+    # Build RES_STRING_POOL_TYPE (0x0001) with UTF-16LE entries
+    offsets: List[int] = []
+    pool_blob = bytearray()
+    for s in strings:
+        offsets.append(len(pool_blob))
+        u16 = s.encode("utf-16-le")
+        char_len = len(u16) // 2
+        if char_len >= 0x8000:
+            pool_blob.extend(struct.pack("<HH", 0x8000 | (char_len >> 16), char_len & 0xFFFF))
+        else:
+            pool_blob.extend(struct.pack("<H", char_len))
+        pool_blob.extend(u16)
+        pool_blob.extend(b"\x00\x00")
+    while len(pool_blob) % 4 != 0:
+        pool_blob.append(0)
+
+    sp_header_size = 28
+    strings_start = sp_header_size + 4 * len(strings)
+    sp_chunk_size = strings_start + len(pool_blob)
+    sp_chunk = bytearray()
+    sp_chunk.extend(
+        struct.pack(
+            "<HHIIIIIII",
+            0x0001,          # RES_STRING_POOL_TYPE
+            sp_header_size,  # headerSize
+            sp_chunk_size,   # size
+            len(strings),    # stringCount
+            0,               # styleCount
+            0,               # flags (UTF-16LE)
+            strings_start,   # stringsStart
+            0,               # stylesStart
+            0,               # placeholder removed below
+        )[:28]
+    )
+    for off in offsets:
+        sp_chunk.extend(struct.pack("<I", off))
+    sp_chunk.extend(pool_blob)
+
+    # Build RES_XML_RESOURCE_MAP_TYPE (0x0180)
+    rm_size = 8 + 4 * len(res_ids)
+    rm_chunk = bytearray(struct.pack("<HHI", 0x0180, 8, rm_size))
+    for rid in res_ids:
+        rm_chunk.extend(struct.pack("<I", rid))
+
+    # Build XML node stream
+    nodes = bytearray()
+    # Start namespace (0x0100): header(16) + prefix(4) + uri(4) = 24 bytes
+    nodes.extend(struct.pack("<HHIIIIII", 0x0100, 16, 24, 1, 0xFFFFFFFF, ns_prefix_idx, ns_uri_idx, 0)[:24])
+
+    def _encode_attr_value(ans: str, aloc: str, raw_val: str) -> Tuple[int, int, int]:
+        """Returns `(raw_str_idx, value_type, value_data)`."""
+        if ans == _ANDROID_NS:
+            if raw_val in ("true", "false"):
+                return (0xFFFFFFFF, 0x12, 0xFFFFFFFF if raw_val == "true" else 0)
+            if aloc == "screenOrientation" and raw_val in _ANDROID_SCREEN_ORIENTATION_ENUM:
+                return (0xFFFFFFFF, 0x10, _ANDROID_SCREEN_ORIENTATION_ENUM[raw_val] & 0xFFFFFFFF)
+            if aloc == "configChanges":
+                bits = 0
+                all_known = True
+                for tok in raw_val.split("|"):
+                    t = tok.strip()
+                    if t in _ANDROID_CONFIG_CHANGES_FLAGS:
+                        bits |= _ANDROID_CONFIG_CHANGES_FLAGS[t]
+                    elif t:
+                        all_known = False
+                        break
+                if all_known and bits:
+                    return (0xFFFFFFFF, 0x11, bits)
+            if raw_val.startswith("0x") or raw_val.startswith("0X"):
+                try:
+                    return (0xFFFFFFFF, 0x11, int(raw_val, 16) & 0xFFFFFFFF)
+                except ValueError:
+                    pass
+            if aloc in ("versionCode", "minSdkVersion", "targetSdkVersion", "version"):
+                try:
+                    return (0xFFFFFFFF, 0x10, int(raw_val) & 0xFFFFFFFF)
+                except ValueError:
+                    pass
+        sidx = str_idx[raw_val]
+        return (sidx, 0x03, sidx)
+
+    line_no = [2]
+
+    def _emit_elem(elem: ET.Element) -> None:
+        cur_line = line_no[0]
+        line_no[0] += 1
+        ens, etag = _split_qname(elem.tag)
+        ens_idx = str_idx[ens] if ens else 0xFFFFFFFF
+        etag_idx = str_idx[etag]
+        attrs = list(elem.attrib.items())
+        # Sort android:* attributes by resource ID as Android's AssetManager expects
+        attrs.sort(
+            key=lambda kv: (
+                0 if _split_qname(kv[0])[0] == _ANDROID_NS else 1,
+                _ANDROID_ATTR_RES_IDS.get(_split_qname(kv[0])[1], 0xFFFFFFFF),
+                kv[0],
+            )
+        )
+        start_size = 36 + 20 * len(attrs)
+        nodes.extend(
+            struct.pack(
+                "<HHIIIIIHHHHHH",
+                0x0102,         # RES_XML_START_ELEMENT_TYPE
+                16,             # headerSize
+                start_size,     # size
+                cur_line,       # lineNumber
+                0xFFFFFFFF,     # comment
+                ens_idx,        # ns
+                etag_idx,       # name
+                20,             # attributeStart
+                20,             # attributeSize
+                len(attrs),     # attributeCount
+                0,              # idIndex
+                0,              # classIndex
+                0,              # styleIndex
+            )
+        )
+        for k, v in attrs:
+            ans, aloc = _split_qname(k)
+            ans_idx = str_idx[ans] if ans else 0xFFFFFFFF
+            aloc_idx = str_idx[aloc]
+            raw_sidx, vtype, vdata = _encode_attr_value(ans, aloc, v)
+            nodes.extend(
+                struct.pack(
+                    "<IIIHBB I".replace(" ", ""),
+                    ans_idx,
+                    aloc_idx,
+                    raw_sidx,
+                    8,      # Res_value.size
+                    0,      # Res_value.res0
+                    vtype,  # Res_value.dataType
+                    vdata,  # Res_value.data
+                )
+            )
+        for child in elem:
+            _emit_elem(child)
+        # End element (0x0103): 24 bytes
+        nodes.extend(struct.pack("<HHIIIII", 0x0103, 16, 24, line_no[0], 0xFFFFFFFF, ens_idx, etag_idx))
+        line_no[0] += 1
+
+    _emit_elem(root)
+    # End namespace (0x0101): 24 bytes
+    nodes.extend(struct.pack("<HHIIIII", 0x0101, 16, 24, line_no[0], 0xFFFFFFFF, ns_prefix_idx, ns_uri_idx))
+
+    body = bytes(sp_chunk) + bytes(rm_chunk) + bytes(nodes)
+    total_size = 8 + len(body)
+    return struct.pack("<HHI", 0x0003, 8, total_size) + body
+
+
+def _stage_project_assets_and_packages(
+    proj: Path,
+    dest_assets_dir: Path,
+    *,
+    assets_dir: Optional[Path] = None,
+) -> Tuple[List[str], List[str]]:
+    """Stages multi-file loose assets and `.flint/packages` into `dest_assets_dir` (#032)."""
+    staged_assets: List[str] = []
+    staged_packages: List[str] = []
+    src_assets = assets_dir.resolve() if assets_dir is not None else (proj / "assets").resolve()
+    if src_assets.is_dir():
+        for p in sorted(src_assets.rglob("*")):
+            if not p.is_file():
+                continue
+            rel = p.relative_to(src_assets).as_posix()
+            if rel == "assets.flpk":
+                continue
+            dst = dest_assets_dir / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            staged_assets.append(rel)
+
+    pkgs_src = proj / ".flint" / "packages"
+    if pkgs_src.is_dir():
+        for p in sorted(pkgs_src.rglob("*")):
+            if not p.is_file():
+                continue
+            if any(part in (".git", "__pycache__", ".pixi") for part in p.parts):
+                continue
+            if p.suffix in (".opt",) or p.name.endswith(".deps.sha256"):
+                continue
+            rel = p.relative_to(pkgs_src).as_posix()
+            dst = dest_assets_dir / "flint_packages" / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+            staged_packages.append(rel)
+    return (staged_assets, staged_packages)
+
+
 def package_android_apk(
     project_dir: Path,
     out_dir: Path,
@@ -1719,11 +2108,16 @@ def package_android_apk(
     entry: str = "",
     assets_dir: Optional[Path] = None,
     flpk_path: Optional[Path] = None,
+    keystore: Optional[Path] = None,
+    ks_pass: str = "",
+    ks_key_alias: str = "",
+    require_signed: bool = False,
     dry_run: bool = False,
     root: Path = ROOT,
 ) -> Dict[str, Any]:
-    """Stages, validates, and bundles an Android `.apk` package (`AndroidManifest.xml`, `assets/assets.flpk`,
-    and `lib/<abi>/lib<name>.so` cross-compile plan / SDK-aware build, #032)."""
+    """Stages, compiles (`aapt2 link` -> binary AXML), aligns (`zipalign -p 4`), and signs
+    (`apksigner sign`) an Android `.apk` package (`AndroidManifest.xml`, `assets/assets.flpk`,
+    multi-file `assets/`, `.flint/packages`, and `lib/<abi>/lib<name>.so`, #032)."""
     proj = project_dir.resolve()
     meta = _load_project_mobile_meta(proj)
     eff_name = app_name.strip() or meta["name"]
@@ -1760,8 +2154,21 @@ def package_android_apk(
         assets_dir=assets_dir,
         flpk_override=flpk_path,
     )
+    staged_assets, staged_packages = _stage_project_assets_and_packages(
+        proj, staging_dir / "assets", assets_dir=assets_dir
+    )
 
-    sdk_info = detect_android_sdk()
+    # Stage any prebuilt native .so libraries in project `lib/<abi>/` or `build/android/<abi>/`
+    staged_libs: List[str] = []
+    for lib_src_dir in (proj / "lib" / abi, proj / "build" / "android" / abi):
+        if lib_src_dir.is_dir():
+            for lib_f in sorted(lib_src_dir.glob("*.so")):
+                if lib_f.is_file():
+                    shutil.copy2(lib_f, staging_dir / "lib" / abi / lib_f.name)
+                    if lib_f.name not in staged_libs:
+                        staged_libs.append(lib_f.name)
+
+    sdk_info = detect_android_sdk(target_sdk=target_sdk)
     triple = "aarch64-unknown-linux-android" if abi == "arm64-v8a" else "x86_64-unknown-linux-android"
     so_path = staging_dir / "lib" / abi / f"lib{lib_name}.so"
     entry_path = Path(eff_entry) if Path(eff_entry).is_absolute() else (proj / eff_entry)
@@ -1803,6 +2210,8 @@ def package_android_apk(
                 proc = subprocess.run(real_cmd, env=mojo_env, capture_output=True, text=True, check=False)
                 if proc.returncode == 0 and so_path.is_file():
                     compiled_native = True
+                    if so_path.name not in staged_libs:
+                        staged_libs.append(so_path.name)
                 else:
                     compile_error = f"Android cross-compile failed: {(proc.stderr or proc.stdout).strip()[:400]}"
 
@@ -1815,9 +2224,68 @@ def package_android_apk(
     )
     (staging_dir / "META-INF" / "MANIFEST.MF").write_text(meta_mf, encoding="utf-8")
 
+    # Step 1: Compile AndroidManifest.xml to binary AXML via real `aapt2 link` when available,
+    # falling back to the pure-Python AXML encoder otherwise (#032).
+    binary_axml = False
+    axml_encoder = "python_axml"
+    axml_bytes: bytes = b""
+    resources_arsc: Optional[bytes] = None
+    packaging_errors: List[str] = []
+
+    aapt2_bin = str(sdk_info.get("aapt2", ""))
+    android_jar = str(sdk_info.get("android_jar", ""))
+    if aapt2_bin:
+        aapt2_out = staging_dir / f"{lib_name}.aapt2.apk"
+        aapt2_cmd = [
+            aapt2_bin,
+            "link",
+            "-o",
+            str(aapt2_out),
+            "--manifest",
+            str(manifest_path),
+            "--min-sdk-version",
+            str(int(min_sdk)),
+            "--target-sdk-version",
+            str(int(target_sdk)),
+            "--version-code",
+            str(int(version_code)),
+            "--version-name",
+            eff_ver,
+        ]
+        if android_jar:
+            aapt2_cmd.extend(["-I", android_jar])
+        proc_aapt2 = subprocess.run(aapt2_cmd, capture_output=True, text=True, check=False)
+        if proc_aapt2.returncode == 0 and aapt2_out.is_file():
+            try:
+                with zipfile.ZipFile(aapt2_out, "r") as azf:
+                    if "AndroidManifest.xml" in azf.namelist():
+                        axml_bytes = azf.read("AndroidManifest.xml")
+                        if axml_bytes[:4] == b"\x03\x00\x08\x00":
+                            binary_axml = True
+                            axml_encoder = "aapt2"
+                    if "resources.arsc" in azf.namelist():
+                        resources_arsc = azf.read("resources.arsc")
+            except zipfile.BadZipFile:
+                packaging_errors.append("aapt2 link produced an unreadable APK archive.")
+        else:
+            err_tail = (proc_aapt2.stderr or proc_aapt2.stdout).strip()[:300]
+            packaging_errors.append(f"aapt2 link failed (rc={proc_aapt2.returncode}): {err_tail}")
+
+    if not binary_axml:
+        axml_bytes = _encode_android_manifest_axml(manifest_xml)
+        binary_axml = axml_bytes[:4] == b"\x03\x00\x08\x00"
+        axml_encoder = "python_axml"
+
+    unaligned_apk = staging_dir / f"{lib_name}.unaligned.apk"
+    aligned_apk = staging_dir / f"{lib_name}.aligned.apk"
+    signed_apk = staging_dir / f"{lib_name}.signed.apk"
+    apk_path = out_root / f"{lib_name}.apk"
+
+    plan_path = staging_dir / "build-plan.json"
     plan = {
         "target": "android-apk",
         "dry_run": dry_run,
+        "require_signed": require_signed,
         "app_name": eff_name,
         "package_id": eff_pkg_id,
         "lib_name": lib_name,
@@ -1830,37 +2298,178 @@ def package_android_apk(
         "entry": str(entry_path),
         "cross_compile_cmd": cross_cmd,
         "compiled_native": compiled_native,
+        "binary_axml": binary_axml,
+        "axml_encoder": axml_encoder,
+        "staged_assets": staged_assets,
+        "staged_packages": staged_packages,
+        "staged_libs": staged_libs,
         "sdk": sdk_info,
         "flpk": flpk_info,
     }
-    plan_path = staging_dir / "build-plan.json"
     plan_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-    apk_path = out_root / f"{lib_name}.apk"
     packaged_entries: List[str] = []
-    with zipfile.ZipFile(apk_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(manifest_path, arcname="AndroidManifest.xml")
+    with zipfile.ZipFile(unaligned_apk, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("AndroidManifest.xml", axml_bytes)
         packaged_entries.append("AndroidManifest.xml")
+        if resources_arsc is not None:
+            zf.writestr("resources.arsc", resources_arsc, compress_type=zipfile.ZIP_STORED)
+            packaged_entries.append("resources.arsc")
         zf.write(staging_dir / "assets" / "assets.flpk", arcname="assets/assets.flpk", compress_type=zipfile.ZIP_STORED)
         packaged_entries.append("assets/assets.flpk")
+        for rel in staged_assets:
+            arc = f"assets/{rel}"
+            zf.write(staging_dir / "assets" / rel, arcname=arc)
+            packaged_entries.append(arc)
+        for rel in staged_packages:
+            arc = f"assets/flint_packages/{rel}"
+            zf.write(staging_dir / "assets" / "flint_packages" / rel, arcname=arc)
+            packaged_entries.append(arc)
         zf.write(staging_dir / "META-INF" / "MANIFEST.MF", arcname="META-INF/MANIFEST.MF")
         packaged_entries.append("META-INF/MANIFEST.MF")
-        if so_path.is_file():
-            arc_so = f"lib/{abi}/lib{lib_name}.so"
-            zf.write(so_path, arcname=arc_so)
+        for lib_file in sorted((staging_dir / "lib" / abi).glob("*.so")):
+            arc_so = f"lib/{abi}/{lib_file.name}"
+            zf.write(lib_file, arcname=arc_so, compress_type=zipfile.ZIP_STORED)
             packaged_entries.append(arc_so)
-        else:
+        if not so_path.is_file():
             zf.writestr("META-INF/flint-build-plan.json", plan_path.read_text(encoding="utf-8"))
             packaged_entries.append("META-INF/flint-build-plan.json")
 
+    active_apk = unaligned_apk
+
+    # Step 2: `zipalign -p 4` when Android SDK build-tools `zipalign` is available
+    zipaligned = False
+    zipalign_bin = str(sdk_info.get("zipalign", ""))
+    if zipalign_bin:
+        proc_za = subprocess.run(
+            [zipalign_bin, "-f", "-p", "4", str(active_apk), str(aligned_apk)],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        if proc_za.returncode == 0 and aligned_apk.is_file():
+            zipaligned = True
+            active_apk = aligned_apk
+        else:
+            err_tail = (proc_za.stderr or proc_za.stdout).strip()[:300]
+            packaging_errors.append(f"zipalign -p 4 failed (rc={proc_za.returncode}): {err_tail}")
+    elif require_signed:
+        packaging_errors.append("Android SDK `zipalign` not found on PATH or under ANDROID_HOME/build-tools.")
+
+    # Step 3: `apksigner sign` (with provided --keystore or auto-generated debug.keystore via keytool)
+    signed = False
+    used_release_keystore = False
+    apksigner_bin = str(sdk_info.get("apksigner", ""))
+    keytool_bin = str(sdk_info.get("keytool", ""))
+    if apksigner_bin:
+        ks_path: Optional[Path] = None
+        eff_ks_pass = ks_pass if ks_pass else "android"
+        eff_ks_alias = ks_key_alias.strip()
+        if keystore is not None:
+            ks_cand = Path(keystore).resolve()
+            if ks_cand.is_file():
+                ks_path = ks_cand
+                used_release_keystore = True
+            else:
+                packaging_errors.append(f"Android keystore not found: {ks_cand}")
+        else:
+            debug_ks = staging_dir / "debug.keystore"
+            eff_ks_alias = eff_ks_alias or "androiddebugkey"
+            if keytool_bin:
+                kt_cmd = [
+                    keytool_bin,
+                    "-genkeypair",
+                    "-v",
+                    "-keystore",
+                    str(debug_ks),
+                    "-storepass",
+                    eff_ks_pass,
+                    "-alias",
+                    eff_ks_alias,
+                    "-keypass",
+                    eff_ks_pass,
+                    "-keyalg",
+                    "RSA",
+                    "-keysize",
+                    "2048",
+                    "-validity",
+                    "10000",
+                    "-dname",
+                    "CN=Flint Debug,O=FlintEngine,C=US",
+                ]
+                proc_kt = subprocess.run(kt_cmd, capture_output=True, text=True, check=False)
+                if proc_kt.returncode == 0 and debug_ks.is_file():
+                    ks_path = debug_ks
+                else:
+                    err_tail = (proc_kt.stderr or proc_kt.stdout).strip()[:300]
+                    packaging_errors.append(f"keytool debug keystore generation failed: {err_tail}")
+            else:
+                packaging_errors.append("`keytool` not found to generate Android debug keystore (install JDK or pass --keystore).")
+
+        if ks_path is not None:
+            sign_cmd = [
+                apksigner_bin,
+                "sign",
+                "--ks",
+                str(ks_path),
+                "--ks-pass",
+                f"pass:{eff_ks_pass}",
+            ]
+            if eff_ks_alias:
+                sign_cmd.extend(["--ks-key-alias", eff_ks_alias])
+            sign_cmd.extend(["--out", str(signed_apk), str(active_apk)])
+            proc_sign = subprocess.run(sign_cmd, capture_output=True, text=True, check=False)
+            if proc_sign.returncode == 0 and signed_apk.is_file():
+                signed = True
+                active_apk = signed_apk
+            else:
+                err_tail = (proc_sign.stderr or proc_sign.stdout).strip()[:300]
+                packaging_errors.append(f"apksigner sign failed (rc={proc_sign.returncode}): {err_tail}")
+    elif require_signed:
+        packaging_errors.append("Android SDK `apksigner` not found on PATH or under ANDROID_HOME/build-tools.")
+
+    shutil.copy2(active_apk, apk_path)
+    packaging_mode = (
+        "release_signed"
+        if (signed and used_release_keystore)
+        else ("debug_signed" if signed else "staging_unsigned")
+    )
+
+    plan["zipaligned"] = zipaligned
+    plan["signed"] = signed
+    plan["packaging_mode"] = packaging_mode
+    plan_path.write_text(json.dumps(plan, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+    # Refresh packaged entries from final APK archive
+    with zipfile.ZipFile(apk_path, "r") as final_zf:
+        packaged_entries = final_zf.namelist()
+
     apk_sha = hashlib.sha256(apk_path.read_bytes()).hexdigest()
-    ok = (dry_run or compiled_native) and flpk_info["magic_ok"]
+    sign_ok = (not require_signed) or (binary_axml and zipaligned and signed)
+    ok = (dry_run or compiled_native) and flpk_info["magic_ok"] and sign_ok
+    final_error = compile_error
+    if require_signed and not sign_ok:
+        missing_msg = "; ".join(packaging_errors) if packaging_errors else (
+            f"require_signed=True failed (binary_axml={binary_axml}, zipaligned={zipaligned}, signed={signed}); "
+            "install Android SDK build-tools (aapt2, zipalign, apksigner) and JDK keytool or pass --keystore."
+        )
+        final_error = f"{final_error}; {missing_msg}" if final_error else missing_msg
+
     res: Dict[str, Any] = {
         "ok": ok,
         "target": "android-apk",
         "dry_run": dry_run,
+        "require_signed": require_signed,
         "compiled_native": compiled_native,
         "sdk_available": sdk_info["ready"],
+        "binary_axml": binary_axml,
+        "axml_encoder": axml_encoder,
+        "zipaligned": zipaligned,
+        "signed": signed,
+        "packaging_mode": packaging_mode,
+        "staged_assets": staged_assets,
+        "staged_packages": staged_packages,
+        "staged_libs": staged_libs,
         "app_name": eff_name,
         "package_id": eff_pkg_id,
         "abi": abi,
@@ -1873,8 +2482,8 @@ def package_android_apk(
         "apk_entries": packaged_entries,
         "build_plan": str(plan_path),
     }
-    if compile_error:
-        res["error"] = compile_error
+    if final_error:
+        res["error"] = final_error
     return res
 
 
@@ -1890,11 +2499,14 @@ def package_ios_ipa(
     entry: str = "",
     assets_dir: Optional[Path] = None,
     flpk_path: Optional[Path] = None,
+    moltenvk_framework: Optional[Path] = None,
+    sign_identity: str = "",
+    require_signed: bool = False,
     dry_run: bool = False,
     root: Path = ROOT,
 ) -> Dict[str, Any]:
-    """Stages, validates, and bundles an iOS `.ipa` package (`Payload/<App>.app/Info.plist`,
-    `assets/assets.flpk`, and `arm64-apple-ios` cross-compile plan / SDK-aware build, #032)."""
+    """Stages, bundles `MoltenVK.framework`, signs (`codesign`), and packs an iOS `.ipa` package
+    (`Payload/<App>.app/Info.plist`, `Frameworks/MoltenVK.framework`, `assets/assets.flpk`, #032)."""
     proj = project_dir.resolve()
     meta = _load_project_mobile_meta(proj)
     eff_name = app_name.strip() or meta["name"]
@@ -1930,6 +2542,9 @@ def package_ios_ipa(
         project_dir=proj,
         assets_dir=assets_dir,
         flpk_override=flpk_path,
+    )
+    staged_assets, staged_packages = _stage_project_assets_and_packages(
+        proj, app_bundle_dir / "assets", assets_dir=assets_dir
     )
 
     sdk_info = detect_ios_sdk()
@@ -1975,9 +2590,67 @@ def package_ios_ipa(
                 else:
                     compile_error = f"iOS cross-compile failed: {(proc.stderr or proc.stdout).strip()[:400]}"
 
+    # Step 1: Discover and bundle `MoltenVK.framework` into `Payload/<App>.app/Frameworks/MoltenVK.framework`
+    mvk_src_str = _find_moltenvk_framework(moltenvk_framework)
+    moltenvk_bundled = False
+    mvk_dest = app_bundle_dir / "Frameworks" / "MoltenVK.framework"
+    packaging_errors: List[str] = []
+    if mvk_src_str:
+        mvk_src = Path(mvk_src_str)
+        if mvk_src.is_dir():
+            shutil.copytree(mvk_src, mvk_dest, dirs_exist_ok=True)
+            moltenvk_bundled = True
+        elif mvk_src.is_file():
+            mvk_dest.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(mvk_src, mvk_dest / mvk_src.name)
+            moltenvk_bundled = True
+    elif require_signed:
+        packaging_errors.append(
+            "MoltenVK.framework not found (set MOLTENVK_FRAMEWORK, VULKAN_SDK, or pass --moltenvk-framework)."
+        )
+
+    # Step 2: Code-sign bundled framework and `.app` bundle via `codesign` when available
+    signed = False
+    eff_sign_identity = sign_identity.strip() or "-"
+    codesign_bin = str(sdk_info.get("codesign", ""))
+    if codesign_bin:
+        sign_failed = False
+        if moltenvk_bundled:
+            proc_fw = subprocess.run(
+                [codesign_bin, "--force", "--sign", eff_sign_identity, str(mvk_dest)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc_fw.returncode != 0:
+                sign_failed = True
+                err_tail = (proc_fw.stderr or proc_fw.stdout).strip()[:300]
+                packaging_errors.append(f"codesign MoltenVK.framework failed (rc={proc_fw.returncode}): {err_tail}")
+        if not sign_failed:
+            proc_app = subprocess.run(
+                [codesign_bin, "--force", "--deep", "--sign", eff_sign_identity, str(app_bundle_dir)],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if proc_app.returncode == 0:
+                signed = True
+            else:
+                err_tail = (proc_app.stderr or proc_app.stdout).strip()[:300]
+                packaging_errors.append(f"codesign app bundle failed (rc={proc_app.returncode}): {err_tail}")
+    elif require_signed:
+        packaging_errors.append("Apple `codesign` tool not found on PATH (run on macOS with Xcode Command Line Tools).")
+
+    packaging_mode = (
+        "release_signed"
+        if (signed and sign_identity.strip() and sign_identity.strip() != "-")
+        else ("debug_signed" if signed else "staging_unsigned")
+    )
+
     plan = {
         "target": "ios-ipa",
         "dry_run": dry_run,
+        "require_signed": require_signed,
         "app_name": eff_name,
         "bundle_id": eff_bundle_id,
         "executable": exec_name,
@@ -1985,10 +2658,17 @@ def package_ios_ipa(
         "build_number": build_number,
         "min_ios": min_ios,
         "triple": triple,
-        "frameworks": ["UIKit", "QuartzCore", "Metal", "CoreMotion", "AVFAudio", "MoltenVK"],
+        "frameworks": ["UIKit", "QuartzCore", "Metal", "CoreMotion", "AVFAudio", "GameController", "CoreHaptics", "MoltenVK"],
         "entry": str(entry_path),
         "cross_compile_cmd": cross_cmd,
         "compiled_native": compiled_native,
+        "moltenvk_bundled": moltenvk_bundled,
+        "moltenvk_source": mvk_src_str,
+        "signed": signed,
+        "sign_identity": eff_sign_identity if signed else "",
+        "packaging_mode": packaging_mode,
+        "staged_assets": staged_assets,
+        "staged_packages": staged_packages,
         "sdk": sdk_info,
         "flpk": flpk_info,
     }
@@ -2007,6 +2687,29 @@ def package_ios_ipa(
             compress_type=zipfile.ZIP_STORED,
         )
         packaged_entries.append(f"{app_prefix}/assets/assets.flpk")
+        for rel in staged_assets:
+            arc = f"{app_prefix}/assets/{rel}"
+            zf.write(app_bundle_dir / "assets" / rel, arcname=arc)
+            packaged_entries.append(arc)
+        for rel in staged_packages:
+            arc = f"{app_prefix}/assets/flint_packages/{rel}"
+            zf.write(app_bundle_dir / "assets" / "flint_packages" / rel, arcname=arc)
+            packaged_entries.append(arc)
+        if moltenvk_bundled and mvk_dest.is_dir():
+            for fw_file in sorted(mvk_dest.rglob("*")):
+                if fw_file.is_file():
+                    rel_fw = fw_file.relative_to(app_bundle_dir).as_posix()
+                    arc_fw = f"{app_prefix}/{rel_fw}"
+                    zf.write(fw_file, arcname=arc_fw)
+                    packaged_entries.append(arc_fw)
+        cs_dir = app_bundle_dir / "_CodeSignature"
+        if cs_dir.is_dir():
+            for cs_file in sorted(cs_dir.rglob("*")):
+                if cs_file.is_file():
+                    rel_cs = cs_file.relative_to(app_bundle_dir).as_posix()
+                    arc_cs = f"{app_prefix}/{rel_cs}"
+                    zf.write(cs_file, arcname=arc_cs)
+                    packaged_entries.append(arc_cs)
         if bin_path.is_file():
             zf.write(bin_path, arcname=f"{app_prefix}/{exec_name}")
             packaged_entries.append(f"{app_prefix}/{exec_name}")
@@ -2015,13 +2718,30 @@ def package_ios_ipa(
             packaged_entries.append(f"{app_prefix}/flint-build-plan.json")
 
     ipa_sha = hashlib.sha256(ipa_path.read_bytes()).hexdigest()
-    ok = (dry_run or compiled_native) and flpk_info["magic_ok"]
+    sign_ok = (not require_signed) or (signed and moltenvk_bundled)
+    ok = (dry_run or compiled_native) and flpk_info["magic_ok"] and sign_ok
+    final_error = compile_error
+    if require_signed and not sign_ok:
+        missing_msg = "; ".join(packaging_errors) if packaging_errors else (
+            f"require_signed=True failed (moltenvk_bundled={moltenvk_bundled}, signed={signed}); "
+            "provide MoltenVK.framework and macOS codesign."
+        )
+        final_error = f"{final_error}; {missing_msg}" if final_error else missing_msg
+
     res: Dict[str, Any] = {
         "ok": ok,
         "target": "ios-ipa",
         "dry_run": dry_run,
+        "require_signed": require_signed,
         "compiled_native": compiled_native,
         "sdk_available": sdk_info["ready"],
+        "moltenvk_bundled": moltenvk_bundled,
+        "moltenvk_source": mvk_src_str,
+        "signed": signed,
+        "sign_identity": eff_sign_identity if signed else "",
+        "packaging_mode": packaging_mode,
+        "staged_assets": staged_assets,
+        "staged_packages": staged_packages,
         "app_name": eff_name,
         "bundle_id": eff_bundle_id,
         "staging_dir": str(staging_dir),
@@ -2033,8 +2753,8 @@ def package_ios_ipa(
         "ipa_entries": packaged_entries,
         "build_plan": str(plan_path),
     }
-    if compile_error:
-        res["error"] = compile_error
+    if final_error:
+        res["error"] = final_error
     return res
 
 
@@ -2090,6 +2810,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_apk.add_argument("--entry", default="", help="Entry .mojo file override.")
     p_apk.add_argument("--assets", type=Path, default=None, help="Loose assets directory.")
     p_apk.add_argument("--flpk", type=Path, default=None, help="Prebuilt .flpk asset pack path.")
+    p_apk.add_argument("--keystore", type=Path, default=None, help="Android signing keystore (.jks/.keystore) for release signing.")
+    p_apk.add_argument("--ks-pass", default="", help="Android keystore password (defaults to 'android' for debug keystore).")
+    p_apk.add_argument("--ks-key-alias", default="", help="Key alias inside the Android keystore.")
+    p_apk.add_argument("--require-signed", action="store_true", help="Fail closed unless binary AXML, zipalign -p 4, and apksigner sign all succeed.")
     p_apk.add_argument("--dry-run", action="store_true", help="Stage & validate AndroidManifest.xml/.flpk/.apk without NDK.")
     p_apk.add_argument("--json", action="store_true", help="Emit JSON output.")
 
@@ -2104,6 +2828,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_ipa.add_argument("--entry", default="", help="Entry .mojo file override.")
     p_ipa.add_argument("--assets", type=Path, default=None, help="Loose assets directory.")
     p_ipa.add_argument("--flpk", type=Path, default=None, help="Prebuilt .flpk asset pack path.")
+    p_ipa.add_argument("--moltenvk-framework", type=Path, default=None, help="Path to MoltenVK.framework or MoltenVK.xcframework.")
+    p_ipa.add_argument("--sign-identity", default="", help="Apple codesign identity (default '-' ad-hoc when codesign is available).")
+    p_ipa.add_argument("--require-signed", action="store_true", help="Fail closed unless MoltenVK.framework is bundled and codesign succeeds.")
     p_ipa.add_argument("--dry-run", action="store_true", help="Stage & validate Info.plist/.flpk/.ipa without Xcode SDK.")
     p_ipa.add_argument("--json", action="store_true", help="Emit JSON output.")
 
@@ -2170,6 +2897,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 entry=args.entry,
                 assets_dir=args.assets,
                 flpk_path=args.flpk,
+                keystore=args.keystore,
+                ks_pass=args.ks_pass,
+                ks_key_alias=args.ks_key_alias,
+                require_signed=args.require_signed,
                 dry_run=args.dry_run,
             )
             if args.json:
@@ -2194,6 +2925,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 entry=args.entry,
                 assets_dir=args.assets,
                 flpk_path=args.flpk,
+                moltenvk_framework=args.moltenvk_framework,
+                sign_identity=args.sign_identity,
+                require_signed=args.require_signed,
                 dry_run=args.dry_run,
             )
             if args.json:

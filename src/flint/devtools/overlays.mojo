@@ -16,6 +16,7 @@ from flint.core.console import (
     KEY_TAB,
     console_visible_log_window,
     register_builtin_console_commands,
+    utf8_scalar_count_prefix,
 )
 from flint.core.cvars import (
     CVAR_TYPE_BOOL,
@@ -41,7 +42,9 @@ from flint.platform.input import InputState
 from flint.platform.os import file_size, process_rss_bytes
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.aaa_vsm import VSM_PHYS_TILE_COUNT, VSM_VIRTUAL_RES
+from flint.render.font import SdfFont, bitmap_glyph
 from flint.render.simd_canvas import SimdCanvas
+from flint.ui.draw_list import UiDrawList
 
 comptime KEY_GRAVE: Int = 96
 comptime KEY_MINUS: Int = 45
@@ -66,9 +69,92 @@ comptime KEY_RIGHT_SUPER: Int = 347
 
 
 def console_caret_x(origin_x: Int, cursor: Int, line_len: Int, scale: Int = 2) -> Int:
-    """Computes pixel X position of the `DevConsole` caret for `"> " + line` at `self.console.cursor` (#026)."""
+    """Computes pixel X position of the `DevConsole` caret for `"> " + line` given column index and length (#026)."""
     var cur = max(0, min(max(0, line_len), cursor))
     return origin_x + (2 + cur) * (6 * max(1, scale))
+
+
+def console_caret_x(origin_x: Int, line: String, cursor_byte: Int, scale: Int = 2) -> Int:
+    """Computes pixel X position of the `DevConsole` caret using UTF-8 scalar column count
+    (not raw UTF-8 byte offset) so multi-byte text carets align accurately (#026/#099)."""
+    var col = utf8_scalar_count_prefix(line, cursor_byte)
+    return origin_x + (2 + col) * (6 * max(1, scale))
+
+
+@always_inline
+def _ov_argb(rgb: UInt32, alpha: Int = 255) -> UInt32:
+    var a = UInt32(max(0, min(255, alpha)))
+    return (a << 24) | (rgb & UInt32(0x00FFFFFF))
+
+
+def _ov_clip_utf8_cols(text: String, max_cols: Int) -> String:
+    """Clips `text` to at most `max_cols` UTF-8 Unicode scalars without slicing mid-codepoint."""
+    if max_cols <= 0 or text.byte_length() == 0:
+        return String()
+    var b = text.as_bytes()
+    var n = len(b)
+    var cols = 0
+    var cut = 0
+    while cut < n:
+        if (Int(b[cut]) & 0xC0) != 0x80:
+            if cols >= max_cols:
+                break
+            cols += 1
+        cut += 1
+    return String(text[byte=0:cut]) if cut < n else text
+
+
+def _ov_draw_ui_text(
+    mut ui: UiDrawList,
+    x: Int,
+    y: Int,
+    text: String,
+    rgb: UInt32,
+    scale: Int,
+    font_slot: Int,
+    font: SdfFont,
+):
+    if scale <= 0 or text.byte_length() == 0:
+        return
+    var rgba = _ov_argb(rgb, 255)
+    if font_slot >= 0 and font.valid:
+        var fs = Float32(10 * scale)
+        ui.add_text(font_slot, font, text, Float32(x), Float32(y) + fs * Float32(0.85), fs, rgba)
+        return
+    var pen_x = x
+    var bytes = text.as_bytes()
+    var i = 0
+    while i < len(bytes):
+        var b = Int(bytes[i])
+        if (b & 0xC0) == 0x80:
+            i += 1
+            continue
+        var code = b if b < 128 else 63  # '?' fallback for non-ASCII in 5x7 ASCII bitmap font
+        if code == 32:
+            pen_x += 6 * scale
+            i += 1
+            continue
+        var glyph = bitmap_glyph(code)
+        for row in range(7):
+            var row_bits = Int((glyph >> UInt64(row * 5)) & 0x1F)
+            var col = 0
+            while col < 5:
+                if ((row_bits >> col) & 1) == 0:
+                    col += 1
+                    continue
+                var run_start = col
+                col += 1
+                while col < 5 and ((row_bits >> col) & 1) != 0:
+                    col += 1
+                ui.add_rect(
+                    Float32(pen_x + run_start * scale),
+                    Float32(y + row * scale),
+                    Float32((col - run_start) * scale),
+                    Float32(scale),
+                    rgba,
+                )
+        pen_x += 6 * scale
+        i += 1
 
 
 def map_console_key_with_shift(key_code: Int, shift: Bool) -> Int:
@@ -202,6 +288,7 @@ struct FlintDevOverlays(Resource, Movable):
     var _bound_cvars_addr: Int
     var _bound_tweaks_addr: Int
     var clipboard_buffer: String
+    var clipboard_copy_dirty: Bool
     var show_profiler: Bool
     var show_memory: Bool
     var show_gpu_inspector: Bool
@@ -218,6 +305,7 @@ struct FlintDevOverlays(Resource, Movable):
         self._bound_cvars_addr = 0
         self._bound_tweaks_addr = 0
         self.clipboard_buffer = String()
+        self.clipboard_copy_dirty = False
         self.show_profiler = False
         self.show_memory = False
         self.show_gpu_inspector = False
@@ -256,6 +344,24 @@ struct FlintDevOverlays(Resource, Movable):
     def set_clipboard(mut self, text: String):
         """Sets the clipboard text used by `Ctrl+V` / `Cmd+V` paste in `DevConsole` (#026)."""
         self.clipboard_buffer = text
+
+    def consume_clipboard_copy(mut self) -> Tuple[Bool, String]:
+        """Returns `(True, copied_text)` once after `Ctrl+C`/`Cmd+C` in `DevConsole` so the
+        runtime can publish it to the OS clipboard (#026)."""
+        if not self.clipboard_copy_dirty:
+            return (False, String())
+        self.clipboard_copy_dirty = False
+        return (True, self.clipboard_buffer)
+
+    def has_visible_overlay(self) -> Bool:
+        """True when any DevTools overlay panel (console, profiler, memory, GPU inspector, or
+        bound `TweakPanel`) is currently visible."""
+        if self.console.open or self.show_profiler or self.show_memory or self.show_gpu_inspector:
+            return True
+        if self._bound_tweaks_addr != 0:
+            ref tw = Pointer[TweakPanel, ImmutAnyOrigin](unsafe_from_address=self._bound_tweaks_addr)[unsafe_offset=0]
+            return tw.visible
+        return self.show_cvars
 
     def sync_aaa_renderer(mut self, ren: FlintAaaVulkanRenderer):
         self.gpu_stats.attached = True
@@ -373,6 +479,7 @@ struct FlintDevOverlays(Resource, Movable):
             return
         if ctrl and input.key_pressed(KEY_C):
             self.clipboard_buffer = self.console.line
+            self.clipboard_copy_dirty = True
             return
 
         # Explicit named navigation & editing keys (zero 32..310 polling)
@@ -652,19 +759,246 @@ struct FlintDevOverlays(Resource, Movable):
             for i in range(win[0], win[1]):
                 if ly + 10 > ch - 32:
                     break
-                var row_txt = self.console.log[i]
-                if row_txt.byte_length() > max_chars:
-                    var clipped = String(row_txt[byte=0:max_chars])
-                    row_txt = clipped^
+                var row_txt = _ov_clip_utf8_cols(self.console.log[i], max_chars)
                 canvas.draw_text(16, ly, row_txt, 0xCFD9E4, 1)
                 ly += CONSOLE_LOG_LINE_H
             canvas.draw_rect(12, ch - 30, canvas.width - 24, 22, 0x162232)
             var prompt_x = 18
             var prompt_y = ch - 23
             canvas.draw_text(prompt_x, prompt_y, "> " + self.console.line, 0xFFE082, 2)
-            var caret_x = console_caret_x(prompt_x, self.console.cursor, self.console.line.byte_length(), 2)
+            var caret_x = console_caret_x(prompt_x, self.console.line, self.console.cursor, 2)
             if caret_x < canvas.width - 14:
                 canvas.draw_rect(caret_x, ch - 26, 2, 16, 0xFFE082)
+
+    def render_ui(
+        self,
+        mut ui: UiDrawList,
+        width: Int,
+        height: Int,
+        font_slot: Int = -1,
+        font: SdfFont = SdfFont(),
+    ) -> Int:
+        """Projects visible DevTools overlays (`DevConsole`, profiler, memory, GPU inspector, and
+        bound `TweakPanel`) into `UiDrawList` (zero work when all overlays are closed, #026)."""
+        if width <= 0 or height <= 0 or not self.has_visible_overlay():
+            return 0
+        var before = ui.count()
+        var top_off = 232 if self.console.open else 46
+
+        if self.show_profiler:
+            var px = 14
+            var py = top_off
+            ui.add_rect(
+                Float32(px),
+                Float32(py),
+                Float32(372),
+                Float32(118),
+                _ov_argb(0x0B121C, 232),
+                corner_radius=Float32(6.0),
+                border_width=Float32(1.0),
+                border_color=_ov_argb(0x4AD295, 255),
+            )
+            _ov_draw_ui_text(ui, px + 10, py + 10, "FLINT PROFILER [F2]", 0x4AD295, 2, font_slot, font)
+            _ov_draw_ui_text(
+                ui,
+                px + 10,
+                py + 34,
+                "BACKEND: " + self.active_backend_name + "  |  FPS: " + String(self.fps),
+                0xF2F5F8,
+                1,
+                font_slot,
+                font,
+            )
+            _ov_draw_ui_text(
+                ui,
+                px + 10,
+                py + 52,
+                "SIM TICK: " + String(self.tick_us) + " US  |  RENDER: " + String(self.render_us) + " US",
+                0xFFD479,
+                1,
+                font_slot,
+                font,
+            )
+            var bar_w = min(340, max(4, (self.render_us * 340) // 16667))
+            ui.add_rect(Float32(px + 10), Float32(py + 92), Float32(340), Float32(10), _ov_argb(0x1E2A38, 255))
+            ui.add_rect(
+                Float32(px + 10),
+                Float32(py + 92),
+                Float32(bar_w),
+                Float32(10),
+                _ov_argb(UInt32(0x4AD295) if bar_w < 260 else UInt32(0xF49E38), 255),
+            )
+
+        if self.show_memory:
+            var mx = max(12, width - 364)
+            var my = top_off
+            var live_kib = mem_total(W_CPU_LIVE) // 1024
+            var peak_kib = mem_total(W_CPU_PEAK) // 1024
+            var vram_kib = mem_total(W_VRAM_LIVE) // 1024
+            var rss_mib = process_rss_bytes() // (1024 * 1024)
+            ui.add_rect(
+                Float32(mx),
+                Float32(my),
+                Float32(350),
+                Float32(210),
+                _ov_argb(0x0C1420, 232),
+                corner_radius=Float32(6.0),
+                border_width=Float32(1.0),
+                border_color=_ov_argb(0x58B4FF, 255),
+            )
+            _ov_draw_ui_text(ui, mx + 10, my + 10, "FLINT MEMORY BUDGETS [F3]", 0x58B4FF, 2, font_slot, font)
+            _ov_draw_ui_text(
+                ui,
+                mx + 10,
+                my + 34,
+                "CPU LIVE: " + String(live_kib) + " KIB  |  PEAK: " + String(peak_kib) + " KIB",
+                0xF2F5F8,
+                1,
+                font_slot,
+                font,
+            )
+            _ov_draw_ui_text(
+                ui,
+                mx + 10,
+                my + 50,
+                "VRAM LIVE: " + String(vram_kib) + " KIB  |  OS RSS: " + String(rss_mib) + " MIB",
+                0xFFD479,
+                1,
+                font_slot,
+                font,
+            )
+            var row_y = my + 72
+            var shown = 0
+            for tag in range(MEM_TAGS):
+                var tag_bytes = mem_live(tag)
+                if tag_bytes > 0 and shown < 8:
+                    _ov_draw_ui_text(
+                        ui,
+                        mx + 14,
+                        row_y,
+                        mem_tag_key(tag).upper() + ": " + String(tag_bytes // 1024) + " KIB",
+                        0xC8D6E5,
+                        1,
+                        font_slot,
+                        font,
+                    )
+                    row_y += 16
+                    shown += 1
+
+        if self.show_gpu_inspector:
+            var gx = 14
+            var gy = top_off + (124 if self.show_profiler else 0)
+            ui.add_rect(
+                Float32(gx),
+                Float32(gy),
+                Float32(436),
+                Float32(186),
+                _ov_argb(0x08101C, 232),
+                corner_radius=Float32(6.0),
+                border_width=Float32(1.0),
+                border_color=_ov_argb(0x82AAFF, 255),
+            )
+            _ov_draw_ui_text(ui, gx + 10, gy + 10, "GPU BUFFER INSPECTOR [F4]", 0x82AAFF, 2, font_slot, font)
+            if self.gpu_stats.attached:
+                _ov_draw_ui_text(
+                    ui,
+                    gx + 10,
+                    gy + 34,
+                    "VISBUFFER: " + String(self.gpu_stats.render_w) + "X" + String(self.gpu_stats.render_h) + " -> " + String(self.gpu_stats.output_w) + "X" + String(self.gpu_stats.output_h),
+                    0xC8D6E5,
+                    1,
+                    font_slot,
+                    font,
+                )
+                _ov_draw_ui_text(
+                    ui,
+                    gx + 10,
+                    gy + 50,
+                    "MESHLETS: " + String(self.gpu_stats.culled_meshlet_draws) + "/" + String(self.gpu_stats.total_meshlets) + " INST:" + String(self.gpu_stats.submitted_instances),
+                    0xC8D6E5,
+                    1,
+                    font_slot,
+                    font,
+                )
+                _ov_draw_ui_text(
+                    ui,
+                    gx + 10,
+                    gy + 66,
+                    "RG: " + String(self.gpu_stats.rg_passes) + "P " + String(self.gpu_stats.rg_total_gpu_us) + "US | F:" + String(self.gpu_stats.frame_index),
+                    0xFFD479,
+                    1,
+                    font_slot,
+                    font,
+                )
+            else:
+                _ov_draw_ui_text(
+                    ui,
+                    gx + 10,
+                    gy + 34,
+                    "BACKEND: " + self.active_backend_name + " | " + String(width) + "X" + String(height),
+                    0xFFD479,
+                    1,
+                    font_slot,
+                    font,
+                )
+
+        if self.console.open:
+            var ch = min(CONSOLE_PANEL_HEIGHT, height)
+            ui.push_clip(0, 0, width, ch)
+            ui.add_rect(Float32(0), Float32(0), Float32(width), Float32(ch), _ov_argb(0x0A1018, 240))
+            ui.add_rect(Float32(0), Float32(0), Float32(width), Float32(2), _ov_argb(0xF49E38, 255))
+            ui.add_rect(Float32(0), Float32(max(0, ch - 2)), Float32(width), Float32(2), _ov_argb(0xF49E38, 255))
+            var total_log = len(self.console.log)
+            var win = console_visible_log_window(total_log, ch, self.console.scroll_offset)
+            var header = String("FLINT DEV CONSOLE [~ TO CLOSE]")
+            if total_log > (win[1] - win[0]):
+                header += " [" + String(win[0] + 1) + "-" + String(win[1]) + "/" + String(total_log) + "]"
+            _ov_draw_ui_text(ui, 14, 10, header, 0xF49E38, 2, font_slot, font)
+            var ly = CONSOLE_LOG_TOP_Y
+            var max_chars = max(8, (width - 32) // 6)
+            for i in range(win[0], win[1]):
+                if ly + 10 > ch - 32:
+                    break
+                var row_txt = _ov_clip_utf8_cols(self.console.log[i], max_chars)
+                _ov_draw_ui_text(ui, 16, ly, row_txt, 0xCFD9E4, 1, font_slot, font)
+                ly += CONSOLE_LOG_LINE_H
+            ui.add_rect(
+                Float32(12),
+                Float32(max(0, ch - 30)),
+                Float32(max(16, width - 24)),
+                Float32(22),
+                _ov_argb(0x162232, 255),
+                corner_radius=Float32(3.0),
+            )
+            var prompt_x = 18
+            var prompt_y = max(0, ch - 23)
+            _ov_draw_ui_text(ui, prompt_x, prompt_y, "> " + self.console.line, 0xFFE082, 2, font_slot, font)
+            var caret_x = console_caret_x(prompt_x, self.console.line, self.console.cursor, 2)
+            if caret_x < width - 14:
+                ui.add_rect(Float32(caret_x), Float32(max(0, ch - 26)), Float32(2), Float32(16), _ov_argb(0xFFE082, 255))
+            ui.pop_clip()
+
+        if self._bound_tweaks_addr != 0:
+            ref tw = Pointer[TweakPanel, MutAnyOrigin](unsafe_from_address=self._bound_tweaks_addr)[unsafe_offset=0]
+            if tw.visible:
+                tw.render(ui, width, height, font_slot, font)
+        elif self.show_cvars:
+            var cx = max(12, width - 406)
+            var cy = top_off + (216 if self.show_memory else 0)
+            ui.add_rect(
+                Float32(cx),
+                Float32(cy),
+                Float32(392),
+                Float32(56),
+                _ov_argb(0x140E1E, 232),
+                corner_radius=Float32(6.0),
+                border_width=Float32(1.0),
+                border_color=_ov_argb(0xC792EA, 255),
+            )
+            _ov_draw_ui_text(ui, cx + 10, cy + 10, "CVAR TUNING MOVED TO TWEAK PANEL [F6]", 0xC792EA, 1, font_slot, font)
+            _ov_draw_ui_text(ui, cx + 10, cy + 30, "F5 OVERLAY RETIRED - BIND TWEAKPANEL OR PRESS F6", 0xFFD479, 1, font_slot, font)
+
+        return max(0, ui.count() - before)
 
     def render(self, mut canvas: SimdCanvas, cvars: CVarRegistry):
         _ = cvars.count()

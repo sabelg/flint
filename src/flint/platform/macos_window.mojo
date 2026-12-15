@@ -9,11 +9,34 @@ on Linux.
 from std.atomic import Atomic, Ordering
 from std.collections import List
 from std.ffi import external_call
+from std.math import isfinite, max, min
 from std.memory import bitcast
 from std.sys.info import CompilationTarget
 from flint.platform.dynlib import dl_open, dl_sym, dl_close
-from flint.platform.input import InputState
-from flint.platform.os import get_time, os_sleep_ms
+from flint.platform.input import (
+    InputState,
+    MAX_PADS,
+    PAD_A,
+    PAD_AXIS_DPAD_X,
+    PAD_AXIS_DPAD_Y,
+    PAD_AXIS_LEFT_X,
+    PAD_AXIS_LEFT_Y,
+    PAD_AXIS_LT,
+    PAD_AXIS_RIGHT_X,
+    PAD_AXIS_RIGHT_Y,
+    PAD_AXIS_RT,
+    PAD_B,
+    PAD_BACK,
+    PAD_GUIDE,
+    PAD_LB,
+    PAD_LEFT_STICK,
+    PAD_RB,
+    PAD_RIGHT_STICK,
+    PAD_START,
+    PAD_X,
+    PAD_Y,
+)
+from flint.platform.os import TARGET_OS_IOS, current_target_os, get_time, os_sleep_ms
 from flint.platform.traits import (
     WindowBackend,
     LifecycleEvent,
@@ -495,6 +518,513 @@ def _filter_cocoa_text_utf8(chars_utf8: String) -> String:
     return String(unsafe_from_utf8=out_bytes) if len(out_bytes) > 0 else String()
 
 
+# ==============================================================================
+# Pure-Mojo Apple `GameController.framework` & `CoreHaptics.framework` Hub (#035)
+# ==============================================================================
+
+
+@fieldwise_init
+struct AppleGamepadSnapshot(Copyable, ImplicitlyCopyable, Movable):
+    """Normalized `GCExtendedGamepad` snapshot (Y+ = up per Apple GameController convention)."""
+    var connected: Bool
+    var left_x: Float32
+    var left_y: Float32
+    var right_x: Float32
+    var right_y: Float32
+    var left_trigger: Float32
+    var right_trigger: Float32
+    var dpad_x: Float32
+    var dpad_y: Float32
+    var button_a: Bool
+    var button_b: Bool
+    var button_x: Bool
+    var button_y: Bool
+    var left_shoulder: Bool
+    var right_shoulder: Bool
+    var button_menu: Bool
+    var button_options: Bool
+    var button_home: Bool
+    var left_thumbstick_btn: Bool
+    var right_thumbstick_btn: Bool
+    var vendor_id: UInt16
+
+    def __init__(out self):
+        self.connected = False
+        self.left_x = 0.0
+        self.left_y = 0.0
+        self.right_x = 0.0
+        self.right_y = 0.0
+        self.left_trigger = 0.0
+        self.right_trigger = 0.0
+        self.dpad_x = 0.0
+        self.dpad_y = 0.0
+        self.button_a = False
+        self.button_b = False
+        self.button_x = False
+        self.button_y = False
+        self.left_shoulder = False
+        self.right_shoulder = False
+        self.button_menu = False
+        self.button_options = False
+        self.button_home = False
+        self.left_thumbstick_btn = False
+        self.right_thumbstick_btn = False
+        self.vendor_id = UInt16(0)
+
+
+def _gc_clamp_axis(v: Float32) -> Int:
+    var c = max(Float32(-1.0), min(Float32(1.0), v)) if isfinite(v) else Float32(0.0)
+    return Int(c * Float32(32767.0))
+
+
+def _gc_clamp_trigger(v: Float32) -> Int:
+    var c = max(Float32(0.0), min(Float32(1.0), v)) if isfinite(v) else Float32(0.0)
+    return Int(c * Float32(32767.0))
+
+
+def apply_apple_gamepad_snapshot(snap: AppleGamepadSnapshot, mut input: InputState, slot: Int = 0):
+    """Maps an Apple `GCExtendedGamepad` snapshot into Flint `InputState.pads[slot]` (#035).
+
+    Inverts Apple's Y-up stick & d-pad axes into Flint's Y-down gamepad convention so
+    `PAD_STICK_UP` / `PAD_UP` fire when `y > 0`, and routes buttons through `input.pad_map`
+    and `input.toggle_pads`.
+    """
+    if slot < 0 or slot >= MAX_PADS or slot >= len(input.pads):
+        return
+    if not snap.connected:
+        if input.pads[slot].connected:
+            input.pads[slot].connected = False
+            input.pads[slot].clear()
+        return
+    var dz_l = input.deadzone_left
+    var dz_r = input.deadzone_right
+    ref pad = input.pads[slot]
+    pad.connected = True
+    pad.vendor_id = snap.vendor_id
+    pad.apply_event_with(2, PAD_AXIS_LEFT_X, _gc_clamp_axis(snap.left_x), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_LEFT_Y, _gc_clamp_axis(-snap.left_y), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_RIGHT_X, _gc_clamp_axis(snap.right_x), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_RIGHT_Y, _gc_clamp_axis(-snap.right_y), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_LT, _gc_clamp_trigger(snap.left_trigger), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_RT, _gc_clamp_trigger(snap.right_trigger), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_DPAD_X, _gc_clamp_axis(snap.dpad_x), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.apply_event_with(2, PAD_AXIS_DPAD_Y, _gc_clamp_axis(-snap.dpad_y), input.pad_map, input.toggle_pads, dz_l, dz_r)
+    pad.set_mapped(PAD_A, snap.button_a, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_B, snap.button_b, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_X, snap.button_x, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_Y, snap.button_y, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_LB, snap.left_shoulder, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_RB, snap.right_shoulder, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_START, snap.button_menu, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_BACK, snap.button_options, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_GUIDE, snap.button_home, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_LEFT_STICK, snap.left_thumbstick_btn, input.pad_map, input.toggle_pads)
+    pad.set_mapped(PAD_RIGHT_STICK, snap.right_thumbstick_btn, input.pad_map, input.toggle_pads)
+
+
+struct AppleGameControllerHub(Movable):
+    """Pure-Mojo Apple `GameController.framework` (`GCController` / `GCExtendedGamepad`) &
+    `CoreHaptics.framework` (`CHHapticEngine`) dual-motor rumble hub for macOS & iOS (#035)."""
+    var objc_lib: Int
+    var gc_lib: Int
+    var ch_lib: Int
+    var fn_get_class: Int
+    var fn_sel_reg: Int
+    var fn_msg_send: Int
+    var initialized: Bool
+    var connected_count: Int
+    var rumble_low: Array[Float32, MAX_PADS]
+    var rumble_high: Array[Float32, MAX_PADS]
+    var rumble_duration_ms: Array[Int, MAX_PADS]
+    var rumble_dispatch_count: Int
+    var haptic_engines_left: Array[UInt64, MAX_PADS]
+    var haptic_engines_right: Array[UInt64, MAX_PADS]
+
+    def __init__(out self):
+        self.objc_lib = 0
+        self.gc_lib = 0
+        self.ch_lib = 0
+        self.fn_get_class = 0
+        self.fn_sel_reg = 0
+        self.fn_msg_send = 0
+        self.initialized = False
+        self.connected_count = 0
+        self.rumble_low = Array[Float32, MAX_PADS](fill=Float32(0.0))
+        self.rumble_high = Array[Float32, MAX_PADS](fill=Float32(0.0))
+        self.rumble_duration_ms = Array[Int, MAX_PADS](fill=0)
+        self.rumble_dispatch_count = 0
+        self.haptic_engines_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
+        self.haptic_engines_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
+
+    def __moveinit__(out self, deinit existing: Self):
+        self.objc_lib = existing.objc_lib
+        self.gc_lib = existing.gc_lib
+        self.ch_lib = existing.ch_lib
+        self.fn_get_class = existing.fn_get_class
+        self.fn_sel_reg = existing.fn_sel_reg
+        self.fn_msg_send = existing.fn_msg_send
+        self.initialized = existing.initialized
+        self.connected_count = existing.connected_count
+        self.rumble_low = existing.rumble_low
+        self.rumble_high = existing.rumble_high
+        self.rumble_duration_ms = existing.rumble_duration_ms
+        self.rumble_dispatch_count = existing.rumble_dispatch_count
+        self.haptic_engines_left = existing.haptic_engines_left
+        self.haptic_engines_right = existing.haptic_engines_right
+        existing.objc_lib = 0
+        existing.gc_lib = 0
+        existing.ch_lib = 0
+        existing.initialized = False
+        existing.haptic_engines_left = Array[UInt64, MAX_PADS](fill=UInt64(0))
+        existing.haptic_engines_right = Array[UInt64, MAX_PADS](fill=UInt64(0))
+
+    def __deinit__(deinit self):
+        self.shutdown()
+
+    def _cls(self, name: String) -> UInt64:
+        if self.fn_get_class == 0:
+            return UInt64(0)
+        var owned = name
+        var fn_p = self.fn_get_class
+        comptime GetClsFn = def(Int) thin abi("C") -> UInt64
+        var c = Pointer(to=fn_p).unsafe_bitcast[GetClsFn]()[unsafe_offset=0](
+            Int(owned.as_c_string_span().ptr())
+        )
+        _ = owned.byte_length()
+        return c
+
+    def _sel(self, name: String) -> UInt64:
+        if self.fn_sel_reg == 0:
+            return UInt64(0)
+        var owned = name
+        var fn_p = self.fn_sel_reg
+        comptime SelFn = def(Int) thin abi("C") -> UInt64
+        var s = Pointer(to=fn_p).unsafe_bitcast[SelFn]()[unsafe_offset=0](
+            Int(owned.as_c_string_span().ptr())
+        )
+        _ = owned.byte_length()
+        return s
+
+    def _msg0(self, obj: UInt64, sel_name: String) -> UInt64:
+        if obj == 0 or self.fn_msg_send == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        var fn_p = self.fn_msg_send
+        comptime Msg0 = def(UInt64, UInt64) thin abi("C") -> UInt64
+        return Pointer(to=fn_p).unsafe_bitcast[Msg0]()[unsafe_offset=0](obj, sel)
+
+    def _msg0_f32(self, obj: UInt64, sel_name: String) -> Float32:
+        if obj == 0 or self.fn_msg_send == 0:
+            return Float32(0.0)
+        var sel = self._sel(sel_name)
+        var fn_p = self.fn_msg_send
+        comptime MsgF32 = def(UInt64, UInt64) thin abi("C") -> Float32
+        return Pointer(to=fn_p).unsafe_bitcast[MsgF32]()[unsafe_offset=0](obj, sel)
+
+    def _msg1_u64(self, obj: UInt64, sel_name: String, arg0: UInt64) -> UInt64:
+        if obj == 0 or self.fn_msg_send == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        var fn_p = self.fn_msg_send
+        comptime Msg1 = def(UInt64, UInt64, UInt64) thin abi("C") -> UInt64
+        return Pointer(to=fn_p).unsafe_bitcast[Msg1]()[unsafe_offset=0](obj, sel, arg0)
+
+    def _msg1_int(self, obj: UInt64, sel_name: String, arg0: Int) -> UInt64:
+        if obj == 0 or self.fn_msg_send == 0:
+            return UInt64(0)
+        var sel = self._sel(sel_name)
+        var fn_p = self.fn_msg_send
+        comptime Msg1I = def(UInt64, UInt64, Int) thin abi("C") -> UInt64
+        return Pointer(to=fn_p).unsafe_bitcast[Msg1I]()[unsafe_offset=0](obj, sel, arg0)
+
+    def _nsstring(self, text: String) -> UInt64:
+        var cls = self._cls("NSString")
+        if cls == 0 or self.fn_msg_send == 0:
+            return UInt64(0)
+        var sel = self._sel("stringWithUTF8String:")
+        var owned = text
+        var fn_p = self.fn_msg_send
+        comptime MsgPtr = def(UInt64, UInt64, Int) thin abi("C") -> UInt64
+        var ns = Pointer(to=fn_p).unsafe_bitcast[MsgPtr]()[unsafe_offset=0](
+            cls, sel, Int(owned.as_c_string_span().ptr())
+        )
+        _ = owned.byte_length()
+        return ns
+
+    def _load_darwin_frameworks(mut self) -> Bool:
+        if self.initialized:
+            return True
+        self.objc_lib = dl_open("/usr/lib/libobjc.A.dylib")
+        self.gc_lib = dl_open("/System/Library/Frameworks/GameController.framework/GameController")
+        self.ch_lib = dl_open("/System/Library/Frameworks/CoreHaptics.framework/CoreHaptics")
+        if self.objc_lib == 0 or self.gc_lib == 0:
+            self.shutdown()
+            return False
+        self.fn_get_class = dl_sym(self.objc_lib, "objc_getClass")
+        self.fn_sel_reg = dl_sym(self.objc_lib, "sel_registerName")
+        self.fn_msg_send = dl_sym(self.objc_lib, "objc_msgSend")
+        if self.fn_get_class == 0 or self.fn_sel_reg == 0 or self.fn_msg_send == 0:
+            self.shutdown()
+            return False
+        self.initialized = True
+        return True
+
+    def initialize(mut self) -> Bool:
+        """Loads `GameController.framework` & `CoreHaptics.framework` via `dl_open` on macOS/iOS."""
+        comptime if CompilationTarget.is_macos():
+            return self._load_darwin_frameworks()
+        elif not CompilationTarget.is_linux():
+            if current_target_os() == TARGET_OS_IOS:
+                return self._load_darwin_frameworks()
+            return False
+        else:
+            return False
+
+    def _read_button_pressed(self, gamepad: UInt64, sel_name: String) -> Bool:
+        var btn = self._msg0(gamepad, sel_name)
+        if btn == 0:
+            return False
+        return (self._msg0(btn, "isPressed") & UInt64(0xFF)) != UInt64(0)
+
+    def _read_axis_value(self, axis_obj: UInt64) -> Float32:
+        if axis_obj == 0:
+            return Float32(0.0)
+        return self._msg0_f32(axis_obj, "value")
+
+    def _poll_darwin_controllers(mut self, mut input: InputState) -> Int:
+        if not self.initialized or self.fn_msg_send == 0:
+            return 0
+        var gc_cls = self._cls("GCController")
+        if gc_cls == 0:
+            return 0
+        var arr = self._msg0(gc_cls, "controllers")
+        if arr == 0:
+            self.connected_count = 0
+            return 0
+        var count = min(MAX_PADS, max(0, Int(self._msg0(arr, "count"))))
+        self.connected_count = count
+        for slot in range(MAX_PADS):
+            if slot >= count:
+                apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
+                continue
+            var ctrl = self._msg1_int(arr, "objectAtIndex:", slot)
+            if ctrl == 0:
+                apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
+                continue
+            var ext = self._msg0(ctrl, "extendedGamepad")
+            if ext == 0:
+                apply_apple_gamepad_snapshot(AppleGamepadSnapshot(), input, slot)
+                continue
+            var snap = AppleGamepadSnapshot()
+            snap.connected = True
+            var ls = self._msg0(ext, "leftThumbstick")
+            if ls != 0:
+                snap.left_x = self._read_axis_value(self._msg0(ls, "xAxis"))
+                snap.left_y = self._read_axis_value(self._msg0(ls, "yAxis"))
+            var rs = self._msg0(ext, "rightThumbstick")
+            if rs != 0:
+                snap.right_x = self._read_axis_value(self._msg0(rs, "xAxis"))
+                snap.right_y = self._read_axis_value(self._msg0(rs, "yAxis"))
+            var dpad = self._msg0(ext, "dpad")
+            if dpad != 0:
+                snap.dpad_x = self._read_axis_value(self._msg0(dpad, "xAxis"))
+                snap.dpad_y = self._read_axis_value(self._msg0(dpad, "yAxis"))
+            snap.left_trigger = self._read_axis_value(self._msg0(ext, "leftTrigger"))
+            snap.right_trigger = self._read_axis_value(self._msg0(ext, "rightTrigger"))
+            snap.button_a = self._read_button_pressed(ext, "buttonA")
+            snap.button_b = self._read_button_pressed(ext, "buttonB")
+            snap.button_x = self._read_button_pressed(ext, "buttonX")
+            snap.button_y = self._read_button_pressed(ext, "buttonY")
+            snap.left_shoulder = self._read_button_pressed(ext, "leftShoulder")
+            snap.right_shoulder = self._read_button_pressed(ext, "rightShoulder")
+            snap.button_menu = self._read_button_pressed(ext, "buttonMenu")
+            snap.button_options = self._read_button_pressed(ext, "buttonOptions")
+            snap.button_home = self._read_button_pressed(ext, "buttonHome")
+            snap.left_thumbstick_btn = self._read_button_pressed(ext, "leftThumbstickButton")
+            snap.right_thumbstick_btn = self._read_button_pressed(ext, "rightThumbstickButton")
+            apply_apple_gamepad_snapshot(snap, input, slot)
+        return count
+
+    def poll(mut self, mut input: InputState) -> Int:
+        """Polls connected Apple `GCController` instances into `InputState.pads` (#035)."""
+        comptime if CompilationTarget.is_macos():
+            return self._poll_darwin_controllers(input)
+        elif not CompilationTarget.is_linux():
+            if current_target_os() == TARGET_OS_IOS:
+                return self._poll_darwin_controllers(input)
+            return 0
+        else:
+            _ = input.uses_legacy_jsdev()
+            return 0
+
+    def _play_ch_motor(
+        mut self,
+        engine: UInt64,
+        intensity: Float32,
+        sharpness: Float32,
+        duration_s: Float64,
+    ):
+        if engine == 0 or self.fn_msg_send == 0 or self.ch_lib == 0:
+            return
+        if intensity <= Float32(1e-4) or duration_s <= Float64(0.0):
+            return
+        var param_cls = self._cls("CHHapticEventParameter")
+        var ev_cls = self._cls("CHHapticEvent")
+        var pat_cls = self._cls("CHHapticPattern")
+        var arr_cls = self._cls("NSArray")
+        if param_cls == 0 or ev_cls == 0 or pat_cls == 0 or arr_cls == 0:
+            return
+        var id_int = self._nsstring("CHHapticEventParameterIDHapticIntensity")
+        var id_shp = self._nsstring("CHHapticEventParameterIDHapticSharpness")
+        var ev_type = self._nsstring("CHHapticEventTypeHapticContinuous")
+        if id_int == 0 or id_shp == 0 or ev_type == 0:
+            return
+        var fn_p = self.fn_msg_send
+        comptime InitParamFn = def(UInt64, UInt64, UInt64, Float32) thin abi("C") -> UInt64
+        comptime InitEventFn = def(UInt64, UInt64, UInt64, UInt64, Float64, Float64) thin abi("C") -> UInt64
+        comptime InitPatFn = def(UInt64, UInt64, UInt64, UInt64, Int) thin abi("C") -> UInt64
+        comptime Arr2Fn = def(UInt64, UInt64, Int, Int) thin abi("C") -> UInt64
+        comptime StartAtFn = def(UInt64, UInt64, Float64, Int) thin abi("C") -> UInt8
+
+        var sel_init_param = self._sel("initWithParameterID:value:")
+        var p_int = Pointer(to=fn_p).unsafe_bitcast[InitParamFn]()[unsafe_offset=0](
+            self._msg0(param_cls, "alloc"), sel_init_param, id_int, intensity
+        )
+        var p_shp = Pointer(to=fn_p).unsafe_bitcast[InitParamFn]()[unsafe_offset=0](
+            self._msg0(param_cls, "alloc"), sel_init_param, id_shp, sharpness
+        )
+        var p_pair = Array[UInt64, 2](fill=UInt64(0))
+        p_pair[0] = p_int
+        p_pair[1] = p_shp
+        var sel_arr = self._sel("arrayWithObjects:count:")
+        var params_arr = Pointer(to=fn_p).unsafe_bitcast[Arr2Fn]()[unsafe_offset=0](
+            arr_cls, sel_arr, Int(Pointer(to=p_pair)), 2
+        )
+        _ = p_pair[0]
+        var sel_init_ev = self._sel("initWithEventType:parameters:relativeTime:duration:")
+        var ev = Pointer(to=fn_p).unsafe_bitcast[InitEventFn]()[unsafe_offset=0](
+            self._msg0(ev_cls, "alloc"), sel_init_ev, ev_type, params_arr, Float64(0.0), duration_s
+        )
+        var ev_one = Array[UInt64, 1](fill=ev)
+        var evs_arr = Pointer(to=fn_p).unsafe_bitcast[Arr2Fn]()[unsafe_offset=0](
+            arr_cls, sel_arr, Int(Pointer(to=ev_one)), 1
+        )
+        _ = ev_one[0]
+        var err_slot = UInt64(0)
+        var sel_init_pat = self._sel("initWithEvents:parameters:error:")
+        var pat = Pointer(to=fn_p).unsafe_bitcast[InitPatFn]()[unsafe_offset=0](
+            self._msg0(pat_cls, "alloc"), sel_init_pat, evs_arr, UInt64(0), Int(Pointer(to=err_slot))
+        )
+        if pat != 0:
+            var sel_mk = self._sel("makePlayerWithPattern:error:")
+            comptime MkPlayerFn = def(UInt64, UInt64, UInt64, Int) thin abi("C") -> UInt64
+            var player = Pointer(to=fn_p).unsafe_bitcast[MkPlayerFn]()[unsafe_offset=0](
+                engine, sel_mk, pat, Int(Pointer(to=err_slot))
+            )
+            if player != 0:
+                var sel_start = self._sel("startAtTime:error:")
+                _ = Pointer(to=fn_p).unsafe_bitcast[StartAtFn]()[unsafe_offset=0](
+                    player, sel_start, Float64(0.0), Int(Pointer(to=err_slot))
+                )
+            _ = self._msg0(pat, "release")
+        if ev != 0:
+            _ = self._msg0(ev, "release")
+        if p_int != 0:
+            _ = self._msg0(p_int, "release")
+        if p_shp != 0:
+            _ = self._msg0(p_shp, "release")
+
+    def _dispatch_darwin_rumble(mut self, slot: Int, low: Float32, high: Float32, duration_ms: Int):
+        if not self.initialized or self.fn_msg_send == 0 or self.ch_lib == 0:
+            return
+        var gc_cls = self._cls("GCController")
+        if gc_cls == 0:
+            return
+        var arr = self._msg0(gc_cls, "controllers")
+        if arr == 0:
+            return
+        var count = Int(self._msg0(arr, "count"))
+        if slot < 0 or slot >= count:
+            return
+        var ctrl = self._msg1_int(arr, "objectAtIndex:", slot)
+        if ctrl == 0:
+            return
+        var haptics = self._msg0(ctrl, "haptics")
+        if haptics == 0:
+            return
+        var err_slot = UInt64(0)
+        if self.haptic_engines_left[slot] == 0:
+            var loc_l = self._nsstring("GCHapticsLocalityLeftHandle")
+            var eng_l = self._msg1_u64(haptics, "createEngineWithLocality:", loc_l)
+            if eng_l == 0:
+                var loc_def = self._nsstring("GCHapticsLocalityDefault")
+                eng_l = self._msg1_u64(haptics, "createEngineWithLocality:", loc_def)
+            if eng_l != 0:
+                _ = self._msg1_int(eng_l, "startAndReturnError:", Int(Pointer(to=err_slot)))
+                self.haptic_engines_left[slot] = eng_l
+        if self.haptic_engines_right[slot] == 0:
+            var loc_r = self._nsstring("GCHapticsLocalityRightHandle")
+            var eng_r = self._msg1_u64(haptics, "createEngineWithLocality:", loc_r)
+            if eng_r != 0:
+                _ = self._msg1_int(eng_r, "startAndReturnError:", Int(Pointer(to=err_slot)))
+                self.haptic_engines_right[slot] = eng_r
+        var dur_s = Float64(duration_ms) / Float64(1000.0)
+        if self.haptic_engines_left[slot] != 0:
+            self._play_ch_motor(self.haptic_engines_left[slot], low, Float32(0.2), dur_s)
+        if self.haptic_engines_right[slot] != 0:
+            self._play_ch_motor(self.haptic_engines_right[slot], high, Float32(0.85), dur_s)
+
+    def set_rumble(
+        mut self,
+        low: Float32,
+        high: Float32,
+        duration_ms: Int = 150,
+        slot: Int = 0,
+    ) -> Bool:
+        """Sets dual-motor haptic rumble (`low` heavy motor, `high` light motor) for `slot` via
+        `GCController.haptics` / `CHHapticEngine` (#035)."""
+        if slot < 0 or slot >= MAX_PADS:
+            return False
+        var c_low = max(Float32(0.0), min(Float32(1.0), low)) if isfinite(low) else Float32(0.0)
+        var c_high = max(Float32(0.0), min(Float32(1.0), high)) if isfinite(high) else Float32(0.0)
+        var c_dur = max(0, min(5000, duration_ms))
+        self.rumble_low[slot] = c_low
+        self.rumble_high[slot] = c_high
+        self.rumble_duration_ms[slot] = c_dur
+        self.rumble_dispatch_count += 1
+        comptime if CompilationTarget.is_macos():
+            self._dispatch_darwin_rumble(slot, c_low, c_high, c_dur)
+        elif not CompilationTarget.is_linux():
+            if current_target_os() == TARGET_OS_IOS:
+                self._dispatch_darwin_rumble(slot, c_low, c_high, c_dur)
+        return True
+
+    def shutdown(mut self):
+        for slot in range(MAX_PADS):
+            if self.haptic_engines_left[slot] != 0 and self.fn_msg_send != 0:
+                _ = self._msg1_u64(self.haptic_engines_left[slot], "stopWithCompletionHandler:", UInt64(0))
+                _ = self._msg0(self.haptic_engines_left[slot], "release")
+            if self.haptic_engines_right[slot] != 0 and self.fn_msg_send != 0:
+                _ = self._msg1_u64(self.haptic_engines_right[slot], "stopWithCompletionHandler:", UInt64(0))
+                _ = self._msg0(self.haptic_engines_right[slot], "release")
+            self.haptic_engines_left[slot] = UInt64(0)
+            self.haptic_engines_right[slot] = UInt64(0)
+        if self.ch_lib != 0:
+            _ = dl_close(self.ch_lib)
+            self.ch_lib = 0
+        if self.gc_lib != 0:
+            _ = dl_close(self.gc_lib)
+            self.gc_lib = 0
+        if self.objc_lib != 0:
+            _ = dl_close(self.objc_lib)
+            self.objc_lib = 0
+        self.fn_get_class = 0
+        self.fn_sel_reg = 0
+        self.fn_msg_send = 0
+        self.initialized = False
+        self.connected_count = 0
+
+
 struct CocoaWindow(WindowBackend):
     """Pure-Mojo macOS Cocoa `WindowBackend` (`libobjc.A.dylib` + AppKit + `CAMetalLayer`)."""
     var ns_app: UInt64
@@ -546,6 +1076,7 @@ struct CocoaWindow(WindowBackend):
     var safe_insets: SafeAreaInsets
     var thermal_state: ThermalPowerState
     var last_frame_time_s: Float64
+    var game_controllers: AppleGameControllerHub
 
     def __init__(out self):
         self.ns_app = 0
@@ -595,6 +1126,7 @@ struct CocoaWindow(WindowBackend):
         self.safe_insets = SafeAreaInsets()
         self.thermal_state = ThermalPowerState()
         self.last_frame_time_s = 0.0
+        self.game_controllers = AppleGameControllerHub()
 
     def __moveinit__(out self, deinit existing: Self):
         self.ns_app = existing.ns_app
@@ -644,6 +1176,7 @@ struct CocoaWindow(WindowBackend):
         self.safe_insets = existing.safe_insets
         self.thermal_state = existing.thermal_state
         self.last_frame_time_s = existing.last_frame_time_s
+        self.game_controllers = existing.game_controllers^
         existing.ns_app = 0
         existing.ns_window = 0
         existing.ns_view = 0
@@ -857,6 +1390,7 @@ struct CocoaWindow(WindowBackend):
                 self.backing_scale = Float32(scale)
             _ = self.sync_metal_layer_retina()
             self._install_window_delegate()
+            _ = self.game_controllers.initialize()
             _ = self._msg1(self.ns_window, "makeKeyAndOrderFront:", 0)
             _ = self._msg1(self.ns_app, "activateIgnoringOtherApps:", 1)
             self.active_flag = True
@@ -1189,6 +1723,7 @@ struct CocoaWindow(WindowBackend):
                 )
                 _ = self._msg1(self.ns_app, "sendEvent:", ev)
             _ = self._msg0(self.ns_app, "updateWindows")
+            _ = self.game_controllers.poll(input)
             if pool != 0:
                 _ = self._msg0(pool, "drain")
         else:
@@ -1441,7 +1976,18 @@ struct CocoaWindow(WindowBackend):
     def virtual_keyboard_visible(self) -> Bool:
         return self.vkb_visible
 
+    def set_gamepad_rumble(
+        mut self,
+        low: Float32,
+        high: Float32,
+        duration_ms: Int = 150,
+        slot: Int = 0,
+    ) -> Bool:
+        """Dispatches dual-motor rumble to an Apple `GCController` via `CoreHaptics` (#035)."""
+        return self.game_controllers.set_rumble(low, high, duration_ms, slot)
+
     def shutdown(mut self):
+        self.game_controllers.shutdown()
         comptime if CompilationTarget.is_macos():
             if self.ns_window != 0 and self.fn_msg_send != 0:
                 if self.ns_delegate != 0:

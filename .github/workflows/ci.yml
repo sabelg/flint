@@ -346,6 +346,78 @@ jobs:
             fi
           done
 
+  android-apk-verify:
+    name: Android APK Binary AXML, Zipalign & Signature Verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Setup Android SDK build-tools (aapt2, zipalign, apksigner) & NDK probe
+        uses: android-actions/setup-android@v3
+        with:
+          packages: "build-tools;34.0.0 platforms;android-34"
+
+      - name: Build & verify signed Android APK (binary AXML + zipalign -p 4 + apksigner verify + NDK readiness)
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS_DIR="${ANDROID_HOME}/build-tools/34.0.0"
+          export PATH="${BUILD_TOOLS_DIR}:${PATH}"
+          command -v aapt2
+          command -v zipalign
+          command -v apksigner
+          command -v keytool
+
+          PROJ_DIR="/tmp/flint-android-apk-ci"
+          OUT_DIR="/tmp/flint-android-apk-out"
+          rm -rf "$PROJ_DIR" "$OUT_DIR"
+          mkdir -p "$PROJ_DIR/src" "$PROJ_DIR/assets/audio" "$PROJ_DIR/.flint/packages/demo_kit/src"
+          cat << 'EOF' > "$PROJ_DIR/flint.toml"
+          [project]
+          name = "FlintCiMobile"
+          version = "1.0.0"
+          entry = "src/main.mojo"
+          [mobile]
+          package_id = "com.flint.civerify"
+          EOF
+          printf 'def main():\n    pass\n' > "$PROJ_DIR/src/main.mojo"
+          printf 'hello-android-ci' > "$PROJ_DIR/assets/level.txt"
+          printf 'tone-data' > "$PROJ_DIR/assets/audio/ping.qoa"
+          printf 'comptime DEMO: Int = 1\n' > "$PROJ_DIR/.flint/packages/demo_kit/src/demo.mojo"
+
+          python3 tools/flint_pkg.py android-apk \
+            --project "$PROJ_DIR" \
+            --out "$OUT_DIR" \
+            --package-id com.flint.civerify \
+            --dry-run \
+            --require-signed \
+            --json > "$OUT_DIR.report.json"
+
+          python3 - "$OUT_DIR.report.json" << 'PY'
+          import json, sys, zipfile
+          rep = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert rep["ok"] is True, f"APK packaging failed: {rep}"
+          assert rep["binary_axml"] is True, f"Expected binary AXML: {rep}"
+          assert rep["axml_encoder"] == "aapt2", f"Expected real aapt2 encoder: {rep}"
+          assert rep["zipaligned"] is True, f"Expected zipalign -p 4: {rep}"
+          assert rep["signed"] is True, f"Expected apksigner sign: {rep}"
+          assert rep["packaging_mode"] == "debug_signed", f"Unexpected mode: {rep}"
+          with zipfile.ZipFile(rep["apk_path"], "r") as zf:
+              axml = zf.read("AndroidManifest.xml")
+              assert axml[:4] == b"\x03\x00\x08\x00", f"Invalid binary AXML header: {axml[:8]!r}"
+              names = set(zf.namelist())
+              assert "assets/assets.flpk" in names
+              assert "assets/level.txt" in names
+              assert "assets/audio/ping.qoa" in names
+              assert "assets/flint_packages/demo_kit/src/demo.mojo" in names
+          print("[android-apk-verify] Verified binary AXML, assets, and packages:", rep["apk_path"])
+          PY
+
+          APK_PATH="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["apk_path"])' "$OUT_DIR.report.json")"
+          zipalign -c -v 4 "$APK_PATH"
+          apksigner verify --verbose "$APK_PATH"
+          python3 -c 'import json, sys; sys.path.insert(0, "tools"); import flint_pkg; print("[android-apk-verify] SDK/NDK readiness:", json.dumps(flint_pkg.detect_android_sdk(), indent=2))'
+
   macos-smoke:
     name: macOS 14 (arm64) Native Mojo & Platform Compile Smoke
     runs-on: macos-14

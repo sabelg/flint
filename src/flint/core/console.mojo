@@ -43,7 +43,7 @@ comptime KEY_PAGE_DOWN: Int = 267
 comptime KEY_HOME: Int = 268
 comptime KEY_END: Int = 269
 
-comptime LOG_LINES: Int = 64
+comptime LOG_LINES: Int = 512
 comptime LINE_BYTES: Int = 256
 comptime HISTORY_MAX: Int = 64
 comptime CONSOLE_PANEL_HEIGHT: Int = 224
@@ -103,6 +103,17 @@ def _utf8_next_boundary(s: String, pos: Int) -> Int:
     while nxt < n and (Int(b[nxt]) & 0xC0) == 0x80:
         nxt += 1
     return nxt
+
+
+def utf8_scalar_count_prefix(s: String, byte_end: Int) -> Int:
+    """Returns the number of UTF-8 Unicode scalars in `s[byte=0:byte_end]` (#026/#099)."""
+    var b = s.as_bytes()
+    var limit = max(0, min(len(b), byte_end))
+    var count = 0
+    for i in range(limit):
+        if (Int(b[i]) & 0xC0) != 0x80:
+            count += 1
+    return count
 
 
 def _cmd_list(args: List[String], cv_ptr: Pointer[CVarRegistry, MutAnyOrigin]) -> String:
@@ -267,6 +278,10 @@ struct DevConsole(Copyable, Movable):
             self.cursor = n
         else:
             self.cursor = cursor_pos
+
+    def cursor_column(self) -> Int:
+        """Returns the UTF-8 scalar column index of the caret in `self.line` (#026/#099)."""
+        return utf8_scalar_count_prefix(self.line, self.cursor)
 
     def say(mut self, text: String):
         self.log.append(text)
