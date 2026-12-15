@@ -1591,7 +1591,7 @@ struct FullBodyIkComponent(SerializableComponent):
     comptime STORAGE_MODE: Int = STORAGE_TABLE
     comptime SCHEMA_NAME: StaticString = "FullBodyIkComponent"
     comptime SCHEMA_FOURCC: UInt32 = fourcc("AFBK")
-    comptime SCHEMA_VERSION: Int = 2
+    comptime SCHEMA_VERSION: Int = 3
 
     var solver: FullBodyIkSolver
     var effectors: List[IkEffectorTarget]
@@ -1652,6 +1652,8 @@ struct FullBodyIkComponent(SerializableComponent):
             out.vec3(jl.hinge_axis)
             out.f32(jl.hinge_min_rad)
             out.f32(jl.hinge_max_rad)
+            out.f32(jl.hinge_off_axis_rad)
+            out.boolean(jl.hinge_allow_twist)
         out.u32(UInt32(len(self.effectors)))
         for i in range(len(self.effectors)):
             ref ef = self.effectors[i]
@@ -1701,6 +1703,8 @@ struct FullBodyIkComponent(SerializableComponent):
                 hinge_axis=reader.vec3(),
                 hinge_min_rad=reader.f32(),
                 hinge_max_rad=reader.f32(),
+                hinge_off_axis_rad=reader.f32() if version >= 3 else Float32(0.0),
+                hinge_allow_twist=reader.boolean() if version >= 3 else False,
             )
             out.solver.add_joint_limit(jl)
         var ne = Int(reader.u32())
@@ -1748,6 +1752,8 @@ struct FullBodyIkComponent(SerializableComponent):
                 + ", \"hinge_axis\": " + _vec3_json(jl.hinge_axis)
                 + ", \"hinge_min_rad\": " + _f32_s(jl.hinge_min_rad)
                 + ", \"hinge_max_rad\": " + _f32_s(jl.hinge_max_rad)
+                + ", \"hinge_off_axis_rad\": " + _f32_s(jl.hinge_off_axis_rad)
+                + ", \"hinge_allow_twist\": " + ("true" if jl.hinge_allow_twist else "false")
                 + "}"
             )
         lims += "]"
@@ -1821,6 +1827,8 @@ struct FullBodyIkComponent(SerializableComponent):
                     hinge_axis=_read_vec3_json(doc, doc.object_get(it, "hinge_axis"), Vec3(1.0, 0.0, 0.0)),
                     hinge_min_rad=Float32(doc.number(doc.object_get(it, "hinge_min_rad"), 0.0)),
                     hinge_max_rad=Float32(doc.number(doc.object_get(it, "hinge_max_rad"), 2.6)),
+                    hinge_off_axis_rad=Float32(doc.number(doc.object_get(it, "hinge_off_axis_rad"), 0.0)),
+                    hinge_allow_twist=doc.boolean(doc.object_get(it, "hinge_allow_twist"), False),
                 )
                 out.solver.add_joint_limit(jl)
         var enode = doc.object_get(node, "effectors")

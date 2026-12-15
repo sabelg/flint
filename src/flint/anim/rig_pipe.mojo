@@ -9,9 +9,14 @@
     skeleton + joint + target crosshair software renderer encoded directly via `encode_png`.
 """
 from std.collections import List
-from std.math import abs, cos, max, min, sin, sqrt
+from std.math import abs, cos, isfinite, max, min, sin, sqrt
 
 from flint.anim.flrig import (
+    FRIG_IK_FULL_BODY,
+    FRIG_IK_ROLE_ARM,
+    FRIG_IK_ROLE_LEG,
+    FRIG_IK_ROLE_SPINE,
+    FRIG_IK_ROLE_TAIL,
     FRIG_IK_TWO_BONE,
     FrigConstraintDef,
     FrigIkChainDef,
@@ -19,6 +24,26 @@ from flint.anim.flrig import (
     FrigRigDef,
     save_flrig_bytes,
     save_flrig_file,
+)
+from flint.anim.retarget import (
+    R_CHEST,
+    R_HEAD,
+    R_HIPS,
+    R_L_FOOT,
+    R_L_HAND,
+    R_L_LOWER_ARM,
+    R_L_LOWER_LEG,
+    R_L_UPPER_ARM,
+    R_L_UPPER_LEG,
+    R_R_FOOT,
+    R_R_HAND,
+    R_R_LOWER_ARM,
+    R_R_LOWER_LEG,
+    R_R_UPPER_ARM,
+    R_R_UPPER_LEG,
+    R_SPINE,
+    RetargetSkeleton,
+    detect_humanoid_roles,
 )
 from flint.anim.geodesic_rig import (
     CONSTRAINT_DISTANCE,
@@ -304,7 +329,7 @@ def _build_template_skeleton(
         bones.append(RigBoneSegment("forearm", 1, Vec3(0.70, 0.0, 0.0), Vec3(1.05, 0.0, 0.0), Float32(0.045)))
         bones.append(RigBoneSegment("hand", 2, Vec3(1.05, 0.0, 0.0), Vec3(1.22, 0.0, 0.0), Float32(0.04)))
         rig.ik_chains.append(
-            FrigIkChainDef("arm_ik", "upper_arm", "forearm", "hand", Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE)
+            FrigIkChainDef("arm_ik", "upper_arm", "forearm", "hand", Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_ARM)
         )
     elif kind == "quadruped":
         bones.append(RigBoneSegment("pelvis", -1, Vec3(-0.35, 0.72, 0.0), Vec3(0.0, 0.74, 0.0), Float32(0.11)))
@@ -318,10 +343,10 @@ def _build_template_skeleton(
         bones.append(RigBoneSegment("rl_lower", 7, Vec3(-0.30, 0.36, 0.14), Vec3(-0.30, 0.04, 0.14), Float32(0.06)))
         bones.append(RigBoneSegment("rr_upper", 0, Vec3(-0.30, 0.68, -0.14), Vec3(-0.30, 0.36, -0.14), Float32(0.07)))
         bones.append(RigBoneSegment("rr_lower", 9, Vec3(-0.30, 0.36, -0.14), Vec3(-0.30, 0.04, -0.14), Float32(0.06)))
-        rig.ik_chains.append(FrigIkChainDef("fl_leg", "chest", "fl_upper", "fl_lower", Vec3(-1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
-        rig.ik_chains.append(FrigIkChainDef("fr_leg", "chest", "fr_upper", "fr_lower", Vec3(-1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
-        rig.ik_chains.append(FrigIkChainDef("rl_leg", "pelvis", "rl_upper", "rl_lower", Vec3(1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
-        rig.ik_chains.append(FrigIkChainDef("rr_leg", "pelvis", "rr_upper", "rr_lower", Vec3(1.0, 0.0, 0.0), FRIG_IK_TWO_BONE))
+        rig.ik_chains.append(FrigIkChainDef("fl_leg", "chest", "fl_upper", "fl_lower", Vec3(-1.0, 0.0, 0.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG))
+        rig.ik_chains.append(FrigIkChainDef("fr_leg", "chest", "fr_upper", "fr_lower", Vec3(-1.0, 0.0, 0.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG))
+        rig.ik_chains.append(FrigIkChainDef("rl_leg", "pelvis", "rl_upper", "rl_lower", Vec3(1.0, 0.0, 0.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG))
+        rig.ik_chains.append(FrigIkChainDef("rr_leg", "pelvis", "rr_upper", "rr_lower", Vec3(1.0, 0.0, 0.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG))
     else:
         # Standard humanoid biped matching procedural biped mesh bounds
         bones.append(RigBoneSegment("pelvis", -1, Vec3(0.0, 0.92, 0.0), Vec3(0.0, 1.14, 0.0), Float32(0.11)))
@@ -334,10 +359,10 @@ def _build_template_skeleton(
         bones.append(RigBoneSegment("left_arm", 1, Vec3(-0.22, 1.38, 0.0), Vec3(-0.62, 1.38, 0.0), Float32(0.06)))
         bones.append(RigBoneSegment("right_arm", 1, Vec3(0.22, 1.38, 0.0), Vec3(0.62, 1.38, 0.0), Float32(0.06)))
         rig.ik_chains.append(
-            FrigIkChainDef("left_leg", "pelvis", "left_upper_leg", "left_lower_leg", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE)
+            FrigIkChainDef("left_leg", "pelvis", "left_upper_leg", "left_lower_leg", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG)
         )
         rig.ik_chains.append(
-            FrigIkChainDef("right_leg", "pelvis", "right_upper_leg", "right_lower_leg", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE)
+            FrigIkChainDef("right_leg", "pelvis", "right_upper_leg", "right_lower_leg", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG)
         )
 
     for bi in range(len(bones)):
@@ -562,8 +587,9 @@ def _merge_world_baked_meshes(mut mdl: NativeModel) -> NativeMesh:
 
 
 def _auto_generate_reeb_ik_chains(mut rig: FrigRigDef):
-    """Auto-generates `FrigIkChainDef` 2-bone IK chains with pole-vector heuristics for all
-    2+ bone `reeb_limb_*` / `reeb_branch_*` subtrees extracted by Reeb medial-axis rigging."""
+    """Auto-generates `FrigIkChainDef` 2-bone IK chains with pole-vector heuristics AND
+    explicit spatial roles (`FRIG_IK_ROLE_LEG`/`ARM`/`SPINE`/`TAIL`) for all 2+ bone
+    `reeb_limb_*` / `reeb_branch_*` subtrees extracted by Reeb medial-axis rigging."""
     var nj = len(rig.joints)
     if nj < 3:
         return
@@ -578,6 +604,13 @@ def _auto_generate_reeb_ik_chains(mut rig: FrigRigDef):
             cur = rig.joints[cur].parent_index
             guard += 1
         j_world[i] = p
+
+    var y_min = j_world[0].y
+    var y_max = j_world[0].y
+    for i in range(1, nj):
+        y_min = min(y_min, j_world[i].y)
+        y_max = max(y_max, j_world[i].y)
+    var y_span = max(Float32(1.0e-4), y_max - y_min)
 
     # Build child lists
     var children = List[List[Int]](capacity=nj)
@@ -653,34 +686,213 @@ def _auto_generate_reeb_ik_chains(mut rig: FrigRigDef):
         if exists:
             continue
 
-        # Geometric pole-vector heuristic: prefer natural pre-bend; fallback to limb orientation
+        # Spatial semantic role classification (lower-extremity LEG vs upper-extremity ARM vs SPINE vs TAIL)
         var p_root = j_world[root_idx]
         var p_mid = j_world[mid_idx]
         var p_end = j_world[end_idx]
         var d_re = p_end - p_root
+        var u_re = d_re.normalized() if d_re.length_squared() > Float32(1.0e-6) else Vec3(0.0, -1.0, 0.0)
+        var root_h = (p_root.y - y_min) / y_span
+        var end_h = (p_end.y - y_min) / y_span
+        var ax = abs(u_re.x)
+        var ay = abs(u_re.y)
+        var az = abs(u_re.z)
+
+        var role: Int
+        if p_end.y < p_root.y and u_re.y < Float32(-0.35) and end_h <= Float32(0.35) and root_h <= Float32(0.75):
+            role = FRIG_IK_ROLE_LEG
+        elif u_re.y > Float32(0.55) and ay >= ax and ay >= az:
+            role = FRIG_IK_ROLE_SPINE
+        elif (
+            root_h >= Float32(0.42)
+            and end_h > Float32(0.30)
+            and ay < Float32(0.75)
+            and (ax >= az * Float32(0.8) or ax >= Float32(0.35))
+        ):
+            role = FRIG_IK_ROLE_ARM
+        else:
+            role = FRIG_IK_ROLE_TAIL
+
+        # Geometric pole-vector heuristic: prefer natural pre-bend; fallback to role orientation
         var pole = Vec3(0.0, 0.0, 1.0)
         if d_re.length_squared() > Float32(1.0e-6):
-            var u_re = d_re.normalized()
             var bend = (p_mid - p_root) - u_re * (p_mid - p_root).dot(u_re)
             if bend.length() > Float32(0.015):
                 pole = bend.normalized()
+            elif role == FRIG_IK_ROLE_LEG:
+                pole = Vec3(0.0, 0.0, 1.0)
+            elif role == FRIG_IK_ROLE_ARM:
+                pole = Vec3(0.0, 0.0, -1.0)
             else:
-                var ax = abs(u_re.x)
-                var ay = abs(u_re.y)
-                var az = abs(u_re.z)
-                if ay >= ax and ay >= az:
-                    # Vertical limb (leg): bend forward (+Z)
-                    pole = Vec3(0.0, 0.0, 1.0)
-                elif ax >= az:
-                    # Lateral limb (T-pose arm): bend backward (-Z)
-                    pole = Vec3(0.0, 0.0, -1.0)
-                else:
-                    # Fore-aft limb (tail/neck): bend upward (+Y)
-                    var up_p = Vec3(0.0, 1.0, 0.0) - u_re * u_re.y
-                    pole = up_p.normalized() if up_p.length_squared() > Float32(1.0e-6) else Vec3(0.0, 1.0, 0.0)
+                var up_p = Vec3(0.0, 1.0, 0.0) - u_re * u_re.y
+                pole = up_p.normalized() if up_p.length_squared() > Float32(1.0e-6) else Vec3(0.0, 0.0, 1.0)
         rig.ik_chains.append(
-            FrigIkChainDef(jdef.name + "_ik", r_name, m_name, e_name, pole, FRIG_IK_TWO_BONE)
+            FrigIkChainDef(jdef.name + "_ik", r_name, m_name, e_name, pole, FRIG_IK_TWO_BONE, role)
         )
+
+
+def _rig_is_descendant(rig: FrigRigDef, anc: Int, desc: Int) -> Bool:
+    var nj = len(rig.joints)
+    if anc < 0 or anc >= nj or desc < 0 or desc >= nj or anc == desc:
+        return False
+    var cur = rig.joints[desc].parent_index
+    var guard = 0
+    while cur >= 0 and cur < nj and guard < nj:
+        if cur == anc:
+            return True
+        cur = rig.joints[cur].parent_index
+        guard += 1
+    return False
+
+
+def _append_ik_chain_unique(
+    mut rig: FrigRigDef,
+    name: String,
+    r_idx: Int,
+    m_idx: Int,
+    e_idx: Int,
+    pole: Vec3,
+    chain_kind: Int,
+    role: Int,
+) -> Bool:
+    var nj = len(rig.joints)
+    if r_idx < 0 or r_idx >= nj or m_idx < 0 or m_idx >= nj or e_idx < 0 or e_idx >= nj:
+        return False
+    if r_idx == m_idx or m_idx == e_idx or r_idx == e_idx:
+        return False
+    if not _rig_is_descendant(rig, r_idx, m_idx) or not _rig_is_descendant(rig, m_idx, e_idx):
+        return False
+    var r_name = rig.joints[r_idx].name
+    var m_name = rig.joints[m_idx].name
+    var e_name = rig.joints[e_idx].name
+    for ci in range(len(rig.ik_chains)):
+        ref ex = rig.ik_chains[ci]
+        if (ex.root_joint == r_name and ex.mid_joint == m_name and ex.end_joint == e_name) or ex.name == name:
+            return False
+    rig.ik_chains.append(FrigIkChainDef(name, r_name, m_name, e_name, pole, chain_kind, role))
+    return True
+
+
+def auto_generate_humanoid_ik_chains(mut rig: FrigRigDef) -> Int:
+    """Runs `detect_humanoid_roles` on `rig.joints` to emit explicit `FRIG_IK_ROLE_LEG`,
+    `FRIG_IK_ROLE_ARM`, and `FRIG_IK_ROLE_SPINE` `FrigIkChainDef` chains for humanoid rigs
+    (e.g. `autorig mia`, `autorig unirig`, or skinned humanoid `.glb`)."""
+    var nj = len(rig.joints)
+    if nj < 4:
+        return 0
+
+    # Topological order for RetargetSkeleton (parents precede children)
+    var done = List[Bool](length=nj, fill=False)
+    var order = List[Int](capacity=nj)
+    var orig_to_rsk = List[Int](length=nj, fill=-1)
+    for _ in range(nj):
+        var progressed = False
+        for i in range(nj):
+            if done[i]:
+                continue
+            var p = rig.joints[i].parent_index
+            if p < 0 or p >= nj or done[p]:
+                orig_to_rsk[i] = len(order)
+                order.append(i)
+                done[i] = True
+                progressed = True
+        if not progressed:
+            break
+    if len(order) < 4:
+        return 0
+
+    var rsk = RetargetSkeleton()
+    for k in range(len(order)):
+        var oi = order[k]
+        ref jd = rig.joints[oi]
+        var rp = orig_to_rsk[jd.parent_index] if (jd.parent_index >= 0 and jd.parent_index < nj) else -1
+        _ = rsk.add(jd.name, rp, jd.translation, jd.rotation)
+
+    var hmap = detect_humanoid_roles(rsk)
+    if hmap.mapped() < 5:
+        return 0
+
+    var world_p = List[Vec3]()
+    var world_r = List[Quat]()
+    rsk.rest_world(world_p, world_r)
+
+    var added = 0
+    var hips_r = hmap.joint[R_HIPS]
+    var spine_r = hmap.joint[R_SPINE]
+    var chest_r = hmap.joint[R_CHEST]
+    var head_r = hmap.joint[R_HEAD]
+
+    # Left leg (prefer upper_leg -> lower_leg -> foot; fallback hips -> upper_leg -> lower_leg)
+    var l_ul = hmap.joint[R_L_UPPER_LEG]
+    var l_ll = hmap.joint[R_L_LOWER_LEG]
+    var l_ft = hmap.joint[R_L_FOOT]
+    if l_ul >= 0 and l_ll >= 0 and l_ft >= 0 and world_p[l_ft].y < world_p[l_ul].y:
+        if _append_ik_chain_unique(
+            rig, "left_leg_ik", order[l_ul], order[l_ll], order[l_ft], Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG
+        ):
+            added += 1
+    elif hips_r >= 0 and l_ul >= 0 and l_ll >= 0 and world_p[l_ll].y < world_p[hips_r].y:
+        if _append_ik_chain_unique(
+            rig, "left_leg_ik", order[hips_r], order[l_ul], order[l_ll], Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG
+        ):
+            added += 1
+
+    # Right leg
+    var r_ul = hmap.joint[R_R_UPPER_LEG]
+    var r_ll = hmap.joint[R_R_LOWER_LEG]
+    var r_ft = hmap.joint[R_R_FOOT]
+    if r_ul >= 0 and r_ll >= 0 and r_ft >= 0 and world_p[r_ft].y < world_p[r_ul].y:
+        if _append_ik_chain_unique(
+            rig, "right_leg_ik", order[r_ul], order[r_ll], order[r_ft], Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG
+        ):
+            added += 1
+    elif hips_r >= 0 and r_ul >= 0 and r_ll >= 0 and world_p[r_ll].y < world_p[hips_r].y:
+        if _append_ik_chain_unique(
+            rig, "right_leg_ik", order[hips_r], order[r_ul], order[r_ll], Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG
+        ):
+            added += 1
+
+    # Left arm (upper_arm -> lower_arm -> hand)
+    var l_ua = hmap.joint[R_L_UPPER_ARM]
+    var l_la = hmap.joint[R_L_LOWER_ARM]
+    var l_ha = hmap.joint[R_L_HAND]
+    if l_ua >= 0 and l_la >= 0 and l_ha >= 0:
+        if _append_ik_chain_unique(
+            rig, "left_arm_ik", order[l_ua], order[l_la], order[l_ha], Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_ARM
+        ):
+            added += 1
+
+    # Right arm (upper_arm -> lower_arm -> hand)
+    var r_ua = hmap.joint[R_R_UPPER_ARM]
+    var r_la = hmap.joint[R_R_LOWER_ARM]
+    var r_ha = hmap.joint[R_R_HAND]
+    if r_ua >= 0 and r_la >= 0 and r_ha >= 0:
+        if _append_ik_chain_unique(
+            rig, "right_arm_ik", order[r_ua], order[r_la], order[r_ha], Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_ARM
+        ):
+            added += 1
+
+    # Spine (hips -> chest/spine -> head) routed as FRIG_IK_FULL_BODY with FRIG_IK_ROLE_SPINE
+    var sp_mid = chest_r if chest_r >= 0 else spine_r
+    if hips_r >= 0 and sp_mid >= 0 and head_r >= 0:
+        if _append_ik_chain_unique(
+            rig, "spine_ik", order[hips_r], order[sp_mid], order[head_r], Vec3(0.0, 0.0, 1.0), FRIG_IK_FULL_BODY, FRIG_IK_ROLE_SPINE
+        ):
+            added += 1
+    elif hips_r >= 0 and spine_r >= 0 and chest_r >= 0:
+        if _append_ik_chain_unique(
+            rig, "spine_ik", order[hips_r], order[spine_r], order[chest_r], Vec3(0.0, 0.0, 1.0), FRIG_IK_FULL_BODY, FRIG_IK_ROLE_SPINE
+        ):
+            added += 1
+
+    return added
+
+
+def _has_reeb_joints(rig: FrigRigDef) -> Bool:
+    for i in range(len(rig.joints)):
+        if _is_reeb_limb_name(rig.joints[i].name) or _starts_with(rig.joints[i].name, "reeb_"):
+            return True
+    return False
 
 
 def _compile_flrig_from_state(
@@ -715,6 +927,8 @@ def _compile_flrig_from_state(
             )
         )
     _auto_generate_reeb_ik_chains(rig)
+    if not _has_reeb_joints(rig):
+        _ = auto_generate_humanoid_ik_chains(rig)
     rig.compute_inverse_bind_matrices()
 
 
@@ -790,6 +1004,7 @@ def ur_skeleton_to_flrig(
         if par >= 0:
             jd.set_dof_limits(Float32(1.35), Float32(1.35), Float32(-0.75), Float32(0.75), axis_local)
         rig.joints.append(jd^)
+    _ = auto_generate_humanoid_ik_chains(rig)
     rig.compute_inverse_bind_matrices()
     return rig^
 
@@ -881,7 +1096,25 @@ def extract_rig_pipe_from_native_model(
             res.edges_a.append(par)
             res.edges_b.append(ji)
     _auto_generate_reeb_ik_chains(rig)
+    if not _has_reeb_joints(rig):
+        _ = auto_generate_humanoid_ik_chains(rig)
     rig.compute_inverse_bind_matrices()
+    # Preserve authored GLB inverse-bind matrices when present & finite on `mdl.skins[0]`
+    if len(mdl.skins[0].inverse_bind) >= nj * 16:
+        ref sk_ib = mdl.skins[0].inverse_bind
+        for ji in range(nj):
+            var ok_ib = True
+            var norm_sq = Float32(0.0)
+            for c in range(16):
+                var v = sk_ib[ji * 16 + c]
+                if not isfinite(v):
+                    ok_ib = False
+                    break
+                norm_sq += v * v
+            if ok_ib and norm_sq > Float32(1.0e-6):
+                for c in range(16):
+                    rig.joints[ji].inverse_bind.values[c] = sk_ib[ji * 16 + c]
+                rig.joints[ji].has_inverse_bind = True
     return True
 
 
@@ -966,15 +1199,36 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                     res.ok = False
                     res.errors.append("load_glb_no_meshes:" + glb_path)
                 else:
-                    active_mesh = _merge_world_baked_meshes(mdl)
-                    res.summary = (
-                        "load_glb(meshes=" + String(len(mdl.meshes))
-                        + ",verts=" + String(active_mesh.vertex_count()) + ")"
-                    )
+                    var preserved_skin = False
+                    if len(mdl.skins) > 0 and len(mdl.skins[0].joints) > 0:
+                        var sk_name = (
+                            mdl.skins[0].name
+                            if mdl.skins[0].name.byte_length() > 0
+                            else String("glb_skin")
+                        )
+                        if extract_rig_pipe_from_native_model(mdl, sk_name, bones, rig, res):
+                            active_mesh = res.bound_mesh.copy()
+                            res.rig = rig.copy()
+                            res.flrig_bytes = save_flrig_bytes(res.rig)
+                            res.has_flrig = len(res.flrig_bytes) >= 16
+                            preserved_skin = True
+                            res.summary = (
+                                "load_glb(meshes=" + String(len(mdl.meshes))
+                                + ",verts=" + String(active_mesh.vertex_count())
+                                + ",skin_joints=" + String(len(bones)) + ")"
+                            )
+                    if not preserved_skin:
+                        active_mesh = _merge_world_baked_meshes(mdl)
+                        res.summary = (
+                            "load_glb(meshes=" + String(len(mdl.meshes))
+                            + ",verts=" + String(active_mesh.vertex_count()) + ")"
+                        )
 
         elif op == "autorig" or op == "auto_rig":
             var kind = toks[1] if len(toks) > 1 else String("humanoid")
             var grid_res = _to_int(toks[2], 32) if len(toks) > 2 else 32
+            if len(toks) > 3 and _to_int(toks[2], -1) <= 0:
+                grid_res = _to_int(toks[3], 32)
             if active_mesh.vertex_count() == 0:
                 var lvl = BrushLevel()
                 _ = lvl.add_box(Vec3(-0.30, 0.0, -0.10), Vec3(-0.06, 0.94, 0.10))
@@ -1072,6 +1326,7 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                             if par >= 0 and par < nj_mia:
                                 res.edges_a.append(par)
                                 res.edges_b.append(ji)
+                        _ = auto_generate_humanoid_ik_chains(rig)
                         rig.compute_inverse_bind_matrices()
                         res.autorig_mode = "mia_onnx"
                         used_mia_ml = True
@@ -1125,19 +1380,14 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                         res.joints.clear()
                         for bi in range(len(bones)):
                             res.joints.append(bones[bi].head)
+                        var saved_ik = rig.ik_chains.copy()
                         rig = FrigRigDef()
+                        rig.ik_chains = saved_ik^
                     res.autorig_mode = "mia_fallback_geodesic" if kind == "mia" else "interior_geodesic"
 
-                var bound = bind_mesh_geodesic_voxel_parallel(
-                    pool,
-                    active_mesh,
-                    bones,
-                    grid_resolution=grid_res,
-                    falloff_power=Float32(3.5),
-                    smooth_iterations=2,
-                    compute_cor_pivots=True,
-                )
-                # When `kind == "unirig"` without ONNX weights, refine up to 8 influences via UniRig voxel_skin prior
+                # When `kind == "unirig"` without ONNX weights, compute up to 8 influences directly
+                # via UniRig `voxel_skin` and skip redundant `bind_mesh_geodesic_voxel_parallel` (#052).
+                var used_voxel_skin = False
                 if kind == "unirig" and len(bones) > 0 and active_mesh.vertex_count() > 0:
                     var j_flat = List[Float32](capacity=len(bones) * 3)
                     for bi in range(len(bones)):
@@ -1145,30 +1395,50 @@ def eval_rig_pipe_with_mesh(script: String, src_mesh: NativeMesh) -> RigPipeResu
                         j_flat.append(mid.x)
                         j_flat.append(mid.y)
                         j_flat.append(mid.z)
+                    var vox_g = max(12, min(64, grid_res))
                     try:
-                        var vskin_w = voxel_skin(pool, active_mesh.positions, active_mesh.indices, j_flat, g=max(12, min(64, grid_res)))
+                        var vskin_w = voxel_skin(pool, active_mesh.positions, active_mesh.indices, j_flat, g=vox_g)
                         if len(vskin_w) == active_mesh.vertex_count() * len(bones):
                             var j4 = List[UInt16]()
                             var w4 = List[Float32]()
                             var j_ex = List[UInt16]()
                             var w_ex = List[Float32]()
                             top_influences(vskin_w, len(bones), j4, w4, j_ex, w_ex)
-                            bound.mesh.joints = j4^
-                            bound.mesh.weights = w4^
-                            bound.mesh.joints_extra = j_ex^
-                            bound.mesh.weights_extra = w_ex^
-                            bound.mesh.centers = _compute_mesh_cor(bound.mesh)
-                            bound.cor_computed = len(bound.mesh.centers) == bound.mesh.vertex_count() * 3
+                            var vmesh = active_mesh.copy()
+                            vmesh.joints = j4^
+                            vmesh.weights = w4^
+                            vmesh.joints_extra = j_ex^
+                            vmesh.weights_extra = w_ex^
+                            vmesh.centers = _compute_mesh_cor(vmesh)
+                            res.bound_vertices = vmesh.vertex_count()
+                            res.cor_computed = len(vmesh.centers) == res.bound_vertices * 3
+                            res.bound_mesh = vmesh^
+                            res.has_bound_mesh = True
+                            res.voxel_res_used = vox_g
+                            res.sparse_voxel_mode = False
+                            res.used_parallel_dijkstra = False
                             res.autorig_mode = "unirig_voxel_skin"
+                            used_voxel_skin = True
                     except:
-                        pass
-                res.bound_mesh = bound.mesh.copy()
-                res.has_bound_mesh = True
-                res.bound_vertices = bound.bound_vertices
-                res.cor_computed = bound.cor_computed
-                res.voxel_res_used = bound.grid_resolution_used
-                res.sparse_voxel_mode = bound.sparse_mode
-                res.used_parallel_dijkstra = bound.used_parallel_dijkstra
+                        used_voxel_skin = False
+
+                if not used_voxel_skin:
+                    var bound = bind_mesh_geodesic_voxel_parallel(
+                        pool,
+                        active_mesh,
+                        bones,
+                        grid_resolution=grid_res,
+                        falloff_power=Float32(3.5),
+                        smooth_iterations=2,
+                        compute_cor_pivots=True,
+                    )
+                    res.bound_mesh = bound.mesh.copy()
+                    res.has_bound_mesh = True
+                    res.bound_vertices = bound.bound_vertices
+                    res.cor_computed = bound.cor_computed
+                    res.voxel_res_used = bound.grid_resolution_used
+                    res.sparse_voxel_mode = bound.sparse_mode
+                    res.used_parallel_dijkstra = bound.used_parallel_dijkstra
                 _compile_flrig_from_state(kind, bones, rig, constraints, res)
             pool.stop()
             res.rig = rig.copy()

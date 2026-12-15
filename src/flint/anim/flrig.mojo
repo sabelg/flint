@@ -1,5 +1,5 @@
 """Binary `.flrig` v2 (`FRIG` FourCC) Rig, Inverse-Bind, DOF Cone Limit, IK Chain, Constraint, Ragdoll & Socket Codec (`flint.anim.flrig`)."""
-from flint.anim.jacobian_ik import FullBodyIkSolver, JointConeLimit
+from flint.anim.jacobian_ik import FullBodyIkChain, FullBodyIkSolver, JointConeLimit
 from flint.anim.pose import invert_affine_mat4
 from flint.anim.procedural import FootPlantSolver
 from flint.assets.model import NativeModel
@@ -9,12 +9,19 @@ from flint.core.transform import Mat4, Quat, trs
 from flint.platform.os import read_bytes, write_bytes
 
 comptime FRIG_FOURCC: UInt32 = fourcc("FRIG")
+comptime FRIG_IK_ROLES_FOURCC: UInt32 = fourcc("IKRL")
 comptime FRIG_VERSION: Int = 2
 
 comptime FRIG_IK_TWO_BONE: Int = 0
 comptime FRIG_IK_FABRIK: Int = 1
 comptime FRIG_IK_SDLS: Int = 2
 comptime FRIG_IK_FULL_BODY: Int = 3
+
+comptime FRIG_IK_ROLE_AUTO: Int = 0
+comptime FRIG_IK_ROLE_LEG: Int = 1
+comptime FRIG_IK_ROLE_ARM: Int = 2
+comptime FRIG_IK_ROLE_SPINE: Int = 3
+comptime FRIG_IK_ROLE_TAIL: Int = 4
 
 
 struct FrigJointDef(Copyable, Movable):
@@ -86,23 +93,43 @@ struct FrigJointDef(Copyable, Movable):
         self.twist_axis = twist_axis.normalized()
 
 
-@fieldwise_init
 struct FrigIkChainDef(Copyable, Movable):
-    """Serialized IK chain definition in `.flrig` v2 (`two_bone`, `fabrik`, `sdls`, `full_body`)."""
+    """Serialized IK chain definition in `.flrig` v2 (`two_bone`, `fabrik`, `sdls`, `full_body`)
+    with explicit semantic role (`AUTO`, `LEG`, `ARM`, `SPINE`, `TAIL`)."""
     var name: String
     var root_joint: String
     var mid_joint: String
     var end_joint: String
     var pole_local: Vec3
     var chain_kind: Int
+    var role: Int
 
-    def __init__(out self):
-        self.name = String()
-        self.root_joint = String()
-        self.mid_joint = String()
-        self.end_joint = String()
-        self.pole_local = Vec3(0.0, 0.0, 1.0)
-        self.chain_kind = FRIG_IK_TWO_BONE
+    def __init__(
+        out self,
+        name: String = "",
+        root_joint: String = "",
+        mid_joint: String = "",
+        end_joint: String = "",
+        pole_local: Vec3 = Vec3(0.0, 0.0, 1.0),
+        chain_kind: Int = FRIG_IK_TWO_BONE,
+        role: Int = FRIG_IK_ROLE_AUTO,
+    ):
+        self.name = name
+        self.root_joint = root_joint
+        self.mid_joint = mid_joint
+        self.end_joint = end_joint
+        self.pole_local = pole_local
+        self.chain_kind = chain_kind
+        self.role = role
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.root_joint = copy.root_joint
+        self.mid_joint = copy.mid_joint
+        self.end_joint = copy.end_joint
+        self.pole_local = copy.pole_local
+        self.chain_kind = copy.chain_kind
+        self.role = copy.role
 
 
 @fieldwise_init
@@ -340,6 +367,14 @@ def save_flrig_bytes(rig: FrigRigDef) -> List[UInt8]:
             w.f32(c.max_limit)
             w.f32(c.stiffness)
 
+        # Backward-compatible optional `.flrig` v2 IK chain role sub-blob (`IKRL`)
+        if len(rig.ik_chains) > 0:
+            w.begin(FRIG_IK_ROLES_FOURCC, 1)
+            w.u32(UInt32(len(rig.ik_chains)))
+            for ci in range(len(rig.ik_chains)):
+                w.integer(rig.ik_chains[ci].role)
+            w.end()
+
     w.end()
     return w.data.copy()
 
@@ -446,6 +481,20 @@ def load_flrig_bytes(data: List[UInt8]) raises -> FrigRigDef:
                 raise Error("truncated .flrig v2 constraint entry")
             out.constraints.append(FrigConstraintDef(k, a, b, tv, mn, mx, st))
 
+        # Optional backward-compatible IK chain roles sub-blob (`IKRL`)
+        if r.offset + 12 <= r.limit() and r.peek_tag() == FRIG_IK_ROLES_FOURCC:
+            _ = r.enter(FRIG_IK_ROLES_FOURCC, 1)
+            var n_roles = Int(r.u32())
+            if r.failed or n_roles < 0 or n_roles > 4096:
+                raise Error("corrupted .flrig v2 ik_role count")
+            for ci in range(n_roles):
+                var rv = r.integer()
+                if r.failed:
+                    raise Error("truncated .flrig v2 ik_role entry")
+                if ci < len(out.ik_chains):
+                    out.ik_chains[ci].role = rv
+            r.leave()
+
     r.leave()
     if r.failed:
         raise Error("corrupted .flrig payload tail")
@@ -468,7 +517,9 @@ def apply_flrig_v2_to_model_and_ik(
     """Consumes `.flrig` v2 extensions into live runtime structures:
     1. Applies authored inverse-bind matrices onto matching `NativeModel.skins` joints.
     2. Registers per-joint swing-twist DOF cone limits onto `FullBodyIkSolver`.
-    3. Wires `FRIG_IK_TWO_BONE` leg chains onto `FootPlantSolver`.
+    3. Wires ONLY explicit `FRIG_IK_ROLE_LEG` two-bone chains onto `FootPlantSolver`,
+       while routing arm/spine/tail and `FRIG_IK_FABRIK`/`FRIG_IK_SDLS`/`FRIG_IK_FULL_BODY`
+       chains onto `FullBodyIkSolver`.
     Returns `(ibms_applied, dof_limits_applied, ik_chains_applied)`."""
     var ibms_applied = 0
     var dofs_applied = 0
@@ -509,9 +560,23 @@ def apply_flrig_v2_to_model_and_ik(
         var r_idx = model.find_node(ch.root_joint)
         var m_idx = model.find_node(ch.mid_joint)
         var e_idx = model.find_node(ch.end_joint)
-        if ch.chain_kind == FRIG_IK_TWO_BONE and r_idx >= 0 and m_idx >= 0 and e_idx >= 0:
-            foot_plant.add_leg(r_idx, m_idx, e_idx, Float32(0.10), ch.pole_local)
-            iks_applied += 1
+        if ch.chain_kind == FRIG_IK_TWO_BONE and ch.role == FRIG_IK_ROLE_LEG:
+            if r_idx >= 0 and m_idx >= 0 and e_idx >= 0:
+                foot_plant.add_leg(r_idx, m_idx, e_idx, Float32(0.10), ch.pole_local)
+                iks_applied += 1
+        elif (
+            ch.chain_kind == FRIG_IK_TWO_BONE
+            or ch.chain_kind == FRIG_IK_FABRIK
+            or ch.chain_kind == FRIG_IK_SDLS
+            or ch.chain_kind == FRIG_IK_FULL_BODY
+        ):
+            if r_idx >= 0 and e_idx >= 0:
+                fbik.add_chain(
+                    FullBodyIkChain(ch.name, r_idx, m_idx, e_idx, ch.pole_local, ch.chain_kind, ch.role)
+                )
+                if ch.chain_kind == FRIG_IK_FULL_BODY and fbik.pelvis_node < 0:
+                    fbik.pelvis_node = r_idx
+                iks_applied += 1
     for ci in range(len(rig.constraints)):
         ref c = rig.constraints[ci]
         if c.kind == 2 and c.node_a >= 0:

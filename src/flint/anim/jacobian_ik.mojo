@@ -17,7 +17,7 @@ from flint.anim.inertialize import quat_from_scaled_angle_axis, quat_to_scaled_a
 from flint.anim.pose import SkeletonInstance
 from flint.assets.model import NativeModel
 from flint.core.detmath import PI as _PI, det_acos, det_asin, det_atan2, det_cos, det_sin, det_sqrt_f64
-from flint.core.ik import shortest_arc_quat
+from flint.core.ik import fabrik_constrained, shortest_arc_quat
 from flint.core.math import Quat, Vec3
 from flint.physics.poly_inertia import jacobi_eig3x3
 
@@ -275,25 +275,8 @@ def solve_ik_sdls(
 
 
 # ---------------------------------------------------------------------------
-# 2. Swing-Cone FABRIK Multi-Segment IK
+# 2. Swing-Cone FABRIK Multi-Segment IK (delegated to `flint.core.ik.fabrik_constrained`)
 # ---------------------------------------------------------------------------
-
-def _clamp_cone_dir(dir: Vec3, parent_dir: Vec3, cos_max: Float32) -> Vec3:
-    var d = dir.normalized()
-    var p = parent_dir.normalized()
-    var dot = max(Float32(-1.0), min(Float32(1.0), d.dot(p)))
-    if dot >= cos_max:
-        return d
-    var ang_max = det_acos(max(Float32(-1.0), min(Float32(1.0), cos_max)))
-    var perp = d - p * dot
-    var pl = perp.length()
-    if pl < Float32(1e-6):
-        var ref_v = Vec3(0.0, 1.0, 0.0) if abs(p.y) < Float32(0.9) else Vec3(1.0, 0.0, 0.0)
-        perp = ref_v.cross(p).normalized()
-    else:
-        perp = perp * (Float32(1.0) / pl)
-    return (p * det_cos(ang_max) + perp * det_sin(ang_max)).normalized()
-
 
 def solve_ik_fabrik(
     mut points: List[Vec3],
@@ -302,62 +285,86 @@ def solve_ik_fabrik(
     max_iters: Int = 64,
     tol: Float32 = 1e-4,
 ) -> IkSolveResult:
-    """FABRIK solver preserving exact bone lengths with optional per-joint swing-cone limits."""
+    """FABRIK solver preserving exact bone lengths with optional per-joint swing-cone limits,
+    delegating directly to the canonical `flint.core.ik.fabrik_constrained` kernel."""
     var n = len(points)
     if n < 2:
         var p0 = points[0] if n == 1 else Vec3()
         return IkSolveResult(False, 0, (target - p0).length(), p0)
 
-    var lengths = List[Float32]()
-    var total_len = Float32(0.0)
-    for i in range(n - 1):
-        var l = max(Float32(1e-5), (points[i + 1] - points[i]).length())
-        lengths.append(l)
-        total_len += l
+    var segs = n - 1
+    var cone_rad = max(Float32(5.0), min(Float32(179.0), max_cone_deg)) * _PI / Float32(180.0)
+    var cone_limits = List[Float32](length=segs, fill=cone_rad)
+    cone_limits[0] = _PI  # root segment swings freely; interior joints obey max_cone_deg
 
+    # Build straight rest chain preserving exact segment lengths so `fabrik_constrained`
+    # measures each interior joint's cone angle relative to its parent segment direction.
     var root = points[0]
-    var root_dir = (points[1] - points[0]).normalized()
-    var cos_cone = det_cos(max(Float32(5.0), min(Float32(179.0), max_cone_deg)) * _PI / Float32(180.0))
+    var base_d = (points[1] - root).normalized()
+    if base_d.length_squared() < Float32(1.0e-8):
+        base_d = Vec3(1.0, 0.0, 0.0)
+    var rest_points = List[Vec3](capacity=n)
+    rest_points.append(root)
+    var total_len = Float32(0.0)
+    for i in range(segs):
+        var seg_l = max(Float32(1.0e-5), (points[i + 1] - points[i]).length())
+        total_len += seg_l
+        rest_points.append(rest_points[i] + base_d * seg_l)
 
-    # Unreachable straight-stretch fast path (still respects cone if unconstrained)
-    if (target - root).length() >= total_len and max_cone_deg >= Float32(175.0):
-        var dir = (target - root).normalized()
-        for i in range(n - 1):
-            points[i + 1] = points[i] + dir * lengths[i]
-        var end_p = points[n - 1]
-        return IkSolveResult((target - end_p).length() <= tol, 1, (target - end_p).length(), end_p)
+    var out_rotations = List[Quat](length=n, fill=Quat.identity())
+    var lengths_scratch = List[Float32](length=segs, fill=Float32(0.0))
+    var iters_cap = max(1, max_iters)
+    var converged = fabrik_constrained(
+        points,
+        rest_points,
+        target,
+        cone_limits,
+        out_rotations,
+        lengths_scratch,
+        iterations=iters_cap,
+        tolerance=tol,
+    )
+    var end_p = points[n - 1]
+    var final_err = (target - end_p).length()
 
-    var iters = 0
-    for it in range(max_iters):
-        iters = it + 1
-        var err = (target - points[n - 1]).length()
-        if err <= tol:
-            return IkSolveResult(True, iters, err, points[n - 1])
+    # If forward-only cone clamping stalled at a reachable target, restart from a smooth
+    # root-to-target arc and re-run `fabrik_constrained` to redistribute joint curvature.
+    if (not converged) and final_err > tol and segs >= 2:
+        var chord = target - root
+        var cd = chord.length()
+        if cd > Float32(1.0e-5) and cd < total_len:
+            var u_c = chord * (Float32(1.0) / cd)
+            var mid_idx = n // 2
+            var mid_off = (points[mid_idx] - root) - u_c * (points[mid_idx] - root).dot(u_c)
+            var bend_n: Vec3
+            if mid_off.length_squared() > Float32(1.0e-6):
+                bend_n = mid_off.normalized()
+            else:
+                var ref_v = Vec3(0.0, 1.0, 0.0) if abs(u_c.y) < Float32(0.9) else Vec3(1.0, 0.0, 0.0)
+                bend_n = u_c.cross(ref_v).normalized()
+            var sag = max(Float32(0.05), (total_len - cd) * Float32(0.6))
+            var pts_w = points.copy()
+            for i in range(1, n - 1):
+                var t = Float32(i) / Float32(segs)
+                pts_w[i] = root + chord * t + bend_n * (sag * det_sin(t * _PI))
+            var conv_w = fabrik_constrained(
+                pts_w,
+                rest_points,
+                target,
+                cone_limits,
+                out_rotations,
+                lengths_scratch,
+                iterations=iters_cap,
+                tolerance=tol,
+            )
+            var err_w = (target - pts_w[n - 1]).length()
+            if err_w < final_err:
+                points = pts_w^
+                end_p = points[n - 1]
+                final_err = err_w
+                converged = conv_w
 
-        # Backward reaching pass: pin tip to target & respect swing cone
-        points[n - 1] = target
-        var back_prev = (points[n - 2] - points[n - 1]).normalized()
-        for i in range(n - 2, -1, -1):
-            var dir = (points[i] - points[i + 1]).normalized()
-            if dir.length_squared() < Float32(1e-8):
-                dir = back_prev if back_prev.length_squared() > Float32(1e-8) else Vec3(0.0, -1.0, 0.0)
-            var cdir = _clamp_cone_dir(dir, back_prev, cos_cone) if i < n - 2 else dir
-            points[i] = points[i + 1] + cdir * lengths[i]
-            back_prev = cdir
-
-        # Forward reaching pass: re-pin root and enforce swing-cone limits
-        points[0] = root
-        var prev_dir = root_dir
-        for i in range(n - 1):
-            var raw_dir = (points[i + 1] - points[i]).normalized()
-            if raw_dir.length_squared() < Float32(1e-8):
-                raw_dir = prev_dir
-            var clamped = _clamp_cone_dir(raw_dir, prev_dir, cos_cone) if i > 0 else raw_dir
-            points[i + 1] = points[i] + clamped * lengths[i]
-            prev_dir = clamped
-
-    var final_err = (target - points[n - 1]).length()
-    return IkSolveResult(final_err <= tol, iters, final_err, points[n - 1])
+    return IkSolveResult(converged or final_err <= tol, iters_cap, final_err, end_p)
 
 
 # ---------------------------------------------------------------------------
@@ -640,9 +647,28 @@ def clamp_swing_twist_cone(q_local: Quat, limit: JointConeLimit) -> Quat:
     return (rest_n * (q_sw_c * q_tw_c)).normalized()
 
 
+@always_inline
+def _is_strict_hinge(limit: JointConeLimit) -> Bool:
+    """Returns True when `limit` is a pure 1-DOF hinge (zero twist and zero off-axis play)."""
+    return limit.is_hinge and not limit.hinge_allow_twist and limit.hinge_off_axis_rad <= Float32(0.0)
+
+
+@always_inline
+def _world_hinge_axis(skel: SkeletonInstance, jn: Int, limit: JointConeLimit) -> Vec3:
+    """Computes the unit world-space hinge axis for joint `jn` under `limit.rest_rot`."""
+    var par = skel.parents[jn]
+    var base_w = (
+        (skel.global_rotation(par) * limit.rest_rot.normalized()).normalized()
+        if par >= 0 and par < skel.node_count
+        else limit.rest_rot.normalized()
+    )
+    return base_w.rotate(limit.hinge_axis).normalized()
+
+
 def _joint_was_clamped_at_bound(q_unclamped: Quat, q_clamped: Quat, limit: JointConeLimit) -> Bool:
-    """Returns True when `q_unclamped` hit an active `JointConeLimit` boundary (swing/twist cone
-    or hinge flexion/twist limit), excluding benign off-axis projection on a free mid-range hinge."""
+    """Returns True when `q_unclamped` hit or sits at an active `JointConeLimit` boundary
+    (swing/twist cone or hinge flexion/twist limit), excluding benign off-axis projection
+    on a free mid-range hinge."""
     if limit.is_hinge:
         if limit.hinge_max_rad - limit.hinge_min_rad <= Float32(1.0e-5):
             return True
@@ -662,7 +688,7 @@ def _joint_was_clamped_at_bound(q_unclamped: Quat, q_clamped: Quat, limit: Joint
             else:
                 q_h = Quat.identity()
             var ang = quat_to_scaled_angle_axis(q_h).dot(hax)
-            return ang < limit.hinge_min_rad - Float32(1.0e-4) or ang > limit.hinge_max_rad + Float32(1.0e-4)
+            return ang <= limit.hinge_min_rad + Float32(1.0e-4) or ang >= limit.hinge_max_rad - Float32(1.0e-4)
         var axis = limit.twist_axis.normalized()
         var v = Vec3(q_rel.x, q_rel.y, q_rel.z)
         var proj = axis * v.dot(axis)
@@ -676,15 +702,16 @@ def _joint_was_clamped_at_bound(q_unclamped: Quat, q_clamped: Quat, limit: Joint
         var q_swing = (q_rel * q_twist.conjugate()).normalized()
         if q_swing.w < Float32(0.0):
             q_swing = Quat(-q_swing.x, -q_swing.y, -q_swing.z, -q_swing.w)
-        var tw_ang = quat_to_scaled_angle_axis(q_twist).dot(axis)
-        if tw_ang < limit.twist_min_rad - Float32(1.0e-4) or tw_ang > limit.twist_max_rad + Float32(1.0e-4):
-            return True
+        if limit.twist_max_rad - limit.twist_min_rad > Float32(1.0e-5):
+            var tw_ang = quat_to_scaled_angle_axis(q_twist).dot(axis)
+            if tw_ang <= limit.twist_min_rad + Float32(1.0e-4) or tw_ang >= limit.twist_max_rad - Float32(1.0e-4):
+                return True
         var dir_v = q_swing.rotate(axis)
         var vp = dir_v - hax * dir_v.dot(hax)
         var ang = Float32(0.0)
         if vp.length() > Float32(1.0e-6):
             ang = det_atan2(axis.cross(vp).dot(hax), axis.dot(vp))
-        return ang < limit.hinge_min_rad - Float32(1.0e-4) or ang > limit.hinge_max_rad + Float32(1.0e-4)
+        return ang <= limit.hinge_min_rad + Float32(1.0e-4) or ang >= limit.hinge_max_rad - Float32(1.0e-4)
 
     # Non-hinge elliptical swing-twist cone: check exact swing ellipse & twist bounds directly
     var rest_inv = limit.rest_rot.normalized().conjugate()
@@ -889,12 +916,55 @@ struct FullBodyIkResult(Copyable, ImplicitlyCopyable, Movable):
     var pelvis_delta: Vec3
 
 
+struct FullBodyIkChain(Copyable, Movable):
+    """Registered IK chain on `FullBodyIkSolver` populated from `.flrig` v2 `FrigIkChainDef`
+    (`FRIG_IK_TWO_BONE=0`, `FRIG_IK_FABRIK=1`, `FRIG_IK_SDLS=2`, `FRIG_IK_FULL_BODY=3`)
+    with explicit semantic role (`AUTO=0`, `LEG=1`, `ARM=2`, `SPINE=3`, `TAIL=4`)."""
+    var name: String
+    var root_node: Int
+    var mid_node: Int
+    var end_node: Int
+    var pole_local: Vec3
+    var chain_kind: Int
+    var role: Int
+
+    def __init__(
+        out self,
+        name: String = "",
+        root_node: Int = -1,
+        mid_node: Int = -1,
+        end_node: Int = -1,
+        pole_local: Vec3 = Vec3(0.0, 0.0, 1.0),
+        chain_kind: Int = 3,
+        role: Int = 0,
+    ):
+        self.name = name
+        self.root_node = root_node
+        self.mid_node = mid_node
+        self.end_node = end_node
+        self.pole_local = pole_local
+        self.chain_kind = chain_kind
+        self.role = role
+
+    def __init__(out self, *, copy: Self):
+        self.name = copy.name
+        self.root_node = copy.root_node
+        self.mid_node = copy.mid_node
+        self.end_node = copy.end_node
+        self.pole_local = copy.pole_local
+        self.chain_kind = copy.chain_kind
+        self.role = copy.role
+
+
 struct FullBodyIkSolver(Copyable, Movable):
     """Zero-allocation `flint.core.detmath`-pure Full-Body Branched-Tree 6-DOF IK Solver
     operating directly on `SkeletonInstance`:
     - Simultaneous 6-DOF hand/foot/look effectors across branched chains.
+    - True 1-DOF hinge-axis projected Jacobian columns for strict `is_hinge=True` joints.
     - Pelvis / spine / clavicle Center-of-Mass coupling.
     - Per-bone stiffness weights and exact swing-twist joint cone clamping.
+    - Registered `.flrig` v2 IK chains (`FRIG_IK_FABRIK`, `FRIG_IK_SDLS`, `FRIG_IK_FULL_BODY`,
+      and non-leg 2-bone arm/spine/tail chains).
     - Pre-allocated scratch buffers so `solve()` performs zero heap allocations per iteration."""
     var pelvis_node: Int
     var com_target: Vec3
@@ -904,6 +974,7 @@ struct FullBodyIkSolver(Copyable, Movable):
     var damping: Float32
     var max_step_rad: Float32
     var joint_limits: List[JointConeLimit]
+    var chains: List[FullBodyIkChain]
     var node_to_limit: List[Int]
     var bone_stiffness: List[Float32]
     var bone_mass: List[Float32]
@@ -917,6 +988,7 @@ struct FullBodyIkSolver(Copyable, Movable):
     # Coupled active-tier Jacobian & chain-level `I - J^+ J` null-space scratch workspace
     var _ns_active_joints: List[Int]
     var _ns_node_to_col: List[Int]
+    var _ns_in_tier: List[Bool]
     var _ns_dof_comp: List[Float32]
     var _ns_j_tier: List[Float32]
     var _ns_j_eff: List[Float32]
@@ -939,6 +1011,7 @@ struct FullBodyIkSolver(Copyable, Movable):
         self.damping = Float32(0.18)
         self.max_step_rad = Float32(0.30)
         self.joint_limits = List[JointConeLimit]()
+        self.chains = List[FullBodyIkChain]()
         self.node_to_limit = List[Int]()
         self.bone_stiffness = List[Float32]()
         self.bone_mass = List[Float32]()
@@ -950,6 +1023,7 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._scratch_saved_t = List[Vec3]()
         self._ns_active_joints = List[Int]()
         self._ns_node_to_col = List[Int]()
+        self._ns_in_tier = List[Bool]()
         self._ns_dof_comp = List[Float32]()
         self._ns_j_tier = List[Float32]()
         self._ns_j_eff = List[Float32]()
@@ -979,6 +1053,7 @@ struct FullBodyIkSolver(Copyable, Movable):
         self._scratch_saved_t = List[Vec3](length=node_count, fill=Vec3())
         self._ns_active_joints = List[Int](capacity=max(32, node_count))
         self._ns_node_to_col = List[Int](length=node_count, fill=-1)
+        self._ns_in_tier = List[Bool](length=max(32, node_count), fill=False)
         var max_d = max(48, node_count * 3)
         self._ns_dof_comp = List[Float32](length=max_d, fill=Float32(1.0))
         self._ns_dq = List[Float32](length=max_d, fill=Float32(0.0))
@@ -1097,6 +1172,142 @@ struct FullBodyIkSolver(Copyable, Movable):
             self.bone_stiffness[limit.bone_node] = limit.stiffness
             self.bone_mass[limit.bone_node] = limit.mass_weight
 
+    def add_chain(mut self, chain: FullBodyIkChain):
+        """Registers a `.flrig` v2 IK chain (deduplicated by root/end/kind)."""
+        for i in range(len(self.chains)):
+            ref ex = self.chains[i]
+            if (
+                ex.root_node == chain.root_node
+                and ex.end_node == chain.end_node
+                and ex.chain_kind == chain.chain_kind
+            ):
+                self.chains[i] = chain.copy()
+                return
+        self.chains.append(chain.copy())
+
+    def find_chain(self, name: String) -> Int:
+        for i in range(len(self.chains)):
+            if self.chains[i].name == name:
+                return i
+        return -1
+
+    def solve_chain(
+        mut self,
+        mut skel: SkeletonInstance,
+        model: NativeModel,
+        chain_idx: Int,
+        target_pos: Vec3,
+        max_iters: Int = 20,
+        tol: Float32 = 1e-3,
+    ) -> FullBodyIkResult:
+        """Solves a registered `FullBodyIkChain` on `skel`, dispatching `FRIG_IK_FABRIK` (1)
+        through `flint.core.ik.fabrik_constrained` and `SDLS`/`FULL_BODY`/`TWO_BONE` chains
+        through coupled damped Jacobian IK."""
+        if chain_idx < 0 or chain_idx >= len(self.chains):
+            return FullBodyIkResult(False, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
+        skel.ensure_topology(model)
+        var n = skel.node_count
+        if n == 0:
+            return FullBodyIkResult(False, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
+        self.prepare(n)
+        skel.update_matrices(model)
+        var ch = self.chains[chain_idx].copy()
+        if ch.end_node < 0 or ch.end_node >= n:
+            return FullBodyIkResult(False, 0, Float32(0.0), Float32(0.0), Vec3(), Vec3())
+
+        if ch.chain_kind == 1:  # FRIG_IK_FABRIK
+            var rev_nodes = List[Int]()
+            var cur = ch.end_node
+            var guard = 0
+            while cur >= 0 and cur < n and guard < n:
+                rev_nodes.append(cur)
+                if cur == ch.root_node:
+                    break
+                cur = skel.parents[cur]
+                guard += 1
+            var k = len(rev_nodes)
+            if k < 2:
+                return FullBodyIkResult(False, 0, (target_pos - skel.global_position(ch.end_node)).length(), Float32(0.0), self.compute_com(skel), Vec3())
+            var nodes = List[Int](capacity=k)
+            var pts = List[Vec3](capacity=k)
+            for i in range(k):
+                var nid = rev_nodes[k - 1 - i]
+                nodes.append(nid)
+                pts.append(skel.global_position(nid))
+            var segs = k - 1
+            var cone_limits = List[Float32](length=segs, fill=_PI)
+            for i in range(1, segs):
+                var lim_idx = self.node_to_limit[nodes[i]]
+                if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                    ref lim = self.joint_limits[lim_idx]
+                    cone_limits[i] = max(Float32(0.05), min(_PI, max(lim.swing_x_rad, lim.swing_z_rad)))
+            var rest_pts = pts.copy()
+            var out_rots = List[Quat](length=k, fill=Quat.identity())
+            var len_scratch = List[Float32](length=segs, fill=Float32(0.0))
+            _ = fabrik_constrained(
+                pts,
+                rest_pts,
+                target_pos,
+                cone_limits,
+                out_rots,
+                len_scratch,
+                iterations=max(1, max_iters),
+                tolerance=tol,
+            )
+            # Reconstruct minimal-twist local rotations along the solved chain
+            for i in range(segs):
+                var jn = nodes[i]
+                var child = nodes[i + 1]
+                var p_j = skel.global_position(jn)
+                var cur_dir = (skel.global_position(child) - p_j).normalized()
+                var want_dir = (pts[i + 1] - p_j).normalized()
+                if cur_dir.length_squared() > Float32(1.0e-8) and want_dir.length_squared() > Float32(1.0e-8):
+                    var dq_w = shortest_arc_quat(cur_dir, want_dir)
+                    var new_w = (dq_w * skel.global_rotation(jn)).normalized()
+                    var par = skel.parents[jn]
+                    var new_local = (
+                        (skel.global_rotation(par).conjugate() * new_w).normalized()
+                        if par >= 0 and par < n
+                        else new_w
+                    )
+                    var lim_idx = self.node_to_limit[jn]
+                    if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                        new_local = clamp_swing_twist_cone(new_local, self.joint_limits[lim_idx])
+                    skel.pose.r[jn] = new_local
+                    skel.update_matrices(model)
+            var end_err = (target_pos - skel.global_position(ch.end_node)).length()
+            return FullBodyIkResult(
+                converged=end_err <= tol * Float32(5.0),
+                iterations=max(1, max_iters),
+                max_pos_err_m=end_err,
+                max_rot_err_rad=Float32(0.0),
+                com_pos=self.compute_com(skel),
+                pelvis_delta=Vec3(),
+            )
+
+        var effs = List[IkEffectorTarget](capacity=1)
+        var has_pole = ch.pole_local.length_squared() > Float32(1.0e-6)
+        var pole_w = (
+            skel.global_position(ch.root_node) + ch.pole_local.normalized()
+            if (has_pole and ch.root_node >= 0 and ch.root_node < n)
+            else Vec3()
+        )
+        effs.append(
+            IkEffectorTarget.position_rot(
+                bone_node=ch.end_node,
+                target_pos=target_pos,
+                pos_weight=Float32(1.0),
+                rot_weight=Float32(0.0),
+                chain_root_node=ch.root_node,
+                is_foot=(ch.role == 1),
+                has_pole=has_pole,
+                pole_pos=pole_w,
+                pole_weight=Float32(0.35) if has_pole else Float32(0.0),
+                priority=0,
+            )
+        )
+        return self.solve(skel, model, effs, max_iters=max_iters, tol=tol)
+
     def set_bone_stiffness(mut self, bone_node: Int, stiffness: Float32):
         if bone_node >= 0 and bone_node < len(self.bone_stiffness):
             self.bone_stiffness[bone_node] = max(Float32(0.0), min(Float32(0.95), stiffness))
@@ -1193,6 +1404,8 @@ struct FullBodyIkSolver(Copyable, Movable):
             self._ns_dof_comp.resize(d_dim, Float32(1.0))
         if len(self._ns_dq) < d_dim:
             self._ns_dq.resize(d_dim, Float32(0.0))
+        if len(self._ns_in_tier) < m_joints:
+            self._ns_in_tier.resize(m_joints, False)
         for it in range(n_iters):
             iters = it + 1
             self._ns_basis_count = 0
@@ -1248,6 +1461,8 @@ struct FullBodyIkSolver(Copyable, Movable):
                 var n_rows = 0
                 for d in range(d_dim):
                     self._ns_dq[d] = Float32(0.0)
+                for u in range(m_joints):
+                    self._ns_in_tier[u] = False
 
                 # First pass: assemble coupled Jacobian rows `J_tier` [R x D] and residual vector `rhs` [R]
                 # for ALL active effectors in `cur_tier` simultaneously.
@@ -1329,15 +1544,36 @@ struct FullBodyIkSolver(Copyable, Movable):
                                 var col = self._ns_node_to_col[jn]
                                 if col < 0:
                                     continue
+                                self._ns_in_tier[col] = True
                                 var rv = end_pos - skel.global_position(jn)
                                 var c3 = col * 3
-                                # d_p = d_omega x rv => row_x=(0, rz, -ry), row_y=(-rz, 0, rx), row_z=(ry, -rx, 0)
-                                self._ns_j_tier[r0 + c3 + 1] = rv.z * pw
-                                self._ns_j_tier[r0 + c3 + 2] = -rv.y * pw
-                                self._ns_j_tier[r1 + c3 + 0] = -rv.z * pw
-                                self._ns_j_tier[r1 + c3 + 2] = rv.x * pw
-                                self._ns_j_tier[r2 + c3 + 0] = rv.y * pw
-                                self._ns_j_tier[r2 + c3 + 1] = -rv.x * pw
+                                var lim_idx = self.node_to_limit[jn]
+                                if (
+                                    lim_idx >= 0
+                                    and lim_idx < len(self.joint_limits)
+                                    and _is_strict_hinge(self.joint_limits[lim_idx])
+                                ):
+                                    # True 1-DOF hinge Jacobian projected onto world hinge axis `hw`:
+                                    # J_p * (hw hw^T) = ((hw x rv) * pw) * hw^T (zero out-of-plane energy)
+                                    var hw = _world_hinge_axis(skel, jn, self.joint_limits[lim_idx])
+                                    var g = hw.cross(rv) * pw
+                                    self._ns_j_tier[r0 + c3 + 0] = g.x * hw.x
+                                    self._ns_j_tier[r0 + c3 + 1] = g.x * hw.y
+                                    self._ns_j_tier[r0 + c3 + 2] = g.x * hw.z
+                                    self._ns_j_tier[r1 + c3 + 0] = g.y * hw.x
+                                    self._ns_j_tier[r1 + c3 + 1] = g.y * hw.y
+                                    self._ns_j_tier[r1 + c3 + 2] = g.y * hw.z
+                                    self._ns_j_tier[r2 + c3 + 0] = g.z * hw.x
+                                    self._ns_j_tier[r2 + c3 + 1] = g.z * hw.y
+                                    self._ns_j_tier[r2 + c3 + 2] = g.z * hw.z
+                                else:
+                                    # d_p = d_omega x rv => row_x=(0, rz, -ry), row_y=(-rz, 0, rx), row_z=(ry, -rx, 0)
+                                    self._ns_j_tier[r0 + c3 + 1] = rv.z * pw
+                                    self._ns_j_tier[r0 + c3 + 2] = -rv.y * pw
+                                    self._ns_j_tier[r1 + c3 + 0] = -rv.z * pw
+                                    self._ns_j_tier[r1 + c3 + 2] = rv.x * pw
+                                    self._ns_j_tier[r2 + c3 + 0] = rv.y * pw
+                                    self._ns_j_tier[r2 + c3 + 1] = -rv.x * pw
                             n_rows += 3
 
                         if need_rot:
@@ -1353,10 +1589,29 @@ struct FullBodyIkSolver(Copyable, Movable):
                                 var col = self._ns_node_to_col[jn]
                                 if col < 0:
                                     continue
+                                self._ns_in_tier[col] = True
                                 var c3 = col * 3
-                                self._ns_j_tier[r0 + c3 + 0] = rw_eff
-                                self._ns_j_tier[r1 + c3 + 1] = rw_eff
-                                self._ns_j_tier[r2 + c3 + 2] = rw_eff
+                                var lim_idx = self.node_to_limit[jn]
+                                if (
+                                    lim_idx >= 0
+                                    and lim_idx < len(self.joint_limits)
+                                    and _is_strict_hinge(self.joint_limits[lim_idx])
+                                ):
+                                    # True 1-DOF hinge rotation Jacobian: rw_eff * (hw hw^T)
+                                    var hw = _world_hinge_axis(skel, jn, self.joint_limits[lim_idx])
+                                    self._ns_j_tier[r0 + c3 + 0] = rw_eff * hw.x * hw.x
+                                    self._ns_j_tier[r0 + c3 + 1] = rw_eff * hw.x * hw.y
+                                    self._ns_j_tier[r0 + c3 + 2] = rw_eff * hw.x * hw.z
+                                    self._ns_j_tier[r1 + c3 + 0] = rw_eff * hw.y * hw.x
+                                    self._ns_j_tier[r1 + c3 + 1] = rw_eff * hw.y * hw.y
+                                    self._ns_j_tier[r1 + c3 + 2] = rw_eff * hw.y * hw.z
+                                    self._ns_j_tier[r2 + c3 + 0] = rw_eff * hw.z * hw.x
+                                    self._ns_j_tier[r2 + c3 + 1] = rw_eff * hw.z * hw.y
+                                    self._ns_j_tier[r2 + c3 + 2] = rw_eff * hw.z * hw.z
+                                else:
+                                    self._ns_j_tier[r0 + c3 + 0] = rw_eff
+                                    self._ns_j_tier[r1 + c3 + 1] = rw_eff
+                                    self._ns_j_tier[r2 + c3 + 2] = rw_eff
                             n_rows += 3
 
                     # Per-chain pole-vector swivel hint accumulated into `_ns_dq` (projected via `P` below)
@@ -1379,6 +1634,14 @@ struct FullBodyIkSolver(Copyable, Movable):
                                 if r_col >= 0:
                                     var sw_sqrt = _det_sqrt(self._ns_dof_comp[r_col * 3])
                                     var d_pole = n_re * (ang_p * eff.pole_weight * Float32(0.5) * sw_sqrt)
+                                    var r_lim = self.node_to_limit[root_node]
+                                    if (
+                                        r_lim >= 0
+                                        and r_lim < len(self.joint_limits)
+                                        and _is_strict_hinge(self.joint_limits[r_lim])
+                                    ):
+                                        var hw_r = _world_hinge_axis(skel, root_node, self.joint_limits[r_lim])
+                                        d_pole = hw_r * d_pole.dot(hw_r)
                                     self._ns_dq[r_col * 3 + 0] += d_pole.x
                                     self._ns_dq[r_col * 3 + 1] += d_pole.y
                                     self._ns_dq[r_col * 3 + 2] += d_pole.z
@@ -1437,9 +1700,9 @@ struct FullBodyIkSolver(Copyable, Movable):
                     var d_mag = d_w.length()
                     var lim_idx = self.node_to_limit[jn]
                     if d_mag <= Float32(1.0e-8):
-                        if lim_idx >= 0 and lim_idx < len(self.joint_limits):
+                        if self._ns_in_tier[u] and lim_idx >= 0 and lim_idx < len(self.joint_limits):
                             ref lim = self.joint_limits[lim_idx]
-                            if not lim.is_hinge and _joint_was_clamped_at_bound(skel.pose.r[jn], skel.pose.r[jn], lim):
+                            if _joint_was_clamped_at_bound(skel.pose.r[jn], skel.pose.r[jn], lim):
                                 self._ns_dof_comp[u * 3 + 0] = Float32(0.0)
                                 self._ns_dof_comp[u * 3 + 1] = Float32(0.0)
                                 self._ns_dof_comp[u * 3 + 2] = Float32(0.0)

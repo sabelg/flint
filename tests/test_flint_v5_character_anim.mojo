@@ -26,7 +26,25 @@ from flint.anim.facial import (
     FacialRigComponent,
     VoiceMorphStream,
 )
-from flint.anim.flrig import FRIG_IK_TWO_BONE, FrigJointDef, FrigRigDef, load_flrig_bytes
+from flint.anim.flrig import (
+    FRIG_FOURCC,
+    FRIG_IK_FABRIK,
+    FRIG_IK_FULL_BODY,
+    FRIG_IK_ROLE_ARM,
+    FRIG_IK_ROLE_AUTO,
+    FRIG_IK_ROLE_LEG,
+    FRIG_IK_ROLE_SPINE,
+    FRIG_IK_ROLE_TAIL,
+    FRIG_IK_SDLS,
+    FRIG_IK_TWO_BONE,
+    FrigIkChainDef,
+    FrigJointDef,
+    FrigRigDef,
+    apply_flrig_v2_to_model_and_ik,
+    load_flrig_bytes,
+    save_flrig_bytes,
+)
+from flint.anim.inertialize import quat_from_scaled_angle_axis
 from flint.anim.geodesic_rig import (
     RigBoneSegment,
     bind_mesh_geodesic_voxel,
@@ -48,7 +66,14 @@ from flint.anim.graph import (
     TRANS_BLEND_CROSSFADE,
     TransitionDef,
 )
-from flint.anim.jacobian_ik import FullBodyIkSolver, IkEffectorTarget, JointConeLimit, clamp_swing_twist_cone
+from flint.anim.jacobian_ik import (
+    FullBodyIkSolver,
+    IkEffectorTarget,
+    JointConeLimit,
+    clamp_swing_twist_cone,
+    solve_ik_fabrik,
+)
+from flint.anim.procedural import FootPlantSolver
 from flint.anim.mm_controller import MmController, MmControllerConfig, MmInput, mm_stick_biped_model, mm_stick_biped_skeleton
 from flint.anim.mm_database import MmDatabase, MmDatabaseBuilder
 from flint.anim.mocap_types import (
@@ -85,6 +110,8 @@ from flint.anim.retarget import RetargetClip
 from flint.anim.retarget_ik import JointLimit, limit_rotation, soma_rest_local
 from flint.anim.rig_pipe import (
     RigPipeResult,
+    _auto_generate_reeb_ik_chains,
+    auto_generate_humanoid_ik_chains,
     eval_rig_pipe,
     eval_rig_pipe_with_mesh,
     extract_rig_pipe_from_native_model,
@@ -124,6 +151,8 @@ from flint.assets.model import (
     NativeNode,
     NativeSkin,
 )
+from flint.core.detmath import PI as _PI
+from flint.core.ik import fabrik_constrained
 from flint.core.jobs import JobPool
 from flint.core.math import Quat, Vec3
 from flint.core.serial import BlobReader, BlobWriter
@@ -2606,8 +2635,552 @@ def test_v17d_kimodo_multi_window_600f_and_conditioning_params() raises:
     pool.stop()
 
 
+# ---------------------------------------------------------------------------
+# 16. v18-D #049: Hinge-Axis Projected 1-DOF Jacobian, Hinge Clamp Masking at
+#     d_mag <= 1e-8, Unified FABRIK Delegation, FullBodyIkComponent Hinge Codec
+#     & Full-Body / SDLS / FABRIK Chain Wiring in apply_flrig_v2_to_model_and_ik
+# ---------------------------------------------------------------------------
+
+
+def test_v18d_hinge_jacobian_clamp_mask_fabrik_and_fbik_codec() raises:
+    print("  [16/17] v18-D #049 hinge-projected Jacobian, d_mag<=1e-8 hinge mask, unified FABRIK & FBIK codec...")
+
+    # (a) Hinge-axis projected 1-DOF Jacobian: zero out-of-plane energy wasted on strict is_hinge=True joints
+    var mdl = _make_chain_model_v17d()
+    var sk_oop = SkeletonInstance()
+    sk_oop.reset_to_rest(mdl)
+    sk_oop.update_matrices(mdl)
+    var s_oop = FullBodyIkSolver(pelvis_node=-1)
+    s_oop.pelvis_pull_gain = Float32(0.0)
+    s_oop.damping = Float32(0.05)
+    s_oop.prepare(4)
+    # Node 2 is a strict Z-axis hinge (moves strictly in XY plane); displace target purely along +Z
+    s_oop.add_joint_limit(
+        JointConeLimit.make_hinge(
+            bone_node=2,
+            hinge_axis=Vec3(0.0, 0.0, 1.0),
+            hinge_min_deg=Float32(-120.0),
+            hinge_max_deg=Float32(120.0),
+            stiffness=Float32(0.05),
+        )
+    )
+    var eff_oop = List[IkEffectorTarget]()
+    eff_oop.append(
+        IkEffectorTarget.position_rot(3, Vec3(0.0, 1.5, 0.45), pos_weight=Float32(1.0), chain_root_node=2, priority=0)
+    )
+    _ = s_oop.solve(sk_oop, mdl, eff_oop, max_iters=1, tol=Float32(1.0e-4))
+    var col_h = s_oop._ns_node_to_col[2]
+    assert_true(col_h >= 0)
+    # Raw Jacobian step `_ns_dq` on strict Z-hinge for pure +Z target must have ZERO out-of-plane energy
+    assert_true(
+        abs(s_oop._ns_dq[col_h * 3 + 0]) < Float32(1.0e-6)
+        and abs(s_oop._ns_dq[col_h * 3 + 1]) < Float32(1.0e-6)
+        and abs(s_oop._ns_dq[col_h * 3 + 2]) < Float32(1.0e-6),
+        "#049: strict hinge Jacobian must waste zero energy on pure out-of-plane target",
+    )
+
+    # Combined in-plane (+X) + out-of-plane (+Z) target on ball-joint j1(1) + strict Z-hinge j2(2)
+    var sk_comb = SkeletonInstance()
+    sk_comb.reset_to_rest(mdl)
+    sk_comb.update_matrices(mdl)
+    var s_comb = FullBodyIkSolver(pelvis_node=-1)
+    s_comb.pelvis_pull_gain = Float32(0.0)
+    s_comb.damping = Float32(0.08)
+    s_comb.prepare(4)
+    s_comb.add_joint_limit(
+        JointConeLimit.make_hinge(
+            bone_node=2,
+            hinge_axis=Vec3(0.0, 0.0, 1.0),
+            hinge_min_deg=Float32(-120.0),
+            hinge_max_deg=Float32(120.0),
+            stiffness=Float32(0.05),
+        )
+    )
+    var eff_comb = List[IkEffectorTarget]()
+    eff_comb.append(
+        IkEffectorTarget.position_rot(3, Vec3(0.45, 1.15, 0.35), pos_weight=Float32(1.0), chain_root_node=1, priority=0)
+    )
+    var res_comb = s_comb.solve(sk_comb, mdl, eff_comb, max_iters=28, tol=Float32(1.0e-3))
+    assert_true(res_comb.max_pos_err_m < Float32(0.02), "#049: ball + strict hinge chain must converge on 3D target")
+    # Strict Z-hinge local rotation must be purely around Z (zero X/Y out-of-plane rotation)
+    assert_true(
+        abs(sk_comb.pose.r[2].x) < Float32(1.0e-5) and abs(sk_comb.pose.r[2].y) < Float32(1.0e-5),
+        "#049: strict Z-hinge joint must keep zero X/Y out-of-plane rotation",
+    )
+    # Raw `_ns_dq` on strict hinge column must lie purely along world hinge axis `hw`
+    var col_h2 = s_comb._ns_node_to_col[2]
+    var hw2 = sk_comb.global_rotation(1).rotate(Vec3(0.0, 0.0, 1.0)).normalized()
+    var dq_h2 = Vec3(s_comb._ns_dq[col_h2 * 3 + 0], s_comb._ns_dq[col_h2 * 3 + 1], s_comb._ns_dq[col_h2 * 3 + 2])
+    var dq_perp = dq_h2 - hw2 * dq_h2.dot(hw2)
+    assert_true(
+        dq_perp.length() < Float32(1.0e-5),
+        "#049: strict hinge Jacobian step _ns_dq must have zero component orthogonal to world hinge_axis",
+    )
+
+    # (b) Active-set hinge clamp masking in the `d_mag <= 1e-8` path
+    var sk_hm = SkeletonInstance()
+    sk_hm.reset_to_rest(mdl)
+    var max_rad_8 = Float32(8.0) * _PI / Float32(180.0)
+    # Pre-pose strict hinge j1(1) right at its +8 deg upper bound
+    sk_hm.pose.r[1] = quat_from_scaled_angle_axis(Vec3(0.0, 0.0, max_rad_8))
+    sk_hm.update_matrices(mdl)
+    var exact_tip_pos = sk_hm.global_position(3)
+
+    var s_hm = FullBodyIkSolver(pelvis_node=-1)
+    s_hm.pelvis_pull_gain = Float32(0.0)
+    s_hm.damping = Float32(0.08)
+    s_hm.prepare(4)
+    s_hm.add_joint_limit(
+        JointConeLimit.make_hinge(
+            bone_node=1,
+            hinge_axis=Vec3(0.0, 0.0, 1.0),
+            hinge_min_deg=Float32(-8.0),
+            hinge_max_deg=Float32(8.0),
+            stiffness=Float32(0.10),
+        )
+    )
+    # Tier 0 target == exact current tip pos -> e_pos == 0 -> d_mag == 0 <= 1e-8 on Tier 0!
+    # On iter 1, Tier 0 hits `d_mag <= 1e-8` and masks j1 to 0.0 BEFORE Tier 1 runs, keeping j1 frozen.
+    var eff_hm = List[IkEffectorTarget]()
+    eff_hm.append(IkEffectorTarget.position_rot(3, exact_tip_pos, pos_weight=Float32(1.0), priority=0))
+    eff_hm.append(
+        IkEffectorTarget.look_at(
+            3,
+            Vec3(-1.0, 1.2, 0.3),
+            look_axis_local=Vec3(0.0, 0.0, 1.0),
+            look_weight=Float32(0.9),
+            priority=1,
+        )
+    )
+    var q_j1_before = sk_hm.pose.r[1]
+    var res_hm = s_hm.solve(sk_hm, mdl, eff_hm, max_iters=1, tol=Float32(1.0e-6))
+    var col_hm = s_hm._ns_node_to_col[1]
+    assert_true(col_hm >= 0)
+    assert_true(
+        s_hm._ns_dof_comp[col_hm * 3 + 0] == Float32(0.0)
+        and s_hm._ns_dof_comp[col_hm * 3 + 1] == Float32(0.0)
+        and s_hm._ns_dof_comp[col_hm * 3 + 2] == Float32(0.0),
+        "#049: hinge joint sitting at bound must be masked in _ns_dof_comp even when d_mag <= 1e-8",
+    )
+    assert_true(
+        abs(sk_hm.pose.r[1].dot(q_j1_before)) > Float32(0.99999),
+        "#049: masked hinge joint must remain frozen during Tier 1 when masked at d_mag <= 1e-8",
+    )
+    assert_true(
+        res_hm.max_pos_err_m < Float32(0.05),
+        "#049: Tier 1 must stay in Tier 0 null-space when hinge is masked at d_mag <= 1e-8",
+    )
+
+    # Multi-iteration saturation: Tier 0 pulls tip strongly sideways so strict hinge j1 stays saturated at +8 deg
+    var sk_hsat = SkeletonInstance()
+    sk_hsat.reset_to_rest(mdl)
+    sk_hsat.update_matrices(mdl)
+    var s_hsat = s_hm.copy()
+    s_hsat.set_bone_stiffness(0, Float32(0.75))
+    s_hsat.set_bone_stiffness(2, Float32(0.05))
+    var eff_hsat = List[IkEffectorTarget]()
+    eff_hsat.append(IkEffectorTarget.position_rot(3, Vec3(-1.15, 0.70, 0.0), pos_weight=Float32(1.0), priority=0))
+    eff_hsat.append(
+        IkEffectorTarget.look_at(
+            3,
+            Vec3(-1.15, 2.2, 0.5),
+            look_axis_local=Vec3(0.0, 0.0, 1.0),
+            look_weight=Float32(0.85),
+            priority=1,
+        )
+    )
+    _ = s_hsat.solve(sk_hsat, mdl, eff_hsat, max_iters=24, tol=Float32(1.0e-3))
+    var col_hsat = s_hsat._ns_node_to_col[1]
+    assert_true(
+        s_hsat._ns_dof_comp[col_hsat * 3 + 0] == Float32(0.0)
+        and s_hsat._ns_dof_comp[col_hsat * 3 + 1] == Float32(0.0)
+        and s_hsat._ns_dof_comp[col_hsat * 3 + 2] == Float32(0.0),
+        "#049: saturated strict hinge joint must remain masked to 0.0 across multi-tier solve",
+    )
+
+    # (c) Unified `solve_ik_fabrik` delegates directly to `flint.core.ik.fabrik_constrained`
+    var pts_a = List[Vec3]()
+    for i in range(5):
+        pts_a.append(Vec3(Float32(i) * Float32(0.35), Float32(0.0), Float32(0.0)))
+    var pts_b = pts_a.copy()
+    var tgt_f = Vec3(0.85, 0.65, 0.25)
+    var fsol = solve_ik_fabrik(pts_a, tgt_f, max_cone_deg=Float32(70.0), max_iters=64, tol=Float32(1.0e-4))
+    assert_true(fsol.converged and fsol.residual_m < Float32(1.0e-3))
+
+    var cone_r = Float32(70.0) * _PI / Float32(180.0)
+    var cones = List[Float32](length=4, fill=cone_r)
+    cones[0] = _PI
+    var rest_b = pts_b.copy()
+    var rots_b = List[Quat](length=5, fill=Quat.identity())
+    var lens_b = List[Float32](length=4, fill=Float32(0.0))
+    var conv_b = fabrik_constrained(pts_b, rest_b, tgt_f, cones, rots_b, lens_b, iterations=64, tolerance=Float32(1.0e-4))
+    assert_true(conv_b)
+    for i in range(5):
+        assert_true(
+            (pts_a[i] - pts_b[i]).length() < Float32(1.0e-6),
+            "#049: solve_ik_fabrik must match flint.core.ik.fabrik_constrained identically",
+        )
+    var jik_src = String(unsafe_from_utf8=read_bytes("src/flint/anim/jacobian_ik.mojo"))
+    assert_true("fabrik_constrained(" in jik_src, "#049: jacobian_ik.mojo must delegate to fabrik_constrained")
+    assert_true(not ("def _clamp_cone_dir" in jik_src), "#049: duplicate FABRIK _clamp_cone_dir must be removed")
+
+    # (d) FullBodyIkComponent binary + JSON roundtrip of `hinge_off_axis_rad` & `hinge_allow_twist` (+ v2 compat)
+    var fb_comp = FullBodyIkComponent(pelvis_node=0, max_iters=18, tol=Float32(2.0e-3), enabled=True)
+    var hlim = JointConeLimit.make_hinge(
+        bone_node=2,
+        hinge_axis=Vec3(1.0, 0.0, 0.0),
+        hinge_min_deg=Float32(0.0),
+        hinge_max_deg=Float32(140.0),
+        stiffness=Float32(0.12),
+        off_axis_deg=Float32(9.0),
+        twist_axis=Vec3(0.0, 1.0, 0.0),
+        twist_min_deg=Float32(-25.0),
+        twist_max_deg=Float32(25.0),
+    )
+    assert_true(hlim.hinge_allow_twist and hlim.hinge_off_axis_rad > Float32(0.15))
+    fb_comp.solver.add_joint_limit(hlim)
+
+    var bw_fb = BlobWriter()
+    fb_comp.write_bin(bw_fb)
+    var br_fb = BlobReader(bw_fb.data.copy())
+    var fb_bin = FullBodyIkComponent.read_bin(br_fb, FullBodyIkComponent.SCHEMA_VERSION)
+    assert_equal(len(fb_bin.solver.joint_limits), 1)
+    assert_true(
+        abs(fb_bin.solver.joint_limits[0].hinge_off_axis_rad - hlim.hinge_off_axis_rad) < Float32(1.0e-5),
+        "#049: FullBodyIkComponent binary codec must roundtrip hinge_off_axis_rad",
+    )
+    assert_true(
+        fb_bin.solver.joint_limits[0].hinge_allow_twist,
+        "#049: FullBodyIkComponent binary codec must roundtrip hinge_allow_twist",
+    )
+
+    var fb_json_s = fb_comp.write_json()
+    var fb_jdoc = parse_json(List[UInt8](fb_json_s.as_bytes()))
+    var fb_jrt = FullBodyIkComponent.read_json(fb_jdoc, fb_jdoc.root)
+    assert_equal(len(fb_jrt.solver.joint_limits), 1)
+    assert_true(
+        abs(fb_jrt.solver.joint_limits[0].hinge_off_axis_rad - hlim.hinge_off_axis_rad) < Float32(1.0e-4),
+        "#049: FullBodyIkComponent JSON codec must roundtrip hinge_off_axis_rad",
+    )
+    assert_true(
+        fb_jrt.solver.joint_limits[0].hinge_allow_twist,
+        "#049: FullBodyIkComponent JSON codec must roundtrip hinge_allow_twist",
+    )
+
+    # Legacy v2 binary blob (without hinge_off_axis_rad/hinge_allow_twist) must decode cleanly with defaults
+    var bw_v2 = BlobWriter()
+    bw_v2.boolean(True); bw_v2.integer(12); bw_v2.f32(Float32(1.0e-3)); bw_v2.integer(0)
+    bw_v2.vec3(Vec3()); bw_v2.f32(Float32(0.0)); bw_v2.f32(Float32(0.25)); bw_v2.f32(Float32(0.35))
+    bw_v2.f32(Float32(0.18)); bw_v2.f32(Float32(0.30))
+    bw_v2.u32(UInt32(1))
+    bw_v2.integer(2); bw_v2.vec3(Vec3(0.0, 1.0, 0.0)); bw_v2.f32(Float32(0.5)); bw_v2.f32(Float32(0.5))
+    bw_v2.f32(Float32(-0.5)); bw_v2.f32(Float32(0.5)); bw_v2.f32(Float32(0.1)); bw_v2.quat(Quat.identity())
+    bw_v2.f32(Float32(1.0)); bw_v2.boolean(True); bw_v2.vec3(Vec3(1.0, 0.0, 0.0)); bw_v2.f32(Float32(0.0)); bw_v2.f32(Float32(2.2))
+    bw_v2.u32(UInt32(0))
+    var br_v2 = BlobReader(bw_v2.data.copy())
+    var fb_v2 = FullBodyIkComponent.read_bin(br_v2, 2)
+    assert_equal(len(fb_v2.solver.joint_limits), 1)
+    assert_true(fb_v2.solver.joint_limits[0].is_hinge)
+    assert_true(abs(fb_v2.solver.joint_limits[0].hinge_off_axis_rad) < Float32(1.0e-6))
+    assert_true(not fb_v2.solver.joint_limits[0].hinge_allow_twist)
+
+    # (e) Wire FRIG_IK_FULL_BODY, FRIG_IK_SDLS, and FRIG_IK_FABRIK chains in apply_flrig_v2_to_model_and_ik
+    var rig_m = NativeModel()
+    var jn_list: List[String] = [
+        "hips", "spine", "chest", "head",
+        "l_thigh", "l_shin", "l_foot",
+        "l_upper_arm", "l_forearm", "l_hand",
+        "r_upper_arm", "r_forearm", "r_hand",
+    ]
+    var jp_list: List[Int] = [-1, 0, 1, 2, 0, 4, 5, 2, 7, 8, 2, 10, 11]
+    var jt_list: List[Vec3] = [
+        Vec3(0.0, 0.95, 0.0), Vec3(0.0, 0.20, 0.0), Vec3(0.0, 0.25, 0.0), Vec3(0.0, 0.25, 0.0),
+        Vec3(-0.12, -0.05, 0.0), Vec3(0.0, -0.45, 0.0), Vec3(0.0, -0.42, 0.0),
+        Vec3(-0.20, 0.0, 0.0), Vec3(-0.30, 0.0, 0.0), Vec3(-0.28, 0.0, 0.0),
+        Vec3(0.20, 0.0, 0.0), Vec3(0.30, 0.0, 0.0), Vec3(0.28, 0.0, 0.0),
+    ]
+    var rig_v2 = FrigRigDef("multi_chain_rig")
+    for i in range(len(jn_list)):
+        var nd = NativeNode()
+        nd.name = jn_list[i]
+        nd.translation = jt_list[i]
+        nd.base_translation = jt_list[i]
+        rig_m.nodes.append(nd^)
+        rig_v2.joints.append(FrigJointDef(jn_list[i], jp_list[i], jt_list[i], Quat.identity(), Vec3(1.0, 1.0, 1.0)))
+    for i in range(len(jp_list)):
+        if jp_list[i] >= 0:
+            rig_m.nodes[jp_list[i]].children.append(i)
+        else:
+            rig_m.roots.append(i)
+
+    rig_v2.ik_chains.append(
+        FrigIkChainDef("left_leg", "l_thigh", "l_shin", "l_foot", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG)
+    )
+    rig_v2.ik_chains.append(
+        FrigIkChainDef("left_arm_fabrik", "l_upper_arm", "l_forearm", "l_hand", Vec3(0.0, 0.0, -1.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_ARM)
+    )
+    rig_v2.ik_chains.append(
+        FrigIkChainDef("right_arm_sdls", "r_upper_arm", "r_forearm", "r_hand", Vec3(0.0, 0.0, -1.0), FRIG_IK_SDLS, FRIG_IK_ROLE_ARM)
+    )
+    rig_v2.ik_chains.append(
+        FrigIkChainDef("spine_fb", "hips", "chest", "head", Vec3(0.0, 0.0, 1.0), FRIG_IK_FULL_BODY, FRIG_IK_ROLE_SPINE)
+    )
+
+    var fbik_w = FullBodyIkSolver(pelvis_node=-1)
+    fbik_w.pelvis_pull_gain = Float32(0.0)
+    var fp_w = FootPlantSolver()
+    var applied_w = apply_flrig_v2_to_model_and_ik(rig_v2, rig_m, fbik_w, fp_w)
+    assert_equal(applied_w[2], 4, "#049: apply_flrig_v2 must wire all 4 chains (TWO_BONE leg + FABRIK + SDLS + FULL_BODY)")
+    assert_equal(len(fp_w.legs), 1, "#052: FootPlantSolver must receive ONLY the FRIG_IK_ROLE_LEG chain")
+    assert_equal(len(fbik_w.chains), 3, "#049: FullBodyIkSolver must receive FABRIK, SDLS, and FULL_BODY chains")
+    var idx_fab = fbik_w.find_chain("left_arm_fabrik")
+    var idx_sdls = fbik_w.find_chain("right_arm_sdls")
+    var idx_fb = fbik_w.find_chain("spine_fb")
+    assert_true(idx_fab >= 0 and idx_sdls >= 0 and idx_fb >= 0)
+    assert_equal(fbik_w.chains[idx_fab].chain_kind, FRIG_IK_FABRIK)
+    assert_equal(fbik_w.chains[idx_sdls].chain_kind, FRIG_IK_SDLS)
+    assert_equal(fbik_w.chains[idx_fb].chain_kind, FRIG_IK_FULL_BODY)
+
+    # Execute all three wired chain kinds on a live SkeletonInstance
+    var sk_w = SkeletonInstance()
+    sk_w.reset_to_rest(rig_m)
+    sk_w.update_matrices(rig_m)
+    var res_fab = fbik_w.solve_chain(sk_w, rig_m, idx_fab, Vec3(-0.55, 1.35, 0.30), max_iters=24)
+    assert_true(res_fab.max_pos_err_m < Float32(0.03), "#049: wired FRIG_IK_FABRIK chain must converge via fabrik_constrained")
+    var res_sdls = fbik_w.solve_chain(sk_w, rig_m, idx_sdls, Vec3(0.55, 1.35, 0.30), max_iters=24)
+    assert_true(res_sdls.max_pos_err_m < Float32(0.03), "#049: wired FRIG_IK_SDLS chain must converge via FullBodyIkSolver")
+    var res_fb = fbik_w.solve_chain(sk_w, rig_m, idx_fb, Vec3(0.08, 1.62, 0.14), max_iters=24)
+    assert_true(res_fb.max_pos_err_m < Float32(0.03), "#049: wired FRIG_IK_FULL_BODY chain must converge via FullBodyIkSolver")
+
+
+# ---------------------------------------------------------------------------
+# 17. v18-D #052: Explicit IK Chain Roles (LEG/ARM/SPINE/TAIL), Leg-Only
+#     FootPlant Filtering, Humanoid Role Chains (MIA/UniRig), GLB Skin
+#     Preservation in load_glb & Skip Redundant Voxel Skin in autorig unirig
+# ---------------------------------------------------------------------------
+
+
+def test_v18d_ik_roles_leg_only_footplant_glb_skin_and_unirig_skip() raises:
+    print("  [17/17] v18-D #052 IK chain roles, leg-only FootPlant, humanoid chains, load_glb skin & unirig skip...")
+
+    # (a) Role constants & backward-compatible .flrig v2 serialization roundtrip
+    assert_equal(FRIG_IK_ROLE_AUTO, 0)
+    assert_equal(FRIG_IK_ROLE_LEG, 1)
+    assert_equal(FRIG_IK_ROLE_ARM, 2)
+    assert_equal(FRIG_IK_ROLE_SPINE, 3)
+    assert_equal(FRIG_IK_ROLE_TAIL, 4)
+
+    var r_rt = FrigRigDef("role_rt_rig")
+    r_rt.joints.append(FrigJointDef("root", -1, Vec3(0.0, 1.0, 0.0)))
+    r_rt.joints.append(FrigJointDef("a", 0, Vec3(0.0, -0.4, 0.0)))
+    r_rt.joints.append(FrigJointDef("b", 1, Vec3(0.0, -0.4, 0.0)))
+    r_rt.ik_chains.append(FrigIkChainDef("leg_c", "root", "a", "b", Vec3(0.0, 0.0, 1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_LEG))
+    r_rt.ik_chains.append(FrigIkChainDef("arm_c", "root", "a", "b", Vec3(0.0, 0.0, -1.0), FRIG_IK_TWO_BONE, FRIG_IK_ROLE_ARM))
+    r_rt.ik_chains.append(FrigIkChainDef("spine_c", "root", "a", "b", Vec3(0.0, 0.0, 1.0), FRIG_IK_FULL_BODY, FRIG_IK_ROLE_SPINE))
+    r_rt.ik_chains.append(FrigIkChainDef("tail_c", "root", "a", "b", Vec3(0.0, 1.0, 0.0), FRIG_IK_FABRIK, FRIG_IK_ROLE_TAIL))
+    var rt_bytes = save_flrig_bytes(r_rt)
+    var r_dec = load_flrig_bytes(rt_bytes)
+    assert_equal(len(r_dec.ik_chains), 4)
+    assert_equal(r_dec.ik_chains[0].role, FRIG_IK_ROLE_LEG)
+    assert_equal(r_dec.ik_chains[1].role, FRIG_IK_ROLE_ARM)
+    assert_equal(r_dec.ik_chains[2].role, FRIG_IK_ROLE_SPINE)
+    assert_equal(r_dec.ik_chains[3].role, FRIG_IK_ROLE_TAIL)
+
+    # Craft legacy .flrig v2 binary WITHOUT trailing `IKRL` sub-blob -> must default role to FRIG_IK_ROLE_AUTO
+    var bw_old = BlobWriter()
+    bw_old.begin(FRIG_FOURCC, 2)
+    bw_old.text("legacy_v2_no_ikrl")
+    bw_old.u32(UInt32(1))
+    bw_old.text("root"); bw_old.integer(-1); bw_old.vec3(Vec3()); bw_old.quat(Quat.identity()); bw_old.vec3(Vec3(1.0, 1.0, 1.0))
+    bw_old.u32(UInt32(0))  # ragdoll chains
+    bw_old.u32(UInt32(0))  # sockets
+    bw_old.boolean(False)
+    for _ in range(16):
+        bw_old.f32(Float32(0.0))
+    bw_old.boolean(False); bw_old.vec3(Vec3(0.0, 1.0, 0.0))
+    bw_old.f32(Float32(1.0)); bw_old.f32(Float32(1.0)); bw_old.f32(Float32(-0.5)); bw_old.f32(Float32(0.5))
+    bw_old.u32(UInt32(1))  # 1 ik_chain
+    bw_old.text("old_ch"); bw_old.text("root"); bw_old.text("root"); bw_old.text("root")
+    bw_old.vec3(Vec3(0.0, 0.0, 1.0)); bw_old.integer(FRIG_IK_TWO_BONE)
+    bw_old.u32(UInt32(0))  # constraints
+    bw_old.end()
+    var old_dec = load_flrig_bytes(bw_old.data.copy())
+    assert_equal(len(old_dec.ik_chains), 1)
+    assert_equal(old_dec.ik_chains[0].role, FRIG_IK_ROLE_AUTO, "#052: legacy .flrig v2 without IKRL must default role to AUTO")
+
+    # (b) Spatial role heuristics in `_auto_generate_reeb_ik_chains` (LEG vs ARM vs SPINE vs TAIL)
+    #     and leg-only filtering in `apply_flrig_v2_to_model_and_ik`
+    var reeb_rig = FrigRigDef("reeb_spatial")
+    reeb_rig.joints.append(FrigJointDef("reeb_spine_0", -1, Vec3(0.0, 0.90, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_spine_1", 0, Vec3(0.0, 0.45, 0.0)))
+    # Lower-extremity downward leg branch (y: 0.90 -> 0.48 -> 0.04)
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_leg_0", 0, Vec3(-0.15, -0.02, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_leg_1", 2, Vec3(0.0, -0.40, 0.02)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_leg_2", 3, Vec3(0.0, -0.44, -0.02)))
+    # Upper-extremity lateral arm branch (y: 1.35, x: -0.20 -> -0.50 -> -0.80)
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_arm_0", 1, Vec3(-0.20, 0.0, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_arm_1", 5, Vec3(-0.30, 0.0, -0.02)))
+    reeb_rig.joints.append(FrigJointDef("reeb_limb_arm_2", 6, Vec3(-0.30, 0.0, 0.02)))
+    # Upward central neck/spine branch (y: 1.35 -> 1.55 -> 1.75)
+    reeb_rig.joints.append(FrigJointDef("reeb_branch_neck_0", 1, Vec3(0.0, 0.05, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_branch_neck_1", 8, Vec3(0.0, 0.18, 0.0)))
+    reeb_rig.joints.append(FrigJointDef("reeb_branch_neck_2", 9, Vec3(0.0, 0.17, 0.0)))
+    # Fore-aft rear tail branch (y: 0.90, z: -0.15 -> -0.45 -> -0.75)
+    reeb_rig.joints.append(FrigJointDef("reeb_branch_tail_0", 0, Vec3(0.0, 0.0, -0.15)))
+    reeb_rig.joints.append(FrigJointDef("reeb_branch_tail_1", 11, Vec3(0.0, 0.02, -0.30)))
+    reeb_rig.joints.append(FrigJointDef("reeb_branch_tail_2", 12, Vec3(0.0, 0.02, -0.30)))
+    _auto_generate_reeb_ik_chains(reeb_rig)
+    assert_equal(len(reeb_rig.ik_chains), 4, "#052: Reeb rig must emit 4 IK chains (leg, arm, spine, tail)")
+    var got_leg = False
+    var got_arm = False
+    var got_spine = False
+    var got_tail = False
+    for ci in range(len(reeb_rig.ik_chains)):
+        ref ch = reeb_rig.ik_chains[ci]
+        if ch.name == "reeb_limb_leg_0_ik":
+            assert_equal(ch.role, FRIG_IK_ROLE_LEG, "#052: lower-extremity Reeb limb must classify as LEG")
+            got_leg = True
+        elif ch.name == "reeb_limb_arm_0_ik":
+            assert_equal(ch.role, FRIG_IK_ROLE_ARM, "#052: upper-extremity lateral Reeb limb must classify as ARM")
+            got_arm = True
+        elif ch.name == "reeb_branch_neck_0_ik":
+            assert_equal(ch.role, FRIG_IK_ROLE_SPINE, "#052: upward central Reeb branch must classify as SPINE")
+            got_spine = True
+        elif ch.name == "reeb_branch_tail_0_ik":
+            assert_equal(ch.role, FRIG_IK_ROLE_TAIL, "#052: rear Z-extending Reeb branch must classify as TAIL")
+            got_tail = True
+    assert_true(got_leg and got_arm and got_spine and got_tail)
+
+    # Wire Reeb rig into apply_flrig_v2_to_model_and_ik -> ONLY the 1 LEG goes to FootPlantSolver!
+    var reeb_mdl = NativeModel()
+    for i in range(len(reeb_rig.joints)):
+        var nd = NativeNode()
+        nd.name = reeb_rig.joints[i].name
+        nd.translation = reeb_rig.joints[i].translation
+        nd.base_translation = nd.translation
+        reeb_mdl.nodes.append(nd^)
+    for i in range(len(reeb_rig.joints)):
+        var p = reeb_rig.joints[i].parent_index
+        if p >= 0:
+            reeb_mdl.nodes[p].children.append(i)
+        else:
+            reeb_mdl.roots.append(i)
+    var reeb_fbik = FullBodyIkSolver()
+    var reeb_fp = FootPlantSolver()
+    var reeb_app = apply_flrig_v2_to_model_and_ik(reeb_rig, reeb_mdl, reeb_fbik, reeb_fp)
+    assert_equal(reeb_app[2], 4)
+    assert_equal(len(reeb_fp.legs), 1, "#052: FootPlantSolver must receive ONLY FRIG_IK_ROLE_LEG chains (no arms/spine/tail)")
+    assert_equal(len(reeb_fbik.chains), 3, "#052: ARM/SPINE/TAIL chains must route to FullBodyIkSolver")
+
+    # (c) Humanoid IK chain emission via `detect_humanoid_roles` for `autorig unirig` / `autorig mia`
+    var hum_sk = UrSkeleton()
+    # Z-up humanoid skeleton matching UniRig output (converted to Y-up by ur_skeleton_to_flrig)
+    var h_names: List[String] = [
+        "Hips", "Spine", "Chest", "Neck", "Head",
+        "LeftUpperLeg", "LeftLowerLeg", "LeftFoot",
+        "RightUpperLeg", "RightLowerLeg", "RightFoot",
+        "LeftUpperArm", "LeftLowerArm", "LeftHand",
+        "RightUpperArm", "RightLowerArm", "RightHand",
+    ]
+    var h_pars: List[Int] = [-1, 0, 1, 2, 3, 0, 5, 6, 0, 8, 9, 2, 11, 12, 2, 14, 15]
+    # Positions in Z-up: (x, -z_yup, y_yup)
+    var h_pos: List[UrVec3] = [
+        UrVec3(0.0, 0.0, 0.95), UrVec3(0.0, 0.0, 1.15), UrVec3(0.0, 0.0, 1.38), UrVec3(0.0, 0.0, 1.52), UrVec3(0.0, 0.0, 1.68),
+        UrVec3(-0.12, 0.0, 0.92), UrVec3(-0.12, 0.0, 0.48), UrVec3(-0.12, 0.0, 0.05),
+        UrVec3(0.12, 0.0, 0.92), UrVec3(0.12, 0.0, 0.48), UrVec3(0.12, 0.0, 0.05),
+        UrVec3(-0.22, 0.0, 1.38), UrVec3(-0.50, 0.0, 1.38), UrVec3(-0.76, 0.0, 1.38),
+        UrVec3(0.22, 0.0, 1.38), UrVec3(0.50, 0.0, 1.38), UrVec3(0.76, 0.0, 1.38),
+    ]
+    for i in range(len(h_names)):
+        hum_sk.names.append(h_names[i])
+        hum_sk.parents.append(h_pars[i])
+        hum_sk.joints.append(h_pos[i])
+        hum_sk.tails.append(UrVec3(h_pos[i].x, h_pos[i].y, h_pos[i].z + Float32(0.08)))
+
+    var ur_rig = ur_skeleton_to_flrig(hum_sk, "unirig_humanoid")
+    var n_legs = 0
+    var n_arms = 0
+    var n_spines = 0
+    for ci in range(len(ur_rig.ik_chains)):
+        var r = ur_rig.ik_chains[ci].role
+        if r == FRIG_IK_ROLE_LEG:
+            n_legs += 1
+        elif r == FRIG_IK_ROLE_ARM:
+            n_arms += 1
+        elif r == FRIG_IK_ROLE_SPINE:
+            n_spines += 1
+            assert_equal(ur_rig.ik_chains[ci].chain_kind, FRIG_IK_FULL_BODY)
+    assert_equal(n_legs, 2, "#052: detect_humanoid_roles must emit 2 LEG chains on humanoid UniRig skeleton")
+    assert_equal(n_arms, 2, "#052: detect_humanoid_roles must emit 2 ARM chains on humanoid UniRig skeleton")
+    assert_equal(n_spines, 1, "#052: detect_humanoid_roles must emit 1 SPINE chain on humanoid UniRig skeleton")
+
+    # Verify idempotent deduplication when called a second time
+    assert_equal(auto_generate_humanoid_ik_chains(ur_rig), 0)
+
+    # Also verify `autorig mia` fallback preserves explicit LEG roles
+    var biped = NativeMesh()
+    _append_box_mesh(biped, Vec3(-0.22, 0.88, -0.11), Vec3(0.22, 1.50, 0.11), segs_y=2)
+    _append_box_mesh(biped, Vec3(-0.22, 0.0, -0.09), Vec3(-0.06, 0.92, 0.09), segs_y=2)
+    _append_box_mesh(biped, Vec3(0.06, 0.0, -0.09), Vec3(0.22, 0.92, 0.09), segs_y=2)
+    var rp_mia = eval_rig_pipe_with_mesh("autorig mia /tmp/no_such_mia_v18d 16", biped)
+    assert_true(rp_mia.ok and rp_mia.has_flrig and len(rp_mia.rig.ik_chains) >= 2)
+    var mia_legs = 0
+    for ci in range(len(rp_mia.rig.ik_chains)):
+        if rp_mia.rig.ik_chains[ci].role == FRIG_IK_ROLE_LEG:
+            mia_legs += 1
+    assert_equal(mia_legs, 2, "#052: autorig mia must emit 2 explicit FRIG_IK_ROLE_LEG chains")
+
+    # (d) `load_glb` preserves existing `mdl.skins` via `extract_rig_pipe_from_native_model`
+    var src_mdl = NativeModel()
+    src_mdl.meshes.append(biped.copy())
+    var src_nd = NativeNode(); src_nd.name = "hero_mesh"; src_nd.mesh = 0
+    src_mdl.nodes.append(src_nd^)
+    src_mdl.roots.append(0)
+    var baked_b = bake_native_model(src_mdl)
+    var tv = len(baked_b.v) // 3
+    var nj_h = hum_sk.num_bones()
+    var dense_h = List[Float32](length=tv * nj_h, fill=Float32(0.0))
+    for vi in range(tv):
+        for bi in range(8):
+            dense_h[vi * nj_h + bi] = Float32(8 - ((vi + bi) % 8))
+    var skinned_h = skin_baked_model(baked_b, hum_sk, dense_h, centers=True)
+    var pid = Int(external_call["getpid", Int32]())
+    var sk_glb_path = "/tmp/flint_v18d_skinned_" + String(pid) + ".glb"
+    var sk_glb_bytes = encode_native_glb(skinned_h)
+    assert_true(len(sk_glb_bytes) >= 12 and write_bytes(sk_glb_path, sk_glb_bytes))
+
+    # Load skinned GLB directly WITHOUT `autorig` -> must preserve skin, joints, 8-inf weights, CoR & humanoid IK!
+    var rp_sk = eval_rig_pipe("load_glb " + sk_glb_path)
+    _ = remove_file(sk_glb_path)
+    assert_true(rp_sk.ok, "#052: load_glb on skinned GLB must succeed")
+    assert_true(rp_sk.has_bound_mesh and rp_sk.has_flrig, "#052: load_glb must preserve existing skin & compile .flrig")
+    assert_equal(len(rp_sk.rig.joints), nj_h, "#052: load_glb must preserve all skin joints")
+    assert_equal(len(rp_sk.joints), nj_h)
+    assert_true(rp_sk.bound_mesh.has_extra_influences(), "#052: load_glb must preserve 8-influence skin weights")
+    assert_true(rp_sk.cor_computed, "#052: load_glb must preserve/compute CoR pivots")
+    assert_true(len(rp_sk.rig.ik_chains) >= 5, "#052: load_glb on humanoid skinned GLB must emit humanoid IK chains")
+    # Preserved IBMs must match the GLB skin's IBMs
+    assert_true(rp_sk.rig.joints[0].has_inverse_bind)
+    for c in range(16):
+        assert_true(
+            abs(rp_sk.rig.joints[0].inverse_bind.values[c] - skinned_h.skins[0].inverse_bind[c]) < Float32(1.0e-4),
+            "#052: load_glb must preserve authored GLB skin inverse-bind matrices",
+        )
+
+    # (e) `autorig unirig` skips redundant `bind_mesh_geodesic_voxel_parallel` when `voxel_skin` is used
+    var rp_uni_skip = eval_rig_pipe_with_mesh("autorig unirig /tmp/no_such_unirig_v18d 16", biped)
+    assert_true(rp_uni_skip.ok and rp_uni_skip.has_bound_mesh and rp_uni_skip.has_flrig)
+    assert_equal(rp_uni_skip.autorig_mode, "unirig_voxel_skin")
+    assert_equal(rp_uni_skip.voxel_res_used, 16)
+    assert_true(rp_uni_skip.cor_computed)
+    assert_true(
+        not rp_uni_skip.used_parallel_dijkstra,
+        "#052: autorig unirig with voxel_skin must skip redundant bind_mesh_geodesic_voxel_parallel",
+    )
+
+
 def main() raises:
-    print("=== Flint v5 v14-D + v15-D + v16-D + v17-D Character Animation & Rig-Pipe Suite ===")
+    print("=== Flint v5 v14-D + v15-D + v16-D + v17-D + v18-D Character Animation & Rig-Pipe Suite ===")
     test_rig_pipe_native_skin_glb_and_hygiene()
     test_soma_rest_local_and_multiperson_rgbmocap_tracking()
     test_kimodo_hoisted_conditioning_determinism()
@@ -2623,4 +3196,6 @@ def main() raises:
     test_v17d_w_consistent_nullspace_ik_rig_limits_and_skeleton_guard()
     test_v17d_reeb_ik_chains_multimesh_8inf_cor_and_unirig()
     test_v17d_kimodo_multi_window_600f_and_conditioning_params()
-    print("[PASS] test_flint_v5_character_anim (all 15 v14-D + v15-D + v16-D + v17-D suites verified)")
+    test_v18d_hinge_jacobian_clamp_mask_fabrik_and_fbik_codec()
+    test_v18d_ik_roles_leg_only_footplant_glb_skin_and_unirig_skip()
+    print("[PASS] test_flint_v5_character_anim (all 17 v14-D..v18-D suites verified)")
