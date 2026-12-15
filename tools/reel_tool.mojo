@@ -3,6 +3,7 @@
 Subcommands:
   presets                                                       List built-in 3D reel & exploded assembly presets
   render <preset_or_glb> [--width 256] [--height 192] [--fps 24] [--frames 32]
+                         [--mp4 FILE] [--qp 26] [--no-audio] [--codec avc1|mp4v]
                          [--gif FILE] [--y4m FILE] [--html FILE] [--beats FILE] [--timeline FILE]
   explode <motor|gearbox> [--t 0.85] [--xray 1.0] [--cut 100.0] [--png FILE] [--html FILE]
   analyze-beats <preset_or_glb> [--frames 32] [--fps 24] [--timeline FILE]
@@ -81,6 +82,13 @@ def _parse_str_opt(args: List[String], flag: String, default_val: String) -> Str
     return default_val
 
 
+def _has_flag(args: List[String], flag: String) -> Bool:
+    for i in range(len(args)):
+        if args[i] == flag:
+            return True
+    return False
+
+
 def _write_text(path: String, text: String) -> Bool:
     var pdir = parent_directory(path)
     if pdir.byte_length() > 0:
@@ -130,6 +138,11 @@ def _cmd_render(args: List[String]):
     var frames = max(8, min(240, _parse_int_opt(args, "--frames", 32)))
     var gif_out = _parse_str_opt(args, "--gif", "")
     var y4m_out = _parse_str_opt(args, "--y4m", "")
+    var mp4_out = _parse_str_opt(args, "--mp4", "")
+    var qp = max(0, min(51, _parse_int_opt(args, "--qp", 26)))
+    var no_audio = _has_flag(args, "--no-audio")
+    var codec = _parse_str_opt(args, "--codec", "avc1")
+    var use_avc1 = codec != "mp4v"
     var html_out = _parse_str_opt(args, "--html", "")
     var beats_out = _parse_str_opt(args, "--beats", "")
     var tl_out = _parse_str_opt(args, "--timeline", "")
@@ -139,7 +152,19 @@ def _cmd_render(args: List[String]):
         _fail(loaded[2])
 
     var cfg = ReelConfig(src, w, h, fps, frames)
-    var res = render_product_reel(loaded[1], cfg, gif_out, y4m_out, html_out, beats_out, tl_out)
+    var res = render_product_reel(
+        loaded[1],
+        cfg,
+        gif_out,
+        y4m_out,
+        html_out,
+        beats_out,
+        tl_out,
+        mp4_out=mp4_out,
+        mp4_with_audio=not no_audio,
+        mp4_qp=qp,
+        use_avc1=use_avc1,
+    )
     print(
         '{"ok":' + ("true" if res.ok else "false")
         + ',"source":' + json_quote(loaded[2])
@@ -148,6 +173,10 @@ def _cmd_render(args: List[String]):
         + ',"shot_count":' + String(res.shot_count)
         + ',"wrote_gif":' + ("true" if res.wrote_gif else "false")
         + ',"wrote_y4m":' + ("true" if res.wrote_y4m else "false")
+        + ',"wrote_mp4":' + ("true" if res.wrote_mp4 else "false")
+        + ',"mp4_bytes":' + String(res.mp4_bytes)
+        + ',"qp":' + String(qp)
+        + ',"audio":' + ("false" if no_audio else "true")
         + ',"wrote_html":' + ("true" if res.wrote_html else "false")
         + ',"wrote_beats":' + ("true" if res.wrote_beats else "false")
         + ',"wrote_timeline_png":' + ("true" if res.wrote_timeline_png else "false") + "}"

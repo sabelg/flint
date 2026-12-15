@@ -33,6 +33,7 @@ from std.collections import Dict, Optional
 from std.ffi import external_call
 from std.math import abs, acos, cos, isfinite, max, min, sin, sqrt, tan
 from std.memory import bitcast
+from std.utils import StaticTuple
 from flint.ai import AiPlugin, register_ai_codecs
 from flint.app.game_runtime import create_game_hot_reload_host
 from flint.app.hot_reload import (
@@ -103,6 +104,7 @@ from flint.assets.flpk_v3 import (
     write_flmeta,
 )
 from flint.assets.glb_native import load_native_glb, parse_native_glb
+from flint.assets.glb_writer import merge_native_model_meshes
 from flint.assets.image import decode_png, srgb_u8_to_linear
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument, parse_json
@@ -176,7 +178,7 @@ from flint.nav.plugin import NavPlugin, NavPluginStateResource, register_nav_cod
 from flint.procedural.biome_scatter import BiomeLayerRule, BiomeScatterGraph
 from flint.procedural.sdf import SdfDcConfig, SdfGraph, contour_sdf
 from flint.procedural.weathering import WeatheringConfig, bake_weathering_masks
-from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
+from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb, rasterize_uv_atlas_mask
 from flint.ml.neural_motion_bridge import (
     MotionBricksBridgeResource,
     MotionBricksWorker,
@@ -3273,9 +3275,50 @@ struct FlintStudioState(Movable):
         self.push_toast("Biome scatter placed " + String(cap) + " props", 0, 2.5)
         return cap
 
+    def extract_scene_sh9(
+        self,
+    ) -> Tuple[StaticTuple[Float32, 9], StaticTuple[Float32, 9], StaticTuple[Float32, 9]]:
+        """Extracts 9-band diffuse IBL SH coefficients from live Vulkan `sh9_irradiance` or `art_env` (`#085`)."""
+        var sr = StaticTuple[Float32, 9](fill=Float32(0.0))
+        var sg = StaticTuple[Float32, 9](fill=Float32(0.0))
+        var sb = StaticTuple[Float32, 9](fill=Float32(0.0))
+        var rend_opt = self.app.resources.get_ptr[ScalableRenderer]()
+        if rend_opt and rend_opt.value()[unsafe_offset=0].uses_vulkan():
+            ref gsh = rend_opt.value()[unsafe_offset=0].gpu_slot[0].sh9_irradiance
+            if len(gsh) >= 9:
+                var energy = Float32(0.0)
+                comptime for k in range(9):
+                    sr[k] = gsh[k].x
+                    sg[k] = gsh[k].y
+                    sb[k] = gsh[k].z
+                    energy += abs(gsh[k].x) + abs(gsh[k].y) + abs(gsh[k].z)
+                if energy > Float32(1.0e-5):
+                    return (sr, sg, sb)
+        var ibl = max(Float32(0.05), self.art_env.ibl_intensity)
+        var sky_hi = self.art_env.sky_zenith_rgb if self.art_env.use_custom_sky_dome else Vec3(0.32, 0.48, 0.78)
+        var sky_mid = self.art_env.sky_horizon_rgb if self.art_env.use_custom_sky_dome else Vec3(0.62, 0.72, 0.86)
+        var sky_lo = self.art_env.sky_ground_rgb if self.art_env.use_custom_sky_dome else Vec3(0.18, 0.16, 0.14)
+        var amb = (sky_hi * Float32(0.35) + sky_mid * Float32(0.45) + sky_lo * Float32(0.20)) * ibl
+        var grad_y = (sky_hi - sky_lo) * (Float32(0.35) * ibl)
+        var ld = self.art_env.sun_dir.normalized()
+        var sun = self.art_env.sun_radiance * Float32(0.18)
+        sr[0] = amb.x + sun.x * Float32(0.282095)
+        sg[0] = amb.y + sun.y * Float32(0.282095)
+        sb[0] = amb.z + sun.z * Float32(0.282095)
+        sr[1] = grad_y.x + sun.x * Float32(0.488603) * ld.y
+        sg[1] = grad_y.y + sun.y * Float32(0.488603) * ld.y
+        sb[1] = grad_y.z + sun.z * Float32(0.488603) * ld.y
+        sr[2] = sun.x * Float32(0.488603) * ld.z
+        sg[2] = sun.y * Float32(0.488603) * ld.z
+        sb[2] = sun.z * Float32(0.488603) * ld.z
+        sr[3] = sun.x * Float32(0.488603) * ld.x
+        sg[3] = sun.y * Float32(0.488603) * ld.x
+        sb[3] = sun.z * Float32(0.488603) * ld.x
+        return (sr, sg, sb)
+
     @no_inline
     def fit_selected_entity_material_swatch(mut self) -> Bool:
-        """Runs GPU-default `diff_material.fit_material_from_rgb` on the selected entity and binds fitted PBR maps + F6 tweaks."""
+        """Runs GPU-default `diff_material.fit_material_from_rgb` with scene SH9 + UV atlas mask on the selected entity."""
         var eid = self.selected_entity_id
         if not self.is_alive_id(eid):
             self.push_toast("Select an entity first to fit a procedural PBR material", 1, 2.5)
@@ -3290,8 +3333,16 @@ struct FlintStudioState(Movable):
                 rgb.append(max(Float32(0.0), min(Float32(1.0), col.x * wave)))
                 rgb.append(max(Float32(0.0), min(Float32(1.0), col.y * wave)))
                 rgb.append(max(Float32(0.0), min(Float32(1.0), col.z * wave)))
+        var fit_cfg = MaterialFitConfig(num_starts=8, steps=16, use_gpu=True)
+        var sh9 = self.extract_scene_sh9()
+        fit_cfg.set_scene_sh9(sh9[0], sh9[1], sh9[2], Float32(0.5))
+        var uv_mask = List[Float32]()
+        var rend_peek = self.app.resources.get_ptr[ScalableRenderer]()
+        var mid = self.entities[eid].mesh_id
+        if rend_peek and mid >= 0 and mid < len(rend_peek.value()[unsafe_offset=0].cpu_meshes):
+            uv_mask = rasterize_uv_atlas_mask(rend_peek.value()[unsafe_offset=0].cpu_meshes[mid], w, h)
         var fit = fit_material_from_rgb(
-            rgb, w, h, MaterialFitConfig(num_starts=8, steps=16, use_gpu=True), self.entities[eid].name
+            rgb, w, h, fit_cfg, self.entities[eid].name, uv_mask=uv_mask
         )
         var ma = fit.recipe.to_material_asset()
         var baked = fit.recipe.bake_to_canvas(64, 64)
@@ -4585,6 +4636,8 @@ struct FlintStudioState(Movable):
             if (arg == "--coop-host" or arg == "--coop-port") and i + 1 < len(args):
                 var port = Self._parse_int_or_default(args[i + 1], 0)
                 if self.start_coop_udp(port, loopback_only=(arg == "--coop-port")):
+                    if arg == "--coop-host":
+                        self.coop_transport.is_authoritative_host = True
                     did = True
                 i += 2
                 continue
@@ -4704,11 +4757,59 @@ struct FlintStudioState(Movable):
             self.redo_stack.clear()
             self._enforce_undo_budget()
 
+    def set_coop_authoritative_host(mut self, enabled: Bool = True):
+        """Marks this Studio instance as the authoritative co-op snapshot host for late-join/reconnect catch-up (`#101`)."""
+        self.coop_transport.is_authoritative_host = enabled
+        if enabled:
+            self.refresh_coop_authoritative_snapshot()
+
+    def refresh_coop_authoritative_snapshot(mut self):
+        """Captures an authoritative `.flscnb` snapshot + `SART` metadata onto `self.coop_transport` (`#101`)."""
+        self._sync_coop_entity_bindings()
+        var base_b = self.scene.save_flscnb_bytes(self.app.world, self.registry)
+        var comp_b = self._compose_flscnb_with_art_meta(base_b)
+        var ep = self.scene_version if self.scene_version > UInt64(0) else UInt64(1)
+        if comp_b[0]:
+            self.coop_transport.set_authoritative_snapshot(ep, comp_b[1])
+        else:
+            self.coop_transport.set_authoritative_snapshot(ep, base_b)
+
+    def _apply_pending_coop_snapshot(mut self) -> Bool:
+        """Applies a reassembled late-join/reconnect `.flscnb` snapshot + ID map + tail ops (`#101`)."""
+        var pend = self.coop_transport.take_pending_snapshot_apply()
+        if not pend[0]:
+            return False
+        self._applying_remote_coop = True
+        if len(pend[2]) > 0:
+            try:
+                _ = self.scene.load_flscnb_bytes(self.app.world, self.registry, pend[2], clear_existing=True)
+            except:
+                pass
+            self._load_art_meta_from_flscnb(pend[2])
+            self._sync_compat_view()
+            self._sync_coop_entity_bindings()
+        for bi in range(len(pend[3])):
+            var bcid = pend[3][bi][0]
+            if bcid != UInt64(0) and not (bcid in self.coop_bridge.coop_to_entity):
+                self.coop_bridge.coop_to_entity[bcid] = pend[3][bi][1]
+                self.coop_bridge.entity_to_coop[pend[3][bi][1]] = bcid
+        for ti in range(len(pend[4])):
+            _ = self.coop_bridge.apply_verified_remote_op(self.app.world, pend[4][ti])
+        self._applying_remote_coop = False
+        self._apply_coop_post_ingest()
+        self.scene_version = max(self.scene_version, pend[1])
+        return True
+
     def pump_coop_transport(mut self, dt: Float32) -> Tuple[Int, Int, Int]:
-        """Ticks the live `StudioCoopTransport` UDP send/recv pump + 20 Hz presence heartbeat."""
+        """Ticks the live multi-peer `StudioCoopTransport` UDP send/recv pump, catch-up sync, & 20 Hz presence."""
         if not self.coop_transport.bound:
             return (0, 0, 0)
         self._sync_coop_entity_bindings()
+        if self.coop_transport.is_authoritative_host and (
+            self.scene_version > self.coop_transport.authoritative_epoch
+            or (len(self.coop_transport.authoritative_snapshot_flscnb) == 0 and self.live_entity_count() > 0)
+        ):
+            self.refresh_coop_authoritative_snapshot()
         var now_ms = UInt64(max(1, Int(self.ui_time_sec * Float32(1000.0))))
         var pres = CoopPeerPresence()
         pres.peer_id = self.coop_bridge.oplog.peer_id
@@ -4722,7 +4823,8 @@ struct FlintStudioState(Movable):
         var res = self.coop_transport.pump_frame(
             self.coop_bridge, self.app.world, dt, now_ms, pres
         )
-        if res[1] > 0:
+        var applied_snap = self._apply_pending_coop_snapshot()
+        if res[1] > 0 and not applied_snap:
             self._apply_coop_post_ingest()
         return res
 
@@ -4879,18 +4981,14 @@ struct FlintStudioState(Movable):
 
     @staticmethod
     def _argb_to_linear_hdr_rgb(pixels: List[UInt32]) -> List[Float32]:
-        """Converts packed ARGB8 pixels into linear-light RGB `List[Float32]` for `hdr_flip_error`."""
+        """Converts packed ARGB8 pixels into exact IEC 61966-2-1 linear-light RGB `List[Float32]` (`#085`)."""
         var n = len(pixels)
         var out = List[Float32](capacity=n * 3)
-        var inv255 = Float32(1.0 / 255.0)
         for i in range(n):
             var p = pixels[i]
-            var r = Float32((p >> 16) & 255) * inv255
-            var g = Float32((p >> 8) & 255) * inv255
-            var b = Float32(p & 255) * inv255
-            out.append(r * r)
-            out.append(g * g)
-            out.append(b * b)
+            out.append(srgb_u8_to_linear(Int((p >> UInt32(16)) & UInt32(0xFF))))
+            out.append(srgb_u8_to_linear(Int((p >> UInt32(8)) & UInt32(0xFF))))
+            out.append(srgb_u8_to_linear(Int(p & UInt32(0xFF))))
         return out^
 
     def compute_web_preview_state_hash(self, w: Int = 0, h: Int = 0) -> UInt64:
@@ -8505,12 +8603,13 @@ struct FlintStudioState(Movable):
         )
         var path = "creative/runs/" + self.creative.reviewed_id + "/" + asset
 
-        # 1. Pre-placement geometry certification for `.glb` assets via `certify_asset`
+        # 1. Pre-placement geometry certification for `.glb` assets via `certify_asset` (`#017`)
         if enforce_critic and asset.endswith(".glb"):
             var full_glb = self._resolve_asset_disk_path(path)
             var mdl = load_native_glb(full_glb)
             if len(mdl.meshes) > 0:
-                var cert = certify_asset(mdl.meshes[0], asset, nbv_budget=4, min_coverage=Float32(0.45))
+                var merged_mesh = merge_native_model_meshes(mdl)
+                var cert = certify_asset(merged_mesh, asset, nbv_budget=4, min_coverage=Float32(0.45))
                 if not cert.qa_passed and (cert.non_manifold_edges > 0 or cert.volume_m3 <= 1.0e-6):
                     var creason = (
                         "certify_asset failed: non_manifold=" + String(cert.non_manifold_edges)
@@ -12894,17 +12993,13 @@ struct FlintStudioState(Movable):
             require_signature=eff_req_sig,
             ed25519_public_key_hex=eff_pubkey,
         )
-        if root.byte_length() > 0 and root != ".":
-            policy.add_trusted_root(root)
-        else:
-            policy.add_trusted_root("build")
-            policy.add_trusted_root("plugins")
+        policy.add_standard_plugin_roots(toml_root)
         if (
             self.project_root.byte_length() > 0
             and self.project_root != "."
             and self.project_root != root
         ):
-            policy.add_trusted_root(self.project_root)
+            policy.add_standard_plugin_roots(self.project_root)
         self.app.insert_resource[HotReloadTrustPolicyResource](
             HotReloadTrustPolicyResource(policy, eff_req_sig)
         )
@@ -13563,6 +13658,7 @@ struct StudioCriticRunner:
                 # self-certify `metrics.has_web_parity` or promote `resolved_src` to `"webgpu"`
                 # without verified `.flint/web_preview.meta` (`source == "webgpu"`) + matching state hash.
 
+        metrics.web_preview_source = resolved_src
         out.web_preview_source = resolved_src
         out.webgpu_preview_validated = (resolved_src == "webgpu" and metrics.has_web_parity)
         out.web_parity_flip = metrics.web_parity_flip
@@ -13576,19 +13672,24 @@ struct StudioCriticRunner:
         metrics: CriticMetrics,
         web_preview_source: String,
     ):
-        """Enforces strict `source == "webgpu"` + state-hash provenance policy: `software_fallback`,
-        `stale_webgpu`, or `unverified` reports `GATE_STATUS_AMBER` (never `GATE_STATUS_GREEN`, `#089`/`#090`)."""
+        """Synchronizes in-band `web_preview_source` and enforces `GATE_STATUS_AMBER` on non-webgpu provenance (`#089`/`#090`)."""
+        if web_preview_source.byte_length() > 0:
+            verdict.web_preview_source = web_preview_source
+        var changed = False
         if not metrics.has_web_parity and (
             web_preview_source == "software_fallback"
             or web_preview_source == "stale_webgpu"
             or web_preview_source == "unverified"
         ):
-            verdict.web_status = GATE_STATUS_AMBER
-            verdict.remediation.append(
-                "Web parity: "
-                + web_preview_source
-                + " preview failed provenance check (verified .flint/web_preview.meta source=webgpu + matching state_hash required)"
-            )
+            if verdict.web_status != GATE_STATUS_AMBER:
+                verdict.web_status = GATE_STATUS_AMBER
+                verdict.remediation.append(
+                    "Web parity: "
+                    + web_preview_source
+                    + " preview failed provenance check (verified .flint/web_preview.meta source=webgpu + matching state_hash required)"
+                )
+                changed = True
+        if changed or critic.last_verdict.web_preview_source != verdict.web_preview_source:
             critic.last_verdict = verdict.copy()
 
     @staticmethod

@@ -3,6 +3,7 @@ from std.collections import List
 from std.math import abs, cos, sin
 from std.testing import assert_equal, assert_true
 
+from flint.platform.os import file_size, read_bytes, remove_file
 from flint.procedural.shapes import torus
 from flint.studio.exploded_view import (
     ExplodedRenderConfig,
@@ -181,9 +182,43 @@ def test_loop_window_finder_and_crossfade() raises:
     assert_equal(len(blended), nf - 4)
 
 
+def test_v19g_reel_mp4_scrubber_and_cli_flags() raises:
+    var mesh = torus(Float32(1.0), Float32(0.35), 16, 10, True)
+    var mp4_p = String("/tmp/flint_v19g_reel_test.mp4")
+    var html_p = String("/tmp/flint_v19g_reel_test.html")
+    _ = remove_file(mp4_p)
+    _ = remove_file(html_p)
+    var res = render_product_reel(
+        mesh,
+        ReelConfig("v19g_reel", 64, 48, 12, 8, Float32(0.15)),
+        html_out=html_p,
+        mp4_out=mp4_p,
+        mp4_with_audio=False,
+        mp4_qp=24,
+        use_avc1=True,
+    )
+    assert_true(res.ok and res.wrote_mp4 and res.mp4_bytes > 100 and res.wrote_html)
+    assert_true(file_size(mp4_p) > 100)
+    var html_b = read_bytes(html_p)
+    var html_s = String(unsafe_from_utf8=html_b)
+    assert_true(
+        html_s.find("<video id='reel-video'") >= 0 and html_s.find("src='flint_v19g_reel_test.mp4'") >= 0,
+        "#105: render_product_reel must emit <video id='reel-video'> scrubber referencing MP4",
+    )
+    var cli_b = read_bytes("tools/reel_tool.mojo")
+    var cli_s = String(unsafe_from_utf8=cli_b)
+    assert_true(
+        cli_s.find('"--mp4"') >= 0 and cli_s.find('"--qp"') >= 0 and cli_s.find('"--no-audio"') >= 0,
+        "#105: tools/reel_tool.mojo must expose --mp4, --qp, and --no-audio CLI flags",
+    )
+    _ = remove_file(mp4_p)
+    _ = remove_file(html_p)
+
+
 def main() raises:
     test_render_reel_4_passes_and_beat_sheet()
     test_staged_exploded_view_and_non_overlapping_callouts()
     test_chroma_plate_edge_unmixing_and_stacked_alpha()
     test_loop_window_finder_and_crossfade()
-    print("[PASS] test_flint_v5_render_reel (4/4 tests)")
+    test_v19g_reel_mp4_scrubber_and_cli_flags()
+    print("[PASS] test_flint_v5_render_reel (5/5 tests)")

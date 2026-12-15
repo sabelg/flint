@@ -5,8 +5,11 @@ from std.ffi import external_call
 from std.math import abs, asin, atan2, isfinite
 from std.testing import assert_equal, assert_false, assert_true
 
-from flint.assets.image import decode_png, write_png
+from flint.assets.glb_writer import encode_native_glb
+from flint.assets.image import decode_png, srgb_u8_to_linear, write_png
 from flint.assets.json import parse_json
+from flint.assets.model import NativeModel, NativeNode
+from flint.procedural.shapes import box as proc_box
 from flint.anim.plugin import AnimAssetCache, AnimatorComponent, SkeletonComponent
 from flint.anim.pose import SkeletonInstance
 from flint.assets.glb_native import parse_native_glb
@@ -1544,6 +1547,95 @@ def test_v16g_live_video_scene_path_and_extracted_mcp_art() raises:
     assert_true(_extract_result_ok(trans_r), "#089: extracted studio.preview_neural_transition failed: " + trans_r)
 
 
+def test_v19g_multimesh_certify_srgb_sh9_and_uv_mask() raises:
+    var ws = _make_tmp_dir("v19g_art")
+    var studio = FlintStudioState(
+        headless=True,
+        render_tier=RENDER_TIER_0_HEADLESS_SIMD,
+        width=160,
+        height=120,
+        worker_threads=0,
+        project_root=ws,
+    )
+    var assets = AssetServer()
+    var pool = JobPool()
+    var mcp = McpServerV2(workspace_root=ws)
+    _mcp_init(mcp, studio, assets, pool)
+
+    # 1. #017: Multi-mesh GLB routed through merge_native_model_meshes in render.certify_asset
+    var m0 = proc_box(Float32(1.0), Float32(1.0), Float32(1.0))
+    var m1 = proc_box(Float32(0.5), Float32(0.5), Float32(0.5))
+    var tris_single = len(m0.indices) // 3
+    var tris_both = tris_single + (len(m1.indices) // 3)
+    var mdl = NativeModel()
+    mdl.meshes.append(m0^)
+    mdl.meshes.append(m1^)
+    var n0 = NativeNode()
+    n0.name = "PartA"
+    n0.mesh = 0
+    var n1 = NativeNode()
+    n1.name = "PartB"
+    n1.mesh = 1
+    n1.translation.x = Float32(2.0)
+    mdl.nodes.append(n0^)
+    mdl.nodes.append(n1^)
+    var glb_bytes = encode_native_glb(mdl)
+    var glb_path = ws + "/multi_mesh_v19g.glb"
+    assert_true(write_bytes(glb_path, glb_bytes))
+
+    var cert_r = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        601,
+        "render.certify_asset",
+        '{"glb_path":"multi_mesh_v19g.glb","nbv_budget":4}',
+    )
+    assert_true(_extract_result_ok(cert_r), "#017: render.certify_asset failed: " + cert_r)
+    assert_true(
+        cert_r.find('"triangle_count":' + String(tris_both)) >= 0
+        or cert_r.find('\\"triangle_count\\":' + String(tris_both)) >= 0,
+        "#017: render.certify_asset must merge ALL meshes (expected " + String(tris_both) + " tris, not " + String(tris_single) + "): " + cert_r,
+    )
+
+    # 2. #085: Exact IEC 61966-2-1 srgb_u8_to_linear in _argb_to_linear_hdr_rgb (not r*r)
+    var px128 = List[UInt32]()
+    px128.append(UInt32(0xFF808080))
+    var lin = FlintStudioState._argb_to_linear_hdr_rgb(px128)
+    var exp_lin = srgb_u8_to_linear(128)
+    assert_equal(len(lin), 3)
+    assert_true(abs(lin[0] - exp_lin) < Float32(1e-5), "#085: _argb_to_linear_hdr_rgb must use exact srgb_u8_to_linear")
+    assert_true(abs(lin[0] - Float32(128.0 / 255.0) * Float32(128.0 / 255.0)) > Float32(0.02))
+
+    # 3. #085: studio.fit_material_from_image wires srgb_u8_to_linear + set_scene_sh9 + rasterize_uv_atlas_mask
+    var swatch_px = List[UInt32](length=16 * 16, fill=UInt32(0xFF806040))
+    assert_true(write_png(ws + "/swatch_v19g.png", swatch_px, 16, 16))
+    var eid = studio.spawn_entity("MatTarget")
+    studio.select_entity(eid)
+    var fit_r = _mcp_call(
+        mcp,
+        studio,
+        assets,
+        pool,
+        602,
+        "studio.fit_material_from_image",
+        '{"image_path":"swatch_v19g.png","glb_path":"multi_mesh_v19g.glb","name":"v19g_sh9_uv","steps":4,"num_starts":1,"use_gpu":false,"entity_id":' + String(eid) + "}",
+    )
+    assert_true(_extract_result_ok(fit_r), "#085: studio.fit_material_from_image failed: " + fit_r)
+    assert_true(
+        fit_r.find('"used_scene_sh9":true') >= 0 or fit_r.find('\\"used_scene_sh9\\":true') >= 0,
+        "#085: studio.fit_material_from_image must wire MaterialFitConfig.set_scene_sh9: " + fit_r,
+    )
+    assert_true(
+        fit_r.find('"used_uv_atlas_mask":true') >= 0 or fit_r.find('\\"used_uv_atlas_mask\\":true') >= 0,
+        "#085: studio.fit_material_from_image must wire rasterize_uv_atlas_mask: " + fit_r,
+    )
+    assert_true(studio.fit_selected_entity_material_swatch(), "#085: fit_selected_entity_material_swatch must succeed with SH9 + UV mask")
+    _ = remove_file(glb_path)
+    _ = remove_file(ws + "/swatch_v19g.png")
+
+
 def main() raises:
     test_art_mcp_tools_registered_and_mutating()
     print("[PASS] test_art_mcp_tools_registered_and_mutating")
@@ -1575,4 +1667,6 @@ def main() raises:
     print("[PASS] test_v14g_unrender_auto_seed_and_mp4_schemas")
     test_v16g_live_video_scene_path_and_extracted_mcp_art()
     print("[PASS] test_v16g_live_video_scene_path_and_extracted_mcp_art")
-    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G..v16-G Regression Suite (15/15)")
+    test_v19g_multimesh_certify_srgb_sh9_and_uv_mask()
+    print("[PASS] test_v19g_multimesh_certify_srgb_sh9_and_uv_mask")
+    print("[ALL PASS] M4B Studio Art MCP v2 + Wave 1E + v14-G..v19-G Regression Suite (16/16)")

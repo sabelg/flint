@@ -110,6 +110,7 @@ from flint.platform.os import (
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.render.render_world import ScalableRenderer
 from flint.render.simd_canvas import SimdCanvas
+from flint.studio.agent_critic import AgentCritic
 from flint.studio.studio_app import (
     PIE_PAUSED,
     PIE_PLAYING,
@@ -1135,10 +1136,16 @@ def mcp_tool_studio_publish_web(
     var wg_source = FlintStudioState.read_web_preview_source(wg_meta_path) if wg_meta_path.byte_length() > 0 else String("")
     var expected_wg_hash = studio.compute_web_preview_state_hash()
     var wg_valid = FlintStudioState.has_real_webgpu_preview(wg_root, expected_state_hash=expected_wg_hash)
+    if wg_source.byte_length() == 0:
+        var critic_opt = studio.app.resources.get_ptr[AgentCritic]()
+        if critic_opt and critic_opt.value()[unsafe_offset=0].last_verdict.web_preview_source.byte_length() > 0:
+            wg_source = critic_opt.value()[unsafe_offset=0].last_verdict.web_preview_source
+        elif studio.last_web_preview_source.byte_length() > 0:
+            wg_source = studio.last_web_preview_source
+        else:
+            wg_source = String("missing")
     if wg_source == "webgpu" and not wg_valid:
         wg_source = String("stale_webgpu")
-    elif wg_source.byte_length() == 0:
-        wg_source = studio.last_web_preview_source if studio.last_web_preview_source.byte_length() > 0 else String("missing")
     if target == "web" and (execute or require_wg) and not wg_valid:
         return (
             True,

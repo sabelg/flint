@@ -1433,6 +1433,71 @@ def test_v18f_multi_slice_mp4_stream_writer_and_html_escape() raises:
     assert_equal(html.find("</script>ok"), -1, "literal </script> inside SVG JSON must be escaped as <\\/script>")
 
 
+def test_v19g_video_preview_html_keyboard_beats_mp4_toggle() raises:
+    var svgs = List[String]()
+    for i in range(6):
+        svgs.append("<svg><text>Frame " + String(i) + "</text></svg>")
+    var html = export_video_preview_html(
+        "v19g_scrubber",
+        svgs,
+        160,
+        120,
+        12,
+        Float32(120.0),
+        mp4_path="clip.mp4",
+    )
+    # Keyboard controls: Space, ArrowLeft, ArrowRight, Home, End
+    assert_true(html.find("addEventListener('keydown'") >= 0, "#105: missing keydown listener")
+    assert_true(html.find("e.code==='Space'") >= 0, "#105: missing Space play/pause binding")
+    assert_true(html.find("e.key==='ArrowLeft'") >= 0, "#105: missing ArrowLeft frame step")
+    assert_true(html.find("e.key==='ArrowRight'") >= 0, "#105: missing ArrowRight frame step")
+    assert_true(html.find("e.key==='Home'") >= 0, "#105: missing Home jump-to-start")
+    assert_true(html.find("e.key==='End'") >= 0, "#105: missing End jump-to-end")
+    # Visual beat markers along timeline scrubber
+    assert_true(html.find('id="beat-markers"') >= 0, "#105: missing visual beat markers track")
+    assert_true(html.find("beat-marker") >= 0 and html.find("downbeat") >= 0, "#105: missing beat marker styling")
+    # Optional <video> MP4 source toggle
+    assert_true(html.find('<video id="preview-video" src="clip.mp4"') >= 0, "#105: missing <video> MP4 element")
+    assert_true(html.find('id="src-toggle"') >= 0, "#105: missing SVG/MP4 source toggle button")
+
+    # XSS escaping on mp4_path in both HTML attribute and inline <script>
+    var evil_html = export_video_preview_html(
+        "safe",
+        svgs,
+        64,
+        48,
+        12,
+        Float32(120.0),
+        mp4_path='a"onerror="alert(1)</script>.mp4',
+    )
+    assert_equal(evil_html.find('onerror="alert(1)'), -1, "#105: unescaped mp4_path attribute break")
+    assert_equal(evil_html.find("</script>.mp4"), -1, "#105: unescaped </script> inside mp4_path JS")
+
+    # End-to-end render_programmatic_video wires relative mp4_path into preview_html_out
+    var mp4_p = String("/tmp/flint_v19g_vid_toggle.mp4")
+    var html_p = String("/tmp/flint_v19g_vid_toggle.html")
+    _ = remove_file(mp4_p)
+    _ = remove_file(html_p)
+    var cfg = VideoRenderConfig("beat_kinetic_card", 64, 48, 12, 4, Float32(120.0))
+    var res = render_programmatic_video(
+        cfg,
+        preview_html_out=html_p,
+        mp4_out=mp4_p,
+        use_avc1=True,
+        mp4_with_audio=False,
+        mp4_qp=28,
+    )
+    assert_true(res.ok and res.wrote_mp4 and res.wrote_preview_html)
+    var disk_b = read_bytes(html_p)
+    var disk_html = String(unsafe_from_utf8=disk_b)
+    assert_true(
+        disk_html.find('src="flint_v19g_vid_toggle.mp4"') >= 0 and disk_html.find('id="src-toggle"') >= 0,
+        "#105: render_programmatic_video must wire relative mp4_path into export_video_preview_html",
+    )
+    _ = remove_file(mp4_p)
+    _ = remove_file(html_p)
+
+
 def main() raises:
     test_mp4_render_and_iso_bmff_structure()
     print("[PASS] test_mp4_render_and_iso_bmff_structure")
@@ -1460,4 +1525,6 @@ def main() raises:
     print("[PASS] test_v17f_jobpool_multi_slice_h264_idr_and_p_frames")
     test_v18f_multi_slice_mp4_stream_writer_and_html_escape()
     print("[PASS] test_v18f_multi_slice_mp4_stream_writer_and_html_escape")
-    print("ALL R5 MP4 VIDEO TESTS PASSED (13/13)")
+    test_v19g_video_preview_html_keyboard_beats_mp4_toggle()
+    print("[PASS] test_v19g_video_preview_html_keyboard_beats_mp4_toggle")
+    print("ALL R5 MP4 VIDEO TESTS PASSED (14/14)")

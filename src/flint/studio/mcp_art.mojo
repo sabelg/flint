@@ -7,6 +7,7 @@ live shader hot-swap, and procedural primitive/forge mesh generation.
 """
 from std.collections import List
 from std.math import abs, cos, isfinite, max, min, sin, sqrt, tan
+from std.utils import StaticTuple
 from flint.anim.mocap_types import MbQuat, MbVec3, MbXform
 from flint.anim.neural_motion import (
     NEURAL_CONTEXT_FRAMES,
@@ -18,12 +19,12 @@ from flint.assets.flmat import load_flmat_bytes
 from flint.assets.flpk_v3 import ASSET_KIND_MESH
 from flint.assets.glb_native import load_native_glb, parse_native_glb
 from flint.assets.glb_writer import encode_native_glb
-from flint.assets.image import decode_png, encode_png, write_png
+from flint.assets.image import decode_png, encode_png, srgb_u8_to_linear, write_png
 from flint.assets.jpeg import decode_image_auto
 from flint.assets.json import JsonDocument
 from flint.assets.json_write import json_quote, json_text
 from flint.devtools.safe_fs import SAFE_FS_OK, read_agent_file
-from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb
+from flint.ml.diff_material import MaterialFitConfig, fit_material_from_rgb, rasterize_uv_atlas_mask
 from flint.ml.neural_motion_bridge import (
     MotionBricksBridgeResource,
     MotionBricksWorker,
@@ -1960,7 +1961,7 @@ def dispatch_mcp_art_tool(
                 var mdl = load_native_glb(safe_g)
                 if len(mdl.meshes) == 0:
                     return (True, True, '{"ok":false,"error":"GLB contains no meshes"}')
-                mesh = mdl.meshes[0].copy()
+                mesh = merge_native_model_meshes(mdl)
                 if asset_name.byte_length() == 0:
                     asset_name = raw_glb
             except e:
@@ -4104,12 +4105,9 @@ def mcp_tool_studio_fit_material_from_image(
             for px in range(fit_w):
                 var sx = min(dec.width - 1, (px * dec.width) // fit_w)
                 var argb = dec.pixels[sy * dec.width + sx]
-                var r = Float32((argb >> 16) & 0xFF) / Float32(255.0)
-                var g = Float32((argb >> 8) & 0xFF) / Float32(255.0)
-                var b = Float32(argb & 0xFF) / Float32(255.0)
-                target_rgb.append(r * r)
-                target_rgb.append(g * g)
-                target_rgb.append(b * b)
+                target_rgb.append(srgb_u8_to_linear(Int((argb >> UInt32(16)) & UInt32(0xFF))))
+                target_rgb.append(srgb_u8_to_linear(Int((argb >> UInt32(8)) & UInt32(0xFF))))
+                target_rgb.append(srgb_u8_to_linear(Int(argb & UInt32(0xFF))))
     else:
         for py in range(fit_h):
             for px in range(fit_w):
@@ -4119,7 +4117,59 @@ def mcp_tool_studio_fit_material_from_image(
                 target_rgb.append(max(Float32(0.0), min(Float32(1.0), col_r[1].z * wave)))
 
     var cfg = MaterialFitConfig(num_starts=starts, steps=steps, use_gpu=use_gpu)
-    var fit = fit_material_from_rgb(target_rgb, fit_w, fit_h, cfg, mname)
+    var use_scene_sh9 = doc.boolean(doc.object_get(args_node, "use_scene_sh9") if args_node >= 0 else -1, True)
+    var sh9_weight = Float32(doc.number(doc.object_get(args_node, "sh9_ibl_weight") if args_node >= 0 else -1, 0.5))
+    var sh9_node = doc.object_get(args_node, "scene_sh9") if args_node >= 0 else -1
+    var used_scene_sh9 = False
+    if sh9_node >= 0 and doc.nodes[sh9_node].kind == 4 and doc.array_size(sh9_node) >= 27:
+        var sr = StaticTuple[Float32, 9](fill=Float32(0.0))
+        var sg = StaticTuple[Float32, 9](fill=Float32(0.0))
+        var sb = StaticTuple[Float32, 9](fill=Float32(0.0))
+        comptime for k in range(9):
+            sr[k] = Float32(doc.number(doc.at(sh9_node, k), 0.0))
+            sg[k] = Float32(doc.number(doc.at(sh9_node, 9 + k), 0.0))
+            sb[k] = Float32(doc.number(doc.at(sh9_node, 18 + k), 0.0))
+        cfg.set_scene_sh9(sr, sg, sb, sh9_weight)
+        used_scene_sh9 = True
+    elif use_scene_sh9:
+        var sh9 = studio.extract_scene_sh9()
+        cfg.set_scene_sh9(sh9[0], sh9[1], sh9[2], sh9_weight)
+        used_scene_sh9 = True
+
+    var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
+    var raw_uv_glb = doc.text(doc.object_get(args_node, "glb_path") if args_node >= 0 else -1, "")
+    if raw_uv_glb.byte_length() == 0 and args_node >= 0:
+        raw_uv_glb = doc.text(doc.object_get(args_node, "mesh_path"), "")
+    var uv_mask = List[Float32]()
+    var used_uv_atlas_mask = False
+    var uv_mask_coverage = Float32(1.0)
+    if raw_uv_glb.byte_length() > 0:
+        var safe_uv_glb: String
+        try:
+            safe_uv_glb = _sanitize_workspace_path(workspace_root, raw_uv_glb, allow_root_dir=False)
+        except e:
+            return (True, '{"ok":false,"error":' + json_quote("sandbox rejected glb_path: " + String(e)) + "}")
+        var uv_mdl = load_native_glb(safe_uv_glb)
+        if len(uv_mdl.meshes) > 0:
+            var uv_mesh = merge_native_model_meshes(uv_mdl)
+            uv_mask = rasterize_uv_atlas_mask(uv_mesh, fit_w, fit_h)
+    elif eid >= 0 and studio.is_alive_id(eid):
+        var rend_uv = studio.app.resources.get_ptr[ScalableRenderer]()
+        var mid = studio.entities[eid].mesh_id
+        if rend_uv and mid >= 0 and mid < len(rend_uv.value()[unsafe_offset=0].cpu_meshes):
+            uv_mask = rasterize_uv_atlas_mask(rend_uv.value()[unsafe_offset=0].cpu_meshes[mid], fit_w, fit_h)
+    if len(uv_mask) == fit_w * fit_h:
+        var cov = 0
+        for mi in range(len(uv_mask)):
+            if uv_mask[mi] > Float32(0.0):
+                cov += 1
+        if cov > 0:
+            used_uv_atlas_mask = True
+            uv_mask_coverage = Float32(cov) / Float32(len(uv_mask))
+        else:
+            uv_mask.clear()
+
+    var fit = fit_material_from_rgb(target_rgb, fit_w, fit_h, cfg, mname, uv_mask=uv_mask)
     var rjson = fit.recipe.to_json()
     var ma = fit.recipe.to_material_asset()
     var baked = fit.recipe.bake_to_canvas(64, 64)
@@ -4150,7 +4200,6 @@ def mcp_tool_studio_fit_material_from_image(
     if mem_mat:
         mem_mat.value()[unsafe_offset=0].save_material_recipe(mname, rjson, raw_img, "diff_material,fitted")
 
-    var eid = _resolve_entity_ref(studio, doc, args_node, "entity_id", "editor_id")
     var assigned = False
     if eid >= 0 and studio.is_alive_id(eid):
         var cur = studio.entities[eid].copy()
@@ -4175,6 +4224,9 @@ def mcp_tool_studio_fit_material_from_image(
         + ',"initial_loss":' + _fmt_json_f64(Float64(fit.initial_loss))
         + ',"final_loss":' + _fmt_json_f64(Float64(fit.final_loss))
         + ',"used_gpu":' + ("true" if fit.used_gpu else "false")
+        + ',"used_scene_sh9":' + ("true" if used_scene_sh9 else "false")
+        + ',"used_uv_atlas_mask":' + ("true" if used_uv_atlas_mask else "false")
+        + ',"uv_mask_coverage":' + _fmt_json_f64(Float64(uv_mask_coverage))
         + ',"material_id":' + String(baked_mat_id)
         + ',"albedo_slot":' + String(albedo_slot)
         + ',"normal_slot":' + String(normal_slot)

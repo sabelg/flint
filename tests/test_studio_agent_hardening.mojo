@@ -80,7 +80,14 @@ from flint.studio.agent_bus import (
     ROLE_QA_PLAYTESTER,
     ROLE_SCENE_BUILDER,
 )
-from flint.studio.agent_critic import AgentCritic, CriticMetrics
+from flint.studio.agent_critic import (
+    AgentCritic,
+    CriticMetrics,
+    CriticVerdict,
+    GATE_STATUS_AMBER,
+    GATE_STATUS_GREEN,
+    GATE_STATUS_UNRENDERED,
+)
 from flint.studio.agent_director import (
     DIRECTOR_STAGE_LAYOUT,
     DirectorGraph,
@@ -1267,6 +1274,66 @@ def test_v14g_concurrent_director_dispatch_and_sibling_rollback_cancel() raises:
     studio.agent_runtime.stop_all_pooled_slots()
 
 
+def test_v19g_inband_critic_provenance_and_director_artifact() raises:
+    # 1. Default empty web_preview_source on CriticMetrics & CriticVerdict
+    var m0 = CriticMetrics()
+    var v0 = CriticVerdict()
+    assert_equal(m0.web_preview_source, "")
+    assert_equal(v0.web_preview_source, "")
+    assert_true(v0.to_json().find('"web_preview_source":""') >= 0)
+
+    # 2. In-band AgentCritic.evaluate enforces AMBER for software_fallback/stale_webgpu/unverified BEFORE finalize
+    var critic = AgentCritic()
+    var m_fb = CriticMetrics()
+    m_fb.web_preview_source = "software_fallback"
+    var v_fb = critic.evaluate(m_fb)
+    assert_equal(v_fb.web_status, GATE_STATUS_AMBER, "#089/#090: in-band software_fallback must yield AMBER")
+    assert_equal(v_fb.web_preview_source, "software_fallback")
+    assert_true(v_fb.to_json().find('"web_parity":"amber"') >= 0)
+    assert_true(v_fb.to_json().find('"web_preview_source":"software_fallback"') >= 0)
+
+    # Even if has_web_parity=True, non-webgpu provenance must fail closed to AMBER (never GREEN)
+    var m_spoof = CriticMetrics()
+    m_spoof.has_web_parity = True
+    m_spoof.web_parity_flip = Float64(0.0)
+    m_spoof.web_preview_source = "unverified"
+    var v_spoof = critic.evaluate(m_spoof)
+    assert_equal(v_spoof.web_status, GATE_STATUS_AMBER, "#089/#090: unverified provenance must never certify GREEN")
+    assert_equal(v_spoof.web_preview_source, "unverified")
+
+    # Verified webgpu provenance certifies GREEN when web_parity_flip <= threshold
+    var m_ok = CriticMetrics()
+    m_ok.has_web_parity = True
+    m_ok.web_parity_flip = Float64(0.01)
+    m_ok.web_preview_source = "webgpu"
+    var v_ok = critic.evaluate(m_ok)
+    assert_equal(v_ok.web_status, GATE_STATUS_GREEN)
+    assert_equal(v_ok.web_preview_source, "webgpu")
+
+    # 3. evaluate_post_turn_critic serializes ALREADY-finalized provenance into DirectorArtifact (never pre-finalized!)
+    var dg = DirectorGraph.brief_to_playable("v19g provenance test", workspace_trusted=True)
+    var beg = dg.begin_stage(DIRECTOR_STAGE_LAYOUT, checkpoint_tx_id=UInt64(42), checkpoint_step_id=1)
+    assert_true(beg[0])
+    var rt = StudioAgentRuntime()
+    var toasts = ToastManager()
+    var c2 = AgentCritic()
+    var m_stale = CriticMetrics()
+    m_stale.web_preview_source = "stale_webgpu"
+    var px = List[UInt32](length=8 * 8, fill=UInt32(0xFF4488AA))
+    var ev = rt.evaluate_post_turn_critic(c2, m_stale, px, 8, 8, dg, True, toasts)
+    assert_equal(ev[0].web_status, GATE_STATUS_AMBER)
+    assert_equal(ev[0].web_preview_source, "stale_webgpu")
+    assert_equal(len(dg.artifacts), 1)
+    assert_equal(dg.artifacts[0].web_preview_source, "stale_webgpu")
+    var art_json = dg.artifacts[0].to_json()
+    assert_true(
+        art_json.find('"web_preview_source":"stale_webgpu"') >= 0
+        and art_json.find('"web_parity":"amber"') >= 0
+        and art_json.find('"web_parity":"unrendered"') < 0,
+        "#089/#090: DirectorArtifact must serialize finalized in-band provenance, got: " + art_json,
+    )
+
+
 def main() raises:
     print("============================================================")
     print(" FLINT STUDIO AGENT / PROCESS-LAYER HARDENING SUITE")
@@ -1284,4 +1351,5 @@ def main() raises:
     test_v9_explainer_mcp_cad_and_live_scene()
     test_v13g_fifo_director_critic_queue()
     test_v14g_concurrent_director_dispatch_and_sibling_rollback_cancel()
-    print("[PASS] All 13 agent hardening + v8 + v9 + v13-G + v14-G suites PASSED!")
+    test_v19g_inband_critic_provenance_and_director_artifact()
+    print("[PASS] All 14 agent hardening + v8 + v9 + v13-G + v14-G + v19-G suites PASSED!")

@@ -175,6 +175,7 @@ struct CriticMetrics(Copyable, Movable):
     var expected_hash: UInt64
     var has_web_parity: Bool
     var web_parity_flip: Float64
+    var web_preview_source: String
     var offending_editor_ids: List[UInt64]
     var offending_reasons: List[String]
 
@@ -192,6 +193,7 @@ struct CriticMetrics(Copyable, Movable):
         self.expected_hash = UInt64(0)
         self.has_web_parity = False
         self.web_parity_flip = Float64(0.0)
+        self.web_preview_source = ""
         self.offending_editor_ids = List[UInt64]()
         self.offending_reasons = List[String]()
 
@@ -209,6 +211,7 @@ struct CriticMetrics(Copyable, Movable):
         self.expected_hash = copy.expected_hash
         self.has_web_parity = copy.has_web_parity
         self.web_parity_flip = copy.web_parity_flip
+        self.web_preview_source = copy.web_preview_source
         self.offending_editor_ids = copy.offending_editor_ids.copy()
         self.offending_reasons = copy.offending_reasons.copy()
 
@@ -233,6 +236,7 @@ struct CriticVerdict(Copyable, Movable):
     var remediation: List[String]
     var offending_editor_ids: List[UInt64]
     var ab_split_png_path: String
+    var web_preview_source: String
 
     def __init__(out self):
         self.passed = True
@@ -249,6 +253,7 @@ struct CriticVerdict(Copyable, Movable):
         self.remediation = List[String]()
         self.offending_editor_ids = List[UInt64]()
         self.ab_split_png_path = ""
+        self.web_preview_source = ""
 
     def __init__(out self, *, copy: Self):
         self.passed = copy.passed
@@ -265,6 +270,7 @@ struct CriticVerdict(Copyable, Movable):
         self.remediation = copy.remediation.copy()
         self.offending_editor_ids = copy.offending_editor_ids.copy()
         self.ab_split_png_path = copy.ab_split_png_path
+        self.web_preview_source = copy.web_preview_source
 
     def worst_status(self) -> Int:
         return max(
@@ -316,6 +322,8 @@ struct CriticVerdict(Copyable, Movable):
             + rem_s
             + ',"ab_split_png_path":'
             + json_quote(self.ab_split_png_path)
+            + ',"web_preview_source":'
+            + json_quote(self.web_preview_source)
             + "}"
         )
 
@@ -714,9 +722,26 @@ struct AgentCritic(Copyable, Movable, Resource):
                 + ")"
             )
 
-        # 5. Web parity gate (fail-closed: never silently green without real rendered web pixels)
+        # 5. Web parity gate (fail-closed in-band provenance: never silently green without verified webgpu pixels, #089/#090)
+        var wsrc = String(metrics.web_preview_source.strip()).lower()
+        v.web_preview_source = wsrc if wsrc.byte_length() > 0 else metrics.web_preview_source
         if not metrics.has_web_parity:
-            v.web_status = GATE_STATUS_UNRENDERED
+            if wsrc == "software_fallback" or wsrc == "stale_webgpu" or wsrc == "unverified":
+                v.web_status = GATE_STATUS_AMBER
+                v.remediation.append(
+                    "Web parity: "
+                    + wsrc
+                    + " preview failed provenance check (verified .flint/web_preview.meta source=webgpu + matching state_hash required)"
+                )
+            else:
+                v.web_status = GATE_STATUS_UNRENDERED
+        elif wsrc.byte_length() > 0 and wsrc != "webgpu":
+            v.web_status = GATE_STATUS_AMBER
+            v.remediation.append(
+                "Web parity: "
+                + wsrc
+                + " preview failed provenance check (verified .flint/web_preview.meta source=webgpu + matching state_hash required)"
+            )
         elif metrics.web_parity_flip > self.contract.max_web_parity_flip:
             v.web_status = GATE_STATUS_RED
             v.passed = False

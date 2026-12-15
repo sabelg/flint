@@ -424,6 +424,7 @@ struct DirectorArtifact(Copyable, Movable):
     var summary: String
     var payload_json: String
     var state_hash: UInt64
+    var web_preview_source: String
 
     def __init__(
         out self,
@@ -433,6 +434,7 @@ struct DirectorArtifact(Copyable, Movable):
         summary: String = "",
         payload_json: String = "{}",
         state_hash: UInt64 = 0,
+        web_preview_source: String = "",
     ):
         self.kind = kind
         self.producer_stage = producer_stage
@@ -440,6 +442,7 @@ struct DirectorArtifact(Copyable, Movable):
         self.summary = summary
         self.payload_json = payload_json
         self.state_hash = state_hash
+        self.web_preview_source = web_preview_source
 
     def to_json(self) -> String:
         return (
@@ -453,6 +456,8 @@ struct DirectorArtifact(Copyable, Movable):
             + json_quote(self.summary)
             + ',"state_hash":'
             + json_quote(String(self.state_hash))
+            + ',"web_preview_source":'
+            + json_quote(self.web_preview_source)
             + ',"payload":'
             + (self.payload_json if self.payload_json.byte_length() > 0 else "{}")
             + "}"
@@ -1196,6 +1201,8 @@ struct DirectorGraph(Copyable, Movable, Resource):
 
         var require_gate = self.nodes[ni].require_critic_gate
         var ok = (not require_gate) or verdict.passed
+        if artifact.web_preview_source.byte_length() == 0 and verdict.web_preview_source.byte_length() > 0:
+            artifact.web_preview_source = verdict.web_preview_source
         self.artifacts.append(artifact^)
 
         if ok:

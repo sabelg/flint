@@ -21,7 +21,7 @@ from flint.anim.pose import SkeletonInstance
 from flint.anim.procedural import Placement
 from flint.app.hot_reload import HotReloadTrustPolicyResource
 from flint.app.window_plugin import WindowStateResource
-from flint.assets.image import decode_png, encode_png
+from flint.assets.image import decode_png, encode_png, srgb_u8_to_linear
 from flint.assets.model import NativeAnimation, NativeChannel, NativeModel, NativeNode
 from flint.assets.server import AssetServer
 from flint.core.jobs import JobPool
@@ -51,6 +51,7 @@ from flint.render.plugin import PointLightComponent
 from flint.render.aaa_renderer import FlintAaaVulkanRenderer
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.studio.agent_critic import AgentCritic, GATE_STATUS_AMBER, GATE_STATUS_GREEN, GATE_STATUS_UNRENDERED
+from flint.studio.agent_director import DIRECTOR_STAGE_LAYOUT, DirectorGraph
 from flint.studio.agent_memory import AgentMemoryStore
 from flint.studio.asset_index import (
     canonical_studio_siglip_roots,
@@ -65,8 +66,18 @@ from flint.studio.html_escape import html_escape, script_safe_json
 from flint.studio.ide_view import IDE_TERM_CELL_W, ide_terminal_cols
 from flint.studio.mocap_panel import MOCAP_BACKEND_RTMPOSE_MBERT
 from flint.studio.coop_controller import (
+    COOP_MSG_OPLOG_TAIL,
+    COOP_MSG_SNAPSHOT_CHUNK,
+    COOP_SNAPSHOT_MAX_PAYLOAD_BYTES,
+    CoopSnapshotReassembly,
     StudioCoopTransport,
+    decode_coop_catchup_bundle,
+    decode_coop_oplog_tail_chunk,
+    decode_coop_snapshot_chunk,
+    encode_coop_catchup_bundle,
     encode_coop_hex_bytes,
+    encode_coop_oplog_tail_chunks,
+    encode_coop_snapshot_chunks,
     establish_coop_noise_pfs_transport_pair,
 )
 from flint.studio.profiler_panel import ProfilerPanelState
@@ -1667,6 +1678,183 @@ def test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload() raises:
     assert_true(app_loc < 13800, "#100: studio_app.mojo must stay strictly < 13,800 LOC, got " + String(app_loc))
 
 
+def test_v19g_multipeer_coop_catchup_provenance_trust_and_loc() raises:
+    # 1. #101: MTU-chunked (<= 1100 B payload) catch-up bundle codec + out-of-order CoopSnapshotReassembly
+    var b_enc = StudioCoopBridge(UInt16(1))
+    b_enc.coop_to_entity[UInt64(101)] = UInt64(1001)
+    b_enc.coop_to_entity[UInt64(202)] = UInt64(2002)
+    var fake_flscnb = List[UInt8](capacity=2600)
+    for i in range(2600):
+        fake_flscnb.append(UInt8((i * 37 + 13) & 0xFF))
+    var bundle = encode_coop_catchup_bundle(UInt64(7), fake_flscnb, b_enc)
+    var chunks = encode_coop_snapshot_chunks(UInt64(7), UInt32(99), bundle)
+    assert_true(len(chunks) >= 3, "#101: 2600 B snapshot bundle must split into >= 3 MTU chunks")
+    var reasm = CoopSnapshotReassembly()
+    var assembled = List[UInt8]()
+    var completed = False
+    # Deliver chunks in reverse order + duplicate chunk 0 to verify out-of-order & dedup reassembly
+    for ri in range(len(chunks) - 1, -1, -1):
+        var dec = decode_coop_snapshot_chunk(chunks[ri])
+        assert_true(dec[0])
+        assert_true(len(dec[6]) <= COOP_SNAPSHOT_MAX_PAYLOAD_BYTES, "#101: chunk payload must be <= 1100 B")
+        var r = reasm.push_chunk(dec[1], dec[2], dec[3], dec[4], dec[5], dec[6])
+        if ri > 0:
+            assert_false(r[0])
+        else:
+            assert_true(r[0])
+            completed = True
+            assembled = r[1].copy()
+    assert_true(completed)
+    var dec_b = decode_coop_catchup_bundle(assembled)
+    assert_true(dec_b[0])
+    assert_equal(dec_b[1], UInt64(7))
+    assert_equal(len(dec_b[2]), 2600)
+    assert_equal(len(dec_b[3]), 2)
+    assert_equal(chunks[0][4], COOP_MSG_SNAPSHOT_CHUNK)
+    # Direct COOP_MSG_OPLOG_TAIL codec roundtrip check
+    var empty_tail = encode_coop_oplog_tail_chunks(UInt64(7), b_enc.oplog.log)
+    assert_equal(len(empty_tail), 0)
+    assert_true(COOP_MSG_OPLOG_TAIL != COOP_MSG_SNAPSHOT_CHUNK)
+    var bad_tail = decode_coop_oplog_tail_chunk(chunks[0])
+    assert_false(bad_tail[0])
+
+    # 2. #101: Live 3-peer Noise-PFS UDP multi-peer co-op + late-join catch-up + reconnect catch-up!
+    var host = FlintStudioState(headless=True)
+    var peer_b = FlintStudioState(headless=True)
+    var peer_c = FlintStudioState(headless=True)
+    host.coop_bridge = StudioCoopBridge(UInt16(1))
+    peer_b.coop_bridge = StudioCoopBridge(UInt16(2))
+    peer_c.coop_bridge = StudioCoopBridge(UInt16(3))
+
+    var e_tower = host.spawn_entity("WatchTower", Vec3(2.0, 1.0, -3.0))
+    var e_lamp = host.spawn_entity("HarborLamp", Vec3(-1.5, 2.5, 1.0))
+    assert_true(host.broadcast_meta_rename_coop(e_lamp, "HarborLamp", "BeaconLamp"))
+    host.set_coop_authoritative_host(True)
+    assert_true(host.start_coop_udp(0, loopback_only=True))
+    assert_true(peer_b.start_coop_udp(0, loopback_only=True))
+    assert_true(peer_c.start_coop_udp(0, loopback_only=True))
+    var host_port = host.coop_transport.local_port
+    assert_true(host_port > 0)
+
+    # Peer B joins late over real loopback Noise-PFS UDP
+    peer_b.connect_coop_peer_ipv4(127, 0, 0, 1, host_port)
+    for _ in range(40):
+        host.ui_time_sec += Float32(0.02)
+        peer_b.ui_time_sec += Float32(0.02)
+        _ = peer_b.pump_coop_transport(Float32(0.02))
+        _ = host.pump_coop_transport(Float32(0.02))
+        if peer_b.coop_transport.snapshots_received >= 1 and peer_b.live_entity_count() >= 2:
+            break
+    assert_true(
+        host.coop_transport.snapshots_sent >= 1 and peer_b.coop_transport.snapshots_received >= 1,
+        "#101: host must stream authoritative snapshot to late-joining Peer B",
+    )
+    assert_true(peer_b.coop_transport.snapshot_chunks_received >= 1)
+    assert_true(peer_b.coop_transport.oplog_tail_chunks_received >= 1)
+    var found_tower_b = False
+    var found_beacon_b = False
+    for i in range(len(peer_b.entities)):
+        if peer_b.entities[i].alive:
+            if peer_b.entities[i].name == "WatchTower":
+                found_tower_b = True
+            elif peer_b.entities[i].name == "BeaconLamp":
+                found_beacon_b = True
+    assert_true(found_tower_b and found_beacon_b, "#101: late-joining Peer B must receive authoritative .flscnb entities + oplog tail")
+    assert_true(len(peer_b.coop_bridge.coop_to_entity) >= 2, "#101: Peer B must restore coop_to_entity ID map")
+
+    # Peer C joins as a second concurrent peer (verifying multi-peer channels on Host A!)
+    peer_c.connect_coop_peer_ipv4(127, 0, 0, 1, host_port)
+    for _ in range(40):
+        host.ui_time_sec += Float32(0.02)
+        peer_b.ui_time_sec += Float32(0.02)
+        peer_c.ui_time_sec += Float32(0.02)
+        _ = peer_c.pump_coop_transport(Float32(0.02))
+        _ = host.pump_coop_transport(Float32(0.02))
+        _ = peer_b.pump_coop_transport(Float32(0.02))
+        if peer_c.coop_transport.snapshots_received >= 1 and peer_c.live_entity_count() >= 2:
+            break
+    assert_true(host.coop_transport.authenticated_peer_count() >= 2, "#101: Host must maintain >= 2 concurrent Noise-PFS peer channels")
+    assert_true(len(host.coop_transport.peers) >= 2, "#101: Host peers list must hold >= 2 CoopPeerChannels")
+    assert_true(peer_c.coop_transport.snapshots_received >= 1 and peer_c.live_entity_count() >= 2, "#101: Peer C must also receive late-join catch-up")
+
+    # Reconnect / epoch catch-up: Host spawns a new entity (bumping scene_version) + Peer B reconnects
+    _ = host.spawn_entity("ReconnectArch", Vec3(5.0, 0.0, 0.0))
+    host.refresh_coop_authoritative_snapshot()
+    var prev_b_snaps = peer_b.coop_transport.snapshots_received
+    for pi in range(len(host.coop_transport.peers)):
+        host.coop_transport.mark_peer_reconnect(pi)
+    for _ in range(30):
+        host.ui_time_sec += Float32(0.02)
+        peer_b.ui_time_sec += Float32(0.02)
+        _ = host.pump_coop_transport(Float32(0.02))
+        _ = peer_b.pump_coop_transport(Float32(0.02))
+        if peer_b.coop_transport.snapshots_received > prev_b_snaps:
+            break
+    assert_true(peer_b.coop_transport.snapshots_received > prev_b_snaps, "#101: reconnect when synced_epoch < authoritative_epoch must re-stream snapshot")
+    var found_arch_b = False
+    for i in range(len(peer_b.entities)):
+        if peer_b.entities[i].alive and peer_b.entities[i].name == "ReconnectArch":
+            found_arch_b = True
+    assert_true(found_arch_b, "#101: reconnected Peer B must apply new authoritative entity")
+    _ = e_tower
+    host.coop_transport.close()
+    peer_b.coop_transport.close()
+    peer_c.coop_transport.close()
+
+    # 3. #089 & #090: In-band web_preview_source through run_live_critic_check -> finalized DirectorArtifact
+    var ws_prov = "/tmp/flint_v19g_live_prov"
+    _ = make_dirs(ws_prov + "/.flint")
+    _ = remove_file(ws_prov + "/.flint/web_preview.png")
+    _ = remove_file(ws_prov + "/.flint/web_preview.meta")
+    _ = remove_file(ws_prov + "/.flint/web_preview.hash")
+    var st_prov = FlintStudioState(headless=True, project_root=ws_prov)
+    _ = st_prov.spawn_entity("ProvCrate", Vec3(0.0, 0.5, 0.0))
+    var dg = DirectorGraph.brief_to_playable("v19g live critic", workspace_trusted=True)
+    assert_true(dg.begin_stage(DIRECTOR_STAGE_LAYOUT, checkpoint_tx_id=UInt64(99), checkpoint_step_id=0)[0])
+    st_prov.app.insert_resource(dg^)
+    _ = st_prov.run_live_critic_check(auto_rollback=False)
+    var dg_after = st_prov.app.resources.get_ptr[DirectorGraph]()
+    assert_true(Bool(dg_after) and len(dg_after.value()[unsafe_offset=0].artifacts) >= 1)
+    ref art0 = dg_after.value()[unsafe_offset=0].artifacts[0]
+    assert_equal(art0.web_preview_source, "software_fallback", "#089/#090: DirectorArtifact must record in-band web_preview_source")
+    assert_true(
+        art0.to_json().find('"web_parity":"amber"') >= 0 and art0.to_json().find('"web_preview_source":"software_fallback"') >= 0,
+        "#089/#090: DirectorArtifact must NEVER serialize pre-finalized provenance: " + art0.to_json(),
+    )
+    _ = remove_file(ws_prov + "/.flint/web_preview.png")
+    _ = remove_file(ws_prov + "/.flint/web_preview.meta")
+    _ = remove_file(ws_prov + "/.flint/web_preview.hash")
+
+    # 4. #025: configure_hot_reload_trust_policy scoped to add_standard_plugin_roots (never bare root or ".")
+    var ws_trust = "/tmp/flint_v19g_trust_scope"
+    _ = make_dirs(ws_trust)
+    var st_tr = FlintStudioState(headless=True, project_root=ws_trust)
+    ref troots = st_tr.hot_reload_host.trust_policy.trusted_roots
+    var has_build_sub = False
+    var has_plugins_sub = False
+    var has_bare_root = False
+    for ri in range(len(troots)):
+        if troots[ri] == ws_trust + "/build":
+            has_build_sub = True
+        if troots[ri] == ws_trust + "/plugins":
+            has_plugins_sub = True
+        if troots[ri] == ws_trust or troots[ri] == ".":
+            has_bare_root = True
+    assert_true(has_build_sub and has_plugins_sub, "#025: configure_hot_reload_trust_policy must register standard plugin subdirs")
+    assert_false(has_bare_root, "#025: configure_hot_reload_trust_policy must NOT trust bare workspace root or '.'")
+
+    # 5. #085 & #100: Exact srgb_u8_to_linear + studio_app.mojo < 13,800 LOC
+    var p_mid = List[UInt32]()
+    p_mid.append(UInt32(0xFF4080C0))
+    var lin_mid = FlintStudioState._argb_to_linear_hdr_rgb(p_mid)
+    assert_true(abs(lin_mid[0] - srgb_u8_to_linear(0x40)) < Float32(1e-5))
+    assert_true(abs(lin_mid[1] - srgb_u8_to_linear(0x80)) < Float32(1e-5))
+    assert_true(abs(lin_mid[2] - srgb_u8_to_linear(0xC0)) < Float32(1e-5))
+    var app_src = _v17g_bytes_str(read_bytes("src/flint/studio/studio_app.mojo"))
+    var app_loc = len(app_src.split("\n"))
+    assert_true(app_loc < 13800, "#100: studio_app.mojo must stay strictly < 13,800 LOC, got " + String(app_loc))
+
+
 def main() raises:
     test_task1_persistent_pane_targets()
     test_task2_mcp_critic_and_live_coop()
@@ -1678,4 +1866,5 @@ def main() raises:
     test_v16g_last_mile_studio_9_of_10()
     test_v17g_domain_dispatch_security_kimodo_timeline_lsp_reel()
     test_v18g_html_scrubber_webgpu_provenance_blend_curve_hot_reload()
-    print("PASS: test_flint_v11g_studio_hardening (10/10)")
+    test_v19g_multipeer_coop_catchup_provenance_trust_and_loc()
+    print("PASS: test_flint_v11g_studio_hardening (11/11)")

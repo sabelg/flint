@@ -390,6 +390,17 @@ def write_beat_wav(
 # ---------------------------------------------------------------------------
 
 
+def _relative_video_href(html_path: String, media_path: String) -> String:
+    if media_path.byte_length() == 0:
+        return String("")
+    var hdir = parent_directory(html_path)
+    if hdir.byte_length() > 0 and hdir != ".":
+        var pref = hdir if hdir.endswith("/") else (hdir + "/")
+        if media_path.startswith(pref):
+            return String(media_path[byte=pref.byte_length() : media_path.byte_length()])
+    return media_path
+
+
 def export_video_preview_html(
     preset: String,
     frames_svg: List[String],
@@ -397,8 +408,11 @@ def export_video_preview_html(
     height: Int,
     fps: Int,
     bpm: Float32,
+    mp4_path: String = "",
 ) -> String:
-    """Builds a single-file offline scrubbable studio video preview (play/pause + timeline scrubber)."""
+    """Builds a single-file offline scrubbable studio video preview with keyboard scrub controls
+    (`Space`, `ArrowLeft`/`ArrowRight`, `Home`/`End`), visual beat markers along the timeline
+    scrubber, and an optional `<video>` MP4 source toggle (`#105`)."""
     var arr = String("[")
     for i in range(len(frames_svg)):
         if i > 0:
@@ -407,22 +421,54 @@ def export_video_preview_html(
     arr += "]"
 
     var safe_title = html_escape(preset)
+    var safe_mp4 = html_escape(mp4_path)
+    var has_mp4 = mp4_path.byte_length() > 0
+    var max_f = max(0, len(frames_svg) - 1)
+    var safe_fps = max(1, fps)
+    var safe_bpm = bpm if (isfinite(bpm) and bpm > Float32(0.0)) else Float32(120.0)
+
     var html = String("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n")
     html += "<title>" + safe_title + " — Flint Video Studio Preview</title>\n"
     html += "<style>*{box-sizing:border-box;margin:0;padding:0}body{background:#0b1120;color:#e2e8f0;font-family:system-ui,sans-serif;display:flex;flex-direction:column;align-items:center;justify-content:center;min-height:100vh;gap:14px;padding:18px}"
-    html += "#stage{border:1px solid #334155;border-radius:10px;overflow:hidden;box-shadow:0 16px 40px rgba(0,0,0,.45)}"
-    html += "#bar{display:flex;align-items:center;gap:10px;width:min(92vw,720px);background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px}"
-    html += "button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px}input[type=range]{flex:1}span{font-family:monospace;font-size:12px;color:#cbd5e1}</style>\n"
+    html += "#stage{position:relative;border:1px solid #334155;border-radius:10px;overflow:hidden;box-shadow:0 16px 40px rgba(0,0,0,.45);background:#090d16}"
+    html += "#svg-stage,#preview-video{display:block;width:100%;height:100%}"
+    html += "#bar{display:flex;flex-direction:column;gap:8px;width:min(92vw,720px);background:#1e293b;border:1px solid #334155;border-radius:8px;padding:10px 14px}"
+    html += "#controls{display:flex;align-items:center;gap:10px;flex-wrap:wrap}"
+    html += "#timeline-wrap{position:relative;flex:1;min-width:180px;display:flex;flex-direction:column;gap:4px}"
+    html += "#beat-markers{position:relative;height:14px;width:100%;background:#0f172a;border-radius:4px;overflow:hidden}"
+    html += ".beat-marker{position:absolute;top:2px;bottom:2px;width:3px;border-radius:2px;background:#38bdf8;opacity:.75;cursor:pointer;transform:translateX(-50%)}"
+    html += ".beat-marker.downbeat{background:#f59e0b;width:4px;opacity:.95}"
+    html += ".beat-marker.active{background:#f43f5e;opacity:1}"
+    html += "button{background:#2563eb;color:#fff;border:0;border-radius:6px;padding:6px 12px;cursor:pointer;font-size:12px}button.secondary{background:#334155}input[type=range]{width:100%}"
+    html += "span{font-family:monospace;font-size:12px;color:#cbd5e1}#hints{font-size:11px;color:#94a3b8;font-family:monospace}</style>\n"
     html += "</head>\n<body>\n"
-    html += "<div id=\"stage\" style=\"width:" + String(width) + "px;height:" + String(height) + "px\"></div>\n"
-    html += "<div id=\"bar\"><button id=\"play\">Pause</button><input id=\"scrub\" type=\"range\" min=\"0\" max=\"" + String(max(0, len(frames_svg) - 1)) + "\" value=\"0\"><span id=\"hud\">0</span></div>\n"
-    html += "<script>\nconst FRAMES=" + arr + ";const FPS=" + String(max(1, fps)) + ";const BPM=" + String(Float64(bpm)) + ";\n"
-    html += "const st=document.getElementById('stage'),sc=document.getElementById('scrub'),hd=document.getElementById('hud'),pb=document.getElementById('play');\n"
-    html += "let idx=0,playing=true;\n"
-    html += "function show(i){idx=Math.max(0,Math.min(FRAMES.length-1,i));st.innerHTML=FRAMES[idx]||'';sc.value=idx;const s=idx/FPS;hd.textContent='F '+idx+'/'+(FRAMES.length-1)+' | '+s.toFixed(2)+'s | B'+Math.floor(s*BPM/60);}\n"
-    html += "sc.oninput=()=>{playing=false;pb.textContent='Play';show(+sc.value);};\n"
-    html += "pb.onclick=()=>{playing=!playing;pb.textContent=playing?'Pause':'Play';};\n"
-    html += "show(0);setInterval(()=>{if(playing&&FRAMES.length>1)show((idx+1)%FRAMES.length);},1000/FPS);\n"
+    html += "<div id=\"stage\" style=\"width:" + String(width) + "px;height:" + String(height) + "px\">"
+    html += "<div id=\"svg-stage\"></div>"
+    if has_mp4:
+        html += "<video id=\"preview-video\" src=\"" + safe_mp4 + "\" width=\"" + String(width) + "\" height=\"" + String(height) + "\" controls playsinline loop style=\"display:none\"></video>"
+    html += "</div>\n"
+    html += "<div id=\"bar\"><div id=\"controls\"><button id=\"play\" type=\"button\">Pause</button>"
+    if has_mp4:
+        html += "<button id=\"src-toggle\" class=\"secondary\" type=\"button\">Source: SVG</button>"
+    html += "<div id=\"timeline-wrap\"><input id=\"scrub\" type=\"range\" min=\"0\" max=\"" + String(max_f) + "\" value=\"0\"><div id=\"beat-markers\" aria-label=\"Beat markers\"></div></div>"
+    html += "<span id=\"hud\">0</span></div>"
+    html += "<div id=\"hints\">Keys: Space Play/Pause | ArrowLeft/ArrowRight Step | Home/End Jump</div></div>\n"
+    html += "<script>\nconst FRAMES=" + arr + ";const FPS=" + String(safe_fps) + ";const BPM=" + String(Float64(safe_bpm)) + ";const MP4_SRC=" + script_safe_json(json_quote(mp4_path)) + ";\n"
+    html += "const st=document.getElementById('svg-stage'),vid=document.getElementById('preview-video'),sc=document.getElementById('scrub'),hd=document.getElementById('hud'),pb=document.getElementById('play'),bm=document.getElementById('beat-markers'),stBtn=document.getElementById('src-toggle');\n"
+    html += "let idx=0,playing=true,useMp4=false;\n"
+    html += "const beatFrames=[];\n"
+    html += "if(FRAMES.length>0&&BPM>0){const dur=FRAMES.length/FPS;const step=60/BPM;for(let b=0;b*step<=dur+1e-4;b++){const bf=Math.min(FRAMES.length-1,Math.round(b*step*FPS));beatFrames.push({beat:b,frame:bf});}}\n"
+    html += "function renderBeats(){if(!bm)return;bm.innerHTML='';const denom=Math.max(1,FRAMES.length-1);beatFrames.forEach((m)=>{const d=document.createElement('div');d.className='beat-marker'+(m.beat%4===0?' downbeat':'');d.style.left=(m.frame/denom*100).toFixed(2)+'%';d.dataset.beat=String(m.beat);d.dataset.frame=String(m.frame);d.title='Beat '+m.beat+' (F'+m.frame+')';d.onclick=()=>{setPlaying(false);show(m.frame);};bm.appendChild(d);});}\n"
+    html += "function syncBeatActive(){if(!bm)return;const kids=bm.children;const curB=Math.floor((idx/FPS)*BPM/60);for(let i=0;i<kids.length;i++){kids[i].classList.toggle('active',Number(kids[i].dataset.beat)===curB);}}\n"
+    html += "function setPlaying(p){playing=!!p;pb.textContent=playing?'Pause':'Play';if(useMp4&&vid){if(playing){vid.play().catch(()=>{});}else{vid.pause();}}}\n"
+    html += "function show(i){idx=Math.max(0,Math.min(Math.max(0,FRAMES.length-1),i));if(!useMp4){st.innerHTML=FRAMES[idx]||'';}else if(vid){try{vid.currentTime=idx/FPS;}catch(_e){}}sc.value=idx;const s=idx/FPS;hd.textContent='F '+idx+'/'+Math.max(0,FRAMES.length-1)+' | '+s.toFixed(2)+'s | B'+Math.floor(s*BPM/60);syncBeatActive();}\n"
+    html += "function setSourceMode(mp4){if(!vid||!MP4_SRC)return;useMp4=!!mp4;st.style.display=useMp4?'none':'block';vid.style.display=useMp4?'block':'none';if(stBtn)stBtn.textContent=useMp4?'Source: MP4':'Source: SVG';if(useMp4){try{vid.currentTime=idx/FPS;}catch(_e){}if(playing)vid.play().catch(()=>{});else vid.pause();}else{vid.pause();st.innerHTML=FRAMES[idx]||'';}}\n"
+    html += "sc.oninput=()=>{setPlaying(false);show(+sc.value);};\n"
+    html += "pb.onclick=()=>{setPlaying(!playing);};\n"
+    html += "if(stBtn){stBtn.onclick=()=>{setSourceMode(!useMp4);};}\n"
+    html += "if(vid){vid.addEventListener('timeupdate',()=>{if(useMp4){idx=Math.max(0,Math.min(Math.max(0,FRAMES.length-1),Math.round(vid.currentTime*FPS)));sc.value=idx;const s=idx/FPS;hd.textContent='F '+idx+'/'+Math.max(0,FRAMES.length-1)+' | '+s.toFixed(2)+'s | B'+Math.floor(s*BPM/60);syncBeatActive();}});}\n"
+    html += "document.addEventListener('keydown',(e)=>{if(e.target&&(e.target.tagName==='INPUT'||e.target.tagName==='TEXTAREA')&&e.target.id!=='scrub')return;if(e.code==='Space'||e.key===' '){e.preventDefault();setPlaying(!playing);}else if(e.key==='ArrowLeft'){e.preventDefault();setPlaying(false);show(idx-1);}else if(e.key==='ArrowRight'){e.preventDefault();setPlaying(false);show(idx+1);}else if(e.key==='Home'){e.preventDefault();setPlaying(false);show(0);}else if(e.key==='End'){e.preventDefault();setPlaying(false);show(Math.max(0,FRAMES.length-1));}});\n"
+    html += "renderBeats();show(0);setInterval(()=>{if(playing&&!useMp4&&FRAMES.length>1)show((idx+1)%FRAMES.length);},1000/FPS);\n"
     html += "</script>\n</body>\n</html>\n"
     return html
 
@@ -665,7 +711,8 @@ def render_programmatic_video(
         if not wrote_svg:
             ok = False
     if preview_html_out.byte_length() > 0:
-        var html = export_video_preview_html(cfg.preset, svg_frames, w, h, fps, cfg.bpm)
+        var rel_mp4 = _relative_video_href(preview_html_out, effective_mp4_out) if wrote_mp4 else String("")
+        var html = export_video_preview_html(cfg.preset, svg_frames, w, h, fps, cfg.bpm, mp4_path=rel_mp4)
         html_bytes = html.byte_length()
         wrote_html = _write_text_file(preview_html_out, html)
         if not wrote_html:
