@@ -11,7 +11,9 @@ Provides `FeatherstoneWorkspace` & `ArticulatedContact` so `PhysicsWorld.step` c
 from std.collections import List
 from std.math import abs, max, min, sqrt
 from flint.core.math import Vec3
+from flint.core.detmath import det_atan2, det_cos, det_sin
 from flint.physics.articulation import (
+    ARTIC_JOINT_SPHERICAL,
     FeatherstoneAbaScratch,
     FeatherstoneArticulation,
     FeatherstoneStepScratch,
@@ -323,9 +325,107 @@ struct ArticulatedContact(Copyable, ImplicitlyCopyable, Movable):
 
 
 @fieldwise_init
+struct ArticSphericalLimit(Copyable, ImplicitlyCopyable, Movable):
+    """Cone + axial-twist limit specification for a 3-DOF `ARTIC_JOINT_SPHERICAL` (`MJ_JNT_BALL`)
+    joint enforced as passive unilateral rows inside the coupled Delassus matrix (#040)."""
+    var link_idx: Int
+    var twist_axis: Vec3d
+    var swing_limit_rad: Float64
+    var twist_min_rad: Float64
+    var twist_max_rad: Float64
+    var has_swing_limit: Bool
+    var has_twist_limit: Bool
+
+
+@fieldwise_init
+struct _QuatD(Copyable, ImplicitlyCopyable, Movable):
+    var x: Float64
+    var y: Float64
+    var z: Float64
+    var w: Float64
+
+
+@always_inline
+def _quat_mul_d(a: _QuatD, b: _QuatD) -> _QuatD:
+    return _QuatD(
+        a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+        a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+        a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+        a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z,
+    )
+
+
+@always_inline
+def _quat_rot_conj_d(q: _QuatD, v: Vec3d) -> Vec3d:
+    """Computes `q^* * v * q` (passive rotation `E * v` mapping parent vector to child frame)."""
+    var qv = Vec3d(-q.x, -q.y, -q.z)
+    var t = qv.cross(v) * 2.0
+    return v + t * q.w + qv.cross(t)
+
+
+@always_inline
+def _rotvec_to_quat_d(rv: Vec3d) -> _QuatD:
+    """Converts passive Featherstone rotation vector `rv = axis * angle` to active unit quaternion
+    (child -> parent) using `flint.core.detmath` only."""
+    var ang = rv.length()
+    if ang < 1.0e-12:
+        var qx = 0.5 * rv.x
+        var qy = 0.5 * rv.y
+        var qz = 0.5 * rv.z
+        var inv_n = 1.0 / sqrt(qx * qx + qy * qy + qz * qz + 1.0)
+        return _QuatD(qx * inv_n, qy * inv_n, qz * inv_n, inv_n)
+    var half = 0.5 * ang
+    var s = det_sin(half) / ang
+    var c = det_cos(half)
+    return _QuatD(rv.x * s, rv.y * s, rv.z * s, c)
+
+
+@always_inline
+def _quat_to_rotvec_d(q_in: _QuatD) -> Vec3d:
+    """Converts active unit quaternion back to shortest-arc rotation vector `rv = axis * angle`
+    using `flint.core.detmath` only."""
+    var q = _QuatD(-q_in.x, -q_in.y, -q_in.z, -q_in.w) if q_in.w < 0.0 else q_in
+    var v = Vec3d(q.x, q.y, q.z)
+    var vn = v.length()
+    if vn < 1.0e-12:
+        return v * 2.0
+    var ang = 2.0 * det_atan2(vn, q.w)
+    return v * (ang / vn)
+
+
+@always_inline
+def _swing_twist_decompose_d(q_in: _QuatD, axis_in: Vec3d) -> Tuple[Float64, Float64, _QuatD, _QuatD]:
+    """Exact `detmath`-only swing-twist decomposition `q = q_swing * q_twist` about unit `axis_in`.
+    Returns `(theta_swing in [0, pi], phi_twist in [-pi, pi], q_swing, q_twist)`."""
+    var q = _QuatD(-q_in.x, -q_in.y, -q_in.z, -q_in.w) if q_in.w < 0.0 else q_in
+    var a = axis_in.normalized()
+    var v = Vec3d(q.x, q.y, q.z)
+    var proj = v.dot(a)
+    var tw_n = sqrt(proj * proj + q.w * q.w)
+    var qt: _QuatD
+    var phi_twist: Float64
+    if tw_n > 1.0e-12:
+        var inv_t = 1.0 / tw_n
+        qt = _QuatD(a.x * proj * inv_t, a.y * proj * inv_t, a.z * proj * inv_t, q.w * inv_t)
+        phi_twist = 2.0 * det_atan2(proj, q.w)
+    else:
+        qt = _QuatD(0.0, 0.0, 0.0, 1.0)
+        phi_twist = 0.0
+    var qt_conj = _QuatD(-qt.x, -qt.y, -qt.z, qt.w)
+    var qs = _quat_mul_d(q, qt_conj)
+    if qs.w < 0.0:
+        qs = _QuatD(-qs.x, -qs.y, -qs.z, -qs.w)
+    var v_sw = Vec3d(qs.x, qs.y, qs.z)
+    var theta_swing = 2.0 * det_atan2(v_sw.length(), qs.w)
+    return (theta_swing, phi_twist, qs, qt)
+
+
+@fieldwise_init
 struct ArticulatedJointLimit(Copyable, ImplicitlyCopyable, Movable):
-    """Single active 1-DOF unilateral joint limit constraint (`sign * qd >= target_v`) solved
-    directly inside the coupled Featherstone Delassus matrix alongside contacts (#040)."""
+    """Single active unilateral joint limit constraint (`J_l . qd >= target_v`) for either a
+    1-DOF revolute/prismatic joint (`dof_count == 1`) or a 3-DOF `ARTIC_JOINT_SPHERICAL`
+    (`MJ_JNT_BALL`) cone/twist limit (`dof_count == 3`) solved directly inside the coupled
+    Featherstone Delassus matrix alongside contacts (#040)."""
     var link_idx: Int
     var dof_idx: Int
     var sign: Float64
@@ -333,6 +433,18 @@ struct ArticulatedJointLimit(Copyable, ImplicitlyCopyable, Movable):
     var init_v: Float64
     var target_v: Float64
     var lambda_l: Float64
+    var dof_count: Int
+    var jx: Float64
+    var jy: Float64
+    var jz: Float64
+
+
+@always_inline
+def _limit_row_dot(lim: ArticulatedJointLimit, vec: List[Float64], base_off: Int = 0) -> Float64:
+    var off = base_off + lim.dof_idx
+    if lim.dof_count == 3:
+        return lim.jx * vec[off] + lim.jy * vec[off + 1] + lim.jz * vec[off + 2]
+    return lim.sign * vec[off]
 
 
 @always_inline
@@ -400,10 +512,12 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     var aba_qdd: List[Float64]
     var aba_scratch: FeatherstoneAbaScratch
     var step_scratch: FeatherstoneStepScratch
-    # Extended MJCF dynamics: passive springs (`stiffness`/`springref`), actuators (`gear`/`ctrlrange`), & fixed tendons (#040)
+    # Extended MJCF dynamics: passive springs (`stiffness`/`springref`), actuators (`gear`/`ctrlrange`),
+    # fixed tendons, & 3-DOF spherical cone/twist Delassus joint limits (#040)
     var passive_springs: List[ArticPassiveSpring]
     var actuators: List[ArticActuator]
     var tendons: List[ArticTendon]
+    var spherical_limits: List[ArticSphericalLimit]
     var eff_tau: List[Float64]
     var last_actuator_torques: List[Float64]
     var _saved_link_kp: List[Float64]
@@ -456,6 +570,7 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         self.passive_springs = List[ArticPassiveSpring]()
         self.actuators = List[ArticActuator]()
         self.tendons = List[ArticTendon]()
+        self.spherical_limits = List[ArticSphericalLimit]()
         self.eff_tau = List[Float64]()
         self.last_actuator_torques = List[Float64]()
         self._saved_link_kp = List[Float64]()
@@ -488,6 +603,42 @@ struct FeatherstoneWorkspace(Copyable, Movable):
 
     def add_tendon(mut self, var td: ArticTendon):
         self.tendons.append(td^)
+
+    def set_spherical_limit(
+        mut self,
+        link_idx: Int,
+        swing_limit_rad: Float64,
+        twist_min_rad: Float64 = -3.141592653589793,
+        twist_max_rad: Float64 = 3.141592653589793,
+        twist_axis: Vec3d = Vec3d(0.0, 1.0, 0.0),
+        has_swing_limit: Bool = True,
+        has_twist_limit: Bool = True,
+    ):
+        """Registers or updates cone (`swing_limit_rad`) and axial-twist (`twist_min_rad`,
+        `twist_max_rad`) Delassus joint limits for a 3-DOF `ARTIC_JOINT_SPHERICAL` link (#040)."""
+        var ax = twist_axis.normalized() if twist_axis.length() > 1.0e-9 else Vec3d(0.0, 1.0, 0.0)
+        var tmin = min(twist_min_rad, twist_max_rad)
+        var tmax = max(twist_min_rad, twist_max_rad)
+        var spec = ArticSphericalLimit(
+            link_idx,
+            ax,
+            max(0.0, swing_limit_rad),
+            tmin,
+            tmax,
+            has_swing_limit,
+            has_twist_limit,
+        )
+        for i in range(len(self.spherical_limits)):
+            if self.spherical_limits[i].link_idx == link_idx:
+                self.spherical_limits[i] = spec
+                return
+        self.spherical_limits.append(spec)
+
+    def _find_spherical_limit(self, link_idx: Int) -> Int:
+        for i in range(len(self.spherical_limits)):
+            if self.spherical_limits[i].link_idx == link_idx:
+                return i
+        return -1
 
     def has_extended_dynamics(self) -> Bool:
         if len(self.passive_springs) > 0 or len(self.tendons) > 0:
@@ -644,6 +795,13 @@ struct FeatherstoneWorkspace(Copyable, Movable):
     def _aba_unit_torque_ws(mut self, art: FeatherstoneArticulation, dof_idx: Int, sign: Float64):
         """Zero-allocation ABA unit-generalized-impulse response `M(q)^{-1} (sign * e_dof)`
         for Delassus joint-limit rows (with `unit_forces` all zero, `qd = 0`, `gravity = 0`) (#040)."""
+        self._aba_unit_limit_ws(
+            art, ArticulatedJointLimit(0, dof_idx, sign, 0.0, 0.0, 0.0, 0.0, 1, sign, 0.0, 0.0)
+        )
+
+    def _aba_unit_limit_ws(mut self, art: FeatherstoneArticulation, lim: ArticulatedJointLimit):
+        """Zero-allocation ABA unit-generalized-impulse response `M(q)^{-1} J_l^T` for 1-DOF
+        or 3-DOF spherical cone/twist Delassus joint-limit rows (#040)."""
         var n_links = len(art.links)
         var dof = art.total_dof
         if n_links == 0 or dof == 0:
@@ -655,13 +813,24 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             self.tau_zero.shrink(dof)
         if len(self.unit_forces) < n_links:
             self.unit_forces.resize(n_links, SpatialVec6())
-        self.tau_zero[dof_idx] = sign
+        var off = lim.dof_idx
+        if lim.dof_count == 3 and off + 2 < dof:
+            self.tau_zero[off] = lim.jx
+            self.tau_zero[off + 1] = lim.jy
+            self.tau_zero[off + 2] = lim.jz
+        else:
+            self.tau_zero[off] = lim.sign
         self.aba_ws_calls += 1
         _run_aba_forward_dynamics_core(
             art, art.q, True, art.qd, False, self.tau_zero, Vec3d(),
             self.unit_forces, 0.0, self.aba_scratch, self.aba_qdd,
         )
-        self.tau_zero[dof_idx] = 0.0
+        if lim.dof_count == 3 and off + 2 < dof:
+            self.tau_zero[off] = 0.0
+            self.tau_zero[off + 1] = 0.0
+            self.tau_zero[off + 2] = 0.0
+        else:
+            self.tau_zero[off] = 0.0
 
     def _propagate_aba_qdd_to_dv(mut self, art: FeatherstoneArticulation):
         """Propagates `self.aba_qdd` into `self.dv_links` using cached `self.x_up`."""
@@ -862,6 +1031,8 @@ struct FeatherstoneWorkspace(Copyable, Movable):
                         art.q[off] = lk.q_min
                     elif art.q[off] > lk.q_max:
                         art.q[off] = lk.q_max
+                elif lk.joint_type == ARTIC_JOINT_SPHERICAL and lk.dof == 3:
+                    self._project_spherical_link_q(art, i)
         if suppressed_pd:
             for li in range(n_links):
                 art.links[li].kp = self._saved_link_kp[li]
@@ -1099,26 +1270,151 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             self.delassus_lct1.shrink(lk)
             self.delassus_lct2.shrink(lk)
 
+    def _resolve_spherical_limit_spec(
+        self, art: FeatherstoneArticulation, link_idx: Int
+    ) -> Tuple[Bool, ArticSphericalLimit]:
+        """Returns `(has_limit, ArticSphericalLimit)` for a 3-DOF spherical link from either an
+        explicit workspace `set_spherical_limit` registration or an MJCF `limited=true` ball joint."""
+        var s_idx = self._find_spherical_limit(link_idx)
+        if s_idx >= 0:
+            var sp = self.spherical_limits[s_idx]
+            return (sp.has_swing_limit or sp.has_twist_limit, sp)
+        ref lk = art.links[link_idx]
+        if lk.has_limits:
+            var cone_lim = lk.q_max if lk.q_max > 0.0 else max(abs(lk.q_min), abs(lk.q_max))
+            var ax = lk.axis.normalized() if lk.axis.length() > 1.0e-9 else Vec3d(0.0, 1.0, 0.0)
+            return (True, ArticSphericalLimit(link_idx, ax, cone_lim, -cone_lim, cone_lim, True, True))
+        return (False, ArticSphericalLimit(link_idx, Vec3d(0.0, 1.0, 0.0), 3.141592653589793, -3.141592653589793, 3.141592653589793, False, False))
+
+    def _project_spherical_link_q(self, mut art: FeatherstoneArticulation, link_idx: Int):
+        """Positional swing-twist projection onto `[0, swing_limit_rad]` x `[twist_min_rad, twist_max_rad]`
+        after q-integration (eliminates drift without injecting kinetic energy, #040)."""
+        var spec_res = self._resolve_spherical_limit_spec(art, link_idx)
+        if not spec_res[0]:
+            return
+        var sp = spec_res[1]
+        var off = art.links[link_idx].q_offset
+        if off + 2 >= len(art.q):
+            return
+        var rv = Vec3d(art.q[off], art.q[off + 1], art.q[off + 2])
+        var q = _rotvec_to_quat_d(rv)
+        var st = _swing_twist_decompose_d(q, sp.twist_axis)
+        var theta_sw = st[0]
+        var phi_tw = st[1]
+        var qs = st[2]
+        var qt = st[3]
+        var changed = False
+        if sp.has_swing_limit and theta_sw > sp.swing_limit_rad + 1.0e-12:
+            var v_sw = Vec3d(qs.x, qs.y, qs.z)
+            var v_len = v_sw.length()
+            if v_len > 1.0e-12:
+                var half_cl = 0.5 * sp.swing_limit_rad
+                var s_cl = det_sin(half_cl) / v_len
+                qs = _QuatD(v_sw.x * s_cl, v_sw.y * s_cl, v_sw.z * s_cl, det_cos(half_cl))
+            else:
+                qs = _QuatD(0.0, 0.0, 0.0, 1.0)
+            changed = True
+        if sp.has_twist_limit and (phi_tw < sp.twist_min_rad - 1.0e-12 or phi_tw > sp.twist_max_rad + 1.0e-12):
+            var phi_cl = max(sp.twist_min_rad, min(sp.twist_max_rad, phi_tw))
+            var half_tw = 0.5 * phi_cl
+            var s_tw = det_sin(half_tw)
+            var a = sp.twist_axis
+            qt = _QuatD(a.x * s_tw, a.y * s_tw, a.z * s_tw, det_cos(half_tw))
+            changed = True
+        if changed:
+            var q_cl = _quat_mul_d(qs, qt)
+            var rv_cl = _quat_to_rotvec_d(q_cl)
+            art.q[off] = rv_cl.x
+            art.q[off + 1] = rv_cl.y
+            art.q[off + 2] = rv_cl.z
+
     def _collect_active_joint_limits(mut self, art: FeatherstoneArticulation, safe_h: Float64) -> Int:
-        """Collects all currently violated or speculatively-crossed (within `safe_h`) 1-DOF joint
-        limits into `self.active_limits` for coupled Delassus resolution (#040)."""
+        """Collects all currently violated or speculatively-crossed (within `safe_h`) 1-DOF and
+        3-DOF `ARTIC_JOINT_SPHERICAL` (`MJ_JNT_BALL`) swing-cone / axial-twist joint limits into
+        `self.active_limits` for coupled passive Delassus resolution (#040)."""
         self.active_limits.clear()
         var n_links = len(art.links)
         for i in range(n_links):
             ref lk = art.links[i]
-            if not lk.has_limits or lk.dof != 1:
-                continue
-            var off = lk.q_offset
-            var qi = art.q[off]
-            var qdi = art.qd[off]
-            var dist_lo = qi - lk.q_min
-            if dist_lo < 0.0 or (dist_lo + safe_h * qdi) < 0.0:
-                var tv_lo = (-dist_lo / safe_h) if dist_lo >= 0.0 else (0.20 * (-dist_lo) / safe_h)
-                self.active_limits.append(ArticulatedJointLimit(i, off, 1.0, dist_lo, qdi, tv_lo, 0.0))
-            var dist_hi = lk.q_max - qi
-            if dist_hi < 0.0 or (dist_hi - safe_h * qdi) < 0.0:
-                var tv_hi = (-dist_hi / safe_h) if dist_hi >= 0.0 else (0.20 * (-dist_hi) / safe_h)
-                self.active_limits.append(ArticulatedJointLimit(i, off, -1.0, dist_hi, -qdi, tv_hi, 0.0))
+            if lk.dof == 1:
+                if not lk.has_limits:
+                    continue
+                var off = lk.q_offset
+                var qi = art.q[off]
+                var qdi = art.qd[off]
+                var dist_lo = qi - lk.q_min
+                if dist_lo < 0.0 or (dist_lo + safe_h * qdi) < 0.0:
+                    var tv_lo = (-dist_lo / safe_h) if dist_lo >= 0.0 else (0.20 * (-dist_lo) / safe_h)
+                    self.active_limits.append(ArticulatedJointLimit(i, off, 1.0, dist_lo, qdi, tv_lo, 0.0, 1, 1.0, 0.0, 0.0))
+                var dist_hi = lk.q_max - qi
+                if dist_hi < 0.0 or (dist_hi - safe_h * qdi) < 0.0:
+                    var tv_hi = (-dist_hi / safe_h) if dist_hi >= 0.0 else (0.20 * (-dist_hi) / safe_h)
+                    self.active_limits.append(ArticulatedJointLimit(i, off, -1.0, dist_hi, -qdi, tv_hi, 0.0, 1, -1.0, 0.0, 0.0))
+            elif lk.joint_type == ARTIC_JOINT_SPHERICAL and lk.dof == 3:
+                var spec_res = self._resolve_spherical_limit_spec(art, i)
+                if not spec_res[0]:
+                    continue
+                var sp = spec_res[1]
+                var off = lk.q_offset
+                if off + 2 >= art.total_dof:
+                    continue
+                var rv = Vec3d(art.q[off], art.q[off + 1], art.q[off + 2])
+                var w = Vec3d(art.qd[off], art.qd[off + 1], art.qd[off + 2])
+                var q_rel = _rotvec_to_quat_d(rv)
+                if q_rel.w < 0.0:
+                    q_rel = _QuatD(-q_rel.x, -q_rel.y, -q_rel.z, -q_rel.w)
+                var a = sp.twist_axis.normalized()
+                var st = _swing_twist_decompose_d(q_rel, a)
+                var theta_sw = st[0]
+                var phi_tw = st[1]
+
+                # 1. Swing-cone unilateral Delassus row: `theta_sw <= swing_limit_rad`
+                if sp.has_swing_limit:
+                    var u_child = _quat_rot_conj_d(q_rel, a)
+                    var cone_dir = a.cross(u_child)
+                    var cone_len = cone_dir.length()
+                    var j_cone = Vec3d()
+                    if cone_len > 1.0e-9:
+                        j_cone = cone_dir * (1.0 / cone_len)
+                    else:
+                        var w_perp = w - a * w.dot(a)
+                        var wp_len = w_perp.length()
+                        if wp_len > 1.0e-9:
+                            j_cone = w_perp * (-1.0 / wp_len)
+                    if j_cone.dot(j_cone) > 0.5:
+                        var dist_sw = sp.swing_limit_rad - theta_sw
+                        var v_sw = j_cone.dot(w)
+                        if (dist_sw < 0.0 and v_sw < 0.0) or (dist_sw >= 0.0 and (dist_sw + safe_h * v_sw) < 0.0):
+                            # Strictly passive target velocity (`tv <= 0.0` => dKE <= 0 always)
+                            var tv_sw = (-dist_sw / safe_h) if dist_sw >= 0.0 else 0.0
+                            self.active_limits.append(
+                                ArticulatedJointLimit(i, off, 1.0, dist_sw, v_sw, tv_sw, 0.0, 3, j_cone.x, j_cone.y, j_cone.z)
+                            )
+
+                # 2. Axial-twist unilateral Delassus rows: `twist_min_rad <= phi_tw <= twist_max_rad`
+                if sp.has_twist_limit:
+                    var qv = Vec3d(q_rel.x, q_rel.y, q_rel.z)
+                    var proj = qv.dot(a)
+                    var denom_tw = q_rel.w * q_rel.w + proj * proj
+                    var j_tw = (
+                        (a * (q_rel.w * q_rel.w) + a.cross(qv) * q_rel.w + qv * proj) * (1.0 / denom_tw)
+                        if denom_tw > 1.0e-6
+                        else a
+                    )
+                    var v_tw = j_tw.dot(w)
+                    var dist_tw_lo = phi_tw - sp.twist_min_rad
+                    if (dist_tw_lo < 0.0 and v_tw < 0.0) or (dist_tw_lo >= 0.0 and (dist_tw_lo + safe_h * v_tw) < 0.0):
+                        var tv_tw_lo = (-dist_tw_lo / safe_h) if dist_tw_lo >= 0.0 else 0.0
+                        self.active_limits.append(
+                            ArticulatedJointLimit(i, off, 1.0, dist_tw_lo, v_tw, tv_tw_lo, 0.0, 3, j_tw.x, j_tw.y, j_tw.z)
+                        )
+                    var dist_tw_hi = sp.twist_max_rad - phi_tw
+                    var v_tw_hi = -v_tw
+                    if (dist_tw_hi < 0.0 and v_tw_hi < 0.0) or (dist_tw_hi >= 0.0 and (dist_tw_hi + safe_h * v_tw_hi) < 0.0):
+                        var tv_tw_hi = (-dist_tw_hi / safe_h) if dist_tw_hi >= 0.0 else 0.0
+                        self.active_limits.append(
+                            ArticulatedJointLimit(i, off, -1.0, dist_tw_hi, v_tw_hi, tv_tw_hi, 0.0, 3, -j_tw.x, -j_tw.y, -j_tw.z)
+                        )
         return len(self.active_limits)
 
     def solve_joint_limits_delassus(
@@ -1128,9 +1424,9 @@ struct FeatherstoneWorkspace(Copyable, Movable):
         pgs_iters: Int = 8,
     ) -> Int:
         """Assembles the exact active joint-limit Delassus block `G_LL = J_L M(q)^{-1} J_L^T`
-        via zero-alloc ABA unit-torque responses, runs unilateral PGS (`lambda_l >= 0`), and
-        applies coupled `delta_qd = M(q)^{-1} J_L^T lambda_L` to ALL DOFs without disturbing
-        contact buffers or warm caches (#040)."""
+        via zero-alloc ABA unit-torque responses (for both 1-DOF and 3-DOF spherical cone/twist
+        limits), runs unilateral PGS (`lambda_l >= 0`), and applies coupled
+        `delta_qd = M(q)^{-1} J_L^T lambda_L` to ALL DOFs without disturbing contact buffers (#040)."""
         var dof = art.total_dof
         if dof == 0 or len(art.links) == 0:
             return 0
@@ -1146,16 +1442,13 @@ struct FeatherstoneWorkspace(Copyable, Movable):
             self.dq_accum[d] = 0.0
         self._ensure_limit_buffers(l_cnt, 0, dof)
         for l in range(l_cnt):
-            var dl = self.active_limits[l].dof_idx
-            var sl = self.active_limits[l].sign
-            self._aba_unit_torque_ws(art, dl, sl)
+            var lim_l = self.active_limits[l]
+            self._aba_unit_limit_ws(art, lim_l)
             var base = l * dof
             for d in range(dof):
                 self.limit_dq[base + d] = self.aba_qdd[d]
             for r in range(l_cnt):
-                var dr = self.active_limits[r].dof_idx
-                var sr = self.active_limits[r].sign
-                var g_rl = sr * self.aba_qdd[dr]
+                var g_rl = _limit_row_dot(self.active_limits[r], self.aba_qdd)
                 if r == l and g_rl < 1.0e-8:
                     g_rl = 1.0 / max(0.05, art.links[self.active_limits[r].link_idx].inertia.mass)
                 self.delassus_ll[r * l_cnt + l] = g_rl
@@ -1316,24 +1609,21 @@ struct FeatherstoneWorkspace(Copyable, Movable):
 
         # 1.25. Assemble active joint-limit Delassus rows G_LL and symmetric cross-blocks G_Lc = G_cL^T (#040)
         for l in range(l_cnt):
-            var dl = self.active_limits[l].dof_idx
-            var sl = self.active_limits[l].sign
-            self._aba_unit_torque_ws(art, dl, sl)
+            var lim_l = self.active_limits[l]
+            self._aba_unit_limit_ws(art, lim_l)
             var base_l = l * dof
             for d in range(dof):
                 self.limit_dq[base_l + d] = self.aba_qdd[d]
             for r in range(l_cnt):
-                var dr = self.active_limits[r].dof_idx
-                var sr = self.active_limits[r].sign
-                var g_rl = sr * self.aba_qdd[dr]
+                var g_rl = _limit_row_dot(self.active_limits[r], self.aba_qdd)
                 if r == l and g_rl < 1.0e-8:
                     g_rl = 1.0 / max(0.05, art.links[self.active_limits[r].link_idx].inertia.mass)
                 self.delassus_ll[r * l_cnt + l] = g_rl
-            # Exact symmetry: (J_c M^{-1} J_l^T)[c, l] == (J_l M^{-1} J_c^T)[l, c] == s_l * contact_dq[c, d_l]
+            # Exact symmetry: (J_c M^{-1} J_l^T)[c, l] == (J_l M^{-1} J_c^T)[l, c] == J_l . contact_dq[c]
             for c in range(k):
-                self.delassus_lcn[l * k + c] = sl * self.contact_dq_n[c * dof + dl]
-                self.delassus_lct1[l * k + c] = sl * self.contact_dq_t1[c * dof + dl]
-                self.delassus_lct2[l * k + c] = sl * self.contact_dq_t2[c * dof + dl]
+                self.delassus_lcn[l * k + c] = _limit_row_dot(lim_l, self.contact_dq_n, c * dof)
+                self.delassus_lct1[l * k + c] = _limit_row_dot(lim_l, self.contact_dq_t1, c * dof)
+                self.delassus_lct2[l * k + c] = _limit_row_dot(lim_l, self.contact_dq_t2, c * dof)
 
         # 1.5. Warm-start PGS impulses from previous substep cache keyed by `(link_idx, link_idx_b / body_slot)`
         var n_prev_warm = len(self.warm_prev_keys)

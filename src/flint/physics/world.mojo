@@ -12,6 +12,7 @@ persistent 24-colouring, `Joint`s + `SixDofMotorJoint`s, Beaufort wave buoyancy 
 OBB/Sphere/Capsule `TriggerVolume` (`TRIGGER_ENTER`, `TRIGGER_STAY`, `TRIGGER_EXIT`),
 and bit-exact `serialize` / `deserialize` snapshots for rollback & PIE.
 """
+from std.atomic import Atomic
 from std.collections import Dict, List
 from std.math import sqrt, abs, isfinite, min, max
 from std.memory import bitcast
@@ -20,7 +21,8 @@ from flint.core.detmath import set_sim_float_mode, det_acos, det_atan, det_sin, 
 from flint.core.ik import angle_axis
 from flint.core.detsort import stable_order, mix64
 from flint.core.serial import BlobWriter, BlobReader, fourcc, float32_bits
-from flint.core.jobs import JobPool
+from flint.core.jobs import JobPool, NO_JOB
+from flint.core.profiler import ZONE_SOLVER
 from flint.core.ecs import run_parallel_ctx
 from flint.app.engine_app import Resource
 from flint.ecs.world import comp_hash64
@@ -1597,6 +1599,7 @@ struct _SubstepHookIsland(Copyable, Movable):
     var ropes: List[Int]
     var tets: List[Int]
     var coupled_slots: List[Int]
+    var work_weight: Int
 
     def __init__(out self):
         self.artics = List[Int]()
@@ -1604,6 +1607,7 @@ struct _SubstepHookIsland(Copyable, Movable):
         self.ropes = List[Int]()
         self.tets = List[Int]()
         self.coupled_slots = List[Int]()
+        self.work_weight = 0
 
 
 @fieldwise_init
@@ -1621,6 +1625,7 @@ struct _SubstepHookIslandState(Movable):
     var env_slots: List[Int]
     var pair_ws: ArticPairWorkspace
     var deferred_wakes: List[_HookDeferredWakeImpulse]
+    var last_worker_slot: Int
 
     def __init__(out self):
         self.np_scratch = _WorldNarrowphaseScratch()
@@ -1629,6 +1634,7 @@ struct _SubstepHookIslandState(Movable):
         self.env_slots = List[Int]()
         self.pair_ws = ArticPairWorkspace()
         self.deferred_wakes = List[_HookDeferredWakeImpulse]()
+        self.last_worker_slot = -1
 
 
 struct _SubstepHookJobShared(Movable):
@@ -1637,6 +1643,10 @@ struct _SubstepHookJobShared(Movable):
     var sbodies_addr: Int
     var islands_addr: Int
     var states_addr: Int
+    var order_addr: Int
+    var pool_addr: Int
+    var n_chunks: Int
+    var next_chunk: Atomic[Int64]
     var sub_h: Float32
     var sub_t: Float32
 
@@ -1647,6 +1657,10 @@ struct _SubstepHookJobShared(Movable):
         sbodies_addr: Int,
         islands_addr: Int,
         states_addr: Int,
+        order_addr: Int,
+        pool_addr: Int,
+        n_chunks: Int,
+        start_chunk: Int,
         sub_h: Float32,
         sub_t: Float32,
     ):
@@ -1655,19 +1669,33 @@ struct _SubstepHookJobShared(Movable):
         self.sbodies_addr = sbodies_addr
         self.islands_addr = islands_addr
         self.states_addr = states_addr
+        self.order_addr = order_addr
+        self.pool_addr = pool_addr
+        self.n_chunks = n_chunks
+        self.next_chunk = Atomic[Int64](Int64(start_chunk))
         self.sub_h = sub_h
         self.sub_t = sub_t
 
 
-def _run_substep_hook_island_job(shared_addr: Int, isl_idx: Int):
+def _run_substep_hook_island_job(shared_addr: Int, chunk_idx: Int):
     ref sh = Pointer[_SubstepHookJobShared, origin=MutAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
     ref world = Pointer[PhysicsWorld, origin=MutAnyOrigin](unsafe_from_address=sh.world_addr)[unsafe_offset=0]
     ref r2s = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=sh.r2s_addr)[unsafe_offset=0]
     ref sbodies = Pointer[SolverBodies, origin=MutAnyOrigin](unsafe_from_address=sh.sbodies_addr)[unsafe_offset=0]
     ref islands = Pointer[List[_SubstepHookIsland], origin=MutAnyOrigin](unsafe_from_address=sh.islands_addr)[unsafe_offset=0]
     ref states = Pointer[List[_SubstepHookIslandState], origin=MutAnyOrigin](unsafe_from_address=sh.states_addr)[unsafe_offset=0]
+    var isl_idx = chunk_idx
+    if sh.order_addr != 0:
+        ref order = Pointer[List[Int], origin=MutAnyOrigin](unsafe_from_address=sh.order_addr)[unsafe_offset=0]
+        if chunk_idx >= 0 and chunk_idx < len(order):
+            isl_idx = order[chunk_idx]
     ref isl = islands[isl_idx]
     ref st = states[isl_idx]
+    if sh.pool_addr != 0:
+        ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=sh.pool_addr)[unsafe_offset=0]
+        st.last_worker_slot = pool.current_thread_index()
+    else:
+        st.last_worker_slot = 0
     st.deferred_wakes.clear()
     if len(isl.artics) > 0:
         world._step_articulations_substep_island(
@@ -1697,12 +1725,21 @@ def _run_substep_hook_island_job(shared_addr: Int, isl_idx: Int):
         )
 
 
+def _run_substep_hook_worker_job(shared_addr: Int, _chunk: Int):
+    """Lock-free dynamic LPT ticket worker for `STAGE_SUBSTEP_HOOK` parallel island fan-out (#037)."""
+    ref sh = Pointer[_SubstepHookJobShared, origin=MutAnyOrigin](unsafe_from_address=shared_addr)[unsafe_offset=0]
+    var k = Int(sh.next_chunk.fetch_add(1))
+    if k >= 0 and k < sh.n_chunks:
+        _run_substep_hook_island_job(shared_addr, k)
+
+
 struct _XpbdSubstepCtx(Movable):
     var world_addr: Int
     var row_to_solver_addr: Int
     var pool_address: Int
     var islands_addr: Int
     var states_addr: Int
+    var order_addr: Int
 
     def __init__(
         out self,
@@ -1711,12 +1748,14 @@ struct _XpbdSubstepCtx(Movable):
         pool_address: Int = 0,
         islands_addr: Int = 0,
         states_addr: Int = 0,
+        order_addr: Int = 0,
     ):
         self.world_addr = world_addr
         self.row_to_solver_addr = row_to_solver_addr
         self.pool_address = pool_address
         self.islands_addr = islands_addr
         self.states_addr = states_addr
+        self.order_addr = order_addr
 
 
 def _world_xpbd_substep_hook(ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t: Float32):
@@ -1741,6 +1780,7 @@ def _world_xpbd_substep_hook(ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t
             world._artic_workspaces.append(FeatherstoneWorkspace())
     var has_pair_isl = False
     for k in range(n_isl):
+        states[k].last_worker_slot = -1
         if len(islands[k].artics) >= 2:
             has_pair_isl = True
             states[k].pair_ws.warm_prev_keys = world._artic_pair_ws.warm_prev_keys.copy()
@@ -1756,17 +1796,60 @@ def _world_xpbd_substep_hook(ctx_addr: Int, sbodies_addr: Int, h: Float32, sub_t
         sbodies_addr,
         ctx.islands_addr,
         ctx.states_addr,
+        ctx.order_addr,
+        ctx.pool_address,
+        n_isl,
+        1,
         h,
         sub_t,
     )
     if ctx.pool_address != 0 and n_isl > 1 and not world.settings.force_serial:
         world._substep_hook_parallel_dispatches += 1
         ref pool = Pointer[JobPool, origin=MutAnyOrigin](unsafe_from_address=ctx.pool_address)[unsafe_offset=0]
-        run_parallel_ctx(pool, n_isl, job_sh, _run_substep_hook_island_job)
-        _ = job_sh.sub_h
+        var job_sh_addr = Int(Pointer(to=job_sh))
+        if pool.allocated() and pool.workers > 0:
+            # LPT-ordered balanced dynamic worker fan-out (#037):
+            # Wake sleeping workers upfront and post independent 1-chunk worker jobs for islands 1..n_isl-1
+            # so every idle worker grabs an island immediately without single-worker starvation or
+            # static-slice imbalance; calling thread runs the heaviest island (0) concurrently and helps drain.
+            pool.rouse()
+            if n_isl <= 64:
+                var handles = List[Int](capacity=n_isl)
+                for _ in range(1, n_isl):
+                    var h_job = pool.create(_run_substep_hook_worker_job, job_sh_addr, 1, ZONE_SOLVER)
+                    if h_job != NO_JOB:
+                        handles.append(h_job)
+                        pool.submit(h_job)
+                _run_substep_hook_island_job(job_sh_addr, 0)
+                for hi in range(len(handles)):
+                    pool.wait(handles[hi])
+                # Fallback drain if any create() returned NO_JOB under extreme job-table pressure
+                while True:
+                    var rem = Int(job_sh.next_chunk.fetch_add(1))
+                    if rem >= n_isl:
+                        break
+                    _run_substep_hook_island_job(job_sh_addr, rem)
+            else:
+                pool.run(_run_substep_hook_island_job, job_sh_addr, n_isl, ZONE_SOLVER)
+        else:
+            for k in range(n_isl):
+                _run_substep_hook_island_job(job_sh_addr, k)
+        var _keep_sh = Int(Pointer(to=job_sh))
+        _ = _keep_sh
     else:
         for k in range(n_isl):
             _run_substep_hook_island_job(Int(Pointer(to=job_sh)), k)
+    var seen_mask: UInt64 = 0
+    var n_workers_used = 0
+    for k in range(n_isl):
+        var ws_id = states[k].last_worker_slot
+        if ws_id >= 0 and ws_id < 64:
+            var bit = UInt64(1) << UInt64(ws_id)
+            if (seen_mask & bit) == 0:
+                seen_mask |= bit
+                n_workers_used += 1
+    if n_workers_used > world._substep_hook_max_workers:
+        world._substep_hook_max_workers = n_workers_used
     # Deterministic post-join drain of deferred sleeping-body impulses & pairwise warm-start cache
     for k in range(n_isl):
         ref dw = states[k].deferred_wakes
@@ -1884,6 +1967,7 @@ struct PhysicsWorld(Resource, Movable):
     var _artic_substep_invocations: Int
     var last_substep_hook_islands: Int
     var _substep_hook_parallel_dispatches: Int
+    var _substep_hook_max_workers: Int
     var last_xpbd_attach_count: Int
 
     def __init__(out self, gravity: Float32 = 9.81):
@@ -1979,6 +2063,7 @@ struct PhysicsWorld(Resource, Movable):
         self._artic_substep_invocations = 0
         self.last_substep_hook_islands = 0
         self._substep_hook_parallel_dispatches = 0
+        self._substep_hook_max_workers = 0
         self.last_xpbd_attach_count = 0
 
     @always_inline
@@ -3077,6 +3162,26 @@ struct PhysicsWorld(Resource, Movable):
         if artic_idx >= 0 and artic_idx < len(self._artic_workspaces):
             self._artic_workspaces[artic_idx].set_actuator_ctrl(act_idx, ctrl)
 
+    def set_articulation_spherical_limit(
+        mut self,
+        artic_idx: Int,
+        link_idx: Int,
+        swing_limit_rad: Float64,
+        twist_min_rad: Float64 = -3.141592653589793,
+        twist_max_rad: Float64 = 3.141592653589793,
+        twist_axis: Vec3d = Vec3d(0.0, 1.0, 0.0),
+        has_swing_limit: Bool = True,
+        has_twist_limit: Bool = True,
+    ):
+        """Registers cone + axial-twist Delassus limits on an `ARTIC_JOINT_SPHERICAL` link (#040)."""
+        if artic_idx >= 0 and artic_idx < len(self.articulations):
+            while len(self._artic_workspaces) <= artic_idx:
+                self._artic_workspaces.append(FeatherstoneWorkspace())
+            self._artic_workspaces[artic_idx].set_spherical_limit(
+                link_idx, swing_limit_rad, twist_min_rad, twist_max_rad,
+                twist_axis, has_swing_limit, has_twist_limit,
+            )
+
     def add_tearable_cloth(mut self, var cloth: TearableCloth) -> Int:
         cloth.rigid_attachments = self._normalize_xpbd_attachments(cloth.rigid_attachments)
         var idx = len(self.tear_cloths)
@@ -3135,6 +3240,17 @@ struct PhysicsWorld(Resource, Movable):
             com_w - live_rot.rotate(cb.local_com)
         ) if cb.local_com.length_squared() > Float32(1.0e-12) else com_w
         return (live_pos, live_rot)
+
+    @always_inline
+    def _body_local_to_solver_com(self, slot: Int, local_pt: Vec3) -> Vec3:
+        """Converts a body collider-origin local point into the solver's live COM +
+        principal-inertia frame: `inertia_rot.conjugate().rotate(local_pt - local_com)` (#037)."""
+        ref cb = self.bodies[slot]
+        var off = local_pt - cb.local_com
+        var has_irot = (
+            abs(cb.inertia_rot.x) + abs(cb.inertia_rot.y) + abs(cb.inertia_rot.z)
+        ) > Float32(1.0e-7)
+        return cb.inertia_rot.conjugate().rotate(off) if has_irot else off
 
     def _gather_xpbd_colliders(
         self,
@@ -3893,19 +4009,18 @@ struct PhysicsWorld(Resource, Movable):
             if not self.tear_cloths[ci].active:
                 continue
             var attached_sb = List[Int]()
-            # Sync body-pinned ClothAnchors against live sub-stepped poses
+            # Sync body-pinned ClothAnchors against live sub-stepped collider-origin frames (#037)
             for ai in range(len(self.tear_cloths[ci].anchors)):
                 var bid = self.tear_cloths[ci].anchors[ai].body_id
                 if bid >= 0:
                     var slot = self.find_slot_by_id(bid)
                     if slot >= 0 and slot < len(self.bodies) and self.bodies[slot].active:
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
-                        var bp = sbodies.center(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].pos
-                        var bq = sbodies.orientation(sbi) if (sbi >= 0 and sbi < sbodies.count) else self.bodies[slot].rot
-                        self.tear_cloths[ci].anchors[ai].world_pos = bp + bq.rotate(self.tear_cloths[ci].anchors[ai].local_offset)
+                        var a_fr = self._live_body_frame(slot, sbi, sbodies)
+                        self.tear_cloths[ci].anchors[ai].world_pos = a_fr[0] + a_fr[1].rotate(self.tear_cloths[ci].anchors[ai].local_offset)
                         if sbi >= 0:
                             attached_sb.append(sbi)
-            # Prepare live attachments (preserving persistent local_anchor for static bodies)
+            # Prepare live attachments in solver COM + principal-inertia frame (preserving persistent local_anchor, #037)
             var orig_atts = self.tear_cloths[ci].rigid_attachments.copy()
             for ri in range(len(self.tear_cloths[ci].rigid_attachments)):
                 var bid = self.tear_cloths[ci].rigid_attachments[ri].body_id
@@ -3915,6 +4030,9 @@ struct PhysicsWorld(Resource, Movable):
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
                         if sbi >= 0 and sbi < sbodies.count:
                             self.tear_cloths[ci].rigid_attachments[ri].solver_body = sbi
+                            self.tear_cloths[ci].rigid_attachments[ri].local_anchor = (
+                                self._body_local_to_solver_com(slot, orig_atts[ri].local_anchor)
+                            )
                             attached_sb.append(sbi)
                         else:
                             self.tear_cloths[ci].rigid_attachments[ri].local_anchor = (
@@ -3989,6 +4107,7 @@ struct PhysicsWorld(Resource, Movable):
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
                         if sbi >= 0 and sbi < sbodies.count:
                             rope_atts[ai].solver_body = sbi
+                            rope_atts[ai].local_anchor = self._body_local_to_solver_com(slot, rope_atts[ai].local_anchor)
                             attached_sb_r.append(sbi)
                         else:
                             rope_atts[ai].local_anchor = (
@@ -4053,6 +4172,9 @@ struct PhysicsWorld(Resource, Movable):
                         var sbi = row_to_solver[slot] if slot < len(row_to_solver) else -1
                         if sbi >= 0 and sbi < sbodies.count:
                             self.tet_meshes[ti].attachments[ai].solver_body = sbi
+                            self.tet_meshes[ti].attachments[ai].local_anchor = (
+                                self._body_local_to_solver_com(slot, orig_tet_atts[ai].local_anchor)
+                            )
                             attached_sb.append(sbi)
                         else:
                             self.tet_meshes[ti].attachments[ai].local_anchor = (
@@ -8770,6 +8892,7 @@ struct PhysicsWorld(Resource, Movable):
         var xpbd_attach_bodies = List[Int]()
         var hook_islands = List[_SubstepHookIsland]()
         var hook_states = List[_SubstepHookIslandState]()
+        var hook_order = List[Int]()
         self.last_substep_hook_islands = 0
         self.last_xpbd_attach_count = 0
         if has_substep_hook:
@@ -9077,12 +9200,22 @@ struct PhysicsWorld(Resource, Movable):
                     var it = hook_items[i]
                     if it.kind == _HOOK_ITEM_ARTIC:
                         hook_islands[isl_id].artics.append(it.index)
+                        hook_islands[isl_id].work_weight += (
+                            max(1, self.articulations[it.index].total_dof) * 8
+                            + len(self.articulations[it.index].colliders) * 4
+                        )
                     elif it.kind == _HOOK_ITEM_CLOTH:
                         hook_islands[isl_id].cloths.append(it.index)
+                        hook_islands[isl_id].work_weight += max(1, len(self.tear_cloths[it.index].position))
                     elif it.kind == _HOOK_ITEM_ROPE:
                         hook_islands[isl_id].ropes.append(it.index)
+                        hook_islands[isl_id].work_weight += max(1, len(self.tear_ropes[it.index].position))
                     else:
                         hook_islands[isl_id].tets.append(it.index)
+                        hook_islands[isl_id].work_weight += (
+                            max(1, len(self.tet_meshes[it.index].tets)) * 4
+                            + len(self.tet_meshes[it.index].position)
+                        )
                     ref cslots = item_coupled_slots[i]
                     for ci_s in range(len(cslots)):
                         var cs_val = cslots[ci_s]
@@ -9093,7 +9226,24 @@ struct PhysicsWorld(Resource, Movable):
                                 break
                         if not dup:
                             hook_islands[isl_id].coupled_slots.append(cs_val)
-                self.last_substep_hook_islands = len(hook_islands)
+                # Build deterministic LPT (heaviest-first) dispatch order so heavy articulation/deformable
+                # islands launch first across workers without starving tail workers (#037)
+                var n_hi = len(hook_islands)
+                hook_order = List[Int](capacity=n_hi)
+                for ii in range(n_hi):
+                    hook_order.append(ii)
+                for ii in range(1, n_hi):
+                    var key_idx = hook_order[ii]
+                    var key_w = hook_islands[key_idx].work_weight
+                    var jj = ii - 1
+                    while jj >= 0 and (
+                        hook_islands[hook_order[jj]].work_weight < key_w
+                        or (hook_islands[hook_order[jj]].work_weight == key_w and hook_order[jj] > key_idx)
+                    ):
+                        hook_order[jj + 1] = hook_order[jj]
+                        jj -= 1
+                    hook_order[jj + 1] = key_idx
+                self.last_substep_hook_islands = n_hi
                 self.last_xpbd_attach_count = len(xpbd_attach_bodies)
 
         var xpbd_ctx = _XpbdSubstepCtx(
@@ -9102,6 +9252,7 @@ struct PhysicsWorld(Resource, Movable):
             pool_address,
             Int(Pointer(to=hook_islands)) if len(hook_islands) > 0 else 0,
             Int(Pointer(to=hook_states)) if len(hook_states) > 0 else 0,
+            Int(Pointer(to=hook_order)) if len(hook_order) > 0 else 0,
         )
         var solve_res: SolveResult
         if len(s6_indices) == 0:
@@ -9145,6 +9296,7 @@ struct PhysicsWorld(Resource, Movable):
         _ = len(row_to_solver)
         _ = len(hook_islands)
         _ = len(hook_states)
+        _ = len(hook_order)
 
         # 9. Write back integrated poses & velocities to bodies (post-CCD velocity already resolved in solver!)
         for si in range(len(awake_slots)):

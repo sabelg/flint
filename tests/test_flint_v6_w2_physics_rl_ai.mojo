@@ -56,7 +56,10 @@ from flint.core.serial import BlobReader, BlobWriter
 from flint.ecs.world import World
 from flint.ml.diff_physics import (
     DiffPhysParams,
+    FS_SHAC_CKPT_OFF_ABA_BASE,
+    FS_SHAC_CKPT_SCRATCH_STRIDE,
     FS_SHAC_MAX_DOFS,
+    FS_SHAC_OBS_DIM,
     GpuShacTrainer,
     fit_physics_from_trajectory_featherstone,
     fit_physics_from_trajectory_gpu,
@@ -102,7 +105,12 @@ from flint.nav.plugin import (
     mark_convex_volume_on_streaming_cache,
 )
 from flint.nav.streaming_cache import StreamingNavConfig, StreamingNavTileCache
-from flint.physics.featherstone import ArticulatedContact, FeatherstoneWorkspace
+from flint.physics.featherstone import (
+    ArticulatedContact,
+    FeatherstoneWorkspace,
+    _rotvec_to_quat_d,
+    _swing_twist_decompose_d,
+)
 from flint.physics.aero6dof import Aero6DofConfig, Aero6DofControls, Aero6DofState
 from flint.physics.articulated_asset import (
     ArticulatedJoint,
@@ -187,8 +195,8 @@ from flint.physics.world import (
     TARGET_WAKE,
     TARGET_WATER,
 )
-from flint.physics.xpbd import ChainCollider
-from flint.physics.xpbd_tear import TearableCloth, TearableGrappleRope, TetMesh
+from flint.physics.xpbd import ChainCollider, RigidAttachment
+from flint.physics.xpbd_tear import ClothAnchor, TearableCloth, TearableGrappleRope, TetMesh
 from flint.scene.transform_hierarchy import LocalTransform
 from flint.traversal.parkour import PARKOUR_NONE, PARKOUR_VAULT, PARKOUR_WALL_RUN_LEFT, ParkourProbeResult, ParkourSolver
 from flint.traversal.plugin import TraversalPlugin
@@ -3840,6 +3848,354 @@ def test_v19c_cutover() raises:
     print("[PASS] v19-C Cutover: Swept-AABB Coupling & Parallel Disjoint STAGE_SUBSTEP_HOOK (#037), Full Multi-Joint/Stiffness/Actuator/Tendon MJCF (#040) & GPU SDF Chunk Count SharedGpuBuffer (#075)")
 
 
+def _build_v20c_six_island_world(mut pw: PhysicsWorld) raises:
+    pw.settings.substeps = 4
+    _ = pw.add_box(Vec3(50.0, -0.5, 0.0), Vec3(120.0, 0.5, 25.0), Float32(0.0))
+    # 6 spatially disjoint islands with heterogeneous workloads (heavy 6-link chains, 6x6 cloths, light 1-link pendulums)
+    for ii in range(6):
+        var cx = Float64(ii * 25)
+        if ii % 3 == 0:
+            # Heavy 6-link articulated chain
+            var art = FeatherstoneArticulation("v20_chain_" + String(ii))
+            art.base_pos = Vec3d(cx, 3.0, 0.0)
+            for li in range(6):
+                var ptj = SpatialTransform(Mat3d.identity(), Vec3d(0.0, -0.35 if li > 0 else 0.0, 0.0))
+                var lk = ArticulationLink(
+                    "l" + String(li), li - 1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+                    ptj, SpatialInertia(1.5, Vec3d(0.0, -0.18, 0.0), Mat3d.diag(0.12, 0.12, 0.12)),
+                )
+                lk.damping = 0.15
+                _ = art.add_link(lk^)
+                art.colliders.append(ArticulationCollider(li, 0.14, Vec3d(0.0, -0.18, 0.0), 0.1, 0.5, ARTIC_COLLIDER_SPHERE))
+            art.q[0] = 0.25
+            _ = pw.add_articulation(art^)
+        elif ii % 3 == 1:
+            # 6x6 TearableCloth + colliding sphere
+            var cl = TearableCloth.create_banner(Vec3(Float32(cx), 2.4, 0.0), Float32(1.2), Float32(1.2), 6, 6, Float32(0.20))
+            _ = pw.add_tearable_cloth(cl^)
+            var sp = pw.add_sphere(Vec3(Float32(cx) + Float32(0.4), 2.6, 0.0), Float32(0.2), Float32(1.0))
+            pw.bodies[sp].linear_vel = Vec3(Float32(0.0), Float32(-2.5), Float32(0.0))
+        else:
+            # Light 1-link pendulum
+            var art_l = FeatherstoneArticulation("v20_pend_" + String(ii))
+            art_l.base_pos = Vec3d(cx, 1.8, 0.0)
+            var lk_l = ArticulationLink(
+                "bob", -1, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+                SpatialTransform(), SpatialInertia(1.5, Vec3d(0.0, -0.4, 0.0), Mat3d.diag(0.15, 0.15, 0.15)),
+            )
+            lk_l.damping = 0.1
+            _ = art_l.add_link(lk_l^)
+            art_l.colliders.append(ArticulationCollider(0, 0.2, Vec3d(0.0, -0.4, 0.0), 0.1, 0.5, ARTIC_COLLIDER_SPHERE))
+            art_l.q[0] = -0.3
+            _ = pw.add_articulation(art_l^)
+    pw.rebuild_broadphase()
+
+
+def test_v20c_cutover() raises:
+    # =========================================================================
+    # 1. #045: Full-Chain 108-D GPU SHAC, Scratch-Backed ABA6 Adjoint & Complete FD Verification
+    # =========================================================================
+    assert_equal(FS_SHAC_OBS_DIM, GYM_V2_3DOF_OBS_DIM, "#045: FS_SHAC_OBS_DIM must equal full-chain GYM_V2_3DOF_OBS_DIM (108)")
+    assert_equal(FS_SHAC_OBS_DIM, 108)
+    assert_true(
+        FS_SHAC_CKPT_SCRATCH_STRIDE > FS_SHAC_CKPT_OFF_ABA_BASE,
+        "#045: ckpt_scratch must include global per-env ABA forward/adjoint workspace slice",
+    )
+
+    var cols42 = List[BatchedColliderSpec]()
+    cols42.append(BatchedColliderSpec.ground_plane(Float32(0.0), Float32(0.85)))
+    var w42 = GpuFeatherstoneBatchedWorld(
+        num_envs=4,
+        num_dofs=14,
+        colliders=cols42,
+        dt=Float32(0.01),
+        substeps=2,
+        use_free_base=True,
+        target_vx=Float32(1.0),
+        ball_joints=True,
+    )
+    for j in range(14):
+        var b = j // 4
+        var k = j % 4
+        w42.parent_idx[j] = Float32(-1) if k == 0 else Float32(j - 1)
+        w42.link_len[j] = Float32(0.22)
+        w42.link_mass[j] = Float32(2.0)
+        w42.joint_kp[j] = Float32(25.0)
+        w42.joint_kd[j] = Float32(2.5)
+        if k == 0:
+            w42.link_offset[j * 3 + 0] = Float32(-0.2) if (b % 2 == 0) else Float32(0.2)
+            w42.link_offset[j * 3 + 2] = Float32(-0.15) if (b < 2) else Float32(0.15)
+    var q_tilt = Quat.from_axis_angle(Vec3(Float32(0.3), Float32(0.7), Float32(-0.2)).normalized(), Float32(0.18))
+    for env_i in range(w42.num_envs):
+        w42.root_pos[env_i * 3 + 0] = Float32(0.15)
+        w42.root_pos[env_i * 3 + 1] = Float32(1.35)
+        w42.root_pos[env_i * 3 + 2] = Float32(-0.10)
+        w42.root_quat[env_i * 4 + 0] = q_tilt.x
+        w42.root_quat[env_i * 4 + 1] = q_tilt.y
+        w42.root_quat[env_i * 4 + 2] = q_tilt.z
+        w42.root_quat[env_i * 4 + 3] = q_tilt.w
+        w42.root_vel[env_i * 3 + 0] = Float32(0.45)
+        w42.root_vel[env_i * 3 + 1] = Float32(-0.15)
+        w42.root_vel[env_i * 3 + 2] = Float32(0.20)
+        w42.root_angvel[env_i * 3 + 0] = Float32(0.12)
+        w42.root_angvel[env_i * 3 + 1] = Float32(-0.18)
+        w42.root_angvel[env_i * 3 + 2] = Float32(0.09)
+        for d in range(42):
+            w42.q[env_i * 42 + d] = Float32(0.05) * Float32((d % 5) - 2)
+            w42.qd[env_i * 42 + d] = Float32(0.04) * Float32((d % 3) - 1)
+    var act42 = List[Float32](capacity=42)
+    for d in range(42):
+        act42.append(Float32(0.12) * Float32((d % 4) - 1))
+
+    # Complete central FD verification covering ALL 139 variables (42 act + 42 q + 42 qd + 13 root pos/vel/angvel/quat)
+    var fd42_full = verify_fs_aba6_adjoint_fd(w42, act42)
+    assert_true(fd42_full[2], "#045: 42-DOF ABA6 adjoint must pass full FD check (q, qd, tau, root_pos, root_vel, root_quat, root_angvel)")
+    assert_true(fd42_full[0] < Float32(0.03), "#045: 42-DOF action max rel err must be < 3%")
+    assert_true(fd42_full[1] > Float32(0.99), "#045: 42-DOF full 139-var cosine similarity must exceed 0.99")
+
+    var gpu_ctx20 = try_create_max_context()
+    if gpu_ctx20:
+        ref ctx20 = gpu_ctx20.value()
+        # Live GPU 108-D SHAC checkpointed + scratch-backed ABA6 adjoint FD verification on 42-DOF humanoid
+        var fd42_gpu = verify_fs_shac_gpu_adjoint_fd(ctx20, w42, horizon=6, checkpoint_stride=3)
+        assert_true(fd42_gpu[2], "#045: 108-D 42-DOF live GPU SHAC scratch-backed adjoint must match central FD")
+        assert_true(fd42_gpu[1] > Float32(0.995), "#045: 108-D 42-DOF live GPU SHAC cosine similarity must exceed 0.995")
+        # Full-chain 108-D SHAC training step with d_critic bootstrapping
+        var shac42 = GpuShacTrainer(horizon=6, target_vx=Float32(1.0))
+        var res42 = shac42.train_featherstone_gpu(
+            ctx20, w42, steps=5, lr=Float32(0.02), checkpoint_stride=3, critic_weight=Float32(0.1),
+        )
+        assert_equal(len(res42.policy_params), fs_shac_policy_param_count(42))
+        assert_true(isfinite(res42.initial_loss) and isfinite(res42.final_loss))
+        assert_true(res42.final_loss < res42.initial_loss, "#045: 108-D 42-DOF GPU SHAC must reduce loss on live GPU")
+
+    # =========================================================================
+    # 2. #037: Off-COM `RigidAttachment` Coupling (Cloth/Rope/Tet) & Balanced `STAGE_SUBSTEP_HOOK`
+    # =========================================================================
+    # 2a. Off-COM + rotated-`inertia_rot` body with ClothAnchor, Cloth RigidAttachment, Rope RigidAttachment & TetMesh attachment
+    var pw_com = PhysicsWorld(gravity=Float32(0.0))
+    pw_com.settings.substeps = 4
+    var local_com = Vec3(Float32(0.45), Float32(-0.25), Float32(0.20))
+    var irot = Quat.from_axis_angle(Vec3(Float32(0.0), Float32(0.0), Float32(1.0)), Float32(0.55))
+    var brot = Quat.from_axis_angle(Vec3(Float32(0.0), Float32(1.0), Float32(0.0)), Float32(0.40))
+
+    # Body 0: TearableCloth attached right at `local_com` (zero lever arm => pure translation, ZERO spurious torque!)
+    var b_cl = pw_com.add_box(Vec3(0.0, 2.0, 0.0), Vec3(0.5, 0.5, 0.5), Float32(2.0))
+    pw_com.bodies[b_cl].rot = brot
+    pw_com.bodies[b_cl].local_com = local_com
+    pw_com.bodies[b_cl].inertia_rot = irot
+    var b_cl_id = pw_com.bodies[b_cl].id
+    var com_w0 = pw_com.bodies[b_cl].pos + brot.rotate(local_com)
+    var cl_off = TearableCloth.create_banner(com_w0 + Vec3(Float32(0.5), Float32(0.0), Float32(0.0)), Float32(0.6), Float32(0.6), 2, 2, Float32(0.3))
+    cl_off.gravity = Float32(0.0)
+    cl_off.anchors.clear()
+    for pi in range(len(cl_off.inv_mass)):
+        cl_off.inv_mass[pi] = Float32(1.0)
+    # Pin particle 1 via ClothAnchor at non-zero local_offset (to verify `_live_body_frame` world_pos!)
+    var anch_off = Vec3(Float32(0.15), Float32(0.30), Float32(-0.10))
+    cl_off.anchors.append(ClothAnchor(1, b_cl_id, Vec3(), anch_off, True))
+    cl_off.inv_mass[1] = Float32(0.0)
+    # Couple particle 0 via dynamic RigidAttachment at `local_anchor = local_com` (live COM!)
+    cl_off.attach_to_rigid_body(0, -1, local_com, compliance=Float32(0.0001), body_id=b_cl_id)
+    var cl_idx = pw_com.add_tearable_cloth(cl_off^)
+
+    # Body 1: TearableGrappleRope attached at `local_com + (0, 0.6, 0)` pulled along +X => pure torque around live COM!
+    var b_rp = pw_com.add_box(Vec3(12.0, 2.0, 0.0), Vec3(0.5, 0.5, 0.5), Float32(2.0))
+    pw_com.bodies[b_rp].rot = brot
+    pw_com.bodies[b_rp].local_com = local_com
+    pw_com.bodies[b_rp].inertia_rot = irot
+    var b_rp_id = pw_com.bodies[b_rp].id
+    var rp_local_att = local_com + Vec3(Float32(0.0), Float32(0.6), Float32(0.0))
+    var rp_anchor_w = pw_com.bodies[b_rp].pos + brot.rotate(rp_local_att)
+    var rp_off = TearableGrappleRope.create_between(
+        rp_anchor_w + Vec3(Float32(0.5), Float32(0.0), Float32(0.0)),
+        rp_anchor_w + Vec3(Float32(1.5), Float32(0.0), Float32(0.0)),
+        4, Float32(0.04), pin_start=False, pin_end=True,
+    )
+    rp_off.gravity = Float32(0.0)
+    rp_off.attach_rigid_body(0, b_rp_id, rp_local_att, compliance=Float32(0.0001))
+    var rp_idx = pw_com.add_tearable_rope(rp_off^)
+
+    # Body 2: TetMesh attached right at `local_com` (zero lever arm => pure translation, ZERO spurious torque!)
+    var b_tm = pw_com.add_box(Vec3(24.0, 2.0, 0.0), Vec3(0.5, 0.5, 0.5), Float32(2.0))
+    pw_com.bodies[b_tm].rot = brot
+    pw_com.bodies[b_tm].local_com = local_com
+    pw_com.bodies[b_tm].inertia_rot = irot
+    var b_tm_id = pw_com.bodies[b_tm].id
+    var com_w2 = pw_com.bodies[b_tm].pos + brot.rotate(local_com)
+    var tm_off = TetMesh.create_box_grid(com_w2 + Vec3(Float32(0.6), Float32(0.0), Float32(0.0)), Vec3(0.4, 0.4, 0.4), 1, 1, 1, Float32(1.0), Float32(1.0e4), Float32(0.3))
+    tm_off.gravity = Float32(0.0)
+    tm_off.attachments.append(RigidAttachment(0, -1, local_com, Float32(0.0001), Float32(0.0), b_tm_id))
+    var tm_idx = pw_com.add_tet_mesh(tm_off^)
+
+    pw_com.rebuild_broadphase()
+    pw_com.step(Float32(1.0 / 60.0))
+
+    # Verify Body 0 (cloth at COM): linear velocity along +X, ZERO spurious angular velocity, exact ClothAnchor world_pos, preserved local_anchor
+    assert_true(pw_com.bodies[b_cl].linear_vel.x > Float32(0.05), "#037: cloth RigidAttachment at live COM must pull body along +X")
+    assert_true(
+        pw_com.bodies[b_cl].angular_vel.length() < Float32(1.0e-3),
+        "#037: cloth RigidAttachment at live COM must induce ZERO spurious off-COM torque",
+    )
+    var expected_cl_anch = pw_com.bodies[b_cl].pos + pw_com.bodies[b_cl].rot.rotate(anch_off)
+    var actual_cl_anch = pw_com.tear_cloths[cl_idx].anchors[0].world_pos
+    assert_true(
+        (actual_cl_anch - expected_cl_anch).length() < Float32(0.02),
+        "#037: ClothAnchor.world_pos must track exact _live_body_frame collider origin + rot * local_offset",
+    )
+    assert_true(
+        (pw_com.tear_cloths[cl_idx].rigid_attachments[0].local_anchor - local_com).length() < Float32(1.0e-5),
+        "#037: cloth persistent local_anchor must be restored after substep",
+    )
+
+    # Verify Body 1 (rope above COM pulled +X): torque r x F = (0,+0.6,0) x (+Fx,0,0) = (0,0,-0.6*Fx) => negative angular_vel.z!
+    assert_true(pw_com.bodies[b_rp].linear_vel.x > Float32(0.05), "#037: rope RigidAttachment must pull off-COM body along +X")
+    assert_true(
+        pw_com.bodies[b_rp].angular_vel.z < Float32(-0.05),
+        "#037: rope RigidAttachment above live COM pulled +X must induce negative-Z torque around live COM",
+    )
+    assert_true(
+        (pw_com.tear_ropes[rp_idx].rigid_attachments[0].local_anchor - rp_local_att).length() < Float32(1.0e-5),
+        "#037: rope persistent local_anchor must be preserved after substep",
+    )
+
+    # Verify Body 2 (tet mesh at COM): linear velocity along +X, ZERO spurious angular velocity, preserved local_anchor
+    assert_true(pw_com.bodies[b_tm].linear_vel.x > Float32(0.05), "#037: TetMesh RigidAttachment at live COM must pull body along +X")
+    assert_true(
+        pw_com.bodies[b_tm].angular_vel.length() < Float32(1.0e-3),
+        "#037: TetMesh RigidAttachment at live COM must induce ZERO spurious off-COM torque",
+    )
+    assert_true(
+        (pw_com.tet_meshes[tm_idx].attachments[0].local_anchor - local_com).length() < Float32(1.0e-5),
+        "#037: TetMesh persistent local_anchor must be restored after substep",
+    )
+
+    # 2b. Balanced STAGE_SUBSTEP_HOOK parallel worker utilization across 6 heterogeneous disjoint islands
+    var pw_s6 = PhysicsWorld(gravity=Float32(9.81))
+    var pw_p6 = PhysicsWorld(gravity=Float32(9.81))
+    _build_v20c_six_island_world(pw_s6)
+    _build_v20c_six_island_world(pw_p6)
+    var hook_pool = JobPool()
+    _ = hook_pool.start(4)
+    for _ in range(4):
+        pw_s6.step(Float32(1.0 / 60.0), 0)
+        pw_p6.step(Float32(1.0 / 60.0), Int(Pointer(to=hook_pool)))
+    hook_pool.stop()
+    assert_equal(pw_p6.last_substep_hook_islands, 6, "#037: 6 disjoint heterogeneous hook islands must stay independent")
+    assert_equal(pw_p6._substep_hook_parallel_dispatches, 16, "#037: parallel STAGE_SUBSTEP_HOOK must dispatch all 4*4 substeps")
+    assert_true(
+        pw_p6._substep_hook_max_workers >= 2,
+        "#037: STAGE_SUBSTEP_HOOK must utilize multiple concurrent workers without single-worker starvation",
+    )
+    for ai in range(len(pw_s6.articulations)):
+        for d in range(len(pw_s6.articulations[ai].q)):
+            assert_equal(
+                bitcast[DType.uint64](pw_s6.articulations[ai].q[d]),
+                bitcast[DType.uint64](pw_p6.articulations[ai].q[d]),
+                "#037: balanced LPT STAGE_SUBSTEP_HOOK must preserve bit-identical articulation q",
+            )
+
+    # =========================================================================
+    # 3. #040: 3-DOF Spherical (`ARTIC_JOINT_SPHERICAL` / `MJ_JNT_BALL`) Delassus Cone/Twist Limits
+    # =========================================================================
+    # 3a. Swing-cone limit + strict energy passivity on 2-link spherical chain
+    var sph_art = FeatherstoneArticulation("v20_spherical")
+    var sl0 = ArticulationLink(
+        "shoulder", -1, ARTIC_JOINT_SPHERICAL, Vec3d(0.0, 1.0, 0.0),
+        SpatialTransform(), SpatialInertia(2.0, Vec3d(0.0, 0.3, 0.0), Mat3d.diag(0.25, 0.12, 0.25)),
+    )
+    var sl1 = ArticulationLink(
+        "forearm", 0, ARTIC_JOINT_REVOLUTE, Vec3d(0.0, 0.0, 1.0),
+        SpatialTransform(Mat3d.identity(), Vec3d(0.0, 0.5, 0.0)),
+        SpatialInertia(1.2, Vec3d(0.0, 0.25, 0.0), Mat3d.diag(0.10, 0.05, 0.10)),
+    )
+    _ = sph_art.add_link(sl0^)
+    _ = sph_art.add_link(sl1^)
+
+    var sph_ws = FeatherstoneWorkspace()
+    var cone_lim = 0.45
+    var tw_min = -0.35
+    var tw_max = 0.35
+    sph_ws.set_spherical_limit(0, cone_lim, tw_min, tw_max, Vec3d(0.0, 1.0, 0.0))
+
+    # Drive spherical joint rapidly into swing cone boundary (zero gravity, zero damping)
+    sph_art.qd[0] = 0.0
+    sph_art.qd[1] = 0.0
+    sph_art.qd[2] = 6.0
+    var e_sw_init = sph_art.total_energy(Vec3d())
+    var max_sw_seen = 0.0
+    for _ in range(40):
+        var e_before = sph_art.total_energy(Vec3d())
+        sph_ws.step_articulation_ws(sph_art, 0.005, Vec3d(), use_step_ext=False, substeps=1)
+        var e_after = sph_art.total_energy(Vec3d())
+        assert_true(e_after <= e_before + 1.0e-5, "#040: spherical cone Delassus limit must be strictly passive (no energy gain)")
+        var st_cur = _swing_twist_decompose_d(
+            _rotvec_to_quat_d(Vec3d(sph_art.q[0], sph_art.q[1], sph_art.q[2])), Vec3d(0.0, 1.0, 0.0)
+        )
+        if st_cur[0] > max_sw_seen:
+            max_sw_seen = st_cur[0]
+    assert_true(sph_ws.limit_rows_solved > 0, "#040: spherical swing-cone Delassus limit rows must activate")
+    assert_true(max_sw_seen <= cone_lim + 2.0e-3, "#040: spherical swing angle must stay inside swing_limit_rad cone")
+    assert_true(sph_art.total_energy(Vec3d()) <= e_sw_init + 1.0e-5, "#040: total energy after cone arrest must not exceed initial energy")
+
+    # 3b. Positive & negative axial-twist limits (`twist_min_rad`, `twist_max_rad`) + strict energy passivity
+    for tw_sign in range(2):
+        sph_art.q[0] = 0.20; sph_art.q[1] = 0.0; sph_art.q[2] = 0.0; sph_art.q[3] = 0.0
+        sph_art.qd[0] = 0.0
+        sph_art.qd[1] = 8.0 if tw_sign == 0 else -8.0
+        sph_art.qd[2] = 0.0
+        sph_art.qd[3] = 0.0
+        var e_tw_init = sph_art.total_energy(Vec3d())
+        for _ in range(40):
+            var e_b = sph_art.total_energy(Vec3d())
+            sph_ws.step_articulation_ws(sph_art, 0.005, Vec3d(), use_step_ext=False, substeps=1)
+            var e_a = sph_art.total_energy(Vec3d())
+            assert_true(e_a <= e_b + 1.0e-5, "#040: spherical axial-twist Delassus limit must be strictly passive")
+            var st_tw = _swing_twist_decompose_d(
+                _rotvec_to_quat_d(Vec3d(sph_art.q[0], sph_art.q[1], sph_art.q[2])), Vec3d(0.0, 1.0, 0.0)
+            )
+            assert_true(
+                st_tw[1] >= tw_min - 2.0e-3 and st_tw[1] <= tw_max + 2.0e-3,
+                "#040: spherical axial twist must stay strictly within [twist_min_rad, twist_max_rad]",
+            )
+        assert_true(sph_art.total_energy(Vec3d()) <= e_tw_init + 1.0e-5, "#040: axial twist arrest must be passive")
+
+    # 3c. Automatic MJCF `<joint type="ball" limited="true" range="0 0.5"/>` enforcement via PhysicsWorld
+    var ball_xml = """<mujoco model="v20c_ball_limit">
+  <compiler angle="radian"/>
+  <worldbody>
+    <body name="pend" pos="0 2 0">
+      <joint name="ball0" type="ball" limited="true" range="0 0.5"/>
+      <inertial pos="0 -0.4 0" mass="2.0" diaginertia="0.2 0.1 0.2"/>
+      <geom name="bob" type="sphere" pos="0 -0.4 0" size="0.15"/>
+    </body>
+  </worldbody>
+</mujoco>"""
+    var ball_model = MjcfModel.parse(ball_xml)
+    var pw_ball = PhysicsWorld(gravity=Float32(0.0))
+    pw_ball.settings.substeps = 4
+    var ball_art_h = MjcfArticulation.build_featherstone(pw_ball, ball_model, ground=False)
+    var bs = ball_art_h.featherstone_slot
+    pw_ball.articulations[bs].qd[0] = 7.0
+    pw_ball.articulations[bs].qd[1] = 0.0
+    pw_ball.articulations[bs].qd[2] = 5.0
+    for _ in range(15):
+        pw_ball.step(Float32(1.0 / 60.0))
+    var q_ball_v = Vec3d(
+        pw_ball.articulations[bs].q[0],
+        pw_ball.articulations[bs].q[1],
+        pw_ball.articulations[bs].q[2],
+    )
+    var st_ball = _swing_twist_decompose_d(
+        _rotvec_to_quat_d(q_ball_v), pw_ball.articulations[bs].links[0].axis
+    )
+    assert_true(st_ball[0] <= 0.505, "#040: MJCF limited ball joint swing angle must be bounded within 0.5 rad cone via Delassus")
+    assert_true(abs(st_ball[1]) <= 0.505, "#040: MJCF limited ball joint axial twist must be bounded within +/-0.5 rad via Delassus")
+    assert_true(pw_ball._artic_workspaces[bs].limit_rows_solved > 0, "#040: MJCF ball joint must emit active Delassus limit rows")
+
+    print("[PASS] v20-C Cutover: 108-D GPU SHAC & Scratch-Backed Adjoint (#045), Off-COM RigidAttachment & Balanced Hook Workers (#037) & Spherical Delassus Cone/Twist Limits (#040)")
+
+
 def main() raises:
     test_pillar1_island_parallel_and_colored_joints()
     test_pillar1_polyhedral_narrowphase_split_bvh_and_ccd()
@@ -3864,4 +4220,5 @@ def main() raises:
     test_v17c_cutover()
     test_v18c_cutover()
     test_v19c_cutover()
-    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (23/23)")
+    test_v20c_cutover()
+    print("ALL FLINT V6 W2 PHYSICS/RL/AI TESTS PASSED (24/24)")

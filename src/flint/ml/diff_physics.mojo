@@ -33,6 +33,7 @@ from flint.ml.flintgym import (
     BatchedColliderSpec,
     GYM_FS_JOINT_BALL_3DOF,
     GYM_FS_JOINT_REVOLUTE,
+    GYM_V2_3DOF_OBS_DIM,
     GpuFeatherstoneBatchedWorld,
     _inv_spd3,
     _qmul_f32,
@@ -1807,8 +1808,8 @@ def _fs_sysid_eval_loss(
         qd_cur[d] = world.qd[d]
 
     var _ia = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var _u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var _di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var _aba_ws_buf = List[Float32](length=FS_ABA_WS_STRIDE, fill=Float32(0.0))
+    var _aba_ws = FP(unsafe_from_address=Int(_aba_ws_buf.unsafe_ptr()))
     var _rpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -1821,10 +1822,6 @@ def _fs_sysid_eval_loss(
     var _jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var _pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var _as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _ar = StaticTuple[Float32, 6](fill=Float32(0.0))
 
     var loss = Float32(0.0)
@@ -1846,8 +1843,8 @@ def _fs_sysid_eval_loss(
             cols_p, par_p, len_p, mass_p, axis_p, off_p, kp_p, kd_p, jt_p, jq_p,
             rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, act_s,
             ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz, oq, oqd,
-            _ia, _u, _di, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
-            _pq, _wq, _vs, _as, _ar,
+            _ia, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
+            _ar, _aba_ws,
         )
         rx = ox; ry = oy; rz = oz
         rqx = oqx; rqy = oqy; rqz = oqz; rqw = oqw
@@ -1864,6 +1861,7 @@ def _fs_sysid_eval_loss(
                 var eq = q_cur[d] - obs_traj[ob + 6 + d]
                 loss += eq * eq * inv_h
 
+    _ = len(_aba_ws_buf)
     _ = len(cols_local); _ = len(mass_local); _ = len(kp_local); _ = len(kd_local)
     _ = len(world.parent_idx); _ = len(world.link_len); _ = len(world.joint_axis)
     _ = len(world.link_offset); _ = len(world.joint_type); _ = len(world.joint_q_off)
@@ -2028,6 +2026,7 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
     var sub_root = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_ROOT)
     var sub_q = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_Q)
     var sub_qd = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_QD)
+    var aba_ws = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_ABA_BASE)
 
     var pb = s * 4
     var pm = _clamp(params.unsafe_offset(pb + 0).unsafe_load(), Float32(0.2), Float32(4.0))
@@ -2071,8 +2070,6 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
         qd_cur[d] = init_state.unsafe_offset(13 + nd + d).unsafe_load()
 
     var _c_ia = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var _c_u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var _c_di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _c_rx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_ry = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_rz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -2085,10 +2082,6 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
     var _c_jx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_jy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_jz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var _c_pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _c_wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _c_vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var _c_as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _c_ar = StaticTuple[Float32, 6](fill=Float32(0.0))
 
     # Pass 1: Forward checkpointed rollout & trajectory loss evaluation
@@ -2116,8 +2109,8 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
             joint_type, joint_q_off,
             rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, act_s,
             ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz, oq, oqd,
-            _c_ia, _c_u, _c_di, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
-            _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_pq, _c_wq, _c_vs, _c_as, _c_ar,
+            _c_ia, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+            _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_ar, aba_ws,
         )
         rx = ox; ry = oy; rz = oz
         rqx = oqx; rqy = oqy; rqz = oqz; rqw = oqw
@@ -2198,8 +2191,8 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
                 srvx, srvy, srvz, srwx, srwy, srwz, qk, qdk, act_k,
                 rx_n, ry_n, rz_n, rqx_n, rqy_n, rqz_n, rqw_n,
                 rvx_n, rvy_n, rvz_n, rwx_n, rwy_n, rwz_n, q_n, qd_n,
-                _c_ia, _c_u, _c_di, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
-                _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_pq, _c_wq, _c_vs, _c_as, _c_ar,
+                _c_ia, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+                _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_ar, aba_ws,
             )
             _fs_store_root13(seg_root, k + 1, rx_n, ry_n, rz_n, rqx_n, rqy_n, rqz_n, rqw_n, rvx_n, rvy_n, rvz_n, rwx_n, rwy_n, rwz_n)
             for d in range(nd):
@@ -2253,7 +2246,7 @@ def _fs_sysid_adjoint_adam_gpu_kernel(
                 next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
                 next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz,
                 next_gq, next_gqd, g_act_unused, g_params,
-                sub_root, sub_q, sub_qd,
+                sub_root, sub_q, sub_qd, aba_ws,
                 pm, Float32(0.0),
             )
             g_rx = next_grx; g_ry = next_gry; g_rz = next_grz
@@ -2493,21 +2486,21 @@ def fit_physics_from_trajectory_gpu(
 # ===========================================================================
 
 comptime FS_SHAC_MAX_DOFS: Int = 48
-comptime FS_SHAC_OBS_DIM: Int = 16
+comptime FS_SHAC_OBS_DIM: Int = GYM_V2_3DOF_OBS_DIM  # 108 (12 root pose/vel/angvel + 48 q + 48 qd, #045)
 comptime FS_SHAC_HID_DIM: Int = 16
 comptime FS_SHAC_MAX_CKPTS: Int = 16
 comptime FS_SHAC_MAX_SEG: Int = 8
 comptime FS_SHAC_MAX_SUBSTEPS: Int = 8
 comptime _FS_BOX_BETA: Float32 = 16.0
-comptime FS_SHAC_CRITIC_W1: Int = FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM  # 256
+comptime FS_SHAC_CRITIC_W1: Int = FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM  # 1728
 comptime FS_SHAC_CRITIC_B1: Int = FS_SHAC_HID_DIM                    # 16
 comptime FS_SHAC_CRITIC_W2: Int = FS_SHAC_HID_DIM                    # 16
-comptime FS_SHAC_CRITIC_PARAMS: Int = FS_SHAC_CRITIC_W1 + FS_SHAC_CRITIC_B1 + FS_SHAC_CRITIC_W2 + 1  # 289
+comptime FS_SHAC_CRITIC_PARAMS: Int = FS_SHAC_CRITIC_W1 + FS_SHAC_CRITIC_B1 + FS_SHAC_CRITIC_W2 + 1  # 1761
 comptime FS_SHAC_MAX_POLICY_PARAMS: Int = (
     FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM + FS_SHAC_HID_DIM + FS_SHAC_MAX_DOFS * FS_SHAC_HID_DIM + FS_SHAC_MAX_DOFS
-)  # 1088
+)  # 2560
 
-# Per-env / per-start global device checkpoint scratch layout (supports up to 48 DOFs without register pressure, #045)
+# Per-env / per-start global device checkpoint + ABA adjoint workspace layout (zero ~16-24 KB/thread stack spills, #045)
 comptime FS_SHAC_CKPT_OFF_CK_ROOT: Int = 0
 comptime FS_SHAC_CKPT_OFF_CK_Q: Int = FS_SHAC_CKPT_OFF_CK_ROOT + FS_SHAC_MAX_CKPTS * 13
 comptime FS_SHAC_CKPT_OFF_CK_QD: Int = FS_SHAC_CKPT_OFF_CK_Q + FS_SHAC_MAX_CKPTS * FS_SHAC_MAX_DOFS
@@ -2519,7 +2512,29 @@ comptime FS_SHAC_CKPT_OFF_SEG_HID: Int = FS_SHAC_CKPT_OFF_SEG_ACT + FS_SHAC_MAX_
 comptime FS_SHAC_CKPT_OFF_SUB_ROOT: Int = FS_SHAC_CKPT_OFF_SEG_HID + FS_SHAC_MAX_SEG * FS_SHAC_HID_DIM
 comptime FS_SHAC_CKPT_OFF_SUB_Q: Int = FS_SHAC_CKPT_OFF_SUB_ROOT + FS_SHAC_MAX_SUBSTEPS * 13
 comptime FS_SHAC_CKPT_OFF_SUB_QD: Int = FS_SHAC_CKPT_OFF_SUB_Q + FS_SHAC_MAX_SUBSTEPS * FS_SHAC_MAX_DOFS
-comptime FS_SHAC_CKPT_SCRATCH_STRIDE: Int = FS_SHAC_CKPT_OFF_SUB_QD + FS_SHAC_MAX_SUBSTEPS * FS_SHAC_MAX_DOFS
+comptime FS_SHAC_CKPT_OFF_ABA_BASE: Int = FS_SHAC_CKPT_OFF_SUB_QD + FS_SHAC_MAX_SUBSTEPS * FS_SHAC_MAX_DOFS
+
+# Per-env ABA forward/adjoint scratch slice inside `ckpt_scratch` (at `FS_SHAC_CKPT_OFF_ABA_BASE`)
+comptime FS_ABA_WS_OFF_U_SP: Int = 0
+comptime FS_ABA_WS_OFF_D_INV: Int = FS_ABA_WS_OFF_U_SP + FS_SHAC_MAX_DOFS * 18
+comptime FS_ABA_WS_OFF_PAR_Q: Int = FS_ABA_WS_OFF_D_INV + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_W_Q: Int = FS_ABA_WS_OFF_PAR_Q + FS_SHAC_MAX_DOFS * 4
+comptime FS_ABA_WS_OFF_V_SP: Int = FS_ABA_WS_OFF_W_Q + FS_SHAC_MAX_DOFS * 4
+comptime FS_ABA_WS_OFF_A_SP: Int = FS_ABA_WS_OFF_V_SP + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_C_SP: Int = FS_ABA_WS_OFF_A_SP + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_IA: Int = FS_ABA_WS_OFF_C_SP + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_PA: Int = FS_ABA_WS_OFF_IA + FS_SHAC_MAX_DOFS * 21
+comptime FS_ABA_WS_OFF_U_VEC: Int = FS_ABA_WS_OFF_PA + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_A_CLAMP: Int = FS_ABA_WS_OFF_U_VEC + FS_SHAC_MAX_DOFS * 3
+comptime FS_ABA_WS_OFF_BAR_PA: Int = FS_ABA_WS_OFF_A_CLAMP + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_BAR_U: Int = FS_ABA_WS_OFF_BAR_PA + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_BAR_A: Int = FS_ABA_WS_OFF_BAR_U + FS_SHAC_MAX_DOFS * 3
+comptime FS_ABA_WS_OFF_BAR_TAU: Int = FS_ABA_WS_OFF_BAR_A + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_BAR_V: Int = FS_ABA_WS_OFF_BAR_TAU + FS_SHAC_MAX_DOFS * 3
+comptime FS_ABA_WS_OFF_BAR_F: Int = FS_ABA_WS_OFF_BAR_V + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_OFF_F_TOT: Int = FS_ABA_WS_OFF_BAR_F + FS_SHAC_MAX_DOFS * 6
+comptime FS_ABA_WS_STRIDE: Int = FS_ABA_WS_OFF_F_TOT + FS_SHAC_MAX_DOFS * 6
+comptime FS_SHAC_CKPT_SCRATCH_STRIDE: Int = FS_SHAC_CKPT_OFF_ABA_BASE + FS_ABA_WS_STRIDE
 
 
 @always_inline
@@ -2624,23 +2639,67 @@ def _fs_batched_col_sdf_smooth_fwd(
 
 
 @always_inline
-def _fs_extract_obs_16(
-    ry: Float32, rvx: Float32, rvy: Float32, rvz: Float32,
+def _fs_extract_obs_108(
+    rx: Float32, ry: Float32, rz: Float32,
+    rqx: Float32, rqy: Float32, rqz: Float32, rqw: Float32,
+    rvx: Float32, rvy: Float32, rvz: Float32,
+    rwx: Float32, rwy: Float32, rwz: Float32,
     q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     nd: Int,
     target_vx: Float32,
 ) -> StaticTuple[Float32, FS_SHAC_OBS_DIM]:
+    """Full-chain 108-D (`GYM_V2_3DOF_OBS_DIM`) differentiable observation covering root position,
+    orientation (`root_quat`), linear/angular velocity (`root_vel`, `root_angvel`), and ALL active
+    `q`/`qd` DOFs up to `FS_SHAC_MAX_DOFS = 48` (#045)."""
     var o = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
     o[0] = (ry - Float32(0.95)) * Float32(2.0)
     o[1] = (rvx - target_vx) * Float32(0.5)
     o[2] = rvy * Float32(0.5)
     o[3] = rvz * Float32(0.5)
-    for j in range(6):
+    o[4] = rqx
+    o[5] = rqy
+    o[6] = rqz
+    o[7] = rqw
+    o[8] = rwx * Float32(0.2)
+    o[9] = rwy * Float32(0.2)
+    o[10] = rwz * Float32(0.2)
+    o[11] = (rx + Float32(0.5) * rz) * Float32(0.1)
+    for j in range(FS_SHAC_MAX_DOFS):
         if j < nd:
-            o[4 + j] = q[j]
-            o[10 + j] = qd[j] * Float32(0.2)
+            o[12 + j] = q[j]
+            o[60 + j] = qd[j] * Float32(0.2)
     return o
+
+
+@always_inline
+def _fs_obs_108_vjp(
+    g_obs: StaticTuple[Float32, FS_SHAC_OBS_DIM],
+    nd: Int,
+    mut g_rx: Float32, mut g_ry: Float32, mut g_rz: Float32,
+    mut g_rqx: Float32, mut g_rqy: Float32, mut g_rqz: Float32, mut g_rqw: Float32,
+    mut g_rvx: Float32, mut g_rvy: Float32, mut g_rvz: Float32,
+    mut g_rwx: Float32, mut g_rwy: Float32, mut g_rwz: Float32,
+    mut g_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    mut g_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+):
+    """Exact linear VJP of `_fs_extract_obs_108` backpropagating through all 108 channels (#045)."""
+    g_ry += g_obs[0] * Float32(2.0)
+    g_rvx += g_obs[1] * Float32(0.5)
+    g_rvy += g_obs[2] * Float32(0.5)
+    g_rvz += g_obs[3] * Float32(0.5)
+    g_rqx += g_obs[4]
+    g_rqy += g_obs[5]
+    g_rqz += g_obs[6]
+    g_rqw += g_obs[7]
+    g_rwx += g_obs[8] * Float32(0.2)
+    g_rwy += g_obs[9] * Float32(0.2)
+    g_rwz += g_obs[10] * Float32(0.2)
+    g_rx += g_obs[11] * Float32(0.1)
+    g_rz += g_obs[11] * Float32(0.05)
+    for j in range(nd):
+        g_q[j] += g_obs[12 + j]
+        g_qd[j] += g_obs[60 + j] * Float32(0.2)
 
 
 @always_inline
@@ -2753,8 +2812,6 @@ def _fs_aba6_smooth_forward_and_cache(
     mut q_o: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut qd_o: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut out_IA_root: StaticTuple[Float32, 21],
-    out_U_sp: Pointer[Float32, MutUntrackedOrigin],
-    out_D_inv: Pointer[Float32, MutUntrackedOrigin],
     mut out_r_par_x: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut out_r_par_y: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut out_r_par_z: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
@@ -2767,12 +2824,9 @@ def _fs_aba6_smooth_forward_and_cache(
     mut out_jpx: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut out_jpy: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut out_jpz: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
-    out_par_q: Pointer[Float32, MutUntrackedOrigin],
-    out_w_q: Pointer[Float32, MutUntrackedOrigin],
-    out_v_sp: Pointer[Float32, MutUntrackedOrigin],
-    out_a_sp: Pointer[Float32, MutUntrackedOrigin],
     mut out_a_root: StaticTuple[Float32, 6],
     mut out_qdd_raw: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
+    aba_ws: FP,
 ):
     """Exact 6-DOF smooth-contact 6x6 Spatial Featherstone ABA forward step matching `flintgym.mojo`
     1:1 (full `root_quat` + `root_angvel` 6-DOF free base, 1-DOF revolute & 3-DOF `GYM_FS_JOINT_BALL_3DOF`
@@ -2807,10 +2861,16 @@ def _fs_aba6_smooth_forward_and_cache(
         bias_root[3] - f_root_ext[3], bias_root[4] - f_root_ext[4], bias_root[5] - f_root_ext[5],
     )
 
-    var c_sp = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var IA = stack_allocation[FS_SHAC_MAX_DOFS * 21, Float32]()
-    var pA = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var u_vec = stack_allocation[FS_SHAC_MAX_DOFS * 3, Float32]()
+    var out_U_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_U_SP)
+    var out_D_inv = aba_ws.unsafe_offset(FS_ABA_WS_OFF_D_INV)
+    var out_par_q = aba_ws.unsafe_offset(FS_ABA_WS_OFF_PAR_Q)
+    var out_w_q = aba_ws.unsafe_offset(FS_ABA_WS_OFF_W_Q)
+    var out_v_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_V_SP)
+    var out_a_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_A_SP)
+    var c_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_C_SP)
+    var IA = aba_ws.unsafe_offset(FS_ABA_WS_OFF_IA)
+    var pA = aba_ws.unsafe_offset(FS_ABA_WS_OFF_PA)
+    var u_vec = aba_ws.unsafe_offset(FS_ABA_WS_OFF_U_VEC)
     for z in range(nl * 6):
         c_sp.unsafe_offset(z).unsafe_store(Float32(0.0))
         pA.unsafe_offset(z).unsafe_store(Float32(0.0))
@@ -3080,7 +3140,7 @@ def _fs_aba6_smooth_forward_and_cache(
         a_root = _solve_spd6(IA_root, neg_pA_root)
     out_a_root = a_root
 
-    var a_clamped = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var a_clamped = aba_ws.unsafe_offset(FS_ABA_WS_OFF_A_CLAMP)
     for z in range(nl * 6):
         a_clamped.unsafe_offset(z).unsafe_store(Float32(0.0))
     for j in range(nl):
@@ -3249,22 +3309,23 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
     mut next_gqd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut g_act: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut accum_g_params: StaticTuple[Float32, 4],
+    aba_ws: FP,
     mass_scale_val: Float32 = Float32(1.0),
     act_reg: Float32 = Float32(0.02),
 ):
     """Exact O(N) coupled 6-DOF 6x6 Spatial Featherstone ABA adjoint with full `root_quat` /
     `root_angvel` VJPs, `GYM_FS_JOINT_BALL_3DOF` 3-DOF spherical joints, exact `dIA/dq`
-    spatial inertia rotation derivatives, and (when `COMPUTE_PARAMS=True`) analytic
-    parameter-adjoint accumulation `(g_mass_scale, g_fric, g_kp, g_kd)`."""
-    # Re-evaluate factored ABA state at step k
+    spatial inertia rotation derivatives, global `aba_ws` scratch (zero ~16 KB/thread stack spills),
+    and (when `COMPUTE_PARAMS=True`) analytic parameter-adjoint accumulation `(g_mass_scale, g_fric, g_kp, g_kd)` (#045)."""
+    # Re-evaluate factored ABA state at step k using per-env global device `aba_ws` slice
     var rx_tmp = Float32(0.0); var ry_tmp = Float32(0.0); var rz_tmp = Float32(0.0)
     var rqx_tmp = st_rqx; var rqy_tmp = st_rqy; var rqz_tmp = st_rqz; var rqw_tmp = st_rqw
     var rvx_tmp = Float32(0.0); var rvy_tmp = Float32(0.0); var rvz_tmp = Float32(0.0)
     var rwx_tmp = Float32(0.0); var rwy_tmp = Float32(0.0); var rwz_tmp = Float32(0.0)
     var q_tmp = st_q; var qd_tmp = st_qd
     var IA_root = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var U_sp = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var D_inv = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var U_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_U_SP)
+    var D_inv = aba_ws.unsafe_offset(FS_ABA_WS_OFF_D_INV)
     var r_par_x = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var r_par_y = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var r_par_z = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -3277,10 +3338,10 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
     var jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var par_q = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var w_q = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var v_sp = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var a_sp = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var par_q = aba_ws.unsafe_offset(FS_ABA_WS_OFF_PAR_Q)
+    var w_q = aba_ws.unsafe_offset(FS_ABA_WS_OFF_W_Q)
+    var v_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_V_SP)
+    var a_sp = aba_ws.unsafe_offset(FS_ABA_WS_OFF_A_SP)
     var a_root = StaticTuple[Float32, 6](fill=Float32(0.0))
     var qdd_raw = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     _fs_aba6_smooth_forward_and_cache(
@@ -3291,8 +3352,8 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
         st_rvx, st_rvy, st_rvz, st_rwx, st_rwy, st_rwz, st_q, st_qd, st_act,
         rx_tmp, ry_tmp, rz_tmp, rqx_tmp, rqy_tmp, rqz_tmp, rqw_tmp,
         rvx_tmp, rvy_tmp, rvz_tmp, rwx_tmp, rwy_tmp, rwz_tmp, q_tmp, qd_tmp,
-        IA_root, U_sp, D_inv, r_par_x, r_par_y, r_par_z, ax_wx, ax_wy, ax_wz,
-        epx, epy, epz, jpx, jpy, jpz, par_q, w_q, v_sp, a_sp, a_root, qdd_raw,
+        IA_root, r_par_x, r_par_y, r_par_z, ax_wx, ax_wy, ax_wz,
+        epx, epy, epz, jpx, jpy, jpz, a_root, qdd_raw, aba_ws,
     )
 
     # Integration adjoint seeds with exact clamp-mask VJPs (`q` in ±3.14, `qd` in ±25, `qdd` in ±150)
@@ -3338,8 +3399,8 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
     next_grwx = g_rwxn; next_grwy = g_rwyn; next_grwz = g_rwzn
 
     # Factored ABA Adjoint Pass 2': backward accumulation of `bar_pA_root` & `bar_pA[j]` from `(g_aroot, g_qdd)`
-    var bar_pA = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var bar_u = stack_allocation[FS_SHAC_MAX_DOFS * 3, Float32]()
+    var bar_pA = aba_ws.unsafe_offset(FS_ABA_WS_OFF_BAR_PA)
+    var bar_u = aba_ws.unsafe_offset(FS_ABA_WS_OFF_BAR_U)
     for z in range(nl * 6):
         bar_pA.unsafe_offset(z).unsafe_store(Float32(0.0))
     for z in range(nl * 3):
@@ -3435,8 +3496,8 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
         )
         bar_a_root = _solve_spd6(IA_root, neg_bp)
 
-    var bar_a = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var bar_tau = stack_allocation[FS_SHAC_MAX_DOFS * 3, Float32]()
+    var bar_a = aba_ws.unsafe_offset(FS_ABA_WS_OFF_BAR_A)
+    var bar_tau = aba_ws.unsafe_offset(FS_ABA_WS_OFF_BAR_TAU)
     for z in range(nl * 6):
         bar_a.unsafe_offset(z).unsafe_store(Float32(0.0))
     for z in range(nl * 3):
@@ -3531,9 +3592,9 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
     var g_th_x = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var g_th_y = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var g_th_z = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var bar_v = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var bar_f = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var f_tot = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
+    var bar_v = aba_ws.unsafe_offset(FS_ABA_WS_OFF_BAR_V)
+    var bar_f = aba_ws.unsafe_offset(FS_ABA_WS_OFF_BAR_F)
+    var f_tot = aba_ws.unsafe_offset(FS_ABA_WS_OFF_F_TOT)
     for z in range(nl * 6):
         bar_v.unsafe_offset(z).unsafe_store(Float32(0.0))
         bar_f.unsafe_offset(z).unsafe_store(Float32(0.0))
@@ -3776,14 +3837,43 @@ def _fs_aba6_smooth_step_adjoint_core[COMPUTE_PARAMS: Bool](
             g_lm_j = grav_dot - dyn_dot / max(Float32(0.05), lm)
         if jtype == GYM_FS_JOINT_BALL_3DOF and qoff + 2 < nd:
             # Rotate world `bar_tau`, `th`, and `bv_j[0..2] + g_wj` into parent frame for 3-DOF ball joint
-            var bt_l = _qrot_f32(
-                -pqx_l, -pqy_l, -pqz_l, pqw_l,
-                bar_tau.unsafe_offset(b3 + 0).unsafe_load(),
-                bar_tau.unsafe_offset(b3 + 1).unsafe_load(),
-                bar_tau.unsafe_offset(b3 + 2).unsafe_load(),
-            )
+            var btw0 = bar_tau.unsafe_offset(b3 + 0).unsafe_load()
+            var btw1 = bar_tau.unsafe_offset(b3 + 1).unsafe_load()
+            var btw2 = bar_tau.unsafe_offset(b3 + 2).unsafe_load()
+            var bt_l = _qrot_f32(-pqx_l, -pqy_l, -pqz_l, pqw_l, btw0, btw1, btw2)
             var th_l = _qrot_f32(-pqx_l, -pqy_l, -pqz_l, pqw_l, thx, thy, thz)
-            var bv_l = _qrot_f32(-pqx_l, -pqy_l, -pqz_l, pqw_l, bv_j[0] + g_wj_x, bv_j[1] + g_wj_y, bv_j[2] + g_wj_z)
+            var bvw0 = bv_j[0] + g_wj_x
+            var bvw1 = bv_j[1] + g_wj_y
+            var bvw2 = bv_j[2] + g_wj_z
+            var bv_l = _qrot_f32(-pqx_l, -pqy_l, -pqz_l, pqw_l, bvw0, bvw1, bvw2)
+            # Exact parent-frame orientation (`par_q`) VJPs for 3-DOF ball joint (#045):
+            #   1. `tau_w = R(par_q) * tau_loc`     -> `shift_th += tau_w x bar_tau_w`
+            #   2. `w_j   = R(par_q) * qd_loc`      -> `shift_th += w_j x (bv_j[0..2] + g_wj)`
+            #   3. `al    = R(par_q)^T * aw_clamped` -> `shift_th += (R(par_q) * g_qdd_loc) x aw_clamped`
+            var tau_l0 = kp * (st_act[qoff + 0] - st_q[qoff + 0]) - kd * st_qd[qoff + 0]
+            var tau_l1 = kp * (st_act[qoff + 1] - st_q[qoff + 1]) - kd * st_qd[qoff + 1]
+            var tau_l2 = kp * (st_act[qoff + 2] - st_q[qoff + 2]) - kd * st_qd[qoff + 2]
+            var tau_w = _qrot_f32(pqx_l, pqy_l, pqz_l, pqw_l, tau_l0, tau_l1, tau_l2)
+            var aw_u = _qrot_f32(pqx_l, pqy_l, pqz_l, pqw_l, qdd_raw[qoff + 0], qdd_raw[qoff + 1], qdd_raw[qoff + 2])
+            var aw_c0 = _clamp(aw_u[0], Float32(-150.0), Float32(150.0))
+            var aw_c1 = _clamp(aw_u[1], Float32(-150.0), Float32(150.0))
+            var aw_c2 = _clamp(aw_u[2], Float32(-150.0), Float32(150.0))
+            var gal_w = _qrot_f32(pqx_l, pqy_l, pqz_l, pqw_l, g_qdd[qoff + 0], g_qdd[qoff + 1], g_qdd[qoff + 2])
+            shift_thx += (
+                (tau_w[1] * btw2 - tau_w[2] * btw1)
+                + (wjy * bvw2 - wjz * bvw1)
+                + (gal_w[1] * aw_c2 - gal_w[2] * aw_c1)
+            )
+            shift_thy += (
+                (tau_w[2] * btw0 - tau_w[0] * btw2)
+                + (wjz * bvw0 - wjx * bvw2)
+                + (gal_w[2] * aw_c0 - gal_w[0] * aw_c2)
+            )
+            shift_thz += (
+                (tau_w[0] * btw1 - tau_w[1] * btw0)
+                + (wjx * bvw1 - wjy * bvw0)
+                + (gal_w[0] * aw_c1 - gal_w[1] * aw_c0)
+            )
             for c_k in range(3):
                 var bt_c = bt_l[0] if c_k == 0 else (bt_l[1] if c_k == 1 else bt_l[2])
                 var th_c = th_l[0] if c_k == 0 else (th_l[1] if c_k == 1 else th_l[2])
@@ -3912,8 +4002,6 @@ def _fs_aba6_smooth_multistep_forward(
     mut out_q: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut out_qd: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut c_ia_root: StaticTuple[Float32, 21],
-    c_u: Pointer[Float32, MutUntrackedOrigin],
-    c_dinv: Pointer[Float32, MutUntrackedOrigin],
     mut c_rpx: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut c_rpy: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut c_rpz: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
@@ -3926,11 +4014,8 @@ def _fs_aba6_smooth_multistep_forward(
     mut c_jpx: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut c_jpy: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
     mut c_jpz: StaticTuple[Float32, FS_SHAC_MAX_DOFS],
-    c_pquat: Pointer[Float32, MutUntrackedOrigin],
-    c_wquat: Pointer[Float32, MutUntrackedOrigin],
-    c_vspat: Pointer[Float32, MutUntrackedOrigin],
-    c_aspat: Pointer[Float32, MutUntrackedOrigin],
     mut c_aroot: StaticTuple[Float32, 6],
+    aba_ws: FP,
 ):
     """Multi-substep 6-DOF ABA forward integration honoring `world.substeps > 1` (`sub_h = h / n_sub`, #045)."""
     var nsub = max(1, min(FS_SHAC_MAX_SUBSTEPS, n_sub))
@@ -3949,8 +4034,8 @@ def _fs_aba6_smooth_multistep_forward(
             cx, cy, cz, cqx, cqy, cqz, cqw, cvx, cvy, cvz, cwx, cwy, cwz, cq, cqd, act,
             out_rx, out_ry, out_rz, out_rqx, out_rqy, out_rqz, out_rqw,
             out_rvx, out_rvy, out_rvz, out_rwx, out_rwy, out_rwz, out_q, out_qd,
-            c_ia_root, c_u, c_dinv, c_rpx, c_rpy, c_rpz, c_axx, c_axy, c_axz,
-            c_epx, c_epy, c_epz, c_jpx, c_jpy, c_jpz, c_pquat, c_wquat, c_vspat, c_aspat, c_aroot, _qdd_raw,
+            c_ia_root, c_rpx, c_rpy, c_rpz, c_axx, c_axy, c_axz,
+            c_epx, c_epy, c_epz, c_jpx, c_jpy, c_jpz, c_aroot, _qdd_raw, aba_ws,
         )
         cx = out_rx; cy = out_ry; cz = out_rz
         cqx = out_rqx; cqy = out_rqy; cqz = out_rqz; cqw = out_rqw
@@ -4002,11 +4087,12 @@ def _fs_aba6_smooth_multistep_adjoint_core[COMPUTE_PARAMS: Bool](
     sub_root_buf: FP,
     sub_q_buf: FP,
     sub_qd_buf: FP,
+    aba_ws: FP,
     mass_scale_val: Float32 = Float32(1.0),
     act_reg: Float32 = Float32(0.02),
 ):
     """Exact reverse-mode multi-substep 6-DOF ABA adjoint honoring `world.substeps > 1` using
-    external global checkpoint scratch buffers (`sub_root_buf`, `sub_q_buf`, `sub_qd_buf`)
+    external global checkpoint & ABA scratch buffers (`sub_root_buf`, `sub_q_buf`, `sub_qd_buf`, `aba_ws`)
     for zero register-pressure spills up to `FS_SHAC_MAX_DOFS = 48` (#045)."""
     var nsub = max(1, min(FS_SHAC_MAX_SUBSTEPS, n_sub))
     if nsub <= 1:
@@ -4020,7 +4106,7 @@ def _fs_aba6_smooth_multistep_adjoint_core[COMPUTE_PARAMS: Bool](
             g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
             next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
             next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz,
-            next_gq, next_gqd, g_act, accum_g_params, mass_scale_val, act_reg,
+            next_gq, next_gqd, g_act, accum_g_params, aba_ws, mass_scale_val, act_reg,
         )
         return
 
@@ -4034,10 +4120,8 @@ def _fs_aba6_smooth_multistep_adjoint_core[COMPUTE_PARAMS: Bool](
         sub_q_buf.unsafe_offset(d).unsafe_store(st_q[d])
         sub_qd_buf.unsafe_offset(d).unsafe_store(st_qd[d])
 
-    # Forward replay intermediate substep starting states
+    # Forward replay intermediate substep starting states (using global `aba_ws`, zero stack allocs)
     var _ia = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var _u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var _di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _rpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -4050,10 +4134,6 @@ def _fs_aba6_smooth_multistep_adjoint_core[COMPUTE_PARAMS: Bool](
     var _jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var _pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var _as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _ar = StaticTuple[Float32, 6](fill=Float32(0.0))
 
     var cur_q = st_q
@@ -4076,8 +4156,8 @@ def _fs_aba6_smooth_multistep_adjoint_core[COMPUTE_PARAMS: Bool](
             srx, sry, srz, srqx, srqy, srqz, srqw, srvx, srvy, srvz, srwx, srwy, srwz,
             cur_q, cur_qd, st_act,
             ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz, oq, oqd,
-            _ia, _u, _di, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
-            _pq, _wq, _vs, _as, _ar, _qdd_raw_m,
+            _ia, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
+            _ar, _qdd_raw_m, aba_ws,
         )
         _fs_store_root13(sub_root_buf, si + 1, ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz)
         var base_o = (si + 1) * FS_SHAC_MAX_DOFS
@@ -4127,7 +4207,7 @@ def _fs_aba6_smooth_multistep_adjoint_core[COMPUTE_PARAMS: Bool](
             cur_grvx, cur_grvy, cur_grvz, cur_grwx, cur_grwy, cur_grwz, cur_gq, cur_gqd,
             nxt_grx, nxt_gry, nxt_grz, nxt_grqx, nxt_grqy, nxt_grqz, nxt_grqw,
             nxt_grvx, nxt_grvy, nxt_grvz, nxt_grwx, nxt_grwy, nxt_grwz,
-            nxt_gq, nxt_gqd, sub_g_act, accum_g_params, mass_scale_val, sub_reg,
+            nxt_gq, nxt_gqd, sub_g_act, accum_g_params, aba_ws, mass_scale_val, sub_reg,
         )
         for d in range(nd):
             g_act[d] += sub_g_act[d]
@@ -4185,6 +4265,7 @@ def _fs_aba6_smooth_step_adjoint(
     sub_root_buf: FP,
     sub_q_buf: FP,
     sub_qd_buf: FP,
+    aba_ws: FP,
     act_reg: Float32 = Float32(0.02),
     n_sub: Int = 1,
 ):
@@ -4199,7 +4280,7 @@ def _fs_aba6_smooth_step_adjoint(
         g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
         next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
         next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz,
-        next_gq, next_gqd, g_act, unused_gp, sub_root_buf, sub_q_buf, sub_qd_buf,
+        next_gq, next_gqd, g_act, unused_gp, sub_root_buf, sub_q_buf, sub_qd_buf, aba_ws,
         Float32(1.0), act_reg,
     )
 
@@ -4261,6 +4342,7 @@ def verify_fs_aba6_adjoint_fd(
     var g_act = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var sub_scratch = List[Float32](length=FS_SHAC_CKPT_SCRATCH_STRIDE, fill=Float32(0.0))
     var sub_base = FP(unsafe_from_address=Int(sub_scratch.unsafe_ptr()))
+    var aba_ws = sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_ABA_BASE)
     _fs_aba6_smooth_step_adjoint(
         nl, nd, h, Float32(1.0), use_fb, ncols,
         cols_p, par_p, len_p, mass_p, axis_p, off_p, kp_p, kd_p, jt_p, jq_p,
@@ -4271,13 +4353,11 @@ def verify_fs_aba6_adjoint_fd(
         sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_ROOT),
         sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_Q),
         sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_QD),
+        aba_ws,
         act_reg=Float32(0.0), n_sub=n_sub,
     )
-    _ = len(sub_scratch)
 
     var _ia = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var _u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var _di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _rpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -4290,10 +4370,6 @@ def verify_fs_aba6_adjoint_fd(
     var _jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var _pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var _as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _ar = StaticTuple[Float32, 6](fill=Float32(0.0))
 
     var max_act_rel = Float32(0.0)
@@ -4301,8 +4377,8 @@ def verify_fs_aba6_adjoint_fd(
     var norm_a2 = Float32(0.0)
     var norm_f2 = Float32(0.0)
 
-    # Check action, joint q, and root_angvel/root_quat gradients via central finite differences
-    var total_vars = nd + nd + (7 if use_fb else 0)
+    # Check action, joint q, joint qd, and full 13-D root (pos, vel, angvel, quat) gradients via central finite differences (#045)
+    var total_vars = 3 * nd + (13 if use_fb else 0)
     for k in range(total_vars):
         var fp_val = Float32(0.0)
         var fm_val = Float32(0.0)
@@ -4317,19 +4393,33 @@ def verify_fs_aba6_adjoint_fd(
                 ta[k] += delta
             elif k < 2 * nd:
                 tq[k - nd] += delta
+            elif k < 3 * nd:
+                tqd[k - 2 * nd] += delta
             else:
-                var rk = k - 2 * nd
+                var rk = k - 3 * nd
                 if rk == 0:
-                    tr_wx += delta
+                    tr_x += delta
                 elif rk == 1:
-                    tr_wy += delta
+                    tr_y += delta
                 elif rk == 2:
-                    tr_wz += delta
+                    tr_z += delta
                 elif rk == 3:
-                    tr_qx += delta
+                    tr_vx += delta
                 elif rk == 4:
-                    tr_qy += delta
+                    tr_vy += delta
                 elif rk == 5:
+                    tr_vz += delta
+                elif rk == 6:
+                    tr_wx += delta
+                elif rk == 7:
+                    tr_wy += delta
+                elif rk == 8:
+                    tr_wz += delta
+                elif rk == 9:
+                    tr_qx += delta
+                elif rk == 10:
+                    tr_qy += delta
+                elif rk == 11:
                     tr_qz += delta
                 else:
                     tr_qw += delta
@@ -4344,8 +4434,8 @@ def verify_fs_aba6_adjoint_fd(
                 tr_x, tr_y, tr_z, tr_qx, tr_qy, tr_qz, tr_qw,
                 tr_vx, tr_vy, tr_vz, tr_wx, tr_wy, tr_wz, tq, tqd, ta,
                 ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz, oq, oqd,
-                _ia, _u, _di, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
-                _pq, _wq, _vs, _as, _ar,
+                _ia, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
+                _ar, aba_ws,
             )
             var lv = (
                 w_rx * ox + w_ry * oy + w_rz * oz
@@ -4369,25 +4459,41 @@ def verify_fs_aba6_adjoint_fd(
                 max_act_rel = rel
         elif k < 2 * nd:
             an_g = n_gq[k - nd]
+        elif k < 3 * nd:
+            an_g = n_gqd[k - 2 * nd]
         else:
-            var rk = k - 2 * nd
+            var rk = k - 3 * nd
             if rk == 0:
-                an_g = n_grwx
+                an_g = n_grx
             elif rk == 1:
-                an_g = n_grwy
+                an_g = n_gry
             elif rk == 2:
-                an_g = n_grwz
+                an_g = n_grz
             elif rk == 3:
-                an_g = n_grqx
+                an_g = n_grvx
             elif rk == 4:
-                an_g = n_grqy
+                an_g = n_grvy
             elif rk == 5:
+                an_g = n_grvz
+            elif rk == 6:
+                an_g = n_grwx
+            elif rk == 7:
+                an_g = n_grwy
+            elif rk == 8:
+                an_g = n_grwz
+            elif rk == 9:
+                an_g = n_grqx
+            elif rk == 10:
+                an_g = n_grqy
+            elif rk == 11:
                 an_g = n_grqz
             else:
                 an_g = n_grqw
         dot_ag += an_g * fd_g
         norm_a2 += an_g * an_g
         norm_f2 += fd_g * fd_g
+
+    _ = len(sub_scratch)
 
     _ = len(world.colliders_packed)
     _ = len(world.parent_idx)
@@ -4477,6 +4583,7 @@ def verify_fs_aba6_param_adjoint_fd(
     var g_params = StaticTuple[Float32, 4](fill=Float32(0.0))
     var sub_scratch = List[Float32](length=FS_SHAC_CKPT_SCRATCH_STRIDE, fill=Float32(0.0))
     var sub_base = FP(unsafe_from_address=Int(sub_scratch.unsafe_ptr()))
+    var aba_ws = sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_ABA_BASE)
     _fs_aba6_smooth_multistep_adjoint_core[True](
         nl, nd, n_sub, h, Float32(1.0), use_fb, ncols,
         cols_p, par_p, len_p, mass_p, axis_p, off_p, kp_p, kd_p, jt_p, jq_p,
@@ -4487,13 +4594,11 @@ def verify_fs_aba6_param_adjoint_fd(
         sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_ROOT),
         sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_Q),
         sub_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_QD),
+        aba_ws,
         Float32(1.0), Float32(0.0),
     )
-    _ = len(sub_scratch)
 
     var _ia = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var _u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var _di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _rpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _rpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -4506,10 +4611,6 @@ def verify_fs_aba6_param_adjoint_fd(
     var _jpx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _jpz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var _pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var _as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _ar = StaticTuple[Float32, 6](fill=Float32(0.0))
 
     var eps_p = StaticTuple[Float32, 4](eps, eps, eps * Float32(10.0), eps * Float32(2.0))
@@ -4545,8 +4646,8 @@ def verify_fs_aba6_param_adjoint_fd(
                 cols_p, par_p, len_p, mass_p, axis_p, off_p, kp_p, kd_p, jt_p, jq_p,
                 rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_s, qd_s, act_s,
                 ox, oy, oz, oqx, oqy, oqz, oqw, ovx, ovy, ovz, owx, owy, owz, oq, oqd,
-                _ia, _u, _di, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
-                _pq, _wq, _vs, _as, _ar,
+                _ia, _rpx, _rpy, _rpz, _axx, _axy, _axz, _epx, _epy, _epz, _jpx, _jpy, _jpz,
+                _ar, aba_ws,
             )
             var lv = (
                 w_rx * ox + w_ry * oy + w_rz * oz
@@ -4570,6 +4671,7 @@ def verify_fs_aba6_param_adjoint_fd(
         norm_a2 += an_g * an_g
         norm_f2 += fd_g * fd_g
 
+    _ = len(sub_scratch)
     _ = len(cols_buf); _ = len(mass_buf); _ = len(kp_buf); _ = len(kd_buf)
     _ = len(world.parent_idx); _ = len(world.link_len); _ = len(world.joint_axis)
     _ = len(world.link_offset); _ = len(world.joint_type); _ = len(world.joint_q_off)
@@ -4650,6 +4752,7 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     var sub_root = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_ROOT)
     var sub_q = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_Q)
     var sub_qd = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_SUB_QD)
+    var aba_ws = ck_base.unsafe_offset(FS_SHAC_CKPT_OFF_ABA_BASE)
 
     var r3 = env * 3
     var r4 = env * 4
@@ -4673,10 +4776,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
         q_cur[j] = init_q.unsafe_offset(qb + j).unsafe_load()
         qd_cur[j] = init_qd.unsafe_offset(qb + j).unsafe_load()
 
-    # Reusable scratch outputs for forward ABA cache
+    # Reusable scalar scratch outputs for forward ABA cache (large arrays live in global `aba_ws`)
     var _c_ia = StaticTuple[Float32, 21](fill=Float32(0.0))
-    var _c_u = stack_allocation[FS_SHAC_MAX_DOFS * 18, Float32]()
-    var _c_di = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _c_rx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_ry = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_rz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
@@ -4689,10 +4790,6 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
     var _c_jx = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_jy = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
     var _c_jz = StaticTuple[Float32, FS_SHAC_MAX_DOFS](fill=Float32(0.0))
-    var _c_pq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _c_wq = stack_allocation[FS_SHAC_MAX_DOFS * 4, Float32]()
-    var _c_vs = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
-    var _c_as = stack_allocation[FS_SHAC_MAX_DOFS * 6, Float32]()
     var _c_ar = StaticTuple[Float32, 6](fill=Float32(0.0))
 
     var total_loss = Float32(0.0)
@@ -4707,7 +4804,9 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 ck_qd.unsafe_offset(num_segs * FS_SHAC_MAX_DOFS + j).unsafe_store(qd_cur[j])
             num_segs += 1
 
-        var obs = _fs_extract_obs_16(ry, rvx, rvy, rvz, q_cur, qd_cur, nd, target_vx)
+        var obs = _fs_extract_obs_108(
+            rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, nd, target_vx
+        )
         var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
         for j in range(FS_SHAC_HID_DIM):
             var acc = theta.unsafe_offset(off_b1 + j).unsafe_load()
@@ -4736,8 +4835,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
             rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, act,
             rx_n, ry_n, rz_n, rqx_n, rqy_n, rqz_n, rqw_n,
             rvx_n, rvy_n, rvz_n, rwx_n, rwy_n, rwz_n, q_n, qd_n,
-            _c_ia, _c_u, _c_di, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
-            _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_pq, _c_wq, _c_vs, _c_as, _c_ar,
+            _c_ia, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+            _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_ar, aba_ws,
         )
         rx = rx_n; ry = ry_n; rz = rz_n
         rqx = rqx_n; rqy = rqy_n; rqz = rqz_n; rqw = rqw_n
@@ -4756,7 +4855,9 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
         total_loss += step_c * inv_h
 
     # Terminal value bootstrap via learned GPU `d_critic` V_phi(term_obs)
-    var term_obs = _fs_extract_obs_16(ry, rvx, rvy, rvz, q_cur, qd_cur, nd, target_vx)
+    var term_obs = _fs_extract_obs_108(
+        rx, ry, rz, rqx, rqy, rqz, rqw, rvx, rvy, rvz, rwx, rwy, rwz, q_cur, qd_cur, nd, target_vx
+    )
     var tob = env * FS_SHAC_OBS_DIM
     for i in range(FS_SHAC_OBS_DIM):
         term_obs_out.unsafe_offset(tob + i).unsafe_store(term_obs[i])
@@ -4805,14 +4906,11 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
             var g_pre = cw * w2j * (Float32(1.0) - c_hid[j] * c_hid[j])
             for i in range(FS_SHAC_OBS_DIM):
                 g_cobs[i] += g_pre * d_critic.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load()
-        g_ry += g_cobs[0] * Float32(2.0)
-        g_rvx += g_cobs[1] * Float32(0.5)
-        g_rvy += g_cobs[2] * Float32(0.5)
-        g_rvz += g_cobs[3] * Float32(0.5)
-        for j in range(6):
-            if j < nd:
-                g_q[j] += g_cobs[4 + j]
-                g_qd[j] += g_cobs[10 + j] * Float32(0.2)
+        _fs_obs_108_vjp(
+            g_cobs, nd,
+            g_rx, g_ry, g_rz, g_rqx, g_rqy, g_rqz, g_rqw,
+            g_rvx, g_rvy, g_rvz, g_rwx, g_rwy, g_rwz, g_q, g_qd,
+        )
 
     # Pass 3: Segment-by-segment reverse replay & coupled 6-DOF 6x6 ABA adjoint accumulation
     # Accumulate policy gradients directly into global `env_grad` (zero `g_theta` stack allocation!)
@@ -4842,7 +4940,9 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 qk[j] = seg_q.unsafe_offset(k * FS_SHAC_MAX_DOFS + j).unsafe_load()
                 qdk[j] = seg_qd.unsafe_offset(k * FS_SHAC_MAX_DOFS + j).unsafe_load()
             _fs_load_root13(seg_root, k, srx, sry, srz, srqx, srqy, srqz, srqw, srvx, srvy, srvz, srwx, srwy, srwz)
-            var obs = _fs_extract_obs_16(sry, srvx, srvy, srvz, qk, qdk, nd, target_vx)
+            var obs = _fs_extract_obs_108(
+                srx, sry, srz, srqx, srqy, srqz, srqw, srvx, srvy, srvz, srwx, srwy, srwz, qk, qdk, nd, target_vx
+            )
             var hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
             for j in range(FS_SHAC_HID_DIM):
                 var acc = theta.unsafe_offset(off_b1 + j).unsafe_load()
@@ -4872,8 +4972,8 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 srvx, srvy, srvz, srwx, srwy, srwz, qk, qdk, act,
                 rx_n, ry_n, rz_n, rqx_n, rqy_n, rqz_n, rqw_n,
                 rvx_n, rvy_n, rvz_n, rwx_n, rwy_n, rwz_n, q_n, qd_n,
-                _c_ia, _c_u, _c_di, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
-                _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_pq, _c_wq, _c_vs, _c_as, _c_ar,
+                _c_ia, _c_rx, _c_ry, _c_rz, _c_ax, _c_ay, _c_az,
+                _c_ex, _c_ey, _c_ez, _c_jx, _c_jy, _c_jz, _c_ar, aba_ws,
             )
             _fs_store_root13(seg_root, k + 1, rx_n, ry_n, rz_n, rqx_n, rqy_n, rqz_n, rqw_n, rvx_n, rvy_n, rvz_n, rwx_n, rwy_n, rwz_n)
             for j in range(nd):
@@ -4922,12 +5022,15 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                 next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
                 next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz,
                 next_gq, next_gqd, g_act,
-                sub_root, sub_q, sub_qd,
+                sub_root, sub_q, sub_qd, aba_ws,
                 n_sub=n_sub,
             )
 
-            # Backprop through policy MLP `act = 1.8 * tanh(W2 * hid + b2)`
-            var obs = _fs_extract_obs_16(st_ry, st_rvx, st_rvy, st_rvz, st_q, st_qd, nd, target_vx)
+            # Backprop through policy MLP `act = 1.8 * tanh(W2 * hid + b2)` over full 108-D obs
+            var obs = _fs_extract_obs_108(
+                st_rx, st_ry, st_rz, st_rqx, st_rqy, st_rqz, st_rqw,
+                st_rvx, st_rvy, st_rvz, st_rwx, st_rwy, st_rwz, st_q, st_qd, nd, target_vx
+            )
             var g_obs = StaticTuple[Float32, FS_SHAC_OBS_DIM](fill=Float32(0.0))
             var g_hid = StaticTuple[Float32, FS_SHAC_HID_DIM](fill=Float32(0.0))
             for a in range(nd):
@@ -4950,14 +5053,11 @@ def _featherstone_shac_rollout_adjoint_gpu_kernel(
                     pw1.unsafe_store(pw1.unsafe_load() + g_pre * obs[i])
                     g_obs[i] += g_pre * theta.unsafe_offset(j * FS_SHAC_OBS_DIM + i).unsafe_load()
 
-            next_gry += g_obs[0] * Float32(2.0)
-            next_grvx += g_obs[1] * Float32(0.5)
-            next_grvy += g_obs[2] * Float32(0.5)
-            next_grvz += g_obs[3] * Float32(0.5)
-            for j in range(6):
-                if j < nd:
-                    next_gq[j] += g_obs[4 + j]
-                    next_gqd[j] += g_obs[10 + j] * Float32(0.2)
+            _fs_obs_108_vjp(
+                g_obs, nd,
+                next_grx, next_gry, next_grz, next_grqx, next_grqy, next_grqz, next_grqw,
+                next_grvx, next_grvy, next_grvz, next_grwx, next_grwy, next_grwz, next_gq, next_gqd,
+            )
 
             g_rx = next_grx; g_ry = next_gry; g_rz = next_grz
             g_rqx = next_grqx; g_rqy = next_grqy; g_rqz = next_grqz; g_rqw = next_grqw
@@ -5040,9 +5140,14 @@ def verify_fs_shac_gpu_adjoint_fd(
     var off_b1 = FS_SHAC_HID_DIM * FS_SHAC_OBS_DIM
     var off_w2 = off_b1 + FS_SHAC_HID_DIM
     var off_b2 = off_w2 + nd * FS_SHAC_HID_DIM
-    # Sample policy parameters spanning input layer, mid-DOFs, and high DOFs (>16)
+    # Sample policy parameters spanning 108-D input layer (root_quat, root_angvel, high-DOF q/qd > 6),
+    # hidden biases, mid-DOFs, and high DOFs (>16) (#045)
     var probe_idx = List[Int]()
     probe_idx.append(0)
+    probe_idx.append(7)                                # root_quat w input weight
+    probe_idx.append(8)                                # root_angvel x input weight
+    probe_idx.append(12 + min(nd - 1, 10))             # high-DOF q[10] input weight
+    probe_idx.append(60 + min(nd - 1, nd - 1))         # highest-DOF qd[nd-1] input weight
     probe_idx.append(off_b1)
     probe_idx.append(off_b2 + 0)
     probe_idx.append(off_b2 + min(nd - 1, 7))
